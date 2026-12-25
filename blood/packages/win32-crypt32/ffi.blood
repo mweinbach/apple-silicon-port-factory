@@ -131,6 +131,25 @@ pub shareable extern service Crypt32AppleFfi {
         mut out_osstatus: i32,
     ) -> i32 = "aspf_c32_verify_chain_flat"
 
+    fn verify_chain_flat_at(
+        @ptr certs_blob: [u8],
+        certs_blob_len: u32,
+        @ptr cert_lens: [u32],
+        cert_count: u32,
+        @ptr anchors_blob: [u8],
+        anchors_blob_len: u32,
+        @ptr anchor_lens: [u32],
+        anchor_count: u32,
+        @ptr hostname: [u8],
+        hostname_len: u32,
+        anchors_only: u32,
+        flags: u32,
+        has_verify_time: u32,
+        verify_unix_secs: i64,
+        mut out_trusted: u32,
+        mut out_osstatus: i32,
+    ) -> i32 = "aspf_c32_verify_chain_flat_at"
+
     fn hash(
         alg: u32,
         @ptr data: [u8],
@@ -535,9 +554,9 @@ priv fn pack_der_list(items: [Vec<u8>], max_count: u64) -> (Vec<u8>, Vec<u32>) f
 pub struct ChainVerifyOptions {
     /// Use `SecPolicyCreateSSL` (`true`) instead of `SecPolicyCreateBasicX509` (`false`).
     pub use_ssl: bool = false
-    /// Use `kSecPolicyAppleCodeSigning` (`true`) for Authenticode evaluation.
+    /// Enforce Windows Authenticode code-signing EKU (`1.3.6.1.5.5.7.3.3`) and `keyUsage` over Basic X.509.
     pub use_codesign: bool = false
-    /// Use `kSecPolicyAppleTimeStamping` (`true`) for Authenticode timestamping evaluation.
+    /// Enforce RFC 3161 / Authenticode timestamping EKU (`1.3.6.1.5.5.7.3.8`) and `keyUsage` over Basic X.509.
     pub use_timestamp: bool = false
     /// Trust only the supplied anchors (`true`) rather than including system roots (`false`).
     pub anchors_only: bool = false
@@ -546,11 +565,26 @@ pub struct ChainVerifyOptions {
 }
 
 /// Evaluate a DER-encoded X.509 certificate chain (`certs[0]` = leaf) using
-/// Apple `SecTrustEvaluateWithError`.
+/// Apple `SecTrustEvaluateWithError` at the current system time.
 pub fn verify_chain_der(
     certs: [Vec<u8>],
     anchors: [Vec<u8>],
     hostname: Option<str>,
+    options: ChainVerifyOptions,
+) -> ChainVerifyResult needs { Crypt32AppleFfi } fails { AppleCertError } {
+    verify_chain_der_at(certs, anchors, hostname, .None, options)?
+}
+
+/// Evaluate a DER-encoded X.509 certificate chain (`certs[0]` = leaf) using
+/// Apple `SecTrustEvaluateWithError`, optionally pinning the verification date
+/// to `verify_unix_secs` (UTC seconds since 1970-01-01). When `use_codesign` or
+/// `use_timestamp` is set, evaluates under `SecPolicyCreateBasicX509()` and
+/// enforces explicit leaf/chain EKU and `keyUsage` rules.
+pub fn verify_chain_der_at(
+    certs: [Vec<u8>],
+    anchors: [Vec<u8>],
+    hostname: Option<str>,
+    verify_unix_secs: Option<i64>,
     options: ChainVerifyOptions,
 ) -> ChainVerifyResult needs { Crypt32AppleFfi } fails { AppleCertError } {
     if certs.is_empty() {
@@ -578,12 +612,16 @@ pub fn verify_chain_der(
     } else {
         0u32
     }) | (if options.allow_network { C32_VERIFY_ALLOW_NETWORK } else { 0u32 })
+    let (has_time, unix_secs): (u32, i64) = match verify_unix_secs {
+        .Some(t) => (1u32, t)
+        .None => (0u32, 0i64)
+    }
     let trusted_u32: u32 = 0
     let osstatus: i32 = 0
     let a_slice: [u8] = if anchor_blob.is_empty() { anchor_dummy } else { anchor_blob.view_of() }
     let al_slice: [u32] = if anchor_lens.is_empty() { anchor_len_dummy } else { anchor_lens.view_of() }
     let h_slice: [u8] = if host_bytes.is_empty() { host_dummy } else { host_bytes.view_of() }
-    let rc = Crypt32AppleFfi.verify_chain_flat(
+    let rc = Crypt32AppleFfi.verify_chain_flat_at(
         cert_blob.view_of(),
         cert_blob.len().to_u32(),
         cert_lens.view_of(),
@@ -596,14 +634,28 @@ pub fn verify_chain_der(
         host_bytes.len().to_u32(),
         if options.anchors_only { 1u32 } else { 0u32 },
         flags,
+        has_time,
+        unix_secs,
         mut trusted_u32,
         mut osstatus,
     )
     if rc != C32_OK {
         fail map_ffi_error(rc)
     }
+    let trusted = trusted_u32 != 0u32
+    if options.use_codesign || options.use_timestamp {
+        if trusted || osstatus != ERR_SEC_CERTIFICATE_REVOKED {
+            let req_eku = if options.use_timestamp { OID_KP_TIME_STAMPING } else { OID_KP_CODE_SIGNING }
+            if !check_cert_purpose_chain(certs, anchors, req_eku, options.use_timestamp) {
+                return ChainVerifyResult {
+                    trusted: false
+                    osstatus: ERR_SEC_CODE_SIGNING_NO_EKU
+                }
+            }
+        }
+    }
     ChainVerifyResult {
-        trusted: trusted_u32 != 0u32
+        trusted
         osstatus
     }
 }

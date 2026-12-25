@@ -143,8 +143,10 @@ int32_t aspf_c32_verify_chain(
  * Flat-buffer counterpart to `aspf_c32_verify_chain` avoiding nested pointer
  * arrays across the Blood FFI boundary. `flags` may combine one policy selector
  * (`ASPF_C32_VERIFY_SSL`, `ASPF_C32_VERIFY_CODESIGN`, or
- * `ASPF_C32_VERIFY_TIMESTAMP`; none selects Basic X.509) with
- * `ASPF_C32_VERIFY_ALLOW_NETWORK`.
+ * `ASPF_C32_VERIFY_TIMESTAMP`; none selects Basic X.509; code-signing and
+ * timestamping also evaluate under `SecPolicyCreateBasicX509()` so Windows
+ * Authenticode chains are not rejected by Apple's proprietary policies, with
+ * EKU and `keyUsage` enforced in Blood) with `ASPF_C32_VERIFY_ALLOW_NETWORK`.
  */
 int32_t aspf_c32_verify_chain_flat(
     const uint8_t *certs_blob,
@@ -159,6 +161,30 @@ int32_t aspf_c32_verify_chain_flat(
     uint32_t hostname_len,
     uint32_t anchors_only,
     uint32_t flags,
+    uint32_t *out_trusted,
+    int32_t *out_osstatus
+);
+
+/*
+ * Identical to `aspf_c32_verify_chain_flat`, optionally pinning `SecTrust`'s
+ * verification date via `SecTrustSetVerifyDate` to `verify_unix_secs` (UTC
+ * seconds since 1970-01-01) when `has_verify_time != 0`.
+ */
+int32_t aspf_c32_verify_chain_flat_at(
+    const uint8_t *certs_blob,
+    uint32_t certs_blob_len,
+    const uint32_t *cert_lens,
+    uint32_t cert_count,
+    const uint8_t *anchors_blob,
+    uint32_t anchors_blob_len,
+    const uint32_t *anchor_lens,
+    uint32_t anchor_count,
+    const char *hostname,
+    uint32_t hostname_len,
+    uint32_t anchors_only,
+    uint32_t flags,
+    uint32_t has_verify_time,
+    int64_t verify_unix_secs,
     uint32_t *out_trusted,
     int32_t *out_osstatus
 );

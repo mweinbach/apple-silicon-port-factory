@@ -765,6 +765,25 @@ pub fn dispatch_export(
 }
 
 /// Dispatch an export by its default `register_exports` `FnPtr` token (`id`)
+/// using `(rcx, rdx, r8, r9, rsp)` (`5th+` arg at `[rsp + 0x20 + k * 8]`),
+/// forwarding `WinVerifyTrust` / `WinVerifyTrustEx` through an active
+/// `WintrustFileHook` for guest `hFile` reads.
+pub fn dispatch_crypt32_with_file_hook(
+    mut state: Crypt32State,
+    id: u64,
+    args: Win64Args,
+) -> Option<u64> needs { port_guest_mem.GuestMemSys, Crypt32AppleFfi, win32_bcrypt.BcryptAppleFfi, std.sys.Fs, WintrustFileHook } {
+    let .Some(export) = Export.from_id(id) else {
+        return .None
+    }
+    match export {
+        .WinVerifyTrust => .Some(status_to_rax(win_verify_trust_with_file_hook(mut state, args.rcx, args.rdx, args.r8)))
+        .WinVerifyTrustEx => .Some(status_to_rax(win_verify_trust_ex_with_file_hook(mut state, args.rcx, args.rdx, args.r8)))
+        _ => .Some(dispatch_export(mut state, export, args))
+    }
+}
+
+/// Dispatch an export by its default `register_exports` `FnPtr` token (`id`)
 /// using `(rcx, rdx, r8, r9, rsp)` (`5th+` arg at `[rsp + 0x20 + k * 8]`).
 /// Returns `.Some(rax)` if `id` belongs to `win32_crypt32`, or `.None` otherwise.
 pub fn dispatch_crypt32(

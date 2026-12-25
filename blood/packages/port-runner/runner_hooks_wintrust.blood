@@ -1,0 +1,43 @@
+// SPDX-License-Identifier: MIT OR Apache-2.0
+/// Host `WintrustFileHook` for `win32_crypt32` (`WinVerifyTrust{,Ex}`),
+/// resolving open guest `hFile` handles through `nt.handles` and `Vfs` and
+/// reading regular files via bounded `O_NOFOLLOW` I/O without mutating the
+/// handle's current file offset.
+namespace port_runner
+
+priv const WINTRUST_HOOK_MAX_BYTES: u64 = 256 * 1024 * 1024
+priv const WINTRUST_INVALID_HANDLE: u64 = 0xFFFF_FFFF_FFFF_FFFF
+
+priv layer RunnerWintrustFileHook(
+    move h: RunnerHandle,
+): win32_crypt32.WintrustFileHook needs { port_guest_mem.GuestMemSys, std.sys.Fs } {
+    defer close_runner_handle(move h)
+
+    fn read_file_handle(h_file: u64) -> Result<Option<Vec<u8>>, i32> {
+        if h_file == 0u64 || h_file == WINTRUST_INVALID_HANDLE {
+            return .Err(win32_crypt32.CRYPT_E_FILE_ERROR_HR)
+        }
+        let .Some(nt) = std.sync.Shared.with(h.inner) { ri_h => take_slot_mt(h, SLOT_NT, ri_h.nt) } else {
+            return .Err(win32_crypt32.CRYPT_E_FILE_ERROR_HR)
+        }
+        let win_path_opt: Option<str> = match nt.handles.get(h_file) {
+            .Some(.File(f)) if !f.is_dir && !f.win_path.is_empty() => .Some(f.win_path.clone())
+            _ => .None
+        }
+        put_slot_with(h, SLOT_NT, move nt) { ri_h, sg_h => put_slot_staged(ri_h.nt, sg_h) }
+        let .Some(win_path) = win_path_opt else {
+            return .Err(win32_crypt32.CRYPT_E_FILE_ERROR_HR)
+        }
+        let .Some(vfs) = make_vfs_snapshot(h) else {
+            return .Err(win32_crypt32.CRYPT_E_FILE_ERROR_HR)
+        }
+        let host_path = match (try vfs.resolve_case_insensitive(win_path)) {
+            .Ok(p) => p
+            .Err(_) => return .Err(win32_crypt32.CRYPT_E_FILE_ERROR_HR)
+        }
+        match (try std.sys.Fs.read_regular_bounded_nofollow(host_path, WINTRUST_HOOK_MAX_BYTES)) {
+            .Ok(b) => .Ok(.Some(std.bytes.Bytes.into_vec(move b)))
+            .Err(std.sys.IoError { .. }) => .Err(win32_crypt32.CRYPT_E_FILE_ERROR_HR)
+        }
+    }
+}

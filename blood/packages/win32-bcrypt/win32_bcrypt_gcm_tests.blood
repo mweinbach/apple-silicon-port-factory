@@ -1,0 +1,252 @@
+// SPDX-License-Identifier: MIT OR Apache-2.0
+/// NIST SP 800-38D AES-GCM-128/192/256 known-answer, chaining, truncation,
+/// property, unaligned-VA, and tamper-rejection tests for `win32_bcrypt`.
+namespace win32_bcrypt
+
+priv fn write_auth_info(
+    va: u64,
+    pb_nonce: u64,
+    cb_nonce: u32,
+    pb_aad: u64,
+    cb_aad: u32,
+    pb_tag: u64,
+    cb_tag: u32,
+    pb_mac: u64,
+    cb_mac: u32,
+    dw_flags: u32,
+) needs { port_guest_mem.GuestMemSys } {
+    port_guest_mem.GuestMemSys.zero(va, BCRYPT_AUTHENTICATED_CIPHER_MODE_INFO_SIZE.to_u64())
+    port_guest_mem.GuestMemSys.wr_u32(va + 0x00u64, BCRYPT_AUTHENTICATED_CIPHER_MODE_INFO_SIZE)
+    port_guest_mem.GuestMemSys.wr_u32(va + 0x04u64, BCRYPT_AUTHENTICATED_CIPHER_MODE_INFO_VERSION)
+    port_guest_mem.GuestMemSys.wr_u64(va + 0x08u64, pb_nonce)
+    port_guest_mem.GuestMemSys.wr_u32(va + 0x10u64, cb_nonce)
+    port_guest_mem.GuestMemSys.wr_u64(va + 0x18u64, pb_aad)
+    port_guest_mem.GuestMemSys.wr_u32(va + 0x20u64, cb_aad)
+    port_guest_mem.GuestMemSys.wr_u64(va + 0x28u64, pb_tag)
+    port_guest_mem.GuestMemSys.wr_u32(va + 0x30u64, cb_tag)
+    port_guest_mem.GuestMemSys.wr_u64(va + 0x38u64, pb_mac)
+    port_guest_mem.GuestMemSys.wr_u32(va + 0x40u64, cb_mac)
+    port_guest_mem.GuestMemSys.wr_u32(va + 0x50u64, dw_flags)
+}
+
+priv fn check_gcm_kat(
+    mut st: BcryptState,
+    page: u64,
+    key_hex: str,
+    iv_hex: str,
+    aad_hex: str,
+    pt_hex: str,
+    want_ct_hex: str,
+    want_tag_hex: str,
+    tag_len: u32,
+) needs { port_guest_mem.GuestMemSys, BcryptAppleFfi } {
+    // Use unaligned (+1) guest pointers to verify `align 1` handling.
+    let ph_key = page + 0x01u64
+    let key_va = page + 0x21u64
+    let iv_va = page + 0x81u64
+    let aad_va = page + 0x181u64
+    let pt_va = page + 0x301u64
+    let ct_va = page + 0x501u64
+    let dec_va = page + 0x701u64
+    let tag_va = page + 0x901u64
+    let info_va = page + 0x941u64
+    let res_va = page + 0xA01u64
+
+    let klen = write_guest_hex(key_va, key_hex)
+    let ivlen = write_guest_hex(iv_va, iv_hex)
+    let aadlen = write_guest_hex(aad_va, aad_hex)
+    let ptlen = write_guest_hex(pt_va, pt_hex)
+    assert bcrypt_generate_symmetric_key(mut st, BCRYPT_AES_GCM_ALG_HANDLE, ph_key, 0u64, 0u32, key_va, klen, 0u32) == STATUS_SUCCESS
+    let hk = port_guest_mem.GuestMemSys.rd_u64(ph_key)
+
+    let aad_ptr = if aadlen > 0u32 { aad_va } else { 0u64 }
+    let pt_ptr = if ptlen > 0u32 { pt_va } else { 0u64 }
+    let ct_ptr = if ptlen > 0u32 { ct_va } else { 0u64 }
+    let dec_ptr = if ptlen > 0u32 { dec_va } else { 0u64 }
+
+    port_guest_mem.GuestMemSys.zero(tag_va, 16u64)
+    port_guest_mem.GuestMemSys.fill(ct_va, 0xAAu8, 256u64)
+    write_auth_info(info_va, iv_va, ivlen, aad_ptr, aadlen, tag_va, tag_len, 0u64, 0u32, 0u32)
+
+    // Size query when input is non-empty leaves tag/output untouched.
+    if ptlen > 0u32 {
+        assert bcrypt_encrypt(st, hk, pt_ptr, ptlen, info_va, 0u64, 0u32, 0u64, 0u32, res_va, 0u32) == STATUS_SUCCESS
+        assert port_guest_mem.GuestMemSys.rd_u32(res_va) == ptlen
+        assert all_zero(tag_va, 16u64)
+    }
+
+    assert bcrypt_encrypt(st, hk, pt_ptr, ptlen, info_va, 0u64, 0u32, ct_ptr, ptlen, res_va, 0u32) == STATUS_SUCCESS
+    assert port_guest_mem.GuestMemSys.rd_u32(res_va) == ptlen
+    assert read_guest_hex(ct_va, ptlen.to_u64()) == want_ct_hex
+    assert read_guest_hex(tag_va, tag_len.to_u64()) == want_tag_hex
+
+    // Decrypt succeeds with matching tag.
+    port_guest_mem.GuestMemSys.fill(dec_va, 0xBBu8, 256u64)
+    assert bcrypt_decrypt(st, hk, ct_ptr, ptlen, info_va, 0u64, 0u32, dec_ptr, ptlen, res_va, 0u32) == STATUS_SUCCESS
+    assert port_guest_mem.GuestMemSys.rd_u32(res_va) == ptlen
+    assert read_guest_hex(dec_va, ptlen.to_u64()) == pt_hex
+
+    // Tampered tag -> STATUS_AUTH_TAG_MISMATCH and zeroed output buffer (no plaintext leak).
+    let orig = port_guest_mem.GuestMemSys.rd_u8(tag_va + tag_len.to_u64() - 1u64)
+    port_guest_mem.GuestMemSys.wr_u8(tag_va + tag_len.to_u64() - 1u64, orig ^ 0x01u8)
+    port_guest_mem.GuestMemSys.fill(dec_va, 0xCCu8, ptlen.to_u64())
+    assert bcrypt_decrypt(st, hk, ct_ptr, ptlen, info_va, 0u64, 0u32, dec_ptr, ptlen, res_va, 0u32) == STATUS_AUTH_TAG_MISMATCH
+    if ptlen > 0u32 {
+        assert all_zero(dec_va, ptlen.to_u64())
+    }
+    port_guest_mem.GuestMemSys.wr_u8(tag_va + tag_len.to_u64() - 1u64, orig)
+
+    // Tampered AAD -> STATUS_AUTH_TAG_MISMATCH.
+    if aadlen > 0u32 {
+        let a0 = port_guest_mem.GuestMemSys.rd_u8(aad_va)
+        port_guest_mem.GuestMemSys.wr_u8(aad_va, a0 ^ 0x80u8)
+        assert bcrypt_decrypt(st, hk, ct_ptr, ptlen, info_va, 0u64, 0u32, dec_ptr, ptlen, res_va, 0u32) == STATUS_AUTH_TAG_MISMATCH
+        port_guest_mem.GuestMemSys.wr_u8(aad_va, a0)
+    }
+
+    assert bcrypt_destroy_key(mut st, hk) == STATUS_SUCCESS
+}
+
+test "aes gcm nist sp 800 38d known answer vectors" {
+    provide { port_guest_mem.GuestMemSys, BcryptAppleFfi } {
+        let page = alloc_guest_page()
+        let st = BcryptState.new()
+        let pt60 = "d9313225f88406e5a55909c5aff5269a86a7a9531534f7da2e4c303d8a318a721c3c0c95956809532fcf0e2449a6b525b16aedf5aa0de657ba637b39"
+        let aad20 = "feedfacedeadbeeffeedfacedeadbeefabaddad2"
+        let iv60 = "9313225df88406e555909c5aff5269aa6a7a9538534f7da1e4c303d2a318a728c3c0c95156809539fcf0e2429a6b525416aedbf5a0de6a57a637b39b"
+
+        // TC1: AES-128, empty PT/AAD, 12B IV (GMAC over zero)
+        check_gcm_kat(mut st, page, "00000000000000000000000000000000", "000000000000000000000000", "", "", "", "58e2fccefa7e3061367f1d57a4e7455a", 16u32)
+        // TC2: AES-128, 16B PT, empty AAD, 12B IV
+        check_gcm_kat(mut st, page, "00000000000000000000000000000000", "000000000000000000000000", "", "00000000000000000000000000000000", "0388dace60b6a392f328c2b971b2fe78", "ab6e47d42cec13bdf53a67b21257bddf", 16u32)
+        // TC4: AES-128, 60B PT, 20B AAD, 12B IV (full 16B + truncated 12B tag)
+        check_gcm_kat(mut st, page, "feffe9928665731c6d6a8f9467308308", "cafebabefacedbaddecaf888", aad20, pt60, "42831ec2217774244b7221b784d0d49ce3aa212f2c02a4e035c17e2329aca12e21d514b25466931c7d8f6a5aac84aa051ba30b396a0aac973d58e091", "5bc94fbc3221a5db94fae95ae7121a47", 16u32)
+        check_gcm_kat(mut st, page, "feffe9928665731c6d6a8f9467308308", "cafebabefacedbaddecaf888", aad20, pt60, "42831ec2217774244b7221b784d0d49ce3aa212f2c02a4e035c17e2329aca12e21d514b25466931c7d8f6a5aac84aa051ba30b396a0aac973d58e091", "5bc94fbc3221a5db94fae95a", 12u32)
+        // TC5 & TC6: AES-128, non-12B IV (8B and 60B)
+        check_gcm_kat(mut st, page, "feffe9928665731c6d6a8f9467308308", "cafebabefacedbad", aad20, pt60, "61353b4c2806934a777ff51fa22a4755699b2a714fcdc6f83766e5f97b6c742373806900e49f24b22b097544d4896b424989b5e1ebac0f07c23f4598", "3612d2e79e3b0785561be14aaca2fccb", 16u32)
+        check_gcm_kat(mut st, page, "feffe9928665731c6d6a8f9467308308", iv60, aad20, pt60, "8ce24998625615b603a033aca13fb894be9112a5c3a211a8ba262a3cca7e2ca701e4a9a4fba43c90ccdcb281d48c7c6fd62875d2aca417034c34aee5", "619cc5aefffe0bfa462af43c1699d050", 16u32)
+        // TC10: AES-192, 60B PT, 20B AAD, 12B IV
+        check_gcm_kat(mut st, page, "feffe9928665731c6d6a8f9467308308feffe9928665731c", "cafebabefacedbaddecaf888", aad20, pt60, "3980ca0b3c00e841eb06fac4872a2757859e1ceaa6efd984628593b40ca1e19c7d773d00c144c525ac619d18c84a3f4718e2448b2fe324d9ccda2710", "2519498e80f1478f37ba55bd6d27618c", 16u32)
+        // TC13, TC16, TC17, TC18: AES-256
+        check_gcm_kat(mut st, page, "0000000000000000000000000000000000000000000000000000000000000000", "000000000000000000000000", "", "", "", "530f8afbc74536b9a963b4f1c4cb738b", 16u32)
+        check_gcm_kat(mut st, page, "feffe9928665731c6d6a8f9467308308feffe9928665731c6d6a8f9467308308", "cafebabefacedbaddecaf888", aad20, pt60, "522dc1f099567d07f47f37a32a84427d643a8cdcbfe5c0c97598a2bd2555d1aa8cb08e48590dbb3da7b08b1056828838c5f61e6393ba7a0abcc9f662", "76fc6ece0f4e1768cddf8853bb2d551b", 16u32)
+        check_gcm_kat(mut st, page, "feffe9928665731c6d6a8f9467308308feffe9928665731c6d6a8f9467308308", "cafebabefacedbad", aad20, pt60, "c3762df1ca787d32ae47c13bf19844cbaf1ae14d0b976afac52ff7d79bba9de0feb582d33934a4f0954cc2363bc73f7862ac430e64abe499f47c9b1f", "3a337dbf46a792c45e454913fe2ea8f2", 16u32)
+        check_gcm_kat(mut st, page, "feffe9928665731c6d6a8f9467308308feffe9928665731c6d6a8f9467308308", iv60, aad20, pt60, "5a8def2f0c9e53f1f75d7853659e2a20eeb2b22aafde6419a058ab4f6f746bf40fc0c3b780f244452da3ebf1c5d82cdea2418997200ef82e44ae7e3f", "a44a8266ee1c8eb0c8b5d4cf5ae9f19a", 16u32)
+        // GMAC: AES-128, empty PT, non-empty AAD
+        check_gcm_kat(mut st, page, "feffe9928665731c6d6a8f9467308308", "cafebabefacedbaddecaf888", aad20, "", "", "346434fd51d5cd0c5887ec63e39b907a", 16u32)
+
+        assert st.live_count() == 0u64
+        st.destroy()
+        free_guest_page(page)
+    }
+}
+
+test "aes gcm properties validation chaining and in place" {
+    provide { port_guest_mem.GuestMemSys, BcryptAppleFfi } {
+        let page = alloc_guest_page()
+        let st = BcryptState.new()
+        let s_va = page + 0x10u64
+        let v_va = page + 0x80u64
+        let out_va = page + 0x100u64
+        let res_va = page + 0x180u64
+        let ph_alg = page + 0x190u64
+        let ph_key = page + 0x198u64
+        let key_va = page + 0x200u64
+        let iv_va = page + 0x240u64
+        let aad_va = page + 0x280u64
+        let pt_va = page + 0x300u64
+        let ct_va = page + 0x400u64
+        let dec_va = page + 0x500u64
+        let tag_va = page + 0x600u64
+        let mac_va = page + 0x620u64
+        let run_iv_va = page + 0x640u64
+        let info_va = page + 0x700u64
+
+        let _ = write_guest_wstr(s_va, BCRYPT_AES_ALGORITHM)
+        assert bcrypt_open_algorithm_provider(mut st, ph_alg, s_va, 0u64, 0u32) == STATUS_SUCCESS
+        let h_aes = port_guest_mem.GuestMemSys.rd_u64(ph_alg)
+        let _ = write_guest_wstr(s_va, BCRYPT_CHAINING_MODE)
+        let gcm_len = write_guest_wstr(v_va, BCRYPT_CHAIN_MODE_GCM)
+        assert bcrypt_set_property(mut st, h_aes, s_va, v_va, gcm_len, 0u32) == STATUS_SUCCESS
+        assert bcrypt_get_property(st, h_aes, s_va, out_va, 64u32, res_va, 0u32) == STATUS_SUCCESS
+        assert (try win32_rt_base.read_wstr_u16(out_va, 64u64)) == .Ok(BCRYPT_CHAIN_MODE_GCM)
+
+        // AuthTagLength reports {12, 16, 1} on algorithm and key handles.
+        let _ = write_guest_wstr(s_va, BCRYPT_AUTH_TAG_LENGTH)
+        assert bcrypt_get_property(st, h_aes, s_va, 0u64, 0u32, res_va, 0u32) == STATUS_SUCCESS
+        assert port_guest_mem.GuestMemSys.rd_u32(res_va) == 12u32
+        assert bcrypt_get_property(st, h_aes, s_va, out_va, 12u32, res_va, 0u32) == STATUS_SUCCESS
+        assert port_guest_mem.GuestMemSys.rd_u32(out_va + 0u64) == 12u32
+        assert port_guest_mem.GuestMemSys.rd_u32(out_va + 4u64) == 16u32
+        assert port_guest_mem.GuestMemSys.rd_u32(out_va + 8u64) == 1u32
+
+        let _ = write_guest_hex(key_va, "feffe9928665731c6d6a8f9467308308")
+        assert bcrypt_generate_symmetric_key(mut st, h_aes, ph_key, 0u64, 0u32, key_va, 16u32, 0u32) == STATUS_SUCCESS
+        let hk = port_guest_mem.GuestMemSys.rd_u64(ph_key)
+        assert bcrypt_get_property(st, hk, s_va, out_va + 1u64, 12u32, res_va, 0u32) == STATUS_SUCCESS
+        assert port_guest_mem.GuestMemSys.rd_u32(out_va + 1u64) == 12u32
+
+        // Validation: null padding info, bad version, bad cbSize, invalid tag length, padding flag, short output.
+        let ivlen = write_guest_hex(iv_va, "cafebabefacedbaddecaf888")
+        let aadlen = write_guest_hex(aad_va, "feedfacedeadbeeffeedfacedeadbeefabaddad2")
+        let ptlen = write_guest_hex(pt_va, "d9313225f88406e5a55909c5aff5269a86a7a9531534f7da2e4c303d8a318a721c3c0c95956809532fcf0e2449a6b525b16aedf5aa0de657ba637b39")
+        assert bcrypt_encrypt(st, hk, pt_va, ptlen, 0u64, 0u64, 0u32, ct_va, ptlen, res_va, 0u32) == STATUS_INVALID_PARAMETER
+        write_auth_info(info_va, iv_va, ivlen, aad_va, aadlen, tag_va, 16u32, 0u64, 0u32, 0u32)
+        assert bcrypt_encrypt(st, hk, pt_va, ptlen, info_va, 0u64, 0u32, ct_va, ptlen, res_va, BCRYPT_BLOCK_PADDING) == STATUS_INVALID_PARAMETER
+        port_guest_mem.GuestMemSys.wr_u32(info_va + 0x04u64, 2u32)
+        assert bcrypt_encrypt(st, hk, pt_va, ptlen, info_va, 0u64, 0u32, ct_va, ptlen, res_va, 0u32) == STATUS_INVALID_PARAMETER
+        write_auth_info(info_va, iv_va, ivlen, aad_va, aadlen, tag_va, 11u32, 0u64, 0u32, 0u32)
+        assert bcrypt_encrypt(st, hk, pt_va, ptlen, info_va, 0u64, 0u32, ct_va, ptlen, res_va, 0u32) == STATUS_INVALID_PARAMETER
+        write_auth_info(info_va, iv_va, ivlen, aad_va, aadlen, tag_va, 17u32, 0u64, 0u32, 0u32)
+        assert bcrypt_encrypt(st, hk, pt_va, ptlen, info_va, 0u64, 0u32, ct_va, ptlen, res_va, 0u32) == STATUS_INVALID_PARAMETER
+        write_auth_info(info_va, iv_va, 0u32, aad_va, aadlen, tag_va, 16u32, 0u64, 0u32, 0u32)
+        assert bcrypt_encrypt(st, hk, pt_va, ptlen, info_va, 0u64, 0u32, ct_va, ptlen, res_va, 0u32) == STATUS_INVALID_PARAMETER
+        write_auth_info(info_va, iv_va, ivlen, aad_va, aadlen, tag_va, 16u32, 0u64, 0u32, 0u32)
+        assert bcrypt_encrypt(st, hk, pt_va, ptlen, info_va, 0u64, 0u32, ct_va, ptlen - 1u32, res_va, 0u32) == STATUS_BUFFER_TOO_SMALL
+        assert port_guest_mem.GuestMemSys.rd_u32(res_va) == ptlen
+
+        // In-place encrypt + decrypt roundtrip (same buffer for input and output).
+        assert bcrypt_encrypt(st, hk, pt_va, ptlen, info_va, 0u64, 0u32, pt_va, ptlen, res_va, 0u32) == STATUS_SUCCESS
+        assert read_guest_hex(tag_va, 16u64) == "5bc94fbc3221a5db94fae95ae7121a47"
+        assert bcrypt_decrypt(st, hk, pt_va, ptlen, info_va, 0u64, 0u32, pt_va, ptlen, res_va, 0u32) == STATUS_SUCCESS
+        assert read_guest_hex(pt_va, 16u64) == "d9313225f88406e5a55909c5aff5269a"
+
+        // Chained calls (TC4 split as AAD 16B+4B, PT 16B+16B+28B) matching one-shot CT and tag.
+        port_guest_mem.GuestMemSys.zero(mac_va, 16u64)
+        port_guest_mem.GuestMemSys.zero(run_iv_va, 16u64)
+        port_guest_mem.GuestMemSys.zero(tag_va, 16u64)
+        write_auth_info(info_va, iv_va, ivlen, aad_va, 16u32, tag_va, 16u32, mac_va, 16u32, BCRYPT_AUTH_MODE_CHAIN_CALLS_FLAG)
+        assert bcrypt_encrypt(st, hk, 0u64, 0u32, info_va, run_iv_va, 16u32, 0u64, 0u32, res_va, 0u32) == STATUS_SUCCESS
+        assert (port_guest_mem.GuestMemSys.rd_u32(info_va + 0x50u64) & BCRYPT_AUTH_MODE_IN_PROGRESS_FLAG) != 0u32
+        port_guest_mem.GuestMemSys.wr_u64(info_va + 0x18u64, aad_va + 16u64)
+        port_guest_mem.GuestMemSys.wr_u32(info_va + 0x20u64, 4u32)
+        assert bcrypt_encrypt(st, hk, pt_va, 16u32, info_va, run_iv_va, 16u32, ct_va, 16u32, res_va, 0u32) == STATUS_SUCCESS
+        port_guest_mem.GuestMemSys.wr_u64(info_va + 0x18u64, 0u64)
+        port_guest_mem.GuestMemSys.wr_u32(info_va + 0x20u64, 0u32)
+        assert bcrypt_encrypt(st, hk, pt_va + 16u64, 16u32, info_va, run_iv_va, 16u32, ct_va + 16u64, 16u32, res_va, 0u32) == STATUS_SUCCESS
+        // Final chunk clears CHAIN_CALLS, keeps IN_PROGRESS, processes remaining 28B and writes tag.
+        port_guest_mem.GuestMemSys.wr_u32(info_va + 0x50u64, BCRYPT_AUTH_MODE_IN_PROGRESS_FLAG)
+        assert bcrypt_encrypt(st, hk, pt_va + 32u64, 28u32, info_va, run_iv_va, 16u32, ct_va + 32u64, 28u32, res_va, 0u32) == STATUS_SUCCESS
+        assert port_guest_mem.GuestMemSys.rd_u32(info_va + 0x50u64) == 0u32
+        assert read_guest_hex(ct_va, 60u64) == "42831ec2217774244b7221b784d0d49ce3aa212f2c02a4e035c17e2329aca12e21d514b25466931c7d8f6a5aac84aa051ba30b396a0aac973d58e091"
+        assert read_guest_hex(tag_va, 16u64) == "5bc94fbc3221a5db94fae95ae7121a47"
+
+        // Chained decrypt rejects tampered tag on final chunk and zeros final output slice.
+        write_auth_info(info_va, iv_va, ivlen, aad_va, 20u32, tag_va, 16u32, mac_va, 16u32, BCRYPT_AUTH_MODE_CHAIN_CALLS_FLAG)
+        assert bcrypt_decrypt(st, hk, ct_va, 32u32, info_va, run_iv_va, 16u32, dec_va, 32u32, res_va, 0u32) == STATUS_SUCCESS
+        port_guest_mem.GuestMemSys.wr_u64(info_va + 0x18u64, 0u64)
+        port_guest_mem.GuestMemSys.wr_u32(info_va + 0x20u64, 0u32)
+        port_guest_mem.GuestMemSys.wr_u32(info_va + 0x50u64, BCRYPT_AUTH_MODE_IN_PROGRESS_FLAG)
+        port_guest_mem.GuestMemSys.wr_u8(tag_va, port_guest_mem.GuestMemSys.rd_u8(tag_va) ^ 0xFFu8)
+        port_guest_mem.GuestMemSys.fill(dec_va + 32u64, 0xEEu8, 28u64)
+        assert bcrypt_decrypt(st, hk, ct_va + 32u64, 28u32, info_va, run_iv_va, 16u32, dec_va + 32u64, 28u32, res_va, 0u32) == STATUS_AUTH_TAG_MISMATCH
+        assert all_zero(dec_va + 32u64, 28u64)
+
+        // Non-block-aligned chained call returns STATUS_INVALID_BUFFER_SIZE.
+        write_auth_info(info_va, iv_va, ivlen, 0u64, 0u32, tag_va, 16u32, mac_va, 16u32, BCRYPT_AUTH_MODE_CHAIN_CALLS_FLAG)
+        assert bcrypt_encrypt(st, hk, pt_va, 15u32, info_va, run_iv_va, 16u32, ct_va, 15u32, res_va, 0u32) == STATUS_INVALID_BUFFER_SIZE
+
+        st.destroy()
+        free_guest_page(page)
+    }
+}

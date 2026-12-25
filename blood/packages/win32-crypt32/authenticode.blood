@@ -7,7 +7,9 @@
 /// signature verification delegate to `win32_bcrypt.BcryptAppleFfi` (Apple
 /// `CommonCrypto` and `SecKeyVerifySignature`); ECDSA verification delegates to
 /// `Crypt32AppleFfi.cert_verify_ecdsa`; certificate chain trust delegates to
-/// `verify_chain_der` (`SecTrustEvaluateWithError` with `kSecPolicyAppleCodeSigning`).
+/// `verify_chain_der_at` (`SecTrustEvaluateWithError` with
+/// `SecPolicyCreateBasicX509()` plus explicit Authenticode EKU / `keyUsage`
+/// and optional RFC 3161 / PKCS#9 countersignature timestamp checks).
 namespace win32_crypt32
 
 /// `WINTRUST_ACTION_GENERIC_VERIFY_V2` (`{00AAC56B-CD44-11d0-8CC2-00C04FC295EE}`).
@@ -400,10 +402,379 @@ priv fn find_signer_cert(certs: [Vec<u8>], signer: ParsedSignerInfo) -> Option<u
     .None
 }
 
-priv fn find_attr_first_value(attrs: [ParsedAttribute], oid: str) -> Option<Vec<u8>> {
+priv fn find_unique_attr_single_value(attrs: [ParsedAttribute], oid: str) -> Option<Vec<u8>> {
+    let found: Option<Vec<u8>> = .None
     for a in attrs {
-        if a.oid == oid && !a.values.is_empty() {
-            return .Some(a.values[0].clone())
+        if a.oid == oid {
+            if a.values.len() != 1u64 || found.is_some() {
+                return .None
+            }
+            found = .Some(a.values[0].clone())
+        }
+    }
+    found
+}
+
+priv fn parse_key_usage_first_byte(ext_der: [u8]) -> Option<u8> {
+    let .Some(bs) = der_read_tlv(ext_der, 0u64, ext_der.len()) else { return .None }
+    if bs.tag != TAG_BIT_STRING || bs.val_end != ext_der.len() || bs.val_end <= bs.val_start {
+        return .None
+    }
+    let unused = ext_der[bs.val_start]
+    if unused > 7u8 {
+        return .None
+    }
+    if bs.val_end - bs.val_start == 1u64 {
+        return if unused == 0u8 { .Some(0u8) } else { .None }
+    }
+    .Some(ext_der[bs.val_start + 1u64])
+}
+
+priv fn eku_list_allows(oids: [str], req_eku: str) -> bool {
+    for o in oids {
+        if o == req_eku || o == OID_ANY_EXTENDED_KEY_USAGE {
+            return true
+        }
+    }
+    false
+}
+
+priv fn cert_has_exact_eku(tbs: ParsedTbsCert, want_eku: str) -> bool {
+    let .Some(eku_raw) = find_ext_value(tbs.extensions.view_of(), OID_ENHANCED_KEY_USAGE) else {
+        return false
+    }
+    let .Some(oids) = parse_oid_sequence(eku_raw.view_of()) else {
+        return false
+    }
+    for o in oids {
+        if o == want_eku {
+            return true
+        }
+    }
+    false
+}
+
+/// Enforce Windows Authenticode / TSA EKU and `keyUsage` constraints on the
+/// leaf certificate (`certs[0]`) and its resolved issuer path within
+/// `certs[1..]` and `anchors` (external system roots are verified by `SecTrust`).
+priv fn check_cert_purpose_chain(
+    certs: [Vec<u8>],
+    anchors: [Vec<u8>],
+    req_eku: str,
+    is_timestamp: bool,
+) -> bool {
+    if certs.is_empty() {
+        return false
+    }
+    let .Some(leaf_tbs) = parse_x509_tbs(certs[0].view_of()) else {
+        return false
+    }
+    // Leaf keyUsage (when present) must authorize digitalSignature (0x80),
+    // or nonRepudiation/contentCommitment (0x40) for RFC 3161 TSA certs.
+    if find_ext_value(leaf_tbs.extensions.view_of(), OID_KEY_USAGE) is .Some(ku_raw) {
+        let .Some(ku0) = parse_key_usage_first_byte(ku_raw.view_of()) else {
+            return false
+        }
+        let need_mask: u8 = if is_timestamp { 0xC0u8 } else { 0x80u8 }
+        if (ku0 & need_mask) == 0u8 {
+            return false
+        }
+    }
+    // Leaf EKU must explicitly include `req_eku` (or `anyExtendedKeyUsage`).
+    let .Some(leaf_eku_raw) = find_ext_value(leaf_tbs.extensions.view_of(), OID_ENHANCED_KEY_USAGE) else {
+        return false
+    }
+    let .Some(leaf_ekus) = parse_oid_sequence(leaf_eku_raw.view_of()) else {
+        return false
+    }
+    if !eku_list_allows(leaf_ekus.view_of(), req_eku) {
+        return false
+    }
+
+    // Build candidate issuer pool from embedded intermediates + pinned anchors.
+    let pool: Vec<Vec<u8>> = Vec.with_capacity((certs.len() - 1u64) + anchors.len())
+    for i in 1u64..certs.len() {
+        pool.push(certs[i].clone())
+    }
+    for a in anchors {
+        pool.push(a.clone())
+    }
+    let visited: Vec<u64> = Vec.new()
+    let cur_der = certs[0].clone()
+    let cur_tbs = leaf_tbs
+    for _ in 0u64..16u64 {
+        if cur_tbs.issuer_der.is_empty()
+            || slices_equal(cur_tbs.issuer_der.view_of(), cur_tbs.subject_der.view_of())
+        {
+            break
+        }
+        let self_match: Option<u64> = .None
+        let any_match: Option<u64> = .None
+        for j in 0u64..pool.len() {
+            if visited.contains(j) || slices_equal(pool[j].view_of(), cur_der.view_of()) {
+                continue
+            }
+            let .Some(ctbs) = parse_x509_tbs(pool[j].view_of()) else { continue }
+            if !slices_equal(ctbs.subject_der.view_of(), cur_tbs.issuer_der.view_of()) {
+                continue
+            }
+            if slices_equal(ctbs.issuer_der.view_of(), ctbs.subject_der.view_of()) {
+                self_match = .Some(j)
+                break
+            }
+            if any_match.is_none() {
+                any_match = .Some(j)
+            }
+        }
+        let next_idx = match self_match {
+            .Some(idx) => idx
+            .None => match any_match {
+                .Some(idx) => idx
+                .None => break
+            }
+        }
+        visited.push(next_idx)
+        let .Some(ntbs) = parse_x509_tbs(pool[next_idx].view_of()) else {
+            return false
+        }
+        if find_ext_value(ntbs.extensions.view_of(), OID_KEY_USAGE) is .Some(ku_raw) {
+            let .Some(ku0) = parse_key_usage_first_byte(ku_raw.view_of()) else {
+                return false
+            }
+            if (ku0 & 0x04u8) == 0u8 {
+                return false
+            }
+        }
+        if find_ext_value(ntbs.extensions.view_of(), OID_ENHANCED_KEY_USAGE) is .Some(eku_raw) {
+            let .Some(ekus) = parse_oid_sequence(eku_raw.view_of()) else {
+                return false
+            }
+            if !eku_list_allows(ekus.view_of(), req_eku) {
+                return false
+            }
+        }
+        cur_der = pool[next_idx].clone()
+        cur_tbs = ntbs
+    }
+    true
+}
+
+priv fn verify_signed_attrs_signature(
+    signer: ParsedSignerInfo,
+    cert_der: [u8],
+    tbs: ParsedTbsCert,
+    expected_content_type: Option<str>,
+    content_to_hash: [u8],
+) -> bool needs { Crypt32AppleFfi, win32_bcrypt.BcryptAppleFfi } {
+    if !signer.has_signed_attrs {
+        return false
+    }
+    let .Some((si_bc_alg, si_dlen)) = digest_oid_to_bcrypt_alg(signer.hash_alg_oid) else {
+        return false
+    }
+    if expected_content_type is .Some(want_ct) {
+        let .Some(ct_val) = find_unique_attr_single_value(signer.signed_attrs.view_of(), OID_PKCS9_CONTENT_TYPE) else {
+            return false
+        }
+        let .Some(ct_tlv) = der_read_tlv(ct_val.view_of(), 0u64, ct_val.len()) else {
+            return false
+        }
+        if ct_tlv.tag != TAG_OID || ct_tlv.val_end != ct_val.len() {
+            return false
+        }
+        let .Some(got_ct) = der_decode_oid(ct_val.view_range(ct_tlv.val_start, ct_tlv.val_end)) else {
+            return false
+        }
+        if got_ct != want_ct {
+            return false
+        }
+    }
+    let .Some(md_val) = find_unique_attr_single_value(signer.signed_attrs.view_of(), OID_PKCS9_MESSAGE_DIGEST) else {
+        return false
+    }
+    let .Some(md_tlv) = der_read_tlv(md_val.view_of(), 0u64, md_val.len()) else {
+        return false
+    }
+    if md_tlv.tag != TAG_OCTET_STRING || md_tlv.val_end != md_val.len() {
+        return false
+    }
+    let .Some(computed_md) = bcrypt_hash_oneshot(si_bc_alg, si_dlen, content_to_hash) else {
+        return false
+    }
+    if !consttime_eq_slices(computed_md.view_of(), md_val.view_range(md_tlv.val_start, md_tlv.val_end)) {
+        return false
+    }
+    if signer.signed_attrs_raw.len() < 2u64 || signer.signed_attrs_raw[0] != 0xA0u8 {
+        return false
+    }
+    let set_encoded = signer.signed_attrs_raw.clone()
+    set_encoded[0] = TAG_SET
+    let .Some(sig_digest) = bcrypt_hash_oneshot(si_bc_alg, si_dlen, set_encoded.view_of()) else {
+        return false
+    }
+    verify_signer_signature(
+        cert_der,
+        tbs,
+        signer.hash_alg_oid,
+        signer.sig_alg_oid,
+        sig_digest.view_of(),
+        signer.encrypted_hash.view_of(),
+    ) == 0i32
+}
+
+priv fn parse_tst_info(der: [u8]) -> Option<(str, Vec<u8>, i64)> {
+    let .Some(seq) = der_read_tlv(der, 0u64, der.len()) else { return .None }
+    if seq.tag != TAG_SEQUENCE || seq.val_end != der.len() { return .None }
+    let .Some(ver) = der_read_tlv(der, seq.val_start, seq.val_end) else { return .None }
+    if ver.tag != TAG_INTEGER || ver.val_end - ver.val_start != 1u64 || der[ver.val_start] != 1u8 {
+        return .None
+    }
+    let .Some(pol) = der_read_tlv(der, ver.val_end, seq.val_end) else { return .None }
+    if pol.tag != TAG_OID { return .None }
+    let .Some(mi) = der_read_tlv(der, pol.val_end, seq.val_end) else { return .None }
+    if mi.tag != TAG_SEQUENCE { return .None }
+    let .Some((alg_oid, _, after_alg)) = parse_alg_id(der, mi.val_start, mi.val_end) else { return .None }
+    let .Some(dig) = der_read_tlv(der, after_alg, mi.val_end) else { return .None }
+    if dig.tag != TAG_OCTET_STRING || dig.val_end != mi.val_end || dig.val_end <= dig.val_start {
+        return .None
+    }
+    let .Some(ser) = der_read_tlv(der, mi.val_end, seq.val_end) else { return .None }
+    if ser.tag != TAG_INTEGER { return .None }
+    let .Some(gt) = der_read_tlv(der, ser.val_end, seq.val_end) else { return .None }
+    if gt.tag != TAG_GEN_TIME { return .None }
+    let ft = parse_asn1_time_filetime(gt, der)
+    let .Some(unix_secs) = filetime_to_unix_secs(ft) else { return .None }
+    .Some((move alg_oid, der_copy_slice(der, dig.val_start, dig.val_end), unix_secs))
+}
+
+priv fn verify_tsa_chain_at(
+    tsa_leaf: [u8],
+    ts_certs: [Vec<u8>],
+    outer_certs: [Vec<u8>],
+    anchors: [Vec<u8>],
+    anchors_only: bool,
+    allow_network: bool,
+    unix_secs: i64,
+) -> bool needs { Crypt32AppleFfi } {
+    let chain: Vec<Vec<u8>> = Vec.new()
+    let leaf_vec = der_copy_slice(tsa_leaf, 0u64, tsa_leaf.len())
+    chain.push(leaf_vec)
+    for c in ts_certs {
+        if chain.len() >= C32_MAX_CHAIN { break }
+        if !slices_equal(c.view_of(), tsa_leaf) {
+            chain.push(c.clone())
+        }
+    }
+    for c in outer_certs {
+        if chain.len() >= C32_MAX_CHAIN { break }
+        if !slices_equal(c.view_of(), tsa_leaf) {
+            chain.push(c.clone())
+        }
+    }
+    let opts = ChainVerifyOptions {
+        use_timestamp: true
+        anchors_only
+        allow_network
+    }
+    match (try verify_chain_der_at(chain.view_of(), anchors, .None, .Some(unix_secs), opts)) {
+        .Ok(v) => v.trusted
+        .Err(_) => false
+    }
+}
+
+/// Verify an optional RFC 3161 (`1.3.6.1.4.1.311.3.3.1`) or legacy PKCS#9
+/// (`1.2.840.113549.1.9.6`) countersignature timestamp over `outer_sig_bytes`,
+/// returning its verified UTC Unix timestamp only when the signature, digest
+/// binding, and TSA certificate chain (with `timeStamping` EKU) all succeed.
+priv fn extract_verified_timestamp_unix(
+    unsigned_attrs: [ParsedAttribute],
+    outer_sig_bytes: [u8],
+    outer_certs: [Vec<u8>],
+    anchors: [Vec<u8>],
+    anchors_only: bool,
+    allow_network: bool,
+) -> Option<i64> needs { Crypt32AppleFfi, win32_bcrypt.BcryptAppleFfi } {
+    if outer_sig_bytes.is_empty() {
+        return .None
+    }
+    for attr in unsigned_attrs {
+        if attr.oid == OID_RFC3161_COUNTER_SIGN && !attr.values.is_empty() {
+            let .Some(ts_msg) = parse_cms_content_info(attr.values[0].view_of()) else { continue }
+            if ts_msg.msg_type != CMSG_SIGNED
+                || ts_msg.inner_content_type_oid != OID_TST_INFO
+                || !ts_msg.has_content
+                || ts_msg.signers.is_empty()
+            {
+                continue
+            }
+            let .Some((mi_alg_oid, mi_digest, unix_secs)) = parse_tst_info(ts_msg.content.view_of()) else { continue }
+            let .Some((mi_bc, mi_dlen)) = digest_oid_to_bcrypt_alg(mi_alg_oid) else { continue }
+            if mi_digest.len() != mi_dlen { continue }
+            let .Some(sig_hash) = bcrypt_hash_oneshot(mi_bc, mi_dlen, outer_sig_bytes) else { continue }
+            if !consttime_eq_slices(sig_hash.view_of(), mi_digest.view_of()) { continue }
+
+            let ts_signer = ts_msg.signers[0]
+            let tsa_leaf_opt: Option<Vec<u8>> = match find_signer_cert(ts_msg.certs.view_of(), ts_signer) {
+                .Some(idx) => .Some(ts_msg.certs[idx].clone())
+                .None => match find_signer_cert(outer_certs, ts_signer) {
+                    .Some(idx) => .Some(outer_certs[idx].clone())
+                    .None => .None
+                }
+            }
+            let .Some(tsa_leaf) = tsa_leaf_opt else { continue }
+            let .Some(tsa_tbs) = parse_x509_tbs(tsa_leaf.view_of()) else { continue }
+            if !verify_signed_attrs_signature(
+                ts_signer,
+                tsa_leaf.view_of(),
+                tsa_tbs,
+                .Some(OID_TST_INFO),
+                ts_msg.content_inner_value.view_of(),
+            ) {
+                continue
+            }
+            if verify_tsa_chain_at(
+                tsa_leaf.view_of(),
+                ts_msg.certs.view_of(),
+                outer_certs,
+                anchors,
+                anchors_only,
+                allow_network,
+                unix_secs,
+            ) {
+                return .Some(unix_secs)
+            }
+        } else if attr.oid == OID_PKCS9_COUNTER_SIGN && !attr.values.is_empty() {
+            let raw = attr.values[0].view_of()
+            let .Some(cs) = parse_signer_info_tlv(raw, 0u64, raw.len()) else { continue }
+            let .Some(st_val) = find_unique_attr_single_value(cs.signed_attrs.view_of(), OID_PKCS9_SIGNING_TIME) else { continue }
+            let .Some(st_tlv) = der_read_tlv(st_val.view_of(), 0u64, st_val.len()) else { continue }
+            if st_tlv.val_end != st_val.len() { continue }
+            let ft = parse_asn1_time_filetime(st_tlv, st_val.view_of())
+            let .Some(unix_secs) = filetime_to_unix_secs(ft) else { continue }
+            let .Some(tsa_idx) = find_signer_cert(outer_certs, cs) else { continue }
+            let tsa_leaf = outer_certs[tsa_idx].clone()
+            let .Some(tsa_tbs) = parse_x509_tbs(tsa_leaf.view_of()) else { continue }
+            if !verify_signed_attrs_signature(
+                cs,
+                tsa_leaf.view_of(),
+                tsa_tbs,
+                .None,
+                outer_sig_bytes,
+            ) {
+                continue
+            }
+            let empty_ts: Vec<Vec<u8>> = Vec.new()
+            if verify_tsa_chain_at(
+                tsa_leaf.view_of(),
+                empty_ts.view_of(),
+                outer_certs,
+                anchors,
+                anchors_only,
+                allow_network,
+                unix_secs,
+            ) {
+                return .Some(unix_secs)
+            }
         }
     }
     .None
@@ -530,6 +901,7 @@ priv fn verify_pe_authenticode(
     anchors: [Vec<u8>],
     anchors_only: bool,
     allow_network: bool,
+    lifetime_signing: bool,
 ) -> AuthenticodeResult needs { Crypt32AppleFfi, win32_bcrypt.BcryptAppleFfi } {
     let layout = match parse_pe_auth_layout(bytes) {
         .Ok(l) => l
@@ -592,142 +964,36 @@ priv fn verify_pe_authenticode(
         }
     }
 
-    let .Some((si_bc_alg, si_dlen)) = digest_oid_to_bcrypt_alg(signer.hash_alg_oid) else {
-        return AuthenticodeResult {
-            status: TRUST_E_BAD_DIGEST
-            digest_alg_oid: pe_alg_oid
-            pe_digest: computed_pe_digest
-            signer_cert_der
-            chain_trusted: false
-        }
-    }
+    let effective_lifetime = lifetime_signing || cert_has_exact_eku(signer_tbs, OID_KP_LIFETIME_SIGNING)
 
-    // Authenticode requires authenticated attributes containing contentType + messageDigest
-    // (or, if absent, signs the inner SpcIndirectDataContent value octets directly).
-    let sig_digest: Vec<u8> = if signer.has_signed_attrs {
-        let .Some(ct_val) = find_attr_first_value(signer.signed_attrs.view_of(), OID_PKCS9_CONTENT_TYPE) else {
-            return AuthenticodeResult {
-                status: TRUST_E_BAD_DIGEST
-                digest_alg_oid: pe_alg_oid
-                pe_digest: computed_pe_digest
-                signer_cert_der
-                chain_trusted: false
-            }
-        }
-        let .Some(ct_tlv) = der_read_tlv(ct_val.view_of(), 0u64, ct_val.len()) else {
-            return AuthenticodeResult {
-                status: TRUST_E_BAD_DIGEST
-                digest_alg_oid: pe_alg_oid
-                pe_digest: computed_pe_digest
-                signer_cert_der
-                chain_trusted: false
-            }
-        }
-        if ct_tlv.tag != TAG_OID
-            || der_decode_oid(ct_val.view_range(ct_tlv.val_start, ct_tlv.val_end)) != .Some(OID_SPC_INDIRECT_DATA)
-        {
-            return AuthenticodeResult {
-                status: TRUST_E_BAD_DIGEST
-                digest_alg_oid: pe_alg_oid
-                pe_digest: computed_pe_digest
-                signer_cert_der
-                chain_trusted: false
-            }
-        }
-        let .Some(md_val) = find_attr_first_value(signer.signed_attrs.view_of(), OID_PKCS9_MESSAGE_DIGEST) else {
-            return AuthenticodeResult {
-                status: TRUST_E_BAD_DIGEST
-                digest_alg_oid: pe_alg_oid
-                pe_digest: computed_pe_digest
-                signer_cert_der
-                chain_trusted: false
-            }
-        }
-        let .Some(md_tlv) = der_read_tlv(md_val.view_of(), 0u64, md_val.len()) else {
-            return AuthenticodeResult {
-                status: TRUST_E_BAD_DIGEST
-                digest_alg_oid: pe_alg_oid
-                pe_digest: computed_pe_digest
-                signer_cert_der
-                chain_trusted: false
-            }
-        }
-        if md_tlv.tag != TAG_OCTET_STRING {
-            return AuthenticodeResult {
-                status: TRUST_E_BAD_DIGEST
-                digest_alg_oid: pe_alg_oid
-                pe_digest: computed_pe_digest
-                signer_cert_der
-                chain_trusted: false
-            }
-        }
-        let attr_md = md_val.view_range(md_tlv.val_start, md_tlv.val_end)
-        let .Some(spc_md) = bcrypt_hash_oneshot(si_bc_alg, si_dlen, msg.content_inner_value.view_of()) else {
-            return AuthenticodeResult {
-                status: TRUST_E_BAD_DIGEST
-                digest_alg_oid: pe_alg_oid
-                pe_digest: computed_pe_digest
-                signer_cert_der
-                chain_trusted: false
-            }
-        }
-        if !consttime_eq_slices(spc_md.view_of(), attr_md) {
-            return AuthenticodeResult {
-                status: TRUST_E_BAD_DIGEST
-                digest_alg_oid: pe_alg_oid
-                pe_digest: computed_pe_digest
-                signer_cert_der
-                chain_trusted: false
-            }
-        }
-        if signer.signed_attrs_raw.len() < 2u64 || signer.signed_attrs_raw[0] != 0xA0u8 {
-            return AuthenticodeResult {
-                status: TRUST_E_BAD_DIGEST
-                digest_alg_oid: pe_alg_oid
-                pe_digest: computed_pe_digest
-                signer_cert_der
-                chain_trusted: false
-            }
-        }
-        // Re-tag [0] IMPLICIT (0xA0) -> SET OF (0x31) preserving exact DER octets.
-        let set_encoded = signer.signed_attrs_raw.clone()
-        set_encoded[0] = TAG_SET
-        match bcrypt_hash_oneshot(si_bc_alg, si_dlen, set_encoded.view_of()) {
-            .Some(d) => d
-            .None => return AuthenticodeResult {
-                status: TRUST_E_BAD_DIGEST
-                digest_alg_oid: pe_alg_oid
-                pe_digest: computed_pe_digest
-                signer_cert_der
-                chain_trusted: false
-            }
-        }
-    } else {
-        return AuthenticodeResult {
-            status: TRUST_E_BAD_DIGEST
-            digest_alg_oid: pe_alg_oid
-            pe_digest: computed_pe_digest
-            signer_cert_der
-            chain_trusted: false
-        }
-    }
-
-    let sig_rc = verify_signer_signature(
+    // Authenticode requires unique authenticated contentType + messageDigest attributes.
+    if !verify_signed_attrs_signature(
+        signer,
         signer_cert_der.view_of(),
         signer_tbs,
-        signer.hash_alg_oid,
-        signer.sig_alg_oid,
-        sig_digest.view_of(),
-        signer.encrypted_hash.view_of(),
-    )
-    if sig_rc != 0i32 {
+        .Some(OID_SPC_INDIRECT_DATA),
+        msg.content_inner_value.view_of(),
+    ) {
         return AuthenticodeResult {
-            status: sig_rc
+            status: TRUST_E_BAD_DIGEST
             digest_alg_oid: pe_alg_oid
             pe_digest: computed_pe_digest
             signer_cert_der
             chain_trusted: false
         }
+    }
+
+    let verify_unix: Option<i64> = if effective_lifetime {
+        .None
+    } else {
+        extract_verified_timestamp_unix(
+            signer.unsigned_attrs.view_of(),
+            signer.encrypted_hash.view_of(),
+            msg.certs.view_of(),
+            anchors,
+            anchors_only,
+            allow_network,
+        )
     }
 
     let chain_certs: Vec<Vec<u8>> = Vec.with_capacity(msg.certs.len())
@@ -742,7 +1008,7 @@ priv fn verify_pe_authenticode(
         anchors_only
         allow_network
     }
-    let verdict = match (try verify_chain_der(chain_certs.view_of(), anchors, .None, opts)) {
+    let verdict = match (try verify_chain_der_at(chain_certs.view_of(), anchors, .None, verify_unix, opts)) {
         .Ok(v) => v
         .Err(_) => return AuthenticodeResult {
             status: TRUST_E_SUBJECT_NOT_TRUSTED

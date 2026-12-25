@@ -8,9 +8,9 @@
 /// `CommonKeyDerivation`, `memset_s`, and `timingsafe_bcmp`).
 /// Unaudited Blood cryptographic and TLS packages are never imported.
 ///
-/// AES-GCM and AES-CCM are honestly rejected with `STATUS_NOT_SUPPORTED`
-/// because public `CommonCrypto` headers do not expose authenticated GCM/CCM
-/// modes. MD5 and SHA-1 are supported strictly for legacy Windows binary
+/// AES-GCM-128/192/256 (NIST SP 800-38D) is implemented in `gcm.blood` over
+/// `CommonCrypto` AES-ECB, branchless GF(2^128) GHASH, and `timingsafe_bcmp`.
+/// AES-CCM remains honestly rejected with `STATUS_NOT_SUPPORTED`. MD5 and SHA-1 are supported strictly for legacy Windows binary
 /// compatibility and must not be used for new security-sensitive contexts.
 ///
 /// State is completely instance-scoped in `BcryptState` (zero new
@@ -118,6 +118,7 @@ pub const BCRYPT_BLOCK_LENGTH: str = "BlockLength"
 pub const BCRYPT_KEY_LENGTH: str = "KeyLength"
 pub const BCRYPT_KEY_STRENGTH: str = "KeyStrength"
 pub const BCRYPT_KEY_LENGTHS: str = "KeyLengths"
+pub const BCRYPT_AUTH_TAG_LENGTH: str = "AuthTagLength"
 pub const BCRYPT_BLOCK_SIZE_LIST: str = "BlockSizeList"
 pub const BCRYPT_IS_REUSABLE_HASH: str = "IsReusableHash"
 
@@ -213,10 +214,17 @@ priv fn ChainMode.shim_id(m: ChainMode) -> i32 {
     }
 }
 
+priv fn ChainMode.native_shim_id(m: ChainMode) -> i32 {
+    match m {
+        .Gcm => SHIM_MODE_ECB
+        _ => m.shim_id()
+    }
+}
+
 priv fn ChainMode.is_supported(m: ChainMode) -> bool {
     match m {
-        .Ecb | .Cbc | .Ctr => true
-        .Ccm | .Gcm => false
+        .Ecb | .Cbc | .Ctr | .Gcm => true
+        .Ccm => false
     }
 }
 
@@ -898,6 +906,13 @@ pub fn bcrypt_get_property(
                 .Aes => write_prop_wstr(alg.mode.name(), pb_output, cb_output, pcb_result)
                 _ => STATUS_NOT_SUPPORTED
             }
+            "AuthTagLength" => match alg.kind {
+                .Aes => match alg.mode {
+                    .Ccm => STATUS_NOT_SUPPORTED
+                    _ => write_prop_key_lengths(12, 16, 1, pb_output, cb_output, pcb_result)
+                }
+                _ => STATUS_NOT_SUPPORTED
+            }
             _ => STATUS_NOT_SUPPORTED
         }
         .Hash(h) => match prop {
@@ -916,6 +931,10 @@ pub fn bcrypt_get_property(
             "KeyLengths" => write_prop_key_lengths(128, 256, 64, pb_output, cb_output, pcb_result)
             "BlockSizeList" => write_prop_u32(BCRYPT_AES_BLOCK_LENGTH, pb_output, cb_output, pcb_result)
             "ChainingMode" => write_prop_wstr(k.mode.name(), pb_output, cb_output, pcb_result)
+            "AuthTagLength" => match k.mode {
+                .Ccm => STATUS_NOT_SUPPORTED
+                _ => write_prop_key_lengths(12, 16, 1, pb_output, cb_output, pcb_result)
+            }
             _ => STATUS_NOT_SUPPORTED
         }
         .RsaPubKey(rk) => match prop {
@@ -936,7 +955,7 @@ pub fn bcrypt_get_property(
 /// `BCryptSetProperty(hObject, pszProperty, pbInput, cbInput, dwFlags) -> NTSTATUS`.
 ///
 /// Only `ChainingMode` on AES algorithm and key handles is mutable.
-/// `ChainingModeGCM`, `ChainingModeCCM`, and `ChainingModeCFB` return `STATUS_NOT_SUPPORTED`.
+/// `ChainingModeCCM` and `ChainingModeCFB` return `STATUS_NOT_SUPPORTED`.
 pub fn bcrypt_set_property(
     mut st: BcryptState,
     h_object: u64,
@@ -967,7 +986,8 @@ pub fn bcrypt_set_property(
         "ChainingModeECB" => .Ecb
         "ChainingModeCBC" => .Cbc
         "ChainingModeCTR" => .Ctr
-        "ChainingModeGCM" | "ChainingModeCCM" | "ChainingModeCFB" | "ChainingModeN/A" => {
+        "ChainingModeGCM" => .Gcm
+        "ChainingModeCCM" | "ChainingModeCFB" | "ChainingModeN/A" => {
             return STATUS_NOT_SUPPORTED
         }
         _ => return STATUS_NOT_SUPPORTED
@@ -989,7 +1009,7 @@ pub fn bcrypt_set_property(
             STATUS_SUCCESS
         }
         .Key(k) => {
-            let rc = BcryptAppleFfi.cipher_set_mode(k.native_handle, new_mode.shim_id())
+            let rc = BcryptAppleFfi.cipher_set_mode(k.native_handle, new_mode.native_shim_id())
             if rc != SHIM_OK {
                 return shim_err_to_status(rc)
             }
@@ -1295,7 +1315,7 @@ pub fn bcrypt_generate_symmetric_key(
     let n = cb_secret.to_u64()
     port_guest_mem.GuestMemSys.read_into(pb_secret, mut key_buf[0..n], n)
     let native_h: u64 = 0
-    let rc = BcryptAppleFfi.cipher_create(SHIM_CIPHER_AES, alg.mode.shim_id(), key_buf[0..n], cb_secret, mut native_h)
+    let rc = BcryptAppleFfi.cipher_create(SHIM_CIPHER_AES, alg.mode.native_shim_id(), key_buf[0..n], cb_secret, mut native_h)
     BcryptAppleFfi.zero(mut key_buf[0..32], 32)
     if rc != SHIM_OK {
         return shim_err_to_status(rc)
@@ -1491,17 +1511,32 @@ priv fn bcrypt_crypt_common(
     if (pb_input == 0 && cb_input != 0) || (pb_iv == 0 && cb_iv != 0) || (pb_output == 0 && cb_output != 0) {
         return STATUS_INVALID_PARAMETER
     }
-    if p_padding_info != 0 {
-        return STATUS_NOT_SUPPORTED
-    }
-    if (dw_flags & (std.u32.MAX ^ BCRYPT_BLOCK_PADDING)) != 0 {
-        return STATUS_INVALID_PARAMETER
-    }
     let .Some(entry) = resolve_key(st, h_key) else {
         return STATUS_INVALID_HANDLE
     }
     if !entry.mode.is_supported() {
         return STATUS_NOT_SUPPORTED
+    }
+    if entry.mode is .Gcm {
+        return bcrypt_gcm_crypt(
+            is_encrypt,
+            entry.native_handle,
+            pb_input,
+            cb_input,
+            p_padding_info,
+            pb_iv,
+            cb_iv,
+            pb_output,
+            cb_output,
+            pcb_result,
+            dw_flags,
+        )
+    }
+    if p_padding_info != 0 {
+        return STATUS_NOT_SUPPORTED
+    }
+    if (dw_flags & (std.u32.MAX ^ BCRYPT_BLOCK_PADDING)) != 0 {
+        return STATUS_INVALID_PARAMETER
     }
     let pkcs7 = (dw_flags & BCRYPT_BLOCK_PADDING) != 0
     if (entry.mode is .Ctr) && pkcs7 {

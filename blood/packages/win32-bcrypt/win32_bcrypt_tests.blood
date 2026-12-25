@@ -516,16 +516,18 @@ test "aes cbc no-pad pkcs7 iv chaining ctr and error handling" {
         assert bcrypt_encrypt(st, hk, pt_va, 16, page + 900, iv_va, 16, ct_va, 16, res_va, 0) == STATUS_NOT_SUPPORTED
         assert bcrypt_destroy_key(mut st, hk) == STATUS_SUCCESS
 
-        // AES-GCM and AES-CCM return honest STATUS_NOT_SUPPORTED everywhere.
+        // AES-GCM succeeds (implemented over AES-ECB + GHASH); AES-CCM remains STATUS_NOT_SUPPORTED.
         let _ = write_guest_wstr(str_va, BCRYPT_AES_ALGORITHM)
         assert bcrypt_open_algorithm_provider(mut st, ph_alg, str_va, 0, 0) == STATUS_SUCCESS
         let h_aes = port_guest_mem.GuestMemSys.rd_u64(ph_alg)
         let _ = write_guest_wstr(str_va, BCRYPT_CHAINING_MODE)
         let gcm_bytes = write_guest_wstr(val_va, BCRYPT_CHAIN_MODE_GCM)
-        assert bcrypt_set_property(mut st, h_aes, str_va, val_va, gcm_bytes, 0) == STATUS_NOT_SUPPORTED
+        assert bcrypt_set_property(mut st, h_aes, str_va, val_va, gcm_bytes, 0) == STATUS_SUCCESS
         let ccm_bytes = write_guest_wstr(val_va, BCRYPT_CHAIN_MODE_CCM)
         assert bcrypt_set_property(mut st, h_aes, str_va, val_va, ccm_bytes, 0) == STATUS_NOT_SUPPORTED
-        assert bcrypt_generate_symmetric_key(mut st, BCRYPT_AES_GCM_ALG_HANDLE, ph_key, 0, 0, key_va, 16, 0) == STATUS_NOT_SUPPORTED
+        assert bcrypt_generate_symmetric_key(mut st, BCRYPT_AES_GCM_ALG_HANDLE, ph_key, 0, 0, key_va, 16, 0) == STATUS_SUCCESS
+        let hk_gcm = port_guest_mem.GuestMemSys.rd_u64(ph_key)
+        assert bcrypt_destroy_key(mut st, hk_gcm) == STATUS_SUCCESS
         assert bcrypt_generate_symmetric_key(mut st, BCRYPT_AES_CCM_ALG_HANDLE, ph_key, 0, 0, key_va, 16, 0) == STATUS_NOT_SUPPORTED
 
         let raw_key: [u8; 16] = [0u8; 16]

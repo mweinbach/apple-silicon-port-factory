@@ -176,6 +176,8 @@ static int32_t verify_chain_impl(
     uint32_t hostname_len,
     uint32_t anchors_only,
     uint32_t flags,
+    uint32_t has_verify_time,
+    int64_t verify_unix_secs,
     uint32_t *out_trusted,
     int32_t *out_osstatus
 ) {
@@ -222,6 +224,7 @@ static int32_t verify_chain_impl(
     CFStringRef host_cf = NULL;
     SecPolicyRef policy = NULL;
     SecTrustRef trust = NULL;
+    CFDateRef verify_date = NULL;
     CFErrorRef eval_err = NULL;
 
     rc = aspf_c32_priv_build_cert_array(ders, lens, count, &cert_arr);
@@ -243,12 +246,12 @@ static int32_t verify_chain_impl(
         }
     }
 
-    if ((flags & ASPF_C32_VERIFY_CODESIGN) != 0u) {
-        /* Available on macOS 10.7+ and iOS 7.0+. */
-        policy = SecPolicyCreateWithProperties(kSecPolicyAppleCodeSigning, NULL);
-    } else if ((flags & ASPF_C32_VERIFY_TIMESTAMP) != 0u) {
-        /* Available on macOS 10.8+ and iOS 7.0+. */
-        policy = SecPolicyCreateWithProperties(kSecPolicyAppleTimeStamping, NULL);
+    if ((flags & (ASPF_C32_VERIFY_CODESIGN | ASPF_C32_VERIFY_TIMESTAMP)) != 0u) {
+        /* Available on macOS 10.6+ and iOS 2.0+. Use Basic X.509 instead of
+         * Apple's proprietary kSecPolicyAppleCodeSigning / kSecPolicyAppleTimeStamping
+         * so Windows Authenticode and TSA chains validate against standard X.509
+         * anchors; leaf/chain EKU and keyUsage are enforced explicitly in Blood. */
+        policy = SecPolicyCreateBasicX509();
     } else if ((flags & ASPF_C32_VERIFY_SSL) != 0u || host_cf != NULL) {
         policy = SecPolicyCreateSSL(true, host_cf);
     } else {
@@ -311,6 +314,20 @@ static int32_t verify_chain_impl(
         goto cleanup;
     }
 
+    if (has_verify_time != 0u) {
+        CFTimeInterval abs_time = (CFTimeInterval)verify_unix_secs - kCFAbsoluteTimeIntervalSince1970;
+        verify_date = CFDateCreate(kCFAllocatorDefault, abs_time);
+        if (verify_date == NULL) {
+            rc = ASPF_C32_ERR_NOMEM;
+            goto cleanup;
+        }
+        status = SecTrustSetVerifyDate(trust, verify_date);
+        if (status != errSecSuccess) {
+            rc = ASPF_C32_ERR_INTERNAL;
+            goto cleanup;
+        }
+    }
+
     bool trusted = SecTrustEvaluateWithError(trust, &eval_err);
     *out_trusted = trusted ? 1u : 0u;
     if (out_osstatus != NULL) {
@@ -332,6 +349,9 @@ static int32_t verify_chain_impl(
 cleanup:
     if (eval_err != NULL) {
         CFRelease(eval_err);
+    }
+    if (verify_date != NULL) {
+        CFRelease(verify_date);
     }
     if (trust != NULL) {
         CFRelease(trust);
@@ -590,11 +610,11 @@ int32_t aspf_c32_verify_chain(
     uint32_t flags = (hostname_len > 0u) ? ASPF_C32_VERIFY_SSL : 0u;
     return verify_chain_impl(
         ders, lens, count, anchors, anchor_lens, anchor_count,
-        hostname, hostname_len, anchors_only, flags, out_trusted, NULL
+        hostname, hostname_len, anchors_only, flags, 0u, 0, out_trusted, NULL
     );
 }
 
-int32_t aspf_c32_verify_chain_flat(
+int32_t aspf_c32_verify_chain_flat_at(
     const uint8_t *certs_blob,
     uint32_t certs_blob_len,
     const uint32_t *cert_lens,
@@ -607,6 +627,8 @@ int32_t aspf_c32_verify_chain_flat(
     uint32_t hostname_len,
     uint32_t anchors_only,
     uint32_t flags,
+    uint32_t has_verify_time,
+    int64_t verify_unix_secs,
     uint32_t *out_trusted,
     int32_t *out_osstatus
 ) {
@@ -640,7 +662,31 @@ int32_t aspf_c32_verify_chain_flat(
         (anchor_count > 0u) ? anchor_ptrs : NULL,
         (anchor_count > 0u) ? anchor_lens : NULL,
         anchor_count, hostname, hostname_len, anchors_only, flags,
-        out_trusted, out_osstatus
+        has_verify_time, verify_unix_secs, out_trusted, out_osstatus
+    );
+}
+
+int32_t aspf_c32_verify_chain_flat(
+    const uint8_t *certs_blob,
+    uint32_t certs_blob_len,
+    const uint32_t *cert_lens,
+    uint32_t cert_count,
+    const uint8_t *anchors_blob,
+    uint32_t anchors_blob_len,
+    const uint32_t *anchor_lens,
+    uint32_t anchor_count,
+    const char *hostname,
+    uint32_t hostname_len,
+    uint32_t anchors_only,
+    uint32_t flags,
+    uint32_t *out_trusted,
+    int32_t *out_osstatus
+) {
+    return aspf_c32_verify_chain_flat_at(
+        certs_blob, certs_blob_len, cert_lens, cert_count,
+        anchors_blob, anchors_blob_len, anchor_lens, anchor_count,
+        hostname, hostname_len, anchors_only, flags,
+        0u, 0, out_trusted, out_osstatus
     );
 }
 
@@ -1230,6 +1276,21 @@ int32_t aspf_c32_verify_chain(
     (void)ders; (void)lens; (void)count; (void)anchors; (void)anchor_lens; (void)anchor_count;
     (void)hostname; (void)hostname_len; (void)anchors_only;
     if (out_trusted != NULL) { *out_trusted = 0u; }
+    return ASPF_C32_ERR_UNSUPPORTED;
+}
+
+int32_t aspf_c32_verify_chain_flat_at(
+    const uint8_t *certs_blob, uint32_t certs_blob_len, const uint32_t *cert_lens, uint32_t cert_count,
+    const uint8_t *anchors_blob, uint32_t anchors_blob_len, const uint32_t *anchor_lens, uint32_t anchor_count,
+    const char *hostname, uint32_t hostname_len, uint32_t anchors_only, uint32_t flags,
+    uint32_t has_verify_time, int64_t verify_unix_secs, uint32_t *out_trusted, int32_t *out_osstatus
+) {
+    (void)certs_blob; (void)certs_blob_len; (void)cert_lens; (void)cert_count;
+    (void)anchors_blob; (void)anchors_blob_len; (void)anchor_lens; (void)anchor_count;
+    (void)hostname; (void)hostname_len; (void)anchors_only; (void)flags;
+    (void)has_verify_time; (void)verify_unix_secs;
+    if (out_trusted != NULL) { *out_trusted = 0u; }
+    if (out_osstatus != NULL) { *out_osstatus = 0; }
     return ASPF_C32_ERR_UNSUPPORTED;
 }
 

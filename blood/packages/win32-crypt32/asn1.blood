@@ -28,8 +28,16 @@ pub const OID_PKCS7_DATA: str = "1.2.840.113549.1.7.1"
 pub const OID_PKCS7_SIGNED_DATA: str = "1.2.840.113549.1.7.2"
 pub const OID_PKCS9_CONTENT_TYPE: str = "1.2.840.113549.1.9.3"
 pub const OID_PKCS9_MESSAGE_DIGEST: str = "1.2.840.113549.1.9.4"
+pub const OID_PKCS9_SIGNING_TIME: str = "1.2.840.113549.1.9.5"
+pub const OID_PKCS9_COUNTER_SIGN: str = "1.2.840.113549.1.9.6"
+pub const OID_TST_INFO: str = "1.2.840.113549.1.9.16.1.4"
 pub const OID_SPC_INDIRECT_DATA: str = "1.3.6.1.4.1.311.2.1.4"
+pub const OID_RFC3161_COUNTER_SIGN: str = "1.3.6.1.4.1.311.3.3.1"
+pub const OID_KP_LIFETIME_SIGNING: str = "1.3.6.1.4.1.311.10.3.13"
+pub const OID_KP_CODE_SIGNING: str = "1.3.6.1.5.5.7.3.3"
+pub const OID_KP_TIME_STAMPING: str = "1.3.6.1.5.5.7.3.8"
 pub const OID_ENHANCED_KEY_USAGE: str = "2.5.29.37"
+pub const OID_ANY_EXTENDED_KEY_USAGE: str = "2.5.29.37.0"
 pub const OID_SUBJECT_ALT_NAME2: str = "2.5.29.17"
 pub const OID_SUBJECT_KEY_IDENTIFIER: str = "2.5.29.14"
 pub const OID_KEY_USAGE: str = "2.5.29.15"
@@ -282,7 +290,17 @@ priv fn parse_asn1_time_filetime(tlv: DerTlv, data: [u8]) -> u64 {
         let .Some(s) = parse_2digits(slice, 10) else { return 0 }
         return ymdhms_to_filetime(y, mo, d, h, mi, s) ?? 0
     }
-    if tlv.tag == TAG_GEN_TIME && slice.len() == 15 && slice[14] == 'Z' {
+    if tlv.tag == TAG_GEN_TIME && slice.len() >= 15 && slice[slice.len() - 1] == 'Z' {
+        if slice.len() > 15 {
+            if slice[14] != '.' || slice.len() < 17 || slice.len() > 25 {
+                return 0
+            }
+            for fi in 15u64..(slice.len() - 1) {
+                if slice[fi] < '0' || slice[fi] > '9' {
+                    return 0
+                }
+            }
+        }
         let .Some(c) = parse_2digits(slice, 0) else { return 0 }
         let .Some(yy) = parse_2digits(slice, 2) else { return 0 }
         let y = (c * 100u32) + yy
@@ -294,6 +312,19 @@ priv fn parse_asn1_time_filetime(tlv: DerTlv, data: [u8]) -> u64 {
         return ymdhms_to_filetime(y, mo, d, h, mi, s) ?? 0
     }
     0
+}
+
+priv const FILETIME_UNIX_EPOCH: u64 = 116_444_736_000_000_000
+
+priv fn filetime_to_unix_secs(ft: u64) -> Option<i64> {
+    if ft < FILETIME_UNIX_EPOCH {
+        return .None
+    }
+    let secs = (ft - FILETIME_UNIX_EPOCH) / 10_000_000u64
+    if secs > std.i64.MAX.cast_unsigned() {
+        return .None
+    }
+    .Some(secs.cast_signed())
 }
 
 /// Convert a DER big-endian signed INTEGER payload to Windows little-endian

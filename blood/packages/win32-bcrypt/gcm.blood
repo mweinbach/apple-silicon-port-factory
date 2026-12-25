@@ -1,0 +1,526 @@
+// SPDX-License-Identifier: MIT OR Apache-2.0
+/// Clean-room NIST SP 800-38D AES-GCM-128/192/256 AEAD for `win32_bcrypt`.
+///
+/// Builds on the existing `BcryptAppleFfi` AES-ECB primitive (Apple
+/// `CommonCrypto`, zero private SPIs, zero `std.crypto`/`pkg/tls` imports)
+/// paired with branchless, table-free GF(2^128) GHASH and `timingsafe_bcmp`
+/// tag comparison. All temporary keystream, counter, plaintext, and tag
+/// buffers are wiped via `secure_zero` (`memset_s`) before returning.
+namespace win32_bcrypt
+
+/// `BCRYPT_AUTHENTICATED_CIPHER_MODE_INFO.dwInfoVersion` (`bcrypt.h`).
+pub const BCRYPT_AUTHENTICATED_CIPHER_MODE_INFO_VERSION: u32 = 1
+/// Win64 byte size of `BCRYPT_AUTHENTICATED_CIPHER_MODE_INFO` (`bcrypt.h`).
+pub const BCRYPT_AUTHENTICATED_CIPHER_MODE_INFO_SIZE: u32 = 0x58
+/// `BCRYPT_AUTH_MODE_CHAIN_CALLS_FLAG` (`bcrypt.h`).
+pub const BCRYPT_AUTH_MODE_CHAIN_CALLS_FLAG: u32 = 0x0000_0001
+/// `BCRYPT_AUTH_MODE_IN_PROGRESS_FLAG` (`bcrypt.h`).
+pub const BCRYPT_AUTH_MODE_IN_PROGRESS_FLAG: u32 = 0x0000_0002
+
+priv const GCM_BLOCK_LEN: u64 = 16
+priv const GCM_CHUNK_BYTES: u64 = 65_536
+priv const GCM_MIN_TAG_LEN: u32 = 12
+priv const GCM_MAX_TAG_LEN: u32 = 16
+priv const GCM_R_HI: u64 = 0xE100_0000_0000_0000
+/// NIST SP 800-38D §5.2.1.1 maximum plaintext length: `(2^32 - 2) * 16` bytes.
+priv const GCM_MAX_DATA_BYTES: u64 = 0x0000_000F_FFFF_FFE0
+priv const GCM_AUTH_FLAGS_MASK: u32 = BCRYPT_AUTH_MODE_CHAIN_CALLS_FLAG | BCRYPT_AUTH_MODE_IN_PROGRESS_FLAG
+
+priv fn gcm_be_u64(b: [u8], off: u64) -> u64 {
+    (b[off].to_u64() << 56)
+        | (b[off + 1].to_u64() << 48)
+        | (b[off + 2].to_u64() << 40)
+        | (b[off + 3].to_u64() << 32)
+        | (b[off + 4].to_u64() << 24)
+        | (b[off + 5].to_u64() << 16)
+        | (b[off + 6].to_u64() << 8)
+        | b[off + 7].to_u64()
+}
+
+priv fn gcm_put_be_u64(mut b: [u8], off: u64, v: u64) {
+    b[off] = ((v >> 56) & 0xFFu64).to_u8()
+    b[off + 1] = ((v >> 48) & 0xFFu64).to_u8()
+    b[off + 2] = ((v >> 40) & 0xFFu64).to_u8()
+    b[off + 3] = ((v >> 32) & 0xFFu64).to_u8()
+    b[off + 4] = ((v >> 24) & 0xFFu64).to_u8()
+    b[off + 5] = ((v >> 16) & 0xFFu64).to_u8()
+    b[off + 6] = ((v >> 8) & 0xFFu64).to_u8()
+    b[off + 7] = (v & 0xFFu64).to_u8()
+}
+
+/// NIST SP 800-38D §6.2 `inc_32(X)`: increment the low 32-bit big-endian word modulo `2^32`.
+@overflow(wrap)
+priv fn gcm_inc32(mut ctr: [u8]) {
+    let n: u32 = (ctr[12].to_u32() << 24)
+        | (ctr[13].to_u32() << 16)
+        | (ctr[14].to_u32() << 8)
+        | ctr[15].to_u32()
+    let next = n + 1u32
+    ctr[12] = ((next >> 24) & 0xFFu32).to_u8()
+    ctr[13] = ((next >> 16) & 0xFFu32).to_u8()
+    ctr[14] = ((next >> 8) & 0xFFu32).to_u8()
+    ctr[15] = (next & 0xFFu32).to_u8()
+}
+
+/// Constant-time (branchless, table-free) multiplication in GF(2^128)
+/// (NIST SP 800-38D Algorithm 1, polynomial `x^128 + x^7 + x^2 + x + 1`).
+@overflow(wrap)
+priv fn gf128_mul(x_hi: u64, x_lo: u64, y_hi: u64, y_lo: u64) -> (u64, u64) {
+    let z_hi: u64 = 0u64
+    let z_lo: u64 = 0u64
+    let v_hi: u64 = y_hi
+    let v_lo: u64 = y_lo
+    let i: u64 = 0u64
+    while i < 64u64 {
+        let bit = (x_hi >> (63u64 - i).to_u32()) & 1u64
+        let z_mask = 0u64 - bit
+        z_hi = z_hi ^ (v_hi & z_mask)
+        z_lo = z_lo ^ (v_lo & z_mask)
+        let lsb = v_lo & 1u64
+        v_lo = (v_lo >> 1u32) | (v_hi << 63u32)
+        v_hi = (v_hi >> 1u32) ^ ((0u64 - lsb) & GCM_R_HI)
+        i += 1u64
+    }
+    let j: u64 = 0u64
+    while j < 64u64 {
+        let bit = (x_lo >> (63u64 - j).to_u32()) & 1u64
+        let z_mask = 0u64 - bit
+        z_hi = z_hi ^ (v_hi & z_mask)
+        z_lo = z_lo ^ (v_lo & z_mask)
+        let lsb = v_lo & 1u64
+        v_lo = (v_lo >> 1u32) | (v_hi << 63u32)
+        v_hi = (v_hi >> 1u32) ^ ((0u64 - lsb) & GCM_R_HI)
+        j += 1u64
+    }
+    (z_hi, z_lo)
+}
+
+/// Absorb `data` (zero-padding a trailing partial block) into GHASH state `(y_hi, y_lo)`.
+priv fn ghash_update(
+    y_hi: u64,
+    y_lo: u64,
+    h_hi: u64,
+    h_lo: u64,
+    data: [u8],
+) -> (u64, u64) {
+    let acc_hi = y_hi
+    let acc_lo = y_lo
+    let n = data.len()
+    let off: u64 = 0u64
+    while off + GCM_BLOCK_LEN <= n {
+        let bx_hi = acc_hi ^ gcm_be_u64(data, off)
+        let bx_lo = acc_lo ^ gcm_be_u64(data, off + 8u64)
+        let (nh, nl) = gf128_mul(bx_hi, bx_lo, h_hi, h_lo)
+        acc_hi = nh
+        acc_lo = nl
+        off += GCM_BLOCK_LEN
+    }
+    if off < n {
+        let tail: [u8; 16] = [0u8; 16]
+        let rem = n - off
+        for k in 0u64..rem {
+            tail[k] = data[off + k]
+        }
+        let bx_hi = acc_hi ^ gcm_be_u64(tail, 0u64)
+        let bx_lo = acc_lo ^ gcm_be_u64(tail, 8u64)
+        let (nh, nl) = gf128_mul(bx_hi, bx_lo, h_hi, h_lo)
+        acc_hi = nh
+        acc_lo = nl
+    }
+    (acc_hi, acc_lo)
+}
+
+priv fn gcm_ecb_encrypt(
+    native_handle: u64,
+    src: [u8],
+    mut dst: [u8],
+) -> i32 needs { BcryptAppleFfi } {
+    let n = src.len()
+    if n == 0u64 {
+        return STATUS_SUCCESS
+    }
+    let dummy_iv: [u8; 1] = [0u8]
+    let out_len: u32 = 0u32
+    let rc = BcryptAppleFfi.cipher_crypt(
+        native_handle,
+        1i32,
+        0i32,
+        0i32,
+        mut dummy_iv,
+        0u32,
+        src,
+        n.to_u32(),
+        mut dst,
+        n.to_u32(),
+        mut out_len,
+    )
+    if rc != SHIM_OK {
+        return shim_err_to_status(rc)
+    }
+    if out_len.to_u64() != n {
+        return STATUS_UNSUCCESSFUL
+    }
+    STATUS_SUCCESS
+}
+
+/// Compute `J_0` per NIST SP 800-38D §7.1 (12-byte fast path + arbitrary-length GHASH).
+priv fn gcm_compute_j0(h_hi: u64, h_lo: u64, nonce: [u8], mut j0: [u8]) {
+    for i in 0u64..GCM_BLOCK_LEN {
+        j0[i] = 0u8
+    }
+    if nonce.len() == 12u64 {
+        for i in 0u64..12u64 {
+            j0[i] = nonce[i]
+        }
+        j0[15] = 1u8
+    } else {
+        let (y_hi, y_lo) = ghash_update(0u64, 0u64, h_hi, h_lo, nonce)
+        let bit_len = nonce.len() * 8u64
+        let (fh, fl) = gf128_mul(y_hi, y_lo ^ bit_len, h_hi, h_lo)
+        gcm_put_be_u64(mut j0, 0u64, fh)
+        gcm_put_be_u64(mut j0, 8u64, fl)
+    }
+}
+
+priv fn gcm_read_guest_bytes(va: u64, len: u64) -> Vec<u8> needs { port_guest_mem.GuestMemSys } {
+    let buf = zero_vec(len)
+    if len > 0u64 {
+        port_guest_mem.GuestMemSys.read_into(va, mut buf[0..len], len)
+    }
+    buf
+}
+
+@derive(Eq)
+priv struct GcmAuthInfo {
+    cb_size: u32
+    dw_info_version: u32
+    pb_nonce: u64
+    cb_nonce: u32
+    pb_auth_data: u64
+    cb_auth_data: u32
+    pb_tag: u64
+    cb_tag: u32
+    pb_mac_context: u64
+    cb_mac_context: u32
+    cb_aad: u32
+    cb_data: u64
+    dw_flags: u32
+}
+
+priv fn read_gcm_auth_info(va: u64) -> GcmAuthInfo needs { port_guest_mem.GuestMemSys } {
+    GcmAuthInfo {
+        cb_size: port_guest_mem.GuestMemSys.rd_u32(va + 0x00u64)
+        dw_info_version: port_guest_mem.GuestMemSys.rd_u32(va + 0x04u64)
+        pb_nonce: port_guest_mem.GuestMemSys.rd_u64(va + 0x08u64)
+        cb_nonce: port_guest_mem.GuestMemSys.rd_u32(va + 0x10u64)
+        pb_auth_data: port_guest_mem.GuestMemSys.rd_u64(va + 0x18u64)
+        cb_auth_data: port_guest_mem.GuestMemSys.rd_u32(va + 0x20u64)
+        pb_tag: port_guest_mem.GuestMemSys.rd_u64(va + 0x28u64)
+        cb_tag: port_guest_mem.GuestMemSys.rd_u32(va + 0x30u64)
+        pb_mac_context: port_guest_mem.GuestMemSys.rd_u64(va + 0x38u64)
+        cb_mac_context: port_guest_mem.GuestMemSys.rd_u32(va + 0x40u64)
+        cb_aad: port_guest_mem.GuestMemSys.rd_u32(va + 0x44u64)
+        cb_data: port_guest_mem.GuestMemSys.rd_u64(va + 0x48u64)
+        dw_flags: port_guest_mem.GuestMemSys.rd_u32(va + 0x50u64)
+    }
+}
+
+priv fn gcm_gctr_and_ghash(
+    native_handle: u64,
+    is_encrypt: bool,
+    h_hi: u64,
+    h_lo: u64,
+    mut ctr: [u8],
+    in_buf: [u8],
+    mut out_buf: [u8],
+    y_hi_in: u64,
+    y_lo_in: u64,
+) -> Result<(u64, u64), i32> needs { BcryptAppleFfi } {
+    let total = in_buf.len()
+    if total == 0u64 {
+        return .Ok((y_hi_in, y_lo_in))
+    }
+    let y_hi = y_hi_in
+    let y_lo = y_lo_in
+    let cap_bytes = if total < GCM_CHUNK_BYTES {
+        ((total + GCM_BLOCK_LEN - 1u64) / GCM_BLOCK_LEN) * GCM_BLOCK_LEN
+    } else {
+        GCM_CHUNK_BYTES
+    }
+    let ctr_buf = zero_vec(cap_bytes)
+    let ks_buf = zero_vec(cap_bytes)
+    let off: u64 = 0u64
+    while off < total {
+        let rem = total - off
+        let take = if rem > GCM_CHUNK_BYTES { GCM_CHUNK_BYTES } else { rem }
+        let n_blk = (take + GCM_BLOCK_LEN - 1u64) / GCM_BLOCK_LEN
+        let blk_bytes = n_blk * GCM_BLOCK_LEN
+        for b in 0u64..n_blk {
+            gcm_inc32(mut ctr)
+            let boff = b * GCM_BLOCK_LEN
+            for k in 0u64..GCM_BLOCK_LEN {
+                ctr_buf[boff + k] = ctr[k]
+            }
+        }
+        let rc = gcm_ecb_encrypt(native_handle, ctr_buf[0..blk_bytes], mut ks_buf[0..blk_bytes])
+        if rc != STATUS_SUCCESS {
+            secure_zero(mut ctr_buf[0..cap_bytes])
+            secure_zero(mut ks_buf[0..cap_bytes])
+            return .Err(rc)
+        }
+        for i in 0u64..take {
+            out_buf[off + i] = in_buf[off + i] ^ ks_buf[i]
+        }
+        let ct_chunk = if is_encrypt { out_buf[off..(off + take)] } else { in_buf[off..(off + take)] }
+        let (nh, nl) = ghash_update(y_hi, y_lo, h_hi, h_lo, ct_chunk)
+        y_hi = nh
+        y_lo = nl
+        off += take
+    }
+    secure_zero(mut ctr_buf[0..cap_bytes])
+    secure_zero(mut ks_buf[0..cap_bytes])
+    .Ok((y_hi, y_lo))
+}
+
+/// Execute one-shot or chained AES-GCM encrypt/decrypt for `BCryptEncrypt`/`BCryptDecrypt`.
+priv fn bcrypt_gcm_crypt(
+    is_encrypt: bool,
+    native_handle: u64,
+    pb_input: u64,
+    cb_input: u32,
+    p_padding_info: u64,
+    pb_iv: u64,
+    cb_iv: u32,
+    pb_output: u64,
+    cb_output: u32,
+    pcb_result: u64,
+    dw_flags: u32,
+) -> i32 needs { port_guest_mem.GuestMemSys, BcryptAppleFfi } {
+    if dw_flags != 0u32 || p_padding_info == 0u64 {
+        return STATUS_INVALID_PARAMETER
+    }
+    if !checked_span(p_padding_info, BCRYPT_AUTHENTICATED_CIPHER_MODE_INFO_SIZE.to_u64()) {
+        return STATUS_INVALID_PARAMETER
+    }
+    let info = read_gcm_auth_info(p_padding_info)
+    if info.cb_size < BCRYPT_AUTHENTICATED_CIPHER_MODE_INFO_SIZE
+        || info.dw_info_version != BCRYPT_AUTHENTICATED_CIPHER_MODE_INFO_VERSION
+    {
+        return STATUS_INVALID_PARAMETER
+    }
+    if (info.dw_flags & (std.u32.MAX ^ GCM_AUTH_FLAGS_MASK)) != 0u32 {
+        return STATUS_INVALID_PARAMETER
+    }
+    let chain_calls = (info.dw_flags & BCRYPT_AUTH_MODE_CHAIN_CALLS_FLAG) != 0u32
+    let in_progress = (info.dw_flags & BCRYPT_AUTH_MODE_IN_PROGRESS_FLAG) != 0u32
+    let is_chained = chain_calls || in_progress
+
+    if cb_input > MAX_STAGE_BYTES || info.cb_auth_data > MAX_STAGE_BYTES {
+        return STATUS_NO_MEMORY
+    }
+    if info.pb_auth_data == 0u64 && info.cb_auth_data != 0u32 {
+        return STATUS_INVALID_PARAMETER
+    }
+    if !checked_span(info.pb_auth_data, info.cb_auth_data.to_u64()) {
+        return STATUS_INVALID_PARAMETER
+    }
+
+    // Size-query path (output == NULL with non-empty input). Per Microsoft Learn,
+    // empty-message calls (`cbInput == 0`, `pbOutput == NULL`) still execute AEAD
+    // tag generation/verification (e.g. GMAC).
+    if pb_output == 0u64 && cb_input > 0u32 {
+        port_guest_mem.GuestMemSys.wr_u32(pcb_result, cb_input)
+        return STATUS_SUCCESS
+    }
+
+    let need_nonce = !in_progress || !chain_calls
+    if need_nonce {
+        if info.cb_nonce == 0u32 || info.pb_nonce == 0u64 {
+            return STATUS_INVALID_PARAMETER
+        }
+        if info.cb_nonce > MAX_STAGE_BYTES {
+            return STATUS_NO_MEMORY
+        }
+        if !checked_span(info.pb_nonce, info.cb_nonce.to_u64()) {
+            return STATUS_INVALID_PARAMETER
+        }
+    }
+    if !chain_calls {
+        if info.pb_tag == 0u64 || info.cb_tag < GCM_MIN_TAG_LEN || info.cb_tag > GCM_MAX_TAG_LEN {
+            return STATUS_INVALID_PARAMETER
+        }
+        if !checked_span(info.pb_tag, info.cb_tag.to_u64()) {
+            return STATUS_INVALID_PARAMETER
+        }
+    }
+    if is_chained {
+        if info.pb_mac_context == 0u64 || info.cb_mac_context < 16u32 || !checked_span(info.pb_mac_context, 16u64) {
+            return STATUS_INVALID_PARAMETER
+        }
+        if pb_iv == 0u64 || cb_iv < 16u32 || !checked_span(pb_iv, 16u64) {
+            return STATUS_INVALID_PARAMETER
+        }
+    }
+    if chain_calls && (cb_input % 16u32) != 0u32 {
+        return STATUS_INVALID_BUFFER_SIZE
+    }
+    let prev_aad: u32 = if in_progress { info.cb_aad } else { 0u32 }
+    let prev_data: u64 = if in_progress { info.cb_data } else { 0u64 }
+    if in_progress && info.cb_auth_data > 0u32 && (prev_data > 0u64 || (prev_aad % 16u32) != 0u32) {
+        return STATUS_INVALID_PARAMETER
+    }
+    let aad_sum = prev_aad.to_u64() + info.cb_auth_data.to_u64()
+    if aad_sum > std.u32.MAX.to_u64() {
+        return STATUS_INVALID_PARAMETER
+    }
+    let .Ok(next_data) = (try port_bytes.checked_add_u64(prev_data, cb_input.to_u64())) else {
+        return STATUS_INVALID_PARAMETER
+    }
+    if next_data > GCM_MAX_DATA_BYTES {
+        return STATUS_INVALID_PARAMETER
+    }
+    if !checked_span(pb_input, cb_input.to_u64()) || !checked_span(pb_output, cb_output.to_u64()) {
+        return STATUS_INVALID_PARAMETER
+    }
+    if cb_input > 0u32 && cb_output < cb_input {
+        port_guest_mem.GuestMemSys.wr_u32(pcb_result, cb_input)
+        return STATUS_BUFFER_TOO_SMALL
+    }
+
+    let zero_blk: [u8; 16] = [0u8; 16]
+    let h_blk: [u8; 16] = [0u8; 16]
+    let j0: [u8; 16] = [0u8; 16]
+    let ctr: [u8; 16] = [0u8; 16]
+    let y_blk: [u8; 16] = [0u8; 16]
+    let ej0: [u8; 16] = [0u8; 16]
+    let full_tag: [u8; 16] = [0u8; 16]
+    let exp_tag: [u8; 16] = [0u8; 16]
+    defer {
+        BcryptAppleFfi.zero(mut h_blk[0..16], 16u32)
+        BcryptAppleFfi.zero(mut j0[0..16], 16u32)
+        BcryptAppleFfi.zero(mut ctr[0..16], 16u32)
+        BcryptAppleFfi.zero(mut y_blk[0..16], 16u32)
+        BcryptAppleFfi.zero(mut ej0[0..16], 16u32)
+        BcryptAppleFfi.zero(mut full_tag[0..16], 16u32)
+        BcryptAppleFfi.zero(mut exp_tag[0..16], 16u32)
+    }
+
+    let h_rc = gcm_ecb_encrypt(native_handle, zero_blk[0..16], mut h_blk[0..16])
+    if h_rc != STATUS_SUCCESS {
+        return h_rc
+    }
+    let h_hi = gcm_be_u64(h_blk, 0u64)
+    let h_lo = gcm_be_u64(h_blk, 8u64)
+
+    if need_nonce {
+        let n_len = info.cb_nonce.to_u64()
+        let nonce_buf = gcm_read_guest_bytes(info.pb_nonce, n_len)
+        gcm_compute_j0(h_hi, h_lo, nonce_buf[0..n_len], mut j0[0..16])
+        secure_zero(mut nonce_buf[0..n_len])
+    }
+    let y_hi: u64 = 0u64
+    let y_lo: u64 = 0u64
+    if in_progress {
+        port_guest_mem.GuestMemSys.read_into(info.pb_mac_context, mut y_blk[0..16], 16u64)
+        y_hi = gcm_be_u64(y_blk, 0u64)
+        y_lo = gcm_be_u64(y_blk, 8u64)
+        port_guest_mem.GuestMemSys.read_into(pb_iv, mut ctr[0..16], 16u64)
+    } else {
+        for i in 0u64..16u64 {
+            ctr[i] = j0[i]
+        }
+    }
+
+    if info.cb_auth_data > 0u32 {
+        let a_len = info.cb_auth_data.to_u64()
+        let aad_buf = gcm_read_guest_bytes(info.pb_auth_data, a_len)
+        let (nh, nl) = ghash_update(y_hi, y_lo, h_hi, h_lo, aad_buf[0..a_len])
+        y_hi = nh
+        y_lo = nl
+        secure_zero(mut aad_buf[0..a_len])
+    }
+
+    let in_len = cb_input.to_u64()
+    let in_buf = gcm_read_guest_bytes(pb_input, in_len)
+    let out_buf = zero_vec(in_len)
+    let (fy_hi, fy_lo) = match gcm_gctr_and_ghash(
+        native_handle,
+        is_encrypt,
+        h_hi,
+        h_lo,
+        mut ctr[0..16],
+        in_buf[0..in_len],
+        mut out_buf[0..in_len],
+        y_hi,
+        y_lo,
+    ) {
+        .Ok(pair) => pair
+        .Err(rc) => {
+            secure_zero(mut in_buf[0..in_len])
+            secure_zero(mut out_buf[0..in_len])
+            return rc
+        }
+    }
+
+    if chain_calls {
+        if in_len > 0u64 {
+            port_guest_mem.GuestMemSys.write_from(pb_output, out_buf[0..in_len], in_len)
+        }
+        gcm_put_be_u64(mut y_blk[0..16], 0u64, fy_hi)
+        gcm_put_be_u64(mut y_blk[0..16], 8u64, fy_lo)
+        port_guest_mem.GuestMemSys.write_from(info.pb_mac_context, y_blk[0..16], 16u64)
+        port_guest_mem.GuestMemSys.write_from(pb_iv, ctr[0..16], 16u64)
+        port_guest_mem.GuestMemSys.wr_u32(p_padding_info + 0x44u64, aad_sum.to_u32())
+        port_guest_mem.GuestMemSys.wr_u64(p_padding_info + 0x48u64, next_data)
+        port_guest_mem.GuestMemSys.wr_u32(p_padding_info + 0x50u64, info.dw_flags | BCRYPT_AUTH_MODE_IN_PROGRESS_FLAG)
+        port_guest_mem.GuestMemSys.wr_u32(pcb_result, cb_input)
+        secure_zero(mut in_buf[0..in_len])
+        secure_zero(mut out_buf[0..in_len])
+        return STATUS_SUCCESS
+    }
+
+    let (s_hi, s_lo) = gf128_mul(fy_hi ^ (aad_sum * 8u64), fy_lo ^ (next_data * 8u64), h_hi, h_lo)
+    let e_rc = gcm_ecb_encrypt(native_handle, j0[0..16], mut ej0[0..16])
+    if e_rc != STATUS_SUCCESS {
+        secure_zero(mut in_buf[0..in_len])
+        secure_zero(mut out_buf[0..in_len])
+        return e_rc
+    }
+    gcm_put_be_u64(mut full_tag[0..16], 0u64, s_hi ^ gcm_be_u64(ej0, 0u64))
+    gcm_put_be_u64(mut full_tag[0..16], 8u64, s_lo ^ gcm_be_u64(ej0, 8u64))
+    let tag_len = info.cb_tag.to_u64()
+
+    if !is_encrypt {
+        port_guest_mem.GuestMemSys.read_into(info.pb_tag, mut exp_tag[0..tag_len], tag_len)
+        if !consttime_eq(full_tag[0..tag_len], exp_tag[0..tag_len]) {
+            secure_zero(mut in_buf[0..in_len])
+            secure_zero(mut out_buf[0..in_len])
+            if pb_output != 0u64 && in_len > 0u64 {
+                port_guest_mem.GuestMemSys.zero(pb_output, in_len)
+            }
+            if in_progress {
+                port_guest_mem.GuestMemSys.zero(info.pb_mac_context, 16u64)
+                port_guest_mem.GuestMemSys.wr_u32(p_padding_info + 0x50u64, 0u32)
+            }
+            port_guest_mem.GuestMemSys.wr_u32(pcb_result, 0u32)
+            return STATUS_AUTH_TAG_MISMATCH
+        }
+    }
+
+    if in_len > 0u64 {
+        port_guest_mem.GuestMemSys.write_from(pb_output, out_buf[0..in_len], in_len)
+    }
+    if is_encrypt {
+        port_guest_mem.GuestMemSys.write_from(info.pb_tag, full_tag[0..tag_len], tag_len)
+    }
+    if in_progress {
+        port_guest_mem.GuestMemSys.zero(info.pb_mac_context, 16u64)
+        port_guest_mem.GuestMemSys.wr_u32(p_padding_info + 0x44u64, aad_sum.to_u32())
+        port_guest_mem.GuestMemSys.wr_u64(p_padding_info + 0x48u64, next_data)
+        port_guest_mem.GuestMemSys.wr_u32(p_padding_info + 0x50u64, 0u32)
+    }
+    port_guest_mem.GuestMemSys.wr_u32(pcb_result, cb_input)
+    secure_zero(mut in_buf[0..in_len])
+    secure_zero(mut out_buf[0..in_len])
+    STATUS_SUCCESS
+}
