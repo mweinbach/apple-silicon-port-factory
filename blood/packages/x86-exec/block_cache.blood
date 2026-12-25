@@ -134,12 +134,25 @@ pub struct FastBlockCache {
     priv loop_iters: u64
     priv loop_steps: u64
     priv interp_arm64_enabled: bool
+    priv interp_hw_tso_enabled: bool
     priv arm64_meta: Vec<Arm64PrefixMeta>
     priv arm64_tokens: Vec<u16>
     priv arm64_imms: Vec<u64>
     priv arm64_prefixes_compiled: u64
     priv arm64_prefix_entries: u64
     priv arm64_prefix_steps: u64
+    priv scalar_meta: Vec<ScalarBlockMeta>
+    priv scalar_links: Vec<port_guest_mem.InterpScalarLink>
+    priv scalar_tokens: Vec<u16>
+    priv scalar_aux: Vec<u64>
+    priv scalar_gen: u32
+    priv scalar_link_gen: u32
+    priv scalar_link_sentinel: u64
+    priv scalar_blocks_compiled: u64
+    priv scalar_table_entries: u64
+    priv scalar_table_steps: u64
+    priv scalar_table_links: u64
+    priv scalar_table_bailouts: u64
 }
 
 priv fn round_up_pow2_blocks(requested: u64) -> (u32, u32) {
@@ -214,12 +227,25 @@ pub fn FastBlockCache.with_capacity(ops_cap: u64, blocks_cap: u64) -> FastBlockC
         loop_iters: 0u64
         loop_steps: 0u64
         interp_arm64_enabled: false
+        interp_hw_tso_enabled: false
         arm64_meta: []
         arm64_tokens: []
         arm64_imms: []
         arm64_prefixes_compiled: 0u64
         arm64_prefix_entries: 0u64
         arm64_prefix_steps: 0u64
+        scalar_meta: []
+        scalar_links: []
+        scalar_tokens: []
+        scalar_aux: []
+        scalar_gen: 1u32
+        scalar_link_gen: 1u32
+        scalar_link_sentinel: 0u64
+        scalar_blocks_compiled: 0u64
+        scalar_table_entries: 0u64
+        scalar_table_steps: 0u64
+        scalar_table_links: 0u64
+        scalar_table_bailouts: 0u64
     }
 }
 
@@ -260,6 +286,12 @@ priv fn bump_block_gen(mut bc: FastBlockCache) {
             bc.arm64_meta[j].gen = 0u32
             j += 1u64
         }
+        let sm = bc.scalar_meta.len()
+        let k: u64 = 0u64
+        while k < sm {
+            bc.scalar_meta[k].gen = 0u32
+            k += 1u64
+        }
         bc.gen = 1u32
     } else {
         bc.gen = next
@@ -277,6 +309,7 @@ pub fn FastBlockCache.clear(mut bc: FastBlockCache) {
     bc.loop_hand = 0u16
     bc.arm64_tokens.clear()
     bc.arm64_imms.clear()
+    reset_scalar_tables(mut bc)
     bump_block_gen(mut bc)
 }
 
@@ -449,6 +482,11 @@ pub fn FastBlockCache.reset_stats(mut bc: FastBlockCache) {
     bc.arm64_prefixes_compiled = 0u64
     bc.arm64_prefix_entries = 0u64
     bc.arm64_prefix_steps = 0u64
+    bc.scalar_blocks_compiled = 0u64
+    bc.scalar_table_entries = 0u64
+    bc.scalar_table_steps = 0u64
+    bc.scalar_table_links = 0u64
+    bc.scalar_table_bailouts = 0u64
 }
 
 /// Return a snapshot of current counters and occupancy.

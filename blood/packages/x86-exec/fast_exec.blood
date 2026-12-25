@@ -535,6 +535,7 @@ priv fn interp_burst_core(
             && !blk_has_hook
         let from_backedge = false
         let loop_skip = false
+        let scalar_tried = false
         let i: u64 = 0u64
 
         loop {
@@ -557,13 +558,95 @@ priv fn interp_burst_core(
                     }
                 }
             }
-            if i == 0u64 && bc.interp_arm64_enabled {
+            if i == 0u64 && bc.interp_arm64_enabled && !scalar_tried {
                 let rem_budget = budget - steps
-                let pcount = try_exec_fast_arm64(mut bc, slot, blk_start, blk_count, gen, rem_budget, mut cpu)
-                if pcount > 0u64 {
-                    i = pcount
-                    steps += pcount
-                    bc.fast_steps += pcount
+                if rem_budget > 0u64 {
+                    let sr = try_exec_fast_scalar(
+                        mut bc, slot, blk, rem_budget, tso, gs_base, sentinel, trust_hooks,
+                        prev_slot, prev_rip, prev_was_taken, mut cpu,
+                    )
+                    if sr.ran {
+                        steps += sr.steps
+                        bc.fast_steps += sr.steps
+                        if sr.links_taken > 0u32 {
+                            bc.hits += sr.links_taken.to_u64()
+                            bc.chain_hits += sr.links_taken.to_u64()
+                        }
+                        let oslot = sr.out_slot.to_u64()
+                        if oslot != slot && oslot < bc.blocks.len() {
+                            slot = oslot
+                            blk = bc.blocks[slot]
+                            blk_rip = blk.rip
+                            blk_start = blk.start.to_u64()
+                            blk_count = blk.count.to_u64()
+                            blk_has_hook = blk.has_host_target || !trust_hooks
+                            blk_is_self_loop = (blk.taken_rip == blk_rip || blk.fall_rip == blk_rip)
+                                && blk_rip != 0u64 && blk_rip != sentinel
+                                && blk_count > 0u64 && blk_count <= LOOP_MAX_BLK_INSNS.to_u64()
+                                && !blk.has_generic && !blk_has_hook
+                        }
+                        if sr.exit_kind == port_guest_mem.SCALAR_EXIT_TAKEN {
+                            if sr.next_rip == blk_rip && !blk_has_hook && sr.next_rip != sentinel && steps < budget {
+                                i = 0u64
+                                from_backedge = true
+                                scalar_tried = false
+                                prev_slot = slot
+                                prev_rip = blk_rip
+                                prev_was_taken = true
+                                bc.self_loops += 1u64
+                                continue
+                            }
+                            cur_rip = sr.next_rip
+                            hint_slot = blk.taken_slot.to_u64()
+                            prev_slot = slot
+                            prev_rip = blk_rip
+                            prev_was_taken = true
+                            break
+                        }
+                        if sr.exit_kind == port_guest_mem.SCALAR_EXIT_FALL {
+                            cur_rip = blk.fall_rip
+                            hint_slot = blk.fall_slot.to_u64()
+                            prev_slot = slot
+                            prev_rip = blk_rip
+                            prev_was_taken = false
+                            break
+                        }
+                        if sr.exit_kind == port_guest_mem.SCALAR_EXIT_RET {
+                            if sr.next_rip == sentinel {
+                                cpu.rip = sentinel
+                                return .Stopped { stop: .Returned, call_rip: 0u64, steps }
+                            }
+                            cur_rip = sr.next_rip
+                            hint_slot = FAST_SLOT_NONE.to_u64()
+                            prev_slot = FAST_SLOT_NONE.to_u64()
+                            break
+                        }
+                        if sr.exit_kind == port_guest_mem.SCALAR_EXIT_IND {
+                            cur_rip = sr.next_rip
+                            hint_slot = FAST_SLOT_NONE.to_u64()
+                            prev_slot = FAST_SLOT_NONE.to_u64()
+                            break
+                        }
+                        i = sr.out_op_idx.to_u64()
+                        if sr.exit_kind == port_guest_mem.SCALAR_EXIT_NULL_MEM {
+                            let fr = if i < blk_count { blk_rip + bc.ops[blk_start + i].rip_off.to_u64() } else { blk_rip }
+                            cpu.rip = fr
+                            return .MemFault { rip: fr, err: .NullAddress, steps }
+                        }
+                        if sr.exit_kind == port_guest_mem.SCALAR_EXIT_BUDGET {
+                            let br = if i < blk_count { blk_rip + bc.ops[blk_start + i].rip_off.to_u64() } else { blk_rip + blk.len_bytes.to_u64() }
+                            cpu.rip = br
+                            if i >= blk_count && br == sentinel {
+                                return .Stopped { stop: .Returned, call_rip: 0u64, steps }
+                            }
+                            return .Stopped { stop: .StepLimit, call_rip: 0u64, steps }
+                        }
+                        if i == 0u64 {
+                            scalar_tried = true
+                        }
+                    } else {
+                        scalar_tried = true
+                    }
                 }
             }
             if i >= blk_count {
@@ -1615,6 +1698,7 @@ priv fn interp_burst_core(
                                 if target == blk_rip && !blk_has_hook && target != sentinel && steps < budget {
                                     i = 0u64
                                     from_backedge = true
+                                    scalar_tried = false
                                     bc.self_loops += 1u64
                                 } else {
                                     cur_rip = target

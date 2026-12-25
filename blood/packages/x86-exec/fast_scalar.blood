@@ -1,0 +1,804 @@
+// SPDX-License-Identifier: MIT OR Apache-2.0
+/// Compiler and driver wiring the expanded 256-entry 16 KiB static ARM64 scalar
+/// dispatch table (`port_guest_mem.aspf_interp_arm64_scalar_run`) into
+/// `FastBlockCache`, including fused 3-instruction byte-load/sign-test tails and
+/// generation-validated in-table `(taken, fall)` block links.
+///
+/// All side tables remain lazily unallocated while `interp_arm64_enabled == false`.
+/// Keeps `FastOp` (32 B) and `BlkEntry` (48 B) unchanged, and bails cleanly to
+/// `fast_exec` / `x86_interp` on `K_GENERIC` (preserving `#1091` 16-bit/far branch
+/// and segment-register guards) and any unsupported `FastOp`.
+namespace x86_exec
+
+/// Number of active scalar handlers in the expanded 256-slot ARM64 table.
+pub const FAST_SCALAR_HANDLER_COUNT: u16 = port_guest_mem.INTERP_SCALAR_HANDLER_COUNT
+
+/// Total 64-byte slots in the expanded 16 KiB ARM64 scalar dispatch table.
+pub const FAST_SCALAR_TABLE_SLOTS: u16 = port_guest_mem.INTERP_SCALAR_TABLE_SLOTS
+
+/// Cumulative counters for the expanded 256-entry ARM64 scalar dispatcher (40 bytes).
+@derive(Copy, Default, Eq, Hash, Show)
+pub struct FastScalarStats {
+    pub blocks_compiled: u64 = 0u64
+    pub table_entries: u64 = 0u64
+    pub table_steps: u64 = 0u64
+    pub table_links: u64 = 0u64
+    pub table_bailouts: u64 = 0u64
+}
+
+/// Per-block compiled scalar stream metadata (16 bytes, `Copy`).
+@derive(Copy, Eq)
+priv struct ScalarBlockMeta {
+    gen: u32
+    sgen: u32
+    tok_start: u32
+    aux_start: u16
+    op_count: u8
+    flags: u8
+}
+
+priv const SMETA_HAS_TERM: u8 = 1u8 << 0
+priv const SMETA_STARTS_FUSED3: u8 = 1u8 << 1
+priv const SMETA_AUX_HI_SHIFT: u8 = 2u8
+priv const SMETA_AUX_HI_MASK: u8 = 0x3Cu8 // up to 20-bit aux_start (1M entries)
+
+priv fn ScalarBlockMeta.empty() -> ScalarBlockMeta {
+    ScalarBlockMeta { gen: 0u32, sgen: 0u32, tok_start: 0u32, aux_start: 0u16, op_count: 0u8, flags: 0u8 }
+}
+
+priv fn smeta_aux_start(m: ScalarBlockMeta) -> u32 {
+    let hi = ((m.flags & SMETA_AUX_HI_MASK) >> SMETA_AUX_HI_SHIFT).to_u32()
+    m.aux_start.to_u32() | (hi << 16)
+}
+
+/// Compact result returned by `try_exec_fast_scalar` (32 bytes, `Copy`).
+@derive(Copy, Eq)
+priv struct ScalarRunResult {
+    steps: u64
+    next_rip: u64
+    out_slot: u32
+    out_op_idx: u32
+    links_taken: u32
+    exit_kind: u8
+    ran: bool
+    pad0: u16
+}
+
+priv fn ScalarRunResult.skip() -> ScalarRunResult {
+    ScalarRunResult { steps: 0u64, next_rip: 0u64, out_slot: 0u32, out_op_idx: 0u32, links_taken: 0u32, exit_kind: 0u8, ran: false, pad0: 0u16 }
+}
+
+/// Return cumulative `FastScalarStats` for `bc`.
+pub fn FastBlockCache.interp_scalar_stats(bc: FastBlockCache) -> FastScalarStats {
+    FastScalarStats {
+        blocks_compiled: bc.scalar_blocks_compiled
+        table_entries: bc.scalar_table_entries
+        table_steps: bc.scalar_table_steps
+        table_links: bc.scalar_table_links
+        table_bailouts: bc.scalar_table_bailouts
+    }
+}
+
+/// Return cumulative `FastScalarStats` from `engine.fast_cache`.
+pub fn ExecEngine.interp_scalar_stats(engine: ExecEngine) -> FastScalarStats {
+    engine.fast_cache.interp_scalar_stats()
+}
+
+priv fn bump_scalar_link_gen(mut bc: FastBlockCache) {
+    let next = std.u32.wrapping_add(bc.scalar_link_gen, 1u32)
+    if next == 0u32 {
+        let n = bc.scalar_links.len()
+        let i: u64 = 0u64
+        while i < n {
+            bc.scalar_links[i].taken_gen = 0u32
+            bc.scalar_links[i].fall_gen = 0u32
+            i += 1u64
+        }
+        bc.scalar_link_gen = 1u32
+    } else {
+        bc.scalar_link_gen = next
+    }
+}
+
+priv fn bump_scalar_gen(mut bc: FastBlockCache) {
+    let next = std.u32.wrapping_add(bc.scalar_gen, 1u32)
+    if next == 0u32 {
+        let n = bc.scalar_meta.len()
+        let i: u64 = 0u64
+        while i < n {
+            bc.scalar_meta[i].sgen = 0u32
+            i += 1u64
+        }
+        bc.scalar_gen = 1u32
+    } else {
+        bc.scalar_gen = next
+    }
+}
+
+priv fn clear_scalar_slot(mut bc: FastBlockCache, slot: u64) {
+    if slot < bc.scalar_meta.len() {
+        bc.scalar_meta[slot] = ScalarBlockMeta.empty()
+    }
+    if slot < bc.scalar_links.len() {
+        bc.scalar_links[slot] = port_guest_mem.InterpScalarLink {}
+        bump_scalar_link_gen(mut bc)
+    }
+}
+
+priv fn reset_scalar_tables(mut bc: FastBlockCache) {
+    bc.scalar_tokens.clear()
+    bc.scalar_aux.clear()
+    bump_scalar_gen(mut bc)
+    bump_scalar_link_gen(mut bc)
+}
+
+priv fn ensure_scalar_tables(mut bc: FastBlockCache) {
+    let cap = bc.blocks.len()
+    if bc.scalar_meta.len() != cap {
+        let meta: Vec<ScalarBlockMeta> = Vec.with_capacity(cap)
+        for _ in 0u64..cap {
+            meta.push(ScalarBlockMeta.empty())
+        }
+        bc.scalar_meta = move meta
+    }
+    if bc.scalar_links.len() != cap {
+        let links: Vec<port_guest_mem.InterpScalarLink> = Vec.with_capacity(cap)
+        for _ in 0u64..cap {
+            links.push(port_guest_mem.InterpScalarLink {})
+        }
+        bc.scalar_links = move links
+    }
+}
+
+priv fn is_simple_bd(op: FastOp) -> bool {
+    op.src < 16u8
+        && op.idx == FAST_REG_NONE
+        && (op.flags & (FAST_FLAG_ADDR32 | FAST_FLAG_GS_SEG)) == 0u16
+}
+
+priv fn is_simple_abs(op: FastOp) -> bool {
+    op.src == FAST_REG_NONE
+        && op.idx == FAST_REG_NONE
+        && (op.flags & (FAST_FLAG_ADDR32 | FAST_FLAG_GS_SEG)) == 0u16
+}
+
+priv fn pack_sib_from_op(op: FastOp, allow_gs: bool, wc: u8) -> u16 {
+    let has_base = op.src < 16u8
+    let has_idx = op.idx < 16u8
+    let idx = if has_idx { op.idx } else { 0u8 }
+    let sc = ((op.flags & FAST_FLAG_SCALE_MASK) >> FAST_FLAG_SCALE_SHIFT).to_u8()
+    let fl: u8 = (if has_base { port_guest_mem.SCALAR_SIB_HAS_BASE } else { 0u8 })
+        | (if has_idx { port_guest_mem.SCALAR_SIB_HAS_IDX } else { 0u8 })
+        | (if (op.flags & FAST_FLAG_ADDR32) != 0u16 { port_guest_mem.SCALAR_SIB_ADDR32 } else { 0u8 })
+        | (if allow_gs && (op.flags & FAST_FLAG_GS_SEG) != 0u16 { port_guest_mem.SCALAR_SIB_GS } else { 0u8 })
+    port_guest_mem.pack_scalar_sib(idx, sc, fl, wc)
+}
+
+priv fn push_tok(mut toks: [u16; 96], mut tn: u64, v: u16) -> bool {
+    if tn >= 96u64 { return false }
+    toks[tn] = v
+    tn += 1u64
+    true
+}
+
+priv fn push_aux(mut auxs: [u64; 128], mut an: u64, v: u64) -> bool {
+    if an >= 128u64 { return false }
+    auxs[an] = v
+    an += 1u64
+    true
+}
+
+/// Try fusing a 3-instruction trailing `(byte-load, test/cmp, jcc)` sequence
+/// (`ops[pos]` + `ops[pos+1]` where `ops[pos+1]` is already `K_TESTJ_RR` or `K_CMPJ_RI`).
+priv fn try_emit_fused_byte_tail(
+    ld: FastOp,
+    tj: FastOp,
+    mut toks: [u16; 96],
+    mut tn: u64,
+    mut auxs: [u64; 128],
+    mut an: u64,
+) -> bool {
+    if !is_simple_bd(ld) || ld.dst >= 16u8 || tj.dst != ld.dst {
+        return false
+    }
+    let cc = tj.cc().to_u16()
+    if tj.kind == K_TESTJ_RR && tj.src == ld.dst {
+        let twc = tj.sub
+        let op: u8 = if ld.kind == K_MOVSX_RM && (ld.sub >> 2u8) == FAST_W8 {
+            let dwc = ld.sub & 3u8
+            if dwc == FAST_W64 && twc <= FAST_W64 {
+                port_guest_mem.SCALAR_OP_LD_M8_SX64_TEST_JCC
+            } else if dwc == FAST_W32 && twc <= FAST_W32 {
+                port_guest_mem.SCALAR_OP_LD_M8_SX32_TEST_JCC
+            } else {
+                0u8
+            }
+        } else if ld.kind == K_MOVZX_RM && (ld.sub >> 2u8) == FAST_W8 {
+            let dwc = ld.sub & 3u8
+            if (dwc == FAST_W32 || dwc == FAST_W64) && twc == FAST_W8 {
+                port_guest_mem.SCALAR_OP_LD_M8_ZX_TEST8_JCC
+            } else if (dwc == FAST_W32 || dwc == FAST_W64) && (twc == FAST_W32 || twc == FAST_W64) {
+                port_guest_mem.SCALAR_OP_LD_M8_ZX_TEST32_JCC
+            } else {
+                0u8
+            }
+        } else if ld.kind == K_MOV_RM && ld.sub == FAST_W8 && twc == FAST_W8 {
+            port_guest_mem.SCALAR_OP_LD_M8_TEST8_JCC
+        } else {
+            0u8
+        }
+        if op == 0u8 { return false }
+        return push_tok(mut toks, mut tn, port_guest_mem.pack_scalar_tok(op, ld.dst, ld.src))
+            && push_tok(mut toks, mut tn, cc)
+            && push_aux(mut auxs, mut an, ld.disp_or_imm)
+            && push_aux(mut auxs, mut an, tj.aux)
+    }
+    if tj.kind == K_CMPJ_RI && ld.kind == K_MOVZX_RM && (ld.sub >> 2u8) == FAST_W8 {
+        let dwc = ld.sub & 3u8
+        let cwc = tj.sub
+        if (dwc == FAST_W32 || dwc == FAST_W64) && (cwc == FAST_W32 || cwc == FAST_W64) {
+            let tok2 = cc | (if cwc == FAST_W64 { 0x80u16 } else { 0u16 })
+            return push_tok(mut toks, mut tn, port_guest_mem.pack_scalar_tok(port_guest_mem.SCALAR_OP_LD_M8_CMP_RI_JCC, ld.dst, ld.src))
+                && push_tok(mut toks, mut tn, tok2)
+                && push_aux(mut auxs, mut an, ld.disp_or_imm)
+                && push_aux(mut auxs, mut an, tj.disp_or_imm)
+                && push_aux(mut auxs, mut an, tj.aux)
+        }
+    }
+    false
+}
+
+priv fn pk(op: u8, dst: u8, src: u8) -> u16 {
+    port_guest_mem.pack_scalar_tok(op, dst, src)
+}
+
+/// Emit a single non-branch core ALU/shift/unary `FastOp` into `(toks, auxs)`.
+priv fn emit_scalar_alu_op(
+    op: FastOp,
+    mut toks: [u16; 96],
+    mut tn: u64,
+    mut auxs: [u64; 128],
+    mut an: u64,
+) -> bool {
+    let k = op.kind
+    let wc = op.sub
+    if wc > FAST_W64 || op.dst >= 16u8 {
+        return false
+    }
+    match k {
+        K_ADD_RR | K_SUB_RR | K_AND_RR | K_OR_RR | K_XOR_RR => {
+            if op.src >= 16u8 { return false }
+            let sub_i: u8 = if k == K_ADD_RR { 0u8 } else if k == K_SUB_RR { 1u8 } else if k == K_AND_RR { 2u8 } else if k == K_OR_RR { 3u8 } else { 4u8 }
+            push_tok(mut toks, mut tn, pk(port_guest_mem.SCALAR_OP_ALU_RR_BASE + wc * 5u8 + sub_i, op.dst, op.src))
+        }
+        K_ADD_RI | K_SUB_RI | K_AND_RI | K_OR_RI | K_XOR_RI => {
+            let sub_i: u8 = if k == K_ADD_RI { 0u8 } else if k == K_SUB_RI { 1u8 } else if k == K_AND_RI { 2u8 } else if k == K_OR_RI { 3u8 } else { 4u8 }
+            push_tok(mut toks, mut tn, pk(port_guest_mem.SCALAR_OP_ALU_RI_BASE + wc * 5u8 + sub_i, op.dst, 0u8))
+                && push_aux(mut auxs, mut an, op.disp_or_imm)
+        }
+        K_ADC_RR if op.src < 16u8 => push_tok(mut toks, mut tn, pk(port_guest_mem.SCALAR_OP_ADC_RR_BASE + wc, op.dst, op.src))
+        K_SBB_RR if op.src < 16u8 => push_tok(mut toks, mut tn, pk(port_guest_mem.SCALAR_OP_SBB_RR_BASE + wc, op.dst, op.src))
+        K_ADC_RI => push_tok(mut toks, mut tn, pk(port_guest_mem.SCALAR_OP_ADC_RI_BASE + wc, op.dst, 0u8)) && push_aux(mut auxs, mut an, op.disp_or_imm)
+        K_SBB_RI => push_tok(mut toks, mut tn, pk(port_guest_mem.SCALAR_OP_SBB_RI_BASE + wc, op.dst, 0u8)) && push_aux(mut auxs, mut an, op.disp_or_imm)
+        K_INC_R => push_tok(mut toks, mut tn, pk(port_guest_mem.SCALAR_OP_INC_R_BASE + wc, op.dst, 0u8))
+        K_DEC_R => push_tok(mut toks, mut tn, pk(port_guest_mem.SCALAR_OP_DEC_R_BASE + wc, op.dst, 0u8))
+        K_NEG_R => push_tok(mut toks, mut tn, pk(port_guest_mem.SCALAR_OP_NEG_R_BASE + wc, op.dst, 0u8))
+        K_NOT_R => push_tok(mut toks, mut tn, pk(port_guest_mem.SCALAR_OP_NOT_R_BASE + wc, op.dst, 0u8))
+        K_CMP_RR if op.src < 16u8 => push_tok(mut toks, mut tn, pk(port_guest_mem.SCALAR_OP_CMP_RR_BASE + wc, op.dst, op.src))
+        K_CMP_RI => push_tok(mut toks, mut tn, pk(port_guest_mem.SCALAR_OP_CMP_RI_BASE + wc, op.dst, 0u8)) && push_aux(mut auxs, mut an, op.disp_or_imm)
+        K_TEST_RR if op.src < 16u8 => push_tok(mut toks, mut tn, pk(port_guest_mem.SCALAR_OP_TEST_RR_BASE + wc, op.dst, op.src))
+        K_TEST_RI => push_tok(mut toks, mut tn, pk(port_guest_mem.SCALAR_OP_TEST_RI_BASE + wc, op.dst, 0u8)) && push_aux(mut auxs, mut an, op.disp_or_imm)
+        K_CMP_RM if is_simple_bd(op) => push_tok(mut toks, mut tn, pk(port_guest_mem.SCALAR_OP_CMP_RM_BASE + wc, op.dst, op.src)) && push_aux(mut auxs, mut an, op.disp_or_imm)
+        K_TEST_RM if is_simple_bd(op) => push_tok(mut toks, mut tn, pk(port_guest_mem.SCALAR_OP_TEST_RM_BASE + wc, op.dst, op.src)) && push_aux(mut auxs, mut an, op.disp_or_imm)
+        K_SHL_RI => push_tok(mut toks, mut tn, pk(port_guest_mem.SCALAR_OP_SHL_RI_BASE + wc, op.dst, 0u8)) && push_aux(mut auxs, mut an, op.disp_or_imm)
+        K_SHR_RI => push_tok(mut toks, mut tn, pk(port_guest_mem.SCALAR_OP_SHR_RI_BASE + wc, op.dst, 0u8)) && push_aux(mut auxs, mut an, op.disp_or_imm)
+        K_SAR_RI => push_tok(mut toks, mut tn, pk(port_guest_mem.SCALAR_OP_SAR_RI_BASE + wc, op.dst, 0u8)) && push_aux(mut auxs, mut an, op.disp_or_imm)
+        K_SHL_RC => push_tok(mut toks, mut tn, pk(port_guest_mem.SCALAR_OP_SHL_RC_BASE + wc, op.dst, 0u8))
+        K_SHR_RC => push_tok(mut toks, mut tn, pk(port_guest_mem.SCALAR_OP_SHR_RC_BASE + wc, op.dst, 0u8))
+        K_SAR_RC => push_tok(mut toks, mut tn, pk(port_guest_mem.SCALAR_OP_SAR_RC_BASE + wc, op.dst, 0u8))
+        K_IMUL_RR if op.src < 16u8 && wc >= FAST_W16 => push_tok(mut toks, mut tn, pk(port_guest_mem.SCALAR_OP_IMUL16_RR + (wc - 1u8), op.dst, op.src))
+        K_IMUL_RRI if op.src < 16u8 && wc >= FAST_W16 => {
+            push_tok(mut toks, mut tn, pk(port_guest_mem.SCALAR_OP_IMUL16_RRI + (wc - 1u8), op.dst, op.src))
+                && push_aux(mut auxs, mut an, op.disp_or_imm)
+        }
+        K_XCHG_RR if op.src < 16u8 => push_tok(mut toks, mut tn, pk(port_guest_mem.SCALAR_OP_XCHG_RR_BASE + wc, op.dst, op.src))
+        K_BSWAP_R if wc == FAST_W32 => push_tok(mut toks, mut tn, pk(port_guest_mem.SCALAR_OP_BSWAP32_R, op.dst, 0u8))
+        K_BSWAP_R if wc == FAST_W64 => push_tok(mut toks, mut tn, pk(port_guest_mem.SCALAR_OP_BSWAP64_R, op.dst, 0u8))
+        K_CMOV_RR if op.src < 16u8 && wc >= FAST_W16 => {
+            push_tok(mut toks, mut tn, pk(port_guest_mem.SCALAR_OP_CMOV16_RR + (wc - 1u8), op.dst, op.src))
+                && push_tok(mut toks, mut tn, op.cc().to_u16())
+        }
+        _ => emit_scalar_alu_mem_op(op, mut toks, mut tn, mut auxs, mut an)
+    }
+}
+
+priv fn emit_scalar_alu_mem_op(
+    op: FastOp,
+    mut toks: [u16; 96],
+    mut tn: u64,
+    mut auxs: [u64; 128],
+    mut an: u64,
+) -> bool {
+    if !is_simple_bd(op) { return false }
+    let wc = op.sub
+    let sop: u8 = match op.kind {
+        K_ADD_RM => match wc { FAST_W8 => port_guest_mem.SCALAR_OP_ADD8_RM, FAST_W16 => port_guest_mem.SCALAR_OP_ADD16_RM, FAST_W32 => port_guest_mem.SCALAR_OP_ADD32_RM, FAST_W64 => port_guest_mem.SCALAR_OP_ADD64_RM, _ => 0u8 }
+        K_SUB_RM => match wc { FAST_W8 => port_guest_mem.SCALAR_OP_SUB8_RM, FAST_W16 => port_guest_mem.SCALAR_OP_SUB16_RM, FAST_W32 => port_guest_mem.SCALAR_OP_SUB32_RM, FAST_W64 => port_guest_mem.SCALAR_OP_SUB64_RM, _ => 0u8 }
+        K_AND_RM => if wc == FAST_W32 { port_guest_mem.SCALAR_OP_AND32_RM } else if wc == FAST_W64 { port_guest_mem.SCALAR_OP_AND64_RM } else { 0u8 }
+        K_OR_RM => if wc == FAST_W32 { port_guest_mem.SCALAR_OP_OR32_RM } else if wc == FAST_W64 { port_guest_mem.SCALAR_OP_OR64_RM } else { 0u8 }
+        K_XOR_RM => if wc == FAST_W32 { port_guest_mem.SCALAR_OP_XOR32_RM } else if wc == FAST_W64 { port_guest_mem.SCALAR_OP_XOR64_RM } else { 0u8 }
+        K_ADD_MR => if wc == FAST_W32 { port_guest_mem.SCALAR_OP_ADD32_MR } else if wc == FAST_W64 { port_guest_mem.SCALAR_OP_ADD64_MR } else { 0u8 }
+        K_SUB_MR => if wc == FAST_W32 { port_guest_mem.SCALAR_OP_SUB32_MR } else if wc == FAST_W64 { port_guest_mem.SCALAR_OP_SUB64_MR } else { 0u8 }
+        _ => 0u8
+    }
+    if sop == 0u8 { return false }
+    push_tok(mut toks, mut tn, port_guest_mem.pack_scalar_tok(sop, op.dst, op.src))
+        && push_aux(mut auxs, mut an, op.disp_or_imm)
+}
+
+/// Emit a single non-branch data-movement / stack / LEA / extend `FastOp`.
+priv fn emit_scalar_mov_op(
+    op: FastOp,
+    mut toks: [u16; 96],
+    mut tn: u64,
+    mut auxs: [u64; 128],
+    mut an: u64,
+) -> bool {
+    let wc = op.sub
+    match op.kind {
+        K_NOP => push_tok(mut toks, mut tn, pk(port_guest_mem.SCALAR_OP_NOP, 0u8, 0u8))
+        K_LEAVE => push_tok(mut toks, mut tn, pk(port_guest_mem.SCALAR_OP_LEAVE, 0u8, 0u8))
+        K_SEXT_ACC if wc <= 5u8 => push_tok(mut toks, mut tn, pk(port_guest_mem.SCALAR_OP_SEXT_ACC, 0u8, wc))
+        K_SETCC_R if op.dst < 16u8 => push_tok(mut toks, mut tn, pk(port_guest_mem.SCALAR_OP_SETCC_R, op.dst, op.cc()))
+        K_PUSH_R if op.dst < 16u8 && wc == FAST_W64 => push_tok(mut toks, mut tn, pk(port_guest_mem.SCALAR_OP_PUSH64_R, op.dst, 0u8))
+        K_PUSH_I if wc == FAST_W64 => push_tok(mut toks, mut tn, pk(port_guest_mem.SCALAR_OP_PUSH64_I, 0u8, 0u8)) && push_aux(mut auxs, mut an, op.disp_or_imm)
+        K_POP_R if op.dst < 16u8 && wc == FAST_W64 => push_tok(mut toks, mut tn, pk(port_guest_mem.SCALAR_OP_POP64_R, op.dst, 0u8))
+        K_MOV_RR if op.dst < 16u8 && op.src < 16u8 && wc <= FAST_W64 => push_tok(mut toks, mut tn, pk(port_guest_mem.SCALAR_OP_MOV_RR_BASE + wc, op.dst, op.src))
+        K_MOV_RI if op.dst < 16u8 && wc <= FAST_W64 => push_tok(mut toks, mut tn, pk(port_guest_mem.SCALAR_OP_MOV_RI_BASE + wc, op.dst, 0u8)) && push_aux(mut auxs, mut an, op.disp_or_imm)
+        K_MOV_RM if op.dst < 16u8 && wc <= FAST_W64 => {
+            if is_simple_bd(op) {
+                push_tok(mut toks, mut tn, pk(port_guest_mem.SCALAR_OP_MOV_RM_BASE + wc, op.dst, op.src)) && push_aux(mut auxs, mut an, op.disp_or_imm)
+            } else if is_simple_abs(op) {
+                push_tok(mut toks, mut tn, pk(port_guest_mem.SCALAR_OP_MOV_RM_ABS_BASE + wc, op.dst, 0u8)) && push_aux(mut auxs, mut an, op.disp_or_imm)
+            } else {
+                let base = if op.src < 16u8 { op.src } else { 0u8 }
+                push_tok(mut toks, mut tn, pk(port_guest_mem.SCALAR_OP_MOV_RM_SIB, op.dst, base))
+                    && push_tok(mut toks, mut tn, pack_sib_from_op(op, true, wc))
+                    && push_aux(mut auxs, mut an, op.disp_or_imm)
+            }
+        }
+        K_MOV_MR if op.dst < 16u8 && wc <= FAST_W64 => {
+            if is_simple_bd(op) {
+                push_tok(mut toks, mut tn, pk(port_guest_mem.SCALAR_OP_MOV_MR_BASE + wc, op.dst, op.src)) && push_aux(mut auxs, mut an, op.disp_or_imm)
+            } else if is_simple_abs(op) && (wc == FAST_W32 || wc == FAST_W64) {
+                let sop = if wc == FAST_W32 { port_guest_mem.SCALAR_OP_MOV32_MR_ABS } else { port_guest_mem.SCALAR_OP_MOV64_MR_ABS }
+                push_tok(mut toks, mut tn, pk(sop, op.dst, 0u8)) && push_aux(mut auxs, mut an, op.disp_or_imm)
+            } else {
+                let base = if op.src < 16u8 { op.src } else { 0u8 }
+                push_tok(mut toks, mut tn, pk(port_guest_mem.SCALAR_OP_MOV_MR_SIB, op.dst, base))
+                    && push_tok(mut toks, mut tn, pack_sib_from_op(op, true, wc))
+                    && push_aux(mut auxs, mut an, op.disp_or_imm)
+            }
+        }
+        K_MOV_MI if wc <= FAST_W64 && is_simple_bd(op) => {
+            push_tok(mut toks, mut tn, pk(port_guest_mem.SCALAR_OP_MOV_MI_BASE + wc, 0u8, op.src))
+                && push_aux(mut auxs, mut an, op.disp_or_imm)
+                && push_aux(mut auxs, mut an, op.aux)
+        }
+        K_LEA if op.dst < 16u8 && wc >= FAST_W16 && wc <= FAST_W64 => {
+            if is_simple_bd(op) && wc == FAST_W32 {
+                push_tok(mut toks, mut tn, pk(port_guest_mem.SCALAR_OP_LEA32_BD, op.dst, op.src)) && push_aux(mut auxs, mut an, op.disp_or_imm)
+            } else if is_simple_bd(op) && wc == FAST_W64 {
+                push_tok(mut toks, mut tn, pk(port_guest_mem.SCALAR_OP_LEA64_BD, op.dst, op.src)) && push_aux(mut auxs, mut an, op.disp_or_imm)
+            } else {
+                let sop = if wc == FAST_W16 { port_guest_mem.SCALAR_OP_LEA16_SIB } else if wc == FAST_W32 { port_guest_mem.SCALAR_OP_LEA32_SIB } else { port_guest_mem.SCALAR_OP_LEA64_SIB }
+                let base = if op.src < 16u8 { op.src } else { 0u8 }
+                push_tok(mut toks, mut tn, pk(sop, op.dst, base))
+                    && push_tok(mut toks, mut tn, pack_sib_from_op(op, false, wc))
+                    && push_aux(mut auxs, mut an, op.disp_or_imm)
+            }
+        }
+        K_MOVZX_RR if op.dst < 16u8 && op.src < 16u8 => emit_scalar_ext(op, false, false, mut toks, mut tn, mut auxs, mut an)
+        K_MOVSX_RR | K_MOVSXD_RR if op.dst < 16u8 && op.src < 16u8 => emit_scalar_ext(op, true, false, mut toks, mut tn, mut auxs, mut an)
+        K_MOVZX_RM if op.dst < 16u8 && is_simple_bd(op) => emit_scalar_ext(op, false, true, mut toks, mut tn, mut auxs, mut an)
+        K_MOVSX_RM if op.dst < 16u8 && is_simple_bd(op) => emit_scalar_ext(op, true, true, mut toks, mut tn, mut auxs, mut an)
+        _ => emit_scalar_alu_op(op, mut toks, mut tn, mut auxs, mut an)
+    }
+}
+
+priv fn emit_scalar_ext(
+    op: FastOp,
+    signed: bool,
+    is_mem: bool,
+    mut toks: [u16; 96],
+    mut tn: u64,
+    mut auxs: [u64; 128],
+    mut an: u64,
+) -> bool {
+    let dwc = op.sub & 3u8
+    let swc = (op.sub >> 2u8) & 3u8
+    let sop: u8 = if !signed && !is_mem {
+        if swc == FAST_W8 && dwc == FAST_W16 { port_guest_mem.SCALAR_OP_MOVZX16_R8 }
+        else if swc == FAST_W8 && (dwc == FAST_W32 || dwc == FAST_W64) { port_guest_mem.SCALAR_OP_MOVZX32_R8 }
+        else if swc == FAST_W16 && (dwc == FAST_W32 || dwc == FAST_W64) { port_guest_mem.SCALAR_OP_MOVZX32_R16 }
+        else { 0u8 }
+    } else if signed && !is_mem {
+        if swc == FAST_W8 && dwc == FAST_W16 { port_guest_mem.SCALAR_OP_MOVSX16_R8 }
+        else if swc == FAST_W8 && dwc == FAST_W32 { port_guest_mem.SCALAR_OP_MOVSX32_R8 }
+        else if swc == FAST_W8 && dwc == FAST_W64 { port_guest_mem.SCALAR_OP_MOVSX64_R8 }
+        else if swc == FAST_W16 && dwc == FAST_W16 { port_guest_mem.SCALAR_OP_MOV_RR_BASE + FAST_W16 }
+        else if swc == FAST_W16 && dwc == FAST_W32 { port_guest_mem.SCALAR_OP_MOVSX32_R16 }
+        else if swc == FAST_W16 && dwc == FAST_W64 { port_guest_mem.SCALAR_OP_MOVSX64_R16 }
+        else if swc == FAST_W32 && dwc == FAST_W32 { port_guest_mem.SCALAR_OP_MOV_RR_BASE + FAST_W32 }
+        else if swc == FAST_W32 && dwc == FAST_W64 { port_guest_mem.SCALAR_OP_MOVSXD64_R32 }
+        else { 0u8 }
+    } else if !signed && is_mem {
+        if swc == FAST_W8 && dwc == FAST_W16 { port_guest_mem.SCALAR_OP_MOVZX16_M8 }
+        else if swc == FAST_W8 && (dwc == FAST_W32 || dwc == FAST_W64) { port_guest_mem.SCALAR_OP_MOVZX32_M8 }
+        else if swc == FAST_W16 && (dwc == FAST_W32 || dwc == FAST_W64) { port_guest_mem.SCALAR_OP_MOVZX32_M16 }
+        else { 0u8 }
+    } else {
+        if swc == FAST_W8 && dwc == FAST_W16 { port_guest_mem.SCALAR_OP_MOVSX16_M8 }
+        else if swc == FAST_W8 && dwc == FAST_W32 { port_guest_mem.SCALAR_OP_MOVSX32_M8 }
+        else if swc == FAST_W8 && dwc == FAST_W64 { port_guest_mem.SCALAR_OP_MOVSX64_M8 }
+        else if swc == FAST_W16 && dwc == FAST_W32 { port_guest_mem.SCALAR_OP_MOVSX32_M16 }
+        else if swc == FAST_W16 && dwc == FAST_W64 { port_guest_mem.SCALAR_OP_MOVSX64_M16 }
+        else if swc == FAST_W32 && dwc == FAST_W64 { port_guest_mem.SCALAR_OP_MOVSXD64_M32 }
+        else { 0u8 }
+    }
+    if sop == 0u8 { return false }
+    if !push_tok(mut toks, mut tn, port_guest_mem.pack_scalar_tok(sop, op.dst, op.src)) { return false }
+    if is_mem { push_aux(mut auxs, mut an, op.disp_or_imm) } else { true }
+}
+
+/// Emit a terminal fused `CMPJ`/`TESTJ` (2 `FastOp` slots) or branch/call/ret (1 slot).
+/// Returns `FastOp` slots consumed (`0` if unsupported).
+priv fn emit_scalar_term_op(
+    op: FastOp,
+    rem_ops: u64,
+    blk_rip: u64,
+    allow_direct_term: bool,
+    mut toks: [u16; 96],
+    mut tn: u64,
+    mut auxs: [u64; 128],
+    mut an: u64,
+) -> u64 {
+    let wc = op.sub
+    if op.kind == K_RET && rem_ops == 1u64 {
+        return if push_tok(mut toks, mut tn, pk(port_guest_mem.SCALAR_OP_RET, 0u8, 0u8)) { 1u64 } else { 0u64 }
+    }
+    if op.kind == K_RET_IMM && rem_ops == 1u64 {
+        let ok = push_tok(mut toks, mut tn, pk(port_guest_mem.SCALAR_OP_RET_IMM, 0u8, 0u8)) && push_aux(mut auxs, mut an, op.disp_or_imm)
+        return if ok { 1u64 } else { 0u64 }
+    }
+    if !allow_direct_term {
+        return 0u64
+    }
+    if rem_ops == 1u64 {
+        if op.kind == K_JMP_REL {
+            let ok = push_tok(mut toks, mut tn, pk(port_guest_mem.SCALAR_OP_JMP_REL, 0u8, 0u8)) && push_aux(mut auxs, mut an, op.aux)
+            return if ok { 1u64 } else { 0u64 }
+        }
+        if op.kind == K_CALL_REL {
+            let next_ip = std.u64.wrapping_add(blk_rip, op.rip_off.to_u64() + op.len.to_u64())
+            let ok = push_tok(mut toks, mut tn, pk(port_guest_mem.SCALAR_OP_CALL_REL, 0u8, 0u8))
+                && push_aux(mut auxs, mut an, next_ip)
+                && push_aux(mut auxs, mut an, op.aux)
+            return if ok { 1u64 } else { 0u64 }
+        }
+        if op.kind == K_JCC {
+            let ok = push_tok(mut toks, mut tn, pk(port_guest_mem.SCALAR_OP_JCC_CC, op.cc(), 0u8)) && push_aux(mut auxs, mut an, op.aux)
+            return if ok { 1u64 } else { 0u64 }
+        }
+        return 0u64
+    }
+    if rem_ops != 2u64 || wc > FAST_W64 || op.dst >= 16u8 {
+        return 0u64
+    }
+    let cc = op.cc()
+    let ok = match op.kind {
+        K_CMPJ_RR if op.src < 16u8 => {
+            push_tok(mut toks, mut tn, pk(port_guest_mem.SCALAR_OP_CMP_RR_JCC_BASE + wc, op.dst, op.src))
+                && push_tok(mut toks, mut tn, cc.to_u16())
+                && push_aux(mut auxs, mut an, op.aux)
+        }
+        K_CMPJ_RI => {
+            push_tok(mut toks, mut tn, pk(port_guest_mem.SCALAR_OP_CMP_RI_JCC_BASE + wc, op.dst, cc))
+                && push_aux(mut auxs, mut an, op.disp_or_imm)
+                && push_aux(mut auxs, mut an, op.aux)
+        }
+        K_TESTJ_RR if op.src < 16u8 => {
+            push_tok(mut toks, mut tn, pk(port_guest_mem.SCALAR_OP_TEST_RR_JCC_BASE + wc, op.dst, op.src))
+                && push_tok(mut toks, mut tn, cc.to_u16())
+                && push_aux(mut auxs, mut an, op.aux)
+        }
+        K_TESTJ_RI => {
+            push_tok(mut toks, mut tn, pk(port_guest_mem.SCALAR_OP_TEST_RI_JCC_BASE + wc, op.dst, cc))
+                && push_aux(mut auxs, mut an, op.disp_or_imm)
+                && push_aux(mut auxs, mut an, op.aux)
+        }
+        K_CMPJ_RM if is_simple_bd(op) => {
+            push_tok(mut toks, mut tn, pk(port_guest_mem.SCALAR_OP_CMP_RM_JCC_BASE + wc, op.dst, op.src))
+                && push_tok(mut toks, mut tn, cc.to_u16())
+                && push_aux(mut auxs, mut an, op.disp_or_imm)
+                && push_aux(mut auxs, mut an, op.aux)
+        }
+        _ => false
+    }
+    if ok { 2u64 } else { 0u64 }
+}
+
+/// Compile `bc.ops[blk.start..blk.start + blk.count]` into `bc.scalar_tokens` /
+/// `bc.scalar_aux` and return its `ScalarBlockMeta`.
+priv fn compile_scalar_block(
+    mut bc: FastBlockCache,
+    blk: BlkEntry,
+    allow_direct_term: bool,
+) -> ScalarBlockMeta {
+    let cnt = blk.count.to_u64()
+    if cnt == 0u64 || cnt > FAST_BLK_MAX_INSNS.to_u64() {
+        return ScalarBlockMeta { gen: bc.gen, sgen: bc.scalar_gen, tok_start: 0u32, aux_start: 0u16, op_count: 0u8, flags: 0u8 }
+    }
+    let toks: [u16; 96] = [0u16; 96]
+    let auxs: [u64; 128] = [0u64; 128]
+    let tn: u64 = 0u64
+    let an: u64 = 0u64
+    let i: u64 = 0u64
+    let has_term = false
+    let has_direct_term = false
+    let starts_fused3 = false
+    let start = blk.start.to_u64()
+
+    while i < cnt {
+        let rem = cnt - i
+        if rem == 3u64 && allow_direct_term {
+            let stn = tn
+            let san = an
+            if try_emit_fused_byte_tail(bc.ops[start + i], bc.ops[start + i + 1u64], mut toks, mut tn, mut auxs, mut an) {
+                if i == 0u64 { starts_fused3 = true }
+                i += 3u64
+                has_term = true
+                has_direct_term = true
+                break
+            }
+            tn = stn
+            an = san
+        }
+        let op = bc.ops[start + i]
+        if op.kind == K_GENERIC {
+            break
+        }
+        let stn = tn
+        let san = an
+        let tused = emit_scalar_term_op(op, rem, blk.rip, allow_direct_term, mut toks, mut tn, mut auxs, mut an)
+        if tused > 0u64 {
+            i += tused
+            has_term = true
+            if op.kind != K_RET && op.kind != K_RET_IMM {
+                has_direct_term = true
+            }
+            break
+        }
+        tn = stn
+        an = san
+        if emit_scalar_mov_op(op, mut toks, mut tn, mut auxs, mut an) {
+            i += 1u64
+        } else {
+            tn = stn
+            an = san
+            break
+        }
+    }
+
+    if i == 0u64 {
+        return ScalarBlockMeta { gen: bc.gen, sgen: bc.scalar_gen, tok_start: 0u32, aux_start: 0u16, op_count: 0u8, flags: 0u8 }
+    }
+    if !has_term {
+        let end_op = if i == cnt && blk.fall_rip != 0u64 {
+            port_guest_mem.SCALAR_OP_FALL
+        } else {
+            port_guest_mem.SCALAR_OP_END
+        }
+        if !push_tok(mut toks, mut tn, port_guest_mem.pack_scalar_tok(end_op, 0u8, 0u8)) {
+            return ScalarBlockMeta { gen: bc.gen, sgen: bc.scalar_gen, tok_start: 0u32, aux_start: 0u16, op_count: 0u8, flags: 0u8 }
+        }
+    }
+
+    // Bound side-arena size (max 20-bit aux_start = 1,048,575; soft cap 2x ops_cap).
+    let max_tok = bc.ops_cap.to_u64() * 2u64
+    let max_aux_raw = bc.ops_cap.to_u64() * 2u64
+    let max_aux = if max_aux_raw > 0xF_FF00u64 { 0xF_FF00u64 } else { max_aux_raw }
+    if bc.scalar_tokens.len() + tn > max_tok || bc.scalar_aux.len() + an > max_aux {
+        reset_scalar_tables(mut bc)
+        if tn > max_tok || an > max_aux {
+            return ScalarBlockMeta { gen: bc.gen, sgen: bc.scalar_gen, tok_start: 0u32, aux_start: 0u16, op_count: 0u8, flags: 0u8 }
+        }
+    }
+    let ts = bc.scalar_tokens.len()
+    let as_ = bc.scalar_aux.len()
+    let k: u64 = 0u64
+    while k < tn {
+        bc.scalar_tokens.push(toks[k])
+        k += 1u64
+    }
+    k = 0u64
+    while k < an {
+        bc.scalar_aux.push(auxs[k])
+        k += 1u64
+    }
+    let aux_hi = (((as_ >> 16u64) & 0x0Fu64).to_u8()) << SMETA_AUX_HI_SHIFT
+    let flags = aux_hi
+        | (if has_direct_term { SMETA_HAS_TERM } else { 0u8 })
+        | (if starts_fused3 { SMETA_STARTS_FUSED3 } else { 0u8 })
+    bc.scalar_blocks_compiled += 1u64
+    bc.arm64_prefixes_compiled += 1u64
+    ScalarBlockMeta {
+        gen: bc.gen
+        sgen: bc.scalar_gen
+        tok_start: ts.to_u32()
+        aux_start: (as_ & 0xFFFFu64).to_u16()
+        op_count: i.to_u8()
+        flags
+    }
+}
+
+/// Populate a validated `(taken or fall)` in-table ARM64 link from `prev_slot`
+/// to `dst_slot` when safe (same generation, no hook target, not sentinel, and
+/// not bypassing an unrejected `fast_loops` self-loop).
+priv fn maybe_link_scalar_edge(
+    mut bc: FastBlockCache,
+    prev_slot: u64,
+    prev_rip: u64,
+    prev_was_taken: bool,
+    dst_slot: u64,
+    dst_rip: u64,
+    sentinel: u64,
+    trust_hooks: bool,
+) {
+    if !trust_hooks || dst_rip == 0u64 || dst_rip == sentinel {
+        return
+    }
+    let n = bc.scalar_links.len()
+    if prev_slot >= n || dst_slot >= n {
+        return
+    }
+    let gen = bc.gen
+    let pblk = bc.blocks[prev_slot]
+    let dblk = bc.blocks[dst_slot]
+    if pblk.gen != gen || pblk.rip != prev_rip || dblk.gen != gen || dblk.rip != dst_rip {
+        return
+    }
+    if pblk.has_host_target {
+        return
+    }
+    if prev_was_taken && pblk.taken_rip != dst_rip {
+        return
+    }
+    if !prev_was_taken && pblk.fall_rip != dst_rip {
+        return
+    }
+    // Keep `fast_loops` first choice for unrejected self-loops.
+    let dst_is_self = (dblk.taken_rip == dst_rip || dblk.fall_rip == dst_rip) && !dblk.has_generic && !dblk.has_host_target
+    if bc.fast_loops_enabled && dst_is_self && dblk.plan_id != LOOP_PLAN_UNOPT {
+        return
+    }
+    let dmeta = bc.scalar_meta[dst_slot]
+    if dmeta.gen != gen || dmeta.sgen != bc.scalar_gen || dmeta.op_count == 0u8 {
+        return
+    }
+    let lgen = bc.scalar_link_gen
+    let dtok = dmeta.tok_start
+    let daux = smeta_aux_start(dmeta)
+    if prev_was_taken {
+        bc.scalar_links[prev_slot].taken_gen = lgen
+        bc.scalar_links[prev_slot].taken_slot = dst_slot.to_u32()
+        bc.scalar_links[prev_slot].taken_tok = dtok
+        bc.scalar_links[prev_slot].taken_aux = daux
+    } else {
+        bc.scalar_links[prev_slot].fall_gen = lgen
+        bc.scalar_links[prev_slot].fall_slot = dst_slot.to_u32()
+        bc.scalar_links[prev_slot].fall_tok = dtok
+        bc.scalar_links[prev_slot].fall_aux = daux
+    }
+}
+
+/// Lazily compile and run `bc.blocks[slot]` through the expanded 256-entry 16 KiB
+/// static ARM64 scalar table, following validated in-table block links while
+/// `rem_budget` permits.
+priv fn try_exec_fast_scalar(
+    mut bc: FastBlockCache,
+    slot: u64,
+    blk: BlkEntry,
+    rem_budget: u64,
+    tso: bool,
+    gs_base: u64,
+    sentinel: u64,
+    trust_hooks: bool,
+    prev_slot: u64,
+    prev_rip: u64,
+    prev_was_taken: bool,
+    mut cpu: x86_cpu.Cpu,
+) -> ScalarRunResult needs { port_guest_mem.GuestMemSys } {
+    if rem_budget == 0u64 || blk.count == 0u8 {
+        return ScalarRunResult.skip()
+    }
+    ensure_scalar_tables(mut bc)
+    if bc.scalar_link_sentinel != sentinel {
+        bc.scalar_link_sentinel = sentinel
+        bump_scalar_link_gen(mut bc)
+    }
+    let allow_direct_term = !blk.has_host_target && trust_hooks
+    let meta = bc.scalar_meta[slot]
+    if meta.gen != bc.gen || meta.sgen != bc.scalar_gen {
+        meta = compile_scalar_block(mut bc, blk, allow_direct_term)
+        bc.scalar_meta[slot] = meta
+    }
+    if meta.op_count == 0u8 {
+        return ScalarRunResult.skip()
+    }
+    if !trust_hooks && (meta.flags & SMETA_HAS_TERM) != 0u8 {
+        return ScalarRunResult.skip()
+    }
+    if (meta.flags & SMETA_STARTS_FUSED3) != 0u8 && rem_budget < 3u64 {
+        return ScalarRunResult.skip()
+    }
+    if trust_hooks && prev_slot < bc.blocks.len() {
+        maybe_link_scalar_edge(mut bc, prev_slot, prev_rip, prev_was_taken, slot, blk.rip, sentinel, trust_hooks)
+    }
+
+    let cfg: u8 = (if tso { port_guest_mem.SCALAR_CFG_TSO } else { 0u8 })
+        | (if trust_hooks { port_guest_mem.SCALAR_CFG_ALLOW_LINKS } else { 0u8 })
+    let st = port_guest_mem.InterpScalarState {
+        budget: rem_budget
+        gs_base
+        tok_index: meta.tok_start
+        aux_index: smeta_aux_start(meta)
+        cur_slot: slot.to_u32()
+        cur_op_idx: 0u32
+        link_gen: if trust_hooks { bc.scalar_link_gen } else { 0u32 }
+        cfg_flags: cfg
+        cf: if cpu.cf { 1u8 } else { 0u8 }
+        zf: if cpu.zf { 1u8 } else { 0u8 }
+        sf: if cpu.sf { 1u8 } else { 0u8 }
+        of: if cpu.of { 1u8 } else { 0u8 }
+        pfv: cpu.pfv
+    }
+    let lb = cpu.last_bits
+    port_guest_mem.GuestMemSys.interp_arm64_scalar_run(
+        mut st,
+        mut cpu.gpr,
+        mut lb,
+        bc.scalar_tokens,
+        bc.scalar_aux,
+        bc.scalar_links,
+        bc.scalar_tokens.len().to_u32(),
+        bc.scalar_links.len().to_u32(),
+    )
+    cpu.last_bits = lb
+    cpu.cf = st.cf != 0u8
+    cpu.zf = st.zf != 0u8
+    cpu.sf = st.sf != 0u8
+    cpu.of = st.of != 0u8
+    cpu.pfv = st.pfv
+
+    if st.steps > 0u64 {
+        bc.scalar_table_entries += 1u64
+        bc.scalar_table_steps += st.steps
+        bc.scalar_table_links += st.links_taken.to_u64()
+        bc.arm64_prefix_entries += 1u64
+        bc.arm64_prefix_steps += st.steps
+    }
+    if st.exit_kind == port_guest_mem.SCALAR_EXIT_BAIL {
+        bc.scalar_table_bailouts += 1u64
+    }
+    ScalarRunResult {
+        steps: st.steps
+        next_rip: st.next_rip
+        out_slot: st.cur_slot
+        out_op_idx: st.cur_op_idx
+        links_taken: st.links_taken
+        exit_kind: st.exit_kind
+        ran: true
+        pad0: 0u16
+    }
+}

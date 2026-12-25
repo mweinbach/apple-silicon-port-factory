@@ -1,0 +1,229 @@
+// SPDX-License-Identifier: MIT OR Apache-2.0
+/// Zero-allocation single-`FastOp` trapped step helper with pre-fault raw `Cpu`
+/// checkpointing and exact `RIP` rollback (for callers executing inside
+/// `port_signals.with_fault_trap` where a hardware fault unwinds via
+/// `aspf_asm_anchor_jump` without returning or running `defer` blocks).
+namespace x86_exec
+
+/// Outcome of stepping one pre-decoded `FastOp` via `step_fast_op_trapped_raw`.
+@derive(Copy, Eq, Show)
+pub enum FastOpStepOutcome {
+    /// Completed sequentially; `next_rip` is the next guest instruction VA.
+    Next { next_rip: u64, steps: u64 }
+    /// Completed a control-flow transfer to `target`.
+    Branch { target: u64, steps: u64 }
+    /// Mid-pair `budget == 1` cut on a fused `CMPJ`/`TESTJ`: flags are committed
+    /// and execution paused at `jcc_rip`.
+    MidPair { jcc_rip: u64 }
+    /// Reached `ctx.return_sentinel` on `RET`/`RET_IMM`.
+    Returned { steps: u64 }
+    /// Targeted a host hook; `cpu` matches `x86_interp`'s `HostCall` convention.
+    HostCall { target_va: u64, return_rip: u64, call_rip: u64, steps: u64 }
+    /// Unsupported by the trapped fast helper (`K_GENERIC`, SSE/FP, etc.); caller
+    /// should execute via `x86_interp.step_detail_with`.
+    Fallback
+    GeneralProtection { rip: u64 }
+    DivideByZero { rip: u64 }
+    DivideOverflow { rip: u64 }
+    MemFault { rip: u64, err: port_guest_mem.MemError }
+}
+
+/// Return `true` iff executing `op` can access guest memory, raise `#DE`/`#GP`,
+/// or delegates to `K_GENERIC`.
+pub fn fast_op_may_fault(op: FastOp) -> bool {
+    if (op.flags & FAST_FLAG_MEM) != 0u16 {
+        return true
+    }
+    match op.kind {
+        K_GENERIC
+        | K_MOV_RM | K_MOV_MR | K_MOV_MI
+        | K_MOVZX_RM | K_MOVSX_RM
+        | K_PUSH_R | K_POP_R | K_PUSH_I | K_PUSH_M | K_POP_M | K_LEAVE
+        | K_ADD_RM | K_ADD_MR | K_SUB_RM | K_SUB_MR
+        | K_AND_RM | K_OR_RM | K_XOR_RM | K_CMP_RM | K_TEST_RM
+        | K_CMOV_RM | K_SETCC_M | K_CMPJ_RM
+        | K_CALL_REL | K_CALL_IND | K_JMP_IND | K_RET | K_RET_IMM
+        | K_BSF_RM | K_BSR_RM | K_TZCNT_RM | K_LZCNT_RM | K_POPCNT_RM
+        | K_BIT_MR | K_BIT_MI | K_MOVBE_RM | K_MOVBE_MR
+        | K_DIV | K_IDIV | K_STRING
+        | K_VBIT_RM | K_VINT_RM | K_VFP_RM | K_VMOV => true
+        K_MOVSS | K_MOVSD | K_ADDSS | K_ADDSD | K_SUBSS | K_SUBSD
+        | K_MULSS | K_MULSD | K_DIVSS | K_DIVSD | K_UCOMISS | K_UCOMISD
+        | K_MOVAPS | K_MOVUPS | K_MOVDQU => op.sub != FAST_SSE_RR
+        _ => false
+    }
+}
+
+/// Return `true` iff executing `op` can write guest memory.
+pub fn fast_op_writes_mem(op: FastOp) -> bool {
+    match op.kind {
+        K_GENERIC | K_MOV_MR | K_MOV_MI
+        | K_PUSH_R | K_PUSH_I | K_PUSH_M | K_POP_M
+        | K_ADD_MR | K_SUB_MR | K_SETCC_M | K_MOVBE_MR
+        | K_CALL_REL | K_CALL_IND | K_STRING | K_VMOV => true
+        K_BIT_MR | K_BIT_MI => (op.sub >> 2u8) != 0u8
+        K_MOVSS | K_MOVSD | K_MOVAPS | K_MOVUPS | K_MOVDQU => op.sub == FAST_SSE_MR
+        _ => false
+    }
+}
+
+priv fn checkpoint_cpu_raw(
+    cpu_buf_addr: u64,
+    cpu: x86_cpu.Cpu,
+) needs { port_guest_mem.GuestMemSys } {
+    if cpu_buf_addr != 0u64 {
+        let _ = (try write_cpu_raw(cpu_buf_addr, cpu)).is_ok()
+    }
+}
+
+/// Execute one pre-decoded `FastOp` with zero heap allocations.
+///
+/// Whenever `cpu_buf_addr != 0` and `fast_op_may_fault(op)` is `true`, sets
+/// `cpu.rip = blk_rip + op.rip_off` and flushes `cpu` into `cpu_buf_addr` via
+/// `write_cpu_raw` **strictly before** any guest memory access, so a nonlocal
+/// `with_fault_trap` unwind leaves exact pre-fault `Cpu` state and `RIP` in
+/// `cpu_buf_addr` (recoverable with `read_cpu_raw_into`).
+@overflow(wrap)
+pub fn step_fast_op_trapped_raw(
+    op: FastOp,
+    blk_rip: u64,
+    mut cpu: x86_cpu.Cpu,
+    cpu_buf_addr: u64,
+    ctx: x86_interp.InterpCtx,
+    budget: u64,
+    is_host_target: u64 -> bool,
+) -> FastOpStepOutcome needs { port_guest_mem.GuestMemSys } {
+    if budget == 0u64 || op.kind == K_GENERIC {
+        return .Fallback
+    }
+    let op_rip = blk_rip + op.rip_off.to_u64()
+    let next_rip = op_rip + op.len.to_u64()
+    let tso = ctx.tso
+    let gs_base = if ctx.gs_base != 0u64 { ctx.gs_base } else { cpu.jx.teb }
+    let sentinel = ctx.return_sentinel
+    let may_fault = fast_op_may_fault(op)
+
+    if may_fault {
+        cpu.rip = op_rip
+        checkpoint_cpu_raw(cpu_buf_addr, cpu)
+    }
+
+    // For direct branches/calls targeting a host hook, leave to `.Fallback` (so the
+    // caller handles `HostCall` consistently via `x86_interp` / `fast_exec`), unless
+    // it is a clean guest target.
+    if op.kind == K_JMP_IND || op.kind == K_CALL_IND {
+        return .Fallback
+    }
+    if op.kind == K_JMP_REL || op.kind == K_CALL_REL || op.kind == K_JCC
+        || op.kind == K_CMPJ_RR || op.kind == K_CMPJ_RI || op.kind == K_CMPJ_RM
+        || op.kind == K_TESTJ_RR || op.kind == K_TESTJ_RI
+    {
+        if is_host_target(op.aux) {
+            return .Fallback
+        }
+    }
+
+    // Route extended `FastOp`s (`81..=144`) through `exec_fast_ext` (zero heap alloc).
+    if op.kind >= K_BSF_RR && op.kind <= K_VMOV {
+        if op.kind == K_LOOP && is_host_target(op.aux) {
+            return .Fallback
+        }
+        return match exec_fast_ext(op, mut cpu, ctx, tso, gs_base) {
+            .Done => {
+                cpu.rip = next_rip
+                .Next { next_rip, steps: 1u64 }
+            }
+            .Branch { taken, target } => {
+                let dst = if taken { target } else { next_rip }
+                cpu.rip = dst
+                if taken { .Branch { target: dst, steps: 1u64 } } else { .Next { next_rip: dst, steps: 1u64 } }
+            }
+            .Fallback => .Fallback
+            .GeneralProtection => { cpu.rip = op_rip; .GeneralProtection { rip: op_rip } }
+            .DivideByZero => { cpu.rip = op_rip; .DivideByZero { rip: op_rip } }
+            .DivideOverflow => { cpu.rip = op_rip; .DivideOverflow { rip: op_rip } }
+            .MemFault(err) => { cpu.rip = op_rip; .MemFault { rip: op_rip, err } }
+        }
+    }
+
+    // Encode this single core scalar `FastOp` (stack-only buffers, zero heap alloc)
+    // and execute via `aspf_interp_arm64_scalar_run` with linking disabled.
+    let toks: [u16; 96] = [0u16; 96]
+    let auxs: [u64; 128] = [0u64; 128]
+    let tn: u64 = 0u64
+    let an: u64 = 0u64
+    let is_fused = op.kind == K_CMPJ_RR || op.kind == K_CMPJ_RI || op.kind == K_CMPJ_RM
+        || op.kind == K_TESTJ_RR || op.kind == K_TESTJ_RI
+    let rem_ops = if is_fused { 2u64 } else { 1u64 }
+    let tused = emit_scalar_term_op(op, rem_ops, blk_rip, true, mut toks, mut tn, mut auxs, mut an)
+    if tused == 0u64 {
+        tn = 0u64
+        an = 0u64
+        if !emit_scalar_mov_op(op, mut toks, mut tn, mut auxs, mut an) {
+            return .Fallback
+        }
+        let _ = push_tok(mut toks, mut tn, port_guest_mem.pack_scalar_tok(port_guest_mem.SCALAR_OP_END, 0u8, 0u8))
+    }
+
+    let step_budget = if is_fused && budget >= 2u64 { 2u64 } else { 1u64 }
+    let st = port_guest_mem.InterpScalarState {
+        budget: step_budget
+        gs_base
+        cfg_flags: if tso { port_guest_mem.SCALAR_CFG_TSO } else { 0u8 }
+        cf: if cpu.cf { 1u8 } else { 0u8 }
+        zf: if cpu.zf { 1u8 } else { 0u8 }
+        sf: if cpu.sf { 1u8 } else { 0u8 }
+        of: if cpu.of { 1u8 } else { 0u8 }
+        pfv: cpu.pfv
+    }
+    let lb = cpu.last_bits
+    let no_links: [port_guest_mem.InterpScalarLink; 1] = [port_guest_mem.InterpScalarLink {}]
+    port_guest_mem.GuestMemSys.interp_arm64_scalar_run(
+        mut st,
+        mut cpu.gpr,
+        mut lb,
+        toks,
+        auxs,
+        no_links,
+        tn.to_u32(),
+        0u32,
+    )
+    cpu.last_bits = lb
+    cpu.cf = st.cf != 0u8
+    cpu.zf = st.zf != 0u8
+    cpu.sf = st.sf != 0u8
+    cpu.of = st.of != 0u8
+    cpu.pfv = st.pfv
+
+    if st.exit_kind == port_guest_mem.SCALAR_EXIT_NULL_MEM {
+        cpu.rip = op_rip
+        return .MemFault { rip: op_rip, err: .NullAddress }
+    }
+    if st.exit_kind == port_guest_mem.SCALAR_EXIT_BAIL {
+        cpu.rip = op_rip
+        return .Fallback
+    }
+    if st.exit_kind == port_guest_mem.SCALAR_EXIT_RET {
+        cpu.rip = st.next_rip
+        return if st.next_rip == sentinel {
+            .Returned { steps: st.steps }
+        } else {
+            .Branch { target: st.next_rip, steps: st.steps }
+        }
+    }
+    if st.exit_kind == port_guest_mem.SCALAR_EXIT_TAKEN {
+        cpu.rip = st.next_rip
+        return .Branch { target: st.next_rip, steps: st.steps }
+    }
+    if st.exit_kind == port_guest_mem.SCALAR_EXIT_FALL {
+        let fall = if is_fused { next_rip + op.imm2.to_u64() } else { next_rip }
+        cpu.rip = fall
+        return .Next { next_rip: fall, steps: st.steps }
+    }
+    if is_fused && st.exit_kind == port_guest_mem.SCALAR_EXIT_BUDGET && st.steps == 1u64 {
+        cpu.rip = next_rip
+        return .MidPair { jcc_rip: next_rip }
+    }
+    cpu.rip = next_rip
+    .Next { next_rip, steps: st.steps }
+}

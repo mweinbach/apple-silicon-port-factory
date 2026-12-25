@@ -2121,6 +2121,7 @@ priv fn exec_loop_plan(
     mut cpu: x86_cpu.Cpu,
     max_budget_iters: u64,
     tso: bool,
+    hw_tso: bool,
     gs_base: u64,
 ) -> (u64, bool) needs { port_guest_mem.GuestMemSys } {
     if max_budget_iters < 2u64 {
@@ -2331,12 +2332,15 @@ priv fn exec_loop_plan(
             }
             let fill_byte = (val & 0xFFu64).to_u8()
             let max_b = if uniform { LOOP_PAGE_BYTES } else { LOOP_CHUNK_BYTES }
+            let hw_on = try_enter_loop_hw_tso(hw_tso, tso, run)
+            defer { if hw_on { port_guest_mem.interp_hw_tso_leave() } }
+            let eff_tso = tso && !hw_on
             let done: u64 = 0u64
             while done < run {
                 let chunk = page_chunk_elems(addr, run - done, elem, max_b)
                 if chunk == 0u64 { break }
                 let nbytes = chunk * elem
-                tso_before_write(tso)
+                tso_before_write(eff_tso)
                 if uniform {
                     port_guest_mem.GuestMemSys.fill(addr, fill_byte, nbytes)
                 } else {
@@ -2375,6 +2379,9 @@ priv fn exec_loop_plan(
             if ranges_overlap(src, tw.lo, dst, tw.lo) {
                 return (0u64, true)
             }
+            let hw_on = try_enter_loop_hw_tso(hw_tso, tso, run * 2u64)
+            defer { if hw_on { port_guest_mem.interp_hw_tso_leave() } }
+            let eff_tso = tso && !hw_on
             let done: u64 = 0u64
             while done < run {
                 let cs = page_chunk_elems(src, run - done, elem, LOOP_PAGE_BYTES)
@@ -2382,9 +2389,9 @@ priv fn exec_loop_plan(
                 let chunk = loop_min_u64(cs, cd)
                 if chunk == 0u64 { break }
                 let nbytes = chunk * elem
-                tso_before_write(tso)
+                tso_before_write(eff_tso)
                 port_guest_mem.GuestMemSys.copy(dst, src, nbytes)
-                tso_after_read(tso)
+                tso_after_read(eff_tso)
                 src += nbytes
                 dst += nbytes
                 done += chunk
@@ -2689,7 +2696,7 @@ priv fn try_exec_fast_loop(
         bc.loop_plans[pid_u].ref_bit = 1u8
         let plan = bc.loop_plans[pid_u]
         let max_iters = rem_budget / blk.count.to_u64()
-        return exec_loop_plan(plan, mut cpu, max_iters, tso, gs_base)
+        return exec_loop_plan(plan, mut cpu, max_iters, tso, bc.interp_hw_tso_enabled, gs_base)
     }
     if !from_backedge {
         return (0u64, false)
@@ -2703,7 +2710,7 @@ priv fn try_exec_fast_loop(
     bc.blocks[slot].plan_id = new_pid
     bc.plans_compiled += 1u64
     let max_iters = rem_budget / blk.count.to_u64()
-    exec_loop_plan(plan, mut cpu, max_iters, tso, gs_base)
+    exec_loop_plan(plan, mut cpu, max_iters, tso, bc.interp_hw_tso_enabled, gs_base)
 }
 
 // ---------------------------------------------------------------------------

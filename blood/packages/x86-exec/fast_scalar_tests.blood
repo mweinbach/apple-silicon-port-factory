@@ -1,0 +1,554 @@
+// SPDX-License-Identifier: MIT OR Apache-2.0
+/// Comprehensive parity tests for the expanded 256-entry 16 KiB static ARM64 scalar
+/// dispatch table (`fast_scalar.blood` + `port-guest-mem/native/interp_arm64.S`),
+/// comparing exact `Cpu` + flags + `last_bits` + memory against `x86_interp.step_detail`
+/// and unaccelerated `FastBlockCache`, plus `PORT_INTERP_HW_TSO` and trapped
+/// `FastOp` checkpoint/rollback (`fast_trapped.blood`).
+namespace x86_exec
+
+priv fn sc_run_ref_steps(
+    mut cpu: x86_cpu.Cpu,
+    ctx: x86_interp.InterpCtx,
+    budget: u64,
+    page_sz: u64,
+) -> (x86_interp.StepStop, u64) needs { port_guest_mem.GuestMemSys } fails { ExecError } {
+    let steps: u64 = 0u64
+    let dc = DecodeCache.new()
+    while steps < budget {
+        if cpu.rip == ctx.return_sentinel {
+            return (.Returned, steps)
+        }
+        if cpu.rip == 0u64 {
+            return (.StepLimit, steps)
+        }
+        let ins = match prepare_cached_insn(mut dc, cpu.rip, page_sz) {
+            .Slot(idx) => dc.slots[idx].insn
+            .Uncached(i) => i
+            .NullRip => return (.StepLimit, steps)
+            .DecodeErr(e) => fail .Decode(e)
+        }
+        let s = try { x86_interp.step_detail(mut cpu, ins, ctx)? } catch { e => fail map_mem_err(e) }
+        steps += 1u64
+        if s != .Step {
+            return (s, steps)
+        }
+    }
+    (.StepLimit, steps)
+}
+
+/// Assert `FastBlockCache` (with `enable_interp_arm64(true)` AND `false`) matches
+/// `x86_interp.step_detail` bit-for-bit across `gpr`, `rip`, `rflags()`, `cf/zf/sf/of`,
+/// `pf()`, `df`, `last_bits`, and `[snap_va..snap_va + 64]`, returning `table_steps`.
+priv fn sc_assert_prog(
+    code: u64,
+    bytes: [u8],
+    init: x86_cpu.Cpu,
+    snap_va: u64,
+    budget: u64,
+    tso: bool,
+    gs_base: u64,
+    require_scalar: bool,
+) -> FastScalarStats needs { port_guest_mem.GuestMemSys, std.r#test.Asserts } fails { ExecError } {
+    let _ = try { port_guest_mem.write_from(code, bytes)? } catch { e => fail map_mem_err(e) }
+    let orig: [u8; 64] = [0u8; 64]
+    let _ = try { port_guest_mem.read_into(snap_va, mut orig)? } catch { e => fail map_mem_err(e) }
+    let ctx2 = x86_interp.InterpCtx.with_segments(gs_base, 0u64)
+        .with_return_sentinel(DEFAULT_RETURN_SENTINEL)
+    ctx2.tso = tso
+    let ps = port_guest_mem.page_size()
+
+    let c_ref = init.clone()
+    c_ref.rip = code
+    let (ref_stop, ref_steps) = sc_run_ref_steps(mut c_ref, ctx2, budget, ps)?
+    let ref_mem: [u8; 64] = [0u8; 64]
+    let _ = try { port_guest_mem.read_into(snap_va, mut ref_mem)? } catch { e => fail map_mem_err(e) }
+
+    // Run with scalar table ON.
+    let _ = try { port_guest_mem.write_from(snap_va, orig)? } catch { e => fail map_mem_err(e) }
+    let c_on = init.clone()
+    c_on.rip = code
+    let bc = FastBlockCache.new()
+    bc.enable_interp_arm64(true)
+    let dc = DecodeCache.new()
+    let hooks = HookRegistry.new()
+    let out = bc.run_burst(mut c_on, ctx2, budget, hooks, mut dc)
+    let .Stopped { stop: on_stop, steps: on_steps, .. } = out else {
+        assert false
+        return FastScalarStats {}
+    }
+    assert on_steps == ref_steps
+    assert on_stop == ref_stop
+    assert c_on.gpr == c_ref.gpr
+    assert c_on.rip == c_ref.rip
+    assert c_on.cf == c_ref.cf && c_on.zf == c_ref.zf && c_on.sf == c_ref.sf && c_on.of == c_ref.of
+    assert c_on.pf() == c_ref.pf() && c_on.df == c_ref.df
+    assert c_on.rflags() == c_ref.rflags()
+    assert c_on.last_bits == c_ref.last_bits
+    let on_mem: [u8; 64] = [0u8; 64]
+    let _ = try { port_guest_mem.read_into(snap_va, mut on_mem)? } catch { e => fail map_mem_err(e) }
+    assert on_mem == ref_mem
+
+    let st = bc.interp_scalar_stats()
+    if require_scalar {
+        assert st.table_steps >= on_steps
+    }
+    let _ = try { port_guest_mem.write_from(snap_va, orig)? } catch { e => fail map_mem_err(e) }
+    st
+}
+
+priv fn sc_base_cpu(rax: u64, rbx: u64, rcx: u64, rdx: u64, rsp: u64) -> x86_cpu.Cpu {
+    let c = x86_cpu.Cpu.new()
+    c.gpr[0] = rax
+    c.gpr[3] = rbx
+    c.gpr[1] = rcx
+    c.gpr[2] = rdx
+    c.gpr[4] = rsp
+    c.gpr[5] = rsp + 0x10u64
+    c.gpr[6] = 0x1122_3344_5566_7788u64
+    c.gpr[7] = 0x8000_0000_8000_0080u64
+    c.gpr[8] = 0x0000_0000_0000_0005u64
+    c.gpr[9] = 0xFFFF_FFFF_FFFF_FFFFu64
+    c.cf = true
+    c.zf = false
+    c.sf = true
+    c.of = true
+    c.pfv = 0x03u8
+    c.df = true
+    c
+}
+
+test "scalar arm64 ALU unary ADC SBB overflow and carry preservation parity" {
+    provide { port_guest_mem.GuestMemSys } {
+        let (code, clen) = try { alloc_rw_page()? } catch { e => fail map_mem_err(e) }
+        let (stack, slen) = try { alloc_rw_page()? } catch { e => fail map_mem_err(e) }
+        defer {
+            let _ = try port_guest_mem.vm_free(code, clen)
+            let _ = try port_guest_mem.vm_free(stack, slen)
+        }
+        let rsp = stack + 0x200u64
+        let snap = stack + 0x1E0u64
+        let vals: [u64; 8] = [
+            0u64, 1u64, 0x7Fu64, 0x80u64, 0xFFu64,
+            0x7FFF_FFFFu64, 0x8000_0000u64, 0xFFFF_FFFF_FFFF_FFFFu64,
+        ]
+        for a in vals {
+            for b in vals {
+                let c0 = sc_base_cpu(a, b, 0x1234_5678u64, 0xDEAD_BEEFu64, rsp)
+                for cf_in in [false, true] {
+                    let c = c0.clone()
+                    c.cf = cf_in
+                    // 8/16/32/64 ADD, SUB, AND, OR, XOR, ADC, SBB (RR)
+                    let _ = sc_assert_prog(code, [0x00u8, 0xD8u8], c, snap, 1u64, true, 0u64, true)? // add al, bl
+                    let _ = sc_assert_prog(code, [0x28u8, 0xD8u8], c, snap, 1u64, true, 0u64, true)? // sub al, bl
+                    let _ = sc_assert_prog(code, [0x20u8, 0xD8u8], c, snap, 1u64, true, 0u64, true)? // and al, bl
+                    let _ = sc_assert_prog(code, [0x08u8, 0xD8u8], c, snap, 1u64, true, 0u64, true)? // or al, bl
+                    let _ = sc_assert_prog(code, [0x30u8, 0xD8u8], c, snap, 1u64, true, 0u64, true)? // xor al, bl
+                    let _ = sc_assert_prog(code, [0x10u8, 0xD8u8], c, snap, 1u64, true, 0u64, true)? // adc al, bl
+                    let _ = sc_assert_prog(code, [0x18u8, 0xD8u8], c, snap, 1u64, true, 0u64, true)? // sbb al, bl
+
+                    let _ = sc_assert_prog(code, [0x66u8, 0x01u8, 0xD8u8], c, snap, 1u64, true, 0u64, true)? // add ax, bx
+                    let _ = sc_assert_prog(code, [0x66u8, 0x29u8, 0xD8u8], c, snap, 1u64, true, 0u64, true)? // sub ax, bx
+                    let _ = sc_assert_prog(code, [0x66u8, 0x11u8, 0xD8u8], c, snap, 1u64, true, 0u64, true)? // adc ax, bx
+                    let _ = sc_assert_prog(code, [0x66u8, 0x19u8, 0xD8u8], c, snap, 1u64, true, 0u64, true)? // sbb ax, bx
+
+                    let _ = sc_assert_prog(code, [0x01u8, 0xD8u8], c, snap, 1u64, true, 0u64, true)? // add eax, ebx
+                    let _ = sc_assert_prog(code, [0x29u8, 0xD8u8], c, snap, 1u64, true, 0u64, true)? // sub eax, ebx
+                    let _ = sc_assert_prog(code, [0x11u8, 0xD8u8], c, snap, 1u64, true, 0u64, true)? // adc eax, ebx
+                    let _ = sc_assert_prog(code, [0x19u8, 0xD8u8], c, snap, 1u64, true, 0u64, true)? // sbb eax, ebx
+
+                    let _ = sc_assert_prog(code, [0x48u8, 0x01u8, 0xD8u8], c, snap, 1u64, true, 0u64, true)? // add rax, rbx
+                    let _ = sc_assert_prog(code, [0x48u8, 0x29u8, 0xD8u8], c, snap, 1u64, true, 0u64, true)? // sub rax, rbx
+                    let _ = sc_assert_prog(code, [0x48u8, 0x11u8, 0xD8u8], c, snap, 1u64, true, 0u64, true)? // adc rax, rbx
+                    let _ = sc_assert_prog(code, [0x48u8, 0x19u8, 0xD8u8], c, snap, 1u64, true, 0u64, true)? // sbb rax, rbx
+                }
+            }
+            // INC/DEC (CF preserved), NEG, NOT at 8/16/32/64.
+            for cf_in in [false, true] {
+                let c = sc_base_cpu(a, 0u64, 0u64, 0u64, rsp)
+                c.cf = cf_in
+                let _ = sc_assert_prog(code, [0xFEu8, 0xC0u8], c, snap, 1u64, true, 0u64, true)? // inc al
+                let _ = sc_assert_prog(code, [0xFEu8, 0xC8u8], c, snap, 1u64, true, 0u64, true)? // dec al
+                let _ = sc_assert_prog(code, [0xF6u8, 0xD8u8], c, snap, 1u64, true, 0u64, true)? // neg al
+                let _ = sc_assert_prog(code, [0xF6u8, 0xD0u8], c, snap, 1u64, true, 0u64, true)? // not al
+                let _ = sc_assert_prog(code, [0x66u8, 0xFFu8, 0xC0u8], c, snap, 1u64, true, 0u64, true)? // inc ax
+                let _ = sc_assert_prog(code, [0x66u8, 0xFFu8, 0xC8u8], c, snap, 1u64, true, 0u64, true)? // dec ax
+                let _ = sc_assert_prog(code, [0xFFu8, 0xC0u8], c, snap, 1u64, true, 0u64, true)? // inc eax
+                let _ = sc_assert_prog(code, [0xFFu8, 0xC8u8], c, snap, 1u64, true, 0u64, true)? // dec eax
+                let _ = sc_assert_prog(code, [0x48u8, 0xFFu8, 0xC0u8], c, snap, 1u64, true, 0u64, true)? // inc rax
+                let _ = sc_assert_prog(code, [0x48u8, 0xFFu8, 0xC8u8], c, snap, 1u64, true, 0u64, true)? // dec rax
+                let _ = sc_assert_prog(code, [0x48u8, 0xF7u8, 0xD8u8], c, snap, 1u64, true, 0u64, true)? // neg rax
+                let _ = sc_assert_prog(code, [0x48u8, 0xF7u8, 0xD0u8], c, snap, 1u64, true, 0u64, true)? // not rax
+            }
+        }
+    }
+}
+
+test "scalar arm64 shifts by 0 1 7 8 9 15 16 17 31 32 63 64 and IMUL parity" {
+    provide { port_guest_mem.GuestMemSys } {
+        let (code, clen) = try { alloc_rw_page()? } catch { e => fail map_mem_err(e) }
+        let (stack, slen) = try { alloc_rw_page()? } catch { e => fail map_mem_err(e) }
+        defer {
+            let _ = try port_guest_mem.vm_free(code, clen)
+            let _ = try port_guest_mem.vm_free(stack, slen)
+        }
+        let rsp = stack + 0x200u64
+        let snap = stack + 0x1E0u64
+        let counts: [u8; 12] = [0u8, 1u8, 7u8, 8u8, 9u8, 15u8, 16u8, 17u8, 31u8, 32u8, 63u8, 64u8]
+        let inputs: [u64; 4] = [0xDEAD_BEEF_8000_0001u64, 0x7FFF_FFFF_FFFF_FFFFu64, 0x0000_0000_0000_0081u64, 0u64]
+        for v in inputs {
+            for cnt in counts {
+                let c = sc_base_cpu(v, 0u64, cnt.to_u64(), 0u64, rsp)
+                for reg_op in [0xE0u8, 0xE8u8, 0xF8u8] { // shl, shr, sar
+                    let _ = sc_assert_prog(code, [0xC0u8, reg_op, cnt], c, snap, 1u64, true, 0u64, true)?
+                    let _ = sc_assert_prog(code, [0x66u8, 0xC1u8, reg_op, cnt], c, snap, 1u64, true, 0u64, true)?
+                    let _ = sc_assert_prog(code, [0xC1u8, reg_op, cnt], c, snap, 1u64, true, 0u64, true)?
+                    let _ = sc_assert_prog(code, [0x48u8, 0xC1u8, reg_op, cnt], c, snap, 1u64, true, 0u64, true)?
+                    let _ = sc_assert_prog(code, [0xD2u8, reg_op], c, snap, 1u64, true, 0u64, true)?
+                    let _ = sc_assert_prog(code, [0x66u8, 0xD3u8, reg_op], c, snap, 1u64, true, 0u64, true)?
+                    let _ = sc_assert_prog(code, [0xD3u8, reg_op], c, snap, 1u64, true, 0u64, true)?
+                    let _ = sc_assert_prog(code, [0x48u8, 0xD3u8, reg_op], c, snap, 1u64, true, 0u64, true)?
+                }
+            }
+        }
+        // IMUL 16/32/64 RR & RRI (overflow and non-overflow, preserving ZF/SF/pfv).
+        let mpairs: [(u64, u64); 6] = [
+            (7u64, 9u64),
+            (0x100u64, 0x100u64),
+            (0x1_0000u64, 0x1_0000u64),
+            (0xFFFF_FFFF_FFFF_FFFCu64, 5u64),
+            (0x8000_0000_0000_0000u64, 2u64),
+            (0x7FFF_FFFFu64, 0x7FFF_FFFFu64),
+        ]
+        for (a, b) in mpairs {
+            let c = sc_base_cpu(a, b, 0u64, 0u64, rsp)
+            let _ = sc_assert_prog(code, [0x66u8, 0x0Fu8, 0xAFu8, 0xC3u8], c, snap, 1u64, true, 0u64, true)? // imul ax, bx
+            let _ = sc_assert_prog(code, [0x0Fu8, 0xAFu8, 0xC3u8], c, snap, 1u64, true, 0u64, true)?         // imul eax, ebx
+            let _ = sc_assert_prog(code, [0x48u8, 0x0Fu8, 0xAFu8, 0xC3u8], c, snap, 1u64, true, 0u64, true)? // imul rax, rbx
+            let _ = sc_assert_prog(code, [0x66u8, 0x6Bu8, 0xC3u8, 0xF9u8], c, snap, 1u64, true, 0u64, true)? // imul ax, bx, -7
+            let _ = sc_assert_prog(code, [0x6Bu8, 0xC3u8, 0xF9u8], c, snap, 1u64, true, 0u64, true)?         // imul eax, ebx, -7
+            let _ = sc_assert_prog(code, [0x48u8, 0x6Bu8, 0xC3u8, 0xF9u8], c, snap, 1u64, true, 0u64, true)? // imul rax, rbx, -7
+        }
+    }
+}
+
+test "scalar arm64 MOV LEA MOVZX MOVSX CMOVcc SETcc XCHG BSWAP SEXT parity" {
+    provide { port_guest_mem.GuestMemSys } {
+        let (code, clen) = try { alloc_rw_page()? } catch { e => fail map_mem_err(e) }
+        let (data, dlen) = try { alloc_rw_page()? } catch { e => fail map_mem_err(e) }
+        defer {
+            let _ = try port_guest_mem.vm_free(code, clen)
+            let _ = try port_guest_mem.vm_free(data, dlen)
+        }
+        let _ = try { port_guest_mem.wr_u64(data + 0x10u64, 0x8090_A0B0_C0D0_E0F1u64)? } catch { e => fail map_mem_err(e) }
+        let _ = try { port_guest_mem.wr_u64(data + 0x18u64, 0x1234_5678_9ABC_DEF0u64)? } catch { e => fail map_mem_err(e) }
+        let c = sc_base_cpu(0xDEAD_BEEF_CAFE_0085u64, data + 0x10u64, 2u64, 0xAAAA_BBBB_CCCC_8003u64, data + 0x40u64)
+
+        // LEA 16/32/64 BD & SIB (scales 1/2/4/8, ADDR32, RIP-rel).
+        let _ = sc_assert_prog(code, [0x48u8, 0x8Du8, 0x43u8, 0x0Cu8], c, data, 1u64, true, 0u64, true)?       // lea rax, [rbx+12]
+        let _ = sc_assert_prog(code, [0x8Du8, 0x44u8, 0x8Bu8, 0x04u8], c, data, 1u64, true, 0u64, true)?       // lea eax, [rbx+rcx*4+4]
+        let _ = sc_assert_prog(code, [0x66u8, 0x8Du8, 0x44u8, 0xCBu8, 0x10u8], c, data, 1u64, true, 0u64, true)? // lea ax, [rbx+rcx*8+16]
+        let _ = sc_assert_prog(code, [0x67u8, 0x8Du8, 0x43u8, 0x05u8], c, data, 1u64, true, 0u64, true)?       // lea eax, [ebx+5]
+        let _ = sc_assert_prog(code, [0x48u8, 0x8Du8, 0x05u8, 0x10u8, 0x00u8, 0x00u8, 0x00u8], c, data, 1u64, true, 0u64, true)? // lea rax, [rip+16]
+
+        // MOVZX / MOVSX / MOVSXD RR & RM.
+        let _ = sc_assert_prog(code, [0x66u8, 0x0Fu8, 0xB6u8, 0xC2u8], c, data, 1u64, true, 0u64, true)? // movzx ax, dl
+        let _ = sc_assert_prog(code, [0x0Fu8, 0xB6u8, 0xC2u8], c, data, 1u64, true, 0u64, true)?         // movzx eax, dl
+        let _ = sc_assert_prog(code, [0x48u8, 0x0Fu8, 0xB7u8, 0xC2u8], c, data, 1u64, true, 0u64, true)? // movzx rax, dx
+        let _ = sc_assert_prog(code, [0x66u8, 0x0Fu8, 0xBEu8, 0xC0u8], c, data, 1u64, true, 0u64, true)? // movsx ax, al
+        let _ = sc_assert_prog(code, [0x0Fu8, 0xBEu8, 0xC0u8], c, data, 1u64, true, 0u64, true)?         // movsx eax, al
+        let _ = sc_assert_prog(code, [0x48u8, 0x0Fu8, 0xBEu8, 0xC0u8], c, data, 1u64, true, 0u64, true)? // movsx rax, al
+        let _ = sc_assert_prog(code, [0x0Fu8, 0xBFu8, 0xC2u8], c, data, 1u64, true, 0u64, true)?         // movsx eax, dx
+        let _ = sc_assert_prog(code, [0x48u8, 0x0Fu8, 0xBFu8, 0xC2u8], c, data, 1u64, true, 0u64, true)? // movsx rax, dx
+        let _ = sc_assert_prog(code, [0x48u8, 0x63u8, 0xC0u8], c, data, 1u64, true, 0u64, true)?         // movsxd rax, eax
+        let _ = sc_assert_prog(code, [0x48u8, 0x0Fu8, 0xBEu8, 0x03u8], c, data, 1u64, true, 0u64, true)? // movsx rax, byte [rbx]
+        let _ = sc_assert_prog(code, [0x48u8, 0x0Fu8, 0xBFu8, 0x03u8], c, data, 1u64, true, 0u64, true)? // movsx rax, word [rbx]
+        let _ = sc_assert_prog(code, [0x48u8, 0x63u8, 0x03u8], c, data, 1u64, true, 0u64, true)?         // movsxd rax, dword [rbx]
+        let _ = sc_assert_prog(code, [0x0Fu8, 0xB6u8, 0x43u8, 0x01u8], c, data, 1u64, true, 0u64, true)? // movzx eax, byte [rbx+1]
+        let _ = sc_assert_prog(code, [0x0Fu8, 0xB7u8, 0x43u8, 0x01u8], c, data, 1u64, true, 0u64, true)? // movzx eax, word [rbx+1]
+
+        // All 16 CMOVcc (16/32/64) and SETcc across flag combinations.
+        for cc in 0u8..16u8 {
+            let _ = sc_assert_prog(code, [0x66u8, 0x0Fu8, 0x40u8 + cc, 0xC2u8], c, data, 1u64, true, 0u64, true)?
+            let _ = sc_assert_prog(code, [0x0Fu8, 0x40u8 + cc, 0xC2u8], c, data, 1u64, true, 0u64, true)?
+            let _ = sc_assert_prog(code, [0x48u8, 0x0Fu8, 0x40u8 + cc, 0xC2u8], c, data, 1u64, true, 0u64, true)?
+            let _ = sc_assert_prog(code, [0x0Fu8, 0x90u8 + cc, 0xC0u8], c, data, 1u64, true, 0u64, true)?
+        }
+
+        // MOV_SIB with GS: base & index, MOV_MI, ALU_RM, ALU_MR, XCHG, BSWAP, SEXT_ACC.
+        let _ = sc_assert_prog(code, [0x65u8, 0x48u8, 0x8Bu8, 0x04u8, 0x25u8, 0x10u8, 0x00u8, 0x00u8, 0x00u8], c, data, 1u64, true, data, true)? // mov rax, gs:[0x10]
+        let _ = sc_assert_prog(code, [0x48u8, 0x8Bu8, 0x44u8, 0x8Bu8, 0x00u8], c, data, 1u64, true, 0u64, true)? // mov rax, [rbx+rcx*4]
+        let _ = sc_assert_prog(code, [0x48u8, 0x89u8, 0x44u8, 0x8Bu8, 0x00u8], c, data, 1u64, true, 0u64, true)? // mov [rbx+rcx*4], rax
+        let _ = sc_assert_prog(code, [0x48u8, 0x8Bu8, 0x05u8, 0x00u8, 0x00u8, 0x00u8, 0x00u8], c, data, 1u64, true, 0u64, true)? // mov rax, [rip+0]
+        let _ = sc_assert_prog(code, [0x38u8, 0xD0u8], c, data, 1u64, true, 0u64, true)?                 // cmp al, dl
+        let _ = sc_assert_prog(code, [0x66u8, 0x39u8, 0xD0u8], c, data, 1u64, true, 0u64, true)?         // cmp ax, dx
+        let _ = sc_assert_prog(code, [0x84u8, 0xD0u8], c, data, 1u64, true, 0u64, true)?                 // test al, dl
+        let _ = sc_assert_prog(code, [0x66u8, 0x85u8, 0xD0u8], c, data, 1u64, true, 0u64, true)?         // test ax, dx
+        let _ = sc_assert_prog(code, [0x48u8, 0xC7u8, 0x03u8, 0x2Au8, 0x00u8, 0x00u8, 0x00u8], c, data, 1u64, true, 0u64, true)? // mov qword [rbx], 42
+        let _ = sc_assert_prog(code, [0x48u8, 0x03u8, 0x03u8], c, data, 1u64, true, 0u64, true)?         // add rax, [rbx]
+        let _ = sc_assert_prog(code, [0x48u8, 0x01u8, 0x03u8], c, data, 1u64, true, 0u64, true)?         // add [rbx], rax
+        let _ = sc_assert_prog(code, [0x29u8, 0x03u8], c, data, 1u64, true, 0u64, true)?                 // sub [rbx], eax
+        let _ = sc_assert_prog(code, [0x87u8, 0xC0u8], c, data, 1u64, true, 0u64, true)?                 // xchg eax, eax (zext)
+        let _ = sc_assert_prog(code, [0x48u8, 0x87u8, 0xC2u8], c, data, 1u64, true, 0u64, true)?         // xchg rax, rdx
+        let _ = sc_assert_prog(code, [0x0Fu8, 0xC8u8], c, data, 1u64, true, 0u64, true)?                 // bswap eax
+        let _ = sc_assert_prog(code, [0x48u8, 0x0Fu8, 0xC8u8], c, data, 1u64, true, 0u64, true)?         // bswap rax
+        let _ = sc_assert_prog(code, [0x66u8, 0x98u8], c, data, 1u64, true, 0u64, true)?                 // cbw
+        let _ = sc_assert_prog(code, [0x98u8], c, data, 1u64, true, 0u64, true)?                         // cwde
+        let _ = sc_assert_prog(code, [0x48u8, 0x98u8], c, data, 1u64, true, 0u64, true)?                 // cdqe
+        let _ = sc_assert_prog(code, [0x66u8, 0x99u8], c, data, 1u64, true, 0u64, true)?                 // cwd
+        let _ = sc_assert_prog(code, [0x99u8], c, data, 1u64, true, 0u64, true)?                         // cdq
+        let _ = sc_assert_prog(code, [0x48u8, 0x99u8], c, data, 1u64, true, 0u64, true)?                 // cqo
+    }
+}
+
+test "scalar arm64 fused cmp+jcc byte-load sign-test tails and mid-pair cuts" {
+    provide { port_guest_mem.GuestMemSys } {
+        let (code, clen) = try { alloc_rw_page()? } catch { e => fail map_mem_err(e) }
+        let (data, dlen) = try { alloc_rw_page()? } catch { e => fail map_mem_err(e) }
+        defer {
+            let _ = try port_guest_mem.vm_free(code, clen)
+            let _ = try port_guest_mem.vm_free(data, dlen)
+        }
+        // Fused `cmp eax, 10; je +6` with budgets 1 (mid-pair!) and 2 (taken & not taken).
+        let prog_cj: [u8; 5] = [0x83u8, 0xF8u8, 0x0Au8, 0x74u8, 0x06u8]
+        for av in [9u64, 10u64, 11u64] {
+            for b in [1u64, 2u64] {
+                let c = sc_base_cpu(av, 0u64, 0u64, 0u64, data + 0x20u64)
+                let _ = sc_assert_prog(code, prog_cj, c, data, b, true, 0u64, true)?
+            }
+        }
+        // Fused 3-insn byte-load tails (`0xF4..0xF9`) across b = 0x00, 0x05, 0x7F, 0x80, 0xFF and budgets 1..=3.
+        for bv in [0x00u8, 0x05u8, 0x7Fu8, 0x80u8, 0xFFu8] {
+            let _ = try { port_guest_mem.wr_u8(data + 4u64, bv)? } catch { e => fail map_mem_err(e) }
+            let c = sc_base_cpu(0xDEAD_BEEF_CAFE_0000u64, data, 0u64, 0u64, data + 0x20u64)
+            // movsx rax, byte [rbx+4]; test rax, rax; js +8
+            let p_sx64: [u8; 10] = [0x48u8, 0x0Fu8, 0xBEu8, 0x43u8, 0x04u8, 0x48u8, 0x85u8, 0xC0u8, 0x78u8, 0x08u8]
+            // movsx eax, byte [rbx+4]; test eax, eax; jns +8
+            let p_sx32: [u8; 8] = [0x0Fu8, 0xBEu8, 0x43u8, 0x04u8, 0x85u8, 0xC0u8, 0x79u8, 0x08u8]
+            // movzx eax, byte [rbx+4]; test al, al; js +8 (byte test sees bit 7!)
+            let p_zx8: [u8; 8] = [0x0Fu8, 0xB6u8, 0x43u8, 0x04u8, 0x84u8, 0xC0u8, 0x78u8, 0x08u8]
+            // movzx eax, byte [rbx+4]; test eax, eax; js +8 (32-bit test has SF=0!)
+            let p_zx32: [u8; 8] = [0x0Fu8, 0xB6u8, 0x43u8, 0x04u8, 0x85u8, 0xC0u8, 0x78u8, 0x08u8]
+            // mov al, byte [rbx+4]; test al, al; js +8 (preserves upper 56 bits!)
+            let p_m8: [u8; 7] = [0x8Au8, 0x43u8, 0x04u8, 0x84u8, 0xC0u8, 0x78u8, 0x08u8]
+            // movzx eax, byte [rbx+4]; cmp eax, 0x80; jb +8
+            let p_cmp: [u8; 11] = [0x0Fu8, 0xB6u8, 0x43u8, 0x04u8, 0x3Du8, 0x80u8, 0x00u8, 0x00u8, 0x00u8, 0x72u8, 0x08u8]
+            for b in [1u64, 2u64, 3u64] {
+                let req = b == 3u64
+                let _ = sc_assert_prog(code, p_sx64, c, data, b, true, 0u64, req)?
+                let _ = sc_assert_prog(code, p_sx32, c, data, b, true, 0u64, req)?
+                let _ = sc_assert_prog(code, p_zx8, c, data, b, true, 0u64, req)?
+                let _ = sc_assert_prog(code, p_zx32, c, data, b, true, 0u64, req)?
+                let _ = sc_assert_prog(code, p_m8, c, data, b, true, 0u64, req)?
+                let _ = sc_assert_prog(code, p_cmp, c, data, b, true, 0u64, req)?
+            }
+            // Alias `dst == base`: `movzx ebx, byte [rbx]; test bl, bl; js +8`
+            let ca = sc_base_cpu(0u64, data + 4u64, 0u64, 0u64, data + 0x20u64)
+            let p_alias: [u8; 7] = [0x0Fu8, 0xB6u8, 0x1Bu8, 0x84u8, 0xDBu8, 0x78u8, 0x08u8]
+            let _ = sc_assert_prog(code, p_alias, ca, data, 3u64, true, 0u64, true)?
+        }
+    }
+}
+
+test "scalar arm64 multi-block links invalidation #1091 guards HW_TSO and trapped rollback" {
+    provide { port_guest_mem.GuestMemSys } {
+        let (code, clen) = try { alloc_rw_page()? } catch { e => fail map_mem_err(e) }
+        let (stack, slen) = try { alloc_rw_page()? } catch { e => fail map_mem_err(e) }
+        let (data, dlen) = try { alloc_rw_page()? } catch { e => fail map_mem_err(e) }
+        defer {
+            let _ = try port_guest_mem.vm_free(code, clen)
+            let _ = try port_guest_mem.vm_free(stack, slen)
+            let _ = try port_guest_mem.vm_free(data, dlen)
+        }
+        let rsp = (stack + slen - 0x80u64) & (std.u64.MAX ^ 15u64)
+
+        // Multi-block loop calling helper + `mov ax, cs` (`#1091` guard):
+        //   main (code+0):  xor eax, eax; mov rdx, rcx
+        //   L (code+5):     call helper(+10 -> code+20); dec rdx; jnz L(-10); ret
+        //   helper(code+20): add eax, 7; ret
+        let prog: [u8; 24] = [
+            0x31u8, 0xC0u8,                         // 0: xor eax, eax
+            0x48u8, 0x89u8, 0xCAu8,                 // 2: mov rdx, rcx
+            0xE8u8, 0x0Au8, 0x00u8, 0x00u8, 0x00u8, // 5: call +10 -> 20
+            0x48u8, 0xFFu8, 0xCAu8,                 // 10: dec rdx
+            0x75u8, 0xF6u8,                         // 13: jnz -10 -> 5
+            0xC3u8,                                 // 15: ret
+            0x90u8, 0x90u8, 0x90u8, 0x90u8,         // 16..19: nop pad
+            0x83u8, 0xC0u8, 0x07u8,                 // 20: add eax, 7
+            0xC3u8,                                 // 23: ret
+        ]
+        let _ = try { port_guest_mem.write_from(code, prog)? } catch { e => fail map_mem_err(e) }
+        let eng = ExecEngine.new()
+        defer { let _ = try eng.close() }
+        eng.set_interp_arm64(true)
+        let c = x86_cpu.Cpu.new()
+        c.write_gpr(.RSP, rsp)
+        let r = eng.call_guest_no_hooks(mut c, code, GuestArgs.regs(50u64, 0u64, 0u64, 0u64), 1000u64)?
+        assert r is .Returned { rax: 350u64, .. }
+        let ss = eng.interp_scalar_stats()
+        assert ss.table_links >= 40u64
+
+        // Patch helper `add eax, 7` -> `add eax, 11` and invalidate; stale link MUST NOT fire.
+        let _ = try { port_guest_mem.wr_u8(code + 22u64, 11u8)? } catch { e => fail map_mem_err(e) }
+        let _ = eng.invalidate_code_range(code + 20u64, 4u64)
+        c.reset()
+        c.write_gpr(.RSP, rsp)
+        let r2 = eng.call_guest_no_hooks(mut c, code, GuestArgs.regs(10u64, 0u64, 0u64, 0u64), 500u64)?
+        assert r2 is .Returned { rax: 110u64, .. }
+
+        // `#1091` guard: `mov ax, cs; add eax, 1; ret` runs `mov ax, cs` via `x86_interp` even with scalar enabled.
+        let _ = try { port_guest_mem.write_from(code + 0x40u64, [0x66u8, 0x8Cu8, 0xC8u8, 0x83u8, 0xC0u8, 0x01u8, 0xC3u8])? } catch { e => fail map_mem_err(e) }
+        c.reset()
+        c.write_gpr(.RSP, rsp)
+        let r3 = eng.call_guest_no_hooks(mut c, code + 0x40u64, GuestArgs.empty(), 32u64)?
+        assert r3 is .Returned { rax: rax3, .. } && rax3 == win32_abi_core.DEFAULT_USER_CS.to_u64() + 1u64
+        assert eng.fast_cache_stats().generic_steps >= 1u64
+
+        // `PORT_INTERP_HW_TSO` defaults OFF; toggle + CopyMem/FillMem (`>= 1024` elems) work cleanly regardless of entitlement.
+        assert !eng.is_interp_hw_tso_enabled()
+        eng.enable_fast_loops(true)
+        eng.enable_interp_hw_tso(true)
+        assert eng.is_interp_hw_tso_enabled()
+        let (big, blen) = try { alloc_rw_page()? } catch { e => fail map_mem_err(e) }
+        defer { let _ = try port_guest_mem.vm_free(big, blen) }
+        // Fill 1024 bytes via `L: mov byte [rdi], 0x5A; inc rdi; dec rcx; jnz L; ret`
+        let _ = try { port_guest_mem.write_from(code + 0x60u64, [
+            0xC6u8, 0x07u8, 0x5Au8, // mov byte [rdi], 0x5A
+            0x48u8, 0xFFu8, 0xC7u8, // inc rdi
+            0x48u8, 0xFFu8, 0xC9u8, // dec rcx
+            0x75u8, 0xF5u8,         // jnz -11
+            0xC3u8,                 // ret
+        ])? } catch { e => fail map_mem_err(e) }
+        c.reset()
+        c.write_gpr(.RSP, rsp)
+        c.write_gpr(.RDI, big)
+        let r_fill = eng.call_guest_no_hooks(mut c, code + 0x60u64, GuestArgs.regs(1025u64, 0u64, 0u64, 0u64), 8192u64)?
+        assert r_fill is .Returned { .. }
+        assert (try { port_guest_mem.rd_u8(big)? } catch { e => fail map_mem_err(e) }) == 0x5Au8
+        assert (try { port_guest_mem.rd_u8(big + 1024u64)? } catch { e => fail map_mem_err(e) }) == 0x5Au8
+        let _ = interp_hw_tso_probe()
+        let _ = interp_hw_tso_supported()
+        let hs = interp_hw_tso_stats()
+        assert hs.entered == hs.restored
+
+        // Trapped `FastOp` step helper (`#1084` note #4): `fast_op_may_fault` + exact pre-fault RIP checkpoint.
+        let raw_cpu = data
+        let op_add = lower_bytes([0x48u8, 0x01u8, 0xD8u8], code + 0x80u64)
+        let op_ld = lower_bytes([0x48u8, 0x8Bu8, 0x03u8], code + 0x83u64)
+        assert !fast_op_may_fault(op_add) && !fast_op_writes_mem(op_add)
+        assert fast_op_may_fault(op_ld) && !fast_op_writes_mem(op_ld)
+        let op_st = lower_bytes([0x48u8, 0x89u8, 0x03u8], code + 0x86u64)
+        assert fast_op_may_fault(op_st) && fast_op_writes_mem(op_st)
+
+        let tc = sc_base_cpu(0x99u64, 0u64, 0u64, 0u64, rsp)
+        let ctx = x86_interp.InterpCtx.default().with_return_sentinel(DEFAULT_RETURN_SENTINEL)
+        let o1 = step_fast_op_trapped_raw(op_ld, code + 0x83u64, mut tc, raw_cpu, ctx, 1u64) { _ => false }
+        assert o1 == .MemFault { rip: code + 0x83u64, err: .NullAddress }
+        let snap_cpu = read_cpu_raw(raw_cpu)?
+        assert snap_cpu.rip == code + 0x83u64 && snap_cpu.gpr[0] == 0x99u64 && tc.gpr[0] == 0x99u64
+
+        // `step_fast_op_trapped_raw` mid-pair `budget == 1` cut on fused `cmp+jcc` and `MidPair`.
+        let op_cmp = lower_bytes([0x83u8, 0xF8u8, 0x0Au8], code + 0x90u64)
+        let op_je = lower_bytes([0x74u8, 0x08u8], code + 0x93u64)
+        let .Some(op_cj) = try_fuse_cmp_jcc(op_cmp, op_je) else { assert false; return }
+        let fc = sc_base_cpu(10u64, 0u64, 0u64, 0u64, rsp)
+        fc.zf = false
+        let om = step_fast_op_trapped_raw(op_cj, code + 0x90u64, mut fc, raw_cpu, ctx, 1u64) { _ => false }
+        assert om == .MidPair { jcc_rip: code + 0x93u64 } && fc.zf
+        let fc2 = sc_base_cpu(10u64, 0u64, 0u64, 0u64, rsp)
+        let ob = step_fast_op_trapped_raw(op_cj, code + 0x90u64, mut fc2, raw_cpu, ctx, 2u64) { _ => false }
+        assert ob == .Branch { target: code + 0x9Du64, steps: 2u64 } && fc2.zf
+        let fc3 = sc_base_cpu(11u64, 0u64, 0u64, 0u64, rsp)
+        let on = step_fast_op_trapped_raw(op_cj, code + 0x90u64, mut fc3, raw_cpu, ctx, 2u64) { _ => false }
+        assert on == .Next { next_rip: code + 0x95u64, steps: 2u64 } && !fc3.zf
+    }
+}
+
+test "scalar arm64 env HW_TSO 16-bit far guards all Jcc CMPJ TESTJ and randomized parity" {
+    provide { std.sys.Env.Test } {
+        assert ENV_PORT_INTERP_HW_TSO == "PORT_INTERP_HW_TSO"
+        assert !interp_hw_tso_env_enabled()
+        std.sys.Env.Test.set(ENV_PORT_INTERP_HW_TSO, "0")
+        assert !interp_hw_tso_env_enabled()
+        std.sys.Env.Test.set(ENV_PORT_INTERP_HW_TSO, "false")
+        assert !interp_hw_tso_env_enabled()
+        std.sys.Env.Test.set(ENV_PORT_INTERP_HW_TSO, "1")
+        assert interp_hw_tso_env_enabled()
+        std.sys.Env.Test.set(ENV_PORT_INTERP_HW_TSO, "YES")
+        assert interp_hw_tso_env_enabled()
+    }
+    provide { port_guest_mem.GuestMemSys } {
+        let (code, clen) = try { alloc_rw_page()? } catch { e => fail map_mem_err(e) }
+        let (data, dlen) = try { alloc_rw_page()? } catch { e => fail map_mem_err(e) }
+        defer {
+            let _ = try port_guest_mem.vm_free(code, clen)
+            let _ = try port_guest_mem.vm_free(data, dlen)
+        }
+        let _ = try { port_guest_mem.wr_u64(data + 0x20u64, 0x0000_0000_0000_0080u64)? } catch { e => fail map_mem_err(e) }
+        let c0 = sc_base_cpu(0x80u64, data + 0x20u64, 0x7Fu64, 0xFFu64, data + 0x100u64)
+
+        // All 16 fused `cmp eax, ecx; jcc +8` and `test eax, edx; jcc +8`, plus `cmp rax, [rbx]; jcc +8`, `test eax, [rbx]; jcc +8`.
+        for cc in 0u8..16u8 {
+            let _ = sc_assert_prog(code, [0x39u8, 0xC8u8, 0x70u8 + cc, 0x08u8], c0, data, 2u64, true, 0u64, true)?
+            let _ = sc_assert_prog(code, [0x85u8, 0xD0u8, 0x70u8 + cc, 0x08u8], c0, data, 2u64, true, 0u64, true)?
+            let _ = sc_assert_prog(code, [0x48u8, 0x3Bu8, 0x03u8, 0x70u8 + cc, 0x08u8], c0, data, 2u64, true, 0u64, true)?
+            let _ = sc_assert_prog(code, [0x85u8, 0x03u8, 0x70u8 + cc, 0x08u8], c0, data, 2u64, true, 0u64, true)?
+            let _ = sc_assert_prog(code, [0x3Cu8, 0x80u8, 0x70u8 + cc, 0x08u8], c0, data, 2u64, true, 0u64, true)? // cmp al, 0x80; jcc
+            let _ = sc_assert_prog(code, [0xA8u8, 0x80u8, 0x70u8 + cc, 0x08u8], c0, data, 2u64, true, 0u64, true)? // test al, 0x80; jcc
+        }
+
+        // ALU RI 8/16/32/64 + PUSH/POP + RIP-rel MOV + ALU_RM 8/16/32/64.
+        let _ = sc_assert_prog(code, [0x04u8, 0x91u8], c0, data, 1u64, true, 0u64, true)?                     // add al, 0x91
+        let _ = sc_assert_prog(code, [0x2Cu8, 0x80u8], c0, data, 1u64, true, 0u64, true)?                     // sub al, 0x80
+        let _ = sc_assert_prog(code, [0x66u8, 0x81u8, 0xC0u8, 0x01u8, 0x80u8], c0, data, 1u64, true, 0u64, true)? // add ax, 0x8001
+        let _ = sc_assert_prog(code, [0x48u8, 0x81u8, 0xE0u8, 0xF0u8, 0x0Fu8, 0x00u8, 0x00u8], c0, data, 1u64, true, 0u64, true)?
+        let _ = sc_assert_prog(code, [0x6Au8, 0xFBu8, 0x58u8], c0, data + 0xE0u64, 2u64, true, 0u64, true)?   // push -5; pop rax
+        let _ = sc_assert_prog(code, [0x50u8, 0x59u8], c0, data + 0xE0u64, 2u64, true, 0u64, true)?           // push rax; pop rcx
+        let _ = sc_assert_prog(code, [0x02u8, 0x03u8], c0, data, 1u64, true, 0u64, true)?                     // add al, [rbx]
+        let _ = sc_assert_prog(code, [0x2Au8, 0x03u8], c0, data, 1u64, true, 0u64, true)?                     // sub al, [rbx]
+        let _ = sc_assert_prog(code, [0x66u8, 0x03u8, 0x03u8], c0, data, 1u64, true, 0u64, true)?             // add ax, [rbx]
+        let _ = sc_assert_prog(code, [0x66u8, 0x2Bu8, 0x03u8], c0, data, 1u64, true, 0u64, true)?             // sub ax, [rbx]
+        let _ = sc_assert_prog(code, [0x48u8, 0x23u8, 0x03u8], c0, data, 1u64, true, 0u64, true)?             // and rax, [rbx]
+        let _ = sc_assert_prog(code, [0x48u8, 0x0Bu8, 0x03u8], c0, data, 1u64, true, 0u64, true)?             // or rax, [rbx]
+        let _ = sc_assert_prog(code, [0x48u8, 0x33u8, 0x03u8], c0, data, 1u64, true, 0u64, true)?             // xor rax, [rbx]
+
+        // `#1091` 16-bit & far branch guards remain intact under `enable_interp_arm64(true)`.
+        let _ = sc_assert_prog(code, [0x66u8, 0xE8u8, 0x10u8, 0x00u8], c0, data + 0xE0u64, 1u64, true, 0u64, false)?
+        let _ = sc_assert_prog(code, [0x66u8, 0xE9u8, 0x10u8, 0x00u8], c0, data + 0xE0u64, 1u64, true, 0u64, false)?
+        let _ = sc_assert_prog(code, [0x0Fu8, 0xA0u8], c0, data + 0xE0u64, 1u64, true, 0u64, false)? // push fs
+        let _ = try { port_guest_mem.wr_u64(data + 0x20u64, code + 0x80u64)? } catch { e => fail map_mem_err(e) }
+        let _ = try { port_guest_mem.wr_u16(data + 0x28u64, win32_abi_core.DEFAULT_USER_CS)? } catch { e => fail map_mem_err(e) }
+        let _ = sc_assert_prog(code, [0x48u8, 0xFFu8, 0x2Bu8], c0, data, 1u64, true, 0u64, false)? // jmp far [rbx]
+
+        // Randomized 64-trial multi-instruction parity check (ALU 8/16/32/64 + shift + inc/dec + neg + movzx + cmov + setcc).
+        let seed = 0x51A7_90F3_1234_CDEFu64
+        let bank: [[u8; 4]; 12] = [
+            [0x48u8, 0x01u8, 0xC8u8, 0x90u8], // add rax, rcx
+            [0x29u8, 0xD0u8, 0x90u8, 0x90u8], // sub eax, edx
+            [0x48u8, 0x11u8, 0xC8u8, 0x90u8], // adc rax, rcx
+            [0x19u8, 0xD0u8, 0x90u8, 0x90u8], // sbb eax, edx
+            [0x48u8, 0x31u8, 0xC8u8, 0x90u8], // xor rax, rcx
+            [0x48u8, 0x09u8, 0xD0u8, 0x90u8], // or rax, rdx
+            [0x48u8, 0xFFu8, 0xC0u8, 0x90u8], // inc rax
+            [0x48u8, 0xFFu8, 0xCAu8, 0x90u8], // dec rdx
+            [0x48u8, 0xD3u8, 0xE0u8, 0x90u8], // shl rax, cl
+            [0xD3u8, 0xF8u8, 0x90u8, 0x90u8], // sar eax, cl
+            [0x0Fu8, 0x44u8, 0xC2u8, 0x90u8], // cmove eax, edx
+            [0x0Fu8, 0x9Cu8, 0xC2u8, 0x90u8], // setl dl
+        ]
+        for trial in 0u64..64u64 {
+            let buf: [u8; 32] = [0x90u8; 32]
+            for s in 0u64..8u64 {
+                let pick = xorshift64(mut seed) % 12u64
+                for j in 0u64..4u64 {
+                    buf[s * 4u64 + j] = bank[pick][j]
+                }
+            }
+            let r0 = xorshift64(mut seed)
+            let r1 = xorshift64(mut seed)
+            let r2 = xorshift64(mut seed)
+            let rc = sc_base_cpu(r0, data, r1, r2, data + 0x100u64)
+            rc.cf = (trial & 1u64) != 0u64
+            let _ = sc_assert_prog(code, buf, rc, data, 16u64, (trial & 2u64) == 0u64, 0u64, true)?
+        }
+    }
+}

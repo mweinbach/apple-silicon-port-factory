@@ -1,0 +1,356 @@
+// SPDX-License-Identifier: MIT OR Apache-2.0
+/// Safe Blood bindings and opcode constants for the static ARM64 threaded
+/// interpreters (`native/interp_arm64.S`) and the optional per-thread macOS
+/// hardware TSO gate (`native/interp_hw_tso.c`).
+namespace port_guest_mem
+
+/// Number of static 4-instruction handler rows in legacy `aspf_interp_arm64_run`.
+pub const INTERP_ARM64_HANDLER_COUNT: u16 = 24u16
+
+/// Number of fixed 64-byte slots in the expanded 16 KiB scalar dispatch table.
+pub const INTERP_SCALAR_TABLE_SLOTS: u16 = 256u16
+
+/// Byte stride per slot in the expanded scalar dispatch table.
+pub const INTERP_SCALAR_SLOT_BYTES: u64 = 64u64
+
+/// Exact total byte size of the expanded scalar dispatch table (`256 * 64`).
+pub const INTERP_SCALAR_TABLE_BYTES: u64 = 16384u64
+
+/// Number of active scalar handlers in the 256-slot table (excluding 8 bail guards).
+pub const INTERP_SCALAR_HANDLER_COUNT: u16 = 248u16
+
+/// Minimum candidate ordering barriers before attempting hardware TSO.
+pub const HW_TSO_MIN_FENCES: u64 = 1024u64
+
+// Exit-kind discriminants written to `InterpScalarState.exit_kind`.
+pub const SCALAR_EXIT_END: u8 = 0u8
+pub const SCALAR_EXIT_BUDGET: u8 = 1u8
+pub const SCALAR_EXIT_TAKEN: u8 = 2u8
+pub const SCALAR_EXIT_FALL: u8 = 3u8
+pub const SCALAR_EXIT_IND: u8 = 4u8
+pub const SCALAR_EXIT_RET: u8 = 5u8
+pub const SCALAR_EXIT_NULL_MEM: u8 = 6u8
+pub const SCALAR_EXIT_BAIL: u8 = 7u8
+
+// Configuration bits in `InterpScalarState.cfg_flags`.
+pub const SCALAR_CFG_TSO: u8 = 1u8 << 0
+pub const SCALAR_CFG_ALLOW_LINKS: u8 = 1u8 << 1
+
+// Probe bitmask returned by `interp_hw_tso_probe`.
+pub const HW_TSO_PROBE_HAS_SETTER: u32 = 1u32 << 0
+pub const HW_TSO_PROBE_HAS_QUERY: u32 = 1u32 << 1
+pub const HW_TSO_PROBE_SUPPORTED: u32 = 1u32 << 2
+pub const HW_TSO_PROBE_USABLE: u32 = 1u32 << 3
+
+// Group 0: Control / Sentinel / Misc (0x00..0x0B; 0x0C..0x0F bail guards).
+pub const SCALAR_OP_END: u8 = 0x00u8
+pub const SCALAR_OP_NOP: u8 = 0x01u8
+pub const SCALAR_OP_FALL: u8 = 0x02u8
+pub const SCALAR_OP_JMP_REL: u8 = 0x03u8
+pub const SCALAR_OP_CALL_REL: u8 = 0x04u8
+pub const SCALAR_OP_RET: u8 = 0x05u8
+pub const SCALAR_OP_RET_IMM: u8 = 0x06u8
+pub const SCALAR_OP_JMP_IND_R: u8 = 0x07u8
+pub const SCALAR_OP_CALL_IND_R: u8 = 0x08u8
+pub const SCALAR_OP_LEAVE: u8 = 0x09u8
+pub const SCALAR_OP_JMP_IND_M: u8 = 0x0Au8
+pub const SCALAR_OP_CALL_IND_M: u8 = 0x0Bu8
+
+// Group 1: ALU RR 8/16/32/64 (base + wc * 5 + {0:add,1:sub,2:and,3:or,4:xor}).
+pub const SCALAR_OP_ALU_RR_BASE: u8 = 0x10u8
+// Group 2: ALU RI 8/16/32/64 (base + wc * 5 + {0:add,1:sub,2:and,3:or,4:xor}).
+pub const SCALAR_OP_ALU_RI_BASE: u8 = 0x24u8
+
+// Group 3: ADC / SBB RR & RI (base + wc).
+pub const SCALAR_OP_ADC_RR_BASE: u8 = 0x38u8
+pub const SCALAR_OP_SBB_RR_BASE: u8 = 0x3Cu8
+pub const SCALAR_OP_ADC_RI_BASE: u8 = 0x40u8
+pub const SCALAR_OP_SBB_RI_BASE: u8 = 0x44u8
+
+// Group 4: Unary INC / DEC / NEG / NOT (base + wc).
+pub const SCALAR_OP_INC_R_BASE: u8 = 0x48u8
+pub const SCALAR_OP_DEC_R_BASE: u8 = 0x4Cu8
+pub const SCALAR_OP_NEG_R_BASE: u8 = 0x50u8
+pub const SCALAR_OP_NOT_R_BASE: u8 = 0x54u8
+
+// Group 5: CMP / TEST RR, RI, RM (base + wc).
+pub const SCALAR_OP_CMP_RR_BASE: u8 = 0x58u8
+pub const SCALAR_OP_CMP_RI_BASE: u8 = 0x5Cu8
+pub const SCALAR_OP_TEST_RR_BASE: u8 = 0x60u8
+pub const SCALAR_OP_TEST_RI_BASE: u8 = 0x64u8
+pub const SCALAR_OP_CMP_RM_BASE: u8 = 0x68u8
+pub const SCALAR_OP_TEST_RM_BASE: u8 = 0x6Cu8
+
+// Group 6: MOV / PUSH / POP / LEA (0x70..0x8F).
+pub const SCALAR_OP_MOV_RR_BASE: u8 = 0x70u8
+pub const SCALAR_OP_MOV_RI_BASE: u8 = 0x74u8
+pub const SCALAR_OP_MOV_RM_BASE: u8 = 0x78u8
+pub const SCALAR_OP_MOV_MR_BASE: u8 = 0x7Cu8
+pub const SCALAR_OP_MOV_MI_BASE: u8 = 0x80u8
+pub const SCALAR_OP_MOV_RM_ABS_BASE: u8 = 0x84u8
+pub const SCALAR_OP_PUSH64_R: u8 = 0x88u8
+pub const SCALAR_OP_PUSH64_I: u8 = 0x89u8
+pub const SCALAR_OP_POP64_R: u8 = 0x8Au8
+pub const SCALAR_OP_LEA32_BD: u8 = 0x8Bu8
+pub const SCALAR_OP_LEA64_BD: u8 = 0x8Cu8
+pub const SCALAR_OP_LEA32_SIB: u8 = 0x8Du8
+pub const SCALAR_OP_LEA64_SIB: u8 = 0x8Eu8
+pub const SCALAR_OP_LEA16_SIB: u8 = 0x8Fu8
+
+// Group 7: MOVZX / MOVSX / MOVSXD (0x90..0x9F).
+pub const SCALAR_OP_MOVZX16_R8: u8 = 0x90u8
+pub const SCALAR_OP_MOVZX32_R8: u8 = 0x91u8
+pub const SCALAR_OP_MOVZX32_R16: u8 = 0x92u8
+pub const SCALAR_OP_MOVSX16_R8: u8 = 0x93u8
+pub const SCALAR_OP_MOVSX32_R8: u8 = 0x94u8
+pub const SCALAR_OP_MOVSX64_R8: u8 = 0x95u8
+pub const SCALAR_OP_MOVSX32_R16: u8 = 0x96u8
+pub const SCALAR_OP_MOVSX64_R16: u8 = 0x97u8
+pub const SCALAR_OP_MOVSXD64_R32: u8 = 0x98u8
+pub const SCALAR_OP_MOVZX16_M8: u8 = 0x99u8
+pub const SCALAR_OP_MOVZX32_M8: u8 = 0x9Au8
+pub const SCALAR_OP_MOVZX32_M16: u8 = 0x9Bu8
+pub const SCALAR_OP_MOVSX16_M8: u8 = 0x9Cu8
+pub const SCALAR_OP_MOVSX32_M8: u8 = 0x9Du8
+pub const SCALAR_OP_MOVSX64_M8: u8 = 0x9Eu8
+pub const SCALAR_OP_MOVSX32_M16: u8 = 0x9Fu8
+
+// Group 8: Shifts SHL / SHR / SAR RI & RC (base + wc).
+pub const SCALAR_OP_SHL_RI_BASE: u8 = 0xA0u8
+pub const SCALAR_OP_SHR_RI_BASE: u8 = 0xA4u8
+pub const SCALAR_OP_SAR_RI_BASE: u8 = 0xA8u8
+pub const SCALAR_OP_SHL_RC_BASE: u8 = 0xACu8
+pub const SCALAR_OP_SHR_RC_BASE: u8 = 0xB0u8
+pub const SCALAR_OP_SAR_RC_BASE: u8 = 0xB4u8
+
+// Group 9: IMUL / MOVSX64_M16,M32 / XCHG / BSWAP / MOV_MR_ABS (0xB8..0xC7).
+pub const SCALAR_OP_IMUL16_RR: u8 = 0xB8u8
+pub const SCALAR_OP_IMUL32_RR: u8 = 0xB9u8
+pub const SCALAR_OP_IMUL64_RR: u8 = 0xBAu8
+pub const SCALAR_OP_IMUL16_RRI: u8 = 0xBBu8
+pub const SCALAR_OP_IMUL32_RRI: u8 = 0xBCu8
+pub const SCALAR_OP_IMUL64_RRI: u8 = 0xBDu8
+pub const SCALAR_OP_MOVSX64_M16: u8 = 0xBEu8
+pub const SCALAR_OP_MOVSXD64_M32: u8 = 0xBFu8
+pub const SCALAR_OP_XCHG_RR_BASE: u8 = 0xC0u8
+pub const SCALAR_OP_BSWAP32_R: u8 = 0xC4u8
+pub const SCALAR_OP_BSWAP64_R: u8 = 0xC5u8
+pub const SCALAR_OP_MOV32_MR_ABS: u8 = 0xC6u8
+pub const SCALAR_OP_MOV64_MR_ABS: u8 = 0xC7u8
+
+// Group 10: CMOVcc / SETcc / Jcc / ALU RM & MR / SEXT_ACC (0xC8..0xDF).
+pub const SCALAR_OP_CMOV16_RR: u8 = 0xC8u8
+pub const SCALAR_OP_CMOV32_RR: u8 = 0xC9u8
+pub const SCALAR_OP_CMOV64_RR: u8 = 0xCAu8
+pub const SCALAR_OP_SETCC_R: u8 = 0xCBu8
+pub const SCALAR_OP_JCC_CC: u8 = 0xCCu8
+pub const SCALAR_OP_ADD32_RM: u8 = 0xCDu8
+pub const SCALAR_OP_ADD64_RM: u8 = 0xCEu8
+pub const SCALAR_OP_SUB32_RM: u8 = 0xCFu8
+pub const SCALAR_OP_SUB64_RM: u8 = 0xD0u8
+pub const SCALAR_OP_AND32_RM: u8 = 0xD1u8
+pub const SCALAR_OP_AND64_RM: u8 = 0xD2u8
+pub const SCALAR_OP_OR32_RM: u8 = 0xD3u8
+pub const SCALAR_OP_OR64_RM: u8 = 0xD4u8
+pub const SCALAR_OP_XOR32_RM: u8 = 0xD5u8
+pub const SCALAR_OP_XOR64_RM: u8 = 0xD6u8
+pub const SCALAR_OP_ADD32_MR: u8 = 0xD7u8
+pub const SCALAR_OP_ADD64_MR: u8 = 0xD8u8
+pub const SCALAR_OP_SUB32_MR: u8 = 0xD9u8
+pub const SCALAR_OP_SUB64_MR: u8 = 0xDAu8
+pub const SCALAR_OP_ADD8_RM: u8 = 0xDBu8
+pub const SCALAR_OP_ADD16_RM: u8 = 0xDCu8
+pub const SCALAR_OP_SUB8_RM: u8 = 0xDDu8
+pub const SCALAR_OP_SUB16_RM: u8 = 0xDEu8
+pub const SCALAR_OP_SEXT_ACC: u8 = 0xDFu8
+
+// Group 11: Fused CMP/TEST+Jcc, Byte-Load Tails, SIB MOV (0xE0..0xFB; 0xFC..0xFF bail).
+pub const SCALAR_OP_CMP_RR_JCC_BASE: u8 = 0xE0u8
+pub const SCALAR_OP_CMP_RI_JCC_BASE: u8 = 0xE4u8
+pub const SCALAR_OP_TEST_RR_JCC_BASE: u8 = 0xE8u8
+pub const SCALAR_OP_TEST_RI_JCC_BASE: u8 = 0xECu8
+pub const SCALAR_OP_CMP_RM_JCC_BASE: u8 = 0xF0u8
+pub const SCALAR_OP_LD_M8_SX64_TEST_JCC: u8 = 0xF4u8
+pub const SCALAR_OP_LD_M8_SX32_TEST_JCC: u8 = 0xF5u8
+pub const SCALAR_OP_LD_M8_ZX_TEST8_JCC: u8 = 0xF6u8
+pub const SCALAR_OP_LD_M8_ZX_TEST32_JCC: u8 = 0xF7u8
+pub const SCALAR_OP_LD_M8_TEST8_JCC: u8 = 0xF8u8
+pub const SCALAR_OP_LD_M8_CMP_RI_JCC: u8 = 0xF9u8
+pub const SCALAR_OP_MOV_RM_SIB: u8 = 0xFAu8
+pub const SCALAR_OP_MOV_MR_SIB: u8 = 0xFBu8
+
+/// Pack `(opcode, dst, src)` into a 16-bit scalar token (`lo8=op, 11:8=dst, 15:12=src`).
+pub fn pack_scalar_tok(op: u8, dst: u8, src: u8) -> u16 {
+    op.to_u16() | ((dst & 15u8).to_u16() << 8) | ((src & 15u8).to_u16() << 12)
+}
+
+// Flag bits passed to `pack_scalar_sib` (placed in `tok2` bits 6..9).
+pub const SCALAR_SIB_HAS_BASE: u8 = 1u8 << 0
+pub const SCALAR_SIB_HAS_IDX: u8 = 1u8 << 1
+pub const SCALAR_SIB_ADDR32: u8 = 1u8 << 2
+pub const SCALAR_SIB_GS: u8 = 1u8 << 3
+
+/// Pack a trailing SIB descriptor `u16` for `LEA*_SIB` and `MOV_{RM,MR}_SIB`.
+/// `sib_flags` combines `SCALAR_SIB_*` bits (`HAS_BASE`, `HAS_IDX`, `ADDR32`, `GS`).
+pub fn pack_scalar_sib(idx: u8, scale: u8, sib_flags: u8, wc: u8) -> u16 {
+    (idx & 15u8).to_u16()
+        | ((scale & 3u8).to_u16() << 4)
+        | ((sib_flags & 0x0Fu8).to_u16() << 6)
+        | ((wc & 3u8).to_u16() << 10)
+}
+
+/// C-ABI state struct passed to `aspf_interp_arm64_scalar_run` (64 bytes exact).
+@repr(C)
+@derive(Copy, Default, Eq, Show)
+pub struct InterpScalarState {
+    pub budget: u64 = 0u64
+    pub steps: u64 = 0u64
+    pub gs_base: u64 = 0u64
+    pub next_rip: u64 = 0u64
+    pub tok_index: u32 = 0u32
+    pub aux_index: u32 = 0u32
+    pub cur_slot: u32 = 0u32
+    pub cur_op_idx: u32 = 0u32
+    pub link_gen: u32 = 0u32
+    pub links_taken: u32 = 0u32
+    pub exit_kind: u8 = 0u8
+    pub cfg_flags: u8 = 0u8
+    pub cf: u8 = 0u8
+    pub zf: u8 = 0u8
+    pub sf: u8 = 0u8
+    pub of: u8 = 0u8
+    pub pfv: u8 = 1u8
+    pub exit_op: u8 = 0u8
+}
+
+/// Per-block validated `(taken, fall)` link record (32 bytes exact).
+@repr(C)
+@derive(Copy, Default, Eq, Show)
+pub struct InterpScalarLink {
+    pub taken_gen: u32 = 0u32
+    pub taken_slot: u32 = 0u32
+    pub taken_tok: u32 = 0u32
+    pub taken_aux: u32 = 0u32
+    pub fall_gen: u32 = 0u32
+    pub fall_slot: u32 = 0u32
+    pub fall_tok: u32 = 0u32
+    pub fall_aux: u32 = 0u32
+}
+
+/// Cumulative hardware TSO runtime gate counters (32 bytes exact).
+@repr(C)
+@derive(Copy, Default, Eq, Show)
+pub struct HwTsoStats {
+    pub entered: u64 = 0u64
+    pub restored: u64 = 0u64
+    pub denied_threads: u64 = 0u64
+    pub probe_bits: u32 = 0u32
+    pub pad0: u32 = 0u32
+}
+
+/// Execute `count` certified `PORT_INTERP_ARM64` tokens against `regs[0..16]` and
+/// matching `imms[0..count]` via the static `__TEXT,__text` threaded interpreter
+/// (zero executable allocation). Validates slice bounds and rejects handler IDs
+/// `>= INTERP_ARM64_HANDLER_COUNT` (`24..31` are `brk #0` guard rows).
+pub fn interp_arm64_run(
+    mut regs: [u64],
+    tokens: [u16],
+    imms: [u64],
+    count: u64,
+) needs { GuestMemSys } fails { MemError } {
+    if count == 0u64 { return }
+    if regs.len() < 16u64 || tokens.len() < count || imms.len() < count {
+        fail .InvalidLength
+    }
+    let i: u64 = 0u64
+    while i < count {
+        if ((tokens[i] >> 8) & 0x1Fu16) >= INTERP_ARM64_HANDLER_COUNT {
+            fail .InvalidArgument
+        }
+        i += 1u64
+    }
+    GuestMemSys.interp_arm64_run(mut regs, tokens, imms, count)
+}
+
+/// Safe bounds-checked wrapper around `aspf_interp_arm64_scalar_run`.
+/// Callers with pre-validated slices (`x86_exec`) may invoke
+/// `GuestMemSys.interp_arm64_scalar_run` directly on the hot path.
+pub fn interp_arm64_scalar_run(
+    mut state: InterpScalarState,
+    mut regs: [u64],
+    mut last_bits: [u8],
+    tokens: [u16],
+    aux: [u64],
+    links: [InterpScalarLink],
+) needs { GuestMemSys } fails { MemError } {
+    if regs.len() < 16u64 || last_bits.len() < 16u64 {
+        fail .InvalidLength
+    }
+    if state.budget == 0u64 {
+        state.steps = 0u64
+        state.next_rip = 0u64
+        state.links_taken = 0u32
+        state.exit_kind = SCALAR_EXIT_BUDGET
+        state.exit_op = 0u8
+        return
+    }
+    if state.tok_index.to_u64() >= tokens.len() || state.aux_index.to_u64() > aux.len() {
+        fail .InvalidLength
+    }
+    let tok_len = tokens.len()
+    let link_len = links.len()
+    let aux_len = aux.len()
+    if tok_len > std.u32.MAX.to_u64() || link_len > std.u32.MAX.to_u64() {
+        fail .InvalidLength
+    }
+    // Validate `aux` indices on active links matching `state.link_gen`.
+    if (state.cfg_flags & SCALAR_CFG_ALLOW_LINKS) != 0u8 && state.link_gen != 0u32 {
+        let g = state.link_gen
+        for l in links {
+            if l.taken_gen == g && (l.taken_tok.to_u64() >= tok_len || l.taken_aux.to_u64() > aux_len) {
+                fail .InvalidArgument
+            }
+            if l.fall_gen == g && (l.fall_tok.to_u64() >= tok_len || l.fall_aux.to_u64() > aux_len) {
+                fail .InvalidArgument
+            }
+        }
+    }
+    GuestMemSys.interp_arm64_scalar_run(
+        mut state,
+        mut regs,
+        mut last_bits,
+        tokens,
+        aux,
+        links,
+        tok_len.to_u32(),
+        link_len.to_u32(),
+    )
+}
+
+/// Probe macOS 26.5+ hardware TSO (`thread_set_x86_64_compat`) availability via
+/// lazy `dlsym(RTLD_DEFAULT, ...)`. Always returns `0` on iOS and non-Apple hosts.
+pub fn interp_hw_tso_probe() -> u32 needs { GuestMemSys } {
+    GuestMemSys.interp_arm64_hw_tso_probe()
+}
+
+/// Attempt to enable per-thread hardware x86 TSO mode on the calling thread.
+/// Returns `true` iff enabled (caller MUST pair with `interp_hw_tso_leave()`
+/// before returning, dispatching guest code, or invoking host callbacks).
+/// Always returns `false` when `guard_armed` is `true`, when a signal fault trap
+/// is armed (`TLS_SLOT_SIG_TRAP != 0`), when nested, after a prior denial on this
+/// thread, or on unsupported/unentitled/iOS hosts.
+pub fn interp_hw_tso_enter(guard_armed: bool) -> bool needs { GuestMemSys } {
+    GuestMemSys.interp_arm64_hw_tso_enter(if guard_armed { 1i32 } else { 0i32 }) != 0i32
+}
+
+/// Restore normal ARM64 memory ordering on the calling thread if currently active.
+pub fn interp_hw_tso_leave() needs { GuestMemSys } {
+    GuestMemSys.interp_arm64_hw_tso_leave()
+}
+
+/// Return cumulative hardware TSO runtime gate counters and probe bitmask.
+pub fn interp_hw_tso_stats() -> HwTsoStats needs { GuestMemSys } {
+    let out = HwTsoStats {}
+    GuestMemSys.interp_arm64_hw_tso_stats(mut out)
+    out
+}

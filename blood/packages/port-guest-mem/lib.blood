@@ -405,6 +405,20 @@ pub shareable extern service GuestMemSys {
 
     fn caspal128(addr: u64, mut lo: u64, mut hi: u64, rep_lo: u64, rep_hi: u64) = "aspf_asm_caspal128"
     fn interp_arm64_run(@ptr mut regs: [u64], @ptr tokens: [u16], @ptr imms: [u64], count: u64) = "aspf_interp_arm64_run"
+    fn interp_arm64_scalar_run(
+        mut state: InterpScalarState,
+        @ptr mut regs: [u64],
+        @ptr mut last_bits: [u8],
+        @ptr tokens: [u16],
+        @ptr aux: [u64],
+        @ptr links: [InterpScalarLink],
+        tok_len: u32,
+        link_count: u32,
+    ) = "aspf_interp_arm64_scalar_run"
+    fn interp_arm64_hw_tso_probe() -> u32 = "aspf_interp_arm64_hw_tso_probe"
+    fn interp_arm64_hw_tso_enter(guard_armed: i32) -> i32 = "aspf_interp_arm64_hw_tso_enter"
+    fn interp_arm64_hw_tso_leave() = "aspf_interp_arm64_hw_tso_leave"
+    fn interp_arm64_hw_tso_stats(mut out: HwTsoStats) = "aspf_interp_arm64_hw_tso_stats"
 
     // 7. Signals
     fn thr_install_altstack(bytes: u64) -> i32 = "aspf_thr_install_altstack"
@@ -1333,32 +1347,7 @@ pub fn caspal128(addr: u64, expected: U128, desired: U128) -> U128 needs { Guest
     U128 { lo: lo, hi: hi }
 }
 
-/// Number of static 4-instruction handler rows in `aspf_interp_arm64_run`.
-pub const INTERP_ARM64_HANDLER_COUNT: u16 = 24u16
 
-/// Execute `count` certified `PORT_INTERP_ARM64` tokens against `regs[0..16]` and
-/// matching `imms[0..count]` via the static `__TEXT,__text` threaded interpreter
-/// (zero executable allocation). Validates slice bounds and rejects handler IDs
-/// `>= INTERP_ARM64_HANDLER_COUNT` (`24..31` are `brk #0` guard rows).
-pub fn interp_arm64_run(
-    mut regs: [u64],
-    tokens: [u16],
-    imms: [u64],
-    count: u64,
-) needs { GuestMemSys } fails { MemError } {
-    if count == 0u64 { return }
-    if regs.len() < 16u64 || tokens.len() < count || imms.len() < count {
-        fail .InvalidLength
-    }
-    let i: u64 = 0u64
-    while i < count {
-        if ((tokens[i] >> 8) & 0x1Fu16) >= INTERP_ARM64_HANDLER_COUNT {
-            fail .InvalidArgument
-        }
-        i += 1u64
-    }
-    GuestMemSys.interp_arm64_run(mut regs, tokens, imms, count)
-}
 
 // ---------------------------------------------------------------------------
 // 7. Signal helpers

@@ -1,0 +1,94 @@
+// SPDX-License-Identifier: MIT OR Apache-2.0
+/// Opt-in per-thread hardware x86 TSO runtime gate (`PORT_INTERP_HW_TSO`) for
+/// bounded bulk transfers in `FastBlockCache` (`fast_loops.blood`).
+///
+/// Mirrors `crates/x86-runtime/src/emu/fast/loops/hw_tso.rs`:
+/// - Strictly OFF by default; opt in via `FastBlockCache.enable_interp_hw_tso(true)`
+///   or `ExecEngine.configure_interp_hw_tso_from_env()` (`PORT_INTERP_HW_TSO=1`).
+/// - Resolved lazily via `dlsym(RTLD_DEFAULT, "thread_set_x86_64_compat")` and
+///   optional `"os_cross_arch_is_supported"` on `TARGET_OS_OSX && __aarch64__` only
+///   (zero direct undefined symbol references; always returns `false` on iOS).
+/// - Requires at least `FAST_HW_TSO_MIN_FENCES` (`1024`) candidate ordering barriers,
+///   an idle per-thread state (no nesting), and no armed signal fault trap.
+/// - Fences with `SeqCst` at both entry and exit and restores normal ARM64 ordering
+///   before returning to guest dispatch or any host call.
+namespace x86_exec
+
+/// Environment knob name requesting opt-in macOS 26.5+ hardware x86 TSO mode.
+pub const ENV_PORT_INTERP_HW_TSO: str = "PORT_INTERP_HW_TSO"
+
+/// Minimum candidate ordering barriers before attempting hardware TSO activation.
+pub const FAST_HW_TSO_MIN_FENCES: u64 = port_guest_mem.HW_TSO_MIN_FENCES
+
+/// Return `true` iff `PORT_INTERP_HW_TSO` is set to an affirmative boolean token.
+pub fn interp_hw_tso_env_enabled() -> bool needs { std.sys.Env } {
+    match std.sys.Env.var(ENV_PORT_INTERP_HW_TSO) {
+        .Some(raw) => {
+            let t = raw.trim()
+            t == "1" || t == "true" || t == "TRUE" || t == "True"
+                || t == "yes" || t == "YES" || t == "Yes"
+                || t == "on" || t == "ON" || t == "On"
+        }
+        .None => false
+    }
+}
+
+/// Probe macOS hardware TSO availability bitmask (`port_guest_mem.HW_TSO_PROBE_*`).
+/// Always returns `0` on iOS and non-Apple hosts.
+pub fn interp_hw_tso_probe() -> u32 needs { port_guest_mem.GuestMemSys } {
+    port_guest_mem.interp_hw_tso_probe()
+}
+
+/// Return `true` iff the host resolves `thread_set_x86_64_compat` (and
+/// `os_cross_arch_is_supported(1)` when present). Note: a `true` result does not
+/// establish the calling binary holds `com.apple.developer.cross-architecture-support`.
+pub fn interp_hw_tso_supported() -> bool needs { port_guest_mem.GuestMemSys } {
+    (port_guest_mem.interp_hw_tso_probe() & port_guest_mem.HW_TSO_PROBE_USABLE) != 0u32
+}
+
+/// Return cumulative hardware TSO runtime gate counters and probe bits.
+pub fn interp_hw_tso_stats() -> port_guest_mem.HwTsoStats needs { port_guest_mem.GuestMemSys } {
+    port_guest_mem.interp_hw_tso_stats()
+}
+
+/// Enable or disable the opt-in hardware TSO gate on `bc` (defaults to `false`).
+pub fn FastBlockCache.enable_interp_hw_tso(mut bc: FastBlockCache, enabled: bool) {
+    bc.interp_hw_tso_enabled = enabled
+}
+
+/// Return `true` iff the opt-in hardware TSO gate is enabled on `bc`.
+pub fn FastBlockCache.is_interp_hw_tso_enabled(bc: FastBlockCache) -> bool {
+    bc.interp_hw_tso_enabled
+}
+
+/// Enable or disable the opt-in hardware TSO gate on `engine.fast_cache`.
+pub fn ExecEngine.enable_interp_hw_tso(mut engine: ExecEngine, enabled: bool) {
+    engine.fast_cache.enable_interp_hw_tso(enabled)
+}
+
+/// Return `true` iff the opt-in hardware TSO gate is enabled on `engine.fast_cache`.
+pub fn ExecEngine.is_interp_hw_tso_enabled(engine: ExecEngine) -> bool {
+    engine.fast_cache.is_interp_hw_tso_enabled()
+}
+
+/// Read `PORT_INTERP_HW_TSO` from `std.sys.Env`, apply it to `engine.fast_cache`,
+/// and return the resulting enabled state.
+pub fn ExecEngine.configure_interp_hw_tso_from_env(mut engine: ExecEngine) -> bool needs { std.sys.Env } {
+    let on = interp_hw_tso_env_enabled()
+    engine.fast_cache.enable_interp_hw_tso(on)
+    on
+}
+
+/// Attempt to enter hardware TSO for a bounded `tso == true` transfer with
+/// `candidate_fences` barriers. Caller MUST pair a `true` return with
+/// `port_guest_mem.interp_hw_tso_leave()`.
+priv fn try_enter_loop_hw_tso(
+    enabled: bool,
+    tso: bool,
+    candidate_fences: u64,
+) -> bool needs { port_guest_mem.GuestMemSys } {
+    if !enabled || !tso || candidate_fences < FAST_HW_TSO_MIN_FENCES {
+        return false
+    }
+    port_guest_mem.interp_hw_tso_enter(false)
+}

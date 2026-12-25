@@ -391,6 +391,87 @@ void aspf_interp_arm64_run(
     uint64_t *regs, const uint16_t *tokens, const uint64_t *imms, uint64_t count
 );
 
+// Expanded 256-entry 16 KiB scalar dispatch table (`interp_arm64.S`, 64 B/slot,
+// strict W^X, PIC `adrp`/`add`, zero `MAP_JIT`).
+enum {
+    ASPF_SCALAR_EXIT_END      = 0,
+    ASPF_SCALAR_EXIT_BUDGET   = 1,
+    ASPF_SCALAR_EXIT_TAKEN    = 2,
+    ASPF_SCALAR_EXIT_FALL     = 3,
+    ASPF_SCALAR_EXIT_IND      = 4,
+    ASPF_SCALAR_EXIT_RET      = 5,
+    ASPF_SCALAR_EXIT_NULL_MEM = 6,
+    ASPF_SCALAR_EXIT_BAIL     = 7,
+};
+
+enum {
+    ASPF_SCALAR_CFG_TSO         = 1u << 0,
+    ASPF_SCALAR_CFG_ALLOW_LINKS = 1u << 1,
+};
+
+enum {
+    ASPF_HW_TSO_PROBE_HAS_SETTER = 1u << 0,
+    ASPF_HW_TSO_PROBE_HAS_QUERY  = 1u << 1,
+    ASPF_HW_TSO_PROBE_SUPPORTED  = 1u << 2,
+    ASPF_HW_TSO_PROBE_USABLE     = 1u << 3,
+};
+
+typedef struct {
+    uint64_t budget;
+    uint64_t steps;
+    uint64_t gs_base;
+    uint64_t next_rip;
+    uint32_t tok_index;
+    uint32_t aux_index;
+    uint32_t cur_slot;
+    uint32_t cur_op_idx;
+    uint32_t link_gen;
+    uint32_t links_taken;
+    uint8_t  exit_kind;
+    uint8_t  cfg_flags;
+    uint8_t  cf;
+    uint8_t  zf;
+    uint8_t  sf;
+    uint8_t  of;
+    uint8_t  pfv;
+    uint8_t  exit_op;
+} aspf_interp_scalar_state_t;
+
+typedef struct {
+    uint32_t taken_gen;
+    uint32_t taken_slot;
+    uint32_t taken_tok;
+    uint32_t taken_aux;
+    uint32_t fall_gen;
+    uint32_t fall_slot;
+    uint32_t fall_tok;
+    uint32_t fall_aux;
+} aspf_interp_scalar_link_t;
+
+typedef struct {
+    uint64_t entered;
+    uint64_t restored;
+    uint64_t denied_threads;
+    uint32_t probe_bits;
+    uint32_t pad0;
+} aspf_hw_tso_stats_t;
+
+void aspf_interp_arm64_scalar_run(
+    aspf_interp_scalar_state_t *state,
+    uint64_t *regs,
+    uint8_t *last_bits,
+    const uint16_t *tokens,
+    const uint64_t *aux,
+    const aspf_interp_scalar_link_t *links,
+    uint32_t tok_len,
+    uint32_t link_count
+);
+
+uint32_t aspf_interp_arm64_hw_tso_probe(void);
+int32_t  aspf_interp_arm64_hw_tso_enter(int32_t guard_armed);
+void     aspf_interp_arm64_hw_tso_leave(void);
+void     aspf_interp_arm64_hw_tso_stats(aspf_hw_tso_stats_t *out);
+
 // ---------------------------------------------------------------------------
 // 7. Signal altstack & sigaction helpers (SA_SIGINFO | SA_ONSTACK | SA_NODEFER).
 //    Compatible with Blood `@c_fn("...", signal_safe: true)` handlers.

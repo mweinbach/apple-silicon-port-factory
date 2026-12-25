@@ -1,0 +1,261 @@
+// SPDX-License-Identifier: MIT OR Apache-2.0
+/// Unit tests for the expanded 256-entry 16 KiB static ARM64 scalar dispatch table
+/// (`aspf_interp_arm64_scalar_run`) and the `PORT_INTERP_HW_TSO` runtime gate.
+namespace port_guest_mem
+
+test "interp scalar C-ABI sizes and bailout guard opcodes" {
+    assert std.mem.size_of<InterpScalarState>() == 64u64
+    assert std.mem.size_of<InterpScalarLink>() == 32u64
+    assert std.mem.size_of<HwTsoStats>() == 32u64
+    assert INTERP_SCALAR_TABLE_SLOTS == 256u16
+    assert INTERP_SCALAR_SLOT_BYTES == 64u64
+    assert INTERP_SCALAR_TABLE_BYTES == 16384u64
+    assert INTERP_SCALAR_HANDLER_COUNT == 248u16
+
+    provide { GuestMemSys } {
+        let regs: [u64; 16] = [0x1122_3344_5566_7788u64; 16]
+        let lb: [u8; 16] = [64u8; 16]
+        let aux: [u64; 4] = [0u64; 4]
+        let links: [InterpScalarLink; 1] = [InterpScalarLink {}]
+        let toks: [u16; 2] = [0u16; 2]
+
+        // All 8 reserved guard slots (0x0C..0x0F, 0xFC..0xFF) bail cleanly with zero mutation.
+        let guards: [u8; 8] = [0x0Cu8, 0x0Du8, 0x0Eu8, 0x0Fu8, 0xFCu8, 0xFDu8, 0xFEu8, 0xFFu8]
+        for g in guards {
+            let r_snap = regs
+            let lb_snap = lb
+            toks[0] = pack_scalar_tok(g, 3u8, 5u8)
+            toks[1] = pack_scalar_tok(SCALAR_OP_END, 0u8, 0u8)
+            let st = InterpScalarState {
+                budget: 10u64
+                cf: 1u8
+                zf: 0u8
+                sf: 1u8
+                of: 1u8
+                pfv: 0x3Cu8
+            }
+            interp_arm64_scalar_run(mut st, mut regs, mut lb, toks, aux, links)?
+            assert st.exit_kind == SCALAR_EXIT_BAIL
+            assert st.exit_op == g
+            assert st.steps == 0u64
+            assert st.budget == 10u64
+            assert st.cf == 1u8 && st.zf == 0u8 && st.sf == 1u8 && st.of == 1u8 && st.pfv == 0x3Cu8
+            assert regs == r_snap
+            assert lb == lb_snap
+        }
+
+        // Invalid `SEXT_ACC` sub-op (`src = 6`) also bails cleanly.
+        toks[0] = pack_scalar_tok(SCALAR_OP_SEXT_ACC, 0u8, 6u8)
+        let st_sext = InterpScalarState { budget: 4u64 }
+        interp_arm64_scalar_run(mut st_sext, mut regs, mut lb, toks, aux, links)?
+        assert st_sext.exit_kind == SCALAR_EXIT_BAIL && st_sext.exit_op == SCALAR_OP_SEXT_ACC && st_sext.steps == 0u64
+
+        // Zero budget returns `SCALAR_EXIT_BUDGET` immediately without touching regs.
+        toks[0] = pack_scalar_tok(SCALAR_OP_NOP, 0u8, 0u8)
+        let st0 = InterpScalarState { budget: 0u64 }
+        interp_arm64_scalar_run(mut st0, mut regs, mut lb, toks, aux, links)?
+        assert st0.exit_kind == SCALAR_EXIT_BUDGET && st0.steps == 0u64
+
+        // Slice bounds checks.
+        let short_r: [u64; 8] = [0u64; 8]
+        let short_lb: [u8; 8] = [0u8; 8]
+        let stb = InterpScalarState { budget: 4u64 }
+        assert (try interp_arm64_scalar_run(mut stb, mut short_r, mut lb, toks, aux, links)) is .Err(.InvalidLength)
+        assert (try interp_arm64_scalar_run(mut stb, mut regs, mut short_lb, toks, aux, links)) is .Err(.InvalidLength)
+        let st_oob = InterpScalarState { budget: 4u64, tok_index: 2u32 }
+        assert (try interp_arm64_scalar_run(mut st_oob, mut regs, mut lb, toks, aux, links)) is .Err(.InvalidLength)
+        let st_aoob = InterpScalarState { budget: 4u64, aux_index: 5u32 }
+        assert (try interp_arm64_scalar_run(mut st_aoob, mut regs, mut lb, toks, aux, links)) is .Err(.InvalidLength)
+    }
+}
+
+test "interp scalar validated in-table links generation and budget gating" {
+    provide { GuestMemSys } {
+        // Block 0 (tok 0..2, aux 0..1): `add rax, 10; fall`
+        // Block 1 (tok 2..5, aux 1..3): `add rax, 5; jmp target(0x2000)` -> taken links to block 2
+        // Block 2 (tok 4..6, aux 3..4): `add rax, 1; end`
+        let toks: [u16; 6] = [
+            pack_scalar_tok(SCALAR_OP_ALU_RI_BASE + 15u8, 0u8, 0u8), // add64 r0, imm (aux 0)
+            pack_scalar_tok(SCALAR_OP_FALL, 0u8, 0u8),
+            pack_scalar_tok(SCALAR_OP_ALU_RI_BASE + 15u8, 0u8, 0u8), // add64 r0, imm (aux 1)
+            pack_scalar_tok(SCALAR_OP_JMP_REL, 0u8, 0u8),            // jmp (aux 2)
+            pack_scalar_tok(SCALAR_OP_ALU_RI_BASE + 15u8, 0u8, 0u8), // add64 r0, imm (aux 3)
+            pack_scalar_tok(SCALAR_OP_END, 0u8, 0u8),
+        ]
+        let aux: [u64; 4] = [10u64, 5u64, 0x2000u64, 1u64]
+        let links: [InterpScalarLink; 3] = [
+            InterpScalarLink { fall_gen: 7u32, fall_slot: 1u32, fall_tok: 2u32, fall_aux: 1u32 },
+            InterpScalarLink { taken_gen: 7u32, taken_slot: 2u32, taken_tok: 4u32, taken_aux: 3u32 },
+            InterpScalarLink {},
+        ]
+        let regs: [u64; 16] = [0u64; 16]
+        let lb: [u8; 16] = [0u8; 16]
+
+        // 1. Valid link_gen == 7 with allow_links executes all 3 blocks (4 guest steps, 2 links).
+        let st = InterpScalarState {
+            budget: 16u64
+            cur_slot: 0u32
+            link_gen: 7u32
+            cfg_flags: SCALAR_CFG_ALLOW_LINKS | SCALAR_CFG_TSO
+        }
+        interp_arm64_scalar_run(mut st, mut regs, mut lb, toks, aux, links)?
+        assert st.exit_kind == SCALAR_EXIT_END
+        assert st.steps == 4u64 && st.budget == 12u64
+        assert st.links_taken == 2u32
+        assert st.cur_slot == 2u32 && st.cur_op_idx == 1u32
+        assert regs[0] == 16u64 && lb[0] == 64u8
+
+        // 2. Stale link_gen == 8 stops at block 0 fallthrough with 0 links taken.
+        regs[0] = 0u64
+        let st_stale = InterpScalarState {
+            budget: 16u64
+            cur_slot: 0u32
+            link_gen: 8u32
+            cfg_flags: SCALAR_CFG_ALLOW_LINKS
+        }
+        interp_arm64_scalar_run(mut st_stale, mut regs, mut lb, toks, aux, links)?
+        assert st_stale.exit_kind == SCALAR_EXIT_FALL
+        assert st_stale.steps == 1u64 && st_stale.links_taken == 0u32 && regs[0] == 10u64
+
+        // 3. `allow_links` cleared ignores matching `link_gen`.
+        regs[0] = 0u64
+        let st_off = InterpScalarState { budget: 16u64, cur_slot: 0u32, link_gen: 7u32, cfg_flags: 0u8 }
+        interp_arm64_scalar_run(mut st_off, mut regs, mut lb, toks, aux, links)?
+        assert st_off.exit_kind == SCALAR_EXIT_FALL && st_off.links_taken == 0u32 && regs[0] == 10u64
+
+        // 4. Budget == 3 exhausts right on `jmp`: exits `TAKEN` with `next_rip == 0x2000` (does NOT enter block 2).
+        regs[0] = 0u64
+        let st_b3 = InterpScalarState {
+            budget: 3u64
+            cur_slot: 0u32
+            link_gen: 7u32
+            cfg_flags: SCALAR_CFG_ALLOW_LINKS
+        }
+        interp_arm64_scalar_run(mut st_b3, mut regs, mut lb, toks, aux, links)?
+        assert st_b3.exit_kind == SCALAR_EXIT_TAKEN
+        assert st_b3.next_rip == 0x2000u64
+        assert st_b3.steps == 3u64 && st_b3.budget == 0u64 && st_b3.links_taken == 1u32
+        assert regs[0] == 15u64
+
+        // 5. Out-of-bounds `taken_slot` in raw link table safely misses instead of faulting.
+        let bad_slot_links: [InterpScalarLink; 1] = [
+            InterpScalarLink { fall_gen: 7u32, fall_slot: 99u32, fall_tok: 2u32, fall_aux: 1u32 },
+        ]
+        regs[0] = 0u64
+        let st_bs = InterpScalarState {
+            budget: 16u64
+            cur_slot: 0u32
+            link_gen: 7u32
+            cfg_flags: SCALAR_CFG_ALLOW_LINKS
+        }
+        interp_arm64_scalar_run(mut st_bs, mut regs, mut lb, toks, aux, bad_slot_links)?
+        assert st_bs.exit_kind == SCALAR_EXIT_FALL && st_bs.links_taken == 0u32 && regs[0] == 10u64
+    }
+}
+
+test "interp scalar null-mem rollback stack unaligned TSO and indirect calls" {
+    provide { GuestMemSys } {
+        let psz = page_size()
+        let mem = vm_alloc(0u64, psz, PROT_RW, false)?
+        defer { let _ = try vm_free(mem, psz) }
+        let rsp0 = mem + psz - 0x80u64
+
+        // Null-address load exits `SCALAR_EXIT_NULL_MEM` without mutating dst/flags/steps.
+        let regs: [u64; 16] = [0u64; 16]
+        let lb: [u8; 16] = [16u8; 16]
+        regs[0] = 0xDEAD_BEEFu64
+        regs[1] = 0u64
+        let t_null: [u16; 2] = [
+            pack_scalar_tok(SCALAR_OP_MOV_RM_BASE + 3u8, 0u8, 1u8),
+            pack_scalar_tok(SCALAR_OP_END, 0u8, 0u8),
+        ]
+        let a_null: [u64; 1] = [0u64]
+        let links: [InterpScalarLink; 1] = [InterpScalarLink {}]
+        let st_n = InterpScalarState { budget: 5u64, cf: 1u8 }
+        interp_arm64_scalar_run(mut st_n, mut regs, mut lb, t_null, a_null, links)?
+        assert st_n.exit_kind == SCALAR_EXIT_NULL_MEM && st_n.steps == 0u64
+        assert regs[0] == 0xDEAD_BEEFu64 && lb[0] == 16u8 && st_n.cf == 1u8
+
+        // Unaligned 16/32/64 store & load under both TSO=0 and TSO=1, plus `push rsp` / `pop rsp` / `call_ind_m` / `ret_imm`.
+        for cfg in [0u8, SCALAR_CFG_TSO] {
+            regs[1] = mem + 0x13u64 // odd offset
+            regs[2] = 0x0123_4567_89AB_CDEFu64
+            regs[4] = rsp0
+            let toks: [u16; 9] = [
+                pack_scalar_tok(SCALAR_OP_MOV_MR_BASE + 3u8, 2u8, 1u8), // [r1+0] = r2 (64 unaligned)
+                pack_scalar_tok(SCALAR_OP_MOV_RM_BASE + 3u8, 3u8, 1u8), // r3 = [r1+0]
+                pack_scalar_tok(SCALAR_OP_MOV_MR_BASE + 2u8, 2u8, 1u8), // [r1+8] = r2 (32 unaligned)
+                pack_scalar_tok(SCALAR_OP_MOV_RM_BASE + 2u8, 6u8, 1u8), // r6 = [r1+8]
+                pack_scalar_tok(SCALAR_OP_MOV_MR_BASE + 1u8, 2u8, 1u8), // [r1+12] = r2 (16 unaligned)
+                pack_scalar_tok(SCALAR_OP_MOV_RM_BASE + 1u8, 7u8, 1u8), // r7 = [r1+12]
+                pack_scalar_tok(SCALAR_OP_PUSH64_R, 4u8, 0u8),          // push rsp (pushes old rsp0)
+                pack_scalar_tok(SCALAR_OP_POP64_R, 8u8, 0u8),           // pop r8 == rsp0
+                pack_scalar_tok(SCALAR_OP_END, 0u8, 0u8),
+            ]
+            regs[7] = 0xAAAA_BBBB_CCCC_0000u64
+            let aux: [u64; 6] = [0u64, 0u64, 8u64, 8u64, 12u64, 12u64]
+            let st = InterpScalarState { budget: 32u64, cfg_flags: cfg }
+            interp_arm64_scalar_run(mut st, mut regs, mut lb, toks, aux, links)?
+            assert st.exit_kind == SCALAR_EXIT_END && st.steps == 8u64
+            assert regs[3] == 0x0123_4567_89AB_CDEFu64 && lb[3] == 64u8
+            assert regs[6] == 0x89AB_CDEFu64 && lb[6] == 64u8
+            assert regs[7] == 0xAAAA_BBBB_CCCC_CDEFu64 && lb[7] == 16u8
+            assert regs[8] == rsp0 && regs[4] == rsp0
+
+            // `call_ind_m` + `ret_imm 16` + `jmp_ind_m` + `leave`.
+            wr_u64(mem + 0x200u64, 0xCAFE_0000_0000_1234u64)?
+            regs[1] = mem + 0x200u64
+            regs[4] = rsp0
+            let tc: [u16; 2] = [pack_scalar_tok(SCALAR_OP_CALL_IND_M, 0u8, 1u8), 0u16]
+            let ac: [u64; 2] = [0u64, 0x4000_0010u64]
+            let stc = InterpScalarState { budget: 4u64, cfg_flags: cfg }
+            interp_arm64_scalar_run(mut stc, mut regs, mut lb, tc, ac, links)?
+            assert stc.exit_kind == SCALAR_EXIT_IND && stc.next_rip == 0xCAFE_0000_0000_1234u64
+            assert regs[4] == rsp0 - 8u64 && rd_u64(rsp0 - 8u64)? == 0x4000_0010u64
+
+            let tr: [u16; 2] = [pack_scalar_tok(SCALAR_OP_RET_IMM, 0u8, 0u8), 0u16]
+            let ar: [u64; 1] = [16u64]
+            let str_ = InterpScalarState { budget: 4u64, cfg_flags: cfg }
+            interp_arm64_scalar_run(mut str_, mut regs, mut lb, tr, ar, links)?
+            assert str_.exit_kind == SCALAR_EXIT_RET && str_.next_rip == 0x4000_0010u64
+            assert regs[4] == rsp0 + 16u64
+
+            let tj: [u16; 2] = [pack_scalar_tok(SCALAR_OP_JMP_IND_M, 0u8, 1u8), 0u16]
+            let aj: [u64; 1] = [0u64]
+            let stj = InterpScalarState { budget: 4u64, cfg_flags: cfg }
+            interp_arm64_scalar_run(mut stj, mut regs, mut lb, tj, aj, links)?
+            assert stj.exit_kind == SCALAR_EXIT_IND && stj.next_rip == 0xCAFE_0000_0000_1234u64
+
+            wr_u64(rsp0 - 0x20u64, 0x5566_7788u64)?
+            regs[5] = rsp0 - 0x20u64
+            let tl: [u16; 2] = [pack_scalar_tok(SCALAR_OP_LEAVE, 0u8, 0u8), 0u16]
+            let stl = InterpScalarState { budget: 4u64, cfg_flags: cfg }
+            interp_arm64_scalar_run(mut stl, mut regs, mut lb, tl, a_null, links)?
+            assert stl.exit_kind == SCALAR_EXIT_END && regs[5] == 0x5566_7788u64 && regs[4] == rsp0 - 0x18u64
+        }
+    }
+}
+
+test "interp hw_tso runtime gate refuses when fault guard armed and restores cleanly" {
+    provide { GuestMemSys } {
+        let bits = interp_hw_tso_probe()
+        // Usable bit implies setter was resolved via `dlsym`.
+        if (bits & HW_TSO_PROBE_USABLE) != 0u32 {
+            assert (bits & HW_TSO_PROBE_HAS_SETTER) != 0u32
+        }
+        // Leave when idle is a safe no-op.
+        interp_hw_tso_leave()
+        // Armed fault guard must always refuse entry (even without invoking the Mach setter).
+        assert !interp_hw_tso_enter(true)
+        // Non-zero `TLS_SLOT_SIG_TRAP` (12) must also refuse entry.
+        let prev12 = tls_get(12u32)?
+        tls_set(12u32, 0x1000u64)?
+        defer { let _ = try tls_set(12u32, prev12) }
+        assert !interp_hw_tso_enter(false)
+        tls_set(12u32, prev12)?
+
+        let s0 = interp_hw_tso_stats()
+        assert s0.entered == s0.restored
+        assert s0.probe_bits == bits
+    }
+}
