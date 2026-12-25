@@ -656,7 +656,8 @@ pub fn api_update_descriptor_set_with_template(
             if ttype != vulkan_resources.VK_DESCRIPTOR_UPDATE_TEMPLATE_TYPE_DESCRIPTOR_SET {
                 fail vulkan_types.VkError.InvalidArgument
             }
-            let writes = expand_template_entries_guest(entries, dst_set, p_data)?
+            let (writes, pending_as) = expand_template_entries_guest_with_as(entries, dst_set, p_data)?
+            attach_resolved_as_writes(de.ext, mut writes, pending_as)?
             vulkan_resources.vk_update_descriptor_sets(mut de.dev, writes, [])?
         }
         checkin_device(mut st, device, move de)
@@ -1186,6 +1187,7 @@ pub fn api_cmd_push_descriptor_set_khr(
         let n = write_count.to_u64()
         check_guest_array(p_writes, n, 64u64)?
         let writes: Vec<vulkan_resources.DescriptorWrite> = Vec.with_capacity(n)
+        let pending_as: Vec<PendingAsWrite> = []
         for i in 0u64..n {
             let va = p_writes + i * 64u64
             let pn = check_struct_header(va, 64u64, vulkan_types.VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET)?
@@ -1223,6 +1225,9 @@ pub fn api_cmd_push_descriptor_set_khr(
             } else if dt_is_texel_ext(dt) {
                 let raw_t = rd_u64_array(p_tbv, d_cnt)?
                 for j in 0u64..raw_t.len() { tbvs.push(vulkan_types.VkBufferView { raw: raw_t[j] }) }
+            } else if dt_is_accel(dt) {
+                let raw_as = rd_write_descriptor_as_pnext(pn, d_cnt)?
+                pending_as.push(PendingAsWrite { write_index: i, handles: move raw_as })
             }
             writes.push(vulkan_resources.DescriptorWrite {
                 dst_set: vulkan_types.VkDescriptorSet { raw: 0u64 }
@@ -1236,12 +1241,15 @@ pub fn api_cmd_push_descriptor_set_khr(
         }
         let cref = resolve_cb_ext(st, cb_raw)?
         let de = checkout_device(mut st, cref.device)?
-        let res = try vulkan_ext.vk_cmd_push_descriptor_set_khr(
-            mut de.ext, mut de.pipeline, mut de.dev, cref.backend_cb,
-            bind_point, vulkan_types.VkPipelineLayout { raw: layout }, set_idx, writes,
-        )
+        let res: Result<(), vulkan_types.VkError> = try {
+            attach_resolved_as_writes(de.ext, mut writes, pending_as)?
+            apply_push_descriptor_writes(
+                mut de.ext, mut de.pipeline, mut de.dev, cref.backend_cb,
+                bind_point, vulkan_types.VkPipelineLayout { raw: layout }, set_idx, move writes,
+            )?
+        }
         checkin_device(mut st, cref.device, move de)
-        let _ = map_ext_err(move res)?
+        res?
     }).ok()
 }
 
@@ -1556,6 +1564,53 @@ pub fn api_cmd_build_acceleration_structures_khr(
         )
         checkin_device(mut st, cref.device, move de)
         let _ = map_ext_err(move res)?
+    }).ok()
+}
+
+/// `vkCmdBuildAccelerationStructuresKHR` (with GPU 64-byte -> 72-byte TLAS
+/// instance descriptor conversion for top-level builds; dispatched at slot 198).
+pub fn api_cmd_build_acceleration_structures_khr_with_gpu(
+    mut st: VulkanBridgeState,
+    cb_raw: u64,
+    info_count: u32,
+    p_infos: u64,
+    pp_ranges: u64,
+) needs { vulkan_resources.GpuSys, port_guest_mem.GuestMemSys } {
+    let _ = (try {
+        let n = info_count.to_u64()
+        check_guest_array(p_infos, n, 80u64)?
+        check_guest_array(pp_ranges, n, 8u64)?
+        let infos: Vec<vulkan_ext.AccelerationStructureBuildGeometryInfo> = Vec.with_capacity(n)
+        let ranges: Vec<Vec<vulkan_types.VkAccelerationStructureBuildRangeInfoKHR>> = Vec.with_capacity(n)
+        for i in 0u64..n {
+            let info = rd_as_build_geometry_info(p_infos + i * 80u64)?
+            let g_cnt = info.geometries.len()
+            let pr = port_guest_mem.GuestMemSys.rd_u64(pp_ranges + i * 8u64)
+            check_guest_array(pr, g_cnt, 16u64)?
+            let rv: Vec<vulkan_types.VkAccelerationStructureBuildRangeInfoKHR> = Vec.with_capacity(g_cnt)
+            for j in 0u64..g_cnt {
+                let ra = pr + j * 16u64
+                rv.push(vulkan_types.VkAccelerationStructureBuildRangeInfoKHR {
+                    primitive_count: port_guest_mem.GuestMemSys.rd_u32(ra)
+                    primitive_offset: port_guest_mem.GuestMemSys.rd_u32(ra + 4u64)
+                    first_vertex: port_guest_mem.GuestMemSys.rd_u32(ra + 8u64)
+                    transform_offset: port_guest_mem.GuestMemSys.rd_u32(ra + 12u64)
+                })
+            }
+            infos.push(move info)
+            ranges.push(move rv)
+        }
+        let cref = resolve_cb_ext(st, cb_raw)?
+        let de = checkout_device(mut st, cref.device)?
+        let res: Result<(), vulkan_types.VkError> = try {
+            rewrite_tlas_builds_for_metal(mut de, cref.pool, cref.backend_cb, mut infos, mut ranges)?
+            let bres = try vulkan_ext.vk_cmd_build_acceleration_structures_khr_v3(
+                mut de.ext, de.pipeline, de.dev, cref.backend_cb, infos, ranges,
+            )
+            let _ = map_ext_err(move bres)?
+        }
+        checkin_device(mut st, cref.device, move de)
+        res?
     }).ok()
 }
 

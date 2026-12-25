@@ -1,0 +1,783 @@
+// SPDX-License-Identifier: Apache-2.0 OR MIT
+
+/// `VK_KHR_ray_query` / acceleration-structure descriptor bridge helpers for
+/// `win32_vulkan`:
+/// - Unaligned Win64 `VkWriteDescriptorSetAccelerationStructureKHR` (`sType = 1000150007`)
+///   parsing and resolution against `vulkan_ext.VulkanExtState.acceleration_structures`.
+/// - Push-descriptor and descriptor-update-template forwarding for acceleration
+///   structure descriptors (handling AS writes directly on the freshly allocated
+///   push set snapshot so `vulkan_ext` stays untouched).
+/// - GPU compute conversion from 64-byte Vulkan `VkAccelerationStructureInstanceKHR`
+///   records into 72-byte row-major Metal 4 indirect instance descriptors during
+///   `vkCmdBuildAccelerationStructuresKHR` for top-level builds.
+///
+/// All guest memory accesses use unaligned `port_guest_mem` helpers.
+/// Zero direct GPU-backend or Objective-C imports.
+namespace win32_vulkan
+
+/// Extension name and spec version for `VK_KHR_ray_query`.
+pub const EXT_KHR_RAY_QUERY: str = "VK_KHR_ray_query"
+pub const VK_KHR_RAY_QUERY_SPEC_VERSION: u32 = 1u32
+
+priv const TLAS_CONV_HEADER_BYTES: u64 = 256u64
+priv const TLAS_CONV_POOL_CHUNK: u32 = 64u32
+priv const TLAS_VK_INSTANCE_BYTES: u64 = 64u64
+priv const TLAS_MTL_INSTANCE_BYTES: u64 = 72u64
+
+priv const TLAS_CONV_MSL: str = """
+#include <metal_stdlib>
+using namespace metal;
+
+struct TlasConvHeader {
+    uint src_offset_words_lo;
+    uint src_offset_words_hi;
+    uint count;
+    uint flags;
+};
+
+kernel void vk_conv_tlas_instances(
+    device const uint* src [[buffer(0)]],
+    device uint* dst_buf [[buffer(1)]],
+    uint gid [[thread_position_in_grid]]
+) {
+    device const TlasConvHeader* hdr = reinterpret_cast<device const TlasConvHeader*>(dst_buf);
+    if (gid >= hdr->count) {
+        return;
+    }
+    ulong src_base = ulong(hdr->src_offset_words_lo) | (ulong(hdr->src_offset_words_hi) << 32ul);
+    ulong s = src_base + ulong(gid) * 16ul;
+    // Output instances begin at byte offset 256 (word index 64).
+    ulong d = 64ul + ulong(gid) * 18ul;
+    for (uint i = 0u; i < 12u; ++i) {
+        dst_buf[d + i] = src[s + i];
+    }
+    uint w12 = src[s + 12ul];
+    uint w13 = src[s + 13ul];
+    uint lo = src[s + 14ul];
+    uint hi = src[s + 15ul];
+    uint mask = (w12 >> 24u) & 0xFFu;
+    if ((lo | hi) == 0u) {
+        mask = 0u;
+    }
+    dst_buf[d + 12ul] = (w13 >> 24u) & 0xFu;
+    dst_buf[d + 13ul] = mask;
+    dst_buf[d + 14ul] = 0u;
+    dst_buf[d + 15ul] = w12 & 0x00FFFFFFu;
+    dst_buf[d + 16ul] = lo;
+    dst_buf[d + 17ul] = hi;
+}
+"""
+
+/// Lazily created compute pipeline resources converting Vulkan TLAS instances
+/// (64 B) into Metal 4 indirect instance descriptors (72 B, row-major).
+pub struct TlasConvertResources {
+    pub shader: vulkan_types.VkShaderModule
+    pub dsl: vulkan_types.VkDescriptorSetLayout
+    pub pipe_layout: vulkan_types.VkPipelineLayout
+    pub pso: vulkan_types.VkPipeline
+    pub pools: Vec<vulkan_types.VkDescriptorPool>
+}
+
+/// Per-command-buffer scratch allocation holding converted TLAS instance bytes.
+@derive(Copy, Eq)
+pub struct TlasScratchAlloc {
+    pub pool: u64
+    pub buffer: vulkan_types.VkBuffer
+    pub memory: vulkan_types.VkDeviceMemory
+    pub desc_pool: vulkan_types.VkDescriptorPool
+    pub desc_set: vulkan_types.VkDescriptorSet
+}
+
+/// Unresolved guest `VkAccelerationStructureKHR` handle list paired with a write index.
+pub struct PendingAsWrite {
+    pub write_index: u64
+    pub handles: Vec<u64>
+}
+
+// ---------------------------------------------------------------------------
+// `VkWriteDescriptorSetAccelerationStructureKHR` parsing & resolution
+// ---------------------------------------------------------------------------
+
+/// Return `true` iff `dt` is `VK_DESCRIPTOR_TYPE_ACCELERATION_STRUCTURE_KHR`.
+priv fn dt_is_accel(dt: u32) -> bool {
+    dt == vulkan_types.VK_DESCRIPTOR_TYPE_ACCELERATION_STRUCTURE_KHR
+}
+
+/// Walk `p_next` on a `VkWriteDescriptorSet` to locate and decode
+/// `VkWriteDescriptorSetAccelerationStructureKHR` (`sType = 1000150007`, 32 B).
+priv fn rd_write_descriptor_as_pnext(
+    p_next: u64,
+    expected_count: u32,
+) -> Vec<u64> needs { port_guest_mem.GuestMemSys } fails { vulkan_types.VkError } {
+    let cur = p_next
+    let steps: u64 = 0u64
+    while cur != 0u64 {
+        if steps >= MAX_PNEXT_NODES || !guest_range_ok(cur, 16u64) {
+            fail vulkan_types.VkError.InvalidArgument
+        }
+        let stype = port_guest_mem.GuestMemSys.rd_u32(cur)
+        if stype == vulkan_types.VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET_ACCELERATION_STRUCTURE_KHR {
+            if !guest_range_ok(cur, 32u64) {
+                fail vulkan_types.VkError.InvalidArgument
+            }
+            let cnt = port_guest_mem.GuestMemSys.rd_u32(cur + 16u64)
+            let p_as = port_guest_mem.GuestMemSys.rd_u64(cur + 24u64)
+            if cnt != expected_count {
+                fail vulkan_types.VkError.InvalidArgument
+            }
+            return rd_u64_array(p_as, cnt)?
+        }
+        cur = port_guest_mem.GuestMemSys.rd_u64(cur + 8u64)
+        steps += 1u64
+    }
+    fail vulkan_types.VkError.InvalidArgument
+}
+
+/// Resolve raw guest `VkAccelerationStructureKHR` handles against `ext` into
+/// `vulkan_resources.DescriptorAccelInfo` values without naming backend types.
+priv fn resolve_as_write_infos(
+    ext: vulkan_ext.VulkanExtState,
+    handles: [u64],
+) -> Vec<vulkan_resources.DescriptorAccelInfo> fails { vulkan_types.VkError } {
+    let out: Vec<vulkan_resources.DescriptorAccelInfo> = Vec.with_capacity(handles.len())
+    for i in 0u64..handles.len() {
+        let h = handles[i]
+        if h == vulkan_types.VK_NULL_HANDLE {
+            out.push(vulkan_resources.DescriptorAccelInfo { resource_id: 0u64 })
+        } else {
+            let obj = ext.acceleration_structures.get_checked_view(h)?
+            out.push(vulkan_resources.DescriptorAccelInfo {
+                resource_id: obj.resource_id
+                mtl: obj.mtl
+            })
+        }
+    }
+    out
+}
+
+/// Populate `writes[p.write_index].acceleration_structures` for every `PendingAsWrite`.
+priv fn attach_resolved_as_writes(
+    ext: vulkan_ext.VulkanExtState,
+    mut writes: Vec<vulkan_resources.DescriptorWrite>,
+    pending: [PendingAsWrite],
+) fails { vulkan_types.VkError } {
+    for i in 0u64..pending.len() {
+        let p = pending[i]
+        let infos = resolve_as_write_infos(ext, p.handles)?
+        writes[p.write_index].acceleration_structures = move infos
+    }
+}
+
+/// Validate `as_writes` against `layout.set_layouts[set_idx]` before forwarding
+/// a push-descriptor call so invalid AS writes never mutate push-descriptor state.
+priv fn validate_push_as_writes(
+    dev: vulkan_resources.VulkanDevice,
+    layout: vulkan_types.VkPipelineLayout,
+    set_idx: u32,
+    as_writes: [vulkan_resources.DescriptorWrite],
+) fails { vulkan_types.VkError } {
+    if as_writes.is_empty() {
+        return
+    }
+    vulkan_resources.validate_descriptor_type_for(
+        dev, vulkan_types.VK_DESCRIPTOR_TYPE_ACCELERATION_STRUCTURE_KHR,
+    )?
+    let pl = dev.pipeline_layouts.get_checked_view(layout.raw)?
+    if set_idx.to_u64() >= pl.set_layouts.len() {
+        fail vulkan_types.VkError.InvalidArgument
+    }
+    let dsl = dev.set_layouts.get_checked_view(pl.set_layouts[set_idx.to_u64()].raw)?
+    for i in 0u64..as_writes.len() {
+        let w = as_writes[i]
+        let cnt = w.acceleration_structures.len()
+        if cnt > std.u32.MAX.to_u64() {
+            fail vulkan_types.VkError.InvalidArgument
+        }
+        let end = try { std.u32.checked_add(w.dst_array_element, cnt.to_u32())? } catch {
+            std.Overflow { .. } => fail vulkan_types.VkError.Overflow
+        }
+        let ok = for bi in 0u64..dsl.bindings.len() {
+            let b = dsl.bindings[bi]
+            if b.binding == w.dst_binding {
+                if !dt_is_accel(b.descriptor_type) || end > b.descriptor_count {
+                    fail vulkan_types.VkError.InvalidArgument
+                }
+                break true
+            }
+        } else {
+            false
+        }
+        if !ok {
+            fail vulkan_types.VkError.InvalidArgument
+        }
+    }
+}
+
+/// Apply push-descriptor `writes` on `backend_cb`, routing acceleration-structure
+/// writes directly onto the freshly allocated push descriptor set snapshot so they
+/// are preserved even though `vulkan_ext`'s internal clone helper only copies
+/// buffer/image/texel slices.
+priv fn apply_push_descriptor_writes(
+    mut ext: vulkan_ext.VulkanExtState,
+    mut pstate: vulkan_pipeline.VulkanPipelineState,
+    mut dev: vulkan_resources.VulkanDevice,
+    backend_cb: vulkan_types.VkCommandBuffer,
+    bind_point: u32,
+    layout: vulkan_types.VkPipelineLayout,
+    set_idx: u32,
+    move writes: Vec<vulkan_resources.DescriptorWrite>,
+) needs { vulkan_resources.GpuSys, port_guest_mem.GuestMemSys } fails { vulkan_types.VkError } {
+    let has_as = for i in 0u64..writes.len() {
+        if dt_is_accel(writes[i].descriptor_type) {
+            break true
+        }
+    } else {
+        false
+    }
+    if !has_as {
+        let res = try vulkan_ext.vk_cmd_push_descriptor_set_khr(
+            mut ext, mut pstate, mut dev, backend_cb, bind_point, layout, set_idx, writes,
+        )
+        let _ = map_ext_err(move res)?
+        return
+    }
+    let non_as: Vec<vulkan_resources.DescriptorWrite> = []
+    let as_writes: Vec<vulkan_resources.DescriptorWrite> = []
+    for elem in mut writes {
+        let w = std.mem.replace(mut elem, vulkan_resources.DescriptorWrite {})
+        if dt_is_accel(w.descriptor_type) {
+            as_writes.push(move w)
+        } else {
+            non_as.push(move w)
+        }
+    }
+    validate_push_as_writes(dev, layout, set_idx, as_writes)?
+    let res = try vulkan_ext.vk_cmd_push_descriptor_set_khr(
+        mut ext, mut pstate, mut dev, backend_cb, bind_point, layout, set_idx, non_as,
+    )
+    let _ = map_ext_err(move res)?
+    let fresh_set: vulkan_types.VkDescriptorSet = match ext.cb_states.get_view(backend_cb.raw) {
+        .Some(cbs) => match cbs.current_push_sets.lookup(vulkan_ext.PushSetSlotKey {
+            bind_point: bind_point
+            set: set_idx
+        }) {
+            .Some(s) => s
+            .None => fail vulkan_types.VkError.InvalidHandle
+        }
+        .None => fail vulkan_types.VkError.InvalidHandle
+    }
+    for elem in mut as_writes {
+        elem.dst_set = fresh_set
+    }
+    vulkan_resources.vk_update_descriptor_sets(mut dev, as_writes, [])?
+}
+
+/// Expand descriptor-update-template `entries` from unaligned guest memory `p_data`,
+/// returning both typed `DescriptorWrite`s and any pending AS handles.
+priv fn expand_template_entries_guest_with_as(
+    entries: [vulkan_types.VkDescriptorUpdateTemplateEntry],
+    dst_set: u64,
+    p_data: u64,
+) -> (Vec<vulkan_resources.DescriptorWrite>, Vec<PendingAsWrite>) needs { port_guest_mem.GuestMemSys } fails { vulkan_types.VkError } {
+    let writes = expand_template_entries_guest(entries, dst_set, p_data)?
+    let pending: Vec<PendingAsWrite> = []
+    for i in 0u64..entries.len() {
+        let e = entries[i]
+        if dt_is_accel(e.descriptor_type) {
+            let cnt = e.descriptor_count.to_u64()
+            let base = if cnt > 0u64 {
+                guest_elem_va(p_data, 1u64, e.offset)?
+            } else {
+                0u64
+            }
+            let hs: Vec<u64> = Vec.with_capacity(cnt)
+            for j in 0u64..cnt {
+                let va = guest_elem_va(base, j, e.stride)?
+                hs.push(rd_u64_checked(va)?)
+            }
+            pending.push(PendingAsWrite { write_index: i, handles: move hs })
+        }
+    }
+    (move writes, move pending)
+}
+
+/// Helper checking whether `exts` already contains an extension named `needle`.
+priv fn ext_info_vec_contains(exts: [vulkan_resources.ExtensionInfo], needle: str) -> bool {
+    for i in 0u64..exts.len() {
+        if exts[i].name == needle {
+            return true
+        }
+    }
+    false
+}
+
+// ---------------------------------------------------------------------------
+// TLAS 64-byte Vulkan -> 72-byte Metal 4 indirect instance descriptor pass
+// ---------------------------------------------------------------------------
+
+priv fn resolve_buffer_by_gpu_addr(
+    dev: vulkan_resources.VulkanDevice,
+    addr: u64,
+) -> Option<(vulkan_types.VkBuffer, u64, u64, u64)> {
+    if addr == 0u64 {
+        return .None
+    }
+    let hs = dev.buffers.handles()
+    for i in 0u64..hs.len() {
+        let bh = hs[i]
+        if dev.buffers.get_view(bh) is .Some(b) {
+            if b.mtl.is_some() && b.gpu_address != 0u64 && addr >= b.gpu_address {
+                let off = addr - b.gpu_address
+                if off <= b.size {
+                    return .Some((vulkan_types.VkBuffer { raw: bh }, b.size, off, b.size - off))
+                }
+            }
+        }
+    }
+    .None
+}
+
+priv fn ensure_tlas_conv_resources(
+    mut de: DeviceEntry,
+) -> (
+    vulkan_types.VkDescriptorSetLayout,
+    vulkan_types.VkPipelineLayout,
+    vulkan_types.VkPipeline,
+) needs { vulkan_resources.GpuSys, port_guest_mem.GuestMemSys } fails { vulkan_types.VkError } {
+    if de.tlas_conv is .Some(tc) {
+        return (tc.dsl, tc.pipe_layout, tc.pso)
+    }
+    let shader = vulkan_pipeline.vk_create_shader_module(
+        mut de.pipeline, de.dev, .Msl(TLAS_CONV_MSL),
+    )?
+    let dsl_res = try vulkan_resources.vk_create_descriptor_set_layout(mut de.dev, 0u32, [
+        vulkan_resources.LayoutBindingSpec {
+            binding: 0u32
+            descriptor_type: vulkan_types.VK_DESCRIPTOR_TYPE_STORAGE_BUFFER
+            descriptor_count: 1u32
+            stage_flags: vulkan_types.VK_SHADER_STAGE_COMPUTE_BIT
+        }
+        vulkan_resources.LayoutBindingSpec {
+            binding: 1u32
+            descriptor_type: vulkan_types.VK_DESCRIPTOR_TYPE_STORAGE_BUFFER
+            descriptor_count: 1u32
+            stage_flags: vulkan_types.VK_SHADER_STAGE_COMPUTE_BIT
+        }
+    ])
+    let dsl = match dsl_res {
+        .Ok(h) => h
+        .Err(e) => {
+            let _ = (try vulkan_pipeline.vk_destroy_shader_module(mut de.pipeline, de.dev, shader)).ok()
+            fail e
+        }
+    }
+    let pl_res = try vulkan_resources.vk_create_pipeline_layout(mut de.dev, 0u32, [dsl], [])
+    let pipe_layout = match pl_res {
+        .Ok(h) => h
+        .Err(e) => {
+            let _ = (try vulkan_resources.vk_destroy_descriptor_set_layout(mut de.dev, dsl)).ok()
+            let _ = (try vulkan_pipeline.vk_destroy_shader_module(mut de.pipeline, de.dev, shader)).ok()
+            fail e
+        }
+    }
+    let pso_res = provide { vulkan_pipeline.SpirvTranslator.Unavailable } {
+        try vulkan_pipeline.vk_create_compute_pipelines(
+            mut de.pipeline,
+            de.dev,
+            vulkan_types.VkPipelineCache { raw: 0u64 },
+            [vulkan_pipeline.ComputePipelineCreateInfo {
+                stage: vulkan_pipeline.ShaderStageCreateInfo {
+                    stage: vulkan_types.VK_SHADER_STAGE_COMPUTE_BIT
+                    module: shader
+                    entry: "vk_conv_tlas_instances"
+                }
+                layout: pipe_layout
+                local_size: [64u32, 1u32, 1u32]
+            }],
+        )
+    }
+    let pso = match pso_res {
+        .Ok(ps) if !ps.is_empty() => ps[0]
+        .Ok(_) => {
+            let _ = (try vulkan_resources.vk_destroy_pipeline_layout(mut de.dev, pipe_layout)).ok()
+            let _ = (try vulkan_resources.vk_destroy_descriptor_set_layout(mut de.dev, dsl)).ok()
+            let _ = (try vulkan_pipeline.vk_destroy_shader_module(mut de.pipeline, de.dev, shader)).ok()
+            fail vulkan_types.VkError.InvalidArgument
+        }
+        .Err(e) => {
+            let _ = (try vulkan_resources.vk_destroy_pipeline_layout(mut de.dev, pipe_layout)).ok()
+            let _ = (try vulkan_resources.vk_destroy_descriptor_set_layout(mut de.dev, dsl)).ok()
+            let _ = (try vulkan_pipeline.vk_destroy_shader_module(mut de.pipeline, de.dev, shader)).ok()
+            fail e
+        }
+    }
+    de.tlas_conv = .Some(TlasConvertResources {
+        shader: shader
+        dsl: dsl
+        pipe_layout: pipe_layout
+        pso: pso
+        pools: []
+    })
+    (dsl, pipe_layout, pso)
+}
+
+priv fn alloc_tlas_conv_set(
+    mut de: DeviceEntry,
+    dsl: vulkan_types.VkDescriptorSetLayout,
+) -> (vulkan_types.VkDescriptorPool, vulkan_types.VkDescriptorSet) needs { vulkan_resources.GpuSys, port_guest_mem.GuestMemSys } fails { vulkan_types.VkError } {
+    if de.tlas_conv is .Some(tc) {
+        for i in 0u64..tc.pools.len() {
+            let pool = tc.pools[i]
+            if (try vulkan_resources.vk_allocate_descriptor_sets(mut de.dev, pool, [dsl], [])) is .Ok(sets) {
+                if !sets.is_empty() {
+                    return (pool, sets[0])
+                }
+            }
+        }
+    }
+    let pool = vulkan_resources.vk_create_descriptor_pool(
+        mut de.dev,
+        vulkan_resources.VK_DESCRIPTOR_POOL_CREATE_FREE_DESCRIPTOR_SET_BIT,
+        TLAS_CONV_POOL_CHUNK,
+        [vulkan_resources.VkDescriptorPoolSize {
+            descriptor_type: vulkan_types.VK_DESCRIPTOR_TYPE_STORAGE_BUFFER
+            descriptor_count: TLAS_CONV_POOL_CHUNK * 2u32
+        }],
+    )?
+    let sets_res = try vulkan_resources.vk_allocate_descriptor_sets(mut de.dev, pool, [dsl], [])
+    let set = match sets_res {
+        .Ok(ss) if !ss.is_empty() => ss[0]
+        .Ok(_) => {
+            let _ = (try vulkan_resources.vk_destroy_descriptor_pool(mut de.dev, pool)).ok()
+            fail vulkan_resources.err_out_of_pool_memory()
+        }
+        .Err(e) => {
+            let _ = (try vulkan_resources.vk_destroy_descriptor_pool(mut de.dev, pool)).ok()
+            fail e
+        }
+    }
+    let cur = std.mem.replace(mut de.tlas_conv, Option.None)
+    if cur is .Some(tc) {
+        tc.pools.push(pool)
+        de.tlas_conv = .Some(move tc)
+    }
+    (pool, set)
+}
+
+priv fn release_tlas_scratch_item(
+    mut dev: vulkan_resources.VulkanDevice,
+    item: TlasScratchAlloc,
+) needs { vulkan_resources.GpuSys, port_guest_mem.GuestMemSys } {
+    if dev.descriptor_pools.contains(item.desc_pool.raw) {
+        let _ = (try vulkan_resources.vk_free_descriptor_sets(mut dev, item.desc_pool, [item.desc_set])).ok()
+    }
+    let _ = (try vulkan_resources.vk_destroy_buffer(mut dev, item.buffer)).ok()
+    let _ = (try vulkan_resources.vk_free_memory(mut dev, item.memory)).ok()
+}
+
+/// Reclaim temporary TLAS instance conversion buffers recorded onto `backend_cb_raw`.
+pub fn reclaim_tlas_scratch_for_cb(
+    mut de: DeviceEntry,
+    backend_cb_raw: u64,
+) needs { vulkan_resources.GpuSys, port_guest_mem.GuestMemSys } {
+    if de.tlas_conv_scratch.remove(backend_cb_raw) is .Some(items) {
+        for i in 0u64..items.len() {
+            release_tlas_scratch_item(mut de.dev, items[i])
+        }
+    }
+}
+
+/// Reclaim temporary TLAS instance conversion buffers for every CB in `pool_raw`.
+pub fn reclaim_tlas_scratch_for_pool(
+    mut de: DeviceEntry,
+    pool_raw: u64,
+) needs { vulkan_resources.GpuSys, port_guest_mem.GuestMemSys } {
+    let ks: Vec<u64> = []
+    let kv = de.tlas_conv_scratch.keys_view()
+    for i in 0u64..kv.len() { ks.push(kv[i]) }
+    let matching: Vec<u64> = []
+    for i in 0u64..ks.len() {
+        let k = ks[i]
+        let belongs = match de.tlas_conv_scratch.get_view(k) {
+            .Some(items) => !items.is_empty() && items[0].pool == pool_raw
+            .None => false
+        }
+        if belongs {
+            matching.push(k)
+        }
+    }
+    for i in 0u64..matching.len() {
+        reclaim_tlas_scratch_for_cb(mut de, matching[i])
+    }
+}
+
+/// Destroy all TLAS instance conversion resources owned by `de` (call while idle).
+pub fn destroy_tlas_conv_resources(
+    mut de: DeviceEntry,
+) needs { vulkan_resources.GpuSys, port_guest_mem.GuestMemSys } {
+    let ks: Vec<u64> = []
+    let kv = de.tlas_conv_scratch.keys_view()
+    for i in 0u64..kv.len() { ks.push(kv[i]) }
+    for i in 0u64..ks.len() {
+        reclaim_tlas_scratch_for_cb(mut de, ks[i])
+    }
+    if std.mem.replace(mut de.tlas_conv, Option.None) is .Some(tc) {
+        for i in 0u64..tc.pools.len() {
+            let _ = (try vulkan_resources.vk_destroy_descriptor_pool(mut de.dev, tc.pools[i])).ok()
+        }
+        let _ = (try vulkan_pipeline.vk_destroy_pipeline(mut de.pipeline, de.dev, tc.pso)).ok()
+        let _ = (try vulkan_resources.vk_destroy_pipeline_layout(mut de.dev, tc.pipe_layout)).ok()
+        let _ = (try vulkan_resources.vk_destroy_descriptor_set_layout(mut de.dev, tc.dsl)).ok()
+        let _ = (try vulkan_pipeline.vk_destroy_shader_module(mut de.pipeline, de.dev, tc.shader)).ok()
+    }
+}
+
+priv fn convert_tlas_instances_on_cb(
+    mut de: DeviceEntry,
+    pool_raw: u64,
+    backend_cb: vulkan_types.VkCommandBuffer,
+    src_addr: u64,
+    prim_count: u32,
+) -> u64 needs { vulkan_resources.GpuSys, port_guest_mem.GuestMemSys } fails { vulkan_types.VkError } {
+    if (src_addr & 3u64) != 0u64 {
+        fail vulkan_types.VkError.InvalidAlignment
+    }
+    let need_src = try { std.u64.checked_mul(prim_count.to_u64(), TLAS_VK_INSTANCE_BYTES)? } catch {
+        std.Overflow { .. } => fail vulkan_types.VkError.Overflow
+    }
+    let .Some((src_buf, src_buf_size, src_off, src_rem)) = resolve_buffer_by_gpu_addr(de.dev, src_addr) else {
+        fail vulkan_types.VkError.InvalidArgument
+    }
+    if src_rem < need_src {
+        fail vulkan_types.VkError.InvalidArgument
+    }
+    let out_payload = try { std.u64.checked_mul(prim_count.to_u64(), TLAS_MTL_INSTANCE_BYTES)? } catch {
+        std.Overflow { .. } => fail vulkan_types.VkError.Overflow
+    }
+    let total_raw = try { std.u64.checked_add(TLAS_CONV_HEADER_BYTES, out_payload)? } catch {
+        std.Overflow { .. } => fail vulkan_types.VkError.Overflow
+    }
+    let total_bytes = vulkan_resources.align_up_u64(total_raw, 256u64)?
+    let (dsl, pipe_layout, pso) = ensure_tlas_conv_resources(mut de)?
+
+    let usage = vulkan_types.VK_BUFFER_USAGE_STORAGE_BUFFER_BIT
+        | vulkan_types.VK_BUFFER_USAGE_SHADER_DEVICE_ADDRESS_BIT
+        | vulkan_ext.VK_BUFFER_USAGE_ACCELERATION_STRUCTURE_BUILD_INPUT_READ_ONLY_BIT_KHR
+    let dst_buf = vulkan_resources.vk_create_buffer(mut de.dev, vulkan_types.VkBufferCreateInfo {
+        s_type: vulkan_types.VK_STRUCTURE_TYPE_BUFFER_CREATE_INFO
+        size: total_bytes
+        usage: usage
+    })?
+    let reqs = vulkan_resources.vk_get_buffer_memory_requirements(de.dev, dst_buf)?
+    let dst_mem_res = try vulkan_resources.vk_allocate_memory(mut de.dev, vulkan_types.VkMemoryAllocateInfo {
+        s_type: vulkan_types.VK_STRUCTURE_TYPE_MEMORY_ALLOCATE_INFO
+        allocation_size: reqs.size
+        memory_type_index: 0u32
+    })
+    let dst_mem = match dst_mem_res {
+        .Ok(m) => m
+        .Err(e) => {
+            let _ = (try vulkan_resources.vk_destroy_buffer(mut de.dev, dst_buf)).ok()
+            fail e
+        }
+    }
+    if (try vulkan_resources.vk_bind_buffer_memory(mut de.dev, dst_buf, dst_mem, 0u64)) is .Err(e) {
+        let _ = (try vulkan_resources.vk_destroy_buffer(mut de.dev, dst_buf)).ok()
+        let _ = (try vulkan_resources.vk_free_memory(mut de.dev, dst_mem)).ok()
+        fail e
+    }
+    let map_res = try vulkan_resources.vk_map_memory(mut de.dev, dst_mem, 0u64, TLAS_CONV_HEADER_BYTES, 0u32)
+    let ptr = match map_res {
+        .Ok(p) => p
+        .Err(e) => {
+            let _ = (try vulkan_resources.vk_destroy_buffer(mut de.dev, dst_buf)).ok()
+            let _ = (try vulkan_resources.vk_free_memory(mut de.dev, dst_mem)).ok()
+            fail e
+        }
+    }
+    let src_off_words = src_off >> 2
+    port_guest_mem.GuestMemSys.wr_u32(ptr + 0u64, (src_off_words & 0xFFFF_FFFFu64).to_u32())
+    port_guest_mem.GuestMemSys.wr_u32(ptr + 4u64, (src_off_words >> 32).to_u32())
+    port_guest_mem.GuestMemSys.wr_u32(ptr + 8u64, prim_count)
+    port_guest_mem.GuestMemSys.wr_u32(ptr + 12u64, 0u32)
+    vulkan_resources.vk_unmap_memory(mut de.dev, dst_mem)?
+    let dst_base_va = vulkan_resources.vk_get_buffer_device_address(
+        de.dev,
+        vulkan_types.VkBufferDeviceAddressInfo {
+            s_type: STYPE_BUFFER_DEVICE_ADDRESS_INFO
+            buffer: dst_buf.raw
+        },
+    )?
+    let (desc_pool, desc_set) = match (try alloc_tlas_conv_set(mut de, dsl)) {
+        .Ok(pair) => pair
+        .Err(e) => {
+            let _ = (try vulkan_resources.vk_destroy_buffer(mut de.dev, dst_buf)).ok()
+            let _ = (try vulkan_resources.vk_free_memory(mut de.dev, dst_mem)).ok()
+            fail e
+        }
+    }
+    let alloc_rec = TlasScratchAlloc {
+        pool: pool_raw
+        buffer: dst_buf
+        memory: dst_mem
+        desc_pool: desc_pool
+        desc_set: desc_set
+    }
+    let upd_res = try vulkan_resources.vk_update_descriptor_sets(mut de.dev, [
+        vulkan_resources.DescriptorWrite {
+            dst_set: desc_set
+            dst_binding: 0u32
+            dst_array_element: 0u32
+            descriptor_type: vulkan_types.VK_DESCRIPTOR_TYPE_STORAGE_BUFFER
+            buffers: [vulkan_types.VkDescriptorBufferInfo {
+                buffer: src_buf.raw
+                offset: 0u64
+                range: src_buf_size
+            }]
+        }
+        vulkan_resources.DescriptorWrite {
+            dst_set: desc_set
+            dst_binding: 1u32
+            dst_array_element: 0u32
+            descriptor_type: vulkan_types.VK_DESCRIPTOR_TYPE_STORAGE_BUFFER
+            buffers: [vulkan_types.VkDescriptorBufferInfo {
+                buffer: dst_buf.raw
+                offset: 0u64
+                range: total_bytes
+            }]
+        }
+    ], [])
+    if upd_res is .Err(e) {
+        release_tlas_scratch_item(mut de.dev, alloc_rec)
+        fail e
+    }
+
+    // Snapshot guest compute pipeline and set 0 so the helper dispatch is transparent.
+    let (saved_has_comp, saved_pipe, saved_set0): (
+        bool,
+        Option<vulkan_types.VkPipeline>,
+        Option<(vulkan_types.VkDescriptorSet, Vec<u32>)>,
+    ) = {
+        let obj = de.pipeline.command_buffers.get_checked_view(backend_cb.raw)?
+        let sp: Option<vulkan_types.VkPipeline> = .None
+        let ss: Option<(vulkan_types.VkDescriptorSet, Vec<u32>)> = .None
+        for ci in 0u64..obj.commands.len() {
+            match obj.commands[ci] {
+                .BindPipeline { bind_point, pipeline } if bind_point == vulkan_types.VK_PIPELINE_BIND_POINT_COMPUTE => {
+                    sp = .Some(pipeline)
+                }
+                .BindDescriptorSets { bind_point, first_set, sets } if bind_point == vulkan_types.VK_PIPELINE_BIND_POINT_COMPUTE && first_set == 0u32 && !sets.is_empty() => {
+                    ss = .Some((sets[0].set, sets[0].dynamic_offsets.clone()))
+                }
+                _ => {}
+            }
+        }
+        (obj.has_comp_pipeline, sp, move ss)
+    }
+
+    let groups = ((prim_count.to_u64() + 63u64) / 64u64).to_u32()
+    let enc_res: Result<(), vulkan_types.VkError> = try {
+        vulkan_pipeline.vk_cmd_pipeline_barrier(
+            mut de.pipeline, backend_cb,
+            vulkan_pipeline.VK_PIPELINE_STAGE_ALL_COMMANDS_BIT,
+            vulkan_pipeline.VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT,
+            0u32,
+        )?
+        vulkan_pipeline.vk_cmd_bind_pipeline(
+            mut de.pipeline, backend_cb, vulkan_types.VK_PIPELINE_BIND_POINT_COMPUTE, pso,
+        )?
+        vulkan_pipeline.vk_cmd_bind_descriptor_sets(
+            mut de.pipeline, de.dev, backend_cb,
+            vulkan_types.VK_PIPELINE_BIND_POINT_COMPUTE, pipe_layout, 0u32, [desc_set], [],
+        )?
+        vulkan_pipeline.vk_cmd_dispatch(mut de.pipeline, backend_cb, groups, 1u32, 1u32)?
+        vulkan_pipeline.vk_cmd_pipeline_barrier(
+            mut de.pipeline, backend_cb,
+            vulkan_pipeline.VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT,
+            vulkan_pipeline.VK_PIPELINE_STAGE_ALL_COMMANDS_BIT,
+            0u32,
+        )?
+    }
+    if enc_res is .Err(e) {
+        release_tlas_scratch_item(mut de.dev, alloc_rec)
+        fail e
+    }
+    let _ = de.pipeline.command_buffers.with_mut(backend_cb.raw) { mut obj =>
+        match saved_pipe {
+            .Some(sp) => {
+                obj.has_comp_pipeline = true
+                obj.commands.push(.BindPipeline {
+                    bind_point: vulkan_types.VK_PIPELINE_BIND_POINT_COMPUTE
+                    pipeline: sp
+                })
+            }
+            .None => {
+                obj.has_comp_pipeline = saved_has_comp
+            }
+        }
+        if std.mem.replace(mut saved_set0, Option.None) is .Some(pair) {
+            obj.commands.push(.BindDescriptorSets {
+                bind_point: vulkan_types.VK_PIPELINE_BIND_POINT_COMPUTE
+                first_set: 0u32
+                sets: [vulkan_pipeline.BoundDescriptorSet {
+                    set: pair.0
+                    dynamic_offsets: move pair.1
+                }]
+            })
+        }
+    }
+    let bucket: Vec<TlasScratchAlloc> = de.tlas_conv_scratch.remove(backend_cb.raw) ?? []
+    bucket.push(alloc_rec)
+    de.tlas_conv_scratch.insert(backend_cb.raw, move bucket)
+    try { std.u64.checked_add(dst_base_va, TLAS_CONV_HEADER_BYTES)? } catch {
+        std.Overflow { .. } => fail vulkan_types.VkError.Overflow
+    }
+}
+
+/// Rewrite any non-empty top-level `Instances` build geometry in `infos` by
+/// scheduling the 64-byte -> 72-byte GPU conversion pass onto `backend_cb`.
+priv fn rewrite_tlas_builds_for_metal(
+    mut de: DeviceEntry,
+    pool_raw: u64,
+    backend_cb: vulkan_types.VkCommandBuffer,
+    mut infos: Vec<vulkan_ext.AccelerationStructureBuildGeometryInfo>,
+    mut ranges: Vec<Vec<vulkan_types.VkAccelerationStructureBuildRangeInfoKHR>>,
+) needs { vulkan_resources.GpuSys, port_guest_mem.GuestMemSys } fails { vulkan_types.VkError } {
+    {
+        let obj = de.pipeline.command_buffers.get_checked_view(backend_cb.raw)?
+        if obj.state != .Recording || obj.in_render_pass {
+            fail vulkan_types.VkError.InvalidArgument
+        }
+    }
+    for i in 0u64..infos.len() {
+        if infos[i].ty != vulkan_types.VK_ACCELERATION_STRUCTURE_TYPE_TOP_LEVEL_KHR {
+            continue
+        }
+        let _ = de.ext.acceleration_structures.validate(infos[i].dst_acceleration_structure.raw)?
+        if infos[i].geometries.len() != ranges[i].len() {
+            fail vulkan_types.VkError.InvalidArgument
+        }
+        for j in 0u64..infos[i].geometries.len() {
+            let prims = ranges[i][j].primitive_count
+            if prims == 0u32 {
+                continue
+            }
+            if infos[i].geometries[j].geometry is .Instances(inst) {
+                if inst.array_of_pointers {
+                    fail vulkan_resources.err_feature_not_present()
+                }
+                let src_addr = try {
+                    std.u64.checked_add(inst.data, ranges[i][j].primitive_offset.to_u64())?
+                } catch {
+                    std.Overflow { .. } => fail vulkan_types.VkError.Overflow
+                }
+                let dst_va = convert_tlas_instances_on_cb(mut de, pool_raw, backend_cb, src_addr, prims)?
+                infos[i].geometries[j].geometry = .Instances(vulkan_ext.AccelerationStructureInstances {
+                    array_of_pointers: false
+                    data: dst_va
+                })
+                ranges[i][j].primitive_offset = 0u32
+            }
+        }
+    }
+}

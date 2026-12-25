@@ -1194,6 +1194,7 @@ pub fn api_update_descriptor_sets(
     let _ = (try {
         check_guest_array(p_writes, write_count.to_u64(), 64u64)?
         let writes: Vec<vulkan_resources.DescriptorWrite> = Vec.with_capacity(write_count.to_u64())
+        let pending_as: Vec<PendingAsWrite> = []
         for i in 0u64..write_count.to_u64() {
             let va = p_writes + i * 64u64
             let pn = check_struct_header(va, 64u64, vulkan_types.VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET)?
@@ -1232,6 +1233,9 @@ pub fn api_update_descriptor_sets(
             } else if dt_is_texel(dt) {
                 let raw_t = rd_u64_array(p_tbv, d_cnt)?
                 for j in 0u64..raw_t.len() { tbvs.push(vulkan_types.VkBufferView { raw: raw_t[j] }) }
+            } else if dt_is_accel(dt) {
+                let raw_as = rd_write_descriptor_as_pnext(pn, d_cnt)?
+                pending_as.push(PendingAsWrite { write_index: i, handles: move raw_as })
             }
             writes.push(vulkan_resources.DescriptorWrite {
                 dst_set: vulkan_types.VkDescriptorSet { raw: dst_set }
@@ -1260,7 +1264,10 @@ pub fn api_update_descriptor_sets(
             })
         }
         let de = checkout_device(mut st, device)?
-        let res = try vulkan_resources.vk_update_descriptor_sets(mut de.dev, writes, copies)
+        let res: Result<(), vulkan_types.VkError> = try {
+            attach_resolved_as_writes(de.ext, mut writes, pending_as)?
+            vulkan_resources.vk_update_descriptor_sets(mut de.dev, writes, copies)?
+        }
         checkin_device(mut st, device, move de)
         res?
     }).ok()
@@ -2178,6 +2185,9 @@ pub fn api_destroy_command_pool(
     if pool == vulkan_types.VK_NULL_HANDLE { return }
     let .Ok(de) = (try checkout_device(mut st, device)) else { return }
     let res = try vulkan_ext.vk_destroy_command_pool_ext(mut de.ext, mut de.pipeline, mut de.dev, vulkan_types.VkCommandPool { raw: pool })
+    if res.is_ok() {
+        reclaim_tlas_scratch_for_pool(mut de, pool)
+    }
     checkin_device(mut st, device, move de)
     if res.is_ok() {
         let all = st.command_buffers.handles()
@@ -2202,6 +2212,9 @@ pub fn api_reset_command_pool(
     ok_or_vk_dev(try {
         let de = checkout_device(mut st, device)?
         let res = try vulkan_ext.vk_reset_command_pool_ext(mut de.ext, mut de.pipeline, mut de.dev, vulkan_types.VkCommandPool { raw: pool }, flags)
+        if res.is_ok() {
+            reclaim_tlas_scratch_for_pool(mut de, pool)
+        }
         checkin_device(mut st, device, move de)
         match res {
             .Ok(_) => vulkan_types.VK_SUCCESS
@@ -2287,6 +2300,11 @@ pub fn api_free_command_buffers(
     let res = try vulkan_ext.vk_free_command_buffers_ext(
         mut de.ext, mut de.pipeline, mut de.dev, vulkan_types.VkCommandPool { raw: pool }, backend,
     )
+    if res.is_ok() {
+        for i in 0u64..backend.len() {
+            reclaim_tlas_scratch_for_cb(mut de, backend[i].raw)
+        }
+    }
     checkin_device(mut st, device, move de)
     if res.is_ok() {
         for i in 0u64..to_remove.len() {
@@ -2310,6 +2328,9 @@ pub fn api_begin_command_buffer(
             mut de.ext, mut de.pipeline, mut de.dev, cref.backend_cb,
             vulkan_pipeline.CommandBufferBeginInfo { flags: flags },
         )
+        if res.is_ok() {
+            reclaim_tlas_scratch_for_cb(mut de, cref.backend_cb.raw)
+        }
         checkin_device(mut st, cref.device, move de)
         match res {
             .Ok(_) => vulkan_types.VK_SUCCESS
@@ -2343,6 +2364,9 @@ pub fn api_reset_command_buffer(
         let cref = st.command_buffers.get_checked_view(cb_raw)?.to_owned()
         let de = checkout_device(mut st, cref.device)?
         let res = try vulkan_ext.vk_reset_command_buffer_ext(mut de.ext, mut de.pipeline, mut de.dev, cref.backend_cb, flags)
+        if res.is_ok() {
+            reclaim_tlas_scratch_for_cb(mut de, cref.backend_cb.raw)
+        }
         checkin_device(mut st, cref.device, move de)
         match res {
             .Ok(_) => vulkan_types.VK_SUCCESS

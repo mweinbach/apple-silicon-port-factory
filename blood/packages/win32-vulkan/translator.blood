@@ -268,16 +268,26 @@ priv layer SpirvMslMappedLayer(binding_map: Vec<spirv_msl.BindingMapEntry>): vul
     }
 }
 
-/// Build `spirv_msl.BindingMapEntry` overrides from `layout` in `dev` when the
-/// layout has unambiguous per-class binding slot indices.
-pub fn build_layout_binding_map(
+/// Resolved `(set, binding)` -> Metal resource slot including acceleration-structure flag.
+@derive(Copy, Eq, Show)
+pub struct LayoutBindingSlot {
+    pub set: u32
+    pub binding: u32
+    pub msl_index: u32
+    pub is_acceleration_structure: bool = false
+}
+
+/// Build `LayoutBindingSlot` entries from `layout` in `dev` when the layout has
+/// unambiguous per-class binding slot indices. Acceleration structures occupy
+/// Metal buffer-table slots (`setResource:atBufferIndex:`).
+pub fn build_layout_binding_slots(
     dev: vulkan_resources.VulkanDevice,
     layout: vulkan_types.VkPipelineLayout,
-) -> Vec<spirv_msl.BindingMapEntry> {
+) -> Vec<LayoutBindingSlot> {
     let .Some(pl) = dev.pipeline_layouts.get_view(layout.raw) else {
         return []
     }
-    let out: Vec<spirv_msl.BindingMapEntry> = []
+    let out: Vec<LayoutBindingSlot> = []
     let base_buf: u32 = 0
     let base_tex: u32 = 0
     let base_smp: u32 = 0
@@ -289,6 +299,7 @@ pub fn build_layout_binding_map(
         for bi in 0u64..dsl.bindings.len() {
             let b = dsl.bindings[bi]
             let dt = b.descriptor_type
+            let is_as = dt == vulkan_types.VK_DESCRIPTOR_TYPE_ACCELERATION_STRUCTURE_KHR
             let is_buf = dt == vulkan_types.VK_DESCRIPTOR_TYPE_UNIFORM_BUFFER
                 || dt == vulkan_types.VK_DESCRIPTOR_TYPE_STORAGE_BUFFER
                 || dt == vulkan_types.VK_DESCRIPTOR_TYPE_UNIFORM_BUFFER_DYNAMIC
@@ -300,20 +311,21 @@ pub fn build_layout_binding_map(
                 || dt == vulkan_types.VK_DESCRIPTOR_TYPE_INPUT_ATTACHMENT
                 || dt == vulkan_types.VK_DESCRIPTOR_TYPE_UNIFORM_TEXEL_BUFFER
                 || dt == vulkan_types.VK_DESCRIPTOR_TYPE_STORAGE_TEXEL_BUFFER
-            if is_buf {
-                out.push(spirv_msl.BindingMapEntry {
+            if is_buf || is_as {
+                out.push(LayoutBindingSlot {
                     set: set_u32
                     binding: b.binding
                     msl_index: std.u32.saturating_add(base_buf, b.buffer_index_base)
+                    is_acceleration_structure: is_as
                 })
             } else if is_tex {
-                out.push(spirv_msl.BindingMapEntry {
+                out.push(LayoutBindingSlot {
                     set: set_u32
                     binding: b.binding
                     msl_index: std.u32.saturating_add(base_tex, b.texture_index_base)
                 })
             } else if is_smp {
-                out.push(spirv_msl.BindingMapEntry {
+                out.push(LayoutBindingSlot {
                     set: set_u32
                     binding: b.binding
                     msl_index: std.u32.saturating_add(base_smp, b.sampler_index_base)
@@ -322,7 +334,7 @@ pub fn build_layout_binding_map(
                 let ts = std.u32.saturating_add(base_tex, b.texture_index_base)
                 let ss = std.u32.saturating_add(base_smp, b.sampler_index_base)
                 if ts == ss {
-                    out.push(spirv_msl.BindingMapEntry {
+                    out.push(LayoutBindingSlot {
                         set: set_u32
                         binding: b.binding
                         msl_index: ts
@@ -333,6 +345,25 @@ pub fn build_layout_binding_map(
         base_buf = std.u32.saturating_add(base_buf, dsl.total_buffers)
         base_tex = std.u32.saturating_add(base_tex, dsl.total_textures)
         base_smp = std.u32.saturating_add(base_smp, dsl.total_samplers)
+    }
+    out
+}
+
+/// Build `spirv_msl.BindingMapEntry` overrides from `layout` in `dev` when the
+/// layout has unambiguous per-class binding slot indices.
+pub fn build_layout_binding_map(
+    dev: vulkan_resources.VulkanDevice,
+    layout: vulkan_types.VkPipelineLayout,
+) -> Vec<spirv_msl.BindingMapEntry> {
+    let slots = build_layout_binding_slots(dev, layout)
+    let out: Vec<spirv_msl.BindingMapEntry> = Vec.with_capacity(slots.len())
+    for i in 0u64..slots.len() {
+        let s = slots[i]
+        out.push(spirv_msl.BindingMapEntry {
+            set: s.set
+            binding: s.binding
+            msl_index: s.msl_index
+        })
     }
     out
 }

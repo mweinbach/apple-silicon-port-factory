@@ -1,0 +1,177 @@
+// SPDX-License-Identifier: Apache-2.0 OR MIT
+
+/// Unit and live Metal 4 tests for acceleration-structure descriptor storage,
+/// layout slot allocation, copy/overwrite semantics, and `MTL4ArgumentTable`
+/// binding in `vulkan_resources`.
+namespace vulkan_resources
+
+test "acceleration structure descriptor layout update copy and arg table binding" {
+    provide { port_metal4.Metal4Ffi, port_guest_mem.GuestMemSys } {
+        let inst = vk_create_instance(InstanceCreateOptions {})?
+        defer inst.destroy()
+        let pds = vk_enumerate_physical_devices(inst)
+        assert !pds.is_empty()
+        let pd = pds[0]
+        let supports_rt = vk_physical_device_supports_raytracing(inst, pd)?
+
+        let dev = vk_create_device_with_extra_extensions(
+            mut inst,
+            pd,
+            DeviceCreateOptions {
+                enabled_extensions: ["VK_KHR_acceleration_structure"]
+            },
+            ["VK_KHR_acceleration_structure"],
+        )?
+        defer dev.destroy()
+
+        let specs: Vec<LayoutBindingSpec> = [
+            LayoutBindingSpec {
+                binding: 0u32
+                descriptor_type: vulkan_types.VK_DESCRIPTOR_TYPE_UNIFORM_BUFFER
+                descriptor_count: 1u32
+                stage_flags: vulkan_types.VK_SHADER_STAGE_COMPUTE_BIT
+            }
+            LayoutBindingSpec {
+                binding: 2u32
+                descriptor_type: vulkan_types.VK_DESCRIPTOR_TYPE_ACCELERATION_STRUCTURE_KHR
+                descriptor_count: 2u32
+                stage_flags: vulkan_types.VK_SHADER_STAGE_COMPUTE_BIT
+            }
+            LayoutBindingSpec {
+                binding: 5u32
+                descriptor_type: vulkan_types.VK_DESCRIPTOR_TYPE_STORAGE_BUFFER
+                descriptor_count: 1u32
+                stage_flags: vulkan_types.VK_SHADER_STAGE_COMPUTE_BIT
+            }
+        ]
+        let (sup, _) = vk_get_descriptor_set_layout_support(dev, 0u32, specs)
+        assert sup
+        let (sup_var, max_var) = vk_get_descriptor_set_layout_support(dev, 0u32, [
+            LayoutBindingSpec {
+                binding: 0u32
+                descriptor_type: vulkan_types.VK_DESCRIPTOR_TYPE_ACCELERATION_STRUCTURE_KHR
+                descriptor_count: 4u32
+                stage_flags: vulkan_types.VK_SHADER_STAGE_COMPUTE_BIT
+                binding_flags: vulkan_types.VK_DESCRIPTOR_BINDING_VARIABLE_DESCRIPTOR_COUNT_BIT
+            }
+        ])
+        assert sup_var && max_var == MAX_ARG_TABLE_BUFFERS
+
+        let dsl = vk_create_descriptor_set_layout(mut dev, 0u32, specs)?
+        {
+            let .Some(lo) = dev.set_layouts.get_view(dsl.raw) else { assert false; return }
+            assert lo.total_buffers == 4u32
+            assert lo.bindings[0].buffer_index_base == 0u32
+            assert lo.bindings[1].buffer_index_base == 1u32
+            assert lo.bindings[2].buffer_index_base == 3u32
+        }
+
+        let pool = vk_create_descriptor_pool(
+            mut dev,
+            VK_DESCRIPTOR_POOL_CREATE_FREE_DESCRIPTOR_SET_BIT,
+            2u32,
+            [
+                VkDescriptorPoolSize { descriptor_type: vulkan_types.VK_DESCRIPTOR_TYPE_UNIFORM_BUFFER, descriptor_count: 2u32 }
+                VkDescriptorPoolSize { descriptor_type: vulkan_types.VK_DESCRIPTOR_TYPE_ACCELERATION_STRUCTURE_KHR, descriptor_count: 4u32 }
+                VkDescriptorPoolSize { descriptor_type: vulkan_types.VK_DESCRIPTOR_TYPE_STORAGE_BUFFER, descriptor_count: 2u32 }
+            ],
+        )?
+        let sets = vk_allocate_descriptor_sets(mut dev, pool, [dsl, dsl], [])?
+        let ds0 = sets[0]
+        let ds1 = sets[1]
+
+        // Write a null AS descriptor (no-op resource bind, zeroes packed slot).
+        vk_update_descriptor_sets(mut dev, [
+            DescriptorWrite {
+                dst_set: ds0
+                dst_binding: 2u32
+                dst_array_element: 1u32
+                descriptor_type: vulkan_types.VK_DESCRIPTOR_TYPE_ACCELERATION_STRUCTURE_KHR
+                acceleration_structures: [DescriptorAccelInfo { resource_id: 0u64 }]
+            }
+        ], [])?
+
+        if supports_rt {
+            let as_obj = try { port_metal4.AccelerationStructure.new(dev.mtl.dev, 4096u64, "vk-res-as-test")? } catch {
+                e => fail err_from_metal(e)
+            }
+            defer port_metal4.release(as_obj.handle())
+            let rid = as_obj.gpu_resource_id()
+            assert rid != 0u64
+
+            vk_update_descriptor_sets(mut dev, [
+                DescriptorWrite {
+                    dst_set: ds0
+                    dst_binding: 2u32
+                    dst_array_element: 0u32
+                    descriptor_type: vulkan_types.VK_DESCRIPTOR_TYPE_ACCELERATION_STRUCTURE_KHR
+                    acceleration_structures: [DescriptorAccelInfo {
+                        resource_id: rid
+                        mtl: as_obj.handle()
+                    }]
+                }
+            ], [])?
+
+            let packed: [u8; 16] = [0u8; 16]
+            vk_read_descriptor_set_buffer(dev, ds0, 16u64, mut packed)?
+            assert std.bytes.load_u64_le(packed, 0u64) == rid
+            assert std.bytes.load_u64_le(packed, 8u64) == 0u64
+
+            // Copy AS descriptor from ds0 to ds1 (retains handle, preserves rid).
+            vk_update_descriptor_sets(mut dev, [], [
+                DescriptorCopy {
+                    src_set: ds0
+                    src_binding: 2u32
+                    src_array_element: 0u32
+                    dst_set: ds1
+                    dst_binding: 2u32
+                    dst_array_element: 0u32
+                    descriptor_count: 1u32
+                }
+            ])?
+            let packed1: [u8; 16] = [0u8; 16]
+            vk_read_descriptor_set_buffer(dev, ds1, 16u64, mut packed1)?
+            assert std.bytes.load_u64_le(packed1, 0u64) == rid
+
+            // Bind ds1 into an external MTL4ArgumentTable with a non-zero base buffer slot.
+            let tbl = try {
+                port_metal4.ArgumentTable.new_v2(
+                    dev.mtl.dev,
+                    16u32,
+                    0u32,
+                    0u32,
+                    port_metal4.ArgumentTableFlags { init_bindings: true, support_attr_strides: false },
+                    "vk-res-as-tbl",
+                )?
+            } catch {
+                e => fail err_from_metal(e)
+            }
+            defer port_metal4.release(tbl.handle())
+            vk_bind_descriptor_set_to_arg_table(dev, ds1, tbl, [], 2u32, 0u32, 0u32)?
+
+            // Overwrite ds0[2][0] with null to release the retained handle cleanly.
+            vk_update_descriptor_sets(mut dev, [
+                DescriptorWrite {
+                    dst_set: ds0
+                    dst_binding: 2u32
+                    dst_array_element: 0u32
+                    descriptor_type: vulkan_types.VK_DESCRIPTOR_TYPE_ACCELERATION_STRUCTURE_KHR
+                    acceleration_structures: [DescriptorAccelInfo { resource_id: 0u64 }]
+                }
+            ], [])?
+        }
+
+        // Mismatched descriptor type fails cleanly.
+        assert (try vk_update_descriptor_sets(mut dev, [
+            DescriptorWrite {
+                dst_set: ds0
+                dst_binding: 0u32
+                dst_array_element: 0u32
+                descriptor_type: vulkan_types.VK_DESCRIPTOR_TYPE_ACCELERATION_STRUCTURE_KHR
+                acceleration_structures: [DescriptorAccelInfo { resource_id: 0u64 }]
+            }
+        ], [])).is_err()
+
+        vk_free_descriptor_sets(mut dev, pool, [ds0, ds1])?
+    }
+}

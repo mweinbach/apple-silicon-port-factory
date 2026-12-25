@@ -303,23 +303,31 @@ pub fn api_cmd_push_descriptor_set_with_template_khr(
         let cref = resolve_cb_ext(st, cb_raw)?
         let de = checkout_device(mut st, cref.device)?
         let res: Result<(), vulkan_types.VkError> = try {
-            let (entries, ttype): (Vec<vulkan_types.VkDescriptorUpdateTemplateEntry>, u32) = {
+            let (entries, ttype, bind_point): (Vec<vulkan_types.VkDescriptorUpdateTemplateEntry>, u32, u32) = {
                 let obj = de.dev.update_templates.get_checked_view(tmpl)?
                 let copied: Vec<vulkan_types.VkDescriptorUpdateTemplateEntry> = Vec.with_capacity(obj.entries.len())
                 for i in 0u64..obj.entries.len() { copied.push(obj.entries[i]) }
-                (move copied, obj.template_type)
+                (move copied, obj.template_type, obj.pipeline_bind_point)
             }
             if ttype != vulkan_resources.VK_DESCRIPTOR_UPDATE_TEMPLATE_TYPE_PUSH_DESCRIPTORS_KHR {
                 fail vulkan_types.VkError.InvalidArgument
             }
-            let writes = expand_template_entries_guest(entries, 0u64, p_data)?
-            let push_res = try vulkan_ext.vk_cmd_push_descriptor_set_with_template_khr(
-                mut de.ext, mut de.pipeline, mut de.dev, cref.backend_cb,
-                vulkan_types.VkDescriptorUpdateTemplate { raw: tmpl },
-                vulkan_types.VkPipelineLayout { raw: layout },
-                set_idx, writes,
-            )
-            let _ = map_ext_err(move push_res)?
+            let (writes, pending_as) = expand_template_entries_guest_with_as(entries, 0u64, p_data)?
+            attach_resolved_as_writes(de.ext, mut writes, pending_as)?
+            if pending_as.is_empty() {
+                let push_res = try vulkan_ext.vk_cmd_push_descriptor_set_with_template_khr(
+                    mut de.ext, mut de.pipeline, mut de.dev, cref.backend_cb,
+                    vulkan_types.VkDescriptorUpdateTemplate { raw: tmpl },
+                    vulkan_types.VkPipelineLayout { raw: layout },
+                    set_idx, writes,
+                )
+                let _ = map_ext_err(move push_res)?
+            } else {
+                apply_push_descriptor_writes(
+                    mut de.ext, mut de.pipeline, mut de.dev, cref.backend_cb,
+                    bind_point, vulkan_types.VkPipelineLayout { raw: layout }, set_idx, move writes,
+                )?
+            }
         }
         checkin_device(mut st, cref.device, move de)
         res?

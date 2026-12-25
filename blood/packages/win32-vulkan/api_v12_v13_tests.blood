@@ -51,24 +51,37 @@ test "v12 v13 proc resolution aliases gating and ray query honesty" {
         assert rc_i == vulkan_types.VK_SUCCESS
         let pd = pick_first_pd_guest(mut st, mut g, inst)
 
-        // Device extension enumeration must NOT advertise VK_KHR_ray_query.
+        // Device extension enumeration advertises VK_KHR_ray_query (specVersion 1) iff RT is supported.
         let p_cnt = bump_alloc_v12(mut g, 4u64)
         assert vk_res4(mut st, export_va(17u64), pd, 0u64, p_cnt, 0u64) == vulkan_types.VK_SUCCESS
         let ext_n = port_guest_mem.GuestMemSys.rd_u32(p_cnt).to_u64()
         let p_exts = bump_alloc_v12(mut g, ext_n * 260u64)
         assert vk_res4(mut st, export_va(17u64), pd, 0u64, p_cnt, p_exts) == vulkan_types.VK_SUCCESS
+        let has_as = false
+        let has_rq = false
+        let rq_ver = 0u32
         for i in 0u64..ext_n {
-            let nm = match (try rd_cstr_checked(p_exts + i * 260u64)) {
+            let eva = p_exts + i * 260u64
+            let nm = match (try rd_cstr_checked(eva)) {
                 .Ok(s) => s
                 .Err(_) => ""
             }
-            assert nm != "VK_KHR_ray_query"
+            if nm == "VK_KHR_acceleration_structure" { has_as = true }
+            if nm == "VK_KHR_ray_query" {
+                has_rq = true
+                rq_ver = port_guest_mem.GuestMemSys.rd_u32(eva + 256u64)
+            }
         }
+        assert has_rq == has_as
+        if has_rq { assert rq_ver == 1u32 }
 
-        // vkGetPhysicalDeviceFeatures2: privateData = TRUE, rayQuery = FALSE.
+        // vkGetPhysicalDeviceFeatures2: privateData = TRUE, rayQuery/accelerationStructure match RT support.
+        let p_as_f = bump_alloc_v12(mut g, 40u64)
+        port_guest_mem.GuestMemSys.wr_u32(p_as_f, vulkan_types.VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_ACCELERATION_STRUCTURE_FEATURES_KHR)
         let p_rq = bump_alloc_v12(mut g, 24u64)
         port_guest_mem.GuestMemSys.wr_u32(p_rq, vulkan_types.VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_RAY_QUERY_FEATURES_KHR)
-        port_guest_mem.GuestMemSys.wr_u32(p_rq + 16u64, vulkan_types.VK_TRUE)
+        port_guest_mem.GuestMemSys.wr_u64(p_rq + 8u64, p_as_f)
+        port_guest_mem.GuestMemSys.wr_u32(p_rq + 16u64, if has_rq { vulkan_types.VK_FALSE } else { vulkan_types.VK_TRUE })
         let p_pd = bump_alloc_v12(mut g, 24u64)
         port_guest_mem.GuestMemSys.wr_u32(p_pd, STYPE_PHYSICAL_DEVICE_PRIVATE_DATA_FEATURES)
         port_guest_mem.GuestMemSys.wr_u64(p_pd + 8u64, p_rq)
@@ -76,10 +89,12 @@ test "v12 v13 proc resolution aliases gating and ray query honesty" {
         port_guest_mem.GuestMemSys.wr_u32(p_f2, vulkan_types.VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_FEATURES_2)
         port_guest_mem.GuestMemSys.wr_u64(p_f2 + 8u64, p_pd)
         let _ = call4(mut st, export_va(10u64), pd, p_f2, 0u64, 0u64)
+        let expect_rt = if has_rq { vulkan_types.VK_TRUE } else { vulkan_types.VK_FALSE }
         assert port_guest_mem.GuestMemSys.rd_u32(p_pd + 16u64) == vulkan_types.VK_TRUE
-        assert port_guest_mem.GuestMemSys.rd_u32(p_rq + 16u64) == vulkan_types.VK_FALSE
+        assert port_guest_mem.GuestMemSys.rd_u32(p_rq + 16u64) == expect_rt
+        assert port_guest_mem.GuestMemSys.rd_u32(p_as_f + 16u64) == expect_rt
 
-        // vkCreateDevice rejects rayQuery = VK_TRUE with VK_ERROR_FEATURE_NOT_PRESENT.
+        // vkCreateDevice accepts rayQuery = VK_TRUE iff RT is supported.
         let p_prio = bump_alloc_v12(mut g, 4u64)
         port_guest_mem.GuestMemSys.wr_u32(p_prio, 0x3F80_0000u32)
         let p_qci = bump_alloc_v12(mut g, 40u64)
@@ -95,7 +110,15 @@ test "v12 v13 proc resolution aliases gating and ray query honesty" {
         port_guest_mem.GuestMemSys.wr_u32(p_dci + 20u64, 1u32)
         port_guest_mem.GuestMemSys.wr_u64(p_dci + 24u64, p_qci)
         let p_dev_out = bump_alloc_v12(mut g, 8u64)
-        assert vk_res4(mut st, export_va(18u64), pd, p_dci, 0u64, p_dev_out) == vulkan_types.VK_ERROR_FEATURE_NOT_PRESENT
+        let rq_rc = vk_res4(mut st, export_va(18u64), pd, p_dci, 0u64, p_dev_out)
+        if has_rq {
+            assert rq_rc == vulkan_types.VK_SUCCESS
+            let dev_rq = port_guest_mem.GuestMemSys.rd_u64(p_dev_out)
+            assert dev_rq != 0u64
+            let _ = call4(mut st, export_va(27u64), dev_rq, 0u64, 0u64, 0u64)
+        } else {
+            assert rq_rc == vulkan_types.VK_ERROR_FEATURE_NOT_PRESENT
+        }
 
         // Device without VK_KHR_push_descriptor gates push-descriptor-with-template.
         let (rc_d0, dev0) = create_device_guest(mut st, mut g, inst, pd, [])

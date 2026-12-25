@@ -1,0 +1,137 @@
+// SPDX-License-Identifier: Apache-2.0 OR MIT
+
+/// Unit tests covering `DescriptorType.AccelerationStructure` (`1000150000`),
+/// `is_acceleration_structure` propagation in `VulkanBindingPlan` (discrete and
+/// argument-buffer modes), `to_spirv_msl_binding_map`, and SPIR-V reflection of
+/// `OpTypeAccelerationStructureKHR`.
+namespace vulkan_shader_hub
+
+priv fn push_spv_word(mut out: Vec<u32>, op: u32, operands: [u32]) {
+    let wc = (operands.len() + 1u64).to_u16()
+    out.push(spirv_decode.Op.word(wc, op))
+    for i in 0u64..operands.len() {
+        out.push(operands[i])
+    }
+}
+
+priv fn build_minimal_as_reflect_spirv() -> Vec<u32> {
+    let w: Vec<u32> = [
+        spirv_decode.SPIRV_MAGIC_LE,
+        0x0001_0300u32,
+        0x0008_0001u32,
+        16u32,
+        0u32,
+    ]
+    push_spv_word(mut w, spirv_decode.Op.CAPABILITY, [spirv_decode.Capability.SHADER])
+    push_spv_word(mut w, spirv_decode.Op.CAPABILITY, [spirv_msl.SpvCap.RAY_QUERY_KHR])
+    push_spv_word(mut w, spirv_decode.Op.MEMORY_MODEL, [
+        spirv_decode.AddressingModel.LOGICAL,
+        spirv_decode.MemoryModel.GLSL450,
+    ])
+    // OpEntryPoint GLCompute %1 "main" (4 chars + NUL -> 2 words: "main", "\0")
+    push_spv_word(mut w, spirv_decode.Op.ENTRY_POINT, [
+        spirv_decode.ExecutionModel.GL_COMPUTE,
+        1u32,
+        0x6E69_616Du32,
+        0u32,
+    ])
+    push_spv_word(mut w, spirv_decode.Op.EXECUTION_MODE, [1u32, spirv_decode.ExecutionMode.LOCAL_SIZE, 1u32, 1u32, 1u32])
+    push_spv_word(mut w, spirv_decode.Op.DECORATE, [4u32, spirv_decode.Decoration.DESCRIPTOR_SET, 0u32])
+    push_spv_word(mut w, spirv_decode.Op.DECORATE, [4u32, spirv_decode.Decoration.BINDING, 3u32])
+    push_spv_word(mut w, spirv_decode.Op.DECORATE, [8u32, spirv_decode.Decoration.BLOCK])
+    push_spv_word(mut w, spirv_decode.Op.MEMBER_DECORATE, [8u32, 0u32, spirv_decode.Decoration.OFFSET, 0u32])
+    push_spv_word(mut w, spirv_decode.Op.DECORATE, [10u32, spirv_decode.Decoration.DESCRIPTOR_SET, 0u32])
+    push_spv_word(mut w, spirv_decode.Op.DECORATE, [10u32, spirv_decode.Decoration.BINDING, 7u32])
+
+    push_spv_word(mut w, spirv_decode.Op.TYPE_VOID, [2u32])
+    push_spv_word(mut w, spirv_decode.Op.TYPE_FUNCTION, [3u32, 2u32])
+    push_spv_word(mut w, spirv_msl.SpvOp.TYPE_ACCELERATION_STRUCTURE_KHR, [5u32])
+    push_spv_word(mut w, spirv_decode.Op.TYPE_POINTER, [6u32, spirv_decode.StorageClass.UNIFORM_CONSTANT, 5u32])
+    push_spv_word(mut w, spirv_decode.Op.VARIABLE, [6u32, 4u32, spirv_decode.StorageClass.UNIFORM_CONSTANT])
+    push_spv_word(mut w, spirv_decode.Op.TYPE_INT, [7u32, 32u32, 0u32])
+    push_spv_word(mut w, spirv_decode.Op.TYPE_STRUCT, [8u32, 7u32])
+    push_spv_word(mut w, spirv_decode.Op.TYPE_POINTER, [9u32, spirv_decode.StorageClass.STORAGE_BUFFER, 8u32])
+    push_spv_word(mut w, spirv_decode.Op.VARIABLE, [9u32, 10u32, spirv_decode.StorageClass.STORAGE_BUFFER])
+
+    push_spv_word(mut w, spirv_decode.Op.FUNCTION, [2u32, 1u32, 0u32, 3u32])
+    push_spv_word(mut w, spirv_decode.Op.LABEL, [11u32])
+    push_spv_word(mut w, spirv_decode.Op.LOAD, [5u32, 12u32, 4u32])
+    push_spv_word(mut w, spirv_decode.Op.RETURN, [])
+    push_spv_word(mut w, spirv_decode.Op.FUNCTION_END, [])
+    w
+}
+
+test "acceleration structure descriptor type and binding plan propagation" {
+    let raw_as = vulkan_types.VK_DESCRIPTOR_TYPE_ACCELERATION_STRUCTURE_KHR
+    assert raw_as == 1_000_150_000u32
+    let dt = DescriptorType.from_vk(raw_as)
+    assert dt == .AccelerationStructure
+    assert dt.to_vk() == raw_as
+    assert dt.is_acceleration_structure()
+    assert dt.uses_buffer()
+    assert !dt.uses_texture()
+    assert !dt.uses_sampler()
+    assert !dt.is_dynamic()
+    assert !DescriptorType.StorageBuffer.is_acceleration_structure()
+    assert DescriptorType.compatible_with_spirv(.AccelerationStructure, .AccelerationStructure)
+    assert !DescriptorType.compatible_with_spirv(.StorageBuffer, .AccelerationStructure)
+
+    // Discrete mode: AS and SSBO share buffer-slot namespace without collision.
+    let specs: Vec<DescriptorBindingSpec> = [
+        DescriptorBindingSpec.from_vk(0u32, 0u32, raw_as, 1u32, vulkan_types.VK_SHADER_STAGE_COMPUTE_BIT),
+        DescriptorBindingSpec.simple(0u32, 1u32, .StorageBuffer),
+        DescriptorBindingSpec {
+            set: 1u32
+            binding: 4u32
+            descriptor_type: .AccelerationStructure
+            explicit_buffer_slot: .Some(6u32)
+        },
+    ]
+    let plan = VulkanBindingPlan.build(specs, [], BindingPlanConfig.default())?
+    let .Some(b0) = plan.find(0u32, 0u32) else { assert false; return }
+    let .Some(b1) = plan.find(0u32, 1u32) else { assert false; return }
+    let .Some(b2) = plan.find(1u32, 4u32) else { assert false; return }
+    assert b0.descriptor_type == .AccelerationStructure
+    assert b0.is_acceleration_structure
+    assert b0.buffer_slot == .Some(0u32)
+    assert !b1.is_acceleration_structure
+    assert b1.buffer_slot == .Some(1u32)
+    assert b2.is_acceleration_structure
+    assert b2.buffer_slot == .Some(6u32)
+    assert plan.buffer_slots_used == 3u32
+
+    let bmap = plan.to_spirv_msl_binding_map()?
+    assert bmap.len() == 3u64
+    assert bmap[0].set == 0u32 && bmap[0].binding == 0u32 && bmap[0].msl_index == 0u32
+    assert bmap[1].set == 0u32 && bmap[1].binding == 1u32 && bmap[1].msl_index == 1u32
+    assert bmap[2].set == 1u32 && bmap[2].binding == 4u32 && bmap[2].msl_index == 6u32
+
+    // ArgumentBuffers mode: AS-only set propagates flag and does not force a sizes id.
+    let ab_plan = VulkanBindingPlan.build(
+        [DescriptorBindingSpec.simple(0u32, 2u32, .AccelerationStructure)],
+        [],
+        BindingPlanConfig.argument_buffers(),
+    )?
+    let .Some(ab0) = ab_plan.find(0u32, 2u32) else { assert false; return }
+    assert ab0.is_acceleration_structure
+    assert ab0.arg_buffer_index == .Some(0u32)
+    assert ab0.arg_buffer_id == .Some(0u32)
+    assert !ab_plan.set_layouts[0].reserves_sizes_id
+
+    // SPIR-V reflection recognizes OpTypeAccelerationStructureKHR.
+    let spv = build_minimal_as_reflect_spirv()
+    let ep = reflect_entry_point(spv, "main")?
+    assert ep.bindings.len() == 2u64
+    assert ep.bindings[0].binding == 3u32
+    assert ep.bindings[0].descriptor_type == .AccelerationStructure
+    assert ep.bindings[0].is_acceleration_structure
+    assert ep.bindings[0].block_size.is_none()
+    assert ep.bindings[0].used
+    assert ep.bindings[1].binding == 7u32
+    assert !ep.bindings[1].is_acceleration_structure
+
+    let rplan = VulkanBindingPlan.from_entry_point(ep, BindingPlanConfig.default())?
+    let .Some(rb0) = rplan.find(0u32, 3u32) else { assert false; return }
+    assert rb0.is_acceleration_structure
+    assert rb0.buffer_slot == .Some(0u32)
+}

@@ -278,11 +278,13 @@ pub fn api_get_physical_device_features(
 
 priv fn populate_features2_pnext(
     p_next: u64,
+    supports_rt: bool,
 ) needs { port_guest_mem.GuestMemSys } fails { vulkan_types.VkError } {
     let cur = p_next
     let steps: u64 = 0
     let t = vulkan_types.VK_TRUE
     let f = vulkan_types.VK_FALSE
+    let rt = if supports_rt { t } else { f }
     while cur != 0 {
         if steps >= MAX_PNEXT_NODES || !guest_range_ok(cur, 16u64) {
             fail vulkan_types.VkError.InvalidArgument
@@ -300,14 +302,22 @@ priv fn populate_features2_pnext(
             wr_u32_checked(cur + 16u64, t)? // bufferDeviceAddress
             wr_u32_checked(cur + 20u64, f)? // bufferDeviceAddressCaptureReplay
             wr_u32_checked(cur + 24u64, f)? // bufferDeviceAddressMultiDevice
+        } else if stype == vulkan_types.VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_RAY_QUERY_FEATURES_KHR {
+            wr_u32_checked(cur + 16u64, rt)?
+        } else if stype == vulkan_types.VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_ACCELERATION_STRUCTURE_FEATURES_KHR {
+            wr_u32_checked(cur + 16u64, rt)?
+            if guest_range_ok(cur, 36u64) {
+                wr_u32_checked(cur + 20u64, f)?
+                wr_u32_checked(cur + 24u64, f)?
+                wr_u32_checked(cur + 28u64, f)?
+                wr_u32_checked(cur + 32u64, f)?
+            }
         } else if stype == vulkan_types.VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_HOST_QUERY_RESET_FEATURES
-            || stype == vulkan_types.VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_RAY_QUERY_FEATURES_KHR
             || stype == vulkan_types.VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_SAMPLER_YCBCR_CONVERSION_FEATURES
             || stype == vulkan_types.VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_IMAGELESS_FRAMEBUFFER_FEATURES
         {
             wr_u32_checked(cur + 16u64, f)?
-        } else if stype == vulkan_types.VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_ACCELERATION_STRUCTURE_FEATURES_KHR
-            || stype == vulkan_types.VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_RAY_TRACING_PIPELINE_FEATURES_KHR
+        } else if stype == vulkan_types.VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_RAY_TRACING_PIPELINE_FEATURES_KHR
             || stype == vulkan_types.VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_MESH_SHADER_FEATURES_EXT
         {
             wr_u32_checked(cur + 16u64, f)?
@@ -329,8 +339,9 @@ pub fn api_get_physical_device_features2(
         let ie = checkout_instance(mut st, pref.instance)?
         let res: Result<(), vulkan_types.VkError> = try {
             let feats = vulkan_resources.vk_get_physical_device_features(ie.inst, pref.backend_pd)?
+            let supports_rt = vulkan_resources.vk_physical_device_supports_raytracing(ie.inst, pref.backend_pd)?
             write_physical_device_features(p_features2 + 16u64, feats)?
-            populate_features2_pnext(p_next)?
+            populate_features2_pnext(p_next, supports_rt)?
         }
         checkin_instance(mut st, pref.instance, move ie)
         res?
@@ -479,6 +490,15 @@ pub fn advertised_device_extensions(
                 spec_version: e.spec_version
             })
         }
+    }
+    if vulkan_resources.vk_physical_device_supports_raytracing(inst, pd)?
+        && device_extension_commands_all_wired(EXT_KHR_RAY_QUERY)
+        && !ext_info_vec_contains(out, EXT_KHR_RAY_QUERY)
+    {
+        out.push(vulkan_resources.ExtensionInfo {
+            name: EXT_KHR_RAY_QUERY.clone()
+            spec_version: VK_KHR_RAY_QUERY_SPEC_VERSION
+        })
     }
     out
 }
@@ -765,6 +785,7 @@ priv fn any_u32_nonzero(addr: u64, count: u64) -> bool needs { port_guest_mem.Gu
 priv fn parse_device_pnext(
     p_next: u64,
     mut opts: vulkan_resources.DeviceCreateOptions,
+    supports_rt: bool,
 ) needs { port_guest_mem.GuestMemSys } fails { vulkan_types.VkError } {
     let cur = p_next
     let steps: u64 = 0
@@ -804,9 +825,11 @@ priv fn parse_device_pnext(
             if any_u32_nonzero(cur + 16u64, 1u64)? {
                 fail vulkan_resources.err_feature_not_present()
             }
-        } else if stype == vulkan_types.VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_RAY_QUERY_FEATURES_KHR
-            || stype == vulkan_types.VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_IMAGELESS_FRAMEBUFFER_FEATURES
-        {
+        } else if stype == vulkan_types.VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_RAY_QUERY_FEATURES_KHR {
+            if rd_u32_checked(cur + 16u64)? != 0u32 && !supports_rt {
+                fail vulkan_resources.err_feature_not_present()
+            }
+        } else if stype == vulkan_types.VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_IMAGELESS_FRAMEBUFFER_FEATURES {
             if rd_u32_checked(cur + 16u64)? != 0u32 {
                 fail vulkan_resources.err_feature_not_present()
             }
@@ -889,11 +912,11 @@ pub fn api_create_device(
             enabled_extensions: exts.clone()
             enabled_features: enabled_feats
         }
-        parse_device_pnext(p_next, mut opts)?
-
         let pref = resolve_pd(st, pd_raw)?
         let ie = checkout_instance(mut st, pref.instance)?
         let dev_res: Result<vulkan_resources.VulkanDevice, vulkan_types.VkError> = try {
+            let supports_rt = vulkan_resources.vk_physical_device_supports_raytracing(ie.inst, pref.backend_pd)?
+            parse_device_pnext(p_next, mut opts, supports_rt)?
             let adv = advertised_device_extensions(ie.inst, pref.backend_pd)?
             let extra_names: Vec<str> = Vec.with_capacity(adv.len())
             for ai in 0u64..adv.len() { extra_names.push(adv[ai].name.clone()) }

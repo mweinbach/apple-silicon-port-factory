@@ -11,6 +11,7 @@ namespace vulkan_resources
 /// - Texture (sampled/storage/input/texel): `(texture_gpu_resource_id, 0)`
 /// - Sampler: `(sampler_gpu_resource_id, 0)`
 /// - Combined image sampler: `(texture_gpu_resource_id, sampler_gpu_resource_id)`
+/// - Acceleration structure: `(as_gpu_resource_id, 0)`
 /// - Unbound: `(0, 0)`
 pub const DESCRIPTOR_STRIDE_BYTES: u64 = 16
 
@@ -121,6 +122,16 @@ pub enum DescriptorKind {
     Buffer
     Image
     TexelBuffer
+    AccelerationStructure
+}
+
+/// Resolved Metal 4 acceleration-structure payload for `DescriptorWrite`.
+/// When `mtl` is non-null, `vk_update_descriptor_sets` retains it until overwritten
+/// or freed.
+@derive(Copy, Eq)
+pub struct DescriptorAccelInfo {
+    pub resource_id: u64 = 0
+    pub mtl: port_metal4.MtlHandle = port_metal4.MtlHandle.null()
 }
 
 /// Stored descriptor entry with retained Metal handles (released on overwrite/free).
@@ -135,6 +146,8 @@ pub struct DescriptorEntry {
     pub texture_rid: u64 = 0
     pub sampler_mtl: port_metal4.SamplerState = port_metal4.SamplerState.null()
     pub sampler_rid: u64 = 0
+    pub accel_mtl: port_metal4.MtlHandle = port_metal4.MtlHandle.null()
+    pub accel_rid: u64 = 0
     pub primary_word: u64 = 0
     pub secondary_word: u64 = 0
 }
@@ -148,6 +161,9 @@ priv fn release_descriptor_entry(e: DescriptorEntry) needs { port_metal4.Metal4F
     }
     if !e.sampler_mtl.is_null() {
         port_metal4.release(e.sampler_mtl.handle())
+    }
+    if !e.accel_mtl.is_null() {
+        port_metal4.release(e.accel_mtl)
     }
 }
 
@@ -172,6 +188,8 @@ priv fn retain_descriptor_entry(e: DescriptorEntry) -> DescriptorEntry needs { p
         texture_rid: e.texture_rid
         sampler_mtl: if e.sampler_mtl.is_null() { e.sampler_mtl } else { e.sampler_mtl.retain() }
         sampler_rid: e.sampler_rid
+        accel_mtl: if e.accel_mtl.is_null() { e.accel_mtl } else { port_metal4.retain(e.accel_mtl) }
+        accel_rid: e.accel_rid
         primary_word: e.primary_word
         secondary_word: e.secondary_word
     }
@@ -263,6 +281,11 @@ priv fn descriptor_type_is_texel(dt: u32) -> bool {
         || dt == vulkan_types.VK_DESCRIPTOR_TYPE_STORAGE_TEXEL_BUFFER
 }
 
+/// Return `true` iff `dt` is `VK_DESCRIPTOR_TYPE_ACCELERATION_STRUCTURE_KHR`.
+pub fn descriptor_type_is_accel(dt: u32) -> bool {
+    dt == vulkan_types.VK_DESCRIPTOR_TYPE_ACCELERATION_STRUCTURE_KHR
+}
+
 /// Validate whether `dt` is a supported descriptor type on `dev`.
 pub fn validate_descriptor_type_for(dev: VulkanDevice, dt: u32) fails { vulkan_types.VkError } {
     if dt == vulkan_types.VK_DESCRIPTOR_TYPE_ACCELERATION_STRUCTURE_KHR {
@@ -317,11 +340,15 @@ priv fn write_arg_table_entry(
     base_buf: u32,
     base_tex: u32,
     base_smp: u32,
-) needs { port_metal4.Metal4Ffi } {
+) needs { port_metal4.Metal4Ffi } fails { vulkan_types.VkError } {
     if descriptor_type_is_buffer(b.descriptor_type) && entry.kind == .Buffer {
         let idx = std.u32.saturating_add(base_buf, std.u32.saturating_add(b.buffer_index_base, elem))
         let addr = metal_core.wrapping_add_u64(entry.buffer_gpu_addr, dyn_offset)
         tbl.set_address(addr, idx)
+    }
+    if descriptor_type_is_accel(b.descriptor_type) && entry.kind == .AccelerationStructure && entry.accel_rid != 0 {
+        let idx = std.u32.saturating_add(base_buf, std.u32.saturating_add(b.buffer_index_base, elem))
+        try { tbl.set_resource(entry.accel_rid, idx)? } catch { e => fail err_from_metal(e) }
     }
     if descriptor_type_is_texture(b.descriptor_type) && entry.texture_rid != 0 {
         let idx = std.u32.saturating_add(base_tex, std.u32.saturating_add(b.texture_index_base, elem))
@@ -338,7 +365,7 @@ priv fn write_arg_table_entry(
 // ---------------------------------------------------------------------------
 
 /// Create a `VkDescriptorSetLayout`, rejecting duplicate binding numbers,
-/// deferred acceleration-structure descriptors, and misplaced variable-count bindings.
+/// unenabled extension descriptor types, and misplaced variable-count bindings.
 pub fn vk_create_descriptor_set_layout(
     mut dev: VulkanDevice,
     flags: u32,
@@ -422,7 +449,7 @@ pub fn vk_create_descriptor_set_layout(
         bindings[k].texture_index_base = next_tex
         bindings[k].sampler_index_base = next_smp
         bindings[k].arg_buffer_byte_offset = next_byte
-        if descriptor_type_is_buffer(dt) {
+        if descriptor_type_is_buffer(dt) || descriptor_type_is_accel(dt) {
             match (try checked_add_u32(next_buf, cnt)) {
                 .Ok(v) => next_buf = v
                 .Err(e) => { release_layout_bindings(move bindings); fail e }
@@ -755,7 +782,19 @@ pub fn vk_allocate_descriptor_sets(
                         fail e
                     }
                     if arg_table is .Some(tbl) {
-                        write_arg_table_entry(tbl, b, j, ent, 0, 0, 0, 0)
+                        if (try write_arg_table_entry(tbl, b, j, ent, 0, 0, 0, 0)) is .Err(e) {
+                            release_descriptor_entry(ent)
+                            let vals = entries.values_view()
+                            for vi in 0u64..vals.len() { release_descriptor_entry(vals[vi]) }
+                            port_metal4.release(tbl.handle())
+                            if arg_buffer is .Some(ab) {
+                                dev.mtl.remove_resident(ab.handle())
+                                port_metal4.release(ab.handle())
+                            }
+                            release_layout_bindings(move bindings)
+                            rollback_created_sets(mut dev, created)
+                            fail e
+                        }
                     }
                     entries.insert(descriptor_key(b.binding, j), move ent)
                 }
@@ -875,6 +914,7 @@ pub struct DescriptorWrite {
     pub buffers: Vec<vulkan_types.VkDescriptorBufferInfo> = []
     pub images: Vec<vulkan_types.VkDescriptorImageInfo> = []
     pub texel_buffer_views: Vec<vulkan_types.VkBufferView> = []
+    pub acceleration_structures: Vec<DescriptorAccelInfo> = []
 }
 
 /// Safe typed descriptor copy record passed to `vk_update_descriptor_sets`.
@@ -907,6 +947,8 @@ priv fn apply_single_entry(
     let e_trid = entry.texture_rid
     let e_smp = entry.sampler_mtl
     let e_srid = entry.sampler_rid
+    let e_accel = entry.accel_mtl
+    let e_arid = entry.accel_rid
     let e_p = entry.primary_word
     let e_s = entry.secondary_word
     let (old_opt, arg_buf, arg_tbl, b_info): (
@@ -935,6 +977,8 @@ priv fn apply_single_entry(
             texture_rid: e_trid
             sampler_mtl: e_smp
             sampler_rid: e_srid
+            accel_mtl: e_accel
+            accel_rid: e_arid
             primary_word: e_p
             secondary_word: e_s
         }
@@ -950,6 +994,11 @@ priv fn apply_single_entry(
         if arg_tbl is .Some(tbl) {
             if descriptor_type_is_buffer(dt) && e_kind == .Buffer {
                 tbl.set_address(e_baddr, std.u32.saturating_add(buf_base, elem))
+            }
+            if descriptor_type_is_accel(dt) && e_kind == .AccelerationStructure && e_arid != 0 {
+                try { tbl.set_resource(e_arid, std.u32.saturating_add(buf_base, elem))? } catch {
+                    e => fail err_from_metal(e)
+                }
             }
             if descriptor_type_is_texture(dt) && e_trid != 0 {
                 tbl.set_texture(e_trid, std.u32.saturating_add(tex_base, elem))
@@ -977,6 +1026,8 @@ pub fn vk_update_descriptor_sets(
             w.images.len()
         } else if descriptor_type_is_texel(w.descriptor_type) {
             w.texel_buffer_views.len()
+        } else if descriptor_type_is_accel(w.descriptor_type) {
+            w.acceleration_structures.len()
         } else {
             fail err_feature_not_present()
         }
@@ -1072,7 +1123,7 @@ pub fn vk_update_descriptor_sets(
                     secondary_word: secondary
                 }
                 apply_single_entry(mut dev, w.dst_set, w.dst_binding, elem, byte_off, move ent)?
-            } else {
+            } else if descriptor_type_is_texel(w.descriptor_type) {
                 let bvh = w.texel_buffer_views[j.to_u64()]
                 let (tex_mtl, tex_rid, is_storage) = {
                     let bv = dev.buffer_views.get_checked_view(bvh.raw)?
@@ -1087,6 +1138,18 @@ pub fn vk_update_descriptor_sets(
                     texture_mtl: tex_mtl.retain()
                     texture_rid: tex_rid
                     primary_word: tex_rid
+                    secondary_word: 0
+                }
+                apply_single_entry(mut dev, w.dst_set, w.dst_binding, elem, byte_off, move ent)?
+            } else {
+                let ai = w.acceleration_structures[j.to_u64()]
+                let ret_mtl = if ai.mtl.is_null() { ai.mtl } else { port_metal4.retain(ai.mtl) }
+                let ent = DescriptorEntry {
+                    kind: .AccelerationStructure
+                    descriptor_type: w.descriptor_type
+                    accel_mtl: ret_mtl
+                    accel_rid: ai.resource_id
+                    primary_word: ai.resource_id
                     secondary_word: 0
                 }
                 apply_single_entry(mut dev, w.dst_set, w.dst_binding, elem, byte_off, move ent)?
@@ -1164,6 +1227,8 @@ pub fn vk_update_descriptor_sets(
                         texture_rid: ent.texture_rid
                         sampler_mtl: new_smp
                         sampler_rid: new_rid
+                        accel_mtl: ent.accel_mtl
+                        accel_rid: ent.accel_rid
                         primary_word: new_p
                         secondary_word: new_s
                     }
@@ -1211,7 +1276,7 @@ pub fn vk_bind_descriptor_set_to_arg_table(
             }
             let key = descriptor_key(b.binding, j)
             if ds.entries.get_view(key) is .Some(ent) {
-                if descriptor_type_is_buffer(b.descriptor_type) {
+                if descriptor_type_is_buffer(b.descriptor_type) || descriptor_type_is_accel(b.descriptor_type) {
                     let _ = checked_add_u32(base_buf, checked_add_u32(b.buffer_index_base, j)?)?
                 }
                 if descriptor_type_is_texture(b.descriptor_type) {
@@ -1220,7 +1285,7 @@ pub fn vk_bind_descriptor_set_to_arg_table(
                 if descriptor_type_is_sampler(b.descriptor_type) {
                     let _ = checked_add_u32(base_smp, checked_add_u32(b.sampler_index_base, j)?)?
                 }
-                write_arg_table_entry(tbl, b, j, ent, dyn_off, base_buf, base_tex, base_smp)
+                write_arg_table_entry(tbl, b, j, ent, dyn_off, base_buf, base_tex, base_smp)?
             }
         }
     }

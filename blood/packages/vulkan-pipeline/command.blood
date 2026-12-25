@@ -2751,6 +2751,7 @@ priv struct LowerCtx {
     cb: port_metal4.CommandBuffer
     allocator: port_metal4.CommandAllocator
     keep_alive: Vec<port_metal4.MtlHandle>
+    as_residency_handles: Vec<port_metal4.MtlHandle>
     staging_buffers: Vec<port_metal4.Buffer>
     stage_cur_buf: Option<port_metal4.Buffer>
     stage_cur_pos: u64
@@ -2835,6 +2836,7 @@ priv fn LowerCtx.acquire(
         cb: cb
         allocator: alloc
         keep_alive: []
+        as_residency_handles: []
         staging_buffers: []
         stage_cur_buf: .None
         stage_cur_pos: 0
@@ -3054,10 +3056,21 @@ priv fn LowerCtx.flush_push_constants(
     ctx.push_const_gpu_addr
 }
 
+priv fn push_unique_mtl_handle(mut list: Vec<port_metal4.MtlHandle>, h: port_metal4.MtlHandle) {
+    let bits = h.bits()
+    for i in 0u64..list.len() {
+        if list[i].bits() == bits {
+            return
+        }
+    }
+    list.push(h)
+}
+
 priv fn retain_descriptor_set_resources(
     dev: vulkan_resources.VulkanDevice,
     set: vulkan_types.VkDescriptorSet,
     mut keep_alive: Vec<port_metal4.MtlHandle>,
+    mut as_handles: Vec<port_metal4.MtlHandle>,
 ) needs { port_metal4.Metal4Ffi } {
     let .Some(ds) = dev.descriptor_sets.get_view(set.raw) else {
         return
@@ -3068,7 +3081,27 @@ priv fn retain_descriptor_set_resources(
         if !e.buffer_mtl.is_null() { keep_alive.push(port_metal4.retain(e.buffer_mtl.handle())) }
         if !e.texture_mtl.is_null() { keep_alive.push(port_metal4.retain(e.texture_mtl.handle())) }
         if !e.sampler_mtl.is_null() { keep_alive.push(port_metal4.retain(e.sampler_mtl.handle())) }
+        if !e.accel_mtl.is_null() {
+            keep_alive.push(port_metal4.retain(e.accel_mtl))
+            push_unique_mtl_handle(mut as_handles, e.accel_mtl)
+        }
     }
+}
+
+priv fn attach_as_residency_set(
+    mtl_dev: port_metal4.Device,
+    cb: port_metal4.CommandBuffer,
+    handles: [port_metal4.MtlHandle],
+    mut keep_alive: Vec<port_metal4.MtlHandle>,
+) needs { port_metal4.Metal4Ffi } fails { vulkan_types.VkError } {
+    let cap = std.num.max(handles.len().to_u32(), 1u32)
+    let rs = try { port_metal4.ResidencySet.new(mtl_dev, cap, "vk-cb-as-residency")? } catch {
+        e => fail vulkan_resources.err_from_metal(e)
+    }
+    rs.add_batch(handles)
+    rs.commit()
+    cb.use_residency(rs)
+    keep_alive.push(rs.handle())
 }
 
 priv fn open_render_pass_subpass(
@@ -3487,13 +3520,14 @@ priv fn bind_set_ref_to_arg_table(
     tbl: port_metal4.ArgumentTable,
     base: SetSlotBase,
     mut keep_alive: Vec<port_metal4.MtlHandle>,
+    mut as_handles: Vec<port_metal4.MtlHandle>,
 ) needs { port_metal4.Metal4Ffi } fails { vulkan_types.VkError } {
     if all_cmds[sref.cmd_idx] is .BindDescriptorSets { sets, .. } {
         let bds = sets[sref.set_idx]
         vulkan_resources.vk_bind_descriptor_set_to_arg_table(
             dev, bds.set, tbl, bds.dynamic_offsets, base.buf, base.tex, base.smp,
         )?
-        retain_descriptor_set_resources(dev, bds.set, mut keep_alive)
+        retain_descriptor_set_resources(dev, bds.set, mut keep_alive, mut as_handles)
     }
 }
 
@@ -3735,7 +3769,7 @@ priv fn prepare_graphics_draw(
         for si in 0u64..g.layout.set_bases.len() {
             let base = g.layout.set_bases[si]
             if ctx.gfx_sets.lookup(si.to_u32()) is .Some(sref) {
-                bind_set_ref_to_arg_table(dev, all_cmds, sref, tbl, base, mut ctx.keep_alive)?
+                bind_set_ref_to_arg_table(dev, all_cmds, sref, tbl, base, mut ctx.keep_alive, mut ctx.as_residency_handles)?
             }
         }
         // Bind push constants at slot 30 if the layout or command buffer supplied any.
@@ -4083,7 +4117,7 @@ priv fn encode_command(
                 for si in 0u64..set_bases.len() {
                     let base = set_bases[si]
                     if ctx.comp_sets.lookup(si.to_u32()) is .Some(sref) {
-                        bind_set_ref_to_arg_table(dev, all_cmds, sref, tbl, base, mut ctx.keep_alive)?
+                        bind_set_ref_to_arg_table(dev, all_cmds, sref, tbl, base, mut ctx.keep_alive, mut ctx.as_residency_handles)?
                     }
                 }
                 let pc_va = ctx.flush_push_constants(dev, max_pc_end)?
@@ -4155,7 +4189,7 @@ priv fn encode_command(
                 for si in 0u64..set_bases.len() {
                     let base = set_bases[si]
                     if ctx.comp_sets.lookup(si.to_u32()) is .Some(sref) {
-                        bind_set_ref_to_arg_table(dev, all_cmds, sref, tbl, base, mut ctx.keep_alive)?
+                        bind_set_ref_to_arg_table(dev, all_cmds, sref, tbl, base, mut ctx.keep_alive, mut ctx.as_residency_handles)?
                     }
                 }
                 let pc_va = ctx.flush_push_constants(dev, max_pc_end)?
@@ -4684,6 +4718,16 @@ pub fn vk_end_command_buffer(
         }
     }
     ctx.close_active_encoders()
+    if !ctx.as_residency_handles.is_empty() {
+        if (try attach_as_residency_set(dev.mtl.dev, ctx.cb, ctx.as_residency_handles, mut ctx.keep_alive)) is .Err(e) {
+            release_lower_ctx_on_error(mut state, dev, move ctx)
+            let _ = state.command_buffers.with_mut(cb.raw) { mut obj =>
+                clear_cb_recording_fields(mut obj)
+                obj.state = .Invalid
+            }
+            fail e
+        }
+    }
     ctx.cb.end()
     return_lower_push_scratch(mut state, move ctx.push_constants, ctx.push_const_high_water)
     let encoded = EncodedCommandBuffer {

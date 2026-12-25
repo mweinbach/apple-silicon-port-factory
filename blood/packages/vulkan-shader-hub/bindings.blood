@@ -56,9 +56,9 @@ pub enum DescriptorType {
     UniformBufferDynamic
     StorageBufferDynamic
     InputAttachment
+    AccelerationStructure
     /// Valid or unknown Vulkan `VkDescriptorType` not supported by Metal 4 slot planning
-    /// (for example `VK_DESCRIPTOR_TYPE_ACCELERATION_STRUCTURE_KHR`, inline uniform blocks,
-    /// or mutable descriptors).
+    /// (for example inline uniform blocks or mutable descriptors).
     Unsupported { raw: u32 }
 }
 
@@ -86,6 +86,8 @@ pub fn DescriptorType.from_vk(raw: u32) -> DescriptorType {
         .StorageBufferDynamic
     } else if raw == vulkan_types.VK_DESCRIPTOR_TYPE_INPUT_ATTACHMENT {
         .InputAttachment
+    } else if raw == vulkan_types.VK_DESCRIPTOR_TYPE_ACCELERATION_STRUCTURE_KHR {
+        .AccelerationStructure
     } else {
         .Unsupported { raw }
     }
@@ -105,13 +107,24 @@ pub fn DescriptorType.to_vk(dt: DescriptorType) -> u32 {
         .UniformBufferDynamic => vulkan_types.VK_DESCRIPTOR_TYPE_UNIFORM_BUFFER_DYNAMIC
         .StorageBufferDynamic => vulkan_types.VK_DESCRIPTOR_TYPE_STORAGE_BUFFER_DYNAMIC
         .InputAttachment => vulkan_types.VK_DESCRIPTOR_TYPE_INPUT_ATTACHMENT
+        .AccelerationStructure => vulkan_types.VK_DESCRIPTOR_TYPE_ACCELERATION_STRUCTURE_KHR
         .Unsupported { raw } => raw
     }
 }
 
-/// True when `dt` occupies a Metal buffer slot in discrete mode.
+/// True when `dt` occupies a Metal buffer slot in discrete mode (including
+/// acceleration structures bound via `MTL4ArgumentTable.setResource:atBufferIndex:`).
 pub fn DescriptorType.uses_buffer(dt: DescriptorType) -> bool {
-    dt is .UniformBuffer | .StorageBuffer | .UniformBufferDynamic | .StorageBufferDynamic
+    dt is .UniformBuffer
+        | .StorageBuffer
+        | .UniformBufferDynamic
+        | .StorageBufferDynamic
+        | .AccelerationStructure
+}
+
+/// True when `dt` is `VK_DESCRIPTOR_TYPE_ACCELERATION_STRUCTURE_KHR`.
+pub fn DescriptorType.is_acceleration_structure(dt: DescriptorType) -> bool {
+    dt == .AccelerationStructure
 }
 
 /// True when `dt` carries a dynamic byte offset on `vkCmdBindDescriptorSets`.
@@ -267,6 +280,8 @@ pub struct PlannedBinding {
     pub arg_buffer_byte_offset: u64
     /// Index into the auxiliary dynamic-offset array (`UniformBufferDynamic` / `StorageBufferDynamic`).
     pub dynamic_offset_index: Option<u32>
+    /// True when this binding is an acceleration structure (`setResource:atBufferIndex:`).
+    pub is_acceleration_structure: bool = false
 }
 
 /// Per-set argument-buffer summary in `ArgumentBuffers` mode.
@@ -771,6 +786,7 @@ pub fn VulkanBindingPlan.build(
                 arg_buffer_sampler_id: .None
                 arg_buffer_byte_offset: entry_off
                 dynamic_offset_index: d_idx
+                is_acceleration_structure: dt.is_acceleration_structure()
             })
         }
 
@@ -808,7 +824,7 @@ pub fn VulkanBindingPlan.build(
         if present_sets.is_empty() || present_sets[present_sets.len() - 1u64] != s.set {
             present_sets.push(s.set)
         }
-        if s.count > 0u32 && s.descriptor_type.uses_buffer() {
+        if s.count > 0u32 && s.descriptor_type.uses_buffer() && !s.descriptor_type.is_acceleration_structure() {
             let _ = set_has_buffer.insert(s.set)
         }
     }
@@ -881,6 +897,7 @@ pub fn VulkanBindingPlan.build(
                     arg_buffer_sampler_id: sampler_id
                     arg_buffer_byte_offset: byte_off
                     dynamic_offset_index: d_idx
+                    is_acceleration_structure: dt.is_acceleration_structure()
                 })
             }
         }
@@ -1266,6 +1283,7 @@ pub struct DescriptorBinding {
     pub descriptor_type: DescriptorType
     pub count: u32
     pub is_runtime_array: bool
+    pub is_acceleration_structure: bool = false
     pub non_writable: bool
     pub non_readable: bool
     pub block_size: Option<u32>
@@ -1397,6 +1415,7 @@ priv enum ReflType {
     Image { dim: u32, sampled: u32 }
     Sampler
     SampledImage
+    AccelerationStructure
     Array { elem: u32, len_id: u32 }
     RuntimeArray { elem: u32 }
     Struct { members: Vec<u32> }
@@ -1667,6 +1686,7 @@ priv fn classify_descriptor_var(
         match types.get_view(inner_ty) {
             .Some(.Sampler) => return .Some((.Sampler, count, is_rta, inner_ty))
             .Some(.SampledImage) => return .Some((.CombinedImageSampler, count, is_rta, inner_ty))
+            .Some(.AccelerationStructure) => return .Some((.AccelerationStructure, count, is_rta, inner_ty))
             .Some(.Image { dim, sampled }) => {
                 if dim == spirv_decode.Dim.SUBPASS_DATA {
                     return .Some((.InputAttachment, count, is_rta, inner_ty))
@@ -1838,6 +1858,8 @@ pub fn reflect_module(words: [u32]) -> ModuleReflection fails { VulkanShaderHubE
             types.insert(w[1], .Sampler)
         } else if op == spirv_decode.Op.TYPE_SAMPLED_IMAGE && w.len() == 3u64 {
             types.insert(w[1], .SampledImage)
+        } else if op == spirv_msl.SpvOp.TYPE_ACCELERATION_STRUCTURE_KHR && w.len() == 2u64 {
+            types.insert(w[1], .AccelerationStructure)
         } else if op == spirv_decode.Op.TYPE_ARRAY && w.len() == 4u64 {
             types.insert(w[1], .Array { elem: w[2], len_id: w[3] })
         } else if op == spirv_decode.Op.TYPE_RUNTIME_ARRAY && w.len() == 3u64 {
@@ -2036,7 +2058,7 @@ pub fn reflect_module(words: [u32]) -> ModuleReflection fails { VulkanShaderHubE
                 scalar_u32,
                 buffer_blocks,
             ) is .Some((dt, count, is_rta, inner_ty)) {
-                let bsz: Option<u32> = if dt.uses_buffer() {
+                let bsz: Option<u32> = if dt.uses_buffer() && !dt.is_acceleration_structure() {
                     refl_type_size(
                         inner_ty,
                         types,
@@ -2058,6 +2080,7 @@ pub fn reflect_module(words: [u32]) -> ModuleReflection fails { VulkanShaderHubE
                     descriptor_type: dt
                     count
                     is_runtime_array: is_rta
+                    is_acceleration_structure: dt.is_acceleration_structure()
                     non_writable: non_writable.contains(g.id)
                     non_readable: non_readable.contains(g.id)
                     block_size: bsz

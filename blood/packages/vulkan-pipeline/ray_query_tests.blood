@@ -1,0 +1,212 @@
+// SPDX-License-Identifier: Apache-2.0 OR MIT
+
+/// Live Metal 4 GPU test verifying `vulkan_pipeline` acceleration-structure
+/// descriptor slot forwarding, per-command-buffer `MTLResidencySet` attachment,
+/// and inline ray-query hit/miss readback.
+namespace vulkan_pipeline
+
+priv const PIPELINE_RQ_MSL: str = """
+#include <metal_stdlib>
+#include <metal_raytracing>
+using namespace metal;
+using namespace metal::raytracing;
+
+kernel void rq_probe(
+    instance_acceleration_structure tlas [[buffer(0)]],
+    device uint* out [[buffer(1)]],
+    uint gid [[thread_position_in_grid]]
+) {
+    float3 origin = (gid == 0u) ? float3(0.0f, 0.0f, 0.0f) : float3(5.0f, 0.0f, 0.0f);
+    ray r(origin, float3(0.0f, 0.0f, 1.0f), 0.001f, 100.0f);
+    intersection_query<triangle_data, instancing> q;
+    q.reset(r, tlas, 0xFFu);
+    while (q.next()) {}
+    bool hit = q.get_committed_intersection_type() == intersection_type::triangle;
+    out[gid * 2u] = hit ? 1u : 0u;
+    out[gid * 2u + 1u] = hit ? q.get_committed_user_instance_id() : 0xFFFFu;
+}
+"""
+
+priv fn rq_write_f32(buf: port_metal4.Buffer, off: u64, v: f32) needs { port_metal4.Metal4Ffi } fails { vulkan_types.VkError } {
+    let bytes: [u8; 4] = [0u8; 4]
+    std.bytes.store_u32_le_slice(mut bytes, 0u64, std.f32.to_bits(v))
+    try { buf.write(off, bytes)? } catch { e => fail vulkan_resources.err_from_metal(e) }
+}
+
+priv fn rq_write_u32(buf: port_metal4.Buffer, off: u64, v: u32) needs { port_metal4.Metal4Ffi } fails { vulkan_types.VkError } {
+    let bytes: [u8; 4] = [0u8; 4]
+    std.bytes.store_u32_le_slice(mut bytes, 0u64, v)
+    try { buf.write(off, bytes)? } catch { e => fail vulkan_resources.err_from_metal(e) }
+}
+
+priv fn rq_write_u64(buf: port_metal4.Buffer, off: u64, v: u64) needs { port_metal4.Metal4Ffi } fails { vulkan_types.VkError } {
+    let bytes: [u8; 8] = [0u8; 8]
+    std.bytes.store_u64_le_slice(mut bytes, 0u64, v)
+    try { buf.write(off, bytes)? } catch { e => fail vulkan_resources.err_from_metal(e) }
+}
+
+test "pipeline acceleration structure descriptor binding residency and ray query readback" {
+    provide { port_metal4.Metal4Ffi, port_guest_mem.GuestMemSys, SpirvTranslator.Unavailable } {
+        let inst = vulkan_resources.vk_create_instance(vulkan_resources.InstanceCreateOptions {})?
+        defer inst.destroy()
+        let pd = vulkan_resources.vk_enumerate_physical_devices(inst)[0]
+        if !vulkan_resources.vk_physical_device_supports_raytracing(inst, pd)? {
+            return
+        }
+        let dev = vulkan_resources.vk_create_device_with_extra_extensions(
+            mut inst,
+            pd,
+            vulkan_resources.DeviceCreateOptions {
+                enabled_extensions: ["VK_KHR_acceleration_structure"]
+            },
+            ["VK_KHR_acceleration_structure"],
+        )?
+        let pstate = VulkanPipelineState.new(dev)?
+        defer {
+            pstate.destroy()
+            dev.destroy()
+        }
+        let queue = dev.get_queue(0u32, 0u32)?
+        let mdev = dev.mtl.dev
+        let opts = port_metal4.RESOURCE_STORAGE_SHARED | port_metal4.RESOURCE_HAZARD_UNTRACKED
+
+        // Vertex buffer for one triangle at z = 1.
+        let vb = try { port_metal4.Buffer.new(mdev, 256u64, opts, "vp-rq-vb")? } catch { e => fail vulkan_resources.err_from_metal(e) }
+        defer { dev.remove_resident(vb.handle()); port_metal4.release(vb.handle()) }
+        dev.add_resident(vb.handle())
+        rq_write_f32(vb, 0u64, -1.0f32)?; rq_write_f32(vb, 4u64, -1.0f32)?; rq_write_f32(vb, 8u64, 1.0f32)?
+        rq_write_f32(vb, 12u64, 1.0f32)?; rq_write_f32(vb, 16u64, -1.0f32)?; rq_write_f32(vb, 20u64, 1.0f32)?
+        rq_write_f32(vb, 24u64, 0.0f32)?; rq_write_f32(vb, 28u64, 1.0f32)?; rq_write_f32(vb, 32u64, 1.0f32)?
+
+        let tri = port_metal4.AccelGeometryDesc.triangles(vb.gpu_address(), 256u64, 12u64, 1u32)
+        tri.flags = port_metal4.AS_GEOM_FLAG_OPAQUE
+        let geoms: Vec<port_metal4.AccelGeometryDesc> = [move tri]
+        let blas_sz = try { mdev.acceleration_structure_sizes(port_metal4.AS_USAGE_NONE, geoms.view_of(), .None)? } catch { e => fail vulkan_resources.err_from_metal(e) }
+        let blas = try { port_metal4.AccelerationStructure.new(mdev, std.num.max(blas_sz.acceleration_structure_size, 256u64), "vp-rq-blas")? } catch { e => fail vulkan_resources.err_from_metal(e) }
+        defer { dev.remove_resident(blas.handle()); port_metal4.release(blas.handle()) }
+        dev.add_resident(blas.handle())
+
+        // 72-byte MTLIndirectAccelerationStructureInstanceDescriptor (row-major identity, userID = 19).
+        let ib = try { port_metal4.Buffer.new(mdev, 256u64, opts, "vp-rq-ib")? } catch { e => fail vulkan_resources.err_from_metal(e) }
+        defer { dev.remove_resident(ib.handle()); port_metal4.release(ib.handle()) }
+        dev.add_resident(ib.handle())
+        rq_write_f32(ib, 0u64, 1.0f32)?; rq_write_f32(ib, 20u64, 1.0f32)?; rq_write_f32(ib, 40u64, 1.0f32)?
+        rq_write_u32(ib, 48u64, 0u32)?
+        rq_write_u32(ib, 52u64, 0xFFu32)?
+        rq_write_u32(ib, 56u64, 0u32)?
+        rq_write_u32(ib, 60u64, 19u32)?
+        rq_write_u64(ib, 64u64, blas.gpu_resource_id())?
+
+        let idesc = port_metal4.AccelInstanceDesc.indirect(ib.gpu_address(), 256u64, 1u32)
+        idesc.matrix_layout = port_metal4.MATRIX_LAYOUT_ROW_MAJOR
+        let tlas_sz = try { mdev.acceleration_structure_sizes(port_metal4.AS_USAGE_NONE, [], .Some(idesc))? } catch { e => fail vulkan_resources.err_from_metal(e) }
+        // Intentionally omit `dev.add_resident(tlas)` during compute dispatch to exercise per-CB residency.
+        let tlas = try { port_metal4.AccelerationStructure.new(mdev, std.num.max(tlas_sz.acceleration_structure_size, 256u64), "vp-rq-tlas")? } catch { e => fail vulkan_resources.err_from_metal(e) }
+        defer port_metal4.release(tlas.handle())
+
+        let sc_len = std.num.max(std.num.max(blas_sz.build_scratch_size, tlas_sz.build_scratch_size), 512u64) + 256u64
+        let scratch = try { port_metal4.Buffer.new(mdev, sc_len, opts, "vp-rq-scratch")? } catch { e => fail vulkan_resources.err_from_metal(e) }
+        defer { dev.remove_resident(scratch.handle()); port_metal4.release(scratch.handle()) }
+        dev.add_resident(scratch.handle())
+
+        // Build BLAS -> TLAS using a temporary CB residency set containing TLAS.
+        let b_alloc = try { port_metal4.CommandAllocator.new(mdev)? } catch { e => fail vulkan_resources.err_from_metal(e) }
+        defer port_metal4.release(b_alloc.handle())
+        let b_cb = try { port_metal4.CommandBuffer.new(mdev)? } catch { e => fail vulkan_resources.err_from_metal(e) }
+        defer port_metal4.release(b_cb.handle())
+        let b_rs = try { port_metal4.ResidencySet.new(mdev, 2u32, "vp-rq-build-rs")? } catch { e => fail vulkan_resources.err_from_metal(e) }
+        defer port_metal4.release(b_rs.handle())
+        b_rs.add(tlas.handle())
+        b_rs.commit()
+        b_cb.begin(b_alloc)
+        b_cb.use_residency(b_rs)
+        let ce = try { b_cb.compute_encoder()? } catch { e => fail vulkan_resources.err_from_metal(e) }
+        try { ce.build_acceleration_structure(blas, port_metal4.AS_USAGE_NONE, geoms.view_of(), .None, scratch.gpu_address(), sc_len)? } catch { e => fail vulkan_resources.err_from_metal(e) }
+        port_metal4.encoder_barrier_after_encoder_stages(ce.handle(), port_metal4.STAGE_ACCELERATION_STRUCTURE, port_metal4.STAGE_ACCELERATION_STRUCTURE, port_metal4.VISIBILITY_DEVICE)
+        try { ce.build_acceleration_structure(tlas, port_metal4.AS_USAGE_NONE, [], .Some(idesc), scratch.gpu_address(), sc_len)? } catch { e => fail vulkan_resources.err_from_metal(e) }
+        ce.end()
+        port_metal4.release(ce.handle())
+        b_cb.end()
+        vulkan_resources.vk_queue_submit(mut dev, queue, [vulkan_resources.SubmitBatch {
+            command_buffers: [vulkan_resources.SubmitCommandBuffer { cb: b_cb, allocator: .Some(b_alloc) }]
+        }], vulkan_types.VkFence { raw: 0u64 })?
+        dev.wait_idle()?
+
+        // Output SSBO.
+        let out_buf = vulkan_resources.vk_create_buffer(mut dev, vulkan_types.VkBufferCreateInfo {
+            size: 256u64
+            usage: vulkan_types.VK_BUFFER_USAGE_STORAGE_BUFFER_BIT
+        })?
+        let out_req = vulkan_resources.vk_get_buffer_memory_requirements(dev, out_buf)?
+        let out_mem = vulkan_resources.vk_allocate_memory(mut dev, vulkan_types.VkMemoryAllocateInfo {
+            allocation_size: out_req.size
+            memory_type_index: 0u32
+        })?
+        vulkan_resources.vk_bind_buffer_memory(mut dev, out_buf, out_mem, 0u64)?
+
+        let dsl = vulkan_resources.vk_create_descriptor_set_layout(mut dev, 0u32, [
+            vulkan_resources.LayoutBindingSpec {
+                binding: 0u32
+                descriptor_type: vulkan_types.VK_DESCRIPTOR_TYPE_ACCELERATION_STRUCTURE_KHR
+                descriptor_count: 1u32
+                stage_flags: vulkan_types.VK_SHADER_STAGE_COMPUTE_BIT
+            }
+            vulkan_resources.LayoutBindingSpec {
+                binding: 1u32
+                descriptor_type: vulkan_types.VK_DESCRIPTOR_TYPE_STORAGE_BUFFER
+                descriptor_count: 1u32
+                stage_flags: vulkan_types.VK_SHADER_STAGE_COMPUTE_BIT
+            }
+        ])?
+        let pl = vulkan_resources.vk_create_pipeline_layout(mut dev, 0u32, [dsl], [])?
+        let dpool = vulkan_resources.vk_create_descriptor_pool(mut dev, 0u32, 1u32, [
+            vulkan_resources.VkDescriptorPoolSize { descriptor_type: vulkan_types.VK_DESCRIPTOR_TYPE_ACCELERATION_STRUCTURE_KHR, descriptor_count: 1u32 }
+            vulkan_resources.VkDescriptorPoolSize { descriptor_type: vulkan_types.VK_DESCRIPTOR_TYPE_STORAGE_BUFFER, descriptor_count: 1u32 }
+        ])?
+        let ds = vulkan_resources.vk_allocate_descriptor_sets(mut dev, dpool, [dsl], [])?[0]
+        vulkan_resources.vk_update_descriptor_sets(mut dev, [
+            vulkan_resources.DescriptorWrite {
+                dst_set: ds
+                dst_binding: 0u32
+                descriptor_type: vulkan_types.VK_DESCRIPTOR_TYPE_ACCELERATION_STRUCTURE_KHR
+                acceleration_structures: [vulkan_resources.DescriptorAccelInfo {
+                    resource_id: tlas.gpu_resource_id()
+                    mtl: tlas.handle()
+                }]
+            }
+            vulkan_resources.DescriptorWrite {
+                dst_set: ds
+                dst_binding: 1u32
+                descriptor_type: vulkan_types.VK_DESCRIPTOR_TYPE_STORAGE_BUFFER
+                buffers: [vulkan_types.VkDescriptorBufferInfo { buffer: out_buf.raw, offset: 0u64, range: 256u64 }]
+            }
+        ], [])?
+
+        let sm = vk_create_shader_module(mut pstate, dev, .Msl(PIPELINE_RQ_MSL))?
+        let pso = vk_create_compute_pipelines(mut pstate, dev, vulkan_types.VkPipelineCache { raw: 0u64 }, [
+            ComputePipelineCreateInfo {
+                stage: ShaderStageCreateInfo { stage: vulkan_types.VK_SHADER_STAGE_COMPUTE_BIT, module: sm, entry: "rq_probe" }
+                layout: pl
+                local_size: [1u32, 1u32, 1u32]
+            }
+        ])?[0]
+
+        let cp = vk_create_command_pool(mut pstate, dev, CommandPoolCreateInfo {})?
+        let cb = vk_allocate_command_buffers(mut pstate, dev, CommandBufferAllocateInfo { command_pool: cp, command_buffer_count: 1u32 })?[0]
+        vk_begin_command_buffer(mut pstate, dev, cb, CommandBufferBeginInfo {})?
+        vk_cmd_pipeline_barrier(mut pstate, cb, VK_PIPELINE_STAGE_2_ACCELERATION_STRUCTURE_BUILD_BIT_KHR.to_u32(), VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT, 0u32)?
+        vk_cmd_bind_pipeline(mut pstate, cb, vulkan_types.VK_PIPELINE_BIND_POINT_COMPUTE, pso)?
+        vk_cmd_bind_descriptor_sets(mut pstate, dev, cb, vulkan_types.VK_PIPELINE_BIND_POINT_COMPUTE, pl, 0u32, [ds], [])?
+        vk_cmd_dispatch(mut pstate, cb, 2u32, 1u32, 1u32)?
+        vk_end_command_buffer(mut pstate, dev, cb)?
+        vk_queue_submit_command_buffers(mut pstate, mut dev, queue, [], [cb], [], vulkan_types.VkFence { raw: 0u64 })?
+        dev.wait_idle()?
+
+        let ptr = vulkan_resources.vk_map_memory(mut dev, out_mem, 0u64, 16u64, 0u32)?
+        assert port_guest_mem.GuestMemSys.rd_u32(ptr + 0u64) == 1u32
+        assert port_guest_mem.GuestMemSys.rd_u32(ptr + 4u64) == 19u32
+        assert port_guest_mem.GuestMemSys.rd_u32(ptr + 8u64) == 0u32
+        assert port_guest_mem.GuestMemSys.rd_u32(ptr + 12u64) == 0xFFFFu32
+        vulkan_resources.vk_unmap_memory(mut dev, out_mem)?
+    }
+}

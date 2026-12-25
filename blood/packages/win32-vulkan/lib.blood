@@ -252,6 +252,8 @@ pub struct DeviceEntry {
     pub swapchains: vulkan_types.HandleTable<BridgeSwapchain>
     pub cache_header: vulkan_shader_hub.PipelineCacheHeader
     pub shader_caches: Map<u64, vulkan_shader_hub.PipelineCacheStore>
+    pub tlas_conv: Option<TlasConvertResources> = .None
+    pub tlas_conv_scratch: Map<u64, Vec<TlasScratchAlloc>> = Map.new()
 }
 
 /// Return `true` iff `de` enabled the named device extension.
@@ -679,6 +681,7 @@ pub fn destroy_device_handle(
         }
     }
     let _ = (try vulkan_resources.vk_device_wait_idle(mut entry.dev)).ok()
+    destroy_tlas_conv_resources(mut entry)
     let sc_hs = entry.swapchains.handles()
     for i in 0u64..sc_hs.len() {
         if entry.swapchains.remove(sc_hs[i]) is .Some(sc) {

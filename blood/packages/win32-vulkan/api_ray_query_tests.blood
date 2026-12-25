@@ -1,0 +1,749 @@
+// SPDX-License-Identifier: Apache-2.0 OR MIT
+
+/// End-to-end live Metal 4 Win64 ABI test for `VK_KHR_ray_query`:
+/// - `build_layout_binding_slots` / `build_layout_binding_map` AS forwarding
+/// - BLAS + TLAS build via `vkCmdBuildAccelerationStructuresKHR` using standard
+///   64-byte Vulkan `VkAccelerationStructureInstanceKHR` records (identity +
+///   translated instances with distinct `instanceCustomIndex` values)
+/// - `VkWriteDescriptorSetAccelerationStructureKHR` (`sType = 1000150007`) via
+///   both `vkUpdateDescriptorSets` and `vkCmdPushDescriptorSetKHR`
+/// - Real `SPV_KHR_ray_query` SPIR-V 1.3 compute shader compiled via `spirv_msl`
+/// - Live GPU dispatch reading back hit vs miss and `instanceCustomIndex`
+///   (exercising unaligned odd-offset guest memory structs throughout).
+namespace win32_vulkan
+
+priv const SPV_OP_COMPOSITE_CONSTRUCT: u32 = 80u32
+priv const SPV_OP_I_ADD: u32 = 128u32
+priv const SPV_OP_I_MUL: u32 = 132u32
+priv const SPV_OP_I_EQUAL: u32 = 170u32
+priv const SPV_OP_LOOP_MERGE: u32 = 246u32
+priv const SPV_OP_SELECTION_MERGE: u32 = 247u32
+priv const SPV_OP_BRANCH: u32 = 249u32
+priv const SPV_OP_BRANCH_CONDITIONAL: u32 = 250u32
+
+priv struct RqSpv {
+    words: Vec<u32>
+}
+
+priv fn RqSpv.new() -> RqSpv {
+    RqSpv {
+        words: [
+            spirv_decode.SPIRV_MAGIC_LE,
+            0x0001_0300u32,
+            0x0008_0001u32,
+            1u32,
+            0u32,
+        ]
+    }
+}
+
+priv fn RqSpv.id(mut b: RqSpv) -> u32 {
+    let next = b.words[3]
+    b.words[3] = next + 1u32
+    next
+}
+
+priv fn RqSpv.inst(mut b: RqSpv, op: u32, operands: [u32]) {
+    let wc = (operands.len() + 1u64).to_u16()
+    b.words.push(spirv_decode.Op.word(wc, op))
+    for i in 0u64..operands.len() {
+        b.words.push(operands[i])
+    }
+}
+
+priv fn RqSpv.inst_str(mut b: RqSpv, op: u32, prefix: [u32], text: str, suffix: [u32]) {
+    let bytes: [u8] = text
+    let str_words = (bytes.len() / 4u64) + 1u64
+    let wc = (1u64 + prefix.len() + str_words + suffix.len()).to_u16()
+    b.words.push(spirv_decode.Op.word(wc, op))
+    for i in 0u64..prefix.len() {
+        b.words.push(prefix[i])
+    }
+    for wi in 0u64..str_words {
+        let base = wi * 4u64
+        let b0: u32 = if base < bytes.len() { bytes[base].to_u32() } else { 0u32 }
+        let b1: u32 = if base + 1u64 < bytes.len() { bytes[base + 1u64].to_u32() } else { 0u32 }
+        let b2: u32 = if base + 2u64 < bytes.len() { bytes[base + 2u64].to_u32() } else { 0u32 }
+        let b3: u32 = if base + 3u64 < bytes.len() { bytes[base + 3u64].to_u32() } else { 0u32 }
+        b.words.push(b0 | (b1 << 8) | (b2 << 16) | (b3 << 24))
+    }
+    for i in 0u64..suffix.len() {
+        b.words.push(suffix[i])
+    }
+}
+
+priv fn build_ray_query_compute_spirv() -> Vec<u32> {
+    let b = RqSpv.new()
+    let t_void = b.id()
+    let t_fn = b.id()
+    let t_bool = b.id()
+    let t_u32 = b.id()
+    let t_f32 = b.id()
+    let t_v3u = b.id()
+    let t_v3f = b.id()
+    let t_rta_f = b.id()
+    let t_rays = b.id()
+    let t_rta_u = b.id()
+    let t_out = b.id()
+    let t_as = b.id()
+    let t_rq = b.id()
+
+    let p_uc_as = b.id()
+    let p_sb_rays = b.id()
+    let p_sb_f = b.id()
+    let p_sb_out = b.id()
+    let p_sb_u = b.id()
+    let p_in_v3u = b.id()
+    let p_in_u = b.id()
+    let p_fn_rq = b.id()
+    let p_fn_u = b.id()
+
+    let v_as = b.id()
+    let v_rays = b.id()
+    let v_out = b.id()
+    let v_gid = b.id()
+
+    let c_u0 = b.id()
+    let c_u1 = b.id()
+    let c_u2 = b.id()
+    let c_u3 = b.id()
+    let c_u4 = b.id()
+    let c_u5 = b.id()
+    let c_u6 = b.id()
+    let c_u7 = b.id()
+    let c_u8 = b.id()
+    let c_mask = b.id()
+    let c_miss = b.id()
+
+    let f_main = b.id()
+    let l_entry = b.id()
+    let v_rq = b.id()
+    let v_uid = b.id()
+    let p_gx = b.id()
+    let gx = b.id()
+    let base_r = b.id()
+    let base_o = b.id()
+    let r_i0 = b.id(); let r_i1 = b.id(); let r_i2 = b.id(); let r_i3 = b.id()
+    let r_i4 = b.id(); let r_i5 = b.id(); let r_i6 = b.id(); let r_i7 = b.id()
+    let r_p0 = b.id(); let r_p1 = b.id(); let r_p2 = b.id(); let r_p3 = b.id()
+    let r_p4 = b.id(); let r_p5 = b.id(); let r_p6 = b.id(); let r_p7 = b.id()
+    let ox = b.id(); let oy = b.id(); let oz = b.id(); let tmin = b.id()
+    let dx = b.id(); let dy = b.id(); let dz = b.id(); let tmax = b.id()
+    let orig = b.id()
+    let dir = b.id()
+    let as_val = b.id()
+    let l_hdr = b.id()
+    let l_body = b.id()
+    let l_cont = b.id()
+    let l_end = b.id()
+    let cont = b.id()
+    let hit_ty = b.id()
+    let is_tri = b.id()
+    let l_then = b.id()
+    let l_merge = b.id()
+    let cust = b.id()
+    let final_uid = b.id()
+    let p_o0 = b.id()
+    let o_i1 = b.id()
+    let p_o1 = b.id()
+
+    b.inst(spirv_decode.Op.CAPABILITY, [spirv_decode.Capability.SHADER])
+    b.inst(spirv_decode.Op.CAPABILITY, [spirv_msl.SpvCap.RAY_QUERY_KHR])
+    b.inst_str(spirv_decode.Op.EXTENSION, [], "SPV_KHR_ray_query", [])
+    b.inst(spirv_decode.Op.MEMORY_MODEL, [spirv_decode.AddressingModel.LOGICAL, spirv_decode.MemoryModel.GLSL450])
+    b.inst_str(spirv_decode.Op.ENTRY_POINT, [spirv_decode.ExecutionModel.GL_COMPUTE, f_main], "main", [v_gid])
+    b.inst(spirv_decode.Op.EXECUTION_MODE, [f_main, spirv_decode.ExecutionMode.LOCAL_SIZE, 1u32, 1u32, 1u32])
+
+    b.inst(spirv_decode.Op.DECORATE, [t_rta_f, spirv_decode.Decoration.ARRAY_STRIDE, 4u32])
+    b.inst(spirv_decode.Op.DECORATE, [t_rays, spirv_decode.Decoration.BLOCK])
+    b.inst(spirv_decode.Op.MEMBER_DECORATE, [t_rays, 0u32, spirv_decode.Decoration.OFFSET, 0u32])
+    b.inst(spirv_decode.Op.DECORATE, [t_rta_u, spirv_decode.Decoration.ARRAY_STRIDE, 4u32])
+    b.inst(spirv_decode.Op.DECORATE, [t_out, spirv_decode.Decoration.BLOCK])
+    b.inst(spirv_decode.Op.MEMBER_DECORATE, [t_out, 0u32, spirv_decode.Decoration.OFFSET, 0u32])
+    b.inst(spirv_decode.Op.DECORATE, [v_as, spirv_decode.Decoration.DESCRIPTOR_SET, 0u32])
+    b.inst(spirv_decode.Op.DECORATE, [v_as, spirv_decode.Decoration.BINDING, 0u32])
+    b.inst(spirv_decode.Op.DECORATE, [v_rays, spirv_decode.Decoration.DESCRIPTOR_SET, 0u32])
+    b.inst(spirv_decode.Op.DECORATE, [v_rays, spirv_decode.Decoration.BINDING, 1u32])
+    b.inst(spirv_decode.Op.DECORATE, [v_rays, spirv_decode.Decoration.NON_WRITABLE])
+    b.inst(spirv_decode.Op.DECORATE, [v_out, spirv_decode.Decoration.DESCRIPTOR_SET, 0u32])
+    b.inst(spirv_decode.Op.DECORATE, [v_out, spirv_decode.Decoration.BINDING, 2u32])
+    b.inst(spirv_decode.Op.DECORATE, [v_gid, spirv_decode.Decoration.BUILT_IN, SPV_BUILTIN_GLOBAL_INVOCATION_ID])
+
+    b.inst(spirv_decode.Op.TYPE_VOID, [t_void])
+    b.inst(spirv_decode.Op.TYPE_FUNCTION, [t_fn, t_void])
+    b.inst(spirv_decode.Op.TYPE_BOOL, [t_bool])
+    b.inst(spirv_decode.Op.TYPE_INT, [t_u32, 32u32, 0u32])
+    b.inst(spirv_decode.Op.TYPE_FLOAT, [t_f32, 32u32])
+    b.inst(spirv_decode.Op.TYPE_VECTOR, [t_v3u, t_u32, 3u32])
+    b.inst(spirv_decode.Op.TYPE_VECTOR, [t_v3f, t_f32, 3u32])
+    b.inst(spirv_decode.Op.TYPE_RUNTIME_ARRAY, [t_rta_f, t_f32])
+    b.inst(spirv_decode.Op.TYPE_STRUCT, [t_rays, t_rta_f])
+    b.inst(spirv_decode.Op.TYPE_RUNTIME_ARRAY, [t_rta_u, t_u32])
+    b.inst(spirv_decode.Op.TYPE_STRUCT, [t_out, t_rta_u])
+    b.inst(spirv_msl.SpvOp.TYPE_ACCELERATION_STRUCTURE_KHR, [t_as])
+    b.inst(spirv_msl.SpvOp.TYPE_RAY_QUERY_KHR, [t_rq])
+
+    b.inst(spirv_decode.Op.TYPE_POINTER, [p_uc_as, spirv_decode.StorageClass.UNIFORM_CONSTANT, t_as])
+    b.inst(spirv_decode.Op.TYPE_POINTER, [p_sb_rays, spirv_decode.StorageClass.STORAGE_BUFFER, t_rays])
+    b.inst(spirv_decode.Op.TYPE_POINTER, [p_sb_f, spirv_decode.StorageClass.STORAGE_BUFFER, t_f32])
+    b.inst(spirv_decode.Op.TYPE_POINTER, [p_sb_out, spirv_decode.StorageClass.STORAGE_BUFFER, t_out])
+    b.inst(spirv_decode.Op.TYPE_POINTER, [p_sb_u, spirv_decode.StorageClass.STORAGE_BUFFER, t_u32])
+    b.inst(spirv_decode.Op.TYPE_POINTER, [p_in_v3u, spirv_decode.StorageClass.INPUT, t_v3u])
+    b.inst(spirv_decode.Op.TYPE_POINTER, [p_in_u, spirv_decode.StorageClass.INPUT, t_u32])
+    b.inst(spirv_decode.Op.TYPE_POINTER, [p_fn_rq, spirv_decode.StorageClass.FUNCTION, t_rq])
+    b.inst(spirv_decode.Op.TYPE_POINTER, [p_fn_u, spirv_decode.StorageClass.FUNCTION, t_u32])
+
+    b.inst(spirv_decode.Op.CONSTANT, [t_u32, c_u0, 0u32])
+    b.inst(spirv_decode.Op.CONSTANT, [t_u32, c_u1, 1u32])
+    b.inst(spirv_decode.Op.CONSTANT, [t_u32, c_u2, 2u32])
+    b.inst(spirv_decode.Op.CONSTANT, [t_u32, c_u3, 3u32])
+    b.inst(spirv_decode.Op.CONSTANT, [t_u32, c_u4, 4u32])
+    b.inst(spirv_decode.Op.CONSTANT, [t_u32, c_u5, 5u32])
+    b.inst(spirv_decode.Op.CONSTANT, [t_u32, c_u6, 6u32])
+    b.inst(spirv_decode.Op.CONSTANT, [t_u32, c_u7, 7u32])
+    b.inst(spirv_decode.Op.CONSTANT, [t_u32, c_u8, 8u32])
+    b.inst(spirv_decode.Op.CONSTANT, [t_u32, c_mask, 0xFFu32])
+    b.inst(spirv_decode.Op.CONSTANT, [t_u32, c_miss, 0xFFFF_FFFFu32])
+
+    b.inst(spirv_decode.Op.VARIABLE, [p_uc_as, v_as, spirv_decode.StorageClass.UNIFORM_CONSTANT])
+    b.inst(spirv_decode.Op.VARIABLE, [p_sb_rays, v_rays, spirv_decode.StorageClass.STORAGE_BUFFER])
+    b.inst(spirv_decode.Op.VARIABLE, [p_sb_out, v_out, spirv_decode.StorageClass.STORAGE_BUFFER])
+    b.inst(spirv_decode.Op.VARIABLE, [p_in_v3u, v_gid, spirv_decode.StorageClass.INPUT])
+
+    b.inst(spirv_decode.Op.FUNCTION, [t_void, f_main, 0u32, t_fn])
+    b.inst(spirv_decode.Op.LABEL, [l_entry])
+    b.inst(spirv_decode.Op.VARIABLE, [p_fn_rq, v_rq, spirv_decode.StorageClass.FUNCTION])
+    b.inst(spirv_decode.Op.VARIABLE, [p_fn_u, v_uid, spirv_decode.StorageClass.FUNCTION])
+    b.inst(spirv_decode.Op.STORE, [v_uid, c_miss])
+    b.inst(spirv_decode.Op.ACCESS_CHAIN, [p_in_u, p_gx, v_gid, c_u0])
+    b.inst(spirv_decode.Op.LOAD, [t_u32, gx, p_gx])
+    b.inst(SPV_OP_I_MUL, [t_u32, base_r, gx, c_u8])
+    b.inst(SPV_OP_I_MUL, [t_u32, base_o, gx, c_u2])
+
+    let r_cs: [u32; 8] = [c_u0, c_u1, c_u2, c_u3, c_u4, c_u5, c_u6, c_u7]
+    let r_is: [u32; 8] = [r_i0, r_i1, r_i2, r_i3, r_i4, r_i5, r_i6, r_i7]
+    let r_ps: [u32; 8] = [r_p0, r_p1, r_p2, r_p3, r_p4, r_p5, r_p6, r_p7]
+    let r_vs: [u32; 8] = [ox, oy, oz, tmin, dx, dy, dz, tmax]
+    for k in 0u64..8u64 {
+        b.inst(SPV_OP_I_ADD, [t_u32, r_is[k], base_r, r_cs[k]])
+        b.inst(spirv_decode.Op.ACCESS_CHAIN, [p_sb_f, r_ps[k], v_rays, c_u0, r_is[k]])
+        b.inst(spirv_decode.Op.LOAD, [t_f32, r_vs[k], r_ps[k]])
+    }
+    b.inst(SPV_OP_COMPOSITE_CONSTRUCT, [t_v3f, orig, ox, oy, oz])
+    b.inst(SPV_OP_COMPOSITE_CONSTRUCT, [t_v3f, dir, dx, dy, dz])
+    b.inst(spirv_decode.Op.LOAD, [t_as, as_val, v_as])
+    b.inst(spirv_msl.SpvOp.RAY_QUERY_INITIALIZE_KHR, [v_rq, as_val, c_u0, c_mask, orig, tmin, dir, tmax])
+
+    b.inst(SPV_OP_BRANCH, [l_hdr])
+    b.inst(spirv_decode.Op.LABEL, [l_hdr])
+    b.inst(SPV_OP_LOOP_MERGE, [l_end, l_cont, 0u32])
+    b.inst(SPV_OP_BRANCH, [l_body])
+    b.inst(spirv_decode.Op.LABEL, [l_body])
+    b.inst(spirv_msl.SpvOp.RAY_QUERY_PROCEED_KHR, [t_bool, cont, v_rq])
+    b.inst(SPV_OP_BRANCH_CONDITIONAL, [cont, l_cont, l_end])
+    b.inst(spirv_decode.Op.LABEL, [l_cont])
+    b.inst(SPV_OP_BRANCH, [l_hdr])
+    b.inst(spirv_decode.Op.LABEL, [l_end])
+
+    // Committed intersection type (1 == RayQueryCommittedIntersectionTriangleKHR).
+    b.inst(spirv_msl.SpvOp.RAY_QUERY_GET_INTERSECTION_TYPE_KHR, [t_u32, hit_ty, v_rq, c_u1])
+    b.inst(SPV_OP_I_EQUAL, [t_bool, is_tri, hit_ty, c_u1])
+    b.inst(SPV_OP_SELECTION_MERGE, [l_merge, 0u32])
+    b.inst(SPV_OP_BRANCH_CONDITIONAL, [is_tri, l_then, l_merge])
+    b.inst(spirv_decode.Op.LABEL, [l_then])
+    b.inst(spirv_msl.SpvOp.RAY_QUERY_GET_INTERSECTION_INSTANCE_CUSTOM_INDEX_KHR, [t_u32, cust, v_rq, c_u1])
+    b.inst(spirv_decode.Op.STORE, [v_uid, cust])
+    b.inst(SPV_OP_BRANCH, [l_merge])
+    b.inst(spirv_decode.Op.LABEL, [l_merge])
+
+    b.inst(spirv_decode.Op.LOAD, [t_u32, final_uid, v_uid])
+    b.inst(spirv_decode.Op.ACCESS_CHAIN, [p_sb_u, p_o0, v_out, c_u0, base_o])
+    b.inst(spirv_decode.Op.STORE, [p_o0, hit_ty])
+    b.inst(SPV_OP_I_ADD, [t_u32, o_i1, base_o, c_u1])
+    b.inst(spirv_decode.Op.ACCESS_CHAIN, [p_sb_u, p_o1, v_out, c_u0, o_i1])
+    b.inst(spirv_decode.Op.STORE, [p_o1, final_uid])
+    b.inst(spirv_decode.Op.RETURN, [])
+    b.inst(spirv_decode.Op.FUNCTION_END, [])
+    b.words
+}
+
+priv fn rq_bump_new(base: u64, len: u64) -> GuestBump {
+    GuestBump { rsp: base + 0x100u64, cursor: base + 0x400u64, limit: base + len, force_odd: true }
+}
+
+priv fn rq_alloc(mut g: GuestBump, size: u64) -> u64 needs { port_guest_mem.GuestMemSys } {
+    let sz = if size == 0u64 { 1u64 } else { size }
+    let addr = g.cursor
+    if (addr & 1u64) == 0u64 { addr = addr + 1u64 }
+    let next = addr + sz
+    assert next <= g.limit
+    port_guest_mem.GuestMemSys.zero(addr, sz)
+    g.cursor = next
+    addr
+}
+
+priv fn rq_create_buf(
+    mut st: VulkanBridgeState,
+    mut g: GuestBump,
+    dev: u64,
+    size: u64,
+    usage: u32,
+) -> (u64, u64, u64) needs { vulkan_resources.GpuSys, port_guest_mem.GuestMemSys, Win32SurfaceHook } {
+    let p_bci = rq_alloc(mut g, 56u64)
+    port_guest_mem.GuestMemSys.wr_u32(p_bci + 0u64, vulkan_types.VK_STRUCTURE_TYPE_BUFFER_CREATE_INFO)
+    port_guest_mem.GuestMemSys.wr_u64(p_bci + 24u64, size)
+    port_guest_mem.GuestMemSys.wr_u32(p_bci + 32u64, usage | vulkan_types.VK_BUFFER_USAGE_SHADER_DEVICE_ADDRESS_BIT)
+    let p_buf = rq_alloc(mut g, 8u64)
+    assert vk_res4(mut st, vk_get_device_proc_addr(st, dev, "vkCreateBuffer"), dev, p_bci, 0u64, p_buf) == vulkan_types.VK_SUCCESS
+    let buf = port_guest_mem.GuestMemSys.rd_u64(p_buf)
+
+    let p_req = rq_alloc(mut g, 24u64)
+    let _ = call4(mut st, vk_get_device_proc_addr(st, dev, "vkGetBufferMemoryRequirements"), dev, buf, p_req, 0u64)
+    let alloc_sz = port_guest_mem.GuestMemSys.rd_u64(p_req)
+
+    let p_mai = rq_alloc(mut g, 32u64)
+    port_guest_mem.GuestMemSys.wr_u32(p_mai + 0u64, vulkan_types.VK_STRUCTURE_TYPE_MEMORY_ALLOCATE_INFO)
+    port_guest_mem.GuestMemSys.wr_u64(p_mai + 16u64, alloc_sz)
+    port_guest_mem.GuestMemSys.wr_u32(p_mai + 24u64, 0u32)
+    let p_mem = rq_alloc(mut g, 8u64)
+    assert vk_res4(mut st, vk_get_device_proc_addr(st, dev, "vkAllocateMemory"), dev, p_mai, 0u64, p_mem) == vulkan_types.VK_SUCCESS
+    let mem = port_guest_mem.GuestMemSys.rd_u64(p_mem)
+
+    assert vk_res4(mut st, vk_get_device_proc_addr(st, dev, "vkBindBufferMemory"), dev, buf, mem, 0u64) == vulkan_types.VK_SUCCESS
+    let p_dai = rq_alloc(mut g, 24u64)
+    port_guest_mem.GuestMemSys.wr_u32(p_dai + 0u64, STYPE_BUFFER_DEVICE_ADDRESS_INFO)
+    port_guest_mem.GuestMemSys.wr_u64(p_dai + 16u64, buf)
+    let va = call4(mut st, vk_get_device_proc_addr(st, dev, "vkGetBufferDeviceAddress"), dev, p_dai, 0u64, 0u64)
+    assert va != 0u64
+    (buf, mem, va)
+}
+
+priv fn rq_map(
+    mut st: VulkanBridgeState,
+    mut g: GuestBump,
+    dev: u64,
+    mem: u64,
+    size: u64,
+) -> u64 needs { vulkan_resources.GpuSys, port_guest_mem.GuestMemSys, Win32SurfaceHook } {
+    let p_ptr = rq_alloc(mut g, 8u64)
+    assert vk_res_stack(mut st, g.rsp, vk_get_device_proc_addr(st, dev, "vkMapMemory"), dev, mem, 0u64, size, [0u64, p_ptr]) == vulkan_types.VK_SUCCESS
+    port_guest_mem.GuestMemSys.rd_u64(p_ptr)
+}
+
+priv fn rq_write_vk_instance(
+    dst: u64,
+    tx: f32,
+    custom_index: u32,
+    mask: u32,
+    blas_addr: u64,
+) needs { port_guest_mem.GuestMemSys } {
+    // 3x4 row-major transform with translation (tx, 0, 0).
+    let mat: [f32; 12] = [
+        1.0f32, 0.0f32, 0.0f32, tx,
+        0.0f32, 1.0f32, 0.0f32, 0.0f32,
+        0.0f32, 0.0f32, 1.0f32, 0.0f32,
+    ]
+    for i in 0u64..12u64 {
+        port_guest_mem.GuestMemSys.wr_u32(dst + i * 4u64, std.f32.to_bits(mat[i]))
+    }
+    port_guest_mem.GuestMemSys.wr_u32(dst + 48u64, (custom_index & 0x00FF_FFFFu32) | ((mask & 0xFFu32) << 24))
+    port_guest_mem.GuestMemSys.wr_u32(dst + 52u64, 0u32)
+    port_guest_mem.GuestMemSys.wr_u64(dst + 56u64, blas_addr)
+}
+
+priv fn rq_write_ray(dst: u64, ox: f32, oy: f32, oz: f32, dx: f32, dy: f32, dz: f32) needs { port_guest_mem.GuestMemSys } {
+    let vals: [f32; 8] = [ox, oy, oz, 0.001f32, dx, dy, dz, 100.0f32]
+    for i in 0u64..8u64 {
+        port_guest_mem.GuestMemSys.wr_u32(dst + i * 4u64, std.f32.to_bits(vals[i]))
+    }
+}
+
+priv fn rq_write_as_desc_set(
+    mut g: GuestBump,
+    dst_set: u64,
+    tlas: u64,
+    rays_buf: u64,
+    out_buf: u64,
+) -> u64 needs { port_guest_mem.GuestMemSys } {
+    let p_as_arr = rq_alloc(mut g, 8u64)
+    port_guest_mem.GuestMemSys.wr_u64(p_as_arr, tlas)
+    let p_w_as = rq_alloc(mut g, 32u64)
+    port_guest_mem.GuestMemSys.wr_u32(p_w_as + 0u64, vulkan_types.VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET_ACCELERATION_STRUCTURE_KHR)
+    port_guest_mem.GuestMemSys.wr_u32(p_w_as + 16u64, 1u32)
+    port_guest_mem.GuestMemSys.wr_u64(p_w_as + 24u64, p_as_arr)
+
+    let p_bi_r = rq_alloc(mut g, 24u64)
+    port_guest_mem.GuestMemSys.wr_u64(p_bi_r + 0u64, rays_buf)
+    port_guest_mem.GuestMemSys.wr_u64(p_bi_r + 8u64, 0u64)
+    port_guest_mem.GuestMemSys.wr_u64(p_bi_r + 16u64, 256u64)
+
+    let p_bi_o = rq_alloc(mut g, 24u64)
+    port_guest_mem.GuestMemSys.wr_u64(p_bi_o + 0u64, out_buf)
+    port_guest_mem.GuestMemSys.wr_u64(p_bi_o + 8u64, 0u64)
+    port_guest_mem.GuestMemSys.wr_u64(p_bi_o + 16u64, 256u64)
+
+    let p_ws = rq_alloc(mut g, 3u64 * 64u64)
+    // binding 0: AS via pNext
+    port_guest_mem.GuestMemSys.wr_u32(p_ws + 0u64, vulkan_types.VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET)
+    port_guest_mem.GuestMemSys.wr_u64(p_ws + 8u64, p_w_as)
+    port_guest_mem.GuestMemSys.wr_u64(p_ws + 16u64, dst_set)
+    port_guest_mem.GuestMemSys.wr_u32(p_ws + 24u64, 0u32)
+    port_guest_mem.GuestMemSys.wr_u32(p_ws + 32u64, 1u32)
+    port_guest_mem.GuestMemSys.wr_u32(p_ws + 36u64, vulkan_types.VK_DESCRIPTOR_TYPE_ACCELERATION_STRUCTURE_KHR)
+    // binding 1: rays SSBO
+    port_guest_mem.GuestMemSys.wr_u32(p_ws + 64u64, vulkan_types.VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET)
+    port_guest_mem.GuestMemSys.wr_u64(p_ws + 80u64, dst_set)
+    port_guest_mem.GuestMemSys.wr_u32(p_ws + 88u64, 1u32)
+    port_guest_mem.GuestMemSys.wr_u32(p_ws + 96u64, 1u32)
+    port_guest_mem.GuestMemSys.wr_u32(p_ws + 100u64, vulkan_types.VK_DESCRIPTOR_TYPE_STORAGE_BUFFER)
+    port_guest_mem.GuestMemSys.wr_u64(p_ws + 112u64, p_bi_r)
+    // binding 2: out SSBO
+    port_guest_mem.GuestMemSys.wr_u32(p_ws + 128u64, vulkan_types.VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET)
+    port_guest_mem.GuestMemSys.wr_u64(p_ws + 144u64, dst_set)
+    port_guest_mem.GuestMemSys.wr_u32(p_ws + 152u64, 2u32)
+    port_guest_mem.GuestMemSys.wr_u32(p_ws + 160u64, 1u32)
+    port_guest_mem.GuestMemSys.wr_u32(p_ws + 164u64, vulkan_types.VK_DESCRIPTOR_TYPE_STORAGE_BUFFER)
+    port_guest_mem.GuestMemSys.wr_u64(p_ws + 176u64, p_bi_o)
+    p_ws
+}
+
+test "end to end win32 vulkan VK_KHR_ray_query live Metal 4 hit and miss" {
+    provide { vulkan_resources.GpuSys, port_guest_mem.GuestMemSys, Win32SurfaceHook.Headless } {
+        let (base, len) = alloc_scratch(16u64)
+        assert base != 0u64
+        defer free_scratch(base, len)
+        let g = rq_bump_new(base, len)
+        let st = VulkanBridgeState.new()
+        defer st.destroy()
+
+        let (rc_i, inst) = create_instance_guest(mut st, mut g, [])
+        assert rc_i == vulkan_types.VK_SUCCESS
+        let pd = pick_first_pd_guest(mut st, mut g, inst)
+
+        // Probe ray-query availability.
+        let p_rqf = rq_alloc(mut g, 24u64)
+        port_guest_mem.GuestMemSys.wr_u32(p_rqf, vulkan_types.VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_RAY_QUERY_FEATURES_KHR)
+        let p_f2 = rq_alloc(mut g, 240u64)
+        port_guest_mem.GuestMemSys.wr_u32(p_f2, vulkan_types.VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_FEATURES_2)
+        port_guest_mem.GuestMemSys.wr_u64(p_f2 + 8u64, p_rqf)
+        let _ = call4(mut st, export_va(10u64), pd, p_f2, 0u64, 0u64)
+        if port_guest_mem.GuestMemSys.rd_u32(p_rqf + 16u64) != vulkan_types.VK_TRUE {
+            return
+        }
+
+        let (rc_d, dev) = create_device_guest(mut st, mut g, inst, pd, [
+            "VK_KHR_deferred_host_operations",
+            "VK_KHR_acceleration_structure",
+            "VK_KHR_ray_query",
+            "VK_KHR_push_descriptor",
+        ])
+        assert rc_d == vulkan_types.VK_SUCCESS
+
+        let p_q = rq_alloc(mut g, 8u64)
+        let _ = call4(mut st, vk_get_device_proc_addr(st, dev, "vkGetDeviceQueue"), dev, 0u64, 0u64, p_q)
+        let queue = port_guest_mem.GuestMemSys.rd_u64(p_q)
+
+        // Vertex buffer: triangle at z = 1 centered at (0, 0, 1).
+        let bu_in = vulkan_ext.VK_BUFFER_USAGE_ACCELERATION_STRUCTURE_BUILD_INPUT_READ_ONLY_BIT_KHR
+            | vulkan_types.VK_BUFFER_USAGE_STORAGE_BUFFER_BIT
+        let bu_as = vulkan_ext.VK_BUFFER_USAGE_ACCELERATION_STRUCTURE_STORAGE_BIT_KHR
+        let (_, vb_mem, vb_va) = rq_create_buf(mut st, mut g, dev, 256u64, bu_in)
+        let vb_ptr = rq_map(mut st, mut g, dev, vb_mem, 256u64)
+        let verts: [f32; 9] = [-1.0f32, -1.0f32, 1.0f32, 1.0f32, -1.0f32, 1.0f32, 0.0f32, 1.0f32, 1.0f32]
+        for i in 0u64..9u64 {
+            port_guest_mem.GuestMemSys.wr_u32(vb_ptr + i * 4u64, std.f32.to_bits(verts[i]))
+        }
+        let _ = call4(mut st, vk_get_device_proc_addr(st, dev, "vkUnmapMemory"), dev, vb_mem, 0u64, 0u64)
+
+        // BLAS geometry & build sizes.
+        let p_bgeom = rq_alloc(mut g, 96u64)
+        port_guest_mem.GuestMemSys.wr_u32(p_bgeom + 0u64, vulkan_types.VK_STRUCTURE_TYPE_ACCELERATION_STRUCTURE_GEOMETRY_KHR)
+        port_guest_mem.GuestMemSys.wr_u32(p_bgeom + 16u64, vulkan_types.VK_GEOMETRY_TYPE_TRIANGLES_KHR)
+        port_guest_mem.GuestMemSys.wr_u32(p_bgeom + 24u64, vulkan_types.VK_STRUCTURE_TYPE_ACCELERATION_STRUCTURE_GEOMETRY_TRIANGLES_DATA_KHR)
+        port_guest_mem.GuestMemSys.wr_u32(p_bgeom + 40u64, vulkan_types.VK_FORMAT_R32G32B32_SFLOAT)
+        port_guest_mem.GuestMemSys.wr_u64(p_bgeom + 48u64, vb_va)
+        port_guest_mem.GuestMemSys.wr_u64(p_bgeom + 56u64, 12u64)
+        port_guest_mem.GuestMemSys.wr_u32(p_bgeom + 64u64, 2u32)
+        port_guest_mem.GuestMemSys.wr_u32(p_bgeom + 68u64, vulkan_types.VK_INDEX_TYPE_NONE_KHR)
+        port_guest_mem.GuestMemSys.wr_u32(p_bgeom + 88u64, vulkan_types.VK_GEOMETRY_OPAQUE_BIT_KHR)
+
+        let p_binfo = rq_alloc(mut g, 80u64)
+        port_guest_mem.GuestMemSys.wr_u32(p_binfo + 0u64, vulkan_types.VK_STRUCTURE_TYPE_ACCELERATION_STRUCTURE_BUILD_GEOMETRY_INFO_KHR)
+        port_guest_mem.GuestMemSys.wr_u32(p_binfo + 16u64, vulkan_types.VK_ACCELERATION_STRUCTURE_TYPE_BOTTOM_LEVEL_KHR)
+        port_guest_mem.GuestMemSys.wr_u32(p_binfo + 48u64, 1u32)
+        port_guest_mem.GuestMemSys.wr_u64(p_binfo + 56u64, p_bgeom)
+
+        let p_bmax = rq_alloc(mut g, 4u64)
+        port_guest_mem.GuestMemSys.wr_u32(p_bmax, 1u32)
+        let p_bsz = rq_alloc(mut g, 40u64)
+        port_guest_mem.GuestMemSys.wr_u32(p_bsz, vulkan_types.VK_STRUCTURE_TYPE_ACCELERATION_STRUCTURE_BUILD_SIZES_INFO_KHR)
+        let _ = call_stack(mut st, g.rsp, vk_get_device_proc_addr(st, dev, "vkGetAccelerationStructureBuildSizesKHR"), dev, 1u64, p_binfo, p_bmax, [p_bsz])
+        let blas_bytes = port_guest_mem.GuestMemSys.rd_u64(p_bsz + 16u64)
+        let blas_sc_bytes = port_guest_mem.GuestMemSys.rd_u64(p_bsz + 32u64)
+        assert blas_bytes > 0u64
+
+        let (blas_buf, _, _) = rq_create_buf(mut st, mut g, dev, blas_bytes, bu_as)
+        let p_bci = rq_alloc(mut g, 64u64)
+        port_guest_mem.GuestMemSys.wr_u32(p_bci + 0u64, vulkan_types.VK_STRUCTURE_TYPE_ACCELERATION_STRUCTURE_CREATE_INFO_KHR)
+        port_guest_mem.GuestMemSys.wr_u64(p_bci + 24u64, blas_buf)
+        port_guest_mem.GuestMemSys.wr_u64(p_bci + 40u64, blas_bytes)
+        port_guest_mem.GuestMemSys.wr_u32(p_bci + 48u64, vulkan_types.VK_ACCELERATION_STRUCTURE_TYPE_BOTTOM_LEVEL_KHR)
+        let p_blas = rq_alloc(mut g, 8u64)
+        assert vk_res4(mut st, vk_get_device_proc_addr(st, dev, "vkCreateAccelerationStructureKHR"), dev, p_bci, 0u64, p_blas) == vulkan_types.VK_SUCCESS
+        let blas = port_guest_mem.GuestMemSys.rd_u64(p_blas)
+
+        let p_bdai = rq_alloc(mut g, 24u64)
+        port_guest_mem.GuestMemSys.wr_u32(p_bdai + 0u64, vulkan_types.VK_STRUCTURE_TYPE_ACCELERATION_STRUCTURE_DEVICE_ADDRESS_INFO_KHR)
+        port_guest_mem.GuestMemSys.wr_u64(p_bdai + 16u64, blas)
+        let blas_addr = call4(mut st, vk_get_device_proc_addr(st, dev, "vkGetAccelerationStructureDeviceAddressKHR"), dev, p_bdai, 0u64, 0u64)
+        assert blas_addr != 0u64
+
+        // Standard 64-byte Vulkan VkAccelerationStructureInstanceKHR buffer (exact 128 B for 2 instances).
+        let (_, inst_mem, inst_va) = rq_create_buf(mut st, mut g, dev, 128u64, bu_in)
+        let inst_ptr = rq_map(mut st, mut g, dev, inst_mem, 128u64)
+        rq_write_vk_instance(inst_ptr + 0u64, 0.0f32, 42u32, 0xFFu32, blas_addr)
+        rq_write_vk_instance(inst_ptr + 64u64, 10.0f32, 77u32, 0xFFu32, blas_addr)
+        let _ = call4(mut st, vk_get_device_proc_addr(st, dev, "vkUnmapMemory"), dev, inst_mem, 0u64, 0u64)
+
+        // TLAS geometry & build sizes.
+        let p_tgeom = rq_alloc(mut g, 96u64)
+        port_guest_mem.GuestMemSys.wr_u32(p_tgeom + 0u64, vulkan_types.VK_STRUCTURE_TYPE_ACCELERATION_STRUCTURE_GEOMETRY_KHR)
+        port_guest_mem.GuestMemSys.wr_u32(p_tgeom + 16u64, vulkan_types.VK_GEOMETRY_TYPE_INSTANCES_KHR)
+        port_guest_mem.GuestMemSys.wr_u32(p_tgeom + 24u64, vulkan_types.VK_STRUCTURE_TYPE_ACCELERATION_STRUCTURE_GEOMETRY_INSTANCES_DATA_KHR)
+        port_guest_mem.GuestMemSys.wr_u32(p_tgeom + 40u64, 0u32)
+        port_guest_mem.GuestMemSys.wr_u64(p_tgeom + 48u64, inst_va)
+
+        let p_tinfo = rq_alloc(mut g, 80u64)
+        port_guest_mem.GuestMemSys.wr_u32(p_tinfo + 0u64, vulkan_types.VK_STRUCTURE_TYPE_ACCELERATION_STRUCTURE_BUILD_GEOMETRY_INFO_KHR)
+        port_guest_mem.GuestMemSys.wr_u32(p_tinfo + 16u64, vulkan_types.VK_ACCELERATION_STRUCTURE_TYPE_TOP_LEVEL_KHR)
+        port_guest_mem.GuestMemSys.wr_u32(p_tinfo + 48u64, 1u32)
+        port_guest_mem.GuestMemSys.wr_u64(p_tinfo + 56u64, p_tgeom)
+
+        let p_tmax = rq_alloc(mut g, 4u64)
+        port_guest_mem.GuestMemSys.wr_u32(p_tmax, 2u32)
+        let p_tsz = rq_alloc(mut g, 40u64)
+        port_guest_mem.GuestMemSys.wr_u32(p_tsz, vulkan_types.VK_STRUCTURE_TYPE_ACCELERATION_STRUCTURE_BUILD_SIZES_INFO_KHR)
+        let _ = call_stack(mut st, g.rsp, vk_get_device_proc_addr(st, dev, "vkGetAccelerationStructureBuildSizesKHR"), dev, 1u64, p_tinfo, p_tmax, [p_tsz])
+        let tlas_bytes = port_guest_mem.GuestMemSys.rd_u64(p_tsz + 16u64)
+        let tlas_sc_bytes = port_guest_mem.GuestMemSys.rd_u64(p_tsz + 32u64)
+        assert tlas_bytes > 0u64
+
+        let (tlas_buf, _, _) = rq_create_buf(mut st, mut g, dev, tlas_bytes, bu_as)
+        let p_tci = rq_alloc(mut g, 64u64)
+        port_guest_mem.GuestMemSys.wr_u32(p_tci + 0u64, vulkan_types.VK_STRUCTURE_TYPE_ACCELERATION_STRUCTURE_CREATE_INFO_KHR)
+        port_guest_mem.GuestMemSys.wr_u64(p_tci + 24u64, tlas_buf)
+        port_guest_mem.GuestMemSys.wr_u64(p_tci + 40u64, tlas_bytes)
+        port_guest_mem.GuestMemSys.wr_u32(p_tci + 48u64, vulkan_types.VK_ACCELERATION_STRUCTURE_TYPE_TOP_LEVEL_KHR)
+        let p_tlas = rq_alloc(mut g, 8u64)
+        assert vk_res4(mut st, vk_get_device_proc_addr(st, dev, "vkCreateAccelerationStructureKHR"), dev, p_tci, 0u64, p_tlas) == vulkan_types.VK_SUCCESS
+        let tlas = port_guest_mem.GuestMemSys.rd_u64(p_tlas)
+
+        let sc_sz = std.num.max(std.num.max(blas_sc_bytes, tlas_sc_bytes), 512u64) + 256u64
+        let (_, _, sc_raw) = rq_create_buf(mut st, mut g, dev, sc_sz, vulkan_types.VK_BUFFER_USAGE_STORAGE_BUFFER_BIT)
+        let sc_va = (sc_raw + 255u64) & (std.u64.MAX ^ 255u64)
+        port_guest_mem.GuestMemSys.wr_u64(p_binfo + 40u64, blas)
+        port_guest_mem.GuestMemSys.wr_u64(p_binfo + 72u64, sc_va)
+        port_guest_mem.GuestMemSys.wr_u64(p_tinfo + 40u64, tlas)
+        port_guest_mem.GuestMemSys.wr_u64(p_tinfo + 72u64, sc_va)
+
+        // Rays and output buffers (4 rays: hit 0, miss, hit 1 translated, miss behind).
+        let (rays_buf, rays_mem, _) = rq_create_buf(mut st, mut g, dev, 256u64, vulkan_types.VK_BUFFER_USAGE_STORAGE_BUFFER_BIT)
+        let rp = rq_map(mut st, mut g, dev, rays_mem, 256u64)
+        rq_write_ray(rp + 0u64, 0.0f32, 0.0f32, 0.0f32, 0.0f32, 0.0f32, 1.0f32)
+        rq_write_ray(rp + 32u64, 5.0f32, 0.0f32, 0.0f32, 0.0f32, 0.0f32, 1.0f32)
+        rq_write_ray(rp + 64u64, 10.0f32, 0.0f32, 0.0f32, 0.0f32, 0.0f32, 1.0f32)
+        rq_write_ray(rp + 96u64, 0.0f32, 0.0f32, 0.0f32, 0.0f32, 0.0f32, -1.0f32)
+        let _ = call4(mut st, vk_get_device_proc_addr(st, dev, "vkUnmapMemory"), dev, rays_mem, 0u64, 0u64)
+
+        let (out_buf, out_mem, _) = rq_create_buf(mut st, mut g, dev, 256u64, vulkan_types.VK_BUFFER_USAGE_STORAGE_BUFFER_BIT)
+        let (out2_buf, out2_mem, _) = rq_create_buf(mut st, mut g, dev, 256u64, vulkan_types.VK_BUFFER_USAGE_STORAGE_BUFFER_BIT)
+
+        // Descriptor set layout (binding 0 = AS, binding 1 = SSBO, binding 2 = SSBO).
+        let p_lbs = rq_alloc(mut g, 3u64 * 24u64)
+        port_guest_mem.GuestMemSys.wr_u32(p_lbs + 0u64, 0u32)
+        port_guest_mem.GuestMemSys.wr_u32(p_lbs + 4u64, vulkan_types.VK_DESCRIPTOR_TYPE_ACCELERATION_STRUCTURE_KHR)
+        port_guest_mem.GuestMemSys.wr_u32(p_lbs + 8u64, 1u32)
+        port_guest_mem.GuestMemSys.wr_u32(p_lbs + 12u64, vulkan_types.VK_SHADER_STAGE_COMPUTE_BIT)
+        port_guest_mem.GuestMemSys.wr_u32(p_lbs + 24u64, 1u32)
+        port_guest_mem.GuestMemSys.wr_u32(p_lbs + 28u64, vulkan_types.VK_DESCRIPTOR_TYPE_STORAGE_BUFFER)
+        port_guest_mem.GuestMemSys.wr_u32(p_lbs + 32u64, 1u32)
+        port_guest_mem.GuestMemSys.wr_u32(p_lbs + 36u64, vulkan_types.VK_SHADER_STAGE_COMPUTE_BIT)
+        port_guest_mem.GuestMemSys.wr_u32(p_lbs + 48u64, 2u32)
+        port_guest_mem.GuestMemSys.wr_u32(p_lbs + 52u64, vulkan_types.VK_DESCRIPTOR_TYPE_STORAGE_BUFFER)
+        port_guest_mem.GuestMemSys.wr_u32(p_lbs + 56u64, 1u32)
+        port_guest_mem.GuestMemSys.wr_u32(p_lbs + 60u64, vulkan_types.VK_SHADER_STAGE_COMPUTE_BIT)
+
+        let p_dslci = rq_alloc(mut g, 32u64)
+        port_guest_mem.GuestMemSys.wr_u32(p_dslci + 0u64, vulkan_types.VK_STRUCTURE_TYPE_DESCRIPTOR_SET_LAYOUT_CREATE_INFO)
+        port_guest_mem.GuestMemSys.wr_u32(p_dslci + 20u64, 3u32)
+        port_guest_mem.GuestMemSys.wr_u64(p_dslci + 24u64, p_lbs)
+        let p_dsl = rq_alloc(mut g, 8u64)
+        assert vk_res4(mut st, vk_get_device_proc_addr(st, dev, "vkCreateDescriptorSetLayout"), dev, p_dslci, 0u64, p_dsl) == vulkan_types.VK_SUCCESS
+        assert port_guest_mem.GuestMemSys.rd_u64(p_dsl) != 0u64
+
+        // Push-descriptor set layout for `vkCmdPushDescriptorSetKHR` verification.
+        port_guest_mem.GuestMemSys.wr_u32(p_dslci + 16u64, 1u32) // PUSH_DESCRIPTOR_BIT_KHR
+        let p_pdsl = rq_alloc(mut g, 8u64)
+        assert vk_res4(mut st, vk_get_device_proc_addr(st, dev, "vkCreateDescriptorSetLayout"), dev, p_dslci, 0u64, p_pdsl) == vulkan_types.VK_SUCCESS
+        assert port_guest_mem.GuestMemSys.rd_u64(p_pdsl) != 0u64
+
+        let p_plci = rq_alloc(mut g, 48u64)
+        port_guest_mem.GuestMemSys.wr_u32(p_plci + 0u64, vulkan_types.VK_STRUCTURE_TYPE_PIPELINE_LAYOUT_CREATE_INFO)
+        port_guest_mem.GuestMemSys.wr_u32(p_plci + 20u64, 1u32)
+        port_guest_mem.GuestMemSys.wr_u64(p_plci + 24u64, p_dsl)
+        let p_pl = rq_alloc(mut g, 8u64)
+        assert vk_res4(mut st, vk_get_device_proc_addr(st, dev, "vkCreatePipelineLayout"), dev, p_plci, 0u64, p_pl) == vulkan_types.VK_SUCCESS
+        let pl = port_guest_mem.GuestMemSys.rd_u64(p_pl)
+
+        port_guest_mem.GuestMemSys.wr_u64(p_plci + 24u64, p_pdsl)
+        let p_ppl = rq_alloc(mut g, 8u64)
+        assert vk_res4(mut st, vk_get_device_proc_addr(st, dev, "vkCreatePipelineLayout"), dev, p_plci, 0u64, p_ppl) == vulkan_types.VK_SUCCESS
+        let ppl = port_guest_mem.GuestMemSys.rd_u64(p_ppl)
+
+        // Verify `build_layout_binding_slots` tags binding 0 with `is_acceleration_structure`.
+        let .Some(.Some(de_chk)) = st.devices.get_view(dev) else { assert false; return }
+        let slots = build_layout_binding_slots(de_chk.dev, vulkan_types.VkPipelineLayout { raw: pl })
+        assert slots.len() == 3u64
+        assert slots[0].is_acceleration_structure && slots[0].msl_index == 0u32
+        assert !slots[1].is_acceleration_structure && slots[1].msl_index == 1u32
+        assert !slots[2].is_acceleration_structure && slots[2].msl_index == 2u32
+
+        // Descriptor pool & set.
+        let p_ps = rq_alloc(mut g, 16u64)
+        port_guest_mem.GuestMemSys.wr_u32(p_ps + 0u64, vulkan_types.VK_DESCRIPTOR_TYPE_ACCELERATION_STRUCTURE_KHR)
+        port_guest_mem.GuestMemSys.wr_u32(p_ps + 4u64, 1u32)
+        port_guest_mem.GuestMemSys.wr_u32(p_ps + 8u64, vulkan_types.VK_DESCRIPTOR_TYPE_STORAGE_BUFFER)
+        port_guest_mem.GuestMemSys.wr_u32(p_ps + 12u64, 2u32)
+        let p_dpci = rq_alloc(mut g, 40u64)
+        port_guest_mem.GuestMemSys.wr_u32(p_dpci + 0u64, vulkan_types.VK_STRUCTURE_TYPE_DESCRIPTOR_POOL_CREATE_INFO)
+        port_guest_mem.GuestMemSys.wr_u32(p_dpci + 20u64, 1u32)
+        port_guest_mem.GuestMemSys.wr_u32(p_dpci + 24u64, 2u32)
+        port_guest_mem.GuestMemSys.wr_u64(p_dpci + 32u64, p_ps)
+        let p_dp = rq_alloc(mut g, 8u64)
+        assert vk_res4(mut st, vk_get_device_proc_addr(st, dev, "vkCreateDescriptorPool"), dev, p_dpci, 0u64, p_dp) == vulkan_types.VK_SUCCESS
+        let dp = port_guest_mem.GuestMemSys.rd_u64(p_dp)
+
+        let p_dsai = rq_alloc(mut g, 40u64)
+        port_guest_mem.GuestMemSys.wr_u32(p_dsai + 0u64, vulkan_types.VK_STRUCTURE_TYPE_DESCRIPTOR_SET_ALLOCATE_INFO)
+        port_guest_mem.GuestMemSys.wr_u64(p_dsai + 16u64, dp)
+        port_guest_mem.GuestMemSys.wr_u32(p_dsai + 24u64, 1u32)
+        port_guest_mem.GuestMemSys.wr_u64(p_dsai + 32u64, p_dsl)
+        let p_ds = rq_alloc(mut g, 8u64)
+        assert vk_res4(mut st, vk_get_device_proc_addr(st, dev, "vkAllocateDescriptorSets"), dev, p_dsai, p_ds, 0u64) == vulkan_types.VK_SUCCESS
+        let ds = port_guest_mem.GuestMemSys.rd_u64(p_ds)
+
+        // Update descriptor set with VkWriteDescriptorSetAccelerationStructureKHR.
+        let p_ws = rq_write_as_desc_set(mut g, ds, tlas, rays_buf, out_buf)
+        let _ = call_stack(mut st, g.rsp, vk_get_device_proc_addr(st, dev, "vkUpdateDescriptorSets"), dev, 3u64, p_ws, 0u64, [0u64])
+
+        // Compile SPV_KHR_ray_query compute shader through spirv_msl.
+        let spv = build_ray_query_compute_spirv()
+        let p_code = rq_alloc(mut g, spv.len() * 4u64)
+        for i in 0u64..spv.len() {
+            port_guest_mem.GuestMemSys.wr_u32(p_code + i * 4u64, spv[i])
+        }
+        let p_smci = rq_alloc(mut g, 40u64)
+        port_guest_mem.GuestMemSys.wr_u32(p_smci + 0u64, vulkan_types.VK_STRUCTURE_TYPE_SHADER_MODULE_CREATE_INFO)
+        port_guest_mem.GuestMemSys.wr_u64(p_smci + 24u64, spv.len() * 4u64)
+        port_guest_mem.GuestMemSys.wr_u64(p_smci + 32u64, p_code)
+        let p_sm = rq_alloc(mut g, 8u64)
+        assert vk_res4(mut st, vk_get_device_proc_addr(st, dev, "vkCreateShaderModule"), dev, p_smci, 0u64, p_sm) == vulkan_types.VK_SUCCESS
+        let sm = port_guest_mem.GuestMemSys.rd_u64(p_sm)
+
+        let p_main = rq_alloc(mut g, 5u64)
+        port_guest_mem.GuestMemSys.wr_u32(p_main, 0x6E69_616Du32)
+        let p_cpci = rq_alloc(mut g, 96u64)
+        port_guest_mem.GuestMemSys.wr_u32(p_cpci + 0u64, vulkan_types.VK_STRUCTURE_TYPE_COMPUTE_PIPELINE_CREATE_INFO)
+        port_guest_mem.GuestMemSys.wr_u32(p_cpci + 24u64, vulkan_types.VK_STRUCTURE_TYPE_PIPELINE_SHADER_STAGE_CREATE_INFO)
+        port_guest_mem.GuestMemSys.wr_u32(p_cpci + 44u64, vulkan_types.VK_SHADER_STAGE_COMPUTE_BIT)
+        port_guest_mem.GuestMemSys.wr_u64(p_cpci + 48u64, sm)
+        port_guest_mem.GuestMemSys.wr_u64(p_cpci + 56u64, p_main)
+        port_guest_mem.GuestMemSys.wr_u64(p_cpci + 72u64, pl)
+        let p_pso = rq_alloc(mut g, 8u64)
+        assert vk_res_stack(mut st, g.rsp, vk_get_device_proc_addr(st, dev, "vkCreateComputePipelines"), dev, 0u64, 1u64, p_cpci, [0u64, p_pso]) == vulkan_types.VK_SUCCESS
+        let pso = port_guest_mem.GuestMemSys.rd_u64(p_pso)
+
+        port_guest_mem.GuestMemSys.wr_u64(p_cpci + 72u64, ppl)
+        let p_ppso = rq_alloc(mut g, 8u64)
+        assert vk_res_stack(mut st, g.rsp, vk_get_device_proc_addr(st, dev, "vkCreateComputePipelines"), dev, 0u64, 1u64, p_cpci, [0u64, p_ppso]) == vulkan_types.VK_SUCCESS
+        let ppso = port_guest_mem.GuestMemSys.rd_u64(p_ppso)
+
+        // Command pool & buffer: build BLAS -> TLAS (64B -> 72B GPU conv) -> dispatch regular & pushed.
+        let p_cplci = rq_alloc(mut g, 24u64)
+        port_guest_mem.GuestMemSys.wr_u32(p_cplci + 0u64, vulkan_types.VK_STRUCTURE_TYPE_COMMAND_POOL_CREATE_INFO)
+        port_guest_mem.GuestMemSys.wr_u32(p_cplci + 16u64, 2u32) // RESET_COMMAND_BUFFER_BIT
+        let p_cp = rq_alloc(mut g, 8u64)
+        assert vk_res4(mut st, vk_get_device_proc_addr(st, dev, "vkCreateCommandPool"), dev, p_cplci, 0u64, p_cp) == vulkan_types.VK_SUCCESS
+        let cp = port_guest_mem.GuestMemSys.rd_u64(p_cp)
+
+        let p_cbai = rq_alloc(mut g, 32u64)
+        port_guest_mem.GuestMemSys.wr_u32(p_cbai + 0u64, vulkan_types.VK_STRUCTURE_TYPE_COMMAND_BUFFER_ALLOCATE_INFO)
+        port_guest_mem.GuestMemSys.wr_u64(p_cbai + 16u64, cp)
+        port_guest_mem.GuestMemSys.wr_u32(p_cbai + 28u64, 1u32)
+        let p_cb = rq_alloc(mut g, 8u64)
+        assert vk_res4(mut st, vk_get_device_proc_addr(st, dev, "vkAllocateCommandBuffers"), dev, p_cbai, p_cb, 0u64) == vulkan_types.VK_SUCCESS
+        let cb = port_guest_mem.GuestMemSys.rd_u64(p_cb)
+
+        let p_cbbi = rq_alloc(mut g, 32u64)
+        port_guest_mem.GuestMemSys.wr_u32(p_cbbi + 0u64, vulkan_types.VK_STRUCTURE_TYPE_COMMAND_BUFFER_BEGIN_INFO)
+        assert vk_res4(mut st, vk_get_device_proc_addr(st, dev, "vkBeginCommandBuffer"), cb, p_cbbi, 0u64, 0u64) == vulkan_types.VK_SUCCESS
+
+        let p_br = rq_alloc(mut g, 16u64)
+        port_guest_mem.GuestMemSys.wr_u32(p_br, 1u32)
+        let pp_br = rq_alloc(mut g, 8u64)
+        port_guest_mem.GuestMemSys.wr_u64(pp_br, p_br)
+        let _ = call4(mut st, vk_get_device_proc_addr(st, dev, "vkCmdBuildAccelerationStructuresKHR"), cb, 1u64, p_binfo, pp_br)
+
+        let p_tr = rq_alloc(mut g, 16u64)
+        port_guest_mem.GuestMemSys.wr_u32(p_tr, 2u32)
+        let pp_tr = rq_alloc(mut g, 8u64)
+        port_guest_mem.GuestMemSys.wr_u64(pp_tr, p_tr)
+        let _ = call4(mut st, vk_get_device_proc_addr(st, dev, "vkCmdBuildAccelerationStructuresKHR"), cb, 1u64, p_tinfo, pp_tr)
+
+        let _ = call4(mut st, vk_get_device_proc_addr(st, dev, "vkCmdBindPipeline"), cb, vulkan_types.VK_PIPELINE_BIND_POINT_COMPUTE.to_u64(), pso, 0u64)
+        let _ = call_stack(mut st, g.rsp, vk_get_device_proc_addr(st, dev, "vkCmdBindDescriptorSets"), cb, vulkan_types.VK_PIPELINE_BIND_POINT_COMPUTE.to_u64(), pl, 0u64, [1u64, p_ds, 0u64, 0u64])
+        let _ = call4(mut st, vk_get_device_proc_addr(st, dev, "vkCmdDispatch"), cb, 4u64, 1u64, 1u64)
+
+        // Second dispatch via vkCmdPushDescriptorSetKHR with AS pNext into out2_buf.
+        let p_pws = rq_write_as_desc_set(mut g, 0u64, tlas, rays_buf, out2_buf)
+        let _ = call4(mut st, vk_get_device_proc_addr(st, dev, "vkCmdBindPipeline"), cb, vulkan_types.VK_PIPELINE_BIND_POINT_COMPUTE.to_u64(), ppso, 0u64)
+        let _ = call_stack(mut st, g.rsp, vk_get_device_proc_addr(st, dev, "vkCmdPushDescriptorSetKHR"), cb, vulkan_types.VK_PIPELINE_BIND_POINT_COMPUTE.to_u64(), ppl, 0u64, [3u64, p_pws])
+        let _ = call4(mut st, vk_get_device_proc_addr(st, dev, "vkCmdDispatch"), cb, 4u64, 1u64, 1u64)
+
+        assert vk_res4(mut st, vk_get_device_proc_addr(st, dev, "vkEndCommandBuffer"), cb, 0u64, 0u64, 0u64) == vulkan_types.VK_SUCCESS
+
+        let p_si = rq_alloc(mut g, 72u64)
+        port_guest_mem.GuestMemSys.wr_u32(p_si + 0u64, vulkan_types.VK_STRUCTURE_TYPE_SUBMIT_INFO)
+        port_guest_mem.GuestMemSys.wr_u32(p_si + 40u64, 1u32)
+        port_guest_mem.GuestMemSys.wr_u64(p_si + 48u64, p_cb)
+        assert vk_res4(mut st, vk_get_device_proc_addr(st, dev, "vkQueueSubmit"), queue, 1u64, p_si, 0u64) == vulkan_types.VK_SUCCESS
+        assert vk_res4(mut st, vk_get_device_proc_addr(st, dev, "vkQueueWaitIdle"), queue, 0u64, 0u64, 0u64) == vulkan_types.VK_SUCCESS
+
+        let op1 = rq_map(mut st, mut g, dev, out_mem, 32u64)
+        assert port_guest_mem.GuestMemSys.rd_u32(op1 + 0u64) == 1u32
+        assert port_guest_mem.GuestMemSys.rd_u32(op1 + 4u64) == 42u32
+        assert port_guest_mem.GuestMemSys.rd_u32(op1 + 8u64) == 0u32
+        assert port_guest_mem.GuestMemSys.rd_u32(op1 + 12u64) == 0xFFFF_FFFFu32
+        assert port_guest_mem.GuestMemSys.rd_u32(op1 + 16u64) == 1u32
+        assert port_guest_mem.GuestMemSys.rd_u32(op1 + 20u64) == 77u32
+        assert port_guest_mem.GuestMemSys.rd_u32(op1 + 24u64) == 0u32
+        assert port_guest_mem.GuestMemSys.rd_u32(op1 + 28u64) == 0xFFFF_FFFFu32
+        let _ = call4(mut st, vk_get_device_proc_addr(st, dev, "vkUnmapMemory"), dev, out_mem, 0u64, 0u64)
+
+        let op2 = rq_map(mut st, mut g, dev, out2_mem, 32u64)
+        assert port_guest_mem.GuestMemSys.rd_u32(op2 + 0u64) == 1u32
+        assert port_guest_mem.GuestMemSys.rd_u32(op2 + 4u64) == 42u32
+        assert port_guest_mem.GuestMemSys.rd_u32(op2 + 8u64) == 0u32
+        assert port_guest_mem.GuestMemSys.rd_u32(op2 + 12u64) == 0xFFFF_FFFFu32
+        assert port_guest_mem.GuestMemSys.rd_u32(op2 + 16u64) == 1u32
+        assert port_guest_mem.GuestMemSys.rd_u32(op2 + 20u64) == 77u32
+        assert port_guest_mem.GuestMemSys.rd_u32(op2 + 24u64) == 0u32
+        assert port_guest_mem.GuestMemSys.rd_u32(op2 + 28u64) == 0xFFFF_FFFFu32
+        let _ = call4(mut st, vk_get_device_proc_addr(st, dev, "vkUnmapMemory"), dev, out2_mem, 0u64, 0u64)
+
+        // Resetting CB reclaims TLAS conversion scratch allocations.
+        assert vk_res4(mut st, vk_get_device_proc_addr(st, dev, "vkResetCommandBuffer"), cb, 0u64, 0u64, 0u64) == vulkan_types.VK_SUCCESS
+        let .Some(.Some(de_after)) = st.devices.get_view(dev) else { assert false; return }
+        assert de_after.tlas_conv_scratch.is_empty()
+    }
+}

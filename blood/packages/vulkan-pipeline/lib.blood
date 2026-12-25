@@ -99,6 +99,9 @@ pub const VK_PIPELINE_STAGE_2_ALL_TRANSFER_BIT: u64 = 1u64 << 12
 pub const VK_PIPELINE_STAGE_2_BOTTOM_OF_PIPE_BIT: u64 = 1u64 << 13
 pub const VK_PIPELINE_STAGE_2_ALL_GRAPHICS_BIT: u64 = 1u64 << 15
 pub const VK_PIPELINE_STAGE_2_ALL_COMMANDS_BIT: u64 = 1u64 << 16
+pub const VK_PIPELINE_STAGE_2_RAY_TRACING_SHADER_BIT_KHR: u64 = 1u64 << 21
+pub const VK_PIPELINE_STAGE_2_ACCELERATION_STRUCTURE_BUILD_BIT_KHR: u64 = 1u64 << 25
+pub const VK_PIPELINE_STAGE_2_ACCELERATION_STRUCTURE_COPY_BIT_KHR: u64 = 1u64 << 28
 pub const VK_PIPELINE_STAGE_2_COPY_BIT: u64 = 1u64 << 32
 pub const VK_PIPELINE_STAGE_2_RESOLVE_BIT: u64 = 1u64 << 33
 pub const VK_PIPELINE_STAGE_2_BLIT_BIT: u64 = 1u64 << 34
@@ -109,7 +112,9 @@ pub const VK_PIPELINE_CACHE_HEADER_VERSION_ONE: u32 = 1
 /// Valid Metal 4 stages for `MTL4RenderCommandEncoder` barriers.
 pub const MTL_RENDER_BARRIER_STAGES: u64 = port_metal4.STAGE_VERTEX | port_metal4.STAGE_FRAGMENT
 /// Valid Metal 4 stages for `MTL4ComputeCommandEncoder` barriers.
-pub const MTL_COMPUTE_BARRIER_STAGES: u64 = port_metal4.STAGE_DISPATCH | port_metal4.STAGE_BLIT
+pub const MTL_COMPUTE_BARRIER_STAGES: u64 = port_metal4.STAGE_DISPATCH
+    | port_metal4.STAGE_BLIT
+    | port_metal4.STAGE_ACCELERATION_STRUCTURE
 /// Union of active Metal 4 render, compute, and blit stages.
 pub const MTL_ALL_ACTIVE_STAGES: u64 = MTL_RENDER_BARRIER_STAGES | MTL_COMPUTE_BARRIER_STAGES
 
@@ -275,8 +280,12 @@ priv fn resolve_vk_stage_mask_to_mtl(mask: u64) -> u64 {
     if (mask & frag_bits) != 0 {
         out |= port_metal4.STAGE_FRAGMENT
     }
-    if (mask & VK_PIPELINE_STAGE_2_COMPUTE_SHADER_BIT) != 0 {
+    if (mask & (VK_PIPELINE_STAGE_2_COMPUTE_SHADER_BIT | VK_PIPELINE_STAGE_2_RAY_TRACING_SHADER_BIT_KHR)) != 0 {
         out |= port_metal4.STAGE_DISPATCH
+    }
+    if (mask & (VK_PIPELINE_STAGE_2_ACCELERATION_STRUCTURE_BUILD_BIT_KHR
+        | VK_PIPELINE_STAGE_2_ACCELERATION_STRUCTURE_COPY_BIT_KHR)) != 0 {
+        out |= port_metal4.STAGE_ACCELERATION_STRUCTURE | port_metal4.STAGE_DISPATCH
     }
     let xfer_bits = VK_PIPELINE_STAGE_2_ALL_TRANSFER_BIT
         | VK_PIPELINE_STAGE_2_COPY_BIT
