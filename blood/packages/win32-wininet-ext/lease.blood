@@ -1,0 +1,85 @@
+// SPDX-License-Identifier: LGPL-2.1-or-later
+// Derived from crates/win32-rt/src/misc/wininet.rs and submodules (adapted
+// from Wine 12.0-rc2 dlls/wininet/{wininet.spec,internet.c,urlcache.c} and
+// include/{wininet,winineti}.h).
+// Copyright 1999 Corel Corporation, 2002 CodeWeavers Inc., 2002 Jaco Greeff,
+// 2002 TransGaming Technologies Inc., 2004 Mike McCormack for CodeWeavers,
+// and the Wine project authors.
+// See THIRD_PARTY_NOTICES.md and LICENSE-LGPL-2.1.
+// Ownership-transfer lease service and unlocked re-entrant dispatcher for
+// `win32_wininet_ext` (slot `0x66`), allowing `PerformOperationOverUrlCacheA`
+// (`#103`, export slot `182`) callbacks to re-enter `DeleteUrlCacheEntryA`
+// without hitting `BUSY re-entrant`.
+namespace win32_wininet_ext
+
+/// Ownership-transfer lease over `WininetExtState` (mirrors `D3dxStateLease`).
+pub service WininetExtStateLease {
+    fn take() -> Option<WininetExtState>
+    fn put(move st: WininetExtState)
+}
+
+/// Outcome of `try_dispatch_unlocked`.
+@derive(Copy)
+pub enum WininetExtUnlockedResult {
+    Handled(u64)
+    StateUnavailable
+    Fallback
+}
+
+priv fn perform_operation_over_url_cache_a_unlocked(
+    pattern_va: u64,
+    flags: u32,
+    mask: u32,
+    group: i64,
+    r1: u64,
+    r2: u64,
+    r3: u64,
+    operation: u64,
+    data: u64,
+) -> WininetExtUnlockedResult needs {
+    port_guest_mem.GuestMemSys, WininetExtHost, WininetExtStateLease
+} {
+    let .Some(st) = WininetExtStateLease.take() else { return .StateUnavailable }
+    if st.destroyed {
+        WininetExtStateLease.put(move st)
+        return .Fallback
+    }
+    let snap_res = take_cache_visit_snapshot(mut st, pattern_va, flags, mask, group, r1, r2, r3, operation)
+    WininetExtStateLease.put(move st)
+    let snap = match snap_res {
+        .Ok(s) => move s
+        .Err(e) => return .Handled(i32_to_rax(fail_err(e)))
+    }
+    let rc = dispatch_cache_visit_snapshot(snap, operation, data)
+    if WininetExtStateLease.take() is .Some(st2) {
+        free_cache_visit_snapshot(mut st2, move snap)
+        WininetExtStateLease.put(move st2)
+    }
+    .Handled(i32_to_rax(rc))
+}
+
+/// Dispatch callback-invoking `win32_wininet_ext` tokens with `WininetExtStateLease`.
+pub fn try_dispatch_unlocked(
+    va: u64,
+    a: Win64Args,
+) -> WininetExtUnlockedResult needs {
+    port_guest_mem.GuestMemSys, WininetExtHost, WininetExtStateLease
+} {
+    let .Some(id) = export_id_from_va(DISPATCH_BASE, DISPATCH_STRIDE, va) else {
+        return .Fallback
+    }
+    if id == 182u32 {
+        return perform_operation_over_url_cache_a_unlocked(
+            a.rcx,
+            a.u32(1u64),
+            a.u32(2u64),
+            a.i64(3u64),
+            a.arg(4u64),
+            a.arg(5u64),
+            a.arg(6u64),
+            a.arg(7u64),
+            a.arg(8u64),
+        )
+    }
+    .Fallback
+}

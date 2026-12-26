@@ -446,42 +446,51 @@ pub fn ni_buffer_packets(mut st: Gaming2State, handle: u64, count: u32, ptr: u64
     S_OK
 }
 
-pub fn ni_process_buffered(mut st: Gaming2State, handle: u64) -> i32 needs { port_guest_mem.GuestMemSys, Gaming2Host } {
+priv fn ni_process_buffered_step(mut st: Gaming2State, handle: u64) -> Result<Vec<NiOutput2>, i32> needs { port_guest_mem.GuestMemSys, Gaming2Host } {
     let outputs: Vec<NiOutput2> = []
     let dpi = Gaming2Host.get_dpi_for_system()
     let dbl = Gaming2Host.get_double_click_time()
     let now_ns = Gaming2Host.monotonic_time_ns()
-    let .Some(ctx) = st.ninput.contexts.remove(handle) else { return E_HANDLE }
+    let .Some(ctx) = st.ninput.contexts.remove(handle) else { return .Err(E_HANDLE) }
     let pkts = std.mem.replace(mut ctx.buffered_packets, [])
     for i in 0u64..pkts.len() {
         let one: [NiPointerInfo; 1] = [pkts[i]]
         ni_process_frame(mut ctx, one, mut outputs, dpi, dbl, now_ns)
     }
     st.ninput.contexts.insert(handle, move ctx)
-    ni_dispatch_outputs(mut st, handle, outputs.view_of())
-    S_OK
+    .Ok(move outputs)
 }
 
-pub fn ni_process_frames(
+pub fn ni_process_buffered(mut st: Gaming2State, handle: u64) -> i32 needs { port_guest_mem.GuestMemSys, Gaming2Host } {
+    match ni_process_buffered_step(mut st, handle) {
+        .Ok(outputs) => {
+            ni_dispatch_outputs(mut st, handle, outputs.view_of())
+            S_OK
+        }
+        .Err(hr) => hr
+    }
+}
+
+priv fn ni_process_frames_step(
     mut st: Gaming2State,
     handle: u64,
     entries_count: u32,
     pointer_count: u32,
     ptr: u64,
-) -> i32 needs { port_guest_mem.GuestMemSys, Gaming2Host } {
-    if handle == 0u64 { return E_HANDLE }
+) -> Result<Vec<NiOutput2>, i32> needs { port_guest_mem.GuestMemSys, Gaming2Host } {
+    if handle == 0u64 { return .Err(E_HANDLE) }
     if entries_count == 0u32 || pointer_count < 1u32 || pointer_count > NI_MAX_TOUCH_COUNT {
-        return E_INVALIDARG
+        return .Err(E_INVALIDARG)
     }
     let width = pointer_count.to_u64()
     let rows = entries_count.to_u64()
-    let .Some(total) = checked_mul_u64(rows, width) else { return E_INVALIDARG }
+    let .Some(total) = checked_mul_u64(rows, width) else { return .Err(E_INVALIDARG) }
     let vhr = validate_guest_elements(ptr, total, NI_POINTER_INFO_SIZE, false)
-    if vhr != S_OK { return vhr }
+    if vhr != S_OK { return .Err(vhr) }
     let dpi = Gaming2Host.get_dpi_for_system()
     let dbl = Gaming2Host.get_double_click_time()
     let now_ns = Gaming2Host.monotonic_time_ns()
-    let .Some(ctx) = st.ninput.contexts.remove(handle) else { return E_HANDLE }
+    let .Some(ctx) = st.ninput.contexts.remove(handle) else { return .Err(E_HANDLE) }
     let packets: Vec<NiPointerInfo> = Vec.with_capacity(total)
     let expected: Set<u32> = Set.new()
     for row in 0u64..rows {
@@ -490,7 +499,7 @@ pub fn ni_process_frames(
             let pkt = ni_rd_pointer_info(ptr + (row * width + col) * NI_POINTER_INFO_SIZE)
             if !seen.insert(pkt.pointer_id) {
                 st.ninput.contexts.insert(handle, move ctx)
-                return E_INVALIDARG
+                return .Err(E_INVALIDARG)
             }
             packets.push(pkt)
         }
@@ -508,7 +517,7 @@ pub fn ni_process_frames(
             }
             if !same {
                 st.ninput.contexts.insert(handle, move ctx)
-                return E_INVALIDARG
+                return .Err(E_INVALIDARG)
             }
         }
     }
@@ -522,20 +531,43 @@ pub fn ni_process_frames(
         ni_process_frame(mut ctx, frame.view_of(), mut outputs, dpi, dbl, now_ns)
     }
     st.ninput.contexts.insert(handle, move ctx)
-    ni_dispatch_outputs(mut st, handle, outputs.view_of())
-    S_OK
+    .Ok(move outputs)
+}
+
+pub fn ni_process_frames(
+    mut st: Gaming2State,
+    handle: u64,
+    entries_count: u32,
+    pointer_count: u32,
+    ptr: u64,
+) -> i32 needs { port_guest_mem.GuestMemSys, Gaming2Host } {
+    match ni_process_frames_step(mut st, handle, entries_count, pointer_count, ptr) {
+        .Ok(outputs) => {
+            ni_dispatch_outputs(mut st, handle, outputs.view_of())
+            S_OK
+        }
+        .Err(hr) => hr
+    }
+}
+
+priv fn ni_process_inertia_step(mut st: Gaming2State, handle: u64) -> Result<Vec<NiOutput2>, i32> needs { port_guest_mem.GuestMemSys, Gaming2Host } {
+    let now_ns = Gaming2Host.monotonic_time_ns()
+    let .Some(ctx) = st.ninput.contexts.remove(handle) else { return .Err(E_HANDLE) }
+    let out_opt = ctx.gesture.tick(now_ns)
+    st.ninput.contexts.insert(handle, move ctx)
+    let outputs: Vec<NiOutput2> = []
+    if out_opt is .Some(out) { outputs.push(out) }
+    .Ok(move outputs)
 }
 
 pub fn ni_process_inertia(mut st: Gaming2State, handle: u64) -> i32 needs { port_guest_mem.GuestMemSys, Gaming2Host } {
-    let now_ns = Gaming2Host.monotonic_time_ns()
-    let .Some(ctx) = st.ninput.contexts.remove(handle) else { return E_HANDLE }
-    let out_opt = ctx.gesture.tick(now_ns)
-    st.ninput.contexts.insert(handle, move ctx)
-    if out_opt is .Some(out) {
-        let arr: [NiOutput2; 1] = [out]
-        ni_dispatch_outputs(mut st, handle, arr)
+    match ni_process_inertia_step(mut st, handle) {
+        .Ok(outputs) => {
+            ni_dispatch_outputs(mut st, handle, outputs.view_of())
+            S_OK
+        }
+        .Err(hr) => hr
     }
-    S_OK
 }
 
 pub fn ni_reset(mut st: Gaming2State, handle: u64) -> i32 needs { Gaming2Host } {
@@ -548,15 +580,24 @@ pub fn ni_reset(mut st: Gaming2State, handle: u64) -> i32 needs { Gaming2Host } 
     S_OK
 }
 
-pub fn ni_stop(mut st: Gaming2State, handle: u64) -> i32 needs { port_guest_mem.GuestMemSys, Gaming2Host } {
+priv fn ni_stop_step(mut st: Gaming2State, handle: u64) -> Result<Vec<NiOutput2>, i32> needs { port_guest_mem.GuestMemSys } {
     let outputs: Vec<NiOutput2> = []
-    let .Some(ctx) = st.ninput.contexts.remove(handle) else { return E_HANDLE }
+    let .Some(ctx) = st.ninput.contexts.remove(handle) else { return .Err(E_HANDLE) }
     let old_g = std.mem.replace(mut ctx.gesture, NiGesture.empty())
     ctx.gesture = ni_gesture_cancel(old_g, mut outputs)
     ctx.buffered_packets.clear()
     st.ninput.contexts.insert(handle, move ctx)
-    ni_dispatch_outputs(mut st, handle, outputs.view_of())
-    S_OK
+    .Ok(move outputs)
+}
+
+pub fn ni_stop(mut st: Gaming2State, handle: u64) -> i32 needs { port_guest_mem.GuestMemSys, Gaming2Host } {
+    match ni_stop_step(mut st, handle) {
+        .Ok(outputs) => {
+            ni_dispatch_outputs(mut st, handle, outputs.view_of())
+            S_OK
+        }
+        .Err(hr) => hr
+    }
 }
 
 pub fn ni_get_state(st: Gaming2State, handle: u64, ptr_info: u64, out_state: u64) -> i32 needs { port_guest_mem.GuestMemSys, Gaming2Host } {
@@ -693,14 +734,13 @@ pub fn ni_set_pivot(mut st: Gaming2State, handle: u64, x: f32, y: f32, radius: f
     S_OK
 }
 
-/// `NINPUT_2502` / ordinal `2502` (`StopWithTimeInteractionContext`).
-pub fn ni_stop_with_time(mut st: Gaming2State, handle: u64, timestamp_us: u64) -> i32 needs { port_guest_mem.GuestMemSys, Gaming2Host } {
+priv fn ni_stop_with_time_step(mut st: Gaming2State, handle: u64, timestamp_us: u64) -> Result<Vec<NiOutput2>, i32> needs { port_guest_mem.GuestMemSys, Gaming2Host } {
     let in_cb = ni_is_in_callback(st, handle)
     let now_ns = Gaming2Host.monotonic_time_ns()
-    let .Some(ctx) = st.ninput.contexts.remove(handle) else { return E_HANDLE }
+    let .Some(ctx) = st.ninput.contexts.remove(handle) else { return .Err(E_HANDLE) }
     if in_cb {
         st.ninput.contexts.insert(handle, move ctx)
-        return E_INTERACTION_CONTEXT_REENTRANT_CALL
+        return .Err(E_INTERACTION_CONTEXT_REENTRANT_CALL)
     }
     let outputs: Vec<NiOutput2> = []
     match ctx.gesture.tick_guest(low_u32(timestamp_us / 1000u64), now_ns) {
@@ -718,13 +758,23 @@ pub fn ni_stop_with_time(mut st: Gaming2State, handle: u64, timestamp_us: u64) -
         }
         .Err(_) => {
             st.ninput.contexts.insert(handle, move ctx)
-            return E_INTERACTION_CONTEXT_OUT_OF_ORDER_TIMESTAMP
+            return .Err(E_INTERACTION_CONTEXT_OUT_OF_ORDER_TIMESTAMP)
         }
     }
     ctx.buffered_packets.clear()
     st.ninput.contexts.insert(handle, move ctx)
-    ni_dispatch_outputs(mut st, handle, outputs.view_of())
-    S_OK
+    .Ok(move outputs)
+}
+
+/// `NINPUT_2502` / ordinal `2502` (`StopWithTimeInteractionContext`).
+pub fn ni_stop_with_time(mut st: Gaming2State, handle: u64, timestamp_us: u64) -> i32 needs { port_guest_mem.GuestMemSys, Gaming2Host } {
+    match ni_stop_with_time_step(mut st, handle, timestamp_us) {
+        .Ok(outputs) => {
+            ni_dispatch_outputs(mut st, handle, outputs.view_of())
+            S_OK
+        }
+        .Err(hr) => hr
+    }
 }
 
 // --- Retail ordinal-only exports (#2500, #2501, #2503, #2504, #2505) ---
@@ -763,29 +813,39 @@ pub fn ni_get_inertia_end(
     S_OK
 }
 
+priv fn ni_process_inertia_with_time_step(
+    mut st: Gaming2State,
+    handle: u64,
+    timestamp_us: u64,
+) -> Result<Vec<NiOutput2>, i32> needs { port_guest_mem.GuestMemSys, Gaming2Host } {
+    if handle == 0u64 { return .Err(E_HANDLE) }
+    let in_cb = ni_is_in_callback(st, handle)
+    let now_ns = Gaming2Host.monotonic_time_ns()
+    let .Some(ctx) = st.ninput.contexts.remove(handle) else { return .Err(E_HANDLE) }
+    if in_cb {
+        st.ninput.contexts.insert(handle, move ctx)
+        return .Err(E_INTERACTION_CONTEXT_REENTRANT_CALL)
+    }
+    let res = ctx.gesture.tick_guest(low_u32(timestamp_us / 1000u64), now_ns)
+    st.ninput.contexts.insert(handle, move ctx)
+    match res {
+        .Ok(.Some(out)) => .Ok([out])
+        .Ok(.None) => .Ok([])
+        .Err(_) => .Err(E_INTERACTION_CONTEXT_OUT_OF_ORDER_TIMESTAMP)
+    }
+}
+
 pub fn ni_process_inertia_with_time(
     mut st: Gaming2State,
     handle: u64,
     timestamp_us: u64,
 ) -> i32 needs { port_guest_mem.GuestMemSys, Gaming2Host } {
-    if handle == 0u64 { return E_HANDLE }
-    let in_cb = ni_is_in_callback(st, handle)
-    let now_ns = Gaming2Host.monotonic_time_ns()
-    let .Some(ctx) = st.ninput.contexts.remove(handle) else { return E_HANDLE }
-    if in_cb {
-        st.ninput.contexts.insert(handle, move ctx)
-        return E_INTERACTION_CONTEXT_REENTRANT_CALL
-    }
-    let res = ctx.gesture.tick_guest(low_u32(timestamp_us / 1000u64), now_ns)
-    st.ninput.contexts.insert(handle, move ctx)
-    match res {
-        .Ok(.Some(out)) => {
-            let arr: [NiOutput2; 1] = [out]
-            ni_dispatch_outputs(mut st, handle, arr)
+    match ni_process_inertia_with_time_step(mut st, handle, timestamp_us) {
+        .Ok(outputs) => {
+            ni_dispatch_outputs(mut st, handle, outputs.view_of())
             S_OK
         }
-        .Ok(.None) => S_OK
-        .Err(_) => E_INTERACTION_CONTEXT_OUT_OF_ORDER_TIMESTAMP
+        .Err(hr) => hr
     }
 }
 

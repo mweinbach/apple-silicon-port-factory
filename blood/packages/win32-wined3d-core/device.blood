@@ -243,7 +243,7 @@ priv fn device_sub_allocated(mut st: Wined3dCoreState, dev: u64, delta: u64) {
 // Exported Win64 functions (36)
 // ---------------------------------------------------------------------------
 
-priv fn wined3d_device_create_impl(
+priv fn wined3d_device_create_prepare(
     mut st: Wined3dCoreState,
     root: u64,
     adapter: u64,
@@ -255,28 +255,28 @@ priv fn wined3d_device_create_impl(
     count: u32,
     parent_va: u64,
     dst: u64,
-) -> i32 needs { port_guest_mem.GuestMemSys, Wined3dCoreHost } {
+) -> Result<(u64, DeviceParent), i32> needs { port_guest_mem.GuestMemSys, Wined3dCoreHost } {
     let align_u = if alignment == 0u8 { 1u32 } else { alignment.to_u32() }
     if !Wined3dCoreHost.ext_owns_adapter(root, adapter)
         || !in_range(kind, 1u32, 4u32)
         || !output_ok(dst, 8u64)
         || !is_pow2_u32(align_u)
     {
-        return D3DERR_INVALIDCALL
+        return .Err(D3DERR_INVALIDCALL)
     }
     let level = match select_level(levels_va, count) {
         .Ok(v) => v
-        .Err(e) => return e
+        .Err(e) => return .Err(e)
     }
     let parent = if parent_va == 0u64 {
         DeviceParent {}
     } else {
-        let .Some(ops_ptr) = rd_u64_checked(parent_va) else { return D3DERR_INVALIDCALL }
-        let .Some(ops_v) = rd_u64_vec_checked(ops_ptr, 4u32, 4u32) else { return D3DERR_INVALIDCALL }
+        let .Some(ops_ptr) = rd_u64_checked(parent_va) else { return .Err(D3DERR_INVALIDCALL) }
+        let .Some(ops_v) = rd_u64_vec_checked(ops_ptr, 4u32, 4u32) else { return .Err(D3DERR_INVALIDCALL) }
         DeviceParent { addr: parent_va, ops: [ops_v[0u64], ops_v[1u64], ops_v[2u64], ops_v[3u64]] }
     }
     if Wined3dCoreHost.ext_retain(OBJ_ROOT, root) == 0u32 {
-        return D3DERR_INVALIDCALL
+        return .Err(D3DERR_INVALIDCALL)
     }
     let ctx_h = create_context_internal(mut st, 0u64, level, false)
     let dev_h = alloc_handle(mut st)
@@ -311,8 +311,29 @@ priv fn wined3d_device_create_impl(
         }
     }
     wr_u64_checked(dst, dev_h)
-    device_parent_notify(parent, 0u64, dev_h)
-    S_OK
+    .Ok((dev_h, parent))
+}
+
+priv fn wined3d_device_create_impl(
+    mut st: Wined3dCoreState,
+    root: u64,
+    adapter: u64,
+    kind: u32,
+    window: u64,
+    flags: u32,
+    alignment: u8,
+    levels_va: u64,
+    count: u32,
+    parent_va: u64,
+    dst: u64,
+) -> i32 needs { port_guest_mem.GuestMemSys, Wined3dCoreHost } {
+    match wined3d_device_create_prepare(mut st, root, adapter, kind, window, flags, alignment, levels_va, count, parent_va, dst) {
+        .Ok((dev_h, parent)) => {
+            device_parent_notify(parent, 0u64, dev_h)
+            S_OK
+        }
+        .Err(hr) => hr
+    }
 }
 
 priv fn wined3d_device_get_wined3d_impl(st: Wined3dCoreState, dev: u64) -> u64 {

@@ -1,0 +1,133 @@
+// SPDX-License-Identifier: LGPL-2.1-or-later
+// Derived from crates/win32-rt/src/misc/{evr,mfmediaengine,mfplay,resampledmo,
+// winegstreamer,wmasf,wmvdecod}.rs, evr/retail.rs, and winegstreamer/video/*.rs.
+// Upstream Wine 11.23 / 12.0-rc2 dlls/{evr,mfmediaengine,mfplay,resampledmo,
+// winegstreamer,wmasf,wmvdecod}/ (LGPL-2.1-or-later).
+// See LICENSE-LGPL-2.1 and THIRD_PARTY_NOTICES.md.
+// Focused re-entrancy unit tests for `win32_t3_mf_codecs_3` lease dispatch (`lease.blood`).
+namespace win32_t3_mf_codecs_3
+
+priv struct LtSlot {
+    st: Option<MfCodecs3State>
+}
+
+@derive(Copy)
+priv struct LtProbe {
+    hits: u64
+    reentered: u64
+    blocked: u64
+    extra: u64
+}
+
+priv layer LtLease(
+    move cell: std.sync.Shared<std.sync.Mutex<LtSlot>>,
+): MfCodecs3StateLease {
+    fn take() -> Option<MfCodecs3State> {
+        std.sync.Shared.with_mutex(cell) { mut s => std.mem.replace(mut s.st, .None) }
+    }
+    fn put(move st: MfCodecs3State) {
+        std.sync.Shared.with_mutex(cell) { mut s => s.st = .Some(move st) }
+    }
+}
+
+priv fn lt_probe_new() -> LtProbe {
+    LtProbe { hits: 0u64, reentered: 0u64, blocked: 0u64, extra: 0u64 }
+}
+
+priv layer LtProbeHost(
+    move probe: std.sync.Shared<std.sync.Mutex<LtProbe>>,
+): MfCodecs3Host needs { MfCodecs3Host, MfCodecs3StateLease } {
+    fn is_accessible(addr: u64, len: u64, write: bool) -> bool { MfCodecs3Host.is_accessible(addr, len, write) }
+    fn is_valid_com_slot(obj_va: u64, slot: u32) -> bool { MfCodecs3Host.is_valid_com_slot(obj_va, slot) }
+    fn call_com(obj_va: u64, slot: u32, a0: u64, a1: u64, a2: u64, a3: u64, a4: u64, a5: u64) -> Option<u64> {
+        std.sync.Shared.with_mutex(probe) { mut p => p.hits += 1u64 }
+        if MfCodecs3StateLease.take() is .Some(st) {
+            MfCodecs3StateLease.put(move st)
+            std.sync.Shared.with_mutex(probe) { mut p => p.reentered += 1u64 }
+        } else {
+            std.sync.Shared.with_mutex(probe) { mut p => p.blocked += 1u64 }
+        }
+        MfCodecs3Host.call_com(obj_va, slot, a0, a1, a2, a3, a4, a5)
+    }
+    fn call_com_xmm2(obj_va: u64, slot: u32, a0: u64, a1: u64, xmm2_bits: u64) -> Option<u64> { MfCodecs3Host.call_com_xmm2(obj_va, slot, a0, a1, xmm2_bits) }
+    fn co_task_mem_alloc(bytes: u64) -> u64 { MfCodecs3Host.co_task_mem_alloc(bytes) }
+    fn co_task_mem_free(ptr: u64) { MfCodecs3Host.co_task_mem_free(ptr) }
+    fn sys_alloc_string(text: str) -> u64 { MfCodecs3Host.sys_alloc_string(text) }
+    fn sys_free_string(bstr: u64) { MfCodecs3Host.sys_free_string(bstr) }
+    fn mf_create_attributes(initial_size: u32) -> (i32, u64) { MfCodecs3Host.mf_create_attributes(initial_size) }
+    fn mf_create_media_type() -> (i32, u64) { MfCodecs3Host.mf_create_media_type() }
+    fn mf_create_video_media_type_from_subtype(subtype: port_bytes.Guid) -> (i32, u64) { MfCodecs3Host.mf_create_video_media_type_from_subtype(subtype) }
+    fn mf_create_video_media_type_from_vih2(header_va: u64, size: u32, flags: u64, subtype_va: u64, out_va: u64) -> i32 { MfCodecs3Host.mf_create_video_media_type_from_vih2(header_va, size, flags, subtype_va, out_va) }
+    fn mf_create_sample() -> (i32, u64) { MfCodecs3Host.mf_create_sample() }
+    fn mf_create_memory_buffer(max_len: u32) -> (i32, u64) { MfCodecs3Host.mf_create_memory_buffer(max_len) }
+    fn mf_create_dxgi_surface_buffer(riid: port_bytes.Guid, surface_va: u64, subresource: u32, bottom_up: bool,) -> (i32, u64) { MfCodecs3Host.mf_create_dxgi_surface_buffer(riid, surface_va, subresource, bottom_up) }
+    fn mf_create_dx_surface_buffer(riid: port_bytes.Guid, surface_va: u64, bottom_up: bool,) -> (i32, u64) { MfCodecs3Host.mf_create_dx_surface_buffer(riid, surface_va, bottom_up) }
+    fn mf_create_dxgi_device_manager() -> (i32, u32, u64) { MfCodecs3Host.mf_create_dxgi_device_manager() }
+    fn mf_create_async_result(punk_obj: u64, p_callback: u64, punk_state: u64) -> (i32, u64) { MfCodecs3Host.mf_create_async_result(punk_obj, p_callback, punk_state) }
+    fn mf_invoke_callback(p_async_result: u64) -> i32 { MfCodecs3Host.mf_invoke_callback(p_async_result) }
+    fn mf_create_video_sample_allocator(riid_va: u64, out_va: u64) -> i32 { MfCodecs3Host.mf_create_video_sample_allocator(riid_va, out_va) }
+    fn mfplat_recycle_sample_lease(lease_id: u64, sample_va: u64) -> bool { MfCodecs3Host.mfplat_recycle_sample_lease(lease_id, sample_va) }
+    fn mf_get_stride_for_bih(fourcc: u32, width: u32) -> (i32, i32) { MfCodecs3Host.mf_get_stride_for_bih(fourcc, width) }
+    fn mf_get_plane_size(fourcc: u32, width: u32, height: u32) -> (i32, u32) { MfCodecs3Host.mf_get_plane_size(fourcc, width, height) }
+    fn mf_calculate_image_size(subtype: port_bytes.Guid, width: u32, height: u32) -> (i32, u32) { MfCodecs3Host.mf_calculate_image_size(subtype, width, height) }
+    fn mf_copy_image(dst_va: u64, dst_stride: i32, src_va: u64, src_stride: i32, width_bytes: u32, lines: u32) -> i32 { MfCodecs3Host.mf_copy_image(dst_va, dst_stride, src_va, src_stride, width_bytes, lines) }
+    fn mf_init_media_type_from_wfx(mt_va: u64, wfx: [u8]) -> i32 { MfCodecs3Host.mf_init_media_type_from_wfx(mt_va, wfx) }
+    fn mf_create_wfx_from_media_type(mt_va: u64) -> Result<Vec<u8>, i32> { MfCodecs3Host.mf_create_wfx_from_media_type(mt_va) }
+    fn dmo_register_resampler(name: str, clsid: port_bytes.Guid, category: port_bytes.Guid) -> i32 { MfCodecs3Host.dmo_register_resampler(name, clsid, category) }
+    fn dmo_unregister_resampler(clsid: port_bytes.Guid, category: port_bytes.Guid) -> i32 { MfCodecs3Host.dmo_unregister_resampler(clsid, category) }
+    fn read_win_file(win_path: str) -> Option<Vec<u8>> { MfCodecs3Host.read_win_file(win_path) }
+    fn wmvcore_create_wine_sync_reader(outer_va: u64, out_va: u64) -> i32 { MfCodecs3Host.wmvcore_create_wine_sync_reader(outer_va, out_va) }
+    fn wmadmod_create_wine_decoder(outer_va: u64, iid: port_bytes.Guid, out_va: u64) -> i32 { MfCodecs3Host.wmadmod_create_wine_decoder(outer_va, iid, out_va) }
+    fn iv50_decoder_open(width: u32, height: u32) -> Result<u64, i32> { MfCodecs3Host.iv50_decoder_open(width, height) }
+    fn iv50_decoder_submit(handle: u64, packet: [u8], has_pts: bool, pts: i64,) -> Result<Option<(u32, u32) >, i32> { MfCodecs3Host.iv50_decoder_submit(handle, packet, has_pts, pts) }
+    fn iv50_decoder_render(handle: u64, width: u32, height: u32, av_format: i32, subtype: port_bytes.Guid, stride: i32, row_bytes: u32, total_bytes: u32) -> Result<Vec<u8>, i32> { MfCodecs3Host.iv50_decoder_render(handle, width, height, av_format, subtype, stride, row_bytes, total_bytes) }
+    fn iv50_decoder_consume(handle: u64) { MfCodecs3Host.iv50_decoder_consume(handle) }
+    fn iv50_decoder_close(handle: u64) { MfCodecs3Host.iv50_decoder_close(handle) }
+}
+
+test "mf_codecs_3 lease dispatch fallback busy and presenter2 outer reentrancy" {
+    provide { port_guest_mem.GuestMemSys } {
+        let .Ok(cfg) = (try port_guest_mem.vm_alloc(0u64, 0x10000u64, port_guest_mem.PROT_RW, false)) else {
+            assert false; return
+        }
+        defer { let _ = (try port_guest_mem.vm_free(cfg, 0x10000u64)).is_ok() }
+        mk_init(cfg)
+        let s = mk_alloc(cfg, 256u64)
+        let pp = mk_alloc(cfg, 64u64)
+        let outer = mk_new_obj(cfg, MK_OUTER, 32u64)
+        mk_wr(cfg, 0x30u64, outer)
+        let .Ok(st) = (try MfCodecs3State.new()) else { assert false; return }
+        let slot = std.sync.Shared.new_mutex(LtSlot { st: .None })
+        defer std.sync.Shared.release_mutex(move slot)
+        let probe = std.sync.Shared.new_mutex(lt_probe_new())
+        defer std.sync.Shared.release_mutex(move probe)
+        let lref = slot.share()
+        provide { MockHost(cfg), LtLease(move lref) } {
+            guest_wr_guid(s, IID_IDIRECT3D_DEVICE9)
+            guest_wr_guid(s + 16u64, IID_IUNKNOWN)
+            assert t_hr(t_exp(mut st, "evr.dll", "MFCreateVideoPresenter2", Win64Args.from_regs(outer, s, s + 16u64, pp, 0u64))) == S_OK
+            let p2_unk = guest_rd_u64(pp) ?? 0u64
+            guest_wr_guid(s + 16u64, IID_IMF_VIDEO_PRESENTER)
+            assert t_hr(t_call(mut st, p2_unk, 0u64, Win64Args.from_regs(p2_unk, s + 16u64, pp + 8u64, 0u64, 0u64))) == S_OK
+            let p2_pres = guest_rd_u64(pp + 8u64) ?? 0u64
+            let addref_va = t_slot_fn(p2_pres, 1u64)
+
+            assert try_dispatch_unlocked(0xFFFF_4000_0000_0000u64, Win64Args.default()) is .Fallback
+            assert try_dispatch_unlocked(DISPATCH_BASE, Win64Args.default()) is .Fallback
+            assert try_dispatch_unlocked(addref_va, Win64Args.from_regs(p2_pres, 0u64, 0u64, 0u64, 0u64)) is .StateUnavailable
+
+            std.sync.Shared.with_mutex(slot) { mut c => c.st = .Some(move st) }
+            let pref = probe.share()
+            provide { LtProbeHost(move pref) } {
+                let r = try_dispatch_unlocked(addref_va, Win64Args.from_regs(p2_pres, 0u64, 0u64, 0u64, 0u64))
+                assert r is .Handled(_)
+            }
+            let (hits, re, blk) = std.sync.Shared.with_mutex(probe) { p => (p.hits, p.reentered, p.blocked) }
+            assert hits >= 1u64 && re == hits && blk == 0u64
+            let .Some(st_end) = std.sync.Shared.with_mutex(slot) { mut c => std.mem.replace(mut c.st, .None) } else {
+                assert false; return
+            }
+            st_end.destroy_with_host()
+        }
+    }
+}

@@ -1,0 +1,172 @@
+// SPDX-License-Identifier: LGPL-2.1-or-later
+// Ported from crates/win32-rt/src/misc/wined3d.rs and owned submodules
+// (adapted from Wine 12 include/wine/wined3d.h, dlls/wined3d/, and libs/vkd3d/;
+// LGPL-2.1-or-later).
+// Copyright 2002-2003 The wine-d3d team
+// Copyright 2002-2005 Jason Edmeades, Raphael Junqueira
+// Copyright 2006-2015 Stefan Dösinger, Henri Verbeet for CodeWeavers
+// Copyright 2016-2017 Józef Kucia for CodeWeavers
+// See THIRD_PARTY_NOTICES.md and LICENSE-LGPL-2.1.
+// Focused re-entrancy unit tests for `win32_wined3d_core` lease dispatch (`lease.blood`).
+namespace win32_wined3d_core
+
+priv struct LtSlot {
+    st: Option<Wined3dCoreState>
+}
+
+@derive(Copy)
+priv struct LtProbe {
+    hits: u64
+    reentered: u64
+    blocked: u64
+    extra: u64
+}
+
+priv layer LtLease(
+    move cell: std.sync.Shared<std.sync.Mutex<LtSlot>>,
+): Wined3dCoreStateLease {
+    fn take() -> Option<Wined3dCoreState> {
+        std.sync.Shared.with_mutex(cell) { mut s => std.mem.replace(mut s.st, .None) }
+    }
+    fn put(move st: Wined3dCoreState) {
+        std.sync.Shared.with_mutex(cell) { mut s => s.st = .Some(move st) }
+    }
+}
+
+priv fn lt_probe_new() -> LtProbe {
+    LtProbe { hits: 0u64, reentered: 0u64, blocked: 0u64, extra: 0u64 }
+}
+
+priv layer LtProbeHost(
+    move probe: std.sync.Shared<std.sync.Mutex<LtProbe>>,
+): Wined3dCoreHost needs { Wined3dCoreHost, Wined3dCoreStateLease, port_guest_mem.GuestMemSys } {
+    fn is_accessible(addr: u64, len: u64, write: bool) -> bool { Wined3dCoreHost.is_accessible(addr, len, write) }
+    fn call_guest(fn_va: u64, a0: u64, a1: u64, a2: u64, a3: u64, a4: u64, a5: u64) -> Option<u64> {
+        if fn_va == M_CB_DEV_OP0 {
+            std.sync.Shared.with_mutex(probe) { mut p => p.hits += 1u64 }
+            if Wined3dCoreStateLease.take() is .Some(st) {
+                let rc = t_call_host(mut st, "wined3d_device_incref", t_args4(a1, 0u64, 0u64, 0u64)).rax
+                let _ = t_call_host(mut st, "wined3d_device_decref", t_args4(a1, 0u64, 0u64, 0u64))
+                Wined3dCoreStateLease.put(move st)
+                std.sync.Shared.with_mutex(probe) { mut p =>
+                    p.reentered += 1u64
+                    if rc == 2u64 { p.extra += 1u64 }
+                }
+            } else {
+                std.sync.Shared.with_mutex(probe) { mut p => p.blocked += 1u64 }
+            }
+        }
+        Wined3dCoreHost.call_guest(fn_va, a0, a1, a2, a3, a4, a5)
+    }
+    fn ext_is(kind: u32, handle: u64) -> bool { Wined3dCoreHost.ext_is(kind, handle) }
+    fn ext_retain(kind: u32, handle: u64) -> u32 { Wined3dCoreHost.ext_retain(kind, handle) }
+    fn ext_release(kind: u32, handle: u64) -> u32 { Wined3dCoreHost.ext_release(kind, handle) }
+    fn ext_owns_adapter(root: u64, adapter: u64) -> bool { Wined3dCoreHost.ext_owns_adapter(root, adapter) }
+    fn ext_root_flags(root: u64) -> Option<u32> { Wined3dCoreHost.ext_root_flags(root) }
+    fn ext_root_insert_window(root: u64, hwnd: u64, dev: u64, flags: u32) -> bool { Wined3dCoreHost.ext_root_insert_window(root, hwnd, dev, flags) }
+    fn ext_root_clear_windows(root: u64) { Wined3dCoreHost.ext_root_clear_windows(root) }
+    fn ext_output_get_adapter(output: u64) -> u64 { Wined3dCoreHost.ext_output_get_adapter(output) }
+    fn ext_output_get_mode_count(output: u64, format: u32, flags: u32, scanline: u32) -> u32 { Wined3dCoreHost.ext_output_get_mode_count(output, format, flags, scanline) }
+    fn ext_output_get_display_mode(output: u64, mode_va: u64, rotation_va: u64) -> i32 { Wined3dCoreHost.ext_output_get_display_mode(output, mode_va, rotation_va) }
+    fn ext_output_get_raster_status(output: u64, status_va: u64) -> i32 { Wined3dCoreHost.ext_output_get_raster_status(output, status_va) }
+    fn ext_output_gamma(output: u64, ramp_va: u64, set: bool) -> i32 { Wined3dCoreHost.ext_output_gamma(output, ramp_va, set) }
+    fn ext_get_device_caps(adapter: u64, kind: u32, dst_va: u64) -> i32 { Wined3dCoreHost.ext_get_device_caps(adapter, kind, dst_va) }
+    fn ext_decl_info(decl: u64) -> HostDeclInfo { Wined3dCoreHost.ext_decl_info(decl) }
+    fn ext_shader_info(shader: u64) -> HostShaderInfo { Wined3dCoreHost.ext_shader_info(shader) }
+    fn ext_view_info(kind: u32, view: u64) -> HostViewInfo { Wined3dCoreHost.ext_view_info(kind, view) }
+    fn ext_uav_set_counter(view: u64, value: u32) -> i32 { Wined3dCoreHost.ext_uav_set_counter(view, value) }
+    fn ext_create_rtv_from_sub(resource: u64, index: u32) -> HostCreateResult { Wined3dCoreHost.ext_create_rtv_from_sub(resource, index) }
+    fn ext_acquire_identity_srv(texture: u64) -> u64 { Wined3dCoreHost.ext_acquire_identity_srv(texture) }
+    fn ext_palette_colors(palette: u64) -> Option<Vec<u8>> { Wined3dCoreHost.ext_palette_colors(palette) }
+    fn ext_chain_state_create(root: u64, desc: ChainDesc, window: u64, parent: u64) -> HostChainStateCreate { Wined3dCoreHost.ext_chain_state_create(root, desc, window, parent) }
+    fn ext_chain_state_info(state: u64) -> HostChainStateInfo { Wined3dCoreHost.ext_chain_state_info(state) }
+    fn ext_chain_state_set_desc(state: u64, desc: ChainDesc) -> bool { Wined3dCoreHost.ext_chain_state_set_desc(state, desc) }
+    fn ext_chain_state_set_fullscreen(state: u64, desc: ChainDesc, mode_va: u64) -> i32 { Wined3dCoreHost.ext_chain_state_set_fullscreen(state, desc, mode_va) }
+    fn ext_clear_device(device: u64, count: u32, rects_va: u64, flags: u32, color: [f32; 4], z: f32, stencil: u32) -> i32 { Wined3dCoreHost.ext_clear_device(device, count, rects_va, flags, color, z, stencil) }
+    fn ext_run_command(cmd_id: u64) -> i32 { Wined3dCoreHost.ext_run_command(cmd_id) }
+    fn ext_retain_command(cmd_id: u64) { Wined3dCoreHost.ext_retain_command(cmd_id) }
+    fn ext_release_command(cmd_id: u64) { Wined3dCoreHost.ext_release_command(cmd_id) }
+    fn vk_dispose_foreign(kind: u32, addr: u64) { Wined3dCoreHost.vk_dispose_foreign(kind, addr) }
+    fn interrupt_time_100ns() -> u64 { Wined3dCoreHost.interrupt_time_100ns() }
+    fn dynamic_vram_budget() -> HostVramBudget { Wined3dCoreHost.dynamic_vram_budget() }
+    fn window_exists(hwnd: u64) -> bool { Wined3dCoreHost.window_exists(hwnd) }
+    fn window_is_window(hwnd: u64) -> bool { Wined3dCoreHost.window_is_window(hwnd) }
+    fn window_client_rect(hwnd: u64) -> Option<Rect> { Wined3dCoreHost.window_client_rect(hwnd) }
+    fn window_set_pos(hwnd: u64, x: i32, y: i32, w: i32, h: i32, flags: u32) { Wined3dCoreHost.window_set_pos(hwnd, x, y, w, h, flags) }
+    fn window_map_points_to_screen(hwnd: u64, rect: Rect) -> Rect { Wined3dCoreHost.window_map_points_to_screen(hwnd, rect) }
+    fn set_window_subclass(hwnd: u64, proc_va: u64, key: u64, ref_data: u64) -> i32 { Wined3dCoreHost.set_window_subclass(hwnd, proc_va, key, ref_data) }
+    fn remove_window_subclass(hwnd: u64, proc_va: u64, key: u64) -> i32 { Wined3dCoreHost.remove_window_subclass(hwnd, proc_va, key) }
+    fn def_subclass_proc(hwnd: u64, msg: u32, w: u64, l: i64) -> i64 { Wined3dCoreHost.def_subclass_proc(hwnd, msg, w, l) }
+    fn cursor_pos() -> HostPoint { Wined3dCoreHost.cursor_pos() }
+    fn set_cursor_pos(x: i32, y: i32) { Wined3dCoreHost.set_cursor_pos(x, y) }
+    fn set_cursor(handle: u64) { Wined3dCoreHost.set_cursor(handle) }
+    fn destroy_cursor(handle: u64) { Wined3dCoreHost.destroy_cursor(handle) }
+    fn create_bgra_cursor(w: u32, h: u32, x_hotspot: u32, y_hotspot: u32, bgra_va: u64) -> HostCreateResult { Wined3dCoreHost.create_bgra_cursor(w, h, x_hotspot, y_hotspot, bgra_va) }
+    fn destroy_external_surface_dc(dc: u64, bitmap: u64) { Wined3dCoreHost.destroy_external_surface_dc(dc, bitmap) }
+    fn create_semaphore(initial: i32, maximum: i32) -> u64 { Wined3dCoreHost.create_semaphore(initial, maximum) }
+    fn duplicate_handle(handle: u64) -> u64 { Wined3dCoreHost.duplicate_handle(handle) }
+    fn wait_single_object(handle: u64, timeout_ms: u32) -> u32 { Wined3dCoreHost.wait_single_object(handle, timeout_ms) }
+    fn release_semaphore(handle: u64, count: i32) -> bool { Wined3dCoreHost.release_semaphore(handle, count) }
+    fn close_win32_handle(handle: u64) { Wined3dCoreHost.close_win32_handle(handle) }
+    fn present_rgba(hwnd: u64, client: Rect, dst: Rect, w: u32, h: u32, pixels: [u8], interval: u32) -> i32 { Wined3dCoreHost.present_rgba(hwnd, client, dst, w, h, pixels, interval) }
+    fn d3d_preprocess(source: u64, size: u64, name: u64, defines: u64, include: u64, code: u64, messages: u64) -> i32 { Wined3dCoreHost.d3d_preprocess(source, size, name, defines, include, code, messages) }
+    fn d3d_compile2(source: u64, size: u64, name: u64, defines: u64, include: u64, entry: u64, target: u64, flags: u32, effects: u64, sec_flags: u64, sec: u64, sec_size: u64, code: u64, messages: u64) -> i32 { Wined3dCoreHost.d3d_compile2(source, size, name, defines, include, entry, target, flags, effects, sec_flags, sec, sec_size, code, messages) }
+    fn d3d_compile2_fx_legacy(source: u64, size: u64, name: u64, defines: u64, include: u64, profile: str, flags: u32, effects: u32) -> HostBlobResult { Wined3dCoreHost.d3d_compile2_fx_legacy(source, size, name, defines, include, profile, flags, effects) }
+    fn d3d_make_error_blob(msg: str) -> u64 { Wined3dCoreHost.d3d_make_error_blob(msg) }
+    fn d3d_reflect(version: u32, data: u64, size: u64, iid: u64, dst: u64) -> i32 { Wined3dCoreHost.d3d_reflect(version, data, size, iid, dst) }
+    fn d3d12_serialize_root_sig(desc: u64, version: u32, dst: u64, err: u64) -> i32 { Wined3dCoreHost.d3d12_serialize_root_sig(desc, version, dst, err) }
+    fn d3d12_serialize_versioned_root_sig(desc: u64, dst: u64, err: u64) -> i32 { Wined3dCoreHost.d3d12_serialize_versioned_root_sig(desc, dst, err) }
+    fn d3d12_create_root_sig_deserializer(data: u64, size: u64, iid: u64, dst: u64, versioned: bool) -> i32 { Wined3dCoreHost.d3d12_create_root_sig_deserializer(data, size, iid, dst, versioned) }
+    fn supports_hlsl_to_msl() -> bool { Wined3dCoreHost.supports_hlsl_to_msl() }
+    fn hlsl_preprocess(source: [u8], name: str, macros: Vec<HostMacro>, include_va: u64) -> HostShaderBytes { Wined3dCoreHost.hlsl_preprocess(source, name, macros, include_va) }
+    fn hlsl_compile(text: [u8], name: str, entry: str, profile: str, flags: u32, effect_flags: u32, backward_compat: bool) -> HostShaderBytes { Wined3dCoreHost.hlsl_compile(text, name, entry, profile, flags, effect_flags, backward_compat) }
+    fn translate_shader(source_type: u32, bytes: [u8]) -> HostShaderBytes { Wined3dCoreHost.translate_shader(source_type, bytes) }
+    fn vk_enumerate_instance_extensions() -> HostVkExtensions { Wined3dCoreHost.vk_enumerate_instance_extensions() }
+    fn vk_enumerate_instance_version() -> HostVkVersion { Wined3dCoreHost.vk_enumerate_instance_version() }
+    fn vk_create_instance(has_app: bool, app_name: [u8], app_ver: u32, engine_name: [u8], engine_ver: u32, api_ver: u32, exts: Vec<Vec<u8>>) -> HostCreateResult { Wined3dCoreHost.vk_create_instance(has_app, app_name, app_ver, engine_name, engine_ver, api_ver, exts) }
+    fn vk_destroy_instance(handle: u64) { Wined3dCoreHost.vk_destroy_instance(handle) }
+}
+
+test "wined3d_core lease dispatch fallback busy and device_created reentrancy" {
+    provide { port_guest_mem.GuestMemSys } {
+        let st = new()
+        let ctrl = t_buf(mut st, 256u64)
+        let levels = t_buf(mut st, 4u64)
+        guest_wr_u32(levels, NO3D_FEATURE_LEVEL)
+        let ops = t_buf(mut st, 32u64)
+        guest_wr_u64(ops, M_CB_DEV_OP0)
+        guest_wr_u64(ops + 8u64, M_CB_DEV_OP1)
+        guest_wr_u64(ops + 16u64, M_CB_DEV_OP2)
+        guest_wr_u64(ops + 24u64, M_CB_DEV_OP3)
+        let parent = t_buf(mut st, 8u64)
+        guest_wr_u64(parent, ops)
+        let dst = t_buf(mut st, 8u64)
+        let a_create = t_args_n(mut st, M_ROOT, M_ADAPTER, 1u64, M_HWND, [0u64, 16u64, levels, 1u64, parent, dst])
+
+        let slot = std.sync.Shared.new_mutex(LtSlot { st: .None })
+        defer std.sync.Shared.release_mutex(move slot)
+        let probe = std.sync.Shared.new_mutex(lt_probe_new())
+        defer std.sync.Shared.release_mutex(move probe)
+        let lref = slot.share()
+        provide { MockWined3dHost(ctrl), LtLease(move lref) } {
+            let va_create = DISPATCH_BASE + 84u64 * DISPATCH_STRIDE
+            let va_other = DISPATCH_BASE + 0u64 * DISPATCH_STRIDE
+            assert try_dispatch_unlocked(0xFFFF_4000_0000_0000u64, a_create) is .Fallback
+            assert try_dispatch_unlocked(va_other, a_create) is .Fallback
+            assert try_dispatch_unlocked(va_create, a_create) is .StateUnavailable
+
+            std.sync.Shared.with_mutex(slot) { mut s => s.st = .Some(move st) }
+            let pref = probe.share()
+            provide { LtProbeHost(move pref) } {
+                let res = try_dispatch_unlocked(va_create, a_create)
+                assert res is .Handled(_)
+            }
+            let (hits, re, blk, ex) = std.sync.Shared.with_mutex(probe) { p => (p.hits, p.reentered, p.blocked, p.extra) }
+            assert hits >= 1u64 && re == hits && blk == 0u64 && ex >= 1u64
+            let .Some(st_end) = std.sync.Shared.with_mutex(slot) { mut s => std.mem.replace(mut s.st, .None) } else {
+                assert false; return
+            }
+            st_end.destroy()
+        }
+    }
+}

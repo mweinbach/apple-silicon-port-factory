@@ -1,0 +1,617 @@
+// SPDX-License-Identifier: LGPL-2.1-or-later
+// Ported from crates/win32-rt/src/misc/icu/conversion.rs.
+// ABI declarations follow Wine 12.0-rc2 dlls/icu/icu.spec (Copyright
+// 1993-2026 the Wine project authors, LGPL-2.1-or-later) and include/icu.h
+// (Copyright © 2016-2025 Unicode, Inc., Unicode-3.0). See NOTICE.txt.
+
+/// Ownership-transfer lease service and unlocked re-entrant dispatchers for
+/// `win32_icu_b` (slot `0x57`), releasing `IcuBState` across native ICU
+/// converter calls that may fire guest `fromU`/`toU` callbacks
+/// (`icu_alias_sample`, `icu_conversion`).
+namespace win32_icu_b
+
+/// Ownership-transfer lease over `IcuBState`.
+pub service IcuBStateLease {
+    fn take() -> Option<IcuBState>
+    fn put(move st: IcuBState)
+}
+
+/// Outcome of `try_dispatch_unlocked`.
+@derive(Copy)
+pub enum IcuBUnlockedResult {
+    Handled(DispatchResult)
+    StateUnavailable
+    Fallback
+}
+
+priv fn heap_alloc_zero_u(bytes: u64) -> u64 needs { port_guest_mem.GuestMemSys, IcuBStateLease } {
+    let .Some(st) = IcuBStateLease.take() else { return 0u64 }
+    let p = heap_alloc_zero(mut st, bytes)
+    IcuBStateLease.put(move st)
+    p
+}
+
+priv fn heap_free_ptr_u(va: u64) needs { port_guest_mem.GuestMemSys, IcuBStateLease } {
+    if va == 0u64 { return }
+    if IcuBStateLease.take() is .Some(st) {
+        heap_free_ptr(mut st, va)
+        IcuBStateLease.put(move st)
+    }
+}
+
+priv fn stage_i32_slot_u(v: i32) -> u64 needs { port_guest_mem.GuestMemSys, IcuBStateLease } {
+    let .Some(st) = IcuBStateLease.take() else { return 0u64 }
+    let p = stage_i32_slot(mut st, v)
+    IcuBStateLease.put(move st)
+    p
+}
+
+priv fn stage_padded_u(
+    guest: u64, count: u64, width: u64, write: bool, offset_padding: u64,
+) -> Result<BufStage, i32> needs { port_guest_mem.GuestMemSys, IcuBHost, IcuBStateLease } {
+    let .Some(st) = IcuBStateLease.take() else { return .Err(U_INTERNAL_PROGRAM_ERROR) }
+    let r = stage_padded(mut st, guest, count, width, write, offset_padding)
+    IcuBStateLease.put(move st)
+    r
+}
+
+priv fn stage_buf_u(
+    guest: u64, count: u64, width: u64, write: bool,
+) -> Result<BufStage, i32> needs { port_guest_mem.GuestMemSys, IcuBHost, IcuBStateLease } {
+    stage_padded_u(guest, count, width, write, 0u64)
+}
+
+priv fn stage_finish_u(s: BufStage) -> Result<(), i32> needs {
+    port_guest_mem.GuestMemSys, IcuBHost, IcuBStateLease
+} {
+    let .Some(st) = IcuBStateLease.take() else { return .Err(U_INTERNAL_PROGRAM_ERROR) }
+    let r = stage_finish(mut st, s)
+    IcuBStateLease.put(move st)
+    r
+}
+
+priv fn acquire_conv_lease_u(cnv: u64) -> Option<bool> needs { IcuBStateLease } {
+    let .Some(st) = IcuBStateLease.take() else { return .None }
+    let ok = acquire_conv_lease(mut st, cnv)
+    IcuBStateLease.put(move st)
+    .Some(ok)
+}
+
+priv fn release_conv_lease_u(cnv: u64, leased: bool) needs { IcuBStateLease } {
+    if !leased { return }
+    if IcuBStateLease.take() is .Some(st) {
+        release_conv_lease(mut st, cnv, true)
+        IcuBStateLease.put(move st)
+    }
+}
+
+priv fn icu_call_err_unlocked(
+    name: str,
+    sig: str,
+    args_in: [u64; 13],
+    f0: f64,
+    f1: f64,
+    err_idx: u64,
+    in_err: i32,
+) -> (bool, u64, u64, i32) needs { port_guest_mem.GuestMemSys, IcuBHost, IcuBStateLease } {
+    let args = args_in
+    if !IcuBHost.icu_has(name) { return (false, 0u64, 0u64, U_UNSUPPORTED_ERROR) }
+    let err_va = stage_i32_slot_u(in_err)
+    if err_va == 0u64 { return (false, 0u64, 0u64, U_MEMORY_ALLOCATION_ERROR) }
+    args[err_idx] = err_va
+    let r = IcuBHost.icu_call(name, sig, args, f0, f1)
+    let out_err = if r.ok { rd_i32(err_va) } else { U_UNSUPPORTED_ERROR }
+    heap_free_ptr_u(err_va)
+    (r.ok, r.ret, r.ret_f64_bits, out_err)
+}
+
+/// Remove a tracked `UConverter*` under lease and invoke `ucnv_close` unlocked
+/// (since closing a converter may fire `UCNV_CLOSE` callbacks).
+pub fn close_converter_unlocked(cnv: u64) needs { IcuBHost, IcuBStateLease } {
+    let had = if IcuBStateLease.take() is .Some(st) {
+        let removed = st.converters.remove(cnv).is_some()
+        IcuBStateLease.put(move st)
+        removed
+    } else { false }
+    if had { icu_close_raw("ucnv_close", cnv) }
+}
+
+priv fn ucnv_open_unlocked_inner(alias: u64, status: u64) -> Option<u64> needs {
+    port_guest_mem.GuestMemSys, IcuBHost, IcuBStateLease
+} {
+    let .Some(st) = IcuBStateLease.take() else { return .None }
+    let h = ucnv_open_helper(mut st, alias, status)
+    IcuBStateLease.put(move st)
+    .Some(h)
+}
+
+/// Unlocked `ucnv_toUChars` (for `win32_icu_core` `id=208` cross-package bridge).
+pub fn ucnv_to_uchars_unlocked(
+    cnv: u64, dest: u64, dest_cap: i32, src: u64, src_len: i32, status: u64,
+) -> Option<i32> needs { port_guest_mem.GuestMemSys, IcuBHost, IcuBStateLease } {
+    let err = read_err(status)
+    if status == 0u64 || u_failure(err) { return .Some(0i32) }
+    let .Some(got) = acquire_conv_lease_u(cnv) else { return .None }
+    if !got { write_err(status, U_ILLEGAL_ARGUMENT_ERROR); return .Some(0i32) }
+    if !IcuBHost.icu_has("ucnv_toUChars") {
+        release_conv_lease_u(cnv, true); write_err(status, U_UNSUPPORTED_ERROR); return .Some(0i32)
+    }
+    let n = match checked_text_len(src, src_len, 1u64) {
+        .Ok(v) => v
+        .Err(e) => { release_conv_lease_u(cnv, true); write_err(status, e); return .Some(0i32) }
+    }
+    if dest_cap < 0i32 {
+        release_conv_lease_u(cnv, true); write_err(status, U_ILLEGAL_ARGUMENT_ERROR); return .Some(0i32)
+    }
+    let dst_s = match stage_buf_u(dest, dest_cap.to_u64(), 2u64, true) {
+        .Ok(v) => v
+        .Err(e) => { release_conv_lease_u(cnv, true); write_err(status, e); return .Some(0i32) }
+    }
+    let a: [u64; 13] = [0u64; 13]
+    a[0] = cnv; a[1] = dst_s.host; a[2] = i32_u64(dest_cap); a[3] = src; a[4] = i32_u64(n.to_i32())
+    let (ok, ret, _, out_err) = icu_call_err_unlocked("ucnv_toUChars", "p,p,i32,p,i32,p->i32", a, 0.0, 0.0, 5u64, err)
+    release_conv_lease_u(cnv, true)
+    if stage_finish_u(dst_s) is .Err(e) { write_err(status, e); return .Some(0i32) }
+    write_err(status, out_err)
+    .Some(if ok { low_i32(ret) } else { 0i32 })
+}
+
+/// Unlocked `ucnv_fromUChars` (for `win32_icu_core` `id=196` cross-package bridge).
+pub fn ucnv_from_uchars_unlocked(
+    cnv: u64, dest: u64, dest_cap: i32, src: u64, src_len: i32, status: u64,
+) -> Option<i32> needs { port_guest_mem.GuestMemSys, IcuBHost, IcuBStateLease } {
+    let err = read_err(status)
+    if status == 0u64 || u_failure(err) { return .Some(0i32) }
+    let .Some(got) = acquire_conv_lease_u(cnv) else { return .None }
+    if !got { write_err(status, U_ILLEGAL_ARGUMENT_ERROR); return .Some(0i32) }
+    if !IcuBHost.icu_has("ucnv_fromUChars") {
+        release_conv_lease_u(cnv, true); write_err(status, U_UNSUPPORTED_ERROR); return .Some(0i32)
+    }
+    let n = match checked_text_len(src, src_len, 2u64) {
+        .Ok(v) => v
+        .Err(e) => { release_conv_lease_u(cnv, true); write_err(status, e); return .Some(0i32) }
+    }
+    if !check_output(dest, dest_cap, 1u64) {
+        release_conv_lease_u(cnv, true); write_err(status, U_ILLEGAL_ARGUMENT_ERROR); return .Some(0i32)
+    }
+    let src_s = match stage_buf_u(src, n, 2u64, false) {
+        .Ok(v) => v
+        .Err(e) => { release_conv_lease_u(cnv, true); write_err(status, e); return .Some(0i32) }
+    }
+    let a: [u64; 13] = [0u64; 13]
+    a[0] = cnv; a[1] = dest; a[2] = i32_u64(dest_cap); a[3] = src_s.host; a[4] = i32_u64(n.to_i32())
+    let (ok, ret, _, out_err) = icu_call_err_unlocked("ucnv_fromUChars", "p,p,i32,p,i32,p->i32", a, 0.0, 0.0, 5u64, err)
+    let _ = stage_finish_u(src_s)
+    release_conv_lease_u(cnv, true)
+    write_err(status, out_err)
+    .Some(if ok { low_i32(ret) } else { 0i32 })
+}
+
+/// Unlocked `ucnv_convert` (for `win32_icu_core` `id=194` cross-package bridge).
+pub fn ucnv_convert_unlocked(
+    to_name: u64, from_name: u64, target: u64, target_cap: i32, source: u64, source_len: i32, status: u64,
+) -> Option<i32> needs { port_guest_mem.GuestMemSys, IcuBHost, IcuBStateLease } {
+    let err = read_err(status)
+    if status == 0u64 || u_failure(err) { return .Some(0i32) }
+    if !IcuBHost.icu_has("ucnv_convert") { write_err(status, U_UNSUPPORTED_ERROR); return .Some(0i32) }
+    if source == 0u64 || !check_output(target, target_cap, 1u64) {
+        write_err(status, U_ILLEGAL_ARGUMENT_ERROR); return .Some(0i32)
+    }
+    let n = match checked_text_len(source, source_len, 1u64) {
+        .Ok(v) => v
+        .Err(e) => { write_err(status, e); return .Some(0i32) }
+    }
+    if !check_optional_name(to_name) || !check_optional_name(from_name) {
+        write_err(status, U_ILLEGAL_ARGUMENT_ERROR); return .Some(0i32)
+    }
+    let .Some(st) = IcuBStateLease.take() else { return .None }
+    let def_va = if st.has_default_conv { st.default_conv_va } else { 0u64 }
+    IcuBStateLease.put(move st)
+    let a: [u64; 13] = [0u64; 13]
+    a[0] = if to_name == 0u64 { def_va } else { to_name }
+    a[1] = if from_name == 0u64 { def_va } else { from_name }
+    a[2] = target; a[3] = i32_u64(target_cap); a[4] = source; a[5] = i32_u64(n.to_i32())
+    let (ok, ret, _, out_err) = icu_call_err_unlocked("ucnv_convert", "p,p,p,i32,p,i32,p->i32", a, 0.0, 0.0, 6u64, err)
+    write_err(status, out_err)
+    .Some(if ok { low_i32(ret) } else { 0i32 })
+}
+
+priv fn ucnv_stream_unlocked(
+    cnv: u64, target: u64, target_limit: u64, source: u64, source_limit: u64,
+    offsets: u64, flush: i8, status: u64, src_w: u64, dst_w: u64, sym: str,
+) -> Option<()> needs { port_guest_mem.GuestMemSys, IcuBHost, IcuBStateLease } {
+    let err = read_err(status)
+    if status == 0u64 || u_failure(err) { return .Some(()) }
+    let .Some(got) = acquire_conv_lease_u(cnv) else { return .None }
+    if !got { write_err(status, U_ILLEGAL_ARGUMENT_ERROR); return .Some(()) }
+    if !IcuBHost.icu_has(sym) {
+        release_conv_lease_u(cnv, true); write_err(status, U_UNSUPPORTED_ERROR); return .Some(())
+    }
+    if !text_span(target, 8u64, 1u64, true) || !text_span(source, 8u64, 1u64, true) {
+        release_conv_lease_u(cnv, true); write_err(status, U_ILLEGAL_ARGUMENT_ERROR); return .Some(())
+    }
+    let dest = rd_u64(target)
+    let src = rd_u64(source)
+    let cap = match span_units(dest, target_limit, dst_w) {
+        .Ok(v) => v, .Err(e) => { release_conv_lease_u(cnv, true); write_err(status, e); return .Some(()) }
+    }
+    let n = match span_units(src, source_limit, src_w) {
+        .Ok(v) => v, .Err(e) => { release_conv_lease_u(cnv, true); write_err(status, e); return .Some(()) }
+    }
+    let off_len = if offsets == 0u64 { 0u64 } else { cap }
+    let padding = if off_len > 0u64 && src_w == 2u64 { n + UCNV_EXT_MAX_UCHARS } else { 0u64 }
+    let src_s = match stage_buf_u(src, n, src_w, false) {
+        .Ok(v) => v, .Err(e) => { release_conv_lease_u(cnv, true); write_err(status, e); return .Some(()) }
+    }
+    let dst_s = match stage_buf_u(dest, cap, dst_w, true) {
+        .Ok(v) => v, .Err(e) => { let _ = stage_finish_u(src_s); release_conv_lease_u(cnv, true); write_err(status, e); return .Some(()) }
+    }
+    let off_s = match stage_padded_u(offsets, off_len, 4u64, true, padding) {
+        .Ok(v) => v, .Err(e) => { let _ = stage_finish_u(dst_s); let _ = stage_finish_u(src_s); release_conv_lease_u(cnv, true); write_err(status, e); return .Some(()) }
+    }
+    let ptrs = heap_alloc_zero_u(16u64)
+    if ptrs == 0u64 {
+        let _ = stage_finish_u(off_s); let _ = stage_finish_u(dst_s); let _ = stage_finish_u(src_s)
+        release_conv_lease_u(cnv, true); write_err(status, U_MEMORY_ALLOCATION_ERROR); return .Some(())
+    }
+    wr_u64(ptrs, dst_s.host)
+    wr_u64(ptrs + 8u64, src_s.host)
+    let a: [u64; 13] = [0u64; 13]
+    a[0] = cnv; a[1] = ptrs; a[2] = wrap_add_u64(dst_s.host, cap * dst_w)
+    a[3] = ptrs + 8u64; a[4] = wrap_add_u64(src_s.host, n * src_w)
+    a[5] = off_s.host; a[6] = i8_u64(flush)
+    let (_, _, _, out_err) = icu_call_err_unlocked(sym, "p,p,p,p,p,p,i8,p->v", a, 0.0, 0.0, 7u64, err)
+    let written = rd_u64(ptrs)
+    let read = rd_u64(ptrs + 8u64)
+    heap_free_ptr_u(ptrs)
+    release_conv_lease_u(cnv, true)
+    let pub_err = match span_advanced(src_s.host, read, n, src_w) {
+        .Err(e) => e
+        .Ok(consumed) => match span_advanced(dst_s.host, written, cap, dst_w) {
+            .Err(e) => e
+            .Ok(produced) => match publish_cursors(source, wrap_add_u64(src, consumed * src_w), target, wrap_add_u64(dest, produced * dst_w)) {
+                .Ok(_) => out_err, .Err(e) => e
+            }
+        }
+    }
+    let e_off = stage_finish_u(off_s)
+    let e_dst = stage_finish_u(dst_s)
+    let _ = stage_finish_u(src_s)
+    let final_err = if e_off is .Err(e) { e } else if e_dst is .Err(e) { e } else { pub_err }
+    write_err(status, final_err)
+    .Some(())
+}
+
+priv fn copy_default_full_unlocked(dst: u64, src: u64, to_wide: bool) -> Option<u64> needs {
+    port_guest_mem.GuestMemSys, IcuBHost, IcuBStateLease
+} {
+    let dst_w = if to_wide { 2u64 } else { 1u64 }
+    if src == 0u64 || dst == 0u64 || !text_span(dst, 1u64, dst_w, true) { return .Some(dst) }
+    let err_va = stage_i32_slot_u(0i32)
+    if err_va == 0u64 { return .Some(dst) }
+    let .Some(cnv) = ucnv_open_unlocked_inner(0u64, err_va) else { heap_free_ptr_u(err_va); return .None }
+    if cnv == 0u64 { heap_free_ptr_u(err_va); wr_zero_unit(dst, dst_w); return .Some(dst) }
+    let req_opt = if to_wide {
+        ucnv_to_uchars_unlocked(cnv, 0u64, 0i32, src, -1i32, err_va)
+    } else {
+        ucnv_from_uchars_unlocked(cnv, 0u64, 0i32, src, -1i32, err_va)
+    }
+    let .Some(req) = req_opt else { heap_free_ptr_u(err_va); close_converter_unlocked(cnv); return .None }
+    let err = rd_i32(err_va)
+    if req < 0i32 || req >= 0x0FFF_FFFFi32 {
+        err = U_INDEX_OUTOFBOUNDS_ERROR
+    } else if !u_failure(err) || err == U_BUFFER_OVERFLOW_ERROR {
+        wr_i32(err_va, 0i32)
+        let _ = if to_wide {
+            ucnv_to_uchars_unlocked(cnv, dst, req + 1i32, src, -1i32, err_va)
+        } else {
+            ucnv_from_uchars_unlocked(cnv, dst, req + 1i32, src, -1i32, err_va)
+        }
+        err = rd_i32(err_va)
+    }
+    heap_free_ptr_u(err_va)
+    close_converter_unlocked(cnv)
+    if u_failure(err) { wr_zero_unit(dst, dst_w) }
+    .Some(dst)
+}
+
+priv fn copy_default_bounded_unlocked(dst: u64, src: u64, n: i32, to_wide: bool) -> Option<u64> needs {
+    port_guest_mem.GuestMemSys, IcuBHost, IcuBStateLease
+} {
+    let dst_w = if to_wide { 2u64 } else { 1u64 }
+    let src_w = if to_wide { 1u64 } else { 2u64 }
+    if src == 0u64 || dst == 0u64 || n <= 0i32 || !text_span(dst, 1u64, dst_w, true) { return .Some(dst) }
+    let scratch = heap_alloc_zero_u(24u64)
+    if scratch == 0u64 { return .Some(dst) }
+    let err_va = scratch; let src_slot = scratch + 8u64; let dst_slot = scratch + 16u64
+    let .Some(cnv) = ucnv_open_unlocked_inner(0u64, err_va) else { heap_free_ptr_u(scratch); return .None }
+    if cnv == 0u64 { heap_free_ptr_u(scratch); wr_zero_unit(dst, dst_w); return .Some(dst) }
+    let err = match checked_terminated_len(src, n.to_u64(), src_w) {
+        .Ok(length) => {
+            wr_u64(src_slot, src); wr_u64(dst_slot, dst); wr_i32(err_va, 0i32)
+            let limit = wrap_add_u64(dst, n.to_u64() * dst_w)
+            let src_end = wrap_add_u64(src, length * src_w)
+            let sym = if to_wide { "ucnv_toUnicode" } else { "ucnv_fromUnicode" }
+            if ucnv_stream_unlocked(cnv, dst_slot, limit, src_slot, src_end, 0u64, 1i8, err_va, src_w, dst_w, sym).is_none() {
+                heap_free_ptr_u(scratch); close_converter_unlocked(cnv); return .None
+            }
+            let e = rd_i32(err_va)
+            let e2 = if e == U_BUFFER_OVERFLOW_ERROR { 0i32 } else { e }
+            let cur_dst = rd_u64(dst_slot)
+            if !u_failure(e2) && cur_dst < limit { wr_zero_unit(cur_dst, dst_w) }
+            e2
+        }
+        .Err(e) => e
+    }
+    heap_free_ptr_u(scratch)
+    close_converter_unlocked(cnv)
+    if u_failure(err) { wr_zero_unit(dst, dst_w) }
+    .Some(dst)
+}
+
+pub fn u_uastrcpy_unlocked(dst: u64, src: u64) -> Option<u64> needs { port_guest_mem.GuestMemSys, IcuBHost, IcuBStateLease } {
+    copy_default_full_unlocked(dst, src, true)
+}
+
+pub fn u_austrcpy_unlocked(dst: u64, src: u64) -> Option<u64> needs { port_guest_mem.GuestMemSys, IcuBHost, IcuBStateLease } {
+    copy_default_full_unlocked(dst, src, false)
+}
+
+pub fn u_uastrncpy_unlocked(dst: u64, src: u64, n: i32) -> Option<u64> needs { port_guest_mem.GuestMemSys, IcuBHost, IcuBStateLease } {
+    copy_default_bounded_unlocked(dst, src, n, true)
+}
+
+pub fn u_austrncpy_unlocked(dst: u64, src: u64, n: i32) -> Option<u64> needs { port_guest_mem.GuestMemSys, IcuBHost, IcuBStateLease } {
+    copy_default_bounded_unlocked(dst, src, n, false)
+}
+
+priv fn ucnv_get_next_uchar_unlocked(
+    cnv: u64, source: u64, source_limit: u64, status: u64,
+) -> Option<i32> needs { port_guest_mem.GuestMemSys, IcuBHost, IcuBStateLease } {
+    let err = read_err(status)
+    if status == 0u64 || u_failure(err) { return .Some(0xFFFFi32) }
+    let .Some(got) = acquire_conv_lease_u(cnv) else { return .None }
+    if !got { write_err(status, U_ILLEGAL_ARGUMENT_ERROR); return .Some(0xFFFFi32) }
+    if !IcuBHost.icu_has("ucnv_getNextUChar") {
+        release_conv_lease_u(cnv, true); write_err(status, U_UNSUPPORTED_ERROR); return .Some(0xFFFFi32)
+    }
+    if !text_span(source, 8u64, 1u64, true) {
+        release_conv_lease_u(cnv, true); write_err(status, U_ILLEGAL_ARGUMENT_ERROR); return .Some(0xFFFFi32)
+    }
+    let src = rd_u64(source)
+    let n = match span_units(src, source_limit, 1u64) {
+        .Ok(v) => v, .Err(e) => { release_conv_lease_u(cnv, true); write_err(status, e); return .Some(0xFFFFi32) }
+    }
+    if src == 0u64 || !text_span(src, n, 1u64, false) {
+        release_conv_lease_u(cnv, true); write_err(status, U_ILLEGAL_ARGUMENT_ERROR); return .Some(0xFFFFi32)
+    }
+    let slot = heap_alloc_zero_u(8u64)
+    if slot == 0u64 {
+        release_conv_lease_u(cnv, true); write_err(status, U_MEMORY_ALLOCATION_ERROR); return .Some(0xFFFFi32)
+    }
+    wr_u64(slot, src)
+    let a: [u64; 13] = [0u64; 13]
+    a[0] = cnv; a[1] = slot; a[2] = source_limit
+    let (ok, ret, _, out_err) = icu_call_err_unlocked("ucnv_getNextUChar", "p,p,p,p->i32", a, 0.0, 0.0, 3u64, err)
+    let next_src = rd_u64(slot)
+    heap_free_ptr_u(slot)
+    release_conv_lease_u(cnv, true)
+    if !text_span(source, 8u64, 1u64, true) { write_err(status, U_ILLEGAL_ARGUMENT_ERROR); return .Some(0xFFFFi32) }
+    wr_u64(source, next_src)
+    write_err(status, out_err)
+    .Some(if ok { low_i32(ret) } else { 0xFFFFi32 })
+}
+
+priv fn ucnv_convert_ex_unlocked(
+    target_cnv: u64, source_cnv: u64, target: u64, target_limit: u64,
+    source: u64, source_limit: u64, pivot_start: u64, pivot_source: u64,
+    pivot_target: u64, pivot_limit: u64, raw_reset: u64, raw_flush: u64, status: u64,
+) -> Option<()> needs { port_guest_mem.GuestMemSys, IcuBHost, IcuBStateLease } {
+    let err = read_err(status)
+    if status == 0u64 || u_failure(err) { return .Some(()) }
+    let .Some(got_t) = acquire_conv_lease_u(target_cnv) else { return .None }
+    if !got_t { write_err(status, U_ILLEGAL_ARGUMENT_ERROR); return .Some(()) }
+    let has_reader = source_cnv != target_cnv
+    if has_reader {
+        let .Some(got_s) = acquire_conv_lease_u(source_cnv) else {
+            release_conv_lease_u(target_cnv, true); return .None
+        }
+        if !got_s {
+            release_conv_lease_u(target_cnv, true); write_err(status, U_ILLEGAL_ARGUMENT_ERROR); return .Some(())
+        }
+    }
+    if !IcuBHost.icu_has("ucnv_convertEx") {
+        release_conv_lease_u(source_cnv, has_reader); release_conv_lease_u(target_cnv, true)
+        write_err(status, U_UNSUPPORTED_ERROR); return .Some(())
+    }
+    let reset = low_i8(raw_reset)
+    let flush = low_i8(raw_flush)
+    if !text_span(target, 8u64, 1u64, true) || !text_span(source, 8u64, 1u64, true) {
+        release_conv_lease_u(source_cnv, has_reader); release_conv_lease_u(target_cnv, true)
+        write_err(status, U_ILLEGAL_ARGUMENT_ERROR); return .Some(())
+    }
+    let dest = rd_u64(target); let src = rd_u64(source)
+    let dst_n = match span_units(dest, target_limit, 1u64) {
+        .Ok(v) => v
+        .Err(e) => { release_conv_lease_u(source_cnv, has_reader); release_conv_lease_u(target_cnv, true); write_err(status, e); return .Some(()) }
+    }
+    if dest == 0u64 || src == 0u64 || !text_span(dest, dst_n, 1u64, true) {
+        release_conv_lease_u(source_cnv, has_reader); release_conv_lease_u(target_cnv, true)
+        write_err(status, U_ILLEGAL_ARGUMENT_ERROR); return .Some(())
+    }
+    let end = if source_limit == 0u64 {
+        match checked_text_len(src, -1i32, 1u64) {
+            .Ok(n) => wrap_add_u64(src, n)
+            .Err(e) => { release_conv_lease_u(source_cnv, has_reader); release_conv_lease_u(target_cnv, true); write_err(status, e); return .Some(()) }
+        }
+    } else {
+        match span_units(src, source_limit, 1u64) {
+            .Ok(n) => if !text_span(src, n, 1u64, false) {
+                release_conv_lease_u(source_cnv, has_reader); release_conv_lease_u(target_cnv, true)
+                write_err(status, U_ILLEGAL_ARGUMENT_ERROR); return .Some(())
+            } else { source_limit }
+            .Err(e) => { release_conv_lease_u(source_cnv, has_reader); release_conv_lease_u(target_cnv, true); write_err(status, e); return .Some(()) }
+        }
+    }
+    let slots = heap_alloc_zero_u(32u64)
+    if slots == 0u64 {
+        release_conv_lease_u(source_cnv, has_reader); release_conv_lease_u(target_cnv, true)
+        write_err(status, U_MEMORY_ALLOCATION_ERROR); return .Some(())
+    }
+    wr_u64(slots, dest); wr_u64(slots + 8u64, src)
+    let a: [u64; 13] = [0u64; 13]
+    a[0] = target_cnv; a[1] = source_cnv; a[2] = slots; a[3] = target_limit
+    a[4] = slots + 8u64; a[5] = end; a[10] = i8_u64(reset); a[11] = i8_u64(flush)
+    let final_err = if pivot_start == 0u64 {
+        if flush == 0i8 { U_ILLEGAL_ARGUMENT_ERROR } else {
+            let (_, _, _, e) = icu_call_err_unlocked("ucnv_convertEx", "p,p,p,p,p,p,p,p,p,p,i8,i8,p->v", a, 0.0, 0.0, 12u64, err)
+            e
+        }
+    } else {
+        match span_units(pivot_start, pivot_limit, 2u64) {
+            .Err(e) => e
+            .Ok(size) => if size == 0u64 || !text_span(pivot_source, 8u64, 1u64, true) || !text_span(pivot_target, 8u64, 1u64, true) {
+                U_ILLEGAL_ARGUMENT_ERROR
+            } else {
+                let pr = rd_u64(pivot_source); let pw = rd_u64(pivot_target)
+                if pr == 0u64 || pw == 0u64 {
+                    U_ILLEGAL_ARGUMENT_ERROR
+                } else {
+                    let bounds_res: Result<(u64, u64), i32> = if reset != 0i8 {
+                        .Ok((0u64, 0u64))
+                    } else {
+                        match span_units(pivot_start, pr, 2u64) {
+                            .Err(e) => .Err(e)
+                            .Ok(f) => match span_units(pivot_start, pw, 2u64) { .Err(e) => .Err(e), .Ok(l) => .Ok((f, l)) }
+                        }
+                    }
+                    match bounds_res {
+                        .Err(e) => e
+                        .Ok((first, last)) => if first > last || last > size {
+                            U_ILLEGAL_ARGUMENT_ERROR
+                        } else {
+                            match stage_buf_u(pivot_start, size, 2u64, true) {
+                                .Err(e) => e
+                                .Ok(piv_s) => {
+                                    wr_u64(slots + 16u64, wrap_add_u64(piv_s.host, first * 2u64))
+                                    wr_u64(slots + 24u64, wrap_add_u64(piv_s.host, last * 2u64))
+                                    a[6] = piv_s.host; a[7] = slots + 16u64; a[8] = slots + 24u64
+                                    a[9] = wrap_add_u64(piv_s.host, size * 2u64)
+                                    let (_, _, _, e) = icu_call_err_unlocked("ucnv_convertEx", "p,p,p,p,p,p,p,p,p,p,i8,i8,p->v", a, 0.0, 0.0, 12u64, err)
+                                    let nb = rd_u64(slots + 16u64); let nt = rd_u64(slots + 24u64)
+                                    let pe = match span_advanced(piv_s.host, nb, size, 2u64) {
+                                        .Err(er) => er
+                                        .Ok(nf) => match span_advanced(piv_s.host, nt, size, 2u64) {
+                                            .Err(er) => er
+                                            .Ok(nl) => match publish_cursors(pivot_source, wrap_add_u64(pivot_start, nf * 2u64), pivot_target, wrap_add_u64(pivot_start, nl * 2u64)) {
+                                                .Ok(_) => e, .Err(er) => er
+                                            }
+                                        }
+                                    }
+                                    match stage_finish_u(piv_s) { .Ok(_) => pe, .Err(er) => er }
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+        }
+    }
+    let out_dest = rd_u64(slots); let out_src = rd_u64(slots + 8u64)
+    heap_free_ptr_u(slots)
+    release_conv_lease_u(source_cnv, has_reader); release_conv_lease_u(target_cnv, true)
+    if publish_cursors(source, out_src, target, out_dest) is .Err(e) {
+        write_err(status, if !u_failure(final_err) { e } else { final_err })
+        return .Some(())
+    }
+    write_err(status, final_err)
+    .Some(())
+}
+
+priv fn ucnv_set_callback_common_unlocked(
+    cnv: u64, address: u64, context: u64, old_address: u64, old_context: u64, status: u64, is_from: bool,
+) -> Option<()> needs { port_guest_mem.GuestMemSys, IcuBHost, IcuBStateLease } {
+    let err = read_err(status)
+    if status == 0u64 || u_failure(err) { return .Some(()) }
+    let .Some(st) = IcuBStateLease.take() else { return .None }
+    let leased = match acquire_cb_lease(mut st, cnv) {
+        .Ok(v) => v
+        .Err(e) => { IcuBStateLease.put(move st); write_err(status, e); return .Some(()) }
+    }
+    let active = IcuBHost.ucnv_active_callback()
+    if active.cnv == cnv && active.reason == UCNV_CLOSE_REASON {
+        release_conv_lease(mut st, cnv, leased); IcuBStateLease.put(move st)
+        write_err(status, U_INVALID_STATE_ERROR); return .Some(())
+    }
+    if !IcuBHost.is_valid_callback(address) || !check_opt_out(old_address, 8u64) || !check_opt_out(old_context, 8u64) {
+        release_conv_lease(mut st, cnv, leased); IcuBStateLease.put(move st)
+        write_err(status, U_ILLEGAL_ARGUMENT_ERROR); return .Some(())
+    }
+    let (prev_addr, prev_ctx) = match query_conv_action(st, cnv, is_from) {
+        .Ok(p) => p
+        .Err(e) => { release_conv_lease(mut st, cnv, leased); IcuBStateLease.put(move st); write_err(status, e); return .Some(()) }
+    }
+    IcuBStateLease.put(move st)
+    let hr = IcuBHost.ucnv_set_callback(is_from, cnv, address, context, err)
+    if IcuBStateLease.take() is .Some(st2) {
+        release_conv_lease(mut st2, cnv, leased)
+        if hr.available && !u_failure(hr.err) {
+            if st2.converters.get_cloned(cnv) is .Some(rec0) {
+                let rec = rec0
+                if is_from { rec.has_from = true; rec.from_fn = address; rec.from_ctx = context }
+                else { rec.has_to = true; rec.to_fn = address; rec.to_ctx = context }
+                st2.converters.insert(cnv, rec)
+            }
+        }
+        IcuBStateLease.put(move st2)
+    }
+    if !hr.available { write_err(status, U_UNSUPPORTED_ERROR); return .Some(()) }
+    if !u_failure(hr.err) {
+        if old_address != 0u64 { wr_u64(old_address, prev_addr) }
+        if old_context != 0u64 { wr_u64(old_context, prev_ctx) }
+    }
+    write_err(status, hr.err)
+    .Some(())
+}
+
+/// Dispatch streaming `ucnv_*` and callback-setter exports without holding
+/// `IcuBState` across `IcuBHost.icu_call` / `ucnv_set_callback`.
+pub fn try_dispatch_unlocked(
+    va: u64,
+    a: Win64Args,
+) -> IcuBUnlockedResult needs { port_guest_mem.GuestMemSys, IcuBHost, IcuBStateLease } {
+    let .Some(id) = export_id_from_va(DISPATCH_BASE, DISPATCH_STRIDE, va) else { return .Fallback }
+    let want = id == 111u32 || id == 119u32 || id == 128u32 || id == 145u32 || id == 148u32 || id == 151u32
+    if !want { return .Fallback }
+    let .Some(st) = IcuBStateLease.take() else { return .StateUnavailable }
+    let dead = st.destroyed
+    IcuBStateLease.put(move st)
+    if dead { return .Fallback }
+    match id {
+        111u32 => match ucnv_convert_ex_unlocked(
+            a.rcx, a.rdx, a.r8, a.r9,
+            a.arg(4u64) ?? 0u64, a.arg(5u64) ?? 0u64, a.arg(6u64) ?? 0u64, a.arg(7u64) ?? 0u64,
+            a.arg(8u64) ?? 0u64, a.arg(9u64) ?? 0u64, a.arg(10u64) ?? 0u64, a.arg(11u64) ?? 0u64,
+            a.arg(12u64) ?? 0u64,
+        ) { .Some(()) => .Handled(res_void()), .None => .StateUnavailable }
+        119u32 => match ucnv_stream_unlocked(
+            a.rcx, a.rdx, a.r8, a.r9,
+            a.arg(4u64) ?? 0u64, a.arg(5u64) ?? 0u64, low_i8(a.arg(6u64) ?? 0u64), a.arg(7u64) ?? 0u64,
+            2u64, 1u64, "ucnv_fromUnicode",
+        ) { .Some(()) => .Handled(res_void()), .None => .StateUnavailable }
+        128u32 => match ucnv_get_next_uchar_unlocked(a.rcx, a.rdx, a.r8, a.r9) {
+            .Some(v) => .Handled(res_i32(v)), .None => .StateUnavailable
+        }
+        145u32 => match ucnv_set_callback_common_unlocked(
+            a.rcx, a.rdx, a.r8, a.r9, a.arg(4u64) ?? 0u64, a.arg(5u64) ?? 0u64, true,
+        ) { .Some(()) => .Handled(res_void()), .None => .StateUnavailable }
+        148u32 => match ucnv_set_callback_common_unlocked(
+            a.rcx, a.rdx, a.r8, a.r9, a.arg(4u64) ?? 0u64, a.arg(5u64) ?? 0u64, false,
+        ) { .Some(()) => .Handled(res_void()), .None => .StateUnavailable }
+        _ => match ucnv_stream_unlocked(
+            a.rcx, a.rdx, a.r8, a.r9,
+            a.arg(4u64) ?? 0u64, a.arg(5u64) ?? 0u64, low_i8(a.arg(6u64) ?? 0u64), a.arg(7u64) ?? 0u64,
+            1u64, 2u64, "ucnv_toUnicode",
+        ) { .Some(()) => .Handled(res_void()), .None => .StateUnavailable }
+    }
+}

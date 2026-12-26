@@ -1,0 +1,162 @@
+// SPDX-License-Identifier: LGPL-2.1-or-later
+// Ported from crates/win32-rt/src/misc/icu/conversion.rs.
+// ABI declarations follow Wine 12.0-rc2 dlls/icu/icu.spec (Copyright
+// 1993-2026 the Wine project authors, LGPL-2.1-or-later) and include/icu.h
+// (Copyright © 2016-2025 Unicode, Inc., Unicode-3.0). See NOTICE.txt.
+// Focused re-entrancy unit tests for `win32_icu_b` lease dispatch (`lease.blood`).
+namespace win32_icu_b
+
+priv struct LtSlot {
+    st: Option<IcuBState>
+}
+
+@derive(Copy)
+priv struct LtProbe {
+    hits: u64
+    reentered: u64
+    blocked: u64
+    extra: u64
+}
+
+priv layer LtLease(
+    move cell: std.sync.Shared<std.sync.Mutex<LtSlot>>,
+): IcuBStateLease {
+    fn take() -> Option<IcuBState> {
+        std.sync.Shared.with_mutex(cell) { mut s => std.mem.replace(mut s.st, .None) }
+    }
+    fn put(move st: IcuBState) {
+        std.sync.Shared.with_mutex(cell) { mut s => s.st = .Some(move st) }
+    }
+}
+
+priv fn lt_probe_new() -> LtProbe {
+    LtProbe { hits: 0u64, reentered: 0u64, blocked: 0u64, extra: 0u64 }
+}
+
+priv layer LtProbeHost(
+    move probe: std.sync.Shared<std.sync.Mutex<LtProbe>>,
+): IcuBHost needs { IcuBHost, IcuBStateLease } {
+    fn is_readable(addr: u64, len: u64) -> bool { IcuBHost.is_readable(addr, len) }
+    fn is_writable(addr: u64, len: u64) -> bool { IcuBHost.is_writable(addr, len) }
+    fn heap_alloc_size(addr: u64) -> Option<u64> { IcuBHost.heap_alloc_size(addr) }
+    fn is_valid_callback(va: u64) -> bool { IcuBHost.is_valid_callback(va) }
+    fn incoming_stack_bounds() -> HostRange { IcuBHost.incoming_stack_bounds() }
+    fn call_guest8(fn_va: u64, a0: u64, a1: u64, a2: u64, a3: u64, a4: u64, a5: u64, a6: u64, a7: u64) -> Option<u64> { IcuBHost.call_guest8(fn_va, a0, a1, a2, a3, a4, a5, a6, a7) }
+    fn icu_has(name: str) -> bool {
+        if name == "ucnv_fromUChars" { return true }
+        IcuBHost.icu_has(name)
+    }
+    fn icu_call(name: str, sig: str, args: [u64; 13], f0: f64, f1: f64) -> HostCallResult {
+        if name == "ucnv_convertEx" || name == "ucnv_fromUChars" {
+            std.sync.Shared.with_mutex(probe) { mut p => p.hits += 1u64 }
+            if IcuBStateLease.take() is .Some(st) {
+                let alive = !st.destroyed
+                IcuBStateLease.put(move st)
+                std.sync.Shared.with_mutex(probe) { mut p =>
+                    if alive { p.reentered += 1u64 } else { p.blocked += 1u64 }
+                }
+            } else {
+                std.sync.Shared.with_mutex(probe) { mut p => p.blocked += 1u64 }
+            }
+            if name == "ucnv_fromUChars" {
+                return HostCallResult.ok_u64(0u64)
+            }
+        }
+        IcuBHost.icu_call(name, sig, args, f0, f1)
+    }
+    fn bidi_set_class_callback(native_bidi: u64, owner_id: u64, guest_fn: u64, guest_ctx: u64, in_err: i32) -> HostStatus { IcuBHost.bidi_set_class_callback(native_bidi, owner_id, guest_fn, guest_ctx, in_err) }
+    fn regex_set_match_callback(native_re: u64, guest_fn: u64, guest_ctx: u64, in_err: i32) -> HostStatus { IcuBHost.regex_set_match_callback(native_re, guest_fn, guest_ctx, in_err) }
+    fn regex_set_progress_callback(native_re: u64, guest_fn: u64, guest_ctx: u64, in_err: i32) -> HostStatus { IcuBHost.regex_set_progress_callback(native_re, guest_fn, guest_ctx, in_err) }
+    fn ucol_strcoll_iter(native_coll: u64, src_va: u64, src_cbs: [u64; 7], dst_va: u64, dst_cbs: [u64; 7], in_err: i32) -> HostI32 { IcuBHost.ucol_strcoll_iter(native_coll, src_va, src_cbs, dst_va, dst_cbs, in_err) }
+    fn ucol_next_sort_key_part(native_coll: u64, src_va: u64, src_cbs: [u64; 7], state_va: u64, dst_va: u64, count: i32, in_err: i32) -> HostI32 { IcuBHost.ucol_next_sort_key_part(native_coll, src_va, src_cbs, state_va, dst_va, count, in_err) }
+    fn utrans_trans_replaceable(incremental: bool, native_trans: u64, rep_va: u64, cbs: [u64; 6], start: i32, limit_or_pos_va: u64, in_err: i32) -> HostStatus { IcuBHost.utrans_trans_replaceable(incremental, native_trans, rep_va, cbs, start, limit_or_pos_va, in_err) }
+    fn ucnv_get_callback(is_from: bool, native_cnv: u64) -> HostCallback { IcuBHost.ucnv_get_callback(is_from, native_cnv) }
+    fn ucnv_set_callback(is_from: bool, native_cnv: u64, guest_fn: u64, guest_ctx: u64, in_err: i32) -> HostStatus { IcuBHost.ucnv_set_callback(is_from, native_cnv, guest_fn, guest_ctx, in_err) }
+    fn ucnv_clone_scoped(is_safe: bool, native_cnv: u64, size_va: u64, in_err: i32) -> HostU64 { IcuBHost.ucnv_clone_scoped(is_safe, native_cnv, size_va, in_err) }
+    fn ucnv_set_subst_string_scoped(native_cnv: u64, src_va: u64, len: i32, in_err: i32) -> HostStatus { IcuBHost.ucnv_set_subst_string_scoped(native_cnv, src_va, len, in_err) }
+    fn ucnv_active_callback() -> HostActiveCallback { IcuBHost.ucnv_active_callback() }
+    fn default_locale_va() -> Option<u64> { IcuBHost.default_locale_va() }
+    fn ubrk_lookup(handle: u64) -> HostBreakInfo { IcuBHost.ubrk_lookup(handle) }
+    fn ubrk_register_native(native_ptr: u64, adopted: bool) -> bool { IcuBHost.ubrk_register_native(native_ptr, adopted) }
+    fn ubrk_clone_fallback(handle: u64) -> u64 { IcuBHost.ubrk_clone_fallback(handle) }
+    fn ubrk_close(handle: u64) { IcuBHost.ubrk_close(handle) }
+    fn ubrk_set_adopted(handle: u64, adopted: bool) { IcuBHost.ubrk_set_adopted(handle, adopted) }
+    fn ubrk_remove(handle: u64) { IcuBHost.ubrk_remove(handle) }
+    fn uset_status(handle: u64) -> u8 { IcuBHost.uset_status(handle) }
+    fn uset_to_temp_native(handle: u64) -> HostU64 { IcuBHost.uset_to_temp_native(handle) }
+    fn uset_from_native_replace(handle: u64, native_set: u64) -> HostStatus { IcuBHost.uset_from_native_replace(handle, native_set) }
+    fn uset_from_native_register(native_set: u64, frozen: bool, borrowed: bool) -> HostU64 { IcuBHost.uset_from_native_register(native_set, frozen, borrowed) }
+    fn uset_remove_borrowed(handle: u64) { IcuBHost.uset_remove_borrowed(handle) }
+    fn uenum_open_char_strings(ptrs_va: u64, count: i32, in_err: i32) -> HostU64 { IcuBHost.uenum_open_char_strings(ptrs_va, count, in_err) }
+    fn uenum_open_uchar_strings(ptrs_va: u64, count: i32, in_err: i32) -> HostU64 { IcuBHost.uenum_open_uchar_strings(ptrs_va, count, in_err) }
+    fn u_is_id_start(cp: i32) -> bool { IcuBHost.u_is_id_start(cp) }
+    fn u_is_id_part(cp: i32) -> bool { IcuBHost.u_is_id_part(cp) }
+    fn u_str_case_compare(a_va: u64, a_len: i32, b_va: u64, b_len: i32) -> Option<i32> { IcuBHost.u_str_case_compare(a_va, a_len, b_va, b_len) }
+}
+
+test "icu_b lease dispatch fallback busy and ucnv reentrancy" {
+    provide { port_guest_mem.GuestMemSys } {
+        let (page, plen) = alloc_test_pages(4u64)?
+        defer { let _ = (try port_guest_mem.vm_free(page, plen)).is_ok() }
+        let sh = std.sync.Shared.new_mutex(mock_icu_new())
+        defer std.sync.Shared.release_mutex(move sh)
+        let slot = std.sync.Shared.new_mutex(LtSlot { st: .None })
+        defer std.sync.Shared.release_mutex(move slot)
+        let probe = std.sync.Shared.new_mutex(lt_probe_new())
+        defer std.sync.Shared.release_mutex(move probe)
+        let mref = sh.share()
+        let lref = slot.share()
+        provide { MockIcuHost(move mref), LtLease(move lref) } {
+            let rsp = page + 0x2000u64
+            let va_ex = DISPATCH_BASE + 111u64 * DISPATCH_STRIDE
+            let z = Win64Args.from_host_call(0u64, 0u64, 0u64, 0u64, rsp)
+            assert try_dispatch_unlocked(0xFFFF_4000_0000_0000u64, z) is .Fallback
+            assert try_dispatch_unlocked(DISPATCH_BASE, z) is .Fallback
+            assert try_dispatch_unlocked(va_ex, z) is .StateUnavailable
+
+            let st = IcuBState.new()
+            let status = page + 0x101u64
+            let loc = page + 0x180u64
+            wr_cstr(loc, "UTF-8")
+            wr_i32(status, 0i32)
+            let c1 = ucnv_open_helper(mut st, loc, status)
+            let c2 = ucnv_open_helper(mut st, loc, status)
+            assert c1 != 0u64 && c2 != 0u64
+            let src_b = page + 0x301u64
+            let dst_b = page + 0x321u64
+            wr_cstr(src_b, "ab")
+            let tgt_slot = page + 0x400u64
+            let src_slot = page + 0x408u64
+            wr_u64(tgt_slot, dst_b)
+            wr_u64(src_slot, src_b)
+            wr_u64(rsp + 0x20u64, src_slot)
+            wr_u64(rsp + 0x28u64, src_b + 2u64)
+            wr_u64(rsp + 0x30u64, 0u64)
+            wr_u64(rsp + 0x38u64, 0u64)
+            wr_u64(rsp + 0x40u64, 0u64)
+            wr_u64(rsp + 0x48u64, 0u64)
+            wr_u64(rsp + 0x50u64, 0u64)
+            wr_u64(rsp + 0x58u64, 1u64)
+            wr_u64(rsp + 0x60u64, status)
+            let u_src = page + 0x500u64
+            wr_ascii_u16(u_src, "hi")
+            std.sync.Shared.with_mutex(slot) { mut c => c.st = .Some(move st) }
+
+            let pref = probe.share()
+            provide { LtProbeHost(move pref) } {
+                wr_i32(status, 0i32)
+                let r = try_dispatch_unlocked(va_ex, Win64Args.from_host_call(c1, c2, tgt_slot, dst_b + 8u64, rsp))
+                assert r is .Handled(_)
+                assert rd_i32(status) == U_ZERO_ERROR
+                wr_i32(status, 0i32)
+                assert ucnv_from_uchars_unlocked(c1, dst_b, 8i32, u_src, 2i32, status).is_some()
+            }
+            let (hits, re, blk) = std.sync.Shared.with_mutex(probe) { p => (p.hits, p.reentered, p.blocked) }
+            assert hits == 2u64 && re == 2u64 && blk == 0u64
+            let .Some(st_end) = std.sync.Shared.with_mutex(slot) { mut c => std.mem.replace(mut c.st, .None) } else {
+                assert false; return
+            }
+            st_end.destroy_with_host()
+        }
+    }
+}

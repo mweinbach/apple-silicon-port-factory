@@ -1,0 +1,356 @@
+// SPDX-License-Identifier: LGPL-2.1-or-later
+// Derived from crates/win32-rt/src/misc/{evr,mfmediaengine,mfplay,resampledmo,
+// winegstreamer,wmasf,wmvdecod}.rs, evr/retail.rs, and winegstreamer/video/*.rs.
+// Upstream Wine 11.23 / 12.0-rc2 dlls/{evr,mfmediaengine,mfplay,resampledmo,
+// winegstreamer,wmasf,wmvdecod}/ (LGPL-2.1-or-later).
+// See LICENSE-LGPL-2.1 and THIRD_PARTY_NOTICES.md.
+
+/// Ownership-transfer lease service and unlocked re-entrant dispatchers for
+/// `win32_t3_mf_codecs_3` (slot `0x95`), releasing `MfCodecs3State` before
+/// delegating COM calls on aggregated `EvrVideoPresenter2` (`zero_evr_retail`).
+namespace win32_t3_mf_codecs_3
+
+/// Ownership-transfer lease over `MfCodecs3State`.
+pub service MfCodecs3StateLease {
+    fn take() -> Option<MfCodecs3State>
+    fn put(move st: MfCodecs3State)
+}
+
+/// Outcome of `try_dispatch_unlocked`.
+@derive(Copy)
+pub enum MfCodecs3UnlockedResult {
+    Handled(DispatchResult)
+    StateUnavailable
+    Fallback
+}
+
+priv fn scratch_alloc_u(bytes: u64) -> u64 needs { port_guest_mem.GuestMemSys, MfCodecs3StateLease } {
+    let .Some(st) = MfCodecs3StateLease.take() else { return 0u64 }
+    let p = heap_alloc_zero(mut st, bytes)
+    MfCodecs3StateLease.put(move st)
+    p
+}
+
+priv fn scratch_free_u(ptr: u64) needs { port_guest_mem.GuestMemSys, MfCodecs3StateLease } {
+    if ptr == 0u64 { return }
+    if MfCodecs3StateLease.take() is .Some(st) {
+        heap_free_raw(mut st, ptr)
+        MfCodecs3StateLease.put(move st)
+    }
+}
+
+priv fn com_call_raw_unlocked(
+    obj_va: u64,
+    slot: u32,
+    a0: u64,
+    a1: u64,
+    a2: u64,
+    a3: u64,
+    a4: u64,
+    a5: u64,
+) -> Option<u64> needs { port_guest_mem.GuestMemSys, MfCodecs3Host, MfCodecs3StateLease } {
+    if obj_va == 0u64 { return .None }
+    let .Some(st) = MfCodecs3StateLease.take() else { return .None }
+    if st.destroyed {
+        MfCodecs3StateLease.put(move st)
+        return .None
+    }
+    if st.objects.lookup(obj_va) is .Some(face) {
+        if st.call_depth >= MAX_CALL_DEPTH {
+            MfCodecs3StateLease.put(move st)
+            return .None
+        }
+        let stack_va = heap_alloc_zero(mut st, 24u64)
+        if stack_va != 0u64 {
+            guest_wr_u64(stack_va, a3)
+            guest_wr_u64(stack_va + 8u64, a4)
+            guest_wr_u64(stack_va + 16u64, a5)
+        }
+        st.call_depth += 1u32
+        let res = dispatch_com_face_slot(
+            mut st,
+            face.iface,
+            slot,
+            Win64Args.from_regs(obj_va, a0, a1, a2, stack_va),
+        )
+        st.call_depth -= 1u32
+        heap_free_raw(mut st, stack_va)
+        MfCodecs3StateLease.put(move st)
+        return .Some(if res.returns_xmm0 { res.xmm0 } else { res.rax })
+    }
+    MfCodecs3StateLease.put(move st)
+    MfCodecs3Host.call_com(obj_va, slot, a0, a1, a2, a3, a4, a5)
+}
+
+priv fn com_add_ref_unlocked(obj_va: u64) -> u32 needs {
+    port_guest_mem.GuestMemSys, MfCodecs3Host, MfCodecs3StateLease
+} {
+    if obj_va == 0u64 { return 0u32 }
+    low_u32(com_call_raw_unlocked(obj_va, 1u32, 0u64, 0u64, 0u64, 0u64, 0u64, 0u64) ?? 0u64)
+}
+
+priv fn com_release_unlocked(obj_va: u64) -> u32 needs {
+    port_guest_mem.GuestMemSys, MfCodecs3Host, MfCodecs3StateLease
+} {
+    if obj_va == 0u64 { return 0u32 }
+    low_u32(com_call_raw_unlocked(obj_va, 2u32, 0u64, 0u64, 0u64, 0u64, 0u64, 0u64) ?? 0u64)
+}
+
+priv fn com_qi_guid_unlocked(obj_va: u64, iid: port_bytes.Guid) -> (i32, u64) needs {
+    port_guest_mem.GuestMemSys, MfCodecs3Host, MfCodecs3StateLease
+} {
+    if obj_va == 0u64 { return (E_INVALIDARG, 0u64) }
+    let buf = scratch_alloc_u(24u64)
+    if buf == 0u64 { return (E_OUTOFMEMORY, 0u64) }
+    guest_wr_guid(buf, iid)
+    let hr = match com_call_raw_unlocked(obj_va, 0u32, buf, buf + 16u64, 0u64, 0u64, 0u64, 0u64) {
+        .Some(v) => low_u32(v).cast_signed()
+        .None => E_UNEXPECTED
+    }
+    let out = guest_rd_u64(buf + 16u64) ?? 0u64
+    scratch_free_u(buf)
+    (hr, out)
+}
+
+priv fn pres2_nd_release_unlocked(id: u32) -> Option<u32> needs {
+    port_guest_mem.GuestMemSys, MfCodecs3Host, MfCodecs3StateLease
+} {
+    let .Some(st) = MfCodecs3StateLease.take() else { return .None }
+    let .Some(obj) = st.evr_pres2s.remove(id) else {
+        MfCodecs3StateLease.put(move st)
+        return .Some(0u32)
+    }
+    if obj.refs <= 1u32 {
+        free_com_face(mut st, obj.face_unk)
+        free_com_face(mut st, obj.face_pres)
+        free_com_face(mut st, obj.face_vdc)
+        free_com_face(mut st, obj.face_svc)
+        free_com_face(mut st, obj.face_cli)
+        free_com_face(mut st, obj.face_devid)
+        free_com_face(mut st, obj.face_stats)
+        let inner = obj.inner_presenter_va
+        MfCodecs3StateLease.put(move st)
+        let _ = com_release_unlocked(inner)
+        return .Some(0u32)
+    }
+    obj.refs -= 1u32
+    let r = obj.refs
+    st.evr_pres2s.insert(id, move obj)
+    MfCodecs3StateLease.put(move st)
+    .Some(r)
+}
+
+priv fn pres2_del_add_ref_unlocked(id: u32) -> Option<u32> needs {
+    port_guest_mem.GuestMemSys, MfCodecs3Host, MfCodecs3StateLease
+} {
+    let .Some(st) = MfCodecs3StateLease.take() else { return .None }
+    let outer = match st.evr_pres2s.get_view(id) {
+        .Some(o) => o.outer
+        .None => {
+            MfCodecs3StateLease.put(move st)
+            return .Some(0u32)
+        }
+    }
+    if outer != 0u64 {
+        let ok = valid_com_slot(st, outer, 1u32)
+        MfCodecs3StateLease.put(move st)
+        return .Some(if ok { com_add_ref_unlocked(outer) } else { 0u32 })
+    }
+    let r = pres2_nd_add_ref(mut st, id)
+    MfCodecs3StateLease.put(move st)
+    .Some(r)
+}
+
+priv fn pres2_del_release_unlocked(id: u32) -> Option<u32> needs {
+    port_guest_mem.GuestMemSys, MfCodecs3Host, MfCodecs3StateLease
+} {
+    let .Some(st) = MfCodecs3StateLease.take() else { return .None }
+    let outer = match st.evr_pres2s.get_view(id) {
+        .Some(o) => o.outer
+        .None => {
+            MfCodecs3StateLease.put(move st)
+            return .Some(0u32)
+        }
+    }
+    if outer != 0u64 {
+        let ok = valid_com_slot(st, outer, 2u32)
+        MfCodecs3StateLease.put(move st)
+        return .Some(if ok { com_release_unlocked(outer) } else { 0u32 })
+    }
+    MfCodecs3StateLease.put(move st)
+    pres2_nd_release_unlocked(id)
+}
+
+priv fn pres2_nd_qi_unlocked(id: u32, riid_va: u64, ppv: u64) -> Option<i32> needs {
+    port_guest_mem.GuestMemSys, MfCodecs3Host, MfCodecs3StateLease
+} {
+    if !writable_guest(ppv, 8u64) { return .Some(E_POINTER) }
+    write_null_out(ppv)
+    if !readable_guest(riid_va, 16u64) { return .Some(E_POINTER) }
+    let .Some(iid) = guest_rd_guid(riid_va) else { return .Some(E_POINTER) }
+    let .Some(st) = MfCodecs3StateLease.take() else { return .None }
+    let .Some(o) = st.evr_pres2s.get_view(id) else {
+        MfCodecs3StateLease.put(move st)
+        return .Some(E_INVALIDARG)
+    }
+    let f_unk = o.face_unk
+    let f_pres = o.face_pres
+    let f_vdc = o.face_vdc
+    let f_svc = o.face_svc
+    let f_cli = o.face_cli
+    let f_dev = o.face_devid
+    let f_stats = o.face_stats
+    if iid == IID_IUNKNOWN {
+        let _ = pres2_nd_add_ref(mut st, id)
+        MfCodecs3StateLease.put(move st)
+        guest_wr_u64(ppv, f_unk)
+        return .Some(S_OK)
+    }
+    MfCodecs3StateLease.put(move st)
+    let out_va = if iid == IID_IMF_VIDEO_PRESENTER || iid == IID_IMF_CLOCK_STATE_SINK {
+        f_pres
+    } else if iid == IID_IMF_VIDEO_DISPLAY_CONTROL {
+        f_vdc
+    } else if iid == IID_IMF_GET_SERVICE {
+        f_svc
+    } else if iid == IID_IMF_TOPOLOGY_SERVICE_LOOKUP_CLIENT {
+        f_cli
+    } else if iid == IID_IMF_VIDEO_DEVICE_ID {
+        f_dev
+    } else if iid == IID_IMF_VIDEO_PRESENTER2_QUEUE_STATS {
+        f_stats
+    } else {
+        return .Some(E_NOINTERFACE)
+    }
+    if pres2_del_add_ref_unlocked(id).is_none() { return .None }
+    guest_wr_u64(ppv, out_va)
+    .Some(S_OK)
+}
+
+priv fn pres2_del_qi_unlocked(id: u32, riid_va: u64, ppv: u64) -> Option<i32> needs {
+    port_guest_mem.GuestMemSys, MfCodecs3Host, MfCodecs3StateLease
+} {
+    if !writable_guest(ppv, 8u64) { return .Some(E_POINTER) }
+    write_null_out(ppv)
+    if !readable_guest(riid_va, 16u64) { return .Some(E_POINTER) }
+    let .Some(st) = MfCodecs3StateLease.take() else { return .None }
+    let outer = match st.evr_pres2s.get_view(id) {
+        .Some(o) => o.outer
+        .None => {
+            MfCodecs3StateLease.put(move st)
+            return .Some(E_INVALIDARG)
+        }
+    }
+    if outer != 0u64 {
+        let ok = valid_com_slot(st, outer, 0u32)
+        MfCodecs3StateLease.put(move st)
+        if !ok { return .Some(E_POINTER) }
+        let .Some(iid) = guest_rd_guid(riid_va) else { return .Some(E_POINTER) }
+        let (hr, out_va) = com_qi_guid_unlocked(outer, iid)
+        guest_wr_u64(ppv, out_va)
+        return .Some(hr)
+    }
+    MfCodecs3StateLease.put(move st)
+    pres2_nd_qi_unlocked(id, riid_va, ppv)
+}
+
+priv fn lookup_pres2_unlocked(
+    iface: u32,
+    slot: u32,
+    a: Win64Args,
+) -> Option<Result<u32, u64>> needs { port_guest_mem.GuestMemSys, MfCodecs3Host, MfCodecs3StateLease } {
+    let .Some(st) = MfCodecs3StateLease.take() else { return .None }
+    let res: Result<u32, u64> = match pres2_lookup_or_invalid(st, iface, slot, a) {
+        .Ok((id, _)) => .Ok(id)
+        .Err(r) => .Err(r)
+    }
+    MfCodecs3StateLease.put(move st)
+    .Some(res)
+}
+
+/// Dispatch `EvrVideoPresenter2` delegating/releasing COM methods without
+/// holding `MfCodecs3State` across outer-unknown or inner-presenter callbacks.
+pub fn try_dispatch_unlocked(
+    va: u64,
+    a: Win64Args,
+) -> MfCodecs3UnlockedResult needs { port_guest_mem.GuestMemSys, MfCodecs3Host, MfCodecs3StateLease } {
+    let .Some(t) = decode_vtable_va(va) else { return .Fallback }
+    let iface = t.iface
+    let slot = t.slot
+    let is_unk = iface == IFACE_EVR_PRES2_UNK
+    let is_del = iface == IFACE_EVR_PRES2
+        || iface == IFACE_EVR_PRES2_VDC
+        || iface == IFACE_EVR_PRES2_SVC
+        || iface == IFACE_EVR_PRES2_CLI
+        || iface == IFACE_EVR_PRES2_DEVID
+        || iface == IFACE_EVR_PRES2_STATS
+    let intercept = (is_unk && (slot == 0u32 || slot == 2u32))
+        || (is_del && (slot == 0u32 || slot == 1u32 || slot == 2u32))
+        || (iface == IFACE_EVR_PRES2_SVC && slot == 3u32)
+    if !intercept { return .Fallback }
+    if iface == IFACE_EVR_PRES2_SVC && slot == 3u32 {
+        if !writable_guest(a.r9, 8u64) { return .Handled(ret_hr(E_POINTER)) }
+        write_null_out(a.r9)
+        let .Some(st_chk) = MfCodecs3StateLease.take() else { return .StateUnavailable }
+        let destroyed = st_chk.destroyed
+        MfCodecs3StateLease.put(move st_chk)
+        if destroyed { return .Handled(ret_hr(E_INVALIDARG)) }
+        let id = match lookup_pres2_unlocked(iface, slot, a) {
+            .None => return .StateUnavailable
+            .Some(.Err(r)) => return .Handled(ret_u64(r))
+            .Some(.Ok(v)) => v
+        }
+        if !readable_guest(a.rdx, 16u64) || !readable_guest(a.r8, 16u64) {
+            return .Handled(ret_hr(E_POINTER))
+        }
+        let .Some(svc) = guest_rd_guid(a.rdx) else { return .Handled(ret_hr(E_POINTER)) }
+        if svc == MR_VIDEO_RENDER_SERVICE {
+            return match pres2_del_qi_unlocked(id, a.r8, a.r9) {
+                .Some(hr) => .Handled(ret_hr(hr))
+                .None => .StateUnavailable
+            }
+        }
+        return .Fallback
+    }
+    let .Some(st_chk) = MfCodecs3StateLease.take() else { return .StateUnavailable }
+    let destroyed = st_chk.destroyed
+    let lres: Result<u32, u64> = if destroyed {
+        .Err(hr_to_rax(E_INVALIDARG))
+    } else {
+        match pres2_lookup_or_invalid(st_chk, iface, slot, a) {
+            .Ok((id, _)) => .Ok(id)
+            .Err(r) => .Err(r)
+        }
+    }
+    MfCodecs3StateLease.put(move st_chk)
+    let id = match lres {
+        .Ok(v) => v
+        .Err(r) => return .Handled(ret_u64(r))
+    }
+    if is_unk {
+        if slot == 0u32 {
+            return match pres2_nd_qi_unlocked(id, a.rdx, a.r8) {
+                .Some(hr) => .Handled(ret_hr(hr))
+                .None => .StateUnavailable
+            }
+        }
+        return match pres2_nd_release_unlocked(id) {
+            .Some(r) => .Handled(ret_u64(r.to_u64()))
+            .None => .StateUnavailable
+        }
+    }
+    match slot {
+        0u32 => match pres2_del_qi_unlocked(id, a.rdx, a.r8) {
+            .Some(hr) => .Handled(ret_hr(hr))
+            .None => .StateUnavailable
+        }
+        1u32 => match pres2_del_add_ref_unlocked(id) {
+            .Some(r) => .Handled(ret_u64(r.to_u64()))
+            .None => .StateUnavailable
+        }
+        _ => match pres2_del_release_unlocked(id) {
+            .Some(r) => .Handled(ret_u64(r.to_u64()))
+            .None => .StateUnavailable
+        }
+    }
+}

@@ -1,0 +1,111 @@
+// SPDX-License-Identifier: LGPL-2.1-or-later
+// Ported from crates/win32-rt/src/misc/ninput.rs and Wine 11.23/12.0-rc2
+// (LGPL-2.1-or-later).
+// Copyright 2021-2022 Rémi Bernon for CodeWeavers, and the Wine project authors.
+// See THIRD_PARTY_NOTICES.md and LICENSE-LGPL-2.1.
+// Ownership-transfer lease service and unlocked re-entrant dispatcher for
+// `win32_t3_gaming_2` (slot `0x9D`), releasing `Gaming2State` across `ninput`
+// output callbacks so re-entrant `#2501`/`#2502`/`#2505` calls see the real
+// per-context `active_callbacks` guard instead of `BUSY re-entrant`.
+namespace win32_t3_gaming_2
+
+/// Ownership-transfer lease over `Gaming2State` (mirrors `D3dxStateLease`).
+pub service Gaming2StateLease {
+    fn take() -> Option<Gaming2State>
+    fn put(move st: Gaming2State)
+}
+
+/// Outcome of `try_dispatch_unlocked`.
+@derive(Copy)
+pub enum Gaming2UnlockedResult {
+    Handled(u64)
+    StateUnavailable
+    Fallback
+}
+
+priv fn ni_dispatch_outputs_unlocked(
+    handle: u64,
+    outputs: [NiOutput2],
+) needs { port_guest_mem.GuestMemSys, Gaming2Host, Gaming2StateLease } {
+    for i in 0u64..outputs.len() {
+        let .Some(st) = Gaming2StateLease.take() else { return }
+        let cb_opt: Option<NiCallback> = if st.ninput.contexts.get_view(handle) is .Some(v) {
+            .Some(v.callback)
+        } else {
+            .None
+        }
+        let .Some(cb) = cb_opt else {
+            Gaming2StateLease.put(move st)
+            return
+        }
+        if !Gaming2Host.is_valid_callback(cb.function) {
+            Gaming2StateLease.put(move st)
+            return
+        }
+        let sz = if cb.version2 { NI_OUTPUT2_SIZE } else { NI_OUTPUT_SIZE }
+        let stage = heap_alloc(mut st, sz)
+        if stage == 0u64 {
+            Gaming2StateLease.put(move st)
+            return
+        }
+        if cb.version2 { ni_wr_output_v2(stage, outputs[i]) } else { ni_wr_output_v1(stage, outputs[i]) }
+        let tid = Gaming2Host.current_thread_id()
+        ni_push_cb(mut st, tid, handle)
+        Gaming2StateLease.put(move st)
+
+        let _ = Gaming2Host.call_guest6(cb.function, cb.data, stage, 0u64, 0u64, 0u64, 0u64)
+
+        if Gaming2StateLease.take() is .Some(st2) {
+            ni_pop_cb(mut st2, tid, handle)
+            heap_free(mut st2, stage)
+            Gaming2StateLease.put(move st2)
+        }
+    }
+}
+
+priv fn ni_run_unlocked(
+    id: u32,
+    a: Win64Args,
+) -> Gaming2UnlockedResult needs {
+    port_guest_mem.GuestMemSys, Gaming2Host, Gaming2StateLease
+} {
+    let .Some(st) = Gaming2StateLease.take() else { return .StateUnavailable }
+    if st.destroyed {
+        Gaming2StateLease.put(move st)
+        return .Fallback
+    }
+    let handle = a.rcx
+    let step: Result<Vec<NiOutput2>, i32> = match id {
+        71u32 => ni_stop_with_time_step(mut st, handle, a.rdx)
+        72u32 => ni_process_buffered_step(mut st, handle)
+        73u32 => ni_process_inertia_step(mut st, handle)
+        74u32 => ni_process_frames_step(mut st, handle, a.u32_arg(1u64), a.u32_arg(2u64), a.r9)
+        88u32 => ni_stop_step(mut st, handle)
+        90u32 => ni_process_inertia_with_time_step(mut st, handle, a.rdx)
+        _ => .Err(E_NOTIMPL)
+    }
+    Gaming2StateLease.put(move st)
+    match step {
+        .Ok(outputs) => {
+            ni_dispatch_outputs_unlocked(handle, outputs.view_of())
+            .Handled(hr_ret(S_OK))
+        }
+        .Err(hr) => .Handled(hr_ret(hr))
+    }
+}
+
+/// Dispatch callback-invoking `win32_t3_gaming_2` tokens with `Gaming2StateLease`.
+pub fn try_dispatch_unlocked(
+    va: u64,
+    a: Win64Args,
+) -> Gaming2UnlockedResult needs {
+    port_guest_mem.GuestMemSys, Gaming2Host, Gaming2StateLease
+} {
+    let .Some(id) = export_id_from_va_at(DISPATCH_BASE, DISPATCH_STRIDE, va) else {
+        return .Fallback
+    }
+    if id == 71u32 || id == 72u32 || id == 73u32 || id == 74u32 || id == 88u32 || id == 90u32 {
+        return ni_run_unlocked(id, a)
+    }
+    .Fallback
+}

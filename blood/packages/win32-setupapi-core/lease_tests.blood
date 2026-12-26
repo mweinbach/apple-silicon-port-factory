@@ -1,0 +1,182 @@
+// SPDX-License-Identifier: LGPL-2.1-or-later
+// Derived from crates/win32-rt/src/misc/setupapi.rs and submodules.
+// Upstream Wine 12.0-rc2 dlls/setupapi/ and include/setupapi.h:
+// Copyright (C) 2000 Andreas Mohr for CodeWeavers, 2000 James Hatheway,
+// 2002, 2005 Alexandre Julliard for CodeWeavers, 2007 Juan Lang.
+// See THIRD_PARTY_NOTICES.md and LICENSE-LGPL-2.1.
+// Focused re-entrancy unit tests for `win32_setupapi_core` lease dispatch (`lease.blood`).
+namespace win32_setupapi_core
+
+priv struct LtSlot {
+    st: Option<SetupApiCoreState>
+}
+
+@derive(Copy)
+priv struct LtProbe {
+    hits: u64
+    reentered: u64
+    blocked: u64
+    extra: u64
+}
+
+priv layer LtLease(
+    move cell: std.sync.Shared<std.sync.Mutex<LtSlot>>,
+): SetupApiCoreStateLease {
+    fn take() -> Option<SetupApiCoreState> {
+        std.sync.Shared.with_mutex(cell) { mut s => std.mem.replace(mut s.st, .None) }
+    }
+    fn put(move st: SetupApiCoreState) {
+        std.sync.Shared.with_mutex(cell) { mut s => s.st = .Some(move st) }
+    }
+}
+
+priv fn lt_probe_new() -> LtProbe {
+    LtProbe { hits: 0u64, reentered: 0u64, blocked: 0u64, extra: 0u64 }
+}
+
+priv layer LtProbeHost(
+    move probe: std.sync.Shared<std.sync.Mutex<LtProbe>>,
+): SetupApiCoreHost needs { SetupApiCoreHost, SetupApiCoreStateLease } {
+    fn check_memory(addr: u64, len: u64, write: bool) -> bool { SetupApiCoreHost.check_memory(addr, len, write) }
+    fn is_user_admin() -> bool { SetupApiCoreHost.is_user_admin() }
+    fn non_interactive_mode() -> bool { SetupApiCoreHost.non_interactive_mode() }
+    fn get_env(name: str) -> Option<str> { SetupApiCoreHost.get_env(name) }
+    fn expand_env(text: str) -> Option<str> { SetupApiCoreHost.expand_env(text) }
+    fn windows_dir() -> str { SetupApiCoreHost.windows_dir() }
+    fn system_dir() -> str { SetupApiCoreHost.system_dir() }
+    fn os_version() -> (u32, u32, u32) { SetupApiCoreHost.os_version() }
+    fn current_thread_id() -> u64 { SetupApiCoreHost.current_thread_id() }
+    fn heap_alloc(bytes: u32) -> u64 { SetupApiCoreHost.heap_alloc(bytes) }
+    fn heap_realloc(ptr: u64, bytes: u32) -> u64 { SetupApiCoreHost.heap_realloc(ptr, bytes) }
+    fn heap_free(ptr: u64) { SetupApiCoreHost.heap_free(ptr) }
+    fn heap_size(ptr: u64) -> Option<u64> { SetupApiCoreHost.heap_size(ptr) }
+    fn heap_is_ours(ptr: u64) -> bool { SetupApiCoreHost.heap_is_ours(ptr) }
+    fn is_valid_callback(addr: u64) -> bool { SetupApiCoreHost.is_valid_callback(addr) }
+    fn call_guest_callback(addr: u64, context: u64, msg: u32, p1: u64, p2: u64) -> Option<u32> {
+        std.sync.Shared.with_mutex(probe) { mut p => p.hits += 1u64 }
+        if SetupApiCoreStateLease.take() is .Some(st) {
+            let q_cnt = st.queues.len()
+            SetupApiCoreStateLease.put(move st)
+            std.sync.Shared.with_mutex(probe) { mut p =>
+                p.reentered += 1u64
+                if q_cnt >= 1u64 { p.extra += 1u64 }
+            }
+        } else {
+            std.sync.Shared.with_mutex(probe) { mut p => p.blocked += 1u64 }
+        }
+        .Some(0u32)
+    }
+    fn send_message_w(hwnd: u64, msg: u32, wparam: u64, lparam: i64) { SetupApiCoreHost.send_message_w(hwnd, msg, wparam, lparam) }
+    fn validate_owner_window(hwnd: u64) -> u32 { SetupApiCoreHost.validate_owner_window(hwnd) }
+    fn prompt_oem_disk(flags: u32, parent: u64, initial_path: str) -> OemDiskChoice fails { HostErr } { SetupApiCoreHost.prompt_oem_disk(flags, parent, initial_path)? }
+    fn present_driver_prompt(parent: u64, body: str) -> bool fails { HostErr } { SetupApiCoreHost.present_driver_prompt(parent, body)? }
+    fn add_mini_icon(hbm_image: u64, hbm_mask: u64) -> i32 { SetupApiCoreHost.add_mini_icon(hbm_image, hbm_mask) }
+    fn path_absolute(guest: str) -> str { SetupApiCoreHost.path_absolute(guest) }
+    fn is_mounted(guest: str) -> bool { SetupApiCoreHost.is_mounted(guest) }
+    fn drive_type(root: str) -> u32 { SetupApiCoreHost.drive_type(root) }
+    fn stat_mapped(guest: str, check_no_symlink: bool) -> HostFileStat fails { HostErr } { SetupApiCoreHost.stat_mapped(guest, check_no_symlink)? }
+    fn read_file_mapped(guest: str, max_bytes: u64, no_symlink: bool) -> Vec<u8> fails { HostErr } { SetupApiCoreHost.read_file_mapped(guest, max_bytes, no_symlink)? }
+    fn read_dir_mapped(guest: str, check_mount: bool) -> Vec<HostDirEntry> fails { HostErr } { SetupApiCoreHost.read_dir_mapped(guest, check_mount)? }
+    fn write_file_atomic(guest: str, leaf: str, expected_old: Option<Vec<u8>>, data: Vec<u8>) fails { HostErr } { SetupApiCoreHost.write_file_atomic(guest, leaf, expected_old, data)? }
+    fn check_writable_target(guest: str) fails { HostErr } { SetupApiCoreHost.check_writable_target(guest)? }
+    fn create_dir(guest: str) fails { HostErr } { SetupApiCoreHost.create_dir(guest)? }
+    fn remove_dir(guest: str) fails { HostErr } { SetupApiCoreHost.remove_dir(guest)? }
+    fn delete_file(guest: str) fails { HostErr } { SetupApiCoreHost.delete_file(guest)? }
+    fn move_file(src: str, dst: str) fails { HostErr } { SetupApiCoreHost.move_file(src, dst)? }
+    fn find_first_file_w(pattern: str) -> Vec<u8> fails { HostErr } { SetupApiCoreHost.find_first_file_w(pattern)? }
+    fn open_file_read(guest: str) -> u64 fails { HostErr } { SetupApiCoreHost.open_file_read(guest)? }
+    fn map_file_handle(file_handle: u64, max_bytes: u32) -> HostMappedFile fails { HostErr } { SetupApiCoreHost.map_file_handle(file_handle, max_bytes)? }
+    fn unmap_view(base_va: u64) -> bool { SetupApiCoreHost.unmap_view(base_va) }
+    fn close_handle(handle: u64) -> bool { SetupApiCoreHost.close_handle(handle) }
+    fn stage_copy(src: str, dst: str, raw: bool, overwrite: bool) -> HostStagedCopy fails { HostErr } { SetupApiCoreHost.stage_copy(src, dst, raw, overwrite)? }
+    fn publish_staged_copy(token: u64, overwrite: bool) fails { HostErr } { SetupApiCoreHost.publish_staged_copy(token, overwrite)? }
+    fn discard_staged_copy(token: u64) { SetupApiCoreHost.discard_staged_copy(token) }
+    fn file_version(guest: str) -> Option<HostFileVersion> { SetupApiCoreHost.file_version(guest) }
+    fn is_catalog_file(guest: str) -> bool { SetupApiCoreHost.is_catalog_file(guest) }
+    fn reg_open_key(root: u64, subkey: str, access: u32) -> u64 fails { HostErr } { SetupApiCoreHost.reg_open_key(root, subkey, access)? }
+    fn reg_create_key(root: u64, subkey: str, access: u32) -> u64 fails { HostErr } { SetupApiCoreHost.reg_create_key(root, subkey, access)? }
+    fn reg_close_key(hkey: u64) -> u32 { SetupApiCoreHost.reg_close_key(hkey) }
+    fn reg_query_value(hkey: u64, name: Option<str>) -> HostRegValue fails { HostErr } { SetupApiCoreHost.reg_query_value(hkey, name)? }
+    fn reg_set_value(hkey: u64, name: Option<str>, reg_type: u32, data: Vec<u8>) -> u32 { SetupApiCoreHost.reg_set_value(hkey, name, reg_type, data) }
+    fn reg_delete_value(hkey: u64, name: Option<str>) -> u32 { SetupApiCoreHost.reg_delete_value(hkey, name) }
+    fn reg_delete_tree(root: u64, subkey: str) -> u32 { SetupApiCoreHost.reg_delete_tree(root, subkey) }
+    fn spool_driver_dir() -> Option<str> { SetupApiCoreHost.spool_driver_dir() }
+    fn spool_print_proc_dir() -> Option<str> { SetupApiCoreHost.spool_print_proc_dir() }
+    fn get_file_security(path: str, parts: u32) -> Vec<u8> fails { HostErr } { SetupApiCoreHost.get_file_security(path, parts)? }
+    fn set_file_security(path: str, parts: u32, sd_va: u64) fails { HostErr } { SetupApiCoreHost.set_file_security(path, parts, sd_va)? }
+    fn take_ownership_file(path: str) fails { HostErr } { SetupApiCoreHost.take_ownership_file(path)? }
+    fn install_catalog(source: str, selected: Option<str>) -> str fails { HostErr } { SetupApiCoreHost.install_catalog(source, selected)? }
+    fn scm_apply_services(adds: Vec<HostServiceSpec>, deletes: Vec<str>) fails { HostErr } { SetupApiCoreHost.scm_apply_services(adds, deletes)? }
+    fn get_inf_sources(hinf: u64) -> Option<Vec<HostInfSource>> { SetupApiCoreHost.get_inf_sources(hinf) }
+    fn set_inf_user_dir(hinf: u64, id: u32, dir: Option<str>) { SetupApiCoreHost.set_inf_user_dir(hinf, id, dir) }
+    fn class_guids_from_name(name: str) -> Vec<[u8; 16]> fails { HostErr } { SetupApiCoreHost.class_guids_from_name(name)? }
+    fn get_device_interface_property(set: u64, iface_va: u64, prop_key_va: u64, prop_type_va: u64, buf_va: u64, size: u32, required_va: u64, flags: u32) fails { HostErr } { SetupApiCoreHost.get_device_interface_property(set, iface_va, prop_key_va, prop_type_va, buf_va, size, required_va, flags)? }
+    fn query_driver_scope(set: u64, has_data: bool, data_bytes: [u8; 32]) -> DriverScopeInfo fails { HostErr } { SetupApiCoreHost.query_driver_scope(set, has_data, data_bytes)? }
+    fn update_driver_scope_params(set: u64, has_data: bool, data_bytes: [u8; 32], flags: u32, flags_ex: u32, driver_path: str) fails { HostErr } { SetupApiCoreHost.update_driver_scope_params(set, has_data, data_bytes, flags, flags_ex, driver_path)? }
+    fn device_ids(set: u64, device_key: u64, compatible: bool) -> Vec<str> { SetupApiCoreHost.device_ids(set, device_key, compatible) }
+    fn device_driver_text(set: u64, device_key: u64, pid: u32) -> Option<str> { SetupApiCoreHost.device_driver_text(set, device_key, pid) }
+    fn is_excluded_class(class_guid: [u8; 16]) -> bool fails { HostErr } { SetupApiCoreHost.is_excluded_class(class_guid)? }
+    fn has_device_installer(set: u64, device_key: u64) -> bool fails { HostErr } { SetupApiCoreHost.has_device_installer(set, device_key)? }
+    fn has_class_installer(class_guid: [u8; 16]) -> bool fails { HostErr } { SetupApiCoreHost.has_class_installer(class_guid)? }
+    fn open_dev_reg_key(set: u64, data_bytes: [u8; 32], scope: u32, hw_prof: u32, key_type: u32, sam: u32) -> u64 fails { HostErr } { SetupApiCoreHost.open_dev_reg_key(set, data_bytes, scope, hw_prof, key_type, sam)? }
+    fn install_guest_device_params(set: u64, devinst: u32, params: Vec<HostDeviceParam>) fails { HostErr } { SetupApiCoreHost.install_guest_device_params(set, devinst, params)? }
+    fn remove_device(set: u64, data_va: u64) fails { HostErr } { SetupApiCoreHost.remove_device(set, data_va)? }
+    fn register_device_info(set: u64, data_va: u64) fails { HostErr } { SetupApiCoreHost.register_device_info(set, data_va)? }
+    fn cm_update_hw_prof_flags(set: u64, devinst: u32, hw_profile: u32, set_mask: u32, clear_mask: u32) fails { HostErr } { SetupApiCoreHost.cm_update_hw_prof_flags(set, devinst, hw_profile, set_mask, clear_mask)? }
+    fn cm_disable_devnode(devinst: u32) fails { HostErr } { SetupApiCoreHost.cm_disable_devnode(devinst)? }
+    fn cm_enable_devnode(devinst: u32) fails { HostErr } { SetupApiCoreHost.cm_enable_devnode(devinst)? }
+    fn cm_get_devnode_reg_prop(devinst: u32, prop_id: u32) -> HostRegValue fails { HostErr } { SetupApiCoreHost.cm_get_devnode_reg_prop(devinst, prop_id)? }
+    fn cm_set_devnode_reg_prop(devinst: u32, prop_id: u32, data: Vec<u8>) fails { HostErr } { SetupApiCoreHost.cm_set_devnode_reg_prop(devinst, prop_id, data)? }
+}
+
+test "setupapi_core lease dispatch fallback busy and scan callback reentrancy" {
+    provide { port_guest_mem.GuestMemSys } {
+        let sc = alloc_test_buf(2048u64)
+        defer free_test_buf(sc)
+        let slot = std.sync.Shared.new_mutex(LtSlot { st: .None })
+        defer std.sync.Shared.release_mutex(move slot)
+        let probe = std.sync.Shared.new_mutex(lt_probe_new())
+        defer std.sync.Shared.release_mutex(move probe)
+        let lref = slot.share()
+        provide { FixtureHost, LtLease(move lref) } {
+            let .Some(scan_id) = export_id_by_name("SetupScanFileQueueA") else { assert false; return }
+            let va_scan = DISPATCH_BASE + scan_id.to_u64() * DISPATCH_STRIDE
+            let va_other = DISPATCH_BASE + 0u64 * DISPATCH_STRIDE
+            assert try_dispatch_unlocked(0xFFFF_4000_0000_0000u64, Win64Args.default()) is .Fallback
+            assert try_dispatch_unlocked(va_other, Win64Args.default()) is .Fallback
+            assert try_dispatch_unlocked(va_scan, Win64Args.default()) is .StateUnavailable
+
+            let st = SetupApiCoreState.new()
+            let q = call_by_name(mut st, "SetupOpenFileQueue", Win64Args.default())
+            let root = sc.0 + 16u64
+            let src = sc.0 + 128u64
+            let dst_dir = sc.0 + 256u64
+            let dst = sc.0 + 384u64
+            put_cstr(root, "C:\\src")
+            put_cstr(src, "a.dll")
+            put_cstr(dst_dir, "C:\\dst")
+            put_cstr(dst, "b.dll")
+            let qstk = make_stack([0u64, 0u64, dst_dir, dst, 0u64])
+            assert call_by_name(mut st, "SetupQueueCopyA", Win64Args.from_regs(q, root, 0u64, src, qstk.0)) == 1u64
+            free_test_buf(qstk)
+            std.sync.Shared.with_mutex(slot) { mut s => s.st = .Some(move st) }
+
+            let sstk = make_stack([0x1234u64, sc.0 + 512u64])
+            defer free_test_buf(sstk)
+            let pref = probe.share()
+            provide { LtProbeHost(move pref) } {
+                let r = try_dispatch_unlocked(
+                    va_scan,
+                    Win64Args.from_regs(q, SPQ_SCAN_CALLBACK.to_u64(), 0u64, 0x0000_0001_0000_1000u64, sstk.0),
+                )
+                assert r is .Handled(1u64)
+            }
+            let (hits, re, blk, ex) = std.sync.Shared.with_mutex(probe) { p => (p.hits, p.reentered, p.blocked, p.extra) }
+            assert hits >= 1u64 && re == hits && blk == 0u64 && ex >= 1u64
+            let .Some(st_end) = std.sync.Shared.with_mutex(slot) { mut s => std.mem.replace(mut s.st, .None) } else {
+                assert false; return
+            }
+            st_end.destroy()
+        }
+    }
+}

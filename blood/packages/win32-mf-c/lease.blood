@@ -1,0 +1,480 @@
+// SPDX-License-Identifier: LGPL-2.1-or-later
+// Ported from crates/win32-rt/src/misc/mf/{mf182,seq523}.rs, adapted from Wine
+// 11.23 / 12.0-rc2 dlls/mf/ and dlls/mfplat/main.c.
+// Copyright (C) 1993-2026 the Wine project authors; Austin English.
+
+/// Ownership-transfer lease service and unlocked re-entrant dispatchers for
+/// `win32_mf_c` (slot `0x35`), releasing `MfCState` across `MFGetMultipleServiceProviders`
+/// (`zero_mf182`), `IMFCollection` element callbacks, and `CSeqSourceRemoteStream`
+/// (`zero_seq523`, `lease_seq.blood`).
+namespace win32_mf_c
+
+/// Ownership-transfer lease over `MfCState`.
+pub service MfCStateLease {
+    fn take() -> Option<MfCState>
+    fn put(move st: MfCState)
+}
+
+/// Outcome of `try_dispatch_unlocked`.
+@derive(Copy)
+pub enum MfCUnlockedResult {
+    Handled(u64)
+    StateUnavailable
+    Fallback
+}
+
+priv fn priv_alloc_u(bytes: u64) -> u64 needs { port_guest_mem.GuestMemSys, MfCStateLease } {
+    let .Some(st) = MfCStateLease.take() else { return 0u64 }
+    let p = priv_alloc(mut st, bytes)
+    MfCStateLease.put(move st)
+    p
+}
+
+priv fn priv_alloc_zero_u(bytes: u64) -> u64 needs { port_guest_mem.GuestMemSys, MfCStateLease } {
+    let .Some(st) = MfCStateLease.take() else { return 0u64 }
+    let p = priv_alloc_zero(mut st, bytes)
+    MfCStateLease.put(move st)
+    p
+}
+
+priv fn priv_free_u(ptr: u64) needs { port_guest_mem.GuestMemSys, MfCStateLease } {
+    if ptr == 0u64 { return }
+    if MfCStateLease.take() is .Some(st) {
+        priv_free(mut st, ptr)
+        MfCStateLease.put(move st)
+    }
+}
+
+priv fn publish_u64_u(span: OutputSpan, v: u64) -> bool needs {
+    port_guest_mem.GuestMemSys, MfCHost, MfCStateLease
+} {
+    let .Some(st) = MfCStateLease.take() else { return false }
+    let ok = publish_u64(st, span, v)
+    MfCStateLease.put(move st)
+    ok
+}
+
+priv fn invoke_target_unlocked(fn_va: u64, args: [u64]) -> Option<u64> needs {
+    port_guest_mem.GuestMemSys, MfCHost, MfCStateLease
+} {
+    if is_com_vtable_va(fn_va) {
+        let s_idx = (fn_va - COM_VTABLE_BASE) / DISPATCH_STRIDE
+        let rcx = if args.len() > 0u64 { args[0u64] } else { 0u64 }
+        let rdx = if args.len() > 1u64 { args[1u64] } else { 0u64 }
+        let r8 = if args.len() > 2u64 { args[2u64] } else { 0u64 }
+        let r9 = if args.len() > 3u64 { args[3u64] } else { 0u64 }
+        let stack_va: u64 = 0u64
+        if args.len() > 4u64 {
+            let n = args.len() - 4u64
+            let p = priv_alloc_u(n * 8u64)
+            if p == 0u64 { return .None }
+            for i in 0u64..n {
+                port_guest_mem.GuestMemSys.wr_u64(p + i * 8u64, args[4u64 + i])
+            }
+            stack_va = p
+        }
+        let a = Win64Args { rcx, rdx, r8, r9, stack_args_va: stack_va, xmm2: 0u64 }
+        let out: Option<u64> = match try_dispatch_unlocked(fn_va, a) {
+            .Handled(v) => .Some(v)
+            .StateUnavailable => .None
+            .Fallback => {
+                let .Some(st) = MfCStateLease.take() else {
+                    priv_free_u(stack_va)
+                    return .None
+                }
+                let r = dispatch_com_vtable(mut st, s_idx, a)
+                MfCStateLease.put(move st)
+                r
+            }
+        }
+        priv_free_u(stack_va)
+        return out
+    }
+    MfCHost.call_guest(fn_va, args)
+}
+
+priv fn com_call_raw_unlocked(obj_va: u64, slot: u64, extra_args: [u64]) -> Option<u64> needs {
+    port_guest_mem.GuestMemSys, MfCHost, MfCStateLease
+} {
+    let .Ok(fn_va) = com_method_hr(obj_va, slot) else { return .None }
+    let all: Vec<u64> = Vec.with_capacity(1u64 + extra_args.len())
+    all.push(obj_va)
+    for v in extra_args { all.push(v) }
+    invoke_target_unlocked(fn_va, all.view_of())
+}
+
+priv fn com_call_hr_unlocked(obj_va: u64, slot: u64, extra_args: [u64]) -> i32 needs {
+    port_guest_mem.GuestMemSys, MfCHost, MfCStateLease
+} {
+    let .Some(raw) = com_call_raw_unlocked(obj_va, slot, extra_args) else { return E_FAIL }
+    (raw & 0xFFFF_FFFFu64).to_u32().cast_signed()
+}
+
+priv fn com_call_add_ref_unlocked(obj_va: u64) -> Option<u32> needs {
+    port_guest_mem.GuestMemSys, MfCHost, MfCStateLease
+} {
+    if obj_va == 0u64 { return .None }
+    let empty: [u64; 0] = []
+    let .Some(r) = com_call_raw_unlocked(obj_va, 1u64, empty) else { return .None }
+    .Some((r & 0xFFFF_FFFFu64).to_u32())
+}
+
+priv fn com_call_release_unlocked(obj_va: u64) needs {
+    port_guest_mem.GuestMemSys, MfCHost, MfCStateLease
+} {
+    if obj_va == 0u64 { return }
+    let empty: [u64; 0] = []
+    let _ = com_call_raw_unlocked(obj_va, 2u64, empty)
+}
+
+priv fn com_call_qi_unlocked(obj_va: u64, iid: Guid) -> (i32, u64) needs {
+    port_guest_mem.GuestMemSys, MfCHost, MfCStateLease
+} {
+    if obj_va == 0u64 { return (E_INVALIDARG, 0u64) }
+    let .Some(st) = MfCStateLease.take() else { return (E_UNEXPECTED, 0u64) }
+    if st.destroyed { MfCStateLease.put(move st); return (E_INVALIDARG, 0u64) }
+    let scratch = priv_alloc_zero(mut st, 24u64)
+    MfCStateLease.put(move st)
+    if scratch == 0u64 { return (E_OUTOFMEMORY, 0u64) }
+    guest_write_guid_raw(scratch, iid)
+    let args: [u64; 2] = [scratch, scratch + 16u64]
+    let .Some(raw) = com_call_raw_unlocked(obj_va, 0u64, args) else {
+        priv_free_u(scratch)
+        return (E_POINTER, 0u64)
+    }
+    let hr = (raw & 0xFFFF_FFFFu64).to_u32().cast_signed()
+    let out = if readable_range(scratch, 24u64) {
+        port_guest_mem.GuestMemSys.rd_u64(scratch + 16u64)
+    } else { 0u64 }
+    priv_free_u(scratch)
+    (hr, out)
+}
+
+priv fn watch_release_unlocked(w: MethodWatch) needs {
+    port_guest_mem.GuestMemSys, MfCHost, MfCStateLease
+} {
+    let .Ok(rel) = watch_target(w, 2u64) else { return }
+    let args: [u64; 1] = [w.ptr]
+    let _ = invoke_target_unlocked(rel, args)
+}
+
+priv fn retain_watched_unknown_unlocked(ptr: u64) -> Result<MethodWatch, i32> needs {
+    port_guest_mem.GuestMemSys, MfCHost, MfCStateLease
+} {
+    let w = match capture_watch(ptr, [1u64, 2u64]) { .Ok(v) => v, .Err(hr) => return .Err(hr) }
+    let add_ref = match watch_target(w, 1u64) { .Ok(f) => f, .Err(hr) => return .Err(hr) }
+    let args: [u64; 1] = [ptr]
+    let .Some(r) = invoke_target_unlocked(add_ref, args) else { return .Err(E_POINTER) }
+    if (r & 0xFFFF_FFFFu64) == 0u64 { return .Err(E_INVALIDARG) }
+    if watch_validate_all(w) is .Err(hr) {
+        watch_release_unlocked(w)
+        return .Err(hr)
+    }
+    .Ok(move w)
+}
+
+priv fn svc_leave_depth_u(tid: u32) needs { MfCStateLease } {
+    if MfCStateLease.take() is .Some(st) {
+        svc_leave_depth(mut st, tid)
+        MfCStateLease.put(move st)
+    }
+}
+
+priv fn coll_release_unlocked(this_va: u64) -> Option<u32> needs {
+    port_guest_mem.GuestMemSys, MfCHost, MfCStateLease
+} {
+    if this_va == 0u64 { return .Some(0u32) }
+    let .Some(st) = MfCStateLease.take() else { return .None }
+    let .Some(entry) = st.collections.remove(this_va) else {
+        MfCStateLease.put(move st); return .Some(0u32)
+    }
+    if entry.refs == 0u32 || !header_intact(this_va, [entry.expected_vtbl]) {
+        st.collections.insert(this_va, move entry); MfCStateLease.put(move st); return .Some(0u32)
+    }
+    if entry.refs > 1u32 {
+        entry.refs -= 1u32
+        let r = entry.refs
+        st.collections.insert(this_va, move entry)
+        MfCStateLease.put(move st)
+        return .Some(r)
+    }
+    let to_rel: Vec<u64> = []
+    for s in entry.entries { to_rel.push(s.ptr) }
+    priv_free(mut st, this_va)
+    MfCStateLease.put(move st)
+    for p in to_rel { com_call_release_unlocked(p) }
+    .Some(0u32)
+}
+
+priv fn dispatch_collection_unlocked(slot: u64, a: Win64Args) -> MfCUnlockedResult needs {
+    port_guest_mem.GuestMemSys, MfCHost, MfCStateLease
+} {
+    match slot {
+        2u64 => match coll_release_unlocked(a.rcx) {
+            .Some(r) => .Handled(r.to_u64())
+            .None => .StateUnavailable
+        }
+        4u64 => {
+            let .Some(st) = MfCStateLease.take() else { return .StateUnavailable }
+            if !writable_guest_span(st, a.r8, 8u64) {
+                MfCStateLease.put(move st); return .Handled(hresult_to_rax(E_POINTER))
+            }
+            port_guest_mem.GuestMemSys.wr_u64(a.r8, 0u64)
+            let idx = a.u32(1u64)
+            let ptr_res: Result<u64, i32> = match st.collections.get_view(a.rcx) {
+                .None => .Err(E_INVALIDARG)
+                .Some(entry) => if entry.refs == 0u32 || !header_intact(a.rcx, [entry.expected_vtbl]) || idx >= entry.count {
+                    .Err(E_INVALIDARG)
+                } else {
+                    let at = coll_partition_point(entry.entries.view_of(), idx)
+                    if at >= entry.entries.len() || entry.entries[at].index != idx {
+                        .Err(E_UNEXPECTED)
+                    } else { .Ok(entry.entries[at].ptr) }
+                }
+            }
+            MfCStateLease.put(move st)
+            let ptr = match ptr_res { .Ok(v) => v, .Err(hr) => return .Handled(hresult_to_rax(hr)) }
+            let .Ok(add_ref) = com_method_hr(ptr, 1u64) else { return .Handled(hresult_to_rax(E_POINTER)) }
+            if com_method_hr(ptr, 2u64) is .Err(hr) { return .Handled(hresult_to_rax(hr)) }
+            let .Some(rc) = invoke_target_unlocked(add_ref, [ptr]) else { return .Handled(hresult_to_rax(E_POINTER)) }
+            if (rc & 0xFFFF_FFFFu64) == 0u64 { return .Handled(hresult_to_rax(E_INVALIDARG)) }
+            if com_method_hr(ptr, 2u64) is .Err(hr) { return .Handled(hresult_to_rax(hr)) }
+            let .Some(st2) = MfCStateLease.take() else { com_call_release_unlocked(ptr); return .StateUnavailable }
+            let wok = write_checked_u64(st2, a.r8, ptr).is_ok()
+            MfCStateLease.put(move st2)
+            if !wok { com_call_release_unlocked(ptr); return .Handled(hresult_to_rax(E_POINTER)) }
+            .Handled(hresult_to_rax(S_OK))
+        }
+        5u64 | 7u64 => {
+            let is_ins = slot == 7u64
+            let ins_idx = a.u32(1u64)
+            if is_ins && ins_idx.to_u64() >= MF182_MAX_COLLECTION_ELEMENTS {
+                return .Handled(hresult_to_rax(E_OUTOFMEMORY))
+            }
+            let .Some(st) = MfCStateLease.take() else { return .StateUnavailable }
+            let has = st.collections.contains(a.rcx)
+            MfCStateLease.put(move st)
+            if !has { return .Handled(hresult_to_rax(E_INVALIDARG)) }
+            let elem = if is_ins { a.r8 } else { a.rdx }
+            if elem != 0u64 {
+                if com_method_hr(elem, 1u64) is .Err(hr) { return .Handled(hresult_to_rax(hr)) }
+                if com_method_hr(elem, 2u64) is .Err(hr) { return .Handled(hresult_to_rax(hr)) }
+                let .Some(rc) = com_call_add_ref_unlocked(elem) else { return .Handled(hresult_to_rax(E_POINTER)) }
+                if rc == 0u32 { return .Handled(hresult_to_rax(E_INVALIDARG)) }
+            }
+            let .Some(st2) = MfCStateLease.take() else { com_call_release_unlocked(elem); return .StateUnavailable }
+            let .Some(entry) = st2.collections.remove(a.rcx) else {
+                MfCStateLease.put(move st2); com_call_release_unlocked(elem); return .Handled(hresult_to_rax(E_INVALIDARG))
+            }
+            let idx = if is_ins { ins_idx } else { entry.count }
+            let hr = coll_insert_slot(mut entry, idx, elem)
+            st2.collections.insert(a.rcx, move entry)
+            MfCStateLease.put(move st2)
+            if hr < 0i32 { com_call_release_unlocked(elem) }
+            .Handled(hresult_to_rax(hr))
+        }
+        6u64 => {
+            let .Some(st) = MfCStateLease.take() else { return .StateUnavailable }
+            if !writable_guest_span(st, a.r8, 8u64) {
+                MfCStateLease.put(move st); return .Handled(hresult_to_rax(E_POINTER))
+            }
+            port_guest_mem.GuestMemSys.wr_u64(a.r8, 0u64)
+            let idx = a.u32(1u64)
+            let .Some(entry) = st.collections.remove(a.rcx) else {
+                MfCStateLease.put(move st); return .Handled(hresult_to_rax(E_INVALIDARG))
+            }
+            if entry.refs == 0u32 || !header_intact(a.rcx, [entry.expected_vtbl]) || idx >= entry.count {
+                st.collections.insert(a.rcx, move entry); MfCStateLease.put(move st); return .Handled(hresult_to_rax(E_INVALIDARG))
+            }
+            let at = coll_partition_point(entry.entries.view_of(), idx)
+            let removed_ptr: u64 = 0u64
+            if at < entry.entries.len() && entry.entries[at].index == idx {
+                if (try entry.entries.remove(at)) is .Ok(s) { removed_ptr = s.ptr }
+            }
+            let j = at
+            while j < entry.entries.len() {
+                let cur = entry.entries[j]
+                entry.entries[j] = CollSlot { index: cur.index - 1u32, ptr: cur.ptr }
+                j += 1u64
+            }
+            entry.count -= 1u32
+            st.collections.insert(a.rcx, move entry)
+            let wok = removed_ptr == 0u64 || write_checked_u64(st, a.r8, removed_ptr).is_ok()
+            MfCStateLease.put(move st)
+            if !wok { com_call_release_unlocked(removed_ptr); return .Handled(hresult_to_rax(E_POINTER)) }
+            .Handled(hresult_to_rax(S_OK))
+        }
+        _ => {
+            let .Some(st) = MfCStateLease.take() else { return .StateUnavailable }
+            let .Some(entry) = st.collections.remove(a.rcx) else {
+                MfCStateLease.put(move st); return .Handled(hresult_to_rax(E_INVALIDARG))
+            }
+            let to_rel: Vec<u64> = []
+            for s in entry.entries { to_rel.push(s.ptr) }
+            entry.entries.clear()
+            entry.count = 0u32
+            st.collections.insert(a.rcx, move entry)
+            MfCStateLease.put(move st)
+            for p in to_rel { com_call_release_unlocked(p) }
+            .Handled(hresult_to_rax(S_OK))
+        }
+    }
+}
+
+priv fn mf_get_multiple_service_providers_unlocked(
+    punk_va: u64,
+    guid_svc_va: u64,
+    riid_va: u64,
+    ppv_va: u64,
+) -> Option<i32> needs { port_guest_mem.GuestMemSys, MfCHost, MfCStateLease } {
+    if punk_va == 0u64 { return .Some(E_POINTER) }
+    let .Some(st) = MfCStateLease.take() else { return .None }
+    let .Some(tid) = svc_enter_depth(mut st) else { MfCStateLease.put(move st); return .Some(E_UNEXPECTED) }
+    let (svc, iid) = match validate_service_args(st, guid_svc_va, riid_va, ppv_va) {
+        .Ok(pair) => pair
+        .Err(hr) => { svc_leave_depth(mut st, tid); MfCStateLease.put(move st); return .Some(hr) }
+    }
+    MfCStateLease.put(move st)
+    if com_method_hr(punk_va, 0u64) is .Err(hr) { svc_leave_depth_u(tid); return .Some(hr) }
+    let (qi_hr, p_multi) = com_call_qi_unlocked(punk_va, IID_IMF_GET_MULTIPLE_SERVICE_PROVIDERS)
+    if qi_hr < 0i32 {
+        com_call_release_unlocked(p_multi); svc_leave_depth_u(tid); return .Some(qi_hr)
+    }
+    if p_multi == 0u64 { svc_leave_depth_u(tid); return .Some(E_POINTER) }
+    let slot4 = match com_method_hr(p_multi, 4u64) {
+        .Ok(f) => f
+        .Err(hr) => { com_call_release_unlocked(p_multi); svc_leave_depth_u(tid); return .Some(hr) }
+    }
+    let .Some(st2) = MfCStateLease.take() else {
+        com_call_release_unlocked(p_multi); svc_leave_depth_u(tid); return .None
+    }
+    if !writable_guest_span(st2, ppv_va, 8u64) {
+        svc_leave_depth(mut st2, tid); MfCStateLease.put(move st2)
+        com_call_release_unlocked(p_multi); return .Some(E_POINTER)
+    }
+    let scratch = priv_alloc_zero(mut st2, 40u64)
+    MfCStateLease.put(move st2)
+    if scratch == 0u64 {
+        com_call_release_unlocked(p_multi); svc_leave_depth_u(tid); return .Some(E_OUTOFMEMORY)
+    }
+    guest_write_guid_raw(scratch, svc)
+    guest_write_guid_raw(scratch + 16u64, iid)
+    let raw = invoke_target_unlocked(slot4, [p_multi, scratch, scratch + 16u64, scratch + 32u64]) ?? hresult_to_rax(E_FAIL)
+    let hr = (raw & 0xFFFF_FFFFu64).to_u32().cast_signed()
+    let result = port_guest_mem.GuestMemSys.rd_u64(scratch + 32u64)
+    priv_free_u(scratch)
+    com_call_release_unlocked(p_multi)
+    if hr < 0i32 && result != 0u64 {
+        com_call_release_unlocked(result)
+        result = 0u64
+    }
+    let .Some(st3) = MfCStateLease.take() else {
+        com_call_release_unlocked(result); return .None
+    }
+    let wok = write_checked_u64(st3, ppv_va, result).is_ok()
+    svc_leave_depth(mut st3, tid)
+    MfCStateLease.put(move st3)
+    if !wok { com_call_release_unlocked(result); return .Some(E_POINTER) }
+    .Some(hr)
+}
+
+/// Dispatch `MFCreateSequencerSourceRemoteStream`, `MFGetMultipleServiceProviders`,
+/// `IMFCollection` mutating/element slots, and `CSeqSourceRemoteStream` / pump
+/// callback slots without holding `MfCState` across guest COM callbacks or waits.
+pub fn try_dispatch_unlocked(
+    va: u64,
+    a: Win64Args,
+) -> MfCUnlockedResult needs { port_guest_mem.GuestMemSys, MfCHost, MfCStateLease } {
+    if export_id_from_va(DISPATCH_BASE, DISPATCH_STRIDE, va) is .Some(id) {
+        if id != 6u32 && id != 10u32 { return .Fallback }
+        let .Some(st) = MfCStateLease.take() else { return .StateUnavailable }
+        let dead = st.destroyed
+        MfCStateLease.put(move st)
+        if dead { return .Fallback }
+        let r = if id == 6u32 {
+            mf_create_sequencer_source_remote_stream_unlocked(a.rcx, a.rdx, a.r8)
+        } else {
+            mf_get_multiple_service_providers_unlocked(a.rcx, a.rdx, a.r8, a.r9)
+        }
+        return match r { .Some(hr) => .Handled(hresult_to_rax(hr)), .None => .StateUnavailable }
+    }
+    if !is_com_vtable_va(va) { return .Fallback }
+    let slot = (va - COM_VTABLE_BASE) / DISPATCH_STRIDE
+    if slot >= VT_COLL_BASE && slot < VT_EVR_SINK_BASE {
+        let cs = slot - VT_COLL_BASE
+        if cs != 2u64 && cs != 4u64 && cs != 5u64 && cs != 6u64 && cs != 7u64 && cs != 8u64 {
+            return .Fallback
+        }
+        let .Some(st) = MfCStateLease.take() else { return .StateUnavailable }
+        let dead = st.destroyed
+        MfCStateLease.put(move st)
+        if dead { return .Fallback }
+        return dispatch_collection_unlocked(cs, a)
+    }
+    if slot >= VT_SEQ_REMOTE_BASE && slot < VT_SEQ_SHUTDOWN_BASE {
+        let ss = slot - VT_SEQ_REMOTE_BASE
+        if ss != 2u64 && ss != 3u64 && ss != 4u64 && ss != 5u64 && ss != 6u64 && ss != 9u64 {
+            return .Fallback
+        }
+        let .Some(st) = MfCStateLease.take() else { return .StateUnavailable }
+        let dead = st.destroyed
+        MfCStateLease.put(move st)
+        if dead { return .Fallback }
+        if ss == 2u64 {
+            return match seq_release_base_unlocked(a.rcx) { .Some(r) => .Handled(r.to_u64()), .None => .StateUnavailable }
+        }
+        let r = match ss {
+            3u64 => seq_get_event_unlocked(a.rcx, a.u32(1u64), a.r8)
+            4u64 => seq_begin_get_event_unlocked(a.rcx, a.rdx, a.r8)
+            5u64 => seq_end_get_event_unlocked(a.rcx, a.rdx, a.r8)
+            6u64 => seq_queue_event_unlocked(a)
+            _ => seq_request_sample_unlocked(a.rcx, a.rdx)
+        }
+        return match r { .Some(hr) => .Handled(hresult_to_rax(hr)), .None => .StateUnavailable }
+    }
+    if slot >= VT_SEQ_SHUTDOWN_BASE && slot < VT_SEQ_PUMP_CB_BASE {
+        let ss = slot - VT_SEQ_SHUTDOWN_BASE
+        if ss != 2u64 && ss != 3u64 { return .Fallback }
+        let .Some(st) = MfCStateLease.take() else { return .StateUnavailable }
+        let dead = st.destroyed
+        MfCStateLease.put(move st)
+        if dead { return .Fallback }
+        let .Some(b) = base_from_iface(a.rcx, 8u64) else {
+            return .Handled(if ss == 2u64 { 0u64 } else { hresult_to_rax(E_INVALIDARG) })
+        }
+        if ss == 2u64 {
+            return match seq_release_base_unlocked(b) { .Some(r) => .Handled(r.to_u64()), .None => .StateUnavailable }
+        }
+        let .Some(st2) = MfCStateLease.take() else { return .StateUnavailable }
+        let chk: Result<(), i32> = match st2.seq_streams.get_view(b) {
+            .None => .Err(E_INVALIDARG)
+            .Some(sv) => if sv.lease_id != 0u64 {
+                match seq_lease_check(st2, sv.lease_id) { .Ok(_) => .Ok(()), .Err(hr) => .Err(hr) }
+            } else { .Ok(()) }
+        }
+        MfCStateLease.put(move st2)
+        if chk is .Err(hr) { return .Handled(hresult_to_rax(hr)) }
+        seq_shutdown_state_unlocked(b)
+        return .Handled(hresult_to_rax(S_OK))
+    }
+    if slot >= VT_SEQ_PUMP_CB_BASE && slot < COM_VTABLE_COUNT && (slot - VT_SEQ_PUMP_CB_BASE) == 4u64 {
+        let .Some(st) = MfCStateLease.take() else { return .StateUnavailable }
+        if st.destroyed { MfCStateLease.put(move st); return .Fallback }
+        let .Some(cb) = st.seq_pump_cbs.remove(a.rcx) else {
+            MfCStateLease.put(move st); return .Handled(hresult_to_rax(E_INVALIDARG))
+        }
+        if cb.consumed {
+            st.seq_pump_cbs.insert(a.rcx, cb); MfCStateLease.put(move st); return .Handled(hresult_to_rax(S_OK))
+        }
+        cb.consumed = true
+        let base = cb.base_va
+        let sid = cb.stream_id
+        let gen = cb.generation
+        st.seq_pump_cbs.insert(a.rcx, cb)
+        let live = if st.seq_streams.get_view(base) is .Some(sv) { sv.stream_id == sid } else { false }
+        MfCStateLease.put(move st)
+        if live { seq_on_stream_event_unlocked(base, gen, a.rdx) }
+        return .Handled(hresult_to_rax(S_OK))
+    }
+    .Fallback
+}

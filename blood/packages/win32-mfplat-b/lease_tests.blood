@@ -1,0 +1,144 @@
+// SPDX-License-Identifier: LGPL-2.1-or-later
+// Derived from crates/win32-rt/src/misc/mfplat/video_formats.rs.
+// Adapted from Wine 12.0-rc2 dlls/mfplat/{buffer,sample}.c and dlls/evr/sample.c
+// (Copyright 2018 Alistair Leslie-Hughes, 2020-2021 Nikolay Sivov for CodeWeavers).
+// See THIRD_PARTY_NOTICES.md and LICENSE-LGPL-2.1.
+// Focused re-entrancy unit tests for `win32_mfplat_b` lease dispatch (`lease.blood`).
+namespace win32_mfplat_b
+
+priv struct LtSlot {
+    st: Option<MfplatBState>
+}
+
+@derive(Copy)
+priv struct LtProbe {
+    hits: u64
+    reentered: u64
+    blocked: u64
+    extra: u64
+}
+
+priv layer LtLease(
+    move cell: std.sync.Shared<std.sync.Mutex<LtSlot>>,
+): MfplatBStateLease {
+    fn take() -> Option<MfplatBState> {
+        std.sync.Shared.with_mutex(cell) { mut s => std.mem.replace(mut s.st, .None) }
+    }
+    fn put(move st: MfplatBState) {
+        std.sync.Shared.with_mutex(cell) { mut s => s.st = .Some(move st) }
+    }
+}
+
+priv fn lt_probe_new() -> LtProbe {
+    LtProbe { hits: 0u64, reentered: 0u64, blocked: 0u64, extra: 0u64 }
+}
+
+priv layer LtProbeHost(
+    move probe: std.sync.Shared<std.sync.Mutex<LtProbe>>,
+): MfplatBHost needs { MfplatBHost, MfplatBStateLease } {
+    fn is_accessible(addr: u64, len: u64, write: bool) -> bool { MfplatBHost.is_accessible(addr, len, write) }
+    fn is_callable(fn_va: u64) -> bool { MfplatBHost.is_callable(fn_va) }
+    fn is_external_internal_vtable_target(target: u64) -> bool { MfplatBHost.is_external_internal_vtable_target(target) }
+    fn call_guest(fn_va: u64, args: [u64]) -> Option<u64> {
+        std.sync.Shared.with_mutex(probe) { mut p => p.hits += 1u64 }
+        if MfplatBStateLease.take() is .Some(st) {
+            MfplatBStateLease.put(move st)
+            std.sync.Shared.with_mutex(probe) { mut p => p.reentered += 1u64 }
+        } else {
+            std.sync.Shared.with_mutex(probe) { mut p => p.blocked += 1u64 }
+        }
+        MfplatBHost.call_guest(fn_va, args)
+    }
+    fn call_guest_xmm(fn_va: u64, args: [u64], xmm0: u64, xmm1: u64, xmm2: u64, xmm3: u64) -> Option<u64> { MfplatBHost.call_guest_xmm(fn_va, args, xmm0, xmm1, xmm2, xmm3) }
+    fn co_task_mem_alloc(bytes: u64) -> HostPtrResult { MfplatBHost.co_task_mem_alloc(bytes) }
+    fn co_task_mem_free(ptr: u64) -> bool { MfplatBHost.co_task_mem_free(ptr) }
+    fn sys_alloc_string_len(units: [u16]) -> u64 { MfplatBHost.sys_alloc_string_len(units) }
+    fn mf_create_attributes(initial_size: u32) -> (i32, u64) { MfplatBHost.mf_create_attributes(initial_size) }
+    fn mf_create_media_type() -> (i32, u64) { MfplatBHost.mf_create_media_type() }
+    fn mf_create_video_media_type(format_va: u64) -> (i32, u64) { MfplatBHost.mf_create_video_media_type(format_va) }
+    fn mf_create_dxgi_surface_buffer(riid_va: u64, surface_va: u64, subresource: u32, bottom_up: i32) -> (i32, u64) { MfplatBHost.mf_create_dxgi_surface_buffer(riid_va, surface_va, subresource, bottom_up) }
+    fn mf_wrap_media_type(original_va: u64, major: Guid, subtype: Guid) -> (i32, u64) { MfplatBHost.mf_wrap_media_type(original_va, major, subtype) }
+    fn is_native_media_type(mt_va: u64) -> bool { MfplatBHost.is_native_media_type(mt_va) }
+    fn mf_init_attributes_from_blob(dest_va: u64, data: [u8]) -> i32 { MfplatBHost.mf_init_attributes_from_blob(dest_va, data) }
+    fn mf_serialize_attributes_to_stream(store_va: u64, options: u32, stream_va: u64) -> i32 { MfplatBHost.mf_serialize_attributes_to_stream(store_va, options, stream_va) }
+    fn mf_deserialize_attributes_from_stream(store_va: u64, options: u32, stream_va: u64) -> i32 { MfplatBHost.mf_deserialize_attributes_from_stream(store_va, options, stream_va) }
+    fn mf_get_system_time() -> i64 { MfplatBHost.mf_get_system_time() }
+    fn mf_get_config_dword(key_name: str) -> Result<u32, i32> { MfplatBHost.mf_get_config_dword(key_name) }
+    fn mf_create_async_result(obj_va: u64, cb_va: u64, state_va: u64) -> (i32, u64) { MfplatBHost.mf_create_async_result(obj_va, cb_va, state_va) }
+    fn mf_put_work_item(queue_id: u32, cb_va: u64, state_va: u64) -> i32 { MfplatBHost.mf_put_work_item(queue_id, cb_va, state_va) }
+    fn mf_publish_and_invoke_async(result_va: u64, cb_va: u64, status: i32, bytes: u32, generation: u64) -> i32 { MfplatBHost.mf_publish_and_invoke_async(result_va, cb_va, status, bytes, generation) }
+    fn is_native_async_result(obj_va: u64) -> bool { MfplatBHost.is_native_async_result(obj_va) }
+    fn co_create_instance(clsid: Guid, clsctx: u32, riid: Guid) -> (i32, u64) { MfplatBHost.co_create_instance(clsid, clsctx, riid) }
+    fn evr_new_video_sample(expose_desired: bool) -> (i32, u64) { MfplatBHost.evr_new_video_sample(expose_desired) }
+    fn evr_attach_sample_lease(sample_va: u64, lease_id: u64) -> bool { MfplatBHost.evr_attach_sample_lease(sample_va, lease_id) }
+    fn active_generation() -> Option<u64> { MfplatBHost.active_generation() }
+    fn started_platform_state() -> Option<PlatformGenState> { MfplatBHost.started_platform_state() }
+    fn mf_sockets_active() -> bool { MfplatBHost.mf_sockets_active() }
+    fn private_workqueues() -> bool { MfplatBHost.private_workqueues() }
+    fn ensure_io_port(generation: u64) -> u64 { MfplatBHost.ensure_io_port(generation) }
+    fn retire_io_port(generation: u64) { MfplatBHost.retire_io_port(generation) }
+    fn join_io_port(file_handle: u64, port_handle: u64) -> i32 { MfplatBHost.join_io_port(file_handle, port_handle) }
+    fn get_computer_name(format: u32) -> Result<str, u32> { MfplatBHost.get_computer_name(format) }
+    fn hkcr_open(subkey: str, create: bool) -> Result<u64, u32> { MfplatBHost.hkcr_open(subkey, create) }
+    fn hkcr_close(key: u64) { MfplatBHost.hkcr_close(key) }
+    fn hkcr_delete(subkey: str) -> u32 { MfplatBHost.hkcr_delete(subkey) }
+    fn hkcr_enum_subkey(key: u64, index: u32) -> HostRegEnum { MfplatBHost.hkcr_enum_subkey(key, index) }
+    fn hkcr_query_value(key: u64, name: str) -> HostRegValue { MfplatBHost.hkcr_query_value(key, name) }
+    fn hkcr_set_value(key: u64, name: str, kind: u32, data: [u8]) -> u32 { MfplatBHost.hkcr_set_value(key, name, kind, data) }
+    fn wsa_startup() -> u32 { MfplatBHost.wsa_startup() }
+    fn wsa_cleanup() { MfplatBHost.wsa_cleanup() }
+    fn wsa_last_error() -> u32 { MfplatBHost.wsa_last_error() }
+    fn wsa_socket(family: i32, sock_type: i32, protocol: i32, flags: u32) -> u64 { MfplatBHost.wsa_socket(family, sock_type, protocol, flags) }
+    fn wsa_closesocket(sock: u64) -> i32 { MfplatBHost.wsa_closesocket(sock) }
+    fn wsa_shutdown(sock: u64, how: i32) -> i32 { MfplatBHost.wsa_shutdown(sock, how) }
+    fn wsa_bind(sock: u64, addr: [u8]) -> i32 { MfplatBHost.wsa_bind(sock, addr) }
+    fn wsa_listen(sock: u64, backlog: i32) -> i32 { MfplatBHost.wsa_listen(sock, backlog) }
+    fn wsa_getsockname(sock: u64) -> Result<Vec<u8>, u32> { MfplatBHost.wsa_getsockname(sock) }
+    fn wsa_getpeername(sock: u64) -> Result<Vec<u8>, u32> { MfplatBHost.wsa_getpeername(sock) }
+    fn wsa_getsockopt(sock: u64, level: i32, optname: i32, max_len: u32) -> Result<Vec<u8>, u32> { MfplatBHost.wsa_getsockopt(sock, level, optname, max_len) }
+    fn wsa_setsockopt(sock: u64, level: i32, optname: i32, val: [u8]) -> i32 { MfplatBHost.wsa_setsockopt(sock, level, optname, val) }
+    fn wsa_ioctlsocket_u32(sock: u64, cmd: i32, val: u32) -> i32 { MfplatBHost.wsa_ioctlsocket_u32(sock, cmd, val) }
+    fn submit_socket_op(op_id: u64, sock: u64, protocol: i32, flags: u32, kind: SocketOpKind, payload: [u8], remote: [u8], recv_buf_va: u64, recv_len: u32, remote_out_va: u64, generation: u64) -> i32 { MfplatBHost.submit_socket_op(op_id, sock, protocol, flags, kind, payload, remote, recv_buf_va, recv_len, remote_out_va, generation) }
+    fn submit_accept_op(op_id: u64, listen_sock: u64, family: u16, generation: u64) -> i32 { MfplatBHost.submit_accept_op(op_id, listen_sock, family, generation) }
+}
+
+test "mfplat_b lease dispatch fallback busy and allocator callback reentrancy" {
+    provide { port_guest_mem.GuestMemSys } {
+        let .Ok(st) = (try MfplatBState.new()) else { assert false; return }
+        let cfg = init_test_cfg(mut st)
+        let sc = alloc_scratch(mut st, 128u64)
+        let dm = make_mock_vtable_obj(mut st, [
+            FN_DM_QI, FN_NOOP_REF, FN_NOOP_REF, FN_NOOP_OK, FN_DM_OPEN, FN_DM_CLOSE,
+            FN_NOOP_OK, FN_NOOP_OK, FN_NOOP_OK, FN_DM_SVC,
+        ])
+        let slot = std.sync.Shared.new_mutex(LtSlot { st: .None })
+        defer std.sync.Shared.release_mutex(move slot)
+        let probe = std.sync.Shared.new_mutex(lt_probe_new())
+        defer std.sync.Shared.release_mutex(move probe)
+        let lref = slot.share()
+        provide { MockMfplatHost(cfg), LtLease(move lref) } {
+            let _ = guest_write_guid(sc, IID_IMFVIDEOSAMPLEALLOCATOREX)
+            assert mf_create_video_sample_allocator_ex(mut st, sc, sc + 16u64) == S_OK
+            let alloc_va = port_guest_mem.GuestMemSys.rd_u64(sc + 16u64)
+            let set_dm_va = port_guest_mem.GuestMemSys.rd_u64(port_guest_mem.GuestMemSys.rd_u64(alloc_va) + 24u64)
+            let a_dm = Win64Args.from_host_call(alloc_va, dm, 0u64, 0u64, 0u64)
+
+            assert try_dispatch_unlocked(0xFFFF_4000_0000_0000u64, a_dm) is .Fallback
+            assert try_dispatch_unlocked(DISPATCH_BASE, a_dm) is .Fallback
+            assert try_dispatch_unlocked(set_dm_va, a_dm) is .StateUnavailable
+
+            std.sync.Shared.with_mutex(slot) { mut c => c.st = .Some(move st) }
+            let pref = probe.share()
+            provide { LtProbeHost(move pref) } {
+                let r = try_dispatch_unlocked(set_dm_va, a_dm)
+                assert r is .Handled(_)
+            }
+            let (hits, re, blk) = std.sync.Shared.with_mutex(probe) { p => (p.hits, p.reentered, p.blocked) }
+            assert hits >= 1u64 && re == hits && blk == 0u64
+            let .Some(st_end) = std.sync.Shared.with_mutex(slot) { mut c => std.mem.replace(mut c.st, .None) } else {
+                assert false; return
+            }
+            st_end.destroy()
+        }
+    }
+}

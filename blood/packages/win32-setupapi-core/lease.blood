@@ -1,0 +1,231 @@
+// SPDX-License-Identifier: LGPL-2.1-or-later
+// Derived from crates/win32-rt/src/misc/setupapi.rs and submodules.
+// Upstream Wine 12.0-rc2 dlls/setupapi/ and include/setupapi.h:
+// Copyright (C) 2000 Andreas Mohr for CodeWeavers, 2000 James Hatheway,
+// 2002, 2005 Alexandre Julliard for CodeWeavers, 2007 Juan Lang.
+// See THIRD_PARTY_NOTICES.md and LICENSE-LGPL-2.1.
+// Ownership-transfer lease service and unlocked re-entrant dispatcher for
+// `win32_setupapi_core` (slot `0x0F`), releasing `SetupApiCoreState` across
+// `SetupScanFileQueue{,A,W}`, `SetupCommitFileQueue{,A,W}`, and
+// `SetupInstallFile{,Ex}{A,W}` guest callbacks so callbacks can re-enter
+// `SetupGetFileQueueCount` without `BUSY re-entrant`.
+namespace win32_setupapi_core
+
+/// Ownership-transfer lease over `SetupApiCoreState` (mirrors `D3dxStateLease`).
+pub service SetupApiCoreStateLease {
+    fn take() -> Option<SetupApiCoreState>
+    fn put(move st: SetupApiCoreState)
+}
+
+/// Outcome of `try_dispatch_unlocked`.
+@derive(Copy)
+pub enum SetupApiCoreUnlockedResult {
+    Handled(u64)
+    StateUnavailable
+    Fallback
+}
+
+priv fn setup_commit_unlocked(
+    owner: u64,
+    handle: u64,
+    callback: u64,
+    context: u64,
+    wide: bool,
+) -> SetupApiCoreUnlockedResult needs {
+    port_guest_mem.GuestMemSys, SetupApiCoreHost, SetupApiCoreStateLease
+} {
+    let .Some(state) = SetupApiCoreStateLease.take() else { return .StateUnavailable }
+    let slot = match queue_check_building(state, handle) {
+        .Ok(s) => s
+        .Err(e) => {
+            SetupApiCoreStateLease.put(move state)
+            set_err(e)
+            return .Handled(bool_rax(WIN32_FALSE))
+        }
+    }
+    state.queues[slot].lifecycle = QueueLifecycle.Processing
+    let snap = state.queues[slot].clone()
+    SetupApiCoreStateLease.put(move state)
+
+    let res = commit_run_subqueues(owner, snap, callback, context, wide)
+
+    let .Some(st2) = SetupApiCoreStateLease.take() else { return .StateUnavailable }
+    let code: u32 = match queue_lookup_slot(st2, handle) {
+        .Ok(end_slot) => {
+            if res.1 {
+                st2.queues[end_slot].flags = st2.queues[end_slot].flags | 4u32
+            }
+            st2.queues[end_slot].lifecycle = if res.0 == ERROR_SUCCESS {
+                QueueLifecycle.Finished
+            } else {
+                QueueLifecycle.Building
+            }
+            res.0
+        }
+        .Err(e) => e
+    }
+    SetupApiCoreStateLease.put(move st2)
+    set_err(code)
+    .Handled(bool_rax(if code == ERROR_SUCCESS { WIN32_TRUE } else { WIN32_FALSE }))
+}
+
+priv fn setup_install_file_unlocked(
+    inf: u64,
+    line_va: u64,
+    source_va: u64,
+    root_va: u64,
+    dest_va: u64,
+    style: u32,
+    handler: u64,
+    context: u64,
+    variant: InstallFileVariant,
+    in_use_va: u64,
+    wide: bool,
+) -> SetupApiCoreUnlockedResult needs {
+    port_guest_mem.GuestMemSys, SetupApiCoreHost, SetupApiCoreStateLease
+} {
+    let has_in_use = variant == .Extended
+    if has_in_use && !mem_accessible(in_use_va, 4u64, true) {
+        set_err(ERROR_INVALID_PARAMETER)
+        return .Handled(bool_rax(WIN32_FALSE))
+    }
+    let .Some(state) = SetupApiCoreStateLease.take() else { return .StateUnavailable }
+    let op_res = define_install_copy(mut state, inf, line_va, source_va, root_va, dest_va, style, wide)
+    SetupApiCoreStateLease.put(move state)
+    let op = match op_res {
+        .Ok(c) => c
+        .Err(e) => {
+            set_err(e)
+            return .Handled(bool_rax(WIN32_FALSE))
+        }
+    }
+    match perform_copy(op, handler, context, wide) {
+        .Ok(pair) => {
+            if has_in_use {
+                let _ = guest_write_u32(in_use_va, if pair.1 { 1u32 } else { 0u32 })
+            }
+            set_err(ERROR_SUCCESS)
+            .Handled(bool_rax(if pair.0 { WIN32_TRUE } else { WIN32_FALSE }))
+        }
+        .Err(pair) => {
+            if has_in_use && pair.1 {
+                let _ = guest_write_u32(in_use_va, 1u32)
+            }
+            set_err(pair.0)
+            .Handled(bool_rax(WIN32_FALSE))
+        }
+    }
+}
+
+priv fn setup_scan_unlocked(
+    handle: u64,
+    flags: u32,
+    callback: u64,
+    context: u64,
+    out_va: u64,
+    wide: bool,
+) -> SetupApiCoreUnlockedResult needs {
+    port_guest_mem.GuestMemSys, SetupApiCoreHost, SetupApiCoreStateLease
+} {
+    let .Some(state) = SetupApiCoreStateLease.take() else { return .StateUnavailable }
+    let slot = match queue_lookup_slot(state, handle) {
+        .Ok(s) => s
+        .Err(e) => {
+            SetupApiCoreStateLease.put(move state)
+            set_err(e)
+            return .Handled(bool_rax(WIN32_FALSE))
+        }
+    }
+    let snap = state.queues[slot].clone()
+    SetupApiCoreStateLease.put(move state)
+
+    let callbacks = (flags & (SPQ_SCAN_CALLBACK | SPQ_SCAN_CALLBACK_EX | SPQ_SCAN_SIGNER_INFO)) != 0u32
+    let pruning = (flags & (SPQ_SCAN_PRUNE_COPY | SPQ_SCAN_PRUNE_DELREN)) != 0u32
+    if out_va != 0u64 { let _ = guest_write_u32(out_va, 0u32) }
+    if (flags & ~0xFFu32) != 0u32
+        || (flags & (SPQ_SCAN_PRESENCE | SPQ_SCAN_VALIDITY | SPQ_SCAN_CALLBACK | SPQ_SCAN_CALLBACK_EX | SPQ_SCAN_SIGNER_INFO)) == 0u32
+        || (pruning && ((flags & SPQ_SCAN_INFORM_USER) != 0u32 || (flags & (SPQ_SCAN_PRESENCE | SPQ_SCAN_VALIDITY)) == 0u32))
+        || (callbacks && callback == 0u64)
+    {
+        set_err(ERROR_INVALID_PARAMETER)
+        return .Handled(bool_rax(WIN32_FALSE))
+    }
+    if pruning && snap.lifecycle == QueueLifecycle.Processing {
+        set_err(ERROR_FILEQUEUE_LOCKED)
+        return .Handled(bool_rax(WIN32_FALSE))
+    }
+    if (flags & (SPQ_SCAN_VALIDITY | SPQ_SCAN_SIGNER_INFO)) != 0u32 {
+        set_err(ERROR_NOT_SUPPORTED)
+        return .Handled(bool_rax(WIN32_FALSE))
+    }
+    let present: Vec<bool> = Vec.with_capacity(snap.copies.len())
+    let passed = true
+    for i in 0u64..snap.copies.len() {
+        let cp = snap.copies[i].clone()
+        let inspect = (flags & (SPQ_SCAN_PRESENCE | SPQ_SCAN_CALLBACK_EX)) != 0u32
+            || (cp.style & SP_COPY_FORCE_IN_USE) != 0u32
+        let exists = inspect && host_file_exists_exact(SetupApiCoreHost.path_absolute(cp.target)).is_ok()
+        if !exists { passed = false }
+        present.push(exists)
+        if callbacks {
+            match scan_notify(callback, context, flags, cp, exists, wide) {
+                .Ok(0u32) => {}
+                .Ok(code) => {
+                    if out_va != 0u64 { let _ = guest_write_u32(out_va, code) }
+                    return .Handled(bool_rax(WIN32_FALSE))
+                }
+                .Err(e) => {
+                    set_err(e)
+                    return .Handled(bool_rax(WIN32_FALSE))
+                }
+            }
+        }
+    }
+    if (flags & (SPQ_SCAN_PRESENCE | SPQ_SCAN_INFORM_USER)) == (SPQ_SCAN_PRESENCE | SPQ_SCAN_INFORM_USER)
+        && passed
+        && present.len() > 0u64
+    {
+        set_err(ERROR_NOT_SUPPORTED)
+        return .Handled(bool_rax(WIN32_FALSE))
+    }
+    let has_other: bool = if pruning {
+        let .Some(st2) = SetupApiCoreStateLease.take() else { return .StateUnavailable }
+        let pr = scan_prune_identity(mut st2, handle, flags, snap, present.view_of())
+        SetupApiCoreStateLease.put(move st2)
+        match pr {
+            .Ok(r) => r
+            .Err(e) => {
+                set_err(e)
+                return .Handled(bool_rax(WIN32_FALSE))
+            }
+        }
+    } else {
+        snap.deletes.len() > 0u64 || snap.renames.len() > 0u64
+    }
+    if out_va != 0u64 && !callbacks && passed {
+        let _ = guest_write_u32(out_va, if has_other { 2u32 } else { 1u32 })
+    }
+    set_err(ERROR_SUCCESS)
+    .Handled(bool_rax(WIN32_TRUE))
+}
+
+/// Dispatch callback-invoking `win32_setupapi_core` tokens with `SetupApiCoreStateLease`.
+pub fn try_dispatch_unlocked(
+    va: u64,
+    a: Win64Args,
+) -> SetupApiCoreUnlockedResult needs {
+    port_guest_mem.GuestMemSys, SetupApiCoreHost, SetupApiCoreStateLease
+} {
+    let .Some(id) = export_id_from_va(va) else { return .Fallback }
+    match id {
+        36u32 | 38u32 => setup_commit_unlocked(a.rcx, a.rdx, a.r8, a.r9, true)
+        37u32 => setup_commit_unlocked(a.rcx, a.rdx, a.r8, a.r9, false)
+        120u32 => setup_install_file_unlocked(a.rcx, a.rdx, a.r8, a.r9, a.arg(4u64), a.u32(5u64), a.arg(6u64), a.arg(7u64), .Standard, 0u64, false)
+        121u32 => setup_install_file_unlocked(a.rcx, a.rdx, a.r8, a.r9, a.arg(4u64), a.u32(5u64), a.arg(6u64), a.arg(7u64), .Extended, a.arg(8u64), false)
+        122u32 => setup_install_file_unlocked(a.rcx, a.rdx, a.r8, a.r9, a.arg(4u64), a.u32(5u64), a.arg(6u64), a.arg(7u64), .Extended, a.arg(8u64), true)
+        123u32 => setup_install_file_unlocked(a.rcx, a.rdx, a.r8, a.r9, a.arg(4u64), a.u32(5u64), a.arg(6u64), a.arg(7u64), .Standard, 0u64, true)
+        181u32 | 182u32 => setup_scan_unlocked(a.rcx, low_u32(a.rdx), a.r9, a.arg(4u64), a.arg(5u64), false)
+        183u32 => setup_scan_unlocked(a.rcx, low_u32(a.rdx), a.r9, a.arg(4u64), a.arg(5u64), true)
+        _ => .Fallback
+    }
+}

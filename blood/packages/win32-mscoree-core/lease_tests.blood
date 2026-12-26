@@ -1,0 +1,181 @@
+// SPDX-License-Identifier: LGPL-2.1-or-later
+// Ported from crates/win32-rt/src/misc/mscoree/{legacy,xml73}.rs (adapted from
+// Wine 12.0-rc2 dlls/mscoree/mscoree_main.c and SSCLI 2.0 xmlparser.idl).
+// Copyright 2006 Paul Chitescu
+// See THIRD_PARTY_NOTICES.md and LICENSE-LGPL-2.1.
+// Focused re-entrancy unit tests for `win32_mscoree_core` lease dispatch (`lease.blood`).
+namespace win32_mscoree_core
+
+priv struct LtSlot {
+    st: Option<MscoreeCoreState>
+}
+
+@derive(Copy)
+priv struct LtProbe {
+    hits: u64
+    reentered: u64
+    blocked: u64
+    extra: u64
+}
+
+priv layer LtLease(
+    move cell: std.sync.Shared<std.sync.Mutex<LtSlot>>,
+): MscoreeCoreStateLease {
+    fn take() -> Option<MscoreeCoreState> {
+        std.sync.Shared.with_mutex(cell) { mut s => std.mem.replace(mut s.st, .None) }
+    }
+    fn put(move st: MscoreeCoreState) {
+        std.sync.Shared.with_mutex(cell) { mut s => s.st = .Some(move st) }
+    }
+}
+
+priv fn lt_probe_new() -> LtProbe {
+    LtProbe { hits: 0u64, reentered: 0u64, blocked: 0u64, extra: 0u64 }
+}
+
+priv layer LtProbeHost(
+    move probe: std.sync.Shared<std.sync.Mutex<LtProbe>>,
+): MscoreeCoreHost needs { MscoreeCoreHost, MscoreeCoreStateLease, port_guest_mem.GuestMemSys } {
+    fn is_accessible(addr: u64, len: u64, write: bool) -> bool { MscoreeCoreHost.is_accessible(addr, len, write) }
+    fn raise_access_violation(export_name: str, export_va: u64, is_write: bool, bad_addr: u64) { MscoreeCoreHost.raise_access_violation(export_name, export_va, is_write, bad_addr) }
+    fn current_process_id() -> u32 { MscoreeCoreHost.current_process_id() }
+    fn current_thread_id() -> Option<u64> { MscoreeCoreHost.current_thread_id() }
+    fn get_thread_locale() -> u32 { MscoreeCoreHost.get_thread_locale() }
+    fn process_code_heap() -> u64 { MscoreeCoreHost.process_code_heap() }
+    fn process_heap_alloc(bytes: u64) -> Option<u64> { MscoreeCoreHost.process_heap_alloc(bytes) }
+    fn process_heap_free(ptr: u64) -> bool { MscoreeCoreHost.process_heap_free(ptr) }
+    fn query_perf_clock() -> Option<PerfClock> { MscoreeCoreHost.query_perf_clock() }
+    fn valid_callback(va: u64) -> bool { MscoreeCoreHost.valid_callback(va) }
+    fn callback_generation(va: u64) -> HostCallbackGenResult { MscoreeCoreHost.callback_generation(va) }
+    fn valid_code_va(va: u64) -> bool { MscoreeCoreHost.valid_code_va(va) }
+    fn call_guest(target: u64, a0: u64, a1: u64, a2: u64, a3: u64, a4: u64, a5: u64, a6: u64, a7: u64) -> Option<u64> {
+        std.sync.Shared.with_mutex(probe) { mut p => p.hits += 1u64 }
+        if target == MOCK_CB {
+            if MscoreeCoreStateLease.take() is .Some(st) {
+                let rb = t_hr(dispatch_va_with_host(mut st, BEGIN_SETUP_VA, t_a0()) ?? 1u64)
+                let re_h = t_hr(dispatch_va_with_host(mut st, END_SETUP_VA, t_a0()) ?? 1u64)
+                MscoreeCoreStateLease.put(move st)
+                std.sync.Shared.with_mutex(probe) { mut p =>
+                    if rb == S_OK && re_h == S_OK { p.reentered += 1u64 } else { p.blocked += 1u64 }
+                }
+                return .Some(0u64)
+            } else {
+                std.sync.Shared.with_mutex(probe) { mut p => p.blocked += 1u64 }
+                return .Some(0u64)
+            }
+        }
+        if MscoreeCoreStateLease.take() is .Some(st) {
+            MscoreeCoreStateLease.put(move st)
+            std.sync.Shared.with_mutex(probe) { mut p => p.extra += 1u64 }
+        } else {
+            std.sync.Shared.with_mutex(probe) { mut p => p.blocked += 1u64 }
+        }
+        MscoreeCoreHost.call_guest(target, a0, a1, a2, a3, a4, a5, a6, a7)
+    }
+    fn sha1(data: [u8]) -> Option<[u8; 20]> { MscoreeCoreHost.sha1(data) }
+    fn sha256(data: [u8]) -> Option<[u8; 32]> { MscoreeCoreHost.sha256(data) }
+    fn open_file_read(win_path: str) -> HostFileResult { MscoreeCoreHost.open_file_read(win_path) }
+    fn read_file(handle: u64, dst_va: u64, size: u32) -> HostReadResult { MscoreeCoreHost.read_file(handle, dst_va, size) }
+    fn close_file(handle: u64) { MscoreeCoreHost.close_file(handle) }
+    fn read_local_file_bytes(win_path: str, max_bytes: u64, require_disk_type: bool) -> HostBytesResult { MscoreeCoreHost.read_local_file_bytes(win_path, max_bytes, require_disk_type) }
+    fn translate_win_path(win_path: str) -> Option<str> { MscoreeCoreHost.translate_win_path(win_path) }
+    fn get_local_app_data() -> HostStrHrResult { MscoreeCoreHost.get_local_app_data() }
+    fn create_image_reservation(bytes: [u8]) -> HostReservationResult { MscoreeCoreHost.create_image_reservation(bytes) }
+    fn verify_image_reservation(cookie: u64, base: u64, size: u64) -> bool { MscoreeCoreHost.verify_image_reservation(cookie, base, size) }
+    fn release_image_reservation(cookie: u64) -> u32 { MscoreeCoreHost.release_image_reservation(cookie) }
+    fn reg_get_sz(root: u64, subkey: str, value_name: str) -> HostRegStrResult { MscoreeCoreHost.reg_get_sz(root, subkey, value_name) }
+    fn reg_get_dword(root: u64, subkey: str, value_name: str) -> HostRegDwordResult { MscoreeCoreHost.reg_get_dword(root, subkey, value_name) }
+    fn apply_com_registration(owner: RegOwner, keys: Vec<RegKeyEntry>, category: RegKeyEntry, remove: bool) -> HostHrResult { MscoreeCoreHost.apply_com_registration(owner, keys, category, remove) }
+    fn system_message(code: u32) -> Option<str> { MscoreeCoreHost.system_message(code) }
+    fn set_com_error_info(description: str, help_file: str, help_context: u32) -> HostHrResult { MscoreeCoreHost.set_com_error_info(description, help_file, help_context) }
+    fn lookup_mscorwks_name(name: str) -> Option<u64> { MscoreeCoreHost.lookup_mscorwks_name(name) }
+    fn lookup_mscorwks_ordinal(ord: u16) -> Option<u64> { MscoreeCoreHost.lookup_mscorwks_ordinal(ord) }
+    fn lookup_runtime_proc(name: str) -> Option<u64> { MscoreeCoreHost.lookup_runtime_proc(name) }
+    fn load_library_shim(library: str, has_version: bool, version: str, reserved: u64) -> HostU64HrResult { MscoreeCoreHost.load_library_shim(library, has_version, version, reserved) }
+    fn load_framework_library(library: str, has_version: bool, version: str) -> HostU64HrResult { MscoreeCoreHost.load_framework_library(library, has_version, version) }
+    fn load_library(name: str) -> Option<u64> { MscoreeCoreHost.load_library(name) }
+    fn get_guest_pe_proc_address(hmod: u64, name: str) -> Option<u64> { MscoreeCoreHost.get_guest_pe_proc_address(hmod, name) }
+    fn free_library(hmod: u64) { MscoreeCoreHost.free_library(hmod) }
+    fn acquire_verified_module(hmod: u64) -> HostModuleResult { MscoreeCoreHost.acquire_verified_module(hmod) }
+    fn open_metadata_scope_from_bytes(bytes: [u8], path: str, iid: [u8; 16]) -> HostU64HrResult { MscoreeCoreHost.open_metadata_scope_from_bytes(bytes, path, iid) }
+    fn reopen_metadata_scope(scope_va: u64, data_va: u64, size: u32, flags: u32) -> HostHrResult { MscoreeCoreHost.reopen_metadata_scope(scope_va, data_va, size, flags) }
+    fn meta_data_get_dispenser(clsid: [u8; 16], iid: [u8; 16]) -> HostU64HrResult { MscoreeCoreHost.meta_data_get_dispenser(clsid, iid) }
+    fn get_latest_runtime_version() -> HostStrHrResult { MscoreeCoreHost.get_latest_runtime_version() }
+    fn set_strong_name_error(hr: i32) { MscoreeCoreHost.set_strong_name_error(hr) }
+    fn cert_free_certificate_chain(chain_va: u64) { MscoreeCoreHost.cert_free_certificate_chain(chain_va) }
+    fn fixups_detach(image_base: u64) { MscoreeCoreHost.fixups_detach(image_base) }
+    fn embedded_runtime_dir() -> Option<str> { MscoreeCoreHost.embedded_runtime_dir() }
+    fn embedded_runtime_version() -> Option<str> { MscoreeCoreHost.embedded_runtime_version() }
+    fn mono_jit_init(_domain_name: str) -> bool { true }
+    fn execute_managed_entry(entry_name: str) -> HostHrResult { MscoreeCoreHost.execute_managed_entry(entry_name) }
+    fn execute_managed_method(asm: str, ty: str, method: str, arg: str) -> HostU64HrResult { MscoreeCoreHost.execute_managed_method(asm, ty, method, arg) }
+    fn clr_create_domain(name: str) -> Option<u32> { MscoreeCoreHost.clr_create_domain(name) }
+    fn clr_unload_domain(domain_id: u32) -> HostHrResult { MscoreeCoreHost.clr_unload_domain(domain_id) }
+    fn clr_domain_ids() -> Option<Vec<u32>> { MscoreeCoreHost.clr_domain_ids() }
+    fn clr_vm_counters() -> Option<ClrVmCounters> { MscoreeCoreHost.clr_vm_counters() }
+}
+
+test "mscoree_core lease dispatch fallback busy clr gate and xml reentrancy" {
+    provide { port_guest_mem.GuestMemSys } {
+        let mem = t_alloc()
+        defer t_free(mem)
+        let cfg = mem
+        let _ = guest_wr_u64(cfg + CFG_MODE, 2u64)
+        let _ = guest_wr_u64(cfg + CFG_TID, 10u64)
+        let fact_vt = mem + 0x1000u64
+        let _ = guest_wr_u64(fact_vt + 0u64, MOCK_QI_CB2)
+        let _ = guest_wr_u64(fact_vt + 8u64, MOCK_ADDREF)
+        let _ = guest_wr_u64(fact_vt + 16u64, MOCK_RELEASE)
+        let _ = guest_wr_u64(fact_vt + 24u64, MOCK_XML_NOTIFY)
+        let _ = guest_wr_u64(fact_vt + 32u64, MOCK_XML_BEGIN)
+        let _ = guest_wr_u64(fact_vt + 40u64, MOCK_XML_END)
+        let _ = guest_wr_u64(fact_vt + 48u64, MOCK_XML_ERROR)
+        let _ = guest_wr_u64(fact_vt + 56u64, MOCK_XML_CREATE)
+        let fact_obj = mem + 0x1080u64
+        let _ = guest_wr_u64(fact_obj, fact_vt)
+        let _ = guest_wr_u64(cfg + CFG_FACT_OBJ, fact_obj)
+
+        let slot = std.sync.Shared.new_mutex(LtSlot { st: .None })
+        defer std.sync.Shared.release_mutex(move slot)
+        let probe = std.sync.Shared.new_mutex(lt_probe_new())
+        defer std.sync.Shared.release_mutex(move probe)
+        let lref = slot.share()
+        provide { TestHost(cfg), LtLease(move lref) } {
+            let va_init_ee = DISPATCH_BASE + 4u64 * DISPATCH_STRIDE
+            let va_other = DISPATCH_BASE + 1u64 * DISPATCH_STRIDE
+            assert try_dispatch_unlocked(0xFFFF_4000_0000_0000u64, t_a0()) is .Fallback
+            assert try_dispatch_unlocked(va_other, t_a0()) is .Fallback
+            assert try_dispatch_unlocked(va_init_ee, t_a1(0u64)) is .StateUnavailable
+
+            let .Ok(st) = try new() else { assert false; return }
+            let b_out = mem + 0x100u64
+            let e_out = mem + 0x108u64
+            assert t_hr(t_call(mut st, "LockClrVersion", t_a3(MOCK_CB, b_out, e_out))) == S_OK
+            let out = mem + 0x120u64
+            assert t_hr(t_call(mut st, "GetXMLObject", t_a1(out))) == S_OK
+            let xp = guest_rd_u64(out) ?? 0u64
+            assert t_hr(t_com(mut st, xp, 3u64, t_a2(xp, fact_obj))) == S_OK
+            let xb = mem + 0x300u64
+            let xsrc = "<a/>"
+            let _ = guest_write_slice(xb, std.bytes.of_str(xsrc).view_of())
+            assert t_hr(t_com(mut st, xp, 17u64, t_a4(xp, xb, xsrc.len(), 1u64))) == S_OK
+            let run_va = guest_rd_u64((guest_rd_u64(xp) ?? 0u64) + 24u64 * 8u64) ?? 0u64
+            std.sync.Shared.with_mutex(slot) { mut c => c.st = .Some(move st) }
+
+            let pref = probe.share()
+            provide { LtProbeHost(move pref) } {
+                let r1 = try_dispatch_unlocked(va_init_ee, t_a1(0u64))
+                assert r1 is .Handled(v) && v == i32_to_rax(S_OK)
+                let r2 = try_dispatch_unlocked(run_va, t_a2(xp, (-1i32).cast_unsigned().to_u64()))
+                assert r2 is .Handled(v) && v == i32_to_rax(S_OK)
+            }
+            let (re, blk, ex) = std.sync.Shared.with_mutex(probe) { p => (p.reentered, p.blocked, p.extra) }
+            assert re == 1u64 && blk == 0u64 && ex >= 1u64
+            let .Some(st_end) = std.sync.Shared.with_mutex(slot) { mut c => std.mem.replace(mut c.st, .None) } else {
+                assert false; return
+            }
+            assert is_runtime_bound(st_end)
+            st_end.destroy_with_host()
+        }
+    }
+}

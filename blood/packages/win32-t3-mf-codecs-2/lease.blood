@@ -1,0 +1,734 @@
+// SPDX-License-Identifier: LGPL-2.1-or-later
+// Derived from crates/win32-rt/src/misc/mfsrcsnk.rs, mfsrcsnk/{avi,wave}.rs.
+// Upstream Wine 11.23 / 12.0-rc2 dlls/mfsrcsnk/{factory,media_sink,wave}.c:
+// Copyright 2022 Nikolay Sivov for CodeWeavers,
+// Copyright 2023 Ziqing Hui for CodeWeavers,
+// Copyright 2024 Rémi Bernon for CodeWeavers.
+// See THIRD_PARTY_NOTICES.md and LICENSE-LGPL-2.1.
+
+/// Ownership-transfer lease service and unlocked re-entrant dispatchers for
+/// `win32_t3_mf_codecs_2` (slot `0x94`), releasing `MfCodecs2State` across
+/// WAVE media sink clock, byte-stream, sample, event-queue, and async-result
+/// callbacks (`mf_wave_archive`).
+namespace win32_t3_mf_codecs_2
+
+/// Ownership-transfer lease over `MfCodecs2State`.
+pub service MfCodecs2StateLease {
+    fn take() -> Option<MfCodecs2State>
+    fn put(move st: MfCodecs2State)
+}
+
+/// Outcome of `try_dispatch_unlocked`.
+@derive(Copy)
+pub enum MfCodecs2UnlockedResult {
+    Handled(u64)
+    StateUnavailable
+    Fallback
+}
+
+priv fn scratch_alloc_u(bytes: u64) -> Option<u64> needs {
+    port_guest_mem.GuestMemSys, MfCodecs2StateLease
+} {
+    let .Some(st) = MfCodecs2StateLease.take() else { return .None }
+    let r = scratch_alloc(mut st, bytes)
+    MfCodecs2StateLease.put(move st)
+    r
+}
+
+priv fn scratch_free_u(va: u64) needs { port_guest_mem.GuestMemSys, MfCodecs2StateLease } {
+    if va == 0u64 { return }
+    if MfCodecs2StateLease.take() is .Some(st) {
+        scratch_free(mut st, va)
+        MfCodecs2StateLease.put(move st)
+    }
+}
+
+priv fn scratch_guid_u(g: port_bytes.Guid) -> Option<u64> needs {
+    port_guest_mem.GuestMemSys, MfCodecs2StateLease
+} {
+    let .Some(va) = scratch_alloc_u(GUID_SIZE) else { return .None }
+    if !write_guid(va, g) { scratch_free_u(va); return .None }
+    .Some(va)
+}
+
+priv fn com_call_raw_unlocked(
+    obj: u64,
+    slot: u32,
+    args: [u64],
+) -> Option<u64> needs { port_guest_mem.GuestMemSys, MfCodecs2Host, MfCodecs2StateLease } {
+    let .Ok(fn_va) = validated_com_method(obj, slot) else { return .None }
+    let full = Vec.with_capacity<u64>(args.len() + 1u64)
+    full.push(obj)
+    for i in 0u64..args.len() { full.push(args[i]) }
+    if decode_vtable_va(fn_va) is .Some(target) {
+        let a0 = full[0u64]
+        let a1 = if full.len() > 1u64 { full[1u64] } else { 0u64 }
+        let a2 = if full.len() > 2u64 { full[2u64] } else { 0u64 }
+        let a3 = if full.len() > 3u64 { full[3u64] } else { 0u64 }
+        let stack_va: u64 = 0u64
+        if full.len() > 4u64 {
+            let extra = full.len() - 4u64
+            let .Some(sva) = scratch_alloc_u(extra * 8u64) else { return .None }
+            for i in 0u64..extra {
+                let _ = guest_wr_u64(sva + i * 8u64, full[4u64 + i])
+            }
+            stack_va = sva
+        }
+        let wa = Win64Args.from_regs(a0, a1, a2, a3, stack_va)
+        let out: Option<u64> = match try_dispatch_unlocked(fn_va, wa) {
+            .Handled(v) => .Some(v)
+            .StateUnavailable => .None
+            .Fallback => {
+                let .Some(st) = MfCodecs2StateLease.take() else { return .None }
+                let r = dispatch_com_vtable(mut st, target.iface, target.slot, wa)
+                MfCodecs2StateLease.put(move st)
+                .Some(r)
+            }
+        }
+        scratch_free_u(stack_va)
+        return out
+    }
+    MfCodecs2Host.call_guest(fn_va, full.view_of())
+}
+
+priv fn com_call_hr_unlocked(obj: u64, slot: u32, args: [u64]) -> i32 needs {
+    port_guest_mem.GuestMemSys, MfCodecs2Host, MfCodecs2StateLease
+} {
+    let .Some(rax) = com_call_raw_unlocked(obj, slot, args) else { return E_NOTIMPL }
+    (rax & 0xFFFF_FFFFu64).to_u32().cast_signed()
+}
+
+priv fn com_add_ref_unlocked(obj: u64) needs {
+    port_guest_mem.GuestMemSys, MfCodecs2Host, MfCodecs2StateLease
+} {
+    if obj == 0u64 { return }
+    let empty: [u64; 0] = []
+    let _ = com_call_raw_unlocked(obj, 1u32, empty)
+}
+
+priv fn com_release_unlocked(obj: u64) needs {
+    port_guest_mem.GuestMemSys, MfCodecs2Host, MfCodecs2StateLease
+} {
+    if obj == 0u64 { return }
+    let empty: [u64; 0] = []
+    let _ = com_call_raw_unlocked(obj, 2u32, empty)
+}
+
+priv fn bs_get_pos_unlocked(bs: u64) -> Result<u64, i32> needs {
+    port_guest_mem.GuestMemSys, MfCodecs2Host, MfCodecs2StateLease
+} {
+    let .Some(sc) = scratch_alloc_u(8u64) else { return .Err(E_OUTOFMEMORY) }
+    let hr = com_call_hr_unlocked(bs, 6u32, [sc])
+    let pos = guest_rd_u64(sc) ?? 0u64
+    scratch_free_u(sc)
+    if hr < 0 { .Err(hr) } else { .Ok(pos) }
+}
+
+priv fn bs_set_pos_unlocked(bs: u64, pos: u64) -> i32 needs {
+    port_guest_mem.GuestMemSys, MfCodecs2Host, MfCodecs2StateLease
+} {
+    com_call_hr_unlocked(bs, 7u32, [pos])
+}
+
+priv fn bs_write_all_unlocked(bs: u64, data: [u8]) -> i32 needs {
+    port_guest_mem.GuestMemSys, MfCodecs2Host, MfCodecs2StateLease
+} {
+    if data.len() == 0u64 { return S_OK }
+    let .Some(sc) = scratch_alloc_u(8u64 + data.len()) else { return E_OUTOFMEMORY }
+    let buf_va = sc + 8u64
+    let _ = guest_write_slice(buf_va, data)
+    let cursor: u64 = 0u64
+    while cursor < data.len() {
+        let rem = data.len() - cursor
+        let chunk = if rem > std.u32.MAX.to_u64() { std.u32.MAX.to_u64() } else { rem }
+        let _ = guest_wr_u32(sc, 0u32)
+        let hr = com_call_hr_unlocked(bs, 12u32, [buf_va + cursor, chunk, sc])
+        let written = (guest_rd_u32(sc) ?? 0u32).to_u64()
+        if hr < 0 { scratch_free_u(sc); return hr }
+        if written == 0u64 || written > chunk { scratch_free_u(sc); return STG_E_WRITEFAULT }
+        cursor += written
+    }
+    scratch_free_u(sc)
+    S_OK
+}
+
+priv fn read_sample_bytes_strict_unlocked(sample: u64) -> Result<Vec<u8>, i32> needs {
+    port_guest_mem.GuestMemSys, MfCodecs2Host, MfCodecs2StateLease
+} {
+    if sample == 0u64 { return .Err(E_POINTER) }
+    let .Some(sc) = scratch_alloc_u(24u64) else { return .Err(E_OUTOFMEMORY) }
+    let hr = com_call_hr_unlocked(sample, 41u32, [sc])
+    let buf = guest_rd_u64(sc) ?? 0u64
+    if hr < 0 || buf == 0u64 {
+        scratch_free_u(sc)
+        if buf != 0u64 { com_release_unlocked(buf) }
+        return .Err(if hr < 0 { hr } else { E_FAIL })
+    }
+    let lhr = com_call_hr_unlocked(buf, 3u32, [sc, sc + 8u64, sc + 12u64])
+    let ptr_va = guest_rd_u64(sc) ?? 0u64
+    let max_len = guest_rd_u32(sc + 8u64) ?? 0u32
+    let cur_len = guest_rd_u32(sc + 12u64) ?? 0u32
+    scratch_free_u(sc)
+    let empty: [u64; 0] = []
+    if lhr < 0 { com_release_unlocked(buf); return .Err(lhr) }
+    if cur_len > max_len || (cur_len != 0u32 && ptr_va == 0u64) {
+        let _ = com_call_hr_unlocked(buf, 4u32, empty)
+        com_release_unlocked(buf)
+        return .Err(E_INVALIDARG)
+    }
+    let data = if cur_len == 0u32 { [] } else {
+        match guest_read_vec(ptr_va, cur_len.to_u64()) {
+            .Some(v) => move v
+            .None => {
+                let _ = com_call_hr_unlocked(buf, 4u32, empty)
+                com_release_unlocked(buf)
+                return .Err(E_OUTOFMEMORY)
+            }
+        }
+    }
+    let uhr = com_call_hr_unlocked(buf, 4u32, empty)
+    com_release_unlocked(buf)
+    if uhr < 0 { return .Err(uhr) }
+    .Ok(move data)
+}
+
+priv fn wave_write_body_unlocked(
+    bs: u64,
+    fmt: WaveFormat,
+    mut w: WaveWriter,
+    op: WaveOpKind,
+    blen: u32,
+    move sample_opt: Option<Vec<u8>>,
+) -> Result<(), i32> needs { port_guest_mem.GuestMemSys, MfCodecs2Host, MfCodecs2StateLease } {
+    let .Some(new_data) = checked_add32(w.data, blen) else { return .Err(MF_E_OUT_OF_RANGE) }
+    let size = match fmt.riff_size(new_data) { .Ok(v) => v, .Err(hr) => return .Err(hr) }
+    let pos = match bs_get_pos_unlocked(bs) { .Ok(v) => v, .Err(hr) => return .Err(hr) }
+    let start = w.start ?? pos
+    let .Some(end_pos) = checked_add64(start, size.to_u64() + 8u64) else { return .Err(MF_E_OUT_OF_RANGE) }
+    if w.start.is_some() && pos != start + fmt.header.len() + w.data.to_u64() {
+        return .Err(MF_E_INVALIDREQUEST)
+    }
+    if w.start.is_none() {
+        let hhr = bs_write_all_unlocked(bs, fmt.header.view_of())
+        if hhr < 0 { w.poison = .Some(hhr); return .Err(hhr) }
+        w.start = .Some(start)
+    }
+    if op == .Sample {
+        if sample_opt is .Some(b) {
+            let whr = bs_write_all_unlocked(bs, b.view_of())
+            if whr < 0 { w.poison = .Some(whr); return .Err(whr) }
+        }
+        w.data = new_data
+        return .Ok(())
+    }
+    if (w.data & 1u32) != 0u32 {
+        let phr = bs_write_all_unlocked(bs, [0u8])
+        if phr < 0 { w.poison = .Some(phr); return .Err(phr) }
+    }
+    let patched = match fmt.patch(w.data) { .Ok(v) => move v, .Err(hr) => { w.poison = .Some(hr); return .Err(hr) } }
+    let shr = bs_set_pos_unlocked(bs, start)
+    if shr < 0 { w.poison = .Some(shr); return .Err(shr) }
+    let whr = bs_write_all_unlocked(bs, patched.view_of())
+    let rhr = bs_set_pos_unlocked(bs, end_pos)
+    if whr < 0 { w.poison = .Some(whr); return .Err(whr) }
+    if rhr < 0 { w.poison = .Some(rhr); return .Err(rhr) }
+    let empty: [u64; 0] = []
+    let fhr = com_call_hr_unlocked(bs, 16u32, empty)
+    if fhr < 0 { w.poison = .Some(fhr); return .Err(fhr) }
+    w.finalized = true
+    .Ok(())
+}
+
+priv fn wave_restore_writer_u(id: u32, w: WaveWriter) -> Option<bool> needs { MfCodecs2StateLease } {
+    let .Some(st) = MfCodecs2StateLease.take() else { return .None }
+    let shut = false
+    if st.wave_sinks.remove(id) is .Some(o) {
+        o.writer = w
+        o.writer.busy = false
+        shut = (o.flags & SINK_SHUT_DOWN) != 0u32
+        st.wave_sinks.insert(id, move o)
+    }
+    MfCodecs2StateLease.put(move st)
+    .Some(shut)
+}
+
+priv fn wave_run_op_unlocked(
+    id: u32,
+    op: WaveOpKind,
+    sample_va: u64,
+) -> Option<Result<(), i32>> needs { port_guest_mem.GuestMemSys, MfCodecs2Host, MfCodecs2StateLease } {
+    let .Some(st) = MfCodecs2StateLease.take() else { return .None }
+    let .Some(o) = st.wave_sinks.remove(id) else {
+        MfCodecs2StateLease.put(move st)
+        return .Some(.Err(E_INVALIDARG))
+    }
+    if (o.flags & SINK_SHUT_DOWN) != 0u32 {
+        st.wave_sinks.insert(id, move o)
+        MfCodecs2StateLease.put(move st)
+        return .Some(.Err(if op == .Sample { MF_E_STREAMSINK_REMOVED } else { MF_E_SHUTDOWN }))
+    }
+    if o.writer.busy {
+        st.wave_sinks.insert(id, move o)
+        MfCodecs2StateLease.put(move st)
+        return .Some(.Err(MF_E_NOTACCEPTING))
+    }
+    o.writer.busy = true
+    let w = o.writer
+    let bs = o.bytestream_va
+    let fmt = o.format.clone_fmt()
+    st.wave_sinks.insert(id, move o)
+    MfCodecs2StateLease.put(move st)
+
+    let res: Result<(), i32> = match w.check() {
+        .Err(hr) => .Err(hr)
+        .Ok(()) => {
+            if op == .Flush {
+                let empty: [u64; 0] = []
+                let fhr = com_call_hr_unlocked(bs, 16u32, empty)
+                if fhr < 0 { .Err(fhr) } else { .Ok(()) }
+            } else {
+                let sample_bytes_opt: Option<Vec<u8>> = if op == .Sample {
+                    match read_sample_bytes_strict_unlocked(sample_va) {
+                        .Ok(b) => {
+                            if (b.len() % fmt.block.to_u64()) != 0u64 {
+                                .None
+                            } else { .Some(move b) }
+                        }
+                        .Err(hr) => {
+                            let .Some(shut) = wave_restore_writer_u(id, w) else { return .None }
+                            return .Some(.Err(if shut { MF_E_SHUTDOWN } else { hr }))
+                        }
+                    }
+                } else { .None }
+                if op == .Sample && sample_bytes_opt.is_none() {
+                    if wave_restore_writer_u(id, w).is_none() { return .None }
+                    return .Some(.Err(MF_E_INVALID_STREAM_DATA))
+                }
+                let blen: u32 = match sample_bytes_opt {
+                    .Some(b) => {
+                        let n = b.len()
+                        if n > std.u32.MAX.to_u64() {
+                            if wave_restore_writer_u(id, w).is_none() { return .None }
+                            return .Some(.Err(MF_E_OUT_OF_RANGE))
+                        }
+                        n.to_u32()
+                    }
+                    .None => 0u32
+                }
+                wave_write_body_unlocked(bs, fmt, mut w, op, blen, move sample_bytes_opt)
+            }
+        }
+    }
+    let .Some(shut) = wave_restore_writer_u(id, w) else { return .None }
+    if shut { return .Some(.Err(MF_E_SHUTDOWN)) }
+    .Some(res)
+}
+
+priv fn wave_queue_stream_event_unlocked(id: u32, met: u32) -> Option<i32> needs {
+    port_guest_mem.GuestMemSys, MfCodecs2Host, MfCodecs2StateLease
+} {
+    let .Some(st) = MfCodecs2StateLease.take() else { return .None }
+    let .Some(o) = st.wave_sinks.remove(id) else {
+        MfCodecs2StateLease.put(move st)
+        return .Some(E_INVALIDARG)
+    }
+    if (o.flags & SINK_SHUT_DOWN) != 0u32 {
+        st.wave_sinks.insert(id, move o)
+        MfCodecs2StateLease.put(move st)
+        return .Some(MF_E_SHUTDOWN)
+    }
+    if met == ME_STREAM_SINK_STARTED {
+        o.flags = o.flags | SINK_CLOCK_STARTED
+    } else if met == ME_STREAM_SINK_PAUSED || met == ME_STREAM_SINK_STOPPED {
+        o.flags = o.flags & (0xFFFF_FFFFu32 ^ SINK_CLOCK_STARTED)
+    } else if met == ME_STREAM_SINK_REQUEST_SAMPLE && (o.flags & SINK_CLOCK_STARTED) == 0u32 {
+        st.wave_sinks.insert(id, move o)
+        MfCodecs2StateLease.put(move st)
+        return .Some(S_OK)
+    }
+    let seq = o.stream_event_queue_va
+    st.wave_sinks.insert(id, move o)
+    MfCodecs2StateLease.put(move st)
+    let .Some(g) = scratch_guid_u(GUID_ZERO) else { return .Some(E_OUTOFMEMORY) }
+    let hr = com_call_hr_unlocked(seq, 7u32, [met.to_u64(), g, 0u64, 0u64])
+    let out = if hr >= 0 && met == ME_STREAM_SINK_STARTED {
+        com_call_hr_unlocked(seq, 7u32, [ME_STREAM_SINK_REQUEST_SAMPLE.to_u64(), g, 0u64, 0u64])
+    } else { hr }
+    scratch_free_u(g)
+    .Some(out)
+}
+
+priv fn wave_set_presentation_clock_unlocked(e: ComEntry, clock: u64) -> Option<i32> needs {
+    port_guest_mem.GuestMemSys, MfCodecs2Host, MfCodecs2StateLease
+} {
+    let .Some(st) = MfCodecs2StateLease.take() else { return .None }
+    let .Some(o) = st.wave_sinks.remove(e.id) else {
+        MfCodecs2StateLease.put(move st)
+        return .Some(E_INVALIDARG)
+    }
+    if (o.flags & SINK_SHUT_DOWN) != 0u32 {
+        st.wave_sinks.insert(e.id, move o); MfCodecs2StateLease.put(move st); return .Some(MF_E_SHUTDOWN)
+    }
+    if o.clock_changing {
+        st.wave_sinks.insert(e.id, move o); MfCodecs2StateLease.put(move st); return .Some(MF_E_INVALIDREQUEST)
+    }
+    if clock == o.clock_va {
+        st.wave_sinks.insert(e.id, move o); MfCodecs2StateLease.put(move st); return .Some(S_OK)
+    }
+    let old = o.clock_va
+    o.clock_changing = true
+    st.wave_sinks.insert(e.id, move o)
+    MfCodecs2StateLease.put(move st)
+
+    let sub = e.base + 16u64
+    if clock != 0u64 { com_add_ref_unlocked(clock) }
+    let res: i32 = if clock != 0u64 {
+        if scratch_alloc_u(8u64) is .Some(sc) {
+            let hr = com_call_hr_unlocked(clock, 9u32, [sc])
+            let src = guest_rd_u64(sc) ?? 0u64
+            scratch_free_u(sc)
+            if src != 0u64 { com_release_unlocked(src) }
+            if hr < 0 { hr }
+            else if src == 0u64 { MF_E_CLOCK_NO_TIME_SOURCE }
+            else { com_call_hr_unlocked(clock, 11u32, [sub]) }
+        } else { E_OUTOFMEMORY }
+    } else { S_OK }
+    let final_hr = if res >= 0 && old != 0u64 {
+        let rhr = com_call_hr_unlocked(old, 12u32, [sub])
+        if rhr < 0 && clock != 0u64 { let _ = com_call_hr_unlocked(clock, 12u32, [sub]) }
+        rhr
+    } else { res }
+
+    let .Some(st2) = MfCodecs2StateLease.take() else {
+        if clock != 0u64 { com_release_unlocked(clock) }
+        return .None
+    }
+    let .Some(o2) = st2.wave_sinks.remove(e.id) else {
+        MfCodecs2StateLease.put(move st2)
+        if clock != 0u64 { com_release_unlocked(clock) }
+        return .Some(MF_E_SHUTDOWN)
+    }
+    o2.clock_changing = false
+    if final_hr >= 0 {
+        o2.clock_va = clock
+        st2.wave_sinks.insert(e.id, move o2)
+        MfCodecs2StateLease.put(move st2)
+        if old != 0u64 { com_release_unlocked(old) }
+        .Some(S_OK)
+    } else {
+        st2.wave_sinks.insert(e.id, move o2)
+        MfCodecs2StateLease.put(move st2)
+        if clock != 0u64 { com_release_unlocked(clock) }
+        .Some(final_hr)
+    }
+}
+
+priv fn wave_release_unlocked(id: u32) -> Option<u64> needs {
+    port_guest_mem.GuestMemSys, MfCodecs2Host, MfCodecs2StateLease
+} {
+    let .Some(st) = MfCodecs2StateLease.take() else { return .None }
+    let .Some(o) = st.wave_sinks.remove(id) else {
+        MfCodecs2StateLease.put(move st)
+        return .Some(0u64)
+    }
+    if o.refs > 1u32 {
+        o.refs -= 1u32
+        let r = o.refs
+        st.wave_sinks.insert(id, move o)
+        MfCodecs2StateLease.put(move st)
+        return .Some(r.to_u64())
+    }
+    free_com_header(mut st, o.base, 5u32)
+    let eq = o.event_queue_va
+    let seq = o.stream_event_queue_va
+    let clk = o.clock_va
+    let mt = o.media_type_va
+    let bs = o.bytestream_va
+    MfCodecs2StateLease.put(move st)
+    com_release_unlocked(eq)
+    com_release_unlocked(seq)
+    if clk != 0u64 { com_release_unlocked(clk) }
+    com_release_unlocked(mt)
+    com_release_unlocked(bs)
+    .Some(0u64)
+}
+
+priv fn create_owned_async_result_unlocked(
+    owner_va: u64,
+    object_va: u64,
+    callback_va: u64,
+    state_va: u64,
+    status_hr: i32,
+    is_handler: bool,
+    obj_type: u32,
+) -> Option<Option<u64>> needs { port_guest_mem.GuestMemSys, MfCodecs2Host, MfCodecs2StateLease } {
+    let .Some(st) = MfCodecs2StateLease.take() else { return .None }
+    let .Some(id) = alloc_obj_id(mut st) else {
+        MfCodecs2StateLease.put(move st)
+        return .Some(.None)
+    }
+    let .Some(base) = alloc_com_header(mut st, KIND_ASYNC_RESULT, id, [VT_OWNED_ASYNC_RESULT]) else {
+        MfCodecs2StateLease.put(move st)
+        return .Some(.None)
+    }
+    MfCodecs2StateLease.put(move st)
+    if owner_va != 0u64 { com_add_ref_unlocked(owner_va) }
+    if object_va != 0u64 { com_add_ref_unlocked(object_va) }
+    if callback_va != 0u64 { com_add_ref_unlocked(callback_va) }
+    if state_va != 0u64 { com_add_ref_unlocked(state_va) }
+    let .Some(st2) = MfCodecs2StateLease.take() else { return .None }
+    st2.async_results.insert(id, OwnedAsyncResultObj {
+        base, refs: 1u32, owner_va, object_va, callback_va, state_va,
+        status_hr, consumed: false, is_handler, obj_type,
+    })
+    MfCodecs2StateLease.put(move st2)
+    .Some(.Some(base))
+}
+
+priv fn async_result_release_unlocked(id: u32) -> Option<u64> needs {
+    port_guest_mem.GuestMemSys, MfCodecs2Host, MfCodecs2StateLease
+} {
+    let .Some(st) = MfCodecs2StateLease.take() else { return .None }
+    let .Some(r) = st.async_results.remove(id) else {
+        MfCodecs2StateLease.put(move st)
+        return .Some(0u64)
+    }
+    if r.refs > 1u32 {
+        r.refs -= 1u32
+        let n = r.refs
+        st.async_results.insert(id, r)
+        MfCodecs2StateLease.put(move st)
+        return .Some(n.to_u64())
+    }
+    free_com_header(mut st, r.base, 1u32)
+    MfCodecs2StateLease.put(move st)
+    if r.owner_va != 0u64 { com_release_unlocked(r.owner_va) }
+    if r.object_va != 0u64 { com_release_unlocked(r.object_va) }
+    if r.callback_va != 0u64 { com_release_unlocked(r.callback_va) }
+    if r.state_va != 0u64 { com_release_unlocked(r.state_va) }
+    .Some(0u64)
+}
+
+priv fn lookup_kind_u(ptr: u64, kind: u32) -> Option<Result<Option<ComEntry>, ()>> needs {
+    MfCodecs2StateLease
+} {
+    let .Some(st) = MfCodecs2StateLease.take() else { return .None }
+    let out: Result<Option<ComEntry>, ()> = if st.destroyed { .Err(()) } else { .Ok(lookup_com(st, ptr, kind)) }
+    MfCodecs2StateLease.put(move st)
+    .Some(out)
+}
+
+/// Dispatch WAVE media sink and owned `IMFAsyncResult` COM methods without
+/// holding `MfCodecs2State` across clock, byte-stream, sample, or queue calls.
+pub fn try_dispatch_unlocked(
+    va: u64,
+    a: Win64Args,
+) -> MfCodecs2UnlockedResult needs { port_guest_mem.GuestMemSys, MfCodecs2Host, MfCodecs2StateLease } {
+    let .Some(target) = decode_vtable_va(va) else { return .Fallback }
+    let iface = target.iface
+    let slot = target.slot
+    let is_wave = iface == 6u32 || iface == 7u32 || iface == 8u32 || iface == 9u32 || iface == 10u32
+    let want_wave = (iface == 6u32 && (slot == 2u32 || slot == 9u32 || slot == 10u32 || slot == 11u32 || slot == 12u32))
+        || (iface == 7u32 && (slot == 2u32 || slot == 3u32 || slot == 4u32 || slot == 5u32 || slot == 6u32))
+        || (iface == 8u32 && (slot == 2u32 || slot == 3u32 || slot == 4u32 || slot == 5u32 || slot == 6u32 || slot == 7u32))
+        || (iface == 9u32 && slot == 2u32)
+        || (iface == 10u32 && (slot == 2u32 || slot == 3u32 || slot == 4u32 || slot == 5u32 || slot == 6u32 || slot == 10u32 || slot == 11u32 || slot == 12u32))
+    if iface == 11u32 && slot == 2u32 {
+        return match lookup_kind_u(a.rcx, KIND_ASYNC_RESULT) {
+            .None => .StateUnavailable
+            .Some(.Err(())) => .Handled(hr_to_rax(E_INVALIDARG))
+            .Some(.Ok(.None)) => .Handled(0u64)
+            .Some(.Ok(.Some(e))) => match async_result_release_unlocked(e.id) {
+                .Some(r) => .Handled(r)
+                .None => .StateUnavailable
+            }
+        }
+    }
+    if !is_wave || !want_wave { return .Fallback }
+    let e = match lookup_kind_u(a.rcx, KIND_WAVE_SINK) {
+        .None => return .StateUnavailable
+        .Some(.Err(())) => return .Handled(hr_to_rax(E_INVALIDARG))
+        .Some(.Ok(.None)) => return .Handled(if slot == 2u32 { 0u64 } else { hr_to_rax(E_INVALIDARG) })
+        .Some(.Ok(.Some(v))) => v
+    }
+    if slot == 2u32 {
+        return match wave_release_unlocked(e.id) {
+            .Some(r) => .Handled(r)
+            .None => .StateUnavailable
+        }
+    }
+    if iface == 6u32 {
+        match slot {
+            9u32 => return match wave_set_presentation_clock_unlocked(e, a.rdx) {
+                .Some(hr) => .Handled(hr_to_rax(hr))
+                .None => .StateUnavailable
+            }
+            10u32 => {
+                if a.rdx == 0u64 { return .Handled(hr_to_rax(E_POINTER)) }
+                write_null_out(a.rdx)
+                let .Some(st) = MfCodecs2StateLease.take() else { return .StateUnavailable }
+                let res: Result<u64, i32> = match st.wave_sinks.get_view(e.id) {
+                    .None => .Err(E_INVALIDARG)
+                    .Some(ov) => if (ov.flags & SINK_SHUT_DOWN) != 0u32 { .Err(MF_E_SHUTDOWN) }
+                        else if ov.clock_va == 0u64 { .Err(MF_E_NO_CLOCK) }
+                        else { .Ok(ov.clock_va) }
+                }
+                MfCodecs2StateLease.put(move st)
+                return match res {
+                    .Err(hr) => .Handled(hr_to_rax(hr))
+                    .Ok(clk) => { com_add_ref_unlocked(clk); let _ = guest_wr_u64(a.rdx, clk); .Handled(hr_to_rax(S_OK)) }
+                }
+            }
+            11u32 => {
+                let .Some(st) = MfCodecs2StateLease.take() else { return .StateUnavailable }
+                let .Some(o) = st.wave_sinks.remove(e.id) else {
+                    MfCodecs2StateLease.put(move st); return .Handled(hr_to_rax(E_INVALIDARG))
+                }
+                if (o.flags & SINK_SHUT_DOWN) != 0u32 {
+                    st.wave_sinks.insert(e.id, move o); MfCodecs2StateLease.put(move st); return .Handled(hr_to_rax(MF_E_SHUTDOWN))
+                }
+                if o.clock_changing || o.writer.busy {
+                    st.wave_sinks.insert(e.id, move o); MfCodecs2StateLease.put(move st); return .Handled(hr_to_rax(MF_E_NOTACCEPTING))
+                }
+                o.flags = o.flags | SINK_SHUT_DOWN
+                let eq = o.event_queue_va
+                let seq = o.stream_event_queue_va
+                let old_clk = o.clock_va
+                o.clock_va = 0u64
+                st.wave_sinks.insert(e.id, move o)
+                MfCodecs2StateLease.put(move st)
+                let empty: [u64; 0] = []
+                let _ = com_call_hr_unlocked(eq, 9u32, empty)
+                let _ = com_call_hr_unlocked(seq, 9u32, empty)
+                if old_clk != 0u64 {
+                    let _ = com_call_hr_unlocked(old_clk, 12u32, [e.base + 16u64])
+                    com_release_unlocked(old_clk)
+                }
+                return .Handled(hr_to_rax(S_OK))
+            }
+            _ => {
+                let cb = a.rdx
+                let state_va = a.r8
+                if cb == 0u64 {
+                    return match wave_run_op_unlocked(e.id, .Finalize, 0u64) {
+                        .None => .StateUnavailable
+                        .Some(.Ok(())) => .Handled(hr_to_rax(S_OK))
+                        .Some(.Err(hr)) => .Handled(hr_to_rax(hr))
+                    }
+                }
+                let res_va = match create_owned_async_result_unlocked(e.base, 0u64, cb, state_va, S_OK, false, 0u32) {
+                    .None => return .StateUnavailable
+                    .Some(.None) => return .Handled(hr_to_rax(E_OUTOFMEMORY))
+                    .Some(.Some(v)) => v
+                }
+                let fhr = match wave_run_op_unlocked(e.id, .Finalize, 0u64) {
+                    .None => return .StateUnavailable
+                    .Some(.Ok(())) => S_OK
+                    .Some(.Err(hr)) => hr
+                }
+                let .Some(st2) = MfCodecs2StateLease.take() else { return .StateUnavailable }
+                if lookup_com(st2, res_va, KIND_ASYNC_RESULT) is .Some(re) {
+                    if st2.async_results.remove(re.id) is .Some(r0) {
+                        let r = r0
+                        r.status_hr = fhr
+                        st2.async_results.insert(re.id, r)
+                    }
+                }
+                MfCodecs2StateLease.put(move st2)
+                let phr = unwrap_host_hr(MfCodecs2Host.mf_put_work_item_ex(MFASYNC_CALLBACK_QUEUE_STANDARD, res_va))
+                if phr < 0 {
+                    com_release_unlocked(res_va)
+                    return .Handled(hr_to_rax(phr))
+                }
+                return .Handled(hr_to_rax(S_OK))
+            }
+        }
+    }
+    if iface == 7u32 {
+        let .Some(st) = MfCodecs2StateLease.take() else { return .StateUnavailable }
+        let eq = match st.wave_sinks.get_view(e.id) {
+            .Some(o) => o.event_queue_va
+            .None => { MfCodecs2StateLease.put(move st); return .Handled(hr_to_rax(E_INVALIDARG)) }
+        }
+        MfCodecs2StateLease.put(move st)
+        let hr = match slot {
+            3u32 => com_call_hr_unlocked(eq, 3u32, [a.u32(1u64).to_u64(), a.r8])
+            4u32 => com_call_hr_unlocked(eq, 4u32, [a.rdx, a.r8])
+            5u32 => com_call_hr_unlocked(eq, 5u32, [a.rdx, a.r8])
+            _ => com_call_hr_unlocked(eq, 7u32, [a.u32(1u64).to_u64(), a.r8, a.u32(3u64).to_u64(), a.arg(4u64)])
+        }
+        return .Handled(hr_to_rax(hr))
+    }
+    if iface == 8u32 {
+        let met = match slot {
+            3u32 | 6u32 => ME_STREAM_SINK_STARTED
+            4u32 => ME_STREAM_SINK_STOPPED
+            5u32 => ME_STREAM_SINK_PAUSED
+            _ => {
+                let rate_bits = (a.xmm2 & 0xFFFF_FFFFu64).to_u32()
+                if !f32_bits_is_finite(rate_bits) { return .Handled(hr_to_rax(E_INVALIDARG)) }
+                ME_STREAM_SINK_RATE_CHANGED
+            }
+        }
+        return match wave_queue_stream_event_unlocked(e.id, met) {
+            .Some(hr) => .Handled(hr_to_rax(hr))
+            .None => .StateUnavailable
+        }
+    }
+    // iface == 10 (VT_WAVE_STREAM)
+    if slot == 3u32 || slot == 4u32 || slot == 5u32 || slot == 6u32 {
+        let .Some(st) = MfCodecs2StateLease.take() else { return .StateUnavailable }
+        let seq_res: Result<u64, i32> = match st.wave_sinks.get_view(e.id) {
+            .None => .Err(E_INVALIDARG)
+            .Some(ov) => if (ov.flags & SINK_SHUT_DOWN) != 0u32 { .Err(MF_E_STREAMSINK_REMOVED) }
+                else { .Ok(ov.stream_event_queue_va) }
+        }
+        MfCodecs2StateLease.put(move st)
+        let seq = match seq_res { .Ok(v) => v, .Err(hr) => return .Handled(hr_to_rax(hr)) }
+        let hr = match slot {
+            3u32 => com_call_hr_unlocked(seq, 3u32, [a.u32(1u64).to_u64(), a.r8])
+            4u32 => com_call_hr_unlocked(seq, 4u32, [a.rdx, a.r8])
+            5u32 => com_call_hr_unlocked(seq, 5u32, [a.rdx, a.r8])
+            _ => com_call_hr_unlocked(seq, 7u32, [a.u32(1u64).to_u64(), a.r8, a.u32(3u64).to_u64(), a.arg(4u64)])
+        }
+        return .Handled(hr_to_rax(hr))
+    }
+    if slot == 10u32 {
+        if a.rdx == 0u64 { return .Handled(hr_to_rax(E_POINTER)) }
+        match wave_run_op_unlocked(e.id, .Sample, a.rdx) {
+            .None => return .StateUnavailable
+            .Some(.Err(hr)) => return .Handled(hr_to_rax(hr))
+            .Some(.Ok(())) => {}
+        }
+        return match wave_queue_stream_event_unlocked(e.id, ME_STREAM_SINK_REQUEST_SAMPLE) {
+            .Some(hr) => .Handled(hr_to_rax(hr))
+            .None => .StateUnavailable
+        }
+    }
+    if slot == 11u32 {
+        if a.u32(1u64) > 3u32 { return .Handled(hr_to_rax(E_INVALIDARG)) }
+        let .Some(st) = MfCodecs2StateLease.take() else { return .StateUnavailable }
+        let seq_res: Result<u64, i32> = match st.wave_sinks.get_view(e.id) {
+            .None => .Err(E_INVALIDARG)
+            .Some(ov) => if (ov.flags & SINK_SHUT_DOWN) != 0u32 { .Err(MF_E_SHUTDOWN) }
+                else if ov.writer.busy { .Err(MF_E_NOTACCEPTING) }
+                else {
+                    match ov.writer.check() {
+                        .Err(hr) => .Err(hr)
+                        .Ok(()) => .Ok(ov.stream_event_queue_va)
+                    }
+                }
+        }
+        MfCodecs2StateLease.put(move st)
+        let seq = match seq_res { .Ok(v) => v, .Err(hr) => return .Handled(hr_to_rax(hr)) }
+        let .Some(g) = scratch_guid_u(GUID_ZERO) else { return .Handled(hr_to_rax(E_OUTOFMEMORY)) }
+        let hr = com_call_hr_unlocked(seq, 7u32, [ME_STREAM_SINK_MARKER.to_u64(), g, 0u64, a.r9])
+        scratch_free_u(g)
+        return .Handled(hr_to_rax(hr))
+    }
+    match wave_run_op_unlocked(e.id, .Flush, 0u64) {
+        .None => .StateUnavailable
+        .Some(.Ok(())) => .Handled(hr_to_rax(S_OK))
+        .Some(.Err(hr)) => .Handled(hr_to_rax(hr))
+    }
+}

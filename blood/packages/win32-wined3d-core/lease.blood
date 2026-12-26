@@ -1,0 +1,140 @@
+// SPDX-License-Identifier: LGPL-2.1-or-later
+// Ported from crates/win32-rt/src/misc/wined3d.rs and owned submodules
+// (adapted from Wine 12 include/wine/wined3d.h, dlls/wined3d/, and libs/vkd3d/;
+// LGPL-2.1-or-later).
+// Copyright 2002-2003 The wine-d3d team
+// Copyright 2002-2005 Jason Edmeades, Raphael Junqueira
+// Copyright 2006-2015 Stefan Dösinger, Henri Verbeet for CodeWeavers
+// Copyright 2016-2017 Józef Kucia for CodeWeavers
+// See THIRD_PARTY_NOTICES.md and LICENSE-LGPL-2.1.
+// Ownership-transfer lease service and unlocked re-entrant dispatcher for
+// `win32_wined3d_core` (slot `0x7E`), releasing `Wined3dCoreState` before
+// invoking `device_parent->ops->wined3d_device_created` (so it can call
+// `wined3d_device_incref` re-entrantly) and `FOCUS_PROC_VA` subclass hooks.
+namespace win32_wined3d_core
+
+/// Ownership-transfer lease over `Wined3dCoreState` (mirrors `D3dxStateLease`).
+pub service Wined3dCoreStateLease {
+    fn take() -> Option<Wined3dCoreState>
+    fn put(move st: Wined3dCoreState)
+}
+
+/// Outcome of `try_dispatch_unlocked`.
+@derive(Copy)
+pub enum Wined3dCoreUnlockedResult {
+    Handled(DispatchResult)
+    StateUnavailable
+    Fallback
+}
+
+priv fn drain_callbacks_unlocked() needs { Wined3dCoreHost, Wined3dCoreStateLease } {
+    while true {
+        let .Some(st) = Wined3dCoreStateLease.take() else { return }
+        if st.pending_callbacks.is_empty() {
+            Wined3dCoreStateLease.put(move st)
+            return
+        }
+        let q = std.mem.take(mut st.pending_callbacks)
+        Wined3dCoreStateLease.put(move st)
+        for i in 0u64..q.len() {
+            let cb = q[i]
+            let _ = Wined3dCoreHost.call_guest(cb.func, cb.parent, 0u64, 0u64, 0u64, 0u64, 0u64)
+        }
+    }
+}
+
+priv fn wined3d_device_create_unlocked(
+    a: Win64Args,
+) -> Wined3dCoreUnlockedResult needs {
+    port_guest_mem.GuestMemSys, Wined3dCoreHost, Wined3dCoreStateLease
+} {
+    let .Some(st) = Wined3dCoreStateLease.take() else { return .StateUnavailable }
+    if st.destroyed {
+        Wined3dCoreStateLease.put(move st)
+        return .Fallback
+    }
+    let prep = wined3d_device_create_prepare(
+        mut st,
+        a.rcx,
+        a.rdx,
+        a.u32_at(2u64),
+        a.r9,
+        a.u32_at(4u64),
+        a.u8_at(5u64),
+        a.arg(6u64),
+        a.u32_at(7u64),
+        a.arg(8u64),
+        a.arg(9u64),
+    )
+    Wined3dCoreStateLease.put(move st)
+    match prep {
+        .Ok((dev_h, parent)) => {
+            device_parent_notify(parent, 0u64, dev_h)
+            .Handled(ret_i32(S_OK))
+        }
+        .Err(hr) => .Handled(ret_i32(hr))
+    }
+}
+
+priv fn dispatch_focus_proc_unlocked(
+    hwnd: u64,
+    msg: u32,
+    w: u64,
+    l: i64,
+    dev: u64,
+) -> Wined3dCoreUnlockedResult needs { Wined3dCoreHost, Wined3dCoreStateLease } {
+    let .Some(st) = Wined3dCoreStateLease.take() else { return .StateUnavailable }
+    if st.destroyed {
+        Wined3dCoreStateLease.put(move st)
+        return .Fallback
+    }
+    let parent: Option<DeviceParent> = if msg == 2u32 {
+        if st.devices.remove(dev) is .Some(d) {
+            if d.focus == hwnd { d.focus = 0u64 }
+            st.devices.insert(dev, move d)
+        }
+        .None
+    } else if msg == 0x7Eu32 || msg == 0x1Cu32 {
+        if st.devices.get_view(dev) is .Some(d) { .Some(d.parent) } else { .None }
+    } else {
+        .None
+    }
+    Wined3dCoreStateLease.put(move st)
+    if msg == 2u32 {
+        remove_focus(hwnd)
+    } else if parent is .Some(p) {
+        if msg == 0x7Eu32 {
+            device_parent_notify(p, 1u64, 0u64)
+        } else {
+            device_parent_notify(p, 2u64, w)
+        }
+    }
+    let r = Wined3dCoreHost.def_subclass_proc(hwnd, msg, w, l)
+    drain_callbacks_unlocked()
+    .Handled(ret_i64(r))
+}
+
+/// Dispatch callback-invoking `win32_wined3d_core` tokens with `Wined3dCoreStateLease`.
+pub fn try_dispatch_unlocked(
+    va: u64,
+    a: Win64Args,
+) -> Wined3dCoreUnlockedResult needs {
+    port_guest_mem.GuestMemSys, Wined3dCoreHost, Wined3dCoreStateLease
+} {
+    if export_id_from_va(DISPATCH_BASE, DISPATCH_STRIDE, va) is .Some(id) {
+        if id == 84u32 {
+            return wined3d_device_create_unlocked(a)
+        }
+        return .Fallback
+    }
+    if is_focus_proc_va(va) {
+        return dispatch_focus_proc_unlocked(
+            a.rcx,
+            a.u32_at(1u64),
+            a.r8,
+            a.r9.cast_signed(),
+            a.arg(5u64),
+        )
+    }
+    .Fallback
+}

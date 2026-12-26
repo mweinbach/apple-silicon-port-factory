@@ -1,0 +1,121 @@
+// SPDX-License-Identifier: LGPL-2.1-or-later
+// Derived from crates/win32-rt/src/misc/mfsrcsnk.rs, mfsrcsnk/{avi,wave}.rs.
+// Upstream Wine 11.23 / 12.0-rc2 dlls/mfsrcsnk/{factory,media_sink,wave}.c:
+// Copyright 2022 Nikolay Sivov for CodeWeavers,
+// Copyright 2023 Ziqing Hui for CodeWeavers,
+// Copyright 2024 Rémi Bernon for CodeWeavers.
+// See THIRD_PARTY_NOTICES.md and LICENSE-LGPL-2.1.
+// Focused re-entrancy unit tests for `win32_t3_mf_codecs_2` lease dispatch (`lease.blood`).
+namespace win32_t3_mf_codecs_2
+
+priv struct LtSlot {
+    st: Option<MfCodecs2State>
+}
+
+@derive(Copy)
+priv struct LtProbe {
+    hits: u64
+    reentered: u64
+    blocked: u64
+    extra: u64
+}
+
+priv layer LtLease(
+    move cell: std.sync.Shared<std.sync.Mutex<LtSlot>>,
+): MfCodecs2StateLease {
+    fn take() -> Option<MfCodecs2State> {
+        std.sync.Shared.with_mutex(cell) { mut s => std.mem.replace(mut s.st, .None) }
+    }
+    fn put(move st: MfCodecs2State) {
+        std.sync.Shared.with_mutex(cell) { mut s => s.st = .Some(move st) }
+    }
+}
+
+priv fn lt_probe_new() -> LtProbe {
+    LtProbe { hits: 0u64, reentered: 0u64, blocked: 0u64, extra: 0u64 }
+}
+
+priv layer LtProbeHost(
+    move probe: std.sync.Shared<std.sync.Mutex<LtProbe>>,
+): MfCodecs2Host needs { MfCodecs2Host, MfCodecs2StateLease } {
+    fn is_accessible(addr: u64, len: u64, write: bool) -> bool { MfCodecs2Host.is_accessible(addr, len, write) }
+    fn is_callable(fn_va: u64) -> bool { MfCodecs2Host.is_callable(fn_va) }
+    fn call_guest(fn_va: u64, args: [u64]) -> Option<u64> {
+        std.sync.Shared.with_mutex(probe) { mut p => p.hits += 1u64 }
+        if MfCodecs2StateLease.take() is .Some(st) {
+            MfCodecs2StateLease.put(move st)
+            std.sync.Shared.with_mutex(probe) { mut p => p.reentered += 1u64 }
+        } else {
+            std.sync.Shared.with_mutex(probe) { mut p => p.blocked += 1u64 }
+        }
+        MfCodecs2Host.call_guest(fn_va, args)
+    }
+    fn co_task_mem_alloc(bytes: u64) -> HostPtrResult { MfCodecs2Host.co_task_mem_alloc(bytes) }
+    fn co_task_mem_free(ptr: u64) -> bool { MfCodecs2Host.co_task_mem_free(ptr) }
+    fn mf_create_attributes(initial_size: u32) -> HostI32PtrResult { MfCodecs2Host.mf_create_attributes(initial_size) }
+    fn mf_create_media_type() -> HostI32PtrResult { MfCodecs2Host.mf_create_media_type() }
+    fn mf_create_memory_buffer(max_len: u32) -> HostI32PtrResult { MfCodecs2Host.mf_create_memory_buffer(max_len) }
+    fn mf_create_sample() -> HostI32PtrResult { MfCodecs2Host.mf_create_sample() }
+    fn mf_create_event_queue() -> HostI32PtrResult { MfCodecs2Host.mf_create_event_queue() }
+    fn mf_create_wfx_from_media_type(mt_va: u64, flags: u32) -> HostBytesResult { MfCodecs2Host.mf_create_wfx_from_media_type(mt_va, flags) }
+    fn mf_init_media_type_from_wfx(mt_va: u64, wfx: [u8]) -> HostI32Result { MfCodecs2Host.mf_init_media_type_from_wfx(mt_va, wfx) }
+    fn mf_init_media_type_from_vih(mt_va: u64, vih: [u8]) -> HostI32Result { MfCodecs2Host.mf_init_media_type_from_vih(mt_va, vih) }
+    fn mf_put_work_item_ex(queue_id: u32, async_result_va: u64) -> HostI32Result { MfCodecs2Host.mf_put_work_item_ex(queue_id, async_result_va) }
+    fn mfasfsrcsnk_get_class_object(clsid: port_bytes.Guid, riid: port_bytes.Guid) -> HostI32PtrResult { MfCodecs2Host.mfasfsrcsnk_get_class_object(clsid, riid) }
+    fn mfmp4srcsnk_get_class_object(clsid: port_bytes.Guid, riid: port_bytes.Guid) -> HostI32PtrResult { MfCodecs2Host.mfmp4srcsnk_get_class_object(clsid, riid) }
+    fn create_byte_stream_handler(kind: HandlerKind, riid: port_bytes.Guid) -> HostI32PtrResult { MfCodecs2Host.create_byte_stream_handler(kind, riid) }
+    fn open_audio_stream(stream_va: u64, is_mp3: bool) -> HostI32PtrResult { MfCodecs2Host.open_audio_stream(stream_va, is_mp3) }
+    fn inspect_avi(data: [u8]) -> HostAviResult { MfCodecs2Host.inspect_avi(data) }
+    fn open_indexed_stream(stream_va: u64, mime: str, length: u64, streams: [HostIndexedStream]) -> HostI32PtrResult { MfCodecs2Host.open_indexed_stream(stream_va, mime, length, streams) }
+    fn fs_is_file(win_path: str) -> HostBoolResult { MfCodecs2Host.fs_is_file(win_path) }
+    fn fs_read_file(win_path: str) -> HostBytesResult { MfCodecs2Host.fs_read_file(win_path) }
+    fn new_guid() -> Option<port_bytes.Guid> { MfCodecs2Host.new_guid() }
+}
+
+test "mf_codecs_2 lease dispatch fallback busy and wave sink clock reentrancy" {
+    provide { port_guest_mem.GuestMemSys } {
+        let st = t_state()?
+        let ctrl = t_make_ctrl(mut st)
+        let slot = std.sync.Shared.new_mutex(LtSlot { st: .None })
+        defer std.sync.Shared.release_mutex(move slot)
+        let probe = std.sync.Shared.new_mutex(lt_probe_new())
+        defer std.sync.Shared.release_mutex(move probe)
+        let lref = slot.share()
+        provide { MockMf2Host(ctrl), LtLease(move lref) } {
+            let bs = mc_make_obj(ctrl, MK_STREAM, 18u64, 48u64)
+            let backing = mc_bump(ctrl, 4096u64)
+            let _ = guest_wr_u64(bs + 8u64, (MFBYTESTREAM_IS_WRITABLE | MFBYTESTREAM_IS_SEEKABLE).to_u64())
+            let _ = guest_wr_u64(bs + 32u64, backing)
+            let .Handled { hr: _, ptr: mt } = MfCodecs2Host.mf_create_media_type() else { assert false; return }
+            assert com_attr_set_guid(mut st, mt, MF_MT_MAJOR_TYPE, MF_MEDIA_TYPE_AUDIO) == S_OK
+            assert com_attr_set_guid(mut st, mt, MF_MT_SUBTYPE, MF_AUDIO_FORMAT_PCM) == S_OK
+            assert com_attr_set_u32(mut st, mt, MF_MT_AUDIO_NUM_CHANNELS, 2u32) == S_OK
+            assert com_attr_set_u32(mut st, mt, MF_MT_AUDIO_SAMPLES_PER_SECOND, 48000u32) == S_OK
+            assert com_attr_set_u32(mut st, mt, MF_MT_AUDIO_BITS_PER_SAMPLE, 16u32) == S_OK
+            assert com_attr_set_u32(mut st, mt, MF_MT_AUDIO_BLOCK_ALIGNMENT, 4u32) == S_OK
+            assert com_attr_set_u32(mut st, mt, MF_MT_AUDIO_AVG_BYTES_PER_SECOND, 192000u32) == S_OK
+            let out = t_alloc(mut st, 8u64)
+            assert call_exp_hr(mut st, "mfsrcsnk.dll", "MFCreateWAVEMediaSink", Win64Args.from_regs(bs, mt, out, 0u64, 0u64)) == S_OK
+            let sink = guest_rd_u64(out) ?? 0u64
+            let clk = mc_make_obj(ctrl, MK_CLOCK, 16u64, 16u64)
+            let .Some(set_clk_va) = vtable_slot_va(VT_WAVE_SINK, 9u32) else { assert false; return }
+
+            assert try_dispatch_unlocked(0xFFFF_4000_0000_0000u64, Win64Args.from_regs(0u64, 0u64, 0u64, 0u64, 0u64)) is .Fallback
+            assert try_dispatch_unlocked(DISPATCH_BASE, Win64Args.from_regs(0u64, 0u64, 0u64, 0u64, 0u64)) is .Fallback
+            assert try_dispatch_unlocked(set_clk_va, Win64Args.from_regs(sink, clk, 0u64, 0u64, 0u64)) is .StateUnavailable
+
+            std.sync.Shared.with_mutex(slot) { mut c => c.st = .Some(move st) }
+            let pref = probe.share()
+            provide { LtProbeHost(move pref) } {
+                let r = try_dispatch_unlocked(set_clk_va, Win64Args.from_regs(sink, clk, 0u64, 0u64, 0u64))
+                assert r is .Handled(v) && v == hr_to_rax(S_OK)
+            }
+            let (hits, re, blk) = std.sync.Shared.with_mutex(probe) { p => (p.hits, p.reentered, p.blocked) }
+            assert hits >= 1u64 && re == hits && blk == 0u64
+            let .Some(st_end) = std.sync.Shared.with_mutex(slot) { mut c => std.mem.replace(mut c.st, .None) } else {
+                assert false; return
+            }
+            st_end.destroy()
+        }
+    }
+}

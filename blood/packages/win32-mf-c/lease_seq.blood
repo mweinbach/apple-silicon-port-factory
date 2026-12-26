@@ -1,0 +1,1031 @@
+// SPDX-License-Identifier: LGPL-2.1-or-later
+// Ported from crates/win32-rt/src/misc/mf/seq523.rs (retail AMD64
+// mf.dll / mfcore.dll 10.0.22621.382 `CSeqSourceRemoteStream`).
+// Copyright (C) 1993-2026 the Wine project authors.
+
+/// Unlocked `CSeqSourceRemoteStream` (`seq523`) helpers releasing
+/// `MfCStateLease` across source stream, event, GIT, callback, and blocking
+/// wait calls (`zero_seq523`).
+namespace win32_mf_c
+
+priv fn seq_lease_check_u(lease_id: u64) -> Option<Result<u64, i32>> needs { MfCHost, MfCStateLease } {
+    let .Some(st) = MfCStateLease.take() else { return .None }
+    let r = seq_lease_check(st, lease_id)
+    MfCStateLease.put(move st)
+    .Some(r)
+}
+
+priv fn seq_lease_target_u(lease_id: u64, slot: u64) -> Option<Result<(u64, u64), i32>> needs {
+    port_guest_mem.GuestMemSys, MfCHost, MfCStateLease
+} {
+    let .Some(st) = MfCStateLease.take() else { return .None }
+    let r = seq_lease_target(st, lease_id, slot)
+    MfCStateLease.put(move st)
+    .Some(r)
+}
+
+priv fn seq_is_own_u(ptr: u64) -> bool needs { MfCStateLease } {
+    let .Some(st) = MfCStateLease.take() else { return false }
+    let own = seq_is_own(st, ptr)
+    MfCStateLease.put(move st)
+    own
+}
+
+priv fn seq_adopt_event_u(ptr: u64) -> Result<SeqEventWatch, i32> needs {
+    port_guest_mem.GuestMemSys, MfCHost, MfCStateLease
+} {
+    if ptr == 0u64 { return .Err(E_POINTER) }
+    if seq_is_own_u(ptr) { return .Err(E_INVALIDARG) }
+    let w = match capture_watch(ptr, [1u64, 2u64, 33u64]) { .Ok(v) => v, .Err(hr) => return .Err(hr) }
+    .Ok(SeqEventWatch { ptr, watch: move w })
+}
+
+priv fn seq_lease_drop_unlocked(lease_id: u64) needs {
+    port_guest_mem.GuestMemSys, MfCHost, MfCStateLease
+} {
+    if lease_id == 0u64 { return }
+    let watch_opt: Option<MethodWatch> = if MfCStateLease.take() is .Some(st) {
+        let can_drop = if st.seq_bound_streams.get_view(lease_id) is .Some(l) {
+            if l.agile {
+                true
+            } else if seq_current_apt() is .Some((ck, cid)) {
+                l.owner_kind == ck && l.owner_id == cid
+            } else {
+                false
+            }
+        } else {
+            false
+        }
+        let w: Option<MethodWatch> = if can_drop {
+            match st.seq_bound_streams.remove(lease_id) {
+                .Some(l) => .Some(move l.watch)
+                .None => .None
+            }
+        } else {
+            .None
+        }
+        MfCStateLease.put(move st)
+        move w
+    } else {
+        .None
+    }
+    if watch_opt is .Some(w) { watch_release_unlocked(w) }
+}
+
+priv fn seq_release_event_unlocked(move ev: SeqEventWatch) needs {
+    port_guest_mem.GuestMemSys, MfCHost, MfCStateLease
+} {
+    watch_release_unlocked(ev.watch)
+}
+
+priv fn seq_event_get_type_unlocked(ev: SeqEventWatch) -> Result<u32, i32> needs {
+    port_guest_mem.GuestMemSys, MfCHost, MfCStateLease
+} {
+    let f = match watch_target(ev.watch, 33u64) { .Ok(v) => v, .Err(hr) => return .Err(hr) }
+    let sc = priv_alloc_zero_u(4u64)
+    if sc == 0u64 { return .Err(E_OUTOFMEMORY) }
+    let r = invoke_target_unlocked(f, [ev.ptr, sc]) ?? hresult_to_rax(E_FAIL)
+    let hr = (r & 0xFFFF_FFFFu64).to_u32().cast_signed()
+    let met = port_guest_mem.GuestMemSys.rd_u32(sc)
+    priv_free_u(sc)
+    if hr < 0i32 { .Err(hr) } else { .Ok(met) }
+}
+
+priv fn seq_drop_waiting_sub_unlocked(move sub: SeqWaitingSub) needs {
+    port_guest_mem.GuestMemSys, MfCHost, MfCStateLease
+} {
+    com_call_release_unlocked(sub.result_va)
+    watch_release_unlocked(sub.cb_watch)
+    if sub.st_watch is .Some(sw) { watch_release_unlocked(sw) }
+}
+
+priv fn seq_stop_pump_u(base: u64, gen: u64) needs { MfCStateLease } {
+    if MfCStateLease.take() is .Some(st) {
+        seq_stop_pump(mut st, base, gen)
+        MfCStateLease.put(move st)
+    }
+}
+
+priv fn seq_pump_fail_arm_u(base: u64, gen: u64, tid: u32) needs { MfCStateLease } {
+    if MfCStateLease.take() is .Some(st) {
+        seq_pump_fail_arm(mut st, base, gen, tid)
+        MfCStateLease.put(move st)
+    }
+}
+
+priv fn seq_dec_in_flight_u(base: u64) needs { MfCStateLease } {
+    if MfCStateLease.take() is .Some(st) {
+        seq_dec_in_flight(mut st, base)
+        MfCStateLease.put(move st)
+    }
+}
+
+priv fn seq_deliver_event_unlocked(base: u64, move ev: SeqEventWatch) -> Option<i32> needs {
+    port_guest_mem.GuestMemSys, MfCHost, MfCStateLease
+} {
+    let .Some(st) = MfCStateLease.take() else {
+        seq_release_event_unlocked(move ev)
+        return .None
+    }
+    let .Some(s) = st.seq_streams.remove(base) else {
+        MfCStateLease.put(move st)
+        seq_release_event_unlocked(move ev)
+        return .Some(MF_E_SHUTDOWN)
+    }
+    if s.shutdown {
+        st.seq_streams.insert(base, move s)
+        MfCStateLease.put(move st)
+        seq_release_event_unlocked(move ev)
+        return .Some(MF_E_SHUTDOWN)
+    }
+    let stream_id = s.stream_id
+    if s.sub_kind == SEQ_SUB_WAITING {
+        let taken_sub = std.mem.replace(mut s.waiting_sub, .None)
+        let .Some(sub) = taken_sub else {
+            st.seq_streams.insert(base, move s)
+            MfCStateLease.put(move st)
+            seq_release_event_unlocked(move ev)
+            return .Some(E_UNEXPECTED)
+        }
+        s.sub_kind = SEQ_SUB_DISPATCHED
+        let res_va = sub.result_va
+        s.dispatched_result = res_va
+        st.seq_streams.insert(base, move s)
+        let old_ev_opt: Option<SeqEventWatch> = .None
+        let had_deliv = false
+        if st.seq_deliveries.remove(res_va) is .Some(d0) {
+            let d = d0
+            old_ev_opt = std.mem.replace(mut d.event, .Some(move ev))
+            st.seq_deliveries.insert(res_va, move d)
+            had_deliv = true
+        } else {
+            old_ev_opt = .Some(move ev)
+        }
+        MfCStateLease.put(move st)
+        if old_ev_opt is .Some(oe) { seq_release_event_unlocked(move oe) }
+        if !had_deliv {
+            seq_drop_waiting_sub_unlocked(move sub)
+            return .Some(E_UNEXPECTED)
+        }
+        let hr = MfCHost.mf_invoke_callback(res_va)
+        if hr < 0i32 {
+            let reclaimed: Option<SeqEventWatch> = .None
+            let drop_sub: Option<SeqWaitingSub> = .None
+            if MfCStateLease.take() is .Some(st2) {
+                if st2.seq_deliveries.remove(res_va) is .Some(d0) {
+                    let d = d0
+                    reclaimed = std.mem.replace(mut d.event, .None)
+                    st2.seq_deliveries.insert(res_va, move d)
+                }
+                if st2.seq_streams.remove(base) is .Some(sm) {
+                    if sm.sub_kind == SEQ_SUB_DISPATCHED && sm.dispatched_result == res_va && !sm.shutdown {
+                        sm.sub_kind = SEQ_SUB_WAITING
+                        sm.dispatched_result = 0u64
+                        sm.waiting_sub = .Some(move sub)
+                        st2.seq_streams.insert(base, move sm)
+                    } else {
+                        if sm.sub_kind == SEQ_SUB_DISPATCHED && sm.dispatched_result == res_va {
+                            sm.sub_kind = SEQ_SUB_NONE
+                            sm.dispatched_result = 0u64
+                        }
+                        st2.seq_streams.insert(base, move sm)
+                        drop_sub = .Some(move sub)
+                    }
+                } else {
+                    drop_sub = .Some(move sub)
+                }
+                MfCStateLease.put(move st2)
+            } else {
+                drop_sub = .Some(move sub)
+            }
+            if drop_sub is .Some(ds) { seq_drop_waiting_sub_unlocked(move ds) }
+            if reclaimed is .Some(re) { seq_release_event_unlocked(move re) }
+            return .Some(hr)
+        }
+        seq_drop_waiting_sub_unlocked(move sub)
+        return .Some(S_OK)
+    }
+    if s.events.len() >= SEQ_MAX_QUEUED_EVENTS {
+        st.seq_streams.insert(base, move s)
+        MfCStateLease.put(move st)
+        seq_release_event_unlocked(move ev)
+        return .Some(E_OUTOFMEMORY)
+    }
+    s.events.push(move ev)
+    st.seq_streams.insert(base, move s)
+    MfCStateLease.put(move st)
+    MfCHost.notify_stream_event(stream_id)
+    .Some(S_OK)
+}
+
+priv fn seq_arm_source_pump_unlocked(base: u64) -> Option<i32> needs {
+    port_guest_mem.GuestMemSys, MfCHost, MfCStateLease
+} {
+    let tid = MfCHost.current_thread_id()
+    let steps: u64 = 0u64
+    while true {
+        let .Some(st) = MfCStateLease.take() else { return .None }
+        let .Some(s) = st.seq_streams.remove(base) else {
+            MfCStateLease.put(move st); return .Some(S_OK)
+        }
+        if s.shutdown || s.pump_stopped {
+            st.seq_streams.insert(base, move s); MfCStateLease.put(move st); return .Some(S_OK)
+        }
+        if s.events.len() >= SEQ_MAX_QUEUED_EVENTS {
+            s.pump_paused = true
+            st.seq_streams.insert(base, move s); MfCStateLease.put(move st); return .Some(S_OK)
+        }
+        if s.pump_in_flight || s.arming_tid.is_some() {
+            st.seq_streams.insert(base, move s); MfCStateLease.put(move st); return .Some(S_OK)
+        }
+        if s.lease_id == 0u64 {
+            s.pump_stopped = true
+            st.seq_streams.insert(base, move s); MfCStateLease.put(move st); return .Some(S_OK)
+        }
+        s.pump_paused = false
+        s.pump_in_flight = true
+        s.pump_generation = wrap_add64(s.pump_generation, 1u64)
+        s.arming_tid = .Some(tid)
+        s.sync_rearm_requested = false
+        let gen = s.pump_generation
+        let lease_id = s.lease_id
+        let stream_id = s.stream_id
+        st.seq_streams.insert(base, move s)
+        let prep_hr: i32 = if seq_lease_check(st, lease_id) is .Err(hr) {
+            hr
+        } else if st.seq_pump_cbs.len() >= SEQ_MAX_LIVE_PUMP_CBS || !ensure_vtables(mut st) {
+            E_OUTOFMEMORY
+        } else {
+            S_OK
+        }
+        if prep_hr < 0i32 {
+            seq_pump_fail_arm(mut st, base, gen, tid)
+            MfCStateLease.put(move st)
+            return .Some(prep_hr)
+        }
+        let cb_va = alloc_com_header(mut st, [st.vtables.seq_pump_cb])
+        if cb_va == 0u64 {
+            seq_pump_fail_arm(mut st, base, gen, tid)
+            MfCStateLease.put(move st)
+            return .Some(E_OUTOFMEMORY)
+        }
+        st.seq_pump_cbs.insert(cb_va, SeqPumpCbEntry {
+            refs: 1u32, base_va: base, stream_id, generation: gen, consumed: false
+        })
+        let tgt_res = seq_lease_target(st, lease_id, 4u64)
+        MfCStateLease.put(move st)
+
+        let hr: i32 = match tgt_res {
+            .Ok((ptr, f)) => {
+                let r = invoke_target_unlocked(f, [ptr, cb_va, 0u64]) ?? hresult_to_rax(E_FAIL)
+                (r & 0xFFFF_FFFFu64).to_u32().cast_signed()
+            }
+            .Err(ehr) => ehr
+        }
+        let .Some(st2) = MfCStateLease.take() else { return .None }
+        let _ = seq_pump_cb_release_va(mut st2, cb_va)
+        let .Some(s2) = st2.seq_streams.remove(base) else {
+            MfCStateLease.put(move st2)
+            return .Some(if hr < 0i32 { hr } else { S_OK })
+        }
+        if s2.arming_tid == .Some(tid) { s2.arming_tid = .None }
+        let requested = s2.sync_rearm_requested
+        s2.sync_rearm_requested = false
+        if hr < 0i32 {
+            if s2.pump_generation == gen { s2.pump_in_flight = false }
+            s2.pump_stopped = true
+            st2.seq_streams.insert(base, move s2)
+            MfCStateLease.put(move st2)
+            return .Some(hr)
+        }
+        let rearm = requested && !s2.shutdown && !s2.pump_stopped
+        if !rearm {
+            st2.seq_streams.insert(base, move s2)
+            MfCStateLease.put(move st2)
+            return .Some(S_OK)
+        }
+        steps += 1u64
+        if steps >= SEQ_MAX_SYNC_PUMP_STEPS {
+            if !s2.shutdown && !s2.pump_stopped && !s2.pump_in_flight { s2.pump_paused = true }
+            st2.seq_streams.insert(base, move s2)
+            MfCStateLease.put(move st2)
+            return .Some(S_OK)
+        }
+        st2.seq_streams.insert(base, move s2)
+        MfCStateLease.put(move st2)
+    }
+    .Some(S_OK)
+}
+
+priv fn seq_resume_pump_if_paused_unlocked(base: u64) needs {
+    port_guest_mem.GuestMemSys, MfCHost, MfCStateLease
+} {
+    let should = if MfCStateLease.take() is .Some(st) {
+        let ok = if st.seq_streams.get_view(base) is .Some(s) {
+            !s.shutdown && !s.pump_stopped && s.pump_paused && !s.pump_in_flight
+                && s.arming_tid.is_none() && s.events.len() < SEQ_MAX_QUEUED_EVENTS
+        } else { false }
+        MfCStateLease.put(move st)
+        ok
+    } else { false }
+    if should { let _ = seq_arm_source_pump_unlocked(base) }
+}
+
+priv fn seq_on_stream_event_unlocked(base: u64, gen: u64, res_va: u64) needs {
+    port_guest_mem.GuestMemSys, MfCHost, MfCStateLease
+} {
+    if res_va == 0u64 || !readable_range(res_va, 8u64) {
+        seq_stop_pump_u(base, gen)
+        return
+    }
+    let lease_id: u64 = if MfCStateLease.take() is .Some(st) {
+        let lid = if st.seq_streams.get_view(base) is .Some(s) {
+            if s.shutdown || s.pump_stopped || !s.pump_in_flight || s.pump_generation != gen || s.lease_id == 0u64 {
+                0u64
+            } else { s.lease_id }
+        } else { 0u64 }
+        MfCStateLease.put(move st)
+        lid
+    } else { return }
+    if lease_id == 0u64 { return }
+    let (ptr, end_fn) = match seq_lease_target_u(lease_id, 5u64) {
+        .Some(.Ok(p)) => p
+        _ => { seq_stop_pump_u(base, gen); return }
+    }
+    let sc = priv_alloc_zero_u(8u64)
+    if sc == 0u64 { seq_stop_pump_u(base, gen); return }
+    let r = invoke_target_unlocked(end_fn, [ptr, res_va, sc]) ?? hresult_to_rax(E_FAIL)
+    let end_hr = (r & 0xFFFF_FFFFu64).to_u32().cast_signed()
+    let raw_ev = port_guest_mem.GuestMemSys.rd_u64(sc)
+    priv_free_u(sc)
+    if end_hr < 0i32 || raw_ev == 0u64 {
+        if raw_ev != 0u64 { com_call_release_unlocked(raw_ev) }
+        seq_stop_pump_u(base, gen)
+        return
+    }
+    let ev = match seq_adopt_event_u(raw_ev) {
+        .Ok(e) => e
+        .Err(_) => { seq_stop_pump_u(base, gen); return }
+    }
+    let met = match seq_event_get_type_unlocked(ev) {
+        .Ok(m) => m
+        .Err(_) => { seq_release_event_unlocked(move ev); seq_stop_pump_u(base, gen); return }
+    }
+    let .Some(st2) = MfCStateLease.take() else { seq_release_event_unlocked(move ev); return }
+    let .Some(s) = st2.seq_streams.remove(base) else {
+        MfCStateLease.put(move st2); seq_release_event_unlocked(move ev); return
+    }
+    if s.shutdown || s.pump_stopped {
+        st2.seq_streams.insert(base, move s); MfCStateLease.put(move st2); seq_release_event_unlocked(move ev); return
+    }
+    if met == ME_MEDIA_SAMPLE || met == ME_STREAM_TICK {
+        if !s.pending_sample_requests.is_empty() {
+            let next_reqs: Vec<u64> = []
+            for i in 1u64..s.pending_sample_requests.len() { next_reqs.push(s.pending_sample_requests[i]) }
+            s.pending_sample_requests = move next_reqs
+        }
+    } else if met == ME_END_OF_STREAM || met == ME_STREAM_STOPPED || met == ME_STREAM_PAUSED || met == ME_ERROR {
+        s.pending_sample_requests.clear()
+    }
+    let cookie = s.git_cookie
+    st2.seq_streams.insert(base, move s)
+    MfCStateLease.put(move st2)
+
+    if met == ME_MEDIA_SAMPLE {
+        if (seq_deliver_event_unlocked(base, move ev) ?? E_FAIL) < 0i32 {
+            seq_stop_pump_u(base, gen); return
+        }
+    } else {
+        if cookie == 0u32 {
+            seq_release_event_unlocked(move ev); seq_stop_pump_u(base, gen); return
+        }
+        let (ghr, cb_va) = MfCHost.git_get(cookie, IID_IMF_SEQUENCER_REMOTE_STREAM_CALLBACK)
+        if ghr < 0i32 || cb_va == 0u64 || seq_is_own_u(cb_va) {
+            if cb_va != 0u64 { com_call_release_unlocked(cb_va) }
+            seq_release_event_unlocked(move ev); seq_stop_pump_u(base, gen); return
+        }
+        let cb_w = match capture_watch(cb_va, [2u64, 3u64]) {
+            .Ok(w) => w
+            .Err(_) => { seq_release_event_unlocked(move ev); seq_stop_pump_u(base, gen); return }
+        }
+        let tfn = match watch_target(cb_w, 3u64) {
+            .Ok(f) => f
+            .Err(_) => { watch_release_unlocked(cb_w); seq_release_event_unlocked(move ev); seq_stop_pump_u(base, gen); return }
+        }
+        let tsc = priv_alloc_zero_u(16u64)
+        if tsc == 0u64 {
+            watch_release_unlocked(cb_w); seq_release_event_unlocked(move ev); seq_stop_pump_u(base, gen); return
+        }
+        let tr = invoke_target_unlocked(tfn, [cb_va, ev.ptr, tsc, tsc + 8u64]) ?? hresult_to_rax(E_FAIL)
+        let thr = (tr & 0xFFFF_FFFFu64).to_u32().cast_signed()
+        let status = port_guest_mem.GuestMemSys.rd_u32(tsc)
+        let raw_out = port_guest_mem.GuestMemSys.rd_u64(tsc + 8u64)
+        priv_free_u(tsc)
+        let out_ev: Option<SeqEventWatch> = if raw_out == 0u64 {
+            .None
+        } else {
+            match seq_adopt_event_u(raw_out) {
+                .Ok(e) => .Some(move e)
+                .Err(_) => { watch_release_unlocked(cb_w); seq_release_event_unlocked(move ev); seq_stop_pump_u(base, gen); return }
+            }
+        }
+        watch_release_unlocked(cb_w)
+        if thr < 0i32 {
+            if out_ev is .Some(oe) { seq_release_event_unlocked(move oe) }
+            seq_release_event_unlocked(move ev); seq_stop_pump_u(base, gen); return
+        }
+        if status == SEQ_TRANSLATE_TRANSLATED {
+            seq_release_event_unlocked(move ev)
+            let .Some(translated) = out_ev else { seq_stop_pump_u(base, gen); return }
+            if (seq_deliver_event_unlocked(base, move translated) ?? E_FAIL) < 0i32 {
+                seq_stop_pump_u(base, gen); return
+            }
+        } else if status == SEQ_TRANSLATE_ORIGINAL {
+            if out_ev is .Some(oe) { seq_release_event_unlocked(move oe) }
+            if watch_validate_all(ev.watch).is_err() {
+                seq_release_event_unlocked(move ev); seq_stop_pump_u(base, gen); return
+            }
+            if (seq_deliver_event_unlocked(base, move ev) ?? E_FAIL) < 0i32 {
+                seq_stop_pump_u(base, gen); return
+            }
+        } else {
+            if out_ev is .Some(oe) { seq_release_event_unlocked(move oe) }
+            seq_release_event_unlocked(move ev)
+        }
+    }
+    let rearm_now = if MfCStateLease.take() is .Some(st3) {
+        let go = if st3.seq_streams.remove(base) is .Some(s2) {
+            if s2.pump_generation != gen {
+                st3.seq_streams.insert(base, move s2)
+                false
+            } else {
+                s2.pump_in_flight = false
+                let g = if s2.shutdown || s2.pump_stopped {
+                    false
+                } else if s2.events.len() >= SEQ_MAX_QUEUED_EVENTS {
+                    s2.pump_paused = true; false
+                } else if s2.arming_tid.is_some() {
+                    s2.sync_rearm_requested = true; false
+                } else { true }
+                st3.seq_streams.insert(base, move s2)
+                g
+            }
+        } else { false }
+        MfCStateLease.put(move st3)
+        go
+    } else { false }
+    if rearm_now { let _ = seq_arm_source_pump_unlocked(base) }
+}
+
+priv fn seq_shutdown_state_unlocked(base: u64) needs {
+    port_guest_mem.GuestMemSys, MfCHost, MfCStateLease
+} {
+    let .Some(st) = MfCStateLease.take() else { return }
+    let .Some(s) = st.seq_streams.remove(base) else { MfCStateLease.put(move st); return }
+    let stream_id = s.stream_id
+    s.shutdown = true
+    s.pump_stopped = true
+    s.pump_paused = false
+    s.sync_rearm_requested = false
+    s.pending_sample_requests.clear()
+    let lease_id = s.lease_id
+    s.lease_id = 0u64
+    let cookie = s.git_cookie
+    s.git_cookie = 0u32
+    let p_cookie = s.pending_revoke_cookie
+    s.pending_revoke_cookie = 0u32
+    let events = std.mem.replace(mut s.events, [])
+    let waiting: Option<SeqWaitingSub> = if s.sub_kind == SEQ_SUB_WAITING {
+        match std.mem.replace(mut s.waiting_sub, .None) {
+            .Some(w) => {
+                s.sub_kind = SEQ_SUB_DISPATCHED
+                s.dispatched_result = w.result_va
+                .Some(move w)
+            }
+            .None => { s.sub_kind = SEQ_SUB_NONE; .None }
+        }
+    } else { .None }
+    st.seq_streams.insert(base, move s)
+    if waiting is .Some(sub_v) {
+        if st.seq_deliveries.remove(sub_v.result_va) is .Some(d) {
+            d.status = MF_E_SHUTDOWN
+            st.seq_deliveries.insert(sub_v.result_va, move d)
+        }
+    }
+    MfCStateLease.put(move st)
+    MfCHost.notify_stream_event(stream_id)
+    if waiting is .Some(sub) {
+        let _ = com_call_hr_unlocked(sub.result_va, 5u64, [MF_E_SHUTDOWN.cast_unsigned().to_u64()])
+        let _ = MfCHost.mf_invoke_callback(sub.result_va)
+        seq_drop_waiting_sub_unlocked(move sub)
+    }
+    while events.len() > 0u64 {
+        if (try events.pop()) is .Ok(ev) { seq_release_event_unlocked(move ev) } else { break }
+    }
+    for c in [cookie, p_cookie] {
+        if c != 0u32 {
+            let hr = MfCHost.git_revoke(c)
+            if hr == RPC_E_WRONG_THREAD {
+                if MfCStateLease.take() is .Some(st2) {
+                    if st2.seq_streams.remove(base) is .Some(sm) {
+                        if sm.pending_revoke_cookie == 0u32 { sm.pending_revoke_cookie = c }
+                        st2.seq_streams.insert(base, move sm)
+                    }
+                    MfCStateLease.put(move st2)
+                }
+            }
+        }
+    }
+    seq_lease_drop_unlocked(lease_id)
+}
+
+priv fn seq_release_base_unlocked(base: u64) -> Option<u32> needs {
+    port_guest_mem.GuestMemSys, MfCHost, MfCStateLease
+} {
+    let .Some(st) = MfCStateLease.take() else { return .None }
+    let .Some(s) = st.seq_streams.remove(base) else { MfCStateLease.put(move st); return .Some(0u32) }
+    if release_u32(s.refs) is .Some(next) {
+        s.refs = next
+        st.seq_streams.insert(base, move s)
+        MfCStateLease.put(move st)
+        return .Some(next)
+    }
+    priv_free(mut st, base)
+    let ws = move s.waiting_sub
+    let events = move s.events
+    let gc = s.git_cookie
+    let pc = s.pending_revoke_cookie
+    let lid = s.lease_id
+    MfCStateLease.put(move st)
+    if ws is .Some(w) { seq_drop_waiting_sub_unlocked(move w) }
+    while events.len() > 0u64 {
+        if (try events.pop()) is .Ok(ev) { seq_release_event_unlocked(move ev) } else { break }
+    }
+    if gc != 0u32 { let _ = MfCHost.git_revoke(gc) }
+    if pc != 0u32 { let _ = MfCHost.git_revoke(pc) }
+    seq_lease_drop_unlocked(lid)
+    .Some(0u32)
+}
+
+priv fn seq_get_event_unlocked(this_va: u64, flags: u32, pp_ev: u64) -> Option<i32> needs {
+    port_guest_mem.GuestMemSys, MfCHost, MfCStateLease
+} {
+    if pp_ev == 0u64 { return .Some(E_INVALIDARG) }
+    let .Some(st) = MfCStateLease.take() else { return .None }
+    let .Some(out) = capture_out(st, pp_ev, 8u64) else { MfCStateLease.put(move st); return .Some(E_POINTER) }
+    if !publish_u64(st, out, 0u64) { MfCStateLease.put(move st); return .Some(E_POINTER) }
+    if !st.seq_streams.contains(this_va) { MfCStateLease.put(move st); return .Some(E_INVALIDARG) }
+    if (flags & (0xFFFF_FFFFu32 - MF_EVENT_FLAG_NO_WAIT)) != 0u32 { MfCStateLease.put(move st); return .Some(E_INVALIDARG) }
+    let .Some(s) = st.seq_streams.remove(this_va) else { MfCStateLease.put(move st); return .Some(E_INVALIDARG) }
+    if s.shutdown { st.seq_streams.insert(this_va, move s); MfCStateLease.put(move st); return .Some(MF_E_SHUTDOWN) }
+    if s.sub_kind != SEQ_SUB_NONE || s.sync_waiters > 0u64 {
+        st.seq_streams.insert(this_va, move s); MfCStateLease.put(move st); return .Some(MF_E_MULTIPLE_SUBSCRIBERS)
+    }
+    let stream_id = s.stream_id
+    let ev = seq_pop_front_event(mut s.events)
+    if ev.is_none() && (flags & MF_EVENT_FLAG_NO_WAIT) == 0u32 { s.sync_waiters += 1u64 }
+    st.seq_streams.insert(this_va, move s)
+    MfCStateLease.put(move st)
+    if ev.is_none() {
+        if (flags & MF_EVENT_FLAG_NO_WAIT) != 0u32 { return .Some(MF_E_NO_EVENTS_AVAILABLE) }
+        let wait_hr = S_OK
+        while ev.is_none() {
+            if !MfCHost.wait_for_stream_event(stream_id) { wait_hr = MF_E_NO_EVENTS_AVAILABLE; break }
+            let .Some(stw) = MfCStateLease.take() else { return .None }
+            if stw.seq_streams.remove(this_va) is .Some(sw) {
+                if sw.shutdown {
+                    stw.seq_streams.insert(this_va, move sw); MfCStateLease.put(move stw); wait_hr = MF_E_SHUTDOWN; break
+                }
+                ev = seq_pop_front_event(mut sw.events)
+                stw.seq_streams.insert(this_va, move sw)
+            } else {
+                MfCStateLease.put(move stw); wait_hr = MF_E_SHUTDOWN; break
+            }
+            MfCStateLease.put(move stw)
+        }
+        if MfCStateLease.take() is .Some(std) {
+            if std.seq_streams.remove(this_va) is .Some(sd) {
+                sd.sync_waiters = sat_sub64(sd.sync_waiters, 1u64)
+                std.seq_streams.insert(this_va, move sd)
+            }
+            MfCStateLease.put(move std)
+        }
+        if ev.is_none() { return .Some(wait_hr) }
+    }
+    let .Some(got) = ev else { return .Some(MF_E_NO_EVENTS_AVAILABLE) }
+    seq_resume_pump_if_paused_unlocked(this_va)
+    let pub_ok = watch_validate_all(got.watch).is_ok() && publish_u64_u(out, got.ptr)
+    if !pub_ok {
+        seq_release_event_unlocked(move got)
+        return .Some(E_POINTER)
+    }
+    .Some(S_OK)
+}
+
+priv fn seq_begin_get_event_unlocked(this_va: u64, cb_va: u64, st_va: u64) -> Option<i32> needs {
+    port_guest_mem.GuestMemSys, MfCHost, MfCStateLease
+} {
+    let .Some(st) = MfCStateLease.take() else { return .None }
+    let init_res: Result<u64, i32> = match st.seq_streams.get_view(this_va) {
+        .None => .Err(E_INVALIDARG)
+        .Some(sv0) => if sv0.shutdown { .Err(MF_E_SHUTDOWN) }
+            else if cb_va == 0u64 || seq_is_own(st, cb_va) { .Err(E_INVALIDARG) }
+            else if st_va != 0u64 && seq_is_own(st, st_va) { .Err(E_INVALIDARG) }
+            else if sv0.sub_kind != SEQ_SUB_NONE || sv0.sync_waiters > 0u64 { .Err(MF_E_MULTIPLE_SUBSCRIBERS) }
+            else { .Ok(sv0.stream_id) }
+    }
+    MfCStateLease.put(move st)
+    let stream_id = match init_res { .Ok(v) => v, .Err(hr) => return .Some(hr) }
+    let cb_w = match seq_capture_cb_watch(cb_va) { .Ok(w) => w, .Err(hr) => return .Some(hr) }
+    let st_w_pre: Option<MethodWatch> = if st_va == 0u64 {
+        .None
+    } else {
+        match capture_watch(st_va, [1u64, 2u64]) { .Ok(w) => .Some(move w), .Err(hr) => return .Some(hr) }
+    }
+    let ar = match watch_target(cb_w, 1u64) { .Ok(f) => f, .Err(hr) => return .Some(hr) }
+    let r = invoke_target_unlocked(ar, [cb_va]) ?? 0u64
+    if (r & 0xFFFF_FFFFu64) == 0u64 { return .Some(E_INVALIDARG) }
+    if watch_validate_all(cb_w) is .Err(hr) { watch_release_unlocked(cb_w); return .Some(hr) }
+    let st_w: Option<MethodWatch> = match st_w_pre {
+        .None => .None
+        .Some(sw) => {
+            let sar = match watch_target(sw, 1u64) {
+                .Ok(f) => f
+                .Err(hr) => { watch_release_unlocked(cb_w); return .Some(hr) }
+            }
+            let sr = invoke_target_unlocked(sar, [st_va]) ?? 0u64
+            if (sr & 0xFFFF_FFFFu64) == 0u64 { watch_release_unlocked(cb_w); return .Some(E_INVALIDARG) }
+            if watch_validate_all(sw) is .Err(hr) {
+                watch_release_unlocked(sw); watch_release_unlocked(cb_w); return .Some(hr)
+            }
+            .Some(move sw)
+        }
+    }
+    if watch_validate_all(cb_w).is_err() {
+        if st_w is .Some(sw) { watch_release_unlocked(sw) }
+        watch_release_unlocked(cb_w); return .Some(E_POINTER)
+    }
+    if st_w is .Some(sw_v) {
+        if watch_validate_all(sw_v).is_err() {
+            watch_release_unlocked(sw_v); watch_release_unlocked(cb_w); return .Some(E_POINTER)
+        }
+    }
+    let (ahr, res_va) = MfCHost.mf_create_async_result(0u64, cb_va, st_va)
+    let .Some(st2) = MfCStateLease.take() else {
+        if res_va != 0u64 { com_call_release_unlocked(res_va) }
+        if st_w is .Some(sw) { watch_release_unlocked(sw) }
+        watch_release_unlocked(cb_w)
+        return .None
+    }
+    if ahr < 0i32 || res_va == 0u64 || st2.seq_deliveries.contains(res_va) {
+        MfCStateLease.put(move st2)
+        if res_va != 0u64 { com_call_release_unlocked(res_va) }
+        if st_w is .Some(sw) { watch_release_unlocked(sw) }
+        watch_release_unlocked(cb_w)
+        return .Some(if ahr < 0i32 { ahr } else { E_UNEXPECTED })
+    }
+    let .Some(s) = st2.seq_streams.remove(this_va) else {
+        MfCStateLease.put(move st2)
+        com_call_release_unlocked(res_va)
+        if st_w is .Some(sw) { watch_release_unlocked(sw) }
+        watch_release_unlocked(cb_w)
+        return .Some(MF_E_SHUTDOWN)
+    }
+    if s.shutdown || s.sub_kind != SEQ_SUB_NONE || s.sync_waiters > 0u64 {
+        let ret = if s.shutdown { MF_E_SHUTDOWN } else { MF_E_MULTIPLE_SUBSCRIBERS }
+        st2.seq_streams.insert(this_va, move s)
+        MfCStateLease.put(move st2)
+        com_call_release_unlocked(res_va)
+        if st_w is .Some(sw) { watch_release_unlocked(sw) }
+        watch_release_unlocked(cb_w)
+        return .Some(ret)
+    }
+    st2.seq_deliveries.insert(res_va, SeqDeliveredEvent { stream_id, status: S_OK, event: .None })
+    let ev_opt = seq_pop_front_event(mut s.events)
+    if ev_opt.is_none() {
+        s.sub_kind = SEQ_SUB_WAITING
+        s.waiting_sub = .Some(SeqWaitingSub { result_va: res_va, cb_watch: move cb_w, st_watch: move st_w })
+        st2.seq_streams.insert(this_va, move s)
+        MfCStateLease.put(move st2)
+        return .Some(S_OK)
+    }
+    s.sub_kind = SEQ_SUB_DISPATCHED
+    s.dispatched_result = res_va
+    st2.seq_streams.insert(this_va, move s)
+    if ev_opt is .Some(ev) {
+        if st2.seq_deliveries.remove(res_va) is .Some(d) {
+            d.event = .Some(move ev)
+            st2.seq_deliveries.insert(res_va, move d)
+        } else {
+            MfCStateLease.put(move st2)
+            seq_release_event_unlocked(move ev)
+            com_call_release_unlocked(res_va)
+            if st_w is .Some(sw) { watch_release_unlocked(sw) }
+            watch_release_unlocked(cb_w)
+            return .Some(E_UNEXPECTED)
+        }
+    }
+    MfCStateLease.put(move st2)
+    seq_resume_pump_if_paused_unlocked(this_va)
+    let dhr = MfCHost.mf_invoke_callback(res_va)
+    if dhr < 0i32 {
+        let drop_ev: Option<SeqEventWatch> = .None
+        if MfCStateLease.take() is .Some(st3) {
+            let reclaimed: Option<SeqEventWatch> = if st3.seq_deliveries.remove(res_va) is .Some(d) { d.event } else { .None }
+            if st3.seq_streams.remove(this_va) is .Some(sm) {
+                if sm.sub_kind == SEQ_SUB_DISPATCHED && sm.dispatched_result == res_va {
+                    sm.sub_kind = SEQ_SUB_NONE
+                    sm.dispatched_result = 0u64
+                }
+                if reclaimed is .Some(re) {
+                    if !sm.shutdown && sm.events.len() < SEQ_MAX_QUEUED_EVENTS {
+                        seq_push_front_event(mut sm.events, move re)
+                    } else { drop_ev = .Some(move re) }
+                }
+                st3.seq_streams.insert(this_va, move sm)
+            } else { drop_ev = move reclaimed }
+            MfCStateLease.put(move st3)
+        }
+        if drop_ev is .Some(de) { seq_release_event_unlocked(move de) }
+        com_call_release_unlocked(res_va)
+        if st_w is .Some(sw) { watch_release_unlocked(sw) }
+        watch_release_unlocked(cb_w)
+        return .Some(dhr)
+    }
+    com_call_release_unlocked(res_va)
+    if st_w is .Some(sw) { watch_release_unlocked(sw) }
+    watch_release_unlocked(cb_w)
+    .Some(S_OK)
+}
+
+priv fn seq_end_get_event_unlocked(this_va: u64, res_va: u64, pp_ev: u64) -> Option<i32> needs {
+    port_guest_mem.GuestMemSys, MfCHost, MfCStateLease
+} {
+    let .Some(st) = MfCStateLease.take() else { return .None }
+    let (stream_id, is_shut) = match st.seq_streams.get_view(this_va) {
+        .Some(sv) => (sv.stream_id, sv.shutdown)
+        .None => { MfCStateLease.put(move st); return .Some(E_INVALIDARG) }
+    }
+    if res_va == 0u64 || pp_ev == 0u64 { MfCStateLease.put(move st); return .Some(E_INVALIDARG) }
+    let .Some(out) = capture_out(st, pp_ev, 8u64) else { MfCStateLease.put(move st); return .Some(E_POINTER) }
+    if !publish_u64(st, out, 0u64) { MfCStateLease.put(move st); return .Some(E_POINTER) }
+    let owned = if st.seq_deliveries.get_view(res_va) is .Some(d) { d.stream_id == stream_id } else { false }
+    if !owned { MfCStateLease.put(move st); return .Some(if is_shut { MF_E_SHUTDOWN } else { E_INVALIDARG }) }
+    let .Some(s) = st.seq_streams.remove(this_va) else { MfCStateLease.put(move st); return .Some(E_INVALIDARG) }
+    if s.sub_kind == SEQ_SUB_DISPATCHED && s.dispatched_result == res_va {
+        s.sub_kind = SEQ_SUB_NONE
+        s.dispatched_result = 0u64
+        let shut = s.shutdown
+        st.seq_streams.insert(this_va, move s)
+        if shut { MfCStateLease.put(move st); return .Some(MF_E_SHUTDOWN) }
+    } else {
+        let shut = s.shutdown
+        st.seq_streams.insert(this_va, move s)
+        MfCStateLease.put(move st)
+        return .Some(if shut { MF_E_SHUTDOWN } else { E_INVALIDARG })
+    }
+    let .Some(d) = st.seq_deliveries.remove(res_va) else { MfCStateLease.put(move st); return .Some(E_INVALIDARG) }
+    let st_hr = d.status
+    let ev_opt = d.event
+    d.event = .None
+    st.seq_deliveries.insert(res_va, move d)
+    if st_hr < 0i32 {
+        MfCStateLease.put(move st)
+        if ev_opt is .Some(ev) { seq_release_event_unlocked(move ev) }
+        return .Some(st_hr)
+    }
+    let .Some(ev) = ev_opt else { MfCStateLease.put(move st); return .Some(E_INVALIDARG) }
+    let ok = watch_validate_all(ev.watch).is_ok() && publish_u64(st, out, ev.ptr)
+    MfCStateLease.put(move st)
+    if !ok { seq_release_event_unlocked(move ev); return .Some(E_POINTER) }
+    .Some(S_OK)
+}
+
+priv fn seq_queue_event_unlocked(a: Win64Args) -> Option<i32> needs {
+    port_guest_mem.GuestMemSys, MfCHost, MfCStateLease
+} {
+    let .Some(st) = MfCStateLease.take() else { return .None }
+    let ok_hr: i32 = match st.seq_streams.get_view(a.rcx) {
+        .None => E_INVALIDARG
+        .Some(sv) => if sv.shutdown { MF_E_SHUTDOWN } else { S_OK }
+    }
+    if ok_hr < 0i32 { MfCStateLease.put(move st); return .Some(ok_hr) }
+    let ext = match read_guest_guid(a.r8) { .Ok(g) => g, .Err(hr) => { MfCStateLease.put(move st); return .Some(hr) } }
+    let pv_va = a.arg(4u64)
+    let local_pv: u64 = 0u64
+    if pv_va != 0u64 {
+        if !readable_range(pv_va, PROPVARIANT_SIZE) { MfCStateLease.put(move st); return .Some(E_POINTER) }
+        let vt = port_guest_mem.GuestMemSys.rd_u16(pv_va)
+        if vt == VT_UNKNOWN || vt == VT_DISPATCH {
+            let p_unk = port_guest_mem.GuestMemSys.rd_u64(pv_va + 8u64)
+            if p_unk != 0u64 {
+                if seq_is_own(st, p_unk) { MfCStateLease.put(move st); return .Some(E_INVALIDARG) }
+                if capture_watch(p_unk, [1u64, 2u64]).is_err() { MfCStateLease.put(move st); return .Some(E_POINTER) }
+            }
+        }
+        local_pv = priv_alloc(mut st, PROPVARIANT_SIZE)
+        if local_pv == 0u64 { MfCStateLease.put(move st); return .Some(E_OUTOFMEMORY) }
+        let bytes = guest_read_bytes(pv_va, PROPVARIANT_SIZE)
+        guest_write_bytes(local_pv, bytes.view_of())
+    }
+    MfCStateLease.put(move st)
+    let (hr, raw_ev) = MfCHost.mf_create_media_event(a.u32(1u64), ext, a.i32(3u64), local_pv)
+    priv_free_u(local_pv)
+    if hr < 0i32 { return .Some(hr) }
+    let ev = match seq_adopt_event_u(raw_ev) { .Ok(e) => e, .Err(ehr) => return .Some(ehr) }
+    seq_deliver_event_unlocked(a.rcx, move ev)
+}
+
+priv fn seq_request_sample_unlocked(this_va: u64, tok_va: u64) -> Option<i32> needs {
+    port_guest_mem.GuestMemSys, MfCHost, MfCStateLease
+} {
+    let .Some(st) = MfCStateLease.take() else { return .None }
+    let .Some(s0) = st.seq_streams.remove(this_va) else { MfCStateLease.put(move st); return .Some(E_INVALIDARG) }
+    if s0.shutdown { st.seq_streams.insert(this_va, move s0); MfCStateLease.put(move st); return .Some(MF_E_SHUTDOWN) }
+    if s0.in_flight_requests >= SEQ_MAX_IN_FLIGHT_REQS {
+        st.seq_streams.insert(this_va, move s0); MfCStateLease.put(move st); return .Some(MF_E_NOTACCEPTING)
+    }
+    s0.in_flight_requests += 1u64
+    let tok_own = tok_va != 0u64 && seq_is_own(st, tok_va)
+    st.seq_streams.insert(this_va, move s0)
+    MfCStateLease.put(move st)
+    let tok_w: Option<MethodWatch> = if tok_va == 0u64 {
+        .None
+    } else if tok_own {
+        seq_dec_in_flight_u(this_va); return .Some(E_INVALIDARG)
+    } else {
+        match retain_watched_unknown_unlocked(tok_va) {
+            .Ok(w) => .Some(move w)
+            .Err(hr) => { seq_dec_in_flight_u(this_va); return .Some(hr) }
+        }
+    }
+    let .Some(st2) = MfCStateLease.take() else {
+        if tok_w is .Some(tw) { watch_release_unlocked(tw) }
+        return .None
+    }
+    let .Some(s1) = st2.seq_streams.remove(this_va) else {
+        MfCStateLease.put(move st2)
+        if tok_w is .Some(tw) { watch_release_unlocked(tw) }
+        return .Some(MF_E_SHUTDOWN)
+    }
+    if s1.shutdown || s1.lease_id == 0u64 || s1.pending_sample_requests.len() >= SEQ_MAX_PENDING_SAMPLE_REQS {
+        let ret = if s1.shutdown { MF_E_SHUTDOWN } else if s1.lease_id == 0u64 { MF_E_END_OF_STREAM } else { MF_E_NOTACCEPTING }
+        s1.in_flight_requests = sat_sub64(s1.in_flight_requests, 1u64)
+        st2.seq_streams.insert(this_va, move s1)
+        MfCStateLease.put(move st2)
+        if tok_w is .Some(tw) { watch_release_unlocked(tw) }
+        return .Some(ret)
+    }
+    let req_id = s1.next_request
+    s1.next_request = wrap_add64(s1.next_request, 1u64)
+    s1.pending_sample_requests.push(req_id)
+    let lease_id = s1.lease_id
+    st2.seq_streams.insert(this_va, move s1)
+    MfCStateLease.put(move st2)
+
+    let hr: i32 = match tok_w {
+        .Some(tw) => if watch_validate_all(tw).is_err() {
+            E_POINTER
+        } else {
+            match seq_lease_target_u(lease_id, 9u64) {
+                .Some(.Ok((ptr, f))) => ((invoke_target_unlocked(f, [ptr, tw.ptr]) ?? hresult_to_rax(E_FAIL)) & 0xFFFF_FFFFu64).to_u32().cast_signed()
+                .Some(.Err(ehr)) => ehr
+                .None => E_UNEXPECTED
+            }
+        }
+        .None => match seq_lease_target_u(lease_id, 9u64) {
+            .Some(.Ok((ptr, f))) => ((invoke_target_unlocked(f, [ptr, 0u64]) ?? hresult_to_rax(E_FAIL)) & 0xFFFF_FFFFu64).to_u32().cast_signed()
+            .Some(.Err(ehr)) => ehr
+            .None => E_UNEXPECTED
+        }
+    }
+    if hr < 0i32 {
+        if MfCStateLease.take() is .Some(st3) {
+            if st3.seq_streams.remove(this_va) is .Some(s2) {
+                let next: Vec<u64> = []
+                for id in s2.pending_sample_requests { if id != req_id { next.push(id) } }
+                s2.pending_sample_requests = move next
+                st3.seq_streams.insert(this_va, move s2)
+            }
+            MfCStateLease.put(move st3)
+        }
+    }
+    if tok_w is .Some(tw) { watch_release_unlocked(tw) }
+    seq_dec_in_flight_u(this_va)
+    .Some(hr)
+}
+
+priv fn mf_create_sequencer_source_remote_stream_unlocked(
+    p_stream: u64,
+    p_callback: u64,
+    pp_remote: u64,
+) -> Option<i32> needs { port_guest_mem.GuestMemSys, MfCHost, MfCStateLease } {
+    if pp_remote == 0u64 { return .Some(E_INVALIDARG) }
+    let .Some(st) = MfCStateLease.take() else { return .None }
+    let .Some(out) = capture_out(st, pp_remote, 8u64) else { MfCStateLease.put(move st); return .Some(E_POINTER) }
+    if p_stream == 0u64 || p_callback == 0u64 || seq_is_own(st, p_stream) || seq_is_own(st, p_callback) {
+        let _ = publish_u64(st, out, 0u64)
+        MfCStateLease.put(move st)
+        return .Some(E_INVALIDARG)
+    }
+    let st_w = match capture_watch(p_stream, [0u64, 1u64, 2u64, 4u64, 5u64, 9u64]) {
+        .Ok(w) => w
+        .Err(hr) => { let _ = publish_u64(st, out, 0u64); MfCStateLease.put(move st); return .Some(hr) }
+    }
+    let cb_w = match capture_watch(p_callback, [0u64, 1u64, 2u64, 3u64]) {
+        .Ok(w) => w
+        .Err(hr) => { let _ = publish_u64(st, out, 0u64); MfCStateLease.put(move st); return .Some(hr) }
+    }
+    if watch_overlaps(st_w, pp_remote, 8u64) || watch_overlaps(cb_w, pp_remote, 8u64) {
+        MfCStateLease.put(move st); return .Some(E_INVALIDARG)
+    }
+    if !publish_u64(st, out, 0u64) { MfCStateLease.put(move st); return .Some(E_POINTER) }
+    MfCStateLease.put(move st)
+    let apt = MfCHost.current_apartment()
+    if apt.closing || apt.kind == .None { return .Some(CO_E_NOTINITIALIZED) }
+    let (ghr, cookie) = MfCHost.git_register(p_callback, IID_IMF_SEQUENCER_REMOTE_STREAM_CALLBACK)
+    if ghr < 0i32 || cookie == 0u32 { return .Some(if ghr < 0i32 { ghr } else { E_UNEXPECTED }) }
+    if seq_current_apt() != .Some((apt.kind, apt.id)) {
+        let _ = MfCHost.git_revoke(cookie); return .Some(CO_E_NOTINITIALIZED)
+    }
+    let qi_fn = match watch_target(st_w, 0u64) {
+        .Ok(f) => f
+        .Err(hr) => { let _ = MfCHost.git_revoke(cookie); return .Some(hr) }
+    }
+    let sc = priv_alloc_zero_u(24u64)
+    if sc == 0u64 { let _ = MfCHost.git_revoke(cookie); return .Some(E_OUTOFMEMORY) }
+    guest_write_guid_raw(sc, IID_IAGILE_OBJECT)
+    let qr = invoke_target_unlocked(qi_fn, [p_stream, sc, sc + 16u64]) ?? hresult_to_rax(E_NOINTERFACE)
+    let qhr = (qr & 0xFFFF_FFFFu64).to_u32().cast_signed()
+    let agile_out = port_guest_mem.GuestMemSys.rd_u64(sc + 16u64)
+    priv_free_u(sc)
+    let is_agile = qhr == S_OK && agile_out != 0u64
+    if is_agile { com_call_release_unlocked(agile_out) }
+    if seq_current_apt() != .Some((apt.kind, apt.id)) {
+        let _ = MfCHost.git_revoke(cookie); return .Some(CO_E_NOTINITIALIZED)
+    }
+    let ar_fn = match watch_target(st_w, 1u64) {
+        .Ok(f) => f
+        .Err(hr) => { let _ = MfCHost.git_revoke(cookie); return .Some(hr) }
+    }
+    let arr = invoke_target_unlocked(ar_fn, [p_stream]) ?? 0u64
+    if (arr & 0xFFFF_FFFFu64) == 0u64 {
+        let _ = MfCHost.git_revoke(cookie); return .Some(E_INVALIDARG)
+    }
+    if seq_current_apt() != .Some((apt.kind, apt.id)) {
+        watch_release_unlocked(st_w); let _ = MfCHost.git_revoke(cookie); return .Some(CO_E_NOTINITIALIZED)
+    }
+    if watch_validate_all(st_w) is .Err(hr) {
+        watch_release_unlocked(st_w); let _ = MfCHost.git_revoke(cookie); return .Some(hr)
+    }
+    let .Some(st2) = MfCStateLease.take() else {
+        watch_release_unlocked(st_w); let _ = MfCHost.git_revoke(cookie); return .None
+    }
+    if st2.seq_streams.len() >= SEQ_MAX_LIVE_STREAMS
+        || (!is_agile && st2.seq_bound_streams.len() >= SEQ_MAX_LIVE_STREAMS)
+        || !ensure_vtables(mut st2)
+    {
+        MfCStateLease.put(move st2); watch_release_unlocked(st_w); let _ = MfCHost.git_revoke(cookie); return .Some(E_OUTOFMEMORY)
+    }
+    let lease_id = next_seq_id(mut st2)
+    st2.seq_bound_streams.insert(lease_id, SeqStreamLease {
+        ptr: p_stream, watch: move st_w, owner_kind: apt.kind, owner_id: apt.id, agile: is_agile
+    })
+    let base = alloc_com_header(mut st2, [st2.vtables.seq_remote, st2.vtables.seq_shutdown])
+    if base == 0u64 {
+        MfCStateLease.put(move st2)
+        let _ = MfCHost.git_revoke(cookie)
+        seq_lease_drop_unlocked(lease_id)
+        return .Some(E_OUTOFMEMORY)
+    }
+    let stream_id = next_seq_id(mut st2)
+    st2.seq_streams.insert(base, SeqRemoteStreamEntry {
+        stream_id, refs: 1u32, shutdown: false, lease_id, git_cookie: cookie,
+        pending_revoke_cookie: 0u32, events: [], sub_kind: SEQ_SUB_NONE, waiting_sub: .None,
+        dispatched_result: 0u64, sync_waiters: 0u64, pump_in_flight: false, pump_paused: false,
+        pump_stopped: false, pump_generation: 0u64, arming_tid: .None, sync_rearm_requested: false,
+        in_flight_requests: 0u64, pending_sample_requests: [], next_request: 0u64
+    })
+    MfCStateLease.put(move st2)
+    let ahr = match seq_arm_source_pump_unlocked(base) {
+        .Some(v) => v
+        .None => return .None
+    }
+    if ahr < 0i32 {
+        seq_shutdown_state_unlocked(base)
+        if MfCStateLease.take() is .Some(st3) {
+            let _ = st3.seq_streams.remove(base)
+            priv_free(mut st3, base)
+            MfCStateLease.put(move st3)
+        }
+        return .Some(ahr)
+    }
+    let cur = MfCHost.current_apartment()
+    let apt_live = cur.kind == apt.kind && cur.id == apt.id && !cur.closing
+    if !apt_live || !publish_u64_u(out, base) {
+        seq_shutdown_state_unlocked(base)
+        let _ = seq_release_base_unlocked(base)
+        return .Some(if apt_live { E_POINTER } else { CO_E_NOTINITIALIZED })
+    }
+    .Some(S_OK)
+}

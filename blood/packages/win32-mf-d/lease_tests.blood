@@ -1,0 +1,143 @@
+// SPDX-License-Identifier: LGPL-2.1-or-later
+// Ported from crates/win32-rt/src/misc/mf/pmp530.rs and pmp530/queue.rs
+// (Apple Silicon Port Factory; in-process clear-content subset of
+// mf.dll!MFCreatePMPHost matching AMD64 mfcore.dll 10.0.22621.382).
+// Copyright (C) 2014-2015 Austin English, Copyright 2017 Nikolay Sivov,
+// Copyright 2022 Nikolay Sivov for CodeWeavers, and the Wine project authors.
+// Focused re-entrancy unit tests for `win32_mf_d` lease dispatch (`lease.blood`).
+namespace win32_mf_d
+
+priv struct LtSlot {
+    st: Option<MfDState>
+}
+
+@derive(Copy)
+priv struct LtProbe {
+    hits: u64
+    reentered: u64
+    blocked: u64
+    extra: u64
+}
+
+priv layer LtLease(
+    move cell: std.sync.Shared<std.sync.Mutex<LtSlot>>,
+): MfDStateLease {
+    fn take() -> Option<MfDState> {
+        std.sync.Shared.with_mutex(cell) { mut s => std.mem.replace(mut s.st, .None) }
+    }
+    fn put(move st: MfDState) {
+        std.sync.Shared.with_mutex(cell) { mut s => s.st = .Some(move st) }
+    }
+}
+
+priv fn lt_probe_new() -> LtProbe {
+    LtProbe { hits: 0u64, reentered: 0u64, blocked: 0u64, extra: 0u64 }
+}
+
+priv layer LtProbeHost(
+    move probe: std.sync.Shared<std.sync.Mutex<LtProbe>>,
+): MfDHost needs { MfDHost, MfDStateLease } {
+    fn is_accessible(addr: u64, len: u64, write: bool) -> bool { MfDHost.is_accessible(addr, len, write) }
+    fn is_callable(fn_va: u64) -> bool { MfDHost.is_callable(fn_va) }
+    fn span_generation(addr: u64, len: u64) -> u64 { MfDHost.span_generation(addr, len) }
+    fn callback_generation(fn_va: u64) -> u64 { MfDHost.callback_generation(fn_va) }
+    fn call_guest(fn_va: u64, args: [u64]) -> Option<u64> {
+        std.sync.Shared.with_mutex(probe) { mut p => p.hits += 1u64 }
+        if MfDStateLease.take() is .Some(st) {
+            MfDStateLease.put(move st)
+            std.sync.Shared.with_mutex(probe) { mut p => p.reentered += 1u64 }
+        } else {
+            std.sync.Shared.with_mutex(probe) { mut p => p.blocked += 1u64 }
+        }
+        MfDHost.call_guest(fn_va, args)
+    }
+    fn call_guest_xmm(fn_va: u64, args: [u64], xmm: [u64; 4]) -> Option<u64> { MfDHost.call_guest_xmm(fn_va, args, xmm) }
+    fn co_task_mem_alloc(bytes: u64) -> HostPtrResult { MfDHost.co_task_mem_alloc(bytes) }
+    fn co_task_mem_free(ptr: u64) -> bool { MfDHost.co_task_mem_free(ptr) }
+    fn co_task_mem_extent(ptr: u64) -> Option<u64> { MfDHost.co_task_mem_extent(ptr) }
+    fn process_heap_size(ptr: u64) -> Option<u64> { MfDHost.process_heap_size(ptr) }
+    fn sys_alloc_string_len(src_va: u64, len: u32) -> HostPtrResult { MfDHost.sys_alloc_string_len(src_va, len) }
+    fn sys_free_string(bstr_va: u64) -> bool { MfDHost.sys_free_string(bstr_va) }
+    fn prop_variant_clear(pv_va: u64) -> Option<i32> { MfDHost.prop_variant_clear(pv_va) }
+    fn variant_clear(v_va: u64) -> Option<i32> { MfDHost.variant_clear(v_va) }
+    fn variant_change_type(dst_va: u64, src_va: u64, flags: u16, vt: u16) -> Option<i32> { MfDHost.variant_change_type(dst_va, src_va, flags, vt) }
+    fn prop_variant_to_variant(pv_va: u64, v_va: u64) -> Option<i32> { MfDHost.prop_variant_to_variant(pv_va, v_va) }
+    fn clsid_from_string(wide_z_va: u64) -> Option<Result<Guid, i32>> { MfDHost.clsid_from_string(wide_z_va) }
+    fn co_create_guid() -> Result<Guid, i32> { MfDHost.co_create_guid() }
+    fn rtworkq_active_generation() -> Option<u64> { MfDHost.rtworkq_active_generation() }
+    fn is_native_async_result(ptr_va: u64) -> bool { MfDHost.is_native_async_result(ptr_va) }
+    fn mf_create_collection() -> Result<u64, i32> { MfDHost.mf_create_collection() }
+    fn mf_create_media_type() -> Result<u64, i32> { MfDHost.mf_create_media_type() }
+    fn mf_create_memory_buffer(max_len: u32) -> Result<u64, i32> { MfDHost.mf_create_memory_buffer(max_len) }
+    fn mf_create_sample() -> Result<u64, i32> { MfDHost.mf_create_sample() }
+    fn mf_create_event_queue() -> Result<u64, i32> { MfDHost.mf_create_event_queue() }
+    fn mf_create_media_event(met: u32, ext: Guid, status: i32, pv_va: u64) -> Result<u64, i32> { MfDHost.mf_create_media_event(met, ext, status, pv_va) }
+    fn mf_create_stream_descriptor(stream_id: u32, media_types_va: u64, count: u32) -> Result<u64, i32> { MfDHost.mf_create_stream_descriptor(stream_id, media_types_va, count) }
+    fn mf_create_presentation_descriptor(descs_va: u64, count: u32) -> Result<u64, i32> { MfDHost.mf_create_presentation_descriptor(descs_va, count) }
+    fn mf_create_async_result(obj_va: u64, cb_va: u64, state_va: u64) -> Result<u64, i32> { MfDHost.mf_create_async_result(obj_va, cb_va, state_va) }
+    fn mf_invoke_callback(async_result_va: u64) -> i32 { MfDHost.mf_invoke_callback(async_result_va) }
+    fn mf_put_work_item(queue: u32, cb_va: u64, state_va: u64) -> i32 { MfDHost.mf_put_work_item(queue, cb_va, state_va) }
+    fn mf_enum_ex(category: Guid, flags: u32, in_info_va: u64, out_info_va: u64) -> MftEnumResult { MfDHost.mf_enum_ex(category, flags, in_info_va, out_info_va) }
+    fn mf_create_topology() -> Result<u64, i32> { MfDHost.mf_create_topology() }
+    fn mf_create_topology_node(node_type: u32) -> Result<u64, i32> { MfDHost.mf_create_topology_node(node_type) }
+    fn mf_create_transcode_sink_activate() -> Result<u64, i32> { MfDHost.mf_create_transcode_sink_activate() }
+    fn mf_create_asf_content_info() -> Result<u64, i32> { MfDHost.mf_create_asf_content_info() }
+    fn mf_create_asf_profile() -> Result<u64, i32> { MfDHost.mf_create_asf_profile() }
+    fn mf_create_asf_media_sink_activate(url_va: u64, content_info_va: u64) -> Result<u64, i32> { MfDHost.mf_create_asf_media_sink_activate(url_va, content_info_va) }
+    fn mf_validate_asf_sink_profile(content_info_va: u64) -> i32 { MfDHost.mf_validate_asf_sink_profile(content_info_va) }
+    fn mf_create_source_resolver() -> Result<u64, i32> { MfDHost.mf_create_source_resolver() }
+    fn mf_create_audio_renderer_activate() -> Result<u64, i32> { MfDHost.mf_create_audio_renderer_activate() }
+    fn wininet_cache_snapshot(url: str, max_bytes: u64) -> CacheSnapshotResult { MfDHost.wininet_cache_snapshot(url, max_bytes) }
+    fn pmp_open_signaled_event(name: str) -> Result<u64, i32> { MfDHost.pmp_open_signaled_event(name) }
+    fn pmp_open_section(name: str) -> Result<u64, i32> { MfDHost.pmp_open_section(name) }
+    fn pmp_map_section_alias(section_id: u64, len: u64) -> SectionAliasResult { MfDHost.pmp_map_section_alias(section_id, len) }
+    fn pmp_close_section_alias(alias_id: u64) { MfDHost.pmp_close_section_alias(alias_id) }
+    fn pmp_open_or_create_event(name: str, manual_reset: bool, initial_state: bool) -> Result<u64, i32> { MfDHost.pmp_open_or_create_event(name, manual_reset, initial_state) }
+    fn pmp_open_or_create_semaphore(name: str, initial_count: i32, max_count: i32) -> Result<u64, i32> { MfDHost.pmp_open_or_create_semaphore(name, initial_count, max_count) }
+    fn pmp_close_kernel_obj(obj_id: u64) { MfDHost.pmp_close_kernel_obj(obj_id) }
+}
+
+test "mf_d lease dispatch fallback busy and pmp host callback reentrancy" {
+    provide { port_guest_mem.GuestMemSys } {
+        let st = new()
+        let cfg = t_make_cfg(mut st)
+        let out = t_alloc(mut st, 8u64)
+        let srv = t_new_obj(cfg, K_PMP_SERVER)
+        let name = t_wide(mut st, "PmpLease")
+        t_wr(cfg, 0x70u64, 1u64)
+        let pmp_sec = t_alloc(mut st, 64u64)
+        port_guest_mem.GuestMemSys.wr_u32(pmp_sec + PMP_HEADER_TOTAL_OFFSET, 0x40u32)
+        t_wr(cfg, 0x108u64, pmp_sec)
+        let slot = std.sync.Shared.new_mutex(LtSlot { st: .None })
+        defer std.sync.Shared.release_mutex(move slot)
+        let probe = std.sync.Shared.new_mutex(lt_probe_new())
+        defer std.sync.Shared.release_mutex(move probe)
+        let lref = slot.share()
+        provide { MockMfHost(cfg), LtLease(move lref) } {
+            let va_pmp = DISPATCH_BASE + 6u64 * DISPATCH_STRIDE
+            let va_other = DISPATCH_BASE + 0u64 * DISPATCH_STRIDE
+            let args = Win64Args.from_regs(srv, name, out, 0u64, 0u64)
+            assert try_dispatch_unlocked(0xFFFF_4000_0000_0000u64, args) is .Fallback
+            assert try_dispatch_unlocked(va_other, args) is .Fallback
+            assert try_dispatch_unlocked(va_pmp, args) is .StateUnavailable
+
+            std.sync.Shared.with_mutex(slot) { mut s => s.st = .Some(move st) }
+            let pref = probe.share()
+            provide { LtProbeHost(move pref) } {
+                let r = try_dispatch_unlocked(va_pmp, args)
+                assert r is .Handled(v) && v == hr_rax(S_OK)
+                let host = t_rd(out, 0u64)
+                assert host != 0u64
+                let lock_va = t_rd(t_rd(host, 0u64), 24u64)
+                let r_lock = try_dispatch_unlocked(lock_va, Win64Args.from_regs(host, 0u64, 0u64, 0u64, 0u64))
+                assert r_lock is .Handled(v) && v == hr_rax(S_OK)
+            }
+            let (hits, re, blk) = std.sync.Shared.with_mutex(probe) { p => (p.hits, p.reentered, p.blocked) }
+            assert hits >= 2u64 && re == hits && blk == 0u64
+            let .Some(st_end) = std.sync.Shared.with_mutex(slot) { mut s => std.mem.replace(mut s.st, .None) } else {
+                assert false; return
+            }
+            st_end.destroy()
+        }
+    }
+}

@@ -1,0 +1,148 @@
+// SPDX-License-Identifier: LGPL-2.1-or-later
+// Ported from crates/win32-rt/src/misc/ninput.rs and Wine 11.23/12.0-rc2
+// (LGPL-2.1-or-later).
+// Copyright 2021-2022 Rémi Bernon for CodeWeavers, and the Wine project authors.
+// See THIRD_PARTY_NOTICES.md and LICENSE-LGPL-2.1.
+// Focused re-entrancy unit tests for `win32_t3_gaming_2` lease dispatch (`lease.blood`).
+namespace win32_t3_gaming_2
+
+priv struct LtSlot {
+    st: Option<Gaming2State>
+}
+
+@derive(Copy)
+priv struct LtProbe {
+    hits: u64
+    reentered: u64
+    blocked: u64
+    extra: u64
+}
+
+priv layer LtLease(
+    move cell: std.sync.Shared<std.sync.Mutex<LtSlot>>,
+): Gaming2StateLease {
+    fn take() -> Option<Gaming2State> {
+        std.sync.Shared.with_mutex(cell) { mut s => std.mem.replace(mut s.st, .None) }
+    }
+    fn put(move st: Gaming2State) {
+        std.sync.Shared.with_mutex(cell) { mut s => s.st = .Some(move st) }
+    }
+}
+
+priv fn lt_probe_new() -> LtProbe {
+    LtProbe { hits: 0u64, reentered: 0u64, blocked: 0u64, extra: 0u64 }
+}
+
+priv layer LtProbeHost(
+    move probe: std.sync.Shared<std.sync.Mutex<LtProbe>>,
+): Gaming2Host needs { Gaming2Host, Gaming2StateLease, port_guest_mem.GuestMemSys } {
+    fn is_accessible(addr: u64, len: u64, write: bool) -> bool { Gaming2Host.is_accessible(addr, len, write) }
+    fn is_valid_callback(va: u64) -> bool { Gaming2Host.is_valid_callback(va) }
+    fn call_guest6(va: u64, a0: u64, a1: u64, a2: u64, a3: u64, a4: u64, a5: u64) -> Option<u64> {
+        if va == MFN_NI_CB {
+            std.sync.Shared.with_mutex(probe) { mut p => p.hits += 1u64 }
+            let re_va = DISPATCH_BASE + 71u64 * DISPATCH_STRIDE
+            let cur_h = std.sync.Shared.with_mutex(probe) { p => p.extra }
+            if Gaming2StateLease.take() is .Some(st) {
+                let active = ni_is_in_callback(st, cur_h)
+                Gaming2StateLease.put(move st)
+                let r = try_dispatch_unlocked(re_va, Win64Args.from_host_call(cur_h, 0u64, 0u64, 0u64, 0u64))
+                std.sync.Shared.with_mutex(probe) { mut p =>
+                    if active && r is .Handled(v) && v == hr_ret(E_INTERACTION_CONTEXT_REENTRANT_CALL) {
+                        p.reentered += 1u64
+                    } else {
+                        p.blocked += 1u64
+                    }
+                }
+            } else {
+                std.sync.Shared.with_mutex(probe) { mut p => p.blocked += 1u64 }
+            }
+        }
+        Gaming2Host.call_guest6(va, a0, a1, a2, a3, a4, a5)
+    }
+    fn current_thread_id() -> u32 { Gaming2Host.current_thread_id() }
+    fn set_last_error(code: u32) { Gaming2Host.set_last_error(code) }
+    fn monotonic_time_ns() -> u64 { Gaming2Host.monotonic_time_ns() }
+    fn start_gamepad() { Gaming2Host.start_gamepad() }
+    fn xinput_slot_connected(slot: u32) -> bool { Gaming2Host.xinput_slot_connected(slot) }
+    fn direct_input8_create(wide: bool) -> Result<u64, i32> { Gaming2Host.direct_input8_create(wide) }
+    fn get_system_metrics(index: i32) -> i32 { Gaming2Host.get_system_metrics(index) }
+    fn get_double_click_time() -> u32 { Gaming2Host.get_double_click_time() }
+    fn get_dpi_for_system() -> u32 { Gaming2Host.get_dpi_for_system() }
+    fn window_exists(hwnd: u64) -> bool { Gaming2Host.window_exists(hwnd) }
+    fn window_thread_id(hwnd: u64) -> u32 { Gaming2Host.window_thread_id(hwnd) }
+    fn get_client_rect(hwnd: u64) -> Option<Rect> { Gaming2Host.get_client_rect(hwnd) }
+    fn get_virtual_screen() -> Rect { Gaming2Host.get_virtual_screen() }
+    fn get_class_name(hwnd: u64) -> Option<str> { Gaming2Host.get_class_name(hwnd) }
+    fn get_parent(hwnd: u64) -> u64 { Gaming2Host.get_parent(hwnd) }
+    fn post_message(hwnd: u64, msg: u32, wparam: u64, lparam: u64, wide: bool) -> bool { Gaming2Host.post_message(hwnd, msg, wparam, lparam, wide) }
+    fn send_message_timeout(hwnd: u64, msg: u32, wparam: u64, lparam: u64, flags: u32, timeout_ms: u32) -> bool { Gaming2Host.send_message_timeout(hwnd, msg, wparam, lparam, flags, timeout_ms) }
+    fn get_pointer_type(pointer_id: u32) -> Option<u32> { Gaming2Host.get_pointer_type(pointer_id) }
+    fn get_pointer_pen_info(pointer_id: u32) -> Option<PenPointerSample> { Gaming2Host.get_pointer_pen_info(pointer_id) }
+    fn get_pointer_touch_info(pointer_id: u32) -> Option<TouchPointerSample> { Gaming2Host.get_pointer_touch_info(pointer_id) }
+    fn is_touch_window(hwnd: u64) -> bool { Gaming2Host.is_touch_window(hwnd) }
+    fn get_gesture_config_block(hwnd: u64, gesture_id: u32) -> Option<u32> { Gaming2Host.get_gesture_config_block(hwnd, gesture_id) }
+    fn get_gesture_info(hgesture: u64) -> Option<GestureInfoData> { Gaming2Host.get_gesture_info(hgesture) }
+    fn close_gesture_info_handle(hgesture: u64) -> bool { Gaming2Host.close_gesture_info_handle(hgesture) }
+    fn inject_gesture_packet(hwnd: u64, tid: u32, raw_56: [u8; 56]) -> bool { Gaming2Host.inject_gesture_packet(hwnd, tid, raw_56) }
+    fn promote_pointer(pointer_id: u32, flags: u32) -> bool { Gaming2Host.promote_pointer(pointer_id, flags) }
+    fn post_promoted_pointer_mouse(hwnd: u64, flags: u32, pointer_type: u32, x: i32, y: i32, pointer_id: u32) -> bool { Gaming2Host.post_promoted_pointer_mouse(hwnd, flags, pointer_type, x, y, pointer_id) }
+    fn set_cached_cursor_pos(x: i32, y: i32) { Gaming2Host.set_cached_cursor_pos(x, y) }
+    fn send_input_raw(input_40: [u8; 40]) -> u32 { Gaming2Host.send_input_raw(input_40) }
+    fn map_virtual_key_w(vk: u32, map_type: u32) -> u32 { Gaming2Host.map_virtual_key_w(vk, map_type) }
+    fn set_vk_key_down_state(vk: u16, down: bool) { Gaming2Host.set_vk_key_down_state(vk, down) }
+    fn get_scroll_bar_state(hwnd: u64, obj_id: i32) -> Option<u32> { Gaming2Host.get_scroll_bar_state(hwnd, obj_id) }
+    fn get_scroll_info(hwnd: u64, bar: i32) -> Option<ScrollInfoData> { Gaming2Host.get_scroll_info(hwnd, bar) }
+    fn get_scroll_pos(hwnd: u64, bar: i32) -> i32 { Gaming2Host.get_scroll_pos(hwnd, bar) }
+    fn set_scroll_pos(hwnd: u64, bar: i32, pos: i32, redraw: bool) -> i32 { Gaming2Host.set_scroll_pos(hwnd, bar, pos, redraw) }
+    fn get_pen_interaction_model_spi() -> Option<u32> { Gaming2Host.get_pen_interaction_model_spi() }
+}
+
+test "gaming2 lease dispatch fallback busy and ninput callback reentrancy" {
+    provide { port_guest_mem.GuestMemSys } {
+        let sh = std.sync.Shared.new_mutex(t_mock_state())
+        defer t_release_mock(move sh)
+        let slot = std.sync.Shared.new_mutex(LtSlot { st: .None })
+        defer std.sync.Shared.release_mutex(move slot)
+        let probe = std.sync.Shared.new_mutex(lt_probe_new())
+        defer std.sync.Shared.release_mutex(move probe)
+        let mref = sh.share()
+        let lref = slot.share()
+        provide { MockGaming2Host(move mref), LtLease(move lref) } {
+            let va_frames = DISPATCH_BASE + 74u64 * DISPATCH_STRIDE
+            let va_other = DISPATCH_BASE + 0u64 * DISPATCH_STRIDE
+            assert try_dispatch_unlocked(0xFFFF_4000_0000_0000u64, Win64Args.zero()) is .Fallback
+            assert try_dispatch_unlocked(va_other, Win64Args.zero()) is .Fallback
+            assert try_dispatch_unlocked(va_frames, Win64Args.zero()) is .StateUnavailable
+
+            let .Ok(st) = try new() else { assert false; return }
+            let p_h = heap_alloc(mut st, 8u64)
+            assert t_call(mut st, DLL_NINPUT, "CreateInteractionContext", Win64Args.from_host_call(p_h, 0u64, 0u64, 0u64, 0u64)) == hr_ret(S_OK)
+            let h = guest_rd_u64(p_h) ?? 0u64
+            let p_cfg = heap_alloc(mut st, 8u64)
+            assert guest_wr_u32(p_cfg, INTERACTION_ID_TAP) && guest_wr_u32(p_cfg + 4u64, INTERACTION_CONFIGURATION_FLAG_TAP)
+            assert t_call(mut st, DLL_NINPUT, "SetInteractionConfigurationInteractionContext", Win64Args.from_host_call(h, 1u64, p_cfg, 0u64, 0u64)) == hr_ret(S_OK)
+            assert t_call(mut st, DLL_NINPUT, "RegisterOutputCallbackInteractionContext", Win64Args.from_host_call(h, MFN_NI_CB, 0x99u64, 0u64, 0u64)) == hr_ret(S_OK)
+            assert t_call(mut st, DLL_NINPUT, "AddPointerInteractionContext", Win64Args.from_host_call(h, 1u64, 0u64, 0u64, 0u64)) == hr_ret(S_OK)
+            let p_pi = heap_alloc(mut st, 96u64)
+            assert guest_wr_u32(p_pi, 2u32) && guest_wr_u32(p_pi + 4u64, 1u32) && guest_wr_u32(p_pi + 12u64, NI_POINTER_FLAG_DOWN)
+            assert guest_wr_i32(p_pi + 32u64, 100) && guest_wr_i32(p_pi + 36u64, 100)
+            assert t_call(mut st, DLL_NINPUT, "ProcessPointerFramesInteractionContext", Win64Args.from_host_call(h, 1u64, 1u64, p_pi, 0u64)) == hr_ret(S_OK)
+            assert guest_wr_u32(p_pi + 12u64, NI_POINTER_FLAG_UP)
+            std.sync.Shared.with_mutex(probe) { mut p => p.extra = h }
+            std.sync.Shared.with_mutex(slot) { mut s => s.st = .Some(move st) }
+
+            let pref = probe.share()
+            provide { LtProbeHost(move pref) } {
+                let r = try_dispatch_unlocked(va_frames, Win64Args.from_host_call(h, 1u64, 1u64, p_pi, 0u64))
+                assert r is .Handled(v) && v == hr_ret(S_OK)
+            }
+            let (hits, re, blk) = std.sync.Shared.with_mutex(probe) { p => (p.hits, p.reentered, p.blocked) }
+            assert hits >= 1u64 && re == hits && blk == 0u64
+            let .Some(st_end) = std.sync.Shared.with_mutex(slot) { mut s => std.mem.replace(mut s.st, .None) } else {
+                assert false; return
+            }
+            st_end.destroy()
+        }
+    }
+}

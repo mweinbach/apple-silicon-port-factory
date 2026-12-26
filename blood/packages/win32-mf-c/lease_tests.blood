@@ -1,0 +1,139 @@
+// SPDX-License-Identifier: LGPL-2.1-or-later
+// Ported from crates/win32-rt/src/misc/mf/{mf182,seq523}.rs, adapted from Wine
+// 11.23 / 12.0-rc2 dlls/mf/ and dlls/mfplat/main.c.
+// Copyright (C) 1993-2026 the Wine project authors; Austin English.
+// Focused re-entrancy unit tests for `win32_mf_c` lease dispatch (`lease.blood`).
+namespace win32_mf_c
+
+priv struct LtSlot {
+    st: Option<MfCState>
+}
+
+@derive(Copy)
+priv struct LtProbe {
+    hits: u64
+    reentered: u64
+    blocked: u64
+    extra: u64
+}
+
+priv layer LtLease(
+    move cell: std.sync.Shared<std.sync.Mutex<LtSlot>>,
+): MfCStateLease {
+    fn take() -> Option<MfCState> {
+        std.sync.Shared.with_mutex(cell) { mut s => std.mem.replace(mut s.st, .None) }
+    }
+    fn put(move st: MfCState) {
+        std.sync.Shared.with_mutex(cell) { mut s => s.st = .Some(move st) }
+    }
+}
+
+priv fn lt_probe_new() -> LtProbe {
+    LtProbe { hits: 0u64, reentered: 0u64, blocked: 0u64, extra: 0u64 }
+}
+
+priv layer LtProbeHost(
+    move probe: std.sync.Shared<std.sync.Mutex<LtProbe>>,
+): MfCHost needs { MfCHost, MfCStateLease } {
+    fn is_accessible(addr: u64, len: u64, write: bool) -> bool { MfCHost.is_accessible(addr, len, write) }
+    fn is_callable(fn_va: u64) -> bool { MfCHost.is_callable(fn_va) }
+    fn call_guest(fn_va: u64, args: [u64]) -> Option<u64> {
+        std.sync.Shared.with_mutex(probe) { mut p => p.hits += 1u64 }
+        if MfCStateLease.take() is .Some(st) {
+            MfCStateLease.put(move st)
+            std.sync.Shared.with_mutex(probe) { mut p => p.reentered += 1u64 }
+        } else {
+            std.sync.Shared.with_mutex(probe) { mut p => p.blocked += 1u64 }
+        }
+        MfCHost.call_guest(fn_va, args)
+    }
+    fn call_guest_xmm2(fn_va: u64, args: [u64], xmm2: u64) -> Option<u64> { MfCHost.call_guest_xmm2(fn_va, args, xmm2) }
+    fn co_task_mem_alloc(bytes: u64) -> HostPtrResult { MfCHost.co_task_mem_alloc(bytes) }
+    fn co_task_mem_free(ptr: u64) -> bool { MfCHost.co_task_mem_free(ptr) }
+    fn co_task_mem_extent(ptr: u64) -> Option<u64> { MfCHost.co_task_mem_extent(ptr) }
+    fn span_generation(addr: u64, len: u64) -> u64 { MfCHost.span_generation(addr, len) }
+    fn callback_generation(fn_va: u64) -> u64 { MfCHost.callback_generation(fn_va) }
+    fn current_thread_id() -> u32 { MfCHost.current_thread_id() }
+    fn current_apartment() -> ApartmentInfo { MfCHost.current_apartment() }
+    fn path_absolute(raw: str) -> Option<str> { MfCHost.path_absolute(raw) }
+    fn path_is_unc(raw: str) -> bool { MfCHost.path_is_unc(raw) }
+    fn is_dos_device_name(raw: str) -> HostBoolResult { MfCHost.is_dos_device_name(raw) }
+    fn co_create_instance(clsid: Guid, outer_va: u64, clsctx: u32, riid: Guid) -> (i32, u64) { MfCHost.co_create_instance(clsid, outer_va, clsctx, riid) }
+    fn git_register(cb_va: u64, iid: Guid) -> (i32, u32) { MfCHost.git_register(cb_va, iid) }
+    fn git_revoke(cookie: u32) -> i32 { MfCHost.git_revoke(cookie) }
+    fn git_get(cookie: u32, iid: Guid) -> (i32, u64) { MfCHost.git_get(cookie, iid) }
+    fn prop_variant_copy(dst_va: u64, src_va: u64) -> i32 { MfCHost.prop_variant_copy(dst_va, src_va) }
+    fn prop_variant_clear(va: u64) -> i32 { MfCHost.prop_variant_clear(va) }
+    fn mf_create_file(access: u32, open_mode: u32, flags: u32, url_va: u64) -> (i32, u64) { MfCHost.mf_create_file(access, open_mode, flags, url_va) }
+    fn mf_create_path_from_url(url_va: u64) -> (i32, u64) { MfCHost.mf_create_path_from_url(url_va) }
+    fn mf_create_media_type() -> (i32, u64) { MfCHost.mf_create_media_type() }
+    fn mf_init_media_type_from_wfx(mt_va: u64, wfx_va: u64, size: u32) -> i32 { MfCHost.mf_init_media_type_from_wfx(mt_va, wfx_va, size) }
+    fn mf_create_memory_buffer(max_len: u32) -> (i32, u64) { MfCHost.mf_create_memory_buffer(max_len) }
+    fn mf_create_sample() -> (i32, u64) { MfCHost.mf_create_sample() }
+    fn mf_create_stream_descriptor(stream_id: u32, mt_va: u64) -> (i32, u64) { MfCHost.mf_create_stream_descriptor(stream_id, mt_va) }
+    fn mf_create_presentation_descriptor(sd_va: u64) -> (i32, u64) { MfCHost.mf_create_presentation_descriptor(sd_va) }
+    fn mf_create_event_queue() -> (i32, u64) { MfCHost.mf_create_event_queue() }
+    fn mf_create_media_event(met: u32, ext: Guid, status: i32, pv_va: u64) -> (i32, u64) { MfCHost.mf_create_media_event(met, ext, status, pv_va) }
+    fn mf_create_async_result(obj_va: u64, cb_va: u64, state_va: u64) -> (i32, u64) { MfCHost.mf_create_async_result(obj_va, cb_va, state_va) }
+    fn mf_is_live_native_result(result_va: u64) -> bool { MfCHost.mf_is_live_native_result(result_va) }
+    fn mf_invoke_callback(result_va: u64) -> i32 { MfCHost.mf_invoke_callback(result_va) }
+    fn mf_put_work_item(queue_id: u32, cb_va: u64, state_va: u64) -> i32 { MfCHost.mf_put_work_item(queue_id, cb_va, state_va) }
+    fn mf_create_source_resolver() -> (i32, u64) { MfCHost.mf_create_source_resolver() }
+    fn asf_validate_sink_profile(info_va: u64) -> i32 { MfCHost.asf_validate_sink_profile(info_va) }
+    fn asf_create_configured_sink(stream_va: u64, info_va: u64, streaming: bool) -> (i32, u64) { MfCHost.asf_create_configured_sink(stream_va, info_va, streaming) }
+    fn mp4_create_mpeg4_sink(stream_va: u64, video_va: u64, audio_va: u64) -> (i32, u64) { MfCHost.mp4_create_mpeg4_sink(stream_va, video_va, audio_va) }
+    fn mp4_create_3gp_sink(stream_va: u64, video_va: u64, audio_va: u64) -> (i32, u64) { MfCHost.mp4_create_3gp_sink(stream_va, video_va, audio_va) }
+    fn mp4_create_mp3_sink(stream_va: u64) -> (i32, u64) { MfCHost.mp4_create_mp3_sink(stream_va) }
+    fn evr_create_mixer_and_presenter(riid_mixer: Guid, riid_presenter: Guid) -> (i32, u64, u64) { MfCHost.evr_create_mixer_and_presenter(riid_mixer, riid_presenter) }
+    fn evr_presenter_record_sample(presenter_va: u64, sample_va: u64, mt_va: u64) { MfCHost.evr_presenter_record_sample(presenter_va, sample_va, mt_va) }
+    fn local_block_map_id(ptr_va: u64) -> Option<u64> { MfCHost.local_block_map_id(ptr_va) }
+    fn local_block_map_claim(ptr_va: u64) -> Result<u64, i32> { MfCHost.local_block_map_claim(ptr_va) }
+    fn local_block_map_release(handle: u64, ptr_va: u64) { MfCHost.local_block_map_release(handle, ptr_va) }
+    fn local_block_map_live(handle: u64, ptr_va: u64) -> bool { MfCHost.local_block_map_live(handle, ptr_va) }
+    fn local_block_map_is_open(handle: u64) -> bool { MfCHost.local_block_map_is_open(handle) }
+    fn local_block_map_can_write(handle: u64) -> bool { MfCHost.local_block_map_can_write(handle) }
+    fn local_block_map_load(handle: u64, idx: u32) -> (i32, u64) { MfCHost.local_block_map_load(handle, idx) }
+    fn local_block_map_flush(handle: u64) -> i32 { MfCHost.local_block_map_flush(handle) }
+    fn local_block_map_close(handle: u64) { MfCHost.local_block_map_close(handle) }
+    fn is_external_mf_own_object(ptr_va: u64) -> bool { MfCHost.is_external_mf_own_object(ptr_va) }
+    fn notify_stream_event(stream_id: u64) { MfCHost.notify_stream_event(stream_id) }
+    fn wait_for_stream_event(stream_id: u64) -> bool { MfCHost.wait_for_stream_event(stream_id) }
+}
+
+test "mf_c lease dispatch fallback busy and service provider reentrancy" {
+    provide { port_guest_mem.GuestMemSys } {
+        let st = new()
+        let cfg = t_alloc(mut st, 0x1000u64)
+        let gs_obj = t_make_obj(mut st, [FN_QI_GS, FN_ADDREF, FN_RELEASE, FN_SVC_GET])
+        let svc_item = t_make_noop_obj(mut st, 3u64)
+        cfg_wr(cfg, 0x158u64, svc_item)
+        let g_svc = t_guid(mut st, TEST_GUID_A)
+        let g_unk = t_guid(mut st, IID_IUNKNOWN)
+        let coll_out = t_alloc(mut st, 8u64)
+        let slot = std.sync.Shared.new_mutex(LtSlot { st: .None })
+        defer std.sync.Shared.release_mutex(move slot)
+        let probe = std.sync.Shared.new_mutex(lt_probe_new())
+        defer std.sync.Shared.release_mutex(move probe)
+        let lref = slot.share()
+        provide { MockMfHost(cfg), LtLease(move lref) } {
+            let va_msp = DISPATCH_BASE + 10u64 * DISPATCH_STRIDE
+            let args = Win64Args.from_host_call(gs_obj, g_svc, g_unk, coll_out, 0u64)
+            assert try_dispatch_unlocked(0xFFFF_4000_0000_0000u64, args) is .Fallback
+            assert try_dispatch_unlocked(DISPATCH_BASE, args) is .Fallback
+            assert try_dispatch_unlocked(va_msp, args) is .StateUnavailable
+
+            std.sync.Shared.with_mutex(slot) { mut c => c.st = .Some(move st) }
+            let pref = probe.share()
+            provide { LtProbeHost(move pref) } {
+                let r = try_dispatch_unlocked(va_msp, args)
+                assert r is .Handled(_)
+            }
+            let (hits, re, blk) = std.sync.Shared.with_mutex(probe) { p => (p.hits, p.reentered, p.blocked) }
+            assert hits >= 1u64 && re == hits && blk == 0u64
+            let .Some(st_end) = std.sync.Shared.with_mutex(slot) { mut c => std.mem.replace(mut c.st, .None) } else {
+                assert false; return
+            }
+            st_end.destroy()
+        }
+    }
+}

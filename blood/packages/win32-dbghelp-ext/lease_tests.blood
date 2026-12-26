@@ -1,0 +1,140 @@
+// SPDX-License-Identifier: LGPL-2.1-or-later
+// Derived from crates/win32-rt/src/misc/dbghelp.rs and dbghelp/**/*.rs
+// (adapted from Wine 12.0-rc2 dlls/dbghelp/{dbghelp.c,module.c,source.c,
+// stack.c,symbol.c} and include/dbghelp.h).
+// Copyright 1993 Eric Youngdale, 2000-2007 Eric Pouech.
+// See LICENSE-LGPL-2.1 and THIRD_PARTY_NOTICES.md.
+// Focused re-entrancy unit tests for `win32_dbghelp_ext` lease dispatch (`lease.blood`).
+namespace win32_dbghelp_ext
+
+priv struct LtSlot {
+    st: Option<DbghelpExtState>
+}
+
+@derive(Copy)
+priv struct LtProbe {
+    hits: u64
+    reentered: u64
+    blocked: u64
+    extra: u64
+}
+
+priv layer LtLease(
+    move cell: std.sync.Shared<std.sync.Mutex<LtSlot>>,
+): DbghelpExtStateLease {
+    fn take() -> Option<DbghelpExtState> {
+        std.sync.Shared.with_mutex(cell) { mut s => std.mem.replace(mut s.st, .None) }
+    }
+    fn put(move st: DbghelpExtState) {
+        std.sync.Shared.with_mutex(cell) { mut s => s.st = .Some(move st) }
+    }
+}
+
+priv fn lt_probe_new() -> LtProbe {
+    LtProbe { hits: 0u64, reentered: 0u64, blocked: 0u64, extra: 0u64 }
+}
+
+priv layer LtProbeHost(
+    move probe: std.sync.Shared<std.sync.Mutex<LtProbe>>,
+): DbghelpExtHost needs { DbghelpExtHost, DbghelpExtStateLease } {
+    fn inaccessible_at(addr: u64, len: u64, write: bool) -> Option<Option<u64>> { DbghelpExtHost.inaccessible_at(addr, len, write) }
+    fn is_unregistered_host_text(addr: u64) -> Option<bool> { DbghelpExtHost.is_unregistered_host_text(addr) }
+    fn call_guest8(fn_va: u64, a0: u64, a1: u64, a2: u64, a3: u64, a4: u64, a5: u64, a6: u64, a7: u64) -> Option<u64> {
+        std.sync.Shared.with_mutex(probe) { mut p => p.hits += 1u64 }
+        if DbghelpExtStateLease.take() is .Some(st) {
+            let opts = sym_get_options(st)
+            DbghelpExtStateLease.put(move st)
+            std.sync.Shared.with_mutex(probe) { mut p =>
+                p.reentered += 1u64
+                if (opts & SYMOPT_CASE_INSENSITIVE) != 0u32 { p.extra += 1u64 }
+            }
+        } else {
+            std.sync.Shared.with_mutex(probe) { mut p => p.blocked += 1u64 }
+        }
+        DbghelpExtHost.call_guest8(fn_va, a0, a1, a2, a3, a4, a5, a6, a7)
+    }
+    fn safe_read(addr: u64, len: u64) -> Option<Option<Vec<u8>>> { DbghelpExtHost.safe_read(addr, len) }
+    fn is_valid_process(handle: u64) -> Option<bool> { DbghelpExtHost.is_valid_process(handle) }
+    fn current_process_id() -> Option<u32> { DbghelpExtHost.current_process_id() }
+    fn process_id_of(handle: u64) -> Option<u32> { DbghelpExtHost.process_id_of(handle) }
+    fn loaded_modules() -> Option<Vec<HostLoadedModule>> { DbghelpExtHost.loaded_modules() }
+    fn module_from_address(addr: u64) -> Option<u64> { DbghelpExtHost.module_from_address(addr) }
+    fn get_module_handle(name: Option<str>) -> Option<u64> { DbghelpExtHost.get_module_handle(name) }
+    fn symbolize(addr: u64) -> Option<str> { DbghelpExtHost.symbolize(addr) }
+    fn lookup_function_entry(addr: u64) -> Option<HostRuntimeFunction> { DbghelpExtHost.lookup_function_entry(addr) }
+    fn lookup_function_entry_no_callbacks(addr: u64) -> Option<HostRuntimeFunction> { DbghelpExtHost.lookup_function_entry_no_callbacks(addr) }
+    fn get_thread_selector_entry(thread: u64, selector: u32) -> HostSelectorResult { DbghelpExtHost.get_thread_selector_entry(thread, selector) }
+    fn is_window(hwnd: u64) -> Option<bool> { DbghelpExtHost.is_window(hwnd) }
+    fn get_version_info() -> Option<HostOsVersion> { DbghelpExtHost.get_version_info() }
+    fn capture_guest_context() -> Option<Vec<u8>> { DbghelpExtHost.capture_guest_context() }
+    fn other_threads() -> Option<Vec<HostThreadSnapshot>> { DbghelpExtHost.other_threads() }
+    fn unix_timestamp_secs() -> Option<u32> { DbghelpExtHost.unix_timestamp_secs() }
+    fn default_fn_table_va() -> Option<u64> { DbghelpExtHost.default_fn_table_va() }
+    fn default_mod_base_va() -> Option<u64> { DbghelpExtHost.default_mod_base_va() }
+    fn get_env(key: str) -> Option<str> { DbghelpExtHost.get_env(key) }
+    fn set_env(key: str, value: Option<str>) -> bool { DbghelpExtHost.set_env(key, value) }
+    fn default_search_path() -> Option<str> { DbghelpExtHost.default_search_path() }
+    fn abs_win_path(raw: str) -> Option<str> { DbghelpExtHost.abs_win_path(raw) }
+    fn list_mounts() -> Option<Vec<HostMount>> { DbghelpExtHost.list_mounts() }
+    fn fs_check(full_win: str, target: u32) -> u32 { DbghelpExtHost.fs_check(full_win, target) }
+    fn fs_dir_writable(full_win: str) -> HostBoolResult { DbghelpExtHost.fs_dir_writable(full_win) }
+    fn fs_file_len(full_win: str) -> HostU64Result { DbghelpExtHost.fs_file_len(full_win) }
+    fn fs_read_at(full_win: str, offset: u64, len: u64) -> HostBytesResult { DbghelpExtHost.fs_read_at(full_win, offset, len) }
+    fn fs_read_limited(full_win: str, max_bytes: u64) -> HostBytesResult { DbghelpExtHost.fs_read_limited(full_win, max_bytes) }
+    fn fs_read_guest_or_host(raw_path: str) -> Option<Vec<u8>> { DbghelpExtHost.fs_read_guest_or_host(raw_path) }
+    fn fs_list_dir(full_win: str) -> HostDirResult { DbghelpExtHost.fs_list_dir(full_win) }
+    fn fs_open_read(full_win: str) -> HostOpenedFile { DbghelpExtHost.fs_open_read(full_win) }
+    fn fs_handle_matches(handle: u64, identity: u64) -> bool { DbghelpExtHost.fs_handle_matches(handle, identity) }
+    fn fs_read_handle(handle: u64, max_bytes: u64) -> HostHandleBytes { DbghelpExtHost.fs_read_handle(handle, max_bytes) }
+    fn fs_create_new(full_win: str) -> HostHandleResult { DbghelpExtHost.fs_create_new(full_win) }
+    fn fs_write_handle(handle: u64, data: [u8]) -> HostWriteResult { DbghelpExtHost.fs_write_handle(handle, data) }
+    fn fs_seek_handle(handle: u64, offset: i64, method: u32) -> HostU64Result { DbghelpExtHost.fs_seek_handle(handle, offset, method) }
+    fn fs_close_handle(handle: u64) -> bool { DbghelpExtHost.fs_close_handle(handle) }
+    fn fs_delete_file(full_win: str) -> bool { DbghelpExtHost.fs_delete_file(full_win) }
+    fn fs_store_write(root_win: str, full_win: str, data: [u8], overwrite: bool) -> u32 { DbghelpExtHost.fs_store_write(root_win, full_win, data, overwrite) }
+    fn local_alloc(bytes: u64) -> Option<u64> { DbghelpExtHost.local_alloc(bytes) }
+    fn local_free(ptr: u64) -> bool { DbghelpExtHost.local_free(ptr) }
+    fn demangle_msvc(name: str, flags: u32) -> Option<str> { DbghelpExtHost.demangle_msvc(name, flags) }
+}
+
+test "dbghelp_ext lease dispatch fallback busy and symbol callback reentrancy" {
+    provide { port_guest_mem.GuestMemSys } {
+        let .Ok(st) = try DbghelpExtState.new() else { assert false; return }
+        let .Some(cfg) = alloc_guest_zero(mut st, 128u64) else { assert false; return }
+        let _ = guest_wr_u64(cfg + 40u64, 1u64)
+        let _ = guest_wr_u64(cfg + 64u64, 16384u64)
+        let slot = std.sync.Shared.new_mutex(LtSlot { st: .None })
+        defer std.sync.Shared.release_mutex(move slot)
+        let probe = std.sync.Shared.new_mutex(lt_probe_new())
+        defer std.sync.Shared.release_mutex(move probe)
+        let lref = slot.share()
+        provide { MockDbgHost(cfg), LtLease(move lref) } {
+            let .Some(va_set_opts) = dbghelp_repl_va_by_id(5u32) else { assert false; return }
+            let va_enum_sym = DISPATCH_BASE + 45u64 * DISPATCH_STRIDE
+            let z = Win64Args.from_host_call(0u64, 0u64, 0u64, 0u64, 0u64)
+            assert try_dispatch_unlocked(0xFFFF_4000_0000_0000u64, z) is .Fallback
+            assert try_dispatch_unlocked(DISPATCH_BASE, z) is .Fallback
+            assert try_dispatch_unlocked(va_set_opts, z) is .StateUnavailable
+
+            assert sym_initialize(mut st, CURRENT_PROCESS_HANDLE, 0u64, WIN32_TRUE) == WIN32_TRUE
+            assert sym_register_callback_64(mut st, CURRENT_PROCESS_HANDLE, 0x2000u64, 0xCAFEu64) == WIN32_TRUE
+            let .Some(n_alpha) = alloc_guest_cstr(mut st, "Alpha") else { assert false; return }
+            assert sym_add_symbol(mut st, CURRENT_PROCESS_HANDLE, 0x1_4000_0000u64, n_alpha, 0x1_4000_1000u64, 0x10u32, 0u32) == WIN32_TRUE
+            std.sync.Shared.with_mutex(slot) { mut c => c.st = .Some(move st) }
+
+            let pref = probe.share()
+            provide { LtProbeHost(move pref) } {
+                let r1 = try_dispatch_unlocked(va_set_opts, Win64Args.from_host_call(SYMOPT_CASE_INSENSITIVE.to_u64(), 0u64, 0u64, 0u64, 0u64))
+                assert r1 is .Handled(v) && v == SYMOPT_CASE_INSENSITIVE.to_u64()
+                let r2 = try_dispatch_unlocked(va_enum_sym, Win64Args.from_host_call(CURRENT_PROCESS_HANDLE, 0x1_4000_0000u64, 0u64, 0x2000u64, 0u64))
+                assert r2 is .Handled(v) && v == i32_to_rax(WIN32_TRUE)
+            }
+            let (hits, re, blk, ex) = std.sync.Shared.with_mutex(probe) { p => (p.hits, p.reentered, p.blocked, p.extra) }
+            assert hits >= 2u64 && re == hits && blk == 0u64 && ex >= 2u64
+            let .Some(st_end) = std.sync.Shared.with_mutex(slot) { mut c => std.mem.replace(mut c.st, .None) } else {
+                assert false; return
+            }
+            st_end.destroy()
+        }
+    }
+}

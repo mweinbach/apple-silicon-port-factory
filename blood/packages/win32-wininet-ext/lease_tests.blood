@@ -1,0 +1,167 @@
+// SPDX-License-Identifier: LGPL-2.1-or-later
+// Derived from crates/win32-rt/src/misc/wininet.rs and submodules (adapted
+// from Wine 12.0-rc2 dlls/wininet/{wininet.spec,internet.c,urlcache.c} and
+// include/{wininet,winineti}.h).
+// Copyright 1999 Corel Corporation, 2002 CodeWeavers Inc., 2002 Jaco Greeff,
+// 2002 TransGaming Technologies Inc., 2004 Mike McCormack for CodeWeavers,
+// and the Wine project authors.
+// See THIRD_PARTY_NOTICES.md and LICENSE-LGPL-2.1.
+// Focused re-entrancy unit tests for `win32_wininet_ext` lease dispatch (`lease.blood`).
+namespace win32_wininet_ext
+
+priv struct LtSlot {
+    st: Option<WininetExtState>
+}
+
+@derive(Copy)
+priv struct LtProbe {
+    hits: u64
+    reentered: u64
+    blocked: u64
+    extra: u64
+}
+
+priv layer LtLease(
+    move cell: std.sync.Shared<std.sync.Mutex<LtSlot>>,
+): WininetExtStateLease {
+    fn take() -> Option<WininetExtState> {
+        std.sync.Shared.with_mutex(cell) { mut s => std.mem.replace(mut s.st, .None) }
+    }
+    fn put(move st: WininetExtState) {
+        std.sync.Shared.with_mutex(cell) { mut s => s.st = .Some(move st) }
+    }
+}
+
+priv fn lt_probe_new() -> LtProbe {
+    LtProbe { hits: 0u64, reentered: 0u64, blocked: 0u64, extra: 0u64 }
+}
+
+priv layer LtProbeHost(
+    move probe: std.sync.Shared<std.sync.Mutex<LtProbe>>,
+): WininetExtHost needs { WininetExtHost, WininetExtStateLease } {
+    fn is_accessible(addr: u64, len: u64, write: bool) -> bool { WininetExtHost.is_accessible(addr, len, write) }
+    fn current_thread_id() -> Option<u32> { WininetExtHost.current_thread_id() }
+    fn current_process_id() -> u32 { WininetExtHost.current_process_id() }
+    fn now_filetime() -> u64 { WininetExtHost.now_filetime() }
+    fn get_system_time() -> Option<SystemTime> { WininetExtHost.get_system_time() }
+    fn get_local_time() -> Option<SystemTime> { WininetExtHost.get_local_time() }
+    fn call_guest8(entry: u64, a0: u64, a1: u64, a2: u64, a3: u64, a4: u64, a5: u64, a6: u64, a7: u64) -> Option<u64> {
+        if entry == MOCK_CB_CACHE_OP {
+            std.sync.Shared.with_mutex(probe) { mut p => p.hits += 1u64 }
+            if WininetExtStateLease.take() is .Some(st) {
+                let alive = !st.destroyed
+                WininetExtStateLease.put(move st)
+                std.sync.Shared.with_mutex(probe) { mut p =>
+                    p.reentered += 1u64
+                    if alive { p.extra += 1u64 }
+                }
+            } else {
+                std.sync.Shared.with_mutex(probe) { mut p => p.blocked += 1u64 }
+            }
+        }
+        WininetExtHost.call_guest8(entry, a0, a1, a2, a3, a4, a5, a6, a7)
+    }
+    fn is_window(hwnd: u64) -> bool { WininetExtHost.is_window(hwnd) }
+    fn post_message_w(hwnd: u64, msg: u32, wp: u64, lp: i64) -> bool { WininetExtHost.post_message_w(hwnd, msg, wp, lp) }
+    fn set_event(handle: u64) -> bool { WininetExtHost.set_event(handle) }
+    fn set_last_response_info(code: u32, text: Option<str>) { WininetExtHost.set_last_response_info(code, text) }
+    fn wpp_autodial_callback(opcode: u32, param: u64) { WininetExtHost.wpp_autodial_callback(opcode, param) }
+    fn url_canonicalize(url_va: u64, out_va: u64, len_va: u64, flags: u32, wide: bool) -> HostI32Result { WininetExtHost.url_canonicalize(url_va, out_va, len_va, flags, wide) }
+    fn url_combine(base_va: u64, rel_va: u64, out_va: u64, len_va: u64, flags: u32, wide: bool) -> HostI32Result { WininetExtHost.url_combine(base_va, rel_va, out_va, len_va, flags, wide) }
+    fn idn_to_ascii(flags: u32, host: str) -> HostStrResult { WininetExtHost.idn_to_ascii(flags, host) }
+    fn idn_to_unicode(flags: u32, host: str) -> HostStrResult { WininetExtHost.idn_to_unicode(flags, host) }
+    fn is_offline() -> bool { WininetExtHost.is_offline() }
+    fn get_connected_state() -> HostConnectedResult { WininetExtHost.get_connected_state() }
+    fn attempt_connect() -> HostU32Result { WininetExtHost.attempt_connect() }
+    fn set_internet_option(handle: u64, option: u32, buf_va: u64, len: u32, wide: bool) -> HostUnitResult { WininetExtHost.set_internet_option(handle, option, buf_va, len, wide) }
+    fn read_internet_file(request: u64, buf_va: u64, len: u32, out_len_va: u64) -> HostUnitResult { WininetExtHost.read_internet_file(request, buf_va, len, out_len_va) }
+    fn write_internet_file(request: u64, buf_va: u64, len: u32) -> HostU32Result { WininetExtHost.write_internet_file(request, buf_va, len) }
+    fn seek_internet_response(request: u64, dist_lo: i32, has_high: bool, dist_hi: i32, method: u32) -> HostU64Result { WininetExtHost.seek_internet_response(request, dist_lo, has_high, dist_hi, method) }
+    fn set_wininet_callback(handle: u64, callback: u64, wide: bool) -> HostCallbackResult { WininetExtHost.set_wininet_callback(handle, callback, wide) }
+    fn request_status(handle: u64) -> HostRequestStatus { WininetExtHost.request_status(handle) }
+    fn session_policy(session: u64) -> HostSessionPolicy { WininetExtHost.session_policy(session) }
+    fn request_cache_lease_id(request: u64) -> HostU64Result { WininetExtHost.request_cache_lease_id(request) }
+    fn stage_request(request: u64, has_headers: bool, headers: str, body_va: u64, body_len: u32, total_len: u32, context: u64) -> HostUnitResult { WininetExtHost.stage_request(request, has_headers, headers, body_va, body_len, total_len, context) }
+    fn end_request(request: u64) -> HostUnitResult { WininetExtHost.end_request(request) }
+    fn get_proxy_bypass() -> HostOptStrResult { WininetExtHost.get_proxy_bypass() }
+    fn require_direct_wininet() -> HostUnitResult { WininetExtHost.require_direct_wininet() }
+    fn refresh_wininet_settings() -> HostUnitResult { WininetExtHost.refresh_wininet_settings() }
+    fn discover_proxy(flags: u32) -> HostStrResult { WininetExtHost.discover_proxy(flags) }
+    fn ras_has_connectoids() -> HostBoolResult { WininetExtHost.ras_has_connectoids() }
+    fn userenv_profiles_enabled() -> HostBoolResult { WininetExtHost.userenv_profiles_enabled() }
+    fn peer_certificates(url: str) -> HostCertChainResult { WininetExtHost.peer_certificates(url) }
+    fn crypt_build_peer_chain(certs: [Vec<u8>]) -> HostU64Result { WininetExtHost.crypt_build_peer_chain(certs) }
+    fn crypt_parse_cert_summary(der: [u8]) -> HostCertSummaryResult { WininetExtHost.crypt_parse_cert_summary(der) }
+    fn crypt_parse_cert_display_name(der: [u8]) -> HostStrResult { WininetExtHost.crypt_parse_cert_display_name(der) }
+    fn crypt_view_x509_der(parent: u64, der: [u8]) -> HostU32Result { WininetExtHost.crypt_view_x509_der(parent, der) }
+    fn crypt_view_cert_context(parent: u64, cert_ctx: u64) -> HostU32Result { WininetExtHost.crypt_view_cert_context(parent, cert_ctx) }
+    fn crypt_select_client_auth_cert(parent: u64) -> HostU32Result { WininetExtHost.crypt_select_client_auth_cert(parent) }
+    fn crypt_find_oid_alg_name(alg_id: u32) -> HostStrResult { WininetExtHost.crypt_find_oid_alg_name(alg_id) }
+    fn co_create_security_manager() -> HostComCreateResult { WininetExtHost.co_create_security_manager() }
+    fn co_create_zone_manager() -> HostComCreateResult { WininetExtHost.co_create_zone_manager() }
+    fn read_com_vtable_slot(obj_va: u64, slot: u64) -> Option<u64> { WininetExtHost.read_com_vtable_slot(obj_va, slot) }
+    fn urlmon_cookie_policy_absent(zone: u32) -> bool { WininetExtHost.urlmon_cookie_policy_absent(zone) }
+    fn nexus_commit_passport(writes: [NexusRegWrite]) -> HostUnitResult { WininetExtHost.nexus_commit_passport(writes) }
+    fn get_disk_free_space(path: str) -> HostDiskSpaceResult { WininetExtHost.get_disk_free_space(path) }
+    fn get_special_folder_path(csidl: i32) -> HostStrResult { WininetExtHost.get_special_folder_path(csidl) }
+    fn get_temp_dir() -> HostStrResult { WininetExtHost.get_temp_dir() }
+    fn vfs_validate_dir(win_dir: str) -> HostUnitResult { WininetExtHost.vfs_validate_dir(win_dir) }
+    fn vfs_ensure_dir(win_dir: str, create_parent: bool) -> HostUnitResult { WininetExtHost.vfs_ensure_dir(win_dir, create_parent) }
+    fn vfs_parent_matches(win_path: str, win_dir: str) -> HostBoolResult { WininetExtHost.vfs_parent_matches(win_path, win_dir) }
+    fn vfs_open_file(win_path: str, access: u32, share: u32, disposition: u32, flags: u32) -> HostU64Result { WininetExtHost.vfs_open_file(win_path, access, share, disposition, flags) }
+    fn vfs_close_file(handle: u64) { WininetExtHost.vfs_close_file(handle) }
+    fn vfs_is_valid_file_handle(handle: u64) -> bool { WininetExtHost.vfs_is_valid_file_handle(handle) }
+    fn vfs_read_file(handle: u64, max_len: u32) -> HostBytesResult { WininetExtHost.vfs_read_file(handle, max_len) }
+    fn vfs_seek_file(handle: u64, offset: i64, method: u32) -> HostU64Result { WininetExtHost.vfs_seek_file(handle, offset, method) }
+    fn vfs_write_file(handle: u64, data: [u8]) -> HostCountResult { WininetExtHost.vfs_write_file(handle, data) }
+    fn vfs_stat_handle(handle: u64) -> HostStampResult { WininetExtHost.vfs_stat_handle(handle) }
+    fn vfs_stat_path(win_path: str) -> HostStampResult { WininetExtHost.vfs_stat_path(win_path) }
+    fn vfs_delete_file(win_path: str) -> HostUnitResult { WininetExtHost.vfs_delete_file(win_path) }
+    fn tcp_connect_loopback(ip: str, port: u16, connect_ms: u32, read_ms: u32, write_ms: u32, tls: bool) -> HostU64Result { WininetExtHost.tcp_connect_loopback(ip, port, connect_ms, read_ms, write_ms, tls) }
+    fn tcp_write_all(sock: u64, data: [u8]) -> HostUnitResult { WininetExtHost.tcp_write_all(sock, data) }
+    fn tcp_read_chunk(sock: u64, max_len: u32) -> HostBytesResult { WininetExtHost.tcp_read_chunk(sock, max_len) }
+    fn tcp_shutdown_write(sock: u64) { WininetExtHost.tcp_shutdown_write(sock) }
+    fn tcp_close(sock: u64) { WininetExtHost.tcp_close(sock) }
+}
+
+test "wininet_ext lease dispatch fallback busy and cache callback reentrancy" {
+    provide { port_guest_mem.GuestMemSys } {
+        let buf = t_alloc()
+        defer t_free(buf)
+        let mock = std.sync.Shared.new_mutex(MockWininetState {})
+        defer std.sync.Shared.release_mutex(move mock)
+        let slot = std.sync.Shared.new_mutex(LtSlot { st: .None })
+        defer std.sync.Shared.release_mutex(move slot)
+        let probe = std.sync.Shared.new_mutex(lt_probe_new())
+        defer std.sync.Shared.release_mutex(move probe)
+        let mref = mock.share()
+        let lref = slot.share()
+        provide { MockWininetHost(move mref), LtLease(move lref) } {
+            let va_op = DISPATCH_BASE + 182u64 * DISPATCH_STRIDE
+            let va_other = DISPATCH_BASE + 0u64 * DISPATCH_STRIDE
+            assert try_dispatch_unlocked(0xFFFF_4000_0000_0000u64, t_a0()) is .Fallback
+            assert try_dispatch_unlocked(va_other, t_a0()) is .Fallback
+            assert try_dispatch_unlocked(va_op, t_a0()) is .StateUnavailable
+
+            let .Ok(st) = try WininetExtState.new() else { assert false; return }
+            let u1 = buf + 0x100u64
+            t_wr_a(u1, "https://cache.invalid/lease-1")
+            let csa = t_stack(buf + 0x200u64, [NORMAL_CACHE_ENTRY.to_u64(), 0u64, 0u64, 0u64, 0u64])
+            assert t_call(mut st, "CommitUrlCacheEntryA", Win64Args.from_regs(u1, 0u64, 0u64, 0u64, csa)) == 1u64
+            std.sync.Shared.with_mutex(slot) { mut s => s.st = .Some(move st) }
+
+            let pref = probe.share()
+            provide { LtProbeHost(move pref) } {
+                let stk = t_stack(buf + 0x280u64, [0u64, 0u64, 0u64, MOCK_CB_CACHE_OP, 0u64])
+                let args = Win64Args.from_regs(0u64, 0u64, NORMAL_CACHE_ENTRY.to_u64(), 0u64, stk)
+                let res = try_dispatch_unlocked(va_op, args)
+                assert res is .Handled(1u64)
+            }
+            let (hits, re, blk, ex) = std.sync.Shared.with_mutex(probe) { p => (p.hits, p.reentered, p.blocked, p.extra) }
+            assert hits == 1u64 && re == 1u64 && blk == 0u64 && ex == 1u64
+            let returned = std.sync.Shared.with_mutex(slot) { mut s => std.mem.replace(mut s.st, .None) }
+            let .Some(st_end) = returned else { assert false; return }
+            st_end.destroy_with_host()
+        }
+    }
+}

@@ -1,0 +1,831 @@
+// SPDX-License-Identifier: LGPL-2.1-or-later
+// Ported from crates/win32-rt/src/misc/mscoree/{legacy,xml73}.rs (adapted from
+// Wine 12.0-rc2 dlls/mscoree/mscoree_main.c and SSCLI 2.0 xmlparser.idl).
+// Copyright 2006 Paul Chitescu
+// See THIRD_PARTY_NOTICES.md and LICENSE-LGPL-2.1.
+
+/// Ownership-transfer lease service and unlocked re-entrant dispatchers for
+/// `win32_mscoree_core` (slot `0x82`), releasing `MscoreeCoreState` across
+/// `LockClrVersion` initialization callbacks (`clr_hosting`) and `IXMLParser`
+/// factory/stream callbacks (`zero_xml73`).
+namespace win32_mscoree_core
+
+/// Ownership-transfer lease over `MscoreeCoreState`.
+pub service MscoreeCoreStateLease {
+    fn take() -> Option<MscoreeCoreState>
+    fn put(move st: MscoreeCoreState)
+}
+
+/// Outcome of `try_dispatch_unlocked`.
+@derive(Copy)
+pub enum MscoreeCoreUnlockedResult {
+    Handled(u64)
+    StateUnavailable
+    Fallback
+}
+
+priv fn heap_alloc_u(bytes: u64) -> Option<u64> needs { port_guest_mem.GuestMemSys, MscoreeCoreStateLease } {
+    let .Some(st) = MscoreeCoreStateLease.take() else { return .None }
+    let r = heap_alloc(mut st, bytes)
+    MscoreeCoreStateLease.put(move st)
+    r
+}
+
+priv fn heap_alloc_zero_u(bytes: u64) -> Option<u64> needs { port_guest_mem.GuestMemSys, MscoreeCoreStateLease } {
+    let .Some(st) = MscoreeCoreStateLease.take() else { return .None }
+    let r = heap_alloc_zero(mut st, bytes)
+    MscoreeCoreStateLease.put(move st)
+    r
+}
+
+priv fn heap_free_u(va: u64) needs { port_guest_mem.GuestMemSys, MscoreeCoreStateLease } {
+    if va == 0u64 { return }
+    if MscoreeCoreStateLease.take() is .Some(st) {
+        heap_free(mut st, va)
+        MscoreeCoreStateLease.put(move st)
+    }
+}
+
+priv fn alloc_wide_units_z_u(units: [u16]) -> Option<u64> needs { port_guest_mem.GuestMemSys, MscoreeCoreStateLease } {
+    let .Some(st) = MscoreeCoreStateLease.take() else { return .None }
+    let r = alloc_wide_units_z(mut st, units)
+    MscoreeCoreStateLease.put(move st)
+    r
+}
+
+priv fn com_qi_guest_unlocked(obj_va: u64, iid: [u8; 16]) -> Result<u64, i32> needs {
+    port_guest_mem.GuestMemSys, MscoreeCoreHost, MscoreeCoreStateLease
+} {
+    let .Some(scratch) = heap_alloc_zero_u(24u64) else { return .Err(E_OUTOFMEMORY) }
+    let _ = write_guest_guid(scratch, iid)
+    let out_va = scratch + 16u64
+    let res = com_call2(obj_va, 0u64, scratch, out_va)
+    let ptr = guest_rd_u64(out_va) ?? 0u64
+    heap_free_u(scratch)
+    match res {
+        .Err(hr) => .Err(hr)
+        .Ok(raw) => {
+            let hr = (raw & 0xFFFF_FFFFu64).to_u32().cast_signed()
+            if hr < 0i32 { return .Err(hr) }
+            if ptr == 0u64 { return .Err(E_NOINTERFACE) }
+            .Ok(ptr)
+        }
+    }
+}
+
+/// Bind the process CLR runtime via the `LockClrVersion` gate without holding
+/// `MscoreeCoreState` across the guest callback so `BeginRuntimeInitialization`
+/// and `EndRuntimeInitialization` can re-enter `slot 0x82`.
+pub fn runtime_bind_unlocked() -> Option<Result<(), i32>> needs {
+    port_guest_mem.GuestMemSys, MscoreeCoreHost, MscoreeCoreStateLease
+} {
+    let .Some(st) = MscoreeCoreStateLease.take() else { return .None }
+    let action = gate_begin_enter(mut st)
+    MscoreeCoreStateLease.put(move st)
+    match action {
+        .AlreadyReady => .Some(.Ok(()))
+        .Failed(hr) => .Some(.Err(hr))
+        .Invoke { callback, has_gen, gen } => {
+            let gen_ok = match MscoreeCoreHost.callback_generation(callback) {
+                .Valid(cur) => has_gen && cur == gen
+                .NoDispatcher => !has_gen
+                .Invalid => false
+                .Unavailable => false
+            }
+            let hr: i32 = if !gen_ok || !MscoreeCoreHost.valid_callback(callback) {
+                E_INVALIDARG
+            } else {
+                match MscoreeCoreHost.call_guest(callback, 0u64, 0u64, 0u64, 0u64, 0u64, 0u64, 0u64, 0u64) {
+                    .Some(raw) => (raw & 0xFFFF_FFFFu64).to_u32().cast_signed()
+                    .None => E_FAIL
+                }
+            }
+            let .Some(st2) = MscoreeCoreStateLease.take() else { return .None }
+            let fin = gate_finish_enter(mut st2, hr)
+            MscoreeCoreStateLease.put(move st2)
+            .Some(fin)
+        }
+    }
+}
+
+priv fn runtime_start_unlocked() -> Option<Result<bool, i32>> needs {
+    port_guest_mem.GuestMemSys, MscoreeCoreHost, MscoreeCoreStateLease
+} {
+    match runtime_bind_unlocked() {
+        .None => return .None
+        .Some(.Err(hr)) => return .Some(.Err(hr))
+        .Some(.Ok(())) => {}
+    }
+    if !MscoreeCoreHost.mono_jit_init("DefaultDomain") { return .Some(.Err(E_FAIL)) }
+    let .Some(st) = MscoreeCoreStateLease.take() else { return .None }
+    let prev = st.runtime_started
+    st.runtime_started = true
+    MscoreeCoreStateLease.put(move st)
+    .Some(.Ok(prev))
+}
+
+priv fn optional_runtime_call_unlocked(is_ord: bool, ord: u16, name: str) -> Option<u64> needs {
+    port_guest_mem.GuestMemSys, MscoreeCoreHost, MscoreeCoreStateLease
+} {
+    match runtime_bind_unlocked() {
+        .None => return .None
+        .Some(.Err(_)) => return .Some(0u64)
+        .Some(.Ok(())) => {}
+    }
+    let entry_opt = if is_ord {
+        MscoreeCoreHost.lookup_mscorwks_ordinal(ord)
+    } else {
+        MscoreeCoreHost.lookup_mscorwks_name(name)
+    }
+    let .Some(entry) = entry_opt else {
+        set_last_error(ERROR_PROC_NOT_FOUND)
+        return .Some(0u64)
+    }
+    if entry == 0u64 {
+        set_last_error(ERROR_PROC_NOT_FOUND)
+        return .Some(0u64)
+    }
+    .Some(MscoreeCoreHost.call_guest(entry, 0u64, 0u64, 0u64, 0u64, 0u64, 0u64, 0u64, 0u64) ?? 0u64)
+}
+
+priv fn xml_release_unlocked(this_va: u64) -> Option<u32> needs {
+    port_guest_mem.GuestMemSys, MscoreeCoreHost, MscoreeCoreStateLease
+} {
+    let .Some(st) = MscoreeCoreStateLease.take() else { return .None }
+    let .Some(p) = st.xml_parsers.remove(this_va) else {
+        MscoreeCoreStateLease.put(move st); return .Some(0u32)
+    }
+    if p.ref_count > 1u32 {
+        p.ref_count -= 1u32
+        let rc = p.ref_count
+        st.xml_parsers.insert(this_va, move p)
+        MscoreeCoreStateLease.put(move st)
+        return .Some(rc)
+    }
+    if p.line_guest_va != 0u64 { heap_free(mut st, p.line_guest_va) }
+    heap_free(mut st, this_va)
+    let fac = p.factory
+    let stm = p.stream
+    MscoreeCoreStateLease.put(move st)
+    if fac != 0u64 { com_release_guest(fac) }
+    if stm != 0u64 { com_release_guest(stm) }
+    .Some(0u32)
+}
+
+priv fn xml_addref_u(this_va: u64) -> Option<u32> needs { MscoreeCoreStateLease } {
+    let .Some(st) = MscoreeCoreStateLease.take() else { return .None }
+    let rc = xml_addref(mut st, this_va)
+    MscoreeCoreStateLease.put(move st)
+    .Some(rc)
+}
+
+priv fn xml_clear_running_u(this_va: u64) needs { MscoreeCoreStateLease } {
+    if MscoreeCoreStateLease.take() is .Some(st) {
+        xml_clear_running(mut st, this_va)
+        MscoreeCoreStateLease.put(move st)
+    }
+}
+
+priv fn xml_mark_non_ws_u(this_va: u64, set_root: bool) needs { MscoreeCoreStateLease } {
+    if MscoreeCoreStateLease.take() is .Some(st) {
+        xml_mark_non_ws(mut st, this_va, set_root)
+        MscoreeCoreStateLease.put(move st)
+    }
+}
+
+priv fn factory_begin_or_end_children_unlocked(
+    factory: u64,
+    source: u64,
+    is_end: bool,
+    empty: bool,
+    node: XmlNodeData,
+) -> i32 needs { port_guest_mem.GuestMemSys, MscoreeCoreHost, MscoreeCoreStateLease } {
+    let .Some(txt_va) = alloc_wide_units_z_u(node.text.view_of()) else { return E_OUTOFMEMORY }
+    let .Some(info_va) = heap_alloc_zero_u(XML_NODE_INFO_SIZE) else {
+        heap_free_u(txt_va); return E_OUTOFMEMORY
+    }
+    write_xml_node_info(info_va, node, txt_va)
+    let res = if is_end {
+        com_call3(factory, 5u64, source, if empty { 1u64 } else { 0u64 }, info_va)
+    } else {
+        com_call2(factory, 4u64, source, info_va)
+    }
+    heap_free_u(info_va)
+    heap_free_u(txt_va)
+    match res {
+        .Ok(r) => (r & 0xFFFF_FFFFu64).to_u32().cast_signed()
+        .Err(hr) => hr
+    }
+}
+
+priv fn factory_create_nodes_unlocked(
+    factory: u64,
+    source: u64,
+    parent: u64,
+    mut nodes: Vec<XmlNodeData>,
+) -> i32 needs { port_guest_mem.GuestMemSys, MscoreeCoreHost, MscoreeCoreStateLease } {
+    let count = nodes.len()
+    let .Some(ptrs_va) = heap_alloc_zero_u(count * 8u64) else { return E_OUTOFMEMORY }
+    let .Some(infos_va) = heap_alloc_zero_u(count * XML_NODE_INFO_SIZE) else {
+        heap_free_u(ptrs_va); return E_OUTOFMEMORY
+    }
+    let txt_vas: Vec<u64> = Vec.with_capacity(count)
+    for i in 0u64..count {
+        let .Some(tv) = alloc_wide_units_z_u(nodes[i].text.view_of()) else {
+            for k in 0u64..txt_vas.len() { heap_free_u(txt_vas[k]) }
+            heap_free_u(infos_va)
+            heap_free_u(ptrs_va)
+            return E_OUTOFMEMORY
+        }
+        txt_vas.push(tv)
+        let iv = infos_va + (i * XML_NODE_INFO_SIZE)
+        write_xml_node_info(iv, nodes[i], tv)
+        let _ = guest_wr_u64(ptrs_va + (i * 8u64), iv)
+    }
+    let res = com_call4(factory, 7u64, source, parent, count, ptrs_va)
+    if count > 0u64 {
+        nodes[0].p_node = guest_rd_u64(infos_va + 32u64) ?? 0u64
+        nodes[0].p_reserved = guest_rd_u64(infos_va + 40u64) ?? 0u64
+    }
+    for k in 0u64..txt_vas.len() { heap_free_u(txt_vas[k]) }
+    heap_free_u(infos_va)
+    heap_free_u(ptrs_va)
+    match res {
+        .Ok(r) => (r & 0xFFFF_FFFFu64).to_u32().cast_signed()
+        .Err(hr) => hr
+    }
+}
+
+priv fn xml_report_error_unlocked(this_va: u64, factory: u64, hr: i32) -> i32 needs {
+    port_guest_mem.GuestMemSys, MscoreeCoreHost, MscoreeCoreStateLease
+} {
+    let final_hr = hr
+    let err_ret = factory_error_cb(factory, this_va, final_hr)
+    if err_ret != 0i32 { final_hr = err_ret }
+    let need_end = false
+    if MscoreeCoreStateLease.take() is .Some(st) {
+        if st.xml_parsers.remove(this_va) is .Some(p) {
+            p.last_error = final_hr
+            if !p.stopped { p.stopped = true; p.started = false; need_end = true }
+            st.xml_parsers.insert(this_va, move p)
+        }
+        MscoreeCoreStateLease.put(move st)
+    }
+    if need_end {
+        let end_ret = factory_notify_event(factory, this_va, XMLNF_ENDDOCUMENT)
+        if end_ret != 0i32 {
+            final_hr = end_ret
+            if MscoreeCoreStateLease.take() is .Some(st2) {
+                if st2.xml_parsers.remove(this_va) is .Some(p) {
+                    p.last_error = final_hr
+                    st2.xml_parsers.insert(this_va, move p)
+                }
+                MscoreeCoreStateLease.put(move st2)
+            }
+        }
+    }
+    final_hr
+}
+
+priv fn xml_handle_cb_hr_unlocked(this_va: u64, factory: u64, hr: i32) -> i32 needs {
+    port_guest_mem.GuestMemSys, MscoreeCoreHost, MscoreeCoreStateLease
+} {
+    if hr == E_PENDING {
+        if MscoreeCoreStateLease.take() is .Some(st) {
+            if st.xml_parsers.remove(this_va) is .Some(p) {
+                p.waiting = true
+                st.xml_parsers.insert(this_va, move p)
+            }
+            MscoreeCoreStateLease.put(move st)
+        }
+        return E_PENDING
+    }
+    xml_report_error_unlocked(this_va, factory, hr)
+}
+
+priv fn xml_emit_token_unlocked(
+    this_va: u64,
+    factory: u64,
+    epoch: u64,
+    move token: XmlToken,
+    parent: u64,
+    depth: u64,
+    found_non_ws: bool,
+    found_root: bool,
+    root_closed: bool,
+) -> Option<i32> needs { port_guest_mem.GuestMemSys, MscoreeCoreHost, MscoreeCoreStateLease } {
+    match move token {
+        .XmlDecl { target, attrs } => {
+            if found_non_ws { return .Some(xml_report_error_unlocked(this_va, factory, XML_E_INVALIDXMLDECL)) }
+            let nodes = xml_build_nodes_with_attrs(XML_XMLDECL, move target, move attrs)
+            let hr = factory_create_nodes_unlocked(factory, this_va, parent, mut nodes)
+            if hr != S_OK { return .Some(xml_handle_cb_hr_unlocked(this_va, factory, hr)) }
+            let hr2 = factory_begin_or_end_children_unlocked(factory, this_va, true, true, nodes[0])
+            if hr2 != S_OK { return .Some(xml_handle_cb_hr_unlocked(this_va, factory, hr2)) }
+            .Some(S_OK)
+        }
+        .Pi { target, data } => {
+            xml_mark_non_ws_u(this_va, false)
+            let nodes: Vec<XmlNodeData> = Vec.with_capacity(2u64)
+            nodes.push(XmlNodeData { dw_type: XML_PI, f_terminal: false, text: move target, ns_prefix_len: 0u32, p_node: 0u64, p_reserved: 0u64 })
+            if !data.is_empty() {
+                nodes.push(XmlNodeData { dw_type: XML_PCDATA, f_terminal: true, text: move data, ns_prefix_len: 0u32, p_node: 0u64, p_reserved: 0u64 })
+            }
+            let hr = factory_create_nodes_unlocked(factory, this_va, parent, mut nodes)
+            if hr != S_OK { return .Some(xml_handle_cb_hr_unlocked(this_va, factory, hr)) }
+            let hr2 = factory_begin_or_end_children_unlocked(factory, this_va, true, true, nodes[0])
+            if hr2 != S_OK { return .Some(xml_handle_cb_hr_unlocked(this_va, factory, hr2)) }
+            .Some(S_OK)
+        }
+        .Comment { text } => {
+            xml_mark_non_ws_u(this_va, false)
+            let nodes: Vec<XmlNodeData> = [XmlNodeData { dw_type: XML_COMMENT, f_terminal: true, text: move text, ns_prefix_len: 0u32, p_node: 0u64, p_reserved: 0u64 }]
+            let hr = factory_create_nodes_unlocked(factory, this_va, parent, mut nodes)
+            .Some(if hr != S_OK { xml_handle_cb_hr_unlocked(this_va, factory, hr) } else { S_OK })
+        }
+        .Cdata { text } => {
+            if depth == 0u64 { return .Some(xml_report_error_unlocked(this_va, factory, XML_E_INVALIDATROOTLEVEL)) }
+            let nodes: Vec<XmlNodeData> = [XmlNodeData { dw_type: XML_CDATA, f_terminal: true, text: move text, ns_prefix_len: 0u32, p_node: 0u64, p_reserved: 0u64 }]
+            let hr = factory_create_nodes_unlocked(factory, this_va, parent, mut nodes)
+            .Some(if hr != S_OK { xml_handle_cb_hr_unlocked(this_va, factory, hr) } else { S_OK })
+        }
+        .Text { text, is_ws } => {
+            if !is_ws && depth == 0u64 { return .Some(xml_report_error_unlocked(this_va, factory, XML_E_INVALIDATROOTLEVEL)) }
+            let nt = if is_ws { XML_WHITESPACE } else { XML_PCDATA }
+            let nodes: Vec<XmlNodeData> = [XmlNodeData { dw_type: nt, f_terminal: true, text: move text, ns_prefix_len: 0u32, p_node: 0u64, p_reserved: 0u64 }]
+            let hr = factory_create_nodes_unlocked(factory, this_va, parent, mut nodes)
+            .Some(if hr != S_OK { xml_handle_cb_hr_unlocked(this_va, factory, hr) } else { S_OK })
+        }
+        .StartElem { name, attrs, empty } => {
+            if depth == 0u64 && (found_root || root_closed) {
+                return .Some(xml_report_error_unlocked(this_va, factory, XML_E_MULTIPLEROOTS))
+            }
+            if depth >= XML_MAX_NESTING_DEPTH {
+                return .Some(xml_report_error_unlocked(this_va, factory, XML_E_UNCLOSEDTAG))
+            }
+            xml_mark_non_ws_u(this_va, depth == 0u64)
+            let name_copy = clone_u16_slice(name.view_of(), 0u64, name.len())
+            let nodes = xml_build_nodes_with_attrs(XML_ELEMENT, move name, move attrs)
+            let hr = factory_create_nodes_unlocked(factory, this_va, parent, mut nodes)
+            if hr != S_OK { return .Some(xml_handle_cb_hr_unlocked(this_va, factory, hr)) }
+            let elem_node = clone_node_data(nodes[0])
+            let .Some(st) = MscoreeCoreStateLease.take() else { return .None }
+            let .Some(q) = st.xml_parsers.remove(this_va) else { MscoreeCoreStateLease.put(move st); return .Some(S_OK) }
+            if q.reset_epoch != epoch || q.stopped {
+                st.xml_parsers.insert(this_va, move q); MscoreeCoreStateLease.put(move st); return .Some(S_OK)
+            }
+            if empty {
+                if q.suspended {
+                    q.pending_end_empty = .Some(XmlPendingEnd { node: move elem_node, is_root: depth == 0u64 })
+                    st.xml_parsers.insert(this_va, move q); MscoreeCoreStateLease.put(move st); return .Some(E_PENDING)
+                }
+                st.xml_parsers.insert(this_va, move q)
+                MscoreeCoreStateLease.put(move st)
+                let hr2 = factory_begin_or_end_children_unlocked(factory, this_va, true, true, elem_node)
+                if hr2 != S_OK { return .Some(xml_handle_cb_hr_unlocked(this_va, factory, hr2)) }
+                if depth == 0u64 {
+                    if MscoreeCoreStateLease.take() is .Some(st2) {
+                        if st2.xml_parsers.remove(this_va) is .Some(r) {
+                            if r.reset_epoch == epoch { r.root_closed = true }
+                            st2.xml_parsers.insert(this_va, move r)
+                        }
+                        MscoreeCoreStateLease.put(move st2)
+                    }
+                }
+                return .Some(S_OK)
+            }
+            let prev_parent = q.current_parent
+            q.current_parent = elem_node.p_node
+            let bc_node = clone_node_data(elem_node)
+            q.stack.push(XmlOpenElement { name: move name_copy, node: move elem_node, prev_parent })
+            if q.suspended {
+                q.pending_begin = .Some(move bc_node)
+                st.xml_parsers.insert(this_va, move q); MscoreeCoreStateLease.put(move st); return .Some(E_PENDING)
+            }
+            st.xml_parsers.insert(this_va, move q)
+            MscoreeCoreStateLease.put(move st)
+            let hr2 = factory_begin_or_end_children_unlocked(factory, this_va, false, false, bc_node)
+            .Some(if hr2 != S_OK { xml_handle_cb_hr_unlocked(this_va, factory, hr2) } else { S_OK })
+        }
+        .EndElem { name } => {
+            let .Some(st) = MscoreeCoreStateLease.take() else { return .None }
+            let .Some(q) = st.xml_parsers.remove(this_va) else { MscoreeCoreStateLease.put(move st); return .Some(S_OK) }
+            if q.stack.is_empty() {
+                st.xml_parsers.insert(this_va, move q); MscoreeCoreStateLease.put(move st)
+                return .Some(xml_report_error_unlocked(this_va, factory, XML_E_UNEXPECTEDEOF))
+            }
+            let .Ok(top) = try q.stack.pop() else {
+                st.xml_parsers.insert(this_va, move q); MscoreeCoreStateLease.put(move st)
+                return .Some(xml_report_error_unlocked(this_va, factory, XML_E_UNEXPECTEDEOF))
+            }
+            if !u16_eq(top.name.view_of(), name.view_of()) {
+                q.stack.push(move top)
+                st.xml_parsers.insert(this_va, move q); MscoreeCoreStateLease.put(move st)
+                return .Some(xml_report_error_unlocked(this_va, factory, XML_E_MISMATCHEDTAG))
+            }
+            q.current_parent = top.prev_parent
+            if q.stack.is_empty() { q.root_closed = true }
+            st.xml_parsers.insert(this_va, move q)
+            MscoreeCoreStateLease.put(move st)
+            let hr = factory_begin_or_end_children_unlocked(factory, this_va, true, false, top.node)
+            .Some(if hr != S_OK { xml_handle_cb_hr_unlocked(this_va, factory, hr) } else { S_OK })
+        }
+    }
+}
+
+priv fn xml_run_inner_unlocked(
+    this_va: u64,
+    factory: u64,
+    epoch: u64,
+    need_start_doc: bool,
+    chars_limit: i32,
+) -> Option<i32> needs { port_guest_mem.GuestMemSys, MscoreeCoreHost, MscoreeCoreStateLease } {
+    if need_start_doc {
+        let hr = factory_notify_event(factory, this_va, XMLNF_STARTDOCUMENT)
+        if hr != S_OK { return .Some(xml_handle_cb_hr_unlocked(this_va, factory, hr)) }
+    }
+    let has_budget = chars_limit > 0i32
+    let budget: u64 = if has_budget { chars_limit.cast_unsigned().to_u64() } else { 0u64 }
+    let consumed: u64 = 0u64
+
+    while true {
+        let .Some(st) = MscoreeCoreStateLease.take() else { return .None }
+        let .Some(p) = st.xml_parsers.remove(this_va) else { MscoreeCoreStateLease.put(move st); return .Some(S_OK) }
+        if p.reset_epoch != epoch { st.xml_parsers.insert(this_va, move p); MscoreeCoreStateLease.put(move st); return .Some(S_OK) }
+        let step: XmlRunStep = if p.stopped {
+            .Stopped
+        } else if p.suspended {
+            .Pending
+        } else if p.pending_begin is .Some(_) {
+            let .Some(node) = std.mem.take(mut p.pending_begin) else {
+                st.xml_parsers.insert(this_va, move p); MscoreeCoreStateLease.put(move st); return .Some(E_FAIL)
+            }
+            .FlushBegin { node: move node }
+        } else if p.pending_end_empty is .Some(_) {
+            let .Some(pend) = std.mem.take(mut p.pending_end_empty) else {
+                st.xml_parsers.insert(this_va, move p); MscoreeCoreStateLease.put(move st); return .Some(E_FAIL)
+            }
+            .FlushEndEmpty { pend: move pend }
+        } else if has_budget && consumed >= budget {
+            p.waiting = true
+            .Pending
+        } else {
+            match xml_decode_pending_bytes(mut p) {
+                .Err(hr) => .Error(hr)
+                .Ok(_) => match xml_scan_next_token(p.chars.view_of(), p.pos, p.eof) {
+                    .Token { token, start, next_pos } => {
+                        xml_update_line_state(mut p, start)
+                        xml_sync_guest_line_buf(mut st, mut p)
+                        consumed += next_pos - p.pos
+                        p.pos = next_pos
+                        let is_root_elem = (token is .StartElem { .. }) && p.stack.is_empty()
+                        let send_ep = is_root_elem && !p.end_prolog_sent
+                        if send_ep { p.end_prolog_sent = true }
+                        .Emit {
+                            token: move token, parent: p.current_parent, send_end_prolog: send_ep,
+                            depth: p.stack.len(), found_non_ws: p.found_non_ws,
+                            found_root: p.found_root, root_closed: p.root_closed,
+                        }
+                    }
+                    .NeedMore => if p.stream != 0u64 && !p.eof { .ReadStream { stream: p.stream } } else { p.waiting = true; .Pending }
+                    .Eof => if !p.stack.is_empty() {
+                        .Error(XML_E_UNCLOSEDTAG)
+                    } else if !p.found_root {
+                        .Error(XML_E_MISSINGROOT)
+                    } else {
+                        p.has_input = false; p.waiting = false; p.last_error = S_OK; .Done
+                    }
+                    .Err(hr) => .Error(hr)
+                }
+            }
+        }
+        st.xml_parsers.insert(this_va, move p)
+        MscoreeCoreStateLease.put(move st)
+
+        match move step {
+            .Done => return .Some(S_OK)
+            .Stopped => return .Some(S_OK)
+            .Pending => return .Some(E_PENDING)
+            .Error(hr) => return .Some(xml_report_error_unlocked(this_va, factory, hr))
+            .FlushBegin { node } => {
+                let hr = factory_begin_or_end_children_unlocked(factory, this_va, false, false, node)
+                if hr != S_OK { return .Some(xml_handle_cb_hr_unlocked(this_va, factory, hr)) }
+            }
+            .FlushEndEmpty { pend } => {
+                let hr = factory_begin_or_end_children_unlocked(factory, this_va, true, true, pend.node)
+                if hr != S_OK { return .Some(xml_handle_cb_hr_unlocked(this_va, factory, hr)) }
+                if pend.is_root {
+                    if MscoreeCoreStateLease.take() is .Some(st2) {
+                        if st2.xml_parsers.remove(this_va) is .Some(q) {
+                            if q.reset_epoch == epoch { q.root_closed = true }
+                            st2.xml_parsers.insert(this_va, move q)
+                        }
+                        MscoreeCoreStateLease.put(move st2)
+                    }
+                }
+            }
+            .ReadStream { stream } => {
+                let .Some(buf_va) = heap_alloc_u(XML_STREAM_CHUNK + 8u64) else {
+                    return .Some(xml_report_error_unlocked(this_va, factory, E_OUTOFMEMORY))
+                }
+                let cnt_va = buf_va + XML_STREAM_CHUNK
+                let _ = guest_wr_u32(cnt_va, 0u32)
+                let call_res = com_call3(stream, 3u64, buf_va, XML_STREAM_CHUNK, cnt_va)
+                let got = (guest_rd_u32(cnt_va) ?? 0u32).to_u64()
+                let clamped = std.num.min(got, XML_STREAM_CHUNK)
+                let chunk_opt: Option<Vec<u8>> = if clamped > 0u64 { guest_read_vec(buf_va, clamped) } else { Option.Some(Vec.new()) }
+                heap_free_u(buf_va)
+                let read_hr: i32 = match call_res {
+                    .Ok(r) => (r & 0xFFFF_FFFFu64).to_u32().cast_signed()
+                    .Err(hr) => hr
+                }
+                if read_hr == E_PENDING {
+                    if MscoreeCoreStateLease.take() is .Some(st2) {
+                        if st2.xml_parsers.remove(this_va) is .Some(q) {
+                            q.waiting = true
+                            st2.xml_parsers.insert(this_va, move q)
+                        }
+                        MscoreeCoreStateLease.put(move st2)
+                    }
+                    return .Some(E_PENDING)
+                }
+                if read_hr < 0i32 { return .Some(xml_report_error_unlocked(this_va, factory, read_hr)) }
+                let is_eof = clamped == 0u64 || read_hr == S_FALSE
+                let .Some(chunk) = chunk_opt else { return .Some(xml_report_error_unlocked(this_va, factory, E_POINTER)) }
+                let .Some(st2) = MscoreeCoreStateLease.take() else { return .None }
+                let .Some(q) = st2.xml_parsers.remove(this_va) else { MscoreeCoreStateLease.put(move st2); return .Some(S_OK) }
+                if q.reset_epoch != epoch { st2.xml_parsers.insert(this_va, move q); MscoreeCoreStateLease.put(move st2); return .Some(S_OK) }
+                let .Some(nt) = checked_add64(q.total_raw_bytes, clamped) else {
+                    st2.xml_parsers.insert(this_va, move q); MscoreeCoreStateLease.put(move st2)
+                    return .Some(xml_report_error_unlocked(this_va, factory, E_INVALIDARG))
+                }
+                if nt > XML_MAX_INPUT_BYTES {
+                    st2.xml_parsers.insert(this_va, move q); MscoreeCoreStateLease.put(move st2)
+                    return .Some(xml_report_error_unlocked(this_va, factory, E_INVALIDARG))
+                }
+                q.total_raw_bytes = nt
+                for i in 0u64..chunk.len() { q.raw_bytes.push(chunk[i]) }
+                if is_eof { q.eof = true }
+                st2.xml_parsers.insert(this_va, move q)
+                MscoreeCoreStateLease.put(move st2)
+            }
+            .Emit { token, parent, send_end_prolog, depth, found_non_ws, found_root, root_closed } => {
+                if send_end_prolog {
+                    let hr = factory_notify_event(factory, this_va, XMLNF_ENDPROLOG)
+                    if hr != S_OK { return .Some(xml_handle_cb_hr_unlocked(this_va, factory, hr)) }
+                }
+                match xml_emit_token_unlocked(this_va, factory, epoch, move token, parent, depth, found_non_ws, found_root, root_closed) {
+                    .None => return .None
+                    .Some(emit_hr) => if emit_hr != S_OK { return .Some(emit_hr) }
+                }
+            }
+        }
+    }
+    .Some(S_OK)
+}
+
+priv fn xml_run_unlocked(this_va: u64, chars_limit: i32) -> Option<i32> needs {
+    port_guest_mem.GuestMemSys, MscoreeCoreHost, MscoreeCoreStateLease
+} {
+    if this_va == 0u64 { return .Some(E_INVALIDARG) }
+    let .Some(st) = MscoreeCoreStateLease.take() else { return .None }
+    if xml_addref(mut st, this_va) == 0u32 { MscoreeCoreStateLease.put(move st); return .Some(E_INVALIDARG) }
+    let .Some(p) = st.xml_parsers.remove(this_va) else {
+        MscoreeCoreStateLease.put(move st); let _ = xml_release_unlocked(this_va); return .Some(E_INVALIDARG)
+    }
+    let factory = p.factory
+    let early: Option<i32> = if factory == 0u64 {
+        .Some(E_FAIL)
+    } else if p.stopped {
+        .Some(XML_E_STOPPED)
+    } else if !p.has_input {
+        .Some(p.last_error)
+    } else if p.running || chars_limit == 0i32 {
+        .Some(E_PENDING)
+    } else if p.last_error != S_OK && p.last_error != E_PENDING {
+        .Some(p.last_error)
+    } else {
+        .None
+    }
+    if early is .Some(ehr) {
+        st.xml_parsers.insert(this_va, move p)
+        MscoreeCoreStateLease.put(move st)
+        let _ = xml_release_unlocked(this_va)
+        return .Some(ehr)
+    }
+    p.suspended = false
+    p.running = true
+    p.waiting = false
+    let need_start = !p.started
+    if need_start { p.started = true }
+    let epoch = p.reset_epoch
+    st.xml_parsers.insert(this_va, move p)
+    MscoreeCoreStateLease.put(move st)
+    let hr_opt = xml_run_inner_unlocked(this_va, factory, epoch, need_start, chars_limit)
+    xml_clear_running_u(this_va)
+    let _ = xml_release_unlocked(this_va)
+    hr_opt
+}
+
+priv fn xml_set_factory_unlocked(this_va: u64, factory_va: u64) -> Option<i32> needs {
+    port_guest_mem.GuestMemSys, MscoreeCoreHost, MscoreeCoreStateLease
+} {
+    if this_va == 0u64 { return .Some(E_INVALIDARG) }
+    let .Some(rc) = xml_addref_u(this_va) else { return .None }
+    if rc == 0u32 { return .Some(E_INVALIDARG) }
+    if factory_va != 0u64 {
+        for slot in 0u64..8u64 {
+            if com_method_slot(factory_va, slot) is .Err(hr) {
+                let _ = xml_release_unlocked(this_va); return .Some(hr)
+            }
+        }
+        if com_add_ref_guest(factory_va) is .Err(hr) {
+            let _ = xml_release_unlocked(this_va); return .Some(hr)
+        }
+    }
+    let .Some(st) = MscoreeCoreStateLease.take() else { return .None }
+    let old: u64 = factory_va
+    if st.xml_parsers.remove(this_va) is .Some(p) {
+        old = p.factory
+        p.factory = factory_va
+        st.xml_parsers.insert(this_va, move p)
+    }
+    MscoreeCoreStateLease.put(move st)
+    if old != 0u64 { com_release_guest(old) }
+    let _ = xml_release_unlocked(this_va)
+    .Some(S_OK)
+}
+
+priv fn xml_get_factory_unlocked(this_va: u64, out_va: u64) -> Option<i32> needs {
+    port_guest_mem.GuestMemSys, MscoreeCoreHost, MscoreeCoreStateLease
+} {
+    if this_va == 0u64 || out_va == 0u64 { return .Some(E_INVALIDARG) }
+    if !is_accessible(out_va, 8u64, true) { return .Some(E_POINTER) }
+    let .Some(st) = MscoreeCoreStateLease.take() else { return .None }
+    let cur = match st.xml_parsers.get_view(this_va) {
+        .Some(p) => p.factory
+        .None => { MscoreeCoreStateLease.put(move st); return .Some(E_INVALIDARG) }
+    }
+    MscoreeCoreStateLease.put(move st)
+    if cur != 0u64 {
+        if com_add_ref_guest(cur) is .Err(hr) { return .Some(hr) }
+        if !is_accessible(out_va, 8u64, true) { com_release_guest(cur); return .Some(E_POINTER) }
+        let _ = guest_wr_u64(out_va, cur)
+    } else {
+        let _ = guest_wr_u64(out_va, 0u64)
+    }
+    .Some(S_OK)
+}
+
+priv fn xml_set_input_unlocked(this_va: u64, unk_va: u64) -> Option<i32> needs {
+    port_guest_mem.GuestMemSys, MscoreeCoreHost, MscoreeCoreStateLease
+} {
+    if this_va == 0u64 || unk_va == 0u64 { return .Some(E_INVALIDARG) }
+    let .Some(rc) = xml_addref_u(this_va) else { return .None }
+    if rc == 0u32 { return .Some(E_INVALIDARG) }
+    let stream_va = match com_qi_guest_unlocked(unk_va, IID_ISTREAM) {
+        .Ok(p) => p
+        .Err(hr) => { let _ = xml_release_unlocked(this_va); return .Some(hr) }
+    }
+    if com_method_slot(stream_va, 2u64) is .Err(hr) {
+        com_release_guest(stream_va); let _ = xml_release_unlocked(this_va); return .Some(hr)
+    }
+    if com_method_slot(stream_va, 3u64) is .Err(hr) {
+        com_release_guest(stream_va); let _ = xml_release_unlocked(this_va); return .Some(hr)
+    }
+    let .Some(st) = MscoreeCoreStateLease.take() else { return .None }
+    let old_stream: u64 = stream_va
+    if st.xml_parsers.remove(this_va) is .Some(p) {
+        old_stream = p.stream
+        p.stream = 0u64
+        xml_reset_parse_data(mut p)
+        p.stream = stream_va
+        p.has_input = true
+        st.xml_parsers.insert(this_va, move p)
+    }
+    MscoreeCoreStateLease.put(move st)
+    if old_stream != 0u64 { com_release_guest(old_stream) }
+    let _ = xml_release_unlocked(this_va)
+    .Some(S_OK)
+}
+
+priv fn xml_reset_unlocked(this_va: u64) -> Option<i32> needs {
+    port_guest_mem.GuestMemSys, MscoreeCoreHost, MscoreeCoreStateLease
+} {
+    if this_va == 0u64 { return .Some(E_INVALIDARG) }
+    let .Some(st) = MscoreeCoreStateLease.take() else { return .None }
+    let .Some(p) = st.xml_parsers.remove(this_va) else {
+        MscoreeCoreStateLease.put(move st); return .Some(E_INVALIDARG)
+    }
+    let old_f = p.factory
+    let old_s = p.stream
+    p.factory = 0u64; p.stream = 0u64
+    xml_reset_parse_data(mut p)
+    st.xml_parsers.insert(this_va, move p)
+    MscoreeCoreStateLease.put(move st)
+    if old_f != 0u64 { com_release_guest(old_f) }
+    if old_s != 0u64 { com_release_guest(old_s) }
+    .Some(S_OK)
+}
+
+/// Dispatch CLR startup gate exports, `ICLRRuntimeHost`/`ICorRuntimeHost::Start`,
+/// and `IXMLParser` callback-bearing slots without holding `MscoreeCoreState`.
+pub fn try_dispatch_unlocked(
+    va: u64,
+    a: Win64Args,
+) -> MscoreeCoreUnlockedResult needs { port_guest_mem.GuestMemSys, MscoreeCoreHost, MscoreeCoreStateLease } {
+    if export_id_from_va(DISPATCH_BASE, DISPATCH_STRIDE, va) is .Some(id) {
+        let want = id == 0u32 || id == 3u32 || id == 4u32 || id == 18u32 || id == 22u32 || id == 23u32 || id == 47u32
+        if !want { return .Fallback }
+        let .Some(st) = MscoreeCoreStateLease.take() else { return .StateUnavailable }
+        let dead = st.destroyed
+        MscoreeCoreStateLease.put(move st)
+        if dead { return .Fallback }
+        return match id {
+            0u32 => .Handled(i32_to_rax(call_function_shim(a.rcx, a.rdx, a.r8, a.r9, a.arg(4u64), a.arg(5u64))))
+            3u32 => {
+                if a.u32(0u64) != 0u32 { return .Handled(i32_to_rax(E_INVALIDARG)) }
+                match runtime_start_unlocked() {
+                    .None => .StateUnavailable
+                    .Some(.Ok(_)) => .Handled(i32_to_rax(S_OK))
+                    .Some(.Err(hr)) => .Handled(i32_to_rax(hr))
+                }
+            }
+            4u32 => {
+                if a.u32(0u64) > 2u32 { return .Handled(i32_to_rax(E_INVALIDARG)) }
+                match runtime_start_unlocked() {
+                    .None => .StateUnavailable
+                    .Some(.Ok(false)) => .Handled(i32_to_rax(S_OK))
+                    .Some(.Ok(true)) => .Handled(i32_to_rax(S_FALSE))
+                    .Some(.Err(hr)) => .Handled(i32_to_rax(hr))
+                }
+            }
+            18u32 => match optional_runtime_call_unlocked(false, 0u16, "GetCompileInfo") {
+                .Some(v) => .Handled(v)
+                .None => .StateUnavailable
+            }
+            22u32 => {
+                if a.rcx != 0u64 {
+                    if !is_accessible(a.rcx, 4u64, true) { return .Handled(0u64) }
+                    let _ = guest_wr_u32(a.rcx, 0xFFFF_FFFFu32)
+                }
+                if runtime_bind_unlocked().is_none() { return .StateUnavailable }
+                .Handled(0u64)
+            }
+            23u32 => match optional_runtime_call_unlocked(true, 19u16, "") {
+                .Some(v) => .Handled(v)
+                .None => .StateUnavailable
+            }
+            _ => match optional_runtime_call_unlocked(true, 20u16, "") {
+                .Some(_) => .Handled(0u64)
+                .None => .StateUnavailable
+            }
+        }
+    }
+    let .Some(iid) = internal_id_from_va(va) else { return .Fallback }
+    let idx = iid.to_u64()
+    if idx >= SLOT_XML_PARSER_BASE && idx < SLOT_XML_PARSER_BASE + SLOT_XML_PARSER_LEN {
+        let s = idx - SLOT_XML_PARSER_BASE
+        if s != 2u64 && s != 3u64 && s != 4u64 && s != 16u64 && s != 24u64 && s != 27u64 {
+            return .Fallback
+        }
+        let .Some(st) = MscoreeCoreStateLease.take() else { return .StateUnavailable }
+        let dead = st.destroyed
+        MscoreeCoreStateLease.put(move st)
+        if dead { return .Fallback }
+        if s == 2u64 {
+            return match xml_release_unlocked(a.rcx) { .Some(r) => .Handled(r.to_u64()), .None => .StateUnavailable }
+        }
+        let r = match s {
+            3u64 => xml_set_factory_unlocked(a.rcx, a.rdx)
+            4u64 => xml_get_factory_unlocked(a.rcx, a.rdx)
+            16u64 => xml_set_input_unlocked(a.rcx, a.rdx)
+            24u64 => xml_run_unlocked(a.rcx, a.i32(1u64))
+            _ => xml_reset_unlocked(a.rcx)
+        }
+        return match r { .Some(hr) => .Handled(i32_to_rax(hr)), .None => .StateUnavailable }
+    }
+    if idx == SLOT_CLR_RUNTIME_HOST_BASE + 3u64 || idx == SLOT_COR_RUNTIME_HOST_BASE + 10u64 {
+        let .Some(st) = MscoreeCoreStateLease.take() else { return .StateUnavailable }
+        let dead = st.destroyed
+        MscoreeCoreStateLease.put(move st)
+        if dead { return .Fallback }
+        return match runtime_start_unlocked() {
+            .None => .StateUnavailable
+            .Some(.Ok(_)) => .Handled(i32_to_rax(S_OK))
+            .Some(.Err(hr)) => .Handled(i32_to_rax(hr))
+        }
+    }
+    if idx == SLOT_CLR_RUNTIME_HOST_BASE + 8u64 {
+        let .Some(st) = MscoreeCoreStateLease.take() else { return .StateUnavailable }
+        let dead = st.destroyed
+        MscoreeCoreStateLease.put(move st)
+        if dead { return .Fallback }
+        if a.r8 == 0u64 { return .Handled(i32_to_rax(E_POINTER)) }
+        return match MscoreeCoreHost.call_guest(a.r8, a.r9, 0u64, 0u64, 0u64, 0u64, 0u64, 0u64, 0u64) {
+            .Some(r) => .Handled(i32_to_rax((r & 0xFFFF_FFFFu64).to_u32().cast_signed()))
+            .None => .Handled(i32_to_rax(E_FAIL))
+        }
+    }
+    .Fallback
+}
