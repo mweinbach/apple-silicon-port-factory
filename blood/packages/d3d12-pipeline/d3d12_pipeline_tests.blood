@@ -1503,11 +1503,35 @@ test "dxil unported stages return unsupported and corrupt containers fail cleanl
             }
         }
 
+        // SM 6.7 `gather_raw.dxil` now compiles cleanly, and `extension_sized.dxil`
+        // succeeds when `ShaderCompileOptions.nvapi_ext_slot` proves `NoneRegistered`.
+        let gr_bytes = read_dxil_fixture("../crates/dxil-metal/src/native_dxil/fixtures/gather_raw.dxil")?
+        let gr_pso = ComputePipeline.create(dev, comp, ComputePipelineDesc {
+            shader: .Dxil { bytes: gr_bytes }
+        })?
+        gr_pso.close()
+
+        let ext_bytes = read_dxil_fixture("../crates/dxil-metal/src/native_dxil/fixtures/extension_sized.dxil")?
+        let ext_none = ComputePipeline.create(dev, comp, ComputePipelineDesc {
+            shader: .Dxil { bytes: ext_bytes.clone() }
+            compile_opts: ShaderCompileOptions { nvapi_ext_slot: .NoneRegistered }
+        })?
+        ext_none.close()
+        assert (try ComputePipeline.create(dev, comp, ComputePipelineDesc {
+            shader: .Dxil { bytes: ext_bytes.clone() }
+            compile_opts: ShaderCompileOptions { nvapi_ext_slot: .Registered { slot: 0u32, space: 0u32 } }
+        })) is .Err(.Unsupported { .. })
+        let ext_other = ComputePipeline.create(dev, comp, ComputePipelineDesc {
+            shader: .Dxil { bytes: ext_bytes }
+            compile_opts: ShaderCompileOptions { nvapi_ext_slot: .Registered { slot: 7u32, space: 99u32 } }
+        })?
+        ext_other.close()
+
         // Genuinely unsupported compute fixtures (typed buffer residency,
-        // SM 6.7 raw gather, and divergent group sync `split_sync.dxil`) remain `Unsupported`.
+        // unlabeled NVAPI-sized counter UAV, and divergent group sync) remain `Unsupported`.
         let unsupported_fixtures = [
             "../crates/dxil-metal/src/native_dxil/fixtures/typed_residency.dxil"
-            "../crates/dxil-metal/src/native_dxil/fixtures/gather_raw.dxil"
+            "../crates/dxil-metal/src/native_dxil/fixtures/extension_sized.dxil"
             "../crates/dxil-metal/src/native_dxil/fixtures/split_sync.dxil"
         ]
         for rel in unsupported_fixtures {

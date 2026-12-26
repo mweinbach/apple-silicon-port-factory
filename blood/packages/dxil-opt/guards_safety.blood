@@ -341,6 +341,7 @@ priv fn build_influence(
                             || opcode == 70u32
                             || opcode == 73u32
                             || opcode == 74u32
+                            || opcode == 223u32
                             || opcode == 78u32
                             || opcode == 79u32
                             || opcode == 139u32
@@ -613,6 +614,31 @@ pub fn check_undef_phi_safety(
                         } else {
                             .None
                         }
+                    } else if opcode == 78u32 && a.len() >= 6u64 {
+                        // 32-bit `atomicBinOp` on `.Table`/`.Heap` (buffers and textures)
+                        // is strictly bounds- and alignment-checked in `dxil-emit`; only
+                        // `.Root` buffers are unsized (`size = ~0ul`) and atomic op `a[1]`
+                        // must remain unaffected. `atomic64` stays rejected conservatively.
+                        let .Some(row_idx) = plan.handles.get_cloned(a[0]) else {
+                            fail OptError.Invalid("missing handle for %${a[0]}")
+                                .at(inst.loc.to_string())
+                        }
+                        let is_u64 = inst.result is .Some(rid) && (try shader.ty(rid)) == .Ok(dxil_parse.ULONG)
+                        let op_aff = a[1] < affected.len() && affected[a[1]]
+                        if is_u64 || op_aff || row_idx >= plan.access.len() || plan.access[row_idx].atomic64 {
+                            .Some("operation without a safe refinement rule (dx.op.78)")
+                        } else if plan.access[row_idx].binding is .Root { .. } {
+                            let c_aff = (a[2] < affected.len() && affected[a[2]])
+                                || (a[3] < affected.len() && affected[a[3]])
+                                || (a[4] < affected.len() && affected[a[4]])
+                            if control || c_aff {
+                                .Some("unchecked root buffer address")
+                            } else {
+                                .None
+                            }
+                        } else {
+                            .None
+                        }
                     } else if opcode == 171u32 || opcode == 172u32 {
                         let arg1 = a.len() > 1u64 && a[1] < affected.len() && affected[a[1]]
                         let arg4 = a.len() > 4u64 && a[4] < affected.len() && affected[a[4]]
@@ -631,6 +657,7 @@ pub fn check_undef_phi_safety(
                         || opcode == 72u32
                         || opcode == 73u32
                         || opcode == 74u32
+                        || opcode == 223u32
                         || (opcode >= 82u32 && opcode <= 86u32)
                         || (opcode >= 90u32 && opcode <= 96u32)
                         || opcode == 100u32

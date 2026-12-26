@@ -27,6 +27,7 @@ priv struct HelperFlags {
     pub need_first_hi: bool
     pub need_bitfields: bool
     pub need_msad: bool = false
+    pub need_packed_dot: bool = false
     pub need_binary64: bool
     pub need_atomic_buf: bool
     pub need_coherent: bool
@@ -347,6 +348,36 @@ inline ulong pf_ftod(float value) {
 }
 "#
 
+priv const PACKED_DOT_MSL: str = r#"inline uint pf_dot4add_i8packed(uint acc, uint a, uint b) {
+    char4 va = as_type<char4>(a);
+    char4 vb = as_type<char4>(b);
+    return acc + uint(int(va.x) * int(vb.x) + int(va.y) * int(vb.y) + int(va.z) * int(vb.z) + int(va.w) * int(vb.w));
+}
+inline uint pf_dot4add_u8packed(uint acc, uint a, uint b) {
+    uchar4 va = as_type<uchar4>(a);
+    uchar4 vb = as_type<uchar4>(b);
+    return acc + uint(va.x) * uint(vb.x) + uint(va.y) * uint(vb.y) + uint(va.z) * uint(vb.z) + uint(va.w) * uint(vb.w);
+}
+inline uint4 pf_unpack4x8(uint mode, uint pk) {
+    if (mode == 1u) {
+        char4 v = as_type<char4>(pk);
+        return as_type<uint4>(int4(int(v.x), int(v.y), int(v.z), int(v.w)));
+    }
+    uchar4 v = as_type<uchar4>(pk);
+    return uint4(v.x, v.y, v.z, v.w);
+}
+inline uint pf_pack4x8(uint mode, uint x, uint y, uint z, uint w) {
+    uint4 u = uint4(x, y, z, w);
+    if (mode == 1u) {
+        // Per DXIL SM 6.6 `PackMode::UClamp` / `pack_clamp_u8`, inputs are signed integers clamped to [0, 255].
+        u = as_type<uint4>(clamp(as_type<int4>(u), int4(0), int4(255)));
+    } else if (mode == 2u) {
+        u = as_type<uint4>(clamp(as_type<int4>(u), int4(-128), int4(127)));
+    }
+    return (u.x & 0xffu) | ((u.y & 0xffu) << 8) | ((u.z & 0xffu) << 16) | ((u.w & 0xffu) << 24);
+}
+"#
+
 priv const ATOMIC_BUF_MSL: str = r#"inline uint pf_atomic_load(device uint* p, ulong size, ulong offset) {
     if (p == nullptr || offset > size || (size - offset) < 4ul) return 0u;
     return atomic_load_explicit(reinterpret_cast<device atomic_uint*>(p) + (offset >> 2), memory_order_relaxed);
@@ -505,6 +536,9 @@ priv fn emit_preamble(
     }
     if flags.need_msad {
         out.push_str(MSAD_MSL)
+    }
+    if flags.need_packed_dot {
+        out.push_str(PACKED_DOT_MSL)
     }
     if flags.need_binary64 {
         out.push_str(BINARY64_MSL)

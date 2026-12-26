@@ -548,11 +548,16 @@ pub struct UavFlags {
     pub counter: bool
 }
 
-/// Validate DXIL UAV coherence and hidden-counter invariants.
+/// Validate DXIL UAV coherence and hidden-counter invariants using optional
+/// NVAPI extension-slot provenance (`Unknown` fails closed on 256-byte counters).
 pub fn check_uav_properties(
     class: dxbc_core.DescriptorRangeType,
     kind: dxil_parse.ResourceKind,
     flags: UavFlags,
+    space: u32 = std.u32.MAX,
+    register: u32 = std.u32.MAX,
+    count: Option<u32> = .None,
+    prov: shader_types.NvapiExtSlotProvenance = .Unknown,
 ) fails { BindError } {
     let coherent = flags.globally_coherent
     let counter = flags.counter
@@ -563,10 +568,26 @@ pub fn check_uav_properties(
         let .Structured { stride } = kind else {
             fail .Invalid("a UAV counter requires a structured buffer")
         }
-        // Reject ambiguous 256-byte structured counter buffers that may encode
-        // vendor extension command slots when DXIL strips symbol names.
         if stride == 256u32 {
-            fail .Unsupported("256-byte counter UAV may encode vendor shader extensions")
+            match prov {
+                .Unknown => fail .Unsupported("256-byte counter UAV may encode vendor shader extensions")
+                .NoneRegistered => {}
+                .Registered { slot, space: ext_space } => {
+                    let direct_heap = space == std.u32.MAX && register == std.u32.MAX
+                    let overlaps = if space != ext_space || slot < register {
+                        false
+                    } else if count is .Some(n) {
+                        n > 0u32 && (slot - register) < n
+                    } else {
+                        true
+                    }
+                    if direct_heap || overlaps {
+                        fail .Unsupported(
+                            "256-byte counter UAV matches registered NVAPI shader extension slot u$slot space$ext_space",
+                        )
+                    }
+                }
+            }
         }
         if stride < 4u32 || stride > 2048u32 || (stride % 4u32) != 0u32 {
             fail .Invalid("invalid counter structure stride")

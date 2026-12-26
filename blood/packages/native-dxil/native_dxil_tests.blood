@@ -404,7 +404,8 @@ test "unsupported stages and features return Error.Unsupported" {
             "../crates/dxil-metal/src/native_dxil/fixtures/vertex_wave.dxil"
             "../crates/dxil-metal/src/native_dxil/fixtures/include_helpers.dxil"
             "../crates/dxil-metal/src/native_dxil/fixtures/split_sync.dxil"
-            "../crates/dxil-metal/src/native_dxil/fixtures/gather_raw.dxil"
+            "../crates/dxil-metal/src/native_dxil/fixtures/typed_residency.dxil"
+            "../crates/dxil-metal/src/native_dxil/fixtures/extension_sized.dxil"
         ]
         for path in unsupported_paths {
             let data = std.sys.Fs.read(path)?
@@ -444,14 +445,17 @@ test "unsupported stages and features return Error.Unsupported" {
         assert ray_info.program_kind == .RayGeneration
         assert !ray_info.supported
 
-        // `gather_raw.dxil` (SM 6.7, op 223) stays Unsupported; `native_graphics_system.vs.dxil`
-        // (SM 6.8), `partitions.dxil`, and `barrier68.dxil` now translate cleanly.
+        // `gather_raw.dxil` (SM 6.7, op 223) now translates cleanly (with raw-bit-view
+        // contract); `native_graphics_system.vs.dxil` (SM 6.8), `partitions.dxil`, and
+        // `barrier68.dxil` also translate cleanly.
         let sm67 = std.sys.Fs.read("../crates/dxil-metal/src/native_dxil/fixtures/gather_raw.dxil")?
-        assert (try translate_strict(sm67)) is .Err(.Unsupported(_))
+        let sm67_t = translate_strict(sm67)?
+        assert sm67_t.msl.contains("texture2d<uint, access::sample>")
+        assert sm67_t.msl.contains("component::x")
         let sm67_info = inspect(sm67)?
         assert sm67_info.shader_model_major == 6u8
         assert sm67_info.shader_model_minor == 7u8
-        assert !sm67_info.supported
+        assert sm67_info.supported
 
         let vs68 = std.sys.Fs.read("../crates/dxil-metal/tests/fixtures/native_graphics_system.vs.dxil")?
         let vs68_info = inspect(vs68)?
@@ -653,17 +657,17 @@ test "sweeps all 392 tracked dxil fixtures end-to-end" {
                 }
             }
         }
-        assert ok_strict == 378u64
-        assert unsup_strict == 14u64
+        assert ok_strict == 379u64
+        assert unsup_strict == 13u64
         assert inv_strict == 0u64
-        assert ok_unopt == 378u64
-        assert unsup_unopt == 14u64
+        assert ok_unopt == 379u64
+        assert unsup_unopt == 13u64
         assert inv_unopt == 0u64
-        assert ok_compat == 378u64
-        assert unsup_compat == 14u64
+        assert ok_compat == 379u64
+        assert unsup_compat == 13u64
         assert inv_compat == 0u64
-        assert inspect_supported == 378u64
-        assert inspect_unsup == 14u64
+        assert inspect_supported == 379u64
+        assert inspect_unsup == 13u64
         assert guard_unobs_ok == 6u64
 
         // All 8 `dxil_opt`-refined undef-PHI shaders (12 edges total) emit cleanly,
@@ -671,7 +675,7 @@ test "sweeps all 392 tracked dxil fixtures end-to-end" {
         assert refined_shaders == 8u64
         assert refined_edges == 12u64
         assert stats_sum.refined_phis == 12u64
-        assert stats_sum.rounds == 499u64
+        assert stats_sum.rounds == 500u64
 
         // Exact `Unsupported` breakdown (all 14 classified).
         assert unsup_stage == 1u64
@@ -688,7 +692,7 @@ test "sweeps all 392 tracked dxil fixtures end-to-end" {
         assert unsup_f64_bin == 0u64
         assert unsup_inc_rt == 0u64
         assert unsup_cmp_gather == 0u64
-        assert unsup_parse_other == 3u64
+        assert unsup_parse_other == 2u64
         assert unsup_unclassified == 0u64
 
         // Stage-aware 392-fixture tally: route `lib_6_*` (`ray_paq.dxil`) through
@@ -737,6 +741,26 @@ test "sweeps all 392 tracked dxil fixtures end-to-end" {
                     }
                     .Err(.Invalid(_)) => routed_inv += 1u64
                 }
+            } else if path.ends_with("/extension_sized.dxil") {
+                let req = CompileRequest.strict(data)
+                req.options.nvapi_ext_slot = .NoneRegistered
+                match (try translate(req)) {
+                    .Ok(_) => routed_ok += 1u64
+                    .Err(.Unsupported(_)) => routed_unsup += 1u64
+                    .Err(.Invalid(_)) => routed_inv += 1u64
+                }
+            } else if path.ends_with("/vertex_wave.dxil") {
+                let req = CompileRequest.strict(data)
+                req.options.vertex_wave_mesh = true
+                match (try translate(req)) {
+                    .Ok(vt) => {
+                        assert vt.msl.contains("[[mesh,")
+                        assert vt.msl.contains("thread_index_in_simdgroup")
+                        routed_ok += 1u64
+                    }
+                    .Err(.Unsupported(_)) => routed_unsup += 1u64
+                    .Err(.Invalid(_)) => routed_inv += 1u64
+                }
             } else {
                 match (try translate_strict(data)) {
                     .Ok(_) => routed_ok += 1u64
@@ -745,8 +769,8 @@ test "sweeps all 392 tracked dxil fixtures end-to-end" {
                 }
             }
         }
-        assert routed_ok == 385u64
-        assert routed_unsup == 7u64
+        assert routed_ok == 388u64
+        assert routed_unsup == 4u64
         assert routed_inv == 0u64
         assert routed_emu_uav == 1u64
     }
@@ -792,7 +816,7 @@ priv fn run_metal_strict_shard(
             compiled += 1u64
         }
     }?
-    assert ok_idx == 378u64
+    assert ok_idx == 379u64
     assert compiled > 0u64
     failed == 0u64
 }

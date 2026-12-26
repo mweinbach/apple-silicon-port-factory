@@ -25,6 +25,8 @@ priv const MSAD_SHADER_FLAG: u64 = 1u64 << 7
 priv const MSAD_FEATURE_FLAG: u64 = 1u64 << 6
 priv const ATOMIC_INT64_TYPED_SHADER_FLAG: u64 = 1u64 << 27
 priv const ATOMIC_INT64_TYPED_FEATURE: u64 = 1u64 << 22
+priv const ADV_TEX_SHADER_FLAG: u64 = 1u64 << 34
+priv const ADV_TEX_FEATURE: u64 = 1u64 << 29
 /// Reserved DX12 register space used by AMD AGS vendor shader intrinsics (`space2147420894`).
 priv const AMD_AGS_SHADER_EXT_SPACE: u32 = 0x7FFF_0ADEu32
 
@@ -365,6 +367,10 @@ priv fn uav_check(
     kind: ResourceKind,
     coherent: bool,
     counter: bool,
+    space: u32 = std.u32.MAX,
+    register: u32 = std.u32.MAX,
+    upper: Option<u32> = .None,
+    prov: shader_types.NvapiExtSlotProvenance = .Unknown,
 ) fails { DxilParseError } {
     if (coherent || counter) && class != .Uav {
         fail .Invalid("UAV properties on a non-UAV")
@@ -374,9 +380,21 @@ priv fn uav_check(
             fail .Invalid("a UAV counter requires a structured buffer")
         }
         if stride == 256u32 {
-            fail .Unsupported(
-                "256-byte counter UAV may encode NVAPI shader extensions (unknown extension slot)",
-            )
+            match prov {
+                .Unknown => fail .Unsupported(
+                    "256-byte counter UAV may encode NVAPI shader extensions (unknown extension slot)",
+                )
+                .NoneRegistered => {}
+                .Registered { slot, space: ext_space } => {
+                    let direct_heap = space == std.u32.MAX && register == std.u32.MAX
+                    let hi = upper ?? std.u32.MAX
+                    if direct_heap || (space == ext_space && slot >= register && slot <= hi) {
+                        fail .Unsupported(
+                            "256-byte counter UAV matches registered NVAPI shader extension slot u$slot space$ext_space",
+                        )
+                    }
+                }
+            }
         }
         if stride < 4u32 || stride > 2048u32 || (stride % 4u32) != 0u32 {
             fail .Invalid("invalid counter structure stride")
@@ -427,6 +445,7 @@ pub fn Metadata.resource(
     ir: Shader,
     class: dxbc_core.DescriptorRangeType,
     node: u64,
+    prov: shader_types.NvapiExtSlotProvenance = .Unknown,
 ) -> Resource fails { DxilParseError } {
     let fields = m.node(node)?
     if fields.len() < 7 {
@@ -539,7 +558,7 @@ pub fn Metadata.resource(
     if class == .Uav && space == AMD_AGS_SHADER_EXT_SPACE {
         fail .Unsupported("UAV in AMD AGS shader extension space 0x7fff0ade")
     }
-    uav_check(class, kind, globally_coherent, counter)?
+    uav_check(class, kind, globally_coherent, counter, space, register, upper, prov)?
     Resource {
         class
         id: m.uint(ir, id_md)?
@@ -566,7 +585,12 @@ priv struct SlotEntry {
 
 /// Parse the 4-class `!dx.resources` tuple referenced by `id`, checking ID
 /// uniqueness and non-overlapping register ranges.
-pub fn Metadata.resources(m: Metadata, ir: Shader, id: u64) -> Vec<Resource> fails { DxilParseError } {
+pub fn Metadata.resources(
+    m: Metadata,
+    ir: Shader,
+    id: u64,
+    prov: shader_types.NvapiExtSlotProvenance = .Unknown,
+) -> Vec<Resource> fails { DxilParseError } {
     if m.contains("dx.resources") && m.named("dx.resources")? != id {
         fail .Invalid("entry disagrees with !dx.resources")
     }
@@ -591,7 +615,7 @@ pub fn Metadata.resources(m: Metadata, ir: Shader, id: u64) -> Vec<Resource> fai
             fail .Invalid("expected four resource classes")
         }
         for node in m.node(list)? {
-            let r = m.resource(ir, class, node)?
+            let r = m.resource(ir, class, node, prov)?
             if !ids.insert((n_u32, r.id)) || !seen_slots.insert((n_u32, r.space, r.register)) {
                 fail .Invalid("duplicate resource id or register")
             }
@@ -665,6 +689,7 @@ pub fn Metadata.entry(
     mut ir: Shader,
     profile: dxbc_core.ProgramInfo,
     function: u64,
+    prov: shader_types.NvapiExtSlotProvenance = .Unknown,
 ) -> u64 fails { DxilParseError } {
     m.profile(ir, profile)?
     ir.valver = m.valver(ir)?
@@ -685,7 +710,7 @@ pub fn Metadata.entry(
     if m.value(f)? != function || ir.entry.is_empty() || str_contains_nul(ir.entry) || !fn_matches {
         fail .Invalid("entry does not name the defined function")
     }
-    ir.resources = m.resources(ir, resources_id)?
+    ir.resources = m.resources(ir, resources_id, prov)?
     let props = m.properties(ir, props_id)?
     ir.wave = wave_entry(m, ir, profile, mut props)?
     let flags: u64 = 0u64
@@ -711,6 +736,11 @@ pub fn Metadata.entry(
         }
         if profile.minor >= 6u8 {
             known |= ATOMIC_INT64_TYPED_SHADER_FLAG
+        }
+        if profile.minor >= 7u8 {
+            // Post-body `advanced_texture_ops_check_profile` enforces that op 223
+            // (`TextureGatherRaw`) is the sole SM 6.7 advanced-texture op used.
+            known |= ADV_TEX_SHADER_FLAG
         }
         let resource_heap = profile.minor >= 6u8 && (flags & (1u64 << 30)) != 0u64
         if profile.minor >= 5u8 && (ray_query_has_scene(ir) || resource_heap) {
@@ -748,6 +778,67 @@ pub fn Metadata.entry(
     flags
 }
 
+priv fn is_non_sm60_tex_offset(ir: Shader, id: u64) -> bool {
+    if ir.undef(id) {
+        return false
+    }
+    let .Ok(v) = try ir.value(id) else { return true }
+    if v.data is .Result {
+        return true
+    }
+    let .Ok(u) = try ir.uint(id) else { return true }
+    let s = std.u32.cast_signed(u)
+    s < -8i32 || s > 7i32
+}
+
+/// Permit SM 6.7 `AdvancedTextureOps` (`1 << 34` / `SFI0` `1 << 29`) strictly
+/// when `TextureGatherRaw` (opcode 223) is present and is the sole SM 6.7
+/// advanced-texture operation in the decoded body.
+priv fn advanced_texture_ops_check_profile(
+    ir: Shader,
+    profile: dxbc_core.ProgramInfo,
+    c: dxbc_core.Container,
+    flags: u64,
+) fails { DxilParseError } {
+    let flagged = (flags & ADV_TEX_SHADER_FLAG) != 0u64
+    let featured = (c.feature_flags() & ADV_TEX_FEATURE) != 0u64
+    let has_gather_raw = false
+    let has_other_adv = false
+    for b in ir.blocks {
+        for inst in b.code {
+            let .Dx { opcode, callee: _ } = inst.op else { continue }
+            if opcode == 223u32 {
+                has_gather_raw = true
+            } else if opcode == 224u32 {
+                has_other_adv = true
+            } else if opcode >= 60u32 && opcode <= 65u32 && inst.args.len() >= 9u64 {
+                if is_non_sm60_tex_offset(ir, inst.args[6])
+                    || is_non_sm60_tex_offset(ir, inst.args[7])
+                    || is_non_sm60_tex_offset(ir, inst.args[8])
+                {
+                    has_other_adv = true
+                }
+            } else if opcode == 66u32 && inst.args.len() >= 8u64 {
+                if is_non_sm60_tex_offset(ir, inst.args[5])
+                    || is_non_sm60_tex_offset(ir, inst.args[6])
+                    || is_non_sm60_tex_offset(ir, inst.args[7])
+                {
+                    has_other_adv = true
+                }
+            }
+        }
+    }
+    if has_gather_raw && profile.minor < 7u8 {
+        fail err_invalid("textureGatherRaw requires shader model 6.7")
+    }
+    if has_other_adv && (flagged || featured) {
+        fail err_unsupported("shader flags 0x400000000 (AdvancedTextureOps beyond TextureGatherRaw)")
+    }
+    if (flagged || featured) && (profile.minor < 7u8 || !has_gather_raw) {
+        fail err_unsupported("shader flags 0x400000000 (AdvancedTextureOps without TextureGatherRaw)")
+    }
+}
+
 priv fn str_contains_nul(s: str) -> bool {
     let raw: [u8] = s
     for b in raw {
@@ -778,7 +869,7 @@ pub fn check_container(c: dxbc_core.Container, ir: Shader) fails { DxilParseErro
         if ir.geometry.is_some() {
             graphics_check_signatures(c, g)?
             stage = 2u8
-            features = 0u64
+            features = VIEW_ID_FEATURE
         } else {
             let (st, ft) = graphics_check_container(c, g)?
             stage = st
@@ -799,6 +890,9 @@ pub fn check_container(c: dxbc_core.Container, ir: Shader) fails { DxilParseErro
     if c.program() is .Some(p) {
         if p.minor >= 6u8 {
             known |= ATOMIC_INT64_TYPED_FEATURE
+        }
+        if p.minor >= 7u8 {
+            known |= ADV_TEX_FEATURE
         }
         let resource_heap = p.minor >= 6u8 && (c.feature_flags() & (1u64 << 25)) != 0u64
         if p.minor >= 5u8 && (ray_query_has_scene(ir) || resource_heap) {

@@ -228,6 +228,9 @@ pub struct ShaderCompileOptions {
     pub dxbc_profile: shader_types.Profile = .Strict
     /// Emit `constant uint pf_spec_flags [[function_constant(0)]];` when lowering DXIL via `native_dxil`.
     pub function_constants: bool = false
+    /// NVAPI D3D12 shader-extension slot provenance forwarded into DXIL lowering
+    /// (defaults to `Unknown`, keeping 256-byte counter UAVs rejected when unlabeled).
+    pub nvapi_ext_slot: shader_types.NvapiExtSlotProvenance = .Unknown
 }
 
 pub fn ShaderCompileOptions.defaults() -> ShaderCompileOptions {
@@ -246,6 +249,15 @@ priv fn hash_shader_compile_opts(opts: ShaderCompileOptions, mut k: shader_types
     k.u32(prof)
     if opts.function_constants {
         k.u32(0x4643_0001u32)
+    }
+    match opts.nvapi_ext_slot {
+        .Unknown => {}
+        .NoneRegistered => k.u32(0x4E56_0001u32)
+        .Registered { slot, space } => {
+            k.u32(0x4E56_0002u32)
+            k.u32(slot)
+            k.u32(space)
+        }
     }
 }
 
@@ -412,7 +424,7 @@ priv fn lower_dxil_stage(
     opts.ignore_embedded_root_signature = root_signature.is_some()
     // `native_dxil` rejects `input_topology` on ordinary raster stages (it is only
     // used for legacy GS/tess emulation); `graphics.blood` sets it for `native_dxbc`.
-    if !opts.geometry_tessellation_emulation {
+    if !opts.geometry_tessellation_emulation && !opts.vertex_wave_mesh {
         opts.input_topology = .None
     }
     let use_rtz_pack = profile != .Strict && rtz_pack

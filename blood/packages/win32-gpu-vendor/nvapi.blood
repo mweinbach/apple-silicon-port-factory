@@ -139,8 +139,19 @@ priv fn nvapi_export_va(sub: u64) -> u64 {
     DISPATCH_BASE + (NVAPI_FIRST_SLOT + sub) * DISPATCH_STRIDE
 }
 
+/// Observed NVAPI D3D12 shader-extension slot registration state for a
+/// `GpuVendorState` instance (mirrors `shader_types.NvapiExtSlotProvenance`
+/// without adding a dependency on `shader_types`).
+@derive(Copy, Eq, Hash, Show)
+pub enum NvapiExtSlotState {
+    /// No `NvAPI_D3D12_SetNvShaderExtnSlotSpace*` slot is currently active.
+    NoneRegistered
+    /// Active NVAPI shader-extension UAV registered at `(slot, space)`.
+    Registered { slot: u32, space: u32 }
+}
+
 // ---------------------------------------------------------------------------
-// Per-state NVAPI & Reflex state (<= 48 B, Copy)
+// Per-state NVAPI & Reflex state (<= 56 B, Copy)
 // ---------------------------------------------------------------------------
 
 @derive(Copy, Default, Eq)
@@ -149,15 +160,28 @@ priv struct NvapiState {
     initialized: bool = false
     low_latency_mode: bool = false
     low_latency_boost: bool = false
+    ext_slot_registered: bool = false
     min_interval_us: u32 = 0
     sleep_count: u64 = 0
     last_marker_frame: u64 = 0
     last_marker_type: u32 = 0
     last_async_marker_frame: u64 = 0
+    ext_slot: u32 = 0
+    ext_space: u32 = 0
 }
 
 priv fn is_nvapi_enabled(state: GpuVendorState) -> bool needs { D3dForwardHook } {
     state.nvapi.enabled_override || D3dForwardHook.adapter_info().nvapi_enabled
+}
+
+/// Return the current NVAPI D3D12 shader-extension slot provenance recorded
+/// via `NvAPI_D3D12_SetNvShaderExtnSlotSpace*`.
+pub fn GpuVendorState.nvapi_ext_slot_state(state: GpuVendorState) -> NvapiExtSlotState {
+    if state.nvapi.ext_slot_registered {
+        .Registered { slot: state.nvapi.ext_slot, space: state.nvapi.ext_space }
+    } else {
+        .NoneRegistered
+    }
 }
 
 /// Enable or disable the `nvapi64.dll` bridge on `state` independently of
@@ -243,6 +267,9 @@ pub fn nvapi_initialize(mut state: GpuVendorState) -> i32 needs { D3dForwardHook
 
 pub fn nvapi_unload(mut state: GpuVendorState) -> i32 {
     state.nvapi.initialized = false
+    state.nvapi.ext_slot_registered = false
+    state.nvapi.ext_slot = 0u32
+    state.nvapi.ext_space = 0u32
     NVAPI_OK
 }
 
@@ -443,6 +470,27 @@ pub fn nvapi_d3d12_is_shader_extn_supported(
     NVAPI_OK
 }
 
+pub fn nvapi_d3d12_set_shader_extn_slot_space_state(
+    mut state: GpuVendorState,
+    dev_va: u64,
+    uav_slot: u32,
+    uav_space: u32,
+) -> i32 {
+    if dev_va == 0u64 {
+        return NVAPI_INVALID_POINTER
+    }
+    if uav_slot == std.u32.MAX {
+        state.nvapi.ext_slot_registered = false
+        state.nvapi.ext_slot = 0u32
+        state.nvapi.ext_space = 0u32
+    } else {
+        state.nvapi.ext_slot_registered = true
+        state.nvapi.ext_slot = uav_slot
+        state.nvapi.ext_space = uav_space
+    }
+    NVAPI_OK
+}
+
 pub fn nvapi_d3d12_set_shader_extn_slot_space(
     _dev_va: u64,
     _uav_slot: u32,
@@ -535,7 +583,7 @@ priv fn dispatch_nvapi_export(
         0u32 => nvapi_d3d12_get_raytracing_caps(args.rcx, low_u32(args.rdx), args.r8, args.r9)
         1u32 => nvapi_d3d12_is_shader_extn_supported(args.rcx, low_u32(args.rdx), args.r8)
         2u32 => nvapi_d3d12_set_async_frame_marker(mut state, args.rcx, args.rdx)
-        3u32 => nvapi_d3d12_set_shader_extn_slot_space(args.rcx, low_u32(args.rdx), low_u32(args.r8))
+        3u32 => nvapi_d3d12_set_shader_extn_slot_space_state(mut state, args.rcx, low_u32(args.rdx), low_u32(args.r8))
         4u32 => nvapi_d3d_get_latency(state, args.rcx, args.rdx)
         5u32 => nvapi_d3d_set_latency_marker(mut state, args.rcx, args.rdx)
         6u32 => nvapi_d3d_set_sleep_mode(mut state, args.rcx, args.rdx)

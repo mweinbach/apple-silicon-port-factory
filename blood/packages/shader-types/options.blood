@@ -487,6 +487,22 @@ pub fn FragmentProjection.link_color(
 
 // ---- CompileOptions & cache key (mirrors `dxil_metal::compiler`) ----
 
+/// Provenance of NVIDIA NVAPI D3D12 shader-extension slot registration
+/// (`NvAPI_D3D12_SetNvShaderExtnSlotSpace*`).
+///
+/// Unlabeled compile requests default to `Unknown` so 256-byte structured UAV
+/// counters remain honestly rejected when stripped DXIL cannot distinguish an
+/// ordinary counter from a vendor extension command record.
+@derive(Copy, Eq, Hash, Show)
+pub enum NvapiExtSlotProvenance {
+    /// Registration status is unknown (default fail-closed).
+    Unknown
+    /// Caller proved no NVAPI shader-extension slot is registered on this device.
+    NoneRegistered
+    /// Caller observed an active NVAPI shader-extension UAV at `(slot, space)`.
+    Registered { slot: u32, space: u32 }
+}
+
 @derive(Eq, Hash, Show)
 pub struct CompileOptions {
     pub min_gpu_family: GpuFamily
@@ -509,6 +525,8 @@ pub struct CompileOptions {
     pub ignore_embedded_root_signature: bool
     pub function_constant_space: Option<u32>
     pub framebuffer_fetch_space: Option<u32>
+    pub nvapi_ext_slot: NvapiExtSlotProvenance = .Unknown
+    pub vertex_wave_mesh: bool = false
 }
 
 pub fn CompileOptions.for_family(min_gpu_family: GpuFamily) -> CompileOptions {
@@ -594,6 +612,18 @@ pub fn CompileOptions.hash_into(o: CompileOptions, mut k: KeyHasher) {
     k.u32(bool_u32(o.ignore_embedded_root_signature))
     k.u32(o.function_constant_space ?? std.u32.MAX)
     k.u32(o.framebuffer_fetch_space ?? std.u32.MAX)
+    match o.nvapi_ext_slot {
+        .Unknown => {}
+        .NoneRegistered => k.str("nvapi-ext-slot/none/v1")
+        .Registered { slot, space } => {
+            k.str("nvapi-ext-slot/reg/v1")
+            k.u32(slot)
+            k.u32(space)
+        }
+    }
+    if o.vertex_wave_mesh {
+        k.str("vertex-wave-mesh/v1")
+    }
 }
 
 priv fn compile_key_prefix(

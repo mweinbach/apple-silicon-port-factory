@@ -1022,8 +1022,9 @@ pub fn import_shader(
     module: StreamBlock,
     c: dxbc_core.Container,
     profile: dxbc_core.ProgramInfo,
+    nvapi_prov: shader_types.NvapiExtSlotProvenance = .Unknown,
 ) -> Shader fails { DxilParseError } {
-    import_shader_inner(module, c, profile, false)?
+    import_shader_impl(module, c, profile, false, false, nvapi_prov)?
 }
 
 /// Import a single-entry DXIL shader produced by `llvm_bitcode.lower_dxil_container`
@@ -1033,8 +1034,9 @@ pub fn import_shader_fp64_lowered(
     module: StreamBlock,
     c: dxbc_core.Container,
     profile: dxbc_core.ProgramInfo,
+    nvapi_prov: shader_types.NvapiExtSlotProvenance = .Unknown,
 ) -> Shader fails { DxilParseError } {
-    import_shader_impl(module, c, profile, false, true)?
+    import_shader_impl(module, c, profile, false, true, nvapi_prov)?
 }
 
 /// Import a single-entry DXIL shader with optional quantization flag check.
@@ -1046,8 +1048,9 @@ pub fn import_shader_inner(
     c: dxbc_core.Container,
     profile: dxbc_core.ProgramInfo,
     check_bins: bool,
+    nvapi_prov: shader_types.NvapiExtSlotProvenance = .Unknown,
 ) -> Shader fails { DxilParseError } {
-    import_shader_impl(module, c, profile, check_bins, false)?
+    import_shader_impl(module, c, profile, check_bins, false, nvapi_prov)?
 }
 
 priv fn import_shader_impl(
@@ -1056,6 +1059,7 @@ priv fn import_shader_impl(
     profile: dxbc_core.ProgramInfo,
     check_bins: bool,
     allow_cleared_doubles: bool,
+    nvapi_prov: shader_types.NvapiExtSlotProvenance,
 ) -> Shader fails { DxilParseError } {
     let _ = check_bins
     let reader = if profile.kind == .Compute {
@@ -1083,7 +1087,7 @@ priv fn import_shader_impl(
     if !has_def {
         fail .Invalid("entry does not name a defined function")
     }
-    let flags = md.entry(mut reader.ir, profile, function)?
+    let flags = md.entry(mut reader.ir, profile, function, nvapi_prov)?
     if profile.kind == .Hull {
         if reader.ir.tessellation is .Some(ts) {
             if ts.phase is .Hull(h) {
@@ -1127,11 +1131,12 @@ pub fn import_hull_pair(
     module: StreamBlock,
     c: dxbc_core.Container,
     profile: dxbc_core.ProgramInfo,
+    nvapi_prov: shader_types.NvapiExtSlotProvenance = .Unknown,
 ) -> HullPair fails { DxilParseError } {
     if profile.kind != .Hull {
         fail .Invalid("import_hull_pair requires a hull shader")
     }
-    let cp = import_shader_inner(module, c, profile, false)?
+    let cp = import_shader_inner(module, c, profile, false, nvapi_prov)?
     let .Some(ts) = cp.tessellation.clone() else {
         fail .Invalid("missing hull tessellation interface")
     }
@@ -1140,7 +1145,7 @@ pub fn import_hull_pair(
     }
     let pc_reader = Import.module(module)?
     let pc_md = Metadata.parse(module)?
-    let flags = pc_md.entry(mut pc_reader.ir, profile, pc_reader.definitions[if pc_reader.definitions[0] == h.patch_fn { 1u64 } else { 0u64 }])?
+    let flags = pc_md.entry(mut pc_reader.ir, profile, pc_reader.definitions[if pc_reader.definitions[0] == h.patch_fn { 1u64 } else { 0u64 }], nvapi_prov)?
     let pc_name: str = match pc_reader.ir.value(h.patch_fn)?.data {
         .Function(n) => n.clone()
         _ => fail .Invalid("bad hull patch-constant symbol")
@@ -1192,6 +1197,7 @@ priv fn check_profile_opts(
     raster_order_check_profile(ir, profile, c, flags)?
     wave_check_module(ir, c, module)?
     ray_query_check_profile(ir, profile, c, flags)?
+    advanced_texture_ops_check_profile(ir, profile, c, flags)?
     if profile.minor < 8u8 {
         for b in ir.blocks {
             for inst in b.code {

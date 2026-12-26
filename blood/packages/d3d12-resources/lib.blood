@@ -1825,6 +1825,25 @@ pub fn D3d12Device.create_srv(
     dev.write_table_entry_resolved(hid, idx, DESC_HEAP_TYPE_CBV_SRV_UAV, entry, .None)?
 }
 
+/// Create a tagged `R8Uint`/`R16Uint`/`R32Uint` raw-bit texture SRV descriptor
+/// for SM 6.7 `TextureGatherRaw` (returns `Unsupported` on unaliasable formats).
+pub fn D3d12Device.create_raw_bit_srv(
+    mut dev: D3d12Device,
+    resource: ResourceId,
+    desc: Option<SrvDesc>,
+    dest: CpuDescriptorHandle,
+) needs { port_metal4.Metal4Ffi } fails { D3d12Error } {
+    let (hid, idx) = dev.resolve_cpu_handle(dest, .Some(DESC_HEAP_TYPE_CBV_SRV_UAV))?
+    let (mtl, family) = { let c = dev.require_core()?; (c.dev, c.apple_gpu_family) }
+    let r = dev.take_resource(resource)?
+    let new_ids: Vec<u64> = []
+    let encoded = try encode_raw_bit_srv(mtl, family, mut dev.view_pool, mut r, desc, mut new_ids)
+    dev.resources.put_back(resource.index, move r)
+    for i in 0u64..new_ids.len() { dev.register_tex_id(new_ids[i], resource) }
+    let entry = match encoded { .Ok(e) => e, .Err(e) => fail e }
+    dev.write_table_entry_resolved(hid, idx, DESC_HEAP_TYPE_CBV_SRV_UAV, entry, .None)?
+}
+
 /// `CreateUnorderedAccessView`.
 pub fn D3d12Device.create_uav(
     mut dev: D3d12Device,

@@ -28,6 +28,7 @@ pub struct ResourceUsage {
     pub counter: bool
     pub comparison: bool
     pub atomic64: bool = false
+    pub raw_bit_view: bool = false
 }
 
 /// Unannotated handle provenance produced by `createHandleFromBinding` (217)
@@ -60,6 +61,8 @@ pub struct VerifyPlan {
     pub load_lanes: Map<u64, u32>
     pub order: Vec<u64>
     pub undef_phi_edges: Vec<UndefPhiEdge>
+    pub allow_vertex_waves: bool = false
+    pub nvapi_prov: shader_types.NvapiExtSlotProvenance = .Unknown
 }
 
 /// Initialize a `VerifyPlan` from `ir.resources` and optional root-signature flags.
@@ -129,8 +132,10 @@ pub fn verify_check_with_targets(
     ir: Shader,
     root_flags: Option<u32>,
     targets: TargetCompleteness,
+    allow_vertex_waves: bool = false,
+    nvapi_prov: shader_types.NvapiExtSlotProvenance = .Unknown,
 ) -> VerifyPlan fails { DxilParseError } {
-    let plan = verify_ordinary_with_targets(ir, root_flags, targets)?
+    let plan = verify_ordinary_with_targets(ir, root_flags, targets, allow_vertex_waves, nvapi_prov)?
     if !plan.undef_phi_edges.is_empty() {
         let first = plan.undef_phi_edges[0]
         fail err_unsupported("unproved undef PHI operand %${first.value} (guards pass deferred)")
@@ -151,8 +156,12 @@ pub fn verify_ordinary_with_targets(
     ir: Shader,
     root_flags: Option<u32>,
     targets: TargetCompleteness,
+    allow_vertex_waves: bool = false,
+    nvapi_prov: shader_types.NvapiExtSlotProvenance = .Unknown,
 ) -> VerifyPlan fails { DxilParseError } {
     let plan = VerifyPlan.new(ir.resources, root_flags)
+    plan.allow_vertex_waves = allow_vertex_waves
+    plan.nvapi_prov = nvapi_prov
     let rpo = cfg_verify(ir)?
     let reachable: Vec<bool> = Vec.with_capacity(ir.blocks.len())
     for _ in 0u64..ir.blocks.len() {
@@ -192,15 +201,21 @@ pub fn verify_ordinary_with_targets(
         fail .Unsupported("native UAV counters and device coherence require compute")
     }
     if has_coherent {
-        for r in plan.access {
-            uav_check_usage(r)?
+        for r_idx in 0u64..plan.access.len() {
+            let r = plan.access[r_idx]
+            let (sp, reg, up): (u32, u32, Option<u32>) = if r_idx < ir.resources.len() {
+                (ir.resources[r_idx].space, ir.resources[r_idx].register, ir.resources[r_idx].upper)
+            } else {
+                (std.u32.MAX, std.u32.MAX, .None)
+            }
+            uav_check_usage(r, sp, reg, up, plan.nvapi_prov)?
             if (r.atomic || r.counter) && !r.globally_coherent {
                 fail .Unsupported("unproved mixed coherent UAV and noncoherent interlocked access")
             }
         }
     }
     ray_query_verify_queries(ir, reachable)?
-    wave_check_layout(ir)?
+    wave_check_layout(ir, plan.allow_vertex_waves)?
     let lanes: Vec<u32> = Vec.with_capacity(ir.values.len())
     for _ in 0u64..ir.values.len() {
         lanes.push(15u32)
@@ -435,6 +450,16 @@ priv fn verify_dx(
         for id in a {
             ir.defined(id)?
         }
+        if op == 219u32 || op == 220u32 {
+            if ir.value(a[0])?.data is .Result {
+                fail .Unsupported("dynamic pack/unpack mode")
+            }
+            let mode = ir.uint(a[0])?
+            let max_mode: u32 = if op == 219u32 { 1u32 } else { 2u32 }
+            if mode > max_mode {
+                fail .Invalid("pack/unpack mode $mode outside 0..=$max_mode")
+            }
+        }
         return
     }
     if op == 101u32 || op == 102u32 {
@@ -457,11 +482,11 @@ priv fn verify_dx(
             tess_verify(ts, ir, inst, ty, op, name)?
         }
     } else if wave_is_opcode(op) {
-        wave_verify(ir, inst, op, name, ty)?
+        wave_verify(ir, inst, op, name, ty, plan.allow_vertex_waves)?
     } else if ((op >= 97u32 && op <= 100u32) || op == 108u32) && ir.geometry.is_some() {
         geometry_verify(ir, inst, op, name, ty)?
     } else if graphics_handles(op) && ir.graphics.is_some() {
-        if ir.geometry.is_some() && op != 4u32 && op != 5u32 {
+        if ir.geometry.is_some() && op != 4u32 && op != 5u32 && op != 138u32 {
             fail .Unsupported("non-geometry graphics intrinsic")
         }
         graphics_verify(ir, mut plan, inst, op, name, ty)?
@@ -589,7 +614,7 @@ priv fn verify_dx(
     } else if op == 62u32 || op == 63u32 || (op >= 65u32 && op <= 67u32) || op == 72u32 || op == 73u32 || op == 74u32 || op == 81u32 {
         texture_verify(ir, mut plan, inst, op, name, ty)?
     } else if op == 223u32 {
-        fail .Unsupported("raw texture gather")
+        texture_gather_raw_verify(ir, mut plan, inst, name, ty)?
     } else if ray_query_is_opcode(op) {
         ray_query_verify(ir, mut plan, inst, op, name, ty)?
     } else if name.starts_with("dx.op.rayQuery_") || name.starts_with("dx.op.allocateRayQuery") {
@@ -597,4 +622,45 @@ priv fn verify_dx(
     } else {
         fail .Unsupported("DXIL intrinsic")
     }
+}
+
+priv fn texture_gather_raw_verify(
+    ir: Shader,
+    mut plan: VerifyPlan,
+    inst: Inst,
+    name: str,
+    ty: Ty,
+) fails { DxilParseError } {
+    if ir.wave.profile is .Some(prof) && prof.minor < 7u8 {
+        fail .Invalid("textureGatherRaw requires shader model 6.7")
+    }
+    let a = inst.args
+    if a.is_empty() {
+        fail .Invalid("missing handle")
+    }
+    let n = require_handle(plan, a[0], "unresolved handle %${a[0]}")?
+    let r = plan.access[n]
+    let dim = texture_shape(r.kind)?
+    if dim.ms || dim.cube || dim.axes != 2u64 {
+        fail .Invalid("textureGatherRaw requires a 2D or 2D-array non-multisample texture")
+    }
+    if r.atomic64 || r.comparison {
+        fail .Unsupported("textureGatherRaw is incompatible with atomic64 or depth-comparison views")
+    }
+    let h: Ty = .Handle
+    check_signature(ir, name, ty, a, "textureGatherRaw.i32", .Resource(.U32), [h, h, FLOAT, FLOAT, FLOAT, FLOAT, UINT, UINT])?
+    let sampler = require_handle(plan, a[1], "unresolved gather sampler")?
+    let smp = plan.access[sampler]
+    if r.class != .Srv || smp.kind != .Sampler || smp.comparison {
+        fail .Invalid("textureGatherRaw requires an SRV and ordinary sampler")
+    }
+    texture_check_coords(dim, ir, a[2..6])?
+    if !(ir.undef(a[6]) && ir.undef(a[7])) {
+        ir.defined(a[6])?
+        ir.defined(a[7])?
+    }
+    plan.access[n].read = true
+    plan.access[n].sampled = true
+    plan.access[n].raw_bit_view = true
+    plan.access[sampler].read = true
 }

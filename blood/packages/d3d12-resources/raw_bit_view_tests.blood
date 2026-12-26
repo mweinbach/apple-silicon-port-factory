@@ -1,0 +1,132 @@
+// SPDX-License-Identifier: MIT OR Apache-2.0
+/// Live Metal 4 unit tests for SM 6.7 `TextureGatherRaw` raw-bit view aliasing
+/// (`R8Uint`/`R16Uint`/`R32Uint` `newTextureViewWithPixelFormat` + descriptor tag)
+/// and strict rejection of unaliasable BC, depth/stencil, planar, A8, MSAA,
+/// typeless, 64/128-bit, and non-2D views.
+namespace d3d12_resources
+
+test "raw_bit_view_pixel_format maps 8/16/32-bit formats and rejects unaliasable" {
+    // 8-bit -> R8Uint (DXGI 61 = R8_UNORM, 62 = R8_UINT, 63 = R8_SNORM, 64 = R8_SINT)
+    assert raw_bit_view_pixel_format(61u32)? == d3d12_types.PIXEL_FORMAT_R8_UINT
+    assert raw_bit_view_pixel_format(62u32)? == d3d12_types.PIXEL_FORMAT_R8_UINT
+    assert raw_bit_view_pixel_format(63u32)? == d3d12_types.PIXEL_FORMAT_R8_UINT
+    assert raw_bit_view_pixel_format(64u32)? == d3d12_types.PIXEL_FORMAT_R8_UINT
+
+    // 16-bit -> R16Uint (54 = R16_FLOAT, 56 = R16_UNORM, 49 = R8G8_UNORM)
+    assert raw_bit_view_pixel_format(54u32)? == d3d12_types.PIXEL_FORMAT_R16_UINT
+    assert raw_bit_view_pixel_format(56u32)? == d3d12_types.PIXEL_FORMAT_R16_UINT
+    assert raw_bit_view_pixel_format(49u32)? == d3d12_types.PIXEL_FORMAT_R16_UINT
+
+    // 32-bit -> R32Uint (34 = R16G16_FLOAT, 41 = R32_FLOAT, 42 = R32_UINT, 28 = R8G8B8A8_UNORM, 29 = SRGB, 87 = B8G8R8A8_UNORM, 24 = R10G10B10A2_UNORM, 26 = R11G11B10_FLOAT, 67 = R9G9B9E5)
+    assert raw_bit_view_pixel_format(34u32)? == d3d12_types.PIXEL_FORMAT_R32_UINT
+    assert raw_bit_view_pixel_format(41u32)? == d3d12_types.PIXEL_FORMAT_R32_UINT
+    assert raw_bit_view_pixel_format(42u32)? == d3d12_types.PIXEL_FORMAT_R32_UINT
+    assert raw_bit_view_pixel_format(28u32)? == d3d12_types.PIXEL_FORMAT_R32_UINT
+    assert raw_bit_view_pixel_format(29u32)? == d3d12_types.PIXEL_FORMAT_R32_UINT
+    assert raw_bit_view_pixel_format(87u32)? == d3d12_types.PIXEL_FORMAT_R32_UINT
+    assert raw_bit_view_pixel_format(24u32)? == d3d12_types.PIXEL_FORMAT_R32_UINT
+    assert raw_bit_view_pixel_format(26u32)? == d3d12_types.PIXEL_FORMAT_R32_UINT
+    assert raw_bit_view_pixel_format(67u32)? == d3d12_types.PIXEL_FORMAT_R32_UINT
+
+    // Rejected: UNKNOWN (0), typeless (27), BC1 (71), BC3 (77), BC7 (98),
+    // D32_FLOAT (40), D24_UNORM_S8_UINT (45), A8_UNORM (65), B5G6R5 (85),
+    // R16G16B16A16_FLOAT (10, 64-bit), R32G32B32A32_FLOAT (2, 128-bit), video (103 NV12).
+    let bad: [u32; 12] = [0u32, 27u32, 71u32, 77u32, 98u32, 40u32, 45u32, 65u32, 85u32, 10u32, 2u32, 103u32]
+    for dxgi in bad {
+        assert (try raw_bit_view_pixel_format(dxgi)) is .Err(.Unsupported { .. })
+    }
+}
+
+test "create_raw_bit_srv creates tagged Metal alias views and rejects invalid inputs" {
+    provide { port_metal4.Metal4Ffi, port_guest_mem.GuestMemSys } {
+        let pool = port_metal4.pool_push()
+        defer port_metal4.pool_pop(pool)
+        let dev = D3d12Device.open()?
+        defer dev.destroy()
+
+        let inc = descriptor_increment_size(DESC_HEAP_TYPE_CBV_SRV_UAV)?
+        let heap_id = dev.create_descriptor_heap(d3d12_types.DescriptorHeapDesc {
+            heap_type: DESC_HEAP_TYPE_CBV_SRV_UAV
+            num_descriptors: 16u32
+            flags: DESC_HEAP_FLAG_NONE
+        }, "raw-bit-heap")?
+        let base = dev.get_desc_heap(heap_id)?.cpu_descriptor_handle_for_heap_start()
+
+        // R8_UNORM -> R8Uint, R16_FLOAT -> R16Uint, R8G8B8A8_UNORM -> R32Uint, R32_UINT -> R32Uint (identity).
+        let fmts: [u32; 4] = [61u32, 54u32, 28u32, 42u32]
+        for i in 0u64..fmts.len() {
+            let td = texture_2d_desc(fmts[i], 4u32, 4u32, 1u16, 1u16, 1u32, 0u32)
+            let tid = dev.create_committed_resource(
+                heap_props_default(), HEAP_FLAG_NONE, td, STATE_COMMON, .None, "raw-src-$i",
+            )?
+            let slot = base.offset(i.to_u32(), inc)?
+            dev.create_raw_bit_srv(tid, .None, slot)?
+            let entry = dev.get_desc_heap(heap_id)?.read_table_entry(i.to_u32())?
+            assert is_raw_bit_view_entry(entry)
+            assert (entry.metadata >> 32u64) == TEXTURE_META_RAW_BIT_VIEW.to_u64()
+        }
+
+        // Ordinary SRV is NOT tagged as a raw-bit view.
+        let t_rgba = dev.create_committed_resource(
+            heap_props_default(), HEAP_FLAG_NONE,
+            texture_2d_desc(28u32, 4u32, 4u32, 1u16, 2u16, 1u32, 0u32),
+            STATE_COMMON, .None, "raw-arr",
+        )?
+        dev.create_srv(.Some(t_rgba), .None, base.offset(4u32, inc)?)?
+        assert !is_raw_bit_view_entry(dev.get_desc_heap(heap_id)?.read_table_entry(4u32)?)
+
+        // Texture2DArray raw-bit SRV succeeds.
+        dev.create_raw_bit_srv(t_rgba, .Some(SrvDesc {
+            format: 28u32
+            view_dimension: SRV_DIM_TEXTURE2DARRAY
+            mip_levels: 1u32
+            array_size: 2u32
+        }), base.offset(5u32, inc)?)?
+        assert is_raw_bit_view_entry(dev.get_desc_heap(heap_id)?.read_table_entry(5u32)?)
+
+        // Non-zero plane_slice, Cube, Buffer, and BC7 are rejected cleanly.
+        assert (try dev.create_raw_bit_srv(t_rgba, .Some(SrvDesc {
+            format: 28u32
+            view_dimension: SRV_DIM_TEXTURE2D
+            plane_slice: 1u32
+        }), base.offset(6u32, inc)?)) is .Err(.Unsupported { .. })
+
+        assert (try dev.create_raw_bit_srv(t_rgba, .Some(SrvDesc {
+            format: 28u32
+            view_dimension: SRV_DIM_TEXTURECUBE
+            mip_levels: 1u32
+        }), base.offset(6u32, inc)?)) is .Err(.Unsupported { .. })
+
+        // R9G9B9E5_SHAREDEXP -> R32Uint live alias check under MTL_DEBUG_LAYER=1.
+        let t_rgb9e5 = dev.create_committed_resource(
+            heap_props_default(), HEAP_FLAG_NONE,
+            texture_2d_desc(67u32, 4u32, 4u32, 1u16, 1u16, 1u32, 0u32),
+            STATE_COMMON, .None, "raw-rgb9e5",
+        )?
+        dev.create_raw_bit_srv(t_rgb9e5, .None, base.offset(7u32, inc)?)?
+        assert is_raw_bit_view_entry(dev.get_desc_heap(heap_id)?.read_table_entry(7u32)?)
+
+        let t_bc7 = dev.create_committed_resource(
+            heap_props_default(), HEAP_FLAG_NONE,
+            texture_2d_desc(98u32, 4u32, 4u32, 1u16, 1u16, 1u32, 0u32),
+            STATE_COMMON, .None, "raw-bc7",
+        )?
+        assert (try dev.create_raw_bit_srv(t_bc7, .None, base.offset(6u32, inc)?))
+            is .Err(.Unsupported { .. })
+
+        let t_ms = dev.create_committed_resource(
+            heap_props_default(), HEAP_FLAG_NONE,
+            texture_2d_desc(28u32, 4u32, 4u32, 1u16, 1u16, 4u32, 0u32),
+            STATE_COMMON, .None, "raw-ms",
+        )?
+        assert (try dev.create_raw_bit_srv(t_ms, .None, base.offset(6u32, inc)?))
+            is .Err(.Unsupported { .. })
+
+        let buf = dev.create_committed_resource(
+            heap_props_default(), HEAP_FLAG_NONE, buffer_desc(256u64, 0u32),
+            STATE_COMMON, .None, "raw-buf",
+        )?
+        assert (try dev.create_raw_bit_srv(buf, .None, base.offset(6u32, inc)?))
+            is .Err(.Unsupported { .. })
+    }
+}

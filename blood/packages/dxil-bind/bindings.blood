@@ -83,6 +83,10 @@ pub struct ResourceAccess {
     pub counter: bool
     pub raster_ordered: bool = false
     pub atomic64: bool = false
+    /// True when the shader accesses this texture via SM 6.7 `TextureGatherRaw`
+    /// (requires an `R8Uint`/`R16Uint`/`R32Uint` raw-bit view descriptor tagged
+    /// with `TEXTURE_META_RAW_BIT_VIEW` in the upper 32 bits of `metadata`).
+    pub raw_bit_view: bool = false
     pub sampled: bool
     pub texel_load: bool
     pub comparison: bool
@@ -284,12 +288,24 @@ pub fn ResourceAccess.select_root_word(
     next
 }
 
+/// High-32-bit `DescriptorTableEntry.metadata` tag marking a texture SRV created
+/// as an `R8Uint`/`R16Uint`/`R32Uint` raw-bit alias view for `TextureGatherRaw`
+/// (must match `d3d12_resources.TEXTURE_META_RAW_BIT_VIEW`).
+pub const TEXTURE_META_RAW_BIT_VIEW: u32 = 0x5241_5701u32
+
 /// Validate UAV-specific coherence, counter, and binding invariants on `a`.
-pub fn ResourceAccess.check_uav_requirements(a: ResourceAccess) fails { BindError } {
+pub fn ResourceAccess.check_uav_requirements(
+    a: ResourceAccess,
+    prov: shader_types.NvapiExtSlotProvenance = .Unknown,
+) fails { BindError } {
     check_uav_properties(
         a.class,
         a.kind,
         UavFlags { globally_coherent: a.globally_coherent, counter: a.counter },
+        a.space,
+        a.register,
+        a.count,
+        prov,
     )?
     if a.counter && !(a.binding is .Table { .. } || a.binding is .Heap { .. }) {
         fail .Invalid("a UAV counter needs a descriptor slot")
@@ -360,8 +376,9 @@ pub fn ResourceAccess.check_counter_descriptor(
     a: ResourceAccess,
     slot: dxbc_core.DescriptorTableEntry,
     view: CounterView,
+    prov: shader_types.NvapiExtSlotProvenance = .Unknown,
 ) -> u64 fails { BindError } {
-    a.check_uav_requirements()?
+    a.check_uav_requirements(prov)?
     let .Structured { stride } = a.kind else {
         fail .Invalid("expected structured counter UAV")
     }
@@ -470,7 +487,11 @@ priv fn check_descriptor_slot(
             if std.f32.from_bits(low) != 0.0f32 {
                 fail .Unsupported("nonzero texture ResourceMinLODClamp")
             }
-            if high != 0u64 {
+            if a.raw_bit_view {
+                if high != TEXTURE_META_RAW_BIT_VIEW.to_u64() {
+                    fail .Unsupported("TextureGatherRaw requires a raw-bit integer texture view descriptor")
+                }
+            } else if high != 0u64 {
                 fail .Unsupported("excluded feature: packed_filter texture metadata")
             }
             if slot.gpu_va != 0u64 || slot.texture_view_id == 0u64 {
@@ -1187,6 +1208,14 @@ priv fn accumulate_usage(
         access[tex].sampled = true
         access[smp].read = true
         access[smp].sampler_lod = access[smp].sampler_lod.join(.Implicit)
+    } else if op == 223u32 {
+        let tex = require_resolved_handle(handles, a[0])?
+        let smp = require_resolved_handle(handles, a[1])?
+        access[tex].read = true
+        access[tex].sampled = true
+        access[tex].raw_bit_view = true
+        access[smp].read = true
+        access[smp].sampler_lod = access[smp].sampler_lod.join(.Explicit)
     }
 }
 
@@ -1195,6 +1224,7 @@ priv fn build_bindings(
     move verify_plan: dxil_parse.VerifyPlan,
     root_sig_opt: Option<dxbc_core.RootSignatureDesc>,
     visibility: u32,
+    nvapi_prov: shader_types.NvapiExtSlotProvenance = .Unknown,
 ) -> BuiltBindings fails { BindError } {
     let root_layout_opt: Option<dxbc_core.RootSignatureLayout> = .None
     let root = RootArgumentLayout.empty()
@@ -1270,11 +1300,27 @@ priv fn build_bindings(
             }
         }
     }
+    let has_any_raw = for r in access { if r.raw_bit_view { break true } } else { false }
+    if has_any_raw {
+        for b in verify_plan.order {
+            for inst in shader.blocks[b].code {
+                let .Dx { opcode, callee: _ } = inst.op else { continue }
+                let is_typed_tex = (opcode >= 60u32 && opcode <= 67u32)
+                    || opcode == 73u32 || opcode == 74u32 || opcode == 81u32
+                if is_typed_tex && !inst.args.is_empty() {
+                    if handles.get_cloned(inst.args[0]) is .Some(n) && access[n].raw_bit_view {
+                        fail BindError.Unsupported("texture used with both TextureGatherRaw and typed texture access")
+                            .at(inst.loc.to_string())
+                    }
+                }
+            }
+        }
+    }
 
     let has_coherent = false
     let has_counter_or_coherent = false
     for r in access {
-        r.check_uav_requirements()?
+        r.check_uav_requirements(nvapi_prov)?
         if r.globally_coherent {
             has_coherent = true
             has_counter_or_coherent = true

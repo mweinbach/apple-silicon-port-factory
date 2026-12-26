@@ -32,8 +32,14 @@ priv const WAVE_FEATURE: u64 = 1u64 << 14
 
 priv const EARLY_DEPTH_FLAG: u64 = 1u64 << 3
 priv const VIEWPORT_OR_LAYER_FLAG: u64 = 1u64 << 9
+priv const STENCIL_REF_FLAG: u64 = 1u64 << 11
+priv const STENCIL_REF_FEATURE: u64 = 1u64 << 9
 priv const TILED_RESOURCES_FLAG: u64 = 1u64 << 12
 priv const UAV_ALL_STAGES_FLAG: u64 = 1u64 << 16
+priv const VIEW_ID_FLAG: u64 = 1u64 << 21
+priv const VIEW_ID_FEATURE: u64 = 1u64 << 16
+priv const BARYCENTRICS_FLAG: u64 = 1u64 << 22
+priv const BARYCENTRICS_FEATURE: u64 = 1u64 << 17
 priv const EXTENDED_DRAW_FLAG: u64 = 1u64 << 38
 
 priv const PARAMATTR_GROUP_BLOCK: u64 = 10
@@ -567,7 +573,8 @@ priv fn wave_has_quad_layout(ir: Shader, profile: dxbc_core.ProgramInfo) -> bool
     linear || spatial
 }
 
-priv fn wave_check_layout(ir: Shader) fails { DxilParseError } {
+priv fn wave_check_layout(ir: Shader, allow_vertex_waves: bool = false) fails { DxilParseError } {
+    let _ = allow_vertex_waves
     let .Some(profile) = ir.wave.profile else {
         return
     }
@@ -702,14 +709,18 @@ pub fn precise_locations_for(module: StreamBlock, body_idx: u64) -> Set<Location
 
 priv fn graphics_shader_flags(kind: dxbc_core.ProgramKind) -> u64 {
     match kind {
-        .Vertex => VIEWPORT_OR_LAYER_FLAG | UAV_ALL_STAGES_FLAG | EXTENDED_DRAW_FLAG
+        .Vertex => VIEWPORT_OR_LAYER_FLAG | UAV_ALL_STAGES_FLAG | VIEW_ID_FLAG | EXTENDED_DRAW_FLAG
         .Pixel => {
             EARLY_DEPTH_FLAG
                 | VIEWPORT_OR_LAYER_FLAG
+                | STENCIL_REF_FLAG
                 | UAV_ALL_STAGES_FLAG
                 | TILED_RESOURCES_FLAG
                 | RASTER_ORDER_SHADER_FLAG
+                | VIEW_ID_FLAG
+                | BARYCENTRICS_FLAG
         }
+        .Geometry => VIEW_ID_FLAG
         _ => 0u64
     }
 }
@@ -826,6 +837,7 @@ priv fn graphics_parse_fields(
     let names: Set<str> = Set.new()
     let occupied: [u32; 128] = [0u32; 128]
     let next_attribute: u8 = 0u8
+    let clip_cull_scalars: u32 = 0u32
     for r in parse_signature_rows(m, ir, list)? {
         let name = ascii_upper(r.name)
         let allow_stream = geometry && !input && r.stream < 4u32
@@ -877,6 +889,10 @@ priv fn graphics_parse_fields(
             .InstanceId
         } else if vertex != input && r.kind == 3u32 && name == "SV_POSITION" {
             .Position
+        } else if vertex != input && r.kind == 6u32 && name == "SV_CLIPDISTANCE" {
+            .ClipDistance
+        } else if vertex != input && r.kind == 7u32 && name == "SV_CULLDISTANCE" {
+            .CullDistance
         } else if vertex != input && r.kind == 4u32 && name == "SV_RENDERTARGETARRAYINDEX" {
             .Layer
         } else if vertex != input && r.kind == 5u32 && name == "SV_VIEWPORTARRAYINDEX" {
@@ -887,6 +903,8 @@ priv fn graphics_parse_fields(
             .SampleIndex
         } else if !vertex && input && r.kind == 13u32 && name == "SV_ISFRONTFACE" {
             .FrontFace
+        } else if !vertex && input && r.kind == 23u32 && name == "SV_BARYCENTRICS" {
+            .Barycentrics
         } else if !vertex && !input && r.kind == 14u32 && name == "SV_COVERAGE" {
             .Coverage
         } else if !vertex && !input && r.kind == 16u32 && name == "SV_TARGET" && r.index < 8u32 {
@@ -897,30 +915,51 @@ priv fn graphics_parse_fields(
             .Depth(.Less)
         } else if !vertex && !input && r.kind == 19u32 && name == "SV_DEPTHGREATEREQUAL" {
             .Depth(.Greater)
+        } else if !vertex && !input && r.kind == 21u32 && name == "SV_STENCILREF" {
+            .StencilRef
         } else {
             fail .Unsupported("signature semantic $name${r.index} (kind ${r.kind})")
         }
-        let is_indexed = semantic is .Attribute(_) || semantic == .Varying || semantic == .Target
+        let is_indexed = semantic is .Attribute(_)
+            || semantic == .Varying
+            || semantic == .Target
+            || semantic == .ClipDistance
+            || semantic == .CullDistance
         let shape_ok = match semantic {
             .Attribute(_) | .Varying | .Target => true
             .Position => r.width == 4u32 && component == .Float
+            .ClipDistance | .CullDistance => component == .Float
+            .Barycentrics => r.width == 3u32 && component == .Float
             .Depth(_) => r.width == 1u32 && component == .Float
             _ => r.width == 1u32 && component == .Uint
         }
         if !shape_ok || (!is_indexed && r.index != 0u32) {
             fail .Unsupported("$name${r.index} signature type or index")
         }
+        if semantic == .ClipDistance || semantic == .CullDistance {
+            clip_cull_scalars += r.width
+            if clip_cull_scalars > 8u32 {
+                fail .Invalid("combined SV_ClipDistance/SV_CullDistance exceeds 8 scalar components")
+            }
+        }
         if stage == .Pixel && input {
             if semantic == .Position && r.interpolation != 4u32 {
                 fail .Unsupported("SV_Position interpolation ${r.interpolation}")
             }
-            if semantic == .Varying && (r.interpolation == 0u32 || (component != .Float && r.interpolation != 1u32)) {
+            if semantic == .Barycentrics && (r.interpolation == 0u32 || r.interpolation == 1u32) {
+                fail .Invalid("SV_Barycentrics interpolation ${r.interpolation}")
+            }
+            if (semantic == .Varying || semantic == .ClipDistance || semantic == .CullDistance)
+                && (r.interpolation == 0u32 || (component != .Float && r.interpolation != 1u32))
+            {
                 fail .Invalid("$name fragment interpolation ${r.interpolation}")
             }
         }
         let is_special = semantic is .Depth(_)
             || semantic == .Coverage
             || semantic == .SampleIndex
+            || semantic == .StencilRef
+            || semantic == .Barycentrics
             || (geometry && input && semantic == .PrimitiveId)
         let register: u32 = 0u32
         let mask: u32 = 0u32
@@ -929,7 +968,7 @@ priv fn graphics_parse_fields(
                 fail .Invalid("allocated special semantic $name")
             }
             register = std.u32.MAX
-            mask = 1u32
+            mask = (1u32 << r.width) - 1u32
         } else {
             if r.register >= 32u32 || r.column >= 4u32 || r.column + r.width > 4u32 {
                 fail .Invalid("$name register or column out of range")
@@ -1002,13 +1041,16 @@ priv fn graphics_parse_interface(
     }
     let early_depth = (flags & EARLY_DEPTH_FLAG) != 0u64
     let depth_count: u64 = 0
+    let has_stencil_ref = false
     for f in outputs {
         if f.semantic is .Depth(_) {
             depth_count += 1
+        } else if f.semantic == .StencilRef {
+            has_stencil_ref = true
         }
     }
-    if depth_count > 1 || (early_depth && depth_count != 0) {
-        fail .Invalid("conflicting depth outputs or early depth tests")
+    if depth_count > 1 || (early_depth && (depth_count != 0 || has_stencil_ref)) {
+        fail .Invalid("conflicting depth/stencil outputs or early depth tests")
     }
     GraphicsInterface { vertex, early_depth, inputs, outputs }
 }
@@ -1050,6 +1092,8 @@ priv fn graphics_check_packed(
         let system: u32 = match f.semantic {
             .Attribute(_) | .Varying => 0
             .Position => 1
+            .ClipDistance => 2
+            .CullDistance => 3
             .Layer => 4
             .Viewport => 5
             .VertexId => 6
@@ -1057,11 +1101,13 @@ priv fn graphics_check_packed(
             .InstanceId => 8
             .FrontFace => 9
             .SampleIndex => 10
+            .Barycentrics => 23
             .Target => 64
             .Depth(.Any) => 65
             .Coverage => 66
             .Depth(.Greater) => 67
             .Depth(.Less) => 68
+            .StencilRef => 69
         }
         if !seen.insert((f.id, f.row))
             || param.system_value_type != system
@@ -1126,9 +1172,9 @@ priv fn graphics_check_container(
         }
     }
     if g.vertex {
-        (1u8, 0x2004u64 | (1u64 << 32))
+        (1u8, 0x2004u64 | VIEW_ID_FEATURE | (1u64 << 32))
     } else {
-        (0u8, 0x2004u64 | 0x100u64 | RASTER_ORDER_FEATURE)
+        (0u8, 0x2004u64 | 0x100u64 | STENCIL_REF_FEATURE | VIEW_ID_FEATURE | BARYCENTRICS_FEATURE | RASTER_ORDER_FEATURE)
     }
 }
 

@@ -1340,3 +1340,42 @@ test "dxil_resource_kind Texture2dMs and Texture2dMsArray tags and AW2SHC04 roun
     }
     assert (try decode_native_bindings(encode_native_bindings(.Fragment, .Dxil([bad_load_no_read])), .NativeDxil, .Fragment)).is_err()
 }
+
+test "compile options nvapi provenance and vertex_wave_mesh wire and cache key" {
+    let base = CompileOptions.default()
+    assert base.nvapi_ext_slot == .Unknown
+    assert !base.vertex_wave_mesh
+
+    let none_reg = CompileOptions.default()
+    none_reg.nvapi_ext_slot = .NoneRegistered
+    let reg = CompileOptions.default()
+    reg.nvapi_ext_slot = .Registered { slot: 3u32, space: 7u32 }
+    let vwm = CompileOptions.default()
+    vwm.nvapi_ext_slot = .NoneRegistered
+    vwm.vertex_wave_mesh = true
+
+    for opt in [base.clone(), none_reg.clone(), reg.clone(), vwm.clone()] {
+        let buf = std.bytes.Bytes.new()
+        put_compile_options(mut buf, opt)
+        let r = port_bytes.Reader.new(buf.view_of())
+        let dec = get_compile_options(mut r)?
+        assert dec == opt
+        assert r.remaining() == 0u64
+    }
+
+    let z = Hash128.zero()
+    let k_base = compile_cache_key(z, z, z, "", base, false, "")
+    let k_none = compile_cache_key(z, z, z, "", none_reg, false, "")
+    let k_reg = compile_cache_key(z, z, z, "", reg, false, "")
+    let k_vwm = compile_cache_key(z, z, z, "", vwm, false, "")
+    assert k_base != k_none
+    assert k_none != k_reg
+    assert k_none != k_vwm
+
+    // Malformed provenance tag fails decode cleanly.
+    let bad = std.bytes.Bytes.new()
+    port_bytes.append_u32_le(mut bad, NVAPI_EXT_SLOT_V1)
+    bad.push_byte(9u8)
+    let br = port_bytes.Reader.new(bad.view_of())
+    assert (try get_compile_options(mut br)).is_err()
+}

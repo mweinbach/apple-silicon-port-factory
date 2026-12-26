@@ -1,0 +1,65 @@
+// SPDX-License-Identifier: MIT OR Apache-2.0
+/// Regression tests for sound `undef`-PHI safety handling on 32-bit `dx.op.78`
+/// (`atomicBinOp.i32`): allowed on bounds-checked `.Table` bindings, rejected
+/// on unsized `.Root` bindings when control or coordinate is affected.
+namespace dxil_opt
+
+priv fn make_undef_phi_atomic78_shader() -> dxil_parse.Shader {
+    let sh = base_compute(1u32, 1u32, 1u32)
+    add_raw_uav(mut sh, 0u32, 0u32)
+    let fn_ch = add_fn(mut sh, "dx.op.createHandle")
+    let fn_tid = add_fn(mut sh, "dx.op.threadId.i32")
+    let fn_atm = add_fn(mut sh, "dx.op.atomicBinOp.i32")
+    let c0 = add_u32(mut sh, 0u32)
+    let c1 = add_u32(mut sh, 1u32)
+    let undef_u32 = add_val(mut sh, dxil_parse.UINT, .Undef)
+    let tid = add_res(mut sh, dxil_parse.UINT)
+    let cmp = add_res(mut sh, dxil_parse.BOOL)
+    let phi = add_res(mut sh, dxil_parse.UINT)
+    let old = add_res(mut sh, dxil_parse.UINT)
+
+    let b0: Vec<dxil_parse.Inst> = []
+    let h = emit_create_handle(mut sh, mut b0, 0u64, fn_ch, 1u8, 0u32, 0u32)
+    b0.push(mk_inst(0u64, 1u64, .Some(tid), .Dx { opcode: 93u32, callee: fn_tid }, [c0]))
+    b0.push(mk_inst(0u64, 2u64, .Some(cmp), .Compare { predicate: 32u32, flags: 0u32 }, [tid, c0]))
+    sh.blocks.push(dxil_parse.Block {
+        code: move b0
+        exit: .Branch { cond: cmp, yes: 1u64, no: 2u64 }
+    })
+    sh.blocks.push(dxil_parse.Block { code: [], exit: .Jump(2u64) })
+    sh.blocks.push(dxil_parse.Block {
+        code: [
+            mk_inst(2u64, 0u64, .Some(phi), .Phi([0u64, 1u64]), [undef_u32, c1]),
+            mk_inst(2u64, 1u64, .Some(old), .Dx { opcode: 78u32, callee: fn_atm }, [h, c0, phi, undef_u32, undef_u32, c1]),
+        ]
+        exit: .Return
+    })
+    sh
+}
+
+test "undef phi refinement allows bounded table dx.op.78 and rejects unchecked root dx.op.78" {
+    let sh = make_undef_phi_atomic78_shader()
+    let (table_plan, table_rs, table_cfg) = plan_strict(sh)?
+    assert table_plan.access[0].binding is .Table { .. }
+    let ok = optimize_shader(sh, table_plan, table_rs, table_cfg, Passes.NONE)?
+    assert ok.stats.refined_phis == 1u64
+
+    // Root UAV descriptor is unsized (`size = ~0ul`) -> affected coord MUST fail.
+    let root_rs = dxbc_core.RootSignatureDesc {
+        version: .V1_1
+        flags: 0u32
+        parameters: [dxbc_core.RootParameter {
+            kind: .Descriptor(.Uav, dxbc_core.RootDescriptor {
+                shader_register: 0u32
+                register_space: 0u32
+                flags: 0u32
+            })
+            visibility: 0u32
+        }]
+        static_samplers: []
+    }
+    let root_plan = dxil_bind.plan_shader(sh, .Some(root_rs.clone()), shader_types.CompileOptions.default())?
+    assert root_plan.access[0].binding is .Root { .. }
+    assert (try optimize_shader(sh, root_plan, .Some(root_rs), root_plan.config, Passes.NONE))
+        is .Err(.Unsupported(m)) && m.contains("unchecked root buffer address")
+}

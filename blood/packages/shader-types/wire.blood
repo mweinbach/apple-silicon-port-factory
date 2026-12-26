@@ -3,6 +3,8 @@ namespace shader_types
 priv const ORDERED_ROUTING_V1: u32 = 0x3130_524Fu32 // b"OR01" LE
 priv const FRAG_OPTIONS_V1: u32 = 0x3130_5350u32    // b"PS01" LE
 priv const FRAG_OPTIONS_V2: u32 = 0x3230_5350u32    // b"PS02" LE
+priv const NVAPI_EXT_SLOT_V1: u32 = 0x3130_564Eu32  // b"NV01" LE
+priv const VS_WAVE_MESH_V1: u32 = 0x3130_5756u32    // b"VW01" LE
 
 pub const BINDING_TAG_SM13_V1: u8 = 13
 pub const BINDING_TAG_OPENGL_V1: u8 = 14
@@ -563,6 +565,15 @@ pub fn get_reflection(mut r: port_bytes.Reader) -> ShaderReflection fails { Shad
 // ---- CompileOptions, VulkanStageOptions & ShaderError wire codecs ----
 
 pub fn put_compile_options(mut w: std.bytes.Bytes, o: CompileOptions) {
+    match o.nvapi_ext_slot {
+        .Unknown => {}
+        .NoneRegistered => { port_bytes.append_u32_le(mut w, NVAPI_EXT_SLOT_V1); w.push_byte(1u8) }
+        .Registered { slot, space } => {
+            port_bytes.append_u32_le(mut w, NVAPI_EXT_SLOT_V1); w.push_byte(2u8)
+            port_bytes.append_u32_le(mut w, slot); port_bytes.append_u32_le(mut w, space)
+        }
+    }
+    if o.vertex_wave_mesh { port_bytes.append_u32_le(mut w, VS_WAVE_MESH_V1) }
     if o.native_ordered_routing {
         port_bytes.append_u32_le(mut w, ORDERED_ROUTING_V1)
     }
@@ -608,6 +619,16 @@ pub fn put_compile_options(mut w: std.bytes.Bytes, o: CompileOptions) {
 
 pub fn get_compile_options(mut r: port_bytes.Reader) -> CompileOptions fails { ShaderError } {
     let first = wire_u32(mut r)?
+    let nvapi_ext_slot: NvapiExtSlotProvenance = if first == NVAPI_EXT_SLOT_V1 {
+        let tag = wire_u8(mut r)?
+        let p: NvapiExtSlotProvenance = if tag == 1u8 { .NoneRegistered } else if tag == 2u8 {
+            .Registered { slot: wire_u32(mut r)?, space: wire_u32(mut r)? }
+        } else { fail wire_bad("nvapi provenance tag") }
+        first = wire_u32(mut r)?
+        p
+    } else { .Unknown }
+    let vertex_wave_mesh = first == VS_WAVE_MESH_V1
+    if vertex_wave_mesh { first = wire_u32(mut r)? }
     let native_ordered_routing = first == ORDERED_ROUTING_V1
     if native_ordered_routing {
         first = wire_u32(mut r)?
@@ -678,6 +699,8 @@ pub fn get_compile_options(mut r: port_bytes.Reader) -> CompileOptions fails { S
         ignore_embedded_root_signature,
         function_constant_space,
         framebuffer_fetch_space,
+        nvapi_ext_slot,
+        vertex_wave_mesh,
     }
 }
 

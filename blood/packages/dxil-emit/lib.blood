@@ -186,6 +186,8 @@ priv struct EmitState {
     pub wave64_uniform_blocks: Set<u64> = Set.new()
     /// Masked PAQ copy-out statement executed before `IgnoreHit` / `AcceptHitAndEndSearch` returns.
     pub ray_paq_writeback: str = ""
+    /// True when emitting an opt-in emulated `[[mesh]]` vertex-pulling raster VS.
+    pub emulated_vs_mesh: bool = false
 }
 
 priv fn emit_state_new(native_half: bool) -> EmitState {
@@ -445,7 +447,7 @@ priv fn validate_stage_and_features(
             fail .Unsupported("shader model ${prof.profile()} (supported: SM 6.0-6.8)")
         }
     }
-    try { dxil_bind.check_excluded_features(shader)? } catch { e => fail EmitError.from_bind(e) }
+    try { dxil_bind.check_excluded_features(shader, cfg.vertex_wave_mesh)? } catch { e => fail EmitError.from_bind(e) }
     try { dxil_bind.check_supported_stage(plan.stage)? } catch { e => fail EmitError.from_bind(e) }
     let detected = try { dxil_bind.detect_shader_stage(shader)? } catch { e => fail EmitError.from_bind(e) }
     if detected != plan.stage {
@@ -489,11 +491,8 @@ priv fn validate_stage_and_features(
                 .Dx { opcode: 87 | 88 | 89, callee: _ } => {
                     fail EmitError.Unsupported("eval interpolation intrinsic (opcode 87..=89)").at(inst.loc.to_string())
                 }
-                .Dx { opcode: 138, callee: _ } => {
+                .Dx { opcode: 138, callee: _ } if shader.graphics.is_none() => {
                     fail EmitError.Unsupported("viewID (opcode 138)").at(inst.loc.to_string())
-                }
-                .Dx { opcode: 223, callee: _ } => {
-                    fail EmitError.Unsupported("raw texture gather").at(inst.loc.to_string())
                 }
                 _ => {}
             }
@@ -914,14 +913,14 @@ priv fn emit_dx_op(
         return
     }
     if plan.stage == .Geometry
-        && (op == 4u32 || op == 5u32 || (op >= 97u32 && op <= 100u32) || op == 108u32)
+        && (op == 4u32 || op == 5u32 || (op >= 97u32 && op <= 100u32) || op == 108u32 || op == 138u32)
     {
         emit_geometry_intrinsic(mut out, shader, inst, op, st)?
         return
     }
     if op == 4u32 || op == 5u32 || op == 82u32 || op == 83u32 || op == 84u32
         || op == 85u32 || op == 86u32 || op == 90u32 || op == 91u32 || op == 108u32
-        || op == 256u32 || op == 257u32
+        || op == 138u32 || op == 256u32 || op == 257u32
     {
         emit_graphics_intrinsic(mut out, shader, inst, op, st)?
         return
@@ -968,14 +967,16 @@ priv fn emit_dx_op(
         return
     }
     if op == 60u32 || op == 61u32 || op == 62u32 || op == 63u32 || op == 64u32
-        || op == 65u32 || op == 66u32 || op == 67u32 || op == 73u32 || op == 74u32 || op == 81u32
+        || op == 65u32 || op == 66u32 || op == 67u32 || op == 73u32 || op == 74u32
+        || op == 81u32 || op == 223u32
     {
         if inst.args.is_empty() { fail .Invalid("short texture intrinsic (opcode $op)") }
         emit_texture_op(mut out, shader, plan, hints, cfg, inst, op, mut st)?
         return
     }
     if dxil_wave.is_wave_opcode(op) {
-        emit_wave_op(mut out, shader, plan.stage, inst, op, mut st)?
+        let wstage: shader_types.ShaderStage = if st.emulated_vs_mesh { .Mesh } else { plan.stage }
+        emit_wave_op(mut out, shader, wstage, inst, op, mut st)?
         return
     }
     if dxil_ray.is_ray_query_opcode(op) {
@@ -1241,6 +1242,9 @@ pub fn translate_unoptimized(
     opts.compatibility_flags = cfg.compatibility_flags
     opts.int_rt_mask = cfg.int_rt_mask
     opts.ignore_embedded_root_signature = false
+    opts.nvapi_ext_slot = cfg.nvapi_ext_slot
+    opts.vertex_wave_mesh = cfg.vertex_wave_mesh
+    opts.input_topology = cfg.input_topology
     if stage == .Fragment {
         opts.sample_mask = cfg.sample_mask
     }
@@ -1249,7 +1253,7 @@ pub fn translate_unoptimized(
     }
     if cm.profile.kind == .Hull {
         let pair = try {
-            dxil_parse.import_hull_pair(cm.module, container, cm.profile)?
+            dxil_parse.import_hull_pair(cm.module, container, cm.profile, opts.nvapi_ext_slot)?
         } catch {
             e => fail EmitError.from_parse(e)
         }
@@ -1270,7 +1274,7 @@ pub fn translate_unoptimized(
         return emit_hull_pair(pair.control_point, cp_plan, empty, pair.patch_constant, pc_plan, empty, eff_cfg)?
     }
     let shader = try {
-        dxil_parse.import_shader(cm.module, container, cm.profile)?
+        dxil_parse.import_shader(cm.module, container, cm.profile, opts.nvapi_ext_slot)?
     } catch {
         e => fail EmitError.from_parse(e)
     }
@@ -1353,7 +1357,7 @@ pub fn translate_unoptimized_with_root(
     }
     if cm.profile.kind == .Hull {
         let pair = try {
-            dxil_parse.import_hull_pair(cm.module, container, cm.profile)?
+            dxil_parse.import_hull_pair(cm.module, container, cm.profile, opts.nvapi_ext_slot)?
         } catch {
             e => fail EmitError.from_parse(e)
         }
@@ -1371,7 +1375,7 @@ pub fn translate_unoptimized_with_root(
         return emit_hull_pair(pair.control_point, cp_plan, empty, pair.patch_constant, pc_plan, empty, cp_plan.config)?
     }
     let shader = try {
-        dxil_parse.import_shader(cm.module, container, cm.profile)?
+        dxil_parse.import_shader(cm.module, container, cm.profile, opts.nvapi_ext_slot)?
     } catch {
         e => fail EmitError.from_parse(e)
     }

@@ -369,6 +369,139 @@ fn DescriptorHeap.write_target_view(mut h: DescriptorHeap, index: u32, tv: Targe
     }
 }
 
+/// High-32-bit `DescriptorTableEntry.metadata` tag marking a texture SRV created
+/// as an `R8Uint`/`R16Uint`/`R32Uint` raw-bit alias view for SM 6.7
+/// `TextureGatherRaw` (must match `dxil_bind.TEXTURE_META_RAW_BIT_VIEW`).
+pub const TEXTURE_META_RAW_BIT_VIEW: u32 = 0x5241_5701u32
+
+/// Return `true` iff `entry` carries the `TEXTURE_META_RAW_BIT_VIEW` tag.
+pub fn is_raw_bit_view_entry(entry: dxbc_core.DescriptorTableEntry) -> bool {
+    (entry.metadata >> 32u64) == TEXTURE_META_RAW_BIT_VIEW.to_u64()
+        && entry.gpu_va == 0u64
+        && entry.texture_view_id != 0u64
+}
+
+/// Resolve the unsigned-integer Metal raw-bit view format (`R8Uint`, `R16Uint`,
+/// or `R32Uint`) for a DXGI format accessed by SM 6.7 `TextureGatherRaw`.
+/// Rejects block-compressed, planar, depth/stencil, typeless, video, `A8`,
+/// 16-bit packed (`B5G6R5`/`BGR5A1`), and non-8/16/32-bit formats honestly.
+pub fn raw_bit_view_pixel_format(dxgi: u32) -> u32 fails { D3d12Error } {
+    let fi = d3d12_types.format_info(dxgi)
+    if fi.mtl == d3d12_types.PIXEL_FORMAT_INVALID
+        || fi.is_bc()
+        || fi.is_depth_stencil()
+        || fi.planes != 1u32
+        || fi.block_w != 1u32
+        || fi.block_h != 1u32
+        || fi.num is .Typeless | .Video
+    {
+        fail .Unsupported { message: "TextureGatherRaw raw-bit view unsupported for ${d3d12_types.format_name(dxgi)}" }
+    }
+    match fi.mtl {
+        d3d12_types.PIXEL_FORMAT_R8_UNORM
+        | d3d12_types.PIXEL_FORMAT_R8_UNORM_SRGB
+        | d3d12_types.PIXEL_FORMAT_R8_SNORM
+        | d3d12_types.PIXEL_FORMAT_R8_UINT
+        | d3d12_types.PIXEL_FORMAT_R8_SINT => d3d12_types.PIXEL_FORMAT_R8_UINT
+        d3d12_types.PIXEL_FORMAT_R16_UNORM
+        | d3d12_types.PIXEL_FORMAT_R16_SNORM
+        | d3d12_types.PIXEL_FORMAT_R16_UINT
+        | d3d12_types.PIXEL_FORMAT_R16_SINT
+        | d3d12_types.PIXEL_FORMAT_R16_FLOAT
+        | d3d12_types.PIXEL_FORMAT_RG8_UNORM
+        | d3d12_types.PIXEL_FORMAT_RG8_SNORM
+        | d3d12_types.PIXEL_FORMAT_RG8_UINT
+        | d3d12_types.PIXEL_FORMAT_RG8_SINT => d3d12_types.PIXEL_FORMAT_R16_UINT
+        d3d12_types.PIXEL_FORMAT_R32_UINT
+        | d3d12_types.PIXEL_FORMAT_R32_SINT
+        | d3d12_types.PIXEL_FORMAT_R32_FLOAT
+        | d3d12_types.PIXEL_FORMAT_RG16_UNORM
+        | d3d12_types.PIXEL_FORMAT_RG16_SNORM
+        | d3d12_types.PIXEL_FORMAT_RG16_UINT
+        | d3d12_types.PIXEL_FORMAT_RG16_SINT
+        | d3d12_types.PIXEL_FORMAT_RG16_FLOAT
+        | d3d12_types.PIXEL_FORMAT_RGBA8_UNORM
+        | d3d12_types.PIXEL_FORMAT_RGBA8_UNORM_SRGB
+        | d3d12_types.PIXEL_FORMAT_RGBA8_SNORM
+        | d3d12_types.PIXEL_FORMAT_RGBA8_UINT
+        | d3d12_types.PIXEL_FORMAT_RGBA8_SINT
+        | d3d12_types.PIXEL_FORMAT_BGRA8_UNORM
+        | d3d12_types.PIXEL_FORMAT_BGRA8_UNORM_SRGB
+        | d3d12_types.PIXEL_FORMAT_RGB10A2_UNORM
+        | d3d12_types.PIXEL_FORMAT_RGB10A2_UINT
+        | d3d12_types.PIXEL_FORMAT_RG11B10_FLOAT
+        | d3d12_types.PIXEL_FORMAT_RGB9E5_FLOAT => d3d12_types.PIXEL_FORMAT_R32_UINT
+        _ => fail .Unsupported { message: "TextureGatherRaw raw-bit view unsupported for ${d3d12_types.format_name(dxgi)}" }
+    }
+}
+
+fn encode_raw_bit_srv(
+    dev: port_metal4.Device,
+    apple_gpu_family: u32,
+    mut pool: ViewPool,
+    mut r: Resource,
+    desc_opt: Option<SrvDesc>,
+    mut new_ids: Vec<u64>,
+) -> dxbc_core.DescriptorTableEntry needs { port_metal4.Metal4Ffi } fails { D3d12Error } {
+    if (r.desc.flags & d3d12_types.RESOURCE_FLAG_DENY_SHADER_RESOURCE) != 0u32 {
+        fail .InvalidArg { message: "cannot create raw-bit SRV on resource with DENY_SHADER_RESOURCE" }
+    }
+    if r.mtl_texture().is_none() || r.desc.dimension != d3d12_types.DIM_TEXTURE2D || r.desc.sample_count > 1u32 {
+        fail .Unsupported { message: "TextureGatherRaw requires a single-sample 2D or 2D-array texture" }
+    }
+    let total_mips = r.desc.resolved_mip_levels()
+    let arr = r.desc.array_size()
+    let (eff_dxgi, phys_ty, ml, mn, sl, sn, clamped_lod): (u32, u32, u32, u32, u32, u32, f32) = match desc_opt {
+        .None => {
+            if d3d12_types.is_typeless(r.desc.format) {
+                fail .InvalidArg { message: "raw-bit SRV of a typeless texture requires an explicit SrvDesc" }
+            }
+            (r.desc.format, r.mtl_texture_type, 0u32, total_mips, 0u32, r.full_slice_count(), 0.0f32)
+        }
+        .Some(d) => {
+            if d.plane_slice != 0u32 {
+                fail .Unsupported { message: "TextureGatherRaw raw-bit view rejects planar slice ${d.plane_slice}" }
+            }
+            if std.f32.is_nan(d.resource_min_lod_clamp) {
+                fail .InvalidArg { message: "SRV resource_min_lod_clamp must not be NaN" }
+            }
+            let dxgi = if d.format == 0u32 { r.desc.format } else { d.format }
+            if d.format != 0u32 {
+                try { d3d12_types.validate_view_cast(r.desc.format, d.format, .Srv)? } catch { e => fail err_from_type(e) }
+            }
+            let (pt, a, b, s0, s1): (u32, u32, u32, u32, u32) = match d.view_dimension {
+                SRV_DIM_TEXTURE2D => {
+                    let (m0, m1) = validate_mip_range(total_mips, d.most_detailed_mip, d.mip_levels)?
+                    (port_metal4.TEXTURE_TYPE_2D, m0, m1, 0u32, 1u32)
+                }
+                SRV_DIM_TEXTURE2DARRAY => {
+                    let (m0, m1) = validate_mip_range(total_mips, d.most_detailed_mip, d.mip_levels)?
+                    let (a0, a1) = validate_slice_range(arr, d.first_array_slice, d.array_size)?
+                    (port_metal4.TEXTURE_TYPE_2D_ARRAY, m0, m1, a0, a1)
+                }
+                _ => fail .Unsupported { message: "TextureGatherRaw raw-bit view requires TEXTURE2D or TEXTURE2DARRAY" }
+            }
+            (dxgi, pt, a, b, s0, s1, std.f32.max(d.resource_min_lod_clamp, 0.0f32))
+        }
+    }
+    let raw_fmt = raw_bit_view_pixel_format(eff_dxgi)?
+    if raw_fmt != r.mtl_format && (r.mtl_usage & port_metal4.TEXTURE_USAGE_PIXEL_FORMAT_VIEW) == 0u32 {
+        fail .Unsupported { message: "texture lacks MTLTextureUsagePixelFormatView for TextureGatherRaw raw-bit alias" }
+    }
+    let params = TextureViewParams {
+        pixel_format: raw_fmt
+        texture_type: phys_ty
+        level_loc: ml
+        level_len: mn
+        slice_loc: sl
+        slice_len: sn
+        swizzle_rgba_packed: port_metal4.SWIZZLE_IDENTITY
+        min_lod: clamped_lod
+    }
+    let vid = r.get_or_create_texture_view_id(dev, apple_gpu_family, mut pool, params, mut new_ids)?
+    dxbc_core.DescriptorTableEntry.texture(vid, clamped_lod, TEXTURE_META_RAW_BIT_VIEW)
+}
+
 /// Read the 32-byte `TargetView` at `index` from an `RTV` or `DSV` heap.
 pub fn DescriptorHeap.read_target_view(h: DescriptorHeap, index: u32) -> TargetView fails { D3d12Error } {
     if !(h.kind is DESC_HEAP_TYPE_RTV | DESC_HEAP_TYPE_DSV) {

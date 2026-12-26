@@ -225,6 +225,10 @@ pub struct StageEmitConfig {
     pub stage_in_separate: bool = false
     /// Optional `IRInputTopology` supplied for emulated GS/tessellation stages.
     pub input_topology: Option<shader_types.InputTopology> = .None
+    /// NVAPI D3D12 extension-slot provenance forwarded from `CompileOptions`.
+    pub nvapi_ext_slot: shader_types.NvapiExtSlotProvenance = .Unknown
+    /// Opt-in emulated `[[mesh]]` vertex-pulling lowering for raster VS using wave ops.
+    pub vertex_wave_mesh: bool = false
 }
 
 /// Return the default Metal entry point name for `stage`.
@@ -312,6 +316,8 @@ pub fn StageEmitConfig.from_options(
                     .Geometry => if opts.input_topology == .Some(.Patch) { "pf_tess_geometry_v3" } else { "pf_geometry_mesh" }
                     _ => default_entry_name(stage)
                 }
+            } else if stage == .Vertex && opts.vertex_wave_mesh {
+                "pf_vertex_wave_mesh_v1"
             } else {
                 default_entry_name(stage)
             }
@@ -361,6 +367,8 @@ pub fn StageEmitConfig.from_options(
         geometry_tessellation_emulation: opts.geometry_tessellation_emulation
         stage_in_separate: opts.stage_in_mode == .SeparateFunction
         input_topology: opts.input_topology
+        nvapi_ext_slot: opts.nvapi_ext_slot
+        vertex_wave_mesh: opts.vertex_wave_mesh
     }
 }
 
@@ -711,6 +719,9 @@ pub fn validate_compile_options(
     if opts.native_ordered_routing && stage != .Vertex && stage != .Fragment {
         fail .Invalid("ordered routing on a non-raster stage")
     }
+    if opts.vertex_wave_mesh && (stage != .Vertex || opts.geometry_tessellation_emulation || opts.native_ordered_routing) {
+        fail .Unsupported("vertex_wave_mesh is only supported on standalone raster vertex shaders")
+    }
     if opts.function_constant_space.is_some()
         || opts.framebuffer_fetch_space.is_some()
         || (opts.compatibility_flags & (~ALLOWED_COMPAT_FLAGS)) != 0u32
@@ -730,9 +741,10 @@ pub fn validate_compile_options(
     if stage != .Compute {
         let allow_emu = (stage == .Vertex || stage == .Geometry || stage == .Hull || stage == .Domain)
             && opts.geometry_tessellation_emulation
-        let allow_sep = stage == .Vertex && opts.geometry_tessellation_emulation
+        let allow_vwm = stage == .Vertex && opts.vertex_wave_mesh
+        let allow_sep = stage == .Vertex && (opts.geometry_tessellation_emulation || opts.vertex_wave_mesh)
         if (opts.geometry_tessellation_emulation && !allow_emu)
-            || (opts.input_topology.is_some() && !allow_emu)
+            || (opts.input_topology.is_some() && !allow_emu && !allow_vwm)
             || (opts.stage_in_mode != .MetalVertexFetch && !allow_sep)
             || opts.dual_source_blending == .ForceEnabled
             || opts.depth_feedback == .ForceEnabled
@@ -779,7 +791,7 @@ priv fn is_raytracing_opcode(op: u32) -> bool {
         || op == 155u32
         || op == 156u32
         || op == 157u32
-        || (op >= 158u32 && op <= 164u32)
+        || (op >= 158u32 && op <= 161u32)
 }
 
 priv fn is_mesh_opcode(op: u32) -> bool {
@@ -870,7 +882,10 @@ pub fn collect_wave64_usage(
 /// Reject deferred DXIL features (DXR raytracing library ops, SM 6.9 SER/DXR 1.2,
 /// unsupported wave/quad ops or contexts, non-pixel `raster_order`, 64-bit
 /// UAV/shared atomics, work-graph node intrinsics) honestly with `.Unsupported`.
-pub fn check_excluded_features(shader: dxil_parse.Shader) fails { BindError } {
+pub fn check_excluded_features(
+    shader: dxil_parse.Shader,
+    allow_vertex_waves: bool = false,
+) fails { BindError } {
     if shader.geometry is .Some(gs) {
         check_geometry_state(gs)?
     }
@@ -989,17 +1004,22 @@ pub fn check_excluded_features(shader: dxil_parse.Shader) fails { BindError } {
     }
     if has_wave_meta || has_wave_op {
         let wave_stage = stage_for_feature_check(shader)?
-        if wave_stage != .Compute
-            && wave_stage != .Fragment
-            && wave_stage != .Mesh
-            && wave_stage != .Amplification
+        let eff_wave_stage: shader_types.ShaderStage = if allow_vertex_waves && wave_stage == .Vertex {
+            .Mesh
+        } else {
+            wave_stage
+        }
+        if eff_wave_stage != .Compute
+            && eff_wave_stage != .Fragment
+            && eff_wave_stage != .Mesh
+            && eff_wave_stage != .Amplification
         {
             fail .Unsupported("excluded feature: wave operations in ${wave_stage.as_str()} shader")
         }
-        if shader.wave.size.is_some() && wave_stage != .Compute {
+        if shader.wave.size.is_some() && eff_wave_stage != .Compute {
             fail .Unsupported("WaveSize is only supported in compute shaders")
         }
-        if wave_stage == .Compute
+        if eff_wave_stage == .Compute
             && dxil_wave.wave_group_width_for_size(shader.wave.size) == dxil_wave.WAVE64_GROUP_WIDTH
         {
             let w64_usage = collect_wave64_usage(shader, Set.new(), true)
@@ -1009,7 +1029,7 @@ pub fn check_excluded_features(shader: dxil_parse.Shader) fails { BindError } {
                 e => fail bind_err_from_wave(e)
             }
         } else {
-            let wcfg = dxil_wave.WaveConfig.for_stage(wave_stage)
+            let wcfg = dxil_wave.WaveConfig.for_stage(eff_wave_stage)
             try {
                 dxil_wave.validate_wave_context(shader.wave, wcfg)?
             } catch {
@@ -1095,7 +1115,8 @@ pub fn plan_shader_with_profile(
     if shader.wave.profile is .Some(prof) {
         let _ = check_program_kind(prof.kind)?
     }
-    check_excluded_features(shader)?
+    let allow_vs_waves = opts.vertex_wave_mesh && !opts.geometry_tessellation_emulation
+    check_excluded_features(shader, allow_vs_waves)?
     let stage = detect_shader_stage(shader)?
     let visibility = stage_visibility(stage)?
     let root_flags: Option<u32> = if root_sig_opt is .Some(rs) {
@@ -1145,14 +1166,14 @@ pub fn plan_shader_with_profile(
     // Reuse `dxil_parse.verify_ordinary` for CFG, SSA dominance, opcode, and handle checks.
     // Unproved `undef` PHI edges are preserved in `BindingPlan.undef_phi_edges` so
     // `dxil-opt` can populate `OptHints.refined` or strict callers can call `require_no_undef_phi`.
-    let verify_plan = match (try dxil_parse.verify_ordinary_with_targets(shader, root_flags, .Deferred)) {
+    let verify_plan = match (try dxil_parse.verify_ordinary_with_targets(shader, root_flags, .Deferred, allow_vs_waves, opts.nvapi_ext_slot)) {
         .Ok(vp) => move vp
         .Err(e) => fail BindError.from_parse(e)
     }
 
     // Validate root signature, resolve declared resources, replay handle selections,
     // accumulate usage, validate UAV/counter rules, and derive `RootIndex` proofs.
-    let built = build_bindings(shader, move verify_plan, root_sig_opt, visibility)?
+    let built = build_bindings(shader, move verify_plan, root_sig_opt, visibility, opts.nvapi_ext_slot)?
 
     // Validate ROV stage & resource rules (port of `raster_order.rs`).
     let has_raster_order = for r in built.access {

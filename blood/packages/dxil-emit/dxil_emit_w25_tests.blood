@@ -107,3 +107,232 @@ test "emits masked PAQ copy-in/out for ClosestHit, AnyHit exits, and guards emu_
     assert (try emit_shader(evs, eplan, dxil_bind.OptHints.empty(), ecfg))
         is .Err(.Unsupported(m)) && m.contains("UAV in a geometry pre-raster stage")
 }
+
+priv fn sig_field(
+    id: u32,
+    name: str,
+    index: u32,
+    sem: dxil_parse.SignatureSemantic,
+    comp: dxil_parse.SignatureComponent,
+    width: u32,
+    interp: dxil_parse.InterpolationMode,
+    register: u32,
+    mask: u32,
+) -> dxil_parse.SignatureField {
+    dxil_parse.SignatureField {
+        id
+        row: 0u32
+        name: name.clone()
+        index
+        semantic: sem
+        component: comp
+        width
+        interpolation: interp
+        register
+        mask
+    }
+}
+
+test "w25 wave b sm6x packed dot, pack/unpack4x8, semantics, and viewID" {
+    // 1. Compute shader exercising dot2add (162), dot4add_i8packed (163),
+    //    dot4add_u8packed (164), unpack4x8 (219), and pack4x8 (220).
+    let cs = dxil_parse.Shader.new()
+    cs.entry = "Main"
+    cs.threads = [1u32, 1u32, 1u32]
+    cs.native_16bit = true
+    cs.wave = dxil_parse.WaveContext { profile: .Some(make_profile(.Compute, 6u8, 6u8)), size: .None, declared: false }
+    let f_d2 = push_val(mut cs, .Other, .Function("dx.op.dot2AddHalf.f32"))
+    let f_d4i = push_val(mut cs, .Other, .Function("dx.op.dot4AddPacked.i32"))
+    let f_d4u = push_val(mut cs, .Other, .Function("dx.op.dot4AddPacked.i32"))
+    let f_unp = push_val(mut cs, .Other, .Function("dx.op.unpack4x8.i32"))
+    let f_pk = push_val(mut cs, .Other, .Function("dx.op.pack4x8.i32"))
+    let f_one = push_val(mut cs, dxil_parse.FLOAT, .Bits(0x3F80_0000u64))
+    let h_two = push_val(mut cs, dxil_parse.MIN_FLOAT, .Bits(0x4000_0000u64))
+    let u_a = push_val(mut cs, dxil_parse.UINT, .Bits(0x0102_0304u64))
+    let u_b = push_val(mut cs, dxil_parse.UINT, .Bits(0xFE01_0002u64))
+    let m0 = push_val(mut cs, dxil_parse.BYTE, .Bits(0u64))
+    let m1 = push_val(mut cs, dxil_parse.BYTE, .Bits(1u64))
+    let m2 = push_val(mut cs, dxil_parse.BYTE, .Bits(2u64))
+    let r_d2 = push_val(mut cs, dxil_parse.FLOAT, .Result)
+    let r_d4i = push_val(mut cs, dxil_parse.UINT, .Result)
+    let r_d4u = push_val(mut cs, dxil_parse.UINT, .Result)
+    let r_unp = push_val(mut cs, .Mask, .Result)
+    let r_e0 = push_val(mut cs, dxil_parse.UINT, .Result)
+    let r_pk0 = push_val(mut cs, dxil_parse.UINT, .Result)
+    let r_pk1 = push_val(mut cs, dxil_parse.UINT, .Result)
+    let r_pk2 = push_val(mut cs, dxil_parse.UINT, .Result)
+    cs.blocks = [dxil_parse.Block {
+        code: [
+            inst_of(0, 0, .Some(r_d2), .Dx { opcode: 162u32, callee: f_d2 }, [f_one, h_two, h_two, h_two, h_two]),
+            inst_of(0, 1, .Some(r_d4i), .Dx { opcode: 163u32, callee: f_d4i }, [u_a, u_a, u_b]),
+            inst_of(0, 2, .Some(r_d4u), .Dx { opcode: 164u32, callee: f_d4u }, [u_a, u_a, u_b]),
+            inst_of(0, 3, .Some(r_unp), .Dx { opcode: 219u32, callee: f_unp }, [m1, u_b]),
+            inst_of(0, 4, .Some(r_e0), .Extract(0u32), [r_unp]),
+            inst_of(0, 5, .Some(r_pk0), .Dx { opcode: 220u32, callee: f_pk }, [m0, r_e0, r_d4i, r_d4u, u_a]),
+            inst_of(0, 6, .Some(r_pk1), .Dx { opcode: 220u32, callee: f_pk }, [m1, r_e0, r_d4i, r_d4u, u_a]),
+            inst_of(0, 7, .Some(r_pk2), .Dx { opcode: 220u32, callee: f_pk }, [m2, r_e0, r_d4i, r_d4u, u_a]),
+        ]
+        exit: .Return
+    }]
+    let cs_plan = dxil_bind.plan_shader(cs, .None, shader_types.CompileOptions.default())?
+    let cs_em = emit_shader(cs, cs_plan, dxil_bind.OptHints.empty(), default_config())?
+    assert cs_em.msl.contains("pf_dot4add_i8packed(")
+    assert cs_em.msl.contains("pf_dot4add_u8packed(")
+    assert cs_em.msl.contains("pf_unpack4x8(")
+    assert cs_em.msl.contains("pf_pack4x8(")
+    assert cs_em.msl.contains("float(half(")
+    assert cs_em.msl.contains("clamp(as_type<int4>(u), int4(0), int4(255))")
+    assert cs_em.msl.contains("clamp(as_type<int4>(u), int4(-128), int4(127))")
+
+    // Invalid packMode (3) fails verification cleanly.
+    let bad_cs = dxil_parse.Shader.new()
+    bad_cs.entry = "Bad"
+    bad_cs.threads = [1u32, 1u32, 1u32]
+    let bf_pk = push_val(mut bad_cs, .Other, .Function("dx.op.pack4x8.i32"))
+    let bm3 = push_val(mut bad_cs, dxil_parse.BYTE, .Bits(3u64))
+    let bu0 = push_val(mut bad_cs, dxil_parse.UINT, .Zero)
+    let br = push_val(mut bad_cs, dxil_parse.UINT, .Result)
+    bad_cs.blocks = [dxil_parse.Block {
+        code: [inst_of(0, 0, .Some(br), .Dx { opcode: 220u32, callee: bf_pk }, [bm3, bu0, bu0, bu0, bu0])]
+        exit: .Return
+    }]
+    assert (try dxil_parse.verify_check(bad_cs, .None)) is .Err(.Invalid(_))
+
+    // 2. Native VS with SV_Position + SV_ClipDistance0 (float2) + SV_ViewID (op 138).
+    let vs = dxil_parse.Shader.new()
+    vs.entry = "VSMain"
+    vs.wave = dxil_parse.WaveContext { profile: .Some(make_profile(.Vertex, 6u8, 6u8)), size: .None, declared: false }
+    vs.graphics = .Some(dxil_parse.GraphicsInterface {
+        vertex: true
+        early_depth: false
+        inputs: []
+        outputs: [
+            sig_field(0u32, "SV_Position", 0u32, .Position, .Float, 4u32, .Undefined, 0u32, 15u32),
+            sig_field(1u32, "SV_ClipDistance", 0u32, .ClipDistance, .Float, 2u32, .Undefined, 1u32, 3u32),
+        ]
+    })
+    let vf_vid = push_val(mut vs, .Other, .Function("dx.op.viewID.i32"))
+    let vf_st = push_val(mut vs, .Other, .Function("dx.op.storeOutput.f32"))
+    let vu0 = push_val(mut vs, dxil_parse.UINT, .Bits(0u64))
+    let vu1 = push_val(mut vs, dxil_parse.UINT, .Bits(1u64))
+    let vb0 = push_val(mut vs, dxil_parse.BYTE, .Bits(0u64))
+    let vb1 = push_val(mut vs, dxil_parse.BYTE, .Bits(1u64))
+    let vb2 = push_val(mut vs, dxil_parse.BYTE, .Bits(2u64))
+    let vb3 = push_val(mut vs, dxil_parse.BYTE, .Bits(3u64))
+    let vf0 = push_val(mut vs, dxil_parse.FLOAT, .Bits(0x3F80_0000u64))
+    let v_vid = push_val(mut vs, dxil_parse.UINT, .Result)
+    let v_vf = push_val(mut vs, dxil_parse.FLOAT, .Result)
+    vs.blocks = [dxil_parse.Block {
+        code: [
+            inst_of(0, 0, .Some(v_vid), .Dx { opcode: 138u32, callee: vf_vid }, []),
+            inst_of(0, 1, .Some(v_vf), .Cast(5u32), [v_vid]),
+            inst_of(0, 2, .None, .Dx { opcode: 5u32, callee: vf_st }, [vu0, vu0, vb0, v_vf]),
+            inst_of(0, 3, .None, .Dx { opcode: 5u32, callee: vf_st }, [vu0, vu0, vb1, vf0]),
+            inst_of(0, 4, .None, .Dx { opcode: 5u32, callee: vf_st }, [vu0, vu0, vb2, vf0]),
+            inst_of(0, 5, .None, .Dx { opcode: 5u32, callee: vf_st }, [vu0, vu0, vb3, vf0]),
+            inst_of(0, 6, .None, .Dx { opcode: 5u32, callee: vf_st }, [vu1, vu0, vb0, vf0]),
+            inst_of(0, 7, .None, .Dx { opcode: 5u32, callee: vf_st }, [vu1, vu0, vb1, v_vf]),
+        ]
+        exit: .Return
+    }]
+    let vs_plan = dxil_bind.plan_shader(vs, .None, shader_types.CompileOptions.default())?
+    let vs_em = emit_shader(vs, vs_plan, dxil_bind.OptHints.empty(), default_config())?
+    assert vs_em.msl.contains("uint pf_view_id [[amplification_id]]")
+    assert vs_em.msl.contains("float pf_clip_distance [[clip_distance]] [2u];")
+    assert vs_em.msl.contains("user(pf_sv_clipdistance_0)")
+
+    // 3. VS with SV_CullDistance: rejected on native [[vertex]], lowered via [[primitive_culled]] in vertex_wave_mesh.
+    let cvs = dxil_parse.Shader.new()
+    cvs.entry = "CullVS"
+    cvs.wave = dxil_parse.WaveContext { profile: .Some(make_profile(.Vertex, 6u8, 6u8)), size: .None, declared: false }
+    cvs.graphics = .Some(dxil_parse.GraphicsInterface {
+        vertex: true
+        early_depth: false
+        inputs: []
+        outputs: [
+            sig_field(0u32, "SV_Position", 0u32, .Position, .Float, 4u32, .Undefined, 0u32, 15u32),
+            sig_field(1u32, "SV_CullDistance", 0u32, .CullDistance, .Float, 1u32, .Undefined, 1u32, 1u32),
+        ]
+    })
+    let cf_st = push_val(mut cvs, .Other, .Function("dx.op.storeOutput.f32"))
+    let cu0 = push_val(mut cvs, dxil_parse.UINT, .Bits(0u64))
+    let cu1 = push_val(mut cvs, dxil_parse.UINT, .Bits(1u64))
+    let cb0 = push_val(mut cvs, dxil_parse.BYTE, .Bits(0u64))
+    let cb1 = push_val(mut cvs, dxil_parse.BYTE, .Bits(1u64))
+    let cb2 = push_val(mut cvs, dxil_parse.BYTE, .Bits(2u64))
+    let cb3 = push_val(mut cvs, dxil_parse.BYTE, .Bits(3u64))
+    let cf_neg = push_val(mut cvs, dxil_parse.FLOAT, .Bits(0xBF80_0000u64))
+    cvs.blocks = [dxil_parse.Block {
+        code: [
+            inst_of(0, 0, .None, .Dx { opcode: 5u32, callee: cf_st }, [cu0, cu0, cb0, cf_neg]),
+            inst_of(0, 1, .None, .Dx { opcode: 5u32, callee: cf_st }, [cu0, cu0, cb1, cf_neg]),
+            inst_of(0, 2, .None, .Dx { opcode: 5u32, callee: cf_st }, [cu0, cu0, cb2, cf_neg]),
+            inst_of(0, 3, .None, .Dx { opcode: 5u32, callee: cf_st }, [cu0, cu0, cb3, cf_neg]),
+            inst_of(0, 4, .None, .Dx { opcode: 5u32, callee: cf_st }, [cu1, cu0, cb0, cf_neg]),
+        ]
+        exit: .Return
+    }]
+    let cvs_nat_plan = dxil_bind.plan_shader(cvs, .None, shader_types.CompileOptions.default())?
+    assert (try emit_shader(cvs, cvs_nat_plan, dxil_bind.OptHints.empty(), default_config()))
+        is .Err(.Unsupported(m)) && m.contains("SV_CullDistance")
+    let vwm_opts = shader_types.CompileOptions.default()
+    vwm_opts.vertex_wave_mesh = true
+    let cvs_mesh_plan = dxil_bind.plan_shader(cvs, .None, vwm_opts)?
+    let cvs_mesh_em = emit_shader(cvs, cvs_mesh_plan, dxil_bind.OptHints.empty(), cvs_mesh_plan.config)?
+    assert cvs_mesh_em.msl.contains("struct PFVsMeshPrim { bool culled [[primitive_culled]]; };")
+    assert cvs_mesh_em.msl.contains("out_mesh.set_primitive(")
+
+    // 4. PS with SV_Barycentrics (center_no_perspective) + SV_ClipDistance0 input + SV_StencilRef output + SV_ViewID.
+    let ps = dxil_parse.Shader.new()
+    ps.entry = "PSMain"
+    ps.wave = dxil_parse.WaveContext { profile: .Some(make_profile(.Pixel, 6u8, 6u8)), size: .None, declared: false }
+    ps.graphics = .Some(dxil_parse.GraphicsInterface {
+        vertex: false
+        early_depth: false
+        inputs: [
+            sig_field(0u32, "SV_Barycentrics", 0u32, .Barycentrics, .Float, 3u32, .CenterNoPerspective, std.u32.MAX, 7u32),
+            sig_field(1u32, "SV_ClipDistance", 0u32, .ClipDistance, .Float, 1u32, .CenterPerspective, 0u32, 1u32),
+        ]
+        outputs: [
+            sig_field(0u32, "SV_Target", 0u32, .Target, .Float, 4u32, .Undefined, 0u32, 15u32),
+            sig_field(1u32, "SV_StencilRef", 0u32, .StencilRef, .Uint, 1u32, .Undefined, std.u32.MAX, 1u32),
+        ]
+    })
+    let pf_ld = push_val(mut ps, .Other, .Function("dx.op.loadInput.f32"))
+    let pf_vid = push_val(mut ps, .Other, .Function("dx.op.viewID.i32"))
+    let pf_stf = push_val(mut ps, .Other, .Function("dx.op.storeOutput.f32"))
+    let pf_stu = push_val(mut ps, .Other, .Function("dx.op.storeOutput.i32"))
+    let pu0 = push_val(mut ps, dxil_parse.UINT, .Bits(0u64))
+    let pu1 = push_val(mut ps, dxil_parse.UINT, .Bits(1u64))
+    let p_ud = push_val(mut ps, dxil_parse.UINT, .Undef)
+    let pb0 = push_val(mut ps, dxil_parse.BYTE, .Bits(0u64))
+    let pb1 = push_val(mut ps, dxil_parse.BYTE, .Bits(1u64))
+    let pb2 = push_val(mut ps, dxil_parse.BYTE, .Bits(2u64))
+    let pb3 = push_val(mut ps, dxil_parse.BYTE, .Bits(3u64))
+    let p_b0 = push_val(mut ps, dxil_parse.FLOAT, .Result)
+    let p_cd = push_val(mut ps, dxil_parse.FLOAT, .Result)
+    let p_vid = push_val(mut ps, dxil_parse.UINT, .Result)
+    ps.blocks = [dxil_parse.Block {
+        code: [
+            inst_of(0, 0, .Some(p_b0), .Dx { opcode: 4u32, callee: pf_ld }, [pu0, pu0, pb0, p_ud]),
+            inst_of(0, 1, .Some(p_cd), .Dx { opcode: 4u32, callee: pf_ld }, [pu1, pu0, pb0, p_ud]),
+            inst_of(0, 2, .Some(p_vid), .Dx { opcode: 138u32, callee: pf_vid }, []),
+            inst_of(0, 3, .None, .Dx { opcode: 5u32, callee: pf_stf }, [pu0, pu0, pb0, p_b0]),
+            inst_of(0, 4, .None, .Dx { opcode: 5u32, callee: pf_stf }, [pu0, pu0, pb1, p_cd]),
+            inst_of(0, 5, .None, .Dx { opcode: 5u32, callee: pf_stf }, [pu0, pu0, pb2, p_b0]),
+            inst_of(0, 6, .None, .Dx { opcode: 5u32, callee: pf_stf }, [pu0, pu0, pb3, p_cd]),
+            inst_of(0, 7, .None, .Dx { opcode: 5u32, callee: pf_stu }, [pu1, pu0, pb0, p_vid]),
+        ]
+        exit: .Return
+    }]
+    let ps_plan = dxil_bind.plan_shader(ps, .None, shader_types.CompileOptions.default())?
+    let ps_cfg = default_config()
+    ps_cfg.no_fragment_faults = true
+    let ps_em = emit_shader(ps, ps_plan, dxil_bind.OptHints.empty(), ps_cfg)?
+    assert ps_em.msl.contains("float3 pf_barycentrics [[barycentric_coord, center_no_perspective]]")
+    assert ps_em.msl.contains("[[stencil]]")
+    assert ps_em.msl.contains("uint pf_view_id [[amplification_id]]")
+    assert ps_em.msl.contains("user(pf_sv_clipdistance_0)")
+    // SV_StencilRef output must suppress auto [[early_fragment_tests]].
+    assert !ps_em.msl.contains("[[early_fragment_tests]]")
+}

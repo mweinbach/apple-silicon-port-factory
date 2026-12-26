@@ -60,6 +60,12 @@ priv fn tex_descriptor_type_for(
         let dty = if sh.array { "depth2d_array" } else { "depth2d" }
         return "PFTexture<$dty<float, access::sample>>"
     }
+    if r.raw_bit_view {
+        if sh.ms || sh.cube || sh.axes != 2u64 || read_write || r.write {
+            fail .Unsupported("raw_bit_view requires a 2D or 2D-array non-multisample SRV")
+        }
+        return "PFTexture<${sh.metal}<uint, access::sample>>"
+    }
     let access: str = if read_write || (r.write && (r.texel_load || r.atomic)) {
         "read_write"
     } else if r.sampled {
@@ -525,7 +531,7 @@ priv fn emit_texture_op(
         fail .Unsupported("opcode $op on multisampled texture ${std.text.show(r.kind)}")
     }
     let (is_int, elem) = tex_component_for(r.kind, st.native_half)?
-    let vec_ty = if is_int { "uint4" } else if elem == "half" { "half4" } else { "float4" }
+    let vec_ty = if op == 223u32 || is_int { "uint4" } else if elem == "half" { "half4" } else { "float4" }
     let read_write = r.needs_texture_read_write_for(plan.access, cfg.is_compat())
     let slot = table_expr_for(st, r, tex_descriptor_type_for(r, read_write, st.native_half)?, is_local)?
     out.push_str("    constant auto& t = $slot;\n")
@@ -658,6 +664,37 @@ priv fn emit_texture_op(
             }
             out.push_str("      v$id = as_type<$vec_ty>(t.tex.gather($smp_slot.state, $args, component::$ch));\n")
         }
+    } else if op == 223u32 {
+        let .Some(id) = inst.result else { fail .Invalid("textureGatherRaw missing result") }
+        if a.len() != 8u64 {
+            fail .Invalid("textureGatherRaw expects 8 operands")
+        }
+        if sh.ms || sh.cube || sh.axes != 2u64 {
+            fail .Invalid("textureGatherRaw requires a 2D or 2D-array non-multisample texture")
+        }
+        if !r.raw_bit_view {
+            fail .Invalid("textureGatherRaw requires raw_bit_view descriptor binding")
+        }
+        let sidx = lookup_resource_idx(plan, a[1])?
+        let smp_slot = table_expr_for(st, plan.access[sidx], "PFSampler", is_local_resource(st, sidx))?
+        let compat = cfg.is_compat()
+        let args: str = if compat && static_gather_offset(shader, inst) is .Some((ox, oy)) {
+            let sp = fmt_sample_spatial(sh, shader, a[2..6])?
+            if sh.array {
+                "$sp, ${fmt_sample_layer(sh, shader, a[2..6], true, mut st)?}, int2($ox, $oy)"
+            } else {
+                "$sp, int2($ox, $oy)"
+            }
+        } else {
+            let gc = fmt_gather_coord(shader, inst, mut st)?
+            if sh.array {
+                "$gc, ${fmt_sample_layer(sh, shader, a[2..6], compat, mut st)?}, int2(0)"
+            } else {
+                "$gc, int2(0)"
+            }
+        }
+        // `t.tex` is bound as `texture2d[_array]<uint>` backed by an R8/R16/R32Uint raw-bit view.
+        out.push_str("      v$id = t.tex.gather($smp_slot.state, $args, component::x);\n")
     } else if op == 74u32 {
         let .Some(id) = inst.result else { fail .Invalid("textureGatherCmp missing result") }
         if a.len() < 10u64 {

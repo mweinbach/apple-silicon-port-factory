@@ -130,3 +130,178 @@ priv fn emit_emulated_vs_intrinsic(
     }
     fail .Unsupported("unsupported emulated vertex intrinsic $op")
 }
+
+priv fn wave_param_names(flags: dxil_wave.StageInputFlags) -> Vec<str> {
+    let out: Vec<str> = []
+    if flags.needs_lane_index { out.push(dxil_wave.MSL_LANE_INDEX_PARAM.clone()) }
+    if flags.needs_lane_count { out.push(dxil_wave.MSL_LANE_COUNT_PARAM.clone()) }
+    if flags.needs_quad_lane_index { out.push(dxil_wave.MSL_QUAD_LANE_PARAM.clone()) }
+    if flags.needs_simd_index { out.push(dxil_wave.MSL_SIMD_INDEX_PARAM.clone()) }
+    if flags.needs_simd_count { out.push(dxil_wave.MSL_SIMD_COUNT_PARAM.clone()) }
+    out
+}
+
+/// Emit an opt-in Metal 4 `[[mesh]]` vertex-pulling stage for a raster VS using
+/// wave operations (or `SV_CullDistance`), since Metal 4 forbids
+/// `[[thread_index_in_simdgroup]]` and `[[cull_distance]]` on `[[vertex]]`.
+priv fn emit_vertex_wave_mesh_stage(
+    mut out: std.bytes.Bytes,
+    shader: dxil_parse.Shader,
+    g: dxil_parse.GraphicsInterface,
+    plan: dxil_bind.BindingPlan,
+    hints: dxil_bind.OptHints,
+    cfg: dxil_bind.StageEmitConfig,
+    mut st: EmitState,
+    entry_name: str,
+) fails { EmitError } {
+    for r in plan.access {
+        if r.write || r.atomic || r.counter {
+            fail .Unsupported("UAV write/atomic in vertex_wave_mesh emulated stage (unmasked tail lanes)")
+        }
+    }
+    let cull_n = clip_cull_total(g.outputs, .CullDistance)
+    let clip_n = clip_cull_total(g.outputs, .ClipDistance)
+    let topo: Option<shader_types.InputTopology> = if cfg.input_topology.is_some() {
+        cfg.input_topology
+    } else {
+        plan.config.input_topology
+    }
+    let spec = try { dxil_stages.vs_wave_mesh_spec(entry_name, topo, cull_n)? } catch {
+        e => fail emit_err_from_stage(e)
+    }
+    st.emulated_vs_mesh = true
+    let lut_scope = "vwm_$entry_name"
+    emit_constant_declarations(mut out, shader, plan, lut_scope)?
+    out.push_str(dxil_stages.GS_VERTEX_FETCH_FN_MSL)
+    out.push_str(dxil_stages.VS_WAVE_DRAW_INFO_MSL)
+
+    out.push_str("struct PFOutput {\n")
+    let pos_member: Option<str> = .None
+    for f in g.outputs {
+        if f.semantic == .Position {
+            pos_member = .Some(dxil_bind.field_member_name(f))
+        }
+        out.push_str(emit_field_decl(f, false, false, f.component, f.width)?)
+    }
+    if clip_n > 0u32 {
+        out.push_str("  float pf_clip_distance [[clip_distance]] [${clip_n}u];\n")
+    }
+    out.push_str("};\n")
+    if cull_n > 0u32 {
+        out.push_str("struct PFVsMeshPrim { bool culled [[primitive_culled]]; };\n")
+    }
+
+    let uses_view_id = dxil_bind.shader_uses_opcode(shader, dxil_stages.OP_VIEW_ID)
+    let exit_stmt: str = if pos_member is .Some(pm) {
+        st.flags.need_pos_f32x4 = true
+        "pf_out.$pm = pf_pos_f32x4(pf_out.$pm); return pf_out;"
+    } else {
+        "return pf_out;"
+    }
+    let body_buf = std.bytes.Bytes.with_capacity(2048u64)
+    body_buf.push_str("  (void)root; (void)pf_resources; (void)pf_samplers; (void)ia;\n")
+    body_buf.push_str("  (void)pf_vertex; (void)pf_instance; (void)pf_base_vertex; (void)pf_base_instance;\n")
+    if uses_view_id {
+        body_buf.push_str("  (void)pf_view_id;\n")
+    }
+    body_buf.push_str("  PFOutput pf_out = {};\n")
+    let _ = emit_common_body(mut body_buf, shader, plan, hints, cfg, mut st, exit_stmt, lut_scope)?
+
+    let fn_params: Vec<str> = [
+        "constant uint* root",
+        "constant ulong* pf_resources",
+        "constant ulong* pf_samplers",
+        "constant PFVertexInputs& ia",
+        "uint pf_vertex",
+        "uint pf_instance",
+        "uint pf_base_vertex",
+        "uint pf_base_instance",
+    ]
+    let call_args: Vec<str> = [
+        "root",
+        "pf_resources",
+        "pf_samplers",
+        "ia",
+        "pf_vertex",
+        "pf_instance",
+        "pf_base_vertex",
+        "pf_base_instance",
+    ]
+    if uses_view_id {
+        fn_params.push("uint pf_view_id")
+        call_args.push("pf_view_id")
+    }
+    if cull_n > 0u32 {
+        fn_params.push("thread float* pf_cull")
+        call_args.push("pf_cull")
+    }
+    for wn in wave_param_names(st.wave_flags) {
+        fn_params.push("uint $wn")
+        call_args.push(wn.clone())
+    }
+    out.push_str("static inline PFOutput pf_run_vs_wave(${join_comma(fn_params)}) {\n")
+    out.push_bytes(body_buf.view_of())
+    out.push_str("}\n")
+
+    let prim_ty = if cull_n > 0u32 { "PFVsMeshPrim" } else { "void" }
+    let mesh_ty = "metal::mesh<PFOutput, $prim_ty, ${spec.max_vertices}u, ${spec.max_primitives}u, metal::topology::${spec.topology.msl_name()}>"
+    let has_res_heap = plan.config.direct_resource_heap
+    let has_smp_heap = plan.config.direct_sampler_heap
+    let has_root = plan.needs_root_buffer() || !shader.resources.is_empty()
+    let mparams: Vec<str> = ["$mesh_ty out_mesh"]
+    if has_res_heap { mparams.push("constant ulong* pf_resources [[buffer(0)]]") }
+    if has_smp_heap { mparams.push("constant ulong* pf_samplers [[buffer(1)]]") }
+    if has_root { mparams.push("constant uint* root [[buffer(${dxil_stages.ROOT_BUFFER_SLOT})]]") }
+    mparams.push("constant PFVsWaveDrawInfo& pf_draw [[buffer(${dxil_stages.UNIFORMS_BUFFER_SLOT})]]")
+    mparams.push("constant PFVertexInputs& ia [[buffer(${dxil_stages.VERTEX_INPUT_BUFFER_SLOT})]]")
+    if uses_view_id { mparams.push("uint pf_view_id [[amplification_id]]") }
+    mparams.push("uint3 pf_group [[threadgroup_position_in_grid]]")
+    mparams.push("uint pf_tid [[thread_index_in_threadgroup]]")
+    for wp in dxil_wave.stage_input_parameters(st.wave_flags) {
+        mparams.push(wp.clone())
+    }
+
+    out.push_str("[[mesh, host_name(\"${spec.entry_name}\"), max_total_threads_per_threadgroup(${spec.threads}u)]]\n")
+    out.push_str("void pf_vs_wave_mesh_main(${join_comma(mparams)}) {\n")
+    if !has_res_heap { out.push_str("  constant ulong* pf_resources = nullptr;\n") }
+    if !has_smp_heap { out.push_str("  constant ulong* pf_samplers = nullptr;\n") }
+    if !has_root { out.push_str("  constant uint* root = nullptr;\n") }
+    out.push_str("  uint pf_inst = pf_group.y;\n")
+    out.push_str("  uint pf_prim_base = pf_group.x * ${spec.max_primitives}u;\n")
+    out.push_str("  uint pf_total_prims = pf_draw.vertexCount / ${spec.verts_per_prim}u;\n")
+    out.push_str("  uint pf_prim_count = (pf_inst < pf_draw.instanceCount && pf_prim_base < pf_total_prims) ? min(${spec.max_primitives}u, pf_total_prims - pf_prim_base) : 0u;\n")
+    out.push_str("  uint pf_vert_count = pf_prim_count * ${spec.verts_per_prim}u;\n")
+    out.push_str("  bool pf_active = pf_tid < pf_vert_count;\n")
+    out.push_str("  uint pf_base_vertex = pf_draw.firstVertex;\n")
+    out.push_str("  uint pf_base_instance = pf_draw.firstInstance;\n")
+    out.push_str("  uint pf_instance = pf_base_instance + pf_inst;\n")
+    out.push_str("  uint pf_vertex = pf_active ? pf_vs_wave_fetch_index(pf_draw, pf_prim_base * ${spec.verts_per_prim}u + pf_tid) : pf_base_vertex;\n")
+    if cull_n > 0u32 {
+        out.push_str("  float pf_cull[${cull_n}u];\n")
+        out.push_str("  for (uint c = 0u; c < ${cull_n}u; ++c) pf_cull[c] = 1.0f;\n")
+    }
+    out.push_str("  PFOutput pf_v = pf_run_vs_wave(${join_comma(call_args)});\n")
+    out.push_str("  if (pf_active) {\n")
+    out.push_str("    out_mesh.set_vertex(pf_tid, pf_v);\n")
+    out.push_str("    out_mesh.set_index(pf_tid, pf_tid);\n")
+    out.push_str("  }\n")
+    if cull_n > 0u32 {
+        out.push_str("  threadgroup float pf_tg_cull[${spec.max_vertices * cull_n}u];\n")
+        out.push_str("  for (uint c = 0u; c < ${cull_n}u; ++c) pf_tg_cull[pf_tid * ${cull_n}u + c] = pf_active ? pf_cull[c] : 1.0f;\n")
+        out.push_str("  threadgroup_barrier(mem_flags::mem_threadgroup);\n")
+        out.push_str("  if (pf_tid < pf_prim_count) {\n")
+        out.push_str("    bool pf_culled = false;\n")
+        out.push_str("    for (uint c = 0u; c < ${cull_n}u; ++c) {\n")
+        out.push_str("      bool pf_all_neg = true;\n")
+        out.push_str("      for (uint k = 0u; k < ${spec.verts_per_prim}u; ++k) {\n")
+        out.push_str("        float pf_d = pf_tg_cull[(pf_tid * ${spec.verts_per_prim}u + k) * ${cull_n}u + c];\n")
+        out.push_str("        if (!(pf_d < 0.0f || isnan(pf_d))) pf_all_neg = false;\n")
+        out.push_str("      }\n")
+        out.push_str("      if (pf_all_neg) { pf_culled = true; break; }\n")
+        out.push_str("    }\n")
+        out.push_str("    out_mesh.set_primitive(pf_tid, PFVsMeshPrim{ pf_culled });\n")
+        out.push_str("  }\n")
+    }
+    out.push_str("  if (pf_tid == 0u) out_mesh.set_primitive_count(pf_prim_count);\n")
+    out.push_str("}\n")
+}

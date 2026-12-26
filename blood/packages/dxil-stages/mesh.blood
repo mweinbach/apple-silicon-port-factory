@@ -894,3 +894,81 @@ pub fn lower_amplification_ir_inst(
         METAL_MAX_OBJECT_CHILD_GROUPS,
     )?
 }
+
+// --- Emulated `[[mesh]]` vertex-pulling for raster VS with wave ops ---
+
+/// Default host-visible Metal entry name for emulated VS-wave `[[mesh]]` lowering.
+pub const VS_WAVE_MESH_ENTRY: str = "pf_vertex_wave_mesh_v1"
+
+/// Per-draw metadata buffer bound at `UNIFORMS_BUFFER_SLOT` for emulated
+/// `[[mesh]]` raster vertex shaders (32 bytes, 8-byte aligned).
+pub const VS_WAVE_DRAW_INFO_MSL: str = r#"#ifndef PF_VS_WAVE_DRAW_INFO_DEFINED
+#define PF_VS_WAVE_DRAW_INFO_DEFINED
+struct PFVsWaveDrawInfo {
+    uint vertexCount;
+    uint instanceCount;
+    uint firstVertex;
+    uint firstInstance;
+    ushort indexType;
+    ushort _pad;
+    uint indexBytes;
+    const device uchar* indices;
+};
+static_assert(sizeof(PFVsWaveDrawInfo) == 32, "vs wave draw info ABI");
+inline uint pf_vs_wave_fetch_index(constant PFVsWaveDrawInfo& draw, uint i) {
+    if (draw.indexType == 0u || draw.indices == nullptr) return draw.firstVertex + i;
+    uint shift = draw.indexType == 1u ? 1u : 2u;
+    if (i >= (draw.indexBytes >> shift)) return 0u;
+    const device uchar* p = draw.indices + (ulong(i) << shift);
+    uint bytes = 1u << shift;
+    if ((ulong(p) & (bytes - 1u)) == 0ul) {
+        return shift == 1u ? uint(*reinterpret_cast<const device ushort*>(p))
+                           : *reinterpret_cast<const device uint*>(p);
+    }
+    uint v = 0u;
+    for (uint j = 0u; j < bytes; ++j) v |= uint(p[j]) << (8u * j);
+    return v;
+}
+#endif
+"#
+
+/// Resolved fixed threadgroup and mesh-output dimensions for one emulated
+/// `[[mesh]]` vertex-pulling raster VS (1 thread per vertex, whole SIMD32 groups).
+@derive(Eq, Show)
+pub struct VsWaveMeshSpec {
+    pub entry_name: str
+    pub topology: MeshTopology
+    pub verts_per_prim: u32
+    pub max_vertices: u32
+    pub max_primitives: u32
+    pub threads: u32
+    pub cull_count: u32
+}
+
+/// Build and validate a `VsWaveMeshSpec` from `entry_name`, optional
+/// `InputTopology` (defaults to `.Triangle`), and scalar `SV_CullDistance` count.
+pub fn vs_wave_mesh_spec(
+    entry_name: str,
+    topo_opt: Option<shader_types.InputTopology>,
+    cull_count: u32,
+) -> VsWaveMeshSpec fails { StageError } {
+    validate_msl_ident(entry_name, "vertex_wave_mesh entry")?
+    if cull_count > 8u32 {
+        fail .Invalid("SV_CullDistance scalar count $cull_count exceeds 8")
+    }
+    let (topology, vpp, max_v, max_p): (MeshTopology, u32, u32, u32) = match topo_opt {
+        .None | .Some(.Triangle) => (.Triangle, 3u32, 96u32, 32u32)
+        .Some(.Line) => (.Line, 2u32, 64u32, 32u32)
+        .Some(.Point) => (.Point, 1u32, 32u32, 32u32)
+        _ => fail .Unsupported("vertex_wave_mesh only supports point, line, or triangle topology")
+    }
+    VsWaveMeshSpec {
+        entry_name: entry_name.clone()
+        topology
+        verts_per_prim: vpp
+        max_vertices: max_v
+        max_primitives: max_p
+        threads: max_v
+        cull_count
+    }
+}

@@ -16,8 +16,8 @@ namespace native_dxil
 // the Metal toolchain is present).
 
 priv const CORPUS_590_TOTAL: u64 = 590u64
-priv const CORPUS_590_OK: u64 = 583u64
-priv const CORPUS_590_UNSUP: u64 = 7u64
+priv const CORPUS_590_OK: u64 = 586u64
+priv const CORPUS_590_UNSUP: u64 = 4u64
 
 priv fn collect_all_590_dxil_files() -> Vec<str> needs { std.sys.Fs } fails { std.sys.IoError } {
     let files: Vec<str> = []
@@ -47,10 +47,7 @@ priv fn is_corpus_pre_hs_vs(path: str) -> bool {
 }
 
 priv fn is_expected_core_unsup(path: str) -> bool {
-    path.ends_with("/extension_sized.dxil")
-        || path.ends_with("/gather_raw.dxil")
-        || path.ends_with("/vertex_wave.dxil")
-        || path.ends_with("/geometry/HeapWrite.dxil")
+    path.ends_with("/geometry/HeapWrite.dxil")
         || path.ends_with("/typed_residency.dxil")
         || path.ends_with("/split_sync.dxil")
         || path.ends_with("/include_helpers.dxil")
@@ -114,6 +111,24 @@ priv fn translate_corpus_fixture(path: str, data: [u8]) -> CorpusOutcome {
         if is_corpus_pre_hs_vs(path) {
             req.options.input_topology = .Some(.Patch)
         }
+        return match (try translate(req)) {
+            .Ok(t) => .Ok(t.msl)
+            .Err(.Unsupported(m)) => .Unsupported(m)
+            .Err(.Invalid(m)) => .Invalid(m)
+        }
+    }
+    if path.ends_with("/extension_sized.dxil") {
+        let req = CompileRequest.strict(data)
+        req.options.nvapi_ext_slot = .NoneRegistered
+        return match (try translate(req)) {
+            .Ok(t) => .Ok(t.msl)
+            .Err(.Unsupported(m)) => .Unsupported(m)
+            .Err(.Invalid(m)) => .Invalid(m)
+        }
+    }
+    if path.ends_with("/vertex_wave.dxil") {
+        let req = CompileRequest.strict(data)
+        req.options.vertex_wave_mesh = true
         return match (try translate(req)) {
             .Ok(t) => .Ok(t.msl)
             .Err(.Unsupported(m)) => .Unsupported(m)
@@ -213,7 +228,7 @@ test "corpus_590 translates all 590 tracked dxil fixtures with exact locked coun
                 }
             }
         }
-        assert core_ok == 385u64
+        assert core_ok == 388u64
         assert core_unsup == CORPUS_590_UNSUP
         assert d3d12_ok == 180u64
         assert replay_ok == 11u64
@@ -222,6 +237,13 @@ test "corpus_590 translates all 590 tracked dxil fixtures with exact locked coun
         assert lib_count == 11u64
         assert emu_vs_ok == 9u64
         assert emu_vs_unsup == 1u64
+
+        // Negative controls: unlabeled `extension_sized.dxil` (Unknown provenance)
+        // and native `[[vertex]]` `vertex_wave.dxil` remain strictly rejected.
+        let ext_b = std.sys.Fs.read("../crates/dxil-metal/src/native_dxil/fixtures/extension_sized.dxil")?
+        assert (try translate_strict(ext_b)) is .Err(.Unsupported(m)) && m.contains("unknown extension slot")
+        let vw_b = std.sys.Fs.read("../crates/dxil-metal/src/native_dxil/fixtures/vertex_wave.dxil")?
+        assert (try translate_strict(vw_b)) is .Err(.Unsupported(m)) && m.contains("wave")
 
         // External pre-HS VS without SV_Position remain rejected in default raster mode.
         for neg_vs in [
@@ -251,26 +273,203 @@ test "corpus_590 translates all 590 tracked dxil fixtures with exact locked coun
     }
 }
 
-test "corpus_590 compiles all 583 ok MSL outputs on Metal 4 (shard 0/4)" {
+test "corpus_590 compiles all 586 ok MSL outputs on Metal 4 (shard 0/4)" {
     provide { std.sys.SystemFs, std.sys.SystemProcess, std.sys.SystemEnv } {
         run_corpus_590_metal_shard(0u64, 4u64)?
     }
 }
 
-test "corpus_590 compiles all 583 ok MSL outputs on Metal 4 (shard 1/4)" {
+test "corpus_590 compiles all 586 ok MSL outputs on Metal 4 (shard 1/4)" {
     provide { std.sys.SystemFs, std.sys.SystemProcess, std.sys.SystemEnv } {
         run_corpus_590_metal_shard(1u64, 4u64)?
     }
 }
 
-test "corpus_590 compiles all 583 ok MSL outputs on Metal 4 (shard 2/4)" {
+test "corpus_590 compiles all 586 ok MSL outputs on Metal 4 (shard 2/4)" {
     provide { std.sys.SystemFs, std.sys.SystemProcess, std.sys.SystemEnv } {
         run_corpus_590_metal_shard(2u64, 4u64)?
     }
 }
 
-test "corpus_590 compiles all 583 ok MSL outputs on Metal 4 (shard 3/4)" {
+test "corpus_590 compiles all 586 ok MSL outputs on Metal 4 (shard 3/4)" {
     provide { std.sys.SystemFs, std.sys.SystemProcess, std.sys.SystemEnv } {
         run_corpus_590_metal_shard(3u64, 4u64)?
+    }
+}
+
+priv fn w25_val(mut sh: dxil_parse.Shader, ty: dxil_parse.Ty, move data: dxil_parse.Data) -> u64 {
+    let id = sh.values.len()
+    sh.values.push(dxil_parse.Value { ty, data: move data })
+    id
+}
+
+priv fn w25_inst(i: u64, result: Option<u64>, move op: dxil_parse.Op, move args: Vec<u64>) -> dxil_parse.Inst {
+    dxil_parse.Inst { loc: dxil_parse.Location { block: 0u64, instruction: i }, result, op: move op, args: move args }
+}
+
+priv fn w25_sig(
+    id: u32,
+    name: str,
+    index: u32,
+    sem: dxil_parse.SignatureSemantic,
+    comp: dxil_parse.SignatureComponent,
+    width: u32,
+    interp: dxil_parse.InterpolationMode,
+    register: u32,
+    mask: u32,
+) -> dxil_parse.SignatureField {
+    dxil_parse.SignatureField { id, row: 0u32, name: name.clone(), index, semantic: sem, component: comp, width, interpolation: interp, register, mask }
+}
+
+test "w25 wave b sm6x intrinsics and semantics compile live on Metal 4" {
+    provide { std.sys.SystemFs, std.sys.SystemProcess, std.sys.SystemEnv } {
+        let cs = dxil_parse.Shader.new()
+        cs.entry = "Main"
+        cs.threads = [1u32, 1u32, 1u32]
+        cs.native_16bit = true
+        cs.wave = dxil_parse.WaveContext { profile: .Some(dxbc_core.ProgramInfo { kind: .Compute, major: 6u8, minor: 6u8, dxil_version: 0x106u32 }), size: .None, declared: false }
+        let fd2 = w25_val(mut cs, .Other, .Function("dx.op.dot2AddHalf.f32"))
+        let fd4 = w25_val(mut cs, .Other, .Function("dx.op.dot4AddPacked.i32"))
+        let funp = w25_val(mut cs, .Other, .Function("dx.op.unpack4x8.i32"))
+        let fpk = w25_val(mut cs, .Other, .Function("dx.op.pack4x8.i32"))
+        let f1 = w25_val(mut cs, dxil_parse.FLOAT, .Bits(0x3F80_0000u64))
+        let h1 = w25_val(mut cs, dxil_parse.MIN_FLOAT, .Bits(0x3F80_0000u64))
+        let ua = w25_val(mut cs, dxil_parse.UINT, .Bits(0x0102_0304u64))
+        let b1 = w25_val(mut cs, dxil_parse.BYTE, .Bits(1u64))
+        let b2 = w25_val(mut cs, dxil_parse.BYTE, .Bits(2u64))
+        let rd2 = w25_val(mut cs, dxil_parse.FLOAT, .Result)
+        let rd4i = w25_val(mut cs, dxil_parse.UINT, .Result)
+        let rd4u = w25_val(mut cs, dxil_parse.UINT, .Result)
+        let runp = w25_val(mut cs, .Mask, .Result)
+        let re0 = w25_val(mut cs, dxil_parse.UINT, .Result)
+        let rpk = w25_val(mut cs, dxil_parse.UINT, .Result)
+        let _ = (rd2, rpk)
+        cs.blocks = [dxil_parse.Block {
+            code: [
+                w25_inst(0, .Some(rd2), .Dx { opcode: 162u32, callee: fd2 }, [f1, h1, h1, h1, h1]),
+                w25_inst(1, .Some(rd4i), .Dx { opcode: 163u32, callee: fd4 }, [ua, ua, ua]),
+                w25_inst(2, .Some(rd4u), .Dx { opcode: 164u32, callee: fd4 }, [ua, ua, ua]),
+                w25_inst(3, .Some(runp), .Dx { opcode: 219u32, callee: funp }, [b1, ua]),
+                w25_inst(4, .Some(re0), .Extract(0u32), [runp]),
+                w25_inst(5, .Some(rpk), .Dx { opcode: 220u32, callee: fpk }, [b2, re0, rd4i, rd4u, ua]),
+            ]
+            exit: .Return
+        }]
+        let cs_p = dxil_bind.plan_shader(cs, .None, shader_types.CompileOptions.default())?
+        let cs_msl = dxil_emit.emit_shader(cs, cs_p, dxil_bind.OptHints.empty(), cs_p.config)?.msl
+
+        let vs = dxil_parse.Shader.new()
+        vs.entry = "VSMain"
+        vs.wave = dxil_parse.WaveContext { profile: .Some(dxbc_core.ProgramInfo { kind: .Vertex, major: 6u8, minor: 6u8, dxil_version: 0x106u32 }), size: .None, declared: false }
+        vs.graphics = .Some(dxil_parse.GraphicsInterface {
+            vertex: true, early_depth: false, inputs: []
+            outputs: [
+                w25_sig(0u32, "SV_Position", 0u32, .Position, .Float, 4u32, .Undefined, 0u32, 15u32),
+                w25_sig(1u32, "SV_ClipDistance", 0u32, .ClipDistance, .Float, 3u32, .Undefined, 1u32, 7u32),
+            ]
+        })
+        let vfv = w25_val(mut vs, .Other, .Function("dx.op.viewID.i32"))
+        let vfs = w25_val(mut vs, .Other, .Function("dx.op.storeOutput.f32"))
+        let vu0 = w25_val(mut vs, dxil_parse.UINT, .Bits(0u64))
+        let vu1 = w25_val(mut vs, dxil_parse.UINT, .Bits(1u64))
+        let vb0 = w25_val(mut vs, dxil_parse.BYTE, .Bits(0u64))
+        let vb1 = w25_val(mut vs, dxil_parse.BYTE, .Bits(1u64))
+        let vb2 = w25_val(mut vs, dxil_parse.BYTE, .Bits(2u64))
+        let vb3 = w25_val(mut vs, dxil_parse.BYTE, .Bits(3u64))
+        let vf1 = w25_val(mut vs, dxil_parse.FLOAT, .Bits(0x3F80_0000u64))
+        let vvid = w25_val(mut vs, dxil_parse.UINT, .Result)
+        let vflt = w25_val(mut vs, dxil_parse.FLOAT, .Result)
+        vs.blocks = [dxil_parse.Block {
+            code: [
+                w25_inst(0, .Some(vvid), .Dx { opcode: 138u32, callee: vfv }, []),
+                w25_inst(1, .Some(vflt), .Cast(5u32), [vvid]),
+                w25_inst(2, .None, .Dx { opcode: 5u32, callee: vfs }, [vu0, vu0, vb0, vflt]),
+                w25_inst(3, .None, .Dx { opcode: 5u32, callee: vfs }, [vu0, vu0, vb1, vf1]),
+                w25_inst(4, .None, .Dx { opcode: 5u32, callee: vfs }, [vu0, vu0, vb2, vf1]),
+                w25_inst(5, .None, .Dx { opcode: 5u32, callee: vfs }, [vu0, vu0, vb3, vf1]),
+                w25_inst(6, .None, .Dx { opcode: 5u32, callee: vfs }, [vu1, vu0, vb0, vf1]),
+                w25_inst(7, .None, .Dx { opcode: 5u32, callee: vfs }, [vu1, vu0, vb1, vf1]),
+                w25_inst(8, .None, .Dx { opcode: 5u32, callee: vfs }, [vu1, vu0, vb2, vflt]),
+            ]
+            exit: .Return
+        }]
+        let vs_p = dxil_bind.plan_shader(vs, .None, shader_types.CompileOptions.default())?
+        let vs_msl = dxil_emit.emit_shader(vs, vs_p, dxil_bind.OptHints.empty(), vs_p.config)?.msl
+
+        let cvs = vs.clone()
+        if cvs.graphics is .Some(g) {
+            let g2 = g.clone()
+            g2.outputs[1] = w25_sig(1u32, "SV_CullDistance", 0u32, .CullDistance, .Float, 3u32, .Undefined, 1u32, 7u32)
+            cvs.graphics = .Some(g2)
+        }
+        let vwm_opts = shader_types.CompileOptions.default()
+        vwm_opts.vertex_wave_mesh = true
+        let cvs_p = dxil_bind.plan_shader(cvs, .None, vwm_opts)?
+        let cvs_msl = dxil_emit.emit_shader(cvs, cvs_p, dxil_bind.OptHints.empty(), cvs_p.config)?.msl
+
+        let ps = dxil_parse.Shader.new()
+        ps.entry = "PSMain"
+        ps.wave = dxil_parse.WaveContext { profile: .Some(dxbc_core.ProgramInfo { kind: .Pixel, major: 6u8, minor: 6u8, dxil_version: 0x106u32 }), size: .None, declared: false }
+        ps.graphics = .Some(dxil_parse.GraphicsInterface {
+            vertex: false, early_depth: false
+            inputs: [
+                w25_sig(0u32, "SV_Barycentrics", 0u32, .Barycentrics, .Float, 3u32, .CenterNoPerspective, std.u32.MAX, 7u32),
+                w25_sig(1u32, "SV_ClipDistance", 0u32, .ClipDistance, .Float, 3u32, .CenterPerspective, 0u32, 7u32),
+            ]
+            outputs: [
+                w25_sig(0u32, "SV_Target", 0u32, .Target, .Float, 4u32, .Undefined, 0u32, 15u32),
+                w25_sig(1u32, "SV_StencilRef", 0u32, .StencilRef, .Uint, 1u32, .Undefined, std.u32.MAX, 1u32),
+            ]
+        })
+        let pfl = w25_val(mut ps, .Other, .Function("dx.op.loadInput.f32"))
+        let pfv = w25_val(mut ps, .Other, .Function("dx.op.viewID.i32"))
+        let pfsf = w25_val(mut ps, .Other, .Function("dx.op.storeOutput.f32"))
+        let pfsu = w25_val(mut ps, .Other, .Function("dx.op.storeOutput.i32"))
+        let pu0 = w25_val(mut ps, dxil_parse.UINT, .Bits(0u64))
+        let pu1 = w25_val(mut ps, dxil_parse.UINT, .Bits(1u64))
+        let pud = w25_val(mut ps, dxil_parse.UINT, .Undef)
+        let pb0 = w25_val(mut ps, dxil_parse.BYTE, .Bits(0u64))
+        let pb1 = w25_val(mut ps, dxil_parse.BYTE, .Bits(1u64))
+        let pb2 = w25_val(mut ps, dxil_parse.BYTE, .Bits(2u64))
+        let pb3 = w25_val(mut ps, dxil_parse.BYTE, .Bits(3u64))
+        let pr0 = w25_val(mut ps, dxil_parse.FLOAT, .Result)
+        let pr1 = w25_val(mut ps, dxil_parse.FLOAT, .Result)
+        let pr2 = w25_val(mut ps, dxil_parse.UINT, .Result)
+        ps.blocks = [dxil_parse.Block {
+            code: [
+                w25_inst(0, .Some(pr0), .Dx { opcode: 4u32, callee: pfl }, [pu0, pu0, pb0, pud]),
+                w25_inst(1, .Some(pr1), .Dx { opcode: 4u32, callee: pfl }, [pu1, pu0, pb2, pud]),
+                w25_inst(2, .Some(pr2), .Dx { opcode: 138u32, callee: pfv }, []),
+                w25_inst(3, .None, .Dx { opcode: 5u32, callee: pfsf }, [pu0, pu0, pb0, pr0]),
+                w25_inst(4, .None, .Dx { opcode: 5u32, callee: pfsf }, [pu0, pu0, pb1, pr1]),
+                w25_inst(5, .None, .Dx { opcode: 5u32, callee: pfsf }, [pu0, pu0, pb2, pr0]),
+                w25_inst(6, .None, .Dx { opcode: 5u32, callee: pfsf }, [pu0, pu0, pb3, pr1]),
+                w25_inst(7, .None, .Dx { opcode: 5u32, callee: pfsu }, [pu1, pu0, pb0, pr2]),
+            ]
+            exit: .Return
+        }]
+        let ps_p = dxil_bind.plan_shader(ps, .None, shader_types.CompileOptions.default())?
+        let ps_msl = dxil_emit.emit_shader(ps, ps_p, dxil_bind.OptHints.empty(), ps_p.config)?.msl
+        assert !cs_msl.is_empty() && !vs_msl.is_empty() && !cvs_msl.is_empty() && !ps_msl.is_empty()
+
+        let require_metal = std.sys.Env.var_non_empty("DXIL_REQUIRE_METAL") is .Some(v) && v != "0"
+        let .Some(metal_bin) = find_metal_compiler() else {
+            if require_metal { std.r#test.fail_msg("DXIL_REQUIRE_METAL=1 but metal compiler missing") }
+            return
+        }
+        let compiled: u64 = 0u64
+        std.r#test.with_temp_dir("native-dxil-w25b-") { dir =>
+            let src_path = std.path.join(dir, "w25b.metal")
+            let labels = ["w25b_cs_alu", "w25b_vs_clip_vid", "w25b_vs_cull_mesh", "w25b_ps_bary_stencil_vid"]
+            let sources = [cs_msl, vs_msl, cvs_msl, ps_msl]
+            for i in 0u64..labels.len() {
+                let (ok_m, err_m) = compile_msl_on_metal(metal_bin, src_path, sources[i])?
+                if !ok_m {
+                    std.r#test.fail_msg("metal4.0 compile failed for ${labels[i]}: $err_m")
+                }
+                compiled += 1u64
+            }
+        }?
+        assert compiled == 4u64
     }
 }

@@ -1227,3 +1227,56 @@ test "emu_vs check_repeatable rejects side effects and relaxes stage_in_mode" {
     assert ps_plan.access[1].read && ps_plan.access[1].sampler_lod == .Implicit
     assert shader_uses_derivatives(ps)
 }
+
+test "w25 wave b raw_bit_view descriptor contract and nvapi provenance" {
+    // 1. `raw_bit_view` descriptor contract: requires TEXTURE_META_RAW_BIT_VIEW tag;
+    //    ordinary texture descriptor must be rejected when raw_bit_view == true, and
+    //    raw-bit-tagged descriptor must be rejected when raw_bit_view == false.
+    let raw_acc = ResourceAccess {
+        class: .Srv
+        space: 0u32
+        register: 0u32
+        kind: .Texture2d { component: 5u32 }
+        binding: .Table { offset: 0u32, index: 0u32 }
+        count: .Some(1u32)
+        index_value: .None
+        root_index: .None
+        nonuniform: false
+        flags: 0u32
+        read: true
+        write: false
+        atomic: false
+        globally_coherent: false
+        counter: false
+        raw_bit_view: true
+        sampled: true
+        texel_load: false
+        comparison: false
+        zero_bias: false
+        sampler_lod: .Unknown
+        instruction_clamp: .None
+    }
+    let ord_slot = dxbc_core.DescriptorTableEntry.texture(42u64, 0.0f32, 0u32)
+    let raw_slot = dxbc_core.DescriptorTableEntry.texture(42u64, 0.0f32, TEXTURE_META_RAW_BIT_VIEW)
+    assert (try check_descriptor_slot(raw_acc, ord_slot)) is .Err(.Unsupported(_))
+    check_descriptor_slot(raw_acc, raw_slot)?
+
+    let ord_acc = raw_acc.clone()
+    ord_acc.raw_bit_view = false
+    check_descriptor_slot(ord_acc, ord_slot)?
+    assert (try check_descriptor_slot(ord_acc, raw_slot)) is .Err(.Unsupported(_))
+
+    // 2. NVAPI tri-state provenance on 256-byte counter UAVs.
+    let u256: dxil_parse.ResourceKind = .Structured { stride: 256u32 }
+    let cf = UavFlags { globally_coherent: false, counter: true }
+    assert (try check_uav_properties(.Uav, u256, cf, 0u32, 0u32, .Some(1u32), .Unknown))
+        is .Err(.Unsupported(_))
+    check_uav_properties(.Uav, u256, cf, 0u32, 0u32, .Some(1u32), .NoneRegistered)?
+    assert (try check_uav_properties(.Uav, u256, cf, 0u32, 0u32, .Some(4u32), .Registered { slot: 2u32, space: 0u32 }))
+        is .Err(.Unsupported(_))
+    check_uav_properties(.Uav, u256, cf, 0u32, 0u32, .Some(4u32), .Registered { slot: 4u32, space: 0u32 })?
+    // Direct-heap (u32.MAX, u32.MAX) stays rejected when any slot is registered.
+    assert (try check_uav_properties(.Uav, u256, cf, std.u32.MAX, std.u32.MAX, .None, .Registered { slot: 7u32, space: 99u32 }))
+        is .Err(.Unsupported(_))
+    check_uav_properties(.Uav, u256, cf, std.u32.MAX, std.u32.MAX, .None, .NoneRegistered)?
+}

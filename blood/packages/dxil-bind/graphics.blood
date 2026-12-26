@@ -255,6 +255,7 @@ priv fn validate_signature_list(
     let ids: Set<(u32, u32)> = Set.new()
     let attrs: Set<u8> = Set.new()
     let occupied: [u32; 32] = [0u32; 32]
+    let clip_cull_scalars: u32 = 0u32
     for f in fields {
         let upper = std.text.ascii_upper_str(f.name)
         if f.width < 1u32 || f.width > 4u32 {
@@ -278,37 +279,59 @@ priv fn validate_signature_list(
             }
             .Varying => (vertex && !is_input) || (!vertex && is_input)
             .VertexId | .InstanceId => vertex && is_input
-            .Position | .Layer | .Viewport => vertex != is_input
-            .PrimitiveId | .SampleIndex | .FrontFace => !vertex && is_input
-            .Coverage | .Depth(_) => !vertex && !is_input
+            .Position | .Layer | .Viewport | .ClipDistance | .CullDistance => vertex != is_input
+            .PrimitiveId | .SampleIndex | .FrontFace | .Barycentrics => !vertex && is_input
+            .Coverage | .Depth(_) | .StencilRef => !vertex && !is_input
             .Target => !vertex && !is_input && f.index < 8u32
         }
         if !stage_ok {
             fail .Invalid("semantic $upper${f.index} invalid for this stage direction")
         }
-        let is_indexed = f.semantic is .Attribute(_) || f.semantic == .Varying || f.semantic == .Target
+        let is_indexed = f.semantic is .Attribute(_)
+            || f.semantic == .Varying
+            || f.semantic == .Target
+            || f.semantic == .ClipDistance
+            || f.semantic == .CullDistance
         let shape_ok: bool = match f.semantic {
             .Attribute(_) | .Varying | .Target => true
             .Position => f.width == 4u32 && f.component == .Float
+            .ClipDistance | .CullDistance => f.component == .Float
+            .Barycentrics => f.width == 3u32 && f.component == .Float
             .Depth(_) => f.width == 1u32 && f.component == .Float
             _ => f.width == 1u32 && f.component == .Uint
         }
         if !shape_ok || (!is_indexed && f.index != 0u32) {
             fail .Unsupported("$upper${f.index} signature type or index")
         }
+        if f.semantic == .ClipDistance || f.semantic == .CullDistance {
+            clip_cull_scalars += f.width
+            if clip_cull_scalars > 8u32 {
+                fail .Invalid("combined SV_ClipDistance/SV_CullDistance exceeds 8 scalar components")
+            }
+        }
         if !vertex && is_input {
             if f.semantic == .Position && f.interpolation != .CenterNoPerspective {
                 fail .Unsupported("SV_Position requires center_no_perspective interpolation")
             }
-            if f.semantic == .Varying {
+            if f.semantic == .Barycentrics
+                && (f.interpolation == .Undefined || f.interpolation == .Flat)
+            {
+                fail .Invalid("SV_Barycentrics requires a perspective or noperspective interpolation mode")
+            }
+            if f.semantic == .Varying || f.semantic == .ClipDistance || f.semantic == .CullDistance {
                 if f.interpolation == .Undefined || (f.component != .Float && f.interpolation != .Flat) {
                     fail .Invalid("$upper fragment interpolation ${std.text.show(f.interpolation)}")
                 }
             }
         }
-        let is_special = f.semantic is .Depth(_) || f.semantic == .Coverage || f.semantic == .SampleIndex
+        let is_special = f.semantic is .Depth(_)
+            || f.semantic == .Coverage
+            || f.semantic == .SampleIndex
+            || f.semantic == .StencilRef
+            || f.semantic == .Barycentrics
         if is_special {
-            if f.register != std.u32.MAX || f.mask != 1u32 {
+            let want_mask = (1u32 << f.width) - 1u32
+            if f.register != std.u32.MAX || f.mask != want_mask {
                 fail .Invalid("allocated special semantic $upper")
             }
         } else {
@@ -390,6 +413,8 @@ priv fn validate_packed_direction(
         let sys: u32 = match f.semantic {
             .Attribute(_) | .Varying => 0u32
             .Position => 1u32
+            .ClipDistance => 2u32
+            .CullDistance => 3u32
             .Layer => 4u32
             .Viewport => 5u32
             .VertexId => 6u32
@@ -397,11 +422,13 @@ priv fn validate_packed_direction(
             .InstanceId => 8u32
             .FrontFace => 9u32
             .SampleIndex => 10u32
+            .Barycentrics => 23u32
             .Target => 64u32
             .Depth(.Any) => 65u32
             .Coverage => 66u32
             .Depth(.Greater) => 67u32
             .Depth(.Less) => 68u32
+            .StencilRef => 69u32
         }
         if !seen.insert((f.id, f.row))
             || param.system_value_type != sys
@@ -508,6 +535,7 @@ pub fn project_outputs(
             .Depth(.Less) => outputs.depth = .LessEqual
             .Depth(.Greater) => outputs.depth = .GreaterEqual
             .Coverage => outputs.coverage = true
+            .StencilRef => {}
             other => fail .Unsupported("pixel output ${std.text.show(other)}")
         }
     }
@@ -559,6 +587,7 @@ pub fn standalone_outputs(
             .Depth(.Less) => outputs.depth = .LessEqual
             .Depth(.Greater) => outputs.depth = .GreaterEqual
             .Coverage => outputs.coverage = true
+            .StencilRef => {}
             other => fail .Unsupported("pixel output ${std.text.show(other)}")
         }
     }
@@ -927,9 +956,11 @@ pub fn graphics_stage_info(
     opts: shader_types.CompileOptions,
 ) -> shader_types.StageInfo fails { BindError } {
     let emu_vs = g.vertex && opts.geometry_tessellation_emulation
+    let wave_mesh_vs = g.vertex && opts.vertex_wave_mesh
     if (opts.geometry_tessellation_emulation && !emu_vs)
-        || (opts.input_topology.is_some() && !emu_vs)
-        || (opts.stage_in_mode != .MetalVertexFetch && !emu_vs)
+        || (opts.vertex_wave_mesh && (!wave_mesh_vs || emu_vs || opts.native_ordered_routing))
+        || (opts.input_topology.is_some() && !emu_vs && !wave_mesh_vs)
+        || (opts.stage_in_mode != .MetalVertexFetch && !emu_vs && !wave_mesh_vs)
         || opts.dual_source_blending == .ForceEnabled
         || opts.depth_feedback == .ForceEnabled
         || (g.vertex && opts.sample_mask.is_some())

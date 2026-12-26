@@ -55,6 +55,14 @@ pub fn math_signature(op: u32) -> Option<MathSig> {
         .Some(MathSig { family: "legacyF32ToF16", ret: UINT, params: [FLOAT] })
     } else if op == 131u32 {
         .Some(MathSig { family: "legacyF16ToF32", ret: FLOAT, params: [UINT] })
+    } else if op == 162u32 {
+        .Some(MathSig { family: "dot2AddHalf.f32", ret: FLOAT, params: [FLOAT, MIN_FLOAT, MIN_FLOAT, MIN_FLOAT, MIN_FLOAT] })
+    } else if op == 163u32 || op == 164u32 {
+        .Some(MathSig { family: "dot4AddPacked.i32", ret: UINT, params: [UINT, UINT, UINT] })
+    } else if op == 219u32 {
+        .Some(MathSig { family: "unpack4x8.i32", ret: .Mask, params: [BYTE, UINT] })
+    } else if op == 220u32 {
+        .Some(MathSig { family: "pack4x8.i32", ret: UINT, params: [BYTE, UINT, UINT, UINT, UINT] })
     } else {
         .None
     }
@@ -225,8 +233,14 @@ priv fn uav_increment(ir: Shader, inst: Inst) -> bool fails { DxilParseError } {
     }
 }
 
-priv fn uav_check_usage(r: ResourceUsage) fails { DxilParseError } {
-    uav_check(r.class, r.kind, r.globally_coherent, r.counter)?
+priv fn uav_check_usage(
+    r: ResourceUsage,
+    sp: u32 = std.u32.MAX,
+    reg: u32 = std.u32.MAX,
+    up: Option<u32> = .None,
+    prov: shader_types.NvapiExtSlotProvenance = .Unknown,
+) fails { DxilParseError } {
+    uav_check(r.class, r.kind, r.globally_coherent, r.counter, sp, reg, up, prov)?
     if r.globally_coherent && r.kind.texture_component() is .Some(comp) {
         if r.atomic && ((comp != 4u32 && comp != 5u32) || !r.read || !r.write || r.sampled) {
             fail .Invalid("device-coherent texture atomic needs a read/write integer UAV")
@@ -278,6 +292,7 @@ pub fn properties_check(r: ResourceUsage, basic: u32, detail: u32) fails { DxilP
 pub fn properties_direct(
     basic: u32,
     detail: u32,
+    prov: shader_types.NvapiExtSlotProvenance = .Unknown,
 ) -> (dxbc_core.DescriptorRangeType, ResourceKind) fails { DxilParseError } {
     if (basic & (~0x1FFFFu32)) != 0u32 {
         fail .Invalid("reserved direct heap annotation bits")
@@ -331,7 +346,7 @@ pub fn properties_direct(
         detail
     }
     let kind = view_kind(class, shape, eff_detail)?
-    uav_check(class, kind, (basic & (1u32 << 14)) != 0u32, (basic & (1u32 << 15)) != 0u32)?
+    uav_check(class, kind, (basic & (1u32 << 14)) != 0u32, (basic & (1u32 << 15)) != 0u32, std.u32.MAX, std.u32.MAX, .None, prov)?
     (class, kind)
 }
 
@@ -450,7 +465,7 @@ priv fn arrays_verify(
                 idx
             }
             .Heap { sampler, nonuniform } => {
-                let (class, kind) = properties_direct(basic, detail)?
+                let (class, kind) = properties_direct(basic, detail, plan.nvapi_prov)?
                 if sampler != (class == .Sampler) {
                     fail .Invalid("annotation disagrees with selected heap")
                 }
@@ -1127,6 +1142,7 @@ priv fn wave_verify(
     op: u32,
     name: str,
     ty: Ty,
+    allow_vertex_waves: bool = false,
 ) fails { DxilParseError } {
     let .Some(profile) = ir.wave.profile else {
         fail .Unsupported("missing wave stage context")
@@ -1134,7 +1150,7 @@ priv fn wave_verify(
     if (profile.kind == .Mesh || profile.kind == .Amplification) && profile.minor < 5u8 {
         fail .Invalid("mesh and amplification waves require SM 6.5")
     }
-    if !wave_group_stage(profile.kind) && profile.kind != .Pixel {
+    if !wave_group_stage(profile.kind) && profile.kind != .Pixel && !(allow_vertex_waves && profile.kind == .Vertex) {
         fail .Unsupported("wave semantics for ${std.text.show(profile.kind)}")
     }
     let a = inst.args

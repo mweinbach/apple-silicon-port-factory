@@ -462,6 +462,8 @@ priv fn compile_options_from_config(
     opts.int_rt_mask = cfg.int_rt_mask
     opts.sample_mask = cfg.sample_mask
     opts.geometry_tessellation_emulation = cfg.geometry_tessellation_emulation
+    opts.nvapi_ext_slot = cfg.nvapi_ext_slot
+    opts.vertex_wave_mesh = cfg.vertex_wave_mesh
     if cfg.stage_in_separate {
         opts.stage_in_mode = .SeparateFunction
     }
@@ -621,12 +623,12 @@ priv fn verify_after_pass(
     mut hints: dxil_bind.OptHints,
 ) -> dxil_bind.BindingPlan fails { OptError } {
     let rflags = effective_root_flags(root_sig, cfg)
-    let vp = match (try dxil_parse.verify_ordinary_with_targets(shader, rflags, .Deferred)) {
+    let vp = match (try dxil_parse.verify_ordinary_with_targets(shader, rflags, .Deferred, cfg.vertex_wave_mesh, cfg.nvapi_ext_slot)) {
         .Ok(p) => move p
         .Err(e) => fail OptError.Invalid("verification after $pass_name: ${e.message()}")
     }
     if vp.undef_phi_edges.is_empty() {
-        match (try dxil_parse.verify_check_with_targets(shader, rflags, .Deferred)) {
+        match (try dxil_parse.verify_check_with_targets(shader, rflags, .Deferred, cfg.vertex_wave_mesh, cfg.nvapi_ext_slot)) {
             .Ok(_) => {}
             .Err(e) => fail OptError.Invalid("verification after $pass_name: ${e.message()}")
         }
@@ -668,7 +670,7 @@ pub fn optimize_shader(
     let rflags = effective_root_flags(root_sig, cfg)
 
     // 1. Validate baseline IR (catches non-PHI live undefs and CFG/SSA issues).
-    match (try dxil_parse.verify_ordinary_with_targets(cur_shader, rflags, .Deferred)) {
+    match (try dxil_parse.verify_ordinary_with_targets(cur_shader, rflags, .Deferred, cfg.vertex_wave_mesh, cfg.nvapi_ext_slot)) {
         .Ok(_) => {}
         .Err(e) => fail OptError.from_parse(e)
     }
@@ -846,7 +848,7 @@ pub fn analyze_hints(
     cfg: dxil_bind.StageEmitConfig,
     passes: Passes,
 ) -> dxil_bind.OptHints fails { OptError } {
-    match (try dxil_parse.verify_ordinary_with_targets(shader, cfg.root_flags, .Deferred)) {
+    match (try dxil_parse.verify_ordinary_with_targets(shader, cfg.root_flags, .Deferred, cfg.vertex_wave_mesh, cfg.nvapi_ext_slot)) {
         .Ok(_) => {}
         .Err(e) => fail OptError.from_parse(e)
     }
