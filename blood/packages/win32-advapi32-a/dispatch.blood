@@ -295,9 +295,34 @@ pub fn export_id_from_va(base: u64, stride: u64, va: u64) -> Option<u32> {
     .Some(idx.to_u32())
 }
 
-/// True iff `va` lies on a valid aligned slot in `[DISPATCH_BASE, DISPATCH_END)`.
+/// Exact case-sensitive names of the 7 ETW/EventLog replacement `.FnPtr` exports
+/// registered at `DISPATCH_BASE + REPLACEMENT_BASE_OFFSET + i * DISPATCH_STRIDE`.
+pub const REPLACEMENT_NAMES: [str; 7] = [
+    "EventRegister"
+    "EventUnregister"
+    "EventSetInformation"
+    "EventWriteTransfer"
+    "RegisterEventSourceW"
+    "DeregisterEventSource"
+    "ReportEventW"
+]
+
+priv fn replacement_id_from_va(base: u64, stride: u64, va: u64) -> Option<u32> {
+    if base == 0u64 || stride == 0u64 { return .None }
+    let .Some(rbase) = checked_add64(base, REPLACEMENT_BASE_OFFSET) else { return .None }
+    if va < rbase { return .None }
+    let delta = va - rbase
+    if (delta % stride) != 0u64 { return .None }
+    let idx = delta / stride
+    if idx >= REPLACEMENT_COUNT { return .None }
+    .Some(idx.to_u32())
+}
+
+/// True iff `va` lies on a valid aligned slot in `[DISPATCH_BASE, DISPATCH_END)`
+/// or on one of the 7 ETW/EventLog replacement VAs.
 pub fn is_dispatch_va(va: u64) -> bool {
-    export_id_from_va(DISPATCH_BASE, DISPATCH_STRIDE, va).is_some()
+    replacement_id_from_va(DISPATCH_BASE, DISPATCH_STRIDE, va).is_some()
+        || export_id_from_va(DISPATCH_BASE, DISPATCH_STRIDE, va).is_some()
 }
 
 /// Register the 46 pure external forwarders on `advapi32.dll`.
@@ -327,9 +352,33 @@ pub fn register_exports_at(
     EXPORT_COUNT + fwds
 }
 
-/// Register all 203 `.FnPtr` exports at `(DISPATCH_BASE, DISPATCH_STRIDE)` plus 46 `.Forward`s.
+/// Register the 7 ETW/EventLog replacement `.FnPtr` exports at
+/// `base + REPLACEMENT_BASE_OFFSET + i * stride`, skipping any pre-existing
+/// direct entry on `advapi32.dll`.
+pub fn register_etw_eventlog_replacements(
+    mut reg: win32_abi_core.DllRegistry,
+    base: u64,
+    stride: u64,
+) -> u64 {
+    if base == 0u64 || stride == 0u64 { return 0u64 }
+    let .Some(rbase) = checked_add64(base, REPLACEMENT_BASE_OFFSET) else { return 0u64 }
+    let .Some(rspan) = checked_mul64(REPLACEMENT_COUNT, stride) else { return 0u64 }
+    if checked_add64(rbase, rspan).is_none() { return 0u64 }
+    let added = 0u64
+    for i in 0u64..REPLACEMENT_COUNT {
+        let name = REPLACEMENT_NAMES[i]
+        if reg.contains_direct(ADVAPI32_DLL, .Name(name.clone())) { continue }
+        reg.register_export(ADVAPI32_DLL, .Name(name.clone()), .FnPtr(rbase + i * stride))
+        added += 1u64
+    }
+    added
+}
+
+/// Register all 203 `.FnPtr` exports at `(DISPATCH_BASE, DISPATCH_STRIDE)`,
+/// the 46 `.Forward`s, and the 7 ETW/EventLog replacement `.FnPtr` exports.
 pub fn register_exports(mut reg: win32_abi_core.DllRegistry) -> u64 {
-    (try register_exports_at(mut reg, DISPATCH_BASE, DISPATCH_STRIDE)).ok() ?? 0u64
+    let base_n = (try register_exports_at(mut reg, DISPATCH_BASE, DISPATCH_STRIDE)).ok() ?? 0u64
+    base_n + register_etw_eventlog_replacements(mut reg, DISPATCH_BASE, DISPATCH_STRIDE)
 }
 
 priv fn dispatch_band_0(
@@ -658,6 +707,28 @@ pub fn dispatch_by_id(
     }
 }
 
+priv fn dispatch_replacement_with_host(
+    mut st: Advapi32AState,
+    rid: u32,
+    a: Win64Args,
+) -> Option<u64> needs { port_guest_mem.GuestMemSys, Advapi32AHost } {
+    match rid {
+        0u32 => .Some(etw_event_register(mut st, a.rcx, a.rdx, a.r8, a.r9).to_u64()) // EventRegister
+        1u32 => .Some(etw_event_unregister(mut st, a.rcx).to_u64()) // EventUnregister
+        2u32 => .Some(etw_event_set_information(mut st, a.rcx, low_u32(a.rdx), a.r8, low_u32(a.r9)).to_u64()) // EventSetInformation
+        3u32 => .Some(etw_event_write_transfer(
+            mut st, a.rcx, a.rdx, a.r8, a.r9, a.arg_u32(4u64), a.arg(5u64),
+        ).to_u64()) // EventWriteTransfer
+        4u32 => .Some(evt_register_event_source_w(mut st, a.rcx, a.rdx)) // RegisterEventSourceW
+        5u32 => .Some(evt_deregister_event_source(mut st, a.rcx)) // DeregisterEventSource
+        6u32 => .Some(evt_report_event_w(
+            mut st, a.rcx, low_u16(a.rdx), low_u16(a.r8), low_u32(a.r9),
+            a.arg(4u64), a.arg_u16(5u64), a.arg_u32(6u64), a.arg(7u64), a.arg(8u64),
+        )) // ReportEventW
+        _ => .None
+    }
+}
+
 /// Dispatch a synthetic VA relative to `(base, stride)` with the active `Advapi32AHost`.
 pub fn dispatch_va_with_host(
     mut state: Advapi32AState,
@@ -666,6 +737,10 @@ pub fn dispatch_va_with_host(
     va: u64,
     args: Win64Args,
 ) -> Option<u64> needs { port_guest_mem.GuestMemSys, Advapi32AHost } {
+    if state.destroyed { return .None }
+    if replacement_id_from_va(base, stride, va) is .Some(rid) {
+        return dispatch_replacement_with_host(mut state, rid, args)
+    }
     let .Some(id) = export_id_from_va(base, stride, va) else { return .None }
     dispatch_by_id_with_host(mut state, id, args)
 }

@@ -46,8 +46,11 @@ priv layer Advapi32ALeaseHost(scratch: u64): Advapi32AHost needs { port_guest_me
     fn current_user_sid() -> Option<Vec<u8>> { .None }
 
     fn is_accessible(_a: u64, _l: u64, _w: bool) -> Option<bool> { .None }
-    fn is_valid_callback(addr: u64) -> bool { addr == 0x5000_0001u64 || addr == 0x5000_0002u64 || addr == 0x5000_0003u64 }
-    fn call_guest(addr: u64, a0: u64, a1: u64, _a2: u64, a3: u64, _a4: u64, _a5: u64, _a6: u64) -> Option<u64> {
+    fn is_valid_callback(addr: u64) -> bool {
+        addr == 0x5000_0001u64 || addr == 0x5000_0002u64 || addr == 0x5000_0003u64
+            || addr == 0x5000_0004u64 || addr == 0x5000_0005u64
+    }
+    fn call_guest(addr: u64, a0: u64, a1: u64, _a2: u64, a3: u64, _a4: u64, _a5: u64, a6: u64) -> Option<u64> {
         let .Some(st) = Advapi32AStateLease.take() else { return .None }
         if addr == 0x5000_0001u64 {
             let lh = provide { Advapi32AHost.Unavailable } { etw_get_trace_logger_handle(st, a3) }
@@ -65,6 +68,18 @@ priv layer Advapi32ALeaseHost(scratch: u64): Advapi32AHost needs { port_guest_me
                 let prev = port_guest_mem.GuestMemSys.rd_u32(scratch + 40u64)
                 port_guest_mem.GuestMemSys.wr_u32(scratch + 40u64, prev + 1u32)
             }
+        } else if addr == 0x5000_0004u64 {
+            // Modern ETW EnableCallback: context points to REGHANDLE slot.
+            let ph = port_guest_mem.GuestMemSys.rd_u64(a6)
+            let en = etw_provider_enabled(st, ph, 4u8, 1u64)
+            let prev = port_guest_mem.GuestMemSys.rd_u32(scratch + 44u64)
+            port_guest_mem.GuestMemSys.wr_u32(scratch + 44u64, prev + 1u32)
+            port_guest_mem.GuestMemSys.wr_u32(scratch + 48u64, en.to_u32())
+        } else if addr == 0x5000_0005u64 {
+            // ProcessTrace EventRecordCallback: re-entrantly calls CloseTrace on active reader.
+            let rh = port_guest_mem.GuestMemSys.rd_u64(scratch + 52u64)
+            let rc = etw_close_trace(mut st, rh)
+            port_guest_mem.GuestMemSys.wr_u32(scratch + 60u64, rc)
         }
         Advapi32AStateLease.put(move st)
         .Some(0u64)
@@ -182,6 +197,66 @@ test "advapi32_a lease etw classic perflib and StartServiceCtrlDispatcherW reent
                 let pr = try_dispatch_unlocked(pva, Win64Args.from_host_call(qh, 0u64, 0u64, needed_va, rsp))
                 assert(pr == .Handled(ERR_NOT_ENOUGH_MEMORY.to_u64()))
                 assert(port_guest_mem.GuestMemSys.rd_u32(sc + 40u64) == 1u32)
+
+                // 4. EventRegister & EventSetInformation replacement VAs release lease across EnableCallback
+                let mod_guid_va = sc + 800u64
+                port_guest_mem.GuestMemSys.wr_u64(mod_guid_va, 0xAAAA_BBBB_CCCC_DDDDu64)
+                port_guest_mem.GuestMemSys.wr_u64(mod_guid_va + 8u64, 0x1234_5678_9ABC_DEF0u64)
+                let grp_guid_va = sc + 816u64
+                port_guest_mem.GuestMemSys.wr_u64(grp_guid_va, 0x0102_0304_0506_0708u64)
+                port_guest_mem.GuestMemSys.wr_u64(grp_guid_va + 8u64, 0x1112_1314_1516_1718u64)
+                let mod_reg_out = sc + 832u64
+                let .Some(s2) = Advapi32AStateLease.take() else { assert(false); return }
+                assert(etw_enable_trace(mut s2, 1u32, 1u32, 4u32, mod_guid_va, sh) == ERR_SUCCESS)
+                assert(etw_enable_trace_ex(mut s2, grp_guid_va, 0u64, sh, 1u32, 4u8, 1u64, 0u64, ETW_PROVIDER_GROUP, 0u64) == ERR_SUCCESS)
+                Advapi32AStateLease.put(move s2)
+                assert(try_dispatch_unlocked(
+                    REPLACEMENT_EVENT_REGISTER_VA,
+                    Win64Args.from_host_call(mod_guid_va, 0x5000_0004u64, mod_reg_out, mod_reg_out, rsp),
+                ) == .Handled(ERR_SUCCESS.to_u64()))
+                let mph = port_guest_mem.GuestMemSys.rd_u64(mod_reg_out)
+                assert(mph != 0u64)
+                assert(port_guest_mem.GuestMemSys.rd_u32(sc + 44u64) == 1u32)
+                assert(port_guest_mem.GuestMemSys.rd_u32(sc + 48u64) == 1u32)
+
+                // Traits: total=23, name="P\0" (2 bytes), sub-trait len=19, type=1 (group), 16-byte GUID.
+                let traits_va = sc + 848u64
+                port_guest_mem.GuestMemSys.wr_u16(traits_va + 0u64, 23u16)
+                port_guest_mem.GuestMemSys.wr_u8(traits_va + 2u64, 80u8)
+                port_guest_mem.GuestMemSys.wr_u8(traits_va + 3u64, 0u8)
+                port_guest_mem.GuestMemSys.wr_u16(traits_va + 4u64, 19u16)
+                port_guest_mem.GuestMemSys.wr_u8(traits_va + 6u64, 1u8)
+                for i in 0u64..16u64 {
+                    port_guest_mem.GuestMemSys.wr_u8(traits_va + 7u64 + i, port_guest_mem.GuestMemSys.rd_u8(grp_guid_va + i))
+                }
+                assert(try_dispatch_unlocked(
+                    REPLACEMENT_EVENT_SET_INFORMATION_VA,
+                    Win64Args.from_host_call(mph, 2u64, traits_va, 23u64, rsp),
+                ) == .Handled(ERR_SUCCESS.to_u64()))
+                assert(port_guest_mem.GuestMemSys.rd_u32(sc + 44u64) == 2u32)
+
+                // 5. ProcessTrace (id 101) releases lease so callback can call CloseTrace -> ERR_CTX_CLOSE_PENDING.
+                let desc_va = sc + 896u64
+                port_guest_mem.GuestMemSys.zero(desc_va, 16u64)
+                port_guest_mem.GuestMemSys.wr_u8(desc_va + 4u64, 4u8)
+                port_guest_mem.GuestMemSys.wr_u64(desc_va + 8u64, 1u64)
+                let lf_va = sc + 1024u64
+                port_guest_mem.GuestMemSys.zero(lf_va, 448u64)
+                port_guest_mem.GuestMemSys.wr_u64(lf_va + 8u64, name_va)
+                port_guest_mem.GuestMemSys.wr_u32(lf_va + 28u64, TRACE_REALTIME | TRACE_EVENT_RECORD)
+                port_guest_mem.GuestMemSys.wr_u64(lf_va + 424u64, 0x5000_0005u64)
+                let .Some(s3) = Advapi32AStateLease.take() else { assert(false); return }
+                assert(etw_event_write_transfer(mut s3, mph, desc_va, 0u64, 0u64, 0u32, 0u64) == ERR_SUCCESS)
+                let rh = etw_open_trace(mut s3, lf_va, true)
+                assert(rh != INVALID_HANDLE_U64)
+                assert(etw_event_unregister(mut s3, mph) == ERR_SUCCESS)
+                Advapi32AStateLease.put(move s3)
+                port_guest_mem.GuestMemSys.wr_u64(sc + 52u64, rh)
+                let handles_va = sc + 920u64
+                port_guest_mem.GuestMemSys.wr_u64(handles_va, rh)
+                let pt_va = DISPATCH_BASE + 101u64 * DISPATCH_STRIDE
+                assert(try_dispatch_unlocked(pt_va, Win64Args.from_host_call(handles_va, 1u64, 0u64, 0u64, rsp)) == .Handled(ERR_SUCCESS.to_u64()))
+                assert(port_guest_mem.GuestMemSys.rd_u32(sc + 60u64) == ERR_CTX_CLOSE_PENDING)
             }
         }
     }

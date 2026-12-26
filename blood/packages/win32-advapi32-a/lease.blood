@@ -463,12 +463,156 @@ priv fn etw_finish_notifs_unlocked(
     }
 }
 
+@derive(Copy, Eq, Show)
+priv enum EtwStep {
+    Deliver(PreparedEtwDelivery)
+    Skip
+    Wait
+    Done(u32)
+}
+
+priv fn etw_process_trace_unlocked(
+    handles_va: u64,
+    count: u32,
+    start_va: u64,
+    end_va: u64,
+) -> Advapi32AUnlockedResult needs { port_guest_mem.GuestMemSys, Advapi32AHost, Advapi32AStateLease } {
+    if handles_va == 0u64 || count != 1u32 { return .Handled(ERR_INVALID_PARAMETER.to_u64()) }
+    let h = rd_u64(handles_va) ?? 0u64
+    let first = if start_va == 0u64 { 0u64 } else { rd_u64(start_va) ?? 0u64 }
+    let last = if end_va == 0u64 { 0xFFFF_FFFF_FFFF_FFFFu64 } else { rd_u64(end_va) ?? 0u64 }
+    if first > last { return .Handled(ERR_INVALID_TIME.to_u64()) }
+    let .Some(st0) = Advapi32AStateLease.take() else { return .StateUnavailable }
+    if st0.destroyed {
+        Advapi32AStateLease.put(move st0)
+        return .Fallback
+    }
+    let .Some(mut_c0) = st0.etw.consumers.remove(h) else {
+        Advapi32AStateLease.put(move st0)
+        return .Handled(ERR_INVALID_HANDLE.to_u64())
+    }
+    if mut_c0.busy {
+        st0.etw.consumers.insert(h, move mut_c0)
+        Advapi32AStateLease.put(move st0)
+        return .Handled(ERR_BUSY.to_u64())
+    }
+    mut_c0.busy = true
+    st0.etw.consumers.insert(h, move mut_c0)
+    Advapi32AStateLease.put(move st0)
+    let result = 0u32
+    while true {
+        let .Some(st) = Advapi32AStateLease.take() else { return .StateUnavailable }
+        let step: EtwStep = match st.etw.consumers.remove(h) {
+            .None => .Done(result)
+            .Some(mut_c) => {
+                if etw_queue_pop(mut mut_c.queue) is .Some(rec) {
+                    if rec.time < first || rec.time > last {
+                        st.etw.consumers.insert(h, move mut_c)
+                        .Skip
+                    } else {
+                        let rtime = if mut_c.qpc && (mut_c.mode & TRACE_RAW_TIMESTAMP) != 0u32 { rec.qpc } else { rec.time }
+                        vec_set_u64_le(mut mut_c.logfile, 16u64, rtime)
+                        let prev_n = slice_u32_le(mut_c.logfile.view_of(), 24u64) ?? 0u32
+                        vec_set_u32_le(mut mut_c.logfile, 24u64, if prev_n < 0xFFFF_FFFFu32 { prev_n + 1u32 } else { prev_n })
+                        vec_set_u32_le(mut mut_c.logfile, 412u64, (72u64 + etw_record_size(rec)).to_u32())
+                        let logger_id = mut_c.id
+                        let mode = mut_c.mode
+                        let cb = mut_c.callback
+                        let buf_cb = mut_c.buffer_callback
+                        let ctx = mut_c.context
+                        let lf_copy = vec_clone_u8(mut_c.logfile.view_of())
+                        let nm_copy = vec_clone_u8(mut_c.logger_name.view_of())
+                        st.etw.consumers.insert(h, move mut_c)
+                        match prepare_etw_delivery(mut st, logger_id, mode, rtime, cb, buf_cb, ctx, lf_copy.view_of(), nm_copy.view_of(), rec) {
+                            .Some(prep) => .Deliver(prep)
+                            .None => .Done(ERR_CANCELLED)
+                        }
+                    }
+                } else {
+                    let sh = mut_c.session
+                    let is_closing = mut_c.closing
+                    st.etw.consumers.insert(h, move mut_c)
+                    if is_closing || !st.etw.sessions.contains(sh) {
+                        .Done(ERR_SUCCESS)
+                    } else {
+                        .Wait
+                    }
+                }
+            }
+        }
+        Advapi32AStateLease.put(move st)
+        match step {
+            .Skip => continue
+            .Done(rc) => {
+                result = rc
+                break
+            }
+            .Wait => match Advapi32AHost.wait_etw_event(h) {
+                .Ready => continue
+                .Stop => {
+                    result = ERR_SUCCESS
+                    break
+                }
+                .Unsupported => {
+                    result = ERR_NOT_SUPPORTED
+                    break
+                }
+            }
+            .Deliver(prep) => {
+                if prep.event_cb != 0u64 {
+                    let _ = Advapi32AHost.call_guest(prep.event_cb, prep.event_arg, 0u64, 0u64, 0u64, 0u64, 0u64, 0u64)
+                }
+                let proceed = prep.buf_cb == 0u64
+                    || low_u32(Advapi32AHost.call_guest(prep.buf_cb, prep.file_va, 0u64, 0u64, 0u64, 0u64, 0u64, 0u64) ?? 0u64) != 0u32
+                let .Some(st2) = Advapi32AStateLease.take() else { return .StateUnavailable }
+                st2.arena.free_block(prep.blk)
+                Advapi32AStateLease.put(move st2)
+                if !proceed {
+                    result = ERR_CANCELLED
+                    break
+                }
+            }
+        }
+    }
+    let .Some(stf) = Advapi32AStateLease.take() else { return .StateUnavailable }
+    if stf.etw.consumers.remove(h) is .Some(mut_cf) {
+        mut_cf.busy = false
+        if mut_cf.closing {
+            if stf.etw.consumers.is_empty() { stf.etw.wmi_class_cbs = Map.new() }
+        } else {
+            stf.etw.consumers.insert(h, move mut_cf)
+        }
+    }
+    Advapi32AStateLease.put(move stf)
+    .Handled(result.to_u64())
+}
+
 /// Dispatch callback-invoking ETW, Perflib, and SCM dispatcher exports in
 /// `win32_advapi32_a` without holding `SLOT_ADVAPI32_A` state across guest callbacks.
 pub fn try_dispatch_unlocked(
     va: u64,
     a: Win64Args,
 ) -> Advapi32AUnlockedResult needs { port_guest_mem.GuestMemSys, Advapi32AHost, Advapi32AStateLease } {
+    if va == REPLACEMENT_EVENT_REGISTER_VA {
+        let .Some(st) = Advapi32AStateLease.take() else { return .StateUnavailable }
+        if st.destroyed {
+            Advapi32AStateLease.put(move st)
+            return .Fallback
+        }
+        let prep = etw_event_register_prepare(mut st, a.rcx, a.rdx, a.r8, a.r9)
+        Advapi32AStateLease.put(move st)
+        return etw_finish_notifs_unlocked(move prep)
+    }
+    if va == REPLACEMENT_EVENT_SET_INFORMATION_VA {
+        let .Some(st) = Advapi32AStateLease.take() else { return .StateUnavailable }
+        if st.destroyed {
+            Advapi32AStateLease.put(move st)
+            return .Fallback
+        }
+        let prep = etw_event_set_information_prepare(mut st, a.rcx, low_u32(a.rdx), a.r8, low_u32(a.r9))
+        Advapi32AStateLease.put(move st)
+        return etw_finish_notifs_unlocked(move prep)
+    }
     let .Some(id) = export_id_from_va(DISPATCH_BASE, DISPATCH_STRIDE, va) else {
         return .Fallback
     }
@@ -531,6 +675,7 @@ pub fn try_dispatch_unlocked(
         88u32 => perf_add_counters_unlocked(a.rcx, a.rdx, low_u32(a.r8))
         89u32 => perf_close_query_handle_unlocked(a.rcx)
         93u32 => perf_query_counter_data_unlocked(a.rcx, a.rdx, low_u32(a.r8), a.r9)
+        101u32 => etw_process_trace_unlocked(a.rcx, low_u32(a.rdx), a.r8, a.r9)
         151u32 | 152u32 => {
             let .Some(st) = Advapi32AStateLease.take() else { return .StateUnavailable }
             let prep = etw_register_trace_guids_prepare(

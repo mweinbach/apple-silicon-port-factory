@@ -753,7 +753,16 @@ pub fn etw_process_trace(
     result
 }
 
-priv fn deliver_etw_record(
+@derive(Copy, Eq, Show)
+priv struct PreparedEtwDelivery {
+    pub blk: u64
+    pub event_cb: u64
+    pub event_arg: u64
+    pub buf_cb: u64
+    pub file_va: u64
+}
+
+priv fn prepare_etw_delivery(
     mut state: Advapi32AState,
     logger: u16,
     mode: u32,
@@ -764,12 +773,12 @@ priv fn deliver_etw_record(
     lf: [u8],
     nm: [u8],
     r: EtwRecord,
-) -> bool needs { port_guest_mem.GuestMemSys, Advapi32AHost } {
+) -> Option<PreparedEtwDelivery> needs { port_guest_mem.GuestMemSys, Advapi32AHost } {
     let ext_hdrs = r.extensions.len() * 16u64
     let ext_payload = 0u64
     for i in 0u64..r.extensions.len() { ext_payload += r.extensions[i].data.len() }
     let need = 448u64 + 112u64 + nm.len() + r.data.len() + ext_hdrs + ext_payload + 64u64
-    let .Some(blk) = state.arena.alloc_block(need) else { return false }
+    let .Some(blk) = state.arena.alloc_block(need) else { return .None }
     let file_va = blk
     let ev_va = blk + 448u64
     let nm_va = ev_va + 112u64
@@ -809,6 +818,8 @@ priv fn deliver_etw_record(
     let _ = wr_u32(legacy + 80u64, r.data.len().to_u32())
     let _ = wr_u8(legacy + 84u64, r.cpu)
     let _ = wr_u16(legacy + 86u64, logger)
+    let event_cb = 0u64
+    let event_arg = 0u64
     if cb != 0u64 && (mode & TRACE_EVENT_RECORD) != 0u32 {
         for i in 0u64..r.extensions.len() {
             let item = ext_va + i * 16u64
@@ -839,15 +850,38 @@ priv fn deliver_etw_record(
         if !r.extensions.is_empty() { let _ = wr_u64(ev_va + 88u64, ext_va) }
         let _ = wr_u64(ev_va + 96u64, payload_ptr)
         let _ = wr_u64(ev_va + 104u64, ctx)
-        let _ = Advapi32AHost.call_guest(cb, ev_va, 0u64, 0u64, 0u64, 0u64, 0u64, 0u64)
+        event_cb = cb
+        event_arg = ev_va
     } else if (mode & TRACE_EVENT_RECORD) == 0u32 {
         let target_cb = state.etw.wmi_class_cbs.lookup(r.id) ?? cb
         if Advapi32AHost.is_valid_callback(target_cb) {
-            let _ = Advapi32AHost.call_guest(target_cb, legacy, 0u64, 0u64, 0u64, 0u64, 0u64, 0u64)
+            event_cb = target_cb
+            event_arg = legacy
         }
     }
-    let proceed = buf_cb == 0u64
-        || low_u32(Advapi32AHost.call_guest(buf_cb, file_va, 0u64, 0u64, 0u64, 0u64, 0u64, 0u64) ?? 0u64) != 0u32
-    state.arena.free_block(blk)
+    .Some(PreparedEtwDelivery { blk, event_cb, event_arg, buf_cb, file_va })
+}
+
+priv fn deliver_etw_record(
+    mut state: Advapi32AState,
+    logger: u16,
+    mode: u32,
+    rtime: u64,
+    cb: u64,
+    buf_cb: u64,
+    ctx: u64,
+    lf: [u8],
+    nm: [u8],
+    r: EtwRecord,
+) -> bool needs { port_guest_mem.GuestMemSys, Advapi32AHost } {
+    let .Some(prep) = prepare_etw_delivery(mut state, logger, mode, rtime, cb, buf_cb, ctx, lf, nm, r) else {
+        return false
+    }
+    if prep.event_cb != 0u64 {
+        let _ = Advapi32AHost.call_guest(prep.event_cb, prep.event_arg, 0u64, 0u64, 0u64, 0u64, 0u64, 0u64)
+    }
+    let proceed = prep.buf_cb == 0u64
+        || low_u32(Advapi32AHost.call_guest(prep.buf_cb, prep.file_va, 0u64, 0u64, 0u64, 0u64, 0u64, 0u64) ?? 0u64) != 0u32
+    state.arena.free_block(prep.blk)
     proceed
 }

@@ -525,23 +525,22 @@ pub fn etw_activity_id_control(
     ERR_SUCCESS
 }
 
-/// `EventRegister` helper (registered by `win32_user_gdi_advapi`; exposed for wiring/tests).
-pub fn etw_event_register(
+priv fn etw_event_register_prepare(
     mut state: Advapi32AState,
     guid_va: u64,
     callback: u64,
     ctx: u64,
     out_va: u64,
-) -> u32 needs { port_guest_mem.GuestMemSys, Advapi32AHost } {
-    if state.destroyed { return ERR_INVALID_HANDLE }
-    if !guest_accessible(out_va, 8u64, true) { return ERR_INVALID_PARAMETER }
+) -> Result<Vec<EtwNotif>, u32> needs { port_guest_mem.GuestMemSys, Advapi32AHost } {
+    if state.destroyed { return .Err(ERR_INVALID_HANDLE) }
+    if !guest_accessible(out_va, 8u64, true) { return .Err(ERR_INVALID_PARAMETER) }
     let _ = wr_u64(out_va, 0u64)
     if !guest_accessible(guid_va, 16u64, false) || (callback != 0u64 && !Advapi32AHost.is_valid_callback(callback)) {
-        return ERR_INVALID_PARAMETER
+        return .Err(ERR_INVALID_PARAMETER)
     }
     let id = rd_guid(guid_va) ?? guid_zero()
     if state.etw.providers.len() + state.etw.classic.len() >= ETW_MAX_PROVIDERS {
-        return ERR_NO_SYSTEM_RESOURCES
+        return .Err(ERR_NO_SYSTEM_RESOURCES)
     }
     let h = alloc_tagged_handle(mut state, ETW_HANDLE_TAG)
     state.etw.providers.insert(h, EtwProvider {
@@ -553,20 +552,34 @@ pub fn etw_event_register(
         use_types: false
     })
     let _ = wr_u64(out_va, h)
+    let notifs: Vec<EtwNotif> = Vec.new()
     if callback != 0u64 {
         if etw_merged_for_provider(state.etw, id, .None) is .Some(sub) {
-            let arr: [EtwNotif; 1] = [EtwNotif {
+            notifs.push(EtwNotif {
                 is_modern: true
                 is_classic_initial: false
                 handle: h
                 source: guid_zero()
                 control: 1u32
                 sub
-            }]
-            return etw_dispatch_notifs(mut state, arr)
+            })
         }
     }
-    ERR_SUCCESS
+    .Ok(move notifs)
+}
+
+/// `EventRegister` (exposed as replacement export `REPLACEMENT_EVENT_REGISTER_VA`).
+pub fn etw_event_register(
+    mut state: Advapi32AState,
+    guid_va: u64,
+    callback: u64,
+    ctx: u64,
+    out_va: u64,
+) -> u32 needs { port_guest_mem.GuestMemSys, Advapi32AHost } {
+    match etw_event_register_prepare(mut state, guid_va, callback, ctx, out_va) {
+        .Err(rc) => rc
+        .Ok(notifs) => etw_dispatch_notifs(mut state, notifs.view_of())
+    }
 }
 
 /// `EventUnregister` helper (registered by `win32_user_gdi_advapi`).
@@ -607,41 +620,40 @@ priv fn parse_provider_group(traits: [u8]) -> Result<Option<Guid>, u32> {
     .Ok(group)
 }
 
-/// `EventSetInformation` helper (registered by `win32_user_gdi_advapi`).
-pub fn etw_event_set_information(
+priv fn etw_event_set_information_prepare(
     mut state: Advapi32AState,
     h: u64,
     class_id: u32,
     info_va: u64,
     len: u32,
-) -> u32 needs { port_guest_mem.GuestMemSys, Advapi32AHost } {
-    let .Some(mut_p) = state.etw.providers.remove(h) else { return ERR_INVALID_HANDLE }
+) -> Result<Vec<EtwNotif>, u32> needs { port_guest_mem.GuestMemSys, Advapi32AHost } {
+    let .Some(mut_p) = state.etw.providers.remove(h) else { return .Err(ERR_INVALID_HANDLE) }
     if class_id == 3u32 && len == 0u32 {
         mut_p.use_types = true
         state.etw.providers.insert(h, move mut_p)
-        return ERR_SUCCESS
+        return .Ok(Vec.new())
     }
     if class_id == 2u32 || class_id == 3u32 {
         if class_id != 2u32 || len < 3u32 || len > 65_535u32 {
             state.etw.providers.insert(h, move mut_p)
-            return ERR_INVALID_PARAMETER
+            return .Err(ERR_INVALID_PARAMETER)
         }
     } else {
         state.etw.providers.insert(h, move mut_p)
-        return ERR_NOT_SUPPORTED
+        return .Err(ERR_NOT_SUPPORTED)
     }
     let traits = match etw_capture(info_va, len.to_u64()) {
         .Ok(b) => move b
         .Err(rc) => {
             state.etw.providers.insert(h, move mut_p)
-            return rc
+            return .Err(rc)
         }
     }
     let group = match parse_provider_group(traits.view_of()) {
         .Ok(g) => g
         .Err(rc) => {
             state.etw.providers.insert(h, move mut_p)
-            return rc
+            return .Err(rc)
         }
     }
     let old = mut_p.group
@@ -649,26 +661,40 @@ pub fn etw_event_set_information(
     let notify_group = old != group && group_watched(state.etw, id, old, group)
     if notify_group && !etw_has_room(state.etw, id, group, .None) {
         state.etw.providers.insert(h, move mut_p)
-        return ERR_NO_SYSTEM_RESOURCES
+        return .Err(ERR_NO_SYSTEM_RESOURCES)
     }
     let cb = mut_p.callback
     mut_p.traits = move traits
     mut_p.group = group
     mut_p.use_types = true
     state.etw.providers.insert(h, move mut_p)
+    let notifs: Vec<EtwNotif> = Vec.new()
     if notify_group && cb != 0u64 {
         let merged = etw_merged_for_provider(state.etw, id, group)
-        let arr: [EtwNotif; 1] = [EtwNotif {
+        notifs.push(EtwNotif {
             is_modern: true
             is_classic_initial: false
             handle: h
             source: guid_zero()
             control: if merged.is_some() { 1u32 } else { 0u32 }
             sub: merged ?? EtwSub {}
-        }]
-        return etw_dispatch_notifs(mut state, arr)
+        })
     }
-    ERR_SUCCESS
+    .Ok(move notifs)
+}
+
+/// `EventSetInformation` (exposed as replacement export `REPLACEMENT_EVENT_SET_INFORMATION_VA`).
+pub fn etw_event_set_information(
+    mut state: Advapi32AState,
+    h: u64,
+    class_id: u32,
+    info_va: u64,
+    len: u32,
+) -> u32 needs { port_guest_mem.GuestMemSys, Advapi32AHost } {
+    match etw_event_set_information_prepare(mut state, h, class_id, info_va, len) {
+        .Err(rc) => rc
+        .Ok(notifs) => etw_dispatch_notifs(mut state, notifs.view_of())
+    }
 }
 
 priv fn group_watched(etw: EtwState, id: Guid, old: Option<Guid>, next: Option<Guid>) -> bool {

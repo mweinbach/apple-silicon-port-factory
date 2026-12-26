@@ -781,16 +781,47 @@ test "advapi32_a contract dispatch table and forwards" {
     assert export_name_by_id(203u32).is_none()
     assert export_id_by_name("NonExistentExport").is_none()
     assert !is_dispatch_va(DISPATCH_END)
+    assert REPLACEMENT_COUNT == 7u64
+    let repl_vas: [u64; 7] = [
+        REPLACEMENT_EVENT_REGISTER_VA
+        REPLACEMENT_EVENT_UNREGISTER_VA
+        REPLACEMENT_EVENT_SET_INFORMATION_VA
+        REPLACEMENT_EVENT_WRITE_TRANSFER_VA
+        REPLACEMENT_REGISTER_EVENT_SOURCE_W_VA
+        REPLACEMENT_DEREGISTER_EVENT_SOURCE_VA
+        REPLACEMENT_REPORT_EVENT_W_VA
+    ]
+    for i in 0u64..REPLACEMENT_COUNT {
+        assert repl_vas[i] == DISPATCH_BASE + REPLACEMENT_BASE_OFFSET + i * DISPATCH_STRIDE
+        assert is_dispatch_va(repl_vas[i])
+        assert !is_dispatch_va(repl_vas[i] + 4u64)
+    }
+    assert !is_dispatch_va(DISPATCH_BASE + REPLACEMENT_BASE_OFFSET + REPLACEMENT_COUNT * DISPATCH_STRIDE)
 
     let reg = win32_abi_core.DllRegistry.new()
-    assert register_exports(mut reg) == 249u64
+    assert register_exports(mut reg) == 256u64
     assert reg.contains_direct(ADVAPI32_DLL, .Name("RegOverridePredefKey"))
     assert reg.contains_direct(ADVAPI32_DLL, .Name("StartTraceA"))
     assert reg.contains_direct(ADVAPI32_DLL, .Name("OpenEventLogA"))
     assert reg.contains_direct(ADVAPI32_DLL, .Name("SystemFunction017"))
     assert !reg.contains_direct(ADVAPI32_DLL, .Name("RegOpenKeyExW"))
     assert !reg.contains_direct(ADVAPI32_DLL, .Name("SystemFunction036"))
-    assert !reg.contains_direct(ADVAPI32_DLL, .Name("EventRegister"))
+    for i in 0u64..REPLACEMENT_COUNT {
+        assert (try reg.resolve_name(ADVAPI32_DLL, REPLACEMENT_NAMES[i])) == .Ok(.FnPtr(repl_vas[i]))
+    }
+
+    // `register_exports_at` preserves the 249-export contract without replacements;
+    // `register_etw_eventlog_replacements` validates bounds and skips pre-existing entries.
+    let reg_at = win32_abi_core.DllRegistry.new()
+    assert (try register_exports_at(mut reg_at, DISPATCH_BASE, DISPATCH_STRIDE)) == .Ok(249u64)
+    assert !reg_at.contains_direct(ADVAPI32_DLL, .Name("EventRegister"))
+    reg_at.register_export(ADVAPI32_DLL, .Name("EventRegister"), .FnPtr(0xCAFE_0000u64))
+    assert register_etw_eventlog_replacements(mut reg_at, 0u64, 16u64) == 0u64
+    assert register_etw_eventlog_replacements(mut reg_at, DISPATCH_BASE, 0u64) == 0u64
+    assert register_etw_eventlog_replacements(mut reg_at, std.u64.MAX, 16u64) == 0u64
+    assert register_etw_eventlog_replacements(mut reg_at, DISPATCH_BASE, DISPATCH_STRIDE) == 6u64
+    assert (try reg_at.resolve_name(ADVAPI32_DLL, "EventRegister")) == .Ok(.FnPtr(0xCAFE_0000u64))
+    assert (try reg_at.resolve_name(ADVAPI32_DLL, "ReportEventW")) == .Ok(.FnPtr(REPLACEMENT_REPORT_EVENT_W_VA))
 
     // Register synthetic target functions and verify key forwards resolve.
     reg.register_export("cryptsp.dll", .Name("SystemFunction013"), .FnPtr(0xBEEF_0013u64))
