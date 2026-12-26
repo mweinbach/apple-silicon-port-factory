@@ -2129,3 +2129,45 @@ test "live metal4 v4 barrier stages mesh dispatch state_object_id rt_as and indi
         assert (try rt.execute_indirect_with_count_buffer(dev, psos, cl, port_metal4.IndirectCommandBuffer.null(), 16u64, true, [])) is .Err(.InvalidArg { .. })
     }
 }
+
+test "resource_barrier reconciles implicit COMMON promotion without failing close" {
+    provide { port_metal4.Metal4Ffi, port_guest_mem.GuestMemSys } {
+        let pool = port_metal4.pool_push()
+        defer port_metal4.pool_pop(pool)
+        let dev = try { d3d12_resources.D3d12Device.open()? } catch { e => fail CmdError.from_resource(e) }
+        let rt = CmdRuntime.new()
+        defer {
+            rt.destroy()
+            dev.destroy()
+        }
+        let buf = try {
+            dev.create_committed_resource(
+                d3d12_resources.heap_props_default(),
+                d3d12_resources.HEAP_FLAG_NONE,
+                d3d12_resources.buffer_desc(256u64, d3d12_types.RESOURCE_FLAG_NONE),
+                d3d12_resources.STATE_COMMON,
+                .None,
+                "barrier-promo-buf",
+            )?
+        } catch { e => fail CmdError.from_resource(e) }
+        let alloc = rt.create_command_allocator(dev, .Direct)?
+        let cmd = rt.create_command_list(dev, .Direct, alloc, .None)?
+
+        // Simulate implicit COMMON -> COPY_DEST promotion followed by COPY_DEST -> SRV barrier.
+        rt.resource_barrier(mut dev, cmd, [
+            ResourceBarrier.transition_all(buf, d3d12_resources.STATE_COPY_DEST, d3d12_resources.STATE_PIXEL_SHADER_RESOURCE),
+        ])?
+        let st1 = try { dev.resource_state(buf, 0u32)? } catch { e => fail CmdError.from_resource(e) }
+        assert st1 == d3d12_resources.STATE_PIXEL_SHADER_RESOURCE
+        // Out-of-order read-to-read mismatch must not elide the barrier.
+        rt.resource_barrier(mut dev, cmd, [
+            ResourceBarrier.transition_all(buf, d3d12_resources.STATE_NON_PIXEL_SHADER_RESOURCE, d3d12_resources.STATE_PIXEL_SHADER_RESOURCE),
+        ])?
+        let (emitted, elided, _) = rt.cmdlist_barrier_stats(cmd)?
+        assert emitted == 2u64 && elided == 0u64
+        // Out-of-bounds subresource still fails.
+        assert (try rt.resource_barrier(mut dev, cmd, [
+            ResourceBarrier.transition(buf, 9u32, d3d12_resources.STATE_PIXEL_SHADER_RESOURCE, d3d12_resources.STATE_COMMON),
+        ])) is .Err(.OutOfBounds { .. })
+    }
+}

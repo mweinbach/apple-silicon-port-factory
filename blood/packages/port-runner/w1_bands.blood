@@ -800,6 +800,20 @@ priv fn create_and_register_w1(
         for saved in move saved_stc {
             reg.register_export(saved.0, .Name(saved.1), .FnPtr(saved.2))
         }
+        // Unify VC12 `msvcr120.dll` (and `msvcr110.dll` forwarded via `crt_forwards`)
+        // `_StructuredTaskCollection::{_IsCanceling,_Cancel,_Abort}` with `win32_msvcp`'s
+        // `concrt140.dll` exports so token-backed cancellation stays in lockstep with
+        // the preserved `ctor`/`dtor`/`_Schedule`/`_RunAndWait` methods.
+        let stc_cancel_syms: [str; 3] = [
+            "?_IsCanceling@_StructuredTaskCollection@details@Concurrency@@QEAA_NXZ"
+            "?_Cancel@_StructuredTaskCollection@details@Concurrency@@QEAAXXZ"
+            "?_Abort@_StructuredTaskCollection@details@Concurrency@@AEAAXXZ"
+        ]
+        for sym in stc_cancel_syms {
+            if (try reg.resolve_name("concrt140.dll", sym)) is .Ok(.FnPtr(va)) && win32_msvcp.is_msvcp_token(va) {
+                reg.register_export("msvcr120.dll", .Name(sym.clone()), .FnPtr(va))
+            }
+        }
         for d in win32_msvcrt_ext.data_exports(st) {
             push_w1_data(mut b.data_entries, d.dll.clone(), d.name.clone(), d.va, d.size)
         }
@@ -848,6 +862,10 @@ priv fn create_and_register_w1(
         for v in loc_vers {
             let (c, cl, gl, vt) = win32_msvcp_locale.MsvcpLocaleState.locale_runtime_slots(st, v)
             b.msvcp_locale_slots.push((v, c, cl, gl, vt))
+            if cl != 0u64 && std.mem.take(mut b.streams) is .Some(st_s) {
+                st_s.set_locale_clocptr(v, cl)
+                b.streams = .Some(move st_s)
+            }
         }
         b.locale = .Some(move st)
     } else {

@@ -138,10 +138,57 @@ priv fn errcat100_message(mut state: MsvcpStreamsState, out: u64, code: i32) -> 
 // Locale cell helpers (VC60 embedded 8B, VC80..120 ptr->8B, VC140 ptr->16B)
 // ---------------------------------------------------------------------------
 
+priv fn loc_default_classic_imp(state: MsvcpStreamsState, ver: u8) -> u64 needs { port_guest_mem.GuestMemSys } {
+    let .Some(slot_va) = state.locale_clocptr_slots.lookup(ver) else { return 0 }
+    if slot_va == 0 { return 0 }
+    rd_u64(slot_va) ?? 0
+}
+
+priv fn loc_retain_classic_imp(ver: u8, imp: u64) needs { port_guest_mem.GuestMemSys } {
+    if imp == 0 { return }
+    if ver <= 100 {
+        let r = rd_u64(imp + 8) ?? 0
+        let _ = wr_u64(imp + 8, wrap_add64(r, 1))
+    } else {
+        let r = rd_u32(imp + 8) ?? 0
+        let _ = wr_u32(imp + 8, std.u32.wrapping_add(r, 1u32))
+    }
+}
+
+priv fn loc_drop_retained_cell(mut state: MsvcpStreamsState, ver: u8, cell_va: u64) needs { port_guest_mem.GuestMemSys } {
+    if cell_va == 0 || ver == 60 || !state.retained_loc_cells.remove(cell_va) { return }
+    let off: u64 = if ver >= 140 { 8 } else { 0 }
+    let imp = rd_u64(cell_va + off) ?? 0
+    if imp == 0 || imp != loc_default_classic_imp(state, ver) { return }
+    if ver <= 100 {
+        let r = rd_u64(imp + 8) ?? 0
+        if r > 1 { let _ = wr_u64(imp + 8, r - 1) }
+    } else {
+        let r = rd_u32(imp + 8) ?? 0
+        if r > 1u32 { let _ = wr_u32(imp + 8, r - 1u32) }
+    }
+}
+
 priv fn loc_alloc_cell(mut state: MsvcpStreamsState, ver: u8) -> u64 needs { port_guest_mem.GuestMemSys, MsvcpStreamHost } {
     if ver == 60 { return 0 }
     let sz: u64 = if ver >= 140 { 16 } else { 8 }
-    mem_alloc(mut state, sz, true)
+    let p = mem_alloc(mut state, sz, true)
+    if p != 0 { let _ = state.retained_loc_cells.remove(p) }
+    p
+}
+
+priv fn loc_alloc_default_cell(mut state: MsvcpStreamsState, ver: u8) -> u64 needs { port_guest_mem.GuestMemSys, MsvcpStreamHost } {
+    let p = loc_alloc_cell(mut state, ver)
+    if p != 0 {
+        let imp = loc_default_classic_imp(state, ver)
+        if imp != 0 {
+            loc_retain_classic_imp(ver, imp)
+            let off: u64 = if ver >= 140 { 8 } else { 0 }
+            let _ = wr_u64(p + off, imp)
+            let _ = state.retained_loc_cells.insert(p)
+        }
+    }
+    p
 }
 
 priv fn loc_read_raw(ver: u8, field_va: u64) -> (u64, u64) needs { port_guest_mem.GuestMemSys } {
@@ -183,6 +230,7 @@ priv fn loc_assign_from_ptr(
         if p == 0 { return false }
         let _ = wr_u64(field_va, p)
     }
+    let _ = state.retained_loc_cells.remove(p)
     let _ = wr_u64(p, a)
     if ver >= 140 {
         let b = rd_u64(src_va + 8) ?? 0
@@ -195,6 +243,7 @@ priv fn loc_free_field(mut state: MsvcpStreamsState, ver: u8, field_va: u64) nee
     if field_va == 0 || ver == 60 { return }
     let p = rd_u64(field_va) ?? 0
     if p != 0 {
+        loc_drop_retained_cell(mut state, ver, p)
         let _ = wr_u64(field_va, 0)
         mem_free(mut state, p)
     }
@@ -391,7 +440,7 @@ priv fn ios_base_init(
     let _ = wr_i64(this + ios_off_width(ver), 0)
     let _ = wr_u64(this + ios_off_words(ver), 0)
     let _ = wr_u64(this + ios_off_calls(ver), 0)
-    let loc_va = loc_alloc_cell(mut state, ver)
+    let loc_va = loc_alloc_default_cell(mut state, ver)
     if ver != 60 && loc_va == 0 {
         record_bad_alloc(mut state, ver)
         return false
@@ -631,6 +680,7 @@ pub fn ios_copyfmt_body(
             }
             let _ = wr_u64(this + loff, lp)
         }
+        loc_drop_retained_cell(mut state, ver, lp)
         let _ = wr_u64(lp, la)
         if ver >= 140 { let _ = wr_u64(lp + 8, lb) }
     }
@@ -681,6 +731,7 @@ priv fn ios_base_copyfmt(
             }
             let _ = wr_u64(this + loff, lp)
         }
+        loc_drop_retained_cell(mut state, ver, lp)
         let _ = wr_u64(lp, la)
         if ver >= 140 { let _ = wr_u64(lp + 8, lb) }
     }
@@ -733,6 +784,7 @@ priv fn ios_base_copy_ctor(
             record_bad_alloc(mut state, ver)
             return 0
         }
+        loc_drop_retained_cell(mut state, ver, lp)
         let _ = wr_u64(lp, la)
         if ver >= 140 { let _ = wr_u64(lp + 8, lb) }
         let _ = wr_u64(this + ios_off_loc(ver), lp)

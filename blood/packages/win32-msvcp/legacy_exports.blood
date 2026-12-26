@@ -1193,6 +1193,9 @@ priv fn dispatch_msvcp_op(
         OP_STC_RUN_WAIT => coll_run_and_wait(mut state, args.rcx, args.rdx, false, ver)
         OP_STC_CANCEL => {
             coll_cancel(mut state, args.rcx, false, ver)
+            if aux == 1u8 {
+                let _ = coll_run_and_wait(mut state, args.rcx, 0, false, ver)
+            }
             .Return(0)
         }
         OP_STC_IS_CANCELING | OP_TC_IS_CANCELING => ret_bool(coll_is_canceling(state, args.rcx, op == OP_TC_IS_CANCELING, ver))
@@ -1981,6 +1984,7 @@ priv fn try_dispatch_stateless_op(
         OP_SB_PPTR => .Some(sb_pptr(rcx, ver))
         OP_SB_EPPTR => .Some(sb_epptr(rcx, es, ver))
         OP_SB_PBASE => .Some(sb_pbase(rcx, ver))
+        OP_SB_NOOP => .Some(0u64)
         OP_STRSB_FREEZE => {
             strsb_freeze(rcx, (rdx & 0xFFu64) != 0u64, ver)
             .Some(0u64)
@@ -2018,6 +2022,15 @@ pub fn try_dispatch_msvcp_stateless(
     r8: u64,
 ) -> Option<u64> needs { port_guest_mem.GuestMemSys } {
     if export_id_from_token(token) is .Some(id) {
+        match id {
+            EXP_STREAMBUF_LOCK_D
+            | EXP_STREAMBUF_LOCK_G
+            | EXP_STREAMBUF_LOCK_W
+            | EXP_STREAMBUF_UNLOCK_D
+            | EXP_STREAMBUF_UNLOCK_G
+            | EXP_STREAMBUF_UNLOCK_W => return .Some(0u64)
+            _ => {}
+        }
         if id >= CORE_EXT_FIRST_ID && id.to_u64() < MSVCP_FN_EXPORT_COUNT {
             let entry = CORE_EXT_OPS[(id - CORE_EXT_FIRST_ID).to_u64()]
             return try_dispatch_stateless_op(entry.op, entry.aux, 140u8, rcx, rdx, r8)

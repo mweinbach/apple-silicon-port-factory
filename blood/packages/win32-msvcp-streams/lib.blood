@@ -415,6 +415,8 @@ pub struct MsvcpStreamsState {
     priv next_std_id: u64
     priv extra_owners: Map<u64, u32>
     priv sb_mutexes: Map<u64, win32_rt_base.CritSec>
+    priv locale_clocptr_slots: Map<u8, u64>
+    priv retained_loc_cells: Set<u64>
     priv fb_peeks: Map<u64, FbPeek>
     priv host_ptrs: Set<u64>
     priv pending_exception: Option<StreamsPendingException>
@@ -454,6 +456,8 @@ pub fn MsvcpStreamsState.new(
         next_std_id: 1
         extra_owners: Map.new()
         sb_mutexes: Map.new()
+        locale_clocptr_slots: Map.new()
+        retained_loc_cells: Set.new()
         fb_peeks: Map.new()
         host_ptrs: Set.new()
         pending_exception: .None
@@ -476,6 +480,8 @@ pub fn MsvcpStreamsState.destroy(mut state: MsvcpStreamsState) needs { port_gues
     state.std_refs.clear()
     state.extra_owners.clear()
     state.sb_mutexes.clear()
+    state.locale_clocptr_slots.clear()
+    state.retained_loc_cells.clear()
     state.fb_peeks.clear()
     state.host_ptrs.clear()
     state.pending_exception = .None
@@ -488,6 +494,14 @@ pub fn MsvcpStreamsState.destroy(mut state: MsvcpStreamsState) needs { port_gues
 /// True after `MsvcpStreamsState.destroy()` has been called.
 pub fn MsvcpStreamsState.is_destroyed(state: MsvcpStreamsState) -> bool {
     state.destroyed
+}
+
+/// Bind the companion `win32_msvcp_locale` `_Clocptr` slot address for CRT
+/// generation `ver` (`60..=140`) so newly allocated `std::locale` cells seed
+/// the live classic `_Locimp*` instead of remaining null when populated.
+pub fn MsvcpStreamsState.set_locale_clocptr(mut state: MsvcpStreamsState, ver: u8, clocptr_va: u64) {
+    if state.destroyed || clocptr_va == 0 { return }
+    let _ = state.locale_clocptr_slots.insert(ver, clocptr_va)
 }
 
 /// Return `(base_va, byte_len)` of the contiguous RTTI/vtable/standard-stream slab.

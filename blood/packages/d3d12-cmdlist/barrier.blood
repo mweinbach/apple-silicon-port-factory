@@ -179,12 +179,25 @@ pub fn BarrierTracker.record_barrier(
             if flags == BARRIER_FLAG_END_ONLY {
                 let _ = t.pending_splits.remove(skey)
             }
-            try {
-                dev.transition_resource_state(resource, subresource, before, after)?
-            } catch {
-                e => fail CmdError.from_resource(e)
+            let state_matched = match (try dev.transition_resource_state(resource, subresource, before, after)) {
+                .Ok(_) => true
+                .Err(.InvalidCall { .. }) => {
+                    // D3D12 implicitly promotes/decays COMMON subresources on copy/read
+                    // access and allows out-of-order multi-threaded command-list recording;
+                    // reconcile tracked state to `after` instead of failing Close(), and
+                    // keep the barrier conservative (no read-to-read elision).
+                    try {
+                        dev.set_resource_state(resource, subresource, after)?
+                    } catch {
+                        e => fail CmdError.from_resource(e)
+                    }
+                    false
+                }
+                .Err(e) => fail CmdError.from_resource(e)
             }
-            let prior_is_ro = if subresource == ALL_SUBRESOURCES {
+            let prior_is_ro = if !state_matched {
+                false
+            } else if subresource == ALL_SUBRESOURCES {
                 if t.per_sub_res.contains(rkey) {
                     false
                 } else {
@@ -462,10 +475,16 @@ pub fn emit_barrier(
                     fail .OutOfBounds { message: "Transition barrier subresource $subresource out of bounds" }
                 }
             } else {
-                try {
-                    dev.transition_resource_state(resource, subresource, before, after)?
-                } catch {
-                    e => fail CmdError.from_resource(e)
+                match (try dev.transition_resource_state(resource, subresource, before, after)) {
+                    .Ok(_) => {}
+                    .Err(.InvalidCall { .. }) => {
+                        try {
+                            dev.set_resource_state(resource, subresource, after)?
+                        } catch {
+                            e => fail CmdError.from_resource(e)
+                        }
+                    }
+                    .Err(e) => fail CmdError.from_resource(e)
                 }
             }
         }

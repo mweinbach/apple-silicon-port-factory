@@ -512,6 +512,14 @@ test "task collections VC100 layout VC110 token cancel and async cleanup" {
             let _ = guest_write_u32(tok + 16u64, 2u32)
             assert call_reg_fn(mut st, reg, "concrt140.dll", stc_isc, stc110, 0, 0, 0, 0, 0).0 == .Return(1u64)
             assert call_reg_fn(mut st, reg, "concrt140.dll", rw_sym, stc110, 0, 0, 0, 0, 0).0 == .Return(2u64)
+            // `_Abort` cancels and clears `progress.count` (+32) and `progress.finished` (+36).
+            let stc_ab = "?_Abort@_StructuredTaskCollection@details@Concurrency@@AEAAXXZ"
+            assert call_reg_fn(mut st, reg, "concrt140.dll", stc_ctor, stc110, 0, 0, 0, 0, 0).0 == .Return(stc110)
+            assert (guest_read_u32(stc110 + 36u64) ?? 0u32) == 0x8000_0000u32
+            assert call_reg_fn(mut st, reg, "concrt140.dll", stc_ab, stc110, 0, 0, 0, 0, 0).0 == .Return(0u64)
+            assert (guest_read_u32(stc110 + 32u64) ?? 1u32) == 0u32
+            assert (guest_read_u32(stc110 + 36u64) ?? 1u32) == 0u32
+            assert call_reg_fn(mut st, reg, "concrt140.dll", stc_isc, stc110, 0, 0, 0, 0, 0).0 == .Return(1u64)
 
             // Unstructured `_TaskCollection`: stamps wrapper, deletes owned chore, calls notify, resets cancel.
             let tc = page + 512u64

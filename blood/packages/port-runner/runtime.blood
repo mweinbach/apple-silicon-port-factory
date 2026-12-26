@@ -6513,6 +6513,11 @@ priv fn dispatch_ntdll_call(
             return .Continue { rax: win32_ntdll.status_to_u32(st).to_u64() }
         }
     }
+    if id == win32_ntdll.EXP_NT_CLOSE && is_thread_handle(args.arg(0u64)) {
+        let ok = close_thread_handle(h, args.arg(0u64))
+        let st = if ok != 0u32 { CP_ST_SUCCESS } else { CP_ST_INVALID_HANDLE }
+        return .Continue { rax: win32_ntdll.status_to_u32(st).to_u64() }
+    }
     if id == win32_ntdll.EXP_NT_TERMINATE_PROCESS && is_k32_child_tag(args.arg(0u64)) {
         if terminate_child_process_runner(h, args.arg(0u64), args.u32(1u64)) is .Some(ok) {
             let st = if ok != 0u32 { CP_ST_SUCCESS } else { CP_ST_INVALID_HANDLE }
@@ -8848,17 +8853,32 @@ priv fn dispatch_uga_call(
     if id == win32_user_gdi_advapi.EXPORT_MSG_WAIT_FOR_MULTIPLE_OBJECTS_EX {
         let count = (rcx & 0xFFFF_FFFFu64).to_u32()
         let timeout = (r8 & 0xFFFF_FFFFu64).to_u32()
+        let wake_mask = (r9 & 0xFFFF_FFFFu64).to_u32()
         let flags = ((make_uga_args(rcx, rdx, r8, r9, rsp).arg_u32(4)) & 0xFFFFFFFFu32)
+        if count > 63u32 || (count > 0u32 && rdx == 0u64) || (flags & ~0x7u32) != 0u32 {
+            win32_rt_base.tls_set_last_error(win32_abi_core.ERROR_INVALID_PARAMETER)
+            return .Continue { rax: 0xFFFF_FFFFu64 }
+        }
+        let eff_mask = wake_mask & 0x1CFFu32
         let wait_all = if (flags & 1u32) != 0u32 { 1u32 } else { 0u32 }
         let alertable = if (flags & 2u32) != 0u32 { 1u32 } else { 0u32 }
         if count == 0u32 {
+            let tid = win32_user_gdi_advapi.current_tid()
+            if eff_mask != 0u32 && with_uga_slot(h, { mut slot =>
+                !slot.is_empty() && win32_user_gdi_advapi.has_queued_message_matching(slot[0].user32, tid, eff_mask)
+            }) {
+                return .Continue { rax: 0u64 }
+            }
             return match sleep_unlocked(h, if timeout > 10u32 { 10u32 } else { timeout }, alertable) {
                 .Done(rc) => {
                     if rc == win32_kernel32.WAIT_IO_COMPLETION {
                         let _ = deliver_pending_apcs(h)
                         .Continue { rax: rc.to_u64() }
                     } else {
-                        .Continue { rax: 258u64 }
+                        let ready = eff_mask != 0u32 && with_uga_slot(h, { mut slot =>
+                            !slot.is_empty() && win32_user_gdi_advapi.has_queued_message_matching(slot[0].user32, tid, eff_mask)
+                        })
+                        .Continue { rax: if ready { 0u64 } else { 258u64 } }
                     }
                 }
                 .Timeout => .Stop(.Fault { exit_code: EXIT_TIMEOUT, reason: "timeout in MsgWaitForMultipleObjectsEx" })
@@ -8891,7 +8911,9 @@ priv fn dispatch_uga_call(
     if id == win32_user_gdi_advapi.EXPORT_CREATE_WINDOW_EX_W && (meta_is_verbose(h) || meta_trace_gpu(h)) {
         let cls_s = if rdx > 0xFFFFu64 { (try win32_rt_base.read_wstr_u16_lossy(rdx, 128u64)).ok() ?? "" } else { "#$rdx" }
         let ttl_s = if r8 != 0u64 { (try win32_rt_base.read_wstr_u16_lossy(r8, 512u64)).ok() ?? "" } else { "" }
-        emit_stderr_line("[CreateWindowExW] class=\"$cls_s\" title=\"$ttl_s\"")
+        let log_w = uga_args.arg_u32(6).cast_signed()
+        let log_h = uga_args.arg_u32(7).cast_signed()
+        emit_stderr_line("[CreateWindowExW] class=\"$cls_s\" title=\"$ttl_s\" size=${log_w}x${log_h}")
     }
     let want_gdi_fb = rcx != 0u64 && (
         id == win32_user_gdi_advapi.EXPORT_CREATE_COMPATIBLE_DC
@@ -8919,9 +8941,11 @@ priv fn dispatch_uga_call(
         || id == win32_user_gdi_advapi.EXPORT_CREATE_WINDOW_EX_A)
     {
         if res is .Some(v) && v != 0u64 {
-            if uga[0].user32.get_window(v) is .Some(wr) && wr.width > 0i32 && wr.height > 0i32 {
+            if uga[0].user32.get_window(v) is .Some(wr) {
+                let eff_w = if wr.width <= 0i32 || wr.width == CW_USEDEFAULT_I32 { 1280i32 } else { wr.width }
+                let eff_h = if wr.height <= 0i32 || wr.height == CW_USEDEFAULT_I32 { 720i32 } else { wr.height }
                 let st = uga_effective_window_style(uga[0], v)
-                let (cw, ch) = outer_to_client_size(st, wr.width, wr.height)
+                let (cw, ch) = outer_to_client_size(st, eff_w, eff_h)
                 if cw > 0u32 && ch > 0u32 { .Some((cw, ch)) } else { .None }
             } else {
                 .None

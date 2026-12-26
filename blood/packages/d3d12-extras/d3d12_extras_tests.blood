@@ -2116,3 +2116,52 @@ priv fn run_v4_extras_test_body() needs { port_metal4.Metal4Ffi, port_guest_mem.
         so1.destroy()
         so2.destroy()
 }
+
+test "chunked timestamp query heap spans 4096-entry AGX counter heap limit" {
+    assert counter_heap_chunk_count(0u32) == 0u32
+    assert counter_heap_chunk_count(MAX_COUNTER_HEAP_CHUNK_ENTRIES) == 1u32
+    assert counter_heap_chunk_count(MAX_COUNTER_HEAP_CHUNK_ENTRIES + 1u32) == 2u32
+    provide { port_metal4.Metal4Ffi, port_guest_mem.GuestMemSys } {
+        let pool = port_metal4.pool_push()
+        defer port_metal4.pool_pop(pool)
+        let dev = try { d3d12_resources.D3d12Device.open()? } catch { e => fail err_from_resource(e) }
+        let total = MAX_COUNTER_HEAP_CHUNK_ENTRIES + 2u32
+        let th = QueryHeap.create(mut dev, QueryHeapDesc { heap_type: .Timestamp, count: total }, "chunked-ts")?
+        defer {
+            th.destroy(mut dev)
+            dev.destroy()
+        }
+        assert th.is_gpu_backed() && th.backing() == .CounterHeap
+        assert th.chunk_count() == 2u32 && th.counter_heap().is_none()
+
+        let mtl = try { dev.mtl_device()? } catch { e => fail err_from_resource(e) }
+        let dst_id = mk_readback_buf(mut dev, 16u64, "chunked-ts-dst")?
+        try { dev.commit_residency()? } catch { e => fail err_from_resource(e) }
+        let q = try { port_metal4.CommandQueue.new(mtl)? } catch { e => fail err_from_metal(e) }
+        defer port_metal4.release(q.handle())
+        try { dev.attach_residency(q)? } catch { e => fail err_from_resource(e) }
+        let alloc = try { port_metal4.CommandAllocator.new(mtl)? } catch { e => fail err_from_metal(e) }
+        defer port_metal4.release(alloc.handle())
+        let cb = try { port_metal4.CommandBuffer.new(mtl)? } catch { e => fail err_from_metal(e) }
+        defer port_metal4.release(cb.handle())
+
+        let s0 = MAX_COUNTER_HEAP_CHUNK_ENTRIES - 1u32
+        let s1 = MAX_COUNTER_HEAP_CHUNK_ENTRIES
+        cb.begin(alloc)
+        th.write_timestamp_on_command_buffer(cb, s0)?
+        th.write_timestamp_on_command_buffer(cb, s1)?
+        assert (try th.write_timestamp_on_command_buffer(cb, total)) is .Err(.OutOfBounds { .. })
+        th.resolve_timestamps_to_resource(dev, cb, s0, 2u32, dst_id, 0u64, port_metal4.Fence.null(), port_metal4.Fence.null())?
+        cb.end()
+        try { q.commit_sync([cb])? } catch { e => fail err_from_metal(e) }
+
+        let gpu_ts = read_u64s(dev, dst_id, 2u64)?
+        assert gpu_ts[0] > 0u64 && gpu_ts[1] >= gpu_ts[0]
+        let cpu_ts = th.read_timestamps_u64(s0, 2u32)?
+        assert cpu_ts.len() == 2u64 && cpu_ts[0] > 0u64 && cpu_ts[1] >= cpu_ts[0]
+        // Invalidate from 0: Apple AGX on M3 Ultra treats nonzero invalidateCounterRange locations as 0.
+        th.invalidate_range(0u32, total)?
+        let after_inv = th.read_timestamps_u64(s0, 2u32)?
+        assert after_inv[0] == 0u64 && after_inv[1] == 0u64
+    }
+}

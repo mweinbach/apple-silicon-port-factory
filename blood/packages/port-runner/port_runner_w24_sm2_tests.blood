@@ -1,0 +1,191 @@
+// SPDX-License-Identifier: MIT OR Apache-2.0
+/// Focused unit tests for Wave 24 SM2 swapchain & runtime follow-ups:
+/// - Headless `CreateWindowExA` with `0x0` / `CW_USEDEFAULT` populates
+///   `host_window_sizes` (matching `ext_boot` / `maybe_create_host_window` `1280x720`).
+/// - `EXP_NT_CLOSE` routes `is_thread_handle` to `close_thread_handle`.
+/// - `EXPORT_MSG_WAIT_FOR_MULTIPLE_OBJECTS_EX` validates args and checks
+///   `has_queued_message_matching` when `count == 0`.
+/// - `create_and_register_w1` unifies VC11/VC12 `_StructuredTaskCollection`
+///   `_IsCanceling`/`_Cancel`/`_Abort` onto `win32_msvcp`.
+namespace port_runner
+
+test "w24_sm2_headless_window_ntclose_msgwait_and_stc" {
+    provide {
+        std.sys.SystemFs,
+        std.sys.SystemEnv,
+        std.sys.Clock.Live,
+        std.tasks.PoolTasks,
+        port_guest_mem.GuestMemSys,
+        port_signals.SignalSyms,
+        x86_jit_exec.JitExecSyms,
+        x86_eh.EhCallbackSyms,
+        port_wave_abi.WaveHostSys,
+        RunnerSyms,
+        WaveShardFfi,
+        win32_ws2.Ws2Sys,
+        win32_bcrypt.BcryptAppleFfi,
+        win32_crypt32.Crypt32AppleFfi,
+        win32_net.NetAppleFfi,
+        win32_steam.SteamBridgeSys,
+        win32_audio.CoreAudioSys,
+        port_zlib.Zlib,
+        port_metal4.Metal4Ffi,
+        win32_window.WindowAppkitFfi,
+        win32_input.InputMacosFfi,
+        bink2_vt.VideoToolbox,
+        win32_d2d.DWriteAppleFfi,
+        shader_tools.DxcDylibSys,
+        win32_vulkan.MoltenVkSys,
+        OutputSink.Discard,
+    } {
+        let tmp = std.r#test.TempDir.with_prefix("pr-w24-sm2-")?
+        defer { let _ = (try tmp.close()).is_ok() }
+        let lim = RunLimits.new(.Some(100_000u64), .None, std.sys.Clock.now())
+        let (h, spawn_ch) = make_test_runner_handle(tmp.path(), 2u32, true, lim)?
+        defer {
+            close_and_drop_spawn_ch(move spawn_ch)
+            destroy_runner_state(h)
+            close_runner_handle(move h)
+        }
+
+        let ps = host_page_bytes()
+        let page = port_guest_mem.vm_alloc(0u64, ps, port_guest_mem.PROT_RW, false)?
+        defer { let _ = (try port_guest_mem.vm_free(page, ps)).is_ok() }
+
+        provide {
+            RunnerRuntimeClock,
+            RunnerStdioSink,
+            RunnerExternalHandleHook(share_runner_handle(h)),
+            RunnerModuleInfoHooks(share_runner_handle(h)),
+            win32_crt.CrtAllocator.Unavailable,
+            RunnerCrtStdio,
+            RunnerEventSignaler(share_runner_handle(h)),
+            RunnerComRegistry(share_runner_handle(h)),
+            RunnerChainHooks(share_runner_handle(h)),
+            x86_exec.JitRunner.Disabled,
+            RunnerJitObsNone,
+            RunnerThreadLocalNone,
+            W24TestW2Dispatch,
+            ExtDispatchEmpty,
+        } {
+            // 1. EXP_NT_CLOSE handles thread handles (STATUS_SUCCESS then STATUS_INVALID_HANDLE).
+            let done_ev: u64 = 0u64
+            let resume_ev: u64 = 0u64
+            if std.sync.Shared.with(h.inner, { ri_h => take_slot_mt(h, SLOT_K32, ri_h.k32) }) is .Some(k32) {
+                if std.sync.Shared.with(h.inner, { ri_h => take_slot_mt(h, SLOT_NT, ri_h.nt) }) is .Some(nt) {
+                    done_ev = win32_kernel32.create_event_w(mut k32, mut nt, 0u64, 1u32, 0u32, 0u64)
+                    resume_ev = win32_kernel32.create_event_w(mut k32, mut nt, 0u64, 1u32, 0u32, 0u64)
+                    put_slot_with(h, SLOT_NT, move nt) { ri_h, sg_h => put_slot_staged(ri_h.nt, sg_h) }
+                }
+                put_slot_with(h, SLOT_K32, move k32) { ri_h, sg_h => put_slot_staged(ri_h.k32, sg_h) }
+            }
+            let th = THREAD_HANDLE_TAG | 0x202u64
+            with_meta(h) { mut m =>
+                m.threads.insert(th, GuestThreadInfo {
+                    done_event: done_ev
+                    resume_event: resume_ev
+                    tid: 77u32
+                    suspend_count: 0u32
+                    refcount: 1u32
+                    exited: true
+                    exit_code: 0u32
+                    closed: false
+                    sync_done: 1u8
+                })
+            }
+            let cpu = x86_cpu.Cpu.new()
+            let nt_args = win32_ntdll.Win64Args.from_host_call(th, 0u64, 0u64, 0u64, 0u64)
+            let r_close = provide { RunnerLoaderHooks(h), RunnerGuestDispatch(h) } {
+                dispatch_ntdll_call(h, win32_ntdll.EXP_NT_CLOSE, nt_args, mut cpu)
+            }
+            assert r_close is .Continue { rax: 0u64 }
+            let r_again = provide { RunnerLoaderHooks(h), RunnerGuestDispatch(h) } {
+                dispatch_ntdll_call(h, win32_ntdll.EXP_NT_CLOSE, nt_args, mut cpu)
+            }
+            assert r_again is .Continue { rax: 0xC000_0008u64 }
+
+            // 2. Headless CreateWindowExA with 0x0 and CW_USEDEFAULT populates host_window_sizes.
+            let cls_va = page + 0x10u64
+            let cls_bytes = std.bytes.of_str("Sm2TestCls")
+            for i in 0u64..cls_bytes.len() { port_guest_mem.GuestMemSys.wr_u8(cls_va + i, cls_bytes[i]) }
+            port_guest_mem.GuestMemSys.wr_u8(cls_va + cls_bytes.len(), 0u8)
+            let wc_va = page + 0x40u64
+            for i in 0u64..72u64 { port_guest_mem.GuestMemSys.wr_u8(wc_va + i, 0u8) }
+            port_guest_mem.GuestMemSys.wr_u64(wc_va + 8u64, 0x14000_1000u64)
+            port_guest_mem.GuestMemSys.wr_u64(wc_va + 64u64, cls_va)
+            let atom = if std.sync.Shared.with(h.inner, { ri_h => take_boxed_slot_mt(h, SLOT_UGA, ri_h.uga) }) is .Some(uga) {
+                let a = win32_user_gdi_advapi.register_class_a(mut uga[0].user32, wc_va)
+                put_boxed_slot_with(h, SLOT_UGA, move uga) { ri_h, sg_h => put_boxed_slot_staged(ri_h.uga, sg_h) }
+                a
+            } else { 0u16 }
+            assert atom != 0u16
+
+            let rsp = page + 0x200u64
+            // args[4..11] at rsp + 0x20 + k*8: x, y, w, h, parent, menu, inst, param
+            for k in 0u64..8u64 { port_guest_mem.GuestMemSys.wr_u64(rsp + 0x20u64 + k * 8u64, 0u64) }
+            let hwnd_zero: u64 = provide { RunnerGuestWndProc(h) } {
+                match dispatch_uga_call(h, win32_user_gdi_advapi.EXPORT_CREATE_WINDOW_EX_A, 0u64, cls_va, 0u64, 0x8000_0000u64, rsp) {
+                    .Continue { rax } => rax
+                    _ => 0u64
+                }
+            }
+            assert hwnd_zero != 0u64
+            assert lookup_host_window_size(h, hwnd_zero) == (1280u32, 720u32)
+
+            port_guest_mem.GuestMemSys.wr_u64(rsp + 0x30u64, 0x8000_0000u64)
+            port_guest_mem.GuestMemSys.wr_u64(rsp + 0x38u64, 0x8000_0000u64)
+            let hwnd_def: u64 = provide { RunnerGuestWndProc(h) } {
+                match dispatch_uga_call(h, win32_user_gdi_advapi.EXPORT_CREATE_WINDOW_EX_A, 0u64, cls_va, 0u64, 0x8000_0000u64, rsp) {
+                    .Continue { rax } => rax
+                    _ => 0u64
+                }
+            }
+            assert hwnd_def != 0u64
+            assert lookup_host_window_size(h, hwnd_def) == (1280u32, 720u32)
+
+            // 3. MsgWaitForMultipleObjectsEx(count == 0) checks queued messages & validates args.
+            port_guest_mem.GuestMemSys.wr_u64(rsp + 0x20u64, 0u64)
+            let mw_id = win32_user_gdi_advapi.EXPORT_MSG_WAIT_FOR_MULTIPLE_OBJECTS_EX
+            let r_empty = provide { RunnerGuestWndProc(h) } {
+                dispatch_uga_call(h, mw_id, 0u64, 0u64, 0u64, 0x04FFu64, rsp)
+            }
+            assert r_empty is .Continue { rax: 258u64 }
+            let r_bad = provide { RunnerGuestWndProc(h) } {
+                dispatch_uga_call(h, mw_id, 1u64, 0u64, 0u64, 0x04FFu64, rsp)
+            }
+            assert r_bad is .Continue { rax: 0xFFFF_FFFFu64 }
+            if std.sync.Shared.with(h.inner, { ri_h => take_boxed_slot_mt(h, SLOT_UGA, ri_h.uga) }) is .Some(uga) {
+                let _ = win32_user_gdi_advapi.post_message_w(mut uga[0].user32, hwnd_zero, 0x0401u32, 1u64, 2u64)
+                put_boxed_slot_with(h, SLOT_UGA, move uga) { ri_h, sg_h => put_boxed_slot_staged(ri_h.uga, sg_h) }
+            }
+            let r_ready = provide { RunnerGuestWndProc(h) } {
+                dispatch_uga_call(h, mw_id, 0u64, 0u64, 0u64, 0x0008u64, rsp)
+            }
+            assert r_ready is .Continue { rax: 0u64 }
+            let r_other = provide { RunnerGuestWndProc(h) } {
+                dispatch_uga_call(h, mw_id, 0u64, 0u64, 0u64, 0x0001u64, rsp)
+            }
+            assert r_other is .Continue { rax: 258u64 }
+
+            // 4. msvcr110/msvcr120 _StructuredTaskCollection::_IsCanceling routes to win32_msvcp.
+            let reg = win32_abi_core.DllRegistry.new()
+            let crt = win32_crt.CrtState.new(win32_crt.CrtConfig.new(["t.exe"], []))?
+            let fmode_va = crt.fmode_va()
+            let crt_data = win32_crt.crt_data_exports(crt)
+            let crt_opt: Option<win32_crt.CrtState> = .Some(move crt)
+            defer { if std.mem.take(mut crt_opt) is .Some(cs) { cs.destroy() } }
+            let msvcp = win32_msvcp.MsvcpState.default_new()?
+            defer msvcp.destroy()
+            let msvcp_data = win32_msvcp.msvcp_data_exports(msvcp)
+            let (_sum, _) = populate_dll_registry_full(
+                mut reg, fmode_va, msvcp.byte_reverse_table(), crt_data.view_of(), 0u64, .None, false,
+            )?
+            let _ = win32_msvcp.register_msvcp_all_exports(mut reg, mut msvcp)
+            let w1 = create_and_register_w1(.None, mut reg, mut crt_opt, crt_data.view_of(), msvcp_data.view_of(), 0u64, 4u32)
+            defer destroy_w1_init_bundle(mut w1)
+            let isc = "?_IsCanceling@_StructuredTaskCollection@details@Concurrency@@QEAA_NXZ"
+            assert reg.resolve_name("msvcr120.dll", isc)? is .FnPtr(v12) && win32_msvcp.is_msvcp_token(v12)
+            assert reg.resolve_name("msvcr110.dll", isc)? is .FnPtr(v11) && win32_msvcp.is_msvcp_token(v11)
+        }
+    }
+}

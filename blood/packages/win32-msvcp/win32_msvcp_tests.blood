@@ -813,6 +813,16 @@ test "edge cases constexpr mutex getconcrtcs coherence concrt cv blocking locks 
             f32_frame.xmm[4] = std.f32.to_bits(12.0f32).to_u64()
             let _ = dispatch_msvcp_frame(mut st, "__std_smf_hypot3f", mut f32_frame, 0)
             assert std.f32.abs(std.f32.from_bits((f32_frame.xmm[0] & 0xFFFF_FFFFu64).to_u32()) - 13.0f32) < 1e-5f32
+
+            // basic_streambuf::_Lock/_Unlock (char/short/wchar_t) take the stateless fast path.
+            let lock_ids: [u32; 6] = [
+                EXP_STREAMBUF_LOCK_D, EXP_STREAMBUF_LOCK_G, EXP_STREAMBUF_LOCK_W,
+                EXP_STREAMBUF_UNLOCK_D, EXP_STREAMBUF_UNLOCK_G, EXP_STREAMBUF_UNLOCK_W,
+            ]
+            for lid in lock_ids {
+                assert try_dispatch_msvcp_stateless(export_token(lid), 0, 0, 0) == .Some(0u64)
+                assert try_dispatch_msvcp_stateless4(export_token(lid), 0, 0, 0, 0) == .Some(0u64)
+            }
         }
     }
 }
