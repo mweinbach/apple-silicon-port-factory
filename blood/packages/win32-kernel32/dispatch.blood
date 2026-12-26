@@ -1384,7 +1384,14 @@ pub fn dispatch_kernel32_by_id_with_hooks(
             .Return64(0)
         }
         EXP_DELETE_CRITSEC => {
-            delete_critical_section(args.arg(0))
+            let cs_va = args.arg(0)
+            let sem = if cs_va != 0u64 { guest_read_u64(cs_va + 24u64) ?? 0u64 } else { 0u64 }
+            delete_critical_section(cs_va)
+            if sem != 0u64 && sem != INVALID_HANDLE_VALUE && !is_default_std_handle(sem) {
+                let saved_le = win32_rt_base.tls_get_last_error()
+                let _ = close_handle(mut nt, sem)
+                win32_rt_base.tls_set_last_error(saved_le)
+            }
             .Return64(0)
         }
         EXP_INIT_SRW_LOCK => {
@@ -1721,7 +1728,7 @@ pub fn dispatch_kernel32_by_id_with_hooks(
         EXP_GET_COMPUTER_NAME_W => ret32(get_computer_name_w(args.arg(0), args.arg(1)))
         EXP_MUL_DIV => .Return64(mul_div(args.i32(0), args.i32(1), args.i32(2)).cast_unsigned().to_u64())
         EXP_PROCESS_ID_TO_SESSION_ID => {
-            if args.arg(1) == 0 {
+            if args.u32(0) == 0u32 || args.arg(1) == 0 {
                 set_last_error_raw(ERROR_INVALID_PARAMETER)
                 .Return64(0)
             } else {
@@ -1785,12 +1792,29 @@ pub fn dispatch_kernel32_by_id_with_hooks(
         EXP_GET_LOCALE_INFO_W => .Return64(get_locale_info_ex(0, args.u32(1), args.arg(2), args.i32(3)).cast_unsigned().to_u64())
         EXP_MOVE_FILE_W => ret32(move_file_ex_w_cached(mut nt, args.arg(0), args.arg(1), 0u32))
         EXP_VERIFY_VERSION_INFO_A => ret32(verify_version_info_w(args.arg(0), args.u32(1), args.arg(2)))
-        EXP_GET_PROCESS_TIMES | EXP_GET_THREAD_TIMES => {
-            guest_write_opt_u64(args.arg(1), 0u64)
-            guest_write_opt_u64(args.arg(2), 0u64)
-            guest_write_opt_u64(args.arg(3), 0u64)
-            guest_write_opt_u64(args.arg(4), 0u64)
-            .Return64(1)
+        EXP_GET_PROCESS_TIMES => {
+            if args.arg(0) != 0xFFFF_FFFF_FFFF_FFFFu64 {
+                set_last_error_raw(ERROR_INVALID_HANDLE)
+                .Return64(0)
+            } else {
+                get_system_time_as_file_time(args.arg(1))
+                guest_write_opt_u64(args.arg(2), 0u64)
+                guest_write_opt_u64(args.arg(3), 0u64)
+                guest_write_opt_u64(args.arg(4), 0u64)
+                .Return64(1)
+            }
+        }
+        EXP_GET_THREAD_TIMES => {
+            if args.arg(0) != 0xFFFF_FFFF_FFFF_FFFEu64 {
+                set_last_error_raw(ERROR_INVALID_HANDLE)
+                .Return64(0)
+            } else {
+                get_system_time_as_file_time(args.arg(1))
+                guest_write_opt_u64(args.arg(2), 0u64)
+                guest_write_opt_u64(args.arg(3), 0u64)
+                guest_write_opt_u64(args.arg(4), 0u64)
+                .Return64(1)
+            }
         }
         EXP_QUERY_THREAD_CYCLE_TIME => {
             guest_write_opt_u64(args.arg(1), port_guest_mem.cntvct_ordered())
@@ -1906,8 +1930,8 @@ pub fn dispatch_kernel32_by_id_with_hooks(
         EXP_DELETE_FIBER => delete_fiber(mut state, args.arg(0))
         EXP_SWITCH_TO_FIBER => switch_to_fiber(state, args.arg(0))
         EXP_IS_THREAD_A_FIBER => ret32(is_thread_a_fiber(state))
-        EXP_CREATE_TOOLHELP32_SNAPSHOT => .Return64(create_toolhelp32_snapshot(
-            mut state, args.u32(0), args.u32(1),
+        EXP_CREATE_TOOLHELP32_SNAPSHOT => .Return64(create_toolhelp32_snapshot_with_heaps(
+            mut state, nt, args.u32(0), args.u32(1),
         ))
         EXP_MODULE32_FIRST => ret32(module32_first(mut state, args.arg(0), args.arg(1)))
         EXP_MODULE32_FIRST_W => ret32(module32_first_w(mut state, args.arg(0), args.arg(1)))

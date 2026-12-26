@@ -1,0 +1,159 @@
+// SPDX-License-Identifier: MIT OR Apache-2.0
+/// Wave 25 `W3-F` high-band exports for `win32_kernel32_d`:
+/// - `QueryDosDeviceA` / `QueryDosDeviceW` (reads live `st.dos_links` + VFS drives)
+/// - `GetApplicationRecoveryCallback` (read-only accessor over `st.recovery_reg`)
+namespace win32_kernel32_d
+
+priv fn read_dos_name_w(va: u64) -> Option<str> needs { port_guest_mem.GuestMemSys, Kernel32DHost } {
+    if !guest_accessible(va, 2u64, false) { return .None }
+    let bytes = std.bytes.Bytes.new()
+    for i in 0u64..4096u64 {
+        let u = port_guest_mem.GuestMemSys.rd_u16(va + i * 2u64)
+        if u == 0u16 { break }
+        bytes.push_u16_le(u)
+    }
+    let raw = std.bytes.Bytes.into_vec(move bytes)
+    (try win32_rt_base.utf16le_to_utf8_lossy(raw.view_of())).ok()
+}
+
+priv fn read_dos_name_a(va: u64) -> Option<str> needs { port_guest_mem.GuestMemSys, Kernel32DHost } {
+    if !guest_accessible(va, 1u64, false) { return .None }
+    let bytes: Vec<u8> = Vec.new()
+    for i in 0u64..4096u64 {
+        let b = port_guest_mem.GuestMemSys.rd_u8(va + i)
+        if b == 0u8 { break }
+        bytes.push(b)
+    }
+    (try std.text.from_utf8_slice(bytes.view_of())).ok()
+}
+
+priv fn default_drive_target(upper: str) -> Option<str> needs { Kernel32DHost } {
+    if upper.len() != 2u64 || upper.byte(1u64) != 58u8 { return .None }
+    let ch = upper.byte(0u64)
+    if ch < 65u8 || ch > 90u8 { return .None }
+    let bit = (ch - 65u8).to_u32()
+    let mask = Kernel32DHost.configured_drives_mask()
+    if (mask & (1u32 << bit)) == 0u32 { return .None }
+    let ord: u64 = 1u64
+    for i in 0u32..bit {
+        if (mask & (1u32 << i)) != 0u32 { ord += 1u64 }
+    }
+    let s = "\\Device\\HarddiskVolume"
+    std.text.push_u64(mut s, ord)
+    .Some(move s)
+}
+
+priv fn write_multi_sz_dos(
+    items: [str],
+    out_va: u64,
+    max_chars: u32,
+    wide: bool,
+) -> u32 needs { port_guest_mem.GuestMemSys, Kernel32DHost } {
+    if max_chars == 0u32 || out_va == 0u64 {
+        return fail_u32(win32_abi_core.ERROR_INSUFFICIENT_BUFFER)
+    }
+    if wide {
+        let units: Vec<u16> = Vec.new()
+        for i in 0u64..items.len() {
+            let u = win32_rt_base.utf8_to_utf16_units(items[i])
+            for j in 0u64..u.len() { units.push(u[j]) }
+            units.push(0u16)
+        }
+        units.push(0u16)
+        if units.len() > max_chars.to_u64() {
+            return fail_u32(win32_abi_core.ERROR_INSUFFICIENT_BUFFER)
+        }
+        if !guest_accessible(out_va, units.len() * 2u64, true) {
+            return fail_u32(win32_abi_core.ERROR_NOACCESS)
+        }
+        for i in 0u64..units.len() {
+            port_guest_mem.GuestMemSys.wr_u16(out_va + i * 2u64, units[i])
+        }
+        return units.len().to_u32()
+    }
+    let raw: Vec<u8> = Vec.new()
+    for i in 0u64..items.len() {
+        let b = std.bytes.of_str(items[i])
+        for j in 0u64..b.len() { raw.push(b[j]) }
+        raw.push(0u8)
+    }
+    raw.push(0u8)
+    if raw.len() > max_chars.to_u64() {
+        return fail_u32(win32_abi_core.ERROR_INSUFFICIENT_BUFFER)
+    }
+    if !guest_accessible(out_va, raw.len(), true) {
+        return fail_u32(win32_abi_core.ERROR_NOACCESS)
+    }
+    for i in 0u64..raw.len() {
+        port_guest_mem.GuestMemSys.wr_u8(out_va + i, raw[i])
+    }
+    raw.len().to_u32()
+}
+
+priv fn op_query_dos_device(
+    st: Kernel32DState,
+    name_va: u64,
+    out_va: u64,
+    max_chars: u32,
+    wide: bool,
+) -> u32 needs { port_guest_mem.GuestMemSys, Kernel32DHost } {
+    if name_va != 0u64 {
+        let name_opt = if wide { read_dos_name_w(name_va) } else { read_dos_name_a(name_va) }
+        let .Some(name) = name_opt else { return fail_u32(win32_abi_core.ERROR_INVALID_PARAMETER) }
+        if name.is_empty() { return fail_u32(win32_abi_core.ERROR_FILE_NOT_FOUND) }
+        let upper = ascii_upper_str(name)
+        if dos_drive_targets(st, upper) is .Some(targets) && !targets.is_empty() {
+            return write_multi_sz_dos(targets.view_of(), out_va, max_chars, wide)
+        }
+        if default_drive_target(upper) is .Some(tgt) {
+            return write_multi_sz_dos([move tgt], out_va, max_chars, wide)
+        }
+        return fail_u32(win32_abi_core.ERROR_FILE_NOT_FOUND)
+    }
+    let seen: Set<str> = Set.new()
+    let names: Vec<str> = Vec.new()
+    let mask = Kernel32DHost.configured_drives_mask()
+    for i in 0u32..26u32 {
+        if (mask & (1u32 << i)) != 0u32 {
+            let b: Vec<u8> = [(65u32 + i).to_u8(), 58u8]
+            let s = (try std.text.from_utf8(b)).ok() ?? ""
+            if !s.is_empty() && seen.insert(s.clone()) { names.push(move s) }
+        }
+    }
+    for k in st.dos_links.keys_view() {
+        if seen.insert(k.clone()) { names.push(k.clone()) }
+    }
+    if names.is_empty() { return fail_u32(win32_abi_core.ERROR_FILE_NOT_FOUND) }
+    write_multi_sz_dos(names.view_of(), out_va, max_chars, wide)
+}
+
+/// Read-only `kernel32!GetApplicationRecoveryCallback`.
+priv fn op_get_application_recovery_callback(
+    st: Kernel32DState,
+    process: u64,
+    out_cb: u64,
+    out_param: u64,
+    out_ping: u64,
+    out_flags: u64,
+) -> i32 needs { port_guest_mem.GuestMemSys, Kernel32DHost } {
+    if !Kernel32DHost.is_self_process(process) {
+        return win32_abi_core.E_INVALIDARG
+    }
+    if out_cb == 0u64 || !guest_accessible(out_cb, 8u64, true) {
+        return win32_abi_core.E_INVALIDARG
+    }
+    let .Some(reg) = st.recovery_reg else {
+        return 1i32 // S_FALSE
+    }
+    port_guest_mem.GuestMemSys.wr_u64(out_cb, reg.callback)
+    if out_param != 0u64 && guest_accessible(out_param, 8u64, true) {
+        port_guest_mem.GuestMemSys.wr_u64(out_param, reg.parameter)
+    }
+    if out_ping != 0u64 && guest_accessible(out_ping, 4u64, true) {
+        port_guest_mem.GuestMemSys.wr_u32(out_ping, (reg.interval_ns / 1_000_000u64).to_u32())
+    }
+    if out_flags != 0u64 && guest_accessible(out_flags, 4u64, true) {
+        port_guest_mem.GuestMemSys.wr_u32(out_flags, 0u32)
+    }
+    win32_abi_core.S_OK
+}

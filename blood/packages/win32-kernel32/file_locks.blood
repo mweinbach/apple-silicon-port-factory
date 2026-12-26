@@ -79,6 +79,7 @@ priv struct PendingFileLock {
     exclusive: bool
     ov_va: u64
     raw_ev: u64
+    tid: u32
 }
 
 priv fn clone_pending_lock(p: PendingFileLock) -> PendingFileLock {
@@ -91,6 +92,7 @@ priv fn clone_pending_lock(p: PendingFileLock) -> PendingFileLock {
         exclusive: p.exclusive
         ov_va: p.ov_va
         raw_ev: p.raw_ev
+        tid: p.tid
     }
 }
 
@@ -245,7 +247,7 @@ priv fn drain_pending_file_locks(
         let h_ev = p.raw_ev & 0xFFFF_FFFF_FFFF_FFFEu64
         complete_overlapped_io(nt, p.ov_va, h_ev, 0i32, 0u64)
         if (p.raw_ev & 1u64) == 0u64 {
-            iocp_notify_handle_completion(state, p.h_file, 0u32, p.ov_va)
+            iocp_notify_handle_completion_status(state, p.h_file, 0u32, 0u32, p.ov_va, false)
         }
     }
     state.pending_file_locks = move still
@@ -267,7 +269,7 @@ priv fn fl_cancel_io(
             let h_ev = p.raw_ev & 0xFFFF_FFFF_FFFF_FFFEu64
             complete_overlapped_io(nt, p.ov_va, h_ev, STATUS_CANCELLED_NP, 0u64)
             if (p.raw_ev & 1u64) == 0u64 {
-                iocp_notify_handle_completion(state, p.h_file, 0u32, p.ov_va)
+                iocp_notify_handle_completion_status(state, p.h_file, 0u32, STATUS_CANCELLED_NP.cast_unsigned(), p.ov_va, false)
             }
         } else {
             still.push(clone_pending_lock(p))
@@ -405,9 +407,6 @@ priv fn unlock_file_common(
         let h_event = raw_ev & 0xFFFF_FFFF_FFFF_FFFEu64
         if h_event != 0u64 { let _ = reset_event(nt, h_event) }
         complete_overlapped_io(nt, ov_va, h_event, 0i32, 0u64)
-        if (raw_ev & 1u64) == 0u64 {
-            iocp_notify_handle_completion(state, h_file, 0u32, ov_va)
-        }
     }
     drain_pending_file_locks(mut state, nt)
     1u32
@@ -514,6 +513,7 @@ pub fn lock_file_ex(
                     exclusive
                     ov_va
                     raw_ev
+                    tid: get_current_thread_id()
                 })
                 set_last_error_raw(win32_abi_core.ERROR_IO_PENDING)
                 return 0u32

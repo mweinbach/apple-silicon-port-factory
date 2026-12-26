@@ -320,6 +320,41 @@ pub fn set_console_title_w(
 /// `kernel32!CtrlRoutine` (`file.rs:1028`).
 /// Snapshots handlers in LIFO order before invoking guest code so a handler may
 /// safely remove itself during dispatch.
+/// `kernel32!SetConsoleCtrlHandler(HandlerRoutine, Add)`.
+pub fn set_console_ctrl_handler(
+    mut state: Kernel32BState,
+    handler_va: u64,
+    add: i32,
+) -> i32 needs { port_guest_mem.GuestMemSys } {
+    let is_add = add != 0i32
+    if handler_va == 0u64 {
+        state.console_ignore_ctrl_c = is_add
+        return WIN32_TRUE
+    }
+    if is_add {
+        state.console_ctrl_handlers.push(handler_va)
+        return WIN32_TRUE
+    }
+    let idx: Option<u64> = .None
+    let i = state.console_ctrl_handlers.len()
+    while i > 0u64 {
+        i -= 1u64
+        if state.console_ctrl_handlers[i] == handler_va {
+            idx = .Some(i)
+            break
+        }
+    }
+    let .Some(drop_at) = idx else {
+        return fail_bool(ERROR_INVALID_PARAMETER)
+    }
+    let kept: Vec<u64> = Vec.with_capacity(state.console_ctrl_handlers.len() - 1u64)
+    for j in 0u64..state.console_ctrl_handlers.len() {
+        if j != drop_at { kept.push(state.console_ctrl_handlers[j]) }
+    }
+    state.console_ctrl_handlers = move kept
+    WIN32_TRUE
+}
+
 pub fn ctrl_routine(
     state: Kernel32BState,
     arg: u64,

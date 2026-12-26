@@ -262,6 +262,8 @@ priv fn wb_icu_open_collator(
     let ign_diac = (flags & 0x02u32) != 0u32 || (flags & 0x0002_0000u32) != 0u32
     let strength: u64 = if ign_diac && ign_case { 0u64 } else if ign_case { 1u64 } else { 2u64 }
     let _ = wb_icu_call(WB_GSLOT_KERNEL32_C, "ucol_setStrength", [coll, strength])
+    port_guest_mem.GuestMemSys.wr_u32(err_va, 0u32)
+    let _ = wb_icu_call(WB_GSLOT_KERNEL32_C, "ucol_setAttribute", [coll, 4u64, 17u64, err_va])
     if (flags & 0x04u32) != 0u32 { // NORM_IGNORESYMBOLS
         port_guest_mem.GuestMemSys.wr_u32(err_va, 0u32)
         let _ = wb_icu_call(WB_GSLOT_KERNEL32_C, "ucol_setAttribute", [coll, 1u64, 20u64, err_va])
@@ -351,9 +353,11 @@ priv fn wb_icu_search(
     let .Some(sr) = wb_icu_call(WB_GSLOT_KERNEL32_C, "usearch_openFromCollator", [n_va, needle.len(), h_va, haystack.len(), coll, 0u64, err_va]) else { return .None }
     if sr == 0u64 || wb_i32_lo(port_guest_mem.GuestMemSys.rd_u32(err_va).to_u64()) > 0i32 { return .None }
     defer { let _ = wb_icu_call(WB_GSLOT_KERNEL32_C, "usearch_close", [sr]) }
+    port_guest_mem.GuestMemSys.wr_u32(err_va, 0u32)
+    let _ = wb_icu_call(WB_GSLOT_KERNEL32_C, "usearch_setAttribute", [sr, 1u64, 17u64, err_va])
     if overlap {
         port_guest_mem.GuestMemSys.wr_u32(err_va, 0u32)
-        let _ = wb_icu_call(WB_GSLOT_KERNEL32_C, "usearch_setAttribute", [sr, 1u64, 17u64, err_va])
+        let _ = wb_icu_call(WB_GSLOT_KERNEL32_C, "usearch_setAttribute", [sr, 0u64, 17u64, err_va])
     }
     let out: Vec<(i32, i32)> = []
     port_guest_mem.GuestMemSys.wr_u32(err_va, 0u32)

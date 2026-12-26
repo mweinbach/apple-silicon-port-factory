@@ -201,9 +201,31 @@ pub fn export_id_from_va(base_va: u64, stride: u64, va: u64) -> Option<u64> {
     .Some(id)
 }
 
-/// Return `true` iff `va` maps to one of the 145 default dispatch tokens.
+priv const OVERRIDE_DISPATCH_BASE: u64 = DISPATCH_BASE + 0x0002_0000u64
+priv const OVERRIDE_EXPORT_COUNT: u64 = 8u64
+priv const OVERRIDE_NAMES: [str; 8] = [
+    "GetStringTypeW"
+    "GetCPInfo"
+    "GetLocaleInfoW"
+    "GetLocaleInfoEx"
+    "GetLocaleInfoA"
+    "IsValidCodePage"
+    "MultiByteToWideChar"
+    "WideCharToMultiByte"
+]
+
+priv fn override_id_from_va(va: u64) -> Option<u64> {
+    if va < OVERRIDE_DISPATCH_BASE { return .None }
+    let delta = va - OVERRIDE_DISPATCH_BASE
+    if (delta % DISPATCH_STRIDE) != 0u64 { return .None }
+    let id = delta / DISPATCH_STRIDE
+    if id >= OVERRIDE_EXPORT_COUNT { return .None }
+    .Some(id)
+}
+
+/// Return `true` iff `va` maps to one of the 145 default dispatch tokens or a high-band override.
 pub fn is_dispatch_va(va: u64) -> bool {
-    export_id_from_va(DISPATCH_BASE, DISPATCH_STRIDE, va).is_some()
+    export_id_from_va(DISPATCH_BASE, DISPATCH_STRIDE, va).is_some() || override_id_from_va(va).is_some()
 }
 
 /// Register all 145 `kernel32.dll` slice `0x22` exports at `base_va + id * stride`.
@@ -228,12 +250,16 @@ pub fn register_exports_at(
     EXPORT_COUNT
 }
 
-/// Register all 145 `kernel32.dll` slice `0x22` exports at `(DISPATCH_BASE, DISPATCH_STRIDE)`.
+/// Register all 145 `kernel32.dll` slice `0x22` exports at `(DISPATCH_BASE, DISPATCH_STRIDE)` plus overrides.
 pub fn register_exports(mut reg: win32_abi_core.DllRegistry) -> u64 {
-    match (try register_exports_at(mut reg, DISPATCH_BASE, DISPATCH_STRIDE)) {
+    let base = match (try register_exports_at(mut reg, DISPATCH_BASE, DISPATCH_STRIDE)) {
         .Ok(n) => n
-        .Err(_) => 0u64
+        .Err(_) => return 0u64
     }
+    for i in 0u64..OVERRIDE_EXPORT_COUNT {
+        reg.register_export(KERNEL32_DLL, .Name(OVERRIDE_NAMES[i].clone()), .FnPtr(OVERRIDE_DISPATCH_BASE + i * DISPATCH_STRIDE))
+    }
+    base + OVERRIDE_EXPORT_COUNT
 }
 
 priv fn dispatch_enum_cal_lcid(
@@ -469,6 +495,19 @@ pub fn dispatch_va_at_with_host(
     a: Win64Args,
 ) -> Option<u64> needs { port_guest_mem.GuestMemSys, Kernel32CHost } {
     if state.destroyed { return .None }
+    if override_id_from_va(va) is .Some(oid) {
+        return match oid {
+            0u64 => .Some(bool_to_rax(get_string_type_w_override(low_u32(a.rcx), a.rdx, low_i32(a.r8), a.r9)))
+            1u64 => .Some(bool_to_rax(get_cp_info_internal(mut state, low_u32(a.rcx), a.rdx)))
+            2u64 => .Some(i32_to_rax(get_locale_info_w_override(mut state, low_u32(a.rcx), low_u32(a.rdx), a.r8, low_i32(a.r9))))
+            3u64 => .Some(i32_to_rax(get_locale_info_ex_override(mut state, a.rcx, low_u32(a.rdx), a.r8, low_i32(a.r9))))
+            4u64 => .Some(i32_to_rax(get_locale_info_a_override(mut state, low_u32(a.rcx), low_u32(a.rdx), a.r8, low_i32(a.r9))))
+            5u64 => .Some(bool_to_rax(is_valid_code_page_override(mut state, low_u32(a.rcx))))
+            6u64 => .Some(i32_to_rax(multi_byte_to_wide_char_override(mut state, low_u32(a.rcx), low_u32(a.rdx), a.r8, low_i32(a.r9), a.arg(4u64), low_i32(a.arg(5u64)))))
+            7u64 => .Some(i32_to_rax(wide_char_to_multi_byte_override(mut state, low_u32(a.rcx), low_u32(a.rdx), a.r8, low_i32(a.r9), a.arg(4u64), low_i32(a.arg(5u64)), a.arg(6u64), a.arg(7u64))))
+            _ => .None
+        }
+    }
     let .Some(id) = export_id_from_va(base_va, stride, va) else { return .None }
     dispatch_by_id_with_host(mut state, id, a)
 }

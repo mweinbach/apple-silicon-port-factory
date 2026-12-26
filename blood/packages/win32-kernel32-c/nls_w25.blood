@@ -1,0 +1,185 @@
+// SPDX-License-Identifier: MIT OR Apache-2.0
+/// Wave 25 `W3-F` high-band NLS override wrappers for `win32_kernel32_c`.
+///
+/// Exported at `DISPATCH_BASE + 0x0002_0000` so existing slot-`0x22` VAs
+/// (`0..EXPORT_COUNT`) remain invariant while allowing `w45_shards.blood` to
+/// supersede the minimal legacy `win32-kernel32` NLS stubs when `wkernel` loads.
+namespace win32_kernel32_c
+
+pub fn get_string_type_w_override(
+    info: u32,
+    src_va: u64,
+    n: i32,
+    out_va: u64,
+) -> i32 needs { port_guest_mem.GuestMemSys, Kernel32CHost } {
+    get_string_type_ex_w(0u32, info, src_va, n, out_va)
+}
+
+pub fn get_locale_info_w_override(
+    mut state: Kernel32CState,
+    lcid: u32,
+    lctype: u32,
+    out_va: u64,
+    cap: i32,
+) -> i32 needs { port_guest_mem.GuestMemSys, Kernel32CHost } {
+    let .Some(loc) = locale_names_sort_by_id(mut state, lcid) else {
+        return fail_i32(ERROR_INVALID_PARAMETER)
+    }
+    get_locale_info_resolved(mut state, loc, lctype, out_va, cap)
+}
+
+pub fn get_locale_info_ex_override(
+    mut state: Kernel32CState,
+    name_va: u64,
+    lctype: u32,
+    out_va: u64,
+    cap: i32,
+) -> i32 needs { port_guest_mem.GuestMemSys, Kernel32CHost } {
+    let .Some(loc) = resolve_locale_name_w(mut state, name_va) else {
+        return fail_i32(ERROR_INVALID_PARAMETER)
+    }
+    get_locale_info_resolved(mut state, loc, lctype, out_va, cap)
+}
+
+pub fn get_locale_info_a_override(
+    mut state: Kernel32CState,
+    lcid: u32,
+    lctype: u32,
+    out_va: u64,
+    cap: i32,
+) -> i32 needs { port_guest_mem.GuestMemSys, Kernel32CHost } {
+    if cap < 0i32 || (cap > 0i32 && out_va == 0u64) { return fail_i32(ERROR_INVALID_PARAMETER) }
+    let .Some(loc) = locale_names_sort_by_id(mut state, lcid) else {
+        return fail_i32(ERROR_INVALID_PARAMETER)
+    }
+    let base = lctype & 0x0FFF_FFFFu32 & bnot32(0x0800_0000u32)
+    if (lctype & LOCALE_RETURN_NUMBER) != 0u32 && !is_numeric_lctype(base) {
+        return fail_i32(ERROR_INVALID_FLAGS)
+    }
+    if base == LOCALE_FONTSIGNATURE {
+        let .Some(sig) = build_locale_signature(loc) else { return fail_i32(ERROR_INVALID_FLAGS) }
+        if cap == 0i32 { return 32i32 }
+        if cap < 32i32 { return fail_i32(ERROR_INSUFFICIENT_BUFFER) }
+        for i in 0u64..8u64 {
+            let _ = guest_write_u32(out_va + i * 4u64, sig[i])
+        }
+        return 32i32
+    }
+    let .Some(v) = locale_info_for(mut state, loc, lctype) else {
+        return fail_i32(ERROR_INVALID_FLAGS)
+    }
+    if (lctype & LOCALE_RETURN_NUMBER) != 0u32 {
+        let radix = if base == 0x01u32 || base == 0x09u32 { 16u32 } else { 10u32 }
+        let .Some(n) = parse_u32_radix(v, radix) else { return fail_i32(ERROR_INVALID_FLAGS) }
+        if cap == 0i32 { return 4i32 }
+        if cap < 4i32 { return fail_i32(ERROR_INSUFFICIENT_BUFFER) }
+        let _ = guest_write_u32(out_va, n)
+        return 4i32
+    }
+    let w = str_to_wide_units_z(v)
+    wide_to_mb_write_guest(mut state, 0u32, w.view_of(), out_va, cap)
+}
+
+pub fn is_valid_code_page_override(
+    mut state: Kernel32CState,
+    cp: u32,
+) -> i32 needs { Kernel32CHost } {
+    if cp < 4u32 { return WIN32_FALSE }
+    if codepages_installed(mut state, cp) { WIN32_TRUE } else { WIN32_FALSE }
+}
+
+pub fn multi_byte_to_wide_char_override(
+    mut state: Kernel32CState,
+    cp_in: u32,
+    flags: u32,
+    mb_va: u64,
+    cb_mb: i32,
+    wc_va: u64,
+    cch_wc: i32,
+) -> i32 needs { port_guest_mem.GuestMemSys, Kernel32CHost } {
+    if mb_va == 0u64 || cb_mb == 0i32 || cb_mb < -1i32 || cch_wc < 0i32 {
+        return fail_i32(ERROR_INVALID_PARAMETER)
+    }
+    if cch_wc > 0i32 && (wc_va == 0u64 || wc_va == mb_va) {
+        return fail_i32(ERROR_INVALID_PARAMETER)
+    }
+    if cp_in == CP_UTF8 && (flags & bnot32(MB_ERR_INVALID_CHARS)) != 0u32 {
+        return fail_i32(ERROR_INVALID_FLAGS)
+    }
+    let count = if cb_mb == -1i32 {
+        guest_strlen(mb_va, DEFAULT_MAX_STR_LEN) + 1u64
+    } else {
+        cb_mb.cast_unsigned().to_u64()
+    }
+    let raw = guest_read_bytes(mb_va, count)
+    let units = match mb_to_wide_vec(mut state, cp_in, flags, raw.view_of()) {
+        .Ok(u) => move u
+        .Err(e) => return fail_i32(e)
+    }
+    if units.len() > 0x7FFF_FFFFu64 { return fail_i32(ERROR_INSUFFICIENT_BUFFER) }
+    let need = units.len().to_u32().cast_signed()
+    if cch_wc == 0i32 { return need }
+    let cap_u = cch_wc.cast_unsigned().to_u64()
+    let copy_n = if units.len() < cap_u { units.len() } else { cap_u }
+    for i in 0u64..copy_n {
+        let _ = guest_write_u16(wc_va + i * 2u64, units[i])
+    }
+    if units.len() > cap_u { return fail_i32(ERROR_INSUFFICIENT_BUFFER) }
+    need
+}
+
+pub fn wide_char_to_multi_byte_override(
+    mut state: Kernel32CState,
+    cp_in: u32,
+    flags: u32,
+    wc_va: u64,
+    cch_wc: i32,
+    mb_va: u64,
+    cb_mb: i32,
+    def_va: u64,
+    used_va: u64,
+) -> i32 needs { port_guest_mem.GuestMemSys, Kernel32CHost } {
+    if wc_va == 0u64 || cch_wc == 0i32 || cch_wc < -1i32 || cb_mb < 0i32 {
+        return fail_i32(ERROR_INVALID_PARAMETER)
+    }
+    if cb_mb > 0i32 && (mb_va == 0u64 || mb_va == wc_va) {
+        return fail_i32(ERROR_INVALID_PARAMETER)
+    }
+    let strict_utf = cp_in == CP_UTF8 || cp_in == CP_UTF7
+    if strict_utf {
+        if def_va != 0u64 || used_va != 0u64 { return fail_i32(ERROR_INVALID_PARAMETER) }
+        if cp_in == CP_UTF8 && (flags & bnot32(WC_ERR_INVALID_CHARS)) != 0u32 {
+            return fail_i32(ERROR_INVALID_FLAGS)
+        }
+    }
+    let count = if cch_wc == -1i32 {
+        guest_wcslen(wc_va, DEFAULT_MAX_STR_LEN) + 1u64
+    } else {
+        cch_wc.cast_unsigned().to_u64()
+    }
+    let units = guest_read_wide_slice(wc_va, count)
+    let def_byte: Option<u8> = if def_va != 0u64 {
+        let db = guest_read_bytes(def_va, 1u64)
+        if db.is_empty() { return fail_i32(ERROR_NOACCESS) }
+        .Some(db[0])
+    } else {
+        .None
+    }
+    let (encoded, used) = match wide_to_mb_vec(mut state, cp_in, flags, units.view_of(), def_byte) {
+        .Ok(pair) => move pair
+        .Err(e) => return fail_i32(e)
+    }
+    if used_va != 0u64 && !strict_utf {
+        let _ = guest_write_u32(used_va, if used { 1u32 } else { 0u32 })
+    }
+    if encoded.len() > 0x7FFF_FFFFu64 { return fail_i32(ERROR_INSUFFICIENT_BUFFER) }
+    let need = encoded.len().to_u32().cast_signed()
+    if cb_mb == 0i32 { return need }
+    let cap_u = cb_mb.cast_unsigned().to_u64()
+    if encoded.len() > cap_u {
+        let _ = guest_write_bytes(mb_va, encoded.slice(0u64, cap_u).view_of())
+        return fail_i32(ERROR_INSUFFICIENT_BUFFER)
+    }
+    let _ = guest_write_bytes(mb_va, encoded.view_of())
+    need
+}

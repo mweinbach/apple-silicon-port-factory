@@ -571,6 +571,89 @@ pub fn cancel_io_ex(h_file: u64, _lp_overlapped: u64) -> u32 needs { port_guest_
     0
 }
 
+priv fn io_range_writable(
+    mut state: Kernel32State,
+    nt: win32_ntdll.NtdllState,
+    va: u64,
+    len: u64,
+) -> bool needs { port_guest_mem.GuestMemSys } {
+    if va == 0u64 { return false }
+    if len == 0u64 { return true }
+    let .Some(end) = checked_add64(va, len) else { return false }
+    let .Some(mbi) = ensure_scratch(mut state, 48u64) else { return false }
+    let cur = va & (std.u64.MAX ^ 0xFFFu64)
+    while cur < end {
+        let st = win32_ntdll.nt_query_virtual_memory(nt, 0xFFFF_FFFF_FFFF_FFFFu64, cur, 0u32, mbi, 48u64, 0u64)
+        if st != 0i32 { return false }
+        let mem_state = guest_read_u32(mbi + 32u64) ?? 0u32
+        let prot = guest_read_u32(mbi + 36u64) ?? 0u32
+        let base_prot = prot & 0xFFu32
+        if mem_state != 0x1000u32 || (prot & 0x100u32) != 0u32 { return false }
+        if base_prot != 0x04u32 && base_prot != 0x08u32 && base_prot != 0x40u32 && base_prot != 0x80u32 {
+            return false
+        }
+        let .Some(next) = checked_add64(cur, 0x1000u64) else { break }
+        cur = next
+    }
+    true
+}
+
+priv fn io_write_u32_safe(
+    mut state: Kernel32State,
+    nt: win32_ntdll.NtdllState,
+    va: u64,
+    val: u32,
+) -> bool needs { port_guest_mem.GuestMemSys } {
+    if va == 0u64 || checked_add64(va, 4u64).is_none() { return false }
+    let p0 = nt.vm.host_prot_at(va) ?? port_guest_mem.PROT_RW
+    let p1 = nt.vm.host_prot_at(va + 3u64) ?? port_guest_mem.PROT_RW
+    if (p0 & port_guest_mem.PROT_WRITE) != 0u32 && (p1 & port_guest_mem.PROT_WRITE) != 0u32 {
+        return guest_write_u32(va, val)
+    }
+    if !io_range_writable(mut state, nt, va, 4u64) { return false }
+    let b: [u8; 4] = [0u8; 4]
+    std.bytes.store_u32_le_slice(mut b, 0u64, val)
+    for i in 0u64..4u64 {
+        let addr = va + i
+        let .Some(alias) = nt.vm.map_subpage_alias(addr, true) else { return false }
+        let .Some(dst) = alias.translate(addr) else {
+            win32_ntdll.unmap_subpage_alias(alias)
+            return false
+        }
+        port_guest_mem.GuestMemSys.wr_u8(dst, b[i])
+        win32_ntdll.unmap_subpage_alias(alias)
+    }
+    true
+}
+
+priv fn io_overlapped_subpage_ok(
+    mut state: Kernel32State,
+    nt: win32_ntdll.NtdllState,
+    h_file: u64,
+    lp_overlapped: u64,
+) -> bool needs { port_guest_mem.GuestMemSys } {
+    let .Some(end_ov) = checked_add64(lp_overlapped, 32u64) else {
+        set_last_error_raw(ERROR_NOACCESS)
+        return false
+    }
+    let op0 = nt.vm.host_prot_at(lp_overlapped) ?? port_guest_mem.PROT_RW
+    let op1 = nt.vm.host_prot_at(end_ov - 1u64) ?? port_guest_mem.PROT_RW
+    if (op0 & port_guest_mem.PROT_WRITE) != 0u32 && (op1 & port_guest_mem.PROT_WRITE) != 0u32 {
+        return true
+    }
+    if !io_range_writable(mut state, nt, lp_overlapped, 32u64) {
+        set_last_error_raw(ERROR_NOACCESS)
+        return false
+    }
+    match nt.handles.get(h_file) {
+        .Some(.File(_)) => true
+        _ => {
+            set_last_error_raw(ERROR_INVALID_HANDLE)
+            false
+        }
+    }
+}
+
 pub fn read_file(
     mut state: Kernel32State,
     mut nt: win32_ntdll.NtdllState,
@@ -584,8 +667,9 @@ pub fn read_file(
         set_last_error_raw(ERROR_INVALID_PARAMETER)
         return 0
     }
-    if bytes_read_va != 0 {
-        let _ = guest_write_u32(bytes_read_va, 0)
+    if bytes_read_va != 0 && !io_write_u32_safe(mut state, nt, bytes_read_va, 0) {
+        set_last_error_raw(ERROR_NOACCESS)
+        return 0
     }
     if is_k32_ext_handle(h_file) {
         return pipe_read_file(mut state, nt, h_file, lp_buffer, n_bytes, bytes_read_va, lp_overlapped)
@@ -611,6 +695,9 @@ pub fn read_file(
     let byte_offset_va: u64 = 0
     let h_event: u64 = 0
     if lp_overlapped != 0 {
+        if !io_overlapped_subpage_ok(mut state, nt, h_file, lp_overlapped) {
+            return 0
+        }
         let .Some(ev) = prepare_overlapped_io(nt, lp_overlapped, scratch + 16) else {
             set_last_error_raw(ERROR_NOACCESS)
             return 0
@@ -690,8 +777,9 @@ pub fn write_file(
         set_last_error_raw(ERROR_INVALID_PARAMETER)
         return 0
     }
-    if bytes_written_va != 0 {
-        let _ = guest_write_u32(bytes_written_va, 0)
+    if bytes_written_va != 0 && !io_write_u32_safe(mut state, nt, bytes_written_va, 0) {
+        set_last_error_raw(ERROR_NOACCESS)
+        return 0
     }
     if is_k32_ext_handle(h_file) {
         return pipe_write_file(mut state, nt, h_file, lp_buffer, n_bytes, bytes_written_va, lp_overlapped)
@@ -733,6 +821,9 @@ pub fn write_file(
     let byte_offset_va: u64 = 0
     let h_event: u64 = 0
     if lp_overlapped != 0 {
+        if !io_overlapped_subpage_ok(mut state, nt, h_file, lp_overlapped) {
+            return 0
+        }
         let .Some(ev) = prepare_overlapped_io(nt, lp_overlapped, scratch + 16) else {
             set_last_error_raw(ERROR_NOACCESS)
             return 0

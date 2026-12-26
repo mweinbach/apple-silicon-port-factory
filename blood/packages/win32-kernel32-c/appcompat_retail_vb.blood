@@ -100,6 +100,7 @@ priv fn appcompat_remove_at(mut state: Kernel32CState, pos: u64) -> Option<Appco
         key: state.appcompat_entries[pos].key.clone()
         display_path: state.appcompat_entries[pos].display_path.clone()
         stamp: state.appcompat_entries[pos].stamp
+        restored: state.appcompat_entries[pos].restored
     }
     let next: Vec<AppcompatEntry> = Vec.with_capacity(n - 1u64)
     for i in 0u64..n {
@@ -108,6 +109,7 @@ priv fn appcompat_remove_at(mut state: Kernel32CState, pos: u64) -> Option<Appco
                 key: state.appcompat_entries[i].key.clone()
                 display_path: state.appcompat_entries[i].display_path.clone()
                 stamp: state.appcompat_entries[i].stamp
+                restored: state.appcompat_entries[i].restored
             })
         }
     }
@@ -115,11 +117,12 @@ priv fn appcompat_remove_at(mut state: Kernel32CState, pos: u64) -> Option<Appco
     .Some(move removed)
 }
 
-priv fn appcompat_insert_entry(
+priv fn appcompat_insert_entry_kind(
     mut state: Kernel32CState,
     key: str,
     display_path: str,
     stamp: Option<FileStamp>,
+    restored: bool,
 ) {
     if appcompat_find_key(state, key) is .Some(pos) {
         let _ = appcompat_remove_at(mut state, pos)
@@ -130,7 +133,17 @@ priv fn appcompat_insert_entry(
         key: key.clone()
         display_path: display_path.clone()
         stamp
+        restored
     })
+}
+
+priv fn appcompat_insert_entry(
+    mut state: Kernel32CState,
+    key: str,
+    display_path: str,
+    stamp: Option<FileStamp>,
+) {
+    appcompat_insert_entry_kind(mut state, key, display_path, stamp, false)
 }
 
 // Win64 `APPHELP_CACHE_SERVICE_LOOKUP` (24 bytes):
@@ -205,6 +218,52 @@ priv fn appcompat_cache_lookup(
     file_handle: u64,
 ) -> i32 needs { Kernel32CHost } {
     appcompat_sync_epoch(mut state)
+    if Kernel32CHost.nt_apphelp_op(APPHELP_CACHE_SERVICE_LOOKUP, key, file_handle) is .Some(nt_st) {
+        if nt_st == STATUS_SUCCESS {
+            let mirror_stamp: Option<FileStamp> = match appcompat_query_stamp(file_handle) {
+                .Ok(s) => s
+                .Err(_) => .None
+            }
+            appcompat_insert_entry_kind(mut state, key, key, mirror_stamp, false)
+            return STATUS_SUCCESS
+        }
+        if nt_st != STATUS_NOT_FOUND {
+            return nt_st
+        }
+        let .Some(rpos) = appcompat_find_key(state, key) else {
+            return STATUS_NOT_FOUND
+        }
+        if !state.appcompat_entries[rpos].restored {
+            let _ = appcompat_remove_at(mut state, rpos)
+            return STATUS_NOT_FOUND
+        }
+        if file_handle == INVALID_HANDLE_VALUE {
+            if appcompat_remove_at(mut state, rpos) is .Some(entry) {
+                state.appcompat_entries.push(move entry)
+            }
+            return STATUS_SUCCESS
+        }
+        let stamp = match appcompat_query_stamp(file_handle) {
+            .Ok(s) => s
+            .Err(status) => { return status }
+        }
+        appcompat_sync_epoch(mut state)
+        let .Some(rpos2) = appcompat_find_key(state, key) else {
+            return STATUS_NOT_FOUND
+        }
+        let same = match (state.appcompat_entries[rpos2].stamp, stamp) {
+            (.Some(a), .Some(b)) => a.last_write_time == b.last_write_time && a.file_size == b.file_size
+            (.None, .None) => true
+            _ => false
+        }
+        if same {
+            let _ = Kernel32CHost.nt_apphelp_op(APPHELP_CACHE_SERVICE_UPDATE, key, file_handle)
+            appcompat_insert_entry_kind(mut state, key, key, stamp, false)
+            return STATUS_SUCCESS
+        }
+        let _ = appcompat_remove_at(mut state, rpos2)
+        return STATUS_NOT_FOUND
+    }
     let .Some(pos) = appcompat_find_key(state, key) else {
         return STATUS_NOT_FOUND
     }
@@ -243,11 +302,15 @@ priv fn appcompat_cache_remove(
     key: str,
 ) -> i32 needs { Kernel32CHost } {
     appcompat_sync_epoch(mut state)
+    let nt_res = Kernel32CHost.nt_apphelp_op(APPHELP_CACHE_SERVICE_REMOVE, key, INVALID_HANDLE_VALUE)
+    let had_local = false
     if appcompat_find_key(state, key) is .Some(pos) {
+        had_local = state.appcompat_entries[pos].restored || nt_res.is_none()
         let _ = appcompat_remove_at(mut state, pos)
-        STATUS_SUCCESS
-    } else {
-        STATUS_NOT_FOUND
+    }
+    match nt_res {
+        .Some(st) => if st == STATUS_SUCCESS || had_local { STATUS_SUCCESS } else { st }
+        .None => if had_local { STATUS_SUCCESS } else { STATUS_NOT_FOUND }
     }
 }
 
@@ -267,6 +330,7 @@ priv fn appcompat_cache_update(
 
 priv fn appcompat_cache_flush(mut state: Kernel32CState) -> i32 needs { Kernel32CHost } {
     state.appcompat_entries = Vec.new()
+    let _ = Kernel32CHost.nt_apphelp_op(APPHELP_CACHE_SERVICE_FLUSH, "", 0u64)
     state.appcompat_last_epoch = Kernel32CHost.flush_appcompat_epoch()
     STATUS_SUCCESS
 }
@@ -278,6 +342,7 @@ priv fn inc_u64_wrap(v: u64) -> u64 {
 
 priv fn appcompat_cache_dump(mut state: Kernel32CState) -> i32 needs { Kernel32CHost } {
     appcompat_sync_epoch(mut state)
+    let _ = Kernel32CHost.nt_apphelp_op(APPHELP_CACHE_SERVICE_DUMP, "", 0u64)
     state.appcompat_dump_count = inc_u64_wrap(state.appcompat_dump_count)
     STATUS_SUCCESS
 }
@@ -312,7 +377,7 @@ pub fn restore_persisted_appcompat_entries(
                 .Some((mtime, size)) => .Some(FileStamp { last_write_time: mtime, file_size: size })
                 .None => .None
             }
-            appcompat_insert_entry(mut state, norm.key, norm.raw, stamp)
+            appcompat_insert_entry_kind(mut state, norm.key, norm.raw, stamp, true)
         }
     }
 }

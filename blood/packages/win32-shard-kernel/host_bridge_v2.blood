@@ -400,10 +400,7 @@ priv fn wb_v2_console_attached(
             .Reentrant | .Contended | .Invalid => false
         }
     }
-    if from_e { return true }
-    let a: [u64; 1] = [0xFFFF_FFF5u64] // STD_OUTPUT_HANDLE
-    let h = wb_call_fwd_u64(port_wave_abi.WAVE_OP_CONSOLE_STDIO, 0u64, a) ?? 0u64
-    h != 0u64 && h != WB_INVALID_HANDLE && wb_call_fwd_u64(port_wave_abi.WAVE_OP_VFS_SEEK_STAT, 12u64, [h]) == .Some(2u64)
+    from_e
 }
 
 priv fn wb_v2_vdm_dirs_get(
@@ -959,8 +956,8 @@ priv fn wb_v2_nls_cache_bump() needs { port_guest_mem.GuestMemSys, port_wave_abi
 
 priv fn wb_v2_nls_cache_count() -> Option<u32> needs { port_guest_mem.GuestMemSys, port_wave_abi.WaveHostSys } {
     match wb_sh_get(WB_SHK_NLS_CACHE, 0u64) {
-        .Some((v, _)) => .Some(wb_u32_lo(v))
-        .None => .Some(0u32)
+        .Some((v, _)) => .Some(wb_u32_lo(v + 1u64))
+        .None => .Some(1u32)
     }
 }
 
@@ -1212,6 +1209,26 @@ priv fn wb_v2_sdb_has_perm_layer(
     dos_path: str,
 ) -> bool needs { port_guest_mem.GuestMemSys, port_wave_abi.WaveHostSys } {
     if dos_path.is_empty() { return false }
+    if wb_alloc_scratch(8256u64) is .Some(sc) {
+        defer wb_free_scratch(sc)
+        if wb_stage_utf16z(sc.0 + 32u64, 4096u64, dos_path).is_some() {
+            port_guest_mem.GuestMemSys.wr_u32(sc.0, 4096u32)
+            let rep = port_wave_abi.WaveHostRep.zero()
+            let rc = wb_peer_call_rep(
+                WB_GSLOT_KERNEL32_C,
+                "apphelp.dll",
+                "SdbGetPermLayerKeys",
+                true,
+                true,
+                [sc.0 + 32u64, sc.0 + 4128u64, sc.0, 0u64],
+                mut rep,
+            )
+            let need = port_guest_mem.GuestMemSys.rd_u32(sc.0)
+            if rc == port_wave_abi.WAVE_HOST_OK && rep.r0 != 0u64 && need > 2u32 {
+                return true
+            }
+        }
+    }
     let sub = "Software\\Microsoft\\Windows NT\\CurrentVersion\\AppCompatFlags\\Layers"
     if wb_reg_get_sz(WB_HKEY_CURRENT_USER, sub, dos_path).is_some() { return true }
     wb_reg_get_sz(WB_HKEY_LOCAL_MACHINE, sub, dos_path).is_some()
@@ -1231,13 +1248,7 @@ priv fn wb_v2_tp_default_stack_sizes() -> Option<(u64, u64)> needs {
     port_guest_mem.GuestMemSys,
     port_wave_abi.WaveHostSys,
 } {
-    let .Some(sc) = wb_alloc_scratch(32u64) else { return .None }
-    defer wb_free_scratch(sc)
-    let st_u = wb_peer_call_u64(WB_GSLOT_KERNEL32_E, "ntdll.dll", "TpQueryPoolStackInformation", true, true, [0u64, sc.0])
-    if st_u is .Some(v) && wb_i32_lo(v) == 0i32 {
-        return .Some((port_guest_mem.GuestMemSys.rd_u64(sc.0), port_guest_mem.GuestMemSys.rd_u64(sc.0 + 8u64)))
-    }
-    .Some((0x10_0000u64, 0x1_0000u64))
+    wb_w3f_tp_default_stack_sizes()
 }
 
 priv fn wb_v2_probe_local(

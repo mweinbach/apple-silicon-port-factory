@@ -978,7 +978,7 @@ pub fn create_hard_link_w() -> u32 needs { port_guest_mem.GuestMemSys } {
 }
 
 pub fn get_system_directory_w(buf_va: u64, cap: u32) -> u32 needs { port_guest_mem.GuestMemSys } {
-    write_sized_wstr(buf_va, cap, "C:\\Windows\\System32", false)
+    write_sized_wstr(buf_va, cap, "C:\\Windows\\system32", false)
 }
 
 pub fn get_user_default_locale_name(buf_va: u64, cap: i32) -> i32 needs { port_guest_mem.GuestMemSys } {
@@ -1177,7 +1177,7 @@ pub fn get_time_zone_information(out_va: u64, dynamic: bool) -> u32 needs { port
 }
 
 pub fn get_system_directory_a(buf_va: u64, cap: u32) -> u32 needs { port_guest_mem.GuestMemSys } {
-    write_sized_cstr(buf_va, cap, "C:\\Windows\\System32", false)
+    write_sized_cstr(buf_va, cap, "C:\\Windows\\system32", false)
 }
 
 pub fn get_geo_info_w(
@@ -1231,7 +1231,11 @@ pub fn expand_environment_strings_a(
     }
     let s = (try out.to_str()).ok() ?? src
     let req = s.len() + 1
-    if cap.to_u64() < req { return req.to_u32() }
+    // On the ANSI path, an exact fit including NUL is still one byte too short (`process.rs:315`).
+    if cap.to_u64() <= req {
+        if cap > 0u32 && dst_va != 0u64 { let _ = guest_write_u8(dst_va, 0u8) }
+        return (req + 1).to_u32()
+    }
     let written = write_sized_cstr(dst_va, cap, s, false)
     if written > 0 { written + 1 } else { 1 }
 }

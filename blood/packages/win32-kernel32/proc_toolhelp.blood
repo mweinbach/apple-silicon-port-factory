@@ -111,6 +111,9 @@ priv struct SnapshotObj {
     mod_cursor: u64
     threads: Vec<SnapshotThread>
     thread_cursor: u64
+    heap_ids: Vec<u64>
+    heap_cursor: u64
+    heap_captured: bool
 }
 
 @derive(Copy, Eq, Show)
@@ -192,9 +195,11 @@ pub fn get_process_memory_info(
         set_last_error_raw(ERROR_INSUFFICIENT_BUFFER)
         return 0
     }
-    let committed = nt.vm.committed_bytes()
-    if committed > state.peak_committed_bytes {
-        state.peak_committed_bytes = committed
+    // Match `win32_ntdll` `ProcessVmCounters` (`std.num.max(committed_bytes, 4096)`).
+    let committed = std.num.max(nt.vm.committed_bytes(), 4096u64)
+    let peak_vm = std.num.max(nt.vm.peak_committed_bytes(), committed)
+    if peak_vm > state.peak_committed_bytes {
+        state.peak_committed_bytes = peak_vm
     }
     let peak = state.peak_committed_bytes
     let write_ex = cb >= PROCESS_MEMORY_COUNTERS_EX_SIZE
@@ -813,6 +818,9 @@ pub fn create_toolhelp32_snapshot(
         mod_cursor: 0
         threads: move threads
         thread_cursor: 0
+        heap_ids: Vec.new()
+        heap_cursor: 0
+        heap_captured: false
     }
     let snap_id = alloc_ext_id(mut state)
     match (try state.k32_handles.insert_with_flags(.Other, h_flags, .Snapshot(snap_id))) {
@@ -825,6 +833,72 @@ pub fn create_toolhelp32_snapshot(
             INVALID_HANDLE_VALUE
         }
     }
+}
+
+/// `CreateToolhelp32Snapshot` capturing the live process heap list at creation time.
+pub fn create_toolhelp32_snapshot_with_heaps(
+    mut state: Kernel32State,
+    nt: win32_ntdll.NtdllState,
+    dw_flags: u32,
+    th32_pid: u32,
+) -> u64 needs { port_guest_mem.GuestMemSys } {
+    let h = create_toolhelp32_snapshot(mut state, dw_flags, th32_pid)
+    if h == INVALID_HANDLE_VALUE || (dw_flags & TH32CS_SNAPHEAPLIST) == 0u32 {
+        return h
+    }
+    let base = nt.heaps.process_heap_handle()
+    let target = std.num.min(nt.heaps.count(), 1024u64)
+    let heaps: Vec<u64> = Vec.with_capacity(target)
+    let i: u64 = 0u64
+    while i < 4096u64 && heaps.len() < target {
+        let cand = std.u64.wrapping_add(base, i * 0x1000u64)
+        if cand != 0u64 && win32_ntdll.rtl_validate_heap(nt, cand, 0u32, 0u64) != 0u8 {
+            heaps.push(cand)
+        }
+        i += 1u64
+    }
+    toolhelp_seed_heaps(mut state, h, heaps.view_of())
+    h
+}
+
+/// Seed captured heap IDs for a snapshot created via `create_toolhelp32_snapshot`.
+pub fn toolhelp_seed_heaps(mut state: Kernel32State, h_snap: u64, heaps: [u64]) {
+    let .Some(snap_id) = lookup_snapshot_id(state, h_snap) else { return }
+    let .Some(snap) = state.snapshots.remove(snap_id) else { return }
+    let next: Vec<u64> = Vec.with_capacity(heaps.len())
+    for i in 0u64..heaps.len() { next.push(heaps[i]) }
+    snap.heap_ids = move next
+    snap.heap_captured = true
+    state.snapshots.insert(snap_id, move snap)
+}
+
+/// Return `.Some(captured)` iff `h_snap` is a live snapshot with `TH32CS_SNAPHEAPLIST`.
+pub fn toolhelp_heap_captured(state: Kernel32State, h_snap: u64) -> Option<bool> {
+    let .Some(snap_id) = lookup_snapshot_id(state, h_snap) else { return .None }
+    let .Some(snap) = state.snapshots.get_view(snap_id) else { return .None }
+    if (snap.flags & TH32CS_SNAPHEAPLIST) == 0u32 { return .None }
+    .Some(snap.heap_captured)
+}
+
+/// Advance the shared `SnapshotObj` heap-list cursor (shared across `DuplicateHandle`).
+pub fn toolhelp_next_heap(mut state: Kernel32State, h_snap: u64, first: bool) -> Result<u64, u32> {
+    let .Some(snap_id) = lookup_snapshot_id(state, h_snap) else { return .Err(ERROR_INVALID_HANDLE) }
+    let .Some(snap) = state.snapshots.remove(snap_id) else { return .Err(ERROR_INVALID_HANDLE) }
+    if (snap.flags & TH32CS_SNAPHEAPLIST) == 0u32 {
+        state.snapshots.insert(snap_id, move snap)
+        return .Err(ERROR_INVALID_HANDLE)
+    }
+    let idx: u64 = if first { 0u64 } else { snap.heap_cursor }
+    let res: Result<u64, u32> = if idx < snap.heap_ids.len() {
+        let hid = snap.heap_ids[idx]
+        snap.heap_cursor = idx + 1u64
+        .Ok(hid)
+    } else {
+        snap.heap_cursor = snap.heap_ids.len()
+        .Err(ERROR_NO_MORE_FILES)
+    }
+    state.snapshots.insert(snap_id, move snap)
+    res
 }
 
 priv fn write_fixed_cstr_field(va: u64, cap_bytes: u64, text: str) needs { port_guest_mem.GuestMemSys } {

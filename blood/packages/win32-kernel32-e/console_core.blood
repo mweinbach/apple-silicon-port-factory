@@ -88,6 +88,11 @@ pub struct ConsoleScreen {
     pub gfx_bits_len: u64
     pub gfx_server_mutex: u64
     pub gfx_cursor_handle: u64
+    // Virtual-terminal CSI parser state (`ENABLE_VIRTUAL_TERMINAL_PROCESSING`)
+    pub vt_state: u8
+    pub vt_params: Vec<i32>
+    pub vt_cur: i32
+    pub vt_has_num: bool
 }
 
 pub fn make_primary_screen(cols: i32, rows: i32) -> ConsoleScreen {
@@ -131,6 +136,10 @@ pub fn make_primary_screen(cols: i32, rows: i32) -> ConsoleScreen {
         gfx_bits_len: 0u64
         gfx_server_mutex: 0u64
         gfx_cursor_handle: 0u64
+        vt_state: 0u8
+        vt_params: Vec.new()
+        vt_cur: 0i32
+        vt_has_num: false
     }
 }
 
@@ -397,7 +406,6 @@ pub fn console_attach(
 ) -> Option<(u64, u64)> needs { Kernel32EHost } {
     if state.console_attached || state.destroyed { return .None }
     state.console_session_gen += 1u64
-    let gen = state.console_session_gen
     let c = if cols > 0i32 { min_i32(cols, 32_767i32) } else { 120i32 }
     let r = if rows > 0i32 { min_i32(rows, 32_767i32) } else { 50i32 }
     let sid = alloc_screen_id(mut state)
@@ -421,25 +429,21 @@ pub fn console_attach(
     state.console_vdm_hidden = false
     state.console_eudc = load_local_eudc_from_nls()
     state.console_input = ConsoleInputState.new()
-    let hin = alloc_local_handle(mut state, HANDLE_BASE_CONSOLE_IN)
-    let hout = alloc_local_handle(mut state, HANDLE_BASE_CONSOLE_OUT)
     let rw = 0xC000_0000u32
-    state.console_handles.insert(hin, ConsoleHandleObj {
-        session_gen: gen
-        is_input: true
-        screen_id: 0u32
-        access: rw
-        flags: 0u32
-    })
-    state.console_handles.insert(hout, ConsoleHandleObj {
-        session_gen: gen
-        is_input: false
-        screen_id: sid
-        access: rw
-        flags: 0u32
-    })
+    let .Ok(hin) = console_open_device(mut state, true, rw, 0u32, 0u32) else {
+        state.console_attached = false
+        let _ = state.console_screens.remove(sid)
+        return .None
+    }
+    let .Ok(hout) = console_open_device(mut state, false, rw, 0u32, sid) else {
+        if state.console_handles.remove(hin).is_none() { let _ = Kernel32EHost.close_handle(hin) }
+        state.console_attached = false
+        let _ = state.console_screens.remove(sid)
+        return .None
+    }
     state.console_std_in = hin
     state.console_std_out = hout
+    Kernel32EHost.console_signal_input_ready(false)
     .Some((hin, hout))
 }
 
@@ -742,6 +746,28 @@ pub fn k32_duplicate_console_handle(
         }
         return copy
     }
+    if lookup_console_handle(state, handle) is .Some(obj) && is_console_handle_live(state, obj) {
+        if (options & DUPLICATE_SAME_ACCESS) == 0u32 && (access & bnot32(obj.access)) != 0u32 {
+            return fail_handle(ERROR_ACCESS_DENIED)
+        }
+        let new_access = if (options & DUPLICATE_SAME_ACCESS) != 0u32 { obj.access } else { access }
+        let new_flags: u32 = if inherit != WIN32_FALSE { HANDLE_FLAG_INHERIT } else { 0u32 }
+        if !obj.is_input && obj.screen_id != 0u32 {
+            if state.console_screens.remove(obj.screen_id) is .Some(raw) {
+                let scr = move raw
+                scr.refcount += 1u64
+                state.console_screens.insert(obj.screen_id, move scr)
+            }
+        }
+        let copy = match console_open_device(mut state, obj.is_input, new_access, new_flags, obj.screen_id) {
+            .Ok(h) => h
+            .Err(e) => return fail_handle(e)
+        }
+        if (options & DUPLICATE_CLOSE_SOURCE) != 0u32 {
+            let _ = Kernel32EHost.close_handle(handle)
+        }
+        return copy
+    }
     match Kernel32EHost.duplicate_handle(handle, access, inherit != WIN32_FALSE, options) {
         .Some(h) if h != 0u64 => h
         _ => fail_handle(ERROR_INVALID_HANDLE)
@@ -927,7 +953,7 @@ pub fn current_input_exe(state: Kernel32EState) -> Vec<u16> needs { Kernel32EHos
         }
     }
     let base = if found_sep { img[(last_sep + 1u64)..img.len()] } else { img[0u64..img.len()] }
-    let units = str_to_u16(base.clone())
+    let units = str_to_u16(base)
     let n = min_u64(units.len(), CONSOLE_MAX_PATH)
     clone_u16_vec(units.view_of()[0u64..n])
 }

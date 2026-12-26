@@ -336,6 +336,9 @@ priv layer MockK32Host: Kernel32EHost {
     fn console_generate_ctrl_event(_event: u32, _group_id: u32) {}
     fn console_signal_input_ready(_signaled: bool) {}
     fn console_poll_host_input() -> Vec<u8> { Vec.new() }
+    fn console_swap_std_handles(_attach: bool, _hin: u64, _hout: u64) {}
+    fn safe_read_subpage(_addr: u64, _len: u64) -> Option<Result<Vec<u8>, u32>> { .None }
+    fn safe_write_subpage(_addr: u64, _data: [u8]) -> Option<bool> { .None }
     fn decode_cp(cp: u32, bytes: [u8], strict: bool) -> Result<Vec<u16>, u32> {
         if cp == 932u32 && bytes.len() == 2u64 && bytes[0] == 0xF0u8 && bytes[1] == 0x40u8 {
             return .Ok([0xE000u16])
@@ -504,6 +507,9 @@ priv layer MockBadMemThreshHost: Kernel32EHost {
     fn console_generate_ctrl_event(_e: u32, _g: u32) {}
     fn console_signal_input_ready(_s: bool) {}
     fn console_poll_host_input() -> Vec<u8> { Vec.new() }
+    fn console_swap_std_handles(_attach: bool, _hin: u64, _hout: u64) {}
+    fn safe_read_subpage(_addr: u64, _len: u64) -> Option<Result<Vec<u8>, u32>> { .None }
+    fn safe_write_subpage(_addr: u64, _data: [u8]) -> Option<bool> { .None }
     fn decode_cp(cp: u32, bytes: [u8], strict: bool) -> Result<Vec<u16>, u32> { default_decode_cp(cp, bytes, strict) }
     fn encode_cp(cp: u32, units: [u16]) -> Result<EncodedCp, u32> { default_encode_cp(cp, units) }
     fn is_dbcs_lead_byte(_cp: u32, _b: u8) -> bool { false }
@@ -552,8 +558,8 @@ test "registry count ordering bounds kernel32 only and destroy" {
     assert is_dispatch_va(CONSOLE_WNDPROC_VA)
 
     let reg = win32_abi_core.DllRegistry.new()
-    assert register_exports(mut reg) == 200u64
-    assert reg.builtin_count() == 200u64
+    assert register_exports(mut reg) == 219u64
+    assert reg.builtin_count() == 219u64
 
     let seen: Set<str> = Set.new()
     let prev = ""

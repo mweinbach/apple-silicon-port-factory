@@ -667,8 +667,12 @@ pub fn mailslot_has_any_pending(state: Kernel32State) -> bool {
     false
 }
 
-/// Return `true` iff `tid` has at least one queued asynchronous mailslot read.
+/// Return `true` iff `tid` has at least one queued asynchronous mailslot read
+/// or pending overlapped `LockFileEx` request.
 pub fn mailslot_has_pending_io(state: Kernel32State, tid: u32) -> bool {
+    for p in state.pending_file_locks.view_of() {
+        if p.tid == tid { return true }
+    }
     if state.mailslots.slots.is_empty() { return false }
     let keys = state.mailslots.slots.keys()
     for id in keys {

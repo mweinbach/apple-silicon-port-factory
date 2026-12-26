@@ -373,16 +373,19 @@ priv layer WaveKernel32EHost(
         if h == 0u64 || h == WB_INVALID_HANDLE { .None } else { .Some(h) }
     }
 
-    fn console_lookup_external_handle(handle: u64) -> Option<win32_kernel32_e.ExternalConsoleInfo> { wb_w25_console_lookup_ext(handle) }
-    fn console_open_external_device(sg: u64, ii: bool, ac: u32, hf: u32, si: u32) -> Option<Result<u64, u32>> { wb_w25_console_open_ext(sg, ii, ac, hf, si) }
+    fn console_lookup_external_handle(handle: u64) -> Option<win32_kernel32_e.ExternalConsoleInfo> { wb_w3f_console_lookup_ext(handle) }
+    fn console_open_external_device(sg: u64, ii: bool, ac: u32, hf: u32, si: u32) -> Option<Result<u64, u32>> { wb_w3f_console_open_ext(sg, ii, ac, hf, si) }
 
     fn console_generate_ctrl_event(event: u32, group_id: u32) {
         let a: [u64; 2] = [event.to_u64(), group_id.to_u64()]
         let _ = wb_dispatch_u64("kernel32.dll", "GenerateConsoleCtrlEvent", a)
     }
 
-    fn console_signal_input_ready(signaled: bool) { wb_w25_console_signal_input_ready(signaled) }
+    fn console_signal_input_ready(signaled: bool) { wb_w3f_console_signal_input_ready(signaled) }
     fn console_poll_host_input() -> Vec<u8> { wb_w25_console_poll_host_input() }
+    fn console_swap_std_handles(attach: bool, hin: u64, hout: u64) { wb_w3f_console_swap_std_handles(attach, hin, hout) }
+    fn safe_read_subpage(addr: u64, len: u64) -> Option<Result<Vec<u8>, u32>> { wb_w3f_safe_read_subpage(addr, len) }
+    fn safe_write_subpage(addr: u64, data: [u8]) -> Option<bool> { wb_w3f_safe_write_subpage(addr, data) }
 
     fn decode_cp(cp: u32, bytes: [u8], strict: bool) -> Result<Vec<u16>, u32> {
         provide { WaveKernel32CHost(sh.share()) } {
@@ -481,9 +484,15 @@ priv layer WaveKernel32EHost(
     fn user_create_console_menu(close_disabled: bool) -> u64 {
         let empty: [u64; 0] = []
         let hm = wb_dispatch_u64("user32.dll", "CreatePopupMenu", empty) ?? 0u64
-        if hm != 0u64 && close_disabled {
-            let a: [u64; 3] = [hm, 0xF060u64, 1u64]
-            let _ = wb_dispatch_u64("user32.dll", "EnableMenuItem", a)
+        if hm != 0u64 {
+            let flags: u64 = if close_disabled { 1u64 } else { 0u64 }
+            if wb_alloc_scratch(32u64) is .Some(sc) {
+                let _ = wb_stage_utf16z(sc.0, 32u64, "&Close")
+                let _ = wb_dispatch_u64("user32.dll", "AppendMenuW", [hm, flags, 0xF060u64, sc.0])
+                wb_free_scratch(sc)
+            } else {
+                let _ = wb_dispatch_u64("user32.dll", "AppendMenuW", [hm, flags, 0xF060u64, 0u64])
+            }
         }
         hm
     }
@@ -525,40 +534,15 @@ priv layer WaveKernel32EHost(
     }
 
     fn user_register_console_class(wndproc_va: u64, cursor: u64) -> bool {
-        let .Some(sc) = wb_alloc_scratch(256u64) else { return false }
-        defer wb_free_scratch(sc)
-        let cls_va = sc.0 + 96u64
-        if wb_stage_utf16z(cls_va, 128u64, "ConsoleWindowClass").is_none() { return false }
-        port_guest_mem.GuestMemSys.wr_u32(sc.0 + 0u64, 80u32)
-        port_guest_mem.GuestMemSys.wr_u32(sc.0 + 4u64, 3u32)
-        port_guest_mem.GuestMemSys.wr_u64(sc.0 + 8u64, wndproc_va)
-        port_guest_mem.GuestMemSys.wr_u64(sc.0 + 40u64, cursor)
-        port_guest_mem.GuestMemSys.wr_u64(sc.0 + 64u64, cls_va)
-        let a: [u64; 1] = [sc.0]
-        (wb_call_fwd_u64(port_wave_abi.WAVE_OP_USER32_CLASS_OP, 0u64, a) ?? 0u64) != 0u64
+        wb_w3f_register_console_class(wndproc_va, cursor)
     }
 
     fn user_create_console_window(title_units: [u16], w: i32, h: i32) -> u64 {
-        let .Some(sc) = wb_alloc_scratch(8320u64) else { return 0u64 }
-        defer wb_free_scratch(sc)
-        let cls_va = sc.0
-        let title_va = sc.0 + 128u64
-        if wb_stage_utf16z(cls_va, 128u64, "ConsoleWindowClass").is_none()
-            || wb_stage_units_z(title_va, 8192u64, title_units).is_none()
-        {
-            return 0u64
-        }
-        let a: [u64; 12] = [
-            0u64, cls_va, title_va, 0x00CF_0000u64,
-            0x8000_0000u64, 0x8000_0000u64, w.cast_unsigned().to_u64(), h.cast_unsigned().to_u64(),
-            0u64, 0u64, 0u64, 0u64,
-        ]
-        wb_call_fwd_u64(port_wave_abi.WAVE_OP_USER32_WINDOW_LIFECYCLE, 0u64, a) ?? 0u64
+        wb_w3f_create_console_window(title_units, w, h)
     }
 
     fn user_destroy_window(hwnd: u64) {
-        let a: [u64; 1] = [hwnd]
-        let _ = wb_call_fwd_u64(port_wave_abi.WAVE_OP_USER32_WINDOW_LIFECYCLE, 2u64, a)
+        wb_w3f_destroy_console_window(hwnd)
     }
 
     fn user_get_client_rect(hwnd: u64) -> Option<win32_kernel32_e.RectI32> {
@@ -575,8 +559,7 @@ priv layer WaveKernel32EHost(
     }
 
     fn user_set_window_size(hwnd: u64, w: i32, h: i32) {
-        let a: [u64; 7] = [hwnd, 0u64, 0u64, 0u64, w.cast_unsigned().to_u64(), h.cast_unsigned().to_u64(), 0x16u64]
-        let _ = wb_call_fwd_u64(port_wave_abi.WAVE_OP_USER32_WINDOW_MUTATE, 1u64, a)
+        wb_w3f_set_console_window_size(hwnd, w, h)
     }
 
     fn user_invalidate_rect(hwnd: u64) {

@@ -284,9 +284,26 @@ pub fn export_id_from_va(base: u64, stride: u64, va: u64) -> Option<u32> {
     .Some(idx.to_u32())
 }
 
-/// True iff `va` is a valid aligned default dispatch token in `[DISPATCH_BASE, DISPATCH_END)`.
+priv const OVERRIDE_DISPATCH_BASE: u64 = DISPATCH_BASE + 0x0002_0000u64
+priv const OVERRIDE_EXPORT_COUNT: u64 = 3u64
+priv const OVERRIDE_NAMES: [str; 3] = [
+    "QueryDosDeviceA"
+    "QueryDosDeviceW"
+    "GetApplicationRecoveryCallback"
+]
+
+priv fn override_id_from_va(va: u64) -> Option<u32> {
+    if va < OVERRIDE_DISPATCH_BASE { return .None }
+    let delta = va - OVERRIDE_DISPATCH_BASE
+    if (delta % DISPATCH_STRIDE) != 0u64 { return .None }
+    let idx = delta / DISPATCH_STRIDE
+    if idx >= OVERRIDE_EXPORT_COUNT { return .None }
+    .Some(idx.to_u32())
+}
+
+/// True iff `va` is a valid aligned default dispatch token in `[DISPATCH_BASE, DISPATCH_END)` or high-band override.
 pub fn is_dispatch_va(va: u64) -> bool {
-    export_id_from_va(DISPATCH_BASE, DISPATCH_STRIDE, va).is_some()
+    export_id_from_va(DISPATCH_BASE, DISPATCH_STRIDE, va).is_some() || override_id_from_va(va).is_some()
 }
 
 /// True iff `(KERNEL32_DLL, name)` already has a direct concrete `.FnPtr`/`.DataPtr`.
@@ -301,7 +318,17 @@ priv fn has_direct_concrete(reg: win32_abi_core.DllRegistry, name: str) -> bool 
 /// preserving any already-registered direct concrete `.FnPtr`/`.DataPtr` entry
 /// while upgrading `.WineStub` entries. Never touches `kernelbase.dll`.
 pub fn register_exports(mut reg: win32_abi_core.DllRegistry) -> RegisterStats {
-    (try register_exports_at(mut reg, DISPATCH_BASE, DISPATCH_STRIDE)).ok() ?? RegisterStats {}
+    let stats = (try register_exports_at(mut reg, DISPATCH_BASE, DISPATCH_STRIDE)).ok() ?? RegisterStats {}
+    for i in 0u64..OVERRIDE_EXPORT_COUNT {
+        let name = OVERRIDE_NAMES[i]
+        if has_direct_concrete(reg, name) {
+            stats.skipped_existing += 1u64
+        } else {
+            reg.register_export(KERNEL32_DLL, .Name(name.clone()), .FnPtr(OVERRIDE_DISPATCH_BASE + i * DISPATCH_STRIDE))
+            stats.fn_added += 1u64
+        }
+    }
+    stats
 }
 
 /// Validate `(base, stride)` and register all 223 `.FnPtr` exports on `kernel32.dll`.
@@ -659,6 +686,15 @@ pub fn dispatch_va_with_host(
     va: u64,
     a: Win64Args,
 ) -> Option<u64> needs { port_guest_mem.GuestMemSys, Kernel32DHost } {
+    if override_id_from_va(va) is .Some(oid) {
+        if st.destroyed { return .None }
+        return match oid {
+            0u32 => .Some(op_query_dos_device(st, a.rcx, a.rdx, low_u32(a.r8), false).to_u64())
+            1u32 => .Some(op_query_dos_device(st, a.rcx, a.rdx, low_u32(a.r8), true).to_u64())
+            2u32 => .Some(i32_to_rax(op_get_application_recovery_callback(st, a.rcx, a.rdx, a.r8, a.r9, win64_arg(a, 4u64))))
+            _ => .None
+        }
+    }
     let .Some(id) = export_id_from_va(base, stride, va) else { return .None }
     dispatch_by_id_with_host(mut st, id, a)
 }

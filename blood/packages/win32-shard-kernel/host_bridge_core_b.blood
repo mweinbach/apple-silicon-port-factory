@@ -82,7 +82,7 @@ priv layer WaveKernel32CoreHost(
         if ev != 0u64 { let _ = wb_reset_event(ev) }
     }
 
-    fn alloc_object_handle(inherit: bool) -> u64 { wb_v2_alloc_obj_handle(1u64, if inherit { 1u64 } else { 0u64 }) }
+    fn alloc_object_handle(inherit: bool) -> u64 { wb_w3f_alloc_real_obj_handle(inherit) }
     fn close_object_handle(handle: u64) -> bool { wb_v2_close_obj_handle(handle) }
 
     fn duplicate_handle_close_source(handle: u64) -> u64 {
@@ -153,7 +153,10 @@ priv layer WaveKernel32CoreHost(
 
     fn reg_close_key(key: u64) -> u32 { wb_reg_close(key) }
     fn guest_registry_bytes() -> u64 { wb_w25_guest_registry_bytes() }
-    fn reg_open_subkey(root: u64, subkey: str) -> Result<u64, u32> { wb_reg_open_w(root, subkey, WB_KEY_READ) }
+    fn reg_open_subkey(root: u64, subkey: str) -> Result<u64, u32> {
+        wb_w3f_maybe_seed_time_zones(sh, root, subkey)
+        wb_reg_open_w(root, subkey, WB_KEY_READ)
+    }
 
     fn reg_query_value(key: u64, name: str) -> Result<win32_kernel32_core.RegValue, u32> {
         match wb_reg_query_raw_w(key, name) {
@@ -188,7 +191,10 @@ priv layer WaveKernel32CoreHost(
         }
     }
 
-    fn on_appcompat_flush() { wb_w25_on_appcompat_flush() }
+    fn on_appcompat_flush() {
+        wb_w25_on_appcompat_flush()
+        wb_w3f_nt_apphelp_flush(WB_GSLOT_KERNEL32_CORE)
+    }
     fn process_heap() -> u64 { wb_process_heap() }
 
     fn rtl_extend_heap(handle: u64, flags: u32, base: u64, size: u64) -> i32 {
@@ -756,6 +762,7 @@ priv layer WaveKernel32BHost(
     }
 
     fn console_is_handle(handle: u64) -> bool {
+        if wb_w3f_console_lookup_ext(handle).is_some() { return true }
         sh.with { tbl =>
             match tbl.claim<Vec<win32_kernel32_e.Kernel32EState>>(SLOT_KERNEL32_E, WB_SIBLING_WAIT_NS) {
                 .Claimed { lease, value } => {
@@ -1208,9 +1215,18 @@ priv layer WaveKernel32BHost(
     }
 
     fn create_file_mapping(
-        file_handle: u64, _desired_access: u32, protect: u32,
+        file_handle: u64, desired_access: u32, protect: u32,
         max_size: u64, name: Option<str>, inherit: bool,
     ) -> win32_kernel32_b.CreatedHandle fails { win32_kernel32_b.HostWin32Error } {
+        let eff_protect = if desired_access != 0u32 && (desired_access & 2u32) == 0u32 {
+            let low = protect & 0xFFu32
+            let hi = protect & 0xFFFF_FF00u32
+            if low == 0x04u32 { hi | 0x02u32 }
+            else if low == 0x40u32 { hi | 0x20u32 }
+            else { protect }
+        } else {
+            protect
+        }
         let .Some(sc) = wb_alloc_scratch(8256u64) else {
             fail win32_kernel32_b.HostWin32Error { code: WB_ERR_NOT_ENOUGH_MEMORY }
         }
@@ -1225,9 +1241,15 @@ priv layer WaveKernel32BHost(
             }
             .None => 0u64
         }
+        let eff_size = if file_handle == WB_INVALID_HANDLE && max_size > 0u64 {
+            let rem = max_size & 0xFFFu64
+            if rem == 0u64 { max_size } else { max_size + (0x1000u64 - rem) }
+        } else {
+            max_size
+        }
         let a: [u64; 6] = [
-            file_handle, sa_va, protect.to_u64(),
-            (max_size >> 32u64) & 0xFFFF_FFFFu64, max_size & 0xFFFF_FFFFu64, name_va,
+            file_handle, sa_va, eff_protect.to_u64(),
+            (eff_size >> 32u64) & 0xFFFF_FFFFu64, eff_size & 0xFFFF_FFFFu64, name_va,
         ]
         let rep = port_wave_abi.WaveHostRep.zero()
         let rc = wb_call_fwd(port_wave_abi.WAVE_OP_SECTION_CREATE_OPEN, 0u64, a, mut rep)

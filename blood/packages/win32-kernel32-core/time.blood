@@ -665,14 +665,26 @@ pub fn encode_zone_rule(index: u16) -> Vec<u8> {
 pub fn for_each_zone_value(emit: (str, str, u32, [u8]) -> ()) needs { Kernel32CoreHost } {
     for zi in 0u64..TZ_ZONE_COUNT {
         let .Some(zone) = zone_record(zi) else { continue }
-        let .Some(standard) = Kernel32CoreHost.tzres_string(zone.resource) else { continue }
+        let standard = match Kernel32CoreHost.tzres_string(zone.resource) {
+            .Some(s) => move s
+            .None => match tzres_builtin_string(zone.resource) {
+                .Some(s) => move s
+                .None => continue
+            }
+        }
         let key = if standard == "Coordinated Universal Time" { "UTC" } else { standard }
         let zpath = r"HKLM\Software\Microsoft\Windows NT\CurrentVersion\Time Zones\"
         zpath.push(key)
         for off in 0u16..3u16 {
             let vname = if off == 0u16 { "Std" } else if off == 1u16 { "Dlt" } else { "Display" }
             let id = zone.resource + off
-            let .Some(text) = Kernel32CoreHost.tzres_string(id) else { continue }
+            let text = match Kernel32CoreHost.tzres_string(id) {
+                .Some(s) => move s
+                .None => match tzres_builtin_string(id) {
+                    .Some(s) => move s
+                    .None => continue
+                }
+            }
             let tb = win32_rt_base.utf8_to_utf16le_z(text)
             emit(zpath, vname, REG_SZ, tb.view_of())
             let mui_name = "MUI_"

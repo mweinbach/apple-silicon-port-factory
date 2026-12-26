@@ -547,15 +547,21 @@ priv fn op_get_locale_info_helper(
         }
         if !valid { normalized |= LOCALE_NOUSEROVERRIDE }
     }
+    let saved = get_last_err()
+    set_last_err(win32_abi_core.ERROR_CALL_NOT_IMPLEMENTED)
     if cch > 0i32 {
-        let byte_len = cch.cast_unsigned().to_u64() * 2u64
+        let need = KernelbaseExtHost.get_locale_info_resolved(loc.lcid, loc.bcp47, normalized, 0u64, 0i32)
+        if need <= 0i32 { return 0i32 }
+        if need > cch {
+            set_last_err(win32_abi_core.ERROR_INSUFFICIENT_BUFFER)
+            return 0i32
+        }
+        let byte_len = need.cast_unsigned().to_u64() * 2u64
         if !guest_accessible(out_va, byte_len, true) {
             set_last_err(win32_abi_core.ERROR_NOACCESS)
             return 0i32
         }
     }
-    let saved = get_last_err()
-    set_last_err(win32_abi_core.ERROR_CALL_NOT_IMPLEMENTED)
     let dst = if cch == 0i32 { 0u64 } else { out_va }
     let ret = KernelbaseExtHost.get_locale_info_resolved(loc.lcid, loc.bcp47, normalized, dst, cch)
     if ret > 0i32 {

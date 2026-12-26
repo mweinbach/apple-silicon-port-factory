@@ -134,10 +134,14 @@ priv fn create_file_mapping_impl(
             set_last_error_raw(ERROR_NOT_ENOUGH_MEMORY)
             return 0
         }
+        let .Some(logical) = align_up64(req_size, win32_ntdll.GUEST_PAGE_SIZE) else {
+            set_last_error_raw(ERROR_NOT_ENOUGH_MEMORY)
+            return 0
+        }
         match (try port_guest_mem.shm_create(backing)) {
             .Ok(new_fd) => {
                 fd = new_fd
-                size = req_size
+                size = logical
             }
             .Err(_) => {
                 set_last_error_raw(ERROR_NOT_ENOUGH_MEMORY)
@@ -438,11 +442,41 @@ pub fn map_view_of_file_ex(
     }
     let shared = !is_copy
     let sharing = if shared { port_guest_mem.MapSharing.Shared } else { port_guest_mem.MapSharing.Private }
-    let va = match (try port_guest_mem.vm_map_fd(obj.fd, offset, host_len, host_prot, base_addr, base_addr != 0, sharing)) {
-        .Ok(p) => p
-        .Err(_) => {
+    let va: u64 = 0u64
+    if base_addr == 0u64 {
+        let .Some(probe_len) = align_up64(host_len + FM_ALLOC_GRANULARITY, host_ps) else {
             set_last_error_raw(ERROR_NOT_ENOUGH_MEMORY)
             return 0
+        }
+        let attempt: u32 = 0u32
+        while attempt < 8u32 && va == 0u64 {
+            if (try port_guest_mem.vm_alloc(0u64, probe_len, port_guest_mem.PROT_NONE, false)) is .Ok(raw_va) {
+                let aligned = align_up64(raw_va, FM_ALLOC_GRANULARITY) ?? 0u64
+                let _ = (try port_guest_mem.vm_free(raw_va, probe_len)).is_ok()
+                if aligned != 0u64 {
+                    if (try port_guest_mem.vm_map_fd(obj.fd, offset, host_len, host_prot, aligned, true, sharing)) is .Ok(p) {
+                        va = p
+                    }
+                }
+            }
+            attempt += 1u32
+        }
+        if va == 0u64 {
+            match (try port_guest_mem.vm_map_fd(obj.fd, offset, host_len, host_prot, 0u64, false, sharing)) {
+                .Ok(p) => va = p
+                .Err(_) => {
+                    set_last_error_raw(ERROR_NOT_ENOUGH_MEMORY)
+                    return 0
+                }
+            }
+        }
+    } else {
+        va = match (try port_guest_mem.vm_map_fd(obj.fd, offset, host_len, host_prot, base_addr, true, sharing)) {
+            .Ok(p) => p
+            .Err(_) => {
+                set_last_error_raw(ERROR_NOT_ENOUGH_MEMORY)
+                return 0
+            }
         }
     }
     if !nt.vm.register_mapped(va, logical_len, host_len, obj.protect, win_prot) {
@@ -474,11 +508,29 @@ pub fn unmap_view_of_file(
         set_last_error_raw(ERROR_INVALID_PARAMETER)
         return 0
     }
-    let .Some(host_len) = nt.vm.unregister_mapped(base_addr) else {
+    let target = base_addr
+    let host_len_opt = nt.vm.unregister_mapped(target)
+    if host_len_opt.is_none() {
+        let host_ps = nt.vm.host_page_size()
+        if (try port_guest_mem.vm_alloc(0u64, host_ps, port_guest_mem.PROT_RW, false)) is .Ok(sc) {
+            let st = win32_ntdll.nt_query_virtual_memory(
+                nt, CURRENT_PROCESS_HANDLE, base_addr, 0u32, sc, 48u64, 0u64,
+            )
+            let alloc_base = if st == 0i32 { port_guest_mem.GuestMemSys.rd_u64(sc + 8u64) } else { 0u64 }
+            let _ = (try port_guest_mem.vm_free(sc, host_ps)).is_ok()
+            if alloc_base != 0u64 && alloc_base != base_addr {
+                if nt.vm.unregister_mapped(alloc_base) is .Some(hlen) {
+                    target = alloc_base
+                    host_len_opt = .Some(hlen)
+                }
+            }
+        }
+    }
+    let .Some(host_len) = host_len_opt else {
         set_last_error_raw(ERROR_INVALID_PARAMETER)
         return 0
     }
-    let _ = (try port_guest_mem.vm_free(base_addr, host_len)).is_ok()
+    let _ = (try port_guest_mem.vm_free(target, host_len)).is_ok()
     1
 }
 

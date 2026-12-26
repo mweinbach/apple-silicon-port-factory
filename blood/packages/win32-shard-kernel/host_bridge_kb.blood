@@ -113,9 +113,13 @@ priv layer WaveKernelbaseExtHost(
             match tbl.claim<Vec<win32_kernel32_f.Kernel32FState>>(SLOT_KERNEL32_F, WB_SIBLING_WAIT_NS) {
                 .Claimed { lease, value } => {
                     let legacy: Option<Option<str>> = if value.is_empty() {
-                        .None
+                        .Some(.None)
                     } else {
-                        win32_kernel32_f.dll_search_config(value[0]).legacy_dll_dir
+                        match win32_kernel32_f.dll_search_config(value[0]).legacy_dll_dir {
+                            .Some(.Some(d)) => .Some(.Some(move d))
+                            .Some(.None) => .Some(.Some(""))
+                            .None => .Some(.None)
+                        }
                     }
                     tbl.release<Vec<win32_kernel32_f.Kernel32FState>>(SLOT_KERNEL32_F, move lease, move value)
                     move legacy
@@ -126,7 +130,7 @@ priv layer WaveKernelbaseExtHost(
     }
 
     fn env_get(name: str) -> Option<Option<str>> { wb_get_env_tristate(name) }
-    fn env_generation() -> u32 { wb_v2_env_generation() }
+    fn env_generation() -> u32 { wb_w3f_env_generation() }
     fn expand_env(text: str) -> Option<str> { wb_expand_env(text) }
     fn system_directory() -> Option<str> { wb_special_dir_w(2u64) }
     fn windows_directory() -> Option<str> { wb_special_dir_w(0u64) }
@@ -332,7 +336,7 @@ priv layer WaveKernelbaseExtHost(
         }
         defer { let _ = wb_reg_close(hk) }
         match wb_reg_query_raw_w(hk, value_name) {
-            .Ok((_, data)) => .Ok(move data)
+            .Ok((ty, data)) => if ty == 1u32 { .Ok(move data) } else { .Err(13u32) }
             .Err(e) => .Err(e)
         }
     }
@@ -451,16 +455,7 @@ priv layer WaveKernelbaseExtHost(
     fn has_impersonation_token() -> Result<bool, u32> { wb_w25_has_impersonation_token() }
 
     fn resolve_token(token: u64, _access: u32) -> Result<(), u32> {
-        if token == WB_CURRENT_PROCESS_TOKEN { return .Ok(()) }
-        let req = port_wave_abi.WaveHostReq.for_op(port_wave_abi.WAVE_OP_SEC_TOKEN_INFO)
-        req.subop = 2u64
-        req.a0 = token
-        let rep = port_wave_abi.WaveHostRep.zero()
-        if port_wave_abi.host_call(mut req, mut rep) == port_wave_abi.WAVE_HOST_OK && rep.r0 != 0u64 {
-            .Ok(())
-        } else {
-            .Err(WB_ERR_INVALID_HANDLE)
-        }
+        wb_w3f_resolve_token(token)
     }
 
     fn process_has_privilege(luid: u32) -> bool { wb_has_privilege(luid).ok() ?? false }
@@ -478,7 +473,7 @@ priv layer WaveKernelbaseExtHost(
         (wb_dispatch_u64("advapi32.dll", "AccessCheckByType", a) ?? 0u64) != 0u64
     }
 
-    fn generated_locale_table() -> Option<win32_kernelbase_ext.LocaleTableView> { wb_w25_generated_locale_table() }
+    fn generated_locale_table() -> Option<win32_kernelbase_ext.LocaleTableView> { wb_w3f_generated_locale_table() }
     fn is_allocation_generation_live(base_va: u64, gen: u64) -> bool {
         wb_sh_get(WB_SHK_ALLOC_GEN, base_va) is .Some((g, _)) && g == gen && wb_probe_subpage(base_va, 1u64, false)
     }
@@ -601,6 +596,7 @@ priv layer WaveKernelbaseExtHost(
                         let res = win32_kernel32_c.locale_names_id_for_name(mut value[0], name, true)
                         tbl.release<Vec<win32_kernel32_c.Kernel32CState>>(SLOT_KERNEL32_C, move lease, move value)
                         match res {
+                            .Some(id) if id != 0x007Fu32 && (id & 0xFC00u32) == 0u32 => .Err(WB_STATUS_INVALID_PARAMETER)
                             .Some(id) => .Ok(id)
                             .None => .Err(WB_STATUS_INVALID_PARAMETER)
                         }
@@ -665,7 +661,7 @@ priv layer WaveKernelbaseExtHost(
         }
     }
 
-    fn is_table_codepage(cp: u32) -> bool { win32_kernel32_c.code_page_known(cp) }
+    fn is_table_codepage(cp: u32) -> bool { wb_w3f_is_table_codepage(sh, cp) }
 
     fn wide_to_multibyte(cp: u32, units: [u16]) -> Option<Vec<u8>> {
         provide { WaveKernel32CHost(sh.share()) } {
