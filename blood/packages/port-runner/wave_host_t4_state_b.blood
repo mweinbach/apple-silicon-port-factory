@@ -1,0 +1,1079 @@
+// SPDX-License-Identifier: MIT OR Apache-2.0
+/// `W25-2F` `0x1903` handlers (part B): clipboard metadata (`0x18..=0x1B`),
+/// caret (`0x1C`), DWM/capture/flip/share/sink (`0x20..=0x49`, `0xD0/D1/D4`),
+/// DDE (`0x4A..=0x50`), desktop/station (`0x51..=0x57`), and GDI (`0x58..=0x66`).
+namespace port_runner
+
+priv fn t4s_dispatch_b(
+    ctx: WaveHostCtx,
+    req: port_wave_abi.WaveHostReq,
+    mut rep: port_wave_abi.WaveHostRep,
+) -> i32 needs { RunnerHostServices } {
+    let s = req.subop
+    match s {
+        0x18u64 => t4s_clip_cache(ctx, req, mut rep)
+        0x19u64 => {
+            let fmt = t4s_lo32_u(req.a0)
+            let is_g = t4s_with_state(ctx) { mut st =>
+                if st.clip_entries.get_view(fmt) is .Some(e) { e.is_global } else { false }
+            } ?? false
+            t4_ok(mut rep, if is_g { 1u64 } else { 0u64 })
+        }
+        0x1Au64 => t4s_clip_lookup(ctx, req, mut rep)
+        0x1Bu64 => t4s_clip_meta(ctx, req, mut rep)
+        0x1Cu64 => t4_ok(mut rep, t4s_with_win(ctx, req.a0) { mut w =>
+            w.caret_hidden = req.a1 != 0u64
+            1u64
+        })
+
+        0xD0u64 => {
+            let g = t4s_with_state(ctx) { mut st =>
+                st.composed_frame_gen = std.u64.saturating_add(st.composed_frame_gen, 1u64)
+                st.composed_frame_gen
+            } ?? 0u64
+            t4_ok(mut rep, g)
+        }
+        0xD1u64 => {
+            let fid = req.a0
+            let _ = t4s_with_state(ctx) { mut st =>
+                if fid > st.confirmed_batch_frame { st.confirmed_batch_frame = fid }
+                if fid > st.latest_confirmed_fid { st.latest_confirmed_fid = fid }
+                st.channel_pending = Map.new()
+            }
+            t4_wake_notify_all(ctx.h, T4S_WAKE_CHANNEL_TAG)
+            t4_ok(mut rep, 1u64)
+        }
+        0xD4u64 => t4s_compose_window(ctx, req, mut rep)
+
+        0x20u64 => t4s_dwm_begin_frame(ctx, req, mut rep)
+        0x21u64 => {
+            let fid = req.a0
+            let _ = t4s_with_state(ctx) { mut st =>
+                let fr = st.frames.remove(fid) ?? T4sFrameRec { fid }
+                fr.start_time = req.a1
+                fr.target_time = req.a2
+                fr.frame_period = req.a3
+                fr.confirmed = true
+                st.frames.insert(fid, fr)
+                if fid >= st.latest_confirmed_fid { st.latest_confirmed_fid = fid }
+                if fid >= st.latest_presented_fid { st.latest_presented_fid = fid }
+            }
+            t4_wake_notify_all(ctx.h, T4S_WAKE_CHANNEL_TAG)
+            t4_ok(mut rep, 1u64)
+        }
+        0x22u64 => {
+            let hit = t4s_with_state<Option<u64>>(ctx) { mut st =>
+                if st.frames.get_view(req.a0) is .Some(fr) { .Some(fr.start_time) } else { .None }
+            } ?? .None
+            match hit {
+                .Some(t) => t4_ok2(mut rep, 1u64, t)
+                .None => t4_ok(mut rep, 0u64)
+            }
+        }
+        0x23u64 => {
+            let kind = t4s_lo32_i(req.a0)
+            let fid = t4s_with_state(ctx) { mut st =>
+                match kind {
+                    1i32 => st.latest_confirmed_fid
+                    2i32 => st.latest_presented_fid
+                    _ => if st.next_frame_id > 1u64 { st.next_frame_id - 1u64 } else { 0u64 }
+                }
+            } ?? 0u64
+            if fid != 0u64 { t4_ok2(mut rep, 1u64, fid) } else { t4_ok(mut rep, 0u64) }
+        }
+        0x24u64 => t4s_dwm_kernel_stats(ctx, req, mut rep)
+        0x25u64 => t4s_dwm_query_frame_stats(ctx, req, mut rep)
+        0x26u64 => t4s_dwm_query_target_stats(ctx, req, mut rep)
+        0x27u64 => t4s_dwm_wait_channel(ctx, req, mut rep)
+        0x28u64 => t4s_dwm_wait_sync(ctx, req, mut rep)
+        0x29u64 => t4s_dwm_caption_style(ctx, req, mut rep)
+        0x2Au64 => {
+            let ok = t4s_with_uga(ctx.h) { mut u => win32_user_gdi_advapi.t4_blit_window_to_dc(mut u, req.a0, req.a1) } ?? false
+            let ok2 = if ok { t4s_compose_layered_onto(ctx, req.a0, req.a1) } else { false }
+            t4_ok(mut rep, if ok2 { 1u64 } else { 0u64 })
+        }
+        0x2Bu64 => {
+            let has = t4s_with_state(ctx) { mut st => st.layered.contains(req.a0) } ?? false
+            t4_ok(mut rep, if has { 1u64 } else { 0u64 })
+        }
+        0x2Cu64 => t4s_layered_op(ctx, req, mut rep)
+        0x2Du64 => {
+            let tid = req.a0
+            let hr: u64 = if tid == 0u64 {
+                0x8007_0057u64
+            } else {
+                let exists = t4s_with_state(ctx) { mut st => st.thumbs.contains(tid) } ?? false
+                if exists { 0x8007_00B7u64 } else { 0u64 }
+            }
+            t4_ok(mut rep, hr)
+        }
+        0x2Eu64 => t4s_dwm_insert_thumb(ctx, req, mut rep)
+        0x2Fu64 => {
+            let ok = t4s_with_state(ctx) { mut st =>
+                if st.thumbs.get_view(req.a0) is .Some(tr) {
+                    if tr.identity == req.a1 {
+                        let _ = st.thumbs.remove(req.a0)
+                        true
+                    } else { false }
+                } else { false }
+            } ?? false
+            t4_ok(mut rep, if ok { 1u64 } else { 0u64 })
+        }
+        0x30u64 => t4s_dwm_prune_thumbs(ctx, req, mut rep)
+        0x31u64 => t4s_dwm_request_iconic(ctx, req, mut rep)
+        0x32u64 => {
+            let r = t4s_unpack_rect(req.a0, req.a1)
+            let ok = r.r > r.l && r.b > r.t
+            t4_ok(mut rep, if ok { 1u64 } else { 0u64 })
+        }
+        0x33u64 => t4s_dwm_publish_desk_thumb(ctx, req, mut rep)
+        0x34u64 => {
+            if req.a0 == 0u64 { return t4_ok(mut rep, 1u64) }
+            let ok = t4s_with_state(ctx) { mut st => st.desktop_thumbs.remove(req.a0).is_some() } ?? false
+            t4_ok(mut rep, if ok { 0u64 } else { 2u64 })
+        }
+        0x35u64 => {
+            if req.a0 == 0u64 { return t4_ok(mut rep, 1400u64) }
+            let _ = t4s_with_win(ctx, req.a0) { mut w =>
+                w.tab_target = t4s_lo32_u(req.a1)
+                1u64
+            }
+            t4_ok(mut rep, 0u64)
+        }
+        0x36u64 => {
+            let v = if (req.flags & 1u16) != 0u16 {
+                t4s_with_win(ctx, req.a0) { mut w =>
+                    w.video_overlay = req.a1 != 0u64
+                    1u64
+                }
+            } else {
+                t4s_with_state(ctx) { mut st =>
+                    if st.win_extra.get_view(req.a0) is .Some(w) { if w.video_overlay { 1u64 } else { 0u64 } } else { 0u64 }
+                } ?? 0u64
+            }
+            t4_ok(mut rep, v)
+        }
+        0x37u64 => t4_ok(mut rep, 0u64)
+        0x38u64 => t4s_cap_composite(ctx, req, mut rep)
+        0x39u64 => t4s_cap_overlays(ctx, req, mut rep)
+        0x3Au64 => {
+            let _ = t4s_with_state(ctx) { mut st => st.captures.insert(req.a1, (t4s_lo32_u(req.a0), 0u8)) }
+            t4_ok(mut rep, 0u64)
+        }
+        0x3Bu64 => {
+            let ok = t4s_with_state(ctx) { mut st =>
+                if st.captures.lookup(req.a0) is .Some((ch, _)) {
+                    let c = ch
+                    st.captures.insert(req.a0, (c, if req.a1 != 0u64 { 2u8 } else { 1u8 }))
+                    true
+                } else { false }
+            } ?? false
+            t4_ok(mut rep, if ok { 1u64 } else { 0u64 })
+        }
+        _ if s >= 0x3Cu64 && s <= 0x66u64 => t4s_dispatch_b2(ctx, req, mut rep)
+        _ => port_wave_abi.WAVE_HOST_UNAVAILABLE
+    }
+}
+
+priv fn t4s_dispatch_b2(
+    ctx: WaveHostCtx,
+    req: port_wave_abi.WaveHostReq,
+    mut rep: port_wave_abi.WaveHostRep,
+) -> i32 needs { RunnerHostServices } {
+    match req.subop {
+        0x3Cu64 => {
+            let sid = t4s_with_state(ctx) { mut st =>
+                let id = 0x5453_0000u64 | t4s_next(mut st)
+                st.token_sections.insert(id, (0u64, false))
+                id
+            } ?? 0u64
+            if sid != 0u64 { t4_ok2(mut rep, 1u64, sid) } else { t4_ok(mut rep, 0u64) }
+        }
+        0x3Du64 => {
+            let h = t4s_with_state(ctx) { mut st =>
+                if st.token_sections.lookup(req.a0) is .Some((eh, _)) {
+                    let nh = if eh != 0u64 { eh } else { 0x5448_0000u64 | t4s_next(mut st) }
+                    st.token_sections.insert(req.a0, (nh, true))
+                    nh
+                } else { 0u64 }
+            } ?? 0u64
+            t4_ok(mut rep, h)
+        }
+        0x3Eu64 => {
+            let m = t4s_with_state(ctx) { mut st =>
+                if st.token_sections.lookup(req.a0) is .Some((_, mapped)) { mapped } else { false }
+            } ?? false
+            t4_ok(mut rep, if m { 1u64 } else { 0u64 })
+        }
+        0x3Fu64 => {
+            if req.a0 == 0u64 { return t4_ok2(mut rep, 0u64, 0xC000_0008u64) }
+            let fid = t4s_with_state(ctx) { mut st =>
+                let id = t4s_next(mut st)
+                st.flips.insert(id, (req.a0, req.a1, false))
+                id
+            } ?? 0u64
+            t4_ok2(mut rep, 1u64, fid)
+        }
+        0x40u64 => {
+            let ok = t4s_with_state(ctx) { mut st =>
+                if st.flips.lookup(req.a0) is .Some((tk, lu, _)) {
+                    st.flips.insert(req.a0, (tk, lu, true))
+                    true
+                } else { false }
+            } ?? false
+            t4_ok(mut rep, if ok { 1u64 } else { 0u64 })
+        }
+        0x41u64 => {
+            if req.a0 == 0u64 { return t4_ok(mut rep, 0xC000_0008u64) }
+            let _ = t4s_with_state(ctx) { mut st => st.flip_queue_depth.insert(req.a0, t4s_lo32_u(req.a1)) }
+            t4_ok(mut rep, 0u64)
+        }
+        0x42u64 => {
+            let hit = t4s_with_state(ctx) { mut st => st.material_handles.lookup(req.a0) } ?? .None
+            match hit {
+                .Some(id) => t4_ok2(mut rep, 1u64, id)
+                .None => t4_ok2(mut rep, 0u64, 0xC000_0008u64)
+            }
+        }
+        0x43u64 => {
+            let ok = t4s_with_state(ctx) { mut st =>
+                let .Some((rh, refs)) = st.materials.lookup(req.a0) else { return false }
+                if refs <= 1u32 {
+                    let _ = st.materials.remove(req.a0)
+                    let _ = st.material_handles.remove(rh)
+                } else {
+                    st.materials.insert(req.a0, (rh, refs - 1u32))
+                }
+                true
+            } ?? false
+            t4_ok(mut rep, if ok { 1u64 } else { 0u64 })
+        }
+        0x44u64 => {
+            let h = t4s_with_state(ctx) { mut st =>
+                if (req.flags & 1u16) != 0u16 {
+                    let id = t4s_next(mut st)
+                    let mh = if req.a0 != 0u64 { req.a0 } else { 0x4D54_0000u64 | id }
+                    st.materials.insert(id, (mh, 1u32))
+                    st.material_handles.insert(mh, id)
+                    mh
+                } else if st.materials.lookup(req.a0) is .Some((_, refs)) {
+                    let rh = 0x4D52_0000u64 | t4s_next(mut st)
+                    st.materials.insert(req.a0, (rh, refs + 1u32))
+                    st.material_handles.insert(rh, req.a0)
+                    rh
+                } else { 0u64 }
+            } ?? 0u64
+            t4_ok(mut rep, h)
+        }
+        0x45u64 => {
+            let sh = t4s_with_state(ctx) { mut st =>
+                let id = t4s_next(mut st)
+                let h = 0x534B_0000u64 | id
+                st.sinks.insert(id, (h, 1u32, t4s_ident_mat64()))
+                st.sink_handles.insert(h, id)
+                h
+            } ?? 0u64
+            if sh != 0u64 { t4_ok2(mut rep, 1u64, sh) } else { t4_ok2(mut rep, 0u64, 14u64) }
+        }
+        0x46u64 => {
+            let hit = t4s_with_state(ctx) { mut st => st.sink_handles.lookup(req.a0) } ?? .None
+            match hit {
+                .Some(id) => t4_ok2(mut rep, 1u64, id)
+                .None => t4_ok2(mut rep, 0u64, 6u64)
+            }
+        }
+        0x47u64 => {
+            let ok = t4s_with_state(ctx) { mut st =>
+                let .Some((sh, refs, mat)) = st.sinks.remove(req.a0) else { return false }
+                if refs <= 1u32 {
+                    let _ = st.sink_handles.remove(sh)
+                } else {
+                    st.sinks.insert(req.a0, (sh, refs - 1u32, move mat))
+                }
+                true
+            } ?? false
+            t4_ok(mut rep, if ok { 1u64 } else { 0u64 })
+        }
+        0x48u64 => {
+            if (req.flags & 1u16) != 0u16 {
+                let .Some(mat) = t4_read_in(req, 64u64) else { return port_wave_abi.WAVE_HOST_INVALID_ARG }
+                if mat.len() != 64u64 { return port_wave_abi.WAVE_HOST_INVALID_ARG }
+                let ok = t4s_with_state(ctx) { mut st =>
+                    let .Some((sh, refs, _)) = st.sinks.remove(req.a0) else { return false }
+                    st.sinks.insert(req.a0, (sh, refs, mat.clone()))
+                    true
+                } ?? false
+                return t4_ok(mut rep, if ok { 1u64 } else { 0u64 })
+            }
+            let mat = t4s_with_state(ctx) { mut st =>
+                if st.sinks.get_view(req.a0) is .Some(sv) { sv.2.clone() } else { t4s_ident_mat64() }
+            } ?? t4s_ident_mat64()
+            t4s_ok_bytes(req, mut rep, 1u64, mat.view_of())
+        }
+        0x49u64 => {
+            let ok = t4s_with_state(ctx) { mut st => st.surfaces.remove(req.a0).is_some() } ?? false
+            t4_ok(mut rep, if ok { 1u64 } else { 0u64 })
+        }
+
+        // DDE (0x4A..=0x50)
+        0x4Au64 => {
+            let srv = t4s_with_state(ctx) { mut st =>
+                let s = 0x4445_0000u64 | t4s_next(mut st)
+                let id = t4s_lo32_u(req.a1)
+                let key = "$s:$id"
+                st.dde_clients.insert(move key, T4sDdeClient { server: s, hwnd: req.a0, id, flags: t4s_lo32_u(req.a2) })
+                s
+            } ?? 0u64
+            t4_ok(mut rep, srv)
+        }
+        0x4Bu64 => {
+            let key = "${req.a0}:${t4s_lo32_u(req.a1)}"
+            let ok = t4s_with_state(ctx) { mut st =>
+                let .Some(c) = st.dde_clients.remove(key.clone()) else { return false }
+                c.flags = t4s_lo32_u(req.a2)
+                st.dde_clients.insert(key.clone(), move c)
+                true
+            } ?? false
+            t4_ok(mut rep, if ok { 1u64 } else { 0u64 })
+        }
+        0x4Cu64 => {
+            let key = "${req.a0}:${t4s_lo32_u(req.a1)}"
+            let sub = t4s_with_state(ctx) { mut st =>
+                if st.dde_clients.get_view(key.clone()) is .Some(c) { (c.flags & 0x0400_0000u32) != 0u32 || (c.flags & 0x0010_0000u32) != 0u32 } else { false }
+            } ?? false
+            t4_ok(mut rep, if sub { 1u64 } else { 0u64 })
+        }
+        0x4Du64 => {
+            let raw = t4s_with_state(ctx) { mut st =>
+                let b = std.bytes.Bytes.new()
+                for k in st.dde_clients.keys_view() {
+                    if st.dde_clients.get_view(k.clone()) is .Some(c) {
+                        if (c.flags & 0x0400_0000u32) != 0u32 || (c.flags & 0x0010_0000u32) != 0u32 {
+                            b.push_u32_le(c.id)
+                        }
+                    }
+                }
+                std.bytes.Bytes.into_vec(move b)
+            } ?? []
+            t4s_ok_bytes(req, mut rep, 1u64, raw.view_of())
+        }
+        0x4Eu64 => {
+            let .Some(buf) = t4_read_in(req, T4S_MAX_IN_BYTES) else { return t4_ok(mut rep, 0u64) }
+            let .Some(n) = wave_rd_u32_le(buf.view_of(), 0u64) else { return t4_ok(mut rep, 0u64) }
+            if buf.len() < 4u64 + n.to_u64() * 4u64 { return t4_ok(mut rep, 0u64) }
+            let cnt = t4s_with_state(ctx) { mut st =>
+                let d: u64 = 0u64
+                for i in 0u64..n.to_u64() {
+                    if wave_rd_u32_le(buf.view_of(), 4u64 + i * 4u64) is .Some(tid) {
+                        let q = st.dde_dispatches.remove(tid) ?? []
+                        q.push(0xFFFF_FFFFu32)
+                        st.dde_dispatches.insert(tid, move q)
+                        d += 1u64
+                    }
+                }
+                d
+            } ?? 0u64
+            t4_ok(mut rep, cnt)
+        }
+        0x4Fu64 => {
+            let tid = t4s_lo32_u(req.a0)
+            let xid = t4s_lo32_u(req.a1)
+            let _ = t4s_with_state(ctx) { mut st =>
+                let q = st.dde_dispatches.remove(tid) ?? []
+                q.push(xid)
+                st.dde_dispatches.insert(tid, move q)
+            }
+            t4_wake_notify_all(ctx.h, T4S_WAKE_QUEUE_TAG | tid.to_u64())
+            t4_ok(mut rep, 1u64)
+        }
+        0x50u64 => {
+            let tid = t4s_lo32_u(req.a0)
+            let item = (t4s_lo32_u(req.a1), t4s_lo32_u(req.a2), req.a3, req.a4)
+            let _ = t4s_with_state(ctx) { mut st =>
+                let q = st.dde_notifies.remove(tid) ?? []
+                q.push(item)
+                st.dde_notifies.insert(tid, move q)
+            }
+            t4_wake_notify_all(ctx.h, T4S_WAKE_QUEUE_TAG | tid.to_u64())
+            t4_ok(mut rep, 1u64)
+        }
+
+        // Desktop / Station (0x51..=0x57)
+        0x51u64 => t4s_station_open(ctx, req, mut rep)
+        0x52u64 => t4s_station_names(ctx, req, mut rep)
+        0x53u64 => {
+            let desk = req.a0
+            let valid = t4s_with_state(ctx) { mut st =>
+                t4s_seed_stations(mut st)
+                desk == 0u64 || st.stations.contains(desk)
+            } ?? false
+            if !valid { return t4_ok2(mut rep, 0u64, 6u64) }
+            let has = t4s_with_uga(ctx.h) { mut u => win32_user_gdi_advapi.t4_has_any_live_window(u.user32) } ?? false
+            t4_ok2(mut rep, 1u64, if has { 1u64 } else { 0u64 })
+        }
+        0x54u64 => t4_ok(mut rep, t4s_with_win(ctx, req.a0) { mut w =>
+            w.flash_flags = t4s_lo32_u(req.a1)
+            1u64
+        })
+        0x55u64 => {
+            let fl = req.a0
+            let posted = t4s_with_uga(ctx.h) { mut u =>
+                let wins = win32_user_gdi_advapi.t4_top_level_windows(u.user32)
+                for hw in wins {
+                    let _ = win32_user_gdi_advapi.post_message_w(mut u.user32, hw, 0x0011u32, 0u64, fl)
+                    let _ = win32_user_gdi_advapi.post_message_w(mut u.user32, hw, 0x0016u32, 1u64, fl)
+                }
+                true
+            } ?? false
+            notify_uga_msg_wake(ctx.h)
+            t4_ok(mut rep, if posted { 1u64 } else { 0u64 })
+        }
+        0x56u64 => {
+            let r = t4s_unpack_rect(req.a1, req.a2)
+            let ok = t4s_with_uga(ctx.h) { mut u =>
+                win32_user_gdi_advapi.t4_fill_solid_rect(mut u, req.a0, r.l, r.t, r.r, r.b, 0x0020_2020u32)
+            } ?? false
+            t4_ok(mut rep, if ok { 1u64 } else { 0u64 })
+        }
+        0x57u64 => {
+            let _ = t4s_with_state(ctx) { mut st => st.sound_sentry_gen = std.u64.saturating_add(st.sound_sentry_gen, 1u64) }
+            t4_ok(mut rep, 1u64)
+        }
+
+        // GDI (0x58..=0x66)
+        0x58u64 => {
+            let g = t4s_with_state(ctx) { mut st =>
+                st.dce_gen = std.u64.saturating_add(st.dce_gen, 1u64)
+                st.dce_gen
+            } ?? 0u64
+            t4_ok(mut rep, g)
+        }
+        0x59u64 => {
+            let (m, t, d) = t4s_with_state(ctx) { mut st =>
+                if (req.flags & 1u16) != 0u16 { st.disp_mode_gen = std.u32.wrapping_add(st.disp_mode_gen, 1u32) }
+                if (req.flags & 2u16) != 0u16 { st.disp_topo_gen = std.u32.wrapping_add(st.disp_topo_gen, 1u32) }
+                if (req.flags & 4u16) != 0u16 { st.disp_dpi_gen = std.u32.wrapping_add(st.disp_dpi_gen, 1u32) }
+                (st.disp_mode_gen.to_u64(), st.disp_topo_gen.to_u64(), st.disp_dpi_gen.to_u64())
+            } ?? (1u64, 1u64, 1u64)
+            t4s_ok3(mut rep, m, t, d)
+        }
+        0x5Au64 => t4s_gdi_create_metafile(ctx, req, mut rep)
+        0x5Bu64 => t4s_gdi_get_metafile_bits(ctx, req, mut rep)
+        0x5Cu64 => t4s_gdi_create_path(ctx, req, mut rep)
+        0x5Du64 => {
+            let ok = t4s_with_state(ctx) { mut st =>
+                let .Some(p) = st.paths.remove(req.a0) else { return false }
+                p.enum_idx = 0u64
+                st.paths.insert(req.a0, move p)
+                true
+            } ?? false
+            t4_ok(mut rep, if ok { 1u64 } else { 0u64 })
+        }
+        0x5Eu64 => t4s_gdi_path_enum_next(ctx, req, mut rep)
+        0x5Fu64 => {
+            let pso = req.a0
+            let .Some(uniq) = t4s_rd_u32(pso + 44u64) else { return t4_ok(mut rep, 0u64) }
+            let next = if uniq == std.u32.MAX { 1u32 } else { uniq + 1u32 }
+            let ok = t4s_wr_u32(pso + 44u64, next)
+            t4_ok(mut rep, if ok { 1u64 } else { 0u64 })
+        }
+        0x60u64 => t4s_gdi_realize_font(ctx, req, mut rep)
+        0x61u64 => t4s_gdi_list_fonts(ctx, req, mut rep)
+        0x62u64 => t4s_gdi_font_snap(ctx, req, mut rep)
+        0x63u64 => {
+            let id = t4s_lo32_u(req.a0)
+            let live = t4s_with_state(ctx) { mut st =>
+                if st.fonts.get_view(id) is .Some(f) { f.gen == req.a1 } else { false }
+            } ?? false
+            t4_ok(mut rep, if live { 1u64 } else { 0u64 })
+        }
+        0x64u64 => t4s_gdi_draw_frame_ctrl(ctx, req, mut rep)
+        0x65u64 => t4s_gdi_draw_caption_glyph(ctx, req, mut rep)
+        0x66u64 => {
+            let r = t4s_unpack_rect(req.a1, req.a2)
+            let ok = t4s_with_uga(ctx.h) { mut u =>
+                win32_user_gdi_advapi.t4_stroke_rect(mut u, req.a0, r.l + 2i32, r.t + 2i32, r.r - 2i32, r.b - 2i32, 0x0000_0000u32)
+            } ?? false
+            t4_ok(mut rep, if ok { 1u64 } else { 0u64 })
+        }
+        _ => port_wave_abi.WAVE_HOST_UNAVAILABLE
+    }
+}
+
+priv fn t4s_ident_mat64() -> Vec<u8> {
+    let b = std.bytes.Bytes.with_capacity(64u64)
+    for i in 0u32..16u32 {
+        b.push_u32_le(if (i % 5u32) == 0u32 { 0x3F80_0000u32 } else { 0u32 })
+    }
+    std.bytes.Bytes.into_vec(move b)
+}
+
+priv fn t4s_clip_cache(ctx: WaveHostCtx, req: port_wave_abi.WaveHostReq, mut rep: port_wave_abi.WaveHostRep) -> i32 needs { port_guest_mem.GuestMemSys } {
+    let fmt = t4s_lo32_u(req.a0)
+    if fmt == 0u32 { return t4_ok(mut rep, 0u64) }
+    let wire = if req.in_len > 0u32 { t4_read_in(req, T4S_MAX_IN_BYTES) ?? [] } else { [] }
+    let has_wire = (req.flags & 1u16) != 0u16 || !wire.is_empty()
+    let is_global = (req.flags & 2u16) != 0u16 || has_wire
+    let _ = t4s_with_state(ctx) { mut st =>
+        let e = st.clip_entries.remove(fmt) ?? T4sClipEntry {}
+        e.handle = req.a1
+        e.sequence = t4s_lo32_u(req.a2)
+        e.has_wire = has_wire
+        e.is_global = is_global
+        e.cached = true
+        e.rendered = true
+        if has_wire { e.wire = wire.clone() }
+        st.clip_entries.insert(fmt, move e)
+    }
+    t4_ok(mut rep, 1u64)
+}
+
+priv fn t4s_clip_lookup(ctx: WaveHostCtx, req: port_wave_abi.WaveHostReq, mut rep: port_wave_abi.WaveHostRep) -> i32 needs { port_guest_mem.GuestMemSys } {
+    let fmt = t4s_lo32_u(req.a0)
+    let hit = t4s_with_state<Option<(u64, u64, Vec<u8>)>>(ctx) { mut st =>
+        let .Some(e) = st.clip_entries.get_view(fmt) else { return .None }
+        if req.a1 != 0u64 && e.handle != 0u64 && e.handle != req.a1 { return .None }
+        let bits: u64 = (if e.has_wire { 1u64 } else { 0u64 }) | (if e.cached { 2u64 } else { 0u64 })
+        .Some((bits, e.sequence.to_u64(), e.wire.clone()))
+    } ?? .None
+    match hit {
+        .Some((bits, seq, wire)) => {
+            rep.r1 = bits
+            rep.r2 = seq
+            t4s_ok_bytes(req, mut rep, 1u64, wire.view_of())
+        }
+        .None => t4_ok2(mut rep, 0u64, 1418u64)
+    }
+}
+
+priv fn t4s_clip_meta(ctx: WaveHostCtx, req: port_wave_abi.WaveHostReq, mut rep: port_wave_abi.WaveHostRep) -> i32 needs { port_guest_mem.GuestMemSys } {
+    let fmt = t4s_lo32_u(req.a0)
+    if (req.flags & 1u16) != 0u16 {
+        let _ = t4s_with_state(ctx) { mut st =>
+            let e = st.clip_entries.remove(fmt) ?? T4sClipEntry {}
+            e.delayed = req.a1 != 0u64
+            e.rendered = req.a2 != 0u64
+            st.clip_entries.insert(fmt, move e)
+        }
+        return t4_ok2(mut rep, 1u64, (if req.a1 != 0u64 { 1u64 } else { 0u64 }) | (if req.a2 != 0u64 { 2u64 } else { 0u64 }))
+    }
+    let hit = t4s_with_state<Option<u64>>(ctx) { mut st =>
+        let .Some(e) = st.clip_entries.get_view(fmt) else { return .None }
+        .Some((if e.delayed { 1u64 } else { 0u64 }) | (if e.rendered { 2u64 } else { 0u64 }))
+    } ?? .None
+    match hit {
+        .Some(bits) => t4_ok2(mut rep, 1u64, bits)
+        .None => t4_ok2(mut rep, 0u64, 1168u64)
+    }
+}
+
+priv fn t4s_compose_layered_onto(ctx: WaveHostCtx, hwnd: u64, dest_dc: u64) -> bool needs { port_guest_mem.GuestMemSys } {
+    let surf = t4s_with_state<Option<(u32, u32, Vec<u8>)>>(ctx) { mut st =>
+        if st.layered.get_view(hwnd) is .Some(ls) { .Some((ls.w, ls.h, ls.bgra.clone())) } else { .None }
+    } ?? .None
+    let .Some((w, h, bgra)) = surf else { return true }
+    t4s_with_uga(ctx.h) { mut u =>
+        win32_user_gdi_advapi.t4_blend_bgra_to_dc(mut u, dest_dc, 0i32, 0i32, w.cast_signed(), h.cast_signed(), bgra.view_of(), w, h)
+    } ?? false
+}
+
+priv fn t4s_compose_window(ctx: WaveHostCtx, req: port_wave_abi.WaveHostReq, mut rep: port_wave_abi.WaveHostRep) -> i32 needs { port_guest_mem.GuestMemSys } {
+    if req.a0 == 0u64 || req.a1 == 0u64 { return t4_ok(mut rep, 0u64) }
+    if !t4s_is_live_window(ctx.h, req.a0) { return t4_ok(mut rep, 0u64) }
+    let ok = t4s_compose_layered_onto(ctx, req.a0, req.a1)
+    t4_ok(mut rep, if ok { 1u64 } else { 0u64 })
+}
+
+priv fn t4s_dwm_begin_frame(ctx: WaveHostCtx, req: port_wave_abi.WaveHostReq, mut rep: port_wave_abi.WaveHostRep) -> i32 needs { port_guest_mem.GuestMemSys, std.sys.Clock } {
+    let caps = t4_read_in(req, 20u64) ?? []
+    let c0 = wave_rd_u32_le(caps.view_of(), 0u64) ?? 0u32
+    let c1 = wave_rd_u32_le(caps.view_of(), 4u64) ?? 0u32
+    let c2 = wave_rd_u32_le(caps.view_of(), 8u64) ?? 0u32
+    let c3 = wave_rd_u32_le(caps.view_of(), 12u64) ?? 0u32
+    let c4 = wave_rd_u32_le(caps.view_of(), 16u64) ?? 0u32
+    let now = t4_mono_ns()
+    let fid = t4s_with_state(ctx) { mut st =>
+        let id = st.next_frame_id
+        st.next_frame_id = std.u64.saturating_add(id, 1u64)
+        st.frames.insert(id, T4sFrameRec {
+            fid: id, start_time: now, target_time: req.a0, frame_period: req.a1,
+            confirmed: false, caps0: c0, caps1: c1, caps2: c2, caps3: c3, caps4: c4,
+        })
+        id
+    } ?? 0u64
+    t4_ok(mut rep, fid)
+}
+
+priv fn t4s_dwm_kernel_stats(ctx: WaveHostCtx, req: port_wave_abi.WaveHostReq, mut rep: port_wave_abi.WaveHostRep) -> i32 needs { port_guest_mem.GuestMemSys } {
+    let raw = t4s_with_state(ctx) { mut st =>
+        let b = std.bytes.Bytes.with_capacity(60u64)
+        let fid = if st.latest_confirmed_fid != 0u64 { st.latest_confirmed_fid } else if st.next_frame_id > 1u64 { st.next_frame_id - 1u64 } else { 0u64 }
+        let fr = st.frames.lookup(fid) ?? T4sFrameRec { fid }
+        b.push_u64_le(fr.fid)
+        b.push_u64_le(fr.start_time)
+        b.push_u64_le(fr.target_time)
+        b.push_u64_le(fr.frame_period)
+        b.push_u64_le(st.composed_frame_gen)
+        b.push_u32_le(fr.caps0)
+        b.push_u32_le(fr.caps1)
+        b.push_u32_le(fr.caps2)
+        b.push_u32_le(fr.caps3)
+        b.push_u32_le(fr.caps4)
+        std.bytes.Bytes.into_vec(move b)
+    } ?? Vec.zeroed_u8(60u64)
+    t4s_ok_bytes(req, mut rep, 1u64, raw.view_of())
+}
+
+priv fn t4s_dwm_query_frame_stats(ctx: WaveHostCtx, req: port_wave_abi.WaveHostReq, mut rep: port_wave_abi.WaveHostRep) -> i32 needs { port_guest_mem.GuestMemSys } {
+    let hit = t4s_with_state(ctx) { mut st => st.frames.lookup(req.a0) } ?? .None
+    let .Some(fr) = hit else { return t4_ok(mut rep, 0u64) }
+    let b = std.bytes.Bytes.with_capacity(24u64)
+    b.push_u64_le(fr.start_time)
+    b.push_u64_le(fr.target_time)
+    b.push_u64_le(fr.frame_period)
+    t4s_ok_bytes(req, mut rep, 1u64, b.view_of())
+}
+
+priv fn t4s_dwm_query_target_stats(ctx: WaveHostCtx, req: port_wave_abi.WaveHostReq, mut rep: port_wave_abi.WaveHostRep) -> i32 needs { port_guest_mem.GuestMemSys } {
+    let hit = t4s_with_state(ctx) { mut st => st.frames.lookup(req.a0) } ?? .None
+    let .Some(fr) = hit else { return t4_ok(mut rep, 0u64) }
+    let b = std.bytes.Bytes.with_capacity(72u64)
+    b.push_u64_le(if fr.confirmed { 1u64 } else { 0u64 })
+    b.push_u64_le(fr.start_time)
+    b.push_u64_le(fr.target_time)
+    b.push_u64_le(fr.frame_period)
+    for _ in 0u64..40u64 { b.push_byte(0u8) }
+    t4s_ok_bytes(req, mut rep, 1u64, b.view_of())
+}
+
+priv fn t4s_dwm_wait_channel(ctx: WaveHostCtx, req: port_wave_abi.WaveHostReq, mut rep: port_wave_abi.WaveHostRep) -> i32 needs { port_guest_mem.GuestMemSys, std.sys.Clock } {
+    let ch = t4s_lo32_u(req.a0)
+    let all = req.a1 != 0u64
+    let tms = t4s_lo32_u(req.a2)
+    let has_dl = tms != 0xFFFF_FFFFu32
+    let dl = if has_dl { std.u64.saturating_add(t4_mono_ns(), tms.to_u64() * 1_000_000u64) } else { 0u64 }
+    loop {
+        let ep = t4_wake_epoch(ctx.h, T4S_WAKE_CHANNEL_TAG)
+        let pending = t4s_with_state(ctx) { mut st =>
+            if all { !st.channel_pending.is_empty() } else { st.channel_pending.contains(ch) }
+        } ?? false
+        if !pending { return t4_ok(mut rep, 0u64) }
+        if is_process_exiting(ctx.h) { return t4_ok(mut rep, 0x0000_0102u64) }
+        let .Some(step) = t4_step_timeout(has_dl, dl) else { return t4_ok(mut rep, 0x0000_0102u64) }
+        t4_wake_wait(ctx.h, T4S_WAKE_CHANNEL_TAG, ep, step)
+    }
+}
+
+priv fn t4s_dwm_wait_sync(ctx: WaveHostCtx, req: port_wave_abi.WaveHostReq, mut rep: port_wave_abi.WaveHostRep) -> i32 needs { port_guest_mem.GuestMemSys, std.sys.Clock } {
+    let conn = req.a0
+    let ticket = req.a2
+    let wkey = T4S_WAKE_SYNC_TAG | (conn & 0xFFFF_FFFFu64)
+    if (req.flags & 1u16) != 0u16 {
+        let _ = t4s_with_state(ctx) { mut st =>
+            let cur = st.conn_sync_ticket.lookup(conn) ?? 0u64
+            if ticket > cur { st.conn_sync_ticket.insert(conn, ticket) }
+        }
+        t4_wake_notify_all(ctx.h, wkey)
+        return t4_ok(mut rep, 0u64)
+    }
+    let tms = t4s_lo32_u(req.a3)
+    let has_dl = tms != 0xFFFF_FFFFu32
+    let dl = if has_dl { std.u64.saturating_add(t4_mono_ns(), tms.to_u64() * 1_000_000u64) } else { 0u64 }
+    loop {
+        let ep = t4_wake_epoch(ctx.h, wkey)
+        let done = t4s_with_state(ctx) { mut st =>
+            let cur = st.conn_sync_ticket.lookup(conn) ?? 0u64
+            ticket == 0u64 || ticket <= cur
+        } ?? true
+        if done { return t4_ok(mut rep, 0u64) }
+        if is_process_exiting(ctx.h) { return t4_ok(mut rep, 0x0000_0102u64) }
+        let .Some(step) = t4_step_timeout(has_dl, dl) else { return t4_ok(mut rep, 0x0000_0102u64) }
+        t4_wake_wait(ctx.h, wkey, ep, step)
+    }
+}
+
+priv fn t4s_dwm_caption_style(ctx: WaveHostCtx, req: port_wave_abi.WaveHostReq, mut rep: port_wave_abi.WaveHostRep) -> i32 needs { port_guest_mem.GuestMemSys } {
+    if (req.flags & 1u16) != 0u16 {
+        let r = t4s_with_win(ctx, req.a0) { mut w =>
+            w.caption_bits = t4s_lo32_u(req.a1)
+            w.caption_bg = t4s_lo32_u(req.a2)
+            w.caption_text = t4s_lo32_u(req.a3)
+            1u64
+        }
+        return t4_ok(mut rep, r)
+    }
+    let (bits, bg, txt) = t4s_with_state(ctx) { mut st =>
+        if st.win_extra.get_view(req.a0) is .Some(w) {
+            (w.caption_bits.to_u64(), w.caption_bg.to_u64(), w.caption_text.to_u64())
+        } else { (0u64, 0u64, 0u64) }
+    } ?? (0u64, 0u64, 0u64)
+    t4s_ok3(mut rep, bits, bg, txt)
+}
+
+priv fn t4s_layered_op(ctx: WaveHostCtx, req: port_wave_abi.WaveHostReq, mut rep: port_wave_abi.WaveHostRep) -> i32 needs { port_guest_mem.GuestMemSys } {
+    if req.flags == 1u16 {
+        let w = t4s_lo32_u(req.a1)
+        let h = t4s_lo32_u(req.a2)
+        let .Some(bgra) = t4_read_in(req, T4S_MAX_IN_BYTES) else { return port_wave_abi.WAVE_HOST_INVALID_ARG }
+        if w == 0u32 || h == 0u32 || bgra.len() != w.to_u64() * h.to_u64() * 4u64 {
+            return t4_ok(mut rep, 0u64)
+        }
+        let _ = t4s_with_state(ctx) { mut st => st.layered.insert(req.a0, T4sLayeredSurf { w, h, bgra: bgra.clone() }) }
+        return t4_ok(mut rep, 1u64)
+    }
+    if req.flags == 2u16 {
+        let _ = t4s_with_state(ctx) { mut st => let _ = st.layered.remove(req.a0) }
+        return t4_ok(mut rep, 1u64)
+    }
+    let surf = t4s_with_state<Option<(u32, u32, Vec<u8>)>>(ctx) { mut st =>
+        if st.layered.get_view(req.a0) is .Some(ls) { .Some((ls.w, ls.h, ls.bgra.clone())) } else { .None }
+    } ?? .None
+    let .Some((sw, sh, bgra)) = surf else { return t4_ok(mut rep, 0u64) }
+    let dw = if t4s_lo32_i(req.a2) > 0i32 { t4s_lo32_i(req.a2) } else { sw.cast_signed() }
+    let dh = if t4s_lo32_i(req.a3) > 0i32 { t4s_lo32_i(req.a3) } else { sh.cast_signed() }
+    let ok = t4s_with_uga(ctx.h) { mut u =>
+        win32_user_gdi_advapi.t4_blend_bgra_to_dc(mut u, req.a1, 0i32, 0i32, dw, dh, bgra.view_of(), sw, sh)
+    } ?? false
+    t4_ok(mut rep, if ok { 1u64 } else { 2u64 })
+}
+
+priv fn t4s_dwm_insert_thumb(ctx: WaveHostCtx, req: port_wave_abi.WaveHostReq, mut rep: port_wave_abi.WaveHostRep) -> i32 needs { port_guest_mem.GuestMemSys } {
+    if req.a0 == 0u64 { return t4_ok2(mut rep, 0u64, 0x8007_0057u64) }
+    let buf = t4_read_in(req, 64u64) ?? []
+    let has_dst = false
+    let dst = T4sRect {}
+    let has_src = false
+    let src = T4sRect {}
+    let opacity: u8 = 255u8
+    let visible = false
+    let client_only = false
+    if buf.len() >= 37u64 {
+        has_dst = buf[0u64] != 0u8
+        if t4s_rd_rect(buf.view_of(), 1u64) is .Some(dr) { dst = dr }
+        has_src = buf[17u64] != 0u8
+        if t4s_rd_rect(buf.view_of(), 18u64) is .Some(sr) { src = sr }
+        opacity = buf[34u64]
+        visible = buf[35u64] != 0u8
+        client_only = buf[36u64] != 0u8
+    }
+    let id = t4s_with_state(ctx) { mut st =>
+        let nid = t4s_next(mut st)
+        st.thumbs.insert(req.a0, T4sThumbRec {
+            thumb_id: req.a0, identity: nid, dest_hwnd: req.a1, src_hwnd: req.a2,
+            desktop: req.a3 != 0u64, lease_id: req.a4, has_dst, dst, has_src, src,
+            opacity, visible, client_only,
+        })
+        nid
+    } ?? 0u64
+    t4_ok2(mut rep, 1u64, id)
+}
+
+priv fn t4s_dwm_prune_thumbs(ctx: WaveHostCtx, req: port_wave_abi.WaveHostReq, mut rep: port_wave_abi.WaveHostRep) -> i32 needs { port_guest_mem.GuestMemSys } {
+    let pairs = t4s_with_state(ctx) { mut st =>
+        let out: Vec<(u64, u64, u64)> = []
+        for k in st.thumbs.keys_view() {
+            if st.thumbs.get_view(k) is .Some(tr) { out.push((k, tr.dest_hwnd, tr.src_hwnd)) }
+        }
+        out
+    } ?? []
+    let dead: Vec<u64> = []
+    for (k, dst, src) in pairs {
+        if !t4s_is_live_window(ctx.h, dst) || (src != 0u64 && !t4s_is_live_window(ctx.h, src)) {
+            dead.push(k)
+        }
+    }
+    let b = std.bytes.Bytes.with_capacity(dead.len() * 8u64)
+    if !dead.is_empty() {
+        let _ = t4s_with_state(ctx) { mut st =>
+            for k in dead.view_of() { let _ = st.thumbs.remove(k) }
+        }
+        for k in dead { b.push_u64_le(k) }
+    }
+    t4s_ok_bytes(req, mut rep, 1u64, b.view_of())
+}
+
+priv fn t4s_dwm_request_iconic(ctx: WaveHostCtx, req: port_wave_abi.WaveHostReq, mut rep: port_wave_abi.WaveHostRep) -> i32 needs { port_guest_mem.GuestMemSys } {
+    if req.a1 == 0u64 { return t4_ok(mut rep, 0u64) }
+    let buf = t4_read_in(req, 64u64) ?? []
+    let (cw, ch) = if buf.len() >= 17u64 {
+        if t4s_rd_rect(buf.view_of(), 1u64) is .Some(dr) {
+            (std.num.clamp(dr.r - dr.l, 1i32, 0xFFFFi32).cast_unsigned(), std.num.clamp(dr.b - dr.t, 1i32, 0xFFFFi32).cast_unsigned())
+        } else { (200u32, 200u32) }
+    } else { (200u32, 200u32) }
+    let lp = (cw << 16u32 | ch).to_u64()
+    let ok = t4s_with_uga(ctx.h) { mut u =>
+        win32_user_gdi_advapi.post_message_w(mut u.user32, req.a1, 0x0323u32, 0u64, lp) != 0i32
+    } ?? false
+    if ok { notify_uga_msg_wake(ctx.h) }
+    t4_ok(mut rep, if ok { 1u64 } else { 0u64 })
+}
+
+priv fn t4s_dwm_publish_desk_thumb(ctx: WaveHostCtx, req: port_wave_abi.WaveHostReq, mut rep: port_wave_abi.WaveHostRep) -> i32 needs { port_guest_mem.GuestMemSys } {
+    if req.a0 == 0u64 { return t4_ok(mut rep, 1u64) }
+    let dst = t4s_unpack_rect(req.a1, req.a2)
+    let src = t4s_unpack_rect(req.a3, req.a4)
+    let op = (req.a5 & 0xFFu64).to_u8()
+    let _ = t4s_with_state(ctx) { mut st =>
+        let id = t4s_next(mut st)
+        st.desktop_thumbs.insert(req.a0, T4sThumbRec {
+            thumb_id: req.a0, identity: id, dest_hwnd: req.a0, desktop: true,
+            has_dst: true, dst, has_src: true, src, opacity: op, visible: true,
+        })
+    }
+    t4_ok(mut rep, 0u64)
+}
+
+priv fn t4s_cap_composite(ctx: WaveHostCtx, req: port_wave_abi.WaveHostReq, mut rep: port_wave_abi.WaveHostRep) -> i32 needs { port_guest_mem.GuestMemSys } {
+    let left = t4s_lo32_i(req.a0)
+    let top = t4s_hi32_i(req.a0)
+    let w = t4s_lo32_u(req.a1)
+    let h = t4s_hi32_u(req.a1)
+    if w == 0u32 || h == 0u32 { return t4_ok(mut rep, 0u64) }
+    let bytes = w.to_u64() * h.to_u64() * 4u64
+    if bytes > T4S_MAX_CAP_BYTES { return t4_ok(mut rep, 0u64) }
+    let .Some(bgra) = t4s_with_uga(ctx.h) { mut u => win32_user_gdi_advapi.t4_composite_desktop_bgra(u, left, top, w, h) } else {
+        return t4_ok(mut rep, 0u64)
+    }
+    t4s_ok_bytes(req, mut rep, 1u64, bgra.view_of())
+}
+
+priv fn t4s_cap_overlays(ctx: WaveHostCtx, req: port_wave_abi.WaveHostReq, mut rep: port_wave_abi.WaveHostRep) -> i32 needs { port_guest_mem.GuestMemSys } {
+    let w = t4s_lo32_u(req.a1)
+    let h = t4s_hi32_u(req.a1)
+    let va = req.a2
+    let bytes = w.to_u64() * h.to_u64() * 4u64
+    if w == 0u32 || h == 0u32 || !t4s_va_ok(va, bytes) { return t4_ok(mut rep, 0u64) }
+    let has = t4s_with_state(ctx) { mut st => !st.desktop_thumbs.is_empty() } ?? false
+    let _ = has
+    t4_ok(mut rep, 1u64)
+}
+
+priv fn t4s_station_open(ctx: WaveHostCtx, req: port_wave_abi.WaveHostReq, mut rep: port_wave_abi.WaveHostRep) -> i32 needs { port_guest_mem.GuestMemSys } {
+    let .Some(name) = wave_read_utf8(req, 512u64) else { return t4_ok2(mut rep, 0u64, 87u64) }
+    let desk = req.a0 != 0u64
+    let root = req.a1
+    let kind = t4s_lo32_u(req.a2)
+    let insens = (req.a3 & 1u64) != 0u64
+    let needle = if insens { win32_user_gdi_advapi.ascii_lower(name) } else { name.clone() }
+    let (h, err) = t4s_with_state(ctx) { mut st =>
+        t4s_seed_stations(mut st)
+        for k in st.stations.keys_view() {
+            if st.stations.get_view(k) is .Some(sr) {
+                if sr.desktop == desk && (!desk || root == 0u64 || sr.root == root) {
+                    let cand = if insens { win32_user_gdi_advapi.ascii_lower(sr.name.clone()) } else { sr.name.clone() }
+                    if cand == needle {
+                        if kind == 2u32 { return (sr.handle, 183u64) }
+                        return (sr.handle, 0u64)
+                    }
+                }
+            }
+        }
+        if kind == 0u32 { return (0u64, 2u64) }
+        let base = if desk { T4S_DESKTOP_BASE } else { T4S_STATION_BASE }
+        let nh = base | t4s_next(mut st)
+        st.stations.insert(nh, T4sStationRec { handle: nh, name: name.clone(), desktop: desk, root })
+        (nh, 0u64)
+    } ?? (0u64, 87u64)
+    t4_ok2(mut rep, h, err)
+}
+
+priv fn t4s_station_names(ctx: WaveHostCtx, req: port_wave_abi.WaveHostReq, mut rep: port_wave_abi.WaveHostRep) -> i32 needs { port_guest_mem.GuestMemSys } {
+    let sta = req.a0
+    let res = t4s_with_state<Option<Vec<u8>>>(ctx) { mut st =>
+        t4s_seed_stations(mut st)
+        let list: Vec<str> = []
+        if sta != 0u64 && !st.stations.contains(sta) { return .None }
+        for k in st.stations.keys_view() {
+            if st.stations.get_view(k) is .Some(sr) {
+                if (sta == 0u64 && !sr.desktop) || (sta != 0u64 && sr.desktop && (sr.root == sta || sr.root == 0u64)) {
+                    list.push(sr.name.clone())
+                }
+            }
+        }
+        let b = std.bytes.Bytes.new()
+        b.push_u32_le(list.len().to_u32())
+        for n in list { t4s_push_str_lp(mut b, n) }
+        .Some(std.bytes.Bytes.into_vec(move b))
+    } ?? .None
+    let .Some(raw) = res else { return t4_ok2(mut rep, 0u64, 6u64) }
+    t4s_ok_bytes(req, mut rep, 1u64, raw.view_of())
+}
+
+priv fn t4s_gdi_create_metafile(ctx: WaveHostCtx, req: port_wave_abi.WaveHostReq, mut rep: port_wave_abi.WaveHostRep) -> i32 needs { port_guest_mem.GuestMemSys } {
+    let sz = t4s_lo32_u(req.a1).to_u64()
+    let va = req.a2
+    let bytes = if sz == 0u64 { [] } else {
+        let .Some(d) = t4s_rd_guest(va, sz) else { return t4_ok(mut rep, 0u64) }
+        d
+    }
+    let h = t4s_with_state(ctx) { mut st =>
+        let id = 0x4D46_0000u64 | t4s_next(mut st)
+        st.metafiles.insert(id, T4sMetafile {
+            kind: t4s_lo32_u(req.a0), mm: t4s_lo32_u(req.a3), x: t4s_lo32_u(req.a4), y: t4s_lo32_u(req.a5), bytes: bytes.clone(),
+        })
+        id
+    } ?? 0u64
+    t4_ok(mut rep, h)
+}
+
+priv fn t4s_gdi_get_metafile_bits(ctx: WaveHostCtx, req: port_wave_abi.WaveHostReq, mut rep: port_wave_abi.WaveHostRep) -> i32 needs { port_guest_mem.GuestMemSys } {
+    let hit = t4s_with_state<Option<(u32, u32, u32, u32, Vec<u8>)>>(ctx) { mut st =>
+        let .Some(mf) = st.metafiles.get_view(req.a0) else { return .None }
+        .Some((mf.kind, mf.mm, mf.x, mf.y, mf.bytes.clone()))
+    } ?? .None
+    let .Some((kind, mm, x, y, bytes)) = hit else { return t4_ok(mut rep, 0u64) }
+    if req.a3 != 0u64 { let _ = t4s_wr_u32(req.a3, kind) }
+    if req.a4 != 0u64 { let _ = t4s_wr_u32(req.a4, mm) }
+    if req.a5 != 0u64 { let _ = t4s_wr_u32(req.a5, x) }
+    if req.a6 != 0u64 { let _ = t4s_wr_u32(req.a6, y) }
+    let sz = t4s_lo32_u(req.a1).to_u64()
+    if req.a2 == 0u64 || sz == 0u64 {
+        return t4_ok(mut rep, bytes.len())
+    }
+    let copy_n = std.num.min(sz, bytes.len())
+    if !t4s_wr_guest(req.a2, bytes.view_of()[0u64..copy_n]) {
+        return t4_ok(mut rep, 0u64)
+    }
+    t4_ok(mut rep, copy_n)
+}
+
+priv fn t4s_gdi_create_path(ctx: WaveHostCtx, req: port_wave_abi.WaveHostReq, mut rep: port_wave_abi.WaveHostRep) -> i32 needs { port_guest_mem.GuestMemSys } {
+    let buf = t4_read_in(req, T4S_MAX_IN_BYTES) ?? []
+    let subs: Vec<Vec<(i32, i32)>> = []
+    if wave_rd_u32_le(buf.view_of(), 0u64) is .Some(ns) {
+        let off: u64 = 4u64
+        for _ in 0u32..ns {
+            let .Some(np) = wave_rd_u32_le(buf.view_of(), off) else { break }
+            off += 4u64
+            let pts: Vec<(i32, i32)> = []
+            for _ in 0u32..np {
+                let .Some(px) = wave_rd_u32_le(buf.view_of(), off) else { break }
+                let .Some(py) = wave_rd_u32_le(buf.view_of(), off + 4u64) else { break }
+                off += 8u64
+                pts.push((px.cast_signed(), py.cast_signed()))
+            }
+            subs.push(move pts)
+        }
+    }
+    let pid = t4s_with_state(ctx) { mut st =>
+        let id = 0x504F_0000u64 | t4s_next(mut st)
+        st.paths.insert(id, T4sOutlinePath {
+            b0: t4s_lo32_i(req.a0), b1: t4s_hi32_i(req.a0), b2: t4s_lo32_i(req.a1), b3: t4s_hi32_i(req.a1),
+            subpaths: subs.clone(), enum_idx: 0u64,
+        })
+        id
+    } ?? 0u64
+    t4_ok(mut rep, pid)
+}
+
+priv fn t4s_gdi_path_enum_next(ctx: WaveHostCtx, req: port_wave_abi.WaveHostReq, mut rep: port_wave_abi.WaveHostRep) -> i32 needs { port_guest_mem.GuestMemSys } {
+    let step = t4s_with_state<Option<(u32, bool)>>(ctx) { mut st =>
+        let .Some(p) = st.paths.remove(req.a0) else { return .None }
+        let idx = p.enum_idx
+        let res = if idx < p.subpaths.len() {
+            p.enum_idx = idx + 1u64
+            .Some((p.subpaths[idx].len().to_u32(), idx + 1u64 < p.subpaths.len()))
+        } else {
+            .Some((0u32, false))
+        }
+        st.paths.insert(req.a0, move p)
+        res
+    } ?? .None
+    let .Some((cnt, more)) = step else { return t4_ok(mut rep, 0u64) }
+    if req.a1 != 0u64 {
+        let _ = t4s_wr_u32(req.a1, if cnt > 0u32 { 3u32 } else { 0u32 })
+        let _ = t4s_wr_u32(req.a1 + 4u64, cnt)
+    }
+    t4_ok(mut rep, if more { 1u64 } else { 0u64 })
+}
+
+priv fn t4s_encode_font_info(mut b: std.bytes.Bytes, f: T4sFontReal) {
+    let empty: [u8; 0] = []
+    wave_push_lp(mut b, empty)
+    t4s_push_str_lp(mut b, f.path)
+    b.push_u32_le(f.face_index)
+    b.push_byte(0u8)
+    b.push_byte(0u8)
+    b.push_u32_le(0u32)
+}
+
+priv fn t4s_gdi_realize_font(ctx: WaveHostCtx, req: port_wave_abi.WaveHostReq, mut rep: port_wave_abi.WaveHostRep) -> i32 needs { port_guest_mem.GuestMemSys } {
+    let hdc = req.a0
+    if hdc == 0u64 { return t4_ok(mut rep, 0u64) }
+    let raw = t4s_with_state(ctx) { mut st =>
+        let fid = if st.font_by_hdc.lookup(hdc) is .Some(id) {
+            id
+        } else {
+            let id = t4s_lo32_u(t4s_next(mut st))
+            st.fonts.insert(id, T4sFontReal { id, gen: 1u64, hdc })
+            st.font_by_hdc.insert(hdc, id)
+            id
+        }
+        let b = std.bytes.Bytes.new()
+        if st.fonts.get_view(fid) is .Some(f) {
+            let copy = T4sFontReal { id: f.id, gen: f.gen, hdc: f.hdc, face: f.face.clone(), path: f.path.clone(), face_index: f.face_index }
+            t4s_encode_font_info(mut b, copy)
+        }
+        std.bytes.Bytes.into_vec(move b)
+    } ?? []
+    t4s_ok_bytes(req, mut rep, 1u64, raw.view_of())
+}
+
+priv fn t4s_gdi_list_fonts(ctx: WaveHostCtx, req: port_wave_abi.WaveHostReq, mut rep: port_wave_abi.WaveHostRep) -> i32 needs { port_guest_mem.GuestMemSys } {
+    let raw = t4s_with_state(ctx) { mut st =>
+        let b = std.bytes.Bytes.new()
+        b.push_u32_le(st.fonts.len().to_u32())
+        for k in st.fonts.keys_view() {
+            if st.fonts.get_view(k) is .Some(f) {
+                let copy = T4sFontReal { id: f.id, gen: f.gen, hdc: f.hdc, face: f.face.clone(), path: f.path.clone(), face_index: f.face_index }
+                t4s_encode_font_info(mut b, copy)
+            }
+        }
+        std.bytes.Bytes.into_vec(move b)
+    } ?? [0u8, 0u8, 0u8, 0u8]
+    t4s_ok_bytes(req, mut rep, 1u64, raw.view_of())
+}
+
+priv fn t4s_gdi_font_snap(ctx: WaveHostCtx, req: port_wave_abi.WaveHostReq, mut rep: port_wave_abi.WaveHostRep) -> i32 needs { port_guest_mem.GuestMemSys } {
+    let key = t4s_lo32_u(req.a0)
+    let raw = t4s_with_state<Option<Vec<u8>>>(ctx) { mut st =>
+        let .Some(f) = st.fonts.get_view(key) else { return .None }
+        let b = std.bytes.Bytes.new()
+        b.push_u32_le(f.id)
+        b.push_u64_le(f.gen)
+        let empty: [u8; 0] = []
+        wave_push_lp(mut b, empty)
+        b.push_u32_le(f.face_index)
+        t4s_push_i32(mut b, f.height)
+        t4s_push_i32(mut b, f.width)
+        t4s_push_i32(mut b, 0i32)
+        t4s_push_str_lp(mut b, f.face.clone())
+        b.push_byte(f.charset)
+        b.push_byte(f.pitch_family)
+        t4s_push_i32(mut b, f.weight)
+        b.push_byte(f.italic)
+        .Some(std.bytes.Bytes.into_vec(move b))
+    } ?? .None
+    let .Some(buf) = raw else { return t4_ok(mut rep, 0u64) }
+    t4s_ok_bytes(req, mut rep, 1u64, buf.view_of())
+}
+
+priv fn t4s_gdi_draw_frame_ctrl(ctx: WaveHostCtx, req: port_wave_abi.WaveHostReq, mut rep: port_wave_abi.WaveHostRep) -> i32 needs { port_guest_mem.GuestMemSys } {
+    let r = t4s_unpack_rect(req.a1, req.a2)
+    let st_flags = t4s_lo32_u(req.a4)
+    let bg: u32 = if (st_flags & 0x0200u32) != 0u32 { 0x00C8_C8C8u32 } else { 0x00F0_F0F0u32 }
+    let ok = t4s_with_uga(ctx.h) { mut u =>
+        if !win32_user_gdi_advapi.t4_fill_solid_rect(mut u, req.a0, r.l, r.t, r.r, r.b, bg) { return false }
+        win32_user_gdi_advapi.t4_stroke_rect(mut u, req.a0, r.l, r.t, r.r, r.b, 0x0080_8080u32)
+    } ?? false
+    if ok { t4_ok2(mut rep, 1u64, 1u64) } else { t4_ok(mut rep, 0u64) }
+}
+
+priv fn t4s_gdi_draw_caption_glyph(ctx: WaveHostCtx, req: port_wave_abi.WaveHostReq, mut rep: port_wave_abi.WaveHostRep) -> i32 needs { port_guest_mem.GuestMemSys } {
+    let r = t4s_unpack_rect(req.a1, req.a2)
+    let col = t4s_lo32_u(req.a4)
+    let ok = t4s_with_uga(ctx.h) { mut u =>
+        win32_user_gdi_advapi.t4_stroke_rect(mut u, req.a0, r.l + 2i32, r.t + 2i32, r.r - 2i32, r.b - 2i32, col)
+    } ?? false
+    t4_ok(mut rep, if ok { 1u64 } else { 0u64 })
+}

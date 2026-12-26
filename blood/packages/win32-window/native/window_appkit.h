@@ -297,6 +297,11 @@ int32_t  aspf_win_clipboard_get_utf8(uint8_t *out_buf, uint32_t cap, uint32_t *o
 int32_t  aspf_win_clipboard_set_utf8(const uint8_t *buf, uint32_t len);
 int32_t  aspf_win_clipboard_clear(void);
 int32_t  aspf_win_clipboard_has_text(void);
+int32_t  aspf_win_clipboard_change_count(int64_t *out_count);
+
+/* System alert sound and standard titled-window titlebar height (points). */
+int32_t  aspf_win_beep(void);
+int32_t  aspf_win_titlebar_height_pt(double *out_pt);
 
 /* Multi-monitor queries via NSScreen.screens (main thread only, requires GUI session). */
 uint32_t aspf_win_monitor_count(void);

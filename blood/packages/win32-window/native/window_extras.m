@@ -30,6 +30,7 @@
 #include <CoreFoundation/CoreFoundation.h>
 #include <CoreGraphics/CoreGraphics.h>
 #include <Foundation/Foundation.h>
+#include <dispatch/dispatch.h>
 #endif
 
 /* ------------------------------------------------------------------------- */
@@ -343,6 +344,88 @@ int32_t aspf_win_clipboard_has_text(void) {
     return has;
 }
 
+int32_t aspf_win_clipboard_change_count(int64_t *out_count) {
+    if (out_count != NULL) {
+        *out_count = 0;
+    }
+    if (out_count == NULL) {
+        return ASPF_WIN_ERR_INVALID;
+    }
+    if (!pthread_main_np()) {
+        return ASPF_WIN_ERR_NOT_MAIN_THREAD;
+    }
+    if (!aspf_win_has_gui_session()) {
+        return ASPF_WIN_ERR_NO_GUI;
+    }
+    int32_t rc = ASPF_WIN_OK;
+    int64_t count = 0;
+    @autoreleasepool {
+        NSPasteboard *pb = nil;
+        @try {
+            pb = [NSPasteboard generalPasteboard];
+            if (pb == nil) {
+                rc = ASPF_WIN_ERR_OBJC;
+            } else {
+                count = (int64_t)[pb changeCount];
+            }
+        } @catch (NSException *ex) {
+            (void)ex;
+            rc = ASPF_WIN_ERR_OBJC;
+            count = 0;
+        }
+    }
+    *out_count = count;
+    return rc;
+}
+
+int32_t aspf_win_beep(void) {
+    if (!aspf_win_has_gui_session()) {
+        return ASPF_WIN_ERR_NO_GUI;
+    }
+    if (pthread_main_np()) {
+        NSBeep();
+    } else {
+        dispatch_async(dispatch_get_main_queue(), ^{
+            NSBeep();
+        });
+    }
+    return ASPF_WIN_OK;
+}
+
+int32_t aspf_win_titlebar_height_pt(double *out_pt) {
+    if (out_pt != NULL) {
+        *out_pt = 28.0;
+    }
+    if (out_pt == NULL) {
+        return ASPF_WIN_ERR_INVALID;
+    }
+    if (!pthread_main_np()) {
+        return ASPF_WIN_ERR_NOT_MAIN_THREAD;
+    }
+    if (!aspf_win_has_gui_session()) {
+        return ASPF_WIN_ERR_NO_GUI;
+    }
+    int32_t rc = ASPF_WIN_OK;
+    double height = 28.0;
+    @autoreleasepool {
+        @try {
+            NSRect content = NSMakeRect(0.0, 0.0, 200.0, 200.0);
+            NSRect frame = [NSWindow frameRectForContentRect:content
+                                                   styleMask:NSWindowStyleMaskTitled];
+            double delta = (double)(frame.size.height - content.size.height);
+            if (isfinite(delta) && delta > 0.0 && delta < 200.0) {
+                height = delta;
+            }
+        } @catch (NSException *ex) {
+            (void)ex;
+            rc = ASPF_WIN_ERR_OBJC;
+            height = 28.0;
+        }
+    }
+    *out_pt = height;
+    return rc;
+}
+
 uint32_t aspf_win_monitor_count(void) {
     if (!pthread_main_np() || !aspf_win_has_gui_session()) {
         return 0u;
@@ -500,6 +583,15 @@ int32_t aspf_win_clipboard_set_utf8(const uint8_t *buf, uint32_t len) {
 }
 int32_t aspf_win_clipboard_clear(void) { return ASPF_WIN_ERR_UNSUPPORTED; }
 int32_t aspf_win_clipboard_has_text(void) { return 0; }
+int32_t aspf_win_clipboard_change_count(int64_t *out_count) {
+    if (out_count != NULL) { *out_count = 0; }
+    return (out_count == NULL) ? ASPF_WIN_ERR_INVALID : ASPF_WIN_ERR_UNSUPPORTED;
+}
+int32_t aspf_win_beep(void) { return ASPF_WIN_ERR_UNSUPPORTED; }
+int32_t aspf_win_titlebar_height_pt(double *out_pt) {
+    if (out_pt != NULL) { *out_pt = 28.0; }
+    return (out_pt == NULL) ? ASPF_WIN_ERR_INVALID : ASPF_WIN_ERR_UNSUPPORTED;
+}
 uint32_t aspf_win_monitor_count(void) {
     return (aspf_win_priv_host_is_attached() != 0) ? 1u : 0u;
 }
@@ -562,6 +654,9 @@ int32_t  aspf_win_clipboard_get_utf8(uint8_t *b, uint32_t c, uint32_t *n) { (voi
 int32_t  aspf_win_clipboard_set_utf8(const uint8_t *b, uint32_t n) { (void)b; (void)n; return ASPF_WIN_ERR_UNSUPPORTED; }
 int32_t  aspf_win_clipboard_clear(void) { return ASPF_WIN_ERR_UNSUPPORTED; }
 int32_t  aspf_win_clipboard_has_text(void) { return 0; }
+int32_t  aspf_win_clipboard_change_count(int64_t *c) { if (c) { *c = 0; } return ASPF_WIN_ERR_UNSUPPORTED; }
+int32_t  aspf_win_beep(void) { return ASPF_WIN_ERR_UNSUPPORTED; }
+int32_t  aspf_win_titlebar_height_pt(double *p) { if (p) { *p = 28.0; } return ASPF_WIN_ERR_UNSUPPORTED; }
 uint32_t aspf_win_monitor_count(void) { return 0u; }
 int32_t  aspf_win_monitor_info(uint32_t i, AspfWinMonitorInfo *o) { (void)i; if (o) { memset(o, 0, sizeof(*o)); } return ASPF_WIN_ERR_UNSUPPORTED; }
 int32_t  aspf_win_get_metrics(uint64_t h, AspfWinMetrics *m) { (void)h; if (m) { memset(m, 0, sizeof(*m)); } return ASPF_WIN_ERR_UNSUPPORTED; }

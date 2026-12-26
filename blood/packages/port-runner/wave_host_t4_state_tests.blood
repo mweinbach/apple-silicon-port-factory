@@ -1,0 +1,381 @@
+// SPDX-License-Identifier: MIT OR Apache-2.0
+/// Live unit tests for `W25-2F` (`wave_host_t4_state{,_b,_c,_d}.blood`).
+/// Kept separate from `wave_host_tests.blood` (`#1513`).
+namespace port_runner
+
+priv fn t4s_test_call(
+    op: u32,
+    subop: u64,
+    flags: u16,
+    a0: u64,
+    a1: u64,
+    a2: u64,
+    a3: u64,
+    a4: u64,
+    a5: u64,
+) -> (i32, port_wave_abi.WaveHostRep) needs {
+    port_wave_abi.WaveHostSys,
+    port_guest_mem.GuestMemSys,
+} {
+    let req = port_wave_abi.WaveHostReq.for_op(op)
+    req.subop = subop
+    req.flags = flags
+    req.a0 = a0
+    req.a1 = a1
+    req.a2 = a2
+    req.a3 = a3
+    req.a4 = a4
+    req.a5 = a5
+    let rep = port_wave_abi.WaveHostRep.zero()
+    let rc = port_wave_abi.host_call(mut req, mut rep)
+    (rc, rep)
+}
+
+test "w25_t4_state_live_ops_and_isolation" {
+    provide {
+        std.sys.SystemFs,
+        std.sys.SystemEnv,
+        std.sys.Clock.Live,
+        std.tasks.PoolTasks,
+        OutputSink.Discard,
+        port_guest_mem.GuestMemSys,
+        port_signals.SignalSyms,
+        x86_jit_exec.JitExecSyms,
+        x86_eh.EhCallbackSyms,
+        port_wave_abi.WaveHostSys,
+        RunnerSyms,
+        WaveShardFfi,
+        win32_ws2.Ws2Sys,
+        win32_bcrypt.BcryptAppleFfi,
+        win32_crypt32.Crypt32AppleFfi,
+        win32_net.NetAppleFfi,
+        win32_steam.SteamBridgeSys,
+        win32_audio.CoreAudioSys,
+        port_zlib.Zlib,
+        port_metal4.Metal4Ffi,
+        win32_window.WindowAppkitFfi,
+        win32_input.InputMacosFfi,
+        bink2_vt.VideoToolbox,
+        win32_d2d.DWriteAppleFfi,
+        shader_tools.DxcDylibSys,
+        win32_vulkan.MoltenVkSys,
+    } {
+        let tmp = std.r#test.TempDir.with_prefix("port-runner-t4s-")?
+        defer { let _ = (try std.r#test.TempDir.close(move tmp)).is_ok() }
+        let (h, spawn_ch) = make_test_runner_handle(tmp.path(), 2u32, false, RunLimits.new(.None, .None, 0u64))?
+        defer {
+            close_and_drop_spawn_ch(move spawn_ch)
+            destroy_runner_state(h)
+            close_runner_handle(move h)
+        }
+        let .Ok(crt_heap) = try win32_crt.CrtHeap.new() else {
+            assert false
+            return
+        }
+        defer crt_heap.destroy()
+        let empty_b = empty_w2_init_bundle()
+        defer destroy_w2_init_bundle(mut empty_b)
+        let .Some(shards) = create_shard_table_from_bundle(mut empty_b) else {
+            assert false
+            return
+        }
+        defer {
+            destroy_all_shard_table(shards)
+            close_w2_shard_handle(move shards)
+        }
+        let .Ok(scratch) = try port_guest_mem.vm_alloc(0u64, 16384u64, port_guest_mem.PROT_RW, false) else {
+            assert false
+            return
+        }
+        defer { let _ = (try port_guest_mem.vm_free(scratch, 16384u64)).is_ok() }
+        let tl = new_thread_local_state(0u64, scratch, scratch + 16384u64, false, 0u64)
+        defer close_thread_local_handle(move tl)
+        let ctx_obj = make_wave_host_ctx(
+            share_runner_handle(h),
+            crt_heap.share(),
+            share_shard_table(shards),
+            empty_ext_sink_vec(),
+            share_thread_local(tl),
+            empty_jit_state_vec(),
+            false,
+        )
+        let ctx_h = wave_host_ctx_create(move ctx_obj)
+        assert ctx_h != 0u64
+        port_wave_abi.host_set_cb_cfn(.Some(RunnerSyms.wave_host()))
+        let prev_ctx = port_wave_abi.host_swap_ctx(ctx_h)
+        let prev_err = win32_rt_base.tls_get_last_error()
+        defer {
+            win32_rt_base.tls_set_last_error(prev_err)
+            let _ = port_wave_abi.host_swap_ctx(prev_ctx)
+            port_wave_abi.host_set_cb_cfn(.None)
+            wave_host_ctx_destroy(ctx_h)
+        }
+
+        let sentinel_le: u32 = 0x1357_2468u32
+        win32_rt_base.tls_set_last_error(sentinel_le)
+
+        // 0x1903:0 stays -38 and preserves LastError.
+        let (rc0, _) = wave_test_call_op(port_wave_abi.WAVE_OP_WIN32_COMPOSITOR_STATE, 0u64, 0u64, 0u64, 0u64, 0u64)
+        assert rc0 == port_wave_abi.WAVE_HOST_UNAVAILABLE
+        assert win32_rt_base.tls_get_last_error() == sentinel_le
+
+        // 0x0C02:20, 0x0C02:21, 0x0C03:20, 0x0C04:10, 0x0C08:20, 0x0C09:20, 0x0C0A:10..=13, 0x0C0C:10..=13
+        let (rc_fh, r_fh) = wave_test_call_op(port_wave_abi.WAVE_OP_USER32_WINDOW_QUERY, 20u64, 0x1234u64, 0u64, 0u64, 0u64)
+        assert rc_fh == 0i32 && r_fh.r0 == 0x1234u64
+        let empty_i: [u8; 0] = []
+        let empty_o: [u8; 0] = []
+        let (_, r_ps) = wave_test_call_bufs(port_wave_abi.WAVE_OP_USER32_WINDOW_QUERY, 21u64, 1u16, 0x5555u64, 42u64, 0xCAFEu64, 0u64, empty_i, mut empty_o)
+        assert r_ps.r0 == 1u64
+        let pbuf = [0u8; 32]
+        let (rc_pg, r_pg) = wave_test_call_bufs(port_wave_abi.WAVE_OP_USER32_WINDOW_QUERY, 21u64, 0u16, 0x5555u64, 0u64, 0u64, 0u64, empty_i, mut pbuf)
+        assert rc_pg == 0i32 && r_pg.r0 == 1u64 && r_pg.out_len == 16u32
+        assert win32_rt_base.tls_get_last_error() == sentinel_le
+
+        let (rc_min, r_min) = wave_test_call_op(port_wave_abi.WAVE_OP_USER32_WINDOW_MUTATE, 20u64, 0x5555u64, 1u64, 0u64, 0u64)
+        assert rc_min == 0i32 && r_min.r0 == 1u64
+
+        // 0x0C04:10 RichEdit class registration + idempotency + LastError preserved.
+        let cname = std.bytes.of_str("RICHEDIT50W")
+        let (rc_c1, r_c1) = wave_test_call_bufs(port_wave_abi.WAVE_OP_USER32_CLASS_OP, 10u64, 0u16, 1u64, 0u64, 0u64, 0u64, cname.view_of(), mut empty_o)
+        let (rc_c2, r_c2) = wave_test_call_bufs(port_wave_abi.WAVE_OP_USER32_CLASS_OP, 10u64, 0u16, 1u64, 0u64, 0u64, 0u64, cname.view_of(), mut empty_o)
+        assert rc_c1 == 0i32 && rc_c2 == 0i32 && r_c1.r0 >= 0xC000u64 && r_c1.r0 == r_c2.r0
+        assert win32_rt_base.tls_get_last_error() == sentinel_le
+
+        // 0x0C08:20 beep headless -> (0, 50), invalid hz -> (0, 87).
+        let (_, r_b1) = wave_test_call_op(port_wave_abi.WAVE_OP_USER32_METRICS_SPI, 20u64, 440u64, 100u64, 0u64, 0u64)
+        assert r_b1.r0 == 0u64 && r_b1.r1 == 50u64
+        let (_, r_b2) = wave_test_call_op(port_wave_abi.WAVE_OP_USER32_METRICS_SPI, 20u64, 10u64, 100u64, 0u64, 0u64)
+        assert r_b2.r0 == 0u64 && r_b2.r1 == 87u64
+
+        // 0x0C09:20 headless -> Unavailable (3).
+        let (_, r_k) = wave_test_call_op(port_wave_abi.WAVE_OP_USER32_INPUT_KBD, 20u64, 0u64, 0u64, 0u64, 7u64)
+        assert r_k.r0 == 3u64 && r_k.r1 == 7u64
+
+        // 0x0C0A:10..=13 headless -> r0 == 0.
+        for sub in 10u64..14u64 {
+            let (rc_cl, r_cl) = wave_test_call_op(port_wave_abi.WAVE_OP_USER32_CLIPBOARD, sub, 0u64, 0u64, 0u64, 0u64)
+            assert rc_cl == 0i32 && r_cl.r0 == 0u64
+        }
+
+        // 0x0C0C:10..=13.
+        let (_, r_ss) = wave_test_call_op(port_wave_abi.WAVE_OP_USER32_DESKTOP_SESSION, 10u64, 0u64, 0u64, 0u64, 0u64)
+        assert r_ss.r0 == 0u64
+        let (_, r_sr) = wave_test_call_op(port_wave_abi.WAVE_OP_USER32_DESKTOP_SESSION, 11u64, 0u64, 0u64, 0u64, 0u64)
+        assert r_sr.r0 == 0u64
+        let (_, r_tb) = wave_test_call_op(port_wave_abi.WAVE_OP_USER32_DESKTOP_SESSION, 12u64, 0u64, 0u64, 0u64, 0u64)
+        assert r_tb.r0 == T4S_DEFAULT_TITLEBAR_BITS
+        let (_, r_dm) = wave_test_call_op(port_wave_abi.WAVE_OP_USER32_DESKTOP_SESSION, 13u64, 0x100u64, 0u64, 0u64, 0u64)
+        assert r_dm.r0 == 1u64 && r_dm.r1 == 0u64
+        assert win32_rt_base.tls_get_last_error() == sentinel_le
+
+        // 0x0C0B:10..=11 modal-driver sync (per-tid, global, WH_CBT, WH_JOURNALRECORD) + direct helper.
+        assert !t4s_direct_has_modal_driver(h, ctx_h)
+        let (_, r_m0) = wave_test_call_op(port_wave_abi.WAVE_OP_USER32_TIMER_HOOK, 10u64, 0u64, 0u64, 0u64, 0u64)
+        assert r_m0.r0 == 0u64
+        // Install WH_JOURNALRECORD (0) -> NOT modal, sets 0x1903:0xC5.
+        let _ = t4s_test_call(port_wave_abi.WAVE_OP_USER32_TIMER_HOOK, 11u64, 6u16, 0u64, 1u64, 0u64, 1u64, 0x100000u64, 0u64)
+        let (_, r_jr) = wave_test_call_op(port_wave_abi.WAVE_OP_WIN32_COMPOSITOR_STATE, 0xC5u64, 0u64, 0u64, 0u64, 0u64)
+        assert r_jr.r0 == 1u64
+        assert !t4s_direct_has_modal_driver(h, ctx_h)
+        // Install WH_CBT (5) globally -> modal driver active.
+        let _ = t4s_test_call(port_wave_abi.WAVE_OP_USER32_TIMER_HOOK, 11u64, 6u16, 0u64, 1u64, 5u64, 2u64, 0x100010u64, 0u64)
+        assert t4s_direct_has_modal_driver(h, ctx_h)
+        let (_, r_m1) = wave_test_call_op(port_wave_abi.WAVE_OP_USER32_TIMER_HOOK, 10u64, 99u64, 0u64, 0u64, 0u64)
+        assert r_m1.r0 == 1u64
+        let _ = t4s_test_call(port_wave_abi.WAVE_OP_USER32_TIMER_HOOK, 11u64, 6u16, 0u64, (-1i64).cast_unsigned(), 5u64, 2u64, 0x100010u64, 0u64)
+        assert !t4s_direct_has_modal_driver(h, ctx_h)
+        // Per-tid WH_CALLWNDPROC (4) only matches that tid.
+        let _ = t4s_test_call(port_wave_abi.WAVE_OP_USER32_TIMER_HOOK, 11u64, 6u16, 77u64, 1u64, 4u64, 3u64, 0x100020u64, 0u64)
+        let (_, r_m77) = wave_test_call_op(port_wave_abi.WAVE_OP_USER32_TIMER_HOOK, 10u64, 77u64, 0u64, 0u64, 0u64)
+        let (_, r_m88) = wave_test_call_op(port_wave_abi.WAVE_OP_USER32_TIMER_HOOK, 10u64, 88u64, 0u64, 0u64, 0u64)
+        assert r_m77.r0 == 1u64 && r_m88.r0 == 0u64
+
+        // 0x0D01:10..=11 and 0x0D02:10..=12 (incl. system object survives DeleteObject).
+        let (rc_dc, r_dc) = wave_test_call_op(port_wave_abi.WAVE_OP_GDI32_DC_OP, 10u64, 0u64, 0u64, 0u64, 0u64)
+        assert rc_dc == 0i32 && r_dc.r0 == 0u64
+        let hbm = t4s_with_uga(h) { mut u => win32_user_gdi_advapi.create_compatible_bitmap(mut u.gdi32, 0u64, 4i32, 4i32) } ?? 0u64
+        assert hbm != 0u64
+        let _ = wave_test_call_op(port_wave_abi.WAVE_OP_GDI32_OBJECT_OP, 10u64, hbm, 1u64, 0u64, 0u64)
+        let kept = t4s_with_uga(h) { mut u =>
+            let _ = win32_user_gdi_advapi.delete_object(mut u.gdi32, hbm)
+            win32_user_gdi_advapi.t4_is_system_gdi_object(u.gdi32, hbm)
+        } ?? false
+        assert kept
+        let (_, r_g1) = wave_test_call_op(port_wave_abi.WAVE_OP_GDI32_OBJECT_OP, 12u64, 0u64, 0u64, 0u64, 0u64)
+        let (_, r_g2) = wave_test_call_op(port_wave_abi.WAVE_OP_GDI32_OBJECT_OP, 12u64, 0u64, 0u64, 0u64, 0u64)
+        assert r_g1.r0 != 0u64 && (r_g1.r0 & 3u64) == 0u64 && r_g2.r0 == r_g1.r0 + 4u64
+        let _ = t4s_test_call(port_wave_abi.WAVE_OP_GDI32_OBJECT_OP, 11u64, 1u16, 0x99u64, hbm, 2u64, 0u64, 0u64, 0u64)
+        let (_, r_bb) = wave_test_call_op(port_wave_abi.WAVE_OP_GDI32_OBJECT_OP, 11u64, 0x99u64, 0u64, 0u64, 0u64)
+        assert r_bb.r0 == 1u64 && r_bb.r1 == hbm && r_bb.r2 == 2u64
+        assert win32_rt_base.tls_get_last_error() == sentinel_le
+
+        // 0x1903 landed contracts (0xD0..=0xD4, 0xD8..=0xD9) + subsystem roundtrips.
+        let op = port_wave_abi.WAVE_OP_WIN32_COMPOSITOR_STATE
+        let (_, r_d0) = wave_test_call_op(op, 0xD0u64, 0u64, 0u64, 0u64, 0u64)
+        assert r_d0.r0 == 1u64
+        let (_, r_fid) = wave_test_call_op(op, 0x20u64, 1000u64, 16u64, 0u64, 0u64)
+        assert r_fid.r0 == 1u64
+        let _ = wave_test_call_op(op, 0x21u64, 1u64, 500u64, 1000u64, 16u64)
+        let (_, r_lf) = wave_test_call_op(op, 0x23u64, 1u64, 0u64, 0u64, 0u64)
+        assert r_lf.r0 == 1u64 && r_lf.r1 == 1u64
+        let _ = wave_test_call_op(op, 0xD1u64, 5u64, 0u64, 0u64, 0u64)
+        let (_, r_lf2) = wave_test_call_op(op, 0x23u64, 1u64, 0u64, 0u64, 0u64)
+        assert r_lf2.r0 == 1u64 && r_lf2.r1 == 5u64
+        let (_, r_ws0) = wave_test_call_op(op, 0x28u64, 7u64, 0u64, 2u64, 0u64)
+        assert r_ws0.r0 == 0x102u64
+        let _ = t4s_test_call(op, 0x28u64, 1u16, 7u64, 0u64, 2u64, 0u64, 0u64, 0u64)
+        let (_, r_ws1) = wave_test_call_op(op, 0x28u64, 7u64, 0u64, 2u64, 0u64)
+        assert r_ws1.r0 == 0u64
+
+        // Dialog alias + is_typed_wndproc (0xD2).
+        let (_, r_al) = wave_test_call_op(op, 0x68u64, 0x10u64, 0x401000u64, 1u64, 1u64)
+        let (_, r_tp) = wave_test_call_op(op, 0xD2u64, r_al.r0, 0u64, 0u64, 0u64)
+        assert r_tp.r0 == 1u64
+
+        // Contact hidden (0xFF -> 0xD3) + gesture (0xD8) + promote_pointer (0xD9).
+        let _ = wave_test_call_op(op, 0xFFu64, 12u64, 1u64, 0u64, 0u64)
+        let (_, r_ch) = wave_test_call_op(op, 0xD3u64, 12u64, 0u64, 0u64, 0u64)
+        assert r_ch.r0 == 1u64
+        let g56 = [0u8; 56]
+        g56[0u64] = 56u8
+        let (rc_g, r_g) = wave_test_call_bufs(op, 0xD8u64, 0u16, 0x10u64, 5u64, 0u64, 0u64, g56, mut empty_o)
+        assert rc_g == 0i32 && r_g.r0 == 1u64
+        let (_, r_pp) = wave_test_call_op(op, 0xD9u64, 12u64, 1u64, 0u64, 0u64)
+        assert r_pp.r0 == 1u64
+
+        // Compose window (0xD4) on invalid hwnd -> 0.
+        let (_, r_cw) = wave_test_call_op(op, 0xD4u64, 0u64, 0u64, 0u64, 0u64)
+        assert r_cw.r0 == 0u64
+
+        // Cursor, DDE, station, job, edit filter, ghost, IMM, message pump hook.
+        let (_, r_cur) = wave_test_call_op(op, 0x01u64, 0u64, 0u64, 0u64, 0u64)
+        assert r_cur.r0 != 0u64
+        let (_, r_rel) = wave_test_call_op(op, 0x13u64, r_cur.r0, 0u64, 0u64, 0u64)
+        assert r_rel.r0 == 1u64
+        let (_, r_dde) = wave_test_call_op(op, 0x4Au64, 0x10u64, 3u64, 0x0400_0000u64, 0u64)
+        let (_, r_sub) = wave_test_call_op(op, 0x4Cu64, r_dde.r0, 3u64, 0u64, 0u64)
+        assert r_sub.r0 == 1u64
+        let _ = wave_test_call_op(op, 0x6Du64, 1u64, 0x88u64, 0u64, 0u64)
+        let (_, r_ja) = wave_test_call_op(op, 0x6Eu64, 0x88u64, 0u64, 0u64, 0u64)
+        assert r_ja.r0 == 0u64
+        let _ = wave_test_call_op(op, 0x95u64, 0xA1u64, 0xB2u64, 0u64, 0u64)
+        let (_, r_gh) = wave_test_call_op(op, 0x96u64, 0xB2u64, 0u64, 0u64, 0u64)
+        let (_, r_hu) = wave_test_call_op(op, 0x97u64, 0xA1u64, 0u64, 0u64, 0u64)
+        assert r_gh.r0 == 0xA1u64 && r_hu.r0 == 0xB2u64
+        let (_, r_im) = wave_test_call_op(op, 0xC8u64, 0u64, 0u64, 0u64, 0u64)
+        let (_, r_im2) = wave_test_call_op(op, 0xC8u64, 0u64, 0u64, 0u64, 0u64)
+        assert r_im.r0 != 0u64 && r_im.r0 == r_im2.r0
+        let (_, r_mp1) = wave_test_call_op(op, 0xC4u64, 1u64, 0u64, 0u64, 0u64)
+        let (_, r_mp2) = wave_test_call_op(op, 0xC4u64, 0u64, 0u64, 0u64, 0u64)
+        let (_, r_mp3) = wave_test_call_op(op, 0xC4u64, 0u64, 0u64, 0u64, 0u64)
+        assert r_mp1.r0 == 1u64 && r_mp2.r0 == 1u64 && r_mp3.r0 == 0u64
+
+        // Edit filter (allow 'a','b', deny 'b'), station open/names, metafile, drag/dock CAS, touchpad, meter.
+        let ef = std.bytes.Bytes.new()
+        ef.push_u32_le(2u32)
+        ef.push_u16_le(97u16)
+        ef.push_u16_le(98u16)
+        ef.push_u32_le(1u32)
+        ef.push_u16_le(98u16)
+        let (_, r_ef) = wave_test_call_bufs(op, 0x8Fu64, 0u16, 0x333u64, 3u64, 0u64, 0u64, ef.view_of(), mut empty_o)
+        assert r_ef.r0 == 1u64
+        let ins_ok: [u8; 2] = [97u8, 0u8]
+        let ins_bad: [u8; 2] = [98u8, 0u8]
+        let (_, r_ea1) = wave_test_call_bufs(op, 0x90u64, 0u16, 0x333u64, 0u64, 0u64, 0u64, ins_ok, mut empty_o)
+        let (_, r_ea2) = wave_test_call_bufs(op, 0x90u64, 0u16, 0x333u64, 0u64, 0u64, 0u64, ins_bad, mut empty_o)
+        assert r_ea1.r0 == 1u64 && r_ea2.r0 == 0u64
+
+        let sname = std.bytes.of_str("WinSta0")
+        let (_, r_st) = wave_test_call_bufs(op, 0x51u64, 0u16, 0u64, 0u64, 0u64, 1u64, sname.view_of(), mut empty_o)
+        assert r_st.r0 != 0u64 && r_st.r1 == 0u64
+        let snbuf = [0u8; 128]
+        let (_, r_sn) = wave_test_call_bufs(op, 0x52u64, 0u16, r_st.r0, 0u64, 0u64, 0u64, empty_i, mut snbuf)
+        assert r_sn.r0 == 1u64 && r_sn.out_len > 4u32
+
+        let mf_in: [u8; 4] = [0xDEu8, 0xADu8, 0xBEu8, 0xEFu8]
+        assert t4s_wr_guest(scratch, mf_in)
+        let (_, r_mf) = t4s_test_call(op, 0x5Au64, 0u16, 1u64, 4u64, scratch, 8u64, 10u64, 20u64)
+        assert r_mf.r0 != 0u64
+        let (_, r_mfb) = t4s_test_call(op, 0x5Bu64, 0u16, r_mf.r0, 4u64, scratch + 64u64, scratch + 128u64, 0u64, 0u64)
+        assert r_mfb.r0 == 4u64
+        assert (t4s_rd_u32(scratch + 128u64) ?? 0u32) == 1u32
+
+        // Drag/dock CAS & touchpad reg.
+        let _ = wave_test_call_op(op, 0x7Fu64, 0x444u64, 9u64, 9u64, 0u64)
+        let (_, r_ad) = wave_test_call_op(op, 0x79u64, 0x444u64, 9u64, 0u64, 0u64)
+        assert r_ad.r0 == 1u64
+        let dock_b = std.bytes.Bytes.with_capacity(77u64)
+        t4s_push_dock(mut dock_b, T4sDockSession { reg_seq: 1u64, custom_hwnd: 0x555u64, has_preview: true, preview: T4sRect { l: 0i32, t: 0i32, r: 100i32, b: 80i32 } })
+        let (_, r_ds0) = wave_test_call_bufs(op, 0x7Bu64, 0u16, 0x444u64, 9u64, 99u64, 1u64, dock_b.view_of(), mut empty_o)
+        let (_, r_ds1) = wave_test_call_bufs(op, 0x7Bu64, 0u16, 0x444u64, 9u64, 0u64, 1u64, dock_b.view_of(), mut empty_o)
+        assert r_ds0.r0 == 0u64 && r_ds1.r0 == 1u64
+        let (_, r_vd) = wave_test_call_op(op, 0x81u64, 0x444u64, 9u64, 0u64, 0u64)
+        assert r_vd.r0 == 1u64 && r_vd.r2 == t4s_pack_i(100i32, 80i32)
+
+        let (_, r_tp1) = t4s_test_call(op, 0xFCu64, 1u16, 0x666u64, 0u64, 0u64, 0u64, 0u64, 0u64)
+        assert r_tp1.r0 == 1u64 && r_tp1.r1 != 0u64
+        let (_, r_tpl) = wave_test_call_op(op, 0xF0u64, r_tp1.r1, 0u64, 0u64, 0u64)
+        assert r_tpl.r0 == 1u64
+        let (_, r_tpt) = wave_test_call_op(op, 0xF1u64, 0u64, 0u64, 0u64, 0u64)
+        assert r_tpt.r0 == 1u64
+
+        // Meter, DPI override, font realize, sink, flip, token section, cursor prepare/clone/install.
+        let (_, r_mt1) = t4s_test_call(op, 0xB9u64, 0u16, 5u64, 0u64, 0u64, 0u64, 0u64, 0u64)
+        let (_, r_mt2) = t4s_test_call(op, 0xB9u64, 1u16, 2u64, 0u64, 0u64, 0u64, 0u64, 0u64)
+        assert r_mt1.r0 == 5u64 && r_mt2.r0 == 3u64
+        let (_, r_dpi) = wave_test_call_op(op, 0x76u64, 2u64, 1u64, 0u64, 0u64)
+        let (_, r_dpr) = wave_test_call_op(op, 0x77u64, 0u64, 0u64, 0u64, 0u64)
+        assert r_dpi.r0 == 0u64 && r_dpr.r0 == 1u64 && r_dpr.r2 == 2u64
+        let (_, r_dpi_bad) = wave_test_call_op(op, 0x76u64, 99u64, 0u64, 0u64, 0u64)
+        assert r_dpi_bad.r0 == 87u64
+        let (_, r_sk) = wave_test_call_op(op, 0x45u64, 0u64, 0u64, 0u64, 0u64)
+        let (_, r_sr2) = wave_test_call_op(op, 0x46u64, r_sk.r1, 0u64, 0u64, 0u64)
+        assert r_sk.r0 == 1u64 && r_sr2.r0 == 1u64
+        let mat64 = [0u8; 64]
+        let (rc_sm, r_sm) = wave_test_call_bufs(op, 0x48u64, 0u16, r_sr2.r1, 0u64, 0u64, 0u64, empty_i, mut mat64)
+        assert rc_sm == 0i32 && r_sm.out_len == 64u32 && (wave_rd_u32_le(mat64, 0u64) ?? 0u32) == 0x3F80_0000u32
+        let (_, r_fl) = wave_test_call_op(op, 0x3Fu64, 0x777u64, 1u64, 0u64, 0u64)
+        let (_, r_fc) = wave_test_call_op(op, 0x40u64, r_fl.r1, 0u64, 0u64, 0u64)
+        assert r_fl.r0 == 1u64 && r_fc.r0 == 1u64
+        let (_, r_ts) = wave_test_call_op(op, 0x3Cu64, 0u64, 0u64, 0u64, 0u64)
+        let (_, r_to) = wave_test_call_op(op, 0x3Du64, r_ts.r1, 0u64, 0u64, 0u64)
+        let (_, r_tm) = wave_test_call_op(op, 0x3Eu64, r_ts.r1, 0u64, 0u64, 0u64)
+        assert r_ts.r0 == 1u64 && r_to.r0 != 0u64 && r_tm.r0 == 1u64
+
+        // Per-runner isolation: a second runner ctx sees fresh state (meter=0, modal=0).
+        let (h2, spawn2) = make_test_runner_handle(tmp.path(), 3u32, false, RunLimits.new(.None, .None, 0u64))?
+        defer {
+            close_and_drop_spawn_ch(move spawn2)
+            destroy_runner_state(h2)
+            close_runner_handle(move h2)
+        }
+        let empty_b2 = empty_w2_init_bundle()
+        defer destroy_w2_init_bundle(mut empty_b2)
+        let .Some(shards2) = create_shard_table_from_bundle(mut empty_b2) else {
+            assert false
+            return
+        }
+        defer {
+            destroy_all_shard_table(shards2)
+            close_w2_shard_handle(move shards2)
+        }
+        let ctx_obj2 = make_wave_host_ctx(
+            share_runner_handle(h2),
+            crt_heap.share(),
+            share_shard_table(shards2),
+            empty_ext_sink_vec(),
+            share_thread_local(tl),
+            empty_jit_state_vec(),
+            false,
+        )
+        let ctx_h2 = wave_host_ctx_create(move ctx_obj2)
+        assert ctx_h2 != 0u64
+        let prev2 = port_wave_abi.host_swap_ctx(ctx_h2)
+        let (_, r_iso_mt) = t4s_test_call(op, 0xB9u64, 2u16, 0u64, 0u64, 0u64, 0u64, 0u64, 0u64)
+        let (_, r_iso_m) = wave_test_call_op(port_wave_abi.WAVE_OP_USER32_TIMER_HOOK, 10u64, 77u64, 0u64, 0u64, 0u64)
+        let _ = port_wave_abi.host_swap_ctx(prev2)
+        wave_host_ctx_destroy(ctx_h2)
+        assert r_iso_mt.r0 == 0u64 && r_iso_m.r0 == 0u64
+        assert win32_rt_base.tls_get_last_error() == sentinel_le
+    }
+}

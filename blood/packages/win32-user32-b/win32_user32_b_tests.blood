@@ -395,6 +395,7 @@ priv layer MockHost(tid: u32, heap_va: u64, res_va: u64, res_len: u64, allow_acl
         if addr == MOCK_GUEST_CB { 1u64 } else { 0u64 }
     }
     fn register_native_va(_va: u64) {}
+    fn on_hook_changed(_id_hook: i32, _tid: u32, _handle: u64, _lpfn: u64, _added: bool) {}
 }
 
 test "win32_user32_b dispatch catalog, ordinals, and idempotent destroy" {
@@ -583,6 +584,11 @@ priv fn t_run_accel_hooks_dpi_clip() needs { port_guest_mem.GuestMemSys } {
         let hh = u32b_set_windows_hook_ex_w(mut s, WH_CALLWNDPROC, MOCK_GUEST_CB, 0u64, tid)
         assert hh != 0u64 && has_modal_driver(s)
         assert u32b_unhook_windows_hook_ex(mut s, hh) == WIN32_TRUE
+        assert !has_modal_driver(s)
+        let hcbt = u32b_set_windows_hook_ex_w(mut s, WH_CBT, MOCK_GUEST_CB, 0u64, tid)
+        assert hcbt != 0u64 && has_modal_driver(s)
+        assert u32b_unhook_windows_hook(mut s, WH_CBT, MOCK_GUEST_CB) == WIN32_TRUE
+        assert !has_modal_driver(s)
         assert u32b_set_windows_hook_ex_w(mut s, 8i32, MOCK_GUEST_CB, 0u64, 0u32) == 0u64
         assert get_last_error() == ERR_INVALID_HOOK_FILTER
         let hw = u32b_set_win_event_hook(mut s, 0x10u32, 0x20u32, 0u64, MOCK_GUEST_CB, MOCK_PID, tid, 0u32)

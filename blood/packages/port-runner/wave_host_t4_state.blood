@@ -1,71 +1,679 @@
 // SPDX-License-Identifier: MIT OR Apache-2.0
 /// `WaveHost` v2 Tier-4 Win32 compositor, WM, DWM, hook, input, and GDI state
-/// stub dispatcher (`W25-0` contract; filled by `W25-2F`).
+/// backend (`W25-2F`, `WAVE_W25_SLOT_COMPOSITOR_STATE = 0x2500_0002`).
 ///
-/// Routed opcodes / subop ranges (all disjoint from pre-existing T1..T3 ops):
-/// - `WAVE_OP_WIN32_COMPOSITOR_STATE` (`0x1903`): all subops (`0x00..=0xFF`)
-/// - `0x0C02` (`20..=21`), `0x0C03` (`20`), `0x0C04` (`10`), `0x0C08` (`20`),
-///   `0x0C09` (`20`), `0x0C0A` (`10..=13`), `0x0C0B` (`10..=11`, `has_modal_driver`
-///   query/sync), `0x0C0C` (`10..=13`), `0x0D01` (`10..=11`), `0x0D02` (`10..=12`).
+/// Split across `wave_host_t4_state.blood` (contract, state, `0x0Cxx`/`0x0Dxx`,
+/// `0x1903` router), `wave_host_t4_state_b.blood` (clipboard/caret/DWM/DDE/
+/// desktop/GDI), `wave_host_t4_state_c.blood` (cursor/dialog/job/DPI/drag/SPI/
+/// user_api/edit/window/NC), and `wave_host_t4_state_d.blood` (queue/coremsg/
+/// timer/hooks/IMM/input).
 ///
-/// Persistent per-runner state lives lazily inside
-/// `WAVE_W25_SLOT_COMPOSITOR_STATE` (`0x2500_0002`) via
-/// `wave_w25_slot_get_or_init` and is automatically released when the last
-/// `WaveHostCtx` for a runner is destroyed via `wave_w25_state_drop_state`.
+/// Invariants:
+/// - Zero global mutable statics; per-runner state lives lazily in
+///   `WAVE_W25_SLOT_COMPOSITOR_STATE` and drops automatically on the last
+///   `WaveHostCtx` teardown via `wave_w25_state_drop_state`.
+/// - `LastError` (TLS slot 3 + `TEB_LAST_ERROR`) is saved on entry and restored
+///   via `defer` on EVERY routed opcode/subop (including `0x0C02/03/04/08/09/
+///   0A/0C` and `0x0D01/02`, which `wave_op_preserves_last_error` omits).
+/// - The state lease is NEVER held across `SLOT_UGA`, `ext.shell_misc`,
+///   `WindowAppkitFfi`, `t4_call_export`, `t4_call_guest`, or `t4_wake_wait`.
+/// - All guest memory accesses go through align-1 checked `port_guest_mem` I/O;
+///   no executable pages are ever written.
+/// - `WaveHostRep` has registers `r0..r3` (plus `xmm0_lo/hi`, `out_len`,
+///   `win32_err`, `ntstatus`). All multi-field payloads use `pack(lo, hi) =
+///   (lo as u32) | ((hi as u32) << 32)` or little-endian `in_buf`/`out_buf`.
+///   `lp(b)` denotes `u32_le(b.len) || b`. `lp_str(s)` denotes `lp(utf8(s))`.
+///   `Rect` on the wire is `4 * i32_le` (`left, top, right, bottom`).
+///   When `out_cap < needed`, handlers set `rep.out_len = needed` and return
+///   `WAVE_HOST_BUFFER_TOO_SMALL`.
 ///
-/// # Wave 25 Reserved Shared-Handle `kind` ID Registry (`0x2500_0000..=0x25FF_FFFF`)
+/// # Canonical Wire Contract (`W25-3A..3F` + `W25-1/2`)
 ///
-/// Disjoint from all `190` pre-existing shared-handle `kind` IDs. Workers MUST
-/// declare named `const` values strictly inside their assigned slice range
-/// (never raw hex literals at `0x1701..0x1703` call sites):
+/// ## Extended `0x0Cxx` / `0x0Dxx` Subops (all return `WAVE_HOST_OK` unless noted)
+/// - `0x0C02:20` `full_window_handle`: `a0=hwnd` -> `r0=expanded_hwnd`
+/// - `0x0C02:21` `window_properties`:
+///   - `flags=0`: `a0=hwnd` -> `r0=live(0/1), out=u32(n) || n*(u64 data, u16 atom, u8 is_str, u8 0)`
+///   - `flags=1`: set mirror `a0=hwnd, a1=atom, a2=data, a3=is_str` -> `r0=1`
+///   - `flags=2`: remove mirror `a0=hwnd, a1=atom` -> `r0=0/1`
+/// - `0x0C03:20` `window_native_minimize`: `a0=hwnd, a1=minimize(0/1)` -> `r0=0/1`
+/// - `0x0C04:10` `riched20_ensure_class` (`#1550`): `a0=unicode(0/1), in=utf8(1..=256, no NUL)` -> `r0=atom(0=err)`
+/// - `0x0C08:20` `play_beep` (`#1549`): `a0=hz, a1=ms` -> `r0=1` ok, else `r0=0, r1=win32_err(87|50)`
+/// - `0x0C09:20` `translate_host_key`: `a0=mac, a1=mods(shift|caps|opt|ctrl), a2=preserve, a3=dead`
+///   -> `r0=kind(0=None,1=Chars,2=DeadKey,3=Unavail), r1=new_dead, r2=n_u16, out=u16_le[n]`
+/// - `0x0C0A:10` `platform_clipboard_change_count`: -> `r0=1, r1=count` or `r0=0` (`.None`)
+/// - `0x0C0A:11` `platform_clipboard_get_text`: -> `r0=1, out=utf8` or `r0=0`
+/// - `0x0C0A:12` `platform_clipboard_set_text`: `in=utf8` -> `r0=1, r1=count` or `r0=0`
+/// - `0x0C0A:13` `platform_clipboard_clear`: -> `r0=1, r1=count` or `r0=0`
+/// - `0x0C0B:10` `has_modal_driver` (`#1549`): `a0=tid(0=cur)` -> `r0=0/1`
+/// - `0x0C0B:11` `sync_hook_changed`: `a0=tid, a1=delta_i32(or count if f&1), a2=id_hook(if f&2 else 4),
+///   a3=handle(if f&4), a4=lpfn(if f&4)` -> `r0=new_count`
+/// - `0x0C0C:10` `single_surface_mode`: -> `r0=0/1`
+/// - `0x0C0C:11` `single_surface_top_level_rect`: `a0=style` -> `r0=1, r1=pack(l,t), r2=pack(r,b)` or `r0=0`
+/// - `0x0C0C:12` `titlebar_height_pt`: -> `r0=f64_bits(pt)` (default `28.0`)
+/// - `0x0C0C:13` `shell_misc_is_dark_mode_allowed`: `a0=hwnd` -> `r0=1, r1=0/1` or `r0=0` (`.Busy`)
+/// - `0x0D01:10` `gdi_ensure_window_bitmap` (`#1549`, `flags=0`): `a0=hdc, a1=w, a2=h` -> `r0=0/1`;
+///   `gdi_ensure_window_target` (`flags=1`): `a0=hwnd, a1=hdc` -> `r0=0/1`
+/// - `0x0D01:11` `forget_dc_pixel_format`: `flags=0: a0=hdc` -> `r0=existed(0/1)`; `flags=1: a0=hdc, a1=fmt` -> `r0=1`
+/// - `0x0D02:10` `gdi_set_system_object`: `a0=h, a1=is_sys(0/1)` -> `r0=0/1`
+/// - `0x0D02:11` `gdi_brush_bitmap`: `flags=0: a0=hbrush` -> `r0=1, r1=hbmp, r2=usage` or `r0=0`;
+///   `flags=1: a0=hbrush, a1=hbmp(0=rm), a2=usage` -> `r0=1`
+/// - `0x0D02:12` `gdi_reserve_object_handle`: -> `r0=handle` (`0x0047_0000_0000 + seq*4`)
 ///
-/// - `0x2500_0000..=0x2500_00FF`: `port-runner` internal (`W25-0`: `0x2500_0001`
-///   `WaveWin32KernelState`, `0x2500_0002` `WaveWin32CompositorState`)
-/// - `0x2501_0000..=0x2501_00FF`: `wkernel` (`W25-2C`)
-/// - `0x2502_0000..=0x2502_00FF`: `wntdll` (`W25-1F`)
-/// - `0x2503_0000..=0x2503_003F`: `wuser32` `host_bridge_{a,b,c}` (`W25-3B`)
-/// - `0x2503_0040..=0x2503_007F`: `wuser32` `host_bridge_{d,e,f}` (`W25-3F`)
-/// - `0x2503_0080..=0x2503_00FF`: `wuser32` (reserve)
-/// - `0x2504_0000..=0x2504_003F`: `wwin32u` `host_bridge_{a,b}` (`W25-3C`)
-/// - `0x2504_0040..=0x2504_007F`: `wwin32u` `host_bridge_c` (`W25-3D`)
-/// - `0x2504_0080..=0x2504_00BF`: `wwin32u` `host_bridge_{d,e}` (`W25-3E`)
-/// - `0x2504_00C0..=0x2504_00FF`: `wwin32u` (reserve)
-/// - `0x2505_0000..=0x2505_00FF`: `wgdid2d` (`W25-1E`)
-/// - `0x2506_0000..=0x2506_00FF`: `wshell` (`W25-3A`)
-/// - `0x2507_0000..=0x2507_00FF`: `wole` (`W25-2E`)
-/// - `0x2508_0000..=0x2508_00FF`: `wcombase` (`W25-2E`)
-/// - `0x2509_0000..=0x2509_00FF`: `wwinstor` (`W25-2E`)
-/// - `0x250A_0000..=0x250A_00FF`: `wmf` (`W25-2A`)
-/// - `0x250B_0000..=0x250B_00FF`: `wcodecs` (`W25-1B`)
-/// - `0x250C_0000..=0x250C_00FF`: `waudio` (`W25-1A`)
-/// - `0x250D_0000..=0x250D_00FF`: `wgfx` (`W25-1C`)
-/// - `0x250E_0000..=0x250E_00FF`: `wnet` (`W25-1D`)
-/// - `0x250F_0000..=0x250F_00FF`: `wnetras` (`W25-2B`)
-/// - `0x2510_0000..=0x2510_00FF`: `wdotnet` (`W25-2D`)
-/// - `0x2511_0000..=0x2511_00FF`: `wdata` (`W25-2D`)
-/// - `0x2512_0000..=0x2512_00FF`: `wdiag` (`W25-2C`)
-/// - `0x2513_0000..=0x2513_00FF`: `wsysadmin` (`W25-2D`)
-///
-/// ## Cross-Shard Intentional Shared Kinds (`0x25FF_0000..=0x25FF_00FF`)
-///
-/// Registered upfront in `W25-0` (add new cross-shard IDs only with coordinator
-/// approval):
-/// - `0x25FF_0001`: EVR presenter stats (`wmf` <-> `wcodecs`)
-/// - `0x25FF_0002`: `SHChangeNotify` subscription table (`wwinstor` <-> `wshell`)
-/// - `0x25FF_0003`: modal-hook count (if mirrored via `0x1701`)
-/// - `0x25FF_0004..=0x25FF_00FF`: reserved for future Wave 25 cross-shard shared kinds
-///
-/// Returns honest `WAVE_HOST_UNAVAILABLE` (`-38`) until `W25-2F` implements
-/// the handlers.
+/// ## `0x1903` `WAVE_OP_WIN32_COMPOSITOR_STATE` Subops (`0x00..=0xFF`)
+/// - `0x00` reserved sentinel -> `WAVE_HOST_UNAVAILABLE (-38)` (`wave_host_tests.blood:992`)
+/// - `0x01` `cursor_reserve_image` / `icons_reserve`: `a0=is_icon` -> `r0=hcur`
+/// - `0x02` `cursor_prepare_image`: `a0=f_icon, a1=pack(hx,hy), a2=hbm_mask, a3=hbm_color, a4=pack(w,h), a5=alpha` -> `r0=0/1, r1=prep_id`
+/// - `0x03` `cursor_clone_prepared`: `a0=prep_id` -> `r0=new_prep_id`
+/// - `0x04` `cursor_discard_prepared`: `a0=prep_id` -> `r0=0/1`
+/// - `0x05` `cursor_install_image_at`: `a0=h, a1=prep_id, a2=shared, in=opt IconOrigin(lp_str mod, u8 is_int, u16 id, lp_str name)` -> `r0=0/1`
+/// - `0x06` `cursor_forget_image`: `a0=h` -> `r0=0/1`
+/// - `0x07` `cursor_image_origin`: `a0=h` -> `r0=0/1, out=IconOrigin`
+/// - `0x08` `cursor_set_contents`: `a0=h, a1=icon_info_va` -> `r0=0/1`
+/// - `0x09` `cursor_get_frame_info`: `a0=hcur, a1=step, a2=rate_va, a3=steps_va` -> `r0=frame_h`
+/// - `0x0A` `icons_install`: `a0=hcur, a1=flags, a2=res_key, a3=steps, a4=delay, a5=bits(has_mod|res_int|is_icon|is_acon), a6=res_int_u16, in=lp_str mod, lp_str res, u32 nf, nf*(u32 w,h,u64 c,m,u32 hx,hy), u32 ns, u32[ns], u32 nr, u32[nr]` -> `r0=0/1, r1=err`
+/// - `0x0B` `cursor_icon_frame` / `host_icon_frame`: `a0=h` -> `r0=0/1, r1=pack(w,h), r2=depth, out=lp(color)||lp(mask)`
+/// - `0x0C` `cursor_duplication` / `duplication_cursor`: -> `r0=0/1, r1=pack(x,y), r2=pack(hx,hy), r3=pack(w,h), out=bgra`
+/// - `0x0D` `cursor_effective` / `host_effective_cursor`: `a0=raw, a1=visible` -> `r0=hcur`
+/// - `0x0E` `cursor_update_state` / `host_on_cursor_state_changed`: `flags&1: a0=h, a1=vis; flags&2: a2=pack(x,y)` -> `r0=gen`
+/// - `0x0F` `host_cursor_state`: -> `r0=has(0/1), r1=hcur, r2=vis`
+/// - `0x10` `hide_cursor_no_capture`: -> `r0=prev_hcur`
+/// - `0x11` `host_animated_frame`: `a0=h, a1=step` -> `r0=0/1, r1=frame, r2=delay, r3=count`
+/// - `0x12` `host_icon_step`: `a0=h, a1=step` -> `r0=frame_h`
+/// - `0x13` `host_release_win32u_cursor`: `a0=h` -> `r0=0/1`
+/// - `0x14` `link_dpi_cursor`: `a0=base, a1=dpi_h, a2=dpi` -> `r0=0/1`
+/// - `0x15` `reset_system_cursors`: -> `r0=1`
+/// - `0x16` `gdi_draw_icon_frame`: `a0=hdc, a1=pack(x,y), a2=pack(w,h), a3=brush, a4=flags, a5=pack(fw,fh), a6=depth, in=lp(bgra)||lp(mask)` -> `r0=0/1`
+/// - `0x18` `clipboard_cache_data`: `a0=fmt, a1=h, a2=seq, flags(1=wire,2=global), in=opt wire` -> `r0=0/1`
+/// - `0x19` `clipboard_global_bytes`: `a0=fmt` -> `r0=0/1`
+/// - `0x1A` `clipboard_lookup`: `a0=fmt, a1=h` -> `r0=ok(0/1), r1=err_or_bits(1=wire,2=cached), r2=seq, out=wire`
+/// - `0x1B` `clipboard_metadata`: `a0=fmt, flags&1: set a1=delayed, a2=rendered` -> `r0=ok(0/1), r1=err_or_bits(1=del,2=ren)`
+/// - `0x1C` `caret_paint`: `a0=hwnd, a1=hide` -> `r0=0/1`
+/// - `0x20` `begin_empty_frame`: `a0=target, a1=period, in=u32[5]` -> `r0=fid`
+/// - `0x21` `confirm_empty_frame`: `a0=fid, a1=start, a2=target, a3=period` -> `r0=1`
+/// - `0x22` `dcomp_frame_start_time`: `a0=fid` -> `r0=0/1, r1=start`
+/// - `0x23` `latest_frame_id`: `a0=kind(0=latest,1=confirmed,2=presented)` -> `r0=0/1, r1=fid`
+/// - `0x24` `kernel_frame_statistics`: -> `r0=1, out=60B(40+20)`
+/// - `0x25` `query_frame_statistics`: `a0=fid` -> `r0=0/1, out=24B||targets`
+/// - `0x26` `query_target_statistics`: `a0=fid, in=target_id` -> `r0=0/1, out=72B`
+/// - `0x27` `wait_channel_completions`: `a0=ch, a1=all, a2=timeout_ms` -> `r0=ntstatus`
+/// - `0x28` `wait_connection_sync`: `flags=0: a0=conn, a1=deferred, a2=ticket, a3=timeout_ms -> r0=ntstatus; flags=1: advance a0=conn, a2=ticket`
+/// - `0x29` `dwm_caption_style`: `a0=hwnd, flags&1: set a1=bits, a2=bg, a3=txt` -> `r0=bits(rtl|has_bg|has_txt), r1=bg, r2=txt`
+/// - `0x2A` `dwm_compose_client`: `a0=hwnd, a1=dest_dc` -> `r0=0/1`
+/// - `0x2B` `layered_has_surface`: `a0=hwnd` -> `r0=0/1`
+/// - `0x2C` `layered_compose`: `flags=0: a0=hwnd,a1=dc,a2=w,a3=h -> r0=0(None)|1(true)|2(false); flags=1: set a1=w,a2=h,in=bgra; flags=2: rm`
+/// - `0x2D` `dwm_preflight_direct_thumbnail`: `a0=tid` -> `r0=hr`
+/// - `0x2E` `dwm_insert_direct_thumbnail`: `a0=tid, a1=dst, a2=src, a3=desk, a4=lease, in=37B(u8 hd,Rect,u8 hs,Rect,u8 op,u8 vis,u8 co)` -> `r0=ok, r1=id_or_hr`
+/// - `0x2F` `dwm_rollback_direct_thumbnail`: `a0=tid, a1=id` -> `r0=0/1`
+/// - `0x30` `dwm_prune_dead_thumbnails`: -> `out=u64_le[]`
+/// - `0x31` `dwm_request_iconic_for_direct`: `a0=dst, a1=src, in=37B` -> `r0=0/1`
+/// - `0x32` `dwm_valid_thumb_region`: `a0=pack(l,t), a1=pack(r,b)` -> `r0=0/1`
+/// - `0x33` `dwm_publish_desktop_thumbnail`: `a0=hwnd, a1..a4=dst/src packed, a5=opacity` -> `r0=0|1..4`
+/// - `0x34` `dwm_remove_desktop_thumbnail`: `a0=hwnd` -> `r0=0|1..4`
+/// - `0x35` `dwm_set_tab_target`: `a0=hwnd, a1=target` -> `r0=win32_err`
+/// - `0x36` `dwm_video_overlay_active` / `focus301_video_overlay_active`: `a0=hwnd, flags&1: set a1` -> `r0=0/1`
+/// - `0x37` `cap_check_desktop_capture_rights`: -> `r0=ntstatus`
+/// - `0x38` `cap_composite_guest_desktop_bgra`: `a0=pack(l,t), a1=pack(w,h), a2=sw_cur` -> `r0=0/1, out=bgra`
+/// - `0x39` `compose_desktop_overlays_bgra`: `a0=pack(x,y), a1=pack(w,h), a2=buf_va` -> `r0=0/1`
+/// - `0x3A` `dcomp_queue_visual_capture`: `a0=ch, a1=cap_id` -> `r0=win32_err`
+/// - `0x3B` `complete_visual_capture`: `a0=cap_id, a1=cancelled` -> `r0=0/1`
+/// - `0x3C` `create_token_section`: -> `r0=0/1, r1=sec_id`
+/// - `0x3D` `open_token_section_handle`: `a0=sec_id` -> `r0=h`
+/// - `0x3E` `token_section_is_mapped`: `a0=sec_id` -> `r0=0/1`
+/// - `0x3F` `flip_mark_pending`: `a0=tok, a1=luid` -> `r0=ok, r1=flip_id_or_nt`
+/// - `0x40` `flip_complete`: `a0=flip_id` -> `r0=0/1`
+/// - `0x41` `flip_set_max_backchannel_queue_depth`: `a0=h, a1=depth` -> `r0=ntstatus`
+/// - `0x42` `share_resolve_material`: `a0=h` -> `r0=ok, r1=obj_id_or_nt`
+/// - `0x43` `share_release_material`: `a0=obj_id` -> `r0=0/1`
+/// - `0x44` `share_open_material_reader`: `a0=obj_id (flags&1: create for h=a0)` -> `r0=h`
+/// - `0x45` `sink_create_v1`: -> `r0=ok, r1=h_or_err`
+/// - `0x46` `sink_resolve_handle`: `a0=h` -> `r0=ok, r1=ref_or_err`
+/// - `0x47` `sink_release_ref`: `a0=ref` -> `r0=0/1`
+/// - `0x48` `sink_screen_transform`: `a0=ref (flags&1: in=64B set)` -> `out=64B`
+/// - `0x49` `surface_release`: `a0=ref` -> `r0=0/1`
+/// - `0x4A..=0x50` DDE: `0x4A` `win32u_register_dde_client(hwnd,id,flags)->srv`,
+///   `0x4B` `win32u_update_dde_client(srv,id,flags)->0/1`, `0x4C` `win32u_dde_error_subscribed(srv,id)->0/1`,
+///   `0x4D` `win32u_dispatch_dde_error(in=payload)->out=u32[]`, `0x4E` `dde_monitor_error(in=u32 n,u32[n],payload)->cnt`,
+///   `0x4F` `queue_dde_dispatch(tid,xid)->0/1`, `0x50` `queue_dde_notify(tid,inst,kind,h1,h2)->0/1`
+/// - `0x51..=0x57` Desktop: `0x51` `station_open(desk,root,kind,fl,acc,in=name)->h,err`,
+///   `0x52` `station_names(sta)->ok,err,out=u32+lp_str[]`, `0x53` `desktop_has_windows(desk)->ok,has_or_err`,
+///   `0x54` `desktop_flash(hwnd,fl)->1`, `0x55` `enqueue_logoff(fl)->0/1`,
+///   `0x56` `paint_wallpaper(hdc,pack(l,t),pack(r,b))->0/1`,
+///   `0x57` `trigger_sound_sentry` / `user_trigger_sound_sentry()->1`
+/// - `0x58..=0x66` GDI: `0x58` `dce_refresh(hwnd)`, `0x59` `gdi_display_state_counters(flags)->r0..r2`,
+///   `0x5A` `gdi_create_server_metafile(kind,sz,va,mm,x,y)->h`,
+///   `0x5B` `gdi_get_server_metafile_bits(h,sz,va,kva,mva,xva,yva)->n`,
+///   `0x5C` `gdi_ext_create_outline_path(pack(b0,b1),pack(b2,b3),in=subpaths)->id`,
+///   `0x5D` `gdi_ext_path_enum_start(ppo_va)`, `0x5E` `gdi_ext_path_enum_next(ppo_va,pd_va)->0/1`,
+///   `0x5F` `gdi_ext_surface_mark_changed(pso_va)->0/1`, `0x60` `gdi_realize_font_info(hdc)->0/1,out`,
+///   `0x61` `gdi_registered_font_infos()->out`, `0x62` `gdi_realized_font_snapshot(id)->0/1,out`,
+///   `0x63` `gdi_is_font_realization_live(id,gen)->0/1`,
+///   `0x64` `gdi_draw_frame_control(hdc,lt,rb,ty,st)->0/1,ret`,
+///   `0x65` `gdi_draw_caption_glyph(hdc,lt,rb,glyph,col)->0/1`,
+///   `0x66` `gdi_draw_mirrored_caption_help(hdc,lt,rb,st)->0/1`
+/// - `0x68..=0x6E` Dialog/Job: `0x68` `dialog_proc_alias(hwnd,target,ansi,is_dlg)->alias`,
+///   `0x69` `dialog_wow_get_info(hwnd,create)->h`, `0x6A` `ensure_dialog_extra(hwnd,min)->1`,
+///   `0x6B` `set_dialog_default_proc_ansi(hwnd)->0/1`, `0x6C` `set_window_dialog_pointer(hwnd,ptr)->0/1`,
+///   `0x6D` `grant_user_handle(job,h,grant)->err`, `0x6E` `job_allows_session_handle(h)->0/1`
+/// - `0x70..=0x77` DPI: `0x70` `apply_dpi_change(hwnd,old,new)`, `0x71` `enable_per_monitor_menu_scaling()->1`,
+///   `0x72` `input_enable_gdi_scaled_dpi(hwnd,en)->0/1`, `0x73` `set_window_dialog_dpi_behavior(hwnd,m,v)->0/1`,
+///   `0x74` `set_window_dpi_defer(hwnd,bits,def,pre)`, `0x75` `set_window_override_dpi(hwnd,has,dpi)`,
+///   `0x76` `apply_dpi_override(step,all)->err`, `0x77` `query_primary_dpi_scale_rel()->ok,min,cur,max`
+/// - `0x78..=0x85` Drag/Dock: `0x78` `active_move_drag_for_thread(tid)->0/1,out=106B`,
+///   `0x79` `is_active_move_drag(hwnd,did)->0/1`, `0x7A` `get_custom_dock_session(hwnd,did)->0/1,out=77B`,
+///   `0x7B` `set_custom_dock_session(hwnd,did,exp_seq,has_val,in=77B)->0/1`,
+///   `0x7C` `bind_custom_dock(hwnd,did,has_prev,prev_h,prev_g,in=77B)->0/1`,
+///   `0x7D` `send_swm_callout_timeout(ch,rtid,dg,cg,dh,did,tms,in=80B)->0/1,out=80B`,
+///   `0x7E` `win32u_delegate_move_size_to_shell(hwnd,edge)->0/1`,
+///   `0x7F` `win32u_on_begin_size_drag(hwnd,did,edge,kbd)`,
+///   `0x80` `win32u_on_move_drag_motion(hwnd,did,pt,min,max)`,
+///   `0x81` `win32u_validate_custom_dock_drop(hwnd,did,min,max)->0/1,lt,rb`,
+///   `0x82` `window_sizing_session(hwnd)->act,did,hmon,gen`,
+///   `0x83` `window_bind_sizing(hwnd,did,hmon,gen)`,
+///   `0x84` `window_thread_in_move_size(tid)->0/1`,
+///   `0x85` `window_update_drag_limits(hwnd,did,max,min)->0/1`
+/// - `0x86..=0x8D` SPI/UserApi: `0x86` `get_system_metric_override(idx,flags,val)->0/1,v`,
+///   `0x87` `spi_touchpad_parameters(act,up,pv,wi)->0/1`, `0x88` `spi_scaling_override(act,up,pv,wi)->0/1`,
+///   `0x89` `spi_has_active_overlays()->0/1`, `0x8A` `original_scroll_draw_va(flags,va)->va`,
+///   `0x8B` `scroll_draw_target(flags,va)->0/1,va`,
+///   `0x8C` `user_api_proc(hwnd,msg,wp,lp,wide,flags,va)->0/1,ret`,
+///   `0x8D` `user_api_scroll_proc(hwnd,msg,wp,lp,uni)->0/1,ret`
+/// - `0x8E..=0x90` Edit: `0x8E` `set_edit_autocomplete(edit,cb,en,fl)->0/1`,
+///   `0x8F` `set_edit_input_filter(hwnd,bits,in=u32 na,u16[na],u32 nd,u16[nd])->0/1`,
+///   `0x90` `edit_accepts_insert(edit,in=u16[])->0/1`
+/// - `0x91..=0xAF` Window/NC: `0x91` `button_word_rw`, `0x92` `floating_combo_list`,
+///   `0x93` `foreground_locked`, `0x94` `hit_test_tracking`, `0x95` `window_register_ghost`,
+///   `0x96` `window_ghost_from_hung`, `0x97` `window_hung_from_ghost` / `hung_window_from_ghost`,
+///   `0x98` `iam_is_eligible_shell_window`, `0x99` `input_set_brokered_foreground`,
+///   `0x9A` `message_only_windows` / `window_message_only`, `0x9B` `mn_drag_hit`, `0x9C` `mn_drag_leave`,
+///   `0x9D` `project_wow_class`, `0x9E` `unload_class_module`,
+///   `0x9F` `set_window_arranged` / `set_window_arranged_rect` / `window_set_arranged_and_normal`,
+///   `0xA0` `window_set_checkpoints`, `0xA1` `set_window_builtin_class`,
+///   `0xA2` `set_window_inherited_monitor` / `window_set_inherited_monitor`,
+///   `0xA3` `set_window_max_state` / `window_set_show_flags`,
+///   `0xA4` `set_window_msgbox` / `window_set_msgbox_flag`,
+///   `0xA5` `set_window_restore_to_maximized`, `0xA6` `window_min_pos`, `0xA7` `window_modern_app`,
+///   `0xA8` `window_non_immersive`, `0xA9` `window_publish_menu`, `0xAA` `window_queue_arrange_op`,
+///   `0xAB` `window_set_shell_boost`, `0xAC` `wow_cleanup_accelerators_only`, `0xAD` `caption_parts`,
+///   `0xAE` `default_nc_paint`, `0xAF` `window_state_query`
+/// - `0xB0..=0xC2` Queue/CoreMsg/Timer: `0xB0` `coremsg_attach_slot`, `0xB1` `coremsg_dispatcher_action`,
+///   `0xB2` `post_thread_work`, `0xB3` `acknowledge_attach`, `0xB4` `any_gui_thread_attached`,
+///   `0xB5` `complete_external_reply`, `0xB6` `ensure_queue`, `0xB7` `detach_current_queue`,
+///   `0xB8` `thread_is_hung` / `external_queue_is_hung` / `window_thread_is_hung`,
+///   `0xB9` `meter_adjust` (`flags=0` `meter_acquired`, `flags=1` `meter_released`),
+///   `0xBA` `msg_clear_wake_mask`, `0xBB` `msg_get_input_event`,
+///   `0xBC` `msg_get_send_message_receiver`, `0xBD` `msg_set_thread_input_blocked`,
+///   `0xBE` `queue_notify_dispatch`, `0xBF` `queue_thread_call`,
+///   `0xC0` `send_callback_cross_thread`, `0xC1` `set_thread_state`, `0xC2` `notify_timer_changed`
+/// - `0xC3..=0xC5` Hooks: `0xC3` `dispatch_callwndproc_hook`,
+///   `0xC4` `do_init_message_pump_hook` (`a0=1`) / `do_uninit_message_pump_hook` (`a0=0`),
+///   `0xC5` `has_journal_record_hook`
+/// - `0xC6..=0xCF, 0xD5..=0xD6` IMM/TSF: `0xC6` `imm_associate_context`, `0xC7` `imm_context_handles`,
+///   `0xC8` `imm_default_context` / `imm_default_input_context`, `0xC9` `imm_init_window_context`,
+///   `0xCA` `imm_is_cicero_enabled`, `0xCB` `imm_replace_context_client`, `0xCC` `imm_switch_layout`,
+///   `0xCD` `msctf_apply_focus_event`, `0xCE` `set_thread_layout_handles`,
+///   `0xCF` `set_window_ime_notified`, `0xD5` `window_set_app_ime_level`, `0xD6` `soft_key_blocked`
+/// - `0xD0..=0xD4` Already-landed `W25-1C` (`#1530`): `0xD0` `gdi_on_composed_frame`,
+///   `0xD1` `win32u_confirm_channel_batches`, `0xD2` `is_typed_wndproc`,
+///   `0xD3` `win32u_is_contact_hidden`, `0xD4` `win32u_compose_window`
+/// - `0xD8..=0xD9` Already-landed `W25-1A` (`#1547`): `0xD8` `inject_gesture_packet(hwnd,tid,in=56B)->0/1`,
+///   `0xD9` `promote_pointer` / `input_promote_pointer(pointer_id,flags)->0/1`
+/// - `0xD7, 0xDA..=0xFF` Input/Pointer/Gesture/HID/PTP/Touch:
+///   `0xD7` `auto_promote_mouse_in_pointer(promote)->0/1`, `0xDA` `promote_mouse_in_pointer()->0/1`,
+///   `0xDB` `delegate_commit_capture(tid,pid,df)->1`, `0xDC` `delegate_holds_frame(tid,hwnd,fid)->0/1`,
+///   `0xDD` `delegate_peek_capture(pid,df,has_c,ctid)->0/1,hwnd,gen,tid`,
+///   `0xDE` `deliver_synthetic_hid_raw(dev,pg,us,in=rep)->1`, `0xDF` `dial_is_ext_device_live(h,id)->0/1`,
+///   `0xE0` `discard_pointer_frame(pid)->1`, `0xE1` `force_enable_numpad_translation(f)->prev`,
+///   `0xE2` `forward_touch_lparam(hwnd,tid,msg,lp)->1,lp`, `0xE3` `retract_touch_lparam(tid,lp)->1`,
+///   `0xE4` `get_gesture_extra_args(h)->ok,len_or_err,out=extra`,
+///   `0xE5` `input_inject_gesture(hwnd,tid,in=lp(info)||lp(extra))->err,h`,
+///   `0xE6` `get_pointer_devices()->out=u32+recs`, `0xE7` `input_current_pointer_frame_times(pid)->0/1,avail,out=24B`,
+///   `0xE8` `input_enable_modern_kbd_intercept(hwnd,en)->0/1`,
+///   `0xE9` `input_init_device_injection(pg,ca,uva,cnt,mon,vm,dva)->0/1`,
+///   `0xEA` `input_inject_device_input(dev,vva,cnt)->0/1`, `0xEB` `input_mark_window_for_raw_mouse(hwnd)->0/1`,
+///   `0xEC` `input_pointer_proprietary_id(pid,ova)->0/1`, `0xED` `input_set_wheel_routing_mode(m)->1`,
+///   `0xEE` `input_shell_register_hotkey(hwnd,id,mod,vk,tgt)->1`,
+///   `0xEF` `interaction333_dispatch_promoted_dial_rotation(mode,delta)->1`,
+///   `0xF0` `is_touchpad_reg_live(tok)->0/1`, `0xF1` `is_touchpad_thread()->0/1`,
+///   `0xF2` `live_ptp_devices` (`a0=0`) / `live_ptp_device` (`a0=h`) -> `0/1,out=u32+recs`,
+///   `0xF3` `lookup_current_downlevel(pid)->kind,src,gen,tok`, `0xF4` `msg_reset_double_click()->1`,
+///   `0xF5` `on_pointer_device_change(h,reason)->1`, `0xF6` `on_pointer_device_removed(h)->0/1`,
+///   `0xF7` `on_pointer_touch_hit_test(rcpt,pid,pt,ori,in=32B)->0/1,score`,
+///   `0xF8` `on_window_touchpad_unregistered(hwnd)->1`, `0xF9` `pointer_down_frame_id(fid,pid)->df`,
+///   `0xFA` `pointer_redirect_target(kind,flags,hwnd)->0/1,hwnd`,
+///   `0xFB` `publish_touchpad_frame(hwnd,tok,dev,gen,pack(fid,ms),keys,qpc,in=u32+n*53B)->0/1`,
+///   `0xFC` `registered_touchpad_window(hwnd,flags&1=reg)->0/1,tok,gen,tid`,
+///   `0xFD` `remove_ext_input_device(dev)->0/1`, `0xFE` `wake_delegated_input(tid)->1`,
+///   `0xFF` `set_contact_hidden(pid,hidden)->1` (companion to `0xD3`).
 namespace port_runner
 
-/// Placeholder per-runner compositor/UI state container for `W25-2F` (`0x1903`).
-/// Extend with fields directly in this file (keeping `std.Portable + std.Storable`)
-/// without editing `wave_host.blood`.
-/// Remove `@derive(Copy)` once `W25-2F` adds non-`Copy` fields.
-@derive(Copy)
+priv const T4S_GDI_RESERVE_BASE: u64 = 0x0047_0000_0000u64
+priv const T4S_CURSOR_BASE: u64 = 0x0043_0000_0000u64
+priv const T4S_STATION_BASE: u64 = 0x0057_5300_0000u64
+priv const T4S_DESKTOP_BASE: u64 = 0x0044_5300_0000u64
+priv const T4S_HIMC_BASE: u64 = 0x0049_4D00_0000u64
+priv const T4S_CALLPROC_BASE: u64 = 0xFFFF_0001_0000u64
+priv const T4S_WAKE_CHANNEL_TAG: u64 = 0x5434_5301_0000_0000u64
+priv const T4S_WAKE_SYNC_TAG: u64 = 0x5434_5302_0000_0000u64
+priv const T4S_WAKE_QUEUE_TAG: u64 = 0x5434_5303_0000_0000u64
+priv const T4S_WAKE_TIMER_KEY: u64 = 0x5434_5304_0000_0001u64
+priv const T4S_MAX_CAP_BYTES: u64 = 32u64 * 1024u64 * 1024u64
+priv const T4S_MAX_IN_BYTES: u64 = 16u64 * 1024u64 * 1024u64
+priv const T4S_DEFAULT_TITLEBAR_BITS: u64 = 0x403C_0000_0000_0000u64
+
+@derive(Copy, Default, Eq)
+priv struct T4sRect {
+    l: i32 = 0i32
+    t: i32 = 0i32
+    r: i32 = 0i32
+    b: i32 = 0i32
+}
+
+@derive(Copy, Default, Eq)
+priv struct T4sHookRec {
+    handle: u64 = 0u64
+    id_hook: i32 = 0i32
+    tid: u32 = 0u32
+    lpfn: u64 = 0u64
+}
+
+@derive(Copy, Default, Eq)
+priv struct T4sPropRec {
+    data: u64 = 0u64
+    atom: u16 = 0u16
+    is_str: bool = false
+}
+
+priv struct T4sIconOrigin {
+    module: str = ""
+    is_int: bool = false
+    int_id: u16 = 0u16
+    name: str = ""
+}
+
+@derive(Copy, Default)
+priv struct T4sCursorFrame {
+    width: u32 = 0u32
+    height: u32 = 0u32
+    color: u64 = 0u64
+    mask: u64 = 0u64
+    hot_x: u32 = 0u32
+    hot_y: u32 = 0u32
+}
+
+priv struct T4sCursorImage {
+    is_icon: bool = false
+    shared: bool = false
+    f_icon: i32 = 0i32
+    hot_x: u32 = 0u32
+    hot_y: u32 = 0u32
+    width: u32 = 0u32
+    height: u32 = 0u32
+    hbm_mask: u64 = 0u64
+    hbm_color: u64 = 0u64
+    alpha: u64 = 0u64
+    depth: u16 = 32u16
+    color_bytes: Vec<u8> = []
+    mask_bytes: Vec<u8> = []
+    has_origin: bool = false
+    origin: T4sIconOrigin = T4sIconOrigin {}
+    frames: Vec<T4sCursorFrame> = []
+    frame_handles: Vec<u64> = []
+    sequence: Vec<u32> = []
+    rates: Vec<u32> = []
+    delay: u32 = 0u32
+    steps: u32 = 1u32
+    refs: u32 = 1u32
+}
+
+priv struct T4sClipEntry {
+    handle: u64 = 0u64
+    sequence: u32 = 0u32
+    has_wire: bool = false
+    is_global: bool = false
+    cached: bool = true
+    delayed: bool = false
+    rendered: bool = true
+    wire: Vec<u8> = []
+}
+
+@derive(Copy, Default)
+priv struct T4sFrameRec {
+    fid: u64 = 0u64
+    start_time: u64 = 0u64
+    target_time: u64 = 0u64
+    frame_period: u64 = 0u64
+    confirmed: bool = false
+    caps0: u32 = 0u32
+    caps1: u32 = 0u32
+    caps2: u32 = 0u32
+    caps3: u32 = 0u32
+    caps4: u32 = 0u32
+}
+
+@derive(Default)
+priv struct T4sThumbRec {
+    thumb_id: u64 = 0u64
+    identity: u64 = 0u64
+    dest_hwnd: u64 = 0u64
+    src_hwnd: u64 = 0u64
+    desktop: bool = false
+    lease_id: u64 = 0u64
+    has_dst: bool = false
+    dst: T4sRect = T4sRect {}
+    has_src: bool = false
+    src: T4sRect = T4sRect {}
+    opacity: u8 = 255u8
+    visible: bool = false
+    client_only: bool = false
+}
+
+priv struct T4sLayeredSurf {
+    w: u32 = 0u32
+    h: u32 = 0u32
+    bgra: Vec<u8> = []
+}
+
+@derive(Copy, Default)
+priv struct T4sDdeClient {
+    server: u64 = 0u64
+    hwnd: u64 = 0u64
+    id: u32 = 0u32
+    flags: u32 = 0u32
+}
+
+priv struct T4sStationRec {
+    handle: u64 = 0u64
+    name: str = ""
+    desktop: bool = false
+    root: u64 = 0u64
+}
+
+priv struct T4sMetafile {
+    kind: u32 = 0u32
+    mm: u32 = 0u32
+    x: u32 = 0u32
+    y: u32 = 0u32
+    bytes: Vec<u8> = []
+}
+
+priv struct T4sOutlinePath {
+    b0: i32 = 0i32
+    b1: i32 = 0i32
+    b2: i32 = 0i32
+    b3: i32 = 0i32
+    subpaths: Vec<Vec<(i32, i32)>> = []
+    enum_idx: u64 = 0u64
+}
+
+priv struct T4sFontReal {
+    id: u32 = 0u32
+    gen: u64 = 1u64
+    hdc: u64 = 0u64
+    face: str = "Segoe UI"
+    path: str = ""
+    face_index: u32 = 0u32
+    height: i32 = -12i32
+    width: i32 = 0i32
+    weight: i32 = 400i32
+    italic: u8 = 0u8
+    charset: u8 = 1u8
+    pitch_family: u8 = 34u8
+}
+
+@derive(Default)
+priv struct T4sDockSession {
+    reg_seq: u64 = 0u64
+    custom_hwnd: u64 = 0u64
+    custom_gen: u64 = 0u64
+    registrar_tid: u32 = 0u32
+    desktop_gen: u64 = 0u64
+    callout_gen: u64 = 0u64
+    pending_query: bool = false
+    called: bool = false
+    has_hit: bool = false
+    inside_hit: bool = false
+    hit: T4sRect = T4sRect {}
+    has_preview: bool = false
+    preview: T4sRect = T4sRect {}
+}
+
+@derive(Default)
+priv struct T4sDragRec {
+    hwnd: u64 = 0u64
+    win_gen: u64 = 1u64
+    tid: u32 = 0u32
+    drag_id: u64 = 0u64
+    edge: u64 = 0u64
+    is_mouse_move: bool = false
+    move_with_arr: bool = false
+    pt_x: i32 = 0i32
+    pt_y: i32 = 0i32
+    min_x: i32 = 0i32
+    min_y: i32 = 0i32
+    max_x: i32 = 0i32
+    max_y: i32 = 0i32
+    has_dock: bool = false
+    dock: T4sDockSession = T4sDockSession {}
+}
+
+priv struct T4sEditFilter {
+    has_allowed: bool = false
+    allowed: Vec<u16> = []
+    has_denied: bool = false
+    denied: Vec<u16> = []
+}
+
+priv struct T4sWinExtra {
+    minimized: bool = false
+    maximized: bool = false
+    restore_max: bool = false
+    style: u32 = 0u32
+    is_msgbox: bool = false
+    floating_combo: bool = false
+    non_immersive: bool = true
+    raw_mouse: bool = false
+    modern_kbd: bool = false
+    gdi_scaled_dpi: bool = false
+    dlg_default_ansi: bool = false
+    ime_notified: bool = false
+    ime_show: bool = false
+    ime_level: u32 = 0u32
+    extra_len: u64 = 0u64
+    dialog_ptr: u64 = 0u64
+    button_word: u16 = 0u16
+    has_arranged: bool = false
+    arranged: T4sRect = T4sRect {}
+    has_normal: bool = false
+    normal: T4sRect = T4sRect {}
+    has_hmon: bool = false
+    hmon: u64 = 0u64
+    has_min_pos: bool = false
+    min_x: i32 = -1i32
+    min_y: i32 = -1i32
+    has_ov_dpi: bool = false
+    ov_dpi: u32 = 0u32
+    dpi_deferred: bool = false
+    has_def_dpi: bool = false
+    def_dpi: u32 = 0u32
+    has_pre_dpi: bool = false
+    pre_dpi: u32 = 0u32
+    dlg_dpi_beh: u32 = 0u32
+    modern_app: u64 = 0u64
+    builtin_class: str = ""
+    menu_offset: u64 = 0u64
+    menu_image: Vec<u8> = []
+    caption_bits: u32 = 0u32
+    caption_bg: u32 = 0u32
+    caption_text: u32 = 0u32
+    tab_target: u32 = 0u32
+    video_overlay: bool = false
+    flash_flags: u32 = 0u32
+    caret_hidden: bool = false
+    himc: u64 = 0u64
+    touchpad_token: u64 = 0u64
+}
+
+priv struct T4sGestureRec {
+    hwnd: u64 = 0u64
+    tid: u32 = 0u32
+    info: Vec<u8> = []
+    extra: Vec<u8> = []
+}
+
+@derive(Copy, Default)
+priv struct T4sTouchpadReg {
+    hwnd: u64 = 0u64
+    token: u64 = 0u64
+    tid: u32 = 0u32
+    gen: u64 = 1u64
+}
+
+@derive(Copy, Default)
+priv struct T4sPtrDev {
+    handle: u64 = 0u64
+    page: u16 = 0u16
+    usage: u16 = 0u16
+    kind: u32 = 0u32
+    orientation: u32 = 0u32
+    max_contacts: u32 = 5u32
+    live_id: u64 = 0u64
+}
+
+/// Per-runner persistent Win32 compositor, WM, DWM, hook, input, and GDI state.
 priv struct WaveWin32CompositorState {
-    reserved: u64 = 0u64
+    next_seq: u64 = 1u64
+    next_frame_id: u64 = 1u64
+    composed_frame_gen: u64 = 0u64
+    confirmed_batch_frame: u64 = 0u64
+    latest_confirmed_fid: u64 = 0u64
+    latest_presented_fid: u64 = 0u64
+    cursor_gen: u64 = 0u64
+    cur_cursor: u64 = 0u64
+    cur_cursor_vis: bool = true
+    cur_cursor_has: bool = false
+    cur_cursor_x: i32 = 0i32
+    cur_cursor_y: i32 = 0i32
+    cursor_hidden_no_cap: bool = false
+    dce_gen: u64 = 0u64
+    disp_mode_gen: u32 = 1u32
+    disp_topo_gen: u32 = 1u32
+    disp_dpi_gen: u32 = 1u32
+    sound_sentry_gen: u64 = 0u64
+    nc_paint_gen: u64 = 0u64
+    msg_pump_hook_refs: u32 = 0u32
+    menu_dpi_scaling: bool = false
+    dpi_override_step: i32 = 0i32
+    dpi_override_all: bool = false
+    fg_locked: bool = false
+    shell_boost: bool = false
+    wow_accel_only: bool = false
+    soft_key_blocked: bool = false
+    auto_promote_mip: bool = false
+    numpad_force: i32 = 0i32
+    wheel_routing_mode: u32 = 0u32
+    dblclk_reset_gen: u64 = 0u64
+    meter_count: u64 = 0u64
+    orig_scroll_draw_va: u64 = 0u64
+    scroll_draw_va: u64 = 0u64
+    user_api_va_a: u64 = 0u64
+    user_api_va_w: u64 = 0u64
+    brokered_fg_hwnd: u64 = 0u64
+    stations_seeded: bool = false
+    touchpad_params: Vec<u8> = []
+
+    // Hooks & props & GDI auxiliary maps
+    hook_counts: Map<str, u32> = Map.new()
+    hooks: Vec<T4sHookRec> = []
+    win_props: Map<u64, Vec<T4sPropRec>> = Map.new()
+    dc_pixel_formats: Map<u64, u32> = Map.new()
+    system_gdi_objs: Set<u64> = Set.new()
+    brush_bitmaps: Map<u64, (u64, u32)> = Map.new()
+
+    // Cursors & icons
+    prepared_cursors: Map<u64, T4sCursorImage> = Map.new()
+    cursors: Map<u64, T4sCursorImage> = Map.new()
+    dpi_cursors: Map<str, u64> = Map.new()
+
+    // Clipboard & DWM
+    clip_entries: Map<u32, T4sClipEntry> = Map.new()
+    frames: Map<u64, T4sFrameRec> = Map.new()
+    channel_pending: Map<u32, u64> = Map.new()
+    conn_sync_ticket: Map<u64, u64> = Map.new()
+    layered: Map<u64, T4sLayeredSurf> = Map.new()
+    thumbs: Map<u64, T4sThumbRec> = Map.new()
+    desktop_thumbs: Map<u64, T4sThumbRec> = Map.new()
+    captures: Map<u64, (u32, u8)> = Map.new()
+    token_sections: Map<u64, (u64, bool)> = Map.new()
+    flips: Map<u64, (u64, u64, bool)> = Map.new()
+    flip_queue_depth: Map<u64, u32> = Map.new()
+    materials: Map<u64, (u64, u32)> = Map.new()
+    material_handles: Map<u64, u64> = Map.new()
+    sinks: Map<u64, (u64, u32, Vec<u8>)> = Map.new()
+    sink_handles: Map<u64, u64> = Map.new()
+    surfaces: Map<u64, u32> = Map.new()
+
+    // DDE, desktop/station, GDI
+    dde_clients: Map<str, T4sDdeClient> = Map.new()
+    dde_dispatches: Map<u32, Vec<u32>> = Map.new()
+    dde_notifies: Map<u32, Vec<(u32, u32, u64, u64)>> = Map.new()
+    stations: Map<u64, T4sStationRec> = Map.new()
+    metafiles: Map<u64, T4sMetafile> = Map.new()
+    paths: Map<u64, T4sOutlinePath> = Map.new()
+    fonts: Map<u32, T4sFontReal> = Map.new()
+    font_by_hdc: Map<u64, u32> = Map.new()
+
+    // Dialog, job, drag, sizing, SPI, edit, window
+    typed_wndprocs: Set<u64> = Set.new()
+    proc_aliases: Map<str, u64> = Map.new()
+    wow_dlg_info: Map<u64, u64> = Map.new()
+    job_grants: Map<str, bool> = Map.new()
+    job_restricted: Set<u64> = Set.new()
+    drags_by_tid: Map<u32, T4sDragRec> = Map.new()
+    drags_by_key: Map<str, T4sDragRec> = Map.new()
+    sizing: Map<u64, (bool, u64, u64, u64)> = Map.new()
+    metric_overrides: Map<i32, i32> = Map.new()
+    edit_ac: Map<u64, (u64, bool, u32)> = Map.new()
+    edit_filters: Map<u64, T4sEditFilter> = Map.new()
+    win_extra: Map<u64, T4sWinExtra> = Map.new()
+    ghost_to_hung: Map<u64, u64> = Map.new()
+    hung_to_ghost: Map<u64, u64> = Map.new()
+    arrange_ops: Map<u32, Vec<u64>> = Map.new()
+    mn_drag_active: bool = false
+
+    // Queue, coremsg, IMM
+    coremsg_slots: Map<u64, (u32, u64, u32)> = Map.new()
+    thread_work: Map<u32, Vec<u64>> = Map.new()
+    attached_tids: Set<u32> = Set.new()
+    ext_replies: Map<u64, u64> = Map.new()
+    queues: Map<u32, u64> = Map.new()
+    wake_masks: Map<u32, u32> = Map.new()
+    input_events: Map<u32, u64> = Map.new()
+    send_receivers: Map<u32, u64> = Map.new()
+    input_blocked: Set<u32> = Set.new()
+    thread_calls: Map<u32, Vec<u64>> = Map.new()
+    thread_states: Map<u32, u32> = Map.new()
+    imm_default: Map<u32, u64> = Map.new()
+    imm_by_tid: Map<u32, Vec<u64>> = Map.new()
+    imm_clients: Map<u64, u64> = Map.new()
+    thread_hkl: Map<u32, (u64, u64)> = Map.new()
+    tsf_focus_hwnd: u64 = 0u64
+
+    // Input, pointer, gesture, HID, PTP, touch
+    hidden_contacts: Set<u32> = Set.new()
+    gestures: Map<u64, T4sGestureRec> = Map.new()
+    promoted_ptrs: Map<u32, u32> = Map.new()
+    discarded_ptrs: Set<u32> = Set.new()
+    ptr_down_frame: Map<str, u32> = Map.new()
+    ptr_times: Map<u32, (u32, u64, u64, u64)> = Map.new()
+    ptr_prop_id: Map<u32, Vec<u8>> = Map.new()
+    ptr_redirect: Map<u32, u64> = Map.new()
+    ptr_devices: Map<u64, T4sPtrDev> = Map.new()
+    delegate_cap: Map<str, (u64, u64, u32)> = Map.new()
+    touch_lparams: Map<str, u64> = Map.new()
+    hotkeys: Map<str, (u32, u32, u64)> = Map.new()
+    touchpad_regs: Map<u64, T4sTouchpadReg> = Map.new()
+    touchpad_tids: Set<u32> = Set.new()
+    downlevel_ptrs: Map<u32, (u64, u64, u64)> = Map.new()
 }
 
 /// Release any lazily allocated `WaveWin32CompositorState` when the last
@@ -74,10 +682,685 @@ priv fn wave_w25_state_drop_state(ctx: WaveHostCtx) needs { port_guest_mem.Guest
     wave_w25_slot_take<WaveWin32CompositorState>(ctx, WAVE_W25_SLOT_COMPOSITOR_STATE)
 }
 
+priv fn t4s_with_state<R>(
+    ctx: WaveHostCtx,
+    f: (mut WaveWin32CompositorState) -> R,
+) -> Option<R> needs { port_guest_mem.GuestMemSys } {
+    let .Some(bh) = wave_w25_slot_get_or_init<WaveWin32CompositorState>(
+        ctx,
+        WAVE_W25_SLOT_COMPOSITOR_STATE,
+    ) { WaveWin32CompositorState {} } else {
+        return .None
+    }
+    let .Some(sh) = port_wave_abi.shared_table_clone(bh) else { return .None }
+    defer port_wave_abi.shared_table_release(move sh)
+    sh.with { tbl =>
+        match tbl.claim<WaveWin32CompositorState>(0u64, 0u64) {
+            .Claimed { lease, value } => {
+                let res = f(mut value)
+                tbl.release<WaveWin32CompositorState>(0u64, move lease, move value)
+                .Some(move res)
+            }
+            .Reentrant | .Contended | .Invalid => .None
+        }
+    }
+}
+
+priv fn t4s_next(mut st: WaveWin32CompositorState) -> u64 {
+    let v = st.next_seq
+    st.next_seq = std.u64.saturating_add(v, 1u64)
+    v
+}
+
+// ---------------------------------------------------------------------------
+// Packing, checked align-1 guest memory, and wire helpers
+// ---------------------------------------------------------------------------
+
+priv fn t4s_lo32_i(v: u64) -> i32 { (v & 0xFFFF_FFFFu64).to_u32().cast_signed() }
+priv fn t4s_hi32_i(v: u64) -> i32 { ((v >> 32u32) & 0xFFFF_FFFFu64).to_u32().cast_signed() }
+priv fn t4s_lo32_u(v: u64) -> u32 { (v & 0xFFFF_FFFFu64).to_u32() }
+priv fn t4s_hi32_u(v: u64) -> u32 { ((v >> 32u32) & 0xFFFF_FFFFu64).to_u32() }
+priv fn t4s_pack_u(lo: u32, hi: u32) -> u64 { lo.to_u64() | (hi.to_u64() << 32u32) }
+priv fn t4s_pack_i(lo: i32, hi: i32) -> u64 { t4s_pack_u(lo.cast_unsigned(), hi.cast_unsigned()) }
+
+priv fn t4s_unpack_rect(lt: u64, rb: u64) -> T4sRect {
+    T4sRect { l: t4s_lo32_i(lt), t: t4s_hi32_i(lt), r: t4s_lo32_i(rb), b: t4s_hi32_i(rb) }
+}
+
+priv fn t4s_push_i32(mut b: std.bytes.Bytes, v: i32) { b.push_u32_le(v.cast_unsigned()) }
+
+priv fn t4s_push_rect(mut b: std.bytes.Bytes, r: T4sRect) {
+    t4s_push_i32(mut b, r.l)
+    t4s_push_i32(mut b, r.t)
+    t4s_push_i32(mut b, r.r)
+    t4s_push_i32(mut b, r.b)
+}
+
+priv fn t4s_rd_rect(buf: [u8], off: u64) -> Option<T4sRect> {
+    let .Some(l) = wave_rd_u32_le(buf, off) else { return .None }
+    let .Some(t) = wave_rd_u32_le(buf, off + 4u64) else { return .None }
+    let .Some(r) = wave_rd_u32_le(buf, off + 8u64) else { return .None }
+    let .Some(b) = wave_rd_u32_le(buf, off + 12u64) else { return .None }
+    .Some(T4sRect { l: l.cast_signed(), t: t.cast_signed(), r: r.cast_signed(), b: b.cast_signed() })
+}
+
+priv fn t4s_ok3(mut rep: port_wave_abi.WaveHostRep, r0: u64, r1: u64, r2: u64) -> i32 {
+    rep.r0 = r0
+    rep.r1 = r1
+    rep.r2 = r2
+    port_wave_abi.WAVE_HOST_OK
+}
+
+priv fn t4s_ok4(mut rep: port_wave_abi.WaveHostRep, r0: u64, r1: u64, r2: u64, r3: u64) -> i32 {
+    rep.r0 = r0
+    rep.r1 = r1
+    rep.r2 = r2
+    rep.r3 = r3
+    port_wave_abi.WAVE_HOST_OK
+}
+
+priv fn t4s_ok_bytes(
+    req: port_wave_abi.WaveHostReq,
+    mut rep: port_wave_abi.WaveHostRep,
+    r0: u64,
+    data: [u8],
+) -> i32 needs { port_guest_mem.GuestMemSys } {
+    rep.r0 = r0
+    wave_write_host_bytes(req, mut rep, data)
+}
+
+priv fn t4s_va_ok(va: u64, len: u64) -> bool {
+    if va <= 0xFFFFu64 || va >= 0xFFFF_0000_0000_0000u64 { return false }
+    if len == 0u64 { return true }
+    0xFFFF_0000_0000_0000u64 - va >= len
+}
+
+priv fn t4s_rd_guest(va: u64, len: u64) -> Option<Vec<u8>> needs { port_guest_mem.GuestMemSys } {
+    if len == 0u64 { return .Some([]) }
+    if !t4s_va_ok(va, len) || len > T4S_MAX_IN_BYTES { return .None }
+    let buf = Vec.zeroed_u8(len)
+    if (try port_guest_mem.read_into(va, mut buf.view_of_mut())).is_err() { return .None }
+    .Some(move buf)
+}
+
+priv fn t4s_wr_guest(va: u64, data: [u8]) -> bool needs { port_guest_mem.GuestMemSys } {
+    if data.is_empty() { return true }
+    if !t4s_va_ok(va, data.len()) { return false }
+    (try port_guest_mem.write_from(va, data)).is_ok()
+}
+
+priv fn t4s_wr_u32(va: u64, v: u32) -> bool needs { port_guest_mem.GuestMemSys } {
+    let b: [u8; 4] = [
+        (v & 0xFFu32).to_u8(),
+        ((v >> 8u32) & 0xFFu32).to_u8(),
+        ((v >> 16u32) & 0xFFu32).to_u8(),
+        ((v >> 24u32) & 0xFFu32).to_u8(),
+    ]
+    t4s_wr_guest(va, b)
+}
+
+priv fn t4s_wr_u64(va: u64, v: u64) -> bool needs { port_guest_mem.GuestMemSys } {
+    let b = std.bytes.Bytes.with_capacity(8u64)
+    b.push_u64_le(v)
+    t4s_wr_guest(va, b.view_of())
+}
+
+priv fn t4s_rd_u32(va: u64) -> Option<u32> needs { port_guest_mem.GuestMemSys } {
+    let .Some(buf) = t4s_rd_guest(va, 4u64) else { return .None }
+    wave_rd_u32_le(buf.view_of(), 0u64)
+}
+
+priv fn t4s_rd_str_lp(buf: [u8], mut off: u64) -> Option<str> {
+    let .Some(raw) = wave_rd_lp(buf, mut off) else { return .None }
+    (try std.text.from_utf8_slice(raw.view_of())).ok()
+}
+
+priv fn t4s_push_str_lp(mut b: std.bytes.Bytes, s: str) {
+    let raw = std.bytes.of_str(s)
+    wave_push_lp(mut b, raw.view_of())
+}
+
+priv fn t4s_is_windowed(h: RunnerHandle) -> bool {
+    with_meta(h) { mut m => m.windowed }
+}
+
+priv fn t4s_can_invoke_hooks(h: RunnerHandle) -> bool needs { win32_window.WindowAppkitFfi } {
+    let (depth, windowed) = with_meta(h) { mut m => (m.callback_depth, m.windowed) }
+    depth < MAX_CALLBACK_DEPTH && !(windowed && win32_window.is_main_thread())
+}
+
+priv fn t4s_hook_key(id_hook: i32, tid: u32) -> str { "$id_hook:$tid" }
+
+priv fn t4s_has_modal_in_state(st: WaveWin32CompositorState, target_tid: u32) -> bool {
+    let ids: [i32; 5] = [-1i32, 3i32, 4i32, 5i32, 6i32]
+    for id in ids {
+        if (st.hook_counts.lookup(t4s_hook_key(id, 0u32)) ?? 0u32) > 0u32 { return true }
+        if target_tid != 0u32 && (st.hook_counts.lookup(t4s_hook_key(id, target_tid)) ?? 0u32) > 0u32 {
+            return true
+        }
+    }
+    false
+}
+
+/// Direct-host bridge for `RunnerCryptoSec1Host.has_modal_driver` (`w_direct_hosts_c.blood:522`).
+priv fn t4s_direct_has_modal_driver(
+    h: RunnerHandle,
+    ctx_h: u64,
+) -> bool needs { port_guest_mem.GuestMemSys, win32_window.WindowAppkitFfi } {
+    if ctx_h == 0u64 || !t4s_can_invoke_hooks(h) { return false }
+    let .Some(ctx) = wave_host_ctx_clone(ctx_h) else { return false }
+    defer close_wave_host_ctx(move ctx)
+    let tid = win32_kernel32.get_current_thread_id()
+    t4s_with_state(ctx) { mut st => t4s_has_modal_in_state(st, tid) } ?? false
+}
+
+priv fn t4s_take_win(mut st: WaveWin32CompositorState, hwnd: u64) -> T4sWinExtra {
+    st.win_extra.remove(hwnd) ?? T4sWinExtra {}
+}
+
+priv fn t4s_with_uga<R>(
+    h: RunnerHandle,
+    f: (mut win32_user_gdi_advapi.UserGdiAdvapiState) -> R,
+) -> Option<R> needs { port_guest_mem.GuestMemSys } {
+    let .Some(uga) = std.sync.Shared.with(h.inner) { ri_h => take_boxed_slot_mt(h, SLOT_UGA, ri_h.uga) } else {
+        return .None
+    }
+    let res: Option<R> = if !uga.is_empty() { .Some(f(mut uga[0])) } else { .None }
+    put_boxed_slot_with(h, SLOT_UGA, move uga) { ri_h, sg_h => put_boxed_slot_staged(ri_h.uga, sg_h) }
+    res
+}
+
+priv fn t4s_is_live_window(h: RunnerHandle, hwnd: u64) -> bool needs { port_guest_mem.GuestMemSys } {
+    if hwnd == 0u64 { return false }
+    if hwnd == win32_user_gdi_advapi.HWND_DESKTOP_PSEUDO { return true }
+    t4s_with_uga(h) { mut u => u.user32.is_live_window(hwnd) } ?? false
+}
+
+priv fn t4s_seed_stations(mut st: WaveWin32CompositorState) {
+    if st.stations_seeded { return }
+    st.stations_seeded = true
+    let ws0 = T4S_STATION_BASE | 1u64
+    let d0 = T4S_DESKTOP_BASE | 1u64
+    st.stations.insert(ws0, T4sStationRec { handle: ws0, name: "WinSta0", desktop: false, root: 0u64 })
+    st.stations.insert(d0, T4sStationRec { handle: d0, name: "Default", desktop: true, root: ws0 })
+}
+
+priv fn t4s_with_win(
+    ctx: WaveHostCtx,
+    hwnd: u64,
+    f: (mut T4sWinExtra) -> u64,
+) -> u64 needs { port_guest_mem.GuestMemSys } {
+    if hwnd == 0u64 { return 0u64 }
+    t4s_with_state(ctx) { mut st =>
+        let w = t4s_take_win(mut st, hwnd)
+        let r = f(mut w)
+        st.win_extra.insert(hwnd, move w)
+        r
+    } ?? 0u64
+}
+
+priv fn t4s_f64_to_bits(v: f64) -> u64 {
+    v.to_bits()
+}
+
+// ---------------------------------------------------------------------------
+// Top-level Tier-4 state dispatcher (`wave_host_ops.blood:742-781`)
+// ---------------------------------------------------------------------------
+
 priv fn wave_op_t4_state(
-    _ctx: WaveHostCtx,
-    _req: port_wave_abi.WaveHostReq,
-    mut _rep: port_wave_abi.WaveHostRep,
+    ctx: WaveHostCtx,
+    req: port_wave_abi.WaveHostReq,
+    mut rep: port_wave_abi.WaveHostRep,
 ) -> i32 needs { RunnerHostServices } {
+    // Preserve `LastError` (TLS slot 3 + `TEB_LAST_ERROR`) across every routed op.
+    let saved_le = win32_rt_base.tls_get_last_error()
+    defer win32_rt_base.tls_set_last_error(saved_le)
+
+    let h = ctx.h
+    let s = req.subop
+    match req.op {
+        port_wave_abi.WAVE_OP_WIN32_COMPOSITOR_STATE => t4s_dispatch_1903(ctx, req, mut rep)
+        port_wave_abi.WAVE_OP_USER32_WINDOW_QUERY if s == 20u64 => {
+            let expanded = t4s_with_uga(h) { mut u => win32_user_gdi_advapi.t4_full_window_handle(u.user32, req.a0) } ?? req.a0
+            t4_ok(mut rep, expanded)
+        }
+        port_wave_abi.WAVE_OP_USER32_WINDOW_QUERY if s == 21u64 => t4s_op_win_props(ctx, req, mut rep)
+        port_wave_abi.WAVE_OP_USER32_WINDOW_MUTATE if s == 20u64 => t4s_op_native_minimize(ctx, req, mut rep)
+        port_wave_abi.WAVE_OP_USER32_CLASS_OP if s == 10u64 => t4s_op_riched20_class(ctx, req, mut rep)
+        port_wave_abi.WAVE_OP_USER32_METRICS_SPI if s == 20u64 => t4s_op_play_beep(h, req, mut rep)
+        port_wave_abi.WAVE_OP_USER32_INPUT_KBD if s == 20u64 => t4s_op_translate_key(h, req, mut rep)
+        port_wave_abi.WAVE_OP_USER32_CLIPBOARD => t4s_op_clipboard(h, req, mut rep)
+        port_wave_abi.WAVE_OP_USER32_TIMER_HOOK if s == 10u64 => {
+            let tid = if req.a0 != 0u64 { t4s_lo32_u(req.a0) } else { win32_kernel32.get_current_thread_id() }
+            let has = t4s_can_invoke_hooks(h)
+                && (t4s_with_state(ctx) { mut st => t4s_has_modal_in_state(st, tid) } ?? false)
+            t4_ok(mut rep, if has { 1u64 } else { 0u64 })
+        }
+        port_wave_abi.WAVE_OP_USER32_TIMER_HOOK if s == 11u64 => t4s_op_sync_hook(ctx, req, mut rep)
+        port_wave_abi.WAVE_OP_USER32_DESKTOP_SESSION => t4s_op_desktop_session(h, req, mut rep)
+        port_wave_abi.WAVE_OP_GDI32_DC_OP if s == 10u64 => {
+            let ok = if (req.flags & 1u16) == 0u16 {
+                t4s_with_uga(h) { mut u => win32_user_gdi_advapi.t4_ensure_window_bitmap(mut u, req.a0, t4s_lo32_i(req.a1), t4s_lo32_i(req.a2)) } ?? false
+            } else {
+                t4s_with_uga(h) { mut u => win32_user_gdi_advapi.t4_ensure_window_target(mut u, req.a0, req.a1) } ?? false
+            }
+            t4_ok(mut rep, if ok { 1u64 } else { 0u64 })
+        }
+        port_wave_abi.WAVE_OP_GDI32_DC_OP if s == 11u64 => {
+            let ok = t4s_with_state(ctx) { mut st =>
+                if (req.flags & 1u16) != 0u16 {
+                    st.dc_pixel_formats.insert(req.a0, t4s_lo32_u(req.a1))
+                    true
+                } else {
+                    st.dc_pixel_formats.remove(req.a0).is_some()
+                }
+            } ?? false
+            t4_ok(mut rep, if ok { 1u64 } else { 0u64 })
+        }
+        port_wave_abi.WAVE_OP_GDI32_OBJECT_OP => t4s_op_gdi_obj(ctx, req, mut rep)
+        _ => port_wave_abi.WAVE_HOST_UNAVAILABLE
+    }
+}
+
+priv fn t4s_op_win_props(
+    ctx: WaveHostCtx,
+    req: port_wave_abi.WaveHostReq,
+    mut rep: port_wave_abi.WaveHostRep,
+) -> i32 needs { port_guest_mem.GuestMemSys } {
+    let hwnd = req.a0
+    if hwnd == 0u64 { return t4_ok(mut rep, 0u64) }
+    if req.flags == 1u16 {
+        let atom = (req.a1 & 0xFFFFu64).to_u16()
+        let data = req.a2
+        let is_str = req.a3 != 0u64
+        let _ = t4s_with_state(ctx) { mut st =>
+            let list = st.win_props.remove(hwnd) ?? []
+            let updated = for i in 0u64..list.len() {
+                if list[i].atom == atom {
+                    list[i] = T4sPropRec { data, atom, is_str }
+                    break true
+                }
+            } else { false }
+            if !updated { list.push(T4sPropRec { data, atom, is_str }) }
+            st.win_props.insert(hwnd, move list)
+        }
+        return t4_ok(mut rep, 1u64)
+    }
+    if req.flags == 2u16 {
+        let atom = (req.a1 & 0xFFFFu64).to_u16()
+        let removed = t4s_with_state(ctx) { mut st =>
+            let .Some(list) = st.win_props.remove(hwnd) else { return false }
+            let kept: Vec<T4sPropRec> = []
+            let hit = false
+            for p in list {
+                if p.atom == atom { hit = true } else { kept.push(p) }
+            }
+            if !kept.is_empty() { st.win_props.insert(hwnd, move kept) }
+            hit
+        } ?? false
+        return t4_ok(mut rep, if removed { 1u64 } else { 0u64 })
+    }
+    let live = t4s_is_live_window(ctx.h, hwnd)
+    let raw = t4s_with_state(ctx) { mut st =>
+        let b = std.bytes.Bytes.new()
+        if st.win_props.get_view(hwnd) is .Some(list) {
+            b.push_u32_le(list.len().to_u32())
+            for p in list.view_of() {
+                b.push_u64_le(p.data)
+                b.push_u16_le(p.atom)
+                b.push_byte(if p.is_str { 1u8 } else { 0u8 })
+                b.push_byte(0u8)
+            }
+        } else {
+            b.push_u32_le(0u32)
+        }
+        std.bytes.Bytes.into_vec(move b)
+    } ?? [0u8, 0u8, 0u8, 0u8]
+    let has_props = raw.len() > 4u64
+    if !live && !has_props {
+        return t4_ok(mut rep, 0u64)
+    }
+    t4s_ok_bytes(req, mut rep, 1u64, raw.view_of())
+}
+
+priv fn t4s_op_native_minimize(
+    ctx: WaveHostCtx,
+    req: port_wave_abi.WaveHostReq,
+    mut rep: port_wave_abi.WaveHostRep,
+) -> i32 needs { RunnerHostServices } {
+    let hwnd = req.a0
+    if hwnd == 0u64 { return t4_ok(mut rep, 0u64) }
+    let min = req.a1 != 0u64
+    let _ = t4s_with_win(ctx, hwnd) { mut w =>
+        w.minimized = min
+        1u64
+    }
+    if t4s_is_windowed(ctx.h) && win32_window.is_main_thread() {
+        if lookup_host_window(ctx.h, hwnd) is .Some(raw) {
+            let win = win32_window.Window.from_raw(raw)
+            if min {
+                let _ = (try win.minimize()).is_ok()
+            } else {
+                let _ = (try win.restore()).is_ok()
+            }
+        }
+    }
+    t4_ok(mut rep, 1u64)
+}
+
+priv fn t4s_op_riched20_class(
+    ctx: WaveHostCtx,
+    req: port_wave_abi.WaveHostReq,
+    mut rep: port_wave_abi.WaveHostRep,
+) -> i32 needs { RunnerHostServices } {
+    let .Some(name) = wave_read_utf8(req, 256u64) else { return t4_ok(mut rep, 0u64) }
+    if name.is_empty() { return t4_ok(mut rep, 0u64) }
+    for i in 0u64..name.len() {
+        if name.byte(i) == 0u8 { return t4_ok(mut rep, 0u64) }
+    }
+    let unicode = req.a0 != 0u64
+    let existing = t4s_with_uga(ctx.h) { mut u => u.user32.find_class_atom_by_name(name.clone()) } ?? .None
+    if existing is .Some(atom) {
+        return t4_ok(mut rep, atom.to_u64())
+    }
+    let proc_sym = if unicode { "RichEditWndProc" } else { "RichEditANSIWndProc" }
+    let def_sym = if unicode { "DefWindowProcW" } else { "DefWindowProcA" }
+    let wndproc = wave_resolve_export_va(ctx.h, "riched20.dll", proc_sym)
+        ?? wave_resolve_export_va(ctx.h, "msftedit.dll", proc_sym)
+        ?? wave_resolve_export_va(ctx.h, "user32.dll", def_sym)
+        ?? 0u64
+    let atom = t4s_with_uga(ctx.h) { mut u =>
+        win32_user_gdi_advapi.t4_ensure_class_utf8(
+            mut u.user32,
+            name.clone(),
+            0x400Bu32,
+            wndproc,
+            8u32,
+            0u64,
+            6u64,
+            unicode,
+        )
+    } ?? 0u16
+    if atom != 0u16 && wndproc != 0u64 {
+        let _ = t4s_with_state(ctx) { mut st => let _ = st.typed_wndprocs.insert(wndproc) }
+    }
+    t4_ok(mut rep, atom.to_u64())
+}
+
+priv fn t4s_op_play_beep(
+    h: RunnerHandle,
+    req: port_wave_abi.WaveHostReq,
+    mut rep: port_wave_abi.WaveHostRep,
+) -> i32 needs { win32_window.WindowAppkitFfi } {
+    let hz = t4s_lo32_u(req.a0)
+    let ms = t4s_lo32_u(req.a1)
+    if (hz != 0u32 || ms != 0u32) && (hz < 37u32 || hz > 32767u32) {
+        return t4_ok2(mut rep, 0u64, 87u64)
+    }
+    if !t4s_is_windowed(h) {
+        return t4_ok2(mut rep, 0u64, 50u64)
+    }
+    if (try win32_window.beep()).is_ok() {
+        t4_ok2(mut rep, 1u64, 0u64)
+    } else {
+        t4_ok2(mut rep, 0u64, 50u64)
+    }
+}
+
+priv fn t4s_op_translate_key(
+    h: RunnerHandle,
+    req: port_wave_abi.WaveHostReq,
+    mut rep: port_wave_abi.WaveHostRep,
+) -> i32 needs { port_guest_mem.GuestMemSys, win32_window.WindowAppkitFfi } {
+    let dead = t4s_lo32_u(req.a3)
+    if !t4s_is_windowed(h) {
+        return t4s_ok3(mut rep, 3u64, dead.to_u64(), 0u64)
+    }
+    let mac = (req.a0 & 0xFFFFu64).to_u16()
+    let bits = t4s_lo32_u(req.a1)
+    let mods: u32 = 0u32
+    if (bits & 1u32) != 0u32 { mods |= win32_window.WIN_KBD_MOD_SHIFT }
+    if (bits & 2u32) != 0u32 { mods |= win32_window.WIN_KBD_MOD_CAPS }
+    if (bits & 4u32) != 0u32 { mods |= win32_window.WIN_KBD_MOD_OPTION }
+    if (bits & 8u32) != 0u32 { mods |= win32_window.WIN_KBD_MOD_CTRL }
+    let preserve = req.a2 != 0u64
+    let out = win32_window.key_to_unicode(mac, mods, preserve, mut dead)
+    match out {
+        .None => t4s_ok3(mut rep, 0u64, dead.to_u64(), 0u64)
+        .Unavailable => t4s_ok3(mut rep, 3u64, dead.to_u64(), 0u64)
+        .Chars { units } => t4s_write_key_units(req, mut rep, 1u64, dead, units.view_of())
+        .DeadKey { units } => t4s_write_key_units(req, mut rep, 2u64, dead, units.view_of())
+    }
+}
+
+priv fn t4s_write_key_units(
+    req: port_wave_abi.WaveHostReq,
+    mut rep: port_wave_abi.WaveHostRep,
+    kind: u64,
+    dead: u32,
+    units: [u16],
+) -> i32 needs { port_guest_mem.GuestMemSys } {
+    let b = std.bytes.Bytes.with_capacity(units.len() * 2u64)
+    for u in units { b.push_u16_le(u) }
+    rep.r0 = kind
+    rep.r1 = dead.to_u64()
+    rep.r2 = units.len()
+    wave_write_host_bytes(req, mut rep, b.view_of())
+}
+
+priv fn t4s_op_clipboard(
+    h: RunnerHandle,
+    req: port_wave_abi.WaveHostReq,
+    mut rep: port_wave_abi.WaveHostRep,
+) -> i32 needs { port_guest_mem.GuestMemSys, win32_window.WindowAppkitFfi } {
+    if !t4s_is_windowed(h) || !win32_window.is_main_thread() {
+        return t4_ok(mut rep, 0u64)
+    }
+    match req.subop {
+        10u64 => match (try win32_window.clipboard_change_count()) {
+            .Ok(c) => t4_ok2(mut rep, 1u64, c.cast_unsigned())
+            .Err(_) => t4_ok(mut rep, 0u64)
+        }
+        11u64 => match (try win32_window.clipboard_get_utf8()) {
+            .Ok(.Some(text)) => {
+                rep.r0 = 1u64
+                wave_write_host_str(req, mut rep, text)
+            }
+            _ => t4_ok(mut rep, 0u64)
+        }
+        12u64 => {
+            let .Some(text) = wave_read_utf8(req, T4S_MAX_IN_BYTES) else { return t4_ok(mut rep, 0u64) }
+            if (try win32_window.clipboard_set_utf8(text)).is_err() {
+                return t4_ok(mut rep, 0u64)
+            }
+            let c = (try win32_window.clipboard_change_count()).ok() ?? 0i64
+            t4_ok2(mut rep, 1u64, c.cast_unsigned())
+        }
+        13u64 => {
+            if (try win32_window.clipboard_clear()).is_err() {
+                return t4_ok(mut rep, 0u64)
+            }
+            let c = (try win32_window.clipboard_change_count()).ok() ?? 0i64
+            t4_ok2(mut rep, 1u64, c.cast_unsigned())
+        }
+        _ => port_wave_abi.WAVE_HOST_UNAVAILABLE
+    }
+}
+
+priv fn t4s_op_sync_hook(
+    ctx: WaveHostCtx,
+    req: port_wave_abi.WaveHostReq,
+    mut rep: port_wave_abi.WaveHostRep,
+) -> i32 needs { port_guest_mem.GuestMemSys } {
+    let tid = t4s_lo32_u(req.a0)
+    let id_hook = if (req.flags & 2u16) != 0u16 { t4s_lo32_i(req.a2) } else { 4i32 }
+    let key = t4s_hook_key(id_hook, tid)
+    let new_cnt = t4s_with_state(ctx) { mut st =>
+        let cur = st.hook_counts.lookup(key.clone()) ?? 0u32
+        let next: u32 = if (req.flags & 1u16) != 0u16 {
+            t4s_lo32_u(req.a1)
+        } else {
+            let delta = t4s_lo32_i(req.a1)
+            if delta >= 0i32 {
+                std.u32.saturating_add(cur, delta.cast_unsigned())
+            } else {
+                let mag = std.u32.wrapping_sub(0u32, delta.cast_unsigned())
+                std.u32.saturating_sub(cur, mag)
+            }
+        }
+        if next == 0u32 {
+            let _ = st.hook_counts.remove(key.clone())
+        } else {
+            st.hook_counts.insert(key.clone(), next)
+        }
+        if (req.flags & 4u16) != 0u16 && (req.flags & 1u16) == 0u16 {
+            let delta = t4s_lo32_i(req.a1)
+            let handle = req.a3
+            let lpfn = req.a4
+            if delta > 0i32 && lpfn != 0u64 {
+                st.hooks.push(T4sHookRec { handle, id_hook, tid, lpfn })
+            } else if delta < 0i32 {
+                let kept: Vec<T4sHookRec> = []
+                let dropped = false
+                for e in st.hooks {
+                    if !dropped && e.id_hook == id_hook && e.handle == handle && e.tid == tid {
+                        dropped = true
+                    } else {
+                        kept.push(e)
+                    }
+                }
+                st.hooks = move kept
+            }
+        }
+        next.to_u64()
+    } ?? 0u64
+    t4_ok(mut rep, new_cnt)
+}
+
+priv fn t4s_op_desktop_session(
+    h: RunnerHandle,
+    req: port_wave_abi.WaveHostReq,
+    mut rep: port_wave_abi.WaveHostRep,
+) -> i32 needs { port_guest_mem.GuestMemSys, win32_window.WindowAppkitFfi } {
+    match req.subop {
+        10u64 => {
+            let hs = win32_window.host_surface_state()
+            t4_ok(mut rep, if hs.attached { 1u64 } else { 0u64 })
+        }
+        11u64 => {
+            let style = t4s_lo32_u(req.a0)
+            let hs = win32_window.host_surface_state()
+            if !hs.attached || (style & 0x4000_0000u32) != 0u32 {
+                return t4_ok(mut rep, 0u64)
+            }
+            let (dw, dh) = if hs.width_px > 0u32 && hs.height_px > 0u32 {
+                (hs.width_px, hs.height_px)
+            } else {
+                let info = t4s_with_uga(h) { mut u => win32_user_gdi_advapi.t4_display_info(u) }
+                    ?? (1920u32, 1080u32, 96u32, 60u32)
+                (info.0, info.1)
+            }
+            t4s_ok3(mut rep, 1u64, 0u64, t4s_pack_u(dw, dh))
+        }
+        12u64 => {
+            let bits = if t4s_is_windowed(h) && win32_window.is_main_thread() {
+                match (try win32_window.titlebar_height_pt()) {
+                    .Ok(pt) => t4s_f64_to_bits(pt)
+                    .Err(_) => T4S_DEFAULT_TITLEBAR_BITS
+                }
+            } else {
+                T4S_DEFAULT_TITLEBAR_BITS
+            }
+            t4_ok(mut rep, bits)
+        }
+        13u64 => {
+            let hwnd = req.a0
+            match std.sync.Shared.with(h.inner, { ri_h => take_lazy(ri_h.ext.shell_misc) }) {
+                .Ready(st) => {
+                    let allowed = win32_shell_misc.is_dark_mode_allowed_for_window(st, hwnd)
+                    put_lazy_with(h, move st) { ri_h, sg_h => put_lazy_staged(ri_h.ext.shell_misc, sg_h) }
+                    t4_ok2(mut rep, 1u64, if allowed { 1u64 } else { 0u64 })
+                }
+                .Init => {
+                    std.sync.Shared.with(h.inner) { ri_h => release_lazy_uninit(ri_h.ext.shell_misc) }
+                    t4_ok2(mut rep, 1u64, 0u64)
+                }
+                .Busy => t4_ok(mut rep, 0u64)
+            }
+        }
+        _ => port_wave_abi.WAVE_HOST_UNAVAILABLE
+    }
+}
+
+priv fn t4s_op_gdi_obj(
+    ctx: WaveHostCtx,
+    req: port_wave_abi.WaveHostReq,
+    mut rep: port_wave_abi.WaveHostRep,
+) -> i32 needs { port_guest_mem.GuestMemSys } {
+    match req.subop {
+        10u64 => {
+            if req.a0 == 0u64 { return t4_ok(mut rep, 0u64) }
+            let is_sys = req.a1 != 0u64
+            let _ = t4s_with_state(ctx) { mut st =>
+                if is_sys { let _ = st.system_gdi_objs.insert(req.a0) }
+                else { let _ = st.system_gdi_objs.remove(req.a0) }
+            }
+            let _ = t4s_with_uga(ctx.h) { mut u =>
+                win32_user_gdi_advapi.t4_set_system_gdi_object(mut u.gdi32, req.a0, is_sys)
+            }
+            t4_ok(mut rep, 1u64)
+        }
+        11u64 => {
+            if (req.flags & 1u16) != 0u16 {
+                let _ = t4s_with_state(ctx) { mut st =>
+                    if req.a1 == 0u64 { let _ = st.brush_bitmaps.remove(req.a0) }
+                    else { st.brush_bitmaps.insert(req.a0, (req.a1, t4s_lo32_u(req.a2))) }
+                }
+                return t4_ok(mut rep, 1u64)
+            }
+            let hit = t4s_with_state(ctx) { mut st => st.brush_bitmaps.lookup(req.a0) } ?? .None
+            match hit {
+                .Some((hbmp, usage)) => t4s_ok3(mut rep, 1u64, hbmp, usage.to_u64())
+                .None => t4_ok(mut rep, 0u64)
+            }
+        }
+        12u64 => {
+            let seq = t4s_with_state(ctx) { mut st => t4s_next(mut st) } ?? 0u64
+            if seq == 0u64 { return t4_ok(mut rep, 0u64) }
+            t4_ok(mut rep, T4S_GDI_RESERVE_BASE + seq * 4u64)
+        }
+        _ => port_wave_abi.WAVE_HOST_UNAVAILABLE
+    }
+}
+
+priv fn t4s_dispatch_1903(
+    ctx: WaveHostCtx,
+    req: port_wave_abi.WaveHostReq,
+    mut rep: port_wave_abi.WaveHostRep,
+) -> i32 needs { RunnerHostServices } {
+    let s = req.subop
+    if s == 0u64 {
+        return port_wave_abi.WAVE_HOST_UNAVAILABLE
+    }
+    if (s >= 0x18u64 && s <= 0x1Cu64)
+        || (s >= 0x20u64 && s <= 0x66u64)
+        || s == 0xD0u64
+        || s == 0xD1u64
+        || s == 0xD4u64
+    {
+        return t4s_dispatch_b(ctx, req, mut rep)
+    }
+    if (s >= 0x01u64 && s <= 0x16u64)
+        || (s >= 0x68u64 && s <= 0xAFu64)
+        || s == 0xD2u64
+    {
+        return t4s_dispatch_c(ctx, req, mut rep)
+    }
+    if (s >= 0xB0u64 && s <= 0xCFu64)
+        || s == 0xD3u64
+        || (s >= 0xD5u64 && s <= 0xFFu64)
+    {
+        return t4s_dispatch_d(ctx, req, mut rep)
+    }
     port_wave_abi.WAVE_HOST_UNAVAILABLE
 }

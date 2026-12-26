@@ -6,9 +6,11 @@
 namespace win32_user32_b
 
 pub const WH_MSGFILTER: i32 = -1i32
+pub const WH_JOURNALRECORD: i32 = 0i32
 pub const WH_KEYBOARD: i32 = 2i32
 pub const WH_GETMESSAGE: i32 = 3i32
 pub const WH_CALLWNDPROC: i32 = 4i32
+pub const WH_CBT: i32 = 5i32
 pub const WH_SYSMSGFILTER: i32 = 6i32
 pub const WH_MOUSE: i32 = 7i32
 pub const WH_KEYBOARD_LL: i32 = 13i32
@@ -89,6 +91,7 @@ pub fn has_modal_driver(s: User32BState) -> bool needs { port_guest_mem.GuestMem
         || has_hooks_on_current_thread(s, WH_GETMESSAGE)
         || has_hooks_on_current_thread(s, WH_MSGFILTER)
         || has_hooks_on_current_thread(s, WH_SYSMSGFILTER)
+        || has_hooks_on_current_thread(s, WH_CBT)
 }
 
 pub fn ll_hook_owner_tid(s: User32BState, id_hook: i32) -> Option<u32> {
@@ -214,6 +217,7 @@ pub fn u32b_set_windows_hook_ex_w(
     let owner_tid = current_tid()
     let h = alloc_u32_handle(mut s.next_hook, HOOK_HANDLE_BASE)
     s.hooks.push(HookEntry { handle: h, id_hook, lpfn, tid, owner_tid })
+    User32BHost.on_hook_changed(id_hook, tid, h, lpfn, true)
     if id_hook == WH_KEYBOARD_LL || id_hook == WH_MOUSE_LL {
         let queue_tid = if tid != 0u32 { tid } else { owner_tid }
         if queue_tid != 0u32 {
@@ -241,7 +245,7 @@ pub fn u32b_set_windows_hook_a(mut s: User32BState, id: i32, proc_va: u64) -> u6
     u32b_set_windows_hook_ex_a(mut s, id, proc_va, 0u64, current_tid())
 }
 
-pub fn u32b_unhook_windows_hook(mut s: User32BState, id: i32, proc_va: u64) -> i32 needs { port_guest_mem.GuestMemSys } {
+pub fn u32b_unhook_windows_hook(mut s: User32BState, id: i32, proc_va: u64) -> i32 needs { port_guest_mem.GuestMemSys, User32BHost } {
     let tid = current_tid()
     let found: Option<u64> = .None
     let i = s.hooks.len()
@@ -256,15 +260,17 @@ pub fn u32b_unhook_windows_hook(mut s: User32BState, id: i32, proc_va: u64) -> i
     let .Some(pos) = found else {
         return fail_bool(ERR_INVALID_PARAMETER)
     }
+    let removed = s.hooks[pos]
     let kept: Vec<HookEntry> = Vec.with_capacity(s.hooks.len() - 1u64)
     for k in 0u64..s.hooks.len() {
         if k != pos { kept.push(s.hooks[k]) }
     }
     s.hooks = move kept
+    User32BHost.on_hook_changed(removed.id_hook, removed.tid, removed.handle, removed.lpfn, false)
     WIN32_TRUE
 }
 
-pub fn u32b_unhook_windows_hook_ex(mut s: User32BState, hhk: u64) -> i32 needs { port_guest_mem.GuestMemSys } {
+pub fn u32b_unhook_windows_hook_ex(mut s: User32BState, hhk: u64) -> i32 needs { port_guest_mem.GuestMemSys, User32BHost } {
     if hhk == 0u64 {
         return fail_bool(ERR_INVALID_HOOK_HANDLE)
     }
@@ -278,11 +284,13 @@ pub fn u32b_unhook_windows_hook_ex(mut s: User32BState, hhk: u64) -> i32 needs {
     let .Some(pos) = found else {
         return fail_bool(ERR_INVALID_HOOK_HANDLE)
     }
+    let removed = s.hooks[pos]
     let kept: Vec<HookEntry> = Vec.with_capacity(s.hooks.len() - 1u64)
     for k in 0u64..s.hooks.len() {
         if k != pos { kept.push(s.hooks[k]) }
     }
     s.hooks = move kept
+    User32BHost.on_hook_changed(removed.id_hook, removed.tid, removed.handle, removed.lpfn, false)
     WIN32_TRUE
 }
 

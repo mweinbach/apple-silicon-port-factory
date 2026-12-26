@@ -1,0 +1,449 @@
+// SPDX-License-Identifier: MIT OR Apache-2.0
+/// Additive `WaveHost` v2 Tier-4 (`W25-2F`) helpers over `UserGdiAdvapiState`.
+/// Kept separate from `user32.blood` / `gdi32.blood` to stay under the 1,500 LOC
+/// file cap and strictly isolated from `ext_boot.blood` (ETW).
+namespace win32_user_gdi_advapi
+
+/// Expand a truncated 16-bit `HWND` low word to its unique live full `HWND`,
+/// mirroring Rust `user32::window::full_window_handle`.
+pub fn t4_full_window_handle(state: User32State, hwnd: u64) -> u64 {
+    if hwnd == 0u64 || hwnd > 0xFFFFu64 {
+        return hwnd
+    }
+    if hwnd == 0xFFFFu64 || hwnd == 0xFFFEu64 || hwnd == 0xFFFDu64 {
+        return hwnd
+    }
+    let found: u64 = 0u64
+    for h in state.live_hwnds.view_of() {
+        if (h & 0xFFFFu64) == hwnd {
+            if found != 0u64 {
+                return hwnd
+            }
+            found = h
+        }
+    }
+    if found != 0u64 { found } else { hwnd }
+}
+
+/// Return all currently live `HWND_MESSAGE` child windows.
+pub fn t4_message_only_windows(state: User32State) -> Vec<u64> {
+    let out: Vec<u64> = []
+    for h in state.live_hwnds.view_of() {
+        if state.get_window(h) is .Some(w) {
+            if w.is_message_only || w.parent == HWND_MESSAGE {
+                out.push(h)
+            }
+        }
+    }
+    out
+}
+
+/// Return all currently live top-level (non-message-only, parentless/desktop) windows.
+pub fn t4_top_level_windows(state: User32State) -> Vec<u64> {
+    let out: Vec<u64> = []
+    for h in state.live_hwnds.view_of() {
+        if state.get_window(h) is .Some(w) {
+            if !w.is_message_only && (w.parent == 0u64 || w.parent == HWND_DESKTOP_PSEUDO) {
+                out.push(h)
+            }
+        }
+    }
+    out
+}
+
+/// Return `true` when `state` has at least one live window.
+pub fn t4_has_any_live_window(state: User32State) -> bool {
+    !state.live_hwnds.is_empty()
+}
+
+/// Return `(hwnd, ht_code)` for the topmost visible non-message-only window
+/// containing screen point `(x, y)` (`HTCLIENT = 1`, `HTCAPTION = 2`).
+pub fn t4_hit_test_window_at(state: UserGdiAdvapiState, x: i32, y: i32) -> Option<(u64, i64)> {
+    let i = state.user32.live_hwnds.len()
+    while i > 0u64 {
+        i -= 1u64
+        let h = state.user32.live_hwnds[i]
+        let .Some(w) = state.user32.get_window(h) else { continue }
+        if w.is_message_only || (w.style & 0x1000_0000u32) == 0u32 {
+            continue
+        }
+        let style = w.style
+        let .Some(r) = effective_window_rect(state, h) else { continue }
+        if x >= r.left && x < r.right && y >= r.top && y < r.bottom {
+            let has_cap = (style & 0x00C0_0000u32) == 0x00C0_0000u32
+            let ht: i64 = if has_cap && y < r.top + 31i32 { 2i64 } else { 1i64 }
+            return .Some((h, ht))
+        }
+    }
+    .None
+}
+
+/// Check whether `hwnd` is a live, visible, top-level, non-toolwindow shell-eligible window.
+pub fn t4_is_eligible_shell_window(state: User32State, hwnd: u64) -> bool {
+    let .Some(w) = state.get_window(hwnd) else { return false }
+    if w.is_message_only { return false }
+    if w.parent != 0u64 && w.parent != HWND_DESKTOP_PSEUDO { return false }
+    if (w.style & 0x1000_0000u32) == 0u32 { return false }
+    if (w.ex_style & 0x0000_0080u32) != 0u32 { return false }
+    true
+}
+
+/// Ensure a window class named `name` (ASCII case-insensitive) is registered.
+/// Returns the existing atom if already present, or allocates a new one.
+pub fn t4_ensure_class_utf8(
+    mut state: User32State,
+    name: str,
+    style: u32,
+    wndproc_va: u64,
+    cb_wnd_extra: u32,
+    h_instance: u64,
+    hbr_background: u64,
+    is_unicode: bool,
+) -> u16 {
+    if name.is_empty() || name.len() > MAX_CLASS_NAME_LEN {
+        return 0u16
+    }
+    for i in 0u64..name.len() {
+        if name.byte(i) == 0u8 {
+            return 0u16
+        }
+    }
+    let lower_name = ascii_lower(name)
+    if state.atoms_by_lower_name.lookup(lower_name.clone()) is .Some(existing) {
+        return existing
+    }
+    let .Some(atom) = alloc_class_atom(mut state) else { return 0u16 }
+    let rec = WindowClassRecord {
+        atom
+        name: name.clone()
+        lower_name: lower_name.clone()
+        style
+        wndproc_va
+        cb_cls_extra: 0u32
+        cb_wnd_extra
+        h_instance
+        h_icon: 0u64
+        h_cursor: 0u64
+        hbr_background
+        window_count: 0u64
+        is_system: false
+        is_unicode
+    }
+    state.atoms_by_lower_name.insert(move lower_name, atom)
+    state.classes_by_atom.insert(atom, move rec)
+    atom
+}
+
+/// Unregister non-system, zero-window classes whose low-16 `h_instance` matches `selector`.
+/// Returns `true` if at least one class was removed.
+pub fn t4_unregister_classes_for_selector(mut state: User32State, selector: u16) -> bool {
+    if selector == 0u16 { return false }
+    let sel = selector.to_u64()
+    let drop_atoms: Vec<u16> = []
+    let drop_names: Vec<str> = []
+    for a in state.classes_by_atom.keys_view() {
+        if state.classes_by_atom.get_view(a) is .Some(c) {
+            if !c.is_system && c.window_count == 0u64 && (c.h_instance & 0xFFFFu64) == sel {
+                drop_atoms.push(a)
+                drop_names.push(c.lower_name.clone())
+            }
+        }
+    }
+    if drop_atoms.is_empty() { return false }
+    for a in drop_atoms {
+        let _ = state.classes_by_atom.remove(a)
+    }
+    for n in drop_names {
+        let _ = state.atoms_by_lower_name.remove(n)
+    }
+    true
+}
+
+/// Mark or unmark a GDI handle as a system object protected from `DeleteObject`.
+pub fn t4_set_system_gdi_object(mut gdi: Gdi32State, h: u64, is_sys: bool) {
+    if h == 0u64 { return }
+    if is_sys {
+        let _ = gdi.system_objs.insert(h)
+    } else {
+        let _ = gdi.system_objs.remove(h)
+    }
+}
+
+/// Return `true` when `h` is marked as an undeletable GDI system object.
+pub fn t4_is_system_gdi_object(gdi: Gdi32State, h: u64) -> bool {
+    gdi.system_objs.contains(h)
+}
+
+priv fn t4_default_sel() -> DcSelection {
+    DcSelection {
+        bitmap: HGDIOBJ_DEFAULT_BITMAP
+        pen: HGDIOBJ_DEFAULT_PEN
+        brush: HGDIOBJ_DEFAULT_BRUSH
+        font: HGDIOBJ_DEFAULT_FONT
+        hwnd: 0u64
+    }
+}
+
+/// Ensure a live `hdc` has a backing bitmap of at least `1x1` (up to `4096x4096`)
+/// matching requested `(w, h)` when it currently holds the default/null bitmap.
+pub fn t4_ensure_window_bitmap(
+    mut state: UserGdiAdvapiState,
+    hdc: u64,
+    w_in: i32,
+    h_in: i32,
+) -> bool {
+    if !state.gdi32.is_live_dc(hdc) {
+        return false
+    }
+    let sel = state.gdi32.dc_sel.lookup(hdc) ?? t4_default_sel()
+    let cur_hbm = sel.bitmap
+    if cur_hbm != 0u64 && cur_hbm != HGDIOBJ_DEFAULT_BITMAP {
+        if w_in <= 0i32 || h_in <= 0i32 {
+            return true
+        }
+        if resolve_bitmap_surface(state.gdi32, cur_hbm) is .Some(surf) {
+            let tw = std.num.clamp(w_in, 1i32, 4096i32).cast_unsigned()
+            let th = std.num.clamp(h_in, 1i32, 4096i32).cast_unsigned()
+            if surf.width == tw && surf.height == th {
+                return true
+            }
+        }
+    }
+    if w_in <= 0i32 || h_in <= 0i32 {
+        if sel.hwnd != 0u64 {
+            ensure_window_dc_surface(mut state, hdc)
+            return true
+        }
+        return false
+    }
+    let w = std.num.clamp(w_in, 1i32, 4096i32)
+    let h = std.num.clamp(h_in, 1i32, 4096i32)
+    let hbm = create_compatible_bitmap(mut state.gdi32, hdc, w, h)
+    if hbm == 0u64 {
+        return false
+    }
+    if sel.hwnd != 0u64 {
+        state.gdi32.hwnd_backbuf.insert(sel.hwnd, hbm)
+    }
+    sel.bitmap = hbm
+    state.gdi32.dc_sel.insert(hdc, sel)
+    true
+}
+
+/// Bind `hdc` to `hwnd` and lazily allocate `hwnd`'s backing window bitmap.
+pub fn t4_ensure_window_target(mut state: UserGdiAdvapiState, hwnd: u64, hdc: u64) -> bool {
+    if hwnd == 0u64 || !state.gdi32.is_live_dc(hdc) {
+        return false
+    }
+    if hwnd != HWND_DESKTOP_PSEUDO && !state.user32.is_live_window(hwnd) {
+        return false
+    }
+    let sel = state.gdi32.dc_sel.lookup(hdc) ?? t4_default_sel()
+    if sel.hwnd == 0u64 {
+        sel.hwnd = hwnd
+        state.gdi32.dc_sel.insert(hdc, sel)
+    }
+    ensure_window_dc_surface(mut state, hdc)
+    let after = state.gdi32.dc_sel.lookup(hdc) ?? t4_default_sel()
+    after.bitmap != 0u64 && after.bitmap != HGDIOBJ_DEFAULT_BITMAP
+}
+
+/// Return `true` when `hdc` is a currently live DC handle.
+pub fn t4_is_live_dc(gdi: Gdi32State, hdc: u64) -> bool {
+    gdi.is_live_dc(hdc)
+}
+
+/// Return the effective screen rect of `hwnd` (or `.None` if unknown).
+pub fn t4_window_rect(state: UserGdiAdvapiState, hwnd: u64) -> Option<Rect> {
+    if hwnd != HWND_DESKTOP_PSEUDO && !state.user32.is_live_window(hwnd) {
+        return .None
+    }
+    effective_window_rect(state, hwnd)
+}
+
+/// Return the current display metrics `(width, height, dpi, refresh_hz)`.
+pub fn t4_display_info(state: UserGdiAdvapiState) -> (u32, u32, u32, u32) {
+    (state.display.width, state.display.height, state.display.dpi, state.display.refresh_hz)
+}
+
+/// Fill `[l, t, r, b)` on `hdc`'s backing surface with `colorref` (`0x00BBGGRR`).
+pub fn t4_fill_solid_rect(
+    mut state: UserGdiAdvapiState,
+    hdc: u64,
+    l: i32,
+    t: i32,
+    r: i32,
+    b: i32,
+    colorref: u32,
+) -> bool needs { port_guest_mem.GuestMemSys } {
+    if !state.gdi32.is_live_dc(hdc) || r <= l || b <= t {
+        return false
+    }
+    ensure_window_dc_surface(mut state, hdc)
+    let sel = state.gdi32.dc_sel.lookup(hdc) ?? t4_default_sel()
+    let .Some(surf) = resolve_bitmap_surface(state.gdi32, sel.bitmap) else {
+        return true
+    }
+    let x0 = std.num.max(l, 0i32).cast_unsigned()
+    let y0 = std.num.max(t, 0i32).cast_unsigned()
+    let x1 = std.num.min(std.num.max(r, 0i32).cast_unsigned(), surf.width)
+    let y1 = std.num.min(std.num.max(b, 0i32).cast_unsigned(), surf.height)
+    if x1 <= x0 || y1 <= y0 {
+        return true
+    }
+    let span = (x1 - x0).to_u64()
+    let row: Vec<u8> = Vec.with_capacity(span * 4u64)
+    let cr = (colorref & 0xFFu32).to_u8()
+    let cg = ((colorref >> 8u32) & 0xFFu32).to_u8()
+    let cb = ((colorref >> 16u32) & 0xFFu32).to_u8()
+    for _ in 0u64..span {
+        row.push(cb)
+        row.push(cg)
+        row.push(cr)
+        row.push(0xFFu8)
+    }
+    let y = y0
+    while y < y1 {
+        let _ = write_surface_row_span_bgra(mut state.gdi32, surf, y, x0, row.view_of())
+        y += 1u32
+    }
+    true
+}
+
+/// Draw a 1-pixel solid rectangle border `[l, t, r, b)` on `hdc`.
+pub fn t4_stroke_rect(
+    mut state: UserGdiAdvapiState,
+    hdc: u64,
+    l: i32,
+    t: i32,
+    r: i32,
+    b: i32,
+    colorref: u32,
+) -> bool needs { port_guest_mem.GuestMemSys } {
+    if !state.gdi32.is_live_dc(hdc) || r <= l || b <= t {
+        return false
+    }
+    let _ = t4_fill_solid_rect(mut state, hdc, l, t, r, t + 1i32, colorref)
+    let _ = t4_fill_solid_rect(mut state, hdc, l, b - 1i32, r, b, colorref)
+    let _ = t4_fill_solid_rect(mut state, hdc, l, t, l + 1i32, b, colorref)
+    let _ = t4_fill_solid_rect(mut state, hdc, r - 1i32, t, r, b, colorref)
+    true
+}
+
+/// Alpha-blend a top-down BGRA8 source image `(sw x sh)` onto `dest_dc` at `(dx, dy)`
+/// scaled/clipped to `(dw x dh)`.
+pub fn t4_blend_bgra_to_dc(
+    mut state: UserGdiAdvapiState,
+    dest_dc: u64,
+    dx: i32,
+    dy: i32,
+    dw: i32,
+    dh: i32,
+    src_bgra: [u8],
+    sw: u32,
+    sh: u32,
+) -> bool needs { port_guest_mem.GuestMemSys } {
+    if !state.gdi32.is_live_dc(dest_dc) || sw == 0u32 || sh == 0u32 || dw <= 0i32 || dh <= 0i32 {
+        return false
+    }
+    if src_bgra.len() < sw.to_u64() * sh.to_u64() * 4u64 {
+        return false
+    }
+    ensure_window_dc_surface(mut state, dest_dc)
+    let sel = state.gdi32.dc_sel.lookup(dest_dc) ?? t4_default_sel()
+    let .Some(surf) = resolve_bitmap_surface(state.gdi32, sel.bitmap) else {
+        return true
+    }
+    let copy_w = std.num.min(dw.cast_unsigned(), sw)
+    let copy_h = std.num.min(dh.cast_unsigned(), sh)
+    for sy in 0u32..copy_h {
+        let ty = dy.to_i64() + sy.to_i64()
+        if ty < 0i64 || ty >= surf.height.to_i64() { continue }
+        let .Some(dst_row) = read_surface_row_bgra(state.gdi32, surf, ty.cast_unsigned().to_u32()) else {
+            return false
+        }
+        let srow_off = sy.to_u64() * sw.to_u64() * 4u64
+        for sx in 0u32..copy_w {
+            let tx = dx.to_i64() + sx.to_i64()
+            if tx < 0i64 || tx >= surf.width.to_i64() { continue }
+            let so = srow_off + sx.to_u64() * 4u64
+            let a = src_bgra[so + 3u64].to_u32()
+            let doff = tx.cast_unsigned() * 4u64
+            if a == 255u32 {
+                dst_row[doff] = src_bgra[so]
+                dst_row[doff + 1u64] = src_bgra[so + 1u64]
+                dst_row[doff + 2u64] = src_bgra[so + 2u64]
+                dst_row[doff + 3u64] = 255u8
+            } else if a > 0u32 {
+                let inv = 255u32 - a
+                dst_row[doff] = ((src_bgra[so].to_u32() * a + dst_row[doff].to_u32() * inv) / 255u32).to_u8()
+                dst_row[doff + 1u64] = ((src_bgra[so + 1u64].to_u32() * a + dst_row[doff + 1u64].to_u32() * inv) / 255u32).to_u8()
+                dst_row[doff + 2u64] = ((src_bgra[so + 2u64].to_u32() * a + dst_row[doff + 2u64].to_u32() * inv) / 255u32).to_u8()
+                dst_row[doff + 3u64] = 255u8
+            }
+        }
+        let _ = write_surface_row_span_bgra(mut state.gdi32, surf, ty.cast_unsigned().to_u32(), 0u32, dst_row.view_of())
+    }
+    true
+}
+
+/// Composite visible top-level windows with backing bitmaps into a top-down BGRA8 buffer.
+pub fn t4_composite_desktop_bgra(
+    state: UserGdiAdvapiState,
+    left: i32,
+    top: i32,
+    w: u32,
+    h: u32,
+) -> Vec<u8> needs { port_guest_mem.GuestMemSys } {
+    let total = w.to_u64() * h.to_u64() * 4u64
+    let out: Vec<u8> = Vec.with_capacity(total)
+    for _ in 0u64..(w.to_u64() * h.to_u64()) {
+        out.push(0x20u8)
+        out.push(0x20u8)
+        out.push(0x20u8)
+        out.push(0xFFu8)
+    }
+    for hwnd in state.user32.live_hwnds.view_of() {
+        let .Some(win) = state.user32.get_window(hwnd) else { continue }
+        if win.is_message_only || (win.style & 0x1000_0000u32) == 0u32 { continue }
+        let .Some(r) = effective_window_rect(state, hwnd) else { continue }
+        let .Some(snap) = window_pixel_snapshot(state, hwnd) else { continue }
+        for sy in 0u32..snap.height {
+            let dy = r.top.to_i64() + sy.to_i64() - top.to_i64()
+            if dy < 0i64 || dy >= h.to_i64() { continue }
+            for sx in 0u32..snap.width {
+                let dx = r.left.to_i64() + sx.to_i64() - left.to_i64()
+                if dx < 0i64 || dx >= w.to_i64() { continue }
+                let so = sy.to_u64() * snap.stride_bytes.to_u64() + sx.to_u64() * 4u64
+                let doff = (dy.cast_unsigned() * w.to_u64() + dx.cast_unsigned()) * 4u64
+                out[doff] = snap.bgra[so]
+                out[doff + 1u64] = snap.bgra[so + 1u64]
+                out[doff + 2u64] = snap.bgra[so + 2u64]
+                out[doff + 3u64] = 0xFFu8
+            }
+        }
+    }
+    out
+}
+
+/// Blit a live `hwnd`'s backing bitmap (if any) directly onto `dest_dc` at `(0, 0)`.
+pub fn t4_blit_window_to_dc(
+    mut state: UserGdiAdvapiState,
+    hwnd: u64,
+    dest_dc: u64,
+) -> bool needs { port_guest_mem.GuestMemSys } {
+    if hwnd == 0u64 || !state.gdi32.is_live_dc(dest_dc) { return false }
+    if hwnd != HWND_DESKTOP_PSEUDO && !state.user32.is_live_window(hwnd) { return false }
+    let .Some(snap) = window_pixel_snapshot(state, hwnd) else { return true }
+    t4_blend_bgra_to_dc(
+        mut state,
+        dest_dc,
+        0i32,
+        0i32,
+        snap.width.cast_signed(),
+        snap.height.cast_signed(),
+        snap.bgra.view_of(),
+        snap.width,
+        snap.height,
+    )
+}

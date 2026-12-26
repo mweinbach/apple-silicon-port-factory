@@ -153,6 +153,7 @@ pub struct Gdi32State {
     priv brushes: win32_rt_base.HandleTable<BrushObj>
     priv fonts: Set<u64>
     priv icons: win32_rt_base.HandleTable<IconObj>
+    priv system_objs: Set<u64>
 }
 
 /// Create an empty `Gdi32State`.
@@ -170,6 +171,7 @@ pub fn Gdi32State.new() -> Gdi32State {
         brushes: win32_rt_base.HandleTable.new()
         fonts: Set.new()
         icons: win32_rt_base.HandleTable.new()
+        system_objs: Set.new()
     }
 }
 
@@ -430,6 +432,7 @@ pub fn delete_object(mut state: Gdi32State, ho: u64) -> i32 {
     if ho >= HGDIOBJ_STOCK_BASE && ho < HGDIOBJ_STOCK_BASE + 256u64 {
         return WIN32_TRUE
     }
+    if state.system_objs.contains(ho) { return WIN32_TRUE }
     if untag_handle(ho, HBITMAP_HANDLE_TAG) is .Some(raw) {
         return match (try state.bitmaps.close(raw)) {
             .Ok(_) => {
