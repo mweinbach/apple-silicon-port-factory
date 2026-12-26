@@ -3522,32 +3522,7 @@ priv fn dispatch_ext_core_crypto(
             finish_opt_u64(h, target, res)
         }
         .Net(va) => {
-            if try_forward_wininet_end_session(h, va, rcx, rdx, r8, r9) is .Some(fwd_rax) {
-                return .Continue { rax: fwd_rax }
-            }
-            let st = match std.sync.Shared.with(ext.inner, { ex_h => take_lazy(ex_h.net) }) {
-                .Ready(s) => move s
-                .Init => win32_net.NetState.new()
-                .Busy => return reentrant_busy_action(h, "win32-net")
-            }
-            let online = with_meta(h) { mut m => m.net_online }
-            let res = if online {
-                provide {
-                    win32_net.HttpTransport.System,
-                    win32_net.DnsResolver.System,
-                } {
-                    win32_net.dispatch_net_id(mut st, va, rcx, rdx, r8, r9, rsp)
-                }
-            } else {
-                provide {
-                    win32_net.HttpTransport.Offline,
-                    win32_net.DnsResolver.Offline,
-                } {
-                    win32_net.dispatch_net_id(mut st, va, rcx, rdx, r8, r9, rsp)
-                }
-            }
-            put_ext_lazy_with(ext, move st) { ex_h, sg_h => put_lazy_staged(ex_h.net, sg_h) }
-            finish_opt_u64(h, target, res)
+            return dispatch_net_w25(h, ext, target, va, rcx, rdx, r8, r9, rsp)
         }
         .Wldap32(va) => {
             let st = match std.sync.Shared.with(ext.inner, { ex_h => take_lazy(ex_h.wldap32) }) {
@@ -3644,6 +3619,9 @@ priv fn dispatch_ext_core_sys(
             finish_opt_u64(h, target, res)
         }
         .SystemMisc(va) => {
+            if try_dispatch_system_misc_urlmon_w25(h, va, rcx, rdx, r8, r9, rsp) is .Some(act) {
+                return act
+            }
             let ism_base = win32_system_misc.VTBL_IINETSECMGR_BASE
             let ism_count = win32_system_misc.IINTERNETSECURITYMANAGER_VTABLE_SLOTS.to_u64()
             if va >= ism_base && va < ism_base + ism_count * BAND_STRIDE

@@ -1,0 +1,96 @@
+// SPDX-License-Identifier: LGPL-2.1-or-later
+// Derived from crates/win32-rt/src/misc/wininet.rs (Wave 25 internal runner
+// dispatch tokens inside slot `0x66`, not registered in `DllRegistry`).
+namespace win32_wininet_ext
+
+/// Internal (unregistered) host-bridge token base inside the `0x66` band.
+pub const INTERNAL_W25_BASE: u64 = DISPATCH_BASE + 0x000F_0000u64
+/// Number of internal host-bridge tokens (`0` = open+commit cache, `1` = release lease).
+pub const INTERNAL_W25_COUNT: u64 = 2u64
+
+/// Decode an internal Wave 25 host-bridge token (`0..INTERNAL_W25_COUNT`).
+pub fn internal_w25_id(va: u64) -> Option<u64> {
+    if va < INTERNAL_W25_BASE { return .None }
+    let delta = va - INTERNAL_W25_BASE
+    if (delta % DISPATCH_STRIDE) != 0u64 { return .None }
+    let id = delta / DISPATCH_STRIDE
+    if id >= INTERNAL_W25_COUNT { return .None }
+    .Some(id)
+}
+
+priv fn dispatch_internal_w25(
+    mut st: WininetExtState,
+    id: u64,
+    a: Win64Args,
+) -> Option<u64> needs { port_guest_mem.GuestMemSys, WininetExtHost } {
+    if id == 0u64 {
+        // (url_va, wide_flag, out_buf_va, out_cap, out_need_va) -> Win32 status (0 = OK).
+        // Packed layout in `out_buf_va`:
+        //   [0..8]   lease_id (u64 LE)
+        //   [8..12]  status_code (u32 LE)
+        //   [12..16] path_len (u32 LE)
+        //   [16..20] header_len (u32 LE)
+        //   [20..24] body_len (u32 LE)
+        //   [24..]   path bytes, header bytes, body bytes
+        let url_va = a.rcx
+        let wide = a.rdx != 0u64
+        let out_va = a.r8
+        let out_cap = a.r9
+        let need_va = a.arg(4u64)
+        if url_va == 0u64 { return .Some(ERROR_INVALID_PARAMETER.to_u64()) }
+        let url = match guest_text_bounded(url_va, wide, 4096u64) {
+            .Ok(s) => move s
+            .Err(c) => return .Some(c.to_u64())
+        }
+        let cached = match cached_response_open(mut st, url) {
+            .Ok(c) => move c
+            .Err(e) => return .Some(e.to_u64())
+        }
+        let status_code = match parse_cached_http_response(cached.header.view_of(), cached.body.len()) {
+            .Ok((sc, _)) => sc
+            .Err(e) => {
+                lease_release(mut st, cached.lease_id)
+                return .Some(e.to_u64())
+            }
+        }
+        let path_bytes = std.bytes.of_str(cached.path)
+        let total = 24u64 + path_bytes.len() + cached.header.len() + cached.body.len()
+        if need_va != 0u64 {
+            let _ = guest_wr_u64(need_va, total)
+        }
+        if out_va == 0u64 || out_cap < total || !is_accessible(out_va, total, true) {
+            lease_release(mut st, cached.lease_id)
+            return .Some(ERROR_INSUFFICIENT_BUFFER.to_u64())
+        }
+        if lease_commit(mut st, cached.lease_id, false, cached.header_gen) is .Err(e) {
+            lease_release(mut st, cached.lease_id)
+            return .Some(e.to_u64())
+        }
+        let _ = guest_wr_u64(out_va + 0u64, cached.lease_id)
+        let _ = guest_wr_u32(out_va + 8u64, status_code.to_u32())
+        let _ = guest_wr_u32(out_va + 12u64, path_bytes.len().to_u32())
+        let _ = guest_wr_u32(out_va + 16u64, cached.header.len().to_u32())
+        let _ = guest_wr_u32(out_va + 20u64, cached.body.len().to_u32())
+        let off = out_va + 24u64
+        if !path_bytes.is_empty() {
+            let _ = (try port_guest_mem.write_from(off, path_bytes.view_of())).is_ok()
+            off += path_bytes.len()
+        }
+        if !cached.header.is_empty() {
+            let _ = (try port_guest_mem.write_from(off, cached.header.view_of())).is_ok()
+            off += cached.header.len()
+        }
+        if !cached.body.is_empty() {
+            let _ = (try port_guest_mem.write_from(off, cached.body.view_of())).is_ok()
+        }
+        return .Some(0u64)
+    }
+    if id == 1u64 {
+        // (lease_id) -> 0
+        if a.rcx != 0u64 {
+            lease_release(mut st, a.rcx)
+        }
+        return .Some(0u64)
+    }
+    .None
+}

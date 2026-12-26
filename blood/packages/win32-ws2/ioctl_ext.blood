@@ -6,9 +6,11 @@
 /// and `WSAProviderConfigChange` watch state for `win32_ws2`.
 namespace win32_ws2
 
-// Dedicated top-byte handle tag `0x79` ('y') for `WSAProviderConfigChange`
-// watches, disjoint from `WSA_EVENT_HANDLE_TAG` (`0x77`) and all other tags.
-priv const WATCH_HANDLE_TAG: u64 = 0x7900_0000_0000_0000u64
+/// Dedicated top-byte handle tag `0x79` ('y') for `WSAProviderConfigChange`
+/// watches, disjoint from `WSA_EVENT_HANDLE_TAG` (`0x77`) and all other tags.
+pub const WATCH_HANDLE_TAG: u64 = 0x7900_0000_0000_0000u64
+/// Singleton synthetic NSI device handle for `NotifyAddrChange` IOCP binding.
+pub const NSI_WATCH_HANDLE: u64 = 0x7A00_0000_0000_0001u64
 priv const DEFAULT_BLOCKING_HOOK_SENTINEL: u64 = 0xFFFF_7F00_5753_0001u64
 priv const WSAEWOULDBLOCK_CODE: u32 = 10035u32
 
@@ -24,8 +26,18 @@ priv struct BlockingHookSlot {
 priv struct PendingWatchOp {
     handle: u64
     tid: u64
+    win32_tid: u32
     ov_va: u64
     completion_va: u64
+}
+
+/// Completed or cancelled overlapped watch entry requiring a 4-arg guest APC.
+@derive(Copy, Eq, Show)
+pub struct WatchApcEntry {
+    pub win32_tid: u32
+    pub completion_va: u64
+    pub wsa_err: u32
+    pub ov_va: u64
 }
 
 /// Auxiliary state stored inline on `Ws2State` (zero new TLS/global slots).
@@ -36,6 +48,10 @@ priv struct Ws2ExtState {
     default_blocking_hook: u64
     next_watch_id: u64
     config_watches: Set<u64>
+    nsi_active: bool
+    apc_thunk_page: u64
+    dns_cb_depth: u32
+    wsa_cleanup_tid: u64
     pending_watches: Vec<PendingWatchOp>
 }
 
@@ -47,6 +63,10 @@ priv fn ws2_ext_state_new() -> Ws2ExtState {
         default_blocking_hook: DEFAULT_BLOCKING_HOOK_SENTINEL
         next_watch_id: 1u64
         config_watches: Set.new()
+        nsi_active: false
+        apc_thunk_page: 0u64
+        dns_cb_depth: 0u32
+        wsa_cleanup_tid: 0u64
         pending_watches: Vec.new()
     }
 }
@@ -59,14 +79,18 @@ priv fn cleanup_ext_state(mut st: Ws2State) needs { port_guest_mem.GuestMemSys }
     st.ext.blocking_gen += 1u64
     st.ext.blocking_hooks = Map.new()
     st.ext.open_type = Map.new()
-    // Final `WSACleanup` aborts pending notification `OVERLAPPED`s silently.
-    // Watch handles remain owned by the caller until `CloseHandle`.
+    // Final `WSACleanup` aborts pending notification `OVERLAPPED`s silently
+    // (preserving NSI IP-helper watches, which do not belong to Winsock).
     let pending = std.mem.replace(mut st.ext.pending_watches, Vec.new())
+    let kept_nsi: Vec<PendingWatchOp> = []
     for op in pending {
-        if op.ov_va != 0u64 {
+        if op.handle == NSI_WATCH_HANDLE {
+            kept_nsi.push(op)
+        } else if op.ov_va != 0u64 {
             write_overlapped_status(op.ov_va, OV_STATUS_CANCELLED, 0u64)
         }
     }
+    st.ext.pending_watches = move kept_nsi
 }
 
 // ---------------------------------------------------------------------------
@@ -338,6 +362,7 @@ pub fn Ws2State.wsa_ioctl_mut(
         st.ext.pending_watches.push(PendingWatchOp {
             handle: sock
             tid: current_tid_key()
+            win32_tid: 0u32
             ov_va: overlapped_va
             completion_va: 0u64
         })
@@ -379,6 +404,15 @@ pub fn Ws2State.enter_blocking_call(mut st: Ws2State) -> Option<u64> needs { por
         gen: slot.gen, hook_fn: slot.hook_fn, active: true, cancelled: false,
     })
     .Some(slot.hook_fn)
+}
+
+/// Return `true` iff the current thread's active blocking call was cancelled.
+pub fn Ws2State.is_blocking_cancelled(st: Ws2State) -> bool needs { port_guest_mem.GuestMemSys } {
+    if st.ext.blocking_hooks.get_cloned(current_tid_key()) is .Some(slot) {
+        slot.gen == st.ext.blocking_gen && slot.active && slot.cancelled
+    } else {
+        false
+    }
 }
 
 /// Exit a blocking call on the current thread; returns `true` iff cancelled.
@@ -491,27 +525,66 @@ pub fn Ws2State.wsa_provider_config_change_mut(
         cur
     }
     if overlapped_va == 0u64 { return fail_wsa(WSAEOPNOTSUPP) }
-    if completion_va != 0u64 { return fail_wsa(WSAEOPNOTSUPP) }
     reset_wsa_event_if_owned(st, overlapped_va)
     write_overlapped_status(overlapped_va, OV_STATUS_PENDING, 0u64)
     st.ext.pending_watches.push(PendingWatchOp {
         handle: watch
         tid: current_tid_key()
+        win32_tid: 0u32
         ov_va: overlapped_va
         completion_va
     })
     fail_wsa(WSA_IO_PENDING)
 }
 
-/// Cancel pending overlapped notifications on `handle` (socket or watch handle)
-/// for `CancelIo` (`ex == false`) / `CancelIoEx` (`ex == true`) integration.
-pub fn Ws2State.cancel_io_watch(
+/// Record the caller's Win32 thread ID on the most recent pending watch for `ov_va`.
+pub fn Ws2State.set_pending_watch_win32_tid(mut st: Ws2State, ov_va: u64, win32_tid: u32) {
+    if ov_va == 0u64 || win32_tid == 0u32 { return }
+    let i = st.ext.pending_watches.len()
+    while i > 0u64 {
+        i -= 1u64
+        if st.ext.pending_watches[i].ov_va == ov_va && st.ext.pending_watches[i].win32_tid == 0u32 {
+            let op = st.ext.pending_watches[i]
+            st.ext.pending_watches[i] = PendingWatchOp {
+                handle: op.handle, tid: op.tid, win32_tid, ov_va: op.ov_va, completion_va: op.completion_va,
+            }
+            return
+        }
+    }
+}
+
+/// Return the cached per-runner W^X 4-arg WS2 APC thunk page VA (`0` if unallocated).
+pub fn Ws2State.apc_thunk_page(st: Ws2State) -> u64 { st.ext.apc_thunk_page }
+
+/// Cache the per-runner W^X 4-arg WS2 APC thunk page VA.
+pub fn Ws2State.set_apc_thunk_page(mut st: Ws2State, va: u64) { st.ext.apc_thunk_page = va }
+
+/// Register a pending NSI overlapped watch under the singleton `NSI_WATCH_HANDLE`.
+pub fn Ws2State.register_nsi_watch(mut st: Ws2State, ov_va: u64) -> u64 needs { port_guest_mem.GuestMemSys } {
+    st.ext.nsi_active = true
+    if ov_va != 0u64 {
+        st.ext.pending_watches.push(PendingWatchOp {
+            handle: NSI_WATCH_HANDLE
+            tid: current_tid_key()
+            win32_tid: 0u32
+            ov_va
+            completion_va: 0u64
+        })
+    }
+    NSI_WATCH_HANDLE
+}
+
+/// Cancel pending overlapped notifications on `handle` (socket, watch, or NSI
+/// device handle), returning `None` if `handle` is not owned, or
+/// `.Some((any_cancelled, apcs_to_queue))`.
+pub fn Ws2State.cancel_io_watch_apcs(
     mut st: Ws2State,
     handle: u64,
     overlapped_va: u64,
     ex: bool,
-) -> Option<bool> needs { port_guest_mem.GuestMemSys, EventSignaler, Ws2IocpHook } {
-    if !st.sockets.contains(handle) && !st.ext.config_watches.contains(handle) {
+) -> Option<(bool, Vec<WatchApcEntry>)> needs { port_guest_mem.GuestMemSys, EventSignaler, Ws2IocpHook } {
+    let is_nsi = handle == NSI_WATCH_HANDLE && st.ext.nsi_active
+    if !st.sockets.contains(handle) && !st.ext.config_watches.contains(handle) && !is_nsi {
         return .None
     }
     let tid = current_tid_key()
@@ -525,11 +598,51 @@ pub fn Ws2State.cancel_io_watch(
         if hit { cancelled.push(op) } else { kept.push(op) }
     }
     st.ext.pending_watches = move kept
-    if cancelled.is_empty() { return .Some(false) }
+    if cancelled.is_empty() { return .Some((false, [])) }
+    let apcs: Vec<WatchApcEntry> = []
     for op in cancelled {
-        complete_overlapped_st(st, op.handle, op.ov_va, OV_STATUS_CANCELLED, 0u32, false)
+        if op.completion_va != 0u64 {
+            write_overlapped_status(op.ov_va, OV_STATUS_CANCELLED, 0u64)
+            apcs.push(WatchApcEntry {
+                win32_tid: op.win32_tid
+                completion_va: op.completion_va
+                wsa_err: 995u32
+                ov_va: op.ov_va
+            })
+        } else {
+            complete_overlapped_st(st, op.handle, op.ov_va, OV_STATUS_CANCELLED, 0u32, false)
+        }
     }
-    .Some(true)
+    .Some((true, move apcs))
+}
+
+/// Cancel pending overlapped notifications on `handle` (socket or watch handle)
+/// for `CancelIo` (`ex == false`) / `CancelIoEx` (`ex == true`) integration.
+pub fn Ws2State.cancel_io_watch(
+    mut st: Ws2State,
+    handle: u64,
+    overlapped_va: u64,
+    ex: bool,
+) -> Option<bool> needs { port_guest_mem.GuestMemSys, EventSignaler, Ws2IocpHook } {
+    match st.cancel_io_watch_apcs(handle, overlapped_va, ex) {
+        .Some((hit, _)) => .Some(hit)
+        .None => .None
+    }
+}
+
+/// Close a `WSAProviderConfigChange` watch handle, returning cancelled APCs.
+pub fn Ws2State.close_config_watch_apcs(
+    mut st: Ws2State,
+    handle: u64,
+) -> Option<Vec<WatchApcEntry>> needs { port_guest_mem.GuestMemSys, EventSignaler, Ws2IocpHook } {
+    if !st.ext.config_watches.contains(handle) { return .None }
+    let apcs = match st.cancel_io_watch_apcs(handle, 0u64, true) {
+        .Some((_, v)) => move v
+        .None => []
+    }
+    let _ = st.ext.config_watches.remove(handle)
+    let _ = st.iocp_assoc.remove(handle)
+    .Some(move apcs)
 }
 
 /// Close a `WSAProviderConfigChange` watch handle, aborting pending waits.
@@ -560,4 +673,20 @@ pub fn Ws2State.publish_provider_config_change(
         complete_overlapped_st(st, op.handle, op.ov_va, OV_STATUS_SUCCESS, 0u32, false)
     }
     n
+}
+
+pub fn Ws2State.set_dns_cb_gate(mut st: Ws2State, enter: bool) {
+    if enter { st.ext.dns_cb_depth += 1u32 } else if st.ext.dns_cb_depth > 0u32 { st.ext.dns_cb_depth -= 1u32 }
+}
+
+pub fn Ws2State.is_dns_cb_active(st: Ws2State) -> bool { st.ext.dns_cb_depth > 0u32 }
+
+pub fn Ws2State.set_wsa_cleanup_tid(mut st: Ws2State, tid: u64) { st.ext.wsa_cleanup_tid = tid }
+
+pub fn Ws2State.take_wsa_cleanup_tid(mut st: Ws2State, tid: u64) -> bool {
+    if tid != 0u64 && st.ext.wsa_cleanup_tid == tid {
+        st.ext.wsa_cleanup_tid = 0u64
+        return true
+    }
+    false
 }

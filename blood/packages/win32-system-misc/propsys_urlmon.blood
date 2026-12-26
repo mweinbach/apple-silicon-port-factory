@@ -1737,6 +1737,9 @@ pub fn co_internet_parse_url(
         return E_INVALIDARG
     }
     let .Some(url) = guest_read_str_w(url_va) else { return E_INVALIDARG }
+    if action == PARSE_SECURITY_URL {
+        return co_internet_parse_security_url(url, .None, result_va, cch_result, out_cch_va)
+    }
     let parsed = match parse_url_action(url, action) {
         .Ok(s) => move s
         .Err(hr) => return hr
@@ -1824,11 +1827,7 @@ pub fn find_mime_from_data(
     out_mime_va: u64,
     reserved: u32,
 ) -> i32 needs { port_guest_mem.GuestMemSys } {
-    if out_mime_va == 0 {
-        return E_INVALIDARG
-    }
-    let _ = guest_write_u64(out_mime_va, 0u64)
-    if reserved != 0u32 {
+    if out_mime_va == 0 || reserved != 0u32 {
         return E_INVALIDARG
     }
     if buf_va == 0 && cb_size > 0u32 {
@@ -1839,13 +1838,25 @@ pub fn find_mime_from_data(
     }
     let url_opt: Option<str> = if url_va != 0 { guest_read_str_w(url_va) } else { .None }
     let proposed_opt: Option<str> = if proposed_va != 0 { guest_read_str_w(proposed_va) } else { .None }
-    let total = cb_size.to_u64()
-    let sample_len = if total > MAX_MIME_SNIFF_BYTES { MAX_MIME_SNIFF_BYTES } else { total }
-    let sample = Vec.zeroed_u8(sample_len)
-    if sample_len > 0 && !guest_read_exact(buf_va, mut sample.view_of_mut()) {
-        return E_INVALIDARG
+    let mime: str = if buf_va != 0 && cb_size > 0u32 {
+        let total = cb_size.to_u64()
+        let sample_len = if total > MAX_MIME_SNIFF_BYTES { MAX_MIME_SNIFF_BYTES } else { total }
+        let sample = Vec.zeroed_u8(sample_len)
+        if !guest_read_exact(buf_va, mut sample.view_of_mut()) {
+            return E_INVALIDARG
+        }
+        sniff_mime_urlmon(sample.view_of(), url_opt, proposed_opt)
+    } else if proposed_opt is .Some(p) {
+        strip_mime_params(p)
+    } else if buf_va != 0 {
+        // Explicit zero-length buffer never falls back to the URL extension.
+        return E_FAIL
+    } else if url_opt is .Some(u) {
+        let .Some(m) = mime_from_url_extension(u) else { return E_FAIL }
+        move m
+    } else {
+        return E_FAIL
     }
-    let mime = sniff_mime(sample.view_of(), total > sample_len, url_opt, proposed_opt)
     let .Some(ptr) = prop_alloc_wstr(mut state, mime) else { return E_OUTOFMEMORY }
     if guest_write_u64(out_mime_va, ptr) { S_OK } else { E_POINTER }
 }

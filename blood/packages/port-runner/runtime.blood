@@ -7472,6 +7472,16 @@ priv fn dispatch_kernel32_call_body(
         win32_rt_base.tls_set_last_error(win32_abi_core.ERROR_INVALID_HANDLE)
         return .Continue { rax: 0u64 }
     }
+    if id == win32_kernel32.EXP_CLOSE_HANDLE && is_ws2_watch_handle_w25(args.arg(0u64)) {
+        return .Continue { rax: close_ws2_watch_handle_w25(h, args.arg(0u64)).to_u64() }
+    }
+    if id == win32_kernel32.EXP_CANCEL_IO || id == win32_kernel32.EXP_CANCEL_IO_EX {
+        let is_ex = id == win32_kernel32.EXP_CANCEL_IO_EX
+        let ov_arg = if is_ex { args.arg(1u64) } else { 0u64 }
+        if try_cancel_ws2_or_nsi_io_w25(h, args.arg(0u64), ov_arg, is_ex) is .Some(ok) {
+            return .Continue { rax: ok.to_u64() }
+        }
+    }
     if id == win32_kernel32.EXP_DUPLICATE_HANDLE {
         let .Some(k32) = std.sync.Shared.with(h.inner) { ri_h => take_slot_mt(h, SLOT_K32, ri_h.k32) } else {
             return reentrant_busy_action(h, "kernel32 DuplicateHandle")

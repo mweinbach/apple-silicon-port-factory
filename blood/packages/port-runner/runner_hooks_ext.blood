@@ -678,7 +678,8 @@ priv layer RunnerWs2IocpHook(
         if ring_opt is .Some(ring_va) {
             defer win32_kernel32.iocp_release_ring(ring_va)
             let prev_err = win32_rt_base.tls_get_last_error()
-            let _ = win32_kernel32.post_queued_completion_status_unlocked(ring_va, bytes, key, overlapped_va)
+            let nt_status = if overlapped_va != 0u64 { port_guest_mem.GuestMemSys.rd_u32(overlapped_va) } else { 0u32 }
+            let _ = win32_kernel32.iocp_ring_push_status(ring_va, bytes, nt_status, key, overlapped_va)
             win32_rt_base.tls_set_last_error(prev_err)
         }
     }

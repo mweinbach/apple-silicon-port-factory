@@ -247,8 +247,13 @@ priv layer WaveWinsockExtHost(
     fn reset_event(h_event: u64) { nb_event_reset(h_event) }
     fn set_event(h_event: u64) { let _ = nb_event_set(h_event) }
     fn validate_iocp(h_port: u64) -> bool { nb_handle_kind(h_port) == .Some(NB_HANDLE_OTHER) }
-    fn post_iocp(h_port: u64, bytes: u32, key: u64, overlapped: u64, _status: u64) {
-        let _ = nb_fwd(port_wave_abi.WAVE_OP_IOCP_OP, 1u64, [h_port, bytes.to_u64(), key, overlapped])
+    fn post_iocp(h_port: u64, bytes: u32, key: u64, overlapped: u64, status: u64) {
+        let rep = port_wave_abi.WaveHostRep.zero()
+        let packed = bytes.to_u64() | ((status & 0xFFFF_FFFFu64) << 32u32)
+        let rc = nb_op(port_wave_abi.WAVE_OP_WS2_SOCKET_OP, 22u64, h_port, packed, key, overlapped, mut rep)
+        if rc != port_wave_abi.WAVE_HOST_OK {
+            let _ = nb_fwd(port_wave_abi.WAVE_OP_IOCP_OP, 1u64, [h_port, bytes.to_u64(), key, overlapped])
+        }
     }
     fn validate_apc_thread() -> Option<u64> { nb_w25_ws2_validate_apc_thread() }
     fn queue_io_apc(tt: u64, r: u64, e: u32, b: u32, ov: u64, res: u32) {
@@ -392,6 +397,8 @@ priv layer WaveDnsapiExtHost: win32_dnsapi_ext.DnsapiExtHost needs {
     fn call_guest8(
         fn_va: u64, a0: u64, a1: u64, a2: u64, a3: u64, a4: u64, a5: u64, a6: u64, a7: u64,
     ) -> Option<u64> {
+        w25_dns_cb_gate(true)
+        defer w25_dns_cb_gate(false)
         nb_call_guest(fn_va, [a0, a1, a2, a3, a4, a5, a6, a7])
     }
     fn unix_time_secs() -> u64 {
@@ -569,6 +576,8 @@ priv layer WaveDnsapiExtHost: win32_dnsapi_ext.DnsapiExtHost needs {
         0u32
     }
     fn scm_control_service(service_name: str, control_code: u32) -> u32 {
+        w25_dns_cb_gate(true)
+        defer w25_dns_cb_gate(false)
         let .Some(hscm) = nb_call_dll("advapi32.dll", "OpenSCManagerW", [0u64, 0u64, 1u64]) else {
             return NB_ERR_SERVICE_NOT_ACTIVE
         }

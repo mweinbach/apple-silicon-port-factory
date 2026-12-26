@@ -356,10 +356,21 @@ priv layer WaveNetApi32CoreHost(
         nb_create_security_object(aces, owner_sid, group_sid, generic_mapping)?
     }
     fn delete_security_object(sd_ptr_va: u64) -> i32 {
+        let saved_le = win32_rt_base.tls_get_last_error()
+        let lrep = port_wave_abi.WaveHostRep.zero()
+        let has_host_le = nb_op(port_wave_abi.WAVE_OP_LAST_ERROR_GET_SET, 0u64, 0u64, 0u64, 0u64, 0u64, mut lrep) == port_wave_abi.WAVE_HOST_OK
+        let saved_host_le = lrep.r0
+        defer {
+            win32_rt_base.tls_set_last_error(saved_le)
+            if has_host_le {
+                let srep = port_wave_abi.WaveHostRep.zero()
+                let _ = nb_op(port_wave_abi.WAVE_OP_LAST_ERROR_GET_SET, 1u64, saved_host_le, 0u64, 0u64, 0u64, mut srep)
+            }
+        }
         let rep = port_wave_abi.WaveHostRep.zero()
-        let rc = nb_call_dll_rep("advapi32.dll", "DestroyPrivateObjectSecurity", [sd_ptr_va], mut rep)
+        let rc = nb_call_dll_rep("ntdll.dll", "RtlDeleteSecurityObject", [sd_ptr_va], mut rep)
         if rc != port_wave_abi.WAVE_HOST_OK { return NB_STATUS_NOT_IMPLEMENTED }
-        if rep.r0 != 0u64 { 0i32 } else { 0xC000_000Du32.cast_signed() }
+        nb_lo32(rep.r0).cast_signed()
     }
     fn access_check_thread_token(
         sd_va: u64,

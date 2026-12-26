@@ -1,0 +1,452 @@
+// SPDX-License-Identifier: MIT OR Apache-2.0
+/// Wave 25 host-bridge helpers for `win32_net` (`0x1804` WinINet/WinHTTP
+/// state operations, cached-response request creation, and WinINet handle
+/// creation/closing lifecycle notifications).
+namespace win32_net
+
+/// Unregistered internal dispatch base inside the `"NET"` synthetic range,
+/// used by `port-runner` to call `NetState` operations from `0x1804`.
+pub const NET_INTERNAL_W25_BASE: u64 = 0xFFFF_4E45_540F_0000u64
+
+priv const ERROR_NEGATIVE_SEEK: u32 = 131u32
+priv const ERROR_ARITHMETIC_OVERFLOW: u32 = 534u32
+priv const ERROR_INTERNET_ITEM_NOT_FOUND: u32 = 12028u32
+priv const INTERNET_STATUS_HANDLE_CREATED: u32 = 60u32
+priv const INTERNET_STATUS_HANDLE_CLOSING: u32 = 70u32
+
+/// Deferred WinINet status callback to invoke after releasing `ext.net`.
+@derive(Copy, Eq, Show)
+pub struct NetCallbackNotice {
+    pub cb_va: u64
+    pub handle: u64
+    pub context: u64
+    pub status: u32
+    pub object: u64
+}
+
+@overflow(wrap)
+priv fn net_wrap_neg_u64(x: u64) -> u64 { 0u64 - x }
+
+priv fn net_remove_live_handle(mut state: NetState, handle: u64) {
+    let i: u64 = 0u64
+    while i < state.live_handles.len() {
+        if state.live_handles[i] == handle {
+            let last = state.live_handles.len() - 1u64
+            if i != last {
+                state.live_handles[i] = state.live_handles[last]
+            }
+            let _ = (try state.live_handles.pop()).is_ok()
+            return
+        }
+        i += 1u64
+    }
+}
+
+priv fn write_guest_str_bytes_with_nul(
+    buf_va: u64,
+    len_va: u64,
+    text: str,
+    wide: bool,
+) -> Result<(), u32> needs { port_guest_mem.GuestMemSys } {
+    let .Some(cap_u32) = guest_rd_u32(len_va) else { return .Err(ERROR_INVALID_PARAMETER) }
+    if buf_va == 0 && cap_u32 > 0 { return .Err(ERROR_INVALID_PARAMETER) }
+    let encoded_z = encode_text_z(text, wide)
+    let required = encoded_z.len()
+    if required > std.u32.MAX.to_u64() { return .Err(ERROR_NOT_ENOUGH_MEMORY) }
+    if buf_va == 0 || cap_u32.to_u64() < required {
+        let _ = guest_wr_u32(len_va, required.to_u32())
+        return .Err(ERROR_INSUFFICIENT_BUFFER)
+    }
+    if !guest_write_slice(buf_va, encoded_z.view_of()) {
+        return .Err(ERROR_INVALID_PARAMETER)
+    }
+    let _ = guest_wr_u32(len_va, required.to_u32())
+    .Ok(())
+}
+
+/// Seek the cached/buffered response cursor on a WinINet request handle.
+pub fn NetState.seek_wininet_response(
+    mut state: NetState,
+    request: u64,
+    dist_lo: i32,
+    has_high: bool,
+    dist_hi: i32,
+    method: u32,
+) -> Result<u64, u32> {
+    let raw = resolve_handle(state, request, .WinInet, .Some(.Request))?
+    let delta: i64 = if has_high {
+        let lo_u = dist_lo.cast_unsigned().to_u64()
+        let hi_u = dist_hi.cast_unsigned().to_u64()
+        ((hi_u << 32u32) | lo_u).cast_signed()
+    } else {
+        dist_lo.to_i64()
+    }
+    let .Some(res) = state.handles.get_mut(raw, { (mut obj: NetObject) -> Result<u64, u32> =>
+        if obj.phase != .ResponseReady {
+            return .Err(ERROR_INTERNET_INCORRECT_HANDLE_STATE)
+        }
+        let base_u: u64 = if method == 0u32 {
+            0u64
+        } else if method == 1u32 {
+            obj.response_cursor
+        } else if method == 2u32 {
+            obj.response_body.len()
+        } else {
+            return .Err(ERROR_INVALID_PARAMETER)
+        }
+        let next_u: u64 = if delta < 0i64 {
+            let neg = net_wrap_neg_u64(delta.cast_unsigned())
+            if neg > base_u { return .Err(ERROR_NEGATIVE_SEEK) }
+            base_u - neg
+        } else {
+            let add = delta.cast_unsigned()
+            let .Some(sum) = checked_add64(base_u, add) else { return .Err(ERROR_ARITHMETIC_OVERFLOW) }
+            if sum > 0x7FFF_FFFF_FFFF_FFFFu64 { return .Err(ERROR_ARITHMETIC_OVERFLOW) }
+            sum
+        }
+        if !has_high && next_u > 0xFFFF_FFFFu64 {
+            return .Err(ERROR_ARITHMETIC_OVERFLOW)
+        }
+        obj.response_cursor = next_u
+        .Ok(next_u)
+    }) else {
+        return .Err(ERROR_INVALID_HANDLE)
+    }
+    res
+}
+
+/// Set the WinINet status callback VA on `handle`, returning the previous VA.
+pub fn NetState.set_wininet_callback(
+    mut state: NetState,
+    handle: u64,
+    callback: u64,
+) -> Result<u64, u32> {
+    let raw = resolve_handle(state, handle, .WinInet, .None)?
+    let .Some(prev) = state.handles.get_mut(raw, { (mut obj: NetObject) -> u64 =>
+        let p = obj.status_callback_va
+        obj.status_callback_va = callback
+        p
+    }) else {
+        return .Err(ERROR_INVALID_HANDLE)
+    }
+    .Ok(prev)
+}
+
+/// Return the attached `FROM_CACHE` lease ID for `request`, if any.
+pub fn NetState.request_cache_lease_id(state: NetState, request: u64) -> Result<u64, u32> {
+    let raw = resolve_handle(state, request, .WinInet, .Some(.Request))?
+    let .Some(obj) = state.handles.get(raw) else { return .Err(ERROR_INVALID_HANDLE) }
+    if obj.cache_lease_id == 0u64 { .Err(ERROR_INVALID_HANDLE) } else { .Ok(obj.cache_lease_id) }
+}
+
+/// Begin (or roll back) a staged `HttpSendRequestEx` upload on `request`.
+pub fn NetState.stage_wininet_request(
+    mut state: NetState,
+    request: u64,
+    total_len: u64,
+    context: u64,
+    rollback: bool,
+) -> Result<(), u32> {
+    let raw = resolve_handle(state, request, .WinInet, .Some(.Request))?
+    let .Some(res) = state.handles.get_mut(raw, { (mut obj: NetObject) -> Result<(), u32> =>
+        if rollback {
+            obj.staged = false
+            obj.expected_total_length = 0u64
+            obj.phase = .Created
+            obj.request_body = Vec.new()
+            return .Ok(())
+        }
+        if obj.staged || obj.phase != .Created {
+            return .Err(ERROR_INTERNET_INCORRECT_HANDLE_STATE)
+        }
+        obj.staged = true
+        obj.expected_total_length = total_len
+        obj.phase = .Sending
+        if context != 0u64 { obj.context_value = context }
+        .Ok(())
+    }) else {
+        return .Err(ERROR_INVALID_HANDLE)
+    }
+    res
+}
+
+/// Finish a staged `HttpSendRequestEx` upload on `request`.
+pub fn NetState.end_wininet_request(mut state: NetState, request: u64) -> Result<u64, u32> {
+    let raw = resolve_handle(state, request, .WinInet, .Some(.Request))?
+    let .Some(res) = state.handles.get_mut(raw, { (mut obj: NetObject) -> Result<u64, u32> =>
+        if !obj.staged { return .Err(ERROR_INTERNET_INCORRECT_HANDLE_STATE) }
+        let total = obj.expected_total_length
+        obj.staged = false
+        .Ok(total)
+    }) else {
+        return .Err(ERROR_INVALID_HANDLE)
+    }
+    res
+}
+
+/// Validate a WinHTTP WebSocket upgrade handle (`WinHttpWebSocketCompleteUpgrade`).
+pub fn NetState.winhttp_check_upgrade_state(state: NetState, request: u64) -> u32 {
+    let raw = match resolve_handle(state, request, .WinHttp, .Some(.Request)) {
+        .Ok(r) => r
+        .Err(c) => return c
+    }
+    let .Some(obj) = state.handles.get(raw) else { return ERROR_INVALID_HANDLE }
+    if !obj.upgrade_websocket || obj.phase != .ResponseReady || obj.response_status != 101u16 {
+        return ERROR_WINHTTP_INCORRECT_HANDLE_STATE
+    }
+    ERROR_NOT_SUPPORTED
+}
+
+/// Inspect a `WinHttpSession` handle for `win32-winhttp-ext` (`lookup_handle`).
+pub fn NetState.winhttp_lookup_session(state: NetState, handle: u64) -> Option<(u64, u32, u64, bool)> {
+    let raw = resolve_handle(state, handle, .WinHttp, .Some(.Session)).ok()?
+    let obj = state.handles.get(raw)?
+    .Some((obj.status_callback_va, obj.status_callback_flags, obj.context_value, obj.is_async))
+}
+
+/// Return the `INTERNET_STATUS_HANDLE_CREATED` notice for a newly created WinINet child.
+pub fn NetState.peek_created_callback(state: NetState, child_h: u64, req_ctx: u64) -> Option<NetCallbackNotice> {
+    if req_ctx == 0u64 { return .None }
+    let raw = resolve_handle(state, child_h, .WinInet, .None).ok()?
+    let parent_h = state.handles.get(raw)?.parent
+    if parent_h == 0u64 { return .None }
+    let praw = resolve_handle(state, parent_h, .WinInet, .None).ok()?
+    let cb_va = state.handles.get(praw)?.status_callback_va
+    if cb_va == 0u64 { return .None }
+    .Some(NetCallbackNotice {
+        cb_va
+        handle: parent_h
+        context: req_ctx
+        status: INTERNET_STATUS_HANDLE_CREATED
+        object: child_h
+    })
+}
+
+priv fn handle_depth_under(state: NetState, h: u64, root: u64) -> Option<u32> {
+    let cur = h
+    let depth: u32 = 0u32
+    while depth < 8u32 {
+        if cur == root { return .Some(depth) }
+        let .Some(raw) = decode_hinternet(cur) else { return .None }
+        let .Some(obj) = state.handles.get(raw) else { return .None }
+        if obj.parent == 0u64 { return .None }
+        cur = obj.parent
+        depth += 1u32
+    }
+    .None
+}
+
+/// Close a WinINet handle and all its descendants in post-order (children first,
+/// newest first), returning deferred `HANDLE_CLOSING` callbacks and cache lease IDs.
+pub fn NetState.close_wininet_tree(
+    mut state: NetState,
+    root_h: u64,
+) -> Option<(Vec<NetCallbackNotice>, Vec<u64>)> needs { port_guest_mem.GuestMemSys } {
+    if resolve_handle(state, root_h, .WinInet, .None) is .Err(c) {
+        set_last_error(c)
+        return .None
+    }
+    let to_close: Vec<(u32, u64)> = []
+    let i = state.live_handles.len()
+    while i > 0u64 {
+        i -= 1u64
+        let h = state.live_handles[i]
+        if handle_depth_under(state, h, root_h) is .Some(d) {
+            to_close.push((d, h))
+        }
+    }
+    let notices: Vec<NetCallbackNotice> = []
+    let leases: Vec<u64> = []
+    let d_target: u32 = 7u32
+    loop {
+        for k in 0u64..to_close.len() {
+            if to_close[k].0 != d_target { continue }
+            let h = to_close[k].1
+            let .Some(raw) = decode_hinternet(h) else { continue }
+            if state.handles.get(raw) is .Some(obj) {
+                if obj.status_callback_va != 0u64 && obj.context_value != 0u64 {
+                    notices.push(NetCallbackNotice {
+                        cb_va: obj.status_callback_va
+                        handle: h
+                        context: obj.context_value
+                        status: INTERNET_STATUS_HANDLE_CLOSING
+                        object: h
+                    })
+                }
+                if obj.cache_lease_id != 0u64 {
+                    leases.push(obj.cache_lease_id)
+                }
+            }
+            let _ = (try state.handles.close(raw)).is_ok()
+            net_remove_live_handle(mut state, h)
+        }
+        if d_target == 0u32 { break }
+        d_target -= 1u32
+    }
+    .Some((move notices, move leases))
+}
+
+/// Create a populated WinINet `FROM_CACHE` request handle from validated cache data.
+pub fn NetState.create_cached_wininet_request(
+    mut state: NetState,
+    h_session: u64,
+    url: str,
+    flags: u32,
+    context_value: u64,
+    lease_id: u64,
+    cache_file: str,
+    status_code: u16,
+    header_block: str,
+    body: [u8],
+) -> Result<u64, u32> {
+    let raw_sess = resolve_handle(state, h_session, .WinInet, .Some(.Session))?
+    let .Some(sess) = state.handles.get(raw_sess) else { return .Err(ERROR_INVALID_HANDLE) }
+    let obj = blank_net_object(.WinInet, .Request, h_session)
+    obj.user_agent = sess.user_agent.clone()
+    obj.access_type = sess.access_type
+    obj.proxy_name = sess.proxy_name.clone()
+    obj.proxy_bypass = sess.proxy_bypass.clone()
+    obj.service_type = INTERNET_SERVICE_HTTP
+    obj.method = "GET"
+    obj.flags = flags
+    obj.secure = (flags & INTERNET_FLAG_SECURE) != 0u32 || url.starts_with("https://")
+    obj.scheme_name = if obj.secure { "https" } else { "http" }
+    obj.timeouts = sess.timeouts
+    obj.context_value = if context_value != 0u64 { context_value } else { sess.context_value }
+    obj.status_callback_va = sess.status_callback_va
+    obj.status_callback_flags = sess.status_callback_flags
+    obj.from_cache = true
+    obj.cache_lease_id = lease_id
+    obj.cache_file_name = cache_file.clone()
+    obj.final_url = url.clone()
+    obj.phase = .ResponseReady
+    obj.has_response = true
+    obj.response_status = status_code
+    obj.response_version = "HTTP/1.1"
+    obj.response_status_text = ""
+    let lines = header_block.split("\r\n")
+    if !lines.is_empty() {
+        let sl = lines[0]
+        let sp1 = std.text.find_byte_in(sl, 0, sl.len(), ' ')
+        if sp1 < sl.len() {
+            obj.response_version = sl[0..sp1].clone()
+            let rest = sl[sp1 + 1..sl.len()].clone()
+            let sp2 = std.text.find_byte_in(rest, 0, rest.len(), ' ')
+            if sp2 < rest.len() {
+                obj.response_status_text = rest[sp2 + 1..rest.len()].clone()
+            }
+        }
+    }
+    for li in 1u64..lines.len() {
+        let ln = lines[li]
+        if ln.is_empty() { continue }
+        let colon = std.text.find_byte_in(ln, 0, ln.len(), ':')
+        if colon < ln.len() {
+            obj.response_headers.push(HttpHeader {
+                name: ln[0..colon].trim()
+                value: ln[colon + 1..ln.len()].trim()
+            })
+        }
+    }
+    let bvec: Vec<u8> = Vec.with_capacity(body.len())
+    for i in 0u64..body.len() { bvec.push(body[i]) }
+    obj.response_body = move bvec
+    obj.response_cursor = 0u64
+    alloc_hinternet(mut state, move obj)
+}
+
+/// Dispatch an internal `NET_INTERNAL_W25_BASE + op * 16` call from `port-runner`.
+/// Reads/writes a 64-byte guest parameter/reply block at `rcx`:
+///   in:  `[0..8] a0, [8..16] a1, [16..24] a2, [24..32] a3`
+///   out: `[32..40] status (0=OK, else Win32 err), [40..48] r0, [48..56] r1, [56..64] r2`
+///   (and `[24..32]` is reused for `r3` on output).
+pub fn dispatch_net_internal_w25(
+    mut state: NetState,
+    va: u64,
+    blk_va: u64,
+    rdx: u64,
+    r8: u64,
+    r9: u64,
+) -> Option<u64> needs { port_guest_mem.GuestMemSys } {
+    if va < NET_INTERNAL_W25_BASE { return .None }
+    let delta = va - NET_INTERNAL_W25_BASE
+    if (delta % DISPATCH_STRIDE) != 0u64 { return .None }
+    let op = delta / DISPATCH_STRIDE
+    if blk_va == 0u64 { return .Some(ERROR_INVALID_PARAMETER.to_u64()) }
+    let a0 = guest_rd_u64(blk_va + 0u64) ?? 0u64
+    let a1 = guest_rd_u64(blk_va + 8u64) ?? 0u64
+    let a2 = guest_rd_u64(blk_va + 16u64) ?? 0u64
+    let a3 = guest_rd_u64(blk_va + 24u64) ?? 0u64
+    let _ = guest_wr_u64(blk_va + 32u64, 0u64)
+    let _ = guest_wr_u64(blk_va + 40u64, 0u64)
+    let _ = guest_wr_u64(blk_va + 48u64, 0u64)
+    let _ = guest_wr_u64(blk_va + 56u64, 0u64)
+    match op {
+        0u64 => { // set_thread_response_info(code=a0, has_text=a1, text_va=rdx, text_len=r8)
+            let text_opt: Option<str> = if a1 != 0u64 {
+                if r8 == 0u64 {
+                    .Some("")
+                } else if rdx != 0u64 && guest_read_vec(rdx, r8) is .Some(raw) {
+                    .Some((try std.text.from_utf8(raw)).ok() ?? "")
+                } else {
+                    .Some("")
+                }
+            } else {
+                .None
+            }
+            state.set_thread_response_info((a0 & 0xFFFF_FFFFu64).to_u32(), text_opt)
+        }
+        1u64 => { // seek_wininet_response(req=a0, lo=a1, hi=a2, packed_method=a3)
+            let lo = (a1 & 0xFFFF_FFFFu64).to_u32().cast_signed()
+            let hi = (a2 & 0xFFFF_FFFFu64).to_u32().cast_signed()
+            let has_high = (a3 >> 32u32) != 0u64
+            let method = (a3 & 0xFFFF_FFFFu64).to_u32()
+            match state.seek_wininet_response(a0, lo, has_high, hi, method) {
+                .Ok(pos) => { let _ = guest_wr_u64(blk_va + 40u64, pos) }
+                .Err(e) => { let _ = guest_wr_u64(blk_va + 32u64, e.to_u64()) }
+            }
+        }
+        2u64 => { // set_wininet_callback(h=a0, cb=a1)
+            match state.set_wininet_callback(a0, a1) {
+                .Ok(prev) => { let _ = guest_wr_u64(blk_va + 40u64, prev) }
+                .Err(e) => { let _ = guest_wr_u64(blk_va + 32u64, e.to_u64()) }
+            }
+        }
+        3u64 => { // request_cache_lease_id(req=a0)
+            match state.request_cache_lease_id(a0) {
+                .Ok(lid) => { let _ = guest_wr_u64(blk_va + 40u64, lid) }
+                .Err(e) => { let _ = guest_wr_u64(blk_va + 32u64, e.to_u64()) }
+            }
+        }
+        4u64 => { // stage_wininet_request(req=a0, total=a1, ctx=a2, rollback=a3)
+            if state.stage_wininet_request(a0, a1, a2, a3 != 0u64) is .Err(e) {
+                let _ = guest_wr_u64(blk_va + 32u64, e.to_u64())
+            }
+        }
+        5u64 => { // end_wininet_request(req=a0)
+            match state.end_wininet_request(a0) {
+                .Ok(total) => { let _ = guest_wr_u64(blk_va + 40u64, total) }
+                .Err(e) => { let _ = guest_wr_u64(blk_va + 32u64, e.to_u64()) }
+            }
+        }
+        11u64 => { // winhttp_check_upgrade_state(req=a0)
+            let code = state.winhttp_check_upgrade_state(a0)
+            let _ = guest_wr_u64(blk_va + 32u64, code.to_u64())
+        }
+        16u64 => { // winhttp_lookup_session(h=a0) -> r0=1, r1=cb, r2=mask|(async<<32), r3=ctx
+            if state.winhttp_lookup_session(a0) is .Some((cb, mask, ctx_v, is_async)) {
+                let _ = guest_wr_u64(blk_va + 40u64, 1u64)
+                let _ = guest_wr_u64(blk_va + 48u64, cb)
+                let _ = guest_wr_u64(blk_va + 56u64, mask.to_u64() | (if is_async { 1u64 << 32u32 } else { 0u64 }))
+                let _ = guest_wr_u64(blk_va + 24u64, ctx_v)
+            } else {
+                let _ = guest_wr_u64(blk_va + 32u64, ERROR_INVALID_HANDLE.to_u64())
+            }
+        }
+        _ => {
+            let _ = r9
+            return .None
+        }
+    }
+    .Some(0u64)
+}

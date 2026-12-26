@@ -71,7 +71,7 @@ priv fn dispatch_ws2_select_unlocked(
     wfds_va: u64,
     efds_va: u64,
     timeout_va: u64,
-) -> DispatchAction needs { RunnerHostServices } {
+) -> DispatchAction needs { RunnerHostServices, RunnerBaseLayers } {
     let has_deadline = timeout_va != 0u64
     let timeout_ns: u64 = 0u64
     if has_deadline {
@@ -100,6 +100,12 @@ priv fn dispatch_ws2_select_unlocked(
     let deadline_ns = std.u64.saturating_add(start_ns, timeout_ns)
     let step_ns: u64 = 150_000u64
     let first = true
+    let hook_va: Option<u64> = if !has_deadline || timeout_ns > 0u64 {
+        runner_ws2_enter_blocking_w25(h)
+    } else {
+        .None
+    }
+    defer { if hook_va.is_some() { let _ = runner_ws2_leave_blocking_w25(h) } }
     loop {
         let abort = check_wait_abort(h)
         if !(abort is .None) {
@@ -121,6 +127,10 @@ priv fn dispatch_ws2_select_unlocked(
         put_slot_with(h, SLOT_WS2, move ws) { ri_h, sg_h => put_slot_staged(ri_h.ws2, sg_h) }
         if rc != 0i32 || (has_deadline && timeout_ns == 0u64) {
             return .Continue { rax: rc.cast_unsigned().to_u64() }
+        }
+        if hook_va is .Some(hv) && runner_ws2_tick_blocking_w25(h, hv) {
+            win32_ws2.wsa_set_last_error(10004u32)
+            return .Continue { rax: (-1i32).cast_unsigned().to_u64() }
         }
         let sleep_ns = step_ns
         if has_deadline {
@@ -270,6 +280,10 @@ priv fn dispatch_ws2_call(
             r9,
             tv_va,
         )
+    }
+    if id == 1u32 { return runner_dispatch_ws2_cleanup_w25(h) }
+    if id == 14u32 || id == 112u32 {
+        return runner_dispatch_ws2_watch_call_w25(h, id, rcx, rdx, r8, r9, cpu)
     }
     if id == WS2_ID_ACCEPT || id == WS2_ID_WSA_ACCEPT || id == WS2_ID_RECV || id == WS2_ID_RECVFROM {
         let lbl = win32_ws2.export_name_by_id(id) ?? "ws2"

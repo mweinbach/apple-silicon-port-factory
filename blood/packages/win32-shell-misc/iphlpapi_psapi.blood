@@ -33,6 +33,7 @@ pub const IF_OPER_STATUS_UP: u32 = 1
 pub const IF_OPER_STATUS_DOWN: u32 = 2
 
 pub const GAA_FLAG_SKIP_UNICAST: u32 = 0x0000_0001
+pub const GAA_FLAG_INCLUDE_PREFIX: u32 = 0x0000_0010
 pub const GAA_FLAG_SKIP_FRIENDLY_NAME: u32 = 0x0000_0020
 
 pub const IP_ADAPTER_DHCP_ENABLED: u32 = 0x0000_0004
@@ -53,6 +54,8 @@ pub const HYBRID_NODETYPE: u32 = 8
 pub const IP_ADAPTER_ADDRESSES_SIZE: u64 = 448
 /// Exact Win64 `sizeof(IP_ADAPTER_UNICAST_ADDRESS_LH)`.
 pub const IP_ADAPTER_UNICAST_SIZE: u64 = 64
+/// Exact Win64 `sizeof(IP_ADAPTER_PREFIX_XP)`.
+pub const IP_ADAPTER_PREFIX_SIZE: u64 = 40
 /// Exact Win64 `sizeof(SOCKADDR_IN)`.
 pub const SOCKADDR_IN_SIZE: u64 = 16
 /// Exact Win64 `sizeof(SOCKADDR_IN6)`.
@@ -134,6 +137,43 @@ priv fn push_zeros_vec(mut out: Vec<u8>, count: u64) {
     }
 }
 
+@overflow(wrap)
+priv fn iphlp_wrap_mul_u64(a: u64, b: u64) -> u64 { a * b }
+
+priv fn write_deterministic_network_guid(mut v: [u8], off: u64, name: str, index: u32) {
+    // Matches `win32_iphlpapi_ext.network_guid` (tag `0x4E45_5447`, `NETG`).
+    let h1: u64 = 0xCBF2_9CE4_8422_2325u64 ^ 0x4E45_5447u64
+    let h2: u64 = 0xAF63_DC4C_8601_EC8Cu64 ^ (index.to_u64() << 32u64)
+    for i in 0u64..name.len() {
+        let bv = name.byte(i).to_u64()
+        h1 = iphlp_wrap_mul_u64(h1 ^ bv, 0x0000_0100_0000_01B3u64)
+        h2 = iphlp_wrap_mul_u64(h2 ^ iphlp_wrap_mul_u64(bv, 0x9E37_79B9u64), 0x0000_0100_0000_01B3u64)
+    }
+    put_u32(mut v, off + 0, low_u32(h1))
+    put_u16(mut v, off + 4, low_u16(h1 >> 32u64))
+    put_u16(mut v, off + 6, (low_u16(h1 >> 48u64) & 0x0FFFu16) | 0x4000u16)
+    put_u8(mut v, off + 8, ((h2 & 0x3Fu64).to_u8()) | 0x80u8)
+    for k in 1u64..8u64 {
+        put_u8(mut v, off + 8 + k, ((h2 >> (k * 8u64)) & 0xFFu64).to_u8())
+    }
+}
+
+priv fn mask_ipv6_prefix(addr: [u8; 16], prefix_len: u8) -> [u8; 16] {
+    let out: [u8; 16] = [0u8; 16]
+    let rem = if prefix_len > 128u8 { 128u8 } else { prefix_len }
+    for i in 0u64..16u64 {
+        if rem >= 8u8 {
+            out[i] = addr[i]
+            rem -= 8u8
+        } else if rem > 0u8 {
+            let shift = (8u8 - rem).to_u32()
+            out[i] = addr[i] & ((0xFFu32 << shift) & 0xFFu32).to_u8()
+            rem = 0u8
+        }
+    }
+    out
+}
+
 priv fn serialize_adapters_addresses(
     adapters: [NetworkAdapterConfig],
     family: u32,
@@ -151,6 +191,7 @@ priv fn serialize_adapters_addresses(
     let out = Vec.zeroed_u8(headers_bytes)
 
     let skip_unicast = (flags & GAA_FLAG_SKIP_UNICAST) != 0u32
+    let include_prefix = (flags & GAA_FLAG_INCLUDE_PREFIX) != 0u32
     let skip_friendly = (flags & GAA_FLAG_SKIP_FRIENDLY_NAME) != 0u32
 
     for s in 0..count {
@@ -226,6 +267,54 @@ priv fn serialize_adapters_addresses(
             }
         }
 
+        // Prefix entries when `GAA_FLAG_INCLUDE_PREFIX` is requested.
+        let first_pfx_off: u64 = 0
+        let prev_pfx_off: u64 = 0
+        if include_prefix {
+            if adapter_includes_v4(a, family) {
+                let sa_off = push_aligned_pad_vec(mut out, 8)
+                push_zeros_vec(mut out, SOCKADDR_IN_SIZE)
+                let pfx_off = push_aligned_pad_vec(mut out, 8)
+                push_zeros_vec(mut out, IP_ADAPTER_PREFIX_SIZE)
+                let net4: [u8; 4] = [
+                    a.ipv4_addr[0] & a.ipv4_mask[0],
+                    a.ipv4_addr[1] & a.ipv4_mask[1],
+                    a.ipv4_addr[2] & a.ipv4_mask[2],
+                    a.ipv4_addr[3] & a.ipv4_mask[3],
+                ]
+                let v = out.view_of_mut()
+                put_u16(mut v, sa_off, low_u16(AF_INET.to_u64()))
+                put_bytes(mut v, sa_off + 4, net4)
+                put_u32(mut v, pfx_off, low_u32(IP_ADAPTER_PREFIX_SIZE))
+                put_u64(mut v, pfx_off + 16, base_va + sa_off)
+                put_u32(mut v, pfx_off + 24, low_u32(SOCKADDR_IN_SIZE))
+                let plen = if a.ipv4_prefix_len > 32u8 { 32u32 } else { a.ipv4_prefix_len.to_u32() }
+                put_u32(mut v, pfx_off + 32, plen)
+                first_pfx_off = pfx_off
+                prev_pfx_off = pfx_off
+            }
+            if adapter_includes_v6(a, family) {
+                let sa_off = push_aligned_pad_vec(mut out, 8)
+                push_zeros_vec(mut out, SOCKADDR_IN6_SIZE)
+                let pfx_off = push_aligned_pad_vec(mut out, 8)
+                push_zeros_vec(mut out, IP_ADAPTER_PREFIX_SIZE)
+                let net6 = mask_ipv6_prefix(a.ipv6_addr, a.ipv6_prefix_len)
+                let v = out.view_of_mut()
+                put_u16(mut v, sa_off, low_u16(AF_INET6.to_u64()))
+                put_bytes(mut v, sa_off + 8, net6)
+                put_u32(mut v, pfx_off, low_u32(IP_ADAPTER_PREFIX_SIZE))
+                put_u64(mut v, pfx_off + 16, base_va + sa_off)
+                put_u32(mut v, pfx_off + 24, low_u32(SOCKADDR_IN6_SIZE))
+                let plen = if a.ipv6_prefix_len > 128u8 { 128u32 } else { a.ipv6_prefix_len.to_u32() }
+                put_u32(mut v, pfx_off + 32, plen)
+                if first_pfx_off == 0 {
+                    first_pfx_off = pfx_off
+                } else {
+                    put_u64(mut v, prev_pfx_off + 8, base_va + pfx_off)
+                }
+            }
+        }
+
         // Populate `IP_ADAPTER_ADDRESSES_LH` header fields.
         let v = out.view_of_mut()
         put_u32(mut v, hdr_off + 0, low_u32(IP_ADAPTER_ADDRESSES_SIZE))
@@ -259,12 +348,16 @@ priv fn serialize_adapters_addresses(
         for z in 0u64..16u64 {
             put_u32(mut v, hdr_off + 112 + (z * 4), a.if_index)
         }
+        if first_pfx_off != 0 {
+            put_u64(mut v, hdr_off + 176, base_va + first_pfx_off)
+        }
         put_u64(mut v, hdr_off + 184, a.link_speed_bps)
         put_u64(mut v, hdr_off + 192, a.link_speed_bps)
         put_u32(mut v, hdr_off + 216, a.metric)
         put_u32(mut v, hdr_off + 220, a.metric)
-        put_u64(mut v, hdr_off + 224, a.luid())
+        put_u64(mut v, hdr_off + 224, encode_net_luid(low_u16(a.if_type.to_u64()), a.if_index))
         put_u32(mut v, hdr_off + 248, 1u32) // Primary compartment
+        write_deterministic_network_guid(mut v, hdr_off + 252, a.adapter_name, a.if_index)
         put_u32(mut v, hdr_off + 268, 1u32) // Dedicated connection
     }
 

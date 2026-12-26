@@ -148,7 +148,7 @@ priv fn dispatch_band_1(
         94u32 => .Some(ret_i32(urlmon_dll_get_class_object(mut st, a.rcx, a.rdx, a.r8)))
         95u32 => .Some(ret_i32(urlmon_extract(a.rcx, a.rdx)))
         96u32 => .Some(ret_i32(urlmon_fault_in_ie_feature(mut st, a.rdx, a.r8, a.u32(3u64))))
-        97u32 => .Some(ret_i32(urlmon_find_media_type(a.rcx, a.rdx)))
+        97u32 => .Some(ret_i32(urlmon_find_media_type(st, a.rcx, a.rdx)))
         98u32 => .Some(ret_i32(urlmon_find_media_type_class(st, a.rcx, a.rdx, a.r8, a.u32(3u64))))
         99u32 => .Some(ret_i32(urlmon_get_class_file_or_mime(
             st, a.rcx, a.rdx, a.r8, a.u32(3u64), a.arg(4u64), a.u32(5u64), a.arg(6u64),
@@ -188,7 +188,7 @@ priv fn dispatch_band_2(
         120u32 => .Some(ret_i32(urlmon_register_media_type_class(
             mut st, a.rcx, a.u32(1u64), a.r8, a.r9, a.u32(4u64),
         )))
-        121u32 => .Some(ret_i32(urlmon_register_media_types(a.u32(0u64), a.rdx, a.r8)))
+        121u32 => .Some(ret_i32(urlmon_register_media_types(mut st, a.u32(0u64), a.rdx, a.r8)))
         122u32 => {
             urlmon_release_bind_info(mut st, a.rcx)
             .Some(0u64)
@@ -300,6 +300,11 @@ pub fn dispatch_va_at_with_host(
     va: u64,
     a: Win64Args,
 ) -> Option<u64> needs { port_guest_mem.GuestMemSys, UrlmonHlinkHost } {
+    if base == DISPATCH_BASE && stride == DISPATCH_STRIDE {
+        if internal_w25_id(va) is .Some(iid) {
+            return dispatch_internal_w25(mut st, iid, a)
+        }
+    }
     if export_id_from_va_at(base, stride, va) is .Some(id) {
         return dispatch_by_id_with_host(mut st, id, a)
     }

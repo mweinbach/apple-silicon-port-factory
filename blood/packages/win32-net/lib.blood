@@ -503,6 +503,10 @@ priv struct NetObject {
     request_headers: Vec<HttpHeader>
     request_body: Vec<u8>
     expected_total_length: u64
+    staged: bool
+    from_cache: bool
+    cache_lease_id: u64
+    cache_file_name: str
     phase: RequestPhase
     response_status: u16
     response_status_text: str
@@ -547,6 +551,10 @@ priv fn blank_net_object(family: NetFamily, kind: NetHandleKind, parent: u64) ->
         request_headers: Vec.new()
         request_body: Vec.new()
         expected_total_length: 0
+        staged: false
+        from_cache: false
+        cache_lease_id: 0
+        cache_file_name: ""
         phase: .Created
         response_status: 0
         response_status_text: ""
@@ -578,6 +586,7 @@ priv struct LastResponseEntry {
 ///   linked-list allocations released by `DnsRecordListFree` and `destroy()`.
 pub struct NetState {
     priv handles: win32_rt_base.HandleTable<NetObject>
+    priv live_handles: Vec<u64>
     /// Whether `InternetGetConnectedState` reports an active connection.
     pub connected: bool
     /// `INTERNET_CONNECTION_*` flag mask returned when `connected == true`.
@@ -600,6 +609,7 @@ pub struct NetState {
 pub fn NetState.new() -> NetState {
     NetState {
         handles: win32_rt_base.HandleTable.with_capacity(64)
+        live_handles: Vec.new()
         connected: true
         connected_flags: INTERNET_CONNECTION_LAN
         last_response_error: 0
@@ -724,7 +734,11 @@ priv fn alloc_hinternet(mut state: NetState, move obj: NetObject) -> Result<u64,
     }
     let res = try state.handles.insert(.Other, move obj)
     match res {
-        .Ok(raw) => .Ok(encode_hinternet(raw))
+        .Ok(raw) => {
+            let h = encode_hinternet(raw)
+            state.live_handles.push(h)
+            .Ok(h)
+        }
         .Err(_) => .Err(ERROR_WINHTTP_OUT_OF_HANDLES)
     }
 }

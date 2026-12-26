@@ -1,0 +1,78 @@
+// SPDX-License-Identifier: LGPL-2.1-or-later
+// Derived from crates/win32-rt/src/misc/winhttp.rs (Wave 25 internal runner
+// dispatch tokens inside slot `0x67`, not registered in `DllRegistry`).
+namespace win32_winhttp_ext
+
+/// Internal (unregistered) host-bridge token base inside the `0x67` band.
+pub const INTERNAL_W25_BASE: u64 = DISPATCH_BASE + 0x000F_0000u64
+/// Number of internal host-bridge tokens (`0`=close, `1`=query_opt, `2`=set_opt, `3`=set_cb).
+pub const INTERNAL_W25_COUNT: u64 = 4u64
+
+/// Decode an internal Wave 25 host-bridge token (`0..INTERNAL_W25_COUNT`).
+pub fn internal_w25_id(va: u64) -> Option<u64> {
+    if va < INTERNAL_W25_BASE { return .None }
+    let delta = va - INTERNAL_W25_BASE
+    if (delta % DISPATCH_STRIDE) != 0u64 { return .None }
+    let id = delta / DISPATCH_STRIDE
+    if id >= INTERNAL_W25_COUNT { return .None }
+    .Some(id)
+}
+
+priv fn dispatch_internal_w25(
+    mut st: WinHttpExtState,
+    id: u64,
+    a: Win64Args,
+) -> Option<u64> needs { port_guest_mem.GuestMemSys, WinHttpExtHost } {
+    if id == 0u64 {
+        // (handle, out_handled_va)
+        let out_va = a.rdx
+        if out_va != 0u64 { let _ = guest_wr_u32(out_va, 0u32) }
+        return match close_ext_handle(mut st, a.rcx) {
+            .Some(rc) => {
+                if out_va != 0u64 { let _ = guest_wr_u32(out_va, 1u32) }
+                .Some(i32_to_rax(rc))
+            }
+            .None => .Some(0u64)
+        }
+    }
+    if id == 1u64 {
+        // (handle, opt, buf_va, len_va, out_handled_va)
+        let out_va = a.arg(4u64)
+        if out_va != 0u64 { let _ = guest_wr_u32(out_va, 0u32) }
+        return match query_ext_option(mut st, a.rcx, a.u32(1u64), a.r8, a.r9) {
+            .Some(rc) => {
+                if out_va != 0u64 { let _ = guest_wr_u32(out_va, 1u32) }
+                .Some(i32_to_rax(rc))
+            }
+            .None => .Some(0u64)
+        }
+    }
+    if id == 2u64 {
+        // (handle, opt, buf_va, buf_len, out_handled_va)
+        let out_va = a.arg(4u64)
+        if out_va != 0u64 { let _ = guest_wr_u32(out_va, 0u32) }
+        return match set_ext_option(mut st, a.rcx, a.u32(1u64), a.r8, a.u32(3u64)) {
+            .Some(rc) => {
+                if out_va != 0u64 { let _ = guest_wr_u32(out_va, 1u32) }
+                .Some(i32_to_rax(rc))
+            }
+            .None => .Some(0u64)
+        }
+    }
+    if id == 3u64 {
+        // (handle, cb, mask, reserved, out_handled_va)
+        let out_va = a.arg(4u64)
+        if out_va != 0u64 { let _ = guest_wr_u32(out_va, 0u32) }
+        if !is_ext_handle(st, a.rcx) { return .Some(0u64) }
+        if out_va != 0u64 { let _ = guest_wr_u32(out_va, 1u32) }
+        if a.r9 != 0u64 {
+            set_last_error(ERROR_INVALID_PARAMETER)
+            return .Some(WINHTTP_INVALID_STATUS_CALLBACK)
+        }
+        return match set_ext_status_callback(mut st, a.rcx, a.rdx, a.u32(2u64)) {
+            .Some(prev) => .Some(prev)
+            .None => .Some(WINHTTP_INVALID_STATUS_CALLBACK)
+        }
+    }
+    .None
+}

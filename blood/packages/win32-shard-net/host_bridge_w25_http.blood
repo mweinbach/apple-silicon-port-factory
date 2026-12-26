@@ -310,7 +310,13 @@ priv fn nb_w25_winhttp_take_upgrade(request: u64) -> win32_winhttp_ext.HostUpgra
     let rep = port_wave_abi.WaveHostRep.zero()
     let rc = nb_op(port_wave_abi.WAVE_OP_WININET_OP, 11u64, request, 0u64, 0u64, 0u64, mut rep)
     if rc == port_wave_abi.WAVE_HOST_UNAVAILABLE { return .Unavailable }
-    if rc != port_wave_abi.WAVE_HOST_OK { return .Err(w25_aux_err(rc, rep, NB_ERR_NOT_SUPPORTED)) }
+    if rc != port_wave_abi.WAVE_HOST_OK {
+        let err = w25_aux_err(rc, rep, NB_ERR_NOT_SUPPORTED)
+        if err == NB_ERR_INVALID_HANDLE { return .InvalidHandle }
+        if err == NB_W25_ERR_INET_BAD_TYPE { return .WrongHandleType }
+        if err == NB_W25_ERR_INET_BAD_STATE { return .WrongState }
+        return .Err(err)
+    }
     .Ready {
         stream_id: rep.r0
         callback_addr: rep.r1

@@ -286,6 +286,7 @@ priv fn read_media_names(count: u32, input_va: u64) -> Vec<str> needs { port_gue
 }
 
 pub fn urlmon_register_media_types(
+    mut st: UrlmonHlinkState,
     count: u32,
     input_va: u64,
     out_va: u64,
@@ -297,12 +298,13 @@ pub fn urlmon_register_media_types(
     let formats: Vec<u16> = Vec.with_capacity(list.len())
     for i in 0u64..list.len() {
         let name = list[i]
-        let fmt = UrlmonHlinkHost.global_find_atom_w(name)
+        let fmt = st.media_formats.lookup(name) ?? UrlmonHlinkHost.global_find_atom_w(name)
         if fmt == 0u16 {
             let val = UrlmonHlinkHost.register_clipboard_format_w(name)
             if val < 0xC000u32 || val > 0xFFFFu32 { return E_OUTOFMEMORY }
             fmt = low_u16(val.to_u64())
         }
+        st.media_formats.insert(name.clone(), fmt)
         formats.push(fmt)
     }
     for i in 0u64..formats.len() {
@@ -312,12 +314,13 @@ pub fn urlmon_register_media_types(
 }
 
 pub fn urlmon_find_media_type(
+    st: UrlmonHlinkState,
     input_va: u64,
     out_va: u64,
 ) -> i32 needs { port_guest_mem.GuestMemSys, UrlmonHlinkHost } {
     if out_va == 0u64 { return E_INVALIDARG }
     let name = read_media_name(input_va) catch { HrError.Hr(hr) => return hr }
-    let fmt = UrlmonHlinkHost.global_find_atom_w(name)
+    let fmt = st.media_formats.lookup(name) ?? UrlmonHlinkHost.global_find_atom_w(name)
     if fmt < 0xC000u16 { return DV_E_CLIPFORMAT }
     wr_u16(out_va, fmt)
     S_OK

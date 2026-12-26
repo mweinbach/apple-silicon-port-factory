@@ -617,9 +617,19 @@ priv fn nb_winhttp_lookup_handle(handle: u64) -> win32_winhttp_ext.HostHandleKin
         .Ok(ht) => {
             if ht == NB_WINHTTP_HT_CONNECT { return .WinHttpConnect }
             if ht == NB_WINHTTP_HT_REQUEST { return .WinHttpRequest }
-            // `win32-net` tracks `is_async` and `callback_mask` privately on
-            // `WinHttpSession`; do not fabricate those fields.
-            if ht == NB_WINHTTP_HT_SESSION { return .Unavailable }
+            if ht == NB_WINHTTP_HT_SESSION {
+                let srep = port_wave_abi.WaveHostRep.zero()
+                let src = nb_op(port_wave_abi.WAVE_OP_WININET_OP, 16u64, handle, 0u64, 0u64, 0u64, mut srep)
+                if src == port_wave_abi.WAVE_HOST_OK && srep.r0 == 1u64 {
+                    return .WinHttpSession {
+                        callback_addr: srep.r1
+                        callback_mask: nb_lo32(srep.r2)
+                        context: srep.r3
+                        async_mode: (srep.r2 >> 32u32) != 0u64
+                    }
+                }
+                return .Unavailable
+            }
             return .NotFound
         }
         .Err((true, _)) => return .Unavailable

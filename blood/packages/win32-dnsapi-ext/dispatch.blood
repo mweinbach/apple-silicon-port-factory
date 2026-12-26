@@ -206,7 +206,7 @@ pub fn export_id_from_va(base_va: u64, stride: u64, va: u64) -> Option<u64> {
 
 /// Return `true` iff `va` maps to one of the 136 default export tokens.
 pub fn is_dispatch_va(va: u64) -> bool {
-    export_id_from_va(DISPATCH_BASE, DISPATCH_STRIDE, va).is_some()
+    export_id_from_va(DISPATCH_BASE, DISPATCH_STRIDE, va).is_some() || internal_w25_id(va).is_some()
 }
 
 // ---------------------------------------------------------------------------
@@ -447,6 +447,11 @@ pub fn dispatch_va_at_with_host(
     a: Win64Args,
 ) -> Option<u64> needs { port_guest_mem.GuestMemSys, DnsapiExtHost } {
     if st.destroyed { return .None }
+    if base_va == DISPATCH_BASE && stride == DISPATCH_STRIDE {
+        if internal_w25_id(va) is .Some(iid) {
+            return dispatch_internal_w25(mut st, iid, a)
+        }
+    }
     let .Some(id) = export_id_from_va(base_va, stride, va) else { return .None }
     dispatch_by_id_with_host(mut st, id, a)
 }

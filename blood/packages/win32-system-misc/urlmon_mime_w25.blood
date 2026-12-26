@@ -1,0 +1,232 @@
+// SPDX-License-Identifier: MIT OR Apache-2.0
+/// Wave 25 `urlmon.dll` `FindMimeFromData` precedence/parameter stripping and
+/// `CoInternetParseUrl` `PARSE_SECURITY_URL` (`about:` / `res:`) helpers.
+namespace win32_system_misc
+
+/// `PARSE_SECURITY_URL` (`3`, `urlmon.h`).
+pub const PARSE_SECURITY_URL: u32 = 3u32
+
+priv fn strip_mime_params(raw: str) -> str {
+    let semi = std.text.find_byte_in(raw, 0, raw.len(), ';')
+    raw[0..semi].clone()
+}
+
+priv fn mime_plain_char(b: u8) -> bool {
+    b >= 0x20u8 || b == 0x09u8 || b == 0x0Du8 || b == 0x0Au8
+}
+
+priv fn mime_scan_markup(buf: [u8], preferred: Option<str>, plain_prefix: bool) -> Option<str> {
+    let first: Option<str> = .None
+    let n = buf.len()
+    for i in 0u64..n {
+        let b = buf[i]
+        if plain_prefix && !mime_plain_char(b) { break }
+        if b != '<' { continue }
+        let rem = n - i
+        let found: Option<str> = if rem >= 6u64 && (
+            starts_with_ascii_ci(buf, i, "<html")
+            || starts_with_ascii_ci(buf, i, "<head")
+            || starts_with_ascii_ci(buf, i, "<body")
+        ) {
+            .Some("text/html")
+        } else if rem >= 7u64 && starts_with_ascii_ci(buf, i, "<?xml ") {
+            .Some("text/xml")
+        } else {
+            .None
+        }
+        if found is .Some(tag) {
+            let matches_pref = if preferred is .Some(p) { p == tag } else { true }
+            if matches_pref {
+                return .Some(tag)
+            }
+            if first.is_none() { first = .Some(tag) }
+        }
+    }
+    first
+}
+
+priv fn mime_is_known(name: str) -> bool {
+    name == "text/html"
+        || name == "text/xml"
+        || name == "application/octet-stream"
+        || name == "text/plain"
+        || name == "text/richtext"
+        || name == "audio/basic"
+        || name == "audio/wav"
+        || name == "image/gif"
+        || name == "image/pjpeg"
+        || name == "image/tiff"
+        || name == "image/x-png"
+        || name == "image/bmp"
+        || name == "video/avi"
+        || name == "video/mpeg"
+        || name == "application/postscript"
+        || name == "application/pdf"
+        || name == "application/x-zip-compressed"
+        || name == "application/x-gzip-compressed"
+        || name == "application/java"
+        || name == "application/x-msdownload"
+}
+
+priv fn mime_match_sig(buf: [u8]) -> Option<str> {
+    let n = buf.len()
+    if n > 5u64 && starts_with_ascii_ci(buf, 0, "{\\rtf") { return .Some("text/richtext") }
+    if n > 4u64 && starts_with_ascii_ci(buf, 0, ".snd") { return .Some("audio/basic") }
+    if n > 12u64 && starts_with_ascii_ci(buf, 0, "RIFF") && starts_with_ascii_ci(buf, 8, "WAVE") {
+        return .Some("audio/wav")
+    }
+    if n >= 6u64 && (starts_with_ascii_ci(buf, 0, "GIF87a") || starts_with_ascii_ci(buf, 0, "GIF89a")) {
+        return .Some("image/gif")
+    }
+    if n > 2u64 && buf[0] == 0xFFu8 && buf[1] == 0xD8u8 { return .Some("image/pjpeg") }
+    let tiff_be: [u8; 4] = [0x4Du8, 0x4D, 0x00, 0x2A]
+    let tiff_le: [u8; 4] = [0x49u8, 0x49, 0x2A, 0xFF]
+    if starts_with_bytes(buf, tiff_be) || starts_with_bytes(buf, tiff_le) { return .Some("image/tiff") }
+    let png: [u8; 8] = [0x89u8, 0x50, 0x4E, 0x47, 0x0D, 0x0A, 0x1A, 0x0A]
+    if n >= 8u64 && starts_with_bytes(buf, png) { return .Some("image/png") }
+    if n >= 14u64 && buf[0] == 0x42u8 && buf[1] == 0x4Du8
+        && buf[6] == 0u8 && buf[7] == 0u8 && buf[8] == 0u8 && buf[9] == 0u8
+    {
+        return .Some("image/bmp")
+    }
+    if n > 12u64 && starts_with_ascii_ci(buf, 0, "RIFF") && starts_with_ascii_ci(buf, 8, "AVI ") {
+        return .Some("video/avi")
+    }
+    if n > 4u64 && buf[0] == 0u8 && buf[1] == 0u8 && buf[2] == 1u8 && (buf[3] == 0xB3u8 || buf[3] == 0xBAu8) {
+        return .Some("video/mpeg")
+    }
+    if n > 2u64 && buf[0] == '%' && buf[1] == '!' { return .Some("application/postscript") }
+    if n > 4u64 && starts_with_ascii_ci(buf, 0, "%PDF") { return .Some("application/pdf") }
+    if n > 2u64 && buf[0] == 'P' && buf[1] == 'K' { return .Some("application/x-zip-compressed") }
+    if n > 2u64 && buf[0] == 0x1Fu8 && buf[1] == 0x8Bu8 { return .Some("application/x-gzip-compressed") }
+    let java: [u8; 4] = [0xCAu8, 0xFE, 0xBA, 0xBE]
+    if n > 4u64 && starts_with_bytes(buf, java) { return .Some("application/java") }
+    if n > 2u64 && buf[0] == 'M' && buf[1] == 'Z' { return .Some("application/x-msdownload") }
+    let check_n = if n > 0u64 { n - 1u64 } else { 0u64 }
+    let all_plain = true
+    for i in 0u64..check_n {
+        if !mime_plain_char(buf[i]) {
+            all_plain = false
+            break
+        }
+    }
+    if all_plain { .Some("text/plain") } else { .None }
+}
+
+priv fn sniff_mime_urlmon(buf: [u8], url_opt: Option<str>, proposed_raw: Option<str>) -> str {
+    let eff: Option<str> = match proposed_raw {
+        .Some(p) => {
+            if p == "text/plain" || p == "application/octet-stream" { .None } else { .Some(p.clone()) }
+        }
+        .None => .None
+    }
+    let markup_hint: Option<str> = match eff {
+        .Some(p) if p == "text/html" || p == "text/xml" => .Some(p.clone())
+        _ => .None
+    }
+    let found = ""
+    let resolved = false
+    if eff.is_none() || markup_hint.is_some() {
+        if mime_scan_markup(buf, markup_hint.clone(), false) is .Some(m) {
+            found = move m
+            resolved = true
+        }
+    } else if eff is .Some(name) {
+        if !mime_is_known(name) {
+            found = name.clone()
+            resolved = true
+        }
+    }
+    if !resolved {
+        if mime_match_sig(buf) is .Some(sig) {
+            found = if sig == "text/plain" {
+                match markup_hint { .Some(h) => move h, .None => "text/plain" }
+            } else {
+                move sig
+            }
+            resolved = true
+        }
+    }
+    if !resolved {
+        found = match eff {
+            .Some(_) if mime_scan_markup(buf, .None, true).is_some() => "text/plain"
+            .Some(hint) => hint.clone()
+            .None => "application/octet-stream"
+        }
+    }
+    if found == "text/plain" || found == "application/octet-stream" {
+        if url_opt is .Some(u) {
+            if mime_from_url_extension(u) is .Some(ext_m) && !mime_is_known(ext_m) {
+                return move ext_m
+            }
+        }
+    }
+    strip_mime_params(found)
+}
+
+/// Extract the lowercase module name from a `res://<module>/<resource>` URL
+/// when structurally valid (`E_INVALIDARG` if missing `/`, `MK_E_SYNTAX` on
+/// traversal or disallowed characters).
+pub fn parse_res_module_name(url: str) -> Result<str, i32> {
+    if url.len() < 6u64 || !ascii_eq_ignore_case(url[0..6].clone(), "res://") {
+        return .Err(E_FAIL)
+    }
+    let rest = url[6..url.len()].clone()
+    let slash = std.text.find_byte_in(rest, 0, rest.len(), '/')
+    if slash >= rest.len() {
+        return .Err(E_INVALIDARG)
+    }
+    let module = rest[0..slash].clone()
+    if module.is_empty() || module.len() >= 260u64 {
+        return .Err(MK_E_SYNTAX)
+    }
+    let first = module.byte(0)
+    let first_ok = (first >= '0' && first <= '9') || (first >= 'A' && first <= 'Z') || (first >= 'a' && first <= 'z')
+    if !first_ok || module.contains("..") {
+        return .Err(MK_E_SYNTAX)
+    }
+    for i in 0u64..module.len() {
+        let b = module.byte(i)
+        let ok = (b >= '0' && b <= '9') || (b >= 'A' && b <= 'Z') || (b >= 'a' && b <= 'z')
+            || b == '.' || b == '_' || b == '-'
+        if !ok { return .Err(MK_E_SYNTAX) }
+    }
+    .Ok(std.text.ascii_lower_str(module))
+}
+
+/// Format `PARSE_SECURITY_URL` (`about:` / `res:`) with NUL-inclusive
+/// `*out_cch_va` and `S_FALSE` on short buffers (leaving `result_va` untouched).
+pub fn co_internet_parse_security_url(
+    url: str,
+    builtin_res_dll: Option<str>,
+    result_va: u64,
+    cch_result: u32,
+    out_cch_va: u64,
+) -> i32 needs { port_guest_mem.GuestMemSys } {
+    let .Some(colon) = find_scheme_colon(url) else { return E_FAIL }
+    let scheme = std.text.ascii_lower_str(url[0..colon].clone())
+    let resolved: str = if scheme == "about" {
+        url.clone()
+    } else if scheme == "res" {
+        let _mod_name = match parse_res_module_name(url) {
+            .Ok(m) => move m
+            .Err(hr) => return hr
+        }
+        let .Some(dll_name) = builtin_res_dll else { return MK_E_SYNTAX }
+        if !dll_name.ends_with(".dll") { return MK_E_SYNTAX }
+        "file://C:\\Windows\\system32\\$dll_name"
+    } else {
+        return E_FAIL
+    }
+    let units = win32_rt_base.utf16_code_unit_len(resolved)
+    let required = units + 1u64
+    if required > std.u32.MAX.to_u64() { return E_FAIL }
+    let _ = guest_write_u32(out_cch_va, low_u32(required))
+    if result_va == 0u64 || cch_result.to_u64() < required {
+        return S_FALSE
+    }
+    if (try win32_rt_base.write_wstr_u16(result_va, cch_result.to_u64(), resolved)).is_err() {
+        return E_POINTER
+    }
+    S_OK
+}

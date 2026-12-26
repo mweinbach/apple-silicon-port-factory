@@ -554,13 +554,14 @@ priv fn nb_read_netio_unicast(family: u16) -> Result<Vec<win32_iphlpapi_ext.Neti
     let rows = match nb_enumerate_adapters() { .Ok(v) => move v, .Err(_) => return .Err(NB_ERR_NOT_SUPPORTED) }
     let out: Vec<win32_iphlpapi_ext.NetioUnicast> = []
     for r in move rows {
+        let luid = win32_iphlpapi_ext.make_luid(r.if_type, r.index)
         if family == 0u16 || family == 2u16 {
             for a in r.v4 {
                 let body: [u8; 24] = [0u8; 24]
                 for k in 0u64..4u64 { body[k] = a.addr[k] }
                 let row = win32_iphlpapi_ext.NetioUnicast.default()
                 row.address = win32_iphlpapi_ext.SockAddrInet { family: 2u16, port: 0u16, body }
-                row.luid = r.luid; row.index = r.index; row.prefix_length = a.prefix
+                row.luid = luid; row.index = r.index; row.prefix_length = a.prefix
                 row.valid = 0xFFFF_FFFFu32; row.preferred = 0xFFFF_FFFFu32; row.dad_state = 4u32
                 out.push(row)
             }
@@ -575,7 +576,7 @@ priv fn nb_read_netio_unicast(family: u16) -> Result<Vec<win32_iphlpapi_ext.Neti
                 body[23] = ((a.scope_id >> 24u32) & 0xFFu32).to_u8()
                 let row = win32_iphlpapi_ext.NetioUnicast.default()
                 row.address = win32_iphlpapi_ext.SockAddrInet { family: 23u16, port: 0u16, body }
-                row.luid = r.luid; row.index = r.index; row.prefix_length = a.prefix
+                row.luid = luid; row.index = r.index; row.prefix_length = a.prefix
                 row.scope_id = a.scope_id; row.valid = 0xFFFF_FFFFu32; row.preferred = 0xFFFF_FFFFu32; row.dad_state = 4u32
                 out.push(row)
             }
@@ -590,15 +591,16 @@ priv fn nb_read_netio_interfaces(family: u16) -> Result<Vec<win32_iphlpapi_ext.N
     let rows = match nb_enumerate_adapters() { .Ok(v) => move v, .Err(_) => return .Err(NB_ERR_NOT_SUPPORTED) }
     let out: Vec<win32_iphlpapi_ext.NetioInterface> = []
     for r in rows {
+        let luid = win32_iphlpapi_ext.make_luid(r.if_type, r.index)
         if family == 0u16 || family == 2u16 {
             let row = win32_iphlpapi_ext.NetioInterface.default()
-            row.family = 2u16; row.luid = r.luid; row.index = r.index; row.mtu = r.mtu
+            row.family = 2u16; row.luid = luid; row.index = r.index; row.mtu = r.mtu
             row.connected = if r.oper_status == 1u32 { 1u8 } else { 0u8 }
             out.push(row)
         }
         if family == 0u16 || family == 23u16 {
             let row = win32_iphlpapi_ext.NetioInterface.default()
-            row.family = 23u16; row.luid = r.luid; row.index = r.index; row.mtu = r.mtu
+            row.family = 23u16; row.luid = luid; row.index = r.index; row.mtu = r.mtu
             row.connected = if r.oper_status == 1u32 { 1u8 } else { 0u8 }
             out.push(row)
         }

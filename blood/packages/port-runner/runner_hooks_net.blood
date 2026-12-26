@@ -1,0 +1,799 @@
+// SPDX-License-Identifier: MIT OR Apache-2.0
+/// Wave 25 networking runner hooks (`.Process`-free, `<= 800` LOC):
+/// - `dispatch_net_w25`: bridges `win32-net` with `win32-dnsapi-ext` (`0x62`),
+///   `win32-wininet-ext` (`0x66`), and `win32-winhttp-ext` (`0x67`), delivers
+///   WinINet `HANDLE_CREATED` / `HANDLE_CLOSING` callbacks with `ext.net`
+///   released (using `invoke_guest_callback_args_ext` to avoid `ExtDispatch`
+///   self-deadlock), and serves `NET_INTERNAL_W25_BASE` for `0x1804`.
+/// - `try_dispatch_system_misc_urlmon_w25`: resolves `PARSE_SECURITY_URL`
+///   `res://` builtin DLLs against the live `DllRegistry` and forwards
+///   `CreateURLMoniker` / `URLOpenBlockingStream{A,W}` to `0x8A`.
+/// - `runner_wave_wininet_op_w25`, `runner_wave_ws2_post_iocp_status_w25`,
+///   `runner_wave_nsi_{register,cancel}_watch_w25`: `0x1804` & `0x1101:22`.
+/// - `WS2` / `NSI` blocking-hook, kernel32-event reset, `CancelIo[Ex]`,
+///   `CloseHandle`, and 4-arg guest APC queuing helpers.
+namespace port_runner
+
+priv const W25_DNS_INT_BASE: u64 = 0xFFFF_4000_620F_0000u64
+priv const W25_WININET_INT_BASE: u64 = 0xFFFF_4000_660F_0000u64
+priv const W25_WINHTTP_INT_BASE: u64 = 0xFFFF_4000_670F_0000u64
+priv const W25_URLMON_INT_BASE: u64 = 0xFFFF_4000_8A0F_0000u64
+priv const W25_DNS_QUERY_NO_WIRE: u32 = 0x0000_0010u32
+priv const W25_ERR_INVALID_HANDLE: u32 = 6u32
+priv const W25_ERR_NOT_SUPPORTED: u32 = 50u32
+priv const W25_ERR_INVALID_PARAMETER: u32 = 87u32
+priv const W25_ERR_INSUFFICIENT_BUFFER: u32 = 122u32
+priv const W25_ERR_NOT_FOUND: u32 = 1168u32
+priv const W25_INET_BAD_TYPE: u32 = 12018u32
+priv const W25_INET_BAD_STATE: u32 = 12019u32
+priv const W25_WSA_IO_PENDING: u32 = 997u32
+priv const W25_WSA_SOCKET_ERROR_U64: u64 = 0xFFFF_FFFF_FFFF_FFFFu64
+
+// ---------------------------------------------------------------------------
+// Shared `WaveCall` / guest-memory helpers
+// ---------------------------------------------------------------------------
+
+priv fn w25_bind_rsp(h: RunnerHandle, rsp: u64) -> Option<u64> needs { port_guest_mem.GuestMemSys, RunnerThreadLocal } {
+    if rsp == 0u64 { return .None }
+    let tf = get_thread_frame(h)
+    if (tf.stack_limit != 0u64 || tf.stack_base != 0u64) && (rsp <= tf.stack_limit || rsp > tf.stack_base) {
+        return .None
+    }
+    set_thread_active_rsp(h, rsp)
+    .Some(tf.active_rsp)
+}
+
+priv fn w25_call_va(
+    h: RunnerHandle,
+    va: u64,
+    args: [u64],
+) -> Option<u64> needs { RunnerHostServices, RunnerBaseLayers } {
+    let rep = port_wave_abi.WaveHostRep.zero()
+    let rc = wave_call_va(h, va, args, port_wave_abi.WaveHostReq.zero(), mut rep)
+    if rc == port_wave_abi.WAVE_HOST_OK { .Some(rep.r0) } else { .None }
+}
+
+priv fn w25_rd_stack_arg(rsp: u64, k: u64) -> u64 needs { port_guest_mem.GuestMemSys } {
+    let addr = rsp + 0x20u64 + k * 8u64
+    (try port_guest_mem.rd_u64(addr)).ok() ?? 0u64
+}
+
+priv fn w25_read_guest_z_str(va: u64, wide: bool, max_chars: u64) -> Option<str> needs { port_guest_mem.GuestMemSys } {
+    if va == 0u64 { return .None }
+    if wide {
+        let raw = std.bytes.Bytes.new()
+        for i in 0u64..max_chars {
+            let .Ok(ch) = try port_guest_mem.rd_u16(va + i * 2u64) else { return .None }
+            if ch == 0u16 { break }
+            raw.push_u16_le(ch)
+        }
+        return (try win32_rt_base.utf16le_to_utf8_lossy(raw.view_of())).ok()
+    }
+    let bytes = std.bytes.Bytes.new()
+    for i in 0u64..max_chars {
+        let .Ok(b) = try port_guest_mem.rd_u8(va + i) else { return .None }
+        if b == 0u8 { break }
+        bytes.push_byte(b)
+    }
+    .Some(std.bytes.Bytes.into_str_lossy(move bytes))
+}
+
+priv fn w25_read_guest_bytes(va: u64, len: u64) -> Option<Vec<u8>> needs { port_guest_mem.GuestMemSys } {
+    if len == 0u64 { return .Some([]) }
+    let out = Vec.zeroed_u8(len)
+    if (try port_guest_mem.read_into(va, mut out.view_of_mut())).is_err() { return .None }
+    .Some(move out)
+}
+
+priv fn w25_fire_wininet_notices(
+    h: RunnerHandle,
+    ext: ExtHandle,
+    notices: [win32_net.NetCallbackNotice],
+) needs { RunnerHostServices, RunnerBaseLayers } {
+    if notices.is_empty() { return }
+    let info_va = wdh_heap_alloc(h, 8u64, true)
+    if info_va == 0u64 { return }
+    defer { let _ = wdh_heap_free(h, info_va) }
+    let saved_le = win32_rt_base.tls_get_last_error()
+    for i in 0u64..notices.len() {
+        let n = notices[i]
+        if n.cb_va == 0u64 || n.context == 0u64 { continue }
+        let _ = (try port_guest_mem.wr_u64(info_va, n.object)).is_ok()
+        let args: [u64; 5] = [n.handle, n.context, n.status.to_u64(), info_va, 8u64]
+        let _ = invoke_guest_callback_args_ext(h, ext, n.cb_va, args).is_ok()
+    }
+    win32_rt_base.tls_set_last_error(saved_le)
+}
+
+priv fn w25_release_cache_leases(h: RunnerHandle, leases: [u64]) needs { RunnerHostServices, RunnerBaseLayers } {
+    for i in 0u64..leases.len() {
+        let lid = leases[i]
+        if lid != 0u64 {
+            let _ = w25_call_va(h, W25_WININET_INT_BASE + 16u64, [lid])
+        }
+    }
+}
+
+priv fn w25_open_cached_url(
+    h: RunnerHandle,
+    ext: ExtHandle,
+    h_session: u64,
+    url_va: u64,
+    wide: bool,
+    flags: u32,
+    ctx_val: u64,
+) -> DispatchAction needs { RunnerHostServices, RunnerBaseLayers } {
+    let cap: u64 = 65_536u64
+    let need_va = wdh_heap_alloc(h, 8u64, true)
+    if need_va == 0u64 {
+        win32_rt_base.tls_set_last_error(8u32)
+        return .Continue { rax: 0u64 }
+    }
+    defer { let _ = wdh_heap_free(h, need_va) }
+    let buf_va = wdh_heap_alloc(h, cap, false)
+    if buf_va == 0u64 {
+        win32_rt_base.tls_set_last_error(8u32)
+        return .Continue { rax: 0u64 }
+    }
+    let wf: u64 = if wide { 1u64 } else { 0u64 }
+    let st_u = w25_call_va(h, W25_WININET_INT_BASE, [url_va, wf, buf_va, cap, need_va]) ?? W25_ERR_NOT_SUPPORTED.to_u64()
+    if u32_lo(st_u) == W25_ERR_INSUFFICIENT_BUFFER {
+        let need = (try port_guest_mem.rd_u64(need_va)).ok() ?? 0u64
+        if need > cap && need <= (64u64 * 1024u64 * 1024u64) {
+            let _ = wdh_heap_free(h, buf_va)
+            buf_va = wdh_heap_alloc(h, need, false)
+            if buf_va == 0u64 {
+                win32_rt_base.tls_set_last_error(8u32)
+                return .Continue { rax: 0u64 }
+            }
+            cap = need
+            st_u = w25_call_va(h, W25_WININET_INT_BASE, [url_va, wf, buf_va, cap, need_va]) ?? W25_ERR_NOT_SUPPORTED.to_u64()
+        }
+    }
+    defer { let _ = wdh_heap_free(h, buf_va) }
+    if u32_lo(st_u) != 0u32 {
+        win32_rt_base.tls_set_last_error(u32_lo(st_u))
+        return .Continue { rax: 0u64 }
+    }
+    let lease_id = (try port_guest_mem.rd_u64(buf_va + 0u64)).ok() ?? 0u64
+    let status_code = ((try port_guest_mem.rd_u32(buf_va + 8u64)).ok() ?? 200u32).to_u16()
+    let path_len = ((try port_guest_mem.rd_u32(buf_va + 12u64)).ok() ?? 0u32).to_u64()
+    let hdr_len = ((try port_guest_mem.rd_u32(buf_va + 16u64)).ok() ?? 0u32).to_u64()
+    let body_len = ((try port_guest_mem.rd_u32(buf_va + 20u64)).ok() ?? 0u32).to_u64()
+    let url_str = w25_read_guest_z_str(url_va, wide, 4096u64) ?? ""
+    let p_bytes = w25_read_guest_bytes(buf_va + 24u64, path_len) ?? []
+    let h_bytes = w25_read_guest_bytes(buf_va + 24u64 + path_len, hdr_len) ?? []
+    let b_bytes = w25_read_guest_bytes(buf_va + 24u64 + path_len + hdr_len, body_len) ?? []
+    let cache_file = std.text.from_utf8_lossy(p_bytes.view_of())
+    let hdr_text = std.text.from_utf8_lossy(h_bytes.view_of())
+    let st = match std.sync.Shared.with(ext.inner, { ex_h => take_lazy(ex_h.net) }) {
+        .Ready(s) => move s
+        .Init => win32_net.NetState.new()
+        .Busy => {
+            let _ = w25_call_va(h, W25_WININET_INT_BASE + 16u64, [lease_id])
+            return reentrant_busy_action(h, "win32-net")
+        }
+    }
+    let created = st.create_cached_wininet_request(
+        h_session, url_str, flags, ctx_val, lease_id, cache_file, status_code, hdr_text, b_bytes.view_of(),
+    )
+    let notice: Option<win32_net.NetCallbackNotice> = if created is .Ok(req_h) {
+        st.peek_created_callback(req_h, ctx_val)
+    } else {
+        .None
+    }
+    put_ext_lazy_with(ext, move st) { ex_h, sg_h => put_lazy_staged(ex_h.net, sg_h) }
+    match created {
+        .Ok(req_h) => {
+            if notice is .Some(n) { w25_fire_wininet_notices(h, ext, [n]) }
+            .Continue { rax: req_h }
+        }
+        .Err(code) => {
+            let _ = w25_call_va(h, W25_WININET_INT_BASE + 16u64, [lease_id])
+            win32_rt_base.tls_set_last_error(code)
+            .Continue { rax: 0u64 }
+        }
+    }
+}
+
+priv fn w25_try_winhttp_ext_op(
+    h: RunnerHandle,
+    idx: u64,
+    rcx: u64,
+    rdx: u64,
+    r8: u64,
+    r9: u64,
+) -> Option<DispatchAction> needs { RunnerHostServices, RunnerBaseLayers } {
+    if rcx == 0u64 || win32_net.is_tagged_hinternet(rcx) { return .None }
+    let flag_va = wdh_heap_alloc(h, 4u64, true)
+    if flag_va == 0u64 { return .None }
+    defer { let _ = wdh_heap_free(h, flag_va) }
+    let rv_opt: Option<u64> = if idx == 6u64 {
+        w25_call_va(h, W25_WINHTTP_INT_BASE + 0u64, [rcx, flag_va])
+    } else if idx == 16u64 {
+        w25_call_va(h, W25_WINHTTP_INT_BASE + 16u64, [rcx, rdx, r8, r9, flag_va])
+    } else if idx == 15u64 {
+        w25_call_va(h, W25_WINHTTP_INT_BASE + 32u64, [rcx, rdx, r8, r9, flag_va])
+    } else if idx == 17u64 {
+        w25_call_va(h, W25_WINHTTP_INT_BASE + 48u64, [rcx, rdx, r8, r9, flag_va])
+    } else {
+        .None
+    }
+    let handled = (try port_guest_mem.rd_u32(flag_va)).ok() ?? 0u32
+    if handled != 0u32 && rv_opt is .Some(rax) {
+        return .Some(.Continue { rax })
+    }
+    .None
+}
+
+// ---------------------------------------------------------------------------
+// `.Net(va)` Wave 25 entry point (called from `ext_dispatch.blood:3524-3551`)
+// ---------------------------------------------------------------------------
+
+priv fn dispatch_net_w25(
+    h: RunnerHandle,
+    ext: ExtHandle,
+    target: DispatchTarget,
+    va: u64,
+    rcx: u64,
+    rdx: u64,
+    r8: u64,
+    r9: u64,
+    rsp: u64,
+) -> DispatchAction needs { RunnerHostServices, RunnerBaseLayers } {
+    let saved_rsp = w25_bind_rsp(h, rsp)
+    defer { if saved_rsp is .Some(p) { set_thread_active_rsp(h, p) } }
+    if va >= win32_net.NET_INTERNAL_W25_BASE && va < win32_net.NET_INTERNAL_W25_BASE + 0x1000u64 {
+        let st = match std.sync.Shared.with(ext.inner, { ex_h => take_lazy(ex_h.net) }) {
+            .Ready(s) => move s
+            .Init => win32_net.NetState.new()
+            .Busy => return reentrant_busy_action(h, "win32-net")
+        }
+        let res = win32_net.dispatch_net_internal_w25(mut st, va, rcx, rdx, r8, r9)
+        put_ext_lazy_with(ext, move st) { ex_h, sg_h => put_lazy_staged(ex_h.net, sg_h) }
+        return finish_opt_u64(h, target, res)
+    }
+    if try_forward_wininet_end_session(h, va, rcx, rdx, r8, r9) is .Some(fwd_rax) {
+        return .Continue { rax: fwd_rax }
+    }
+    let has_idx = va >= win32_net.DISPATCH_BASE
+        && va < win32_net.DISPATCH_END
+        && ((va - win32_net.DISPATCH_BASE) % BAND_STRIDE) == 0u64
+    let idx: u64 = if has_idx { (va - win32_net.DISPATCH_BASE) / BAND_STRIDE } else { 999u64 }
+
+    // WinHTTP ext handles (`0x67` proxy resolver / WebSocket).
+    if idx == 6u64 || idx == 15u64 || idx == 16u64 || idx == 17u64 {
+        if w25_try_winhttp_ext_op(h, idx, rcx, rdx, r8, r9) is .Some(act) {
+            return act
+        }
+    }
+    // DNS bridge (`0x62` local records/cache). Skip while a `0x62` callback is
+    // active on another OS thread to prevent AB-BA deadlock (`ext_worker` vs `0x62`).
+    if idx >= 53u64 && idx <= 56u64 && !runner_dns_cb_active_w25(h) {
+        if idx <= 55u64 {
+            let cs: u64 = if idx == 54u64 { 1u64 } else if idx == 55u64 { 2u64 } else { 3u64 }
+            let out_pp = w25_rd_stack_arg(rsp, 0u64)
+            let opts = u32_lo(r8)
+            let no_wire = (opts & W25_DNS_QUERY_NO_WIRE) != 0u32
+            if rcx != 0u64 && out_pp != 0u64 {
+                if w25_call_va(h, W25_DNS_INT_BASE, [rcx, rdx & 0xFFFFu64, opts.to_u64(), cs, out_pp]) is .Some(rc_u) {
+                    let rc = u32_lo(rc_u)
+                    if rc == 0u32 || no_wire { return .Continue { rax: rc.to_u64() } }
+                }
+            }
+        } else if rcx != 0u64 {
+            if w25_call_va(h, W25_DNS_INT_BASE + 16u64, [rcx, rdx & 0xFFFF_FFFFu64]) is .Some(freed) && freed != 0u64 {
+                return .Continue { rax: 0u64 }
+            }
+        }
+    }
+    // WinINet `InternetOpenUrl{A,W}` with `INTERNET_FLAG_FROM_CACHE`.
+    if idx == 33u64 || idx == 34u64 {
+        let flags = u32_lo(w25_rd_stack_arg(rsp, 0u64))
+        let ctx_val = w25_rd_stack_arg(rsp, 1u64)
+        if (flags & win32_net.INTERNET_FLAG_FROM_CACHE) != 0u32 {
+            return w25_open_cached_url(h, ext, rcx, rdx, idx == 34u64, flags, ctx_val)
+        }
+    }
+    // WinINet `InternetCloseHandle`: recursive post-order close + callbacks + lease release.
+    if idx == 50u64 {
+        let st = match std.sync.Shared.with(ext.inner, { ex_h => take_lazy(ex_h.net) }) {
+            .Ready(s) => move s
+            .Init => win32_net.NetState.new()
+            .Busy => return reentrant_busy_action(h, "win32-net")
+        }
+        let closed = st.close_wininet_tree(rcx)
+        put_ext_lazy_with(ext, move st) { ex_h, sg_h => put_lazy_staged(ex_h.net, sg_h) }
+        return match closed {
+            .Some((notices, leases)) => {
+                w25_release_cache_leases(h, leases.view_of())
+                w25_fire_wininet_notices(h, ext, notices.view_of())
+                .Continue { rax: 1u64 }
+            }
+            .None => .Continue { rax: 0u64 }
+        }
+    }
+    let st = match std.sync.Shared.with(ext.inner, { ex_h => take_lazy(ex_h.net) }) {
+        .Ready(s) => move s
+        .Init => win32_net.NetState.new()
+        .Busy => return reentrant_busy_action(h, "win32-net")
+    }
+    let online = with_meta(h) { mut m => m.net_online }
+    let res = if online {
+        provide { win32_net.HttpTransport.System, win32_net.DnsResolver.System } {
+            win32_net.dispatch_net_id(mut st, va, rcx, rdx, r8, r9, rsp)
+        }
+    } else {
+        provide { win32_net.HttpTransport.Offline, win32_net.DnsResolver.Offline } {
+            win32_net.dispatch_net_id(mut st, va, rcx, rdx, r8, r9, rsp)
+        }
+    }
+    let created_notice: Option<win32_net.NetCallbackNotice> = if (idx == 31u64 || idx == 32u64 || idx == 35u64 || idx == 36u64) {
+        if res is .Some(child_h) && child_h != 0u64 {
+            let ctx_val = w25_rd_stack_arg(rsp, 3u64)
+            st.peek_created_callback(child_h, ctx_val)
+        } else {
+            .None
+        }
+    } else {
+        .None
+    }
+    put_ext_lazy_with(ext, move st) { ex_h, sg_h => put_lazy_staged(ex_h.net, sg_h) }
+    if created_notice is .Some(n) {
+        w25_fire_wininet_notices(h, ext, [n])
+    }
+    finish_opt_u64(h, target, res)
+}
+
+// ---------------------------------------------------------------------------
+// `.SystemMisc(va)` URLMON guard (`ext_dispatch.blood:3646-3648`, `#1646`)
+// ---------------------------------------------------------------------------
+
+priv fn w25_is_builtin_dll(h: RunnerHandle, mod_lower: str) -> bool {
+    with_mapper(h) { mut slot =>
+        if slot is .Some(m) {
+            let found = false
+            m.registry.for_each_builtin { dll, _, _ =>
+                if dll == mod_lower { found = true }
+            }
+            found
+        } else {
+            false
+        }
+    }
+}
+
+priv fn try_dispatch_system_misc_urlmon_w25(
+    h: RunnerHandle,
+    va: u64,
+    rcx: u64,
+    rdx: u64,
+    r8: u64,
+    r9: u64,
+    rsp: u64,
+) -> Option<DispatchAction> needs { RunnerHostServices, RunnerBaseLayers } {
+    let base = win32_system_misc.DISPATCH_BASE
+    if va < base || ((va - base) % BAND_STRIDE) != 0u64 { return .None }
+    let idx = (va - base) / BAND_STRIDE
+    let saved_rsp: Option<u64> = if idx == 72u64 || idx == 78u64 || idx == 79u64 { w25_bind_rsp(h, rsp) } else { .None }
+    defer { if saved_rsp is .Some(p) { set_thread_active_rsp(h, p) } }
+    if idx == 67u64 && u32_lo(rdx) == win32_system_misc.PARSE_SECURITY_URL {
+        let cch = u32_lo(w25_rd_stack_arg(rsp, 0u64))
+        let out_cch = w25_rd_stack_arg(rsp, 1u64)
+        let reserved = u32_lo(w25_rd_stack_arg(rsp, 2u64))
+        if rcx == 0u64 || out_cch == 0u64 || reserved != 0u32 || (r9 == 0u64 && cch > 0u32) {
+            return .None
+        }
+        let .Some(url) = w25_read_guest_z_str(rcx, true, 4096u64) else { return .None }
+        let builtin_opt: Option<str> = if win32_system_misc.parse_res_module_name(url) is .Ok(m) {
+            if w25_is_builtin_dll(h, m) { .Some(move m) } else { .None }
+        } else {
+            .None
+        }
+        let hr = win32_system_misc.co_internet_parse_security_url(url, builtin_opt, r9, cch, out_cch)
+        return .Some(.Continue { rax: hr.cast_unsigned().to_u64() })
+    }
+    if idx == 72u64 { // CreateURLMoniker
+        if w25_call_va(h, W25_URLMON_INT_BASE + 0u64, [rcx, rdx, r8]) is .Some(rax) {
+            return .Some(.Continue { rax })
+        }
+    }
+    if idx == 78u64 || idx == 79u64 { // URLOpenBlockingStream{A,W}
+        let cb = w25_rd_stack_arg(rsp, 0u64)
+        let tok = if idx == 79u64 { W25_URLMON_INT_BASE + 16u64 } else { W25_URLMON_INT_BASE + 32u64 }
+        if w25_call_va(h, tok, [rcx, rdx, r8, r9 & 0xFFFF_FFFFu64, cb]) is .Some(rax) {
+            return .Some(.Continue { rax })
+        }
+    }
+    .None
+}
+
+// ---------------------------------------------------------------------------
+// `0x1804` (`WAVE_OP_WININET_OP`) & `0x1101:22` & NSI watch bridge
+// ---------------------------------------------------------------------------
+
+priv fn runner_wave_wininet_op_w25(
+    ctx: WaveHostCtx,
+    req: port_wave_abi.WaveHostReq,
+    mut rep: port_wave_abi.WaveHostRep,
+) -> i32 needs { RunnerHostServices } {
+    if ctx.ext_tx.is_empty() { return port_wave_abi.WAVE_HOST_UNAVAILABLE }
+    let blk = wdh_heap_alloc(ctx.h, 64u64, true)
+    if blk == 0u64 { return port_wave_abi.WAVE_HOST_UNAVAILABLE }
+    defer { let _ = wdh_heap_free(ctx.h, blk) }
+    let _ = (try port_guest_mem.wr_u64(blk + 0u64, req.a0)).is_ok()
+    let _ = (try port_guest_mem.wr_u64(blk + 8u64, req.a1)).is_ok()
+    let _ = (try port_guest_mem.wr_u64(blk + 16u64, req.a2)).is_ok()
+    let _ = (try port_guest_mem.wr_u64(blk + 24u64, req.a3)).is_ok()
+    let txt_va: u64 = 0u64
+    let txt_len: u64 = 0u64
+    if req.subop == 0u64 && req.in_len > 0u32 && req.in_ptr != 0u64 {
+        txt_len = std.num.min(req.in_len.to_u64(), 65_536u64)
+        txt_va = wdh_heap_alloc(ctx.h, txt_len, false)
+        if txt_va != 0u64 {
+            let tmp = Vec.zeroed_u8(txt_len)
+            if (try port_guest_mem.read_into(req.in_ptr, mut tmp.view_of_mut())).is_ok() {
+                let _ = (try port_guest_mem.write_from(txt_va, tmp.view_of())).is_ok()
+            } else {
+                txt_len = 0u64
+            }
+        } else {
+            txt_len = 0u64
+        }
+    }
+    defer { if txt_va != 0u64 { let _ = wdh_heap_free(ctx.h, txt_va) } }
+    let saved_le = win32_rt_base.tls_get_last_error()
+    let out = ext_dispatch_send_recv(
+        ctx.ext_tx[0], false,
+        .Net(win32_net.NET_INTERNAL_W25_BASE + req.subop * 16u64),
+        blk, txt_va, txt_len, 0u64, 0u64,
+        0u64, 0u64, 0u64, 0u64, 0u64,
+    )
+    win32_rt_base.tls_set_last_error(saved_le)
+    if !(out is .Continue(_)) { return port_wave_abi.WAVE_HOST_UNAVAILABLE }
+    let err = u32_lo((try port_guest_mem.rd_u64(blk + 32u64)).ok() ?? 0u64)
+    rep.r0 = (try port_guest_mem.rd_u64(blk + 40u64)).ok() ?? 0u64
+    rep.r1 = (try port_guest_mem.rd_u64(blk + 48u64)).ok() ?? 0u64
+    rep.r2 = (try port_guest_mem.rd_u64(blk + 56u64)).ok() ?? 0u64
+    rep.r3 = (try port_guest_mem.rd_u64(blk + 24u64)).ok() ?? 0u64
+    if err == 0u32 { return port_wave_abi.WAVE_HOST_OK }
+    rep.ntstatus = err.cast_signed()
+    rep.win32_err = err
+    if err == W25_ERR_INVALID_HANDLE { port_wave_abi.WAVE_HOST_NOT_FOUND }
+    else if err == W25_ERR_INVALID_PARAMETER { port_wave_abi.WAVE_HOST_INVALID_ARG }
+    else { port_wave_abi.WAVE_HOST_NOT_SUPPORTED }
+}
+
+priv fn runner_wave_ws2_post_iocp_status_w25(
+    ctx: WaveHostCtx,
+    req: port_wave_abi.WaveHostReq,
+    mut rep: port_wave_abi.WaveHostRep,
+) -> i32 needs { RunnerHostServices } {
+    let h_port = req.a0
+    let bytes = u32_lo(req.a1)
+    let status = u32_lo(req.a1 >> 32u32)
+    let key = req.a2
+    let overlapped = req.a3
+    if h_port == 0u64 { return port_wave_abi.WAVE_HOST_INVALID_ARG }
+    let ring_opt: Option<u64> = if std.sync.Shared.with(ctx.h.inner, { ri_h => take_slot_mt(ctx.h, SLOT_K32, ri_h.k32) }) is .Some(k32) {
+        let r = win32_kernel32.iocp_acquire_ring(k32, h_port)
+        put_slot_with(ctx.h, SLOT_K32, move k32) { ri_h, sg_h => put_slot_staged(ri_h.k32, sg_h) }
+        r
+    } else {
+        .None
+    }
+    let .Some(ring_va) = ring_opt else { return port_wave_abi.WAVE_HOST_NOT_FOUND }
+    defer win32_kernel32.iocp_release_ring(ring_va)
+    let ok = win32_kernel32.iocp_ring_push_status(ring_va, bytes, status, key, overlapped)
+    rep.r0 = if ok { 1u64 } else { 0u64 }
+    if ok { port_wave_abi.WAVE_HOST_OK } else { port_wave_abi.WAVE_HOST_NOT_SUPPORTED }
+}
+
+priv fn runner_wave_nsi_register_watch_w25(
+    ctx: WaveHostCtx,
+    req: port_wave_abi.WaveHostReq,
+    mut rep: port_wave_abi.WaveHostRep,
+) -> i32 needs { RunnerHostServices } {
+    if req.a1 == 1u64 {
+        let (_, _, nsis) = t4n_watches_load(shard_table_direct_handle(ctx.shards))
+        for i in 0u64..nsis.len() {
+            let ov = nsis[i].ov_va
+            if ov != 0u64 && ov < req.a0 + 32u64 && req.a0 < ov + 32u64 {
+                rep.ntstatus = W25_ERR_INVALID_PARAMETER.cast_signed(); rep.win32_err = W25_ERR_INVALID_PARAMETER
+                return port_wave_abi.WAVE_HOST_INVALID_ARG
+            }
+        }
+        return port_wave_abi.WAVE_HOST_OK
+    }
+    let .Some(ws) = std.sync.Shared.with(ctx.h.inner, { ri_h => try_take_slot_mt(ctx.h, SLOT_WS2, ri_h.ws2) }) else {
+        return port_wave_abi.WAVE_HOST_BUSY_REENTRANT
+    }
+    rep.r0 = ws.register_nsi_watch(req.a0)
+    put_slot_with(ctx.h, SLOT_WS2, move ws) { ri_h, sg_h => put_slot_staged(ri_h.ws2, sg_h) }
+    port_wave_abi.WAVE_HOST_OK
+}
+
+priv fn runner_wave_nsi_cancel_watch_w25(
+    ctx: WaveHostCtx,
+    req: port_wave_abi.WaveHostReq,
+    mut rep: port_wave_abi.WaveHostRep,
+) -> i32 needs { RunnerHostServices } {
+    let .Some(ws) = std.sync.Shared.with(ctx.h.inner, { ri_h => try_take_slot_mt(ctx.h, SLOT_WS2, ri_h.ws2) }) else {
+        return port_wave_abi.WAVE_HOST_BUSY_REENTRANT
+    }
+    let res = provide {
+        RunnerEventSignaler(share_runner_handle(ctx.h)),
+        RunnerWs2IocpHook(share_runner_handle(ctx.h)),
+    } {
+        ws.cancel_io_watch_apcs(win32_ws2.NSI_WATCH_HANDLE, req.a0, true)
+    }
+    put_slot_with(ctx.h, SLOT_WS2, move ws) { ri_h, sg_h => put_slot_staged(ri_h.ws2, sg_h) }
+    if res is .Some((true, _)) {
+        rep.r0 = 1u64
+        port_wave_abi.WAVE_HOST_OK
+    } else {
+        port_wave_abi.WAVE_HOST_NOT_FOUND
+    }
+}
+
+priv fn runner_wave_dns_cb_gate_w25(ctx: WaveHostCtx, enter: bool) -> i32 needs { RunnerHostServices } {
+    if std.sync.Shared.with(ctx.h.inner, { ri_h => try_take_slot_mt(ctx.h, SLOT_WS2, ri_h.ws2) }) is .Some(ws) {
+        ws.set_dns_cb_gate(enter)
+        put_slot_with(ctx.h, SLOT_WS2, move ws) { ri_h, sg_h => put_slot_staged(ri_h.ws2, sg_h) }
+    }
+    port_wave_abi.WAVE_HOST_OK
+}
+
+priv fn runner_dns_cb_active_w25(h: RunnerHandle) -> bool needs { RunnerHostServices } {
+    let .Some(ws) = std.sync.Shared.with(h.inner, { ri_h => try_take_slot_mt(h, SLOT_WS2, ri_h.ws2) }) else { return false }
+    let active = ws.is_dns_cb_active()
+    put_slot_with(h, SLOT_WS2, move ws) { ri_h, sg_h => put_slot_staged(ri_h.ws2, sg_h) }
+    active
+}
+
+priv fn runner_wave_take_wsa_cleanup_w25(ctx: WaveHostCtx, mut rep: port_wave_abi.WaveHostRep) -> i32 needs { RunnerHostServices } {
+    let tid = port_guest_mem.thr_self_id()
+    let hit = if std.sync.Shared.with(ctx.h.inner, { ri_h => try_take_slot_mt(ctx.h, SLOT_WS2, ri_h.ws2) }) is .Some(ws) {
+        let ok = ws.take_wsa_cleanup_tid(tid)
+        put_slot_with(ctx.h, SLOT_WS2, move ws) { ri_h, sg_h => put_slot_staged(ri_h.ws2, sg_h) }
+        ok
+    } else { false }
+    rep.r0 = if hit { 1u64 } else { 0u64 }
+    port_wave_abi.WAVE_HOST_OK
+}
+
+priv fn runner_dispatch_ws2_cleanup_w25(h: RunnerHandle) -> DispatchAction needs { RunnerHostServices, RunnerBaseLayers } {
+    let .Some(ws) = std.sync.Shared.with(h.inner, { ri_h => take_slot_mt(h, SLOT_WS2, ri_h.ws2) }) else {
+        return reentrant_busy_action(h, "ws2_32")
+    }
+    let rc = ws.wsa_cleanup()
+    let notify = rc == 0i32 && ws.startup_refcount() == 0u32
+    let tid = if notify { port_guest_mem.thr_self_id() } else { 0u64 }
+    if notify { ws.set_wsa_cleanup_tid(tid) }
+    put_slot_with(h, SLOT_WS2, move ws) { ri_h, sg_h => put_slot_staged(ri_h.ws2, sg_h) }
+    if notify {
+        let sle = win32_rt_base.tls_get_last_error(); let sw = win32_ws2.wsa_get_last_error()
+        let _ = wdh_call_u64(h, "ws2_32.dll", "WSALookupServiceEnd", [0u64])
+        win32_rt_base.tls_set_last_error(sle); win32_ws2.wsa_set_last_error(sw)
+        if std.sync.Shared.with(h.inner, { ri_h => take_slot_mt(h, SLOT_WS2, ri_h.ws2) }) is .Some(ws2) {
+            let _ = ws2.take_wsa_cleanup_tid(tid)
+            put_slot_with(h, SLOT_WS2, move ws2) { ri_h, sg_h => put_slot_staged(ri_h.ws2, sg_h) }
+        }
+    }
+    .Continue { rax: if rc == 0i32 { 0u64 } else { rc.to_i64().cast_unsigned() } }
+}
+
+// ---------------------------------------------------------------------------
+// `WS2` blocking hook, watch-event reset, `CancelIo[Ex]`, `CloseHandle`, APC
+// ---------------------------------------------------------------------------
+
+priv fn runner_ws2_enter_blocking_w25(h: RunnerHandle) -> Option<u64> needs { RunnerHostServices } {
+    let .Some(ws) = std.sync.Shared.with(h.inner, { ri_h => take_slot_mt(h, SLOT_WS2, ri_h.ws2) }) else { return .None }
+    let hv = ws.enter_blocking_call()
+    put_slot_with(h, SLOT_WS2, move ws) { ri_h, sg_h => put_slot_staged(ri_h.ws2, sg_h) }
+    hv
+}
+
+priv fn runner_ws2_leave_blocking_w25(h: RunnerHandle) -> bool needs { RunnerHostServices } {
+    let .Some(ws) = std.sync.Shared.with(h.inner, { ri_h => take_slot_mt(h, SLOT_WS2, ri_h.ws2) }) else { return false }
+    let c = ws.leave_blocking_call()
+    put_slot_with(h, SLOT_WS2, move ws) { ri_h, sg_h => put_slot_staged(ri_h.ws2, sg_h) }
+    c
+}
+
+priv fn runner_ws2_tick_blocking_w25(h: RunnerHandle, hv: u64) -> bool needs { RunnerHostServices, RunnerBaseLayers } {
+    let _ = invoke_guest_callback(h, hv, 0u64, 0u64, 0u64, 0u64).is_ok()
+    let .Some(ws) = std.sync.Shared.with(h.inner, { ri_h => take_slot_mt(h, SLOT_WS2, ri_h.ws2) }) else { return false }
+    let cancelled = ws.is_blocking_cancelled()
+    put_slot_with(h, SLOT_WS2, move ws) { ri_h, sg_h => put_slot_staged(ri_h.ws2, sg_h) }
+    cancelled
+}
+
+priv fn runner_ws2_ensure_apc_thunk_w25(h: RunnerHandle) -> Option<u64> needs { RunnerHostServices } {
+    let .Some(ws0) = std.sync.Shared.with(h.inner, { ri_h => take_slot_mt(h, SLOT_WS2, ri_h.ws2) }) else { return .None }
+    let existing = ws0.apc_thunk_page()
+    put_slot_with(h, SLOT_WS2, move ws0) { ri_h, sg_h => put_slot_staged(ri_h.ws2, sg_h) }
+    if existing != 0u64 { return .Some(existing) }
+    let ps = host_page_bytes()
+    let .Ok(page) = try port_guest_mem.vm_alloc(0u64, ps, port_guest_mem.PROT_RW, false) else { return .None }
+    // 48-byte Win64 4-arg LPWSAOVERLAPPED_COMPLETION_ROUTINE + HeapFree thunk (strict W^X).
+    let code: [u8; 48] = [
+        0x53u8, 0x48u8, 0x83u8, 0xECu8, 0x20u8, 0x48u8, 0x89u8, 0xCBu8,
+        0x4Cu8, 0x8Bu8, 0x13u8, 0x8Bu8, 0x4Bu8, 0x08u8, 0x8Bu8, 0x53u8,
+        0x10u8, 0x4Cu8, 0x8Bu8, 0x43u8, 0x18u8, 0x44u8, 0x8Bu8, 0x4Bu8,
+        0x20u8, 0x41u8, 0xFFu8, 0xD2u8, 0xFFu8, 0x53u8, 0x28u8, 0x48u8,
+        0x89u8, 0xC1u8, 0x31u8, 0xD2u8, 0x49u8, 0x89u8, 0xD8u8, 0xFFu8,
+        0x53u8, 0x30u8, 0x48u8, 0x83u8, 0xC4u8, 0x20u8, 0x5Bu8, 0xC3u8,
+    ]
+    let ok = (try port_guest_mem.write_from(page, code)).is_ok()
+        && (try port_guest_mem.vm_protect(page, ps, port_guest_mem.PROT_RX)).is_ok()
+    if !ok {
+        let _ = (try port_guest_mem.vm_free(page, ps)).is_ok()
+        return .None
+    }
+    if std.sync.Shared.with(h.inner, { ri_h => take_slot_mt(h, SLOT_WS2, ri_h.ws2) }) is .Some(ws1) {
+        if ws1.apc_thunk_page() == 0u64 {
+            ws1.set_apc_thunk_page(page)
+            put_slot_with(h, SLOT_WS2, move ws1) { ri_h, sg_h => put_slot_staged(ri_h.ws2, sg_h) }
+            return .Some(page)
+        }
+        let won = ws1.apc_thunk_page()
+        put_slot_with(h, SLOT_WS2, move ws1) { ri_h, sg_h => put_slot_staged(ri_h.ws2, sg_h) }
+        let _ = (try port_guest_mem.vm_free(page, ps)).is_ok()
+        return .Some(won)
+    }
+    let _ = (try port_guest_mem.vm_free(page, ps)).is_ok()
+    .None
+}
+
+priv fn runner_ws2_queue_apcs_w25(
+    h: RunnerHandle,
+    apcs: [win32_ws2.WatchApcEntry],
+) needs { RunnerHostServices } {
+    if apcs.is_empty() { return }
+    let .Some(thunk_va) = runner_ws2_ensure_apc_thunk_w25(h) else { return }
+    let fn_gph = with_mapper(h) { mut slot =>
+        if slot is .Some(m) {
+            match (try m.registry.resolve("kernel32.dll", .Name("GetProcessHeap"))) { .Ok(.FnPtr(v)) => v, _ => 0u64 }
+        } else { 0u64 }
+    }
+    let fn_hf = with_mapper(h) { mut slot =>
+        if slot is .Some(m) {
+            match (try m.registry.resolve("kernel32.dll", .Name("HeapFree"))) { .Ok(.FnPtr(v)) => v, _ => 0u64 }
+        } else { 0u64 }
+    }
+    if fn_gph == 0u64 || fn_hf == 0u64 { return }
+    let cur_tid = win32_kernel32.get_current_thread_id()
+    let saved_le = win32_rt_base.tls_get_last_error()
+    for i in 0u64..apcs.len() {
+        let e = apcs[i]
+        let tid = if e.win32_tid != 0u32 { e.win32_tid } else { cur_tid }
+        if e.completion_va == 0u64 || tid == 0u32 { continue }
+        let blk = wdh_heap_alloc(h, 56u64, false)
+        if blk == 0u64 { continue }
+        port_guest_mem.GuestMemSys.wr_u64(blk + 0u64, e.completion_va)
+        port_guest_mem.GuestMemSys.wr_u64(blk + 8u64, e.wsa_err.to_u64())
+        port_guest_mem.GuestMemSys.wr_u64(blk + 16u64, 0u64)
+        port_guest_mem.GuestMemSys.wr_u64(blk + 24u64, e.ov_va)
+        port_guest_mem.GuestMemSys.wr_u64(blk + 32u64, 0u64)
+        port_guest_mem.GuestMemSys.wr_u64(blk + 40u64, fn_gph)
+        port_guest_mem.GuestMemSys.wr_u64(blk + 48u64, fn_hf)
+        let queued = if std.sync.Shared.with(h.inner, { ri_h => take_slot_mt(h, SLOT_K32, ri_h.k32) }) is .Some(k32) {
+            let ok = win32_kernel32.queue_user_apc_for_tid(mut k32, thunk_va, tid, blk) != 0u32
+            put_slot_with(h, SLOT_K32, move k32) { ri_h, sg_h => put_slot_staged(ri_h.k32, sg_h) }
+            ok
+        } else { false }
+        if !queued { let _ = wdh_heap_free(h, blk) }
+    }
+    win32_rt_base.tls_set_last_error(saved_le)
+}
+
+priv fn runner_dispatch_ws2_watch_call_w25(
+    h: RunnerHandle,
+    id: u32,
+    rcx: u64,
+    rdx: u64,
+    r8: u64,
+    r9: u64,
+    cpu: x86_cpu.Cpu,
+) -> DispatchAction needs { RunnerHostServices, RunnerBaseLayers } {
+    let wargs: [u64; 10] = [
+        rcx, rdx, r8, r9,
+        x86_exec.read_win64_arg(cpu, 4u64) ?? 0u64,
+        x86_exec.read_win64_arg(cpu, 5u64) ?? 0u64,
+        x86_exec.read_win64_arg(cpu, 6u64) ?? 0u64,
+        x86_exec.read_win64_arg(cpu, 7u64) ?? 0u64,
+        x86_exec.read_win64_arg(cpu, 8u64) ?? 0u64,
+        x86_exec.read_win64_arg(cpu, 9u64) ?? 0u64,
+    ]
+    let cur_tid = win32_kernel32.get_current_thread_id()
+    let .Some(ws) = std.sync.Shared.with(h.inner) { ri_h => take_slot_mt(h, SLOT_WS2, ri_h.ws2) } else {
+        return reentrant_busy_action(h, "ws2_32")
+    }
+    let res = provide {
+        RunnerWs2IocpHook(share_runner_handle(h)),
+        RunnerWs2FileReadHook(share_runner_handle(h)),
+    } {
+        win32_ws2.dispatch_ws2_by_id_with_hooks(mut ws, id, wargs)
+    }
+    let ov_va: u64 = if id == 112u32 { rdx } else { wargs[7] }
+    let is_pending = res == .Some(W25_WSA_SOCKET_ERROR_U64) && win32_ws2.wsa_get_last_error() == W25_WSA_IO_PENDING
+    if is_pending && id == 112u32 && ov_va != 0u64 && r8 != 0u64 {
+        ws.set_pending_watch_win32_tid(ov_va, cur_tid)
+    }
+    put_slot_with(h, SLOT_WS2, move ws) { ri_h, sg_h => put_slot_staged(ri_h.ws2, sg_h) }
+    if is_pending && ov_va != 0u64 {
+        let internal = (try port_guest_mem.rd_u64(ov_va)).ok() ?? 0u64
+        if internal == 0x103u64 {
+            let raw_ev = (try port_guest_mem.rd_u64(ov_va + 24u64)).ok() ?? 0u64
+            let ev_h = raw_ev & (std.u64.MAX ^ 1u64)
+            if ev_h != 0u64 && !is_ws2_standalone_event(ev_h) {
+                let saved = win32_ws2.wsa_get_last_error()
+                if std.sync.Shared.with(h.inner, { ri_h => take_slot_mt(h, SLOT_NT, ri_h.nt) }) is .Some(nt) {
+                    let _ = win32_kernel32.reset_event(nt, ev_h)
+                    put_slot_with(h, SLOT_NT, move nt) { ri_h, sg_h => put_slot_staged(ri_h.nt, sg_h) }
+                    notify_sync_handle(h, ev_h)
+                }
+                win32_ws2.wsa_set_last_error(saved)
+            }
+        }
+    }
+    .Continue { rax: res ?? 0u64 }
+}
+
+priv fn is_ws2_watch_handle_w25(handle: u64) -> bool {
+    (handle & 0xFF00_0000_0000_0000u64) == win32_ws2.WATCH_HANDLE_TAG
+        || handle == win32_ws2.NSI_WATCH_HANDLE
+}
+
+priv fn close_ws2_watch_handle_w25(h: RunnerHandle, handle: u64) -> u32 needs { RunnerHostServices, RunnerBaseLayers } {
+    if handle == win32_ws2.NSI_WATCH_HANDLE {
+        win32_rt_base.tls_set_last_error(0u32)
+        return 1u32
+    }
+    let .Some(ws) = std.sync.Shared.with(h.inner, { ri_h => take_slot_mt(h, SLOT_WS2, ri_h.ws2) }) else {
+        win32_rt_base.tls_set_last_error(W25_ERR_INVALID_HANDLE)
+        return 0u32
+    }
+    let apcs_opt = provide { RunnerWs2IocpHook(share_runner_handle(h)) } {
+        ws.close_config_watch_apcs(handle)
+    }
+    put_slot_with(h, SLOT_WS2, move ws) { ri_h, sg_h => put_slot_staged(ri_h.ws2, sg_h) }
+    match apcs_opt {
+        .Some(apcs) => {
+            runner_ws2_queue_apcs_w25(h, apcs.view_of())
+            1u32
+        }
+        .None => {
+            win32_rt_base.tls_set_last_error(W25_ERR_INVALID_HANDLE)
+            0u32
+        }
+    }
+}
+
+priv fn try_cancel_ws2_or_nsi_io_w25(
+    h: RunnerHandle,
+    handle: u64,
+    ov_va: u64,
+    ex: bool,
+) -> Option<u32> needs { RunnerHostServices, RunnerBaseLayers } {
+    if handle == 0u64 || handle == std.u64.MAX { return .None }
+    let .Some(ws) = std.sync.Shared.with(h.inner, { ri_h => take_slot_mt(h, SLOT_WS2, ri_h.ws2) }) else { return .None }
+    let res = provide { RunnerWs2IocpHook(share_runner_handle(h)) } {
+        ws.cancel_io_watch_apcs(handle, ov_va, ex)
+    }
+    put_slot_with(h, SLOT_WS2, move ws) { ri_h, sg_h => put_slot_staged(ri_h.ws2, sg_h) }
+    let .Some((hit, apcs)) = res else { return .None }
+    if hit && handle == win32_ws2.NSI_WATCH_HANDLE && ov_va != 0u64 {
+        let saved = win32_rt_base.tls_get_last_error()
+        let _ = wdh_call_u64(h, "iphlpapi.dll", "CancelIPChangeNotify", [ov_va])
+        win32_rt_base.tls_set_last_error(saved)
+    }
+    if !hit {
+        win32_rt_base.tls_set_last_error(W25_ERR_NOT_FOUND)
+        return .Some(0u32)
+    }
+    runner_ws2_queue_apcs_w25(h, apcs.view_of())
+    win32_rt_base.tls_set_last_error(0u32)
+    .Some(1u32)
+}

@@ -31,6 +31,7 @@ pub const INTERNET_FLAG_KEEP_CONNECTION: u32 = 0x0040_0000
 pub const INTERNET_FLAG_NO_AUTO_REDIRECT: u32 = 0x0020_0000
 pub const INTERNET_FLAG_NO_COOKIES: u32 = 0x0008_0000
 pub const INTERNET_FLAG_NO_CACHE_WRITE: u32 = 0x0400_0000
+pub const INTERNET_FLAG_FROM_CACHE: u32 = 0x0100_0000
 pub const INTERNET_FLAG_DONT_CACHE: u32 = INTERNET_FLAG_NO_CACHE_WRITE
 pub const INTERNET_FLAG_PRAGMA_NOCACHE: u32 = 0x0000_0100
 
@@ -69,10 +70,14 @@ pub const INTERNET_OPTION_DATA_SEND_TIMEOUT: u32 = 7
 pub const INTERNET_OPTION_DATA_RECEIVE_TIMEOUT: u32 = 8
 pub const INTERNET_OPTION_HANDLE_TYPE: u32 = 9
 pub const INTERNET_OPTION_CONTEXT_VALUE: u32 = 10
+pub const INTERNET_OPTION_CONTEXT_VALUE_NEW: u32 = 45
+pub const INTERNET_OPTION_REQUEST_FLAGS: u32 = 23
 pub const INTERNET_OPTION_USERNAME: u32 = 28
 pub const INTERNET_OPTION_PASSWORD: u32 = 29
 pub const INTERNET_OPTION_SECURITY_FLAGS: u32 = 31
+pub const INTERNET_OPTION_DATAFILE_NAME: u32 = 33
 pub const INTERNET_OPTION_URL: u32 = 34
+pub const INTERNET_REQFLAG_FROM_CACHE: u32 = 0x0000_0001
 pub const INTERNET_OPTION_REFRESH: u32 = 37
 pub const INTERNET_OPTION_SETTINGS_CHANGED: u32 = 39
 pub const INTERNET_OPTION_USER_AGENT: u32 = 41
@@ -500,7 +505,7 @@ priv fn internet_set_option_impl(
             })
             BOOL_TRUE
         }
-        INTERNET_OPTION_CONTEXT_VALUE => {
+        INTERNET_OPTION_CONTEXT_VALUE | INTERNET_OPTION_CONTEXT_VALUE_NEW => {
             let val = match read_qword_option_arg(buf_va, buf_len) {
                 .Ok(v) => v
                 .Err(c) => return fail_bool(c)
@@ -584,7 +589,23 @@ priv fn internet_query_option_impl(
             }
             write_guest_dword_opt(buf_va, len_va, ht)
         }
-        INTERNET_OPTION_CONTEXT_VALUE => write_guest_qword_opt(buf_va, len_va, obj.context_value)
+        INTERNET_OPTION_CONTEXT_VALUE | INTERNET_OPTION_CONTEXT_VALUE_NEW => write_guest_qword_opt(buf_va, len_va, obj.context_value)
+        INTERNET_OPTION_REQUEST_FLAGS => {
+            if obj.kind != .Request {
+                .Err(ERROR_INTERNET_INCORRECT_HANDLE_TYPE)
+            } else {
+                write_guest_dword_opt(buf_va, len_va, if obj.from_cache { INTERNET_REQFLAG_FROM_CACHE } else { 0u32 })
+            }
+        }
+        INTERNET_OPTION_DATAFILE_NAME => {
+            if obj.kind != .Request {
+                .Err(ERROR_INTERNET_INCORRECT_HANDLE_TYPE)
+            } else if obj.cache_file_name.is_empty() {
+                .Err(ERROR_INTERNET_ITEM_NOT_FOUND)
+            } else {
+                write_guest_str_bytes_with_nul(buf_va, len_va, obj.cache_file_name, wide)
+            }
+        }
         INTERNET_OPTION_SECURITY_FLAGS => write_guest_dword_opt(buf_va, len_va, obj.security_flags)
         INTERNET_OPTION_USER_AGENT => write_guest_str_bytes(buf_va, len_va, obj.user_agent, wide)
         INTERNET_OPTION_USERNAME => write_guest_str_bytes(buf_va, len_va, obj.user_name, wide)
@@ -967,6 +988,9 @@ pub fn internet_write_file(
         }
         if next_len > MAX_BODY_BYTES {
             return .Err(ERROR_NOT_ENOUGH_MEMORY)
+        }
+        if obj.staged && next_len > obj.expected_total_length {
+            return .Err(ERROR_INVALID_PARAMETER)
         }
         for i in 0u64..bytes.len() {
             obj.request_body.push(bytes[i])

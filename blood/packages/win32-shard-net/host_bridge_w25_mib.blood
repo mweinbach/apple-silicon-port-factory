@@ -212,22 +212,9 @@ priv fn w25_ensure_thunk_page() -> Option<u64> needs {
     .Some(page)
 }
 
-priv fn w25_dup_current_thread() -> Option<u64> needs {
-    port_guest_mem.GuestMemSys,
-    port_wave_abi.WaveHostSys,
-} {
-    let sc = nb_scratch_alloc(8u64)
-    if sc == 0u64 { return .None }
-    defer nb_scratch_free(sc)
-    port_guest_mem.GuestMemSys.wr_u64(sc, 0u64)
-    let args: [u64; 7] = [
-        NB_INVALID_HANDLE, NB_CURRENT_THREAD_PSEUDO, NB_INVALID_HANDLE, sc, 0u64, 0u64, NB_DUP_SAME_ACCESS,
-    ]
+priv fn w25_dns_cb_gate(enter: bool) needs { port_guest_mem.GuestMemSys, port_wave_abi.WaveHostSys } {
     let rep = port_wave_abi.WaveHostRep.zero()
-    let rc = nb_fwd_rep(port_wave_abi.WAVE_OP_HANDLE_DUP, 0u64, args, mut rep)
-    if rc != port_wave_abi.WAVE_HOST_OK || rep.r0 == 0u64 { return .None }
-    let dup = port_guest_mem.GuestMemSys.rd_u64(sc)
-    if dup == 0u64 { .None } else { .Some(dup) }
+    let _ = nb_op(port_wave_abi.WAVE_OP_WININET_OP, 19u64, if enter { 1u64 } else { 0u64 }, 0u64, 0u64, 0u64, mut rep)
 }
 
 // ---------------------------------------------------------------------------
@@ -257,7 +244,9 @@ priv fn nb_w25_ws2_validate_apc_thread() -> Option<u64> needs {
     if w25_ensure_thunk_page().is_none() { return .None }
     if nb_resolve_dll("kernel32.dll", "GetProcessHeap").is_none() { return .None }
     if nb_resolve_dll("kernel32.dll", "HeapFree").is_none() { return .None }
-    w25_dup_current_thread()
+    let .Some(tid_u) = nb_call_dll("kernel32.dll", "GetCurrentThreadId", []) else { return .None }
+    let tid = nb_lo32(tid_u).to_u64()
+    if tid == 0u64 { .None } else { .Some(tid) }
 }
 
 priv fn nb_w25_ws2_queue_io_apc(
@@ -271,11 +260,22 @@ priv fn nb_w25_ws2_queue_io_apc(
     port_guest_mem.GuestMemSys,
     port_wave_abi.WaveHostSys,
 } {
-    defer { if thread_token != 0u64 { let _ = nb_close_handle(thread_token) } }
-    if thread_token == 0u64 || routine == 0u64 { return }
+    let tid = nb_lo32(thread_token).to_u64()
+    if tid == 0u64 || routine == 0u64 { return }
     let .Some(page) = w25_ensure_thunk_page() else { return }
     let .Some(fn_gph) = nb_resolve_dll("kernel32.dll", "GetProcessHeap") else { return }
     let .Some(fn_hf) = nb_resolve_dll("kernel32.dll", "HeapFree") else { return }
+    let cur_tid = match nb_call_dll("kernel32.dll", "GetCurrentThreadId", []) {
+        .Some(v) => nb_lo32(v).to_u64()
+        .None => 0u64
+    }
+    let h_thr: u64 = if tid == cur_tid {
+        NB_CURRENT_THREAD_PSEUDO
+    } else {
+        nb_call_dll("kernel32.dll", "OpenThread", [0x0010u64, 0u64, tid]) ?? 0u64
+    }
+    if h_thr == 0u64 { return }
+    defer { if h_thr != NB_CURRENT_THREAD_PSEUDO { let _ = nb_close_handle(h_thr) } }
     let blk = nb_scratch_alloc(56u64)
     if blk == 0u64 { return }
     port_guest_mem.GuestMemSys.wr_u64(blk + 0u64, routine)
@@ -286,7 +286,7 @@ priv fn nb_w25_ws2_queue_io_apc(
     port_guest_mem.GuestMemSys.wr_u64(blk + 40u64, fn_gph)
     port_guest_mem.GuestMemSys.wr_u64(blk + 48u64, fn_hf)
     let rep = port_wave_abi.WaveHostRep.zero()
-    let rc = nb_op(port_wave_abi.WAVE_OP_QUEUE_USER_APC, 0u64, page + NB_THUNK_OFF_WS2_APC, thread_token, blk, 0u64, mut rep)
+    let rc = nb_op(port_wave_abi.WAVE_OP_QUEUE_USER_APC, 0u64, page + NB_THUNK_OFF_WS2_APC, h_thr, blk, 0u64, mut rep)
     if rc != port_wave_abi.WAVE_HOST_OK || rep.r0 == 0u64 {
         nb_scratch_free(blk)
     }
@@ -785,6 +785,13 @@ priv fn w25_nsi_submit(subop: u64, a0: u64, handle_out_va: u64, overlapped_va: u
     if !nb_probe(handle_out_va, 8u64, true) || !nb_probe(overlapped_va, 32u64, true) {
         return NB_ERR_INVALID_PARAMETER
     }
+    if handle_out_va < overlapped_va + 32u64 && overlapped_va < handle_out_va + 8u64 {
+        return NB_ERR_INVALID_PARAMETER
+    }
+    let crep = port_wave_abi.WaveHostRep.zero()
+    if nb_op(port_wave_abi.WAVE_OP_WININET_OP, 17u64, overlapped_va, 1u64, 0u64, 0u64, mut crep) == port_wave_abi.WAVE_HOST_INVALID_ARG {
+        return NB_ERR_INVALID_PARAMETER
+    }
     let raw_ev = port_guest_mem.GuestMemSys.rd_u64(overlapped_va + 24u64)
     let ev_h = raw_ev & (0xFFFF_FFFF_FFFF_FFFFu64 ^ 1u64)
     if ev_h != 0u64 {
@@ -802,6 +809,13 @@ priv fn nb_w25_nsi_request_change(table_id: u32, handle_out_va: u64, overlapped_
     port_wave_abi.WaveHostSys,
 } {
     let st = w25_nsi_submit(27u64, table_id.to_u64(), handle_out_va, overlapped_va)
+    if st == NB_ERR_IO_PENDING {
+        let drep = port_wave_abi.WaveHostRep.zero()
+        let drc = nb_op(port_wave_abi.WAVE_OP_WININET_OP, 17u64, overlapped_va, 0u64, 0u64, 0u64, mut drep)
+        if drc == port_wave_abi.WAVE_HOST_OK && drep.r0 != 0u64 && handle_out_va != 0u64 {
+            port_guest_mem.GuestMemSys.wr_u64(handle_out_va, drep.r0)
+        }
+    }
     if st != NB_ERR_SUCCESS { win32_rt_base.tls_set_last_error(st) }
     st
 }
@@ -820,6 +834,11 @@ priv fn nb_w25_nsi_cancel_change(overlapped_va: u64) -> u32 needs {
     if overlapped_va == 0u64 { return NB_ERR_INVALID_PARAMETER }
     let rep = port_wave_abi.WaveHostRep.zero()
     let rc = nb_op(port_wave_abi.WAVE_OP_NET_MIB_OP, 28u64, overlapped_va, 0u64, 0u64, 0u64, mut rep)
+    let wrep = port_wave_abi.WaveHostRep.zero()
+    let wrc = nb_op(port_wave_abi.WAVE_OP_WININET_OP, 18u64, overlapped_va, 0u64, 0u64, 0u64, mut wrep)
+    if rc == port_wave_abi.WAVE_HOST_OK || wrc == port_wave_abi.WAVE_HOST_OK {
+        return NB_ERR_SUCCESS
+    }
     w25_aux_err(rc, rep, NB_ERR_NOT_FOUND)
 }
 

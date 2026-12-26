@@ -44,6 +44,14 @@ priv fn bridge_winsock_ext(
 } {
     let sh_owned = sh.share()
     provide { WaveWinsockExtHost(move sh_owned) } {
+        if req.rcx == 0u64 && req.rdx == 0u64 && req.r8 == 0u64 && req.r9 == 0u64 {
+            let crep = port_wave_abi.WaveHostRep.zero()
+            let crc = nb_op(port_wave_abi.WAVE_OP_WININET_OP, 20u64, 0u64, 0u64, 0u64, 0u64, mut crep)
+            if crc == port_wave_abi.WAVE_HOST_OK && crep.r0 != 0u64 {
+                win32_winsock_ext.on_wsa_cleanup(mut st)
+                return port_wave_abi.WaveCallReply.continue_rax(0u64)
+            }
+        }
         dispatch_body_winsock_ext(mut st, req)
     }
 }
