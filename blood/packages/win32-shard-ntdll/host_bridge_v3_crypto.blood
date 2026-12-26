@@ -363,8 +363,19 @@ priv fn wh_v3_ext_store_query(
     }
     let saved = win32_rt_base.tls_get_last_error()
     defer win32_rt_base.tls_set_last_error(saved)
-    // `CERT_STORE_CTRL_COMMIT` (3) is read-only in `win32_crypt32` and returns
-    // `ERROR_ACCESS_DENIED` on read-only stores, `ERROR_INVALID_HANDLE` if closed.
+    let (rc, rep) = wh_call_op(port_wave_abi.WAVE_OP_CERT_STORE_OP, 21u64, 3u16, store, 0u64, 0u64, 0u64)
+    if rc == port_wave_abi.WAVE_HOST_OK && rep.r0 != 0u64 {
+        let bits = rep.r1
+        if (bits & 1u64) != 0u64 {
+            return win32_crypt32_b.HostStoreInfo {
+                valid: true
+                read_only: (bits & 2u64) != 0u64
+                is_collection: (bits & 4u64) != 0u64
+            }
+        }
+        return win32_crypt32_b.HostStoreInfo.invalid()
+    }
+    // Fallback if runner does not support `0x0F07:21` flags=3.
     let a: [u64; 4] = [store, 0u64, 3u64, 0u64]
     let (ok, err) = wh_call_ext_bool(WH_SLOT_CRYPT32_B, "crypt32.dll", "CertControlStore", a, WH_ERR_INVALID_HANDLE)
     if ok {

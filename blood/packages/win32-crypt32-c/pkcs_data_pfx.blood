@@ -398,6 +398,9 @@ priv fn encoder_update(mut enc: CmsgEncoder, chunk: [u8], last: bool) -> Result<
 priv fn encoder_get_param(mut enc: CmsgEncoder, param: u32, out_va: u64, size_va: u64) -> i32
     needs { port_guest_mem.GuestMemSys, win32_bcrypt.BcryptAppleFfi, Crypt32CHost }
 {
+    if param == CMSG_TYPE_PARAM {
+        return write_bytes_out(u32_le_vec(if enc.algorithm.is_some() { CMSG_HASHED } else { CMSG_DATA }), out_va, size_va)
+    }
     if param == CMSG_CONTENT_PARAM || param == CMSG_BARE_CONTENT_PARAM {
         if enc.stream.is_some() { return crypt_error(E_INVALIDARG_U32) }
         let bare = param == CMSG_BARE_CONTENT_PARAM
@@ -842,9 +845,15 @@ pub fn crypt_msg_control(
     }
     // Check if handle belongs to an external decoded message (e.g. `win32_crypt32`).
     match Crypt32CHost.msg_snapshot_decoded(h_msg) {
-        .Ok(_) => {
+        .Ok(snap) => {
             if control_type != CMSG_CTRL_VERIFY_HASH {
                 crypt_error(CRYPT_E_CONTROL_TYPE)
+            } else if snap.msg_type == CMSG_HASHED {
+                match decoded_hashed_parse(snap.bare_content.view_of(), CMSG_HASHED, false) {
+                    .Ok(.Some(dec)) => crypt_result(decoded_hashed_verify(dec))
+                    .Ok(.None) => crypt_error(CRYPT_E_INVALID_MSG_TYPE_MSG)
+                    .Err(code) => crypt_error(code)
+                }
             } else {
                 crypt_error(CRYPT_E_INVALID_MSG_TYPE_MSG)
             }

@@ -10,6 +10,9 @@ namespace win32_crypt32
 pub const INTERNAL_BRIDGE_BASE: u64 = DISPATCH_BASE + 0x0001_0000u64
 pub const INTERNAL_MSG_SNAPSHOT: u64 = INTERNAL_BRIDGE_BASE + 0u64 * DISPATCH_STRIDE
 pub const INTERNAL_MSG_COMMIT_COUNTERSIGN: u64 = INTERNAL_BRIDGE_BASE + 1u64 * DISPATCH_STRIDE
+pub const INTERNAL_STORE_INFO: u64 = INTERNAL_BRIDGE_BASE + 2u64 * DISPATCH_STRIDE
+pub const INTERNAL_ADD_CERT_LINK: u64 = INTERNAL_BRIDGE_BASE + 3u64 * DISPATCH_STRIDE
+pub const INTERNAL_PKCS7_CRLS: u64 = INTERNAL_BRIDGE_BASE + 4u64 * DISPATCH_STRIDE
 
 pub const CMSG_SIGNER_UNAUTH_ATTR_PARAM: u32 = 10
 pub const CMSG_ENCODED_SIGNER: u32 = 28
@@ -182,6 +185,226 @@ priv fn bridge_msg_commit_countersign(
     rc.to_u64()
 }
 
+priv fn dec_shared_cert_ref(mut state: Crypt32State, sid: u64) -> bool {
+    let cur = state.shared_refs.lookup(sid) ?? 0u64
+    if cur <= 1u64 {
+        let _ = state.shared_refs.remove(sid)
+        let _ = state.shared_props.remove(sid)
+        true
+    } else {
+        state.shared_refs.insert(sid, cur - 1u64)
+        false
+    }
+}
+
+priv fn cert_get_prop_bytes(state: Crypt32State, rec: CertRecord, prop_id: u32) -> Option<Vec<u8>> {
+    if rec.shared_id != 0 {
+        if state.shared_props.get_view(rec.shared_id) is .Some(m) {
+            return m.get_cloned(prop_id)
+        }
+        return .None
+    }
+    rec.props.get_cloned(prop_id)
+}
+
+priv fn cert_set_shared_prop(mut state: Crypt32State, sid: u64, prop_id: u32, move val: Vec<u8>) {
+    let m = state.shared_props.remove(sid) ?? Map.new()
+    m.insert(prop_id, move val)
+    state.shared_props.insert(sid, move m)
+}
+
+priv fn cert_del_shared_prop(mut state: Crypt32State, sid: u64, prop_id: u32) {
+    if state.shared_props.remove(sid) is .Some(m) {
+        let _ = m.remove(prop_id)
+        state.shared_props.insert(sid, move m)
+    }
+}
+
+priv fn cert_clone_effective_props(state: Crypt32State, rec: CertRecord) -> Map<u32, Vec<u8>> {
+    if rec.shared_id != 0 {
+        if state.shared_props.get_view(rec.shared_id) is .Some(m) {
+            return clone_props_map(m)
+        }
+        return Map.new()
+    }
+    clone_props_map(rec.props)
+}
+
+priv fn cert_enum_next_prop(state: Crypt32State, rec: CertRecord, prev: u32) -> (bool, u32) {
+    let keys: Vec<u32> = if rec.shared_id != 0 {
+        if state.shared_props.get_view(rec.shared_id) is .Some(m) {
+            let v: Vec<u32> = Vec.new()
+            for k in m.keys_view() { v.push(k) }
+            move v
+        } else { Vec.new() }
+    } else {
+        let v: Vec<u32> = Vec.new()
+        for k in rec.props.keys_view() { v.push(k) }
+        move v
+    }
+    let best: u32 = 0u32
+    let found = false
+    for k in keys.view_of() {
+        if k > prev && (!found || k < best) {
+            best = k
+            found = true
+        }
+    }
+    (found, best)
+}
+
+priv fn bridge_store_info(state: Crypt32State, h_store: u64) -> u64 {
+    let .Some(inner) = untag_handle(h_store, HCERTSTORE_TAG) else { return 0u64 }
+    let .Some(st) = state.stores.get(inner) else { return 0u64 }
+    let bits: u64 = 1u64
+    if st.readonly { bits |= 2u64 }
+    if st.is_collection { bits |= 4u64 }
+    if st.is_transient_memory { bits |= 8u64 }
+    bits
+}
+
+/// Add a certificate link referencing `source_va`'s `der_va`, `info_va`, and
+/// shared property bag into `target_h`. Returns `1` on success (`*out_va` set
+/// if non-null), `0` on failure with `LastError` set.
+priv fn bridge_add_cert_link(
+    mut state: Crypt32State,
+    target_h: u64,
+    source_va: u64,
+    disposition: u32,
+    out_va: u64,
+) -> u64 needs { port_guest_mem.GuestMemSys } {
+    if out_va != 0u64 && !checked_va_span(out_va, 8u64) {
+        set_last_error(ERROR_INVALID_PARAMETER)
+        return 0u64
+    }
+    let .Some(inner) = untag_handle(target_h, HCERTSTORE_TAG) else {
+        set_last_error(ERROR_INVALID_HANDLE)
+        return 0u64
+    }
+    let .Some(st) = state.stores.get(inner) else {
+        set_last_error(ERROR_INVALID_HANDLE)
+        return 0u64
+    }
+    if st.is_collection || disposition < 1u32 || disposition > 4u32 {
+        set_last_error(0x8007_0057u32)
+        return 0u64
+    }
+    if st.readonly {
+        set_last_error(0x8007_0005u32)
+        return 0u64
+    }
+    let .Some(src_peek) = state.certs.get_view(source_va) else {
+        set_last_error(ERROR_INVALID_HANDLE)
+        return 0u64
+    }
+    let src_der = clone_u8_slice(src_peek.der.view_of())
+    let found_opt: Option<u64> = if disposition != CERT_STORE_ADD_ALWAYS {
+        find_store_cert_by_der(state, inner, src_der.view_of())
+    } else { .None }
+    if found_opt is .Some(found_va) {
+        if disposition == CERT_STORE_ADD_NEW {
+            set_last_error(0x8009_2005u32) // CRYPT_E_EXISTS
+            return 0u64
+        }
+        if disposition == CERT_STORE_ADD_USE_EXISTING {
+            if out_va != 0u64 {
+                if !bump_cert_ref(mut state, found_va) { return 0u64 }
+                let _ = guest_write_u64(out_va, found_va)
+            }
+            return 1u64
+        }
+        // REPLACE_EXISTING: remove existing context from store.
+        let _ = store_remove_ctx(mut state, inner, found_va)
+        let _ = release_cert_ref(mut state, found_va)
+    }
+    let .Some(link_va) = heap_alloc_bytes(mut state, CERT_CONTEXT_SIZE) else {
+        set_last_error(ERROR_NOT_ENOUGH_MEMORY)
+        return 0u64
+    }
+    let .Some(src) = state.certs.remove(source_va) else {
+        heap_free_bytes(mut state, link_va)
+        set_last_error(ERROR_INVALID_HANDLE)
+        return 0u64
+    }
+    let sid = src.shared_id
+    if sid == 0u64 {
+        sid = state.next_shared_id
+        state.next_shared_id += 1u64
+        src.shared_id = sid
+        let migrated = std.mem.replace(mut src.props, Map.new())
+        state.shared_props.insert(sid, move migrated)
+        state.shared_refs.insert(sid, 2u64)
+    } else {
+        let cur = state.shared_refs.lookup(sid) ?? 1u64
+        state.shared_refs.insert(sid, cur + 1u64)
+    }
+    let hdr = std.bytes.Bytes.with_capacity(CERT_CONTEXT_SIZE)
+    hdr.push_u32_le(src.encoding_type)
+    hdr.push_u32_le(0u32)
+    hdr.push_u64_le(src.der_va)
+    hdr.push_u32_le(src.der.len().to_u32())
+    hdr.push_u32_le(0u32)
+    hdr.push_u64_le(src.info_va)
+    hdr.push_u64_le(target_h)
+    let link_rec = CertRecord {
+        ctx_va: link_va
+        der_va: src.der_va
+        info_va: src.info_va
+        encoding_type: src.encoding_type
+        der: clone_u8_slice(src.der.view_of())
+        subject: src.subject.clone()
+        serial: clone_u8_slice(src.serial.view_of())
+        serial_le: clone_u8_slice(src.serial_le.view_of())
+        issuer_der: clone_u8_slice(src.issuer_der.view_of())
+        subject_der: clone_u8_slice(src.subject_der.view_of())
+        spki_alg_oid: src.spki_alg_oid.clone()
+        spki_pub_bytes: clone_u8_slice(src.spki_pub_bytes.view_of())
+        spki_pub_unused_bits: src.spki_pub_unused_bits
+        sha1: clone_u8_slice(src.sha1.view_of())
+        md5: clone_u8_slice(src.md5.view_of())
+        sha256: clone_u8_slice(src.sha256.view_of())
+        pubkey_md5: clone_u8_slice(src.pubkey_md5.view_of())
+        extensions: clone_ext_list(src.extensions.view_of())
+        props: Map.new()
+        refcount: if out_va != 0u64 { 2u64 } else { 1u64 }
+        store_handle: target_h
+        in_store: true
+        seq_id: state.next_seq
+        shared_id: sid
+    }
+    state.next_seq += 1u64
+    state.certs.insert(source_va, move src)
+    let _ = guest_write_exact(link_va, hdr.view_of())
+    state.certs.insert(link_va, move link_rec)
+    let _ = store_push_ctx(mut state, inner, link_va)
+    if out_va != 0u64 { let _ = guest_write_u64(out_va, link_va) }
+    1u64
+}
+
+/// Extract concatenated `lp32(crl_der)` blobs from a PKCS#7 `CRYPT_DATA_BLOB`
+/// at `blob_va`. Writes needed byte count to `need_va`; copies if `out_va != 0`
+/// and `out_cap >= needed`. Returns `1` on parse success, `0` otherwise.
+priv fn bridge_pkcs7_crls(
+    blob_va: u64,
+    out_va: u64,
+    out_cap: u64,
+    need_va: u64,
+) -> u64 needs { port_guest_mem.GuestMemSys } {
+    let .Some(blob) = read_guest_data_blob(blob_va, C32_MAX_CMS_LEN) else { return 0u64 }
+    let .Some(msg) = parse_cms_content_info(blob.view_of()) else { return 0u64 }
+    let packed = std.bytes.Bytes.new()
+    for c in msg.crls.view_of() {
+        packed.push_u32_le(c.len().to_u32())
+        packed.push_bytes(c.view_of())
+    }
+    let raw = std.bytes.Bytes.into_vec(move packed)
+    if need_va != 0u64 { let _ = guest_write_u32(need_va, raw.len().to_u32()) }
+    if out_va != 0u64 && !raw.is_empty() && out_cap >= raw.len() {
+        let _ = guest_write_exact(out_va, raw.view_of())
+    }
+    1u64
+}
+
 priv fn dispatch_crypt32_internal_bridge(
     mut state: Crypt32State,
     id: u64,
@@ -191,6 +414,12 @@ priv fn dispatch_crypt32_internal_bridge(
         .Some(bridge_msg_snapshot(state, args.rcx, args.rdx, low_u32(args.r8), args.r9))
     } else if id == INTERNAL_MSG_COMMIT_COUNTERSIGN {
         .Some(bridge_msg_commit_countersign(mut state, args.rcx, low_u32(args.rdx)))
+    } else if id == INTERNAL_STORE_INFO {
+        .Some(bridge_store_info(state, args.rcx))
+    } else if id == INTERNAL_ADD_CERT_LINK {
+        .Some(bridge_add_cert_link(mut state, args.rcx, args.rdx, low_u32(args.r8), args.r9))
+    } else if id == INTERNAL_PKCS7_CRLS {
+        .Some(bridge_pkcs7_crls(args.rcx, args.rdx, args.r8, args.r9))
     } else {
         .None
     }

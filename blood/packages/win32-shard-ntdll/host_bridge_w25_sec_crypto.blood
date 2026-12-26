@@ -399,7 +399,7 @@ priv fn wh_w25_named_store_extra_names(
     let out: Vec<str> = sh.with { tbl =>
         match tbl.claim<Vec<win32_crypt32_b.Crypt32BState>>(SLOT_CRYPT32_B, 0u64) {
             .Claimed { lease, value } => {
-                let res = if !value.is_empty() {
+                let res: Vec<str> = if !value.is_empty() {
                     win32_crypt32_b.Crypt32BState.named_store_names(value[0], loc)
                 } else {
                     []
@@ -415,18 +415,68 @@ priv fn wh_w25_named_store_extra_names(
 }
 
 priv fn wh_w25_named_store_enum_physical(
+    sh: std.sync.Shared<port_wave_abi.ShardPkgTable>,
     system: str,
     input_va: u64,
     loc: u32,
     arg: u64,
     cb: u64,
 ) -> Option<i32> needs { port_guest_mem.GuestMemSys, port_wave_abi.WaveHostSys } {
-    let sb = std.bytes.of_str(system)
-    let (rc, rep, _) = wh_call_bufs_auto(
-        port_wave_abi.WAVE_OP_CERT_STORE_OP, 20u64, 0u16,
-        loc.to_u64() | (if cb != 0u64 { 1u64 << 32u32 } else { 0u64 }), input_va, arg, sb.view_of(), 0u64,
-    )
-    if rc == port_wave_abi.WAVE_HOST_OK && rep.r0 != 0u64 { .Some(wh_i32(rep.r1)) } else { .None }
+    let entries_opt: Option<Vec<win32_crypt32_b.PhysicalStoreSnap>> = sh.with { tbl =>
+        match tbl.claim<Vec<win32_crypt32_b.Crypt32BState>>(SLOT_CRYPT32_B, 0u64) {
+            .Claimed { lease, value } => {
+                let res: Option<Vec<win32_crypt32_b.PhysicalStoreSnap>> = if !value.is_empty() {
+                    win32_crypt32_b.Crypt32BState.physical_store_entries(value[0], system, loc)
+                } else {
+                    .None
+                }
+                tbl.release<Vec<win32_crypt32_b.Crypt32BState>>(SLOT_CRYPT32_B, move lease, move value)
+                move res
+            }
+            .Reentrant | .Contended | .Invalid => .None
+        }
+    }
+    let .Some(entries) = entries_opt else { return .None }
+    if cb == 0u64 {
+        win32_rt_base.tls_set_last_error(WH_ERR_INVALID_PARAMETER)
+        return .Some(0i32)
+    }
+    for i in 0u64..entries.len() {
+        let e = entries[i]
+        let name_w = win32_rt_base.utf8_to_utf16le_z(e.name)
+        let prov_a = std.bytes.of_str("Memory")
+        let need = 64u64 + name_w.len() + prov_a.len() + 2u64
+        let .Some(sc) = wh_scratch_alloc(need) else {
+            win32_rt_base.tls_set_last_error(WH_ERR_NOT_ENOUGH_MEMORY)
+            return .Some(0i32)
+        }
+        port_guest_mem.GuestMemSys.zero(sc.0, 48u64)
+        let name_va = sc.0 + 64u64
+        let prov_va = name_va + name_w.len()
+        let staged = wh_stage_bytes(name_va, name_w.view_of())
+            && wh_stage_bytes(prov_va, prov_a.view_of())
+        if !staged {
+            wh_scratch_free(sc)
+            win32_rt_base.tls_set_last_error(WH_ERR_NOACCESS)
+            return .Some(0i32)
+        }
+        port_guest_mem.GuestMemSys.wr_u8(prov_va + prov_a.len(), 0u8)
+        let prov_ptr = if e.is_default { 10u64 } else { prov_va }
+        port_guest_mem.GuestMemSys.wr_u32(sc.0 + 0u64, 48u32)
+        port_guest_mem.GuestMemSys.wr_u64(sc.0 + 8u64, prov_ptr)
+        port_guest_mem.GuestMemSys.wr_u32(sc.0 + 16u64, e.encoding)
+        port_guest_mem.GuestMemSys.wr_u32(sc.0 + 20u64, e.open_flags)
+        port_guest_mem.GuestMemSys.wr_u32(sc.0 + 40u64, e.flags)
+        port_guest_mem.GuestMemSys.wr_u32(sc.0 + 44u64, e.priority)
+        let out_loc = if e.is_default { loc | 1u32 } else { loc }
+        let call_args: [u64; 6] = [input_va, out_loc.to_u64(), name_va, sc.0, 0u64, arg]
+        let (rc, rv) = wh_call_guest(cb, call_args)
+        wh_scratch_free(sc)
+        if rc != port_wave_abi.WAVE_HOST_OK || (rv & 0xFFFF_FFFFu64) == 0u64 {
+            return .Some(0i32)
+        }
+    }
+    .Some(1i32)
 }
 
 priv fn wh_w25_oid_encode(c: win32_crypt32_core.OidEncodeCall) -> Option<i32> needs { port_guest_mem.GuestMemSys, port_wave_abi.WaveHostSys } {
@@ -478,23 +528,33 @@ priv fn wh_w25_dup_cert_chain(chain_h: u64) -> Option<u64> needs { port_guest_me
     if chain_h < WH_MIN_USER_VA { return .None }
     let .Ok(cb) = try port_guest_mem.probe_ld32(chain_h) else { return .None }
     if cb < 24u32 { return .None }
-    let cur = wh_v2_sh_get_u64(WH_W25_SHK_CHAIN_DUP, chain_h) ?? 0u64
-    wh_v2_sh_set_u64(WH_W25_SHK_CHAIN_DUP, chain_h, std.u64.wrapping_add(cur, 1u64))
+    let cur = match wh_v2_sh_get_pair(WH_W25_SHK_CHAIN_DUP, chain_h) {
+        .Some((v, _)) => v
+        .None => 0u64
+    }
+    wh_v2_sh_set_pair(WH_W25_SHK_CHAIN_DUP, chain_h, std.u64.wrapping_add(cur, 1u64), 0u64)
     .Some(chain_h)
 }
 
-priv fn wh_w25_free_cert_chain(chain_h: u64) needs { port_guest_mem.GuestMemSys, port_wave_abi.WaveHostSys } {
-    let cur = wh_v2_sh_get_u64(WH_W25_SHK_CHAIN_DUP, chain_h) ?? 0u64
+priv fn wh_w25_free_cert_chain_from(slot: u64, chain_h: u64) needs { port_guest_mem.GuestMemSys, port_wave_abi.WaveHostSys } {
+    let cur = match wh_v2_sh_get_pair(WH_W25_SHK_CHAIN_DUP, chain_h) {
+        .Some((v, _)) => v
+        .None => 0u64
+    }
     if cur > 0u64 {
         if cur == 1u64 {
             wh_shared_remove(WH_W25_SHK_CHAIN_DUP, chain_h)
         } else {
-            wh_v2_sh_set_u64(WH_W25_SHK_CHAIN_DUP, chain_h, cur - 1u64)
+            wh_v2_sh_set_pair(WH_W25_SHK_CHAIN_DUP, chain_h, cur - 1u64, 0u64)
         }
         return
     }
     let a: [u64; 1] = [chain_h]
-    let _ = wh_call_ext_safe(WH_SLOT_CRYPT32_CORE, "crypt32.dll", "CertFreeCertificateChain", a)
+    let _ = wh_call_ext_safe(slot, "crypt32.dll", "CertFreeCertificateChain", a)
+}
+
+priv fn wh_w25_free_cert_chain(chain_h: u64) needs { port_guest_mem.GuestMemSys, port_wave_abi.WaveHostSys } {
+    wh_w25_free_cert_chain_from(WH_SLOT_CRYPT32_CORE, chain_h)
 }
 
 priv fn wh_w25_ncrypt_retain_key(h: u64) -> bool needs { port_guest_mem.GuestMemSys, port_wave_abi.WaveHostSys } {

@@ -168,10 +168,10 @@ priv layer WaveCrypt32CoreHost(
         defer { let _ = wh_reg_close(h) }
         match wh_reg_query_value(h, value_name) {
             .Ok((ty, data)) => {
-                if ty == 4u32 && data.len() >= 4u64 {
+                if ty == 4u32 && data.len() == 4u64 {
                     .Ok(wh_rd_u32_le(data.view_of(), 0u64))
                 } else {
-                    .Ok(.None)
+                    .Err(13u32)
                 }
             }
             .Err(WH_ERR_FILE_NOT_FOUND) => .Ok(.None)
@@ -183,7 +183,7 @@ priv layer WaveCrypt32CoreHost(
     }
     fn named_store_extra_names(loc: u32) -> Vec<str> { wh_w25_named_store_extra_names(sh, loc) }
     fn named_store_enumerate_physical(s: str, i: u64, l: u32, a: u64, cb: u64) -> Option<i32> {
-        wh_w25_named_store_enum_physical(s, i, l, a, cb)
+        wh_w25_named_store_enum_physical(sh, s, i, l, a, cb)
     }
 
     fn oid_encode(c: win32_crypt32_core.OidEncodeCall) -> Option<i32> { wh_w25_oid_encode(c) }
@@ -503,7 +503,12 @@ priv layer WaveCrypt32BHost: win32_crypt32_b.Crypt32BHost needs {
         }
         port_guest_mem.GuestMemSys.wr_u32(sc.0, 0u32)
         let a: [u64; 6] = [hkey, sc.0 + 16u64, sc.0 + 64u64, 960u64, sc.0, 0u64]
-        if wh_call_ext_u32(WH_SLOT_CRYPT32_B, "ncrypt.dll", "NCryptGetProperty", a, WH_ERR_NOT_SUPPORTED) != 0u32 {
+        let nst = wh_call_ext_u32(WH_SLOT_CRYPT32_B, "ncrypt.dll", "NCryptGetProperty", a, WH_ERR_NOT_SUPPORTED)
+        if nst == 0x8009_0029u32 {
+            // Unnamed ephemeral CNG key returns NTE_NOT_SUPPORTED for "Name".
+            return win32_crypt32_b.HostKeyName { ok: true, has_name: false, name: "", machine: false }
+        }
+        if nst != 0u32 {
             return win32_crypt32_b.HostKeyName { ok: false, has_name: false, name: "", machine: false }
         }
         let nm = wh_read_utf16z_raw(sc.0 + 64u64, 480u64)
@@ -716,6 +721,40 @@ priv layer WaveCrypt32BHost: win32_crypt32_b.Crypt32BHost needs {
         defer wh_scratch_free(sc)
         let val_va: u64 = if is_delete {
             0u64
+        } else if prop_id == 2u32 && data.len() >= 24u64 {
+            // Encoded `StoredKeyProvInfo`: u32(prov_type, flags, key_spec, flags_mask, cont_len, prov_len) || cont_utf16z || prov_utf16z
+            let pt = wh_rd_u32_le(data, 0u64) ?? 0u32
+            let fl = wh_rd_u32_le(data, 4u64) ?? 0u32
+            let ks = wh_rd_u32_le(data, 8u64) ?? 0u32
+            let mask = wh_rd_u32_le(data, 12u64) ?? 0u32
+            let clen = (wh_rd_u32_le(data, 16u64) ?? 0u32).to_u64()
+            let plen = (wh_rd_u32_le(data, 20u64) ?? 0u32).to_u64()
+            if 24u64 + clen + plen != data.len() {
+                return win32_crypt32_b.HostStatus.fail(WH_ERR_INVALID_PARAMETER)
+            }
+            let .Some(buf) = wh_scratch_alloc(48u64 + clen + plen) else {
+                return win32_crypt32_b.HostStatus.fail(WH_ERR_NOT_ENOUGH_MEMORY)
+            }
+            sc = buf
+            port_guest_mem.GuestMemSys.zero(sc.0, 48u64)
+            let cont_va = if (mask & 1u32) != 0u32 && clen > 0u64 {
+                if !wh_stage_bytes(sc.0 + 48u64, data[24u64..(24u64 + clen)]) {
+                    return win32_crypt32_b.HostStatus.fail(WH_ERR_NOACCESS)
+                }
+                sc.0 + 48u64
+            } else { 0u64 }
+            let prov_va = if (mask & 2u32) != 0u32 && plen > 0u64 {
+                if !wh_stage_bytes(sc.0 + 48u64 + clen, data[(24u64 + clen)..(24u64 + clen + plen)]) {
+                    return win32_crypt32_b.HostStatus.fail(WH_ERR_NOACCESS)
+                }
+                sc.0 + 48u64 + clen
+            } else { 0u64 }
+            port_guest_mem.GuestMemSys.wr_u64(sc.0 + 0u64, cont_va)
+            port_guest_mem.GuestMemSys.wr_u64(sc.0 + 8u64, prov_va)
+            port_guest_mem.GuestMemSys.wr_u32(sc.0 + 16u64, pt)
+            port_guest_mem.GuestMemSys.wr_u32(sc.0 + 20u64, fl)
+            port_guest_mem.GuestMemSys.wr_u32(sc.0 + 40u64, ks)
+            sc.0
         } else {
             let .Some(buf) = wh_scratch_alloc(16u64 + data.len()) else {
                 return win32_crypt32_b.HostStatus.fail(WH_ERR_NOT_ENOUGH_MEMORY)
@@ -752,5 +791,41 @@ priv layer WaveCrypt32BHost: win32_crypt32_b.Crypt32BHost needs {
         defer win32_rt_base.tls_set_last_error(saved)
         let a: [u64; 2] = [store, prev_ctx_va]
         wh_call_ext_safe(WH_SLOT_CRYPT32_B, "crypt32.dll", "CertEnumCertificatesInStore", a) ?? 0u64
+    }
+    fn ext_cert_add_link(store: u64, source_va: u64, disposition: u32, out_va: u64) -> win32_crypt32_b.HostStatus {
+        let (rc, rep) = wh_call_op(port_wave_abi.WAVE_OP_CERT_STORE_OP, 21u64, 4u16, store, source_va, disposition.to_u64(), out_va)
+        if rc == port_wave_abi.WAVE_HOST_OK && rep.r0 != 0u64 {
+            win32_crypt32_b.HostStatus { ok: true, err: 0u32 }
+        } else if rc == port_wave_abi.WAVE_HOST_OK {
+            win32_crypt32_b.HostStatus.fail(if rep.r1 != 0u64 { wh_u32(rep.r1) } else { WH_ERR_INVALID_HANDLE })
+        } else {
+            win32_crypt32_b.HostStatus.fail(WH_ERR_NOT_SUPPORTED)
+        }
+    }
+    fn ext_store_clear_certs(store: u64) {
+        let guard: u64 = 0u64
+        while guard < 4096u64 {
+            let ea: [u64; 2] = [store, 0u64]
+            let cur = wh_call_ext_safe(WH_SLOT_CRYPT32_B, "crypt32.dll", "CertEnumCertificatesInStore", ea) ?? 0u64
+            if cur == 0u64 { break }
+            let da: [u64; 1] = [cur]
+            let _ = wh_call_ext_safe(WH_SLOT_CRYPT32_B, "crypt32.dll", "CertDeleteCertificateFromStore", da)
+            guard += 1u64
+        }
+    }
+    fn ext_cert_enum_prop(ctx_va: u64, prev_id: u32) -> win32_crypt32_b.HostU64 {
+        let saved = win32_rt_base.tls_get_last_error()
+        win32_rt_base.tls_set_last_error(0u32)
+        defer win32_rt_base.tls_set_last_error(saved)
+        let a: [u64; 2] = [ctx_va, prev_id.to_u64()]
+        let .Some(rv) = wh_call_ext_safe(WH_SLOT_CRYPT32_B, "crypt32.dll", "CertEnumCertificateContextProperties", a) else {
+            return win32_crypt32_b.HostU64.fail(WH_ERR_NOT_SUPPORTED)
+        }
+        let pid = wh_u32(rv).to_u64()
+        if pid == 0u64 {
+            let le = win32_rt_base.tls_get_last_error()
+            if le != 0u32 { return win32_crypt32_b.HostU64.fail(le) }
+        }
+        win32_crypt32_b.HostU64.success(pid)
     }
 }

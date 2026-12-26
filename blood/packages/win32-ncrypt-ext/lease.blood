@@ -765,16 +765,43 @@ priv fn unprotect_key_unlocked(
     .Handled(status_to_rax(status))
 }
 
+priv fn ssl_open_private_key_unlocked(
+    provider: u64,
+    out_key_va: u64,
+    cert_ctx_va: u64,
+    flags: u32,
+) -> NcryptExtUnlockedResult needs { port_guest_mem.GuestMemSys, win32_bcrypt.BcryptAppleFfi, NcryptExtHost, NcryptExtStateLease } {
+    if out_key_va == 0u64 || !guest_writable(out_key_va, 8u64) { return .Handled(status_to_rax(NTE_INVALID_PARAMETER)) }
+    let _ = guest_write_u64_raw(out_key_va, 0u64)
+    if flags != 0u32 { return .Handled(status_to_rax(NTE_BAD_FLAGS)) }
+    if cert_ctx_va == 0u64 || !guest_readable(cert_ctx_va, 40u64) { return .Handled(status_to_rax(NTE_INVALID_PARAMETER)) }
+    let .Some(st) = NcryptExtStateLease.take() else { return .StateUnavailable }
+    let ok_prov = is_valid_ssl_provider(st, provider)
+    NcryptExtStateLease.put(move st)
+    if !ok_prov { return .Handled(status_to_rax(NTE_INVALID_HANDLE)) }
+    let acq_flags = CRYPT_ACQUIRE_ONLY_NCRYPT_KEY_FLAG
+        | CRYPT_ACQUIRE_SILENT_FLAG
+        | CRYPT_ACQUIRE_COMPARE_KEY_FLAG
+    let ck = NcryptExtHost.cert_acquire_private_key(cert_ctx_va, acq_flags)
+    let .Some(st2) = NcryptExtStateLease.take() else { return .StateUnavailable }
+    let rc = ssl_open_private_key_finish(mut st2, provider, out_key_va, ck)
+    NcryptExtStateLease.put(move st2)
+    .Handled(status_to_rax(rc))
+}
+
 /// Dispatch callback-invoking `ncrypt.dll` exports (`NCryptStreamUpdate` `38`,
-/// plus key-protector router exports `0`, `25`, `27`, `40`) using
-/// `NcryptExtStateLease` so guest callbacks run without holding the
-/// `NcryptExtState` slot lease.
+/// plus key-protector router exports `0`, `25`, `27`, `40`, and
+/// `SslOpenPrivateKey` `72`) using `NcryptExtStateLease` so guest callbacks
+/// and outward `crypt32` calls run without holding the `NcryptExtState` lease.
 pub fn try_dispatch_unlocked(
     va: u64,
     a: Win64Args,
 ) -> NcryptExtUnlockedResult needs { port_guest_mem.GuestMemSys, win32_bcrypt.BcryptAppleFfi, NcryptExtHost, NcryptExtStateLease } {
     let .Some(id) = export_id_from_va(DISPATCH_BASE, DISPATCH_STRIDE, va) else {
         return .Fallback
+    }
+    if id == 72u32 {
+        return ssl_open_private_key_unlocked(a.rcx, a.rdx, a.r8, low_u32(a.r9))
     }
     if id == 0u32 {
         return close_key_protector_unlocked(a.rcx)

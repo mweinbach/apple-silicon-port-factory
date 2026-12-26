@@ -139,6 +139,7 @@ pub fn export_id_from_va(base: u64, stride: u64, va: u64) -> Option<u32> {
 /// Return `true` iff `va` is a default-band export token owned by `win32_crypt32_b`.
 pub fn is_dispatch_va(va: u64) -> bool {
     export_id_from_va(DISPATCH_BASE, DISPATCH_STRIDE, va).is_some()
+        || internal_op_from_va(va).is_some()
 }
 
 /// Validate `(base, stride)` and register all `81` `crypt32.dll` exports at
@@ -391,6 +392,9 @@ pub fn dispatch_va_at_with_host(
     va: u64,
     a: Win64Args,
 ) -> Option<u64> needs { port_guest_mem.GuestMemSys, Crypt32BHost } {
+    if internal_op_from_va(va) is .Some(op) {
+        return dispatch_internal_w25_c2(mut state, op, a)
+    }
     let .Some(id) = export_id_from_va(base, stride, va) else { return .None }
     dispatch_by_id_with_host(mut state, id, a)
 }

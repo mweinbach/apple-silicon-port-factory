@@ -702,10 +702,12 @@ pub fn cert_add_store_to_collection(
     sib_h: u64,
     update_flags: u32,
     priority: u32,
-) -> i32 needs { port_guest_mem.GuestMemSys } {
+) -> i32 needs { port_guest_mem.GuestMemSys, Crypt32BHost } {
     if coll_h == 0u64 || sib_h == 0u64 || coll_h == sib_h {
         return crypt_error(ERROR_INVALID_PARAMETER)
     }
+    let _ = ensure_ext_store(mut state, sib_h)
+    let _ = ensure_ext_store(mut state, coll_h)
     if !state.stores.contains(sib_h) {
         return crypt_error(ERROR_INVALID_HANDLE)
     }
@@ -1244,6 +1246,14 @@ pub fn cert_add_certificate_link_to_store(
     if st.read_only {
         return crypt_error(E_ACCESSDENIED_U32)
     }
+    let is_ext_target = st.is_external
+    if !state.certs.contains(source_va) {
+        if is_ext_target {
+            let sr = Crypt32BHost.ext_cert_add_link(target_h, source_va, disposition, out_va)
+            return if sr.ok { WIN32_TRUE } else { crypt_error(sr.err) }
+        }
+        return crypt_error(ERROR_INVALID_HANDLE)
+    }
     let .Some(src) = state.certs.get_view(source_va) else {
         return crypt_error(ERROR_INVALID_HANDLE)
     }
@@ -1425,6 +1435,7 @@ pub fn i_cert_update_store(
     let .Some(t) = state.stores.remove(target_h) else {
         return crypt_error(ERROR_INVALID_HANDLE)
     }
+    let is_ext_dst = t.is_external
     let old_certs = move t.certs
     let old_lists = move t.lists
     t.certs = move new_certs
@@ -1432,6 +1443,7 @@ pub fn i_cert_update_store(
     state.stores.insert(target_h, move t)
     for i in 0u64..old_certs.len() { let _ = release_cert_internal(mut state, old_certs[i]) }
     for i in 0u64..old_lists.len() { unlink_list_internal(mut state, old_lists[i]) }
+    if is_ext_dst { sync_ext_store_after_update(mut state, target_h) }
     WIN32_TRUE
 }
 

@@ -634,7 +634,7 @@ pub fn cert_get_certificate_context_property(
         set_last_error(ERROR_INVALID_HANDLE)
         return WIN32_FALSE
     }
-    if rec.props.get_view(dw_prop_id) is .Some(stored) {
+    if cert_get_prop_bytes(state, rec, dw_prop_id) is .Some(stored) {
         if dw_prop_id == CERT_KEY_PROV_INFO_PROP_ID {
             let .Some(packed) = pack_key_prov_info_for_guest(stored.view_of(), pv_data) else {
                 set_last_error(CRYPT_E_NOT_FOUND)
@@ -708,8 +708,10 @@ pub fn cert_set_certificate_context_property(
         return WIN32_FALSE
     }
     if pv_data == 0 {
-        let _ = rec.props.remove(dw_prop_id)
+        let sid = rec.shared_id
+        if sid == 0 { let _ = rec.props.remove(dw_prop_id) }
         state.certs.insert(p_cert_context, move rec)
+        if sid != 0 { cert_del_shared_prop(mut state, sid, dw_prop_id) }
         return WIN32_TRUE
     }
     let value_opt: Option<Vec<u8>> = match dw_prop_id {
@@ -768,8 +770,14 @@ pub fn cert_set_certificate_context_property(
         state.certs.insert(p_cert_context, move rec)
         return WIN32_FALSE
     }
-    rec.props.insert(dw_prop_id, move val)
-    state.certs.insert(p_cert_context, move rec)
+    let sid = rec.shared_id
+    if sid == 0 {
+        rec.props.insert(dw_prop_id, move val)
+        state.certs.insert(p_cert_context, move rec)
+    } else {
+        state.certs.insert(p_cert_context, move rec)
+        cert_set_shared_prop(mut state, sid, dw_prop_id, move val)
+    }
     WIN32_TRUE
 }
 
@@ -783,14 +791,7 @@ pub fn cert_enum_certificate_context_properties(
         set_last_error(ERROR_INVALID_HANDLE)
         return 0u32
     }
-    let best: u32 = 0u32
-    let found = false
-    for k in rec.props.keys_view() {
-        if k > dw_prop_id && (!found || k < best) {
-            best = k
-            found = true
-        }
-    }
+    let (found, best) = cert_enum_next_prop(state, rec, dw_prop_id)
     if !found {
         set_last_error(ERROR_SUCCESS)
         return 0u32
@@ -1459,14 +1460,15 @@ pub fn crypt_query_object(
             return WIN32_FALSE
         }
         let out_store: u64 = 0
-        if ph_cert_store != 0 {
+        if ph_cert_store != 0 && ctype == CERT_QUERY_CONTENT_PKCS7_SIGNED {
             out_store = open_store_with_ders(mut state, msg.certs.view_of()) ?? 0
         }
         let out_msg: u64 = 0
         if ph_msg != 0 {
             out_msg = open_finalized_msg(mut state, PKCS_7_ASN_ENCODING, der_bytes.view_of(), move msg) ?? 0
         }
-        if pdw_encoding != 0 { let _ = guest_write_u32(pdw_encoding, PKCS_7_ASN_ENCODING) }
+        let enc_out = if ctype == CERT_QUERY_CONTENT_PKCS7_UNSIGNED { X509_ASN_ENCODING | PKCS_7_ASN_ENCODING } else { PKCS_7_ASN_ENCODING }
+        if pdw_encoding != 0 { let _ = guest_write_u32(pdw_encoding, enc_out) }
         if pdw_content_type != 0 { let _ = guest_write_u32(pdw_content_type, ctype) }
         if pdw_format_type != 0 { let _ = guest_write_u32(pdw_format_type, fmt_type) }
         if ph_cert_store != 0 { let _ = guest_write_u64(ph_cert_store, out_store) }

@@ -347,6 +347,9 @@ pub fn is_dispatch_va(va: u64) -> bool {
     if decode_slot(va, SSPI_TABLE_W_BASE, SSPI_TABLE_SLOT_COUNT.to_u64()) is .Some(s) {
         return !is_sspi_reserved_slot(s.to_u32())
     }
+    if decode_slot(va, CREDUI_COM_VT_BASE, CREDUI_COM_VT_SLOT_COUNT).is_some() {
+        return true
+    }
     false
 }
 
@@ -717,8 +720,8 @@ priv fn dispatch_credui(
         210 => bool_to_rax(cred_is_marshaled_credential_w(args.rcx))
         211 | 212 => ERROR_NOT_FOUND.to_u64()
         213 | 214 => ERROR_NOT_SUPPORTED.to_u64()
-        215 => status_to_rax(S_FALSE)
-        216 => status_to_rax(dll_get_class_object(args.r8))
+        215 => status_to_rax(credui_dll_can_unload_now(state))
+        216 => status_to_rax(credui_dll_get_class_object(mut state, args.rcx, args.rdx, args.r8))
         217 | 218 => status_to_rax(E_NOTIMPL)
         _ => 0u64
     }
@@ -753,6 +756,9 @@ pub fn dispatch_va(
         let su = s.to_u32()
         if is_sspi_reserved_slot(su) { return .None }
         return .Some(dispatch_sspi_slot(mut state, true, su, args))
+    }
+    if decode_slot(va, CREDUI_COM_VT_BASE, CREDUI_COM_VT_SLOT_COUNT) is .Some(s) {
+        return .Some(dispatch_credui_com_slot(mut state, s, args))
     }
     .None
 }

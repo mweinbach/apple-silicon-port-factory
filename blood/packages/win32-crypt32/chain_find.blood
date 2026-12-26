@@ -451,17 +451,51 @@ priv fn cert_get_name_string_impl(
     cch_name_string: u32,
     wide: bool,
 ) -> u32 needs { port_guest_mem.GuestMemSys } {
-    let .Some(rec) = state.certs.get_view(p_cert_context) else {
-        set_last_error(ERROR_INVALID_HANDLE)
-        return 0u32
-    }
     let is_issuer = (dw_flags & CERT_NAME_ISSUER_FLAG) != 0u32
-    let name_der: [u8] = if is_issuer { rec.issuer_der.view_of() } else { rec.subject_der.view_of() }
-    let attrs = parse_x500_name(name_der) ?? Vec.new()
+    let name_der_buf: Vec<u8> = []
+    let subj_str: str = ""
+    let friendly_opt: Option<Vec<u8>> = .None
+    let exts_buf: Vec<ParsedExtension> = []
+    if state.certs.get_view(p_cert_context) is .Some(rec) {
+        name_der_buf = if is_issuer { clone_u8_slice(rec.issuer_der.view_of()) } else { clone_u8_slice(rec.subject_der.view_of()) }
+        subj_str = rec.subject.clone()
+        if rec.props.get_view(CERT_FRIENDLY_NAME_PROP_ID) is .Some(fb) {
+            friendly_opt = .Some(clone_u8_slice(fb.view_of()))
+        }
+        exts_buf = rec.extensions.clone()
+    } else {
+        if p_cert_context == 0u64 || !checked_va_span(p_cert_context, 40u64) {
+            set_last_error(ERROR_INVALID_HANDLE)
+            return 0u32
+        }
+        let enc = guest_read_u32(p_cert_context) ?? 0u32
+        let pb = guest_read_u64(p_cert_context + 8u64) ?? 0u64
+        let cb = (guest_read_u32(p_cert_context + 16u64) ?? 0u32).to_u64()
+        if (enc & X509_ASN_ENCODING) == 0u32 || pb == 0u64 || cb == 0u64 || cb > C32_MAX_DER_LEN || !checked_va_span(pb, cb) {
+            set_last_error(ERROR_INVALID_HANDLE)
+            return 0u32
+        }
+        let der = Vec.zeroed_u8(cb)
+        if !guest_read_exact(pb, mut der.view_of_mut()) {
+            set_last_error(ERROR_INVALID_HANDLE)
+            return 0u32
+        }
+        let .Some(tbs) = parse_x509_tbs(der.view_of()) else {
+            set_last_error(ERROR_INVALID_HANDLE)
+            return 0u32
+        }
+        let sattrs = parse_x500_name(tbs.subject_der.view_of()) ?? Vec.new()
+        subj_str = find_rdn_attr(sattrs.view_of(), "2.5.4.3")
+            ?? (find_rdn_attr(sattrs.view_of(), "2.5.4.11")
+            ?? (find_rdn_attr(sattrs.view_of(), "2.5.4.10") ?? ""))
+        name_der_buf = if is_issuer { move tbs.issuer_der } else { move tbs.subject_der }
+        exts_buf = move tbs.extensions
+    }
+    let attrs = parse_x500_name(name_der_buf.view_of()) ?? Vec.new()
     let text: str = match dw_type {
         CERT_NAME_SIMPLE_DISPLAY_TYPE => {
             if !is_issuer {
-                rec.subject.clone()
+                subj_str.clone()
             } else {
                 find_rdn_attr(attrs.view_of(), "2.5.4.3")
                     ?? (find_rdn_attr(attrs.view_of(), "2.5.4.11")
@@ -470,7 +504,7 @@ priv fn cert_get_name_string_impl(
         }
         CERT_NAME_FRIENDLY_DISPLAY_TYPE => {
             if !is_issuer {
-                if rec.props.get_view(CERT_FRIENDLY_NAME_PROP_ID) is .Some(fn_bytes) && (fn_bytes.len() % 2) == 0 && !fn_bytes.is_empty() {
+                if friendly_opt is .Some(fn_bytes) && (fn_bytes.len() % 2) == 0 && !fn_bytes.is_empty() {
                     let units: Vec<u16> = Vec.with_capacity(fn_bytes.len() / 2)
                     let i: u64 = 0
                     while i + 2 <= fn_bytes.len() {
@@ -492,9 +526,9 @@ priv fn cert_get_name_string_impl(
                             out.push_byte((0x80u16 | (u & 0x3Fu16)).to_u8())
                         }
                     }
-                    (try std.bytes.Bytes.into_str(move out)).ok() ?? rec.subject.clone()
+                    (try std.bytes.Bytes.into_str(move out)).ok() ?? subj_str.clone()
                 } else {
-                    rec.subject.clone()
+                    subj_str.clone()
                 }
             } else {
                 find_rdn_attr(attrs.view_of(), "2.5.4.3")
@@ -522,7 +556,7 @@ priv fn cert_get_name_string_impl(
         CERT_NAME_DNS_TYPE => {
             let dns: str = ""
             if !is_issuer {
-                if find_ext_value(rec.extensions.view_of(), OID_SUBJECT_ALT_NAME2) is .Some(san_der) {
+                if find_ext_value(exts_buf.view_of(), OID_SUBJECT_ALT_NAME2) is .Some(san_der) {
                     if parse_san_extension(san_der.view_of()) is .Some(entries) {
                         for e in entries {
                             if e.choice == CERT_ALT_NAME_DNS_NAME {
@@ -542,7 +576,7 @@ priv fn cert_get_name_string_impl(
         CERT_NAME_URL_TYPE => {
             let url: str = ""
             if !is_issuer {
-                if find_ext_value(rec.extensions.view_of(), OID_SUBJECT_ALT_NAME2) is .Some(san_der) {
+                if find_ext_value(exts_buf.view_of(), OID_SUBJECT_ALT_NAME2) is .Some(san_der) {
                     if parse_san_extension(san_der.view_of()) is .Some(entries) {
                         for e in entries {
                             if e.choice == CERT_ALT_NAME_URL {

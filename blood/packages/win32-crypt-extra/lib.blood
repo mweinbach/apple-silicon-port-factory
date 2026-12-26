@@ -36,7 +36,7 @@ pub const SSPI_TABLE_SLOT_COUNT: u32 = 32
 pub const SSPI_TABLE_BYTE_SIZE: u64 = 8 + (32 * 8)
 
 /// Exclusive upper bound of the `win32_crypt_extra` dispatch token range.
-pub const DISPATCH_END: u64 = SSPI_TABLE_W_BASE + (SSPI_TABLE_SLOT_COUNT.to_u64() * DISPATCH_STRIDE)
+pub const DISPATCH_END: u64 = CREDUI_COM_VT_BASE + (CREDUI_COM_VT_SLOT_COUNT * DISPATCH_STRIDE)
 
 // ---------------------------------------------------------------------------
 // Disjoint handle tags (bits 56..63 over `win32_rt_base.HandleTable` 56-bit ids)
@@ -407,6 +407,9 @@ pub struct CryptExtraState {
     priv dpapi_mem_kdf: u64
     priv cancel_retrieval: Option<CancelRetrievalRecord>
     priv default_client_window: u64
+    priv credui_objs: Map<u64, CreduiComObj>
+    priv credui_locks: u32
+    priv credui_vt_page_va: u64
     priv uses_external_crypt32: bool
     priv destroyed: bool
 }
@@ -450,6 +453,9 @@ priv fn new_crypt_extra_state(uses_external_crypt32: bool) -> CryptExtraState {
         dpapi_mem_kdf: 0
         cancel_retrieval: .None
         default_client_window: 0
+        credui_objs: Map.new()
+        credui_locks: 0u32
+        credui_vt_page_va: 0u64
         uses_external_crypt32
         destroyed: false
     }
@@ -620,6 +626,9 @@ pub fn CryptExtraState.destroy(
         return
     }
     state.destroyed = true
+    state.credui_objs = Map.new()
+    state.credui_locks = 0u32
+    state.credui_vt_page_va = 0u64
 
     if state.dpapi_user_kdf != 0 {
         let _ = win32_bcrypt.BcryptAppleFfi.hash_destroy(state.dpapi_user_kdf)

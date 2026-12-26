@@ -3433,6 +3433,7 @@ priv fn dispatch_ext_core_crypto(
 ) -> DispatchAction needs { RunnerHostServices, RunnerBaseLayers } {
     match target {
         .Crypt32(va) => {
+            if try_dispatch_crypt32_hook(h, ext, va, rcx, rdx, r8, r9, rsp) is .Some(act) { return act }
             let st = match std.sync.Shared.with(ext.inner, { ex_h => take_lazy(ex_h.crypt32) }) {
                 .Ready(s) => {
                     if make_vfs_snapshot(h) is .Some(vfs) {
@@ -3457,6 +3458,7 @@ priv fn dispatch_ext_core_crypto(
             finish_opt_u64(h, target, res)
         }
         .CryptExtra(va) => {
+            if try_dispatch_crypt_extra_hook(h, ext, va, rcx, rdx, r8, r9, rsp) is .Some(act) { return act }
             let needs_c32 = win32_crypt_extra.va_needs_crypt32(va)
             let c32_opt: Option<win32_crypt32.Crypt32State> = if needs_c32 {
                 // Canonical lock order: `crypt32` before `crypt_extra`.

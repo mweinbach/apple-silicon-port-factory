@@ -1065,32 +1065,129 @@ priv fn wh_v2_reg_rename_key(
     0u32
 }
 
+priv enum WhRxactUndo {
+    CreatedKey(str)
+    SetValue { key_h: u64, key_name: str, use_h: bool, val_name: str, had_prev: bool, prev_ty: u32, prev_data: Vec<u8> }
+}
+
+priv fn wh_rxact_rollback(root: u64, mut log: Vec<WhRxactUndo>) needs { port_guest_mem.GuestMemSys, port_wave_abi.WaveHostSys } {
+    while log.try_pop() is .Some(item) {
+        match item {
+            .CreatedKey(kn) => { let _ = wh_reg_delete_key(root, kn, 0u32) }
+            .SetValue { key_h, key_name, use_h, val_name, had_prev, prev_ty, prev_data } => {
+                let th = if use_h {
+                    key_h
+                } else {
+                    match wh_reg_open(root, key_name, 0u32, WH_KEY_ALL_WRITE) {
+                        .Ok(h) => h
+                        .Err(_) => continue
+                    }
+                }
+                if had_prev {
+                    let _ = wh_reg_set_value(th, val_name, prev_ty, prev_data.view_of())
+                } else {
+                    let _ = wh_reg_delete_value(th, val_name)
+                }
+                if !use_h { let _ = wh_reg_close(th) }
+            }
+        }
+    }
+}
+
+priv fn wh_rxact_parent_of(sub: str) -> str {
+    let n = sub.len()
+    let i = n
+    while i > 0u64 {
+        i -= 1u64
+        if sub.byte(i) == 0x5Cu8 { return sub[0u64..i].clone() }
+    }
+    ""
+}
+
 priv fn wh_v2_reg_rxact_commit(
     root: u64,
     can_use_handles: bool,
     actions: [win32_ntdll_c.HostRxactAction],
 ) -> Option<win32_ntdll_c.HostRxactError> needs { port_guest_mem.GuestMemSys, port_wave_abi.WaveHostSys } {
+    let undo: Vec<WhRxactUndo> = []
     for i in 0u64..actions.len() {
         let act = actions[i]
         if act.action_type == 1u32 {
             let err = wh_reg_delete_key(root, act.key_name, 0u32)
-            if err == WH_ERR_ACCESS_DENIED { return .Some(.CannotDelete) }
-            if err != 0u32 && err != WH_ERR_FILE_NOT_FOUND { return .Some(.Win32(i, err)) }
+            if err == WH_ERR_ACCESS_DENIED {
+                wh_rxact_rollback(root, mut undo)
+                return .Some(.CannotDelete)
+            }
+            if err != 0u32 && err != WH_ERR_FILE_NOT_FOUND {
+                wh_rxact_rollback(root, mut undo)
+                return .Some(.Win32(root, err))
+            }
         } else if act.action_type == 2u32 {
-            let own_h = !(can_use_handles && act.key_handle != 0u64)
+            let own_h = !(can_use_handles && act.key_handle != 0u64 && act.key_handle != 0xFFFF_FFFF_FFFF_FFFFu64)
+            let created_new = false
             let th = if !own_h {
                 act.key_handle
-            } else {
-                match wh_reg_open(root, act.key_name, 0u32, WH_KEY_ALL_WRITE) {
+            } else if act.key_name.is_empty() {
+                match wh_reg_open(root, "", 0u32, WH_KEY_ALL_WRITE) {
                     .Ok(h) => h
-                    .Err(e) => return .Some(.Win32(i, e))
+                    .Err(e) => {
+                        wh_rxact_rollback(root, mut undo)
+                        return .Some(.Win32(root, e))
+                    }
+                }
+            } else {
+                let parent = wh_rxact_parent_of(act.key_name)
+                if !parent.is_empty() {
+                    match wh_reg_open(root, parent, 0u32, 0x20019u32) {
+                        .Ok(ph) => { let _ = wh_reg_close(ph) }
+                        .Err(_) => {
+                            wh_rxact_rollback(root, mut undo)
+                            return .Some(.Win32(root, 3u32))
+                        }
+                    }
+                }
+                match wh_reg_create(root, act.key_name, "", 0u32, WH_KEY_ALL_WRITE) {
+                    .Ok((h, disp)) => {
+                        created_new = disp == 1u32
+                        h
+                    }
+                    .Err(1021u32) => match wh_reg_create(root, act.key_name, "", 1u32, WH_KEY_ALL_WRITE) {
+                        .Ok((h, disp)) => {
+                            created_new = disp == 1u32
+                            h
+                        }
+                        .Err(e2) => {
+                            wh_rxact_rollback(root, mut undo)
+                            return .Some(.Win32(root, e2))
+                        }
+                    }
+                    .Err(e) => {
+                        wh_rxact_rollback(root, mut undo)
+                        return .Some(.Win32(root, e))
+                    }
                 }
             }
+            if created_new { undo.push(.CreatedKey(act.key_name.clone())) }
+            let prev = wh_reg_query_value(th, act.value_name)
             let se = wh_reg_set_value(th, act.value_name, act.value_type, act.value_data.view_of())
             if own_h { let _ = wh_reg_close(th) }
-            if se != 0u32 { return .Some(.Win32(i, se)) }
+            if se != 0u32 {
+                wh_rxact_rollback(root, mut undo)
+                return .Some(.Win32(if !own_h { act.key_handle } else { root }, se))
+            }
+            match prev {
+                .Ok((pt, pd)) => undo.push(.SetValue {
+                    key_h: act.key_handle, key_name: act.key_name.clone(), use_h: !own_h,
+                    val_name: act.value_name.clone(), had_prev: true, prev_ty: pt, prev_data: move pd,
+                })
+                .Err(_) => undo.push(.SetValue {
+                    key_h: act.key_handle, key_name: act.key_name.clone(), use_h: !own_h,
+                    val_name: act.value_name.clone(), had_prev: false, prev_ty: 0u32, prev_data: [],
+                })
+            }
         } else {
-            return .Some(.Win32(i, WH_ERR_INVALID_PARAMETER))
+            wh_rxact_rollback(root, mut undo)
+            return .Some(.Win32(root, WH_ERR_INVALID_PARAMETER))
         }
     }
     .None

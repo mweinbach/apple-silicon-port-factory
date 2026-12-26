@@ -1,0 +1,274 @@
+// SPDX-License-Identifier: MIT OR Apache-2.0
+/// Clean-room `credui.dll` COM activation (`DllGetClassObject` / `DllCanUnloadNow`)
+/// for CLSID `{82bd0e67-9fea-4748-8672-d5efe5b779b0}` (`IClassFactory` + empty
+/// `IEnumString`). No user data or credential enumeration is performed.
+namespace win32_crypt_extra
+
+/// Synthetic COM vtable thunk VA base for `credui.dll` (`5` `IClassFactory`
+/// slots + `7` `IEnumString` slots = `12` slots, stride `DISPATCH_STRIDE`).
+pub const CREDUI_COM_VT_BASE: u64 = DISPATCH_BASE + 0x2400
+pub const CREDUI_COM_VT_SLOT_COUNT: u64 = 12
+
+priv const CREDUI_HR_CLASS_E_NOAGGREGATION: i32 = -2147221232i32 // 0x80040110
+priv const CREDUI_HR_E_NOINTERFACE: i32 = -2147467262i32 // 0x80004002
+priv const CREDUI_HR_E_OUTOFMEMORY: i32 = -2147024882i32 // 0x8007000E
+
+priv const CREDUI_CLSID_BYTES: [u8; 16] = [
+    0x67u8, 0x0Eu8, 0xBDu8, 0x82u8, 0xEAu8, 0x9Fu8, 0x48u8, 0x47u8,
+    0x86u8, 0x72u8, 0xD5u8, 0xEFu8, 0xE5u8, 0xB7u8, 0x79u8, 0xB0u8,
+]
+priv const CREDUI_IID_IUNKNOWN: [u8; 16] = [
+    0x00u8, 0x00u8, 0x00u8, 0x00u8, 0x00u8, 0x00u8, 0x00u8, 0x00u8,
+    0xC0u8, 0x00u8, 0x00u8, 0x00u8, 0x00u8, 0x00u8, 0x00u8, 0x46u8,
+]
+priv const CREDUI_IID_ICLASSFACTORY: [u8; 16] = [
+    0x01u8, 0x00u8, 0x00u8, 0x00u8, 0x00u8, 0x00u8, 0x00u8, 0x00u8,
+    0xC0u8, 0x00u8, 0x00u8, 0x00u8, 0x00u8, 0x00u8, 0x00u8, 0x46u8,
+]
+priv const CREDUI_IID_IENUMSTRING: [u8; 16] = [
+    0x01u8, 0x01u8, 0x00u8, 0x00u8, 0x00u8, 0x00u8, 0x00u8, 0x00u8,
+    0xC0u8, 0x00u8, 0x00u8, 0x00u8, 0x00u8, 0x00u8, 0x00u8, 0x46u8,
+]
+
+priv const CREDUI_MAX_FACTORIES: u64 = 1024u64
+priv const CREDUI_MAX_ENUMS: u64 = 4096u64
+
+@derive(Copy, Eq, Show)
+priv struct CreduiComObj {
+    is_factory: bool
+    refs: u32
+}
+
+priv fn credui_guid_eq(a: [u8; 16], b: [u8; 16]) -> bool {
+    for i in 0u64..16u64 {
+        if a[i] != b[i] { return false }
+    }
+    true
+}
+
+priv fn credui_read_guid(va: u64) -> Option<[u8; 16]> needs { port_guest_mem.GuestMemSys } {
+    if va == 0u64 { return .None }
+    let buf: [u8; 16] = [0u8; 16]
+    if (try port_guest_mem.read_into(va, mut buf[0..16])).is_err() {
+        return .None
+    }
+    .Some(buf)
+}
+
+priv fn credui_overlaps_obj(state: CryptExtraState, addr: u64, len: u64) -> bool {
+    if len == 0u64 || addr > std.u64.MAX - len { return true }
+    let end = addr + len
+    if state.credui_vt_page_va != 0u64 {
+        let vt_end = state.credui_vt_page_va + 96u64
+        if addr < vt_end && state.credui_vt_page_va < end { return true }
+    }
+    for obj_va in state.credui_objs.keys_view() {
+        if addr < obj_va + 8u64 && obj_va < end { return true }
+    }
+    false
+}
+
+priv fn credui_writable_u64(state: CryptExtraState, va: u64) -> bool needs { port_guest_mem.GuestMemSys } {
+    if va == 0u64 || credui_overlaps_obj(state, va, 8u64) { return false }
+    let cur: [u8; 8] = [0u8; 8]
+    if (try port_guest_mem.read_into(va, mut cur[0..8])).is_err() { return false }
+    (try port_guest_mem.write_from(va, cur[0..8])).is_ok()
+}
+
+priv fn credui_writable_u32(state: CryptExtraState, va: u64) -> bool needs { port_guest_mem.GuestMemSys } {
+    if va == 0u64 || credui_overlaps_obj(state, va, 4u64) { return false }
+    let cur: [u8; 4] = [0u8; 4]
+    if (try port_guest_mem.read_into(va, mut cur[0..4])).is_err() { return false }
+    (try port_guest_mem.write_from(va, cur[0..4])).is_ok()
+}
+
+priv fn credui_clear_out(state: CryptExtraState, out_va: u64) -> i32 needs { port_guest_mem.GuestMemSys } {
+    if out_va == 0u64 { return E_INVALIDARG }
+    if !credui_writable_u64(state, out_va) { return E_POINTER }
+    let _ = guest_write_u64(out_va, 0u64)
+    S_OK
+}
+
+priv fn credui_ensure_vtables(mut state: CryptExtraState) -> Option<(u64, u64)> needs { port_guest_mem.GuestMemSys } {
+    if state.credui_vt_page_va != 0u64 {
+        return .Some((state.credui_vt_page_va, state.credui_vt_page_va + 40u64))
+    }
+    let .Some(vt_va) = heap_alloc_zeroed(mut state, 96u64) else { return .None }
+    for i in 0u64..CREDUI_COM_VT_SLOT_COUNT {
+        let _ = guest_write_u64(vt_va + i * 8u64, CREDUI_COM_VT_BASE + i * DISPATCH_STRIDE)
+    }
+    state.credui_vt_page_va = vt_va
+    .Some((vt_va, vt_va + 40u64))
+}
+
+priv fn credui_count_kind(state: CryptExtraState, is_factory: bool) -> u64 {
+    let n: u64 = 0u64
+    for v in state.credui_objs.values_view() {
+        if v.is_factory == is_factory { n += 1u64 }
+    }
+    n
+}
+
+priv fn credui_alloc_obj(
+    mut state: CryptExtraState,
+    is_factory: bool,
+    iid_va: u64,
+    out_va: u64,
+) -> i32 needs { port_guest_mem.GuestMemSys } {
+    let .Some(iid) = credui_read_guid(iid_va) else { return E_POINTER }
+    let want = if is_factory { CREDUI_IID_ICLASSFACTORY } else { CREDUI_IID_IENUMSTRING }
+    if !credui_guid_eq(iid, CREDUI_IID_IUNKNOWN) && !credui_guid_eq(iid, want) {
+        return CREDUI_HR_E_NOINTERFACE
+    }
+    let limit = if is_factory { CREDUI_MAX_FACTORIES } else { CREDUI_MAX_ENUMS }
+    if credui_count_kind(state, is_factory) >= limit {
+        return CREDUI_HR_E_OUTOFMEMORY
+    }
+    let .Some((f_vt, e_vt)) = credui_ensure_vtables(mut state) else {
+        return CREDUI_HR_E_OUTOFMEMORY
+    }
+    let .Some(obj_va) = heap_alloc_zeroed(mut state, 8u64) else {
+        return CREDUI_HR_E_OUTOFMEMORY
+    }
+    let _ = guest_write_u64(obj_va, if is_factory { f_vt } else { e_vt })
+    state.credui_objs.insert(obj_va, CreduiComObj { is_factory, refs: 1u32 })
+    let _ = guest_write_u64(out_va, obj_va)
+    S_OK
+}
+
+/// `credui.dll!DllCanUnloadNow`.
+pub fn credui_dll_can_unload_now(state: CryptExtraState) -> i32 {
+    if state.credui_objs.is_empty() && state.credui_locks == 0u32 { S_OK } else { S_FALSE }
+}
+
+/// `credui.dll!DllGetClassObject(rclsid, riid, ppv)`.
+pub fn credui_dll_get_class_object(
+    mut state: CryptExtraState,
+    cls_va: u64,
+    iid_va: u64,
+    out_va: u64,
+) -> i32 needs { port_guest_mem.GuestMemSys } {
+    if state.destroyed { return E_INVALIDARG }
+    let chr = credui_clear_out(state, out_va)
+    if chr != S_OK { return chr }
+    let .Some(cls) = credui_read_guid(cls_va) else { return E_POINTER }
+    if !credui_guid_eq(cls, CREDUI_CLSID_BYTES) {
+        return CLASS_E_CLASSNOTAVAILABLE
+    }
+    credui_alloc_obj(mut state, true, iid_va, out_va)
+}
+
+priv fn credui_com_qi(
+    mut state: CryptExtraState,
+    is_factory: bool,
+    this_va: u64,
+    iid_va: u64,
+    out_va: u64,
+) -> i32 needs { port_guest_mem.GuestMemSys } {
+    let .Some(obj) = state.credui_objs.lookup(this_va) else { return E_INVALIDARG }
+    if obj.is_factory != is_factory { return E_INVALIDARG }
+    if out_va == 0u64 || !credui_writable_u64(state, out_va) { return E_POINTER }
+    let _ = guest_write_u64(out_va, 0u64)
+    let .Some(iid) = credui_read_guid(iid_va) else { return E_POINTER }
+    let want = if is_factory { CREDUI_IID_ICLASSFACTORY } else { CREDUI_IID_IENUMSTRING }
+    if !credui_guid_eq(iid, CREDUI_IID_IUNKNOWN) && !credui_guid_eq(iid, want) {
+        return CREDUI_HR_E_NOINTERFACE
+    }
+    let next = if obj.refs < std.u32.MAX { obj.refs + 1u32 } else { obj.refs }
+    state.credui_objs.insert(this_va, CreduiComObj { is_factory, refs: next })
+    let _ = guest_write_u64(out_va, this_va)
+    S_OK
+}
+
+priv fn credui_com_add_ref(mut state: CryptExtraState, is_factory: bool, this_va: u64) -> u64 {
+    let .Some(obj) = state.credui_objs.lookup(this_va) else { return 0u64 }
+    if obj.is_factory != is_factory { return 0u64 }
+    let next = if obj.refs < std.u32.MAX { obj.refs + 1u32 } else { obj.refs }
+    state.credui_objs.insert(this_va, CreduiComObj { is_factory, refs: next })
+    next.to_u64()
+}
+
+priv fn credui_com_release(
+    mut state: CryptExtraState,
+    is_factory: bool,
+    this_va: u64,
+) -> u64 needs { port_guest_mem.GuestMemSys } {
+    let .Some(obj) = state.credui_objs.lookup(this_va) else { return 0u64 }
+    if obj.is_factory != is_factory { return 0u64 }
+    if obj.refs > 1u32 {
+        let next = obj.refs - 1u32
+        state.credui_objs.insert(this_va, CreduiComObj { is_factory, refs: next })
+        return next.to_u64()
+    }
+    let _ = state.credui_objs.remove(this_va)
+    let _ = guest_write_u64(this_va, 0u64)
+    if std.mem.replace(mut state.heap, .None) is .Some(heap) {
+        let _ = (try heap.free(this_va)).is_ok()
+        state.heap = .Some(move heap)
+    }
+    0u64
+}
+
+priv fn dispatch_credui_com_slot(
+    mut state: CryptExtraState,
+    slot: u64,
+    args: Win64Args,
+) -> u64 needs { port_guest_mem.GuestMemSys } {
+    match slot {
+        0u64 => status_to_rax(credui_com_qi(mut state, true, args.rcx, args.rdx, args.r8))
+        1u64 => credui_com_add_ref(mut state, true, args.rcx)
+        2u64 => credui_com_release(mut state, true, args.rcx)
+        3u64 => {
+            let .Some(obj) = state.credui_objs.lookup(args.rcx) else { return status_to_rax(E_INVALIDARG) }
+            if !obj.is_factory { return status_to_rax(E_INVALIDARG) }
+            let chr = credui_clear_out(state, args.r9)
+            if chr != S_OK { return status_to_rax(chr) }
+            if args.rdx != 0u64 { return status_to_rax(CREDUI_HR_CLASS_E_NOAGGREGATION) }
+            status_to_rax(credui_alloc_obj(mut state, false, args.r8, args.r9))
+        }
+        4u64 => {
+            let .Some(obj) = state.credui_objs.lookup(args.rcx) else { return status_to_rax(E_INVALIDARG) }
+            if !obj.is_factory { return status_to_rax(E_INVALIDARG) }
+            let lock = low_i32(args.rdx) != 0i32
+            if lock {
+                if state.credui_locks == std.u32.MAX { return status_to_rax(CREDUI_HR_E_OUTOFMEMORY) }
+                state.credui_locks += 1u32
+                status_to_rax(S_OK)
+            } else if state.credui_locks == 0u32 {
+                status_to_rax(E_INVALIDARG)
+            } else {
+                state.credui_locks -= 1u32
+                status_to_rax(S_OK)
+            }
+        }
+        5u64 => status_to_rax(credui_com_qi(mut state, false, args.rcx, args.rdx, args.r8))
+        6u64 => credui_com_add_ref(mut state, false, args.rcx)
+        7u64 => credui_com_release(mut state, false, args.rcx)
+        8u64 => {
+            let .Some(obj) = state.credui_objs.lookup(args.rcx) else { return status_to_rax(E_INVALIDARG) }
+            if obj.is_factory { return status_to_rax(E_INVALIDARG) }
+            let count = low_u32(args.rdx)
+            let fetched = args.r9
+            if fetched == 0u64 {
+                if count > 1u32 { return status_to_rax(E_INVALIDARG) }
+            } else {
+                if !credui_writable_u32(state, fetched) { return status_to_rax(E_POINTER) }
+                let _ = guest_write_u32(fetched, 0u32)
+            }
+            status_to_rax(S_FALSE)
+        }
+        9u64 => {
+            let .Some(obj) = state.credui_objs.lookup(args.rcx) else { return status_to_rax(E_INVALIDARG) }
+            if obj.is_factory { status_to_rax(E_INVALIDARG) } else { status_to_rax(E_NOTIMPL) }
+        }
+        10u64 => {
+            let .Some(obj) = state.credui_objs.lookup(args.rcx) else { return status_to_rax(E_INVALIDARG) }
+            if obj.is_factory { status_to_rax(E_INVALIDARG) } else { status_to_rax(S_OK) }
+        }
+        11u64 => {
+            let .Some(obj) = state.credui_objs.lookup(args.rcx) else { return status_to_rax(E_INVALIDARG) }
+            if obj.is_factory { status_to_rax(E_INVALIDARG) } else { status_to_rax(E_NOTIMPL) }
+        }
+        _ => status_to_rax(E_INVALIDARG)
+    }
+}

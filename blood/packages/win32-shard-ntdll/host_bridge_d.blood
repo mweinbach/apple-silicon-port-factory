@@ -7,6 +7,9 @@ namespace win32_shard_ntdll
 // 5. `WaveAdvapi32AHost` (`win32_advapi32_a`, slot `0x06`)
 // ---------------------------------------------------------------------------
 
+priv const WH_SHK_REG_OV_PENDING: u64 = 0x2502_0020u64
+priv const WH_REG_OPT_BYPASS_OVERRIDE: u32 = 0x4000_0000u32
+
 priv fn wh_aa_call_kb_u32(
     name: str,
     args: [u64],
@@ -25,6 +28,17 @@ priv layer WaveAdvapi32AHost(
 } {
     defer port_wave_abi.shared_table_release(move sh)
     fn reg_open_key(hkey: u64, sub: str, opts: u32, sam: u32) -> u64 fails { win32_advapi32_a.HostError } {
+        if (opts & WH_REG_OPT_BYPASS_OVERRIDE) != 0u32 && sub.is_empty() {
+            let (rc, rep) = wh_call_op(port_wave_abi.WAVE_OP_CERT_STORE_OP, 21u64, 2u16, hkey, sam.to_u64(), 0u64, 0u64)
+            if rc == port_wave_abi.WAVE_HOST_OK {
+                if rep.r0 != 0u64 {
+                    wh_reg_record_path(rep.r1, hkey, "")
+                    return rep.r1
+                }
+                fail .Win32 { code: if rep.r1 != 0u64 { wh_u32(rep.r1) } else { WH_ERR_INVALID_HANDLE } }
+            }
+            fail .Win32 { code: WH_ERR_NOT_SUPPORTED }
+        }
         match wh_reg_open(hkey, sub, opts, sam) {
             .Ok(h) => h
             .Err(code) => fail .Win32 { code }
@@ -44,8 +58,14 @@ priv layer WaveAdvapi32AHost(
     }
     fn reg_duplicate_for_override(hkey: u64) -> u64 fails { win32_advapi32_a.HostError } {
         match wh_reg_open(hkey, "", 0u32, WH_MAXIMUM_ALLOWED) {
-            .Ok(h) => h
-            .Err(code) => fail .Win32 { code }
+            .Ok(h) => {
+                wh_v2_sh_set_u64(WH_SHK_REG_OV_PENDING, 0u64, h)
+                h
+            }
+            .Err(code) => {
+                wh_shared_remove(WH_SHK_REG_OV_PENDING, 0u64)
+                fail .Win32 { code }
+            }
         }
     }
     fn reg_validate_key(hkey: u64, required_access: u32) -> u32 fails { win32_advapi32_a.HostError } {
@@ -103,7 +123,12 @@ priv layer WaveAdvapi32AHost(
         let code = wh_v2_reg_rename_key(h, s, nn)
         if code == 0u32 { 0u32 } else { fail .Win32 { code } }
     }
-    fn reg_note_override(r: u64) { let _ = wh_v2_sh_bump_u64(WH_SHK_REG_OVERRIDE, r) }
+    fn reg_note_override(r: u64) {
+        let target = wh_v2_sh_get_u64(WH_SHK_REG_OV_PENDING, 0u64) ?? 0u64
+        wh_shared_remove(WH_SHK_REG_OV_PENDING, 0u64)
+        let _ = wh_call_op(port_wave_abi.WAVE_OP_CERT_STORE_OP, 21u64, 1u16, r, target, 0u64, 0u64)
+        let _ = wh_v2_sh_bump_u64(WH_SHK_REG_OVERRIDE, r)
+    }
 
     fn has_privilege(luid: u32) -> bool fails { win32_advapi32_a.HostError } {
         match wh_v2_has_privilege(luid) {

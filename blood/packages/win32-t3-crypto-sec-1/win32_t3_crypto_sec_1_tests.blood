@@ -331,9 +331,9 @@ priv layer MockCryptoSec1Host(sc: u64): CryptoSec1Host needs { port_guest_mem.Gu
         S_OK
     }
     fn co_uninitialize() {}
-    fn co_create_instance(_clsid: Guid, _clsctx: u32, _iid: Guid) -> Result<u64, i32> {
+    fn co_create_instance(_clsid: Guid, _clsctx: u32, _iid: Guid) -> (i32, u64) {
         let obj = rd_u64(sc + T_OFF_CO_CREATE_OBJ)
-        if obj != 0u64 { .Ok(obj) } else { .Err(CLASS_E_CLASSNOTAVAILABLE) }
+        if obj != 0u64 { (S_OK, obj) } else { (CLASS_E_CLASSNOTAVAILABLE, 0u64) }
     }
 
     fn cert_open_store_system(_n: str, _e: u32, _l: u32) -> HostU64 { HostU64.fail(ERROR_NOT_SUPPORTED) }
@@ -430,6 +430,11 @@ priv layer MockCryptoSec1Host(sc: u64): CryptoSec1Host needs { port_guest_mem.Gu
         wr_u64(sc + T_OFF_DLG_LAST_TMPL, tmpl_va)
         wr_u64(sc + T_OFF_DLG_LAST_PROC, dlg_proc)
         rd_u64(sc + T_OFF_DLG_RET).cast_signed()
+    }
+    fn run_dialog_unlocked(move st: CryptoSec1State, tmpl_va: u64, _owner: u64, dlg_proc: u64, _lp: i64) -> (i64, CryptoSec1State) {
+        wr_u64(sc + T_OFF_DLG_LAST_TMPL, tmpl_va)
+        wr_u64(sc + T_OFF_DLG_LAST_PROC, dlg_proc)
+        (rd_u64(sc + T_OFF_DLG_RET).cast_signed(), move st)
     }
     fn create_dialog_indirect_param(_hi: u64, _t: u64, _par: u64, _p: u64, _lp: i64, _a: bool) -> u64 { 0u64 }
     fn create_dialog_param(_hi: u64, _r: u64, _n: str, _par: u64, _p: u64, _lp: i64, _a: bool) -> u64 { 0u64 }

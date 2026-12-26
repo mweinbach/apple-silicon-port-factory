@@ -204,13 +204,13 @@ pub fn reg_enum_key(
     ERR_SUCCESS
 }
 
-/// `RegOpenCurrentUser` (bypasses `RegOverridePredefKey`).
+/// `RegOpenCurrentUser` (bypasses `RegOverridePredefKey` via sentinel option bit `0x4000_0000`).
 pub fn reg_open_current_user(
     access: u32,
     out_va: u64,
 ) -> u32 needs { port_guest_mem.GuestMemSys, Advapi32AHost } {
     if out_va == 0u64 || !span_ok(out_va, 8u64) { return ERR_INVALID_PARAMETER }
-    match reg_host_open(HKEY_CURRENT_USER, "", 0u32, access) {
+    match reg_host_open(HKEY_CURRENT_USER, "", 0x4000_0000u32, access) {
         .Ok(h) => {
             let _ = wr_u64(out_va, h)
             ERR_SUCCESS
@@ -237,7 +237,7 @@ pub fn reg_open_user_classes_root(
         .Err(e) => host_err_code(e, ERR_INVALID_HANDLE)
     }
     if tok_rc != ERR_SUCCESS { return tok_rc }
-    match reg_host_open(HKEY_CLASSES_ROOT, "", 0u32, access) {
+    match reg_host_open(HKEY_CLASSES_ROOT, "", 0x4000_0000u32, access) {
         .Ok(h) => {
             let _ = wr_u64(out_va, h)
             ERR_SUCCESS

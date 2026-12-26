@@ -1,0 +1,232 @@
+// SPDX-License-Identifier: MIT OR Apache-2.0
+/// Wave 25 (`W2-C2`) clean-room `win32_bcrypt` helpers:
+/// - Raw CAPI `PRIVATEKEYBLOB` RSA keygen and PKCS#1 v1.5 signing backed
+///   exclusively by Apple `Security.framework` (`BcryptAppleFfi`), for
+///   `0x0F05:10..=11` in `port-runner`.
+/// - Internal unexported bridge for custom CNG provider registration sync
+///   from `win32-bcrypt-sspi-ext` (`BCrypt{,Un}RegisterProvider`).
+namespace win32_bcrypt
+
+/// Unexported internal bridge tokens for syncing custom CNG providers.
+pub const INTERNAL_REGISTER_PROVIDER: u64 = INTERNAL_BRIDGE_BASE + 8u64 * DISPATCH_STRIDE
+pub const INTERNAL_UNREGISTER_PROVIDER: u64 = INTERNAL_BRIDGE_BASE + 9u64 * DISPATCH_STRIDE
+
+priv struct CustomProviderEntry {
+    name: str
+    aliases: Vec<str>
+    algs: Vec<str>
+}
+
+priv fn custom_provider_matches(entry: CustomProviderEntry, impl_name: str, alg_name: str) -> bool {
+    let name_hit = std.text.eq_ignore_ascii_case(entry.name, impl_name)
+    if !name_hit {
+        let alias_hit = false
+        for i in 0u64..entry.aliases.len() {
+            if std.text.eq_ignore_ascii_case(entry.aliases[i], impl_name) {
+                alias_hit = true
+                break
+            }
+        }
+        if !alias_hit { return false }
+    }
+    for i in 0u64..entry.algs.len() {
+        if std.text.eq_ignore_ascii_case(entry.algs[i], alg_name) {
+            return true
+        }
+    }
+    false
+}
+
+priv fn is_custom_provider_alg_allowed(st: BcryptState, impl_name: str, alg_name: str) -> bool {
+    for i in 0u64..st.custom_providers.len() {
+        if custom_provider_matches(st.custom_providers[i], impl_name, alg_name) {
+            return true
+        }
+    }
+    false
+}
+
+priv fn read_lp32_utf8(buf: [u8], mut off: u64) -> Option<str> {
+    if off + 4u64 > buf.len() { return .None }
+    let n = std.bytes.load_u32_le(buf, off).to_u64()
+    off += 4u64
+    if n > 4096u64 || off + n > buf.len() { return .None }
+    let s = std.text.from_utf8_lossy(buf[off..(off + n)])
+    off += n
+    .Some(move s)
+}
+
+/// Wire format for `INTERNAL_REGISTER_PROVIDER(buf_va, buf_len)`:
+/// `lp32(name) || u32(n_aliases) || lp32(alias)* || u32(n_algs) || lp32(alg)*`.
+priv fn bridge_register_provider(
+    mut st: BcryptState,
+    buf_va: u64,
+    buf_len: u64,
+) -> u64 needs { port_guest_mem.GuestMemSys } {
+    if st.destroyed || buf_va == 0u64 || buf_len < 12u64 || buf_len > 65_536u64 {
+        return ret_nt(STATUS_INVALID_PARAMETER)
+    }
+    if !checked_span(buf_va, buf_len) { return ret_nt(STATUS_INVALID_PARAMETER) }
+    let raw = zero_vec(buf_len)
+    port_guest_mem.GuestMemSys.read_into(buf_va, mut raw.view_of_mut(), buf_len)
+    let sl = raw.view_of()
+    let off: u64 = 0u64
+    let .Some(name) = read_lp32_utf8(sl, mut off) else { return ret_nt(STATUS_INVALID_PARAMETER) }
+    if name.is_empty() || off + 4u64 > sl.len() { return ret_nt(STATUS_INVALID_PARAMETER) }
+    let n_aliases = std.bytes.load_u32_le(sl, off).to_u64()
+    off += 4u64
+    if n_aliases > 64u64 { return ret_nt(STATUS_INVALID_PARAMETER) }
+    let aliases: Vec<str> = Vec.with_capacity(n_aliases)
+    for _ in 0u64..n_aliases {
+        let .Some(a) = read_lp32_utf8(sl, mut off) else { return ret_nt(STATUS_INVALID_PARAMETER) }
+        aliases.push(move a)
+    }
+    if off + 4u64 > sl.len() { return ret_nt(STATUS_INVALID_PARAMETER) }
+    let n_algs = std.bytes.load_u32_le(sl, off).to_u64()
+    off += 4u64
+    if n_algs > 256u64 { return ret_nt(STATUS_INVALID_PARAMETER) }
+    let algs: Vec<str> = Vec.with_capacity(n_algs)
+    for _ in 0u64..n_algs {
+        let .Some(g) = read_lp32_utf8(sl, mut off) else { return ret_nt(STATUS_INVALID_PARAMETER) }
+        algs.push(move g)
+    }
+    if off != sl.len() { return ret_nt(STATUS_INVALID_PARAMETER) }
+    let entry = CustomProviderEntry { name: name.clone(), aliases: move aliases, algs: move algs }
+    let found = std.u64.MAX
+    for i in 0u64..st.custom_providers.len() {
+        if std.text.eq_ignore_ascii_case(st.custom_providers[i].name, name) {
+            found = i
+            break
+        }
+    }
+    if found < st.custom_providers.len() {
+        st.custom_providers[found] = move entry
+    } else if st.custom_providers.len() < 64u64 {
+        st.custom_providers.push(move entry)
+    } else {
+        return ret_nt(STATUS_NO_MEMORY)
+    }
+    0u64
+}
+
+priv fn bridge_unregister_provider(
+    mut st: BcryptState,
+    name_va: u64,
+    name_len: u64,
+) -> u64 needs { port_guest_mem.GuestMemSys } {
+    if st.destroyed || name_va == 0u64 || name_len == 0u64 || name_len > 4096u64 {
+        return ret_nt(STATUS_INVALID_PARAMETER)
+    }
+    if !checked_span(name_va, name_len) { return ret_nt(STATUS_INVALID_PARAMETER) }
+    let raw = zero_vec(name_len)
+    port_guest_mem.GuestMemSys.read_into(name_va, mut raw.view_of_mut(), name_len)
+    let name = std.text.from_utf8_lossy(raw.view_of())
+    let kept: Vec<CustomProviderEntry> = Vec.with_capacity(st.custom_providers.len())
+    let old = std.mem.replace(mut st.custom_providers, [])
+    for i in 0u64..old.len() {
+        if !std.text.eq_ignore_ascii_case(old[i].name, name) {
+            let e = CustomProviderEntry {
+                name: old[i].name.clone()
+                aliases: old[i].aliases.clone()
+                algs: old[i].algs.clone()
+            }
+            kept.push(move e)
+        }
+    }
+    st.custom_providers = move kept
+    0u64
+}
+
+/// Generate an RSA key pair via Apple `Security.framework` and return it as a
+/// CryptoAPI `PRIVATEKEYBLOB` (`RSA2`, little-endian components).
+pub fn rsa_generate_capi_private_raw(bits: u32) -> Result<Vec<u8>, i32> needs { BcryptAppleFfi } {
+    if bits < 512u32 || bits > 16_384u32 || (bits % 16u32) != 0u32 {
+        return .Err(SHIM_ERR_INVALID_PARAM)
+    }
+    let nh: u64 = 0u64
+    let rc = BcryptAppleFfi.rsa_generate(bits, mut nh)
+    if rc != SHIM_OK {
+        return .Err(rc)
+    }
+    defer { let _ = BcryptAppleFfi.rsa_destroy(nh) }
+    let ak = AsymKeyEntry { kind: .Rsa, key_bits: bits, is_private: true, finalized: true, native_handle: nh }
+    match asym_export_capi_rsa(ak, true) {
+        .Ok(blob) => .Ok(move blob)
+        .Err(_) => .Err(SHIM_ERR_DATA_ERROR)
+    }
+}
+
+/// Sign `digest` with RSA PKCS#1 v1.5 using a CryptoAPI `PRIVATEKEYBLOB`
+/// (`RSA2`), returning the big-endian signature bytes (`bitlen / 8` bytes).
+pub fn rsa_sign_pkcs1_capi_raw(
+    capi_priv: [u8],
+    shim_hash: i32,
+    digest: [u8],
+) -> Result<Vec<u8>, i32> needs { BcryptAppleFfi } {
+    if capi_priv.len() < 20u64 { return .Err(SHIM_ERR_INVALID_PARAM) }
+    let b_type = capi_priv[0u64]
+    let b_ver = capi_priv[1u64]
+    let reserved = std.bytes.load_u16_le(capi_priv, 2u64)
+    let magic = std.bytes.load_u32_le(capi_priv, 8u64)
+    let bits = std.bytes.load_u32_le(capi_priv, 12u32.to_u64())
+    let pubexp = std.bytes.load_u32_le(capi_priv, 16u64)
+    if b_type != 7u8 || b_ver != 2u8 || reserved != 0u16 || magic != BCRYPT_RSAPRIVATE_MAGIC
+        || bits < 512u32 || bits > 16_384u32 || (bits % 16u32) != 0u32 || pubexp == 0u32
+    {
+        return .Err(SHIM_ERR_INVALID_PARAM)
+    }
+    let cb_mod = (bits / 8u32).to_u64()
+    let cb_p = cb_mod / 2u64
+    let need = 20u64 + 2u64 * cb_mod + 5u64 * cb_p
+    if capi_priv.len() != need { return .Err(SHIM_ERR_INVALID_PARAM) }
+    let e_be: [u8; 4] = [
+        ((pubexp >> 24u32) & 0xFFu32).to_u8(),
+        ((pubexp >> 16u32) & 0xFFu32).to_u8(),
+        ((pubexp >> 8u32) & 0xFFu32).to_u8(),
+        (pubexp & 0xFFu32).to_u8(),
+    ]
+    let off = 20u64
+    let n_be = rev_le_be(capi_priv[off..(off + cb_mod)])
+    off += cb_mod
+    let p_be = rev_le_be(capi_priv[off..(off + cb_p)])
+    off += cb_p
+    let q_be = rev_le_be(capi_priv[off..(off + cb_p)])
+    off += cb_p
+    let dp_be = rev_le_be(capi_priv[off..(off + cb_p)])
+    off += cb_p
+    let dq_be = rev_le_be(capi_priv[off..(off + cb_p)])
+    off += cb_p
+    let qi_be = rev_le_be(capi_priv[off..(off + cb_p)])
+    off += cb_p
+    let d_be = rev_le_be(capi_priv[off..(off + cb_mod)])
+    let der = der_encode_pkcs1_rsa_priv(
+        n_be.view_of(), e_be, d_be.view_of(), p_be.view_of(),
+        q_be.view_of(), dp_be.view_of(), dq_be.view_of(), qi_be.view_of(),
+    )
+    secure_zero(mut p_be.view_of_mut())
+    secure_zero(mut q_be.view_of_mut())
+    secure_zero(mut dp_be.view_of_mut())
+    secure_zero(mut dq_be.view_of_mut())
+    secure_zero(mut qi_be.view_of_mut())
+    secure_zero(mut d_be.view_of_mut())
+    let nh: u64 = 0u64
+    let rc_imp = BcryptAppleFfi.rsa_priv_create(bits, der.view_of(), der.len().to_u32(), mut nh)
+    secure_zero(mut der.view_of_mut())
+    if rc_imp != SHIM_OK {
+        return .Err(rc_imp)
+    }
+    defer { let _ = BcryptAppleFfi.rsa_destroy(nh) }
+    let sig = zero_vec(cb_mod)
+    let got: u32 = 0u32
+    let rc_sig = BcryptAppleFfi.rsa_sign(
+        nh, SHIM_PAD_PKCS1, shim_hash, 0u32, digest, digest.len().to_u32(),
+        mut sig.view_of_mut(), cb_mod.to_u32(), mut got,
+    )
+    if rc_sig != SHIM_OK {
+        return .Err(rc_sig)
+    }
+    if got.to_u64() != cb_mod {
+        return .Err(SHIM_ERR_DATA_ERROR)
+    }
+    .Ok(move sig)
+}

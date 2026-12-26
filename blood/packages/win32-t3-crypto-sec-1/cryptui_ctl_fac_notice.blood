@@ -399,9 +399,10 @@ priv fn factory_get_instance_inner(
         return E_POINTER
     }
 
-    let created: u64 = match CryptoSec1Host.co_create_instance(clsid, CLSCTX_INPROC_SERVER, iid) {
-        .Ok(p) => p
-        .Err(chr) => return factory_commit_fail(init_flag, pf_co_init, pp_cached, co_inited, chr)
+    let (chr, created) = CryptoSec1Host.co_create_instance(clsid, CLSCTX_INPROC_SERVER, iid)
+    if chr != S_OK {
+        if created != 0u64 { com_release_if_valid(created) }
+        return factory_commit_fail(init_flag, pf_co_init, pp_cached, co_inited, chr)
     }
     if created == 0u64 {
         if co_inited { CryptoSec1Host.co_uninitialize() }
@@ -601,7 +602,7 @@ pub fn cui_protect_failure(
         token: tok, hwnd: 0u64, dismissed: false, ended: false, ignored_interactions: 0u32, error: 0u32,
     })
     let proc = internal_token(st, SLOT_UI_PROTECT_FAIL_DLG)
-    let res = CryptoSec1Host.dialog_box_indirect_param_w(tmpl_va, owner, proc, tok.cast_signed())
+    let res = cs1_run_modal_dialog(mut st, tmpl_va, owner, proc, tok.cast_signed())
     state_heap_free(mut st, tmpl_va)
 
     let s_err = 0u32

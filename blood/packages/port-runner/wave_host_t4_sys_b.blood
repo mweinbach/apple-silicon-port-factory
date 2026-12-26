@@ -158,44 +158,20 @@ priv fn t4_read_cstr_z(va: u64, max_len: u64) -> str needs { port_guest_mem.Gues
 priv fn t4_exec_crypt32_c_encode(
     ctx: WaveHostCtx, extended: bool, enc: u32, sty: u64, sinfo: u64, out_va: u64, sz_va: u64,
 ) -> (u64, u64, u64) needs { RunnerHostServices, RunnerBaseLayers } {
-    let dh = shard_table_direct_handle(ctx.shards)
-    if dh == 0u64 { return (0u64, 0u64, 0u64) }
-    let .Some(sh) = port_wave_abi.shared_table_clone(dh) else { return (0u64, 0u64, 0u64) }
-    defer port_wave_abi.shared_table_release(move sh)
-    provide { RunnerCrypt32CHost(share_runner_handle(ctx.h)) } {
-        sh.with { tbl =>
-            match tbl.claim<Vec<win32_crypt32_c.Crypt32CState>>(WDIR_SLOT_CRYPT32_C, 0u64) {
-                .Claimed { lease, value } => {
-                    if value.is_empty() { value.push(win32_crypt32_c.Crypt32CState.new()) }
-                    let res = win32_crypt32_c.oid_encode(mut value[0], extended, enc, sty, sinfo, 0u32, 0u64, out_va, sz_va)
-                    tbl.release<Vec<win32_crypt32_c.Crypt32CState>>(WDIR_SLOT_CRYPT32_C, move lease, move value)
-                    if res is .Some(v) { (1u64, v.cast_unsigned().to_u64(), 0u64) } else { (0u64, 0u64, 0u64) }
-                }
-                .Reentrant | .Contended | .Invalid => (0u64, 0u64, 0u64)
-            }
-        }
+    if rhc_exec_oid_encode(ctx.h, extended, enc, sty, sinfo, 0u32, 0u64, out_va, sz_va) is .Some(v) {
+        (1u64, v.cast_unsigned().to_u64(), 0u64)
+    } else {
+        (0u64, 0u64, 0u64)
     }
 }
 
 priv fn t4_exec_crypt32_c_format(
     ctx: WaveHostCtx, enc: u32, ftype: u32, flags: u32, params: u64, sty: u64, encoded: u64, enc_len: u32, out_va: u64, sz_va: u64,
 ) -> (u64, u64, u64) needs { RunnerHostServices, RunnerBaseLayers } {
-    let dh = shard_table_direct_handle(ctx.shards)
-    if dh == 0u64 { return (0u64, 0u64, 0u64) }
-    let .Some(sh) = port_wave_abi.shared_table_clone(dh) else { return (0u64, 0u64, 0u64) }
-    defer port_wave_abi.shared_table_release(move sh)
-    provide { RunnerCrypt32CHost(share_runner_handle(ctx.h)) } {
-        sh.with { tbl =>
-            match tbl.claim<Vec<win32_crypt32_c.Crypt32CState>>(WDIR_SLOT_CRYPT32_C, 0u64) {
-                .Claimed { lease, value } => {
-                    if value.is_empty() { value.push(win32_crypt32_c.Crypt32CState.new()) }
-                    let res = win32_crypt32_c.oid_format(value[0], enc, ftype, flags, params, sty, encoded, enc_len, out_va, sz_va)
-                    tbl.release<Vec<win32_crypt32_c.Crypt32CState>>(WDIR_SLOT_CRYPT32_C, move lease, move value)
-                    if res is .Some(v) { (1u64, v.cast_unsigned().to_u64(), 0u64) } else { (0u64, 0u64, 0u64) }
-                }
-                .Reentrant | .Contended | .Invalid => (0u64, 0u64, 0u64)
-            }
-        }
+    if rhc_exec_oid_format(ctx.h, enc, ftype, flags, params, sty, encoded, enc_len, out_va, sz_va) is .Some(v) {
+        (1u64, v.cast_unsigned().to_u64(), 0u64)
+    } else {
+        (0u64, 0u64, 0u64)
     }
 }
 
@@ -255,6 +231,27 @@ priv fn t4_sys_ncrypt_op(ctx: WaveHostCtx, req: port_wave_abi.WaveHostReq, mut r
         } ?? false
         return t4_ok(mut rep, if absorbed { 1u64 } else { 0u64 })
     }
+    let dh = shard_table_direct_handle(ctx.shards)
+    if dh != 0u64 {
+        if port_wave_abi.shared_table_clone(dh) is .Some(sh) {
+            let native_res: Option<bool> = std.sync.Shared.with(sh, { tbl =>
+                match tbl.try_claim<Vec<win32_ncrypt_ext.NcryptExtState>>(WDIR_SLOT_NCRYPT_EXT) {
+                    .Claimed { lease, value } => {
+                        let ok = if value.len() > 0u64 {
+                            win32_ncrypt_ext.retain_certificate_key(mut value[0u64], kh)
+                        } else {
+                            false
+                        }
+                        tbl.release<Vec<win32_ncrypt_ext.NcryptExtState>>(WDIR_SLOT_NCRYPT_EXT, move lease, move value)
+                        .Some(ok)
+                    }
+                    .Reentrant | .Contended | .Invalid => .None
+                }
+            })
+            std.sync.Shared.release(move sh)
+            if native_res is .Some(true) { return t4_ok(mut rep, 1u64) }
+        }
+    }
     let a: [u64; 1] = [kh]
     let valid = (t4_call_export(ctx, "ncrypt.dll", "NCryptIsKeyHandle", a) ?? 0u64) != 0u64
     if !valid { return t4_ok(mut rep, 0u64) }
@@ -263,6 +260,27 @@ priv fn t4_sys_ncrypt_op(ctx: WaveHostCtx, req: port_wave_abi.WaveHostReq, mut r
         st.ncrypt_extra_refs.insert(kh, std.u64.wrapping_add(cur, 1u64))
     }
     t4_ok(mut rep, 1u64)
+}
+
+priv fn t4_release_ext_store_extra_ref(store: u64) -> bool needs { port_guest_mem.GuestMemSys, RunnerThreadLocal } {
+    if (store >> 56u32) != 0x43u64 { return false }
+    let host_ctx = RunnerThreadLocal.get_wave_ctx()
+    if host_ctx == 0u64 { return false }
+    let .Some(wctx) = wave_host_ctx_clone(host_ctx) else { return false }
+    let absorbed = t4_with_kstate(wctx) { mut st =>
+        let cur = st.ext_store_extra_refs.lookup(store) ?? 0u64
+        if cur == 0u64 {
+            false
+        } else if cur == 1u64 {
+            let _ = st.ext_store_extra_refs.remove(store)
+            true
+        } else {
+            st.ext_store_extra_refs.insert(store, cur - 1u64)
+            true
+        }
+    } ?? false
+    close_wave_host_ctx(move wctx)
+    absorbed
 }
 
 // ---------------------------------------------------------------------------
@@ -324,7 +342,35 @@ priv fn t4_sys_cert_op(ctx: WaveHostCtx, h: RunnerHandle, req: port_wave_abi.Wav
             // `win32-crypt32-core` runs built-in physical-store enumeration on `.None`.
             t4_ok(mut rep, 0u64)
         }
-        21u64 => t4_ok(mut rep, 0u64)
+        21u64 => {
+            if req.flags == 1u16 {
+                let rc: u32 = with_reg_slot(h) { mut slot =>
+                    let reg = std.mem.take(mut slot) ?? win32_registry.RegistryState.new()
+                    let r = win32_registry.RegistryState.override_predef_key(mut reg, req.a0, req.a1)
+                    slot = .Some(move reg)
+                    r
+                }
+                return t4_ok(mut rep, rc.to_u64())
+            } else if req.flags == 2u16 {
+                let res: Result<u64, u32> = with_reg_slot(h) { mut slot =>
+                    let reg = std.mem.take(mut slot) ?? win32_registry.RegistryState.new()
+                    let r = win32_registry.RegistryState.open_raw_root(mut reg, req.a0, u32_lo(req.a1))
+                    slot = .Some(move reg)
+                    r
+                }
+                return match res {
+                    .Ok(hk) => t4_ok2(mut rep, 1u64, hk)
+                    .Err(code) => t4_ok2(mut rep, 0u64, code.to_u64())
+                }
+            } else if req.flags == 3u16 {
+                let bits = t4_query_crypt32_store_info(ctx, req.a0)
+                return t4_ok2(mut rep, 1u64, bits)
+            } else if req.flags == 4u16 {
+                let r = t4_crypt32_add_cert_link(ctx, req.a0, req.a1, req.a2, req.a3)
+                return t4_ok2(mut rep, r.0, r.1)
+            }
+            t4_ok(mut rep, 0u64)
+        }
         22u64 => {
             let (hit, v, _) = t4_run_base_op(ctx, .OidEncode {
                 extended: (req.a0 >> 32u32) != 0u64, enc: u32_lo(req.a0),

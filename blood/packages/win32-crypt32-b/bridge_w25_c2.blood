@@ -1,0 +1,746 @@
+// SPDX-License-Identifier: LGPL-2.1-or-later
+// Ported from crates/win32-rt/src/misc/crypt32/store/{query,named,serialize,control}.rs
+// and Wine 12.0-rc2 dlls/crypt32/{object,store,serialize}.c (LGPL-2.1-or-later).
+// Copyright 2002 Mike McCormack for CodeWeavers, 2004-2009 Juan Lang,
+// and the Wine project authors.
+/// Wave 25 (`W2-C2`) internal unexported bridge for `win32_crypt32_b`
+/// (store open/close/control/enum/cert ops, serialized `CERT_STORE_PROV_FILE`
+/// snapshot + `RESYNC`, and physical-store enumeration snapshot).
+namespace win32_crypt32_b
+
+/// Snapshot of one physical store registered under a logical store in
+/// `Crypt32BState.named` (consumed unlocked by `win32-shard-ntdll`).
+@derive(Eq, Show)
+pub struct PhysicalStoreSnap {
+    pub name: str
+    pub flags: u32
+    pub priority: u32
+    pub open_flags: u32
+    pub encoding: u32
+    pub is_default: bool
+}
+
+/// Return the registered physical stores for `(system, location)` when `system`
+/// is tracked inside `Crypt32BState.named`, or `.None` otherwise.
+pub fn Crypt32BState.physical_store_entries(
+    state: Crypt32BState,
+    system: str,
+    location: u32,
+) -> Option<Vec<PhysicalStoreSnap>> {
+    let upper = ascii_upper_str(system)
+    let .Some(idx) = find_named_index(state, location, upper) else {
+        return .None
+    }
+    let out: Vec<PhysicalStoreSnap> = []
+    let sibs = state.named[idx].siblings
+    for i in 0u64..sibs.len() {
+        let s = sibs[i]
+        out.push(PhysicalStoreSnap {
+            name: s.name.clone()
+            flags: s.flags
+            priority: s.priority
+            open_flags: s.open_flags
+            encoding: s.encoding
+            is_default: str_eq_ascii_ci(s.name, ".Default")
+        })
+    }
+    .Some(move out)
+}
+
+/// Unexported internal runner bridge tokens (strictly outside
+/// `DISPATCH_BASE..DISPATCH_END`, never registered in `DllRegistry`).
+pub const INTERNAL_BRIDGE_BASE: u64 = DISPATCH_BASE + 0x0001_0000u64
+pub const INTERNAL_BRIDGE_COUNT: u64 = 16u64
+
+priv const CERT_FILE_STORE_COMMIT_ENABLE_FLAG: u32 = 0x0001_0000u32
+priv const CERT_STORE_CTRL_RESYNC_ID: u32 = 1u32
+priv const CERT_STORE_CTRL_COMMIT_ID: u32 = 3u32
+priv const CERT_STORE_CTRL_AUTO_RESYNC_ID: u32 = 4u32
+priv const ERR_CALL_NOT_IMPLEMENTED: u32 = 120u32
+priv const ERR_NOACCESS_U32: u32 = 998u32
+
+priv fn internal_op_from_va(va: u64) -> Option<u64> {
+    if va < INTERNAL_BRIDGE_BASE { return .None }
+    let off = va - INTERNAL_BRIDGE_BASE
+    if (off % DISPATCH_STRIDE) != 0u64 { return .None }
+    let op = off / DISPATCH_STRIDE
+    if op >= INTERNAL_BRIDGE_COUNT { return .None }
+    .Some(op)
+}
+
+priv fn pack_key_prov_info_for_host(info: StoredKeyProvInfo) -> Vec<u8> {
+    let cont_w = if info.has_container { win32_rt_base.utf8_to_utf16le_z(info.container) } else { [] }
+    let prov_w = if info.has_prov_name { win32_rt_base.utf8_to_utf16le_z(info.prov_name) } else { [] }
+    let mask: u32 = (if info.has_container { 1u32 } else { 0u32 })
+        | (if info.has_prov_name { 2u32 } else { 0u32 })
+    let b = std.bytes.Bytes.with_capacity(24u64 + cont_w.len() + prov_w.len())
+    b.push_u32_le(info.dw_prov_type)
+    b.push_u32_le(info.dw_flags)
+    b.push_u32_le(info.dw_key_spec)
+    b.push_u32_le(mask)
+    b.push_u32_le(cont_w.len().to_u32())
+    b.push_u32_le(prov_w.len().to_u32())
+    b.push_bytes(cont_w.view_of())
+    b.push_bytes(prov_w.view_of())
+    std.bytes.Bytes.into_vec(move b)
+}
+
+priv fn sync_ext_store_after_update(
+    mut state: Crypt32BState,
+    target_h: u64,
+) needs { port_guest_mem.GuestMemSys, Crypt32BHost } {
+    Crypt32BHost.ext_store_clear_certs(target_h)
+    let handles: Vec<u64> = match state.stores.get_view(target_h) {
+        .Some(st) => copy_u64_keys(st.certs.view_of())
+        .None => []
+    }
+    for i in 0u64..handles.len() {
+        let ch = handles[i]
+        let .Some(der) = cert_get_der(state, ch) else { continue }
+        let props = cert_snapshot_copyable_props(state, ch)
+        let cr = Crypt32BHost.ext_cert_create(X509_ASN_ENCODING, der.view_of())
+        if !cr.ok || cr.val == 0u64 { continue }
+        for j in 0u64..props.len() {
+            let _ = Crypt32BHost.ext_cert_set_prop(cr.val, props[j].id, false, props[j].data.view_of())
+        }
+        let _ = Crypt32BHost.ext_cert_add_to_store(target_h, cr.val, CERT_STORE_ADD_ALWAYS)
+        Crypt32BHost.ext_cert_free(cr.val)
+    }
+}
+
+priv struct ParsedStoreStream {
+    consumed: u64
+    elements: Vec<ParsedElement>
+    store_props: Vec<PropEntry>
+}
+
+priv fn parse_serialized_store_stream(input: [u8]) -> Result<ParsedStoreStream, u32> {
+    if input.len() < 20u64 { return .Err(CRYPT_E_FILE_ERROR) }
+    for i in 0u64..8u64 {
+        if input[i] != SERIALIZED_HEADER[i] { return .Err(CRYPT_E_FILE_ERROR) }
+    }
+    let pos = 8u64
+    let elements: Vec<ParsedElement> = []
+    let store_props: Vec<PropEntry> = []
+    let cur_props: Vec<PropEntry> = []
+    let terminated = false
+    while pos < input.len() {
+        let rem = input.len() - pos
+        if rem < 12u64 { return .Err(CRYPT_E_FILE_ERROR) }
+        let id = load_u32_le(input, pos)
+        let marker = load_u32_le(input, pos + 4u64)
+        let rlen = load_u32_le(input, pos + 8u64).to_u64()
+        if id == 0u32 && marker == 0u32 && rlen == 0u64 {
+            pos += 12u64
+            terminated = true
+            break
+        }
+        if rlen > rem - 12u64 { return .Err(CRYPT_E_FILE_ERROR) }
+        let payload = input[pos + 12u64..pos + 12u64 + rlen]
+        pos += 12u64 + rlen
+        if marker != 1u32 { return .Err(CRYPT_E_FILE_ERROR) }
+        if id >= 32u32 && id <= 34u32 {
+            let kind = id - 31u32
+            if payload.is_empty() { return .Err(E_INVALIDARG_U32) }
+            let attached = std.mem.replace(mut cur_props, [])
+            for j in 0u64..attached.len() {
+                let ve = ser_validate_property(kind, attached[j].id, attached[j].data.view_of())
+                if ve != 0u32 { return .Err(ve) }
+            }
+            elements.push(ParsedElement { kind, der: clone_bytes(payload), props: move attached })
+        } else if !is_hash_property(id) {
+            cur_props.push(PropEntry { id, data: clone_bytes(payload) })
+        }
+    }
+    if !terminated { return .Err(CRYPT_E_FILE_ERROR) }
+    if !cur_props.is_empty() && elements.is_empty() {
+        store_props = move cur_props
+    }
+    .Ok(ParsedStoreStream { consumed: pos, elements: move elements, store_props: move store_props })
+}
+
+priv fn populate_store_from_stream(
+    mut state: Crypt32BState,
+    store_h: u64,
+    stream: ParsedStoreStream,
+) -> Result<(), u32> needs { port_guest_mem.GuestMemSys, Crypt32BHost } {
+    for i in 0u64..stream.elements.len() {
+        let el = stream.elements[i]
+        if el.kind == 1u32 {
+            let .Some(nh) = create_cert_context_internal(mut state, el.der.view_of(), store_h, 1u64, false) else {
+                return .Err(ERROR_INVALID_DATA)
+            }
+            cert_extend_missing_props(mut state, nh, prop_clone_list(el.props.view_of()))
+            if state.stores.remove(store_h) is .Some(st) {
+                st.certs.push(nh)
+                state.stores.insert(store_h, move st)
+            } else {
+                let _ = release_cert_internal(mut state, nh)
+                return .Err(ERROR_INVALID_HANDLE)
+            }
+        }
+    }
+    .Ok(())
+}
+
+priv fn is_native_store(state: Crypt32BState, store_h: u64) -> bool {
+    match state.stores.get_view(store_h) {
+        .Some(st) => !st.is_external
+        .None => false
+    }
+}
+
+priv fn internal_open_named_store(mut state: Crypt32BState, a: Win64Args) -> u64
+    needs { port_guest_mem.GuestMemSys, Crypt32BHost }
+{
+    let flags = low_u32(a.rcx)
+    let prov_kind = low_u32(a.rdx)
+    let name_va = a.r8
+    let is_wide = low_u32(a.r9) != 0u32
+    let out_va = a.arg(4u64) ?? 0u64
+    if name_va == 0u64 || out_va == 0u64 || !can_write(out_va, 8u64) { return 0u64 }
+    let name_res = if is_wide {
+        try win32_rt_base.read_wstr_u16(name_va, 1024u64)
+    } else {
+        try win32_rt_base.read_cstr_u8(name_va, 1024u64)
+    }
+    let .Ok(name) = name_res else { return 0u64 }
+    let (ok_o, err_o, sh_opt) = state.open_named_store(name, flags, prov_kind, false)
+    if !ok_o {
+        wr_u64(out_va, 0u64)
+        set_last_error(err_o)
+        return 1u64
+    }
+    match sh_opt {
+        .Some(sh) => {
+            wr_u64(out_va, sh)
+            1u64
+        }
+        .None => 0u64
+    }
+}
+
+priv fn internal_open_file_store(mut state: Crypt32BState, a: Win64Args) -> u64
+    needs { port_guest_mem.GuestMemSys, Crypt32BHost }
+{
+    let flags = low_u32(a.rcx)
+    let raw_va = a.rdx
+    let raw_len = a.r8
+    let out_h_va = a.r9
+    let out_consumed_va = a.arg(4u64) ?? 0u64
+    if out_h_va == 0u64 || out_consumed_va == 0u64 || !can_write(out_h_va, 8u64) || !can_write(out_consumed_va, 8u64) {
+        set_last_error(ERROR_INVALID_PARAMETER)
+        return 1u64
+    }
+    wr_u64(out_h_va, 0u64)
+    wr_u64(out_consumed_va, 0u64)
+    let ro = (flags & CERT_STORE_READONLY_FLAG) != 0u32
+    let commit = (flags & CERT_FILE_STORE_COMMIT_ENABLE_FLAG) != 0u32
+    if ro && commit {
+        set_last_error(E_INVALIDARG_U32)
+        return 1u64
+    }
+    let raw = if raw_len == 0u64 {
+        []
+    } else if raw_len > MAX_BLOB_BYTES || !can_read(raw_va, raw_len) {
+        set_last_error(ERROR_INVALID_PARAMETER)
+        return 1u64
+    } else {
+        read_bytes_vec(raw_va, raw_len)
+    }
+    let stream = match parse_serialized_store_stream(raw.view_of()) {
+        .Ok(s) => move s
+        .Err(e) => {
+            set_last_error(e)
+            return 1u64
+        }
+    }
+    let consumed = stream.consumed
+    let snap = clone_bytes(raw[0u64..consumed])
+    let arch = (flags & CERT_STORE_ENUM_ARCHIVED_FLAG) != 0u32
+    // File stores keep a writable in-memory cache that RESYNC resets to `snap`.
+    let sh = new_store_rec(mut state, false, arch, false, false, false)
+    if state.stores.remove(sh) is .Some(st) {
+        st.has_file = true
+        state.stores.insert(sh, move st)
+    }
+    if populate_store_from_stream(mut state, sh, stream) is .Err(e) {
+        let _ = release_store_internal(mut state, sh)
+        set_last_error(e)
+        return 1u64
+    }
+    state.file_snapshots.insert(sh, move snap)
+    wr_u64(out_h_va, sh)
+    wr_u64(out_consumed_va, consumed)
+    1u64
+}
+
+priv fn resync_store_recursive(
+    mut state: Crypt32BState,
+    store_h: u64,
+    depth: u32,
+) -> bool needs { port_guest_mem.GuestMemSys, Crypt32BHost } {
+    if depth > 16u32 { return false }
+    let (is_coll, has_file, sibs) = match state.stores.get_view(store_h) {
+        .Some(st) => {
+            let v: Vec<u64> = []
+            for i in 0u64..st.siblings.len() { v.push(st.siblings[i].handle) }
+            (st.is_collection, st.has_file, move v)
+        }
+        .None => return false
+    }
+    if is_coll {
+        for i in 0u64..sibs.len() {
+            if is_native_store(state, sibs[i]) {
+                let _ = resync_store_recursive(mut state, sibs[i], depth + 1u32)
+            }
+        }
+        return true
+    }
+    if has_file {
+        let .Some(snap) = state.file_snapshots.get_cloned(store_h) else { return true }
+        let stream = match parse_serialized_store_stream(snap.view_of()) {
+            .Ok(s) => move s
+            .Err(e) => {
+                set_last_error(e)
+                return false
+            }
+        }
+        if state.stores.remove(store_h) is .Some(st) {
+            let old_certs = move st.certs
+            let old_lists = move st.lists
+            st.certs = []
+            st.lists = []
+            state.stores.insert(store_h, move st)
+            for i in 0u64..old_certs.len() { let _ = release_cert_internal(mut state, old_certs[i]) }
+            for i in 0u64..old_lists.len() { unlink_list_internal(mut state, old_lists[i]) }
+        }
+        if populate_store_from_stream(mut state, store_h, stream) is .Err(e) {
+            set_last_error(e)
+            return false
+        }
+    }
+    true
+}
+
+priv fn internal_control_store(mut state: Crypt32BState, a: Win64Args) -> u64
+    needs { port_guest_mem.GuestMemSys, Crypt32BHost }
+{
+    let store_h = a.rcx
+    let ctrl = low_u32(a.r8)
+    let .Some(st) = state.stores.get_view(store_h) else { return 0u64 }
+    if st.is_external { return 0u64 }
+    let is_coll = st.is_collection
+    let has_file = st.has_file
+    let sib_len = st.siblings.len()
+    let ro = st.read_only
+    if ctrl == CERT_STORE_CTRL_COMMIT_ID {
+        if has_file || (is_coll && sib_len > 0u64) {
+            set_last_error(ERR_CALL_NOT_IMPLEMENTED)
+            return 1u64
+        }
+        if ro {
+            set_last_error(ERROR_ACCESS_DENIED)
+            return 1u64
+        }
+        return 2u64
+    }
+    if ctrl == CERT_STORE_CTRL_RESYNC_ID || ctrl == CERT_STORE_CTRL_AUTO_RESYNC_ID {
+        return if resync_store_recursive(mut state, store_h, 0u32) { 2u64 } else { 1u64 }
+    }
+    set_last_error(ERROR_NOT_SUPPORTED)
+    1u64
+}
+
+priv fn internal_enum_certs(mut state: Crypt32BState, a: Win64Args) -> u64
+    needs { port_guest_mem.GuestMemSys, Crypt32BHost }
+{
+    let store_h = a.rcx
+    let prev = a.rdx
+    let out_va = a.r8
+    if out_va == 0u64 || !can_write(out_va, 8u64) { return 0u64 }
+    if !is_native_store(state, store_h) { return 0u64 }
+    let .Some((handles, arch)) = collect_store_cert_handles(state, store_h) else { return 0u64 }
+    let visible: Vec<u64> = []
+    for i in 0u64..handles.len() {
+        if arch || !cert_prop_contains(state, handles[i], CERT_ARCHIVED_PROP_ID) {
+            visible.push(handles[i])
+        }
+    }
+    let next_idx = 0u64
+    if prev != 0u64 {
+        let found = false
+        for i in 0u64..visible.len() {
+            if visible[i] == prev {
+                next_idx = i + 1u64
+                found = true
+                break
+            }
+        }
+        let _ = release_cert_internal(mut state, prev)
+        if !found {
+            wr_u64(out_va, 0u64)
+            set_last_error(CRYPT_E_NOT_FOUND)
+            return 1u64
+        }
+    }
+    if next_idx >= visible.len() {
+        wr_u64(out_va, 0u64)
+        set_last_error(CRYPT_E_NOT_FOUND)
+        return 1u64
+    }
+    let nh = visible[next_idx]
+    if state.certs.remove(nh) is .Some(rec) {
+        rec.refcount += 1u64
+        state.certs.insert(nh, move rec)
+    }
+    wr_u64(out_va, nh)
+    1u64
+}
+
+priv fn internal_add_encoded_cert(mut state: Crypt32BState, a: Win64Args) -> u64
+    needs { port_guest_mem.GuestMemSys, Crypt32BHost }
+{
+    let store_h = a.rcx
+    if !is_native_store(state, store_h) { return 0u64 }
+    let pb = a.r8
+    let cb = low_u32(a.r9)
+    let disp = low_u32(a.arg(4u64) ?? 0u64)
+    let out_va = a.arg(5u64) ?? 0u64
+    if cb == 0u32 || disp < 1u32 || disp > 4u32 || (out_va != 0u64 && !can_write(out_va, 8u64)) {
+        set_last_error(ERROR_INVALID_PARAMETER)
+        return 1u64
+    }
+    let .Some(der) = read_guest_input(pb, cb, MAX_BLOB_BYTES) else {
+        set_last_error(ERROR_INVALID_PARAMETER)
+        return 1u64
+    }
+    if parse_cert_der(der.view_of()).is_none() {
+        set_last_error(ERROR_INVALID_DATA)
+        return 1u64
+    }
+    let empty: [PropEntry; 0] = []
+    let (ok_a, err_a, nh) = add_cert_to_store_internal(
+        mut state, store_h, der.view_of(), disp, out_va != 0u64, empty, false, .None, 0u64, false,
+    )
+    if !ok_a {
+        set_last_error(err_a)
+        return 1u64
+    }
+    if out_va != 0u64 { wr_u64(out_va, nh) }
+    2u64
+}
+
+priv fn internal_add_cert_context(mut state: Crypt32BState, a: Win64Args) -> u64
+    needs { port_guest_mem.GuestMemSys, Crypt32BHost }
+{
+    let store_h = a.rcx
+    if !is_native_store(state, store_h) { return 0u64 }
+    let src_va = a.rdx
+    let disp = low_u32(a.r8)
+    let out_va = a.r9
+    if src_va == 0u64 || disp < 1u32 || disp > 4u32 || (out_va != 0u64 && !can_write(out_va, 8u64)) {
+        set_last_error(ERROR_INVALID_PARAMETER)
+        return 1u64
+    }
+    let der: Vec<u8> = []
+    let props: Vec<PropEntry> = []
+    if cert_get_der(state, src_va) is .Some(d) {
+        der = move d
+        props = cert_snapshot_copyable_props(state, src_va)
+    } else {
+        if !can_read(src_va, 24u64) {
+            set_last_error(ERROR_INVALID_PARAMETER)
+            return 1u64
+        }
+        let pb = rd_u64(src_va + 8u64)
+        let cb = rd_u32(src_va + 16u64)
+        if cb == 0u32 {
+            set_last_error(ERROR_INVALID_DATA)
+            return 1u64
+        }
+        let .Some(d) = read_guest_input(pb, cb, MAX_BLOB_BYTES) else {
+            set_last_error(ERROR_INVALID_PARAMETER)
+            return 1u64
+        }
+        der = move d
+    }
+    if parse_cert_der(der.view_of()).is_none() {
+        set_last_error(ERROR_INVALID_DATA)
+        return 1u64
+    }
+    let (ok_a, err_a, nh) = add_cert_to_store_internal(
+        mut state, store_h, der.view_of(), disp, out_va != 0u64, props.view_of(), false, .None, 0u64, false,
+    )
+    if !ok_a {
+        set_last_error(err_a)
+        return 1u64
+    }
+    if out_va != 0u64 { wr_u64(out_va, nh) }
+    2u64
+}
+
+priv fn internal_delete_cert(mut state: Crypt32BState, ctx_va: u64) -> u64
+    needs { port_guest_mem.GuestMemSys, Crypt32BHost }
+{
+    let .Some(rec) = state.certs.get_view(ctx_va) else { return 0u64 }
+    let is_ext_sidecar = rec.header_va == 0u64
+    let sh = rec.store_handle
+    let removed = false
+    if sh != 0u64 && state.stores.remove(sh) is .Some(st) {
+        let kept: Vec<u64> = []
+        for i in 0u64..st.certs.len() {
+            if st.certs[i] == ctx_va { removed = true } else { kept.push(st.certs[i]) }
+        }
+        st.certs = move kept
+        state.stores.insert(sh, move st)
+    }
+    if removed { let _ = release_cert_internal(mut state, ctx_va) }
+    let _ = release_cert_internal(mut state, ctx_va)
+    if is_ext_sidecar { 1u64 } else { 2u64 }
+}
+
+priv fn internal_cert_prop(mut state: Crypt32BState, a: Win64Args) -> u64
+    needs { port_guest_mem.GuestMemSys, Crypt32BHost }
+{
+    let op = low_u32(a.rcx)
+    let ctx_va = a.rdx
+    let .Some(cr) = state.certs.get_view(ctx_va) else { return 0u64 }
+    if cr.header_va == 0u64 { return 0u64 }
+    let prop_id = low_u32(a.r8)
+    if op == 0u32 { // get
+        let pv = a.r9
+        let pcb = a.arg(4u64) ?? 0u64
+        let .Some(data) = cert_prop_get_internal(state, ctx_va, prop_id) else {
+            set_last_error(CRYPT_E_NOT_FOUND)
+            return 1u64
+        }
+        if write_bytes_out(data.view_of(), pv, pcb) != 0i32 { return 2u64 }
+        return 1u64
+    } else if op == 1u32 { // set
+        let pv = a.arg(4u64) ?? 0u64
+        if pv == 0u64 {
+            cert_prop_remove_internal(mut state, ctx_va, prop_id)
+            return 2u64
+        }
+        if !can_read(pv, 16u64) {
+            set_last_error(ERR_NOACCESS_U32)
+            return 1u64
+        }
+        let cb = rd_u32(pv).to_u64()
+        let pb = rd_u64(pv + 8u64)
+        let data = if cb == 0u64 { [] } else if cb <= MAX_BLOB_BYTES && can_read(pb, cb) {
+            read_bytes_vec(pb, cb)
+        } else {
+            set_last_error(ERR_NOACCESS_U32)
+            return 1u64
+        }
+        let _ = cert_prop_set_internal(mut state, ctx_va, prop_id, move data)
+        return 2u64
+    }
+    0u64
+}
+
+priv fn release_ext_store_sidecars(mut state: Crypt32BState, store_h: u64)
+    needs { port_guest_mem.GuestMemSys, Crypt32BHost }
+{
+    let drop: Vec<u64> = []
+    for k in state.certs.keys_view() {
+        if state.certs.get_view(k) is .Some(c) && c.header_va == 0u64 && c.store_handle == store_h {
+            drop.push(k)
+        }
+    }
+    for i in 0u64..drop.len() {
+        if state.certs.remove(drop[i]) is .Some(old) {
+            release_provider_id(mut state, old.provider_id)
+            release_cert_shared(mut state, old.shared_id)
+        }
+    }
+}
+
+priv fn internal_clone_cert_sidecar(mut state: Crypt32BState, src_va: u64, dst_va: u64, store_h: u64) -> u64
+    needs { port_guest_mem.GuestMemSys, Crypt32BHost }
+{
+    if src_va == 0u64 || dst_va == 0u64 || src_va == dst_va { return 0u64 }
+    let .Some(src) = state.certs.get_view(src_va) else { return 0u64 }
+    let src_pid = src.provider_id
+    let src_kpi: Option<StoredKeyProvInfo> = match src.key_prov_info {
+        .Some(ki) => .Some(clone_key_prov_info(ki))
+        .None => .None
+    }
+    if src_pid == 0u64 && src_kpi.is_none() { return 0u64 }
+    let .Some(der) = cert_get_der(state, src_va) else { return 0u64 }
+    let new_pid = retain_provider_id(mut state, src_pid)
+    let sid = alloc_shared_id(mut state)
+    state.cert_shared.insert(sid, CertShared {
+        refs: 1u64
+        der: move der
+        der_va: 0u64
+        info_va: 0u64
+        public_props: []
+    })
+    if state.certs.remove(dst_va) is .Some(old) {
+        release_provider_id(mut state, old.provider_id)
+        if old.header_va != 0u64 { heap_free_ptr(mut state, old.header_va) }
+        release_cert_shared(mut state, old.shared_id)
+    }
+    state.certs.insert(dst_va, CertRec {
+        shared_id: sid
+        header_va: 0u64
+        store_handle: store_h
+        refcount: 1u64
+        read_only: false
+        has_peer_verify: false
+        owned_store: 0u64
+        local_props: []
+        key_prov_info: move src_kpi
+        provider_id: new_pid
+        has_private_key_pkcs8: false
+    })
+    1u64
+}
+
+priv fn internal_query_serialized(mut state: Crypt32BState, a: Win64Args) -> u64
+    needs { port_guest_mem.GuestMemSys, Crypt32BHost }
+{
+    let pv_obj = a.rdx
+    let wanted = low_u32(a.r8)
+    let fmt_flags = low_u32(a.r9)
+    let .Some(dw_flags_u) = stack_or_err(a, 4u64) else { return 0u64 }
+    let .Some(p_enc) = stack_or_err(a, 5u64) else { return 0u64 }
+    let .Some(p_content) = stack_or_err(a, 6u64) else { return 0u64 }
+    let .Some(p_fmt) = stack_or_err(a, 7u64) else { return 0u64 }
+    let .Some(p_store) = stack_or_err(a, 8u64) else { return 0u64 }
+    let .Some(p_msg) = stack_or_err(a, 9u64) else { return 0u64 }
+    let .Some(p_ctx) = stack_or_err(a, 10u64) else { return 0u64 }
+    if low_u32(dw_flags_u) != 0u32 || pv_obj == 0u64 || (fmt_flags & 2u32) == 0u32 { return 0u64 }
+    if !can_read(pv_obj, CRYPT_DATA_BLOB_SIZE) { return 0u64 }
+    let slots: [(u64, u64); 6] = [(p_enc, 4u64), (p_content, 4u64), (p_fmt, 4u64), (p_store, 8u64), (p_msg, 8u64), (p_ctx, 8u64)]
+    for i in 0u64..6u64 {
+        let (sa, sl) = slots[i]
+        if sa != 0u64 && !can_write(sa, sl) { return 0u64 }
+        for j in (i + 1u64)..6u64 {
+            let (sb, sbl) = slots[j]
+            if sa != 0u64 && sb != 0u64 && sa < sb + sbl && sb < sa + sl { return 0u64 }
+        }
+    }
+    let cb = rd_u32(pv_obj)
+    let pb = rd_u64(pv_obj + 8u64)
+    if cb < 8u32 { return 0u64 }
+    let .Some(raw) = read_guest_input(pb, cb, MAX_BLOB_BYTES) else { return 0u64 }
+    let is_hdr = for i in 0u64..8u64 { if raw[i] != SERIALIZED_HEADER[i] { break false } } else { true }
+    if !is_hdr && load_u32_le(raw.view_of(), 4u64) != 1u32 { return 0u64 }
+    let sh = new_store_rec(mut state, false, false, false, true, true)
+    let content: u32 = 0u32
+    if is_hdr {
+        if (wanted & 0x10u32) == 0u32 {
+            let _ = release_store_internal(mut state, sh)
+            return 0u64
+        }
+        let .Ok(stream) = parse_serialized_store_stream(raw.view_of()) else {
+            let _ = release_store_internal(mut state, sh)
+            return 0u64
+        }
+        if populate_store_from_stream(mut state, sh, stream).is_err() {
+            let _ = release_store_internal(mut state, sh)
+            return 0u64
+        }
+        content = 4u32
+    } else {
+        let mask: u32 = 0u32
+        if (wanted & 0x20u32) != 0u32 { mask |= 2u32 }
+        if (wanted & 0x80u32) != 0u32 { mask |= 4u32 }
+        if (wanted & 0x40u32) != 0u32 { mask |= 8u32 }
+        if mask == 0u32 {
+            let _ = release_store_internal(mut state, sh)
+            return 0u64
+        }
+        let (ok_p, _, elem) = parse_serialized_element(raw.view_of(), mask)
+        if !ok_p {
+            let _ = release_store_internal(mut state, sh)
+            return 0u64
+        }
+        content = match elem.kind {
+            1u32 => 5u32
+            2u32 => 7u32
+            3u32 => 6u32
+            _ => 0u32
+        }
+        if p_ctx != 0u64 { wr_u64(p_ctx, 0u64) }
+        if cert_add_serialized_element_to_store(mut state, sh, pb, cb, CERT_STORE_ADD_ALWAYS, 0u32, mask, 0u64, p_ctx) == 0i32 {
+            let _ = release_store_internal(mut state, sh)
+            return 0u64
+        }
+    }
+    if p_msg != 0u64 { wr_u64(p_msg, 0u64) }
+    if p_store != 0u64 { wr_u64(p_store, sh) } else { let _ = release_store_internal(mut state, sh) }
+    if p_enc != 0u64 { wr_u32(p_enc, X509_ASN_ENCODING) }
+    if p_content != 0u64 { wr_u32(p_content, content) }
+    if p_fmt != 0u64 { wr_u32(p_fmt, 1u32) }
+    2u64
+}
+
+priv fn dispatch_internal_w25_c2(
+    mut state: Crypt32BState,
+    op: u64,
+    a: Win64Args,
+) -> Option<u64> needs { port_guest_mem.GuestMemSys, Crypt32BHost } {
+    match op {
+        0u64 => .Some(internal_open_named_store(mut state, a))
+        1u64 => {
+            let flags = low_u32(a.rcx)
+            let arch = (flags & CERT_STORE_ENUM_ARCHIVED_FLAG) != 0u32
+            .Some(state.open_collection_store(arch))
+        }
+        2u64 => .Some(internal_open_file_store(mut state, a))
+        3u64 => {
+            let sh = a.rcx
+            if is_ext_store_handle(sh) { release_ext_store_sidecars(mut state, sh) }
+            let .Some(st) = state.stores.get_view(sh) else { return .Some(0u64) }
+            let is_ext = st.is_external
+            let _ = state.file_snapshots.remove(sh)
+            let _ = release_store_internal(mut state, sh)
+            .Some(if is_ext { 2u64 } else { 1u64 })
+        }
+        4u64 => .Some(internal_control_store(mut state, a))
+        5u64 => .Some(internal_enum_certs(mut state, a))
+        6u64 => .Some(internal_add_encoded_cert(mut state, a))
+        7u64 => .Some(internal_add_cert_context(mut state, a))
+        8u64 => {
+            let .Some(c) = state.certs.get_view(a.rcx) else { return .Some(0u64) }
+            if c.header_va == 0u64 {
+                if c.store_handle == 0u64 { let _ = release_cert_internal(mut state, a.rcx) }
+                return .Some(1u64)
+            }
+            let _ = release_cert_internal(mut state, a.rcx)
+            .Some(2u64)
+        }
+        9u64 => {
+            let .Some(cv) = state.certs.get_view(a.rcx) else { return .Some(0u64) }
+            let is_ext_sc = cv.header_va == 0u64
+            let is_ext_store_sc = is_ext_sc && cv.store_handle != 0u64
+            if !is_ext_store_sc {
+                if state.certs.remove(a.rcx) is .Some(rec) {
+                    rec.refcount += 1u64
+                    state.certs.insert(a.rcx, move rec)
+                }
+            }
+            if is_ext_sc { return .Some(0u64) }
+            if a.rdx != 0u64 && can_write(a.rdx, 8u64) { wr_u64(a.rdx, a.rcx) }
+            .Some(1u64)
+        }
+        10u64 => .Some(internal_delete_cert(mut state, a.rcx))
+        11u64 => .Some(internal_cert_prop(mut state, a))
+        12u64 => .Some(if is_native_store(state, a.rcx) { 1u64 } else { 0u64 })
+        13u64 => {
+            if a.rdx != 0u64 {
+                .Some(internal_clone_cert_sidecar(mut state, a.rcx, a.rdx, a.r8))
+            } else {
+                .Some(if state.certs.contains(a.rcx) { 1u64 } else { 0u64 })
+            }
+        }
+        14u64 => .Some(if state.release_msg_dup(a.rcx) { 1u64 } else { 0u64 })
+        15u64 => .Some(internal_query_serialized(mut state, a))
+        _ => .None
+    }
+}

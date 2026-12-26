@@ -157,12 +157,21 @@ pub fn op_bcrypt_register_provider(
             return STATUS_OBJECT_NAME_COLLISION
         }
     }
+    let sync_name = entry.name.clone()
+    let sync_aliases = entry.aliases.clone()
+    let sync_algs: Vec<str> = []
+    for ii in 0u64..entry.interfaces.len() {
+        for fi in 0u64..entry.interfaces[ii].functions.len() {
+            sync_algs.push(entry.interfaces[ii].functions[fi].clone())
+        }
+    }
     if replace is .Some(ri) {
         st.registrations[ri] = move entry
     } else {
         if st.registrations.len() >= MAX_REGISTRATIONS { return STATUS_NO_MEMORY }
         st.registrations.push(move entry)
     }
+    BcryptSspiExtHost.bcrypt_sync_provider(sync_name, sync_aliases.view_of(), sync_algs.view_of())
     notify_config_changed(mut st)
     STATUS_SUCCESS
 }
@@ -177,7 +186,9 @@ pub fn op_bcrypt_unregister_provider(
     }
     if is_builtin_provider(name) { return STATUS_ACCESS_DENIED }
     let .Some(idx) = reg_find_index(st, name) else { return STATUS_NOT_FOUND }
+    let removed_name = st.registrations[idx].name.clone()
     let _ = vec_remove_at(mut st.registrations, idx)
+    BcryptSspiExtHost.bcrypt_unsync_provider(removed_name)
     notify_config_changed(mut st)
     STATUS_SUCCESS
 }

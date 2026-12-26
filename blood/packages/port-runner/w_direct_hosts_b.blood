@@ -454,6 +454,39 @@ priv layer RunnerBcryptSspiExtHost(
         .Agreed { curve, secret: move secret }
     }
 
+    fn bcrypt_sync_provider(name: str, aliases: [str], algs: [str]) {
+        let nb = std.bytes.of_str(name)
+        let buf = std.bytes.Bytes.new()
+        buf.push_u32_le(nb.len().to_u32())
+        buf.push_bytes(nb.view_of())
+        buf.push_u32_le(aliases.len().to_u32())
+        for i in 0u64..aliases.len() {
+            let ab = std.bytes.of_str(aliases[i])
+            buf.push_u32_le(ab.len().to_u32())
+            buf.push_bytes(ab.view_of())
+        }
+        buf.push_u32_le(algs.len().to_u32())
+        for i in 0u64..algs.len() {
+            let gb = std.bytes.of_str(algs[i])
+            buf.push_u32_le(gb.len().to_u32())
+            buf.push_bytes(gb.view_of())
+        }
+        let raw = std.bytes.Bytes.into_vec(move buf)
+        let .Some(sc) = wdh_alloc_scratch(raw.len()) else { return }
+        defer wdh_free_scratch(sc)
+        if !raw.is_empty() && (try port_guest_mem.write_from(sc.0, raw.view_of())).is_err() { return }
+        let _ = wdh_ext_bcrypt(win32_bcrypt.INTERNAL_REGISTER_PROVIDER, sc.0, raw.len(), 0u64, 0u64)
+    }
+
+    fn bcrypt_unsync_provider(name: str) {
+        let nb = std.bytes.of_str(name)
+        if nb.is_empty() { return }
+        let .Some(sc) = wdh_alloc_scratch(nb.len()) else { return }
+        defer wdh_free_scratch(sc)
+        if (try port_guest_mem.write_from(sc.0, nb.view_of())).is_err() { return }
+        let _ = wdh_ext_bcrypt(win32_bcrypt.INTERNAL_UNREGISTER_PROVIDER, sc.0, nb.len(), 0u64, 0u64)
+    }
+
     fn sspi_valid_handle(_handle_ptr: u64, _is_cred: bool) -> bool { false }
     fn sspi_set_app_data(_handle_ptr: u64, _data: [u8]) -> i32 { WDH_SEC_E_UNSUPPORTED }
     fn sspi_set_principal(_handle_ptr: u64, _name: str) -> i32 { WDH_SEC_E_UNSUPPORTED }

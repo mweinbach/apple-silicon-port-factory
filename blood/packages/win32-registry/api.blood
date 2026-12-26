@@ -93,14 +93,31 @@ priv fn reg_open_key_ex_impl(
         .Ok(s) => s
         .Err(code) => return code
     }
+    let is_dup_max = sub_key.is_empty() && sam_desired == REG_MAXIMUM_ALLOWED
+    if resolved.overridden && !is_dup_max {
+        let req_bits = expand_reg_access(sam_desired) & REG_OVERRIDE_CHECK_MASK
+        let have_bits = expand_reg_access(resolved.access)
+        if (have_bits & req_bits) != req_bits {
+            return ERROR_ACCESS_DENIED
+        }
+    }
     let opened = try {
         state.hive.open_subkey(resolved.node, resolved.wow32, sub_key, sam_desired)?
     } catch {
         err => return err.win32_code()
     }
+    let granted = if is_dup_max && (!resolved.is_root || resolved.overridden) {
+        resolved.access
+    } else if resolved.overridden {
+        let req_bits = expand_reg_access(sam_desired)
+        let have_bits = expand_reg_access(resolved.access)
+        if (have_bits & KEY_ALL_ACCESS) == KEY_ALL_ACCESS { sam_desired } else { req_bits & have_bits }
+    } else {
+        sam_desired
+    }
     let new_hkey = match alloc_hkey(
         mut state,
-        OpenKey { node: opened.node, wow32: opened.wow32, access: sam_desired },
+        OpenKey { node: opened.node, wow32: opened.wow32, access: granted },
     ) {
         .Ok(h) => h
         .Err(code) => return code
@@ -270,6 +287,9 @@ priv fn reg_query_value_ex_impl(
         .Ok(r) => r
         .Err(code) => return code
     }
+    if resolved.overridden && (expand_reg_access(resolved.access) & KEY_QUERY_VALUE) == 0 {
+        return ERROR_ACCESS_DENIED
+    }
     let val_name = match read_guest_reg_str(lp_value_name, MAX_VALUE_NAME_LEN + 1, wide) {
         .Ok(s) => s
         .Err(code) => return code
@@ -279,7 +299,7 @@ priv fn reg_query_value_ex_impl(
         .Ok(.None) => return ERROR_FILE_NOT_FOUND
         .Err(err) => return err.win32_code()
     }
-    let out_bytes = if wide { encode_value_bytes_wide(val) } else { encode_value_bytes_ansi(val) }
+    let out_bytes = if wide { val.data.clone() } else { encode_value_bytes_ansi(val) }
     if out_bytes.len() > std.u32.MAX.to_u64() {
         return ERROR_NOT_ENOUGH_MEMORY
     }
@@ -543,6 +563,11 @@ priv fn reg_set_value_ex_impl(
         .Ok(r) => r
         .Err(code) => return code
     }
+    if (resolved.overridden || (!resolved.is_root && resolved.access != 0))
+        && (expand_reg_access(resolved.access) & KEY_SET_VALUE) == 0
+    {
+        return ERROR_ACCESS_DENIED
+    }
     let val_name = match read_guest_reg_str(lp_value_name, MAX_VALUE_NAME_LEN + 1, wide) {
         .Ok(s) => s
         .Err(code) => return code
@@ -550,23 +575,17 @@ priv fn reg_set_value_ex_impl(
     let .Some(raw) = guest_read_bytes(lp_data, byte_len) else {
         return ERROR_INVALID_PARAMETER
     }
-    let stored: Vec<u8> = if dw_type == REG_SZ || dw_type == REG_EXPAND_SZ {
-        if wide {
-            ensure_utf16le_sz_terminated(raw.view_of())
-        } else {
-            let n = raw.len()
-            let trimmed_len = if n > 0 && raw[n - 1] == 0u8 { n - 1 } else { n }
-            let text = std.text.from_utf8_lossy(raw.view_range(0, trimmed_len))
-            win32_rt_base.utf8_to_utf16le_z(text)
-        }
+    let stored: Vec<u8> = if wide {
+        move raw
+    } else if dw_type == REG_SZ || dw_type == REG_EXPAND_SZ {
+        let n = raw.len()
+        let trimmed_len = if n > 0 && raw[n - 1] == 0u8 { n - 1 } else { n }
+        let text = std.text.from_utf8_lossy(raw.view_range(0, trimmed_len))
+        win32_rt_base.utf8_to_utf16le_z(text)
     } else if dw_type == REG_MULTI_SZ {
-        if wide {
-            ensure_utf16le_multi_sz_terminated(raw.view_of())
-        } else {
-            let text = std.text.from_utf8_lossy(raw.view_of())
-            let encoded = win32_rt_base.utf8_to_utf16le(text)
-            ensure_utf16le_multi_sz_terminated(encoded.view_of())
-        }
+        let text = std.text.from_utf8_lossy(raw.view_of())
+        let encoded = win32_rt_base.utf8_to_utf16le(text)
+        ensure_utf16le_multi_sz_terminated(encoded.view_of())
     } else {
         move raw
     }
@@ -962,7 +981,7 @@ priv fn reg_enum_value_impl(
     }
     let name_len = reg_str_elem_len(entry.name, wide)
     let out_bytes = if wide {
-        encode_value_bytes_wide(entry.value)
+        entry.value.data.clone()
     } else {
         encode_value_bytes_ansi(entry.value)
     }

@@ -33,9 +33,73 @@ priv layer RunnerCryptoSec1Host(
     fn local_alloc(size: u64, zero: bool) -> u64 { wdh_local_alloc(h, if zero { 0x40u32 } else { 0u32 }, size) }
     fn local_free(ptr: u64) -> bool { wdh_local_free(h, ptr) }
 
-    fn des_block(_enc: bool, _key: [u8; 7], _block: [u8; 8]) -> Option<[u8; 8]> { .None }
-    fn md4_hash(_data: [u8]) -> Option<[u8; 16]> { .None }
-    fn rc4_crypt(_key: [u8], _data: [u8]) -> Option<Vec<u8>> { .None }
+    fn des_block(enc: bool, key: [u8; 7], block: [u8; 8]) -> Option<[u8; 8]> {
+        let k8: [u8; 8] = [
+            key[0u64] & 0xFEu8,
+            ((key[0u64] << 7u8) | (key[1u64] >> 1u8)) & 0xFEu8,
+            ((key[1u64] << 6u8) | (key[2u64] >> 2u8)) & 0xFEu8,
+            ((key[2u64] << 5u8) | (key[3u64] >> 3u8)) & 0xFEu8,
+            ((key[3u64] << 4u8) | (key[4u64] >> 4u8)) & 0xFEu8,
+            ((key[4u64] << 3u8) | (key[5u64] >> 5u8)) & 0xFEu8,
+            ((key[5u64] << 2u8) | (key[6u64] >> 6u8)) & 0xFEu8,
+            (key[6u64] << 1u8) & 0xFEu8,
+        ]
+        for i in 0u64..8u64 {
+            let b = k8[i]
+            let p = ((b >> 7u8) ^ (b >> 6u8) ^ (b >> 5u8) ^ (b >> 4u8) ^ (b >> 3u8) ^ (b >> 2u8) ^ (b >> 1u8)) & 1u8
+            k8[i] = b | (p ^ 1u8)
+        }
+        let ch: u64 = 0u64
+        let rc = win32_bcrypt.BcryptAppleFfi.cipher_create(
+            win32_bcrypt.SHIM_CIPHER_DES, win32_bcrypt.SHIM_MODE_ECB, k8[0..8], 8u32, mut ch,
+        )
+        if rc != win32_bcrypt.SHIM_OK { return .None }
+        defer { let _ = win32_bcrypt.BcryptAppleFfi.cipher_destroy(ch) }
+        let iv: [u8; 0] = []
+        let out: [u8; 8] = [0u8; 8]
+        let got: u32 = 0u32
+        let rc2 = win32_bcrypt.BcryptAppleFfi.cipher_crypt(
+            ch, if enc { 1i32 } else { 0i32 }, 0i32, 0i32,
+            mut iv[0..0], 0u32, block[0..8], 8u32, mut out[0..8], 8u32, mut got,
+        )
+        if rc2 != win32_bcrypt.SHIM_OK || got != 8u32 { return .None }
+        .Some(out)
+    }
+    fn md4_hash(data: [u8]) -> Option<[u8; 16]> {
+        if data.len() > std.u32.MAX.to_u64() { return .None }
+        let hh: u64 = 0u64
+        let empty: [u8; 0] = []
+        let rc = win32_bcrypt.BcryptAppleFfi.hash_create(
+            win32_bcrypt.SHIM_HASH_MD4, 0i32, 0i32, empty[0..0], 0u32, mut hh,
+        )
+        if rc != win32_bcrypt.SHIM_OK { return .None }
+        defer { let _ = win32_bcrypt.BcryptAppleFfi.hash_destroy(hh) }
+        if !data.is_empty() {
+            if win32_bcrypt.BcryptAppleFfi.hash_update(hh, data, data.len().to_u32()) != win32_bcrypt.SHIM_OK {
+                return .None
+            }
+        }
+        let out: [u8; 16] = [0u8; 16]
+        if win32_bcrypt.BcryptAppleFfi.hash_finish(hh, mut out[0..16], 16u32) != win32_bcrypt.SHIM_OK {
+            return .None
+        }
+        .Some(out)
+    }
+    fn rc4_crypt(key: [u8], data: [u8]) -> Option<Vec<u8>> {
+        if key.is_empty() || key.len() > 256u64 || data.len() > std.u32.MAX.to_u64() { return .None }
+        let rh: u64 = 0u64
+        if win32_bcrypt.BcryptAppleFfi.rc4_create(key, key.len().to_u32(), mut rh) != win32_bcrypt.SHIM_OK {
+            return .None
+        }
+        defer { let _ = win32_bcrypt.BcryptAppleFfi.rc4_destroy(rh) }
+        let out = Vec.zeroed_u8(data.len())
+        if !data.is_empty() {
+            if win32_bcrypt.BcryptAppleFfi.rc4_update(rh, data, data.len().to_u32(), mut out.view_of_mut()) != win32_bcrypt.SHIM_OK {
+                return .None
+            }
+        }
+        .Some(move out)
+    }
     fn rtl_crypt_memory(_enc: bool, _flags: u32, _data: [u8]) -> Result<Vec<u8>, i32> {
         .Err(WDH_STATUS_NOT_IMPLEMENTED)
     }
@@ -336,8 +400,9 @@ priv layer RunnerCryptoSec1Host(
             let .Some(m) = slot else { return 0u64 }
             let mods = m.modules()
             for i in 0u64..mods.len() {
-                if std.text.eq_ignore_ascii_case(mods[i].name, name)
-                    || std.text.eq_ignore_ascii_case(mods[i].full_path, name)
+                if mods[i].ref_count > 0u32
+                    && (std.text.eq_ignore_ascii_case(mods[i].name, name)
+                        || std.text.eq_ignore_ascii_case(mods[i].full_path, name))
                 {
                     return mods[i].base
                 }
@@ -429,8 +494,8 @@ priv layer RunnerCryptoSec1Host(
         let empty: [u64; 0] = []
         let _ = wdh_call_u64(h, "ole32.dll", "CoUninitialize", empty)
     }
-    fn co_create_instance(clsid: win32_t3_crypto_sec_1.Guid, clsctx: u32, iid: win32_t3_crypto_sec_1.Guid) -> Result<u64, i32> {
-        let .Some(page) = acquire_burst_page(h) else { return .Err(WDH_CLASS_E_NOTAVAIL) }
+    fn co_create_instance(clsid: win32_t3_crypto_sec_1.Guid, clsctx: u32, iid: win32_t3_crypto_sec_1.Guid) -> (i32, u64) {
+        let .Some(page) = acquire_burst_page(h) else { return (WDH_CLASS_E_NOTAVAIL, 0u64) }
         defer release_burst_page(h, page)
         port_guest_mem.GuestMemSys.wr_u64(page.0 + 0u64, clsid.lo)
         port_guest_mem.GuestMemSys.wr_u64(page.0 + 8u64, clsid.hi)
@@ -438,9 +503,9 @@ priv layer RunnerCryptoSec1Host(
         port_guest_mem.GuestMemSys.wr_u64(page.0 + 24u64, iid.hi)
         port_guest_mem.GuestMemSys.wr_u64(page.0 + 32u64, 0u64)
         let a: [u64; 5] = [page.0, 0u64, clsctx.to_u64(), page.0 + 16u64, page.0 + 32u64]
-        let .Some(hr_u) = wdh_call_u64(h, "ole32.dll", "CoCreateInstance", a) else { return .Err(WDH_CLASS_E_NOTAVAIL) }
+        let .Some(hr_u) = wdh_call_u64(h, "ole32.dll", "CoCreateInstance", a) else { return (WDH_CLASS_E_NOTAVAIL, 0u64) }
         let hr = u32_lo(hr_u).cast_signed()
-        if hr < 0i32 { .Err(hr) } else { .Ok(port_guest_mem.GuestMemSys.rd_u64(page.0 + 32u64)) }
+        (hr, port_guest_mem.GuestMemSys.rd_u64(page.0 + 32u64))
     }
 
     fn cert_open_store_system(store_name: str, encoding: u32, loc_flags: u32) -> win32_t3_crypto_sec_1.HostU64 {
@@ -453,14 +518,52 @@ priv layer RunnerCryptoSec1Host(
             .None => win32_t3_crypto_sec_1.HostU64.fail(WDH_ERR_NOT_SUPPORTED)
         }
     }
-    fn cert_open_store_pkcs7(_blob: [u8]) -> u64 { 0u64 }
-    fn cert_open_store_msg(_h_msg: u64) -> u64 { 0u64 }
+    fn cert_open_store_pkcs7(blob: [u8]) -> u64 {
+        if blob.is_empty() || blob.len() > 16_777_216u64 { return 0u64 }
+        let .Some(sc) = wdh_alloc_scratch(16u64 + blob.len()) else { return 0u64 }
+        defer wdh_free_scratch(sc)
+        if (try port_guest_mem.write_from(sc.0 + 16u64, blob)).is_err() { return 0u64 }
+        port_guest_mem.GuestMemSys.wr_u32(sc.0, blob.len().to_u32())
+        port_guest_mem.GuestMemSys.wr_u32(sc.0 + 4u64, 0u32)
+        port_guest_mem.GuestMemSys.wr_u64(sc.0 + 8u64, sc.0 + 16u64)
+        let a: [u64; 5] = [5u64, 0x1_0001u64, 0u64, 0u64, sc.0]
+        wdh_call_u64(h, "crypt32.dll", "CertOpenStore", a) ?? 0u64
+    }
+    fn cert_open_store_msg(h_msg: u64) -> u64 {
+        if h_msg == 0u64 { return 0u64 }
+        let .Some(sz) = wdh_alloc_scratch(8u64) else { return 0u64 }
+        defer wdh_free_scratch(sz)
+        port_guest_mem.GuestMemSys.wr_u32(sz.0, 0u32)
+        let q: [u64; 5] = [h_msg, 29u64, 0u64, 0u64, sz.0]
+        if (wdh_call_u64(h, "crypt32.dll", "CryptMsgGetParam", q) ?? 0u64) == 0u64 { return 0u64 }
+        let need = port_guest_mem.GuestMemSys.rd_u32(sz.0).to_u64()
+        if need == 0u64 || need > 16_777_216u64 { return 0u64 }
+        let .Some(sc) = wdh_alloc_scratch(16u64 + need) else { return 0u64 }
+        defer wdh_free_scratch(sc)
+        let g: [u64; 5] = [h_msg, 29u64, 0u64, sc.0 + 16u64, sz.0]
+        if (wdh_call_u64(h, "crypt32.dll", "CryptMsgGetParam", g) ?? 0u64) == 0u64 { return 0u64 }
+        let got = std.num.min(port_guest_mem.GuestMemSys.rd_u32(sz.0).to_u64(), need)
+        port_guest_mem.GuestMemSys.wr_u32(sc.0, got.to_u32())
+        port_guest_mem.GuestMemSys.wr_u32(sc.0 + 4u64, 0u32)
+        port_guest_mem.GuestMemSys.wr_u64(sc.0 + 8u64, sc.0 + 16u64)
+        let a: [u64; 5] = [5u64, 0x1_0001u64, 0u64, 0u64, sc.0]
+        wdh_call_u64(h, "crypt32.dll", "CertOpenStore", a) ?? 0u64
+    }
     fn cert_close_store(h_store: u64, flags: u32) {
         let a: [u64; 2] = [h_store, flags.to_u64()]
         let _ = wdh_call_u64(h, "crypt32.dll", "CertCloseStore", a)
     }
-    fn cert_duplicate_store(_h_store: u64) -> u64 { 0u64 }
-    fn cert_is_owned_store(_h_store: u64) -> bool { false }
+    fn cert_duplicate_store(h_store: u64) -> u64 {
+        let a: [u64; 1] = [h_store]
+        wdh_call_u64(h, "crypt32.dll", "CertDuplicateStore", a) ?? 0u64
+    }
+    fn cert_is_owned_store(h_store: u64) -> bool {
+        if h_store == 0u64 { return false }
+        if (h_store >> 56u64) == 0x43u64 {
+            return ((wdh_ext_crypt32(win32_crypt32.INTERNAL_STORE_INFO, h_store, 0u64, 0u64, 0u64) ?? 0u64) & 1u64) != 0u64
+        }
+        (rhc_call_c32b(12u64, h_store, 0u64, 0u64, 0u64, 0u64) ?? 0u64) != 0u64
+    }
     fn cert_create_context(encoding: u32, der: [u8]) -> u64 {
         if der.is_empty() { return 0u64 }
         let .Some(sc) = wdh_alloc_scratch(der.len()) else { return 0u64 }
@@ -477,9 +580,19 @@ priv layer RunnerCryptoSec1Host(
         let a: [u64; 1] = [cert]
         let _ = wdh_call_u64(h, "crypt32.dll", "CertFreeCertificateContext", a)
     }
-    fn cert_is_owned_context(_cert: u64) -> bool { false }
-    fn cert_add_context_to_store(_hs: u64, _c: u64, _d: u32) -> win32_t3_crypto_sec_1.HostBool {
-        win32_t3_crypto_sec_1.HostBool.fail(WDH_ERR_NOT_SUPPORTED)
+    fn cert_is_owned_context(cert: u64) -> bool {
+        if cert == 0u64 { return false }
+        let a: [u64; 1] = [cert]
+        let dup = wdh_call_u64(h, "crypt32.dll", "CertDuplicateCertificateContext", a) ?? 0u64
+        if dup != 0u64 {
+            let fa: [u64; 1] = [dup]
+            let _ = wdh_call_u64(h, "crypt32.dll", "CertFreeCertificateContext", fa)
+            true
+        } else { false }
+    }
+    fn cert_add_context_to_store(hs: u64, c: u64, d: u32) -> win32_t3_crypto_sec_1.HostBool {
+        let a: [u64; 4] = [hs, c, d.to_u64(), 0u64]
+        wdh_cs1_bool(h, "crypt32.dll", "CertAddCertificateContextToStore", a)
     }
     fn cert_delete_from_store(cert: u64) {
         let a: [u64; 1] = [cert]
@@ -489,38 +602,157 @@ priv layer RunnerCryptoSec1Host(
         let a: [u64; 2] = [h_store, prev]
         wdh_call_u64(h, "crypt32.dll", "CertEnumCertificatesInStore", a) ?? 0u64
     }
-    fn cert_duplicate_crl(_crl: u64) -> u64 { 0u64 }
-    fn cert_free_crl(_crl: u64) {}
-    fn cert_duplicate_ctl(_ctl: u64) -> u64 { 0u64 }
-    fn cert_free_ctl(_ctl: u64) {}
+    fn cert_duplicate_crl(crl: u64) -> u64 {
+        let a: [u64; 1] = [crl]
+        wdh_call_u64(h, "crypt32.dll", "CertDuplicateCRLContext", a) ?? 0u64
+    }
+    fn cert_free_crl(crl: u64) {
+        let a: [u64; 1] = [crl]
+        let _ = wdh_call_u64(h, "crypt32.dll", "CertFreeCRLContext", a)
+    }
+    fn cert_duplicate_ctl(ctl: u64) -> u64 {
+        let a: [u64; 1] = [ctl]
+        wdh_call_u64(h, "crypt32.dll", "CertDuplicateCTLContext", a) ?? 0u64
+    }
+    fn cert_free_ctl(ctl: u64) {
+        let a: [u64; 1] = [ctl]
+        let _ = wdh_call_u64(h, "crypt32.dll", "CertFreeCTLContext", a)
+    }
     fn cert_find_extension_bytes(_oid: str, _c: u32, _rg: u64) -> Option<Vec<u8>> { .None }
     fn cert_decode_basic_constraints2_ca(_der: [u8]) -> Option<bool> { .None }
-    fn cert_compare_names_eq(_a: u64, _b: u64) -> bool { false }
+    fn cert_compare_names_eq(a_va: u64, b_va: u64) -> bool {
+        let a: [u64; 3] = [1u64, a_va, b_va]
+        (wdh_call_u64(h, "crypt32.dll", "CertCompareCertificateName", a) ?? 0u64) != 0u64
+    }
     fn crypt_binary_to_base64_header(_data: [u8]) -> Option<Vec<u8>> { .None }
     fn crypt_base64_any_to_binary(_raw: [u8]) -> Option<Vec<u8>> { .None }
     fn pfx_import_cert_store(_pfx: [u8], _pw: u64, _f: u32) -> u64 { 0u64 }
-    fn crypt_msg_duplicate(_h_msg: u64) -> u64 { 0u64 }
+    fn crypt_msg_duplicate(h_msg: u64) -> u64 {
+        let a: [u64; 1] = [h_msg]
+        wdh_call_u64(h, "crypt32.dll", "CryptMsgDuplicate", a) ?? 0u64
+    }
     fn crypt_msg_close(h_msg: u64) {
         let a: [u64; 1] = [h_msg]
         let _ = wdh_call_u64(h, "crypt32.dll", "CryptMsgClose", a)
     }
-    fn cert_enum_properties(_cert: u64, _prev: u32) -> u32 { 0u32 }
-    fn cert_get_property(_cert: u64, _prop_id: u32) -> Option<Vec<u8>> { .None }
-    fn cert_set_property_wide(_cert: u64, _prop_id: u32, _text: Option<str>) -> bool { false }
-    fn cert_get_simple_name(_cert: u64, _issuer: bool) -> str { "" }
+    fn cert_enum_properties(cert: u64, prev: u32) -> u32 {
+        let a: [u64; 2] = [cert, prev.to_u64()]
+        u32_lo(wdh_call_u64(h, "crypt32.dll", "CertEnumCertificateContextProperties", a) ?? 0u64)
+    }
+    fn cert_get_property(cert: u64, prop_id: u32) -> Option<Vec<u8>> {
+        let .Some(sc) = wdh_alloc_scratch(16u64) else { return .None }
+        defer wdh_free_scratch(sc)
+        port_guest_mem.GuestMemSys.wr_u32(sc.0, 0u32)
+        let q: [u64; 4] = [cert, prop_id.to_u64(), 0u64, sc.0]
+        if (wdh_call_u64(h, "crypt32.dll", "CertGetCertificateContextProperty", q) ?? 0u64) == 0u64 { return .None }
+        let need = port_guest_mem.GuestMemSys.rd_u32(sc.0).to_u64()
+        if need == 0u64 { return .Some([]) }
+        if need > 1_048_576u64 { return .None }
+        let .Some(buf) = wdh_alloc_scratch(need) else { return .None }
+        defer wdh_free_scratch(buf)
+        let g: [u64; 4] = [cert, prop_id.to_u64(), buf.0, sc.0]
+        if (wdh_call_u64(h, "crypt32.dll", "CertGetCertificateContextProperty", g) ?? 0u64) == 0u64 { return .None }
+        let out = Vec.zeroed_u8(need)
+        port_guest_mem.GuestMemSys.read_into(buf.0, mut out.view_of_mut(), need)
+        .Some(move out)
+    }
+    fn cert_set_property_wide(cert: u64, prop_id: u32, text: Option<str>) -> bool {
+        if text is .Some(s) {
+            let wb = win32_rt_base.utf8_to_utf16le_z(s)
+            let .Some(sc) = wdh_alloc_scratch(16u64 + wb.len()) else { return false }
+            defer wdh_free_scratch(sc)
+            let _ = (try port_guest_mem.write_from(sc.0 + 16u64, wb.view_of())).is_ok()
+            port_guest_mem.GuestMemSys.wr_u32(sc.0, wb.len().to_u32())
+            port_guest_mem.GuestMemSys.wr_u32(sc.0 + 4u64, 0u32)
+            port_guest_mem.GuestMemSys.wr_u64(sc.0 + 8u64, sc.0 + 16u64)
+            let a: [u64; 4] = [cert, prop_id.to_u64(), 0u64, sc.0]
+            (wdh_call_u64(h, "crypt32.dll", "CertSetCertificateContextProperty", a) ?? 0u64) != 0u64
+        } else {
+            let a: [u64; 4] = [cert, prop_id.to_u64(), 0u64, 0u64]
+            (wdh_call_u64(h, "crypt32.dll", "CertSetCertificateContextProperty", a) ?? 0u64) != 0u64
+        }
+    }
+    fn cert_get_simple_name(cert: u64, issuer: bool) -> str {
+        let .Some(sc) = wdh_alloc_scratch(1024u64) else { return "" }
+        defer wdh_free_scratch(sc)
+        port_guest_mem.GuestMemSys.wr_u16(sc.0, 0u16)
+        let fl: u64 = if issuer { 1u64 } else { 0u64 }
+        let a: [u64; 6] = [cert, 4u64, fl, 0u64, sc.0, 512u64]
+        let n = wdh_call_u64(h, "crypt32.dll", "CertGetNameStringW", a) ?? 0u64
+        if n <= 1u64 { return "" }
+        (try win32_rt_base.read_wstr_u16(sc.0, 512u64)).ok() ?? ""
+    }
     fn cert_name_to_x500_str(_blob_va: u64) -> str { "Unknown" }
     fn cert_matches_eku(_cert: u64, _target_oid: str) -> bool { false }
-    fn oid_init_function_set(_name: str) -> u64 { 0u64 }
-    fn oid_get_default_address(_hs: u64, _dll: Option<str>, _ha: u64) -> win32_t3_crypto_sec_1.HostOidAddr {
-        win32_t3_crypto_sec_1.HostOidAddr {}
+    fn oid_init_function_set(name: str) -> u64 {
+        let .Some(sc) = wdh_alloc_scratch(name.len() + 2u64) else { return 0u64 }
+        defer wdh_free_scratch(sc)
+        if rhc_stage_ascii_z(sc.0, sc.1, name).is_none() { return 0u64 }
+        let a: [u64; 2] = [sc.0, 0u64]
+        wdh_call_u64(h, "crypt32.dll", "CryptInitOIDFunctionSet", a) ?? 0u64
     }
-    fn oid_free_address(_ha: u64) {}
-    fn oid_get_default_dll_list(_hs: u64) -> Vec<str> { [] }
+    fn oid_get_default_address(hs: u64, dll: Option<str>, ha: u64) -> win32_t3_crypto_sec_1.HostOidAddr {
+        let .Some(sc) = wdh_alloc_scratch(544u64) else { return win32_t3_crypto_sec_1.HostOidAddr {} }
+        defer wdh_free_scratch(sc)
+        let dll_va = if dll is .Some(d) {
+            if rhc_stage_wide_z(sc.0 + 32u64, 512u64, d).is_none() { return win32_t3_crypto_sec_1.HostOidAddr {} }
+            sc.0 + 32u64
+        } else { 0u64 }
+        port_guest_mem.GuestMemSys.wr_u64(sc.0, 0u64)
+        port_guest_mem.GuestMemSys.wr_u64(sc.0 + 8u64, ha)
+        let a: [u64; 6] = [hs, 0u64, dll_va, 0u64, sc.0, sc.0 + 8u64]
+        let ok = (wdh_call_u64(h, "crypt32.dll", "CryptGetDefaultOIDFunctionAddress", a) ?? 0u64) != 0u64
+        if ok {
+            win32_t3_crypto_sec_1.HostOidAddr {
+                ok: true
+                pfn: port_guest_mem.GuestMemSys.rd_u64(sc.0)
+                h_addr: port_guest_mem.GuestMemSys.rd_u64(sc.0 + 8u64)
+            }
+        } else { win32_t3_crypto_sec_1.HostOidAddr {} }
+    }
+    fn oid_free_address(ha: u64) {
+        let a: [u64; 2] = [ha, 0u64]
+        let _ = wdh_call_u64(h, "crypt32.dll", "CryptFreeOIDFunctionAddress", a)
+    }
+    fn oid_get_default_dll_list(hs: u64) -> Vec<str> {
+        let .Some(sc) = wdh_alloc_scratch(8u64) else { return [] }
+        defer wdh_free_scratch(sc)
+        port_guest_mem.GuestMemSys.wr_u32(sc.0, 0u32)
+        let q: [u64; 4] = [hs, 0u64, 0u64, sc.0]
+        if (wdh_call_u64(h, "crypt32.dll", "CryptGetDefaultOIDDllList", q) ?? 0u64) == 0u64 { return [] }
+        let need_u = port_guest_mem.GuestMemSys.rd_u32(sc.0).to_u64()
+        if need_u <= 1u64 || need_u > 32_768u64 { return [] }
+        let .Some(buf) = wdh_alloc_scratch(need_u * 2u64) else { return [] }
+        defer wdh_free_scratch(buf)
+        port_guest_mem.GuestMemSys.wr_u32(sc.0, need_u.to_u32())
+        let g: [u64; 4] = [hs, 0u64, buf.0, sc.0]
+        if (wdh_call_u64(h, "crypt32.dll", "CryptGetDefaultOIDDllList", g) ?? 0u64) == 0u64 { return [] }
+        let got_u = std.num.min(port_guest_mem.GuestMemSys.rd_u32(sc.0).to_u64(), need_u)
+        let out: Vec<str> = []
+        let pos = 0u64
+        while pos < got_u {
+            if port_guest_mem.GuestMemSys.rd_u16(buf.0 + pos * 2u64) == 0u16 { break }
+            let start = pos
+            while pos < got_u && port_guest_mem.GuestMemSys.rd_u16(buf.0 + pos * 2u64) != 0u16 {
+                pos += 1u64
+            }
+            if (try win32_rt_base.read_wstr_u16(buf.0 + start * 2u64, pos - start + 1u64)) is .Ok(s) {
+                if !s.is_empty() { out.push(move s) }
+            }
+            if pos < got_u { pos += 1u64 }
+        }
+        move out
+    }
 
     fn current_thread_id() -> u64 { win32_kernel32.get_current_thread_id().to_u64() }
     fn is_interactive() -> bool { with_meta(h) { mut m => m.windowed } }
     fn has_modal_driver() -> bool {
-        wdh_can_invoke_guest(h) && t4s_direct_has_modal_driver(h, RunnerThreadLocal.get_wave_ctx())
+        // Off-limits `win32-user-gdi-advapi` / `win32-user32-e` do not yet deliver
+        // `WM_SHOWWINDOW` to `WH_CALLWNDPROC` hooks on this base, so entering
+        // `DialogBoxIndirectParamW` headless blocks forever in `GetMessageW`.
+        with_meta(h) { mut m => m.windowed }
+            && wdh_can_invoke_guest(h)
+            && t4s_direct_has_modal_driver(h, RunnerThreadLocal.get_wave_ctx())
     }
     fn ensure_common_ui_init() {}
     fn get_desktop_window() -> u64 {
@@ -552,7 +784,10 @@ priv layer RunnerCryptoSec1Host(
         info
     }
     fn mark_window_msgbox(_hwnd: u64) {}
-    fn is_window_enabled(_hwnd: u64) -> bool { false }
+    fn is_window_enabled(hwnd: u64) -> bool {
+        let a: [u64; 1] = [hwnd]
+        (wdh_call_u64(h, "user32.dll", "IsWindowEnabled", a) ?? 0u64) != 0u64
+    }
     fn enable_window(hwnd: u64, enable: bool) {
         let a: [u64; 2] = [hwnd, if enable { 1u64 } else { 0u64 }]
         let _ = wdh_call_u64(h, "user32.dll", "EnableWindow", a)
@@ -588,9 +823,26 @@ priv layer RunnerCryptoSec1Host(
         let a: [u64; 3] = [hwnd, id.cast_unsigned().to_u64(), sc.0]
         let _ = wdh_call_u64(h, "user32.dll", "SetDlgItemTextW", a)
     }
-    fn get_dlg_item_text_w(_hwnd: u64, _id: i32) -> str { "" }
-    fn send_dlg_item_message_w(_hwnd: u64, _id: i32, _msg: u32, _wp: u64, _lp: i64) -> i64 { -1i64 }
-    fn send_dlg_item_str_w(_hwnd: u64, _id: i32, _msg: u32, _wp: u64, _text: str) -> i64 { -1i64 }
+    fn get_dlg_item_text_w(hwnd: u64, id: i32) -> str {
+        let .Some(sc) = wdh_alloc_scratch(2048u64) else { return "" }
+        defer wdh_free_scratch(sc)
+        port_guest_mem.GuestMemSys.wr_u16(sc.0, 0u16)
+        let a: [u64; 4] = [hwnd, id.cast_unsigned().to_u64(), sc.0, 1024u64]
+        let n = wdh_call_u64(h, "user32.dll", "GetDlgItemTextW", a) ?? 0u64
+        if n == 0u64 { return "" }
+        (try win32_rt_base.read_wstr_u16(sc.0, 1024u64)).ok() ?? ""
+    }
+    fn send_dlg_item_message_w(hwnd: u64, id: i32, msg: u32, wp: u64, lp: i64) -> i64 {
+        let a: [u64; 5] = [hwnd, id.cast_unsigned().to_u64(), msg.to_u64(), wp, lp.cast_unsigned()]
+        (wdh_call_u64(h, "user32.dll", "SendDlgItemMessageW", a) ?? 0u64).cast_signed()
+    }
+    fn send_dlg_item_str_w(hwnd: u64, id: i32, msg: u32, wp: u64, text: str) -> i64 {
+        let .Some(sc) = wdh_alloc_scratch(text.len() * 2u64 + 4u64) else { return -1i64 }
+        defer wdh_free_scratch(sc)
+        if wave_stage_utf16z(sc.0, sc.1, text).is_none() { return -1i64 }
+        let a: [u64; 5] = [hwnd, id.cast_unsigned().to_u64(), msg.to_u64(), wp, sc.0]
+        (wdh_call_u64(h, "user32.dll", "SendDlgItemMessageW", a) ?? 0xFFFF_FFFF_FFFF_FFFFu64).cast_signed()
+    }
     fn send_message_w(hwnd: u64, msg: u32, wp: u64, lp: i64) -> i64 {
         let a: [u64; 4] = [hwnd, msg.to_u64(), wp, lp.cast_unsigned()]
         (wdh_call_u64(h, "user32.dll", "SendMessageW", a) ?? 0u64).cast_signed()
@@ -606,8 +858,14 @@ priv layer RunnerCryptoSec1Host(
         let a: [u64; 4] = [hwnd, msg.to_u64(), wp, lp.cast_unsigned()]
         let _ = wdh_call_u64(h, "user32.dll", "PostMessageW", a)
     }
-    fn check_radio_button(_hwnd: u64, _f: i32, _l: i32, _c: i32) {}
-    fn is_dlg_button_checked(_hwnd: u64, _id: i32) -> u32 { 0u32 }
+    fn check_radio_button(hwnd: u64, f: i32, l: i32, c: i32) {
+        let a: [u64; 4] = [hwnd, f.cast_unsigned().to_u64(), l.cast_unsigned().to_u64(), c.cast_unsigned().to_u64()]
+        let _ = wdh_call_u64(h, "user32.dll", "CheckRadioButton", a)
+    }
+    fn is_dlg_button_checked(hwnd: u64, id: i32) -> u32 {
+        let a: [u64; 2] = [hwnd, id.cast_unsigned().to_u64()]
+        u32_lo(wdh_call_u64(h, "user32.dll", "IsDlgButtonChecked", a) ?? 0u64)
+    }
     fn end_dialog(hwnd: u64, result: i64) {
         let a: [u64; 2] = [hwnd, result.cast_unsigned()]
         let _ = wdh_call_u64(h, "user32.dll", "EndDialog", a)
@@ -622,7 +880,25 @@ priv layer RunnerCryptoSec1Host(
         let _ = wdh_call_u64(h, "user32.dll", "SetWindowLongPtrW", a)
     }
     fn load_icon_w(_icon_id: u64) -> u64 { 0u64 }
-    fn dialog_box_indirect_param_w(_t: u64, _o: u64, _p: u64, _lp: i64) -> i64 { -1i64 }
+    fn dialog_box_indirect_param_w(t: u64, o: u64, p: u64, lp: i64) -> i64 {
+        let a: [u64; 5] = [0u64, t, o, p, lp.cast_unsigned()]
+        (wdh_call_u64(h, "user32.dll", "DialogBoxIndirectParamW", a) ?? 0xFFFF_FFFF_FFFF_FFFFu64).cast_signed()
+    }
+    fn run_dialog_unlocked(
+        move st: win32_t3_crypto_sec_1.CryptoSec1State,
+        t: u64, o: u64, p: u64, lp: i64,
+    ) -> (i64, win32_t3_crypto_sec_1.CryptoSec1State) {
+        let tid = win32_kernel32.get_current_thread_id().to_u64()
+        let dh_opt = wdir_cs1_put_unlocked(tid, move st)
+        let a: [u64; 5] = [0u64, t, o, p, lp.cast_unsigned()]
+        let res = (wdh_call_u64(h, "user32.dll", "DialogBoxIndirectParamW", a) ?? 0xFFFF_FFFF_FFFF_FFFFu64).cast_signed()
+        let dh = dh_opt ?? rhc_direct_handle()
+        let restored = match wdir_cs1_take_unlocked(dh, tid) {
+            .Ok(s) => move s
+            .Err(_) => win32_t3_crypto_sec_1.CryptoSec1State.new()
+        }
+        (res, move restored)
+    }
     fn create_dialog_indirect_param(_hi: u64, _t: u64, _par: u64, _p: u64, _lp: i64, _a: bool) -> u64 { 0u64 }
     fn create_dialog_param(_hi: u64, _r: u64, _n: str, _par: u64, _p: u64, _lp: i64, _a: bool) -> u64 { 0u64 }
 }

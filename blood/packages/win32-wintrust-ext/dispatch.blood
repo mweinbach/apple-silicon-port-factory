@@ -194,10 +194,16 @@ pub fn is_export_va(va: u64) -> bool {
     export_id_from_va(DISPATCH_BASE, DISPATCH_STRIDE, va).is_some()
 }
 
+/// Unexported internal runner bridge VA for `WinVerifyTrust` / `WinVerifyTrustEx`
+/// (never registered in `DllRegistry`; `win32_crypt32` owns the export slot).
+pub const INTERNAL_WIN_VERIFY_TRUST: u64 = DISPATCH_BASE + 0x0001_0000u64
+
 /// True iff `va` is a default-band aligned public export or internal utility
 /// callback token (`128..134`) owned by this package.
 pub fn is_dispatch_va(va: u64) -> bool {
-    is_export_va(va) || util_callback_slot_from_va(DISPATCH_BASE, DISPATCH_STRIDE, va).is_some()
+    is_export_va(va)
+        || util_callback_slot_from_va(DISPATCH_BASE, DISPATCH_STRIDE, va).is_some()
+        || va == INTERNAL_WIN_VERIFY_TRUST
 }
 
 /// Return the empty `.DataPtr` export list for uniform wiring contract parity.
@@ -519,6 +525,9 @@ pub fn dispatch_va_at_with_host(
     if state.destroyed { return .None }
     if export_id_from_va(base, stride, va) is .Some(id) {
         return dispatch_by_id_with_host(mut state, id, a)
+    }
+    if va == INTERNAL_WIN_VERIFY_TRUST {
+        return .Some(win_verify_trust(mut state, a.rcx, a.rdx, a.r8).cast_unsigned().to_u64())
     }
     if util_callback_slot_from_va(base, stride, va) is .Some(slot) {
         return dispatch_util_callback(mut state, slot, a)

@@ -104,11 +104,25 @@ priv layer RunnerCrypt32CHost(
     fn resolve_builtin_va(dll: str, symbol: str) -> Option<u64> { wave_resolve_export_va(h, dll, symbol) }
 
     fn reg_open_current_user(sam: u32, out_hkey_va: u64) -> u32 {
-        let .Some(page) = acquire_burst_page(h) else { return WDH_ERR_NOT_ENOUGH_MEMORY }
-        defer release_burst_page(h, page)
-        port_guest_mem.GuestMemSys.wr_u16(page.0, 0u16)
-        let a: [u64; 5] = [WDH_HKEY_CURRENT_USER, page.0, 0u64, sam.to_u64(), out_hkey_va]
-        u32_lo(wdh_call_u64(h, "advapi32.dll", "RegOpenKeyExW", a) ?? WDH_ERR_NOT_SUPPORTED.to_u64())
+        if out_hkey_va == 0u64 || !runner_subpage_probe(h, out_hkey_va, 8u64, true) {
+            return WDH_ERR_INVALID_PARAMETER
+        }
+        let res: Result<u64, u32> = with_reg_slot(h) { mut slot =>
+            let reg = std.mem.take(mut slot) ?? win32_registry.RegistryState.new()
+            let r = win32_registry.RegistryState.open_raw_root(mut reg, WDH_HKEY_CURRENT_USER, sam)
+            slot = .Some(move reg)
+            r
+        }
+        match res {
+            .Ok(hk) => {
+                port_guest_mem.GuestMemSys.wr_u64(out_hkey_va, hk)
+                0u32
+            }
+            .Err(code) => {
+                port_guest_mem.GuestMemSys.wr_u64(out_hkey_va, 0u64)
+                code
+            }
+        }
     }
 
     fn reg_close_key(h_key: u64) -> u32 {

@@ -73,6 +73,7 @@ priv struct CertRecord {
     store_handle: u64
     in_store: bool
     seq_id: u64
+    shared_id: u64 = 0
 }
 
 priv struct SavedSystemCert {
@@ -89,6 +90,8 @@ priv struct StoreRecord {
     bucket_key: str
     is_system: bool
     readonly: bool
+    is_collection: bool = false
+    is_transient_memory: bool = false
     certs: Vec<u64>
 }
 
@@ -138,6 +141,9 @@ pub struct Crypt32State {
     priv wvt_states: win32_rt_base.HandleTable<WvtStateRecord>
     priv wvt_file_handles: Map<u64, str>
     priv certs: Map<u64, CertRecord>
+    priv shared_props: Map<u64, Map<u32, Vec<u8>>>
+    priv shared_refs: Map<u64, u64>
+    priv next_shared_id: u64
     priv heap: Option<win32_rt_base.GuestHeap>
     priv local_ptrs: Set<u64>
     priv next_seq: u64
@@ -162,6 +168,9 @@ pub fn Crypt32State.new() -> Crypt32State {
         wvt_states: win32_rt_base.HandleTable.new()
         wvt_file_handles: Map.new()
         certs: Map.new()
+        shared_props: Map.new()
+        shared_refs: Map.new()
+        next_shared_id: 1
         heap: .None
         local_ptrs: Set.new()
         next_seq: 1
@@ -547,7 +556,19 @@ priv fn release_cert_ref(mut state: Crypt32State, ctx_va: u64) -> bool needs { p
     }
     let der_va = rec.der_va
     let info_va = rec.info_va
-    destroy_cert_guest_mem(mut state, ctx_va, der_va, info_va)
+    let sid = rec.shared_id
+    if sid != 0 {
+        let free_shared = dec_shared_cert_ref(mut state, sid)
+        if free_shared {
+            destroy_cert_guest_mem(mut state, ctx_va, der_va, info_va)
+        } else {
+            let zeros: [u8; 40] = [0u8; 40]
+            let _ = guest_write_exact(ctx_va, zeros)
+            heap_free_bytes(mut state, ctx_va)
+        }
+    } else {
+        destroy_cert_guest_mem(mut state, ctx_va, der_va, info_va)
+    }
     true
 }
 
@@ -926,12 +947,13 @@ pub fn cert_open_store(
     let eff_loc = if loc == 0u32 { CERT_SYSTEM_STORE_CURRENT_USER } else { loc }
     let seed_certs: Vec<SavedSystemCert> = Vec.new()
     let record = match prov {
-        CERT_STORE_PROV_MEMORY | CERT_STORE_PROV_COLLECTION => StoreRecord {
-            name: ""
-            bucket_key: ""
-            is_system: false
-            readonly
-            certs: Vec.new()
+        CERT_STORE_PROV_MEMORY => StoreRecord {
+            name: "", bucket_key: "", is_system: false, readonly,
+            is_collection: false, is_transient_memory: true, certs: Vec.new(),
+        }
+        CERT_STORE_PROV_COLLECTION => StoreRecord {
+            name: "", bucket_key: "", is_system: false, readonly,
+            is_collection: true, is_transient_memory: false, certs: Vec.new(),
         }
         CERT_STORE_PROV_PKCS7 => {
             let .Some(blob) = read_guest_data_blob(pv_para, C32_MAX_CMS_LEN) else { return 0 }
@@ -1305,7 +1327,7 @@ pub fn cert_add_certificate_context_to_store(
         sha256: clone_u8_slice(src.sha256.view_of())
         pubkey_md5: clone_u8_slice(src.pubkey_md5.view_of())
     }
-    let props = clone_props_map(src.props)
+    let props = cert_clone_effective_props(state, src)
     add_validated_cert_to_store(
         mut state,
         h_cert_store,

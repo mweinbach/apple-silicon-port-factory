@@ -24,6 +24,26 @@ priv fn t4m_test_call(
     (rc, move rep)
 }
 
+priv fn t4m_test_call_out(
+    op: u32,
+    subop: u64,
+    flags: u16,
+    a0: u64,
+    in_buf: [u8],
+    out_cap: u64,
+) -> (i32, port_wave_abi.WaveHostRep, Vec<u8>) needs { port_guest_mem.GuestMemSys, port_wave_abi.WaveHostSys } {
+    let req = port_wave_abi.WaveHostReq.for_op(op)
+    req.subop = subop
+    req.flags = flags
+    req.a0 = a0
+    let rep = port_wave_abi.WaveHostRep.zero()
+    let out = Vec.zeroed_u8(out_cap)
+    let rc = port_wave_abi.host_call_bufs(mut req, mut rep, in_buf, mut out.view_of_mut())
+    let n = std.num.min(rep.out_len.to_u64(), out_cap)
+    let trimmed = out.slice(0u64, n)
+    (rc, move rep, move trimmed)
+}
+
 priv fn t4m_test_push_lp(mut b: std.bytes.Bytes, s: str) {
     let raw = std.bytes.of_str(s)
     b.push_u32_le(raw.len().to_u32())
@@ -165,7 +185,6 @@ test "w25_t4_misc_live_roundtrip" {
 
         let ok = port_wave_abi.WAVE_HOST_OK
         let inv = port_wave_abi.WAVE_HOST_INVALID_ARG
-        let unsup = port_wave_abi.WAVE_HOST_NOT_SUPPORTED
         let empty: [u8; 0] = []
 
         // 0x0A05:10 startup_hotkey default 0, set via flags=1, read back.
@@ -176,11 +195,13 @@ test "w25_t4_misc_live_roundtrip" {
         let hk2 = t4m_test_call(port_wave_abi.WAVE_OP_LOADER_MODULE_PATH, 10u64, 0u16, 0u64, 0u64, 0u64, empty)
         assert hk2.0 == ok && hk2.1.r0 == 0x0241u64
 
-        // 0x0F05:10..=11 RSA keygen/sign: bad args rejected, valid args honest NOT_SUPPORTED.
+        // 0x0F05:10..=11 RSA keygen/sign: bad args and bogus all-zero blobs rejected;
+        // live RSA-1024 keygen + PKCS#1 v1.5 SHA-1 sign succeeds via Apple Security.framework.
         let rbad = t4m_test_call(port_wave_abi.WAVE_OP_BCRYPT_ASYM_OP, 10u64, 0u16, 128u64, 0u64, 0u64, empty)
         assert rbad.0 == inv
-        let rok = t4m_test_call(port_wave_abi.WAVE_OP_BCRYPT_ASYM_OP, 10u64, 0u16, 1024u64, 0u64, 0u64, empty)
-        assert rok.0 == unsup
+        let rok = t4m_test_call_out(port_wave_abi.WAVE_OP_BCRYPT_ASYM_OP, 10u64, 0u16, 1024u64, empty, 596u64)
+        assert rok.0 == ok && rok.2.len() == 596u64
+        assert rok.2[0u64] == 0x07u8 && rok.2[1u64] == 0x02u8
         let sbad = t4m_test_call(port_wave_abi.WAVE_OP_BCRYPT_ASYM_OP, 11u64, 0u16, 99u64, 0u64, 0u64, empty)
         assert sbad.0 == inv
         let fake_blob = Vec.zeroed_u8(596u64)
@@ -197,9 +218,17 @@ test "w25_t4_misc_live_roundtrip" {
         spay.push_bytes(fake_blob.view_of())
         spay.push_u32_le(20u32)
         let d20 = Vec.zeroed_u8(20u64)
+        d20[0u64] = 0x42u8
         spay.push_bytes(d20.view_of())
-        let sok = t4m_test_call(port_wave_abi.WAVE_OP_BCRYPT_ASYM_OP, 11u64, 0u16, 2u64, 0u64, 0u64, spay.view_of())
-        assert sok.0 == unsup
+        let sfake = t4m_test_call(port_wave_abi.WAVE_OP_BCRYPT_ASYM_OP, 11u64, 0u16, 2u64, 0u64, 0u64, spay.view_of())
+        assert sfake.0 == inv
+        let rpay = std.bytes.Bytes.new()
+        rpay.push_u32_le(rok.2.len().to_u32())
+        rpay.push_bytes(rok.2.view_of())
+        rpay.push_u32_le(20u32)
+        rpay.push_bytes(d20.view_of())
+        let sreal = t4m_test_call_out(port_wave_abi.WAVE_OP_BCRYPT_ASYM_OP, 11u64, 0u16, 2u64, rpay.view_of(), 128u64)
+        assert sreal.0 == ok && sreal.2.len() == 128u64
 
         // 0x1306:10..=14 power/display: honest unknown (0) / unattached (0).
         for sub in 10u64..=14u64 {

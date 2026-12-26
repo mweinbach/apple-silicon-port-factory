@@ -578,13 +578,63 @@ priv fn ser_push_record(mut out: std.bytes.Bytes, id: u32, data: [u8]) -> u32 {
     0u32
 }
 
+priv fn ser_append_ext_cert(
+    mut out: std.bytes.Bytes,
+    cert_h: u64,
+    omit_hashes: bool,
+) -> u32 needs { port_guest_mem.GuestMemSys, Crypt32BHost } {
+    if cert_h == 0u64 || !can_read(cert_h, CERT_CONTEXT_SIZE) { return ERROR_INVALID_HANDLE }
+    let first = Crypt32BHost.ext_cert_enum_prop(cert_h, 0u32)
+    if !first.ok { return if first.err != 0u32 { first.err } else { ERROR_INVALID_HANDLE } }
+    let pb = rd_u64(cert_h + 8u64)
+    let cb = rd_u32(cert_h + 16u64)
+    if pb == 0u64 || cb == 0u32 { return ERROR_INVALID_HANDLE }
+    let .Some(der) = read_guest_input(pb, cb, MAX_BLOB_BYTES) else { return ERROR_INVALID_HANDLE }
+    let pids: Vec<u32> = []
+    let cur = low_u32(first.val)
+    let guard: u64 = 0u64
+    while cur != 0u32 && guard < 1024u64 {
+        if cur == CERT_KEY_PROV_INFO_PROP_ID { return ERROR_NOT_SUPPORTED }
+        pids.push(cur)
+        let nxt = Crypt32BHost.ext_cert_enum_prop(cert_h, cur)
+        if !nxt.ok { return nxt.err }
+        let nv = low_u32(nxt.val)
+        if nv <= cur && nv != 0u32 { break }
+        cur = nv
+        guard += 1u64
+    }
+    for i in 1u64..pids.len() {
+        let j = i
+        while j > 0u64 && pids[j - 1u64] > pids[j] {
+            let tmp = pids[j - 1u64]
+            pids[j - 1u64] = pids[j]
+            pids[j] = tmp
+            j -= 1u64
+        }
+    }
+    for i in 0u64..pids.len() {
+        let id = pids[i]
+        if !omit_hashes || !is_hash_property(id) {
+            let pr = Crypt32BHost.ext_cert_get_prop(cert_h, id)
+            if !pr.ok { return if pr.err != 0u32 { pr.err } else { ERROR_INVALID_HANDLE } }
+            let ve = ser_validate_property(1u32, id, pr.data.view_of())
+            if ve != 0u32 { return ve }
+            let re = ser_push_record(mut out, id, pr.data.view_of())
+            if re != 0u32 { return re }
+        }
+    }
+    ser_push_record(mut out, 32u32, der.view_of())
+}
+
 priv fn ser_append_cert(
     state: Crypt32BState,
     mut out: std.bytes.Bytes,
     cert_h: u64,
     omit_hashes: bool,
-) -> u32 {
-    let .Some(c) = state.certs.get_view(cert_h) else { return ERROR_INVALID_HANDLE }
+) -> u32 needs { port_guest_mem.GuestMemSys, Crypt32BHost } {
+    let .Some(c) = state.certs.get_view(cert_h) else {
+        return ser_append_ext_cert(mut out, cert_h, omit_hashes)
+    }
     if c.key_prov_info.is_some() { return ERROR_NOT_SUPPORTED }
     let (ok_p, err_p, props) = cert_portable_props(state, cert_h)
     if !ok_p { return err_p }
@@ -804,18 +854,28 @@ pub fn cert_save_store(
     if !can_write(target_va, CRYPT_DATA_BLOB_SIZE) || !can_read(target_va, CRYPT_DATA_BLOB_SIZE) {
         return crypt_error(ERROR_INVALID_PARAMETER)
     }
-    let is_ext = match state.stores.get_view(store_h) {
-        .Some(s) => s.is_external
-        .None => false
+    let is_ext = false
+    let certs: Vec<u64> = []
+    let arch = false
+    let list_hs: Vec<u64> = []
+    if state.stores.get_view(store_h) is .Some(s) {
+        is_ext = s.is_external
+        let .Some((cc, ar)) = collect_store_cert_handles(state, store_h) else {
+            return crypt_error(ERROR_INVALID_HANDLE)
+        }
+        let .Some(ll) = collect_store_list_handles(state, store_h) else {
+            return crypt_error(ERROR_INVALID_HANDLE)
+        }
+        certs = move cc
+        arch = ar
+        list_hs = move ll
+    } else if is_ext_store_handle(store_h) && Crypt32BHost.ext_store_query(store_h).valid {
+        is_ext = true
+    } else {
+        return crypt_error(ERROR_INVALID_HANDLE)
     }
     let data: Vec<u8> = []
     if format == 1u32 {
-        let .Some((certs, arch)) = collect_store_cert_handles(state, store_h) else {
-            return crypt_error(ERROR_INVALID_HANDLE)
-        }
-        let .Some(list_hs) = collect_store_list_handles(state, store_h) else {
-            return crypt_error(ERROR_INVALID_HANDLE)
-        }
         let out = std.bytes.Bytes.new()
         out.push_bytes(SERIALIZED_HEADER)
         if is_ext {
@@ -852,12 +912,6 @@ pub fn cert_save_store(
     } else {
         if encoding == 0u32 || (encoding & (0xFFFF_FFFFu32 ^ (X509_ASN_ENCODING | PKCS_7_ASN_ENCODING))) != 0u32 {
             return crypt_error(ERROR_INVALID_PARAMETER)
-        }
-        let .Some((certs, arch)) = collect_store_cert_handles(state, store_h) else {
-            return crypt_error(ERROR_INVALID_HANDLE)
-        }
-        let .Some(list_hs) = collect_store_list_handles(state, store_h) else {
-            return crypt_error(ERROR_INVALID_HANDLE)
         }
         let cert_ders: Vec<Vec<u8>> = []
         if is_ext {
