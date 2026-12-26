@@ -676,7 +676,8 @@ priv fn dispatch_boot_export(
                 }
             }
             state.ext.show_cmd.insert(hwnd, cmd)
-            if cmd != SW_HIDE {
+            u32_w25_set_style_bit(mut state, hwnd, WS_VISIBLE, cmd != SW_HIDE)
+            if u32_w25_show_activates(cmd) {
                 state.ext.fg_hwnd = hwnd
                 state.ext.focus_hwnd = hwnd
             }
@@ -696,8 +697,8 @@ priv fn dispatch_boot_export(
             let nw = if (flags & SWP_NOSIZE) != 0u32 { cur.right - cur.left } else { std.num.max(0i32, cx) }
             let nh = if (flags & SWP_NOSIZE) != 0u32 { cur.bottom - cur.top } else { std.num.max(0i32, cy) }
             state.ext.rect_ov.insert(hwnd, Rect { left: nx, top: ny, right: nx + nw, bottom: ny + nh })
-            if (flags & SWP_SHOWWINDOW) != 0u32 { state.ext.show_cmd.insert(hwnd, 5u32) }
-            if (flags & SWP_HIDEWINDOW) != 0u32 { state.ext.show_cmd.insert(hwnd, SW_HIDE) }
+            if (flags & SWP_SHOWWINDOW) != 0u32 { state.ext.show_cmd.insert(hwnd, 5u32); u32_w25_set_style_bit(mut state, hwnd, WS_VISIBLE, true) }
+            if (flags & SWP_HIDEWINDOW) != 0u32 { state.ext.show_cmd.insert(hwnd, SW_HIDE); u32_w25_set_style_bit(mut state, hwnd, WS_VISIBLE, false) }
             push_host_win_op(mut state.ext, .SetWindowPos { hwnd, x: nx, y: ny, width: nw, height: nh, flags })
             .Some(1u64)
         }
@@ -772,7 +773,7 @@ priv fn dispatch_boot_export(
                 -4i32 => { let p = effective_wndproc(state, hwnd); state.ext.wndproc_ov.insert(hwnd, nv); p }
                 -6i32 => { let p = state.ext.hinstance_ov.lookup(hwnd) ?? (match state.user32.get_window(hwnd) { .Some(w) => w.instance, .None => 0u64 }); state.ext.hinstance_ov.insert(hwnd, nv); p }
                 -12i32 => { let p = state.ext.wnd_id.lookup(hwnd) ?? 0u64; state.ext.wnd_id.insert(hwnd, nv); p }
-                -16i32 => { let p = (state.ext.style_ov.lookup(hwnd) ?? (match state.user32.get_window(hwnd) { .Some(w) => w.style, .None => 0u32 })).to_u64(); state.ext.style_ov.insert(hwnd, low_u32(nv)); p }
+                -16i32 => u32_w25_set_style_long(mut state, hwnd, low_u32(nv))
                 -20i32 => { let p = (state.ext.ex_style_ov.lookup(hwnd) ?? (match state.user32.get_window(hwnd) { .Some(w) => w.ex_style, .None => 0u32 })).to_u64(); state.ext.ex_style_ov.insert(hwnd, low_u32(nv)); p }
                 -21i32 => { let p = state.ext.user_data.lookup(hwnd) ?? 0u64; state.ext.user_data.insert(hwnd, nv); p }
                 _ => 0u64
@@ -1248,8 +1249,10 @@ priv fn dispatch_boot_export(
             port_guest_mem.GuestMemSys.wr_u64(va + 24u64, state.ext.capture_hwnd)
             .Some(1u64)
         }
-        "GetTopWindow" | "WindowFromPoint" => .Some(state.ext.fg_hwnd)
-        "GetWindow" | "GetDlgItem" => .Some(0u64)
+        "GetTopWindow" => .Some(u32_w25_get_top_window(state, args.rcx))
+        "WindowFromPoint" => .Some(state.ext.fg_hwnd)
+        "GetWindow" => .Some(u32_w25_get_window(state, args.rcx, low_u32(args.rdx)))
+        "GetDlgItem" => .Some(u32_w25_get_dlg_item(state, args.rcx, low_u32(args.rdx).cast_signed()))
         "SetDlgItemTextW" => {
             set_last_error(ERROR_CONTROL_ID_NOT_FOUND_U32)
             .Some(0u64)
@@ -1285,13 +1288,7 @@ priv fn dispatch_boot_export(
                 set_last_error(ERROR_INVALID_WINDOW_HANDLE)
                 return .Some(0u64)
             }
-            let was_disabled = state.ext.disabled_hwnds.contains(hwnd)
-            if low_u32(args.rdx) == 0u32 {
-                let _ = state.ext.disabled_hwnds.insert(hwnd)
-            } else {
-                let _ = state.ext.disabled_hwnds.remove(hwnd)
-            }
-            .Some(if was_disabled { 1u64 } else { 0u64 })
+            .Some(u32_w25_enable_window(mut state, hwnd, low_u32(args.rdx) != 0u32))
         }
         "FillRect" => {
             if args.rcx == 0u64 || args.rdx == 0u64 || args.r8 == 0u64 || !checked_va_span(args.rdx, RECT_SIZE) {

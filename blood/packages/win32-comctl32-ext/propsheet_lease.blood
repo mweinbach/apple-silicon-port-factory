@@ -1,0 +1,575 @@
+// SPDX-License-Identifier: LGPL-2.1-or-later
+// Ported from crates/win32-rt/src/misc/comctl32.rs and comctl32_v6.rs:
+// Based on Wine 12.0-rc2 dlls/comctl32/propsheet.c (LGPL-2.1-or-later).
+// Copyright 1998, 1999 Eric Kohl, 1999 Juergen Schmied, and the Wine authors.
+
+/// Unlocked ownership-transfer `PropertySheetA` / `PropertySheetW` and
+/// `CB_SLOT_SHEET_DLGPROC` dispatchers for `win32_comctl32_ext` (slot `0x02`).
+///
+/// Releases `Comctl32ExtStateLease` across `PSCB_PRECREATE`, modal
+/// `DialogBoxIndirectParam{A,W}`, `PSPCB_CREATE`, `PSCB_INITIALIZED`,
+/// `CreateDialogIndirectParam{A,W}`, `WM_NOTIFY` / `WM_COMMAND`,
+/// `DestroyWindow`, `EndDialog`, and `PSPCB_RELEASE` so modal property sheets
+/// never self-block on `SLOT_COMCTL32_EXT` (`BUSY` / `ERROR_REQUIRES_INTERACTIVE_WINDOWSTATION`).
+namespace win32_comctl32_ext
+
+priv fn ps_lease_release_page(
+    rec: PropSheetPageRecord,
+    has_cb: bool,
+    pfn_cb: u64,
+) -> bool needs { port_guest_mem.GuestMemSys, Comctl32ExtHost, Comctl32ExtStateLease } {
+    if has_cb && Comctl32ExtHost.is_valid_callback(pfn_cb) && Comctl32ExtHost.can_invoke_guest() {
+        let _ = Comctl32ExtHost.call_guest(
+            pfn_cb, 0u64, PSPCB_RELEASE.to_u64(), rec.raw_psp_va, 0u64, 0u64, 0u64, 0u64, 0u64,
+        )
+    }
+    let .Some(state) = Comctl32ExtStateLease.take() else { return false }
+    free_psp_record(mut state, rec)
+    Comctl32ExtStateLease.put(move state)
+    true
+}
+
+priv fn ps_lease_free_va(va: u64) -> bool needs { port_guest_mem.GuestMemSys, Comctl32ExtStateLease } {
+    if va == 0u64 { return true }
+    let .Some(state) = Comctl32ExtStateLease.take() else { return false }
+    heap_free_ptr(mut state, va)
+    Comctl32ExtStateLease.put(move state)
+    true
+}
+
+priv fn ps_lease_ended_or_gone(
+    tok: u64,
+    sheet_hwnd: u64,
+) -> Option<bool> needs { Comctl32ExtHost, Comctl32ExtStateLease } {
+    let state = Comctl32ExtStateLease.take()?
+    let gone = sheet_ended_or_gone(state, tok, sheet_hwnd)
+    Comctl32ExtStateLease.put(move state)
+    .Some(gone)
+}
+
+priv fn ps_lease_send_notify(
+    tok: u64,
+    sheet_hwnd: u64,
+    code: u32,
+    l_param: i64,
+) -> Option<i64> needs { port_guest_mem.GuestMemSys, Comctl32ExtHost, Comctl32ExtStateLease } {
+    let state = Comctl32ExtStateLease.take()?
+    let target: Option<(u64, bool, u64)> = match find_sheet_by_token(state, tok) {
+        .Some(idx) => {
+            let ph = state.active_sheets[idx].page_hwnd
+            let uni = state.active_sheets[idx].page_unicode
+            if ph == 0u64 || !Comctl32ExtHost.is_window(ph) {
+                .None
+            } else {
+                let va = heap_alloc_zero(mut state, 32u64)
+                if va == 0u64 { .None } else { .Some((ph, uni, va)) }
+            }
+        }
+        .None => .None
+    }
+    Comctl32ExtStateLease.put(move state)
+    let .Some((page_hwnd, unicode, va)) = target else { return .Some(0i64) }
+    let _ = Comctl32ExtHost.set_window_long_ptr_w(page_hwnd, DWLP_MSGRESULT, 0i64)
+    wr_u64(va, sheet_hwnd)
+    wr_u64(va + 8u64, 0u64)
+    wr_u32(va + 16u64, code)
+    wr_u32(va + 20u64, 0u32)
+    wr_u64(va + 24u64, l_param.cast_unsigned())
+    let res = if unicode {
+        Comctl32ExtHost.send_message_w(page_hwnd, WM_NOTIFY, 0u64, va)
+    } else {
+        Comctl32ExtHost.send_message_a(page_hwnd, WM_NOTIFY, 0u64, va)
+    }
+    if !ps_lease_free_va(va) { return .None }
+    .Some(res.cast_signed())
+}
+
+priv fn ps_lease_apply_page(
+    tok: u64,
+    sheet_hwnd: u64,
+    is_ok: bool,
+) -> Option<bool> needs { port_guest_mem.GuestMemSys, Comctl32ExtHost, Comctl32ExtStateLease } {
+    if ps_lease_ended_or_gone(tok, sheet_hwnd)? { return .Some(false) }
+    if ps_lease_send_notify(tok, sheet_hwnd, PSN_KILLACTIVE, 0i64)? != 0i64 { return .Some(false) }
+    if ps_lease_ended_or_gone(tok, sheet_hwnd)? { return .Some(false) }
+    let ret = ps_lease_send_notify(tok, sheet_hwnd, PSN_APPLY, if is_ok { 1i64 } else { 0i64 })?
+    if ret == PSNRET_INVALID || ret == PSNRET_INVALID_NOCHANGEPAGE { return .Some(false) }
+    if ps_lease_ended_or_gone(tok, sheet_hwnd)? { return .Some(false) }
+    if is_ok {
+        let state = Comctl32ExtStateLease.take()?
+        let final_opt: Option<i64> = match find_sheet_by_token(state, tok) {
+            .Some(i) => {
+                let rr = state.active_sheets[i].restart_result
+                let fr = if rr == 0i64 { IDOK.to_i64() } else { rr }
+                state.active_sheets[i].result = fr
+                state.active_sheets[i].ended = true
+                .Some(fr)
+            }
+            .None => .None
+        }
+        Comctl32ExtStateLease.put(move state)
+        let .Some(final_ret) = final_opt else { return .Some(false) }
+        let _ = Comctl32ExtHost.end_dialog(sheet_hwnd, final_ret)
+    } else {
+        let apply_btn = Comctl32ExtHost.get_dlg_item(sheet_hwnd, IDC_APPLY_BUTTON)
+        if apply_btn != 0u64 { let _ = Comctl32ExtHost.enable_window(apply_btn, false) }
+        let _ = ps_lease_send_notify(tok, sheet_hwnd, PSN_SETACTIVE, 0i64)?
+    }
+    .Some(true)
+}
+
+priv fn ps_lease_cancel(
+    tok: u64,
+    sheet_hwnd: u64,
+    from_close: bool,
+) -> bool needs { port_guest_mem.GuestMemSys, Comctl32ExtHost, Comctl32ExtStateLease } {
+    let .Some(gone0) = ps_lease_ended_or_gone(tok, sheet_hwnd) else { return false }
+    if gone0 { return true }
+    let .Some(deny) = ps_lease_send_notify(tok, sheet_hwnd, PSN_QUERYCANCEL, 0i64) else { return false }
+    if deny != 0i64 { return true }
+    let .Some(gone1) = ps_lease_ended_or_gone(tok, sheet_hwnd) else { return false }
+    if gone1 { return true }
+    let .Some(_) = ps_lease_send_notify(tok, sheet_hwnd, PSN_RESET, if from_close { 1i64 } else { 0i64 }) else { return false }
+    let .Some(gone2) = ps_lease_ended_or_gone(tok, sheet_hwnd) else { return false }
+    if gone2 { return true }
+    let .Some(state) = Comctl32ExtStateLease.take() else { return false }
+    if find_sheet_by_token(state, tok) is .Some(i) {
+        state.active_sheets[i].result = 0i64
+        state.active_sheets[i].ended = true
+    }
+    Comctl32ExtStateLease.put(move state)
+    let _ = Comctl32ExtHost.end_dialog(sheet_hwnd, 0i64)
+    true
+}
+
+priv fn ps_lease_fail_init(
+    tok: u64,
+    hwnd: u64,
+    err: u32,
+) -> bool needs { Comctl32ExtHost, Comctl32ExtStateLease } {
+    let .Some(state) = Comctl32ExtStateLease.take() else { return false }
+    if find_sheet_by_token(state, tok) is .Some(i) {
+        state.active_sheets[i].failed = true
+        if err != 0u32 { state.active_sheets[i].error = err }
+        state.active_sheets[i].ended = true
+    }
+    Comctl32ExtStateLease.put(move state)
+    let _ = Comctl32ExtHost.end_dialog(hwnd, -1i64)
+    true
+}
+
+priv fn ps_lease_init_dialog(
+    tok: u64,
+    hwnd: u64,
+) -> Comctl32ExtUnlockedResult needs { port_guest_mem.GuestMemSys, Comctl32ExtHost, Comctl32ExtStateLease } {
+    let .Some(state) = Comctl32ExtStateLease.take() else { return .StateUnavailable }
+    let .Some(i0) = find_sheet_by_token(state, tok) else {
+        Comctl32ExtStateLease.put(move state)
+        return .Handled(0u64)
+    }
+    state.active_sheets[i0].hwnd = hwnd
+    let area0 = state.active_sheets[i0].page_area
+    let title_units = state.active_sheets[i0].page_title_units.clone()
+    let no_apply = state.active_sheets[i0].no_apply
+    let page_cb = state.active_sheets[i0].page_callback
+    let page_psp = state.active_sheets[i0].page_psp_va
+    let sheet_cb = state.active_sheets[i0].sheet_callback
+    let page_dlg_proc = state.active_sheets[i0].page_dlg_proc
+    let page_unicode = state.active_sheets[i0].page_unicode
+    let page_hinst = state.active_sheets[i0].page_h_instance
+    let page_tmpl_va = state.active_sheets[i0].page_tmpl_va
+
+    let rect_va = heap_alloc_zero(mut state, 16u64)
+    if rect_va != 0u64 {
+        wr_rect(rect_va, area0)
+        if Comctl32ExtHost.map_dialog_rect(hwnd, rect_va) {
+            let mapped = rd_rect(rect_va)
+            if find_sheet_by_token(state, tok) is .Some(i) { state.active_sheets[i].page_area = mapped }
+        }
+        heap_free_ptr(mut state, rect_va)
+    }
+
+    let tab = Comctl32ExtHost.get_dlg_item(hwnd, IDC_TABCONTROL)
+    let tab_tz = 0u64
+    if tab != 0u64 {
+        state.tab_titles.insert(tab, title_units.clone())
+        let tab_proc = internal_cb_va(state, CB_SLOT_TAB_WNDPROC)
+        Comctl32ExtHost.register_native_va(tab_proc)
+        let _ = Comctl32ExtHost.set_window_long_ptr_w(tab, GWLP_WNDPROC, tab_proc.cast_signed())
+        tab_tz = heap_alloc_units_z(mut state, title_units.view_of())
+    }
+    Comctl32ExtStateLease.put(move state)
+
+    if tab != 0u64 && tab_tz != 0u64 {
+        let _ = Comctl32ExtHost.set_window_text_w(tab, tab_tz)
+        if !ps_lease_free_va(tab_tz) { return .StateUnavailable }
+    }
+    if no_apply {
+        let apply_btn = Comctl32ExtHost.get_dlg_item(hwnd, IDC_APPLY_BUTTON)
+        if apply_btn != 0u64 {
+            let _ = Comctl32ExtHost.enable_window(apply_btn, false)
+            let _ = Comctl32ExtHost.show_window(apply_btn, SW_HIDE)
+        }
+    }
+
+    if page_cb != 0u64 {
+        if !Comctl32ExtHost.is_valid_callback(page_cb) || !Comctl32ExtHost.can_invoke_guest() {
+            return if ps_lease_fail_init(tok, hwnd, ERROR_INVALID_PARAMETER) { .Handled(0u64) } else { .StateUnavailable }
+        }
+        let allow = low_u32(Comctl32ExtHost.call_guest(
+            page_cb, 0u64, PSPCB_CREATE.to_u64(), page_psp, 0u64, 0u64, 0u64, 0u64, 0u64,
+        ) ?? 0u64)
+        let .Some(gone) = ps_lease_ended_or_gone(tok, hwnd) else { return .StateUnavailable }
+        if gone { return .Handled(0u64) }
+        if allow == 0u32 {
+            return if ps_lease_fail_init(tok, hwnd, 0u32) { .Handled(0u64) } else { .StateUnavailable }
+        }
+    }
+
+    if sheet_cb != 0u64 {
+        if !Comctl32ExtHost.is_valid_callback(sheet_cb) || !Comctl32ExtHost.can_invoke_guest() {
+            return if ps_lease_fail_init(tok, hwnd, ERROR_INVALID_PARAMETER) { .Handled(0u64) } else { .StateUnavailable }
+        }
+        let _ = Comctl32ExtHost.call_guest(
+            sheet_cb, hwnd, PSCB_INITIALIZED.to_u64(), 0u64, 0u64, 0u64, 0u64, 0u64, 0u64,
+        )
+        let .Some(gone) = ps_lease_ended_or_gone(tok, hwnd) else { return .StateUnavailable }
+        if gone { return .Handled(0u64) }
+    }
+
+    if page_dlg_proc != 0u64 && !Comctl32ExtHost.is_valid_dialog_proc(page_dlg_proc) {
+        return if ps_lease_fail_init(tok, hwnd, ERROR_INVALID_PARAMETER) { .Handled(0u64) } else { .StateUnavailable }
+    }
+    let page_hwnd = Comctl32ExtHost.create_dialog_indirect_param(
+        page_hinst, page_tmpl_va, hwnd, page_dlg_proc, page_psp, page_unicode,
+    )
+    let .Some(gone_after) = ps_lease_ended_or_gone(tok, hwnd) else { return .StateUnavailable }
+    if gone_after {
+        if page_hwnd != 0u64 && Comctl32ExtHost.is_window(page_hwnd) {
+            let _ = Comctl32ExtHost.destroy_window(page_hwnd)
+        }
+        return .Handled(0u64)
+    }
+    if page_hwnd == 0u64 || !Comctl32ExtHost.is_window(page_hwnd) {
+        return if ps_lease_fail_init(tok, hwnd, 0u32) { .Handled(0u64) } else { .StateUnavailable }
+    }
+    let .Some(state2) = Comctl32ExtStateLease.take() else { return .StateUnavailable }
+    let area = match find_sheet_by_token(state2, tok) {
+        .Some(i) => {
+            state2.active_sheets[i].page_hwnd = page_hwnd
+            state2.active_sheets[i].page_area
+        }
+        .None => area0
+    }
+    Comctl32ExtStateLease.put(move state2)
+
+    let _ = Comctl32ExtHost.move_window(
+        page_hwnd, area.left, area.top, max_i32(area.right - area.left, 40), max_i32(area.bottom - area.top, 40), false,
+    )
+    let _ = Comctl32ExtHost.show_window(page_hwnd, SW_SHOW)
+    let .Some(_) = ps_lease_send_notify(tok, hwnd, PSN_SETACTIVE, 0i64) else { return .StateUnavailable }
+    let .Some(gone_end) = ps_lease_ended_or_gone(tok, hwnd) else { return .StateUnavailable }
+    if gone_end { return .Handled(0u64) }
+
+    let ok_btn = Comctl32ExtHost.get_dlg_item(hwnd, IDOK)
+    if ok_btn != 0u64 {
+        let _ = Comctl32ExtHost.set_focus(ok_btn)
+        return .Handled(0u64)
+    }
+    .Handled(1u64)
+}
+
+priv fn sheet_dialog_proc_unlocked(
+    hwnd: u64,
+    msg: u32,
+    wparam: u64,
+    lparam: u64,
+) -> Comctl32ExtUnlockedResult needs { port_guest_mem.GuestMemSys, Comctl32ExtHost, Comctl32ExtStateLease } {
+    if msg == WM_INITDIALOG {
+        let .Some(state) = Comctl32ExtStateLease.take() else { return .StateUnavailable }
+        let ok = match find_sheet_by_token(state, lparam) {
+            .Some(i) => state.active_sheets[i].hwnd == 0u64
+            .None => false
+        }
+        Comctl32ExtStateLease.put(move state)
+        if !ok { return .Handled(0u64) }
+        return ps_lease_init_dialog(lparam, hwnd)
+    }
+    if msg == WM_DESTROY {
+        let .Some(state) = Comctl32ExtStateLease.take() else { return .StateUnavailable }
+        let page_hwnd = 0u64
+        if find_sheet_by_hwnd(state, hwnd) is .Some(i) {
+            state.active_sheets[i].hwnd = 0u64
+            page_hwnd = state.active_sheets[i].page_hwnd
+            state.active_sheets[i].page_hwnd = 0u64
+        }
+        Comctl32ExtStateLease.put(move state)
+        if page_hwnd != 0u64 && Comctl32ExtHost.is_window(page_hwnd) {
+            let _ = Comctl32ExtHost.destroy_window(page_hwnd)
+        }
+        return .Handled(0u64)
+    }
+    if msg == WM_CLOSE || msg == WM_COMMAND || msg == PSM_APPLY || msg == PSM_PRESSBUTTON {
+        let .Some(state) = Comctl32ExtStateLease.take() else { return .StateUnavailable }
+        let .Some(idx) = find_sheet_by_hwnd(state, hwnd) else {
+            Comctl32ExtStateLease.put(move state)
+            return .Handled(0u64)
+        }
+        if state.active_sheets[idx].ended {
+            Comctl32ExtStateLease.put(move state)
+            return .Handled(1u64)
+        }
+        if state.active_sheets[idx].busy {
+            Comctl32ExtStateLease.put(move state)
+            if msg == WM_CLOSE || msg == WM_COMMAND || msg == PSM_PRESSBUTTON {
+                let _ = Comctl32ExtHost.post_message_w(hwnd, msg, wparam, lparam)
+            }
+            let _ = Comctl32ExtHost.set_window_long_ptr_w(hwnd, DWLP_MSGRESULT, 0i64)
+            return .Handled(1u64)
+        }
+        let tok = state.active_sheets[idx].token
+        let no_apply = state.active_sheets[idx].no_apply
+        let page = state.active_sheets[idx].page_hwnd
+        let uni = state.active_sheets[idx].page_unicode
+        state.active_sheets[idx].busy = true
+        Comctl32ExtStateLease.put(move state)
+
+        let ok_flow = true
+        if msg == WM_CLOSE {
+            ok_flow = ps_lease_cancel(tok, hwnd, true)
+        } else if msg == PSM_APPLY {
+            match ps_lease_apply_page(tok, hwnd, false) {
+                .Some(applied) => {
+                    let _ = Comctl32ExtHost.set_window_long_ptr_w(hwnd, DWLP_MSGRESULT, if applied { 1i64 } else { 0i64 })
+                }
+                .None => { ok_flow = false }
+            }
+        } else if msg == PSM_PRESSBUTTON {
+            if wparam == PSBTN_OK {
+                ok_flow = ps_lease_apply_page(tok, hwnd, true).is_some()
+            } else if wparam == PSBTN_APPLYNOW && !no_apply {
+                ok_flow = ps_lease_apply_page(tok, hwnd, false).is_some()
+            } else if wparam == PSBTN_CANCEL {
+                ok_flow = ps_lease_cancel(tok, hwnd, false)
+            }
+            if ok_flow { let _ = Comctl32ExtHost.set_window_long_ptr_w(hwnd, DWLP_MSGRESULT, 1i64) }
+        } else {
+            let cid = low_u16(wparam).to_i32()
+            let code = low_u16(wparam >> 16u64)
+            if code == 0u16 && cid == IDOK {
+                ok_flow = ps_lease_apply_page(tok, hwnd, true).is_some()
+            } else if code == 0u16 && cid == IDC_APPLY_BUTTON {
+                if !no_apply { ok_flow = ps_lease_apply_page(tok, hwnd, false).is_some() }
+            } else if code == 0u16 && cid == IDCANCEL {
+                ok_flow = ps_lease_cancel(tok, hwnd, false)
+            } else if page != 0u64 && Comctl32ExtHost.is_window(page) {
+                if uni {
+                    let _ = Comctl32ExtHost.send_message_w(page, WM_COMMAND, wparam, lparam)
+                } else {
+                    let _ = Comctl32ExtHost.send_message_a(page, WM_COMMAND, wparam, lparam)
+                }
+            }
+        }
+        if !ok_flow { return .StateUnavailable }
+        let .Some(state2) = Comctl32ExtStateLease.take() else { return .StateUnavailable }
+        if find_sheet_by_token(state2, tok) is .Some(j) { state2.active_sheets[j].busy = false }
+        Comctl32ExtStateLease.put(move state2)
+        return .Handled(1u64)
+    }
+    .Fallback
+}
+
+priv struct PreparedSheet {
+    hwnd_parent: u64
+    h_instance: u64
+    no_apply: bool
+    sheet_unicode: bool
+    page_unicode: bool
+    sheet_cb: u64
+    page_hinst: u64
+    page_dlg_proc: u64
+    page_cb: u64
+    has_page_cb: bool
+    consumed: PropSheetPageRecord
+    page_tmpl_va: u64
+    sheet_tmpl_va: u64
+    page_title_units: Vec<u16>
+    page_area: Rect
+}
+
+priv fn ps_prepare_locked(
+    mut state: Comctl32ExtState,
+    lppsh: u64,
+    sheet_unicode: bool,
+) -> Option<PreparedSheet> needs { port_guest_mem.GuestMemSys, Comctl32ExtHost } {
+    if lppsh == 0u64 { set_last_error(ERROR_INVALID_PARAMETER); return .None }
+    if !can_read_guest(lppsh, 4u64) { set_last_error(ERROR_NOACCESS); return .None }
+    let dw_size = rd_u32(lppsh).to_u64()
+    if dw_size != PROPSHEETHEADER_V1_SIZE && dw_size != PROPSHEETHEADER_V2_SIZE {
+        set_last_error(ERROR_INVALID_PARAMETER); return .None
+    }
+    if !can_read_guest(lppsh, dw_size) { set_last_error(ERROR_NOACCESS); return .None }
+    let dw_flags = rd_u32(lppsh + 0x04u64)
+    let hwnd_parent = rd_u64(lppsh + 0x08u64)
+    let h_instance = rd_u64(lppsh + 0x10u64)
+    let psz_caption = rd_u64(lppsh + 0x20u64)
+    let n_pages = rd_u32(lppsh + 0x28u64)
+    let n_start_page = rd_u32(lppsh + 0x30u64)
+    let phpage = rd_u64(lppsh + 0x38u64)
+    let pfn_callback = rd_u64(lppsh + 0x40u64)
+    if (dw_flags & (SUPPORTED_PSH_FLAGS ^ 0xFFFF_FFFFu32)) != 0u32 {
+        set_last_error(ERROR_NOT_SUPPORTED); return .None
+    }
+    if hwnd_parent != 0u64 && !Comctl32ExtHost.is_window(hwnd_parent) {
+        set_last_error(ERROR_INVALID_WINDOW_HANDLE); return .None
+    }
+    if n_pages == 0u32 || n_start_page != 0u32 || phpage == 0u64 {
+        set_last_error(ERROR_INVALID_PARAMETER); return .None
+    }
+    if n_pages != 1u32 { set_last_error(ERROR_NOT_SUPPORTED); return .None }
+    if !can_read_guest(phpage, 8u64) { set_last_error(ERROR_NOACCESS); return .None }
+    let hpage = rd_u64(phpage)
+    if hpage == 0u64 { set_last_error(ERROR_INVALID_PARAMETER); return .None }
+    let sheet_cb = if (dw_flags & PSH_USECALLBACK) != 0u32 { pfn_callback } else { 0u64 }
+    if sheet_cb != 0u64 && !Comctl32ExtHost.is_valid_callback(sheet_cb) {
+        set_last_error(ERROR_INVALID_PARAMETER); return .None
+    }
+    let sheet_caption = match ps_resolve_caption(mut state, h_instance, psz_caption, dw_flags, sheet_unicode) {
+        .Ok(c) => move c
+        .Err(code) => { set_last_error(code); return .None }
+    }
+    let .Some(raw_h) = untag_handle(hpage, PROPPAGE_HANDLE_TAG) else {
+        set_last_error(ERROR_INVALID_HANDLE); return .None
+    }
+    let .Some(peek) = state.prop_pages.get(raw_h) else {
+        set_last_error(ERROR_INVALID_HANDLE); return .None
+    }
+    let page_unicode = peek.unicode
+    let page_head = read_psp_head(peek.raw_psp_va)
+    if page_unicode != sheet_unicode || (page_head.dw_flags & (SUPPORTED_PSP_FLAGS ^ 0xFFFF_FFFFu32)) != 0u32 {
+        set_last_error(ERROR_NOT_SUPPORTED); return .None
+    }
+    if page_head.pfn_dlg_proc != 0u64 && !Comctl32ExtHost.is_valid_dialog_proc(page_head.pfn_dlg_proc) {
+        set_last_error(ERROR_INVALID_PARAMETER); return .None
+    }
+    let page_cb = if (page_head.dw_flags & PSP_USECALLBACK) != 0u32 { page_head.pfn_callback } else { 0u64 }
+    if page_cb != 0u64 && !Comctl32ExtHost.is_valid_callback(page_cb) {
+        set_last_error(ERROR_INVALID_PARAMETER); return .None
+    }
+    let has_driver = sheet_cb != 0u64 || page_head.pfn_dlg_proc != 0u64 || Comctl32ExtHost.has_modal_driver()
+    if !Comctl32ExtHost.can_invoke_guest() || (!Comctl32ExtHost.is_interactive() && !has_driver) {
+        set_last_error(ERROR_REQUIRES_INTERACTIVE_WINDOWSTATION); return .None
+    }
+    let normalized = match ps_load_page_template(page_head, page_unicode) {
+        .Ok(t) => move t
+        .Err(code) => { set_last_error(code); return .None }
+    }
+    let page_title = ps_resolve_page_title(mut state, page_head, page_unicode, normalized.title)
+    let page_title_units = win32_rt_base.utf8_to_utf16_units(page_title)
+    let consumed = match try state.prop_pages.close(raw_h) {
+        .Ok(.Destroyed { value, .. }) => value
+        _ => { set_last_error(ERROR_INVALID_HANDLE); return .None }
+    }
+    let page_tmpl_va = heap_alloc_bytes(mut state, normalized.bytes.view_of())
+    init_common_controls_v6(state)
+    let no_apply = (dw_flags & PSH_NOAPPLYNOW) != 0u32
+    let sheet_tmpl_va = 0u64
+    let page_area = Rect { left: 0, top: 0, right: 0, bottom: 0 }
+    if page_tmpl_va != 0u64 {
+        let (sheet_words, area) = build_sheet_template(sheet_caption, normalized.cx, normalized.cy, no_apply)
+        sheet_tmpl_va = tb_alloc_units_raw(mut state, sheet_words.view_of())
+        page_area = area
+    }
+    .Some(PreparedSheet {
+        hwnd_parent, h_instance, no_apply, sheet_unicode, page_unicode, sheet_cb,
+        page_hinst: page_head.h_instance, page_dlg_proc: page_head.pfn_dlg_proc,
+        page_cb, has_page_cb: page_cb != 0u64, consumed, page_tmpl_va, sheet_tmpl_va,
+        page_title_units: move page_title_units, page_area,
+    })
+}
+
+priv fn property_sheet_unlocked(
+    lppsh: u64,
+    sheet_unicode: bool,
+) -> Comctl32ExtUnlockedResult needs { port_guest_mem.GuestMemSys, Comctl32ExtHost, Comctl32ExtStateLease } {
+    let .Some(state) = Comctl32ExtStateLease.take() else { return .StateUnavailable }
+    let prep_opt: Option<PreparedSheet> = if state.destroyed {
+        set_last_error(ERROR_INVALID_PARAMETER)
+        .None
+    } else {
+        ps_prepare_locked(mut state, lppsh, sheet_unicode)
+    }
+    Comctl32ExtStateLease.put(move state)
+    let .Some(p) = prep_opt else { return .Handled((-1i64).cast_unsigned()) }
+    if p.page_tmpl_va == 0u64 || p.sheet_tmpl_va == 0u64 {
+        let _ = ps_lease_free_va(p.sheet_tmpl_va)
+        let _ = ps_lease_free_va(p.page_tmpl_va)
+        let _ = ps_lease_release_page(p.consumed, p.has_page_cb, p.page_cb)
+        return .Handled((-1i64).cast_unsigned())
+    }
+    if p.sheet_cb != 0u64 {
+        if !Comctl32ExtHost.is_valid_callback(p.sheet_cb) || !Comctl32ExtHost.can_invoke_guest() {
+            let _ = ps_lease_free_va(p.sheet_tmpl_va)
+            let _ = ps_lease_free_va(p.page_tmpl_va)
+            let _ = ps_lease_release_page(p.consumed, p.has_page_cb, p.page_cb)
+            set_last_error(ERROR_INVALID_PARAMETER)
+            return .Handled((-1i64).cast_unsigned())
+        }
+        let _ = Comctl32ExtHost.call_guest(
+            p.sheet_cb, 0u64, PSCB_PRECREATE.to_u64(), p.sheet_tmpl_va, 0u64, 0u64, 0u64, 0u64, 0u64,
+        )
+        if p.hwnd_parent != 0u64 && !Comctl32ExtHost.is_window(p.hwnd_parent) {
+            let _ = ps_lease_free_va(p.sheet_tmpl_va)
+            let _ = ps_lease_free_va(p.page_tmpl_va)
+            let _ = ps_lease_release_page(p.consumed, p.has_page_cb, p.page_cb)
+            set_last_error(ERROR_INVALID_WINDOW_HANDLE)
+            return .Handled((-1i64).cast_unsigned())
+        }
+    }
+    let .Some(state2) = Comctl32ExtStateLease.take() else { return .StateUnavailable }
+    let tok = state2.next_sheet_token
+    state2.next_sheet_token += 1u64
+    state2.active_sheets.push(SheetSession {
+        token: tok, hwnd: 0u64, page_hwnd: 0u64, h_instance: p.h_instance,
+        no_apply: p.no_apply, page_unicode: p.page_unicode, sheet_callback: p.sheet_cb,
+        page_h_instance: p.page_hinst, page_dlg_proc: p.page_dlg_proc,
+        page_callback: p.page_cb, page_psp_va: p.consumed.raw_psp_va,
+        page_tmpl_va: p.page_tmpl_va, page_title_units: move p.page_title_units,
+        page_area: p.page_area, busy: false, ended: false, failed: false,
+        restart_result: 0i64, result: 0i64, error: 0u32,
+    })
+    let proc = internal_cb_va(state2, CB_SLOT_SHEET_DLGPROC)
+    Comctl32ExtHost.register_native_va(proc)
+    Comctl32ExtStateLease.put(move state2)
+
+    let dlg_res = Comctl32ExtHost.dialog_box_indirect_param(
+        0u64, p.sheet_tmpl_va, p.hwnd_parent, proc, tok, p.sheet_unicode,
+    )
+
+    let .Some(state3) = Comctl32ExtStateLease.take() else { return .StateUnavailable }
+    let session_err = 0u32
+    let session_failed = false
+    let session_result = 0i64
+    let leftover_page = 0u64
+    if pop_sheet_by_token(mut state3, tok) is .Some(sess) {
+        session_err = sess.error
+        session_failed = sess.failed
+        session_result = sess.result
+        leftover_page = sess.page_hwnd
+    }
+    Comctl32ExtStateLease.put(move state3)
+
+    if leftover_page != 0u64 && Comctl32ExtHost.is_window(leftover_page) {
+        let _ = Comctl32ExtHost.destroy_window(leftover_page)
+    }
+    if !ps_lease_release_page(p.consumed, p.has_page_cb, p.page_cb) { return .StateUnavailable }
+    let _ = ps_lease_free_va(p.sheet_tmpl_va)
+    let _ = ps_lease_free_va(p.page_tmpl_va)
+
+    if session_err != 0u32 {
+        set_last_error(session_err)
+        return .Handled((-1i64).cast_unsigned())
+    }
+    if session_failed || dlg_res == -1i64 { return .Handled((-1i64).cast_unsigned()) }
+    .Handled(session_result.cast_unsigned())
+}

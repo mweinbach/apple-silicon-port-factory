@@ -1,0 +1,699 @@
+// SPDX-License-Identifier: MIT OR Apache-2.0
+/// Wave 25-3A host-bridge helpers for `win32_shard_user32`.
+///
+/// Every item uses the `wbw25_` / `WBW25_` prefix so sibling helper files
+/// (`wb_`, `wb_v2_`, `wb_w2f_`, `wb3b_`, `wb3f_`) never collide.
+///
+/// Reserved shared-handle `kind` IDs (`0x4750_101C..=0x4750_102F`) sit inside
+/// `wuser32`'s `0x4750_1010..=0x4750_107F` range with zero raw hex literals at
+/// `0x1701..0x1704` call sites and zero `provide` inside `sh.with`.
+namespace win32_shard_user32
+
+priv const WBW25_SHK_WIN_CLASS_ATOM: u64 = 0x4750_101Cu64
+priv const WBW25_SHK_CLASS_MAX_ATOM: u64 = 0x4750_101Du64
+priv const WBW25_SHK_EXTRA_USER_PEAK: u64 = 0x4750_101Eu64
+priv const WBW25_SHK_LAST_ACTIVE_POPUP: u64 = 0x4750_101Fu64
+priv const WBW25_SHK_DESTROYING: u64 = 0x4750_1020u64
+priv const WBW25_SHK_GDI_PEAK: u64 = 0x4750_1021u64
+// Read-only consumer of `win32_shard_win32u` `W2D_SHK_UGA_COUNTS` (`ab6d84390`):
+// `r0 = (dcs << 32) | bmps`, `r1 = (brushes+pens << 32) | fonts`.
+priv const WBW25_SHK_W2D_UGA_COUNTS: u64 = 0x2504_00C0u64
+
+priv const WBW25_WM_DESTROY: u64 = 0x0002u64
+priv const WBW25_WM_ACTIVATE: u64 = 0x0006u64
+priv const WBW25_WM_NCDESTROY: u64 = 0x0082u64
+
+priv const WBW25_WS_CHILD: u32 = 0x4000_0000u32
+priv const WBW25_WM_PAINT: u64 = 0x000Fu64
+priv const WBW25_GW_HWNDNEXT: u64 = 2u64
+priv const WBW25_GW_OWNER: u64 = 4u64
+priv const WBW25_GW_CHILD: u64 = 5u64
+priv const WBW25_ERR_ACCESS_DENIED: u32 = 5u32
+priv const WBW25_GMEM_DDESHARE: u32 = 0x2002u32 // GMEM_DDESHARE | GMEM_MOVEABLE
+priv const WBW25_T4S_JOB_ALLOWS_HANDLE: u64 = 0x6Eu64
+priv const WBW25_T4S_METER: u64 = 0xB9u64
+priv const WBW25_METER_QUERY_FLAG: u16 = 2u16
+priv const WBW25_ATOM_BASE: u32 = 0xC000u32
+priv const WBW25_ATOM_MAX_SCAN: u32 = 2048u32
+priv const WBW25_ATOM_MISS_LIMIT: u32 = 64u32
+
+priv struct Wbw25ClassInfo {
+    atom: u16
+    flags: u16
+    style: u32
+    wndproc: u64
+    cls_extra: i32
+    wnd_extra: i32
+    instance: u64
+    icon: u64
+    cursor: u64
+    background: u64
+    window_count: u64
+    name: str
+}
+
+/// Only report `true` for the TEB-less host UI main thread, not the primary
+/// guest thread (which owns a valid TEB and needs `SetLastError` and normal
+/// control execution).
+priv fn wbw25_is_main_thread() -> bool needs {
+    port_guest_mem.GuestMemSys,
+    port_wave_abi.WaveHostSys,
+} {
+    match wb_pid_tid() {
+        .Some((_, _, m)) => m && win32_rt_base.tls_get_teb() == 0u64
+        .None => false
+    }
+}
+
+/// Match Win32/Rust `desktop_handle_allowed`: only the session desktop window
+/// is gated by `JOB_OBJECT_UILIMIT_HANDLES` (`0x1903:0x6E`), setting
+/// `ERROR_ACCESS_DENIED` on refusal and preserving `LastError` otherwise.
+priv fn wbw25_desktop_allowed(
+    sh: std.sync.Shared<port_wave_abi.ShardPkgTable>,
+    hwnd: u64,
+) -> bool needs {
+    port_guest_mem.GuestMemSys,
+    port_wave_abi.WaveHostSys,
+} {
+    let saved = win32_rt_base.tls_get_last_error()
+    if hwnd == 0u64 || hwnd == WB_W2F_HWND_MESSAGE {
+        let _ = sh
+        return true
+    }
+    let desk = wb_desktop_hwnd()
+    if hwnd == desk && desk != 0u64 {
+        let allowed = match wb3b_comp_ok(WBW25_T4S_JOB_ALLOWS_HANDLE, 0u16, [hwnd]) {
+            .Some(v) => v != 0u64
+            .None => true
+        }
+        if allowed {
+            win32_rt_base.tls_set_last_error(saved)
+            return true
+        }
+        wb3b_set_le(WBW25_ERR_ACCESS_DENIED)
+        return false
+    }
+    let (wtid, _) = wb_window_tid_pid(hwnd)
+    if wtid != 0u32 && !wb_v2_same_desktop(sh, wb_w2f_cur_tid(), wtid) {
+        wb3b_set_le(WBW25_ERR_ACCESS_DENIED)
+        return false
+    }
+    win32_rt_base.tls_set_last_error(saved)
+    true
+}
+
+priv fn wbw25_window_style(hwnd: u64) -> u32 needs {
+    port_guest_mem.GuestMemSys,
+    port_wave_abi.WaveHostSys,
+} {
+    wb_lo32(wb_fwd2(port_wave_abi.WAVE_OP_USER32_WINDOW_QUERY, 3u64, hwnd, wb_i32(-16i32)) ?? 0u64)
+}
+
+priv fn wbw25_lookup_class_raw(
+    by_name: bool,
+    atom: u16,
+    name: str,
+) -> Option<Wbw25ClassInfo> needs {
+    port_guest_mem.GuestMemSys,
+    port_wave_abi.WaveHostSys,
+} {
+    if by_name && (name.is_empty() || name.len() > 1024u64) { return .None }
+    if !by_name && atom == 0u16 { return .None }
+    let in_vec: Vec<u8> = if by_name { std.bytes.of_str(name) } else { [] }
+    let in_view = in_vec.view_of()
+    let cap: u64 = 256u64
+    for _ in 0u64..3u64 {
+        let buf = Vec.zeroed_u8(cap)
+        let req = port_wave_abi.WaveHostReq.for_op(port_wave_abi.WAVE_OP_USER32_CLASS_OP)
+        req.subop = 8u64
+        req.a0 = if by_name { 1u64 } else { 0u64 }
+        req.a1 = if by_name { 0u64 } else { atom.to_u64() }
+        let rep = port_wave_abi.WaveHostRep.zero()
+        let rc = port_wave_abi.host_call_bufs(mut req, mut rep, in_view, mut buf.view_of_mut())
+        if rc == port_wave_abi.WAVE_HOST_BUFFER_TOO_SMALL {
+            let need = rep.out_len.to_u64()
+            if need <= cap || need > 4096u64 { return .None }
+            cap = need
+            continue
+        }
+        if rc != port_wave_abi.WAVE_HOST_OK { return .None }
+        let n = rep.out_len.to_u64()
+        if n < 64u64 || n > cap { return .None }
+        let dv = buf.view_of()
+        let cname_bytes = buf.slice(64u64, n)
+        let cname = (try std.text.from_utf8(cname_bytes)).ok() ?? ""
+        return .Some(Wbw25ClassInfo {
+            atom: std.bytes.load_u16_le(dv, 0u64)
+            flags: std.bytes.load_u16_le(dv, 2u64)
+            style: std.bytes.load_u32_le(dv, 4u64)
+            wndproc: std.bytes.load_u64_le(dv, 8u64)
+            cls_extra: std.bytes.load_u32_le(dv, 16u64).cast_signed()
+            wnd_extra: std.bytes.load_u32_le(dv, 20u64).cast_signed()
+            instance: std.bytes.load_u64_le(dv, 24u64)
+            icon: std.bytes.load_u64_le(dv, 32u64)
+            cursor: std.bytes.load_u64_le(dv, 40u64)
+            background: std.bytes.load_u64_le(dv, 48u64)
+            window_count: std.bytes.load_u64_le(dv, 56u64)
+            name: move cname
+        })
+    }
+    .None
+}
+
+priv fn wbw25_scan_children_for(
+    parent: u64,
+    target: u64,
+    mut queue: Vec<u64>,
+    mut seen: Set<u64>,
+) -> Option<u64> needs {
+    port_guest_mem.GuestMemSys,
+    port_wave_abi.WaveHostSys,
+} {
+    let cur: u64 = 0u64
+    for _ in 0u64..1024u64 {
+        let next = wb_fwd4(port_wave_abi.WAVE_OP_USER32_WINDOW_QUERY, 18u64, parent, cur, 0u64, 0u64) ?? 0u64
+        if next == 0u64 || next == cur { break }
+        if next == target { return .Some(cur) }
+        if seen.len() < 1024u64 && seen.insert(next) {
+            queue.push(next)
+        }
+        cur = next
+    }
+    .None
+}
+
+priv fn wbw25_find_parent_and_prev(hwnd: u64) -> Option<(u64, u64)> needs {
+    port_guest_mem.GuestMemSys,
+    port_wave_abi.WaveHostSys,
+} {
+    let queue: Vec<u64> = []
+    let seen: Set<u64> = Set.new()
+    if wbw25_scan_children_for(0u64, hwnd, mut queue, mut seen) is .Some(prev) {
+        return .Some((0u64, prev))
+    }
+    if wbw25_scan_children_for(WB_HWND_MESSAGE, hwnd, mut queue, mut seen) is .Some(prev) {
+        return .Some((WB_HWND_MESSAGE, prev))
+    }
+    let desk = wb_desktop_hwnd()
+    if desk != 0u64 {
+        if wbw25_scan_children_for(desk, hwnd, mut queue, mut seen) is .Some(prev) {
+            return .Some((desk, prev))
+        }
+    }
+    let head: u64 = 0u64
+    while head < queue.len() && head < 1024u64 {
+        let cand = queue[head]
+        head += 1u64
+        if wbw25_scan_children_for(cand, hwnd, mut queue, mut seen) is .Some(prev) {
+            return .Some((cand, prev))
+        }
+    }
+    .None
+}
+
+priv fn wbw25_window_matches_atom(
+    raw_parent: u64,
+    prev_sib: u64,
+    hwnd: u64,
+    atom: u16,
+) -> bool needs {
+    port_guest_mem.GuestMemSys,
+    port_wave_abi.WaveHostSys,
+} {
+    wb_fwd4(port_wave_abi.WAVE_OP_USER32_WINDOW_QUERY, 18u64, raw_parent, prev_sib, atom.to_u64(), 0u64)
+        == .Some(hwnd)
+}
+
+/// Resolve `hwnd`'s UGA window class directly via `0x0C04:8` + `0x0C02:18`
+/// without calling `user32.dll!GetClassNameW` (which recurses into `window_info`).
+priv fn wbw25_window_class(hwnd: u64) -> Option<Wbw25ClassInfo> needs {
+    port_guest_mem.GuestMemSys,
+    port_wave_abi.WaveHostSys,
+} {
+    let saved = win32_rt_base.tls_get_last_error()
+    defer win32_rt_base.tls_set_last_error(saved)
+    let desk = wb_desktop_hwnd()
+    if hwnd == 0u64 || hwnd == WB_HWND_MESSAGE || (desk != 0u64 && hwnd == desk) {
+        return .None
+    }
+    if wb_v2_sh_get_u64(WBW25_SHK_WIN_CLASS_ATOM, hwnd) is .Some(cached) {
+        let ca = (cached & 0xFFFFu64).to_u16()
+        if ca != 0u16 && wb_is_window(hwnd) {
+            if wbw25_lookup_class_raw(false, ca, "") is .Some(info) {
+                if info.window_count > 0u64 { return .Some(move info) }
+            }
+        }
+        wb_v2_sh_rem(WBW25_SHK_WIN_CLASS_ATOM, hwnd)
+    }
+    let (raw_parent, prev_sib) = wbw25_find_parent_and_prev(hwnd)?
+    let predefined: [u16; 5] = [32768u16, 32769u16, 32770u16, 32771u16, 32772u16]
+    for i in 0u64..predefined.len() {
+        let a = predefined[i]
+        if wbw25_lookup_class_raw(false, a, "") is .Some(info) {
+            if info.window_count > 0u64 && wbw25_window_matches_atom(raw_parent, prev_sib, hwnd, a) {
+                wb_v2_sh_set_u64(WBW25_SHK_WIN_CLASS_ATOM, hwnd, a.to_u64())
+                return .Some(move info)
+            }
+        }
+    }
+    let prev_max = (wb_v2_sh_get_u64(WBW25_SHK_CLASS_MAX_ATOM, 0u64) ?? WBW25_ATOM_BASE.to_u64()).to_u32()
+    let max_seen = if prev_max < WBW25_ATOM_BASE { WBW25_ATOM_BASE } else { prev_max }
+    let new_max = max_seen
+    let misses: u32 = 0u32
+    for step in 0u32..WBW25_ATOM_MAX_SCAN {
+        let cur = WBW25_ATOM_BASE + step
+        if cur > 0xFFFFu32 { break }
+        if cur > max_seen && misses >= WBW25_ATOM_MISS_LIMIT { break }
+        let a = cur.to_u16()
+        match wbw25_lookup_class_raw(false, a, "") {
+            .Some(info) => {
+                misses = 0u32
+                if cur > new_max { new_max = cur }
+                if info.window_count > 0u64 && wbw25_window_matches_atom(raw_parent, prev_sib, hwnd, a) {
+                    if new_max > max_seen {
+                        wb_v2_sh_set_u64(WBW25_SHK_CLASS_MAX_ATOM, 0u64, new_max.to_u64())
+                    }
+                    wb_v2_sh_set_u64(WBW25_SHK_WIN_CLASS_ATOM, hwnd, a.to_u64())
+                    return .Some(move info)
+                }
+            }
+            .None => {
+                misses += 1u32
+            }
+        }
+    }
+    if new_max > max_seen {
+        wb_v2_sh_set_u64(WBW25_SHK_CLASS_MAX_ATOM, 0u64, new_max.to_u64())
+    }
+    .None
+}
+
+priv fn wbw25_uga_class_info(hwnd: u64) -> Option<win32_user32_core.HostClassInfo> needs {
+    port_guest_mem.GuestMemSys,
+    port_wave_abi.WaveHostSys,
+} {
+    let c = wbw25_window_class(hwnd)?
+    .Some(win32_user32_core.HostClassInfo {
+        style: c.style
+        wndproc: c.wndproc
+        cls_extra: c.cls_extra
+        wnd_extra: c.wnd_extra
+        instance: c.instance
+        icon: c.icon
+        icon_sm: 0u64
+        cursor: c.cursor
+        background: c.background
+        menu_name: 0u64
+        atom: c.atom
+    })
+}
+
+priv fn wbw25_class_has_windows(atom: u16, name: str) -> Option<bool> needs {
+    port_guest_mem.GuestMemSys,
+    port_wave_abi.WaveHostSys,
+} {
+    let saved = win32_rt_base.tls_get_last_error()
+    defer win32_rt_base.tls_set_last_error(saved)
+    let hit: Option<Wbw25ClassInfo> = if !name.is_empty() {
+        wbw25_lookup_class_raw(true, 0u16, name)
+    } else if atom != 0u16 {
+        wbw25_lookup_class_raw(false, atom, "")
+    } else {
+        .None
+    }
+    match hit {
+        .Some(c) => .Some(c.window_count > 0u64)
+        .None => .None
+    }
+}
+
+priv fn wbw25_top_level_windows() -> Vec<u64> needs {
+    port_guest_mem.GuestMemSys,
+    port_wave_abi.WaveHostSys,
+} {
+    let saved = win32_rt_base.tls_get_last_error()
+    defer win32_rt_base.tls_set_last_error(saved)
+    let out: Vec<u64> = []
+    let cur = wb_fwd1(port_wave_abi.WAVE_OP_USER32_WINDOW_QUERY, 12u64, 0u64) ?? 0u64
+    for _ in 0u64..1024u64 {
+        if cur == 0u64 || !wb_is_window(cur) || out.contains(cur) { break }
+        if (wbw25_window_style(cur) & WBW25_WS_CHILD) == 0u32 { out.push(cur) }
+        let next = wb_fwd2(port_wave_abi.WAVE_OP_USER32_WINDOW_QUERY, 11u64, cur, WBW25_GW_HWNDNEXT) ?? 0u64
+        if next == cur { break }
+        cur = next
+    }
+    // Include any non-WS_CHILD windows stored under an owner's UGA parent list.
+    let queue: Vec<u64> = []
+    wb_uga_append_children(0u64, mut queue, true)
+    let head: u64 = 0u64
+    while head < queue.len() && head < 1024u64 {
+        let h = queue[head]
+        head += 1u64
+        if (wbw25_window_style(h) & WBW25_WS_CHILD) == 0u32 {
+            if !out.contains(h) { out.push(h) }
+        }
+        let raw_kids: Vec<u64> = []
+        wb_uga_append_children(h, mut raw_kids, true)
+        for i in 0u64..raw_kids.len() {
+            let k = raw_kids[i]
+            if queue.len() < 1024u64 && !queue.contains(k) { queue.push(k) }
+        }
+    }
+    move out
+}
+
+priv fn wbw25_children_of(parent: u64) -> Vec<u64> needs {
+    port_guest_mem.GuestMemSys,
+    port_wave_abi.WaveHostSys,
+} {
+    let saved = win32_rt_base.tls_get_last_error()
+    defer win32_rt_base.tls_set_last_error(saved)
+    let desk = wb_desktop_hwnd()
+    if parent == 0u64 || (desk != 0u64 && parent == desk) {
+        return wbw25_top_level_windows()
+    }
+    let out: Vec<u64> = []
+    let msg_only = parent == WB_HWND_MESSAGE
+    let cur = if msg_only {
+        wb_fwd1(port_wave_abi.WAVE_OP_USER32_WINDOW_QUERY, 12u64, WB_HWND_MESSAGE) ?? 0u64
+    } else {
+        wb_fwd2(port_wave_abi.WAVE_OP_USER32_WINDOW_QUERY, 11u64, parent, WBW25_GW_CHILD) ?? 0u64
+    }
+    for _ in 0u64..1024u64 {
+        if cur == 0u64 || !wb_is_window(cur) || out.contains(cur) { break }
+        if msg_only || (wbw25_window_style(cur) & WBW25_WS_CHILD) != 0u32 {
+            out.push(cur)
+        }
+        let next = wb_fwd2(port_wave_abi.WAVE_OP_USER32_WINDOW_QUERY, 11u64, cur, WBW25_GW_HWNDNEXT) ?? 0u64
+        if next == cur { break }
+        cur = next
+    }
+    let raw: Vec<u64> = []
+    wb_uga_append_children(parent, mut raw, false)
+    for i in 0u64..raw.len() {
+        let h = raw[i]
+        if out.contains(h) { continue }
+        if msg_only || (wbw25_window_style(h) & WBW25_WS_CHILD) != 0u32 {
+            out.push(h)
+        }
+    }
+    move out
+}
+
+priv fn wbw25_is_core_window(hwnd: u64) -> Option<bool> needs {
+    port_guest_mem.GuestMemSys,
+    port_wave_abi.WaveHostSys,
+} {
+    if !wb_is_window(hwnd) { return .None }
+    let saved = win32_rt_base.tls_get_last_error()
+    defer win32_rt_base.tls_set_last_error(saved)
+    let cur = hwnd
+    let seen: Set<u64> = Set.new()
+    for _ in 0u64..64u64 {
+        if cur == 0u64 || !seen.insert(cur) { break }
+        if wb_v2_sh_get_u64(WB_SHK_U32_CORE_WIN, cur).is_some() {
+            return .Some(true)
+        }
+        if (wbw25_window_style(cur) & WBW25_WS_CHILD) == 0u32 { break }
+        let (p, msg_only) = wb_uga_find_parent(cur)
+        if msg_only || p == 0u64 { break }
+        cur = p
+    }
+    .Some(false)
+}
+
+priv fn wbw25_set_paint_pending(hwnd: u64, pending: bool) needs {
+    port_guest_mem.GuestMemSys,
+    port_wave_abi.WaveHostSys,
+} {
+    let saved = win32_rt_base.tls_get_last_error()
+    defer win32_rt_base.tls_set_last_error(saved)
+    wb_v2_sh_set_u64(WB_SHK_U32_W2F_PAINT_PEND, hwnd, if pending { 1u64 } else { 0u64 })
+    if !wb_is_window(hwnd) { return }
+    let .Some(sc) = wb_scratch_alloc(48u64) else { return }
+    defer wb_scratch_free(sc)
+    if pending {
+        let a: [u64; 5] = [sc.0, hwnd, WBW25_WM_PAINT, WBW25_WM_PAINT, 0u64]
+        if !wb_nz(wb_fwd(port_wave_abi.WAVE_OP_USER32_MSG_PUMP, 0u64, a)) {
+            let _ = wb_fwd4(port_wave_abi.WAVE_OP_USER32_MSG_SEND_POST, 2u64, hwnd, WBW25_WM_PAINT, 0u64, 0u64)
+        }
+    } else {
+        for _ in 0u64..8u64 {
+            let a: [u64; 5] = [sc.0, hwnd, WBW25_WM_PAINT, WBW25_WM_PAINT, 1u64]
+            if !wb_nz(wb_fwd(port_wave_abi.WAVE_OP_USER32_MSG_PUMP, 0u64, a)) { break }
+        }
+    }
+}
+
+priv fn wbw25_owner_of(hwnd: u64) -> u64 needs {
+    port_guest_mem.GuestMemSys,
+    port_wave_abi.WaveHostSys,
+} {
+    let direct = wb_fwd2(port_wave_abi.WAVE_OP_USER32_WINDOW_QUERY, 11u64, hwnd, WBW25_GW_OWNER) ?? 0u64
+    if direct != 0u64 { return direct }
+    match wb_win_snap(hwnd) {
+        .Some(s) => s.owner
+        .None => 0u64
+    }
+}
+
+priv fn wbw25_on_set_active(hwnd: u64) needs {
+    port_guest_mem.GuestMemSys,
+    port_wave_abi.WaveHostSys,
+} {
+    if hwnd == 0u64 || !wb_is_window(hwnd) { return }
+    let saved = win32_rt_base.tls_get_last_error()
+    defer win32_rt_base.tls_set_last_error(saved)
+    let cur = wbw25_owner_of(hwnd)
+    let seen: Set<u64> = Set.new()
+    for _ in 0u64..64u64 {
+        if cur == 0u64 || !seen.insert(cur) { break }
+        wb_v2_sh_set_u64(WBW25_SHK_LAST_ACTIVE_POPUP, cur, hwnd)
+        cur = wbw25_owner_of(cur)
+    }
+}
+
+priv fn wbw25_is_owned_by(hwnd: u64, owner: u64) -> bool needs {
+    port_guest_mem.GuestMemSys,
+    port_wave_abi.WaveHostSys,
+} {
+    let cur = wbw25_owner_of(hwnd)
+    let seen: Set<u64> = Set.new()
+    for _ in 0u64..64u64 {
+        if cur == 0u64 || !seen.insert(cur) { return false }
+        if cur == owner { return true }
+        cur = wbw25_owner_of(cur)
+    }
+    false
+}
+
+priv fn wbw25_last_active_popup(hwnd: u64) -> u64 needs {
+    port_guest_mem.GuestMemSys,
+    port_wave_abi.WaveHostSys,
+} {
+    if !wb_is_window(hwnd) { return 0u64 }
+    let saved = win32_rt_base.tls_get_last_error()
+    defer win32_rt_base.tls_set_last_error(saved)
+    if wb_v2_sh_get_u64(WBW25_SHK_LAST_ACTIVE_POPUP, hwnd) is .Some(p) {
+        if p != 0u64 && wb_is_window(p) && wbw25_is_owned_by(p, hwnd) {
+            return p
+        }
+        wb_v2_sh_rem(WBW25_SHK_LAST_ACTIVE_POPUP, hwnd)
+    }
+    hwnd
+}
+
+priv fn wbw25_extra_user_counts(
+    sh: std.sync.Shared<port_wave_abi.ShardPkgTable>,
+) -> (u32, u32) needs {
+    port_guest_mem.GuestMemSys,
+    port_wave_abi.WaveHostSys,
+} {
+    let from_b: u64 = sh.with { tbl =>
+        match tbl.claim<Vec<win32_user32_b.User32BState>>(SLOT_USER32_B, 0u64) {
+            .Claimed { lease, value } => {
+                let n = if !value.is_empty() {
+                    value[0u64].menus.len() + value[0u64].accelerators.len() + value[0u64].hooks.len()
+                } else {
+                    0u64
+                }
+                tbl.release<Vec<win32_user32_b.User32BState>>(SLOT_USER32_B, move lease, move value)
+                n
+            }
+            .Invalid | .Reentrant | .Contended => 0u64
+        }
+    }
+    let from_c: u64 = sh.with { tbl =>
+        match tbl.claim<Vec<win32_user32_c.User32CState>>(SLOT_USER32_C, 0u64) {
+            .Claimed { lease, value } => {
+                let n = if !value.is_empty() { value[0u64].dwp_batches.len() } else { 0u64 }
+                tbl.release<Vec<win32_user32_c.User32CState>>(SLOT_USER32_C, move lease, move value)
+                n
+            }
+            .Invalid | .Reentrant | .Contended => 0u64
+        }
+    }
+    let from_meter = wb3b_comp_ok(WBW25_T4S_METER, WBW25_METER_QUERY_FLAG, [0u64]) ?? 0u64
+    let live_u64 = std.u64.saturating_add(std.u64.saturating_add(from_b, from_c), from_meter)
+    let live = if live_u64 > std.u32.MAX.to_u64() { std.u32.MAX } else { live_u64.to_u32() }
+    let prev_peak = wb_v2_sh_get_u64(WBW25_SHK_EXTRA_USER_PEAK, 0u64) ?? 0u64
+    let peak_u64 = if live_u64 > prev_peak {
+        wb_v2_sh_set_u64(WBW25_SHK_EXTRA_USER_PEAK, 0u64, live_u64)
+        live_u64
+    } else {
+        prev_peak
+    }
+    let peak = if peak_u64 > std.u32.MAX.to_u64() { std.u32.MAX } else { peak_u64.to_u32() }
+    (live, peak)
+}
+
+priv fn wbw25_send_if_unlocked(
+    sh: std.sync.Shared<port_wave_abi.ShardPkgTable>,
+    hwnd: u64,
+    msg: u64,
+    wp: u64,
+    lp: u64,
+) needs {
+    port_guest_mem.GuestMemSys,
+    port_wave_abi.WaveHostSys,
+} {
+    if hwnd == 0u64 || !wb_is_window(hwnd) { return }
+    let wndproc = wb_fwd2(port_wave_abi.WAVE_OP_USER32_WINDOW_QUERY, 3u64, hwnd, wb_i32(-4i32)) ?? 0u64
+    if wndproc == 0u64 || wb_slot_owned_here(sh, wndproc) { return }
+    let _ = wb_fwd4(port_wave_abi.WAVE_OP_USER32_MSG_SEND_POST, 0u64, hwnd, msg, wp, lp)
+}
+
+priv fn wbw25_send_destroy_tree(
+    sh: std.sync.Shared<port_wave_abi.ShardPkgTable>,
+    hwnd: u64,
+    depth: u32,
+) needs {
+    port_guest_mem.GuestMemSys,
+    port_wave_abi.WaveHostSys,
+} {
+    if depth >= 32u32 || hwnd == 0u64 || !wb_is_window(hwnd) { return }
+    if wb_v2_sh_get_u64(WBW25_SHK_DESTROYING, hwnd).is_some() { return }
+    wb_v2_sh_set_u64(WBW25_SHK_DESTROYING, hwnd, 1u64)
+    wbw25_send_if_unlocked(sh, hwnd, WBW25_WM_DESTROY, 0u64, 0u64)
+    let kids = wbw25_children_of(hwnd)
+    for i in 0u64..kids.len() {
+        wbw25_send_destroy_tree(sh, kids[i], depth + 1u32)
+    }
+    wbw25_send_if_unlocked(sh, hwnd, WBW25_WM_NCDESTROY, 0u64, 0u64)
+}
+
+priv fn wbw25_clear_destroy_marks(hwnd: u64, depth: u32) needs {
+    port_guest_mem.GuestMemSys,
+    port_wave_abi.WaveHostSys,
+} {
+    if depth >= 32u32 || hwnd == 0u64 { return }
+    wb_v2_sh_rem(WBW25_SHK_DESTROYING, hwnd)
+    wb_v2_sh_rem(WBW25_SHK_WIN_CLASS_ATOM, hwnd)
+}
+
+/// Deliver `WM_DESTROY` / `WM_NCDESTROY` down the `WS_CHILD` tree (when the
+/// target window's wndproc slot is not currently claimed on this thread) before
+/// closing `hwnd` in UGA `DestroyWindow`.
+priv fn wbw25_destroy_window(
+    sh: std.sync.Shared<port_wave_abi.ShardPkgTable>,
+    hwnd: u64,
+) -> bool needs {
+    port_guest_mem.GuestMemSys,
+    port_wave_abi.WaveHostSys,
+} {
+    if hwnd == 0u64 || !wb_is_window(hwnd) {
+        return wb_nz(wb_fwd1(port_wave_abi.WAVE_OP_USER32_WINDOW_LIFECYCLE, 2u64, hwnd))
+    }
+    if wb_v2_sh_get_u64(WBW25_SHK_DESTROYING, hwnd).is_some() { return true }
+    let descs = wb_v2_descendants_of(hwnd)
+    wbw25_send_destroy_tree(sh, hwnd, 0u32)
+    let ok = wb_nz(wb_fwd1(port_wave_abi.WAVE_OP_USER32_WINDOW_LIFECYCLE, 2u64, hwnd))
+    wbw25_clear_destroy_marks(hwnd, 0u32)
+    for i in 0u64..descs.len() { wbw25_clear_destroy_marks(descs[i], 0u32) }
+    ok
+}
+
+priv fn wbw25_set_active_window(
+    sh: std.sync.Shared<port_wave_abi.ShardPkgTable>,
+    hwnd: u64,
+) -> Option<u64> needs {
+    port_guest_mem.GuestMemSys,
+    port_wave_abi.WaveHostSys,
+} {
+    let prev = wb_fwd0(port_wave_abi.WAVE_OP_USER32_WINDOW_QUERY, 16u64) ?? 0u64
+    if hwnd == 0u64 {
+        let _ = wb_fwd1(port_wave_abi.WAVE_OP_USER32_WINDOW_MUTATE, 8u64, 0u64)
+        return .Some(prev)
+    }
+    if !wb_is_window(hwnd) { return .None }
+    let _ = wb_fwd1(port_wave_abi.WAVE_OP_USER32_WINDOW_MUTATE, 8u64, hwnd)
+    wbw25_on_set_active(hwnd)
+    if prev != 0u64 && prev != hwnd && wb_is_window(prev) {
+        wbw25_send_if_unlocked(sh, prev, WBW25_WM_ACTIVATE, 0u64, hwnd)
+    }
+    if hwnd != prev {
+        wbw25_send_if_unlocked(sh, hwnd, WBW25_WM_ACTIVATE, 1u64, prev)
+    }
+    .Some(prev)
+}
+
+priv fn wbw25_gdi_gui_counts() -> (u32, u32) needs {
+    port_guest_mem.GuestMemSys,
+    port_wave_abi.WaveHostSys,
+} {
+    let saved = win32_rt_base.tls_get_last_error()
+    defer win32_rt_base.tls_set_last_error(saved)
+    let req = port_wave_abi.WaveHostReq.for_op(port_wave_abi.WAVE_OP_SHARED_HANDLE_LOOKUP)
+    req.a0 = WBW25_SHK_W2D_UGA_COUNTS
+    req.a1 = 0u64
+    let rep = port_wave_abi.WaveHostRep.zero()
+    let cur: u64 = if port_wave_abi.host_call(mut req, mut rep) == port_wave_abi.WAVE_HOST_OK {
+        let dcs = (rep.r0 >> 32u32) & 0xFFFF_FFFFu64
+        let bmps = rep.r0 & 0xFFFF_FFFFu64
+        let bps = (rep.r1 >> 32u32) & 0xFFFF_FFFFu64
+        let fnts = rep.r1 & 0xFFFF_FFFFu64
+        std.u64.saturating_add(std.u64.saturating_add(dcs, bmps), std.u64.saturating_add(bps, fnts))
+    } else {
+        0u64
+    }
+    let prev_peak = wb_v2_sh_get_u64(WBW25_SHK_GDI_PEAK, 0u64) ?? 0u64
+    let peak = if cur > prev_peak {
+        wb_v2_sh_set_u64(WBW25_SHK_GDI_PEAK, 0u64, cur)
+        cur
+    } else {
+        prev_peak
+    }
+    let c32 = if cur > 0xFFFF_FFFFu64 { 0xFFFF_FFFFu32 } else { cur.to_u32() }
+    let p32 = if peak > 0xFFFF_FFFFu64 { 0xFFFF_FFFFu32 } else { peak.to_u32() }
+    (c32, p32)
+}
+
+priv fn wbw25_desktop_has_windows(
+    sh: std.sync.Shared<port_wave_abi.ShardPkgTable>,
+    hdesk: u64,
+) -> i32 needs { port_guest_mem.GuestMemSys, port_wave_abi.WaveHostSys } {
+    if hdesk == 0u64 { return -6i32 }
+    let res: i32 = sh.with { tbl =>
+        match tbl.claim<Vec<win32_user32_b.User32BState>>(SLOT_USER32_B, 0u64) {
+            .Claimed { lease, value } => {
+                let r = if !value.is_empty() {
+                    match win32_user32_b.station_desktop_has_windows(value[0u64], hdesk) {
+                        .Ok(true) => 1i32
+                        .Ok(false) => 0i32
+                        .Err(code) => 0i32 - code.cast_signed()
+                    }
+                } else {
+                    -6i32
+                }
+                tbl.release<Vec<win32_user32_b.User32BState>>(SLOT_USER32_B, move lease, move value)
+                r
+            }
+            .Invalid | .Reentrant | .Contended => -170i32
+        }
+    }
+    if res != -6i32 { return res }
+    let saved = win32_rt_base.tls_get_last_error()
+    let cur = wb_call1(sh, "user32.dll", "GetThreadDesktop", wb_w2f_cur_tid().to_u64()) ?? 0u64
+    win32_rt_base.tls_set_last_error(saved)
+    if cur != 0u64 && hdesk == cur { 1i32 } else { -6i32 }
+}

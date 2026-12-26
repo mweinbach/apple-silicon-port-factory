@@ -30,13 +30,7 @@ priv fn wb_w2f_desktop_allowed(
     sh: std.sync.Shared<port_wave_abi.ShardPkgTable>,
     hwnd: u64,
 ) -> bool needs { port_guest_mem.GuestMemSys, port_wave_abi.WaveHostSys } {
-    if hwnd == 0u64 { return false }
-    let saved = win32_rt_base.tls_get_last_error()
-    defer win32_rt_base.tls_set_last_error(saved)
-    if hwnd == wb_desktop_hwnd() || hwnd == WB_W2F_HWND_MESSAGE { return true }
-    let (wtid, _) = wb_window_tid_pid(hwnd)
-    if wtid == 0u32 { return true }
-    wb_v2_same_desktop(sh, wb_w2f_cur_tid(), wtid)
+    wbw25_desktop_allowed(sh, hwnd)
 }
 
 priv fn wb_w2f_class_info(
@@ -46,7 +40,10 @@ priv fn wb_w2f_class_info(
     port_guest_mem.GuestMemSys,
     port_wave_abi.WaveHostSys,
 } {
-    let cname = wb_class_name_w(sh, hwnd)?
+    let cname = match wbw25_window_class(hwnd) {
+        .Some(c) => move c.name
+        .None => wb_class_name_w(sh, hwnd)?
+    }
     if cname.is_empty() { return .None }
     let base_opt: Option<win32_user32_core.HostClassInfo> = sh.with { tbl =>
         match tbl.claim<Vec<win32_user32_c.User32CState>>(SLOT_USER32_C, 0u64) {
@@ -79,7 +76,7 @@ priv fn wb_w2f_class_info(
             .Invalid | .Reentrant | .Contended => .None
         }
     }
-    base_opt
+    if base_opt.is_some() { base_opt } else { wbw25_uga_class_info(hwnd) }
 }
 
 priv fn wb_w2f_set_class_field(
@@ -88,7 +85,10 @@ priv fn wb_w2f_set_class_field(
     index: i32,
     value: u64,
 ) -> Option<u64> needs { port_guest_mem.GuestMemSys, port_wave_abi.WaveHostSys } {
-    let cname = wb_class_name_w(sh, hwnd)?
+    let cname = match wbw25_window_class(hwnd) {
+        .Some(c) => move c.name
+        .None => wb_class_name_w(sh, hwnd)?
+    }
     if cname.is_empty() { return .None }
     sh.with { tbl =>
         match tbl.claim<Vec<win32_user32_c.User32CState>>(SLOT_USER32_C, 0u64) {
@@ -189,11 +189,7 @@ priv fn wb_w2f_desktop_has_windows(
     sh: std.sync.Shared<port_wave_abi.ShardPkgTable>,
     hdesk: u64,
 ) -> i32 needs { port_guest_mem.GuestMemSys, port_wave_abi.WaveHostSys } {
-    if hdesk == 0u64 { return -6i32 }
-    let cur = wb_call1(sh, "user32.dll", "GetThreadDesktop", wb_w2f_cur_tid().to_u64()) ?? 0u64
-    if cur == 0u64 || hdesk != cur { return -6i32 }
-    let kids = wb_v2_children_of(wb_desktop_hwnd())
-    if kids.is_empty() { 0i32 } else { 1i32 }
+    wbw25_desktop_has_windows(sh, hdesk)
 }
 
 priv fn wb_w2f_ensure_queue(tid: u32) needs {
@@ -242,6 +238,7 @@ priv fn wb_w2f_class_has_windows(
     atom: u16,
     name: str,
 ) -> bool needs { port_guest_mem.GuestMemSys, port_wave_abi.WaveHostSys } {
+    if wbw25_class_has_windows(atom, name) is .Some(has) { return has }
     let want = if !name.is_empty() {
         name.clone()
     } else if atom != 0u16 {
@@ -270,18 +267,14 @@ priv fn wb_w2f_is_imm_enabled(sh: std.sync.Shared<port_wave_abi.ShardPkgTable>) 
     (wb_fwd1(port_wave_abi.WAVE_OP_USER32_METRICS_SPI, 0u64, 82u64) ?? 1u64) != 0u64
 }
 
-priv fn wb_w2f_set_active_window(hwnd: u64) -> Option<u64> needs {
+priv fn wb_w2f_set_active_window(
+    sh: std.sync.Shared<port_wave_abi.ShardPkgTable>,
+    hwnd: u64,
+) -> Option<u64> needs {
     port_guest_mem.GuestMemSys,
     port_wave_abi.WaveHostSys,
 } {
-    let prev = wb_fwd0(port_wave_abi.WAVE_OP_USER32_WINDOW_QUERY, 16u64) ?? 0u64
-    if hwnd == 0u64 {
-        let _ = wb_fwd1(port_wave_abi.WAVE_OP_USER32_WINDOW_MUTATE, 8u64, 0u64)
-        return .Some(prev)
-    }
-    if !wb_is_window(hwnd) { return .None }
-    let _ = wb_fwd1(port_wave_abi.WAVE_OP_USER32_WINDOW_MUTATE, 8u64, hwnd)
-    .Some(prev)
+    wbw25_set_active_window(sh, hwnd)
 }
 
 priv fn wb_w2f_cursor_suppressed() -> bool needs {

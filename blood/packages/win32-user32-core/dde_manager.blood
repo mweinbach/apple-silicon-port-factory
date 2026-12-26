@@ -723,6 +723,155 @@ pub fn dde_take_data(mut state: User32CoreState, id: u32, h: u64, format: Option
     .Ok(move bytes)
 }
 
+@derive(Eq)
+pub struct DdePreparedEvent {
+    pub id: u32
+    pub kind: u32
+    pub format: u32
+    pub conv: u64
+    pub first: u16
+    pub second: u16
+    pub cb: u64
+    pub data_h: u64
+    pub data_arg: u64
+    pub ctx_va: u64
+    pub arg1: u64
+    pub arg2: u64
+}
+
+pub enum DdePrepOutcome {
+    Call(DdePreparedEvent)
+    Done(Result<DdeAnswer, u32>)
+}
+
+pub fn dde_prepare_event(
+    mut state: User32CoreState,
+    id: u32,
+    kind: u32,
+    format: u32,
+    conv: u64,
+    first: u16,
+    second: u16,
+    ev_flags: DdeEventFlags,
+    ctx: [u32; 9],
+    body: [u8],
+    token: u64,
+    arg1_in: u64,
+    arg2: u64,
+) -> DdePrepOutcome needs { port_guest_mem.GuestMemSys, User32CoreHost } {
+    let .Some(inst) = (move state.dde_instances.remove(id)) else { return .Done(.Err(DMLERR_SERVER_DIED)) }
+    if inst.tid != current_tid() {
+        state.dde_instances.insert(id, move inst)
+        return .Done(.Err(DMLERR_SERVER_DIED))
+    }
+    if kind == XTYP_MONITOR {
+        let subscribed = (inst.flags & APPCLASS_MONITOR) != 0u32 && !inst.closing && inst.callbacks == 0u32
+            && User32CoreHost.win32u_dde_error_subscribed(inst.server, id)
+        state.dde_instances.insert(id, move inst)
+        if !subscribed { return .Done(.Ok(.Value(0u64))) }
+    } else if (inst.flags & APPCLASS_MONITOR) != 0u32 {
+        state.dde_instances.insert(id, move inst)
+        return .Done(.Ok(.Value(0u64)))
+    } else {
+        state.dde_instances.insert(id, move inst)
+    }
+
+    let .Some(i2) = (move state.dde_instances.remove(id)) else { return .Done(.Err(DMLERR_SERVER_DIED)) }
+    if i2.closing || i2.callbacks >= 64u32 {
+        state.dde_instances.insert(id, move i2)
+        return .Done(.Err(DMLERR_REENTRANCY))
+    }
+    let skip_flag = match kind {
+        XTYP_CONNECT_CONFIRM => CBF_SKIP_CONNECT_CONFIRMS
+        XTYP_REGISTER => CBF_SKIP_REGISTRATIONS
+        XTYP_UNREGISTER => CBF_SKIP_UNREGISTRATIONS
+        XTYP_DISCONNECT => CBF_SKIP_DISCONNECTS
+        _ => 0u32
+    }
+    if (i2.flags & skip_flag) != 0u32 {
+        state.dde_instances.insert(id, move i2)
+        return .Done(.Ok(.Value(0u64)))
+    }
+    let cb = i2.callback
+    i2.callbacks += 1u32
+    if first != 0u16 { i2.borrowed.insert(first, (i2.borrowed.lookup(first) ?? 0u32) + 1u32) }
+    if second != 0u16 { i2.borrowed.insert(second, (i2.borrowed.lookup(second) ?? 0u32) + 1u32) }
+    state.dde_instances.insert(id, move i2)
+
+    let data_h: u64 = 0u64
+    let ctx_va: u64 = 0u64
+    let early_err: Option<u32> = .None
+    let data_arg = token
+    let arg1 = arg1_in
+    if !User32CoreHost.can_invoke_guest_hooks() || !User32CoreHost.is_valid_callback(cb) {
+        early_err = .Some(DMLERR_DLL_USAGE)
+    } else {
+        let data_ok = true
+        if ev_flags.has_body {
+            let h = dde_create_data_from_slice(mut state, id, body, format, DdeDataAccess { read_only: true, borrowed: true })
+            if h == 0u64 {
+                data_ok = false
+            } else {
+                data_h = h
+                data_arg = h
+            }
+        }
+        if data_ok && ev_flags.has_ctx {
+            ctx_va = (try port_guest_mem.vm_alloc(0u64, 4096u64, port_guest_mem.PROT_RW, false)).ok() ?? 0u64
+            if ctx_va == 0u64 {
+                data_ok = false
+            } else {
+                for ci in 0u64..9u64 { let _ = wr_u32(ctx_va + ci * 4u64, ctx[ci]) }
+                arg1 = ctx_va
+            }
+        }
+        if !data_ok { early_err = .Some(DMLERR_MEMORY_ERROR) }
+    }
+    let prep = DdePreparedEvent { id, kind, format, conv, first, second, cb, data_h, data_arg, ctx_va, arg1, arg2 }
+    if early_err is .Some(code) {
+        dde_cleanup_event(mut state, prep)
+        return .Done(.Err(code))
+    }
+    .Call(move prep)
+}
+
+priv fn dde_cleanup_event(mut state: User32CoreState, prep: DdePreparedEvent) needs { port_guest_mem.GuestMemSys, User32CoreHost } {
+    if prep.ctx_va != 0u64 { let _ = (try port_guest_mem.vm_free(prep.ctx_va, 4096u64)).is_ok() }
+    if prep.data_h != 0u64 {
+        if state.dde_data.remove(prep.data_h) is .Some(d) {
+            for _ in 0u32..d.accesses { let _ = gheap_unlock(mut state, prep.data_h) }
+            let _ = gheap_free(mut state, prep.data_h)
+        }
+    }
+    if move state.dde_instances.remove(prep.id) is .Some(i3) {
+        if i3.callbacks > 0u32 { i3.callbacks -= 1u32 }
+        if prep.first != 0u16 {
+            let c = i3.borrowed.lookup(prep.first) ?? 0u32
+            if c <= 1u32 { let _ = i3.borrowed.remove(prep.first) } else { i3.borrowed.insert(prep.first, c - 1u32) }
+        }
+        if prep.second != 0u16 {
+            let c = i3.borrowed.lookup(prep.second) ?? 0u32
+            if c <= 1u32 { let _ = i3.borrowed.remove(prep.second) } else { i3.borrowed.insert(prep.second, c - 1u32) }
+        }
+        state.dde_instances.insert(prep.id, move i3)
+    }
+}
+
+pub fn dde_finish_event(mut state: User32CoreState, prep: DdePreparedEvent, raw_opt: Option<u64>) -> Result<DdeAnswer, u32> needs { port_guest_mem.GuestMemSys, User32CoreHost } {
+    let rv = raw_opt ?? 0u64
+    let res: Result<DdeAnswer, u32> = if (prep.kind & 0xFC00u32) == 0x2000u32 && rv != 0u64 && rv != std.u64.MAX {
+        let expected: Option<u32> = if prep.kind != XTYP_WILDCONNECT { .Some(prep.format) } else { .None }
+        match dde_take_data(mut state, prep.id, rv, expected, true) {
+            .Ok(bytes) => .Ok(.Data(move bytes))
+            .Err(e) => .Err(e)
+        }
+    } else {
+        .Ok(.Value(rv))
+    }
+    dde_cleanup_event(mut state, prep)
+    res
+}
+
 pub fn dde_invoke_event(
     mut state: User32CoreState,
     id: u32,
@@ -738,118 +887,16 @@ pub fn dde_invoke_event(
     arg1_in: u64,
     arg2: u64,
 ) -> Result<DdeAnswer, u32> needs { port_guest_mem.GuestMemSys, User32CoreHost } {
-    let .Some(inst) = (move state.dde_instances.remove(id)) else { return .Err(DMLERR_SERVER_DIED) }
-    if inst.tid != current_tid() {
-        state.dde_instances.insert(id, move inst)
-        return .Err(DMLERR_SERVER_DIED)
-    }
-    if kind == XTYP_MONITOR {
-        let subscribed = (inst.flags & APPCLASS_MONITOR) != 0u32 && !inst.closing && inst.callbacks == 0u32
-            && User32CoreHost.win32u_dde_error_subscribed(inst.server, id)
-        state.dde_instances.insert(id, move inst)
-        if !subscribed { return .Ok(.Value(0u64)) }
-    } else if (inst.flags & APPCLASS_MONITOR) != 0u32 {
-        state.dde_instances.insert(id, move inst)
-        return .Ok(.Value(0u64))
-    } else {
-        state.dde_instances.insert(id, move inst)
-    }
-
-    let .Some(i2) = (move state.dde_instances.remove(id)) else { return .Err(DMLERR_SERVER_DIED) }
-    if i2.closing || i2.callbacks >= 64u32 {
-        state.dde_instances.insert(id, move i2)
-        return .Err(DMLERR_REENTRANCY)
-    }
-    let skip_flag = match kind {
-        XTYP_CONNECT_CONFIRM => CBF_SKIP_CONNECT_CONFIRMS
-        XTYP_REGISTER => CBF_SKIP_REGISTRATIONS
-        XTYP_UNREGISTER => CBF_SKIP_UNREGISTRATIONS
-        XTYP_DISCONNECT => CBF_SKIP_DISCONNECTS
-        _ => 0u32
-    }
-    if (i2.flags & skip_flag) != 0u32 {
-        state.dde_instances.insert(id, move i2)
-        return .Ok(.Value(0u64))
-    }
-    let cb = i2.callback
-    i2.callbacks += 1u32
-    if first != 0u16 { i2.borrowed.insert(first, (i2.borrowed.lookup(first) ?? 0u32) + 1u32) }
-    if second != 0u16 { i2.borrowed.insert(second, (i2.borrowed.lookup(second) ?? 0u32) + 1u32) }
-    state.dde_instances.insert(id, move i2)
-
-    let data_h: u64 = 0u64
-    let ctx_va: u64 = 0u64
-    let res: Result<DdeAnswer, u32> = if !User32CoreHost.can_invoke_guest_hooks() || !User32CoreHost.is_valid_callback(cb) {
-        .Err(DMLERR_DLL_USAGE)
-    } else {
-        let data_ok = true
-        let data_arg = token
-        if ev_flags.has_body {
-            let h = dde_create_data_from_slice(mut state, id, body, format, DdeDataAccess { read_only: true, borrowed: true })
-            if h == 0u64 {
-                data_ok = false
-            } else {
-                data_h = h
-                data_arg = h
-            }
-        }
-        let arg1 = arg1_in
-        if data_ok && ev_flags.has_ctx {
-            ctx_va = (try port_guest_mem.vm_alloc(0u64, 4096u64, port_guest_mem.PROT_RW, false)).ok() ?? 0u64
-            if ctx_va == 0u64 {
-                data_ok = false
-            } else {
-                for ci in 0u64..9u64 { let _ = wr_u32(ctx_va + ci * 4u64, ctx[ci]) }
-                arg1 = ctx_va
-            }
-        }
-        if !data_ok {
-            .Err(DMLERR_MEMORY_ERROR)
-        } else {
+    match dde_prepare_event(mut state, id, kind, format, conv, first, second, ev_flags, ctx, body, token, arg1_in, arg2) {
+        .Done(r) => r
+        .Call(prep) => {
             let raw_opt = User32CoreHost.call_guest8(
-                cb,
-                kind.to_u64(),
-                format.to_u64(),
-                conv,
-                first.to_u64(),
-                second.to_u64(),
-                data_arg,
-                arg1,
-                arg2,
+                prep.cb, prep.kind.to_u64(), prep.format.to_u64(), prep.conv,
+                prep.first.to_u64(), prep.second.to_u64(), prep.data_arg, prep.arg1, prep.arg2,
             )
-            let rv = raw_opt ?? 0u64
-            if (kind & 0xFC00u32) == 0x2000u32 && rv != 0u64 && rv != std.u64.MAX {
-                let expected: Option<u32> = if kind != XTYP_WILDCONNECT { .Some(format) } else { .None }
-                match dde_take_data(mut state, id, rv, expected, true) {
-                    .Ok(bytes) => .Ok(.Data(move bytes))
-                    .Err(e) => .Err(e)
-                }
-            } else {
-                .Ok(.Value(rv))
-            }
+            dde_finish_event(mut state, prep, raw_opt)
         }
     }
-
-    if ctx_va != 0u64 { let _ = (try port_guest_mem.vm_free(ctx_va, 4096u64)).is_ok() }
-    if data_h != 0u64 {
-        if state.dde_data.remove(data_h) is .Some(d) {
-            for _ in 0u32..d.accesses { let _ = gheap_unlock(mut state, data_h) }
-            let _ = gheap_free(mut state, data_h)
-        }
-    }
-    if move state.dde_instances.remove(id) is .Some(i3) {
-        if i3.callbacks > 0u32 { i3.callbacks -= 1u32 }
-        if first != 0u16 {
-            let c = i3.borrowed.lookup(first) ?? 0u32
-            if c <= 1u32 { let _ = i3.borrowed.remove(first) } else { i3.borrowed.insert(first, c - 1u32) }
-        }
-        if second != 0u16 {
-            let c = i3.borrowed.lookup(second) ?? 0u32
-            if c <= 1u32 { let _ = i3.borrowed.remove(second) } else { i3.borrowed.insert(second, c - 1u32) }
-        }
-        state.dde_instances.insert(id, move i3)
-    }
-    res
 }
 
 pub fn dde_monitor_error(mut state: User32CoreState, targets: [u32], payload: [u8]) -> u32 needs { port_guest_mem.GuestMemSys, User32CoreHost } {

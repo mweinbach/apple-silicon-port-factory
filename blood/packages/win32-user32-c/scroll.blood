@@ -1074,8 +1074,9 @@ pub fn scroll_draw_nonclient(mut s: User32CState, h: u64, dc: u64, outer: Rect) 
     ok
 }
 
-/// 13-argument Win64 original scrollbar draw callback (`RegisterUserApiHook`).
-pub fn scroll_original_draw(mut s: User32CState, a: Win64Args) needs { port_guest_mem.GuestMemSys, User32CHost } {
+/// Stateless body of `scroll_original_draw`; returns `true` when the caller
+/// should refresh the focused `SB_CTL` caret once `User32CState` is available.
+pub fn scroll_original_draw_body(a: Win64Args) -> bool needs { port_guest_mem.GuestMemSys, User32CHost } {
     let hwnd = a.arg(0u64)
     let dc = a.arg(1u64)
     let bar = a.i32(2u64)
@@ -1089,19 +1090,19 @@ pub fn scroll_original_draw(mut s: User32CState, a: Win64Args) needs { port_gues
     let thumb_top = a.i32(10u64)
     let thumb_size = a.i32(11u64)
     let vertical_i = a.i32(12u64)
-    let .Some(w) = User32CHost.window_snapshot(hwnd) else { return }
+    let .Some(w) = User32CHost.window_snapshot(hwnd) else { return false }
     if (bar != SB_HORZ && bar != SB_VERT && bar != SB_CTL) || !guest_valid(rect_ptr, 16u64, false) {
         set_last_error(ERR_INVALID_PARAMETER)
-        return
+        return false
     }
     let area = rd_rect(rect_ptr)
-    let .Some(width) = checked_sub_i32(area.right, area.left) else { return }
-    let .Some(height) = checked_sub_i32(area.bottom, area.top) else { return }
+    let .Some(width) = checked_sub_i32(area.right, area.left) else { return false }
+    let .Some(height) = checked_sub_i32(area.bottom, area.top) else { return false }
     let vertical = vertical_i != 0i32
     let length = if vertical { height } else { width }
-    let .Some(thumb_bottom) = checked_add_i32(thumb_top, thumb_size) else { return }
+    let .Some(thumb_bottom) = checked_add_i32(thumb_top, thumb_size) else { return false }
     if width <= 0i32 || height <= 0i32 || line < 0i32 || line > (length / 2i32) || thumb_top < 0i32 || thumb_size < 0i32 || thumb_bottom > length {
-        return
+        return false
     }
     if bar == SB_CTL && (w.style & (SBS_SIZEBOX | SBS_SIZEGRIP)) != 0u32 {
         let _ = User32CHost.fill_rect(dc, area, User32CHost.get_sys_color_brush(15i32))
@@ -1114,7 +1115,7 @@ pub fn scroll_original_draw(mut s: User32CState, a: Win64Args) needs { port_gues
             )
             let _ = User32CHost.draw_frame_control(dc, grip, 3u32, 8u32)
         }
-        return
+        return false
     }
     let state: [u32; 6] = [0u32; 6]
     state[SB_TOP_ARROW] = flags & 1u32
@@ -1135,8 +1136,13 @@ pub fn scroll_original_draw(mut s: User32CState, a: Win64Args) needs { port_gues
     if interior != 0i32 {
         let _ = scroll_draw_parts(dc, area, scroll_segment(area, vertical, line, length - line), vertical, info, brush)
     }
-    if bar == SB_CTL && User32CHost.focus_window() == hwnd {
-        scroll_update_focus_caret(mut s, hwnd, false)
+    bar == SB_CTL && User32CHost.focus_window() == hwnd
+}
+
+/// 13-argument Win64 original scrollbar draw callback (`RegisterUserApiHook`).
+pub fn scroll_original_draw(mut s: User32CState, a: Win64Args) needs { port_guest_mem.GuestMemSys, User32CHost } {
+    if scroll_original_draw_body(a) {
+        scroll_update_focus_caret(mut s, a.arg(0u64), false)
     }
 }
 

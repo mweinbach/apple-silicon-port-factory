@@ -49,7 +49,30 @@ priv fn install_at(mut state: User32EState, handle: u64, move data: IconData) {
     insert_icon_metered(mut state, handle, move data)
 }
 
-priv fn install_image(mut state: User32EState, move data: IconData) -> u64 {
+priv fn try_host_icon_handle(data: IconData) -> u64 needs { User32EHost } {
+    if data.width == 0u32 || data.height == 0u32 { return 0u64 }
+    let empty_xor: [u8; 0] = []
+    if data.mono_xor is .Some(xor) {
+        User32EHost.host_create_icon_from_dib(
+            data.f_icon, data.width, data.height, data.bgra_pixels.view_of(), data.and_mask.view_of(), true, xor.view_of(),
+        )
+    } else {
+        User32EHost.host_create_icon_from_dib(
+            data.f_icon, data.width, data.height, data.bgra_pixels.view_of(), data.and_mask.view_of(), false, empty_xor,
+        )
+    }
+}
+
+priv fn install_image(mut state: User32EState, move data: IconData) -> u64 needs { User32EHost } {
+    let host_h = try_host_icon_handle(data)
+    if host_h != 0u64 {
+        if !data.f_icon {
+            let shape = shape_from_icon_data(data)
+            state.cursors.insert(host_h, move shape)
+        }
+        state.icons.insert(host_h, move data)
+        return host_h
+    }
     let handle = alloc_image_handle(mut state)
     install_at(mut state, handle, move data)
     handle
@@ -215,21 +238,6 @@ priv fn create_from_bitmaps(
     info: IconInfo,
 ) -> Option<u64> needs { port_guest_mem.GuestMemSys, User32EHost } {
     let data = decode_bitmaps(mut state, info)?
-    if data.f_icon && !data.shared && data.width > 0u32 && data.height > 0u32 {
-        let empty_xor: [u8; 0] = []
-        let host_h: u64 = if data.mono_xor is .Some(xor) {
-            User32EHost.host_create_icon_from_dib(
-                true, data.width, data.height, data.bgra_pixels.view_of(), data.and_mask.view_of(), true, xor.view_of(),
-            )
-        } else {
-            User32EHost.host_create_icon_from_dib(
-                true, data.width, data.height, data.bgra_pixels.view_of(), data.and_mask.view_of(), false, empty_xor,
-            )
-        }
-        if host_h != 0u64 {
-            return .Some(host_h)
-        }
-    }
     .Some(install_image(mut state, move data))
 }
 
@@ -388,18 +396,23 @@ pub fn destroy_icon_or_cursor_impl(
             return WIN_TRUE
         }
     }
-    if User32EHost.host_release_win32u_cursor(h) { return WIN_TRUE }
+    let is_host_tag = (h >> 56u64) == 0x3Au64
     let found = false
     if state.icons.get_view(h) is .Some(icon) {
         if icon.shared { return WIN_TRUE }
         found = true
     }
     if found {
-        let _ = remove_icon_metered(mut state, h)
+        if is_host_tag {
+            let _ = state.icons.remove(h)
+        } else {
+            let _ = remove_icon_metered(mut state, h)
+        }
     }
     if state.cursors.remove(h).is_some() {
         found = true
     }
+    if User32EHost.host_release_win32u_cursor(h) { return WIN_TRUE }
     if found {
         WIN_TRUE
     } else {
@@ -759,17 +772,27 @@ pub fn fn_copy_icon(
     stock_cursor_ensure(mut state, hicon)
     let img_opt: Option<IconData> = match state.icons.get_view(hicon) {
         .Some(v) => .Some(clone_icon_data(v))
-        .None => .None
+        .None => match User32EHost.host_get_icon_info(hicon) {
+            .Some(info) => {
+                let dec = decode_bitmaps(mut state, info)
+                if info.hbm_mask != 0u64 { gdi_delete_object(info.hbm_mask) }
+                if info.hbm_color != 0u64 { gdi_delete_object(info.hbm_color) }
+                move dec
+            }
+            .None => .None
+        }
     }
     let .Some(image) = img_opt else {
         set_last_error(ERR_INVALID_CURSOR_HANDLE)
         return 0u64
     }
-    let handle = alloc_image_handle(mut state)
+    image.shared = false
+    let host_h = try_host_icon_handle(image)
+    let handle = if host_h != 0u64 { host_h } else { alloc_image_handle(mut state) }
     if !image.f_icon {
         let shape_opt: Option<CursorEntry> = match state.cursors.get_view(hicon) {
             .Some(c) => .Some(clone_cursor_entry(c))
-            .None => .None
+            .None => .Some(shape_from_icon_data(image))
         }
         let .Some(shape) = shape_opt else {
             set_last_error(ERR_INVALID_CURSOR_HANDLE)
@@ -777,8 +800,11 @@ pub fn fn_copy_icon(
         }
         state.cursors.insert(handle, move shape)
     }
-    image.shared = false
-    insert_icon_metered(mut state, handle, move image)
+    if host_h != 0u64 {
+        state.icons.insert(handle, move image)
+    } else {
+        insert_icon_metered(mut state, handle, move image)
+    }
     handle
 }
 

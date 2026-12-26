@@ -1,0 +1,69 @@
+// SPDX-License-Identifier: MIT OR Apache-2.0
+/// Focused unit tests for Wave 25-3A `user32` helpers (`SPI_GETHIGHCONTRAST`,
+/// menu metrics, and `GetWindow` / `GetTopWindow` / `GetDlgItem`).
+namespace win32_user_gdi_advapi
+
+test "user32_w25_spi_highcontrast_metrics_and_get_window" {
+    provide { port_guest_mem.GuestMemSys, GuestWndProc.Zero } {
+        let saved_err = get_last_error()
+        let page = port_guest_mem.vm_alloc(0, 4096u64, port_guest_mem.PROT_RW, false)?
+        defer {
+            let _ = (try port_guest_mem.vm_free(page, 4096u64)).is_ok()
+            set_last_error(saved_err)
+        }
+        let st = UserGdiAdvapiState.new()
+
+        // Menu system metrics.
+        assert get_system_metrics(st.display, 15i32) == 20i32
+        assert get_system_metrics(st.display, 30i32) == 36i32
+        assert get_system_metrics(st.display, 54i32) == 19i32
+        assert get_system_metrics(st.display, 55i32) == 19i32
+        assert get_system_metrics(st.display, 71i32) == 15i32
+        assert get_system_metrics(st.display, 72i32) == 15i32
+
+        // SPI_GETHIGHCONTRAST validates cbSize == 16 and preserves guard bytes on unaligned buffer.
+        let hc_va = page + 1u64
+        for i in 0u64..24u64 { port_guest_mem.GuestMemSys.wr_u8(page + i, 0xA5u8) }
+        assert write_high_contrast(16u32, hc_va) == WIN32_FALSE
+        assert get_last_error() == ERROR_INVALID_PARAMETER
+        let _ = guest_write_u32(hc_va, 16u32)
+        assert write_high_contrast(16u32, hc_va) == WIN32_TRUE
+        assert port_guest_mem.rd_u8(page)? == 0xA5u8
+        assert port_guest_mem.rd_u8(page + 17u64)? == 0xA5u8
+        assert guest_read_u32(hc_va) == .Some(16u32)
+        assert guest_read_u32(hc_va + 4u64) == .Some(0u32)
+        assert guest_read_u64(hc_va + 8u64) == .Some(0u64)
+
+        // GetWindow / GetTopWindow / GetDlgItem on child and message-only windows.
+        let cls_va = page + 64u64
+        let _ = win32_rt_base.write_wstr_u16(cls_va, 32u64, "Static")?
+        let root = create_window_ex_w(mut st.user32, CreateWindowExArgs { class_name: cls_va, style: WS_VISIBLE })
+        let c1 = create_window_ex_w(mut st.user32, CreateWindowExArgs { class_name: cls_va, style: 0x4000_0000u32, parent: root, menu: 11u64 })
+        let c2 = create_window_ex_w(mut st.user32, CreateWindowExArgs { class_name: cls_va, style: 0x4000_0000u32, parent: root, menu: 22u64 })
+        let m1 = create_window_ex_w(mut st.user32, CreateWindowExArgs { class_name: cls_va, parent: HWND_MESSAGE })
+        let m2 = create_window_ex_w(mut st.user32, CreateWindowExArgs { class_name: cls_va, parent: HWND_MESSAGE })
+        assert u32_w25_get_top_window(st, root) == c1
+        assert u32_w25_get_window(st, c1, GW_HWNDNEXT_U32) == c2
+        assert u32_w25_get_window(st, c2, GW_HWNDPREV_U32) == c1
+        assert u32_w25_get_top_window(st, HWND_MESSAGE) == m1
+        assert u32_w25_get_window(st, m1, GW_HWNDNEXT_U32) == m2
+        assert u32_w25_get_dlg_item(st, root, 22i32) == c2
+        assert u32_w25_get_window(st, c1, 99u32) == 0u64
+        assert get_last_error() == 1443u32
+
+        // ShowWindow non-activating cmds and WS_VISIBLE / WS_DISABLED style_ov sync.
+        assert !u32_w25_show_activates(4u32) && !u32_w25_show_activates(7u32) && !u32_w25_show_activates(8u32)
+        assert u32_w25_show_activates(5u32)
+        let _ = dispatch_export(mut st, DLL_USER32, "ShowWindow", Win64Args.from_regs(root, 5u64, 0, 0, 0))
+        assert st.ext.fg_hwnd == root
+        let _ = dispatch_export(mut st, DLL_USER32, "ShowWindow", Win64Args.from_regs(c1, 4u64, 0, 0, 0))
+        assert st.ext.fg_hwnd == root
+        assert (effective_window_style(st, c1) & WS_VISIBLE) != 0u32
+        let _ = dispatch_export(mut st, DLL_USER32, "ShowWindow", Win64Args.from_regs(c1, 0u64, 0, 0, 0))
+        assert (effective_window_style(st, c1) & WS_VISIBLE) == 0u32
+        assert dispatch_export(mut st, DLL_USER32, "EnableWindow", Win64Args.from_regs(c1, 0u64, 0, 0, 0)) == .Some(0u64)
+        assert (effective_window_style(st, c1) & WS_DISABLED_U32) != 0u32
+        assert dispatch_export(mut st, DLL_USER32, "EnableWindow", Win64Args.from_regs(c1, 1u64, 0, 0, 0)) == .Some(1u64)
+        assert (effective_window_style(st, c1) & WS_DISABLED_U32) == 0u32
+    }
+}

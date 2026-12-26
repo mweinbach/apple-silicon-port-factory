@@ -1,0 +1,991 @@
+// SPDX-License-Identifier: LGPL-2.1-or-later
+// Derived from crates/win32-rt/src/user32/dde/ and Wine 12.0-rc2
+// dlls/user32/dde_{client,server,misc}.c.
+// Copyright 1993-2026 the Wine project authors and Port Factory contributors.
+// See THIRD_PARTY_NOTICES.md and LICENSE-LGPL-2.1.
+
+/// Ownership-transfer lease service and unlocked re-entrant DDEML dispatchers
+/// for `win32_user32_core` (slot `0x26`).
+///
+/// Releases `User32CoreStateLease` across `User32CoreHost.call_guest8` inside
+/// DDEML callback invocations (`XTYP_REGISTER`, `XTYP_UNREGISTER`,
+/// `XTYP_CONNECT`, `XTYP_WILDCONNECT`, `XTYP_CONNECT_CONFIRM`,
+/// `XTYP_DISCONNECT`, `XTYP_ADVREQ`, `XTYP_REQUEST`, `XTYP_POKE`,
+/// `XTYP_EXECUTE`, `XTYP_ADVSTART`, `XTYP_ADVSTOP`, `XTYP_ADVDATA`,
+/// `XTYP_XACT_COMPLETE`) so callbacks may re-enter `DdeQueryStringA/W`,
+/// `DdeKeepStringHandle`, `DdeCreateDataHandle`, `DdeGetData`,
+/// `DdeFreeDataHandle`, `DdeGetLastError`, `DdeQueryConvInfo`, etc. without
+/// `BUSY` (`ERROR_BUSY` = 170).
+namespace win32_user32_core
+
+/// Ownership-transfer lease over `User32CoreState` (matches `gen_win32_shards.py`
+/// `"lease_service": true` `SlotLease_user32_core` contract).
+pub service User32CoreStateLease {
+    fn take() -> Option<User32CoreState>
+    fn put(move st: User32CoreState)
+}
+
+/// Outcome of `try_dispatch_unlocked`.
+@derive(Copy, Eq, Show)
+pub enum User32CoreUnlockedResult {
+    Handled(u64)
+    StateUnavailable
+    Fallback
+}
+
+priv fn dde_empty_ctx() -> [u32; 9] {
+    [0u32, 0u32, 0u32, 0u32, 0u32, 0u32, 0u32, 0u32, 0u32]
+}
+
+priv fn dde_invoke_event_unlocked(
+    id: u32,
+    kind: u32,
+    format: u32,
+    conv: u64,
+    first: u16,
+    second: u16,
+    ev_flags: DdeEventFlags,
+    ctx: [u32; 9],
+    body: [u8],
+    token: u64,
+    arg1_in: u64,
+    arg2: u64,
+) -> Result<DdeAnswer, u32> needs { port_guest_mem.GuestMemSys, User32CoreHost, User32CoreStateLease } {
+    let .Some(state) = User32CoreStateLease.take() else { return .Err(DMLERR_BUSY) }
+    let prep_out = dde_prepare_event(mut state, id, kind, format, conv, first, second, ev_flags, ctx, body, token, arg1_in, arg2)
+    User32CoreStateLease.put(move state)
+    match prep_out {
+        .Done(r) => r
+        .Call(prep) => {
+            let raw_opt = User32CoreHost.call_guest8(
+                prep.cb, prep.kind.to_u64(), prep.format.to_u64(), prep.conv,
+                prep.first.to_u64(), prep.second.to_u64(), prep.data_arg, prep.arg1, prep.arg2,
+            )
+            let .Some(state2) = User32CoreStateLease.take() else { return .Err(DMLERR_BUSY) }
+            let res = dde_finish_event(mut state2, prep, raw_opt)
+            User32CoreStateLease.put(move state2)
+            res
+        }
+    }
+}
+
+priv fn dde_broadcast_service_unlocked(
+    svc: DdeService,
+    kind: u32,
+) needs { port_guest_mem.GuestMemSys, User32CoreHost, User32CoreStateLease } {
+    let .Some(state) = User32CoreStateLease.take() else { return }
+    let ids: Vec<u32> = []
+    for k in state.dde_instances.keys_view() { ids.push(k) }
+    User32CoreStateLease.put(move state)
+    ids.sort()
+    let empty_body: Vec<u8> = []
+    for i in 0u64..ids.len() {
+        let .Some(st) = User32CoreStateLease.take() else { return }
+        let foreign_tid: u32 = match st.dde_instances.get_view(ids[i]) {
+            .Some(inst) => if inst.tid != current_tid() { inst.tid } else { 0u32 }
+            .None => 0u32
+        }
+        User32CoreStateLease.put(move st)
+        if foreign_tid != 0u32 {
+            User32CoreHost.queue_dde_notify(foreign_tid, ids[i], kind, svc.name.to_u64(), svc.alias.to_u64())
+        } else {
+            let _ = dde_invoke_event_unlocked(
+                ids[i], kind, 0u32, 0u64, svc.name, svc.alias, DdeEventFlags {}, dde_empty_ctx(), empty_body.view_of(), 0u64, 0u64, 0u64,
+            )
+        }
+    }
+}
+
+priv fn dde_unregister_services_unlocked(
+    owner: u32,
+    name: u64,
+) needs { port_guest_mem.GuestMemSys, User32CoreHost, User32CoreStateLease } {
+    let .Some(state) = User32CoreStateLease.take() else { return }
+    let kept: Vec<DdeService> = []
+    let removed: Vec<DdeService> = []
+    for i in 0u64..state.dde_services.len() {
+        let s = state.dde_services[i]
+        if s.owner == owner && (name == 0u64 || name == s.name.to_u64()) {
+            removed.push(s)
+        } else {
+            kept.push(s)
+        }
+    }
+    state.dde_services = move kept
+    User32CoreStateLease.put(move state)
+    for i in 0u64..removed.len() {
+        let s = removed[i]
+        dde_broadcast_service_unlocked(s, XTYP_UNREGISTER)
+        if User32CoreStateLease.take() is .Some(st) {
+            dde_atom_release(mut st, s.name)
+            dde_atom_release(mut st, s.alias)
+            User32CoreStateLease.put(move st)
+        }
+    }
+}
+
+priv fn dde_name_service_unlocked(
+    id: u32,
+    name: u64,
+    reserved: u64,
+    command: u32,
+) -> User32CoreUnlockedResult needs { port_guest_mem.GuestMemSys, User32CoreHost, User32CoreStateLease } {
+    let .Some(state) = User32CoreStateLease.take() else { return .StateUnavailable }
+    if state.destroyed {
+        User32CoreStateLease.put(move state)
+        return .Handled(0u64)
+    }
+    let op = command & (DNS_REGISTER | DNS_UNREGISTER)
+    if op == 0u32 {
+        let r = u32_dde_name_service(mut state, id, name, reserved, command)
+        User32CoreStateLease.put(move state)
+        return .Handled(r)
+    }
+    if !dde_require_owned(mut state, id) {
+        User32CoreStateLease.put(move state)
+        return .Handled(0u64)
+    }
+    let filt = command & (DNS_FILTERON | DNS_FILTEROFF)
+    if reserved != 0u64 || command == 0u32 || (command & (15u32 ^ 0xFFFF_FFFFu32)) != 0u32 || op == 3u32 || filt == 12u32 || (op == DNS_REGISTER && name == 0u64) {
+        dde_fail(mut state, id, DMLERR_INVALIDPARAMETER)
+        User32CoreStateLease.put(move state)
+        return .Handled(0u64)
+    }
+    let bad_usage = if state.dde_instances.get_view(id) is .Some(i) { dde_client_only(i.flags) || i.closing } else { true }
+    if bad_usage {
+        dde_fail(mut state, id, DMLERR_DLL_USAGE)
+        User32CoreStateLease.put(move state)
+        return .Handled(0u64)
+    }
+    if name != 0u64 && !dde_can_use(state, id, name) {
+        dde_fail(mut state, id, DMLERR_INVALIDPARAMETER)
+        User32CoreStateLease.put(move state)
+        return .Handled(0u64)
+    }
+    let registered: Option<DdeService> = .None
+    if op == DNS_REGISTER {
+        for i in 0u64..state.dde_services.len() {
+            if state.dde_services[i].owner == id && state.dde_services[i].name.to_u64() == name {
+                dde_fail(mut state, id, DMLERR_DLL_USAGE)
+                User32CoreStateLease.put(move state)
+                return .Handled(0u64)
+            }
+        }
+        let .Some(base_atom) = dde_atom_retain(mut state, name) else {
+            dde_fail(mut state, id, DMLERR_INVALIDPARAMETER)
+            User32CoreStateLease.put(move state)
+            return .Handled(0u64)
+        }
+        let base_units = dde_atom_name(state, name) ?? []
+        let suffix_units = str_to_u16_units("(0x${format_hex_u64_lower((id.to_u64() << 16u64) | name)})")
+        let max_base = sat_sub64(255u64, suffix_units.len())
+        let take = if base_units.len() < max_base { base_units.len() } else { max_base }
+        if take > 0u64 && base_units[take - 1u64] >= 0xD800u16 && base_units[take - 1u64] <= 0xDBFFu16 {
+            take -= 1u64
+        }
+        let alias_units: Vec<u16> = Vec.with_capacity(take + suffix_units.len())
+        for i in 0u64..take { alias_units.push(base_units[i]) }
+        for i in 0u64..suffix_units.len() { alias_units.push(suffix_units[i]) }
+        let alias_atom = atom_add_units(mut state, false, alias_units.view_of())
+        if alias_atom == 0u16 {
+            dde_atom_release(mut state, base_atom)
+            dde_fail(mut state, id, DMLERR_LOW_MEMORY)
+            User32CoreStateLease.put(move state)
+            return .Handled(0u64)
+        }
+        let svc = DdeService { owner: id, name: base_atom, alias: alias_atom }
+        state.dde_services.push(svc)
+        registered = .Some(svc)
+    }
+    if move state.dde_instances.remove(id) is .Some(inst) {
+        if filt == DNS_FILTERON { inst.flags = inst.flags | APPCMD_FILTERINITS }
+        else if filt == DNS_FILTEROFF { inst.flags = inst.flags & (APPCMD_FILTERINITS ^ 0xFFFF_FFFFu32) }
+        state.dde_instances.insert(id, move inst)
+    }
+    User32CoreStateLease.put(move state)
+    if op == DNS_UNREGISTER {
+        dde_unregister_services_unlocked(id, name)
+    } else if registered is .Some(svc) {
+        dde_broadcast_service_unlocked(svc, XTYP_REGISTER)
+    }
+    .Handled(1u64)
+}
+
+priv fn dde_establish_unlocked(
+    q: DdeConnectQuery,
+    server: u32,
+    svc: u16,
+    topic: u16,
+    list: u64,
+) -> Option<u64> needs { port_guest_mem.GuestMemSys, User32CoreHost, User32CoreStateLease } {
+    let state = User32CoreStateLease.take()?
+    let c_closing = if state.dde_instances.get_view(q.client) is .Some(i) { i.closing } else { true }
+    let s_closing = if state.dde_instances.get_view(server) is .Some(i) { i.closing } else { true }
+    let pair_opt: Option<(u64, u64)> = if !c_closing && !s_closing && (list == 0u64 || !dde_list_has_pair(state, list, svc, topic, server)) {
+        match (dde_alloc_token(mut state), dde_alloc_token(mut state)) {
+            (.Some(ch), .Some(sh)) => {
+                let status = ST_CONNECTED | ST_ISLOCAL | (if q.client == server { ST_ISSELF } else { 0u32 })
+                let s_svc = dde_atom_retain(mut state, svc.to_u64()) ?? 0u16
+                let s_top = dde_atom_retain(mut state, topic.to_u64()) ?? 0u16
+                let s_req = if q.service != 0u16 { dde_atom_retain(mut state, q.service.to_u64()) ?? 0u16 } else { 0u16 }
+                let c_svc = dde_atom_retain(mut state, svc.to_u64()) ?? 0u16
+                let c_top = dde_atom_retain(mut state, topic.to_u64()) ?? 0u16
+                let c_req = if q.service != 0u16 { dde_atom_retain(mut state, q.service.to_u64()) ?? 0u16 } else { 0u16 }
+                state.dde_endpoints.insert(sh, DdeEndpoint {
+                    owner: server, partner: ch, service: s_svc, requested: s_req, topic: s_top,
+                    context: q.context, identity: q.identity, status, user: 0u64, list: 0u64, links: [],
+                })
+                state.dde_endpoints.insert(ch, DdeEndpoint {
+                    owner: q.client, partner: sh, service: c_svc, requested: c_req, topic: c_top,
+                    context: q.context, identity: q.identity,
+                    status: status | ST_CLIENT | (if list != 0u64 { ST_INLIST } else { 0u32 }),
+                    user: 0u64, list, links: [],
+                })
+                User32CoreHost.meter_acquired(2u32)
+                if list != 0u64 {
+                    if move state.dde_lists.remove(list) is .Some(lst) {
+                        lst.handles.push(ch)
+                        state.dde_lists.insert(list, move lst)
+                    }
+                }
+                .Some((ch, sh))
+            }
+            _ => .None
+        }
+    } else {
+        .None
+    }
+    User32CoreStateLease.put(move state)
+    let (ch, sh) = pair_opt?
+    let empty_body: Vec<u8> = []
+    let self_flag: u64 = if q.client == server { 1u64 } else { 0u64 }
+    let conf = dde_invoke_event_unlocked(
+        server, XTYP_CONNECT_CONFIRM, 0u32, sh, topic, svc, DdeEventFlags { has_ctx: true }, q.context, empty_body.view_of(), 0u64, 0u64, self_flag,
+    )
+    let state2 = User32CoreStateLease.take()?
+    let out: Option<u64> = if conf.is_err() {
+        dde_remove_endpoint(mut state2, ch)
+        dde_remove_endpoint(mut state2, sh)
+        .None
+    } else {
+        let still_conn = if state2.dde_endpoints.get_view(ch) is .Some(e) { dde_ep_is_connected(e.status) } else { false }
+        if still_conn { .Some(ch) } else {
+            dde_remove_endpoint(mut state2, ch)
+            .None
+        }
+    }
+    User32CoreStateLease.put(move state2)
+    out
+}
+
+priv fn dde_run_connect_unlocked(
+    q: DdeConnectQuery,
+    list: u64,
+) -> Option<u64> needs { port_guest_mem.GuestMemSys, User32CoreHost, User32CoreStateLease } {
+    let state = User32CoreStateLease.take()?
+    let specific_owner: u32 = 0u32
+    let specific_name: u16 = 0u16
+    if q.service != 0u16 {
+        for i in 0u64..state.dde_services.len() {
+            if state.dde_services[i].alias == q.service {
+                specific_owner = state.dde_services[i].owner
+                specific_name = state.dde_services[i].name
+                break
+            }
+        }
+    }
+    let inst_ids: Vec<u32> = []
+    for k in state.dde_instances.keys_view() { inst_ids.push(k) }
+    inst_ids.sort()
+    let targets: Vec<(u32, u16)> = []
+    for i in 0u64..inst_ids.len() {
+        let sid = inst_ids[i]
+        let .Some(inst) = state.dde_instances.get_view(sid) else { continue }
+        if inst.closing || dde_client_only(inst.flags) || (inst.flags & CBF_FAIL_CONNECTIONS) != 0u32
+            || (sid == q.client && (inst.flags & CBF_FAIL_SELFCONNECTIONS) != 0u32)
+        {
+            continue
+        }
+        if specific_owner != 0u32 {
+            if sid == specific_owner { targets.push((sid, specific_name)) }
+            continue
+        }
+        let ok = (inst.flags & APPCMD_FILTERINITS) == 0u32
+        if !ok {
+            for j in 0u64..state.dde_services.len() {
+                if state.dde_services[j].owner == sid && (q.service == 0u16 || state.dde_services[j].name == q.service) {
+                    ok = true
+                    break
+                }
+            }
+        }
+        if ok { targets.push((sid, q.service)) }
+    }
+    User32CoreStateLease.put(move state)
+
+    let empty_body: Vec<u8> = []
+    for ti in 0u64..targets.len() {
+        let (server, svc_atom) = targets[ti]
+        if list != 0u64 && svc_atom != 0u16 && q.topic != 0u16 {
+            let st_chk = User32CoreStateLease.take()?
+            let has = dde_list_has_pair(st_chk, list, svc_atom, q.topic, server)
+            User32CoreStateLease.put(move st_chk)
+            if has { continue }
+        }
+        let wild = svc_atom == 0u16 || q.topic == 0u16
+        let kind = if wild { XTYP_WILDCONNECT } else { XTYP_CONNECT }
+        let self_flag: u64 = if server == q.client { 1u64 } else { 0u64 }
+        let ans = dde_invoke_event_unlocked(
+            server, kind, 0u32, 0u64, q.topic, svc_atom, DdeEventFlags { has_ctx: true }, q.context, empty_body.view_of(), 0u64, 0u64, self_flag,
+        )
+        let .Ok(answer) = (move ans) else { continue }
+        let pairs: Vec<(u16, u16)> = []
+        if !wild {
+            if answer is .Value(v) {
+                if v != 0u64 && v != std.u64.MAX { pairs.push((svc_atom, q.topic)) }
+            }
+        } else if answer is .Data(data) {
+            let st_w = User32CoreStateLease.take()?
+            let seen: Set<u32> = Set.new()
+            let off: u64 = 0u64
+            let terminated = false
+            let valid = true
+            while off + 16u64 <= data.len() {
+                let n64 = std.bytes.load_u64_le(data.view_of(), off)
+                let t64 = std.bytes.load_u64_le(data.view_of(), off + 8u64)
+                off += 16u64
+                if n64 == 0u64 && t64 == 0u64 { terminated = true; break }
+                if pairs.len() >= 4096u64 || !dde_can_use(st_w, server, n64) || !dde_can_use(st_w, server, t64) {
+                    valid = false; break
+                }
+                let na = n64.to_u16()
+                let ta = t64.to_u16()
+                if (svc_atom != 0u16 && svc_atom != na) || (q.topic != 0u16 && q.topic != ta) { continue }
+                if seen.insert((na.to_u32() << 16u32) | ta.to_u32()) { pairs.push((na, ta)) }
+            }
+            User32CoreStateLease.put(move st_w)
+            if !terminated || !valid { pairs.clear() }
+        }
+        for pi in 0u64..pairs.len() {
+            let (ps, pt) = pairs[pi]
+            if dde_establish_unlocked(q, server, ps, pt, list) is .Some(h) {
+                if list == 0u64 { return .Some(h) }
+            }
+        }
+    }
+    let st_end = User32CoreStateLease.take()?
+    let out: Option<u64> = if list != 0u64 {
+        if st_end.dde_lists.get_view(list) is .Some(lst) && !lst.handles.is_empty() { .Some(list) } else {
+            dde_fail(mut st_end, q.client, DMLERR_NO_CONV_ESTABLISHED)
+            .None
+        }
+    } else {
+        dde_fail(mut st_end, q.client, DMLERR_NO_CONV_ESTABLISHED)
+        .None
+    }
+    User32CoreStateLease.put(move st_end)
+    out
+}
+
+priv fn dde_disconnect_unlocked(h: u64) -> i32 needs { port_guest_mem.GuestMemSys, User32CoreHost, User32CoreStateLease } {
+    let .Some(state) = User32CoreStateLease.take() else { return WIN32_FALSE }
+    let (owner, partner, connected) = if state.dde_endpoints.get_view(h) is .Some(e) {
+        (e.owner, e.partner, dde_ep_is_connected(e.status))
+    } else {
+        dde_fail(mut state, 0u32, DMLERR_INVALIDPARAMETER)
+        User32CoreStateLease.put(move state)
+        return WIN32_FALSE
+    }
+    if !dde_owned(state, owner) {
+        dde_fail(mut state, 0u32, DMLERR_INVALIDPARAMETER)
+        User32CoreStateLease.put(move state)
+        return WIN32_FALSE
+    }
+    if !connected {
+        dde_remove_endpoint(mut state, h)
+        User32CoreStateLease.put(move state)
+        return WIN32_TRUE
+    }
+    if move state.dde_endpoints.remove(h) is .Some(e) {
+        e.status = (e.status & (ST_CONNECTED ^ 0xFFFF_FFFFu32)) | ST_TERMINATED
+        state.dde_endpoints.insert(h, move e)
+    }
+    let partner_owner: u32 = 0u32
+    let partner_is_client = false
+    if move state.dde_endpoints.remove(partner) is .Some(pe) {
+        pe.status = (pe.status & (ST_CONNECTED ^ 0xFFFF_FFFFu32)) | ST_TERMINATED
+        partner_owner = pe.owner
+        partner_is_client = dde_ep_is_client(pe.status)
+        state.dde_endpoints.insert(partner, move pe)
+    }
+    dde_txns_cancel(mut state, h)
+    User32CoreStateLease.put(move state)
+    if partner_owner != 0u32 {
+        let empty_body: Vec<u8> = []
+        let self_f: u64 = if partner_owner == owner { 1u64 } else { 0u64 }
+        let _ = dde_invoke_event_unlocked(
+            partner_owner, XTYP_DISCONNECT, 0u32, partner, 0u16, 0u16, DdeEventFlags {}, dde_empty_ctx(), empty_body.view_of(), 0u64, 0u64, self_f,
+        )
+    }
+    if User32CoreStateLease.take() is .Some(st2) {
+        dde_remove_endpoint(mut st2, h)
+        if !partner_is_client { dde_remove_endpoint(mut st2, partner) }
+        User32CoreStateLease.put(move st2)
+    }
+    WIN32_TRUE
+}
+
+priv fn dde_post_link_unlocked(
+    h: u64,
+    item: u16,
+    format: u32,
+    left: u64,
+) -> bool needs { port_guest_mem.GuestMemSys, User32CoreHost, User32CoreStateLease } {
+    let .Some(state) = User32CoreStateLease.take() else { return false }
+    let (c_owner, partner, topic, c_ok) = if state.dde_endpoints.get_view(h) is .Some(ce) {
+        (ce.owner, ce.partner, ce.topic, dde_ep_is_client(ce.status) && dde_ep_is_connected(ce.status))
+    } else {
+        (0u32, 0u64, 0u16, false)
+    }
+    let s_owner = if c_ok && state.dde_endpoints.get_view(partner) is .Some(se) { se.owner } else { 0u32 }
+    let c_tid = if s_owner != 0u32 && dde_owned(state, s_owner) {
+        if state.dde_instances.get_view(c_owner) is .Some(ci) { ci.tid } else { 0u32 }
+    } else {
+        0u32
+    }
+    if c_tid == 0u32 {
+        User32CoreStateLease.put(move state)
+        return false
+    }
+    let found = false
+    let already_waiting = false
+    let link_flags: u32 = 0u32
+    if move state.dde_endpoints.remove(h) is .Some(ce) {
+        for i in 0u64..ce.links.len() {
+            if ce.links[i].item == item && ce.links[i].format == format {
+                let l = ce.links[i]
+                found = true
+                link_flags = l.flags
+                if l.waiting { already_waiting = true; l.dirty = true }
+                else { l.waiting = (l.flags & XTYPF_ACKREQ) != 0u32 }
+                ce.links[i] = l
+                break
+            }
+        }
+        state.dde_endpoints.insert(h, move ce)
+    }
+    User32CoreStateLease.put(move state)
+    if !found { return false }
+    if already_waiting { return true }
+    let has_body = false
+    let body: Vec<u8> = []
+    if (link_flags & XTYPF_NODATA) == 0u32 {
+        let empty_body: Vec<u8> = []
+        match dde_invoke_event_unlocked(
+            s_owner, XTYP_ADVREQ, format, partner, topic, item, DdeEventFlags {}, dde_empty_ctx(), empty_body.view_of(), 0u64, left, 0u64,
+        ) {
+            .Ok(.Data(bytes)) => { has_body = true; body = move bytes }
+            .Ok(.Value(_)) => {
+                if User32CoreStateLease.take() is .Some(st) { dde_clear_link_wait(mut st, h, item, format); User32CoreStateLease.put(move st) }
+                return true
+            }
+            .Err(_) => {
+                if User32CoreStateLease.take() is .Some(st) { dde_clear_link_wait(mut st, h, item, format); User32CoreStateLease.put(move st) }
+                return false
+            }
+        }
+    }
+    let .Some(st2) = User32CoreStateLease.take() else { return false }
+    let retained = dde_atom_retain(mut st2, item.to_u64()) ?? 0u16
+    if retained == 0u16 {
+        dde_clear_link_wait(mut st2, h, item, format)
+        User32CoreStateLease.put(move st2)
+        return false
+    }
+    let pending = DdePendingTxn {
+        client: h, server: partner, kind: XTYP_ADVDATA, item: retained, format, has_body, body: move body,
+        is_sync: false, user: 0u64, running: false, done: false, outcome: empty_outcome(),
+    }
+    let xid_opt = insert_txn(mut st2, move pending)
+    let ok = match xid_opt {
+        .Some(xid) => {
+            if User32CoreHost.queue_dde_dispatch(c_tid, xid) {
+                true
+            } else {
+                if move st2.dde_txns.remove(xid) is .Some(rem) { dde_atom_release(mut st2, rem.item) }
+                dde_clear_link_wait(mut st2, h, item, format)
+                false
+            }
+        }
+        .None => {
+            dde_atom_release(mut st2, retained)
+            dde_clear_link_wait(mut st2, h, item, format)
+            false
+        }
+    }
+    User32CoreStateLease.put(move st2)
+    ok
+}
+
+priv fn dde_dispatch_pending_unlocked(xid: u32) needs { port_guest_mem.GuestMemSys, User32CoreHost, User32CoreStateLease } {
+    let .Some(state) = User32CoreStateLease.take() else { return }
+    let target: u64 = 0u64
+    let is_completion = false
+    let client_h: u64 = 0u64
+    let server_h: u64 = 0u64
+    let kind: u32 = 0u32
+    let item: u16 = 0u16
+    let format: u32 = 0u32
+    let has_body = false
+    let body: Vec<u8> = []
+    let comp_err: u32 = 0u32
+    let comp_status: u32 = 0u32
+    let valid_p = false
+    if state.dde_txns.get_view(xid) is .Some(p) {
+        if txn_waiting(p) {
+            valid_p = true
+            target = txn_target(p); is_completion = p.done; client_h = p.client; server_h = p.server
+            kind = p.kind; item = p.item; format = p.format
+            if is_completion {
+                has_body = p.outcome.has_data; body = clone_u8_vec(p.outcome.data.view_of())
+                comp_err = p.outcome.error; comp_status = p.outcome.status
+            } else {
+                has_body = p.has_body; body = clone_u8_vec(p.body.view_of())
+            }
+        }
+    }
+    if !valid_p { User32CoreStateLease.put(move state); return }
+    let (ep_owner, ep_topic, ep_status) = if state.dde_endpoints.get_view(target) is .Some(e) {
+        (e.owner, e.topic, e.status)
+    } else {
+        (0u32, 0u16, 0u32)
+    }
+    if ep_owner == 0u32 || !dde_owned(state, ep_owner) || !dde_ep_is_connected(ep_status) || (ep_status & ST_BLOCKED) != 0u32 {
+        User32CoreStateLease.put(move state)
+        return
+    }
+    let inst_flags = if state.dde_instances.get_view(ep_owner) is .Some(i) { i.flags } else {
+        User32CoreStateLease.put(move state)
+        return
+    }
+    let filtered = !is_completion && (inst_flags & work_filter(kind)) != 0u32
+    if (ep_status & ST_BLOCKNEXT) != 0u32 {
+        if move state.dde_endpoints.remove(target) is .Some(e) {
+            e.status = (e.status & (ST_BLOCKNEXT ^ 0xFFFF_FFFFu32)) | ST_BLOCKED
+            state.dde_endpoints.insert(target, move e)
+        }
+    }
+    if move state.dde_txns.remove(xid) is .Some(p) {
+        p.running = true
+        state.dde_txns.insert(xid, move p)
+    }
+    User32CoreStateLease.put(move state)
+
+    let ev_kind = if is_completion { XTYP_XACT_COMPLETE } else { kind }
+    let ev_token: u64 = if is_completion { bool_to_u64(comp_err == 0u32) } else { 0u64 }
+    let ev_arg1: u64 = if is_completion { xid.to_u64() } else { 0u64 }
+    let ev_arg2: u64 = if is_completion { comp_status.to_u64() } else { 0u64 }
+    let answer: Result<DdeAnswer, u32> = if filtered {
+        .Err(DMLERR_NOTPROCESSED)
+    } else {
+        dde_invoke_event_unlocked(
+            ep_owner, ev_kind, format, target, ep_topic, item, DdeEventFlags { has_body }, dde_empty_ctx(), body.view_of(), ev_token, ev_arg1, ev_arg2,
+        )
+    }
+    let is_cbr_block = answer is .Ok(.Value(v)) && v == std.u64.MAX
+    let repeat_adv = false
+    let .Some(st2) = User32CoreStateLease.take() else { return }
+    if move st2.dde_txns.remove(xid) is .Some(p) {
+        p.running = false
+        if is_cbr_block {
+            st2.dde_txns.insert(xid, move p)
+            if move st2.dde_endpoints.remove(target) is .Some(e) {
+                e.status = e.status | ST_BLOCKED
+                st2.dde_endpoints.insert(target, move e)
+            }
+        } else if is_completion {
+            dde_atom_release(mut st2, p.item)
+        } else if kind == XTYP_ADVDATA {
+            let rel_item = p.item
+            if move st2.dde_endpoints.remove(client_h) is .Some(ce) {
+                for i in 0u64..ce.links.len() {
+                    if link_matches(ce.links[i], item, format) {
+                        let l = ce.links[i]
+                        l.waiting = false
+                        repeat_adv = l.dirty
+                        l.dirty = false
+                        ce.links[i] = l
+                        break
+                    }
+                }
+                st2.dde_endpoints.insert(client_h, move ce)
+            }
+            dde_atom_release(mut st2, rel_item)
+        } else {
+            let outcome = outcome_from_reply(work_base(kind), move answer)
+            let ok = outcome.error == 0u32
+            let is_sync = p.is_sync
+            p.done = true
+            p.outcome = move outcome
+            st2.dde_txns.insert(xid, move p)
+            if ok { update_advise_links(mut st2, client_h, server_h, kind, item, format) }
+            if !is_sync {
+                let c_tid: u32 = if st2.dde_endpoints.get_view(client_h) is .Some(ce) {
+                    if st2.dde_instances.get_view(ce.owner) is .Some(ci) { ci.tid } else { 0u32 }
+                } else {
+                    0u32
+                }
+                if c_tid == 0u32 || !User32CoreHost.queue_dde_dispatch(c_tid, xid) {
+                    if move st2.dde_txns.remove(xid) is .Some(rem) { dde_atom_release(mut st2, rem.item) }
+                }
+            }
+        }
+    }
+    User32CoreStateLease.put(move st2)
+    if repeat_adv { let _ = dde_post_link_unlocked(client_h, item, format, 0xFFFFu64) }
+}
+
+priv fn dde_client_txn_unlocked(
+    src_va: u64, count: u32, h: u64, item: u64, format_in: u32, kind: u32, timeout: u32, result_va: u64,
+) -> User32CoreUnlockedResult needs { port_guest_mem.GuestMemSys, User32CoreHost, User32CoreStateLease } {
+    let .Some(state) = User32CoreStateLease.take() else { return .StateUnavailable }
+    let enq_opt: Option<DdeTxnEnqueued> = if state.destroyed { .None } else {
+        dde_client_txn_enqueue(mut state, src_va, count, h, item, format_in, kind, timeout, result_va)
+    }
+    let .Some(enq) = enq_opt else {
+        User32CoreStateLease.put(move state)
+        return .Handled(0u64)
+    }
+    let sync_local = !enq.is_async && enq.srv_tid == enq.tid
+    if !sync_local {
+        if !User32CoreHost.queue_dde_dispatch(enq.srv_tid, enq.xid) {
+            if move state.dde_txns.remove(enq.xid) is .Some(rem) { dde_atom_release(mut state, rem.item) }
+            if !enq.is_async { let _ = state.dde_sync_tids.remove(enq.tid) }
+            dde_fail(mut state, enq.owner, DMLERR_POSTMSG_FAILED)
+            User32CoreStateLease.put(move state)
+            return .Handled(0u64)
+        }
+        if enq.is_async {
+            if result_va != 0u64 { let _ = wr_u32(result_va, enq.xid) }
+            User32CoreStateLease.put(move state)
+            return .Handled(1u64)
+        }
+    }
+    User32CoreStateLease.put(move state)
+    if sync_local { dde_dispatch_pending_unlocked(enq.xid) }
+    let .Some(st2) = User32CoreStateLease.take() else { return .StateUnavailable }
+    let rv = dde_client_txn_finish_sync(mut st2, enq, kind, result_va)
+    User32CoreStateLease.put(move st2)
+    .Handled(rv)
+}
+
+priv fn dde_connect_unlocked(id: u32, svc: u64, topic: u64, ctx_va: u64) -> User32CoreUnlockedResult needs { port_guest_mem.GuestMemSys, User32CoreHost, User32CoreStateLease } {
+    let .Some(state) = User32CoreStateLease.take() else { return .StateUnavailable }
+    let q_opt: Option<DdeConnectQuery> = if state.destroyed { .None } else { dde_query_parse(mut state, id, svc, topic, ctx_va) }
+    User32CoreStateLease.put(move state)
+    let .Some(q) = q_opt else { return .Handled(0u64) }
+    let res = dde_run_connect_unlocked(q, 0u64) ?? 0u64
+    if User32CoreStateLease.take() is .Some(st2) { dde_query_release(mut st2, q); User32CoreStateLease.put(move st2) }
+    .Handled(res)
+}
+
+priv fn dde_connect_list_unlocked(id: u32, svc: u64, topic: u64, old: u64, ctx_va: u64) -> User32CoreUnlockedResult needs { port_guest_mem.GuestMemSys, User32CoreHost, User32CoreStateLease } {
+    let .Some(state) = User32CoreStateLease.take() else { return .StateUnavailable }
+    if state.destroyed { User32CoreStateLease.put(move state); return .Handled(0u64) }
+    let .Some(q) = dde_query_parse(mut state, id, svc, topic, ctx_va) else {
+        User32CoreStateLease.put(move state); return .Handled(0u64)
+    }
+    if old != 0u64 && !(state.dde_lists.get_view(old) is .Some(l) && l.owner == id) {
+        dde_query_release(mut state, q)
+        dde_fail(mut state, id, DMLERR_INVALIDPARAMETER)
+        User32CoreStateLease.put(move state); return .Handled(0u64)
+    }
+    let .Some(list) = dde_alloc_token(mut state) else {
+        dde_query_release(mut state, q)
+        dde_fail(mut state, id, DMLERR_LOW_MEMORY)
+        User32CoreStateLease.put(move state); return .Handled(0u64)
+    }
+    let handles: Vec<u64> = []
+    let stale: Vec<u64> = []
+    if old != 0u64 {
+        if move state.dde_lists.remove(old) is .Some(prev) {
+            for i in 0u64..prev.handles.len() {
+                let h = prev.handles[i]
+                if move state.dde_endpoints.remove(h) is .Some(e) {
+                    if dde_ep_is_connected(e.status) && dde_ep_matches(e.service, e.requested, e.topic, low_u16(svc), low_u16(topic)) {
+                        e.list = list; handles.push(h)
+                    } else {
+                        stale.push(h)
+                    }
+                    state.dde_endpoints.insert(h, move e)
+                }
+            }
+        }
+    }
+    state.dde_lists.insert(list, DdeConvList { owner: id, handles: move handles })
+    User32CoreStateLease.put(move state)
+    for i in 0u64..stale.len() { let _ = dde_disconnect_unlocked(stale[i]) }
+    let ok = dde_run_connect_unlocked(q, list).is_some()
+    if User32CoreStateLease.take() is .Some(st2) {
+        dde_query_release(mut st2, q)
+        if !ok { let _ = st2.dde_lists.remove(list) }
+        User32CoreStateLease.put(move st2)
+    }
+    .Handled(if ok { list } else { 0u64 })
+}
+
+priv fn dde_disconnect_list_unlocked(list: u64) -> User32CoreUnlockedResult needs { port_guest_mem.GuestMemSys, User32CoreHost, User32CoreStateLease } {
+    let .Some(state) = User32CoreStateLease.take() else { return .StateUnavailable }
+    let owner: u32 = if state.dde_lists.get_view(list) is .Some(l) { l.owner } else { 0u32 }
+    if owner == 0u32 || !dde_owned(state, owner) {
+        dde_fail(mut state, 0u32, DMLERR_INVALIDPARAMETER)
+        User32CoreStateLease.put(move state); return .Handled(0u64)
+    }
+    let .Some(removed) = (move state.dde_lists.remove(list)) else {
+        User32CoreStateLease.put(move state); return .Handled(0u64)
+    }
+    User32CoreStateLease.put(move state)
+    for i in 0u64..removed.handles.len() {
+        let h = removed.handles[i]
+        let live = match User32CoreStateLease.take() {
+            .Some(st) => { let c = st.dde_endpoints.contains(h); User32CoreStateLease.put(move st); c }
+            .None => false
+        }
+        if live { let _ = dde_disconnect_unlocked(h) }
+    }
+    .Handled(i32_to_u64(WIN32_TRUE))
+}
+
+priv fn dde_enable_callback_unlocked(id: u32, h: u64, cmd: u32) -> User32CoreUnlockedResult needs { port_guest_mem.GuestMemSys, User32CoreHost, User32CoreStateLease } {
+    let .Some(state) = User32CoreStateLease.take() else { return .StateUnavailable }
+    if cmd == EC_DISABLE || cmd == EC_QUERYWAITING {
+        let r = u32_dde_enable_callback(mut state, id, h, cmd)
+        User32CoreStateLease.put(move state)
+        return .Handled(i32_to_u64(r))
+    }
+    if !dde_require_owned(mut state, id) { User32CoreStateLease.put(move state); return .Handled(0u64) }
+    let cmd_ok = cmd == EC_ENABLEALL || cmd == EC_ENABLEONE
+    let h_ok = h == 0u64 || (state.dde_endpoints.get_view(h) is .Some(e) && e.owner == id)
+    if !cmd_ok || !h_ok {
+        dde_fail(mut state, id, DMLERR_INVALIDPARAMETER)
+        User32CoreStateLease.put(move state); return .Handled(0u64)
+    }
+    let targets: Set<u64> = Set.new()
+    let ekeys: Vec<u64> = []
+    for k in state.dde_endpoints.keys_view() { ekeys.push(k) }
+    for i in 0u64..ekeys.len() {
+        let k = ekeys[i]
+        if move state.dde_endpoints.remove(k) is .Some(e) {
+            if e.owner == id && (h == 0u64 || k == h) {
+                let _ = targets.insert(k)
+                e.status = (e.status & ((ST_BLOCKED | ST_BLOCKNEXT) ^ 0xFFFF_FFFFu32)) | cmd
+            }
+            state.dde_endpoints.insert(k, move e)
+        }
+    }
+    let waiting: Vec<u32> = []
+    for k in state.dde_txns.keys_view() {
+        if state.dde_txns.get_view(k) is .Some(p) && txn_waiting(p) && targets.contains(txn_target(p)) {
+            waiting.push(k)
+        }
+    }
+    User32CoreStateLease.put(move state)
+    waiting.sort()
+    for i in 0u64..waiting.len() { dde_dispatch_pending_unlocked(waiting[i]) }
+    .Handled(i32_to_u64(WIN32_TRUE))
+}
+
+priv fn dde_post_advise_unlocked(id: u32, topic: u64, item: u64) -> User32CoreUnlockedResult needs { port_guest_mem.GuestMemSys, User32CoreHost, User32CoreStateLease } {
+    let .Some(state) = User32CoreStateLease.take() else { return .StateUnavailable }
+    if !dde_require_owned(mut state, id) { User32CoreStateLease.put(move state); return .Handled(0u64) }
+    let bad = if state.dde_instances.get_view(id) is .Some(i) { i.closing || dde_client_only(i.flags) } else { true }
+    if bad { dde_fail(mut state, id, DMLERR_DLL_USAGE); User32CoreStateLease.put(move state); return .Handled(0u64) }
+    if (topic != 0u64 && !dde_can_use(state, id, topic)) || (item != 0u64 && !dde_can_use(state, id, item)) {
+        dde_fail(mut state, id, DMLERR_INVALIDPARAMETER); User32CoreStateLease.put(move state); return .Handled(0u64)
+    }
+    let work: Vec<(u64, u16, u16, u32, u32)> = []
+    let ekeys: Vec<u64> = []
+    for k in state.dde_endpoints.keys_view() { ekeys.push(k) }
+    ekeys.sort()
+    for i in 0u64..ekeys.len() {
+        let h = ekeys[i]
+        let .Some(e) = state.dde_endpoints.get_view(h) else { continue }
+        if !dde_ep_is_client(e.status) || !dde_ep_is_connected(e.status) || (topic != 0u64 && e.topic.to_u64() != topic) { continue }
+        if !(state.dde_endpoints.get_view(e.partner) is .Some(se) && se.owner == id) { continue }
+        for j in 0u64..e.links.len() {
+            let l = e.links[j]
+            if item == 0u64 || item == l.item.to_u64() { work.push((h, e.topic, l.item, l.format, l.flags)) }
+        }
+    }
+    User32CoreStateLease.put(move state)
+    let counts: Map<u64, u64> = Map.new()
+    for i in 0u64..work.len() {
+        let (_, t, it, fmt, fl) = work[i]
+        if (fl & XTYPF_NODATA) == 0u32 {
+            let key = (t.to_u64() << 48u64) | (it.to_u64() << 32u64) | fmt.to_u64()
+            counts.insert(key, (counts.lookup(key) ?? 0u64) + 1u64)
+        }
+    }
+    let ok = true
+    for i in 0u64..work.len() {
+        let (h, t, it, fmt, fl) = work[i]
+        let left: u64 = if (fl & XTYPF_NODATA) != 0u32 { 0u64 } else {
+            let key = (t.to_u64() << 48u64) | (it.to_u64() << 32u64) | fmt.to_u64()
+            let cur = sat_sub64(counts.lookup(key) ?? 1u64, 1u64)
+            counts.insert(key, cur)
+            if cur < 0xFFFEu64 { cur } else { 0xFFFEu64 }
+        }
+        if !dde_post_link_unlocked(h, it, fmt, left) { ok = false }
+    }
+    if !ok {
+        if User32CoreStateLease.take() is .Some(st) { dde_fail(mut st, id, DMLERR_POSTMSG_FAILED); User32CoreStateLease.put(move st) }
+    }
+    .Handled(i32_to_u64(bool_to_i32(ok)))
+}
+
+priv fn dde_reconnect_unlocked(h: u64) -> User32CoreUnlockedResult needs { port_guest_mem.GuestMemSys, User32CoreHost, User32CoreStateLease } {
+    let .Some(state) = User32CoreStateLease.take() else { return .StateUnavailable }
+    let owner: u32 = 0u32
+    let status: u32 = 0u32
+    let svc_want: u16 = 0u16
+    let topic: u16 = 0u16
+    let ctx = dde_empty_ctx()
+    let user: u64 = 0u64
+    let list: u64 = 0u64
+    let old_links: Vec<(u16, u32, u32)> = []
+    if state.dde_endpoints.get_view(h) is .Some(e) {
+        owner = e.owner; status = e.status
+        svc_want = if e.requested != 0u16 { e.requested } else { e.service }
+        topic = e.topic; ctx = e.context; user = e.user; list = e.list
+        for i in 0u64..e.links.len() { old_links.push((e.links[i].item, e.links[i].format, e.links[i].flags)) }
+    } else {
+        dde_fail(mut state, 0u32, DMLERR_INVALIDPARAMETER)
+        User32CoreStateLease.put(move state); return .Handled(0u64)
+    }
+    if !dde_owned(state, owner) || !dde_ep_is_client(status) || dde_ep_is_connected(status) || (status & ST_TERMINATED) == 0u32 {
+        dde_fail(mut state, if dde_owned(state, owner) { owner } else { 0u32 }, DMLERR_INVALIDPARAMETER)
+        User32CoreStateLease.put(move state); return .Handled(0u64)
+    }
+    User32CoreStateLease.put(move state)
+    let q = DdeConnectQuery { client: owner, service: svc_want, topic, context: ctx, identity: dde_qos_from_context(ctx) }
+    let .Some(nh) = dde_run_connect_unlocked(q, 0u64) else { return .Handled(0u64) }
+    let .Some(st2) = User32CoreStateLease.take() else { return .StateUnavailable }
+    let in_list = false
+    if list != 0u64 {
+        if move st2.dde_lists.remove(list) is .Some(lst) {
+            lst.handles.push(nh); st2.dde_lists.insert(list, move lst); in_list = true
+        }
+    }
+    let linked = if move st2.dde_endpoints.remove(nh) is .Some(ne) {
+        ne.user = user
+        if in_list { ne.list = list; ne.status = ne.status | ST_INLIST }
+        st2.dde_endpoints.insert(nh, move ne)
+        true
+    } else {
+        false
+    }
+    User32CoreStateLease.put(move st2)
+    if !linked { return .Handled(0u64) }
+    for i in 0u64..old_links.len() {
+        let (it, fmt, fl) = old_links[i]
+        let _ = dde_client_txn_unlocked(0u64, 0u32, nh, it.to_u64(), fmt, XTYP_ADVSTART | fl, 5000u32, 0u64)
+    }
+    let _ = dde_disconnect_unlocked(h)
+    let .Some(st3) = User32CoreStateLease.take() else { return .StateUnavailable }
+    let ok = if st3.dde_endpoints.get_view(nh) is .Some(e) { dde_ep_is_connected(e.status) } else { false }
+    User32CoreStateLease.put(move st3)
+    .Handled(if ok { nh } else { 0u64 })
+}
+
+priv fn dde_uninitialize_unlocked(id: u32) -> User32CoreUnlockedResult needs { port_guest_mem.GuestMemSys, User32CoreHost, User32CoreStateLease } {
+    let .Some(state) = User32CoreStateLease.take() else { return .StateUnavailable }
+    if !dde_require_owned(mut state, id) { User32CoreStateLease.put(move state); return .Handled(0u64) }
+    let .Some(i) = (move state.dde_instances.remove(id)) else { User32CoreStateLease.put(move state); return .Handled(0u64) }
+    if i.closing || i.callbacks > 0u32 {
+        i.error = DMLERR_REENTRANCY; state.dde_instances.insert(id, move i)
+        User32CoreStateLease.put(move state); return .Handled(0u64)
+    }
+    let busy = for dk in state.dde_data.keys_view() {
+        if state.dde_data.get_view(dk) is .Some(d) && d.owner == id && d.accesses != 0u32 { break true }
+    } else {
+        false
+    }
+    if busy {
+        i.error = DMLERR_BUSY; state.dde_instances.insert(id, move i)
+        User32CoreStateLease.put(move state); return .Handled(0u64)
+    }
+    i.closing = true
+    state.dde_instances.insert(id, move i)
+    let eps: Vec<u64> = []
+    for k in state.dde_endpoints.keys_view() {
+        if state.dde_endpoints.get_view(k) is .Some(e) && e.owner == id { eps.push(k) }
+    }
+    User32CoreStateLease.put(move state)
+    for idx in 0u64..eps.len() {
+        let h = eps[idx]
+        let live = match User32CoreStateLease.take() {
+            .Some(st) => { let c = st.dde_endpoints.contains(h); User32CoreStateLease.put(move st); c }
+            .None => false
+        }
+        if live { let _ = dde_disconnect_unlocked(h) }
+    }
+    if User32CoreStateLease.take() is .Some(st2) {
+        let lkeys: Vec<u64> = []
+        for k in st2.dde_lists.keys_view() {
+            if st2.dde_lists.get_view(k) is .Some(l) && l.owner == id { lkeys.push(k) }
+        }
+        for idx in 0u64..lkeys.len() { let _ = st2.dde_lists.remove(lkeys[idx]) }
+        User32CoreStateLease.put(move st2)
+    }
+    dde_unregister_services_unlocked(id, 0u64)
+    let .Some(st3) = User32CoreStateLease.take() else { return .StateUnavailable }
+    let .Some(inst) = (move st3.dde_instances.remove(id)) else {
+        User32CoreStateLease.put(move st3); return .Handled(i32_to_u64(WIN32_TRUE))
+    }
+    let handles: Vec<u64> = []
+    for dk in st3.dde_data.keys_view() {
+        if st3.dde_data.get_view(dk) is .Some(d) && d.owner == id { handles.push(dk) }
+    }
+    for idx in 0u64..handles.len() {
+        let h = handles[idx]
+        let _ = st3.dde_data.remove(h)
+        let _ = gheap_free(mut st3, h)
+    }
+    let skeys: Vec<u16> = []
+    for ak in inst.strings.keys_view() { skeys.push(ak) }
+    for idx in 0u64..skeys.len() {
+        let atom = skeys[idx]
+        let refs = inst.strings.lookup(atom) ?? 0u32
+        for _ in 0u32..refs { let _ = atom_delete_id(mut st3, false, atom) }
+    }
+    let hwnd = inst.hwnd
+    User32CoreStateLease.put(move st3)
+    if User32CoreHost.window_exists(hwnd) { let _ = User32CoreHost.destroy_window(hwnd) }
+    .Handled(i32_to_u64(WIN32_TRUE))
+}
+
+/// Dispatch callback-invoking DDEML exports without holding `User32CoreState`
+/// across guest `PFNCALLBACK` calls.
+pub fn try_dispatch_unlocked(
+    va: u64,
+    a: Win64Args,
+) -> User32CoreUnlockedResult needs {
+    port_guest_mem.GuestMemSys,
+    User32CoreHost,
+    User32CoreStateLease,
+} {
+    let .Some(id) = export_id_from_va(DISPATCH_BASE, DISPATCH_STRIDE, va) else { return .Fallback }
+    match id {
+        12u32 => dde_client_txn_unlocked(a.rcx, low_u32(a.rdx), a.r8, a.r9, a.arg_u32(4u64), a.arg_u32(5u64), a.arg_u32(6u64), a.arg(7u64))
+        14u32 => dde_connect_unlocked(low_u32(a.rcx), a.rdx, a.r8, a.r9)
+        15u32 => dde_connect_list_unlocked(low_u32(a.rcx), a.rdx, a.r8, a.r9, a.arg(4u64))
+        19u32 => .Handled(i32_to_u64(dde_disconnect_unlocked(a.rcx)))
+        20u32 => dde_disconnect_list_unlocked(a.rcx)
+        21u32 => dde_enable_callback_unlocked(low_u32(a.rcx), a.rdx, low_u32(a.r8))
+        31u32 => dde_name_service_unlocked(low_u32(a.rcx), a.rdx, a.r8, low_u32(a.r9))
+        32u32 => dde_post_advise_unlocked(low_u32(a.rcx), a.rdx, a.r8)
+        37u32 => dde_reconnect_unlocked(a.rcx)
+        41u32 => dde_uninitialize_unlocked(low_u32(a.rcx))
+        _ => .Fallback
+    }
+}

@@ -1,0 +1,318 @@
+// SPDX-License-Identifier: LGPL-2.1-or-later
+// Derived from crates/win32-rt/src/user32/ (msgbox, menu) and Wine 12.0-rc2
+// dlls/user32/{msgbox,menu}.c.
+// Copyright 1993-2026 the Wine project authors and Port Factory contributors.
+// See THIRD_PARTY_NOTICES.md and LICENSE-LGPL-2.1.
+
+/// Ownership-transfer lease service and unlocked re-entrant dispatchers for
+/// `win32_user32_b` (slot `0x27`).
+///
+/// Releases `User32BStateLease` across `DrawMenuBarTemp` (`WM_MEASUREITEM` /
+/// `WM_DRAWITEM`) so re-entrant `GetMenuItemCount` and nested `DrawMenuBarTemp`
+/// calls never fail with `BUSY`. `MessageBox*` (`164..=169`) remain on the
+/// locked path (returning `ERROR_REQUIRES_INTERACTIVE_WINDOWSTATION`) until
+/// `ext_boot.blood` `SetTimer` fires `WM_TIMER` and `WH_CBT` hooks dispatch.
+namespace win32_user32_b
+
+/// Ownership-transfer lease over `User32BState` (matches `gen_win32_shards.py`
+/// `"lease_service": true` `SlotLease_user32_b` contract).
+pub service User32BStateLease {
+    fn take() -> Option<User32BState>
+    fn put(move st: User32BState)
+}
+
+/// Outcome of `try_dispatch_unlocked`.
+@derive(Copy, Eq, Show)
+pub enum User32BUnlockedResult {
+    Handled(u64)
+    StateUnavailable
+    Fallback
+}
+
+priv fn u32b_lease_free_va(va: u64) needs { port_guest_mem.GuestMemSys, User32BStateLease } {
+    if va == 0u64 { return }
+    if User32BStateLease.take() is .Some(s) {
+        guest_vm_free(mut s, va)
+        User32BStateLease.put(move s)
+    }
+}
+
+priv fn measure_owner_item_unlocked(
+    owner: u64,
+    item: MenuItem,
+    init_h: u32,
+) -> Option<(i32, i32)> needs { port_guest_mem.GuestMemSys, User32BHost, User32BStateLease } {
+    if !callback_owner_ok(owner) { return .None }
+    let s = User32BStateLease.take()?
+    let buf = guest_vm_alloc_zero(mut s, 32u64)
+    User32BStateLease.put(move s)
+    if buf == 0u64 { return .None }
+    let _ = wr_u32(buf, 1u32)
+    let _ = wr_u32(buf + 4u64, 0u32)
+    let _ = wr_u32(buf + 8u64, item.id)
+    let _ = wr_u32(buf + 12u64, 0u32)
+    let _ = wr_u32(buf + 16u64, init_h)
+    let _ = wr_u32(buf + 20u64, 0u32)
+    let _ = wr_u64(buf + 24u64, item.data)
+    let measured = User32BHost.send_message(owner, WM_MEASUREITEM, 0u64, buf.cast_signed())
+    let w = rd_u32(buf + 12u64) ?? 0u32
+    let h = rd_u32(buf + 16u64) ?? 0u32
+    u32b_lease_free_va(buf)
+    if !User32BHost.window_exists(owner) {
+        set_last_error(ERR_INVALID_WINDOW_HANDLE)
+        return .None
+    }
+    if (item.kind & MF_OWNERDRAW) != 0u32 {
+        if w > std.i32.MAX.cast_unsigned() { return .None }
+        let hi = if h <= std.i32.MAX.cast_unsigned() { h.to_i32() } else { init_h.cast_signed() }
+        return .Some((w.to_i32(), hi))
+    }
+    if measured == 0i64 || w < 1u32 || w > 32768u32 || h < 1u32 || h > 32768u32 {
+        set_last_error(ERR_INVALID_DATA)
+        return .None
+    }
+    .Some((w.to_i32(), h.to_i32()))
+}
+
+priv fn draw_owner_item_unlocked(
+    mdc: MenuDc,
+    owner: u64,
+    menu: u64,
+    item: MenuItem,
+    rect: Rect,
+    origin: Option<Rect>,
+) -> bool needs { port_guest_mem.GuestMemSys, User32BHost, User32BStateLease } {
+    if !callback_owner_ok(owner) { return false }
+    let selected = (item.state & MF_HILITE) != 0u32
+    let disabled = (item.state & MF_DISABLED_MASK) != 0u32
+    let st = (if selected { 1u32 } else { 0u32 }) | (if disabled { 4u32 } else { 0u32 }) | (item.state & MF_CHECKED)
+    if (item.state & 1u32) != 0u32 { st = st | 2u32 }
+    if (item.state & MF_DEFAULT) != 0u32 { st = st | 0x20u32 }
+    let .Some(s) = User32BStateLease.take() else { return false }
+    let buf = guest_vm_alloc_zero(mut s, 64u64)
+    User32BStateLease.put(move s)
+    if buf == 0u64 { return false }
+    let _ = wr_u32(buf, 1u32)
+    let _ = wr_u32(buf + 4u64, 0u32)
+    let _ = wr_u32(buf + 8u64, item.id)
+    let _ = wr_u32(buf + 12u64, 1u32)
+    let _ = wr_u32(buf + 16u64, st)
+    let _ = wr_u32(buf + 20u64, 0u32)
+    let _ = wr_u64(buf + 24u64, menu)
+    let _ = wr_u64(buf + 32u64, mdc.dc)
+    let _ = wr_rect(buf + 40u64, rect)
+    let _ = wr_u64(buf + 56u64, item.data)
+    let saved = User32BHost.gdi_save_dc(mdc.dc)
+    let ok = false
+    if saved != 0i32 {
+        let clipped = if origin is .Some(b) {
+            User32BHost.gdi_intersect_clip_rect(mdc.dc, b.left, b.top, b.right, b.bottom) != 0i32
+                && User32BHost.gdi_offset_viewport_org_ex(mdc.dc, b.left, b.top)
+        } else {
+            true
+        }
+        let drawn = clipped && User32BHost.send_message(owner, WM_DRAWITEM, 0u64, buf.cast_signed()) != 0i64
+        ok = User32BHost.gdi_restore_dc(mdc.dc, saved) && drawn
+    }
+    u32b_lease_free_va(buf)
+    ok
+}
+
+priv fn draw_menu_bar_temp_unlocked(
+    hwnd: u64,
+    dc: u64,
+    rect_va: u64,
+    menu0: u64,
+    font: u64,
+) -> User32BUnlockedResult needs { port_guest_mem.GuestMemSys, User32BHost, User32BStateLease } {
+    if !guest_valid(rect_va, 16u64, true) {
+        set_last_error(ERR_INVALID_PARAMETER)
+        return .Handled(0u64)
+    }
+    let .Some(origin) = rd_rect(rect_va) else { return .Handled(0u64) }
+    let .Some(s) = User32BStateLease.take() else { return .StateUnavailable }
+    if s.destroyed {
+        User32BStateLease.put(move s)
+        return .Handled(0u64)
+    }
+    let menu = if menu0 == 0u64 { u32b_get_menu(s, hwnd) } else { menu0 }
+    if !measuring_enter(mut s, menu) {
+        User32BStateLease.put(move s)
+        return .Handled(0u64)
+    }
+    let items: Vec<MenuItem> = []
+    let menu_rtl = false
+    if s.menus.get_view(menu) is .Some(m) {
+        items = clone_menu_items(m.items.view_of())
+        menu_rtl = m.rtl
+    } else {
+        measuring_leave(mut s)
+        User32BStateLease.put(move s)
+        set_last_error(ERR_INVALID_MENU_HANDLE)
+        return .Handled(0u64)
+    }
+    let has_owner_cb = for i in 0u64..items.len() {
+        if (items[i].kind & MF_OWNERDRAW) != 0u32 || items[i].bitmap == HBMMENU_CALLBACK {
+            break true
+        }
+    } else { false }
+    if !has_owner_cb {
+        measuring_leave(mut s)
+        let r = u32b_draw_menu_bar_temp(mut s, hwnd, dc, rect_va, menu0, font)
+        User32BStateLease.put(move s)
+        return .Handled(r.to_u64())
+    }
+    let mdc_opt = menu_dc_open(s, hwnd, dc, font, items_have_default(items.view_of()))
+    let br_bg = u32b_get_sys_color_brush(mut s, 4i32)
+    User32BStateLease.put(move s)
+    let .Some(mdc) = mdc_opt else {
+        if User32BStateLease.take() is .Some(sl) { measuring_leave(mut sl); User32BStateLease.put(move sl) }
+        return .Handled(0u64)
+    }
+    let rtl = menu_rtl || (if User32BHost.window_snapshot(hwnd) is .Some(w) { (w.exstyle & WS_EX_LAYOUTRTL) != 0u32 } else { false })
+    let w_raw_opt = checked_sub_i32(origin.right, origin.left)
+    let pad_opt = checked_mul_i32(mdc.char_width, 2i32)
+    let ok = w_raw_opt.is_some() && pad_opt.is_some()
+    let width = max_i32(w_raw_opt ?? 0i32, 0i32)
+    let pad = pad_opt ?? 0i32
+    let boxes: Vec<Rect> = []
+    let bitmaps: Vec<Option<MenuBitmap>> = []
+    let x = 0i32
+    let top = 1i32
+    let bottom = 1i32
+    let line: u64 = 0u64
+    let justify: Option<u64> = .None
+    let pos: u64 = 0u64
+    while ok && pos < items.len() {
+        let bmp: Option<MenuBitmap> = .None
+        if items[pos].bitmap != 0u64 && (items[pos].kind & (MF_OWNERDRAW | MF_SEPARATOR)) == 0u32 {
+            if items[pos].bitmap == HBMMENU_CALLBACK {
+                let .Some(sz) = measure_owner_item_unlocked(hwnd, items[pos], 0u32) else { ok = false; break }
+                if sz.0 > 0i32 && sz.1 > 0i32 {
+                    bmp = .Some(MenuBitmap { width: sz.0, height: sz.1, art: ART_CALLBACK, handle: items[pos].bitmap, param: 0u32 })
+                } else {
+                    ok = false; break
+                }
+            } else {
+                let .Some(sm) = User32BStateLease.take() else { ok = false; break }
+                let b_opt = measure_menu_bitmap(mut sm, hwnd, items[pos])
+                User32BStateLease.put(move sm)
+                let .Some(b) = b_opt else { ok = false; break }
+                bmp = .Some(b)
+            }
+        }
+        let sz_opt: Option<(i32, i32)> = if (items[pos].kind & MF_OWNERDRAW) != 0u32 {
+            match measure_owner_item_unlocked(hwnd, items[pos], mdc.height.cast_unsigned()) {
+                .Some(d) => match checked_add_i32(d.0, pad) { .Some(w) => .Some((w, mdc.row)), .None => .None }
+                .None => .None
+            }
+        } else {
+            let .Some(sm) = User32BStateLease.take() else { ok = false; break }
+            let r_sz = menu_dc_item_size(mut sm, mdc, hwnd, items[pos], bmp)
+            User32BStateLease.put(move sm)
+            r_sz
+        }
+        let .Some((iw, ih)) = sz_opt else { ok = false; break }
+        bitmaps.push(bmp)
+        if line < pos && ((items[pos].kind & MF_BREAKS) != 0u32 || iw > width - x) {
+            for k in line..boxes.len() { boxes[k].bottom = bottom }
+            line = pos
+            top = bottom
+            x = 0i32
+        }
+        let next = min_i32(std.i32.saturating_add(x, iw), width)
+        let .Some(tb) = checked_add_i32(top, ih) else { ok = false; break }
+        bottom = max_i32(bottom, tb)
+        boxes.push(Rect.new(x, top, next, bottom))
+        if (items[pos].kind & MF_RIGHTJUSTIFY) != 0u32 && justify.is_none() { justify = .Some(pos) }
+        x = next
+        pos += 1u64
+    }
+    let bar_rect = Rect {}
+    if ok {
+        for k in line..boxes.len() { boxes[k].bottom = bottom }
+        if justify is .Some(start) {
+            let s0 = max_u64(start, line)
+            let dx = width - x
+            for k in s0..boxes.len() { boxes[k].left += dx; boxes[k].right += dx }
+        }
+        for k in 0u64..boxes.len() {
+            let r = boxes[k]
+            if rtl { let nl = width - r.right; let nr = width - r.left; r.left = nl; r.right = nr }
+            match checked_offset_rect(r, origin.left, origin.top) {
+                .Some(off_r) => { boxes[k] = off_r }
+                .None => { ok = false; break }
+            }
+        }
+        let height = if items.is_empty() { 0i32 } else { bottom }
+        match checked_offset_rect(Rect.new(0i32, 0i32, width, height), origin.left, origin.top) {
+            .Some(br) => { bar_rect = br }
+            .None => { ok = false }
+        }
+    }
+    if ok && !items.is_empty() {
+        let filled = match User32BStateLease.take() {
+            .Some(sf) => {
+                let f = fill_rect(mut sf, mdc.dc, bar_rect, br_bg)
+                User32BStateLease.put(move sf)
+                f
+            }
+            .None => false
+        }
+        if !filled {
+            ok = false
+        } else {
+            for i in 0u64..items.len() {
+                let is_od = (items[i].kind & MF_OWNERDRAW) != 0u32
+                let is_cb = bitmaps[i] is .Some(b) && b.art == ART_CALLBACK
+                let drew = if is_od {
+                    boxes[i].left >= boxes[i].right || boxes[i].top >= boxes[i].bottom
+                        || draw_owner_item_unlocked(mdc, hwnd, menu, items[i], boxes[i], .None)
+                } else if is_cb {
+                    let b = bitmaps[i] ?? MenuBitmap { width: 0, height: 0, art: ART_CALLBACK, handle: 0, param: 0 }
+                    let ltop = (boxes[i].height() - b.height) / 2i32
+                    let local = Rect.new(3i32, ltop, 3i32 + b.width, ltop + b.height)
+                    draw_owner_item_unlocked(mdc, hwnd, menu, items[i], local, .Some(boxes[i]))
+                } else {
+                    match User32BStateLease.take() {
+                        .Some(sd) => {
+                            let d = draw_bar_item(mut sd, mdc, hwnd, menu, items[i], boxes[i], bitmaps[i])
+                            User32BStateLease.put(move sd)
+                            d
+                        }
+                        .None => false
+                    }
+                }
+                if !drew { ok = false; break }
+            }
+        }
+    }
+    menu_dc_close(mdc)
+    let ret: u32 = 0u32
+    if User32BStateLease.take() is .Some(se) {
+        measuring_leave(mut se)
+        if ok && guest_valid(rect_va, 16u64, true) {
+            let _ = wr_rect(rect_va, bar_rect)
+            ret = if items.is_empty() { menu_bar_metric(se, hwnd, 15i32).cast_unsigned() } else { bar_rect.height().cast_unsigned() }
+        }
+        User32BStateLease.put(move se)
+    }
+    .Handled(ret.to_u64())
+}
+
+
+/// Dispatch re-entrant `win32_user32_b` entry points without holding
+/// `User32BState` across `WM_MEASUREITEM` / `WM_DRAWITEM`.
+pub fn try_dispatch_unlocked(
+    va: u64,
+    a: Win64Args,
+) -> User32BUnlockedResult needs {
+    port_guest_mem.GuestMemSys,
+    User32BHost,
+    User32BStateLease,
+} {
+    if export_id_from_va_at(DISPATCH_BASE, DISPATCH_STRIDE, va) is .Some(id) && id == 60u64 {
+        return draw_menu_bar_temp_unlocked(a.rcx, a.rdx, a.r8, a.r9, a.arg(4u64))
+    }
+    .Fallback
+}

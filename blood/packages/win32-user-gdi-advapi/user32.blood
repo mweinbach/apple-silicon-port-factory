@@ -347,6 +347,7 @@ priv fn register_builtin_system_class(
     style: u32,
     cb_wnd_extra: u32,
     hbr_background: u64,
+    wndproc_va: u64,
 ) {
     let atom = match atom_override {
         .Some(a) => a
@@ -361,7 +362,7 @@ priv fn register_builtin_system_class(
         name: name.clone()
         lower_name: lower_name.clone()
         style: style | CS_GLOBALCLASS
-        wndproc_va: 0u64
+        wndproc_va
         cb_cls_extra: 0u32
         cb_wnd_extra
         h_instance: 0u64
@@ -376,19 +377,19 @@ priv fn register_builtin_system_class(
 }
 
 priv fn register_builtin_system_classes(mut state: User32State) {
-    register_builtin_system_class(mut state, .Some(ATOM_MENU), "#32768", CS_DBLCLKS | CS_SAVEBITS, 0u32, 0u64)
-    register_builtin_system_class(mut state, .Some(ATOM_DIALOG), "#32770", CS_DBLCLKS | CS_SAVEBITS, 30u32, 0u64)
-    register_builtin_system_class(mut state, .Some(ATOM_SWITCHER), "#32771", CS_SAVEBITS | CS_HREDRAW | CS_VREDRAW, 0u32, 0u64)
-    register_builtin_system_class(mut state, .None, "Button", CS_DBLCLKS | CS_HREDRAW | CS_VREDRAW | CS_PARENTDC, 8u32, 0u64)
-    register_builtin_system_class(mut state, .None, "Edit", CS_DBLCLKS | CS_PARENTDC, 0u32, 0u64)
-    register_builtin_system_class(mut state, .None, "Static", CS_DBLCLKS | CS_PARENTDC, 0u32, 0u64)
-    register_builtin_system_class(mut state, .None, "ListBox", CS_DBLCLKS | CS_PARENTDC, 0u32, 0u64)
-    register_builtin_system_class(mut state, .None, "ComboBox", CS_DBLCLKS | CS_HREDRAW | CS_VREDRAW | CS_PARENTDC, 0u32, 0u64)
-    register_builtin_system_class(mut state, .None, "ScrollBar", CS_DBLCLKS | CS_HREDRAW | CS_VREDRAW | CS_PARENTDC, 0u32, 0u64)
-    register_builtin_system_class(mut state, .None, "ComboLBox", CS_DBLCLKS | CS_SAVEBITS, 8u32, 0u64)
-    register_builtin_system_class(mut state, .None, "MDIClient", 0u32, 16u32, 13u64)
-    register_builtin_system_class(mut state, .None, "Message", 0u32, 0u32, 0u64)
-    register_builtin_system_class(mut state, .None, "IME", 0u32, 16u32, 0u64)
+    register_builtin_system_class(mut state, .Some(ATOM_MENU), "#32768", CS_DBLCLKS | CS_SAVEBITS, 0u32, 0u64, 0u64)
+    register_builtin_system_class(mut state, .Some(ATOM_DIALOG), "#32770", CS_DBLCLKS | CS_SAVEBITS, 30u32, 0u64, 0xFFFF_4000_2A00_00F0u64)
+    register_builtin_system_class(mut state, .Some(ATOM_SWITCHER), "#32771", CS_SAVEBITS | CS_HREDRAW | CS_VREDRAW, 0u32, 0u64, 0xFFFF_4000_2801_0080u64)
+    register_builtin_system_class(mut state, .None, "Button", CS_DBLCLKS | CS_HREDRAW | CS_VREDRAW | CS_PARENTDC, 8u32, 0u64, 0xFFFF_4000_2801_0000u64)
+    register_builtin_system_class(mut state, .None, "Edit", CS_DBLCLKS | CS_PARENTDC, 0u32, 0u64, 0u64)
+    register_builtin_system_class(mut state, .None, "Static", CS_DBLCLKS | CS_PARENTDC, 0u32, 0u64, 0xFFFF_4000_2801_0020u64)
+    register_builtin_system_class(mut state, .None, "ListBox", CS_DBLCLKS | CS_PARENTDC, 0u32, 0u64, 0u64)
+    register_builtin_system_class(mut state, .None, "ComboBox", CS_DBLCLKS | CS_HREDRAW | CS_VREDRAW | CS_PARENTDC, 0u32, 0u64, 0u64)
+    register_builtin_system_class(mut state, .None, "ScrollBar", CS_DBLCLKS | CS_HREDRAW | CS_VREDRAW | CS_PARENTDC, 0u32, 0u64, 0xFFFF_4000_2801_0070u64)
+    register_builtin_system_class(mut state, .None, "ComboLBox", CS_DBLCLKS | CS_SAVEBITS, 8u32, 0u64, 0u64)
+    register_builtin_system_class(mut state, .None, "MDIClient", 0u32, 16u32, 13u64, 0xFFFF_4000_2801_0060u64)
+    register_builtin_system_class(mut state, .None, "Message", 0u32, 0u32, 0u64, 0u64)
+    register_builtin_system_class(mut state, .None, "IME", 0u32, 16u32, 0u64, 0u64)
 }
 
 /// Create a `User32State` pre-populated with standard Windows system window classes.
@@ -650,9 +651,8 @@ priv fn system_parameters_info_impl(
     _win_ini: u32,
     wide: bool,
 ) -> i32 needs { port_guest_mem.GuestMemSys } {
-    if action == SPI_GETNONCLIENTMETRICS {
-        return write_nonclient_metrics(pv_param, wide)
-    }
+    if action == SPI_GETNONCLIENTMETRICS { return write_nonclient_metrics(pv_param, wide) }
+    if action == SPI_GETHIGHCONTRAST { return write_high_contrast(ui_param, pv_param) }
     let defaults = SpiSettings.default_settings()
     if spi_handle_extended(mut defaults, action, ui_param, pv_param, false) is .Some(rc) {
         return rc
@@ -1451,8 +1451,12 @@ pub fn get_system_metrics(display: DisplayMetrics, index: i32) -> i32 {
         SM_CYFOCUSBORDER => DEFAULT_FOCUS_BORDER_PX
         11i32 | 12i32 => 32i32 // SM_CXICON / SM_CYICON
         13i32 | 14i32 => 32i32 // SM_CXCURSOR / SM_CYCURSOR
+        15i32 => 20i32 // SM_CYMENU
         19i32 => 1i32 // SM_MOUSEPRESENT
+        30i32 => 36i32 // SM_CXSIZE
         49i32 | 50i32 => 16i32 // SM_CXSMICON / SM_CYSMICON
+        54i32 | 55i32 => 19i32 // SM_CXMENUSIZE / SM_CYMENUSIZE
+        71i32 | 72i32 => 15i32 // SM_CXMENUCHECK / SM_CYMENUCHECK
         76i32 | 77i32 => 0i32 // SM_XVIRTUALSCREEN / SM_YVIRTUALSCREEN
         78i32 => clamp_u32_to_i32(display.width) // SM_CXVIRTUALSCREEN
         79i32 => clamp_u32_to_i32(display.height) // SM_CYVIRTUALSCREEN

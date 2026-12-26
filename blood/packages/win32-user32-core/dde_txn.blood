@@ -394,7 +394,17 @@ priv fn insert_txn(mut state: User32CoreState, move p: DdePendingTxn) -> Option<
     .Some(n)
 }
 
-pub fn u32_dde_client_transaction(
+@derive(Copy, Eq)
+priv struct DdeTxnEnqueued {
+    xid: u32
+    owner: u32
+    tid: u32
+    srv_tid: u32
+    format: u32
+    is_async: bool
+}
+
+priv fn dde_client_txn_enqueue(
     mut state: User32CoreState,
     src_va: u64,
     count: u32,
@@ -404,58 +414,58 @@ pub fn u32_dde_client_transaction(
     kind: u32,
     timeout: u32,
     result_va: u64,
-) -> u64 needs { port_guest_mem.GuestMemSys, User32CoreHost } {
+) -> Option<DdeTxnEnqueued> needs { port_guest_mem.GuestMemSys, User32CoreHost } {
     let (owner, partner, is_cli, is_conn) = if state.dde_endpoints.get_view(h) is .Some(e) {
         (e.owner, e.partner, dde_ep_is_client(e.status), dde_ep_is_connected(e.status))
     } else {
         dde_fail(mut state, 0u32, DMLERR_INVALIDPARAMETER)
-        return 0u64
+        return .None
     }
     if !dde_owned(state, owner) {
         dde_fail(mut state, 0u32, DMLERR_INVALIDPARAMETER)
-        return 0u64
+        return .None
     }
     if !is_cli || (result_va != 0u64 && !guest_valid(result_va, 4u64, true)) {
         dde_fail(mut state, owner, DMLERR_INVALIDPARAMETER)
-        return 0u64
+        return .None
     }
     if !is_conn {
         dde_fail(mut state, owner, DMLERR_SERVER_DIED)
-        return 0u64
+        return .None
     }
     let srv_owner = if state.dde_endpoints.get_view(partner) is .Some(pe) { pe.owner } else { 0u32 }
     let (srv_tid, srv_closing, srv_wide) = if state.dde_instances.get_view(srv_owner) is .Some(si) {
         (si.tid, si.closing, si.unicode)
     } else {
         dde_fail(mut state, owner, DMLERR_SERVER_DIED)
-        return 0u64
+        return .None
     }
     if srv_closing {
         dde_fail(mut state, owner, DMLERR_SERVER_DIED)
-        return 0u64
+        return .None
     }
     let cli_wide = if state.dde_instances.get_view(owner) is .Some(ci) { ci.unicode } else { false }
     let kind_ok = kind == XTYP_EXECUTE || kind == XTYP_REQUEST || kind == XTYP_POKE || kind == XTYP_ADVSTOP || (kind & (ADVISE_FLAGS ^ 0xFFFF_FFFFu32)) == XTYP_ADVSTART
     if !kind_ok {
         dde_fail(mut state, owner, DMLERR_INVALIDPARAMETER)
-        return 0u64
+        return .None
     }
     let item_atom: u16 = 0u16
     if !(kind == XTYP_EXECUTE || (kind == XTYP_ADVSTOP && item == 0u64)) {
         if !dde_can_use(state, owner, item) {
             dde_fail(mut state, owner, DMLERR_INVALIDPARAMETER)
-            return 0u64
+            return .None
         }
         let .Some(a) = dde_atom_retain(mut state, item) else {
             dde_fail(mut state, owner, DMLERR_INVALIDPARAMETER)
-            return 0u64
+            return .None
         }
         item_atom = a
     }
     if kind != XTYP_EXECUTE && (format_in > 0xFFFFu32 || (format_in == 0u32 && kind != XTYP_ADVSTOP)) {
         dde_atom_release(mut state, item_atom)
         dde_fail(mut state, owner, DMLERR_INVALIDPARAMETER)
-        return 0u64
+        return .None
     }
     let is_async = timeout == TIMEOUT_ASYNC
     let tid = current_tid()
@@ -463,7 +473,7 @@ pub fn u32_dde_client_transaction(
         if !state.dde_sync_tids.insert(tid) {
             dde_atom_release(mut state, item_atom)
             dde_fail(mut state, owner, DMLERR_REENTRANCY)
-            return 0u64
+            return .None
         }
     }
     let format = if kind == XTYP_EXECUTE { 0u32 } else { format_in }
@@ -494,7 +504,7 @@ pub fn u32_dde_client_transaction(
                 if !is_async { let _ = state.dde_sync_tids.remove(tid) }
                 dde_atom_release(mut state, item_atom)
                 dde_fail(mut state, owner, e)
-                return 0u64
+                return .None
             }
         }
     }
@@ -506,43 +516,67 @@ pub fn u32_dde_client_transaction(
         if !is_async { let _ = state.dde_sync_tids.remove(tid) }
         dde_atom_release(mut state, item_atom)
         dde_fail(mut state, owner, DMLERR_LOW_MEMORY)
-        return 0u64
+        return .None
     }
-    if !is_async && srv_tid == tid {
-        dde_dispatch_pending(mut state, xid)
-    } else if !User32CoreHost.queue_dde_dispatch(srv_tid, xid) {
-        if move state.dde_txns.remove(xid) is .Some(rem) { dde_atom_release(mut state, rem.item) }
-        if !is_async { let _ = state.dde_sync_tids.remove(tid) }
-        dde_fail(mut state, owner, DMLERR_POSTMSG_FAILED)
-        return 0u64
-    }
-    if is_async {
-        if result_va != 0u64 { let _ = wr_u32(result_va, xid) }
-        return 1u64
-    }
-    let _ = state.dde_sync_tids.remove(tid)
-    let .Some(p) = (move state.dde_txns.remove(xid)) else {
-        dde_fail(mut state, owner, DMLERR_SERVER_DIED)
+    .Some(DdeTxnEnqueued { xid, owner, tid, srv_tid, format, is_async })
+}
+
+priv fn dde_client_txn_finish_sync(
+    mut state: User32CoreState,
+    enq: DdeTxnEnqueued,
+    kind: u32,
+    result_va: u64,
+) -> u64 needs { port_guest_mem.GuestMemSys, User32CoreHost } {
+    let _ = state.dde_sync_tids.remove(enq.tid)
+    let .Some(p) = (move state.dde_txns.remove(enq.xid)) else {
+        dde_fail(mut state, enq.owner, DMLERR_SERVER_DIED)
         return 0u64
     }
     dde_atom_release(mut state, p.item)
     if !p.done {
-        dde_fail(mut state, owner, work_timeout_err(kind))
+        dde_fail(mut state, enq.owner, work_timeout_err(kind))
         return 0u64
     }
     if result_va != 0u64 {
         if !guest_valid(result_va, 4u64, true) {
-            dde_fail(mut state, owner, DMLERR_INVALIDPARAMETER)
+            dde_fail(mut state, enq.owner, DMLERR_INVALIDPARAMETER)
             return 0u64
         }
         let _ = wr_u32(result_va, p.outcome.status)
     }
     if p.outcome.error != 0u32 {
-        dde_fail(mut state, owner, p.outcome.error)
+        dde_fail(mut state, enq.owner, p.outcome.error)
         return 0u64
     }
     if !p.outcome.has_data { return 1u64 }
-    dde_create_data_from_slice(mut state, owner, p.outcome.data.view_of(), format, DdeDataAccess { read_only: true })
+    dde_create_data_from_slice(mut state, enq.owner, p.outcome.data.view_of(), enq.format, DdeDataAccess { read_only: true })
+}
+
+pub fn u32_dde_client_transaction(
+    mut state: User32CoreState,
+    src_va: u64,
+    count: u32,
+    h: u64,
+    item: u64,
+    format_in: u32,
+    kind: u32,
+    timeout: u32,
+    result_va: u64,
+) -> u64 needs { port_guest_mem.GuestMemSys, User32CoreHost } {
+    let .Some(enq) = dde_client_txn_enqueue(mut state, src_va, count, h, item, format_in, kind, timeout, result_va) else { return 0u64 }
+    if !enq.is_async && enq.srv_tid == enq.tid {
+        dde_dispatch_pending(mut state, enq.xid)
+    } else if !User32CoreHost.queue_dde_dispatch(enq.srv_tid, enq.xid) {
+        if move state.dde_txns.remove(enq.xid) is .Some(rem) { dde_atom_release(mut state, rem.item) }
+        if !enq.is_async { let _ = state.dde_sync_tids.remove(enq.tid) }
+        dde_fail(mut state, enq.owner, DMLERR_POSTMSG_FAILED)
+        return 0u64
+    }
+    if enq.is_async {
+        if result_va != 0u64 { let _ = wr_u32(result_va, enq.xid) }
+        return 1u64
+    }
+    dde_client_txn_finish_sync(mut state, enq, kind, result_va)
 }
 
 pub fn u32_dde_abandon_transaction(mut state: User32CoreState, id: u32, h: u64, xid: u32) -> i32 needs { port_guest_mem.GuestMemSys, User32CoreHost } {

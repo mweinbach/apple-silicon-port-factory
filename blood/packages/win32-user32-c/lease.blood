@@ -1,0 +1,240 @@
+// SPDX-License-Identifier: LGPL-2.1-or-later
+// Derived from crates/win32-rt/src/user32/ (scroll, mdi, deferred, controls)
+// and Wine 12.0-rc2 dlls/user32/{scroll,mdi,winpos}.c.
+// Copyright 1993-2026 the Wine project authors and Port Factory contributors.
+// See THIRD_PARTY_NOTICES.md and LICENSE-LGPL-2.1.
+
+/// Ownership-transfer lease service and unlocked re-entrant dispatchers for
+/// `win32_user32_c` (slot `0x28`).
+///
+/// Releases `User32CStateLease` around `SB_CTL` scroll-bar `SendMessage`
+/// forwarding, `CreateMDIWindow{A,W}` `CreateWindowExW`, and
+/// `EndDeferWindowPos` `SetWindowPos` calls so builtin control procedures
+/// (`scroll_wndproc`, `mdi_wndproc`, etc.) and guest `WM_WINDOWPOSCHANGING`
+/// callbacks can re-enter slot `0x28` without `BUSY`.
+namespace win32_user32_c
+
+/// Ownership-transfer lease over `User32CState` (matches `gen_win32_shards.py`
+/// `"lease_service": true` `SlotLease_user32_c` contract).
+pub service User32CStateLease {
+    fn take() -> Option<User32CState>
+    fn put(move st: User32CState)
+}
+
+/// Outcome of `try_dispatch_unlocked`.
+@derive(Copy, Eq, Show)
+pub enum User32CUnlockedResult {
+    Handled(u64)
+    StateUnavailable
+    Fallback
+}
+
+priv fn u32c_lease_check_live() -> i32 needs { User32CStateLease } {
+    let .Some(s) = User32CStateLease.take() else { return -1i32 }
+    let dead = s.destroyed
+    User32CStateLease.put(move s)
+    if dead { 0i32 } else { 1i32 }
+}
+
+priv fn u32c_lease_free_va(va: u64) needs { port_guest_mem.GuestMemSys, User32CStateLease } {
+    if va == 0u64 { return }
+    if User32CStateLease.take() is .Some(s) {
+        guest_vm_free(mut s, va)
+        User32CStateLease.put(move s)
+    }
+}
+
+priv fn u32c_scroll_ctl_set_words_unlocked(
+    hwnd: u64,
+    mask: u32,
+    min: i32,
+    max: i32,
+    page: i32,
+    pos: i32,
+    redraw: i32,
+    as_bool: bool,
+) -> User32CUnlockedResult needs { port_guest_mem.GuestMemSys, User32CHost, User32CStateLease } {
+    let .Some(s) = User32CStateLease.take() else { return .StateUnavailable }
+    if s.destroyed || !scroll_valid(hwnd, SB_CTL, false) {
+        User32CStateLease.put(move s)
+        return .Handled(0u64)
+    }
+    let va = alloc_scroll_info_guest(mut s, mask, min, max, page, pos)
+    User32CStateLease.put(move s)
+    if va == 0u64 { return .Handled(0u64) }
+    let res: i32 = if as_bool {
+        let ok = User32CHost.send_message_checked(hwnd, SBM_SETSCROLLINFO, redraw.cast_unsigned().to_u64(), va.cast_signed()).is_some()
+        if ok { WIN32_TRUE } else { WIN32_FALSE }
+    } else {
+        low_u32(User32CHost.send_message(hwnd, SBM_SETSCROLLINFO, redraw.cast_unsigned().to_u64(), va.cast_signed()).cast_unsigned()).cast_signed()
+    }
+    u32c_lease_free_va(va)
+    .Handled(i32_to_rax(res))
+}
+
+priv fn u32c_create_mdi_unlocked(
+    args: MdiCreate,
+    parent_h: u64,
+    ansi: bool,
+) -> User32CUnlockedResult needs { port_guest_mem.GuestMemSys, User32CHost, User32CStateLease } {
+    let .Some(s) = User32CStateLease.take() else { return .StateUnavailable }
+    if s.destroyed || !s.mdi_clients.contains(parent_h) {
+        User32CStateLease.put(move s)
+        set_last_error(ERR_INVALID_WINDOW_HANDLE)
+        return .Handled(0u64)
+    }
+    let cls_ptr = args.class
+    let cls_va: u64 = 0u64
+    if cls_ptr > 0xFFFFu64 {
+        let .Some(ct) = guest_text(cls_ptr, ansi, 65536u64) else {
+            User32CStateLease.put(move s)
+            set_last_error(ERR_NOACCESS)
+            return .Handled(0u64)
+        }
+        cls_va = alloc_guest_str_as_wstr_z(mut s, ct)
+        if cls_va == 0u64 {
+            User32CStateLease.put(move s)
+            return .Handled(0u64)
+        }
+        cls_ptr = cls_va
+    }
+    let title_ptr = args.title
+    let title_va: u64 = 0u64
+    if title_ptr > 0xFFFFu64 {
+        let .Some(tt) = guest_text(title_ptr, ansi, 65536u64) else {
+            if cls_va != 0u64 { guest_vm_free(mut s, cls_va) }
+            User32CStateLease.put(move s)
+            set_last_error(ERR_NOACCESS)
+            return .Handled(0u64)
+        }
+        title_va = alloc_guest_str_as_wstr_z(mut s, tt)
+        if title_va == 0u64 {
+            if cls_va != 0u64 { guest_vm_free(mut s, cls_va) }
+            User32CStateLease.put(move s)
+            return .Handled(0u64)
+        }
+        title_ptr = title_va
+    }
+    let mcs_va = guest_vm_alloc_zero(mut s, 56u64)
+    if mcs_va == 0u64 {
+        if title_va != 0u64 { guest_vm_free(mut s, title_va) }
+        if cls_va != 0u64 { guest_vm_free(mut s, cls_va) }
+        User32CStateLease.put(move s)
+        return .Handled(0u64)
+    }
+    let _ = wr_u64(mcs_va + 0u64, cls_ptr)
+    let _ = wr_u64(mcs_va + 8u64, title_ptr)
+    let _ = wr_u64(mcs_va + 16u64, args.instance)
+    let _ = wr_u32(mcs_va + 24u64, args.x.cast_unsigned())
+    let _ = wr_u32(mcs_va + 28u64, args.y.cast_unsigned())
+    let _ = wr_u32(mcs_va + 32u64, args.width.cast_unsigned())
+    let _ = wr_u32(mcs_va + 36u64, args.height.cast_unsigned())
+    let _ = wr_u32(mcs_va + 40u64, args.style)
+    let _ = wr_u64(mcs_va + 48u64, args.param.cast_unsigned())
+    User32CStateLease.put(move s)
+    let hwnd = User32CHost.create_window_ex_w(
+        WS_EX_MDICHILD, cls_ptr, title_ptr, args.style,
+        args.x, args.y, args.width, args.height,
+        parent_h, 0u64, args.instance, mcs_va,
+    )
+    u32c_lease_free_va(mcs_va)
+    u32c_lease_free_va(title_va)
+    u32c_lease_free_va(cls_va)
+    .Handled(hwnd)
+}
+
+priv fn u32c_end_dwp_unlocked(batch: u64) -> User32CUnlockedResult needs { port_guest_mem.GuestMemSys, User32CHost, User32CStateLease } {
+    let .Some(s) = User32CStateLease.take() else { return .StateUnavailable }
+    let moves_opt = s.dwp_batches.remove(batch)
+    User32CStateLease.put(move s)
+    let .Some(moves) = moves_opt else {
+        set_last_error(ERR_INVALID_DWP_HANDLE)
+        return .Handled(i32_to_rax(WIN32_FALSE))
+    }
+    for pos in moves.view_of() {
+        if User32CHost.window_exists(pos.hwnd) {
+            let _ = User32CHost.set_window_pos(
+                pos.hwnd, pos.insert_after, pos.x, pos.y, pos.cx, pos.cy, pos.flags,
+            )
+        }
+    }
+    .Handled(i32_to_rax(WIN32_TRUE))
+}
+
+/// Dispatch re-entrant `win32_user32_c` entry points without holding
+/// `User32CState` across `SendMessage`, `CreateWindowExW`, or `SetWindowPos`.
+pub fn try_dispatch_unlocked(
+    va: u64,
+    a: Win64Args,
+) -> User32CUnlockedResult needs {
+    port_guest_mem.GuestMemSys,
+    User32CHost,
+    User32CStateLease,
+} {
+    if internal_slot_from_va(va) is .Some(slot) {
+        if slot == INT_SLOT_ORIGINAL_SCROLL_DRAW {
+            if scroll_original_draw_body(a) {
+                if User32CStateLease.take() is .Some(s) {
+                    scroll_update_focus_caret(mut s, a.arg(0u64), false)
+                    User32CStateLease.put(move s)
+                }
+            }
+            return .Handled(0u64)
+        }
+        return .Fallback
+    }
+    let .Some(id) = export_id_from_va(va) else { return .Fallback }
+    match id {
+        7u64 | 8u64 => {
+            let args = MdiCreate {
+                class: a.arg(0u64), title: a.arg(1u64), style: a.u32(2u64),
+                x: a.i32(3u64), y: a.i32(4u64), width: a.i32(5u64), height: a.i32(6u64),
+                instance: a.arg(8u64), param: a.i64(9u64),
+            }
+            u32c_create_mdi_unlocked(args, a.arg(7u64), id == 7u64)
+        }
+        18u64 => u32c_end_dwp_unlocked(a.arg(0u64))
+        29u64 => .Handled(u32_get_list_box_info(a.arg(0u64)).to_u64())
+        30u64 => {
+            if a.i32(1u64) != OBJID_CLIENT { return .Fallback }
+            if !scroll_valid(a.arg(0u64), SB_CTL, false) { return .Handled(0u64) }
+            let r = User32CHost.send_message(a.arg(0u64), SBM_GETSCROLLBARINFO, 0u64, a.arg(2u64).cast_signed())
+            .Handled(i32_to_rax(low_u32(r.cast_unsigned()).cast_signed()))
+        }
+        31u64 => {
+            if a.i32(1u64) != SB_CTL { return .Fallback }
+            if !scroll_valid(a.arg(0u64), SB_CTL, false) { return .Handled(0u64) }
+            let r = User32CHost.send_message(a.arg(0u64), SBM_GETSCROLLINFO, 0u64, a.arg(2u64).cast_signed())
+            .Handled(i32_to_rax(low_u32(r.cast_unsigned()).cast_signed()))
+        }
+        32u64 => {
+            if a.i32(1u64) != SB_CTL { return .Fallback }
+            if !scroll_valid(a.arg(0u64), SB_CTL, false) { return .Handled(0u64) }
+            let r = User32CHost.send_message(a.arg(0u64), SBM_GETPOS, 0u64, 0i64)
+            .Handled(i32_to_rax(low_u32(r.cast_unsigned()).cast_signed()))
+        }
+        33u64 => {
+            if a.i32(1u64) != SB_CTL { return .Fallback }
+            if !scroll_valid(a.arg(0u64), SB_CTL, false) { return .Handled(0u64) }
+            let r = User32CHost.send_message(a.arg(0u64), SBM_GETRANGE, a.arg(2u64), a.arg(3u64).cast_signed())
+            .Handled(i32_to_rax(low_u32(r.cast_unsigned()).cast_signed()))
+        }
+        39u64 => {
+            if a.i32(1u64) != SB_CTL { return .Fallback }
+            let live = u32c_lease_check_live()
+            if live < 0i32 { return .StateUnavailable }
+            if live == 0i32 || !scroll_valid(a.arg(0u64), SB_CTL, false) { return .Handled(0u64) }
+            let r = User32CHost.send_message(a.arg(0u64), SBM_SETSCROLLINFO, a.i32(3u64).cast_unsigned().to_u64(), a.arg(2u64).cast_signed())
+            .Handled(i32_to_rax(low_u32(r.cast_unsigned()).cast_signed()))
+        }
+        40u64 => {
+            if a.i32(1u64) != SB_CTL { return .Fallback }
+            u32c_scroll_ctl_set_words_unlocked(a.arg(0u64), SIF_POS | SIF_RETURNPREV, 0i32, 0i32, 0i32, a.i32(2u64), a.i32(3u64), false)
+        }
+        41u64 => {
+            if a.i32(1u64) != SB_CTL { return .Fallback }
+            u32c_scroll_ctl_set_words_unlocked(a.arg(0u64), SIF_RANGE, a.i32(2u64), a.i32(3u64), 0i32, 0i32, a.i32(4u64), true)
+        }
+        _ => .Fallback
+    }
+}

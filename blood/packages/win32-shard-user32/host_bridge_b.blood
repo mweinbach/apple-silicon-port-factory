@@ -64,14 +64,11 @@ priv layer WaveUser32BHost(
         false
     }
     fn window_get_parent(hwnd: u64) -> u64 { wb_call1(sh, "user32.dll", "GetParent", hwnd) ?? 0u64 }
-    fn window_get_owner(hwnd: u64) -> u64 { wb_fwd2(port_wave_abi.WAVE_OP_USER32_WINDOW_QUERY, 11u64, hwnd, 4u64) ?? 0u64 }
+    fn window_get_owner(hwnd: u64) -> u64 { wbw25_owner_of(hwnd) }
     fn window_get_ancestor(hwnd: u64, flags: u32) -> u64 { wb_call2(sh, "user32.dll", "GetAncestor", hwnd, flags.to_u64()) ?? 0u64 }
     fn window_get_dlg_item(hwnd: u64, id: i32) -> u64 { wb_fwd2(port_wave_abi.WAVE_OP_USER32_WINDOW_QUERY, 13u64, hwnd, wb_i32(id)) ?? 0u64 }
     fn window_from_dc(hdc: u64) -> u64 { wb_v2_sh_get_u64(WB_SHK_U32_OUTER_DC, hdc) ?? 0u64 }
-    fn window_last_active_popup(hwnd: u64) -> u64 {
-        let p = wb_fwd2(port_wave_abi.WAVE_OP_USER32_WINDOW_QUERY, 11u64, hwnd, 6u64) ?? 0u64
-        if p != 0u64 { p } else if wb_is_window(hwnd) { hwnd } else { 0u64 }
-    }
+    fn window_last_active_popup(hwnd: u64) -> u64 { wbw25_last_active_popup(hwnd) }
     fn window_internal_text(hwnd: u64) -> Option<Vec<u16>> { wb_window_text_units(hwnd) }
     fn window_set_text_units(hwnd: u64, units: [u16]) { wb_set_window_text_units(hwnd, units) }
     fn window_default_get_icon(hwnd: u64, kind: u32) -> u64 { wb3b_default_get_icon(sh, hwnd, kind.to_u64()) }
@@ -595,7 +592,7 @@ priv layer WaveUser32BHost(
     fn dwm_caption_style(hwnd: u64) -> win32_user32_b.CaptionStyle { wb3b_dwm_caption_style(hwnd) }
     fn uxtheme_nonclient_flags(hwnd: u64) -> u32 { wb_v2_uxtheme_nc_flags(sh, hwnd) }
     fn caption_uses_lpk() -> bool { wb3b_caption_uses_lpk() }
-    fn lw_load_fonts(remote: bool) { wb3b_lw_load_fonts(remote) }
+    fn lw_load_fonts(remote: bool) { wb3b_lw_load_fonts(sh, remote) }
 
     // Kernel32: process, jobs, atoms, heap, resources, NLS, VFS (24)
     fn current_pid() -> u32 { match wb_pid_tid() { .Some((p, _, _)) => p, .None => 0u32 } }
@@ -744,7 +741,7 @@ priv layer WaveUser32BHost(
     // Platform / AppKit & guest execution (17)
     fn platform_is_ios() -> bool { wb3b_platform_is_ios() }
     fn platform_is_active() -> bool { wb_is_interactive() }
-    fn platform_is_main_thread() -> bool { match wb_pid_tid() { .Some((_, _, m)) => m, .None => false } }
+    fn platform_is_main_thread() -> bool { wbw25_is_main_thread() }
     fn platform_single_surface() -> bool { wb3b_single_surface_mode() }
     fn platform_beep() -> bool { wb3b_platform_beep() }
     fn platform_alert(_caption: str, _text: str, _buttons: [str], _is_error: bool) -> Option<u64> { .None }

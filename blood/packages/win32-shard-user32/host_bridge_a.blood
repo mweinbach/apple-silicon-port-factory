@@ -73,9 +73,7 @@ priv layer WaveComctl32ExtHost(
             args.x, args.y, args.w, args.h, args.parent, args.menu_or_id, args.hinst, args.param,
         )
     }
-    fn destroy_window(hwnd: u64) -> bool {
-        wb_nz(wb_fwd1(port_wave_abi.WAVE_OP_USER32_WINDOW_LIFECYCLE, 2u64, hwnd))
-    }
+    fn destroy_window(hwnd: u64) -> bool { wbw25_destroy_window(sh, hwnd) }
     fn is_window(hwnd: u64) -> bool { wb_is_window(hwnd) }
     fn get_desktop_window() -> u64 { wb_desktop_hwnd() }
     fn get_parent(hwnd: u64) -> u64 { wb_call1(sh, "user32.dll", "GetParent", hwnd) ?? 0u64 }
@@ -357,7 +355,7 @@ priv layer WaveUser32CoreHost(
 
     // Thread, clock, TEB, and guest memory validation (10)
     fn current_thread_id() -> u32 { match wb_pid_tid() { .Some((_, t, _)) => t, .None => 0u32 } }
-    fn is_main_thread() -> bool { match wb_pid_tid() { .Some((_, _, m)) => m, .None => false } }
+    fn is_main_thread() -> bool { wbw25_is_main_thread() }
     fn tick_ms() -> u32 { wb_lo32(wb_now_ms() ?? 0u64) }
     fn now_ms() -> u64 { wb_now_ms() ?? 0u64 }
     fn probe_guest_buffer(va: u64, bytes: u64, write: bool) -> bool { wb_probe(va, bytes, write, false) }
@@ -373,10 +371,12 @@ priv layer WaveUser32CoreHost(
     // GlobalAlloc & Atom tables (13)
     fn has_global_heap() -> bool { wb_has_host() }
     fn global_alloc(flags: u32, bytes: u64) -> u64 {
-        wb_fwd2(port_wave_abi.WAVE_OP_LOCAL_GLOBAL_ALLOC, 0u64, flags.to_u64(), bytes) ?? 0u64
+        let f = flags & (0xFFFF_FFFFu32 ^ WBW25_GMEM_DDESHARE)
+        wb_fwd2(port_wave_abi.WAVE_OP_LOCAL_GLOBAL_ALLOC, 0u64, f.to_u64(), bytes) ?? 0u64
     }
     fn global_realloc(handle: u64, bytes: u64, flags: u32) -> u64 {
-        wb_fwd3(port_wave_abi.WAVE_OP_LOCAL_GLOBAL_ALLOC, 1u64, handle, bytes, flags.to_u64()) ?? 0u64
+        let f = flags & (0xFFFF_FFFFu32 ^ WBW25_GMEM_DDESHARE)
+        wb_fwd3(port_wave_abi.WAVE_OP_LOCAL_GLOBAL_ALLOC, 1u64, handle, bytes, f.to_u64()) ?? 0u64
     }
     fn global_free(handle: u64) -> u64 {
         wb_fwd1(port_wave_abi.WAVE_OP_LOCAL_GLOBAL_FREE, 0u64, handle) ?? handle
@@ -412,6 +412,17 @@ priv layer WaveUser32CoreHost(
             right: s.client_origin_x + (s.client.right - s.client.left)
             bottom: s.client_origin_y + (s.client.bottom - s.client.top)
         }
+        let (catom, cuni, csys, cwnd_extra, cname): (u16, bool, bool, u32, str) = match wbw25_window_class(hwnd) {
+            .Some(c) => (
+                c.atom,
+                (c.flags & 4u16) != 0u16,
+                (c.flags & 1u16) != 0u16,
+                if c.wnd_extra > 0i32 { c.wnd_extra.cast_unsigned() } else { 0u32 },
+                move c.name,
+            )
+            .None => (0u16, true, false, 0u32, "")
+        }
+        let is_btn = win32_rt_base.ascii_eq_ignore_case(cname, "Button")
         .Some(win32_user32_core.HostWindowInfo {
             hwnd: s.hwnd
             tid: s.tid
@@ -424,12 +435,19 @@ priv layer WaveUser32CoreHost(
             enabled: s.enabled
             minimized: s.minimized
             maximized: s.maximized
+            message_only: s.message_only
+            is_button: is_btn
             wndproc: s.wndproc
             instance: s.instance
             userdata: s.userdata
+            wnd_extra_len: cwnd_extra
             outer: wb_u32_rect(s.outer)
             client: wb_u32_rect(cr)
             normal: wb_u32_rect(s.outer)
+            class_atom: catom
+            class_unicode: cuni
+            class_system: csys
+            class_name: move cname
             text_units: move text_units
         })
     }
@@ -470,17 +488,15 @@ priv layer WaveUser32CoreHost(
     fn show_window(hwnd: u64, cmd: i32) -> bool {
         wb_nz(wb_fwd2(port_wave_abi.WAVE_OP_USER32_WINDOW_MUTATE, 0u64, hwnd, wb_i32(cmd)))
     }
-    fn destroy_window(hwnd: u64) -> bool {
-        wb_nz(wb_fwd1(port_wave_abi.WAVE_OP_USER32_WINDOW_LIFECYCLE, 2u64, hwnd))
-    }
+    fn destroy_window(hwnd: u64) -> bool { wbw25_destroy_window(sh, hwnd) }
     fn create_dde_event_window(unicode: bool) -> u64 {
         let def_w = wb_resolve("user32.dll", if unicode { "DefWindowProcW" } else { "DefWindowProcA" }) ?? 0u64
         if unicode {
             let _ = wb_register_class_w(0u32, def_w, 0i32, 0i32, 0u64, 0u64, "DDEMLEvent")
             wb_create_window_w_named(0u32, "DDEMLEvent", "", 0x8000_0000u32, 0i32, 0i32, 0i32, 0i32, WB_HWND_MESSAGE, 0u64, 0u64, 0u64)
         } else {
-            let _ = wb_register_class_a(0u32, def_w, 0u64, 0u64, "DDEMLEvent")
-            wb_create_window_a_named(0u32, "DDEMLEvent", "", 0x8000_0000u32, WB_HWND_MESSAGE, 0u64)
+            let _ = wb_register_class_a(0u32, def_w, 0u64, 0u64, "DDEMLAnsiEvent")
+            wb_create_window_a_named(0u32, "DDEMLAnsiEvent", "", 0x8000_0000u32, WB_HWND_MESSAGE, 0u64)
         }
     }
     fn redraw_window(hwnd: u64, flags: u32) -> bool {

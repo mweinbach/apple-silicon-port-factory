@@ -152,9 +152,19 @@ pub fn fn_deregister_shell_hook_window(
     ret_bool(vec_remove_u64(mut state.shell_listeners, hwnd))
 }
 
-/// Win32 `GetShellWindow()`.
-pub fn fn_get_shell_window(state: User32EState) -> u64 {
-    state.shell_hwnd
+/// Win32 `GetShellWindow()` (clears and returns `0` if the registered window was destroyed).
+pub fn fn_get_shell_window(mut state: User32EState) -> u64 needs { port_guest_mem.GuestMemSys, User32EHost } {
+    let h = state.shell_hwnd
+    if h == 0u64 { return 0u64 }
+    let saved = get_last_error()
+    let alive = User32EHost.window_exists(h)
+    set_last_error(saved)
+    if !alive {
+        state.shell_hwnd = 0u64
+        User32EHost.on_shell_window_set(0u64)
+        return 0u64
+    }
+    h
 }
 
 /// Win32 `GetShellChangeNotifyWindow()`.
@@ -203,14 +213,32 @@ pub fn fn_set_shell_change_notify_window(
     WIN_TRUE
 }
 
-/// Win32 `GetProgmanWindow()`.
-pub fn fn_get_progman_window(state: User32EState) -> u64 {
-    state.progman_hwnd
+/// Win32 `GetProgmanWindow()` (clears stale destroyed HWND).
+pub fn fn_get_progman_window(mut state: User32EState) -> u64 needs { port_guest_mem.GuestMemSys, User32EHost } {
+    let h = state.progman_hwnd
+    if h == 0u64 { return 0u64 }
+    let saved = get_last_error()
+    let alive = User32EHost.window_exists(h)
+    set_last_error(saved)
+    if !alive {
+        state.progman_hwnd = 0u64
+        return 0u64
+    }
+    h
 }
 
-/// Win32 `GetTaskmanWindow()`.
-pub fn fn_get_taskman_window(state: User32EState) -> u64 {
-    state.taskman_hwnd
+/// Win32 `GetTaskmanWindow()` (clears stale destroyed HWND).
+pub fn fn_get_taskman_window(mut state: User32EState) -> u64 needs { port_guest_mem.GuestMemSys, User32EHost } {
+    let h = state.taskman_hwnd
+    if h == 0u64 { return 0u64 }
+    let saved = get_last_error()
+    let alive = User32EHost.window_exists(h)
+    set_last_error(saved)
+    if !alive {
+        state.taskman_hwnd = 0u64
+        return 0u64
+    }
+    h
 }
 
 priv fn validate_manager_slot(
@@ -218,7 +246,7 @@ priv fn validate_manager_slot(
     hwnd: u64,
 ) -> bool needs { port_guest_mem.GuestMemSys, User32EHost } {
     if hwnd != 0u64 {
-        if cur != 0u64 {
+        if cur != 0u64 && User32EHost.window_exists(cur) {
             set_last_error(ERR_ACCESS_DENIED)
             return false
         }

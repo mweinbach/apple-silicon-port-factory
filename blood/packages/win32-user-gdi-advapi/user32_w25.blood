@@ -1,0 +1,308 @@
+// SPDX-License-Identifier: MIT OR Apache-2.0
+/// Wave 25-3A `user32.dll` helpers for `win32_user_gdi_advapi`:
+/// `SPI_GETHIGHCONTRAST` (`0x0042`) and real `GetWindow` / `GetTopWindow` /
+/// `GetDlgItem` traversal over `User32State` + `ExtBootState`.
+namespace win32_user_gdi_advapi
+
+/// `SystemParametersInfo{A,W}` query for the Win64 `HIGHCONTRAST` struct.
+pub const SPI_GETHIGHCONTRAST: u32 = 0x0042u32
+
+priv const HIGHCONTRAST_W64_SIZE: u64 = 16u64
+priv const WS_CHILD_U32: u32 = 0x4000_0000u32
+priv const WS_DISABLED_U32: u32 = 0x0800_0000u32
+
+priv const GW_HWNDFIRST_U32: u32 = 0u32
+priv const GW_HWNDLAST_U32: u32 = 1u32
+priv const GW_HWNDNEXT_U32: u32 = 2u32
+priv const GW_HWNDPREV_U32: u32 = 3u32
+priv const GW_OWNER_U32: u32 = 4u32
+priv const GW_CHILD_U32: u32 = 5u32
+priv const GW_ENABLEDPOPUP_U32: u32 = 6u32
+priv const ERROR_INVALID_GW_COMMAND_U32: u32 = 1443u32
+
+/// Win32 `SystemParametersInfo{A,W}(SPI_GETHIGHCONTRAST, ...)`.
+/// Validates the 16-byte Win64 `HIGHCONTRAST` header (`cbSize == 16`) and
+/// reports high-contrast disabled (`dwFlags = 0`, `lpszDefaultScheme = NULL`)
+/// using unaligned-safe writes so adjacent caller bytes stay untouched.
+priv fn write_high_contrast(
+    ui_param: u32,
+    pv_param: u64,
+) -> i32 needs { port_guest_mem.GuestMemSys } {
+    if pv_param == 0u64 || !checked_va_span(pv_param, HIGHCONTRAST_W64_SIZE) {
+        set_last_error(ERROR_INVALID_PARAMETER)
+        return WIN32_FALSE
+    }
+    if ui_param != 0u32 && ui_param != HIGHCONTRAST_W64_SIZE.to_u32() {
+        set_last_error(ERROR_INVALID_PARAMETER)
+        return WIN32_FALSE
+    }
+    let cb = (try port_guest_mem.rd_u32(pv_param)).ok() ?? 0u32
+    if cb != HIGHCONTRAST_W64_SIZE.to_u32() {
+        set_last_error(ERROR_INVALID_PARAMETER)
+        return WIN32_FALSE
+    }
+    let buf: [u8; 16] = [0u8; 16]
+    buf[0] = 16u8
+    if !guest_write_exact(pv_param, buf) {
+        set_last_error(ERROR_INVALID_PARAMETER)
+        return WIN32_FALSE
+    }
+    WIN32_TRUE
+}
+
+priv fn u32_w25_is_visible(state: UserGdiAdvapiState, hwnd: u64) -> bool {
+    match state.ext.show_cmd.lookup(hwnd) {
+        .Some(c) => c != SW_HIDE
+        .None => (effective_window_style(state, hwnd) & WS_VISIBLE) != 0u32
+    }
+}
+
+priv fn u32_w25_is_enabled(state: UserGdiAdvapiState, hwnd: u64) -> bool {
+    !state.ext.disabled_hwnds.contains(hwnd)
+        && (effective_window_style(state, hwnd) & WS_DISABLED_U32) == 0u32
+}
+
+priv fn u32_w25_owner(state: UserGdiAdvapiState, hwnd: u64) -> u64 {
+    let .Some(w) = state.user32.get_window(hwnd) else { return 0u64 }
+    if w.is_message_only { return 0u64 }
+    if (effective_window_style(state, hwnd) & WS_CHILD_U32) != 0u32 { return 0u64 }
+    if w.parent == 0u64 || w.parent == HWND_DESKTOP_PSEUDO { 0u64 } else { w.parent }
+}
+
+priv fn u32_w25_owned_by(state: UserGdiAdvapiState, hwnd: u64, ancestor: u64) -> bool {
+    let cur = u32_w25_owner(state, hwnd)
+    for _ in 0u64..64u64 {
+        if cur == 0u64 { return false }
+        if cur == ancestor { return true }
+        cur = u32_w25_owner(state, cur)
+    }
+    false
+}
+
+/// Collect siblings of `hwnd` in top-to-bottom z-order.
+/// Top-level windows are newest-first (matching `CreateWindowEx` insertion at
+/// the top of the z-order); `WS_CHILD` and message-only windows are oldest-first.
+priv fn u32_w25_siblings(state: UserGdiAdvapiState, hwnd: u64) -> Vec<u64> {
+    let out: Vec<u64> = []
+    let target_info: Option<(u64, bool, bool)> = match state.user32.get_window(hwnd) {
+        .Some(w) => .Some((w.parent, w.is_message_only, (effective_window_style(state, hwnd) & WS_CHILD_U32) != 0u32))
+        .None => .None
+    }
+    let .Some((t_parent, t_msg, t_child)) = target_info else { return move out }
+    let hwnds = state.user32.live_hwnds.view_of()
+    let n = hwnds.len()
+    for step in 0u64..n {
+        let h = if t_child || t_msg { hwnds[step] } else { hwnds[n - 1u64 - step] }
+        let matched = match state.user32.get_window(h) {
+            .Some(w) => {
+                if t_msg {
+                    w.is_message_only
+                } else if t_child {
+                    !w.is_message_only
+                        && (effective_window_style(state, h) & WS_CHILD_U32) != 0u32
+                        && w.parent == t_parent
+                } else {
+                    !w.is_message_only
+                        && (effective_window_style(state, h) & WS_CHILD_U32) == 0u32
+                }
+            }
+            .None => false
+        }
+        if matched { out.push(h) }
+    }
+    move out
+}
+
+priv fn u32_w25_first_child(state: UserGdiAdvapiState, parent: u64) -> u64 {
+    let hwnds = state.user32.live_hwnds.view_of()
+    for i in 0u64..hwnds.len() {
+        let h = hwnds[i]
+        let ok = match state.user32.get_window(h) {
+            .Some(w) => {
+                if parent == 0u64 || parent == HWND_DESKTOP_PSEUDO {
+                    !w.is_message_only && (effective_window_style(state, h) & WS_CHILD_U32) == 0u32
+                } else if parent == HWND_MESSAGE {
+                    w.is_message_only
+                } else {
+                    !w.is_message_only
+                        && (effective_window_style(state, h) & WS_CHILD_U32) != 0u32
+                        && w.parent == parent
+                }
+            }
+            .None => false
+        }
+        if ok { return h }
+    }
+    0u64
+}
+
+priv fn u32_w25_top_level_first(state: UserGdiAdvapiState) -> u64 {
+    let hwnds = state.user32.live_hwnds.view_of()
+    let i = hwnds.len()
+    while i > 0u64 {
+        i -= 1u64
+        let h = hwnds[i]
+        let ok = match state.user32.get_window(h) {
+            .Some(w) => !w.is_message_only && (effective_window_style(state, h) & WS_CHILD_U32) == 0u32
+            .None => false
+        }
+        if ok { return h }
+    }
+    0u64
+}
+
+/// Win32 `GetWindow(hWnd, uCmd)` over live headless windows.
+priv fn u32_w25_get_window(
+    state: UserGdiAdvapiState,
+    hwnd: u64,
+    cmd: u32,
+) -> u64 needs { port_guest_mem.GuestMemSys } {
+    if hwnd == HWND_DESKTOP_PSEUDO || hwnd == HWND_MESSAGE {
+        return match cmd {
+            GW_CHILD_U32 => if hwnd == HWND_DESKTOP_PSEUDO { u32_w25_top_level_first(state) } else { u32_w25_first_child(state, hwnd) }
+            GW_HWNDFIRST_U32 | GW_HWNDLAST_U32 => hwnd
+            GW_HWNDNEXT_U32 | GW_HWNDPREV_U32 | GW_OWNER_U32 | GW_ENABLEDPOPUP_U32 => 0u64
+            _ => { set_last_error(ERROR_INVALID_GW_COMMAND_U32); 0u64 }
+        }
+    }
+    if !state.user32.is_live_window(hwnd) {
+        set_last_error(ERROR_INVALID_WINDOW_HANDLE)
+        return 0u64
+    }
+    match cmd {
+        GW_OWNER_U32 => u32_w25_owner(state, hwnd)
+        GW_CHILD_U32 => u32_w25_first_child(state, hwnd)
+        GW_ENABLEDPOPUP_U32 => {
+            let hwnds = state.user32.live_hwnds.view_of()
+            let i = hwnds.len()
+            while i > 0u64 {
+                i -= 1u64
+                let h = hwnds[i]
+                if h == hwnd { continue }
+                let is_top = match state.user32.get_window(h) {
+                    .Some(w) => !w.is_message_only && (effective_window_style(state, h) & WS_CHILD_U32) == 0u32
+                    .None => false
+                }
+                if is_top
+                    && u32_w25_is_visible(state, h)
+                    && u32_w25_is_enabled(state, h)
+                    && u32_w25_owned_by(state, h, hwnd)
+                {
+                    return h
+                }
+            }
+            0u64
+        }
+        GW_HWNDFIRST_U32 | GW_HWNDLAST_U32 | GW_HWNDNEXT_U32 | GW_HWNDPREV_U32 => {
+            let sibs = u32_w25_siblings(state, hwnd)
+            if sibs.is_empty() { return 0u64 }
+            if cmd == GW_HWNDFIRST_U32 { return sibs[0u64] }
+            if cmd == GW_HWNDLAST_U32 { return sibs[sibs.len() - 1u64] }
+            for i in 0u64..sibs.len() {
+                if sibs[i] == hwnd {
+                    if cmd == GW_HWNDNEXT_U32 {
+                        return if i + 1u64 < sibs.len() { sibs[i + 1u64] } else { 0u64 }
+                    }
+                    return if i > 0u64 { sibs[i - 1u64] } else { 0u64 }
+                }
+            }
+            0u64
+        }
+        _ => {
+            set_last_error(ERROR_INVALID_GW_COMMAND_U32)
+            0u64
+        }
+    }
+}
+
+/// Win32 `GetTopWindow(hWnd)` over live headless windows.
+priv fn u32_w25_get_top_window(
+    state: UserGdiAdvapiState,
+    hwnd: u64,
+) -> u64 needs { port_guest_mem.GuestMemSys } {
+    if hwnd == 0u64 || hwnd == HWND_DESKTOP_PSEUDO {
+        return u32_w25_top_level_first(state)
+    }
+    if hwnd == HWND_MESSAGE {
+        return u32_w25_first_child(state, HWND_MESSAGE)
+    }
+    u32_w25_get_window(state, hwnd, GW_CHILD_U32)
+}
+
+/// Win32 `GetDlgItem(hDlg, nIDDlgItem)` over direct `WS_CHILD` children.
+priv fn u32_w25_get_dlg_item(
+    state: UserGdiAdvapiState,
+    hwnd: u64,
+    id: i32,
+) -> u64 needs { port_guest_mem.GuestMemSys } {
+    if !state.user32.is_live_window(hwnd) {
+        set_last_error(ERROR_INVALID_WINDOW_HANDLE)
+        return 0u64
+    }
+    let want = id.cast_unsigned().to_u64()
+    let hwnds = state.user32.live_hwnds.view_of()
+    for i in 0u64..hwnds.len() {
+        let h = hwnds[i]
+        let ok = match state.user32.get_window(h) {
+            .Some(w) => {
+                if w.is_message_only || w.parent != hwnd {
+                    false
+                } else if (effective_window_style(state, h) & WS_CHILD_U32) == 0u32 {
+                    false
+                } else {
+                    let cid = state.ext.wnd_id.lookup(h) ?? w.menu
+                    (cid & 0xFFFF_FFFFu64) == want
+                }
+            }
+            .None => false
+        }
+        if ok { return h }
+    }
+    set_last_error(ERROR_CONTROL_ID_NOT_FOUND_U32)
+    0u64
+}
+
+/// True iff a `ShowWindow` command activates the window (excludes `SW_HIDE`,
+/// `SW_SHOWNOACTIVATE`, `SW_SHOWMINNOACTIVE`, and `SW_SHOWNA`).
+priv fn u32_w25_show_activates(cmd: u32) -> bool {
+    cmd != SW_HIDE && cmd != 4u32 && cmd != 7u32 && cmd != 8u32
+}
+
+/// Update `WS_VISIBLE` or `WS_DISABLED` inside `state.ext.style_ov`.
+priv fn u32_w25_set_style_bit(mut state: UserGdiAdvapiState, hwnd: u64, bit: u32, on: bool) {
+    let cur = effective_window_style(state, hwnd)
+    let next = if on { cur | bit } else { cur & (0xFFFF_FFFFu32 ^ bit) }
+    state.ext.style_ov.insert(hwnd, next)
+}
+
+/// Apply `SetWindowLongPtr*(GWL_STYLE)` and keep `show_cmd` / `disabled_hwnds`
+/// consistent with the updated `WS_VISIBLE` / `WS_DISABLED` bits.
+priv fn u32_w25_set_style_long(mut state: UserGdiAdvapiState, hwnd: u64, new_style: u32) -> u64 {
+    let prev = effective_window_style(state, hwnd).to_u64()
+    state.ext.style_ov.insert(hwnd, new_style)
+    if (new_style & WS_VISIBLE) != 0u32 {
+        if (state.ext.show_cmd.lookup(hwnd) ?? 5u32) == SW_HIDE {
+            state.ext.show_cmd.insert(hwnd, 5u32)
+        }
+    } else {
+        state.ext.show_cmd.insert(hwnd, SW_HIDE)
+    }
+    if (new_style & WS_DISABLED_U32) != 0u32 {
+        let _ = state.ext.disabled_hwnds.insert(hwnd)
+    } else {
+        let _ = state.ext.disabled_hwnds.remove(hwnd)
+    }
+    prev
+}
+
+/// Apply `EnableWindow` and keep `style_ov` `WS_DISABLED` synchronized.
+priv fn u32_w25_enable_window(mut state: UserGdiAdvapiState, hwnd: u64, enable: bool) -> u64 {
+    let was_disabled = !u32_w25_is_enabled(state, hwnd)
+    if enable {
+        let _ = state.ext.disabled_hwnds.remove(hwnd)
+    } else {
+        let _ = state.ext.disabled_hwnds.insert(hwnd)
+    }
+    u32_w25_set_style_bit(mut state, hwnd, WS_DISABLED_U32, !enable)
+    if was_disabled { 1u64 } else { 0u64 }
+}

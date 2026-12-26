@@ -89,7 +89,7 @@ priv layer WaveUser32CHost(
     fn guest_valid_override(addr: u64, size: u64, write: bool) -> Option<bool> {
         .Some(wb_probe(addr, size, write, false))
     }
-    fn is_main_thread() -> bool { match wb_pid_tid() { .Some((_, _, m)) => m, .None => false } }
+    fn is_main_thread() -> bool { wbw25_is_main_thread() }
     fn has_guest_dispatcher() -> bool { wb_can_invoke_guest() }
     fn is_valid_guest_wndproc(addr: u64) -> bool { wb_is_valid_callback(addr) }
     fn can_invoke_guest_hooks() -> bool { wb_can_invoke_guest() }
@@ -133,6 +133,10 @@ priv layer WaveUser32CHost(
             right: s.client_origin_x + (s.client.right - s.client.left)
             bottom: s.client_origin_y + (s.client.bottom - s.client.top)
         }
+        let (cname, catom, cstyle, cuni): (str, u16, u32, bool) = match wbw25_window_class(h) {
+            .Some(c) => (move c.name, c.atom, c.style, (c.flags & 4u16) != 0u16)
+            .None => ("", 0u16, 0u32, true)
+        }
         .Some(win32_user32_c.WindowSnapshot {
             hwnd: s.hwnd
             tid: s.tid.to_u64()
@@ -142,6 +146,10 @@ priv layer WaveUser32CHost(
             id: s.id
             style: s.style
             exstyle: s.exstyle
+            class_name: move cname
+            class_atom: catom
+            class_style: cstyle
+            class_unicode: cuni
             rect: wb_c_rect(s.outer)
             client: wb_c_rect(cr)
             normal: wb_c_rect(s.outer)
@@ -149,6 +157,7 @@ priv layer WaveUser32CHost(
             enabled: s.enabled
             minimized: s.minimized
             maximized: s.maximized
+            message_only: s.message_only
             is_top_level: (s.style & 0x4000_0000u32) == 0u32
         })
     }

@@ -1,0 +1,62 @@
+// SPDX-License-Identifier: LGPL-2.1-or-later
+// Derived from crates/win32-rt/src/user32/ (scroll, mdi, deferred) and Wine
+// 12.0-rc2 dlls/user32/{scroll,mdi,winpos}.c.
+// Copyright 1993-2026 the Wine project authors and Port Factory contributors.
+// See THIRD_PARTY_NOTICES.md and LICENSE-LGPL-2.1.
+
+/// Focused unit tests for `User32CStateLease` and `try_dispatch_unlocked`.
+namespace win32_user32_c
+
+priv fn drop_u32c_lease_box(move m: std.sync.Shared<std.sync.Mutex<Option<User32CState>>>) {
+    std.sync.Shared.release_mutex(move m)
+}
+
+priv layer TestUser32CLease(
+    move slot: std.sync.Shared<std.sync.Mutex<Option<User32CState>>>,
+): User32CStateLease {
+    defer drop_u32c_lease_box(move slot)
+    fn take() -> Option<User32CState> {
+        std.sync.Shared.with_mutex(slot) { mut opt => std.mem.take(mut opt) }
+    }
+    fn put(move st: User32CState) {
+        std.sync.Shared.with_mutex(slot) { mut opt =>
+            let _ = std.mem.replace(mut opt, .Some(move st))
+        }
+    }
+}
+
+test "user32_c_lease_fallback_unavailable_and_handled" {
+    provide { port_guest_mem.GuestMemSys, User32CHost.Unavailable } {
+        let box = std.sync.Shared.new_mutex(Option<User32CState>.None)
+        let z = Win64Args.from_host_call(0u64, 0u64, 0u64, 0u64, 0u64)
+        let sb_ctl = Win64Args.from_host_call(0u64, 2u64, 0u64, 0u64, 0u64)
+        let other_va = DISPATCH_BASE
+        let mdi_w_va = DISPATCH_BASE + (8u64 * DISPATCH_STRIDE)
+        let end_dwp_va = DISPATCH_BASE + (18u64 * DISPATCH_STRIDE)
+        let lb_info_va = DISPATCH_BASE + (29u64 * DISPATCH_STRIDE)
+        let set_si_va = DISPATCH_BASE + (39u64 * DISPATCH_STRIDE)
+        let get_range_va = DISPATCH_BASE + (33u64 * DISPATCH_STRIDE)
+        provide { TestUser32CLease(box.share()) } {
+            assert try_dispatch_unlocked(other_va, z) is .Fallback
+            // Non-SB_CTL scroll calls fall back to the locked path.
+            assert try_dispatch_unlocked(set_si_va, z) is .Fallback
+            assert try_dispatch_unlocked(get_range_va, z) is .Fallback
+            assert try_dispatch_unlocked(mdi_w_va, z) is .StateUnavailable
+            assert try_dispatch_unlocked(end_dwp_va, z) is .StateUnavailable
+            assert try_dispatch_unlocked(set_si_va, sb_ctl) is .StateUnavailable
+            // Stateless queries on invalid hwnd return 0 without taking the lease.
+            assert try_dispatch_unlocked(lb_info_va, z) == .Handled(0u64)
+            assert try_dispatch_unlocked(get_range_va, sb_ctl) == .Handled(0u64)
+        }
+        let st = User32CState.new()
+        provide { TestUser32CLease(box.share()) } {
+            User32CStateLease.put(move st)
+            assert try_dispatch_unlocked(mdi_w_va, z) == .Handled(0u64)
+            assert try_dispatch_unlocked(end_dwp_va, z) == .Handled(0u64)
+            assert try_dispatch_unlocked(set_si_va, sb_ctl) == .Handled(0u64)
+        }
+        let rem = std.sync.Shared.with_mutex(box) { mut opt => std.mem.take(mut opt) }
+        drop_u32c_lease_box(move box)
+        if rem is .Some(s) { s.destroy() } else { assert false }
+    }
+}

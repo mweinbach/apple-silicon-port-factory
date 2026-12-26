@@ -158,36 +158,29 @@ priv fn wb_v2_release_dc(hwnd: u64, hdc: u64) needs { port_guest_mem.GuestMemSys
 // ---------------------------------------------------------------------------
 
 priv fn wb_v2_children_of(parent: u64) -> Vec<u64> needs { port_guest_mem.GuestMemSys, port_wave_abi.WaveHostSys } {
-    let out: Vec<u64> = []
-    let cur = if parent == 0u64 {
-        wb_fwd1(port_wave_abi.WAVE_OP_USER32_WINDOW_QUERY, 12u64, 0u64) ?? 0u64
-    } else if parent == WB_HWND_MESSAGE {
-        wb_fwd1(port_wave_abi.WAVE_OP_USER32_WINDOW_QUERY, 12u64, WB_HWND_MESSAGE) ?? 0u64
-    } else {
-        wb_fwd2(port_wave_abi.WAVE_OP_USER32_WINDOW_QUERY, 11u64, parent, 5u64) ?? 0u64 // GW_CHILD
-    }
-    let guard: u64 = 0u64
-    while cur != 0u64 && guard < 1024u64 {
-        if !wb_is_window(cur) || out.contains(cur) { break }
-        out.push(cur)
-        let next = wb_fwd2(port_wave_abi.WAVE_OP_USER32_WINDOW_QUERY, 11u64, cur, 2u64) ?? 0u64 // GW_HWNDNEXT
-        if next == cur { break }
-        cur = next
-        guard += 1u64
-    }
-    wb_uga_append_children(parent, mut out, false)
-    move out
+    wbw25_children_of(parent)
 }
 
 priv fn wb_v2_descendants_of(parent: u64) -> Vec<u64> needs { port_guest_mem.GuestMemSys, port_wave_abi.WaveHostSys } {
-    let out = wb_v2_children_of(parent)
-    let i: u64 = 0u64
-    while i < out.len() && out.len() < 4096u64 {
-        let kids = wb_v2_children_of(out[i])
-        for k in kids {
-            if !out.contains(k) && out.len() < 4096u64 { out.push(k) }
+    let out: Vec<u64> = []
+    let stack: Vec<u64> = []
+    let first = wb_v2_children_of(parent)
+    let j = first.len()
+    while j > 0u64 {
+        j -= 1u64
+        stack.push(first[j])
+    }
+    while out.len() < 4096u64 {
+        let .Ok(cur) = (try stack.pop()) else { break }
+        if out.contains(cur) { continue }
+        out.push(cur)
+        let kids = wb_v2_children_of(cur)
+        let k = kids.len()
+        while k > 0u64 {
+            k -= 1u64
+            let ch = kids[k]
+            if !out.contains(ch) { stack.push(ch) }
         }
-        i += 1u64
     }
     move out
 }
@@ -765,21 +758,8 @@ priv fn wb_v2_theme_hooks_active(sh: std.sync.Shared<port_wave_abi.ShardPkgTable
     }
 }
 
-priv fn wb_v2_extra_user_counts(sh: std.sync.Shared<port_wave_abi.ShardPkgTable>) -> (u32, u32) needs { port_guest_mem.GuestMemSys } {
-    sh.with { tbl =>
-        match tbl.claim<Vec<win32_user32_b.User32BState>>(SLOT_USER32_B, 0u64) {
-            .Claimed { lease, value } => {
-                let n: u32 = if !value.is_empty() {
-                    (value[0u64].menus.len() + value[0u64].accelerators.len() + value[0u64].hooks.len()).to_u32()
-                } else {
-                    0u32
-                }
-                tbl.release<Vec<win32_user32_b.User32BState>>(SLOT_USER32_B, move lease, move value)
-                (n, n)
-            }
-            .Invalid | .Reentrant | .Contended => (0u32, 0u32)
-        }
-    }
+priv fn wb_v2_extra_user_counts(sh: std.sync.Shared<port_wave_abi.ShardPkgTable>) -> (u32, u32) needs { port_guest_mem.GuestMemSys, port_wave_abi.WaveHostSys } {
+    wbw25_extra_user_counts(sh)
 }
 
 priv fn wb_v2_caret_info(

@@ -30,6 +30,8 @@ test "comctl32_ext_lease_dispatch_fallback_busy_and_put" {
         let common_va = internal_cb_va(st, CB_SLOT_COMMON_WNDPROC)
         let box = std.sync.Shared.new_mutex(Option<Comctl32ExtState>.Some(move st))
         let def_va = DISPATCH_BASE + 48u64 * DISPATCH_STRIDE
+        let psh_a_va = DISPATCH_BASE + 133u64 * DISPATCH_STRIDE
+        let psh_w_va = DISPATCH_BASE + 134u64 * DISPATCH_STRIDE
         let other_va = DISPATCH_BASE
         let a_hwnd = Win64Args.from_host_call(0x100u64, 0x8000u64, 0u64, 0u64, 0u64)
         provide { TestCctlLease(box.share()) } {
@@ -38,9 +40,13 @@ test "comctl32_ext_lease_dispatch_fallback_busy_and_put" {
             let .Some(held) = Comctl32ExtStateLease.take() else { assert false; return }
             assert try_dispatch_unlocked(def_va, a_hwnd) is .StateUnavailable
             assert try_dispatch_unlocked(master_va, a_hwnd) is .StateUnavailable
+            assert try_dispatch_unlocked(psh_a_va, a_hwnd) is .StateUnavailable
+            assert try_dispatch_unlocked(psh_w_va, a_hwnd) is .StateUnavailable
             Comctl32ExtStateLease.put(move held)
             assert try_dispatch_unlocked(def_va, a_hwnd) == .Handled(0u64)
             assert try_dispatch_unlocked(master_va, a_hwnd) == .Handled(0u64)
+            assert try_dispatch_unlocked(psh_a_va, Win64Args.from_host_call(0u64, 0u64, 0u64, 0u64, 0u64)) == .Handled(0xFFFF_FFFF_FFFF_FFFFu64)
+            assert try_dispatch_unlocked(psh_w_va, Win64Args.from_host_call(0u64, 0u64, 0u64, 0u64, 0u64)) == .Handled(0xFFFF_FFFF_FFFF_FFFFu64)
         }
         let rem = std.sync.Shared.with_mutex(box) { mut opt => std.mem.take(mut opt) }
         drop_cctl_lease_box(move box)

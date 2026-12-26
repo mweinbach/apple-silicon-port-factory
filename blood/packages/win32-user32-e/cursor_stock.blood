@@ -419,13 +419,20 @@ priv fn stock_cursor_install(
             state.stock_pixels += pixels
         }
     }
-    let handle = if shared && stock_cursor_is_base(key) {
+    let (entry, data) = stock_cursor_render(state, key, shared)
+    let host_h = try_host_icon_handle(data)
+    let handle = if host_h != 0u64 {
+        host_h
+    } else if shared && stock_cursor_is_base(key) {
         SYSTEM_CURSOR_BASE + key.id.to_u64()
     } else {
         alloc_image_handle(mut state)
     }
-    let (entry, data) = stock_cursor_render(state, key, shared)
-    insert_icon_metered(mut state, handle, move data)
+    if host_h != 0u64 {
+        state.icons.insert(handle, move data)
+    } else {
+        insert_icon_metered(mut state, handle, move data)
+    }
     state.cursors.insert(handle, move entry)
     if shared {
         state.stock_shared.insert(move kstr, handle)
@@ -520,7 +527,12 @@ priv fn stock_cursor_replace(
         return WIN_FALSE
     }
     let _ = state.cursors.remove(handle)
-    let .Some(data) = remove_icon_metered(mut state, handle) else {
+    let removed_opt: Option<IconData> = if (handle >> 56u64) == 0x3Au64 {
+        state.icons.remove(handle)
+    } else {
+        remove_icon_metered(mut state, handle)
+    }
+    let .Some(data) = removed_opt else {
         set_last_error(ERR_INVALID_CURSOR_HANDLE)
         return WIN_FALSE
     }
