@@ -151,12 +151,18 @@ priv layer WaveNetRas3Host: win32_t3_net_ras_3.NetRas3Host needs {
         let a: [u64; 0] = []
         if wb_op(port_wave_abi.WAVE_OP_NET_PROXY_ONLINE, 0u64, a) is .Some(r) { r.r0 == 0u64 } else { true }
     }
-    fn curl_version_caps() -> Option<win32_t3_net_ras_3.CurlVersionCaps> { .None }
-    fn curl_execute_sync(_req: win32_t3_net_ras_3.CurlTransferReq) -> Option<win32_t3_net_ras_3.CurlSyncResult> { .None }
-    fn curl_async_start(_req: win32_t3_net_ras_3.CurlTransferReq) -> Option<u64> { .None }
-    fn curl_async_poll(_transfer_id: u64) -> Option<win32_t3_net_ras_3.CurlPollResult> { .None }
-    fn curl_async_cancel(_transfer_id: u64) {}
-    fn curl_async_wait(_transfer_ids: [u64], _timeout_ms: i32) -> bool { false }
+    fn curl_version_caps() -> Option<win32_t3_net_ras_3.CurlVersionCaps> { wb_w25_curl_version_caps() }
+    fn curl_execute_sync(req: win32_t3_net_ras_3.CurlTransferReq) -> Option<win32_t3_net_ras_3.CurlSyncResult> {
+        wb_w25_curl_execute_sync(req)
+    }
+    fn curl_async_start(req: win32_t3_net_ras_3.CurlTransferReq) -> Option<u64> { wb_w25_curl_async_start(req) }
+    fn curl_async_poll(transfer_id: u64) -> Option<win32_t3_net_ras_3.CurlPollResult> {
+        wb_w25_curl_async_poll(transfer_id)
+    }
+    fn curl_async_cancel(transfer_id: u64) { wb_w25_curl_async_cancel(transfer_id) }
+    fn curl_async_wait(transfer_ids: [u64], timeout_ms: i32) -> bool {
+        wb_w25_curl_async_wait(transfer_ids, timeout_ms)
+    }
 
     fn validate_and_measure_sd(sd_va: u64) -> win32_t3_net_ras_3.SdValidateResult {
         wb_validate_measure_sd(sd_va)
@@ -327,12 +333,12 @@ priv layer WaveNetRas4Host: win32_t3_net_ras_4.NetRas4Host needs {
     }
     fn netapi_computer_name() -> Option<str> { wb_computer_name() }
 
-    fn http_listener_bind(_k: str, _s: str, _p: u16) -> Option<u32> { .None }
-    fn http_listener_unbind(_k: str) {}
-    fn http_queue_wait_request(_q: u64) -> win32_t3_net_ras_4.HostHttpPoll { .Unavailable }
-    fn http_tcp_write(_c: u64, _d: [u8], _cl: bool) -> Option<u32> { .None }
-    fn http_tcp_close(_c: u64) {}
-    fn http_wait_for_demand_start(_q: u64, _o: u64) -> Option<u32> { .None }
+    fn http_listener_bind(k: str, s: str, p: u16) -> Option<u32> { wb_w25_http_listener_bind(k, s, p) }
+    fn http_listener_unbind(k: str) { wb_w25_http_listener_unbind(k) }
+    fn http_queue_wait_request(q: u64) -> win32_t3_net_ras_4.HostHttpPoll { wb_w25_http_queue_wait_request(q) }
+    fn http_tcp_write(c: u64, d: [u8], cl: bool) -> Option<u32> { wb_w25_http_tcp_write(c, d, cl) }
+    fn http_tcp_close(c: u64) { wb_w25_http_tcp_close(c) }
+    fn http_wait_for_demand_start(q: u64, o: u64) -> Option<u32> { wb_w25_http_wait_for_demand_start(q, o) }
 
     fn event_verify_modify(event_handle: u64) -> Option<bool> {
         let a: [u64; 1] = [event_handle]
@@ -420,7 +426,7 @@ priv layer WaveNetRas5Host: win32_t3_net_ras_5.NetRas5Host needs {
         let a: [u64; 3] = [file_handle, completion_proc, 0u64]
         (wb_call_export("kernel32.dll", "BindIoCompletionCallback", a) ?? 0u64) != 0u64
     }
-    fn rtutils_notify_waiter() {}
+    fn rtutils_notify_waiter() { wb_w25_rtutils_notify_waiter() }
     fn call_guest4(fn_va: u64, a0: u64, a1: u64, a2: u64, a3: u64) -> Option<u64> {
         let a: [u64; 4] = [a0, a1, a2, a3]
         wb_call_raw_va(fn_va, a)
@@ -462,7 +468,7 @@ priv layer WaveNetRas5Host: win32_t3_net_ras_5.NetRas5Host needs {
     fn is_guest_authenticated() -> bool { wb_default_user_sid().is_some() }
     fn is_guest_dhcp_admin() -> bool { wb_is_admin() }
     fn net_can_write() -> bool { wb_is_admin() }
-    fn net_set_workgroup(_name: str) -> bool { false }
+    fn net_set_workgroup(name: str) -> bool { wb_w25_net_set_workgroup(name) }
     fn net_ds_get_dc_name(server: Option<str>, domain: str) -> u32 {
         let slen = if server is .Some(s) { s.len() } else { 0u64 }
         let .Some(sc) = wb_scratch_alloc((slen + domain.len()) * 2u64 + 64u64) else { return WB_ERR_NOT_ENOUGH_MEMORY }

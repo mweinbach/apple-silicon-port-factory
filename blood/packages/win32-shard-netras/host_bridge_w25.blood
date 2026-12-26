@@ -1,0 +1,1333 @@
+// SPDX-License-Identifier: MIT OR Apache-2.0
+/// Wave 25 (`W25-2B`) live `WaveHost` v2 bridges for `win32_shard_netras`
+/// (`36` actionable `A2+B+C` methods plus `is_interactive_or_modal_driver` OR):
+/// - `WAVE_OP_USER32_TIMER_HOOK` (`0x0C0B:10`): `has_modal_driver` hook query
+/// - `WAVE_OP_USER32_MSG_PUMP` (`0x0C06`) + `IsDialogMessageW`: modal pump step
+/// - `WAVE_OP_TP_WAIT_TIMER_IO` (`0x0906:6..=9`): MAPI idle threadpool timer
+/// - `WAVE_OP_NET_MIB_OP` (`0x1109`): `0`, `10..=12`, `14`, `32..=40`, `50..=55`, `60..=65`
+/// - `WAVE_OP_DNS_RESOLVE` (`0x1104:10`): IPv6 resolver snapshot (`resolv_v6`)
+/// - `WAVE_OP_EVENT_OP` (`0x0807`) + `WAVE_OP_IOCP_OP` (`0x080C:1`): NSI completion
+/// - `WAVE_OP_SHARED_HANDLE_*` (`0x1701..=0x1703`): workgroup & `rtutils` waiter
+///
+/// All new shared-handle `kind` IDs are strictly reserved inside
+/// `0x250F_0000..=0x250F_00FF` (zero raw hex literals at `0x1701..0x1704`).
+namespace win32_shard_netras
+
+// ---------------------------------------------------------------------------
+// Reserved `W25-2B` (`wnetras`) shared-handle `kind` IDs (`0x250F_0000..=00FF`)
+// ---------------------------------------------------------------------------
+
+priv const WB_KIND_W25_MAPI_IDLE: u64 = 0x250F_0001u64
+priv const WB_KIND_W25_THUNK_PAGE: u64 = 0x250F_0002u64
+priv const WB_KIND_W25_WORKGROUP: u64 = 0x250F_0003u64
+priv const WB_KIND_W25_RTUTILS_WAIT: u64 = 0x250F_0004u64
+priv const WB_KIND_W25_NSI_DEV: u64 = 0x250F_0005u64
+priv const WB_KIND_W25_CURL_META: u64 = 0x250F_0006u64
+
+priv const WB_W25_ERR_NOT_FOUND: u32 = 1168u32
+priv const WB_W25_MAX_MIB_IO: u64 = 8u64 * 1024u64 * 1024u64
+priv const WB_W25_MAX_CURL_IO: u64 = 16u64 * 1024u64 * 1024u64
+// `net_mib_bridge.c:op_http_accept` caps requests at 2 MiB and closes the
+// accepted fd if `out_cap` is too small, so allocate 2 MiB + 64 KiB up front.
+priv const WB_W25_HTTP_ACCEPT_CAP: u64 = 2u64 * 1024u64 * 1024u64 + 65_536u64
+priv const WB_W25_HTTP_ACCEPT_WAIT_MS: u64 = 25u64
+
+priv const WB_W25_MEM_COMMIT_RESERVE: u64 = 0x3000u64
+priv const WB_W25_MEM_RELEASE: u64 = 0x8000u64
+priv const WB_W25_PAGE_READWRITE: u64 = 0x04u64
+priv const WB_W25_PAGE_EXECUTE_READ: u64 = 0x20u64
+priv const WB_W25_HANDLE_KIND_EVENT: u64 = 2u64
+
+priv const WB_W25_CURLE_OK: i32 = 0i32
+priv const WB_W25_CURLE_UNSUPPORTED_PROTOCOL: i32 = 1i32
+priv const WB_W25_CURLE_URL_MALFORMAT: i32 = 3i32
+priv const WB_W25_CURLE_COULDNT_RESOLVE_HOST: i32 = 6i32
+priv const WB_W25_CURLE_COULDNT_CONNECT: i32 = 7i32
+priv const WB_W25_CURLE_WEIRD_SERVER_REPLY: i32 = 8i32
+priv const WB_W25_CURLE_HTTP_RETURNED_ERROR: i32 = 22i32
+priv const WB_W25_CURLE_OUT_OF_MEMORY: i32 = 27i32
+priv const WB_W25_CURLE_OPERATION_TIMEDOUT: i32 = 28i32
+priv const WB_W25_CURLE_SSL_CONNECT_ERROR: i32 = 35i32
+priv const WB_W25_CURLE_ABORTED_BY_CALLBACK: i32 = 42i32
+priv const WB_W25_CURLE_TOO_MANY_REDIRECTS: i32 = 47i32
+priv const WB_W25_CURLE_RECV_ERROR: i32 = 56i32
+priv const WB_W25_CURLE_PEER_FAILED_VERIFICATION: i32 = 60i32
+priv const WB_W25_CURLE_FILESIZE_EXCEEDED: i32 = 63i32
+
+// ---------------------------------------------------------------------------
+// Generic LE slice / `WaveHost` buffer helpers
+// ---------------------------------------------------------------------------
+
+priv fn w25_rd_u16(b: [u8], off: u64) -> Option<u16> {
+    if off > b.len() || b.len() - off < 2u64 { return .None }
+    .Some(b[off].to_u16() | (b[off + 1u64].to_u16() << 8u16))
+}
+
+priv fn w25_rd_u32(b: [u8], off: u64) -> Option<u32> {
+    if off > b.len() || b.len() - off < 4u64 { return .None }
+    .Some(
+        b[off].to_u32()
+            | (b[off + 1u64].to_u32() << 8u32)
+            | (b[off + 2u64].to_u32() << 16u32)
+            | (b[off + 3u64].to_u32() << 24u32),
+    )
+}
+
+priv fn w25_rd_u64(b: [u8], off: u64) -> Option<u64> {
+    let lo = w25_rd_u32(b, off)?
+    let hi = w25_rd_u32(b, off + 4u64)?
+    .Some(lo.to_u64() | (hi.to_u64() << 32u32))
+}
+
+priv fn w25_push_lp32(mut b: std.bytes.Bytes, data: [u8]) {
+    b.push_u32_le(wb_u32(data.len()))
+    b.push_bytes(data)
+}
+
+priv fn w25_push_str_lp32(mut b: std.bytes.Bytes, s: str) {
+    let raw = std.bytes.of_str(s)
+    w25_push_lp32(mut b, raw.view_of())
+}
+
+priv fn w25_rd_lp32(b: [u8], mut off: u64) -> Option<Vec<u8>> {
+    let n = w25_rd_u32(b, off)?.to_u64()
+    off += 4u64
+    if n > b.len() - off { return .None }
+    let out = wb_clone_bytes(b[off..(off + n)])
+    off += n
+    .Some(move out)
+}
+
+priv fn w25_rd_str_lp32(b: [u8], mut off: u64) -> Option<str> {
+    let raw = w25_rd_lp32(b, mut off)?
+    .Some(std.text.from_utf8_lossy(raw.view_of()))
+}
+
+priv fn w25_op_buf_rc(
+    op: u32,
+    subop: u64,
+    args: [u64],
+    in_buf: [u8],
+    init_cap: u64,
+    max_cap: u64,
+    allow_grow: bool,
+) -> (i32, port_wave_abi.WaveHostRep, Vec<u8>) needs {
+    port_guest_mem.GuestMemSys,
+    port_wave_abi.WaveHostSys,
+} {
+    let cap = if max_cap == 0u64 { 0u64 } else { std.num.min(init_cap, max_cap) }
+    let out = if cap == 0u64 { Vec.new<u8>() } else { Vec.zeroed_u8(cap) }
+    let req = port_wave_abi.WaveHostReq.for_op(op)
+    req.subop = subop
+    let .Some(sc) = wb_fill_op_args(mut req, args) else {
+        return (port_wave_abi.WAVE_HOST_UNAVAILABLE, port_wave_abi.WaveHostRep.zero(), [])
+    }
+    defer wb_scratch_free(sc)
+    let rep = port_wave_abi.WaveHostRep.zero()
+    let rc = port_wave_abi.host_call_bufs(mut req, mut rep, in_buf, mut out.view_of_mut())
+    if allow_grow && rc == port_wave_abi.WAVE_HOST_BUFFER_TOO_SMALL {
+        let need = rep.out_len.to_u64()
+        if need > cap && need <= max_cap {
+            out = Vec.zeroed_u8(need)
+            rep = port_wave_abi.WaveHostRep.zero()
+            rc = port_wave_abi.host_call_bufs(mut req, mut rep, in_buf, mut out.view_of_mut())
+        }
+    }
+    if rc == port_wave_abi.WAVE_HOST_OK {
+        let got = std.num.min(rep.out_len.to_u64(), out.len())
+        if got < out.len() {
+            out = out.slice(0u64, got)
+        }
+    } else {
+        out = []
+    }
+    (rc, move rep, move out)
+}
+
+priv fn w25_aux_err(rc: i32, rep: port_wave_abi.WaveHostRep, fallback: u32) -> u32 {
+    if rc == port_wave_abi.WAVE_HOST_OK { return 0u32 }
+    let aux = rep.ntstatus.cast_unsigned()
+    if aux != 0u32 { return aux }
+    match rc {
+        -1i32 => WB_ERR_INVALID_PARAMETER
+        -2i32 => 122u32 // ERROR_INSUFFICIENT_BUFFER
+        -3i32 => WB_W25_ERR_NOT_FOUND
+        -4i32 => WB_ERR_ACCESS_DENIED
+        _ => fallback
+    }
+}
+
+priv fn w25_mono_100ns() -> u64 needs { port_guest_mem.GuestMemSys, port_wave_abi.WaveHostSys } {
+    match wb_mono_ns() {
+        .Some((now, boot)) => if now >= boot { (now - boot) / 100u64 } else { now / 100u64 }
+        .None => 0u64
+    }
+}
+
+priv fn w25_ensure_thunk_page() -> Option<u64> needs {
+    port_guest_mem.GuestMemSys,
+    port_wave_abi.WaveHostSys,
+} {
+    if wb_shared_lookup(WB_KIND_W25_THUNK_PAGE, 1u64) is .Some((va, _)) && va != 0u64 {
+        return .Some(va)
+    }
+    let ca: [u64; 0] = []
+    let .Some(cr) = wb_op(port_wave_abi.WAVE_OP_CAN_INVOKE_GUEST, 0u64, ca) else { return .None }
+    if cr.r0 == 0u64 { return .None }
+    let aa: [u64; 4] = [0u64, 4096u64, WB_W25_MEM_COMMIT_RESERVE, WB_W25_PAGE_READWRITE]
+    let .Some(ar) = wb_op(port_wave_abi.WAVE_OP_VM_ALLOC, 0u64, aa) else { return .None }
+    let page = ar.r0
+    if page == 0u64 { return .None }
+    // Immutable W^X thunk: `xor eax, eax; ret`.
+    let code: [u8; 3] = [0x31u8, 0xC0u8, 0xC3u8]
+    if (try port_guest_mem.write_from(page, code)).is_err() {
+        let fa: [u64; 3] = [page, 0u64, WB_W25_MEM_RELEASE]
+        let _ = wb_op(port_wave_abi.WAVE_OP_VM_FREE, 0u64, fa)
+        return .None
+    }
+    let pa: [u64; 4] = [page, 4096u64, WB_W25_PAGE_EXECUTE_READ, 0u64]
+    let .Some(pr) = wb_op(port_wave_abi.WAVE_OP_VM_PROTECT, 0u64, pa) else {
+        let fa: [u64; 3] = [page, 0u64, WB_W25_MEM_RELEASE]
+        let _ = wb_op(port_wave_abi.WAVE_OP_VM_FREE, 0u64, fa)
+        return .None
+    }
+    if pr.r0 == 0u64 {
+        let fa: [u64; 3] = [page, 0u64, WB_W25_MEM_RELEASE]
+        let _ = wb_op(port_wave_abi.WAVE_OP_VM_FREE, 0u64, fa)
+        return .None
+    }
+    let _ = wb_shared_reg(WB_KIND_W25_THUNK_PAGE, 1u64, page, 0u64)
+    .Some(page)
+}
+
+// ---------------------------------------------------------------------------
+// Modal driver hook query (`0x0C0B:10`) & modal dialog pump (`0x0C06`)
+// ---------------------------------------------------------------------------
+
+/// Query `0x0C0B` subop `10` (`a0 = 0` -> current thread / global modal hook).
+/// Returns `true` iff `rc == WAVE_HOST_OK && r0 != 0`; returns `false` cleanly
+/// on `WAVE_HOST_UNAVAILABLE` (`-38`) until `W25-2F` implements `t4_state`.
+priv fn wb_w25_has_modal_driver() -> bool needs {
+    port_guest_mem.GuestMemSys,
+    port_wave_abi.WaveHostSys,
+} {
+    let a: [u64; 1] = [0u64]
+    let rep = port_wave_abi.WaveHostRep.zero()
+    let rc = wb_op_rc(port_wave_abi.WAVE_OP_USER32_TIMER_HOOK, 10u64, a, mut rep)
+    rc == port_wave_abi.WAVE_HOST_OK && rep.r0 != 0u64
+}
+
+priv fn wb_w25_pump_modal_dialog_step(hdlg: u64) -> bool needs {
+    port_guest_mem.GuestMemSys,
+    port_wave_abi.WaveHostSys,
+} {
+    let .Some(sc) = wb_scratch_alloc(64u64) else { return false }
+    defer wb_scratch_free(sc)
+    let zeros: [u8; 48] = [0u8; 48]
+    if (try port_guest_mem.write_from(sc.0, zeros)).is_err() { return false }
+    let pa: [u64; 5] = [sc.0, 0u64, 0u64, 0u64, 1u64] // PM_REMOVE
+    let .Some(pr) = wb_op(port_wave_abi.WAVE_OP_USER32_MSG_PUMP, 0u64, pa) else { return false }
+    if pr.r0 == 0u64 { return false }
+    let msg_id = port_guest_mem.GuestMemSys.rd_u32(sc.0 + 8u64)
+    if msg_id == 0x0012u32 { // WM_QUIT
+        let wp = port_guest_mem.GuestMemSys.rd_u64(sc.0 + 16u64)
+        let qa: [u64; 1] = [wb_i32(wp).cast_unsigned().to_u64()]
+        let _ = wb_op(port_wave_abi.WAVE_OP_USER32_MSG_SEND_POST, 6u64, qa)
+        return false
+    }
+    let da: [u64; 2] = [hdlg, sc.0]
+    let handled = (wb_call_export("user32.dll", "IsDialogMessageW", da) ?? 0u64) != 0u64
+    if !handled {
+        let ma: [u64; 1] = [sc.0]
+        let _ = wb_op(port_wave_abi.WAVE_OP_USER32_MSG_PUMP, 4u64, ma) // TranslateMessage
+        let _ = wb_op(port_wave_abi.WAVE_OP_USER32_MSG_PUMP, 5u64, ma) // DispatchMessageW
+    }
+    true
+}
+
+// ---------------------------------------------------------------------------
+// MAPI idle-engine threadpool timer (`0x0906:6..=9` + `0x1701..=0x1703`)
+// ---------------------------------------------------------------------------
+
+priv fn wb_w25_idle_init(owner_tid: u64) -> bool needs {
+    port_guest_mem.GuestMemSys,
+    port_wave_abi.WaveHostSys,
+} {
+    if owner_tid == 0u64 { return false }
+    let saved = wb_last_err()
+    defer win32_rt_base.tls_set_last_error(saved)
+    if wb_shared_lookup(WB_KIND_W25_MAPI_IDLE, 0u64) is .Some((pti, _)) && pti != 0u64 {
+        return true
+    }
+    let .Some(cb_va) = w25_ensure_thunk_page() else { return false }
+    let ca: [u64; 3] = [cb_va, owner_tid, 0u64]
+    let .Some(cr) = wb_op(port_wave_abi.WAVE_OP_TP_WAIT_TIMER_IO, 6u64, ca) else { return false }
+    let pti = cr.r0
+    if pti == 0u64 { return false }
+    if !wb_shared_reg(WB_KIND_W25_MAPI_IDLE, 0u64, pti, owner_tid) {
+        let xa: [u64; 1] = [pti]
+        let _ = wb_op(port_wave_abi.WAVE_OP_TP_WAIT_TIMER_IO, 9u64, xa)
+        return false
+    }
+    true
+}
+
+priv fn wb_w25_idle_deinit() needs {
+    port_guest_mem.GuestMemSys,
+    port_wave_abi.WaveHostSys,
+} {
+    let saved = wb_last_err()
+    defer win32_rt_base.tls_set_last_error(saved)
+    let .Some((pti, _)) = wb_shared_remove(WB_KIND_W25_MAPI_IDLE, 0u64) else { return }
+    if pti == 0u64 { return }
+    let da: [u64; 4] = [pti, 0u64, 0u64, 0u64]
+    let _ = wb_op(port_wave_abi.WAVE_OP_TP_WAIT_TIMER_IO, 7u64, da) // disarm
+    let wa: [u64; 2] = [pti, 1u64]
+    let _ = wb_op(port_wave_abi.WAVE_OP_TP_WAIT_TIMER_IO, 8u64, wa) // cancel pending
+    let xa: [u64; 1] = [pti]
+    let _ = wb_op(port_wave_abi.WAVE_OP_TP_WAIT_TIMER_IO, 9u64, xa) // close
+}
+
+priv fn wb_w25_idle_schedule(owner_tid: u64, due_100ns: Option<u64>) needs {
+    port_guest_mem.GuestMemSys,
+    port_wave_abi.WaveHostSys,
+} {
+    let saved = wb_last_err()
+    defer win32_rt_base.tls_set_last_error(saved)
+    let .Some((pti, stored_tid)) = wb_shared_lookup(WB_KIND_W25_MAPI_IDLE, 0u64) else { return }
+    if pti == 0u64 { return }
+    let eff_tid = if owner_tid != 0u64 { owner_tid } else { stored_tid }
+    match due_100ns {
+        .None => {
+            let da: [u64; 4] = [pti, 0u64, 0u64, 0u64]
+            let _ = wb_op(port_wave_abi.WAVE_OP_TP_WAIT_TIMER_IO, 7u64, da)
+            let _ = wb_shared_reg(WB_KIND_W25_MAPI_IDLE, 0u64, pti, eff_tid)
+        }
+        .Some(due) => {
+            let now = w25_mono_100ns()
+            let ft_raw: u64 = if due <= now {
+                0u64
+            } else {
+                let delta = std.num.min(due - now, 0x7FFF_FFFF_FFFF_FFFFu64)
+                (0i64 - delta.cast_signed()).cast_unsigned()
+            }
+            if wb_scratch_alloc(16u64) is .Some(sc) {
+                defer wb_scratch_free(sc)
+                port_guest_mem.GuestMemSys.wr_u64(sc.0, ft_raw)
+                let sa: [u64; 4] = [pti, sc.0, 0u64, 0u64]
+                let _ = wb_op(port_wave_abi.WAVE_OP_TP_WAIT_TIMER_IO, 7u64, sa)
+            }
+            let ex = std.bytes.Bytes.with_capacity(8u64)
+            ex.push_u64_le(due)
+            let _ = wb_w2c_sh_reg(WB_KIND_W25_MAPI_IDLE, 0u64, pti, eff_tid, ex.view_of())
+        }
+    }
+}
+
+// ---------------------------------------------------------------------------
+// `WaveNetRas1Host` NSI / MIB / overlays (`0x1109`) & async completion
+// ---------------------------------------------------------------------------
+
+priv fn wb_w25_sysctl_query(mib: [i32], limit: u64) -> Result<Vec<u8>, u32> needs {
+    port_guest_mem.GuestMemSys,
+    port_wave_abi.WaveHostSys,
+} {
+    if mib.len() < 2u64 || mib.len() > 8u64 { return .Err(WB_ERR_INVALID_PARAMETER) }
+    let in_b = std.bytes.Bytes.with_capacity(mib.len() * 4u64)
+    for i in 0u64..mib.len() { in_b.push_u32_le(mib[i].cast_unsigned()) }
+    let max_cap = if limit == 0u64 || limit > WB_W25_MAX_MIB_IO { WB_W25_MAX_MIB_IO } else { limit }
+    let init_cap = std.num.min(4096u64, max_cap)
+    let a: [u64; 1] = [max_cap]
+    let (rc, rep, out) = w25_op_buf_rc(
+        port_wave_abi.WAVE_OP_NET_MIB_OP, 0u64, a, in_b.view_of(), init_cap, max_cap, true,
+    )
+    if rc != port_wave_abi.WAVE_HOST_OK {
+        return .Err(w25_aux_err(rc, rep, WB_ERR_NOT_SUPPORTED))
+    }
+    .Ok(move out)
+}
+
+priv fn w25_read_endpoints(subop: u64, table_kind: u64) -> Result<Vec<win32_t3_net_ras_1.TransportEndpoint>, u32> needs {
+    port_guest_mem.GuestMemSys,
+    port_wave_abi.WaveHostSys,
+} {
+    let a: [u64; 1] = [table_kind]
+    let empty: [u8; 0] = []
+    let (rc, rep, raw) = w25_op_buf_rc(
+        port_wave_abi.WAVE_OP_NET_MIB_OP, subop, a, empty, 4096u64, WB_W25_MAX_MIB_IO, true,
+    )
+    if rc != port_wave_abi.WAVE_HOST_OK {
+        return .Err(w25_aux_err(rc, rep, WB_ERR_NOT_SUPPORTED))
+    }
+    let sl = raw.view_of()
+    let cnt = (w25_rd_u32(sl, 0u64) ?? 0u32).to_u64()
+    let out: Vec<win32_t3_net_ras_1.TransportEndpoint> = Vec.with_capacity(cnt)
+    let off: u64 = 4u64
+    for _ in 0u64..cnt {
+        if off > sl.len() || sl.len() - off < 80u64 { break }
+        let loc: [u8; 28] = [0u8; 28]
+        let rem: [u8; 28] = [0u8; 28]
+        for i in 0u64..28u64 {
+            loc[i] = sl[off + i]
+            rem[i] = sl[off + 28u64 + i]
+        }
+        out.push(win32_t3_net_ras_1.TransportEndpoint {
+            local: loc
+            remote: rem
+            state: w25_rd_u32(sl, off + 56u64) ?? 0u32
+            pid: w25_rd_u32(sl, off + 60u64) ?? 0u32
+            created: w25_rd_u64(sl, off + 64u64) ?? 0u64
+            flags: w25_rd_u32(sl, off + 72u64) ?? 0u32
+            module: 0u64
+        })
+        off += 80u64
+    }
+    .Ok(move out)
+}
+
+priv fn wb_w25_read_tcp_endpoints(table: u32) -> Result<Vec<win32_t3_net_ras_1.TransportEndpoint>, u32> needs {
+    port_guest_mem.GuestMemSys,
+    port_wave_abi.WaveHostSys,
+} {
+    // Translate `NSI_TCP_{ALL=3, ESTAB=4, LISTEN=5}_TABLE` -> `0x1109:10` `table_kind`.
+    let kind: u64 = match table {
+        5u32 => 0u64 // LISTEN
+        4u32 => 1u64 // ESTAB
+        3u32 => 2u64 // ALL
+        _ => return .Err(WB_ERR_INVALID_PARAMETER)
+    }
+    w25_read_endpoints(10u64, kind)
+}
+
+priv fn wb_w25_read_udp_endpoints() -> Result<Vec<win32_t3_net_ras_1.TransportEndpoint>, u32> needs {
+    port_guest_mem.GuestMemSys,
+    port_wave_abi.WaveHostSys,
+} {
+    w25_read_endpoints(11u64, 0u64)
+}
+
+priv fn wb_w25_endpoint_counts(tcp: bool) -> Result<(u32, u32), u32> needs {
+    port_guest_mem.GuestMemSys,
+    port_wave_abi.WaveHostSys,
+} {
+    let a: [u64; 1] = [if tcp { 1u64 } else { 0u64 }]
+    let rep = port_wave_abi.WaveHostRep.zero()
+    let rc = wb_op_rc(port_wave_abi.WAVE_OP_NET_MIB_OP, 14u64, a, mut rep)
+    if rc != port_wave_abi.WAVE_HOST_OK {
+        return .Err(w25_aux_err(rc, rep, WB_ERR_NOT_SUPPORTED))
+    }
+    .Ok((wb_u32(rep.r0), wb_u32(rep.r1)))
+}
+
+priv fn wb_w25_tcp_abort_loopback(local: [u8; 28], remote: [u8; 28]) -> u32 needs {
+    port_guest_mem.GuestMemSys,
+    port_wave_abi.WaveHostSys,
+} {
+    let kb: [u8; 56] = [0u8; 56]
+    for i in 0u64..28u64 {
+        kb[i] = local[i]
+        kb[28u64 + i] = remote[i]
+    }
+    let a: [u64; 0] = []
+    let (rc, rep, _) = w25_op_buf_rc(
+        port_wave_abi.WAVE_OP_NET_MIB_OP, 12u64, a, kb, 0u64, 0u64, false,
+    )
+    w25_aux_err(rc, rep, WB_ERR_NOT_SUPPORTED)
+}
+
+priv fn wb_w25_ipv4_default_ttl() -> Option<u8> needs {
+    port_guest_mem.GuestMemSys,
+    port_wave_abi.WaveHostSys,
+} {
+    let a: [u64; 0] = []
+    let rep = port_wave_abi.WaveHostRep.zero()
+    let rc = wb_op_rc(port_wave_abi.WAVE_OP_NET_MIB_OP, 35u64, a, mut rep)
+    if rc == port_wave_abi.WAVE_HOST_OK && rep.r0 >= 1u64 && rep.r0 <= 255u64 {
+        .Some(rep.r0.to_u8())
+    } else {
+        .None
+    }
+}
+
+priv fn wb_w25_set_ipv4_default_ttl_local(ttl: u8) -> u32 needs {
+    port_guest_mem.GuestMemSys,
+    port_wave_abi.WaveHostSys,
+} {
+    let a: [u64; 1] = [ttl.to_u64()]
+    let rep = port_wave_abi.WaveHostRep.zero()
+    let rc = wb_op_rc(port_wave_abi.WAVE_OP_NET_MIB_OP, 39u64, a, mut rep)
+    w25_aux_err(rc, rep, WB_ERR_NOT_SUPPORTED)
+}
+
+priv fn wb_w25_set_interface_status_local(luid: u64, up: bool) -> u32 needs {
+    port_guest_mem.GuestMemSys,
+    port_wave_abi.WaveHostSys,
+} {
+    let a: [u64; 2] = [luid, if up { 1u64 } else { 0u64 }]
+    let rep = port_wave_abi.WaveHostRep.zero()
+    let rc = wb_op_rc(port_wave_abi.WAVE_OP_NET_MIB_OP, 38u64, a, mut rep)
+    w25_aux_err(rc, rep, WB_ERR_NOT_SUPPORTED)
+}
+
+// Guest route v4 wire record (32 B):
+//   [4 prefix][1 prefix_len][1 is_gw][1 is_lo][1 pad][4 next_hop][4 if_index][8 luid][4 metric][4 pad]
+priv fn w25_push_route_v4(mut b: std.bytes.Bytes, r: win32_t3_net_ras_1.HostRouteV4) {
+    b.push_bytes(r.prefix)
+    b.push_byte(r.prefix_len)
+    b.push_byte(if r.is_gateway { 1u8 } else { 0u8 })
+    b.push_byte(if r.is_loopback { 1u8 } else { 0u8 })
+    b.push_byte(0u8)
+    b.push_bytes(r.next_hop)
+    b.push_u32_le(r.if_index)
+    b.push_u64_le(r.luid)
+    b.push_u32_le(r.metric)
+    b.push_u32_le(0u32)
+}
+
+priv fn wb_w25_apply_guest_route_v4(route: win32_t3_net_ras_1.HostRouteV4, op: u32) -> u32 needs {
+    port_guest_mem.GuestMemSys,
+    port_wave_abi.WaveHostSys,
+} {
+    let b = std.bytes.Bytes.with_capacity(32u64)
+    w25_push_route_v4(mut b, route)
+    let a: [u64; 1] = [op.to_u64()]
+    let (rc, rep, _) = w25_op_buf_rc(
+        port_wave_abi.WAVE_OP_NET_MIB_OP, 33u64, a, b.view_of(), 0u64, 0u64, false,
+    )
+    if rc == port_wave_abi.WAVE_HOST_OK { wb_u32(rep.r0) } else { w25_aux_err(rc, rep, WB_ERR_NOT_SUPPORTED) }
+}
+
+// Guest neighbour v4 wire record (48 B):
+//   [8 luid][4 ip][1 phys_len][1 permanent][2 pad][32 phys]
+priv fn wb_w25_apply_guest_neighbour_v4(
+    luid: u64,
+    ip: [u8; 4],
+    physical: [u8],
+    permanent: bool,
+    op: u32,
+) -> u32 needs {
+    port_guest_mem.GuestMemSys,
+    port_wave_abi.WaveHostSys,
+} {
+    let plen = std.num.min(physical.len(), 32u64)
+    let b = std.bytes.Bytes.with_capacity(48u64)
+    b.push_u64_le(luid)
+    b.push_bytes(ip)
+    b.push_byte(plen.to_u8())
+    b.push_byte(if permanent { 1u8 } else { 0u8 })
+    b.push_byte(0u8)
+    b.push_byte(0u8)
+    b.push_bytes(physical[0u64..plen])
+    for _ in plen..32u64 { b.push_byte(0u8) }
+    let a: [u64; 1] = [op.to_u64()]
+    let (rc, rep, _) = w25_op_buf_rc(
+        port_wave_abi.WAVE_OP_NET_MIB_OP, 32u64, a, b.view_of(), 0u64, 0u64, false,
+    )
+    if rc == port_wave_abi.WAVE_HOST_OK { wb_u32(rep.r0) } else { w25_aux_err(rc, rep, WB_ERR_NOT_SUPPORTED) }
+}
+
+priv fn wb_w25_overlay_ipv4_routes(
+    routes: [win32_t3_net_ras_1.HostRouteV4],
+) -> Option<Vec<win32_t3_net_ras_1.HostRouteV4>> needs {
+    port_guest_mem.GuestMemSys,
+    port_wave_abi.WaveHostSys,
+} {
+    let in_b = std.bytes.Bytes.with_capacity(4u64 + routes.len() * 32u64)
+    in_b.push_u32_le(wb_u32(routes.len()))
+    for i in 0u64..routes.len() { w25_push_route_v4(mut in_b, routes[i]) }
+    let init_cap = 4u64 + (routes.len() + 16u64) * 32u64
+    let a: [u64; 0] = []
+    let (rc, _, raw) = w25_op_buf_rc(
+        port_wave_abi.WAVE_OP_NET_MIB_OP, 37u64, a, in_b.view_of(), init_cap, WB_W25_MAX_MIB_IO, true,
+    )
+    if rc != port_wave_abi.WAVE_HOST_OK { return .None }
+    let sl = raw.view_of()
+    let cnt = w25_rd_u32(sl, 0u64)?.to_u64()
+    let out: Vec<win32_t3_net_ras_1.HostRouteV4> = Vec.with_capacity(cnt)
+    let off: u64 = 4u64
+    for _ in 0u64..cnt {
+        if off > sl.len() || sl.len() - off < 32u64 { break }
+        out.push(win32_t3_net_ras_1.HostRouteV4 {
+            prefix: [sl[off], sl[off + 1u64], sl[off + 2u64], sl[off + 3u64]]
+            prefix_len: sl[off + 4u64]
+            is_gateway: sl[off + 5u64] != 0u8
+            is_loopback: sl[off + 6u64] != 0u8
+            next_hop: [sl[off + 8u64], sl[off + 9u64], sl[off + 10u64], sl[off + 11u64]]
+            if_index: w25_rd_u32(sl, off + 12u64) ?? 0u32
+            luid: w25_rd_u64(sl, off + 16u64) ?? 0u64
+            metric: w25_rd_u32(sl, off + 24u64) ?? 0u32
+        })
+        off += 32u64
+    }
+    .Some(move out)
+}
+
+priv fn wb_w25_guest_neighbours_v4() -> Vec<win32_t3_net_ras_1.GuestNeighbour> needs {
+    port_guest_mem.GuestMemSys,
+    port_wave_abi.WaveHostSys,
+} {
+    let a: [u64; 0] = []
+    let empty: [u8; 0] = []
+    let (rc, _, raw) = w25_op_buf_rc(
+        port_wave_abi.WAVE_OP_NET_MIB_OP, 34u64, a, empty, 4u64 + 16u64 * 48u64, WB_W25_MAX_MIB_IO, true,
+    )
+    if rc != port_wave_abi.WAVE_HOST_OK { return [] }
+    let sl = raw.view_of()
+    let cnt = (w25_rd_u32(sl, 0u64) ?? 0u32).to_u64()
+    let out: Vec<win32_t3_net_ras_1.GuestNeighbour> = Vec.with_capacity(cnt)
+    let off: u64 = 4u64
+    for _ in 0u64..cnt {
+        if off > sl.len() || sl.len() - off < 48u64 { break }
+        let plen = std.num.min(sl[off + 12u64].to_u64(), 32u64)
+        out.push(win32_t3_net_ras_1.GuestNeighbour {
+            luid: w25_rd_u64(sl, off) ?? 0u64
+            ip: [sl[off + 8u64], sl[off + 9u64], sl[off + 10u64], sl[off + 11u64]]
+            physical: wb_clone_bytes(sl[(off + 16u64)..(off + 16u64 + plen)])
+            permanent: sl[off + 13u64] != 0u8
+        })
+        off += 48u64
+    }
+    move out
+}
+
+priv fn wb_w25_open_nsi_async_device() -> Result<u64, u32> needs {
+    port_guest_mem.GuestMemSys,
+    port_wave_abi.WaveHostSys,
+} {
+    let saved = wb_last_err()
+    defer win32_rt_base.tls_set_last_error(saved)
+    // Reuse the shared live waitable handle until explicitly closed by the guest.
+    if wb_shared_lookup(WB_KIND_W25_NSI_DEV, 0u64) is .Some((ev, _)) && ev != 0u64 {
+        if wb_handle_kind(ev) == .Some(WB_W25_HANDLE_KIND_EVENT) {
+            return .Ok(ev)
+        }
+        let _ = wb_shared_remove(WB_KIND_W25_NSI_DEV, 0u64)
+    }
+    let a: [u64; 0] = []
+    let rep = port_wave_abi.WaveHostRep.zero()
+    let rc = wb_op_rc(port_wave_abi.WAVE_OP_NET_MIB_OP, 36u64, a, mut rep)
+    if rc != port_wave_abi.WAVE_HOST_OK {
+        return .Err(w25_aux_err(rc, rep, WB_ERR_NOT_SUPPORTED))
+    }
+    // Back the returned handle with a real waitable/closeable Win32 event rather
+    // than exposing `0x4E53_4400...` directly (which has non-zero top byte).
+    let ev = wb_event_create(true, false, .None)
+    if ev == 0u64 { return .Err(WB_ERR_NOT_ENOUGH_MEMORY) }
+    if !wb_shared_reg(WB_KIND_W25_NSI_DEV, 0u64, ev, rep.r0) {
+        let _ = wb_close_handle(ev)
+        return .Err(WB_ERR_NOT_ENOUGH_MEMORY)
+    }
+    .Ok(ev)
+}
+
+priv fn wb_w25_publish_io_completion(
+    device_h: u64,
+    event_h: u64,
+    ov_for_port: u64,
+    ntstatus: u64,
+    bytes_transferred: u64,
+) -> bool needs {
+    port_guest_mem.GuestMemSys,
+    port_wave_abi.WaveHostSys,
+} {
+    let saved = wb_last_err()
+    defer win32_rt_base.tls_set_last_error(saved)
+    if ov_for_port != 0u64 && wb_probe(ov_for_port, 16u64, true) {
+        port_guest_mem.GuestMemSys.wr_u64(ov_for_port, ntstatus)
+        port_guest_mem.GuestMemSys.wr_u64(ov_for_port + 8u64, bytes_transferred)
+    }
+    let raw_ev = event_h & (std.u64.MAX ^ 1u64)
+    let signaled = if raw_ev != 0u64 {
+        wb_event_set(raw_ev)
+    } else if device_h != 0u64 && wb_handle_kind(device_h) == .Some(WB_W25_HANDLE_KIND_EVENT) {
+        wb_event_set(device_h)
+    } else {
+        false
+    }
+    let posted = if ov_for_port != 0u64 && device_h != 0u64 && wb_handle_kind(device_h) != .Some(WB_W25_HANDLE_KIND_EVENT) {
+        let ia: [u64; 4] = [device_h, wb_u32(bytes_transferred).to_u64(), 0u64, ov_for_port]
+        if wb_op(port_wave_abi.WAVE_OP_IOCP_OP, 1u64, ia) is .Some(r) { r.r0 != 0u64 } else { false }
+    } else {
+        false
+    }
+    signaled || posted
+}
+
+priv fn wb_w25_wait_sync_change(ticket: u64) -> u32 needs {
+    port_guest_mem.GuestMemSys,
+    port_wave_abi.WaveHostSys,
+} {
+    let a: [u64; 1] = [ticket]
+    let rep = port_wave_abi.WaveHostRep.zero()
+    let rc = wb_op_rc(port_wave_abi.WAVE_OP_NET_MIB_OP, 40u64, a, mut rep)
+    w25_aux_err(rc, rep, WB_ERR_NOT_SUPPORTED)
+}
+
+// ---------------------------------------------------------------------------
+// `WaveNetRas2Host.resolv_v6` (`0x1104:10` -> `0x1109:41`)
+// ---------------------------------------------------------------------------
+
+priv fn wb_w25_resolv_v6() -> win32_t3_net_ras_2.ResolvV6Info needs {
+    port_guest_mem.GuestMemSys,
+    port_wave_abi.WaveHostSys,
+} {
+    let a: [u64; 0] = []
+    let empty: [u8; 0] = []
+    let (rc, _, raw) = w25_op_buf_rc(
+        port_wave_abi.WAVE_OP_DNS_RESOLVE, 10u64, a, empty, 1024u64, 65_536u64, true,
+    )
+    if rc != port_wave_abi.WAVE_HOST_OK { return win32_t3_net_ras_2.ResolvV6Info {} }
+    let sl = raw.view_of()
+    let .Some(n_ns_u) = w25_rd_u32(sl, 0u64) else { return win32_t3_net_ras_2.ResolvV6Info {} }
+    let n_ns = std.num.min(n_ns_u.to_u64(), 16u64)
+    let off: u64 = 4u64
+    let dns: Vec<[u8; 16]> = Vec.with_capacity(n_ns)
+    for _ in 0u64..n_ns {
+        if off > sl.len() || sl.len() - off < 16u64 {
+            return win32_t3_net_ras_2.ResolvV6Info { dns_servers: move dns, domains: [] }
+        }
+        let ip: [u8; 16] = [0u8; 16]
+        for i in 0u64..16u64 { ip[i] = sl[off + i] }
+        dns.push(ip)
+        off += 16u64
+    }
+    let .Some(n_dom_u) = w25_rd_u32(sl, off) else {
+        return win32_t3_net_ras_2.ResolvV6Info { dns_servers: move dns, domains: [] }
+    }
+    off += 4u64
+    let n_dom = std.num.min(n_dom_u.to_u64(), 16u64)
+    let doms: Vec<str> = Vec.with_capacity(n_dom)
+    for _ in 0u64..n_dom {
+        let .Some(dlen_u) = w25_rd_u16(sl, off) else { break }
+        off += 2u64
+        let dlen = dlen_u.to_u64()
+        if dlen > sl.len() - off { break }
+        doms.push(std.text.from_utf8_lossy(sl[off..(off + dlen)]))
+        off += dlen
+    }
+    win32_t3_net_ras_2.ResolvV6Info { dns_servers: move dns, domains: move doms }
+}
+
+// ---------------------------------------------------------------------------
+// `WaveNetRas3Host` `libcurl` transport (`0x1109:50..=55`)
+// ---------------------------------------------------------------------------
+
+priv fn w25_b64_char(v: u8) -> u8 {
+    if v < 26u8 { 65u8 + v }
+    else if v < 52u8 { 97u8 + (v - 26u8) }
+    else if v < 62u8 { 48u8 + (v - 52u8) }
+    else if v == 62u8 { 43u8 }
+    else { 47u8 }
+}
+
+priv fn w25_base64_encode(src: [u8]) -> str {
+    let out = std.bytes.Bytes.with_capacity(((src.len() + 2u64) / 3u64) * 4u64)
+    let i: u64 = 0u64
+    while i < src.len() {
+        let b0 = src[i]
+        let has1 = i + 1u64 < src.len()
+        let has2 = i + 2u64 < src.len()
+        let b1 = if has1 { src[i + 1u64] } else { 0u8 }
+        let b2 = if has2 { src[i + 2u64] } else { 0u8 }
+        out.push_byte(w25_b64_char(b0 >> 2u8))
+        out.push_byte(w25_b64_char(((b0 & 0x03u8) << 4u8) | (b1 >> 4u8)))
+        out.push_byte(if has1 { w25_b64_char(((b1 & 0x0Fu8) << 2u8) | (b2 >> 6u8)) } else { 61u8 })
+        out.push_byte(if has2 { w25_b64_char(b2 & 0x3Fu8) } else { 61u8 })
+        i += 3u64
+    }
+    let raw = std.bytes.Bytes.into_vec(move out)
+    std.text.from_utf8_lossy(raw.view_of())
+}
+
+priv fn w25_trim_ows(raw: [u8]) -> str {
+    let s: u64 = 0u64
+    while s < raw.len() && (raw[s] == 32u8 || raw[s] == 9u8) { s += 1u64 }
+    let e = raw.len()
+    while e > s && (raw[e - 1u64] == 32u8 || raw[e - 1u64] == 9u8 || raw[e - 1u64] == 13u8 || raw[e - 1u64] == 10u8) {
+        e -= 1u64
+    }
+    std.text.from_utf8_lossy(raw[s..e])
+}
+
+priv fn w25_build_curl_url(raw_url: str, default_proto: Option<str>, port_override: u16) -> str {
+    let full = if raw_url.contains("://") {
+        raw_url.clone()
+    } else {
+        let p = default_proto ?? "http"
+        let s = p.clone()
+        s.push("://")
+        s.push(raw_url)
+        move s
+    }
+    if port_override == 0u16 { return move full }
+    let .Ok(sep) = (try full.find("://")) else { return move full }
+    let auth_start = sep + 3u64
+    let bs = std.bytes.of_str(full)
+    let sl = bs.view_of()
+    let auth_end = auth_start
+    while auth_end < sl.len() && sl[auth_end] != 47u8 && sl[auth_end] != 63u8 && sl[auth_end] != 35u8 {
+        auth_end += 1u64
+    }
+    let host_start = auth_start
+    for i in auth_start..auth_end {
+        if sl[i] == 64u8 { host_start = i + 1u64 }
+    }
+    let colon_pos = auth_end
+    let in_bracket = false
+    for i in host_start..auth_end {
+        if sl[i] == 91u8 { in_bracket = true }
+        else if sl[i] == 93u8 { in_bracket = false }
+        else if sl[i] == 58u8 && !in_bracket { colon_pos = i; break }
+    }
+    let b = std.bytes.Bytes.with_capacity(sl.len() + 8u64)
+    b.push_bytes(sl[0u64..colon_pos])
+    b.push_byte(58u8)
+    b.push_u64(port_override.to_u64())
+    b.push_bytes(sl[auth_end..sl.len()])
+    let out = std.bytes.Bytes.into_vec(move b)
+    std.text.from_utf8_lossy(out.view_of())
+}
+
+priv fn w25_push_hdr_kv(mut b: std.bytes.Bytes, name: str, val: str) {
+    w25_push_str_lp32(mut b, name)
+    w25_push_str_lp32(mut b, val)
+}
+
+priv fn w25_pack_curl_req(req: win32_t3_net_ras_3.CurlTransferReq) -> (str, str, [u64; 4], Vec<u8>) {
+    let method: str = if req.nobody && !req.explicit_custom_method {
+        "HEAD"
+    } else if req.method.is_empty() {
+        "GET"
+    } else {
+        req.method.clone()
+    }
+    let url = w25_build_curl_url(req.url, req.default_protocol, req.port_override)
+    let hdrs = std.bytes.Bytes.new()
+    let has_ct = false
+    let has_ua = false
+    let has_auth = false
+    for i in 0u64..req.custom_headers.len() {
+        let lb = std.bytes.of_str(req.custom_headers[i])
+        let lsl = lb.view_of()
+        let col = lsl.len()
+        for j in 0u64..lsl.len() { if lsl[j] == 58u8 { col = j; break } }
+        if col > 0u64 && col < lsl.len() {
+            let k = w25_trim_ows(lsl[0u64..col])
+            let v = w25_trim_ows(lsl[(col + 1u64)..lsl.len()])
+            if wb_str_eq_ci(k, "content-type") { has_ct = true }
+            if wb_str_eq_ci(k, "user-agent") { has_ua = true }
+            if wb_str_eq_ci(k, "authorization") { has_auth = true }
+            if !k.is_empty() && !v.is_empty() { w25_push_hdr_kv(mut hdrs, k, v) }
+        }
+    }
+    if !has_ua && req.user_agent is .Some(ua) { w25_push_hdr_kv(mut hdrs, "User-Agent", ua) }
+    if req.referer is .Some(rf) { w25_push_hdr_kv(mut hdrs, "Referer", rf) }
+    if req.cookie is .Some(ck) { w25_push_hdr_kv(mut hdrs, "Cookie", ck) }
+    if req.range is .Some(rg) {
+        let rv: str = "bytes="
+        rv.push(rg)
+        w25_push_hdr_kv(mut hdrs, "Range", rv)
+    } else if req.resume_from > 0i64 {
+        let rv: str = "bytes="
+        std.text.push_u64(mut rv, req.resume_from.cast_unsigned())
+        rv.push("-")
+        w25_push_hdr_kv(mut hdrs, "Range", rv)
+    }
+    if req.accept_encoding is .Some(ae) {
+        w25_push_hdr_kv(mut hdrs, "Accept-Encoding", if ae.is_empty() { "gzip, deflate" } else { ae })
+    }
+    if !has_auth {
+        if req.bearer_token is .Some(bt) {
+            let av: str = "Bearer "
+            av.push(bt)
+            w25_push_hdr_kv(mut hdrs, "Authorization", av)
+        } else if req.allow_basic_auth && req.basic_auth is .Some(ba) {
+            let raw_ba = std.bytes.of_str(ba)
+            let av: str = "Basic "
+            av.push(w25_base64_encode(raw_ba.view_of()))
+            w25_push_hdr_kv(mut hdrs, "Authorization", av)
+        }
+    }
+    if req.is_post_default_ct && !has_ct {
+        w25_push_hdr_kv(mut hdrs, "Content-Type", "application/x-www-form-urlencoded")
+    }
+    let body_len = if req.nobody { 0u64 } else { req.body.len() }
+    let payload = std.bytes.Bytes.with_capacity(method.len() + url.len() + hdrs.len() + body_len + 16u64)
+    w25_push_str_lp32(mut payload, method)
+    w25_push_str_lp32(mut payload, url)
+    w25_push_lp32(mut payload, hdrs.view_of())
+    if !req.nobody && !req.body.is_empty() {
+        payload.push_bytes(req.body.view_of())
+    }
+    let t_ms = if req.timeout_ms > 0u64 {
+        std.num.min(req.timeout_ms, 0xFFFF_FFFFu64)
+    } else if req.connect_timeout_ms > 0u64 {
+        std.num.min(req.connect_timeout_ms, 0xFFFF_FFFFu64)
+    } else {
+        30_000u64
+    }
+    let max_body = if req.max_filesize > 0i64 {
+        std.num.min(req.max_filesize.cast_unsigned(), WB_W25_MAX_CURL_IO)
+    } else {
+        WB_W25_MAX_CURL_IO
+    }
+    let redir: u64 = if !req.follow_location || req.max_redirs == 0i32 {
+        0u64 // NEVER
+    } else if (req.redir_protocols & 1u32) != 0u32 {
+        2u64 // ALWAYS
+    } else {
+        1u64 // DISALLOW_HTTPS_TO_HTTP
+    }
+    let tls_ign: u64 = (if !req.ssl_verifypeer { 1u64 | 2u64 | 8u64 } else { 0u64 })
+        | (if !req.ssl_verifyhost { 4u64 } else { 0u64 })
+    (move method, move url, [t_ms, max_body, redir, tls_ign], std.bytes.Bytes.into_vec(move payload))
+}
+
+priv fn w25_map_net_ffi_err(code: i32) -> (i32, str) {
+    match code {
+        -2i32 => (WB_W25_CURLE_URL_MALFORMAT, "Invalid URL")
+        -3i32 => (WB_W25_CURLE_COULDNT_RESOLVE_HOST, "Could not resolve host")
+        -4i32 => (WB_W25_CURLE_COULDNT_CONNECT, "Failed to connect")
+        -5i32 => (WB_W25_CURLE_OPERATION_TIMEDOUT, "Operation timed out")
+        -6i32 => (WB_W25_CURLE_RECV_ERROR, "Connection error")
+        -7i32 => (WB_W25_CURLE_SSL_CONNECT_ERROR, "TLS handshake failed")
+        -8i32 | -9i32 | -10i32 | -11i32 => (WB_W25_CURLE_PEER_FAILED_VERIFICATION, "TLS certificate verification failed")
+        -12i32 => (WB_W25_CURLE_TOO_MANY_REDIRECTS, "Redirect failed")
+        -13i32 => (WB_W25_CURLE_ABORTED_BY_CALLBACK, "Transfer cancelled")
+        -14i32 => (WB_W25_CURLE_WEIRD_SERVER_REPLY, "Bad server response")
+        -15i32 => (WB_W25_CURLE_FILESIZE_EXCEEDED, "Response body exceeded max size")
+        -16i32 => (WB_W25_CURLE_OUT_OF_MEMORY, "Out of memory")
+        -19i32 => (WB_W25_CURLE_UNSUPPORTED_PROTOCOL, "Unsupported protocol")
+        _ => (WB_W25_CURLE_COULDNT_CONNECT, "HTTP transfer failed")
+    }
+}
+
+priv fn w25_decode_curl_blob(
+    blob: [u8],
+    fallback_url: str,
+    method: str,
+    fail_on_error: bool,
+    nobody: bool,
+    upload_len: i64,
+) -> Option<(
+    win32_t3_net_ras_3.CurlHeadMeta,
+    Vec<Vec<u8>>,
+    Vec<Vec<u8>>,
+    win32_t3_net_ras_3.CurlTransferOutcome,
+)> {
+    let status = w25_rd_u32(blob, 0u64)?
+    let off: u64 = 4u64
+    let eff_url = w25_rd_str_lp32(blob, mut off)?
+    if eff_url.is_empty() { eff_url = fallback_url.clone() }
+    let hdr_blob = w25_rd_lp32(blob, mut off)?
+    let body = w25_rd_lp32(blob, mut off)?
+    let lines: Vec<Vec<u8>> = []
+    let sl = "HTTP/1.1 "
+    std.text.push_u64(mut sl, status.to_u64())
+    sl.push("\r\n")
+    let sl_b = std.bytes.of_str(sl)
+    let hdr_bytes: u64 = sl_b.len()
+    lines.push(move sl_b)
+    let ct: Option<str> = .None
+    let redir: Option<str> = .None
+    let cl_dl: i64 = -1i64
+    let hsl = hdr_blob.view_of()
+    let hoff: u64 = 0u64
+    while hoff < hsl.len() {
+        let .Some(k) = w25_rd_str_lp32(hsl, mut hoff) else { break }
+        let .Some(v) = w25_rd_str_lp32(hsl, mut hoff) else { break }
+        if wb_str_eq_ci(k, "content-type") { ct = .Some(v.clone()) }
+        else if wb_str_eq_ci(k, "location") { redir = .Some(v.clone()) }
+        else if wb_str_eq_ci(k, "content-length") {
+            let parsed_cl: Option<u64> = try std.num.parse_u64(v.trim())
+            if parsed_cl is .Some(n) && n <= 0x7FFF_FFFF_FFFF_FFFFu64 {
+                cl_dl = n.cast_signed()
+            }
+        }
+        let line = k
+        line.push(": ")
+        line.push(v)
+        line.push("\r\n")
+        let lb = std.bytes.of_str(line)
+        hdr_bytes += lb.len()
+        lines.push(move lb)
+    }
+    let term = std.bytes.of_str("\r\n")
+    hdr_bytes += term.len()
+    lines.push(move term)
+    let is_https = eff_url.starts_with("https://") || eff_url.starts_with("HTTPS://")
+    let meta = win32_t3_net_ras_3.CurlHeadMeta.default()
+    meta.response_code = status.cast_signed()
+    meta.header_size = wb_i32(hdr_bytes)
+    meta.num_connects = 1i32
+    meta.protocol = if is_https { 2i32 } else { 1i32 }
+    meta.content_length_download = cl_dl
+    meta.effective_url = eff_url
+    meta.content_type = move ct
+    meta.redirect_url = move redir
+    meta.scheme = if is_https { "https" } else { "http" }
+    meta.effective_method = method.clone()
+    let outcome = win32_t3_net_ras_3.CurlTransferOutcome.default()
+    if fail_on_error && status >= 400u32 {
+        outcome.code = WB_W25_CURLE_HTTP_RETURNED_ERROR
+        let msg: str = "HTTP error "
+        std.text.push_u64(mut msg, status.to_u64())
+        outcome.error_msg = .Some(move msg)
+    } else {
+        outcome.code = WB_W25_CURLE_OK
+    }
+    outcome.size_download = if nobody { 0i64 } else { body.len().cast_signed() }
+    outcome.size_upload = upload_len
+    outcome.content_length_upload = upload_len
+    let chunks: Vec<Vec<u8>> = []
+    if !nobody && !body.is_empty() && outcome.code == WB_W25_CURLE_OK {
+        chunks.push(move body)
+    }
+    .Some((move meta, move lines, move chunks, move outcome))
+}
+
+priv fn w25_curl_fail_sync(rc: i32, rep: port_wave_abi.WaveHostRep, upload_len: i64) -> Option<win32_t3_net_ras_3.CurlSyncResult> {
+    if rc == port_wave_abi.WAVE_HOST_UNAVAILABLE || rep.ntstatus == 0i32 { return .None }
+    let (cc, msg) = w25_map_net_ffi_err(rep.ntstatus)
+    let out = win32_t3_net_ras_3.CurlTransferOutcome.default()
+    out.code = cc
+    out.error_msg = .Some(msg)
+    out.size_upload = upload_len
+    out.content_length_upload = upload_len
+    .Some(win32_t3_net_ras_3.CurlSyncResult {
+        head: .None, header_lines: [], body_chunks: [], outcome: move out,
+    })
+}
+
+priv fn wb_w25_curl_version_caps() -> Option<win32_t3_net_ras_3.CurlVersionCaps> needs {
+    port_guest_mem.GuestMemSys,
+    port_wave_abi.WaveHostSys,
+} {
+    let a: [u64; 0] = []
+    let empty: [u8; 0] = []
+    let (rc, rep, raw) = w25_op_buf_rc(
+        port_wave_abi.WAVE_OP_NET_MIB_OP, 55u64, a, empty, 128u64, 4096u64, true,
+    )
+    if rc != port_wave_abi.WAVE_HOST_OK { return .None }
+    let has_ipv6 = (rep.r0 & 1u64) != 0u64
+    let has_ssl = (rep.r0 & 4u64) != 0u64
+    let has_libz = (rep.r0 & 8u64) != 0u64
+    let ssl_s = std.text.from_utf8_lossy(raw.view_of())
+    let banner: str = "libcurl/8.7.1"
+    if has_ssl && !ssl_s.is_empty() {
+        banner.push(" ")
+        banner.push(ssl_s)
+    }
+    .Some(win32_t3_net_ras_3.CurlVersionCaps {
+        version_banner: move banner
+        ssl_version: if has_ssl && !ssl_s.is_empty() { .Some(move ssl_s) } else { .None }
+        libz_version: .None
+        has_ipv6
+        has_ssl
+        has_libz
+        has_http: true
+    })
+}
+
+priv fn wb_w25_curl_execute_sync(
+    req: win32_t3_net_ras_3.CurlTransferReq,
+) -> Option<win32_t3_net_ras_3.CurlSyncResult> needs {
+    port_guest_mem.GuestMemSys,
+    port_wave_abi.WaveHostSys,
+} {
+    let fail_err = req.fail_on_error
+    let nobody = req.nobody
+    let up_len = if nobody { 0i64 } else { req.body.len().cast_signed() }
+    let (method, url, opts, payload) = w25_pack_curl_req(req)
+    // Use `0x1109:50` for idempotent GET/HEAD (safe to grow-retry), and `51`+`52`
+    // for non-idempotent methods so a large response body never double-submits.
+    let idempotent = wb_str_eq_ci(method, "GET") || wb_str_eq_ci(method, "HEAD")
+    let blob = if idempotent {
+        let (rc, rep, out) = w25_op_buf_rc(
+            port_wave_abi.WAVE_OP_NET_MIB_OP, 50u64, opts, payload.view_of(), 65_536u64, WB_W25_MAX_CURL_IO, true,
+        )
+        if rc != port_wave_abi.WAVE_HOST_OK { return w25_curl_fail_sync(rc, rep, up_len) }
+        move out
+    } else {
+        let (src, srep, _) = w25_op_buf_rc(
+            port_wave_abi.WAVE_OP_NET_MIB_OP, 51u64, opts, payload.view_of(), 0u64, 0u64, false,
+        )
+        if src != port_wave_abi.WAVE_HOST_OK || srep.r0 == 0u64 {
+            return w25_curl_fail_sync(src, srep, up_len)
+        }
+        let pa: [u64; 1] = [srep.r0]
+        let empty: [u8; 0] = []
+        let (prc, prep, out) = w25_op_buf_rc(
+            port_wave_abi.WAVE_OP_NET_MIB_OP, 52u64, pa, empty, 65_536u64, WB_W25_MAX_CURL_IO, true,
+        )
+        if prc != port_wave_abi.WAVE_HOST_OK {
+            let _ = wb_op(port_wave_abi.WAVE_OP_NET_MIB_OP, 53u64, pa)
+            return w25_curl_fail_sync(prc, prep, up_len)
+        }
+        move out
+    }
+    let (meta, lines, chunks, outcome) = w25_decode_curl_blob(
+        blob.view_of(), url, method, fail_err, nobody, up_len,
+    )?
+    .Some(win32_t3_net_ras_3.CurlSyncResult {
+        head: .Some(move meta), header_lines: move lines, body_chunks: move chunks, outcome: move outcome,
+    })
+}
+
+priv fn wb_w25_curl_async_start(req: win32_t3_net_ras_3.CurlTransferReq) -> Option<u64> needs {
+    port_guest_mem.GuestMemSys,
+    port_wave_abi.WaveHostSys,
+} {
+    let flags: u64 = (if req.fail_on_error { 1u64 } else { 0u64 }) | (if req.nobody { 2u64 } else { 0u64 })
+    let up_len: u64 = if req.nobody { 0u64 } else { req.body.len() }
+    let (method, url, opts, payload) = w25_pack_curl_req(req)
+    let (rc, rep, _) = w25_op_buf_rc(
+        port_wave_abi.WAVE_OP_NET_MIB_OP, 51u64, opts, payload.view_of(), 0u64, 0u64, false,
+    )
+    if rc != port_wave_abi.WAVE_HOST_OK || rep.r0 == 0u64 { return .None }
+    let tid = rep.r0
+    let ub = std.bytes.of_str(url)
+    let ukeep = std.num.min(ub.len(), 3584u64)
+    let mb = std.bytes.of_str(method)
+    let mkeep = std.num.min(mb.len(), 128u64)
+    let ex = std.bytes.Bytes.with_capacity(8u64 + ukeep + mkeep)
+    w25_push_lp32(mut ex, ub.view_of()[0u64..ukeep])
+    w25_push_lp32(mut ex, mb.view_of()[0u64..mkeep])
+    let _ = wb_w2c_sh_reg(WB_KIND_W25_CURL_META, tid, flags, up_len, ex.view_of())
+    .Some(tid)
+}
+
+priv fn wb_w25_curl_async_poll(transfer_id: u64) -> Option<win32_t3_net_ras_3.CurlPollResult> needs {
+    port_guest_mem.GuestMemSys,
+    port_wave_abi.WaveHostSys,
+} {
+    if transfer_id == 0u64 { return .None }
+    let pa: [u64; 1] = [transfer_id]
+    let empty: [u8; 0] = []
+    let (rc, _, blob) = w25_op_buf_rc(
+        port_wave_abi.WAVE_OP_NET_MIB_OP, 52u64, pa, empty, 65_536u64, WB_W25_MAX_CURL_IO, true,
+    )
+    if rc != port_wave_abi.WAVE_HOST_OK {
+        let _ = wb_shared_remove(WB_KIND_W25_CURL_META, transfer_id)
+        return .None
+    }
+    let fail_err = false
+    let nobody = false
+    let up_len: i64 = 0i64
+    let url: str = ""
+    let method: str = "GET"
+    if wb_w2c_sh_lookup(WB_KIND_W25_CURL_META, transfer_id, 256u64) is .Some((fl, ul, ex)) {
+        fail_err = (fl & 1u64) != 0u64
+        nobody = (fl & 2u64) != 0u64
+        up_len = ul.cast_signed()
+        let off: u64 = 0u64
+        if w25_rd_str_lp32(ex.view_of(), mut off) is .Some(u) { url = move u }
+        if w25_rd_str_lp32(ex.view_of(), mut off) is .Some(m) && !m.is_empty() { method = move m }
+    }
+    let _ = wb_shared_remove(WB_KIND_W25_CURL_META, transfer_id)
+    let (meta, lines, chunks, outcome) = w25_decode_curl_blob(
+        blob.view_of(), url, method, fail_err, nobody, up_len,
+    )?
+    let evs: Vec<win32_t3_net_ras_3.CurlTransferEvent> = Vec.with_capacity(1u64 + lines.len() + chunks.len())
+    evs.push(.Head(move meta))
+    for l in move lines { evs.push(.HeaderLine(move l)) }
+    for c in move chunks { evs.push(.BodyChunk(move c)) }
+    .Some(win32_t3_net_ras_3.CurlPollResult { events: move evs, finished: .Some(move outcome) })
+}
+
+priv fn wb_w25_curl_async_cancel(transfer_id: u64) needs {
+    port_guest_mem.GuestMemSys,
+    port_wave_abi.WaveHostSys,
+} {
+    if transfer_id == 0u64 { return }
+    let _ = wb_shared_remove(WB_KIND_W25_CURL_META, transfer_id)
+    let a: [u64; 1] = [transfer_id]
+    let _ = wb_op(port_wave_abi.WAVE_OP_NET_MIB_OP, 53u64, a)
+}
+
+priv fn wb_w25_curl_async_wait(transfer_ids: [u64], timeout_ms: i32) -> bool needs {
+    port_guest_mem.GuestMemSys,
+    port_wave_abi.WaveHostSys,
+} {
+    if transfer_ids.is_empty() { return false }
+    let cnt = std.num.min(transfer_ids.len(), 512u64)
+    let in_b = std.bytes.Bytes.with_capacity(cnt * 8u64)
+    for i in 0u64..cnt { in_b.push_u64_le(transfer_ids[i]) }
+    let t: u64 = if timeout_ms > 0i32 { timeout_ms.cast_unsigned().to_u64() } else { 0u64 }
+    let a: [u64; 1] = [t]
+    let (rc, rep, _) = w25_op_buf_rc(
+        port_wave_abi.WAVE_OP_NET_MIB_OP, 54u64, a, in_b.view_of(), 0u64, 0u64, false,
+    )
+    rc == port_wave_abi.WAVE_HOST_OK && rep.r0 != 0u64
+}
+
+// ---------------------------------------------------------------------------
+// `WaveNetRas4Host` `httpapi` listener & TCP transport (`0x1109:60..=65`)
+// ---------------------------------------------------------------------------
+
+priv fn wb_w25_http_listener_bind(bind_key: str, scheme: str, port: u16) -> Option<u32> needs {
+    port_guest_mem.GuestMemSys,
+    port_wave_abi.WaveHostSys,
+} {
+    if bind_key.is_empty() { return .Some(WB_ERR_INVALID_PARAMETER) }
+    let kb = std.bytes.of_str(bind_key)
+    let is_https: u64 = if wb_str_eq_ci(scheme, "https") { 1u64 } else { 0u64 }
+    let a: [u64; 2] = [port.to_u64(), is_https]
+    let (rc, rep, _) = w25_op_buf_rc(
+        port_wave_abi.WAVE_OP_NET_MIB_OP, 60u64, a, kb.view_of(), 0u64, 0u64, false,
+    )
+    if rc == port_wave_abi.WAVE_HOST_OK { return .Some(0u32) }
+    if rc == port_wave_abi.WAVE_HOST_UNAVAILABLE { return .None }
+    .Some(w25_aux_err(rc, rep, WB_ERR_NOT_SUPPORTED))
+}
+
+priv fn wb_w25_http_listener_unbind(bind_key: str) needs {
+    port_guest_mem.GuestMemSys,
+    port_wave_abi.WaveHostSys,
+} {
+    if bind_key.is_empty() { return }
+    let kb = std.bytes.of_str(bind_key)
+    let a: [u64; 0] = []
+    let _ = w25_op_buf_rc(
+        port_wave_abi.WAVE_OP_NET_MIB_OP, 61u64, a, kb.view_of(), 0u64, 0u64, false,
+    )
+}
+
+priv fn wb_w25_http_tcp_close(conn_token: u64) needs {
+    port_guest_mem.GuestMemSys,
+    port_wave_abi.WaveHostSys,
+} {
+    if conn_token == 0u64 { return }
+    let a: [u64; 1] = [conn_token]
+    let _ = wb_op(port_wave_abi.WAVE_OP_NET_MIB_OP, 64u64, a)
+}
+
+priv fn wb_w25_http_queue_wait_request(_queue_handle: u64) -> win32_t3_net_ras_4.HostHttpPoll needs {
+    port_guest_mem.GuestMemSys,
+    port_wave_abi.WaveHostSys,
+} {
+    // `a0 = 0` polls all listeners owned by this runner (`queue_handle` is a
+    // `NetRas4State`-internal ID, not the C bridge listener ID).
+    let a: [u64; 2] = [0u64, WB_W25_HTTP_ACCEPT_WAIT_MS]
+    let empty: [u8; 0] = []
+    let (rc, _, raw) = w25_op_buf_rc(
+        port_wave_abi.WAVE_OP_NET_MIB_OP, 62u64, a, empty,
+        WB_W25_HTTP_ACCEPT_CAP, WB_W25_HTTP_ACCEPT_CAP, false,
+    )
+    if rc != port_wave_abi.WAVE_HOST_OK { return .Unavailable }
+    let sl = raw.view_of()
+    if sl.len() < 24u64 { return .Unavailable }
+    let .Some(tok) = w25_rd_u64(sl, 0u64) else { return .Unavailable }
+    let port = w25_rd_u16(sl, 8u64) ?? 80u16
+    let vmaj = w25_rd_u16(sl, 10u64) ?? 1u16
+    let vmin = w25_rd_u16(sl, 12u64) ?? 1u16
+    let is_https = sl[14] != 0u8
+    let total = w25_rd_u64(sl, 16u64) ?? 0u64
+    let off: u64 = 24u64
+    let .Some(method) = w25_rd_str_lp32(sl, mut off) else {
+        wb_w25_http_tcp_close(tok); return .Unavailable
+    }
+    let .Some(raw_url) = w25_rd_str_lp32(sl, mut off) else {
+        wb_w25_http_tcp_close(tok); return .Unavailable
+    }
+    let .Some(nh_u) = w25_rd_u32(sl, off) else {
+        wb_w25_http_tcp_close(tok); return .Unavailable
+    }
+    off += 4u64
+    let nh = std.num.min(nh_u.to_u64(), 4096u64)
+    let hdrs: Vec<(str, str)> = Vec.with_capacity(nh)
+    for _ in 0u64..nh {
+        let .Some(k) = w25_rd_str_lp32(sl, mut off) else {
+            wb_w25_http_tcp_close(tok); return .Unavailable
+        }
+        let .Some(v) = w25_rd_str_lp32(sl, mut off) else {
+            wb_w25_http_tcp_close(tok); return .Unavailable
+        }
+        hdrs.push((move k, move v))
+    }
+    let .Some(body) = w25_rd_lp32(sl, mut off) else {
+        wb_w25_http_tcp_close(tok); return .Unavailable
+    }
+    let .Some(lsa) = w25_rd_lp32(sl, mut off) else {
+        wb_w25_http_tcp_close(tok); return .Unavailable
+    }
+    let .Some(rsa) = w25_rd_lp32(sl, mut off) else {
+        wb_w25_http_tcp_close(tok); return .Unavailable
+    }
+    .Request(win32_t3_net_ras_4.HostHttpRequest {
+        conn_token: tok
+        scheme: if is_https { "https" } else { "http" }
+        port
+        method: move method
+        raw_url: move raw_url
+        version_major: vmaj
+        version_minor: vmin
+        headers: move hdrs
+        body: move body
+        total_bytes_received: total
+        local_sockaddr: move lsa
+        remote_sockaddr: move rsa
+    })
+}
+
+priv fn wb_w25_http_tcp_write(conn_token: u64, data: [u8], close_after: bool) -> Option<u32> needs {
+    port_guest_mem.GuestMemSys,
+    port_wave_abi.WaveHostSys,
+} {
+    if conn_token == 0u64 { return .Some(WB_ERR_INVALID_HANDLE) }
+    let a: [u64; 2] = [conn_token, if close_after { 1u64 } else { 0u64 }]
+    let (rc, rep, _) = w25_op_buf_rc(
+        port_wave_abi.WAVE_OP_NET_MIB_OP, 63u64, a, data, 0u64, 0u64, false,
+    )
+    if rc == port_wave_abi.WAVE_HOST_OK { return .Some(0u32) }
+    if rc == port_wave_abi.WAVE_HOST_UNAVAILABLE { return .None }
+    .Some(w25_aux_err(rc, rep, WB_ERR_INVALID_HANDLE))
+}
+
+priv fn wb_w25_http_wait_for_demand_start(queue_handle: u64, overlapped_va: u64) -> Option<u32> needs {
+    port_guest_mem.GuestMemSys,
+    port_wave_abi.WaveHostSys,
+} {
+    let a: [u64; 2] = [queue_handle, overlapped_va]
+    let rep = port_wave_abi.WaveHostRep.zero()
+    let rc = wb_op_rc(port_wave_abi.WAVE_OP_NET_MIB_OP, 65u64, a, mut rep)
+    if rc == port_wave_abi.WAVE_HOST_OK { return .Some(wb_u32(rep.r0)) }
+    if rc == port_wave_abi.WAVE_HOST_UNAVAILABLE || rc == port_wave_abi.WAVE_HOST_NOT_SUPPORTED {
+        return .None
+    }
+    .Some(w25_aux_err(rc, rep, WB_ERR_NOT_SUPPORTED))
+}
+
+// ---------------------------------------------------------------------------
+// `WaveNetRas5Host` workgroup & `rtutils` waiter (`0x1701..=0x1702`, `0x0807`)
+// ---------------------------------------------------------------------------
+
+priv fn wb_w25_net_set_workgroup(name: str) -> bool needs {
+    port_guest_mem.GuestMemSys,
+    port_wave_abi.WaveHostSys,
+} {
+    if name.is_empty() { return false }
+    let raw = std.bytes.of_str(name)
+    if raw.len() > WB_W2C_MAX_EXTRA { return false }
+    wb_w2c_sh_reg(WB_KIND_W25_WORKGROUP, 0u64, raw.len(), 0u64, raw.view_of())
+}
+
+priv fn wb_w25_rtutils_notify_waiter() needs {
+    port_guest_mem.GuestMemSys,
+    port_wave_abi.WaveHostSys,
+} {
+    let saved = wb_last_err()
+    defer win32_rt_base.tls_set_last_error(saved)
+    if wb_shared_lookup(WB_KIND_W25_RTUTILS_WAIT, 0u64) is .Some((ev, gen)) && ev != 0u64 {
+        let _ = wb_event_set(ev)
+        let _ = wb_shared_reg(WB_KIND_W25_RTUTILS_WAIT, 0u64, ev, gen + 1u64)
+        return
+    }
+    let ev = wb_event_create(true, false, .None)
+    if ev == 0u64 { return }
+    if wb_shared_reg(WB_KIND_W25_RTUTILS_WAIT, 0u64, ev, 1u64) {
+        let _ = wb_event_set(ev)
+    } else {
+        let _ = wb_close_handle(ev)
+    }
+}
