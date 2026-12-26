@@ -743,6 +743,31 @@ priv fn lpc_pending_matches(req: PendingReq, header: [u8], has_ep: bool, ep: End
         && (!has_ep || route_matches(req.route, ep))
 }
 
+/// Non-destructive check for a pending cooperative LPC/ALPC request or connect `id`.
+/// Returns `.None` without aborting `id` while still waiting; consumes and returns
+/// `.Some(res)` once a reply arrives, the link disappears, or termination is requested.
+priv fn lpc_poll_reply(mut st: NtdllCState, id: u32) -> Option<Result<Vec<u8>, u32>> needs { NtdllCHost } {
+    let .Some(req_val) = st.lpc.pending.remove(id) else { return .Some(.Err(STATUS_PORT_DISCONNECTED)) }
+    let req = req_val
+    let is_connect = ep_is_listener(req.route.target)
+    let .Some(res) = std.mem.replace(mut req.result, .None) else {
+        if NtdllCHost.is_current_terminate_requested() {
+            lpc_retain_queue_not_id(mut st, id)
+            if is_connect { lpc_disconnect_endpoint(mut st, ep_client(id), 0u64, 0u64) }
+            NtdllCHost.notify_port_waiters()
+            return .Some(.Err(STATUS_CANCELLED))
+        }
+        st.lpc.pending.insert(id, move req)
+        return .None
+    }
+    if res.is_err() {
+        lpc_retain_queue_not_id(mut st, id)
+        if is_connect { lpc_disconnect_endpoint(mut st, ep_client(id), 0u64, 0u64) }
+        NtdllCHost.notify_port_waiters()
+    }
+    .Some(move res)
+}
+
 priv fn lpc_wait_reply_now(mut st: NtdllCState, id: u32) -> Result<Vec<u8>, u32> needs { NtdllCHost } {
     let .Some(req_val) = st.lpc.pending.remove(id) else { return .Err(STATUS_PORT_DISCONNECTED) }
     let req = req_val
@@ -812,13 +837,13 @@ priv fn lpc_receive(
     if NtdllCHost.is_current_terminate_requested() { .Err(STATUS_CANCELLED) } else { .Err(STATUS_TIMEOUT) }
 }
 
-priv fn lpc_send(
+priv fn lpc_send_begin(
     mut st: NtdllCState,
     pid: u64,
     ep: Endpoint,
     move msg: LpcMessage,
     synchronous: bool,
-) -> Result<Option<Vec<u8>>, u32> needs { port_guest_mem.GuestMemSys, NtdllCHost } {
+) -> Result<u32, u32> needs { port_guest_mem.GuestMemSys, NtdllCHost } {
     if !lpc_port_active_id(st, pid) { return .Err(STATUS_PORT_DISCONNECTED) }
     let link = match lpc_link_for(st, ep) {
         .Ok(l) => l
@@ -837,6 +862,20 @@ priv fn lpc_send(
         .Err(e) => return .Err(e)
     }
     NtdllCHost.notify_port_waiters()
+    .Ok(id)
+}
+
+priv fn lpc_send(
+    mut st: NtdllCState,
+    pid: u64,
+    ep: Endpoint,
+    move msg: LpcMessage,
+    synchronous: bool,
+) -> Result<Option<Vec<u8>>, u32> needs { port_guest_mem.GuestMemSys, NtdllCHost } {
+    let id = match lpc_send_begin(mut st, pid, ep, move msg, synchronous) {
+        .Ok(i) => i
+        .Err(e) => return .Err(e)
+    }
     if synchronous {
         match lpc_wait_reply_now(mut st, id) {
             .Ok(resp) => .Ok(.Some(move resp))

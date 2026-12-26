@@ -521,11 +521,32 @@ priv fn word_pool_strings(mut pool: WordPool, items: Vec<str>) -> u32 {
     word_pool_add(mut pool, words.view_of())
 }
 
-priv fn loc_field(lcid: u32, ty: u32) -> Option<str> needs { NtdllCHost } {
-    NtdllCHost.locale_info_for(lcid, ty | LCTYPE_NO_OVERRIDES)
+priv fn loc_field(batch: HostNlsBatch, lcid: u32, ty: u32) -> Option<str> needs { NtdllCHost } {
+    if batch.scratch_va != 0u64 {
+        NtdllCHost.nls_batch_query(batch, 0u32, lcid.to_u64(), (ty | LCTYPE_NO_OVERRIDES).to_u64())
+    } else {
+        NtdllCHost.locale_info_for(lcid, ty | LCTYPE_NO_OVERRIDES)
+    }
+}
+
+priv fn cal_field(batch: HostNlsBatch, lcid: u32, ty: u32) -> Option<str> needs { NtdllCHost } {
+    if batch.scratch_va != 0u64 {
+        NtdllCHost.nls_batch_query(batch, 1u32, lcid.to_u64(), ty.to_u64())
+    } else {
+        NtdllCHost.calendar_info(lcid, ty)
+    }
+}
+
+priv fn geo_field(batch: HostNlsBatch, geoid: i32, ty: u32) -> Option<str> needs { NtdllCHost } {
+    if batch.scratch_va != 0u64 {
+        NtdllCHost.nls_batch_query(batch, 2u32, geoid.cast_unsigned().to_u64(), ty.to_u64())
+    } else {
+        NtdllCHost.geo_info(geoid, ty)
+    }
 }
 
 priv fn build_locale_record(
+    batch: HostNlsBatch,
     mut pool: WordPool,
     locale: HostLocale,
     numeric: [u8],
@@ -553,20 +574,20 @@ priv fn build_locale_record(
         0x7Bu32, 0x5Eu32, 0x6Cu32, 0x7Cu32, 0x7Eu32, 0x7Fu32,
     ]
     for i in 0u64..38u64 {
-        if loc_field(locale.lcid, str_tys[i]) is .Some(t) {
+        if loc_field(batch, locale.lcid, str_tys[i]) is .Some(t) {
             vec_put_u32_le(mut entry, str_offs[i], word_pool_text(mut pool, t))
         }
     }
     let w_offs: [u64; 3] = [0x78u64, 0xDCu64, 0xDEu64]
     let w_tys: [u32; 3] = [0x100Au32, 0x74u32, 0x75u32]
     for i in 0u64..3u64 {
-        if loc_field(locale.lcid, w_tys[i]) is .Some(s) {
+        if loc_field(batch, locale.lcid, w_tys[i]) is .Some(s) {
             if parse_dec_u32(s) is .Some(v) {
                 if v <= 0xFFFFu32 { vec_put_u16_le(mut entry, w_offs[i], v.to_u16()) }
             }
         }
     }
-    if loc_field(locale.lcid, 0x5Bu32) is .Some(s) {
+    if loc_field(batch, locale.lcid, 0x5Bu32) is .Some(s) {
         if parse_dec_u32(s) is .Some(v) {
             if v != 0u32 { geoids.push(v.cast_signed()) }
             vec_put_u16_le(mut entry, 0x76u64, v.to_u16())
@@ -576,7 +597,7 @@ priv fn build_locale_record(
     let g_offs: [u64; 2] = [0x24u64, 0x28u64]
     let g_tys: [u32; 2] = [0x10u32, 0x18u32]
     for i in 0u64..2u64 {
-        if loc_field(locale.lcid, g_tys[i]) is .Some(groups) {
+        if loc_field(batch, locale.lcid, g_tys[i]) is .Some(groups) {
             let parts = groups.split(";")
             let gw: Vec<u16> = []
             for pi in 0u64..parts.len() {
@@ -588,7 +609,7 @@ priv fn build_locale_record(
             vec_put_u32_le(mut entry, g_offs[i], word_pool_binary(mut pool, gw.view_of()))
         }
     }
-    if loc_field(locale.lcid, 0x13u32) is .Some(digits) {
+    if loc_field(batch, locale.lcid, 0x13u32) is .Some(digits) {
         let ds: Vec<str> = []
         let pos: u64 = 0u64
         while pos < digits.len() {
@@ -603,7 +624,7 @@ priv fn build_locale_record(
     let f_offs: [u64; 7] = [0x58u64, 0x5Cu64, 0x60u64, 0x64u64, 0x68u64, 0x118u64, 0x140u64]
     let f_tys: [u32; 7] = [0x1003u32, 0x1Fu32, 0x20u32, 0x1006u32, 0x5Du32, 0x79u32, 0x78u32]
     for i in 0u64..7u64 {
-        if loc_field(locale.lcid, f_tys[i]) is .Some(fmt) {
+        if loc_field(batch, locale.lcid, f_tys[i]) is .Some(fmt) {
             let one: Vec<str> = [move fmt]
             vec_put_u32_le(mut entry, f_offs[i], word_pool_strings(mut pool, one))
         }
@@ -615,7 +636,7 @@ priv fn build_locale_record(
         let names: Vec<str> = []
         let any_nonempty = false
         for k in 0u32..n_cnt[i] {
-            let item = loc_field(locale.lcid, n_first[i] + k) ?? ""
+            let item = loc_field(batch, locale.lcid, n_first[i] + k) ?? ""
             if !item.is_empty() { any_nonempty = true }
             names.push(move item)
         }
@@ -623,7 +644,7 @@ priv fn build_locale_record(
         if n_cnt[i] == 12u32 { names.push("") }
         vec_put_u32_le(mut entry, n_offs[i], word_pool_strings(mut pool, names))
     }
-    if NtdllCHost.calendar_info(locale.lcid, 2u32) is .Some(cname) {
+    if cal_field(batch, locale.lcid, 2u32) is .Some(cname) {
         let cal1: [u16; 1] = [1u16]
         vec_put_u32_le(mut entry, 0x7Cu64, word_pool_binary(mut pool, cal1))
         let one: Vec<str> = [move cname]
@@ -632,17 +653,17 @@ priv fn build_locale_record(
     let e_offs: [u64; 2] = [0x108u64, 0x10Cu64]
     let e_tys: [u32; 2] = [4u32, 0x39u32]
     for i in 0u64..2u64 {
-        if NtdllCHost.calendar_info(locale.lcid, e_tys[i]) is .Some(era) {
+        if cal_field(batch, locale.lcid, e_tys[i]) is .Some(era) {
             vec_put_u32_le(mut entry, e_offs[i], word_pool_text(mut pool, era))
         }
     }
     entry
 }
 
-priv fn build_common_calendar(mut pool: WordPool, inv_row: [u8]) -> Vec<u8> needs { NtdllCHost } {
+priv fn build_common_calendar(batch: HostNlsBatch, mut pool: WordPool, inv_row: [u8]) -> Vec<u8> needs { NtdllCHost } {
     let data = zero_vec(CALENDAR_RECORD_SIZE)
     vec_put_u16_le(mut data, 0u64, 1u16)
-    if NtdllCHost.calendar_info(LOCALE_INVARIANT_ID, 0x30u32) is .Some(s) {
+    if cal_field(batch, LOCALE_INVARIANT_ID, 0x30u32) is .Some(s) {
         if parse_dec_u32(s) is .Some(v) {
             if v <= 0xFFFFu32 { vec_put_u16_le(mut data, 2u64, v.to_u16()) }
         }
@@ -654,13 +675,13 @@ priv fn build_common_calendar(mut pool: WordPool, inv_row: [u8]) -> Vec<u8> need
             data[dst_offs[i] + b] = inv_row[src_offs[i] + b]
         }
     }
-    if NtdllCHost.calendar_info(LOCALE_INVARIANT_ID, 2u32) is .Some(cname) {
+    if cal_field(batch, LOCALE_INVARIANT_ID, 2u32) is .Some(cname) {
         vec_put_u32_le(mut data, 0x28u64, word_pool_text(mut pool, cname))
     }
     let e_offs: [u64; 2] = [0x10u64, 0x30u64]
     let e_tys: [u32; 2] = [4u32, 0x39u32]
     for i in 0u64..2u64 {
-        if NtdllCHost.calendar_info(LOCALE_INVARIANT_ID, e_tys[i]) is .Some(era) {
+        if cal_field(batch, LOCALE_INVARIANT_ID, e_tys[i]) is .Some(era) {
             let one: Vec<str> = [move era]
             vec_put_u32_le(mut data, e_offs[i], word_pool_strings(mut pool, one))
         }
@@ -696,7 +717,7 @@ priv fn str_cmp_bytes(a: str, b: str) -> Ordering {
     if a.len() < b.len() { .Less } else if a.len() > b.len() { .Greater } else { .Equal }
 }
 
-priv fn append_locales(mut data: Vec<u8>, mut geoids: Vec<i32>) -> Result<(), u32> needs { NtdllCHost } {
+priv fn append_locales(batch: HostNlsBatch, mut data: Vec<u8>, mut geoids: Vec<i32>) -> Result<(), u32> needs { NtdllCHost } {
     let queue: Vec<u32> = NtdllCHost.language_group_lcids()
     queue.push(LOCALE_INVARIANT_ID)
     let seen_ids: Set<u32> = Set.new()
@@ -718,7 +739,7 @@ priv fn append_locales(mut data: Vec<u8>, mut geoids: Vec<i32>) -> Result<(), u3
         let .Some(numeric) = NtdllCHost.locale_numeric_record(id) else { continue }
         let off_u32 = word_pool_text(mut pool, loc.bcp47)
         if off_u32 > 0xFFFFu32 { return .Err(STATUS_UNSUCCESSFUL) }
-        if loc_field(id, 0x6Du32) is .Some(parent_tag) {
+        if loc_field(batch, id, 0x6Du32) is .Some(parent_tag) {
             if NtdllCHost.resolve_locale_tag(parent_tag) is .Some(ploc) {
                 if !seen_ids.contains(ploc.lcid) { queue.push(ploc.lcid) }
             }
@@ -785,9 +806,9 @@ priv fn append_locales(mut data: Vec<u8>, mut geoids: Vec<i32>) -> Result<(), u3
     let common_cal: Option<Vec<u8>> = .None
     for pos in 0u64..count {
         let ei = by_id[pos]
-        let row = build_locale_record(mut pool, entries[ei].locale, entries[ei].numeric.view_of(), mut geoids)
+        let row = build_locale_record(batch, mut pool, entries[ei].locale, entries[ei].numeric.view_of(), mut geoids)
         if entries[ei].id == LOCALE_INVARIANT_ID {
-            common_cal = .Some(build_common_calendar(mut pool, row.view_of()))
+            common_cal = .Some(build_common_calendar(batch, mut pool, row.view_of()))
         }
         vec_extend_bytes(mut table, row.view_of())
     }
@@ -821,7 +842,7 @@ priv struct GeoNameRow {
     index: u32
 }
 
-priv fn append_geoids(mut data: Vec<u8>, mut queue: Vec<i32>) needs { NtdllCHost } {
+priv fn append_geoids(batch: HostNlsBatch, mut data: Vec<u8>, mut queue: Vec<i32>) needs { NtdllCHost } {
     let seen: Set<i32> = Set.new()
     let entries: Vec<GeoEntry> = []
     let qi: u64 = 0u64
@@ -829,11 +850,11 @@ priv fn append_geoids(mut data: Vec<u8>, mut queue: Vec<i32>) needs { NtdllCHost
         let id = queue[qi]
         qi += 1u64
         if seen.contains(id) { continue }
-        let name = NtdllCHost.geo_info(id, 17u32) ?? ""
+        let name = geo_field(batch, id, 17u32) ?? ""
         if name.is_empty() { continue }
-        let parent_s = NtdllCHost.geo_info(id, 13u32) ?? ""
+        let parent_s = geo_field(batch, id, 13u32) ?? ""
         let parent = parse_dec_u32(parent_s) ?? 0u32
-        let g1 = NtdllCHost.geo_info(id, 1u32) ?? ""
+        let g1 = geo_field(batch, id, 1u32) ?? ""
         let cls: u32 = if g1.is_empty() { 14u32 } else { 16u32 }
         let entry = zero_vec(104u64)
         vec_put_u32_le(mut entry, 0u64, id.cast_unsigned())
@@ -843,13 +864,13 @@ priv fn append_geoids(mut data: Vec<u8>, mut queue: Vec<i32>) needs { NtdllCHost
         let f_end: [u64; 6] = [28u64, 52u64, 68u64, 76u64, 88u64, 104u64]
         let f_ty: [u32; 6] = [2u32, 3u32, 4u32, 5u32, 15u32, 16u32]
         for i in 0u64..6u64 {
-            let val = NtdllCHost.geo_info(id, f_ty[i]) ?? ""
+            let val = geo_field(batch, id, f_ty[i]) ?? ""
             write_fixed_wide(mut entry, f_off[i], f_end[i], val)
         }
         let w_off: [u64; 2] = [76u64, 78u64]
         let w_ty: [u32; 2] = [12u32, 14u32]
         for i in 0u64..2u64 {
-            if NtdllCHost.geo_info(id, w_ty[i]) is .Some(s) {
+            if geo_field(batch, id, w_ty[i]) is .Some(s) {
                 if parse_dec_u32(s) is .Some(n) {
                     if n <= 0xFFFFu32 { vec_put_u16_le(mut entry, w_off[i], n.to_u16()) }
                 }
@@ -909,16 +930,18 @@ priv fn append_geoids(mut data: Vec<u8>, mut queue: Vec<i32>) needs { NtdllCHost
 
 /// Build the full `locale.nls` image using `NtdllCHost` providers.
 pub fn build_locale_nls_bytes() -> Result<Vec<u8>, u32> needs { NtdllCHost } {
+    let batch = NtdllCHost.nls_batch_open()
+    defer NtdllCHost.nls_batch_close(batch)
     let data = zero_vec(32u64)
     let geoids: Vec<i32> = []
     vec_put_u32_le(mut data, 0u64, data.len().to_u32())
     if append_charmap_types(mut data) is .Err(e) { return .Err(e) }
     vec_put_u32_le(mut data, 16u64, data.len().to_u32())
-    if append_locales(mut data, mut geoids) is .Err(e) { return .Err(e) }
+    if append_locales(batch, mut data, mut geoids) is .Err(e) { return .Err(e) }
     vec_put_u32_le(mut data, 20u64, data.len().to_u32())
     if append_charmaps(mut data) is .Err(e) { return .Err(e) }
     vec_put_u32_le(mut data, 24u64, data.len().to_u32())
-    append_geoids(mut data, mut geoids)
+    append_geoids(batch, mut data, mut geoids)
     vec_put_u32_le(mut data, 28u64, data.len().to_u32())
     .Ok(data)
 }

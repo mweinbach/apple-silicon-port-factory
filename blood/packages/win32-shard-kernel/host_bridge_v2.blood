@@ -29,7 +29,6 @@ priv const WB_SHK_THREAD_DESC: u64 = 0x574B_0008u64
 priv const WB_SHK_DATAFILE_TAG: u64 = 0x574B_0009u64
 priv const WB_SHK_HEAP_LOCK: u64 = 0x574B_000Au64
 priv const WB_SHK_CHANGE_NOTIF: u64 = 0x574B_000Bu64
-priv const WB_SHK_SEC_MEM_CB: u64 = 0x574B_000Cu64
 priv const WB_SHK_ALLOC_GEN: u64 = 0x574B_000Du64
 priv const WB_SHK_IOCP_BIND: u64 = 0x574B_000Eu64
 priv const WB_SHK_SEARCH_MODE: u64 = 0x574B_000Fu64
@@ -1173,12 +1172,16 @@ priv fn wb_v2_reg_sec_mem_cb(
     add: bool,
 ) -> bool needs { port_guest_mem.GuestMemSys, port_wave_abi.WaveHostSys } {
     if cb == 0u64 { return false }
-    if add {
-        if !wb_is_valid_callback(cb) { return false }
-        let empty: [u8; 0] = []
-        wb_sh_set(WB_SHK_SEC_MEM_CB, cb, 1u64, 0u64, empty)
+    if add && !wb_is_valid_callback(cb) { return false }
+    let sym = if add {
+        "RtlRegisterSecureMemoryCacheCallback"
     } else {
-        wb_sh_remove(WB_SHK_SEC_MEM_CB, cb).is_some()
+        "RtlDeregisterSecureMemoryCacheCallback"
+    }
+    let a: [u64; 1] = [cb]
+    match wb_peer_call_u64(WB_GSLOT_KERNEL32_F, "ntdll.dll", sym, true, true, a) {
+        .Some(r0) => if add { (r0 & 0xFFFF_FFFFu64) == 0u64 } else { (r0 & 0xFFu64) != 0u64 }
+        .None => false
     }
 }
 
@@ -1377,6 +1380,9 @@ priv fn wb_v2_tp_bind_io(
     if file_handle == 0u64 || file_handle == WB_INVALID_HANDLE || wb_handle_kind(file_handle) != 1u64 {
         return .Err(WB_ERR_INVALID_HANDLE)
     }
+    if wb_sh_get(WB_SHK_IOCP_BIND, file_handle).is_some() {
+        return .Err(WB_ERR_INVALID_PARAMETER)
+    }
     let empty: [u8; 0] = []
     if wb_sh_set(WB_SHK_IOCP_BIND, file_handle, tp_io_handle, 0u64, empty) {
         .Ok(())
@@ -1413,7 +1419,7 @@ priv fn wb_v2_open_file_by_id(
 }
 
 priv fn wb_v2_sortkey_file_size() -> Option<i64> needs { port_guest_mem.GuestMemSys, port_wave_abi.WaveHostSys } {
-    let path = "C:\\Windows\\Globalization\\Sorting\\SortDefault.nls"
+    let path = "C:\\Windows\\System32\\sortkey.nls"
     let .Ok((h, _)) = wb_open_file_w(path, WB_GENERIC_READ, WB_FILE_SHARE_ALL, 0u64, 3u32, 0u32, 0u64) else {
         return .None
     }

@@ -1001,6 +1001,30 @@ pub fn nt_query_information_file(
             let _ = write_io_status_block(io_status_va, STATUS_SUCCESS, FILE_POSITION_INFORMATION_SIZE)
             STATUS_SUCCESS
         }
+        8u32 => {
+            // `FileAccessInformation`: expose the granted `ACCESS_MASK` (4 bytes).
+            if len64 < 4u64 {
+                let _ = write_io_status_block(io_status_va, STATUS_INFO_LENGTH_MISMATCH, 0)
+                return STATUS_INFO_LENGTH_MISMATCH
+            }
+            if !guest_write_u32(info_va, snap.access) {
+                return STATUS_ACCESS_VIOLATION
+            }
+            let _ = write_io_status_block(io_status_va, STATUS_SUCCESS, 4u64)
+            STATUS_SUCCESS
+        }
+        16u32 => {
+            // `FileModeInformation`: expose the 5 Windows file-mode flags (`0x02..=0x20`).
+            if len64 < 4u64 {
+                let _ = write_io_status_block(io_status_va, STATUS_INFO_LENGTH_MISMATCH, 0)
+                return STATUS_INFO_LENGTH_MISMATCH
+            }
+            if !guest_write_u32(info_va, snap.options & 0x0000_003Eu32) {
+                return STATUS_ACCESS_VIOLATION
+            }
+            let _ = write_io_status_block(io_status_va, STATUS_SUCCESS, 4u64)
+            STATUS_SUCCESS
+        }
         _ => STATUS_NOT_IMPLEMENTED
     }
 }

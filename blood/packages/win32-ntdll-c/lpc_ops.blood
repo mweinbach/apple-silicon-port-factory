@@ -196,6 +196,81 @@ pub fn lpc_finish_request(mut st: NtdllCState, id: u32) -> Result<Vec<u8>, u32> 
     lpc_wait_reply_now(mut st, id)
 }
 
+priv fn lpc_legacy_connect_begin(
+    mut st: NtdllCState,
+    out_va: u64,
+    name_va: u64,
+    qos_va: u64,
+    client_view: u64,
+    required_sid: u64,
+    server_view: u64,
+    max_va: u64,
+    info_va: u64,
+    len_va: u64,
+) -> Result<(u32, u64), u32> needs { port_guest_mem.GuestMemSys, NtdllCHost } {
+    if !probe_write(out_va, 8u64) { return .Err(STATUS_ACCESS_VIOLATION) }
+    let .Some(q) = rd_bytes_checked(qos_va, 12u64) else { return .Err(STATUS_ACCESS_VIOLATION) }
+    if sl_u32_le(q.view_of(), 0u64) != 12u32 || sl_u32_le(q.view_of(), 4u64) > 3u32 || q[8] > 1u8 {
+        return .Err(STATUS_INVALID_PARAMETER)
+    }
+    if client_view != 0u64 || server_view != 0u64 || required_sid != 0u64 {
+        return .Err(STATUS_NOT_SUPPORTED)
+    }
+    if max_va != 0u64 && !probe_write(max_va, 4u64) { return .Err(STATUS_ACCESS_VIOLATION) }
+    let cap: u64 = if len_va == 0u64 {
+        if info_va != 0u64 { return .Err(STATUS_INVALID_PARAMETER) }
+        0u64
+    } else {
+        if !probe_write(len_va, 4u64) { return .Err(STATUS_ACCESS_VIOLATION) }
+        let .Some(v) = rd_u32_checked(len_va) else { return .Err(STATUS_ACCESS_VIOLATION) }
+        v.to_u64()
+    }
+    if cap > 128u64 { return .Err(STATUS_PORT_MESSAGE_TOO_LONG) }
+    if cap != 0u64 && !probe_write(info_va, cap) { return .Err(STATUS_ACCESS_VIOLATION) }
+    let payload = if cap == 0u64 {
+        []
+    } else {
+        let .Some(p) = rd_bytes_checked(info_va, cap) else { return .Err(STATUS_ACCESS_VIOLATION) }
+        p
+    }
+    let id = match lpc_begin_connect(mut st, name_va, false, 0u64, payload.view_of()) {
+        .Ok(i) => i
+        .Err(e) => return .Err(e)
+    }
+    .Ok((id, cap))
+}
+
+priv fn lpc_legacy_connect_finish(
+    mut st: NtdllCState,
+    id: u32,
+    cap: u64,
+    out_va: u64,
+    max_va: u64,
+    info_va: u64,
+    len_va: u64,
+    resp: [u8],
+) -> u32 needs { port_guest_mem.GuestMemSys, NtdllCHost } {
+    let client_ep = ep_client(id)
+    let link = match lpc_link_for(st, client_ep) {
+        .Ok(l) => l
+        .Err(e) => return e
+    }
+    let rlen = sl_u16_le(resp, 0u64).to_u64()
+    let count = if rlen < cap { rlen } else { cap }
+    let ok = true
+    if count != 0u64 {
+        if !wr_bytes_checked(info_va, resp[LPC_HEADER..(LPC_HEADER + count)]) { ok = false }
+    }
+    if ok && len_va != 0u64 && !wr_u32_checked(len_va, count.to_u32()) { ok = false }
+    if ok && max_va != 0u64 && !wr_u32_checked(max_va, link.config.max_message.to_u32()) { ok = false }
+    if !ok {
+        lpc_disconnect_endpoint(mut st, client_ep, 0u64, 0u64)
+        return STATUS_ACCESS_VIOLATION
+    }
+    let (_, h) = lpc_insert_port(mut st, client_ep, link.config, .None, PORT_ALL_ACCESS, 0u32)
+    lpc_publish_handle(mut st, h, out_va)
+}
+
 priv fn lpc_legacy_connect(
     mut st: NtdllCState,
     out_va: u64,
@@ -208,59 +283,15 @@ priv fn lpc_legacy_connect(
     info_va: u64,
     len_va: u64,
 ) -> u32 needs { port_guest_mem.GuestMemSys, NtdllCHost } {
-    if !probe_write(out_va, 8u64) { return STATUS_ACCESS_VIOLATION }
-    let .Some(q) = rd_bytes_checked(qos_va, 12u64) else { return STATUS_ACCESS_VIOLATION }
-    if sl_u32_le(q.view_of(), 0u64) != 12u32 || sl_u32_le(q.view_of(), 4u64) > 3u32 || q[8] > 1u8 {
-        return STATUS_INVALID_PARAMETER
-    }
-    if client_view != 0u64 || server_view != 0u64 || required_sid != 0u64 {
-        return STATUS_NOT_SUPPORTED
-    }
-    if max_va != 0u64 && !probe_write(max_va, 4u64) { return STATUS_ACCESS_VIOLATION }
-    let cap: u64 = if len_va == 0u64 {
-        if info_va != 0u64 { return STATUS_INVALID_PARAMETER }
-        0u64
-    } else {
-        if !probe_write(len_va, 4u64) { return STATUS_ACCESS_VIOLATION }
-        let .Some(v) = rd_u32_checked(len_va) else { return STATUS_ACCESS_VIOLATION }
-        v.to_u64()
-    }
-    if cap > 128u64 { return STATUS_PORT_MESSAGE_TOO_LONG }
-    if cap != 0u64 && !probe_write(info_va, cap) { return STATUS_ACCESS_VIOLATION }
-    let payload = if cap == 0u64 {
-        []
-    } else {
-        let .Some(p) = rd_bytes_checked(info_va, cap) else { return STATUS_ACCESS_VIOLATION }
-        p
-    }
-    let id = match lpc_begin_connect(mut st, name_va, false, 0u64, payload.view_of()) {
-        .Ok(i) => i
+    let (id, cap) = match lpc_legacy_connect_begin(mut st, out_va, name_va, qos_va, client_view, required_sid, server_view, max_va, info_va, len_va) {
+        .Ok(v) => v
         .Err(e) => return e
     }
     let resp = match lpc_wait_reply_now(mut st, id) {
         .Ok(r) => r
         .Err(e) => return e
     }
-    let client_ep = ep_client(id)
-    let link = match lpc_link_for(st, client_ep) {
-        .Ok(l) => l
-        .Err(e) => return e
-    }
-    let rlen = sl_u16_le(resp.view_of(), 0u64).to_u64()
-    let count = if rlen < cap { rlen } else { cap }
-    let ok = true
-    if count != 0u64 {
-        let slice = resp.slice(LPC_HEADER, LPC_HEADER + count)
-        if !wr_bytes_checked(info_va, slice.view_of()) { ok = false }
-    }
-    if ok && len_va != 0u64 && !wr_u32_checked(len_va, count.to_u32()) { ok = false }
-    if ok && max_va != 0u64 && !wr_u32_checked(max_va, link.config.max_message.to_u32()) { ok = false }
-    if !ok {
-        lpc_disconnect_endpoint(mut st, client_ep, 0u64, 0u64)
-        return STATUS_ACCESS_VIOLATION
-    }
-    let (_, h) = lpc_insert_port(mut st, client_ep, link.config, .None, PORT_ALL_ACCESS, 0u32)
-    lpc_publish_handle(mut st, h, out_va)
+    lpc_legacy_connect_finish(mut st, id, cap, out_va, max_va, info_va, len_va, resp.view_of())
 }
 
 pub fn nt_connect_port(
@@ -292,6 +323,103 @@ pub fn nt_secure_connect_port(
     lpc_legacy_connect(mut st, out_va, name_va, qos_va, client_view, required_sid, server_view, max_va, info_va, len_va)
 }
 
+@derive(Copy, Eq)
+priv struct AlpcConnPending {
+    id: u32
+    hflags: u32
+    output: Option<LpcOutput>
+    incoming: AttrsOut
+    timeout: Option<u64>
+}
+
+priv fn lpc_alpc_connect_begin(
+    mut st: NtdllCState,
+    out_va: u64,
+    name_va: u64,
+    attrs_va: u64,
+    port_attrs_va: u64,
+    flags: u32,
+    required_sid: u64,
+    msg_va: u64,
+    len_va: u64,
+    send_attrs_va: u64,
+    recv_attrs_va: u64,
+    timeout_va: u64,
+) -> Result<AlpcConnPending, u32> needs { port_guest_mem.GuestMemSys, NtdllCHost } {
+    if !probe_write(out_va, 8u64) { return .Err(STATUS_ACCESS_VIOLATION) }
+    let allowed = ALPC_SYNC_REQUEST | ALPC_WAIT_USER_MODE
+    if required_sid != 0u64 || (flags & (allowed ^ 0xFFFF_FFFFu32)) != 0u32 {
+        return .Err(STATUS_NOT_SUPPORTED)
+    }
+    let hflags = match lpc_endpoint_flags(st, attrs_va) {
+        .Ok(f) => f
+        .Err(e) => return .Err(e)
+    }
+    let cfg = match lpc_config_alpc(port_attrs_va) {
+        .Ok(c) => c
+        .Err(e) => return .Err(e)
+    }
+    let timeout = match checked_wait_timeout_100ns(timeout_va) {
+        .Ok(t) => t
+        .Err(e) => return .Err(e)
+    }
+    if lpc_check_send_attrs(send_attrs_va) is .Err(e) { return .Err(e) }
+    let output: Option<LpcOutput> = if msg_va == 0u64 {
+        if len_va != 0u64 { return .Err(STATUS_INVALID_PARAMETER) }
+        .None
+    } else {
+        match lpc_out_alpc(msg_va, len_va, recv_attrs_va) {
+            .Ok(o) => .Some(o)
+            .Err(e) => return .Err(e)
+        }
+    }
+    let payload: Vec<u8> = if output is .Some(target) {
+        if target.capacity < LPC_HEADER { return .Err(STATUS_BUFFER_TOO_SMALL) }
+        let cap = if target.capacity < cfg.max_message { target.capacity } else { cfg.max_message }
+        let captured = match lpc_msg_capture(st, msg_va, cap, false) {
+            .Ok(m) => m
+            .Err(e) => return .Err(e)
+        }
+        let plen = sl_u16_le(captured.bytes.view_of(), 0u64).to_u64()
+        captured.bytes.slice(LPC_HEADER, LPC_HEADER + plen)
+    } else {
+        []
+    }
+    let incoming = match lpc_attrs_out_parse(recv_attrs_va) {
+        .Ok(a) => a
+        .Err(e) => return .Err(e)
+    }
+    let id = match lpc_begin_connect(mut st, name_va, true, cfg.max_message, payload.view_of()) {
+        .Ok(i) => i
+        .Err(e) => return .Err(e)
+    }
+    .Ok(AlpcConnPending { id, hflags, output, incoming, timeout })
+}
+
+priv fn lpc_alpc_connect_finish(
+    mut st: NtdllCState,
+    p: AlpcConnPending,
+    out_va: u64,
+    resp: [u8],
+) -> u32 needs { port_guest_mem.GuestMemSys, NtdllCHost } {
+    let client_ep = ep_client(p.id)
+    let link = match lpc_link_for(st, client_ep) {
+        .Ok(l) => l
+        .Err(e) => return e
+    }
+    let pub_res = if p.output is .Some(target) {
+        lpc_out_publish(target, resp, 0u64)
+    } else {
+        lpc_attrs_out_publish(p.incoming, resp, 0u64)
+    }
+    if pub_res is .Err(e) {
+        lpc_disconnect_endpoint(mut st, client_ep, 0u64, 0u64)
+        return e
+    }
+    let (_, h) = lpc_insert_port(mut st, client_ep, link.config, .None, PORT_ALL_ACCESS, p.hflags)
+    lpc_publish_handle(mut st, h, out_va)
+}
+
 pub fn nt_alpc_connect_port(
     mut st: NtdllCState,
     out_va: u64,
@@ -306,70 +434,15 @@ pub fn nt_alpc_connect_port(
     recv_attrs_va: u64,
     timeout_va: u64,
 ) -> u32 needs { port_guest_mem.GuestMemSys, NtdllCHost } {
-    if !probe_write(out_va, 8u64) { return STATUS_ACCESS_VIOLATION }
-    let allowed = ALPC_SYNC_REQUEST | ALPC_WAIT_USER_MODE
-    if required_sid != 0u64 || (flags & (allowed ^ 0xFFFF_FFFFu32)) != 0u32 {
-        return STATUS_NOT_SUPPORTED
-    }
-    let hflags = match lpc_endpoint_flags(st, attrs_va) {
-        .Ok(f) => f
+    let p = match lpc_alpc_connect_begin(mut st, out_va, name_va, attrs_va, port_attrs_va, flags, required_sid, msg_va, len_va, send_attrs_va, recv_attrs_va, timeout_va) {
+        .Ok(v) => v
         .Err(e) => return e
     }
-    let cfg = match lpc_config_alpc(port_attrs_va) {
-        .Ok(c) => c
-        .Err(e) => return e
-    }
-    if checked_wait_timeout_100ns(timeout_va) is .Err(e) { return e }
-    if lpc_check_send_attrs(send_attrs_va) is .Err(e) { return e }
-    let output: Option<LpcOutput> = if msg_va == 0u64 {
-        if len_va != 0u64 { return STATUS_INVALID_PARAMETER }
-        .None
-    } else {
-        match lpc_out_alpc(msg_va, len_va, recv_attrs_va) {
-            .Ok(o) => .Some(o)
-            .Err(e) => return e
-        }
-    }
-    let payload: Vec<u8> = if output is .Some(target) {
-        if target.capacity < LPC_HEADER { return STATUS_BUFFER_TOO_SMALL }
-        let cap = if target.capacity < cfg.max_message { target.capacity } else { cfg.max_message }
-        let captured = match lpc_msg_capture(st, msg_va, cap, false) {
-            .Ok(m) => m
-            .Err(e) => return e
-        }
-        let plen = sl_u16_le(captured.bytes.view_of(), 0u64).to_u64()
-        captured.bytes.slice(LPC_HEADER, LPC_HEADER + plen)
-    } else {
-        []
-    }
-    let incoming = match lpc_attrs_out_parse(recv_attrs_va) {
-        .Ok(a) => a
-        .Err(e) => return e
-    }
-    let id = match lpc_begin_connect(mut st, name_va, true, cfg.max_message, payload.view_of()) {
-        .Ok(i) => i
-        .Err(e) => return e
-    }
-    let resp = match lpc_wait_reply_now(mut st, id) {
+    let resp = match lpc_wait_reply_now(mut st, p.id) {
         .Ok(r) => r
         .Err(e) => return e
     }
-    let client_ep = ep_client(id)
-    let link = match lpc_link_for(st, client_ep) {
-        .Ok(l) => l
-        .Err(e) => return e
-    }
-    let pub_res = if output is .Some(target) {
-        lpc_out_publish(target, resp.view_of(), 0u64)
-    } else {
-        lpc_attrs_out_publish(incoming, resp.view_of(), 0u64)
-    }
-    if pub_res is .Err(e) {
-        lpc_disconnect_endpoint(mut st, client_ep, 0u64, 0u64)
-        return e
-    }
-    let (_, h) = lpc_insert_port(mut st, client_ep, link.config, .None, PORT_ALL_ACCESS, hflags)
-    lpc_publish_handle(mut st, h, out_va)
+    lpc_alpc_connect_finish(mut st, p, out_va, resp.view_of())
 }
 
 priv fn lpc_accept_conn(
@@ -574,34 +647,50 @@ pub fn nt_reply_wait_receive_port(
     nt_reply_wait_receive_port_ex(mut st, handle, ctx_va, answer_va, msg_va, 0u64)
 }
 
+priv fn lpc_request_sync_begin(
+    mut st: NtdllCState,
+    handle: u64,
+    req_va: u64,
+    resp_va: u64,
+) -> Result<(u32, LpcOutput), u32> needs { port_guest_mem.GuestMemSys, NtdllCHost } {
+    let (pid, ep, cfg) = match lpc_port_info(st, handle) {
+        .Ok(v) => v
+        .Err(e) => return .Err(e)
+    }
+    if cfg.alpc && (cfg.flags & (ALPC_ALLOW_LPC | ALPC_LPC_MODE)) == 0u32 {
+        return .Err(STATUS_LPC_REQUESTS_NOT_ALLOWED)
+    }
+    let input = match lpc_msg_capture(st, req_va, cfg.max_message, true) {
+        .Ok(m) => m
+        .Err(e) => return .Err(e)
+    }
+    if (sl_u16_le(input.bytes.view_of(), 4u64) & (0x4000u16 ^ 0xFFFFu16)) != 0u16 {
+        return .Err(STATUS_INVALID_PARAMETER)
+    }
+    let out = match lpc_out_legacy(resp_va, 0u64) {
+        .Ok(o) => o
+        .Err(e) => return .Err(e)
+    }
+    let id = match lpc_send_begin(mut st, pid, ep, move input, true) {
+        .Ok(i) => i
+        .Err(e) => return .Err(e)
+    }
+    .Ok((id, out))
+}
+
 pub fn nt_request_wait_reply_port(
     mut st: NtdllCState,
     handle: u64,
     req_va: u64,
     resp_va: u64,
 ) -> u32 needs { port_guest_mem.GuestMemSys, NtdllCHost } {
-    let (pid, ep, cfg) = match lpc_port_info(st, handle) {
+    let (id, out) = match lpc_request_sync_begin(mut st, handle, req_va, resp_va) {
         .Ok(v) => v
         .Err(e) => return e
     }
-    if cfg.alpc && (cfg.flags & (ALPC_ALLOW_LPC | ALPC_LPC_MODE)) == 0u32 {
-        return STATUS_LPC_REQUESTS_NOT_ALLOWED
-    }
-    let input = match lpc_msg_capture(st, req_va, cfg.max_message, true) {
-        .Ok(m) => m
-        .Err(e) => return e
-    }
-    if (sl_u16_le(input.bytes.view_of(), 4u64) & (0x4000u16 ^ 0xFFFFu16)) != 0u16 {
-        return STATUS_INVALID_PARAMETER
-    }
-    let out = match lpc_out_legacy(resp_va, 0u64) {
-        .Ok(o) => o
-        .Err(e) => return e
-    }
-    match lpc_send(mut st, pid, ep, move input, true) {
+    match lpc_wait_reply_now(mut st, id) {
         .Err(e) => e
-        .Ok(.None) => STATUS_PORT_DISCONNECTED
-        .Ok(.Some(resp)) => match lpc_out_publish(out, resp.view_of(), 0u64) {
+        .Ok(resp) => match lpc_out_publish(out, resp.view_of(), 0u64) {
             .Ok(()) => STATUS_SUCCESS
             .Err(e) => e
         }
@@ -625,6 +714,47 @@ pub fn nt_reply_port(
         .Ok(()) => STATUS_SUCCESS
         .Err(e) => e
     }
+}
+
+priv fn lpc_alpc_sync_begin(
+    mut st: NtdllCState,
+    handle: u64,
+    flags: u32,
+    send_msg_va: u64,
+    send_attrs_va: u64,
+    recv_msg_va: u64,
+    len_va: u64,
+    recv_attrs_va: u64,
+    timeout_va: u64,
+) -> Result<(u32, LpcOutput, Option<u64>), u32> needs { port_guest_mem.GuestMemSys, NtdllCHost } {
+    let (pid, ep, cfg) = match lpc_port_info(st, handle) {
+        .Ok(v) => v
+        .Err(e) => return .Err(e)
+    }
+    if !cfg.alpc { return .Err(STATUS_INVALID_PORT_HANDLE) }
+    let allowed = ALPC_SYNC_REQUEST | ALPC_WAIT_USER_MODE
+    if (flags & (allowed ^ 0xFFFF_FFFFu32)) != 0u32 || send_msg_va == 0u64 {
+        return .Err(STATUS_INVALID_PARAMETER)
+    }
+    if recv_msg_va == 0u64 { return .Err(STATUS_LPC_RECEIVE_BUFFER_EXPECTED) }
+    let timeout = match checked_wait_timeout_100ns(timeout_va) {
+        .Ok(t) => t
+        .Err(e) => return .Err(e)
+    }
+    if lpc_check_send_attrs(send_attrs_va) is .Err(e) { return .Err(e) }
+    let out = match lpc_out_alpc(recv_msg_va, len_va, recv_attrs_va) {
+        .Ok(o) => o
+        .Err(e) => return .Err(e)
+    }
+    let msg = match lpc_msg_capture(st, send_msg_va, cfg.max_message, false) {
+        .Ok(m) => m
+        .Err(e) => return .Err(e)
+    }
+    let id = match lpc_send_begin(mut st, pid, ep, move msg, true) {
+        .Ok(i) => i
+        .Err(e) => return .Err(e)
+    }
+    .Ok((id, out, timeout))
 }
 
 pub fn nt_alpc_send_wait_receive_port(

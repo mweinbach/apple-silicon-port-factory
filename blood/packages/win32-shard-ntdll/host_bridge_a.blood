@@ -64,19 +64,13 @@ priv layer WaveNtdllCoreHost(
         wh_call_ext_bool(WH_SLOT_NTDLL_CORE, "kernel32.dll", "VerifyVersionInfoW", a, 160u32)
     }
     fn is_shutting_down() -> bool { (wh_v2_sh_get_u64(WH_SHK_SHUTTING_DOWN, 0u64) ?? 0u64) != 0u64 }
-    fn user_default_lcid() -> u32 {
-        let empty: [u64; 0] = []
-        wh_u32(wh_call_ext_safe(WH_SLOT_NTDLL_CORE, "kernel32.dll", "GetUserDefaultLCID", empty) ?? 0x0409u64)
-    }
-    fn system_default_lcid() -> u32 { wh_w25_system_default_lcid() }
-    fn user_default_ui_lang() -> u16 {
-        // `kernel32.dll!GetUserDefaultUILanguage` lives in `win32-kernel32-c` (`wkernel`
-        // slot `0x22`) and delegates back into `ntdll!NtQueryDefaultUILanguage`.
-        let empty: [u64; 0] = []
-        (wh_u32(wh_call_ext_safe(WH_SLOT_NTDLL_CORE, "kernel32.dll", "GetUserDefaultLCID", empty) ?? 0x0409u64) & 0xFFFFu32).to_u16()
-    }
+    fn user_default_lcid() -> u32 { wh_w25_read_ntdll_c_lcid(sh.share(), true) }
+    fn system_default_lcid() -> u32 { wh_w25_system_default_lcid(sh.share()) }
+    fn user_default_ui_lang() -> u16 { wh_w25_read_ntdll_c_ui(sh.share()) }
     fn idle_processor_cycles() -> Option<Vec<u64>> { wh_v2_idle_cycles() }
     fn build_lpi_ex(relation: u32) -> Option<Vec<u8>> {
+        let saved_le = win32_rt_base.tls_get_last_error()
+        defer win32_rt_base.tls_set_last_error(saved_le)
         let .Some(sc) = wh_scratch_alloc(16u64) else { return .None }
         defer wh_scratch_free(sc)
         port_guest_mem.GuestMemSys.wr_u32(sc.0, 0u32)
@@ -101,7 +95,7 @@ priv layer WaveNtdllCoreHost(
     fn is_child_process_handle(h: u64) -> bool { wh_w25_is_child_process_handle(h) }
     fn is_self_process_handle(h: u64) -> bool { wh_v2_is_self_process(h) }
     fn handle_type_is_event(h: u64) -> bool { wh_handle_kind(h) == .Some(2u64) }
-    fn handle_type_is_thread(h: u64) -> bool { h == WH_CURRENT_THR || wh_handle_kind(h) == .Some(6u64) }
+    fn handle_type_is_thread(h: u64) -> bool { wh_is_thread_handle(WH_SLOT_NTDLL_CORE, h) }
     fn thread_tid_from_handle(h: u64) -> Option<u32> {
         let t = wh_thread_tid(WH_SLOT_NTDLL_CORE, h)
         if t != 0u32 { .Some(t) } else { .None }
@@ -298,7 +292,12 @@ priv layer WaveNtdllCoreHost(
     fn event_reset(handle: u64) -> bool { wh_event_reset(handle) }
     fn event_set(handle: u64) -> bool { wh_event_set(handle) }
     fn query_object_info(handle: u64) -> Option<win32_ntdll_core.ObjectQueryInfo> {
-        let .Some(k) = wh_handle_kind(handle) else { return .None }
+        let .Some(k) = wh_handle_kind(handle) else {
+            if win32_ntdll_c.is_owned_handle(handle) {
+                return wh_w25_query_ntdll_c_object(sh.share(), handle)
+            }
+            return .None
+        }
         .Some(win32_ntdll_core.ObjectQueryInfo {
             type_name: wh_handle_kind_name(k)
             object_name: .None
@@ -313,6 +312,14 @@ priv layer WaveNtdllCoreHost(
         })
     }
     fn cancel_io_file(handle: u64, has_tag: bool, iosb_tag: u64, current_thread_only: bool) -> i32 {
+        if handle == WH_CURRENT_PROC || handle == WH_CURRENT_THR {
+            return WH_ST_OBJECT_TYPE_MISMATCH
+        }
+        match wh_handle_kind(handle) {
+            .Some(1u64) => {}
+            .Some(_) => return WH_ST_OBJECT_TYPE_MISMATCH
+            .None => return WH_ST_INVALID_HANDLE
+        }
         let (ok, err) = if current_thread_only {
             let a: [u64; 1] = [handle]
             wh_call_fwd_bool(port_wave_abi.WAVE_OP_IOCP_OP, 5u64, a, WH_ERR_INVALID_HANDLE)
@@ -330,9 +337,22 @@ priv layer WaveNtdllCoreHost(
         let ft = wh_file_type(handle)
         if ft == 0u32 { return .None }
         let wp = wh_file_final_path(handle) ?? ""
+        let overlapped = if wh_scratch_alloc(24u64) is .Some(sc) {
+            defer wh_scratch_free(sc)
+            port_guest_mem.GuestMemSys.zero(sc.0, 24u64)
+            let qa: [u64; 5] = [handle, sc.0, sc.0 + 16u64, 4u64, 16u64]
+            match wh_call_fwd(port_wave_abi.WAVE_OP_VFS_SEEK_STAT, 14u64, qa) {
+                .Some(st) if (st & 0xFFFF_FFFFu64) == 0u64 => {
+                    (port_guest_mem.GuestMemSys.rd_u32(sc.0 + 16u64) & 0x30u32) == 0u32
+                }
+                _ => false
+            }
+        } else {
+            false
+        }
         .Some(win32_ntdll_core.HandleFileInfo {
             is_disk_file: ft == 1u32
-            overlapped: false
+            overlapped
             has_host_path: !wp.is_empty()
             win_path: wp
         })
@@ -708,7 +728,7 @@ priv layer WaveNtdllBHost(
     }
     fn cp_mb_to_wide(cp: u32, flags: u32, src: [u8]) -> Option<Vec<u16>> { wh_mb_to_wide(cp, flags, src) }
     fn cp_wide_to_mb(cp: u32, flags: u32, src: [u16]) -> Option<Vec<u8>> { wh_wide_to_mb(cp, flags, src) }
-    fn invalidate_nls_cache() { let _ = wh_v2_sh_bump_u64(WH_SHK_NLS_CACHE, 0u64) }
+    fn invalidate_nls_cache() { let _ = wh_v2_sh_bump_scalar(WH_SHK_NLS_CACHE, 0u64) }
 
     fn current_pid() -> u32 {
         let p = wh_pid_tid().0
@@ -721,7 +741,7 @@ priv layer WaveNtdllBHost(
     fn is_managed_current_thread() -> bool { wh_pid_tid().1 != 0u32 }
     fn is_current_thread_handle(h: u64) -> bool { wh_v2_is_current_thread(WH_SLOT_NTDLL_B, h) }
     fn is_current_process_handle(h: u64) -> bool { wh_v2_is_self_process(h) }
-    fn is_valid_thread_handle(h: u64) -> bool { h == WH_CURRENT_THR || wh_handle_kind(h) == .Some(6u64) }
+    fn is_valid_thread_handle(h: u64) -> bool { wh_is_thread_handle(WH_SLOT_NTDLL_B, h) }
     fn thread_suspend(h: u64) -> Result<u32, u32> {
         let a: [u64; 1] = [h]
         let .Some(r0) = wh_call_fwd(port_wave_abi.WAVE_OP_THREAD_OP, 3u64, a) else { return .Err(WH_ERR_NOT_SUPPORTED) }
@@ -1019,7 +1039,22 @@ priv layer WaveNtdllBHost(
         (wh_call_fwd(port_wave_abi.WAVE_OP_LOADER_GET_MODULE, 0u64, a) ?? 0u64) != 0u64
     }
     fn module_lookup_loaded(name: str, _search: Option<str>) -> Option<u64> {
-        if wh_mod_by_name(name) is .Some((b, _, _)) { .Some(b) } else { .None }
+        if wh_mod_by_name(name) is .Some((b, _, _)) { return .Some(b) }
+        let base_name = match wh_split_last_byte(name, 92u8) {
+            .Some((_, r)) => r
+            .None => match wh_split_last_byte(name, 47u8) {
+                .Some((_, r)) => r
+                .None => name
+            }
+        }
+        if base_name.is_empty() { return .None }
+        if !base_name.contains(".") {
+            if wh_mod_by_name("${name}.dll") is .Some((b, _, _)) { return .Some(b) }
+        } else if base_name.ends_with(".") && name.len() > 1u64 {
+            let trimmed = name[0u64..(name.len() - 1u64)]
+            if wh_mod_by_name(trimmed) is .Some((b, _, _)) { return .Some(b) }
+        }
+        .None
     }
     fn dll_directory_units() -> Vec<u16> {
         let empty: [u8; 0] = []

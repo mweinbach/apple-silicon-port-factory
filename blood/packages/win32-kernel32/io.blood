@@ -65,6 +65,88 @@ pub enum DuplicateHandleOutcome {
     }
 }
 
+priv fn duplicate_file_mapping_handle(
+    mut state: Kernel32State,
+    src_handle: u64,
+    dst_process: u64,
+    dst_handle_va: u64,
+    desired_access: u32,
+    inherit_handle: u32,
+    options: u32,
+) -> u32 needs { port_guest_mem.GuestMemSys } {
+    let close_src = (options & win32_ntdll.DUPLICATE_CLOSE_SOURCE) != 0u32
+    let same_access = (options & win32_ntdll.DUPLICATE_SAME_ACCESS) != 0u32
+    let .Some(eraw) = untag_fm_handle(src_handle) else {
+        set_last_error_raw(ERROR_INVALID_HANDLE)
+        return 0
+    }
+    let .Some(eobj) = state.file_mappings.get(eraw) else {
+        set_last_error_raw(ERROR_INVALID_HANDLE)
+        return 0
+    }
+    let (efd, esize, eprot, ewritable) = (eobj.fd, eobj.size, eobj.protect, eobj.writable)
+    let ent_path = eobj.nt_path.clone()
+    if dst_handle_va == 0 {
+        if close_src {
+            return close_file_mapping(mut state, src_handle)
+        }
+        set_last_error_raw(ERROR_INVALID_PARAMETER)
+        return 0
+    }
+    if dst_process == 0 {
+        set_last_error_raw(ERROR_INVALID_HANDLE)
+        return 0
+    }
+    let is_copy = (desired_access & FM_ACCESS_COPY) != 0u32
+    let req_write = (desired_access & (FM_ACCESS_WRITE | 0x5000_0000u32)) != 0u32
+    let max_allowed = (desired_access & 0x0200_0000u32) != 0u32
+    if !same_access && req_write && !is_copy && !ewritable {
+        let _ = guest_write_u64(dst_handle_va, 0u64)
+        set_last_error_raw(FM_ERR_ACCESS_DENIED)
+        return 0
+    }
+    let dup_fd = match (try port_guest_mem.fd_dup(efd)) {
+        .Ok(d) => d
+        .Err(_) => {
+            set_last_error_raw(ERROR_NOT_ENOUGH_MEMORY)
+            return 0
+        }
+    }
+    let new_writable = if same_access || max_allowed { ewritable } else { ewritable && req_write }
+    let obj = FileMappingObj {
+        fd: dup_fd
+        size: esize
+        protect: eprot
+        writable: new_writable
+        name: .None
+        nt_path: ent_path
+    }
+    let raw = match (try state.file_mappings.insert(.Other, move obj)) {
+        .Ok(r) => r
+        .Err(_) => {
+            let _ = (try port_guest_mem.fd_close(dup_fd)).is_ok()
+            set_last_error_raw(ERROR_NOT_ENOUGH_MEMORY)
+            return 0
+        }
+    }
+    if inherit_handle != 0u32 {
+        let _ = (try state.file_mappings.set_flags(
+            raw, win32_rt_base.HANDLE_FLAG_INHERIT, win32_rt_base.HANDLE_FLAG_INHERIT,
+        )).is_ok()
+    }
+    let dup_h = tag_fm_handle(raw)
+    state.file_mapping_fds.insert(dup_h, dup_fd)
+    if !guest_write_u64(dst_handle_va, dup_h) {
+        let _ = close_file_mapping(mut state, dup_h)
+        set_last_error_raw(ERROR_NOACCESS)
+        return 0
+    }
+    if close_src {
+        let _ = close_file_mapping(mut state, src_handle)
+    }
+    1
+}
+
 /// Checked variant of `DuplicateHandle` that validates options and process
 /// handles, routes `K32_EXT_HANDLE_TAG` handles to `duplicate_k32_ext_handle`,
 /// reports unowned tagged handles (e.g. `0x39` runner thread handles) as
@@ -92,6 +174,17 @@ pub fn duplicate_handle_checked(
     if dst_process != 0 && !win32_ntdll.is_current_process_handle(nt, dst_process) {
         set_last_error_raw(ERROR_NOT_SUPPORTED)
         return .Handled(0)
+    }
+    if is_file_mapping_handle(src_handle) {
+        return .Handled(duplicate_file_mapping_handle(
+            mut state,
+            src_handle,
+            dst_process,
+            dst_handle_va,
+            desired_access,
+            inherit_handle,
+            options,
+        ))
     }
     if is_k32_ext_handle(src_handle) {
         return .Handled(duplicate_k32_ext_handle(

@@ -1571,6 +1571,70 @@ pub fn nt_query_virtual_memory(
         }
         return STATUS_SUCCESS
     }
+    if info_class == 3u32 || info_class == 6u32 {
+        // `MemoryRegionInformation` (3: 24/32 B prefix, reports 48 B) and
+        // `MemoryImageInformation` (6: 24 B record, cleared even on miss).
+        let prefix: u64 = 24u64
+        if length < prefix {
+            return STATUS_INFO_LENGTH_MISMATCH
+        }
+        let count: u64 = if info_class == 3u32 && length >= 32u64 { 32u64 } else { prefix }
+        if info_va == 0u64 || checked_add64(info_va, count).is_none() {
+            return STATUS_ACCESS_VIOLATION
+        }
+        let max_user: u64 = 0x0000_7FFF_FFFF_0000u64
+        if info_class == 3u32 {
+            if base_address > max_user {
+                return STATUS_INVALID_PARAMETER
+            }
+            let page_base = align_down64(base_address, GUEST_PAGE_SIZE)
+            let .Some(idx) = find_alloc_index_containing(state.vm, page_base) else {
+                return STATUS_INVALID_ADDRESS
+            }
+            let a = state.vm.allocs[idx]
+            let commit: u64 = 0u64
+            for e in a.extents {
+                let p = e.protect & 0xFFu32
+                if e.state == MEM_COMMIT && (a.mem_type == MEM_PRIVATE || p == 0x08u32 || p == 0x80u32) {
+                    commit += e.len
+                }
+            }
+            let rsz = align_up64(a.size, GUEST_PAGE_SIZE) ?? a.size
+            let csz = align_up64(commit, GUEST_PAGE_SIZE) ?? commit
+            let rec: [u8; 32] = [0u8; 32]
+            std.bytes.store_u64_le_slice(mut rec, 0, a.base)
+            std.bytes.store_u32_le_slice(mut rec, 8, a.alloc_protect)
+            std.bytes.store_u32_le_slice(mut rec, 12, 0u32)
+            std.bytes.store_u64_le_slice(mut rec, 16, rsz)
+            std.bytes.store_u64_le_slice(mut rec, 24, csz)
+            if !guest_write_bytes(info_va, rec[0..count]) {
+                return STATUS_ACCESS_VIOLATION
+            }
+            guest_write_opt_u64(ret_len_va, 48u64)
+            return STATUS_SUCCESS
+        }
+        let rec: [u8; 24] = [0u8; 24]
+        let found_any = false
+        if base_address <= max_user {
+            let page_base = align_down64(base_address, GUEST_PAGE_SIZE)
+            if find_alloc_index_containing(state.vm, page_base) is .Some(idx) {
+                found_any = true
+                let a = state.vm.allocs[idx]
+                if a.mem_type == MEM_IMAGE {
+                    std.bytes.store_u64_le_slice(mut rec, 0, a.base)
+                    std.bytes.store_u64_le_slice(mut rec, 8, a.size)
+                }
+            }
+        }
+        if !guest_write_bytes(info_va, rec) {
+            return STATUS_ACCESS_VIOLATION
+        }
+        if !found_any {
+            return STATUS_INVALID_ADDRESS
+        }
+        guest_write_opt_u64(ret_len_va, prefix)
+        return STATUS_SUCCESS
+    }
     if info_class != MEMORY_BASIC_INFORMATION_CLASS {
         return STATUS_INVALID_INFO_CLASS
     }

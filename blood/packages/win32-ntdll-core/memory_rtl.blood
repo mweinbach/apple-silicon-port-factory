@@ -21,12 +21,19 @@ pub fn nt_current_teb() -> u64 needs { port_guest_mem.GuestMemSys } {
 }
 
 pub fn rtl_verify_version_info(v: u64, type_mask: u32, cond_mask: u64) -> i32 needs { port_guest_mem.GuestMemSys, NtdllCoreHost } {
+    if type_mask != 0u32 {
+        for bit in 0u32..8u32 {
+            if (type_mask & (1u32 << bit)) != 0u32 && ((cond_mask >> (bit * 3u32)) & 7u64) == 0u64 {
+                return STATUS_INVALID_PARAMETER
+            }
+        }
+    }
     let saved = win32_rt_base.tls_get_last_error()
     let res = NtdllCoreHost.verify_version_info(v, type_mask, cond_mask)
     win32_rt_base.tls_set_last_error(saved)
     if res.0 {
         STATUS_SUCCESS
-    } else if res.1 == 160u32 {
+    } else if res.1 == 160u32 || res.1 == 87u32 {
         STATUS_INVALID_PARAMETER
     } else {
         STATUS_REVISION_MISMATCH

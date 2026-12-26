@@ -268,7 +268,14 @@ pub fn rtl_query_process_debug_information(
     let saved_le = get_last_error()
     defer set_last_error(saved_le)
     if process_id != debug_current_pid().to_u64() { return STATUS_INVALID_CID }
-    if flags == PDI_BACKTRACES { return NtdllCHost.query_backtraces(buf_va) }
+    if flags == PDI_BACKTRACES {
+        if NtdllCHost.query_backtraces_raw() is .Some(raw) {
+            if buf_va == 0u64 { return STATUS_INVALID_PARAMETER }
+            let .Some(owner) = st.debug_bufs.lookup(buf_va) else { return STATUS_INVALID_PARAMETER }
+            return debug_buffer_publish(mut st, buf_va, owner.generation, debug_current_pid().to_u64(), PDI_BACKTRACES, raw.view_of())
+        }
+        return NtdllCHost.query_backtraces(buf_va)
+    }
     if flags == PDI_HEAPS { return rtl_query_process_heap_information(mut st, buf_va) }
     if flags == PDI_LOCKS { return rtl_query_process_lock_information(mut st, buf_va) }
     if flags != PDI_MODULES { return STATUS_NOT_SUPPORTED }

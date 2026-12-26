@@ -196,6 +196,17 @@ priv layer WaveNtdllCHost(
         }
         win32_ntdll_c.HostVmAlloc { base, size: rsz, generation: wh_v3_vm_generation(base) ?? 0u64 }
     }
+    fn vm_map_readonly_section(raw: [u8]) -> win32_ntdll_c.HostVmAlloc fails { win32_ntdll_c.HostError } {
+        wh_w25_map_readonly_section(raw)?
+    }
+    fn vm_unmap_region(base: u64) -> u32 {
+        let a: [u64; 1] = [base]
+        if (wh_call_fwd(port_wave_abi.WAVE_OP_SECTION_MAP_UNMAP, 2u64, a) ?? 0u64) != 0u64 {
+            0u32
+        } else {
+            wh_win32_to_nt_u32(wh_last_err_or(WH_ERR_INVALID_PARAMETER))
+        }
+    }
     fn vm_commit_region(addr: u64, size: u64, protect: u32) -> u32 {
         if wh_vm_alloc(addr, size, 0x1000u32, protect) != 0u64 {
             0u32
@@ -373,6 +384,7 @@ priv layer WaveNtdllCHost(
         move out
     }
     fn query_backtraces(b: u64) -> u32 { wh_w25_query_backtraces(sh, b) }
+    fn query_backtraces_raw() -> Option<Vec<u8>> { wh_w25_query_backtraces_raw(sh.share()) }
     fn snapshot_locks() -> Vec<win32_ntdll_c.HostLockSnapshot> { wh_w25_snapshot_locks() }
     fn is_valid_actctx(a: u64) -> bool { wh_v2_actctx_is_valid(sh, a) }
     fn get_active_actctx() -> u64 { wh_v2_actctx_get_active(sh) }
@@ -384,6 +396,7 @@ priv layer WaveNtdllCHost(
 
     fn classify_handle(handle: u64) -> win32_ntdll_c.HostHandleKind {
         if handle == WH_CURRENT_PROC { return .ProcessSelf }
+        if wh_is_thread_handle(WH_SLOT_NTDLL_C, handle) { return .Other }
         let .Some(k) = wh_handle_kind(handle) else { return .Unknown }
         match k {
             1u64 => wh_nc_classify_file(handle).0
@@ -417,11 +430,22 @@ priv layer WaveNtdllCHost(
         defer win32_rt_base.tls_set_last_error(saved_le)
         if wh_handle_kind(handle) != .Some(1u64) { return .None }
         let (kind, wp) = wh_nc_classify_file(handle)
+        let access = if wh_scratch_alloc(24u64) is .Some(sc) {
+            defer wh_scratch_free(sc)
+            port_guest_mem.GuestMemSys.zero(sc.0, 24u64)
+            let qa: [u64; 5] = [handle, sc.0, sc.0 + 16u64, 4u64, 8u64]
+            match wh_call_fwd(port_wave_abi.WAVE_OP_VFS_SEEK_STAT, 14u64, qa) {
+                .Some(st) if (st & 0xFFFF_FFFFu64) == 0u64 => port_guest_mem.GuestMemSys.rd_u32(sc.0 + 16u64)
+                _ => 0u32
+            }
+        } else {
+            0u32
+        }
         .Some(win32_ntdll_c.HostFileInfo {
             kind
-            access: 0u32
+            access
             has_host_path: !wp.is_empty()
-            protected: false
+            protected: wh_v3_is_protected_handle(handle)
             win_path: wp
             object_id: handle
         })
@@ -712,7 +736,7 @@ priv layer WaveNtdllCHost(
         let full = raw.len().to_u32()
         (wh_copy_slice(raw.view_of(), 0u64, max_out_bytes.to_u64()), full)
     }
-    fn bump_nls_cache_update() { let _ = wh_v2_sh_bump_u64(WH_SHK_NLS_CACHE, 0u64) }
+    fn bump_nls_cache_update() { let _ = wh_v2_sh_bump_scalar(WH_SHK_NLS_CACHE, 0u64) }
     fn read_nls_file(win_path: str) -> win32_ntdll_c.HostNlsFile {
         match wh_file_read_all_bounded(win_path, 4u64 * 1024u64 * 1024u64) {
             .Ok(b) => win32_ntdll_c.HostNlsFile.Bytes(b.clone())
@@ -722,6 +746,7 @@ priv layer WaveNtdllCHost(
     }
     fn nls_table_notify(a: u32, ad: u8, od: u8) {
         wh_v2_sh_set_u64(WH_SHK_NLS_NOTIFY, 0u64, a.to_u64() | (ad.to_u64() << 32u32) | (od.to_u64() << 40u32))
+        wh_w25_notify_nls_core(sh.share(), a, ad, od)
     }
     fn resolve_lcid(id: u32) -> Option<win32_ntdll_c.HostLocale> { wh_v2_resolve_lcid(id) }
     fn resolve_locale_tag(t: str) -> Option<win32_ntdll_c.HostLocale> { wh_v2_resolve_locale_tag(t) }
@@ -751,6 +776,11 @@ priv layer WaveNtdllCHost(
     fn locale_numeric_record(id: u32) -> Option<Vec<u8>> { wh_w25_locale_numeric_record(id) }
     fn locale_info_for(lcid: u32, lctype: u32) -> Option<str> {
         wh_nc_call_w32_str("kernel32.dll", "GetLocaleInfoW", lcid.to_u64(), lctype.to_u64())
+    }
+    fn nls_batch_open() -> win32_ntdll_c.HostNlsBatch { wh_w25_nls_batch_open() }
+    fn nls_batch_close(batch: win32_ntdll_c.HostNlsBatch) { wh_w25_nls_batch_close(batch) }
+    fn nls_batch_query(batch: win32_ntdll_c.HostNlsBatch, kind: u32, a0: u64, a1: u64) -> Option<str> {
+        wh_w25_nls_batch_query(batch, kind, a0, a1)
     }
     fn calendar_info(lcid: u32, caltype: u32) -> Option<str> {
         let .Some(sc) = wh_scratch_alloc(512u64) else { return .None }
@@ -798,8 +828,13 @@ priv layer WaveNtdllCHost(
         defer wh_scratch_free(sc)
         let out_va = sc.0 + raw.len() + 16u64
         if !wh_stage_bytes(sc.0, raw.view_of()) { return .None }
-        let a: [u64; 6] = [0x007Fu64, flags.to_u64(), sc.0, units.len(), out_va, cap_u]
-        let n = wh_i32(wh_call_fwd(port_wave_abi.WAVE_OP_LOCALE_COMPARE_MAP, 4u64, a) ?? 0u64)
+        let n: i32 = if flags < 0x100u32 {
+            let fa: [u64; 5] = [flags.to_u64(), sc.0, units.len(), out_va, cap_u]
+            wh_i32(wh_call_ext_safe(WH_SLOT_NTDLL_C, "kernel32.dll", "FoldStringW", fa) ?? 0u64)
+        } else {
+            let a: [u64; 6] = [0x0409u64, flags.to_u64(), sc.0, units.len(), out_va, cap_u]
+            wh_i32(wh_call_fwd(port_wave_abi.WAVE_OP_LOCALE_COMPARE_MAP, 4u64, a) ?? 0u64)
+        }
         if n <= 0i32 || n.to_u64() > cap_u { return .None }
         .Some(wh_le_bytes_to_u16(wh_read_raw_vec(out_va, n.to_u64() * 2u64).view_of()))
     }
@@ -987,6 +1022,10 @@ priv layer WaveNtdllCHost(
         }
     }
     fn notify_port_waiters() { wh_w25_notify_port_waiters() }
+    fn sleep_ms(ms: u32) {
+        let a: [u64; 1] = [ms.to_u64()]
+        let _ = wh_call_ext_safe(WH_SLOT_NTDLL_C, "kernel32.dll", "Sleep", a)
+    }
 
     fn now_filetime() -> Option<i64> {
         if wh_now_filetime() is .Some(ft) { .Some(ft.cast_signed()) } else { .None }
@@ -1045,17 +1084,7 @@ priv layer WaveNtdllCHost(
         }
     }
     fn uuid_create_sequential() -> win32_ntdll_c.HostUuid fails { win32_ntdll_c.HostError } {
-        let .Some(sc) = wh_scratch_alloc(16u64) else { fail .Win32(WH_ERR_NOT_ENOUGH_MEMORY) }
-        defer wh_scratch_free(sc)
-        let a: [u64; 1] = [sc.0]
-        let st: u32 = match wh_call_ext_safe(WH_SLOT_NTDLL_C, "rpcrt4.dll", "UuidCreateSequential", a) {
-            .Some(v) => wh_u32(v)
-            .None => match wh_call_fwd(port_wave_abi.WAVE_OP_CO_APARTMENT_OP, 5u64, a) {
-                .Some(0u64) => 1824u32
-                _ => fail .Unavailable
-            }
-        }
-        win32_ntdll_c.HostUuid { bytes: wh_read_raw_vec(sc.0, 16u64), status: st }
+        wh_w25_uuid_create_sequential()?
     }
     fn dispatch_wndproc(target: u64, hwnd: u64, msg: u32, wp: u64, lp: u64) -> u64 {
         let a: [u64; 4] = [hwnd, msg.to_u64(), wp, lp]

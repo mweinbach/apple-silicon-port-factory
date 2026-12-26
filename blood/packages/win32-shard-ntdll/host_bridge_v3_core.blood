@@ -242,7 +242,7 @@ priv fn wh_v3_scatter_gather_io(
         let eof = false
         for i in 0u64..n_segs {
             let want = std.num.min(4096u64, total - done)
-            let data = match wh_file_read_at(h, position + done, want) {
+            let data = match wh_file_read_at_ov(h, position + done, want) {
                 .Ok(v) => move v
                 .Err(e) => return .Err(wh_win32_to_nt(e))
             }
@@ -259,24 +259,10 @@ priv fn wh_v3_scatter_gather_io(
             transferred: done
         })
     }
-    let saved_pos = match wh_file_seek(h, 0i64, 1u32) {
-        .Ok(p) => p
-        .Err(e) => return .Err(wh_win32_to_nt(e))
-    }
-    defer {
-        if saved_pos <= 0x7FFF_FFFF_FFFF_FFFFu64 {
-            let le = win32_rt_base.tls_get_last_error()
-            let _ = wh_file_seek(h, saved_pos.cast_signed(), 0u32)
-            win32_rt_base.tls_set_last_error(le)
-        }
-    }
-    if wh_file_seek(h, position.cast_signed(), 0u32) is .Err(e) {
-        return .Err(wh_win32_to_nt(e))
-    }
     for i in 0u64..n_segs {
         let want = std.num.min(4096u64, total - done)
         let .Some(buf) = wh_read_safe(seg_vas[i], want) else { return .Err(WH_ST_ACCESS_VIOLATION) }
-        let wrote = match wh_file_write(h, buf.view_of()) {
+        let wrote = match wh_file_write_at_ov(h, position + done, buf.view_of()) {
             .Ok(n) => n.to_u64()
             .Err(e) => return .Err(wh_win32_to_nt(e))
         }

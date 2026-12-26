@@ -145,6 +145,51 @@ pub fn nt_query_system_information(
             }
             STATUS_SUCCESS
         }
+        SYSTEM_PROCESSOR_PERFORMANCE_INFORMATION_CLASS => {
+            let eff_cpus = if ncpus == 0u32 { 1u32 } else { ncpus }
+            let needed = eff_cpus.to_u64() * SYSTEM_PROCESSOR_PERFORMANCE_INFORMATION_SIZE
+            guest_write_opt_u32(ret_len_va, needed.to_u32())
+            if len64 < needed {
+                return STATUS_INFO_LENGTH_MISMATCH
+            }
+            if info_va == 0 { return STATUS_ACCESS_VIOLATION }
+            let up = uptime_100ns(state.boot_cntvct)
+            let buf = std.bytes.Bytes.with_capacity(needed)
+            for _ in 0..eff_cpus.to_u64() {
+                // Windows `KernelTime` includes `IdleTime`; report idle == kernel == uptime.
+                buf.push_u64_le(up)
+                buf.push_u64_le(up)
+                buf.push_u64_le(0u64)
+                buf.push_u64_le(0u64)
+                buf.push_u64_le(0u64)
+                buf.push_u64_le(0u64)
+            }
+            if !guest_write_bytes(info_va, buf.view_of()) {
+                return STATUS_ACCESS_VIOLATION
+            }
+            STATUS_SUCCESS
+        }
+        SYSTEM_MODULE_INFORMATION_CLASS => {
+            guest_write_opt_u32(ret_len_va, SYSTEM_MODULE_INFORMATION_SIZE.to_u32())
+            if len64 < SYSTEM_MODULE_INFORMATION_SIZE {
+                return STATUS_INFO_LENGTH_MISMATCH
+            }
+            if info_va == 0 { return STATUS_ACCESS_VIOLATION }
+            let buf: [u8; 304] = [0u8; 304]
+            std.bytes.store_u32_le_slice(mut buf, 0, 1u32)
+            let img = std.bytes.of_str("\\SystemRoot\\system32\\ntoskrnl.exe")
+            for i in 0..img.len() {
+                buf[48 + i] = img[i]
+            }
+            if !guest_write_bytes(info_va, buf) {
+                return STATUS_ACCESS_VIOLATION
+            }
+            STATUS_SUCCESS
+        }
+        SYSTEM_PAGEFILE_INFORMATION_CLASS => {
+            guest_write_opt_u32(ret_len_va, 0u32)
+            STATUS_SUCCESS
+        }
         SYSTEM_TIME_ADJUSTMENT_INFORMATION_CLASS => {
             guest_write_opt_u32(ret_len_va, SYSTEM_TIME_ADJUSTMENT_INFORMATION_SIZE.to_u32())
             if len64 < SYSTEM_TIME_ADJUSTMENT_INFORMATION_SIZE {
@@ -705,6 +750,9 @@ pub fn rtl_nt_status_to_dos_error_no_teb(status: i32) -> u32 {
     if status == STATUS_HANDLE_NOT_CLOSABLE { return ERROR_INVALID_HANDLE }
     // Facility WIN32 NTSTATUS values (`0xC007_xxxx` / `0x8007_xxxx`) unwrap directly.
     let raw = status.cast_unsigned()
+    if raw == 0xC000_0059u32 { return 1306u32 }
+    if raw == 0xC000_01ACu32 { return 1656u32 }
+    if raw == 0xC000_0204u32 { return 1815u32 }
     if (raw & 0xFFFF_0000) == 0xC007_0000 || (raw & 0xFFFF_0000) == 0x8007_0000 {
         return raw & 0xFFFF
     }

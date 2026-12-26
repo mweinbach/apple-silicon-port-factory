@@ -798,9 +798,11 @@ priv fn reg_transacted_key_inner(
             }
         }
     }
-    // Note: `NtdllDHost` does not expose `ktmw32!GetTransactionInformation` (7 args)
-    // yet; committed/aborted outcome -> `STATUS_TRANSACTION_NOT_ACTIVE` awaits that hook.
-    let _ = STATUS_TRANSACTION_NOT_ACTIVE
+    if NtdllDHost.ktm_transaction_outcome(transaction) is .Some(outcome) {
+        if outcome != 1u32 {
+            fail .Code(STATUS_TRANSACTION_NOT_ACTIVE)
+        }
+    }
     if (options & 4u32) != 0u32 {
         reg_require_privilege(if create { SE_RESTORE_PRIVILEGE } else { SE_BACKUP_PRIVILEGE })?
     }

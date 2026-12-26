@@ -132,6 +132,7 @@ priv layer WaveNtdllDHost(
 
     fn handle_exists(h: u64) -> bool { wh_w25_handle_type_name(h).is_some() }
     fn handle_type_name(h: u64) -> Option<str> { wh_w25_handle_type_name(h) }
+    fn ktm_transaction_outcome(tx: u64) -> Option<u32> { wh_w25_ktm_transaction_outcome(tx) }
     fn handle_close(h: u64) -> bool { wh_w25_handle_close(h) }
     fn handle_set_flags(h: u64, mask: u32, flags: u32) -> bool {
         let a: [u64; 3] = [h, mask.to_u64(), flags.to_u64()]
@@ -163,13 +164,29 @@ priv layer WaveNtdllDHost(
         }
     }
     fn handle_open_sync(kind: u32, access: u32, name: str, obj_flags: u32) -> win32_ntdll_d.HandleStatus {
-        let (op, sub): (u32, u64) = match kind {
-            0u32 => (port_wave_abi.WAVE_OP_EVENT_CREATE_OPEN, 4u64)
-            1u32 => (port_wave_abi.WAVE_OP_MUTEX_CREATE_OPEN, 4u64)
-            2u32 => (port_wave_abi.WAVE_OP_SEMAPHORE_OP, 3u64)
+        let saved_le = win32_rt_base.tls_get_last_error()
+        defer win32_rt_base.tls_set_last_error(saved_le)
+        let (op, sub, want_type): (u32, u64, str) = match kind {
+            0u32 => (port_wave_abi.WAVE_OP_EVENT_CREATE_OPEN, 4u64, "Event")
+            1u32 => (port_wave_abi.WAVE_OP_MUTEX_CREATE_OPEN, 4u64, "Mutant")
+            2u32 => (port_wave_abi.WAVE_OP_SEMAPHORE_OP, 3u64, "Semaphore")
             _ => return .Err(WH_ST_NOT_SUPPORTED)
         }
-        let enc = win32_rt_base.utf8_to_utf16le_z(name)
+        let open_name = name.clone()
+        if (obj_flags & 0x40u32) != 0u32 {
+            let up = wh_ascii_upper(name)
+            let objs = wh_w25_list_base_named_objects()
+            for obj in objs {
+                if wh_ascii_upper(obj.name) == up {
+                    if obj.type_name != want_type {
+                        return .Err(WH_ST_OBJECT_TYPE_MISMATCH)
+                    }
+                    open_name = obj.name.clone()
+                    break
+                }
+            }
+        }
+        let enc = win32_rt_base.utf8_to_utf16le_z(open_name)
         let .Some(sc) = wh_scratch_alloc(enc.len()) else { return .Err(WH_ST_NO_MEMORY) }
         defer wh_scratch_free(sc)
         if !wh_stage_bytes(sc.0, enc.view_of()) { return .Err(WH_ST_ACCESS_VIOLATION) }
@@ -200,7 +217,7 @@ priv layer WaveNtdllDHost(
     fn alert_signal_tids(tids: [u32]) -> i32 { wh_w25_alert_signal_tids(tids) }
     fn alert_wait_by_tid(h: bool, ns: u64) -> i32 { wh_w25_alert_wait_by_tid(h, ns) }
     fn thread_validate_live(h: u64) -> i32 {
-        if h == WH_CURRENT_THR || wh_handle_kind(h) == .Some(6u64) {
+        if wh_is_thread_handle(WH_SLOT_NTDLL_D, h) {
             WH_ST_SUCCESS
         } else if wh_handle_kind(h).is_some() {
             WH_ST_OBJECT_TYPE_MISMATCH
@@ -417,7 +434,7 @@ priv layer WaveNtdllDHost(
         }
     }
     fn section_create_mapping(
-        file_h: u64, prot_flags: u32, size: u64, has_name: bool, name: str, _access: u32, handle_flags: u32,
+        file_h: u64, prot_flags: u32, size: u64, has_name: bool, name: str, access: u32, handle_flags: u32,
     ) -> win32_ntdll_d.HandleErr {
         let enc: Vec<u8> = if has_name { win32_rt_base.utf8_to_utf16le_z(name) } else { [] }
         let .Some(sc) = wh_scratch_alloc(32u64 + enc.len()) else { return .Err(WH_ERR_NOT_ENOUGH_MEMORY) }
@@ -430,14 +447,25 @@ priv layer WaveNtdllDHost(
             0u64
         }
         win32_rt_base.tls_set_last_error(0u32)
+        let backing = if file_h == 0u64 { WH_INVALID_HANDLE } else { file_h }
         let a: [u64; 6] = [
-            file_h, sc.0, prot_flags.to_u64(), wh_u32(size >> 32u32).to_u64(), wh_u32(size).to_u64(), name_va,
+            backing, sc.0, prot_flags.to_u64(), wh_u32(size >> 32u32).to_u64(), wh_u32(size).to_u64(), name_va,
         ]
         let .Some(h) = wh_call_fwd(port_wave_abi.WAVE_OP_SECTION_CREATE_OPEN, 0u64, a) else {
             return .Err(WH_ERR_NOT_SUPPORTED)
         }
         let le = win32_rt_base.tls_get_last_error()
-        if h != 0u64 { .Ok { handle: h, last_error: le } } else { .Err(if le != 0u32 { le } else { WH_ERR_INVALID_PARAMETER }) }
+        if h != 0u64 {
+            let eff = access & 0x0FFF_FFFFu32
+            if (access & 0x1000_0000u32) != 0u32 { eff = eff | 0x000F_001Fu32 }
+            if (access & 0x8000_0000u32) != 0u32 { eff = eff | 0x0002_0005u32 }
+            if (access & 0x4000_0000u32) != 0u32 { eff = eff | 0x0002_0006u32 }
+            if (access & 0x2000_0000u32) != 0u32 { eff = eff | 0x0002_0008u32 }
+            if eff != 0u32 { wh_v2_sh_set_u64(WH_W25_SHK_SEC_ACCESS, h, eff.to_u64()) }
+            .Ok { handle: h, last_error: le }
+        } else {
+            .Err(if le != 0u32 { le } else { WH_ERR_INVALID_PARAMETER })
+        }
     }
     fn section_mapping_total_size(s: u64) -> Option<u64> {
         if wh_v2_query_section_info(s) is .Some(info) { .Some(info.size) } else { .None }
@@ -477,7 +505,10 @@ priv layer WaveNtdllDHost(
     fn reg_token_user_sid() -> Option<Vec<u8>> { wh_default_user_sid() }
     fn reg_native_open(root: u64, sub: str, access: u32, _inherit: bool) -> win32_ntdll_d.HandleErr {
         match wh_reg_open(root, sub, 0u32, access) {
-            .Ok(h) => .Ok { handle: h, last_error: 0u32 }
+            .Ok(h) => {
+                wh_w25_record_reg_access(h, access)
+                .Ok { handle: h, last_error: 0u32 }
+            }
             .Err(e) => .Err(e)
         }
     }
@@ -486,13 +517,27 @@ priv layer WaveNtdllDHost(
     ) -> win32_ntdll_d.RegCreateRes {
         if !has_create {
             return match wh_reg_open(root, sub, 0u32, access) {
-                .Ok(handle) => .Ok { handle, disposition: 2u32 }
+                .Ok(handle) => {
+                    wh_w25_record_reg_access(handle, access)
+                    .Ok { handle, disposition: 2u32 }
+                }
                 .Err(e) => .Err(e)
+            }
+        }
+        // `NtCreateKey` must not synthesize missing intermediate parent keys.
+        if wh_split_last_byte(sub, 92u8) is .Some((parent, _leaf)) && !parent.is_empty() {
+            match wh_reg_open(root, parent, 0u32, WH_KEY_READ) {
+                .Ok(ph) => { let _ = wh_reg_close(ph) }
+                .Err(WH_ERR_FILE_NOT_FOUND) | .Err(WH_ERR_PATH_NOT_FOUND) => return .Err(WH_ERR_PATH_NOT_FOUND)
+                .Err(_) => {}
             }
         }
         let opts: u32 = if is_volatile { 1u32 } else { 0u32 }
         match wh_reg_create(root, sub, class_name, opts, access) {
-            .Ok((handle, disposition)) => .Ok { handle, disposition }
+            .Ok((handle, disposition)) => {
+                wh_w25_record_reg_access(handle, access)
+                .Ok { handle, disposition }
+            }
             .Err(e) => .Err(e)
         }
     }
@@ -567,14 +612,26 @@ priv layer WaveNtdllDHost(
         defer wh_scratch_free(sc)
         let a: [u64; 3] = [proc_h, access.to_u64(), sc.0]
         let (ok, err) = wh_call_fwd_bool(port_wave_abi.WAVE_OP_SEC_TOKEN_OPEN_DUP, 0u64, a, WH_ERR_NOT_SUPPORTED)
-        if ok { .Ok { handle: port_guest_mem.GuestMemSys.rd_u64(sc.0), last_error: 0u32 } } else { .Err(err) }
+        if ok {
+            let th = port_guest_mem.GuestMemSys.rd_u64(sc.0)
+            wh_w25_record_tok_access(th, access, 0u64)
+            .Ok { handle: th, last_error: 0u32 }
+        } else {
+            .Err(err)
+        }
     }
     fn token_open_thread(thread_h: u64, access: u32, open_as_self: bool) -> win32_ntdll_d.HandleErr {
         let .Some(sc) = wh_scratch_alloc(8u64) else { return .Err(WH_ERR_NOT_ENOUGH_MEMORY) }
         defer wh_scratch_free(sc)
         let a: [u64; 4] = [thread_h, access.to_u64(), if open_as_self { 1u64 } else { 0u64 }, sc.0]
         let (ok, err) = wh_call_ext_bool(WH_SLOT_NTDLL_D, "advapi32.dll", "OpenThreadToken", a, WH_ERR_NOT_SUPPORTED)
-        if ok { .Ok { handle: port_guest_mem.GuestMemSys.rd_u64(sc.0), last_error: 0u32 } } else { .Err(err) }
+        if ok {
+            let th = port_guest_mem.GuestMemSys.rd_u64(sc.0)
+            wh_w25_record_tok_access(th, access, 0u64)
+            .Ok { handle: th, last_error: 0u32 }
+        } else {
+            .Err(err)
+        }
     }
     fn token_get_info(tok: u64, class: u32, out_va: u64, size: u32, ret_va: u64) -> u32 {
         let a: [u64; 5] = [tok, class.to_u64(), out_va, size.to_u64(), ret_va]
@@ -623,7 +680,13 @@ priv layer WaveNtdllDHost(
         let imp: u64 = if has_level { level.to_u64() } else { 2u64 }
         let a: [u64; 6] = [tok, access.to_u64(), 0u64, imp, token_type.to_u64(), sc.0]
         let (ok, err) = wh_call_ext_bool(WH_SLOT_NTDLL_D, "advapi32.dll", "DuplicateTokenEx", a, WH_ERR_NOT_SUPPORTED)
-        if ok { .Ok { handle: port_guest_mem.GuestMemSys.rd_u64(sc.0), last_error: 0u32 } } else { .Err(err) }
+        if ok {
+            let th = port_guest_mem.GuestMemSys.rd_u64(sc.0)
+            wh_w25_record_tok_access(th, access, tok)
+            .Ok { handle: th, last_error: 0u32 }
+        } else {
+            .Err(err)
+        }
     }
     fn token_compare(f: u64, s: u64) -> win32_ntdll_d.BoolErr { wh_v2_token_compare(f, s) }
     fn token_privilege_check(tok: u64, privilege: u32) -> win32_ntdll_d.BoolErr {

@@ -252,6 +252,26 @@ pub struct HostThreadInfo {
     pub tid: u64
 }
 
+/// Cached scratch page and resolved export VAs for bulk NLS table synthesis.
+@derive(Copy, Eq, Show)
+pub struct HostNlsBatch {
+    pub scratch_va: u64
+    pub scratch_len: u64
+    pub fn_locale: u64
+    pub fn_calendar: u64
+    pub fn_geo: u64
+}
+
+pub fn host_nls_batch_empty() -> HostNlsBatch {
+    HostNlsBatch {
+        scratch_va: 0u64
+        scratch_len: 0u64
+        fn_locale: 0u64
+        fn_calendar: 0u64
+        fn_geo: 0u64
+    }
+}
+
 /// Decoupled host hook service for `win32_ntdll_c`.
 /// Default `.Unavailable` fails closed without faking success.
 pub service NtdllCHost default NtdllCHost.Unavailable {
@@ -263,6 +283,8 @@ pub service NtdllCHost default NtdllCHost.Unavailable {
     fn is_guest_vm_addr(addr: u64) -> Option<bool>
     fn vm_query(addr: u64) -> Option<HostVmQuery>
     fn vm_alloc_region(size: u64, max_addr: u64, commit: bool, protect: u32) -> HostVmAlloc fails { HostError }
+    fn vm_map_readonly_section(raw: [u8]) -> HostVmAlloc fails { HostError }
+    fn vm_unmap_region(base: u64) -> u32
     fn vm_commit_region(addr: u64, size: u64, protect: u32) -> u32
     fn vm_free_region(base: u64) -> u32
     fn vm_protect_region(base: u64, size: u64, protect: u32) -> u32
@@ -307,6 +329,7 @@ pub service NtdllCHost default NtdllCHost.Unavailable {
     fn find_ldr_entry(base: u64) -> u64
     fn capture_modules() -> Vec<HostModuleInfo> fails { HostError }
     fn query_backtraces(buf_va: u64) -> u32
+    fn query_backtraces_raw() -> Option<Vec<u8>>
     fn snapshot_locks() -> Vec<HostLockSnapshot>
     fn is_valid_actctx(actctx: u64) -> bool
     fn get_active_actctx() -> u64
@@ -381,6 +404,10 @@ pub service NtdllCHost default NtdllCHost.Unavailable {
     fn locale_info_for(lcid: u32, lctype: u32) -> Option<str>
     fn calendar_info(lcid: u32, caltype: u32) -> Option<str>
     fn geo_info(geoid: i32, geotype: u32) -> Option<str>
+    fn nls_batch_open() -> HostNlsBatch
+    fn nls_batch_close(batch: HostNlsBatch)
+    /// `kind`: `0` = `GetLocaleInfoW`, `1` = `GetCalendarInfoW`, `2` = `GetGeoInfoW`.
+    fn nls_batch_query(batch: HostNlsBatch, kind: u32, a0: u64, a1: u64) -> Option<str>
     fn get_string_type_w(info_type: u32, units: [u16]) -> Option<Vec<u16>>
     fn fold_or_map_string_w(flags: u32, units: [u16]) -> Option<Vec<u16>>
     fn unicode_upper(unit: u16) -> Option<u16>
@@ -407,6 +434,7 @@ pub service NtdllCHost default NtdllCHost.Unavailable {
     fn init_once_begin(once: u64, flags: u32, ctx_out: u64) -> Option<(bool, bool, u32)>
     fn init_once_complete(once: u64, flags: u32, ctx: u64) -> Option<HostWin32Call>
     fn notify_port_waiters()
+    fn sleep_ms(ms: u32)
 
     // --- Time, timezone, UUID, user32 ---
     fn now_filetime() -> Option<i64>
@@ -428,6 +456,8 @@ pub layer NtdllCHost.Unavailable: NtdllCHost {
     fn is_guest_vm_addr(_a: u64) -> Option<bool> { .None }
     fn vm_query(_a: u64) -> Option<HostVmQuery> { .None }
     fn vm_alloc_region(_s: u64, _m: u64, _c: bool, _p: u32) -> HostVmAlloc fails { HostError } { fail .Unavailable }
+    fn vm_map_readonly_section(_raw: [u8]) -> HostVmAlloc fails { HostError } { fail .Unavailable }
+    fn vm_unmap_region(_b: u64) -> u32 { STATUS_NOT_SUPPORTED }
     fn vm_commit_region(_a: u64, _s: u64, _p: u32) -> u32 { STATUS_NOT_SUPPORTED }
     fn vm_free_region(_b: u64) -> u32 { STATUS_NOT_SUPPORTED }
     fn vm_protect_region(_b: u64, _s: u64, _p: u32) -> u32 { STATUS_NOT_SUPPORTED }
@@ -469,6 +499,7 @@ pub layer NtdllCHost.Unavailable: NtdllCHost {
     fn find_ldr_entry(_b: u64) -> u64 { 0u64 }
     fn capture_modules() -> Vec<HostModuleInfo> fails { HostError } { fail .Unavailable }
     fn query_backtraces(_b: u64) -> u32 { STATUS_NOT_SUPPORTED }
+    fn query_backtraces_raw() -> Option<Vec<u8>> { .None }
     fn snapshot_locks() -> Vec<HostLockSnapshot> { [] }
     fn is_valid_actctx(_a: u64) -> bool { false }
     fn get_active_actctx() -> u64 { 0u64 }
@@ -537,6 +568,9 @@ pub layer NtdllCHost.Unavailable: NtdllCHost {
     fn locale_info_for(_id: u32, _ty: u32) -> Option<str> { .None }
     fn calendar_info(_id: u32, _ty: u32) -> Option<str> { .None }
     fn geo_info(_id: i32, _ty: u32) -> Option<str> { .None }
+    fn nls_batch_open() -> HostNlsBatch { host_nls_batch_empty() }
+    fn nls_batch_close(_b: HostNlsBatch) {}
+    fn nls_batch_query(_b: HostNlsBatch, _k: u32, _a0: u64, _a1: u64) -> Option<str> { .None }
     fn get_string_type_w(_ty: u32, _u: [u16]) -> Option<Vec<u16>> { .None }
     fn fold_or_map_string_w(_fl: u32, _u: [u16]) -> Option<Vec<u16>> { .None }
     fn unicode_upper(_u: u16) -> Option<u16> { .None }
@@ -567,6 +601,7 @@ pub layer NtdllCHost.Unavailable: NtdllCHost {
     fn init_once_begin(_o: u64, _f: u32, _c: u64) -> Option<(bool, bool, u32)> { .None }
     fn init_once_complete(_o: u64, _f: u32, _c: u64) -> Option<HostWin32Call> { .None }
     fn notify_port_waiters() {}
+    fn sleep_ms(_ms: u32) {}
 
     fn now_filetime() -> Option<i64> { .None }
     fn tick_count_ms() -> Option<u32> { .None }

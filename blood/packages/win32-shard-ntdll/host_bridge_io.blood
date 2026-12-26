@@ -125,7 +125,10 @@ priv fn wh_reg_create(
 priv fn wh_reg_close(hkey: u64) -> u32 needs { port_guest_mem.GuestMemSys, port_wave_abi.WaveHostSys } {
     let a: [u64; 1] = [hkey]
     let st = wh_u32(wh_call_fwd(port_wave_abi.WAVE_OP_REG_CLOSE_KEY, 0u64, a) ?? WH_ERR_NOT_SUPPORTED.to_u64())
-    if st == 0u32 { wh_shared_remove(WH_SH_KIND_REG_PATH, hkey) }
+    if st == 0u32 {
+        wh_shared_remove(WH_SH_KIND_REG_PATH, hkey)
+        wh_shared_remove(WH_W25_SHK_REG_ACCESS, hkey)
+    }
     st
 }
 
@@ -173,6 +176,9 @@ priv fn wh_reg_validate(
 ) -> u32 needs { port_guest_mem.GuestMemSys, port_wave_abi.WaveHostSys } {
     if wh_reg_query_info(hkey) is .Err(e) { return e }
     if required == 0u32 { return 0u32 }
+    if wh_v2_sh_get_u64(WH_W25_SHK_REG_ACCESS, hkey) is .Some(g) && (wh_u32(g) & required) != required {
+        return WH_ERR_ACCESS_DENIED
+    }
     match wh_reg_open(hkey, "", 0u32, required) {
         .Ok(dup) => {
             let _ = wh_reg_close(dup)
@@ -420,6 +426,50 @@ priv fn wh_file_write(
     port_guest_mem.GuestMemSys.wr_u32(sc.0, 0u32)
     if !wh_stage_bytes(sc.0 + 16u64, data) { return .Err(WH_ERR_NOACCESS) }
     let a: [u64; 5] = [h, sc.0 + 16u64, data.len(), sc.0, 0u64]
+    let (ok, err) = wh_call_fwd_bool(port_wave_abi.WAVE_OP_VFS_WRITE, 0u64, a, WH_ERR_INVALID_HANDLE)
+    if ok { .Ok(port_guest_mem.GuestMemSys.rd_u32(sc.0)) } else { .Err(err) }
+}
+
+priv fn wh_file_read_at_ov(
+    h: u64,
+    offset: u64,
+    max_len: u64,
+) -> Result<Vec<u8>, u32> needs { port_guest_mem.GuestMemSys, port_wave_abi.WaveHostSys } {
+    if max_len == 0u64 { return .Ok([]) }
+    let want = std.num.min(max_len, WH_MAX_IO_BYTES)
+    let .Some(sc) = wh_scratch_alloc(48u64 + want) else { return .Err(WH_ERR_NOT_ENOUGH_MEMORY) }
+    defer wh_scratch_free(sc)
+    let ov = sc.0 + 16u64
+    port_guest_mem.GuestMemSys.zero(sc.0, 48u64)
+    // Win64 OVERLAPPED: Offset @ +16, OffsetHigh @ +20, hEvent @ +24 (bit 0 skips IOCP).
+    port_guest_mem.GuestMemSys.wr_u32(ov + 16u64, wh_u32(offset))
+    port_guest_mem.GuestMemSys.wr_u32(ov + 20u64, wh_u32(offset >> 32u32))
+    port_guest_mem.GuestMemSys.wr_u64(ov + 24u64, 1u64)
+    let a: [u64; 5] = [h, sc.0 + 48u64, want, sc.0, ov]
+    let (ok, err) = wh_call_fwd_bool(port_wave_abi.WAVE_OP_VFS_READ, 0u64, a, WH_ERR_INVALID_HANDLE)
+    if !ok {
+        if err == 38u32 { return .Ok([]) }
+        return .Err(err)
+    }
+    let got = std.num.min(port_guest_mem.GuestMemSys.rd_u32(sc.0).to_u64(), want)
+    .Ok(wh_read_raw_vec(sc.0 + 48u64, got))
+}
+
+priv fn wh_file_write_at_ov(
+    h: u64,
+    offset: u64,
+    data: [u8],
+) -> Result<u32, u32> needs { port_guest_mem.GuestMemSys, port_wave_abi.WaveHostSys } {
+    if data.len() > WH_MAX_IO_BYTES { return .Err(WH_ERR_INVALID_PARAMETER) }
+    let .Some(sc) = wh_scratch_alloc(48u64 + data.len()) else { return .Err(WH_ERR_NOT_ENOUGH_MEMORY) }
+    defer wh_scratch_free(sc)
+    let ov = sc.0 + 16u64
+    port_guest_mem.GuestMemSys.zero(sc.0, 48u64)
+    port_guest_mem.GuestMemSys.wr_u32(ov + 16u64, wh_u32(offset))
+    port_guest_mem.GuestMemSys.wr_u32(ov + 20u64, wh_u32(offset >> 32u32))
+    port_guest_mem.GuestMemSys.wr_u64(ov + 24u64, 1u64)
+    if !wh_stage_bytes(sc.0 + 48u64, data) { return .Err(WH_ERR_NOACCESS) }
+    let a: [u64; 5] = [h, sc.0 + 48u64, data.len(), sc.0, ov]
     let (ok, err) = wh_call_fwd_bool(port_wave_abi.WAVE_OP_VFS_WRITE, 0u64, a, WH_ERR_INVALID_HANDLE)
     if ok { .Ok(port_guest_mem.GuestMemSys.rd_u32(sc.0)) } else { .Err(err) }
 }

@@ -36,6 +36,7 @@ priv struct FileMappingObj {
     protect: u32
     writable: bool
     name: Option<str>
+    nt_path: str
 }
 
 priv fn tag_fm_handle(raw: u64) -> u64 {
@@ -102,6 +103,7 @@ priv fn create_file_mapping_impl(
                         protect: eobj.protect
                         writable: eobj.writable
                         name: .None
+                        nt_path: eobj.nt_path.clone()
                     }
                     match (try state.file_mappings.insert(.Other, move obj)) {
                         .Ok(raw) => {
@@ -124,6 +126,7 @@ priv fn create_file_mapping_impl(
     let is_anon = h_file == std.u64.MAX || h_file == 0xFFFF_FFFFu64
     let fd: i32 = -1i32
     let size: u64 = 0u64
+    let nt_path: str = ""
     if is_anon {
         if req_size == 0 {
             set_last_error_raw(ERROR_INVALID_PARAMETER)
@@ -153,13 +156,14 @@ priv fn create_file_mapping_impl(
             set_last_error_raw(ERROR_INVALID_HANDLE)
             return 0
         }
-        let raw_fd: i32 = match nt.handles.get(h_file) {
-            .Some(.File(f)) if !f.is_dir => f.raw_fd
+        let (raw_fd, file_win_path): (i32, str) = match nt.handles.get(h_file) {
+            .Some(.File(f)) if !f.is_dir => (f.raw_fd, f.win_path.clone())
             _ => {
                 set_last_error_raw(ERROR_INVALID_HANDLE)
                 return 0
             }
         }
+        nt_path = win32_ntdll.section_win_path_to_nt_path(file_win_path)
         let dup_fd = match (try port_guest_mem.fd_dup(raw_fd)) {
             .Ok(d) => d
             .Err(_) => {
@@ -210,6 +214,7 @@ priv fn create_file_mapping_impl(
         protect: base_prot
         writable
         name: stored_name.clone()
+        nt_path
     }
     let raw = match (try state.file_mappings.insert(.Other, move obj)) {
         .Ok(r) => r
@@ -305,6 +310,7 @@ priv fn open_file_mapping_impl(
         protect: eobj.protect
         writable: eobj.writable && (desired_access & FM_ACCESS_WRITE) != 0u32
         name: .None
+        nt_path: eobj.nt_path.clone()
     }
     match (try state.file_mappings.insert(.Other, move obj)) {
         .Ok(raw) => {
@@ -479,7 +485,7 @@ pub fn map_view_of_file_ex(
             }
         }
     }
-    if !nt.vm.register_mapped(va, logical_len, host_len, obj.protect, win_prot) {
+    if !nt.vm.register_mapped_with_path(va, logical_len, host_len, obj.protect, win_prot, obj.nt_path) {
         let _ = (try port_guest_mem.vm_free(va, host_len)).is_ok()
         set_last_error_raw(ERROR_INVALID_PARAMETER)
         return 0

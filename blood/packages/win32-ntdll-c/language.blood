@@ -33,6 +33,7 @@ priv struct NlsView {
     size: u64
     generation: u64
     is_local: bool
+    is_mapped: bool
     is_generated: bool
 }
 
@@ -168,6 +169,8 @@ priv fn discard_view(mut st: NtdllCState, v: NlsView) needs { port_guest_mem.Gue
         if st.local_vm_allocs.remove(v.base) is .Some(sz) {
             let _ = (try port_guest_mem.vm_free(v.base, sz)).is_ok()
         }
+    } else if v.is_mapped {
+        let _ = NtdllCHost.vm_unmap_region(v.base)
     } else {
         let _ = NtdllCHost.vm_free_region(v.base)
     }
@@ -183,6 +186,19 @@ priv fn map_readonly_bytes(
         return .Err(if is_generated { STATUS_NO_MEMORY } else { STATUS_UNSUCCESSFUL })
     }
     let .Some(aligned_win) = align_up64(n, 4096u64) else { return .Err(STATUS_NO_MEMORY) }
+    match try NtdllCHost.vm_map_readonly_section(raw) {
+        .Ok(alloc) => return .Ok(NlsView {
+            base: alloc.base
+            size: aligned_win
+            generation: alloc.generation
+            is_local: false
+            is_mapped: true
+            is_generated
+        })
+        .Err(.Unavailable) => {}
+        .Err(.NtStatus(s)) => return .Err(s)
+        .Err(.Win32(c)) => return .Err(if c == 0u32 { STATUS_UNSUCCESSFUL } else { win32_to_ntstatus(c) })
+    }
     match try NtdllCHost.vm_alloc_region(aligned_win, 0u64, true, PAGE_READWRITE_WIN) {
         .Ok(alloc) => {
             if !wr_bytes_checked(alloc.base, raw) {
@@ -199,6 +215,7 @@ priv fn map_readonly_bytes(
                 size: aligned_win
                 generation: alloc.generation
                 is_local: false
+                is_mapped: false
                 is_generated
             })
         }
@@ -223,6 +240,7 @@ priv fn map_readonly_bytes(
                 size: aligned_win
                 generation: gen
                 is_local: true
+                is_mapped: false
                 is_generated
             })
         }

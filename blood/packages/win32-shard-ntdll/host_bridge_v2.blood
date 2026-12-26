@@ -92,6 +92,53 @@ priv fn wh_v2_sh_bump_u64(
     next
 }
 
+// Scalar `(a2, a3) -> (r0, r1)` shared-handle helpers matching `win32-shard-kernel`'s
+// `wb_sh_set` / `wb_sh_get` / `wb_sh_bump_u64` wire contract for `0x574B_*` keys.
+priv fn wh_v2_sh_set_pair(
+    kind: u64,
+    key: u64,
+    val: u64,
+    flags: u64,
+) needs { port_guest_mem.GuestMemSys, port_wave_abi.WaveHostSys } {
+    let req = port_wave_abi.WaveHostReq.for_op(port_wave_abi.WAVE_OP_SHARED_HANDLE_REGISTER)
+    req.a0 = kind
+    req.a1 = key
+    req.a2 = val
+    req.a3 = flags
+    let rep = port_wave_abi.WaveHostRep.zero()
+    let empty_in: [u8; 0] = []
+    let empty_out: [u8; 0] = []
+    let _ = port_wave_abi.host_call_bufs(mut req, mut rep, empty_in, mut empty_out)
+}
+
+priv fn wh_v2_sh_get_pair(
+    kind: u64,
+    key: u64,
+) -> Option<(u64, u64)> needs { port_guest_mem.GuestMemSys, port_wave_abi.WaveHostSys } {
+    let req = port_wave_abi.WaveHostReq.for_op(port_wave_abi.WAVE_OP_SHARED_HANDLE_LOOKUP)
+    req.a0 = kind
+    req.a1 = key
+    let rep = port_wave_abi.WaveHostRep.zero()
+    if port_wave_abi.host_call(mut req, mut rep) == port_wave_abi.WAVE_HOST_OK {
+        .Some((rep.r0, rep.r1))
+    } else {
+        .None
+    }
+}
+
+priv fn wh_v2_sh_bump_scalar(
+    kind: u64,
+    key: u64,
+) -> u64 needs { port_guest_mem.GuestMemSys, port_wave_abi.WaveHostSys } {
+    let cur = match wh_v2_sh_get_pair(kind, key) {
+        .Some((v, _)) => v
+        .None => 0u64
+    }
+    let next = std.u64.wrapping_add(cur, 1u64)
+    wh_v2_sh_set_pair(kind, key, next, 0u64)
+    next
+}
+
 priv fn wh_v2_peer_call_u64(
     caller_slot: u64,
     dll: str,
@@ -248,13 +295,15 @@ priv fn wh_v2_vm_prefetch(
 ) -> i32 needs { port_guest_mem.GuestMemSys, port_wave_abi.WaveHostSys } {
     if !wh_v2_is_self_process(proc_h) { return WH_ST_INVALID_HANDLE }
     if flags != 0u32 { return WH_ST_INVALID_PARAMETER }
-    if count == 0u64 || entries_va == 0u64 || count > 65536u64 { return WH_ST_INVALID_PARAMETER }
-    let .Some(span) = wh_mul64(count, 16u64) else { return WH_ST_INVALID_PARAMETER }
+    if count == 0u64 || count > 65536u64 { return WH_ST_INVALID_PARAMETER_3 }
+    if entries_va == 0u64 { return WH_ST_ACCESS_VIOLATION }
+    let .Some(span) = wh_mul64(count, 16u64) else { return WH_ST_INVALID_PARAMETER_3 }
     if !wh_probe(entries_va, span, false) { return WH_ST_ACCESS_VIOLATION }
     for i in 0u64..count {
         let va = port_guest_mem.GuestMemSys.rd_u64(entries_va + i * 16u64)
         let nb = port_guest_mem.GuestMemSys.rd_u64(entries_va + i * 16u64 + 8u64)
-        if nb > 0u64 && va >= WH_MIN_USER_VA {
+        if nb == 0u64 { return WH_ST_INVALID_PARAMETER_4 }
+        if va >= WH_MIN_USER_VA {
             let _ = wh_probe(va, 1u64, false)
         }
     }
@@ -281,15 +330,18 @@ priv fn wh_v2_heap_lock(
     lock: bool,
 ) -> bool needs { port_guest_mem.GuestMemSys, port_wave_abi.WaveHostSys } {
     if h == 0u64 || !wh_heap_validate(h, 0u32, 0u64) { return false }
-    let cur = wh_v2_sh_get_u64(WH_SHK_HEAP_LOCK, h) ?? 0u64
+    let cur = match wh_v2_sh_get_pair(WH_SHK_HEAP_LOCK, h) {
+        .Some((v, _)) => v
+        .None => 0u64
+    }
     if lock {
-        wh_v2_sh_set_u64(WH_SHK_HEAP_LOCK, h, std.u64.wrapping_add(cur, 1u64))
+        wh_v2_sh_set_pair(WH_SHK_HEAP_LOCK, h, std.u64.wrapping_add(cur, 1u64), 0u64)
         true
     } else if cur == 0u64 {
         true
     } else {
         let next = cur - 1u64
-        if next == 0u64 { wh_shared_remove(WH_SHK_HEAP_LOCK, h) } else { wh_v2_sh_set_u64(WH_SHK_HEAP_LOCK, h, next) }
+        if next == 0u64 { wh_shared_remove(WH_SHK_HEAP_LOCK, h) } else { wh_v2_sh_set_pair(WH_SHK_HEAP_LOCK, h, next, 0u64) }
         true
     }
 }
@@ -304,17 +356,15 @@ priv fn wh_v2_complete_native_file_io(
     sync: bool,
 ) needs { port_guest_mem.GuestMemSys, port_wave_abi.WaveHostSys } {
     if iosb_va >= WH_MIN_USER_VA && wh_probe(iosb_va, 16u64, true) {
-        port_guest_mem.GuestMemSys.wr_u32(iosb_va + 0u64, status)
-        port_guest_mem.GuestMemSys.wr_u32(iosb_va + 4u64, 0u32)
+        // Preserve the 4-byte padding at `+4` on Win64 `IO_STATUS_BLOCK`.
         port_guest_mem.GuestMemSys.wr_u64(iosb_va + 8u64, info)
+        port_guest_mem.GuestMemSys.wr_u32(iosb_va + 0u64, status)
     }
     if event_h != 0u64 && event_h != WH_INVALID_HANDLE {
         let _ = wh_event_set(event_h)
     }
     if !sync && file_h != 0u64 && file_h != WH_INVALID_HANDLE {
-        if wh_v2_sh_get_bytes(WH_SHK_IOCP_BIND, file_h) is .Some(raw) && raw.len() >= 16u64 {
-            let port_h = wh_rd_u64_le(raw.view_of(), 0u64) ?? 0u64
-            let key = wh_rd_u64_le(raw.view_of(), 8u64) ?? 0u64
+        if wh_v2_sh_get_pair(WH_SHK_IOCP_BIND, file_h) is .Some((port_h, key)) {
             if port_h != 0u64 {
                 let a: [u64; 4] = [port_h, wh_u32(info).to_u64(), key, apc_ctx]
                 let _ = wh_call_fwd(port_wave_abi.WAVE_OP_IOCP_OP, 1u64, a)
@@ -574,7 +624,12 @@ priv fn wh_v2_sd_private_modify(
 priv fn wh_v2_sd_private_destroy(
     slot: u64,
 ) -> u32 needs { port_guest_mem.GuestMemSys, port_wave_abi.WaveHostSys } {
-    let a: [u64; 1] = [slot]
+    if slot == 0u64 || !wh_probe(slot, 8u64, false) { return WH_ERR_NOACCESS }
+    let .Some(sc) = wh_scratch_alloc(8u64) else { return WH_ERR_NOT_ENOUGH_MEMORY }
+    defer wh_scratch_free(sc)
+    // `DestroyPrivateObjectSecurity` clears `*slot`; `RtlDeleteSecurityObject` must preserve it.
+    port_guest_mem.GuestMemSys.wr_u64(sc.0, port_guest_mem.GuestMemSys.rd_u64(slot))
+    let a: [u64; 1] = [sc.0]
     let (ok, err) = wh_call_fwd_bool(port_wave_abi.WAVE_OP_SEC_DESCRIPTOR_OP, 15u64, a, WH_ERR_NOT_SUPPORTED)
     if ok { 0u32 } else { err }
 }
@@ -777,12 +832,15 @@ priv fn wh_v2_set_search_path_mode(
         return WH_ERR_NOT_SUPPORTED
     }
     if r0 == 0u64 { return wh_last_err_or(WH_ERR_INVALID_PARAMETER) }
-    wh_v2_sh_set_u64(WH_SHK_SEARCH_MODE, 0u64, flags.to_u64())
+    wh_v2_sh_set_pair(WH_SHK_SEARCH_MODE, 0u64, flags.to_u64(), 0u64)
     0u32
 }
 
 priv fn wh_v2_search_path_safe_mode() -> bool needs { port_guest_mem.GuestMemSys, port_wave_abi.WaveHostSys } {
-    let cur = wh_v2_sh_get_u64(WH_SHK_SEARCH_MODE, 0u64) ?? 1u64
+    let cur = match wh_v2_sh_get_pair(WH_SHK_SEARCH_MODE, 0u64) {
+        .Some((v, _)) => v
+        .None => 1u64
+    }
     (cur & 1u64) != 0u64
 }
 

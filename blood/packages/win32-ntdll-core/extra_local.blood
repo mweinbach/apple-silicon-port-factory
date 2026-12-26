@@ -348,11 +348,7 @@ pub fn record_guest_backtrace(mut st: NtdllCoreState, frames: [u64]) -> u16 need
     index
 }
 
-pub fn rtl_query_process_back_trace_information(st: NtdllCoreState, buffer: u64) -> i32 needs { NtdllCoreHost } {
-    if buffer == 0u64 { return STATUS_INVALID_PARAMETER }
-    let .Some(owner) = NtdllCoreHost.debug_buffer_lookup_owner(buffer) else {
-        return STATUS_INVALID_PARAMETER
-    }
+pub fn serialize_backtraces(st: NtdllCoreState) -> Vec<u8> {
     let count = st.backtraces.len()
     let raw_bytes = BT_HEADER_BYTES + count * BT_ENTRY_BYTES
     let committed = if count == 0u64 {
@@ -375,6 +371,15 @@ pub fn rtl_query_process_back_trace_information(st: NtdllCoreState, buffer: u64)
             buf.push_u64_le(e.frames[j])
         }
     }
+    std.bytes.Bytes.into_vec(move buf)
+}
+
+pub fn rtl_query_process_back_trace_information(st: NtdllCoreState, buffer: u64) -> i32 needs { NtdllCoreHost } {
+    if buffer == 0u64 { return STATUS_INVALID_PARAMETER }
+    let .Some(owner) = NtdllCoreHost.debug_buffer_lookup_owner(buffer) else {
+        return STATUS_INVALID_PARAMETER
+    }
+    let buf = serialize_backtraces(st)
     let pid = NtdllCoreHost.current_pid().to_u64()
     NtdllCoreHost.debug_buffer_publish_backtraces(buffer, owner, pid, buf.view_of())
 }

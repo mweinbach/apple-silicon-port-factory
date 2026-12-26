@@ -71,6 +71,12 @@ pub fn try_dispatch_unlocked(
     match id {
         126u32 => .Handled(nt_u64(rtl_enum_process_heaps(a.rcx, a.rdx)))
         134u32 => rtl_flush_secure_memory_cache_unlocked(a.rcx, a.rdx)
+        // Stateless threadpool queries/mutators (avoid 0x1C BUSY when `TpAllocIoCompletion`
+        // calls `kernel32!CreateThreadpoolIo` -> `TpQueryPoolStackInformation`).
+        215u32 => .Handled(nt_u64(NtdllCoreHost.tp_callback_may_run_long(a.rcx)))
+        216u32 => .Handled(nt_u64(NtdllCoreHost.tp_pool_stack_info(a.rcx, a.rdx, false)))
+        217u32 => .Handled(nt_u64(tp_set_pool_min_threads(a.rcx, a.u32(1u64))))
+        218u32 => .Handled(nt_u64(NtdllCoreHost.tp_pool_stack_info(a.rcx, a.rdx, true)))
         _ => .Fallback
     }
 }

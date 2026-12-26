@@ -396,14 +396,273 @@ priv fn rtl_query_registry_values_unlocked(
     if unavailable { .StateUnavailable } else { .Handled(ret_u32(final_status)) }
 }
 
-/// Dispatch callback-invoking exports and `NtUserPfn` thunks in `win32_ntdll_c`
-/// without holding `SLOT_NTDLL_C` state across guest callbacks.
+priv const LPC_WAIT_CAP_MS: u64 = 5_000u64
+
+@derive(Copy, Eq)
+priv struct LpcWaitClock {
+    active: bool
+    start_ms: u32
+    span_ms: u64
+    iters: u32
+}
+
+priv fn lpc_wait_clock_new(timeout_100ns: Option<u64>) -> LpcWaitClock needs { NtdllCHost } {
+    let .Some(now) = NtdllCHost.tick_count_ms() else {
+        return LpcWaitClock { active: false, start_ms: 0u32, span_ms: 0u64, iters: 0u32 }
+    }
+    let span = match timeout_100ns {
+        .None => LPC_WAIT_CAP_MS
+        .Some(v) => {
+            if v == 0u64 { 0u64 } else { std.num.min((v + 9_999u64) / 10_000u64, LPC_WAIT_CAP_MS) }
+        }
+    }
+    LpcWaitClock { active: span > 0u64, start_ms: now, span_ms: span, iters: 0u32 }
+}
+
+priv fn lpc_wait_expired(mut clk: LpcWaitClock) -> bool needs { NtdllCHost } {
+    if !clk.active || clk.iters >= 5_000u32 { return true }
+    let .Some(now) = NtdllCHost.tick_count_ms() else { return true }
+    if std.u32.wrapping_sub(now, clk.start_ms).to_u64() >= clk.span_ms { return true }
+    clk.iters += 1u32
+    false
+}
+
+priv fn lpc_take_leased() -> Option<NtdllCState> needs { NtdllCHost, NtdllCStateLease } {
+    for i in 0u32..200u32 {
+        if NtdllCStateLease.take() is .Some(st) { return .Some(move st) }
+        if i == 0u32 && NtdllCHost.tick_count_ms().is_none() { return .None }
+        NtdllCHost.sleep_ms(1u32)
+    }
+    .None
+}
+
+priv fn lpc_wait_reply_leased(
+    id: u32,
+    timeout_100ns: Option<u64>,
+) -> Option<Result<Vec<u8>, u32>> needs { NtdllCHost, NtdllCStateLease } {
+    let clk = lpc_wait_clock_new(timeout_100ns)
+    while true {
+        let .Some(st) = lpc_take_leased() else { return .None }
+        if lpc_poll_reply(mut st, id) is .Some(res) {
+            NtdllCStateLease.put(move st)
+            return .Some(move res)
+        }
+        if lpc_wait_expired(mut clk) {
+            let res = lpc_wait_reply_now(mut st, id)
+            NtdllCStateLease.put(move st)
+            return .Some(move res)
+        }
+        NtdllCStateLease.put(move st)
+        NtdllCHost.sleep_ms(1u32)
+    }
+    .Some(.Err(STATUS_TIMEOUT))
+}
+
+priv fn lpc_legacy_connect_unlocked(
+    out_va: u64,
+    name_va: u64,
+    qos_va: u64,
+    client_view: u64,
+    required_sid: u64,
+    server_view: u64,
+    max_va: u64,
+    info_va: u64,
+    len_va: u64,
+) -> NtdllCUnlockedResult needs { port_guest_mem.GuestMemSys, NtdllCHost, NtdllCStateLease } {
+    let .Some(st0) = lpc_take_leased() else { return .StateUnavailable }
+    let begun = lpc_legacy_connect_begin(mut st0, out_va, name_va, qos_va, client_view, required_sid, server_view, max_va, info_va, len_va)
+    NtdllCStateLease.put(move st0)
+    let (id, cap) = match begun {
+        .Ok(v) => v
+        .Err(e) => return .Handled(ret_u32(e))
+    }
+    let .Some(waited) = lpc_wait_reply_leased(id, .None) else { return .StateUnavailable }
+    let resp = match waited {
+        .Ok(r) => move r
+        .Err(e) => return .Handled(ret_u32(e))
+    }
+    let .Some(st1) = lpc_take_leased() else { return .StateUnavailable }
+    let rc = lpc_legacy_connect_finish(mut st1, id, cap, out_va, max_va, info_va, len_va, resp.view_of())
+    NtdllCStateLease.put(move st1)
+    .Handled(ret_u32(rc))
+}
+
+priv fn lpc_alpc_connect_unlocked(
+    out_va: u64,
+    name_va: u64,
+    attrs_va: u64,
+    port_attrs_va: u64,
+    flags: u32,
+    required_sid: u64,
+    msg_va: u64,
+    len_va: u64,
+    send_attrs_va: u64,
+    recv_attrs_va: u64,
+    timeout_va: u64,
+) -> NtdllCUnlockedResult needs { port_guest_mem.GuestMemSys, NtdllCHost, NtdllCStateLease } {
+    let .Some(st0) = lpc_take_leased() else { return .StateUnavailable }
+    let begun = lpc_alpc_connect_begin(mut st0, out_va, name_va, attrs_va, port_attrs_va, flags, required_sid, msg_va, len_va, send_attrs_va, recv_attrs_va, timeout_va)
+    NtdllCStateLease.put(move st0)
+    let p = match begun {
+        .Ok(v) => v
+        .Err(e) => return .Handled(ret_u32(e))
+    }
+    let .Some(waited) = lpc_wait_reply_leased(p.id, p.timeout) else { return .StateUnavailable }
+    let resp = match waited {
+        .Ok(r) => move r
+        .Err(e) => return .Handled(ret_u32(e))
+    }
+    let .Some(st1) = lpc_take_leased() else { return .StateUnavailable }
+    let rc = lpc_alpc_connect_finish(mut st1, p, out_va, resp.view_of())
+    NtdllCStateLease.put(move st1)
+    .Handled(ret_u32(rc))
+}
+
+priv fn lpc_listen_unlocked(
+    handle: u64,
+    conn_req_va: u64,
+) -> NtdllCUnlockedResult needs { port_guest_mem.GuestMemSys, NtdllCHost, NtdllCStateLease } {
+    let clk = lpc_wait_clock_new(.None)
+    while true {
+        let .Some(st) = lpc_take_leased() else { return .StateUnavailable }
+        let rc = nt_listen_port(mut st, handle, conn_req_va)
+        NtdllCStateLease.put(move st)
+        if rc != STATUS_TIMEOUT || lpc_wait_expired(mut clk) {
+            return .Handled(ret_u32(rc))
+        }
+        NtdllCHost.sleep_ms(1u32)
+    }
+    .Handled(ret_u32(STATUS_TIMEOUT))
+}
+
+priv fn lpc_reply_wait_receive_unlocked(
+    handle: u64,
+    ctx_va: u64,
+    answer_va: u64,
+    msg_va: u64,
+    timeout_va: u64,
+) -> NtdllCUnlockedResult needs { port_guest_mem.GuestMemSys, NtdllCHost, NtdllCStateLease } {
+    let timeout = match checked_wait_timeout_100ns(timeout_va) {
+        .Ok(t) => t
+        .Err(e) => {
+            // Preserve handle-validation error precedence on attempt 0.
+            let .Some(st) = lpc_take_leased() else { return .StateUnavailable }
+            let rc = nt_reply_wait_receive_port_ex(mut st, handle, ctx_va, answer_va, msg_va, timeout_va)
+            NtdllCStateLease.put(move st)
+            return .Handled(ret_u32(if rc != STATUS_SUCCESS { rc } else { e }))
+        }
+    }
+    let clk = lpc_wait_clock_new(timeout)
+    let first = true
+    while true {
+        let .Some(st) = lpc_take_leased() else { return .StateUnavailable }
+        let ans = if first { answer_va } else { 0u64 }
+        let rc = nt_reply_wait_receive_port_ex(mut st, handle, ctx_va, ans, msg_va, 0u64)
+        NtdllCStateLease.put(move st)
+        first = false
+        if rc != STATUS_TIMEOUT || lpc_wait_expired(mut clk) {
+            return .Handled(ret_u32(rc))
+        }
+        NtdllCHost.sleep_ms(1u32)
+    }
+    .Handled(ret_u32(STATUS_TIMEOUT))
+}
+
+priv fn lpc_request_wait_reply_unlocked(
+    handle: u64,
+    req_va: u64,
+    resp_va: u64,
+) -> NtdllCUnlockedResult needs { port_guest_mem.GuestMemSys, NtdllCHost, NtdllCStateLease } {
+    let .Some(st0) = lpc_take_leased() else { return .StateUnavailable }
+    let begun = lpc_request_sync_begin(mut st0, handle, req_va, resp_va)
+    NtdllCStateLease.put(move st0)
+    let (id, out) = match begun {
+        .Ok(v) => v
+        .Err(e) => return .Handled(ret_u32(e))
+    }
+    let .Some(waited) = lpc_wait_reply_leased(id, .None) else { return .StateUnavailable }
+    let rc = match waited {
+        .Err(e) => e
+        .Ok(resp) => match lpc_out_publish(out, resp.view_of(), 0u64) {
+            .Ok(()) => STATUS_SUCCESS
+            .Err(e) => e
+        }
+    }
+    .Handled(ret_u32(rc))
+}
+
+priv fn lpc_alpc_swr_unlocked(
+    handle: u64,
+    flags: u32,
+    send_msg_va: u64,
+    send_attrs_va: u64,
+    recv_msg_va: u64,
+    len_va: u64,
+    recv_attrs_va: u64,
+    timeout_va: u64,
+) -> NtdllCUnlockedResult needs { port_guest_mem.GuestMemSys, NtdllCHost, NtdllCStateLease } {
+    if (flags & ALPC_SYNC_REQUEST) != 0u32 {
+        let .Some(st0) = lpc_take_leased() else { return .StateUnavailable }
+        let begun = lpc_alpc_sync_begin(mut st0, handle, flags, send_msg_va, send_attrs_va, recv_msg_va, len_va, recv_attrs_va, timeout_va)
+        NtdllCStateLease.put(move st0)
+        let (id, out, timeout) = match begun {
+            .Ok(v) => v
+            .Err(e) => return .Handled(ret_u32(e))
+        }
+        let .Some(waited) = lpc_wait_reply_leased(id, timeout) else { return .StateUnavailable }
+        let rc = match waited {
+            .Err(e) => e
+            .Ok(resp) => match lpc_out_publish(out, resp.view_of(), 0u64) {
+                .Ok(()) => STATUS_SUCCESS
+                .Err(e) => e
+            }
+        }
+        return .Handled(ret_u32(rc))
+    }
+    let timeout = match checked_wait_timeout_100ns(timeout_va) {
+        .Ok(t) => t
+        .Err(e) => {
+            let .Some(st) = lpc_take_leased() else { return .StateUnavailable }
+            let rc = nt_alpc_send_wait_receive_port(mut st, handle, flags, send_msg_va, send_attrs_va, recv_msg_va, len_va, recv_attrs_va, timeout_va)
+            NtdllCStateLease.put(move st)
+            return .Handled(ret_u32(if rc != STATUS_SUCCESS { rc } else { e }))
+        }
+    }
+    let clk = lpc_wait_clock_new(timeout)
+    let first = true
+    while true {
+        let .Some(st) = lpc_take_leased() else { return .StateUnavailable }
+        let rc = if first {
+            nt_alpc_send_wait_receive_port(mut st, handle, flags, send_msg_va, send_attrs_va, recv_msg_va, len_va, recv_attrs_va, 0u64)
+        } else {
+            nt_alpc_send_wait_receive_port(mut st, handle, flags & ALPC_WAIT_USER_MODE, 0u64, 0u64, recv_msg_va, len_va, recv_attrs_va, 0u64)
+        }
+        NtdllCStateLease.put(move st)
+        first = false
+        if rc != STATUS_TIMEOUT || lpc_wait_expired(mut clk) {
+            return .Handled(ret_u32(rc))
+        }
+        NtdllCHost.sleep_ms(1u32)
+    }
+    .Handled(ret_u32(STATUS_TIMEOUT))
+}
+
+/// Dispatch callback-invoking exports, blocking LPC/ALPC waits, and `NtUserPfn`
+/// thunks in `win32_ntdll_c` without holding `SLOT_NTDLL_C` across sleeps or callbacks.
 pub fn try_dispatch_unlocked(
     va: u64,
     a: Win64Args,
 ) -> NtdllCUnlockedResult needs { port_guest_mem.GuestMemSys, NtdllCHost, NtdllCStateLease } {
     if export_id_from_va_at(DISPATCH_BASE, DISPATCH_STRIDE, va) is .Some(id) {
         return match id {
+            5u32 => lpc_alpc_connect_unlocked(a.rcx, a.rdx, a.r8, a.r9, a.u32(4u64), a.arg(5u64), a.arg(6u64), a.arg(7u64), a.arg(8u64), a.arg(9u64), a.arg(10u64))
+            9u32 => lpc_alpc_swr_unlocked(a.rcx, a.u32(1u64), a.r8, a.r9, a.arg(4u64), a.arg(5u64), a.arg(6u64), a.arg(7u64))
+            13u32 => lpc_legacy_connect_unlocked(a.rcx, a.rdx, a.r8, a.r9, 0u64, a.arg(4u64), a.arg(5u64), a.arg(6u64), a.arg(7u64))
+            27u32 => lpc_listen_unlocked(a.rcx, a.rdx)
+            48u32 => lpc_reply_wait_receive_unlocked(a.rcx, a.rdx, a.r8, a.r9, 0u64)
+            49u32 => lpc_reply_wait_receive_unlocked(a.rcx, a.rdx, a.r8, a.r9, a.arg(4u64))
+            50u32 => lpc_request_wait_reply_unlocked(a.rcx, a.rdx, a.r8)
+            51u32 => lpc_legacy_connect_unlocked(a.rcx, a.rdx, a.r8, a.r9, a.arg(4u64), a.arg(5u64), a.arg(6u64), a.arg(7u64), a.arg(8u64))
             62u32 => ntuser_route_unlocked(false, 4u32, a.rcx, a.u32(1u64), a.r8, a.r9)
             63u32 => ntuser_route_unlocked(true, 4u32, a.rcx, a.u32(1u64), a.r8, a.r9)
             64u32 => ntuser_route_unlocked(false, 10u32, a.rcx, a.u32(1u64), a.r8, a.r9)

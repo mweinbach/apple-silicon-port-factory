@@ -38,6 +38,9 @@ pub struct CompletionState {
     pub port_handles: Map<u64, IocpHandle>
     pub reserves: Map<u64, ReserveObj>
     priv named: Map<str, u32>
+    // Side FIFO preserving full NTSTATUS and 64-bit byte counts for host IOCPs
+    // (Win32 `PostQueuedCompletionStatus` drops `internal_status` and truncates bytes to `u32`).
+    priv host_pending: Map<u64, Vec<HostIocpPacket>>
 }
 
 pub fn completion_state_new() -> CompletionState {
@@ -47,6 +50,7 @@ pub fn completion_state_new() -> CompletionState {
         port_handles: Map.new()
         reserves: Map.new()
         named: Map.new()
+        host_pending: Map.new()
     }
 }
 
@@ -63,6 +67,7 @@ priv fn completion_find_named(st: NtdllCState, name: str, ignore_case: bool) -> 
 }
 
 pub fn completion_close_handle(mut st: NtdllCState, handle: u64) -> bool {
+    let _ = st.completion.host_pending.remove(handle)
     if (handle & HANDLE_KIND_MASK) == HANDLE_PREFIX_RESERVE {
         return st.completion.reserves.remove(handle).is_some()
     }
@@ -144,6 +149,9 @@ priv fn completion_connect(
             if status != STATUS_SUCCESS && status != STATUS_OBJECT_NAME_EXISTS {
                 return status
             }
+            if create && status == STATUS_SUCCESS {
+                let _ = st.completion.host_pending.remove(hh)
+            }
             if !wr_u64_checked(out_va, hh) {
                 NtdllCHost.close_handle(hh)
                 return STATUS_ACCESS_VIOLATION
@@ -176,6 +184,9 @@ priv fn completion_connect(
         let (hh, status) = res
         if status != STATUS_SUCCESS && status != STATUS_OBJECT_NAME_EXISTS {
             return status
+        }
+        if create && status == STATUS_SUCCESS {
+            let _ = st.completion.host_pending.remove(hh)
         }
         if !wr_u64_checked(out_va, hh) {
             NtdllCHost.close_handle(hh)
@@ -307,9 +318,44 @@ priv fn completion_post(
         return STATUS_SUCCESS
     }
     if NtdllCHost.host_iocp_post(handle, pkt) is .Some(rc) {
+        if rc == STATUS_SUCCESS {
+            let pending: Vec<HostIocpPacket> = st.completion.host_pending.remove(handle) ?? []
+            pending.push(pkt)
+            st.completion.host_pending.insert(handle, move pending)
+        }
         return rc
     }
     invalid_or_mismatch_handle(st, handle)
+}
+
+priv fn completion_reconcile_host_packet(
+    mut st: NtdllCState,
+    handle: u64,
+    pkt: HostIocpPacket,
+) -> HostIocpPacket {
+    let .Some(pending) = st.completion.host_pending.remove(handle) else { return pkt }
+    let lo = pkt.bytes & 0xFFFF_FFFFu64
+    let found: Option<u64> = .None
+    for i in 0u64..pending.len() {
+        let q = pending[i]
+        if q.key == pkt.key && q.overlapped == pkt.overlapped && (q.bytes & 0xFFFF_FFFFu64) == lo {
+            found = .Some(i)
+            break
+        }
+    }
+    let .Some(idx) = found else {
+        st.completion.host_pending.insert(handle, move pending)
+        return pkt
+    }
+    let matched = pending[idx]
+    if idx + 1u64 < pending.len() {
+        let rest: Vec<HostIocpPacket> = Vec.with_capacity(pending.len() - idx - 1u64)
+        for i in (idx + 1u64)..pending.len() {
+            rest.push(pending[i])
+        }
+        st.completion.host_pending.insert(handle, move rest)
+    }
+    matched
 }
 
 pub fn nt_set_io_completion(
@@ -399,7 +445,7 @@ pub fn nt_remove_io_completion_ex(
                     completed = pkts.len().to_u32()
                     let entry = zero_vec(32u64)
                     for i in 0u64..pkts.len() {
-                        let p = pkts[i]
+                        let p = completion_reconcile_host_packet(mut st, handle, pkts[i])
                         vec_put_u64_le(mut entry, 0u64, p.key)
                         vec_put_u64_le(mut entry, 8u64, p.overlapped)
                         vec_put_u64_le(mut entry, 16u64, p.internal_status)
@@ -430,7 +476,7 @@ pub fn nt_remove_io_completion_ex(
                     completed = pkts.len().to_u32()
                     let entry = zero_vec(32u64)
                     for i in 0u64..pkts.len() {
-                        let p = pkts[i]
+                        let p = completion_reconcile_host_packet(mut st, handle, pkts[i])
                         vec_put_u64_le(mut entry, 0u64, p.key)
                         vec_put_u64_le(mut entry, 8u64, p.overlapped)
                         vec_put_u64_le(mut entry, 16u64, p.internal_status)
