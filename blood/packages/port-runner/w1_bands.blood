@@ -98,27 +98,33 @@ priv fn append_wsock32_mapper_exports(mut lists: Map<str, Vec<port_builtin_pe.Im
 priv fn append_d3dcompiler_legacy_mapper_exports(
     mut lists: Map<str, Vec<port_builtin_pe.ImageExport>>,
 ) {
-    let reflect_va = win32_d3dcompiler.DISPATCH_BASE
-        + win32_d3dcompiler.EXP_D3D_REFLECT.to_u64() * BAND_STRIDE
-    for dll in [
-        "d3dcompiler_33.dll",
-        "d3dcompiler_34.dll",
-        "d3dcompiler_35.dll",
-        "d3dcompiler_36.dll",
-        "d3dcompiler_37.dll",
-        "d3dcompiler_38.dll",
-        "d3dcompiler_39.dll",
-    ] {
-        append_builtin_export(mut lists, dll, port_builtin_pe.ImageExport.code("D3DReflectCode", reflect_va))
+    let code_dlls: [(str, u32); 7] = [
+        ("d3dcompiler_33.dll", 33u32),
+        ("d3dcompiler_34.dll", 34u32),
+        ("d3dcompiler_35.dll", 35u32),
+        ("d3dcompiler_36.dll", 36u32),
+        ("d3dcompiler_37.dll", 37u32),
+        ("d3dcompiler_38.dll", 38u32),
+        ("d3dcompiler_39.dll", 39u32),
+    ]
+    for entry in code_dlls {
+        let va = win32_d3dcompiler.versioned_reflect_token_at(
+            win32_d3dcompiler.DISPATCH_BASE, BAND_STRIDE, entry.1,
+        )
+        append_builtin_export(mut lists, entry.0, port_builtin_pe.ImageExport.code("D3DReflectCode", va))
     }
-    for dll in [
-        "d3dcompiler_40.dll",
-        "d3dcompiler_41.dll",
-        "d3dcompiler_42.dll",
-        "d3dcompiler_43.dll",
-        "d3dcompiler_46.dll",
-    ] {
-        append_builtin_export(mut lists, dll, port_builtin_pe.ImageExport.code("D3DReflect", reflect_va))
+    let ref_dlls: [(str, u32); 5] = [
+        ("d3dcompiler_40.dll", 40u32),
+        ("d3dcompiler_41.dll", 41u32),
+        ("d3dcompiler_42.dll", 42u32),
+        ("d3dcompiler_43.dll", 43u32),
+        ("d3dcompiler_46.dll", 46u32),
+    ]
+    for entry in ref_dlls {
+        let va = win32_d3dcompiler.versioned_reflect_token_at(
+            win32_d3dcompiler.DISPATCH_BASE, BAND_STRIDE, entry.1,
+        )
+        append_builtin_export(mut lists, entry.0, port_builtin_pe.ImageExport.code("D3DReflect", va))
     }
 }
 
@@ -150,8 +156,7 @@ priv fn append_d3dx_legacy_mapper_exports(
         "D3DX10CreateEffectFromResourceA",
         "D3DX10CreateEffectFromResourceW",
     ] {
-        if win32_d3dx.export_id_by_name(name) is .Some(id) {
-            let va = win32_d3dx.DISPATCH_BASE + id.to_u64() * BAND_STRIDE
+        if win32_d3dx.d3dx10_legacy_effect_token_at(win32_d3dx.DISPATCH_BASE, BAND_STRIDE, name) is .Some(va) {
             append_builtin_export(mut lists, "d3dx10_37.dll", port_builtin_pe.ImageExport.code(name, va))
         }
     }

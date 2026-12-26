@@ -32,6 +32,7 @@ namespace win32_vulkan_compute_ext
 //   +0x158: u64 vk_last_stipple_factor
 //   +0x160: u64 native_kernel_patched_ptr_seen
 //   +0x168: u32 cb_clobber_last_error
+//   +0x16C: u32 vk_shared_swapchain_unsupported
 
 priv layer MockHost(sv: u64): VulkanComputeExtHost needs { port_guest_mem.GuestMemSys } {
     fn vk_is_available() -> bool { rd_u32(sv + 0x00u64) != 0u32 }
@@ -39,6 +40,11 @@ priv layer MockHost(sv: u64): VulkanComputeExtHost needs { port_guest_mem.GuestM
     fn vk_is_valid_device(device: u64) -> bool {
         let valid = rd_u64(sv + 0x08u64)
         valid != 0u64 && device == valid
+    }
+    fn vk_is_device_proc_supported(device: u64, name: str) -> bool {
+        if device == 0u64 || rd_u32(sv + 0x00u64) == 0u32 { return false }
+        if name == "vkCreateSharedSwapchainsKHR" && rd_u32(sv + 0x16Cu64) != 0u32 { return false }
+        true
     }
     fn vk_cmd_call(
         name: str,
@@ -900,7 +906,10 @@ test "vulkan display swapchain push descriptor2 and opencl extended edge cases" 
             assert rd_u32(caps_va) == 7u32 && rd_u32(caps_va + 64u64) == 99u32
             let sc_ci = bp + 0x300u64
             wr_u32(sc_ci, VK_STYPE_SWAPCHAIN_CREATE_INFO_KHR)
-            wr_u64(sc_ci + 24u64, 0u64) // null surface rejected
+            wr_u64(sc_ci + 24u64, 0u64) // null surface rejected when extension is present
+            wr_u32(sv + 0x16Cu64, 1u32)
+            assert as_i32(call_export(mut st, VULKAN_DLL, "vkCreateSharedSwapchainsKHR", Win64Args.from_host_call(1u64, 1u64, sc_ci, 0u64, rsp))) == VK_ERROR_EXTENSION_NOT_PRESENT
+            wr_u32(sv + 0x16Cu64, 0u32)
             assert as_i32(call_export(mut st, VULKAN_DLL, "vkCreateSharedSwapchainsKHR", Win64Args.from_host_call(1u64, 1u64, sc_ci, 0u64, rsp))) == VK_ERROR_INITIALIZATION_FAILED
             wr_u64(sc_ci + 24u64, 0x55u64)
             assert as_i32(call_export(mut st, VULKAN_DLL, "vkCreateSharedSwapchainsKHR", Win64Args.from_host_call(1u64, 1u64, sc_ci, 0u64, rsp))) == VK_SUCCESS

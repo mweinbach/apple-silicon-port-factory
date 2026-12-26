@@ -59,6 +59,28 @@ priv fn vk_forward_cmd(
     vk_missing_status()
 }
 
+priv fn vk_device_proc_present(
+    device: u64,
+    name: str,
+) -> bool needs { port_guest_mem.GuestMemSys, port_wave_abi.WaveHostSys } {
+    if device == 0u64 {
+        return false
+    }
+    let .Some(va) = wh_resolve_other(VK_SELF_SLOT, VK_DLL, "vkGetDeviceProcAddr") else {
+        return false
+    }
+    let .Some(sc) = wh_scratch_alloc(96u64) else { return false }
+    defer wh_scratch_free(sc)
+    if !wh_stage_cstr(sc.addr, sc.size, name) {
+        return false
+    }
+    let a: [u64; 2] = [device, sc.addr]
+    let saved = wh_last_err()
+    let r = wh_call_va(va, a) ?? 0u64
+    wh_set_last_err(saved)
+    r != 0u64
+}
+
 priv layer WaveVulkanComputeExtHost: win32_vulkan_compute_ext.VulkanComputeExtHost needs {
     port_guest_mem.GuestMemSys,
     port_wave_abi.WaveHostSys,
@@ -72,22 +94,11 @@ priv layer WaveVulkanComputeExtHost: win32_vulkan_compute_ext.VulkanComputeExtHo
     }
 
     fn vk_is_valid_device(device: u64) -> bool {
-        if device == 0u64 {
-            return false
-        }
-        let .Some(va) = wh_resolve_other(VK_SELF_SLOT, VK_DLL, "vkGetDeviceProcAddr") else {
-            return false
-        }
-        let .Some(sc) = wh_scratch_alloc(64u64) else { return false }
-        defer wh_scratch_free(sc)
-        if !wh_stage_cstr(sc.addr, sc.size, "vkDeviceWaitIdle") {
-            return false
-        }
-        let a: [u64; 2] = [device, sc.addr]
-        let saved = wh_last_err()
-        let r = wh_call_va(va, a) ?? 0u64
-        wh_set_last_err(saved)
-        r != 0u64
+        vk_device_proc_present(device, "vkDeviceWaitIdle")
+    }
+
+    fn vk_is_device_proc_supported(device: u64, name: str) -> bool {
+        vk_device_proc_present(device, name)
     }
 
     fn vk_cmd_call(

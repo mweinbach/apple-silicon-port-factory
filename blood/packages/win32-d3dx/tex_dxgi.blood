@@ -443,6 +443,7 @@ priv struct ThreadPumpObj {
     header_va: u64
     refcount: u32
     items: Vec<ThreadPumpWorkItem>
+    effect_items: Vec<Effect10WorkItem>
 }
 
 priv struct TexAsyncProcObj {
@@ -705,7 +706,7 @@ priv fn dxgi_create_thread_pump_unlocked(a: Win64Args) -> D3dxUnlockedResult nee
         D3dxStateLease.put(move st)
         return .Handled(DispatchResult.ok_hr(E_OUTOFMEMORY))
     }
-    st.ext.thread_pumps.push(.Some(ThreadPumpObj { header_va: hdr, refcount: 1u32, items: Vec.new() }))
+    st.ext.thread_pumps.push(.Some(ThreadPumpObj { header_va: hdr, refcount: 1u32, items: Vec.new(), effect_items: Vec.new() }))
     st.ext.ext_objects.insert(hdr, .ThreadPump(idx))
     D3dxStateLease.put(move st)
     let _ = guest_wr_u64(pp, hdr)
@@ -738,6 +739,16 @@ priv fn thread_pump_drain_unlocked(this_va: u64, limit: u64, execute: bool) -> D
             pobj.items.push(move item)
         }
     }
+    let taken_eff = std.mem.replace(mut pobj.effect_items, Vec.new())
+    let eff_batch: Vec<Effect10WorkItem> = Vec.new()
+    for eitem in move taken_eff {
+        if count < limit {
+            eff_batch.push(move eitem)
+            count += 1u64
+        } else {
+            pobj.effect_items.push(move eitem)
+        }
+    }
     let _ = (try st.ext.thread_pumps.replace(idx.to_u64(), .Some(move pobj))).is_ok()
     D3dxStateLease.put(move st)
     let empty: [u64; 0] = []
@@ -746,6 +757,9 @@ priv fn thread_pump_drain_unlocked(this_va: u64, limit: u64, execute: bool) -> D
             let _ = dxgi_upload_decoded(item.dev_va, item.is_d3d11, item.is_srv, item.img, item.req_mips, item.mip_filter, item.info_va, item.pp_out, item.p_hr)
         }
         let _ = d3dx_call_com(item.dev_va, 2u64, empty)
+    }
+    for eitem in move eff_batch {
+        eff10_run_pump_item_unlocked(eitem, execute)
     }
     .Handled(DispatchResult.ok_hr(S_OK))
 }
@@ -767,6 +781,7 @@ priv fn thread_pump_dispatch_unlocked(slot: u64, a: Win64Args) -> D3dxUnlockedRe
         return .Handled(DispatchResult.ok_u64(0u64))
     }
     let drop_items: Vec<ThreadPumpWorkItem> = Vec.new()
+    let drop_eff: Vec<Effect10WorkItem> = Vec.new()
     let res = match slot {
         0u64 => {
             let hr = if init_req_out_ptr(a.r8) && guest_read_guid(a.rdx) == .Some(IID_IUnknown) {
@@ -791,13 +806,14 @@ priv fn thread_pump_dispatch_unlocked(slot: u64, a: Win64Args) -> D3dxUnlockedRe
                 DispatchResult.ok_u64(rc)
             } else {
                 drop_items = std.mem.replace(mut pobj.items, Vec.new())
+                drop_eff = std.mem.replace(mut pobj.effect_items, Vec.new())
                 let _ = st.ext.ext_objects.remove(this_va)
                 poison_and_free_header(mut st, this_va)
                 DispatchResult.ok_u64(0u64)
             }
         }
         4u64 => {
-            let n = pobj.items.len()
+            let n = pobj.items.len() + pobj.effect_items.len()
             let _ = (try st.ext.thread_pumps.replace(idx.to_u64(), .Some(move pobj))).is_ok()
             DispatchResult.ok_u64(n)
         }
@@ -809,6 +825,7 @@ priv fn thread_pump_dispatch_unlocked(slot: u64, a: Win64Args) -> D3dxUnlockedRe
     D3dxStateLease.put(move st)
     let empty: [u64; 0] = []
     for item in move drop_items { let _ = d3dx_call_com(item.dev_va, 2u64, empty) }
+    for eitem in move drop_eff { eff10_run_pump_item_unlocked(eitem, false) }
     .Handled(res)
 }
 

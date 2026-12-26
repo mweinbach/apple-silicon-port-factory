@@ -1,0 +1,1002 @@
+// SPDX-License-Identifier: LGPL-2.1-or-later
+// Derived from Wine 12 include/d3dx10mesh.h (copyright 2021 Nikolay Sivov for
+// CodeWeavers) and crates/win32-rt/src/misc/d3dx10_43/mesh/{ops,reps}.rs.
+//
+// ID3DX10Mesh operations: point representatives, adjacency, GS adjacency,
+// CloneMesh, Optimize (compact + attr sort), Intersect/IntersectSubset, and
+// full 33-slot COM dispatcher.
+namespace win32_d3dx
+
+priv const M10_OPT_COMPACT: u32 = 0x0100_0000u32
+priv const M10_OPT_ATTR_SORT: u32 = 0x0200_0000u32
+priv const M10_OPT_CACHE: u32 = 0x0400_0000u32
+priv const M10_OPT_STRIP: u32 = 0x0800_0000u32
+priv const M10_OPT_IGNORE_VERTS: u32 = 0x1000_0000u32
+priv const M10_OPT_DO_NOT_SPLIT: u32 = 0x2000_0000u32
+priv const M10_OPT_DEV_INDEP: u32 = 0x0040_0000u32
+priv const M10_OPT_MASK: u32 = M10_OPT_COMPACT | M10_OPT_ATTR_SORT | M10_OPT_CACHE | M10_OPT_STRIP
+priv const M10_OPT_ALLOWED: u32 = M10_OPT_MASK | M10_OPT_IGNORE_VERTS | M10_OPT_DO_NOT_SPLIT | M10_OPT_DEV_INDEP
+priv const M10_EXACT_KEY: i64 = 1_099_511_627_776i64
+
+priv fn m10_read_faces(st: D3dxState, m: Mesh10Obj) -> Result<Vec<u32>, i32> needs { port_guest_mem.GuestMemSys } {
+    if (m.flags & M10_FLAG_GS_ADJ) != 0u32 { return .Err(E_NOTIMPL) }
+    let raw = match m10_buf_read_bytes(st, m.indices) { .Ok(v) => move v, .Err(hr) => return .Err(hr) }
+    let is_32 = (m.flags & M10_FLAG_32BIT) != 0u32
+    let cnt = m.faces.to_u64() * 3u64
+    let step = if is_32 { 4u64 } else { 2u64 }
+    if raw.len() != cnt * step { return .Err(E_INVALIDARG) }
+    let out: Vec<u32> = Vec.with_capacity(cnt)
+    let rv = raw.view_of()
+    for i in 0u64..cnt {
+        let v = if is_32 { std.bytes.load_u32_le(rv, i * 4u64) } else { std.bytes.load_u16_le(rv, i * 2u64).to_u32() }
+        if v >= m.vertices { return .Err(E_INVALIDARG) }
+        out.push(v)
+    }
+    .Ok(move out)
+}
+
+priv fn m10_encode_indices(vals: [u32], is_32: bool) -> Vec<u8> {
+    let step = if is_32 { 4u64 } else { 2u64 }
+    let raw = Vec.zeroed_u8(vals.len() * step)
+    let rv = raw.view_of_mut()
+    for i in 0u64..vals.len() {
+        if is_32 {
+            std.bytes.store_u32_le_slice(mut rv, i * 4u64, vals[i])
+        } else {
+            std.bytes.store_u16_le_slice(mut rv, i * 2u64, vals[i].to_u16())
+        }
+    }
+    move raw
+}
+
+priv fn m10_read_positions(st: D3dxState, m: Mesh10Obj) -> Result<Vec<Vec3>, i32> needs { port_guest_mem.GuestMemSys } {
+    let .Some(pf) = m.fields.get_view(m.pos_field_idx.to_u64()) else { return .Err(E_INVALIDARG) }
+    let slot = pf.slot.to_u64()
+    let foff = pf.offset.to_u64()
+    let stride = m.strides[slot].to_u64()
+    let raw = match m10_buf_read_bytes(st, m.streams[slot]) { .Ok(v) => move v, .Err(hr) => return .Err(hr) }
+    let nv = m.vertices.to_u64()
+    if raw.len() != nv * stride { return .Err(E_INVALIDARG) }
+    let rv = raw.view_of()
+    let out: Vec<Vec3> = Vec.with_capacity(nv)
+    for i in 0u64..nv {
+        let b = i * stride + foff
+        let x = std.f32.from_bits(std.bytes.load_u32_le(rv, b))
+        let y = std.f32.from_bits(std.bytes.load_u32_le(rv, b + 4u64))
+        let z = std.f32.from_bits(std.bytes.load_u32_le(rv, b + 8u64))
+        if !std.f32.is_finite(x) || !std.f32.is_finite(y) || !std.f32.is_finite(z) {
+            return .Err(E_INVALIDARG)
+        }
+        out.push(Vec3 { x, y, z })
+    }
+    .Ok(move out)
+}
+
+priv fn m10_read_attrs(st: D3dxState, m: Mesh10Obj) -> Result<Vec<u32>, i32> needs { port_guest_mem.GuestMemSys } {
+    if m.attributes == M10_NO_BUF {
+        return .Ok(Vec.filled(m.faces.to_u64(), 0u32))
+    }
+    m10_buf_read_u32s(st, m.attributes, m.faces.to_u64())
+}
+
+priv fn m10_cell(v: f32, eps: f64) -> i64 {
+    if eps != 0.0f64 {
+        let sc = v.to_f64() / eps
+        if std.f64.abs(sc) <= 4_294_967_295.0f64 {
+            return std.f64.floor(sc).to_i64()
+        }
+    }
+    let bits = if v == 0.0f32 { 0u32 } else { std.f32.to_bits(v) }
+    M10_EXACT_KEY + bits.to_i64()
+}
+
+@overflow(wrap)
+priv fn m10_bucket(kx: i64, ky: i64, kz: i64, n: u64) -> u64 {
+    let h = (kx.cast_unsigned() * 0x9E37_79B9_7F4A_7C15u64)
+        ^ (ky.cast_unsigned() * 0xBF58_476D_1CE4_E5B9u64)
+        ^ (kz.cast_unsigned() * 0x94D0_49BB_1331_11EBu64)
+    (h ^ (h >> 30u64)) % n
+}
+
+priv fn m10_close(a: Vec3, b: Vec3, sq: f64) -> bool {
+    if sq == 0.0f64 { return a.x == b.x && a.y == b.y && a.z == b.z }
+    let dx = a.x.to_f64() - b.x.to_f64()
+    let dy = a.y.to_f64() - b.y.to_f64()
+    let dz = a.z.to_f64() - b.z.to_f64()
+    dx * dx + dy * dy + dz * dz < sq
+}
+
+priv fn m10_generate_reps(pos: [Vec3], faces: [u32], eps_f32: f32) -> Result<Vec<u32>, i32> {
+    let n = pos.len()
+    if n == 0u64 || !std.f32.is_finite(eps_f32) || eps_f32 < 0.0f32 { return .Err(E_INVALIDARG) }
+    let nf = faces.len() / 3u64
+    let first: Vec<u32> = Vec.filled(n, M10_NO_BUF)
+    let prev: Vec<u32> = Vec.filled(nf * 3u64, M10_NO_BUF)
+    for slot in 0u64..(nf * 3u64) {
+        let v = faces[slot].to_u64()
+        if v >= n { return .Err(E_INVALIDARG) }
+        prev[slot] = first[v]
+        first[v] = slot.to_u32()
+    }
+    let eps = eps_f32.to_f64()
+    let sq = eps * eps
+    let order: Vec<u32> = Vec.with_capacity(n)
+    for i in 0u64..n { order.push(i.to_u32()) }
+    if eps != 0.0f64 {
+        order.sort_by { a, b =>
+            let ax = pos[a.to_u64()].x
+            let bx = pos[b.to_u64()].x
+            if bx > ax { .Greater }
+            else if bx < ax { .Less }
+            else if a < b { .Less }
+            else if a > b { .Greater }
+            else { .Equal }
+        }
+    }
+    let result: Vec<u32> = Vec.filled(n, M10_NO_BUF)
+    let excl: Vec<u32> = Vec.filled(n, M10_NO_BUF)
+    let last: Vec<u32> = Vec.filled(n, M10_NO_BUF)
+    let next: Vec<u32> = Vec.filled(n, M10_NO_BUF)
+    let budget = 128u64 * n + 12u64 * nf
+    for rank in 0u64..n {
+        let v = order[rank]
+        let sl = first[v.to_u64()]
+        while sl != M10_NO_BUF {
+            let f = sl.to_u64() / 3u64
+            excl[faces[f * 3u64].to_u64()] = v
+            excl[faces[f * 3u64 + 1u64].to_u64()] = v
+            excl[faces[f * 3u64 + 2u64].to_u64()] = v
+            sl = prev[sl.to_u64()]
+        }
+        let p = pos[v.to_u64()]
+        let kx = m10_cell(p.x, eps)
+        let ky = m10_cell(p.y, eps)
+        let kz = m10_cell(p.z, eps)
+        let x0 = if kx >= M10_EXACT_KEY { kx } else { kx - 1i64 }
+        let x1 = if kx >= M10_EXACT_KEY { kx } else { kx + 1i64 }
+        let y0 = if ky >= M10_EXACT_KEY { ky } else { ky - 1i64 }
+        let y1 = if ky >= M10_EXACT_KEY { ky } else { ky + 1i64 }
+        let z0 = if kz >= M10_EXACT_KEY { kz } else { kz - 1i64 }
+        let z1 = if kz >= M10_EXACT_KEY { kz } else { kz + 1i64 }
+        let best = M10_NO_BUF
+        for xx in x0..=x1 {
+            for yy in y0..=y1 {
+                for zz in z0..=z1 {
+                    let tail = last[m10_bucket(xx, yy, zz, n)]
+                    if tail == M10_NO_BUF { continue }
+                    let cand = next[tail.to_u64()]
+                    while cand < best {
+                        if budget == 0u64 { return .Err(E_OUTOFMEMORY) }
+                        budget -= 1u64
+                        let root = order[cand.to_u64()].to_u64()
+                        if excl[root] != v && m10_close(p, pos[root], sq) {
+                            best = cand
+                            break
+                        }
+                        if cand == tail { break }
+                        cand = next[cand.to_u64()]
+                    }
+                }
+            }
+        }
+        if best == M10_NO_BUF {
+            let bi = m10_bucket(kx, ky, kz, n)
+            let t = last[bi]
+            if t == M10_NO_BUF {
+                next[rank] = rank.to_u32()
+                last[bi] = rank.to_u32()
+            } else {
+                next[rank] = next[t.to_u64()]
+                next[t.to_u64()] = rank.to_u32()
+                if eps != 0.0f64 { last[bi] = rank.to_u32() }
+            }
+            result[v.to_u64()] = v
+        } else {
+            result[v.to_u64()] = order[best.to_u64()]
+        }
+    }
+    .Ok(move result)
+}
+
+priv fn m10_build_ranges(nf: u64, tris: [u32], attrs: [u32]) -> Vec<Mesh10AttrRange> {
+    let out: Vec<Mesh10AttrRange> = Vec.new()
+    let f = 0u64
+    while f < nf {
+        let aid = attrs[f]
+        let start = f
+        let vmin = M10_NO_BUF
+        let vmax = 0u32
+        while f < nf && attrs[f] == aid {
+            for k in 0u64..3u64 {
+                let v = tris[f * 3u64 + k]
+                if v < vmin { vmin = v }
+                if v > vmax { vmax = v }
+            }
+            f += 1u64
+        }
+        let (vs, vc) = if vmin <= vmax { (vmin, vmax - vmin + 1u32) } else { (0u32, 0u32) }
+        out.push(Mesh10AttrRange {
+            attrib_id: aid, face_start: start.to_u32(), face_count: (f - start).to_u32(),
+            vertex_start: vs, vertex_count: vc,
+        })
+    }
+    move out
+}
+
+priv fn m10_gen_adj_and_reps(mut st: D3dxState, move m: Mesh10Obj, eps: f32) -> (Mesh10Obj, i32) needs {
+    port_guest_mem.GuestMemSys
+} {
+    if m10_buf_is_mapped(st, m.adjacency) || m10_buf_is_mapped(st, m.reps) {
+        return (move m, D3DERR_INVALIDCALL)
+    }
+    if !std.f32.is_finite(eps) || eps < 0.0f32 { return (move m, E_INVALIDARG) }
+    let pos = match m10_read_positions(st, m) { .Ok(v) => move v, .Err(hr) => return (move m, hr) }
+    let faces = match m10_read_faces(st, m) { .Ok(v) => move v, .Err(hr) => return (move m, hr) }
+    let reps = match m10_generate_reps(pos.view_of(), faces.view_of(), eps) {
+        .Ok(v) => move v
+        .Err(hr) => return (move m, hr)
+    }
+    let adj = mesh9_adj_from_reps(m.faces.to_u64(), faces.view_of(), reps.view_of())
+    let ab = match m10_buf_from_u32s(mut st, adj.view_of()) { .Ok(b) => b, .Err(hr) => return (move m, hr) }
+    let rb = match m10_buf_from_u32s(mut st, reps.view_of()) {
+        .Ok(b) => b
+        .Err(hr) => { let _ = m10_buf_release(mut st, ab); return (move m, hr) }
+    }
+    let _ = m10_buf_release(mut st, m.adjacency)
+    let _ = m10_buf_release(mut st, m.reps)
+    m.adjacency = ab
+    m.reps = rb
+    (move m, S_OK)
+}
+
+priv fn m10_gen_gs_adj(mut st: D3dxState, move m: Mesh10Obj) -> (Mesh10Obj, i32) needs {
+    port_guest_mem.GuestMemSys
+} {
+    if (m.flags & M10_FLAG_GS_ADJ) != 0u32 { return (move m, E_INVALIDARG) }
+    let faces = match m10_read_faces(st, m) { .Ok(v) => move v, .Err(hr) => return (move m, hr) }
+    let adj = match m10_buf_read_u32s(st, m.adjacency, m.faces.to_u64() * 3u64) {
+        .Ok(v) => move v
+        .Err(hr) => return (move m, hr)
+    }
+    let reps: Vec<u32> = if m.reps != M10_NO_BUF {
+        match m10_buf_read_u32s(st, m.reps, m.vertices.to_u64()) { .Ok(v) => move v, .Err(hr) => return (move m, hr) }
+    } else {
+        let r: Vec<u32> = Vec.with_capacity(m.vertices.to_u64())
+        for i in 0u32..m.vertices { r.push(i) }
+        move r
+    }
+    let nf = m.faces.to_u64()
+    let expanded: Vec<u32> = Vec.with_capacity(nf * 6u64)
+    for f in 0u64..nf {
+        let t0 = faces[f * 3u64]
+        let t1 = faces[f * 3u64 + 1u64]
+        let t2 = faces[f * 3u64 + 2u64]
+        let tri: [u32; 3] = [t0, t1, t2]
+        let opp: [u32; 3] = [0u32; 3]
+        for e in 0u64..3u64 {
+            let nb = adj[f * 3u64 + e]
+            if nb == M10_NO_BUF {
+                opp[e] = tri[(e + 2u64) % 3u64]
+            } else {
+                let other = nb.to_u64()
+                if other >= nf || other == f { return (move m, E_INVALIDARG) }
+                let ra = reps[tri[e].to_u64()]
+                let rb = reps[tri[(e + 1u64) % 3u64].to_u64()]
+                let found_opp = M10_NO_BUF
+                for oe in 0u64..3u64 {
+                    if adj[other * 3u64 + oe] == f.to_u32() {
+                        let m0 = faces[other * 3u64 + oe]
+                        let m1 = faces[other * 3u64 + (oe + 1u64) % 3u64]
+                        let m2 = faces[other * 3u64 + (oe + 2u64) % 3u64]
+                        let rm0 = reps[m0.to_u64()]
+                        let rm1 = reps[m1.to_u64()]
+                        if (rm0 == rb && rm1 == ra) || (rm0 == ra && rm1 == rb) {
+                            found_opp = m2
+                            break
+                        }
+                    }
+                }
+                if found_opp == M10_NO_BUF { return (move m, E_INVALIDARG) }
+                opp[e] = found_opp
+            }
+        }
+        expanded.push(t0); expanded.push(opp[0])
+        expanded.push(t1); expanded.push(opp[1])
+        expanded.push(t2); expanded.push(opp[2])
+    }
+    let raw = m10_encode_indices(expanded.view_of(), (m.flags & M10_FLAG_32BIT) != 0u32)
+    let nb_idx = match m10_buf_from_bytes(mut st, raw.view_of()) { .Ok(b) => b, .Err(hr) => return (move m, hr) }
+    let _ = m10_buf_release(mut st, m.indices)
+    m.indices = nb_idx
+    m.flags |= M10_FLAG_GS_ADJ
+    (move m, S_OK)
+}
+
+priv fn m10_optimize(
+    mut st: D3dxState,
+    move m: Mesh10Obj,
+    flags: u32,
+    face_remap_va: u64,
+    vert_remap_pp: u64,
+) -> (Mesh10Obj, i32) needs { port_guest_mem.GuestMemSys } {
+    if (flags & (0xFFFF_FFFFu32 ^ M10_OPT_ALLOWED)) != 0u32
+        || (flags & M10_OPT_MASK) == 0u32
+        || (flags & (M10_OPT_CACHE | M10_OPT_STRIP)) == (M10_OPT_CACHE | M10_OPT_STRIP)
+    {
+        return (move m, E_INVALIDARG)
+    }
+    if (m.flags & M10_FLAG_GS_ADJ) != 0u32 { return (move m, E_NOTIMPL) }
+    let nf = m.faces.to_u64()
+    if face_remap_va != 0u64 && !eff10_probe_w(face_remap_va, nf * 4u64) { return (move m, E_POINTER) }
+    if vert_remap_pp != 0u64 && !eff10_probe_w(vert_remap_pp, 8u64) { return (move m, E_POINTER) }
+    if m10_buf_is_mapped(st, m.reps) { return (move m, D3DERR_INVALIDCALL) }
+    for s in 0u64..m.streams.len() {
+        if m10_buf_is_mapped(st, m.streams[s]) { return (move m, D3DERR_INVALIDCALL) }
+    }
+    let has_adj = m.adjacency != M10_NO_BUF
+    let old_adj: Vec<u32> = if has_adj {
+        match m10_buf_read_u32s(st, m.adjacency, nf * 3u64) { .Ok(v) => move v, .Err(hr) => return (move m, hr) }
+    } else if (flags & M10_OPT_STRIP) != 0u32 {
+        return (move m, E_INVALIDARG)
+    } else { Vec.new() }
+    let old_faces = match m10_read_faces(st, m) { .Ok(v) => move v, .Err(hr) => return (move m, hr) }
+    let old_attrs = match m10_read_attrs(st, m) { .Ok(v) => move v, .Err(hr) => return (move m, hr) }
+    let src_streams: Vec<Vec<u8>> = Vec.with_capacity(m.streams.len())
+    for s in 0u64..m.streams.len() {
+        match m10_buf_read_bytes(st, m.streams[s]) {
+            .Ok(v) => src_streams.push(move v)
+            .Err(hr) => return (move m, hr)
+        }
+    }
+    let order: Vec<u32> = Vec.with_capacity(nf)
+    for i in 0u64..nf { order.push(i.to_u32()) }
+    if (flags & M10_OPT_ATTR_SORT) != 0u32 {
+        order.sort_by { a, b =>
+            let aa = old_attrs[a.to_u64()]
+            let ba = old_attrs[b.to_u64()]
+            if aa < ba { .Less } else if aa > ba { .Greater }
+            else if a < b { .Less } else if a > b { .Greater } else { .Equal }
+        }
+    }
+    let tris: Vec<u32> = Vec.with_capacity(nf * 3u64)
+    let sorted_attrs: Vec<u32> = Vec.with_capacity(nf)
+    for i in 0u64..nf {
+        let of = order[i].to_u64()
+        tris.push(old_faces[of * 3u64])
+        tris.push(old_faces[of * 3u64 + 1u64])
+        tris.push(old_faces[of * 3u64 + 2u64])
+        sorted_attrs.push(old_attrs[of])
+    }
+    let nv = m.vertices.to_u64()
+    let v_order: Vec<u32> = Vec.new()
+    if (flags & M10_OPT_IGNORE_VERTS) != 0u32 {
+        for i in 0u64..nv { v_order.push(i.to_u32()) }
+    } else {
+        let old_to_new: Vec<u32> = Vec.filled(nv, M10_NO_BUF)
+        for i in 0u64..(nf * 3u64) {
+            let ov = tris[i].to_u64()
+            let cur = old_to_new[ov]
+            let mapped = if cur == M10_NO_BUF {
+                let nid = v_order.len().to_u32()
+                old_to_new[ov] = nid
+                v_order.push(ov.to_u32())
+                nid
+            } else { cur }
+            tris[i] = mapped
+        }
+        if (flags & M10_OPT_COMPACT) == 0u32 {
+            for i in 0u64..nv {
+                if old_to_new[i] == M10_NO_BUF { v_order.push(i.to_u32()) }
+            }
+        }
+    }
+    let new_nv = v_order.len().to_u32()
+    if m10_validate_counts(m.strides.view_of(), new_nv, m.faces, m.flags) < 0i32 {
+        return (move m, E_INVALIDARG)
+    }
+    let new_streams: Vec<u32> = Vec.with_capacity(m.streams.len())
+    for s in 0u64..m.streams.len() {
+        let stride = m.strides[s].to_u64()
+        let src = src_streams[s].view_of()
+        let dst = Vec.zeroed_u8(v_order.len() * stride)
+        let dv = dst.view_of_mut()
+        for ni in 0u64..v_order.len() {
+            let oi = v_order[ni].to_u64()
+            for k in 0u64..stride { dv[ni * stride + k] = src[oi * stride + k] }
+        }
+        match m10_buf_from_bytes(mut st, dst.view_of()) {
+            .Ok(b) => new_streams.push(b)
+            .Err(hr) => {
+                for k in 0u64..new_streams.len() { let _ = m10_buf_release(mut st, new_streams[k]) }
+                return (move m, hr)
+            }
+        }
+    }
+    let iraw = m10_encode_indices(tris.view_of(), (m.flags & M10_FLAG_32BIT) != 0u32)
+    let new_ib = match m10_buf_from_bytes(mut st, iraw.view_of()) { .Ok(b) => b, .Err(hr) => return (move m, hr) }
+    let new_ab = match m10_buf_from_u32s(mut st, sorted_attrs.view_of()) { .Ok(b) => b, .Err(hr) => return (move m, hr) }
+    let new_adj = if has_adj {
+        let inv: Vec<u32> = Vec.filled(nf, 0u32)
+        for i in 0u64..nf { inv[order[i].to_u64()] = i.to_u32() }
+        let madj: Vec<u32> = Vec.with_capacity(nf * 3u64)
+        for i in 0u64..nf {
+            let of = order[i].to_u64()
+            for e in 0u64..3u64 {
+                let nb = old_adj[of * 3u64 + e]
+                madj.push(if nb == M10_NO_BUF { M10_NO_BUF } else if nb.to_u64() < nf { inv[nb.to_u64()] } else { M10_NO_BUF })
+            }
+        }
+        match m10_buf_from_u32s(mut st, madj.view_of()) { .Ok(b) => b, .Err(hr) => return (move m, hr) }
+    } else { M10_NO_BUF }
+    let new_reps = if m.reps != M10_NO_BUF {
+        match m10_buf_read_u32s(st, m.reps, nv) {
+            .Ok(or) => {
+                let fwd: Vec<u32> = Vec.filled(nv, M10_NO_BUF)
+                for ni in 0u64..v_order.len() {
+                    let oi = v_order[ni].to_u64()
+                    let cls = or[oi].to_u64()
+                    if cls < nv && (fwd[cls] == M10_NO_BUF || oi == cls) { fwd[cls] = ni.to_u32() }
+                }
+                let nr: Vec<u32> = Vec.with_capacity(v_order.len())
+                for ni in 0u64..v_order.len() {
+                    let cls = or[v_order[ni].to_u64()].to_u64()
+                    nr.push(if cls < nv { fwd[cls] } else { ni.to_u32() })
+                }
+                match m10_buf_from_u32s(mut st, nr.view_of()) { .Ok(b) => b, .Err(hr) => return (move m, hr) }
+            }
+            .Err(hr) => return (move m, hr)
+        }
+    } else { M10_NO_BUF }
+    let new_tbl = m10_build_ranges(nf, tris.view_of(), sorted_attrs.view_of())
+    if vert_remap_pp != 0u64 {
+        let vr_raw = Vec.zeroed_u8(v_order.len() * 4u64)
+        let vrv = vr_raw.view_of_mut()
+        for i in 0u64..v_order.len() { std.bytes.store_u32_le_slice(mut vrv, i * 4u64, v_order[i]) }
+        let bhr = write_bytes_blob(mut st, vr_raw.view_of(), false, vert_remap_pp)
+        if bhr < 0i32 { return (move m, bhr) }
+    }
+    if face_remap_va != 0u64 {
+        for i in 0u64..nf { port_guest_mem.GuestMemSys.wr_u32(face_remap_va + i * 4u64, order[i]) }
+    }
+    for s in 0u64..m.streams.len() { let _ = m10_buf_release(mut st, m.streams[s]) }
+    let _ = m10_buf_release(mut st, m.indices)
+    let _ = m10_buf_release(mut st, m.attributes)
+    let _ = m10_buf_release(mut st, m.adjacency)
+    let _ = m10_buf_release(mut st, m.reps)
+    m.vertices = new_nv
+    m.streams = move new_streams
+    m.indices = new_ib
+    m.attributes = new_ab
+    m.adjacency = new_adj
+    m.reps = new_reps
+    m.attr_table = move new_tbl
+    (move m, S_OK)
+}
+
+priv fn m10_intersect(
+    mut st: D3dxState,
+    m: Mesh10Obj,
+    has_sub: bool,
+    sub_id: u32,
+    pos_va: u64,
+    dir_va: u64,
+    p_cnt: u64,
+    p_face: u64,
+    p_u: u64,
+    p_v: u64,
+    p_dist: u64,
+    pp_all: u64,
+) -> i32 needs { port_guest_mem.GuestMemSys } {
+    if pos_va == 0u64 || dir_va == 0u64 || !eff10_probe_r(pos_va, 12u64) || !eff10_probe_r(dir_va, 12u64) {
+        return E_POINTER
+    }
+    if p_cnt == 0u64 || !eff10_probe_w(p_cnt, 4u64) { return E_POINTER }
+    let .Some(orig) = guest_read_vec3(pos_va) else { return E_POINTER }
+    let .Some(dir) = guest_read_vec3(dir_va) else { return E_POINTER }
+    if !std.f32.is_finite(orig.x) || !std.f32.is_finite(orig.y) || !std.f32.is_finite(orig.z)
+        || !std.f32.is_finite(dir.x) || !std.f32.is_finite(dir.y) || !std.f32.is_finite(dir.z)
+    {
+        return E_INVALIDARG
+    }
+    let pts = match m10_read_positions(st, m) { .Ok(v) => move v, .Err(hr) => return hr }
+    let faces = match m10_read_faces(st, m) { .Ok(v) => move v, .Err(hr) => return hr }
+    let attrs: Vec<u32> = if has_sub {
+        match m10_read_attrs(st, m) { .Ok(v) => move v, .Err(hr) => return hr }
+    } else { Vec.new() }
+    let hits = 0u32
+    let best_f = 0u32
+    let best_u = 0.0f32
+    let best_v = 0.0f32
+    let best_d = 0.0f32
+    let all_bytes = std.bytes.Bytes.new()
+    let nf = m.faces.to_u64()
+    for f in 0u64..nf {
+        if has_sub && attrs[f] != sub_id { continue }
+        let p0 = pts[faces[f * 3u64].to_u64()]
+        let p1 = pts[faces[f * 3u64 + 1u64].to_u64()]
+        let p2 = pts[faces[f * 3u64 + 2u64].to_u64()]
+        let e1 = vec3_sub(p1, p0)
+        let e2 = vec3_sub(p2, p0)
+        let pvec = vec3_cross(dir, e2)
+        let det = vec3_dot(e1, pvec)
+        let tvec = if det < 0.0f32 { det = -det; vec3_sub(p0, orig) } else { vec3_sub(orig, p0) }
+        if det < 1e-6f32 { continue }
+        let u = vec3_dot(tvec, pvec)
+        if u < 0.0f32 || u > det { continue }
+        let qvec = vec3_cross(tvec, e1)
+        let v = vec3_dot(dir, qvec)
+        if v < 0.0f32 || u + v > det { continue }
+        let inv = 1.0f32 / det
+        let dist = vec3_dot(e2, qvec) * inv
+        if dist < 0.0f32 { continue }
+        let hu = u * inv
+        let hv = v * inv
+        if hits == 0u32 || dist < best_d {
+            best_f = f.to_u32(); best_u = hu; best_v = hv; best_d = dist
+        }
+        hits += 1u32
+        if pp_all != 0u64 {
+            all_bytes.push_u32_le(f.to_u32())
+            all_bytes.push_u32_le(std.f32.to_bits(hu))
+            all_bytes.push_u32_le(std.f32.to_bits(hv))
+            all_bytes.push_u32_le(std.f32.to_bits(dist))
+        }
+    }
+    if pp_all != 0u64 {
+        if !eff10_probe_w(pp_all, 8u64) { return E_POINTER }
+        if hits > 0u32 {
+            let bhr = write_bytes_blob(mut st, all_bytes.view_of(), false, pp_all)
+            if bhr < 0i32 { return bhr }
+        } else {
+            port_guest_mem.GuestMemSys.wr_u64(pp_all, 0u64)
+        }
+    }
+    port_guest_mem.GuestMemSys.wr_u32(p_cnt, hits)
+    if hits > 0u32 {
+        if p_face != 0u64 && eff10_probe_w(p_face, 4u64) { port_guest_mem.GuestMemSys.wr_u32(p_face, best_f) }
+        if p_u != 0u64 && eff10_probe_w(p_u, 4u64) { port_guest_mem.GuestMemSys.wr_u32(p_u, std.f32.to_bits(best_u)) }
+        if p_v != 0u64 && eff10_probe_w(p_v, 4u64) { port_guest_mem.GuestMemSys.wr_u32(p_v, std.f32.to_bits(best_v)) }
+        if p_dist != 0u64 && eff10_probe_w(p_dist, 4u64) { port_guest_mem.GuestMemSys.wr_u32(p_dist, std.f32.to_bits(best_d)) }
+    }
+    S_OK
+}
+
+priv fn m10_clone_unlocked(midx: u32, a: Win64Args) -> i32 needs {
+    port_guest_mem.GuestMemSys, D3dxHost, D3dxStateLease
+} {
+    let flags = low_u32(a.rdx)
+    let pos_va = a.r8
+    let decl_va = a.r9
+    let decl_cnt = low_u32(a.try_arg(4u64) ?? 0u64)
+    let pp_out = a.try_arg(5u64) ?? 0u64
+    if pp_out == 0u64 || !eff10_probe_w(pp_out, 8u64) { return E_POINTER }
+    port_guest_mem.GuestMemSys.wr_u64(pp_out, 0u64)
+    let .Some(st) = D3dxStateLease.take() else { return E_FAIL }
+    let .Some(.Some(m)) = st.ext.meshes10.get_view(midx.to_u64()) else {
+        D3dxStateLease.put(move st)
+        return D3DERR_INVALIDCALL
+    }
+    let dev = m.device_va
+    let verts = m.vertices
+    let faces = m.faces
+    let old_fields_cnt = m.fields.len()
+    let (new_fields, new_strides, new_pos) = if decl_va == 0u64 && decl_cnt == 0u32 && pos_va == 0u64 {
+        let fs: Vec<Mesh10Field> = Vec.with_capacity(old_fields_cnt)
+        for i in 0u64..old_fields_cnt {
+            let .Some(f) = m.fields.get_view(i) else { continue }
+            fs.push(Mesh10Field {
+                name: f.name.clone(), index: f.index, format: f.format, slot: f.slot,
+                offset: f.offset, raw_offset: f.raw_offset, size: f.size, cls: f.cls, step: f.step, name_va: 0u64,
+            })
+        }
+        let ss: Vec<u32> = Vec.with_capacity(m.strides.len())
+        for i in 0u64..m.strides.len() { ss.push(m.strides[i]) }
+        (move fs, move ss, m.pos_field_idx)
+    } else {
+        match m10_parse_layout(decl_va, decl_cnt, pos_va) {
+            .Ok(v) => move v
+            .Err(hr) => { D3dxStateLease.put(move st); return hr }
+        }
+    }
+    let vhr = m10_validate_counts(new_strides.view_of(), verts, faces, flags)
+    if vhr < 0i32 { D3dxStateLease.put(move st); return vhr }
+    let src_streams: Vec<Vec<u8>> = Vec.with_capacity(m.streams.len())
+    for s in 0u64..m.streams.len() {
+        match m10_buf_read_bytes(st, m.streams[s]) {
+            .Ok(v) => src_streams.push(move v)
+            .Err(hr) => { D3dxStateLease.put(move st); return hr }
+        }
+    }
+    let dst_streams: Vec<Vec<u8>> = Vec.with_capacity(new_strides.len())
+    for s in 0u64..new_strides.len() { dst_streams.push(Vec.zeroed_u8(verts.to_u64() * new_strides[s].to_u64())) }
+    for fi in 0u64..new_fields.len() {
+        let .Some(nf) = new_fields.get_view(fi) else { continue }
+        let found_oi = M10_NO_BUF
+        for oi in 0u64..m.fields.len() {
+            let .Some(of) = m.fields.get_view(oi) else { continue }
+            if of.index == nf.index && eff10_ascii_eq_ci(of.name, nf.name) { found_oi = oi.to_u32(); break }
+        }
+        if found_oi == M10_NO_BUF { D3dxStateLease.put(move st); return E_INVALIDARG }
+        let .Some(of) = m.fields.get_view(found_oi.to_u64()) else { D3dxStateLease.put(move st); return E_INVALIDARG }
+        if of.format != nf.format { D3dxStateLease.put(move st); return E_NOTIMPL }
+        let fstr = m.strides[of.slot.to_u64()].to_u64()
+        let tstr = new_strides[nf.slot.to_u64()].to_u64()
+        let foff = of.offset.to_u64()
+        let toff = nf.offset.to_u64()
+        let fsz = nf.size.to_u64()
+        let sb = src_streams[of.slot.to_u64()].view_of()
+        let db = dst_streams[nf.slot.to_u64()].view_of_mut()
+        for v in 0u64..verts.to_u64() {
+            for k in 0u64..fsz { db[v * tstr + toff + k] = sb[v * fstr + foff + k] }
+        }
+    }
+    let idx_vals = match m10_read_faces(st, m) { .Ok(v) => move v, .Err(hr) => { D3dxStateLease.put(move st); return hr } }
+    let idx_raw = m10_encode_indices(idx_vals.view_of(), (flags & M10_FLAG_32BIT) != 0u32)
+    let has_attr = m.attributes != M10_NO_BUF
+    let attr_raw: Vec<u8> = if has_attr {
+        match m10_buf_read_bytes(st, m.attributes) { .Ok(v) => move v, .Err(hr) => { D3dxStateLease.put(move st); return hr } }
+    } else { Vec.new() }
+    let has_adj = m.adjacency != M10_NO_BUF
+    let adj_raw: Vec<u8> = if has_adj {
+        match m10_buf_read_bytes(st, m.adjacency) { .Ok(v) => move v, .Err(hr) => { D3dxStateLease.put(move st); return hr } }
+    } else { Vec.new() }
+    let has_rep = m.reps != M10_NO_BUF
+    let rep_raw: Vec<u8> = if has_rep {
+        match m10_buf_read_bytes(st, m.reps) { .Ok(v) => move v, .Err(hr) => { D3dxStateLease.put(move st); return hr } }
+    } else { Vec.new() }
+    let tbl_copy: Vec<Mesh10AttrRange> = Vec.with_capacity(m.attr_table.len())
+    for i in 0u64..m.attr_table.len() { tbl_copy.push(m.attr_table[i]) }
+    D3dxStateLease.put(move st)
+
+    let empty: [u64; 0] = []
+    let _ = d3dx_call_com(dev, 1u64, empty)
+    let .Some(st2) = D3dxStateLease.take() else {
+        let _ = d3dx_call_com(dev, 2u64, empty)
+        return E_FAIL
+    }
+    let chdr = match m10_alloc_mesh_obj(mut st2, dev, faces, verts, flags, move new_fields, move new_strides, new_pos) {
+        .Ok(h) => h
+        .Err(hr) => { D3dxStateLease.put(move st2); let _ = d3dx_call_com(dev, 2u64, empty); return hr }
+    }
+    if st2.ext.ext_objects.lookup(chdr) is .Some(.Mesh10(cidx)) {
+        if ((try st2.ext.meshes10.replace(cidx.to_u64(), .None)).ok() ?? .None) is .Some(cm) {
+            for s in 0u64..cm.streams.len() {
+                if st2.ext.mesh10_bufs.get_view(cm.streams[s].to_u64()) is .Some(.Some(b)) {
+                    port_guest_mem.GuestMemSys.write_from(b.data_va, dst_streams[s].view_of(), b.size)
+                }
+            }
+            if st2.ext.mesh10_bufs.get_view(cm.indices.to_u64()) is .Some(.Some(b)) {
+                port_guest_mem.GuestMemSys.write_from(b.data_va, idx_raw.view_of(), b.size)
+            }
+            if has_attr { cm.attributes = (m10_buf_from_bytes(mut st2, attr_raw.view_of())).ok() ?? M10_NO_BUF }
+            if has_adj { cm.adjacency = (m10_buf_from_bytes(mut st2, adj_raw.view_of())).ok() ?? M10_NO_BUF }
+            if has_rep { cm.reps = (m10_buf_from_bytes(mut st2, rep_raw.view_of())).ok() ?? M10_NO_BUF }
+            cm.attr_table = move tbl_copy
+            let _ = (try st2.ext.meshes10.replace(cidx.to_u64(), .Some(move cm))).is_ok()
+        }
+    }
+    D3dxStateLease.put(move st2)
+    port_guest_mem.GuestMemSys.wr_u64(pp_out, chdr)
+    S_OK
+}
+
+priv fn m10_set_buf_data(mut st: D3dxState, cur_bidx: u32, size: u64, src_va: u64) -> Result<u32, i32> needs {
+    port_guest_mem.GuestMemSys
+} {
+    if src_va == 0u64 || !eff10_probe_r(src_va, size) { return .Err(E_POINTER) }
+    if cur_bidx != M10_NO_BUF {
+        if m10_buf_is_mapped(st, cur_bidx) { return .Err(D3DERR_INVALIDCALL) }
+        if st.ext.mesh10_bufs.get_view(cur_bidx.to_u64()) is .Some(.Some(b)) && b.size == size {
+            let .Some(tmp) = guest_read_vec(src_va, size, M10_LIMIT) else { return .Err(E_OUTOFMEMORY) }
+            if size > 0u64 { port_guest_mem.GuestMemSys.write_from(b.data_va, tmp.view_of(), size) }
+            return .Ok(cur_bidx)
+        }
+        let _ = m10_buf_release(mut st, cur_bidx)
+    }
+    let .Some(tmp) = guest_read_vec(src_va, size, M10_LIMIT) else { return .Err(E_OUTOFMEMORY) }
+    m10_buf_from_bytes(mut st, tmp.view_of())
+}
+
+priv fn mesh10_dispatch_unlocked(slot: u64, a: Win64Args) -> D3dxUnlockedResult needs {
+    port_guest_mem.GuestMemSys, D3dxHost, D3dxStateLease
+} {
+    let this_va = a.rcx
+    let .Some(st) = D3dxStateLease.take() else { return .StateUnavailable }
+    let .Some(.Mesh10(midx)) = st.ext.ext_objects.lookup(this_va) else {
+        D3dxStateLease.put(move st)
+        return .Handled(DispatchResult.ok_u64(0u64))
+    }
+    if slot == 23u64 {
+        D3dxStateLease.put(move st)
+        return .Handled(DispatchResult.ok_hr(m10_clone_unlocked(midx, a)))
+    }
+    if slot == 28u64 {
+        D3dxStateLease.put(move st)
+        return .Handled(DispatchResult.ok_hr(m10_commit_unlocked(midx)))
+    }
+    if slot == 29u64 {
+        D3dxStateLease.put(move st)
+        return .Handled(DispatchResult.ok_hr(m10_draw_subset_unlocked(midx, low_u32(a.rdx), false, 1u32, 0u32)))
+    }
+    if slot == 30u64 {
+        D3dxStateLease.put(move st)
+        return .Handled(DispatchResult.ok_hr(m10_draw_subset_unlocked(midx, low_u32(a.rdx), true, low_u32(a.r8), low_u32(a.r9))))
+    }
+    if slot == 31u64 || slot == 32u64 {
+        let pp = if slot == 31u64 { a.r8 } else { a.rdx }
+        let buf_va = match st.ext.meshes10.get_view(midx.to_u64()) {
+            .Some(.Some(m)) => if slot == 31u64 {
+                let s = low_u32(a.rdx).to_u64()
+                if s < m.dev_vbs.len() { m.dev_vbs[s] } else { 0u64 }
+            } else { m.dev_ib }
+            _ => 0u64
+        }
+        D3dxStateLease.put(move st)
+        if pp == 0u64 || !eff10_probe_w(pp, 8u64) { return .Handled(DispatchResult.ok_hr(E_POINTER)) }
+        if buf_va == 0u64 {
+            port_guest_mem.GuestMemSys.wr_u64(pp, 0u64)
+            return .Handled(DispatchResult.ok_hr(D3DERR_INVALIDCALL))
+        }
+        let empty: [u64; 0] = []
+        let _ = d3dx_call_com(buf_va, 1u64, empty)
+        port_guest_mem.GuestMemSys.wr_u64(pp, buf_va)
+        return .Handled(DispatchResult.ok_hr(S_OK))
+    }
+    let .Some(m) = (try st.ext.meshes10.replace(midx.to_u64(), .None)).ok() ?? .None else {
+        D3dxStateLease.put(move st)
+        return .Handled(DispatchResult.ok_u64(0u64))
+    }
+    let drop_coms: Vec<u64> = Vec.new()
+    let keep = true
+    let res = match slot {
+        0u64 => {
+            let hr = if eff10_probe_w(a.r8, 8u64) {
+                if eff10_probe_r(a.rdx, 16u64) {
+                    let iid = guest_read_guid(a.rdx)
+                    if iid == .Some(IID_IUnknown) || iid == .Some(IID_ID3DX10Mesh) {
+                        m.refcount += 1u32
+                        port_guest_mem.GuestMemSys.wr_u64(a.r8, this_va)
+                        S_OK
+                    } else {
+                        port_guest_mem.GuestMemSys.wr_u64(a.r8, 0u64)
+                        E_NOINTERFACE
+                    }
+                } else { port_guest_mem.GuestMemSys.wr_u64(a.r8, 0u64); E_POINTER }
+            } else { E_POINTER }
+            DispatchResult.ok_hr(hr)
+        }
+        1u64 => { m.refcount += 1u32; DispatchResult.ok_u64(m.refcount.to_u64()) }
+        2u64 => {
+            if m.refcount > 1u32 {
+                m.refcount -= 1u32
+                DispatchResult.ok_u64(m.refcount.to_u64())
+            } else {
+                keep = false
+                for s in 0u64..m.streams.len() { let _ = m10_buf_release(mut st, m.streams[s]) }
+                let _ = m10_buf_release(mut st, m.indices)
+                let _ = m10_buf_release(mut st, m.attributes)
+                let _ = m10_buf_release(mut st, m.adjacency)
+                let _ = m10_buf_release(mut st, m.reps)
+                for i in 0u64..m.fields.len() {
+                    let .Some(f) = m.fields.get_view(i) else { continue }
+                    if f.name_va != 0u64 { let _ = (try st.heap.free(f.name_va)).is_ok() }
+                }
+                if m.desc_array_va != 0u64 { let _ = (try st.heap.free(m.desc_array_va)).is_ok() }
+                for i in 0u64..m.dev_vbs.len() { drop_coms.push(m.dev_vbs[i]) }
+                if m.dev_ib != 0u64 { drop_coms.push(m.dev_ib) }
+                drop_coms.push(m.device_va)
+                let _ = st.ext.ext_objects.remove(this_va)
+                poison_and_free_header(mut st, this_va)
+                DispatchResult.ok_u64(0u64)
+            }
+        }
+        3u64 => DispatchResult.ok_u64(m.faces.to_u64())
+        4u64 => DispatchResult.ok_u64(m.vertices.to_u64())
+        5u64 => DispatchResult.ok_u64(m.strides.len())
+        6u64 => DispatchResult.ok_u64(m.flags.to_u64())
+        7u64 => {
+            let hr = if a.rdx != 0u64 && a.r8 != 0u64 && eff10_probe_w(a.rdx, 8u64) && eff10_probe_w(a.r8, 4u64) {
+                port_guest_mem.GuestMemSys.wr_u64(a.rdx, m.desc_array_va)
+                port_guest_mem.GuestMemSys.wr_u32(a.r8, m.fields.len().to_u32())
+                S_OK
+            } else { E_POINTER }
+            DispatchResult.ok_hr(hr)
+        }
+        8u64 => {
+            let s = low_u32(a.rdx).to_u64()
+            let hr = if s >= m.streams.len() {
+                E_INVALIDARG
+            } else {
+                let sz = m.vertices.to_u64() * m.strides[s].to_u64()
+                match m10_set_buf_data(mut st, m.streams[s], sz, a.r8) {
+                    .Ok(b) => { m.streams[s] = b; S_OK }
+                    .Err(e) => e
+                }
+            }
+            DispatchResult.ok_hr(hr)
+        }
+        9u64 => {
+            let s = low_u32(a.rdx).to_u64()
+            let pp = a.r8
+            let hr = if pp == 0u64 || !eff10_probe_w(pp, 8u64) {
+                E_POINTER
+            } else if s >= m.streams.len() {
+                port_guest_mem.GuestMemSys.wr_u64(pp, 0u64); E_INVALIDARG
+            } else if m10_buf_addref_hdr(mut st, m.streams[s]) is .Some(h) {
+                port_guest_mem.GuestMemSys.wr_u64(pp, h); S_OK
+            } else { port_guest_mem.GuestMemSys.wr_u64(pp, 0u64); D3DERR_INVALIDCALL }
+            DispatchResult.ok_hr(hr)
+        }
+        10u64 => {
+            let cnt = low_u32(a.r8).to_u64()
+            let per = if (m.flags & M10_FLAG_GS_ADJ) != 0u32 { 6u64 } else { 3u64 }
+            let isz = if (m.flags & M10_FLAG_32BIT) != 0u32 { 4u64 } else { 2u64 }
+            let hr = if cnt != m.faces.to_u64() * per {
+                E_INVALIDARG
+            } else {
+                match m10_set_buf_data(mut st, m.indices, cnt * isz, a.rdx) {
+                    .Ok(b) => { m.indices = b; S_OK }
+                    .Err(e) => e
+                }
+            }
+            DispatchResult.ok_hr(hr)
+        }
+        11u64 | 13u64 | 19u64 | 21u64 => {
+            let bidx = match slot { 11u64 => m.indices, 13u64 => m.attributes, 19u64 => m.adjacency, _ => m.reps }
+            let pp = a.rdx
+            let hr = if pp == 0u64 || !eff10_probe_w(pp, 8u64) {
+                E_POINTER
+            } else if m10_buf_addref_hdr(mut st, bidx) is .Some(h) {
+                port_guest_mem.GuestMemSys.wr_u64(pp, h); S_OK
+            } else { port_guest_mem.GuestMemSys.wr_u64(pp, 0u64); D3DERR_INVALIDCALL }
+            DispatchResult.ok_hr(hr)
+        }
+        12u64 => {
+            let hr = match m10_set_buf_data(mut st, m.attributes, m.faces.to_u64() * 4u64, a.rdx) {
+                .Ok(b) => { m.attributes = b; S_OK }
+                .Err(e) => e
+            }
+            DispatchResult.ok_hr(hr)
+        }
+        14u64 => {
+            let tbl_va = a.rdx
+            let cnt = low_u32(a.r8).to_u64()
+            let hr = if cnt > m.faces.to_u64() {
+                E_INVALIDARG
+            } else if cnt == 0u64 {
+                m.attr_table.clear(); S_OK
+            } else if tbl_va == 0u64 || !eff10_probe_r(tbl_va, cnt * 20u64) {
+                E_POINTER
+            } else {
+                let nt: Vec<Mesh10AttrRange> = Vec.with_capacity(cnt)
+                for i in 0u64..cnt {
+                    let b = tbl_va + i * 20u64
+                    nt.push(Mesh10AttrRange {
+                        attrib_id: port_guest_mem.GuestMemSys.rd_u32(b),
+                        face_start: port_guest_mem.GuestMemSys.rd_u32(b + 4u64),
+                        face_count: port_guest_mem.GuestMemSys.rd_u32(b + 8u64),
+                        vertex_start: port_guest_mem.GuestMemSys.rd_u32(b + 12u64),
+                        vertex_count: port_guest_mem.GuestMemSys.rd_u32(b + 16u64),
+                    })
+                }
+                m.attr_table = move nt
+                S_OK
+            }
+            DispatchResult.ok_hr(hr)
+        }
+        15u64 => {
+            let dst_va = a.rdx
+            let p_cnt = a.r8
+            let hr = if p_cnt == 0u64 || !eff10_probe_w(p_cnt, 4u64) {
+                E_POINTER
+            } else {
+                let n = m.attr_table.len()
+                if dst_va == 0u64 {
+                    port_guest_mem.GuestMemSys.wr_u32(p_cnt, n.to_u32()); S_OK
+                } else {
+                    let cap = port_guest_mem.GuestMemSys.rd_u32(p_cnt).to_u64()
+                    let take_n = std.num.min(cap, n)
+                    if take_n > 0u64 && !eff10_probe_w(dst_va, take_n * 20u64) {
+                        E_POINTER
+                    } else {
+                        for i in 0u64..take_n {
+                            let r = m.attr_table[i]
+                            let b = dst_va + i * 20u64
+                            port_guest_mem.GuestMemSys.wr_u32(b, r.attrib_id)
+                            port_guest_mem.GuestMemSys.wr_u32(b + 4u64, r.face_start)
+                            port_guest_mem.GuestMemSys.wr_u32(b + 8u64, r.face_count)
+                            port_guest_mem.GuestMemSys.wr_u32(b + 12u64, r.vertex_start)
+                            port_guest_mem.GuestMemSys.wr_u32(b + 16u64, r.vertex_count)
+                        }
+                        port_guest_mem.GuestMemSys.wr_u32(p_cnt, n.to_u32())
+                        S_OK
+                    }
+                }
+            }
+            DispatchResult.ok_hr(hr)
+        }
+        16u64 => {
+            let eps = std.f32.from_bits(low_u32(a.xmm1))
+            let (m2, hr) = m10_gen_adj_and_reps(mut st, move m, eps)
+            m = move m2
+            DispatchResult.ok_hr(hr)
+        }
+        17u64 => {
+            let (m2, hr) = m10_gen_gs_adj(mut st, move m)
+            m = move m2
+            DispatchResult.ok_hr(hr)
+        }
+        18u64 => {
+            let hr = match m10_set_buf_data(mut st, m.adjacency, m.faces.to_u64() * 12u64, a.rdx) {
+                .Ok(b) => { m.adjacency = b; S_OK }
+                .Err(e) => e
+            }
+            DispatchResult.ok_hr(hr)
+        }
+        20u64 => {
+            let hr = match m10_set_buf_data(mut st, m.reps, m.vertices.to_u64() * 4u64, a.rdx) {
+                .Ok(b) => { m.reps = b; S_OK }
+                .Err(e) => e
+            }
+            DispatchResult.ok_hr(hr)
+        }
+        22u64 => {
+            let fl = low_u32(a.rdx)
+            if (fl & M10_DISCARD_ATTR) != 0u32 { let _ = m10_buf_release(mut st, m.attributes); m.attributes = M10_NO_BUF }
+            if (fl & M10_DISCARD_TABLE) != 0u32 { m.attr_table.clear() }
+            if (fl & M10_DISCARD_REPS) != 0u32 { let _ = m10_buf_release(mut st, m.reps); m.reps = M10_NO_BUF }
+            if (fl & M10_DISCARD_ADJ) != 0u32 { let _ = m10_buf_release(mut st, m.adjacency); m.adjacency = M10_NO_BUF }
+            if (fl & M10_DISCARD_DEV) != 0u32 {
+                let ov = std.mem.replace(mut m.dev_vbs, Vec.new())
+                for i in 0u64..ov.len() { drop_coms.push(ov[i]) }
+                if m.dev_ib != 0u64 { drop_coms.push(m.dev_ib); m.dev_ib = 0u64 }
+            }
+            DispatchResult.ok_hr(S_OK)
+        }
+        24u64 => {
+            let (m2, hr) = m10_optimize(mut st, move m, low_u32(a.rdx), a.r8, a.r9)
+            m = move m2
+            DispatchResult.ok_hr(hr)
+        }
+        25u64 => {
+            let attrs: Vec<u32> = Vec.filled(m.faces.to_u64(), 0u32)
+            for i in 0u64..m.attr_table.len() {
+                let r = m.attr_table[i]
+                let fs = r.face_start.to_u64()
+                let fc = r.face_count.to_u64()
+                for k in 0u64..fc {
+                    if fs + k < attrs.len() { attrs[fs + k] = r.attrib_id }
+                }
+            }
+            let hr = match m10_buf_from_u32s(mut st, attrs.view_of()) {
+                .Ok(b) => { let _ = m10_buf_release(mut st, m.attributes); m.attributes = b; S_OK }
+                .Err(e) => e
+            }
+            DispatchResult.ok_hr(hr)
+        }
+        26u64 => {
+            let hr = m10_intersect(
+                mut st, m, false, 0u32, a.rdx, a.r8, a.r9,
+                a.try_arg(4u64) ?? 0u64, a.try_arg(5u64) ?? 0u64,
+                a.try_arg(6u64) ?? 0u64, a.try_arg(7u64) ?? 0u64, a.try_arg(8u64) ?? 0u64,
+            )
+            DispatchResult.ok_hr(hr)
+        }
+        27u64 => {
+            let hr = m10_intersect(
+                mut st, m, true, low_u32(a.rdx), a.r8, a.r9,
+                a.try_arg(4u64) ?? 0u64, a.try_arg(5u64) ?? 0u64,
+                a.try_arg(6u64) ?? 0u64, a.try_arg(7u64) ?? 0u64,
+                a.try_arg(8u64) ?? 0u64, a.try_arg(9u64) ?? 0u64,
+            )
+            DispatchResult.ok_hr(hr)
+        }
+        _ => DispatchResult.ok_hr(E_NOTIMPL)
+    }
+    if keep {
+        let _ = (try st.ext.meshes10.replace(midx.to_u64(), .Some(move m))).is_ok()
+    }
+    D3dxStateLease.put(move st)
+    eff10_release_devs(move drop_coms)
+    .Handled(res)
+}

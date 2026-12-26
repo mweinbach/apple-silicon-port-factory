@@ -440,6 +440,19 @@ priv layer RunnerD3dxHost(
     ) -> Result<Vec<u8>, i32> {
         open_guest_d3d_include_ext(st.h, st.ext, include_va, include_type, file_name, parent_file)
     }
+
+    fn resolve_dll_export(dll: str, name: str) -> u64 {
+        with_mapper(st.h) { mut slot =>
+            if slot is .Some(m) {
+                match (try m.registry.resolve(dll, .Name(name.clone()))) {
+                    .Ok(.FnPtr(va)) => va
+                    _ => 0u64
+                }
+            } else {
+                0u64
+            }
+        }
+    }
 }
 
 priv linear struct RunnerD3dxLeaseState {
@@ -493,6 +506,146 @@ priv layer RunnerD3dxStateLease(
     fn put(move d3dx: win32_d3dx.D3dxState) {
         put_ext_lazy_with(st.ext, move d3dx) { ex_h, sg_h => put_lazy_staged(ex_h.d3dx, sg_h) }
     }
+}
+
+priv layer RunnerD3dCompilerCallHook(
+    move st: RunnerExtHookState,
+): win32_d3dcompiler.D3dCompilerCallHook needs { RunnerHostServices, RunnerBaseLayers } {
+    defer close_runner_ext_hook_state(move st)
+
+    fn call_guest(fn_va: u64, args: [u64]) -> Option<u64> {
+        let zero_xmm: [u64; 4] = [0u64; 4]
+        match invoke_guest_or_dispatch_ext_xmm(st.h, st.ext, fn_va, args, 0u32, zero_xmm) {
+            .Ok((rax, _, _)) => .Some(rax)
+            .Err(_) => .None
+        }
+    }
+}
+
+priv fn d3dcompiler_return_blob_w25(
+    h: RunnerHandle,
+    ext: ExtHandle,
+    text: str,
+    pp_blob: u64,
+) -> DispatchAction needs { RunnerHostServices, RunnerBaseLayers } {
+    let st = match std.sync.Shared.with(ext.inner, { ex_h => take_lazy(ex_h.d3dcompiler) }) {
+        .Ready(s) => move s
+        .Init => {
+            let .Ok(s) = try win32_d3dcompiler.D3DCompilerState.new() else {
+                std.sync.Shared.with(ext.inner) { ex_h => release_lazy_uninit(ex_h.d3dcompiler) }
+                return .Stop(.Fault { exit_code: EXIT_FAULT, reason: "d3dcompiler init failed" })
+            }
+            move s
+        }
+        .Busy => return reentrant_busy_action(h, "win32-d3dcompiler")
+    }
+    let hr = win32_d3dcompiler.d3d_return_cstr_blob(mut st, text, pp_blob)
+    put_ext_lazy_with(ext, move st) { ex_h, sg_h => put_lazy_staged(ex_h.d3dcompiler, sg_h) }
+    .Continue { rax: runner_hr_to_u64(hr) }
+}
+
+priv fn try_disassemble_d3dx10_effect_w25(
+    h: RunnerHandle,
+    ext: ExtHandle,
+    effect_va: u64,
+    enable_color: u64,
+    pp_blob: u64,
+) -> Option<DispatchAction> needs { RunnerHostServices, RunnerBaseLayers } {
+    if effect_va == 0u64 { return .None }
+    let st = match std.sync.Shared.with(ext.inner, { ex_h => take_lazy(ex_h.d3dx) }) {
+        .Ready(s) => move s
+        .Init => {
+            std.sync.Shared.with(ext.inner) { ex_h => release_lazy_uninit(ex_h.d3dx) }
+            return .None
+        }
+        .Busy => return .Some(reentrant_busy_action(h, "win32-d3dx"))
+    }
+    let res = win32_d3dx.d3dx10_disassemble_effect_text(st, effect_va, (enable_color & 0xFFFF_FFFFu64) != 0u64)
+    put_ext_lazy_with(ext, move st) { ex_h, sg_h => put_lazy_staged(ex_h.d3dx, sg_h) }
+    match res {
+        .Ok(text) => .Some(d3dcompiler_return_blob_w25(h, ext, text, pp_blob))
+        .Err(hr) => .Some(.Continue { rax: runner_hr_to_u64(hr) })
+    }
+}
+
+priv fn dispatch_ext_d3dcompiler_w25(
+    h: RunnerHandle,
+    ext: ExtHandle,
+    va: u64,
+    rcx: u64,
+    rdx: u64,
+    r8: u64,
+    r9: u64,
+    rsp: u64,
+) -> Option<DispatchAction> needs { RunnerHostServices, RunnerBaseLayers } {
+    let trace_va = win32_d3dcompiler.DISPATCH_BASE
+        + win32_d3dcompiler.EXP_D3D_DISASSEMBLE_11_TRACE.to_u64() * BAND_STRIDE
+    if va == trace_va {
+        let a = win32_d3dcompiler.Win64Args.from_host_call(rcx, rdx, r8, r9, rsp)
+        let .Some(count_u) = a.try_arg(4u64) else {
+            return .Some(.Continue { rax: runner_hr_to_u64(win32_d3dcompiler.E_INVALIDARG) })
+        }
+        let .Some(flags_u) = a.try_arg(5u64) else {
+            return .Some(.Continue { rax: runner_hr_to_u64(win32_d3dcompiler.E_INVALIDARG) })
+        }
+        let .Some(out_va) = a.try_arg(6u64) else {
+            return .Some(.Continue { rax: runner_hr_to_u64(win32_d3dcompiler.E_INVALIDARG) })
+        }
+        let .Some((sc_va, sc_len)) = alloc_aligned_rw_scratch(0x4000u64) else {
+            return .Some(.Continue { rax: runner_hr_to_u64(win32_d3dcompiler.E_OUTOFMEMORY) })
+        }
+        defer { let _ = (try port_guest_mem.vm_free(sc_va, sc_len)).is_ok() }
+        let res = provide {
+            RunnerD3dCompilerCallHook(RunnerExtHookState {
+                h: share_runner_handle(h), ext: share_ext_handle(ext),
+            }),
+        } {
+            win32_d3dcompiler.d3d_disassemble_11_trace_text(
+                rcx, rdx, r8, (r9 & 0xFFFF_FFFFu64).to_u32(),
+                (count_u & 0xFFFF_FFFFu64).to_u32(),
+                (flags_u & 0xFFFF_FFFFu64).to_u32(),
+                out_va, sc_va,
+            )
+        }
+        return match res {
+            .Ok(text) => .Some(d3dcompiler_return_blob_w25(h, ext, text, out_va))
+            .Err(hr) => .Some(.Continue { rax: runner_hr_to_u64(hr) })
+        }
+    }
+    let dis_eff_va = win32_d3dcompiler.DISPATCH_BASE
+        + win32_d3dcompiler.EXP_D3D_DISASSEMBLE_10_EFFECT.to_u64() * BAND_STRIDE
+    if va == dis_eff_va {
+        if try_disassemble_d3dx10_effect_w25(h, ext, rcx, rdx, r8) is .Some(act) {
+            return .Some(act)
+        }
+    }
+    .None
+}
+
+priv fn dispatch_ext_d3d10_w25(
+    h: RunnerHandle,
+    ext: ExtHandle,
+    target: DispatchTarget,
+    va: u64,
+    rcx: u64,
+    rdx: u64,
+    r8: u64,
+    r9: u64,
+    rsp: u64,
+    x0: u64,
+    x1: u64,
+    x2: u64,
+    x3: u64,
+    cpu: x86_cpu.Cpu,
+) -> DispatchAction needs { RunnerHostServices, RunnerBaseLayers } {
+    if win32_d3d10.export_id_by_name("D3D10DisassembleEffect") is .Some(id) {
+        if va == win32_d3d10.DISPATCH_BASE + id.to_u64() * BAND_STRIDE {
+            if try_disassemble_d3dx10_effect_w25(h, ext, rcx, rdx, r8) is .Some(act) {
+                return act
+            }
+        }
+    }
+    dispatch_ext_d3d10(h, ext, target, va, rcx, rdx, r8, r9, rsp, x0, x1, x2, x3, cpu)
 }
 
 priv fn dispatch_ext_d3dx_reentrant(

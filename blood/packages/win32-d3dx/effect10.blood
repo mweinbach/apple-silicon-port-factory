@@ -1,0 +1,1301 @@
+// SPDX-License-Identifier: LGPL-2.1-or-later
+// Derived from Wine 12 dlls/d3d10/effect.c, copyright 2009 Henri Verbeet for
+// CodeWeavers and 2009 Rico Schueller, and include/d3d10effect.idl.
+//
+// ID3D10Effect, ID3D10EffectPool, ID3D10EffectVariable, ID3D10EffectType,
+// ID3D10EffectTechnique, ID3D10EffectPass, D3DX10CreateEffectFrom*, and
+// D3DX10CreateEffectPoolFrom* with ID3DX10ThreadPump async support.
+namespace win32_d3dx
+
+priv const IID_ID3D10Effect10: port_bytes.Guid = port_bytes.Guid {
+    data1: 0x51B0_CA8Bu32, data2: 0xEC0Bu16, data3: 0x4519u16
+    data4: [0x87u8, 0x0Du8, 0x8Eu8, 0xE1u8, 0xCBu8, 0x50u8, 0x17u8, 0xC7u8]
+}
+
+priv const EFF10_INVALID_SENTINEL: u32 = 0xFFFF_FFFFu32
+priv const EFF10_MAX_DATA: u64 = 256u64 * 1024u64 * 1024u64
+priv const EFF10_SRC_MEM: u32 = 0u32
+priv const EFF10_SRC_FILE_A: u32 = 1u32
+priv const EFF10_SRC_FILE_W: u32 = 2u32
+priv const EFF10_SRC_RES_A: u32 = 3u32
+priv const EFF10_SRC_RES_W: u32 = 4u32
+
+priv struct Effect10Storage {
+    bytes: Vec<u8>
+}
+
+priv struct Effect10Var {
+    header_va: u64
+    type_header_va: u64
+    name: str
+    semantic: str
+    name_va: u64
+    semantic_va: u64
+    type_name_va: u64
+    is_buffer: bool
+    ty: Fx10Numeric
+    offset: u32
+    size: u32
+    bind: u32
+    is_pool: bool
+    storage_idx: u32
+    parent_var_idx: u32
+    first_member: u32
+    member_count: u32
+}
+
+priv struct Effect10Pass {
+    header_va: u64
+    name: str
+    name_va: u64
+}
+
+priv struct Effect10Tech {
+    header_va: u64
+    name: str
+    name_va: u64
+    passes: Vec<Effect10Pass>
+}
+
+priv struct Effect10Obj {
+    header_va: u64
+    pool_header_va: u64
+    refcount: u32
+    device_va: u64
+    has_parent: bool
+    parent_idx: u32
+    parent_header_va: u64
+    program: Fx10Program
+    storages: Vec<Effect10Storage>
+    vars: Vec<Effect10Var>
+    buffer_var_ids: Vec<u32>
+    global_var_ids: Vec<u32>
+    techs: Vec<Effect10Tech>
+    optimized: bool
+}
+
+priv struct Effect10WorkItem {
+    dev_va: u64
+    parent_va: u64
+    is_pool: bool
+    legacy: bool
+    flags: u32
+    fx_flags: u32
+    has_profile: bool
+    profile: str
+    filename: str
+    defines: Vec<shader_tools.MacroDefine>
+    include_va: u64
+    src_bytes: Vec<u8>
+    pp_out: u64
+    pp_err: u64
+    p_hr: u64
+}
+
+priv fn eff10_probe_r(va: u64, len: u64) -> bool needs { port_guest_mem.GuestMemSys } {
+    win32_rt_base.direct_probe_span(va, len, false)
+}
+
+priv fn eff10_probe_w(va: u64, len: u64) -> bool needs { port_guest_mem.GuestMemSys } {
+    win32_rt_base.direct_probe_span(va, len, true)
+}
+
+priv fn eff10_read_ident(va: u64) -> Option<str> needs { port_guest_mem.GuestMemSys } {
+    if va == 0u64 { return .None }
+    let buf: Vec<u8> = Vec.new()
+    for i in 0u64..256u64 {
+        let at = va + i
+        if !eff10_probe_r(at, 1u64) { return .None }
+        let b = port_guest_mem.GuestMemSys.rd_u8(at)
+        if b == 0u8 {
+            return (try std.text.from_utf8(buf)).ok()
+        }
+        buf.push(b)
+    }
+    .None
+}
+
+priv fn eff10_ascii_eq_ci(a: str, b: str) -> bool {
+    if a.len() != b.len() { return false }
+    for i in 0u64..a.len() {
+        let ca = a.byte(i)
+        let cb = b.byte(i)
+        let la = if ca >= 65u8 && ca <= 90u8 { ca + 32u8 } else { ca }
+        let lb = if cb >= 65u8 && cb <= 90u8 { cb + 32u8 } else { cb }
+        if la != lb { return false }
+    }
+    true
+}
+
+priv fn eff10_alloc_cstr_opt(mut st: D3dxState, s: str) -> u64 needs { port_guest_mem.GuestMemSys } {
+    if s.is_empty() { return 0u64 }
+    let raw = std.bytes.of_str(s)
+    guest_alloc_cstr_bytes(mut st, raw.view_of()) ?? 0u64
+}
+
+priv fn eff10_ensure_invalid(mut st: D3dxState, slot: u32) -> u64 needs { port_guest_mem.GuestMemSys } {
+    let cur = match slot {
+        0u32 => st.ext.eff10_inv_var
+        1u32 => st.ext.eff10_inv_type
+        2u32 => st.ext.eff10_inv_tech
+        _ => st.ext.eff10_inv_pass
+    }
+    if cur != 0u64 { return cur }
+    let (voff, kind, oref) = match slot {
+        0u32 => (VTABLE_OFF_EFFECT_VAR10, KIND_EFFECT_VAR10, ExtObjectRef.EffectVar10(EFF10_INVALID_SENTINEL, 0u32))
+        1u32 => (VTABLE_OFF_EFFECT_TYPE10, KIND_EFFECT_TYPE10, ExtObjectRef.EffectType10(EFF10_INVALID_SENTINEL, 0u32))
+        2u32 => (VTABLE_OFF_EFFECT_TECH10, KIND_EFFECT_TECH10, ExtObjectRef.EffectTech10(EFF10_INVALID_SENTINEL, 0u32))
+        _ => (VTABLE_OFF_EFFECT_PASS10, KIND_EFFECT_PASS10, ExtObjectRef.EffectPass10(EFF10_INVALID_SENTINEL, 0u32, 0u32))
+    }
+    let vtbl = ext_vtable_va(st, voff)
+    let .Some(hdr) = alloc_raw_com_header(mut st, vtbl, encode_header_tag(kind, 0u32, 0u32)) else { return 0u64 }
+    st.ext.ext_objects.insert(hdr, oref)
+    match slot {
+        0u32 => { st.ext.eff10_inv_var = hdr }
+        1u32 => { st.ext.eff10_inv_type = hdr }
+        2u32 => { st.ext.eff10_inv_tech = hdr }
+        _ => { st.ext.eff10_inv_pass = hdr }
+    }
+    hdr
+}
+
+priv fn eff10_checked_com_slot(obj: u64, slot: u64) -> Option<u64> needs { port_guest_mem.GuestMemSys } {
+    if obj < 0x10000u64 || !eff10_probe_r(obj, 8u64) { return .None }
+    let vtbl = port_guest_mem.GuestMemSys.rd_u64(obj)
+    if vtbl < 0x10000u64 { return .None }
+    let off = checked_mul64(slot, 8u64)?
+    let ent = checked_add64(vtbl, off)?
+    if !eff10_probe_r(ent, 8u64) { return .None }
+    let fn_va = port_guest_mem.GuestMemSys.rd_u64(ent)
+    if fn_va < 0x10000u64 { .None } else { .Some(fn_va) }
+}
+
+priv fn eff10_free_obj(mut st: D3dxState, obj: Effect10Obj) needs { port_guest_mem.GuestMemSys } {
+    let _ = st.ext.ext_objects.remove(obj.header_va)
+    poison_and_free_header(mut st, obj.header_va)
+    if obj.pool_header_va != 0u64 {
+        let _ = st.ext.ext_objects.remove(obj.pool_header_va)
+        poison_and_free_header(mut st, obj.pool_header_va)
+    }
+    for vi in 0u64..obj.vars.len() {
+        let .Some(v) = obj.vars.get_view(vi) else { continue }
+        let _ = st.ext.ext_objects.remove(v.header_va)
+        let _ = st.ext.ext_objects.remove(v.type_header_va)
+        poison_and_free_header(mut st, v.header_va)
+        poison_and_free_header(mut st, v.type_header_va)
+        if v.name_va != 0u64 { let _ = (try st.heap.free(v.name_va)).is_ok() }
+        if v.semantic_va != 0u64 { let _ = (try st.heap.free(v.semantic_va)).is_ok() }
+        if v.type_name_va != 0u64 { let _ = (try st.heap.free(v.type_name_va)).is_ok() }
+    }
+    for ti in 0u64..obj.techs.len() {
+        let .Some(t) = obj.techs.get_view(ti) else { continue }
+        let _ = st.ext.ext_objects.remove(t.header_va)
+        poison_and_free_header(mut st, t.header_va)
+        if t.name_va != 0u64 { let _ = (try st.heap.free(t.name_va)).is_ok() }
+        for pi in 0u64..t.passes.len() {
+            let .Some(p) = t.passes.get_view(pi) else { continue }
+            let _ = st.ext.ext_objects.remove(p.header_va)
+            poison_and_free_header(mut st, p.header_va)
+            if p.name_va != 0u64 { let _ = (try st.heap.free(p.name_va)).is_ok() }
+        }
+    }
+}
+
+priv fn eff10_release_locked(
+    mut st: D3dxState,
+    idx: u32,
+    mut drop_devs: Vec<u64>,
+) -> u32 needs { port_guest_mem.GuestMemSys } {
+    let i = idx.to_u64()
+    if i >= st.ext.effects10.len() { return 0u32 }
+    let .Some(obj) = (try st.ext.effects10.replace(i, .None)).ok() ?? .None else { return 0u32 }
+    if obj.refcount > 1u32 {
+        obj.refcount -= 1u32
+        let rc = obj.refcount
+        let _ = (try st.ext.effects10.replace(i, .Some(move obj))).is_ok()
+        return rc
+    }
+    let dev = obj.device_va
+    let has_p = obj.has_parent
+    let pidx = obj.parent_idx
+    eff10_free_obj(mut st, obj)
+    if dev != 0u64 { drop_devs.push(dev) }
+    if has_p {
+        let _ = eff10_release_locked(mut st, pidx, mut drop_devs)
+    }
+    0u32
+}
+
+priv fn eff10_release_devs(move devs: Vec<u64>) needs { port_guest_mem.GuestMemSys, D3dxHost } {
+    let empty: [u64; 0] = []
+    for i in 0u64..devs.len() {
+        let _ = d3dx_call_com(devs[i], 2u64, empty)
+    }
+}
+
+priv fn eff10_build_from_program(
+    mut st: D3dxState,
+    move prog: Fx10Program,
+    device_va: u64,
+    parent_pool_va: u64,
+    is_pool: bool,
+) -> Result<(u64, u64), i32> needs { port_guest_mem.GuestMemSys } {
+    let has_parent = false
+    let parent_idx = 0u32
+    let parent_hdr = 0u64
+    if parent_pool_va != 0u64 {
+        let .Some(.EffectPool10(pi)) = st.ext.ext_objects.lookup(parent_pool_va) else {
+            return .Err(E_INVALIDARG)
+        }
+        let .Some(pobj) = st.ext.effects10.get_view(pi.to_u64()) else { return .Err(E_INVALIDARG) }
+        let .Some(pe) = pobj else { return .Err(E_INVALIDARG) }
+        if pe.pool_header_va != parent_pool_va { return .Err(E_INVALIDARG) }
+        has_parent = true
+        parent_idx = pi
+        parent_hdr = pe.header_va
+    }
+    let eff_idx = st.ext.effects10.len().to_u32()
+    let eff_vtbl = ext_vtable_va(st, VTABLE_OFF_EFFECT10)
+    let .Some(eff_hdr) = alloc_raw_com_header(mut st, eff_vtbl, encode_header_tag(KIND_EFFECT10, eff_idx, 1u32)) else {
+        return .Err(E_OUTOFMEMORY)
+    }
+    let pool_hdr = 0u64
+    if is_pool {
+        let p_vtbl = ext_vtable_va(st, VTABLE_OFF_EFFECT_POOL10)
+        let .Some(ph) = alloc_raw_com_header(mut st, p_vtbl, encode_header_tag(KIND_EFFECT_POOL10, eff_idx, 1u32)) else {
+            poison_and_free_header(mut st, eff_hdr)
+            return .Err(E_OUTOFMEMORY)
+        }
+        pool_hdr = ph
+    }
+    let var_vtbl = ext_vtable_va(st, VTABLE_OFF_EFFECT_VAR10)
+    let type_vtbl = ext_vtable_va(st, VTABLE_OFF_EFFECT_TYPE10)
+    let tech_vtbl = ext_vtable_va(st, VTABLE_OFF_EFFECT_TECH10)
+    let pass_vtbl = ext_vtable_va(st, VTABLE_OFF_EFFECT_PASS10)
+
+    let storages: Vec<Effect10Storage> = Vec.with_capacity(prog.buffers.len())
+    let vars: Vec<Effect10Var> = Vec.new()
+    let buffer_var_ids: Vec<u32> = Vec.with_capacity(prog.buffers.len())
+    let global_var_ids: Vec<u32> = Vec.new()
+    for bi in 0u64..prog.buffers.len() {
+        let .Some(b) = prog.buffers.get_view(bi) else { continue }
+        let bname = b.name.clone()
+        let bsize = b.size
+        let bbind = b.bind
+        let mcnt = b.members.len()
+        let raw_bytes = Vec.zeroed_u8(bsize.to_u64())
+        for mi in 0u64..mcnt {
+            let .Some(m) = b.members.get_view(mi) else { continue }
+            if m.has_default {
+                let off = m.offset.to_u64()
+                for k in 0u64..m.default_bytes.len() {
+                    if off + k < raw_bytes.len() { raw_bytes[off + k] = m.default_bytes[k] }
+                }
+            }
+        }
+        let sidx = storages.len().to_u32()
+        storages.push(Effect10Storage { bytes: move raw_bytes })
+        let bvid = vars.len().to_u32()
+        let b_hdr = alloc_raw_com_header(mut st, var_vtbl, encode_header_tag(KIND_EFFECT_VAR10, bvid, 1u32)) ?? 0u64
+        let bt_hdr = alloc_raw_com_header(mut st, type_vtbl, encode_header_tag(KIND_EFFECT_TYPE10, bvid, 1u32)) ?? 0u64
+        let bn_va = eff10_alloc_cstr_opt(mut st, bname)
+        let btn_va = eff10_alloc_cstr_opt(mut st, "cbuffer")
+        vars.push(Effect10Var {
+            header_va: b_hdr, type_header_va: bt_hdr,
+            name: move bname, semantic: "", name_va: bn_va, semantic_va: 0u64, type_name_va: btn_va,
+            is_buffer: true, ty: Fx10Numeric { base: 0u32, columns: 0u32 },
+            offset: 0u32, size: bsize, bind: bbind, is_pool,
+            storage_idx: sidx, parent_var_idx: EFF10_INVALID_SENTINEL,
+            first_member: bvid + 1u32, member_count: mcnt.to_u32(),
+        })
+        buffer_var_ids.push(bvid)
+        for mi in 0u64..mcnt {
+            let .Some(b2) = prog.buffers.get_view(bi) else { continue }
+            let .Some(m) = b2.members.get_view(mi) else { continue }
+            let mname = m.name.clone()
+            let msem = m.semantic.clone()
+            let mty = m.ty
+            let moff = m.offset
+            let mvid = vars.len().to_u32()
+            let m_hdr = alloc_raw_com_header(mut st, var_vtbl, encode_header_tag(KIND_EFFECT_VAR10, mvid, 1u32)) ?? 0u64
+            let mt_hdr = alloc_raw_com_header(mut st, type_vtbl, encode_header_tag(KIND_EFFECT_TYPE10, mvid, 1u32)) ?? 0u64
+            let mn_va = eff10_alloc_cstr_opt(mut st, mname)
+            let ms_va = eff10_alloc_cstr_opt(mut st, msem)
+            let mtn_va = eff10_alloc_cstr_opt(mut st, fx10_num_name(mty))
+            vars.push(Effect10Var {
+                header_va: m_hdr, type_header_va: mt_hdr,
+                name: move mname, semantic: move msem, name_va: mn_va, semantic_va: ms_va, type_name_va: mtn_va,
+                is_buffer: false, ty: mty,
+                offset: moff, size: mty.columns * 4u32, bind: FX10_NO_BIND, is_pool,
+                storage_idx: sidx, parent_var_idx: bvid,
+                first_member: 0u32, member_count: 0u32,
+            })
+            global_var_ids.push(mvid)
+        }
+    }
+    let techs: Vec<Effect10Tech> = Vec.with_capacity(prog.techniques.len())
+    for ti in 0u64..prog.techniques.len() {
+        let .Some(t) = prog.techniques.get_view(ti) else { continue }
+        let tname = t.name.clone()
+        let pcnt = t.passes.len()
+        let t_hdr = alloc_raw_com_header(mut st, tech_vtbl, encode_header_tag(KIND_EFFECT_TECH10, ti.to_u32(), 1u32)) ?? 0u64
+        let tn_va = eff10_alloc_cstr_opt(mut st, tname)
+        let passes: Vec<Effect10Pass> = Vec.with_capacity(pcnt)
+        for pi in 0u64..pcnt {
+            let .Some(t2) = prog.techniques.get_view(ti) else { continue }
+            let pname = t2.passes.get_cloned(pi) ?? ""
+            let p_hdr = alloc_raw_com_header(mut st, pass_vtbl, encode_header_tag(KIND_EFFECT_PASS10, pi.to_u32(), 1u32)) ?? 0u64
+            let pn_va = eff10_alloc_cstr_opt(mut st, pname)
+            passes.push(Effect10Pass { header_va: p_hdr, name: move pname, name_va: pn_va })
+        }
+        techs.push(Effect10Tech { header_va: t_hdr, name: move tname, name_va: tn_va, passes: move passes })
+    }
+    if has_parent {
+        if ((try st.ext.effects10.replace(parent_idx.to_u64(), .None)).ok() ?? .None) is .Some(pobj) {
+            pobj.refcount += 1u32
+            let _ = (try st.ext.effects10.replace(parent_idx.to_u64(), .Some(move pobj))).is_ok()
+        }
+    }
+    st.ext.ext_objects.insert(eff_hdr, .Effect10(eff_idx))
+    if pool_hdr != 0u64 {
+        st.ext.ext_objects.insert(pool_hdr, .EffectPool10(eff_idx))
+    }
+    for vi in 0u64..vars.len() {
+        let .Some(v) = vars.get_view(vi) else { continue }
+        st.ext.ext_objects.insert(v.header_va, .EffectVar10(eff_idx, vi.to_u32()))
+        st.ext.ext_objects.insert(v.type_header_va, .EffectType10(eff_idx, vi.to_u32()))
+    }
+    for ti in 0u64..techs.len() {
+        let .Some(t) = techs.get_view(ti) else { continue }
+        st.ext.ext_objects.insert(t.header_va, .EffectTech10(eff_idx, ti.to_u32()))
+        for pi in 0u64..t.passes.len() {
+            let .Some(p) = t.passes.get_view(pi) else { continue }
+            st.ext.ext_objects.insert(p.header_va, .EffectPass10(eff_idx, ti.to_u32(), pi.to_u32()))
+        }
+    }
+    st.ext.effects10.push(.Some(Effect10Obj {
+        header_va: eff_hdr, pool_header_va: pool_hdr, refcount: 1u32,
+        device_va, has_parent, parent_idx, parent_header_va: parent_hdr,
+        program: move prog, storages: move storages, vars: move vars,
+        buffer_var_ids: move buffer_var_ids, global_var_ids: move global_var_ids,
+        techs: move techs, optimized: false,
+    }))
+    let ret_va = if is_pool { pool_hdr } else { eff_hdr }
+    .Ok((eff_hdr, ret_va))
+}
+
+priv fn eff10_write_err_unlocked(msg: str, pp_err: u64) needs { port_guest_mem.GuestMemSys, D3dxStateLease } {
+    if pp_err == 0u64 || !eff10_probe_w(pp_err, 8u64) { return }
+    let .Some(st) = D3dxStateLease.take() else { return }
+    let _ = write_cstr_blob(mut st, msg, pp_err)
+    D3dxStateLease.put(move st)
+}
+
+priv fn eff10_compile_and_create_unlocked(
+    dev_va: u64,
+    parent_va: u64,
+    is_pool: bool,
+    legacy: bool,
+    flags: u32,
+    fx_flags: u32,
+    has_profile: bool,
+    profile: str,
+    filename: str,
+    defines: [shader_tools.MacroDefine],
+    include_va: u64,
+    src_bytes: [u8],
+    pp_out: u64,
+    pp_err: u64,
+) -> i32 needs { port_guest_mem.GuestMemSys, D3dxHost, D3dxStateLease } {
+    if pp_err != 0u64 && eff10_probe_w(pp_err, 8u64) {
+        port_guest_mem.GuestMemSys.wr_u64(pp_err, 0u64)
+    }
+    let is_dxbc = src_bytes.len() >= 4u64
+        && src_bytes[0] == 68u8 && src_bytes[1] == 88u8
+        && src_bytes[2] == 66u8 && src_bytes[3] == 67u8
+    let bytecode: Vec<u8> = if is_dxbc {
+        let v: Vec<u8> = Vec.with_capacity(src_bytes.len())
+        for i in 0u64..src_bytes.len() { v.push(src_bytes[i]) }
+        move v
+    } else {
+        if !has_profile {
+            eff10_write_err_unlocked("FX10 source requires a target profile", pp_err)
+            return D3DERR_INVALIDCALL
+        }
+        let text = match (try std.text.from_utf8_slice(src_bytes)) {
+            .Ok(s) => move s
+            .Err(_) => {
+                eff10_write_err_unlocked("invalid FX10 text or size", pp_err)
+                return E_FAIL
+            }
+        }
+        let tlen = text.len()
+        while tlen > 0u64 && text.byte(tlen - 1u64) == 0u8 { tlen -= 1u64 }
+        let pre = if include_va > 1u64 || defines.len() > 0u64 || text.contains("#") {
+            match preprocess_text_with_opt_include(text[0u64..tlen].clone(), filename, defines, include_va) {
+                .Ok(s) => move s
+                .Err(e) => {
+                    eff10_write_err_unlocked("$e", pp_err)
+                    return E_FAIL
+                }
+            }
+        } else {
+            text[0u64..tlen].clone()
+        }
+        match fx10_compile_source(pre, profile, flags, legacy) {
+            .Ok(b) => move b
+            .Err(msg) => {
+                eff10_write_err_unlocked(msg, pp_err)
+                return E_FAIL
+            }
+        }
+    }
+    if !is_pool && (((fx_flags & 1u32) != 0u32) == (parent_va == 0u64)) {
+        return E_INVALIDARG
+    }
+    let prog = match fx10_decode(bytecode.view_of()) {
+        .Ok(p) => move p
+        .Err(_) => return E_FAIL
+    }
+    let .Some(add_fn) = eff10_checked_com_slot(dev_va, 1u64) else { return E_INVALIDARG }
+    if eff10_checked_com_slot(dev_va, 2u64).is_none() { return E_INVALIDARG }
+    let add_args: [u64; 1] = [dev_va]
+    let .Some(rc) = D3dxHost.call_guest(add_fn, add_args) else { return E_INVALIDARG }
+    if (rc & 0xFFFF_FFFFu64) == 0u64 { return E_INVALIDARG }
+    let .Some(st) = D3dxStateLease.take() else {
+        let empty: [u64; 0] = []
+        let _ = d3dx_call_com(dev_va, 2u64, empty)
+        return E_FAIL
+    }
+    let built = eff10_build_from_program(mut st, move prog, dev_va, parent_va, is_pool)
+    D3dxStateLease.put(move st)
+    match built {
+        .Ok((_, ret_va)) => {
+            if !eff10_probe_w(pp_out, 8u64) {
+                let empty: [u64; 0] = []
+                let _ = d3dx_call_com(ret_va, 2u64, empty)
+                return E_INVALIDARG
+            }
+            port_guest_mem.GuestMemSys.wr_u64(pp_out, ret_va)
+            S_OK
+        }
+        .Err(hr) => {
+            let empty: [u64; 0] = []
+            let _ = d3dx_call_com(dev_va, 2u64, empty)
+            hr
+        }
+    }
+}
+
+priv fn eff10_run_pump_item_unlocked(item: Effect10WorkItem, execute: bool) needs {
+    port_guest_mem.GuestMemSys, D3dxHost, D3dxStateLease
+} {
+    let hr = if execute {
+        eff10_compile_and_create_unlocked(
+            item.dev_va, item.parent_va, item.is_pool, item.legacy,
+            item.flags, item.fx_flags, item.has_profile, item.profile,
+            item.filename, item.defines.view_of(), item.include_va,
+            item.src_bytes.view_of(), item.pp_out, item.pp_err,
+        )
+    } else {
+        E_FAIL
+    }
+    if execute && item.p_hr != 0u64 && eff10_probe_w(item.p_hr, 4u64) {
+        port_guest_mem.GuestMemSys.wr_u32(item.p_hr, hr.cast_unsigned())
+    }
+    let empty: [u64; 0] = []
+    if item.parent_va != 0u64 {
+        let .Some(st) = D3dxStateLease.take() else { return }
+        let drop_devs: Vec<u64> = Vec.new()
+        if st.ext.ext_objects.lookup(item.parent_va) is .Some(.EffectPool10(pi)) {
+            let _ = eff10_release_locked(mut st, pi, mut drop_devs)
+        }
+        D3dxStateLease.put(move st)
+        eff10_release_devs(move drop_devs)
+    }
+    if item.dev_va != 0u64 {
+        let _ = d3dx_call_com(item.dev_va, 2u64, empty)
+    }
+}
+
+priv fn d3dx10_create_effect_common_unlocked(
+    a: Win64Args,
+    src_kind: u32,
+    is_pool: bool,
+    legacy: bool,
+) -> D3dxUnlockedResult needs { port_guest_mem.GuestMemSys, std.sys.Fs, D3dxHost, D3dxStateLease } {
+    let off = if src_kind == EFF10_SRC_FILE_A || src_kind == EFF10_SRC_FILE_W { 0u64 } else { 2u64 }
+    let fname_va = if src_kind == EFF10_SRC_FILE_A || src_kind == EFF10_SRC_FILE_W {
+        a.rcx
+    } else {
+        a.r8
+    }
+    let fname_wide = src_kind == EFF10_SRC_FILE_W || src_kind == EFF10_SRC_RES_W
+    let def_idx = if off == 0u64 { 1u64 } else { 3u64 }
+    let defines_va = a.try_arg(def_idx) ?? 0u64
+    let include_va = a.try_arg(def_idx + 1u64) ?? 0u64
+    let profile_va = a.try_arg(def_idx + 2u64) ?? 0u64
+    let flags = low_u32(a.try_arg(def_idx + 3u64) ?? 0u64)
+    let fx_flags = low_u32(a.try_arg(def_idx + 4u64) ?? 0u64)
+    let dev_va = a.try_arg(def_idx + 5u64) ?? 0u64
+    let parent_va = if is_pool { 0u64 } else { a.try_arg(def_idx + 6u64) ?? 0u64 }
+    let pump_idx = if is_pool { def_idx + 6u64 } else { def_idx + 7u64 }
+    let pump_va = a.try_arg(pump_idx) ?? 0u64
+    let pp_out = a.try_arg(pump_idx + 1u64) ?? 0u64
+    let pp_err = a.try_arg(pump_idx + 2u64) ?? 0u64
+    let p_hr = a.try_arg(pump_idx + 3u64) ?? 0u64
+
+    let src_bytes: Vec<u8> = match src_kind {
+        EFF10_SRC_MEM => {
+            if a.rcx == 0u64 || a.rdx == 0u64 { return .Handled(DispatchResult.ok_hr(E_FAIL)) }
+            if a.rdx > EFF10_MAX_DATA { return .Handled(DispatchResult.ok_hr(E_OUTOFMEMORY)) }
+            if !eff10_probe_r(a.rcx, a.rdx) { return .Handled(DispatchResult.ok_hr(E_FAIL)) }
+            let .Some(v) = guest_read_vec(a.rcx, a.rdx, EFF10_MAX_DATA) else {
+                return .Handled(DispatchResult.ok_hr(E_FAIL))
+            }
+            move v
+        }
+        EFF10_SRC_FILE_A | EFF10_SRC_FILE_W => {
+            if a.rcx == 0u64 { return .Handled(DispatchResult.ok_hr(E_FAIL)) }
+            let .Some(wp) = read_guest_path(a.rcx, fname_wide) else {
+                return .Handled(DispatchResult.ok_hr(E_FAIL))
+            }
+            let .Some(st) = D3dxStateLease.take() else { return .StateUnavailable }
+            let bo = read_vfs_image_bytes(st, wp)
+            D3dxStateLease.put(move st)
+            let .Some(v) = bo else {
+                return .Handled(DispatchResult.ok_hr(D3D10_ERROR_FILE_NOT_FOUND))
+            }
+            move v
+        }
+        _ => {
+            if a.rdx == 0u64 { return .Handled(DispatchResult.ok_hr(D3DXERR_INVALIDDATA)) }
+            let .Some(v) = load_pe_resource_by_type(a.rcx, a.rdx, fname_wide, D3D_RT_RCDATA) else {
+                return .Handled(DispatchResult.ok_hr(D3DXERR_INVALIDDATA))
+            }
+            move v
+        }
+    }
+    if dev_va == 0u64 { return .Handled(DispatchResult.ok_hr(E_FAIL)) }
+    if pp_out == 0u64 || !eff10_probe_w(pp_out, 8u64) {
+        return .Handled(DispatchResult.ok_hr(E_INVALIDARG))
+    }
+    if pp_err != 0u64 && (!eff10_probe_w(pp_err, 8u64) || spans_overlap(pp_out, pp_err, 8u64)) {
+        return .Handled(DispatchResult.ok_hr(E_INVALIDARG))
+    }
+    if p_hr != 0u64 && !eff10_probe_w(p_hr, 4u64) {
+        return .Handled(DispatchResult.ok_hr(E_INVALIDARG))
+    }
+    let eff_inc = if include_va == 0u64 && src_kind != EFF10_SRC_RES_A && src_kind != EFF10_SRC_RES_W {
+        1u64
+    } else {
+        include_va
+    }
+    let .Some(defines) = read_d3d_macros(defines_va) else {
+        return .Handled(DispatchResult.ok_hr(E_INVALIDARG))
+    }
+    let filename = if fname_va != 0u64 { read_guest_path(fname_va, fname_wide) ?? "" } else { "" }
+    let has_profile = profile_va != 0u64
+    let profile = if has_profile {
+        match (try win32_rt_base.read_cstr_u8(profile_va, 64u64)) {
+            .Ok(s) => move s
+            .Err(_) => return .Handled(DispatchResult.ok_hr(E_INVALIDARG))
+        }
+    } else {
+        ""
+    }
+    if !is_pool && (((fx_flags & 1u32) != 0u32) == (parent_va == 0u64)) {
+        return .Handled(DispatchResult.ok_hr(E_INVALIDARG))
+    }
+    if pump_va != 0u64 {
+        let .Some(add_fn) = eff10_checked_com_slot(dev_va, 1u64) else {
+            return .Handled(DispatchResult.ok_hr(E_INVALIDARG))
+        }
+        if eff10_checked_com_slot(dev_va, 2u64).is_none() {
+            return .Handled(DispatchResult.ok_hr(E_INVALIDARG))
+        }
+        let .Some(rc) = D3dxHost.call_guest(add_fn, [dev_va]) else {
+            return .Handled(DispatchResult.ok_hr(E_INVALIDARG))
+        }
+        if (rc & 0xFFFF_FFFFu64) == 0u64 { return .Handled(DispatchResult.ok_hr(E_INVALIDARG)) }
+        let .Some(st) = D3dxStateLease.take() else {
+            let empty: [u64; 0] = []
+            let _ = d3dx_call_com(dev_va, 2u64, empty)
+            return .StateUnavailable
+        }
+        let .Some(.ThreadPump(pidx)) = st.ext.ext_objects.lookup(pump_va) else {
+            D3dxStateLease.put(move st)
+            let empty: [u64; 0] = []
+            let _ = d3dx_call_com(dev_va, 2u64, empty)
+            return .Handled(DispatchResult.ok_hr(E_INVALIDARG))
+        }
+        if parent_va != 0u64 {
+            let .Some(.EffectPool10(ei)) = st.ext.ext_objects.lookup(parent_va) else {
+                D3dxStateLease.put(move st)
+                let empty: [u64; 0] = []
+                let _ = d3dx_call_com(dev_va, 2u64, empty)
+                return .Handled(DispatchResult.ok_hr(E_INVALIDARG))
+            }
+            if ((try st.ext.effects10.replace(ei.to_u64(), .None)).ok() ?? .None) is .Some(pe) {
+                pe.refcount += 1u32
+                let _ = (try st.ext.effects10.replace(ei.to_u64(), .Some(move pe))).is_ok()
+            }
+        }
+        if ((try st.ext.thread_pumps.replace(pidx.to_u64(), .None)).ok() ?? .None) is .Some(pobj) {
+            pobj.effect_items.push(Effect10WorkItem {
+                dev_va, parent_va, is_pool, legacy, flags, fx_flags, has_profile,
+                profile: move profile, filename: move filename, defines: move defines,
+                include_va: eff_inc, src_bytes: move src_bytes, pp_out, pp_err, p_hr,
+            })
+            let _ = (try st.ext.thread_pumps.replace(pidx.to_u64(), .Some(move pobj))).is_ok()
+        }
+        D3dxStateLease.put(move st)
+        port_guest_mem.GuestMemSys.wr_u64(pp_out, 0u64)
+        if pp_err != 0u64 { port_guest_mem.GuestMemSys.wr_u64(pp_err, 0u64) }
+        return .Handled(DispatchResult.ok_hr(S_OK))
+    }
+    let hr = eff10_compile_and_create_unlocked(
+        dev_va, parent_va, is_pool, legacy, flags, fx_flags, has_profile,
+        profile, filename, defines.view_of(), eff_inc, src_bytes.view_of(), pp_out, pp_err,
+    )
+    .Handled(DispatchResult.ok_hr(hr))
+}
+
+priv fn eff10_convert_word(val: u32, from: u32, to: u32) -> u32 {
+    if from == to { return val }
+    let bval = if val != 0u32 { 0xFFFF_FFFFu32 } else { 0u32 }
+    if to == 4u32 { return bval }
+    let v = if from == 4u32 { bval } else { val }
+    if from == 1u32 {
+        let f = std.f32.from_bits(v)
+        if f >= -2_147_483_648.0f32 && f < 2_147_483_648.0f32 {
+            f.to_i32().cast_unsigned()
+        } else {
+            0x8000_0000u32
+        }
+    } else if to == 1u32 {
+        std.f32.to_bits(v.cast_signed().to_f32())
+    } else {
+        v
+    }
+}
+
+priv fn eff10_lookup_var_in(
+    obj: Effect10Obj,
+    is_buf: bool,
+    name: str,
+    by_sem: bool,
+) -> Option<u64> {
+    if by_sem && name.is_empty() { return .None }
+    let ids = if is_buf { obj.buffer_var_ids.view_of() } else { obj.global_var_ids.view_of() }
+    for i in 0u64..ids.len() {
+        let .Some(v) = obj.vars.get_view(ids[i].to_u64()) else { continue }
+        let hit = if by_sem { eff10_ascii_eq_ci(v.semantic, name) } else { v.name == name }
+        if hit { return .Some(v.header_va) }
+    }
+    .None
+}
+
+priv fn eff10_lookup_var_idx_in(obj: Effect10Obj, is_buf: bool, idx: u64) -> Option<u64> {
+    let ids = if is_buf { obj.buffer_var_ids.view_of() } else { obj.global_var_ids.view_of() }
+    if idx >= ids.len() { return .None }
+    let .Some(v) = obj.vars.get_view(ids[idx].to_u64()) else { return .None }
+    .Some(v.header_va)
+}
+
+priv fn eff10_query_locked(
+    mut st: D3dxState,
+    eff_idx: u32,
+    riid_va: u64,
+    ppv_va: u64,
+) -> i32 needs { port_guest_mem.GuestMemSys } {
+    if !eff10_probe_w(ppv_va, 8u64) { return E_POINTER }
+    if !eff10_probe_r(riid_va, 16u64) { return E_INVALIDARG }
+    let .Some(iid) = guest_read_guid(riid_va) else { return E_INVALIDARG }
+    let .Some(obj) = (try st.ext.effects10.replace(eff_idx.to_u64(), .None)).ok() ?? .None else {
+        return E_INVALIDARG
+    }
+    let want = if obj.pool_header_va != 0u64 { IID_ID3DXEffectPool } else { IID_ID3D10Effect10 }
+    let ptr = if obj.pool_header_va != 0u64 { obj.pool_header_va } else { obj.header_va }
+    let hr = if iid == want || iid == IID_IUnknown {
+        obj.refcount += 1u32
+        port_guest_mem.GuestMemSys.wr_u64(ppv_va, ptr)
+        S_OK
+    } else {
+        port_guest_mem.GuestMemSys.wr_u64(ppv_va, 0u64)
+        E_NOINTERFACE
+    }
+    let _ = (try st.ext.effects10.replace(eff_idx.to_u64(), .Some(move obj))).is_ok()
+    hr
+}
+
+priv fn effect10_dispatch_unlocked(slot: u64, a: Win64Args, via_pool: bool) -> D3dxUnlockedResult needs {
+    port_guest_mem.GuestMemSys, D3dxHost, D3dxStateLease
+} {
+    let this_va = a.rcx
+    let .Some(st) = D3dxStateLease.take() else { return .StateUnavailable }
+    let eff_idx_opt: Option<u32> = match st.ext.ext_objects.lookup(this_va) {
+        .Some(.Effect10(i)) => if !via_pool { .Some(i) } else { .None }
+        .Some(.EffectPool10(i)) => if via_pool { .Some(i) } else { .None }
+        _ => .None
+    }
+    let .Some(eff_idx) = eff_idx_opt else {
+        D3dxStateLease.put(move st)
+        return .Handled(DispatchResult.ok_u64(0u64))
+    }
+    if slot == 0u64 {
+        let hr = eff10_query_locked(mut st, eff_idx, a.rdx, a.r8)
+        D3dxStateLease.put(move st)
+        return .Handled(DispatchResult.ok_hr(hr))
+    }
+    if slot == 1u64 {
+        let rc = 0u64
+        if ((try st.ext.effects10.replace(eff_idx.to_u64(), .None)).ok() ?? .None) is .Some(obj) {
+            obj.refcount += 1u32
+            rc = obj.refcount.to_u64()
+            let _ = (try st.ext.effects10.replace(eff_idx.to_u64(), .Some(move obj))).is_ok()
+        }
+        D3dxStateLease.put(move st)
+        return .Handled(DispatchResult.ok_u64(rc))
+    }
+    if slot == 2u64 {
+        let drop_devs: Vec<u64> = Vec.new()
+        let rc = eff10_release_locked(mut st, eff_idx, mut drop_devs).to_u64()
+        D3dxStateLease.put(move st)
+        eff10_release_devs(move drop_devs)
+        return .Handled(DispatchResult.ok_u64(rc))
+    }
+    if via_pool {
+        let res = if slot == 3u64 {
+            let hdr = match st.ext.effects10.get_view(eff_idx.to_u64()) {
+                .Some(.Some(o)) => o.header_va
+                _ => 0u64
+            }
+            DispatchResult.ok_u64(hdr)
+        } else {
+            DispatchResult.ok_hr(E_NOTIMPL)
+        }
+        D3dxStateLease.put(move st)
+        return .Handled(res)
+    }
+    if slot == 5u64 {
+        let dev = match st.ext.effects10.get_view(eff_idx.to_u64()) {
+            .Some(.Some(o)) => o.device_va
+            _ => 0u64
+        }
+        D3dxStateLease.put(move st)
+        if !eff10_probe_w(a.rdx, 8u64) { return .Handled(DispatchResult.ok_hr(E_INVALIDARG)) }
+        let empty: [u64; 0] = []
+        let _ = d3dx_call_com(dev, 1u64, empty)
+        port_guest_mem.GuestMemSys.wr_u64(a.rdx, dev)
+        return .Handled(DispatchResult.ok_hr(S_OK))
+    }
+    let res = match slot {
+        3u64 => DispatchResult.ok_u64(1u64)
+        4u64 => {
+            let ip = match st.ext.effects10.get_view(eff_idx.to_u64()) {
+                .Some(.Some(o)) => o.pool_header_va != 0u64
+                _ => false
+            }
+            DispatchResult.ok_u64(if ip { 1u64 } else { 0u64 })
+        }
+        6u64 => {
+            if !eff10_probe_w(a.rdx, 24u64) {
+                DispatchResult.ok_hr(E_INVALIDARG)
+            } else {
+                let (is_ch, cbs, vars_n, techs_n, has_p, pidx) = match st.ext.effects10.get_view(eff_idx.to_u64()) {
+                    .Some(.Some(o)) => (
+                        if o.has_parent { 1u32 } else { 0u32 },
+                        o.buffer_var_ids.len().to_u32(),
+                        o.global_var_ids.len().to_u32(),
+                        o.techs.len().to_u32(),
+                        o.has_parent, o.parent_idx,
+                    )
+                    _ => (0u32, 0u32, 0u32, 0u32, false, 0u32)
+                }
+                let (scbs, svars) = if has_p {
+                    match st.ext.effects10.get_view(pidx.to_u64()) {
+                        .Some(.Some(po)) => (po.buffer_var_ids.len().to_u32(), po.global_var_ids.len().to_u32())
+                        _ => (0u32, 0u32)
+                    }
+                } else { (0u32, 0u32) }
+                port_guest_mem.GuestMemSys.wr_u32(a.rdx, is_ch)
+                port_guest_mem.GuestMemSys.wr_u32(a.rdx + 4u64, cbs)
+                port_guest_mem.GuestMemSys.wr_u32(a.rdx + 8u64, scbs)
+                port_guest_mem.GuestMemSys.wr_u32(a.rdx + 12u64, vars_n)
+                port_guest_mem.GuestMemSys.wr_u32(a.rdx + 16u64, svars)
+                port_guest_mem.GuestMemSys.wr_u32(a.rdx + 20u64, techs_n)
+                DispatchResult.ok_hr(S_OK)
+            }
+        }
+        7u64 | 9u64 => {
+            let is_buf = slot == 7u64
+            let want = low_u32(a.rdx).to_u64()
+            let found = 0u64
+            let (own_n, has_p, pidx) = match st.ext.effects10.get_view(eff_idx.to_u64()) {
+                .Some(.Some(o)) => {
+                    found = eff10_lookup_var_idx_in(o, is_buf, want) ?? 0u64
+                    let n = if is_buf { o.buffer_var_ids.len() } else { o.global_var_ids.len() }
+                    (n, o.has_parent, o.parent_idx)
+                }
+                _ => (0u64, false, 0u32)
+            }
+            if found == 0u64 && has_p && want >= own_n {
+                if st.ext.effects10.get_view(pidx.to_u64()) is .Some(.Some(po)) {
+                    found = eff10_lookup_var_idx_in(po, is_buf, want - own_n) ?? 0u64
+                }
+            }
+            DispatchResult.ok_u64(if found != 0u64 { found } else { eff10_ensure_invalid(mut st, 0u32) })
+        }
+        8u64 | 10u64 | 11u64 => {
+            let is_buf = slot == 8u64
+            let by_sem = slot == 11u64
+            let found = 0u64
+            if eff10_read_ident(a.rdx) is .Some(nm) {
+                let (has_p, pidx) = match st.ext.effects10.get_view(eff_idx.to_u64()) {
+                    .Some(.Some(o)) => {
+                        found = eff10_lookup_var_in(o, is_buf, nm, by_sem) ?? 0u64
+                        (o.has_parent, o.parent_idx)
+                    }
+                    _ => (false, 0u32)
+                }
+                if found == 0u64 && has_p {
+                    if st.ext.effects10.get_view(pidx.to_u64()) is .Some(.Some(po)) {
+                        found = eff10_lookup_var_in(po, is_buf, nm, by_sem) ?? 0u64
+                    }
+                }
+            }
+            DispatchResult.ok_u64(if found != 0u64 { found } else { eff10_ensure_invalid(mut st, 0u32) })
+        }
+        12u64 => {
+            let want = low_u32(a.rdx).to_u64()
+            let found = match st.ext.effects10.get_view(eff_idx.to_u64()) {
+                .Some(.Some(o)) => match o.techs.get_view(want) {
+                    .Some(t) => t.header_va
+                    .None => 0u64
+                }
+                _ => 0u64
+            }
+            DispatchResult.ok_u64(if found != 0u64 { found } else { eff10_ensure_invalid(mut st, 2u32) })
+        }
+        13u64 => {
+            let found = 0u64
+            if eff10_read_ident(a.rdx) is .Some(nm) {
+                if st.ext.effects10.get_view(eff_idx.to_u64()) is .Some(.Some(o)) {
+                    for ti in 0u64..o.techs.len() {
+                        let .Some(t) = o.techs.get_view(ti) else { continue }
+                        if t.name == nm { found = t.header_va; break }
+                    }
+                }
+            }
+            DispatchResult.ok_u64(if found != 0u64 { found } else { eff10_ensure_invalid(mut st, 2u32) })
+        }
+        14u64 => {
+            if ((try st.ext.effects10.replace(eff_idx.to_u64(), .None)).ok() ?? .None) is .Some(obj) {
+                obj.optimized = true
+                let _ = (try st.ext.effects10.replace(eff_idx.to_u64(), .Some(move obj))).is_ok()
+            }
+            DispatchResult.ok_hr(S_OK)
+        }
+        15u64 => {
+            let opt = match st.ext.effects10.get_view(eff_idx.to_u64()) {
+                .Some(.Some(o)) => o.optimized
+                _ => false
+            }
+            DispatchResult.ok_u64(if opt { 1u64 } else { 0u64 })
+        }
+        _ => DispatchResult.ok_hr(E_NOTIMPL)
+    }
+    D3dxStateLease.put(move st)
+    .Handled(res)
+}
+
+priv fn eff10_var_transfer(
+    mut obj: Effect10Obj,
+    vid: u32,
+    base: u32,
+    is_get: bool,
+    vals_va: u64,
+    use_imm: bool,
+    imm_word: u32,
+) -> i32 needs { port_guest_mem.GuestMemSys } {
+    let .Some(v) = obj.vars.get_view(vid.to_u64()) else { return E_FAIL }
+    if v.is_buffer { return E_FAIL }
+    let cols = v.ty.columns.to_u64()
+    let vbase = v.ty.base
+    let voff = v.offset.to_u64()
+    let sidx = v.storage_idx.to_u64()
+    if !use_imm {
+        let .Some(span) = checked_mul64(cols, 4u64) else { return E_INVALIDARG }
+        let ok = if is_get { eff10_probe_w(vals_va, span) } else { eff10_probe_r(vals_va, span) }
+        if !ok { return E_INVALIDARG }
+    }
+    if sidx >= obj.storages.len() { return E_FAIL }
+    let stg = obj.storages[sidx].bytes.view_of_mut()
+    for i in 0u64..cols {
+        let bo = voff + i * 4u64
+        if bo + 4u64 > stg.len() { return E_FAIL }
+        if is_get {
+            let cur = std.bytes.load_u32_le(stg, bo)
+            port_guest_mem.GuestMemSys.wr_u32(vals_va + i * 4u64, eff10_convert_word(cur, vbase, base))
+        } else {
+            let w = if use_imm { imm_word } else { port_guest_mem.GuestMemSys.rd_u32(vals_va + i * 4u64) }
+            std.bytes.store_u32_le_slice(mut stg, bo, eff10_convert_word(w, base, vbase))
+        }
+    }
+    S_OK
+}
+
+priv fn dispatch_effect_var10_slot(
+    mut st: D3dxState,
+    slot: u64,
+    a: Win64Args,
+) -> DispatchResult needs { port_guest_mem.GuestMemSys } {
+    let this_va = a.rcx
+    let .Some(.EffectVar10(eidx, vid)) = st.ext.ext_objects.lookup(this_va) else {
+        return DispatchResult.ok_u64(0u64)
+    }
+    if eidx == EFF10_INVALID_SENTINEL {
+        if slot == 0u64 { return DispatchResult.ok_u64(0u64) }
+        if slot == 1u64 { return DispatchResult.ok_u64(eff10_ensure_invalid(mut st, 1u32)) }
+        if slot >= 3u64 && slot < 23u64 { return DispatchResult.ok_u64(eff10_ensure_invalid(mut st, 0u32)) }
+        return DispatchResult.ok_hr(E_FAIL)
+    }
+    let .Some(obj) = (try st.ext.effects10.replace(eidx.to_u64(), .None)).ok() ?? .None else {
+        return DispatchResult.ok_hr(E_FAIL)
+    }
+    let res = if slot == 0u64 {
+        DispatchResult.ok_u64(1u64)
+    } else if slot == 1u64 {
+        let th = match obj.vars.get_view(vid.to_u64()) { .Some(v) => v.type_header_va, .None => 0u64 }
+        DispatchResult.ok_u64(th)
+    } else if slot == 2u64 {
+        let hr = if !eff10_probe_w(a.rdx, 32u64) {
+            E_INVALIDARG
+        } else if obj.vars.get_view(vid.to_u64()) is .Some(v) {
+            let exp = v.bind != FX10_NO_BIND
+            let fl = (if v.is_pool { 1u32 } else { 0u32 }) | (if exp { 4u32 } else { 0u32 })
+            port_guest_mem.GuestMemSys.wr_u64(a.rdx, v.name_va)
+            port_guest_mem.GuestMemSys.wr_u64(a.rdx + 8u64, v.semantic_va)
+            port_guest_mem.GuestMemSys.wr_u32(a.rdx + 16u64, fl)
+            port_guest_mem.GuestMemSys.wr_u32(a.rdx + 20u64, 0u32)
+            port_guest_mem.GuestMemSys.wr_u32(a.rdx + 24u64, v.offset)
+            port_guest_mem.GuestMemSys.wr_u32(a.rdx + 28u64, if exp { v.bind } else { 0u32 })
+            S_OK
+        } else { E_FAIL }
+        DispatchResult.ok_hr(hr)
+    } else if slot == 9u64 {
+        let pva = match obj.vars.get_view(vid.to_u64()) {
+            .Some(v) => if v.parent_var_idx == EFF10_INVALID_SENTINEL {
+                eff10_ensure_invalid(mut st, 0u32)
+            } else {
+                match obj.vars.get_view(v.parent_var_idx.to_u64()) { .Some(pv) => pv.header_va, .None => 0u64 }
+            }
+            .None => 0u64
+        }
+        DispatchResult.ok_u64(pva)
+    } else if slot >= 3u64 && slot < 23u64 {
+        let is_buf = match obj.vars.get_view(vid.to_u64()) { .Some(v) => v.is_buffer, .None => false }
+        let cols = match obj.vars.get_view(vid.to_u64()) { .Some(v) => v.ty.columns, .None => 0u32 }
+        let self_slot = if is_buf { 17u64 } else if cols == 1u32 { 10u64 } else { 11u64 }
+        if slot == self_slot {
+            DispatchResult.ok_u64(this_va)
+        } else if slot == 5u64 {
+            let mi = low_u32(a.rdx)
+            let found = match obj.vars.get_view(vid.to_u64()) {
+                .Some(v) => if mi < v.member_count {
+                    match obj.vars.get_view((v.first_member + mi).to_u64()) { .Some(m) => m.header_va, .None => 0u64 }
+                } else { 0u64 }
+                .None => 0u64
+            }
+            DispatchResult.ok_u64(if found != 0u64 { found } else { eff10_ensure_invalid(mut st, 0u32) })
+        } else if slot == 6u64 || slot == 7u64 {
+            let by_sem = slot == 7u64
+            let found = 0u64
+            if eff10_read_ident(a.rdx) is .Some(nm) && (!by_sem || !nm.is_empty()) {
+                if obj.vars.get_view(vid.to_u64()) is .Some(v) {
+                    for k in 0u32..v.member_count {
+                        let .Some(m) = obj.vars.get_view((v.first_member + k).to_u64()) else { continue }
+                        let hit = if by_sem { eff10_ascii_eq_ci(m.semantic, nm) } else { m.name == nm }
+                        if hit { found = m.header_va; break }
+                    }
+                }
+            }
+            DispatchResult.ok_u64(if found != 0u64 { found } else { eff10_ensure_invalid(mut st, 0u32) })
+        } else {
+            DispatchResult.ok_u64(eff10_ensure_invalid(mut st, 0u32))
+        }
+    } else if slot == 23u64 || slot == 24u64 {
+        let is_get = slot == 24u64
+        let ptr = a.rdx
+        let off = low_u32(a.r8)
+        let cnt = low_u32(a.r9)
+        let hr = match obj.vars.get_view(vid.to_u64()) {
+            .Some(v) => {
+                if off > v.size || cnt > v.size - off
+                    || (if is_get { !eff10_probe_w(ptr, cnt.to_u64()) } else { !eff10_probe_r(ptr, cnt.to_u64()) })
+                {
+                    E_INVALIDARG
+                } else if cnt == 0u32 {
+                    S_OK
+                } else {
+                    let sidx = v.storage_idx.to_u64()
+                    let base_off = (v.offset + off).to_u64()
+                    let stg = obj.storages[sidx].bytes.view_of_mut()
+                    for k in 0u64..cnt.to_u64() {
+                        if is_get {
+                            port_guest_mem.GuestMemSys.wr_u8(ptr + k, stg[base_off + k])
+                        } else {
+                            stg[base_off + k] = port_guest_mem.GuestMemSys.rd_u8(ptr + k)
+                        }
+                    }
+                    S_OK
+                }
+            }
+            .None => E_FAIL
+        }
+        DispatchResult.ok_hr(hr)
+    } else {
+        let is_buf = match obj.vars.get_view(vid.to_u64()) { .Some(v) => v.is_buffer, .None => true }
+        let cols = match obj.vars.get_view(vid.to_u64()) { .Some(v) => v.ty.columns, .None => 0u32 }
+        let hr = if is_buf {
+            if slot == 27u64 || slot == 28u64 { D3DERR_INVALIDCALL } else { E_NOTIMPL }
+        } else if cols == 1u32 {
+            match slot {
+                25u64 => eff10_var_transfer(mut obj, vid, 1u32, false, 0u64, true, low_u32(a.xmm1))
+                26u64 => eff10_var_transfer(mut obj, vid, 1u32, true, a.rdx, false, 0u32)
+                27u64 => if low_u32(a.r9) == 0u32 { S_OK } else { eff10_var_transfer(mut obj, vid, 1u32, false, a.rdx, false, 0u32) }
+                28u64 => if low_u32(a.r9) == 0u32 { S_OK } else { eff10_var_transfer(mut obj, vid, 1u32, true, a.rdx, false, 0u32) }
+                29u64 => eff10_var_transfer(mut obj, vid, 2u32, false, 0u64, true, low_u32(a.rdx))
+                30u64 => eff10_var_transfer(mut obj, vid, 2u32, true, a.rdx, false, 0u32)
+                31u64 => if low_u32(a.r9) == 0u32 { S_OK } else { eff10_var_transfer(mut obj, vid, 2u32, false, a.rdx, false, 0u32) }
+                32u64 => if low_u32(a.r9) == 0u32 { S_OK } else { eff10_var_transfer(mut obj, vid, 2u32, true, a.rdx, false, 0u32) }
+                33u64 => eff10_var_transfer(mut obj, vid, 4u32, false, 0u64, true, low_u32(a.rdx))
+                34u64 => eff10_var_transfer(mut obj, vid, 4u32, true, a.rdx, false, 0u32)
+                35u64 => if low_u32(a.r9) == 0u32 { S_OK } else { eff10_var_transfer(mut obj, vid, 4u32, false, a.rdx, false, 0u32) }
+                36u64 => if low_u32(a.r9) == 0u32 { S_OK } else { eff10_var_transfer(mut obj, vid, 4u32, true, a.rdx, false, 0u32) }
+                _ => E_FAIL
+            }
+        } else {
+            match slot {
+                25u64 => eff10_var_transfer(mut obj, vid, 4u32, false, a.rdx, false, 0u32)
+                26u64 => eff10_var_transfer(mut obj, vid, 2u32, false, a.rdx, false, 0u32)
+                27u64 => eff10_var_transfer(mut obj, vid, 1u32, false, a.rdx, false, 0u32)
+                28u64 => eff10_var_transfer(mut obj, vid, 4u32, true, a.rdx, false, 0u32)
+                29u64 => eff10_var_transfer(mut obj, vid, 2u32, true, a.rdx, false, 0u32)
+                30u64 => eff10_var_transfer(mut obj, vid, 1u32, true, a.rdx, false, 0u32)
+                31u64 => if low_u32(a.r9) == 0u32 { S_OK } else { eff10_var_transfer(mut obj, vid, 4u32, false, a.rdx, false, 0u32) }
+                32u64 => if low_u32(a.r9) == 0u32 { S_OK } else { eff10_var_transfer(mut obj, vid, 2u32, false, a.rdx, false, 0u32) }
+                33u64 => if low_u32(a.r9) == 0u32 { S_OK } else { eff10_var_transfer(mut obj, vid, 1u32, false, a.rdx, false, 0u32) }
+                34u64 => if low_u32(a.r9) == 0u32 { S_OK } else { eff10_var_transfer(mut obj, vid, 4u32, true, a.rdx, false, 0u32) }
+                35u64 => if low_u32(a.r9) == 0u32 { S_OK } else { eff10_var_transfer(mut obj, vid, 2u32, true, a.rdx, false, 0u32) }
+                36u64 => if low_u32(a.r9) == 0u32 { S_OK } else { eff10_var_transfer(mut obj, vid, 1u32, true, a.rdx, false, 0u32) }
+                _ => E_FAIL
+            }
+        }
+        DispatchResult.ok_hr(hr)
+    }
+    let _ = (try st.ext.effects10.replace(eidx.to_u64(), .Some(move obj))).is_ok()
+    res
+}
+
+priv fn dispatch_effect_type10_slot(
+    mut st: D3dxState,
+    slot: u64,
+    a: Win64Args,
+) -> DispatchResult needs { port_guest_mem.GuestMemSys } {
+    let .Some(.EffectType10(eidx, vid)) = st.ext.ext_objects.lookup(a.rcx) else {
+        return DispatchResult.ok_u64(0u64)
+    }
+    if eidx == EFF10_INVALID_SENTINEL {
+        if slot == 0u64 || slot == 5u64 || slot == 6u64 { return DispatchResult.ok_u64(0u64) }
+        if slot == 1u64 { return DispatchResult.ok_hr(E_FAIL) }
+        return DispatchResult.ok_u64(eff10_ensure_invalid(mut st, 1u32))
+    }
+    if slot == 0u64 { return DispatchResult.ok_u64(1u64) }
+    let .Some(obj) = (try st.ext.effects10.replace(eidx.to_u64(), .None)).ok() ?? .None else {
+        return DispatchResult.ok_hr(E_FAIL)
+    }
+    let res = if slot == 1u64 {
+        let hr = if !eff10_probe_w(a.rdx, 48u64) {
+            E_INVALIDARG
+        } else if obj.vars.get_view(vid.to_u64()) is .Some(v) {
+            let (cls, svt, rows, cols, packed, stride) = if v.is_buffer {
+                let ps = 0u32
+                for k in 0u32..v.member_count {
+                    if obj.vars.get_view((v.first_member + k).to_u64()) is .Some(m) { ps += m.size }
+                }
+                (4u32, 26u32, 0u32, 0u32, ps, v.size)
+            } else {
+                let s = match v.ty.base { 1u32 => 3u32, 2u32 => 2u32, 3u32 => 19u32, 4u32 => 1u32, _ => 0u32 }
+                (if v.ty.columns > 1u32 { 1u32 } else { 0u32 }, s, 1u32, v.ty.columns, v.size, 16u32)
+            }
+            port_guest_mem.GuestMemSys.wr_u64(a.rdx, v.type_name_va)
+            port_guest_mem.GuestMemSys.wr_u32(a.rdx + 8u64, cls)
+            port_guest_mem.GuestMemSys.wr_u32(a.rdx + 12u64, svt)
+            port_guest_mem.GuestMemSys.wr_u32(a.rdx + 16u64, 0u32)
+            port_guest_mem.GuestMemSys.wr_u32(a.rdx + 20u64, v.member_count)
+            port_guest_mem.GuestMemSys.wr_u32(a.rdx + 24u64, rows)
+            port_guest_mem.GuestMemSys.wr_u32(a.rdx + 28u64, cols)
+            port_guest_mem.GuestMemSys.wr_u32(a.rdx + 32u64, packed)
+            port_guest_mem.GuestMemSys.wr_u32(a.rdx + 36u64, v.size)
+            port_guest_mem.GuestMemSys.wr_u32(a.rdx + 40u64, stride)
+            port_guest_mem.GuestMemSys.wr_u32(a.rdx + 44u64, 0u32)
+            S_OK
+        } else { E_FAIL }
+        DispatchResult.ok_hr(hr)
+    } else if slot == 5u64 || slot == 6u64 {
+        let mi = low_u32(a.rdx)
+        let p = match obj.vars.get_view(vid.to_u64()) {
+            .Some(v) => if mi < v.member_count {
+                match obj.vars.get_view((v.first_member + mi).to_u64()) {
+                    .Some(m) => if slot == 5u64 { m.name_va } else { m.semantic_va }
+                    .None => 0u64
+                }
+            } else { 0u64 }
+            .None => 0u64
+        }
+        DispatchResult.ok_u64(p)
+    } else if slot == 2u64 {
+        let mi = low_u32(a.rdx)
+        let found = match obj.vars.get_view(vid.to_u64()) {
+            .Some(v) => if mi < v.member_count {
+                match obj.vars.get_view((v.first_member + mi).to_u64()) { .Some(m) => m.type_header_va, .None => 0u64 }
+            } else { 0u64 }
+            .None => 0u64
+        }
+        DispatchResult.ok_u64(if found != 0u64 { found } else { eff10_ensure_invalid(mut st, 1u32) })
+    } else if slot == 3u64 || slot == 4u64 {
+        let by_sem = slot == 4u64
+        let found = 0u64
+        if eff10_read_ident(a.rdx) is .Some(nm) && (!by_sem || !nm.is_empty()) {
+            if obj.vars.get_view(vid.to_u64()) is .Some(v) {
+                for k in 0u32..v.member_count {
+                    let .Some(m) = obj.vars.get_view((v.first_member + k).to_u64()) else { continue }
+                    let hit = if by_sem { eff10_ascii_eq_ci(m.semantic, nm) } else { m.name == nm }
+                    if hit { found = m.type_header_va; break }
+                }
+            }
+        }
+        DispatchResult.ok_u64(if found != 0u64 { found } else { eff10_ensure_invalid(mut st, 1u32) })
+    } else {
+        DispatchResult.ok_u64(eff10_ensure_invalid(mut st, 1u32))
+    }
+    let _ = (try st.ext.effects10.replace(eidx.to_u64(), .Some(move obj))).is_ok()
+    res
+}
+
+priv fn dispatch_effect_tech10_slot(
+    mut st: D3dxState,
+    slot: u64,
+    a: Win64Args,
+) -> DispatchResult needs { port_guest_mem.GuestMemSys } {
+    let .Some(.EffectTech10(eidx, tid)) = st.ext.ext_objects.lookup(a.rcx) else {
+        return DispatchResult.ok_u64(0u64)
+    }
+    if eidx == EFF10_INVALID_SENTINEL {
+        if slot == 0u64 { return DispatchResult.ok_u64(0u64) }
+        if slot == 2u64 || slot == 3u64 { return DispatchResult.ok_u64(eff10_ensure_invalid(mut st, 0u32)) }
+        if slot == 4u64 || slot == 5u64 { return DispatchResult.ok_u64(eff10_ensure_invalid(mut st, 3u32)) }
+        return DispatchResult.ok_hr(E_FAIL)
+    }
+    if slot == 0u64 { return DispatchResult.ok_u64(1u64) }
+    if slot == 2u64 || slot == 3u64 { return DispatchResult.ok_u64(eff10_ensure_invalid(mut st, 0u32)) }
+    if slot == 6u64 {
+        return DispatchResult.ok_hr(if eff10_probe_w(a.rdx, 76u64) { S_OK } else { E_INVALIDARG })
+    }
+    let .Some(obj) = (try st.ext.effects10.replace(eidx.to_u64(), .None)).ok() ?? .None else {
+        return DispatchResult.ok_hr(E_FAIL)
+    }
+    let res = if slot == 1u64 {
+        let hr = if !eff10_probe_w(a.rdx, 16u64) {
+            E_INVALIDARG
+        } else if obj.techs.get_view(tid.to_u64()) is .Some(t) {
+            port_guest_mem.GuestMemSys.wr_u64(a.rdx, t.name_va)
+            port_guest_mem.GuestMemSys.wr_u32(a.rdx + 8u64, t.passes.len().to_u32())
+            port_guest_mem.GuestMemSys.wr_u32(a.rdx + 12u64, 0u32)
+            S_OK
+        } else { E_FAIL }
+        DispatchResult.ok_hr(hr)
+    } else if slot == 4u64 {
+        let pi = low_u32(a.rdx).to_u64()
+        let found = match obj.techs.get_view(tid.to_u64()) {
+            .Some(t) => match t.passes.get_view(pi) { .Some(p) => p.header_va, .None => 0u64 }
+            .None => 0u64
+        }
+        DispatchResult.ok_u64(if found != 0u64 { found } else { eff10_ensure_invalid(mut st, 3u32) })
+    } else if slot == 5u64 {
+        let found = 0u64
+        if eff10_read_ident(a.rdx) is .Some(nm) && !nm.is_empty() {
+            if obj.techs.get_view(tid.to_u64()) is .Some(t) {
+                for pi in 0u64..t.passes.len() {
+                    let .Some(p) = t.passes.get_view(pi) else { continue }
+                    if p.name == nm { found = p.header_va; break }
+                }
+            }
+        }
+        DispatchResult.ok_u64(if found != 0u64 { found } else { eff10_ensure_invalid(mut st, 3u32) })
+    } else {
+        DispatchResult.ok_hr(E_FAIL)
+    }
+    let _ = (try st.ext.effects10.replace(eidx.to_u64(), .Some(move obj))).is_ok()
+    res
+}
+
+priv fn dispatch_effect_pass10_slot(
+    mut st: D3dxState,
+    slot: u64,
+    a: Win64Args,
+) -> DispatchResult needs { port_guest_mem.GuestMemSys } {
+    let .Some(.EffectPass10(eidx, tid, pid)) = st.ext.ext_objects.lookup(a.rcx) else {
+        return DispatchResult.ok_u64(0u64)
+    }
+    if eidx == EFF10_INVALID_SENTINEL {
+        if slot == 0u64 { return DispatchResult.ok_u64(0u64) }
+        if slot == 5u64 || slot == 6u64 { return DispatchResult.ok_u64(eff10_ensure_invalid(mut st, 0u32)) }
+        return DispatchResult.ok_hr(E_FAIL)
+    }
+    match slot {
+        0u64 => DispatchResult.ok_u64(1u64)
+        1u64 => {
+            if !eff10_probe_w(a.rdx, 56u64) { return DispatchResult.ok_hr(E_INVALIDARG) }
+            let nva = match st.ext.effects10.get_view(eidx.to_u64()) {
+                .Some(.Some(o)) => match o.techs.get_view(tid.to_u64()) {
+                    .Some(t) => match t.passes.get_view(pid.to_u64()) { .Some(p) => p.name_va, .None => 0u64 }
+                    .None => 0u64
+                }
+                _ => 0u64
+            }
+            for k in 0u64..56u64 { port_guest_mem.GuestMemSys.wr_u8(a.rdx + k, 0u8) }
+            port_guest_mem.GuestMemSys.wr_u64(a.rdx, nva)
+            DispatchResult.ok_hr(S_OK)
+        }
+        2u64 | 3u64 | 4u64 => {
+            if !eff10_probe_w(a.rdx, 12u64) { return DispatchResult.ok_hr(E_INVALIDARG) }
+            let iv = eff10_ensure_invalid(mut st, 0u32)
+            port_guest_mem.GuestMemSys.wr_u64(a.rdx, iv)
+            port_guest_mem.GuestMemSys.wr_u32(a.rdx + 8u64, 0u32)
+            DispatchResult.ok_hr(S_OK)
+        }
+        5u64 | 6u64 => DispatchResult.ok_u64(eff10_ensure_invalid(mut st, 0u32))
+        7u64 => DispatchResult.ok_hr(if low_u32(a.rdx) != 0u32 { E_INVALIDARG } else { S_OK })
+        8u64 => DispatchResult.ok_hr(if eff10_probe_w(a.rdx, 76u64) { S_OK } else { E_INVALIDARG })
+        _ => DispatchResult.ok_hr(E_FAIL)
+    }
+}
+
+/// Disassemble a live `ID3D10Effect` into text (returns `E_INVALIDARG` if unknown).
+pub fn d3dx10_disassemble_effect_text(
+    st: D3dxState,
+    effect_va: u64,
+    enable_color: bool,
+) -> Result<str, i32> {
+    if st.destroyed || effect_va == 0u64 { return .Err(E_INVALIDARG) }
+    let .Some(.Effect10(eidx)) = st.ext.ext_objects.lookup(effect_va) else {
+        return .Err(E_INVALIDARG)
+    }
+    let .Some(.Some(obj)) = st.ext.effects10.get_view(eidx.to_u64()) else {
+        return .Err(E_INVALIDARG)
+    }
+    .Ok(fx10_disassemble(obj.program, enable_color))
+}

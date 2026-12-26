@@ -5,6 +5,7 @@
 namespace win32_shard_gfx
 
 priv const W25_WD_BATCH_FLAG: u64 = 0x0080_0000_0000_0000u64
+priv const W25_WD_TEMP_BATCH_FLAG: u64 = 0x0040_0000_0000_0000u64
 priv const W25_WD_EXP_DEVICE_CREATE: u32 = 84u32
 priv const W25_WD_EXP_DEVICE_DECREF: u32 = 85u32
 priv const W25_WD_EXP_SB_CREATE: u32 = 148u32
@@ -304,6 +305,132 @@ priv fn w25_wd_ctx_exec_cmd(
         if imm == 0u64 { false } else { win32_wined3d_core.execute_command_batch(mut cst, imm, bid) }
     } ?? false
     if ok { 0i32 } else { WDE_HR_INVALID }
+}
+
+priv fn wd_ext_ops_core_to_ext(
+    move ops: win32_wined3d_core.DeferredExtOps,
+) -> win32_wined3d_ext.HostExtOps {
+    win32_wined3d_ext.HostExtOps {
+        retains: move ops.retains
+        releases: move ops.releases
+        cmd_retains: move ops.cmd_retains
+        cmd_releases: move ops.cmd_releases
+    }
+}
+
+priv fn wd_ext_ops_append(
+    mut dst: win32_wined3d_ext.HostExtOps,
+    src: win32_wined3d_ext.HostExtOps,
+) {
+    for i in 0u64..src.retains.len() { dst.retains.push(src.retains[i]) }
+    for i in 0u64..src.releases.len() { dst.releases.push(src.releases[i]) }
+    for i in 0u64..src.cmd_retains.len() { dst.cmd_retains.push(src.cmd_retains[i]) }
+    for i in 0u64..src.cmd_releases.len() { dst.cmd_releases.push(src.cmd_releases[i]) }
+}
+
+priv fn w25_wd_ctx_release_cmd_drain(
+    sh: std.sync.Shared<port_wave_abi.ShardPkgTable>,
+    cmd_id: u64,
+) -> win32_wined3d_ext.HostExtOps needs {
+    port_guest_mem.GuestMemSys,
+    port_wave_abi.WaveHostSys,
+    win32_wined3d_core.Wined3dCoreHost,
+} {
+    if (cmd_id & W25_WD_TEMP_BATCH_FLAG) != 0u64 {
+        let bid = cmd_id & (std.u64.MAX ^ W25_WD_TEMP_BATCH_FLAG)
+        let ops = wd_with_core(sh) { mut cst =>
+            win32_wined3d_core.release_command_batch_drain_ext(mut cst, bid)
+        } ?? win32_wined3d_core.DeferredExtOps {}
+        return wd_ext_ops_core_to_ext(move ops)
+    }
+    if (cmd_id & W25_WD_BATCH_FLAG) == 0u64 { return win32_wined3d_ext.HostExtOps {} }
+    let bid = cmd_id & (std.u64.MAX ^ W25_WD_BATCH_FLAG)
+    let .Some(p) = wh_shared_lookup(WH_SHK_W25_WD_BATCH, bid) else {
+        return win32_wined3d_ext.HostExtOps {}
+    }
+    if p.1 > 1u64 {
+        let _ = wh_shared_reg(WH_SHK_W25_WD_BATCH, bid, p.0, p.1 - 1u64)
+        return win32_wined3d_ext.HostExtOps {}
+    }
+    wh_shared_remove(WH_SHK_W25_WD_BATCH, bid)
+    let ops = wd_with_core(sh) { mut cst =>
+        win32_wined3d_core.release_command_batch_drain_ext(mut cst, bid)
+    } ?? win32_wined3d_core.DeferredExtOps {}
+    wd_ext_ops_core_to_ext(move ops)
+}
+
+priv fn w25_wd_ctx_extend_cmds_drain(
+    sh: std.sync.Shared<port_wave_abi.ShardPkgTable>,
+    ctx: u64,
+    cmd_ids: [u64],
+) -> win32_wined3d_ext.HostExtOps needs {
+    port_guest_mem.GuestMemSys,
+    port_wave_abi.WaveHostSys,
+    win32_wined3d_core.Wined3dCoreHost,
+} {
+    let all = win32_wined3d_ext.HostExtOps {}
+    if ctx == 0u64 { return move all }
+    for cid in cmd_ids {
+        if (cid & W25_WD_BATCH_FLAG) != 0u64 {
+            let bid = cid & (std.u64.MAX ^ W25_WD_BATCH_FLAG)
+            let ops = wd_with_core(sh) { mut cst =>
+                win32_wined3d_core.extend_command_batch_drain_ext(mut cst, ctx, bid)
+            } ?? win32_wined3d_core.DeferredExtOps {}
+            wd_ext_ops_append(mut all, wd_ext_ops_core_to_ext(move ops))
+            wd_ext_ops_append(mut all, w25_wd_ctx_release_cmd_drain(sh, cid))
+        } else {
+            let _ = wd_with_core(sh) { mut cst =>
+                let _ = win32_wined3d_core.ctx_enqueue_ext_command(mut cst, ctx, cid)
+                ()
+            }
+        }
+    }
+    move all
+}
+
+priv fn w25_wd_ctx_clone_cmd_batch(
+    sh: std.sync.Shared<port_wave_abi.ShardPkgTable>,
+    cmd_id: u64,
+) -> (u64, win32_wined3d_ext.HostExtOps) needs {
+    port_guest_mem.GuestMemSys,
+    port_wave_abi.WaveHostSys,
+    win32_wined3d_core.Wined3dCoreHost,
+} {
+    if (cmd_id & W25_WD_BATCH_FLAG) == 0u64 { return (0u64, win32_wined3d_ext.HostExtOps {}) }
+    let bid = cmd_id & (std.u64.MAX ^ W25_WD_BATCH_FLAG)
+    let res = wd_with_core(sh) { mut cst =>
+        win32_wined3d_core.clone_command_batch_drain_ext(mut cst, bid)
+    }
+    match res {
+        .Some((tid, ops)) => (
+            if tid != 0u64 { W25_WD_TEMP_BATCH_FLAG | tid } else { 0u64 },
+            wd_ext_ops_core_to_ext(move ops),
+        )
+        .None => (0u64, win32_wined3d_ext.HostExtOps {})
+    }
+}
+
+priv fn w25_wd_ctx_step_cmd_batch(
+    sh: std.sync.Shared<port_wave_abi.ShardPkgTable>,
+    batch_id: u64,
+    idx: u64,
+) -> win32_wined3d_ext.HostBatchStep needs {
+    port_guest_mem.GuestMemSys,
+    port_wave_abi.WaveHostSys,
+    win32_wined3d_core.Wined3dCoreHost,
+} {
+    if (batch_id & W25_WD_TEMP_BATCH_FLAG) == 0u64 { return win32_wined3d_ext.HostBatchStep {} }
+    let bid = batch_id & (std.u64.MAX ^ W25_WD_TEMP_BATCH_FLAG)
+    let sr = wd_with_core(sh) { mut cst =>
+        win32_wined3d_core.step_command_batch(mut cst, bid, idx)
+    } ?? win32_wined3d_core.BatchStepResult {}
+    win32_wined3d_ext.HostBatchStep {
+        status: sr.status
+        arg0: sr.arg0
+        arg1: sr.arg1
+        arg2: sr.arg2
+        ext_ops: wd_ext_ops_core_to_ext(move sr.ext_ops)
+    }
 }
 
 // ---------------------------------------------------------------------------

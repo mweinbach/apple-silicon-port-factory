@@ -64,7 +64,7 @@ priv fn release_cmd_foreign_only(cmd: DeferredCmd) needs { Wined3dCoreHost } {
 priv fn drop_cmd(mut st: Wined3dCoreState, cmd: DeferredCmd) needs { port_guest_mem.GuestMemSys, Wined3dCoreHost } {
     match cmd {
         .IssueQuery { query, .. } => { let _ = release_local(mut st, OBJ_QUERY, query) }
-        .ResetUavCounter { view, .. } => { let _ = Wined3dCoreHost.ext_release(OBJ_UAV, view) }
+        .ResetUavCounter { view, .. } => { let _ = do_ext_release(mut st, OBJ_UAV, view) }
         .UpdateSubResource { dest, payload, .. } => {
             storage_release(mut st, payload.storage)
             let _ = release_resource(mut st, dest)
@@ -74,7 +74,7 @@ priv fn drop_cmd(mut st: Wined3dCoreState, cmd: DeferredCmd) needs { port_guest_
             let _ = release_resource(mut st, dest)
         }
         .CopyUavCounter { dest, view, .. } => {
-            let _ = Wined3dCoreHost.ext_release(OBJ_UAV, view)
+            let _ = do_ext_release(mut st, OBJ_UAV, view)
             let _ = release_resource(mut st, dest)
         }
         .DiscardResource { dest, .. } => { let _ = release_resource(mut st, dest) }
@@ -86,7 +86,7 @@ priv fn drop_cmd(mut st: Wined3dCoreState, cmd: DeferredCmd) needs { port_guest_
             let _ = owner_release(mut st, owner_kind, owner_handle)
         }
         .MemoryFence => {}
-        .ExtCommand { cmd_id } => { Wined3dCoreHost.ext_release_command(cmd_id) }
+        .ExtCommand { cmd_id } => { do_ext_cmd_release(mut st, cmd_id) }
     }
 }
 
@@ -115,7 +115,7 @@ priv fn clone_cmd_retain(mut st: Wined3dCoreState, cmd: DeferredCmd) -> Deferred
             .IssueQuery { query, flags }
         }
         .ResetUavCounter { view, value } => {
-            let _ = Wined3dCoreHost.ext_retain(OBJ_UAV, view)
+            let _ = do_ext_retain(mut st, OBJ_UAV, view)
             .ResetUavCounter { view, value }
         }
         .UpdateSubResource { dest, index, area, payload } => {
@@ -130,7 +130,7 @@ priv fn clone_cmd_retain(mut st: Wined3dCoreState, cmd: DeferredCmd) -> Deferred
         }
         .CopyUavCounter { dest, offset, view } => {
             let _ = retain_local(mut st, OBJ_RESOURCE, dest)
-            let _ = Wined3dCoreHost.ext_retain(OBJ_UAV, view)
+            let _ = do_ext_retain(mut st, OBJ_UAV, view)
             .CopyUavCounter { dest, offset, view }
         }
         .DiscardResource { dest, has_range, range } => {
@@ -148,7 +148,7 @@ priv fn clone_cmd_retain(mut st: Wined3dCoreState, cmd: DeferredCmd) -> Deferred
         }
         .MemoryFence => .MemoryFence
         .ExtCommand { cmd_id } => {
-            Wined3dCoreHost.ext_retain_command(cmd_id)
+            do_ext_cmd_retain(mut st, cmd_id)
             .ExtCommand { cmd_id }
         }
     }
@@ -232,6 +232,83 @@ pub fn record_command_batch(mut st: Wined3dCoreState, ctx: u64) -> Option<u64> {
 pub fn release_command_batch(mut st: Wined3dCoreState, batch_id: u64) needs { port_guest_mem.GuestMemSys, Wined3dCoreHost } {
     let .Some(bt) = st.cmd_batches.remove(batch_id) else { return }
     drop_cmd_vec(mut st, move bt.commands)
+}
+
+/// Release a recorded command batch while deferring foreign (`0x7F`) releases back to the caller.
+pub fn release_command_batch_drain_ext(mut st: Wined3dCoreState, batch_id: u64) -> DeferredExtOps needs { port_guest_mem.GuestMemSys, Wined3dCoreHost } {
+    let prev = st.defer_ext_ops
+    st.defer_ext_ops = true
+    release_command_batch(mut st, batch_id)
+    st.defer_ext_ops = prev
+    drain_callbacks(mut st)
+    drain_deferred_ext_ops(mut st)
+}
+
+/// Append a cloned copy of `batch_id` into deferred context `ctx`, deferring foreign retains.
+pub fn extend_command_batch_drain_ext(mut st: Wined3dCoreState, ctx: u64, batch_id: u64) -> DeferredExtOps needs { port_guest_mem.GuestMemSys, Wined3dCoreHost } {
+    let prev = st.defer_ext_ops
+    st.defer_ext_ops = true
+    if context_info(st, ctx) is .Some(ci) && ci.deferred {
+        let _ = execute_command_batch(mut st, ctx, batch_id)
+    }
+    st.defer_ext_ops = prev
+    drain_deferred_ext_ops(mut st)
+}
+
+/// Clone `batch_id` into a temporary batch for stepped execution while `0x7F` is locked.
+pub fn clone_command_batch_drain_ext(mut st: Wined3dCoreState, batch_id: u64) -> (u64, DeferredExtOps) needs { Wined3dCoreHost } {
+    let .Some(bt) = st.cmd_batches.remove(batch_id) else { return (0u64, DeferredExtOps {}) }
+    let prev = st.defer_ext_ops
+    st.defer_ext_ops = true
+    let dev = bt.device
+    let cloned: Vec<DeferredCmd> = Vec.with_capacity(bt.commands.len())
+    for i in 0u64..bt.commands.len() {
+        cloned.push(clone_cmd_retain(mut st, bt.commands[i]))
+    }
+    st.defer_ext_ops = prev
+    st.cmd_batches.insert(batch_id, move bt)
+    let id = st.next_batch
+    st.next_batch = wrap_add64(id, 1u64)
+    if st.next_batch == 0u64 { st.next_batch = 1u64 }
+    st.cmd_batches.insert(id, CmdBatchEntry { refs: 1u32, device: dev, commands: move cloned })
+    (id, drain_deferred_ext_ops(mut st))
+}
+
+/// Execute one entry of a temporary cloned batch without calling back into `0x7F`.
+pub fn step_command_batch(mut st: Wined3dCoreState, batch_id: u64, idx: u64) -> BatchStepResult needs { port_guest_mem.GuestMemSys, Wined3dCoreHost } {
+    let .Some(bt) = st.cmd_batches.remove(batch_id) else { return BatchStepResult {} }
+    if idx >= bt.commands.len() {
+        st.cmd_batches.insert(batch_id, move bt)
+        return BatchStepResult {}
+    }
+    let .Ok(cmd) = try bt.commands.replace(idx, .MemoryFence) else {
+        st.cmd_batches.insert(batch_id, move bt)
+        return BatchStepResult {}
+    }
+    st.cmd_batches.insert(batch_id, move bt)
+    match cmd {
+        .ExtCommand { cmd_id } => {
+            let ops = DeferredExtOps { cmd_releases: [cmd_id] }
+            BatchStepResult { status: 2u32, arg0: cmd_id, ext_ops: move ops }
+        }
+        .ResetUavCounter { view, value } => {
+            let ops = DeferredExtOps { releases: [(OBJ_UAV, view)] }
+            BatchStepResult { status: 3u32, arg0: view, arg1: value.to_u64(), ext_ops: move ops }
+        }
+        .CopyUavCounter { dest, offset, view } => {
+            let ops = DeferredExtOps { releases: [(OBJ_UAV, view)] }
+            BatchStepResult { status: 4u32, arg0: dest, arg1: offset.to_u64(), arg2: view, ext_ops: move ops }
+        }
+        other => {
+            let prev = st.defer_ext_ops
+            st.defer_ext_ops = true
+            let _ = run_cmd(mut st, other)
+            drop_cmd(mut st, other)
+            st.defer_ext_ops = prev
+            drain_callbacks(mut st)
+            BatchStepResult { status: 1u32, ext_ops: drain_deferred_ext_ops(mut st) }
+        }
+    }
 }
 
 pub fn execute_command_batch(mut st: Wined3dCoreState, ctx: u64, batch_id: u64) -> bool needs { port_guest_mem.GuestMemSys, Wined3dCoreHost } {

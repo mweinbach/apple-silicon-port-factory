@@ -174,7 +174,7 @@ priv fn release_device(mut st: Wined3dCoreState, h: u64) -> u32 needs { port_gue
     if d.focus != 0u64 { remove_focus(d.focus) }
     if d.cursor != 0u64 { Wined3dCoreHost.destroy_cursor(d.cursor) }
     let _ = release_context(mut st, d.context)
-    if d.root != 0u64 { let _ = Wined3dCoreHost.ext_release(OBJ_ROOT, d.root) }
+    if d.root != 0u64 { let _ = do_ext_release(mut st, OBJ_ROOT, d.root) }
     0u32
 }
 
@@ -665,6 +665,16 @@ pub fn ctx_reset_state(mut st: Wined3dCoreState, ctx: u64) needs { port_guest_me
     let old = std.mem.replace(mut se.pipeline, pipeline_default())
     st.states.insert(sh, move se)
     release_pipeline_refs(mut st, move old)
+}
+
+/// Reset `ctx` pipeline state while deferring foreign (`0x7F`) releases back to the caller.
+pub fn ctx_reset_state_drain_ext(mut st: Wined3dCoreState, ctx: u64) -> DeferredExtOps needs { port_guest_mem.GuestMemSys, Wined3dCoreHost } {
+    let prev = st.defer_ext_ops
+    st.defer_ext_ops = true
+    ctx_reset_state(mut st, ctx)
+    st.defer_ext_ops = prev
+    drain_callbacks(mut st)
+    drain_deferred_ext_ops(mut st)
 }
 
 pub fn ctx_get_primitive_type(st: Wined3dCoreState, ctx: u64) -> Option<(u32, u32)> {

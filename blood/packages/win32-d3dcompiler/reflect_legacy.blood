@@ -1,0 +1,276 @@
+// SPDX-License-Identifier: LGPL-2.1-or-later
+// Derived from crates/win32-rt/src/misc/d3d10/compiler_reflection.rs and
+// crates/win32-rt/src/misc/d3dcompiler_47.rs (`legacy_reflect`).
+// Upstream: Wine 12.0-rc2 include/d3d10_1shader.idl and
+// libs/vkd3d/libs/vkd3d-utils/reflection.c (LGPL-2.1-or-later).
+// Copyright 2009 Henri Verbeet for CodeWeavers, 2010 Rico Schüller.
+
+/// Versioned `d3dcompiler_33..39.dll!D3DReflectCode` (`ID3D10ShaderReflection` /
+/// `ID3D10ShaderReflection1`, 18-slot vtable) and `d3dcompiler_40..46.dll!D3DReflect`
+/// (SDK-strict IID validation and legacy error codes).
+namespace win32_d3dcompiler
+
+priv const COM_REFL10_BASE_INDEX: u64 = 0x218
+priv const REFL10_VTABLE_SLOTS: u64 = 18
+priv const VER_REFL_BASE_INDEX: u64 = 0x230
+priv const VER_REFL_COUNT: u64 = 5
+priv const REFL_LEGACY_COM_END_INDEX: u64 = VER_REFL_BASE_INDEX + VER_REFL_COUNT
+
+priv const VTABLE_OFF_REFL10: u64 = 0x5B0
+
+/// `IID_ID3D10ShaderReflection1` (`{C3457783-A846-47CE-9520-CEA6F66E7447}`).
+pub const IID_ID3D10ShaderReflection1: port_bytes.Guid = port_bytes.Guid {
+    data1: 0xC345_7783, data2: 0xA846, data3: 0x47CE
+    data4: [0x95, 0x20, 0xCE, 0xA6, 0xF6, 0x6E, 0x74, 0x47]
+}
+
+priv const D3D10_SIG_COPY_BYTES: u64 = 26
+
+/// Return the synthetic token index for versioned reflection export of `sdk`
+/// (`33..=39` -> `D3DReflectCode`, `40..=43, 46` -> `D3DReflect`).
+pub fn versioned_reflect_token_at(base: u64, stride: u64, sdk: u32) -> u64 {
+    let idx = if sdk >= 33u32 && sdk <= 34u32 {
+        VER_REFL_BASE_INDEX
+    } else if sdk >= 35u32 && sdk <= 39u32 {
+        VER_REFL_BASE_INDEX + 1u64
+    } else if sdk >= 40u32 && sdk <= 42u32 {
+        VER_REFL_BASE_INDEX + 2u64
+    } else if sdk == 43u32 {
+        VER_REFL_BASE_INDEX + 3u64
+    } else if sdk == 46u32 {
+        VER_REFL_BASE_INDEX + 4u64
+    } else {
+        EXP_D3D_REFLECT.to_u64()
+    }
+    base + idx * stride
+}
+
+/// Return the default-band synthetic token for versioned reflection of `sdk`.
+pub fn versioned_reflect_token(sdk: u32) -> u64 {
+    versioned_reflect_token_at(DISPATCH_BASE, DISPATCH_STRIDE, sdk)
+}
+
+priv fn populate_refl_legacy_vtables(
+    vtable_va: u64,
+    base: u64,
+    stride: u64,
+) needs { port_guest_mem.GuestMemSys } fails { port_guest_mem.MemError } {
+    for i in 0u64..REFL10_VTABLE_SLOTS {
+        port_guest_mem.wr_u64(
+            vtable_va + VTABLE_OFF_REFL10 + i * 8u64,
+            base + (COM_REFL10_BASE_INDEX + i) * stride,
+        )?
+    }
+}
+
+priv fn legacy_reflect_sdk_for_slot(slot: u64) -> u32 {
+    match slot {
+        0u64 => 34u32
+        1u64 => 39u32
+        2u64 => 42u32
+        3u64 => 43u32
+        4u64 => 46u32
+        _ => 47u32
+    }
+}
+
+/// SDK-versioned `D3DReflectCode` (`33..=39`) and `D3DReflect` (`40..=43, 46`).
+pub fn d3d_reflect_legacy(
+    mut state: D3DCompilerState,
+    sdk: u32,
+    src_va: u64,
+    src_size: u64,
+    iid_va: u64,
+    pp_reflector: u64,
+) -> i32 needs { port_guest_mem.GuestMemSys } {
+    if !init_req_out_ptr(pp_reflector) {
+        return E_INVALIDARG
+    }
+    if state.destroyed {
+        return E_FAIL
+    }
+    let .Some(iid) = guest_read_guid(iid_va) else {
+        return E_INVALIDARG
+    }
+    let bad_input_hr = if sdk <= 42u32 {
+        E_INVALIDARG
+    } else if sdk == 43u32 && src_va != 0u64 && src_size >= 32u64 {
+        E_FAIL
+    } else {
+        D3DERR_INVALIDCALL
+    }
+    if src_va == 0u64 || src_size < 32u64 || src_size > 0xFFFF_FFFFu64 {
+        return bad_input_hr
+    }
+    let src = match read_required_src(src_va, src_size) {
+        .Ok(b) => move b
+        .Err(_) => return bad_input_hr
+    }
+    let .Ok(c) = try dxbc_core.Container.parse(src.view_of()) else {
+        return bad_input_hr
+    }
+    if c.total_size != src.len() || (try c.validate_strict()).is_err() {
+        return bad_input_hr
+    }
+    if sdk <= 39u32 {
+        if iid != IID_ID3D10ShaderReflection && iid != IID_ID3D10ShaderReflection1 {
+            return E_NOINTERFACE
+        }
+        let refl = match (try shader_tools.reflect_shader(src.view_of())) {
+            .Ok(r) => move r
+            .Err(e) => return map_tool_err(e)
+        }
+        match (try create_reflection_object_ex(mut state, move refl, false, true)) {
+            .Ok((slot_idx, gen, va)) => {
+                if !guest_wr_u64(va, state.vtable_page_va + VTABLE_OFF_REFL10) {
+                    let _ = refl_release(mut state, va)
+                    return E_FAIL
+                }
+                let k = d3d10_refl_key(slot_idx, gen)
+                let _ = state.flg.d3d10_refl.insert(k)
+                if sdk < 35u32 {
+                    let _ = state.flg.d3d10_pre35.insert(k)
+                }
+                let _ = guest_wr_u64(pp_reflector, va)
+                S_OK
+            }
+            .Err(hr) => hr.raw
+        }
+    } else {
+        let code = match c.part(dxbc_core.FOURCC_SHDR) {
+            .Some(p) => p
+            .None => match c.part(dxbc_core.FOURCC_SHEX) {
+                .Some(p) => p
+                .None => return E_FAIL
+            }
+        }
+        if code.len() < 12u64 || c.part(dxbc_core.FOURCC_DXIL).is_some() {
+            return E_FAIL
+        }
+        let tok = std.bytes.load_u32_le(code, 0u64)
+        let nwords = std.bytes.load_u32_le(code, 4u64).to_u64()
+        let model = tok & 0xFFFFu32
+        if (tok >> 16u32) > 5u32
+            || (model != 0x40u32 && model != 0x41u32 && model != 0x50u32)
+            || nwords * 4u64 != code.len()
+        {
+            return E_FAIL
+        }
+        let expected = if sdk <= 42u32 {
+            IID_ID3D11ShaderReflection_42
+        } else if sdk == 43u32 {
+            IID_ID3D11ShaderReflection_43
+        } else {
+            IID_ID3D11ShaderReflection
+        }
+        if iid != expected {
+            return E_NOINTERFACE
+        }
+        let refl = match (try shader_tools.reflect_shader(src.view_of())) {
+            .Ok(r) => move r
+            .Err(e) => return map_tool_err(e)
+        }
+        match (try create_reflection_object_ex(mut state, move refl, false, true)) {
+            .Ok((_, _, va)) => {
+                let _ = guest_wr_u64(pp_reflector, va)
+                S_OK
+            }
+            .Err(hr) => hr.raw
+        }
+    }
+}
+
+priv fn refl10_is_pre35(state: D3DCompilerState, this_va: u64) -> bool {
+    if state.flg.d3d10_pre35.is_empty() { return false }
+    if state.objects.lookup(this_va) is .Some(.Reflection { slot, generation, .. }) {
+        return state.flg.d3d10_pre35.contains(d3d10_refl_key(slot, generation))
+    }
+    false
+}
+
+priv fn refl10_get_sig_param(
+    mut state: D3DCompilerState,
+    this_va: u64,
+    index: u32,
+    desc_va: u64,
+    is_output: bool,
+) -> i32 needs { port_guest_mem.GuestMemSys } {
+    if this_va == 0u64 || desc_va == 0u64 || !is_valid_guest_span(desc_va, D3D10_SIG_COPY_BYTES) {
+        return E_INVALIDARG
+    }
+    let pre35 = refl10_is_pre35(state, this_va)
+    let .Ok(tmp) = try state.heap.alloc(win32_rt_base.HEAP_ZERO_MEMORY, D3D11_SIGNATURE_PARAMETER_DESC_SIZE) else {
+        return E_OUTOFMEMORY
+    }
+    let hr = if is_output {
+        refl_get_output_parameter_desc(mut state, this_va, index, tmp)
+    } else {
+        refl_get_input_parameter_desc(mut state, this_va, index, tmp)
+    }
+    if hr == S_OK {
+        let buf: [u8; 26] = [0u8; 26]
+        for i in 0u64..D3D10_SIG_COPY_BYTES {
+            buf[i] = port_guest_mem.GuestMemSys.rd_u8(tmp + i)
+        }
+        if pre35 && std.bytes.load_u32_le(buf, 16u64) >= 64u32 {
+            std.bytes.store_u32_le_slice(mut buf, 16u64, 0u32)
+        }
+        if !guest_write_bytes(desc_va, buf) {
+            let _ = (try state.heap.free(tmp)).is_ok()
+            return E_INVALIDARG
+        }
+    }
+    let _ = (try state.heap.free(tmp)).is_ok()
+    hr
+}
+
+priv fn refl10_scalar_out(this_va: u64, out_va: u64, val: u32) -> i32 needs { port_guest_mem.GuestMemSys } {
+    if this_va == 0u64 || out_va == 0u64 || !is_valid_guest_span(out_va, 4u64) {
+        return E_INVALIDARG
+    }
+    if !guest_wr_u32(out_va, val) { return E_INVALIDARG }
+    S_OK
+}
+
+priv fn refl10_dispatch(
+    mut state: D3DCompilerState,
+    slot: u64,
+    a: Win64Args,
+) -> u64 needs { port_guest_mem.GuestMemSys } {
+    match slot {
+        0u64 => hresult_to_rax(refl_query_interface(mut state, a.rcx, a.rdx, a.r8))
+        1u64 => refl_add_ref(mut state, a.rcx).to_u64()
+        2u64 => refl_release(mut state, a.rcx).to_u64()
+        3u64 => hresult_to_rax(refl_get_desc(mut state, a.rcx, a.rdx))
+        4u64 => refl_get_constant_buffer_by_index(mut state, a.rcx, low_u32(a.rdx))
+        5u64 => refl_get_constant_buffer_by_name(mut state, a.rcx, a.rdx)
+        6u64 => hresult_to_rax(refl_get_resource_binding_desc(mut state, a.rcx, low_u32(a.rdx), a.r8))
+        7u64 => hresult_to_rax(refl10_get_sig_param(mut state, a.rcx, low_u32(a.rdx), a.r8, false))
+        8u64 => hresult_to_rax(refl10_get_sig_param(mut state, a.rcx, low_u32(a.rdx), a.r8, true))
+        9u64 => refl_get_variable_by_name(mut state, a.rcx, a.rdx)
+        10u64 => hresult_to_rax(refl_get_resource_binding_desc_by_name(mut state, a.rcx, a.rdx, a.r8))
+        11u64 => hresult_to_rax(refl10_scalar_out(a.rcx, a.rdx, refl_get_mov_instruction_count(state, a.rcx)))
+        12u64 => hresult_to_rax(refl10_scalar_out(a.rcx, a.rdx, refl_get_movc_instruction_count(state, a.rcx)))
+        13u64 => hresult_to_rax(refl10_scalar_out(a.rcx, a.rdx, refl_get_conversion_instruction_count(state, a.rcx)))
+        14u64 => hresult_to_rax(refl10_scalar_out(a.rcx, a.rdx, refl_get_bitwise_instruction_count(state, a.rcx)))
+        15u64 => hresult_to_rax(refl10_scalar_out(a.rcx, a.rdx, refl_get_gs_input_primitive(state, a.rcx)))
+        16u64 => hresult_to_rax(refl10_scalar_out(a.rcx, a.rdx, 0u32))
+        17u64 => hresult_to_rax(refl10_scalar_out(a.rcx, a.rdx, refl_is_sample_frequency_shader(state, a.rcx).cast_unsigned()))
+        _ => hresult_to_rax(E_NOTIMPL)
+    }
+}
+
+priv fn dispatch_refl_legacy_va(
+    mut state: D3DCompilerState,
+    idx: u64,
+    a: Win64Args,
+) -> Option<u64> needs { port_guest_mem.GuestMemSys } {
+    if idx >= COM_REFL10_BASE_INDEX && idx < COM_REFL10_BASE_INDEX + REFL10_VTABLE_SLOTS {
+        return .Some(refl10_dispatch(mut state, idx - COM_REFL10_BASE_INDEX, a))
+    }
+    if idx >= VER_REFL_BASE_INDEX && idx < VER_REFL_BASE_INDEX + VER_REFL_COUNT {
+        let sdk = legacy_reflect_sdk_for_slot(idx - VER_REFL_BASE_INDEX)
+        return .Some(hresult_to_rax(d3d_reflect_legacy(mut state, sdk, a.rcx, a.rdx, a.r8, a.r9)))
+    }
+    .None
+}

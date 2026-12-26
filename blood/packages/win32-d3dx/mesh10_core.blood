@@ -1,0 +1,652 @@
+// SPDX-License-Identifier: LGPL-2.1-or-later
+// Derived from Wine 12 include/d3dx10mesh.h (copyright 2021 Nikolay Sivov for
+// CodeWeavers) and crates/win32-rt/src/misc/d3dx10_43/mesh/.
+//
+// ID3DX10Mesh (33 slots) and ID3DX10MeshBuffer (6 slots): independent
+// refcounted CPU buffers, input-element layout validation/conversion, device
+// buffer upload/draw, and D3DX10CreateMesh.
+namespace win32_d3dx
+
+priv const IID_ID3DX10Mesh: port_bytes.Guid = port_bytes.Guid {
+    data1: 0x4020_E5C2u32, data2: 0x1403u16, data3: 0x4929u16
+    data4: [0x88u8, 0x3Fu8, 0xE2u8, 0xE8u8, 0x49u8, 0xFAu8, 0xC1u8, 0x95u8]
+}
+
+priv const IID_ID3DX10MeshBuffer: port_bytes.Guid = port_bytes.Guid {
+    data1: 0x04B0_D117u32, data2: 0x1041u16, data3: 0x46B1u16
+    data4: [0xAAu8, 0x8Au8, 0x39u8, 0x52u8, 0x84u8, 0x8Bu8, 0xA2u8, 0x2Eu8]
+}
+
+priv const M10_FLAG_32BIT: u32 = 1u32
+priv const M10_FLAG_GS_ADJ: u32 = 4u32
+priv const M10_DISCARD_ATTR: u32 = 1u32
+priv const M10_DISCARD_TABLE: u32 = 2u32
+priv const M10_DISCARD_REPS: u32 = 4u32
+priv const M10_DISCARD_ADJ: u32 = 8u32
+priv const M10_DISCARD_DEV: u32 = 16u32
+priv const M10_LIMIT: u64 = 256u64 * 1024u64 * 1024u64
+priv const M10_NO_BUF: u32 = 0xFFFF_FFFFu32
+
+priv struct Mesh10BufObj {
+    header_va: u64
+    data_va: u64
+    size: u64
+    refcount: u32
+    mapped: bool
+}
+
+priv struct Mesh10Field {
+    name: str
+    index: u32
+    format: u32
+    slot: u32
+    offset: u32
+    raw_offset: u32
+    size: u32
+    cls: u32
+    step: u32
+    name_va: u64
+}
+
+@derive(Copy, Eq)
+priv struct Mesh10AttrRange {
+    attrib_id: u32
+    face_start: u32
+    face_count: u32
+    vertex_start: u32
+    vertex_count: u32
+}
+
+priv struct Mesh10Obj {
+    header_va: u64
+    refcount: u32
+    device_va: u64
+    faces: u32
+    vertices: u32
+    flags: u32
+    fields: Vec<Mesh10Field>
+    strides: Vec<u32>
+    pos_field_idx: u32
+    desc_array_va: u64
+    streams: Vec<u32>
+    indices: u32
+    attributes: u32
+    adjacency: u32
+    reps: u32
+    attr_table: Vec<Mesh10AttrRange>
+    dev_vbs: Vec<u64>
+    dev_ib: u64
+}
+
+priv fn m10_fmt_width(fmt: u32) -> Result<u32, i32> {
+    if fmt >= 2u32 && fmt <= 4u32 { return .Ok(16u32) }
+    if fmt >= 6u32 && fmt <= 8u32 { return .Ok(12u32) }
+    if (fmt >= 10u32 && fmt <= 14u32) || (fmt >= 16u32 && fmt <= 18u32) { return .Ok(8u32) }
+    if (fmt >= 24u32 && fmt <= 26u32) || fmt == 28u32 || (fmt >= 30u32 && fmt <= 32u32)
+        || (fmt >= 34u32 && fmt <= 38u32) || (fmt >= 41u32 && fmt <= 43u32)
+    {
+        return .Ok(4u32)
+    }
+    if (fmt >= 49u32 && fmt <= 52u32) || fmt == 54u32 || (fmt >= 56u32 && fmt <= 59u32) {
+        return .Ok(2u32)
+    }
+    if fmt >= 61u32 && fmt <= 64u32 { return .Ok(1u32) }
+    .Err(E_NOTIMPL)
+}
+
+priv fn m10_read_semantic(va: u64) -> Result<str, i32> needs { port_guest_mem.GuestMemSys } {
+    if va == 0u64 { return .Err(E_INVALIDARG) }
+    let buf: Vec<u8> = Vec.new()
+    for i in 0u64..257u64 {
+        let at = va + i
+        if !eff10_probe_r(at, 1u64) { return .Err(E_INVALIDARG) }
+        let b = port_guest_mem.GuestMemSys.rd_u8(at)
+        if b == 0u8 {
+            if i == 0u64 { return .Err(E_INVALIDARG) }
+            return match (try std.text.from_utf8(buf)) {
+                .Ok(s) => .Ok(move s)
+                .Err(_) => .Err(E_INVALIDARG)
+            }
+        }
+        buf.push(b)
+    }
+    .Err(E_INVALIDARG)
+}
+
+priv fn m10_parse_layout(
+    decl_va: u64,
+    count: u32,
+    pos_va: u64,
+) -> Result<(Vec<Mesh10Field>, Vec<u32>, u32), i32> needs { port_guest_mem.GuestMemSys } {
+    if count == 0u32 || count > 16u32 || decl_va == 0u64 { return .Err(E_INVALIDARG) }
+    let pos_name = if pos_va == 0u64 {
+        "POSITION"
+    } else {
+        match m10_read_semantic(pos_va) {
+            .Ok(s) => move s
+            .Err(hr) => return .Err(hr)
+        }
+    }
+    let total_bytes = count.to_u64() * 32u64
+    if !eff10_probe_r(decl_va, total_bytes) { return .Err(E_INVALIDARG) }
+    let fields: Vec<Mesh10Field> = Vec.with_capacity(count.to_u64())
+    let strides_arr: [u32; 16] = [0u32; 16]
+    let next_arr: [u32; 16] = [0u32; 16]
+    let n_slots = 0u32
+    let pos_idx = M10_NO_BUF
+    for i in 0u32..count {
+        let base = decl_va + i.to_u64() * 32u64
+        let s_va = port_guest_mem.GuestMemSys.rd_u64(base)
+        let s_idx = port_guest_mem.GuestMemSys.rd_u32(base + 8u64)
+        let fmt = port_guest_mem.GuestMemSys.rd_u32(base + 12u64)
+        let slot = port_guest_mem.GuestMemSys.rd_u32(base + 16u64)
+        let raw_off = port_guest_mem.GuestMemSys.rd_u32(base + 20u64)
+        let cls = port_guest_mem.GuestMemSys.rd_u32(base + 24u64)
+        let step = port_guest_mem.GuestMemSys.rd_u32(base + 28u64)
+        if slot >= 16u32 || cls > 1u32 || (cls == 0u32 && step != 0u32) { return .Err(E_INVALIDARG) }
+        if cls != 0u32 { return .Err(E_NOTIMPL) }
+        let sz = match m10_fmt_width(fmt) { .Ok(w) => w, .Err(hr) => return .Err(hr) }
+        let name = match m10_read_semantic(s_va) { .Ok(s) => move s, .Err(hr) => return .Err(hr) }
+        let align = std.num.min(sz, 4u32)
+        let off = if raw_off == 0xFFFF_FFFFu32 {
+            let cur = next_arr[slot.to_u64()]
+            ((cur + align - 1u32) / align) * align
+        } else {
+            raw_off
+        }
+        if off > 2048u32 - sz || (off % align) != 0u32 { return .Err(E_INVALIDARG) }
+        let end = off + sz
+        for fi in 0u64..fields.len() {
+            let .Some(old) = fields.get_view(fi) else { continue }
+            if (old.index == s_idx && eff10_ascii_eq_ci(old.name, name))
+                || (old.slot == slot && old.offset < end && off < old.offset + old.size)
+            {
+                return .Err(E_INVALIDARG)
+            }
+        }
+        if s_idx == 0u32 && eff10_ascii_eq_ci(name, pos_name) {
+            if fmt != 2u32 && fmt != 6u32 { return .Err(E_NOTIMPL) }
+            pos_idx = i
+        }
+        next_arr[slot.to_u64()] = end
+        if end > strides_arr[slot.to_u64()] { strides_arr[slot.to_u64()] = end }
+        if slot + 1u32 > n_slots { n_slots = slot + 1u32 }
+        fields.push(Mesh10Field {
+            name: move name, index: s_idx, format: fmt, slot, offset: off, raw_offset: raw_off,
+            size: sz, cls, step, name_va: 0u64,
+        })
+    }
+    if pos_idx == M10_NO_BUF { return .Err(E_INVALIDARG) }
+    let strides: Vec<u32> = Vec.with_capacity(n_slots.to_u64())
+    for s in 0u64..n_slots.to_u64() {
+        if strides_arr[s] == 0u32 { return .Err(E_INVALIDARG) }
+        strides.push(strides_arr[s])
+    }
+    .Ok((move fields, move strides, pos_idx))
+}
+
+priv fn m10_validate_counts(strides: [u32], verts: u32, faces: u32, flags: u32) -> i32 {
+    if (flags & (0xFFFF_FFFFu32 ^ M10_FLAG_32BIT)) != 0u32 { return E_INVALIDARG }
+    if verts == 0u32 || faces == 0u32 { return E_INVALIDARG }
+    if (flags & M10_FLAG_32BIT) == 0u32 && verts > 65535u32 { return E_INVALIDARG }
+    let isz = if (flags & M10_FLAG_32BIT) != 0u64.to_u32() { 4u64 } else { 2u64 }
+    let .Some(ib) = checked_mul64(faces.to_u64() * 3u64, isz) else { return E_OUTOFMEMORY }
+    if ib > M10_LIMIT { return E_OUTOFMEMORY }
+    for i in 0u64..strides.len() {
+        let .Some(vb) = checked_mul64(verts.to_u64(), strides[i].to_u64()) else { return E_OUTOFMEMORY }
+        if vb > M10_LIMIT { return E_OUTOFMEMORY }
+    }
+    S_OK
+}
+
+priv fn m10_buf_new(mut st: D3dxState, size: u64) -> Result<u32, i32> needs { port_guest_mem.GuestMemSys } {
+    if size > M10_LIMIT { return .Err(E_OUTOFMEMORY) }
+    let alloc_len = if size == 0u64 { 1u64 } else { size }
+    let .Ok(data_va) = try st.heap.alloc(win32_rt_base.HEAP_ZERO_MEMORY, alloc_len) else {
+        return .Err(E_OUTOFMEMORY)
+    }
+    let idx = st.ext.mesh10_bufs.len().to_u32()
+    let vtbl = ext_vtable_va(st, VTABLE_OFF_MESH10_BUF)
+    let .Some(hdr) = alloc_raw_com_header(mut st, vtbl, encode_header_tag(KIND_MESH10_BUF, idx, 1u32)) else {
+        let _ = (try st.heap.free(data_va)).is_ok()
+        return .Err(E_OUTOFMEMORY)
+    }
+    st.ext.mesh10_bufs.push(.Some(Mesh10BufObj {
+        header_va: hdr, data_va, size, refcount: 1u32, mapped: false,
+    }))
+    st.ext.ext_objects.insert(hdr, .Mesh10Buf(idx))
+    .Ok(idx)
+}
+
+priv fn m10_buf_from_bytes(mut st: D3dxState, data: [u8]) -> Result<u32, i32> needs { port_guest_mem.GuestMemSys } {
+    let idx = match m10_buf_new(mut st, data.len()) {
+        .Ok(i) => i
+        .Err(hr) => return .Err(hr)
+    }
+    if data.len() > 0u64 {
+        if st.ext.mesh10_bufs.get_view(idx.to_u64()) is .Some(.Some(b)) {
+            port_guest_mem.GuestMemSys.write_from(b.data_va, data, data.len())
+        }
+    }
+    .Ok(idx)
+}
+
+priv fn m10_buf_from_u32s(mut st: D3dxState, vals: [u32]) -> Result<u32, i32> needs { port_guest_mem.GuestMemSys } {
+    let bytes = vals.len() * 4u64
+    let raw = Vec.zeroed_u8(bytes)
+    let rv = raw.view_of_mut()
+    for i in 0u64..vals.len() { std.bytes.store_u32_le_slice(mut rv, i * 4u64, vals[i]) }
+    m10_buf_from_bytes(mut st, raw.view_of())
+}
+
+priv fn m10_buf_release(mut st: D3dxState, bidx: u32) -> u32 needs { port_guest_mem.GuestMemSys } {
+    if bidx == M10_NO_BUF { return 0u32 }
+    let i = bidx.to_u64()
+    if i >= st.ext.mesh10_bufs.len() { return 0u32 }
+    let .Some(b) = (try st.ext.mesh10_bufs.replace(i, .None)).ok() ?? .None else { return 0u32 }
+    if b.refcount > 1u32 {
+        b.refcount -= 1u32
+        let rc = b.refcount
+        let _ = (try st.ext.mesh10_bufs.replace(i, .Some(move b))).is_ok()
+        return rc
+    }
+    let _ = st.ext.ext_objects.remove(b.header_va)
+    poison_and_free_header(mut st, b.header_va)
+    if b.data_va != 0u64 { let _ = (try st.heap.free(b.data_va)).is_ok() }
+    0u32
+}
+
+priv fn m10_buf_addref_hdr(mut st: D3dxState, bidx: u32) -> Option<u64> {
+    if bidx == M10_NO_BUF { return .None }
+    let i = bidx.to_u64()
+    let .Some(b) = (try st.ext.mesh10_bufs.replace(i, .None)).ok() ?? .None else { return .None }
+    b.refcount += 1u32
+    let hdr = b.header_va
+    let _ = (try st.ext.mesh10_bufs.replace(i, .Some(move b))).is_ok()
+    .Some(hdr)
+}
+
+priv fn m10_buf_is_mapped(st: D3dxState, bidx: u32) -> bool {
+    if bidx == M10_NO_BUF { return false }
+    match st.ext.mesh10_bufs.get_view(bidx.to_u64()) {
+        .Some(.Some(b)) => b.mapped
+        _ => false
+    }
+}
+
+priv fn m10_buf_read_bytes(st: D3dxState, bidx: u32) -> Result<Vec<u8>, i32> needs { port_guest_mem.GuestMemSys } {
+    if bidx == M10_NO_BUF { return .Err(D3DERR_INVALIDCALL) }
+    let .Some(.Some(b)) = st.ext.mesh10_bufs.get_view(bidx.to_u64()) else { return .Err(D3DERR_INVALIDCALL) }
+    if b.mapped { return .Err(D3DERR_INVALIDCALL) }
+    if b.size == 0u64 { return .Ok(Vec.new()) }
+    let out = Vec.zeroed_u8(b.size)
+    port_guest_mem.GuestMemSys.read_into(b.data_va, mut out.view_of_mut(), b.size)
+    .Ok(move out)
+}
+
+priv fn m10_buf_read_u32s(st: D3dxState, bidx: u32, want: u64) -> Result<Vec<u32>, i32> needs { port_guest_mem.GuestMemSys } {
+    let raw = match m10_buf_read_bytes(st, bidx) { .Ok(v) => move v, .Err(hr) => return .Err(hr) }
+    if raw.len() != want * 4u64 { return .Err(E_INVALIDARG) }
+    let out: Vec<u32> = Vec.with_capacity(want)
+    let rv = raw.view_of()
+    for i in 0u64..want { out.push(std.bytes.load_u32_le(rv, i * 4u64)) }
+    .Ok(move out)
+}
+
+priv fn m10_materialize_desc(mut st: D3dxState, move fields: Vec<Mesh10Field>) -> Option<(Vec<Mesh10Field>, u64)> needs {
+    port_guest_mem.GuestMemSys
+} {
+    let n = fields.len()
+    let .Ok(arr_va) = try st.heap.alloc(win32_rt_base.HEAP_ZERO_MEMORY, n * 32u64) else { return .None }
+    for i in 0u64..n {
+        let nm = fields[i].name.clone()
+        let nva = eff10_alloc_cstr_opt(mut st, nm)
+        fields[i].name_va = nva
+        let base = arr_va + i * 32u64
+        port_guest_mem.GuestMemSys.wr_u64(base, nva)
+        port_guest_mem.GuestMemSys.wr_u32(base + 8u64, fields[i].index)
+        port_guest_mem.GuestMemSys.wr_u32(base + 12u64, fields[i].format)
+        port_guest_mem.GuestMemSys.wr_u32(base + 16u64, fields[i].slot)
+        port_guest_mem.GuestMemSys.wr_u32(base + 20u64, fields[i].raw_offset)
+        port_guest_mem.GuestMemSys.wr_u32(base + 24u64, fields[i].cls)
+        port_guest_mem.GuestMemSys.wr_u32(base + 28u64, fields[i].step)
+    }
+    .Some((move fields, arr_va))
+}
+
+priv fn m10_alloc_mesh_obj(
+    mut st: D3dxState,
+    dev_va: u64,
+    faces: u32,
+    verts: u32,
+    flags: u32,
+    move fields: Vec<Mesh10Field>,
+    move strides: Vec<u32>,
+    pos_idx: u32,
+) -> Result<u64, i32> needs { port_guest_mem.GuestMemSys } {
+    let .Some((mfields, arr_va)) = m10_materialize_desc(mut st, move fields) else {
+        return .Err(E_OUTOFMEMORY)
+    }
+    let streams: Vec<u32> = Vec.with_capacity(strides.len())
+    for s in 0u64..strides.len() {
+        let b = match m10_buf_new(mut st, verts.to_u64() * strides[s].to_u64()) {
+            .Ok(bi) => bi
+            .Err(hr) => {
+                for k in 0u64..streams.len() { let _ = m10_buf_release(mut st, streams[k]) }
+                return .Err(hr)
+            }
+        }
+        streams.push(b)
+    }
+    let isz = if (flags & M10_FLAG_32BIT) != 0u32 { 4u64 } else { 2u64 }
+    let ib = match m10_buf_new(mut st, faces.to_u64() * 3u64 * isz) {
+        .Ok(bi) => bi
+        .Err(hr) => {
+            for k in 0u64..streams.len() { let _ = m10_buf_release(mut st, streams[k]) }
+            return .Err(hr)
+        }
+    }
+    let idx = st.ext.meshes10.len().to_u32()
+    let vtbl = ext_vtable_va(st, VTABLE_OFF_MESH10)
+    let .Some(hdr) = alloc_raw_com_header(mut st, vtbl, encode_header_tag(KIND_MESH10, idx, 1u32)) else {
+        let _ = m10_buf_release(mut st, ib)
+        for k in 0u64..streams.len() { let _ = m10_buf_release(mut st, streams[k]) }
+        return .Err(E_OUTOFMEMORY)
+    }
+    st.ext.meshes10.push(.Some(Mesh10Obj {
+        header_va: hdr, refcount: 1u32, device_va: dev_va, faces, vertices: verts, flags,
+        fields: move mfields, strides: move strides, pos_field_idx: pos_idx,
+        desc_array_va: arr_va, streams: move streams, indices: ib,
+        attributes: M10_NO_BUF, adjacency: M10_NO_BUF, reps: M10_NO_BUF,
+        attr_table: Vec.new(), dev_vbs: Vec.new(), dev_ib: 0u64,
+    }))
+    st.ext.ext_objects.insert(hdr, .Mesh10(idx))
+    .Ok(hdr)
+}
+
+priv fn d3dx10_create_mesh_unlocked(a: Win64Args) -> D3dxUnlockedResult needs {
+    port_guest_mem.GuestMemSys, D3dxHost, D3dxStateLease
+} {
+    let dev = a.rcx
+    let decl_va = a.rdx
+    let decl_cnt = low_u32(a.r8)
+    let pos_va = a.r9
+    let verts = low_u32(a.try_arg(4u64) ?? 0u64)
+    let faces = low_u32(a.try_arg(5u64) ?? 0u64)
+    let flags = low_u32(a.try_arg(6u64) ?? 0u64)
+    let pp_mesh = a.try_arg(7u64) ?? 0u64
+    if pp_mesh == 0u64 || !eff10_probe_w(pp_mesh, 8u64) {
+        return .Handled(DispatchResult.ok_hr(E_POINTER))
+    }
+    port_guest_mem.GuestMemSys.wr_u64(pp_mesh, 0u64)
+    let .Some(add_fn) = eff10_checked_com_slot(dev, 1u64) else {
+        return .Handled(DispatchResult.ok_hr(E_INVALIDARG))
+    }
+    if eff10_checked_com_slot(dev, 2u64).is_none() {
+        return .Handled(DispatchResult.ok_hr(E_INVALIDARG))
+    }
+    let (fields, strides, pos_idx) = match m10_parse_layout(decl_va, decl_cnt, pos_va) {
+        .Ok(v) => move v
+        .Err(hr) => return .Handled(DispatchResult.ok_hr(hr))
+    }
+    let vhr = m10_validate_counts(strides.view_of(), verts, faces, flags)
+    if vhr < 0i32 { return .Handled(DispatchResult.ok_hr(vhr)) }
+    let .Some(rc) = D3dxHost.call_guest(add_fn, [dev]) else {
+        return .Handled(DispatchResult.ok_hr(E_INVALIDARG))
+    }
+    if (rc & 0xFFFF_FFFFu64) == 0u64 { return .Handled(DispatchResult.ok_hr(E_INVALIDARG)) }
+    let .Some(st) = D3dxStateLease.take() else {
+        let empty: [u64; 0] = []
+        let _ = d3dx_call_com(dev, 2u64, empty)
+        return .StateUnavailable
+    }
+    let built = m10_alloc_mesh_obj(mut st, dev, faces, verts, flags, move fields, move strides, pos_idx)
+    D3dxStateLease.put(move st)
+    match built {
+        .Ok(hdr) => {
+            port_guest_mem.GuestMemSys.wr_u64(pp_mesh, hdr)
+            .Handled(DispatchResult.ok_hr(S_OK))
+        }
+        .Err(hr) => {
+            let empty: [u64; 0] = []
+            let _ = d3dx_call_com(dev, 2u64, empty)
+            .Handled(DispatchResult.ok_hr(hr))
+        }
+    }
+}
+
+priv fn dispatch_mesh10_buf_slot(
+    mut st: D3dxState,
+    slot: u64,
+    a: Win64Args,
+) -> DispatchResult needs { port_guest_mem.GuestMemSys } {
+    let this_va = a.rcx
+    let .Some(.Mesh10Buf(bidx)) = st.ext.ext_objects.lookup(this_va) else {
+        return DispatchResult.ok_u64(0u64)
+    }
+    if slot == 2u64 {
+        return DispatchResult.ok_u64(m10_buf_release(mut st, bidx).to_u64())
+    }
+    let .Some(b) = (try st.ext.mesh10_bufs.replace(bidx.to_u64(), .None)).ok() ?? .None else {
+        return DispatchResult.ok_u64(0u64)
+    }
+    let res = match slot {
+        0u64 => {
+            let hr = if eff10_probe_w(a.r8, 8u64) {
+                if eff10_probe_r(a.rdx, 16u64) {
+                    let iid = guest_read_guid(a.rdx)
+                    if iid == .Some(IID_IUnknown) || iid == .Some(IID_ID3DX10MeshBuffer) {
+                        b.refcount += 1u32
+                        port_guest_mem.GuestMemSys.wr_u64(a.r8, this_va)
+                        S_OK
+                    } else {
+                        port_guest_mem.GuestMemSys.wr_u64(a.r8, 0u64)
+                        E_NOINTERFACE
+                    }
+                } else {
+                    port_guest_mem.GuestMemSys.wr_u64(a.r8, 0u64)
+                    E_POINTER
+                }
+            } else { E_POINTER }
+            DispatchResult.ok_hr(hr)
+        }
+        1u64 => {
+            b.refcount += 1u32
+            DispatchResult.ok_u64(b.refcount.to_u64())
+        }
+        3u64 => {
+            let pp = a.rdx
+            let ps = a.r8
+            let hr = if b.mapped {
+                D3DERR_INVALIDCALL
+            } else if pp == 0u64 || ps == 0u64 || !eff10_probe_w(pp, 8u64) || !eff10_probe_w(ps, 8u64) {
+                E_POINTER
+            } else {
+                b.mapped = true
+                port_guest_mem.GuestMemSys.wr_u64(pp, b.data_va)
+                port_guest_mem.GuestMemSys.wr_u64(ps, b.size)
+                S_OK
+            }
+            DispatchResult.ok_hr(hr)
+        }
+        4u64 => {
+            let hr = if b.mapped { b.mapped = false; S_OK } else { D3DERR_INVALIDCALL }
+            DispatchResult.ok_hr(hr)
+        }
+        5u64 => DispatchResult.ok_u64(b.size)
+        _ => DispatchResult.ok_hr(E_NOTIMPL)
+    }
+    let _ = (try st.ext.mesh10_bufs.replace(bidx.to_u64(), .Some(move b))).is_ok()
+    res
+}
+
+priv fn m10_commit_unlocked(midx: u32) -> i32 needs { port_guest_mem.GuestMemSys, D3dxHost, D3dxStateLease } {
+    let .Some(st) = D3dxStateLease.take() else { return E_FAIL }
+    let .Some(m) = (try st.ext.meshes10.replace(midx.to_u64(), .None)).ok() ?? .None else {
+        D3dxStateLease.put(move st)
+        return D3DERR_INVALIDCALL
+    }
+    let dev = m.device_va
+    let vb_data: Vec<Vec<u8>> = Vec.with_capacity(m.streams.len())
+    let snap_hr = S_OK
+    for s in 0u64..m.streams.len() {
+        match m10_buf_read_bytes(st, m.streams[s]) {
+            .Ok(v) => vb_data.push(move v)
+            .Err(hr) => { snap_hr = hr; break }
+        }
+    }
+    let ib_data: Vec<u8> = if snap_hr == S_OK {
+        match m10_buf_read_bytes(st, m.indices) {
+            .Ok(v) => move v
+            .Err(hr) => { snap_hr = hr; Vec.new() }
+        }
+    } else { Vec.new() }
+    let _ = (try st.ext.meshes10.replace(midx.to_u64(), .Some(move m))).is_ok()
+    D3dxStateLease.put(move st)
+    if snap_hr < 0i32 { return snap_hr }
+
+    let .Some(cb_fn) = eff10_checked_com_slot(dev, 71u64) else { return E_FAIL }
+    let created_vbs: Vec<u64> = Vec.with_capacity(vb_data.len())
+    for s in 0u64..vb_data.len() {
+        let len = vb_data[s].len()
+        let .Some(sc) = d3dx_scratch_alloc(64u64 + len) else {
+            eff10_release_devs(move created_vbs)
+            return E_OUTOFMEMORY
+        }
+        let d_va = sc.0
+        let s_va = sc.0 + 24u64
+        let o_va = sc.0 + 48u64
+        let p_va = sc.0 + 64u64
+        port_guest_mem.GuestMemSys.write_from(p_va, vb_data[s].view_of(), len)
+        port_guest_mem.GuestMemSys.wr_u32(d_va, len.to_u32())
+        port_guest_mem.GuestMemSys.wr_u32(d_va + 4u64, 0u32)
+        port_guest_mem.GuestMemSys.wr_u32(d_va + 8u64, 1u32)
+        port_guest_mem.GuestMemSys.wr_u32(d_va + 12u64, 0u32)
+        port_guest_mem.GuestMemSys.wr_u32(d_va + 16u64, 0u32)
+        port_guest_mem.GuestMemSys.wr_u64(s_va, p_va)
+        port_guest_mem.GuestMemSys.wr_u32(s_va + 8u64, 0u32)
+        port_guest_mem.GuestMemSys.wr_u32(s_va + 12u64, 0u32)
+        port_guest_mem.GuestMemSys.wr_u64(o_va, 0u64)
+        let hr = ((D3dxHost.call_guest(cb_fn, [dev, d_va, s_va, o_va]) ?? E_FAIL.cast_unsigned().to_u64()) & 0xFFFF_FFFFu64).to_u32().cast_signed()
+        let buf_va = port_guest_mem.GuestMemSys.rd_u64(o_va)
+        d3dx_scratch_free(sc)
+        if hr < 0i32 || buf_va == 0u64 {
+            eff10_release_devs(move created_vbs)
+            return if hr < 0i32 { hr } else { E_FAIL }
+        }
+        created_vbs.push(buf_va)
+    }
+    let ilen = ib_data.len()
+    let .Some(isc) = d3dx_scratch_alloc(64u64 + ilen) else {
+        eff10_release_devs(move created_vbs)
+        return E_OUTOFMEMORY
+    }
+    port_guest_mem.GuestMemSys.write_from(isc.0 + 64u64, ib_data.view_of(), ilen)
+    port_guest_mem.GuestMemSys.wr_u32(isc.0, ilen.to_u32())
+    port_guest_mem.GuestMemSys.wr_u32(isc.0 + 4u64, 0u32)
+    port_guest_mem.GuestMemSys.wr_u32(isc.0 + 8u64, 2u32)
+    port_guest_mem.GuestMemSys.wr_u32(isc.0 + 12u64, 0u32)
+    port_guest_mem.GuestMemSys.wr_u32(isc.0 + 16u64, 0u32)
+    port_guest_mem.GuestMemSys.wr_u64(isc.0 + 24u64, isc.0 + 64u64)
+    port_guest_mem.GuestMemSys.wr_u32(isc.0 + 32u64, 0u32)
+    port_guest_mem.GuestMemSys.wr_u32(isc.0 + 36u64, 0u32)
+    port_guest_mem.GuestMemSys.wr_u64(isc.0 + 48u64, 0u64)
+    let ihr = ((D3dxHost.call_guest(cb_fn, [dev, isc.0, isc.0 + 24u64, isc.0 + 48u64]) ?? E_FAIL.cast_unsigned().to_u64()) & 0xFFFF_FFFFu64).to_u32().cast_signed()
+    let created_ib = port_guest_mem.GuestMemSys.rd_u64(isc.0 + 48u64)
+    d3dx_scratch_free(isc)
+    if ihr < 0i32 || created_ib == 0u64 {
+        eff10_release_devs(move created_vbs)
+        return if ihr < 0i32 { ihr } else { E_FAIL }
+    }
+    let old_vbs: Vec<u64> = Vec.new()
+    let old_ib = 0u64
+    let .Some(st2) = D3dxStateLease.take() else {
+        eff10_release_devs(move created_vbs)
+        let empty: [u64; 0] = []
+        let _ = d3dx_call_com(created_ib, 2u64, empty)
+        return E_FAIL
+    }
+    if ((try st2.ext.meshes10.replace(midx.to_u64(), .None)).ok() ?? .None) is .Some(m2) {
+        old_vbs = std.mem.replace(mut m2.dev_vbs, move created_vbs)
+        old_ib = m2.dev_ib
+        m2.dev_ib = created_ib
+        let _ = (try st2.ext.meshes10.replace(midx.to_u64(), .Some(move m2))).is_ok()
+    } else {
+        D3dxStateLease.put(move st2)
+        eff10_release_devs(move created_vbs)
+        let empty: [u64; 0] = []
+        let _ = d3dx_call_com(created_ib, 2u64, empty)
+        return D3DERR_INVALIDCALL
+    }
+    D3dxStateLease.put(move st2)
+    eff10_release_devs(move old_vbs)
+    if old_ib != 0u64 {
+        let empty: [u64; 0] = []
+        let _ = d3dx_call_com(old_ib, 2u64, empty)
+    }
+    S_OK
+}
+
+priv fn m10_draw_subset_unlocked(
+    midx: u32,
+    attrib_id: u32,
+    instanced: bool,
+    instances: u32,
+    start_inst: u32,
+) -> i32 needs { port_guest_mem.GuestMemSys, D3dxHost, D3dxStateLease } {
+    let .Some(st) = D3dxStateLease.take() else { return E_FAIL }
+    let .Some(.Some(m)) = st.ext.meshes10.get_view(midx.to_u64()) else {
+        D3dxStateLease.put(move st)
+        return D3DERR_INVALIDCALL
+    }
+    if m.dev_ib == 0u64 || m.dev_vbs.is_empty() {
+        D3dxStateLease.put(move st)
+        return D3DERR_INVALIDCALL
+    }
+    let dev = m.device_va
+    let is_32 = (m.flags & M10_FLAG_32BIT) != 0u32
+    let is_gs = (m.flags & M10_FLAG_GS_ADJ) != 0u32
+    let vbs: Vec<u64> = Vec.with_capacity(m.dev_vbs.len())
+    for i in 0u64..m.dev_vbs.len() { vbs.push(m.dev_vbs[i]) }
+    let strides: Vec<u32> = Vec.with_capacity(m.strides.len())
+    for i in 0u64..m.strides.len() { strides.push(m.strides[i]) }
+    let ib = m.dev_ib
+    let found = false
+    let fstart = 0u32
+    let fcount = 0u32
+    if m.attr_table.is_empty() {
+        if attrib_id == 0u32 { found = true; fstart = 0u32; fcount = m.faces }
+    } else {
+        for i in 0u64..m.attr_table.len() {
+            let .Some(r) = m.attr_table.get_view(i) else { continue }
+            if r.attrib_id == attrib_id { found = true; fstart = r.face_start; fcount = r.face_count; break }
+        }
+    }
+    D3dxStateLease.put(move st)
+    if !found || fcount == 0u32 { return S_OK }
+    let n = vbs.len()
+    let .Some(sc) = d3dx_scratch_alloc(n * 16u64) else { return E_OUTOFMEMORY }
+    defer d3dx_scratch_free(sc)
+    let vb_va = sc.0
+    let st_va = sc.0 + n * 8u64
+    let of_va = sc.0 + n * 12u64
+    for i in 0u64..n {
+        port_guest_mem.GuestMemSys.wr_u64(vb_va + i * 8u64, vbs[i])
+        port_guest_mem.GuestMemSys.wr_u32(st_va + i * 4u64, strides[i])
+        port_guest_mem.GuestMemSys.wr_u32(of_va + i * 4u64, 0u32)
+    }
+    let _ = d3dx_call_com(dev, 12u64, [0u64, n, vb_va, st_va, of_va])
+    let ifmt = if is_32 { 42u64 } else { 57u64 }
+    let _ = d3dx_call_com(dev, 13u64, [ib, ifmt, 0u64])
+    let topo = if is_gs { 12u64 } else { 4u64 }
+    let _ = d3dx_call_com(dev, 18u64, [topo])
+    let per_face = if is_gs { 6u64 } else { 3u64 }
+    let icnt = fcount.to_u64() * per_face
+    let istart = fstart.to_u64() * per_face
+    if instanced {
+        let _ = d3dx_call_com(dev, 14u64, [icnt, instances.to_u64(), istart, 0u64, start_inst.to_u64()])
+    } else {
+        let _ = d3dx_call_com(dev, 8u64, [icnt, istart, 0u64])
+    }
+    S_OK
+}

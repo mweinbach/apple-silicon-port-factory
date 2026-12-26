@@ -1,0 +1,537 @@
+// SPDX-License-Identifier: LGPL-2.1-or-later
+// Ported from crates/win32-rt/src/misc/wined3d/swapchain.rs
+// (adapted from Wine 12 dlls/wined3d/{swapchain,device}.c; LGPL-2.1-or-later).
+// Copyright 2002-2003 Jason Edmeades, Raphael Junqueira
+// Copyright 2005 Oliver Stieber
+// Copyright 2007-2008 Stefan Dösinger for CodeWeavers
+// Copyright 2011 Henri Verbeet for CodeWeavers
+// and the Wine project authors.
+
+/// Unlocked `Wined3dCoreStateLease` dispatchers for swapchain creation, resize,
+/// device reset, and top-level decref entry points so cross-slice `0x7E -> 0x7F`
+/// calls (`ext_create_rtv_from_sub`, `ext_clear_device`, `ext_release`) and guest
+/// reset/destroy callbacks execute with `SLOT_WINED3D_CORE` released.
+namespace win32_wined3d_core
+
+priv fn drain_ext_and_callbacks_unlocked() needs { Wined3dCoreHost, Wined3dCoreStateLease } {
+    while true {
+        let .Some(st) = Wined3dCoreStateLease.take() else { return }
+        if st.pending_ext_releases.is_empty()
+            && st.pending_ext_cmd_releases.is_empty()
+            && st.pending_callbacks.is_empty()
+        {
+            Wined3dCoreStateLease.put(move st)
+            return
+        }
+        let rels = std.mem.take(mut st.pending_ext_releases)
+        let cmd_rels = std.mem.take(mut st.pending_ext_cmd_releases)
+        let cbs = std.mem.take(mut st.pending_callbacks)
+        Wined3dCoreStateLease.put(move st)
+        for i in 0u64..rels.len() {
+            let p = rels[i]
+            let _ = Wined3dCoreHost.ext_release(p.0, p.1)
+        }
+        for i in 0u64..cmd_rels.len() {
+            Wined3dCoreHost.ext_release_command(cmd_rels[i])
+        }
+        for i in 0u64..cbs.len() {
+            let cb = cbs[i]
+            let _ = Wined3dCoreHost.call_guest(cb.func, cb.parent, 0u64, 0u64, 0u64, 0u64, 0u64)
+        }
+    }
+}
+
+priv fn buffers_new_unlocked(
+    device: u64,
+    desc: ChainDesc,
+) -> Result<ChainBuffers, i32> needs {
+    port_guest_mem.GuestMemSys, Wined3dCoreHost, Wined3dCoreStateLease
+} {
+    let .Some(st) = Wined3dCoreStateLease.take() else { return .Err(D3DERR_INVALIDCALL) }
+    let prev = st.defer_ext_ops
+    st.defer_ext_ops = true
+    let ar = buffers_alloc_textures(mut st, device, desc)
+    st.defer_ext_ops = prev
+    Wined3dCoreStateLease.put(move st)
+    let alloc = match ar {
+        .Ok(a) => move a
+        .Err(e) => return .Err(e)
+    }
+    let target = 0u64
+    if alloc.need_target {
+        let back0 = alloc.back[0u64]
+        match create_rtv_view(back0) {
+            .Ok(v) => { target = v }
+            .Err(e) => {
+                if Wined3dCoreStateLease.take() is .Some(st2) {
+                    let p2 = st2.defer_ext_ops
+                    st2.defer_ext_ops = true
+                    if alloc.depth_tex != 0u64 { let _ = release_resource(mut st2, alloc.depth_tex) }
+                    buffers_drop(mut st2, ChainBuffers { front: alloc.front, back: move alloc.back, target: 0u64, depth: 0u64 })
+                    st2.defer_ext_ops = p2
+                    Wined3dCoreStateLease.put(move st2)
+                }
+                return .Err(e)
+            }
+        }
+    }
+    let depth = 0u64
+    if alloc.depth_tex != 0u64 {
+        let vr = create_rtv_view(alloc.depth_tex)
+        if Wined3dCoreStateLease.take() is .Some(st2) {
+            let p2 = st2.defer_ext_ops
+            st2.defer_ext_ops = true
+            let _ = release_resource(mut st2, alloc.depth_tex)
+            st2.defer_ext_ops = p2
+            Wined3dCoreStateLease.put(move st2)
+        }
+        match vr {
+            .Ok(v) => { depth = v }
+            .Err(e) => {
+                if Wined3dCoreStateLease.take() is .Some(st3) {
+                    let p3 = st3.defer_ext_ops
+                    st3.defer_ext_ops = true
+                    buffers_drop(mut st3, ChainBuffers { front: alloc.front, back: move alloc.back, target, depth: 0u64 })
+                    st3.defer_ext_ops = p3
+                    Wined3dCoreStateLease.put(move st3)
+                }
+                return .Err(e)
+            }
+        }
+    }
+    .Ok(ChainBuffers { front: alloc.front, back: move alloc.back, target, depth })
+}
+
+priv fn bind_implicit_unlocked(
+    chain: u64,
+    reset: bool,
+) -> i32 needs {
+    port_guest_mem.GuestMemSys, Wined3dCoreHost, Wined3dCoreStateLease
+} {
+    let .Some(st) = Wined3dCoreStateLease.take() else { return D3DERR_INVALIDCALL }
+    let prev = st.defer_ext_ops
+    st.defer_ext_ops = true
+    let setup = bind_implicit_setup(mut st, chain, reset)
+    st.defer_ext_ops = prev
+    Wined3dCoreStateLease.put(move st)
+    match setup {
+        .Err(hr) => hr
+        .Ok(.None) => S_OK
+        .Ok(.Some((device, flags))) => Wined3dCoreHost.ext_clear_device(
+            device, 0u32, 0u64, flags, [0.0f32, 0.0f32, 0.0f32, 0.0f32], 1.0f32, 0u32,
+        )
+    }
+}
+
+priv fn release_local_deferred_unlocked(
+    kind: u32,
+    h: u64,
+) -> u32 needs { port_guest_mem.GuestMemSys, Wined3dCoreHost, Wined3dCoreStateLease } {
+    let .Some(st) = Wined3dCoreStateLease.take() else { return 0u32 }
+    let prev = st.defer_ext_ops
+    st.defer_ext_ops = true
+    let nr = release_local(mut st, kind, h)
+    st.defer_ext_ops = prev
+    Wined3dCoreStateLease.put(move st)
+    drain_ext_and_callbacks_unlocked()
+    nr
+}
+
+priv fn wined3d_swapchain_create_unlocked(
+    a: Win64Args,
+) -> Wined3dCoreUnlockedResult needs {
+    port_guest_mem.GuestMemSys, Wined3dCoreHost, Wined3dCoreStateLease
+} {
+    let device = a.rcx
+    let desc_va = a.rdx
+    let state_parent = a.r8
+    let parent_va = a.r9
+    let ops_va = a.arg(4u64)
+    let dst = a.arg(5u64)
+    let .Some(st) = Wined3dCoreStateLease.take() else { return .StateUnavailable }
+    if st.destroyed {
+        Wined3dCoreStateLease.put(move st)
+        return .Fallback
+    }
+    if !output_ok(dst, 8u64) || (ops_va != 0u64 && !valid_span(ops_va, 8u64, false)) {
+        Wined3dCoreStateLease.put(move st)
+        return .Handled(ret_i32(D3DERR_INVALIDCALL))
+    }
+    let .Some(desc) = rd_chain_desc_checked(desc_va) else {
+        Wined3dCoreStateLease.put(move st)
+        return .Handled(ret_i32(D3DERR_INVALIDCALL))
+    }
+    if retain_local(mut st, OBJ_DEVICE, device) == 0u32 {
+        Wined3dCoreStateLease.put(move st)
+        return .Handled(ret_i32(D3DERR_INVALIDCALL))
+    }
+    let root = 0u64
+    let window = 0u64
+    let dev_latency = 3u32
+    let taken = false
+    if st.devices.get_view(device) is .Some(d) {
+        root = d.root
+        window = d.window
+        dev_latency = d.latency
+        taken = !d.swapchains.is_empty()
+    } else {
+        let p = st.defer_ext_ops; st.defer_ext_ops = true
+        let _ = release_device(mut st, device)
+        st.defer_ext_ops = p
+        Wined3dCoreStateLease.put(move st)
+        drain_ext_and_callbacks_unlocked()
+        return .Handled(ret_i32(D3DERR_INVALIDCALL))
+    }
+    let rf_opt = Wined3dCoreHost.ext_root_flags(root)
+    let implicit = (desc.flags & IMPLICIT) != 0u32
+    let early_hr = match rf_opt {
+        .Some(rf) => if (rf & 2u32) == 0u32 { D3DERR_NOTAVAILABLE } else if implicit && taken { D3DERR_INVALIDCALL } else { S_OK }
+        .None => D3DERR_INVALIDCALL
+    }
+    if early_hr < 0i32 {
+        let p = st.defer_ext_ops; st.defer_ext_ops = true
+        let _ = release_device(mut st, device)
+        st.defer_ext_ops = p
+        Wined3dCoreStateLease.put(move st)
+        drain_ext_and_callbacks_unlocked()
+        return .Handled(ret_i32(early_hr))
+    }
+    if desc.window == 0u64 { desc.window = window }
+    Wined3dCoreStateLease.put(move st)
+    let cs = Wined3dCoreHost.ext_chain_state_create(root, desc, desc.window, state_parent)
+    if cs.hr < 0i32 || cs.handle == 0u64 {
+        let _ = release_local_deferred_unlocked(OBJ_DEVICE, device)
+        return .Handled(ret_i32(if cs.hr < 0i32 { cs.hr } else { D3DERR_INVALIDCALL }))
+    }
+    let state_h = cs.handle
+    desc = cs.desc
+    let buffers = match buffers_new_unlocked(device, desc) {
+        .Ok(b) => move b
+        .Err(e) => {
+            let _ = Wined3dCoreHost.ext_release(OBJ_CHAIN_STATE, state_h)
+            let _ = release_local_deferred_unlocked(OBJ_DEVICE, device)
+            return .Handled(ret_i32(e))
+        }
+    }
+    if desc.windowed == 0i32 {
+        let hr = Wined3dCoreHost.ext_chain_state_set_fullscreen(state_h, desc, 0u64)
+        if hr < 0i32 {
+            if Wined3dCoreStateLease.take() is .Some(stf) {
+                let p = stf.defer_ext_ops; stf.defer_ext_ops = true
+                buffers_drop(mut stf, move buffers)
+                let _ = do_ext_release(mut stf, OBJ_CHAIN_STATE, state_h)
+                let _ = release_device(mut stf, device)
+                stf.defer_ext_ops = p
+                Wined3dCoreStateLease.put(move stf)
+            }
+            drain_ext_and_callbacks_unlocked()
+            return .Handled(ret_i32(hr))
+        }
+    }
+    let latency = if (desc.flags & WAITABLE) != 0u32 { 1u32 } else { dev_latency }
+    let semaphore = if latency == 0u32 || latency > 2_147_483_647u32 {
+        0u64
+    } else {
+        Wined3dCoreHost.create_semaphore(latency.cast_signed(), 2_147_483_647i32)
+    }
+    if semaphore == 0u64 {
+        let err = if latency == 0u32 || latency > 2_147_483_647u32 { D3DERR_INVALIDCALL } else { hr_last_error() }
+        if Wined3dCoreStateLease.take() is .Some(stf) {
+            let p = stf.defer_ext_ops; stf.defer_ext_ops = true
+            buffers_drop(mut stf, move buffers)
+            let _ = do_ext_release(mut stf, OBJ_CHAIN_STATE, state_h)
+            let _ = release_device(mut stf, device)
+            stf.defer_ext_ops = p
+            Wined3dCoreStateLease.put(move stf)
+        }
+        drain_ext_and_callbacks_unlocked()
+        return .Handled(ret_i32(err))
+    }
+    let .Some(st2) = Wined3dCoreStateLease.take() else { return .StateUnavailable }
+    let p2 = st2.defer_ext_ops
+    st2.defer_ext_ops = true
+    let key = alloc_handle(mut st2)
+    buffers_associate(mut st2, buffers, key)
+    st2.chains.insert(key, ChainEntry {
+        refs: 1u32, device, state: state_h, buffers: move buffers,
+        window: desc.window, palette: 0u64, semaphore, latency, implicit,
+        parent: Parent {}, key,
+    })
+    let attached = !implicit
+    if implicit {
+        if st2.devices.remove(device) is .Some(d) {
+            if d.swapchains.is_empty() {
+                d.swapchains.push(key)
+                attached = true
+            }
+            st2.devices.insert(device, move d)
+        }
+    }
+    if !attached {
+        let _ = release_chain(mut st2, key)
+        st2.defer_ext_ops = p2
+        Wined3dCoreStateLease.put(move st2)
+        drain_ext_and_callbacks_unlocked()
+        return .Handled(ret_i32(D3DERR_INVALIDCALL))
+    }
+    st2.defer_ext_ops = p2
+    Wined3dCoreStateLease.put(move st2)
+    if implicit {
+        let hr = bind_implicit_unlocked(key, true)
+        if hr < 0i32 {
+            let _ = release_local_deferred_unlocked(OBJ_CHAIN, key)
+            return .Handled(ret_i32(hr))
+        }
+    }
+    let .Some(parent) = parent_new(parent_va, ops_va) else {
+        let _ = release_local_deferred_unlocked(OBJ_CHAIN, key)
+        return .Handled(ret_i32(D3DERR_INVALIDCALL))
+    }
+    if Wined3dCoreStateLease.take() is .Some(st3) {
+        if st3.chains.remove(key) is .Some(c) {
+            c.parent = parent
+            st3.chains.insert(key, move c)
+        }
+        Wined3dCoreStateLease.put(move st3)
+    }
+    drain_ext_and_callbacks_unlocked()
+    wr_u64_checked(dst, key)
+    .Handled(ret_i32(S_OK))
+}
+
+priv fn replace_buffers_unlocked(
+    chain: u64,
+    next_in: ChainDesc,
+    is_reset: bool,
+    mode_va: u64,
+    clear_on_reset: bool,
+) -> i32 needs { port_guest_mem.GuestMemSys, Wined3dCoreHost, Wined3dCoreStateLease } {
+    let .Some(st) = Wined3dCoreStateLease.take() else { return D3DERR_INVALIDCALL }
+    if retain_local(mut st, OBJ_CHAIN, chain) == 0u32 {
+        Wined3dCoreStateLease.put(move st)
+        return D3DERR_INVALIDCALL
+    }
+    let device = 0u64
+    let state_h = 0u64
+    let busy = false
+    let implicit = false
+    if st.chains.get_view(chain) is .Some(c) {
+        device = c.device; state_h = c.state; busy = buffers_busy(st, c.buffers); implicit = c.implicit
+    } else {
+        Wined3dCoreStateLease.put(move st)
+        let _ = release_local_deferred_unlocked(OBJ_CHAIN, chain)
+        return D3DERR_INVALIDCALL
+    }
+    Wined3dCoreStateLease.put(move st)
+    if busy {
+        let _ = release_local_deferred_unlocked(OBJ_CHAIN, chain)
+        return SURFACE_BUSY
+    }
+    let csi = Wined3dCoreHost.ext_chain_state_info(state_h)
+    if !csi.found || !Wined3dCoreHost.ext_owns_adapter(csi.root, Wined3dCoreHost.ext_output_get_adapter(next_in.output)) {
+        let _ = release_local_deferred_unlocked(OBJ_CHAIN, chain)
+        return D3DERR_INVALIDCALL
+    }
+    let old = csi.desc
+    let next = next_in
+    if next.width == 0u32 || next.height == 0u32 {
+        let .Some(cr) = Wined3dCoreHost.window_client_rect(next.window) else {
+            let _ = release_local_deferred_unlocked(OBJ_CHAIN, chain)
+            return D3DERR_INVALIDCALL
+        }
+        if next.width == 0u32 { next.width = max_i32(cr.right, 0i32).cast_unsigned() }
+        if next.height == 0u32 { next.height = max_i32(cr.bottom, 0i32).cast_unsigned() }
+    }
+    if next.format == 0u32 {
+        if next.windowed == 0i32 {
+            let _ = release_local_deferred_unlocked(OBJ_CHAIN, chain)
+            return D3DERR_INVALIDCALL
+        }
+        next.format = csi.original[3u64]
+    }
+    let keep_mask = IMPLICIT | WAITABLE
+    next.flags = (next.flags & (keep_mask ^ 0xFFFF_FFFFu32)) | (old.flags & keep_mask)
+    next.count = old.count
+    if !is_reset && next == old {
+        let _ = release_local_deferred_unlocked(OBJ_CHAIN, chain)
+        return S_OK
+    }
+    let buffers = match buffers_new_unlocked(device, next) {
+        .Ok(b) => move b
+        .Err(e) => {
+            let _ = release_local_deferred_unlocked(OBJ_CHAIN, chain)
+            return e
+        }
+    }
+    if is_reset && (mode_va != 0u64 || old.windowed != next.windowed || next.windowed == 0i32) {
+        let hr = Wined3dCoreHost.ext_chain_state_set_fullscreen(state_h, next, mode_va)
+        if hr < 0i32 {
+            if Wined3dCoreStateLease.take() is .Some(stf) {
+                let p = stf.defer_ext_ops; stf.defer_ext_ops = true
+                buffers_drop(mut stf, move buffers)
+                stf.defer_ext_ops = p
+                Wined3dCoreStateLease.put(move stf)
+            }
+            let _ = release_local_deferred_unlocked(OBJ_CHAIN, chain)
+            return hr
+        }
+    }
+    let .Some(st2) = Wined3dCoreStateLease.take() else { return D3DERR_INVALIDCALL }
+    let p2 = st2.defer_ext_ops; st2.defer_ext_ops = true
+    let .Some(c) = st2.chains.remove(chain) else {
+        buffers_drop(mut st2, move buffers)
+        st2.defer_ext_ops = p2
+        Wined3dCoreStateLease.put(move st2)
+        let _ = release_local_deferred_unlocked(OBJ_CHAIN, chain)
+        return SURFACE_BUSY
+    }
+    if buffers_busy(st2, c.buffers) || !Wined3dCoreHost.ext_chain_state_set_desc(state_h, next) {
+        st2.chains.insert(chain, move c)
+        buffers_drop(mut st2, move buffers)
+        st2.defer_ext_ops = p2
+        Wined3dCoreStateLease.put(move st2)
+        let _ = release_local_deferred_unlocked(OBJ_CHAIN, chain)
+        return SURFACE_BUSY
+    }
+    if next.window != old.window { c.window = next.window }
+    buffers_associate(mut st2, buffers, chain)
+    let old_buffers = std.mem.replace(mut c.buffers, move buffers)
+    st2.chains.insert(chain, move c)
+    st2.defer_ext_ops = p2
+    Wined3dCoreStateLease.put(move st2)
+    let hr = S_OK
+    if implicit {
+        let clear = is_reset && clear_on_reset
+        hr = bind_implicit_unlocked(chain, clear)
+        if hr >= 0i32 && clear {
+            if Wined3dCoreStateLease.take() is .Some(st3) {
+                if st3.devices.remove(device) is .Some(d) {
+                    d.in_scene = false
+                    st3.devices.insert(device, move d)
+                }
+                Wined3dCoreStateLease.put(move st3)
+            }
+        }
+    }
+    if Wined3dCoreStateLease.take() is .Some(st4) {
+        let p4 = st4.defer_ext_ops; st4.defer_ext_ops = true
+        buffers_drop(mut st4, move old_buffers)
+        st4.defer_ext_ops = p4
+        Wined3dCoreStateLease.put(move st4)
+    }
+    let _ = release_local_deferred_unlocked(OBJ_CHAIN, chain)
+    hr
+}
+
+priv fn wined3d_swapchain_resize_buffers_unlocked(
+    a: Win64Args,
+) -> Wined3dCoreUnlockedResult needs {
+    port_guest_mem.GuestMemSys, Wined3dCoreHost, Wined3dCoreStateLease
+} {
+    let chain = a.rcx
+    let width = a.u32_at(2u64)
+    let height = a.u32_at(3u64)
+    let format = a.u32_at(4u64)
+    let samples = a.u32_at(5u64)
+    let quality = a.u32_at(6u64)
+    let flags = a.u32_at(7u64)
+    let .Some(st) = Wined3dCoreStateLease.take() else { return .StateUnavailable }
+    if st.destroyed { Wined3dCoreStateLease.put(move st); return .Fallback }
+    let old_opt = chain_desc(st, chain)
+    Wined3dCoreStateLease.put(move st)
+    let .Some(old) = old_opt else { return .Handled(ret_i32(D3DERR_INVALIDCALL)) }
+    let next = ChainDesc {
+        output: old.output, width, height, format, count: old.count, bind: old.bind,
+        samples, quality, effect: old.effect, window: old.window, windowed: old.windowed,
+        auto_depth: old.auto_depth, depth_format: old.depth_format,
+        flags: if flags == 0u32 { old.flags } else { flags },
+        refresh: old.refresh, restore: old.restore,
+    }
+    .Handled(ret_i32(replace_buffers_unlocked(chain, next, false, 0u64, false)))
+}
+
+priv fn wined3d_device_reset_unlocked(
+    a: Win64Args,
+) -> Wined3dCoreUnlockedResult needs {
+    port_guest_mem.GuestMemSys, Wined3dCoreHost, Wined3dCoreStateLease
+} {
+    let device = a.rcx
+    let desc_va = a.rdx
+    let mode_va = a.r8
+    let callback = a.r9
+    let reset_state = a.i32_at(4u64)
+    let .Some(st) = Wined3dCoreStateLease.take() else { return .StateUnavailable }
+    if st.destroyed { Wined3dCoreStateLease.put(move st); return .Fallback }
+    let .Some(next) = rd_chain_desc_checked(desc_va) else {
+        Wined3dCoreStateLease.put(move st)
+        return .Handled(ret_i32(D3DERR_INVALIDCALL))
+    }
+    let chain = wined3d_device_get_swapchain_impl(st, device, 0u32)
+    if retain_local(mut st, OBJ_CHAIN, chain) == 0u32 {
+        Wined3dCoreStateLease.put(move st)
+        return .Handled(ret_i32(D3DERR_INVALIDCALL))
+    }
+    if mode_va != 0u64 && !valid_span(mode_va, 20u64, false) {
+        Wined3dCoreStateLease.put(move st)
+        let _ = release_local_deferred_unlocked(OBJ_CHAIN, chain)
+        return .Handled(ret_i32(D3DERR_INVALIDCALL))
+    }
+    if next.window == 0u64 {
+        let dw = if st.devices.get_view(device) is .Some(d) { d.window } else { 0u64 }
+        next.window = if dw != 0u64 {
+            dw
+        } else if chain_desc(st, chain) is .Some(cd) {
+            cd.window
+        } else {
+            0u64
+        }
+    }
+    let keys: Vec<u64> = if reset_state != 0i32 && callback != 0u64 {
+        list_instances(st, OBJ_RESOURCE)
+    } else {
+        []
+    }
+    Wined3dCoreStateLease.put(move st)
+    for i in 0u64..keys.len() {
+        let key = keys[i]
+        let keep = false
+        if Wined3dCoreStateLease.take() is .Some(st2) {
+            if retain_local(mut st2, OBJ_RESOURCE, key) != 0u32 {
+                if resource_for(st2, device, key, .None) {
+                    keep = true
+                } else {
+                    let p = st2.defer_ext_ops; st2.defer_ext_ops = true
+                    let _ = release_resource(mut st2, key)
+                    st2.defer_ext_ops = p
+                }
+            }
+            Wined3dCoreStateLease.put(move st2)
+        }
+        if !keep { continue }
+        let raw = Wined3dCoreHost.call_guest(callback, key, 0u64, 0u64, 0u64, 0u64, 0u64) ?? 0u64
+        let _ = release_local_deferred_unlocked(OBJ_RESOURCE, key)
+        let hr = low_i32(raw)
+        if hr < 0i32 {
+            let _ = release_local_deferred_unlocked(OBJ_CHAIN, chain)
+            return .Handled(ret_i32(hr))
+        }
+    }
+    let hr = replace_buffers_unlocked(chain, next, true, mode_va, reset_state != 0i32)
+    let _ = release_local_deferred_unlocked(OBJ_CHAIN, chain)
+    .Handled(ret_i32(hr))
+}
+
+priv fn wined3d_deferred_ctx_destroy_unlocked(
+    ctx: u64,
+) -> Wined3dCoreUnlockedResult needs {
+    port_guest_mem.GuestMemSys, Wined3dCoreHost, Wined3dCoreStateLease
+} {
+    let .Some(st) = Wined3dCoreStateLease.take() else { return .StateUnavailable }
+    if st.destroyed { Wined3dCoreStateLease.put(move st); return .Fallback }
+    let p = st.defer_ext_ops; st.defer_ext_ops = true
+    wined3d_deferred_context_destroy_impl(mut st, ctx)
+    st.defer_ext_ops = p
+    Wined3dCoreStateLease.put(move st)
+    drain_ext_and_callbacks_unlocked()
+    .Handled(ret_void())
+}

@@ -695,7 +695,8 @@ pub fn d3d_disassemble_ex(
     return_cstr_blob(mut state, text, pp_disassembly)
 }
 
-/// `D3DDisassembleRegion` full entry point.
+/// `D3DDisassembleRegion` full entry point. Preserves `*p_finish_offset` and
+/// `*pp_disassembly` on validation or disassembly errors.
 pub fn d3d_disassemble_region_ex(
     mut state: D3DCompilerState,
     src_va: u64,
@@ -707,16 +708,53 @@ pub fn d3d_disassemble_region_ex(
     p_finish_offset: u64,
     pp_disassembly: u64,
 ) -> i32 needs { port_guest_mem.GuestMemSys } {
-    zero_opt_out_ptr(p_finish_offset)
-    if !init_req_out_ptr(pp_disassembly) {
+    if pp_disassembly == 0u64 || !is_valid_guest_span(pp_disassembly, 8u64)
+        || (flags & (std.u32.MAX ^ 0xFFu32)) != 0u32
+    {
         return E_INVALIDARG
+    }
+    if p_finish_offset != 0u64 {
+        if !is_valid_guest_span(p_finish_offset, 8u64) {
+            return E_INVALIDARG
+        }
+        let diff = if p_finish_offset >= pp_disassembly {
+            p_finish_offset - pp_disassembly
+        } else {
+            pp_disassembly - p_finish_offset
+        }
+        if diff < 8u64 {
+            return E_INVALIDARG
+        }
     }
     if state.destroyed {
         return E_FAIL
     }
+    if src_size < 32u64 || src_size > 64u64 * 1024u64 * 1024u64 {
+        return E_INVALIDARG
+    }
     let src = match read_required_src(src_va, src_size) {
         .Ok(b) => move b
+        .Err(_) => return E_INVALIDARG
+    }
+    let code = match trace_validate_dxbc_code(src.view_of()) {
+        .Ok(b) => move b
         .Err(hr) => return hr
+    }
+    let shex_len = code.len()
+    if start_byte_offset != 0u64 && start_byte_offset != shex_len {
+        let .Ok(offs) = try shader_tools.get_trace_instruction_offsets(src.view_of(), 1u32, 0u64, std.u64.MAX) else {
+            return E_FAIL
+        }
+        let aligned = false
+        for i in 0u64..offs.offsets.len() {
+            if offs.offsets[i] == start_byte_offset {
+                aligned = true
+                break
+            }
+        }
+        if !aligned {
+            return E_INVALIDARG
+        }
     }
     let comments: str = if comments_va != 0 {
         match (try win32_rt_base.read_cstr_u8(comments_va, 65_536)) {
@@ -732,9 +770,14 @@ pub fn d3d_disassemble_region_ex(
         .Ok(r) => move r
         .Err(e) => return map_tool_err(e)
     }
+    let finish_off = if num_insts == 0u64 || start_byte_offset == shex_len {
+        start_byte_offset
+    } else {
+        res.finish_byte_offset
+    }
     let hr = return_cstr_blob(mut state, res.text, pp_disassembly)
-    if hr == S_OK && p_finish_offset != 0 && is_valid_guest_span(p_finish_offset, 8) {
-        let _ = guest_wr_u64(p_finish_offset, res.finish_byte_offset)
+    if hr == S_OK && p_finish_offset != 0u64 {
+        let _ = guest_wr_u64(p_finish_offset, finish_off)
     }
     hr
 }
@@ -960,9 +1003,9 @@ pub fn debug_set_mute() -> u32 {
     0u32
 }
 
-/// `D3DReturnFailure1(pData, BytecodeLength, hr)` — returns `hr` unchanged.
-pub fn d3d_return_failure1(_data_va: u64, _length: u32, hr: i32) -> i32 {
-    hr
+/// `D3DReturnFailure1(pData, BytecodeLength, hr)` — returns `0` (`FALSE`) in retail DLLs.
+pub fn d3d_return_failure1(_data_va: u64, _length: u32, _hr: i32) -> i32 {
+    0i32
 }
 
 /// `D3DDisassemble11Trace` — unimplemented; zeroes `*pp_disassembly`, returns `E_NOTIMPL`.

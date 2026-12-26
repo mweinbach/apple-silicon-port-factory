@@ -328,6 +328,29 @@ priv struct VkAllocEntry {
     aux_vas: Vec<u64>
 }
 
+/// Deferred foreign (`0x7F`) retain/release operations drained when `0x7E`
+/// executes while `0x7F` holds its own state lock (or inside unlocked leases).
+@derive(Default)
+pub struct DeferredExtOps {
+    pub retains: Vec<(u32, u64)> = []
+    pub releases: Vec<(u32, u64)> = []
+    pub cmd_retains: Vec<u64> = []
+    pub cmd_releases: Vec<u64> = []
+}
+
+/// Outcome of stepping a single command in a cloned deferred command batch.
+/// `status`: `0` = done/invalid, `1` = ran core cmd, `2` = run ext cmd `arg0`,
+/// `3` = reset UAV counter `(view=arg0, value=arg1)`, `4` = copy UAV counter
+/// `(dest=arg0, offset=arg1, view=arg2)` (caller also releases `OBJ_RESOURCE` `arg0`).
+@derive(Default)
+pub struct BatchStepResult {
+    pub status: u32 = 0u32
+    pub arg0: u64 = 0u64
+    pub arg1: u64 = 0u64
+    pub arg2: u64 = 0u64
+    pub ext_ops: DeferredExtOps = DeferredExtOps {}
+}
+
 /// Owned, global-free state for `win32_wined3d_core`. Zero new TLS or global slots.
 pub struct Wined3dCoreState {
     priv heap: Option<win32_rt_base.GuestHeap>
@@ -360,6 +383,11 @@ pub struct Wined3dCoreState {
     priv include_sessions: Map<u64, IncludeSession>
 
     priv pending_callbacks: Vec<PendingCallback>
+    priv defer_ext_ops: bool
+    priv pending_ext_retains: Vec<(u32, u64)>
+    priv pending_ext_releases: Vec<(u32, u64)>
+    priv pending_ext_cmd_retains: Vec<u64>
+    priv pending_ext_cmd_releases: Vec<u64>
     priv destroyed: bool
 }
 
@@ -394,6 +422,11 @@ pub fn Wined3dCoreState.new() -> Wined3dCoreState {
         include_vtable_va: 0u64
         include_sessions: Map.new()
         pending_callbacks: []
+        defer_ext_ops: false
+        pending_ext_retains: []
+        pending_ext_releases: []
+        pending_ext_cmd_retains: []
+        pending_ext_cmd_releases: []
         destroyed: false
     }
 }
@@ -512,6 +545,11 @@ pub fn Wined3dCoreState.destroy_with_host(mut st: Wined3dCoreState) needs { port
     st.vk_allocs.clear()
     st.include_sessions.clear()
     st.pending_callbacks.clear()
+    st.defer_ext_ops = false
+    st.pending_ext_retains.clear()
+    st.pending_ext_releases.clear()
+    st.pending_ext_cmd_retains.clear()
+    st.pending_ext_cmd_releases.clear()
     st.vk_sources_va = 0u64
     st.vk_targets_msl_va = 0u64
     st.vk_targets_fx_va = 0u64

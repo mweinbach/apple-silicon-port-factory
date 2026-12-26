@@ -11,7 +11,7 @@ priv const COM_LNODE_BASE_INDEX: u64 = 0x200
 priv const LNODE_VTABLE_SLOTS: u64 = 3
 priv const COM_FLG_MI_BASE_INDEX: u64 = 0x208
 priv const FLG_MI_VTABLE_SLOTS: u64 = 13
-priv const FLG_COM_DISPATCH_END_INDEX: u64 = COM_FLG_MI_BASE_INDEX + FLG_MI_VTABLE_SLOTS
+priv const FLG_COM_DISPATCH_END_INDEX: u64 = REFL_LEGACY_COM_END_INDEX
 
 priv const VTABLE_OFF_FLG: u64 = 0x4C0
 priv const VTABLE_OFF_LNODE: u64 = 0x520
@@ -106,6 +106,7 @@ priv struct FlgState {
     mod_insts: Vec<Option<FlgMiObj>>
     objects: Map<u64, FlgObjRef>
     d3d10_refl: Set<u64>
+    d3d10_pre35: Set<u64>
 }
 
 priv fn flg_state_new() -> FlgState {
@@ -115,6 +116,7 @@ priv fn flg_state_new() -> FlgState {
         mod_insts: Vec.new()
         objects: Map.new()
         d3d10_refl: Set.new()
+        d3d10_pre35: Set.new()
     }
 }
 
@@ -124,6 +126,7 @@ priv fn flg_state_clear(mut s: FlgState) {
     s.mod_insts.clear()
     s.objects.clear()
     s.d3d10_refl.clear()
+    s.d3d10_pre35.clear()
 }
 
 priv fn populate_flg_vtables(
@@ -140,6 +143,7 @@ priv fn populate_flg_vtables(
     for i in 0u64..FLG_MI_VTABLE_SLOTS {
         port_guest_mem.wr_u64(vtable_va + VTABLE_OFF_FLG_MI + i * 8, base + (COM_FLG_MI_BASE_INDEX + i) * stride)?
     }
+    populate_refl_legacy_vtables(vtable_va, base, stride)?
 }
 
 priv fn flg_alloc_hdr(mut state: D3DCompilerState, off: u64, kind: u64, idx: u32) -> Option<u64> needs {
@@ -586,5 +590,5 @@ priv fn dispatch_flg_va(
     if idx >= COM_FLG_MI_BASE_INDEX && idx < COM_FLG_MI_BASE_INDEX + FLG_MI_VTABLE_SLOTS {
         return .Some(flg_dispatch_mi(mut state, idx - COM_FLG_MI_BASE_INDEX, a))
     }
-    .None
+    dispatch_refl_legacy_va(mut state, idx, a)
 }

@@ -41,6 +41,9 @@ pub service D3dxHost default D3dxHost.Unavailable {
         file_name: str,
         parent_file: str,
     ) -> Result<Vec<u8>, i32>
+
+    /// Resolve a builtin/loaded DLL export by exact ASCII name (`0` if absent).
+    fn resolve_dll_export(dll: str, name: str) -> u64
 }
 
 /// Default fail-closed `D3dxHost` layer for standalone callers/tests.
@@ -62,6 +65,7 @@ pub layer D3dxHost.Unavailable: D3dxHost {
     ) -> Result<Vec<u8>, i32> {
         .Err(E_NOTIMPL)
     }
+    fn resolve_dll_export(_dll: str, _name: str) -> u64 { 0u64 }
 }
 
 /// Ownership-transfer lease over a single `D3dxState` so callback-invoking
@@ -211,6 +215,42 @@ priv layer D3dxIncludeAdapter(
     }
 }
 
+priv fn d3dx10_reflect_shader_unlocked(
+    data_va: u64,
+    data_size: u64,
+    pp_reflector: u64,
+) -> i32 needs { port_guest_mem.GuestMemSys, D3dxHost } {
+    let reflect_va = D3dxHost.resolve_dll_export("d3dcompiler_39.dll", "D3DReflectCode")
+    if reflect_va == 0u64 {
+        if pp_reflector != 0u64 && is_valid_guest_span(pp_reflector, 8u64) {
+            let _ = guest_wr_u64(pp_reflector, 0u64)
+        }
+        return E_NOTIMPL
+    }
+    let .Some(sc) = d3dx_scratch_alloc(16u64) else {
+        if pp_reflector != 0u64 && is_valid_guest_span(pp_reflector, 8u64) {
+            let _ = guest_wr_u64(pp_reflector, 0u64)
+        }
+        return E_OUTOFMEMORY
+    }
+    defer d3dx_scratch_free(sc)
+    // `IID_ID3D10ShaderReflection1` (`{C3457783-A846-47CE-9520-CEA6F66E7447}`).
+    let iid: [u8; 16] = [
+        0x83u8, 0x77u8, 0x45u8, 0xC3u8,
+        0x46u8, 0xA8u8, 0xCEu8, 0x47u8,
+        0x95u8, 0x20u8, 0xCEu8, 0xA6u8,
+        0xF6u8, 0x6Eu8, 0x74u8, 0x47u8,
+    ]
+    for i in 0u64..16u64 {
+        port_guest_mem.GuestMemSys.wr_u8(sc.0 + i, iid[i])
+    }
+    let args: [u64; 4] = [data_va, data_size, sc.0, pp_reflector]
+    match D3dxHost.call_guest(reflect_va, args) {
+        .Some(v) => (v & 0xFFFF_FFFFu64).to_u32().cast_signed()
+        .None => E_FAIL
+    }
+}
+
 priv fn try_dispatch_tex_unlocked(
     name: str,
     a: Win64Args,
@@ -291,7 +331,10 @@ priv fn try_dispatch_tex_unlocked(
         "D3DXCreateEffect" => .Some(d3dx9_create_effect_unlocked(a))
         "D3DXCreateFragmentLinker" => .Some(d3dx9_create_frag_linker_ex_unlocked(a.rcx, a.r8))
         "D3DXCreateFragmentLinkerEx" => .Some(d3dx9_create_frag_linker_ex_unlocked(a.rcx, a.r9))
-        _ => try_dispatch_mesh_unlocked(name, a)
+        _ => match try_dispatch_d3dx10_unlocked(name, a) {
+            .Some(r) => .Some(r)
+            .None => try_dispatch_mesh_unlocked(name, a)
+        }
     }
 }
 
@@ -391,6 +434,33 @@ priv fn try_dispatch_mesh_unlocked(
     }
 }
 
+priv fn try_dispatch_d3dx10_unlocked(
+    name: str,
+    a: Win64Args,
+) -> Option<D3dxUnlockedResult> needs { port_guest_mem.GuestMemSys, std.sys.Fs, D3dxHost, D3dxStateLease } {
+    match name {
+        "D3DX10ReflectShader" => .Some(.Handled(DispatchResult.ok_hr(d3dx10_reflect_shader_unlocked(a.rcx, a.rdx, a.r8))))
+        "D3DX10CreateReduction" => .Some(d3dx10_create_reduction_unlocked(a))
+        "D3DX10CreateEffectFromMemory" => .Some(d3dx10_create_effect_common_unlocked(a, EFF10_SRC_MEM, false, false))
+        "D3DX10CreateEffectFromFileA" => .Some(d3dx10_create_effect_common_unlocked(a, EFF10_SRC_FILE_A, false, false))
+        "D3DX10CreateEffectFromFileW" => .Some(d3dx10_create_effect_common_unlocked(a, EFF10_SRC_FILE_W, false, false))
+        "D3DX10CreateEffectFromResourceA" => .Some(d3dx10_create_effect_common_unlocked(a, EFF10_SRC_RES_A, false, false))
+        "D3DX10CreateEffectFromResourceW" => .Some(d3dx10_create_effect_common_unlocked(a, EFF10_SRC_RES_W, false, false))
+        "D3DX10CreateEffectPoolFromMemory" => .Some(d3dx10_create_effect_common_unlocked(a, EFF10_SRC_MEM, true, false))
+        "D3DX10CreateEffectPoolFromFileA" => .Some(d3dx10_create_effect_common_unlocked(a, EFF10_SRC_FILE_A, true, false))
+        "D3DX10CreateEffectPoolFromFileW" => .Some(d3dx10_create_effect_common_unlocked(a, EFF10_SRC_FILE_W, true, false))
+        "D3DX10CreateEffectPoolFromResourceA" => .Some(d3dx10_create_effect_common_unlocked(a, EFF10_SRC_RES_A, true, false))
+        "D3DX10CreateEffectPoolFromResourceW" => .Some(d3dx10_create_effect_common_unlocked(a, EFF10_SRC_RES_W, true, false))
+        "D3DX10CreateFontA" => .Some(d3dx10_create_font_unlocked(a, false))
+        "D3DX10CreateFontW" => .Some(d3dx10_create_font_unlocked(a, true))
+        "D3DX10CreateFontIndirectA" => .Some(d3dx10_create_font_indirect_unlocked(a, false))
+        "D3DX10CreateFontIndirectW" => .Some(d3dx10_create_font_indirect_unlocked(a, true))
+        "D3DX10CreateSprite" => .Some(d3dx10_create_sprite_unlocked(a))
+        "D3DX10CreateMesh" => .Some(d3dx10_create_mesh_unlocked(a))
+        _ => .None
+    }
+}
+
 priv fn try_dispatch_export_unlocked(
     name: str,
     a: Win64Args,
@@ -460,6 +530,12 @@ priv fn try_dispatch_ext_com_unlocked(
         .PMesh => .Some(pmesh_dispatch_unlocked(slot, a))
         .PrtEngine => .Some(prt_engine_dispatch_unlocked(slot, a))
         .Font9 => .Some(font9_dispatch_unlocked(slot, a))
+        .Effect10 => .Some(effect10_dispatch_unlocked(slot, a, false))
+        .EffectPool10 => .Some(effect10_dispatch_unlocked(slot, a, true))
+        .Font10 => .Some(font10_dispatch_unlocked(slot, a))
+        .Sprite10 => .Some(sprite10_dispatch_unlocked(slot, a))
+        .Reduction10 => .Some(reduction10_dispatch_unlocked(slot, a))
+        .Mesh10 => .Some(mesh10_dispatch_unlocked(slot, a))
         _ => .None
     }
 }
@@ -485,6 +561,16 @@ pub fn dispatch_va_unlocked(
             if try_dispatch_tex_unlocked(lname, a) is .Some(res) {
                 return res
             }
+        }
+        if idx >= COM_LEGACY_FX10_BASE_INDEX && idx < COM_LEGACY_FX10_BASE_INDEX + LEGACY_FX10_COUNT {
+            let sk = match idx - COM_LEGACY_FX10_BASE_INDEX {
+                0u64 => EFF10_SRC_FILE_A
+                1u64 => EFF10_SRC_FILE_W
+                2u64 => EFF10_SRC_MEM
+                3u64 => EFF10_SRC_RES_A
+                _ => EFF10_SRC_RES_W
+            }
+            return d3dx10_create_effect_common_unlocked(a, sk, false, true)
         }
         if decode_ext_com_va(base, stride, va) is .Some((kind, slot)) {
             if try_dispatch_ext_com_unlocked(kind, slot, a) is .Some(res) {

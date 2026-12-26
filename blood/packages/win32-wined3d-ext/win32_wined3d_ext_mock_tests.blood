@@ -417,6 +417,7 @@ priv layer MockWined3dHost(ctrl: u64): Wined3dExtHost needs { port_guest_mem.Gue
         }
     }
     fn ctx_reset_state(_ctx: u64) { mc_inc(ctrl, MC_RESET_CNT) }
+    fn ctx_reset_state_drain(_ctx: u64) -> HostExtOps { mc_inc(ctrl, MC_RESET_CNT); HostExtOps {} }
     fn ctx_enqueue_cmd(_ctx: u64, cmd_id: u64) -> i32 {
         let n = mc_rd(ctrl, MC_CMD_CNT)
         if n >= 16u64 { return E_OUTOFMEMORY }
@@ -440,9 +441,22 @@ priv layer MockWined3dHost(ctrl: u64): Wined3dExtHost needs { port_guest_mem.Gue
             }
         }
     }
+    fn ctx_extend_cmds_drain(_ctx: u64, cmd_ids: [u64]) -> HostExtOps {
+        for i in 0u64..cmd_ids.len() {
+            let n = mc_rd(ctrl, MC_CMD_CNT)
+            if n < 16u64 {
+                mc_wr(ctrl, MC_CMDS + n * 8u64, cmd_ids[i])
+                mc_wr(ctrl, MC_CMD_CNT, n + 1u64)
+            }
+        }
+        HostExtOps {}
+    }
     fn ctx_retain_cmd(_cmd_id: u64) {}
     fn ctx_release_cmd(_cmd_id: u64) {}
+    fn ctx_release_cmd_drain(_cmd_id: u64) -> HostExtOps { HostExtOps {} }
     fn ctx_exec_cmd(_cmd_id: u64) -> i32 { S_OK }
+    fn ctx_clone_cmd_batch(_cmd_id: u64) -> (u64, HostExtOps) { (0u64, HostExtOps {}) }
+    fn ctx_step_cmd_batch(_batch_id: u64, _idx: u64) -> HostBatchStep { HostBatchStep {} }
     fn ctx_pipeline_snapshot(ctx: u64) -> HostPipelineSnapshot {
         if ctx != MH_IMM && ctx != MH_DEF { return HostPipelineSnapshot {} }
         let p = HostPipelineSnapshot { valid: true }

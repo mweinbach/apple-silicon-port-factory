@@ -1,0 +1,808 @@
+// SPDX-License-Identifier: LGPL-2.1-or-later
+// Derived from Wine 12 dlls/d3d10/effect.c, copyright 2009 Henri Verbeet for
+// CodeWeavers and 2009 Rico Schueller, and crates/win32-rt d3dcompiler_47/fx.rs.
+//
+// FX10 constant data and empty-pass technique compiler, binary decoder/encoder,
+// and disassembler used by D3DX10CreateEffect* / D3D10DisassembleEffect.
+namespace win32_d3dx
+
+priv const FX10_VER_40: u32 = 0xFEFF_1001u32
+priv const FX10_VER_41: u32 = 0xFEFF_1011u32
+priv const FX10_HEADER_WORDS: u64 = 19u64
+priv const FX10_MAX_ITEMS: u64 = 16384u64
+priv const FX10_MAX_BUFFER: u32 = 4096u32 * 16u32
+priv const FX10_MAX_IDENT: u64 = 255u64
+priv const FX10_MAX_SOURCE: u64 = 8u64 * 1024u64 * 1024u64
+priv const FX10_NO_BIND: u32 = 0xFFFF_FFFFu32
+priv const FX10_ERR_INVALID: str = "invalid FX10 bytecode"
+priv const FX10_ERR_UNSUPPORTED: str = "unsupported FX10 layout, state assignment, shader, annotation or object"
+
+@derive(Copy, Eq)
+priv struct Fx10Numeric {
+    base: u32
+    columns: u32
+}
+
+priv struct Fx10Member {
+    name: str
+    semantic: str
+    offset: u32
+    has_default: bool
+    default_bytes: Vec<u8>
+    ty: Fx10Numeric
+}
+
+priv struct Fx10Buffer {
+    name: str
+    bind: u32
+    size: u32
+    members: Vec<Fx10Member>
+}
+
+priv struct Fx10Technique {
+    name: str
+    passes: Vec<str>
+}
+
+priv struct Fx10Program {
+    version: u32
+    buffers: Vec<Fx10Buffer>
+    techniques: Vec<Fx10Technique>
+}
+
+priv fn fx10_num_name(n: Fx10Numeric) -> str {
+    let b = match n.base {
+        1u32 => "float"
+        2u32 => "int"
+        3u32 => "uint"
+        4u32 => "bool"
+        _ => ""
+    }
+    if n.columns == 1u32 { b } else { "$b${n.columns}" }
+}
+
+priv fn fx10_num_parse(tok: str) -> Result<Fx10Numeric, str> {
+    let n = tok.len()
+    if n == 0u64 { return .Err("expected a scalar or vector FX10 data type") }
+    let last = tok.byte(n - 1u64)
+    let cols = if last >= 49u8 && last <= 52u8 { (last - 48u8).to_u32() } else { 1u32 }
+    let head = if last >= 49u8 && last <= 52u8 { tok[0u64..n - 1u64] } else { tok }
+    let base = match head {
+        "float" => 1u32
+        "int" => 2u32
+        "uint" => 3u32
+        "bool" => 4u32
+        _ => return .Err("expected a scalar or vector FX10 data type")
+    }
+    .Ok(Fx10Numeric { base, columns: cols })
+}
+
+priv fn fx10_num_bits(n: Fx10Numeric) -> u32 {
+    let cls = if n.columns == 1u32 { 1u32 } else { 2u32 }
+    cls | (n.base << 3u32) | (1u32 << 8u32) | (n.columns << 11u32)
+}
+
+priv fn fx10_is_alpha(b: u8) -> bool {
+    (b >= 65u8 && b <= 90u8) || (b >= 97u8 && b <= 122u8)
+}
+
+priv fn fx10_is_digit(b: u8) -> bool {
+    b >= 48u8 && b <= 57u8
+}
+
+priv fn fx10_is_ident_char(b: u8) -> bool {
+    fx10_is_alpha(b) || fx10_is_digit(b) || b == 95u8
+}
+
+priv fn fx10_is_space(b: u8) -> bool {
+    b == 32u8 || b == 9u8 || b == 10u8 || b == 13u8 || b == 11u8 || b == 12u8
+}
+
+priv fn fx10_is_ident(s: str) -> bool {
+    let n = s.len()
+    if n == 0u64 || n > FX10_MAX_IDENT { return false }
+    let b0 = s.byte(0u64)
+    if !fx10_is_alpha(b0) && b0 != 95u8 { return false }
+    for i in 1u64..n {
+        if !fx10_is_ident_char(s.byte(i)) { return false }
+    }
+    true
+}
+
+priv fn fx10_add_cstr(mut pool: std.bytes.Bytes, s: str) -> u32 {
+    if s.is_empty() { return 0u32 }
+    let off = pool.len().to_u32()
+    pool.push_str(s)
+    pool.push_byte(0u8)
+    off
+}
+
+priv fn fx10_read_u32(buf: [u8], mut pos: u64) -> Result<u32, str> {
+    if pos + 4u64 > buf.len() { return .Err(FX10_ERR_INVALID) }
+    let v = std.bytes.load_u32_le(buf, pos)
+    pos += 4u64
+    .Ok(v)
+}
+
+priv fn fx10_read_cstr(pool: [u8], off: u32, required: bool) -> Result<str, str> {
+    if off == 0u32 && !required { return .Ok("") }
+    let start = off.to_u64()
+    if start >= pool.len() { return .Err(FX10_ERR_INVALID) }
+    let limit = std.num.min(pool.len() - start, FX10_MAX_IDENT + 1u64)
+    let len = limit
+    for i in 0u64..limit {
+        if pool[start + i] == 0u8 {
+            len = i
+            break
+        }
+    }
+    if len == limit { return .Err(FX10_ERR_INVALID) }
+    let s = match (try std.text.from_utf8_slice(pool[start..start + len])) {
+        .Ok(v) => move v
+        .Err(_) => return .Err(FX10_ERR_INVALID)
+    }
+    if !fx10_is_ident(s) && s != "$$Globals" && s != "$$Params" {
+        return .Err(FX10_ERR_INVALID)
+    }
+    .Ok(move s)
+}
+
+priv fn fx10_decode(container: [u8]) -> Result<Fx10Program, str> {
+    let sec_vec: Vec<u8> = if container.len() >= 4u64
+        && container[0] == 68u8 && container[1] == 88u8
+        && container[2] == 66u8 && container[3] == 67u8
+    {
+        let c = match (try dxbc_core.Container.parse(container)) {
+            .Ok(v) => v
+            .Err(_) => return .Err(FX10_ERR_INVALID)
+        }
+        if (try c.validate_strict()).is_err() { return .Err(FX10_ERR_INVALID) }
+        let .Some(part) = c.part(shader_tools.FOURCC_FX10) else { return .Err(FX10_ERR_INVALID) }
+        let v: Vec<u8> = Vec.with_capacity(part.len())
+        for i in 0u64..part.len() { v.push(part[i]) }
+        move v
+    } else {
+        let v: Vec<u8> = Vec.with_capacity(container.len())
+        for i in 0u64..container.len() { v.push(container[i]) }
+        move v
+    }
+    let sec = sec_vec.view_of()
+    let pos = 0u64
+    let h: [u32; 19] = [0u32; 19]
+    for i in 0u64..FX10_HEADER_WORDS {
+        match fx10_read_u32(sec, mut pos) {
+            .Ok(v) => { h[i] = v }
+            .Err(e) => return .Err(e)
+        }
+    }
+    if h[0] != FX10_VER_40 && h[0] != FX10_VER_41 { return .Err(FX10_ERR_INVALID) }
+    for i in 3u64..7u64 {
+        if h[i] != 0u32 { return .Err(FX10_ERR_UNSUPPORTED) }
+    }
+    for i in 9u64..19u64 {
+        if h[i] != 0u32 { return .Err(FX10_ERR_UNSUPPORTED) }
+    }
+    let pool_len = h[8].to_u64()
+    if pos + pool_len > sec.len() { return .Err(FX10_ERR_INVALID) }
+    let pool = sec[pos..pos + pool_len]
+    let rpos = pos + pool_len
+    let n_bufs = h[1].to_u64()
+    let n_vars = h[2].to_u64()
+    let n_techs = h[7].to_u64()
+    if n_bufs > 256u64 || n_bufs + n_vars + n_techs > FX10_MAX_ITEMS {
+        return .Err(FX10_ERR_INVALID)
+    }
+    let buffers: Vec<Fx10Buffer> = Vec.with_capacity(n_bufs)
+    let variables = 0u32
+    let names: Set<str> = Set.new()
+    let total_bytes = 0u64
+    for _ in 0u64..n_bufs {
+        let .Ok(bname_off) = fx10_read_u32(sec, mut rpos) else { return .Err(FX10_ERR_INVALID) }
+        let .Ok(bsize) = fx10_read_u32(sec, mut rpos) else { return .Err(FX10_ERR_INVALID) }
+        let .Ok(bflags) = fx10_read_u32(sec, mut rpos) else { return .Err(FX10_ERR_INVALID) }
+        let .Ok(bcount) = fx10_read_u32(sec, mut rpos) else { return .Err(FX10_ERR_INVALID) }
+        let .Ok(bbind) = fx10_read_u32(sec, mut rpos) else { return .Err(FX10_ERR_INVALID) }
+        let .Ok(bann) = fx10_read_u32(sec, mut rpos) else { return .Err(FX10_ERR_INVALID) }
+        if bflags != 0u32 || bann != 0u32 { return .Err(FX10_ERR_UNSUPPORTED) }
+        let bname = match fx10_read_cstr(pool, bname_off, true) {
+            .Ok(s) => move s
+            .Err(e) => return .Err(e)
+        }
+        total_bytes += bsize.to_u64()
+        if !names.insert(bname.clone())
+            || bsize > FX10_MAX_BUFFER
+            || (bsize % 16u32) != 0u32
+            || total_bytes > FX10_MAX_SOURCE
+            || bcount > h[2] - variables
+        {
+            return .Err(FX10_ERR_INVALID)
+        }
+        variables += bcount
+        let members: Vec<Fx10Member> = Vec.with_capacity(bcount.to_u64())
+        let end = 0u32
+        for _ in 0u64..bcount.to_u64() {
+            let .Ok(mname_off) = fx10_read_u32(sec, mut rpos) else { return .Err(FX10_ERR_INVALID) }
+            let .Ok(mtype_off) = fx10_read_u32(sec, mut rpos) else { return .Err(FX10_ERR_INVALID) }
+            let .Ok(msem_off) = fx10_read_u32(sec, mut rpos) else { return .Err(FX10_ERR_INVALID) }
+            let .Ok(moff) = fx10_read_u32(sec, mut rpos) else { return .Err(FX10_ERR_INVALID) }
+            let .Ok(minit) = fx10_read_u32(sec, mut rpos) else { return .Err(FX10_ERR_INVALID) }
+            let .Ok(mflags) = fx10_read_u32(sec, mut rpos) else { return .Err(FX10_ERR_INVALID) }
+            let .Ok(mann) = fx10_read_u32(sec, mut rpos) else { return .Err(FX10_ERR_INVALID) }
+            if mflags != 0u32 || mann != 0u32 { return .Err(FX10_ERR_UNSUPPORTED) }
+            let mname = match fx10_read_cstr(pool, mname_off, true) {
+                .Ok(s) => move s
+                .Err(e) => return .Err(e)
+            }
+            if !names.insert(mname.clone()) { return .Err(FX10_ERR_INVALID) }
+            let msem = match fx10_read_cstr(pool, msem_off, false) {
+                .Ok(s) => move s
+                .Err(e) => return .Err(e)
+            }
+            let tpos = mtype_off.to_u64()
+            let .Ok(tname_off) = fx10_read_u32(pool, mut tpos) else { return .Err(FX10_ERR_INVALID) }
+            let .Ok(tkind) = fx10_read_u32(pool, mut tpos) else { return .Err(FX10_ERR_INVALID) }
+            let .Ok(telems) = fx10_read_u32(pool, mut tpos) else { return .Err(FX10_ERR_INVALID) }
+            let .Ok(tunpacked) = fx10_read_u32(pool, mut tpos) else { return .Err(FX10_ERR_INVALID) }
+            let .Ok(tstride) = fx10_read_u32(pool, mut tpos) else { return .Err(FX10_ERR_INVALID) }
+            let .Ok(tpacked) = fx10_read_u32(pool, mut tpos) else { return .Err(FX10_ERR_INVALID) }
+            let .Ok(tbits) = fx10_read_u32(pool, mut tpos) else { return .Err(FX10_ERR_INVALID) }
+            if tkind != 1u32 || telems != 0u32 { return .Err(FX10_ERR_UNSUPPORTED) }
+            let tname = match fx10_read_cstr(pool, tname_off, true) {
+                .Ok(s) => move s
+                .Err(e) => return .Err(e)
+            }
+            let ty = match fx10_num_parse(tname) {
+                .Ok(v) => v
+                .Err(e) => return .Err(e)
+            }
+            if tbits != fx10_num_bits(ty) || tpacked != ty.columns * 4u32
+                || tunpacked != tpacked || tstride != 16u32
+            {
+                return .Err(FX10_ERR_UNSUPPORTED)
+            }
+            if (moff % 4u32) != 0u32 || moff < end || (moff % 16u32) + tpacked > 16u32
+                || moff > bsize || tpacked > bsize - moff
+            {
+                return .Err(FX10_ERR_INVALID)
+            }
+            end = moff + tpacked
+            let has_default = minit != 0u32
+            let def_bytes: Vec<u8> = Vec.new()
+            if has_default {
+                let istart = minit.to_u64()
+                let ilen = tpacked.to_u64()
+                if istart + ilen > pool.len() { return .Err(FX10_ERR_INVALID) }
+                for k in 0u64..ilen { def_bytes.push(pool[istart + k]) }
+            }
+            members.push(Fx10Member {
+                name: move mname, semantic: move msem, offset: moff,
+                has_default, default_bytes: move def_bytes, ty,
+            })
+        }
+        buffers.push(Fx10Buffer { name: move bname, bind: bbind, size: bsize, members: move members })
+    }
+    if variables != h[2] { return .Err(FX10_ERR_INVALID) }
+    let techniques: Vec<Fx10Technique> = Vec.with_capacity(n_techs)
+    let pass_budget = FX10_MAX_ITEMS - n_bufs - n_vars - n_techs
+    for _ in 0u64..n_techs {
+        let .Ok(tname_off) = fx10_read_u32(sec, mut rpos) else { return .Err(FX10_ERR_INVALID) }
+        let .Ok(pcount) = fx10_read_u32(sec, mut rpos) else { return .Err(FX10_ERR_INVALID) }
+        let .Ok(tann) = fx10_read_u32(sec, mut rpos) else { return .Err(FX10_ERR_INVALID) }
+        if tann != 0u32 { return .Err(FX10_ERR_UNSUPPORTED) }
+        if pcount.to_u64() > pass_budget { return .Err(FX10_ERR_INVALID) }
+        pass_budget -= pcount.to_u64()
+        let tname = match fx10_read_cstr(pool, tname_off, true) {
+            .Ok(s) => move s
+            .Err(e) => return .Err(e)
+        }
+        if !names.insert(tname.clone()) { return .Err(FX10_ERR_INVALID) }
+        let seen: Set<str> = Set.new()
+        let passes: Vec<str> = Vec.with_capacity(pcount.to_u64())
+        for _ in 0u64..pcount.to_u64() {
+            let .Ok(pname_off) = fx10_read_u32(sec, mut rpos) else { return .Err(FX10_ERR_INVALID) }
+            let .Ok(pobjs) = fx10_read_u32(sec, mut rpos) else { return .Err(FX10_ERR_INVALID) }
+            let .Ok(pann) = fx10_read_u32(sec, mut rpos) else { return .Err(FX10_ERR_INVALID) }
+            if pobjs != 0u32 || pann != 0u32 { return .Err(FX10_ERR_UNSUPPORTED) }
+            let pname = match fx10_read_cstr(pool, pname_off, false) {
+                .Ok(s) => move s
+                .Err(e) => return .Err(e)
+            }
+            if !pname.is_empty() && !seen.insert(pname.clone()) { return .Err(FX10_ERR_INVALID) }
+            passes.push(move pname)
+        }
+        techniques.push(Fx10Technique { name: move tname, passes: move passes })
+    }
+    if rpos != sec.len() { return .Err(FX10_ERR_INVALID) }
+    .Ok(Fx10Program { version: h[0], buffers: move buffers, techniques: move techniques })
+}
+
+priv fn fx10_encode(prog: Fx10Program) -> Result<Vec<u8>, str> {
+    let pool = std.bytes.Bytes.new()
+    pool.push_u32_le(0u32)
+    let records = std.bytes.Bytes.new()
+    let total_vars = 0u32
+    for bi in 0u64..prog.buffers.len() {
+        let .Some(b) = prog.buffers.get_view(bi) else { continue }
+        let cnt = b.members.len().to_u32()
+        records.push_u32_le(fx10_add_cstr(mut pool, b.name))
+        records.push_u32_le(b.size)
+        records.push_u32_le(0u32)
+        records.push_u32_le(cnt)
+        records.push_u32_le(b.bind)
+        records.push_u32_le(0u32)
+        total_vars += cnt
+        for mi in 0u64..b.members.len() {
+            let .Some(m) = b.members.get_view(mi) else { continue }
+            let ty_name_off = fx10_add_cstr(mut pool, fx10_num_name(m.ty))
+            let type_off = pool.len().to_u32()
+            let width = m.ty.columns * 4u32
+            pool.push_u32_le(ty_name_off)
+            pool.push_u32_le(1u32)
+            pool.push_u32_le(0u32)
+            pool.push_u32_le(width)
+            pool.push_u32_le(16u32)
+            pool.push_u32_le(width)
+            pool.push_u32_le(fx10_num_bits(m.ty))
+            let init_off = if m.has_default {
+                let start = pool.len().to_u32()
+                pool.push_bytes(m.default_bytes.view_of())
+                start
+            } else {
+                0u32
+            }
+            records.push_u32_le(fx10_add_cstr(mut pool, m.name))
+            records.push_u32_le(type_off)
+            records.push_u32_le(fx10_add_cstr(mut pool, m.semantic))
+            records.push_u32_le(m.offset)
+            records.push_u32_le(init_off)
+            records.push_u32_le(0u32)
+            records.push_u32_le(0u32)
+        }
+    }
+    for ti in 0u64..prog.techniques.len() {
+        let .Some(t) = prog.techniques.get_view(ti) else { continue }
+        records.push_u32_le(fx10_add_cstr(mut pool, t.name))
+        records.push_u32_le(t.passes.len().to_u32())
+        records.push_u32_le(0u32)
+        for pi in 0u64..t.passes.len() {
+            let .Some(p) = t.passes.get_view(pi) else { continue }
+            records.push_u32_le(fx10_add_cstr(mut pool, p))
+            records.push_u32_le(0u32)
+            records.push_u32_le(0u32)
+        }
+    }
+    let chunk = std.bytes.Bytes.new()
+    chunk.push_u32_le(prog.version)
+    chunk.push_u32_le(prog.buffers.len().to_u32())
+    chunk.push_u32_le(total_vars)
+    chunk.push_u32_le(0u32)
+    chunk.push_u32_le(0u32)
+    chunk.push_u32_le(0u32)
+    chunk.push_u32_le(0u32)
+    chunk.push_u32_le(prog.techniques.len().to_u32())
+    chunk.push_u32_le(pool.len().to_u32())
+    for _ in 0u64..10u64 { chunk.push_u32_le(0u32) }
+    chunk.push_bytes(pool.view_of())
+    chunk.push_bytes(records.view_of())
+    let builder = dxbc_core.ContainerBuilder.new()
+    if (try builder.push(shader_tools.FOURCC_FX10, chunk.view_of())).is_err() {
+        return .Err("effect too large")
+    }
+    match (try builder.finish()) {
+        .Ok(bytes) => .Ok(move bytes)
+        .Err(_) => .Err("effect too large")
+    }
+}
+
+priv fn fx10_push_hex8(mut out: str, v: u32) {
+    let hex: str = "0123456789abcdef"
+    out.push("0x")
+    let i = 0u32
+    while i < 8u32 {
+        let shift = (7u32 - i) * 4u32
+        let nib = ((v >> shift) & 0xFu32).to_u64()
+        out.push(hex[nib..nib + 1u64])
+        i += 1u32
+    }
+}
+
+priv fn fx10_disassemble(prog: Fx10Program, color: bool) -> str {
+    let minor = if prog.version == FX10_VER_41 { 1u32 } else { 0u32 }
+    let res = "// FX10 fx_4_$minor\n"
+    for bi in 0u64..prog.buffers.len() {
+        let .Some(b) = prog.buffers.get_view(bi) else { continue }
+        res.push("cbuffer ")
+        res.push(b.name)
+        if b.bind != FX10_NO_BIND {
+            res.push(" : register(b${b.bind})")
+        }
+        res.push(" // ${b.size} bytes\n{\n")
+        for mi in 0u64..b.members.len() {
+            let .Some(m) = b.members.get_view(mi) else { continue }
+            let tn = fx10_num_name(m.ty)
+            res.push("    $tn ")
+            res.push(m.name)
+            if !m.semantic.is_empty() {
+                res.push(" : ")
+                res.push(m.semantic)
+            }
+            res.push("; // offset ${m.offset}")
+            if m.has_default {
+                res.push(", initializer")
+                let bv = m.default_bytes.view_of()
+                let k = 0u64
+                while k + 4u64 <= bv.len() {
+                    res.push(" ")
+                    fx10_push_hex8(mut res, std.bytes.load_u32_le(bv, k))
+                    k += 4u64
+                }
+            }
+            res.push("\n")
+        }
+        res.push("}\n")
+    }
+    for ti in 0u64..prog.techniques.len() {
+        let .Some(t) = prog.techniques.get_view(ti) else { continue }
+        res.push("technique10 ")
+        res.push(t.name)
+        res.push("\n{\n")
+        for pi in 0u64..t.passes.len() {
+            let .Some(p) = t.passes.get_view(pi) else { continue }
+            res.push("    pass ")
+            res.push(p)
+            res.push(" {}\n")
+        }
+        res.push("}\n")
+    }
+    if !color { return res }
+    let html = "<pre>"
+    let lines = res.lines()
+    for li in 0u64..lines.len() {
+        let line = lines.get_cloned(li) ?? ""
+        let (before, has_c, comment) = match (try line.find("//")) {
+            .Ok(idx) => (line[0u64..idx].clone(), true, line[idx + 2u64..line.len()].clone())
+            .Err(_) => (line.clone(), false, "")
+        }
+        let lead = 0u64
+        while lead < before.len() && fx10_is_space(before.byte(lead)) { lead += 1u64 }
+        let trimmed = before[lead..before.len()]
+        match (try trimmed.find(" ")) {
+            .Ok(sp) => {
+                html.push(before[0u64..lead])
+                html.push("<font color=\"#0000ff\">")
+                html.push(trimmed[0u64..sp])
+                html.push("</font> ")
+                html.push(trimmed[sp + 1u64..trimmed.len()])
+            }
+            .Err(_) => { html.push(before) }
+        }
+        if has_c {
+            html.push("<font color=\"#008000\">//")
+            html.push(comment)
+            html.push("</font>")
+        }
+        html.push("\n")
+    }
+    html.push("</pre>")
+    html
+}
+
+priv struct Fx10Lexer {
+    src: str
+    pos: u64
+    names: Set<str>
+    budget: u64
+}
+
+priv fn fx10_skip_ws(mut lx: Fx10Lexer) {
+    let n = lx.src.len()
+    while lx.pos < n && fx10_is_space(lx.src.byte(lx.pos)) {
+        lx.pos += 1u64
+    }
+}
+
+priv fn fx10_peek_span(lx: Fx10Lexer) -> (u64, u64) {
+    let n = lx.src.len()
+    let s = lx.pos
+    while s < n && fx10_is_space(lx.src.byte(s)) { s += 1u64 }
+    if s >= n { return (s, s) }
+    let e = s
+    while e < n && fx10_is_ident_char(lx.src.byte(e)) { e += 1u64 }
+    if e > s { (s, e) } else { (s, s + 1u64) }
+}
+
+priv fn fx10_is_eof(lx: Fx10Lexer) -> bool {
+    let (s, e) = fx10_peek_span(lx)
+    s == e
+}
+
+priv fn fx10_peek_eq(lx: Fx10Lexer, want: str) -> bool {
+    let (s, e) = fx10_peek_span(lx)
+    if e - s != want.len() { return false }
+    lx.src[s..e] == want
+}
+
+priv fn fx10_take(mut lx: Fx10Lexer) -> Result<str, str> {
+    let (s, e) = fx10_peek_span(lx)
+    if s == e { return .Err("unexpected end of FX10 source") }
+    lx.pos = e
+    .Ok(lx.src[s..e].clone())
+}
+
+priv fn fx10_accept(mut lx: Fx10Lexer, want: str) -> bool {
+    if fx10_peek_eq(lx, want) {
+        let _ = fx10_take(mut lx)
+        true
+    } else {
+        false
+    }
+}
+
+priv fn fx10_expect(mut lx: Fx10Lexer, want: str) -> Result<(), str> {
+    if fx10_accept(mut lx, want) { .Ok(()) } else { .Err("unrecognized or unsupported FX10 expression") }
+}
+
+priv fn fx10_ident(mut lx: Fx10Lexer) -> Result<str, str> {
+    let w = match fx10_take(mut lx) {
+        .Ok(v) => move v
+        .Err(e) => return .Err(e)
+    }
+    if !fx10_is_ident(w) { return .Err("invalid FX10 identifier") }
+    .Ok(move w)
+}
+
+priv fn fx10_item(mut lx: Fx10Lexer) -> Result<(), str> {
+    if lx.budget == 0u64 { return .Err("too many FX10 declarations") }
+    lx.budget -= 1u64
+    .Ok(())
+}
+
+priv fn fx10_name(mut lx: Fx10Lexer) -> Result<str, str> {
+    if fx10_item(mut lx) is .Err(e) { return .Err(e) }
+    let w = match fx10_ident(mut lx) {
+        .Ok(v) => move v
+        .Err(e) => return .Err(e)
+    }
+    if !lx.names.insert(w.clone()) { return .Err("duplicate FX10 identifier") }
+    .Ok(move w)
+}
+
+priv fn fx10_literal(mut lx: Fx10Lexer, base: u32) -> Result<[u8; 4], str> {
+    fx10_skip_ws(mut lx)
+    let start = lx.pos
+    let n = lx.src.len()
+    while lx.pos < n {
+        let b = lx.src.byte(lx.pos)
+        if fx10_is_ident_char(b) || b == 46u8 || b == 45u8 || b == 43u8 {
+            lx.pos += 1u64
+        } else {
+            break
+        }
+    }
+    let val = lx.src[start..lx.pos]
+    let err = "expected FX10 literal initializer"
+    let out: [u8; 4] = [0u8; 4]
+    match base {
+        1u32 => {
+            let vl = val.len()
+            let trimmed = if vl > 0u64 && (val.byte(vl - 1u64) == 102u8 || val.byte(vl - 1u64) == 70u8) {
+                val[0u64..vl - 1u64]
+            } else {
+                val
+            }
+            let .Ok(fv64) = try std.num.parse_f64(trimmed) else { return .Err(err) }
+            let fv = fv64.to_f32()
+            if !std.f32.is_finite(fv) { return .Err(err) }
+            std.bytes.store_u32_le_slice(mut out, 0u64, std.f32.to_bits(fv))
+        }
+        2u32 => {
+            let iv_opt: Option<i64> = try std.num.parse_i64(val)
+            let .Some(iv) = iv_opt else { return .Err(err) }
+            if iv < -2_147_483_648i64 || iv > 2_147_483_647i64 { return .Err(err) }
+            std.bytes.store_u32_le_slice(mut out, 0u64, iv.to_i32().cast_unsigned())
+        }
+        3u32 => {
+            let vl = val.len()
+            let trimmed = if vl > 0u64 && (val.byte(vl - 1u64) == 117u8 || val.byte(vl - 1u64) == 85u8) {
+                val[0u64..vl - 1u64]
+            } else {
+                val
+            }
+            let uv_opt: Option<u64> = try std.num.parse_u64(trimmed)
+            let .Some(uv) = uv_opt else { return .Err(err) }
+            if uv > 0xFFFF_FFFFu64 { return .Err(err) }
+            std.bytes.store_u32_le_slice(mut out, 0u64, uv.to_u32())
+        }
+        4u32 => {
+            if val == "true" || val == "1" {
+                out = [255u8, 255u8, 255u8, 255u8]
+            } else if val == "false" || val == "0" {
+                out = [0u8, 0u8, 0u8, 0u8]
+            } else {
+                return .Err(err)
+            }
+        }
+        _ => return .Err(err)
+    }
+    .Ok(out)
+}
+
+priv fn fx10_parse_member(mut lx: Fx10Lexer, mut buf: Fx10Buffer) -> Result<(), str> {
+    let tstr = match fx10_take(mut lx) {
+        .Ok(v) => move v
+        .Err(e) => return .Err(e)
+    }
+    let ty = match fx10_num_parse(tstr) {
+        .Ok(v) => v
+        .Err(e) => return .Err(e)
+    }
+    let name = match fx10_name(mut lx) {
+        .Ok(v) => move v
+        .Err(e) => return .Err(e)
+    }
+    let semantic = if fx10_accept(mut lx, ":") {
+        match fx10_ident(mut lx) {
+            .Ok(v) => move v
+            .Err(e) => return .Err(e)
+        }
+    } else {
+        ""
+    }
+    let has_default = false
+    let def_bytes: Vec<u8> = Vec.new()
+    if fx10_accept(mut lx, "=") {
+        has_default = true
+        if ty.columns > 1u32 {
+            if fx10_expect(mut lx, fx10_num_name(ty)) is .Err(e) { return .Err(e) }
+            if fx10_expect(mut lx, "(") is .Err(e) { return .Err(e) }
+        }
+        for i in 0u64..ty.columns.to_u64() {
+            if i != 0u64 {
+                if fx10_expect(mut lx, ",") is .Err(e) { return .Err(e) }
+            }
+            let lit = match fx10_literal(mut lx, ty.base) {
+                .Ok(b) => b
+                .Err(e) => return .Err(e)
+            }
+            for k in 0u64..4u64 { def_bytes.push(lit[k]) }
+        }
+        if ty.columns > 1u32 {
+            if fx10_expect(mut lx, ")") is .Err(e) { return .Err(e) }
+        }
+    }
+    if fx10_expect(mut lx, ";") is .Err(e) { return .Err(e) }
+    let width = ty.columns * 4u32
+    let offset = if (buf.size % 16u32) + width > 16u32 {
+        ((buf.size + 15u32) / 16u32) * 16u32
+    } else {
+        buf.size
+    }
+    if offset + width > FX10_MAX_BUFFER {
+        return .Err("FX10 constant buffer exceeds 64 KiB")
+    }
+    buf.size = offset + width
+    buf.members.push(Fx10Member {
+        name: move name, semantic: move semantic, offset,
+        has_default, default_bytes: move def_bytes, ty,
+    })
+    .Ok(())
+}
+
+priv fn fx10_parse_buffer(mut lx: Fx10Lexer) -> Result<Fx10Buffer, str> {
+    let name = match fx10_name(mut lx) {
+        .Ok(v) => move v
+        .Err(e) => return .Err(e)
+    }
+    let bind = FX10_NO_BIND
+    if fx10_accept(mut lx, ":") {
+        if fx10_expect(mut lx, "register") is .Err(e) { return .Err(e) }
+        if fx10_expect(mut lx, "(") is .Err(e) { return .Err(e) }
+        let reg = match fx10_take(mut lx) {
+            .Ok(v) => move v
+            .Err(e) => return .Err(e)
+        }
+        if reg.len() < 2u64 || reg.byte(0u64) != 98u8 {
+            return .Err("invalid FX10 buffer register")
+        }
+        let id_opt: Option<u64> = try std.num.parse_u64(reg[1u64..reg.len()])
+        let .Some(id) = id_opt else {
+            return .Err("invalid FX10 buffer register")
+        }
+        if id >= 14u64 { return .Err("invalid FX10 buffer register") }
+        bind = id.to_u32()
+        if fx10_expect(mut lx, ")") is .Err(e) { return .Err(e) }
+    }
+    if fx10_expect(mut lx, "{") is .Err(e) { return .Err(e) }
+    let buf = Fx10Buffer { name: move name, bind, size: 0u32, members: Vec.new() }
+    while !fx10_accept(mut lx, "}") {
+        if fx10_parse_member(mut lx, mut buf) is .Err(e) { return .Err(e) }
+    }
+    buf.size = ((buf.size + 15u32) / 16u32) * 16u32
+    .Ok(move buf)
+}
+
+priv fn fx10_parse_technique(mut lx: Fx10Lexer) -> Result<Fx10Technique, str> {
+    let name = match fx10_name(mut lx) {
+        .Ok(v) => move v
+        .Err(e) => return .Err(e)
+    }
+    if fx10_expect(mut lx, "{") is .Err(e) { return .Err(e) }
+    let passes: Vec<str> = Vec.new()
+    let seen: Set<str> = Set.new()
+    while !fx10_accept(mut lx, "}") {
+        if fx10_item(mut lx) is .Err(e) { return .Err(e) }
+        if fx10_expect(mut lx, "pass") is .Err(e) { return .Err(e) }
+        let pname = if !fx10_peek_eq(lx, "{") {
+            let n = match fx10_ident(mut lx) {
+                .Ok(v) => move v
+                .Err(e) => return .Err(e)
+            }
+            if !seen.insert(n.clone()) { return .Err("duplicate FX10 pass") }
+            move n
+        } else {
+            ""
+        }
+        if fx10_expect(mut lx, "{") is .Err(e) { return .Err(e) }
+        if !fx10_accept(mut lx, "}") { return .Err(FX10_ERR_UNSUPPORTED) }
+        passes.push(move pname)
+        let _ = fx10_accept(mut lx, ";")
+    }
+    .Ok(Fx10Technique { name: move name, passes: move passes })
+}
+
+priv fn fx10_compile_source(source: str, target: str, flags: u32, legacy: bool) -> Result<Vec<u8>, str> {
+    if (flags & (0xFFFF_FFFFu32 ^ 3u32)) != 0u32 {
+        return .Err("unsupported FX10 compile flags")
+    }
+    let version = if target == "fx_4_0" {
+        FX10_VER_40
+    } else if target == "fx_4_1" {
+        FX10_VER_41
+    } else {
+        return .Err("expected fx_4_0 or fx_4_1")
+    }
+    let slen = source.len()
+    while slen > 0u64 && source.byte(slen - 1u64) == 0u8 { slen -= 1u64 }
+    if slen > FX10_MAX_SOURCE { return .Err("invalid FX10 text or size") }
+    for i in 0u64..slen {
+        let b = source.byte(i)
+        if b == 0u8 || b >= 128u8 { return .Err("invalid FX10 text or size") }
+    }
+    let lx = Fx10Lexer {
+        src: source[0u64..slen].clone(), pos: 0u64, names: Set.new(), budget: FX10_MAX_ITEMS,
+    }
+    let buffers: Vec<Fx10Buffer> = Vec.new()
+    let techniques: Vec<Fx10Technique> = Vec.new()
+    let globals = Fx10Buffer { name: "$$Globals", bind: FX10_NO_BIND, size: 0u32, members: Vec.new() }
+    let bindings: Set<u32> = Set.new()
+    while !fx10_is_eof(lx) {
+        if fx10_accept(mut lx, ";") { continue }
+        if fx10_accept(mut lx, "cbuffer") {
+            let b = match fx10_parse_buffer(mut lx) {
+                .Ok(v) => move v
+                .Err(e) => return .Err(e)
+            }
+            if b.bind != FX10_NO_BIND && !bindings.insert(b.bind) {
+                return .Err("duplicate FX10 buffer register")
+            }
+            if legacy || !b.members.is_empty() { buffers.push(move b) }
+        } else if fx10_accept(mut lx, "technique10") {
+            let t = match fx10_parse_technique(mut lx) {
+                .Ok(v) => move v
+                .Err(e) => return .Err(e)
+            }
+            techniques.push(move t)
+        } else {
+            if fx10_parse_member(mut lx, mut globals) is .Err(e) { return .Err(e) }
+        }
+    }
+    let final_bufs: Vec<Fx10Buffer> = Vec.new()
+    if legacy || !globals.members.is_empty() {
+        if fx10_item(mut lx) is .Err(e) { return .Err(e) }
+        globals.size = ((globals.size + 15u32) / 16u32) * 16u32
+        final_bufs.push(move globals)
+    }
+    for b in move buffers { final_bufs.push(move b) }
+    if final_bufs.len() > 256u64 { return .Err("too many FX10 buffers") }
+    fx10_encode(Fx10Program { version, buffers: move final_bufs, techniques: move techniques })
+}

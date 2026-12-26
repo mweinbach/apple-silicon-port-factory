@@ -1,0 +1,281 @@
+// SPDX-License-Identifier: MIT OR Apache-2.0
+/// Clean-room MIT/Apache-2.0 `D3DDisassemble11Trace` formatting and unlocked
+/// guest COM invocation hook (`D3dCompilerCallHook`) matching the Windows SDK
+/// `<d3dcompiler.h>` and `<d3d11shadertracing.h>` ABI.
+namespace win32_d3dcompiler
+
+/// Optional host callback hook used by `d3d_disassemble_11_trace_text` to invoke
+/// `ID3D11ShaderTrace` COM methods with `D3DCompilerState` released.
+pub service D3dCompilerCallHook default D3dCompilerCallHook.Unavailable {
+    fn call_guest(fn_va: u64, args: [u64]) -> Option<u64>
+}
+
+/// Fail-closed default `D3dCompilerCallHook`.
+pub layer D3dCompilerCallHook.Unavailable: D3dCompilerCallHook {
+    fn call_guest(_fn_va: u64, _args: [u64]) -> Option<u64> { .None }
+}
+
+priv const TRACE_DISASM_LIMIT: u64 = 16u64 * 1024u64 * 1024u64
+priv const TRACE_STATS_SIZE: u64 = 8616u64
+priv const TRACE_STEP_OFF: u64 = 0x2400u64
+priv const TRACE_REG_OFF: u64 = 0x2440u64
+priv const TRACE_VAL_OFF: u64 = 0x2460u64
+priv const TRACE_HEX: str = "0123456789abcdef"
+
+priv const TRACE_REG_PREFIX: [str; 36] = [
+    "null", "v", "vPrim", "icb", "r", "x", "o", "oDepth",
+    "cb", "l", "s", "t", "rasterizer", "oMask", "m", "this",
+    "vOutputControlPointID", "vForkInstanceID", "vJoinInstanceID",
+    "vicp", "vocp", "vpc", "vDomain", "u", "g", "vThreadID",
+    "vThreadGroupID", "vThreadIDInGroup", "vCoverage",
+    "vThreadIDInGroupFlattened", "vGSInstanceID",
+    "oDepthGE", "oDepthLE", "d", "vCycleCounter", "fp",
+]
+
+priv fn trace_zero(addr: u64, len: u64) needs { port_guest_mem.GuestMemSys } {
+    for i in 0u64..len {
+        port_guest_mem.GuestMemSys.wr_u8(addr + i, 0u8)
+    }
+}
+
+priv fn trace_invoke(
+    trace_va: u64,
+    slot: u64,
+    args: [u64],
+) -> Result<(), i32> needs { port_guest_mem.GuestMemSys, D3dCompilerCallHook } {
+    if trace_va == 0u64 { return .Err(E_INVALIDARG) }
+    let .Some(vtbl) = guest_rd_u64(trace_va) else { return .Err(E_INVALIDARG) }
+    if vtbl == 0u64 { return .Err(E_INVALIDARG) }
+    let .Some(off) = checked_mul64(slot, 8u64) else { return .Err(E_INVALIDARG) }
+    let .Some(slot_va) = checked_add64(vtbl, off) else { return .Err(E_INVALIDARG) }
+    let .Some(fn_va) = guest_rd_u64(slot_va) else { return .Err(E_INVALIDARG) }
+    if fn_va == 0u64 { return .Err(E_INVALIDARG) }
+    let call_args: Vec<u64> = Vec.with_capacity(args.len() + 1u64)
+    call_args.push(trace_va)
+    for i in 0u64..args.len() { call_args.push(args[i]) }
+    let .Some(raw) = D3dCompilerCallHook.call_guest(fn_va, call_args.view_of()) else {
+        return .Err(E_NOTIMPL)
+    }
+    let hr = low_u32(raw).cast_signed()
+    if hr == S_OK { .Ok(()) } else if hr < 0i32 { .Err(hr) } else { .Err(E_FAIL) }
+}
+
+priv fn trace_push_hex8(mut out: std.bytes.Bytes, v: u32) {
+    for i in 0u32..8u32 {
+        let shift = (7u32 - i) * 4u32
+        let nib = ((v >> shift) & 0xFu32).to_u64()
+        out.push_byte(TRACE_HEX.byte(nib))
+    }
+}
+
+priv fn trace_push_hex_min(mut out: std.bytes.Bytes, v: u32) {
+    if v == 0u32 { out.push_byte('0'); return }
+    let started = false
+    for i in 0u32..8u32 {
+        let shift = (7u32 - i) * 4u32
+        let nib = ((v >> shift) & 0xFu32).to_u64()
+        if nib != 0u64 || started {
+            started = true
+            out.push_byte(TRACE_HEX.byte(nib))
+        }
+    }
+}
+
+priv fn trace_reg_has_idx0(k: u32) -> bool {
+    k == 1u32 || (k >= 3u32 && k <= 6u32) || k == 8u32 || k == 10u32 || k == 11u32
+        || k == 14u32 || (k >= 19u32 && k <= 21u32) || k == 23u32 || k == 24u32 || k == 35u32
+}
+
+priv fn trace_reg_has_idx1(k: u32) -> bool {
+    k == 5u32 || k == 8u32 || k == 19u32 || k == 20u32 || k == 35u32
+}
+
+priv fn trace_append_regs(
+    mut out: std.bytes.Bytes,
+    trace_va: u64,
+    scratch_va: u64,
+    step: u64,
+    slot: u64,
+    count: u8,
+) -> Result<(), i32> needs { port_guest_mem.GuestMemSys, D3dCompilerCallHook } {
+    let reg_va = scratch_va + TRACE_REG_OFF
+    let val_va = scratch_va + TRACE_VAL_OFF
+    let lanes: [u8; 4] = ['x', 'y', 'z', 'w']
+    for n in 0u64..count.to_u64() {
+        trace_zero(reg_va, 12u64)
+        trace_zero(val_va, 20u64)
+        let args: [u64; 4] = [step, n, reg_va, val_va]
+        trace_invoke(trace_va, slot, args)?
+        let kind = port_guest_mem.GuestMemSys.rd_u32(reg_va)
+        let idx0 = port_guest_mem.GuestMemSys.rd_u16(reg_va + 4u64).to_u64()
+        let idx1 = port_guest_mem.GuestMemSys.rd_u16(reg_va + 6u64).to_u64()
+        let operand = port_guest_mem.GuestMemSys.rd_u8(reg_va + 8u64).to_u64()
+        let rflags = port_guest_mem.GuestMemSys.rd_u8(reg_va + 9u64)
+        let mask = port_guest_mem.GuestMemSys.rd_u8(val_va + 16u64)
+        if (mask & 0xF0u8) != 0u8 || (rflags & 0xFEu8) != 0u8 || kind >= 36u32 {
+            return .Err(E_FAIL)
+        }
+        out.push_str(if slot == 9u64 { "// write operand " } else { "// read operand " })
+        out.push_u64(operand)
+        out.push_str(": ")
+        out.push_str(TRACE_REG_PREFIX[kind.to_u64()])
+        if trace_reg_has_idx0(kind) { out.push_u64(idx0) }
+        if trace_reg_has_idx1(kind) {
+            out.push_byte('[')
+            out.push_u64(idx1)
+            out.push_byte(']')
+        }
+        if (rflags & 1u8) != 0u8 { out.push_str(" (relative)") }
+        for i in 0u64..4u64 {
+            if (mask & (1u8 << i.to_u8())) != 0u8 {
+                let bits = port_guest_mem.GuestMemSys.rd_u32(val_va + i * 4u64)
+                out.push_byte(' ')
+                out.push_byte(lanes[i])
+                out.push_str("=0x")
+                trace_push_hex8(mut out, bits)
+            }
+        }
+        out.push_byte('\n')
+        if out.len() > TRACE_DISASM_LIMIT { return .Err(E_OUTOFMEMORY) }
+    }
+    .Ok(())
+}
+
+priv fn trace_validate_dxbc_code(src: [u8]) -> Result<Vec<u8>, i32> {
+    let .Ok(c) = try dxbc_core.Container.parse(src) else { return .Err(E_FAIL) }
+    if c.total_size != src.len() || (try c.validate_strict()).is_err() {
+        return .Err(E_FAIL)
+    }
+    if c.part(dxbc_core.FOURCC_DXIL).is_some() { return .Err(E_FAIL) }
+    let shdr = c.part(dxbc_core.FOURCC_SHDR)
+    let shex = c.part(dxbc_core.FOURCC_SHEX)
+    if shdr.is_some() && shex.is_some() { return .Err(E_FAIL) }
+    let code_opt = if shdr.is_some() { shdr } else { shex }
+    let .Some(code) = code_opt else { return .Err(E_FAIL) }
+    if code.len() < 8u64 { return .Err(E_FAIL) }
+    let copy: Vec<u8> = Vec.with_capacity(code.len())
+    for i in 0u64..code.len() { copy.push(code[i]) }
+    .Ok(move copy)
+}
+
+priv fn trace_append_inst_line(mut out: std.bytes.Bytes, text: str) {
+    for ln in text.lines() {
+        if !ln.starts_with("//") && !ln.is_empty() {
+            out.push_str(ln)
+            out.push_byte('\n')
+        }
+    }
+}
+
+/// Produce `D3DDisassemble11Trace` text without holding `D3DCompilerState`.
+/// `scratch_va` must point to at least `16 KiB` (`0x4000` bytes) of writable guest memory.
+pub fn d3d_disassemble_11_trace_text(
+    src_va: u64,
+    src_size: u64,
+    trace_va: u64,
+    start: u32,
+    count: u32,
+    flags: u32,
+    out_va: u64,
+    scratch_va: u64,
+) -> Result<str, i32> needs { port_guest_mem.GuestMemSys, D3dCompilerCallHook } {
+    if out_va == 0u64 || !is_valid_guest_span(out_va, 8u64)
+        || (flags & (std.u32.MAX ^ 0xFFu32)) != 0u32
+        || trace_va == 0u64
+        || scratch_va == 0u64
+    {
+        return .Err(E_INVALIDARG)
+    }
+    if src_size < 32u64 || src_size > 64u64 * 1024u64 * 1024u64 {
+        return .Err(E_INVALIDARG)
+    }
+    let src = match read_required_src(src_va, src_size) {
+        .Ok(b) => move b
+        .Err(_) => return .Err(E_INVALIDARG)
+    }
+    let code = trace_validate_dxbc_code(src.view_of())?
+    let ver = std.bytes.load_u32_le(code.view_of(), 0u64)
+    let stage = (ver >> 16u32) & 0xFFFFu32
+    let expected_kind = match stage {
+        0u32 => 5u32
+        1u32 => 1u32
+        2u32 => 4u32
+        3u32 => 2u32
+        4u32 => 3u32
+        5u32 => 6u32
+        _ => return .Err(E_FAIL)
+    }
+    let .Ok(exec_info) = try shader_tools.get_trace_instruction_offsets(src.view_of(), 0u32, 0u64, std.u64.MAX) else {
+        return .Err(E_FAIL)
+    }
+    let out = std.bytes.Bytes.with_capacity(1024u64)
+    if (try shader_tools.disassemble_shader_region(src.view_of(), flags | 2u32, "", 8u64, 0u64)) is .Ok(hdr) {
+        out.push_str(hdr.text)
+    }
+    trace_zero(scratch_va, TRACE_STATS_SIZE)
+    let stats_args: [u64; 1] = [scratch_va]
+    trace_invoke(trace_va, 5u64, stats_args)?
+    let shader_kind = port_guest_mem.GuestMemSys.rd_u32(scratch_va)
+    let total_steps = port_guest_mem.GuestMemSys.rd_u32(scratch_va + 44u64)
+    if shader_kind != expected_kind || start > total_steps {
+        return .Err(E_INVALIDARG)
+    }
+    let start64 = start.to_u64()
+    let end64 = std.num.min(start64 + count.to_u64(), total_steps.to_u64())
+    if end64 - start64 > 1_048_576u64 {
+        return .Err(E_OUTOFMEMORY)
+    }
+    let step_va = scratch_va + TRACE_STEP_OFF
+    for step in start64..end64 {
+        trace_zero(step_va, 24u64)
+        let sargs: [u64; 2] = [step, step_va]
+        trace_invoke(trace_va, 8u64, sargs)?
+        let id = port_guest_mem.GuestMemSys.rd_u32(step_va).to_u64()
+        let active = port_guest_mem.GuestMemSys.rd_u32(step_va + 4u64)
+        let written = port_guest_mem.GuestMemSys.rd_u8(step_va + 8u64)
+        let read = port_guest_mem.GuestMemSys.rd_u8(step_va + 9u64)
+        let misc = port_guest_mem.GuestMemSys.rd_u16(step_va + 10u64)
+        let opcode = port_guest_mem.GuestMemSys.rd_u32(step_va + 12u64)
+        let cycle = port_guest_mem.GuestMemSys.rd_u64(step_va + 16u64)
+        if id >= exec_info.offsets.len() { return .Err(E_FAIL) }
+        let off = exec_info.offsets[id]
+        if off + 4u64 > code.len() { return .Err(E_FAIL) }
+        let inst_op = std.bytes.load_u32_le(code.view_of(), off) & 0x7FFu32
+        if opcode != inst_op { return .Err(E_FAIL) }
+        out.push_str("// step ")
+        out.push_u64(step)
+        if (flags & (8u32 | 64u32)) != 0u32 {
+            out.push_str(", cycle ")
+            out.push_u64(cycle)
+        }
+        if active == 0u32 { out.push_str(", inactive") }
+        if misc != 0u16 {
+            out.push_str(", operations 0x")
+            trace_push_hex_min(mut out, misc.to_u32())
+        }
+        out.push_byte('\n')
+        let .Ok(inst_res) = try shader_tools.disassemble_shader_region(src.view_of(), flags | 2u32, "", off, 1u64) else {
+            return .Err(E_FAIL)
+        }
+        trace_append_inst_line(mut out, inst_res.text)
+        if out.len() > TRACE_DISASM_LIMIT { return .Err(E_OUTOFMEMORY) }
+        if active != 0u32 {
+            trace_append_regs(mut out, trace_va, scratch_va, step, 10u64, read)?
+            trace_append_regs(mut out, trace_va, scratch_va, step, 9u64, written)?
+        }
+    }
+    if !is_valid_guest_span(out_va, 8u64) { return .Err(E_INVALIDARG) }
+    let text = try { out.to_str()? } catch { std.Malformed { .. } => return .Err(E_FAIL) }
+    .Ok(move text)
+}
+
+/// Public helper returning a NUL-terminated UTF-8 string as an `ID3DBlob`.
+pub fn d3d_return_cstr_blob(
+    mut state: D3DCompilerState,
+    text: str,
+    pp_blob: u64,
+) -> i32 needs { port_guest_mem.GuestMemSys } {
+    if !init_req_out_ptr(pp_blob) { return E_INVALIDARG }
+    if state.destroyed { return E_FAIL }
+    return_cstr_blob(mut state, text, pp_blob)
+}

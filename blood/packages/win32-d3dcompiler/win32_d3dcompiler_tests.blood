@@ -981,8 +981,8 @@ test "unimplemented exports return E_NOTIMPL and zero all output pointers" {
         port_guest_mem.GuestMemSys.wr_u64(rsp + 0x20 + 2 * 8, out0)
         port_guest_mem.GuestMemSys.wr_u64(rsp + 0x20 + 3 * 8, out1)
         assert dispatch_export(mut state, "D3DDisassembleRegion", Win64Args.from_host_call(0, 0, 0, 0, rsp)) == bad
-        assert port_guest_mem.GuestMemSys.rd_u64(out0) == 0u64
-        assert port_guest_mem.GuestMemSys.rd_u64(out1) == 0u64
+        assert port_guest_mem.GuestMemSys.rd_u64(out0) == POISON_U64
+        assert port_guest_mem.GuestMemSys.rd_u64(out1) == POISON_U64
 
         // D3DReadFileToBlob (arg 1), D3DWriteBlobToFile, D3DLoadModule (arg 2), D3DCreateLinker (arg 0)
         port_guest_mem.GuestMemSys.wr_u64(out0, POISON_U64)
@@ -1024,12 +1024,14 @@ test "registry binds d3dcompiler_47 and resolves versioned forwards" {
         assert export_id_from_va(DISPATCH_BASE, DISPATCH_STRIDE, EXPORT_DISPATCH_END).is_none()
 
         let _ = win32_rt_base.load_versioned_forwards_file(mut reg, "data/versioned_forwards.tsv")?
-        let refl_va = DISPATCH_BASE + EXP_D3D_REFLECT.to_u64() * DISPATCH_STRIDE
-        for dll in ["d3dcompiler_33.dll", "d3dcompiler_34.dll", "d3dcompiler_35.dll", "d3dcompiler_36.dll", "d3dcompiler_37.dll", "d3dcompiler_38.dll", "d3dcompiler_39.dll"] {
-            assert reg.resolve_name(dll, "D3DReflectCode")? == .FnPtr(refl_va)
+        let dlls_code: [str; 7] = ["d3dcompiler_33.dll", "d3dcompiler_34.dll", "d3dcompiler_35.dll", "d3dcompiler_36.dll", "d3dcompiler_37.dll", "d3dcompiler_38.dll", "d3dcompiler_39.dll"]
+        for i in 0u64..7u64 {
+            assert reg.resolve_name(dlls_code[i], "D3DReflectCode")? == .FnPtr(versioned_reflect_token(33u32 + i.to_u32()))
         }
-        for dll in ["d3dcompiler_40.dll", "d3dcompiler_41.dll", "d3dcompiler_42.dll", "d3dcompiler_43.dll", "d3dcompiler_46.dll"] {
-            assert reg.resolve_name(dll, "D3DReflect")? == .FnPtr(refl_va)
+        let dlls_ref: [str; 5] = ["d3dcompiler_40.dll", "d3dcompiler_41.dll", "d3dcompiler_42.dll", "d3dcompiler_43.dll", "d3dcompiler_46.dll"]
+        let sdks_ref: [u32; 5] = [40u32, 41u32, 42u32, 43u32, 46u32]
+        for i in 0u64..5u64 {
+            assert reg.resolve_name(dlls_ref[i], "D3DReflect")? == .FnPtr(versioned_reflect_token(sdks_ref[i]))
         }
         // Newly resolved forward targets from the 6 added d3dcompiler_47 exports (21 total).
         let mute_va = DISPATCH_BASE + EXP_DEBUG_SET_MUTE.to_u64() * DISPATCH_STRIDE

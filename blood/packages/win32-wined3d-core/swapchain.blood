@@ -57,8 +57,8 @@ priv fn buffers_busy(st: Wined3dCoreState, bufs: ChainBuffers) -> bool {
 
 priv fn buffers_drop(mut st: Wined3dCoreState, move bufs: ChainBuffers) needs { port_guest_mem.GuestMemSys, Wined3dCoreHost } {
     buffers_associate(mut st, bufs, 0u64)
-    if bufs.target != 0u64 { let _ = Wined3dCoreHost.ext_release(OBJ_TARGET, bufs.target) }
-    if bufs.depth != 0u64 { let _ = Wined3dCoreHost.ext_release(OBJ_TARGET, bufs.depth) }
+    if bufs.target != 0u64 { let _ = do_ext_release(mut st, OBJ_TARGET, bufs.target) }
+    if bufs.depth != 0u64 { let _ = do_ext_release(mut st, OBJ_TARGET, bufs.depth) }
     for i in 0u64..bufs.back.len() { let _ = release_resource(mut st, bufs.back[i]) }
     let _ = release_resource(mut st, bufs.front)
 }
@@ -82,7 +82,14 @@ priv fn create_rtv_view(resource: u64) -> Result<u64, i32> needs { Wined3dCoreHo
     .Ok(res.handle)
 }
 
-priv fn buffers_new(mut st: Wined3dCoreState, device: u64, desc: ChainDesc) -> Result<ChainBuffers, i32> needs { port_guest_mem.GuestMemSys, Wined3dCoreHost } {
+priv struct ChainTexAlloc {
+    front: u64
+    back: Vec<u64>
+    need_target: bool
+    depth_tex: u64
+}
+
+priv fn buffers_alloc_textures(mut st: Wined3dCoreState, device: u64, desc: ChainDesc) -> Result<ChainTexAlloc, i32> needs { port_guest_mem.GuestMemSys, Wined3dCoreHost } {
     if desc.count > 16u32
         || desc.width == 0u32
         || desc.height == 0u32
@@ -139,17 +146,8 @@ priv fn buffers_new(mut st: Wined3dCoreState, device: u64, desc: ChainDesc) -> R
             }
         }
     }
-    let target = 0u64
-    if (desc.flags & IMPLICIT) != 0u32 && (desc.bind & 0x20u32) != 0u32 && !back.is_empty() {
-        match create_rtv_view(back[0u64]) {
-            .Ok(v) => { target = v }
-            .Err(e) => {
-                buffers_drop(mut st, ChainBuffers { front, back: move back, target: 0u64, depth: 0u64 })
-                return .Err(e)
-            }
-        }
-    }
-    let depth = 0u64
+    let need_target = (desc.flags & IMPLICIT) != 0u32 && (desc.bind & 0x20u32) != 0u32 && !back.is_empty()
+    let depth_tex = 0u64
     if desc.auto_depth != 0i32 {
         let ddesc = ResourceDesc {
             kind: base.kind
@@ -165,24 +163,45 @@ priv fn buffers_new(mut st: Wined3dCoreState, device: u64, desc: ChainDesc) -> R
             size: 0u32
         }
         match chain_texture(mut st, device, ddesc, 0u32) {
-            .Ok(dtex) => {
-                let vr = create_rtv_view(dtex)
-                let _ = release_resource(mut st, dtex)
-                match vr {
-                    .Ok(v) => { depth = v }
-                    .Err(e) => {
-                        buffers_drop(mut st, ChainBuffers { front, back: move back, target, depth: 0u64 })
-                        return .Err(e)
-                    }
-                }
-            }
+            .Ok(dtex) => { depth_tex = dtex }
             .Err(e) => {
-                buffers_drop(mut st, ChainBuffers { front, back: move back, target, depth: 0u64 })
+                buffers_drop(mut st, ChainBuffers { front, back: move back, target: 0u64, depth: 0u64 })
                 return .Err(e)
             }
         }
     }
-    .Ok(ChainBuffers { front, back: move back, target, depth })
+    .Ok(ChainTexAlloc { front, back: move back, need_target, depth_tex })
+}
+
+priv fn buffers_new(mut st: Wined3dCoreState, device: u64, desc: ChainDesc) -> Result<ChainBuffers, i32> needs { port_guest_mem.GuestMemSys, Wined3dCoreHost } {
+    let alloc = match buffers_alloc_textures(mut st, device, desc) {
+        .Ok(a) => move a
+        .Err(e) => return .Err(e)
+    }
+    let target = 0u64
+    if alloc.need_target {
+        match create_rtv_view(alloc.back[0u64]) {
+            .Ok(v) => { target = v }
+            .Err(e) => {
+                if alloc.depth_tex != 0u64 { let _ = release_resource(mut st, alloc.depth_tex) }
+                buffers_drop(mut st, ChainBuffers { front: alloc.front, back: move alloc.back, target: 0u64, depth: 0u64 })
+                return .Err(e)
+            }
+        }
+    }
+    let depth = 0u64
+    if alloc.depth_tex != 0u64 {
+        let vr = create_rtv_view(alloc.depth_tex)
+        let _ = release_resource(mut st, alloc.depth_tex)
+        match vr {
+            .Ok(v) => { depth = v }
+            .Err(e) => {
+                buffers_drop(mut st, ChainBuffers { front: alloc.front, back: move alloc.back, target, depth: 0u64 })
+                return .Err(e)
+            }
+        }
+    }
+    .Ok(ChainBuffers { front: alloc.front, back: move alloc.back, target, depth })
 }
 
 priv fn release_chain(mut st: Wined3dCoreState, h: u64) -> u32 needs { port_guest_mem.GuestMemSys, Wined3dCoreHost } {
@@ -214,8 +233,8 @@ priv fn release_chain(mut st: Wined3dCoreState, h: u64) -> u32 needs { port_gues
     }
     if c.semaphore != 0u64 { Wined3dCoreHost.close_win32_handle(c.semaphore) }
     buffers_drop(mut st, move c.buffers)
-    if c.palette != 0u64 { let _ = Wined3dCoreHost.ext_release(OBJ_PALETTE, c.palette) }
-    if c.state != 0u64 { let _ = Wined3dCoreHost.ext_release(OBJ_CHAIN_STATE, c.state) }
+    if c.palette != 0u64 { let _ = do_ext_release(mut st, OBJ_PALETTE, c.palette) }
+    if c.state != 0u64 { let _ = do_ext_release(mut st, OBJ_CHAIN_STATE, c.state) }
     let _ = release_device(mut st, c.device)
     queue_parent_drop(mut st, c.parent)
     0u32
@@ -227,7 +246,7 @@ priv fn chain_desc(st: Wined3dCoreState, chain: u64) -> Option<ChainDesc> needs 
     if info.found { .Some(info.desc) } else { .None }
 }
 
-priv fn bind_implicit(mut st: Wined3dCoreState, chain: u64, reset: bool) -> i32 needs { port_guest_mem.GuestMemSys, Wined3dCoreHost } {
+priv fn bind_implicit_setup(mut st: Wined3dCoreState, chain: u64, reset: bool) -> Result<Option<(u64, u32)>, i32> needs { port_guest_mem.GuestMemSys, Wined3dCoreHost } {
     let device = 0u64
     let target = 0u64
     let depth = 0u64
@@ -236,20 +255,29 @@ priv fn bind_implicit(mut st: Wined3dCoreState, chain: u64, reset: bool) -> i32 
         target = c.buffers.target
         depth = c.buffers.depth
     } else {
-        return D3DERR_INVALIDCALL
+        return .Err(D3DERR_INVALIDCALL)
     }
     let ctx = wined3d_device_get_immediate_context_impl(st, device)
     if reset { ctx_reset_state(mut st, ctx) }
     let hr = ctx_set_rtv_one(mut st, ctx, target, if reset && target != 0u64 { 1i32 } else { 0i32 })
-    if hr < 0i32 { return hr }
+    if hr < 0i32 { return .Err(hr) }
     let hr2 = set_slot_simple(mut st, ctx, slot_depth_view(), depth)
-    if hr2 < 0i32 { return hr2 }
+    if hr2 < 0i32 { return .Err(hr2) }
     if reset {
         let flags = (if target != 0u64 { 1u32 } else { 0u32 }) | (if depth != 0u64 { 6u32 } else { 0u32 })
-        if flags == 0u32 { return S_OK }
-        return Wined3dCoreHost.ext_clear_device(device, 0u32, 0u64, flags, [0.0f32, 0.0f32, 0.0f32, 0.0f32], 1.0f32, 0u32)
+        if flags != 0u32 { return .Ok(.Some((device, flags))) }
     }
-    S_OK
+    .Ok(.None)
+}
+
+priv fn bind_implicit(mut st: Wined3dCoreState, chain: u64, reset: bool) -> i32 needs { port_guest_mem.GuestMemSys, Wined3dCoreHost } {
+    match bind_implicit_setup(mut st, chain, reset) {
+        .Err(hr) => hr
+        .Ok(.None) => S_OK
+        .Ok(.Some((device, flags))) => Wined3dCoreHost.ext_clear_device(
+            device, 0u32, 0u64, flags, [0.0f32, 0.0f32, 0.0f32, 0.0f32], 1.0f32, 0u32,
+        )
+    }
 }
 
 // ---------------------------------------------------------------------------

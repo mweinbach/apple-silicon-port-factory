@@ -1,0 +1,1024 @@
+// SPDX-License-Identifier: LGPL-2.1-or-later
+// Derived from crates/win32-rt/src/misc/d3dx10_37/reduction168.rs and Wine 12
+// d3d10.idl (copyright 2007 Andras Kovacs), implementing D3DX10CreateReduction
+// and ID3DX10Reduction (5 slots) for d3dx10_37..39.dll.
+namespace win32_d3dx
+
+priv const IID_ID3DX10Reduction: port_bytes.Guid = port_bytes.Guid {
+    data1: 0x98B9_922Bu32, data2: 0x627Du16, data3: 0x4014u16
+    data4: [0xA3u8, 0x1Au8, 0x72u8, 0x30u8, 0x44u8, 0x64u8, 0xD1u8, 0x2Fu8]
+}
+
+priv const RED10_OP_SUM: u32 = 0u32
+priv const RED10_OP_MIN: u32 = 1u32
+priv const RED10_OP_MAX: u32 = 2u32
+priv const RED10_MAX_DIM: u32 = 8192u32
+priv const RED10_MAX_ARRAY: u32 = 512u32
+priv const RED10_MAX_READBACK: u64 = 256u64 * 1024u64 * 1024u64
+priv const RED10_MAX_LIVE: u64 = 4096u64
+priv const RED10_USAGE_STAGING: u32 = 3u32
+priv const RED10_CPU_WRITE: u32 = 0x10000u32
+priv const RED10_CPU_READ: u32 = 0x20000u32
+priv const RED10_MAP_READ: u32 = 1u32
+priv const RED10_MAP_WRITE: u32 = 2u32
+priv const RED10_MISC_CUBE: u32 = 4u32
+
+@derive(Copy, Eq)
+priv struct Red10Codec {
+    kind: u32
+    comps: u32
+    bpp: u32
+}
+
+priv struct Reduction10Obj {
+    header_va: u64
+    refcount: u32
+    apply_pins: u32
+    busy: bool
+    device_va: u64
+    device_rel_fn: u64
+    op: u32
+    fmt: u32
+    width: u32
+    height: u32
+    codec: Red10Codec
+}
+
+priv fn red10_codec(fmt: u32) -> Option<Red10Codec> {
+    // kind: 1=F32, 2=F16, 3=R11G11B10F, 4=U16, 5=S16, 6=U8, 7=S8,
+    //       8=BGRA8, 9=BGRX8, 10=R10G10B10A2U, 11=B5G6R5U, 12=B5G5R5A1U
+    let (k, c, b) = match fmt {
+        2u32 => (1u32, 4u32, 16u32)
+        10u32 => (2u32, 4u32, 8u32)
+        11u32 => (4u32, 4u32, 8u32)
+        13u32 => (5u32, 4u32, 8u32)
+        16u32 => (1u32, 2u32, 8u32)
+        24u32 => (10u32, 4u32, 4u32)
+        26u32 => (3u32, 3u32, 4u32)
+        28u32 => (6u32, 4u32, 4u32)
+        31u32 => (7u32, 4u32, 4u32)
+        34u32 => (2u32, 2u32, 4u32)
+        35u32 => (4u32, 2u32, 4u32)
+        37u32 => (5u32, 2u32, 4u32)
+        41u32 => (1u32, 1u32, 4u32)
+        49u32 => (6u32, 2u32, 2u32)
+        51u32 => (7u32, 2u32, 2u32)
+        54u32 => (2u32, 1u32, 2u32)
+        56u32 => (4u32, 1u32, 2u32)
+        58u32 => (5u32, 1u32, 2u32)
+        61u32 => (6u32, 1u32, 1u32)
+        63u32 => (7u32, 1u32, 1u32)
+        85u32 => (11u32, 3u32, 2u32)
+        86u32 => (12u32, 4u32, 2u32)
+        87u32 => (8u32, 4u32, 4u32)
+        88u32 => (9u32, 3u32, 4u32)
+        _ => return .None
+    }
+    .Some(Red10Codec { kind: k, comps: c, bpp: b })
+}
+
+priv fn red10_typeless_parent(fmt: u32) -> u32 {
+    match fmt {
+        2u32 => 1u32
+        10u32 | 11u32 | 13u32 => 9u32
+        16u32 => 15u32
+        24u32 => 23u32
+        28u32 | 31u32 => 27u32
+        34u32 | 35u32 | 37u32 => 33u32
+        41u32 => 39u32
+        49u32 | 51u32 => 48u32
+        54u32 | 56u32 | 58u32 => 53u32
+        61u32 | 63u32 => 60u32
+        87u32 => 90u32
+        88u32 => 92u32
+        _ => 0u32
+    }
+}
+
+priv fn red10_compat_codec(tex_fmt: u32, view_fmt: u32) -> Option<Red10Codec> {
+    if tex_fmt == 0u32 { return .None }
+    let eff = if view_fmt != 0u32 { view_fmt } else { tex_fmt }
+    let c = red10_codec(eff)?
+    if tex_fmt == eff || red10_typeless_parent(eff) == tex_fmt { .Some(c) } else { .None }
+}
+
+priv fn red10_f16_to_f32(bits: u16) -> f32 {
+    let b = bits.to_u32()
+    let sign = (b & 0x8000u32) << 16u32
+    let exp = (b >> 10u32) & 0x1Fu32
+    let mant = b & 0x03FFu32
+    if exp == 0u32 {
+        if mant == 0u32 { return std.f32.from_bits(sign) }
+        let m = mant
+        let e = 113u32
+        while (m & 0x0400u32) == 0u32 { m <<= 1u32; e -= 1u32 }
+        return std.f32.from_bits(sign | (e << 23u32) | ((m & 0x03FFu32) << 13u32))
+    }
+    if exp == 31u32 {
+        let frac = if mant != 0u32 { (mant << 13u32) | 0x0040_0000u32 } else { 0u32 }
+        return std.f32.from_bits(sign | 0x7F80_0000u32 | frac)
+    }
+    std.f32.from_bits(sign | ((exp + 112u32) << 23u32) | (mant << 13u32))
+}
+
+priv fn red10_f32_to_f16(v: f32) -> u16 {
+    let bits = std.f32.to_bits(v)
+    let sign = ((bits >> 16u32) & 0x8000u32).to_u16()
+    let exp = ((bits >> 23u32) & 0xFFu32).to_i32() - 127i32
+    let mant = bits & 0x007F_FFFFu32
+    if exp == 128i32 {
+        if mant != 0u32 {
+            let m = std.num.max(((mant >> 13u32) & 0x3FFu32).to_u16(), 1u16)
+            return sign | 0x7E00u16 | m
+        }
+        return sign | 0x7C00u16
+    }
+    if exp > 15i32 { return sign | 0x7C00u16 }
+    if exp >= -14i32 {
+        let he = (exp + 15i32).to_u32()
+        let rb = 1u32 << 12u32
+        let sticky = mant & (rb - 1u32)
+        let lsb = (mant >> 13u32) & 1u32
+        let hm = mant >> 13u32
+        if (mant & rb) != 0u32 && (sticky != 0u32 || lsb != 0u32) {
+            hm += 1u32
+            if hm == 0x0400u32 {
+                hm = 0u32
+                he += 1u32
+                if he >= 31u32 { return sign | 0x7C00u16 }
+            }
+        }
+        return sign | (he.to_u16() << 10u16) | hm.to_u16()
+    }
+    if exp >= -24i32 {
+        let sh = (-14i32 - exp + 13i32).to_u32()
+        let full = 0x0080_0000u32 | mant
+        let hlsb = 1u32 << (sh - 1u32)
+        let sticky = full & (hlsb - 1u32)
+        let lsb = (full >> sh) & 1u32
+        let hm = full >> sh
+        if (full & hlsb) != 0u32 && (sticky != 0u32 || lsb != 0u32) { hm += 1u32 }
+        return sign | hm.to_u16()
+    }
+    sign
+}
+
+priv fn red10_uf_to_f32(bits: u32, mbits: u32) -> f32 {
+    let mm = (1u32 << mbits) - 1u32
+    let exp = (bits >> mbits) & 0x1Fu32
+    let mant = bits & mm
+    let sh = 23u32 - mbits
+    if exp == 0u32 {
+        if mant == 0u32 { return 0.0f32 }
+        let m = mant
+        let e = 113u32
+        let top = 1u32 << mbits
+        while (m & top) == 0u32 { m <<= 1u32; e -= 1u32 }
+        return std.f32.from_bits((e << 23u32) | ((m & mm) << sh))
+    }
+    if exp == 31u32 {
+        let frac = if mant != 0u32 { (mant << sh) | 0x0040_0000u32 } else { 0u32 }
+        return std.f32.from_bits(0x7F80_0000u32 | frac)
+    }
+    std.f32.from_bits(((exp + 112u32) << 23u32) | (mant << sh))
+}
+
+priv fn red10_f32_to_uf(v: f32, mbits: u32) -> u32 {
+    let mm = (1u32 << mbits) - 1u32
+    if std.f32.is_nan(v) { return (31u32 << mbits) | (1u32 << (mbits - 1u32)) }
+    if v <= 0.0f32 { return 0u32 }
+    let bits = std.f32.to_bits(v)
+    let exp = ((bits >> 23u32) & 0xFFu32).to_i32() - 127i32
+    let mant = bits & 0x007F_FFFFu32
+    if exp > 15i32 { return 31u32 << mbits }
+    let sh = 23u32 - mbits
+    if exp >= -14i32 {
+        let ue = (exp + 15i32).to_u32()
+        let rb = 1u32 << (sh - 1u32)
+        let sticky = mant & (rb - 1u32)
+        let lsb = (mant >> sh) & 1u32
+        let um = mant >> sh
+        if (mant & rb) != 0u32 && (sticky != 0u32 || lsb != 0u32) {
+            um += 1u32
+            if um > mm {
+                um = 0u32
+                ue += 1u32
+                if ue >= 31u32 { return 31u32 << mbits }
+            }
+        }
+        return (ue << mbits) | um
+    }
+    let min_sub = -14i32 - mbits.to_i32()
+    if exp >= min_sub {
+        let ssh = (-14i32 - exp).to_u32() + sh
+        let full = 0x0080_0000u32 | mant
+        let hlsb = 1u32 << (ssh - 1u32)
+        let sticky = full & (hlsb - 1u32)
+        let lsb = (full >> ssh) & 1u32
+        let um = full >> ssh
+        if (full & hlsb) != 0u32 && (sticky != 0u32 || lsb != 0u32) { um += 1u32 }
+        return um
+    }
+    0u32
+}
+
+priv fn red10_to_unorm(v: f32, max_v: u32) -> u32 {
+    if std.f32.is_nan(v) { return 0u32 }
+    let c = std.num.clamp(v, 0.0f32, 1.0f32)
+    (c * max_v.to_f32() + 0.5f32).to_u32()
+}
+
+priv fn red10_to_snorm(v: f32, max_v: i32) -> i32 {
+    if std.f32.is_nan(v) { return 0i32 }
+    let c = std.num.clamp(v, -1.0f32, 1.0f32)
+    let scaled = c * max_v.to_f32()
+    if scaled >= 0.0f32 { (scaled + 0.5f32).to_i32() } else { (scaled - 0.5f32).to_i32() }
+}
+
+priv fn red10_unpack(c: Red10Codec, raw: [u8]) -> [f32; 4] {
+    let out: [f32; 4] = [0.0f32, 0.0f32, 0.0f32, 1.0f32]
+    let n = c.comps.to_u64()
+    match c.kind {
+        1u32 => { for i in 0u64..n { out[i] = std.f32.from_bits(std.bytes.load_u32_le(raw, i * 4u64)) } }
+        2u32 => { for i in 0u64..n { out[i] = red10_f16_to_f32(std.bytes.load_u16_le(raw, i * 2u64)) } }
+        3u32 => {
+            let b = std.bytes.load_u32_le(raw, 0u64)
+            out[0] = red10_uf_to_f32(b & 0x7FFu32, 6u32)
+            out[1] = red10_uf_to_f32((b >> 11u32) & 0x7FFu32, 6u32)
+            out[2] = red10_uf_to_f32((b >> 22u32) & 0x3FFu32, 5u32)
+        }
+        4u32 => { for i in 0u64..n { out[i] = std.bytes.load_u16_le(raw, i * 2u64).to_f32() / 65535.0f32 } }
+        5u32 => {
+            for i in 0u64..n {
+                let u = std.bytes.load_u16_le(raw, i * 2u64).to_u32()
+                let sv = if u >= 0x8000u32 { u.to_i32() - 65536i32 } else { u.to_i32() }
+                out[i] = std.num.clamp(sv.to_f32() / 32767.0f32, -1.0f32, 1.0f32)
+            }
+        }
+        6u32 => { for i in 0u64..n { out[i] = raw[i].to_f32() / 255.0f32 } }
+        7u32 => {
+            for i in 0u64..n {
+                let u = raw[i].to_u32()
+                let sv = if u >= 128u32 { u.to_i32() - 256i32 } else { u.to_i32() }
+                out[i] = std.num.clamp(sv.to_f32() / 127.0f32, -1.0f32, 1.0f32)
+            }
+        }
+        8u32 => {
+            out[0] = raw[2].to_f32() / 255.0f32
+            out[1] = raw[1].to_f32() / 255.0f32
+            out[2] = raw[0].to_f32() / 255.0f32
+            out[3] = raw[3].to_f32() / 255.0f32
+        }
+        9u32 => {
+            out[0] = raw[2].to_f32() / 255.0f32
+            out[1] = raw[1].to_f32() / 255.0f32
+            out[2] = raw[0].to_f32() / 255.0f32
+        }
+        10u32 => {
+            let b = std.bytes.load_u32_le(raw, 0u64)
+            out[0] = (b & 0x3FFu32).to_f32() / 1023.0f32
+            out[1] = ((b >> 10u32) & 0x3FFu32).to_f32() / 1023.0f32
+            out[2] = ((b >> 20u32) & 0x3FFu32).to_f32() / 1023.0f32
+            out[3] = ((b >> 30u32) & 0x3u32).to_f32() / 3.0f32
+        }
+        11u32 => {
+            let b = std.bytes.load_u16_le(raw, 0u64).to_u32()
+            out[0] = ((b >> 11u32) & 0x1Fu32).to_f32() / 31.0f32
+            out[1] = ((b >> 5u32) & 0x3Fu32).to_f32() / 63.0f32
+            out[2] = (b & 0x1Fu32).to_f32() / 31.0f32
+        }
+        12u32 => {
+            let b = std.bytes.load_u16_le(raw, 0u64).to_u32()
+            out[0] = ((b >> 10u32) & 0x1Fu32).to_f32() / 31.0f32
+            out[1] = ((b >> 5u32) & 0x1Fu32).to_f32() / 31.0f32
+            out[2] = (b & 0x1Fu32).to_f32() / 31.0f32
+            out[3] = ((b >> 15u32) & 0x1u32).to_f32()
+        }
+        _ => {}
+    }
+    out
+}
+
+priv fn red10_clamp_inter(c: Red10Codec, rgba: [f32; 4]) -> [f32; 4] {
+    let defs: [f32; 4] = [0.0f32, 0.0f32, 0.0f32, 1.0f32]
+    let out = rgba
+    let active = c.comps.to_u64()
+    for i in 0u64..4u64 {
+        if i >= active { out[i] = defs[i]; continue }
+        let v = out[i]
+        out[i] = match c.kind {
+            1u32 => v
+            2u32 => red10_f16_to_f32(red10_f32_to_f16(v))
+            3u32 => {
+                let mb = if i == 2u64 { 5u32 } else { 6u32 }
+                red10_uf_to_f32(red10_f32_to_uf(v, mb), mb)
+            }
+            4u32 | 6u32 | 8u32 | 9u32 | 10u32 | 11u32 | 12u32 => {
+                if std.f32.is_nan(v) { 0.0f32 } else { std.num.clamp(v, 0.0f32, 1.0f32) }
+            }
+            _ => if std.f32.is_nan(v) { 0.0f32 } else { std.num.clamp(v, -1.0f32, 1.0f32) }
+        }
+    }
+    out
+}
+
+priv fn red10_pack(c: Red10Codec, rgba: [f32; 4]) -> ([u8; 16], u64) {
+    let out: [u8; 16] = [0u8; 16]
+    let n = c.comps.to_u64()
+    match c.kind {
+        1u32 => { for i in 0u64..n { std.bytes.store_u32_le_slice(mut out, i * 4u64, std.f32.to_bits(rgba[i])) } }
+        2u32 => { for i in 0u64..n { std.bytes.store_u16_le_slice(mut out, i * 2u64, red10_f32_to_f16(rgba[i])) } }
+        3u32 => {
+            let b = red10_f32_to_uf(rgba[0], 6u32) | (red10_f32_to_uf(rgba[1], 6u32) << 11u32) | (red10_f32_to_uf(rgba[2], 5u32) << 22u32)
+            std.bytes.store_u32_le_slice(mut out, 0u64, b)
+        }
+        4u32 => { for i in 0u64..n { std.bytes.store_u16_le_slice(mut out, i * 2u64, red10_to_unorm(rgba[i], 65535u32).to_u16()) } }
+        5u32 => { for i in 0u64..n { std.bytes.store_u16_le_slice(mut out, i * 2u64, red10_to_snorm(rgba[i], 32767i32).cast_unsigned().to_u16()) } }
+        6u32 => { for i in 0u64..n { out[i] = red10_to_unorm(rgba[i], 255u32).to_u8() } }
+        7u32 => { for i in 0u64..n { out[i] = red10_to_snorm(rgba[i], 127i32).cast_unsigned().to_u8() } }
+        8u32 => {
+            out[0] = red10_to_unorm(rgba[2], 255u32).to_u8()
+            out[1] = red10_to_unorm(rgba[1], 255u32).to_u8()
+            out[2] = red10_to_unorm(rgba[0], 255u32).to_u8()
+            out[3] = red10_to_unorm(rgba[3], 255u32).to_u8()
+        }
+        9u32 => {
+            out[0] = red10_to_unorm(rgba[2], 255u32).to_u8()
+            out[1] = red10_to_unorm(rgba[1], 255u32).to_u8()
+            out[2] = red10_to_unorm(rgba[0], 255u32).to_u8()
+            out[3] = 255u8
+        }
+        10u32 => {
+            let b = red10_to_unorm(rgba[0], 1023u32) | (red10_to_unorm(rgba[1], 1023u32) << 10u32) | (red10_to_unorm(rgba[2], 1023u32) << 20u32) | (red10_to_unorm(rgba[3], 3u32) << 30u32)
+            std.bytes.store_u32_le_slice(mut out, 0u64, b)
+        }
+        11u32 => {
+            let b = red10_to_unorm(rgba[2], 31u32) | (red10_to_unorm(rgba[1], 63u32) << 5u32) | (red10_to_unorm(rgba[0], 31u32) << 11u32)
+            std.bytes.store_u16_le_slice(mut out, 0u64, b.to_u16())
+        }
+        12u32 => {
+            let b = red10_to_unorm(rgba[2], 31u32) | (red10_to_unorm(rgba[1], 31u32) << 5u32) | (red10_to_unorm(rgba[0], 31u32) << 10u32) | (red10_to_unorm(rgba[3], 1u32) << 15u32)
+            std.bytes.store_u16_le_slice(mut out, 0u64, b.to_u16())
+        }
+        _ => {}
+    }
+    (out, c.bpp.to_u64())
+}
+
+priv fn red10_overlap(a: u64, al: u64, b: u64, bl: u64) -> bool {
+    let .Some(ae) = checked_add64(a, al) else { return true }
+    let .Some(be) = checked_add64(b, bl) else { return true }
+    a < be && b < ae
+}
+
+priv fn red10_overlaps_protected(st: D3dxState, ptr: u64, len: u64) -> bool {
+    if st.vtable_page_va != 0u64 && red10_overlap(ptr, len, st.vtable_page_va, st.vtable_page_len) {
+        return true
+    }
+    for i in 0u64..st.ext.reductions10.len() {
+        let .Some(.Some(r)) = st.ext.reductions10.get_view(i) else { continue }
+        if (r.refcount > 0u32 || r.apply_pins > 0u32) && red10_overlap(ptr, len, r.header_va, 8u64) {
+            return true
+        }
+    }
+    false
+}
+
+priv fn red10_live_count(st: D3dxState) -> u64 {
+    let n = 0u64
+    for i in 0u64..st.ext.reductions10.len() {
+        if st.ext.reductions10.get_view(i) is .Some(.Some(r)) && r.refcount > 0u32 { n += 1u64 }
+    }
+    n
+}
+
+priv fn red10_safe_release(obj: u64, rel_fn: u64) needs { port_guest_mem.GuestMemSys, D3dxHost } {
+    if obj == 0u64 || rel_fn == 0u64 { return }
+    if eff10_checked_com_slot(obj, 2u64) == .Some(rel_fn) {
+        let _ = D3dxHost.call_guest(rel_fn, [obj])
+    }
+}
+
+priv fn red10_retain(obj: u64) -> Result<u64, i32> needs { port_guest_mem.GuestMemSys, D3dxHost } {
+    let .Some(add_fn) = eff10_checked_com_slot(obj, 1u64) else { return .Err(D3DERR_INVALIDCALL) }
+    let .Some(rel_fn) = eff10_checked_com_slot(obj, 2u64) else { return .Err(D3DERR_INVALIDCALL) }
+    let .Some(rc) = D3dxHost.call_guest(add_fn, [obj]) else { return .Err(D3DERR_INVALIDCALL) }
+    if (rc & 0xFFFF_FFFFu64) == 0u64 { return .Err(D3DERR_INVALIDCALL) }
+    if eff10_checked_com_slot(obj, 2u64) != .Some(rel_fn) { return .Err(D3DERR_INVALIDCALL) }
+    .Ok(rel_fn)
+}
+
+@derive(Copy, Default)
+priv struct Red10TexDesc {
+    w: u32
+    h: u32
+    mips: u32
+    arr: u32
+    fmt: u32
+    sc: u32
+    sq: u32
+    usage: u32
+    bind: u32
+    cpu: u32
+    misc: u32
+}
+
+priv fn red10_read_tex_desc(va: u64) -> Red10TexDesc needs { port_guest_mem.GuestMemSys } {
+    Red10TexDesc {
+        w: port_guest_mem.GuestMemSys.rd_u32(va),
+        h: port_guest_mem.GuestMemSys.rd_u32(va + 4u64),
+        mips: port_guest_mem.GuestMemSys.rd_u32(va + 8u64),
+        arr: port_guest_mem.GuestMemSys.rd_u32(va + 12u64),
+        fmt: port_guest_mem.GuestMemSys.rd_u32(va + 16u64),
+        sc: port_guest_mem.GuestMemSys.rd_u32(va + 20u64),
+        sq: port_guest_mem.GuestMemSys.rd_u32(va + 24u64),
+        usage: port_guest_mem.GuestMemSys.rd_u32(va + 28u64),
+        bind: port_guest_mem.GuestMemSys.rd_u32(va + 32u64),
+        cpu: port_guest_mem.GuestMemSys.rd_u32(va + 36u64),
+        misc: port_guest_mem.GuestMemSys.rd_u32(va + 40u64),
+    }
+}
+
+priv fn red10_valid_shape(d: Red10TexDesc, mip: u32, slice: u32) -> bool {
+    if d.w < 1u32 || d.w > RED10_MAX_DIM || d.h < 1u32 || d.h > RED10_MAX_DIM { return false }
+    if d.arr < 1u32 || d.arr > RED10_MAX_ARRAY { return false }
+    let edge = std.num.max(d.w, d.h)
+    let ml = 1u32
+    while edge > 1u32 { edge >>= 1u32; ml += 1u32 }
+    d.mips >= 1u32 && d.mips <= ml && mip < d.mips && slice < d.arr
+        && d.sc == 1u32 && d.sq == 0u32 && (d.misc & RED10_MISC_CUBE) == 0u32
+}
+
+priv fn red10_get_view_tex(view: u64, view_rel: u64, sc_va: u64) -> Result<(u64, u64, Red10TexDesc), i32> needs {
+    port_guest_mem.GuestMemSys, D3dxHost
+} {
+    if eff10_checked_com_slot(view, 2u64) != .Some(view_rel) { return .Err(D3DERR_INVALIDCALL) }
+    let .Some(gr_fn) = eff10_checked_com_slot(view, 7u64) else { return .Err(D3DERR_INVALIDCALL) }
+    port_guest_mem.GuestMemSys.wr_u64(sc_va, 0u64)
+    let _ = D3dxHost.call_guest(gr_fn, [view, sc_va])
+    let res = port_guest_mem.GuestMemSys.rd_u64(sc_va)
+    if res < 0x10000u64 { return .Err(E_FAIL) }
+    let .Some(res_rel) = eff10_checked_com_slot(res, 2u64) else { return .Err(E_FAIL) }
+    let .Some(gt_fn) = eff10_checked_com_slot(res, 7u64) else {
+        red10_safe_release(res, res_rel)
+        return .Err(E_INVALIDARG)
+    }
+    port_guest_mem.GuestMemSys.wr_u32(sc_va + 8u64, 0u32)
+    let _ = D3dxHost.call_guest(gt_fn, [res, sc_va + 8u64])
+    if port_guest_mem.GuestMemSys.rd_u32(sc_va + 8u64) != 3u32 {
+        red10_safe_release(res, res_rel)
+        return .Err(E_INVALIDARG)
+    }
+    if eff10_checked_com_slot(res, 2u64) != .Some(res_rel) { return .Err(E_INVALIDARG) }
+    let .Some(gd_fn) = eff10_checked_com_slot(res, 12u64) else {
+        red10_safe_release(res, res_rel)
+        return .Err(E_INVALIDARG)
+    }
+    for k in 0u64..44u64 { port_guest_mem.GuestMemSys.wr_u8(sc_va + 16u64 + k, 0u8) }
+    let _ = D3dxHost.call_guest(gd_fn, [res, sc_va + 16u64])
+    .Ok((res, res_rel, red10_read_tex_desc(sc_va + 16u64)))
+}
+
+priv fn red10_apply_inner_unlocked(
+    dev: u64,
+    dev_rel: u64,
+    op: u32,
+    rw: u32,
+    rh: u32,
+    inter_codec: Red10Codec,
+    src_srv: u64,
+    dst_rtv: u64,
+) -> i32 needs { port_guest_mem.GuestMemSys, D3dxHost, D3dxStateLease } {
+    for sl in [1u64, 2u64, 7u64, 8u64] {
+        if eff10_checked_com_slot(src_srv, sl).is_none() || eff10_checked_com_slot(dst_rtv, sl).is_none() {
+            return D3DERR_INVALIDCALL
+        }
+    }
+    let srv_rel = match red10_retain(src_srv) {
+        .Ok(f) => f
+        .Err(hr) => return hr
+    }
+    let rtv_rel = match red10_retain(dst_rtv) {
+        .Ok(f) => f
+        .Err(hr) => {
+            red10_safe_release(src_srv, srv_rel)
+            return hr
+        }
+    }
+    let .Some(sc) = d3dx_scratch_alloc(512u64) else {
+        red10_safe_release(dst_rtv, rtv_rel)
+        red10_safe_release(src_srv, srv_rel)
+        return E_OUTOFMEMORY
+    }
+    defer d3dx_scratch_free(sc)
+    let hr = red10_apply_body(dev, dev_rel, op, rw, rh, inter_codec, src_srv, srv_rel, dst_rtv, rtv_rel, sc.0)
+    red10_safe_release(dst_rtv, rtv_rel)
+    hr
+}
+
+priv fn red10_apply_body(
+    dev: u64,
+    dev_rel: u64,
+    op: u32,
+    rw: u32,
+    rh: u32,
+    inter_codec: Red10Codec,
+    src_srv: u64,
+    srv_rel: u64,
+    dst_rtv: u64,
+    rtv_rel: u64,
+    sc: u64,
+) -> i32 needs { port_guest_mem.GuestMemSys, D3dxHost, D3dxStateLease } {
+    if eff10_checked_com_slot(src_srv, 2u64) != .Some(srv_rel) {
+        red10_safe_release(src_srv, srv_rel)
+        return D3DERR_INVALIDCALL
+    }
+    let .Some(sgd) = eff10_checked_com_slot(src_srv, 8u64) else {
+        red10_safe_release(src_srv, srv_rel)
+        return D3DERR_INVALIDCALL
+    }
+    let sd_va = sc + 128u64
+    for k in 0u64..24u64 { port_guest_mem.GuestMemSys.wr_u8(sd_va + k, 0u8) }
+    let _ = D3dxHost.call_guest(sgd, [src_srv, sd_va])
+    let srv_fmt = port_guest_mem.GuestMemSys.rd_u32(sd_va)
+    let srv_dim = port_guest_mem.GuestMemSys.rd_u32(sd_va + 4u64)
+    let u0 = port_guest_mem.GuestMemSys.rd_u32(sd_va + 8u64)
+    let u1 = port_guest_mem.GuestMemSys.rd_u32(sd_va + 12u64)
+    let u2 = port_guest_mem.GuestMemSys.rd_u32(sd_va + 16u64)
+    let u3 = port_guest_mem.GuestMemSys.rd_u32(sd_va + 20u64)
+    let (src_mip, src_slice) = if srv_dim == 4u32 && u1 != 0u32 {
+        (u0, 0u32)
+    } else if srv_dim == 5u32 && u1 != 0u32 && u3 != 0u32 {
+        (u0, u2)
+    } else {
+        red10_safe_release(src_srv, srv_rel)
+        return E_INVALIDARG
+    }
+    let (src_res, src_res_rel, stdsc) = match red10_get_view_tex(src_srv, srv_rel, sc) {
+        .Ok(v) => v
+        .Err(hr) => { red10_safe_release(src_srv, srv_rel); return hr }
+    }
+    if !red10_valid_shape(stdsc, src_mip, src_slice) {
+        red10_safe_release(src_res, src_res_rel)
+        red10_safe_release(src_srv, srv_rel)
+        return E_INVALIDARG
+    }
+    let .Some(src_codec) = red10_compat_codec(stdsc.fmt, srv_fmt) else {
+        red10_safe_release(src_res, src_res_rel)
+        red10_safe_release(src_srv, srv_rel)
+        return E_INVALIDARG
+    }
+    let mip_w = std.num.max(1u32, stdsc.w >> src_mip)
+    let mip_h = std.num.max(1u32, stdsc.h >> src_mip)
+    let src_sub = src_slice * stdsc.mips + src_mip
+    let red_w = std.num.min(rw, mip_w).to_u64()
+    let red_h = std.num.min(rh, mip_h).to_u64()
+    let acc: [f32; 4] = match op {
+        RED10_OP_MIN => [std.f32.from_bits(0x7F7F_FFFFu32); 4]
+        RED10_OP_MAX => [std.f32.from_bits(0x0080_0000u32); 4]
+        _ => [0.0f32; 4]
+    }
+    if red_w > 0u64 && red_h > 0u64 {
+        let bpp = src_codec.bpp.to_u64()
+        if red_w * red_h * bpp > RED10_MAX_READBACK {
+            red10_safe_release(src_res, src_res_rel)
+            red10_safe_release(src_srv, srv_rel)
+            return E_OUTOFMEMORY
+        }
+        let direct = stdsc.usage == RED10_USAGE_STAGING && (stdsc.cpu & RED10_CPU_READ) != 0u32
+        let stage = 0u64
+        let stage_rel = 0u64
+        if !direct {
+            if mip_w.to_u64() * mip_h.to_u64() * bpp > RED10_MAX_READBACK {
+                red10_safe_release(src_res, src_res_rel)
+                red10_safe_release(src_srv, srv_rel)
+                return E_OUTOFMEMORY
+            }
+            if eff10_checked_com_slot(dev, 2u64) != .Some(dev_rel) {
+                red10_safe_release(src_res, src_res_rel); red10_safe_release(src_srv, srv_rel); return D3DERR_INVALIDCALL
+            }
+            let .Some(ct_fn) = eff10_checked_com_slot(dev, 73u64) else {
+                red10_safe_release(src_res, src_res_rel); red10_safe_release(src_srv, srv_rel); return D3DERR_INVALIDCALL
+            }
+            let td_va = sc + 160u64
+            let out_va = sc + 224u64
+            port_guest_mem.GuestMemSys.wr_u32(td_va, mip_w)
+            port_guest_mem.GuestMemSys.wr_u32(td_va + 4u64, mip_h)
+            port_guest_mem.GuestMemSys.wr_u32(td_va + 8u64, 1u32)
+            port_guest_mem.GuestMemSys.wr_u32(td_va + 12u64, 1u32)
+            port_guest_mem.GuestMemSys.wr_u32(td_va + 16u64, stdsc.fmt)
+            port_guest_mem.GuestMemSys.wr_u32(td_va + 20u64, 1u32)
+            port_guest_mem.GuestMemSys.wr_u32(td_va + 24u64, 0u32)
+            port_guest_mem.GuestMemSys.wr_u32(td_va + 28u64, RED10_USAGE_STAGING)
+            port_guest_mem.GuestMemSys.wr_u32(td_va + 32u64, 0u32)
+            port_guest_mem.GuestMemSys.wr_u32(td_va + 36u64, RED10_CPU_READ)
+            port_guest_mem.GuestMemSys.wr_u32(td_va + 40u64, 0u32)
+            port_guest_mem.GuestMemSys.wr_u64(out_va, 0u64)
+            let chr = ((D3dxHost.call_guest(ct_fn, [dev, td_va, 0u64, out_va]) ?? E_FAIL.cast_unsigned().to_u64()) & 0xFFFF_FFFFu64).to_u32().cast_signed()
+            if chr < 0i32 {
+                red10_safe_release(src_res, src_res_rel); red10_safe_release(src_srv, srv_rel); return chr
+            }
+            stage = port_guest_mem.GuestMemSys.rd_u64(out_va)
+            let .Some(srel) = eff10_checked_com_slot(stage, 2u64) else {
+                red10_safe_release(src_res, src_res_rel); red10_safe_release(src_srv, srv_rel); return E_FAIL
+            }
+            stage_rel = srel
+            if stage == src_res {
+                red10_safe_release(stage, stage_rel); red10_safe_release(src_res, src_res_rel); red10_safe_release(src_srv, srv_rel); return E_FAIL
+            }
+            let .Some(sgd2) = eff10_checked_com_slot(stage, 12u64) else {
+                red10_safe_release(stage, stage_rel); red10_safe_release(src_res, src_res_rel); red10_safe_release(src_srv, srv_rel); return E_FAIL
+            }
+            let gd_va = sc + 240u64
+            for k in 0u64..44u64 { port_guest_mem.GuestMemSys.wr_u8(gd_va + k, 0u8) }
+            let _ = D3dxHost.call_guest(sgd2, [stage, gd_va])
+            let gd = red10_read_tex_desc(gd_va)
+            if gd.w != mip_w || gd.h != mip_h || gd.mips != 1u32 || gd.arr != 1u32
+                || gd.fmt != stdsc.fmt || gd.sc != 1u32 || gd.sq != 0u32
+                || gd.usage != RED10_USAGE_STAGING || (gd.cpu & RED10_CPU_READ) == 0u32
+            {
+                red10_safe_release(stage, stage_rel); red10_safe_release(src_res, src_res_rel); red10_safe_release(src_srv, srv_rel); return E_FAIL
+            }
+            if eff10_checked_com_slot(dev, 2u64) != .Some(dev_rel) {
+                red10_safe_release(stage, stage_rel); red10_safe_release(src_res, src_res_rel); red10_safe_release(src_srv, srv_rel); return D3DERR_INVALIDCALL
+            }
+            let .Some(cp_fn) = eff10_checked_com_slot(dev, 32u64) else {
+                red10_safe_release(stage, stage_rel); red10_safe_release(src_res, src_res_rel); red10_safe_release(src_srv, srv_rel); return D3DERR_INVALIDCALL
+            }
+            let _ = D3dxHost.call_guest(cp_fn, [dev, stage, 0u64, 0u64, 0u64, 0u64, src_res, src_sub.to_u64(), 0u64])
+        }
+        let rtex = if stage != 0u64 { stage } else { src_res }
+        let rsub = if stage != 0u64 { 0u32 } else { src_sub }
+        let .Some(map_fn) = eff10_checked_com_slot(rtex, 10u64) else {
+            red10_safe_release(stage, stage_rel); red10_safe_release(src_res, src_res_rel); red10_safe_release(src_srv, srv_rel); return E_FAIL
+        }
+        let .Some(unmap_fn) = eff10_checked_com_slot(rtex, 11u64) else {
+            red10_safe_release(stage, stage_rel); red10_safe_release(src_res, src_res_rel); red10_safe_release(src_srv, srv_rel); return E_FAIL
+        }
+        let mp_va = sc + 304u64
+        port_guest_mem.GuestMemSys.wr_u64(mp_va, 0u64)
+        port_guest_mem.GuestMemSys.wr_u32(mp_va + 8u64, 0u32)
+        let mhr = ((D3dxHost.call_guest(map_fn, [rtex, rsub.to_u64(), RED10_MAP_READ.to_u64(), 0u64, mp_va]) ?? E_FAIL.cast_unsigned().to_u64()) & 0xFFFF_FFFFu64).to_u32().cast_signed()
+        if mhr < 0i32 {
+            red10_safe_release(stage, stage_rel); red10_safe_release(src_res, src_res_rel); red10_safe_release(src_srv, srv_rel); return mhr
+        }
+        let base = port_guest_mem.GuestMemSys.rd_u64(mp_va)
+        let pitch = port_guest_mem.GuestMemSys.rd_u32(mp_va + 8u64).to_u64()
+        let min_row = red_w * bpp
+        let read_hr = S_OK
+        if pitch < min_row {
+            read_hr = E_FAIL
+        } else {
+            let span = 0u64
+            match checked_mul64(red_h - 1u64, pitch) {
+                .Some(sp0) => match checked_add64(sp0, min_row) {
+                    .Some(sp1) => { span = sp1 }
+                    .None => { read_hr = E_OUTOFMEMORY }
+                }
+                .None => { read_hr = E_OUTOFMEMORY }
+            }
+            if read_hr == S_OK && span > RED10_MAX_READBACK { read_hr = E_OUTOFMEMORY }
+            if read_hr == S_OK && !eff10_probe_r(base, span) { read_hr = E_FAIL }
+            if read_hr == S_OK {
+                let sum: [f64; 4] = [0.0f64; 4]
+                let px: [u8; 16] = [0u8; 16]
+                for y in 0u64..red_h {
+                    let rp = base + y * pitch
+                    for x in 0u64..red_w {
+                        port_guest_mem.GuestMemSys.read_into(rp + x * bpp, mut px, bpp)
+                        let v = red10_unpack(src_codec, px)
+                        if op == RED10_OP_SUM {
+                            for c in 0u64..4u64 { sum[c] += v[c].to_f64() }
+                        } else if op == RED10_OP_MIN {
+                            for c in 0u64..4u64 {
+                                if !std.f32.is_nan(v[c]) && (std.f32.is_nan(acc[c]) || v[c] < acc[c]) { acc[c] = v[c] }
+                            }
+                        } else {
+                            for c in 0u64..4u64 {
+                                if !std.f32.is_nan(v[c]) && (std.f32.is_nan(acc[c]) || v[c] > acc[c]) { acc[c] = v[c] }
+                            }
+                        }
+                    }
+                }
+                if op == RED10_OP_SUM {
+                    for c in 0u64..4u64 { acc[c] = sum[c].to_f32() }
+                }
+            }
+        }
+        if eff10_checked_com_slot(rtex, 11u64) == .Some(unmap_fn) {
+            let _ = D3dxHost.call_guest(unmap_fn, [rtex, rsub.to_u64()])
+        }
+        red10_safe_release(stage, stage_rel)
+        if read_hr < 0i32 {
+            red10_safe_release(src_res, src_res_rel); red10_safe_release(src_srv, srv_rel); return read_hr
+        }
+    }
+    red10_safe_release(src_res, src_res_rel)
+    red10_safe_release(src_srv, srv_rel)
+
+    let reduced = red10_clamp_inter(inter_codec, acc)
+    if eff10_checked_com_slot(dst_rtv, 2u64) != .Some(rtv_rel) { return D3DERR_INVALIDCALL }
+    let .Some(rgd) = eff10_checked_com_slot(dst_rtv, 8u64) else { return D3DERR_INVALIDCALL }
+    let rd_va = sc + 336u64
+    for k in 0u64..20u64 { port_guest_mem.GuestMemSys.wr_u8(rd_va + k, 0u8) }
+    let _ = D3dxHost.call_guest(rgd, [dst_rtv, rd_va])
+    let rtv_fmt = port_guest_mem.GuestMemSys.rd_u32(rd_va)
+    let rtv_dim = port_guest_mem.GuestMemSys.rd_u32(rd_va + 4u64)
+    let r0 = port_guest_mem.GuestMemSys.rd_u32(rd_va + 8u64)
+    let r1 = port_guest_mem.GuestMemSys.rd_u32(rd_va + 12u64)
+    let r2 = port_guest_mem.GuestMemSys.rd_u32(rd_va + 16u64)
+    let (dst_mip, dst_slice) = if rtv_dim == 4u32 {
+        (r0, 0u32)
+    } else if rtv_dim == 5u32 && r2 != 0u32 {
+        (r0, r1)
+    } else {
+        return E_INVALIDARG
+    }
+    let (dst_res, dst_res_rel, dtdsc) = match red10_get_view_tex(dst_rtv, rtv_rel, sc) {
+        .Ok(v) => v
+        .Err(hr) => return hr
+    }
+    if !red10_valid_shape(dtdsc, dst_mip, dst_slice) {
+        red10_safe_release(dst_res, dst_res_rel)
+        return E_INVALIDARG
+    }
+    let .Some(dst_codec) = red10_compat_codec(dtdsc.fmt, rtv_fmt) else {
+        red10_safe_release(dst_res, dst_res_rel)
+        return E_INVALIDARG
+    }
+    let dst_sub = dst_slice * dtdsc.mips + dst_mip
+    let (pixel, dst_bpp) = red10_pack(dst_codec, reduced)
+    let out_hr = S_OK
+    if dtdsc.usage == RED10_USAGE_STAGING && (dtdsc.cpu & RED10_CPU_WRITE) != 0u32 {
+        let .Some(map_fn) = eff10_checked_com_slot(dst_res, 10u64) else {
+            red10_safe_release(dst_res, dst_res_rel); return E_FAIL
+        }
+        let .Some(unmap_fn) = eff10_checked_com_slot(dst_res, 11u64) else {
+            red10_safe_release(dst_res, dst_res_rel); return E_FAIL
+        }
+        let mp_va = sc + 304u64
+        port_guest_mem.GuestMemSys.wr_u64(mp_va, 0u64)
+        port_guest_mem.GuestMemSys.wr_u32(mp_va + 8u64, 0u32)
+        let mhr = ((D3dxHost.call_guest(map_fn, [dst_res, dst_sub.to_u64(), RED10_MAP_WRITE.to_u64(), 0u64, mp_va]) ?? E_FAIL.cast_unsigned().to_u64()) & 0xFFFF_FFFFu64).to_u32().cast_signed()
+        if mhr < 0i32 {
+            red10_safe_release(dst_res, dst_res_rel); return mhr
+        }
+        let dptr = port_guest_mem.GuestMemSys.rd_u64(mp_va)
+        let dpitch = port_guest_mem.GuestMemSys.rd_u32(mp_va + 8u64).to_u64()
+        let prot_hit = if D3dxStateLease.take() is .Some(st) {
+            let h = red10_overlaps_protected(st, dptr, dst_bpp)
+            D3dxStateLease.put(move st)
+            h
+        } else { true }
+        if dpitch < dst_bpp || !eff10_probe_w(dptr, dst_bpp) || prot_hit {
+            out_hr = E_FAIL
+        } else {
+            port_guest_mem.GuestMemSys.write_from(dptr, pixel, dst_bpp)
+        }
+        if eff10_checked_com_slot(dst_res, 11u64) == .Some(unmap_fn) {
+            let _ = D3dxHost.call_guest(unmap_fn, [dst_res, dst_sub.to_u64()])
+        }
+    } else {
+        if eff10_checked_com_slot(dev, 2u64) != .Some(dev_rel) {
+            red10_safe_release(dst_res, dst_res_rel); return D3DERR_INVALIDCALL
+        }
+        let .Some(up_fn) = eff10_checked_com_slot(dev, 34u64) else {
+            red10_safe_release(dst_res, dst_res_rel); return D3DERR_INVALIDCALL
+        }
+        let bx_va = sc + 368u64
+        let px_va = sc + 400u64
+        port_guest_mem.GuestMemSys.wr_u32(bx_va, 0u32)
+        port_guest_mem.GuestMemSys.wr_u32(bx_va + 4u64, 0u32)
+        port_guest_mem.GuestMemSys.wr_u32(bx_va + 8u64, 0u32)
+        port_guest_mem.GuestMemSys.wr_u32(bx_va + 12u64, 1u32)
+        port_guest_mem.GuestMemSys.wr_u32(bx_va + 16u64, 1u32)
+        port_guest_mem.GuestMemSys.wr_u32(bx_va + 20u64, 1u32)
+        port_guest_mem.GuestMemSys.write_from(px_va, pixel, dst_bpp)
+        let _ = D3dxHost.call_guest(up_fn, [dev, dst_res, dst_sub.to_u64(), bx_va, px_va, dst_bpp, dst_bpp])
+    }
+    red10_safe_release(dst_res, dst_res_rel)
+    out_hr
+}
+
+priv fn d3dx10_create_reduction_unlocked(a: Win64Args) -> D3dxUnlockedResult needs {
+    port_guest_mem.GuestMemSys, D3dxHost, D3dxStateLease
+} {
+    let dev = a.rcx
+    let desc_va = a.rdx
+    let out_va = a.r8
+    if dev == 0u64 || desc_va == 0u64 || out_va == 0u64
+        || !eff10_probe_r(desc_va, 16u64) || !eff10_probe_w(out_va, 8u64)
+    {
+        return .Handled(DispatchResult.ok_hr(D3DERR_INVALIDCALL))
+    }
+    let .Some(st0) = D3dxStateLease.take() else { return .StateUnavailable }
+    let prot0 = red10_overlaps_protected(st0, out_va, 8u64)
+    let live0 = red10_live_count(st0)
+    D3dxStateLease.put(move st0)
+    if prot0 { return .Handled(DispatchResult.ok_hr(D3DERR_INVALIDCALL)) }
+    let op = port_guest_mem.GuestMemSys.rd_u32(desc_va)
+    let fmt = port_guest_mem.GuestMemSys.rd_u32(desc_va + 4u64)
+    let rw = port_guest_mem.GuestMemSys.rd_u32(desc_va + 8u64)
+    let rh = port_guest_mem.GuestMemSys.rd_u32(desc_va + 12u64)
+    if op > RED10_OP_MAX { return .Handled(DispatchResult.ok_hr(E_INVALIDARG)) }
+    let .Some(codec) = red10_codec(fmt) else { return .Handled(DispatchResult.ok_hr(E_INVALIDARG)) }
+    for sl in [1u64, 2u64, 32u64, 34u64, 73u64] {
+        if eff10_checked_com_slot(dev, sl).is_none() {
+            return .Handled(DispatchResult.ok_hr(D3DERR_INVALIDCALL))
+        }
+    }
+    if live0 >= RED10_MAX_LIVE { return .Handled(DispatchResult.ok_hr(E_OUTOFMEMORY)) }
+    let dev_rel = match red10_retain(dev) {
+        .Ok(f) => f
+        .Err(hr) => return .Handled(DispatchResult.ok_hr(hr))
+    }
+    let .Some(st) = D3dxStateLease.take() else {
+        red10_safe_release(dev, dev_rel)
+        return .StateUnavailable
+    }
+    if !eff10_probe_w(out_va, 8u64) || red10_overlaps_protected(st, out_va, 8u64) {
+        D3dxStateLease.put(move st)
+        red10_safe_release(dev, dev_rel)
+        return .Handled(DispatchResult.ok_hr(D3DERR_INVALIDCALL))
+    }
+    if red10_live_count(st) >= RED10_MAX_LIVE {
+        D3dxStateLease.put(move st)
+        red10_safe_release(dev, dev_rel)
+        return .Handled(DispatchResult.ok_hr(E_OUTOFMEMORY))
+    }
+    let idx = st.ext.reductions10.len().to_u32()
+    let vtbl = ext_vtable_va(st, VTABLE_OFF_REDUCTION10)
+    let .Some(hdr) = alloc_raw_com_header(mut st, vtbl, encode_header_tag(KIND_REDUCTION10, idx, 1u32)) else {
+        D3dxStateLease.put(move st)
+        red10_safe_release(dev, dev_rel)
+        return .Handled(DispatchResult.ok_hr(E_OUTOFMEMORY))
+    }
+    if red10_overlap(out_va, 8u64, hdr, 8u64) {
+        poison_and_free_header(mut st, hdr)
+        D3dxStateLease.put(move st)
+        red10_safe_release(dev, dev_rel)
+        return .Handled(DispatchResult.ok_hr(D3DERR_INVALIDCALL))
+    }
+    st.ext.reductions10.push(.Some(Reduction10Obj {
+        header_va: hdr, refcount: 1u32, apply_pins: 0u32, busy: false,
+        device_va: dev, device_rel_fn: dev_rel,
+        op, fmt, width: rw, height: rh, codec,
+    }))
+    st.ext.ext_objects.insert(hdr, .Reduction10(idx))
+    D3dxStateLease.put(move st)
+    port_guest_mem.GuestMemSys.wr_u64(out_va, hdr)
+    .Handled(DispatchResult.ok_hr(S_OK))
+}
+
+priv fn reduction10_dispatch_unlocked(slot: u64, a: Win64Args) -> D3dxUnlockedResult needs {
+    port_guest_mem.GuestMemSys, D3dxHost, D3dxStateLease
+} {
+    let this_va = a.rcx
+    let .Some(st) = D3dxStateLease.take() else { return .StateUnavailable }
+    if slot == 0u64 {
+        let riid = a.rdx
+        let out = a.r8
+        if out == 0u64 || !eff10_probe_w(out, 8u64) || red10_overlaps_protected(st, out, 8u64) {
+            D3dxStateLease.put(move st)
+            return .Handled(DispatchResult.ok_hr(E_POINTER))
+        }
+        let .Some(.Reduction10(ridx)) = st.ext.ext_objects.lookup(this_va) else {
+            D3dxStateLease.put(move st)
+            port_guest_mem.GuestMemSys.wr_u64(out, 0u64)
+            return .Handled(DispatchResult.ok_hr(D3DERR_INVALIDCALL))
+        }
+        let .Some(r) = (try st.ext.reductions10.replace(ridx.to_u64(), .None)).ok() ?? .None else {
+            D3dxStateLease.put(move st)
+            port_guest_mem.GuestMemSys.wr_u64(out, 0u64)
+            return .Handled(DispatchResult.ok_hr(D3DERR_INVALIDCALL))
+        }
+        if r.refcount == 0u32 {
+            let _ = (try st.ext.reductions10.replace(ridx.to_u64(), .Some(move r))).is_ok()
+            D3dxStateLease.put(move st)
+            port_guest_mem.GuestMemSys.wr_u64(out, 0u64)
+            return .Handled(DispatchResult.ok_hr(D3DERR_INVALIDCALL))
+        }
+        if riid == 0u64 || !eff10_probe_r(riid, 16u64) {
+            let _ = (try st.ext.reductions10.replace(ridx.to_u64(), .Some(move r))).is_ok()
+            D3dxStateLease.put(move st)
+            port_guest_mem.GuestMemSys.wr_u64(out, 0u64)
+            return .Handled(DispatchResult.ok_hr(E_POINTER))
+        }
+        let iid = guest_read_guid(riid)
+        let hr = if iid == .Some(IID_IUnknown) || iid == .Some(IID_ID3DX10Reduction) {
+            r.refcount += 1u32
+            port_guest_mem.GuestMemSys.wr_u64(out, this_va)
+            S_OK
+        } else {
+            port_guest_mem.GuestMemSys.wr_u64(out, 0u64)
+            E_NOINTERFACE
+        }
+        let _ = (try st.ext.reductions10.replace(ridx.to_u64(), .Some(move r))).is_ok()
+        D3dxStateLease.put(move st)
+        return .Handled(DispatchResult.ok_hr(hr))
+    }
+    if slot == 3u64 {
+        let out = a.rdx
+        if this_va != 0u64 && out != 0u64 && eff10_probe_w(out, 16u64) && !red10_overlaps_protected(st, out, 16u64) {
+            if st.ext.ext_objects.lookup(this_va) is .Some(.Reduction10(ridx)) {
+                if st.ext.reductions10.get_view(ridx.to_u64()) is .Some(.Some(r)) && r.refcount > 0u32 {
+                    port_guest_mem.GuestMemSys.wr_u32(out, r.op)
+                    port_guest_mem.GuestMemSys.wr_u32(out + 4u64, r.fmt)
+                    port_guest_mem.GuestMemSys.wr_u32(out + 8u64, r.width)
+                    port_guest_mem.GuestMemSys.wr_u32(out + 12u64, r.height)
+                }
+            }
+        }
+        D3dxStateLease.put(move st)
+        return .Handled(DispatchResult.ok_u64(0u64))
+    }
+    let .Some(.Reduction10(ridx)) = st.ext.ext_objects.lookup(this_va) else {
+        D3dxStateLease.put(move st)
+        return .Handled(if slot == 4u64 { DispatchResult.ok_hr(D3DERR_INVALIDCALL) } else { DispatchResult.ok_u64(0u64) })
+    }
+    let .Some(r) = (try st.ext.reductions10.replace(ridx.to_u64(), .None)).ok() ?? .None else {
+        D3dxStateLease.put(move st)
+        return .Handled(if slot == 4u64 { DispatchResult.ok_hr(D3DERR_INVALIDCALL) } else { DispatchResult.ok_u64(0u64) })
+    }
+    if slot == 1u64 {
+        let rc = if r.refcount > 0u32 && r.refcount < std.u32.MAX {
+            r.refcount += 1u32
+            r.refcount.to_u64()
+        } else { 0u64 }
+        let _ = (try st.ext.reductions10.replace(ridx.to_u64(), .Some(move r))).is_ok()
+        D3dxStateLease.put(move st)
+        return .Handled(DispatchResult.ok_u64(rc))
+    }
+    if slot == 2u64 {
+        if r.refcount == 0u32 {
+            let _ = (try st.ext.reductions10.replace(ridx.to_u64(), .Some(move r))).is_ok()
+            D3dxStateLease.put(move st)
+            return .Handled(DispatchResult.ok_u64(0u64))
+        }
+        r.refcount -= 1u32
+        if r.refcount > 0u32 {
+            let rc = r.refcount.to_u64()
+            let _ = (try st.ext.reductions10.replace(ridx.to_u64(), .Some(move r))).is_ok()
+            D3dxStateLease.put(move st)
+            return .Handled(DispatchResult.ok_u64(rc))
+        }
+        let _ = st.ext.ext_objects.remove(this_va)
+        if r.apply_pins > 0u32 {
+            let _ = (try st.ext.reductions10.replace(ridx.to_u64(), .Some(move r))).is_ok()
+            D3dxStateLease.put(move st)
+            return .Handled(DispatchResult.ok_u64(0u64))
+        }
+        let dev = r.device_va
+        let dev_rel = r.device_rel_fn
+        poison_and_free_header(mut st, r.header_va)
+        D3dxStateLease.put(move st)
+        red10_safe_release(dev, dev_rel)
+        return .Handled(DispatchResult.ok_u64(0u64))
+    }
+    if slot == 4u64 {
+        if r.refcount == 0u32 {
+            let _ = (try st.ext.reductions10.replace(ridx.to_u64(), .Some(move r))).is_ok()
+            D3dxStateLease.put(move st)
+            return .Handled(DispatchResult.ok_hr(D3DERR_INVALIDCALL))
+        }
+        if a.rdx == 0u64 || a.r8 == 0u64 {
+            let _ = (try st.ext.reductions10.replace(ridx.to_u64(), .Some(move r))).is_ok()
+            D3dxStateLease.put(move st)
+            return .Handled(DispatchResult.ok_hr(D3DERR_INVALIDCALL))
+        }
+        if r.busy {
+            let _ = (try st.ext.reductions10.replace(ridx.to_u64(), .Some(move r))).is_ok()
+            D3dxStateLease.put(move st)
+            return .Handled(DispatchResult.ok_hr(E_FAIL))
+        }
+        r.busy = true
+        r.apply_pins += 1u32
+        let dev = r.device_va
+        let dev_rel = r.device_rel_fn
+        let op = r.op
+        let rw = r.width
+        let rh = r.height
+        let codec = r.codec
+        let _ = (try st.ext.reductions10.replace(ridx.to_u64(), .Some(move r))).is_ok()
+        D3dxStateLease.put(move st)
+        let hr = red10_apply_inner_unlocked(dev, dev_rel, op, rw, rh, codec, a.rdx, a.r8)
+        let drop_dev = false
+        let .Some(st2) = D3dxStateLease.take() else { return .Handled(DispatchResult.ok_hr(hr)) }
+        if ((try st2.ext.reductions10.replace(ridx.to_u64(), .None)).ok() ?? .None) is .Some(r2) {
+            r2.busy = false
+            if r2.apply_pins > 0u32 { r2.apply_pins -= 1u32 }
+            if r2.refcount == 0u32 && r2.apply_pins == 0u32 {
+                poison_and_free_header(mut st2, r2.header_va)
+                drop_dev = true
+            } else {
+                let _ = (try st2.ext.reductions10.replace(ridx.to_u64(), .Some(move r2))).is_ok()
+            }
+        }
+        D3dxStateLease.put(move st2)
+        if drop_dev { red10_safe_release(dev, dev_rel) }
+        return .Handled(DispatchResult.ok_hr(hr))
+    }
+    let _ = (try st.ext.reductions10.replace(ridx.to_u64(), .Some(move r))).is_ok()
+    D3dxStateLease.put(move st)
+    .Handled(DispatchResult.ok_hr(E_NOTIMPL))
+}

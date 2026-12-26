@@ -5,6 +5,14 @@
 /// `provide` inside closures.
 namespace win32_shard_gfx
 
+priv fn wd_core_owned_here(
+    sh: std.sync.Shared<port_wave_abi.ShardPkgTable>,
+) -> bool needs { port_guest_mem.GuestMemSys } {
+    let raw = port_guest_mem.GuestMemSys.thr_self_id()
+    let self_tid = if raw == 0u64 { 1u64 } else { raw }
+    sh.with { tbl => tbl.owner_tid(SLOT_WINED3D_CORE) == self_tid }
+}
+
 priv fn wd_with_ext<R>(
     sh: std.sync.Shared<port_wave_abi.ShardPkgTable>,
     f: (mut win32_wined3d_ext.Wined3dExtState) -> R,
@@ -102,6 +110,25 @@ priv layer WaveWined3dCoreHost(
 
     fn ext_release(kind: u32, handle: u64) -> u32 {
         if handle == 0u64 { return 0u32 }
+        if !wd_core_owned_here(sh) && kind != 112u32 {
+            let exp_name = match kind {
+                101u32 => "wined3d_decref"
+                104u32 => "wined3d_palette_decref"
+                105u32 => "wined3d_command_list_decref"
+                106u32 => "wined3d_vertex_declaration_decref"
+                107u32 => "wined3d_shader_decref"
+                108u32 => "wined3d_rendertarget_view_decref"
+                109u32 => "wined3d_shader_resource_view_decref"
+                110u32 => "wined3d_unordered_access_view_decref"
+                _ => ""
+            }
+            if !exp_name.is_empty() {
+                if wh_resolve_other(SLOT_WINED3D_CORE, "wined3d.dll", exp_name) is .Some(va) {
+                    let a: [u64; 1] = [handle]
+                    if wh_call_va(va, a) is .Some(r) { return lo32(r) }
+                }
+            }
+        }
         wd_with_ext(sh) { mut est =>
             match kind {
                 101u32 => win32_wined3d_ext.release_root(mut est, handle)
@@ -211,6 +238,22 @@ priv layer WaveWined3dCoreHost(
         if ok { 0i32 } else { WD_D3DERR_INVALIDCALL }
     }
     fn ext_create_rtv_from_sub(resource: u64, index: u32) -> win32_wined3d_core.HostCreateResult {
+        if !wd_core_owned_here(sh) {
+            if wh_resolve_other(SLOT_WINED3D_CORE, "wined3d.dll", "wined3d_rendertarget_view_create_from_sub_resource") is .Some(va) {
+                let .Some(sc) = wh_scratch_alloc(16u64) else {
+                    return win32_wined3d_core.HostCreateResult { hr: WD_E_INVALIDARG, handle: 0u64 }
+                }
+                defer wh_scratch_free(sc)
+                port_guest_mem.GuestMemSys.wr_u64(sc.addr, 0u64)
+                let a: [u64; 5] = [resource, index.to_u64(), 0u64, 0u64, sc.addr]
+                if wh_call_va(va, a) is .Some(r) {
+                    let hr = lo_i32(r)
+                    return win32_wined3d_core.HostCreateResult {
+                        hr, handle: if hr >= 0i32 { port_guest_mem.GuestMemSys.rd_u64(sc.addr) } else { 0u64 },
+                    }
+                }
+            }
+        }
         wd_with_ext(sh) { mut est =>
             let .Some(sc) = wh_scratch_alloc(16u64) else {
                 return win32_wined3d_core.HostCreateResult { hr: WD_E_INVALIDARG, handle: 0u64 }
@@ -258,7 +301,12 @@ priv layer WaveWined3dCoreHost(
                 return win32_wined3d_core.HostChainStateInfo {}
             }
             let orig = win32_wined3d_ext.swapchain_state_original_mode(est, state) ?? [0u32; 5]
-            win32_wined3d_core.HostChainStateInfo { found: true, root: 0u64, desc: wd_chain_ext_to_core(ed), original: orig }
+            win32_wined3d_core.HostChainStateInfo {
+                found: true
+                root: win32_wined3d_ext.swapchain_state_root(est, state)
+                desc: wd_chain_ext_to_core(ed)
+                original: orig
+            }
         } ?? win32_wined3d_core.HostChainStateInfo {}
     }
     fn ext_chain_state_set_desc(state: u64, desc: win32_wined3d_core.ChainDesc) -> bool {
@@ -281,6 +329,20 @@ priv layer WaveWined3dCoreHost(
     fn ext_clear_device(
         device: u64, count: u32, rects_va: u64, flags: u32, color: [f32; 4], z: f32, stencil: u32,
     ) -> i32 {
+        if !wd_core_owned_here(sh) {
+            if wh_resolve_other(SLOT_WINED3D_CORE, "wined3d.dll", "wined3d_device_clear") is .Some(va) {
+                let .Some(sc) = wh_scratch_alloc(16u64) else { return WD_D3DERR_INVALIDCALL }
+                defer wh_scratch_free(sc)
+                for i in 0u64..4u64 {
+                    port_guest_mem.GuestMemSys.wr_u32(sc.addr + i * 4u64, std.f32.to_bits(color[i]))
+                }
+                let a: [u64; 7] = [
+                    device, count.to_u64(), rects_va, flags.to_u64(),
+                    sc.addr, std.f32.to_bits(z).to_u64(), stencil.to_u64(),
+                ]
+                if wh_call_va(va, a) is .Some(r) { return lo_i32(r) }
+            }
+        }
         wd_with_ext(sh) { mut est =>
             let .Some(sc) = wh_scratch_alloc(16u64) else { return WD_D3DERR_INVALIDCALL }
             defer wh_scratch_free(sc)
@@ -548,14 +610,24 @@ priv layer WaveWined3dExtHost(
             ()
         }
     }
+    fn ctx_reset_state_drain(ctx: u64) -> win32_wined3d_ext.HostExtOps {
+        let ops = wd_with_core(sh) { mut cst =>
+            win32_wined3d_core.ctx_reset_state_drain_ext(mut cst, ctx)
+        } ?? win32_wined3d_core.DeferredExtOps {}
+        wd_ext_ops_core_to_ext(move ops)
+    }
     fn ctx_enqueue_cmd(ctx: u64, cmd_id: u64) -> i32 {
         wd_with_core(sh) { mut cst => win32_wined3d_core.ctx_enqueue_ext_command(mut cst, ctx, cmd_id) } ?? WDE_HR_INVALID
     }
     fn ctx_take_cmds(ctx: u64) -> Option<Vec<u64>> { w25_wd_ctx_take_cmds(sh, ctx) }
     fn ctx_extend_cmds(ctx: u64, cmd_ids: [u64]) { w25_wd_ctx_extend_cmds(sh, ctx, cmd_ids) }
+    fn ctx_extend_cmds_drain(ctx: u64, cmd_ids: [u64]) -> win32_wined3d_ext.HostExtOps { w25_wd_ctx_extend_cmds_drain(sh, ctx, cmd_ids) }
     fn ctx_retain_cmd(cmd_id: u64) { w25_wd_ctx_retain_cmd(cmd_id) }
     fn ctx_release_cmd(cmd_id: u64) { w25_wd_ctx_release_cmd(sh, cmd_id) }
+    fn ctx_release_cmd_drain(cmd_id: u64) -> win32_wined3d_ext.HostExtOps { w25_wd_ctx_release_cmd_drain(sh, cmd_id) }
     fn ctx_exec_cmd(cmd_id: u64) -> i32 { w25_wd_ctx_exec_cmd(sh, cmd_id) }
+    fn ctx_clone_cmd_batch(cmd_id: u64) -> (u64, win32_wined3d_ext.HostExtOps) { w25_wd_ctx_clone_cmd_batch(sh, cmd_id) }
+    fn ctx_step_cmd_batch(batch_id: u64, idx: u64) -> win32_wined3d_ext.HostBatchStep { w25_wd_ctx_step_cmd_batch(sh, batch_id, idx) }
     fn ctx_pipeline_snapshot(ctx: u64) -> win32_wined3d_ext.HostPipelineSnapshot {
         wd_with_core(sh) { mut cst =>
             let .Some(p) = win32_wined3d_core.ctx_pipeline_clone(mut cst, ctx) else {

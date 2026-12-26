@@ -189,6 +189,7 @@ priv fn ddrawi_surface_int_has_mipmap(ptr: u64) -> bool needs { port_guest_mem.G
 }
 
 priv fn attached_is_mipmap(ptr: u64) -> bool needs { port_guest_mem.GuestMemSys, Win32T3Gfx3Host } {
+    if !is_accessible(ptr, 8u64, false) { return false }
     match Win32T3Gfx3Host.ddraw_lookup_live_surface(ptr) {
         .Live(child_id) => {
             let is_mip = match Win32T3Gfx3Host.ddraw_surface_desc(child_id) {
@@ -205,7 +206,7 @@ priv fn attached_is_mipmap(ptr: u64) -> bool needs { port_guest_mem.GuestMemSys,
 
 /// `LPDIRECTDRAWSURFACE WINAPI GetNextMipMap(LPDIRECTDRAWSURFACE lpLevel)`.
 pub fn get_next_mip_map(lp_level: u64) -> u64 needs { port_guest_mem.GuestMemSys, Win32T3Gfx3Host } {
-    if lp_level == 0u64 { return 0u64 }
+    if lp_level == 0u64 || !is_accessible(lp_level, 8u64, false) { return 0u64 }
     match Win32T3Gfx3Host.ddraw_lookup_live_surface(lp_level) {
         .Live(surf_id) => {
             let attached = Win32T3Gfx3Host.ddraw_surface_attached(surf_id)

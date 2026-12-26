@@ -122,10 +122,16 @@ pub fn try_dispatch_unlocked(
     port_guest_mem.GuestMemSys, Wined3dCoreHost, Wined3dCoreStateLease
 } {
     if export_id_from_va(DISPATCH_BASE, DISPATCH_STRIDE, va) is .Some(id) {
-        if id == 84u32 {
-            return wined3d_device_create_unlocked(a)
+        return match id {
+            35u32 => wined3d_deferred_ctx_destroy_unlocked(a.rcx)
+            84u32 => wined3d_device_create_unlocked(a)
+            85u32 => .Handled(ret_u32(release_local_deferred_unlocked(OBJ_DEVICE, a.rcx)))
+            105u32 => wined3d_device_reset_unlocked(a)
+            190u32 => wined3d_swapchain_create_unlocked(a)
+            191u32 => .Handled(ret_u32(release_local_deferred_unlocked(OBJ_CHAIN, a.rcx)))
+            206u32 => wined3d_swapchain_resize_buffers_unlocked(a)
+            _ => .Fallback
         }
-        return .Fallback
     }
     if is_focus_proc_va(va) {
         return dispatch_focus_proc_unlocked(

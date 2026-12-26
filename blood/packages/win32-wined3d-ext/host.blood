@@ -296,6 +296,26 @@ pub struct HostDecodeResult {
 // Host service contract (`Wined3dExtHost`)
 // ---------------------------------------------------------------------------
 
+/// Deferred `0x7F` retain/release operations returned by `0x7E` when `0x7F`
+/// holds its own state lock so `0x7F` can apply them without re-entering itself.
+@derive(Default)
+pub struct HostExtOps {
+    pub retains: Vec<(u32, u64)> = []
+    pub releases: Vec<(u32, u64)> = []
+    pub cmd_retains: Vec<u64> = []
+    pub cmd_releases: Vec<u64> = []
+}
+
+/// Outcome of stepping one command inside a cloned `0x7E` command batch.
+@derive(Default)
+pub struct HostBatchStep {
+    pub status: u32 = 0u32
+    pub arg0: u64 = 0u64
+    pub arg1: u64 = 0u64
+    pub arg2: u64 = 0u64
+    pub ext_ops: HostExtOps = HostExtOps {}
+}
+
 /// Decoupled host bridge for `win32_wined3d_ext`. Defaults to fail-closed
 /// `Wined3dExtHost.Unavailable`.
 pub service Wined3dExtHost default Wined3dExtHost.Unavailable {
@@ -356,12 +376,17 @@ pub service Wined3dExtHost default Wined3dExtHost.Unavailable {
     fn ctx_get_scissors(ctx: u64) -> Option<Vec<HostRectI32>>
     fn ctx_set_scissors(ctx: u64, rects: [HostRectI32])
     fn ctx_reset_state(ctx: u64)
+    fn ctx_reset_state_drain(ctx: u64) -> HostExtOps
     fn ctx_enqueue_cmd(ctx: u64, cmd_id: u64) -> i32
     fn ctx_take_cmds(ctx: u64) -> Option<Vec<u64>>
     fn ctx_extend_cmds(ctx: u64, cmd_ids: [u64])
+    fn ctx_extend_cmds_drain(ctx: u64, cmd_ids: [u64]) -> HostExtOps
     fn ctx_retain_cmd(cmd_id: u64)
     fn ctx_release_cmd(cmd_id: u64)
+    fn ctx_release_cmd_drain(cmd_id: u64) -> HostExtOps
     fn ctx_exec_cmd(cmd_id: u64) -> i32
+    fn ctx_clone_cmd_batch(cmd_id: u64) -> (u64, HostExtOps)
+    fn ctx_step_cmd_batch(batch_id: u64, idx: u64) -> HostBatchStep
     fn ctx_pipeline_snapshot(ctx: u64) -> HostPipelineSnapshot
 
     // Sibling `0x7E` resource & subresource bridge
@@ -470,12 +495,17 @@ pub layer Wined3dExtHost.Unavailable: Wined3dExtHost needs { port_guest_mem.Gues
     fn ctx_get_scissors(_ctx: u64) -> Option<Vec<HostRectI32>> { .None }
     fn ctx_set_scissors(_ctx: u64, _rects: [HostRectI32]) {}
     fn ctx_reset_state(_ctx: u64) {}
+    fn ctx_reset_state_drain(_ctx: u64) -> HostExtOps { HostExtOps {} }
     fn ctx_enqueue_cmd(_ctx: u64, _cmd_id: u64) -> i32 { HR_INVALID }
     fn ctx_take_cmds(_ctx: u64) -> Option<Vec<u64>> { .None }
     fn ctx_extend_cmds(_ctx: u64, _cmd_ids: [u64]) {}
+    fn ctx_extend_cmds_drain(_ctx: u64, _cmd_ids: [u64]) -> HostExtOps { HostExtOps {} }
     fn ctx_retain_cmd(_cmd_id: u64) {}
     fn ctx_release_cmd(_cmd_id: u64) {}
+    fn ctx_release_cmd_drain(_cmd_id: u64) -> HostExtOps { HostExtOps {} }
     fn ctx_exec_cmd(_cmd_id: u64) -> i32 { HR_INVALID }
+    fn ctx_clone_cmd_batch(_cmd_id: u64) -> (u64, HostExtOps) { (0u64, HostExtOps {}) }
+    fn ctx_step_cmd_batch(_batch_id: u64, _idx: u64) -> HostBatchStep { HostBatchStep {} }
     fn ctx_pipeline_snapshot(_ctx: u64) -> HostPipelineSnapshot { HostPipelineSnapshot {} }
 
     fn is_resource(_res: u64) -> bool { false }

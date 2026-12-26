@@ -53,6 +53,7 @@ priv struct DrawCmdOp {
     ind_buffer: u64
     ind_offset: u32
     ind_indexed: bool
+    retained_pipeline: bool = false
 }
 
 priv struct ComputeCmdOp {
@@ -64,6 +65,7 @@ priv struct ComputeCmdOp {
     dz: u32
     ind_buffer: u64
     ind_offset: u32
+    retained_pipeline: bool = false
 }
 
 priv enum RecordedCmd {
@@ -86,6 +88,64 @@ priv struct CmdListEntry {
     cmd_ids: Vec<u64>
 }
 
+priv fn retain_draw_pipeline(mut st: Wined3dExtState, p: HostPipelineSnapshot) needs { Wined3dExtHost } {
+    if p.declaration != 0u64 { let _ = retain_declaration(mut st, p.declaration) }
+    if p.index_buffer != 0u64 { let _ = Wined3dExtHost.obj_retain(OBJ_RESOURCE, p.index_buffer) }
+    for i in 0u64..p.streams.len() {
+        let b = p.streams[i].buffer
+        if b != 0u64 { let _ = Wined3dExtHost.obj_retain(OBJ_RESOURCE, b) }
+    }
+    for i in 0u64..p.rts.len() {
+        let h = p.rts[i].handle
+        if h != 0u64 { let _ = view_retain_kind(mut st, VIEW_TARGET, h) }
+    }
+}
+
+priv fn release_draw_pipeline(mut st: Wined3dExtState, p: HostPipelineSnapshot) needs { port_guest_mem.GuestMemSys, Wined3dExtHost } {
+    if p.declaration != 0u64 { let _ = release_declaration(mut st, p.declaration) }
+    if p.index_buffer != 0u64 { let _ = Wined3dExtHost.obj_release(OBJ_RESOURCE, p.index_buffer) }
+    for i in 0u64..p.streams.len() {
+        let b = p.streams[i].buffer
+        if b != 0u64 { let _ = Wined3dExtHost.obj_release(OBJ_RESOURCE, b) }
+    }
+    for i in 0u64..p.rts.len() {
+        let h = p.rts[i].handle
+        if h != 0u64 { let _ = view_release_kind(mut st, VIEW_TARGET, h) }
+    }
+}
+
+priv fn retain_compute_pipeline(mut st: Wined3dExtState, p: HostPipelineSnapshot) needs { Wined3dExtHost } {
+    if p.cs_shader != 0u64 { let _ = retain_shader(mut st, p.cs_shader) }
+    for i in 0u64..p.cs_srvs.len() {
+        let h = p.cs_srvs[i].handle
+        if h != 0u64 { let _ = view_retain_kind(mut st, VIEW_SHADER, h) }
+    }
+    for i in 0u64..p.cs_uavs.len() {
+        let h = p.cs_uavs[i].handle
+        if h != 0u64 { let _ = view_retain_kind(mut st, VIEW_UNORDERED, h) }
+    }
+    for i in 0u64..p.cs_cbs.len() {
+        let h = p.cs_cbs[i].handle
+        if h != 0u64 { let _ = Wined3dExtHost.obj_retain(OBJ_RESOURCE, h) }
+    }
+}
+
+priv fn release_compute_pipeline(mut st: Wined3dExtState, p: HostPipelineSnapshot) needs { port_guest_mem.GuestMemSys, Wined3dExtHost } {
+    if p.cs_shader != 0u64 { let _ = release_shader(mut st, p.cs_shader) }
+    for i in 0u64..p.cs_srvs.len() {
+        let h = p.cs_srvs[i].handle
+        if h != 0u64 { let _ = view_release_kind(mut st, VIEW_SHADER, h) }
+    }
+    for i in 0u64..p.cs_uavs.len() {
+        let h = p.cs_uavs[i].handle
+        if h != 0u64 { let _ = view_release_kind(mut st, VIEW_UNORDERED, h) }
+    }
+    for i in 0u64..p.cs_cbs.len() {
+        let h = p.cs_cbs[i].handle
+        if h != 0u64 { let _ = Wined3dExtHost.obj_release(OBJ_RESOURCE, h) }
+    }
+}
+
 priv fn drop_ext_cmd_resources(
     mut st: Wined3dExtState,
     move cmd: RecordedCmd,
@@ -103,11 +163,13 @@ priv fn drop_ext_cmd_resources(
             if op.staging_va != 0u64 { heap_free(mut st, op.staging_va) }
         }
         .Draw(op) => {
+            if op.retained_pipeline { release_draw_pipeline(mut st, op.pipeline) }
             if op.indirect && op.ind_buffer != 0u64 {
                 let _ = Wined3dExtHost.obj_release(OBJ_RESOURCE, op.ind_buffer)
             }
         }
         .Compute(op) => {
+            if op.retained_pipeline { release_compute_pipeline(mut st, op.pipeline) }
             if op.indirect && op.ind_buffer != 0u64 {
                 let _ = Wined3dExtHost.obj_release(OBJ_RESOURCE, op.ind_buffer)
             }
@@ -173,6 +235,68 @@ pub fn exec_ext_cmd(mut st: Wined3dExtState, cmd_id: u64) -> Option<i32> needs {
     .Some(hr)
 }
 
+priv fn apply_host_ext_ops(
+    mut st: Wined3dExtState,
+    ops: HostExtOps,
+) needs { port_guest_mem.GuestMemSys, Wined3dExtHost } {
+    for i in 0u64..ops.retains.len() {
+        let p = ops.retains[i]
+        match p.0 {
+            101u32 => { let _ = retain_root(mut st, p.1) }
+            104u32 => { let _ = retain_palette(mut st, p.1) }
+            105u32 => { let _ = wined3d_command_list_incref_impl(mut st, p.1) }
+            106u32 => { let _ = retain_declaration(mut st, p.1) }
+            107u32 => { let _ = retain_shader(mut st, p.1) }
+            108u32 => { let _ = view_retain_kind(mut st, VIEW_TARGET, p.1) }
+            109u32 => { let _ = view_retain_kind(mut st, VIEW_SHADER, p.1) }
+            110u32 => { let _ = view_retain_kind(mut st, VIEW_UNORDERED, p.1) }
+            111u32 => { let _ = view_retain_kind(mut st, VIEW_DECODER, p.1) }
+            _ => {}
+        }
+    }
+    for i in 0u64..ops.cmd_retains.len() {
+        let _ = retain_ext_cmd(mut st, ops.cmd_retains[i])
+    }
+    for i in 0u64..ops.releases.len() {
+        let p = ops.releases[i]
+        match p.0 {
+            101u32 => { let _ = release_root(mut st, p.1) }
+            104u32 => { let _ = release_palette(mut st, p.1) }
+            105u32 => { let _ = wined3d_command_list_decref_impl(mut st, p.1) }
+            106u32 => { let _ = release_declaration(mut st, p.1) }
+            107u32 => { let _ = release_shader(mut st, p.1) }
+            108u32 => { let _ = view_release_kind(mut st, VIEW_TARGET, p.1) }
+            109u32 => { let _ = view_release_kind(mut st, VIEW_SHADER, p.1) }
+            110u32 => { let _ = view_release_kind(mut st, VIEW_UNORDERED, p.1) }
+            111u32 => { let _ = view_release_kind(mut st, VIEW_DECODER, p.1) }
+            112u32 => { release_chain_state(mut st, p.1) }
+            _ => {}
+        }
+    }
+    for i in 0u64..ops.cmd_releases.len() {
+        let _ = release_ext_cmd(mut st, ops.cmd_releases[i])
+    }
+}
+
+priv fn retain_cmd_for_defer(
+    mut st: Wined3dExtState,
+    move cmd: RecordedCmd,
+) -> RecordedCmd needs { Wined3dExtHost } {
+    match cmd {
+        .Draw(op) => {
+            retain_draw_pipeline(mut st, op.pipeline)
+            op.retained_pipeline = true
+            RecordedCmd.Draw(move op)
+        }
+        .Compute(op) => {
+            retain_compute_pipeline(mut st, op.pipeline)
+            op.retained_pipeline = true
+            RecordedCmd.Compute(move op)
+        }
+        other => other
+    }
+}
+
 priv fn retain_any_cmd(mut st: Wined3dExtState, cmd_id: u64) needs { Wined3dExtHost } {
     if !retain_ext_cmd(mut st, cmd_id) {
         Wined3dExtHost.ctx_retain_cmd(cmd_id)
@@ -181,7 +305,8 @@ priv fn retain_any_cmd(mut st: Wined3dExtState, cmd_id: u64) needs { Wined3dExtH
 
 priv fn release_any_cmd(mut st: Wined3dExtState, cmd_id: u64) needs { port_guest_mem.GuestMemSys, Wined3dExtHost } {
     if !release_ext_cmd(mut st, cmd_id) {
-        Wined3dExtHost.ctx_release_cmd(cmd_id)
+        let ops = Wined3dExtHost.ctx_release_cmd_drain(cmd_id)
+        apply_host_ext_ops(mut st, ops)
     }
 }
 
@@ -196,7 +321,8 @@ priv fn submit_cmd(
         return HR_INVALID
     }
     if info.deferred {
-        let cid = insert_ext_cmd(mut st, move cmd)
+        let stored = retain_cmd_for_defer(mut st, move cmd)
+        let cid = insert_ext_cmd(mut st, move stored)
         let hr = Wined3dExtHost.ctx_enqueue_cmd(ctx, cid)
         if hr < 0i32 {
             let _ = release_ext_cmd(mut st, cid)
@@ -324,8 +450,12 @@ priv fn wined3d_device_context_set_scissor_rects_impl(
     Wined3dExtHost.ctx_set_scissors(ctx, rects)
 }
 
-priv fn wined3d_device_context_reset_state_impl(ctx: u64) needs { Wined3dExtHost } {
-    Wined3dExtHost.ctx_reset_state(ctx)
+priv fn wined3d_device_context_reset_state_impl(
+    mut st: Wined3dExtState,
+    ctx: u64,
+) needs { port_guest_mem.GuestMemSys, Wined3dExtHost } {
+    let ops = Wined3dExtHost.ctx_reset_state_drain(ctx)
+    apply_host_ext_ops(mut st, ops)
 }
 
 priv fn wined3d_deferred_context_record_command_list_impl(
@@ -339,7 +469,8 @@ priv fn wined3d_deferred_context_record_command_list_impl(
     if !info.valid || !info.deferred || ctx_has_deferred_maps(st, ctx) { return HR_INVALID }
     let .Some(cmds) = Wined3dExtHost.ctx_take_cmds(ctx) else { return HR_INVALID }
     if restore == 0u8 {
-        Wined3dExtHost.ctx_reset_state(ctx)
+        let ops = Wined3dExtHost.ctx_reset_state_drain(ctx)
+        apply_host_ext_ops(mut st, ops)
     }
     let h = alloc_handle(mut st)
     st.cmd_lists.insert(h, CmdListEntry { refs: 1u32, device: info.device, cmd_ids: move cmds })
@@ -386,16 +517,44 @@ priv fn wined3d_device_context_execute_command_list_impl(
     let cmds = cl.cmd_ids.clone()
     if info.deferred {
         for cid in cmds { retain_any_cmd(mut st, cid) }
-        Wined3dExtHost.ctx_extend_cmds(ctx, cmds)
+        let ops = Wined3dExtHost.ctx_extend_cmds_drain(ctx, cmds)
+        apply_host_ext_ops(mut st, ops)
     } else {
         for cid in cmds {
             if exec_ext_cmd(mut st, cid).is_none() {
-                let _ = Wined3dExtHost.ctx_exec_cmd(cid)
+                let (temp_id, clone_ops) = Wined3dExtHost.ctx_clone_cmd_batch(cid)
+                apply_host_ext_ops(mut st, clone_ops)
+                if temp_id != 0u64 {
+                    let idx = 0u64
+                    while true {
+                        let step = Wined3dExtHost.ctx_step_cmd_batch(temp_id, idx)
+                        if step.status == 0u32 { break }
+                        if step.status == 2u32 {
+                            let _ = exec_ext_cmd(mut st, step.arg0)
+                        } else if step.status == 3u32 {
+                            let _ = uav_set_counter(mut st, step.arg0, step.arg1.to_u32())
+                        } else if step.status == 4u32 {
+                            if uav_get_counter(st, step.arg2) is .Some(val) {
+                                let sub = Wined3dExtHost.res_sub_info(step.arg0, 0u32)
+                                let off = step.arg1
+                                if sub.valid && off <= sub.size.to_u64() && (sub.size.to_u64() - off) >= 4u64 && valid_out(sub.addr + off, 4u64) {
+                                    guest_wr_u32(sub.addr + off, val)
+                                }
+                            }
+                            let _ = Wined3dExtHost.obj_release(OBJ_RESOURCE, step.arg0)
+                        }
+                        apply_host_ext_ops(mut st, step.ext_ops)
+                        idx += 1u64
+                    }
+                    let drop_ops = Wined3dExtHost.ctx_release_cmd_drain(temp_id)
+                    apply_host_ext_ops(mut st, drop_ops)
+                }
             }
         }
     }
     if restore == 0u8 {
-        Wined3dExtHost.ctx_reset_state(ctx)
+        let ops = Wined3dExtHost.ctx_reset_state_drain(ctx)
+        apply_host_ext_ops(mut st, ops)
     }
 }
 

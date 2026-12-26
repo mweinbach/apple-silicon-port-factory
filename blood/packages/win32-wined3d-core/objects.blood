@@ -122,10 +122,54 @@ priv struct OwnerRef {
     handle: u64 = 0u64
 }
 
+priv fn do_ext_retain(mut st: Wined3dCoreState, kind: u32, handle: u64) -> u32 needs { Wined3dCoreHost } {
+    if handle == 0u64 || kind == 0u32 { return 0u32 }
+    if st.defer_ext_ops {
+        st.pending_ext_retains.push((kind, handle))
+        return 1u32
+    }
+    Wined3dCoreHost.ext_retain(kind, handle)
+}
+
+priv fn do_ext_release(mut st: Wined3dCoreState, kind: u32, handle: u64) -> u32 needs { Wined3dCoreHost } {
+    if handle == 0u64 || kind == 0u32 { return 0u32 }
+    if st.defer_ext_ops {
+        st.pending_ext_releases.push((kind, handle))
+        return 0u32
+    }
+    Wined3dCoreHost.ext_release(kind, handle)
+}
+
+priv fn do_ext_cmd_retain(mut st: Wined3dCoreState, cmd_id: u64) needs { Wined3dCoreHost } {
+    if st.defer_ext_ops {
+        st.pending_ext_cmd_retains.push(cmd_id)
+    } else {
+        Wined3dCoreHost.ext_retain_command(cmd_id)
+    }
+}
+
+priv fn do_ext_cmd_release(mut st: Wined3dCoreState, cmd_id: u64) needs { Wined3dCoreHost } {
+    if st.defer_ext_ops {
+        st.pending_ext_cmd_releases.push(cmd_id)
+    } else {
+        Wined3dCoreHost.ext_release_command(cmd_id)
+    }
+}
+
+/// Drain all queued deferred foreign (`0x7F`) retain/release operations.
+pub fn drain_deferred_ext_ops(mut st: Wined3dCoreState) -> DeferredExtOps {
+    DeferredExtOps {
+        retains: std.mem.take(mut st.pending_ext_retains)
+        releases: std.mem.take(mut st.pending_ext_releases)
+        cmd_retains: std.mem.take(mut st.pending_ext_cmd_retains)
+        cmd_releases: std.mem.take(mut st.pending_ext_cmd_releases)
+    }
+}
+
 priv fn owner_retain(mut st: Wined3dCoreState, kind: u32, handle: u64) -> u32 needs { Wined3dCoreHost } {
     if handle == 0u64 || kind == 0u32 { return 0u32 }
     if kind >= 100u32 {
-        Wined3dCoreHost.ext_retain(kind, handle)
+        do_ext_retain(mut st, kind, handle)
     } else {
         retain_local(mut st, kind, handle)
     }
@@ -134,7 +178,7 @@ priv fn owner_retain(mut st: Wined3dCoreState, kind: u32, handle: u64) -> u32 ne
 priv fn owner_release(mut st: Wined3dCoreState, kind: u32, handle: u64) -> u32 needs { port_guest_mem.GuestMemSys, Wined3dCoreHost } {
     if handle == 0u64 || kind == 0u32 { return 0u32 }
     if kind >= 100u32 {
-        Wined3dCoreHost.ext_release(kind, handle)
+        do_ext_release(mut st, kind, handle)
     } else {
         release_local(mut st, kind, handle)
     }
