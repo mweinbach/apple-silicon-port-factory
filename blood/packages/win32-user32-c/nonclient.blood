@@ -668,3 +668,398 @@ pub fn nc_message(mut s: User32CState, hwnd: u64, msg: u32, wp: u64, lp: i64) ->
     }
     .Some(0i64)
 }
+
+priv fn nc_current_u(hwnd: u64, id: u64) -> bool needs { User32CHost, User32CStateLease } {
+    if User32CHost.get_capture() != hwnd || !User32CHost.window_exists(hwnd) { return false }
+    if User32CStateLease.take() is .Some(s) {
+        let ok = if s.gestures.get_view(hwnd) is .Some(g) { g.id == id } else { false }
+        User32CStateLease.put(move s)
+        ok
+    } else { false }
+}
+
+priv fn nc_has_gesture_u(hwnd: u64) -> bool needs { User32CStateLease } {
+    if User32CStateLease.take() is .Some(s) {
+        let ok = s.gestures.contains(hwnd)
+        User32CStateLease.put(move s)
+        ok
+    } else { false }
+}
+
+priv fn nc_capture_u(hwnd: u64, at: Point, action: NcAction) -> Option<u64> needs { User32CHost, User32CStateLease } {
+    if nc_has_gesture_u(hwnd) { return .None }
+    let _ = User32CHost.set_capture(hwnd)
+    if User32CHost.get_capture() != hwnd || !User32CHost.window_exists(hwnd) { return .None }
+    if nc_has_gesture_u(hwnd) { return .None }
+    let .Some(d) = User32CHost.window_snapshot(hwnd) else {
+        User32CHost.release_capture()
+        return .None
+    }
+    if d.destroying || !d.enabled || !d.visible {
+        User32CHost.release_capture()
+        return .None
+    }
+    let is_btn = action is .Button(_, _)
+    let id: u64 = 0u64
+    if User32CStateLease.take() is .Some(s) {
+        id = s.next_gesture_id
+        s.next_gesture_id = std.u64.wrapping_add(id, 1u64)
+        if s.next_gesture_id == 0u64 { s.next_gesture_id = 1u64 }
+        s.gestures.insert(hwnd, NcGesture { id, last: at, action: action.clone() })
+        if action is .Button(index, _hit) { s.pressed_caption.insert(hwnd, index) }
+        User32CStateLease.put(move s)
+    } else {
+        User32CHost.release_capture()
+        return .None
+    }
+    if is_btn { User32CHost.default_nc_paint(hwnd, 1u64) }
+    .Some(id)
+}
+
+priv fn nc_query_minmax_u(hwnd: u64, initial: MinMaxInfo) -> MinMaxInfo needs { port_guest_mem.GuestMemSys, User32CHost, User32CStateLease } {
+    let va = u32c_lease_alloc_zero(MINMAXINFO_SIZE)
+    if va == 0u64 { return initial }
+    wr_minmaxinfo(va, initial)
+    let _ = User32CHost.send_message(hwnd, WM_GETMINMAXINFO, 0u64, va.cast_signed())
+    let out = rd_minmaxinfo(va)
+    u32c_lease_free_va(va)
+    out
+}
+
+priv fn nc_begin_drag_u(hwnd: u64, edge: u64, origin: Point, keyboard: bool) needs { port_guest_mem.GuestMemSys, User32CHost, User32CStateLease } {
+    let .Some(d) = User32CHost.window_snapshot(hwnd) else { return }
+    if !nc_can_drag(d, edge != 0u64) { return }
+    let .Some(original) = User32CHost.window_rect_screen(hwnd) else { return }
+    let base = User32CHost.default_minmax(d.style, d.exstyle)
+    let drag = NcDrag {
+        edge, keyboard, origin, original,
+        normal: if d.has_arranged { d.normal } else { original },
+        has_arranged: d.has_arranged, arranged: d.arranged,
+        min_track: base.min_track, max_track: base.max_track, entered: false,
+    }
+    let .Some(id) = nc_capture_u(hwnd, origin, .Drag(drag)) else { return }
+    let limits = nc_query_minmax_u(hwnd, base)
+    if !nc_current_u(hwnd, id) { return }
+    if User32CStateLease.take() is .Some(s) {
+        if s.gestures.remove(hwnd) is .Some(g) {
+            let gid = g.id
+            let glast = g.last
+            let ng = match g.action {
+                .Drag(dd) if gid == id => {
+                    let min_x = max_i32(limits.min_track.x, 1i32)
+                    let min_y = max_i32(limits.min_track.y, 1i32)
+                    let max_x = max_i32(limits.max_track.x, min_x)
+                    let max_y = max_i32(limits.max_track.y, min_y)
+                    let upd = NcDrag {
+                        edge: dd.edge, keyboard: dd.keyboard, origin: dd.origin,
+                        original: dd.original, normal: dd.normal,
+                        has_arranged: dd.has_arranged, arranged: dd.arranged,
+                        min_track: Point { x: min_x, y: min_y },
+                        max_track: Point { x: max_x, y: max_y }, entered: true,
+                    }
+                    NcGesture { id: gid, last: glast, action: .Drag(upd) }
+                }
+                other => NcGesture { id: gid, last: glast, action: other }
+            }
+            s.gestures.insert(hwnd, move ng)
+        }
+        User32CStateLease.put(move s)
+    }
+    let _ = User32CHost.send_message(hwnd, WM_ENTERSIZEMOVE, 0u64, 0i64)
+    if edge != 0u64 && d.has_arranged && nc_current_u(hwnd, id) && u32_is_window_arranged(hwnd) != 0i32 {
+        User32CHost.win32u_on_begin_size_drag(hwnd, id, edge, keyboard)
+    }
+}
+
+priv fn nc_choose_edge_u(hwnd: u64, id: u64, edge: u64, origin: Point, keyboard: bool) needs { port_guest_mem.GuestMemSys, User32CHost, User32CStateLease } {
+    if !nc_current_u(hwnd, id) { return }
+    let ok = false
+    if User32CStateLease.take() is .Some(s) {
+        if s.gestures.remove(hwnd) is .Some(g) {
+            if g.id == id && (g.action is .ChooseSize) { ok = true }
+            else { s.gestures.insert(hwnd, g) }
+        }
+        User32CStateLease.put(move s)
+    }
+    if !ok { return }
+    nc_begin_drag_u(hwnd, edge, origin, keyboard)
+    if User32CHost.get_capture() == hwnd && !nc_has_gesture_u(hwnd) {
+        User32CHost.release_capture()
+    }
+}
+
+priv fn nc_motion_u(hwnd: u64, id: u64, p: Point) needs { port_guest_mem.GuestMemSys, User32CHost, User32CStateLease } {
+    if !nc_current_u(hwnd, id) { return }
+    let act_opt: Option<NcAction> = .None
+    if User32CStateLease.take() is .Some(s) {
+        if s.gestures.remove(hwnd) is .Some(g) {
+            if g.id != id || g.last == p {
+                s.gestures.insert(hwnd, g)
+            } else {
+                let action = g.action.clone()
+                s.gestures.insert(hwnd, NcGesture { id: g.id, last: p, action: action.clone() })
+                act_opt = .Some(move action)
+            }
+        }
+        User32CStateLease.put(move s)
+    }
+    let .Some(action) = act_opt else { return }
+    match action {
+        .Button(index, code) => {
+            let pressed = if User32CHost.default_hit_test(hwnd, p) == code { index } else { 0u64 }
+            let changed = false
+            if nc_current_u(hwnd, id) {
+                if User32CStateLease.take() is .Some(s) {
+                    let cur_p = s.pressed_caption.lookup(hwnd) ?? 0u64
+                    if cur_p != pressed {
+                        s.pressed_caption.insert(hwnd, pressed)
+                        changed = true
+                    }
+                    User32CStateLease.put(move s)
+                }
+            }
+            if changed { User32CHost.default_nc_paint(hwnd, 1u64) }
+        }
+        .Drag(drag) if drag.entered => {
+            let .Some(rect0) = nc_proposed(drag, p) else { return }
+            let va = u32c_lease_alloc_zero(16u64)
+            let rect = rect0
+            if va != 0u64 {
+                wr_rect(va, rect0)
+                let msg = if drag.edge == 0u64 { WM_MOVING } else { WM_SIZING }
+                let _ = User32CHost.send_message(hwnd, msg, drag.edge, va.cast_signed())
+                rect = rd_rect(va)
+                u32c_lease_free_va(va)
+            }
+            let same_last = if User32CStateLease.take() is .Some(s) {
+                let v = if s.gestures.get_view(hwnd) is .Some(cg) { cg.last == p } else { false }
+                User32CStateLease.put(move s)
+                v
+            } else { false }
+            if nc_current_u(hwnd, id) && same_last {
+                let _ = nc_apply(hwnd, rect)
+                let same2 = if User32CStateLease.take() is .Some(s) {
+                    let v = if s.gestures.get_view(hwnd) is .Some(cg) { cg.last == p } else { false }
+                    User32CStateLease.put(move s)
+                    v
+                } else { false }
+                if drag.edge == 0u64 && !drag.keyboard && nc_current_u(hwnd, id) && same2 {
+                    if User32CHost.window_snapshot(hwnd) is .Some(d) && nc_can_arrange(d) {
+                        User32CHost.win32u_on_move_drag_motion(hwnd, id, p, drag.min_track, drag.max_track)
+                    }
+                }
+            }
+        }
+        .ChooseSize => {
+            let code = User32CHost.send_message(hwnd, WM_NCHITTEST, 0u64, make_long(p.x, p.y))
+            if code >= HTLEFT && code <= HTBOTTOMRIGHT {
+                nc_choose_edge_u(hwnd, id, (code - HTLEFT + 1i64).cast_unsigned(), p, false)
+            }
+        }
+        _ => {}
+    }
+}
+
+priv fn nc_finish_u(hwnd: u64, id: u64, why: u32) needs { User32CHost, User32CStateLease } {
+    let g_opt: Option<NcGesture> = .None
+    if User32CStateLease.take() is .Some(s) {
+        if s.gestures.remove(hwnd) is .Some(g) {
+            if g.id != id {
+                s.gestures.insert(hwnd, g)
+            } else {
+                let _ = s.pressed_caption.remove(hwnd)
+                g_opt = .Some(move g)
+            }
+        }
+        User32CStateLease.put(move s)
+    }
+    let .Some(g) = g_opt else { return }
+    if why != 2u32 && User32CHost.get_capture() == hwnd {
+        User32CHost.release_capture()
+    }
+    if !User32CHost.window_exists(hwnd) { return }
+    let interrupted = nc_has_gesture_u(hwnd) || User32CHost.get_capture() != 0u64
+    match g.action {
+        .Button(index, code) => {
+            User32CHost.default_nc_paint(hwnd, 1u64)
+            if !interrupted && why == 0u32 && User32CHost.default_hit_test(hwnd, g.last) == code {
+                if nc_button_command(hwnd, index) is .Some(cmd) {
+                    let _ = User32CHost.send_message(hwnd, WM_SYSCOMMAND, cmd, make_long(g.last.x, g.last.y))
+                }
+            }
+        }
+        .Drag(drag) if drag.entered => {
+            let target: Option<Rect> = .None
+            if why == 0u32 && !interrupted {
+                let custom: Option<Rect> = if drag.edge == 0u64 && !drag.keyboard {
+                    if User32CHost.window_snapshot(hwnd) is .Some(d) && nc_can_arrange(d) {
+                        User32CHost.win32u_validate_custom_dock_drop(hwnd, id, drag.min_track, drag.max_track)
+                    } else { .None }
+                } else { .None }
+                target = if custom.is_some() { custom } else { nc_snap_target(hwnd, drag, g.last) }
+            } else if why == 1u32 && !interrupted {
+                target = .Some(drag.original)
+            }
+            if target is .Some(tr) && nc_apply(hwnd, tr) {
+                if User32CHost.window_snapshot(hwnd) is .Some(d) {
+                    if d.rect == tr && !d.minimized && !d.maximized && !nc_has_gesture_u(hwnd) {
+                        if why == 1u32 {
+                            User32CHost.set_window_arranged(hwnd, drag.has_arranged, drag.arranged, drag.normal)
+                        } else {
+                            User32CHost.set_window_arranged(hwnd, true, tr, drag.normal)
+                        }
+                    }
+                }
+            }
+            if User32CHost.window_exists(hwnd) {
+                let _ = User32CHost.send_message(hwnd, WM_EXITSIZEMOVE, 0u64, 0i64)
+            }
+        }
+        .Context => {
+            if !interrupted && why == 0u32 {
+                let ht = User32CHost.default_hit_test(hwnd, g.last)
+                if ht == HTCAPTION || ht == HTSYSMENU {
+                    let _ = User32CHost.send_message(hwnd, WM_CONTEXTMENU, hwnd, make_long(g.last.x, g.last.y))
+                }
+            }
+        }
+        _ => {}
+    }
+}
+
+priv fn nc_press_u(hwnd: u64, hit_code: i64, lp: i64, double: bool) needs { User32CHost, User32CStateLease } {
+    let .Some(d) = User32CHost.window_snapshot(hwnd) else { return }
+    let cmd: u64 = 0u64
+    if double {
+        if d.minimized { cmd = SC_RESTORE }
+        else if hit_code == HTCAPTION && (d.style & WS_MAXIMIZEBOX) != 0u32 { cmd = if d.maximized { SC_RESTORE } else { SC_MAXIMIZE } }
+        else if hit_code == HTSYSMENU && nc_close_enabled(d) { cmd = SC_CLOSE }
+        else { return }
+    } else if hit_code == HTCAPTION {
+        if (d.exstyle & WS_EX_NOACTIVATE) == 0u32 && !User32CHost.set_foreground_window(hwnd) { return }
+        cmd = SC_MOVE | HTCAPTION.cast_unsigned()
+    } else if hit_code == HTSYSMENU && (d.style & WS_SYSMENU) != 0u32 {
+        cmd = SC_MOUSEMENU | HTSYSMENU.cast_unsigned()
+    } else if hit_code == HTMENU {
+        cmd = SC_MOUSEMENU
+    } else if hit_code >= HTLEFT && hit_code <= HTBOTTOMRIGHT {
+        cmd = SC_SIZE | (hit_code - HTLEFT + 1i64).cast_unsigned()
+    } else {
+        if nc_hit_to_button_idx(hit_code) is .Some(idx) && nc_button_command(hwnd, idx).is_some() {
+            let _ = nc_capture_u(hwnd, nc_point(lp), .Button(idx, hit_code))
+        }
+        return
+    }
+    if User32CHost.window_exists(hwnd) {
+        let _ = User32CHost.send_message(hwnd, WM_SYSCOMMAND, cmd, lp)
+    }
+}
+
+/// Unlocked non-client message filter that releases `User32CStateLease` across
+/// all `User32CHost` callbacks (`WM_SYSCOMMAND`, `WM_GETMINMAXINFO`, etc.).
+pub fn nc_message_unlocked(hwnd: u64, msg: u32, wp: u64, lp: i64) -> Option<i64> needs { port_guest_mem.GuestMemSys, User32CHost, User32CStateLease } {
+    if msg == WM_GETTITLEBARINFOEX {
+        if User32CStateLease.take() is .Some(s) {
+            nc_title_info(s, hwnd, wp, lp)
+            User32CStateLease.put(move s)
+            return .Some(0i64)
+        }
+        return .None
+    }
+    let is_size_sc = (wp & (0xFu64 ^ std.u64.MAX)) == SC_SIZE && (wp & 0xFu64) <= 8u64
+    let start = msg == WM_NCLBUTTONDOWN || msg == WM_NCLBUTTONDBLCLK || msg == WM_NCRBUTTONDOWN
+        || (msg == WM_SYSCOMMAND && (wp == SC_MOVE || wp == (SC_MOVE | HTCAPTION.cast_unsigned()) || is_size_sc))
+    let cont = msg == WM_CANCELMODE || msg == WM_CAPTURECHANGED || msg == WM_CONTEXTMENU || msg == WM_RBUTTONUP || msg == WM_NCRBUTTONUP
+        || ((msg == WM_MOUSEMOVE || msg == WM_NCMOUSEMOVE || msg == WM_LBUTTONUP || msg == WM_NCLBUTTONUP || msg == WM_KEYDOWN) && User32CHost.get_capture() == hwnd)
+    if !start && !cont { return .None }
+    let .Some(d) = User32CHost.window_snapshot(hwnd) else { return .None }
+    if d.tid != current_tid() || User32CHost.is_main_thread() { return .None }
+    if start {
+        if d.message_only || !d.enabled || !d.visible || d.destroying || nc_has_gesture_u(hwnd) {
+            return .Some(0i64)
+        }
+        if msg == WM_NCRBUTTONDOWN {
+            let ht = wp.cast_signed()
+            if ht == HTCAPTION || ht == HTSYSMENU { let _ = nc_capture_u(hwnd, nc_point(lp), .Context) }
+        } else if msg == WM_SYSCOMMAND {
+            if wp == SC_SIZE {
+                if nc_can_drag(d, true) { let _ = nc_capture_u(hwnd, nc_point(lp), .ChooseSize) }
+            } else if wp == SC_MOVE {
+                if User32CHost.screen_rects(hwnd) is .Some(rects) {
+                    if User32CHost.caption_bounds(rects.outer, rects.client, rects.style, rects.exstyle) is .Some(cap) {
+                        nc_begin_drag_u(hwnd, 0u64, nc_middle(cap), true)
+                    }
+                }
+            } else {
+                let edge = if (wp & (0xFu64 ^ std.u64.MAX)) == SC_SIZE { wp & 0xFu64 } else { 0u64 }
+                if !User32CHost.win32u_delegate_move_size_to_shell(hwnd, edge) {
+                    nc_begin_drag_u(hwnd, edge, nc_point(lp), false)
+                }
+            }
+        } else {
+            nc_press_u(hwnd, wp.cast_signed(), lp, msg == WM_NCLBUTTONDBLCLK)
+        }
+        return .Some(0i64)
+    }
+    if msg == WM_CONTEXTMENU {
+        if d.parent != 0u64 && d.parent != hwnd {
+            let _ = User32CHost.send_message(d.parent, msg, hwnd, lp)
+        }
+        return .Some(0i64)
+    }
+    let cur_g: Option<NcGesture> = if User32CStateLease.take() is .Some(s) {
+        let v: Option<NcGesture> = if s.gestures.get_view(hwnd) is .Some(gg) { .Some(gg.to_owned()) } else { .None }
+        User32CStateLease.put(move s)
+        move v
+    } else { .None }
+    let is_ctx = if cur_g is .Some(gg) { gg.action is .Context } else { false }
+    if msg == WM_RBUTTONUP && !is_ctx {
+        if User32CHost.client_to_screen(hwnd, nc_point(lp)) is .Some(sp) {
+            let _ = User32CHost.send_message(hwnd, WM_CONTEXTMENU, hwnd, make_long(sp.x, sp.y))
+        }
+        return .Some(0i64)
+    }
+    let .Some(g) = cur_g else { return .None }
+    if msg == WM_CAPTURECHANGED {
+        nc_finish_u(hwnd, g.id, 2u32)
+    } else if msg == WM_CANCELMODE {
+        nc_finish_u(hwnd, g.id, 1u32)
+    } else if msg == WM_KEYDOWN {
+        if (g.action is .ChooseSize) && wp >= 0x25u64 && wp <= 0x28u64 {
+            let .Some(r) = User32CHost.window_rect_screen(hwnd) else { return .None }
+            let m = nc_middle(r)
+            let edge: u64 = 6u64
+            let p = m
+            if wp == 0x25u64 { p = Point { x: r.left, y: m.y }; edge = 1u64 }
+            else if wp == 0x26u64 { p = Point { x: m.x, y: r.top }; edge = 3u64 }
+            else if wp == 0x27u64 { p = Point { x: sat_sub_i32(r.right, 1i32), y: m.y }; edge = 2u64 }
+            else { p = Point { x: m.x, y: sat_sub_i32(r.bottom, 1i32) }; edge = 6u64 }
+            nc_choose_edge_u(hwnd, g.id, edge, p, true)
+            return .Some(0i64)
+        }
+        if wp == 0x1Bu64 { nc_finish_u(hwnd, g.id, 1u32); return .Some(0i64) }
+        if wp == 0x0Du64 { nc_finish_u(hwnd, g.id, 0u32); return .Some(0i64) }
+        if wp < 0x25u64 || wp > 0x28u64 || !(g.action is .Drag(_)) { return .None }
+        let p = g.last
+        if wp == 0x25u64 { p = Point { x: sat_sub_i32(p.x, 8i32), y: p.y } }
+        else if wp == 0x26u64 { p = Point { x: p.x, y: sat_sub_i32(p.y, 8i32) } }
+        else if wp == 0x27u64 { p = Point { x: sat_add_i32(p.x, 8i32), y: p.y } }
+        else { p = Point { x: p.x, y: sat_add_i32(p.y, 8i32) } }
+        nc_motion_u(hwnd, g.id, p)
+    } else {
+        let right = msg == WM_RBUTTONUP || msg == WM_NCRBUTTONUP
+        let up = right || msg == WM_LBUTTONUP || msg == WM_NCLBUTTONUP
+        if up && right != (g.action is .Context) { return .None }
+        let p = nc_point(lp)
+        if msg == WM_MOUSEMOVE || msg == WM_LBUTTONUP || msg == WM_RBUTTONUP {
+            let .Some(sp) = User32CHost.client_to_screen(hwnd, p) else {
+                nc_finish_u(hwnd, g.id, 1u32)
+                return .Some(0i64)
+            }
+            p = sp
+        }
+        if !up || !(g.action is .ChooseSize) { nc_motion_u(hwnd, g.id, p) }
+        if up && nc_current_u(hwnd, g.id) { nc_finish_u(hwnd, g.id, 0u32) }
+    }
+    .Some(0i64)
+}

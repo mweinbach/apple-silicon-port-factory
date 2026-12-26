@@ -665,25 +665,7 @@ priv fn dispatch_boot_export(
         }
         "DispatchMessageA" => .Some(dispatch_message_a(state.user32, args.rcx))
         "DefWindowProcA" => .Some(def_window_proc_a(args.rcx, low_u32(args.rdx), args.r8, args.r9))
-        "ShowWindow" => {
-            let hwnd = args.rcx
-            let cmd = low_u32(args.rdx)
-            let was_vis = match state.ext.show_cmd.lookup(hwnd) {
-                .Some(prev) => prev != SW_HIDE
-                .None => match state.user32.get_window(hwnd) {
-                    .Some(w) => (w.style & WS_VISIBLE) != 0u32
-                    .None => return .Some(0u64)
-                }
-            }
-            state.ext.show_cmd.insert(hwnd, cmd)
-            u32_w25_set_style_bit(mut state, hwnd, WS_VISIBLE, cmd != SW_HIDE)
-            if u32_w25_show_activates(cmd) {
-                state.ext.fg_hwnd = hwnd
-                state.ext.focus_hwnd = hwnd
-            }
-            push_host_win_op(mut state.ext, .ShowWindow { hwnd, cmd, visible: cmd != SW_HIDE })
-            .Some(if was_vis { 1u64 } else { 0u64 })
-        }
+        "ShowWindow" => .Some(u32_w25_show_window(mut state, args.rcx, low_u32(args.rdx)))
         "SetWindowPos" => {
             let hwnd = args.rcx
             let .Some(cur) = effective_window_rect(state, hwnd) else { return .Some(0u64) }
@@ -692,6 +674,9 @@ priv fn dispatch_boot_export(
             let cx = args.arg_i32(4)
             let cy = args.arg_i32(5)
             let flags = args.arg_u32(6)
+            if (flags & SWP_NOZORDER_U32) == 0u32 {
+                u32_w25_reorder_zorder(mut state, hwnd, args.rdx)
+            }
             let nx = if (flags & SWP_NOMOVE) != 0u32 { cur.left } else { x }
             let ny = if (flags & SWP_NOMOVE) != 0u32 { cur.top } else { y }
             let nw = if (flags & SWP_NOSIZE) != 0u32 { cur.right - cur.left } else { std.num.max(0i32, cx) }
@@ -739,7 +724,7 @@ priv fn dispatch_boot_export(
                 return .Some(0u64)
             }
             let is_narrow = symbol == "GetWindowLongW" || symbol == "GetWindowLongA"
-            if is_narrow && idx == -6i32 {
+            if is_narrow && (idx == -4i32 || idx == -6i32 || idx == -8i32) {
                 set_last_error(ERROR_INVALID_INDEX)
                 return .Some(0u64)
             }
@@ -749,6 +734,7 @@ priv fn dispatch_boot_export(
             let val: u64 = match idx {
                 -4i32 => effective_wndproc(state, hwnd)
                 -6i32 => state.ext.hinstance_ov.lookup(hwnd) ?? (match state.user32.get_window(hwnd) { .Some(w) => w.instance, .None => 0u64 })
+                -8i32 => match state.user32.get_window(hwnd) { .Some(w) => if w.parent == HWND_DESKTOP_PSEUDO { 0u64 } else { w.parent }, .None => 0u64 }
                 -12i32 => state.ext.wnd_id.lookup(hwnd) ?? (match state.user32.get_window(hwnd) { .Some(w) => w.menu, .None => 0u64 })
                 -16i32 => (state.ext.style_ov.lookup(hwnd) ?? (match state.user32.get_window(hwnd) { .Some(w) => w.style, .None => 0u32 })).to_u64()
                 -20i32 => (state.ext.ex_style_ov.lookup(hwnd) ?? (match state.user32.get_window(hwnd) { .Some(w) => w.ex_style, .None => 0u32 })).to_u64()
@@ -766,12 +752,17 @@ priv fn dispatch_boot_export(
                 return .Some(0u64)
             }
             let is_narrow = symbol == "SetWindowLongW" || symbol == "SetWindowLongA"
+            if is_narrow && (idx == -4i32 || idx == -8i32) {
+                set_last_error(ERROR_INVALID_INDEX)
+                return .Some(0u64)
+            }
             if idx >= 0i32 {
                 return .Some(set_wnd_extra_value(mut state, hwnd, idx, nv, is_narrow))
             }
             let prev: u64 = match idx {
                 -4i32 => { let p = effective_wndproc(state, hwnd); state.ext.wndproc_ov.insert(hwnd, nv); p }
                 -6i32 => { let p = state.ext.hinstance_ov.lookup(hwnd) ?? (match state.user32.get_window(hwnd) { .Some(w) => w.instance, .None => 0u64 }); state.ext.hinstance_ov.insert(hwnd, nv); p }
+                -8i32 => u32_w25_set_owner_long(mut state, hwnd, nv)
                 -12i32 => { let p = state.ext.wnd_id.lookup(hwnd) ?? 0u64; state.ext.wnd_id.insert(hwnd, nv); p }
                 -16i32 => u32_w25_set_style_long(mut state, hwnd, low_u32(nv))
                 -20i32 => { let p = (state.ext.ex_style_ov.lookup(hwnd) ?? (match state.user32.get_window(hwnd) { .Some(w) => w.ex_style, .None => 0u32 })).to_u64(); state.ext.ex_style_ov.insert(hwnd, low_u32(nv)); p }
@@ -876,7 +867,7 @@ priv fn dispatch_boot_export(
         "LoadCursorA" => .Some(HCURSOR_DEFAULT_PSEUDO)
         "LoadIconA" => .Some(HICON_DEFAULT_PSEUDO)
         "CreateCursor" => .Some(alloc_pseudo(mut state.ext))
-        "DestroyCursor" => .Some(1u64)
+        "DestroyCursor" => .Some(i32_to_rax(destroy_icon(mut state.gdi32, args.rcx)))
         "SetCursor" => { let p = state.ext.active_cursor; state.ext.active_cursor = args.rcx; .Some(p) }
         "GetCursorPos" => {
             if args.rcx == 0u64 || !checked_va_span(args.rcx, 8u64) { return .Some(0u64) }
@@ -930,8 +921,12 @@ priv fn dispatch_boot_export(
         "GetDesktopWindow" => .Some(HWND_DESKTOP_PSEUDO)
         "GetDC" => .Some(create_display_dc(mut state.gdi32, args.rcx))
         "ReleaseDC" => {
-            let _ = delete_dc(mut state.gdi32, args.rdx)
-            .Some(1u64)
+            if state.gdi32.is_display_dc(args.rdx) {
+                let _ = delete_dc(mut state.gdi32, args.rdx)
+                .Some(1u64)
+            } else {
+                .Some(0u64)
+            }
         }
         "ClientToScreen" => {
             if args.rdx == 0u64 || !checked_va_span(args.rdx, 8u64) { return .Some(0u64) }
@@ -1053,7 +1048,9 @@ priv fn dispatch_boot_export(
             let .Some(r) = effective_window_rect(state, args.rcx) else { return .Some(0u64) }
             let _ = (try port_guest_mem.zero(va, 44u64)).is_ok()
             let _ = guest_write_u32(va + 0u64, 44u32)
-            let _ = guest_write_u32(va + 8u64, state.ext.show_cmd.lookup(args.rcx) ?? 1u32)
+            let raw_sc = state.ext.show_cmd.lookup(args.rcx) ?? 1u32
+            let norm_sc = if raw_sc == 6u32 || raw_sc == 7u32 || raw_sc == 11u32 { 2u32 } else { raw_sc }
+            let _ = guest_write_u32(va + 8u64, norm_sc)
             let _ = write_rect_guest(va + 28u64, r)
             .Some(1u64)
         }
@@ -1087,7 +1084,18 @@ priv fn dispatch_boot_export(
             let m = (try port_guest_mem.rd_u32(args.rcx + MSG_OFF_MESSAGE)).ok() ?? 0u32
             .Some(if m == WM_QUIT { 0u64 } else { 1u64 })
         }
-        "PostMessageA" => .Some(i32_to_rax(post_message_a(mut state.user32, args.rcx, low_u32(args.rdx), args.r8, args.r9)))
+        "PostMessageA" => {
+            let msg = low_u32(args.rdx)
+            let wp = if is_char_message(msg) {
+                cp1252_byte_to_unicode((args.r8 & 0xFFu64).to_u8()).to_u64()
+            } else {
+                args.r8
+            }
+            .Some(i32_to_rax(post_message_with_time_for_tid(
+                mut state.user32, current_tid(), args.rcx, msg, wp, args.r9,
+                monotonic_time_ms(), state.ext.cursor_x, state.ext.cursor_y,
+            )))
+        }
         "MsgWaitForMultipleObjectsEx" => {
             let flags = low_u32(args.try_arg_u64(4) ?? 0u64)
             .Some(msg_wait_for_multiple_objects_ex_impl(state, low_u32(args.rcx), args.rdx, low_u32(args.r9), flags))
@@ -1188,7 +1196,10 @@ priv fn dispatch_boot_export(
                 set_last_error(ERROR_INVALID_THREAD_ID_U32)
                 return .Some(0u64)
             }
-            .Some(i32_to_rax(post_message_w_for_tid(mut state.user32, tid, 0u64, low_u32(args.rdx), args.r8, args.r9)))
+            .Some(i32_to_rax(post_message_with_time_for_tid(
+                mut state.user32, tid, 0u64, low_u32(args.rdx), args.r8, args.r9,
+                monotonic_time_ms(), state.ext.cursor_x, state.ext.cursor_y,
+            )))
         }
         "OpenClipboard" => .Some(open_clipboard_impl(mut state.ext, args.rcx))
         "CloseClipboard" => .Some(close_clipboard_impl(mut state.ext))
@@ -1250,7 +1261,14 @@ priv fn dispatch_boot_export(
             .Some(1u64)
         }
         "GetTopWindow" => .Some(u32_w25_get_top_window(state, args.rcx))
-        "WindowFromPoint" => .Some(state.ext.fg_hwnd)
+        "WindowFromPoint" => {
+            let px = (args.rcx & 0xFFFF_FFFFu64).to_u32().cast_signed()
+            let py = ((args.rcx >> 32u32) & 0xFFFF_FFFFu64).to_u32().cast_signed()
+            match t4_hit_test_window_at(state, px, py) {
+                .Some((h, _)) => .Some(h)
+                .None => .Some(0u64)
+            }
+        }
         "GetWindow" => .Some(u32_w25_get_window(state, args.rcx, low_u32(args.rdx)))
         "GetDlgItem" => .Some(u32_w25_get_dlg_item(state, args.rcx, low_u32(args.rdx).cast_signed()))
         "SetDlgItemTextW" => {

@@ -150,10 +150,13 @@
 ///   `0x64` `gdi_draw_frame_control(hdc,lt,rb,ty,st)->0/1,ret`,
 ///   `0x65` `gdi_draw_caption_glyph(hdc,lt,rb,glyph,col)->0/1`,
 ///   `0x66` `gdi_draw_mirrored_caption_help(hdc,lt,rb,st)->0/1`
+/// - `0x67` `set_parent(hwnd,new_parent)->ok,old_parent,err` (`W25-A2`)
 /// - `0x68..=0x6E` Dialog/Job: `0x68` `dialog_proc_alias(hwnd,target,ansi,is_dlg)->alias`,
 ///   `0x69` `dialog_wow_get_info(hwnd,create)->h`, `0x6A` `ensure_dialog_extra(hwnd,min)->1`,
 ///   `0x6B` `set_dialog_default_proc_ansi(hwnd)->0/1`, `0x6C` `set_window_dialog_pointer(hwnd,ptr)->0/1`,
 ///   `0x6D` `grant_user_handle(job,h,grant)->err`, `0x6E` `job_allows_session_handle(h)->0/1`
+/// - `0x6F` `wuser32_int_bridge` (`W25-A2`): `flags=0` non-tracing `set_thread_dpi_context(ctx)`,
+///   `flags=1` `init_ansi_oem(to_ansi,to_oem)`, `flags=2` display DPI query (`t4_display_info.2`)
 /// - `0x70..=0x77` DPI: `0x70` `apply_dpi_change(hwnd,old,new)`, `0x71` `enable_per_monitor_menu_scaling()->1`,
 ///   `0x72` `input_enable_gdi_scaled_dpi(hwnd,en)->0/1`, `0x73` `set_window_dialog_dpi_behavior(hwnd,m,v)->0/1`,
 ///   `0x74` `set_window_dpi_defer(hwnd,bits,def,pre)`, `0x75` `set_window_override_dpi(hwnd,has,dpi)`,
@@ -1333,6 +1336,25 @@ priv fn t4s_op_gdi_obj(
     }
 }
 
+priv const T4S_WUSER32_INT_BRIDGE_BASE: u64 = 0xFFFF_4000_2702_0000u64
+
+priv fn t4s_call_wuser32_bridge(
+    ctx: WaveHostCtx,
+    slot: u64,
+    a0: u64,
+    a1: u64,
+    a2: u64,
+    a3: u64,
+    a4: u64,
+) -> Option<u64> needs { RunnerHostServices } {
+    t4_call_va_args(
+        ctx,
+        port_wave_abi.WAVE_OP_DISPATCH_DLL_EXPORT,
+        T4S_WUSER32_INT_BRIDGE_BASE + slot * 16u64,
+        [a0, a1, a2, a3, a4],
+    )
+}
+
 priv fn t4s_dispatch_1903(
     ctx: WaveHostCtx,
     req: port_wave_abi.WaveHostReq,
@@ -1341,6 +1363,25 @@ priv fn t4s_dispatch_1903(
     let s = req.subop
     if s == 0u64 {
         return port_wave_abi.WAVE_HOST_UNAVAILABLE
+    }
+    if s == 0x67u64 {
+        let (ok, old_p, err) = t4s_with_uga(ctx.h) { mut u =>
+            win32_user_gdi_advapi.t4_set_parent(mut u, req.a0, req.a1)
+        } ?? (false, 0u64, 50u32)
+        return t4s_ok3(mut rep, if ok { 1u64 } else { 0u64 }, old_p, err.to_u64())
+    }
+    if s == 0x6Fu64 {
+        let val: u64 = match req.flags {
+            0u16 => t4s_call_wuser32_bridge(ctx, 0u64, req.a0, 0u64, 0u64, 0u64, 0u64) ?? 0u64
+            1u16 => t4s_call_wuser32_bridge(ctx, 1u64, req.a0, req.a1, 0u64, 0u64, 0u64) ?? 0u64
+            2u16 => t4s_with_uga(ctx.h) { mut u => win32_user_gdi_advapi.t4_display_info(u).2.to_u64() } ?? 96u64
+            3u16 => {
+                let _ = t4s_with_uga(ctx.h) { mut u => win32_user_gdi_advapi.t4_destroy_uga_icon(mut u, req.a0) }
+                1u64
+            }
+            _ => return port_wave_abi.WAVE_HOST_UNAVAILABLE
+        }
+        return t4_ok(mut rep, val)
     }
     if (s >= 0x18u64 && s <= 0x1Cu64)
         || (s >= 0x20u64 && s <= 0x66u64)

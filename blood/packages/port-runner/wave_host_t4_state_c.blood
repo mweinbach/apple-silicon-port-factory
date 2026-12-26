@@ -159,6 +159,7 @@ priv fn t4s_dispatch_c(
                 st.cursor_hidden_no_cap = false
                 st.cursor_gen = std.u64.saturating_add(st.cursor_gen, 1u64)
             }
+            let _ = t4s_call_wuser32_bridge(ctx, 14u64, 3u64, 0u64, 0u64, 0u64, 0u64)
             t4_ok(mut rep, 1u64)
         }
         0x16u64 => t4s_gdi_draw_icon_frame(ctx, req, mut rep)
@@ -505,8 +506,12 @@ priv fn t4s_dispatch_c2(
             t4_ok(mut rep, if ok { 1u64 } else { 0u64 })
         }
         0x99u64 => {
-            let _ = t4s_with_state(ctx) { mut st => st.brokered_fg_hwnd = req.a0 }
-            t4_ok(mut rep, 1u64)
+            let prev = t4s_with_state<u64>(ctx) { mut st =>
+                let p = st.brokered_fg_hwnd
+                st.brokered_fg_hwnd = req.a0
+                p
+            } ?? 0u64
+            t4_ok(mut rep, prev)
         }
         0x9Au64 => {
             let list = t4s_with_uga(ctx.h) { mut u => win32_user_gdi_advapi.t4_message_only_windows(u.user32) } ?? []
@@ -589,12 +594,17 @@ priv fn t4s_dispatch_c2(
         }
         0xA3u64 => {
             let bits = t4s_lo32_u(req.a1)
+            let is_min = (bits & 1u32) != 0u32
+            let is_max = (bits & 2u32) != 0u32
             let r = t4s_with_win(ctx, req.a0) { mut w =>
-                w.minimized = (bits & 1u32) != 0u32
-                w.maximized = (bits & 2u32) != 0u32
+                w.minimized = is_min
+                w.maximized = is_max
                 w.restore_max = (bits & 4u32) != 0u32
                 w.style = t4s_lo32_u(req.a2)
                 1u64
+            }
+            let _ = t4s_with_uga(ctx.h) { mut u =>
+                win32_user_gdi_advapi.t4_sync_window_min_max(mut u, req.a0, is_min, is_max)
             }
             t4_ok(mut rep, r)
         }
@@ -685,11 +695,23 @@ priv fn t4s_dispatch_c2(
             t4_ok(mut rep, 1u64)
         }
         0xACu64 => {
-            let v = t4s_with_state(ctx) { mut st =>
-                if (req.flags & 1u16) != 0u16 { st.wow_accel_only = req.a0 != 0u64 }
-                if st.wow_accel_only { 1u64 } else { 0u64 }
-            } ?? 0u64
-            t4_ok(mut rep, v)
+            if (req.flags & 1u16) != 0u16 {
+                let v = t4s_with_state(ctx) { mut st =>
+                    st.wow_accel_only = req.a0 != 0u64
+                    if st.wow_accel_only { 1u64 } else { 0u64 }
+                } ?? 0u64
+                return t4_ok(mut rep, v)
+            }
+            let uga_empty = t4s_with_uga(ctx.h) { mut u =>
+                !win32_user_gdi_advapi.t4_has_any_live_window(u.user32)
+                    && !win32_user_gdi_advapi.t4_has_any_live_timer(u)
+            } ?? false
+            let cur_empty = t4s_with_state(ctx) { mut st => st.cursors.is_empty() } ?? false
+            if !uga_empty || !cur_empty {
+                return t4_ok(mut rep, 0u64)
+            }
+            let ok = t4s_call_wuser32_bridge(ctx, 5u64, 0u64, 0u64, 0u64, 0u64, 0u64) ?? 0u64
+            t4_ok(mut rep, if ok != 0u64 { 1u64 } else { 0u64 })
         }
         0xADu64 => t4s_caption_parts(req, mut rep)
         0xAEu64 => {

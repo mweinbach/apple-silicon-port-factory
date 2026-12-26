@@ -35,7 +35,12 @@ priv fn t4s_dispatch_b(
         }
         0xD1u64 => {
             let fid = req.a0
+            let now = t4_mono_ns()
             let _ = t4s_with_state(ctx) { mut st =>
+                let fr = st.frames.remove(fid) ?? T4sFrameRec { fid }
+                if fr.start_time == 0u64 { fr.start_time = now }
+                fr.confirmed = true
+                st.frames.insert(fid, fr)
                 if fid > st.confirmed_batch_frame { st.confirmed_batch_frame = fid }
                 if fid > st.latest_confirmed_fid { st.latest_confirmed_fid = fid }
                 st.channel_pending = Map.new()
@@ -339,7 +344,7 @@ priv fn t4s_dispatch_b2(
         0x4Cu64 => {
             let key = "${req.a0}:${t4s_lo32_u(req.a1)}"
             let sub = t4s_with_state(ctx) { mut st =>
-                if st.dde_clients.get_view(key.clone()) is .Some(c) { (c.flags & 0x0400_0000u32) != 0u32 || (c.flags & 0x0010_0000u32) != 0u32 } else { false }
+                if st.dde_clients.get_view(key.clone()) is .Some(c) { (c.flags & 0x1000_0001u32) == 0x1000_0001u32 } else { false }
             } ?? false
             t4_ok(mut rep, if sub { 1u64 } else { 0u64 })
         }
@@ -348,7 +353,7 @@ priv fn t4s_dispatch_b2(
                 let b = std.bytes.Bytes.new()
                 for k in st.dde_clients.keys_view() {
                     if st.dde_clients.get_view(k.clone()) is .Some(c) {
-                        if (c.flags & 0x0400_0000u32) != 0u32 || (c.flags & 0x0010_0000u32) != 0u32 {
+                        if (c.flags & 0x1000_0001u32) == 0x1000_0001u32 {
                             b.push_u32_le(c.id)
                         }
                     }
@@ -360,20 +365,39 @@ priv fn t4s_dispatch_b2(
         0x4Eu64 => {
             let .Some(buf) = t4_read_in(req, T4S_MAX_IN_BYTES) else { return t4_ok(mut rep, 0u64) }
             let .Some(n) = wave_rd_u32_le(buf.view_of(), 0u64) else { return t4_ok(mut rep, 0u64) }
-            if buf.len() < 4u64 + n.to_u64() * 4u64 { return t4_ok(mut rep, 0u64) }
-            let cnt = t4s_with_state(ctx) { mut st =>
-                let d: u64 = 0u64
-                for i in 0u64..n.to_u64() {
-                    if wave_rd_u32_le(buf.view_of(), 4u64 + i * 4u64) is .Some(tid) {
-                        let q = st.dde_dispatches.remove(tid) ?? []
-                        q.push(0xFFFF_FFFFu32)
-                        st.dde_dispatches.insert(tid, move q)
-                        d += 1u64
+            let hdr_len = 4u64 + n.to_u64() * 4u64
+            if buf.len() < hdr_len { return t4_ok(mut rep, 0u64) }
+            let payload_len = buf.len() - hdr_len
+            let .Some(pg) = acquire_burst_page(ctx.h) else { return t4_ok(mut rep, 0u64) }
+            defer release_burst_page(ctx.h, pg)
+            if n > 0u32 {
+                if buf.len() > pg.1 { return t4_ok(mut rep, 0u64) }
+                let _ = (try port_guest_mem.write_from(pg.0, buf.view_of())).is_ok()
+                let err = t4s_call_wuser32_bridge(
+                    ctx, 11u64, pg.0 + 4u64, n.to_u64(), pg.0 + hdr_len, payload_len, 0u64,
+                ) ?? 0u64
+                return t4_ok(mut rep, err)
+            }
+            let tids: Vec<u32> = t4s_with_state(ctx) { mut st =>
+                let out: Vec<u32> = []
+                for k in st.dde_clients.keys_view() {
+                    if st.dde_clients.get_view(k.clone()) is .Some(c) {
+                        if (c.flags & 0x1000_0001u32) == 0x1000_0001u32 && !out.contains(c.id) {
+                            out.push(c.id)
+                        }
                     }
                 }
-                d
-            } ?? 0u64
-            t4_ok(mut rep, cnt)
+                move out
+            } ?? []
+            if tids.is_empty() { return t4_ok(mut rep, 0u64) }
+            let t_bytes = tids.len() * 4u64
+            if t_bytes + payload_len > pg.1 { return t4_ok(mut rep, 0u64) }
+            for i in 0u64..tids.len() { port_guest_mem.GuestMemSys.wr_u32(pg.0 + i * 4u64, tids[i]) }
+            let _ = (try port_guest_mem.write_from(pg.0 + t_bytes, buf.view_of()[hdr_len..buf.len()])).is_ok()
+            let err = t4s_call_wuser32_bridge(
+                ctx, 11u64, pg.0, tids.len(), pg.0 + t_bytes, payload_len, 0u64,
+            ) ?? 0u64
+            t4_ok(mut rep, err)
         }
         0x4Fu64 => {
             let tid = t4s_lo32_u(req.a0)
@@ -1060,11 +1084,30 @@ priv fn t4s_gdi_font_snap(ctx: WaveHostCtx, req: port_wave_abi.WaveHostReq, mut 
 
 priv fn t4s_gdi_draw_frame_ctrl(ctx: WaveHostCtx, req: port_wave_abi.WaveHostReq, mut rep: port_wave_abi.WaveHostRep) -> i32 needs { port_guest_mem.GuestMemSys } {
     let r = t4s_unpack_rect(req.a1, req.a2)
+    let kind = t4s_lo32_u(req.a3)
     let st_flags = t4s_lo32_u(req.a4)
     let bg: u32 = if (st_flags & 0x0200u32) != 0u32 { 0x00C8_C8C8u32 } else { 0x00F0_F0F0u32 }
     let ok = t4s_with_uga(ctx.h) { mut u =>
         if !win32_user_gdi_advapi.t4_fill_solid_rect(mut u, req.a0, r.l, r.t, r.r, r.b, bg) { return false }
-        win32_user_gdi_advapi.t4_stroke_rect(mut u, req.a0, r.l, r.t, r.r, r.b, 0x0080_8080u32)
+        if !win32_user_gdi_advapi.t4_stroke_rect(mut u, req.a0, r.l, r.t, r.r, r.b, 0x0080_8080u32) { return false }
+        let sub = st_flags & 0xFFu32
+        if kind == 3u32 && sub <= 3u32 && r.r - r.l >= 5i32 && r.b - r.t >= 5i32 {
+            let fg: u32 = if (st_flags & 0x0100u32) != 0u32 { 0x0080_8080u32 } else { 0x0000_0000u32 }
+            let cx = (r.l + r.r) / 2i32
+            let cy = (r.t + r.b) / 2i32
+            for d in 0i32..3i32 {
+                if sub == 0u32 {
+                    let _ = win32_user_gdi_advapi.t4_fill_solid_rect(mut u, req.a0, cx - d, cy - 2i32 + d, cx + d + 1i32, cy - 1i32 + d, fg)
+                } else if sub == 1u32 {
+                    let _ = win32_user_gdi_advapi.t4_fill_solid_rect(mut u, req.a0, cx - d, cy + 2i32 - d, cx + d + 1i32, cy + 3i32 - d, fg)
+                } else if sub == 2u32 {
+                    let _ = win32_user_gdi_advapi.t4_fill_solid_rect(mut u, req.a0, cx - 2i32 + d, cy - d, cx - 1i32 + d, cy + d + 1i32, fg)
+                } else {
+                    let _ = win32_user_gdi_advapi.t4_fill_solid_rect(mut u, req.a0, cx + 2i32 - d, cy - d, cx + 3i32 - d, cy + d + 1i32, fg)
+                }
+            }
+        }
+        true
     } ?? false
     if ok { t4_ok2(mut rep, 1u64, 1u64) } else { t4_ok(mut rep, 0u64) }
 }

@@ -11,17 +11,16 @@ priv fn wb_set_parent(hwnd: u64, parent: u64) -> Option<u64> needs {
     port_guest_mem.GuestMemSys,
     port_wave_abi.WaveHostSys,
 } {
-    // `user32.dll!SetParent` forwards back to `win32u.dll!NtUserSetParent` and
-    // `win32-user-gdi-advapi` has no host parent-mutation export yet, so calling
-    // `user32.dll!SetParent` here would recurse infinitely (previously masked by
-    // `BUSY` on `SLOT_WIN32U_CORE`). Fail honestly without re-entering.
-    let valid_parent = parent == 0u64 || parent == WB_HWND_MESSAGE || wb_is_window(parent)
-    if !wb_is_window(hwnd) || !valid_parent {
-        win32_rt_base.tls_set_last_error(WB_ERR_INVALID_WINDOW_HANDLE)
-    } else {
+    let rep = port_wave_abi.WaveHostRep.zero()
+    if wb3e_comp_call(0x67u64, 0u16, [hwnd, parent], mut rep) != port_wave_abi.WAVE_HOST_OK {
         win32_rt_base.tls_set_last_error(WB_ERR_NOT_SUPPORTED)
+        return .Some(0u64)
     }
-    .Some(0u64)
+    if rep.r0 == 0u64 {
+        win32_rt_base.tls_set_last_error(wb_u32(rep.r2))
+        return .Some(0u64)
+    }
+    .Some(rep.r1)
 }
 
 priv fn wb_call_ext(
@@ -55,7 +54,7 @@ priv fn wb_call_ext(
         .Gdi32Internal => wb_call_gdi32_internal(sh, sym, args)
         .User32Internal => {
             match sym {
-                "set_thread_dpi_context" => wb_call("user32.dll", "SetThreadDpiAwarenessContext", [wb_arg(args, 0u64)])
+                "set_thread_dpi_context" => .Some(wb3e_comp_u64(0x6Fu64, 0u16, [wb_arg(args, 0u64)]))
                 "get_async_keyboard_state" => wb_fwd(port_wave_abi.WAVE_OP_USER32_INPUT_KBD, 1u64, [wb_arg(args, 0u64)])
                 "set_parent" => wb_set_parent(wb_arg(args, 0u64), wb_arg(args, 1u64))
                 "existing_system_menu" => wb_call("user32.dll", "GetSystemMenu", [wb_arg(args, 0u64), 0u64])
@@ -84,6 +83,7 @@ priv fn wb_call_ext(
                 "is_child_window_dpi_message_enabled" => wbw3b_call_ord(
                     "user32.dll", 2705u16, [wb_arg(args, 0u64)],
                 )
+                "init_ansi_oem" => .Some(wb3e_comp_u64(0x6Fu64, 1u16, [wb_arg(args, 0u64), wb_arg(args, 1u64)]))
                 _ => .None
             }
         }
@@ -441,7 +441,7 @@ priv fn wb_call_user(
         .IsThreadMessageQueueAttached => wb_i32_u64(wb_w2f_queue_attached(wb_u32(a0)))
         .RegisterGhostWindow => wb_i32_u64(wb3d_window_register_ghost(a0, a1))
         .HungWindowFromGhost => wb3d_window_hung_from_ghost(a0)
-        .SetImeHotKey => wbw3b_set_ime_hot_key(a0, a1, a2, a3, a4)
+        .SetImeHotKey => wb_call("user32.dll", "CliImmSetHotKey", [a0, a1, a2, a3, a4]) ?? 0u64
         _ => {
             let _ = a5
             0u64

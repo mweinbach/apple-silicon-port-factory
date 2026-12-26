@@ -620,13 +620,19 @@ priv fn wbw25_set_active_window(
     port_guest_mem.GuestMemSys,
     port_wave_abi.WaveHostSys,
 } {
+    let saved = win32_rt_base.tls_get_last_error()
+    defer win32_rt_base.tls_set_last_error(saved)
     let prev = wb_fwd0(port_wave_abi.WAVE_OP_USER32_WINDOW_QUERY, 16u64) ?? 0u64
     if hwnd == 0u64 {
         let _ = wb_fwd1(port_wave_abi.WAVE_OP_USER32_WINDOW_MUTATE, 8u64, 0u64)
         return .Some(prev)
     }
     if !wb_is_window(hwnd) { return .None }
+    let prev_brokered = wb3b_comp_ok(WBW25A2_T4S_BROKERED_FG, 0u16, [hwnd]) ?? 0u64
     let _ = wb_fwd1(port_wave_abi.WAVE_OP_USER32_WINDOW_MUTATE, 8u64, hwnd)
+    if prev_brokered != 0u64 && prev_brokered != hwnd {
+        wb3b_comp_void(WBW25A2_T4S_BROKERED_FG, 0u16, [prev_brokered])
+    }
     wbw25_on_set_active(hwnd)
     if prev != 0u64 && prev != hwnd && wb_is_window(prev) {
         wbw25_send_if_unlocked(sh, prev, WBW25_WM_ACTIVATE, 0u64, hwnd)
@@ -656,6 +662,8 @@ priv fn wbw25_gdi_gui_counts() -> (u32, u32) needs {
     } else {
         0u64
     }
+    let extra_fnts = wbw25a2_sh_get_u64(WBW25A2_SHK_GDI_A_FONT_COUNT, 0u64) ?? 0u64
+    let cur = std.u64.saturating_add(cur, extra_fnts)
     let prev_peak = wb_v2_sh_get_u64(WBW25_SHK_GDI_PEAK, 0u64) ?? 0u64
     let peak = if cur > prev_peak {
         wb_v2_sh_set_u64(WBW25_SHK_GDI_PEAK, 0u64, cur)

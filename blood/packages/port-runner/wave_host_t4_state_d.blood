@@ -16,18 +16,21 @@ priv fn t4s_dispatch_d(
         0xB0u64 => {
             if req.a0 == 0u64 { return t4_ok2(mut rep, 0u64, 1400u64) }
             let cap = std.num.max(t4s_lo32_u(req.a1), 1u32)
-            let (slot, tok) = t4s_with_state(ctx) { mut st =>
-                if st.coremsg_slots.lookup(req.a0) is .Some((sl, tk, _)) {
-                    (sl, tk)
+            let res: Option<(u32, u64)> = t4s_with_state<Option<(u32, u64)>>(ctx) { mut st =>
+                if st.coremsg_slots.contains(req.a0) {
+                    Option.None
                 } else {
+                    let sl = t4s_lo32_u(st.coremsg_slots.len())
                     let n = t4s_next(mut st)
-                    let sl = t4s_lo32_u(n)
                     let tk = 0x434D_0000u64 | n
                     st.coremsg_slots.insert(req.a0, (sl, tk, cap))
-                    (sl, tk)
+                    .Some((sl, tk))
                 }
-            } ?? (0u32, 0u64)
-            t4s_ok3(mut rep, 1u64, slot.to_u64(), tok)
+            } ?? .None
+            match res {
+                .Some((slot, tok)) => t4s_ok3(mut rep, 1u64, slot.to_u64(), tok)
+                .None => t4_ok2(mut rep, 0u64, 87u64)
+            }
         }
         0xB1u64 => {
             let act = t4s_lo32_u(req.a0)
@@ -81,6 +84,7 @@ priv fn t4s_dispatch_d(
                 let _ = st.attached_tids.remove(tid)
                 let _ = st.wake_masks.remove(tid)
             }
+            let _ = t4s_with_uga(ctx.h) { mut u => win32_user_gdi_advapi.t4_clear_clip_cursor(mut u) }
             t4_ok(mut rep, 1u64)
         }
         0xB8u64 => {

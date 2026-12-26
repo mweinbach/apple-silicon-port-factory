@@ -137,6 +137,8 @@ priv layer WaveUser32CHost(
             .Some(c) => (move c.name, c.atom, c.style, (c.flags & 4u16) != 0u16)
             .None => ("", 0u16, 0u32, true)
         }
+        let ex = wbw25a2_win_extra(h)
+        let norm_r = if (ex.flags & 32u32) != 0u32 { ex.normal } else { s.outer }
         .Some(win32_user32_c.WindowSnapshot {
             hwnd: s.hwnd
             tid: s.tid.to_u64()
@@ -152,7 +154,9 @@ priv layer WaveUser32CHost(
             class_unicode: cuni
             rect: wb_c_rect(s.outer)
             client: wb_c_rect(cr)
-            normal: wb_c_rect(s.outer)
+            normal: wb_c_rect(norm_r)
+            has_arranged: (ex.flags & 16u32) != 0u32
+            arranged: wb_c_rect(ex.arranged)
             visible: s.visible
             enabled: s.enabled
             minimized: s.minimized
@@ -662,10 +666,15 @@ priv layer WaveUser32CHost(
         true
     }
     fn dwm_set_caption_attribute(h: u64, selector: u32, value: u32) -> i32 {
+        let attr: u32 = match selector {
+            18u32 => 14u32
+            26u32 => 20u32
+            _ => selector
+        }
         let .Some(sc) = wb_scratch_alloc(16u64) else { return -0x7FFF_BFFFi32 }
         defer wb_scratch_free(sc)
         port_guest_mem.GuestMemSys.wr_u32(sc.0, value)
-        wb_lo32_i(wb_call4(sh, "dwmapi.dll", "DwmSetWindowAttribute", h, selector.to_u64(), sc.0, 4u64) ?? (-0x7FFF_BFFFi32).to_i64().cast_unsigned())
+        wb_lo32_i(wb_call4(sh, "dwmapi.dll", "DwmSetWindowAttribute", h, attr.to_u64(), sc.0, 4u64) ?? (-0x7FFF_BFFFi32).to_i64().cast_unsigned())
     }
     fn nt_user_acquire_iam_key(key_out: u64) -> Option<i32> {
         let v = wb_call1(sh, "win32u.dll", "NtUserAcquireIAMKey", key_out)?

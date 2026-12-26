@@ -643,10 +643,19 @@ pub fn thunk_slot_from_va_at(base: u64, stride: u64, va: u64) -> Option<u64> {
     }
 }
 
-/// True iff `va` belongs to `win32_user32_b`'s default export or internal thunk band.
+/// Decode an internal cross-shard bridge slot in `INT_BRIDGE_BASE..INT_BRIDGE_END`.
+pub fn int_bridge_slot_from_va(va: u64) -> Option<u64> {
+    if va < INT_BRIDGE_BASE || va >= INT_BRIDGE_END { return .None }
+    let delta = va - INT_BRIDGE_BASE
+    if (delta % DISPATCH_STRIDE) != 0u64 { return .None }
+    .Some(delta / DISPATCH_STRIDE)
+}
+
+/// True iff `va` belongs to `win32_user32_b`'s default export, thunk, or internal bridge band.
 pub fn is_dispatch_va(va: u64) -> bool {
     export_id_from_va(va).is_some()
         || thunk_slot_from_va_at(DISPATCH_BASE, DISPATCH_STRIDE, va).is_some()
+        || int_bridge_slot_from_va(va).is_some()
 }
 
 /// Register all 270 `user32.dll` part-B exports at `(base, stride)` (ordinal-only

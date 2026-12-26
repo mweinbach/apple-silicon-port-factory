@@ -64,10 +64,10 @@ pub fn t4_hit_test_window_at(state: UserGdiAdvapiState, x: i32, y: i32) -> Optio
         i -= 1u64
         let h = state.user32.live_hwnds[i]
         let .Some(w) = state.user32.get_window(h) else { continue }
-        if w.is_message_only || (w.style & 0x1000_0000u32) == 0u32 {
+        let style = effective_window_style(state, h)
+        if w.is_message_only || (style & 0x1000_0000u32) == 0u32 {
             continue
         }
-        let style = w.style
         let .Some(r) = effective_window_rect(state, h) else { continue }
         if x >= r.left && x < r.right && y >= r.top && y < r.bottom {
             let has_cap = (style & 0x00C0_0000u32) == 0x00C0_0000u32
@@ -143,13 +143,13 @@ pub fn t4_unregister_classes_for_selector(mut state: User32State, selector: u16)
     let drop_names: Vec<str> = []
     for a in state.classes_by_atom.keys_view() {
         if state.classes_by_atom.get_view(a) is .Some(c) {
-            if !c.is_system && c.window_count == 0u64 && (c.h_instance & 0xFFFFu64) == sel {
+            if !c.is_system && c.window_count == 0u64 && ((c.h_instance >> 16u64) & 0xFFFFu64) == sel {
                 drop_atoms.push(a)
                 drop_names.push(c.lower_name.clone())
             }
         }
     }
-    if drop_atoms.is_empty() { return false }
+    if drop_atoms.is_empty() { return true }
     for a in drop_atoms {
         let _ = state.classes_by_atom.remove(a)
     }
@@ -167,6 +167,150 @@ pub fn t4_set_system_gdi_object(mut gdi: Gdi32State, h: u64, is_sys: bool) {
     } else {
         let _ = gdi.system_objs.remove(h)
     }
+}
+
+/// Reparent `hwnd` under `new_parent` (`0` / desktop / `HWND_MESSAGE` / live `HWND`).
+/// Returns `(ok, old_parent_or_0, win32_err)`.
+pub fn t4_set_parent(mut state: UserGdiAdvapiState, hwnd: u64, new_parent_in: u64) -> (bool, u64, u32) {
+    let .Some(raw) = untag_handle(hwnd, HWND_HANDLE_TAG) else {
+        return (false, 0u64, ERROR_INVALID_WINDOW_HANDLE)
+    }
+    let old_parent: u64 = match state.user32.windows.get(raw) {
+        .Some(w) => w.parent
+        .None => return (false, 0u64, ERROR_INVALID_WINDOW_HANDLE)
+    }
+    let new_parent = if new_parent_in == HWND_DESKTOP_PSEUDO { 0u64 } else { new_parent_in }
+    if new_parent != 0u64 && new_parent != HWND_MESSAGE && !state.user32.is_live_window(new_parent) {
+        return (false, 0u64, ERROR_INVALID_WINDOW_HANDLE)
+    }
+    if new_parent == hwnd {
+        return (false, 0u64, ERROR_INVALID_PARAMETER)
+    }
+    let walk = new_parent
+    for _ in 0u64..128u64 {
+        if walk == 0u64 || walk == HWND_MESSAGE || walk == HWND_DESKTOP_PSEUDO { break }
+        if walk == hwnd { return (false, 0u64, ERROR_INVALID_PARAMETER) }
+        walk = match state.user32.get_window(walk) { .Some(w) => w.parent, .None => 0u64 }
+    }
+    if old_parent != 0u64 && old_parent != HWND_MESSAGE && old_parent != HWND_DESKTOP_PSEUDO {
+        if untag_handle(old_parent, HWND_HANDLE_TAG) is .Some(op_raw) {
+            let _ = state.user32.windows.get_mut(op_raw) { (mut p: WindowRecord) -> () =>
+                let kept: Vec<u64> = []
+                for ch in p.children.view_of() {
+                    if ch != hwnd { kept.push(ch) }
+                }
+                p.children = move kept
+            }
+        }
+    }
+    let is_msg = new_parent == HWND_MESSAGE
+    let _ = state.user32.windows.get_mut(raw) { (mut w: WindowRecord) -> () =>
+        w.parent = new_parent
+        w.is_message_only = is_msg
+    }
+    if new_parent != 0u64 && new_parent != HWND_MESSAGE {
+        if untag_handle(new_parent, HWND_HANDLE_TAG) is .Some(np_raw) {
+            let _ = state.user32.windows.get_mut(np_raw) { (mut p: WindowRecord) -> () =>
+                let has = false
+                for ch in p.children.view_of() {
+                    if ch == hwnd { has = true }
+                }
+                if !has { p.children.push(hwnd) }
+            }
+        }
+    }
+    let ret_old = if old_parent == HWND_DESKTOP_PSEUDO || old_parent == HWND_MESSAGE { 0u64 } else { old_parent }
+    (true, ret_old, 0u32)
+}
+
+pub fn t4_has_any_live_timer(state: UserGdiAdvapiState) -> bool {
+    !state.ext.timers.is_empty()
+}
+
+pub fn t4_clear_clip_cursor(mut state: UserGdiAdvapiState) {
+    state.ext.clip_rect = .None
+}
+
+pub fn t4_set_window_ex_style_bit(mut state: UserGdiAdvapiState, hwnd: u64, bit: u32, on: bool) {
+    if state.user32.is_live_window(hwnd) {
+        u32_w25_set_ex_style_bit(mut state, hwnd, bit, on)
+    }
+}
+
+pub fn t4_set_window_style_bit(mut state: UserGdiAdvapiState, hwnd: u64, bit: u32, on: bool) {
+    if state.user32.is_live_window(hwnd) {
+        u32_w25_set_style_bit(mut state, hwnd, bit, on)
+    }
+}
+
+pub fn t4_window_style(state: UserGdiAdvapiState, hwnd: u64) -> Option<u32> {
+    if state.user32.is_live_window(hwnd) { .Some(effective_window_style(state, hwnd)) } else { .None }
+}
+
+pub fn t4_window_text_len_w(state: UserGdiAdvapiState, hwnd: u64) -> u64 {
+    if !state.user32.is_live_window(hwnd) { return 0u64 }
+    let title: str = match state.ext.title_ov.get_cloned(hwnd) {
+        .Some(s) => s
+        .None => match state.user32.get_window(hwnd) { .Some(w) => w.title.clone(), .None => "" }
+    }
+    let enc = win32_rt_base.utf8_to_utf16le_z(title)
+    if enc.len() >= 2u64 { (enc.len() - 2u64) / 2u64 } else { 0u64 }
+}
+
+pub fn t4_sync_window_min_max(mut state: UserGdiAdvapiState, hwnd: u64, is_min: bool, is_max: bool) {
+    if !state.user32.is_live_window(hwnd) { return }
+    u32_w25_set_style_bit(mut state, hwnd, 0x2000_0000u32, is_min)
+    u32_w25_set_style_bit(mut state, hwnd, 0x0100_0000u32, is_max)
+    if is_min {
+        state.ext.show_cmd.insert(hwnd, 2u32)
+    } else if is_max {
+        state.ext.show_cmd.insert(hwnd, 3u32)
+    } else if state.ext.show_cmd.lookup(hwnd) is .Some(prev) {
+        if prev == 2u32 || prev == 3u32 || prev == 6u32 || prev == 7u32 || prev == 11u32 {
+            state.ext.show_cmd.insert(hwnd, 1u32)
+        }
+    }
+}
+
+pub fn t4_is_window_enabled(state: UserGdiAdvapiState, hwnd: u64) -> bool {
+    state.user32.is_live_window(hwnd) && u32_w25_is_enabled(state, hwnd)
+}
+
+pub fn t4_get_capture_hwnd(state: UserGdiAdvapiState) -> u64 {
+    state.ext.capture_hwnd
+}
+
+pub fn t4_clipboard_delayed_info(state: UserGdiAdvapiState, fmt: u32) -> (bool, u64) {
+    if !state.ext.clipboard_open { return (false, 0u64) }
+    match state.ext.clipboard_formats.get_view(fmt) {
+        .Some(e) => (e.delayed, state.ext.clipboard_owner)
+        .None => (false, 0u64)
+    }
+}
+
+pub fn t4_get_window_class_cursor(state: UserGdiAdvapiState, hwnd: u64) -> u64 {
+    let .Some(w) = state.user32.get_window(hwnd) else { return 0u64 }
+    let atom = w.class_atom
+    match state.user32.classes_by_atom.get_view(atom) {
+        .Some(c) => c.h_cursor
+        .None => 0u64
+    }
+}
+
+pub fn t4_get_fg_hwnd(state: UserGdiAdvapiState) -> u64 {
+    state.ext.fg_hwnd
+}
+
+pub fn t4_is_window_cursor_visible(state: UserGdiAdvapiState) -> bool {
+    state.ext.cursor_count >= 0i32
+}
+
+pub fn t4_get_active_cursor(state: UserGdiAdvapiState) -> u64 {
+    state.ext.active_cursor
+}
+
+pub fn t4_destroy_uga_icon(mut state: UserGdiAdvapiState, h: u64) needs { port_guest_mem.GuestMemSys } {
+    let _ = destroy_icon(mut state.gdi32, h)
 }
 
 /// Return `true` when `h` is marked as an undeletable GDI system object.

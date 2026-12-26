@@ -78,6 +78,9 @@ priv fn try_bridge_unlocked_user32_b(
     port_wave_abi.WaveHostSys,
     win32_user32_b.User32BStateLease,
 } {
+    if win32_user32_b.int_bridge_slot_from_va(req.va) is .Some(slot) {
+        return wbw25a2_dispatch_int_bridge(sh, slot, req)
+    }
     let a = win32_user32_b.Win64Args.from_host_call(req.rcx, req.rdx, req.r8, req.r9, req.rsp)
     let res = provide { WaveUser32BHost(sh.share()) } {
         win32_user32_b.try_dispatch_unlocked(req.va, a)
@@ -161,9 +164,13 @@ priv fn bridge_user32_d(
     port_guest_mem.GuestMemSys,
     port_wave_abi.WaveHostSys,
 } {
-    provide { WaveUser32DHost(sh.share()) } {
+    let rep = provide { WaveUser32DHost(sh.share()) } {
         dispatch_body_user32_d(mut st, req)
     }
+    if req.va == win32_user32_d.DISPATCH_BASE + (79u64 * win32_user32_d.DISPATCH_STRIDE) {
+        wbw25a2_sync_fg_locked(st.foreground_locked)
+    }
+    move rep
 }
 
 priv fn try_bridge_unlocked_user32_e(

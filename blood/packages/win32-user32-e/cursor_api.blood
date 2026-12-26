@@ -70,7 +70,11 @@ priv fn install_image(mut state: User32EState, move data: IconData) -> u64 needs
             let shape = shape_from_icon_data(data)
             state.cursors.insert(host_h, move shape)
         }
-        state.icons.insert(host_h, move data)
+        if data.shared {
+            state.icons.insert(host_h, move data)
+        } else {
+            insert_icon_metered(mut state, host_h, move data)
+        }
         return host_h
     }
     let handle = alloc_image_handle(mut state)
@@ -397,17 +401,14 @@ pub fn destroy_icon_or_cursor_impl(
         }
     }
     let is_host_tag = (h >> 56u64) == 0x3Au64
+    let _ = is_host_tag
     let found = false
     if state.icons.get_view(h) is .Some(icon) {
         if icon.shared { return WIN_TRUE }
         found = true
     }
     if found {
-        if is_host_tag {
-            let _ = state.icons.remove(h)
-        } else {
-            let _ = remove_icon_metered(mut state, h)
-        }
+        let _ = remove_icon_metered(mut state, h)
     }
     if state.cursors.remove(h).is_some() {
         found = true
@@ -626,6 +627,95 @@ priv fn load_bitmap_impl(
 // ---------------------------------------------------------------------------
 // Public Win32 cursor/icon exports
 // ---------------------------------------------------------------------------
+
+pub fn fn_load_cursor_a(
+    mut state: User32EState,
+    inst: u64,
+    name_va: u64,
+) -> u64 needs { port_guest_mem.GuestMemSys, User32EHost } {
+    load_cursor_impl(mut state, inst, name_va, true, 32i32, 32i32, LR_DEFAULTSIZE | LR_SHARED)
+}
+
+pub fn fn_load_icon_a(
+    mut state: User32EState,
+    inst: u64,
+    name_va: u64,
+) -> u64 needs { port_guest_mem.GuestMemSys, User32EHost } {
+    let flags = load_icon_flags(inst)
+    load_icon_impl(mut state, inst, name_va, true, 32i32, 32i32, flags)
+}
+
+pub fn fn_create_cursor(
+    mut state: User32EState,
+    _inst: u64,
+    x_hot: i32,
+    y_hot: i32,
+    w: i32,
+    h: i32,
+    and_va: u64,
+    xor_va: u64,
+) -> u64 needs { port_guest_mem.GuestMemSys, User32EHost } {
+    if w < 1i32 || w > 4096i32 || h < 1i32 || h > 4096i32 {
+        set_last_error(ERR_INVALID_PARAMETER)
+        return 0u64
+    }
+    let plane_sz = div_ceil_16_bytes(w.to_u64()) * h.to_u64()
+    let .Some(mask) = read_resource_bytes(and_va, plane_sz) else {
+        set_last_error(ERR_INVALID_PARAMETER)
+        return 0u64
+    }
+    let .Some(xor_b) = read_resource_bytes(xor_va, plane_sz) else {
+        set_last_error(ERR_INVALID_PARAMETER)
+        return 0u64
+    }
+    for i in 0u64..xor_b.len() { mask.push(xor_b[i]) }
+    let mva = scratch_bytes(mut state, mask.view_of())
+    let hbm_mask = if mva != 0u64 { gdi_create_bitmap(w, 2i32 * h, 1u32, 1u32, mva) } else { 0u64 }
+    scratch_free(mut state, mva)
+    if hbm_mask == 0u64 {
+        set_last_error(ERR_INVALID_PARAMETER)
+        return 0u64
+    }
+    let info = IconInfo {
+        f_icon: WIN_FALSE
+        x_hotspot: x_hot.cast_unsigned()
+        y_hotspot: y_hot.cast_unsigned()
+        hbm_mask
+        hbm_color: 0u64
+    }
+    let res = create_from_bitmaps(mut state, info)
+    gdi_delete_object(hbm_mask)
+    match res {
+        .Some(rh) => rh
+        .None => { set_last_error(ERR_INVALID_PARAMETER); 0u64 }
+    }
+}
+
+pub fn fn_get_icon_info(
+    mut state: User32EState,
+    handle: u64,
+    out_va: u64,
+) -> i32 needs { port_guest_mem.GuestMemSys, User32EHost } {
+    if out_va == 0u64 || !valid_buffer(out_va, ICONINFO_SIZE, true) {
+        set_last_error(ERR_INVALID_PARAMETER)
+        return WIN_FALSE
+    }
+    let .Some(info) = get_icon_info_impl(mut state, handle) else { return WIN_FALSE }
+    let _ = wr_u32(out_va + 0u64, info.f_icon.cast_unsigned())
+    let _ = wr_u32(out_va + 4u64, info.x_hotspot)
+    let _ = wr_u32(out_va + 8u64, info.y_hotspot)
+    let _ = wr_u32(out_va + 12u64, 0u32)
+    let _ = wr_u64(out_va + 16u64, info.hbm_mask)
+    let _ = wr_u64(out_va + 24u64, info.hbm_color)
+    WIN_TRUE
+}
+
+pub fn has_private_cursors_or_icons(state: User32EState) -> bool {
+    for k in state.icons.keys_view() {
+        if state.icons.get_view(k) is .Some(ic) && !ic.shared { return true }
+    }
+    false
+}
 
 pub fn fn_load_cursor_w(
     mut state: User32EState,

@@ -52,6 +52,7 @@ priv layer WaveUser32BHost(
             visible: s.visible
             enabled: s.enabled
             iconic: s.minimized
+            dpi_context: wbw25a2_window_dpi_context(hwnd)
         })
     }
     fn window_children(parent: u64) -> Vec<u64> { wb_v2_children_of(parent) }
@@ -165,10 +166,7 @@ priv layer WaveUser32BHost(
         let d = wb_lo32(wb_fwd1(port_wave_abi.WAVE_OP_USER32_MONITOR_DPI, 6u64, hwnd) ?? 96u64)
         if d == 0u32 { 96u32 } else { d }
     }
-    fn system_dpi() -> u32 {
-        let d = wb_lo32(wb_call0(sh, "win32u.dll", "NtUserGetDpiForCurrentProcess") ?? 96u64)
-        if d == 0u32 { 96u32 } else { d }
-    }
+    fn system_dpi() -> u32 { wbw25a2_system_dpi(sh) }
     fn nc_caption_height(base_96: bool) -> i32 { wb3b_nc_caption_height(sh, base_96) }
     fn window_modern_app(hwnd: u64) -> u64 { wb3b_window_modern_app(hwnd) }
     fn monitor_primary_rect() -> win32_user32_b.Rect {
@@ -329,7 +327,11 @@ priv layer WaveUser32BHost(
         port_guest_mem.GuestMemSys.wr_u64(sc.0 + 0x20u64, extra)
         wb_nz(wb_fwd3(port_wave_abi.WAVE_OP_USER32_INPUT_KBD, 18u64, 1u64, sc.0, 40u64))
     }
-    fn allow_set_foreground_window(pid: u32) -> bool { wb_v2_allow_set_fg(sh, pid) }
+    fn allow_set_foreground_window(pid: u32) -> bool {
+        let ok = wb_v2_allow_set_fg(sh, pid)
+        if ok { wbw25a2_sync_fg_locked(false) }
+        ok
+    }
     fn load_icon_id(id: u32) -> u64 { wb_call2(sh, "user32.dll", "LoadIconW", 0u64, id.to_u64()) ?? 0u64 }
     fn load_bitmap_file(path_units: [u16]) -> u64 {
         let .Some(sc) = wb_scratch_alloc(path_units.len() * 2u64 + 4u64) else { return 0u64 }

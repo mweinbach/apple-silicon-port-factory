@@ -119,7 +119,7 @@ priv layer WaveUser32DHost(
             destroying: false
             message_only: s.message_only
             dpi_context: dpi_ctx
-            override_dpi: 0u32
+            override_dpi: wbw25a2_win_override_dpi(hwnd)
             nc_dpi_scaling: nc_dpi
             rect: wb_d_rect(s.outer)
             client: wb_d_rect(cr)
@@ -317,8 +317,7 @@ priv layer WaveUser32DHost(
         .None
     }
     fn imm_set_hot_key(id: u32, mods: u32, vk: u32, hkl: u64, action: u32) -> Option<bool> {
-        let a: [u64; 5] = [id.to_u64(), mods.to_u64(), vk.to_u64(), hkl, action.to_u64()]
-        .Some(wb_v2_peer_xshard(0x29u64, "win32u.dll", "NtUserSetImeHotKey", false, a)? != 0u64)
+        wbw25a2_imm_set_hot_key(sh, id, mods, vk, hkl, action)
     }
     fn imm_load_ime(hkl: u64) -> Option<bool> { .Some(wb_call1(sh, "imm32.dll", "ImmLoadIME", hkl)? != 0u64) }
     fn imm_switch_layout(old_hkl: u64, new_hkl: u64) -> Option<bool> { wb3f_imm_switch_layout(old_hkl, new_hkl) }
@@ -489,12 +488,18 @@ priv layer WaveUser32DHost(
     fn nt_suppress_window_display_change(hwnd: u64, suppress: bool) -> Option<bool> {
         let a: [u64; 2] = [hwnd, wb_b(suppress)]
         let _ = wb_v2_peer_xshard(0x29u64, "win32u.dll", "NtUserSuppressWindowDisplayChange", false, a)
-        if !wb_is_window(hwnd) { return .Some(false) }
+        if !wb_is_window(hwnd) {
+            win32_rt_base.tls_set_last_error(1400u32)
+            return .Some(false)
+        }
         if suppress { wb_v2_sh_set_u64(WB_SHK_U32_DISP_SUPPRESS, hwnd, 1u64) } else { wb_v2_sh_rem(WB_SHK_U32_DISP_SUPPRESS, hwnd) }
         .Some(true)
     }
     fn nt_is_window_display_change_suppressed(hwnd: u64) -> Option<bool> {
-        if !wb_is_window(hwnd) { return .None }
+        if !wb_is_window(hwnd) {
+            win32_rt_base.tls_set_last_error(1400u32)
+            return .Some(false)
+        }
         .Some(wb_v2_sh_get_u64(WB_SHK_U32_DISP_SUPPRESS, hwnd).is_some())
     }
     fn nt_set_cursor_contents(handle: u64, icon_info_va: u64) -> Option<bool> {
@@ -560,8 +565,7 @@ priv layer WaveUser32DHost(
         .Some(wb_d_rect(wb_rd_rect(sc.0)))
     }
     fn nt_get_dpi_for_current_process() -> Option<u32> {
-        let d = wb_lo32(wb_call0(sh, "win32u.dll", "NtUserGetDpiForCurrentProcess")?)
-        if d == 0u32 { .None } else { .Some(d) }
+        .Some(wbw25a2_system_dpi(sh))
     }
     fn nt_get_oem_bitmap_size(id: u32) -> Option<win32_user32_d.HostSize> {
         let sc = wb_scratch_alloc(8u64)?
@@ -766,7 +770,7 @@ priv layer WaveUser32EHost(
     fn host_icon_step(handle: u64, step: u32) -> u64 { wb3f_host_icon_step(handle, step) }
     fn host_release_win32u_cursor(handle: u64) -> bool {
         if (handle >> 56u64) == 0x3Au64 {
-            return wb_nz(wb_call1(sh, "user32.dll", "DestroyIcon", handle))
+            return wb_nz(wb3b_comp_ok(WBW25A2_T4S_INT_BRIDGE, 3u16, [handle]))
         }
         wb3f_host_release_win32u_cursor(handle)
     }
@@ -841,7 +845,7 @@ priv layer WaveUser32EHost(
             topmost: (s.exstyle & 0x0000_0008u32) != 0u32
             destroying: false
             native: false
-            hidden_by_owner: false
+            hidden_by_owner: wbw25a2_sh_get_u64(WBW25A2_SHK_HIDDEN_BY_OWNER, hwnd).is_some()
             nc_activated: false
             painting: false
             has_shape: false

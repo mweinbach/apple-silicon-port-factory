@@ -527,7 +527,7 @@ priv fn dde_post_link_unlocked(
     ok
 }
 
-priv fn dde_dispatch_pending_unlocked(xid: u32) needs { port_guest_mem.GuestMemSys, User32CoreHost, User32CoreStateLease } {
+pub fn dde_dispatch_pending_unlocked(xid: u32) needs { port_guest_mem.GuestMemSys, User32CoreHost, User32CoreStateLease } {
     let .Some(state) = User32CoreStateLease.take() else { return }
     let target: u64 = 0u64
     let is_completion = false
@@ -964,6 +964,102 @@ priv fn dde_uninitialize_unlocked(id: u32) -> User32CoreUnlockedResult needs { p
     .Handled(i32_to_u64(WIN32_TRUE))
 }
 
+pub fn dde_after_send_pair(mut state: User32CoreState, sender: u64, recipient: u64) {
+    let k = qos_key(sender, recipient)
+    let _ = state.dde_qos_pending.remove(k)
+}
+
+pub fn dde_monitor_error_unlocked(
+    targets: [u32],
+    payload: [u8],
+) -> u32 needs { port_guest_mem.GuestMemSys, User32CoreHost, User32CoreStateLease } {
+    for i in 0u64..targets.len() {
+        let id = targets[i]
+        match dde_invoke_event_unlocked(
+            id, XTYP_MONITOR, 0u32, 0u64, 0u16, 0u16,
+            DdeEventFlags { has_body: true }, dde_empty_ctx(), payload, 0u64, 0u64, MF_ERRORS.to_u64(),
+        ) {
+            .Ok(_) => {}
+            .Err(e) => { if e != DMLERR_SERVER_DIED { return e } }
+        }
+    }
+    0u32
+}
+
+pub fn dde_notify_event_unlocked(
+    id: u32,
+    kind: u32,
+    first: u16,
+    second: u16,
+) needs { port_guest_mem.GuestMemSys, User32CoreHost, User32CoreStateLease } {
+    let .Some(st) = User32CoreStateLease.take() else { return }
+    let tid: u32 = if st.dde_instances.get_view(id) is .Some(i) { i.tid } else { 0u32 }
+    User32CoreStateLease.put(move st)
+    if tid == 0u32 { return }
+    if tid == current_tid() {
+        let empty_body: Vec<u8> = []
+        let _ = dde_invoke_event_unlocked(
+            id, kind, 0u32, 0u64, first, second, DdeEventFlags {}, dde_empty_ctx(), empty_body.view_of(), 0u64, 0u64, 0u64,
+        )
+    } else {
+        User32CoreHost.queue_dde_notify(tid, id, kind, first.to_u64(), second.to_u64())
+    }
+}
+
+priv fn dde_data_error_unlocked(
+    id: u32,
+    error: u32,
+) needs { port_guest_mem.GuestMemSys, User32CoreHost, User32CoreStateLease } {
+    let (should_notify, tid): (bool, u32) = if User32CoreStateLease.take() is .Some(st) {
+        let sn = false
+        let t: u32 = 0u32
+        if move st.dde_instances.remove(id) is .Some(i) {
+            i.error = error
+            sn = (i.flags & APPCLASS_MONITOR) == 0u32 && !i.closing
+            t = i.tid
+            st.dde_instances.insert(id, move i)
+        }
+        User32CoreStateLease.put(move st)
+        (sn, t)
+    } else { (false, 0u32) }
+    if should_notify {
+        let b = std.bytes.Bytes.with_capacity(24u64)
+        b.push_u32_le(24u32)
+        b.push_u32_le(error)
+        b.push_u32_le(User32CoreHost.tick_ms())
+        b.push_u32_le(0u32)
+        b.push_u64_le(tid.cast_signed().to_i64().cast_unsigned())
+        let payload = std.bytes.Bytes.into_vec(move b)
+        let targets = User32CoreHost.win32u_dispatch_dde_error(payload.view_of())
+        let _ = dde_monitor_error_unlocked(targets.view_of(), payload.view_of())
+    }
+}
+
+priv fn dde_create_data_handle_unlocked(
+    id: u32,
+    src_va: u64,
+    count: u32,
+    offset: u32,
+    flags: u32,
+) -> User32CoreUnlockedResult needs { port_guest_mem.GuestMemSys, User32CoreHost, User32CoreStateLease } {
+    let owned: Option<bool> = if User32CoreStateLease.take() is .Some(st) {
+        let ok = dde_require_owned(mut st, id)
+        User32CoreStateLease.put(move st)
+        .Some(ok)
+    } else { .None }
+    let .Some(is_owned) = owned else { return .StateUnavailable }
+    if !is_owned { return .Handled(0u64) }
+    if (flags & (HDATA_APPOWNED ^ 0xFFFF_FFFFu32)) != 0u32 || (src_va != 0u64 && count > 0u32 && !guest_valid(src_va, count.to_u64(), false)) {
+        dde_data_error_unlocked(id, DMLERR_INVALIDPARAMETER)
+        return .Handled(0u64)
+    }
+    if dde_object_size(count, offset) is .Err(e) {
+        dde_data_error_unlocked(id, e)
+        return .Handled(0u64)
+    }
+    .Fallback
+}
+
 /// Dispatch callback-invoking DDEML exports without holding `User32CoreState`
 /// across guest `PFNCALLBACK` calls.
 pub fn try_dispatch_unlocked(
@@ -979,6 +1075,7 @@ pub fn try_dispatch_unlocked(
         12u32 => dde_client_txn_unlocked(a.rcx, low_u32(a.rdx), a.r8, a.r9, a.arg_u32(4u64), a.arg_u32(5u64), a.arg_u32(6u64), a.arg(7u64))
         14u32 => dde_connect_unlocked(low_u32(a.rcx), a.rdx, a.r8, a.r9)
         15u32 => dde_connect_list_unlocked(low_u32(a.rcx), a.rdx, a.r8, a.r9, a.arg(4u64))
+        16u32 => dde_create_data_handle_unlocked(low_u32(a.rcx), a.rdx, low_u32(a.r8), low_u32(a.r9), a.arg_u32(6u64))
         19u32 => .Handled(i32_to_u64(dde_disconnect_unlocked(a.rcx)))
         20u32 => dde_disconnect_list_unlocked(a.rcx)
         21u32 => dde_enable_callback_unlocked(low_u32(a.rcx), a.rdx, low_u32(a.r8))

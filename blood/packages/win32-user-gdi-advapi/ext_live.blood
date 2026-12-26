@@ -129,6 +129,7 @@ priv struct ClipboardEntry {
     guest_va: u64
     guest_alloc_len: u64
     dirty_va: bool
+    delayed: bool = false
 }
 
 // ---------------------------------------------------------------------------
@@ -1355,10 +1356,10 @@ priv fn is_clipboard_format_available_impl(ext: UgaBootExt, fmt: u32) -> u64 {
     if ext.clipboard_formats.contains(fmt) {
         return 1u64
     }
-    if (fmt == CF_TEXT || fmt == CF_OEMTEXT) && ext.clipboard_formats.contains(CF_UNICODETEXT) {
+    if (fmt == CF_TEXT || fmt == CF_OEMTEXT) && (ext.clipboard_formats.get_view(CF_UNICODETEXT) is .Some(e) && !e.delayed) {
         return 1u64
     }
-    if fmt == CF_UNICODETEXT && (ext.clipboard_formats.contains(CF_TEXT) || ext.clipboard_formats.contains(CF_OEMTEXT)) {
+    if fmt == CF_UNICODETEXT && ((ext.clipboard_formats.get_view(CF_TEXT) is .Some(e1) && !e1.delayed) || (ext.clipboard_formats.get_view(CF_OEMTEXT) is .Some(e2) && !e2.delayed)) {
         return 1u64
     }
     0u64
@@ -1374,6 +1375,10 @@ priv fn get_clipboard_data_impl(
     }
     flush_stale_clipboard_vas(mut ext)
     let .Some(ent) = ext.clipboard_formats.remove(fmt) else { return 0u64 }
+    if ent.delayed {
+        ext.clipboard_formats.insert(fmt, move ent)
+        return 0u64
+    }
     if ent.opaque_handle != 0u64 && ent.bytes.is_empty() {
         let h = ent.opaque_handle
         ext.clipboard_formats.insert(fmt, move ent)
@@ -1413,6 +1418,9 @@ priv fn set_clipboard_data_impl(
         return 0u64
     }
     if h_mem == 0u64 {
+        if fmt != 0u32 {
+            ext.clipboard_formats.insert(fmt, ClipboardEntry { bytes: [], opaque_handle: 0u64, guest_va: 0u64, guest_alloc_len: 0u64, dirty_va: false, delayed: true })
+        }
         return 0u64
     }
     flush_stale_clipboard_vas(mut ext)

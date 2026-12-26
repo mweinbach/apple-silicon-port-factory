@@ -8913,6 +8913,7 @@ priv fn dispatch_uga_create_window_ex(
     if hwnd == 0u64 {
         return .Continue { rax: 0u64 }
     }
+    uga_w25_on_window_created(h, hwnd)
     // Deliver `WM_NCCREATE`/`WM_CREATE` with `SLOT_UGA` released so guest
     // `WndProc` callbacks can freely invoke `Get/SetWindowLongPtr{A,W}` and
     // other `user32` APIs without hitting `BUSY`.
@@ -9096,10 +9097,10 @@ priv fn dispatch_uga_call(
         return .Continue { rax: res }
     }
     if id == win32_user_gdi_advapi.EXPORT_DEF_WINDOW_PROC_W {
-        return .Continue { rax: win32_user_gdi_advapi.def_window_proc_w(rcx, win32_user_gdi_advapi.low_u32(rdx), r8, r9) }
+        return .Continue { rax: uga_w25_def_wndproc(h, rcx, win32_user_gdi_advapi.low_u32(rdx), r8, r9, true) }
     }
     if id == win32_user_gdi_advapi.EXPORT_DEF_WINDOW_PROC_A {
-        return .Continue { rax: win32_user_gdi_advapi.def_window_proc_a(rcx, win32_user_gdi_advapi.low_u32(rdx), r8, r9) }
+        return .Continue { rax: uga_w25_def_wndproc(h, rcx, win32_user_gdi_advapi.low_u32(rdx), r8, r9, false) }
     }
     if id == win32_user_gdi_advapi.EXPORT_CALL_WINDOW_PROC_W {
         let a4 = make_uga_args(rcx, rdx, r8, r9, rsp).arg_u64(4)
@@ -9108,10 +9109,7 @@ priv fn dispatch_uga_call(
     if id == win32_user_gdi_advapi.EXPORT_SEND_MESSAGE_A
         || id == win32_user_gdi_advapi.EXPORT_SEND_MESSAGE_W
     {
-        let vp: u64 = with_uga_slot(h) { mut slot =>
-            if !slot.is_empty() { win32_user_gdi_advapi.effective_wndproc(slot[0], rcx) } else { 0u64 }
-        }
-        return .Continue { rax: if vp != 0u64 { win32_user_gdi_advapi.GuestWndProc.call(vp, rcx, win32_user_gdi_advapi.low_u32(rdx), r8, r9) } else { 0u64 } }
+        return .Continue { rax: uga_w25_send_message(h, rcx, win32_user_gdi_advapi.low_u32(rdx), r8, r9, id == win32_user_gdi_advapi.EXPORT_SEND_MESSAGE_W) }
     }
     if id == win32_user_gdi_advapi.EXPORT_CREATE_WINDOW_EX_W || id == win32_user_gdi_advapi.EXPORT_CREATE_WINDOW_EX_A {
         return dispatch_uga_create_window_ex(
@@ -9153,9 +9151,7 @@ priv fn dispatch_uga_call(
         let alertable = if (flags & 2u32) != 0u32 { 1u32 } else { 0u32 }
         if count == 0u32 {
             let tid = win32_user_gdi_advapi.current_tid()
-            if eff_mask != 0u32 && with_uga_slot(h, { mut slot =>
-                !slot.is_empty() && win32_user_gdi_advapi.has_queued_message_matching(slot[0].user32, tid, eff_mask)
-            }) {
+            if uga_w25_msg_wait_ready(h, tid, eff_mask, 0u32, wait_all) {
                 return .Continue { rax: 0u64 }
             }
             return match sleep_unlocked(h, if timeout > 10u32 { 10u32 } else { timeout }, alertable) {
@@ -9164,15 +9160,16 @@ priv fn dispatch_uga_call(
                         let _ = deliver_pending_apcs(h)
                         .Continue { rax: rc.to_u64() }
                     } else {
-                        let ready = eff_mask != 0u32 && with_uga_slot(h, { mut slot =>
-                            !slot.is_empty() && win32_user_gdi_advapi.has_queued_message_matching(slot[0].user32, tid, eff_mask)
-                        })
+                        let ready = uga_w25_msg_wait_ready(h, tid, eff_mask, 0u32, wait_all)
                         .Continue { rax: if ready { 0u64 } else { 258u64 } }
                     }
                 }
                 .Timeout => .Stop(.Fault { exit_code: EXIT_TIMEOUT, reason: "timeout in MsgWaitForMultipleObjectsEx" })
                 .Exiting => .Stop(.ThreadExit { code: 0u32 })
             }
+        }
+        if wait_all == 0u32 && eff_mask != 0u32 && uga_w25_msg_wait_ready(h, win32_user_gdi_advapi.current_tid(), eff_mask, count, 0u32) {
+            return .Continue { rax: count.to_u64() }
         }
         return match wait_multiple_unlocked(h, count, rdx, wait_all, timeout, alertable) {
             .Done(rc) => {

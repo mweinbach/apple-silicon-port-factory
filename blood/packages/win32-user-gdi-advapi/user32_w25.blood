@@ -6,10 +6,16 @@ namespace win32_user_gdi_advapi
 
 /// `SystemParametersInfo{A,W}` query for the Win64 `HIGHCONTRAST` struct.
 pub const SPI_GETHIGHCONTRAST: u32 = 0x0042u32
+/// `SystemParametersInfo{A,W}` query for the 8-byte `ANIMATIONINFO` struct.
+pub const SPI_GETANIMATION: u32 = 0x0048u32
 
 priv const HIGHCONTRAST_W64_SIZE: u64 = 16u64
+priv const ANIMATIONINFO_SIZE: u64 = 8u64
 priv const WS_CHILD_U32: u32 = 0x4000_0000u32
+priv const WS_MINIMIZE_U32: u32 = 0x2000_0000u32
 priv const WS_DISABLED_U32: u32 = 0x0800_0000u32
+priv const WS_EX_TOPMOST_U32: u32 = 0x0000_0008u32
+priv const SWP_NOZORDER_U32: u32 = 0x0004u32
 
 priv const GW_HWNDFIRST_U32: u32 = 0u32
 priv const GW_HWNDLAST_U32: u32 = 1u32
@@ -43,6 +49,32 @@ priv fn write_high_contrast(
     }
     let buf: [u8; 16] = [0u8; 16]
     buf[0] = 16u8
+    if !guest_write_exact(pv_param, buf) {
+        set_last_error(ERROR_INVALID_PARAMETER)
+        return WIN32_FALSE
+    }
+    WIN32_TRUE
+}
+
+/// Win32 `SystemParametersInfo{A,W}(SPI_GETANIMATION, ...)`.
+priv fn write_animation_info(
+    ui_param: u32,
+    pv_param: u64,
+) -> i32 needs { port_guest_mem.GuestMemSys } {
+    if pv_param == 0u64 || !checked_va_span(pv_param, ANIMATIONINFO_SIZE) {
+        set_last_error(ERROR_INVALID_PARAMETER)
+        return WIN32_FALSE
+    }
+    if ui_param != 0u32 && ui_param != ANIMATIONINFO_SIZE.to_u32() {
+        set_last_error(ERROR_INVALID_PARAMETER)
+        return WIN32_FALSE
+    }
+    let cb = (try port_guest_mem.rd_u32(pv_param)).ok() ?? 0u32
+    if cb != ANIMATIONINFO_SIZE.to_u32() {
+        set_last_error(ERROR_INVALID_PARAMETER)
+        return WIN32_FALSE
+    }
+    let buf: [u8; 8] = [8u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8]
     if !guest_write_exact(pv_param, buf) {
         set_last_error(ERROR_INVALID_PARAMETER)
         return WIN32_FALSE
@@ -262,10 +294,183 @@ priv fn u32_w25_get_dlg_item(
     0u64
 }
 
-/// True iff a `ShowWindow` command activates the window (excludes `SW_HIDE`,
-/// `SW_SHOWNOACTIVATE`, `SW_SHOWMINNOACTIVE`, and `SW_SHOWNA`).
+/// True iff a `ShowWindow` command activates the window.
 priv fn u32_w25_show_activates(cmd: u32) -> bool {
-    cmd != SW_HIDE && cmd != 4u32 && cmd != 7u32 && cmd != 8u32
+    cmd != SW_HIDE
+        && cmd != 4u32
+        && cmd != SW_MINIMIZE
+        && cmd != SW_SHOWMINNOACTIVE
+        && cmd != 8u32
+        && cmd != SW_FORCEMINIMIZE
+}
+
+priv fn u32_w25_is_minimize_cmd(cmd: u32) -> bool {
+    cmd == SW_SHOWMINIMIZED || cmd == SW_MINIMIZE || cmd == SW_SHOWMINNOACTIVE || cmd == SW_FORCEMINIMIZE
+}
+
+priv fn u32_w25_is_minimized(state: UserGdiAdvapiState, hwnd: u64) -> bool {
+    match state.ext.show_cmd.lookup(hwnd) {
+        .Some(c) => u32_w25_is_minimize_cmd(c)
+        .None => (effective_window_style(state, hwnd) & WS_MINIMIZE_U32) != 0u32
+    }
+}
+
+priv fn u32_w25_effective_ex_style(state: UserGdiAdvapiState, hwnd: u64) -> u32 {
+    state.ext.ex_style_ov.lookup(hwnd)
+        ?? (match state.user32.get_window(hwnd) { .Some(w) => w.ex_style, .None => 0u32 })
+}
+
+priv fn u32_w25_set_ex_style_bit(mut state: UserGdiAdvapiState, hwnd: u64, bit: u32, on: bool) {
+    let cur = u32_w25_effective_ex_style(state, hwnd)
+    let next = if on { cur | bit } else { cur & (0xFFFF_FFFFu32 ^ bit) }
+    state.ext.ex_style_ov.insert(hwnd, next)
+}
+
+priv fn u32_w25_find_next_activate(state: UserGdiAdvapiState, exclude: u64) -> u64 {
+    let hwnds = state.user32.live_hwnds.view_of()
+    let i = hwnds.len()
+    while i > 0u64 {
+        i -= 1u64
+        let h = hwnds[i]
+        if h == exclude { continue }
+        let is_top = match state.user32.get_window(h) {
+            .Some(w) => !w.is_message_only && (effective_window_style(state, h) & WS_CHILD_U32) == 0u32
+            .None => false
+        }
+        if is_top && u32_w25_is_visible(state, h) && u32_w25_is_enabled(state, h) && !u32_w25_is_minimized(state, h) {
+            return h
+        }
+    }
+    0u64
+}
+
+priv fn u32_w25_show_window(mut state: UserGdiAdvapiState, hwnd: u64, cmd: u32) -> u64 {
+    let was_vis = match state.ext.show_cmd.lookup(hwnd) {
+        .Some(prev) => prev != SW_HIDE
+        .None => match state.user32.get_window(hwnd) {
+            .Some(w) => (w.style & WS_VISIBLE) != 0u32
+            .None => return 0u64
+        }
+    }
+    state.ext.show_cmd.insert(hwnd, cmd)
+    u32_w25_set_style_bit(mut state, hwnd, WS_VISIBLE, cmd != SW_HIDE)
+    let is_min = u32_w25_is_minimize_cmd(cmd)
+    u32_w25_set_style_bit(mut state, hwnd, WS_MINIMIZE_U32, is_min)
+    if cmd == 3u32 {
+        u32_w25_set_style_bit(mut state, hwnd, 0x0100_0000u32, true)
+    } else if cmd == 1u32 || cmd == 9u32 || is_min {
+        u32_w25_set_style_bit(mut state, hwnd, 0x0100_0000u32, false)
+    }
+    if cmd == SW_HIDE || cmd == SW_MINIMIZE || cmd == SW_SHOWMINNOACTIVE || cmd == SW_FORCEMINIMIZE {
+        if state.ext.fg_hwnd == hwnd {
+            let nxt = u32_w25_find_next_activate(state, hwnd)
+            state.ext.fg_hwnd = nxt
+            state.ext.focus_hwnd = nxt
+        }
+    } else if u32_w25_show_activates(cmd) && !u32_w25_is_minimize_cmd(cmd) {
+        state.ext.fg_hwnd = hwnd
+        state.ext.focus_hwnd = hwnd
+    }
+    push_host_win_op(mut state.ext, .ShowWindow { hwnd, cmd, visible: cmd != SW_HIDE })
+    if was_vis { 1u64 } else { 0u64 }
+}
+
+priv fn u32_w25_reorder_zorder(mut state: UserGdiAdvapiState, hwnd: u64, insert_after: u64) {
+    let info: Option<(bool, bool)> = match state.user32.get_window(hwnd) {
+        .Some(w) => .Some((w.is_message_only, (effective_window_style(state, hwnd) & WS_CHILD_U32) != 0u32))
+        .None => .None
+    }
+    let .Some((is_msg, is_child)) = info else { return }
+    let oldest_is_top = is_msg || is_child
+    let is_topmost_cmd = insert_after == std.u64.MAX || insert_after == 0xFFFF_FFFFu64
+    let is_notopmost_cmd = insert_after == (std.u64.MAX - 1u64) || insert_after == 0xFFFF_FFFEu64
+    if is_topmost_cmd {
+        u32_w25_set_ex_style_bit(mut state, hwnd, WS_EX_TOPMOST_U32, true)
+    } else if is_notopmost_cmd || insert_after == 1u64 {
+        u32_w25_set_ex_style_bit(mut state, hwnd, WS_EX_TOPMOST_U32, false)
+    }
+    let rest: Vec<u64> = []
+    let found = false
+    for h in state.user32.live_hwnds.view_of() {
+        if h == hwnd { found = true } else { rest.push(h) }
+    }
+    if !found { return }
+    let to_top = insert_after == 0u64 || is_topmost_cmd || is_notopmost_cmd
+    let to_bottom = insert_after == 1u64
+    let out: Vec<u64> = Vec.with_capacity(rest.len() + 1u64)
+    let placed = false
+    if to_top {
+        let my_tm = (u32_w25_effective_ex_style(state, hwnd) & WS_EX_TOPMOST_U32) != 0u32
+        if oldest_is_top {
+            for h in rest.view_of() {
+                if !placed && (is_topmost_cmd || my_tm || (u32_w25_effective_ex_style(state, h) & WS_EX_TOPMOST_U32) == 0u32) {
+                    out.push(hwnd)
+                    placed = true
+                }
+                out.push(h)
+            }
+        } else {
+            for h in rest.view_of() {
+                if !placed && !is_topmost_cmd && !my_tm && (u32_w25_effective_ex_style(state, h) & WS_EX_TOPMOST_U32) != 0u32 {
+                    out.push(hwnd)
+                    placed = true
+                }
+                out.push(h)
+            }
+        }
+    } else if to_bottom {
+        if oldest_is_top {
+            for h in rest.view_of() { out.push(h) }
+            out.push(hwnd)
+            placed = true
+        } else {
+            out.push(hwnd)
+            for h in rest.view_of() { out.push(h) }
+            placed = true
+        }
+    } else {
+        for h in rest.view_of() {
+            if !placed && !oldest_is_top && h == insert_after {
+                out.push(hwnd)
+                placed = true
+            }
+            out.push(h)
+            if !placed && oldest_is_top && h == insert_after {
+                out.push(hwnd)
+                placed = true
+            }
+        }
+    }
+    if !placed { out.push(hwnd) }
+    state.user32.live_hwnds = move out
+}
+
+priv fn u32_w25_set_owner_long(
+    mut state: UserGdiAdvapiState,
+    hwnd: u64,
+    new_owner: u64,
+) -> u64 needs { port_guest_mem.GuestMemSys } {
+    let target = if new_owner == HWND_DESKTOP_PSEUDO { 0u64 } else { new_owner }
+    if target != 0u64 && target != HWND_MESSAGE && !state.user32.is_live_window(target) {
+        set_last_error(ERROR_INVALID_WINDOW_HANDLE)
+        return 0u64
+    }
+    let is_child = (effective_window_style(state, hwnd) & WS_CHILD_U32) != 0u32
+    if is_child {
+        let (ok, old_p, err) = t4_set_parent(mut state, hwnd, target)
+        if !ok { set_last_error(err); return 0u64 }
+        return old_p
+    }
+    if target == hwnd || (target != 0u64 && u32_w25_owned_by(state, target, hwnd)) {
+        set_last_error(ERROR_INVALID_PARAMETER)
+        return 0u64
+    }
+    let .Some(raw) = untag_handle(hwnd, HWND_HANDLE_TAG) else { return 0u64 }
+    let prev = u32_w25_owner(state, hwnd)
+    let _ = state.user32.windows.get_mut(raw) { (mut w: WindowRecord) -> () =>
+        w.parent = target
+    }
+    prev
 }
 
 /// Update `WS_VISIBLE` or `WS_DISABLED` inside `state.ext.style_ov`.

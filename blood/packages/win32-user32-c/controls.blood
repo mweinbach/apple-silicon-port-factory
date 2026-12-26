@@ -389,6 +389,12 @@ priv fn paint_static(mut s: User32CState, h: u64, c: PaintCanvas) needs { port_g
         owner_draw(mut s, h, ODT_STATIC, 0u32, if w.enabled { 0u32 } else { ODS_DISABLED }, c.dc, r, 0u64)
         return
     }
+    paint_static_non_owner(h, c, w, st, brush)
+}
+
+priv fn paint_static_non_owner(h: u64, c: PaintCanvas, w: WindowSnapshot, st: StaticState, brush: u64) needs { port_guest_mem.GuestMemSys, User32CHost } {
+    let kind = w.style & SS_TYPEMASK
+    let r = c.client
     if kind >= SS_BLACKRECT && kind <= SS_WHITEFRAME {
         let idx = match (kind - SS_BLACKRECT) % 3u32 {
             0u32 => 21i32
@@ -480,7 +486,6 @@ priv fn paint_button(mut s: User32CState, h: u64, c: PaintCanvas) needs { port_g
     let check = is_check_kind(kind)
     let group = kind == BS_GROUPBOX
     let push = !group && (!check || (w.style & BS_PUSHLIKE) != 0u32)
-    let right = (w.exstyle & WS_EX_RIGHT) != 0u32
     let .Some(brush) = prepare_paint(h, c, st.font, if push { WM_CTLCOLORBTN } else { WM_CTLCOLORSTATIC }) else { return }
     let focused = (st.other_bits & BST_FOCUS.to_u16()) != 0u16
     if kind == BS_OWNERDRAW {
@@ -488,6 +493,16 @@ priv fn paint_button(mut s: User32CState, h: u64, c: PaintCanvas) needs { port_g
         owner_draw(mut s, h, ODT_BUTTON, 0u32, fl, c.dc, c.client, 0u64)
         return
     }
+    paint_button_non_owner(h, c, w, st, brush)
+}
+
+priv fn paint_button_non_owner(h: u64, c: PaintCanvas, w: WindowSnapshot, st: ButtonState, brush: u64) needs { User32CHost } {
+    let kind = w.style & BS_TYPEMASK
+    let check = is_check_kind(kind)
+    let group = kind == BS_GROUPBOX
+    let push = !group && (!check || (w.style & BS_PUSHLIKE) != 0u32)
+    let right = (w.exstyle & WS_EX_RIGHT) != 0u32
+    let focused = (st.other_bits & BST_FOCUS.to_u16()) != 0u16
     let flags = button_format(w.style, push, right)
     let frame: u32 = if w.enabled { 0u32 } else { 0x100u32 }
     if st.pushed { frame = frame | 0x200u32 }
