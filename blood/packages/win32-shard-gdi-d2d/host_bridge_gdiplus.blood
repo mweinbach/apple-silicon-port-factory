@@ -345,7 +345,8 @@ priv layer WaveGdiplusCoreHost(
             .Some((rid, _)) => gd_lo32(rid)
             .None => 0u32
         }
-        provide { WaveGdiplusCHost } {
+        let sh_c = sh.share()
+        provide { WaveGdiplusCHost(move sh_c) } {
             sh.with { tbl =>
                 match tbl.try_claim<Vec<win32_gdiplus_c.GdiplusCState>>(SLOT_GDIPLUS_C) {
                     .Claimed { lease, value } => {
@@ -391,7 +392,8 @@ priv layer WaveGdiplusCoreHost(
         rid: u32, kind: u32, b: win32_gdiplus_core.GpRectF, xr: f32, yr: f32, lx: i32, ly: i32, fl: u32,
     ) -> win32_gdiplus_core.HostStatusHandle {
         let cb = win32_gdiplus_c.GpRectF { x: b.x, y: b.y, width: b.width, height: b.height }
-        let res = provide { WaveGdiplusCHost } {
+        let sh_c = sh.share()
+        let res = provide { WaveGdiplusCHost(move sh_c) } {
             sh.with { tbl =>
                 match tbl.try_claim<Vec<win32_gdiplus_c.GdiplusCState>>(SLOT_GDIPLUS_C) {
                     .Claimed { lease, value } => {
@@ -414,7 +416,8 @@ priv layer WaveGdiplusCoreHost(
     }
 
     fn metafile_finish_recording(handle: u64, move bytes: Vec<u8>) -> u32 {
-        let st = provide { WaveGdiplusCHost } {
+        let sh_c = sh.share()
+        let st = provide { WaveGdiplusCHost(move sh_c) } {
             sh.with { tbl =>
                 match tbl.try_claim<Vec<win32_gdiplus_c.GdiplusCState>>(SLOT_GDIPLUS_C) {
                     .Claimed { lease, value } => {
@@ -435,7 +438,8 @@ priv layer WaveGdiplusCoreHost(
     }
 
     fn metafile_load(move bytes: Vec<u8>) -> win32_gdiplus_core.HostStatusHandle {
-        provide { WaveGdiplusCHost } {
+        let sh_c = sh.share()
+        provide { WaveGdiplusCHost(move sh_c) } {
             sh.with { tbl =>
                 match tbl.try_claim<Vec<win32_gdiplus_c.GdiplusCState>>(SLOT_GDIPLUS_C) {
                     .Claimed { lease, value } => {
@@ -553,8 +557,8 @@ priv layer WaveGdiplusCoreHost(
             .None => .Err(win32_gdiplus_core.STATUS_INVALID_PARAMETER)
         }
     }
-    fn outline_alternate_contours(_path: win32_gdiplus_core.GpPathData) -> win32_gdiplus_core.HostPathResult {
-        .Err(win32_gdiplus_core.STATUS_NOT_IMPLEMENTED)
+    fn outline_alternate_contours(path: win32_gdiplus_core.GpPathData) -> win32_gdiplus_core.HostPathResult {
+        gd_v3_outline_alternate_contours(sh, path)
     }
 
     fn gdi_get_object_type(h: u64) -> u32 { gd_gdi_get_object_type(h) }
@@ -825,10 +829,13 @@ priv layer WaveGdiplusCoreHost(
 // 2. `WaveGdiplusCHost` (`win32_gdiplus_c`, slot `0x32`)
 // ---------------------------------------------------------------------------
 
-priv layer WaveGdiplusCHost: win32_gdiplus_c.GdiplusCHost needs {
+priv layer WaveGdiplusCHost(
+    move sh: std.sync.Shared<port_wave_abi.ShardPkgTable>,
+): win32_gdiplus_c.GdiplusCHost needs {
     port_guest_mem.GuestMemSys,
     port_wave_abi.WaveHostSys,
 } {
+    defer port_wave_abi.shared_table_release(move sh)
     fn is_initialized() -> bool { gd_gdip_is_init(GPC_SELF_SLOT) }
     fn probe_guest(addr: u64, len: u64, write: bool) -> Option<bool> { .Some(gd_probe(addr, len, write)) }
     fn alloc_handle(kind: u32) -> Option<u64> { gd_gdip_alloc_handle(GPC_SELF_SLOT, kind) }
@@ -845,8 +852,8 @@ priv layer WaveGdiplusCHost: win32_gdiplus_c.GdiplusCHost needs {
         gd_gdip_set_matrix(GPC_SELF_SLOT, h, [m.m0, m.m1, m.m2, m.m3, m.m4, m.m5]) == 0u32
     }
 
-    fn path_get(_h: u64) -> Option<win32_gdiplus_c.PathSnapshot> { .None }
-    fn path_set(_h: u64, _snap: win32_gdiplus_c.PathSnapshot) -> bool { false }
+    fn path_get(h: u64) -> Option<win32_gdiplus_c.PathSnapshot> { gd_v3_c_path_get(h) }
+    fn path_set(h: u64, snap: win32_gdiplus_c.PathSnapshot) -> bool { gd_v3_c_path_set(h, snap) }
     fn path_create(snap: win32_gdiplus_c.PathSnapshot) -> Option<u64> {
         let n = snap.xs_bits.len()
         if n != snap.ys_bits.len() || n != snap.types.len() { return .None }
@@ -894,8 +901,8 @@ priv layer WaveGdiplusCHost: win32_gdiplus_c.GdiplusCHost needs {
         if st == 0u32 { .Some(h) } else { .None }
     }
     fn brush_clone_external(h: u64) -> Option<u64> { gd_w2f_brush_clone_external(h) }
-    fn brush_external_is_invertible(_h: u64) -> Option<bool> { .None }
-    fn brush_sample_external(_h: u64, _x_bits: u32, _y_bits: u32) -> u32 { 0u32 }
+    fn brush_external_is_invertible(h: u64) -> Option<bool> { gd_v3_brush_ext_invertible(sh, h) }
+    fn brush_sample_external(h: u64, x_bits: u32, y_bits: u32) -> u32 { gd_v3_brush_ext_sample(sh, h, x_bits, y_bits) }
 
     fn pen_get_base(h: u64) -> Option<win32_gdiplus_c.PenBaseInfo> {
         if h == 0u64 { return .None }
@@ -1043,8 +1050,8 @@ priv layer WaveGdiplusCHost: win32_gdiplus_c.GdiplusCHost needs {
     }
     fn image_get_encoded_source(_h: u64) -> Option<win32_gdiplus_c.EncodedImageSource> { .None }
     fn image_render_metafile(_h: u64, _w: u32, _h_px: u32, _fmt: i32, _cb: u64, _d: u64) -> Result<u64, u32> { .Err(win32_gdiplus_c.GP_NOT_IMPLEMENTED) }
-    fn image_attr_get_effects(_h: u64, _at: u32) -> Result<Option<win32_gdiplus_c.ColorAdjustEffects>, u32> { .Err(win32_gdiplus_c.GP_NOT_IMPLEMENTED) }
-    fn image_attr_apply_pixels(_h: u64, _at: u32, _px: [u32]) -> Option<Vec<u32>> { .None }
+    fn image_attr_get_effects(h: u64, at: u32) -> Result<Option<win32_gdiplus_c.ColorAdjustEffects>, u32> { gd_v3_image_attr_get_effects(sh, h, at) }
+    fn image_attr_apply_pixels(h: u64, at: u32, px: [u32]) -> Option<Vec<u32>> { gd_v3_image_attr_apply_pixels(sh, h, at, px) }
 
     fn graphics_get_info(h: u64) -> Option<win32_gdiplus_c.GraphicsInfo> {
         let g = gd_gdip_read_graphics_raw(GPC_SELF_SLOT, h)?
@@ -1109,9 +1116,11 @@ priv layer WaveGdiplusCHost: win32_gdiplus_c.GdiplusCHost needs {
             .None => win32_gdiplus_c.GP_NOT_IMPLEMENTED
         }
     }
-    fn graphics_record_fill_path(_h: u64, _bh: u64, _fm: u32, _x: [u32], _y: [u32], _t: [u8]) -> u32 { win32_gdiplus_c.GP_NOT_IMPLEMENTED }
-    fn graphics_record_image_points(_h: u64, _w: u32, _hp: u32, _px: [u32], _p0: win32_gdiplus_c.GpPointF, _p1: win32_gdiplus_c.GpPointF, _p2: win32_gdiplus_c.GpPointF, _s: win32_gdiplus_c.GpRectF) -> u32 { win32_gdiplus_c.GP_NOT_IMPLEMENTED }
-    fn graphics_recording_frame_bounds(_h: u64) -> Option<win32_gdiplus_c.GdiRect> { .None }
+    fn graphics_record_fill_path(h: u64, bh: u64, fm: u32, x: [u32], y: [u32], t: [u8]) -> u32 { gd_v3_record_fill_path(sh, h, bh, fm, x, y, t) }
+    fn graphics_record_image_points(h: u64, w: u32, hp: u32, px: [u32], p0: win32_gdiplus_c.GpPointF, p1: win32_gdiplus_c.GpPointF, p2: win32_gdiplus_c.GpPointF, s: win32_gdiplus_c.GpRectF) -> u32 {
+        gd_v3_record_image_points(sh, GPC_SELF_SLOT, h, w, hp, px, p0.x, p0.y, p1.x, p1.y, p2.x, p2.y, s.x, s.y, s.width, s.height)
+    }
+    fn graphics_recording_frame_bounds(h: u64) -> Option<win32_gdiplus_c.GdiRect> { gd_v3_recording_frame_bounds_c(sh, h) }
     fn graphics_plot_hdc_pixel(hdc: u64, x: i32, y: i32, argb: u32, _replace: bool) -> bool {
         let r = (argb >> 16u32) & 0xFFu32
         let g = (argb >> 8u32) & 0xFFu32
@@ -1120,7 +1129,7 @@ priv layer WaveGdiplusCHost: win32_gdiplus_c.GdiplusCHost needs {
         let a: [u64; 4] = [hdc, gd_i32_u64(x), gd_i32_u64(y), cref.to_u64()]
         gd_lo32(gd_call_dll("gdi32.dll", "SetPixel", a) ?? 0xFFFF_FFFFu64) != 0xFFFF_FFFFu32
     }
-    fn normalize_path(_segs: [win32_gdiplus_c.NormPathSeg], _alt: bool) -> Result<Vec<win32_gdiplus_c.NormPathSeg>, u32> { .Err(win32_gdiplus_c.GP_NOT_IMPLEMENTED) }
+    fn normalize_path(segs: [win32_gdiplus_c.NormPathSeg], alt: bool) -> Result<Vec<win32_gdiplus_c.NormPathSeg>, u32> { gd_v3_normalize_path(segs, alt) }
 
     fn gdi_get_object_type(h: u64) -> u32 { gd_gdi_get_object_type(h) }
     fn gdi_get_device_caps(hdc: u64, index: i32) -> i32 { gd_gdi_get_device_caps(hdc, index) }
@@ -1305,9 +1314,9 @@ priv layer WaveGdiplusCHost: win32_gdiplus_c.GdiplusCHost needs {
         win32_gdiplus_c.EmfToWmfResult { count: cnt, bytes: move bytes }
     }
     fn gdi_measure_wmf_text(
-        _f: Option<Vec<u8>>, _mf: u32, _ra: i32, _ce: i32, _be: i32, _bc: i32, _nm: bool, _b: [u8], _hew: bool,
+        f: Option<Vec<u8>>, mf: u32, _ra: i32, ce: i32, be: i32, bc: i32, nm: bool, b: [u8], hew: bool,
     ) -> Result<win32_gdiplus_c.MeasuredTextInfo, u32> {
-        .Err(win32_gdiplus_c.GP_NOT_IMPLEMENTED)
+        gd_v3_measure_wmf_text(f, mf, ce, be, bc, nm, b, hew)
     }
     fn nls_get_acp() -> u32 { gd_nls_get_cp(0u64, 65001u32) }
     fn nls_is_dbcs_lead_byte(cp: u32, b: u8) -> bool {

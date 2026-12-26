@@ -1,0 +1,1410 @@
+// SPDX-License-Identifier: MIT OR Apache-2.0
+/// Wave 3 CoreText / CoreGraphics / ICM / ICU / Uniscribe host-bridge helpers
+/// for `win32_shard_win32u` (`WaveGdi32AHost` and `WaveGdi32BHost`), backed by
+/// `WAVE_OP_CORETEXT_FONT_OP` (`0x0D09`).
+///
+/// Reserved shared-handle `kind` IDs lie strictly inside
+/// `0x5732_2040..=0x5732_20FF`. Zero `0x04 -> 0x04` self-calls; zero `provide`
+/// inside `sh.with`; zero raw hex in `0x1701..0x1703`; zero `str[a..b]`.
+namespace win32_shard_win32u
+
+// Reserved `wwin32u` Wave 3 shared-handle kind IDs (`0x5732_2040..=0x5732_20FF`).
+priv const WB_SHK_V3_FONT_DESIGN: u64 = 0x5732_2040u64
+
+priv const WB_OBJ_FONT: u32 = 6u32
+priv const WB_OBJ_BITMAP: u32 = 7u32
+
+// Snapshot of `Gdi32AState` DC/font/bitmap state captured before entering
+// `dispatch_body_gdi32_a` so `WaveGdi32AHost.font_*` never re-claims `0x04`.
+priv struct WbGdiASnap {
+    hdc: u64 = 0u64
+    hfont: u64 = 0u64
+    has_font: bool = false
+    font: win32_gdi32_b.FontData = win32_gdi32_b.FontData {}
+    display_src: Option<u32> = .None
+    text_color: u32 = 0u32
+    bk_color: u32 = 0x00FF_FFFFu32
+    bk_mode: i32 = 2i32
+    text_align: u32 = 0u32
+    cur_x: i32 = 0i32
+    cur_y: i32 = 0i32
+    hbitmap: u64 = 0u64
+    has_internal_bm: bool = false
+    bm_w: i32 = 0i32
+    bm_h: i32 = 0i32
+}
+
+priv struct WbPendingTextBlit {
+    hdc: u64
+    hbm: u64
+    cl: i32
+    ct: i32
+    cr: i32
+    cb: i32
+    colorref: u32
+    mask: Vec<u8>
+    update_cp: bool
+    new_x: i32
+    new_y: i32
+}
+
+// ---- Wire RPC & LE decode helpers ----
+
+priv fn wb_v3_ct_call(
+    subop: u64,
+    args: [u64],
+    in_data: [u8],
+    mut out_buf: [u8],
+    mut rep: port_wave_abi.WaveHostRep,
+) -> i32 needs { port_guest_mem.GuestMemSys, port_wave_abi.WaveHostSys } {
+    let req = port_wave_abi.WaveHostReq.for_op(port_wave_abi.WAVE_OP_CORETEXT_FONT_OP)
+    req.subop = subop
+    let n = args.len()
+    req.nargs = n.to_u32()
+    if n > 0u64 { req.a0 = args[0u64] }
+    if n > 1u64 { req.a1 = args[1u64] }
+    if n > 2u64 { req.a2 = args[2u64] }
+    if n > 3u64 { req.a3 = args[3u64] }
+    if n > 4u64 { req.a4 = args[4u64] }
+    if n > 5u64 { req.a5 = args[5u64] }
+    if n > 6u64 { req.a6 = args[6u64] }
+    if n > 7u64 { req.a7 = args[7u64] }
+    port_wave_abi.host_call_bufs(mut req, mut rep, in_data, mut out_buf)
+}
+
+priv fn wb_v3_ct_buf(
+    subop: u64,
+    args: [u64],
+    in_data: [u8],
+    init_cap: u64,
+    mut rep: port_wave_abi.WaveHostRep,
+) -> (i32, Vec<u8>) needs { port_guest_mem.GuestMemSys, port_wave_abi.WaveHostSys } {
+    let cap = std.num.clamp(init_cap, 16u64, WB_MAX_IO_BUF)
+    for _ in 0u64..2u64 {
+        let buf = Vec.zeroed_u8(cap)
+        let rc = wb_v3_ct_call(subop, args, in_data, mut buf.view_of_mut(), mut rep)
+        let need = rep.out_len.to_u64()
+        if rc == port_wave_abi.WAVE_HOST_OK {
+            if need <= buf.len() { return (rc, buf.slice(0u64, need)) }
+            return (port_wave_abi.WAVE_HOST_INVALID_ARG, [])
+        }
+        if rc != port_wave_abi.WAVE_HOST_BUFFER_TOO_SMALL || need <= cap || need > WB_MAX_IO_BUF {
+            return (rc, [])
+        }
+        cap = need
+    }
+    (port_wave_abi.WAVE_HOST_BUFFER_TOO_SMALL, [])
+}
+
+priv fn wb_v3_u16(b: [u8], o: u64) -> Option<u16> {
+    if o + 2u64 > b.len() { return .None }
+    .Some(b[o].to_u16() | (b[o + 1u64].to_u16() << 8u16))
+}
+
+priv fn wb_v3_u32(b: [u8], o: u64) -> Option<u32> {
+    wb_w2f_rd_u32_le(b, o)
+}
+
+priv fn wb_v3_i32(b: [u8], o: u64) -> Option<i32> {
+    .Some(wb_w2f_rd_u32_le(b, o)?.cast_signed())
+}
+
+priv fn wb_v3_u64(b: [u8], o: u64) -> Option<u64> {
+    wb_w2f_rd_u64_le(b, o)
+}
+
+priv fn wb_v3_lp_str(b: [u8], mut pos: u64) -> Option<str> {
+    let n = wb_v3_u32(b, pos)?.to_u64()
+    pos += 4u64
+    if n > b.len() - pos { return .None }
+    let sl = Vec.with_capacity<u8>(n)
+    for i in 0u64..n { sl.push(b[pos + i]) }
+    pos += n
+    .Some((try std.text.from_utf8(sl)).ok() ?? "")
+}
+
+priv fn wb_v3_push_font(mut b: std.bytes.Bytes, f: win32_gdi32_b.FontData) {
+    b.push_u32_le(f.height.cast_unsigned())
+    b.push_u32_le(f.width.cast_unsigned())
+    b.push_u32_le(f.weight.cast_unsigned())
+    b.push_byte(f.italic)
+    b.push_byte(f.pitch_and_family)
+    b.push_byte(f.underline)
+    b.push_byte(f.strike_out)
+    b.push_byte(f.charset)
+    b.push_u64_le(f.private_host_token)
+    b.push_u64_le(f.private_face_index)
+    let dn = std.num.min(f.design.len(), 16u64)
+    b.push_u32_le(dn.to_u32())
+    for i in 0u64..dn { b.push_u32_le(f.design[i].cast_unsigned()) }
+    let fb = std.bytes.of_str(f.face)
+    b.push_u32_le(fb.len().to_u32())
+    b.push_bytes(fb.view_of())
+}
+
+priv fn wb_v3_u16_to_utf8(units: [u16]) -> str {
+    let b = std.bytes.Bytes.with_capacity(units.len() * 2u64)
+    let i: u64 = 0u64
+    while i < units.len() {
+        let u0 = units[i].to_u32()
+        i += 1u64
+        let cp = if u0 >= 0xD800u32 && u0 <= 0xDBFFu32 && i < units.len() {
+            let u1 = units[i].to_u32()
+            if u1 >= 0xDC00u32 && u1 <= 0xDFFFu32 {
+                i += 1u64
+                0x10000u32 + ((u0 - 0xD800u32) << 10u32) + (u1 - 0xDC00u32)
+            } else { 0xFFFDu32 }
+        } else if u0 >= 0xDC00u32 && u0 <= 0xDFFFu32 {
+            0xFFFDu32
+        } else { u0 }
+        if cp < 0x80u32 {
+            b.push_byte(cp.to_u8())
+        } else if cp < 0x800u32 {
+            b.push_byte((0xC0u32 | (cp >> 6u32)).to_u8())
+            b.push_byte((0x80u32 | (cp & 0x3Fu32)).to_u8())
+        } else if cp < 0x10000u32 {
+            b.push_byte((0xE0u32 | (cp >> 12u32)).to_u8())
+            b.push_byte((0x80u32 | ((cp >> 6u32) & 0x3Fu32)).to_u8())
+            b.push_byte((0x80u32 | (cp & 0x3Fu32)).to_u8())
+        } else {
+            b.push_byte((0xF0u32 | (cp >> 18u32)).to_u8())
+            b.push_byte((0x80u32 | ((cp >> 12u32) & 0x3Fu32)).to_u8())
+            b.push_byte((0x80u32 | ((cp >> 6u32) & 0x3Fu32)).to_u8())
+            b.push_byte((0x80u32 | (cp & 0x3Fu32)).to_u8())
+        }
+    }
+    (try b.to_str()).ok() ?? ""
+}
+
+// ---- `FONT_DESIGN` side-table (`0x5732_2040`) ----
+
+priv fn wb_v3_font_set_design(
+    sh: std.sync.Shared<port_wave_abi.ShardPkgTable>,
+    hfont: u64,
+    design: [i32],
+) -> bool needs { port_guest_mem.GuestMemSys, port_wave_abi.WaveHostSys } {
+    if hfont == 0u64 || design.len() > 16u64 { return false }
+    let exists = sh.with { tbl =>
+        match tbl.claim<Vec<win32_gdi32_a.Gdi32AState>>(SLOT_GDI32_A, WB_SIB_TIMEOUT_NS) {
+            .Claimed { lease, value } => {
+                let ok = !value.is_empty() && value[0u64].fonts.contains(hfont)
+                tbl.release<Vec<win32_gdi32_a.Gdi32AState>>(SLOT_GDI32_A, move lease, move value)
+                ok
+            }
+            .Invalid | .Reentrant | .Contended => false
+        }
+    }
+    if !exists { return false }
+    let b = std.bytes.Bytes.with_capacity(4u64 + design.len() * 4u64)
+    b.push_u32_le(design.len().to_u32())
+    for i in 0u64..design.len() { b.push_u32_le(design[i].cast_unsigned()) }
+    let v = std.bytes.Bytes.into_vec(move b)
+    wb_shared_reg_extra_le(WB_SHK_V3_FONT_DESIGN, hfont, design.len(), 0u64, v.view_of())
+}
+
+priv fn wb_v3_release_gdi_a_host(
+    move sh: std.sync.Shared<port_wave_abi.ShardPkgTable>,
+    move pending: std.sync.Shared<std.sync.Mutex<Vec<WbPendingTextBlit>>>,
+) {
+    std.sync.Shared.release_mutex(move pending)
+    port_wave_abi.shared_table_release(move sh)
+}
+
+priv fn wb_v3_attach_design(hfont: u64, mut f: win32_gdi32_b.FontData) needs {
+    port_guest_mem.GuestMemSys,
+    port_wave_abi.WaveHostSys,
+} {
+    if hfont != 0u64 {
+        if wb_shared_lookup_extra_le(WB_SHK_V3_FONT_DESIGN, hfont) is .Some((_, _, raw)) {
+            let rb = raw.view_of()
+            if wb_v3_u32(rb, 0u64) is .Some(cnt_u) {
+                let cnt = std.num.min(cnt_u.to_u64(), 16u64)
+                if 4u64 + cnt * 4u64 <= rb.len() {
+                    let dv: Vec<i32> = Vec.with_capacity(cnt)
+                    for i in 0u64..cnt { dv.push(wb_v3_i32(rb, 4u64 + i * 4u64) ?? 0i32) }
+                    f.design = move dv
+                }
+            }
+        }
+    }
+}
+
+priv fn wb_v3_font_clear_design(hfont: u64) needs { port_guest_mem.GuestMemSys, port_wave_abi.WaveHostSys } {
+    if hfont != 0u64 { wb_shared_remove_le(WB_SHK_V3_FONT_DESIGN, hfont) }
+}
+
+// ---- `WaveGdi32AHost` snapshot & `0x04`-free `font_*` helpers ----
+
+priv fn wb_v3_capture_gdi_a_snap(st: win32_gdi32_a.Gdi32AState, hdc: u64) -> WbGdiASnap {
+    let snap = WbGdiASnap {}
+    if hdc == 0u64 || st.destroyed { return move snap }
+    let .Some(dc) = st.dcs.get_view(hdc) else { return move snap }
+    snap.hdc = hdc
+    snap.hfont = dc.state.font
+    snap.display_src = dc.display_source
+    snap.text_color = dc.state.text_color
+    snap.bk_color = dc.state.bk_color
+    snap.bk_mode = dc.state.bk_mode
+    snap.text_align = dc.state.text_align
+    snap.cur_x = dc.state.current_pos.x
+    snap.cur_y = dc.state.current_pos.y
+    snap.hbitmap = dc.state.bitmap
+    if win32_gdi32_a.stock_index(dc.state.font) is .Some(idx) {
+        if win32_gdi32_a.stock_font(idx) is .Some(sf) {
+            snap.font = sib_gdi_a_conv_font(sf)
+            snap.has_font = true
+        }
+    } else if st.fonts.get_view(dc.state.font) is .Some(fd) {
+        snap.font = sib_gdi_a_conv_font(fd)
+        snap.has_font = true
+    }
+    if st.bitmaps.get_view(dc.state.bitmap) is .Some(bm) {
+        snap.has_internal_bm = true
+        snap.bm_w = bm.width.to_i32()
+        snap.bm_h = bm.height.to_i32()
+    }
+    move snap
+}
+
+priv fn wb_v3_bind_priv_res(
+    sh: std.sync.Shared<port_wave_abi.ShardPkgTable>,
+    mut f: win32_gdi32_b.FontData,
+) needs { port_guest_mem.GuestMemSys } {
+    if f.private_host_token == 0u64 && !f.face.is_empty() {
+        let hit: Option<(u64, u64, u64)> = sh.with { tbl =>
+            match tbl.claim<Vec<win32_gdi32_b.Gdi32BState>>(SLOT_GDI32_B, WB_SIB_TIMEOUT_NS) {
+                .Claimed { lease, value } => {
+                    let r: Option<(u64, u64, u64)> = if !value.is_empty() {
+                        value[0u64].bind_font_resource(f.face, f.weight, f.italic != 0u8)
+                    } else { .None }
+                    tbl.release<Vec<win32_gdi32_b.Gdi32BState>>(SLOT_GDI32_B, move lease, move value)
+                    r
+                }
+                .Invalid | .Reentrant | .Contended => .None
+            }
+        }
+        if hit is .Some((rtok, fidx, htok)) {
+            f.private_res_token = rtok
+            f.private_face_index = fidx
+            f.private_host_token = htok
+        }
+    }
+}
+
+priv fn wb_v3_resolve_a_font(
+    sh: std.sync.Shared<port_wave_abi.ShardPkgTable>,
+    snap: WbGdiASnap,
+    hdc: u64,
+    hfont: u64,
+) -> Option<win32_gdi32_b.FontData> needs { port_guest_mem.GuestMemSys, port_wave_abi.WaveHostSys } {
+    let base: win32_gdi32_b.FontData = if snap.hdc == hdc && snap.has_font && (hfont == 0u64 || hfont == snap.hfont) {
+        snap.font.clone_data()
+    } else if win32_gdi32_a.stock_index(hfont) is .Some(idx) {
+        if win32_gdi32_a.stock_font(idx) is .Some(sf) { sib_gdi_a_conv_font(sf) } else { return .None }
+    } else if wb_external_font_info(hfont) is .Some(ef) {
+        win32_gdi32_b.FontData {
+            height: ef.height, width: ef.width, weight: ef.weight,
+            italic: ef.italic, underline: ef.underline, strike_out: ef.strike_out,
+            charset: ef.charset, pitch_and_family: ef.pitch_and_family, face: ef.face.clone(),
+        }
+    } else {
+        return .None
+    }
+    wb_v3_attach_design(if hfont != 0u64 { hfont } else { snap.hfont }, mut base)
+    wb_v3_bind_priv_res(sh, mut base)
+    .Some(move base)
+}
+
+priv fn wb_v3_a_font_metrics_w(
+    sh: std.sync.Shared<port_wave_abi.ShardPkgTable>,
+    snap: WbGdiASnap,
+    hdc: u64,
+    hfont: u64,
+    out_tmw_va: u64,
+) -> i32 needs { port_guest_mem.GuestMemSys, port_wave_abi.WaveHostSys } {
+    let .Some(font) = wb_v3_resolve_a_font(sh, snap, hdc, hfont) else { return -1i32 }
+    let dpi = std.num.max(1i32, wb_kmt_display_metrics(snap.display_src).dpi)
+    let b = std.bytes.Bytes.new()
+    wb_v3_push_font(mut b, font)
+    let payload = std.bytes.Bytes.into_vec(move b)
+    let out = Vec.zeroed_u8(60u64)
+    let rep = port_wave_abi.WaveHostRep.zero()
+    let rc = wb_v3_ct_call(18u64, [wb_i32_u64(dpi)], payload.view_of(), mut out.view_of_mut(), mut rep)
+    if rc != port_wave_abi.WAVE_HOST_OK || rep.out_len != 60u32 { return -1i32 }
+    if (try port_guest_mem.write_from(out_tmw_va, out.view_of())).is_err() { return 0i32 }
+    1i32
+}
+
+priv fn wb_v3_blend_mask_into_slice(
+    mut bits: [u8],
+    w: i32,
+    h: i32,
+    stride: u64,
+    bpp: u16,
+    top_down: bool,
+    cl: i32,
+    ct: i32,
+    cr: i32,
+    cb: i32,
+    colorref: u32,
+    mask: [u8],
+) {
+    if (bpp != 32u16 && bpp != 24u16) || w <= 0i32 || h <= 0i32 || cr <= cl || cb <= ct { return }
+    let mw = (cr - cl).to_u64()
+    let sr = colorref & 0xFFu32
+    let sg = (colorref >> 8u32) & 0xFFu32
+    let sb = (colorref >> 16u32) & 0xFFu32
+    let bpx = (bpp / 8u16).to_u64()
+    let y0 = std.num.max(ct, 0i32)
+    let y1 = std.num.min(cb, h)
+    let x0 = std.num.max(cl, 0i32)
+    let x1 = std.num.min(cr, w)
+    for y in y0..y1 {
+        let dy = if top_down { y.to_u64() } else { (h - 1i32 - y).to_u64() }
+        let mrow = (y - ct).to_u64() * mw
+        let drow = dy * stride
+        for x in x0..x1 {
+            let mi = mrow + (x - cl).to_u64()
+            if mi >= mask.len() { continue }
+            let a = mask[mi].to_u32()
+            if a == 0u32 { continue }
+            let di = drow + x.to_u64() * bpx
+            if di + bpx > bits.len() { continue }
+            let ia = 255u32 - a
+            bits[di] = ((sb * a + bits[di].to_u32() * ia + 127u32) / 255u32).to_u8()
+            bits[di + 1u64] = ((sg * a + bits[di + 1u64].to_u32() * ia + 127u32) / 255u32).to_u8()
+            bits[di + 2u64] = ((sr * a + bits[di + 2u64].to_u32() * ia + 127u32) / 255u32).to_u8()
+            if bpx == 4u64 { bits[di + 3u64] = 255u8 }
+        }
+    }
+}
+
+priv fn wb_v3_apply_blit_to_bm(mut bm: win32_gdi32_a.BitmapData, p: WbPendingTextBlit) needs {
+    port_guest_mem.GuestMemSys,
+} {
+    let w = bm.width.to_i32()
+    let h = bm.height.to_i32()
+    if !bm.external {
+        wb_v3_blend_mask_into_slice(
+            mut bm.owned_bits.view_of_mut(), w, h, bm.stride, bm.bpp, bm.top_down,
+            p.cl, p.ct, p.cr, p.cb, p.colorref, p.mask.view_of(),
+        )
+    } else if bm.guest_ptr != 0u64 && bm.byte_len > 0u64 && bm.byte_len <= WB_MAX_IO_BUF {
+        let tmp = Vec.zeroed_u8(bm.byte_len)
+        if (try port_guest_mem.read_into(bm.guest_ptr, mut tmp.view_of_mut())).is_ok() {
+            wb_v3_blend_mask_into_slice(
+                mut tmp.view_of_mut(), w, h, bm.stride, bm.bpp, bm.top_down,
+                p.cl, p.ct, p.cr, p.cb, p.colorref, p.mask.view_of(),
+            )
+            let _ = (try port_guest_mem.write_from(bm.guest_ptr, tmp.view_of())).is_ok()
+        }
+    }
+}
+
+priv fn wb_v3_flush_pending_blits(
+    mut st: win32_gdi32_a.Gdi32AState,
+    pending: [WbPendingTextBlit],
+) needs { port_guest_mem.GuestMemSys } {
+    for i in 0u64..pending.len() {
+        let p = pending[i]
+        if p.hbm != 0u64 && !p.mask.is_empty() {
+            if st.bitmaps.remove(p.hbm) is .Some(bm_in) {
+                let bm = move bm_in
+                wb_v3_apply_blit_to_bm(mut bm, p)
+                st.bitmaps.insert(p.hbm, move bm)
+            }
+        }
+        if p.update_cp {
+            if st.dcs.remove(p.hdc) is .Some(dc_in) {
+                let dc = move dc_in
+                dc.state.current_pos = win32_gdi32_a.GdiPoint { x: p.new_x, y: p.new_y }
+                st.dcs.insert(p.hdc, move dc)
+            }
+        }
+    }
+}
+
+priv fn wb_v3_rasterize_text_mask(
+    font: win32_gdi32_b.FontData,
+    runs: [win32_gdi32_b.PositionedRun],
+    glyphs: [win32_gdi32_b.PositionedGlyph],
+    cl: i32,
+    ct: i32,
+    cr: i32,
+    cb: i32,
+) -> Option<(Vec<u8>, i32)> needs { port_guest_mem.GuestMemSys, port_wave_abi.WaveHostSys } {
+    if cr <= cl || cb <= ct { return .Some(([], 0i32)) }
+    let b = std.bytes.Bytes.new()
+    wb_v3_push_font(mut b, font)
+    b.push_u32_le(cl.cast_unsigned())
+    b.push_u32_le(ct.cast_unsigned())
+    b.push_u32_le(cr.cast_unsigned())
+    b.push_u32_le(cb.cast_unsigned())
+    b.push_u32_le(runs.len().to_u32())
+    b.push_u32_le(glyphs.len().to_u32())
+    for i in 0u64..runs.len() {
+        let r = runs[i]
+        b.push_u32_le(r.x.cast_unsigned())
+        b.push_u32_le(r.y.cast_unsigned())
+        b.push_u32_le(r.width.cast_unsigned())
+        b.push_u32_le(r.height.cast_unsigned())
+        let tb = std.bytes.of_str(r.text)
+        b.push_u32_le(tb.len().to_u32())
+        b.push_bytes(tb.view_of())
+    }
+    for i in 0u64..glyphs.len() {
+        let g = glyphs[i]
+        b.push_u16_le(g.glyph)
+        b.push_u16_le(0u16)
+        b.push_u32_le(g.x.cast_unsigned())
+        b.push_u32_le(g.y.cast_unsigned())
+    }
+    let payload = std.bytes.Bytes.into_vec(move b)
+    let sw = (cr - cl).to_u64()
+    let sh_px = (cb - ct).to_u64()
+    let rep = port_wave_abi.WaveHostRep.zero()
+    let empty_a: [u64; 0] = []
+    let (rc, mask) = wb_v3_ct_buf(17u64, empty_a, payload.view_of(), sw * sh_px, mut rep)
+    if rc != port_wave_abi.WAVE_HOST_OK { return .None }
+    .Some((move mask, wb_i32(rep.r1)))
+}
+
+priv fn wb_v3_blit_text_mask(
+    sh: std.sync.Shared<port_wave_abi.ShardPkgTable>,
+    hbm: u64,
+    cl: i32,
+    ct: i32,
+    cr: i32,
+    cb: i32,
+    colorref: u32,
+    mask: [u8],
+) needs { port_guest_mem.GuestMemSys, port_wave_abi.WaveHostSys } {
+    if hbm == 0u64 || mask.is_empty() { return }
+    let wrote_int = sh.with { tbl =>
+        match tbl.claim<Vec<win32_gdi32_a.Gdi32AState>>(SLOT_GDI32_A, WB_SIB_TIMEOUT_NS) {
+            .Claimed { lease, value } => {
+                let hit = if !value.is_empty() && value[0u64].bitmaps.contains(hbm) {
+                    if value[0u64].bitmaps.remove(hbm) is .Some(bm_in) {
+                        let bm = move bm_in
+                        let blit = WbPendingTextBlit {
+                            hdc: 0u64, hbm, cl, ct, cr, cb, colorref, mask: [],
+                            update_cp: false, new_x: 0i32, new_y: 0i32,
+                        }
+                        let mv = Vec.zeroed_u8(mask.len())
+                        for i in 0u64..mask.len() { mv[i] = mask[i] }
+                        blit.mask = move mv
+                        wb_v3_apply_blit_to_bm(mut bm, blit)
+                        value[0u64].bitmaps.insert(hbm, move bm)
+                    }
+                    true
+                } else { false }
+                tbl.release<Vec<win32_gdi32_a.Gdi32AState>>(SLOT_GDI32_A, move lease, move value)
+                hit
+            }
+            .Invalid | .Reentrant | .Contended => false
+        }
+    }
+    if !wrote_int {
+        if wb_uga_bitmap_info(hbm) is .Some(info) {
+            if wb_uga_bitmap_read(hbm) is .Some(bits_in) {
+                let bits = move bits_in
+                wb_v3_blend_mask_into_slice(
+                    mut bits.view_of_mut(), info.width.to_i32(), info.height.to_i32(),
+                    info.stride, info.bpp, info.top_down,
+                    cl, ct, cr, cb, colorref, mask,
+                )
+                let _ = wb_uga_bitmap_write(hbm, bits.view_of())
+            }
+        }
+    }
+}
+
+priv fn wb_v3_b_rasterize_text(
+    sh: std.sync.Shared<port_wave_abi.ShardPkgTable>,
+    hbm: u64,
+    font: win32_gdi32_b.FontData,
+    runs: [win32_gdi32_b.PositionedRun],
+    glyphs: [win32_gdi32_b.PositionedGlyph],
+    cl: i32,
+    ct: i32,
+    cr: i32,
+    cb: i32,
+    colorref: u32,
+) -> bool needs { port_guest_mem.GuestMemSys, port_wave_abi.WaveHostSys } {
+    let .Some((mask, _)) = wb_v3_rasterize_text_mask(font, runs, glyphs, cl, ct, cr, cb) else { return false }
+    wb_v3_blit_text_mask(sh, hbm, cl, ct, cr, cb, colorref, mask.view_of())
+    true
+}
+
+priv fn wb_v3_a_font_text_out(
+    sh: std.sync.Shared<port_wave_abi.ShardPkgTable>,
+    snap: WbGdiASnap,
+    pending: std.sync.Shared<std.sync.Mutex<Vec<WbPendingTextBlit>>>,
+    hdc: u64,
+    x_in: i32,
+    y_in: i32,
+    text_va: u64,
+    count: i32,
+    wide: bool,
+) -> i32 needs { port_guest_mem.GuestMemSys, port_wave_abi.WaveHostSys } {
+    if count < 0i32 || (count > 0i32 && text_va == 0u64) {
+        win32_rt_base.tls_set_last_error(WB_ERR_INVALID_PARAMETER)
+        return 0i32
+    }
+    if count == 0i32 { return 1i32 }
+    let n = count.to_u64()
+    if n > 131072u64 { return 0i32 }
+    let text = if wide {
+        if !wb_probe(text_va, n * 2u64, false) { return 0i32 }
+        let us: Vec<u16> = Vec.with_capacity(n)
+        for i in 0u64..n { us.push(port_guest_mem.GuestMemSys.rd_u16(text_va + i * 2u64)) }
+        wb_v3_u16_to_utf8(us.view_of())
+    } else {
+        if !wb_probe(text_va, n, false) { return 0i32 }
+        let .Some(raw) = wb_read_bytes(text_va, n) else { return 0i32 }
+        let acp = wb_u32(wb_fwd(port_wave_abi.WAVE_OP_LOCALE_CODEPAGE, 0u64, []) ?? 65001u64)
+        let .Some(us) = wb_mb_to_wide(acp, raw.view_of(), false) else { return 0i32 }
+        wb_v3_u16_to_utf8(us.view_of())
+    }
+    let hfont = if snap.hdc == hdc { snap.hfont } else {
+        wb_fwd(port_wave_abi.WAVE_OP_GDI32_OBJECT_OP, 5u64, [hdc, WB_OBJ_FONT.to_u64()]) ?? 0u64
+    }
+    let .Some(font) = wb_v3_resolve_a_font(sh, snap, hdc, hfont) else { return -1i32 }
+    let cell_h_i64 = if font.height == 0i32 { 16i64 } else if font.height < 0i32 { 0i64 - font.height.to_i64() } else { font.height.to_i64() }
+    let cell_h = std.num.min(cell_h_i64, 4096i64).to_i32()
+    let is_int = snap.hdc == hdc && snap.has_internal_bm
+    let update_cp = snap.hdc == hdc && (snap.text_align & 1u32) != 0u32
+    let x = if update_cp { snap.cur_x } else { x_in }
+    let y = if update_cp { snap.cur_y } else { y_in }
+    let hbm = if snap.hdc == hdc { snap.hbitmap } else {
+        wb_fwd(port_wave_abi.WAVE_OP_GDI32_OBJECT_OP, 5u64, [hdc, WB_OBJ_BITMAP.to_u64()]) ?? 0u64
+    }
+    let (bw, bh) = if is_int {
+        (snap.bm_w, snap.bm_h)
+    } else if wb_uga_bitmap_info(hbm) is .Some(info) {
+        (info.width.to_i32(), info.height.to_i32())
+    } else {
+        (0i32, 0i32)
+    }
+    if bw <= 0i32 || bh <= 0i32 { return 1i32 }
+    let cl = std.num.max(0i32, x)
+    let ct = std.num.max(0i32, y - cell_h)
+    let cr64 = std.num.min(bw.to_i64(), x.to_i64() + n.cast_signed() * std.num.max(cell_h.to_i64(), 8i64) + cell_h.to_i64())
+    let cb64 = std.num.min(bh.to_i64(), y.to_i64() + cell_h.to_i64() * 2i64)
+    let cr = std.num.max(cl, cr64.to_i32())
+    let cb = std.num.max(ct, cb64.to_i32())
+    let runs: [win32_gdi32_b.PositionedRun; 1] = [win32_gdi32_b.PositionedRun { text, x, y, width: cr - cl, height: cell_h }]
+    let empty_g: [win32_gdi32_b.PositionedGlyph; 0] = []
+    let col = if snap.hdc == hdc { snap.text_color } else { 0u32 }
+    let .Some((mask, adv)) = wb_v3_rasterize_text_mask(font, runs, empty_g, cl, ct, cr, cb) else { return 0i32 }
+    if is_int {
+        let m_take = move mask
+        let nx = std.i32.wrapping_add(x, adv)
+        std.sync.Shared.with(pending) { mu =>
+            mu.with { v =>
+                v.push(WbPendingTextBlit {
+                    hdc, hbm, cl, ct, cr, cb, colorref: col, mask: std.mem.take(mut m_take),
+                    update_cp, new_x: nx, new_y: y,
+                })
+            }
+        }
+    } else {
+        wb_v3_blit_text_mask(sh, hbm, cl, ct, cr, cb, col, mask.view_of())
+    }
+    1i32
+}
+
+priv fn wb_v3_a_add_mem_resource(
+    sh: std.sync.Shared<port_wave_abi.ShardPkgTable>,
+    file_view_va: u64,
+    size: u32,
+    reserved_va: u64,
+    num_fonts_va: u64,
+) -> u64 needs { port_guest_mem.GuestMemSys, port_wave_abi.WaveHostSys } {
+    if file_view_va == 0u64 || size < 12u32 || reserved_va != 0u64 || num_fonts_va == 0u64
+        || size.to_u64() > WB_MAX_IO_BUF
+        || !wb_probe(file_view_va, size.to_u64(), false)
+        || !wb_probe(num_fonts_va, 4u64, true)
+    {
+        win32_rt_base.tls_set_last_error(WB_ERR_INVALID_PARAMETER)
+        return 0u64
+    }
+    let .Some(bytes) = wb_read_bytes(file_view_va, size.to_u64()) else { return 0u64 }
+    let .Some(parsed) = wb_v3_font_parse_resource(bytes.view_of()) else {
+        win32_rt_base.tls_set_last_error(WB_ERR_INVALID_PARAMETER)
+        return 0u64
+    }
+    let cnt = parsed.members.len()
+    if cnt == 0u64 || cnt > 0x7FFF_FFFFu64 {
+        wb_v3_font_release_resource(parsed.host_token)
+        return 0u64
+    }
+    let members: Vec<win32_gdi32_b.ResourceFace> = Vec.with_capacity(cnt)
+    for m in move parsed.members {
+        members.push(win32_gdi32_b.ResourceFace {
+            names_lower: [wb_v3_ascii_lower(m.family), wb_v3_ascii_lower(m.full_name), wb_v3_ascii_lower(m.postscript_name)]
+            italic: m.italic
+            weight: m.weight
+            offset: m.offset
+        })
+    }
+    let htok = parsed.host_token
+    let handle = sh.with { tbl =>
+        match tbl.claim<Vec<win32_gdi32_b.Gdi32BState>>(SLOT_GDI32_B, WB_SIB_TIMEOUT_NS) {
+            .Claimed { lease, value } => {
+                if value.is_empty() { value.push(win32_gdi32_b.Gdi32BState.new()) }
+                let tok = win32_gdi32_b.alloc_tagged_handle(mut value[0u64], win32_gdi32_b.HFONTRES_TAG)
+                value[0u64].font_resources.insert(tok, win32_gdi32_b.FontResource {
+                    host_token: htok
+                    bytes: std.mem.take(mut bytes)
+                    members: std.mem.take(mut members)
+                    flags: win32_gdi32_b.FR_PRIVATE | win32_gdi32_b.FR_NOT_ENUM
+                    path: ""
+                    write_time: 0u64
+                })
+                value[0u64].font_res_order.push(tok)
+                value[0u64].font_table_cookie = std.u64.wrapping_add(value[0u64].font_table_cookie, 1u64)
+                tbl.release<Vec<win32_gdi32_b.Gdi32BState>>(SLOT_GDI32_B, move lease, move value)
+                tok
+            }
+            .Invalid | .Reentrant | .Contended => 0u64
+        }
+    }
+    if handle == 0u64 {
+        wb_v3_font_release_resource(htok)
+        return 0u64
+    }
+    port_guest_mem.GuestMemSys.wr_u32(num_fonts_va, cnt.to_u32())
+    handle
+}
+
+priv fn wb_v3_a_remove_mem_resource(
+    sh: std.sync.Shared<port_wave_abi.ShardPkgTable>,
+    handle: u64,
+) -> bool needs { port_guest_mem.GuestMemSys, port_wave_abi.WaveHostSys } {
+    if handle == 0u64 { return false }
+    let (removed, htok) = sh.with { tbl =>
+        match tbl.claim<Vec<win32_gdi32_b.Gdi32BState>>(SLOT_GDI32_B, WB_SIB_TIMEOUT_NS) {
+            .Claimed { lease, value } => {
+                let res: (bool, u64) = if !value.is_empty() {
+                    let is_mem = if value[0u64].font_resources.get_view(handle) is .Some(fr) {
+                        fr.path.is_empty() && (fr.flags & win32_gdi32_b.FR_PRIVATE) != 0u32
+                    } else { false }
+                    if is_mem {
+                        let ht = if value[0u64].font_resources.remove(handle) is .Some(fr) { fr.host_token } else { 0u64 }
+                        let next: Vec<u64> = Vec.with_capacity(value[0u64].font_res_order.len())
+                        for i in 0u64..value[0u64].font_res_order.len() {
+                            if value[0u64].font_res_order[i] != handle { next.push(value[0u64].font_res_order[i]) }
+                        }
+                        value[0u64].font_res_order = move next
+                        value[0u64].font_table_cookie = std.u64.wrapping_add(value[0u64].font_table_cookie, 1u64)
+                        (true, ht)
+                    } else { (false, 0u64) }
+                } else { (false, 0u64) }
+                tbl.release<Vec<win32_gdi32_b.Gdi32BState>>(SLOT_GDI32_B, move lease, move value)
+                res
+            }
+            .Invalid | .Reentrant | .Contended => (false, 0u64)
+        }
+    }
+    if removed && htok != 0u64 { wb_v3_font_release_resource(htok) }
+    removed
+}
+
+priv fn wb_v3_ascii_lower(s: str) -> str {
+    let b = std.bytes.Bytes.with_capacity(s.len())
+    for i in 0u64..s.len() {
+        let c = s.byte(i)
+        b.push_byte(if c >= 65u8 && c <= 90u8 { c + 32u8 } else { c })
+    }
+    (try b.to_str()).ok() ?? ""
+}
+
+// ---- `WaveGdi32BHost` 17 CoreText font methods + probe ----
+
+priv fn wb_v3_has_tt_rasterizer() -> bool needs { port_guest_mem.GuestMemSys, port_wave_abi.WaveHostSys } {
+    let rep = port_wave_abi.WaveHostRep.zero()
+    let ei: [u8; 0] = []
+    let eo: [u8; 0] = []
+    let ea: [u64; 0] = []
+    wb_v3_ct_call(0u64, ea, ei, mut eo, mut rep) == port_wave_abi.WAVE_HOST_OK && rep.r0 != 0u64
+}
+
+priv fn wb_v3_font_parse_resource(bytes: [u8]) -> Option<win32_gdi32_b.HostFontResource> needs {
+    port_guest_mem.GuestMemSys,
+    port_wave_abi.WaveHostSys,
+} {
+    if bytes.len() < 12u64 || bytes.len() > WB_MAX_IO_BUF { return .None }
+    let rep = port_wave_abi.WaveHostRep.zero()
+    let ea: [u64; 0] = []
+    let (rc, out) = wb_v3_ct_buf(1u64, ea, bytes, 1024u64, mut rep)
+    if rc != port_wave_abi.WAVE_HOST_OK || rep.r0 == 0u64 { return .None }
+    let ob = out.view_of()
+    let cnt = wb_v3_u32(ob, 0u64)?.to_u64()
+    let pos: u64 = 4u64
+    let members: Vec<win32_gdi32_b.HostResourceMember> = Vec.with_capacity(cnt)
+    for _ in 0u64..cnt {
+        let off = wb_v3_u32(ob, pos)?; pos += 4u64
+        let wt = wb_v3_i32(ob, pos)?; pos += 4u64
+        if pos >= ob.len() { return .None }
+        let ital = ob[pos] != 0u8; pos += 1u64
+        let fam = wb_v3_lp_str(ob, mut pos)?
+        let full = wb_v3_lp_str(ob, mut pos)?
+        let ps = wb_v3_lp_str(ob, mut pos)?
+        members.push(win32_gdi32_b.HostResourceMember {
+            family: move fam, full_name: move full, postscript_name: move ps,
+            italic: ital, weight: wt, offset: off,
+        })
+    }
+    .Some(win32_gdi32_b.HostFontResource { host_token: rep.r0, members: move members })
+}
+
+priv fn wb_v3_font_release_resource(ht: u64) needs { port_guest_mem.GuestMemSys, port_wave_abi.WaveHostSys } {
+    if ht == 0u64 { return }
+    let rep = port_wave_abi.WaveHostRep.zero()
+    let ei: [u8; 0] = []; let eo: [u8; 0] = []
+    let _ = wb_v3_ct_call(2u64, [ht], ei, mut eo, mut rep)
+}
+
+priv fn wb_v3_font_open_res_face(ht: u64, idx: u64, sz_bits: u64) -> Option<u64> needs {
+    port_guest_mem.GuestMemSys, port_wave_abi.WaveHostSys,
+} {
+    let rep = port_wave_abi.WaveHostRep.zero()
+    let ei: [u8; 0] = []; let eo: [u8; 0] = []
+    if wb_v3_ct_call(3u64, [ht, idx, sz_bits], ei, mut eo, mut rep) == port_wave_abi.WAVE_HOST_OK && rep.r0 != 0u64 {
+        .Some(rep.r0)
+    } else { .None }
+}
+
+priv fn wb_v3_font_open_face(f: win32_gdi32_b.FontData) -> Option<u64> needs {
+    port_guest_mem.GuestMemSys, port_wave_abi.WaveHostSys,
+} {
+    let b = std.bytes.Bytes.new()
+    wb_v3_push_font(mut b, f)
+    let v = std.bytes.Bytes.into_vec(move b)
+    let rep = port_wave_abi.WaveHostRep.zero()
+    let eo: [u8; 0] = []; let ea: [u64; 0] = []
+    if wb_v3_ct_call(4u64, ea, v.view_of(), mut eo, mut rep) == port_wave_abi.WAVE_HOST_OK && rep.r0 != 0u64 {
+        .Some(rep.r0)
+    } else { .None }
+}
+
+priv fn wb_v3_font_close_face(fh: u64) needs { port_guest_mem.GuestMemSys, port_wave_abi.WaveHostSys } {
+    if fh == 0u64 { return }
+    let rep = port_wave_abi.WaveHostRep.zero()
+    let ei: [u8; 0] = []; let eo: [u8; 0] = []
+    let _ = wb_v3_ct_call(5u64, [fh], ei, mut eo, mut rep)
+}
+
+priv fn wb_v3_font_face_info(fh: u64) -> Option<win32_gdi32_b.HostFaceInfo> needs {
+    port_guest_mem.GuestMemSys, port_wave_abi.WaveHostSys,
+} {
+    let rep = port_wave_abi.WaveHostRep.zero()
+    let ei: [u8; 0] = []
+    let (rc, out) = wb_v3_ct_buf(6u64, [fh], ei, 512u64, mut rep)
+    if rc != port_wave_abi.WAVE_HOST_OK { return .None }
+    let ob = out.view_of()
+    if ob.len() < 92u64 { return .None }
+    let pos: u64 = 92u64
+    let fam = wb_v3_lp_str(ob, mut pos)?
+    let full = wb_v3_lp_str(ob, mut pos)?
+    let style = wb_v3_lp_str(ob, mut pos)?
+    let uniq = wb_v3_lp_str(ob, mut pos)?
+    .Some(win32_gdi32_b.HostFaceInfo {
+        size_px_bits: wb_v3_u64(ob, 0u64)?
+        ascent_bits: wb_v3_u64(ob, 8u64)?
+        descent_bits: wb_v3_u64(ob, 16u64)?
+        leading_bits: wb_v3_u64(ob, 24u64)?
+        slant_angle_bits: wb_v3_u64(ob, 32u64)?
+        cap_height_bits: wb_v3_u64(ob, 40u64)?
+        x_height_bits: wb_v3_u64(ob, 48u64)?
+        underline_thickness_bits: wb_v3_u64(ob, 56u64)?
+        underline_pos_bits: wb_v3_u64(ob, 64u64)?
+        units_per_em: wb_v3_u32(ob, 72u64)?
+        symbolic_traits: wb_v3_u32(ob, 76u64)?
+        format: wb_v3_i32(ob, 80u64)?
+        glyph_count: wb_v3_u32(ob, 84u64)?
+        linked: ob[88u64] != 0u8
+        family: move fam, full_name: move full, style: move style, unique_name: move uniq,
+    })
+}
+
+priv fn wb_v3_font_face_table(fh: u64, tag_be: u32) -> Option<Vec<u8>> needs {
+    port_guest_mem.GuestMemSys, port_wave_abi.WaveHostSys,
+} {
+    let rep = port_wave_abi.WaveHostRep.zero()
+    let ei: [u8; 0] = []
+    let (rc, out) = wb_v3_ct_buf(7u64, [fh, tag_be.to_u64()], ei, 4096u64, mut rep)
+    if rc == port_wave_abi.WAVE_HOST_OK { .Some(move out) } else { .None }
+}
+
+priv fn wb_v3_font_face_coverage(fh: u64) -> Option<Vec<u8>> needs {
+    port_guest_mem.GuestMemSys, port_wave_abi.WaveHostSys,
+} {
+    let rep = port_wave_abi.WaveHostRep.zero()
+    let ei: [u8; 0] = []
+    let (rc, out) = wb_v3_ct_buf(8u64, [fh], ei, 16384u64, mut rep)
+    if rc == port_wave_abi.WAVE_HOST_OK { .Some(move out) } else { .None }
+}
+
+priv fn wb_v3_font_face_glyphs(fh: u64, units: [u16]) -> Option<Vec<u16>> needs {
+    port_guest_mem.GuestMemSys, port_wave_abi.WaveHostSys,
+} {
+    let n = units.len()
+    let b = std.bytes.Bytes.with_capacity(n * 2u64)
+    for i in 0u64..n { b.push_u16_le(units[i]) }
+    let v = std.bytes.Bytes.into_vec(move b)
+    let rep = port_wave_abi.WaveHostRep.zero()
+    let (rc, out) = wb_v3_ct_buf(9u64, [fh], v.view_of(), n * 2u64, mut rep)
+    if rc != port_wave_abi.WAVE_HOST_OK || out.len() != n * 2u64 { return .None }
+    let gs: Vec<u16> = Vec.with_capacity(n)
+    for i in 0u64..n { gs.push(wb_v3_u16(out.view_of(), i * 2u64) ?? 0u16) }
+    .Some(move gs)
+}
+
+priv fn wb_v3_font_face_metrics(fh: u64, glyphs: [u16]) -> Option<Vec<win32_gdi32_b.HostGlyphMetric>> needs {
+    port_guest_mem.GuestMemSys, port_wave_abi.WaveHostSys,
+} {
+    let n = glyphs.len()
+    let b = std.bytes.Bytes.with_capacity(n * 2u64)
+    for i in 0u64..n { b.push_u16_le(glyphs[i]) }
+    let v = std.bytes.Bytes.into_vec(move b)
+    let rep = port_wave_abi.WaveHostRep.zero()
+    let (rc, out) = wb_v3_ct_buf(10u64, [fh], v.view_of(), n * 48u64, mut rep)
+    if rc != port_wave_abi.WAVE_HOST_OK || out.len() != n * 48u64 { return .None }
+    let ob = out.view_of()
+    let ms: Vec<win32_gdi32_b.HostGlyphMetric> = Vec.with_capacity(n)
+    for i in 0u64..n {
+        let o = i * 48u64
+        ms.push(win32_gdi32_b.HostGlyphMetric {
+            bx_bits: wb_v3_u64(ob, o)?, by_bits: wb_v3_u64(ob, o + 8u64)?,
+            bw_bits: wb_v3_u64(ob, o + 16u64)?, bh_bits: wb_v3_u64(ob, o + 24u64)?,
+            adv_x_bits: wb_v3_u64(ob, o + 32u64)?, adv_y_bits: wb_v3_u64(ob, o + 40u64)?,
+        })
+    }
+    .Some(move ms)
+}
+
+priv fn wb_v3_font_face_file(fh: u64, coll: bool) -> Option<win32_gdi32_b.HostFontFileInfo> needs {
+    port_guest_mem.GuestMemSys, port_wave_abi.WaveHostSys,
+} {
+    let rep = port_wave_abi.WaveHostRep.zero()
+    let ei: [u8; 0] = []
+    let (rc, out) = wb_v3_ct_buf(11u64, [fh, if coll { 1u64 } else { 0u64 }], ei, 1024u64, mut rep)
+    if rc != port_wave_abi.WAVE_HOST_OK || out.len() < 32u64 { return .None }
+    let ob = out.view_of()
+    let pos: u64 = 28u64
+    let path = wb_v3_lp_str(ob, mut pos)?
+    .Some(win32_gdi32_b.HostFontFileInfo {
+        host_file_id: wb_v3_u64(ob, 0u64)?
+        write_time: wb_v3_u64(ob, 8u64)?
+        length: wb_v3_u32(ob, 16u64)?
+        offset: wb_v3_u32(ob, 20u64)?
+        index: wb_v3_u16(ob, 24u64)?
+        path: move path,
+    })
+}
+
+priv fn wb_v3_font_file_read(id: u64, off: u64, len: u64) -> Option<Vec<u8>> needs {
+    port_guest_mem.GuestMemSys, port_wave_abi.WaveHostSys,
+} {
+    if len > WB_MAX_IO_BUF { return .None }
+    let rep = port_wave_abi.WaveHostRep.zero()
+    let ei: [u8; 0] = []
+    let (rc, out) = wb_v3_ct_buf(12u64, [id, off, len], ei, len, mut rep)
+    if rc == port_wave_abi.WAVE_HOST_OK { .Some(move out) } else { .None }
+}
+
+priv fn wb_v3_font_file_close(id: u64) needs { port_guest_mem.GuestMemSys, port_wave_abi.WaveHostSys } {
+    if id == 0u64 { return }
+    let rep = port_wave_abi.WaveHostRep.zero()
+    let ei: [u8; 0] = []; let eo: [u8; 0] = []
+    let _ = wb_v3_ct_call(13u64, [id], ei, mut eo, mut rep)
+}
+
+priv fn wb_v3_decode_path_segs(ob: [u8]) -> Option<Vec<win32_gdi32_b.PathSeg>> {
+    let cnt = wb_v3_u32(ob, 0u64)?.to_u64()
+    if 4u64 + cnt * 52u64 > ob.len() { return .None }
+    let segs: Vec<win32_gdi32_b.PathSeg> = Vec.with_capacity(cnt)
+    for i in 0u64..cnt {
+        let o = 4u64 + i * 52u64
+        segs.push(win32_gdi32_b.PathSeg {
+            kind: wb_v3_i32(ob, o)?,
+            x0_bits: wb_v3_u64(ob, o + 4u64)?, y0_bits: wb_v3_u64(ob, o + 12u64)?,
+            x1_bits: wb_v3_u64(ob, o + 20u64)?, y1_bits: wb_v3_u64(ob, o + 28u64)?,
+            x2_bits: wb_v3_u64(ob, o + 36u64)?, y2_bits: wb_v3_u64(ob, o + 44u64)?,
+        })
+    }
+    .Some(move segs)
+}
+
+priv fn wb_v3_font_glyph_path(fh: u64, g: u16, xf: win32_gdi32_b.Affine2D) -> Option<Vec<win32_gdi32_b.PathSeg>> needs {
+    port_guest_mem.GuestMemSys, port_wave_abi.WaveHostSys,
+} {
+    let rep = port_wave_abi.WaveHostRep.zero()
+    let ei: [u8; 0] = []
+    let args: [u64; 8] = [fh, g.to_u64(), xf.a_bits, xf.b_bits, xf.c_bits, xf.d_bits, xf.tx_bits, xf.ty_bits]
+    let (rc, out) = wb_v3_ct_buf(14u64, args, ei, 2048u64, mut rep)
+    if rc != port_wave_abi.WAVE_HOST_OK { return .None }
+    wb_v3_decode_path_segs(out.view_of())
+}
+
+priv fn wb_v3_font_render_gray(
+    fh: u64, g: u16, xf: win32_gdi32_b.Affine2D, w: u32, h: u32, tx: u64, ty: u64, aa: bool,
+) -> Option<Vec<u8>> needs { port_guest_mem.GuestMemSys, port_wave_abi.WaveHostSys } {
+    if w == 0u32 || h == 0u32 { return .None }
+    let b = std.bytes.Bytes.with_capacity(64u64)
+    b.push_u64_le(xf.a_bits); b.push_u64_le(xf.b_bits); b.push_u64_le(xf.c_bits)
+    b.push_u64_le(xf.d_bits); b.push_u64_le(xf.tx_bits); b.push_u64_le(xf.ty_bits)
+    b.push_u64_le(tx); b.push_u64_le(ty)
+    let v = std.bytes.Bytes.into_vec(move b)
+    let gflags = g.to_u64() | (if aa { 0x10000u64 } else { 0u64 })
+    let pitch = ((w.to_u64() + 3u64) / 4u64) * 4u64
+    let rep = port_wave_abi.WaveHostRep.zero()
+    let (rc, out) = wb_v3_ct_buf(15u64, [fh, gflags, w.to_u64(), h.to_u64()], v.view_of(), pitch * h.to_u64(), mut rep)
+    if rc == port_wave_abi.WAVE_HOST_OK { .Some(move out) } else { .None }
+}
+
+priv fn wb_v3_font_enum_system(req_lower: str) -> Option<Vec<win32_gdi32_b.HostSystemFace>> needs {
+    port_guest_mem.GuestMemSys, port_wave_abi.WaveHostSys,
+} {
+    let rb = std.bytes.of_str(req_lower)
+    let rep = port_wave_abi.WaveHostRep.zero()
+    let ea: [u64; 0] = []
+    let (rc, out) = wb_v3_ct_buf(16u64, ea, rb.view_of(), if req_lower.is_empty() { 65536u64 } else { 1024u64 }, mut rep)
+    if rc != port_wave_abi.WAVE_HOST_OK { return .None }
+    let ob = out.view_of()
+    let cnt = wb_v3_u32(ob, 0u64)?.to_u64()
+    let pos: u64 = 4u64
+    let list: Vec<win32_gdi32_b.HostSystemFace> = Vec.with_capacity(cnt)
+    for _ in 0u64..cnt {
+        let fh = wb_v3_u64(ob, pos)?; pos += 8u64
+        if pos >= ob.len() { return .None }
+        let reg = ob[pos] != 0u8; pos += 1u64
+        let fam = wb_v3_lp_str(ob, mut pos)?
+        list.push(win32_gdi32_b.HostSystemFace { family_lower: move fam, regular: reg, host_face_id: fh })
+    }
+    .Some(move list)
+}
+
+// ---- Path stroke / region / render helpers ----
+
+priv fn wb_v3_pack_contours(
+    contours: [Vec<win32_gdi32_b.GdiPoint>],
+    closed: [bool],
+    dashes: [f64],
+) -> Vec<u8> {
+    let b = std.bytes.Bytes.new()
+    b.push_u32_le(contours.len().to_u32())
+    for i in 0u64..contours.len() {
+        let pts = contours[i]
+        let cl: u8 = if i < closed.len() && closed[i] { 1u8 } else { 0u8 }
+        b.push_byte(cl); b.push_byte(0u8); b.push_byte(0u8); b.push_byte(0u8)
+        b.push_u32_le(pts.len().to_u32())
+        for j in 0u64..pts.len() {
+            b.push_u32_le(pts[j].x.cast_unsigned())
+            b.push_u32_le(pts[j].y.cast_unsigned())
+        }
+    }
+    if !dashes.is_empty() {
+        b.push_u32_le(dashes.len().to_u32())
+        for i in 0u64..dashes.len() { b.push_u64_le(dashes[i].to_bits()) }
+    }
+    std.bytes.Bytes.into_vec(move b)
+}
+
+priv fn wb_v3_stroke_expand_path(
+    contours: [Vec<win32_gdi32_b.GdiPoint>], closed: [bool], wb: u64, cap: i32, join: i32, mb: u64,
+) -> Option<Vec<win32_gdi32_b.PathSeg>> needs { port_guest_mem.GuestMemSys, port_wave_abi.WaveHostSys } {
+    let ed: [f64; 0] = []
+    let v = wb_v3_pack_contours(contours, closed, ed)
+    let rep = port_wave_abi.WaveHostRep.zero()
+    let (rc, out) = wb_v3_ct_buf(20u64, [wb, wb_i32_u64(cap), wb_i32_u64(join), mb], v.view_of(), 4096u64, mut rep)
+    if rc != port_wave_abi.WAVE_HOST_OK { return .None }
+    wb_v3_decode_path_segs(out.view_of())
+}
+
+priv fn wb_v3_path_band_rects(
+    payload: [u8], flags: u64, wb: u64, cap: i32, join: i32, mb: u64,
+    has_clip: bool, cl: i32, ct: i32, cr: i32, cb: i32,
+) -> Option<Vec<win32_gdi32_b.GdiRect>> needs { port_guest_mem.GuestMemSys, port_wave_abi.WaveHostSys } {
+    let cj = wb_i32_u64(cap) | (wb_i32_u64(join) << 32u32)
+    let c0 = wb_i32_u64(cl) | (wb_i32_u64(ct) << 32u32)
+    let c1 = wb_i32_u64(cr) | (wb_i32_u64(cb) << 32u32)
+    let rep = port_wave_abi.WaveHostRep.zero()
+    let args: [u64; 7] = [flags, wb, cj, mb, c0, c1, if has_clip { 1u64 } else { 0u64 }]
+    let (rc, out) = wb_v3_ct_buf(22u64, args, payload, 4096u64, mut rep)
+    if rc != port_wave_abi.WAVE_HOST_OK { return .None }
+    let ob = out.view_of()
+    let cnt = wb_v3_u32(ob, 0u64)?.to_u64()
+    if 4u64 + cnt * 16u64 > ob.len() { return .None }
+    let rs: Vec<win32_gdi32_b.GdiRect> = Vec.with_capacity(cnt)
+    for i in 0u64..cnt {
+        let o = 4u64 + i * 16u64
+        rs.push(win32_gdi32_b.GdiRect {
+            left: wb_v3_i32(ob, o)?, top: wb_v3_i32(ob, o + 4u64)?,
+            right: wb_v3_i32(ob, o + 8u64)?, bottom: wb_v3_i32(ob, o + 12u64)?,
+        })
+    }
+    .Some(move rs)
+}
+
+priv fn wb_v3_a_path_stroke_region(
+    width: i32, style: u32, miter: f32, dashes: [f64],
+    pts_xy: [i32], counts: [u32], closed: [u8], clip: win32_gdi32_a.GdiRect,
+) -> Option<Vec<win32_gdi32_a.GdiRect>> needs { port_guest_mem.GuestMemSys, port_wave_abi.WaveHostSys } {
+    let b = std.bytes.Bytes.new()
+    b.push_u32_le(counts.len().to_u32())
+    let base: u64 = 0u64
+    for i in 0u64..counts.len() {
+        let n = counts[i].to_u64()
+        let cl: u8 = if i < closed.len() && closed[i] != 0u8 { 1u8 } else { 0u8 }
+        b.push_byte(cl); b.push_byte(0u8); b.push_byte(0u8); b.push_byte(0u8)
+        b.push_u32_le(n.to_u32())
+        if (base + n) * 2u64 > pts_xy.len() { return .None }
+        for j in 0u64..n {
+            b.push_u32_le(pts_xy[(base + j) * 2u64].cast_unsigned())
+            b.push_u32_le(pts_xy[(base + j) * 2u64 + 1u64].cast_unsigned())
+        }
+        base += n
+    }
+    if !dashes.is_empty() {
+        b.push_u32_le(dashes.len().to_u32())
+        for i in 0u64..dashes.len() { b.push_u64_le(dashes[i].to_bits()) }
+    }
+    let payload = std.bytes.Bytes.into_vec(move b)
+    let cap = match style & 0x0F00u32 { 0x0100u32 => 2i32, 0x0200u32 => 0i32, _ => 1i32 }
+    let join = match style & 0xF000u32 { 0x1000u32 => 2i32, 0x2000u32 => 0i32, _ => 1i32 }
+    let wf = std.num.max(1i32, width).to_f64()
+    let mf = if miter.to_f64() < 1.0 { 1.0 } else { miter.to_f64() }
+    let brs = wb_v3_path_band_rects(
+        payload.view_of(), 2u64, wf.to_bits(), cap, join, mf.to_bits(),
+        true, clip.left, clip.top, clip.right, clip.bottom,
+    )?
+    let out: Vec<win32_gdi32_a.GdiRect> = Vec.with_capacity(brs.len())
+    for i in 0u64..brs.len() {
+        let r = brs[i]
+        out.push(win32_gdi32_a.GdiRect { left: r.left, top: r.top, right: r.right, bottom: r.bottom })
+    }
+    .Some(move out)
+}
+
+priv fn wb_v3_create_rgn_from_contours(
+    sh: std.sync.Shared<port_wave_abi.ShardPkgTable>,
+    contours: [Vec<win32_gdi32_b.GdiPoint>],
+    winding: bool,
+) -> u64 needs { port_guest_mem.GuestMemSys, port_wave_abi.WaveHostSys } {
+    let ec: [bool; 0] = []; let ed: [f64; 0] = []
+    let v = wb_v3_pack_contours(contours, ec, ed)
+    let flags: u64 = if winding { 1u64 } else { 0u64 }
+    let .Some(rs) = wb_v3_path_band_rects(v.view_of(), flags, 0u64, 0i32, 0i32, 0u64, false, 0i32, 0i32, 0i32, 0i32) else {
+        return 0u64
+    }
+    sib_gdi_a_create_rgn(sh, rs.view_of())
+}
+
+priv fn wb_v3_render_path(
+    sh: std.sync.Shared<port_wave_abi.ShardPkgTable>,
+    hdc: u64,
+    contours: [Vec<win32_gdi32_b.GdiPoint>],
+    closed: [bool],
+    fill: bool,
+    stroke: bool,
+) -> bool needs { port_guest_mem.GuestMemSys, port_wave_abi.WaveHostSys } {
+    if !fill && !stroke { return true }
+    let winding = if sib_gdi_a_dc_snapshot(sh, hdc) is .Some(dc) { dc.poly_fill == 2i32 } else { false }
+    if fill {
+        let hrgn = wb_v3_create_rgn_from_contours(sh, contours, winding)
+        if hrgn != 0u64 {
+            let _ = wb_call("gdi32.dll", "PaintRgn", [hdc, hrgn])
+            let _ = wb_fwd(port_wave_abi.WAVE_OP_GDI32_OBJECT_OP, 1u64, [hrgn])
+        }
+    }
+    if stroke {
+        for i in 0u64..contours.len() {
+            let pts = contours[i]
+            if pts.len() < 2u64 { continue }
+            let cl = i < closed.len() && closed[i]
+            let cnt = pts.len() + (if cl { 1u64 } else { 0u64 })
+            let va = wb_alloc(cnt * 8u64)
+            if va == 0u64 { return false }
+            for j in 0u64..pts.len() {
+                port_guest_mem.GuestMemSys.wr_u32(va + j * 8u64, pts[j].x.cast_unsigned())
+                port_guest_mem.GuestMemSys.wr_u32(va + j * 8u64 + 4u64, pts[j].y.cast_unsigned())
+            }
+            if cl {
+                port_guest_mem.GuestMemSys.wr_u32(va + pts.len() * 8u64, pts[0u64].x.cast_unsigned())
+                port_guest_mem.GuestMemSys.wr_u32(va + pts.len() * 8u64 + 4u64, pts[0u64].y.cast_unsigned())
+            }
+            let _ = wb_call("gdi32.dll", "Polyline", [hdc, va, cnt])
+            wb_free(va, cnt * 8u64)
+        }
+    }
+    true
+}
+
+// ---- ICM helpers (`0x0D09` 25..28 + `mscms.dll`) ----
+
+priv fn wb_v3_icm_create(h17: [u32], prof: [u8]) -> Option<u64> needs {
+    port_guest_mem.GuestMemSys, port_wave_abi.WaveHostSys,
+} {
+    if h17.len() < 17u64 || 68u64 + prof.len() > WB_MAX_IO_BUF { return .None }
+    let b = std.bytes.Bytes.with_capacity(68u64 + prof.len())
+    for i in 0u64..17u64 { b.push_u32_le(h17[i]) }
+    b.push_bytes(prof)
+    let v = std.bytes.Bytes.into_vec(move b)
+    let rep = port_wave_abi.WaveHostRep.zero()
+    let eo: [u8; 0] = []; let ea: [u64; 0] = []
+    if wb_v3_ct_call(25u64, ea, v.view_of(), mut eo, mut rep) == port_wave_abi.WAVE_HOST_OK && rep.r0 != 0u64 {
+        .Some(rep.r0)
+    } else { .None }
+}
+
+priv fn wb_v3_icm_between(s: [u8], d: [u8]) -> Option<u64> needs {
+    port_guest_mem.GuestMemSys, port_wave_abi.WaveHostSys,
+} {
+    if 4u64 + s.len() + d.len() > WB_MAX_IO_BUF { return .None }
+    let b = std.bytes.Bytes.with_capacity(4u64 + s.len() + d.len())
+    b.push_u32_le(s.len().to_u32()); b.push_bytes(s); b.push_bytes(d)
+    let v = std.bytes.Bytes.into_vec(move b)
+    let rep = port_wave_abi.WaveHostRep.zero()
+    let eo: [u8; 0] = []; let ea: [u64; 0] = []
+    if wb_v3_ct_call(26u64, ea, v.view_of(), mut eo, mut rep) == port_wave_abi.WAVE_HOST_OK && rep.r0 != 0u64 {
+        .Some(rep.r0)
+    } else { .None }
+}
+
+priv fn wb_v3_icm_release(id: u64) needs { port_guest_mem.GuestMemSys, port_wave_abi.WaveHostSys } {
+    if id == 0u64 { return }
+    let rep = port_wave_abi.WaveHostRep.zero()
+    let ei: [u8; 0] = []; let eo: [u8; 0] = []
+    let _ = wb_v3_ct_call(27u64, [id], ei, mut eo, mut rep)
+}
+
+priv fn wb_v3_icm_in_gamut(id: u64, c: u32) -> bool needs {
+    port_guest_mem.GuestMemSys, port_wave_abi.WaveHostSys,
+} {
+    let rep = port_wave_abi.WaveHostRep.zero()
+    let ei: [u8; 0] = []; let eo: [u8; 0] = []
+    wb_v3_ct_call(28u64, [id, c.to_u64()], ei, mut eo, mut rep) == port_wave_abi.WAVE_HOST_OK && rep.r0 != 0u64
+}
+
+priv fn wb_v3_icm_device_has_profile(dev: str) -> bool needs {
+    port_guest_mem.GuestMemSys, port_wave_abi.WaveHostSys,
+} {
+    let ds = wb_stage_wstr(dev)
+    if ds.0 == 0u64 { return false }
+    defer wb_free(ds.0, ds.1)
+    let et = wb_alloc(128u64)
+    if et == 0u64 { return false }
+    defer wb_free(et, 128u64)
+    for i in 0u64..16u64 { port_guest_mem.GuestMemSys.wr_u64(et + i * 8u64, 0u64) }
+    // ENUMTYPEW: dwSize=96, dwVersion=0x300, dwFields=ET_DEVICENAME (0x00020000), pDeviceName at +40
+    port_guest_mem.GuestMemSys.wr_u32(et, 96u32)
+    port_guest_mem.GuestMemSys.wr_u32(et + 4u64, 0x300u32)
+    port_guest_mem.GuestMemSys.wr_u32(et + 8u64, 0x0002_0000u32)
+    port_guest_mem.GuestMemSys.wr_u64(et + 40u64, ds.0)
+    let sz_va = et + 104u64
+    let cnt_va = et + 112u64
+    port_guest_mem.GuestMemSys.wr_u32(sz_va, 0u32)
+    let _ = wb_call("mscms.dll", "EnumColorProfilesW", [0u64, et, 0u64, sz_va, cnt_va])
+    let need = port_guest_mem.GuestMemSys.rd_u32(sz_va)
+    if need > 2u32 { return true }
+    let lo = wb_v3_ascii_lower(dev)
+    (lo == "display" || lo == "\\\\.\\display1") && wb_mscms_srgb_profile().is_some()
+}
+
+priv fn wb_v3_icm_register_cmm(cmm: u32, dll: str) -> bool needs {
+    port_guest_mem.GuestMemSys, port_wave_abi.WaveHostSys,
+} {
+    let s = wb_stage_wstr(dll)
+    if s.0 == 0u64 { return false }
+    let ok = (wb_call("mscms.dll", "RegisterCMMW", [0u64, cmm.to_u64(), s.0]) ?? 0u64) != 0u64
+    wb_free(s.0, s.1)
+    ok
+}
+
+priv fn wb_v3_icm_unregister_cmm(cmm: u32) -> bool needs {
+    port_guest_mem.GuestMemSys, port_wave_abi.WaveHostSys,
+} {
+    (wb_call("mscms.dll", "UnregisterCMMW", [0u64, cmm.to_u64()]) ?? 0u64) != 0u64
+}
+
+
+// ---- ICU & Uniscribe helpers ----
+
+priv fn wb_v3_icu_bidi(units: [u16], rtl: bool) -> Option<Vec<win32_gdi32_b.BidiItem>> needs {
+    port_guest_mem.GuestMemSys, port_wave_abi.WaveHostSys,
+} {
+    let n = units.len()
+    let b = std.bytes.Bytes.with_capacity(n * 2u64)
+    for i in 0u64..n { b.push_u16_le(units[i]) }
+    let v = std.bytes.Bytes.into_vec(move b)
+    let rep = port_wave_abi.WaveHostRep.zero()
+    let (rc, out) = wb_v3_ct_buf(30u64, [if rtl { 1u64 } else { 0u64 }], v.view_of(), n * 8u64, mut rep)
+    if rc != port_wave_abi.WAVE_HOST_OK || out.len() != n * 8u64 { return .None }
+    let ob = out.view_of()
+    let items: Vec<win32_gdi32_b.BidiItem> = Vec.with_capacity(n)
+    for i in 0u64..n {
+        items.push(win32_gdi32_b.BidiItem {
+            logical_index: (wb_v3_u32(ob, i * 8u64)?).to_u64()
+            rtl: (wb_v3_u32(ob, i * 8u64 + 4u64)?) != 0u32,
+        })
+    }
+    .Some(move items)
+}
+
+priv fn wb_v3_icu_char_dir(ch: u16) -> i32 needs { port_guest_mem.GuestMemSys, port_wave_abi.WaveHostSys } {
+    let rep = port_wave_abi.WaveHostRep.zero()
+    let ei: [u8; 0] = []; let eo: [u8; 0] = []
+    if wb_v3_ct_call(31u64, [ch.to_u64()], ei, mut eo, mut rep) == port_wave_abi.WAVE_HOST_OK { wb_i32(rep.r0) } else { 0i32 }
+}
+
+priv fn wb_v3_icu_char_mirror(ch: u16) -> u16 needs { port_guest_mem.GuestMemSys, port_wave_abi.WaveHostSys } {
+    let rep = port_wave_abi.WaveHostRep.zero()
+    let ei: [u8; 0] = []; let eo: [u8; 0] = []
+    if wb_v3_ct_call(31u64, [ch.to_u64()], ei, mut eo, mut rep) == port_wave_abi.WAVE_HOST_OK { (rep.r1 & 0xFFFFu64).to_u16() } else { ch }
+}
+
+priv fn wb_v3_is_combining(ch: u16) -> bool {
+    (ch >= 0x0300u16 && ch <= 0x036Fu16) || (ch >= 0x0483u16 && ch <= 0x0489u16)
+        || (ch >= 0x0591u16 && ch <= 0x05BDu16) || ch == 0x05BFu16
+        || ch == 0x05C1u16 || ch == 0x05C2u16 || ch == 0x05C4u16 || ch == 0x05C5u16 || ch == 0x05C7u16
+        || (ch >= 0x0610u16 && ch <= 0x061Au16) || (ch >= 0x064Bu16 && ch <= 0x065Fu16) || ch == 0x0670u16
+        || (ch >= 0x06D6u16 && ch <= 0x06DCu16) || (ch >= 0x06DFu16 && ch <= 0x06E4u16)
+        || ch == 0x06E7u16 || ch == 0x06E8u16 || (ch >= 0x06EAu16 && ch <= 0x06EDu16)
+        || ch == 0x0E31u16 || (ch >= 0x0E34u16 && ch <= 0x0E3Au16) || (ch >= 0x0E47u16 && ch <= 0x0E4Eu16)
+        || (ch >= 0x1DC0u16 && ch <= 0x1DFFu16) || (ch >= 0x20D0u16 && ch <= 0x20FFu16)
+        || (ch >= 0xFE20u16 && ch <= 0xFE2Fu16)
+}
+
+priv fn wb_v3_usp_is_zw(ch: u16) -> bool {
+    ch <= 0x0008u16 || ch == 0x000Bu16 || ch == 0x000Cu16
+        || (ch >= 0x000Eu16 && ch <= 0x001Fu16) || ch == 0x00ADu16
+        || (ch >= 0x200Bu16 && ch <= 0x200Fu16) || (ch >= 0x202Au16 && ch <= 0x202Eu16)
+        || (ch >= 0x2060u16 && ch <= 0x206Fu16) || ch == 0xFEFFu16
+        || wb_v3_is_combining(ch)
+}
+
+priv fn wb_v3_arabic_forms(ch: u16) -> Option<(u16, u16, u16, u16)> {
+    match ch {
+        0x0621u16 => .Some((0xFE80u16, 0xFE80u16, 0u16, 0u16))
+        0x0622u16 => .Some((0xFE81u16, 0xFE82u16, 0u16, 0u16))
+        0x0623u16 => .Some((0xFE83u16, 0xFE84u16, 0u16, 0u16))
+        0x0624u16 => .Some((0xFE85u16, 0xFE86u16, 0u16, 0u16))
+        0x0625u16 => .Some((0xFE87u16, 0xFE88u16, 0u16, 0u16))
+        0x0626u16 => .Some((0xFE89u16, 0xFE8Au16, 0xFE8Bu16, 0xFE8Cu16))
+        0x0627u16 => .Some((0xFE8Du16, 0xFE8Eu16, 0u16, 0u16))
+        0x0628u16 => .Some((0xFE8Fu16, 0xFE90u16, 0xFE91u16, 0xFE92u16))
+        0x0629u16 => .Some((0xFE93u16, 0xFE94u16, 0u16, 0u16))
+        0x062Au16 => .Some((0xFE95u16, 0xFE96u16, 0xFE97u16, 0xFE98u16))
+        0x062Bu16 => .Some((0xFE99u16, 0xFE9Au16, 0xFE9Bu16, 0xFE9Cu16))
+        0x062Cu16 => .Some((0xFE9Du16, 0xFE9Eu16, 0xFE9Fu16, 0xFEA0u16))
+        0x062Du16 => .Some((0xFEA1u16, 0xFEA2u16, 0xFEA3u16, 0xFEA4u16))
+        0x062Eu16 => .Some((0xFEA5u16, 0xFEA6u16, 0xFEA7u16, 0xFEA8u16))
+        0x062Fu16 => .Some((0xFEA9u16, 0xFEAAu16, 0u16, 0u16))
+        0x0630u16 => .Some((0xFEABu16, 0xFEACu16, 0u16, 0u16))
+        0x0631u16 => .Some((0xFEADu16, 0xFEAEu16, 0u16, 0u16))
+        0x0632u16 => .Some((0xFEAFu16, 0xFEB0u16, 0u16, 0u16))
+        0x0633u16 => .Some((0xFEB1u16, 0xFEB2u16, 0xFEB3u16, 0xFEB4u16))
+        0x0634u16 => .Some((0xFEB5u16, 0xFEB6u16, 0xFEB7u16, 0xFEB8u16))
+        0x0635u16 => .Some((0xFEB9u16, 0xFEBAu16, 0xFEBBu16, 0xFEBCu16))
+        0x0636u16 => .Some((0xFEBDu16, 0xFEBEu16, 0xFEBFu16, 0xFEC0u16))
+        0x0637u16 => .Some((0xFEC1u16, 0xFEC2u16, 0xFEC3u16, 0xFEC4u16))
+        0x0638u16 => .Some((0xFEC5u16, 0xFEC6u16, 0xFEC7u16, 0xFEC8u16))
+        0x0639u16 => .Some((0xFEC9u16, 0xFECAu16, 0xFECBu16, 0xFECCu16))
+        0x063Au16 => .Some((0xFECDu16, 0xFECEu16, 0xFECFu16, 0xFED0u16))
+        0x0641u16 => .Some((0xFED1u16, 0xFED2u16, 0xFED3u16, 0xFED4u16))
+        0x0642u16 => .Some((0xFED5u16, 0xFED6u16, 0xFED7u16, 0xFED8u16))
+        0x0643u16 => .Some((0xFED9u16, 0xFEDAu16, 0xFEDBu16, 0xFEDCu16))
+        0x0644u16 => .Some((0xFEDDu16, 0xFEDEu16, 0xFEDFu16, 0xFEE0u16))
+        0x0645u16 => .Some((0xFEE1u16, 0xFEE2u16, 0xFEE3u16, 0xFEE4u16))
+        0x0646u16 => .Some((0xFEE5u16, 0xFEE6u16, 0xFEE7u16, 0xFEE8u16))
+        0x0647u16 => .Some((0xFEE9u16, 0xFEEAu16, 0xFEEBu16, 0xFEECu16))
+        0x0648u16 => .Some((0xFEEDu16, 0xFEEEu16, 0u16, 0u16))
+        0x0649u16 => .Some((0xFEEFu16, 0xFEF0u16, 0u16, 0u16))
+        0x064Au16 => .Some((0xFEF1u16, 0xFEF2u16, 0xFEF3u16, 0xFEF4u16))
+        _ => .None
+    }
+}
+
+priv fn wb_v3_arabic_shape(units: [u16], idx: u64, ch: u16, lb: bool, la: bool) -> u16 {
+    let .Some((iso, fin, init, med)) = wb_v3_arabic_forms(ch) else { return ch }
+    let prev = lb
+    let pi = idx
+    while pi > 0u64 {
+        pi -= 1u64
+        let u = units[pi]
+        if !wb_v3_is_combining(u) {
+            prev = u == 0x0640u16 || u == 0x200Du16 || (if wb_v3_arabic_forms(u) is .Some(f) { f.2 != 0u16 } else { false })
+            break
+        }
+    }
+    let next = la
+    let ni = idx + 1u64
+    while ni < units.len() {
+        let u = units[ni]
+        if !wb_v3_is_combining(u) {
+            next = u == 0x0640u16 || u == 0x200Du16 || (u != 0x0621u16 && wb_v3_arabic_forms(u).is_some())
+            break
+        }
+        ni += 1u64
+    }
+    if prev && next { if med != 0u16 { med } else { fin } }
+    else if prev { fin }
+    else if next { if init != 0u16 { init } else { iso } }
+    else { iso }
+}
+
+priv fn wb_v3_usp_placement(
+    sh: std.sync.Shared<port_wave_abi.ShardPkgTable>,
+    hdc: u64,
+    height: i32,
+    units: [u16],
+    glyphs: [u16],
+    ligate_max: Option<u16>,
+    gpos: bool,
+) -> Option<win32_gdi32_b.PlacementLayout> needs { port_guest_mem.GuestMemSys, port_wave_abi.WaveHostSys } {
+    if units.len() != glyphs.len() { return .None }
+    let has_surr = for i in 0u64..units.len() {
+        if units[i] >= 0xD800u16 && units[i] <= 0xDBFFu16 { break true }
+    } else { false }
+    if ligate_max.is_none() && !gpos && !has_surr {
+        let n = units.len()
+        let gs: Vec<u16> = Vec.with_capacity(n)
+        let idxs: Vec<u64> = Vec.with_capacity(n)
+        let kern: Vec<i32> = Vec.with_capacity(n)
+        let marks: Vec<bool> = Vec.with_capacity(n)
+        for i in 0u64..n {
+            gs.push(glyphs[i]); idxs.push(i); kern.push(0i32); marks.push(wb_v3_is_combining(units[i]))
+        }
+        return .Some(win32_gdi32_b.PlacementLayout { glyphs: move gs, indices: move idxs, kern: move kern, marks: move marks })
+    }
+    let font = sib_gdi_a_dc_font(sh, hdc) ?? win32_gdi32_b.FontData {}
+    let b = std.bytes.Bytes.new()
+    wb_v3_push_font(mut b, font)
+    b.push_u32_le(units.len().to_u32())
+    for i in 0u64..units.len() { b.push_u16_le(units[i]) }
+    let payload = std.bytes.Bytes.into_vec(move b)
+    let lig = match ligate_max { .Some(v) => v.to_u64() + 1u64, .None => 0u64 }
+    let rep = port_wave_abi.WaveHostRep.zero()
+    let (rc, out) = wb_v3_ct_buf(
+        32u64, [wb_i32_u64(height), lig, if gpos { 1u64 } else { 0u64 }],
+        payload.view_of(), 8u64 + units.len() * 12u64, mut rep,
+    )
+    if rc != port_wave_abi.WAVE_HOST_OK { return .None }
+    let ob = out.view_of()
+    let ng = wb_v3_u32(ob, 0u64)?.to_u64()
+    let ni = wb_v3_u32(ob, 4u64)?.to_u64()
+    let pos: u64 = 8u64
+    let gs: Vec<u16> = Vec.with_capacity(ng)
+    for _ in 0u64..ng { gs.push(wb_v3_u16(ob, pos)?); pos += 2u64 }
+    let idxs: Vec<u64> = Vec.with_capacity(ni)
+    for _ in 0u64..ni { idxs.push((wb_v3_u32(ob, pos)?).to_u64()); pos += 4u64 }
+    let kern: Vec<i32> = Vec.with_capacity(ng)
+    for _ in 0u64..ng { kern.push(wb_v3_i32(ob, pos)?); pos += 4u64 }
+    let marks: Vec<bool> = Vec.with_capacity(ng)
+    if pos + ng > ob.len() { return .None }
+    for i in 0u64..ng { marks.push(ob[pos + i] != 0u8) }
+    .Some(win32_gdi32_b.PlacementLayout { glyphs: move gs, indices: move idxs, kern: move kern, marks: move marks })
+}

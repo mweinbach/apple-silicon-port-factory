@@ -14,9 +14,20 @@ priv fn bridge_gdi32_a(
     port_guest_mem.GuestMemSys,
     port_wave_abi.WaveHostSys,
 } {
-    provide { WaveGdi32AHost(sh.share()) } {
+    let snap = wb_v3_capture_gdi_a_snap(st, req.rcx)
+    let pending: std.sync.Shared<std.sync.Mutex<Vec<WbPendingTextBlit>>> = std.sync.Shared.new(std.sync.Mutex.new([]))
+    let rep = provide { WaveGdi32AHost(sh.share(), move snap, pending.share()) } {
         dispatch_body_gdi32_a(mut st, req)
     }
+    let blits: Vec<WbPendingTextBlit> = []
+    std.sync.Shared.with(pending) { mu =>
+        mu.with { v => blits = std.mem.take(mut v) }
+    }
+    std.sync.Shared.release_mutex(move pending)
+    if !blits.is_empty() {
+        wb_v3_flush_pending_blits(mut st, blits.view_of())
+    }
+    rep
 }
 
 priv fn bridge_gdi32_b(

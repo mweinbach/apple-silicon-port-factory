@@ -1,0 +1,626 @@
+// SPDX-License-Identifier: MIT OR Apache-2.0
+/// Additive Wave 3 CoreText font/text (`0x1606` subops `40..55`) and
+/// DirectWrite (`WaveD2d1ExtHost`) host-bridge helpers for `win32_shard_gdi_d2d`.
+namespace win32_shard_gdi_d2d
+
+// ---------------------------------------------------------------------------
+// 4. `WaveGdiplusBHost` CoreText font & text helpers (`0x1606` subops 40..55)
+// ---------------------------------------------------------------------------
+
+priv fn gd_v3_parse_faces(raw: [u8], count: u64, mut out: Vec<win32_gdiplus_b.HostFontFace>) -> bool {
+    let pos: u64 = 0u64
+    for _ in 0u64..count {
+        if pos + 16u64 > raw.len() { return false }
+        let host_face_id = gd_v3_ld64(raw, pos)
+        let units_per_em = std.bytes.load_u16_le(raw, pos + 8u64)
+        let symbolic_traits = std.bytes.load_u32_le(raw, pos + 12u64)
+        pos += 16u64
+        let .Some(family_name) = gd_v3_rd_str(raw, mut pos) else { return false }
+        let .Some(hhea) = gd_v3_rd_bytes(raw, mut pos) else { return false }
+        let .Some(os2) = gd_v3_rd_bytes(raw, mut pos) else { return false }
+        let .Some(name_table) = gd_v3_rd_bytes(raw, mut pos) else { return false }
+        let .Some(vdmx) = gd_v3_rd_bytes(raw, mut pos) else { return false }
+        out.push(win32_gdiplus_b.HostFontFace {
+            host_face_id, family_name, units_per_em,
+            hhea: move hhea, os2: move os2, name_table: move name_table, vdmx: move vdmx,
+            symbolic_traits,
+        })
+    }
+    true
+}
+
+priv fn gd_v3_font_load_installed() -> Result<Vec<win32_gdiplus_b.HostFontFace>, u32> needs {
+    port_guest_mem.GuestMemSys,
+    port_wave_abi.WaveHostSys,
+} {
+    let out: Vec<win32_gdiplus_b.HostFontFace> = []
+    let empty_in: [u8; 0] = []
+    let start: u64 = 0u64
+    for _page in 0u64..1024u64 {
+        let a: [u64; 2] = [start, GD_V3_PAGE_BYTES]
+        let (rc, raw, rep) = gd_v3_ct_call(40u64, a, empty_in, GD_V3_PAGE_BYTES)
+        if rc != port_wave_abi.WAVE_HOST_OK { return .Err(gd_v3_gp_err(rc, rep)) }
+        let total = rep.r0
+        let next = rep.r1
+        let cnt = rep.r2
+        if cnt > 0u64 && !gd_v3_parse_faces(raw.view_of(), cnt, mut out) {
+            return .Err(GD_GP_GENERIC)
+        }
+        if total == 0u64 || next >= total || cnt == 0u64 || next <= start { break }
+        start = next
+    }
+    .Ok(move out)
+}
+
+priv fn gd_v3_font_load_private(bytes: [u8]) -> Result<Vec<win32_gdiplus_b.HostFontFace>, u32> needs {
+    port_guest_mem.GuestMemSys,
+    port_wave_abi.WaveHostSys,
+} {
+    let empty_a: [u64; 0] = []
+    let (rc, raw, rep) = gd_v3_ct_call(41u64, empty_a, bytes, 65536u64)
+    if rc != port_wave_abi.WAVE_HOST_OK { return .Err(gd_v3_gp_err(rc, rep)) }
+    let out: Vec<win32_gdiplus_b.HostFontFace> = []
+    if !gd_v3_parse_faces(raw.view_of(), rep.r0, mut out) { return .Err(GD_GP_GENERIC) }
+    .Ok(move out)
+}
+
+priv fn gd_v3_font_register_meta(h: u64, fam: u64, w: u16, cs: u8, id: u64) needs {
+    port_guest_mem.GuestMemSys,
+    port_wave_abi.WaveHostSys,
+} {
+    let meta = w.to_u64() | (cs.to_u64() << 16u64)
+    gd_shared_reg(GD_SHK_V3_FONT_FACE_ID, h, id, meta)
+    gd_shared_reg(GD_SHK_V3_FONT_FAMILY, h, fam, 0u64)
+}
+
+priv fn gd_v3_font_clear_meta(h: u64) needs {
+    port_guest_mem.GuestMemSys,
+    port_wave_abi.WaveHostSys,
+} {
+    gd_shared_rem(GD_SHK_V3_FONT_FACE_ID, h)
+    gd_shared_rem(GD_SHK_V3_FONT_FAMILY, h)
+}
+
+priv fn gd_v3_font_get_info(h: u64) -> Option<win32_gdiplus_b.HostFontInfo> needs {
+    port_guest_mem.GuestMemSys,
+    port_wave_abi.WaveHostSys,
+} {
+    let info = gd_gdip_read_font_info(GPB_SELF_SLOT, h)?
+    if gd_shared_lookup(GD_SHK_V3_FONT_FACE_ID, h) is .Some((fid, meta)) {
+        info.host_face_id = fid
+        let w = (meta & 0xFFFFu64).to_u16()
+        if w != 0u16 { info.weight = w }
+        info.charset = ((meta >> 16u64) & 0xFFu64).to_u8()
+    }
+    if gd_shared_lookup(GD_SHK_V3_FONT_FAMILY, h) is .Some((fam, _)) {
+        info.family_handle = fam
+    }
+    .Some(move info)
+}
+
+priv fn gd_v3_font_scaled_metrics(id: u64, em: f32, style: i32) -> Result<win32_gdiplus_b.HostScaledFontMetrics, u32> needs {
+    port_guest_mem.GuestMemSys,
+    port_wave_abi.WaveHostSys,
+} {
+    let empty_in: [u8; 0] = []
+    let a: [u64; 3] = [id, gd_f32_u64(em), gd_i32_u64(style)]
+    let (rc, raw, rep) = gd_v3_ct_call(42u64, a, empty_in, 20u64)
+    if rc != port_wave_abi.WAVE_HOST_OK { return .Err(gd_v3_gp_err(rc, rep)) }
+    if raw.len() < 20u64 { return .Err(GD_GP_GENERIC) }
+    .Ok(win32_gdiplus_b.HostScaledFontMetrics {
+        ascent: std.f32.from_bits(std.bytes.load_u32_le(raw.view_of(), 0u64)),
+        descent: std.f32.from_bits(std.bytes.load_u32_le(raw.view_of(), 4u64)),
+        underline_pos: std.f32.from_bits(std.bytes.load_u32_le(raw.view_of(), 8u64)),
+        underline_thickness: std.f32.from_bits(std.bytes.load_u32_le(raw.view_of(), 12u64)),
+        x_height: std.f32.from_bits(std.bytes.load_u32_le(raw.view_of(), 16u64)),
+    })
+}
+
+priv fn gd_v3_text_shape_paragraph(
+    id: u64, em: f32, style: i32, units: [u16], flags: i32, lang: u16, first_tab: f32, tabs: [f32],
+) -> Result<u64, u32> needs {
+    port_guest_mem.GuestMemSys,
+    port_wave_abi.WaveHostSys,
+} {
+    let b = std.bytes.Bytes.with_capacity(8u64 + units.len() * 2u64 + tabs.len() * 4u64)
+    b.push_u32_le(units.len().to_u32())
+    b.push_u32_le(tabs.len().to_u32())
+    for i in 0u64..units.len() { b.push_u16_le(units[i]) }
+    gd_v3_push_f32_arr(mut b, tabs)
+    let payload = std.bytes.Bytes.into_vec(move b)
+    let a: [u64; 6] = [
+        id, gd_f32_u64(em), gd_i32_u64(style), gd_i32_u64(flags), lang.to_u64(), gd_f32_u64(first_tab),
+    ]
+    let (rc, _, rep) = gd_v3_ct_call(43u64, a, payload.view_of(), 0u64)
+    if rc != port_wave_abi.WAVE_HOST_OK { return .Err(gd_v3_gp_err(rc, rep)) }
+    .Ok(rep.r0)
+}
+
+priv fn gd_v3_text_release_handle(subop: u64, h: u64) needs {
+    port_guest_mem.GuestMemSys,
+    port_wave_abi.WaveHostSys,
+} {
+    if h == 0u64 { return }
+    let empty_in: [u8; 0] = []
+    let a: [u64; 1] = [h]
+    let _ = gd_v3_ct_call(subop, a, empty_in, 0u64)
+}
+
+priv fn gd_v3_text_suggest_break(ts: u64, start: u64, width: f64, words: bool) -> u64 needs {
+    port_guest_mem.GuestMemSys,
+    port_wave_abi.WaveHostSys,
+} {
+    let empty_in: [u8; 0] = []
+    let a: [u64; 4] = [ts, start, std.f64.to_bits(width), if words { 1u64 } else { 0u64 }]
+    let (rc, _, rep) = gd_v3_ct_call(45u64, a, empty_in, 0u64)
+    if rc == port_wave_abi.WAVE_HOST_OK { rep.r0 } else { 0u64 }
+}
+
+priv fn gd_v3_text_create_line(ts: u64, start: u64, end: u64, rtl: bool) -> Result<win32_gdiplus_b.HostShapedLine, u32> needs {
+    port_guest_mem.GuestMemSys,
+    port_wave_abi.WaveHostSys,
+} {
+    let empty_in: [u8; 0] = []
+    let a: [u64; 4] = [ts, start, end, if rtl { 1u64 } else { 0u64 }]
+    let (rc, raw, rep) = gd_v3_ct_call(46u64, a, empty_in, 32u64)
+    if rc != port_wave_abi.WAVE_HOST_OK { return .Err(gd_v3_gp_err(rc, rep)) }
+    if raw.len() < 32u64 { return .Err(GD_GP_GENERIC) }
+    .Ok(win32_gdiplus_b.HostShapedLine {
+        handle: gd_v3_ld64(raw.view_of(), 0u64),
+        start,
+        end,
+        advance: std.f32.from_bits(std.bytes.load_u32_le(raw.view_of(), 8u64)),
+        origin: std.f32.from_bits(std.bytes.load_u32_le(raw.view_of(), 12u64)),
+        image_bounds: win32_gdiplus_b.GpRectF {
+            x: std.f32.from_bits(std.bytes.load_u32_le(raw.view_of(), 16u64)),
+            y: std.f32.from_bits(std.bytes.load_u32_le(raw.view_of(), 20u64)),
+            width: std.f32.from_bits(std.bytes.load_u32_le(raw.view_of(), 24u64)),
+            height: std.f32.from_bits(std.bytes.load_u32_le(raw.view_of(), 28u64)),
+        },
+    })
+}
+
+priv fn gd_v3_text_cluster_range(ts: u64, index: u64) -> (u64, u64) needs {
+    port_guest_mem.GuestMemSys,
+    port_wave_abi.WaveHostSys,
+} {
+    let empty_in: [u8; 0] = []
+    let a: [u64; 2] = [ts, index]
+    let (rc, _, rep) = gd_v3_ct_call(48u64, a, empty_in, 0u64)
+    if rc == port_wave_abi.WAVE_HOST_OK { (rep.r0, rep.r1) } else { (index, index + 1u64) }
+}
+
+priv fn gd_v3_text_line_intervals(line: u64, start: u64, end: u64) -> Vec<win32_gdiplus_b.HostInterval> needs {
+    port_guest_mem.GuestMemSys,
+    port_wave_abi.WaveHostSys,
+} {
+    let empty_in: [u8; 0] = []
+    let a: [u64; 3] = [line, start, end]
+    let (rc, raw, _) = gd_v3_ct_call(49u64, a, empty_in, 256u64)
+    if rc != port_wave_abi.WAVE_HOST_OK || raw.len() < 4u64 { return [] }
+    let cnt = std.bytes.load_u32_le(raw.view_of(), 0u64).to_u64()
+    if 4u64 + cnt * 8u64 > raw.len() { return [] }
+    let out: Vec<win32_gdiplus_b.HostInterval> = Vec.with_capacity(cnt)
+    for i in 0u64..cnt {
+        let o = 4u64 + i * 8u64
+        out.push(win32_gdiplus_b.HostInterval {
+            offset: std.f32.from_bits(std.bytes.load_u32_le(raw.view_of(), o)),
+            width: std.f32.from_bits(std.bytes.load_u32_le(raw.view_of(), o + 4u64)),
+        })
+    }
+    move out
+}
+
+priv fn gd_v3_parse_outline(raw: [u8]) -> Option<win32_gdiplus_b.PathData> {
+    if raw.len() < 4u64 { return .None }
+    let cnt = std.bytes.load_u32_le(raw, 0u64).to_u64()
+    if 4u64 + cnt * 9u64 > raw.len() { return .None }
+    let entries: Vec<win32_gdiplus_b.PathVertex> = Vec.with_capacity(cnt)
+    for i in 0u64..cnt {
+        let o = 4u64 + i * 9u64
+        entries.push(win32_gdiplus_b.PathVertex {
+            point: win32_gdiplus_b.GpPointF {
+                x: std.f32.from_bits(std.bytes.load_u32_le(raw, o)),
+                y: std.f32.from_bits(std.bytes.load_u32_le(raw, o + 4u64)),
+            },
+            kind: raw[o + 8u64],
+        })
+    }
+    .Some(win32_gdiplus_b.PathData { fill: 1u32, entries: move entries })
+}
+
+priv fn gd_v3_text_line_outlines(line: u64, m: [f32; 6]) -> Result<win32_gdiplus_b.PathData, u32> needs {
+    port_guest_mem.GuestMemSys,
+    port_wave_abi.WaveHostSys,
+} {
+    let b = std.bytes.Bytes.with_capacity(24u64)
+    gd_v3_push_f32_arr(mut b, m)
+    let payload = std.bytes.Bytes.into_vec(move b)
+    let a: [u64; 1] = [line]
+    let (rc, raw, rep) = gd_v3_ct_call(50u64, a, payload.view_of(), 4096u64)
+    if rc != port_wave_abi.WAVE_HOST_OK { return .Err(gd_v3_gp_err(rc, rep)) }
+    match gd_v3_parse_outline(raw.view_of()) {
+        .Some(p) => .Ok(move p)
+        .None => .Err(GD_GP_GENERIC)
+    }
+}
+
+priv fn gd_v3_text_driver_advances(
+    id: u64, em: f32, style: i32, units: [u16], cmap: bool,
+) -> Result<Vec<win32_gdiplus_b.HostGlyphAdvance>, u32> needs {
+    port_guest_mem.GuestMemSys,
+    port_wave_abi.WaveHostSys,
+} {
+    let n = units.len()
+    let b = std.bytes.Bytes.with_capacity(n * 2u64)
+    for i in 0u64..n { b.push_u16_le(units[i]) }
+    let payload = std.bytes.Bytes.into_vec(move b)
+    let a: [u64; 4] = [id, gd_f32_u64(em), gd_i32_u64(style), if cmap { 1u64 } else { 0u64 }]
+    let (rc, raw, rep) = gd_v3_ct_call(51u64, a, payload.view_of(), n * 12u64)
+    if rc != port_wave_abi.WAVE_HOST_OK { return .Err(gd_v3_gp_err(rc, rep)) }
+    if raw.len() < n * 12u64 { return .Err(GD_GP_GENERIC) }
+    let out: Vec<win32_gdiplus_b.HostGlyphAdvance> = Vec.with_capacity(n)
+    for i in 0u64..n {
+        let o = i * 12u64
+        out.push(win32_gdiplus_b.HostGlyphAdvance {
+            glyph: std.bytes.load_u16_le(raw.view_of(), o),
+            advance: std.f64.from_bits(gd_v3_ld64(raw.view_of(), o + 4u64)),
+        })
+    }
+    .Ok(move out)
+}
+
+priv fn gd_v3_pack_driver_glyphs(
+    mut b: std.bytes.Bytes,
+    m: [f32; 6],
+    glyphs: [u16],
+    px: [f64],
+    py: [f64],
+) {
+    gd_v3_push_f32_arr(mut b, m)
+    b.push_u32_le(glyphs.len().to_u32())
+    for i in 0u64..glyphs.len() { b.push_u16_le(glyphs[i]) }
+    for i in 0u64..px.len() { gd_v3_push_u64_le(mut b, std.f64.to_bits(px[i])) }
+    for i in 0u64..py.len() { gd_v3_push_u64_le(mut b, std.f64.to_bits(py[i])) }
+}
+
+priv fn gd_v3_text_driver_ink(
+    id: u64, em: f32, style: i32, glyphs: [u16], px: [f64], py: [f64], m: [f32; 6],
+) -> Option<win32_gdiplus_b.GpRectF> needs {
+    port_guest_mem.GuestMemSys,
+    port_wave_abi.WaveHostSys,
+} {
+    let n = glyphs.len()
+    if n == 0u64 || px.len() != n || py.len() != n { return .None }
+    let b = std.bytes.Bytes.with_capacity(28u64 + n * 18u64)
+    gd_v3_pack_driver_glyphs(mut b, m, glyphs, px, py)
+    let payload = std.bytes.Bytes.into_vec(move b)
+    let a: [u64; 3] = [id, gd_f32_u64(em), gd_i32_u64(style)]
+    let (rc, raw, rep) = gd_v3_ct_call(52u64, a, payload.view_of(), 16u64)
+    if rc != port_wave_abi.WAVE_HOST_OK || rep.r0 == 0u64 || raw.len() < 16u64 { return .None }
+    .Some(win32_gdiplus_b.GpRectF {
+        x: std.f32.from_bits(std.bytes.load_u32_le(raw.view_of(), 0u64)),
+        y: std.f32.from_bits(std.bytes.load_u32_le(raw.view_of(), 4u64)),
+        width: std.f32.from_bits(std.bytes.load_u32_le(raw.view_of(), 8u64)),
+        height: std.f32.from_bits(std.bytes.load_u32_le(raw.view_of(), 12u64)),
+    })
+}
+
+priv fn gd_v3_text_draw_driver(
+    gr: u64,
+    brush: u64,
+    id: u64,
+    em: f32,
+    style: i32,
+    glyphs: [u16],
+    px: [f64],
+    py: [f64],
+    m: [f32; 6],
+) -> u32 needs {
+    port_guest_mem.GuestMemSys,
+    port_wave_abi.WaveHostSys,
+} {
+    let n = glyphs.len()
+    if n == 0u64 { return GD_GP_OK }
+    if px.len() != n || py.len() != n { return GD_GP_INVALID }
+    let .Some(graw) = gd_gdip_read_graphics_raw(GPB_SELF_SLOT, gr) else { return GD_GP_INVALID }
+    if graw.target_kind == 2u32 { return GD_GP_NOT_IMPL }
+    let .Some(sc) = gd_scratch_alloc(8u64) else { return GD_GP_OOM }
+    defer gd_scratch_free(sc)
+    let ta: [u64; 2] = [brush, sc.addr]
+    if gd_lo32(gd_call_dll_other(GPB_SELF_SLOT, GD_GP_DLL, "GdipGetBrushType", ta) ?? GD_GP_NOT_IMPL.to_u64()) != 0u32 {
+        return GD_GP_INVALID
+    }
+    if port_guest_mem.GuestMemSys.rd_u32(sc.addr) != 0u32 { return GD_GP_NOT_IMPL }
+    let ca: [u64; 2] = [brush, sc.addr + 4u64]
+    if gd_lo32(gd_call_dll_other(GPB_SELF_SLOT, GD_GP_DLL, "GdipGetSolidFillColor", ca) ?? GD_GP_NOT_IMPL.to_u64()) != 0u32 {
+        return GD_GP_INVALID
+    }
+    let col = port_guest_mem.GuestMemSys.rd_u32(sc.addr + 4u64)
+    let .Some(ink) = gd_v3_text_driver_ink(id, em, style, glyphs, px, py, m) else { return GD_GP_OK }
+    let ox_i = std.f64.to_i32_sat(std.f64.floor(ink.x.to_f64())) - 1i32
+    let oy_i = std.f64.to_i32_sat(std.f64.floor(ink.y.to_f64())) - 1i32
+    let rx_i = std.f64.to_i32_sat(std.f64.ceil((ink.x + ink.width).to_f64())) + 1i32
+    let ry_i = std.f64.to_i32_sat(std.f64.ceil((ink.y + ink.height).to_f64())) + 1i32
+    if rx_i <= ox_i || ry_i <= oy_i { return GD_GP_OK }
+    let w = (rx_i - ox_i).cast_unsigned()
+    let hp = (ry_i - oy_i).cast_unsigned()
+    if w > 8192u32 || hp > 8192u32 { return GD_GP_OOM }
+    let .Ok(npix) = try std.u64.checked_mul(w.to_u64(), hp.to_u64()) else { return GD_GP_OOM }
+    if npix * 4u64 > GD_MAX_PIXELS_BYTES { return GD_GP_OOM }
+    let b = std.bytes.Bytes.with_capacity(36u64 + n * 18u64)
+    b.push_u32_le(std.f32.to_bits(ox_i.to_f32()))
+    b.push_u32_le(std.f32.to_bits(oy_i.to_f32()))
+    gd_v3_pack_driver_glyphs(mut b, m, glyphs, px, py)
+    let payload = std.bytes.Bytes.into_vec(move b)
+    let a: [u64; 5] = [id, gd_f32_u64(em), gd_i32_u64(style), w.to_u64(), hp.to_u64()]
+    let (rc, mask, rep) = gd_v3_ct_call(53u64, a, payload.view_of(), npix)
+    if rc != port_wave_abi.WAVE_HOST_OK { return gd_v3_gp_err(rc, rep) }
+    if mask.len() < npix { return GD_GP_GENERIC }
+    let ba = (col >> 24u32) & 0xFFu32
+    let rgb = col & 0x00FF_FFFFu32
+    let argb: Vec<u32> = Vec.with_capacity(npix)
+    for i in 0u64..npix {
+        let a_eff = (mask[i].to_u32() * ba + 127u32) / 255u32
+        argb.push((a_eff << 24u32) | rgb)
+    }
+    let dst = win32_gdiplus_b.GpRectF { x: ox_i.to_f32(), y: oy_i.to_f32(), width: w.to_f32(), height: hp.to_f32() }
+    let src = win32_gdiplus_b.GpRectF { x: 0.0f32, y: 0.0f32, width: w.to_f32(), height: hp.to_f32() }
+    gd_gdip_draw_argb_snapshot(GPB_SELF_SLOT, gr, graw.world, w, hp, argb.view_of(), dst, src, false, false)
+}
+
+priv fn gd_v3_text_glyph_outline(
+    id: u64, em: f32, style: i32, glyph: u16, m: [f32; 6],
+) -> Result<win32_gdiplus_b.PathData, u32> needs {
+    port_guest_mem.GuestMemSys,
+    port_wave_abi.WaveHostSys,
+} {
+    let b = std.bytes.Bytes.with_capacity(24u64)
+    gd_v3_push_f32_arr(mut b, m)
+    let payload = std.bytes.Bytes.into_vec(move b)
+    let a: [u64; 4] = [id, gd_f32_u64(em), gd_i32_u64(style), glyph.to_u64()]
+    let (rc, raw, rep) = gd_v3_ct_call(54u64, a, payload.view_of(), 1024u64)
+    if rc != port_wave_abi.WAVE_HOST_OK { return .Err(gd_v3_gp_err(rc, rep)) }
+    match gd_v3_parse_outline(raw.view_of()) {
+        .Some(p) => .Ok(move p)
+        .None => .Err(GD_GP_GENERIC)
+    }
+}
+
+priv fn gd_v3_text_break_glyph(id: u64, em: f32, style: i32) -> Result<u16, u32> needs {
+    port_guest_mem.GuestMemSys,
+    port_wave_abi.WaveHostSys,
+} {
+    let empty_in: [u8; 0] = []
+    let a: [u64; 3] = [id, gd_f32_u64(em), gd_i32_u64(style)]
+    let (rc, _, rep) = gd_v3_ct_call(55u64, a, empty_in, 0u64)
+    if rc != port_wave_abi.WAVE_HOST_OK { return .Err(gd_v3_gp_err(rc, rep)) }
+    .Ok((rep.r0 & 0xFFFFu64).to_u16())
+}
+
+// ---------------------------------------------------------------------------
+// 5. `WaveD2d1ExtHost` DirectWrite layout & glyph rasterization helpers
+// ---------------------------------------------------------------------------
+
+priv fn gd_v3_com_call_f32(obj: u64, slot: u64) -> Option<f32> needs {
+    port_guest_mem.GuestMemSys,
+    port_wave_abi.WaveHostSys,
+} {
+    if obj <= 0xFFFFu64 { return .None }
+    let .Ok(vtbl) = try port_guest_mem.probe_ld64(obj) else { return .None }
+    if vtbl <= 0xFFFFu64 { return .None }
+    let .Ok(off) = try std.u64.checked_mul(slot, 8u64) else { return .None }
+    let .Ok(ent) = try std.u64.checked_add(vtbl, off) else { return .None }
+    let .Ok(fn_va) = try port_guest_mem.probe_ld64(ent) else { return .None }
+    if fn_va == 0u64 { return .None }
+    let req = port_wave_abi.WaveHostReq.for_op(port_wave_abi.WAVE_OP_DISPATCH_DLL_EXPORT)
+    req.a0 = fn_va
+    req.a1 = obj
+    req.nargs = 1u32
+    let rep = port_wave_abi.WaveHostRep.zero()
+    if port_wave_abi.host_call(mut req, mut rep) != port_wave_abi.WAVE_HOST_OK { return .None }
+    .Some(std.f32.from_bits(gd_lo32(rep.xmm0_lo)))
+}
+
+priv fn gd_v3_com_call_xmm(obj: u64, slot: u64, args: [u64], xmm_mask: u32, x0: u64, x1: u64, x2: u64, x3: u64) -> Option<u64> needs {
+    port_guest_mem.GuestMemSys,
+    port_wave_abi.WaveHostSys,
+} {
+    if obj <= 0xFFFFu64 { return .None }
+    let .Ok(vtbl) = try port_guest_mem.probe_ld64(obj) else { return .None }
+    if vtbl <= 0xFFFFu64 { return .None }
+    let .Ok(off) = try std.u64.checked_mul(slot, 8u64) else { return .None }
+    let .Ok(ent) = try std.u64.checked_add(vtbl, off) else { return .None }
+    let .Ok(fn_va) = try port_guest_mem.probe_ld64(ent) else { return .None }
+    if fn_va == 0u64 { return .None }
+    let full: Vec<u64> = Vec.with_capacity(args.len() + 1u64)
+    full.push(obj)
+    for i in 0u64..args.len() { full.push(args[i]) }
+    gd_call_va_xmm(fn_va, full.view_of(), xmm_mask, x0, x1, x2, x3)
+}
+
+priv fn gd_v3_dwrite_layout_text(
+    units: [u16],
+    text_format: u64,
+    max_w: f32,
+    max_h: f32,
+) -> Option<Vec<win32_d2d1_ext.GlyphRunInfo>> needs {
+    port_guest_mem.GuestMemSys,
+    port_wave_abi.WaveHostSys,
+} {
+    if text_format <= 0xFFFFu64 { return .None }
+    let empty_a: [u64; 0] = []
+    let wrap = gd_lo32(gd_com_call_slot(text_format, 13u64, empty_a) ?? 0u64)
+    let rdir = gd_lo32(gd_com_call_slot(text_format, 14u64, empty_a) ?? 0u64)
+    let flen = gd_lo32(gd_com_call_slot(text_format, 20u64, empty_a)?).to_u64()
+    let family = "Helvetica"
+    if flen > 0u64 && flen <= 256u64 {
+        let cap = flen + 1u64
+        if gd_scratch_alloc(cap * 2u64) is .Some(sc) {
+            let ga: [u64; 2] = [sc.addr, cap]
+            if gd_com_call_slot(text_format, 21u64, ga) is .Some(hr) && gd_lo_i32(hr) >= 0i32 {
+                if (try win32_rt_base.read_wstr_u16_lossy(sc.addr, cap)) is .Ok(s) && !s.is_empty() {
+                    family = s
+                }
+            }
+            gd_scratch_free(sc)
+        }
+    }
+    let weight = gd_lo32(gd_com_call_slot(text_format, 22u64, empty_a) ?? 400u64)
+    let style = gd_lo32(gd_com_call_slot(text_format, 23u64, empty_a) ?? 0u64)
+    let em = gd_v3_com_call_f32(text_format, 25u64) ?? 16.0f32
+    let eff_em = if std.f32.is_finite(em) && em > 0.0f32 { em } else { 16.0f32 }
+    let flags: u64 = (if wrap == 1u32 { 1u64 } else { 0u64 }) | (if rdir == 1u32 { 2u64 } else { 0u64 })
+    let fb = std.bytes.of_str(family)
+    let b = std.bytes.Bytes.with_capacity(8u64 + fb.len() + units.len() * 2u64)
+    b.push_u32_le(fb.len().to_u32())
+    b.push_bytes(fb.view_of())
+    b.push_u32_le(units.len().to_u32())
+    for i in 0u64..units.len() { b.push_u16_le(units[i]) }
+    let payload = std.bytes.Bytes.into_vec(move b)
+    let a: [u64; 6] = [
+        weight.to_u64(), style.to_u64(), gd_f32_u64(eff_em),
+        gd_f32_u64(max_w), gd_f32_u64(max_h), flags,
+    ]
+    let (rc, raw, _) = gd_v3_ct_call(63u64, a, payload.view_of(), 4096u64)
+    if rc != port_wave_abi.WAVE_HOST_OK || raw.len() < 4u64 { return .None }
+    let nruns = std.bytes.load_u32_le(raw.view_of(), 0u64).to_u64()
+    let pos: u64 = 4u64
+    let out: Vec<win32_d2d1_ext.GlyphRunInfo> = Vec.with_capacity(nruns)
+    for _ in 0u64..nruns {
+        if pos + 24u64 > raw.len() { return .None }
+        let fh = gd_v3_ld64(raw.view_of(), pos)
+        let rem = std.f32.from_bits(std.bytes.load_u32_le(raw.view_of(), pos + 8u64))
+        let bx = std.f32.from_bits(std.bytes.load_u32_le(raw.view_of(), pos + 12u64))
+        let by = std.f32.from_bits(std.bytes.load_u32_le(raw.view_of(), pos + 16u64))
+        let ng = std.bytes.load_u32_le(raw.view_of(), pos + 20u64).to_u64()
+        pos += 24u64
+        if ng * 6u64 > raw.len() - pos { return .None }
+        let gids: Vec<u16> = Vec.with_capacity(ng)
+        for i in 0u64..ng { gids.push(std.bytes.load_u16_le(raw.view_of(), pos + i * 2u64)) }
+        pos += ng * 2u64
+        let advs: Vec<f32> = Vec.with_capacity(ng)
+        for i in 0u64..ng { advs.push(std.f32.from_bits(std.bytes.load_u32_le(raw.view_of(), pos + i * 4u64))) }
+        pos += ng * 4u64
+        let run = win32_d2d1_ext.GlyphRunInfo.default()
+        run.font_face_va = fh
+        run.em_size = rem
+        run.baseline_x = bx
+        run.baseline_y = by
+        run.glyph_indices = move gids
+        run.glyph_advances = move advs
+        out.push(move run)
+    }
+    .Some(move out)
+}
+
+priv fn gd_v3_dwrite_rasterize_glyph(
+    font_face_va: u64,
+    gid: u16,
+    em_size: f32,
+) -> Option<win32_d2d1_ext.GlyphBitmap> needs {
+    port_guest_mem.GuestMemSys,
+    port_wave_abi.WaveHostSys,
+} {
+    if !std.f32.is_finite(em_size) || em_size <= 0.0f32 { return .None }
+    if (font_face_va & GD_CT_MAGIC_MASK) == GD_CT_DW_MAGIC {
+        let empty_in: [u8; 0] = []
+        let a: [u64; 3] = [font_face_va, gid.to_u64(), gd_f32_u64(em_size)]
+        let (rc, raw, _) = gd_v3_ct_call(61u64, a, empty_in, 4096u64)
+        if rc != port_wave_abi.WAVE_HOST_OK || raw.len() < 16u64 { return .None }
+        let w = std.bytes.load_u32_le(raw.view_of(), 0u64)
+        let hp = std.bytes.load_u32_le(raw.view_of(), 4u64)
+        let ox = std.bytes.load_u32_le(raw.view_of(), 8u64).cast_signed()
+        let oy = std.bytes.load_u32_le(raw.view_of(), 12u64).cast_signed()
+        let .Ok(npix) = try std.u64.checked_mul(w.to_u64(), hp.to_u64()) else { return .None }
+        if 16u64 + npix > raw.len() { return .None }
+        let alpha = Vec.zeroed_u8(npix)
+        for i in 0u64..npix { alpha[i] = raw[16u64 + i] }
+        return .Some(win32_d2d1_ext.GlyphBitmap { width: w, height: hp, offset_x: ox, offset_y: oy, alpha: move alpha })
+    }
+    if font_face_va <= 0xFFFFu64 { return .None }
+    let .Some(sc) = gd_scratch_alloc(128u64) else { return .None }
+    defer gd_scratch_free(sc)
+    let iid_va = sc.addr
+    let fac_va = sc.addr + 16u64
+    let gra_va = sc.addr + 24u64
+    let gid_va = sc.addr + 32u64
+    let run_va = sc.addr + 48u64
+    let rect_va = sc.addr + 96u64
+    // IID_IDWriteFactory = {B859EE5A-D838-4B5B-A2E8-1ADC7D93DB48}
+    let iid: [u8; 16] = [
+        0x5Au8, 0xEEu8, 0x59u8, 0xB8u8, 0x38u8, 0xD8u8, 0x5Bu8, 0x4Bu8,
+        0xA2u8, 0xE8u8, 0x1Au8, 0xDCu8, 0x7Du8, 0x93u8, 0xDBu8, 0x48u8,
+    ]
+    if !gd_stage_bytes(iid_va, iid) { return .None }
+    port_guest_mem.GuestMemSys.wr_u64(fac_va, 0u64)
+    let ca: [u64; 3] = [0u64, iid_va, fac_va]
+    let hr_f = gd_lo_i32(gd_call_dll("dwrite.dll", "DWriteCreateFactory", ca)?)
+    let fac = port_guest_mem.GuestMemSys.rd_u64(fac_va)
+    if hr_f < 0i32 || fac == 0u64 { return .None }
+    defer {
+        let empty_a: [u64; 0] = []
+        let _ = gd_com_call_slot(fac, 2u64, empty_a)
+    }
+    port_guest_mem.GuestMemSys.wr_u16(gid_va, gid)
+    port_guest_mem.GuestMemSys.wr_u64(run_va + 0u64, font_face_va)
+    port_guest_mem.GuestMemSys.wr_u32(run_va + 8u64, std.f32.to_bits(em_size))
+    port_guest_mem.GuestMemSys.wr_u32(run_va + 12u64, 1u32)
+    port_guest_mem.GuestMemSys.wr_u64(run_va + 16u64, gid_va)
+    port_guest_mem.GuestMemSys.wr_u64(run_va + 24u64, 0u64)
+    port_guest_mem.GuestMemSys.wr_u64(run_va + 32u64, 0u64)
+    port_guest_mem.GuestMemSys.wr_u64(run_va + 40u64, 0u64)
+    port_guest_mem.GuestMemSys.wr_u64(gra_va, 0u64)
+    let one = gd_f32_u64(1.0f32)
+    let ga: [u64; 8] = [run_va, one, 0u64, 0u64, 0u64, 0u64, 0u64, gra_va]
+    let hr_g = gd_lo_i32(gd_v3_com_call_xmm(fac, 23u64, ga, 0x04u32, 0u64, 0u64, one, 0u64)?)
+    let gra = port_guest_mem.GuestMemSys.rd_u64(gra_va)
+    if hr_g < 0i32 || gra == 0u64 { return .None }
+    defer {
+        let empty_a: [u64; 0] = []
+        let _ = gd_com_call_slot(gra, 2u64, empty_a)
+    }
+    let tex_ty: u64 = 0u64 // DWRITE_TEXTURE_ALIASED_1X1
+    let ba: [u64; 2] = [tex_ty, rect_va]
+    let hr_b = gd_lo_i32(gd_com_call_slot(gra, 3u64, ba)?)
+    if hr_b < 0i32 { return .None }
+    let l = port_guest_mem.GuestMemSys.rd_u32(rect_va + 0u64).cast_signed()
+    let t = port_guest_mem.GuestMemSys.rd_u32(rect_va + 4u64).cast_signed()
+    let r = port_guest_mem.GuestMemSys.rd_u32(rect_va + 8u64).cast_signed()
+    let bt = port_guest_mem.GuestMemSys.rd_u32(rect_va + 12u64).cast_signed()
+    if r <= l || bt <= t {
+        tex_ty = 1u64 // DWRITE_TEXTURE_CLEARTYPE_3X1
+        let ba2: [u64; 2] = [tex_ty, rect_va]
+        if gd_lo_i32(gd_com_call_slot(gra, 3u64, ba2)?) < 0i32 { return .None }
+        l = port_guest_mem.GuestMemSys.rd_u32(rect_va + 0u64).cast_signed()
+        t = port_guest_mem.GuestMemSys.rd_u32(rect_va + 4u64).cast_signed()
+        r = port_guest_mem.GuestMemSys.rd_u32(rect_va + 8u64).cast_signed()
+        bt = port_guest_mem.GuestMemSys.rd_u32(rect_va + 12u64).cast_signed()
+        if r <= l || bt <= t {
+            return .Some(win32_d2d1_ext.GlyphBitmap { width: 0u32, height: 0u32, offset_x: 0i32, offset_y: 0i32, alpha: [] })
+        }
+    }
+    let w = (r - l).cast_unsigned()
+    let hp = (bt - t).cast_unsigned()
+    let .Ok(npix) = try std.u64.checked_mul(w.to_u64(), hp.to_u64()) else { return .None }
+    let bpp: u64 = if tex_ty == 1u64 { 3u64 } else { 1u64 }
+    let .Ok(sz) = try std.u64.checked_mul(npix, bpp) else { return .None }
+    if sz > GD_MAX_SCRATCH { return .None }
+    let .Some(tsc) = gd_scratch_alloc(sz) else { return .None }
+    defer gd_scratch_free(tsc)
+    let ta: [u64; 4] = [tex_ty, rect_va, tsc.addr, sz]
+    if gd_lo_i32(gd_com_call_slot(gra, 4u64, ta)?) < 0i32 { return .None }
+    let raw = Vec.zeroed_u8(sz)
+    if !gd_read_guest(tsc.addr, mut raw.view_of_mut()) { return .None }
+    let alpha = if bpp == 1u64 {
+        move raw
+    } else {
+        let a_out = Vec.zeroed_u8(npix)
+        for i in 0u64..npix {
+            let sum = raw[i * 3u64].to_u32() + raw[i * 3u64 + 1u64].to_u32() + raw[i * 3u64 + 2u64].to_u32()
+            a_out[i] = ((sum + 1u32) / 3u32).to_u8()
+        }
+        move a_out
+    }
+    .Some(win32_d2d1_ext.GlyphBitmap { width: w, height: hp, offset_x: l, offset_y: t, alpha: move alpha })
+}

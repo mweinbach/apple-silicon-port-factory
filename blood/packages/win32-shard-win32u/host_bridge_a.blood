@@ -5,11 +5,13 @@ namespace win32_shard_win32u
 
 priv layer WaveGdi32AHost(
     move sh: std.sync.Shared<port_wave_abi.ShardPkgTable>,
+    move snap: WbGdiASnap,
+    move pending: std.sync.Shared<std.sync.Mutex<Vec<WbPendingTextBlit>>>,
 ): win32_gdi32_a.Gdi32AHost needs {
     port_guest_mem.GuestMemSys,
     port_wave_abi.WaveHostSys,
 } {
-    defer port_wave_abi.shared_table_release(move sh)
+    defer wb_v3_release_gdi_a_host(move sh, move pending)
 
     fn probe_guest_buffer(va: u64, bytes: u64, write: bool) -> bool { wb_probe(va, bytes, write) } // live
     fn is_valid_callback(fn_va: u64) -> bool { wb_is_valid_cb(fn_va) } // live
@@ -92,7 +94,9 @@ priv layer WaveGdi32AHost(
     fn global_unlock(hmem: u64) { wb_global_unlock(hmem) } // live
 
     fn create_printer_dc(_d: str, _dev: str, _out: str, _dm: u64, _w: bool, _info: bool) -> u64 { 0u64 } // fallback
-    fn font_get_metrics_w(_hdc: u64, _hfont: u64, _out_tmw_va: u64) -> i32 { -1i32 } // fallback
+    fn font_get_metrics_w(hdc: u64, hfont: u64, out_tmw_va: u64) -> i32 {
+        wb_v3_a_font_metrics_w(sh, snap, hdc, hfont, out_tmw_va)
+    } // live
     fn font_get_text_extent(
         hdc: u64, _hfont: u64, text_va: u64, count: i32, wide: bool, out_size_va: u64,
     ) -> i32 {
@@ -103,11 +107,20 @@ priv layer WaveGdi32AHost(
         ) else { return -1i32 }
         if wb_i32(r) != 0i32 { 1i32 } else { 0i32 }
     } // live
-    fn font_text_out(_hdc: u64, _x: i32, _y: i32, _t: u64, _c: i32, _wide: bool) -> i32 { -1i32 } // fallback
-    fn font_add_mem_resource(_fv: u64, _sz: u32, _res: u64, _nf: u64) -> u64 { 0u64 } // fallback
-    fn font_remove_mem_resource(_handle: u64) -> bool { false } // fallback
+    fn font_text_out(hdc: u64, x: i32, y: i32, t: u64, c: i32, wide: bool) -> i32 {
+        wb_v3_a_font_text_out(sh, snap, pending, hdc, x, y, t, c, wide)
+    } // live
+    fn font_add_mem_resource(fv: u64, sz: u32, res: u64, nf: u64) -> u64 {
+        wb_v3_a_add_mem_resource(sh, fv, sz, res, nf)
+    } // live
+    fn font_remove_mem_resource(handle: u64) -> bool {
+        wb_v3_a_remove_mem_resource(sh, handle)
+    } // live
     fn font_set_eudc_enabled(enable: bool) -> bool { sib_gdi_b_eudc_set(sh, enable) } // live
-    fn font_release(hfont: u64) { sib_gdi_b_on_font_deleted(sh, hfont) } // live
+    fn font_release(hfont: u64) {
+        wb_v3_font_clear_design(hfont)
+        sib_gdi_b_on_font_deleted(sh, hfont)
+    } // live
     fn font_alloc_handle() -> u64 { wb_w2f_alloc_host_font() } // live
 
     fn path_is_recording(hdc: u64) -> bool { sib_gdi_b_path_rec(sh, hdc) } // live
@@ -119,9 +132,11 @@ priv layer WaveGdi32AHost(
     ) -> bool { false } // fallback
     fn path_record_figures(_hdc: u64, _p: [i32], _c: [u32], _cl: bool, _fc: bool, _bz: bool) -> bool { false } // fallback
     fn path_stroke_region(
-        _hdc: u64, _w: i32, _st: u32, _ml: f32, _d: [f64],
-        _p: [i32], _c: [u32], _cl: [u8], _clip: win32_gdi32_a.GdiRect,
-    ) -> Option<Vec<win32_gdi32_a.GdiRect>> { .None } // fallback
+        _hdc: u64, w: i32, st: u32, ml: f32, d: [f64],
+        p: [i32], c: [u32], cl: [u8], clip: win32_gdi32_a.GdiRect,
+    ) -> Option<Vec<win32_gdi32_a.GdiRect>> {
+        wb_v3_a_path_stroke_region(w, st, ml, d, p, c, cl, clip)
+    } // live
 
     fn meta_kind(hdc: u64) -> u32 { sib_gdi_b_meta_kind(sh, hdc) } // live
     fn meta_record_attr(_hdc: u64, _tag: u32, _words: [u32]) -> bool { false } // fallback
@@ -178,9 +193,9 @@ priv layer WaveGdi32BHost(
     fn get_stock_object(idx: i32) -> u64 {
         wb_fwd(port_wave_abi.WAVE_OP_GDI32_OBJECT_OP, 2u64, [wb_i32_u64(idx)]) ?? 0u64
     } // live
-    fn dc_snapshot(hdc: u64) -> Option<win32_gdi32_b.DcSnapshot> { sib_gdi_a_dc_snapshot(sh, hdc) } // live
-    fn dc_resolve_font(hdc: u64) -> Option<win32_gdi32_b.FontData> { sib_gdi_a_dc_font(sh, hdc) } // live
-    fn font_data_by_handle(hfont: u64) -> Option<win32_gdi32_b.FontData> { sib_gdi_a_font_data(sh, hfont) } // live
+    fn dc_snapshot(hdc: u64) -> Option<win32_gdi32_b.DcSnapshot> { wb_v3_b_dc_snapshot(sh, hdc) } // live
+    fn dc_resolve_font(hdc: u64) -> Option<win32_gdi32_b.FontData> { wb_v3_b_dc_resolve_font(sh, hdc) } // live
+    fn font_data_by_handle(hfont: u64) -> Option<win32_gdi32_b.FontData> { wb_v3_b_font_data(sh, hfont) } // live
     fn dc_set_current_pos(hdc: u64, x: i32, y: i32) -> bool { sib_gdi_a_set_pos(sh, hdc, x, y) } // live
     fn dc_set_char_extra(hdc: u64, extra: i32) -> Option<i32> { wb_w2f_dc_set_char_extra(hdc, extra) } // live
     fn dc_set_text_justification(hdc: u64, be: i32, br: i32) -> bool { wb_w2f_dc_set_text_just(hdc, be, br) } // live
@@ -222,7 +237,9 @@ priv layer WaveGdi32BHost(
     fn create_font_indirect_w(lf92: [u8]) -> u64 {
         wb_gdi_call_stage1("CreateFontIndirectW", lf92) ?? 0u64
     } // live
-    fn font_set_design(_hfont: u64, _design: [i32]) -> bool { false } // fallback
+    fn font_set_design(hfont: u64, design: [i32]) -> bool {
+        wb_v3_font_set_design(sh, hfont, design)
+    } // live
     fn create_rect_rgn(l: i32, t: i32, r: i32, b: i32) -> u64 {
         wb_call("gdi32.dll", "CreateRectRgn", [wb_i32_u64(l), wb_i32_u64(t), wb_i32_u64(r), wb_i32_u64(b)]) ?? 0u64
     } // live
@@ -240,11 +257,17 @@ priv layer WaveGdi32BHost(
         h
     } // live
     fn create_region_from_rects(rects: [win32_gdi32_b.GdiRect]) -> u64 { sib_gdi_a_create_rgn(sh, rects) } // live
-    fn create_region_from_contours(_c: [Vec<win32_gdi32_b.GdiPoint>], _w: bool) -> u64 { 0u64 } // fallback
-    fn render_path(_hdc: u64, _c: [Vec<win32_gdi32_b.GdiPoint>], _cl: [bool], _f: bool, _s: bool) -> bool { false } // fallback
+    fn create_region_from_contours(c: [Vec<win32_gdi32_b.GdiPoint>], w: bool) -> u64 {
+        wb_v3_create_rgn_from_contours(sh, c, w)
+    } // live
+    fn render_path(hdc: u64, c: [Vec<win32_gdi32_b.GdiPoint>], cl: [bool], f: bool, s: bool) -> bool {
+        wb_v3_render_path(sh, hdc, c, cl, f, s)
+    } // live
     fn stroke_expand_path(
-        _c: [Vec<win32_gdi32_b.GdiPoint>], _cl: [bool], _wb: u64, _cap: i32, _j: i32, _mb: u64,
-    ) -> Option<Vec<win32_gdi32_b.PathSeg>> { .None } // fallback
+        c: [Vec<win32_gdi32_b.GdiPoint>], cl: [bool], wb: u64, cap: i32, j: i32, mb: u64,
+    ) -> Option<Vec<win32_gdi32_b.PathSeg>> {
+        wb_v3_stroke_expand_path(c, cl, wb, cap, j, mb)
+    } // live
     fn dc_opaque_fill_rect(hdc: u64, l: i32, t: i32, r: i32, b: i32, colorref: u32) -> bool {
         let br = wb_fwd(port_wave_abi.WAVE_OP_GDI32_OBJECT_OP, 7u64, [colorref.to_u64()]) ?? 0u64
         if br == 0u64 { return false }
@@ -332,45 +355,51 @@ priv layer WaveGdi32BHost(
         }
     } // live
     fn icm_standard_srgb_profile() -> Option<str> { wb_mscms_srgb_profile() } // live
-    fn icm_mapper_create(_h17: [u32], _prof: [u8]) -> Option<u64> { .None } // fallback
-    fn icm_mapper_between(_s: [u8], _d: [u8]) -> Option<u64> { .None } // fallback
-    fn icm_mapper_release(_id: u64) {} // fallback
-    fn icm_mapper_in_gamut(_id: u64, _c: u32) -> bool { false } // fallback
-    fn icm_device_has_profile(_dev: str) -> bool { false } // fallback
-    fn icm_register_cmm(_cmm: u32, _dll: str) -> bool { false } // fallback
-    fn icm_unregister_cmm(_cmm: u32) -> bool { false } // fallback
-    fn icm_update_legacy(_prof: str, _cmd: u32) -> bool { false } // fallback
+    fn icm_mapper_create(h17: [u32], prof: [u8]) -> Option<u64> { wb_v3_icm_create(h17, prof) } // live
+    fn icm_mapper_between(s: [u8], d: [u8]) -> Option<u64> { wb_v3_icm_between(s, d) } // live
+    fn icm_mapper_release(id: u64) { wb_v3_icm_release(id) } // live
+    fn icm_mapper_in_gamut(id: u64, c: u32) -> bool { wb_v3_icm_in_gamut(id, c) } // live
+    fn icm_device_has_profile(dev: str) -> bool { wb_v3_icm_device_has_profile(dev) } // live
+    fn icm_register_cmm(cmm: u32, dll: str) -> bool { wb_v3_icm_register_cmm(cmm, dll) } // live
+    fn icm_unregister_cmm(cmm: u32) -> bool { wb_v3_icm_unregister_cmm(cmm) } // live
+    fn icm_update_legacy(prof: str, cmd: u32) -> bool { wb_v3_icm_update_legacy(prof, cmd) } // live
 
-    fn has_truetype_rasterizer() -> bool { false } // fallback
-    fn font_parse_resource(_b: [u8]) -> Option<win32_gdi32_b.HostFontResource> { .None } // fallback
-    fn font_release_resource(_ht: u64) {} // fallback
-    fn font_open_resource_face(_ht: u64, _i: u64, _sz: u64) -> Option<u64> { .None } // fallback
-    fn font_open_face(_f: win32_gdi32_b.FontData) -> Option<u64> { .None } // fallback
-    fn font_close_face(_f: u64) {} // fallback
-    fn font_face_info(_f: u64) -> Option<win32_gdi32_b.HostFaceInfo> { .None } // fallback
-    fn font_face_table(_f: u64, _t: u32) -> Option<Vec<u8>> { .None } // fallback
-    fn font_face_coverage(_f: u64) -> Option<Vec<u8>> { .None } // fallback
-    fn font_face_glyphs(_f: u64, _u: [u16]) -> Option<Vec<u16>> { .None } // fallback
-    fn font_face_metrics(_f: u64, _g: [u16]) -> Option<Vec<win32_gdi32_b.HostGlyphMetric>> { .None } // fallback
-    fn font_face_file(_f: u64, _c: bool) -> Option<win32_gdi32_b.HostFontFileInfo> { .None } // fallback
-    fn font_file_read_at(_id: u64, _o: u64, _l: u64) -> Option<Vec<u8>> { .None } // fallback
-    fn font_file_close(_id: u64) {} // fallback
-    fn font_face_glyph_path(_f: u64, _g: u16, _x: win32_gdi32_b.Affine2D) -> Option<Vec<win32_gdi32_b.PathSeg>> { .None } // fallback
+    fn has_truetype_rasterizer() -> bool { wb_v3_has_tt_rasterizer() } // live
+    fn font_parse_resource(b: [u8]) -> Option<win32_gdi32_b.HostFontResource> { wb_v3_font_parse_resource(b) } // live
+    fn font_release_resource(ht: u64) { wb_v3_font_release_resource(ht) } // live
+    fn font_open_resource_face(ht: u64, i: u64, sz: u64) -> Option<u64> { wb_v3_font_open_res_face(ht, i, sz) } // live
+    fn font_open_face(f: win32_gdi32_b.FontData) -> Option<u64> { wb_v3_font_open_face(f) } // live
+    fn font_close_face(f: u64) { wb_v3_font_close_face(f) } // live
+    fn font_face_info(f: u64) -> Option<win32_gdi32_b.HostFaceInfo> { wb_v3_font_face_info(f) } // live
+    fn font_face_table(f: u64, t: u32) -> Option<Vec<u8>> { wb_v3_font_face_table(f, t) } // live
+    fn font_face_coverage(f: u64) -> Option<Vec<u8>> { wb_v3_font_face_coverage(f) } // live
+    fn font_face_glyphs(f: u64, u: [u16]) -> Option<Vec<u16>> { wb_v3_font_face_glyphs(f, u) } // live
+    fn font_face_metrics(f: u64, g: [u16]) -> Option<Vec<win32_gdi32_b.HostGlyphMetric>> { wb_v3_font_face_metrics(f, g) } // live
+    fn font_face_file(f: u64, c: bool) -> Option<win32_gdi32_b.HostFontFileInfo> { wb_v3_font_face_file(f, c) } // live
+    fn font_file_read_at(id: u64, o: u64, l: u64) -> Option<Vec<u8>> { wb_v3_font_file_read(id, o, l) } // live
+    fn font_file_close(id: u64) { wb_v3_font_file_close(id) } // live
+    fn font_face_glyph_path(f: u64, g: u16, x: win32_gdi32_b.Affine2D) -> Option<Vec<win32_gdi32_b.PathSeg>> { wb_v3_font_glyph_path(f, g, x) } // live
     fn font_face_render_glyph_gray(
-        _f: u64, _g: u16, _x: win32_gdi32_b.Affine2D, _w: u32, _h: u32, _tx: u64, _ty: u64, _aa: bool,
-    ) -> Option<Vec<u8>> { .None } // fallback
-    fn font_enum_system_faces(_r: str) -> Option<Vec<win32_gdi32_b.HostSystemFace>> { .None } // fallback
+        f: u64, g: u16, x: win32_gdi32_b.Affine2D, w: u32, h: u32, tx: u64, ty: u64, aa: bool,
+    ) -> Option<Vec<u8>> { wb_v3_font_render_gray(f, g, x, w, h, tx, ty, aa) } // live
+    fn font_enum_system_faces(r: str) -> Option<Vec<win32_gdi32_b.HostSystemFace>> { wb_v3_font_enum_system(r) } // live
     fn font_rasterize_text(
-        _hdc: u64, _f: win32_gdi32_b.FontData, _r: [win32_gdi32_b.PositionedRun],
-        _g: [win32_gdi32_b.PositionedGlyph], _cl: i32, _ct: i32, _cr: i32, _cb: i32, _col: u32,
-    ) -> bool { false } // fallback
+        hdc: u64, f: win32_gdi32_b.FontData, r: [win32_gdi32_b.PositionedRun],
+        g: [win32_gdi32_b.PositionedGlyph], cl: i32, ct: i32, cr: i32, cb: i32, col: u32,
+    ) -> bool {
+        let hbm = sib_gdi_a_cur_obj(sh, hdc, WB_OBJ_BITMAP)
+        let eff_hbm = if hbm != 0u64 { hbm } else {
+            wb_fwd(port_wave_abi.WAVE_OP_GDI32_OBJECT_OP, 5u64, [hdc, WB_OBJ_BITMAP.to_u64()]) ?? 0u64
+        }
+        wb_v3_b_rasterize_text(sh, eff_hbm, f, r, g, cl, ct, cr, cb, col)
+    } // live
 
-    fn icu_bidi_visual_order(_u: [u16], _rtl: bool) -> Option<Vec<win32_gdi32_b.BidiItem>> { .None } // fallback
-    fn icu_char_direction(_ch: u16) -> i32 { 0i32 } // fallback
-    fn icu_char_mirror(ch: u16) -> u16 { ch } // fallback
-    fn usp10_arabic_shape(_u: [u16], _i: u64, ch: u16, _lb: bool, _la: bool) -> u16 { ch } // fallback
+    fn icu_bidi_visual_order(u: [u16], rtl: bool) -> Option<Vec<win32_gdi32_b.BidiItem>> { wb_v3_icu_bidi(u, rtl) } // live
+    fn icu_char_direction(ch: u16) -> i32 { wb_v3_icu_char_dir(ch) } // live
+    fn icu_char_mirror(ch: u16) -> u16 { wb_v3_icu_char_mirror(ch) } // live
+    fn usp10_arabic_shape(u: [u16], i: u64, ch: u16, lb: bool, la: bool) -> u16 { wb_v3_arabic_shape(u, i, ch, lb, la) } // live
     fn usp10_placement_layout(
-        _hdc: u64, _h: i32, _u: [u16], _g: [u16], _lm: Option<u16>, _gp: bool,
-    ) -> Option<win32_gdi32_b.PlacementLayout> { .None } // fallback
-    fn usp10_is_zero_width(_ch: u16) -> bool { false } // fallback
+        hdc: u64, h: i32, u: [u16], g: [u16], lm: Option<u16>, gp: bool,
+    ) -> Option<win32_gdi32_b.PlacementLayout> { wb_v3_usp_placement(sh, hdc, h, u, g, lm, gp) } // live
+    fn usp10_is_zero_width(ch: u16) -> bool { wb_v3_usp_is_zw(ch) } // live
 }

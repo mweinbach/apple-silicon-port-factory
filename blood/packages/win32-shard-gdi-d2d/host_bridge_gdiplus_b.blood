@@ -234,11 +234,17 @@ priv layer WaveGdiplusBHost(
         let a: [u64; 3] = [h, data.len(), sc.addr]
         gd_lo32(gd_call_dll_other(GPB_SELF_SLOT, GD_GP_DLL, "GdipComment", a) ?? GD_GP_NOT_IMPL.to_u64())
     }
-    fn graphics_recording_image_points(_h: u64, _w: u32, _hp: u32, _px: [u32], _p0: win32_gdiplus_b.GpPointF, _p1: win32_gdiplus_b.GpPointF, _p2: win32_gdiplus_b.GpPointF, _s: win32_gdiplus_b.GpRectF) -> u32 { win32_gdiplus_b.GP_NOT_IMPLEMENTED }
-    fn graphics_read_pixels(_h: u64, _area: win32_gdiplus_b.RegionData) -> Vec<u32> fails { win32_gdiplus_b.GpErr } { fail win32_gdiplus_b.gp_fail(win32_gdiplus_b.GP_NOT_IMPLEMENTED) }
-    fn graphics_write_pixels(_h: u64, _area: win32_gdiplus_b.RegionData, _px: [u32]) -> u32 { win32_gdiplus_b.GP_NOT_IMPLEMENTED }
-    fn graphics_flood_mask(_h: u64, _area: win32_gdiplus_b.RegionData, _refc: u32, _res: u32, _surf: bool) -> Vec<u8> fails { win32_gdiplus_b.GpErr } { fail win32_gdiplus_b.gp_fail(win32_gdiplus_b.GP_NOT_IMPLEMENTED) }
-    fn graphics_invert_region(_h: u64, _area: win32_gdiplus_b.RegionData) -> u32 { win32_gdiplus_b.GP_NOT_IMPLEMENTED }
+    fn graphics_recording_image_points(h: u64, w: u32, hp: u32, px: [u32], p0: win32_gdiplus_b.GpPointF, p1: win32_gdiplus_b.GpPointF, p2: win32_gdiplus_b.GpPointF, s: win32_gdiplus_b.GpRectF) -> u32 {
+        gd_v3_record_image_points(sh, GPB_SELF_SLOT, h, w, hp, px, p0.x, p0.y, p1.x, p1.y, p2.x, p2.y, s.x, s.y, s.width, s.height)
+    }
+    fn graphics_read_pixels(h: u64, area: win32_gdiplus_b.RegionData) -> Vec<u32> fails { win32_gdiplus_b.GpErr } {
+        match gd_v3_gfx_read_pixels(h, area) { .Ok(v) => move v, .Err(e) => fail win32_gdiplus_b.gp_fail(e) }
+    }
+    fn graphics_write_pixels(h: u64, area: win32_gdiplus_b.RegionData, px: [u32]) -> u32 { gd_v3_gfx_write_pixels(h, area, px) }
+    fn graphics_flood_mask(h: u64, area: win32_gdiplus_b.RegionData, _refc: u32, res: u32, surf: bool) -> Vec<u8> fails { win32_gdiplus_b.GpErr } {
+        match gd_v3_gfx_flood_mask(h, area, res, surf) { .Ok(v) => move v, .Err(e) => fail win32_gdiplus_b.gp_fail(e) }
+    }
+    fn graphics_invert_region(h: u64, area: win32_gdiplus_b.RegionData) -> u32 { gd_v3_gfx_invert_region(h, area) }
     fn matrix_get(h: u64) -> Option<[f32; 6]> { gd_gdip_get_matrix(GPB_SELF_SLOT, h) }
     fn matrix_set(h: u64, m: [f32; 6]) -> u32 { gd_gdip_set_matrix(GPB_SELF_SLOT, h, m) }
     fn matrix_create(m: [f32; 6]) -> win32_gdiplus_b.HostHandleRes { gpb_res(gd_gdip_create_matrix(GPB_SELF_SLOT, m)) }
@@ -288,7 +294,8 @@ priv layer WaveGdiplusBHost(
         let a: [u64; 1] = [h]
         let st = gd_lo32(gd_call_dll_other(GPB_SELF_SLOT, GD_GP_DLL, "GdipDisposeImage", a) ?? GD_GP_NOT_IMPL.to_u64())
         if st == 0u32 { return 0u32 }
-        provide { WaveGdiplusCHost } {
+        let sh_c = sh.share()
+        provide { WaveGdiplusCHost(move sh_c) } {
             sh.with { tbl =>
                 match tbl.try_claim<Vec<win32_gdiplus_c.GdiplusCState>>(SLOT_GDIPLUS_C) {
                     .Claimed { lease, value } => {
@@ -340,8 +347,15 @@ priv layer WaveGdiplusBHost(
         let p: [u64; 5] = [w.to_u64(), hgt.to_u64(), 0u64, gd_i32_u64(fmt), 0u64]
         gpb_res(gd_gdip_out_handle(GPB_SELF_SLOT, "GdipCreateBitmapFromScan0", p, 0u32, 0u64, 0u64, 0u64, 0u64))
     }
-    fn draw_image_rect_rect(_g: u64, _i: u64, _dm: [f32; 6], _s: win32_gdiplus_b.GpRectF, _e: Option<win32_gdiplus_b.ResolvedEffects>, _ah: u64) -> u32 { win32_gdiplus_b.GP_NOT_IMPLEMENTED }
-    fn draw_argb_snapshot(g: u64, wm: [f32; 6], w: u32, h: u32, px: [u32], d: win32_gdiplus_b.GpRectF, s: win32_gdiplus_b.GpRectF, _e: Option<win32_gdiplus_b.ResolvedEffects>, n: bool, sc: bool) -> u32 {
+    fn draw_image_rect_rect(g: u64, i: u64, dm: [f32; 6], s: win32_gdiplus_b.GpRectF, e: Option<win32_gdiplus_b.ResolvedEffects>, _ah: u64) -> u32 {
+        gd_v3_draw_image_rect_rect(g, i, dm, s, e)
+    }
+    fn draw_argb_snapshot(g: u64, wm: [f32; 6], w: u32, h: u32, px: [u32], d: win32_gdiplus_b.GpRectF, s: win32_gdiplus_b.GpRectF, e: Option<win32_gdiplus_b.ResolvedEffects>, n: bool, sc: bool) -> u32 {
+        if e is .Some(eff) {
+            let mapped: Vec<u32> = Vec.with_capacity(px.len())
+            for i in 0u64..px.len() { mapped.push(win32_gdiplus_b.resolved_effects_apply(eff, px[i])) }
+            return gd_gdip_draw_argb_snapshot(GPB_SELF_SLOT, g, wm, w, h, mapped.view_of(), d, s, n, sc)
+        }
         gd_gdip_draw_argb_snapshot(GPB_SELF_SLOT, g, wm, w, h, px, d, s, n, sc)
     }
     fn metafile_acquire(h: u64) -> win32_gdiplus_b.HostImageInfo fails { win32_gdiplus_b.GpErr } {
@@ -375,7 +389,8 @@ priv layer WaveGdiplusBHost(
         }
     }
     fn metafile_read_records(h: u64) -> Vec<win32_gdiplus_b.HostMetaRecord> fails { win32_gdiplus_b.GpErr } {
-        let bits: Result<Vec<u8>, u32> = provide { WaveGdiplusCHost } {
+        let sh_c = sh.share()
+        let bits: Result<Vec<u8>, u32> = provide { WaveGdiplusCHost(move sh_c) } {
             sh.with { tbl =>
                 match tbl.try_claim<Vec<win32_gdiplus_c.GdiplusCState>>(SLOT_GDIPLUS_C) {
                     .Claimed { lease, value } => {
@@ -400,7 +415,8 @@ priv layer WaveGdiplusBHost(
     fn metafile_load(bytes: [u8], _expected_kind: u32) -> win32_gdiplus_b.HostHandleRes {
         let owned = Vec.zeroed_u8(bytes.len())
         for i in 0u64..bytes.len() { owned[i] = bytes[i] }
-        provide { WaveGdiplusCHost } {
+        let sh_c = sh.share()
+        provide { WaveGdiplusCHost(move sh_c) } {
             sh.with { tbl =>
                 match tbl.try_claim<Vec<win32_gdiplus_c.GdiplusCState>>(SLOT_GDIPLUS_C) {
                     .Claimed { lease, value } => {
@@ -641,7 +657,8 @@ priv layer WaveGdiplusBHost(
                 x: rects[i].x, y: rects[i].y, width: rects[i].width, height: rects[i].height,
             })
         }
-        provide { WaveGdiplusCHost } {
+        let sh_c = sh.share()
+        provide { WaveGdiplusCHost(move sh_c) } {
             sh.with { tbl =>
                 match tbl.try_claim<Vec<win32_gdiplus_c.GdiplusCState>>(SLOT_GDIPLUS_C) {
                     .Claimed { lease, value } => {
@@ -740,7 +757,9 @@ priv layer WaveGdiplusBHost(
         let a: [u64; 2] = [brush, sc.addr]
         gd_lo32(gd_call_dll_other(GPB_SELF_SLOT, GD_GP_DLL, "GdipGetBrushType", a) ?? 1u64) == 0u32
     }
-    fn brush_texture_pixels(_brush: u64) -> win32_gdiplus_b.HostBitmapPixels fails { win32_gdiplus_b.GpErr } { fail win32_gdiplus_b.gp_fail(win32_gdiplus_b.GP_NOT_IMPLEMENTED) }
+    fn brush_texture_pixels(brush: u64) -> win32_gdiplus_b.HostBitmapPixels fails { win32_gdiplus_b.GpErr } {
+        match gd_v3_brush_texture_pixels(sh, brush) { .Ok(v) => move v, .Err(e) => fail win32_gdiplus_b.gp_fail(e) }
+    }
     fn cap_create_custom(fill_path: u64, stroke_path: u64, base_cap: u32, base_inset: f32) -> win32_gdiplus_b.HostHandleRes {
         let bi = gd_f32_u64(base_inset)
         let p: [u64; 4] = [fill_path, stroke_path, base_cap.to_u64(), bi]
@@ -928,7 +947,9 @@ priv layer WaveGdiplusBHost(
             .Err(e) => fail win32_gdiplus_b.gp_fail(gpcore_win32_to_status(e))
         }
     }
-    fn compile_cmyk_icc_lut33(_data: [u8]) -> Vec<f32> fails { win32_gdiplus_b.GpErr } { fail win32_gdiplus_b.gp_fail(win32_gdiplus_b.GP_NOT_IMPLEMENTED) }
+    fn compile_cmyk_icc_lut33(data: [u8]) -> Vec<f32> fails { win32_gdiplus_b.GpErr } {
+        match gd_v3_compile_cmyk_lut33(data) { .Ok(v) => move v, .Err(e) => fail win32_gdiplus_b.gp_fail(e) }
+    }
     fn get_acp() -> u32 { gd_nls_get_cp(0u64, 1252u32) }
     fn get_oemcp() -> u32 { gd_nls_get_cp(1u64, 437u32) }
     fn is_dbcs_lead_byte(cp: u32, b: u8) -> bool {
@@ -1167,7 +1188,9 @@ priv layer WaveGdiplusBHost(
         let a: [u64; 3] = [0u64, sz, sc.addr]
         gd_call_dll("gdi32.dll", "ExtCreateRegion", a) ?? 0u64
     }
-    fn gdi_gradient_fill(_w: u32, _h: u32, _v: [u32], _m: [u32], _mode: u32) -> Vec<u32> fails { win32_gdiplus_b.GpErr } { fail win32_gdiplus_b.gp_fail(win32_gdiplus_b.GP_NOT_IMPLEMENTED) }
+    fn gdi_gradient_fill(w: u32, h: u32, v: [u32], m: [u32], mode: u32) -> Vec<u32> fails { win32_gdiplus_b.GpErr } {
+        match gd_v3_gdi_gradient_fill(w, h, v, m, mode) { .Ok(p) => move p, .Err(e) => fail win32_gdiplus_b.gp_fail(e) }
+    }
     fn gdi_blt_tile(_ty: u32, _op: u32, _dw: u32, _dh: u32, _dp: [u32], _p0: win32_gdiplus_b.GpPoint, _p1: win32_gdiplus_b.GpPoint, _p2: win32_gdiplus_b.GpPoint, _sw: u32, _sh: u32, _sp: [u32], _sr: win32_gdiplus_b.GdiRect, _sm: [f32; 6], _mh: u64, _mo: win32_gdiplus_b.GpPoint, _stm: i32, _hb: bool, _bk: u32, _bc: u32, _bh: u32, _btw: u32, _bth: u32, _btp: [u32], _oq: bool, _bg: u32, _ox: i32, _oy: i32) -> Vec<u32> fails { win32_gdiplus_b.GpErr } { fail win32_gdiplus_b.gp_fail(win32_gdiplus_b.GP_NOT_IMPLEMENTED) }
     fn dib_decode_record(info: [u8], bits: [u8], usage: u32, hpal: u64, mono_fg: u32, mono_bg: u32, is_mono: bool, pixel_alpha: bool, opacity: u8, has_key: bool, key: u32) -> win32_gdiplus_b.HostDecodedDib fails { win32_gdiplus_b.GpErr } {
         let sh_c = sh.share()
@@ -1224,10 +1247,18 @@ priv layer WaveGdiplusBHost(
     }
 
     // 7. Font & text
-    fn font_load_installed_faces() -> Vec<win32_gdiplus_b.HostFontFace> fails { win32_gdiplus_b.GpErr } { fail win32_gdiplus_b.gp_fail(win32_gdiplus_b.GP_NOT_IMPLEMENTED) }
-    fn font_load_private_faces(_bytes: [u8]) -> Vec<win32_gdiplus_b.HostFontFace> fails { win32_gdiplus_b.GpErr } { fail win32_gdiplus_b.gp_fail(win32_gdiplus_b.GP_NOT_IMPLEMENTED) }
+    fn font_load_installed_faces() -> Vec<win32_gdiplus_b.HostFontFace> fails { win32_gdiplus_b.GpErr } {
+        match gd_v3_font_load_installed() { .Ok(v) => move v, .Err(e) => fail win32_gdiplus_b.gp_fail(e) }
+    }
+    fn font_load_private_faces(bytes: [u8]) -> Vec<win32_gdiplus_b.HostFontFace> fails { win32_gdiplus_b.GpErr } {
+        match gd_v3_font_load_private(bytes) { .Ok(v) => move v, .Err(e) => fail win32_gdiplus_b.gp_fail(e) }
+    }
     fn font_register_family(name: str) -> Option<u64> { gd_w2f_register_font_family(name) }
-    fn font_register_font(fam: u64, sz: f32, st: i32, u: u32, _w: u16, _cs: u8, _id: u64) -> Option<u64> { gd_w2f_register_font(fam, sz, st, u) }
+    fn font_register_font(fam: u64, sz: f32, st: i32, u: u32, w: u16, cs: u8, id: u64) -> Option<u64> {
+        let h = gd_w2f_register_font(fam, sz, st, u)?
+        gd_v3_font_register_meta(h, fam, w, cs, id)
+        .Some(h)
+    }
     fn font_family_create_by_name(name: str) -> win32_gdiplus_b.HostHandleRes {
         let raw = win32_rt_base.utf8_to_utf16le_z(name)
         let .Some(sc) = gd_scratch_alloc(raw.len()) else { return win32_gdiplus_b.HostHandleRes { status: 3u32, handle: 0u64 } }
@@ -1251,10 +1282,12 @@ priv layer WaveGdiplusBHost(
     }
     fn font_delete(h: u64) -> u32 {
         let a: [u64; 1] = [h]
-        gd_lo32(gd_call_dll_other(GPB_SELF_SLOT, GD_GP_DLL, "GdipDeleteFont", a) ?? GD_GP_NOT_IMPL.to_u64())
+        let st = gd_lo32(gd_call_dll_other(GPB_SELF_SLOT, GD_GP_DLL, "GdipDeleteFont", a) ?? GD_GP_NOT_IMPL.to_u64())
+        if st == 0u32 { gd_v3_font_clear_meta(h) }
+        st
     }
     fn font_get_info(h: u64) -> Option<win32_gdiplus_b.HostFontInfo> {
-        gd_gdip_read_font_info(GPB_SELF_SLOT, h)
+        gd_v3_font_get_info(h)
     }
     fn font_get_family_info(h: u64) -> Option<win32_gdiplus_b.HostFontInfo> {
         let family_name = gd_gdip_read_family_name(GPB_SELF_SLOT, h)?
@@ -1275,15 +1308,23 @@ priv layer WaveGdiplusBHost(
             cell: ascent.to_u32() + descent.to_u32()
         })
     }
-    fn font_scaled_metrics(_id: u64, _em: f32, _st: i32) -> win32_gdiplus_b.HostScaledFontMetrics fails { win32_gdiplus_b.GpErr } { fail win32_gdiplus_b.gp_fail(win32_gdiplus_b.GP_NOT_IMPLEMENTED) }
-    fn text_shape_paragraph(_id: u64, _em: f32, _st: i32, _u: [u16], _fl: i32, _la: u16, _ft: f32, _tb: [f32]) -> u64 fails { win32_gdiplus_b.GpErr } { fail win32_gdiplus_b.gp_fail(win32_gdiplus_b.GP_NOT_IMPLEMENTED) }
-    fn text_release_typesetter(_ts: u64) {}
-    fn text_suggest_break(_ts: u64, _s: u64, _w: f64, _wo: bool) -> u64 { 0u64 }
-    fn text_create_line(_ts: u64, _s: u64, _e: u64, _rtl: bool) -> win32_gdiplus_b.HostShapedLine fails { win32_gdiplus_b.GpErr } { fail win32_gdiplus_b.gp_fail(win32_gdiplus_b.GP_NOT_IMPLEMENTED) }
-    fn text_release_line(_line: u64) {}
-    fn text_cluster_range(_ts: u64, index: u64) -> (u64, u64) { (index, index + 1u64) }
-    fn text_line_intervals(_line: u64, _s: u64, _e: u64) -> Vec<win32_gdiplus_b.HostInterval> { [] }
-    fn text_line_outlines(_line: u64, _t: [f32; 6]) -> win32_gdiplus_b.PathData fails { win32_gdiplus_b.GpErr } { fail win32_gdiplus_b.gp_fail(win32_gdiplus_b.GP_NOT_IMPLEMENTED) }
+    fn font_scaled_metrics(id: u64, em: f32, st: i32) -> win32_gdiplus_b.HostScaledFontMetrics fails { win32_gdiplus_b.GpErr } {
+        match gd_v3_font_scaled_metrics(id, em, st) { .Ok(v) => v, .Err(e) => fail win32_gdiplus_b.gp_fail(e) }
+    }
+    fn text_shape_paragraph(id: u64, em: f32, st: i32, u: [u16], fl: i32, la: u16, ft: f32, tb: [f32]) -> u64 fails { win32_gdiplus_b.GpErr } {
+        match gd_v3_text_shape_paragraph(id, em, st, u, fl, la, ft, tb) { .Ok(v) => v, .Err(e) => fail win32_gdiplus_b.gp_fail(e) }
+    }
+    fn text_release_typesetter(ts: u64) { gd_v3_text_release_handle(44u64, ts) }
+    fn text_suggest_break(ts: u64, s: u64, w: f64, wo: bool) -> u64 { gd_v3_text_suggest_break(ts, s, w, wo) }
+    fn text_create_line(ts: u64, s: u64, e: u64, rtl: bool) -> win32_gdiplus_b.HostShapedLine fails { win32_gdiplus_b.GpErr } {
+        match gd_v3_text_create_line(ts, s, e, rtl) { .Ok(v) => v, .Err(err) => fail win32_gdiplus_b.gp_fail(err) }
+    }
+    fn text_release_line(line: u64) { gd_v3_text_release_handle(47u64, line) }
+    fn text_cluster_range(ts: u64, index: u64) -> (u64, u64) { gd_v3_text_cluster_range(ts, index) }
+    fn text_line_intervals(line: u64, s: u64, e: u64) -> Vec<win32_gdiplus_b.HostInterval> { gd_v3_text_line_intervals(line, s, e) }
+    fn text_line_outlines(line: u64, t: [f32; 6]) -> win32_gdiplus_b.PathData fails { win32_gdiplus_b.GpErr } {
+        match gd_v3_text_line_outlines(line, t) { .Ok(v) => move v, .Err(e) => fail win32_gdiplus_b.gp_fail(e) }
+    }
     fn text_draw_string_call(graphics: u64, units: [u16], font: u64, layout: win32_gdiplus_b.GpRectF, format: u64, brush: u64) -> u32 {
         let str_bytes = (units.len() + 1u64) * 2u64
         let .Some(sc) = gd_scratch_alloc(16u64 + str_bytes) else { return 3u32 }
@@ -1296,9 +1337,19 @@ priv layer WaveGdiplusBHost(
         let a: [u64; 7] = [graphics, sc.addr + 16u64, units.len(), font, sc.addr, format, brush]
         gd_lo32(gd_call_dll_other(GPB_SELF_SLOT, GD_GP_DLL, "GdipDrawString", a) ?? GD_GP_NOT_IMPL.to_u64())
     }
-    fn text_driver_advances(_id: u64, _em: f32, _st: i32, _u: [u16], _cm: bool) -> Vec<win32_gdiplus_b.HostGlyphAdvance> fails { win32_gdiplus_b.GpErr } { fail win32_gdiplus_b.gp_fail(win32_gdiplus_b.GP_NOT_IMPLEMENTED) }
-    fn text_driver_ink(_id: u64, _em: f32, _st: i32, _g: [u16], _px: [f64], _py: [f64], _t: [f32; 6]) -> Option<win32_gdiplus_b.GpRectF> { .None }
-    fn text_draw_driver(_gr: u64, _br: u64, _fh: u64, _id: u64, _em: f32, _st: i32, _u: [u16], _g: [u16], _px: [f64], _py: [f64], _t: [f32; 6], _dm: [f32; 6], _fl: i32, _b: win32_gdiplus_b.GpRectF) -> u32 { win32_gdiplus_b.GP_NOT_IMPLEMENTED }
-    fn text_glyph_outline(_id: u64, _em: f32, _st: i32, _g: u16, _t: [f32; 6]) -> win32_gdiplus_b.PathData fails { win32_gdiplus_b.GpErr } { fail win32_gdiplus_b.gp_fail(win32_gdiplus_b.GP_NOT_IMPLEMENTED) }
-    fn text_break_glyph(_id: u64, _em: f32, _st: i32) -> u16 fails { win32_gdiplus_b.GpErr } { fail win32_gdiplus_b.gp_fail(win32_gdiplus_b.GP_NOT_IMPLEMENTED) }
+    fn text_driver_advances(id: u64, em: f32, st: i32, u: [u16], cm: bool) -> Vec<win32_gdiplus_b.HostGlyphAdvance> fails { win32_gdiplus_b.GpErr } {
+        match gd_v3_text_driver_advances(id, em, st, u, cm) { .Ok(v) => move v, .Err(e) => fail win32_gdiplus_b.gp_fail(e) }
+    }
+    fn text_driver_ink(id: u64, em: f32, st: i32, g: [u16], px: [f64], py: [f64], t: [f32; 6]) -> Option<win32_gdiplus_b.GpRectF> {
+        gd_v3_text_driver_ink(id, em, st, g, px, py, t)
+    }
+    fn text_draw_driver(gr: u64, br: u64, _fh: u64, id: u64, em: f32, st: i32, _u: [u16], g: [u16], px: [f64], py: [f64], t: [f32; 6], _dm: [f32; 6], _fl: i32, _b: win32_gdiplus_b.GpRectF) -> u32 {
+        gd_v3_text_draw_driver(gr, br, id, em, st, g, px, py, t)
+    }
+    fn text_glyph_outline(id: u64, em: f32, st: i32, g: u16, t: [f32; 6]) -> win32_gdiplus_b.PathData fails { win32_gdiplus_b.GpErr } {
+        match gd_v3_text_glyph_outline(id, em, st, g, t) { .Ok(v) => move v, .Err(e) => fail win32_gdiplus_b.gp_fail(e) }
+    }
+    fn text_break_glyph(id: u64, em: f32, st: i32) -> u16 fails { win32_gdiplus_b.GpErr } {
+        match gd_v3_text_break_glyph(id, em, st) { .Ok(v) => v, .Err(e) => fail win32_gdiplus_b.gp_fail(e) }
+    }
 }

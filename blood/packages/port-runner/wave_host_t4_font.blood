@@ -1,0 +1,166 @@
+// SPDX-License-Identifier: MIT OR Apache-2.0
+/// `WaveHost` v2 additive extensions `WAVE_OP_CORETEXT_FONT_OP` (`0x0D09`) and
+/// `WAVE_OP_GDIPLUS_DWRITE_OP` (`0x1606`), backed by
+/// `native/coretext_bridge.{h,c}` (Apple `CoreText`, `CoreGraphics`,
+/// `CoreFoundation`, and already-linked `libicucore` for bidi/char props).
+///
+/// Zero new TLS or global slots; all guest/host buffer reads and writes are
+/// align-1 safe via `port_guest_mem`.
+namespace port_runner
+
+priv const WAVE_CT_MAX_SUBOP: u64 = 63u64
+priv const WAVE_CT_SUBOP_FACE_FILE: u64 = 11u64
+
+/// Private FFI surface binding `native/coretext_bridge.{h,c}`
+/// (`aspf_runner_ct_dispatch`). Provided directly at
+/// `@c_fn("aspf_runner_wave_host")` so `RunnerHostServices` and `runtime.blood`
+/// stay untouched.
+priv shareable extern service RunnerCoreTextFfi {
+    fn dispatch(
+        subop: u32,
+        a0: u64,
+        a1: u64,
+        a2: u64,
+        a3: u64,
+        a4: u64,
+        a5: u64,
+        a6: u64,
+        a7: u64,
+        @ptr in_buf: [u8],
+        in_len: u32,
+        @ptr mut out_buf: [u8],
+        out_cap: u32,
+        @ptr mut rep_u64: [u64],
+    ) -> i32 = "aspf_runner_ct_dispatch"
+}
+
+priv fn wave_ct_subop_allowed(op: u32, subop: u64) -> bool {
+    if subop > WAVE_CT_MAX_SUBOP { return false }
+    if op == port_wave_abi.WAVE_OP_CORETEXT_FONT_OP {
+        return subop == 0u64
+            || (subop >= 1u64 && subop <= 18u64)
+            || (subop >= 20u64 && subop <= 22u64)
+            || (subop >= 25u64 && subop <= 28u64)
+            || (subop >= 30u64 && subop <= 32u64)
+    }
+    if op == port_wave_abi.WAVE_OP_GDIPLUS_DWRITE_OP {
+        return subop == 0u64
+            || subop == 21u64
+            || subop == 29u64
+            || (subop >= 40u64 && subop <= 55u64)
+            || (subop >= 60u64 && subop <= 63u64)
+    }
+    false
+}
+
+/// Strip raw macOS/iOS host filesystem path from `FONT_FACE_FILE` (`subop 11`)
+/// payload unless it lies strictly inside the guest VFS root (matching
+/// `crates/win32-rt/src/misc/gdi32/font_extensions.rs`), preventing host path
+/// disclosure across the `WaveHost` boundary.
+priv fn wave_ct_sanitize_face_file(h: RunnerHandle, mut buf: Vec<u8>, wn: u64) -> u64 needs { port_guest_mem.GuestMemSys } {
+    if wn < 32u64 || wn > buf.len() { return wn }
+    let plen = (buf[28u64].to_u32()
+        | (buf[29u64].to_u32() << 8u32)
+        | (buf[30u64].to_u32() << 16u32)
+        | (buf[31u64].to_u32() << 24u32)).to_u64()
+    if 32u64 + plen > wn { return wn }
+    let mapped: Vec<u8> = if plen > 0u64 {
+        let raw_path = buf.slice(32u64, 32u64 + plen)
+        let host_s = (try std.text.from_utf8(raw_path)).ok() ?? ""
+        if !host_s.is_empty() {
+            if make_vfs_snapshot(h) is .Some(vfs) {
+                if vfs.host_to_win(host_s) is .Some(win_p) {
+                    std.bytes.of_str(win_p)
+                } else {
+                    []
+                }
+            } else {
+                []
+            }
+        } else {
+            []
+        }
+    } else {
+        []
+    }
+    let mlen = mapped.len()
+    if 32u64 + mlen > buf.len() { return 32u64 }
+    let ml32 = mlen.to_u32()
+    buf[28u64] = (ml32 & 0xFFu32).to_u8()
+    buf[29u64] = ((ml32 >> 8u32) & 0xFFu32).to_u8()
+    buf[30u64] = ((ml32 >> 16u32) & 0xFFu32).to_u8()
+    buf[31u64] = ((ml32 >> 24u32) & 0xFFu32).to_u8()
+    for i in 0u64..mlen {
+        buf[32u64 + i] = mapped[i]
+    }
+    32u64 + mlen
+}
+
+/// Dispatch `WAVE_OP_CORETEXT_FONT_OP` (`0x0D09`) or
+/// `WAVE_OP_GDIPLUS_DWRITE_OP` (`0x1606`).
+priv fn wave_op_coretext_font(
+    ctx: WaveHostCtx,
+    req: port_wave_abi.WaveHostReq,
+    mut rep: port_wave_abi.WaveHostRep,
+) -> i32 needs { port_guest_mem.GuestMemSys, RunnerCoreTextFfi } {
+    if !wave_ct_subop_allowed(req.op, req.subop) {
+        return port_wave_abi.WAVE_HOST_NOT_SUPPORTED
+    }
+    let in_len = req.in_len.to_u64()
+    if in_len > WAVE_MAX_CRYPTO_IO || (in_len > 0u64 && req.in_ptr == 0u64) {
+        return port_wave_abi.WAVE_HOST_INVALID_ARG
+    }
+    let in_data: Vec<u8> = if in_len > 0u64 {
+        let .Some(d) = wave_read_host_bytes(req.in_ptr, in_len) else {
+            return port_wave_abi.WAVE_HOST_ACCESS_DENIED
+        }
+        move d
+    } else {
+        []
+    }
+    let dummy_in: [u8; 1] = [0u8]
+    let out_cap = if req.out_ptr == 0u64 {
+        0u64
+    } else {
+        std.num.min(req.out_cap.to_u64(), WAVE_MAX_CRYPTO_IO)
+    }
+    let out_buf: Vec<u8> = if out_cap > 0u64 { Vec.zeroed_u8(out_cap) } else { [0u8] }
+    let rep_u64: [u64; 6] = [0u64; 6]
+    let in_slice: [u8] = if in_data.is_empty() { dummy_in } else { in_data.view_of() }
+    let rc = RunnerCoreTextFfi.dispatch(
+        req.subop.to_u32(),
+        req.a0,
+        req.a1,
+        req.a2,
+        req.a3,
+        req.a4,
+        req.a5,
+        req.a6,
+        req.a7,
+        in_slice,
+        in_len.to_u32(),
+        mut out_buf.view_of_mut(),
+        out_cap.to_u32(),
+        mut rep_u64,
+    )
+    rep.r0 = rep_u64[0]
+    rep.r1 = rep_u64[1]
+    rep.r2 = rep_u64[2]
+    rep.r3 = rep_u64[3]
+    rep.out_len = u32_lo(rep_u64[4])
+    rep.ntstatus = u32_lo(rep_u64[5]).cast_signed()
+    if rc == port_wave_abi.WAVE_HOST_OK && rep.out_len > 0u32 {
+        let wn = rep.out_len.to_u64()
+        if wn > out_cap {
+            return port_wave_abi.WAVE_HOST_ACCESS_DENIED
+        }
+        if req.op == port_wave_abi.WAVE_OP_CORETEXT_FONT_OP && req.subop == WAVE_CT_SUBOP_FACE_FILE {
+            wn = wave_ct_sanitize_face_file(ctx.h, mut out_buf, wn)
+            rep.out_len = wn.to_u32()
+        }
+        if (try port_guest_mem.write_from(req.out_ptr, out_buf.view_of()[0u64..wn])).is_err() {
+            return port_wave_abi.WAVE_HOST_ACCESS_DENIED
+        }
+    }
+    rc
+}

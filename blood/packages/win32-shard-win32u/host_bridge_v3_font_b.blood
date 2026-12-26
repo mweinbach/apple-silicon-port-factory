@@ -1,0 +1,278 @@
+// SPDX-License-Identifier: MIT OR Apache-2.0
+/// Additive Wave 3 external-DC / external-`LOGFONTW` resolution and legacy ICM
+/// profile catalog helpers for `win32_shard_win32u` (`WaveGdi32BHost`).
+///
+/// Reserved shared-handle `kind` IDs (`0x5732_2040..=0x5732_20FF`).
+/// Zero raw hex literals in `0x1701..0x1703` calls; zero `provide` inside `sh.with`.
+namespace win32_shard_win32u
+
+priv const WB_SHK_V3_ICM_LEGACY: u64 = 0x5732_2041u64
+
+priv fn wb_v3_fnv1a_lower_base(prof: str) -> u64 {
+    let lo = wb_v3_ascii_lower(prof)
+    let raw = std.bytes.of_str(lo)
+    let start: u64 = 0u64
+    for i in 0u64..raw.len() {
+        let c = raw[i]
+        if c == 0x5Cu8 || c == 0x2Fu8 || c == 0x3Au8 { start = i + 1u64 }
+    }
+    let h: u64 = 0xCBF2_9CE4_8422_2325u64
+    for i in start..raw.len() {
+        h = std.u64.wrapping_mul(h ^ raw[i].to_u64(), 0x0000_0100_0000_01B3u64)
+    }
+    if h == 0u64 { 1u64 } else { h }
+}
+
+priv fn wb_v3_mscms_can_open(prof: str) -> bool needs {
+    port_guest_mem.GuestMemSys,
+    port_wave_abi.WaveHostSys,
+} {
+    let s = wb_stage_wstr(prof)
+    if s.0 == 0u64 { return false }
+    defer wb_free(s.0, s.1)
+    let pva = wb_alloc(24u64)
+    if pva == 0u64 { return false }
+    defer wb_free(pva, 24u64)
+    port_guest_mem.GuestMemSys.wr_u32(pva + 0u64, 1u32) // PROFILE_FILENAME
+    port_guest_mem.GuestMemSys.wr_u32(pva + 4u64, 0u32)
+    port_guest_mem.GuestMemSys.wr_u64(pva + 8u64, s.0)
+    port_guest_mem.GuestMemSys.wr_u32(pva + 16u64, s.1.to_u32())
+    port_guest_mem.GuestMemSys.wr_u32(pva + 20u64, 0u32)
+    let hp = wb_call("mscms.dll", "OpenColorProfileW", [pva, 1u64, 1u64, 3u64]) ?? 0u64
+    if hp == 0u64 { return false }
+    let _ = wb_call("mscms.dll", "CloseColorProfile", [hp])
+    true
+}
+
+priv fn wb_v3_icm_update_legacy(prof: str, cmd: u32) -> bool needs {
+    port_guest_mem.GuestMemSys,
+    port_wave_abi.WaveHostSys,
+} {
+    if prof.is_empty() {
+        win32_rt_base.tls_set_last_error(WB_ERR_INVALID_PARAMETER)
+        return false
+    }
+    let key = wb_v3_fnv1a_lower_base(prof)
+    if cmd == 1u32 {
+        let s = wb_stage_wstr(prof)
+        if s.0 != 0u64 {
+            let ok = (wb_call("mscms.dll", "InstallColorProfileW", [0u64, s.0]) ?? 0u64) != 0u64
+            wb_free(s.0, s.1)
+            if ok {
+                wb_shared_reg_extra_le(WB_SHK_V3_ICM_LEGACY, key, 1u64, 0u64, [])
+                return true
+            }
+        }
+        let is_builtin = wb_v3_mscms_can_open(prof)
+        if !is_builtin {
+            if wb_mscms_srgb_profile() is .Some(sp) {
+                if wb_v3_fnv1a_lower_base(sp) == key { is_builtin = true }
+            }
+        }
+        if is_builtin {
+            wb_shared_reg_extra_le(WB_SHK_V3_ICM_LEGACY, key, 1u64, 0u64, [])
+            return true
+        }
+        win32_rt_base.tls_set_last_error(WB_ERR_FILE_NOT_FOUND)
+        return false
+    }
+    if cmd == 2u32 {
+        let was_reg = wb_shared_lookup_extra_le(WB_SHK_V3_ICM_LEGACY, key).is_some()
+        if was_reg { wb_shared_remove_le(WB_SHK_V3_ICM_LEGACY, key) }
+        let s = wb_stage_wstr(prof)
+        let ok = false
+        if s.0 != 0u64 {
+            ok = (wb_call("mscms.dll", "UninstallColorProfileW", [0u64, s.0, 0u64]) ?? 0u64) != 0u64
+            wb_free(s.0, s.1)
+        }
+        if ok || was_reg { return true }
+        win32_rt_base.tls_set_last_error(WB_ERR_FILE_NOT_FOUND)
+        return false
+    }
+    if cmd == 3u32 || cmd == 4u32 {
+        if wb_shared_lookup_extra_le(WB_SHK_V3_ICM_LEGACY, key).is_some() { return true }
+        if wb_vfs_exists(prof) { return true }
+        let dir = wb_special_dir(2u64, "C:\\Windows\\System32")
+        let full = "$dir\\spool\\drivers\\color\\$prof"
+        if wb_vfs_exists(full) { return true }
+        win32_rt_base.tls_set_last_error(WB_ERR_FILE_NOT_FOUND)
+        return false
+    }
+    false
+}
+
+priv fn wb_v3_read_logfont_w(hfont: u64) -> Option<win32_gdi32_b.FontData> needs {
+    port_guest_mem.GuestMemSys,
+    port_wave_abi.WaveHostSys,
+} {
+    if hfont == 0u64 { return .None }
+    let va = wb_alloc(92u64)
+    if va == 0u64 { return .None }
+    defer wb_free(va, 92u64)
+    let got = wb_i32(wb_fwd(port_wave_abi.WAVE_OP_GDI32_OBJECT_OP, 3u64, [hfont, 92u64, va]) ?? 0u64)
+    if got < 28i32 { return .None }
+    let face = wb_read_wstr_lossy(va + 28u64, 32u64) ?? "System"
+    .Some(win32_gdi32_b.FontData {
+        height: ((try port_guest_mem.rd_u32(va + 0u64)).ok() ?? 16u32).cast_signed()
+        width: ((try port_guest_mem.rd_u32(va + 4u64)).ok() ?? 0u32).cast_signed()
+        escapement: ((try port_guest_mem.rd_u32(va + 8u64)).ok() ?? 0u32).cast_signed()
+        orientation: ((try port_guest_mem.rd_u32(va + 12u64)).ok() ?? 0u32).cast_signed()
+        weight: ((try port_guest_mem.rd_u32(va + 16u64)).ok() ?? 400u32).cast_signed()
+        italic: (try port_guest_mem.rd_u8(va + 20u64)).ok() ?? 0u8
+        underline: (try port_guest_mem.rd_u8(va + 21u64)).ok() ?? 0u8
+        strike_out: (try port_guest_mem.rd_u8(va + 22u64)).ok() ?? 0u8
+        charset: (try port_guest_mem.rd_u8(va + 23u64)).ok() ?? 0u8
+        out_precision: (try port_guest_mem.rd_u8(va + 24u64)).ok() ?? 0u8
+        clip_precision: (try port_guest_mem.rd_u8(va + 25u64)).ok() ?? 0u8
+        quality: (try port_guest_mem.rd_u8(va + 26u64)).ok() ?? 0u8
+        pitch_and_family: (try port_guest_mem.rd_u8(va + 27u64)).ok() ?? 0u8
+        face
+    })
+}
+
+priv fn wb_v3_b_font_data(
+    sh: std.sync.Shared<port_wave_abi.ShardPkgTable>,
+    hfont: u64,
+) -> Option<win32_gdi32_b.FontData> needs {
+    port_guest_mem.GuestMemSys,
+    port_wave_abi.WaveHostSys,
+} {
+    let f = if sib_gdi_a_font_data(sh, hfont) is .Some(fi) {
+        move fi
+    } else if wb_v3_read_logfont_w(hfont) is .Some(fe) {
+        move fe
+    } else {
+        return .None
+    }
+    if f.escapement == 0i32 && f.orientation == 0i32 && hfont != 0u64 {
+        if wb_v3_read_logfont_w(hfont) is .Some(fe) {
+            if fe.escapement != 0i32 || fe.orientation != 0i32 {
+                f.escapement = fe.escapement
+                f.orientation = fe.orientation
+            }
+        }
+    }
+    wb_v3_attach_design(hfont, mut f)
+    wb_v3_bind_priv_res(sh, mut f)
+    .Some(move f)
+}
+
+priv fn wb_v3_b_dc_resolve_font(
+    sh: std.sync.Shared<port_wave_abi.ShardPkgTable>,
+    hdc: u64,
+) -> Option<win32_gdi32_b.FontData> needs {
+    port_guest_mem.GuestMemSys,
+    port_wave_abi.WaveHostSys,
+} {
+    let hf = sib_gdi_a_cur_obj(sh, hdc, WB_OBJ_FONT)
+    if sib_gdi_a_dc_font(sh, hdc) is .Some(fi) {
+        let f = move fi
+        if f.escapement == 0i32 && f.orientation == 0i32 && hf != 0u64 {
+            if wb_v3_read_logfont_w(hf) is .Some(fe) {
+                if fe.escapement != 0i32 || fe.orientation != 0i32 {
+                    f.escapement = fe.escapement
+                    f.orientation = fe.orientation
+                }
+            }
+        }
+        wb_v3_attach_design(hf, mut f)
+        wb_v3_bind_priv_res(sh, mut f)
+        return .Some(move f)
+    }
+    let ext_hf = if hf != 0u64 { hf } else {
+        wb_fwd(port_wave_abi.WAVE_OP_GDI32_OBJECT_OP, 5u64, [hdc, WB_OBJ_FONT.to_u64()]) ?? 0u64
+    }
+    if ext_hf != 0u64 {
+        if wb_v3_b_font_data(sh, ext_hf) is .Some(fe) { return .Some(move fe) }
+    }
+    let ty = wb_uga_obj_type(hdc)
+    if ty != 3u32 && ty != 10u32 && ty != 4u32 && ty != 12u32 { return .None }
+    let idx = win32_gdi32_a.stock_index(ext_hf) ?? 13u32
+    let sf = win32_gdi32_a.stock_font(idx)?
+    let f = sib_gdi_a_conv_font(sf)
+    wb_v3_bind_priv_res(sh, mut f)
+    .Some(move f)
+}
+
+priv fn wb_v3_apply_dc_shared_attrs(hdc: u64, mut snap: win32_gdi32_b.DcSnapshot) needs {
+    port_guest_mem.GuestMemSys,
+    port_wave_abi.WaveHostSys,
+} {
+    if wb_shared_lookup_le(WB_SHK_W2F_DC_CHAR_EXTRA, hdc) is .Some(p) {
+        snap.char_extra = wb_i32(p.0)
+    }
+    if wb_shared_lookup_le(WB_SHK_W2F_DC_TEXT_JUST, hdc) is .Some(p) {
+        snap.break_extra = wb_i32(p.0)
+        snap.break_rem = wb_i32(p.1)
+    }
+    if wb_shared_lookup_le(WB_SHK_GDI_FONT_XFORM, hdc) is .Some(p) {
+        let ex = std.f32.from_bits(wb_u32(p.0))
+        let ey = std.f32.from_bits(wb_u32(p.0 >> 32u64))
+        if std.f32.is_finite(ex) && std.f32.is_finite(ey) && ex > 0.0f32 && ey > 0.0f32 {
+            snap.font_scale_x = ex
+            snap.font_scale_y = ey
+        }
+    }
+}
+
+priv fn wb_v3_b_dc_snapshot(
+    sh: std.sync.Shared<port_wave_abi.ShardPkgTable>,
+    hdc: u64,
+) -> Option<win32_gdi32_b.DcSnapshot> needs {
+    port_guest_mem.GuestMemSys,
+    port_wave_abi.WaveHostSys,
+} {
+    if sib_gdi_a_dc_snapshot(sh, hdc) is .Some(s) {
+        let snap = move s
+        wb_v3_apply_dc_shared_attrs(hdc, mut snap)
+        return .Some(move snap)
+    }
+    if hdc == 0u64 { return .None }
+    let ty = wb_uga_obj_type(hdc)
+    if ty != 3u32 && ty != 10u32 && ty != 4u32 && ty != 12u32 { return .None }
+    let saved = win32_rt_base.tls_get_last_error()
+    defer win32_rt_base.tls_set_last_error(saved)
+    let hf = wb_fwd(port_wave_abi.WAVE_OP_GDI32_OBJECT_OP, 5u64, [hdc, WB_OBJ_FONT.to_u64()]) ?? 0u64
+    let hbm = wb_fwd(port_wave_abi.WAVE_OP_GDI32_OBJECT_OP, 5u64, [hdc, WB_OBJ_BITMAP.to_u64()]) ?? 0u64
+    let hp = wb_fwd(port_wave_abi.WAVE_OP_GDI32_OBJECT_OP, 5u64, [hdc, 1u64]) ?? 0u64
+    let hb = wb_fwd(port_wave_abi.WAVE_OP_GDI32_OBJECT_OP, 5u64, [hdc, 2u64]) ?? 0u64
+    let hpal = wb_fwd(port_wave_abi.WAVE_OP_GDI32_OBJECT_OP, 5u64, [hdc, 5u64]) ?? 0u64
+    let (bw, bh) = if wb_uga_bitmap_info(hbm) is .Some(bi) {
+        (bi.width.to_i32(), bi.height.to_i32())
+    } else {
+        (0i32, 0i32)
+    }
+    let dw = wb_i32(wb_fwd(port_wave_abi.WAVE_OP_GDI32_DC_OP, 4u64, [hdc, 8u64]) ?? 0u64)
+    let dh = wb_i32(wb_fwd(port_wave_abi.WAVE_OP_GDI32_DC_OP, 4u64, [hdc, 10u64]) ?? 0u64)
+    let mw = wb_i32(wb_fwd(port_wave_abi.WAVE_OP_GDI32_DC_OP, 4u64, [hdc, 4u64]) ?? 0u64)
+    let mh = wb_i32(wb_fwd(port_wave_abi.WAVE_OP_GDI32_DC_OP, 4u64, [hdc, 6u64]) ?? 0u64)
+    let tc = wb_u32(wb_call("gdi32.dll", "GetTextColor", [hdc]) ?? 0u64)
+    let bc = wb_u32(wb_call("gdi32.dll", "GetBkColor", [hdc]) ?? 0x00FF_FFFFu64)
+    let bm = wb_i32(wb_call("gdi32.dll", "GetBkMode", [hdc]) ?? 2u64)
+    let ta = wb_u32(wb_call("gdi32.dll", "GetTextAlign", [hdc]) ?? 0u64)
+    let mm = wb_i32(wb_call("gdi32.dll", "GetMapMode", [hdc]) ?? 1u64)
+    let gm = wb_i32(wb_call("gdi32.dll", "GetGraphicsMode", [hdc]) ?? 1u64)
+    let snap = win32_gdi32_b.DcSnapshot {
+        dev_w: if dw > 0i32 { dw } else { 1920i32 }
+        dev_h: if dh > 0i32 { dh } else { 1080i32 }
+        mm_w: if mw > 0i32 { mw } else { 508i32 }
+        mm_h: if mh > 0i32 { mh } else { 286i32 }
+        graphics_mode: if gm > 0i32 { gm } else { 1i32 }
+        map_mode: if mm > 0i32 { mm } else { 1i32 }
+        bk_mode: if bm > 0i32 { bm } else { 2i32 }
+        bk_color: if bc == 0xFFFF_FFFFu32 { 0x00FF_FFFFu32 } else { bc }
+        text_color: if tc == 0xFFFF_FFFFu32 { 0u32 } else { tc }
+        text_align: if ta == 0xFFFF_FFFFu32 { 0u32 } else { ta }
+        font_handle: hf
+        pen_handle: hp
+        brush_handle: hb
+        palette_handle: hpal
+        bitmap_handle: hbm
+        bitmap_valid_write: bw > 0i32 && bh > 0i32
+        bitmap_w: bw
+        bitmap_h: bh
+        lifetime_gen: hdc
+    }
+    wb_v3_apply_dc_shared_attrs(hdc, mut snap)
+    .Some(move snap)
+}
