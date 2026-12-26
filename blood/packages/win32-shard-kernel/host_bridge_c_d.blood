@@ -83,18 +83,20 @@ priv layer WaveKernel32CHost(
     }
 
     fn flush_appcompat_epoch() -> u64 {
-        sh.with { tbl =>
+        let ep = sh.with { tbl =>
             match tbl.claim<Vec<win32_kernel32_core.Kernel32CoreState>>(SLOT_KERNEL32_CORE, WB_SIBLING_WAIT_NS) {
                 .Claimed { lease, value } => {
                     if value.is_empty() { value.push(win32_kernel32_core.Kernel32CoreState.new()) }
                     value[0].appcompat_epoch += 1u64
-                    let ep = value[0].appcompat_epoch
+                    let out = value[0].appcompat_epoch
                     tbl.release<Vec<win32_kernel32_core.Kernel32CoreState>>(SLOT_KERNEL32_CORE, move lease, move value)
-                    ep
+                    out
                 }
                 .Reentrant | .Contended | .Invalid => 0u64
             }
         }
+        if ep != 0u64 { wb_w25_on_appcompat_flush() }
+        ep
     }
 
     fn is_temp_dir_bypass(dos_path: str) -> bool {
@@ -196,7 +198,7 @@ priv layer WaveKernel32CHost(
         }
     }
 
-    fn bind_io_completion_callback(_handle: u64, _callback: u64, _flags: u32) -> u32 { WB_ERR_NOT_SUPPORTED }
+    fn bind_io_completion_callback(handle: u64, callback: u64, flags: u32) -> u32 { wb_w25_bind_io_completion_callback(handle, callback, flags) }
 
     fn pipe_endpoint_role(handle: u64) -> win32_kernel32_c.PipeEndpointRole {
         if wb_handle_kind(handle) == 0u64 { .InvalidHandle } else { .NotSupported }
@@ -484,8 +486,8 @@ priv layer WaveKernel32DHost(
         }
     }
 
-    fn child_process_image(_handle: u64) -> Option<str> { .None }
-    fn find_child_pid_exists(_pid: u32) -> bool { false }
+    fn child_process_image(handle: u64) -> Option<str> { wb_w25_child_process_image(handle) }
+    fn find_child_pid_exists(pid: u32) -> bool { wb_w25_find_child_pid_exists(pid) }
 
     fn guest_process_ids() -> Option<Vec<u32>> {
         let sa: [u64; 2] = [2u64, 0u64]
@@ -529,7 +531,7 @@ priv layer WaveKernel32DHost(
         .Some(move out)
     }
 
-    fn live_handle_count() -> Option<u32> { .None }
+    fn live_handle_count() -> Option<u32> { wb_w25_live_handle_count() }
     fn process_exe_path() -> Option<str> { wb_exe_path() }
 
     fn main_image_info() -> Option<win32_kernel32_d.MainImageInfo> {
@@ -614,9 +616,9 @@ priv layer WaveKernel32DHost(
     }
 
     // `dispatch_body_kernel32_d` propagates `DispatchOutcome.Exit` via `WaveCallReply`.
-    fn exit_process(_code: u32) {}
-    fn fail_fast_exit(_code: u32) {}
-    fn exit_thread(_code: u32) {}
+    fn exit_process(code: u32) { wb_w25_exit_process(code) }
+    fn fail_fast_exit(code: u32) { wb_w25_fail_fast_exit(code) }
+    fn exit_thread(code: u32) { wb_w25_exit_thread(code) }
 
     fn env_get(name: str) -> Option<str> { wb_get_env_tristate(name) ?? .None }
 
@@ -794,7 +796,7 @@ priv layer WaveKernel32DHost(
         .Ok(port_guest_mem.GuestMemSys.rd_u32(sc.0))
     }
 
-    fn on_thread_ideal_processor(_tid: u32, _processor: u8) {}
+    fn on_thread_ideal_processor(tid: u32, processor: u8) { wb_w25_on_thread_ideal_processor(tid, processor) }
 
     fn spawn_thread(
         sec_inherit: bool, stack: u64, start_va: u64, param_va: u64, flags: u32,
@@ -926,7 +928,7 @@ priv layer WaveKernel32DHost(
     fn is_process_in_job(pid: u32, job: u64) -> Result<bool, u32> { wb_v2_is_process_in_job(pid, job) }
     fn terminate_job_object(job: u64, exit_code: u32) -> Result<bool, u32> { wb_v2_terminate_job(job, exit_code) }
 
-    fn toolhelp_next_heap(_snapshot: u64, _first: bool) -> Result<u64, u32> { .Err(WB_ERR_INVALID_HANDLE) }
+    fn toolhelp_next_heap(snapshot: u64, first: bool) -> Result<u64, u32> { wb_w25_toolhelp_next_heap(snapshot, first) }
     fn is_shadow_heap_on() -> bool { wb_v3_is_shadow_heap_on() }
     fn process_heap_handle() -> u64 { wb_process_heap() }
     fn heap_walk_checked(heap: u64, previous: u64) -> win32_kernel32_d.HeapBlockStep {
@@ -1009,7 +1011,7 @@ priv layer WaveKernel32DHost(
         .Some(wb_read_wstr_lossy(sc.0, n + 1u64))
     }
 
-    fn play_beep(_hz: u32, _ms: u32) -> Result<(), u32> { .Err(WB_ERR_NOT_SUPPORTED) }
+    fn play_beep(hz: u32, ms: u32) -> Result<(), u32> { wb_w25_play_beep(hz, ms) }
 
     fn processor_times_100ns() -> Option<Vec<win32_kernel32_d.ProcessorTimes>> {
         let empty: [u8; 0] = []

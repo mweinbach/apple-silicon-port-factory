@@ -1,19 +1,557 @@
 // SPDX-License-Identifier: MIT OR Apache-2.0
-/// `WaveHost` v2 Tier-4 kernel32/diag stub dispatcher (`W25-0` contract;
-/// filled by `W25-2C`).
+/// `WaveHost` v2 Tier-4 kernel32/diag dispatcher (`W25-2C`).
 ///
-/// Routed opcodes / subop ranges (all disjoint from pre-existing T1..T3 ops):
-/// - `0x0707` (`10`), `0x070B` (`10`), `0x070C` (`20..=25`), `0x0803` (`10..=12`),
-///   `0x0903` (`21`), `0x0907` (`20..=23`), `0x0E03` (`1..=2`), `0x1504` (`30..=31`).
+/// Routed opcodes / subop ranges (all disjoint from pre-existing T1..T3 ops
+/// and sibling `wave_host_t4_*.blood` backends; verified against
+/// `wave_host_ops.blood`):
+/// - `0x0707` (`10`): `remove_pinned_file(a0=handle) -> r0=ok(0/1), r1=win32_err`
+/// - `0x070B` (`10`): `set_file_nocache(a0=handle) -> r0=win32_err, r1=applied(0/1)`
+/// - `0x070C` (`20..=25`): console ctrl handlers, ignore-ctrl-c, external handle
+///   lookup/open, non-blocking stdin poll, input-ready signal
+/// - `0x0803` (`10..=12`): `live_handle_count`, `global_handle_bounds`,
+///   `process_granted_access` (matches `W25-1F` `#1533` wire contract)
+/// - `0x0903` (`21`): `next_thread_handle_out` (`W25-1F` `#1533` wire contract)
+/// - `0x0907` (`20..=23`): `child_process_image`, `find_child_pid_exists`
+///   (reads `SharedMeta.child_procs` / `child_proc_by_pid`; strictly zero
+///   host process spawning), `toolhelp_next_heap`, `on_affinity_changed`
+/// - `0x0E03` (`1..=2`): `convert_aux_counter`, `is_qpc_frozen`
+/// - `0x1504` (`30..=31`): `clk_tck_hz`, `sample_host_cpu_ticks`
 ///
-/// Returns honest `WAVE_HOST_UNAVAILABLE` (`-38`) until `W25-2C` implements
-/// the handlers.
+/// Small per-runner metadata (toolhelp heap snapshot cursors, advisory nocache
+/// flags, console input-ready bit, affinity epoch) lives in
+/// `WDIR_SLOT_SHARED_HANDLES` under disjoint `"w25:k32:*"` keys so
+/// `ShardTableHandle` teardown frees it automatically without altering
+/// `RunnerInner` or `wave_host.blood`. Never hold `WDIR_SLOT_SHARED_HANDLES`
+/// while acquiring `SLOT_NT`, `SLOT_K32`, `h.meta`, or calling `t4_call_export`.
 namespace port_runner
 
-priv fn wave_op_t4_k32(
-    _ctx: WaveHostCtx,
-    _req: port_wave_abi.WaveHostReq,
-    mut _rep: port_wave_abi.WaveHostRep,
+priv const T4K_SHARED_WAIT_NS: u64 = 5_000_000_000u64
+priv const T4K_ST_NO_MORE_ENTRIES: u64 = 0x8000_001Au64
+priv const T4K_ERR_FILE_NOT_FOUND: u64 = 2u64
+priv const T4K_ERR_ACCESS_DENIED: u64 = 5u64
+priv const T4K_ERR_INVALID_HANDLE: u64 = 6u64
+priv const T4K_ERR_NO_MORE_FILES: u64 = 18u64
+priv const T4K_ERR_INVALID_PARAM: u64 = 87u64
+priv const T4K_CURRENT_PROCESS: u64 = 0xFFFF_FFFF_FFFF_FFFFu64
+priv const T4K_PROCESS_ALL_ACCESS: u64 = 0x001F_FFFFu64
+priv const T4K_THREAD_ALL_ACCESS: u64 = 0x001F_FFFFu64
+priv const T4K_HANDLE_PROTECT_CLOSE: u32 = 2u32
+priv const T4K_K32_EXT_TAG: u64 = 0x6B00_0000_0000_0000u64
+priv const T4K_TH32CS_SNAPTHREAD: u32 = 4u32
+priv const T4K_THREADENTRY32_SIZE: u32 = 28u32
+priv const T4K_HEAP_STRIDE: u64 = 0x1000u64
+priv const T4K_HEAP_PROBE_LIMIT: u64 = 4096u64
+priv const T4K_MAX_SNAP_THREADS: u64 = 4096u64
+priv const T4K_MAX_TH_HEAPS: u64 = 4096u64
+priv const T4K_GLOBAL_SLOT_SPAN: u64 = 65_536u64 * 16u64
+priv const T4K_DARWIN_CLK_TCK_HZ: u64 = 100u64
+priv const T4K_KEY_CON_READY: str = "w25:k32:con_ready"
+priv const T4K_KEY_AFFINITY_EPOCH: str = "w25:k32:affinity_epoch"
+priv const T4K_KEY_CON_CTRL_LIST: str = "w25:k32:con_ctrl_list"
+priv const T4K_KEY_CON_IGNORE_C: str = "w25:k32:con_ignore_c"
+
+priv fn t4k_with_shared<R>(
+    ctx: WaveHostCtx,
+    f: (mut WaveSharedHandleTable) -> R,
+) -> Option<R> needs { port_guest_mem.GuestMemSys } {
+    let dh = shard_table_direct_handle(ctx.shards)
+    if dh == 0u64 { return .None }
+    let .Some(sh) = port_wave_abi.shared_table_clone(dh) else { return .None }
+    defer port_wave_abi.shared_table_release(move sh)
+    sh.with { tbl =>
+        match tbl.claim<WaveSharedHandleTable>(WDIR_SLOT_SHARED_HANDLES, T4K_SHARED_WAIT_NS) {
+            .Claimed { lease, value } => {
+                let out = f(mut value)
+                tbl.release<WaveSharedHandleTable>(WDIR_SLOT_SHARED_HANDLES, move lease, move value)
+                .Some(move out)
+            }
+            .Reentrant | .Contended | .Invalid => .None
+        }
+    }
+}
+
+priv fn t4k_remove_pinned_file(
+    h: RunnerHandle,
+    handle: u64,
+    mut rep: port_wave_abi.WaveHostRep,
 ) -> i32 needs { RunnerHostServices } {
-    port_wave_abi.WAVE_HOST_UNAVAILABLE
+    if handle == 0u64 || handle == T4K_CURRENT_PROCESS {
+        return t4_ok2(mut rep, 0u64, T4K_ERR_INVALID_HANDLE)
+    }
+    let saved_le = win32_rt_base.tls_get_last_error()
+    defer win32_rt_base.tls_set_last_error(saved_le)
+    let .Some(nt) = std.sync.Shared.with(h.inner) { ri => take_slot_mt(h, SLOT_NT, ri.nt) } else {
+        return port_wave_abi.WAVE_HOST_BUSY_REENTRANT
+    }
+    let h_flags = nt.handles.flags(handle) ?? 0u32
+    let info: Option<(bool, str)> = match nt.handles.get(handle) {
+        .Some(obj) => if obj is .File(f) { .Some((f.is_dir, f.host_path.clone())) } else { .None }
+        .None => .None
+    }
+    let .Some((is_dir, host_path)) = info else {
+        put_slot_with(h, SLOT_NT, move nt) { ri, sg => put_slot_staged(ri.nt, sg) }
+        return t4_ok2(mut rep, 0u64, T4K_ERR_INVALID_HANDLE)
+    }
+    if is_dir || (h_flags & T4K_HANDLE_PROTECT_CLOSE) != 0u32 {
+        put_slot_with(h, SLOT_NT, move nt) { ri, sg => put_slot_staged(ri.nt, sg) }
+        return t4_ok2(mut rep, 0u64, T4K_ERR_ACCESS_DENIED)
+    }
+    if host_path.is_empty() {
+        put_slot_with(h, SLOT_NT, move nt) { ri, sg => put_slot_staged(ri.nt, sg) }
+        return t4_ok2(mut rep, 0u64, T4K_ERR_INVALID_HANDLE)
+    }
+    let rm_ok = (try std.sys.Fs.remove(host_path)).is_ok()
+    if !rm_ok {
+        let still_there = (try std.sys.Fs.exists(host_path)).ok() ?? true
+        put_slot_with(h, SLOT_NT, move nt) { ri, sg => put_slot_staged(ri.nt, sg) }
+        return t4_ok2(mut rep, 0u64, if still_there { T4K_ERR_ACCESS_DENIED } else { T4K_ERR_FILE_NOT_FOUND })
+    }
+    nt.vfs.invalidate_path(host_path)
+    let _ = win32_ntdll.nt_close(mut nt, handle)
+    put_slot_with(h, SLOT_NT, move nt) { ri, sg => put_slot_staged(ri.nt, sg) }
+    t4_ok2(mut rep, 1u64, 0u64)
+}
+
+priv fn t4k_set_file_nocache(
+    ctx: WaveHostCtx,
+    h: RunnerHandle,
+    handle: u64,
+    mut rep: port_wave_abi.WaveHostRep,
+) -> i32 needs { RunnerHostServices } {
+    if handle == 0u64 || handle == T4K_CURRENT_PROCESS {
+        return t4_ok2(mut rep, T4K_ERR_INVALID_HANDLE, 0u64)
+    }
+    // Validate `handle` is a live non-directory file under `SLOT_NT`.
+    // 0 = invalid, 1 = regular file, 2 = directory.
+    let status: u32 = with_nt_slot(h) { mut slot =>
+        match slot {
+            .Some(nt) => match nt.handles.get(handle) {
+                .Some(obj) => if obj is .File(f) {
+                    if f.is_dir { 2u32 } else { 1u32 }
+                } else {
+                    0u32
+                }
+                .None => 0u32
+            }
+            .None => 0u32
+        }
+    }
+    if status == 0u32 { return t4_ok2(mut rep, T4K_ERR_INVALID_HANDLE, 0u64) }
+    if status == 2u32 { return t4_ok2(mut rep, T4K_ERR_INVALID_PARAM, 0u64) }
+    // `port-runner` and `port-guest-mem` do not expose an `fcntl(F_NOCACHE)` FFI
+    // symbol; record the advisory hint and honestly return `r1 = 0` (not applied
+    // at kernel level) with `r0 = ERROR_SUCCESS` for callers that accept advisory
+    // caching hints (`disk_file_enable_nocache`).
+    let key = "w25:k32:nocache:$handle"
+    let _ = t4k_with_shared(ctx) { mut tbl =>
+        tbl.entries.insert(key.clone(), WaveSharedHandleEntry { native_val: 1u64, flags: 0u64, extra: [] })
+    }
+    t4_ok2(mut rep, 0u64, 0u64)
+}
+
+priv fn t4k_console_op(
+    ctx: WaveHostCtx,
+    h: RunnerHandle,
+    req: port_wave_abi.WaveHostReq,
+    mut rep: port_wave_abi.WaveHostRep,
+) -> i32 needs { RunnerHostServices } {
+    match req.subop {
+        20u64 => {
+            // `console_ctrl_handlers`: `r0 = 0` when no host-owned handler list
+            // is registered (lets `win32-kernel32-b` use its local list).
+            let raw_opt: Option<Vec<u8>> = t4k_with_shared<Option<Vec<u8>>>(ctx) { tbl =>
+                if tbl.entries.get_view(T4K_KEY_CON_CTRL_LIST) is .Some(e) && e.native_val != 0u64 {
+                    Option<Vec<u8>>.Some(e.extra.clone())
+                } else {
+                    Option<Vec<u8>>.None
+                }
+            } ?? .None
+            let .Some(raw) = raw_opt else { return t4_ok(mut rep, 0u64) }
+            rep.r0 = 1u64
+            rep.r1 = raw.len() / 8u64
+            wave_write_host_bytes(req, mut rep, raw.view_of())
+        }
+        21u64 => {
+            // `console_ignore_ctrl_c`: `r0 = 0` when unset; `r0 = 1, r1 = 0/1` if set.
+            let pair: (u64, u64) = t4k_with_shared<(u64, u64)>(ctx) { tbl =>
+                if tbl.entries.get_view(T4K_KEY_CON_IGNORE_C) is .Some(e) && e.native_val != 0u64 {
+                    (1u64, if e.flags != 0u64 { 1u64 } else { 0u64 })
+                } else {
+                    (0u64, 0u64)
+                }
+            } ?? (0u64, 0u64)
+            t4_ok2(mut rep, pair.0, pair.1)
+        }
+        22u64 => {
+            // `console_lookup_external_handle`: `a0 = handle` -> `r0 = found`,
+            // `r1 = session_gen`, `r2 = (is_input ? 1 : 0) | (screen_id << 32)`, `r3 = access`.
+            let key = "w25:k32:conext:${req.a0}"
+            let info: Option<(u64, u64, u64)> = t4k_with_shared<Option<(u64, u64, u64)>>(ctx) { tbl =>
+                if tbl.entries.get_view(key) is .Some(e) {
+                    let acc = wave_rd_u32_le(e.extra.view_of(), 0u64) ?? 0u32
+                    Option<(u64, u64, u64)>.Some((e.native_val, e.flags, acc.to_u64()))
+                } else {
+                    Option<(u64, u64, u64)>.None
+                }
+            } ?? .None
+            let .Some((sg, fs, acc)) = info else { return t4_ok(mut rep, 0u64) }
+            rep.r0 = 1u64
+            rep.r1 = sg
+            rep.r2 = fs
+            rep.r3 = acc
+            port_wave_abi.WAVE_HOST_OK
+        }
+        23u64 => {
+            // `console_open_external_device`: direct `win32-kernel32` does not
+            // own `CONIN$`/`CONOUT$` session handles; return `r0 = 0` (`.None`)
+            // so `win32-kernel32-e` allocates locally in `state.console_handles`.
+            t4_ok(mut rep, 0u64)
+        }
+        24u64 => {
+            // `console_poll_host_input`: no non-blocking stdin `poll` symbol is
+            // exposed to `port-runner` (blocking `Stdio.read_in` would stall
+            // headless runs); return `0` bytes honestly.
+            let empty: [u8; 0] = []
+            rep.r0 = 0u64
+            wave_write_host_bytes(req, mut rep, empty)
+        }
+        25u64 => {
+            // `console_signal_input_ready`: track signaled bit and wake waiters.
+            let sig: u64 = if req.a0 != 0u64 { 1u64 } else { 0u64 }
+            let _ = t4k_with_shared(ctx) { mut tbl =>
+                tbl.entries.insert(T4K_KEY_CON_READY.clone(), WaveSharedHandleEntry {
+                    native_val: sig
+                    flags: 0u64
+                    extra: []
+                })
+            }
+            if sig != 0u64 { notify_sync_change(h) }
+            t4_ok(mut rep, sig)
+        }
+        _ => port_wave_abi.WAVE_HOST_UNAVAILABLE
+    }
+}
+
+priv fn t4k_handle_query_op(
+    h: RunnerHandle,
+    req: port_wave_abi.WaveHostReq,
+    mut rep: port_wave_abi.WaveHostRep,
+) -> i32 needs { RunnerHostServices } {
+    match req.subop {
+        10u64 => {
+            // `live_handle_count`: count live NT handles plus `k32` TP objects.
+            let nt_cnt: u64 = with_nt_slot(h) { mut slot =>
+                if slot is .Some(nt) { nt.handles.handle_count() } else { 0u64 }
+            }
+            let tp_cnt: u64 = match (std.sync.Shared.with(h.inner) { ri => take_slot_mt(h, SLOT_K32, ri.k32) }) {
+                .Some(k32) => {
+                    let c = k32.tp_object_count()
+                    put_slot_with(h, SLOT_K32, move k32) { ri, sg => put_slot_staged(ri.k32, sg) }
+                    c
+                }
+                .None => 0u64
+            }
+            let total = std.num.min(std.u64.saturating_add(nt_cnt, tp_cnt), std.u32.MAX.to_u64())
+            t4_ok(mut rep, total)
+        }
+        11u64 => {
+            // `global_handle_bounds`: Blood `win32-kernel32` encodes movable
+            // `HGLOBAL` handles with `HGLOBAL_HANDLE_TAG` (`0x5A << 56`) rather
+            // than a flat guest-mapped `GLOBAL_SLOTS` array. Report the tagged
+            // `65536 * 16`-byte namespace window.
+            let lo = win32_kernel32.HGLOBAL_HANDLE_TAG
+            t4_ok2(mut rep, lo, lo + T4K_GLOBAL_SLOT_SPAN)
+        }
+        12u64 => {
+            // `process_granted_access` (`W25-1F` `#1533` contract):
+            // `a0 = process_handle` -> `r0 = found (0/1)`, `r1 = ACCESS_MASK u32`.
+            let proc_h = req.a0
+            if proc_h == 0u64 { return t4_ok2(mut rep, 0u64, 0u64) }
+            if proc_h == T4K_CURRENT_PROCESS {
+                return t4_ok2(mut rep, 1u64, T4K_PROCESS_ALL_ACCESS)
+            }
+            let is_self = with_nt_slot(h) { mut slot =>
+                if slot is .Some(nt) { win32_ntdll.is_current_process_handle(nt, proc_h) } else { false }
+            }
+            if is_self {
+                return t4_ok2(mut rep, 1u64, T4K_PROCESS_ALL_ACCESS)
+            }
+            if lookup_k32_child_info_blocking(h, proc_h, true, false).is_some() {
+                return t4_ok2(mut rep, 1u64, T4K_PROCESS_ALL_ACCESS)
+            }
+            t4_ok2(mut rep, 0u64, 0u64)
+        }
+        _ => port_wave_abi.WAVE_HOST_UNAVAILABLE
+    }
+}
+
+priv fn t4k_next_thread_handle(
+    ctx: WaveHostCtx,
+    h: RunnerHandle,
+    cur_h: u64,
+    mut rep: port_wave_abi.WaveHostRep,
+) -> i32 needs { RunnerHostServices } {
+    // `W25-1F` `#1533` contract: `a0 = cur_thread_handle` ->
+    // `r0 = NTSTATUS (u32 zero-extended)`, `r1 = next_handle`.
+    let saved_le = win32_rt_base.tls_get_last_error()
+    defer win32_rt_base.tls_set_last_error(saved_le)
+    let .Some(page) = acquire_burst_page(h) else { return port_wave_abi.WAVE_HOST_UNAVAILABLE }
+    defer release_burst_page(h, page)
+    let tids: Vec<u32> = []
+    let cur_tid: u32 = 0u32
+    let .Some(k32) = std.sync.Shared.with(h.inner) { ri => take_slot_mt(h, SLOT_K32, ri.k32) } else {
+        return port_wave_abi.WAVE_HOST_BUSY_REENTRANT
+    }
+    if cur_h != 0u64 {
+        cur_tid = win32_kernel32.get_thread_id(k32, cur_h)
+    }
+    let snap = win32_kernel32.create_toolhelp32_snapshot(mut k32, T4K_TH32CS_SNAPTHREAD, 0u32)
+    if snap != 0u64 && snap != T4K_CURRENT_PROCESS {
+        port_guest_mem.GuestMemSys.wr_u32(page.0, T4K_THREADENTRY32_SIZE)
+        if win32_kernel32.thread32_first(mut k32, snap, page.0) != 0u32 {
+            let guard: u64 = 0u64
+            while guard < T4K_MAX_SNAP_THREADS {
+                let tid = port_guest_mem.GuestMemSys.rd_u32(page.0 + 8u64)
+                if tid != 0u32 && !tids.contains(tid) { tids.push(tid) }
+                guard += 1u64
+                port_guest_mem.GuestMemSys.wr_u32(page.0, T4K_THREADENTRY32_SIZE)
+                if win32_kernel32.thread32_next(mut k32, snap, page.0) == 0u32 { break }
+            }
+        }
+        let _ = win32_kernel32.close_k32_handle(mut k32, snap)
+    }
+    put_slot_with(h, SLOT_K32, move k32) { ri, sg => put_slot_staged(ri.k32, sg) }
+    if tids.is_empty() {
+        tids.push(t4_cur_tid(h))
+    }
+    if cur_h != 0u64 && cur_tid == 0u32 {
+        let ga: [u64; 1] = [cur_h]
+        if t4_call_export(ctx, "kernel32.dll", "GetThreadId", ga) is .Some(v) {
+            cur_tid = u32_lo(v)
+        }
+    }
+    let want_idx: u64 = if cur_h == 0u64 {
+        0u64
+    } else if cur_tid == 0u32 {
+        return t4_ok2(mut rep, T4_ST_INVALID_HANDLE, 0u64)
+    } else {
+        let found: Option<u64> = for i in 0u64..tids.len() {
+            if tids[i] == cur_tid { break .Some(i + 1u64) }
+        } else {
+            .None
+        }
+        found ?? tids.len()
+    }
+    while want_idx < tids.len() {
+        let target_tid = tids[want_idx]
+        let oa: [u64; 3] = [T4K_THREAD_ALL_ACCESS, 0u64, target_tid.to_u64()]
+        if t4_call_export(ctx, "kernel32.dll", "OpenThread", oa) is .Some(nh) {
+            if nh != 0u64 { return t4_ok2(mut rep, T4_ST_SUCCESS, nh) }
+        }
+        want_idx += 1u64
+    }
+    t4_ok2(mut rep, T4K_ST_NO_MORE_ENTRIES, 0u64)
+}
+
+priv fn t4k_is_live_snapshot(
+    h: RunnerHandle,
+    snap: u64,
+    scratch_va: u64,
+) -> Option<bool> needs { port_guest_mem.GuestMemSys } {
+    if (snap & win32_kernel32.TP_HANDLE_TAG_MASK) != T4K_K32_EXT_TAG {
+        return .Some(false)
+    }
+    if lookup_k32_child_info_blocking(h, snap, true, true).is_some() {
+        return .Some(false)
+    }
+    let .Some(k32) = std.sync.Shared.with(h.inner) { ri => take_slot_mt(h, SLOT_K32, ri.k32) } else {
+        return .None
+    }
+    let live = win32_kernel32.get_k32_ext_handle_information(k32, snap, scratch_va) != 0u32
+    let is_iocp = if live {
+        if win32_kernel32.iocp_acquire_ring(k32, snap) is .Some(rv) {
+            win32_kernel32.iocp_release_ring(rv)
+            true
+        } else {
+            false
+        }
+    } else {
+        false
+    }
+    put_slot_with(h, SLOT_K32, move k32) { ri, sg => put_slot_staged(ri.k32, sg) }
+    .Some(live && !is_iocp)
+}
+
+priv fn t4k_collect_live_heaps(h: RunnerHandle) -> Option<Vec<u64>> needs { port_guest_mem.GuestMemSys } {
+    let .Some(nt) = std.sync.Shared.with(h.inner) { ri => take_slot_mt(h, SLOT_NT, ri.nt) } else {
+        return .None
+    }
+    let base = nt.heaps.process_heap_handle()
+    let target = std.num.min(nt.heaps.count(), T4K_MAX_TH_HEAPS)
+    let out: Vec<u64> = Vec.with_capacity(target)
+    let i: u64 = 0u64
+    while i < T4K_HEAP_PROBE_LIMIT && out.len() < target {
+        let cand = std.u64.wrapping_add(base, i * T4K_HEAP_STRIDE)
+        if cand != 0u64 && win32_ntdll.rtl_validate_heap(nt, cand, 0u32, 0u64) != 0u8 {
+            out.push(cand)
+        }
+        i += 1u64
+    }
+    put_slot_with(h, SLOT_NT, move nt) { ri, sg => put_slot_staged(ri.nt, sg) }
+    .Some(move out)
+}
+
+priv fn t4k_toolhelp_next_heap(
+    ctx: WaveHostCtx,
+    h: RunnerHandle,
+    snap: u64,
+    first: bool,
+    mut rep: port_wave_abi.WaveHostRep,
+) -> i32 needs { RunnerHostServices } {
+    if snap == 0u64 || snap == T4K_CURRENT_PROCESS {
+        return t4_ok2(mut rep, 0u64, T4K_ERR_INVALID_HANDLE)
+    }
+    let saved_le = win32_rt_base.tls_get_last_error()
+    defer win32_rt_base.tls_set_last_error(saved_le)
+    let .Some(page) = acquire_burst_page(h) else { return port_wave_abi.WAVE_HOST_UNAVAILABLE }
+    defer release_burst_page(h, page)
+    let .Some(valid) = t4k_is_live_snapshot(h, snap, page.0) else {
+        return port_wave_abi.WAVE_HOST_BUSY_REENTRANT
+    }
+    if !valid {
+        let stale_key = "w25:k32:thheap:$snap"
+        let _ = t4k_with_shared(ctx) { mut tbl => let _ = tbl.entries.remove(stale_key) }
+        return t4_ok2(mut rep, 0u64, T4K_ERR_INVALID_HANDLE)
+    }
+    let key = "w25:k32:thheap:$snap"
+    if first {
+        let .Some(heaps) = t4k_collect_live_heaps(h) else {
+            return port_wave_abi.WAVE_HOST_BUSY_REENTRANT
+        }
+        let cnt = heaps.len()
+        let packed = std.bytes.Bytes.with_capacity(cnt * 8u64)
+        for i in 0u64..cnt { packed.push_u64_le(heaps[i]) }
+        let raw = std.bytes.Bytes.into_vec(move packed)
+        let next_idx: u64 = if cnt > 0u64 { 1u64 } else { 0u64 }
+        let first_id: u64 = if cnt > 0u64 { heaps[0] } else { 0u64 }
+        let _ = t4k_with_shared(ctx) { mut tbl =>
+            tbl.entries.insert(key.clone(), WaveSharedHandleEntry {
+                native_val: next_idx
+                flags: cnt
+                extra: raw.clone()
+            })
+        }
+        return if first_id != 0u64 {
+            t4_ok2(mut rep, 1u64, first_id)
+        } else {
+            t4_ok2(mut rep, 0u64, T4K_ERR_NO_MORE_FILES)
+        }
+    }
+    let next_id: u64 = t4k_with_shared<u64>(ctx) { mut tbl =>
+        let .Some(ent) = tbl.entries.remove(key) else { return 0u64 }
+        let idx = ent.native_val
+        let cnt = std.num.min(ent.flags, ent.extra.len() / 8u64)
+        let res = if idx < cnt { wave_rd_u64_le(ent.extra.view_of(), idx * 8u64) ?? 0u64 } else { 0u64 }
+        let new_idx = if res != 0u64 { idx + 1u64 } else { cnt }
+        tbl.entries.insert(key.clone(), WaveSharedHandleEntry {
+            native_val: new_idx
+            flags: cnt
+            extra: move ent.extra
+        })
+        res
+    } ?? 0u64
+    if next_id != 0u64 {
+        t4_ok2(mut rep, 1u64, next_id)
+    } else {
+        t4_ok2(mut rep, 0u64, T4K_ERR_NO_MORE_FILES)
+    }
+}
+
+priv fn t4k_process_op(
+    ctx: WaveHostCtx,
+    h: RunnerHandle,
+    req: port_wave_abi.WaveHostReq,
+    mut rep: port_wave_abi.WaveHostRep,
+) -> i32 needs { RunnerHostServices } {
+    match req.subop {
+        20u64 => {
+            // `child_process_image`: `a0 = handle` -> `r0 = 1` + UTF-8 `exe_win`
+            // (reads `SharedMeta.child_procs` directly; zero host process spawning).
+            let .Some(ci) = lookup_k32_child_info_blocking(h, req.a0, true, false) else {
+                return t4_ok(mut rep, 0u64)
+            }
+            let img_opt: Option<str> = with_meta(h) { m =>
+                if m.child_procs.get_view(ci.host_handle_id) is .Some(ent) && !ent.exe_win.is_empty() {
+                    Option<str>.Some(ent.exe_win.clone())
+                } else {
+                    Option<str>.None
+                }
+            }
+            let .Some(img) = img_opt else { return t4_ok(mut rep, 0u64) }
+            rep.r0 = 1u64
+            wave_write_host_str(req, mut rep, img)
+        }
+        21u64 => {
+            // `find_child_pid_exists`: `a0 = pid:u32` -> `r0 = 0/1`.
+            let pid = u32_lo(req.a0)
+            let exists = if pid == 0u32 {
+                false
+            } else {
+                with_meta(h) { m => m.child_proc_by_pid.contains(pid) }
+            }
+            t4_ok(mut rep, if exists { 1u64 } else { 0u64 })
+        }
+        22u64 => t4k_toolhelp_next_heap(ctx, h, req.a0, req.a1 != 0u64, mut rep)
+        23u64 => {
+            // `on_affinity_changed`: bump monotonic epoch for host observers.
+            let next: u64 = t4k_with_shared<u64>(ctx) { mut tbl =>
+                let cur = match tbl.entries.get_view(T4K_KEY_AFFINITY_EPOCH) {
+                    .Some(e) => e.native_val
+                    .None => 0u64
+                }
+                let ep = std.u64.wrapping_add(cur, 1u64)
+                tbl.entries.insert(T4K_KEY_AFFINITY_EPOCH.clone(), WaveSharedHandleEntry {
+                    native_val: ep
+                    flags: 0u64
+                    extra: []
+                })
+                ep
+            } ?? 0u64
+            t4_ok(mut rep, next)
+        }
+        _ => port_wave_abi.WAVE_HOST_UNAVAILABLE
+    }
+}
+
+priv fn wave_op_t4_k32(
+    ctx: WaveHostCtx,
+    req: port_wave_abi.WaveHostReq,
+    mut rep: port_wave_abi.WaveHostRep,
+) -> i32 needs { RunnerHostServices } {
+    let h = ctx.h
+    match req.op {
+        port_wave_abi.WAVE_OP_VFS_DIR_OP if req.subop == 10u64 => t4k_remove_pinned_file(h, req.a0, mut rep)
+        port_wave_abi.WAVE_OP_VFS_DEVICE_IO if req.subop == 10u64 => t4k_set_file_nocache(ctx, h, req.a0, mut rep)
+        port_wave_abi.WAVE_OP_CONSOLE_STDIO => t4k_console_op(ctx, h, req, mut rep)
+        port_wave_abi.WAVE_OP_HANDLE_QUERY_INFO => t4k_handle_query_op(h, req, mut rep)
+        port_wave_abi.WAVE_OP_THREAD_OP if req.subop == 21u64 => t4k_next_thread_handle(ctx, h, req.a0, mut rep)
+        port_wave_abi.WAVE_OP_PROCESS_OP => t4k_process_op(ctx, h, req, mut rep)
+        port_wave_abi.WAVE_OP_CLOCK_QPC_QPF => match req.subop {
+            // `convert_aux_counter`: no auxiliary hardware counter; preserve
+            // both guest outputs untouched and return `STATUS_NOT_SUPPORTED`.
+            1u64 => t4_ok(mut rep, T4_ST_NOT_SUPPORTED)
+            // `is_qpc_frozen` (shared with `wwin32u`): `CNTVCT_EL0` never freezes.
+            2u64 => t4_ok(mut rep, 0u64)
+            _ => port_wave_abi.WAVE_HOST_UNAVAILABLE
+        }
+        port_wave_abi.WAVE_OP_WMI_PDH_OP => match req.subop {
+            // `clk_tck_hz`: fixed Darwin `CLK_TCK` (`100` Hz; no `sysconf` FFI).
+            30u64 => t4_ok(mut rep, T4K_DARWIN_CLK_TCK_HZ)
+            // `sample_host_cpu_ticks`: no Mach `host_processor_info` FFI in
+            // `port-runner`; honestly report `0` samples (`.None`).
+            31u64 => t4_ok(mut rep, 0u64)
+            _ => port_wave_abi.WAVE_HOST_UNAVAILABLE
+        }
+        _ => port_wave_abi.WAVE_HOST_UNAVAILABLE
+    }
 }

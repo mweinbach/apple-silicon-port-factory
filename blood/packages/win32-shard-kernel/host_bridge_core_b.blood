@@ -50,11 +50,7 @@ priv layer WaveKernel32CoreHost(
         wb_v2_disk_file_info(handle)
     }
     fn disk_file_validate_write(handle: u64) -> u32 { wb_v2_probe_disk_validate_write(handle) }
-    fn disk_file_enable_nocache(handle: u64) -> u32 {
-        provide { win32_kernel32_core.Kernel32CoreHost.Unavailable } {
-            win32_kernel32_core.Kernel32CoreHost.disk_file_enable_nocache(handle)
-        }
-    }
+    fn disk_file_enable_nocache(handle: u64) -> u32 { wb_w25_disk_file_enable_nocache(handle) }
     fn disk_file_read_at(handle: u64, offset: u64, len: u64) -> Result<Vec<u8>, u32> {
         wb_file_read_at_vec(handle, offset, len)
     }
@@ -156,7 +152,7 @@ priv layer WaveKernel32CoreHost(
     }
 
     fn reg_close_key(key: u64) -> u32 { wb_reg_close(key) }
-    fn guest_registry_bytes() -> u64 { 0u64 }
+    fn guest_registry_bytes() -> u64 { wb_w25_guest_registry_bytes() }
     fn reg_open_subkey(root: u64, subkey: str) -> Result<u64, u32> { wb_reg_open_w(root, subkey, WB_KEY_READ) }
 
     fn reg_query_value(key: u64, name: str) -> Result<win32_kernel32_core.RegValue, u32> {
@@ -192,7 +188,7 @@ priv layer WaveKernel32CoreHost(
         }
     }
 
-    fn on_appcompat_flush() {}
+    fn on_appcompat_flush() { wb_w25_on_appcompat_flush() }
     fn process_heap() -> u64 { wb_process_heap() }
 
     fn rtl_extend_heap(handle: u64, flags: u32, base: u64, size: u64) -> i32 {
@@ -288,14 +284,14 @@ priv layer WaveKernel32CoreHost(
     }
 
     fn install_function_table_callback(
-        _tid: u64,
-        _base: u64,
-        _len: u32,
-        _cb: u64,
-        _ctx: u64,
+        tid: u64,
+        base: u64,
+        len: u32,
+        cb: u64,
+        ctx: u64,
         _pe: bool,
     ) -> win32_kernel32_core.CallbackInstallResult {
-        .Unavailable
+        wb_w25_install_fn_table_cb(tid, base, len, cb, ctx)
     }
 
     fn monotonic_ms() -> u64 { wb_mono_ns() / 1_000_000u64 }
@@ -317,7 +313,7 @@ priv layer WaveKernel32CoreHost(
         if key.is_empty() { .None } else { .Some(key) }
     }
 
-    fn tzres_string(_resource_id: u16) -> Option<str> { .None }
+    fn tzres_string(resource_id: u16) -> Option<str> { wb_w25_tzres_string(resource_id) }
 
     fn on_invalidate_tz_cache() {
         sh.with { tbl =>
@@ -617,7 +613,7 @@ priv layer WaveKernel32BHost(
         move out
     }
 
-    fn is_removable(_win_path: str) -> bool { false }
+    fn is_removable(win_path: str) -> bool { wb_w25_is_removable(win_path) }
 
     fn dos_drive_mask() -> u32 {
         sh.with { tbl =>
@@ -839,8 +835,8 @@ priv layer WaveKernel32BHost(
         if !ok { fail win32_kernel32_b.HostWin32Error { code: WB_ERR_NOT_SUPPORTED } }
     }
 
-    fn console_ctrl_handlers() -> Option<Vec<u64>> { .None }
-    fn console_ignore_ctrl_c() -> Option<bool> { .None }
+    fn console_ctrl_handlers() -> Option<Vec<u64>> { wb_w25_console_ctrl_handlers() }
+    fn console_ignore_ctrl_c() -> Option<bool> { wb_w25_console_ignore_ctrl_c() }
 
     fn is_last_console_event_active() -> bool {
         sh.with { tbl =>
@@ -964,8 +960,8 @@ priv layer WaveKernel32BHost(
         if code != WB_ERR_SUCCESS { fail win32_kernel32_b.HostWin32Error { code } }
     }
 
-    fn set_file_nocache(_handle: u64) fails { win32_kernel32_b.HostWin32Error } {
-        fail win32_kernel32_b.HostWin32Error { code: WB_ERR_NOT_SUPPORTED }
+    fn set_file_nocache(handle: u64) fails { win32_kernel32_b.HostWin32Error } {
+        wb_w25_set_file_nocache(handle)?
     }
     fn verify_open_file_target(handle: u64) fails { win32_kernel32_b.HostWin32Error } {
         let code = wb_v2_verify_open_file_target(handle)
@@ -990,13 +986,13 @@ priv layer WaveKernel32BHost(
         }
     }
 
-    fn remove_pinned_file(_handle: u64) fails { win32_kernel32_b.HostWin32Error } {
-        fail win32_kernel32_b.HostWin32Error { code: WB_ERR_NOT_SUPPORTED }
+    fn remove_pinned_file(handle: u64) fails { win32_kernel32_b.HostWin32Error } {
+        wb_w25_remove_pinned_file(handle)?
     }
     fn sync_file_path(win_path: str) { wb_v2_sync_file_path(win_path) }
 
-    fn validate_unc_path(_win_path: str) fails { win32_kernel32_b.HostWin32Error } {
-        fail win32_kernel32_b.HostWin32Error { code: WB_ERR_BAD_NETPATH }
+    fn validate_unc_path(win_path: str) fails { win32_kernel32_b.HostWin32Error } {
+        wb_w25_validate_unc_path(win_path)?
     }
     fn is_raw_device(win_path: str) -> bool fails { win32_kernel32_b.HostWin32Error } {
         match wb_v2_is_raw_device(win_path) {
@@ -1124,8 +1120,8 @@ priv layer WaveKernel32BHost(
         if !ok { fail win32_kernel32_b.HostWin32Error { code: err } }
     }
 
-    fn priv_move_file_identity(_old: str, _new: str, _del: bool) fails { win32_kernel32_b.HostWin32Error } {
-        fail win32_kernel32_b.HostWin32Error { code: WB_ERR_NOT_SUPPORTED }
+    fn priv_move_file_identity(old_win: str, new_win: str, delete_on_success: bool) fails { win32_kernel32_b.HostWin32Error } {
+        wb_w25_priv_move_file_identity(old_win, new_win, delete_on_success)?
     }
 
     fn read_file_ex(h: u64, b: u64, c: u32, ov: u64, _cb: u64) -> win32_kernel32_b.AsyncIoOutcome fails { win32_kernel32_b.HostWin32Error } {
@@ -1146,8 +1142,8 @@ priv layer WaveKernel32BHost(
             .Err(code) => fail win32_kernel32_b.HostWin32Error { code }
         }
     }
-    fn pipe_transact_async(_h: u64, _iv: u64, _is: u32, _ov: u64, _os: u32, _br: u64, _o: u64) -> win32_kernel32_b.TransactOutcome fails { win32_kernel32_b.HostWin32Error } {
-        fail win32_kernel32_b.HostWin32Error { code: WB_ERR_NOT_SUPPORTED }
+    fn pipe_transact_async(h: u64, in_va: u64, in_sz: u32, out_va: u64, out_sz: u32, br: u64, ov: u64) -> win32_kernel32_b.TransactOutcome fails { win32_kernel32_b.HostWin32Error } {
+        wb_w25_pipe_transact_async(h, in_va, in_sz, out_va, out_sz, br, ov)?
     }
 
     fn pipe_read_sync(handle: u64, out_va: u64, out_size: u32) -> win32_kernel32_b.PipeReadResult fails { win32_kernel32_b.HostWin32Error } {

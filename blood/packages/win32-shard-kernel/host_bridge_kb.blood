@@ -89,9 +89,7 @@ priv layer WaveKernelbaseExtHost(
 } {
     defer port_wave_abi.shared_table_release(move sh)
 
-    // Returning `.None` delegates to `win32_kernelbase_ext`'s `probe_guest_span`,
-    // which invokes the enclosing `WaveGuestIo.probe` (4 KiB subpage-aware) once.
-    fn check_memory(_addr: u64, _len: u64, _write: bool) -> Option<bool> { .None }
+    fn check_memory(addr: u64, len: u64, write: bool) -> Option<bool> { .Some(wb_probe_subpage(addr, len, write)) }
     fn local_alloc(size: u64) -> u64 { wb_local_alloc(0u32, size) }
     fn local_free(ptr: u64) { let _ = wb_local_free(ptr) }
     fn sha256(data: [u8]) -> Option<Vec<u8>> { wb_sha256(data) }
@@ -272,9 +270,9 @@ priv layer WaveKernelbaseExtHost(
         wb_dispatch_nt("ntdll.dll", "NtCompareObjects", a, WB_STATUS_NOT_IMPLEMENTED)
     }
 
-    fn global_handle_bounds() -> (u64, u64) { (0u64, 0u64) }
+    fn global_handle_bounds() -> (u64, u64) { wb_w25_global_handle_bounds() }
     fn integrated_display_inches() -> Option<f64> { wb_v2_display_inches() }
-    fn convert_aux_counter(_dir: u32, _from: u64, _to_va: u64, _err_va: u64) -> i32 { WB_STATUS_NOT_SUPPORTED }
+    fn convert_aux_counter(dir: u32, from: u64, to_va: u64, err_va: u64) -> i32 { wb_w25_convert_aux_counter(dir, from, to_va, err_va) }
 
     fn pipe_server_pid(pipe: u64) -> Result<u32, u32> { wb_kb_pipe_pid("GetNamedPipeServerProcessId", pipe) }
     fn pipe_server_sid(pipe: u64) -> Result<u32, u32> { wb_v2_pipe_sid(pipe, "GetNamedPipeServerProcessId") }
@@ -450,18 +448,7 @@ priv layer WaveKernelbaseExtHost(
         let _ = wb_call_fwd_u64(port_wave_abi.WAVE_OP_HANDLE_CLOSE, 1u64, a)
     }
 
-    fn has_impersonation_token() -> Result<bool, u32> {
-        let .Some(sc) = wb_alloc_scratch(16u64) else { return .Err(WB_ERR_NOT_ENOUGH_MEMORY) }
-        defer wb_free_scratch(sc)
-        let a: [u64; 4] = [WB_CURRENT_THREAD, 8u64, 1u64, sc.0]
-        let rep = port_wave_abi.WaveHostRep.zero()
-        let rc = wb_dispatch("advapi32.dll", "OpenThreadToken", a, mut rep)
-        if rc != port_wave_abi.WAVE_HOST_OK { return .Err(win32_kernelbase_ext.ERROR_NO_IMPERSONATION_TOKEN) }
-        if rep.r0 == 0u64 { return .Err(wb_last_err_or(win32_kernelbase_ext.ERROR_NO_IMPERSONATION_TOKEN)) }
-        let tok = port_guest_mem.GuestMemSys.rd_u64(sc.0)
-        if tok != 0u64 { let _ = wb_close_handle(tok) }
-        .Ok(true)
-    }
+    fn has_impersonation_token() -> Result<bool, u32> { wb_w25_has_impersonation_token() }
 
     fn resolve_token(token: u64, _access: u32) -> Result<(), u32> {
         if token == WB_CURRENT_PROCESS_TOKEN { return .Ok(()) }
@@ -491,7 +478,7 @@ priv layer WaveKernelbaseExtHost(
         (wb_dispatch_u64("advapi32.dll", "AccessCheckByType", a) ?? 0u64) != 0u64
     }
 
-    fn generated_locale_table() -> Option<win32_kernelbase_ext.LocaleTableView> { .None }
+    fn generated_locale_table() -> Option<win32_kernelbase_ext.LocaleTableView> { wb_w25_generated_locale_table() }
     fn is_allocation_generation_live(base_va: u64, gen: u64) -> bool {
         wb_sh_get(WB_SHK_ALLOC_GEN, base_va) is .Some((g, _)) && g == gen && wb_probe_subpage(base_va, 1u64, false)
     }

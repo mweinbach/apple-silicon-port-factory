@@ -34,11 +34,11 @@ priv layer WaveKernel32EHost(
         wb_thread_id_from_handle(thread_handle).ok() ?? 0u32
     }
 
-    fn on_affinity_changed() {}
+    fn on_affinity_changed() { wb_w25_on_affinity_changed() }
     fn module_image_path() -> str { wb_exe_path() ?? "" }
     fn computer_name() -> str { wb_computer_name() ?? WB_DEFAULT_COMPUTER }
-    fn host_hw_model() -> str { "Apple Silicon" }
-    fn is_ios_host() -> bool { false }
+    fn host_hw_model() -> str { wb_w25_host_hw_model() }
+    fn is_ios_host() -> bool { wb_w25_is_ios_host() }
     fn now_monotonic_ns() -> u64 { wb_mono_ns() }
     fn now_filetime() -> u64 { wb_utc_filetime() }
 
@@ -373,16 +373,16 @@ priv layer WaveKernel32EHost(
         if h == 0u64 || h == WB_INVALID_HANDLE { .None } else { .Some(h) }
     }
 
-    fn console_lookup_external_handle(_handle: u64) -> Option<win32_kernel32_e.ExternalConsoleInfo> { .None }
-    fn console_open_external_device(_sg: u64, _ii: bool, _ac: u32, _hf: u32, _si: u32) -> Option<Result<u64, u32>> { .None }
+    fn console_lookup_external_handle(handle: u64) -> Option<win32_kernel32_e.ExternalConsoleInfo> { wb_w25_console_lookup_ext(handle) }
+    fn console_open_external_device(sg: u64, ii: bool, ac: u32, hf: u32, si: u32) -> Option<Result<u64, u32>> { wb_w25_console_open_ext(sg, ii, ac, hf, si) }
 
     fn console_generate_ctrl_event(event: u32, group_id: u32) {
         let a: [u64; 2] = [event.to_u64(), group_id.to_u64()]
         let _ = wb_dispatch_u64("kernel32.dll", "GenerateConsoleCtrlEvent", a)
     }
 
-    fn console_signal_input_ready(_signaled: bool) {}
-    fn console_poll_host_input() -> Vec<u8> { [] }
+    fn console_signal_input_ready(signaled: bool) { wb_w25_console_signal_input_ready(signaled) }
+    fn console_poll_host_input() -> Vec<u8> { wb_w25_console_poll_host_input() }
 
     fn decode_cp(cp: u32, bytes: [u8], strict: bool) -> Result<Vec<u16>, u32> {
         provide { WaveKernel32CHost(sh.share()) } {
@@ -646,7 +646,7 @@ priv layer WaveKernel32EHost(
         let _ = wb_dispatch_u64("user32.dll", "SetCursor", a)
     }
 
-    fn gdi_ensure_window_bitmap(_hdc: u64, _w: i32, _h: i32) {}
+    fn gdi_ensure_window_bitmap(hdc: u64, w: i32, h: i32) { wb_w25_gdi_ensure_window_bitmap(hdc, w, h) }
 
     fn gdi_set_dibits_to_device(
         hdc: u64, x_dest: i32, y_dest: i32, dw_width: u32, dw_height: u32,
@@ -993,7 +993,7 @@ priv layer WaveKernel32FHost(
     }
 
     fn read_kuser_shadow(offset: u64, len: u64) -> Option<Vec<u8>> { wb_v2_read_kuser_shadow(offset, len) }
-    fn read_passive_snapshot(_ph: u64, _a: u64, _b: u64, _s: u64, _or: u64) -> Option<i32> { .None }
+    fn read_passive_snapshot(ph: u64, addr: u64, buf: u64, size: u64, out_read: u64) -> Option<i32> { wb_w25_read_passive_snapshot(ph, addr, buf, size, out_read) }
 
     fn read_process_memory(addr: u64, buf: u64, size: u64) -> u64 fails { win32_kernel32_f.HostWin32Error } {
         match wb_copy_mem_io(addr, buf, size) {
