@@ -1,0 +1,479 @@
+// SPDX-License-Identifier: MIT OR Apache-2.0
+/// Wave 25 (`W25-2E`) bridge helpers for `win32_shard_combase` (part 2:
+/// `CombaseBHost`, `Rpcrt4CoreHost`, `Rpcrt4BHost`, `Winrt1Host`,
+/// `Winrt2Host`, and `Winrt3Host` bridges).
+namespace win32_shard_combase
+
+// IID_IStorageFolder = {72D1CB78-B3EF-4F75-A80B-6FD9DAE2944B}
+priv const WB_W25_IID_ISTORAGE_FOLDER: [u8; 16] = [
+    0x78u8, 0xCBu8, 0xD1u8, 0x72u8, 0xEFu8, 0xB3u8, 0x75u8, 0x4Fu8,
+    0xA8u8, 0x0Bu8, 0x6Fu8, 0xD9u8, 0xDAu8, 0xE2u8, 0x94u8, 0x4Bu8,
+]
+
+// IID_IPropertyValueStatics = {629BDBC8-D932-4FF4-96B9-8D96C5C1E858}
+priv const WB_W25_IID_IPROPERTY_VALUE_STATICS: [u8; 16] = [
+    0xC8u8, 0xDBu8, 0x9Bu8, 0x62u8, 0x32u8, 0xD9u8, 0xF4u8, 0x4Fu8,
+    0x96u8, 0xB9u8, 0x8Du8, 0x96u8, 0xC5u8, 0xC1u8, 0xE8u8, 0x58u8,
+]
+
+priv const WB_W25_MAX_AUDIO_BUF: u64 = 65536u64
+priv const WB_W25_MAX_MIB_BUF: u64 = 262144u64
+priv const WB_W25_IFF_UP: u32 = 1u32
+priv const WB_W25_IFF_LOOPBACK: u32 = 8u32
+priv const WB_W25_IF_TYPE_LOOPBACK: u32 = 24u32
+
+// ---------------------------------------------------------------------------
+// 1. `CombaseBHost.empty_attributes_view`
+// ---------------------------------------------------------------------------
+
+priv fn wb_w25_empty_attributes_view() -> u64 needs {
+    port_guest_mem.GuestMemSys,
+    port_wave_abi.WaveHostSys,
+} {
+    let .Some((va, _, _, _)) = wb_shared_lookup_8(WB_KIND_W25_EMPTY_ATTR_VIEW, 0u64) else {
+        return 0u64
+    }
+    if va == 0u64 { return 0u64 }
+    let empty: [u64; 0] = []
+    if wb_call_com_slot(va, 1u64, empty).is_some() { va } else { 0u64 }
+}
+
+// ---------------------------------------------------------------------------
+// 2. `Rpcrt4CoreHost` & `Rpcrt4BHost`
+// ---------------------------------------------------------------------------
+
+priv fn wb_w25_register_internal_va(va: u64) needs {
+    port_guest_mem.GuestMemSys,
+    port_wave_abi.WaveHostSys,
+} {
+    if va == 0u64 { return }
+    let req = port_wave_abi.WaveHostReq.for_op(port_wave_abi.WAVE_OP_WIN32_KERNEL_STATE)
+    req.subop = 1u64
+    req.a0 = va
+    let rep = port_wave_abi.WaveHostRep.zero()
+    let _ = port_wave_abi.host_call(mut req, mut rep)
+}
+
+/// `Rpcrt4BState` bindings are private and Blood `Map` exposes no
+/// `shrink_to_fit`; confirm slot `0x12` is reachable and record a trim epoch.
+priv fn wb_w25_binding_trim(
+    sh: std.sync.Shared<port_wave_abi.ShardPkgTable>,
+) needs { port_guest_mem.GuestMemSys, port_wave_abi.WaveHostSys } {
+    let live = sh.with { tbl =>
+        match tbl.claim<Vec<win32_rpcrt4_b.Rpcrt4BState>>(SLOT_RPCRT4_B, 0u64) {
+            .Claimed { lease, value } => {
+                let ok = !value.is_empty()
+                tbl.release<Vec<win32_rpcrt4_b.Rpcrt4BState>>(SLOT_RPCRT4_B, move lease, move value)
+                ok
+            }
+            .Reentrant | .Contended | .Invalid => false
+        }
+    }
+    if !live { return }
+    let prev = match wb_shared_lookup_8(WB_KIND_W25_BINDING_TRIM, 0u64) {
+        .Some((n, _, _, _)) => n
+        .None => 0u64
+    }
+    let empty: [u8; 0] = []
+    let _ = wb_shared_register(WB_KIND_W25_BINDING_TRIM, 0u64, prev + 1u64, 0u64, empty)
+}
+
+/// `win32-rpcrt4-core/com_typeinfo.blood` expects borrowed `TYPEATTR`/`FUNCDESC`
+/// pointers and never calls `ReleaseTypeAttr`/`ReleaseFuncDesc`. Validate the
+/// `ITypeInfo` vtable and probe `oleaut32.dll`, then return `.None` so
+/// `ti_collect_via_vtable` performs leak-free COM `ITypeInfo` inspection.
+priv fn wb_w25_oleaut_inspect_type_info(
+    info: u64,
+    _iid: win32_rpcrt4_core.UuidKey,
+) -> Option<win32_rpcrt4_core.TypeInfoNativeSnapshot> needs {
+    port_guest_mem.GuestMemSys,
+    port_wave_abi.WaveHostSys,
+} {
+    if info == 0u64 || !wb_probe_span(info, 8u64, false) { return .None }
+    let vtbl = port_guest_mem.GuestMemSys.rd_u64(info)
+    if vtbl == 0u64 || !wb_probe_span(vtbl, 64u64, false) { return .None }
+    let _ = wb_peer_probe("oleaut32.dll", "LoadTypeLibEx")
+    .None
+}
+
+/// `win32-rpcrt4-core` exposes no `pub fn serialized_fields`; `win32-rpcrt4-b`
+/// runs the full `mes_oi2_serialized_fields` parser on `WB_RPC_CANNOT_SUPPORT`.
+priv fn wb_w25_local_serialized_fields(
+    desc: u64,
+    format: u64,
+    stack: u64,
+) -> Result<(u32, Vec<(u64, u8)>), i32> needs {
+    port_guest_mem.GuestMemSys,
+    port_wave_abi.WaveHostSys,
+} {
+    let _ = wb_stack_bounds()
+    if desc == 0u64 || format == 0u64 || stack == 0u64 {
+        return .Err(WB_RPC_CANNOT_SUPPORT)
+    }
+    let _ = wb_probe_span(desc, 8u64, false)
+    let _ = wb_probe_span(format, 2u64, false)
+    let _ = wb_probe_span(stack, 8u64, false)
+    .Err(WB_RPC_CANNOT_SUPPORT)
+}
+
+/// `win32-rpcrt4-b/mes_proc.blood:205` compares `(slots + 24) + in_slots * 8 > call.bound`,
+/// so the returned bound is the guest `stack_base` address (not a slot count).
+priv fn wb_w25_local_variadic_limit(slots: u64) -> Result<Option<u64>, i32> needs {
+    port_guest_mem.GuestMemSys,
+    port_wave_abi.WaveHostSys,
+} {
+    let .Some((stack_limit, stack_base, _, _)) = wb_stack_bounds() else {
+        return .Ok(.None)
+    }
+    if stack_base > stack_limit && slots >= stack_limit && slots <= stack_base {
+        .Ok(.Some(stack_base))
+    } else {
+        .Ok(.None)
+    }
+}
+
+// ---------------------------------------------------------------------------
+// 3. `Winrt1Host` & `Winrt2Host` audio endpoints (`0x1602:24`)
+// ---------------------------------------------------------------------------
+
+/// Wire contract for `WAVE_OP_AUDIO_MMDEV_OP` (`0x1602`) `subop = 24`
+/// (aligned byte-for-byte with `W25-1A` `#1547`):
+/// - `req.a0`: `0` = render, `1` = capture
+/// - `req.a1`: `0` (exclude headless null device; bit 0 includes null)
+/// - `out_buf`: `u32_le count || count * (lp id, lp uid, lp name, u32_le sr, u32_le ch, u32_le io_frames, u8 flags)`
+///   where `lp = u32_le len || utf8` and `flags` has `bit0=capture, bit1=default, bit2=null`.
+/// - Returns `[]` cleanly when `WAVE_HOST_UNAVAILABLE` (`-38`) before `W25-1A` is merged.
+priv fn wb_w25_read_lp_str(rv: [u8], pos: u64) -> Option<(str, u64)> {
+    if pos + 4u64 > rv.len() { return .None }
+    let n = wb_rd_u32_le(rv, pos).to_u64()
+    let start = pos + 4u64
+    if start + n > rv.len() { return .None }
+    let s = (try std.text.from_utf8_slice(rv[start..(start + n)])).ok() ?? ""
+    .Some((move s, start + n))
+}
+
+priv fn wb_w25_audio_endpoints(capture: bool) -> Vec<win32_t3_winrt_1.AudioEndpointInfo> needs {
+    port_guest_mem.GuestMemSys,
+    port_wave_abi.WaveHostSys,
+} {
+    let cap = 4096u64
+    let raw_opt: Option<Vec<u8>> = .None
+    for _ in 0u32..2u32 {
+        let buf = Vec.zeroed_u8(cap)
+        let req = port_wave_abi.WaveHostReq.for_op(port_wave_abi.WAVE_OP_AUDIO_MMDEV_OP)
+        req.subop = 24u64
+        req.a0 = if capture { 1u64 } else { 0u64 }
+        req.a1 = 0u64
+        let rep = port_wave_abi.WaveHostRep.zero()
+        let empty: [u8; 0] = []
+        let rc = port_wave_abi.host_call_bufs(mut req, mut rep, empty, mut buf.view_of_mut())
+        if rc == port_wave_abi.WAVE_HOST_OK {
+            let n = rep.out_len.to_u64()
+            if n <= buf.len() {
+                let trimmed: Vec<u8> = Vec.with_capacity(n)
+                for i in 0u64..n { trimmed.push(buf[i]) }
+                raw_opt = .Some(move trimmed)
+            }
+            break
+        }
+        if rc == port_wave_abi.WAVE_HOST_BUFFER_TOO_SMALL {
+            let need = rep.out_len.to_u64()
+            if need > cap && need <= WB_W25_MAX_AUDIO_BUF {
+                cap = need
+                continue
+            }
+        }
+        return []
+    }
+    let .Some(raw) = raw_opt else { return [] }
+    let rv = raw.view_of()
+    if rv.len() < 4u64 { return [] }
+    let cnt = wb_rd_u32_le(rv, 0u64).to_u64()
+    let pos = 4u64
+    let out: Vec<win32_t3_winrt_1.AudioEndpointInfo> = []
+    for _ in 0u64..std.num.min(cnt, 256u64) {
+        let .Some((id, p1)) = wb_w25_read_lp_str(rv, pos) else { break }
+        let .Some((_, p2)) = wb_w25_read_lp_str(rv, p1) else { break }
+        let .Some((name, p3)) = wb_w25_read_lp_str(rv, p2) else { break }
+        // u32_le sr (4) + u32_le ch (4) + u32_le io_frames (4) + u8 flags (1) = 13
+        if p3 + 13u64 > rv.len() { break }
+        let is_default = (rv[p3 + 12u64] & 2u8) != 0u8
+        pos = p3 + 13u64
+        out.push(win32_t3_winrt_1.AudioEndpointInfo { id, name, is_default })
+    }
+    move out
+}
+
+priv fn wb_w25_default_audio_endpoint_id(capture: bool) -> Option<str> needs {
+    port_guest_mem.GuestMemSys,
+    port_wave_abi.WaveHostSys,
+} {
+    let eps = wb_w25_audio_endpoints(capture)
+    if eps.is_empty() { return .None }
+    for i in 0u64..eps.len() {
+        if eps[i].is_default && !eps[i].id.is_empty() {
+            return .Some(eps[i].id.clone())
+        }
+    }
+    if !eps[0u64].id.is_empty() { .Some(eps[0u64].id.clone()) } else { .None }
+}
+
+// ---------------------------------------------------------------------------
+// 4. `StorageFolder` & `PropertyValue` (`Winrt1Host` / `Winrt3Host`)
+// ---------------------------------------------------------------------------
+
+priv fn wb_w25_create_storage_folder(
+    caller_gslot: u64,
+    win_path: str,
+) -> Option<Result<u64, i32>> needs { port_guest_mem.GuestMemSys, port_wave_abi.WaveHostSys } {
+    if win_path.is_empty() { return .Some(.Err(WB_E_INVALIDARG)) }
+    wb_vfs_ensure_dir(win_path)
+    let .Some((fn_va, _, _)) = wb_peer_probe("windows.storage.dll", "CreateStorageItemFromPath_FullTrustCaller") else {
+        return .None
+    }
+    if fn_va == 0u64 { return .None }
+    let wlen = (win_path.len() + 2u64) * 2u64
+    let .Some(sc) = wb_scratch_alloc(32u64 + wlen) else { return .Some(.Err(WB_E_OUTOFMEMORY)) }
+    defer wb_scratch_free(sc)
+    let pva = sc.0 + 32u64
+    if wb_stage_utf16z(pva, wlen, win_path).is_none() { return .Some(.Err(WB_E_FAIL)) }
+    if !wb_stage_bytes(sc.0, WB_W25_IID_ISTORAGE_FOLDER) { return .Some(.Err(WB_E_FAIL)) }
+    port_guest_mem.GuestMemSys.wr_u64(sc.0 + 16u64, 0u64)
+    let .Some(hr_u) = wb_peer_call_va(caller_gslot, fn_va, [pva, 0u64, sc.0, sc.0 + 16u64], false) else {
+        return .None
+    }
+    let hr = wb_i32_lo(hr_u)
+    if hr < 0i32 { .Some(.Err(hr)) } else { .Some(.Ok(port_guest_mem.GuestMemSys.rd_u64(sc.0 + 16u64))) }
+}
+
+priv fn wb_w25_create_property_value(
+    kind: u32,
+    count: u32,
+    raw: [u8],
+    strings: [str],
+) -> win32_t3_winrt_1.HostResult<Result<u64, i32>> needs {
+    port_guest_mem.GuestMemSys,
+    port_wave_abi.WaveHostSys,
+} {
+    let cname = std.bytes.of_str("Windows.Foundation.PropertyValue")
+    let qreq = port_wave_abi.WaveHostReq.for_op(port_wave_abi.WAVE_OP_RO_ACTIVATION_OP)
+    qreq.subop = 2u64
+    let qrep = port_wave_abi.WaveHostRep.zero()
+    let empty: [u8; 0] = []
+    if port_wave_abi.host_call_bufs(mut qreq, mut qrep, cname.view_of(), mut empty) != port_wave_abi.WAVE_HOST_OK || qrep.r0 == 0u64 {
+        return .Unavailable
+    }
+    if count > 1u32 || kind == 8u32 || kind == 9u32 { return .Unavailable }
+    let .Some((hhr, hstr)) = wb_hstring_create_str("Windows.Foundation.PropertyValue") else { return .Unavailable }
+    if hhr < 0i32 || hstr == 0u64 { return .Unavailable }
+    defer { let _ = wb_hstring_delete(hstr) }
+    let .Some(sc) = wb_scratch_alloc(32u64) else { return .Handled(.Err(WB_E_OUTOFMEMORY)) }
+    defer wb_scratch_free(sc)
+    if !wb_stage_bytes(sc.0, WB_W25_IID_IPROPERTY_VALUE_STATICS) { return .Unavailable }
+    port_guest_mem.GuestMemSys.wr_u64(sc.0 + 16u64, 0u64)
+    port_guest_mem.GuestMemSys.wr_u64(sc.0 + 24u64, 0u64)
+    match wb_ro_get_activation_factory(hstr, sc.0, sc.0 + 16u64) {
+        .Handled(fhr) if fhr >= 0i32 => {}
+        .Handled(fhr) => return .Handled(.Err(fhr))
+        .Unavailable => return .Unavailable
+    }
+    let statics = port_guest_mem.GuestMemSys.rd_u64(sc.0 + 16u64)
+    if statics == 0u64 { return .Unavailable }
+    defer {
+        let no_a: [u64; 0] = []
+        let _ = wb_call_com_slot(statics, 2u64, no_a)
+    }
+    let out_va = sc.0 + 24u64
+    let res_opt: Option<u64> = if kind == 0u32 {
+        wb_call_com_slot(statics, 6u64, [out_va])
+    } else if (kind == 1u32 || kind == 11u32) && !raw.is_empty() {
+        let slot: u64 = if kind == 1u32 { 7u64 } else { 17u64 }
+        wb_call_com_slot(statics, slot, [raw[0u64].to_u64(), out_va])
+    } else if (kind == 2u32 || kind == 3u32 || kind == 10u32) && raw.len() >= 2u64 {
+        let v = raw[0u64].to_u64() | (raw[1u64].to_u64() << 8u32)
+        let slot: u64 = if kind == 2u32 { 8u64 } else if kind == 3u32 { 9u64 } else { 16u64 }
+        wb_call_com_slot(statics, slot, [v, out_va])
+    } else if (kind == 4u32 || kind == 5u32) && raw.len() >= 4u64 {
+        let v = wb_rd_u32_le(raw, 0u64).to_u64()
+        let slot: u64 = if kind == 4u32 { 10u64 } else { 11u64 }
+        wb_call_com_slot(statics, slot, [v, out_va])
+    } else if (kind == 6u32 || kind == 7u32 || kind == 14u32 || kind == 15u32) && raw.len() >= 8u64 {
+        let v = wb_rd_u64_le(raw, 0u64)
+        let slot: u64 = if kind == 6u32 { 12u64 } else if kind == 7u32 { 13u64 } else if kind == 14u32 { 21u64 } else { 22u64 }
+        wb_call_com_slot(statics, slot, [v, out_va])
+    } else if kind == 12u32 {
+        let txt: str = if !strings.is_empty() { strings[0u64] } else { "" }
+        let .Some((shr, shs)) = wb_hstring_create_str(txt) else { return .Unavailable }
+        if shr < 0i32 { return .Handled(.Err(shr)) }
+        defer { if shs != 0u64 { let _ = wb_hstring_delete(shs) } }
+        wb_call_com_slot(statics, 18u64, [shs, out_va])
+    } else {
+        return .Unavailable
+    }
+    match res_opt {
+        .Some(hr_u) => {
+            let hr = wb_i32_lo(hr_u)
+            if hr < 0i32 { .Handled(.Err(hr)) } else { .Handled(.Ok(port_guest_mem.GuestMemSys.rd_u64(out_va))) }
+        }
+        .None => .Unavailable
+    }
+}
+
+// ---------------------------------------------------------------------------
+// 5. `Winrt3Host.enumerate_host_interfaces` (`0x1109:1`)
+// ---------------------------------------------------------------------------
+
+priv fn wb_w25_u16_le(b: [u8], off: u64) -> u16 {
+    (b[off].to_u32() | (b[off + 1u64].to_u32() << 8u32)).to_u16()
+}
+
+priv fn wb_w25_u16_be(b: [u8], off: u64) -> u16 {
+    ((b[off].to_u32() << 8u32) | b[off + 1u64].to_u32()).to_u16()
+}
+
+priv fn wb_w25_fmt_ipv4(b: [u8], off: u64) -> str {
+    let a = b[off].to_u64()
+    let c = b[off + 1u64].to_u64()
+    let d = b[off + 2u64].to_u64()
+    let e = b[off + 3u64].to_u64()
+    "$a.$c.$d.$e"
+}
+
+priv fn wb_w25_push_hex_u16_lo(mut out: std.bytes.Bytes, v: u16) {
+    if v == 0u16 {
+        out.push_byte(48u8)
+        return
+    }
+    let started = false
+    for shift_i in 0u32..4u32 {
+        let sh = (3u32 - shift_i) * 4u32
+        let d = ((v.to_u32() >> sh) & 0x0Fu32).to_u8()
+        if d != 0u8 || started {
+            started = true
+            out.push_byte(if d < 10u8 { 48u8 + d } else { 87u8 + d })
+        }
+    }
+}
+
+priv fn wb_w25_fmt_ipv6(b: [u8], off: u64) -> str {
+    let g: [u16; 8] = [0u16; 8]
+    for i in 0u64..8u64 { g[i] = wb_w25_u16_be(b, off + i * 2u64) }
+    let best_s = 8u64
+    let best_l = 0u64
+    let i = 0u64
+    while i < 8u64 {
+        if g[i] == 0u16 {
+            let j = i
+            while j < 8u64 && g[j] == 0u16 { j += 1u64 }
+            let run = j - i
+            if run > 1u64 && run > best_l {
+                best_s = i
+                best_l = run
+            }
+            i = j
+        } else {
+            i += 1u64
+        }
+    }
+    let out = std.bytes.Bytes.with_capacity(40u64)
+    let k = 0u64
+    while k < 8u64 {
+        if best_l > 1u64 && k == best_s {
+            out.push_byte(58u8)
+            out.push_byte(58u8)
+            k += best_l
+            continue
+        }
+        if k > 0u64 && !(best_l > 1u64 && k == best_s + best_l) {
+            out.push_byte(58u8)
+        }
+        wb_w25_push_hex_u16_lo(mut out, g[k])
+        k += 1u64
+    }
+    (try out.to_str()).ok() ?? "::"
+}
+
+priv fn wb_w25_enumerate_host_interfaces() -> Option<Vec<win32_t3_winrt_3.HostIfAddr>> needs {
+    port_guest_mem.GuestMemSys,
+    port_wave_abi.WaveHostSys,
+} {
+    let cap = 16384u64
+    let raw_opt: Option<Vec<u8>> = .None
+    for _ in 0u32..3u32 {
+        let buf = Vec.zeroed_u8(cap)
+        let req = port_wave_abi.WaveHostReq.for_op(port_wave_abi.WAVE_OP_NET_MIB_OP)
+        req.subop = 1u64
+        let rep = port_wave_abi.WaveHostRep.zero()
+        let empty: [u8; 0] = []
+        let rc = port_wave_abi.host_call_bufs(mut req, mut rep, empty, mut buf.view_of_mut())
+        if rc == port_wave_abi.WAVE_HOST_OK {
+            let n = rep.out_len.to_u64()
+            if n <= buf.len() {
+                let trimmed: Vec<u8> = Vec.with_capacity(n)
+                for i in 0u64..n { trimmed.push(buf[i]) }
+                raw_opt = .Some(move trimmed)
+            }
+            break
+        }
+        if rc == port_wave_abi.WAVE_HOST_BUFFER_TOO_SMALL {
+            let need = rep.out_len.to_u64()
+            if need > cap && need <= WB_W25_MAX_MIB_BUF {
+                cap = need
+                continue
+            }
+        }
+        return .None
+    }
+    let .Some(raw) = raw_opt else { return .None }
+    let rv = raw.view_of()
+    if rv.len() < 4u64 { return .None }
+    let cnt = wb_rd_u32_le(rv, 0u64).to_u64()
+    let pos = 4u64
+    let out: Vec<win32_t3_winrt_3.HostIfAddr> = []
+    for _ in 0u64..std.num.min(cnt, 512u64) {
+        // index(4) + flags(4) + if_type(4) + mtu(4) + luid(8) + speed(8) + mac_len(1) + pad(3) + mac(32) + nlen(2) = 70
+        if pos + 70u64 > rv.len() { break }
+        let flags = wb_rd_u32_le(rv, pos + 4u64)
+        let if_type = wb_rd_u32_le(rv, pos + 8u64)
+        let nlen = wb_w25_u16_le(rv, pos + 68u64).to_u64()
+        pos += 70u64
+        if pos + nlen + 2u64 > rv.len() { break }
+        let if_name = (try std.text.from_utf8_slice(rv[pos..(pos + nlen)])).ok() ?? ""
+        pos += nlen
+        let n_v4 = wb_w25_u16_le(rv, pos).to_u64()
+        pos += 2u64
+        if pos + n_v4 * 12u64 + 2u64 > rv.len() { break }
+        let is_up = (flags & WB_W25_IFF_UP) != 0u32
+        let is_loopback = (flags & WB_W25_IFF_LOOPBACK) != 0u32 || if_type == WB_W25_IF_TYPE_LOOPBACK
+        for i4 in 0u64..n_v4 {
+            let aoff = pos + i4 * 12u64
+            if is_up {
+                out.push(win32_t3_winrt_3.HostIfAddr {
+                    if_name: if_name.clone()
+                    addr_str: wb_w25_fmt_ipv4(rv, aoff)
+                    prefix_len: rv[aoff + 8u64]
+                    is_loopback
+                    iana_type: if_type
+                })
+            }
+        }
+        pos += n_v4 * 12u64
+        let n_v6 = wb_w25_u16_le(rv, pos).to_u64()
+        pos += 2u64
+        if pos + n_v6 * 24u64 > rv.len() { break }
+        for i6 in 0u64..n_v6 {
+            let aoff = pos + i6 * 24u64
+            if is_up {
+                out.push(win32_t3_winrt_3.HostIfAddr {
+                    if_name: if_name.clone()
+                    addr_str: wb_w25_fmt_ipv6(rv, aoff)
+                    prefix_len: rv[aoff + 20u64]
+                    is_loopback
+                    iana_type: if_type
+                })
+            }
+        }
+        pos += n_v6 * 24u64
+    }
+    .Some(move out)
+}

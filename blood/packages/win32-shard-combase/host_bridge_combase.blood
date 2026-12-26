@@ -291,7 +291,7 @@ priv layer WaveCombaseCoreHost(
     // Thread, process, clock, RNG, and security
     fn current_thread_id() -> u32 { wb_current_tid() }
     fn current_process_id() -> u32 { wb_current_pid() }
-    fn thread_state_closing() -> bool { false }
+    fn thread_state_closing() -> bool { wb_w25_thread_state_closing() }
     fn now_filetime() -> Option<u64> { wb_now_filetime() }
     fn monotonic_ms() -> u64 { (wb_mono_ns() ?? 0u64) / 1_000_000u64 }
 
@@ -366,6 +366,7 @@ priv layer WaveCombaseCoreHost(
     }
 
     fn suspend_class_objects(suspend: bool) {
+        wb_w25_suspend_class_objects(suspend)
         let timeout = wb_claim_timeout(SLOT_COMBASE_CORE, SLOT_COMBASE_C)
         sh.with { tbl =>
             if tbl.claim<Vec<win32_combase_c.CombaseCState>>(SLOT_COMBASE_C, timeout) is .Claimed { lease, value } {
@@ -1065,17 +1066,17 @@ priv layer WaveCombaseCoreHost(
         wb_u32_lo(wb_fwd(port_wave_abi.WAVE_OP_USER32_MSG_PUMP, 7u64, args) ?? WB_WAIT_TIMEOUT.to_u64())
     }
 
-    fn at_host_get_tid() -> u32 { 0u32 }
+    fn at_host_get_tid() -> u32 { wb_w25_at_host_get_tid() }
 
     fn at_host_dispatch(
-        _op: win32_combase_core.AtHostRequestKind,
-        _pfn: u64,
-        _obj_va: u64,
-        _clsid: win32_combase_core.Guid,
-        _iid: win32_combase_core.Guid,
-        _f_lock: i32,
+        op: win32_combase_core.AtHostRequestKind,
+        pfn: u64,
+        obj_va: u64,
+        clsid: win32_combase_core.Guid,
+        iid: win32_combase_core.Guid,
+        f_lock: i32,
     ) -> win32_combase_core.AtHostDispatchResult {
-        .Unavailable
+        wb_w25_at_host_dispatch(sh, op, pfn, obj_va, clsid, iid, f_lock)
     }
 
     fn resolve_external_symbol(dll: str, name: str) -> Option<u64> { wb_resolve_dll(dll, name) }

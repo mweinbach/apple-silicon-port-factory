@@ -238,7 +238,9 @@ priv layer WaveWinrt1Host(
         wb_fwd(port_wave_abi.WAVE_OP_USER32_WINDOW_LIFECYCLE, 4u64, empty) ?? 0u64
     }
 
-    fn audio_endpoints(_capture: bool) -> Vec<win32_t3_winrt_1.AudioEndpointInfo> { [] }
+    fn audio_endpoints(capture: bool) -> Vec<win32_t3_winrt_1.AudioEndpointInfo> {
+        wb_w25_audio_endpoints(capture)
+    }
 
     fn user_vfs_base() -> Option<str> {
         if wb_get_env("USERPROFILE") is .Some(up) && !up.is_empty() {
@@ -257,7 +259,12 @@ priv layer WaveWinrt1Host(
         WB_S_OK
     }
 
-    fn create_storage_folder(_win_path: str) -> win32_t3_winrt_1.HostResult<Result<u64, i32>> { .Unavailable }
+    fn create_storage_folder(win_path: str) -> win32_t3_winrt_1.HostResult<Result<u64, i32>> {
+        match wb_w25_create_storage_folder(WB_GSLOT_WINRT_1, win_path) {
+            .Some(r) => .Handled(r)
+            .None => .Unavailable
+        }
+    }
 
     fn system_locale_tag() -> Option<str> {
         let .Some(sc) = wb_scratch_alloc(256u64) else { return .None }
@@ -331,12 +338,12 @@ priv layer WaveWinrt1Host(
     }
 
     fn create_property_value(
-        _kind: u32,
-        _count: u32,
-        _raw: [u8],
-        _strings: [str],
+        kind: u32,
+        count: u32,
+        raw: [u8],
+        strings: [str],
     ) -> win32_t3_winrt_1.HostResult<Result<u64, i32>> {
-        .Unavailable
+        wb_w25_create_property_value(kind, count, raw, strings)
     }
 }
 
@@ -398,12 +405,12 @@ priv layer WaveWinrt2Host(
         }
     }
 
-    fn spawn_dispatcher_worker(_queue_id: u32) -> u32 { 0u32 }
-    fn wake_dispatcher_worker(_queue_id: u32) {}
-    fn join_dispatcher_worker(_queue_id: u32) {}
-    fn wake_dispatcher_port(_wake_id: u64) -> bool { false }
-    fn remove_dispatcher_wake(_wake_id: u64) -> bool { false }
-    fn default_audio_endpoint_id(_capture: bool) -> Option<str> { .None }
+    fn spawn_dispatcher_worker(queue_id: u32) -> u32 { wb_w25_spawn_dq_worker(queue_id) }
+    fn wake_dispatcher_worker(queue_id: u32) { wb_w25_wake_dq_worker(queue_id) }
+    fn join_dispatcher_worker(queue_id: u32) { wb_w25_join_dq_worker(queue_id) }
+    fn wake_dispatcher_port(wake_id: u64) -> bool { wb_w25_wake_dq_port(wake_id) }
+    fn remove_dispatcher_wake(wake_id: u64) -> bool { wb_w25_remove_dq_wake(wake_id) }
+    fn default_audio_endpoint_id(capture: bool) -> Option<str> { wb_w25_default_audio_endpoint_id(capture) }
 
     fn gamepad_start() {
         let args: [u64; 1] = [1u64]
@@ -493,13 +500,13 @@ priv layer WaveWinrt3Host(
     fn co_task_mem_free(ptr: u64) -> bool { wb_cotaskmem_free(ptr) }
 
     fn spawn_async_action(
-        _action_id: u32,
-        _action_iface_va: u64,
-        _handler_va: u64,
-        _priority: i32,
-        _options: u32,
+        action_id: u32,
+        action_iface_va: u64,
+        handler_va: u64,
+        priority: i32,
+        options: u32,
     ) -> Option<bool> {
-        .None
+        wb_w25_spawn_async_action(action_id, action_iface_va, handler_va, priority, options)
     }
 
     fn cwd_win_path() -> Option<str> {
@@ -507,7 +514,12 @@ priv layer WaveWinrt3Host(
         wb_read_utf8_op(port_wave_abi.WAVE_OP_VFS_GET_SET_CWD, 4u64, 0u64, empty)
     }
 
-    fn create_storage_folder(_win_path: str) -> Option<u64> { .None }
+    fn create_storage_folder(win_path: str) -> Option<u64> {
+        match wb_w25_create_storage_folder(WB_GSLOT_WINRT_3, win_path) {
+            .Some(.Ok(va)) if va != 0u64 => .Some(va)
+            _ => .None
+        }
+    }
     fn get_env(key: str) -> Option<str> { wb_get_env(key) }
 
     fn get_user_default_geo_name() -> Option<str> {
@@ -786,7 +798,9 @@ priv layer WaveWinrt3Host(
         }
     }
 
-    fn enumerate_host_interfaces() -> Option<Vec<win32_t3_winrt_3.HostIfAddr>> { .None }
+    fn enumerate_host_interfaces() -> Option<Vec<win32_t3_winrt_3.HostIfAddr>> {
+        wb_w25_enumerate_host_interfaces()
+    }
 
     fn local_machine_hostname() -> Option<str> {
         let .Some(sc) = wb_scratch_alloc(260u64) else { return wb_computer_name() }

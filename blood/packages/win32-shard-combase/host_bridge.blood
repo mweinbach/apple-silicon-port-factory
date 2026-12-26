@@ -129,6 +129,14 @@ priv fn try_bridge_unlocked_combase_core(
     port_wave_abi.WaveHostSys,
     win32_combase_core.CombaseCoreStateLease,
 } {
+    if wb_w25_try_at_host_unlocked_core(sh, req) is .Some(hr_u) {
+        return .Replied(port_wave_abi.WaveCallReply.continue_rax(hr_u.to_u64()))
+    }
+    // Pre-spawn AT-host STA worker before `SLOT_COMBASE_CORE` is acquired for
+    // `InternalDoATClassCreate` (id 96) so `CoInitializeEx` on the worker cannot deadlock.
+    if req.va == win32_combase_core.DISPATCH_BASE + 96u64 * win32_combase_core.DISPATCH_STRIDE && req.rcx != 0u64 {
+        let _ = wb_w25_at_host_ensure_unlocked(sh)
+    }
     let a = win32_combase_core.Win64Args.from_host_call(req.rcx, req.rdx, req.r8, req.r9, req.rsp)
     let res = provide { WaveCombaseCoreHost(sh.share()) } {
         win32_combase_core.try_dispatch_unlocked(req.va, a)
@@ -205,7 +213,18 @@ priv fn try_bridge_unlocked_combase_c(
         win32_combase_c.try_dispatch_unlocked(req.va, a)
     }
     match res {
-        .Handled(.Return(v)) => .Replied(port_wave_abi.WaveCallReply.continue_rax(v.to_u64()))
+        .Handled(.Return(v)) => {
+            if v == 0u32 {
+                if req.va == win32_combase_c.DISPATCH_BASE + 1u64 * win32_combase_c.DISPATCH_STRIDE && req.rcx != 0u64 {
+                    wb_w25_publish_activation_filter(req.rcx)
+                } else if req.va == win32_combase_c.DISPATCH_BASE + 6u64 * win32_combase_c.DISPATCH_STRIDE {
+                    wb_w25_suspend_class_objects(false)
+                } else if req.va == win32_combase_c.DISPATCH_BASE + 8u64 * win32_combase_c.DISPATCH_STRIDE {
+                    wb_w25_suspend_class_objects(true)
+                }
+            }
+            .Replied(port_wave_abi.WaveCallReply.continue_rax(v.to_u64()))
+        }
         .Handled(.Return64(v)) => .Replied(port_wave_abi.WaveCallReply.continue_rax(v))
         .Handled(.Unimplemented) => .Replied(port_wave_abi.WaveCallReply.unhandled())
         .StateUnavailable => .StateUnavailable
@@ -221,9 +240,21 @@ priv fn bridge_combase_c(
     port_guest_mem.GuestMemSys,
     port_wave_abi.WaveHostSys,
 } {
-    provide { WaveCombaseCHost(sh.share()) } {
+    let rep = provide { WaveCombaseCHost(sh.share()) } {
         dispatch_body_combase_c(mut st, req)
     }
+    if rep.status == port_wave_abi.WAVE_STATUS_CONTINUE && wb_i32_lo(rep.rax) == 0i32 {
+        if req.va == win32_combase_c.DISPATCH_BASE + 1u64 * win32_combase_c.DISPATCH_STRIDE && req.rcx != 0u64 {
+            wb_w25_publish_activation_filter(req.rcx)
+        } else if req.va == win32_combase_c.DISPATCH_BASE + 6u64 * win32_combase_c.DISPATCH_STRIDE {
+            win32_combase_c.on_class_objects_suspended(mut st, false)
+            wb_w25_suspend_class_objects(false)
+        } else if req.va == win32_combase_c.DISPATCH_BASE + 8u64 * win32_combase_c.DISPATCH_STRIDE {
+            win32_combase_c.on_class_objects_suspended(mut st, true)
+            wb_w25_suspend_class_objects(true)
+        }
+    }
+    rep
 }
 
 priv fn bridge_t3_winrt_1(
@@ -254,6 +285,13 @@ priv fn bridge_t3_winrt_2(
     port_guest_mem.GuestMemSys,
     port_wave_abi.WaveHostSys,
 } {
+    // Dedicated `DispatcherQueue` workers invoke `coremessaging.dll!DllCanUnloadNow` (id 102)
+    // as their shard entry signal to drain queued callbacks under `SLOT_T3_WINRT_2`.
+    if req.va == win32_t3_winrt_2.DISPATCH_BASE + 102u64 * win32_t3_winrt_2.DISPATCH_STRIDE {
+        if wb_w25_dq_drain_if_worker(sh, mut st) {
+            return port_wave_abi.WaveCallReply.continue_rax(1u64) // S_FALSE
+        }
+    }
     provide { WaveWinrt2Host(sh.share()) } {
         dispatch_body_t3_winrt_2(mut st, req)
     }
@@ -267,6 +305,11 @@ priv fn bridge_t3_winrt_3(
     port_guest_mem.GuestMemSys,
     port_wave_abi.WaveHostSys,
 } {
+    // Completed `IAsyncAction` workers invoke `threadpoolwinrt.dll!DllCanUnloadNow` (id 0)
+    // to drain finished contexts and complete actions under `SLOT_T3_WINRT_3`.
+    if req.va == win32_t3_winrt_3.DISPATCH_BASE {
+        wb_w25_async_drain_done(sh, mut st)
+    }
     provide { WaveWinrt3Host(sh.share()) } {
         dispatch_body_t3_winrt_3(mut st, req)
     }

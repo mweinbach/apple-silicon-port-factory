@@ -46,13 +46,22 @@ priv layer WaveCombaseBHost(
     }
 
     fn co_task_mem_free(ptr: u64) -> bool { wb_cotaskmem_free(ptr) }
-    fn shadow_heap_on() -> bool { false }
+    fn shadow_heap_on() -> bool { wb_w25_shadow_heap_on() }
 
     fn current_thread_id() -> u64 { wb_current_tid().to_u64() }
-    fn thread_state_closing() -> bool { false }
+    fn thread_state_closing() -> bool { wb_w25_thread_state_closing() }
 
     fn current_apartment_id() -> Option<win32_combase_b.ApartmentId> {
         let tid = wb_current_tid()
+        let at_tid = wb_w25_at_host_get_tid()
+        if at_tid != 0u32 && tid == at_tid {
+            if wb_co_query_apt() is .Some((init, is_mta, _)) && init {
+                return .Some(win32_combase_b.ApartmentId {
+                    kind: if is_mta { .Mta } else { .Sta }
+                    id: if is_mta { 1u64 } else { tid.to_u64() }
+                })
+            }
+        }
         if wb_core_apt_for_tid(sh, SLOT_COMBASE_B, tid) is .Some(a) {
             return .Some(win32_combase_b.ApartmentId {
                 kind: if a.is_mta { .Mta } else { .Sta }
@@ -133,6 +142,12 @@ priv layer WaveCombaseBHost(
     }
 
     fn co_get_apartment_type() -> Option<(i32, i32)> {
+        let at_tid = wb_w25_at_host_get_tid()
+        if at_tid != 0u32 && wb_current_tid() == at_tid {
+            if wb_co_query_apt() is .Some((init, is_mta, _)) && init {
+                return .Some((if is_mta { 1i32 } else { 0i32 }, 0i32))
+            }
+        }
         let .Some(sc) = wb_scratch_alloc(8u64) else { return .None }
         defer wb_scratch_free(sc)
         port_guest_mem.GuestMemSys.wr_u32(sc.0, 0u32)
@@ -458,7 +473,7 @@ priv layer WaveCombaseBHost(
         }
     }
 
-    fn empty_attributes_view() -> u64 { 0u64 }
+    fn empty_attributes_view() -> u64 { wb_w25_empty_attributes_view() }
 
     fn create_buffer_copy(capacity: u32, bytes: [u8], copy_back_id: u64) -> (i32, u64) {
         // `windows.storage.dll` `Buffer` does not expose a copy-back hook for

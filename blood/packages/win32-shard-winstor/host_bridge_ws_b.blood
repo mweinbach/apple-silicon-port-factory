@@ -290,9 +290,11 @@ priv layer WaveWinstorageBHost(
         ws_global_hwnd_scn(sh)
     }
 
-    fn refresh_notify_worker(_hwnd: u64, _tid: u32, _wndproc: u64) -> bool { false }
-    fn scn_spawn_worker(_generation: u64, _wndproc_va: u64) -> Result<win32_winstorage_b.ScnWorkerStarted, u32> {
-        .Err(WS_ERR_NOT_SUPPORTED)
+    fn refresh_notify_worker(hwnd: u64, tid: u32, wndproc: u64) -> bool {
+        ws_w25_refresh_notify_worker(sh, hwnd, tid, wndproc)
+    }
+    fn scn_spawn_worker(generation: u64, wndproc_va: u64) -> Result<win32_winstorage_b.ScnWorkerStarted, u32> {
+        ws_w25_scn_spawn_worker(generation, wndproc_va)
     }
 
     fn destroy_window(hwnd: u64) -> bool {
@@ -345,11 +347,19 @@ priv layer WaveWinstorageBHost(
         if ok == 0u64 { .None } else { .Some(ws_rd_u64(rva)) }
     }
 
-    // Internal SCN broker state has no `WaveHost` v2 primitive; fail closed.
-    fn scn_snapshot_shared_packet(_handle: u64, _pid: u32, _consume: bool, _max_bytes: u64) -> Option<Vec<u8>> { .None }
-    fn scn_register_subscription(_client_hwnd: u64, _sources: i32, _events: i32, _msg: u32, _pidl: Option<Vec<u8>>, _recursive: bool) -> Option<u64> { .None }
-    fn scn_subscription_live(_sub_id: u64) -> bool { false }
-    fn scn_subscription_remove(_sub_id: u64) -> bool { false }
-    fn scn_notify_receive(_event: i32, _flags: u32, _pidl1: Option<Vec<u8>>, _pidl2: Option<Vec<u8>>) {}
-    fn scn_notify_suspend_resume(_suspend: bool, _pidl: [u8], _recursive: bool) -> bool { false }
+    // SCN broker state backed by `SHLockShared` and shared `0x25FF_0002` table.
+    fn scn_snapshot_shared_packet(handle: u64, pid: u32, consume: bool, max_bytes: u64) -> Option<Vec<u8>> {
+        ws_w25_scn_snapshot_shared_packet(handle, pid, consume, max_bytes)
+    }
+    fn scn_register_subscription(client_hwnd: u64, sources: i32, events: i32, msg: u32, pidl: Option<Vec<u8>>, recursive: bool) -> Option<u64> {
+        ws_w25_scn_register(client_hwnd, sources, events, msg, pidl, recursive)
+    }
+    fn scn_subscription_live(sub_id: u64) -> bool { ws_w25_scn_live(sub_id) }
+    fn scn_subscription_remove(sub_id: u64) -> bool { ws_w25_scn_remove(sub_id) }
+    fn scn_notify_receive(event: i32, flags: u32, pidl1: Option<Vec<u8>>, pidl2: Option<Vec<u8>>) {
+        ws_w25_scn_notify_receive(event, flags, pidl1, pidl2)
+    }
+    fn scn_notify_suspend_resume(suspend: bool, pidl: [u8], recursive: bool) -> bool {
+        ws_w25_scn_suspend_resume(suspend, pidl, recursive)
+    }
 }

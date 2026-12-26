@@ -206,7 +206,7 @@ priv layer WaveRpcrt4CoreHost(
     }
 
     // Internal VAs inside slot 0x11 are recognized directly by `contains_va_raw`.
-    fn register_internal_va(_va: u64) {}
+    fn register_internal_va(va: u64) { wb_w25_register_internal_va(va) }
 
     fn current_thread_id() -> u64 { wb_current_tid().to_u64() }
     fn is_thread_alive(tid: u64) -> bool { wb_is_thread_alive(tid) }
@@ -412,7 +412,7 @@ priv layer WaveRpcrt4CoreHost(
         wb_rpc_b_binding_discard(sh, handle)
     }
 
-    fn binding_trim() {}
+    fn binding_trim() { wb_w25_binding_trim(sh) }
 
     fn binding_local(
         peer: win32_rpcrt4_core.RpcPeer,
@@ -849,10 +849,10 @@ priv layer WaveRpcrt4CoreHost(
     }
 
     fn oleaut_inspect_type_info(
-        _info: u64,
-        _iid: win32_rpcrt4_core.UuidKey,
+        info: u64,
+        iid: win32_rpcrt4_core.UuidKey,
     ) -> Option<win32_rpcrt4_core.TypeInfoNativeSnapshot> {
-        .None
+        wb_w25_oleaut_inspect_type_info(info, iid)
     }
 }
 
@@ -1334,13 +1334,15 @@ priv layer WaveRpcrt4BHost(
     }
 
     fn local_serialized_fields(
-        _desc: u64, _format: u64, _stack: u64, _has_bound: bool,
+        desc: u64, format: u64, stack: u64, _has_bound: bool,
         _bound: u64, _handle: u64, _encode: bool, _result_va: u64,
     ) -> Result<(u32, Vec<(u64, u8)>), i32> {
-        .Err(WB_RPC_CANNOT_SUPPORT)
+        wb_w25_local_serialized_fields(desc, format, stack)
     }
 
-    fn local_variadic_limit(_slots: u64) -> Result<Option<u64>, i32> { .Ok(.None) }
+    fn local_variadic_limit(slots: u64) -> Result<Option<u64>, i32> {
+        wb_w25_local_variadic_limit(slots)
+    }
 
     fn complete_async_client_reply(reply_id: u64, reply_va: u64) -> i32 {
         let timeout = wb_claim_timeout(SLOT_RPCRT4_B, SLOT_RPCRT4_CORE)

@@ -405,10 +405,13 @@ priv layer WaveOle32CoreHost(
         wole_op_i32(port_wave_abi.WAVE_OP_CO_CLASS_REG, 2u64, a, fb)
     }
 
-    fn resolve_activation_filter(_source: u32, clsid: port_bytes.Guid) -> port_bytes.Guid fails {
+    fn resolve_activation_filter(source: u32, clsid: port_bytes.Guid) -> port_bytes.Guid fails {
         win32_ole32_core.HrErr
     } {
-        clsid
+        match wole_w25_apply_act_filter(sh, source, clsid) {
+            .Ok(g) => g
+            .Err(code) => fail win32_ole32_core.HrErr { code }
+        }
     }
 
     fn reg_read_hkcr_default(subkey: str) -> Option<str> {
@@ -983,7 +986,9 @@ priv layer WaveOle32CoreHost(
         }
     }
 
-    fn icon_group_index(_path: str, _neg_id: i32) -> Option<i32> { .None }
+    fn icon_group_index(path: str, neg_id: i32) -> Option<i32> {
+        wole_w25_icon_group_index(path, neg_id)
+    }
 
     fn extract_icon(path: str, index: i32) -> u64 {
         let p = wole_stage_wstr(path)

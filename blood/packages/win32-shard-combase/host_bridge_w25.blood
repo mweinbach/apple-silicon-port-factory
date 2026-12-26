@@ -1,0 +1,951 @@
+// SPDX-License-Identifier: MIT OR Apache-2.0
+/// Wave 25 (`W25-2E`) bridge helpers for `win32_shard_combase` (part 1:
+/// runtime-gen, class-object suspension, backtrace, peer activation filter,
+/// AT-host STA worker, DispatcherQueue worker, and WinRT async worker).
+///
+/// Reserved `0x1701..0x1703` shared-handle `kind` IDs (`0x2508_0000..=0x2508_00FF`):
+/// - `WB_KIND_W25_THUNK_PAGE`      (`0x2508_0001`): key `0` -> RX thunk page VA
+/// - `WB_KIND_W25_AT_HOST`         (`0x2508_0002`): key `0` -> `ctx_va` (`flags = tid`, `extra = [req_ev, done_ev, hthread]`)
+/// - `WB_KIND_W25_DQ_WORKER`       (`0x2508_0003`): key `queue_id` -> `hthread` (`flags = wake_ev`, `extra = [stop_ev, ctx_va, tid]`)
+/// - `WB_KIND_W25_DQ_WAKE`         (`0x2508_0004`): key `wake_id` -> `event_h` (`flags = tid`)
+/// - `WB_KIND_W25_EMPTY_ATTR_VIEW` (`0x2508_0005`): key `0` -> cached empty `IMapView` VA
+/// - `WB_KIND_W25_BINDING_TRIM`    (`0x2508_0006`): key `0` -> binding-trim epoch counter
+/// - `WB_KIND_W25_DQ_BY_TID`       (`0x2508_0007`): key `tid` -> `queue_id` (`flags = ctx_va`)
+/// - `WB_KIND_W25_ASYNC_LIST`      (`0x2508_0008`): key `0` -> `extra = u32_le count || count * u64_le ctx_va`
+namespace win32_shard_combase
+
+priv const WB_KIND_W25_THUNK_PAGE: u64 = 0x2508_0001u64
+priv const WB_KIND_W25_AT_HOST: u64 = 0x2508_0002u64
+priv const WB_KIND_W25_DQ_WORKER: u64 = 0x2508_0003u64
+priv const WB_KIND_W25_DQ_WAKE: u64 = 0x2508_0004u64
+priv const WB_KIND_W25_EMPTY_ATTR_VIEW: u64 = 0x2508_0005u64
+priv const WB_KIND_W25_BINDING_TRIM: u64 = 0x2508_0006u64
+priv const WB_KIND_W25_DQ_BY_TID: u64 = 0x2508_0007u64
+priv const WB_KIND_W25_ASYNC_LIST: u64 = 0x2508_0008u64
+
+priv const WB_W25_PEER_ACT_FILTER: str = "w25:combase:activation_filter"
+priv const WB_W25_GSLOT_COMBASE_C: u64 = 0x18u64
+priv const WB_W25_MAX_SHARED_EXTRA: u64 = 4096u64
+priv const WB_W25_THUNK_PAGE_BYTES: u64 = 16384u64
+priv const WB_W25_OFF_AT_HOST: u64 = 0x000u64
+priv const WB_W25_OFF_DQ_WORKER: u64 = 0x800u64
+priv const WB_W25_OFF_ASYNC_WORKER: u64 = 0xC00u64
+priv const WB_W25_ASYNC_MAX_PENDING: u64 = 511u64
+
+priv const WB_W25_IID_IUNKNOWN: [u8; 16] = [
+    0x00u8, 0x00u8, 0x00u8, 0x00u8, 0x00u8, 0x00u8, 0x00u8, 0x00u8,
+    0xC0u8, 0x00u8, 0x00u8, 0x00u8, 0x00u8, 0x00u8, 0x00u8, 0x46u8,
+]
+
+priv const WB_W25_IID_ICLASS_FACTORY: [u8; 16] = [
+    0x01u8, 0x00u8, 0x00u8, 0x00u8, 0x00u8, 0x00u8, 0x00u8, 0x00u8,
+    0xC0u8, 0x00u8, 0x00u8, 0x00u8, 0x00u8, 0x00u8, 0x00u8, 0x46u8,
+]
+
+priv const WB_W25_IID_IMARSHAL: [u8; 16] = [
+    0x03u8, 0x00u8, 0x00u8, 0x00u8, 0x00u8, 0x00u8, 0x00u8, 0x00u8,
+    0xC0u8, 0x00u8, 0x00u8, 0x00u8, 0x00u8, 0x00u8, 0x00u8, 0x46u8,
+]
+
+priv const WB_W25_IID_IAGILE_OBJECT: [u8; 16] = [
+    0x94u8, 0x2Bu8, 0xEAu8, 0x94u8, 0xCCu8, 0xE9u8, 0xE0u8, 0x49u8,
+    0xC0u8, 0xFFu8, 0xEEu8, 0x64u8, 0xCAu8, 0x8Fu8, 0x5Bu8, 0x90u8,
+]
+
+// Zero-relocation Win64-ABI x86-64 `at_host_worker(AtHostCtx *)` (1167 B).
+priv const WB_W25_AT_HOST_CODE: [u8; 1167] = [
+    0x41u8, 0x57u8, 0x41u8, 0x56u8, 0x41u8, 0x55u8, 0x41u8, 0x54u8, 0x56u8, 0x57u8, 0x55u8, 0x53u8, 0x48u8, 0x81u8, 0xECu8, 0x88u8,
+    0x00u8, 0x00u8, 0x00u8, 0x48u8, 0x89u8, 0xCEu8, 0x48u8, 0x8Bu8, 0x01u8, 0x48u8, 0x85u8, 0xC0u8, 0x74u8, 0x14u8, 0xBAu8, 0x02u8,
+    0x00u8, 0x00u8, 0x00u8, 0x31u8, 0xC9u8, 0xFFu8, 0xD0u8, 0x85u8, 0xC0u8, 0x0Fu8, 0x99u8, 0xC0u8, 0x89u8, 0x44u8, 0x24u8, 0x3Cu8,
+    0xEBu8, 0x08u8, 0xC7u8, 0x44u8, 0x24u8, 0x3Cu8, 0x00u8, 0x00u8, 0x00u8, 0x00u8, 0x48u8, 0x8Bu8, 0x46u8, 0x10u8, 0x48u8, 0x85u8,
+    0xC0u8, 0x74u8, 0x05u8, 0xFFu8, 0xD0u8, 0x89u8, 0x46u8, 0x68u8, 0x48u8, 0x8Bu8, 0x46u8, 0x18u8, 0x48u8, 0x85u8, 0xC0u8, 0x74u8,
+    0x0Bu8, 0x48u8, 0x8Bu8, 0x4Eu8, 0x50u8, 0x48u8, 0x85u8, 0xC9u8, 0x74u8, 0x02u8, 0xFFu8, 0xD0u8, 0x48u8, 0x8Du8, 0x7Eu8, 0x58u8,
+    0x48u8, 0x8Du8, 0x9Eu8, 0x98u8, 0x00u8, 0x00u8, 0x00u8, 0x4Cu8, 0x8Du8, 0xB6u8, 0x88u8, 0x00u8, 0x00u8, 0x00u8, 0x48u8, 0x8Du8,
+    0x86u8, 0xB8u8, 0x00u8, 0x00u8, 0x00u8, 0x48u8, 0x89u8, 0x44u8, 0x24u8, 0x48u8, 0x48u8, 0x8Du8, 0x86u8, 0xC8u8, 0x00u8, 0x00u8,
+    0x00u8, 0x48u8, 0x89u8, 0x44u8, 0x24u8, 0x40u8, 0x4Cu8, 0x8Du8, 0x6Cu8, 0x24u8, 0x50u8, 0x8Bu8, 0x46u8, 0x6Cu8, 0x83u8, 0xF8u8,
+    0xFFu8, 0x0Fu8, 0x84u8, 0x80u8, 0x00u8, 0x00u8, 0x00u8, 0x8Bu8, 0x46u8, 0x6Cu8, 0x83u8, 0xF8u8, 0xFFu8, 0x74u8, 0xECu8, 0x83u8,
+    0xF8u8, 0x05u8, 0x0Fu8, 0x84u8, 0xBFu8, 0x03u8, 0x00u8, 0x00u8, 0x48u8, 0xC7u8, 0x44u8, 0x24u8, 0x28u8, 0x00u8, 0x00u8, 0x00u8,
+    0x00u8, 0x41u8, 0xBCu8, 0x05u8, 0x40u8, 0x00u8, 0x80u8, 0x31u8, 0xD2u8, 0x83u8, 0xF8u8, 0x01u8, 0x0Fu8, 0x8Eu8, 0xF2u8, 0x00u8,
+    0x00u8, 0x00u8, 0x83u8, 0xF8u8, 0x02u8, 0x0Fu8, 0x84u8, 0x4Bu8, 0x01u8, 0x00u8, 0x00u8, 0x83u8, 0xF8u8, 0x03u8, 0x0Fu8, 0x84u8,
+    0x79u8, 0x01u8, 0x00u8, 0x00u8, 0x83u8, 0xF8u8, 0x04u8, 0x0Fu8, 0x85u8, 0x65u8, 0x02u8, 0x00u8, 0x00u8, 0x48u8, 0x8Bu8, 0x8Eu8,
+    0x80u8, 0x00u8, 0x00u8, 0x00u8, 0x48u8, 0x85u8, 0xC9u8, 0x0Fu8, 0x84u8, 0x53u8, 0x02u8, 0x00u8, 0x00u8, 0x48u8, 0x8Bu8, 0x01u8,
+    0x48u8, 0x85u8, 0xC0u8, 0x0Fu8, 0x84u8, 0x47u8, 0x02u8, 0x00u8, 0x00u8, 0x48u8, 0x8Bu8, 0x40u8, 0x10u8, 0x48u8, 0x85u8, 0xC0u8,
+    0x0Fu8, 0x84u8, 0x3Au8, 0x02u8, 0x00u8, 0x00u8, 0xFFu8, 0xD0u8, 0x31u8, 0xD2u8, 0xBDu8, 0x03u8, 0x00u8, 0x00u8, 0x00u8, 0x45u8,
+    0x31u8, 0xE4u8, 0xE9u8, 0x2Du8, 0x02u8, 0x00u8, 0x00u8, 0x48u8, 0x8Bu8, 0x46u8, 0x20u8, 0x48u8, 0x85u8, 0xC0u8, 0x0Fu8, 0x84u8,
+    0xCEu8, 0x00u8, 0x00u8, 0x00u8, 0x48u8, 0xC7u8, 0x44u8, 0x24u8, 0x20u8, 0x04u8, 0x00u8, 0x00u8, 0x00u8, 0xB9u8, 0x01u8, 0x00u8,
+    0x00u8, 0x00u8, 0x41u8, 0xB8u8, 0xFFu8, 0xFFu8, 0xFFu8, 0xFFu8, 0x41u8, 0xB9u8, 0xFFu8, 0x1Cu8, 0x00u8, 0x00u8, 0x48u8, 0x89u8,
+    0xFAu8, 0xFFu8, 0xD0u8, 0x85u8, 0xC0u8, 0x0Fu8, 0x84u8, 0x4Cu8, 0xFFu8, 0xFFu8, 0xFFu8, 0x83u8, 0xF8u8, 0x01u8, 0x0Fu8, 0x85u8,
+    0x13u8, 0x03u8, 0x00u8, 0x00u8, 0x48u8, 0x8Bu8, 0x46u8, 0x30u8, 0x48u8, 0x85u8, 0xC0u8, 0x0Fu8, 0x84u8, 0x06u8, 0x03u8, 0x00u8,
+    0x00u8, 0x48u8, 0xC7u8, 0x44u8, 0x24u8, 0x20u8, 0x01u8, 0x00u8, 0x00u8, 0x00u8, 0x4Cu8, 0x89u8, 0xE9u8, 0x31u8, 0xD2u8, 0x45u8,
+    0x31u8, 0xC0u8, 0x45u8, 0x31u8, 0xC9u8, 0xFFu8, 0xD0u8, 0x85u8, 0xC0u8, 0x0Fu8, 0x84u8, 0x0Cu8, 0xFFu8, 0xFFu8, 0xFFu8, 0x48u8,
+    0x8Bu8, 0x46u8, 0x38u8, 0x48u8, 0x85u8, 0xC0u8, 0x74u8, 0x05u8, 0x4Cu8, 0x89u8, 0xE9u8, 0xFFu8, 0xD0u8, 0x48u8, 0x8Bu8, 0x46u8,
+    0x40u8, 0x48u8, 0x85u8, 0xC0u8, 0x74u8, 0x05u8, 0x4Cu8, 0x89u8, 0xE9u8, 0xFFu8, 0xD0u8, 0x48u8, 0xC7u8, 0x44u8, 0x24u8, 0x20u8,
+    0x01u8, 0x00u8, 0x00u8, 0x00u8, 0x4Cu8, 0x89u8, 0xE9u8, 0x31u8, 0xD2u8, 0x45u8, 0x31u8, 0xC0u8, 0x45u8, 0x31u8, 0xC9u8, 0xFFu8,
+    0x56u8, 0x30u8, 0xEBu8, 0xC3u8, 0x85u8, 0xC0u8, 0x0Fu8, 0x84u8, 0xCEu8, 0x00u8, 0x00u8, 0x00u8, 0x83u8, 0xF8u8, 0x01u8, 0x0Fu8,
+    0x85u8, 0x7Du8, 0x01u8, 0x00u8, 0x00u8, 0x48u8, 0x8Bu8, 0x8Eu8, 0x80u8, 0x00u8, 0x00u8, 0x00u8, 0x48u8, 0x85u8, 0xC9u8, 0x0Fu8,
+    0x84u8, 0x6Bu8, 0x01u8, 0x00u8, 0x00u8, 0x48u8, 0x8Bu8, 0x01u8, 0x48u8, 0x85u8, 0xC0u8, 0x0Fu8, 0x84u8, 0x5Fu8, 0x01u8, 0x00u8,
+    0x00u8, 0x48u8, 0x8Bu8, 0x00u8, 0x48u8, 0x85u8, 0xC0u8, 0x0Fu8, 0x85u8, 0xADu8, 0x00u8, 0x00u8, 0x00u8, 0xE9u8, 0x4Eu8, 0x01u8,
+    0x00u8, 0x00u8, 0x48u8, 0x8Bu8, 0x46u8, 0x28u8, 0x48u8, 0x85u8, 0xC0u8, 0x0Fu8, 0x84u8, 0x68u8, 0x02u8, 0x00u8, 0x00u8, 0x48u8,
+    0x8Bu8, 0x0Fu8, 0xBAu8, 0xFFu8, 0xFFu8, 0xFFu8, 0xFFu8, 0xFFu8, 0xD0u8, 0x85u8, 0xC0u8, 0x0Fu8, 0x85u8, 0x56u8, 0x02u8, 0x00u8,
+    0x00u8, 0xE9u8, 0x81u8, 0xFEu8, 0xFFu8, 0xFFu8, 0x48u8, 0x8Bu8, 0x8Eu8, 0x80u8, 0x00u8, 0x00u8, 0x00u8, 0x48u8, 0x85u8, 0xC9u8,
+    0x0Fu8, 0x84u8, 0x1Au8, 0x01u8, 0x00u8, 0x00u8, 0x48u8, 0x8Bu8, 0x01u8, 0x48u8, 0x85u8, 0xC0u8, 0x0Fu8, 0x84u8, 0x0Eu8, 0x01u8,
+    0x00u8, 0x00u8, 0x48u8, 0x8Bu8, 0x40u8, 0x18u8, 0x48u8, 0x85u8, 0xC0u8, 0x0Fu8, 0x84u8, 0x01u8, 0x01u8, 0x00u8, 0x00u8, 0x31u8,
+    0xD2u8, 0x49u8, 0x89u8, 0xD8u8, 0x4Cu8, 0x8Du8, 0x4Cu8, 0x24u8, 0x28u8, 0xFFu8, 0xD0u8, 0xEBu8, 0x57u8, 0x48u8, 0x8Bu8, 0x8Eu8,
+    0x80u8, 0x00u8, 0x00u8, 0x00u8, 0x48u8, 0x85u8, 0xC9u8, 0x0Fu8, 0x84u8, 0xE3u8, 0x00u8, 0x00u8, 0x00u8, 0x48u8, 0x8Bu8, 0x01u8,
+    0x48u8, 0x85u8, 0xC0u8, 0x0Fu8, 0x84u8, 0xD7u8, 0x00u8, 0x00u8, 0x00u8, 0x48u8, 0x8Bu8, 0x40u8, 0x20u8, 0x48u8, 0x85u8, 0xC0u8,
+    0x0Fu8, 0x84u8, 0xCAu8, 0x00u8, 0x00u8, 0x00u8, 0x8Bu8, 0x56u8, 0x74u8, 0xFFu8, 0xD0u8, 0x41u8, 0x89u8, 0xC4u8, 0xBDu8, 0x03u8,
+    0x00u8, 0x00u8, 0x00u8, 0x31u8, 0xD2u8, 0xE9u8, 0xBAu8, 0x00u8, 0x00u8, 0x00u8, 0x48u8, 0x8Bu8, 0x46u8, 0x78u8, 0x48u8, 0x85u8,
+    0xC0u8, 0x0Fu8, 0x84u8, 0xA9u8, 0x00u8, 0x00u8, 0x00u8, 0x4Cu8, 0x89u8, 0xF1u8, 0x48u8, 0x89u8, 0xDAu8, 0x4Cu8, 0x8Du8, 0x44u8,
+    0x24u8, 0x28u8, 0xFFu8, 0xD0u8, 0x41u8, 0x89u8, 0xC7u8, 0x85u8, 0xC0u8, 0x0Fu8, 0x88u8, 0xD1u8, 0x00u8, 0x00u8, 0x00u8, 0x48u8,
+    0x83u8, 0x7Cu8, 0x24u8, 0x28u8, 0x00u8, 0x0Fu8, 0x84u8, 0x85u8, 0x00u8, 0x00u8, 0x00u8, 0x8Bu8, 0x46u8, 0x70u8, 0x85u8, 0xC0u8,
+    0x0Fu8, 0x84u8, 0xC3u8, 0x00u8, 0x00u8, 0x00u8, 0x48u8, 0x8Bu8, 0x46u8, 0x48u8, 0x48u8, 0x8Bu8, 0x54u8, 0x24u8, 0x28u8, 0x48u8,
+    0x85u8, 0xC0u8, 0x0Fu8, 0x84u8, 0x77u8, 0x01u8, 0x00u8, 0x00u8, 0x48u8, 0xC7u8, 0x44u8, 0x24u8, 0x30u8, 0x00u8, 0x00u8, 0x00u8,
+    0x00u8, 0x48u8, 0x89u8, 0xD9u8, 0x4Cu8, 0x8Du8, 0x44u8, 0x24u8, 0x30u8, 0xFFu8, 0xD0u8, 0x41u8, 0x89u8, 0xC4u8, 0x48u8, 0x8Bu8,
+    0x4Cu8, 0x24u8, 0x28u8, 0x48u8, 0x85u8, 0xC9u8, 0x74u8, 0x13u8, 0x48u8, 0x8Bu8, 0x01u8, 0x48u8, 0x85u8, 0xC0u8, 0x74u8, 0x0Bu8,
+    0x48u8, 0x8Bu8, 0x40u8, 0x10u8, 0x48u8, 0x85u8, 0xC0u8, 0x74u8, 0x02u8, 0xFFu8, 0xD0u8, 0x48u8, 0x8Bu8, 0x54u8, 0x24u8, 0x30u8,
+    0x48u8, 0x85u8, 0xD2u8, 0x0Fu8, 0x95u8, 0xC0u8, 0x45u8, 0x85u8, 0xE4u8, 0x0Fu8, 0x99u8, 0xC1u8, 0x41u8, 0xB8u8, 0x05u8, 0x40u8,
+    0x00u8, 0x80u8, 0x45u8, 0x0Fu8, 0x49u8, 0xE0u8, 0x41u8, 0xB8u8, 0x00u8, 0x00u8, 0x00u8, 0x00u8, 0x49u8, 0x0Fu8, 0x48u8, 0xD0u8,
+    0x20u8, 0xC1u8, 0x0Fu8, 0xB6u8, 0xC1u8, 0x8Du8, 0x2Cu8, 0x00u8, 0x84u8, 0xC0u8, 0x45u8, 0x0Fu8, 0x45u8, 0xE0u8, 0xEBu8, 0x04u8,
+    0x31u8, 0xD2u8, 0x31u8, 0xEDu8, 0x44u8, 0x89u8, 0xA6u8, 0xA8u8, 0x00u8, 0x00u8, 0x00u8, 0x89u8, 0xAEu8, 0xACu8, 0x00u8, 0x00u8,
+    0x00u8, 0x48u8, 0x89u8, 0x96u8, 0xB0u8, 0x00u8, 0x00u8, 0x00u8, 0xC7u8, 0x46u8, 0x6Cu8, 0xFFu8, 0xFFu8, 0xFFu8, 0xFFu8, 0x48u8,
+    0x8Bu8, 0x46u8, 0x18u8, 0x48u8, 0x85u8, 0xC0u8, 0x0Fu8, 0x84u8, 0x1Fu8, 0xFDu8, 0xFFu8, 0xFFu8, 0x48u8, 0x8Bu8, 0x4Eu8, 0x60u8,
+    0x48u8, 0x85u8, 0xC9u8, 0x0Fu8, 0x84u8, 0x12u8, 0xFDu8, 0xFFu8, 0xFFu8, 0xFFu8, 0xD0u8, 0xE9u8, 0x0Bu8, 0xFDu8, 0xFFu8, 0xFFu8,
+    0x31u8, 0xD2u8, 0x31u8, 0xEDu8, 0xE9u8, 0xCFu8, 0x00u8, 0x00u8, 0x00u8, 0x48u8, 0x83u8, 0x7Eu8, 0x48u8, 0x00u8, 0xBDu8, 0x01u8,
+    0x00u8, 0x00u8, 0x00u8, 0x48u8, 0x8Bu8, 0x54u8, 0x24u8, 0x28u8, 0x0Fu8, 0x84u8, 0xBAu8, 0x00u8, 0x00u8, 0x00u8, 0x48u8, 0x85u8,
+    0xD2u8, 0x0Fu8, 0x84u8, 0xAFu8, 0x00u8, 0x00u8, 0x00u8, 0x48u8, 0x8Bu8, 0x02u8, 0x48u8, 0x85u8, 0xC0u8, 0x74u8, 0x41u8, 0x48u8,
+    0x8Bu8, 0x00u8, 0x48u8, 0x85u8, 0xC0u8, 0x74u8, 0x39u8, 0x48u8, 0xC7u8, 0x44u8, 0x24u8, 0x30u8, 0x00u8, 0x00u8, 0x00u8, 0x00u8,
+    0x48u8, 0x89u8, 0xD1u8, 0x48u8, 0x8Bu8, 0x54u8, 0x24u8, 0x48u8, 0x4Cu8, 0x8Du8, 0x44u8, 0x24u8, 0x30u8, 0xFFu8, 0xD0u8, 0x85u8,
+    0xC0u8, 0x0Fu8, 0x99u8, 0xC0u8, 0x48u8, 0x8Bu8, 0x4Cu8, 0x24u8, 0x30u8, 0x48u8, 0x85u8, 0xC9u8, 0x0Fu8, 0x95u8, 0xC2u8, 0x20u8,
+    0xC2u8, 0x80u8, 0xFAu8, 0x01u8, 0x74u8, 0x49u8, 0x48u8, 0x8Bu8, 0x54u8, 0x24u8, 0x28u8, 0x48u8, 0x85u8, 0xD2u8, 0x74u8, 0x66u8,
+    0x48u8, 0x8Bu8, 0x02u8, 0x48u8, 0x85u8, 0xC0u8, 0x74u8, 0x60u8, 0x48u8, 0x8Bu8, 0x00u8, 0x48u8, 0x85u8, 0xC0u8, 0x74u8, 0x58u8,
+    0x48u8, 0xC7u8, 0x44u8, 0x24u8, 0x30u8, 0x00u8, 0x00u8, 0x00u8, 0x00u8, 0x48u8, 0x89u8, 0xD1u8, 0x48u8, 0x8Bu8, 0x54u8, 0x24u8,
+    0x40u8, 0x4Cu8, 0x8Du8, 0x44u8, 0x24u8, 0x30u8, 0xFFu8, 0xD0u8, 0x85u8, 0xC0u8, 0x0Fu8, 0x99u8, 0xC0u8, 0x48u8, 0x8Bu8, 0x4Cu8,
+    0x24u8, 0x30u8, 0x48u8, 0x85u8, 0xC9u8, 0x0Fu8, 0x95u8, 0xC2u8, 0x20u8, 0xC2u8, 0x80u8, 0xFAu8, 0x01u8, 0x75u8, 0x31u8, 0x48u8,
+    0x8Bu8, 0x01u8, 0x48u8, 0x85u8, 0xC0u8, 0x0Fu8, 0x84u8, 0x8Bu8, 0xFEu8, 0xFFu8, 0xFFu8, 0x48u8, 0x8Bu8, 0x40u8, 0x10u8, 0x48u8,
+    0x85u8, 0xC0u8, 0x0Fu8, 0x84u8, 0x7Eu8, 0xFEu8, 0xFFu8, 0xFFu8, 0xFFu8, 0xD0u8, 0xE9u8, 0x77u8, 0xFEu8, 0xFFu8, 0xFFu8, 0xBDu8,
+    0x01u8, 0x00u8, 0x00u8, 0x00u8, 0xEBu8, 0x02u8, 0x31u8, 0xD2u8, 0x45u8, 0x89u8, 0xFCu8, 0xE9u8, 0xE4u8, 0xFEu8, 0xFFu8, 0xFFu8,
+    0x48u8, 0x8Bu8, 0x54u8, 0x24u8, 0x28u8, 0xEBu8, 0xF1u8, 0x80u8, 0x7Cu8, 0x24u8, 0x3Cu8, 0x00u8, 0x74u8, 0x0Bu8, 0x48u8, 0x8Bu8,
+    0x46u8, 0x08u8, 0x48u8, 0x85u8, 0xC0u8, 0x74u8, 0x02u8, 0xFFu8, 0xD0u8, 0x31u8, 0xC0u8, 0x48u8, 0x81u8, 0xC4u8, 0x88u8, 0x00u8,
+    0x00u8, 0x00u8, 0x5Bu8, 0x5Du8, 0x5Fu8, 0x5Eu8, 0x41u8, 0x5Cu8, 0x41u8, 0x5Du8, 0x41u8, 0x5Eu8, 0x41u8, 0x5Fu8, 0xC3u8,
+]
+
+// Zero-relocation Win64-ABI x86-64 `dq_worker(DqWorkerCtx *)` (271 B).
+priv const WB_W25_DQ_WORKER_CODE: [u8; 271] = [
+    0x41u8, 0x57u8, 0x41u8, 0x56u8, 0x56u8, 0x57u8, 0x53u8, 0x48u8, 0x83u8, 0xECu8, 0x20u8, 0x48u8, 0x89u8, 0xCEu8, 0x48u8, 0x8Bu8,
+    0x01u8, 0x31u8, 0xFFu8, 0x48u8, 0x85u8, 0xC0u8, 0x74u8, 0x10u8, 0xBAu8, 0x02u8, 0x00u8, 0x00u8, 0x00u8, 0x31u8, 0xC9u8, 0xFFu8,
+    0xD0u8, 0x85u8, 0xC0u8, 0x0Fu8, 0x99u8, 0xC3u8, 0xEBu8, 0x02u8, 0x31u8, 0xDBu8, 0x48u8, 0x8Bu8, 0x46u8, 0x10u8, 0x48u8, 0x85u8,
+    0xC0u8, 0x74u8, 0x04u8, 0xFFu8, 0xD0u8, 0x89u8, 0xC7u8, 0x48u8, 0x8Bu8, 0x46u8, 0x60u8, 0x48u8, 0x85u8, 0xC0u8, 0x74u8, 0x02u8,
+    0x89u8, 0x38u8, 0x48u8, 0x8Bu8, 0x46u8, 0x18u8, 0x48u8, 0x85u8, 0xC0u8, 0x74u8, 0x0Bu8, 0x48u8, 0x8Bu8, 0x4Eu8, 0x48u8, 0x48u8,
+    0x85u8, 0xC9u8, 0x74u8, 0x02u8, 0xFFu8, 0xD0u8, 0x8Bu8, 0x46u8, 0x68u8, 0x85u8, 0xC0u8, 0x74u8, 0x67u8, 0x84u8, 0xDBu8, 0x74u8,
+    0x0Bu8, 0x48u8, 0x8Bu8, 0x46u8, 0x08u8, 0x48u8, 0x85u8, 0xC0u8, 0x74u8, 0x02u8, 0xFFu8, 0xD0u8, 0x4Cu8, 0x8Bu8, 0x76u8, 0x30u8,
+    0x4Cu8, 0x8Bu8, 0x7Eu8, 0x38u8, 0x48u8, 0x8Bu8, 0x7Eu8, 0x40u8, 0x4Du8, 0x85u8, 0xFFu8, 0x74u8, 0x1Bu8, 0x48u8, 0x8Bu8, 0x4Eu8,
+    0x50u8, 0x48u8, 0x8Bu8, 0x5Eu8, 0x58u8, 0x48u8, 0x85u8, 0xC9u8, 0x74u8, 0x03u8, 0x41u8, 0xFFu8, 0xD7u8, 0x48u8, 0x85u8, 0xDBu8,
+    0x74u8, 0x06u8, 0x48u8, 0x89u8, 0xD9u8, 0x41u8, 0xFFu8, 0xD7u8, 0x4Du8, 0x85u8, 0xF6u8, 0x0Fu8, 0x95u8, 0xC0u8, 0x48u8, 0x85u8,
+    0xFFu8, 0x0Fu8, 0x95u8, 0xC1u8, 0x20u8, 0xC1u8, 0x80u8, 0xF9u8, 0x01u8, 0x75u8, 0x0Bu8, 0x48u8, 0x89u8, 0xF9u8, 0x31u8, 0xD2u8,
+    0x49u8, 0x89u8, 0xF0u8, 0x41u8, 0xFFu8, 0xD6u8, 0x31u8, 0xC0u8, 0x48u8, 0x83u8, 0xC4u8, 0x20u8, 0x5Bu8, 0x5Fu8, 0x5Eu8, 0x41u8,
+    0x5Eu8, 0x41u8, 0x5Fu8, 0xC3u8, 0x48u8, 0x8Du8, 0x7Eu8, 0x50u8, 0x48u8, 0x8Bu8, 0x46u8, 0x20u8, 0x48u8, 0x85u8, 0xC0u8, 0x74u8,
+    0x8Cu8, 0xB9u8, 0x02u8, 0x00u8, 0x00u8, 0x00u8, 0x41u8, 0xB9u8, 0xFFu8, 0xFFu8, 0xFFu8, 0xFFu8, 0x48u8, 0x89u8, 0xFAu8, 0x45u8,
+    0x31u8, 0xC0u8, 0xFFu8, 0xD0u8, 0x83u8, 0xF8u8, 0x01u8, 0x0Fu8, 0x85u8, 0x70u8, 0xFFu8, 0xFFu8, 0xFFu8, 0x8Bu8, 0x46u8, 0x68u8,
+    0x85u8, 0xC0u8, 0x0Fu8, 0x85u8, 0x65u8, 0xFFu8, 0xFFu8, 0xFFu8, 0x48u8, 0x8Bu8, 0x46u8, 0x28u8, 0x48u8, 0x85u8, 0xC0u8, 0x74u8,
+    0x02u8, 0xFFu8, 0xD0u8, 0x8Bu8, 0x46u8, 0x68u8, 0x85u8, 0xC0u8, 0x74u8, 0xBEu8, 0xE9u8, 0x4Eu8, 0xFFu8, 0xFFu8, 0xFFu8,
+]
+
+// Zero-relocation Win64-ABI x86-64 `async_worker(AsyncCtx *)` (76 B).
+priv const WB_W25_ASYNC_WORKER_CODE: [u8; 76] = [
+    0x56u8, 0x57u8, 0x48u8, 0x83u8, 0xECu8, 0x28u8, 0x48u8, 0x89u8, 0xCEu8, 0x48u8, 0x8Bu8, 0x49u8, 0x08u8, 0x48u8, 0x8Bu8, 0x7Eu8,
+    0x10u8, 0xB8u8, 0x05u8, 0x40u8, 0x00u8, 0x80u8, 0x48u8, 0x85u8, 0xC9u8, 0x74u8, 0x17u8, 0x48u8, 0x8Bu8, 0x11u8, 0x48u8, 0x85u8,
+    0xD2u8, 0x74u8, 0x0Fu8, 0x4Cu8, 0x8Bu8, 0x42u8, 0x18u8, 0x4Du8, 0x85u8, 0xC0u8, 0x74u8, 0x06u8, 0x48u8, 0x8Bu8, 0x16u8, 0x41u8,
+    0xFFu8, 0xD0u8, 0x89u8, 0x46u8, 0x1Cu8, 0xC7u8, 0x46u8, 0x20u8, 0x01u8, 0x00u8, 0x00u8, 0x00u8, 0x48u8, 0x85u8, 0xFFu8, 0x74u8,
+    0x02u8, 0xFFu8, 0xD7u8, 0x31u8, 0xC0u8, 0x48u8, 0x83u8, 0xC4u8, 0x28u8, 0x5Fu8, 0x5Eu8, 0xC3u8,
+]
+
+priv fn wb_w25_shared_lookup(
+    kind: u64,
+    key: u64,
+    cap_hint: u64,
+) -> Option<(u64, u64, Vec<u8>)> needs { port_guest_mem.GuestMemSys, port_wave_abi.WaveHostSys } {
+    let cap = std.num.min(cap_hint, WB_W25_MAX_SHARED_EXTRA)
+    for _ in 0u32..2u32 {
+        let out = Vec.zeroed_u8(cap)
+        let req = port_wave_abi.WaveHostReq.for_op(port_wave_abi.WAVE_OP_SHARED_HANDLE_LOOKUP)
+        req.a0 = kind
+        req.a1 = key
+        let rep = port_wave_abi.WaveHostRep.zero()
+        let empty: [u8; 0] = []
+        let rc = port_wave_abi.host_call_bufs(mut req, mut rep, empty, mut out.view_of_mut())
+        if rc == port_wave_abi.WAVE_HOST_OK {
+            let n = rep.out_len.to_u64()
+            if n == 0u64 { return .Some((rep.r0, rep.r1, [])) }
+            if n > out.len() {
+                if n <= WB_W25_MAX_SHARED_EXTRA && cap < n {
+                    cap = n
+                    continue
+                }
+                return .None
+            }
+            let trimmed: Vec<u8> = Vec.with_capacity(n)
+            for i in 0u64..n { trimmed.push(out[i]) }
+            return .Some((rep.r0, rep.r1, move trimmed))
+        }
+        if rc == port_wave_abi.WAVE_HOST_BUFFER_TOO_SMALL {
+            let need = rep.out_len.to_u64()
+            if need > cap && need <= WB_W25_MAX_SHARED_EXTRA {
+                cap = need
+                continue
+            }
+        }
+        return .None
+    }
+    .None
+}
+
+priv fn wb_w25_peer_register_va(name: str, target_va: u64, owner_slot: u64) needs {
+    port_guest_mem.GuestMemSys,
+    port_wave_abi.WaveHostSys,
+} {
+    if name.is_empty() || target_va == 0u64 { return }
+    let raw = std.bytes.of_str(name)
+    let req = port_wave_abi.WaveHostReq.for_op(port_wave_abi.WAVE_OP_SHARD_PEER_CALL)
+    req.subop = 4u64
+    req.a0 = target_va
+    req.a1 = owner_slot
+    req.a2 = 0u64
+    let rep = port_wave_abi.WaveHostRep.zero()
+    let empty: [u8; 0] = []
+    let _ = port_wave_abi.host_call_bufs(mut req, mut rep, raw.view_of(), mut empty)
+}
+
+priv fn wb_w25_publish_activation_filter(filter_va: u64) needs {
+    port_guest_mem.GuestMemSys,
+    port_wave_abi.WaveHostSys,
+} {
+    wb_w25_peer_register_va(WB_W25_PEER_ACT_FILTER, filter_va, WB_W25_GSLOT_COMBASE_C)
+}
+
+// ---------------------------------------------------------------------------
+// 1. Runtime generation, shadow heap, closing, class-object suspension, trace
+// ---------------------------------------------------------------------------
+
+priv fn wb_w25_span_generation(addr: u64, len: u64) -> u64 needs {
+    port_guest_mem.GuestMemSys,
+    port_wave_abi.WaveHostSys,
+} {
+    if addr == 0u64 || len == 0u64 { return 0u64 }
+    let req = port_wave_abi.WaveHostReq.for_op(port_wave_abi.WAVE_OP_RUNTIME_GEN)
+    req.subop = 4u64
+    req.a0 = addr
+    req.a1 = len
+    let rep = port_wave_abi.WaveHostRep.zero()
+    if port_wave_abi.host_call(mut req, mut rep) == port_wave_abi.WAVE_HOST_OK && rep.r0 != 0u64 {
+        rep.r1
+    } else {
+        0u64
+    }
+}
+
+priv fn wb_w25_callback_generation(fn_va: u64) -> u64 needs {
+    port_guest_mem.GuestMemSys,
+    port_wave_abi.WaveHostSys,
+} {
+    if fn_va == 0u64 { return 0u64 }
+    let req = port_wave_abi.WaveHostReq.for_op(port_wave_abi.WAVE_OP_RUNTIME_GEN)
+    req.subop = 2u64
+    req.a0 = fn_va
+    let rep = port_wave_abi.WaveHostRep.zero()
+    if port_wave_abi.host_call(mut req, mut rep) == port_wave_abi.WAVE_HOST_OK && rep.r0 != 0u64 {
+        rep.r1
+    } else {
+        0u64
+    }
+}
+
+priv fn wb_w25_shadow_heap_on() -> bool needs {
+    port_guest_mem.GuestMemSys,
+    port_wave_abi.WaveHostSys,
+} {
+    let req = port_wave_abi.WaveHostReq.for_op(port_wave_abi.WAVE_OP_RUNTIME_GEN)
+    req.subop = 6u64
+    req.flags = 0u16
+    let rep = port_wave_abi.WaveHostRep.zero()
+    port_wave_abi.host_call(mut req, mut rep) == port_wave_abi.WAVE_HOST_OK && rep.r0 != 0u64
+}
+
+priv fn wb_w25_thread_state_closing() -> bool needs {
+    port_guest_mem.GuestMemSys,
+    port_wave_abi.WaveHostSys,
+} {
+    let req = port_wave_abi.WaveHostReq.for_op(port_wave_abi.WAVE_OP_RUNTIME_GEN)
+    req.subop = 7u64
+    req.flags = 0u16
+    req.a0 = 0u64
+    let rep = port_wave_abi.WaveHostRep.zero()
+    port_wave_abi.host_call(mut req, mut rep) == port_wave_abi.WAVE_HOST_OK && rep.r0 != 0u64
+}
+
+priv fn wb_w25_suspend_class_objects(suspend: bool) needs {
+    port_guest_mem.GuestMemSys,
+    port_wave_abi.WaveHostSys,
+} {
+    let req = port_wave_abi.WaveHostReq.for_op(port_wave_abi.WAVE_OP_CO_CLASS_REG)
+    req.subop = 10u64
+    req.flags = 0u16
+    req.a0 = if suspend { 1u64 } else { 0u64 }
+    let rep = port_wave_abi.WaveHostRep.zero()
+    let _ = port_wave_abi.host_call(mut req, mut rep)
+}
+
+priv fn wb_w25_class_objects_suspended() -> bool needs {
+    port_guest_mem.GuestMemSys,
+    port_wave_abi.WaveHostSys,
+} {
+    let req = port_wave_abi.WaveHostReq.for_op(port_wave_abi.WAVE_OP_CO_CLASS_REG)
+    req.subop = 10u64
+    req.flags = 1u16
+    let rep = port_wave_abi.WaveHostRep.zero()
+    port_wave_abi.host_call(mut req, mut rep) == port_wave_abi.WAVE_HOST_OK && rep.r0 != 0u64
+}
+
+priv fn wb_w25_find_registered_class_object(
+    clsid: win32_combase_c.Guid,
+    clsctx: u32,
+) -> u64 needs { port_guest_mem.GuestMemSys, port_wave_abi.WaveHostSys } {
+    if wb_w25_class_objects_suspended() { return 0u64 }
+    let cb = wb_guid_to_bytes(clsid.d1, clsid.d2, clsid.d3, clsid.d4)
+    let (hr, ptr) = wb_co_get_class_object_bytes(cb, clsctx, WB_W25_IID_IUNKNOWN)
+    if hr >= 0i32 { ptr } else { 0u64 }
+}
+
+priv fn wb_w25_guest_backtrace(max_frames: u32) -> Vec<u64> needs {
+    port_guest_mem.GuestMemSys,
+    port_wave_abi.WaveHostSys,
+} {
+    if max_frames == 0u32 { return [] }
+    let cap = std.num.min(max_frames.to_u64(), 64u64)
+    let out = Vec.zeroed_u8(cap * 8u64)
+    let req = port_wave_abi.WaveHostReq.for_op(port_wave_abi.WAVE_OP_EH_UNWIND_OP)
+    req.subop = 10u64
+    req.a0 = cap
+    let rep = port_wave_abi.WaveHostRep.zero()
+    let empty: [u8; 0] = []
+    if port_wave_abi.host_call_bufs(mut req, mut rep, empty, mut out.view_of_mut()) != port_wave_abi.WAVE_HOST_OK {
+        return []
+    }
+    let cnt = std.num.min(rep.r0, std.num.min(cap, rep.out_len.to_u64() / 8u64))
+    let frames: Vec<u64> = Vec.with_capacity(cnt)
+    for i in 0u64..cnt {
+        frames.push(wb_rd_u64_le(out.view_of(), i * 8u64))
+    }
+    move frames
+}
+
+// ---------------------------------------------------------------------------
+// 2. Shared thunk page & Win32 sync/heap primitives
+// ---------------------------------------------------------------------------
+
+priv fn wb_w25_thunk_page() -> u64 needs {
+    port_guest_mem.GuestMemSys,
+    port_wave_abi.WaveHostSys,
+} {
+    if wb_shared_lookup_8(WB_KIND_W25_THUNK_PAGE, 0u64) is .Some((va, _, _, _)) && va != 0u64 {
+        return va
+    }
+    let base = wb_fwd(port_wave_abi.WAVE_OP_VM_ALLOC, 0u64, [0u64, WB_W25_THUNK_PAGE_BYTES, 0x3000u64, 0x04u64]) ?? 0u64
+    if base == 0u64 { return 0u64 }
+    let ok1 = (try port_guest_mem.write_from(base + WB_W25_OFF_AT_HOST, WB_W25_AT_HOST_CODE)).is_ok()
+    let ok2 = (try port_guest_mem.write_from(base + WB_W25_OFF_DQ_WORKER, WB_W25_DQ_WORKER_CODE)).is_ok()
+    let ok3 = (try port_guest_mem.write_from(base + WB_W25_OFF_ASYNC_WORKER, WB_W25_ASYNC_WORKER_CODE)).is_ok()
+    if !ok1 || !ok2 || !ok3 {
+        let _ = wb_fwd(port_wave_abi.WAVE_OP_VM_FREE, 0u64, [base, 0u64, 0x8000u64])
+        return 0u64
+    }
+    let pok = (wb_fwd(port_wave_abi.WAVE_OP_VM_PROTECT, 0u64, [base, WB_W25_THUNK_PAGE_BYTES, 0x20u64, 0u64]) ?? 0u64) != 0u64
+    if !pok {
+        let _ = wb_fwd(port_wave_abi.WAVE_OP_VM_FREE, 0u64, [base, 0u64, 0x8000u64])
+        return 0u64
+    }
+    let _ = wb_fwd(port_wave_abi.WAVE_OP_VM_FLUSH_ICACHE, 0u64, [0u64, base, WB_W25_THUNK_PAGE_BYTES])
+    if wb_shared_lookup_8(WB_KIND_W25_THUNK_PAGE, 0u64) is .Some((existing, _, _, _)) && existing != 0u64 {
+        let _ = wb_fwd(port_wave_abi.WAVE_OP_VM_FREE, 0u64, [base, 0u64, 0x8000u64])
+        return existing
+    }
+    let empty: [u8; 0] = []
+    let _ = wb_shared_register(WB_KIND_W25_THUNK_PAGE, 0u64, base, 0u64, empty)
+    base
+}
+
+priv fn wb_w25_process_heap() -> u64 needs {
+    port_guest_mem.GuestMemSys,
+    port_wave_abi.WaveHostSys,
+} {
+    let h = wb_fwd(port_wave_abi.WAVE_OP_HEAP_VALIDATE, 1u64, [0u64, 0u64, 0u64]) ?? 0u64
+    if h != 0u64 { return h }
+    let empty: [u64; 0] = []
+    wb_dispatch_dll("kernel32.dll", "GetProcessHeap", empty) ?? 0u64
+}
+
+priv fn wb_w25_raw_heap_alloc_zero(heap: u64, bytes: u64) -> u64 needs {
+    port_guest_mem.GuestMemSys,
+    port_wave_abi.WaveHostSys,
+} {
+    if heap == 0u64 { return 0u64 }
+    wb_dispatch_dll("kernel32.dll", "HeapAlloc", [heap, 0x08u64, bytes]) ?? 0u64
+}
+
+priv fn wb_w25_raw_heap_free(heap: u64, ptr: u64) needs {
+    port_guest_mem.GuestMemSys,
+    port_wave_abi.WaveHostSys,
+} {
+    if heap != 0u64 && ptr != 0u64 {
+        let _ = wb_dispatch_dll("kernel32.dll", "HeapFree", [heap, 0u64, ptr])
+    }
+}
+
+priv fn wb_w25_create_event(manual: bool) -> u64 needs {
+    port_guest_mem.GuestMemSys,
+    port_wave_abi.WaveHostSys,
+} {
+    let m: u64 = if manual { 1u64 } else { 0u64 }
+    wb_fwd(port_wave_abi.WAVE_OP_EVENT_CREATE_OPEN, 2u64, [0u64, m, 0u64, 0u64]) ?? 0u64
+}
+
+priv fn wb_w25_set_event(ev: u64) needs {
+    port_guest_mem.GuestMemSys,
+    port_wave_abi.WaveHostSys,
+} {
+    if ev != 0u64 { let _ = wb_fwd(port_wave_abi.WAVE_OP_EVENT_OP, 0u64, [ev]) }
+}
+
+priv fn wb_w25_wait_single(h: u64, ms: u32) -> u32 needs {
+    port_guest_mem.GuestMemSys,
+    port_wave_abi.WaveHostSys,
+} {
+    wb_u32_lo(wb_fwd(port_wave_abi.WAVE_OP_HANDLE_WAIT_SINGLE, 1u64, [h, ms.to_u64()]) ?? WB_WAIT_FAILED.to_u64())
+}
+
+priv fn wb_w25_close_handle(h: u64) needs {
+    port_guest_mem.GuestMemSys,
+    port_wave_abi.WaveHostSys,
+} {
+    if h != 0u64 && h != WB_INVALID_HANDLE_VALUE {
+        let _ = wb_fwd(port_wave_abi.WAVE_OP_HANDLE_CLOSE, 0u64, [h])
+    }
+}
+
+priv fn wb_w25_va(dll: str, name: str) -> u64 needs {
+    port_guest_mem.GuestMemSys,
+    port_wave_abi.WaveHostSys,
+} {
+    wb_builtin_thunk_va(dll, name) ?? 0u64
+}
+
+// ---------------------------------------------------------------------------
+// 3. AT-host STA worker (`WaveCombaseCoreHost`)
+// ---------------------------------------------------------------------------
+
+priv fn wb_w25_at_host_get_tid() -> u32 needs {
+    port_guest_mem.GuestMemSys,
+    port_wave_abi.WaveHostSys,
+} {
+    match wb_w25_shared_lookup(WB_KIND_W25_AT_HOST, 0u64, 24u64) {
+        .Some((_, tid_u, _)) => wb_u32_lo(tid_u)
+        .None => 0u32
+    }
+}
+
+/// Serve `CoGetApartmentType` (13) and `InternalCallerIsAppContainer` (92) on
+/// the dedicated AT-host STA worker thread without claiming `SLOT_COMBASE_CORE`
+/// (which the synchronous caller holds during `InternalDoATClassCreate` / `AtProxy`).
+priv fn wb_w25_try_at_host_unlocked_core(
+    sh: std.sync.Shared<port_wave_abi.ShardPkgTable>,
+    req: port_wave_abi.WaveCallReq,
+) -> Option<u32> needs { port_guest_mem.GuestMemSys, port_wave_abi.WaveHostSys } {
+    let base = win32_combase_core.DISPATCH_BASE
+    let stride = win32_combase_core.DISPATCH_STRIDE
+    let is_apt = req.va == base + 13u64 * stride
+    let is_ac = req.va == base + 92u64 * stride
+    if !is_apt && !is_ac { return .None }
+    let .Some((ctx_va, wtid, _, _)) = wb_w25_at_host_lookup() else { return .None }
+    if wtid == 0u32 || wtid != wb_current_tid() { return .None }
+    if is_apt {
+        if req.rcx == 0u64 || req.rdx == 0u64 { return .Some(WB_E_INVALIDARG.cast_unsigned()) }
+        if !wb_probe_span(req.rcx, 4u64, true) || !wb_probe_span(req.rdx, 4u64, true) {
+            return .Some(WB_E_POINTER.cast_unsigned())
+        }
+        if wb_co_query_apt() is .Some((true, is_mta, _)) {
+            port_guest_mem.GuestMemSys.wr_u32(req.rcx, if is_mta { 1u32 } else { 0u32 })
+            port_guest_mem.GuestMemSys.wr_u32(req.rdx, 0u32)
+            return .Some(0u32)
+        }
+        return .Some(0x8004_01F0u32) // CO_E_NOTINITIALIZED
+    }
+    let in_call = wb_probe_span(ctx_va + 0x6Cu64, 4u64, false)
+        && port_guest_mem.GuestMemSys.rd_u32(ctx_va + 0x6Cu64) != 0xFFFF_FFFFu32
+    if !in_call || wb_w25_thread_state_closing() {
+        return .Some(0x8001_0117u32) // RPC_E_CALL_COMPLETE
+    }
+    if req.rcx == 0u64 || !wb_probe_span(req.rcx, 4u64, true) {
+        return .Some(WB_E_POINTER.cast_unsigned())
+    }
+    let res = provide { WaveCombaseCoreHost(sh.share()) } {
+        win32_combase_core.CombaseCoreHost.is_app_container_token()
+    }
+    match res {
+        .Handled { hr, value } => {
+            if hr < 0i32 { return .Some(hr.cast_unsigned()) }
+            port_guest_mem.GuestMemSys.wr_u32(req.rcx, if value { 1u32 } else { 0u32 })
+            .Some(0u32)
+        }
+        .Unavailable => {
+            port_guest_mem.GuestMemSys.wr_u32(req.rcx, 0u32)
+            .Some(0u32)
+        }
+    }
+}
+
+priv fn wb_w25_at_host_lookup() -> Option<(u64, u32, u64, u64)> needs {
+    port_guest_mem.GuestMemSys,
+    port_wave_abi.WaveHostSys,
+} {
+    let .Some((ctx_va, tid_u, extra)) = wb_w25_shared_lookup(WB_KIND_W25_AT_HOST, 0u64, 24u64) else {
+        return .None
+    }
+    if ctx_va == 0u64 || extra.len() < 16u64 { return .None }
+    let req_ev = wb_rd_u64_le(extra.view_of(), 0u64)
+    let done_ev = wb_rd_u64_le(extra.view_of(), 8u64)
+    .Some((ctx_va, wb_u32_lo(tid_u), req_ev, done_ev))
+}
+
+/// Spawn the dedicated AT-host STA thread. Must be invoked before
+/// `SLOT_COMBASE_CORE` is acquired (from `try_bridge_unlocked_combase_core`) so
+/// `CoInitializeEx` on the worker cannot deadlock on `SLOT_COMBASE_CORE`.
+priv fn wb_w25_at_host_ensure_unlocked(
+    sh: std.sync.Shared<port_wave_abi.ShardPkgTable>,
+) -> Option<(u64, u32, u64, u64)> needs { port_guest_mem.GuestMemSys, port_wave_abi.WaveHostSys } {
+    if wb_w25_at_host_lookup() is .Some(cur) { return .Some(cur) }
+    if !wb_can_invoke_guest() { return .None }
+    if wb_slot_owned_here(sh, SLOT_COMBASE_CORE) { return .None }
+    let tpage = wb_w25_thunk_page()
+    let heap = wb_w25_process_heap()
+    let fn_tid = wb_w25_va("kernel32.dll", "GetCurrentThreadId")
+    let fn_sev = wb_w25_va("kernel32.dll", "SetEvent")
+    let fn_mw = wb_w25_va("user32.dll", "MsgWaitForMultipleObjectsEx")
+    let fn_ws = wb_w25_va("kernel32.dll", "WaitForSingleObject")
+    if tpage == 0u64 || heap == 0u64 || fn_tid == 0u64 || fn_sev == 0u64 || (fn_mw == 0u64 && fn_ws == 0u64) {
+        return .None
+    }
+    let ctx_va = wb_w25_raw_heap_alloc_zero(heap, 0xD8u64)
+    if ctx_va == 0u64 { return .None }
+    let ready_ev = wb_w25_create_event(true)
+    let req_ev = wb_w25_create_event(false)
+    let done_ev = wb_w25_create_event(false)
+    if ready_ev == 0u64 || req_ev == 0u64 || done_ev == 0u64 {
+        wb_w25_close_handle(ready_ev)
+        wb_w25_close_handle(req_ev)
+        wb_w25_close_handle(done_ev)
+        wb_w25_raw_heap_free(heap, ctx_va)
+        return .None
+    }
+    let fn_marshal = wb_w25_va("combase.dll", "CoMarshalInterThreadInterfaceInStream")
+    let fn_marshal2 = if fn_marshal != 0u64 { fn_marshal } else { wb_w25_va("ole32.dll", "CoMarshalInterThreadInterfaceInStream") }
+    port_guest_mem.GuestMemSys.wr_u64(ctx_va + 0x00u64, wb_w25_va("ole32.dll", "CoInitializeEx"))
+    port_guest_mem.GuestMemSys.wr_u64(ctx_va + 0x08u64, wb_w25_va("ole32.dll", "CoUninitialize"))
+    port_guest_mem.GuestMemSys.wr_u64(ctx_va + 0x10u64, fn_tid)
+    port_guest_mem.GuestMemSys.wr_u64(ctx_va + 0x18u64, fn_sev)
+    port_guest_mem.GuestMemSys.wr_u64(ctx_va + 0x20u64, fn_mw)
+    port_guest_mem.GuestMemSys.wr_u64(ctx_va + 0x28u64, fn_ws)
+    port_guest_mem.GuestMemSys.wr_u64(ctx_va + 0x30u64, wb_w25_va("user32.dll", "PeekMessageW"))
+    port_guest_mem.GuestMemSys.wr_u64(ctx_va + 0x38u64, wb_w25_va("user32.dll", "TranslateMessage"))
+    port_guest_mem.GuestMemSys.wr_u64(ctx_va + 0x40u64, wb_w25_va("user32.dll", "DispatchMessageW"))
+    port_guest_mem.GuestMemSys.wr_u64(ctx_va + 0x48u64, fn_marshal2)
+    port_guest_mem.GuestMemSys.wr_u64(ctx_va + 0x50u64, ready_ev)
+    port_guest_mem.GuestMemSys.wr_u64(ctx_va + 0x58u64, req_ev)
+    port_guest_mem.GuestMemSys.wr_u64(ctx_va + 0x60u64, done_ev)
+    port_guest_mem.GuestMemSys.wr_u32(ctx_va + 0x6Cu64, 0xFFFF_FFFFu32)
+    let _ = wb_stage_bytes(ctx_va + 0xB8u64, WB_W25_IID_IMARSHAL)
+    let _ = wb_stage_bytes(ctx_va + 0xC8u64, WB_W25_IID_IAGILE_OBJECT)
+
+    let hth = wb_fwd(
+        port_wave_abi.WAVE_OP_THREAD_SPAWN,
+        0u64,
+        [0u64, 0u64, tpage + WB_W25_OFF_AT_HOST, ctx_va, 0u64, 0u64],
+    ) ?? 0u64
+    if hth == 0u64 {
+        wb_w25_close_handle(ready_ev)
+        wb_w25_close_handle(req_ev)
+        wb_w25_close_handle(done_ev)
+        wb_w25_raw_heap_free(heap, ctx_va)
+        return .None
+    }
+    let wrc = wb_w25_wait_single(ready_ev, 5000u32)
+    wb_w25_close_handle(ready_ev)
+    if wrc != 0u32 {
+        wb_w25_close_handle(hth)
+        return .None
+    }
+    let tid = port_guest_mem.GuestMemSys.rd_u32(ctx_va + 0x68u64)
+    if wb_w25_at_host_lookup() is .Some(existing) {
+        port_guest_mem.GuestMemSys.wr_u32(ctx_va + 0x6Cu64, 5u32)
+        wb_w25_set_event(req_ev)
+        let _ = wb_w25_wait_single(hth, 200u32)
+        wb_w25_close_handle(hth)
+        return .Some(existing)
+    }
+    let ex = std.bytes.Bytes.with_capacity(24u64)
+    ex.push_u64_le(req_ev)
+    ex.push_u64_le(done_ev)
+    ex.push_u64_le(hth)
+    let _ = wb_shared_register(WB_KIND_W25_AT_HOST, 0u64, ctx_va, tid.to_u64(), ex.view_of())
+    .Some((ctx_va, tid, req_ev, done_ev))
+}
+
+priv fn wb_w25_bytes16_eq(a: [u8; 16], b: [u8; 16]) -> bool {
+    for i in 0u64..16u64 {
+        if a[i] != b[i] { return false }
+    }
+    true
+}
+
+priv fn wb_w25_at_host_dispatch(
+    sh: std.sync.Shared<port_wave_abi.ShardPkgTable>,
+    op: win32_combase_core.AtHostRequestKind,
+    pfn: u64,
+    obj_va: u64,
+    clsid: win32_combase_core.Guid,
+    iid: win32_combase_core.Guid,
+    f_lock: i32,
+) -> win32_combase_core.AtHostDispatchResult needs {
+    port_guest_mem.GuestMemSys,
+    port_wave_abi.WaveHostSys,
+} {
+    let .Some((ctx_va, wtid, req_ev, done_ev)) = wb_w25_at_host_ensure_unlocked(sh) else {
+        return .Unavailable
+    }
+    if wtid != 0u32 && wtid == wb_current_tid() {
+        return .Err(WB_E_UNEXPECTED)
+    }
+    let op_code: u32 = match op {
+        .GetClassObject => 0u32
+        .QueryInterface => 1u32
+        .CreateInstance => 2u32
+        .LockServer => 3u32
+        .Release => 4u32
+    }
+    let cb = wb_guid_to_bytes(clsid.d1, clsid.d2, clsid.d3, clsid.d4)
+    let ib = wb_guid_to_bytes(iid.d1, iid.d2, iid.d3, iid.d4)
+    let need_stream: u32 = if op_code <= 2u32
+        && !wb_w25_bytes16_eq(ib, WB_W25_IID_IUNKNOWN)
+        && !wb_w25_bytes16_eq(ib, WB_W25_IID_ICLASS_FACTORY)
+    {
+        1u32
+    } else {
+        0u32
+    }
+    port_guest_mem.GuestMemSys.wr_u32(ctx_va + 0x70u64, need_stream)
+    port_guest_mem.GuestMemSys.wr_u32(ctx_va + 0x74u64, f_lock.cast_unsigned())
+    port_guest_mem.GuestMemSys.wr_u64(ctx_va + 0x78u64, pfn)
+    port_guest_mem.GuestMemSys.wr_u64(ctx_va + 0x80u64, obj_va)
+    let _ = wb_stage_bytes(ctx_va + 0x88u64, cb)
+    let _ = wb_stage_bytes(ctx_va + 0x98u64, ib)
+    port_guest_mem.GuestMemSys.wr_u32(ctx_va + 0xA8u64, 0u32)
+    port_guest_mem.GuestMemSys.wr_u32(ctx_va + 0xACu64, 0u32)
+    port_guest_mem.GuestMemSys.wr_u64(ctx_va + 0xB0u64, 0u64)
+    let _ = wb_fwd(port_wave_abi.WAVE_OP_EVENT_OP, 1u64, [done_ev]) // ResetEvent
+    port_guest_mem.GuestMemSys.wr_u32(ctx_va + 0x6Cu64, op_code)
+    wb_w25_set_event(req_ev)
+    if wb_w25_wait_single(done_ev, 10_000u32) != 0u32 {
+        return .Err(WB_E_FAIL)
+    }
+    let out_hr = port_guest_mem.GuestMemSys.rd_u32(ctx_va + 0xA8u64).cast_signed()
+    let out_kind = port_guest_mem.GuestMemSys.rd_u32(ctx_va + 0xACu64)
+    let out_val = port_guest_mem.GuestMemSys.rd_u64(ctx_va + 0xB0u64)
+    match out_kind {
+        1u32 => .Hosted(out_val)
+        2u32 => .Stream(out_val)
+        3u32 => .Status(out_hr)
+        _ => .Err(out_hr)
+    }
+}
+
+// ---------------------------------------------------------------------------
+// 4. DispatcherQueue dedicated worker & wake port (`WaveWinrt2Host`)
+// ---------------------------------------------------------------------------
+
+priv fn wb_w25_spawn_dq_worker(queue_id: u32) -> u32 needs {
+    port_guest_mem.GuestMemSys,
+    port_wave_abi.WaveHostSys,
+} {
+    if queue_id == 0u32 || !wb_can_invoke_guest() { return 0u32 }
+    let qk = queue_id.to_u64()
+    if wb_w25_shared_lookup(WB_KIND_W25_DQ_WORKER, qk, 24u64) is .Some((_, _, ex)) && ex.len() >= 24u64 {
+        return wb_u32_lo(wb_rd_u64_le(ex.view_of(), 16u64))
+    }
+    let tpage = wb_w25_thunk_page()
+    let heap = wb_w25_process_heap()
+    let fn_tid = wb_w25_va("kernel32.dll", "GetCurrentThreadId")
+    let fn_sev = wb_w25_va("kernel32.dll", "SetEvent")
+    let fn_wm = wb_w25_va("kernel32.dll", "WaitForMultipleObjects")
+    let fn_dcu = wb_w25_va("coremessaging.dll", "DllCanUnloadNow")
+    let fn_hf = wb_w25_va("kernel32.dll", "HeapFree")
+    let fn_ch = wb_w25_va("kernel32.dll", "CloseHandle")
+    if tpage == 0u64 || heap == 0u64 || fn_tid == 0u64 || fn_sev == 0u64
+        || fn_wm == 0u64 || fn_dcu == 0u64 || fn_hf == 0u64 || fn_ch == 0u64
+    {
+        return 0u32
+    }
+    let ctx_va = wb_w25_raw_heap_alloc_zero(heap, 0x70u64)
+    if ctx_va == 0u64 { return 0u32 }
+    let ready_ev = wb_w25_create_event(true)
+    let stop_ev = wb_w25_create_event(true)
+    let wake_ev = wb_w25_create_event(false)
+    let .Some(sc) = wb_scratch_alloc(16u64) else {
+        wb_w25_close_handle(ready_ev)
+        wb_w25_close_handle(stop_ev)
+        wb_w25_close_handle(wake_ev)
+        wb_w25_raw_heap_free(heap, ctx_va)
+        return 0u32
+    }
+    if ready_ev == 0u64 || stop_ev == 0u64 || wake_ev == 0u64 {
+        wb_scratch_free(sc)
+        wb_w25_close_handle(ready_ev)
+        wb_w25_close_handle(stop_ev)
+        wb_w25_close_handle(wake_ev)
+        wb_w25_raw_heap_free(heap, ctx_va)
+        return 0u32
+    }
+    port_guest_mem.GuestMemSys.wr_u64(sc.0, 0u64)
+    port_guest_mem.GuestMemSys.wr_u64(sc.0 + 8u64, 0u64)
+    port_guest_mem.GuestMemSys.wr_u64(ctx_va + 0x00u64, wb_w25_va("ole32.dll", "CoInitializeEx"))
+    port_guest_mem.GuestMemSys.wr_u64(ctx_va + 0x08u64, wb_w25_va("ole32.dll", "CoUninitialize"))
+    port_guest_mem.GuestMemSys.wr_u64(ctx_va + 0x10u64, fn_tid)
+    port_guest_mem.GuestMemSys.wr_u64(ctx_va + 0x18u64, fn_sev)
+    port_guest_mem.GuestMemSys.wr_u64(ctx_va + 0x20u64, fn_wm)
+    port_guest_mem.GuestMemSys.wr_u64(ctx_va + 0x28u64, fn_dcu)
+    port_guest_mem.GuestMemSys.wr_u64(ctx_va + 0x30u64, fn_hf)
+    port_guest_mem.GuestMemSys.wr_u64(ctx_va + 0x38u64, fn_ch)
+    port_guest_mem.GuestMemSys.wr_u64(ctx_va + 0x40u64, heap)
+    port_guest_mem.GuestMemSys.wr_u64(ctx_va + 0x48u64, ready_ev)
+    port_guest_mem.GuestMemSys.wr_u64(ctx_va + 0x50u64, stop_ev)
+    port_guest_mem.GuestMemSys.wr_u64(ctx_va + 0x58u64, wake_ev)
+    port_guest_mem.GuestMemSys.wr_u64(ctx_va + 0x60u64, sc.0)
+    port_guest_mem.GuestMemSys.wr_u32(ctx_va + 0x68u64, 0u32)
+
+    let hth = wb_fwd(
+        port_wave_abi.WAVE_OP_THREAD_SPAWN,
+        0u64,
+        [0u64, 0u64, tpage + WB_W25_OFF_DQ_WORKER, ctx_va, 0u64, sc.0 + 8u64],
+    ) ?? 0u64
+    if hth == 0u64 {
+        wb_scratch_free(sc)
+        wb_w25_close_handle(ready_ev)
+        wb_w25_close_handle(stop_ev)
+        wb_w25_close_handle(wake_ev)
+        wb_w25_raw_heap_free(heap, ctx_va)
+        return 0u32
+    }
+    let wrc = wb_w25_wait_single(ready_ev, 5000u32)
+    wb_w25_close_handle(ready_ev)
+    if wrc != 0u32 {
+        wb_w25_close_handle(hth)
+        return 0u32
+    }
+    let tid = port_guest_mem.GuestMemSys.rd_u32(sc.0)
+    wb_scratch_free(sc)
+    let empty: [u8; 0] = []
+    if tid != 0u32 {
+        let _ = wb_shared_register(WB_KIND_W25_DQ_BY_TID, tid.to_u64(), qk, ctx_va, empty)
+    }
+    let ex = std.bytes.Bytes.with_capacity(24u64)
+    ex.push_u64_le(stop_ev)
+    ex.push_u64_le(ctx_va)
+    ex.push_u64_le(tid.to_u64())
+    let _ = wb_shared_register(WB_KIND_W25_DQ_WORKER, qk, hth, wake_ev, ex.view_of())
+    tid
+}
+
+priv fn wb_w25_wake_dq_worker(queue_id: u32) needs {
+    port_guest_mem.GuestMemSys,
+    port_wave_abi.WaveHostSys,
+} {
+    if queue_id == 0u32 { return }
+    if wb_w25_shared_lookup(WB_KIND_W25_DQ_WORKER, queue_id.to_u64(), 0u64) is .Some((_, wake_ev, _)) {
+        wb_w25_set_event(wake_ev)
+    }
+}
+
+priv fn wb_w25_join_dq_worker(queue_id: u32) needs {
+    port_guest_mem.GuestMemSys,
+    port_wave_abi.WaveHostSys,
+} {
+    if queue_id == 0u32 { return }
+    let qk = queue_id.to_u64()
+    let .Some((hth, _, ex)) = wb_w25_shared_lookup(WB_KIND_W25_DQ_WORKER, qk, 24u64) else {
+        return
+    }
+    let _ = wb_shared_remove(WB_KIND_W25_DQ_WORKER, qk)
+    let stop_ev: u64 = if ex.len() >= 8u64 { wb_rd_u64_le(ex.view_of(), 0u64) } else { 0u64 }
+    let ctx_va: u64 = if ex.len() >= 16u64 { wb_rd_u64_le(ex.view_of(), 8u64) } else { 0u64 }
+    let tid: u32 = if ex.len() >= 24u64 { wb_u32_lo(wb_rd_u64_le(ex.view_of(), 16u64)) } else { 0u32 }
+    if ctx_va != 0u64 && wb_probe_span(ctx_va + 0x68u64, 4u64, true) {
+        port_guest_mem.GuestMemSys.wr_u32(ctx_va + 0x68u64, 1u32)
+    }
+    if tid != 0u32 {
+        let _ = wb_shared_remove(WB_KIND_W25_DQ_BY_TID, tid.to_u64())
+    }
+    wb_w25_set_event(stop_ev)
+    if tid != wb_current_tid() && hth != 0u64 {
+        let _ = wb_w25_wait_single(hth, 200u32)
+    }
+    wb_w25_close_handle(hth)
+}
+
+priv fn wb_w25_dq_drain_if_worker(
+    sh: std.sync.Shared<port_wave_abi.ShardPkgTable>,
+    mut st: win32_t3_winrt_2.Win32T3Winrt2State,
+) -> bool needs { port_guest_mem.GuestMemSys, port_wave_abi.WaveHostSys } {
+    let tid = wb_current_tid()
+    if tid == 0u32 { return false }
+    let .Some((qid, ctx_va, _, _)) = wb_shared_lookup_8(WB_KIND_W25_DQ_BY_TID, tid.to_u64()) else {
+        return false
+    }
+    if ctx_va != 0u64 && wb_probe_span(ctx_va + 0x68u64, 4u64, false) {
+        if port_guest_mem.GuestMemSys.rd_u32(ctx_va + 0x68u64) != 0u32 {
+            return true
+        }
+    }
+    provide { WaveWinrt2Host(sh.share()) } {
+        let _ = win32_t3_winrt_2.drain_dispatcher_queue(mut st, wb_u32_lo(qid))
+    }
+    true
+}
+
+priv fn wb_w25_wake_dq_port(wake_id: u64) -> bool needs {
+    port_guest_mem.GuestMemSys,
+    port_wave_abi.WaveHostSys,
+} {
+    if wake_id == 0u64 { return false }
+    if wb_shared_lookup_8(WB_KIND_W25_DQ_WAKE, wake_id) is .Some((ev, _, _, _)) && ev != 0u64 {
+        wb_w25_set_event(ev)
+        return true
+    }
+    if wb_handle_kind(wake_id) == .Some(WB_HANDLE_KIND_EVENT) {
+        wb_w25_set_event(wake_id)
+        return true
+    }
+    false
+}
+
+priv fn wb_w25_remove_dq_wake(wake_id: u64) -> bool needs {
+    port_guest_mem.GuestMemSys,
+    port_wave_abi.WaveHostSys,
+} {
+    if wake_id == 0u64 { return false }
+    let .Some((ev, _, _, _)) = wb_shared_lookup_8(WB_KIND_W25_DQ_WAKE, wake_id) else {
+        return false
+    }
+    let _ = wb_shared_remove(WB_KIND_W25_DQ_WAKE, wake_id)
+    wb_w25_close_handle(ev)
+    true
+}
+
+// ---------------------------------------------------------------------------
+// 5. WinRT `IAsyncAction` threadpool worker (`WaveWinrt3Host`)
+// ---------------------------------------------------------------------------
+
+priv fn wb_w25_async_read_list() -> Vec<u64> needs {
+    port_guest_mem.GuestMemSys,
+    port_wave_abi.WaveHostSys,
+} {
+    let .Some((_, _, ex)) = wb_w25_shared_lookup(WB_KIND_W25_ASYNC_LIST, 0u64, WB_W25_MAX_SHARED_EXTRA) else {
+        return []
+    }
+    if ex.len() < 4u64 { return [] }
+    let cnt = std.num.min(wb_rd_u32_le(ex.view_of(), 0u64).to_u64(), (ex.len() - 4u64) / 8u64)
+    let out: Vec<u64> = Vec.with_capacity(cnt)
+    for i in 0u64..cnt {
+        out.push(wb_rd_u64_le(ex.view_of(), 4u64 + i * 8u64))
+    }
+    move out
+}
+
+priv fn wb_w25_async_write_list(items: [u64]) -> bool needs {
+    port_guest_mem.GuestMemSys,
+    port_wave_abi.WaveHostSys,
+} {
+    if items.len() > WB_W25_ASYNC_MAX_PENDING { return false }
+    let b = std.bytes.Bytes.with_capacity(4u64 + items.len() * 8u64)
+    b.push_u32_le(items.len().to_u32())
+    for i in 0u64..items.len() { b.push_u64_le(items[i]) }
+    wb_shared_register(WB_KIND_W25_ASYNC_LIST, 0u64, items.len(), 0u64, b.view_of())
+}
+
+priv fn wb_w25_spawn_async_action(
+    action_id: u32,
+    action_iface_va: u64,
+    handler_va: u64,
+    _priority: i32,
+    _options: u32,
+) -> Option<bool> needs { port_guest_mem.GuestMemSys, port_wave_abi.WaveHostSys } {
+    if !wb_can_invoke_guest() { return .None }
+    let tpage = wb_w25_thunk_page()
+    let heap = wb_w25_process_heap()
+    let fn_wake = wb_w25_va("threadpoolwinrt.dll", "DllCanUnloadNow")
+    if tpage == 0u64 || heap == 0u64 || fn_wake == 0u64 { return .None }
+    let ctx_va = wb_w25_raw_heap_alloc_zero(heap, 0x28u64)
+    if ctx_va == 0u64 { return .Some(false) }
+    port_guest_mem.GuestMemSys.wr_u64(ctx_va + 0x00u64, action_iface_va)
+    port_guest_mem.GuestMemSys.wr_u64(ctx_va + 0x08u64, handler_va)
+    port_guest_mem.GuestMemSys.wr_u64(ctx_va + 0x10u64, fn_wake)
+    port_guest_mem.GuestMemSys.wr_u32(ctx_va + 0x18u64, action_id)
+    port_guest_mem.GuestMemSys.wr_u32(ctx_va + 0x1Cu64, 0u32)
+    port_guest_mem.GuestMemSys.wr_u32(ctx_va + 0x20u64, 0u32)
+
+    let list = wb_w25_async_read_list()
+    if list.len() >= WB_W25_ASYNC_MAX_PENDING {
+        wb_w25_raw_heap_free(heap, ctx_va)
+        return .Some(false)
+    }
+    list.push(ctx_va)
+    if !wb_w25_async_write_list(list.view_of()) {
+        wb_w25_raw_heap_free(heap, ctx_va)
+        return .Some(false)
+    }
+    let ok = (wb_fwd(port_wave_abi.WAVE_OP_TP_SUBMIT_WORK, 4u64, [tpage + WB_W25_OFF_ASYNC_WORKER, ctx_va, 0u64]) ?? 0u64) != 0u64
+    if !ok {
+        let cur = wb_w25_async_read_list()
+        let kept: Vec<u64> = []
+        for v in move cur { if v != ctx_va { kept.push(v) } }
+        let _ = wb_w25_async_write_list(kept.view_of())
+        wb_w25_raw_heap_free(heap, ctx_va)
+        return .Some(false)
+    }
+    .Some(true)
+}
+
+priv fn wb_w25_async_drain_done(
+    sh: std.sync.Shared<port_wave_abi.ShardPkgTable>,
+    mut st: win32_t3_winrt_3.Winrt3State,
+) needs { port_guest_mem.GuestMemSys, port_wave_abi.WaveHostSys } {
+    let list = wb_w25_async_read_list()
+    if list.is_empty() { return }
+    let pending: Vec<u64> = []
+    let done: Vec<(u32, i32, u64)> = []
+    for ctx_va in move list {
+        if ctx_va == 0u64 || !wb_probe_span(ctx_va, 0x24u64, false) { continue }
+        if port_guest_mem.GuestMemSys.rd_u32(ctx_va + 0x20u64) != 0u32 {
+            let aid = port_guest_mem.GuestMemSys.rd_u32(ctx_va + 0x18u64)
+            let hr = port_guest_mem.GuestMemSys.rd_u32(ctx_va + 0x1Cu64).cast_signed()
+            done.push((aid, hr, ctx_va))
+        } else {
+            pending.push(ctx_va)
+        }
+    }
+    if done.is_empty() { return }
+    let _ = wb_w25_async_write_list(pending.view_of())
+    let heap = wb_w25_process_heap()
+    provide { WaveWinrt3Host(sh.share()) } {
+        for item in move done {
+            let _ = win32_t3_winrt_3.complete_async_action(mut st, item.0, item.1)
+            wb_w25_raw_heap_free(heap, item.2)
+        }
+    }
+}
