@@ -215,6 +215,28 @@ priv fn wb_v3_apply_dc_shared_attrs(hdc: u64, mut snap: win32_gdi32_b.DcSnapshot
     }
 }
 
+priv fn wb_v3_hydrate_ext_bitmap(mut snap: win32_gdi32_b.DcSnapshot) needs {
+    port_guest_mem.GuestMemSys,
+    port_wave_abi.WaveHostSys,
+} {
+    if snap.bitmap_handle == 0u64 || snap.bitmap_valid_write { return }
+    let saved = win32_rt_base.tls_get_last_error()
+    defer win32_rt_base.tls_set_last_error(saved)
+    if wb_uga_bitmap_info(snap.bitmap_handle) is .Some(bi) {
+        if bi.width <= std.i32.MAX.to_u64() && bi.height <= std.i32.MAX.to_u64() {
+            snap.bitmap_w = bi.width.to_i32()
+            snap.bitmap_h = bi.height.to_i32()
+            snap.bitmap_valid_write = snap.bitmap_w > 0i32 && snap.bitmap_h > 0i32
+        }
+    } else if win32_gdi32_a.stock_index(snap.bitmap_handle) is .Some(idx)
+        && idx == win32_gdi32_a.DEFAULT_STOCK_BITMAP
+    {
+        snap.bitmap_w = 1i32
+        snap.bitmap_h = 1i32
+        snap.bitmap_valid_write = true
+    }
+}
+
 priv fn wb_v3_b_dc_snapshot(
     sh: std.sync.Shared<port_wave_abi.ShardPkgTable>,
     hdc: u64,
@@ -224,6 +246,7 @@ priv fn wb_v3_b_dc_snapshot(
 } {
     if sib_gdi_a_dc_snapshot(sh, hdc) is .Some(s) {
         let snap = move s
+        wb_v3_hydrate_ext_bitmap(mut snap)
         wb_v3_apply_dc_shared_attrs(hdc, mut snap)
         return .Some(move snap)
     }
@@ -273,6 +296,7 @@ priv fn wb_v3_b_dc_snapshot(
         bitmap_h: bh
         lifetime_gen: hdc
     }
+    wb_v3_hydrate_ext_bitmap(mut snap)
     wb_v3_apply_dc_shared_attrs(hdc, mut snap)
     .Some(move snap)
 }

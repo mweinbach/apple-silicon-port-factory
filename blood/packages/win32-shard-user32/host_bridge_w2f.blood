@@ -298,16 +298,14 @@ priv fn wb_w2f_install_theme_hooks(
     sh.with { tbl =>
         match tbl.claim<Vec<win32_user32_b.User32BState>>(SLOT_USER32_B, 0u64) {
             .Claimed { lease, value } => {
-                let ok: i32 = if !value.is_empty() {
-                    if value[0u64].api_hook_mode == 0u8 {
-                        value[0u64].api_hook_mode = 1u8
-                    }
-                    1i32
-                } else {
-                    0i32
+                if value.is_empty() {
+                    value.push(win32_user32_b.User32BState.new())
+                }
+                if value[0u64].api_hook_mode == 0u8 {
+                    value[0u64].api_hook_mode = 1u8
                 }
                 tbl.release<Vec<win32_user32_b.User32BState>>(SLOT_USER32_B, move lease, move value)
-                ok
+                1i32
             }
             .Invalid | .Reentrant | .Contended => 0i32
         }
@@ -394,4 +392,20 @@ priv fn wb_w2f_create_icon_from_dib(
         0u64,
     ]
     wb_call(sh, "user32.dll", "CreateIconFromResourceEx", a) ?? 0u64
+}
+
+test "wb_w2f_install_theme_hooks initializes empty user32_b slot" {
+    provide { port_guest_mem.GuestMemSys } {
+        let h = create_impl()
+        assert h != 0u64
+        defer destroy_impl(h)
+        let .Some(sh) = port_wave_abi.shared_table_clone(h) else { assert false; return }
+        defer port_wave_abi.shared_table_release(move sh)
+        assert !wb_v2_theme_hooks_active(sh)
+        assert wb_w2f_install_theme_hooks(sh) == 1i32
+        assert wb_v2_theme_hooks_active(sh)
+        // Re-installing stays idempotent and keeps hooks active.
+        assert wb_w2f_install_theme_hooks(sh) == 1i32
+        assert wb_v2_theme_hooks_active(sh)
+    }
 }

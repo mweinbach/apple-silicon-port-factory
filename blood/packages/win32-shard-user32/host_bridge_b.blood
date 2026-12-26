@@ -565,7 +565,12 @@ priv layer WaveUser32BHost(
         let a: [u64; 5] = [hdc, wb_i32(x), wb_i32(y), sc.0, units.len()]
         wb_nz(wb_call(sh, "gdi32.dll", "TextOutW", a))
     }
-    fn gdi_draw_text_line(_hdc: u64, _text: str, _w: i32, _h: i32, _x: i32, _y: i32, _right: i32, _bottom: i32, _flags: u32) -> bool { false }
+    fn gdi_draw_text_line(hdc: u64, text: str, _w: i32, _h: i32, x: i32, y: i32, right: i32, bottom: i32, flags: u32) -> bool {
+        let units = win32_rt_base.utf8_to_utf16_units(text)
+        let opts: u32 = if (flags & 0x0100u32) != 0u32 { 0u32 } else { 4u32 }
+        let area = WbRect { left: x, top: y, right, bottom }
+        wb_gdi_ext_text_out_w(sh, hdc, x, y, opts, area, units.view_of())
+    }
     fn gdi_draw_icon_ex(hdc: u64, x: i32, y: i32, hicon: u64, w: i32, h: i32) -> bool {
         let a: [u64; 9] = [hdc, wb_i32(x), wb_i32(y), hicon, wb_i32(w), wb_i32(h), 0u64, 0u64, 3u64]
         wb_nz(wb_call(sh, "user32.dll", "DrawIconEx", a))

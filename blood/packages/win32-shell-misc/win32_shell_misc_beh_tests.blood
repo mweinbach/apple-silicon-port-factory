@@ -135,6 +135,22 @@ priv layer TestUxthemeBridgeLayer: UxthemeBridgeHook needs { port_guest_mem.Gues
     fn close_theme_data(h_theme: u64) -> Option<i32> {
         .Some(if h_theme == 0x6500_00C0u64 { S_OK } else { E_HANDLE })
     }
+    fn open_theme_data(hwnd: u64, _class_list_va: u64) -> Option<u64> {
+        .Some(0x6501_0000u64 | (hwnd & 0xFFFFu64))
+    }
+    fn open_theme_data_ex(hwnd: u64, _class_list_va: u64, flags: u32) -> Option<u64> {
+        .Some(0x6502_0000u64 | ((flags.to_u64() & 0xFFu64) << 8u32) | (hwnd & 0xFFu64))
+    }
+    fn is_theme_active() -> Option<i32> { .Some(WIN32_TRUE) }
+    fn is_app_themed() -> Option<i32> { .Some(WIN32_TRUE) }
+    fn should_apps_use_dark_mode() -> Option<u8> { .Some(1u8) }
+    fn allow_dark_mode_for_window(hwnd: u64, _allow: bool) -> Option<u8> {
+        .Some(if hwnd == 0x42u64 { 1u8 } else { 0u8 })
+    }
+    fn set_preferred_app_mode(app_mode: i32) -> Option<i32> {
+        .Some(app_mode + 10i32)
+    }
+    fn flush_menu_themes() -> bool { true }
 }
 
 test "UxthemeBridgeHook delegates OpenThemeDataForDpi and #17 and preserves minimal fallback" {
@@ -156,15 +172,48 @@ test "UxthemeBridgeHook delegates OpenThemeDataForDpi and #17 and preserves mini
         let tok_dpi = export_token(EXP_OPEN_THEME_DATA_FOR_DPI)
         let tok_file = export_token(EXP_OPEN_THEME_FILE_FROM_DATA)
         let tok_close = export_token(EXP_CLOSE_THEME_DATA)
+        let tok_open = export_token(EXP_OPEN_THEME_DATA)
+        let tok_open_ex = export_token(EXP_OPEN_THEME_DATA_EX)
+        let tok_active = export_token(EXP_IS_THEME_ACTIVE)
+        let tok_app = export_token(EXP_IS_APP_THEMED)
+        let tok_dark = export_token(EXP_SHOULD_APPS_USE_DARK_MODE)
+        let tok_allow = export_token(EXP_ALLOW_DARK_MODE_FOR_WINDOW)
+        let tok_mode = export_token(EXP_SET_PREFERRED_APP_MODE)
+        let tok_flush = export_token(EXP_FLUSH_MENU_THEMES)
+        let z = Win64Args {}
         assert dispatch_shell_misc_with_uxtheme_hook(mut st, tok_dpi, Win64Args.from_host_call(0, cls_va, 192, 0, 0)) == .Some(0)
         assert dispatch_shell_misc_with_uxtheme_hook(mut st, tok_file, Win64Args.from_host_call(0x1234, out_va, 0, 0, 0)) == .Some(i32_to_rax(E_HANDLE))
         assert dispatch_shell_misc_with_uxtheme_hook(mut st, tok_close, Win64Args.from_host_call(0x6500_00C0u64, 0, 0, 0, 0)) == .Some(i32_to_rax(E_HANDLE))
+        assert dispatch_shell_misc_with_uxtheme_hook(mut st, tok_open, Win64Args.from_host_call(0x12, cls_va, 0, 0, 0)) == .Some(0)
+        assert dispatch_shell_misc_with_uxtheme_hook(mut st, tok_open_ex, Win64Args.from_host_call(0x12, cls_va, 3, 0, 0)) == .Some(0)
+        assert dispatch_shell_misc_with_uxtheme_hook(mut st, tok_active, z) == .Some(0)
+        assert dispatch_shell_misc_with_uxtheme_hook(mut st, tok_app, z) == .Some(0)
+        assert dispatch_shell_misc_with_uxtheme_hook(mut st, tok_dark, z) == .Some(0)
+        assert dispatch_shell_misc_with_uxtheme_hook(mut st, tok_allow, Win64Args.from_host_call(0x99, 1, 0, 0, 0)) == .Some(1)
+        assert dispatch_shell_misc_with_uxtheme_hook(mut st, tok_mode, Win64Args.from_host_call(2, 0, 0, 0, 0)) == .Some(0)
+        assert dispatch_shell_misc_with_uxtheme_hook(mut st, tok_mode, Win64Args.from_host_call(0xFFFF_FFFFu64, 0, 0, 0, 0)) == .Some(2)
+        assert dispatch_shell_misc_with_uxtheme_hook(mut st, tok_flush, z) == .Some(0)
+        let flushes_before = st.menu_theme_flush_count
         provide { TestUxthemeBridgeLayer } {
             assert dispatch_shell_misc_with_uxtheme_hook(mut st, tok_dpi, Win64Args.from_host_call(0, cls_va, 192, 0, 0)) == .Some(0x6500_00C0u64)
             assert dispatch_shell_misc_with_uxtheme_hook(mut st, tok_file, Win64Args.from_host_call(0x6500_00C0u64, out_va, 0, 0, 0)) == .Some(i32_to_rax(S_OK))
             assert guest_read_u64(out_va) == .Some(0x6500_003Fu64)
             assert dispatch_shell_misc_with_uxtheme_hook(mut st, tok_close, Win64Args.from_host_call(0x6500_00C0u64, 0, 0, 0, 0)) == .Some(i32_to_rax(S_OK))
             assert dispatch_shell_misc_with_uxtheme_hook(mut st, tok_close, Win64Args.from_host_call(0x1234u64, 0, 0, 0, 0)) == .Some(i32_to_rax(E_HANDLE))
+            assert dispatch_shell_misc_with_uxtheme_hook(mut st, tok_open, Win64Args.from_host_call(0x12, cls_va, 0, 0, 0)) == .Some(0x6501_0012u64)
+            assert dispatch_shell_misc_with_uxtheme_hook(mut st, tok_open_ex, Win64Args.from_host_call(0x12, cls_va, 3, 0, 0)) == .Some(0x6502_0312u64)
+            assert dispatch_shell_misc_with_uxtheme_hook(mut st, tok_active, z) == .Some(1)
+            assert dispatch_shell_misc_with_uxtheme_hook(mut st, tok_app, z) == .Some(1)
+            assert dispatch_shell_misc_with_uxtheme_hook(mut st, tok_dark, z) == .Some(1)
+            assert dispatch_shell_misc_with_uxtheme_hook(mut st, tok_allow, Win64Args.from_host_call(0x42, 1, 0, 0, 0)) == .Some(1)
+            assert dispatch_shell_misc_with_uxtheme_hook(mut st, tok_allow, Win64Args.from_host_call(0x99, 1, 0, 0, 0)) == .Some(0)
+            // Valid `0..4` updates mirror local state and delegate; `-1` / `4` stay local.
+            assert dispatch_shell_misc_with_uxtheme_hook(mut st, tok_mode, Win64Args.from_host_call(3, 0, 0, 0, 0)) == .Some(13)
+            assert st.preferred_app_mode == 3i32
+            assert dispatch_shell_misc_with_uxtheme_hook(mut st, tok_mode, Win64Args.from_host_call(0xFFFF_FFFFu64, 0, 0, 0, 0)) == .Some(3)
+            assert dispatch_shell_misc_with_uxtheme_hook(mut st, tok_mode, Win64Args.from_host_call(4, 0, 0, 0, 0)) == .Some(3)
+            assert dispatch_shell_misc_with_uxtheme_hook(mut st, tok_flush, z) == .Some(0)
+            assert st.menu_theme_flush_count == flushes_before
         }
     }
 }

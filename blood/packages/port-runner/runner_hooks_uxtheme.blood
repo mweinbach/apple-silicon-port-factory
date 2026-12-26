@@ -12,12 +12,36 @@ priv const UXTHEME_INTERNAL_OPEN_FOR_DPI_VA: u64 = 0xFFFF_4000_6501_0030u64
 priv const UXTHEME_INTERNAL_OPEN_FILE_FROM_DATA_VA: u64 = 0xFFFF_4000_6501_0040u64
 /// Matches `win32_uxtheme_ext.INTERNAL_CLOSE_THEME_DATA_VA`.
 priv const UXTHEME_INTERNAL_CLOSE_THEME_DATA_VA: u64 = 0xFFFF_4000_6501_0050u64
+/// Matches `win32_uxtheme_ext.INTERNAL_OPEN_THEME_DATA_VA`.
+priv const UXTHEME_INTERNAL_OPEN_THEME_DATA_VA: u64 = 0xFFFF_4000_6501_0060u64
+/// Matches `win32_uxtheme_ext.INTERNAL_OPEN_THEME_DATA_EX_VA`.
+priv const UXTHEME_INTERNAL_OPEN_THEME_DATA_EX_VA: u64 = 0xFFFF_4000_6501_0070u64
+/// Matches `win32_uxtheme_ext.INTERNAL_IS_THEME_ACTIVE_VA`.
+priv const UXTHEME_INTERNAL_IS_THEME_ACTIVE_VA: u64 = 0xFFFF_4000_6501_0080u64
+/// Matches `win32_uxtheme_ext.INTERNAL_IS_APP_THEMED_VA`.
+priv const UXTHEME_INTERNAL_IS_APP_THEMED_VA: u64 = 0xFFFF_4000_6501_0090u64
+/// Matches `win32_uxtheme_ext.INTERNAL_SHOULD_APPS_USE_DARK_MODE_VA`.
+priv const UXTHEME_INTERNAL_SHOULD_APPS_USE_DARK_MODE_VA: u64 = 0xFFFF_4000_6501_00A0u64
+/// Matches `win32_uxtheme_ext.INTERNAL_ALLOW_DARK_MODE_FOR_WINDOW_VA`.
+priv const UXTHEME_INTERNAL_ALLOW_DARK_MODE_FOR_WINDOW_VA: u64 = 0xFFFF_4000_6501_00B0u64
+/// Matches `win32_uxtheme_ext.INTERNAL_SET_PREFERRED_APP_MODE_VA`.
+priv const UXTHEME_INTERNAL_SET_PREFERRED_APP_MODE_VA: u64 = 0xFFFF_4000_6501_00C0u64
+/// Matches `win32_uxtheme_ext.INTERNAL_FLUSH_MENU_THEMES_VA`.
+priv const UXTHEME_INTERNAL_FLUSH_MENU_THEMES_VA: u64 = 0xFFFF_4000_6501_00D0u64
 
 @derive(Copy, Eq)
 priv enum UxthemeBridgeReq {
     OpenForDpi { hwnd: u64, class_list_va: u64, dpi: u32 }
     OpenFileFromData { h_theme: u64, ph_theme_file_va: u64 }
     CloseThemeData { h_theme: u64 }
+    OpenThemeData { hwnd: u64, class_list_va: u64 }
+    OpenThemeDataEx { hwnd: u64, class_list_va: u64, flags: u32 }
+    IsThemeActive
+    IsAppThemed
+    ShouldAppsUseDarkMode
+    AllowDarkModeForWindow { hwnd: u64, allow: bool }
+    SetPreferredAppMode { app_mode: i32 }
+    FlushMenuThemes
 }
 
 priv fn release_uxtheme_req_slot(move slot: std.sync.Shared<std.sync.Mutex<Option<UxthemeBridgeReq>>>) {
@@ -55,12 +79,84 @@ priv layer RunnerUxthemeBridgeHook(
         }
         .Some(0i32)
     }
+
+    fn open_theme_data(hwnd: u64, class_list_va: u64) -> Option<u64> {
+        if !available { return .None }
+        std.sync.Shared.with_mutex(slot) { mut p =>
+            p = .Some(.OpenThemeData { hwnd, class_list_va })
+        }
+        .Some(0u64)
+    }
+
+    fn open_theme_data_ex(hwnd: u64, class_list_va: u64, flags: u32) -> Option<u64> {
+        if !available { return .None }
+        std.sync.Shared.with_mutex(slot) { mut p =>
+            p = .Some(.OpenThemeDataEx { hwnd, class_list_va, flags })
+        }
+        .Some(0u64)
+    }
+
+    fn is_theme_active() -> Option<i32> {
+        if !available { return .None }
+        std.sync.Shared.with_mutex(slot) { mut p =>
+            p = .Some(.IsThemeActive)
+        }
+        .Some(0i32)
+    }
+
+    fn is_app_themed() -> Option<i32> {
+        if !available { return .None }
+        std.sync.Shared.with_mutex(slot) { mut p =>
+            p = .Some(.IsAppThemed)
+        }
+        .Some(0i32)
+    }
+
+    fn should_apps_use_dark_mode() -> Option<u8> {
+        if !available { return .None }
+        std.sync.Shared.with_mutex(slot) { mut p =>
+            p = .Some(.ShouldAppsUseDarkMode)
+        }
+        .Some(0u8)
+    }
+
+    fn allow_dark_mode_for_window(hwnd: u64, allow: bool) -> Option<u8> {
+        if !available { return .None }
+        std.sync.Shared.with_mutex(slot) { mut p =>
+            p = .Some(.AllowDarkModeForWindow { hwnd, allow })
+        }
+        .Some(0u8)
+    }
+
+    fn set_preferred_app_mode(app_mode: i32) -> Option<i32> {
+        if !available { return .None }
+        std.sync.Shared.with_mutex(slot) { mut p =>
+            p = .Some(.SetPreferredAppMode { app_mode })
+        }
+        .Some(0i32)
+    }
+
+    fn flush_menu_themes() -> bool {
+        if !available { return false }
+        std.sync.Shared.with_mutex(slot) { mut p =>
+            p = .Some(.FlushMenuThemes)
+        }
+        true
+    }
 }
 
 priv fn uxtheme_bridge_available() -> bool needs { W2Dispatch } {
     W2Dispatch.call_w2_shard_contains(WSHARD_SID_USER32, UXTHEME_INTERNAL_OPEN_FOR_DPI_VA)
         && W2Dispatch.call_w2_shard_contains(WSHARD_SID_USER32, UXTHEME_INTERNAL_OPEN_FILE_FROM_DATA_VA)
         && W2Dispatch.call_w2_shard_contains(WSHARD_SID_USER32, UXTHEME_INTERNAL_CLOSE_THEME_DATA_VA)
+        && W2Dispatch.call_w2_shard_contains(WSHARD_SID_USER32, UXTHEME_INTERNAL_OPEN_THEME_DATA_VA)
+        && W2Dispatch.call_w2_shard_contains(WSHARD_SID_USER32, UXTHEME_INTERNAL_OPEN_THEME_DATA_EX_VA)
+        && W2Dispatch.call_w2_shard_contains(WSHARD_SID_USER32, UXTHEME_INTERNAL_IS_THEME_ACTIVE_VA)
+        && W2Dispatch.call_w2_shard_contains(WSHARD_SID_USER32, UXTHEME_INTERNAL_IS_APP_THEMED_VA)
+        && W2Dispatch.call_w2_shard_contains(WSHARD_SID_USER32, UXTHEME_INTERNAL_SHOULD_APPS_USE_DARK_MODE_VA)
+        && W2Dispatch.call_w2_shard_contains(WSHARD_SID_USER32, UXTHEME_INTERNAL_ALLOW_DARK_MODE_FOR_WINDOW_VA)
+        && W2Dispatch.call_w2_shard_contains(WSHARD_SID_USER32, UXTHEME_INTERNAL_SET_PREFERRED_APP_MODE_VA)
+        && W2Dispatch.call_w2_shard_contains(WSHARD_SID_USER32, UXTHEME_INTERNAL_FLUSH_MENU_THEMES_VA)
 }
 
 priv fn run_uxtheme_bridge_req(
@@ -74,6 +170,14 @@ priv fn run_uxtheme_bridge_req(
         .OpenForDpi { hwnd, class_list_va, dpi } => (UXTHEME_INTERNAL_OPEN_FOR_DPI_VA, hwnd, class_list_va, dpi.to_u64())
         .OpenFileFromData { h_theme, ph_theme_file_va } => (UXTHEME_INTERNAL_OPEN_FILE_FROM_DATA_VA, h_theme, ph_theme_file_va, 0u64)
         .CloseThemeData { h_theme } => (UXTHEME_INTERNAL_CLOSE_THEME_DATA_VA, h_theme, 0u64, 0u64)
+        .OpenThemeData { hwnd, class_list_va } => (UXTHEME_INTERNAL_OPEN_THEME_DATA_VA, hwnd, class_list_va, 0u64)
+        .OpenThemeDataEx { hwnd, class_list_va, flags } => (UXTHEME_INTERNAL_OPEN_THEME_DATA_EX_VA, hwnd, class_list_va, flags.to_u64())
+        .IsThemeActive => (UXTHEME_INTERNAL_IS_THEME_ACTIVE_VA, 0u64, 0u64, 0u64)
+        .IsAppThemed => (UXTHEME_INTERNAL_IS_APP_THEMED_VA, 0u64, 0u64, 0u64)
+        .ShouldAppsUseDarkMode => (UXTHEME_INTERNAL_SHOULD_APPS_USE_DARK_MODE_VA, 0u64, 0u64, 0u64)
+        .AllowDarkModeForWindow { hwnd, allow } => (UXTHEME_INTERNAL_ALLOW_DARK_MODE_FOR_WINDOW_VA, hwnd, if allow { 1u64 } else { 0u64 }, 0u64)
+        .SetPreferredAppMode { app_mode } => (UXTHEME_INTERNAL_SET_PREFERRED_APP_MODE_VA, app_mode.cast_unsigned().to_u64(), 0u64, 0u64)
+        .FlushMenuThemes => (UXTHEME_INTERNAL_FLUSH_MENU_THEMES_VA, 0u64, 0u64, 0u64)
     }
     let host_ctx = RunnerThreadLocal.get_wave_ctx()
     let oc = W2Dispatch.call_w2_shard(

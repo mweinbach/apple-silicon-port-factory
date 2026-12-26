@@ -59,3 +59,218 @@ test "wb_create_win_ex_w preserves class_ptr over class_atom" {
     let a_fb = wb_create_win_ex_args(make_create_req(0xC00Au16, 0u64, 0u64, 0u64), 0u64)
     assert a_fb[1] == 0xC00Au64
 }
+
+priv shareable extern service Win32uUnregTestSyms {
+    @c_symbol("wwin32u_test_unreg_wave_cb")
+    fn test_cb() -> std.ffi.CFn<fn(u64, u32, u64, u64) -> i32>
+}
+
+priv const UNREG_OFF_LEN: u64 = 0x00u64
+priv const UNREG_OFF_HEAP: u64 = 0x08u64
+priv const UNREG_OFF_ATOM: u64 = 0x10u64
+priv const UNREG_OFF_INST: u64 = 0x18u64
+priv const UNREG_OFF_MENU: u64 = 0x20u64
+priv const UNREG_OFF_CALLS: u64 = 0x28u64
+priv const UNREG_OFF_ARG0: u64 = 0x30u64
+priv const UNREG_OFF_ARG1: u64 = 0x38u64
+priv const UNREG_OFF_NAME_LEN: u64 = 0x200u64
+priv const UNREG_OFF_NAME_BUF: u64 = 0x208u64
+priv const UNREG_NAME_CAP: u64 = 128u64
+
+@c_fn("wwin32u_test_unreg_wave_cb")
+priv fn wwin32u_test_unreg_wave_cb(ctx: u64, op: u32, req_ptr: u64, rep_ptr: u64) -> i32 {
+    provide { port_guest_mem.GuestMemSys } {
+        if ctx == 0u64 { return port_wave_abi.WAVE_HOST_INVALID_ARG }
+        let .Some(req) = port_wave_abi.read_host_req(req_ptr) else {
+            return port_wave_abi.WAVE_HOST_INVALID_ARG
+        }
+        let rep = port_wave_abi.WaveHostRep.zero()
+        rep.tls3 = req.tls3
+        let rc = if op == port_wave_abi.WAVE_OP_MEM_PROBE_SUBPAGE {
+            let total = port_guest_mem.GuestMemSys.rd_u64(ctx + UNREG_OFF_LEN)
+            let ok = req.a0 >= ctx && req.a1 <= total && (req.a0 - ctx) <= (total - req.a1)
+            rep.r0 = if ok { 1u64 } else { 0u64 }
+            port_wave_abi.WAVE_HOST_OK
+        } else if op == port_wave_abi.WAVE_OP_HEAP_SIZE {
+            rep.r0 = std.u64.MAX
+            port_wave_abi.WAVE_HOST_OK
+        } else if op == port_wave_abi.WAVE_OP_HEAP_ALLOC {
+            let sz = (req.a2 + 15u64) & ~15u64
+            let ptr = port_guest_mem.GuestMemSys.rd_u64(ctx + UNREG_OFF_HEAP)
+            port_guest_mem.GuestMemSys.wr_u64(ctx + UNREG_OFF_HEAP, ptr + sz)
+            port_guest_mem.GuestMemSys.zero(ptr, sz)
+            rep.r0 = ptr
+            port_wave_abi.WAVE_HOST_OK
+        } else if op == port_wave_abi.WAVE_OP_HEAP_FREE {
+            rep.r0 = 1u64
+            port_wave_abi.WAVE_HOST_OK
+        } else if op == port_wave_abi.WAVE_OP_GDI32_OBJECT_OP && req.subop == 3u64 {
+            // `GetObjectW(hbm, 104, va)` returning a 32-byte `BITMAP` header for `0x55...0100`.
+            let hbm = req.a0
+            let va = req.a2
+            if hbm == 0x5500_0000_0000_0100u64 && req.a1 >= 32u64 && va != 0u64 {
+                port_guest_mem.GuestMemSys.zero(va, 32u64)
+                port_guest_mem.GuestMemSys.wr_u32(va + 4u64, 64u32)
+                port_guest_mem.GuestMemSys.wr_u32(va + 8u64, 32u32)
+                port_guest_mem.GuestMemSys.wr_u32(va + 12u64, 256u32)
+                port_guest_mem.GuestMemSys.wr_u16(va + 18u64, 32u16)
+                rep.r0 = 32u64
+                rep.tls3 = 999u64
+            } else {
+                rep.r0 = 0u64
+                rep.tls3 = 6u64
+            }
+            port_wave_abi.WAVE_HOST_OK
+        } else if op == port_wave_abi.WAVE_OP_USER32_CLASS_OP && req.subop == 4u64 {
+            let calls = port_guest_mem.GuestMemSys.rd_u64(ctx + UNREG_OFF_CALLS) + 1u64
+            port_guest_mem.GuestMemSys.wr_u64(ctx + UNREG_OFF_CALLS, calls)
+            port_guest_mem.GuestMemSys.wr_u64(ctx + UNREG_OFF_ARG0, req.a0)
+            port_guest_mem.GuestMemSys.wr_u64(ctx + UNREG_OFF_ARG1, req.a1)
+            let atom = port_guest_mem.GuestMemSys.rd_u64(ctx + UNREG_OFF_ATOM)
+            let inst = port_guest_mem.GuestMemSys.rd_u64(ctx + UNREG_OFF_INST)
+            rep.r0 = if req.a0 == atom && req.a1 == inst { 1u64 } else { 0u64 }
+            port_wave_abi.WAVE_HOST_OK
+        } else if op == port_wave_abi.WAVE_OP_DISPATCH_DLL_EXPORT {
+            let key_bytes = wb_read_bytes(req.in_ptr, req.in_len.to_u64()) ?? []
+            let key_s = (try std.text.from_utf8_slice(key_bytes.view_of())).ok() ?? ""
+            if key_s != "user32.dll\0GetClassInfoExW" {
+                port_wave_abi.WAVE_HOST_NOT_SUPPORTED
+            } else {
+                let name = wb_read_wstr_lossy(req.a2, 256u64) ?? ""
+                let raw = std.bytes.of_str(name)
+                let n = std.num.min(raw.len(), UNREG_NAME_CAP)
+                port_guest_mem.GuestMemSys.wr_u64(ctx + UNREG_OFF_NAME_LEN, n)
+                for i in 0u64..n {
+                    port_guest_mem.GuestMemSys.wr_u8(ctx + UNREG_OFF_NAME_BUF + i, raw[i])
+                }
+                if name == "NtCountedProbe" {
+                    let atom = port_guest_mem.GuestMemSys.rd_u64(ctx + UNREG_OFF_ATOM)
+                    let inst = port_guest_mem.GuestMemSys.rd_u64(ctx + UNREG_OFF_INST)
+                    let menu = port_guest_mem.GuestMemSys.rd_u64(ctx + UNREG_OFF_MENU)
+                    port_guest_mem.GuestMemSys.wr_u64(req.a3 + 24u64, inst)
+                    port_guest_mem.GuestMemSys.wr_u64(req.a3 + 56u64, menu)
+                    rep.r0 = atom
+                } else {
+                    rep.r0 = 0u64
+                }
+                port_wave_abi.WAVE_HOST_OK
+            }
+        } else {
+            port_wave_abi.WAVE_HOST_NOT_SUPPORTED
+        }
+        let _ = port_wave_abi.write_host_rep(rep_ptr, rep)
+        rc
+    }
+}
+
+priv fn read_unreg_seen_name(ctx: u64) -> str needs { port_guest_mem.GuestMemSys } {
+    let n = port_guest_mem.GuestMemSys.rd_u64(ctx + UNREG_OFF_NAME_LEN)
+    let raw = wb_read_bytes(ctx + UNREG_OFF_NAME_BUF, n) ?? []
+    (try std.text.from_utf8_slice(raw.view_of())).ok() ?? ""
+}
+
+priv fn write_counted_us(us_va: u64, byte_len: u16, cap: u16, buf_va: u64) needs { port_guest_mem.GuestMemSys } {
+    port_guest_mem.GuestMemSys.wr_u16(us_va, byte_len)
+    port_guest_mem.GuestMemSys.wr_u16(us_va + 2u64, cap)
+    port_guest_mem.GuestMemSys.wr_u32(us_va + 4u64, 0u32)
+    port_guest_mem.GuestMemSys.wr_u64(us_va + 8u64, buf_va)
+}
+
+test "wb_w2f_classes_unregister decodes counted UNICODE_STRING and forwards atom" {
+    provide { port_guest_mem.GuestMemSys, port_wave_abi.WaveHostSys, Win32uUnregTestSyms } {
+        let len = 65536u64
+        let base = (try port_guest_mem.vm_alloc(0u64, len, port_guest_mem.PROT_RW, false)).ok() ?? 0u64
+        assert base != 0u64
+        defer { let _ = (try port_guest_mem.vm_free(base, len)).is_ok() }
+        port_guest_mem.GuestMemSys.zero(base, len)
+
+        let h = create_impl()
+        assert h != 0u64
+        defer destroy_impl(h)
+        let .Some(sh) = port_wave_abi.shared_table_clone(h) else { assert false; return }
+        defer port_wave_abi.shared_table_release(move sh)
+
+        let inst = 0x0000_0001_4000_0000u64
+        let menu = 0x0000_0000_0000_1234u64
+        let atom = 0xC042u64
+        port_guest_mem.GuestMemSys.wr_u64(base + UNREG_OFF_LEN, len)
+        port_guest_mem.GuestMemSys.wr_u64(base + UNREG_OFF_HEAP, base + 0x1000u64)
+        port_guest_mem.GuestMemSys.wr_u64(base + UNREG_OFF_ATOM, atom)
+        port_guest_mem.GuestMemSys.wr_u64(base + UNREG_OFF_INST, inst)
+        port_guest_mem.GuestMemSys.wr_u64(base + UNREG_OFF_MENU, menu)
+
+        let prev_tls3 = port_guest_mem.GuestMemSys.tls_get(win32_rt_base.TLS_SLOT_LAST_ERROR)
+        defer port_guest_mem.GuestMemSys.tls_set(win32_rt_base.TLS_SLOT_LAST_ERROR, prev_tls3)
+        port_wave_abi.host_set_subpage_flag_ptr(0u64)
+        defer port_wave_abi.host_set_subpage_flag_ptr(0u64)
+        port_wave_abi.host_set_cb_cfn(.Some(Win32uUnregTestSyms.test_cb()))
+        defer port_wave_abi.host_set_cb_cfn(.None)
+        let prev_ctx = port_wave_abi.host_swap_ctx(base)
+        defer { let _ = port_wave_abi.host_swap_ctx(prev_ctx) }
+
+        // Trailing '!' is excluded by `Length = 28` (14 UTF-16 code units).
+        let cls_va = base + 0x40u64
+        let _ = win32_rt_base.write_wstr_u16(cls_va, 32u64, "NtCountedProbe!")?
+        let us_va = base + 0x100u64
+        write_counted_us(us_va, 28u16, 28u16, cls_va)
+        let menu_va = base + 0x120u64
+
+        assert wb_w2f_classes_unregister(sh, us_va, inst, menu_va) == 1i32
+        assert port_guest_mem.GuestMemSys.rd_u64(menu_va) == menu
+        assert read_unreg_seen_name(base) == "NtCountedProbe"
+        assert port_guest_mem.GuestMemSys.rd_u64(base + UNREG_OFF_CALLS) == 1u64
+        assert port_guest_mem.GuestMemSys.rd_u64(base + UNREG_OFF_ARG0) == atom
+        assert port_guest_mem.GuestMemSys.rd_u64(base + UNREG_OFF_ARG1) == inst
+
+        // Wrong instance fails with ERROR_CLASS_DOES_NOT_EXIST without calling UnregisterClassW.
+        assert wb_w2f_classes_unregister(sh, us_va, 0x0000_0002_0000_0000u64, 0u64) == 0i32
+        assert win32_rt_base.tls_get_last_error() == 1411u32
+        assert port_guest_mem.GuestMemSys.rd_u64(base + UNREG_OFF_CALLS) == 1u64
+
+        // Unmapped menu_va fails with ERROR_NOACCESS; null name_va fails with ERROR_INVALID_PARAMETER.
+        assert wb_w2f_classes_unregister(sh, us_va, inst, 0x1000u64) == 0i32
+        assert win32_rt_base.tls_get_last_error() == 998u32
+        assert wb_w2f_classes_unregister(sh, 0u64, inst, 0u64) == 0i32
+        assert win32_rt_base.tls_get_last_error() == 87u32
+
+        // Missing class (full 15 chars including '!') fails with ERROR_CLASS_DOES_NOT_EXIST.
+        write_counted_us(us_va, 30u16, 30u16, cls_va)
+        assert wb_w2f_classes_unregister(sh, us_va, inst, 0u64) == 0i32
+        assert win32_rt_base.tls_get_last_error() == 1411u32
+        assert port_guest_mem.GuestMemSys.rd_u64(base + UNREG_OFF_CALLS) == 1u64
+
+        // Route through `WaveWin32uCoreHost.classes_unregister` with null `menu_va`.
+        write_counted_us(us_va, 28u16, 28u16, cls_va)
+        provide { WaveWin32uCoreHost(sh.share()) } {
+            assert win32_win32u_core.Win32uCoreHost.classes_unregister(us_va, inst, 0u64) == 1i32
+        }
+        assert port_guest_mem.GuestMemSys.rd_u64(base + UNREG_OFF_CALLS) == 2u64
+
+        // `wb_v3_hydrate_ext_bitmap`: external UGA `0x55...` bitmap, stock 1x1 bitmap,
+        // unknown handle (stays invalid), already-valid internal bitmap, and `LastError` preservation.
+        win32_rt_base.tls_set_last_error(0x1234u32)
+        let s_ext = win32_gdi32_b.DcSnapshot { bitmap_handle: 0x5500_0000_0000_0100u64 }
+        wb_v3_hydrate_ext_bitmap(mut s_ext)
+        assert s_ext.bitmap_valid_write && s_ext.bitmap_w == 64i32 && s_ext.bitmap_h == 32i32
+        assert win32_rt_base.tls_get_last_error() == 0x1234u32
+
+        let s_stock = win32_gdi32_b.DcSnapshot { bitmap_handle: 0x0001_0115u64 }
+        wb_v3_hydrate_ext_bitmap(mut s_stock)
+        assert s_stock.bitmap_valid_write && s_stock.bitmap_w == 1i32 && s_stock.bitmap_h == 1i32
+        assert win32_rt_base.tls_get_last_error() == 0x1234u32
+
+        let s_bad = win32_gdi32_b.DcSnapshot { bitmap_handle: 0x5500_0000_0000_0999u64 }
+        wb_v3_hydrate_ext_bitmap(mut s_bad)
+        assert !s_bad.bitmap_valid_write && s_bad.bitmap_w == 0i32 && s_bad.bitmap_h == 0i32
+        assert win32_rt_base.tls_get_last_error() == 0x1234u32
+
+        let s_ok = win32_gdi32_b.DcSnapshot {
+            bitmap_handle: 0x5500_0000_0000_0100u64
+            bitmap_w: 12i32
+            bitmap_h: 9i32
+            bitmap_valid_write: true
+        }
+        wb_v3_hydrate_ext_bitmap(mut s_ok)
+        assert s_ok.bitmap_valid_write && s_ok.bitmap_w == 12i32 && s_ok.bitmap_h == 9i32
+    }
+}

@@ -834,6 +834,14 @@ test "uxtheme ext catalog ordinals forwards and shell misc disjointness" {
     assert is_dispatch_va(INTERNAL_OPEN_THEME_DATA_FOR_DPI_VA)
     assert is_dispatch_va(INTERNAL_OPEN_THEME_FILE_FROM_DATA_VA)
     assert is_dispatch_va(INTERNAL_CLOSE_THEME_DATA_VA)
+    assert is_dispatch_va(INTERNAL_OPEN_THEME_DATA_VA)
+    assert is_dispatch_va(INTERNAL_OPEN_THEME_DATA_EX_VA)
+    assert is_dispatch_va(INTERNAL_IS_THEME_ACTIVE_VA)
+    assert is_dispatch_va(INTERNAL_IS_APP_THEMED_VA)
+    assert is_dispatch_va(INTERNAL_SHOULD_APPS_USE_DARK_MODE_VA)
+    assert is_dispatch_va(INTERNAL_ALLOW_DARK_MODE_FOR_WINDOW_VA)
+    assert is_dispatch_va(INTERNAL_SET_PREFERRED_APP_MODE_VA)
+    assert is_dispatch_va(INTERNAL_FLUSH_MENU_THEMES_VA)
     assert export_name_by_id(98u32).is_none()
     assert export_token(98u32).is_none()
     assert ordinal_for_id(98u32).is_none()
@@ -1402,6 +1410,37 @@ test "uxtheme ext comctl compat track mouse task dialog and subclass" {
             assert t_call(mut st, "RemoveWindowSubclass", t_args3(hwnd, MOCK_CB_SC1, 1u64)) == 1u64
             assert (std.sync.Shared.with_mutex(mock) { s => s.windows.lookup(hwnd).map { move m => m.wndproc } }) == .Some(MOCK_ORIG_WNDPROC)
             forget_window(mut st, hwnd)
+        }
+    }
+}
+
+test "uxtheme ext internal bridge dispatch VAs" {
+    provide { port_guest_mem.GuestMemSys } {
+        let buf = t_alloc()
+        defer t_free(buf)
+        let mock = std.sync.Shared.new_mutex(MockState {})
+        defer std.sync.Shared.release_mutex(move mock)
+        let mref = std.sync.Shared.share(mock)
+        provide { MockUxHost(move mref) } {
+            let .Ok(st) = try new() else { assert false; return }
+            defer destroy_with_host(mut st)
+            let z = t_args0()
+            let hwnd = 0x1900u64
+            std.sync.Shared.with_mutex(mock) { mut s => mk_add_win(mut s, hwnd, MOCK_ORIG_WNDPROC) }
+            t_wr_wide_z(buf, "Button")
+            assert dispatch_va_with_host(mut st, INTERNAL_IS_THEME_ACTIVE_VA, z) == .Some(0u64)
+            assert dispatch_va_with_host(mut st, INTERNAL_IS_APP_THEMED_VA, z) == .Some(0u64)
+            assert dispatch_va_with_host(mut st, INTERNAL_OPEN_THEME_DATA_VA, t_args2(0u64, buf)) == .Some(0u64)
+            assert dispatch_va_with_host(mut st, INTERNAL_OPEN_THEME_DATA_EX_VA, t_args3(0u64, buf, 0u64)) == .Some(0u64)
+            assert dispatch_va_with_host(mut st, INTERNAL_SHOULD_APPS_USE_DARK_MODE_VA, z) == .Some(0u64)
+            assert dispatch_va_with_host(mut st, INTERNAL_ALLOW_DARK_MODE_FOR_WINDOW_VA, t_args2(hwnd, 1u64)) == .Some(1u64)
+            assert is_dark_mode_allowed_for_window(st, hwnd) == 1u8
+            assert dispatch_va_with_host(mut st, INTERNAL_ALLOW_DARK_MODE_FOR_WINDOW_VA, t_args2(hwnd, 0u64)) == .Some(1u64)
+            assert is_dark_mode_allowed_for_window(st, hwnd) == 0u8
+            assert dispatch_va_with_host(mut st, INTERNAL_SET_PREFERRED_APP_MODE_VA, t_args1(2u64)) == .Some(0u64)
+            assert st.preferred_app_mode == 2i32
+            assert dispatch_va_with_host(mut st, INTERNAL_SET_PREFERRED_APP_MODE_VA, t_args1(0u64)) == .Some(2u64)
+            assert dispatch_va_with_host(mut st, INTERNAL_FLUSH_MENU_THEMES_VA, z) == .Some(0u64)
         }
     }
 }

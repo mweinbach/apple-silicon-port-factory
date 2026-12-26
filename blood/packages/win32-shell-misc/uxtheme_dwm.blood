@@ -205,6 +205,14 @@ pub service UxthemeBridgeHook default UxthemeBridgeHook.Unavailable {
     fn open_theme_data_for_dpi(hwnd: u64, class_list_va: u64, dpi: u32) -> Option<u64>
     fn open_theme_file_from_data(h_theme: u64, ph_theme_file_va: u64) -> Option<i32>
     fn close_theme_data(h_theme: u64) -> Option<i32>
+    fn open_theme_data(hwnd: u64, class_list_va: u64) -> Option<u64>
+    fn open_theme_data_ex(hwnd: u64, class_list_va: u64, flags: u32) -> Option<u64>
+    fn is_theme_active() -> Option<i32>
+    fn is_app_themed() -> Option<i32>
+    fn should_apps_use_dark_mode() -> Option<u8>
+    fn allow_dark_mode_for_window(hwnd: u64, allow: bool) -> Option<u8>
+    fn set_preferred_app_mode(app_mode: i32) -> Option<i32>
+    fn flush_menu_themes() -> bool
 }
 
 /// Default fail-closed `UxthemeBridgeHook` declining delegation so the minimal
@@ -213,6 +221,59 @@ pub layer UxthemeBridgeHook.Unavailable: UxthemeBridgeHook {
     fn open_theme_data_for_dpi(_hwnd: u64, _class_list_va: u64, _dpi: u32) -> Option<u64> { .None }
     fn open_theme_file_from_data(_h_theme: u64, _ph_theme_file_va: u64) -> Option<i32> { .None }
     fn close_theme_data(_h_theme: u64) -> Option<i32> { .None }
+    fn open_theme_data(_hwnd: u64, _class_list_va: u64) -> Option<u64> { .None }
+    fn open_theme_data_ex(_hwnd: u64, _class_list_va: u64, _flags: u32) -> Option<u64> { .None }
+    fn is_theme_active() -> Option<i32> { .None }
+    fn is_app_themed() -> Option<i32> { .None }
+    fn should_apps_use_dark_mode() -> Option<u8> { .None }
+    fn allow_dark_mode_for_window(_hwnd: u64, _allow: bool) -> Option<u8> { .None }
+    fn set_preferred_app_mode(_app_mode: i32) -> Option<i32> { .None }
+    fn flush_menu_themes() -> bool { false }
+}
+
+/// `OpenThemeData` delegating first to `UxthemeBridgeHook`, falling back to
+/// `open_theme_data` when declined.
+pub fn open_theme_data_with_hook(
+    mut state: ShellMiscState,
+    hwnd: u64,
+    class_list_va: u64,
+) -> u64 needs { port_guest_mem.GuestMemSys, UxthemeBridgeHook } {
+    if UxthemeBridgeHook.open_theme_data(hwnd, class_list_va) is .Some(h) {
+        return h
+    }
+    open_theme_data(mut state, hwnd, class_list_va)
+}
+
+/// `OpenThemeDataEx` delegating first to `UxthemeBridgeHook`, falling back to
+/// `open_theme_data_ex` when declined.
+pub fn open_theme_data_ex_with_hook(
+    mut state: ShellMiscState,
+    hwnd: u64,
+    class_list_va: u64,
+    flags: u32,
+) -> u64 needs { port_guest_mem.GuestMemSys, UxthemeBridgeHook } {
+    if UxthemeBridgeHook.open_theme_data_ex(hwnd, class_list_va, flags) is .Some(h) {
+        return h
+    }
+    open_theme_data_ex(mut state, hwnd, class_list_va, flags)
+}
+
+/// `IsThemeActive` delegating first to `UxthemeBridgeHook`, falling back to
+/// `is_theme_active` when declined.
+pub fn is_theme_active_with_hook(state: ShellMiscState) -> i32 needs { UxthemeBridgeHook } {
+    if UxthemeBridgeHook.is_theme_active() is .Some(v) {
+        return v
+    }
+    is_theme_active(state)
+}
+
+/// `IsAppThemed` delegating first to `UxthemeBridgeHook`, falling back to
+/// `is_app_themed` when declined.
+pub fn is_app_themed_with_hook(state: ShellMiscState) -> i32 needs { UxthemeBridgeHook } {
+    if UxthemeBridgeHook.is_app_themed() is .Some(v) {
+        return v
+    }
+    is_app_themed(state)
 }
 
 /// `OpenThemeDataForDpi(HWND hwnd, LPCWSTR pszClassList, UINT dpi) -> HTHEME`.
@@ -356,6 +417,55 @@ pub fn set_preferred_app_mode(mut state: ShellMiscState, app_mode: i32) -> i32 {
 /// `FlushMenuThemes()` (`uxtheme.dll` ordinal `136`).
 pub fn flush_menu_themes(mut state: ShellMiscState) {
     state.menu_theme_flush_count += 1
+}
+
+/// `ShouldAppsUseDarkMode` (`#132`) delegating first to `UxthemeBridgeHook`,
+/// falling back to `should_apps_use_dark_mode` when declined.
+pub fn should_apps_use_dark_mode_with_hook(state: ShellMiscState) -> u8 needs { UxthemeBridgeHook } {
+    if UxthemeBridgeHook.should_apps_use_dark_mode() is .Some(v) {
+        return v
+    }
+    should_apps_use_dark_mode(state)
+}
+
+/// `AllowDarkModeForWindow` (`#133`) delegating first to `UxthemeBridgeHook`,
+/// falling back to `allow_dark_mode_for_window` when declined.
+pub fn allow_dark_mode_for_window_with_hook(
+    mut state: ShellMiscState,
+    hwnd: u64,
+    allow: bool,
+) -> u8 needs { UxthemeBridgeHook } {
+    if UxthemeBridgeHook.allow_dark_mode_for_window(hwnd, allow) is .Some(v) {
+        return v
+    }
+    allow_dark_mode_for_window(mut state, hwnd, allow)
+}
+
+/// `SetPreferredAppMode` (`#135`) keeping `state.preferred_app_mode` mirrored
+/// for read-only out-of-range queries (e.g. `-1` from `win32-shard-user32` so
+/// it never re-enters `win32-uxtheme-ext`) and delegating valid `0..4` updates
+/// to `UxthemeBridgeHook`.
+pub fn set_preferred_app_mode_with_hook(
+    mut state: ShellMiscState,
+    app_mode: i32,
+) -> i32 needs { UxthemeBridgeHook } {
+    let prev = state.preferred_app_mode
+    if app_mode >= PREFERRED_APP_MODE_DEFAULT && app_mode < PREFERRED_APP_MODE_MAX {
+        state.preferred_app_mode = app_mode
+        if UxthemeBridgeHook.set_preferred_app_mode(app_mode) is .Some(v) {
+            return v
+        }
+    }
+    prev
+}
+
+/// `FlushMenuThemes` (`#136`) delegating first to `UxthemeBridgeHook`, falling
+/// back to `flush_menu_themes` when declined.
+pub fn flush_menu_themes_with_hook(mut state: ShellMiscState) needs { UxthemeBridgeHook } {
+    if UxthemeBridgeHook.flush_menu_themes() {
+        return
+    }
+    flush_menu_themes(mut state)
 }
 
 // ---------------------------------------------------------------------------
