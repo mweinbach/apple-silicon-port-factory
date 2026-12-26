@@ -53,13 +53,20 @@ priv layer WaveWin32uCHost(
     fn iam_access(caller_tid: u32) -> Option<win32_win32u_c.IamAccessSnap> {
         let s = sib_e_iam_snap(sh, caller_tid)
         if !s.0 && !s.1 { return .None }
-        .Some(win32_win32u_c.IamAccessSnap { owner_tid: caller_tid, has_callout: s.5, callout_generation: s.4 })
+        let owner = sib_e_iam_meta(sh).0
+        .Some(win32_win32u_c.IamAccessSnap {
+            owner_tid: if owner != 0u32 { owner } else { caller_tid },
+            has_callout: s.5,
+            callout_generation: s.4,
+        })
     } // live
     fn iam_is_eligible_shell_window(hwnd: u64) -> bool { wb3d_iam_is_eligible_shell_window(hwnd) } // live
     fn imm_is_enabled() -> bool { sib_f_imm_enabled(sh) } // live
     fn station_on_input_desktop() -> bool { wb_is_interactive() } // live
     fn station_same_desktop(tid_a: u32, tid_b: u32) -> bool { wb_same_desktop(tid_a, tid_b) } // live
-    fn station_open_and_close_desktop(_st: str, desktop: str) -> i32 { wb_open_close_desktop(desktop) } // live
+    fn station_open_and_close_desktop(st: str, desktop: str) -> i32 {
+        if st.is_empty() { wb_open_close_desktop(desktop) } else { wbw3b_open_close_desktop(st, desktop) }
+    } // live
     fn get_process_window_station() -> u64 {
         wb_fwd(port_wave_abi.WAVE_OP_USER32_DESKTOP_SESSION, 1u64, []) ?? 0u64
     } // live
@@ -151,7 +158,7 @@ priv layer WaveWin32uCHost(
     } // live
     fn dialog_proc_alias(hwnd: u64, pv: u64, ta: bool, id: bool) -> u64 { wb3d_dialog_proc_alias(hwnd, pv, ta, id) } // live
 
-    fn cursor_is_valid(hcur: u64) -> bool { wb_cursor_icon_info(hcur).is_some() } // live
+    fn cursor_is_valid(hcur: u64) -> bool { wbw3b_cursor_is_valid(hcur) } // live
     fn cursor_get_current() -> u64 { wb_call("user32.dll", "GetCursor", []) ?? 0u64 } // live
     fn cursor_get_frame_info(hc: u64, st: u32, rv: u64, sv: u64) -> u64 { wb3d_cursor_get_frame_info(hc, st, rv, sv) } // live
     fn cursor_icon_dimensions(h: u64) -> Option<(u32, u32)> { wb_cursor_icon_dims(h) } // live
@@ -163,7 +170,7 @@ priv layer WaveWin32uCHost(
     fn cursor_forget_image(h: u64) { wb3d_cursor_forget_image(h) } // live
     fn cursor_image_origin(h: u64) -> Option<win32_win32u_c.IconOrigin> { wb3d_cursor_image_origin(h) } // live
     fn cursor_get_icon_info(handle: u64, out_va: u64) -> i32 {
-        wb_i32(wb_call("user32.dll", "GetIconInfo", [handle, out_va]) ?? 0u64)
+        wbw3b_cursor_get_icon_info(handle, out_va)
     } // live
     fn cursor_set_contents(h: u64, iv: u64) -> i32 { wb3d_cursor_set_contents(h, iv) } // live
 
@@ -413,7 +420,7 @@ priv fn wb_call_win32u(op: win32_win32u_d.Win32uCallOp, hwnd: u64, param: u64) -
         .ShowOwnedPopups => wb_call("user32.dll", "ShowOwnedPopups", [hwnd, param]) ?? 0u64
         .SwitchToThisWindow => wb_call("user32.dll", "SwitchToThisWindow", [hwnd, param]) ?? 0u64
         .ValidateRgn => wb_call("user32.dll", "ValidateRgn", [hwnd, param]) ?? 0u64
-        .EnableWindow => wb_fwd(port_wave_abi.WAVE_OP_USER32_WINDOW_MUTATE, 11u64, [hwnd, param]) ?? 0u64
+        .EnableWindow => wbw3b_enable_window(hwnd, param)
         .UpdateClientRect => wb_fwd(port_wave_abi.WAVE_OP_USER32_WINDOW_MUTATE, 12u64, [hwnd, 0u64, 1u64]) ?? 0u64
     }
 }
@@ -660,7 +667,8 @@ priv layer WaveWin32uDHost(
     fn flip_set_max_backchannel_queue_depth(fh: u64, md: u32) -> i32 { wb3d_flip_set_max_backchannel_queue_depth(sh, fh, md) } // live
     fn iam_access(tid: u32) -> win32_win32u_d.HostIamAccess {
         let s = sib_e_iam_snap(sh, tid)
-        win32_win32u_d.HostIamAccess { granted: s.0, desktop_gen: s.2, behavior_mask: 0u32 }
+        let beh = sib_e_iam_meta(sh).1
+        win32_win32u_d.HostIamAccess { granted: s.0, desktop_gen: s.2, behavior_mask: beh }
     } // live
     fn swm_sizing_callout(caller_tid: u32) -> win32_win32u_d.HostSizingCallout {
         let .Some(sc) = sib_e_iam_sizing(sh, caller_tid) else { return win32_win32u_d.HostSizingCallout.default() }

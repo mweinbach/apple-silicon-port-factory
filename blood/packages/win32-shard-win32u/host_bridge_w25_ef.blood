@@ -31,8 +31,6 @@ priv const WB3E_COMP_WAIT_MS: u64 = 2000u64
 priv const WB3E_RIDI_PREPARSEDDATA: u64 = 0x2000_0005u64
 priv const WB3E_RIDI_DEVICEINFO: u64 = 0x2000_000Bu64
 priv const WB3E_RIM_TYPEHID: u32 = 2u32
-priv const WB3E_HWND_BROADCAST: u64 = 0xFFFFu64
-priv const WB3E_WM_SETTINGCHANGE: u64 = 0x001Au64
 priv const WB3E_FILE_MAP_WRITE: u64 = 2u64
 
 // ---------------------------------------------------------------------------
@@ -227,6 +225,7 @@ priv fn wb3e_has_capability(cap_name: str) -> bool needs {
     port_wave_abi.WaveHostSys,
 } {
     if cap_name.is_empty() || cap_name.len() > WB3E_MAX_CAP_NAME { return false }
+    if wbw3b_capability_check(cap_name) is .Some(res) { return res.ok() ?? false }
     let raw = std.bytes.of_str(cap_name)
     let rep = port_wave_abi.WaveHostRep.zero()
     let empty: [u64; 0] = []
@@ -261,7 +260,7 @@ priv fn wb3e_window_min_pos(hwnd: u64) -> Option<win32_win32u_e.Point> needs {
     if wb3e_comp_call(0xA6u64, 0u16, [hwnd], mut rep) != port_wave_abi.WAVE_HOST_OK
         || rep.r0 == 0u64
     {
-        return .None
+        return wbw3b_window_min_pos(hwnd)
     }
     .Some(win32_win32u_e.Point { x: wb3e_lo32_i(rep.r1), y: wb3e_hi32_i(rep.r1) })
 }

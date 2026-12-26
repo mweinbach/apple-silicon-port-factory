@@ -960,6 +960,24 @@ priv fn sib_e_iam_snap(sh: std.sync.Shared<port_wave_abi.ShardPkgTable>, tid: u3
     }
 }
 
+priv fn sib_e_iam_meta(sh: std.sync.Shared<port_wave_abi.ShardPkgTable>) -> (u32, u32) needs {
+    port_guest_mem.GuestMemSys,
+} {
+    sh.with { tbl =>
+        match tbl.claim<Vec<win32_win32u_e.Win32uEState>>(SLOT_WIN32U_E, WB_SIB_TIMEOUT_NS) {
+            .Claimed { lease, value } => {
+                let r = if !value.is_empty() {
+                    let s = value[0]
+                    (win32_win32u_e.iam_owner_tid(s), win32_win32u_e.iam_swm_behavior(s))
+                } else { (0u32, 0u32) }
+                tbl.release<Vec<win32_win32u_e.Win32uEState>>(SLOT_WIN32U_E, move lease, move value)
+                r
+            }
+            .Invalid | .Reentrant | .Contended => (0u32, 0u32)
+        }
+    }
+}
+
 priv fn sib_e_iam_same_track(
     sh: std.sync.Shared<port_wave_abi.ShardPkgTable>,
     tid: u32, dg: u64, hwnd: u64, cg: u64, beh: u32,
@@ -1040,7 +1058,7 @@ priv fn sib_f_imm_enabled(sh: std.sync.Shared<port_wave_abi.ShardPkgTable>) -> b
     sh.with { tbl =>
         match tbl.claim<Vec<win32_win32u_f.Win32uFState>>(SLOT_WIN32U_F, WB_SIB_TIMEOUT_NS) {
             .Claimed { lease, value } => {
-                let r = !value.is_empty() && win32_win32u_f.is_imm_enabled(value[0])
+                let r = if value.is_empty() { true } else { win32_win32u_f.is_imm_enabled(value[0]) }
                 tbl.release<Vec<win32_win32u_f.Win32uFState>>(SLOT_WIN32U_F, move lease, move value)
                 r
             }

@@ -257,6 +257,7 @@ priv fn wb3d_capability_check(name: str) -> Result<bool, i32> needs {
     }
     let saved = win32_rt_base.tls_get_last_error()
     defer win32_rt_base.tls_set_last_error(saved)
+    if wbw3b_capability_check(name) is .Some(res) { return res }
     let rep = port_wave_abi.WaveHostRep.zero()
     let ea: [u64; 0] = []
     let rc = wb3d_op_call(port_wave_abi.WAVE_OP_SEC_TOKEN_INFO, 12u64, 0u16, ea, raw.view_of(), mut rep)
@@ -353,7 +354,7 @@ priv fn wb3d_window_hung_from_ghost(hwnd: u64) -> u64 needs {
     port_guest_mem.GuestMemSys,
     port_wave_abi.WaveHostSys,
 } {
-    wb3d_comp_u64(0x97u64, [hwnd]) ?? 0u64
+    wbw3b_live_pair(hwnd, wb3d_comp_u64(0x97u64, [hwnd]) ?? 0u64)
 }
 
 priv fn wb3d_window_thread_in_move_size(tid: u32) -> bool needs {
@@ -475,6 +476,12 @@ priv fn wb3d_window_register_ghost(hwnd_frost: u64, hwnd: u64) -> i32 needs {
     if !wb_is_window(hwnd_frost) || !wb_is_window(hwnd) {
         return wb3d_fail_le_i32(WB3D_ERR_INVALID_WINDOW)
     }
+    if hwnd_frost == hwnd {
+        return wb3d_fail_le_i32(WB_ERR_INVALID_PARAMETER)
+    }
+    if wbw3b_is_ghosting_disabled() {
+        return wb3d_fail_le_i32(WB_ERR_ACCESS_DENIED)
+    }
     if (wb3d_comp_u64(0x95u64, [hwnd_frost, hwnd]) ?? 0u64) != 0u64 { 1i32 } else { 0i32 }
 }
 
@@ -554,7 +561,9 @@ priv fn wb3d_cursor_reserve_image() -> u64 needs {
     port_guest_mem.GuestMemSys,
     port_wave_abi.WaveHostSys,
 } {
-    wb3d_comp_u64(0x01u64, [0u64]) ?? 0u64
+    let h = wb3d_comp_u64(0x01u64, [0u64]) ?? 0u64
+    if h != 0u64 { wbw3b_cursor_mark_owned(h) }
+    h
 }
 
 priv fn wb3d_cursor_prepare_image(info: win32_win32u_c.IconInfo, w: u32, h: u32, alpha: u64) -> Option<u64> needs {
@@ -572,6 +581,7 @@ priv fn wb3d_cursor_prepare_image(info: win32_win32u_c.IconInfo, w: u32, h: u32,
     let rep = port_wave_abi.WaveHostRep.zero()
     let ei: [u8; 0] = []
     if wb3d_comp_call(0x02u64, 0u16, args, ei, mut rep) == port_wave_abi.WAVE_HOST_OK && rep.r0 != 0u64 {
+        wbw3b_cursor_prep_set(rep.r1, info)
         .Some(rep.r1)
     } else {
         .None
@@ -582,7 +592,9 @@ priv fn wb3d_cursor_clone_prepared(prepared_id: u64) -> u64 needs {
     port_guest_mem.GuestMemSys,
     port_wave_abi.WaveHostSys,
 } {
-    wb3d_comp_u64(0x03u64, [prepared_id]) ?? 0u64
+    let nid = wb3d_comp_u64(0x03u64, [prepared_id]) ?? 0u64
+    if nid != 0u64 { wbw3b_cursor_prep_clone(prepared_id, nid) }
+    nid
 }
 
 priv fn wb3d_cursor_discard_prepared(prepared_id: u64) needs {
@@ -590,6 +602,7 @@ priv fn wb3d_cursor_discard_prepared(prepared_id: u64) needs {
     port_wave_abi.WaveHostSys,
 } {
     let _ = wb3d_comp_u64(0x04u64, [prepared_id])
+    wbw3b_cursor_prep_del(prepared_id)
 }
 
 priv fn wb3d_cursor_install_image_at(
@@ -604,6 +617,7 @@ priv fn wb3d_cursor_install_image_at(
     }
     let rep = port_wave_abi.WaveHostRep.zero()
     let _ = wb3d_comp_call(0x05u64, 0u16, [handle, prepared_id, wb3d_bool_u64(shared)], payload.view_of(), mut rep)
+    wbw3b_cursor_install(handle, prepared_id)
 }
 
 priv fn wb3d_cursor_forget_image(handle: u64) needs {
@@ -611,6 +625,7 @@ priv fn wb3d_cursor_forget_image(handle: u64) needs {
     port_wave_abi.WaveHostSys,
 } {
     let _ = wb3d_comp_u64(0x06u64, [handle])
+    wbw3b_cursor_forget(handle)
 }
 
 priv fn wb3d_cursor_image_origin(handle: u64) -> Option<win32_win32u_c.IconOrigin> needs {
@@ -628,7 +643,9 @@ priv fn wb3d_cursor_set_contents(handle: u64, icon_info_va: u64) -> i32 needs {
     port_guest_mem.GuestMemSys,
     port_wave_abi.WaveHostSys,
 } {
-    wb_i32(wb3d_comp_u64(0x08u64, [handle, icon_info_va]) ?? 0u64)
+    let r = wb_i32(wb3d_comp_u64(0x08u64, [handle, icon_info_va]) ?? 0u64)
+    if r != 0i32 { wbw3b_cursor_note_contents(handle, icon_info_va) }
+    r
 }
 
 // ---------------------------------------------------------------------------
@@ -835,7 +852,13 @@ priv fn wb3d_input_enable_gdi_scaled_dpi(hwnd: u64, enable: i32) -> i32 needs {
     port_wave_abi.WaveHostSys,
 } {
     if !wb_is_window(hwnd) { return wb3d_fail_le_i32(WB3D_ERR_INVALID_WINDOW) }
-    if (wb3d_comp_u64(0x72u64, [hwnd, wb3d_bool_u64(enable != 0i32)]) ?? 0u64) != 0u64 { 1i32 } else { 0i32 }
+    let r = wb_i32(wbw3b_call_ord("user32.dll", 2709u16, [hwnd, wb_i32_u64(enable)]) ?? 0u64)
+    if r != 0i32 {
+        let saved = win32_rt_base.tls_get_last_error()
+        let _ = wb3d_comp_u64(0x72u64, [hwnd, wb3d_bool_u64(enable != 0i32)])
+        win32_rt_base.tls_set_last_error(saved)
+    }
+    r
 }
 
 priv fn wb3d_input_set_wheel_routing_mode(mode: u32) -> i32 needs {

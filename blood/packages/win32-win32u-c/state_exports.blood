@@ -80,11 +80,24 @@ priv fn fn_nt_user_query_window(hwnd: u64, class_id: u32) -> u64 needs { Win32uC
 }
 
 priv fn fn_nt_user_get_cursor_frame_info(
+    state: Win32uCState,
     cursor_handle: u64,
     step: u32,
     rate_va: u64,
     steps_va: u64,
-) -> u64 needs { Win32uCHost } {
+) -> u64 needs { port_guest_mem.GuestMemSys, Win32uCHost } {
+    if icons_animated_frame(state, cursor_handle, step) is .Some((frame, rate, total)) {
+        if frame == 0u64 { return 0u64 }
+        if (rate_va != 0u64 && !valid_buf(rate_va, 1u64, 4u64, true))
+            || (steps_va != 0u64 && !valid_buf(steps_va, 1u64, 4u64, true))
+        {
+            set_last_error(ERR_NOACCESS)
+            return 0u64
+        }
+        if rate_va != 0u64 { let _ = wr_u32(rate_va, rate) }
+        if steps_va != 0u64 { let _ = wr_u32(steps_va, total) }
+        return frame
+    }
     Win32uCHost.cursor_get_frame_info(cursor_handle, step, rate_va, steps_va)
 }
 

@@ -34,7 +34,14 @@ priv fn wb_call_ext(
     port_wave_abi.WaveHostSys,
 } {
     match dll {
-        .User32 => wb_call("user32.dll", sym, args)
+        .User32 => {
+            if sym == "DestroyCursor" {
+                if wbw3b_sib_c_icons_release(sh, wb_arg(args, 0u64)) is .Some(ok) {
+                    return .Some(if ok { 1u64 } else { 0u64 })
+                }
+            }
+            wb_call("user32.dll", sym, args)
+        }
         .Gdi32 => wb_call("gdi32.dll", sym, args)
         .Imm32 => wb_call("imm32.dll", sym, args)
         .Kernel32 => wb_call("kernel32.dll", sym, args)
@@ -61,6 +68,22 @@ priv fn wb_call_ext(
                     wb_fwd(port_wave_abi.WAVE_OP_USER32_WINDOW_MUTATE, sub, [wb_arg(args, 0u64), wb_arg(args, 1u64), wb_arg(args, 2u64)])
                 }
                 "nt_display_config_get_device_info" => wb_nt_display_config_get_info(wb_arg(args, 0u64))
+                "map_points_dpi" => .Some(wbw3b_map_points_dpi(
+                    wb_arg(args, 0u64), wb_arg(args, 1u64), wb_arg(args, 2u64),
+                    wb_u32(wb_arg(args, 3u64)), wb_u32(wb_arg(args, 4u64)),
+                ))
+                "NtUserSetUserObjectCapability" => wb_call("user32.dll", "SetUserObjectCapability", [
+                    wb_arg(args, 0u64), wb_arg(args, 1u64), wb_arg(args, 2u64), wb_arg(args, 3u64),
+                ])
+                "NtUserSetWindowMessageCapability" => wb_call("user32.dll", "SetWindowMessageCapability", [
+                    wb_arg(args, 0u64), wb_arg(args, 1u64), wb_arg(args, 2u64), wb_arg(args, 3u64),
+                ])
+                "enable_child_window_dpi_message" => wbw3b_call_ord(
+                    "user32.dll", 2704u16, [wb_arg(args, 0u64), wb_arg(args, 1u64)],
+                )
+                "is_child_window_dpi_message_enabled" => wbw3b_call_ord(
+                    "user32.dll", 2705u16, [wb_arg(args, 0u64)],
+                )
                 _ => .None
             }
         }
@@ -271,8 +294,8 @@ priv layer WaveWin32uCoreHost(
         let p = wb_fwd(port_wave_abi.WAVE_OP_USER32_WINDOW_QUERY, sub, [hwnd, wb_i32_u64(-4i32)]) ?? 0u64
         if p != 0u64 { .Some(p) } else { .None }
     } // live
-    fn icons_get_info(icon: u64, iv: u64, _mv: u64, _rv: u64) -> i32 { wb_w2f_icons_get_info(icon, iv) } // live
-    fn icons_reserve(is_icon: bool) -> u64 { wb3c_icons_reserve(is_icon) } // live
+    fn icons_get_info(icon: u64, iv: u64, mv: u64, rv: u64) -> i32 { wbw3b_sib_c_icons_get_info(sh, icon, iv, mv, rv) } // live
+    fn icons_reserve(is_icon: bool) -> u64 { wbw3b_sib_c_icons_reserve(sh, is_icon) } // live
     fn sibling_nt_gdi_init() -> i32 { wb_i32(wb_call("win32u.dll", "NtGdiInit", []) ?? 0u64) } // live
     fn composition_channel_batch_id(channel: u32) -> Option<u32> { sib_f_channel_batch_id(sh, channel) } // live
     fn focus301_video_overlay_active(hwnd: u64) -> bool { wb3c_focus301_video_overlay_active(hwnd) } // live
@@ -411,6 +434,14 @@ priv fn wb_call_user(
         .WindowInputContext => wb_call("imm32.dll", "ImmGetContext", [a0]) ?? 0u64
         .ImmNotifyIME => wb_call("imm32.dll", "ImmNotifyIME", [a0, a1, a2, a3]) ?? 0u64
         .ImmGetDefaultIMEWnd => wb_call("imm32.dll", "ImmGetDefaultIMEWnd", [a0]) ?? 0u64
+        .IsNonClientDpiScalingEnabled => wbw3b_call_ord("user32.dll", 2703u16, [a0]) ?? 0u64
+        .IsWindowBroadcastingDpiToChildren => wbw3b_call_ord("user32.dll", 2706u16, [a0]) ?? 0u64
+        .IsWindowGDIScaledDpiMessageEnabled => wbw3b_call_ord("user32.dll", 2710u16, [a0]) ?? 0u64
+        .SetChildWindowNoActivate => wbw3b_call_ord("user32.dll", 2005u16, [a0]) ?? 0u64
+        .IsThreadMessageQueueAttached => wb_i32_u64(wb_w2f_queue_attached(wb_u32(a0)))
+        .RegisterGhostWindow => wb_i32_u64(wb3d_window_register_ghost(a0, a1))
+        .HungWindowFromGhost => wb3d_window_hung_from_ghost(a0)
+        .SetImeHotKey => wbw3b_set_ime_hot_key(a0, a1, a2, a3, a4)
         _ => {
             let _ = a5
             0u64

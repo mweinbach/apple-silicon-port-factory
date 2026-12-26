@@ -152,6 +152,10 @@ priv fn wb3e_window_snap(hwnd: u64) -> Option<win32_win32u_f.WindowSnap> needs {
             out.ime_show_notified = (fl & 4096u32) != 0u32
         }
     }
+    if out.extra_len == 0u64 {
+        let cls_extra = wbw3b_extra_len(hwnd)
+        if cls_extra != 0u64 { out.extra_len = cls_extra }
+    }
     .Some(move out)
 }
 
@@ -282,13 +286,7 @@ priv fn wb3e_notify_setting_change(spi_action: u32) needs {
     port_guest_mem.GuestMemSys,
     port_wave_abi.WaveHostSys,
 } {
-    let saved = win32_rt_base.tls_get_last_error()
-    defer win32_rt_base.tls_set_last_error(saved)
-    let _ = wb_call(
-        "user32.dll",
-        "SendNotifyMessageW",
-        [WB3E_HWND_BROADCAST, WB3E_WM_SETTINGCHANGE, spi_action.to_u64(), 0u64],
-    )
+    wbw3b_notify_setting_change(spi_action)
 }
 
 priv fn wb3e_coremsg_dispatcher_action(action: win32_win32u_f.DispatcherAction) -> bool needs {

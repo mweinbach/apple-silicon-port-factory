@@ -59,7 +59,7 @@ priv layer WaveWin32uEHost(
     } // live
     fn window_set_internal_text(hwnd: u64, units: [u16]) { wb_set_win_text_u16(hwnd, units) } // live
     fn window_get_class_long_ptr_w(hwnd: u64, index: i32) -> u64 {
-        wb_call("user32.dll", "GetClassLongPtrW", [hwnd, wb_i32_u64(index)]) ?? 0u64
+        wbw3b_class_long_ptr_w(hwnd, index)
     } // live
     fn window_from_point(pt: win32_win32u_e.Point) -> u64 {
         wb_fwd(port_wave_abi.WAVE_OP_USER32_WINDOW_QUERY, 19u64, [wb_pack_pt(pt.x, pt.y)]) ?? 0u64
@@ -74,7 +74,7 @@ priv layer WaveWin32uEHost(
     fn window_get_shell() -> u64 { wb_call("user32.dll", "GetShellWindow", []) ?? 0u64 } // live
     fn window_set_filter_disabled(d: bool) { let _ = wb_shared_reg_le(WB_SHK_W2F_WIN_FILTER_OFF, 0u64, if d { 1u64 } else { 0u64 }, 0u64) } // live
     fn window_set_uiaccess_zorder(e: bool) { let _ = wb_shared_reg_le(WB_SHK_W2F_UIACCESS_Z, 0u64, if e { 1u64 } else { 0u64 }, 0u64) } // live
-    fn window_ghost_from_hung(hwnd: u64) -> u64 { wb3e_comp_u64(0x96u64, 0u16, [hwnd]) } // live
+    fn window_ghost_from_hung(hwnd: u64) -> u64 { wbw3b_live_pair(hwnd, wb3e_comp_u64(0x96u64, 0u16, [hwnd])) } // live
     fn window_get_dc(hwnd: u64) -> u64 { wb_fwd(port_wave_abi.WAVE_OP_GDI32_DC_OP, 0u64, [hwnd]) ?? 0u64 } // live
     fn window_release_dc(hwnd: u64, hdc: u64) -> i32 {
         wb_i32(wb_fwd(port_wave_abi.WAVE_OP_GDI32_DC_OP, 1u64, [hwnd, hdc]) ?? 0u64)
@@ -107,9 +107,8 @@ priv layer WaveWin32uEHost(
     fn get_active_window() -> u64 { wb_fwd(port_wave_abi.WAVE_OP_USER32_WINDOW_QUERY, 16u64, []) ?? 0u64 } // live
     fn get_focus_window() -> u64 { wb_fwd(port_wave_abi.WAVE_OP_USER32_WINDOW_QUERY, 15u64, []) ?? 0u64 } // live
     fn get_capture_window() -> u64 { wb_call("user32.dll", "GetCapture", []) ?? 0u64 } // live
-    fn set_active_window(hwnd: u64, _mouse: bool) {
-        let _ = wb_fwd(port_wave_abi.WAVE_OP_USER32_WINDOW_MUTATE, 8u64, [hwnd])
-        let _ = wb_call("user32.dll", "SetActiveWindow", [hwnd])
+    fn set_active_window(hwnd: u64, mouse: bool) {
+        wbw3b_set_active_window(hwnd, mouse)
     } // live
     fn set_focus_window(hwnd: u64) { let _ = wb_fwd(port_wave_abi.WAVE_OP_USER32_WINDOW_MUTATE, 7u64, [hwnd]) } // live
     fn zap_active_and_focus() {
@@ -181,7 +180,7 @@ priv layer WaveWin32uEHost(
     fn cursor_effective(raw: u64, visible: bool) -> u64 { wb3e_cursor_effective(raw, visible) } // live
     fn cursor_duplication() -> Option<win32_win32u_e.DuplicationCursor> { wb3e_cursor_duplication() } // live
     fn cursor_icon_frame(h: u64) -> Option<win32_win32u_e.IconFrameData> { wb3e_cursor_icon_frame(h) } // live
-    fn cursor_is_valid(handle: u64) -> bool { wb_cursor_icon_info(handle).is_some() } // live
+    fn cursor_is_valid(handle: u64) -> bool { wbw3b_cursor_is_valid(handle) } // live
     fn cursor_dimensions(h: u64) -> Option<(u32, u32)> { wb_cursor_icon_dims(h) } // live
     fn cursor_get_icon_info(handle: u64) -> Option<win32_win32u_e.HostIconInfo> {
         let .Some(i) = wb_cursor_icon_info(handle) else { return .None }
@@ -189,14 +188,14 @@ priv layer WaveWin32uEHost(
             f_icon: i.0, x_hotspot: i.1, y_hotspot: i.2, hbm_mask: i.3, hbm_color: i.4,
         })
     } // live
-    fn icons_reserve(is_icon: bool) -> u64 { wb3e_comp_u64(0x01u64, 0u16, [if is_icon { 1u64 } else { 0u64 }]) } // live
+    fn icons_reserve(is_icon: bool) -> u64 { wbw3b_sib_c_icons_reserve(sh, is_icon) } // live
     fn icons_step(handle: u64, step: u32) -> u64 { sib_c_icon_step(sh, handle, step) } // live
     fn icons_is_animation_frame(handle: u64) -> bool { sib_c_icon_is_anim(sh, handle) } // live
     fn icons_install(
         hc: u64, hm: bool, mu: [u16], ri: bool, rn: u16, ru: [u16], fl: u32, st: u32,
         fr: [win32_win32u_e.CursorInstallFrame], dl: u32, sq: [u32], rt: [u32], rk: u64,
         ii: bool, ia: bool,
-    ) -> Result<(), u32> { wb3e_icons_install(hc, hm, mu, ri, rn, ru, fl, st, fr, dl, sq, rt, rk, ii, ia) } // live
+    ) -> Result<(), u32> { wbw3b_sib_c_icons_install(sh, hc, hm, mu, ri, rn, ru, fl, st, fr, dl, sq, rt, rk, ii, ia) } // live
 
     fn system_dpi() -> u32 { wb_display_dpi() } // live
     fn get_dpi_for_system() -> u32 { wb_u32(wb_call("user32.dll", "GetDpiForSystem", []) ?? 0u64) } // live
@@ -337,7 +336,7 @@ priv layer WaveWin32uEHost(
     fn dwm_composition_enabled() -> bool { wb_dwm_enabled() ?? false } // live
     fn dwm_get_window_attribute_u32(hwnd: u64, attr: u32) -> Result<u32, u32> { wb_dwm_attr_u32(hwnd, attr) } // live
     fn dwm_get_accent(hwnd: u64) -> Option<[u32; 4]> { wb_w2f_dwm_get_accent_opt(hwnd) } // live
-    fn dwm_video_overlay_active(hwnd: u64) -> bool { wb3e_comp_bool(0x36u64, 0u16, [hwnd]) } // live
+    fn dwm_video_overlay_active(hwnd: u64) -> bool { wbw3b_video_overlay_active(hwnd) } // live
     fn dwm_source_on_live_monitor(src: win32_win32u_e.Rect) -> bool { wb_dwm_src_on_live_monitor(src) } // live
     fn dwm_valid_thumb_region(dst: win32_win32u_e.Rect) -> bool { wb3e_dwm_valid_thumb_region(dst) } // live
     fn dwm_remove_desktop_thumbnail(hwnd: u64) -> Result<(), win32_win32u_e.DesktopThumbError> { wb3e_dwm_remove_desktop_thumbnail(hwnd) } // live

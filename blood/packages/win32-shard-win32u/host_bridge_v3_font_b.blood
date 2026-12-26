@@ -290,12 +290,13 @@ priv fn wb_v3_b_dc_snapshot(
     let dh = wb_i32(wb_fwd(port_wave_abi.WAVE_OP_GDI32_DC_OP, 4u64, [hdc, 10u64]) ?? 0u64)
     let mw = wb_i32(wb_fwd(port_wave_abi.WAVE_OP_GDI32_DC_OP, 4u64, [hdc, 4u64]) ?? 0u64)
     let mh = wb_i32(wb_fwd(port_wave_abi.WAVE_OP_GDI32_DC_OP, 4u64, [hdc, 6u64]) ?? 0u64)
-    let tc = wb_u32(wb_call("gdi32.dll", "GetTextColor", [hdc]) ?? 0u64)
-    let bc = wb_u32(wb_call("gdi32.dll", "GetBkColor", [hdc]) ?? 0x00FF_FFFFu64)
-    let bm = wb_i32(wb_call("gdi32.dll", "GetBkMode", [hdc]) ?? 2u64)
-    let ta = wb_u32(wb_call("gdi32.dll", "GetTextAlign", [hdc]) ?? 0u64)
-    let mm = wb_i32(wb_call("gdi32.dll", "GetMapMode", [hdc]) ?? 1u64)
-    let gm = wb_i32(wb_call("gdi32.dll", "GetGraphicsMode", [hdc]) ?? 1u64)
+    let gdi_a_locked = wb_shared_lookup_le(WB2D_SHK_GDI_A_LOCKED, wb2d_thread_key()).is_some()
+    let tc = if gdi_a_locked { 0u32 } else { wb_u32(wb_call("gdi32.dll", "GetTextColor", [hdc]) ?? 0u64) }
+    let bc = if gdi_a_locked { 0x00FF_FFFFu32 } else { wb_u32(wb_call("gdi32.dll", "GetBkColor", [hdc]) ?? 0x00FF_FFFFu64) }
+    let bm = if gdi_a_locked { 2i32 } else { wb_i32(wb_call("gdi32.dll", "GetBkMode", [hdc]) ?? 2u64) }
+    let ta = if gdi_a_locked { 0u32 } else { wb_u32(wb_call("gdi32.dll", "GetTextAlign", [hdc]) ?? 0u64) }
+    let mm = if gdi_a_locked { 1i32 } else { wb_i32(wb_call("gdi32.dll", "GetMapMode", [hdc]) ?? 1u64) }
+    let gm = if gdi_a_locked { 1i32 } else { wb_i32(wb_call("gdi32.dll", "GetGraphicsMode", [hdc]) ?? 1u64) }
     let snap = win32_gdi32_b.DcSnapshot {
         dev_w: if dw > 0i32 { dw } else { 1920i32 }
         dev_h: if dh > 0i32 { dh } else { 1080i32 }

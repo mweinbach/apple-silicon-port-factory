@@ -20,6 +20,31 @@ pub fn icons_has_entries(state: Win32uCState) -> bool {
     state.icon_entries.len() > 0u64
 }
 
+/// Register an externally reserved cursor/icon slot without calling `Win32uCHost`.
+pub fn icons_register_empty(mut state: Win32uCState, handle: u64, is_icon: bool) {
+    if handle != 0u64 && !state.icon_entries.contains(handle) {
+        state.icon_entries.insert(handle, .Empty(is_icon))
+    }
+}
+
+/// Detach a cursor/icon entry from `state` without calling `Win32uCHost`.
+/// Returns `(found, is_shared, children, bitmaps)` so the caller can forget
+/// handles and delete GDI bitmaps outside `SLOT_WIN32U_C`.
+pub fn icons_detach_cursor(mut state: Win32uCState, handle: u64) -> (bool, bool, Vec<u64>, Vec<u64>) {
+    let is_shared: bool = match state.icon_entries.get_view(handle) {
+        .Some(.Ready(img)) => img.shared
+        .Some(.Empty(_)) => false
+        .None => return (false, false, [], [])
+    }
+    if is_shared { return (true, true, [], []) }
+    let .Some(entry) = state.icon_entries.remove(handle) else { return (false, false, [], []) }
+    if entry is .Ready(img) {
+        (true, false, move img.children, move img.bitmaps)
+    } else {
+        (true, false, [], [])
+    }
+}
+
 /// Reserve a fresh cursor/icon slot via `Win32uCHost.cursor_reserve_image`.
 pub fn icons_reserve(mut state: Win32uCState, is_icon: bool) -> u64 needs { Win32uCHost } {
     let handle = Win32uCHost.cursor_reserve_image()

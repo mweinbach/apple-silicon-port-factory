@@ -636,16 +636,7 @@ priv fn wb_cursor_icon_info(h: u64) -> Option<(i32, u32, u32, u64, u64)> needs {
     port_guest_mem.GuestMemSys,
     port_wave_abi.WaveHostSys,
 } {
-    let va = wb_alloc(32u64)
-    if va == 0u64 { return .None }
-    let ok = (wb_call("user32.dll", "GetIconInfo", [h, va]) ?? 0u64) != 0u64
-    let fi = port_guest_mem.GuestMemSys.rd_u32(va).cast_signed()
-    let hx = port_guest_mem.GuestMemSys.rd_u32(va + 4u64)
-    let hy = port_guest_mem.GuestMemSys.rd_u32(va + 8u64)
-    let hm = port_guest_mem.GuestMemSys.rd_u64(va + 16u64)
-    let hc = port_guest_mem.GuestMemSys.rd_u64(va + 24u64)
-    wb_free(va, 32u64)
-    if ok { .Some((fi, hx, hy, hm, hc)) } else { .None }
+    wbw3b_cursor_info_ex(h)
 }
 
 priv fn wb_load_kbd_layout(klid: [u16], flags: u32) -> u64 needs {
@@ -663,13 +654,7 @@ priv fn wb_open_close_desktop(desktop: str) -> i32 needs {
     port_guest_mem.GuestMemSys,
     port_wave_abi.WaveHostSys,
 } {
-    let ds = wb_stage_wstr(desktop)
-    if ds.0 == 0u64 { return WB_ST_NO_MEMORY }
-    let h = wb_call("user32.dll", "OpenDesktopW", [ds.0, 0u64, 0u64, 0x0001u64]) ?? 0u64
-    wb_free(ds.0, ds.1)
-    if h == 0u64 { return WB_ST_ACCESS_DENIED }
-    let _ = wb_call("user32.dll", "CloseDesktop", [h])
-    0i32
+    wbw3b_open_close_desktop("", desktop)
 }
 
 priv fn wb_ptr_device_rects(device: u64) -> Option<(WbRect, WbRect)> needs {
@@ -1118,10 +1103,10 @@ priv fn wb_translate_charset_acp(acp: u32) -> Option<(u32, u32, u32)> needs {
     let ok = (wb_call("gdi32.dll", "TranslateCharsetInfo", [acp.to_u64(), va, 2u64]) ?? 0u64)
         != 0u64
     let cs = port_guest_mem.GuestMemSys.rd_u32(va)
-    let fs0 = port_guest_mem.GuestMemSys.rd_u32(va + 24u64)
+    let ci_acp = port_guest_mem.GuestMemSys.rd_u32(va + 4u64)
     let fs1 = port_guest_mem.GuestMemSys.rd_u32(va + 28u64)
     wb_free(va, 32u64)
-    if ok { .Some((cs, fs0, fs1)) } else { .None }
+    if ok { .Some((ci_acp & 0xFFFFu32, fs1, cs)) } else { .None }
 }
 
 priv fn wb_gdi_call_stage1(sym: str, data: [u8]) -> Option<u64> needs {
