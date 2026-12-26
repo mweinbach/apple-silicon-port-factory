@@ -19,6 +19,136 @@ priv const WAVE_GUEST_PAGE_SIZE: u64 = 0x1000u64
 priv const WAVE_GUEST_PAGE_MASK: u64 = 0xFFFF_FFFF_FFFF_F000u64
 priv const WAVE_GUEST_MIN_ADDR: u64 = 0x10000u64
 
+// Host-internal reserved Wave 25 persistent-state slot IDs (`0x2500_0000..=0x2500_00FF`).
+// Stored inside `WDIR_SLOT_SHARED_HANDLES` under `"w25:slot:$slot"` (disjoint from
+// `0x1701..0x1703` numeric `"$kind:$handle"` keys) as opaque 1-slot `ShardPkgTable`
+// handles so `W25-1F` and `W25-2F` can lazily own `WaveWin32KernelState` and
+// `WaveWin32CompositorState` without editing `wave_host.blood` or holding
+// `WDIR_SLOT_SHARED_HANDLES` across state operations.
+priv const WAVE_W25_SLOT_KERNEL_STATE: u64 = 0x2500_0001u64
+priv const WAVE_W25_SLOT_COMPOSITOR_STATE: u64 = 0x2500_0002u64
+priv const WAVE_W25_CTX_REFS_KEY: str = "w25:ctx_refs"
+
+priv fn wave_w25_slot_key(slot: u64) -> str {
+    "w25:slot:$slot"
+}
+
+priv fn wave_w25_ctx_ref_inc(dh: u64) needs { port_guest_mem.GuestMemSys } {
+    if dh == 0u64 { return }
+    let .Some(sh) = port_wave_abi.shared_table_clone(dh) else { return }
+    defer port_wave_abi.shared_table_release(move sh)
+    sh.with { tbl =>
+        if tbl.claim<WaveSharedHandleTable>(WDIR_SLOT_SHARED_HANDLES, 0u64) is .Claimed { lease, value } {
+            let cur = if value.entries.get_view(WAVE_W25_CTX_REFS_KEY) is .Some(ev) { ev.native_val } else { 0u64 }
+            let next = std.u64.saturating_add(cur, 1u64)
+            value.entries.insert(
+                WAVE_W25_CTX_REFS_KEY.clone(),
+                WaveSharedHandleEntry { native_val: next, flags: 1u64, extra: [] },
+            )
+            tbl.release<WaveSharedHandleTable>(WDIR_SLOT_SHARED_HANDLES, move lease, move value)
+        }
+    }
+}
+
+priv fn wave_w25_ctx_ref_dec_was_last(dh: u64) -> bool needs { port_guest_mem.GuestMemSys } {
+    if dh == 0u64 { return false }
+    let .Some(sh) = port_wave_abi.shared_table_clone(dh) else { return false }
+    defer port_wave_abi.shared_table_release(move sh)
+    sh.with { tbl =>
+        match tbl.claim<WaveSharedHandleTable>(WDIR_SLOT_SHARED_HANDLES, 0u64) {
+            .Claimed { lease, value } => {
+                let cur = if value.entries.get_view(WAVE_W25_CTX_REFS_KEY) is .Some(ev) { ev.native_val } else { 0u64 }
+                let was_last = if cur <= 1u64 {
+                    let _ = value.entries.remove(WAVE_W25_CTX_REFS_KEY)
+                    cur == 1u64
+                } else {
+                    value.entries.insert(
+                        WAVE_W25_CTX_REFS_KEY.clone(),
+                        WaveSharedHandleEntry { native_val: cur - 1u64, flags: 1u64, extra: [] },
+                    )
+                    false
+                }
+                tbl.release<WaveSharedHandleTable>(WDIR_SLOT_SHARED_HANDLES, move lease, move value)
+                was_last
+            }
+            .Reentrant | .Contended | .Invalid => false
+        }
+    }
+}
+
+/// Look up or lazily initialize a per-runner 1-slot `ShardPkgTable` handle for
+/// `slot` (`WAVE_W25_SLOT_*`). `WDIR_SLOT_SHARED_HANDLES` is released before
+/// returning; callers clone/claim slot `0` with `port_wave_abi.shared_table_clone`.
+priv fn wave_w25_slot_get_or_init<T: std.Portable + std.Storable>(
+    ctx: WaveHostCtx,
+    slot: u64,
+    init: () -> T,
+) -> Option<u64> needs { port_guest_mem.GuestMemSys } {
+    let dh = shard_table_direct_handle(ctx.shards)
+    if dh == 0u64 { return .None }
+    let .Some(sh) = port_wave_abi.shared_table_clone(dh) else { return .None }
+    defer port_wave_abi.shared_table_release(move sh)
+    let key = wave_w25_slot_key(slot)
+    sh.with { tbl =>
+        match tbl.claim<WaveSharedHandleTable>(WDIR_SLOT_SHARED_HANDLES, 0u64) {
+            .Claimed { lease, value } => {
+                let out: Option<u64> = if value.entries.get_view(key) is .Some(ev) && ev.native_val != 0u64 {
+                    .Some(ev.native_val)
+                } else {
+                    let sub = port_wave_abi.ShardPkgTable.new(1u64)
+                    if sub.install<T>(0u64, init()) {
+                        let bh = port_wave_abi.shared_table_create(move sub)
+                        if bh != 0u64 {
+                            value.entries.insert(
+                                key.clone(),
+                                WaveSharedHandleEntry { native_val: bh, flags: 1u64, extra: [] },
+                            )
+                            .Some(bh)
+                        } else {
+                            .None
+                        }
+                    } else {
+                        .None
+                    }
+                }
+                tbl.release<WaveSharedHandleTable>(WDIR_SLOT_SHARED_HANDLES, move lease, move value)
+                out
+            }
+            .Reentrant | .Contended | .Invalid => .None
+        }
+    }
+}
+
+/// Remove and destroy the lazily initialized 1-slot `ShardPkgTable` for `slot`.
+priv fn wave_w25_slot_take<T: std.Storable>(
+    ctx: WaveHostCtx,
+    slot: u64,
+) needs { port_guest_mem.GuestMemSys } {
+    let dh = shard_table_direct_handle(ctx.shards)
+    if dh == 0u64 { return }
+    let .Some(sh) = port_wave_abi.shared_table_clone(dh) else { return }
+    defer port_wave_abi.shared_table_release(move sh)
+    let key = wave_w25_slot_key(slot)
+    let bh: u64 = sh.with { tbl =>
+        match tbl.claim<WaveSharedHandleTable>(WDIR_SLOT_SHARED_HANDLES, 0u64) {
+            .Claimed { lease, value } => {
+                let prev = if value.entries.remove(key) is .Some(ev) { ev.native_val } else { 0u64 }
+                tbl.release<WaveSharedHandleTable>(WDIR_SLOT_SHARED_HANDLES, move lease, move value)
+                prev
+            }
+            .Reentrant | .Contended | .Invalid => 0u64
+        }
+    }
+    if bh == 0u64 { return }
+    if port_wave_abi.shared_table_destroy(bh) is .Some(sub_sh) {
+        sub_sh.with { stbl =>
+            stbl.begin_destroy()
+            let _ = stbl.take<T>(0u64)
+        }
+        port_wave_abi.shared_table_release(move sub_sh)
+    }
+}
+
 // ---------------------------------------------------------------------------
 // Injectable process-spawn service (`0x0908` `WAVE_OP_PROCESS_CREATE`)
 // ---------------------------------------------------------------------------
@@ -313,8 +443,12 @@ priv fn close_wave_host_ctx(move ctx: WaveHostCtx) needs { port_guest_mem.GuestM
 }
 
 priv fn wave_host_ctx_create(move ctx: WaveHostCtx) -> u64 needs { port_guest_mem.GuestMemSys } {
+    let dh = shard_table_direct_handle(ctx.shards)
     match std.hot.try_box_new_shared<WaveHostCtx>(move ctx) {
-        .Ok(h) => h
+        .Ok(h) => {
+            wave_w25_ctx_ref_inc(dh)
+            h
+        }
         .Err(returned) => {
             close_wave_host_ctx(move returned)
             0u64
@@ -357,6 +491,11 @@ priv fn wave_host_ctx_destroy(ctx_h: u64) needs { port_guest_mem.GuestMemSys } {
     let tries: u64 = 0u64
     while tries < WAVE_HOST_CTX_CLONE_TRIES {
         if std.hot.try_box_into_inner<WaveHostCtx>(ctx_h) is .Some(ctx) {
+            let dh = shard_table_direct_handle(ctx.shards)
+            if wave_w25_ctx_ref_dec_was_last(dh) {
+                wave_w25_sys_drop_state(ctx)
+                wave_w25_state_drop_state(ctx)
+            }
             close_wave_host_ctx(move ctx)
             return
         }
@@ -494,25 +633,40 @@ priv fn wave_op_preserves_last_error(op: u32, subop: u64) -> bool {
         | port_wave_abi.WAVE_OP_HEAP_VALIDATE
         | port_wave_abi.WAVE_OP_FORMAT_DIAGNOSTIC
         | port_wave_abi.WAVE_OP_CORETEXT_FONT_OP
-        | port_wave_abi.WAVE_OP_GDIPLUS_DWRITE_OP => true
+        | port_wave_abi.WAVE_OP_GDIPLUS_DWRITE_OP
+        | port_wave_abi.WAVE_OP_NET_MIB_OP
+        | port_wave_abi.WAVE_OP_OPENCL_OP
+        | port_wave_abi.WAVE_OP_WININET_OP
+        | port_wave_abi.WAVE_OP_WIN32_KERNEL_STATE
+        | port_wave_abi.WAVE_OP_CUPS_PRINT_OP
+        | port_wave_abi.WAVE_OP_WIN32_COMPOSITOR_STATE => true
         port_wave_abi.WAVE_OP_VM_LOCK_UNLOCK => subop == 2u64 || subop == 4u64
-        port_wave_abi.WAVE_OP_HANDLE_QUERY_INFO => subop == 2u64 || subop == 3u64
-        port_wave_abi.WAVE_OP_PROCESS_CREATE => subop == 1u64
+        port_wave_abi.WAVE_OP_HANDLE_QUERY_INFO => subop == 2u64
+            || subop == 3u64
+            || (subop >= 10u64 && subop <= 12u64)
+        port_wave_abi.WAVE_OP_PROCESS_CREATE => subop == 1u64 || subop == 20u64 || subop == 21u64
         port_wave_abi.WAVE_OP_RO_ACTIVATION_OP => subop == 2u64 || subop == 3u64
+        port_wave_abi.WAVE_OP_USER32_TIMER_HOOK => subop == 10u64 || subop == 11u64
         port_wave_abi.WAVE_OP_GDI32_REGION_CLIP => subop == 21u64 || subop == 22u64
         port_wave_abi.WAVE_OP_GDI32_TRANSFORM => subop == 21u64 || subop == 22u64
         port_wave_abi.WAVE_OP_GDI32_COLOR_PAL => subop == 21u64 || subop == 22u64 || subop == 23u64
+        port_wave_abi.WAVE_OP_SEC_TOKEN_INFO => subop >= 10u64 && subop <= 12u64
         port_wave_abi.WAVE_OP_SEC_ACCESS_CHECK => subop == 10u64 || subop == 12u64
         port_wave_abi.WAVE_OP_SEC_DESCRIPTOR_OP => subop == 30u64 || subop == 33u64
-        port_wave_abi.WAVE_OP_SCM_OP => subop == 22u64 || subop == 25u64
-        port_wave_abi.WAVE_OP_WMI_PDH_OP => subop == 20u64
+        port_wave_abi.WAVE_OP_SYS_INFO => subop >= 10u64 && subop <= 13u64
+        port_wave_abi.WAVE_OP_SCM_OP => subop == 22u64 || subop == 25u64 || subop == 30u64 || subop == 31u64
+        port_wave_abi.WAVE_OP_SETUPAPI_DEV_OP => subop >= 20u64 && subop <= 33u64
+        port_wave_abi.WAVE_OP_WMI_PDH_OP => subop == 20u64 || subop == 30u64 || subop == 31u64
         port_wave_abi.WAVE_OP_GPU_KMT_OP => subop == 0u64
             || subop == 1u64
             || subop == 2u64
             || subop == 9u64
             || subop == 10u64
             || subop == 22u64
-        port_wave_abi.WAVE_OP_DSTORAGE_CODEC_OP => subop == 0u64
+            || (subop >= 33u64 && subop <= 78u64)
+        port_wave_abi.WAVE_OP_AUDIO_MMDEV_OP => subop >= 20u64 && subop <= 61u64
+        port_wave_abi.WAVE_OP_MF_MEDIA_OP => subop >= 10u64 && subop <= 32u64
+        port_wave_abi.WAVE_OP_DSTORAGE_CODEC_OP => subop == 0u64 || (subop >= 20u64 && subop <= 65u64)
         port_wave_abi.WAVE_OP_SHARD_PEER_CALL => subop == 0u64
             || subop == 1u64
             || subop == 3u64
@@ -539,6 +693,10 @@ priv fn wave_host_entry_inner(
     RunnerIcuFfi,
     RunnerSqliteFfi,
     RunnerCoreTextFfi,
+    RunnerMediaFfi,
+    RunnerOpenClFfi,
+    RunnerNetMibFfi,
+    RunnerCupsFfi,
     WaveShardFfi,
     win32_ws2.Ws2Sys,
     win32_bcrypt.BcryptAppleFfi,
@@ -658,6 +816,10 @@ priv fn runner_wave_host_callback(
         RunnerIcuFfi,
         RunnerSqliteFfi,
         RunnerCoreTextFfi,
+        RunnerMediaFfi,
+        RunnerOpenClFfi,
+        RunnerNetMibFfi,
+        RunnerCupsFfi,
         WaveShardFfi,
         win32_ws2.Ws2Sys,
         win32_bcrypt.BcryptAppleFfi,

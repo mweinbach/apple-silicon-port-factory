@@ -902,3 +902,169 @@ test "40 T3 overlap replacements, XInput/ws2_32 ordinals, and win32_apis.tsv imp
         assert ws2_has_1142
     }
 }
+
+test "w25_wave_host_stub_opcodes_and_slots" {
+    provide {
+        std.sys.SystemFs,
+        std.sys.SystemEnv,
+        std.sys.Clock.Live,
+        std.tasks.PoolTasks,
+        OutputSink.Discard,
+        port_guest_mem.GuestMemSys,
+        port_signals.SignalSyms,
+        x86_jit_exec.JitExecSyms,
+        x86_eh.EhCallbackSyms,
+        port_wave_abi.WaveHostSys,
+        RunnerSyms,
+        WaveShardFfi,
+        win32_ws2.Ws2Sys,
+        win32_bcrypt.BcryptAppleFfi,
+        win32_crypt32.Crypt32AppleFfi,
+        win32_net.NetAppleFfi,
+        win32_steam.SteamBridgeSys,
+        win32_audio.CoreAudioSys,
+        port_zlib.Zlib,
+        port_metal4.Metal4Ffi,
+        win32_window.WindowAppkitFfi,
+        win32_input.InputMacosFfi,
+        bink2_vt.VideoToolbox,
+        win32_d2d.DWriteAppleFfi,
+        shader_tools.DxcDylibSys,
+        win32_vulkan.MoltenVkSys,
+    } {
+        let tmp = std.r#test.TempDir.with_prefix("port-runner-w25-")?
+        defer { let _ = (try std.r#test.TempDir.close(move tmp)).is_ok() }
+        let (h, spawn_ch) = make_test_runner_handle(tmp.path(), 2u32, false, RunLimits.new(.None, .None, 0u64))?
+        defer {
+            close_and_drop_spawn_ch(move spawn_ch)
+            destroy_runner_state(h)
+            close_runner_handle(move h)
+        }
+        let .Ok(crt_heap) = try win32_crt.CrtHeap.new() else { assert false; return }
+        defer crt_heap.destroy()
+        let empty_b = empty_w2_init_bundle()
+        defer destroy_w2_init_bundle(mut empty_b)
+        let .Some(shards) = create_shard_table_from_bundle(mut empty_b) else { assert false; return }
+        defer {
+            destroy_all_shard_table(shards)
+            close_w2_shard_handle(move shards)
+        }
+        let .Ok(scratch) = try port_guest_mem.vm_alloc(0u64, 16384u64, port_guest_mem.PROT_RW, false) else {
+            assert false; return
+        }
+        defer { let _ = (try port_guest_mem.vm_free(scratch, 16384u64)).is_ok() }
+        let tl = new_thread_local_state(0u64, scratch, scratch + 16384u64, false, 0u64)
+        defer close_thread_local_handle(move tl)
+        let ctx_obj = make_wave_host_ctx(
+            share_runner_handle(h),
+            crt_heap.share(),
+            share_shard_table(shards),
+            empty_ext_sink_vec(),
+            share_thread_local(tl),
+            empty_jit_state_vec(),
+            false,
+        )
+        let ctx_h = wave_host_ctx_create(move ctx_obj)
+        assert ctx_h != 0u64
+        port_wave_abi.host_set_cb_cfn(.Some(RunnerSyms.wave_host()))
+        let prev_ctx = port_wave_abi.host_swap_ctx(ctx_h)
+        let prev_err = win32_rt_base.tls_get_last_error()
+        defer {
+            win32_rt_base.tls_set_last_error(prev_err)
+            let _ = port_wave_abi.host_swap_ctx(prev_ctx)
+            port_wave_abi.host_set_cb_cfn(.None)
+        }
+
+        // Frozen counts unchanged.
+        assert port_wave_abi.WAVE_OP_COUNT == 184u32
+        assert WAVE_HOST_LIVE_OP_COUNT == 184u64
+        let (rc_p, rep_p) = wave_test_call_op(port_wave_abi.WAVE_OP_PING_CAPS, 0u64, 0u64, 0u64, 0u64, 0u64)
+        assert rc_p == port_wave_abi.WAVE_HOST_OK && rep_p.r2 == 184u64 && rep_p.r3 == 184u64
+
+        // All 6 new additive opcodes return honest WAVE_HOST_UNAVAILABLE and preserve LastError.
+        let sentinel_le: u32 = 0x1357u32
+        for op in [
+            port_wave_abi.WAVE_OP_NET_MIB_OP
+            port_wave_abi.WAVE_OP_OPENCL_OP
+            port_wave_abi.WAVE_OP_WININET_OP
+            port_wave_abi.WAVE_OP_WIN32_KERNEL_STATE
+            port_wave_abi.WAVE_OP_CUPS_PRINT_OP
+            port_wave_abi.WAVE_OP_WIN32_COMPOSITOR_STATE
+        ] {
+            win32_rt_base.tls_set_last_error(sentinel_le)
+            let (rc, rep) = wave_test_call_op(op, 0u64, 0u64, 0u64, 0u64, 0u64)
+            assert rc == port_wave_abi.WAVE_HOST_UNAVAILABLE
+            assert rep.win32_err == sentinel_le
+            assert win32_rt_base.tls_get_last_error() == sentinel_le
+        }
+
+        // Representative extended subops across all 9 stub t4 dispatchers return WAVE_HOST_UNAVAILABLE.
+        for pair in [
+            (port_wave_abi.WAVE_OP_AUDIO_MMDEV_OP, 24u64)
+            (port_wave_abi.WAVE_OP_SETUPAPI_DEV_OP, 20u64)
+            (port_wave_abi.WAVE_OP_MF_MEDIA_OP, 10u64)
+            (port_wave_abi.WAVE_OP_DSTORAGE_CODEC_OP, 20u64)
+            (port_wave_abi.WAVE_OP_GPU_KMT_OP, 33u64)
+            (port_wave_abi.WAVE_OP_GDI32_BITMAP_OP, 10u64)
+            (port_wave_abi.WAVE_OP_SEC_SID_ACCOUNT, 10u64)
+            (port_wave_abi.WAVE_OP_WS2_SOCKET_OP, 20u64)
+            (port_wave_abi.WAVE_OP_DNS_RESOLVE, 10u64)
+            (port_wave_abi.WAVE_OP_MEM_IS_EXECUTABLE, 1u64)
+            (port_wave_abi.WAVE_OP_THREAD_OP, 20u64)
+            (port_wave_abi.WAVE_OP_THREAD_OP, 21u64)
+            (port_wave_abi.WAVE_OP_PROCESS_OP, 20u64)
+            (port_wave_abi.WAVE_OP_PROCESS_OP, 24u64)
+            (port_wave_abi.WAVE_OP_PROCESS_CREATE, 20u64)
+            (port_wave_abi.WAVE_OP_SETUPAPI_DEV_OP, 31u64)
+            (port_wave_abi.WAVE_OP_CONSOLE_STDIO, 20u64)
+            (port_wave_abi.WAVE_OP_CLOCK_QPC_QPF, 1u64)
+            (port_wave_abi.WAVE_OP_WMI_PDH_OP, 30u64)
+            (port_wave_abi.WAVE_OP_BCRYPT_ASYM_OP, 10u64)
+            (port_wave_abi.WAVE_OP_ZLIB_OP, 20u64)
+            (port_wave_abi.WAVE_OP_RUNTIME_GEN, 6u64)
+            (port_wave_abi.WAVE_OP_CO_CLASS_REG, 10u64)
+            (port_wave_abi.WAVE_OP_USER32_WINDOW_QUERY, 20u64)
+            (port_wave_abi.WAVE_OP_USER32_TIMER_HOOK, 10u64)
+            (port_wave_abi.WAVE_OP_GDI32_DC_OP, 10u64)
+        ] {
+            let (rc, _) = wave_test_call_op(pair.0, pair.1, 0u64, 0u64, 0u64, 0u64)
+            assert rc == port_wave_abi.WAVE_HOST_UNAVAILABLE
+        }
+
+        // CoreText admitted W25 subops 0x0D09:19 and 0x1606:64..=79 return honest -6 from coretext_bridge.c.
+        assert wave_test_call_op(port_wave_abi.WAVE_OP_CORETEXT_FONT_OP, 19u64, 0u64, 0u64, 0u64, 0u64).0 == port_wave_abi.WAVE_HOST_NOT_SUPPORTED
+        assert wave_test_call_op(port_wave_abi.WAVE_OP_GDIPLUS_DWRITE_OP, 64u64, 0u64, 0u64, 0u64, 0u64).0 == port_wave_abi.WAVE_HOST_NOT_SUPPORTED
+        assert wave_test_call_op(port_wave_abi.WAVE_OP_GDIPLUS_DWRITE_OP, 79u64, 0u64, 0u64, 0u64, 0u64).0 == port_wave_abi.WAVE_HOST_NOT_SUPPORTED
+        assert wave_test_call_op(port_wave_abi.WAVE_OP_GDIPLUS_DWRITE_OP, 80u64, 0u64, 0u64, 0u64, 0u64).0 == port_wave_abi.WAVE_HOST_NOT_SUPPORTED
+
+        // Existing adjacent subops & out-of-range subops remain untouched.
+        assert wave_test_call_op(port_wave_abi.WAVE_OP_RUNTIME_GEN, 99u64, 0u64, 0u64, 0u64, 0u64).0 == port_wave_abi.WAVE_HOST_NOT_SUPPORTED
+        assert wave_test_call_op(port_wave_abi.WAVE_OP_CLOCK_QPC_QPF, 0u64, 0u64, 0u64, 0u64, 0u64).0 == port_wave_abi.WAVE_HOST_OK
+        assert wave_test_call_op(port_wave_abi.WAVE_OP_PROCESS_CREATE, 0u64, 0u64, 0u64, 0u64, 0u64).0 == port_wave_abi.WAVE_HOST_NOT_SUPPORTED
+
+        // Lazy Wave 25 SharedTable slot allocates once, reuses handle, and cleans up on ctx destroy.
+        let .Some(probe_ctx) = wave_host_ctx_clone(ctx_h) else { assert false; return }
+        let .Some(k1) = wave_w25_slot_get_or_init<WaveWin32KernelState>(probe_ctx, WAVE_W25_SLOT_KERNEL_STATE) { WaveWin32KernelState {} } else {
+            close_wave_host_ctx(move probe_ctx)
+            wave_host_ctx_destroy(ctx_h)
+            assert false
+            return
+        }
+        let .Some(k2) = wave_w25_slot_get_or_init<WaveWin32KernelState>(probe_ctx, WAVE_W25_SLOT_KERNEL_STATE) { WaveWin32KernelState {} } else {
+            close_wave_host_ctx(move probe_ctx)
+            wave_host_ctx_destroy(ctx_h)
+            assert false
+            return
+        }
+        assert k1 != 0u64 && k1 == k2
+        close_wave_host_ctx(move probe_ctx)
+        wave_host_ctx_destroy(ctx_h)
+        match port_wave_abi.shared_table_clone(k1) {
+            .Some(extra) => {
+                port_wave_abi.shared_table_release(move extra)
+                assert false
+            }
+            .None => {}
+        }
+    }
+}

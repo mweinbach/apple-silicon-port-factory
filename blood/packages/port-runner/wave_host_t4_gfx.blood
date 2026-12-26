@@ -1,0 +1,103 @@
+// SPDX-License-Identifier: MIT OR Apache-2.0
+/// `WaveHost` v2 Tier-4 graphics, KMT, DXGI/DComp, and OpenCL stub dispatcher
+/// (`W25-0` contract; filled by `W25-1C`), backed by `native/opencl_bridge.{h,c}`
+/// (macOS-only `dlopen` of `OpenCL.framework`; unavailable on iOS).
+///
+/// Routed opcodes / subop ranges (all disjoint from pre-existing T1..T3 ops):
+/// - `WAVE_OP_GPU_KMT_OP` (`0x1601`): subops `33..=78`
+/// - `WAVE_OP_OPENCL_OP` (`0x1607`): all subops (`0..=2`)
+/// - `WAVE_OP_GDI32_BITMAP_OP` (`0x0D03`): subops `10..=11`
+///
+/// Returns honest `WAVE_HOST_UNAVAILABLE` (`-38`) until `W25-1C` implements
+/// the handlers.
+namespace port_runner
+
+/// Private FFI surface binding `native/opencl_bridge.{h,c}`
+/// (`aspf_runner_opencl_dispatch`). Provided directly at
+/// `@c_fn("aspf_runner_wave_host")` so `RunnerHostServices` and `runtime.blood`
+/// stay untouched.
+priv shareable extern service RunnerOpenClFfi {
+    fn dispatch(
+        subop: u32,
+        a0: u64,
+        a1: u64,
+        a2: u64,
+        a3: u64,
+        a4: u64,
+        a5: u64,
+        a6: u64,
+        a7: u64,
+        @ptr in_buf: [u8],
+        in_len: u32,
+        @ptr mut out_buf: [u8],
+        out_cap: u32,
+        @ptr mut rep_u64: [u64],
+    ) -> i32 = "aspf_runner_opencl_dispatch"
+}
+
+priv fn wave_t4_opencl_call_bridge(
+    req: port_wave_abi.WaveHostReq,
+    mut rep: port_wave_abi.WaveHostRep,
+) -> i32 needs { port_guest_mem.GuestMemSys, RunnerOpenClFfi } {
+    let in_len = req.in_len.to_u64()
+    if in_len > WAVE_MAX_CRYPTO_IO || (in_len > 0u64 && req.in_ptr == 0u64) {
+        return port_wave_abi.WAVE_HOST_INVALID_ARG
+    }
+    let in_data: Vec<u8> = if in_len > 0u64 {
+        let .Some(d) = wave_read_host_bytes(req.in_ptr, in_len) else {
+            return port_wave_abi.WAVE_HOST_ACCESS_DENIED
+        }
+        move d
+    } else {
+        []
+    }
+    let dummy_in: [u8; 1] = [0u8]
+    let out_cap = if req.out_ptr == 0u64 {
+        0u64
+    } else {
+        std.num.min(req.out_cap.to_u64(), WAVE_MAX_CRYPTO_IO)
+    }
+    let out_buf: Vec<u8> = if out_cap > 0u64 { Vec.zeroed_u8(out_cap) } else { [0u8] }
+    let rep_u64: [u64; 6] = [0u64; 6]
+    let in_slice: [u8] = if in_data.is_empty() { dummy_in } else { in_data.view_of() }
+    let rc = RunnerOpenClFfi.dispatch(
+        req.subop.to_u32(),
+        req.a0,
+        req.a1,
+        req.a2,
+        req.a3,
+        req.a4,
+        req.a5,
+        req.a6,
+        req.a7,
+        in_slice,
+        in_len.to_u32(),
+        mut out_buf.view_of_mut(),
+        out_cap.to_u32(),
+        mut rep_u64,
+    )
+    rep.r0 = rep_u64[0]
+    rep.r1 = rep_u64[1]
+    rep.r2 = rep_u64[2]
+    rep.r3 = rep_u64[3]
+    rep.out_len = u32_lo(rep_u64[4])
+    rep.ntstatus = u32_lo(rep_u64[5]).cast_signed()
+    if rc == port_wave_abi.WAVE_HOST_OK && rep.out_len > 0u32 {
+        let wn = rep.out_len.to_u64()
+        if wn > out_cap || (try port_guest_mem.write_from(req.out_ptr, out_buf.view_of()[0u64..wn])).is_err() {
+            return port_wave_abi.WAVE_HOST_ACCESS_DENIED
+        }
+    }
+    rc
+}
+
+priv fn wave_op_t4_gfx(
+    _ctx: WaveHostCtx,
+    req: port_wave_abi.WaveHostReq,
+    mut rep: port_wave_abi.WaveHostRep,
+) -> i32 needs { RunnerHostServices, RunnerOpenClFfi } {
+    if req.op == port_wave_abi.WAVE_OP_OPENCL_OP {
+        return wave_t4_opencl_call_bridge(req, mut rep)
+    }
+    port_wave_abi.WAVE_HOST_UNAVAILABLE
+}

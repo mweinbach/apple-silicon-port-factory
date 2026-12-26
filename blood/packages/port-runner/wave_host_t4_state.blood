@@ -1,0 +1,83 @@
+// SPDX-License-Identifier: MIT OR Apache-2.0
+/// `WaveHost` v2 Tier-4 Win32 compositor, WM, DWM, hook, input, and GDI state
+/// stub dispatcher (`W25-0` contract; filled by `W25-2F`).
+///
+/// Routed opcodes / subop ranges (all disjoint from pre-existing T1..T3 ops):
+/// - `WAVE_OP_WIN32_COMPOSITOR_STATE` (`0x1903`): all subops (`0x00..=0xFF`)
+/// - `0x0C02` (`20..=21`), `0x0C03` (`20`), `0x0C04` (`10`), `0x0C08` (`20`),
+///   `0x0C09` (`20`), `0x0C0A` (`10..=13`), `0x0C0B` (`10..=11`, `has_modal_driver`
+///   query/sync), `0x0C0C` (`10..=13`), `0x0D01` (`10..=11`), `0x0D02` (`10..=12`).
+///
+/// Persistent per-runner state lives lazily inside
+/// `WAVE_W25_SLOT_COMPOSITOR_STATE` (`0x2500_0002`) via
+/// `wave_w25_slot_get_or_init` and is automatically released when the last
+/// `WaveHostCtx` for a runner is destroyed via `wave_w25_state_drop_state`.
+///
+/// # Wave 25 Reserved Shared-Handle `kind` ID Registry (`0x2500_0000..=0x25FF_FFFF`)
+///
+/// Disjoint from all `190` pre-existing shared-handle `kind` IDs. Workers MUST
+/// declare named `const` values strictly inside their assigned slice range
+/// (never raw hex literals at `0x1701..0x1703` call sites):
+///
+/// - `0x2500_0000..=0x2500_00FF`: `port-runner` internal (`W25-0`: `0x2500_0001`
+///   `WaveWin32KernelState`, `0x2500_0002` `WaveWin32CompositorState`)
+/// - `0x2501_0000..=0x2501_00FF`: `wkernel` (`W25-2C`)
+/// - `0x2502_0000..=0x2502_00FF`: `wntdll` (`W25-1F`)
+/// - `0x2503_0000..=0x2503_003F`: `wuser32` `host_bridge_{a,b,c}` (`W25-3B`)
+/// - `0x2503_0040..=0x2503_007F`: `wuser32` `host_bridge_{d,e,f}` (`W25-3F`)
+/// - `0x2503_0080..=0x2503_00FF`: `wuser32` (reserve)
+/// - `0x2504_0000..=0x2504_003F`: `wwin32u` `host_bridge_{a,b}` (`W25-3C`)
+/// - `0x2504_0040..=0x2504_007F`: `wwin32u` `host_bridge_c` (`W25-3D`)
+/// - `0x2504_0080..=0x2504_00BF`: `wwin32u` `host_bridge_{d,e}` (`W25-3E`)
+/// - `0x2504_00C0..=0x2504_00FF`: `wwin32u` (reserve)
+/// - `0x2505_0000..=0x2505_00FF`: `wgdid2d` (`W25-1E`)
+/// - `0x2506_0000..=0x2506_00FF`: `wshell` (`W25-3A`)
+/// - `0x2507_0000..=0x2507_00FF`: `wole` (`W25-2E`)
+/// - `0x2508_0000..=0x2508_00FF`: `wcombase` (`W25-2E`)
+/// - `0x2509_0000..=0x2509_00FF`: `wwinstor` (`W25-2E`)
+/// - `0x250A_0000..=0x250A_00FF`: `wmf` (`W25-2A`)
+/// - `0x250B_0000..=0x250B_00FF`: `wcodecs` (`W25-1B`)
+/// - `0x250C_0000..=0x250C_00FF`: `waudio` (`W25-1A`)
+/// - `0x250D_0000..=0x250D_00FF`: `wgfx` (`W25-1C`)
+/// - `0x250E_0000..=0x250E_00FF`: `wnet` (`W25-1D`)
+/// - `0x250F_0000..=0x250F_00FF`: `wnetras` (`W25-2B`)
+/// - `0x2510_0000..=0x2510_00FF`: `wdotnet` (`W25-2D`)
+/// - `0x2511_0000..=0x2511_00FF`: `wdata` (`W25-2D`)
+/// - `0x2512_0000..=0x2512_00FF`: `wdiag` (`W25-2C`)
+/// - `0x2513_0000..=0x2513_00FF`: `wsysadmin` (`W25-2D`)
+///
+/// ## Cross-Shard Intentional Shared Kinds (`0x25FF_0000..=0x25FF_00FF`)
+///
+/// Registered upfront in `W25-0` (add new cross-shard IDs only with coordinator
+/// approval):
+/// - `0x25FF_0001`: EVR presenter stats (`wmf` <-> `wcodecs`)
+/// - `0x25FF_0002`: `SHChangeNotify` subscription table (`wwinstor` <-> `wshell`)
+/// - `0x25FF_0003`: modal-hook count (if mirrored via `0x1701`)
+/// - `0x25FF_0004..=0x25FF_00FF`: reserved for future Wave 25 cross-shard shared kinds
+///
+/// Returns honest `WAVE_HOST_UNAVAILABLE` (`-38`) until `W25-2F` implements
+/// the handlers.
+namespace port_runner
+
+/// Placeholder per-runner compositor/UI state container for `W25-2F` (`0x1903`).
+/// Extend with fields directly in this file (keeping `std.Portable + std.Storable`)
+/// without editing `wave_host.blood`.
+/// Remove `@derive(Copy)` once `W25-2F` adds non-`Copy` fields.
+@derive(Copy)
+priv struct WaveWin32CompositorState {
+    reserved: u64 = 0u64
+}
+
+/// Release any lazily allocated `WaveWin32CompositorState` when the last
+/// `WaveHostCtx` for a runner exits.
+priv fn wave_w25_state_drop_state(ctx: WaveHostCtx) needs { port_guest_mem.GuestMemSys } {
+    wave_w25_slot_take<WaveWin32CompositorState>(ctx, WAVE_W25_SLOT_COMPOSITOR_STATE)
+}
+
+priv fn wave_op_t4_state(
+    _ctx: WaveHostCtx,
+    _req: port_wave_abi.WaveHostReq,
+    mut _rep: port_wave_abi.WaveHostRep,
+) -> i32 needs { RunnerHostServices } {
+    port_wave_abi.WAVE_HOST_UNAVAILABLE
+}

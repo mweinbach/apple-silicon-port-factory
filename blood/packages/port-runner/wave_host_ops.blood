@@ -683,13 +683,130 @@ priv fn dispatch_wave_host_op_with_layers(
     }
 }
 
+/// Route Wave 25 additive opcodes and disjoint extended subop ranges (low
+/// categories `0x00xx..=0x0Bxx`) to their dedicated `wave_host_t4_*.blood`
+/// backends. Returns `.None` for all pre-existing opcodes/subops.
+priv fn wave_dispatch_t4_w25_lo(
+    ctx: WaveHostCtx,
+    req: port_wave_abi.WaveHostReq,
+    mut rep: port_wave_abi.WaveHostRep,
+) -> Option<i32> needs { RunnerHostServices } {
+    let s = req.subop
+    match req.op {
+        port_wave_abi.WAVE_OP_RUNTIME_GEN if s == 6u64 || s == 7u64 => .Some(wave_op_t4_com(ctx, req, mut rep))
+        port_wave_abi.WAVE_OP_MEM_IS_EXECUTABLE if s == 1u64 => .Some(wave_op_t4_sys(ctx, req, mut rep))
+        port_wave_abi.WAVE_OP_SECTION_CREATE_OPEN if s == 10u64 => .Some(wave_op_t4_sys(ctx, req, mut rep))
+        port_wave_abi.WAVE_OP_SECTION_MAP_UNMAP if s >= 10u64 && s <= 12u64 => .Some(wave_op_t4_sys(ctx, req, mut rep))
+        port_wave_abi.WAVE_OP_HEAP_VALIDATE if s >= 10u64 && s <= 14u64 => .Some(wave_op_t4_sys(ctx, req, mut rep))
+        port_wave_abi.WAVE_OP_REG_QUERY_INFO_FLUSH if s == 10u64 || s == 11u64 => .Some(wave_op_t4_sys(ctx, req, mut rep))
+        port_wave_abi.WAVE_OP_VFS_DIR_OP if s == 10u64 => .Some(wave_op_t4_k32(ctx, req, mut rep))
+        port_wave_abi.WAVE_OP_VFS_LIST_DIR if s == 10u64 => .Some(wave_op_t4_sys(ctx, req, mut rep))
+        port_wave_abi.WAVE_OP_VFS_DEVICE_IO if s == 10u64 => .Some(wave_op_t4_k32(ctx, req, mut rep))
+        port_wave_abi.WAVE_OP_CONSOLE_STDIO if s >= 20u64 && s <= 25u64 => .Some(wave_op_t4_k32(ctx, req, mut rep))
+        port_wave_abi.WAVE_OP_HANDLE_QUERY_INFO if s >= 10u64 && s <= 12u64 => .Some(wave_op_t4_k32(ctx, req, mut rep))
+        port_wave_abi.WAVE_OP_IOCP_OP if s == 10u64 => .Some(wave_op_t4_sys(ctx, req, mut rep))
+        port_wave_abi.WAVE_OP_THREAD_SPAWN if s == 10u64 => .Some(wave_op_t4_sys(ctx, req, mut rep))
+        port_wave_abi.WAVE_OP_THREAD_OP if s == 20u64 => .Some(wave_op_t4_sys(ctx, req, mut rep))
+        port_wave_abi.WAVE_OP_THREAD_OP if s == 21u64 => .Some(wave_op_t4_k32(ctx, req, mut rep))
+        port_wave_abi.WAVE_OP_THREAD_TLS_FLS if s == 10u64 || s == 11u64 => .Some(wave_op_t4_sys(ctx, req, mut rep))
+        port_wave_abi.WAVE_OP_TP_WAIT_TIMER_IO if s == 20u64 => .Some(wave_op_t4_sys(ctx, req, mut rep))
+        port_wave_abi.WAVE_OP_PROCESS_OP if s >= 20u64 && s <= 23u64 => .Some(wave_op_t4_k32(ctx, req, mut rep))
+        port_wave_abi.WAVE_OP_PROCESS_OP if s >= 24u64 && s <= 27u64 => .Some(wave_op_t4_sys(ctx, req, mut rep))
+        port_wave_abi.WAVE_OP_PROCESS_CREATE if s == 20u64 || s == 21u64 => .Some(wave_op_t4_sys(ctx, req, mut rep))
+        port_wave_abi.WAVE_OP_QUEUE_USER_APC if s == 10u64 || s == 11u64 => .Some(wave_op_t4_sys(ctx, req, mut rep))
+        port_wave_abi.WAVE_OP_LOADER_LOAD_LIBRARY if s == 10u64 => .Some(wave_op_t4_misc(ctx, req, mut rep))
+        port_wave_abi.WAVE_OP_LOADER_FREE_LIBRARY if s == 10u64 => .Some(wave_op_t4_sys(ctx, req, mut rep))
+        port_wave_abi.WAVE_OP_LOADER_MODULE_PATH if s == 10u64 => .Some(wave_op_t4_misc(ctx, req, mut rep))
+        port_wave_abi.WAVE_OP_LOADER_RESOURCE_OP if s >= 10u64 && s <= 12u64 => .Some(wave_op_t4_sys(ctx, req, mut rep))
+        port_wave_abi.WAVE_OP_CO_CLASS_REG if s == 10u64 => .Some(wave_op_t4_com(ctx, req, mut rep))
+        _ => .None
+    }
+}
+
+/// Route Wave 25 additive opcodes and disjoint extended subop ranges (high
+/// categories `0x0Cxx..=0x19xx`) to their dedicated `wave_host_t4_*.blood`
+/// backends. Returns `.None` for all pre-existing opcodes/subops.
+priv fn wave_dispatch_t4_w25_hi(
+    ctx: WaveHostCtx,
+    req: port_wave_abi.WaveHostReq,
+    mut rep: port_wave_abi.WaveHostRep,
+) -> Option<i32> needs {
+    RunnerHostServices,
+    RunnerMediaFfi,
+    RunnerOpenClFfi,
+    RunnerNetMibFfi,
+    RunnerCupsFfi,
+} {
+    let s = req.subop
+    match req.op {
+        port_wave_abi.WAVE_OP_USER32_WINDOW_QUERY if s == 20u64 || s == 21u64 => .Some(wave_op_t4_state(ctx, req, mut rep))
+        port_wave_abi.WAVE_OP_USER32_WINDOW_MUTATE if s == 20u64 => .Some(wave_op_t4_state(ctx, req, mut rep))
+        port_wave_abi.WAVE_OP_USER32_CLASS_OP if s == 10u64 => .Some(wave_op_t4_state(ctx, req, mut rep))
+        port_wave_abi.WAVE_OP_USER32_METRICS_SPI if s == 20u64 => .Some(wave_op_t4_state(ctx, req, mut rep))
+        port_wave_abi.WAVE_OP_USER32_INPUT_KBD if s == 20u64 => .Some(wave_op_t4_state(ctx, req, mut rep))
+        port_wave_abi.WAVE_OP_USER32_CLIPBOARD if s >= 10u64 && s <= 13u64 => .Some(wave_op_t4_state(ctx, req, mut rep))
+        port_wave_abi.WAVE_OP_USER32_TIMER_HOOK if s == 10u64 || s == 11u64 => .Some(wave_op_t4_state(ctx, req, mut rep))
+        port_wave_abi.WAVE_OP_USER32_DESKTOP_SESSION if s >= 10u64 && s <= 13u64 => .Some(wave_op_t4_state(ctx, req, mut rep))
+        port_wave_abi.WAVE_OP_GDI32_DC_OP if s == 10u64 || s == 11u64 => .Some(wave_op_t4_state(ctx, req, mut rep))
+        port_wave_abi.WAVE_OP_GDI32_OBJECT_OP if s >= 10u64 && s <= 12u64 => .Some(wave_op_t4_state(ctx, req, mut rep))
+        port_wave_abi.WAVE_OP_GDI32_BITMAP_OP if s == 10u64 || s == 11u64 => .Some(wave_op_t4_gfx(ctx, req, mut rep))
+        port_wave_abi.WAVE_OP_CLOCK_QPC_QPF if s == 1u64 || s == 2u64 => .Some(wave_op_t4_k32(ctx, req, mut rep))
+        port_wave_abi.WAVE_OP_BCRYPT_ASYM_OP if s == 10u64 || s == 11u64 => .Some(wave_op_t4_misc(ctx, req, mut rep))
+        port_wave_abi.WAVE_OP_BCRYPT_PROVIDER_PROP if s == 10u64 => .Some(wave_op_t4_sys(ctx, req, mut rep))
+        port_wave_abi.WAVE_OP_CERT_STORE_OP if s >= 15u64 && s <= 28u64 => .Some(wave_op_t4_sys(ctx, req, mut rep))
+        port_wave_abi.WAVE_OP_CERT_CMS_VERIFY if s == 10u64 => .Some(wave_op_t4_sys(ctx, req, mut rep))
+        port_wave_abi.WAVE_OP_SEC_TOKEN_INFO if s >= 10u64 && s <= 12u64 => .Some(wave_op_t4_sys(ctx, req, mut rep))
+        port_wave_abi.WAVE_OP_SEC_SID_ACCOUNT if s >= 10u64 && s <= 34u64 => .Some(wave_op_t4_net(ctx, req, mut rep))
+        port_wave_abi.WAVE_OP_WS2_SOCKET_OP if s == 20u64 || s == 21u64 => .Some(wave_op_t4_net(ctx, req, mut rep))
+        port_wave_abi.WAVE_OP_DNS_RESOLVE if s == 10u64 => .Some(wave_op_t4_net(ctx, req, mut rep))
+        port_wave_abi.WAVE_OP_NET_MIB_OP => .Some(wave_op_t4_net(ctx, req, mut rep))
+        port_wave_abi.WAVE_OP_LOCALE_CONVERT if s >= 10u64 && s <= 14u64 => .Some(wave_op_t4_sys(ctx, req, mut rep))
+        port_wave_abi.WAVE_OP_LOCALE_INFO if s >= 10u64 && s <= 12u64 => .Some(wave_op_t4_sys(ctx, req, mut rep))
+        port_wave_abi.WAVE_OP_SYS_INFO if s >= 10u64 && s <= 13u64 => .Some(wave_op_t4_sys(ctx, req, mut rep))
+        port_wave_abi.WAVE_OP_POWER_INI_OP if s >= 10u64 && s <= 14u64 => .Some(wave_op_t4_misc(ctx, req, mut rep))
+        port_wave_abi.WAVE_OP_EH_UNWIND_OP if s >= 10u64 && s <= 16u64 => .Some(wave_op_t4_sys(ctx, req, mut rep))
+        port_wave_abi.WAVE_OP_SCM_OP if s == 30u64 || s == 31u64 => .Some(wave_op_t4_misc(ctx, req, mut rep))
+        port_wave_abi.WAVE_OP_SETUPAPI_DEV_OP if s >= 20u64 && s <= 30u64 => .Some(wave_op_t4_audio(ctx, req, mut rep))
+        port_wave_abi.WAVE_OP_SETUPAPI_DEV_OP if s >= 31u64 && s <= 33u64 => .Some(wave_op_t4_sys(ctx, req, mut rep))
+        port_wave_abi.WAVE_OP_WMI_PDH_OP if s == 30u64 || s == 31u64 => .Some(wave_op_t4_k32(ctx, req, mut rep))
+        port_wave_abi.WAVE_OP_ZLIB_OP if s == 20u64 => .Some(wave_op_t4_misc(ctx, req, mut rep))
+        port_wave_abi.WAVE_OP_GPU_KMT_OP if s >= 33u64 && s <= 78u64 => .Some(wave_op_t4_gfx(ctx, req, mut rep))
+        port_wave_abi.WAVE_OP_AUDIO_MMDEV_OP if s >= 20u64 && s <= 61u64 => .Some(wave_op_t4_audio(ctx, req, mut rep))
+        port_wave_abi.WAVE_OP_MF_MEDIA_OP if s >= 10u64 && s <= 32u64 => .Some(wave_op_t4_media(ctx, req, mut rep))
+        port_wave_abi.WAVE_OP_DSTORAGE_CODEC_OP if s >= 20u64 && s <= 65u64 => .Some(wave_op_t4_media(ctx, req, mut rep))
+        port_wave_abi.WAVE_OP_OPENCL_OP => .Some(wave_op_t4_gfx(ctx, req, mut rep))
+        port_wave_abi.WAVE_OP_WININET_OP => .Some(wave_op_t4_net(ctx, req, mut rep))
+        port_wave_abi.WAVE_OP_WIN32_KERNEL_STATE => .Some(wave_op_t4_sys(ctx, req, mut rep))
+        port_wave_abi.WAVE_OP_CUPS_PRINT_OP => .Some(wave_op_cups_print(ctx, req, mut rep))
+        port_wave_abi.WAVE_OP_WIN32_COMPOSITOR_STATE => .Some(wave_op_t4_state(ctx, req, mut rep))
+        _ => .None
+    }
+}
+
 priv fn dispatch_wave_host_op(
     ctx: WaveHostCtx,
     req: port_wave_abi.WaveHostReq,
     mut rep: port_wave_abi.WaveHostRep,
-) -> i32 needs { RunnerHostServices, RunnerProcessSpawner } {
+) -> i32 needs {
+    RunnerHostServices,
+    RunnerProcessSpawner,
+    RunnerMediaFfi,
+    RunnerOpenClFfi,
+    RunnerNetMibFfi,
+    RunnerCupsFfi,
+} {
     let h = ctx.h
     let cat = req.op >> 8u32
+    let t4_opt: Option<i32> = if cat <= 0x0Bu32 {
+        wave_dispatch_t4_w25_lo(ctx, req, mut rep)
+    } else if cat <= 0x19u32 && cat != 0x17u32 {
+        wave_dispatch_t4_w25_hi(ctx, req, mut rep)
+    } else {
+        .None
+    }
+    if t4_opt is .Some(rc) {
+        return rc
+    }
     if cat == 0x01u32 {
         return wave_op_mem_and_vm(h, req, mut rep)
     }
