@@ -1,0 +1,111 @@
+// SPDX-License-Identifier: MIT OR Apache-2.0
+/// Unit tests for the guest-local `slc.dll` / `sppc.dll` store added in
+/// `slc_store.blood` (12 shared `slc.dll` exports + 12 `sppc.dll -> slc.dll`
+/// forwards + 4 `sppc.dll`-only exports).
+namespace win32_t3_crypto_sec_2
+
+test "slc sppc guest-local store offline iid cid and honest non-genuine" {
+    provide { port_guest_mem.GuestMemSys, win32_bcrypt.BcryptAppleFfi } {
+        let st = t_state()
+        let h = t_heap()
+
+        // sppc.dll forwards the 12 shared symbols to slc.dll.
+        let reg = win32_abi_core.DllRegistry.new()
+        let _ = register_exports(mut reg)
+        assert (try reg.resolve_name("sppc.dll", "SLInstallLicense")).is_ok()
+        assert (try reg.resolve_name("sppc.dll", "SLConsumeRight")).is_ok()
+
+        let ph = t_alloc(mut h, 8u64)
+        assert t_call(mut st, "slc.dll", "SLOpen", t_args(mut h, ph, 0u64, 0u64, 0u64, [])) == 0u64
+        let hslc = rd_u64(ph)
+
+        let app_g = make_guid(0x1122_3344u32, 0x5566u16, 0x7788u16, [0x99u8, 0xAAu8, 0xBBu8, 0xCCu8, 0xDDu8, 0xEEu8, 0xFFu8, 0x01u8])
+        let sku_g = make_guid(0x2233_4455u32, 0x6677u16, 0x8899u16, [0xAAu8, 0xBBu8, 0xCCu8, 0xDDu8, 0xEEu8, 0xFFu8, 0x00u8, 0x12u8])
+        let app_va = t_alloc(mut h, 16u64)
+        let sku_va = t_alloc(mut h, 16u64)
+        let win_app_va = t_alloc(mut h, 16u64)
+        let win_sku_va = t_alloc(mut h, 16u64)
+        wr_guid(app_va, app_g)
+        wr_guid(sku_va, sku_g)
+        wr_guid(win_app_va, sl_windows_app_id())
+        wr_guid(win_sku_va, sl_windows_sku_id())
+
+        // SLIsGenuineLocalEx always reports SL_GEN_STATE_INVALID_LICENSE (1).
+        let gs_va = t_alloc(mut h, 4u64)
+        wr_u32(gs_va, 99u32)
+        assert t_call(mut st, "sppc.dll", "SLIsGenuineLocalEx", t_args(mut h, 0u64, 0u64, gs_va, 0u64, [])) == ret_i32(E_INVALIDARG)
+        assert t_call(mut st, "sppc.dll", "SLIsGenuineLocalEx", t_args(mut h, win_app_va, 0u64, gs_va, 0u64, [])) == 0u64
+        assert rd_u32(gs_va) == SL_GEN_STATE_INVALID_LICENSE
+
+        // SLGetAuthenticationResult reports SL_E_AUTHN_CHALLENGE_NOT_SET.
+        let pcb = t_alloc(mut h, 4u64)
+        let ppb = t_alloc(mut h, 8u64)
+        assert t_call(mut st, "sppc.dll", "SLGetAuthenticationResult", t_args(mut h, hslc, pcb, ppb, 0u64, [])) == ret_i32(SL_E_AUTHN_CHALLENGE_NOT_SET)
+
+        // License install, file ID parity, metadata (protected filtered), consume right.
+        let xml = std.bytes.of_str("<license appId='11223344-5566-7788-99AA-BBCCDDEEFF01' skuId='22334455-6677-8899-AABB-CCDDEEFF0012' name='DemoLic' right='RUN' isGenuine='true'/>")
+        let xml_va = t_bytes(mut h, xml.view_of())
+        let pre_id = t_alloc(mut h, 16u64)
+        let lic_id = t_alloc(mut h, 16u64)
+        assert t_call(mut st, "slc.dll", "SLGetLicenseFileId", t_args(mut h, hslc, xml.len(), xml_va, pre_id, [])) == 0u64
+        assert t_call(mut st, "slc.dll", "SLInstallLicense", t_args(mut h, hslc, xml.len(), xml_va, lic_id, [])) == 0u64
+        assert rd_guid(pre_id) == rd_guid(lic_id)
+        assert t_call(mut st, "slc.dll", "SLGetLicense", t_args(mut h, hslc, lic_id, pcb, ppb, [])) == 0u64
+        assert rd_u32(pcb).to_u64() == xml.len()
+        assert st.free_heap_ptr(rd_u64(ppb))
+
+        let pk_t = t_alloc(mut h, 4u64)
+        let nm = t_wstr(mut h, "Name")
+        let prot = t_wstr(mut h, "isGenuine")
+        assert t_call(mut st, "slc.dll", "SLGetLicenseInformation", t_args(mut h, hslc, lic_id, nm, pk_t, [pcb, ppb])) == 0u64
+        assert rd_u32(pk_t) == SL_DATA_SZ && rd_u32(pcb) == 16u32
+        assert st.free_heap_ptr(rd_u64(ppb))
+        assert t_call(mut st, "slc.dll", "SLGetLicenseInformation", t_args(mut h, hslc, lic_id, prot, pk_t, [pcb, ppb])) == ret_i32(SL_E_VALUE_NOT_FOUND)
+
+        let run_r = t_wstr(mut h, "RUN")
+        let adm_r = t_wstr(mut h, "ADMIN")
+        assert t_call(mut st, "slc.dll", "SLConsumeRight", t_args(mut h, hslc, win_app_va, 0u64, run_r, [0u64])) == ret_i32(SL_E_RIGHT_NOT_GRANTED)
+        assert t_call(mut st, "slc.dll", "SLConsumeRight", t_args(mut h, hslc, app_va, sku_va, run_r, [0u64])) == 0u64
+        assert t_call(mut st, "slc.dll", "SLConsumeRight", t_args(mut h, hslc, app_va, sku_va, adm_r, [0u64])) == ret_i32(SL_E_RIGHT_NOT_GRANTED)
+
+        // PKey install/lookup/info/set-current/offline IID+CID.
+        let alg = t_wstr(mut h, "msft:rm/algorithm/pkey/2009")
+        let pkey = t_wstr(mut h, "AAAAA-BBBBB-CCCCC-DDDDD-12345")
+        let spec = t_bytes(mut h, [120u8, 121u8, 122u8])
+        let pk_id = t_alloc(mut h, 16u64)
+        let pk_id2 = t_alloc(mut h, 16u64)
+        assert t_call(mut st, "slc.dll", "SLGetPKeyId", t_args(mut h, hslc, alg, pkey, 3u64, [spec, pk_id])) == ret_i32(SL_E_PKEY_NOT_INSTALLED)
+        assert t_call(mut st, "sppc.dll", "SLInstallProofOfPurchaseEx", t_args(mut h, hslc, app_va, sku_va, alg, [pkey, 3u64, spec, pk_id])) == 0u64
+        assert t_call(mut st, "slc.dll", "SLGetPKeyId", t_args(mut h, hslc, alg, pkey, 3u64, [spec, pk_id2])) == 0u64
+        assert rd_guid(pk_id) == rd_guid(pk_id2)
+        let part_k = t_wstr(mut h, "PartialProductKey")
+        assert t_call(mut st, "slc.dll", "SLGetPKeyInformation", t_args(mut h, hslc, pk_id, part_k, pk_t, [pcb, ppb])) == 0u64
+        assert rd_u32(pcb) == 12u32
+        assert st.free_heap_ptr(rd_u64(ppb))
+        assert t_call(mut st, "sppc.dll", "SLSetCurrentProductKey", t_args(mut h, hslc, win_sku_va, pk_id, 0u64, [])) == ret_i32(SL_E_OPERATION_NOT_ALLOWED)
+        assert t_call(mut st, "sppc.dll", "SLSetCurrentProductKey", t_args(mut h, hslc, sku_va, pk_id, 0u64, [])) == 0u64
+
+        let iid_out = t_alloc(mut h, 8u64)
+        assert t_call(mut st, "slc.dll", "SLGenerateOfflineInstallationId", t_args(mut h, hslc, sku_va, iid_out, 0u64, [])) == 0u64
+        let iid_va = rd_u64(iid_out)
+        let bad_cid = t_wstr(mut h, "1234")
+        let ok_cid = t_wstr(mut h, "777777777777777777777777777777777777777777777777")
+        assert t_call(mut st, "slc.dll", "SLDepositOfflineConfirmationId", t_args(mut h, hslc, sku_va, iid_va, bad_cid, [])) == ret_i32(SL_E_INVALID_OFFLINE_BLOB)
+        assert t_call(mut st, "slc.dll", "SLDepositOfflineConfirmationId", t_args(mut h, hslc, sku_va, iid_va, ok_cid, [])) == 0u64
+        assert st.free_heap_ptr(iid_va)
+        assert t_call(mut st, "sppc.dll", "SLIsGenuineLocalEx", t_args(mut h, app_va, sku_va, gs_va, 0u64, [])) == 0u64
+        assert rd_u32(gs_va) == SL_GEN_STATE_INVALID_LICENSE
+
+        // Uninstall requires admin.
+        assert t_call(mut st, "slc.dll", "SLUninstallLicense", t_args(mut h, hslc, lic_id, 0u64, 0u64, [])) == ret_i32(SL_E_LUA_ACCESSDENIED)
+        assert t_call(mut st, "slc.dll", "SLUninstallProofOfPurchase", t_args(mut h, hslc, pk_id, 0u64, 0u64, [])) == ret_i32(SL_E_LUA_ACCESSDENIED)
+        provide { MockCryptoHost } {
+            assert t_call_host(mut st, "slc.dll", "SLUninstallProofOfPurchase", t_args(mut h, hslc, pk_id, 0u64, 0u64, [])) == 0u64
+            assert t_call_host(mut st, "slc.dll", "SLUninstallLicense", t_args(mut h, hslc, lic_id, 0u64, 0u64, [])) == 0u64
+        }
+
+        assert t_call(mut st, "slc.dll", "SLClose", t_args(mut h, hslc, 0u64, 0u64, 0u64, [])) == 0u64
+        let _ = (try h.destroy()).is_ok()
+        st.destroy()
+    }
+}

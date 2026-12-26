@@ -1,0 +1,737 @@
+// SPDX-License-Identifier: MIT OR Apache-2.0
+/// Guest-local Software Licensing (`slc.dll` / `sppc.dll`) license, product-key,
+/// right-consumption, offline IID/CID, authentication-result, and extended
+/// genuineness store (`slpublic.h`), caller-owned inside
+/// `Win32T3CryptoSec2State.sl_store` (zero globals, zero new TLS slots).
+///
+/// Never fakes Windows activation or genuineness: `SLIsGenuineLocalEx` always
+/// reports `SL_GEN_STATE_INVALID_LICENSE` (`1`), `SLConsumeRight` denies
+/// `WINDOWS_APPLICATION_ID` / `WINDOWS_DESKTOP_SKU_ID` and missing rights,
+/// `SLSetCurrentProductKey` rejects `WINDOWS_DESKTOP_SKU_ID`, and
+/// `SLGetAuthenticationResult` reports `SL_E_AUTHN_CHALLENGE_NOT_SET`.
+namespace win32_t3_crypto_sec_2
+
+pub const SL_GEN_STATE_INVALID_LICENSE: u32 = 1u32
+pub const SL_E_INVALID_OFFLINE_BLOB: i32 = -1073429719       // 0xC004_C329
+pub const SL_E_PKEY_INVALID_ALGORITHM: i32 = -1073422312     // 0xC004_E018
+pub const SL_E_INVALID_PKEY: i32 = -1073418224               // 0xC004_F010
+pub const SL_E_PKEY_NOT_INSTALLED: i32 = -1073418220         // 0xC004_F014
+pub const SL_E_AUTHN_CHALLENGE_NOT_SET: i32 = -1073418119    // 0xC004_F079
+
+priv const SL_STORE_MAX_LICENSES: u64 = 256u64
+priv const SL_STORE_MAX_PKEYS: u64 = 256u64
+priv const SL_STORE_MAX_LICENSE_BYTES: u64 = 65536u64
+priv const SL_STORE_MAX_SPECIFIC_BYTES: u64 = 4096u64
+priv const SL_STORE_MAX_PKEY_CHARS: u64 = 128u64
+priv const SL_STORE_MAX_ATTRS: u64 = 64u64
+priv const SL_OFFLINE_IID_DIGITS: u64 = 63u64
+priv const SL_OFFLINE_CID_DIGITS: u64 = 48u64
+
+priv const SL_FNV_SEED_LO: u64 = 0xCBF2_9CE4_8422_2325u64
+priv const SL_FNV_SEED_HI: u64 = 0x8422_2325_CBF2_9CE4u64
+priv const SL_FNV_PRIME: u64 = 0x0000_0100_0000_01B3u64
+
+pub struct SlLicenseRecord {
+    pub raw: Vec<u8>
+    pub attrs: Map<str, str>
+    pub app_id: Option<Guid>
+    pub sku_id: Option<Guid>
+    pub rights: Vec<str>
+}
+
+pub struct SlPKeyRecord {
+    pub algorithm: str
+    pub partial_key: str
+    pub specific_data: Vec<u8>
+    pub sku_id: Option<Guid>
+}
+
+pub struct SlStoreState {
+    pub licenses: Map<Guid, SlLicenseRecord>
+    pub pkeys: Map<Guid, SlPKeyRecord>
+    pub current_pkeys: Map<Guid, Guid>
+    pub offline_iids: Map<Guid, str>
+    pub offline_cids: Map<Guid, str>
+}
+
+pub fn sl_store_empty() -> SlStoreState {
+    SlStoreState {
+        licenses: Map.new()
+        pkeys: Map.new()
+        current_pkeys: Map.new()
+        offline_iids: Map.new()
+        offline_cids: Map.new()
+    }
+}
+
+pub fn sl_store_clear(mut s: SlStoreState) {
+    s.licenses.clear()
+    s.pkeys.clear()
+    s.current_pkeys.clear()
+    s.offline_iids.clear()
+    s.offline_cids.clear()
+}
+
+// ---------------------------------------------------------------------------
+// Deterministic non-cryptographic IDs, IIDs, and bounded XML attribute scan
+// ---------------------------------------------------------------------------
+
+@overflow(wrap)
+priv fn sl_fnv_mul(a: u64, b: u64) -> u64 {
+    a * b
+}
+
+priv fn sl_fnv_update_bytes(seed: u64, data: [u8]) -> u64 {
+    let h = seed
+    for i in 0u64..data.len() {
+        h = sl_fnv_mul(h ^ data[i].to_u64(), SL_FNV_PRIME)
+    }
+    h
+}
+
+priv fn sl_fnv_update_str(seed: u64, s: str) -> u64 {
+    let h = seed
+    for i in 0u64..s.len() {
+        h = sl_fnv_mul(h ^ s.byte(i).to_u64(), SL_FNV_PRIME)
+    }
+    h
+}
+
+priv fn sl_guid_from_fnv(lo: u64, hi: u64) -> Guid {
+    let b_lo = u64_le_bytes(lo)
+    let b_hi = u64_le_bytes(hi)
+    let raw: [u8; 16] = [
+        b_lo[0u64], b_lo[1u64], b_lo[2u64], b_lo[3u64],
+        b_lo[4u64], b_lo[5u64], b_lo[6u64], (b_lo[7u64] & 0x0Fu8) | 0x50u8,
+        (b_hi[0u64] & 0x3Fu8) | 0x80u8, b_hi[1u64], b_hi[2u64], b_hi[3u64],
+        b_hi[4u64], b_hi[5u64], b_hi[6u64], b_hi[7u64],
+    ]
+    let d1 = raw[0u64].to_u32() | (raw[1u64].to_u32() << 8u32)
+        | (raw[2u64].to_u32() << 16u32) | (raw[3u64].to_u32() << 24u32)
+    let d2 = raw[4u64].to_u16() | (raw[5u64].to_u16() << 8u16)
+    let d3 = raw[6u64].to_u16() | (raw[7u64].to_u16() << 8u16)
+    make_guid(d1, d2, d3, [raw[8u64], raw[9u64], raw[10u64], raw[11u64], raw[12u64], raw[13u64], raw[14u64], raw[15u64]])
+}
+
+priv fn sl_license_id(raw: [u8]) -> Guid {
+    let lo = sl_fnv_update_bytes(sl_fnv_update_str(SL_FNV_SEED_LO, "lic:"), raw)
+    let hi = sl_fnv_update_bytes(sl_fnv_update_str(SL_FNV_SEED_HI, "lic:"), raw)
+    sl_guid_from_fnv(lo, hi)
+}
+
+priv fn sl_pkey_id(alg_lower: str, norm_key: str, specific: [u8]) -> Guid {
+    let sep: [u8; 1] = [0u8]
+    let lo = sl_fnv_update_str(SL_FNV_SEED_LO, "pkey:")
+    lo = sl_fnv_update_str(lo, alg_lower)
+    lo = sl_fnv_update_bytes(lo, sep)
+    lo = sl_fnv_update_str(lo, norm_key)
+    lo = sl_fnv_update_bytes(lo, sep)
+    lo = sl_fnv_update_bytes(lo, specific)
+    let hi = sl_fnv_update_str(SL_FNV_SEED_HI, "pkey:")
+    hi = sl_fnv_update_str(hi, alg_lower)
+    hi = sl_fnv_update_bytes(hi, sep)
+    hi = sl_fnv_update_str(hi, norm_key)
+    hi = sl_fnv_update_bytes(hi, sep)
+    hi = sl_fnv_update_bytes(hi, specific)
+    sl_guid_from_fnv(lo, hi)
+}
+
+priv fn sl_generate_iid(sku: Guid, pkey: Guid) -> str {
+    let h = sl_fnv_update_str(SL_FNV_SEED_LO, "iid:")
+    h = sl_fnv_update_bytes(h, u64_le_bytes(sku.lo))
+    h = sl_fnv_update_bytes(h, u64_le_bytes(sku.hi))
+    h = sl_fnv_update_bytes(h, u64_le_bytes(pkey.lo))
+    h = sl_fnv_update_bytes(h, u64_le_bytes(pkey.hi))
+    let out = std.bytes.Bytes.with_capacity(SL_OFFLINE_IID_DIGITS)
+    for _ in 0u64..SL_OFFLINE_IID_DIGITS {
+        h = sl_fnv_mul(h ^ (h >> 17u64), SL_FNV_PRIME)
+        out.push_byte((48u64 + (h % 10u64)).to_u8())
+    }
+    (try out.to_str()).ok() ?? ""
+}
+
+priv fn sl_hex_nib(c: u8) -> Option<u8> {
+    if c >= 48u8 && c <= 57u8 { return .Some(c - 48u8) }
+    if c >= 65u8 && c <= 70u8 { return .Some(c - 55u8) }
+    if c >= 97u8 && c <= 102u8 { return .Some(c - 87u8) }
+    .None
+}
+
+priv fn sl_hex_byte(s: str, i: u64) -> Option<u8> {
+    let .Some(hi) = sl_hex_nib(s.byte(i)) else { return .None }
+    let .Some(lo) = sl_hex_nib(s.byte(i + 1u64)) else { return .None }
+    .Some((hi << 4u8) | lo)
+}
+
+priv fn sl_parse_guid_text(raw: str) -> Option<Guid> {
+    let t = raw.trim()
+    let s = if t.len() >= 2u64 && t.byte(0u64) == 123u8 && t.byte(t.len() - 1u64) == 125u8 {
+        xml_substr(t, 1u64, t.len() - 1u64)
+    } else {
+        t
+    }
+    if s.len() != 36u64 { return .None }
+    if s.byte(8u64) != 45u8 || s.byte(13u64) != 45u8 || s.byte(18u64) != 45u8 || s.byte(23u64) != 45u8 {
+        return .None
+    }
+    let .Some(b0) = sl_hex_byte(s, 0u64) else { return .None }
+    let .Some(b1) = sl_hex_byte(s, 2u64) else { return .None }
+    let .Some(b2) = sl_hex_byte(s, 4u64) else { return .None }
+    let .Some(b3) = sl_hex_byte(s, 6u64) else { return .None }
+    let .Some(b4) = sl_hex_byte(s, 9u64) else { return .None }
+    let .Some(b5) = sl_hex_byte(s, 11u64) else { return .None }
+    let .Some(b6) = sl_hex_byte(s, 14u64) else { return .None }
+    let .Some(b7) = sl_hex_byte(s, 16u64) else { return .None }
+    let .Some(b8) = sl_hex_byte(s, 19u64) else { return .None }
+    let .Some(b9) = sl_hex_byte(s, 21u64) else { return .None }
+    let .Some(b10) = sl_hex_byte(s, 24u64) else { return .None }
+    let .Some(b11) = sl_hex_byte(s, 26u64) else { return .None }
+    let .Some(b12) = sl_hex_byte(s, 28u64) else { return .None }
+    let .Some(b13) = sl_hex_byte(s, 30u64) else { return .None }
+    let .Some(b14) = sl_hex_byte(s, 32u64) else { return .None }
+    let .Some(b15) = sl_hex_byte(s, 34u64) else { return .None }
+    let d1 = (b0.to_u32() << 24u32) | (b1.to_u32() << 16u32) | (b2.to_u32() << 8u32) | b3.to_u32()
+    let d2 = (b4.to_u16() << 8u16) | b5.to_u16()
+    let d3 = (b6.to_u16() << 8u16) | b7.to_u16()
+    .Some(make_guid(d1, d2, d3, [b8, b9, b10, b11, b12, b13, b14, b15]))
+}
+
+priv fn sl_is_protected_attr(lower: str) -> bool {
+    if lower.starts_with("security-spp-") { return true }
+    match lower {
+        "isgenuine" | "genuinestate" | "sl_genuine_result" | "licensestatus" | "activated" => true
+        _ => false
+    }
+}
+
+priv fn sl_parse_license_record(move raw: Vec<u8>) -> SlLicenseRecord {
+    let attrs: Map<str, str> = Map.new()
+    let app_id: Option<Guid> = .None
+    let sku_id: Option<Guid> = .None
+    let rights: Vec<str> = []
+    if xml_decode_bytes(raw.view_of()) is .Some(decoded) {
+        let end = if decoded.len() > 0u64 && decoded.byte(decoded.len() - 1u64) == 0u8 {
+            decoded.len() - 1u64
+        } else {
+            decoded.len()
+        }
+        let text = xml_substr(decoded, 0u64, end)
+        let n = text.len()
+        let i: u64 = 0u64
+        while i < n && attrs.len() < SL_STORE_MAX_ATTRS {
+            if text.byte(i) != 60u8 {
+                i += 1u64
+                continue
+            }
+            i += 1u64
+            if i >= n { break }
+            let lead = text.byte(i)
+            if lead == 63u8 || lead == 33u8 || lead == 47u8 {
+                while i < n && text.byte(i) != 62u8 { i += 1u64 }
+                continue
+            }
+            while i < n && !xml_is_ws(text.byte(i)) && text.byte(i) != 62u8 && text.byte(i) != 47u8 {
+                i += 1u64
+            }
+            while i < n && attrs.len() < SL_STORE_MAX_ATTRS {
+                while i < n && xml_is_ws(text.byte(i)) { i += 1u64 }
+                if i >= n || text.byte(i) == 62u8 || text.byte(i) == 47u8 { break }
+                let ns = i
+                while i < n && !xml_is_ws(text.byte(i)) && text.byte(i) != 61u8 && text.byte(i) != 62u8 {
+                    i += 1u64
+                }
+                let aname = xml_substr(text, ns, i)
+                while i < n && xml_is_ws(text.byte(i)) { i += 1u64 }
+                if i >= n || text.byte(i) != 61u8 { break }
+                i += 1u64
+                while i < n && xml_is_ws(text.byte(i)) { i += 1u64 }
+                if i >= n { break }
+                let q = text.byte(i)
+                if q != 34u8 && q != 39u8 { break }
+                i += 1u64
+                let vs = i
+                while i < n && text.byte(i) != q { i += 1u64 }
+                if i >= n { break }
+                let val = xml_substr(text, vs, i)
+                i += 1u64
+                let colon_pos: u64 = 0u64
+                let has_colon = false
+                for j in 0u64..aname.len() {
+                    if aname.byte(j) == 58u8 {
+                        colon_pos = j
+                        has_colon = true
+                    }
+                }
+                let local = if has_colon { xml_substr(aname, colon_pos + 1u64, aname.len()) } else { aname }
+                let lower = ascii_lower_str(local)
+                if lower == "appid" && app_id.is_none() {
+                    app_id = sl_parse_guid_text(val)
+                } else if lower == "skuid" && sku_id.is_none() {
+                    sku_id = sl_parse_guid_text(val)
+                } else if lower == "right" && !val.is_empty() && rights.len() < 16u64 {
+                    rights.push(ascii_lower_str(val))
+                }
+                if !sl_is_protected_attr(lower) && !attrs.contains_str(lower) {
+                    attrs.insert(move lower, move val)
+                }
+            }
+        }
+    }
+    SlLicenseRecord { raw: move raw, attrs: move attrs, app_id, sku_id, rights: move rights }
+}
+
+priv fn sl_validate_pkey(alg: str, pkey: str) -> Result<(str, str, str), i32> {
+    if alg.is_empty() { return .Err(E_INVALIDARG) }
+    let alg_lo = ascii_lower_str(alg)
+    let ok_alg = match alg_lo {
+        "msft:rm/algorithm/pkey/2005"
+        | "msft:rm/algorithm/pkey/2009"
+        | "msft:rm/algorithm/pkey/detect" => true
+        _ => false
+    }
+    if !ok_alg { return .Err(SL_E_PKEY_INVALID_ALGORITHM) }
+    if pkey.is_empty() || pkey.len() > SL_STORE_MAX_PKEY_CHARS { return .Err(SL_E_INVALID_PKEY) }
+    let norm_b = std.bytes.Bytes.with_capacity(pkey.len())
+    for i in 0u64..pkey.len() {
+        let c = pkey.byte(i)
+        if (c >= 48u8 && c <= 57u8) || (c >= 65u8 && c <= 90u8) {
+            norm_b.push_byte(c)
+        } else if c >= 97u8 && c <= 122u8 {
+            norm_b.push_byte(c - 32u8)
+        } else if c != 45u8 {
+            return .Err(SL_E_INVALID_PKEY)
+        }
+    }
+    let norm = (try norm_b.to_str()).ok() ?? ""
+    if norm.len() < 5u64 { return .Err(SL_E_INVALID_PKEY) }
+    let partial = xml_substr(norm, norm.len() - 5u64, norm.len())
+    .Ok((move alg_lo, move norm, move partial))
+}
+
+priv fn sl_read_opt_specific(cb: u32, pb_va: u64) -> Option<Vec<u8>> needs {
+    port_guest_mem.GuestMemSys, CryptoSec2Host
+} {
+    if cb == 0u32 {
+        return if pb_va == 0u64 { .Some([]) } else { .None }
+    }
+    read_checked_bytes(pb_va, cb.to_u64(), SL_STORE_MAX_SPECIFIC_BYTES)
+}
+
+priv fn sl_write_raw_out(
+    mut st: Win32T3CryptoSec2State,
+    kind_va: u64,
+    bytes_va: u64,
+    val_va: u64,
+    dtype: u32,
+    raw: [u8],
+) -> i32 needs { port_guest_mem.GuestMemSys, CryptoSec2Host } {
+    let mem = alloc_local_mem(mut st, raw.len(), true)
+    if mem == 0u64 { return E_OUTOFMEMORY }
+    if raw.len() > 0u64 { wr_bytes(mem, raw) }
+    if kind_va != 0u64 { wr_u32(kind_va, dtype) }
+    wr_u32(bytes_va, low_u32(raw.len()))
+    wr_u64(val_va, mem)
+    S_OK
+}
+
+priv fn sl_is_ascii_digits(s: str, expected: u64) -> bool {
+    if s.len() != expected { return false }
+    for i in 0u64..s.len() {
+        let c = s.byte(i)
+        if c < 48u8 || c > 57u8 { return false }
+    }
+    true
+}
+
+// ---------------------------------------------------------------------------
+// 12 shared slc.dll exports (sppc.dll forwards to slc.dll)
+// ---------------------------------------------------------------------------
+
+pub fn sl_get_license_file_id(
+    st: Win32T3CryptoSec2State,
+    h_slc: u64,
+    cb: u32,
+    pb_va: u64,
+    out_id_va: u64,
+) -> i32 needs { port_guest_mem.GuestMemSys, CryptoSec2Host } {
+    let sp: [(u64, u64); 1] = [(out_id_va, 16u64)]
+    if !sl_valid_hslc(st, h_slc) || !outputs_disjoint_valid(sp) { return E_INVALIDARG }
+    let .Some(bytes) = read_checked_bytes(pb_va, cb.to_u64(), SL_STORE_MAX_LICENSE_BYTES) else {
+        return E_INVALIDARG
+    }
+    if bytes.is_empty() { return E_INVALIDARG }
+    if !sl_valid_xml_document(bytes.view_of()) { return SL_E_LICENSE_FILE_NOT_INSTALLED }
+    wr_guid(out_id_va, sl_license_id(bytes.view_of()))
+    S_OK
+}
+
+pub fn sl_install_license(
+    mut st: Win32T3CryptoSec2State,
+    h_slc: u64,
+    cb: u32,
+    pb_va: u64,
+    out_id_va: u64,
+) -> i32 needs { port_guest_mem.GuestMemSys, CryptoSec2Host } {
+    let sp: [(u64, u64); 1] = [(out_id_va, 16u64)]
+    if !sl_valid_hslc(st, h_slc) || !outputs_disjoint_valid(sp) { return E_INVALIDARG }
+    let .Some(bytes) = read_checked_bytes(pb_va, cb.to_u64(), SL_STORE_MAX_LICENSE_BYTES) else {
+        return E_INVALIDARG
+    }
+    if bytes.is_empty() { return E_INVALIDARG }
+    if !sl_valid_xml_document(bytes.view_of()) { return SL_E_LICENSE_FILE_NOT_INSTALLED }
+    let id = sl_license_id(bytes.view_of())
+    if !st.sl_store.licenses.contains(id) && st.sl_store.licenses.len() >= SL_STORE_MAX_LICENSES {
+        return E_OUTOFMEMORY
+    }
+    let rec = sl_parse_license_record(move bytes)
+    st.sl_store.licenses.insert(id, move rec)
+    wr_guid(out_id_va, id)
+    S_OK
+}
+
+pub fn sl_get_license(
+    mut st: Win32T3CryptoSec2State,
+    h_slc: u64,
+    id_va: u64,
+    pcb_va: u64,
+    ppb_va: u64,
+) -> i32 needs { port_guest_mem.GuestMemSys, CryptoSec2Host } {
+    let sp: [(u64, u64); 2] = [(pcb_va, 4u64), (ppb_va, 8u64)]
+    if !sl_valid_hslc(st, h_slc) || !outputs_disjoint_valid(sp) { return E_INVALIDARG }
+    let .Some(id) = read_checked_guid(id_va) else { return E_INVALIDARG }
+    let raw = match st.sl_store.licenses.get_view(id) {
+        .Some(rec) => vec_from_slice(rec.raw.view_of())
+        .None => return SL_E_LICENSE_FILE_NOT_INSTALLED
+    }
+    let mem = alloc_local_mem(mut st, raw.len(), true)
+    if mem == 0u64 { return E_OUTOFMEMORY }
+    wr_bytes(mem, raw.view_of())
+    wr_u32(pcb_va, low_u32(raw.len()))
+    wr_u64(ppb_va, mem)
+    S_OK
+}
+
+pub fn sl_get_license_information(
+    mut st: Win32T3CryptoSec2State,
+    a: Win64Args,
+) -> i32 needs { port_guest_mem.GuestMemSys, CryptoSec2Host } {
+    let h_slc = a.rcx
+    let id_va = a.rdx
+    let name_va = a.r8
+    let kind_va = a.r9
+    let bytes_va = a.arg(4u64)
+    let val_va = a.arg(5u64)
+    if !sl_valid_hslc(st, h_slc) || !sl_valid_output(kind_va, bytes_va, val_va) {
+        return E_INVALIDARG
+    }
+    let .Some(id) = read_checked_guid(id_va) else { return E_INVALIDARG }
+    let .Some(vname) = read_wide_strict(name_va, 32768u64) else { return E_INVALIDARG }
+    if vname.is_empty() { return E_INVALIDARG }
+    let lower = ascii_lower_str(vname)
+    let found: Option<str> = match st.sl_store.licenses.get_view(id) {
+        .Some(rec) => match rec.attrs.get_view_str(lower) {
+            .Some(v) => .Some(v.to_owned())
+            .None => .None
+        }
+        .None => return SL_E_LICENSE_FILE_NOT_INSTALLED
+    }
+    let .Some(val) = found else { return SL_E_VALUE_NOT_FOUND }
+    let wide = win32_rt_base.utf8_to_utf16le_z(val)
+    sl_write_raw_out(mut st, kind_va, bytes_va, val_va, SL_DATA_SZ, wide.view_of())
+}
+
+pub fn sl_uninstall_license(
+    mut st: Win32T3CryptoSec2State,
+    h_slc: u64,
+    id_va: u64,
+) -> i32 needs { port_guest_mem.GuestMemSys, CryptoSec2Host } {
+    if !sl_valid_hslc(st, h_slc) { return E_INVALIDARG }
+    let .Some(id) = read_checked_guid(id_va) else { return E_INVALIDARG }
+    let admin = CryptoSec2Host.is_administrator()
+    if !st.sl_store.licenses.contains(id) { return SL_E_LICENSE_FILE_NOT_INSTALLED }
+    if !admin { return SL_E_LUA_ACCESSDENIED }
+    let _ = st.sl_store.licenses.remove(id)
+    S_OK
+}
+
+priv fn sl_install_pkey_inner(
+    mut st: Win32T3CryptoSec2State,
+    h_slc: u64,
+    sku_id: Option<Guid>,
+    alg_va: u64,
+    pkey_va: u64,
+    cb_spec: u32,
+    pb_spec: u64,
+    out_id_va: u64,
+) -> i32 needs { port_guest_mem.GuestMemSys, CryptoSec2Host } {
+    let sp: [(u64, u64); 1] = [(out_id_va, 16u64)]
+    if !sl_valid_hslc(st, h_slc) || !outputs_disjoint_valid(sp) { return E_INVALIDARG }
+    let .Some(alg) = read_wide_strict(alg_va, 1024u64) else { return E_INVALIDARG }
+    let .Some(pkey) = read_wide_strict(pkey_va, 1024u64) else { return E_INVALIDARG }
+    let .Some(spec) = sl_read_opt_specific(cb_spec, pb_spec) else { return E_INVALIDARG }
+    let (alg_lo, norm, partial) = match sl_validate_pkey(alg, pkey) {
+        .Ok(v) => v
+        .Err(hr) => return hr
+    }
+    let id = sl_pkey_id(alg_lo, norm, spec.view_of())
+    if !st.sl_store.pkeys.contains(id) && st.sl_store.pkeys.len() >= SL_STORE_MAX_PKEYS {
+        return E_OUTOFMEMORY
+    }
+    st.sl_store.pkeys.insert(
+        id,
+        SlPKeyRecord {
+            algorithm: move alg_lo
+            partial_key: move partial
+            specific_data: move spec
+            sku_id
+        },
+    )
+    wr_guid(out_id_va, id)
+    S_OK
+}
+
+pub fn sl_install_proof_of_purchase(
+    mut st: Win32T3CryptoSec2State,
+    a: Win64Args,
+) -> i32 needs { port_guest_mem.GuestMemSys, CryptoSec2Host } {
+    sl_install_pkey_inner(mut st, a.rcx, .None, a.rdx, a.r8, low_u32(a.r9), a.arg(4u64), a.arg(5u64))
+}
+
+pub fn sl_get_pkey_id(
+    st: Win32T3CryptoSec2State,
+    a: Win64Args,
+) -> i32 needs { port_guest_mem.GuestMemSys, CryptoSec2Host } {
+    let out_id_va = a.arg(5u64)
+    let sp: [(u64, u64); 1] = [(out_id_va, 16u64)]
+    if !sl_valid_hslc(st, a.rcx) || !outputs_disjoint_valid(sp) { return E_INVALIDARG }
+    let .Some(alg) = read_wide_strict(a.rdx, 1024u64) else { return E_INVALIDARG }
+    let .Some(pkey) = read_wide_strict(a.r8, 1024u64) else { return E_INVALIDARG }
+    let .Some(spec) = sl_read_opt_specific(low_u32(a.r9), a.arg(4u64)) else { return E_INVALIDARG }
+    let (alg_lo, norm, _) = match sl_validate_pkey(alg, pkey) {
+        .Ok(v) => v
+        .Err(hr) => return hr
+    }
+    let id = sl_pkey_id(alg_lo, norm, spec.view_of())
+    if !st.sl_store.pkeys.contains(id) { return SL_E_PKEY_NOT_INSTALLED }
+    wr_guid(out_id_va, id)
+    S_OK
+}
+
+pub fn sl_get_pkey_information(
+    mut st: Win32T3CryptoSec2State,
+    a: Win64Args,
+) -> i32 needs { port_guest_mem.GuestMemSys, CryptoSec2Host } {
+    let kind_va = a.r9
+    let bytes_va = a.arg(4u64)
+    let val_va = a.arg(5u64)
+    if !sl_valid_hslc(st, a.rcx) || !sl_valid_output(kind_va, bytes_va, val_va) {
+        return E_INVALIDARG
+    }
+    let .Some(id) = read_checked_guid(a.rdx) else { return E_INVALIDARG }
+    let .Some(vname) = read_wide_strict(a.r8, 1024u64) else { return E_INVALIDARG }
+    if vname.is_empty() { return E_INVALIDARG }
+    let lower = ascii_lower_str(vname)
+    let (dtype, payload): (u32, Vec<u8>) = match st.sl_store.pkeys.get_view(id) {
+        .Some(rec) => {
+            if lower == "partialproductkey" {
+                (SL_DATA_SZ, win32_rt_base.utf8_to_utf16le_z(rec.partial_key))
+            } else if lower == "algorithm" {
+                (SL_DATA_SZ, win32_rt_base.utf8_to_utf16le_z(rec.algorithm))
+            } else if lower == "pkeyspecificdata" && !rec.specific_data.is_empty() {
+                (SL_DATA_BINARY, vec_from_slice(rec.specific_data.view_of()))
+            } else {
+                return SL_E_VALUE_NOT_FOUND
+            }
+        }
+        .None => return SL_E_PKEY_NOT_INSTALLED
+    }
+    sl_write_raw_out(mut st, kind_va, bytes_va, val_va, dtype, payload.view_of())
+}
+
+pub fn sl_uninstall_proof_of_purchase(
+    mut st: Win32T3CryptoSec2State,
+    h_slc: u64,
+    id_va: u64,
+) -> i32 needs { port_guest_mem.GuestMemSys, CryptoSec2Host } {
+    if !sl_valid_hslc(st, h_slc) { return E_INVALIDARG }
+    let .Some(id) = read_checked_guid(id_va) else { return E_INVALIDARG }
+    let admin = CryptoSec2Host.is_administrator()
+    if !st.sl_store.pkeys.contains(id) { return SL_E_PKEY_NOT_INSTALLED }
+    if !admin { return SL_E_LUA_ACCESSDENIED }
+    let _ = st.sl_store.pkeys.remove(id)
+    let drop_skus: Vec<Guid> = []
+    for sku in st.sl_store.current_pkeys.keys_view() {
+        if st.sl_store.current_pkeys.get_view(sku) is .Some(pk) && pk == id {
+            drop_skus.push(sku)
+        }
+    }
+    for i in 0u64..drop_skus.len() {
+        let _ = st.sl_store.current_pkeys.remove(drop_skus[i])
+        let _ = st.sl_store.offline_iids.remove(drop_skus[i])
+        let _ = st.sl_store.offline_cids.remove(drop_skus[i])
+    }
+    S_OK
+}
+
+pub fn sl_consume_right(
+    st: Win32T3CryptoSec2State,
+    a: Win64Args,
+) -> i32 needs { port_guest_mem.GuestMemSys, CryptoSec2Host } {
+    if !sl_valid_hslc(st, a.rcx) || a.arg(4u64) != 0u64 { return E_INVALIDARG }
+    let .Some(app_id) = read_checked_guid(a.rdx) else { return E_INVALIDARG }
+    let sku_filter: Option<Guid> = if a.r8 == 0u64 {
+        .None
+    } else {
+        let .Some(s) = read_checked_guid(a.r8) else { return E_INVALIDARG }
+        .Some(s)
+    }
+    let right_filter: Option<str> = if a.r9 == 0u64 {
+        .None
+    } else {
+        let .Some(r) = read_wide_strict(a.r9, 1024u64) else { return E_INVALIDARG }
+        if r.is_empty() { return SL_E_RIGHT_NOT_GRANTED }
+        .Some(ascii_lower_str(r))
+    }
+    if app_id == sl_windows_app_id() || sku_filter == .Some(sl_windows_sku_id()) {
+        return SL_E_RIGHT_NOT_GRANTED
+    }
+    for lid in st.sl_store.licenses.keys_view() {
+        if st.sl_store.licenses.get_view(lid) is .Some(lic) {
+            if lic.app_id != .Some(app_id) { continue }
+            if sku_filter is .Some(sf) && lic.sku_id != .Some(sf) { continue }
+            if right_filter is .Some(rf) {
+                for j in 0u64..lic.rights.len() {
+                    if lic.rights[j] == rf { return S_OK }
+                }
+            } else if !lic.rights.is_empty() {
+                return S_OK
+            }
+        }
+    }
+    SL_E_RIGHT_NOT_GRANTED
+}
+
+priv fn sl_store_has_license_sku(st: Win32T3CryptoSec2State, sku: Guid) -> bool {
+    for lid in st.sl_store.licenses.keys_view() {
+        if st.sl_store.licenses.get_view(lid) is .Some(lic) && lic.sku_id == .Some(sku) {
+            return true
+        }
+    }
+    false
+}
+
+pub fn sl_generate_offline_installation_id(
+    mut st: Win32T3CryptoSec2State,
+    h_slc: u64,
+    sku_va: u64,
+    out_iid_va: u64,
+) -> i32 needs { port_guest_mem.GuestMemSys, CryptoSec2Host } {
+    let sp: [(u64, u64); 1] = [(out_iid_va, 8u64)]
+    if !sl_valid_hslc(st, h_slc) || !outputs_disjoint_valid(sp) { return E_INVALIDARG }
+    let .Some(sku) = read_checked_guid(sku_va) else { return E_INVALIDARG }
+    let .Some(pk) = st.sl_store.current_pkeys.get_cloned(sku) else {
+        if sku == sl_windows_sku_id() || sl_store_has_license_sku(st, sku) {
+            return SL_E_PKEY_NOT_INSTALLED
+        }
+        return SL_E_PRODUCT_SKU_NOT_INSTALLED
+    }
+    let digits = sl_generate_iid(sku, pk)
+    let wide = win32_rt_base.utf8_to_utf16le_z(digits)
+    st.sl_store.offline_iids.insert(sku, move digits)
+    let mem = alloc_local_mem(mut st, wide.len(), true)
+    if mem == 0u64 { return E_OUTOFMEMORY }
+    wr_bytes(mem, wide.view_of())
+    wr_u64(out_iid_va, mem)
+    S_OK
+}
+
+pub fn sl_deposit_offline_confirmation_id(
+    mut st: Win32T3CryptoSec2State,
+    h_slc: u64,
+    sku_va: u64,
+    iid_va: u64,
+    cid_va: u64,
+) -> i32 needs { port_guest_mem.GuestMemSys, CryptoSec2Host } {
+    if !sl_valid_hslc(st, h_slc) { return E_INVALIDARG }
+    let .Some(sku) = read_checked_guid(sku_va) else { return E_INVALIDARG }
+    let .Some(iid) = read_wide_strict(iid_va, 256u64) else { return E_INVALIDARG }
+    let .Some(cid) = read_wide_strict(cid_va, 256u64) else { return E_INVALIDARG }
+    if !sl_is_ascii_digits(iid, SL_OFFLINE_IID_DIGITS) || !sl_is_ascii_digits(cid, SL_OFFLINE_CID_DIGITS) {
+        return SL_E_INVALID_OFFLINE_BLOB
+    }
+    let expected = match st.sl_store.offline_iids.get_view(sku) {
+        .Some(e) => e.to_owned()
+        .None => return if st.sl_store.current_pkeys.contains(sku) {
+            SL_E_INVALID_OFFLINE_BLOB
+        } else {
+            SL_E_PRODUCT_SKU_NOT_INSTALLED
+        }
+    }
+    if expected != iid { return SL_E_INVALID_OFFLINE_BLOB }
+    st.sl_store.offline_cids.insert(sku, move cid)
+    S_OK
+}
+
+// ---------------------------------------------------------------------------
+// 4 sppc.dll-only exports
+// ---------------------------------------------------------------------------
+
+pub fn sl_install_proof_of_purchase_ex(
+    mut st: Win32T3CryptoSec2State,
+    a: Win64Args,
+) -> i32 needs { port_guest_mem.GuestMemSys, CryptoSec2Host } {
+    if read_checked_guid(a.rdx).is_none() { return E_INVALIDARG }
+    let sku_id: Option<Guid> = if a.r8 == 0u64 {
+        .None
+    } else {
+        let .Some(s) = read_checked_guid(a.r8) else { return E_INVALIDARG }
+        .Some(s)
+    }
+    sl_install_pkey_inner(mut st, a.rcx, sku_id, a.r9, a.arg(4u64), low_u32(a.arg(5u64)), a.arg(6u64), a.arg(7u64))
+}
+
+pub fn sl_set_current_product_key(
+    mut st: Win32T3CryptoSec2State,
+    h_slc: u64,
+    sku_va: u64,
+    pk_va: u64,
+) -> i32 needs { port_guest_mem.GuestMemSys, CryptoSec2Host } {
+    if !sl_valid_hslc(st, h_slc) { return E_INVALIDARG }
+    let .Some(sku) = read_checked_guid(sku_va) else { return E_INVALIDARG }
+    let .Some(pk) = read_checked_guid(pk_va) else { return E_INVALIDARG }
+    if sku == sl_windows_sku_id() { return SL_E_OPERATION_NOT_ALLOWED }
+    let pk_sku = match st.sl_store.pkeys.get_view(pk) {
+        .Some(rec) => rec.sku_id
+        .None => return SL_E_PKEY_NOT_INSTALLED
+    }
+    if pk_sku != .Some(sku) && !sl_store_has_license_sku(st, sku) {
+        return SL_E_PRODUCT_SKU_NOT_INSTALLED
+    }
+    st.sl_store.current_pkeys.insert(sku, pk)
+    let _ = st.sl_store.offline_iids.remove(sku)
+    let _ = st.sl_store.offline_cids.remove(sku)
+    S_OK
+}
+
+pub fn sl_get_authentication_result(
+    st: Win32T3CryptoSec2State,
+    h_slc: u64,
+    pcb_va: u64,
+    ppb_va: u64,
+) -> i32 needs { CryptoSec2Host } {
+    let sp: [(u64, u64); 2] = [(pcb_va, 4u64), (ppb_va, 8u64)]
+    if !sl_valid_hslc(st, h_slc) || !outputs_disjoint_valid(sp) { return E_INVALIDARG }
+    SL_E_AUTHN_CHALLENGE_NOT_SET
+}
+
+pub fn sl_is_genuine_local_ex(
+    app_va: u64,
+    sku_va: u64,
+    state_va: u64,
+) -> i32 needs { port_guest_mem.GuestMemSys, CryptoSec2Host } {
+    let sp: [(u64, u64); 1] = [(state_va, 4u64)]
+    if !outputs_disjoint_valid(sp) || read_checked_guid(app_va).is_none() { return E_INVALIDARG }
+    if sku_va != 0u64 && read_checked_guid(sku_va).is_none() { return E_INVALIDARG }
+    wr_u32(state_va, SL_GEN_STATE_INVALID_LICENSE)
+    S_OK
+}

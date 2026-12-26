@@ -1,0 +1,122 @@
+// SPDX-License-Identifier: MIT OR Apache-2.0
+/// Unit tests for the 11 `bluetoothapis.dll` BLE GATT + legacy auth exports
+/// added in `bt_gatt.blood`.
+namespace win32_t3_dev_stor_1
+
+test "bluetooth gatt ext store roundtrip and legacy auth response" {
+    provide { port_guest_mem.GuestMemSys } {
+        let h = win32_rt_base.GuestHeap.create(0u32, 65536u64, 0u64)?
+        let st = new()
+        let unknown = 0x5447_9999u64
+        let ctx_va = t_alloc(mut h, 8u64)
+        let actual_va = t_alloc(mut h, 2u64)
+        t_eq(t_hr(t_call(mut st, DLL_BLUETOOTHAPIS, "BluetoothGATTBeginReliableWrite", Win64Args.from_regs(unknown, 0u64, 0u64, 0u64, 0u64))), E_POINTER)
+        t_eq(t_hr(t_call(mut st, DLL_BLUETOOTHAPIS, "BluetoothGATTBeginReliableWrite", Win64Args.from_regs(unknown, ctx_va, 0x8000u64, 0u64, 0u64))), E_INVALIDARG)
+        t_eq(t_hr(t_call(mut st, DLL_BLUETOOTHAPIS, "BluetoothGATTBeginReliableWrite", Win64Args.from_regs(unknown, ctx_va, 0u64, 0u64, 0u64))), E_HANDLE)
+        let stk0 = t_stack(mut h, [actual_va, 0u64])
+        port_guest_mem.GuestMemSys.wr_u16(actual_va, 99u16)
+        t_eq(t_hr(t_call(mut st, DLL_BLUETOOTHAPIS, "BluetoothGATTGetIncludedServices", Win64Args.from_regs(unknown, 0u64, 0u64, 0u64, stk0))), E_HANDLE)
+        t_eq(port_guest_mem.GuestMemSys.rd_u16(actual_va), 0u16)
+        t_eq(t_hr(t_call(mut st, DLL_BLUETOOTHAPIS, "BluetoothGATTUnregisterEvent", Win64Args.from_regs(0u64, 0u64, 0u64, 0u64, 0u64))), E_HANDLE)
+
+        // Seed a caller-owned guest GATT device handle directly on st.bt.gatt.
+        let dev_h = 0x5447_1001u64
+        let dev = bt_gatt_device_empty()
+        let svc_raw: [u8; 24] = [0u8; 24]
+        svc_raw[0u64] = 1u8
+        svc_raw[4u64] = 0x0Fu8
+        svc_raw[5u64] = 0x18u8
+        svc_raw[20u64] = 0x10u8
+        dev.included_services.push(BtGattIncludedService { parent_handle: 1u16, raw: svc_raw })
+        let uuid_raw: [u8; 20] = [0u8; 20]
+        uuid_raw[0u64] = 1u8
+        uuid_raw[4u64] = 0x02u8
+        uuid_raw[5u64] = 0x29u8
+        dev.descriptors.push(BtGattDescriptor {
+            service_handle: 1u16
+            characteristic_handle: 2u16
+            descriptor_type: 2i32
+            uuid_raw
+            attribute_handle: 4u16
+            detail_raw: [0u8; 48]
+            data: [1u8, 0u8]
+        })
+        st.bt.gatt.devices.insert(dev_h, move dev)
+
+        // Included service query + descriptor value update
+        let parent_va = t_alloc(mut h, 24u64)
+        port_guest_mem.GuestMemSys.wr_u16(parent_va + 20u64, 1u16)
+        let svc_out = t_alloc(mut h, 24u64)
+        t_eq(t_hr(t_call(mut st, DLL_BLUETOOTHAPIS, "BluetoothGATTGetIncludedServices", Win64Args.from_regs(dev_h, parent_va, 0u64, 0u64, stk0))), hr_from_win32(ERROR_MORE_DATA))
+        t_eq(port_guest_mem.GuestMemSys.rd_u16(actual_va), 1u16)
+        t_eq(t_hr(t_call(mut st, DLL_BLUETOOTHAPIS, "BluetoothGATTGetIncludedServices", Win64Args.from_regs(dev_h, parent_va, 1u64, svc_out, stk0))), S_OK)
+        t_eq(port_guest_mem.GuestMemSys.rd_u16(svc_out + 20u64), 0x10u16)
+
+        let ch_va = t_alloc(mut h, 36u64)
+        port_guest_mem.GuestMemSys.wr_u16(ch_va, 1u16)
+        port_guest_mem.GuestMemSys.wr_u16(ch_va + 24u64, 2u16)
+        port_guest_mem.GuestMemSys.wr_u16(ch_va + 26u64, 3u16)
+        let desc_out = t_alloc(mut h, 32u64)
+        t_eq(t_hr(t_call(mut st, DLL_BLUETOOTHAPIS, "BluetoothGATTGetDescriptors", Win64Args.from_regs(dev_h, ch_va, 1u64, desc_out, stk0))), S_OK)
+        t_eq(port_guest_mem.GuestMemSys.rd_u16(desc_out + 28u64), 4u16)
+
+        let dv_va = t_alloc(mut h, 96u64)
+        let req_va = t_alloc(mut h, 2u64)
+        let stk_dv = t_stack(mut h, [req_va, 0u64])
+        t_eq(t_hr(t_call(mut st, DLL_BLUETOOTHAPIS, "BluetoothGATTGetDescriptorValue", Win64Args.from_regs(dev_h, desc_out, 0u64, 0u64, stk_dv))), hr_from_win32(ERROR_MORE_DATA))
+        t_eq(port_guest_mem.GuestMemSys.rd_u16(req_va), 80u16)
+        port_guest_mem.GuestMemSys.wr_u32(dv_va, 2u32)
+        port_guest_mem.GuestMemSys.wr_u32(dv_va + 72u64, 2u32)
+        port_guest_mem.GuestMemSys.wr_u8(dv_va + 76u64, 0xAAu8)
+        port_guest_mem.GuestMemSys.wr_u8(dv_va + 77u64, 0xBBu8)
+        t_eq(t_hr(t_call(mut st, DLL_BLUETOOTHAPIS, "BluetoothGATTSetDescriptorValue", Win64Args.from_regs(dev_h, desc_out, dv_va, 0u64, 0u64))), S_OK)
+        let dv2_va = t_alloc(mut h, 96u64)
+        t_eq(t_hr(t_call(mut st, DLL_BLUETOOTHAPIS, "BluetoothGATTGetDescriptorValue", Win64Args.from_regs(dev_h, desc_out, 96u64, dv2_va, stk_dv))), S_OK)
+        t_eq(port_guest_mem.GuestMemSys.rd_u8(dv2_va + 76u64), 0xAAu8)
+        t_eq(port_guest_mem.GuestMemSys.rd_u8(dv2_va + 77u64), 0xBBu8)
+
+        // Reliable write abort & commit + event register/unregister
+        let cv_va = t_alloc(mut h, 8u64)
+        port_guest_mem.GuestMemSys.wr_u32(cv_va, 2u32)
+        port_guest_mem.GuestMemSys.wr_u8(cv_va + 4u64, 0x12u8)
+        port_guest_mem.GuestMemSys.wr_u8(cv_va + 5u64, 0x34u8)
+        let stk_z = t_stack(mut h, [0u64])
+        t_eq(t_hr(t_call(mut st, DLL_BLUETOOTHAPIS, "BluetoothGATTBeginReliableWrite", Win64Args.from_regs(dev_h, ctx_va, 0u64, 0u64, 0u64))), S_OK)
+        let tx = port_guest_mem.GuestMemSys.rd_u64(ctx_va)
+        assert(tx != 0u64)
+        t_eq(t_hr(t_call(mut st, DLL_BLUETOOTHAPIS, "BluetoothGATTSetCharacteristicValue", Win64Args.from_regs(dev_h, ch_va, cv_va, tx, stk_z))), S_OK)
+        t_eq(t_hr(t_call(mut st, DLL_BLUETOOTHAPIS, "BluetoothGATTAbortReliableWrite", Win64Args.from_regs(dev_h, tx, 0u64, 0u64, 0u64))), S_OK)
+        t_eq(t_hr(t_call(mut st, DLL_BLUETOOTHAPIS, "BluetoothGATTEndReliableWrite", Win64Args.from_regs(dev_h, tx, 0u64, 0u64, 0u64))), E_INVALIDARG)
+
+        t_eq(t_hr(t_call(mut st, DLL_BLUETOOTHAPIS, "BluetoothGATTBeginReliableWrite", Win64Args.from_regs(dev_h, ctx_va, 0u64, 0u64, 0u64))), S_OK)
+        let tx2 = port_guest_mem.GuestMemSys.rd_u64(ctx_va)
+        t_eq(t_hr(t_call(mut st, DLL_BLUETOOTHAPIS, "BluetoothGATTSetCharacteristicValue", Win64Args.from_regs(dev_h, ch_va, cv_va, tx2, stk_z))), S_OK)
+        t_eq(t_hr(t_call(mut st, DLL_BLUETOOTHAPIS, "BluetoothGATTEndReliableWrite", Win64Args.from_regs(dev_h, tx2, 0u64, 0u64, 0u64))), S_OK)
+
+        let reg_va = t_alloc(mut h, 40u64)
+        port_guest_mem.GuestMemSys.wr_u16(reg_va, 1u16)
+        port_guest_mem.GuestMemSys.wr_u16(reg_va + 28u64, 2u16)
+        let ev_out = t_alloc(mut h, 8u64)
+        let stk_ev = t_stack(mut h, [0u64, ev_out, 0u64])
+        t_eq(t_hr(t_call(mut st, DLL_BLUETOOTHAPIS, "BluetoothGATTRegisterEvent", Win64Args.from_regs(dev_h, 0u64, reg_va, 0x1000u64, stk_ev))), S_OK)
+        let ev_h = port_guest_mem.GuestMemSys.rd_u64(ev_out)
+        assert(ev_h != 0u64)
+        t_eq(t_hr(t_call(mut st, DLL_BLUETOOTHAPIS, "BluetoothGATTUnregisterEvent", Win64Args.from_regs(ev_h, 0u64, 0u64, 0u64, 0u64))), S_OK)
+        t_eq(t_hr(t_call(mut st, DLL_BLUETOOTHAPIS, "BluetoothGATTUnregisterEvent", Win64Args.from_regs(ev_h, 0u64, 0u64, 0u64, 0u64))), E_HANDLE)
+
+        // Legacy auth response validation
+        let btdi = t_alloc(mut h, 560u64)
+        let pin = t_wstr(mut h, "1234")
+        let empty = t_wstr(mut h, "")
+        let long_pin = t_wstr(mut h, "0123456789ABCDEFG")
+        t_eq(t_call(mut st, DLL_BLUETOOTHAPIS, "BluetoothSendAuthenticationResponse", Win64Args.from_regs(0u64, 0u64, pin, 0u64, 0u64)), ERROR_INVALID_PARAMETER.to_u64())
+        t_eq(t_call(mut st, DLL_BLUETOOTHAPIS, "BluetoothSendAuthenticationResponse", Win64Args.from_regs(0u64, btdi, pin, 0u64, 0u64)), ERROR_REVISION_MISMATCH.to_u64())
+        port_guest_mem.GuestMemSys.wr_u32(btdi, 560u32)
+        t_eq(t_call(mut st, DLL_BLUETOOTHAPIS, "BluetoothSendAuthenticationResponse", Win64Args.from_regs(0u64, btdi, empty, 0u64, 0u64)), ERROR_INVALID_PARAMETER.to_u64())
+        t_eq(t_call(mut st, DLL_BLUETOOTHAPIS, "BluetoothSendAuthenticationResponse", Win64Args.from_regs(0u64, btdi, long_pin, 0u64, 0u64)), ERROR_INVALID_PARAMETER.to_u64())
+        t_eq(t_call(mut st, DLL_BLUETOOTHAPIS, "BluetoothSendAuthenticationResponse", Win64Args.from_regs(0u64, btdi, pin, 0u64, 0u64)), ERROR_CALL_NOT_IMPLEMENTED.to_u64())
+
+        st.destroy()
+        t_free_heap(mut h)
+    }
+}

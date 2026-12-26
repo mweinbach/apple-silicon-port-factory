@@ -433,7 +433,22 @@ pub const WNASPI_EXPORT_NAMES: [str; 7] = [
     "TranslateASPI32Address" // 384 (6) @7
 ]
 
-/// Return the exact symbol name for dense `.FnPtr` slot `id` (`0..385`).
+/// Additional `bluetoothapis.dll` BLE GATT + legacy auth exports (`11`, ids `385..396`).
+pub const BT_EXT_EXPORT_NAMES: [str; 11] = [
+    "BluetoothGATTAbortReliableWrite" // 385 (0)
+    "BluetoothGATTBeginReliableWrite" // 386 (1)
+    "BluetoothGATTEndReliableWrite" // 387 (2)
+    "BluetoothGATTGetDescriptorValue" // 388 (3)
+    "BluetoothGATTGetDescriptors" // 389 (4)
+    "BluetoothGATTGetIncludedServices" // 390 (5)
+    "BluetoothGATTRegisterEvent" // 391 (6)
+    "BluetoothGATTSetCharacteristicValue" // 392 (7)
+    "BluetoothGATTSetDescriptorValue" // 393 (8)
+    "BluetoothGATTUnregisterEvent" // 394 (9)
+    "BluetoothSendAuthenticationResponse" // 395 (10)
+]
+
+/// Return the exact symbol name for dense `.FnPtr` slot `id` (`0..396`).
 pub fn export_name_by_id(id: u32) -> Option<str> {
     let idx = id.to_u64()
     if idx < CLD_BASE_ID { return .Some(BT_EXPORT_NAMES[idx - BT_BASE_ID].clone()) }
@@ -444,11 +459,12 @@ pub fn export_name_by_id(id: u32) -> Option<str> {
     if idx < VSS_BASE_ID { return .Some(SRCLIENT_EXPORT_NAMES[idx - SRCLIENT_BASE_ID].clone()) }
     if idx < WIM_BASE_ID { return .Some(VSS_EXPORT_NAMES[idx - VSS_BASE_ID].clone()) }
     if idx < WNASPI_BASE_ID { return .Some(WIM_EXPORT_NAMES[idx - WIM_BASE_ID].clone()) }
-    if idx < EXPORT_COUNT { return .Some(WNASPI_EXPORT_NAMES[idx - WNASPI_BASE_ID].clone()) }
+    if idx < BT_EXT_BASE_ID { return .Some(WNASPI_EXPORT_NAMES[idx - WNASPI_BASE_ID].clone()) }
+    if idx < EXPORT_COUNT { return .Some(BT_EXT_EXPORT_NAMES[idx - BT_EXT_BASE_ID].clone()) }
     .None
 }
 
-/// Return the canonical DLL key for dense `.FnPtr` slot `id` (`0..385`).
+/// Return the canonical DLL key for dense `.FnPtr` slot `id` (`0..396`).
 pub fn export_dll_by_id(id: u32) -> Option<str> {
     let idx = id.to_u64()
     if idx < CLD_BASE_ID { return .Some(DLL_BLUETOOTHAPIS) }
@@ -459,7 +475,8 @@ pub fn export_dll_by_id(id: u32) -> Option<str> {
     if idx < VSS_BASE_ID { return .Some(DLL_SRCLIENT) }
     if idx < WIM_BASE_ID { return .Some(DLL_VSSAPI) }
     if idx < WNASPI_BASE_ID { return .Some(DLL_WIMGAPI) }
-    if idx < EXPORT_COUNT { return .Some(DLL_WNASPI32) }
+    if idx < BT_EXT_BASE_ID { return .Some(DLL_WNASPI32) }
+    if idx < EXPORT_COUNT { return .Some(DLL_BLUETOOTHAPIS) }
     .None
 }
 
@@ -479,7 +496,10 @@ priv fn bsearch_names(names: [str], base: u64, target: str) -> Option<u32> {
 /// and exact case-sensitive symbol name.
 pub fn export_id_by_dll_and_name(dll: str, name: str) -> Option<u32> {
     if eq_ci(dll, DLL_BLUETOOTHAPIS) || eq_ci(dll, PE_ALIAS_BTHPROPS) {
-        return bsearch_names(BT_EXPORT_NAMES, BT_BASE_ID, name)
+        if bsearch_names(BT_EXPORT_NAMES, BT_BASE_ID, name) is .Some(id) {
+            return .Some(id)
+        }
+        return bsearch_names(BT_EXT_EXPORT_NAMES, BT_EXT_BASE_ID, name)
     }
     if eq_ci(dll, DLL_CLDAPI) { return bsearch_names(CLD_EXPORT_NAMES, CLD_BASE_ID, name) }
     if eq_ci(dll, DLL_DIFXAPI) { return bsearch_names(DIFX_EXPORT_NAMES, DIFX_BASE_ID, name) }

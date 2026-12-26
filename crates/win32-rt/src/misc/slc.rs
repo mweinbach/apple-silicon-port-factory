@@ -36,6 +36,16 @@ pub(super) mod queries;
 pub use queries::{SLGetProductSkuInformation, SLGetSLIDList, SLGetServiceInformation};
 // @exports SLGetProductSkuInformation SLGetSLIDList SLGetServiceInformation
 
+pub(super) mod store;
+pub use store::{
+    SLConsumeRight, SLDepositOfflineConfirmationId, SLGenerateOfflineInstallationId, SLGetLicense,
+    SLGetLicenseFileId, SLGetLicenseInformation, SLGetPKeyId, SLGetPKeyInformation,
+    SLInstallLicense, SLInstallProofOfPurchase, SLUninstallLicense, SLUninstallProofOfPurchase,
+};
+// @exports SLConsumeRight SLDepositOfflineConfirmationId SLGenerateOfflineInstallationId SLGetLicense
+// @exports SLGetLicenseFileId SLGetLicenseInformation SLGetPKeyId SLGetPKeyInformation
+// @exports SLInstallLicense SLInstallProofOfPurchase SLUninstallLicense SLUninstallProofOfPurchase
+
 pub static EXTRA_EXPORTS: &[crate::Export] = &[];
 pub static ORDINALS: &[(u16, &str)] = &[
     (34, "SLRegisterWindowsEvent"),

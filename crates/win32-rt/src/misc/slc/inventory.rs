@@ -24,7 +24,7 @@ const MAX_APPLICATIONS: usize = 256;
 
 static INVENTORY: Mutex<BTreeMap<Id, Arc<[u8]>>> = Mutex::new(BTreeMap::new());
 
-fn document(bytes: &[u8]) -> bool {
+pub(super) fn document(bytes: &[u8]) -> bool {
     let Ok(decoded) = decode_xml_bytes(bytes, 0) else {
         return false;
     };

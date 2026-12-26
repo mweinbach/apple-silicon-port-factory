@@ -1,0 +1,528 @@
+// SPDX-License-Identifier: MIT OR Apache-2.0
+/// Public BLE GATT client APIs (`bluetoothleapis.h`) and legacy
+/// `BluetoothSendAuthenticationResponse` (`bluetoothapis.h`) for
+/// `bluetoothapis.dll` (verified against `windows-sys`
+/// `Windows.Win32.Devices.Bluetooth`).
+///
+/// Strictly guest-local and caller-owned inside `BtState.gatt` (zero globals,
+/// zero new TLS slots). Unknown/unregistered device handles return `E_HANDLE`
+/// (`HRESULT_FROM_WIN32(ERROR_INVALID_HANDLE)`), matching `BluetoothGATTGetServices`
+/// without faking a physical Bluetooth LE radio.
+namespace win32_t3_dev_stor_1
+
+priv const BT_GATT_FLAG_MASK: u32 = 0x0000_007Fu32
+priv const BT_GATT_EVENT_VALUE_CHANGED: i32 = 0i32
+priv const BT_GATT_DESC_TYPE_MAX: i32 = 6i32
+priv const BT_GATT_MAX_VALUE_BYTES: u64 = 512u64
+priv const BT_GATT_MAX_TX_PER_DEV: u64 = 256u64
+priv const BT_GATT_MAX_STAGED_WRITES: u64 = 64u64
+priv const BT_GATT_MAX_VALUES: u64 = 256u64
+priv const BT_GATT_MAX_EVENTS: u64 = 256u64
+priv const BT_GATT_MAX_REG_CHARS: u64 = 64u64
+priv const BT_MAX_PIN_SIZE: u64 = 16u64
+
+priv const BT_GATT_SERVICE_SIZE: u64 = 24u64
+priv const BT_GATT_CHAR_SIZE: u64 = 36u64
+priv const BT_GATT_CHAR_VALUE_HDR: u64 = 4u64
+priv const BT_GATT_DESC_SIZE: u64 = 32u64
+priv const BT_GATT_DESC_VALUE_HDR: u64 = 76u64
+priv const BT_GATT_DESC_VALUE_MIN: u64 = 80u64
+priv const BT_GATT_EVENT_REG_HDR: u64 = 4u64
+
+@derive(Copy)
+priv struct BtGattIncludedService {
+    parent_handle: u16
+    raw: [u8; 24]
+}
+
+priv struct BtGattDescriptor {
+    service_handle: u16
+    characteristic_handle: u16
+    descriptor_type: i32
+    uuid_raw: [u8; 20]
+    attribute_handle: u16
+    detail_raw: [u8; 48]
+    data: Vec<u8>
+}
+
+priv struct BtGattStagedWrite {
+    val_handle: u16
+    data: Vec<u8>
+}
+
+priv struct BtGattDevice {
+    included_services: Vec<BtGattIncludedService>
+    descriptors: Vec<BtGattDescriptor>
+    char_values: Map<u16, Vec<u8>>
+    reliable_writes: Map<u64, Vec<BtGattStagedWrite>>
+}
+
+priv struct BtGattEventReg {
+    service_handle: u64
+    callback: u64
+    context: u64
+    char_handles: Vec<u16>
+}
+
+priv struct BtGattState {
+    next_tx: u64
+    next_event: u64
+    devices: Map<u64, BtGattDevice>
+    events: Map<u64, BtGattEventReg>
+}
+
+priv fn bt_gatt_state_empty() -> BtGattState {
+    BtGattState {
+        next_tx: 0x4757_0001u64
+        next_event: 0x4745_0001u64
+        devices: Map.new()
+        events: Map.new()
+    }
+}
+
+priv fn bt_gatt_device_empty() -> BtGattDevice {
+    BtGattDevice {
+        included_services: []
+        descriptors: []
+        char_values: Map.new()
+        reliable_writes: Map.new()
+    }
+}
+
+priv fn bt_gatt_invalid_handle(h: u64) -> bool {
+    h == 0u64 || h == INVALID_HANDLE_VALUE
+}
+
+priv fn bt_gatt_hr_oom() -> i32 {
+    hr_from_win32(ERROR_OUTOFMEMORY)
+}
+
+priv fn bt_gatt_clone_bytes(src: [u8]) -> Vec<u8> {
+    let out: Vec<u8> = Vec.with_capacity(src.len())
+    for i in 0u64..src.len() { out.push(src[i]) }
+    move out
+}
+
+priv fn bt_gatt_write_u16_into(mut buf: Vec<u8>, off: u64, v: u16) {
+    buf[off] = (v & 0xFFu16).to_u8()
+    buf[off + 1u64] = ((v >> 8u16) & 0xFFu16).to_u8()
+}
+
+priv fn bt_gatt_write_u32_into(mut buf: Vec<u8>, off: u64, v: u32) {
+    buf[off] = (v & 0xFFu32).to_u8()
+    buf[off + 1u64] = ((v >> 8u32) & 0xFFu32).to_u8()
+    buf[off + 2u64] = ((v >> 16u32) & 0xFFu32).to_u8()
+    buf[off + 3u64] = ((v >> 24u32) & 0xFFu32).to_u8()
+}
+
+priv fn bt_gatt_next_id(cur: u64) -> u64 {
+    if cur == 0x00FF_FFFF_FFFF_FFFFu64 { 1u64 } else { cur + 1u64 }
+}
+
+priv fn bt_gatt_begin_reliable_write(
+    mut gatt: BtGattState,
+    h_dev: u64,
+    ctx_out_va: u64,
+    flags: u32,
+) -> i32 needs { port_guest_mem.GuestMemSys, DevStor1Host } {
+    if ctx_out_va == 0u64 { return E_POINTER }
+    if (flags & (BT_GATT_FLAG_MASK ^ 0xFFFF_FFFFu32)) != 0u32 { return E_INVALIDARG }
+    if bt_gatt_invalid_handle(h_dev) { return E_HANDLE }
+    if !writable(ctx_out_va, 8u64) { return E_POINTER }
+    let .Some(dev) = gatt.devices.remove(h_dev) else { return E_HANDLE }
+    if dev.reliable_writes.len() >= BT_GATT_MAX_TX_PER_DEV {
+        gatt.devices.insert(h_dev, move dev)
+        return bt_gatt_hr_oom()
+    }
+    let tx = gatt.next_tx
+    gatt.next_tx = bt_gatt_next_id(tx)
+    dev.reliable_writes.insert(tx, [])
+    gatt.devices.insert(h_dev, move dev)
+    let _ = guest_wr_u64(ctx_out_va, tx)
+    S_OK
+}
+
+priv fn bt_gatt_end_reliable_write(
+    mut gatt: BtGattState,
+    h_dev: u64,
+    tx: u64,
+    flags: u32,
+) -> i32 {
+    if (flags & (BT_GATT_FLAG_MASK ^ 0xFFFF_FFFFu32)) != 0u32 { return E_INVALIDARG }
+    if bt_gatt_invalid_handle(h_dev) { return E_HANDLE }
+    if tx == 0u64 { return E_INVALIDARG }
+    let .Some(dev) = gatt.devices.remove(h_dev) else { return E_HANDLE }
+    let .Some(staged) = dev.reliable_writes.remove(tx) else {
+        gatt.devices.insert(h_dev, move dev)
+        return E_INVALIDARG
+    }
+    for i in 0u64..staged.len() {
+        let vh = staged[i].val_handle
+        if !dev.char_values.contains(vh) && dev.char_values.len() >= BT_GATT_MAX_VALUES {
+            gatt.devices.insert(h_dev, move dev)
+            return bt_gatt_hr_oom()
+        }
+        dev.char_values.insert(vh, bt_gatt_clone_bytes(staged[i].data.view_of()))
+    }
+    gatt.devices.insert(h_dev, move dev)
+    S_OK
+}
+
+priv fn bt_gatt_abort_reliable_write(
+    mut gatt: BtGattState,
+    h_dev: u64,
+    tx: u64,
+    flags: u32,
+) -> i32 {
+    if (flags & (BT_GATT_FLAG_MASK ^ 0xFFFF_FFFFu32)) != 0u32 { return E_INVALIDARG }
+    if bt_gatt_invalid_handle(h_dev) { return E_HANDLE }
+    if tx == 0u64 { return E_INVALIDARG }
+    let .Some(dev) = gatt.devices.remove(h_dev) else { return E_HANDLE }
+    let removed = dev.reliable_writes.remove(tx).is_some()
+    gatt.devices.insert(h_dev, move dev)
+    if removed { S_OK } else { E_INVALIDARG }
+}
+
+priv fn bt_gatt_get_included_services(
+    gatt: BtGattState,
+    h_dev: u64,
+    parent_va: u64,
+    count: u16,
+    buf_va: u64,
+    actual_va: u64,
+    flags: u32,
+) -> i32 needs { port_guest_mem.GuestMemSys, DevStor1Host } {
+    if actual_va == 0u64 { return E_POINTER }
+    if (flags & (BT_GATT_FLAG_MASK ^ 0xFFFF_FFFFu32)) != 0u32
+        || (buf_va == 0u64) != (count == 0u16)
+    {
+        return E_INVALIDARG
+    }
+    if bt_gatt_invalid_handle(h_dev) { return E_HANDLE }
+    if !writable(actual_va, 2u64) { return E_POINTER }
+    let filter_parent = parent_va != 0u64
+    let parent_handle: u16 = 0u16
+    if filter_parent {
+        if !readable(parent_va, BT_GATT_SERVICE_SIZE) { return E_POINTER }
+        parent_handle = guest_rd_u16(parent_va + 20u64) ?? 0u16
+    }
+    if count != 0u16 && !writable(buf_va, count.to_u64() * BT_GATT_SERVICE_SIZE) {
+        return E_POINTER
+    }
+    let .Some(dev) = gatt.devices.get_view(h_dev) else {
+        let _ = guest_wr_u16(actual_va, 0u16)
+        return hr_from_win32(ERROR_INVALID_HANDLE)
+    }
+    let matched: Vec<[u8; 24]> = []
+    for i in 0u64..dev.included_services.len() {
+        let item = dev.included_services[i]
+        if !filter_parent || item.parent_handle == parent_handle {
+            matched.push(item.raw)
+        }
+    }
+    if matched.len() > 0xFFFFu64 { return bt_gatt_hr_oom() }
+    let _ = guest_wr_u16(actual_va, (matched.len() & 0xFFFFu64).to_u16())
+    if count.to_u64() < matched.len() { return hr_from_win32(ERROR_MORE_DATA) }
+    for i in 0u64..matched.len() {
+        let _ = guest_write_bytes(buf_va + i * BT_GATT_SERVICE_SIZE, matched[i])
+    }
+    S_OK
+}
+
+priv fn bt_gatt_get_descriptors(
+    gatt: BtGattState,
+    h_dev: u64,
+    char_va: u64,
+    count: u16,
+    buf_va: u64,
+    actual_va: u64,
+    flags: u32,
+) -> i32 needs { port_guest_mem.GuestMemSys, DevStor1Host } {
+    if actual_va == 0u64 { return E_POINTER }
+    if (flags & (BT_GATT_FLAG_MASK ^ 0xFFFF_FFFFu32)) != 0u32
+        || char_va == 0u64
+        || (buf_va == 0u64) != (count == 0u16)
+    {
+        return E_INVALIDARG
+    }
+    if bt_gatt_invalid_handle(h_dev) { return E_HANDLE }
+    if !writable(actual_va, 2u64) || !readable(char_va, BT_GATT_CHAR_SIZE) { return E_POINTER }
+    if count != 0u16 && !writable(buf_va, count.to_u64() * BT_GATT_DESC_SIZE) { return E_POINTER }
+    let svc_h = guest_rd_u16(char_va) ?? 0u16
+    let ch_h = guest_rd_u16(char_va + 24u64) ?? 0u16
+    let .Some(dev) = gatt.devices.get_view(h_dev) else {
+        let _ = guest_wr_u16(actual_va, 0u16)
+        return hr_from_win32(ERROR_INVALID_HANDLE)
+    }
+    let matched: Vec<u64> = []
+    for i in 0u64..dev.descriptors.len() {
+        if dev.descriptors[i].service_handle == svc_h
+            && dev.descriptors[i].characteristic_handle == ch_h
+        {
+            matched.push(i)
+        }
+    }
+    if matched.len() > 0xFFFFu64 { return bt_gatt_hr_oom() }
+    let _ = guest_wr_u16(actual_va, (matched.len() & 0xFFFFu64).to_u16())
+    if count.to_u64() < matched.len() { return hr_from_win32(ERROR_MORE_DATA) }
+    for i in 0u64..matched.len() {
+        let idx = matched[i]
+        let raw = Vec.zeroed_u8(BT_GATT_DESC_SIZE)
+        bt_gatt_write_u16_into(mut raw, 0u64, dev.descriptors[idx].service_handle)
+        bt_gatt_write_u16_into(mut raw, 2u64, dev.descriptors[idx].characteristic_handle)
+        bt_gatt_write_u32_into(mut raw, 4u64, dev.descriptors[idx].descriptor_type.cast_unsigned())
+        for j in 0u64..20u64 { raw[8u64 + j] = dev.descriptors[idx].uuid_raw[j] }
+        bt_gatt_write_u16_into(mut raw, 28u64, dev.descriptors[idx].attribute_handle)
+        let _ = guest_write_bytes(buf_va + i * BT_GATT_DESC_SIZE, raw.view_of())
+    }
+    S_OK
+}
+
+priv fn bt_gatt_get_descriptor_value(
+    gatt: BtGattState,
+    h_dev: u64,
+    desc_va: u64,
+    data_size: u32,
+    val_va: u64,
+    req_va: u64,
+    flags: u32,
+) -> i32 needs { port_guest_mem.GuestMemSys, DevStor1Host } {
+    if bt_gatt_invalid_handle(h_dev) { return E_HANDLE }
+    let dsz = data_size.to_u64()
+    if (flags & (BT_GATT_FLAG_MASK ^ 0xFFFF_FFFFu32)) != 0u32
+        || desc_va == 0u64
+        || (dsz == 0u64 && val_va == 0u64 && req_va == 0u64)
+        || (dsz != 0u64 && dsz < BT_GATT_DESC_VALUE_MIN)
+    {
+        return E_INVALIDARG
+    }
+    if dsz != 0u64 && val_va == 0u64 { return E_POINTER }
+    if req_va != 0u64 && !writable(req_va, 2u64) { return E_POINTER }
+    if !readable(desc_va, BT_GATT_DESC_SIZE) { return E_POINTER }
+    if dsz != 0u64 && !writable(val_va, dsz) { return E_POINTER }
+    let attr_h = guest_rd_u16(desc_va + 28u64) ?? 0u16
+    let .Some(dev) = gatt.devices.get_view(h_dev) else {
+        return hr_from_win32(ERROR_INVALID_HANDLE)
+    }
+    let found_idx: u64 = dev.descriptors.len()
+    for i in 0u64..dev.descriptors.len() {
+        if dev.descriptors[i].attribute_handle == attr_h {
+            found_idx = i
+            break
+        }
+    }
+    if found_idx == dev.descriptors.len() { return hr_from_win32(ERROR_NOT_FOUND) }
+    let dlen = dev.descriptors[found_idx].data.len()
+    let needed = if BT_GATT_DESC_VALUE_HDR + dlen > BT_GATT_DESC_VALUE_MIN {
+        BT_GATT_DESC_VALUE_HDR + dlen
+    } else {
+        BT_GATT_DESC_VALUE_MIN
+    }
+    if needed > 0xFFFFu64 { return bt_gatt_hr_oom() }
+    if req_va != 0u64 { let _ = guest_wr_u16(req_va, (needed & 0xFFFFu64).to_u16()) }
+    if dsz < needed || val_va == 0u64 { return hr_from_win32(ERROR_MORE_DATA) }
+    let _ = guest_zero(val_va, BT_GATT_DESC_VALUE_MIN)
+    let _ = guest_wr_u32(val_va, dev.descriptors[found_idx].descriptor_type.cast_unsigned())
+    let _ = guest_write_bytes(val_va + 4u64, dev.descriptors[found_idx].uuid_raw)
+    let _ = guest_write_bytes(val_va + 24u64, dev.descriptors[found_idx].detail_raw)
+    let _ = guest_wr_u32(val_va + 72u64, low_u32(dlen))
+    if dlen > 0u64 {
+        let _ = guest_write_bytes(val_va + BT_GATT_DESC_VALUE_HDR, dev.descriptors[found_idx].data.view_of())
+    }
+    S_OK
+}
+
+priv fn bt_gatt_set_characteristic_value(
+    mut gatt: BtGattState,
+    h_dev: u64,
+    char_va: u64,
+    val_va: u64,
+    tx: u64,
+    flags: u32,
+) -> i32 needs { port_guest_mem.GuestMemSys, DevStor1Host } {
+    if bt_gatt_invalid_handle(h_dev) { return E_HANDLE }
+    if (flags & (BT_GATT_FLAG_MASK ^ 0xFFFF_FFFFu32)) != 0u32
+        || char_va == 0u64
+        || val_va == 0u64
+    {
+        return E_INVALIDARG
+    }
+    if !readable(char_va, BT_GATT_CHAR_SIZE) || !readable(val_va, BT_GATT_CHAR_VALUE_HDR) {
+        return E_POINTER
+    }
+    let vlen = (guest_rd_u32(val_va) ?? 0u32).to_u64()
+    if vlen > BT_GATT_MAX_VALUE_BYTES { return E_INVALIDARG }
+    let .Some(data_va) = checked_add64(val_va, BT_GATT_CHAR_VALUE_HDR) else { return E_POINTER }
+    if vlen > 0u64 && !readable(data_va, vlen) { return E_POINTER }
+    let data = if vlen > 0u64 { guest_read_bytes(data_va, vlen) } else { [] }
+    let vh = guest_rd_u16(char_va + 26u64) ?? 0u16
+    let .Some(dev) = gatt.devices.remove(h_dev) else {
+        return hr_from_win32(ERROR_INVALID_HANDLE)
+    }
+    if tx != 0u64 {
+        let .Some(staged) = dev.reliable_writes.remove(tx) else {
+            gatt.devices.insert(h_dev, move dev)
+            return E_INVALIDARG
+        }
+        if staged.len() >= BT_GATT_MAX_STAGED_WRITES {
+            dev.reliable_writes.insert(tx, move staged)
+            gatt.devices.insert(h_dev, move dev)
+            return bt_gatt_hr_oom()
+        }
+        staged.push(BtGattStagedWrite { val_handle: vh, data: move data })
+        dev.reliable_writes.insert(tx, move staged)
+    } else {
+        if !dev.char_values.contains(vh) && dev.char_values.len() >= BT_GATT_MAX_VALUES {
+            gatt.devices.insert(h_dev, move dev)
+            return bt_gatt_hr_oom()
+        }
+        dev.char_values.insert(vh, move data)
+    }
+    gatt.devices.insert(h_dev, move dev)
+    S_OK
+}
+
+priv fn bt_gatt_set_descriptor_value(
+    mut gatt: BtGattState,
+    h_dev: u64,
+    desc_va: u64,
+    val_va: u64,
+    flags: u32,
+) -> i32 needs { port_guest_mem.GuestMemSys, DevStor1Host } {
+    if bt_gatt_invalid_handle(h_dev) { return E_HANDLE }
+    if (flags & (BT_GATT_FLAG_MASK ^ 0xFFFF_FFFFu32)) != 0u32
+        || desc_va == 0u64
+        || val_va == 0u64
+    {
+        return E_INVALIDARG
+    }
+    if !readable(desc_va, BT_GATT_DESC_SIZE) || !readable(val_va, BT_GATT_DESC_VALUE_HDR) {
+        return E_POINTER
+    }
+    let dtype = guest_rd_i32(val_va) ?? -1i32
+    if dtype < 0i32 || dtype > BT_GATT_DESC_TYPE_MAX { return E_INVALIDARG }
+    let vlen = (guest_rd_u32(val_va + 72u64) ?? 0u32).to_u64()
+    if vlen > BT_GATT_MAX_VALUE_BYTES { return E_INVALIDARG }
+    let .Some(data_va) = checked_add64(val_va, BT_GATT_DESC_VALUE_HDR) else { return E_POINTER }
+    if vlen > 0u64 && !readable(data_va, vlen) { return E_POINTER }
+    let detail_vec = guest_read_bytes(val_va + 24u64, 48u64)
+    let detail_arr: [u8; 48] = [0u8; 48]
+    for i in 0u64..48u64 { detail_arr[i] = detail_vec[i] }
+    let data = if vlen > 0u64 { guest_read_bytes(data_va, vlen) } else { [] }
+    let attr_h = guest_rd_u16(desc_va + 28u64) ?? 0u16
+    let .Some(dev) = gatt.devices.remove(h_dev) else {
+        return hr_from_win32(ERROR_INVALID_HANDLE)
+    }
+    let found = false
+    let next_descs: Vec<BtGattDescriptor> = Vec.with_capacity(dev.descriptors.len())
+    for i in 0u64..dev.descriptors.len() {
+        let cur_ah = dev.descriptors[i].attribute_handle
+        if !found && cur_ah == attr_h {
+            found = true
+            next_descs.push(BtGattDescriptor {
+                service_handle: dev.descriptors[i].service_handle
+                characteristic_handle: dev.descriptors[i].characteristic_handle
+                descriptor_type: dtype
+                uuid_raw: dev.descriptors[i].uuid_raw
+                attribute_handle: cur_ah
+                detail_raw: detail_arr
+                data: bt_gatt_clone_bytes(data.view_of())
+            })
+        } else {
+            next_descs.push(BtGattDescriptor {
+                service_handle: dev.descriptors[i].service_handle
+                characteristic_handle: dev.descriptors[i].characteristic_handle
+                descriptor_type: dev.descriptors[i].descriptor_type
+                uuid_raw: dev.descriptors[i].uuid_raw
+                attribute_handle: cur_ah
+                detail_raw: dev.descriptors[i].detail_raw
+                data: bt_gatt_clone_bytes(dev.descriptors[i].data.view_of())
+            })
+        }
+    }
+    dev.descriptors = move next_descs
+    gatt.devices.insert(h_dev, move dev)
+    if found { S_OK } else { hr_from_win32(ERROR_NOT_FOUND) }
+}
+
+priv fn bt_gatt_register_event(
+    mut gatt: BtGattState,
+    h_service: u64,
+    event_type: i32,
+    param_va: u64,
+    callback: u64,
+    context: u64,
+    out_handle_va: u64,
+    flags: u32,
+) -> i32 needs { port_guest_mem.GuestMemSys, DevStor1Host } {
+    if out_handle_va == 0u64 { return E_POINTER }
+    if (flags & (BT_GATT_FLAG_MASK ^ 0xFFFF_FFFFu32)) != 0u32
+        || event_type != BT_GATT_EVENT_VALUE_CHANGED
+        || param_va == 0u64
+        || callback == 0u64
+    {
+        return E_INVALIDARG
+    }
+    if bt_gatt_invalid_handle(h_service) { return E_HANDLE }
+    if !writable(out_handle_va, 8u64) || !readable(param_va, BT_GATT_EVENT_REG_HDR) {
+        return E_POINTER
+    }
+    let num_chars = (guest_rd_u16(param_va) ?? 0u16).to_u64()
+    if num_chars == 0u64 || num_chars > BT_GATT_MAX_REG_CHARS { return E_INVALIDARG }
+    let total = BT_GATT_EVENT_REG_HDR + num_chars * BT_GATT_CHAR_SIZE
+    if !readable(param_va, total) { return E_POINTER }
+    let char_handles: Vec<u16> = Vec.with_capacity(num_chars)
+    for i in 0u64..num_chars {
+        let base = param_va + BT_GATT_EVENT_REG_HDR + i * BT_GATT_CHAR_SIZE
+        char_handles.push(guest_rd_u16(base + 24u64) ?? 0u16)
+    }
+    if !gatt.devices.contains(h_service) {
+        let _ = guest_wr_u64(out_handle_va, 0u64)
+        return hr_from_win32(ERROR_INVALID_HANDLE)
+    }
+    if gatt.events.len() >= BT_GATT_MAX_EVENTS { return bt_gatt_hr_oom() }
+    let ev_h = gatt.next_event
+    gatt.next_event = bt_gatt_next_id(ev_h)
+    gatt.events.insert(
+        ev_h,
+        BtGattEventReg {
+            service_handle: h_service
+            callback
+            context
+            char_handles: move char_handles
+        },
+    )
+    let _ = guest_wr_u64(out_handle_va, ev_h)
+    S_OK
+}
+
+priv fn bt_gatt_unregister_event(mut gatt: BtGattState, ev_h: u64, flags: u32) -> i32 {
+    if (flags & (BT_GATT_FLAG_MASK ^ 0xFFFF_FFFFu32)) != 0u32 { return E_INVALIDARG }
+    if bt_gatt_invalid_handle(ev_h) { return E_HANDLE }
+    if gatt.events.remove(ev_h).is_some() { S_OK } else { E_HANDLE }
+}
+
+priv fn bt_send_auth_response(dev_va: u64, passkey_va: u64) -> u32 needs {
+    port_guest_mem.GuestMemSys, DevStor1Host
+} {
+    if dev_va == 0u64 || passkey_va == 0u64 { return ERROR_INVALID_PARAMETER }
+    if !readable(dev_va, BT_DEVICE_INFO_SIZE.to_u64()) { return ERROR_INVALID_PARAMETER }
+    let dw_size = guest_rd_u32(dev_va) ?? 0u32
+    if dw_size != BT_DEVICE_INFO_SIZE { return ERROR_REVISION_MISMATCH }
+    let len: u64 = 0u64
+    let terminated = false
+    while len <= BT_MAX_PIN_SIZE {
+        let .Some(at) = checked_add64(passkey_va, len * 2u64) else { return ERROR_INVALID_PARAMETER }
+        if !readable(at, 2u64) { return ERROR_INVALID_PARAMETER }
+        let u = guest_rd_u16(at) ?? 0u16
+        if u == 0u16 {
+            terminated = true
+            break
+        }
+        if u > 0xFFu16 { return ERROR_INVALID_PARAMETER }
+        len += 1u64
+    }
+    if !terminated || len == 0u64 || len > BT_MAX_PIN_SIZE { return ERROR_INVALID_PARAMETER }
+    // Mirrors BluetoothSendAuthenticationResponseEx for BLUETOOTH_AUTHENTICATION_METHOD_LEGACY.
+    ERROR_CALL_NOT_IMPLEMENTED
+}

@@ -18,6 +18,12 @@ pub use radio196::{BthpEnableRadioSoftware, BthpIsRadioSoftwareEnabled};
 // @exports BthpEnableRadioSoftware BthpIsRadioSoftwareEnabled
 mod bt53;
 pub use bt53::*;
+mod gatt;
+pub use gatt::*;
+// @exports BluetoothGATTAbortReliableWrite BluetoothGATTBeginReliableWrite BluetoothGATTEndReliableWrite
+// @exports BluetoothGATTGetDescriptorValue BluetoothGATTGetDescriptors BluetoothGATTGetIncludedServices
+// @exports BluetoothGATTRegisterEvent BluetoothGATTSetCharacteristicValue BluetoothGATTSetDescriptorValue
+// @exports BluetoothGATTUnregisterEvent BluetoothSendAuthenticationResponse
 mod sdp63;
 pub use sdp63::*;
 // @exports BluetoothFindFirstService BluetoothFindFirstServiceEx BluetoothFindNextService BluetoothFindServiceClose

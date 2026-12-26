@@ -24,5 +24,11 @@ mod spp58;
 pub use spp58::{SLGetGenuineInformation, SLGetInstalledProductKeyIds, SLSetGenuineInformation};
 // @exports SLGetGenuineInformation SLGetInstalledProductKeyIds SLSetGenuineInformation
 
+pub use super::slc::store::{
+    SLGetAuthenticationResult, SLInstallProofOfPurchaseEx, SLIsGenuineLocalEx,
+    SLSetCurrentProductKey,
+};
+// @exports SLGetAuthenticationResult SLInstallProofOfPurchaseEx SLIsGenuineLocalEx SLSetCurrentProductKey
+
 pub static EXTRA_EXPORTS: &[crate::Export] = &[];
 pub static ORDINALS: &[(u16, &str)] = &[];

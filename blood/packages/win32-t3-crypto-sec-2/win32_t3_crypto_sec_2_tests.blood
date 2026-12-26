@@ -266,9 +266,9 @@ test "registration contract band bounds ordinals forwards and data exports" {
     assert DISPATCH_BASE == 0xFFFF_4000_A200_0000u64
     assert DISPATCH_STRIDE == 16u64
     assert BAND_END == 0xFFFF_4000_A300_0000u64
-    assert EXPORT_COUNT == 349u64
+    assert EXPORT_COUNT == 365u64
     assert DATA_EXPORT_COUNT == 3u64
-    assert FORWARD_COUNT == 57u64
+    assert FORWARD_COUNT == 69u64
     assert ORDINAL_EXPORT_COUNT == 7u64
     assert INTERNAL_COUNT == 83u64
     assert DISPATCH_END <= BAND_END
@@ -295,8 +295,8 @@ test "registration contract band bounds ordinals forwards and data exports" {
         assert is_export_va(tok)
         assert is_dispatch_va(tok)
     }
-    assert export_name_by_id(349u32).is_none()
-    assert export_token(349u32).is_none()
+    assert export_name_by_id(365u32).is_none()
+    assert export_token(365u32).is_none()
     assert !is_export_va(DISPATCH_BASE + 1u64)
     assert !is_dispatch_va(DISPATCH_END)
     assert is_dispatch_va(internal_token(0u32))
@@ -304,12 +304,12 @@ test "registration contract band bounds ordinals forwards and data exports" {
     assert !is_dispatch_va(internal_token(83u32))
 
     let fwds = forward_exports()
-    assert fwds.len() == 57u64
+    assert fwds.len() == 69u64
     for i in 0u64..fwds.len() {
         let key = "${fwds[i].dll}!${fwds[i].name}"
         assert seen.insert(move key)
     }
-    assert seen.len() == 406u64
+    assert seen.len() == 434u64
 
     // Fixed dual ordinals (7 total, 0 ordinal-only).
     let ords = ordinal_exports()
@@ -319,8 +319,8 @@ test "registration contract band bounds ordinals forwards and data exports" {
     assert ordinal_for_id(118u32) == .Some(3u16)
     assert ordinal_for_id(119u32) == .Some(4u16)
     assert ordinal_for_id(117u32) == .Some(32u16)
-    assert ordinal_for_id(249u32) == .Some(34u16)
-    assert ordinal_for_id(252u32) == .Some(40u16)
+    assert ordinal_for_id(259u32) == .Some(34u16)
+    assert ordinal_for_id(264u32) == .Some(40u16)
     assert ordinal_for_id(0u32).is_none()
 
     // Atomic validation on bad base/stride/overflow.
@@ -339,11 +339,11 @@ test "registration contract band bounds ordinals forwards and data exports" {
     reg.register_export("amsi.dll", .Name("AmsiCloseSession"), .FnPtr(0x1111_2222u64))
 
     let stats = register_exports_with_stats(mut reg)
-    assert stats.fn_added == 348u64
-    assert stats.fwd_added == 57u64
+    assert stats.fn_added == 364u64
+    assert stats.fwd_added == 69u64
     assert stats.ord_added == 7u64
     assert stats.skipped_existing == 1u64
-    assert stats.total_written() == 412u64
+    assert stats.total_written() == 440u64
 
     // Concrete entry stayed preserved; stub and forward were upgraded.
     let .Ok(kept) = (try reg.resolve_detailed("amsi.dll", .Name("AmsiCloseSession"))) else {
@@ -355,19 +355,19 @@ test "registration contract band bounds ordinals forwards and data exports" {
     // Idempotent second pass.
     let stats2 = register_exports_with_stats(mut reg)
     assert stats2.total_written() == 0u64
-    assert stats2.skipped_existing == 413u64
+    assert stats2.skipped_existing == 441u64
 
     // Clean registry counts: 413 without state, 416 with state (+3 winscard DataPtr).
     provide { port_guest_mem.GuestMemSys, win32_bcrypt.BcryptAppleFfi } {
         let st = t_state()
         let reg2 = win32_abi_core.DllRegistry.new()
-        assert register_exports(mut reg2) == 413u64
+        assert register_exports(mut reg2) == 441u64
         let reg3 = win32_abi_core.DllRegistry.new()
         let .Ok(n3) = (try register_exports_with_state(mut reg3, st)) else {
             assert false
             return
         }
-        assert n3 == 416u64
+        assert n3 == 444u64
 
         // Verify the 3 SCARD_IO_REQUEST PCI globals (8 bytes each).
         let des = data_exports(st)
