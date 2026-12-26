@@ -242,9 +242,23 @@ priv layer WaveAudioDm1Host(
         .Ok(port_guest_mem.GuestMemSys.rd_u64(va + 48u64))
     }
 
-    // Active-object count and capture device list are not exposed by `WaveHost` v2.
-    fn ds_has_active_objects() -> bool { false }
-    fn ds_input_devices() -> Option<Vec<win32_t3_audio_dm_1.HostCaptureDevice>> { .None }
+    fn ds_has_active_objects() -> bool {
+        ab_w25_aud_bool(20u64, 0u64)
+    }
+    fn ds_input_devices() -> Option<Vec<win32_t3_audio_dm_1.HostCaptureDevice>> {
+        let list = ab_w25_enum_endpoints(21u64, true, false)?
+        let out: Vec<win32_t3_audio_dm_1.HostCaptureDevice> = Vec.with_capacity(list.len())
+        for i in 0u64..list.len() {
+            let e = list[i]
+            out.push(win32_t3_audio_dm_1.HostCaptureDevice {
+                name: e.name.clone()
+                uid: e.uid.clone()
+                rate: e.rate
+                channels: e.channels
+            })
+        }
+        .Some(move out)
+    }
 
     fn ds_monotonic_ns() -> Option<u64> {
         match ab_mono_pair() {
@@ -312,6 +326,12 @@ priv layer WaveAudioDm2Host(
     defer port_wave_abi.shared_table_release(move sh)
 
     fn is_accessible(addr: u64, len: u64, write: bool) -> bool { ab_probe(addr, len, write) }
+    fn read_guest(addr: u64, mut dst: [u8]) -> bool {
+        provide { port_wave_abi.WaveGuestIo } { win32_rt_base.GuestIo.read_into(addr, mut dst) }
+    }
+    fn write_guest(addr: u64, src: [u8]) -> bool {
+        provide { port_wave_abi.WaveGuestIo } { win32_rt_base.GuestIo.write_from(addr, src) }
+    }
     fn is_callable(fn_va: u64) -> bool { ab_is_valid_callback(fn_va) }
     fn call_guest(fn_va: u64, args: [u64]) -> Option<u64> { ab_call_guest(fn_va, args) }
     fn set_last_error(code: u32) { ab_set_last_error(code) }
@@ -570,8 +590,15 @@ priv layer WaveAudioDm2Host(
         if st == 0u32 { .Ok(ab_read_wstr(buf, 1024u64)) } else { .Err(st) }
     }
 
-    // Audio output device enumeration is not exposed in frozen `WaveHost` v2.
-    fn output_devices() -> Vec<win32_t3_audio_dm_2.HostAudioDevice> { [] }
+    fn output_devices() -> Vec<win32_t3_audio_dm_2.HostAudioDevice> {
+        let .Some(list) = ab_w25_enum_endpoints(24u64, false, false) else { return [] }
+        let out: Vec<win32_t3_audio_dm_2.HostAudioDevice> = Vec.with_capacity(list.len())
+        for i in 0u64..list.len() {
+            let e = list[i]
+            out.push(win32_t3_audio_dm_2.HostAudioDevice { uid: e.uid.clone(), name: e.name.clone() })
+        }
+        out
+    }
 
     fn dmus_create_dmusic8() -> win32_t3_audio_dm_2.HostI32PtrResult {
         ab_dm_create_dmusic8_sibling(sh)
@@ -698,23 +725,24 @@ priv layer WaveAudioDm2Host(
         }
     }
 
-    // Internal `win32-audio` cache purge and server lock count are unexposed.
-    fn mmdevapi_purge_device_cache() {}
-    fn mmdevapi_server_lock_count() -> u32 { 0u32 }
+    fn mmdevapi_purge_device_cache() {
+        ab_w25_aud_void(22u64, 0u64, 0u64)
+    }
+    fn mmdevapi_server_lock_count() -> u32 {
+        ab_w25_aud_u32(23u64, 0u64)
+    }
 
-    // `O_NOFOLLOW | O_NONBLOCK` + fixed-mount `(dev, ino)` candidate loading is
-    // not provided by frozen `WaveHost` v2; fail closed without faking safety.
-    fn audioses_read_system32_candidate(_max_bytes: u64) -> win32_t3_audio_dm_2.HostAudiosesCandidateResult {
-        .Unavailable
+    fn audioses_read_system32_candidate(max_bytes: u64) -> win32_t3_audio_dm_2.HostAudiosesCandidateResult {
+        ab_w25_audioses_read_candidate(max_bytes)
     }
     fn audioses_load_verified(
-        _win_path: str,
-        _dev: u64,
-        _ino: u64,
-        _digest: [u8; 32],
-        _rva: u32,
+        win_path: str,
+        dev: u64,
+        ino: u64,
+        digest: [u8; 32],
+        rva: u32,
     ) -> win32_t3_audio_dm_2.HostAudiosesLoadResult {
-        .Unavailable
+        ab_w25_audioses_load_verified(win_path, dev, ino, digest, rva)
     }
 
     fn audioses_is_module_live(mod_info: win32_t3_audio_dm_2.HostAudiosesModule) -> bool {
@@ -811,10 +839,23 @@ priv layer WaveAudioDm3Host(
         ab_lo32(r).cast_signed()
     }
 
-    // MP3 frame decoding and sibling `win32-media-extra` ACM table lookups are
-    // not exposed in frozen `WaveHost` v2.
-    fn decode_mp3_packet_pcm16(_packet: [u8], _target_channels: u32) -> Option<Vec<u8>> { .None }
-    fn acm_host_driver_id_of_obj(_hao: u64) -> Option<u64> { .None }
-    fn acm_host_is_open_driver(_had: u64) -> bool { false }
-    fn acm_host_is_open_stream(_has: u64) -> bool { false }
+    fn decode_mp3_packet_pcm16(packet: [u8], target_channels: u32) -> Option<Vec<u8>> {
+        ab_w25_decode_mp3_pcm16(packet, target_channels)
+    }
+    fn acm_host_driver_id_of_obj(hao: u64) -> Option<u64> {
+        let rep = port_wave_abi.WaveHostRep.zero()
+        if ab_op(port_wave_abi.WAVE_OP_AUDIO_MMDEV_OP, 25u64, hao, 0u64, 0u64, 0u64, mut rep)
+            == port_wave_abi.WAVE_HOST_OK && rep.r0 != 0u64
+        {
+            .Some(rep.r1)
+        } else {
+            .None
+        }
+    }
+    fn acm_host_is_open_driver(had: u64) -> bool {
+        ab_w25_aud_bool(26u64, had)
+    }
+    fn acm_host_is_open_stream(has: u64) -> bool {
+        ab_w25_aud_bool(27u64, has)
+    }
 }

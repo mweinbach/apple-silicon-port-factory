@@ -54,8 +54,9 @@ pub fn format_pkey_str(fmtid: port_bytes.Guid, pid: u32) -> str {
 priv fn read_pkey_guest(
     addr: u64,
 ) -> Option<PKeyVal> needs { port_guest_mem.GuestMemSys, AudioDm2Host } {
+    if !is_readable(addr, 20u64) { return .None }
     let .Some(fmtid) = guest_read_guid(addr) else { return .None }
-    let .Some(pid) = guest_rd_u32(addr + 16u64) else { return .None }
+    let .Some(pid) = safe_guest_rd_u32(addr + 16u64) else { return .None }
     .Some(PKeyVal { fmtid, pid })
 }
 
@@ -69,7 +70,7 @@ priv fn write_pkey_guest(
     addr: u64,
     k: PKeyVal,
 ) -> bool needs { port_guest_mem.GuestMemSys, AudioDm2Host } {
-    guest_write_guid(addr, k.fmtid) && guest_wr_u32(addr + 16u64, k.pid)
+    is_writable(addr, 20u64) && guest_write_guid(addr, k.fmtid) && safe_guest_wr_u32(addr + 16u64, k.pid)
 }
 
 priv fn scalar_vt_size(vt: u16) -> Option<u64> {
@@ -417,7 +418,7 @@ pub fn mmdev_ord4_create_reg_prop_store(
     sam_desired: u32,
     out_store: u64,
 ) -> i32 needs { port_guest_mem.GuestMemSys, AudioDm2Host } {
-    if !is_writable(out_store, 8u64) || !guest_write_null_out(out_store) { return E_POINTER }
+    if !is_writable(out_store, 8u64) || !safe_guest_wr_u64(out_store, 0u64) { return E_POINTER }
     let units = match guest_read_wide_units(reg_subkey_va, MAX_SUBKEY_CHARS) {
         .Ok(u) => move u
         .Err(code) => return if code == ERROR_NOACCESS || reg_subkey_va == 0u64 { E_POINTER } else { E_INVALIDARG }
@@ -428,7 +429,7 @@ pub fn mmdev_ord4_create_reg_prop_store(
         .Ok(p) => p
         .Err(hr) => return hr
     }
-    if !guest_wr_u64(out_store, base) {
+    if !safe_guest_wr_u64(out_store, base) {
         let _ = invoke_com_slot(mut st, base, 2u32, [])
         return E_POINTER
     }
@@ -540,14 +541,14 @@ pub fn dispatch_mmdev_propstore_slot(
     }
     match slot {
         0u32 => {
-            if !is_writable(a.r8, 8u64) || !guest_write_null_out(a.r8) { return hr_to_rax(E_POINTER) }
+            if !is_writable(a.r8, 8u64) || !safe_guest_wr_u64(a.r8, 0u64) { return hr_to_rax(E_POINTER) }
             let .Some(iid) = guest_read_guid(a.rdx) else { return hr_to_rax(E_POINTER) }
             if iid != IID_IUnknown && iid != IID_IPropertyStore { return hr_to_rax(E_NOINTERFACE) }
             if st.mmdev_stores.remove(e.id) is .Some(s) {
                 s.refs += 1u32
                 st.mmdev_stores.insert(e.id, move s)
             }
-            if !guest_wr_u64(a.r8, a.rcx) {
+            if !safe_guest_wr_u64(a.r8, a.rcx) {
                 let _ = dispatch_mmdev_propstore_slot(mut st, 2u32, Win64Args.from_regs(a.rcx, 0u64, 0u64, 0u64, 0u64))
                 return hr_to_rax(E_POINTER)
             }
@@ -574,7 +575,7 @@ pub fn dispatch_mmdev_propstore_slot(
             r.to_u64()
         }
         3u32 => {
-            if !is_writable(a.rdx, 4u64) || !guest_wr_u32(a.rdx, 0u32) { return hr_to_rax(E_POINTER) }
+            if !is_writable(a.rdx, 4u64) || !safe_guest_wr_u32(a.rdx, 0u32) { return hr_to_rax(E_POINTER) }
             let hkey = match reg_store_ensure_key(mut st, e.id) {
                 .Ok(h) => h
                 .Err(hr) => return hr_to_rax(hr)
@@ -586,7 +587,7 @@ pub fn dispatch_mmdev_propstore_slot(
                     _ => { break }
                 }
             }
-            if !guest_wr_u32(a.rdx, count) { return hr_to_rax(E_POINTER) }
+            if !safe_guest_wr_u32(a.rdx, count) { return hr_to_rax(E_POINTER) }
             hr_to_rax(S_OK)
         }
         4u32 => {
@@ -648,11 +649,11 @@ pub fn mmdev_ord5_get_enumerator(
     mut st: AudioDm2State,
     out_enum: u64,
 ) -> i32 needs { port_guest_mem.GuestMemSys, AudioDm2Host } {
-    if !is_writable(out_enum, 8u64) || !guest_write_null_out(out_enum) { return E_POINTER }
+    if !is_writable(out_enum, 8u64) || !safe_guest_wr_u64(out_enum, 0u64) { return E_POINTER }
     match AudioDm2Host.mmdevapi_create_enumerator(IID_IMMDeviceEnumerator) {
         .Handled { hr, ptr } => {
             if hr < 0i32 { return hr }
-            if !guest_wr_u64(out_enum, ptr) {
+            if !safe_guest_wr_u64(out_enum, ptr) {
                 safe_com_release(mut st, ptr)
                 return E_POINTER
             }
@@ -666,8 +667,8 @@ pub fn mmdev_ord7_get_endpoint_type(
     device_id_va: u64,
 ) -> u32 needs { port_guest_mem.GuestMemSys, AudioDm2Host } {
     if !is_readable(device_id_va, 4u64) { return std.u32.MAX }
-    let .Some(c0) = guest_rd_u16(device_id_va) else { return std.u32.MAX }
-    let .Some(c1) = guest_rd_u16(device_id_va + 2u64) else { return std.u32.MAX }
+    let .Some(c0) = safe_guest_rd_u16(device_id_va) else { return std.u32.MAX }
+    let .Some(c1) = safe_guest_rd_u16(device_id_va + 2u64) else { return std.u32.MAX }
     if c0 == 0u16 || c1 == 0u16 { return std.u32.MAX }
     wrapping_sub_u32(c1.to_u32(), 0x30u32)
 }
@@ -921,7 +922,8 @@ pub fn mmdev_ord12_send_notify(
     flags: u32,
 ) -> i32 needs { port_guest_mem.GuestMemSys, AudioDm2Host } {
     if !is_readable(packet_va, 4u64) { return E_POINTER }
-    let cb_size = (guest_rd_u32(packet_va) ?? 0u32).to_u64()
+    let .Some(cb_raw) = safe_guest_rd_u32(packet_va) else { return E_POINTER }
+    let cb_size = cb_raw.to_u64()
     if cb_size < MIN_NOTIFY_PACKET_BYTES || cb_size > MAX_NOTIFY_PACKET_BYTES { return E_INVALIDARG }
     let bytes = match read_checked_prop_bytes(packet_va, cb_size) {
         .Ok(b) => move b

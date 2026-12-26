@@ -318,12 +318,54 @@ pub fn guest_write_null_out(ppv: u64) -> bool needs { port_guest_mem.GuestMemSys
     guest_wr_u64(ppv, 0u64)
 }
 
+pub fn safe_guest_rd_u8(addr: u64) -> Option<u8> needs { AudioDm2Host } {
+    if addr == 0u64 || checked_add64(addr, 1u64).is_none() { return .None }
+    let b: [u8; 1] = [0u8; 1]
+    if !AudioDm2Host.read_guest(addr, mut b) { return .None }
+    .Some(b[0])
+}
+
+pub fn safe_guest_rd_u16(addr: u64) -> Option<u16> needs { AudioDm2Host } {
+    if addr == 0u64 || checked_add64(addr, 2u64).is_none() { return .None }
+    let b: [u8; 2] = [0u8; 2]
+    if !AudioDm2Host.read_guest(addr, mut b) { return .None }
+    .Some(std.bytes.load_u16_le(b, 0u64))
+}
+
+pub fn safe_guest_rd_u32(addr: u64) -> Option<u32> needs { AudioDm2Host } {
+    if addr == 0u64 || checked_add64(addr, 4u64).is_none() { return .None }
+    let b: [u8; 4] = [0u8; 4]
+    if !AudioDm2Host.read_guest(addr, mut b) { return .None }
+    .Some(std.bytes.load_u32_le(b, 0u64))
+}
+
+pub fn safe_guest_rd_u64(addr: u64) -> Option<u64> needs { AudioDm2Host } {
+    if addr == 0u64 || checked_add64(addr, 8u64).is_none() { return .None }
+    let b: [u8; 8] = [0u8; 8]
+    if !AudioDm2Host.read_guest(addr, mut b) { return .None }
+    .Some(std.bytes.load_u64_le(b, 0u64))
+}
+
+pub fn safe_guest_wr_u32(addr: u64, v: u32) -> bool needs { AudioDm2Host } {
+    if addr == 0u64 || checked_add64(addr, 4u64).is_none() { return false }
+    let b: [u8; 4] = [0u8; 4]
+    std.bytes.store_u32_le_slice(mut b, 0u64, v)
+    AudioDm2Host.write_guest(addr, b)
+}
+
+pub fn safe_guest_wr_u64(addr: u64, v: u64) -> bool needs { AudioDm2Host } {
+    if addr == 0u64 || checked_add64(addr, 8u64).is_none() { return false }
+    let b: [u8; 8] = [0u8; 8]
+    std.bytes.store_u64_le_slice(mut b, 0u64, v)
+    AudioDm2Host.write_guest(addr, b)
+}
+
 pub fn guest_read_vec(addr: u64, len: u64) -> Option<Vec<u8>> needs { port_guest_mem.GuestMemSys, AudioDm2Host } {
     if len == 0u64 { return .Some([]) }
     if !is_readable(addr, len) { return .None }
     let buf: Vec<u8> = Vec.with_capacity(len)
     buf.resize_u8(len, 0u8)
-    if (try port_guest_mem.read_into(addr, mut buf)).is_err() { return .None }
+    if !AudioDm2Host.read_guest(addr, mut buf) { return .None }
     .Some(move buf)
 }
 
@@ -331,13 +373,13 @@ pub fn guest_write_bytes(addr: u64, data: [u8]) -> bool needs { port_guest_mem.G
     let len = data.len()
     if len == 0u64 { return true }
     if !is_writable(addr, len) { return false }
-    (try port_guest_mem.write_from(addr, data)).is_ok()
+    AudioDm2Host.write_guest(addr, data)
 }
 
 pub fn guest_read_guid(addr: u64) -> Option<port_bytes.Guid> needs { port_guest_mem.GuestMemSys, AudioDm2Host } {
     if !is_readable(addr, 16u64) { return .None }
     let raw: [u8; 16] = [0u8; 16]
-    if (try port_guest_mem.read_into(addr, mut raw)).is_err() { return .None }
+    if !AudioDm2Host.read_guest(addr, mut raw) { return .None }
     .Some(port_bytes.Guid.from_le_bytes(raw))
 }
 
@@ -540,7 +582,7 @@ pub fn guest_read_ansi_bytes(
     for i in 0u64..max_len {
         let .Some(p) = checked_add64(addr, i) else { return .None }
         if !AudioDm2Host.is_accessible(p, 1u64, false) { return .None }
-        let .Some(c) = guest_rd_u8(p) else { return .None }
+        let .Some(c) = safe_guest_rd_u8(p) else { return .None }
         if c == 0u8 { return .Some(move out) }
         out.push(c)
     }
@@ -567,7 +609,7 @@ pub fn guest_read_wide_units(
     for i in 0u64..max_chars {
         let .Some(p) = checked_add64(addr, i * 2u64) else { return .Err(ERROR_NOACCESS) }
         if !is_readable(p, 2u64) { return .Err(ERROR_NOACCESS) }
-        let .Some(u) = guest_rd_u16(p) else { return .Err(ERROR_NOACCESS) }
+        let .Some(u) = safe_guest_rd_u16(p) else { return .Err(ERROR_NOACCESS) }
         if u == 0u16 { return .Ok(move out) }
         out.push(u)
     }
@@ -583,7 +625,7 @@ pub fn guest_read_wstr_opt(
     for i in 0u64..max_chars {
         let .Some(p) = checked_add64(addr, i * 2u64) else { break }
         if !is_readable(p, 2u64) { return .None }
-        let .Some(u) = guest_rd_u16(p) else { return .None }
+        let .Some(u) = safe_guest_rd_u16(p) else { return .None }
         if u == 0u16 { break }
         out.push(u)
     }
@@ -764,11 +806,11 @@ pub fn validate_external_com_method(
     slot: u32,
 ) -> Result<u64, i32> needs { port_guest_mem.GuestMemSys, AudioDm2Host } {
     if obj_va == 0u64 || !is_readable(obj_va, 8u64) { return .Err(E_POINTER) }
-    let .Some(vtbl) = guest_rd_u64(obj_va) else { return .Err(E_POINTER) }
+    let .Some(vtbl) = safe_guest_rd_u64(obj_va) else { return .Err(E_POINTER) }
     if vtbl == 0u64 { return .Err(E_POINTER) }
     let .Some(entry_va) = checked_add64(vtbl, slot.to_u64() * 8u64) else { return .Err(E_POINTER) }
     if !is_readable(entry_va, 8u64) { return .Err(E_POINTER) }
-    let .Some(fn_va) = guest_rd_u64(entry_va) else { return .Err(E_POINTER) }
+    let .Some(fn_va) = safe_guest_rd_u64(entry_va) else { return .Err(E_POINTER) }
     if fn_va == 0u64 || decode_vtable_va(fn_va).is_some() { return .Err(E_POINTER) }
     if !AudioDm2Host.is_callable(fn_va) { return .Err(E_POINTER) }
     .Ok(fn_va)

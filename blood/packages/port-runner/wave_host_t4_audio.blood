@@ -1,20 +1,935 @@
 // SPDX-License-Identifier: MIT OR Apache-2.0
-/// `WaveHost` v2 Tier-4 audio and HID stub dispatcher (`W25-0` contract;
-/// filled by `W25-1A`).
+/// `WaveHost` v2 Tier-4 audio and HID dispatcher (`W25-1A`).
 ///
 /// Routed opcodes / subop ranges (all disjoint from pre-existing T1..T3 ops):
-/// - `WAVE_OP_AUDIO_MMDEV_OP` (`0x1602`): subops `20..=61` (CoreAudio render/
-///   capture rings, endpoint enum, ACM, OpenAL context state, FMOD/joy hooks)
-/// - `WAVE_OP_SETUPAPI_DEV_OP` (`0x1503`): subops `20..=30` (`win32-input` HID)
+/// - `WAVE_OP_AUDIO_MMDEV_OP` (`0x1602`): subops `20..=61`
+///   - `20`: DirectSound active mixer flag (`MIXER_BIT_DSOUND`)
+///   - `21`: capture endpoint enumeration (read-only HAL; empty when headless)
+///   - `22`: `mmdevapi` device-cache purge (refreshes live `AudioState` if ready)
+///   - `23`: `mmdevapi` server lock / live-client count (`AudioState.dll_can_unload_now`)
+///   - `24`: render/capture endpoint enumeration (`a0=is_capture`, `a1=flags`)
+///   - `25..=27`: `win32-media-extra` ACM handle queries (in `wave_host_t4_audio_b.blood`)
+///   - `28..=30`: OpenAL doppler velocity & sticky AL/ALC error latch (in `_b.blood`)
+///   - `31..=32`: FMOD active-state and output-init notifications
+///   - `40..=43, 45..=46`: CoreAudio capture stream ring lifecycle & PCM conversion
+///   - `50..=59`: CoreAudio render stream ring lifecycle
+///   - `60`: WinMM joystick capture notification
+/// - `WAVE_OP_SETUPAPI_DEV_OP` (`0x1503`): subops `20..=30` (`win32-input` HID, in `_b.blood`)
 ///
-/// Returns honest `WAVE_HOST_UNAVAILABLE` (`-38`) until `W25-1A` implements
-/// the handlers.
+/// Per-runner metadata lives strictly in `WDIR_SLOT_SHARED_HANDLES` under
+/// disjoint `"w25:aud:*"` string keys (zero global mutable statics; cleaned up
+/// automatically when `ShardTableHandle` drops). Never holds the shared-table
+/// lease across `CoreAudioSys` or `t4g_call_builtin_va` calls.
 namespace port_runner
 
+priv const T4A_MMSYSERR_NOERROR: u64 = 0u64
+priv const T4A_MMSYSERR_INVALHANDLE: u64 = 5u64
+priv const T4A_MMSYSERR_NODRIVER: u64 = 6u64
+priv const T4A_MMSYSERR_NOMEM: u64 = 7u64
+priv const T4A_WAVERR_BADFORMAT: u64 = 32u64
+
+priv const T4A_FMOD_OK: u64 = 0u64
+priv const T4A_FMOD_ERR_INVALID_PARAM: u64 = 31u64
+priv const T4A_FMOD_ERR_OUTPUT_INIT: u64 = 51u64
+
+priv const T4A_FLAG_HEADLESS: u64 = 1u64 << 48u64
+priv const T4A_FLAG_STARTED: u64 = 1u64 << 49u64
+priv const T4A_FLAG_INVALIDATED: u64 = 1u64 << 50u64
+priv const T4A_MAX_AUDIO_IO: u64 = 16u64 * 1024u64 * 1024u64
+priv const T4A_MAX_ENDPOINT_ID: u64 = 512u64
+priv const T4A_DEFAULT_OUT_CAP: u32 = 4096u32
+priv const T4A_DEFAULT_IN_CAP: u32 = 8192u32
+
 priv fn wave_op_t4_audio(
-    _ctx: WaveHostCtx,
-    _req: port_wave_abi.WaveHostReq,
-    mut _rep: port_wave_abi.WaveHostRep,
+    ctx: WaveHostCtx,
+    req: port_wave_abi.WaveHostReq,
+    mut rep: port_wave_abi.WaveHostRep,
 ) -> i32 needs { RunnerHostServices } {
-    port_wave_abi.WAVE_HOST_UNAVAILABLE
+    if req.op == port_wave_abi.WAVE_OP_SETUPAPI_DEV_OP {
+        return t4a_op_hid(ctx, req, mut rep)
+    }
+    if req.op != port_wave_abi.WAVE_OP_AUDIO_MMDEV_OP {
+        return port_wave_abi.WAVE_HOST_NOT_SUPPORTED
+    }
+    match req.subop {
+        20u64 => t4a_ds_has_active_objects(ctx, mut rep)
+        21u64 => t4a_enum_endpoints(ctx, req, mut rep, true, false)
+        22u64 => t4a_mmdev_purge_cache(ctx)
+        23u64 => t4a_mmdev_server_lock_count(ctx, mut rep)
+        24u64 => t4a_enum_endpoints(ctx, req, mut rep, req.a0 != 0u64, (req.a1 & 1u64) != 0u64)
+        25u64 => t4a_acm_driver_id_of_obj(ctx, req, mut rep)
+        26u64 => t4a_acm_is_open_driver(ctx, req, mut rep)
+        27u64 => t4a_acm_is_open_stream(ctx, req, mut rep)
+        28u64 => t4a_al_doppler_velocity(ctx, req, mut rep)
+        29u64 => t4a_al_set_error(ctx, req)
+        30u64 => t4a_alc_set_error(ctx, req)
+        31u64 => t4a_fmod_notify_active(ctx, req)
+        32u64 => t4a_fmod_output_init(ctx, req, mut rep)
+        40u64 => t4a_in_open(ctx, req, mut rep)
+        41u64 => t4a_in_read(ctx, req, mut rep)
+        42u64 => t4a_in_start(ctx, req, mut rep)
+        43u64 => t4a_in_stop(ctx, req, mut rep)
+        45u64 => t4a_in_reset(ctx, req, mut rep)
+        46u64 => t4a_in_close(ctx, req)
+        50u64 => t4a_out_open(ctx, req, mut rep)
+        51u64 => t4a_out_start(ctx, req, mut rep)
+        52u64 => t4a_out_close(ctx, req)
+        53u64 => t4a_out_ring_len(ctx, req, mut rep)
+        54u64 => t4a_out_ring_free(ctx, req, mut rep)
+        55u64 => t4a_out_ring_push(ctx, req, mut rep)
+        56u64 => t4a_out_ring_clear(ctx, req)
+        57u64 => t4a_out_ring_truncate(ctx, req)
+        58u64 => t4a_out_is_invalid(ctx, req, mut rep)
+        59u64 => t4a_out_stop(ctx, req)
+        60u64 => t4a_joy_notify_capture(ctx, req)
+        _ => port_wave_abi.WAVE_HOST_NOT_SUPPORTED
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Shared-handle per-runner metadata helpers (`"w25:aud:*"`)
+// ---------------------------------------------------------------------------
+
+priv fn t4a_clone_bytes(src: [u8]) -> Vec<u8> {
+    let out: Vec<u8> = Vec.with_capacity(src.len())
+    for i in 0u64..src.len() {
+        out.push(src[i])
+    }
+    out
+}
+
+priv fn t4a_sh_get(ctx: WaveHostCtx, key: str) -> Option<(u64, u64)> needs { port_guest_mem.GuestMemSys } {
+    let res: Option<Option<(u64, u64)>> = t4g_with_shared(ctx) { mut tbl =>
+        match tbl.entries.get_view(key) {
+            .Some(e) => .Some((e.native_val, e.flags))
+            .None => .None
+        }
+    }
+    match res {
+        .Some(v) => v
+        .None => .None
+    }
+}
+
+priv fn t4a_sh_get_extra(ctx: WaveHostCtx, key: str) -> Option<(u64, u64, Vec<u8>)> needs { port_guest_mem.GuestMemSys } {
+    let res: Option<Option<(u64, u64, Vec<u8>)>> = t4g_with_shared(ctx) { mut tbl =>
+        match tbl.entries.get_view(key) {
+            .Some(e) => .Some((e.native_val, e.flags, t4a_clone_bytes(e.extra.view_of())))
+            .None => .None
+        }
+    }
+    match move res {
+        .Some(v) => move v
+        .None => .None
+    }
+}
+
+priv fn t4a_sh_set(ctx: WaveHostCtx, key: str, native_val: u64, flags: u64) -> bool needs { port_guest_mem.GuestMemSys } {
+    t4g_with_shared(ctx) { mut tbl =>
+        let extra = match tbl.entries.get_view(key) {
+            .Some(e) => t4a_clone_bytes(e.extra.view_of())
+            .None => []
+        }
+        tbl.entries.insert(key.clone(), WaveSharedHandleEntry { native_val, flags, extra })
+        true
+    } ?? false
+}
+
+priv fn t4a_sh_set_if_absent(ctx: WaveHostCtx, key: str, native_val: u64, flags: u64) -> bool needs { port_guest_mem.GuestMemSys } {
+    t4g_with_shared(ctx) { mut tbl =>
+        if !tbl.entries.contains(key) {
+            tbl.entries.insert(key.clone(), WaveSharedHandleEntry { native_val, flags, extra: [] })
+            true
+        } else {
+            false
+        }
+    } ?? false
+}
+
+priv fn t4a_sh_remove(ctx: WaveHostCtx, key: str) -> Option<(u64, u64)> needs { port_guest_mem.GuestMemSys } {
+    let res: Option<Option<(u64, u64)>> = t4g_with_shared(ctx) { mut tbl =>
+        match tbl.entries.remove(key) {
+            .Some(e) => .Some((e.native_val, e.flags))
+            .None => .None
+        }
+    }
+    match res {
+        .Some(v) => v
+        .None => .None
+    }
+}
+
+priv fn t4a_sh_bump(ctx: WaveHostCtx, key: str) -> u64 needs { port_guest_mem.GuestMemSys } {
+    t4g_with_shared(ctx) { mut tbl =>
+        let cur = match tbl.entries.get_view(key) {
+            .Some(e) => e.native_val
+            .None => 0u64
+        }
+        let next = if cur == std.u64.MAX { 1u64 } else { cur + 1u64 }
+        tbl.entries.insert(key.clone(), WaveSharedHandleEntry { native_val: next, flags: 0u64, extra: [] })
+        next
+    } ?? 0u64
+}
+
+priv fn t4a_rd_u32_le(buf: [u8], off: u64) -> u32 {
+    if off > buf.len() || buf.len() - off < 4u64 { return 0u32 }
+    std.bytes.load_u32_le(buf, off)
+}
+
+priv fn t4a_is_live_audio(ctx: WaveHostCtx) -> bool {
+    with_meta(ctx.h) { mut m => m.live_audio }
+}
+
+priv fn t4a_io_frames_for_rate(sr: u32) -> u32 {
+    std.num.clamp(sr / 100u32, 64u32, 4096u32)
+}
+
+priv fn t4a_pack_out_flags(channels: u32, sr: u32, headless: bool, started: bool, invalidated: bool) -> u64 {
+    let f = (channels.to_u64() & 0xFFFFu64) | ((sr.to_u64() & 0xFFFF_FFFFu64) << 16u64)
+    let f1 = if headless { f | T4A_FLAG_HEADLESS } else { f }
+    let f2 = if started { f1 | T4A_FLAG_STARTED } else { f1 }
+    if invalidated { f2 | T4A_FLAG_INVALIDATED } else { f2 }
+}
+
+priv fn t4a_pack_in_flags(channels: u32, sr: u32, headless: bool, started: bool, sample_tag: u32) -> u64 {
+    let f = (channels.to_u64() & 0xFFFFu64)
+        | ((sr.to_u64() & 0xFFFF_FFFFu64) << 16u64)
+        | ((sample_tag.to_u64() & 0xFu64) << 50u64)
+    let f1 = if headless { f | T4A_FLAG_HEADLESS } else { f }
+    if started { f1 | T4A_FLAG_STARTED } else { f1 }
+}
+
+// ---------------------------------------------------------------------------
+// DirectSound, MMDevAPI, FMOD, Joy (`0x1602:20, 22, 23, 31, 32, 60`)
+// ---------------------------------------------------------------------------
+
+priv fn t4a_ds_has_active_objects(ctx: WaveHostCtx, mut rep: port_wave_abi.WaveHostRep) -> i32 {
+    // `DSoundAlState` lives in `ExtColdStates` with no exported live-count query;
+    // reflect active playing `MIXER_BIT_DSOUND` mixer state honestly.
+    let active = with_fence_waits(ctx.h) { mut q => (q.mixer_audio_mask & MIXER_BIT_DSOUND) != 0u8 }
+    rep.r0 = if active { 1u64 } else { 0u64 }
+    port_wave_abi.WAVE_HOST_OK
+}
+
+priv fn t4a_mmdev_purge_cache(ctx: WaveHostCtx) -> i32 needs {
+    port_guest_mem.GuestMemSys,
+    win32_audio.CoreAudioSys,
+} {
+    match std.sync.Shared.with(ctx.h.inner, { ri_h => take_lazy(ri_h.ext.audio) }) {
+        .Ready(ast) => {
+            if !ast.is_headless() {
+                ast.enumerator.refresh()
+            }
+            put_lazy_with(ctx.h, move ast) { ri_h, sg_h => put_lazy_staged(ri_h.ext.audio, sg_h) }
+        }
+        .Init => {
+            std.sync.Shared.with(ctx.h.inner) { ri_h => release_lazy_uninit(ri_h.ext.audio) }
+        }
+        .Busy => {}
+    }
+    let _ = t4a_sh_bump(ctx, "w25:aud:cache_gen")
+    port_wave_abi.WAVE_HOST_OK
+}
+
+priv fn t4a_mmdev_server_lock_count(
+    ctx: WaveHostCtx,
+    mut rep: port_wave_abi.WaveHostRep,
+) -> i32 needs { port_guest_mem.GuestMemSys } {
+    let cnt: u64 = match std.sync.Shared.with(ctx.h.inner, { ri_h => take_lazy(ri_h.ext.audio) }) {
+        .Ready(ast) => {
+            let locked = ast.dll_can_unload_now() != win32_abi_core.S_OK
+            let c = if locked {
+                let n = ast.client_count()
+                if n > 0u64 { n } else { 1u64 }
+            } else {
+                0u64
+            }
+            put_lazy_with(ctx.h, move ast) { ri_h, sg_h => put_lazy_staged(ri_h.ext.audio, sg_h) }
+            c
+        }
+        .Init => {
+            std.sync.Shared.with(ctx.h.inner) { ri_h => release_lazy_uninit(ri_h.ext.audio) }
+            0u64
+        }
+        .Busy => return port_wave_abi.WAVE_HOST_BUSY_REENTRANT
+    }
+    rep.r0 = cnt
+    port_wave_abi.WAVE_HOST_OK
+}
+
+priv fn t4a_fmod_notify_active(ctx: WaveHostCtx, req: port_wave_abi.WaveHostReq) -> i32 needs {
+    port_guest_mem.GuestMemSys,
+    win32_audio.CoreAudioSys,
+} {
+    let active = req.a0 != 0u64
+    let _ = t4a_sh_set(ctx, "w25:aud:fmod_active", if active { 1u64 } else { 0u64 }, 0u64)
+    if t4a_is_live_audio(ctx) {
+        let _ = win32_audio.CoreAudioSys.set_session_active(active)
+    }
+    port_wave_abi.WAVE_HOST_OK
+}
+
+priv fn t4a_fmod_output_init(
+    ctx: WaveHostCtx,
+    req: port_wave_abi.WaveHostReq,
+    mut rep: port_wave_abi.WaveHostRep,
+) -> i32 needs { port_guest_mem.GuestMemSys, win32_audio.CoreAudioSys } {
+    let system_id = req.a0
+    let output_type = u32_lo(req.a1)
+    let driver_id = t4g_lo_i32(req.a2)
+    if driver_id < 0i32 || output_type == 1u32 {
+        rep.r0 = T4A_FMOD_ERR_INVALID_PARAM
+        return port_wave_abi.WAVE_HOST_OK
+    }
+    let is_null_or_file = output_type == 2u32 || output_type == 3u32 || output_type == 4u32 || output_type == 5u32
+    if !is_null_or_file && driver_id > 0i32 {
+        if !t4a_is_live_audio(ctx) {
+            rep.r0 = T4A_FMOD_ERR_OUTPUT_INIT
+            return port_wave_abi.WAVE_HOST_OK
+        }
+        let devs = win32_audio.enumerate_devices()
+        let out_cnt: u64 = 0u64
+        for i in 0u64..devs.len() {
+            if devs[i].is_output { out_cnt += 1u64 }
+        }
+        if driver_id.cast_unsigned().to_u64() >= out_cnt {
+            rep.r0 = T4A_FMOD_ERR_OUTPUT_INIT
+            return port_wave_abi.WAVE_HOST_OK
+        }
+    }
+    let _ = t4a_sh_set(ctx, "w25:aud:fmod_sys:$system_id", output_type.to_u64(), driver_id.cast_unsigned().to_u64())
+    rep.r0 = T4A_FMOD_OK
+    port_wave_abi.WAVE_HOST_OK
+}
+
+priv fn t4a_joy_notify_capture(ctx: WaveHostCtx, req: port_wave_abi.WaveHostReq) -> i32 needs { port_guest_mem.GuestMemSys } {
+    let active = req.a0 != 0u64
+    let _ = t4a_sh_set(ctx, "w25:aud:joy_cap", if active { 1u64 } else { 0u64 }, 0u64)
+    if active {
+        with_meta(ctx.h) { mut m =>
+            if m.input_live {
+                m.last_input_hid_ns = 0u64
+            }
+        }
+    }
+    port_wave_abi.WAVE_HOST_OK
+}
+
+// ---------------------------------------------------------------------------
+// Endpoint enumeration (`0x1602:21, 24`)
+// ---------------------------------------------------------------------------
+
+priv fn t4a_push_lp_str(mut out: std.bytes.Bytes, s: str) {
+    let b = std.bytes.of_str(s)
+    out.push_u32_le(b.len().to_u32())
+    if !b.is_empty() {
+        out.push_bytes(b.view_of())
+    }
+}
+
+priv fn t4a_push_endpoint(
+    mut out: std.bytes.Bytes,
+    id: str,
+    uid: str,
+    name: str,
+    rate: u32,
+    channels: u32,
+    io_frames: u32,
+    dev_flags: u8,
+) {
+    t4a_push_lp_str(mut out, id)
+    t4a_push_lp_str(mut out, uid)
+    t4a_push_lp_str(mut out, name)
+    out.push_u32_le(rate)
+    out.push_u32_le(channels)
+    out.push_u32_le(io_frames)
+    out.push_byte(dev_flags)
+}
+
+priv fn t4a_push_host_dev(
+    mut out: std.bytes.Bytes,
+    d: win32_audio.HostDeviceInfo,
+    is_capture: bool,
+    is_default: bool,
+) needs { win32_audio.CoreAudioSys } {
+    let sr = d.sample_rate
+    let ch = d.channels
+    if is_capture && d.is_output {
+        let in_sr: u32 = sr
+        let in_ch: u32 = ch
+        if win32_audio.CoreAudioSys.device_input_info(d.device_id, mut in_sr, mut in_ch) == win32_audio.CA_OK {
+            if in_sr >= win32_audio.MIN_SAMPLE_RATE && in_sr <= win32_audio.MAX_SAMPLE_RATE { sr = in_sr }
+            if in_ch >= win32_audio.MIN_CHANNELS && in_ch <= win32_audio.MAX_CHANNELS { ch = in_ch }
+        }
+    }
+    let id = if d.uid.is_empty() { "ca:${d.device_id}" } else { d.uid.clone() }
+    let uid = if d.uid.is_empty() { "ca:${d.device_id}" } else { d.uid.clone() }
+    let flags: u8 = (if is_capture { 1u8 } else { 0u8 }) | (if is_default { 2u8 } else { 0u8 })
+    t4a_push_endpoint(mut out, id, uid, d.name, sr, ch, t4a_io_frames_for_rate(sr), flags)
+}
+
+priv fn t4a_enum_endpoints(
+    ctx: WaveHostCtx,
+    req: port_wave_abi.WaveHostReq,
+    mut rep: port_wave_abi.WaveHostRep,
+    is_capture: bool,
+    include_headless_null: bool,
+) -> i32 needs { port_guest_mem.GuestMemSys, win32_audio.CoreAudioSys } {
+    let body = std.bytes.Bytes.new()
+    let count: u32 = 0u32
+    if t4a_is_live_audio(ctx) {
+        let devs = win32_audio.enumerate_devices()
+        // Emit default endpoint(s) first, then remaining matching endpoints.
+        for pass in 0u32..2u32 {
+            let want_def = pass == 0u32
+            for i in 0u64..devs.len() {
+                let d = devs[i]
+                let dir_ok = if is_capture { d.is_input } else { d.is_output }
+                let is_def = if is_capture { d.is_default_input } else { d.is_default_output }
+                if dir_ok && is_def == want_def {
+                    t4a_push_host_dev(mut body, d, is_capture, is_def)
+                    count += 1u32
+                }
+            }
+        }
+    } else if include_headless_null {
+        if is_capture {
+            t4a_push_endpoint(mut body, "null-input", "null-input", "Default Input (Null)", 48_000u32, 2u32, 480u32, 7u8)
+        } else {
+            t4a_push_endpoint(mut body, "null-output", "null-output", "Default Output (Null)", 48_000u32, 2u32, 480u32, 6u8)
+        }
+        count = 1u32
+    }
+    let out = std.bytes.Bytes.with_capacity(4u64 + body.len())
+    out.push_u32_le(count)
+    if !body.is_empty() {
+        out.push_bytes(body.view_of())
+    }
+    rep.r0 = count.to_u64()
+    wave_write_host_bytes(req, mut rep, out.view_of())
+}
+
+priv fn t4a_resolve_ca_device_id(endpoint_id: str, is_capture: bool) -> Option<u32> needs { win32_audio.CoreAudioSys } {
+    if endpoint_id.is_empty() {
+        return .Some(0u32)
+    }
+    let devs = win32_audio.enumerate_devices()
+    for i in 0u64..devs.len() {
+        let d = devs[i]
+        let dir_ok = if is_capture { d.is_input } else { d.is_output }
+        if dir_ok && (d.uid == endpoint_id || "ca:${d.device_id}" == endpoint_id) {
+            return .Some(d.device_id)
+        }
+    }
+    .None
+}
+
+// ---------------------------------------------------------------------------
+// CoreAudio render stream lifecycle (`0x1602:50..=59`)
+// ---------------------------------------------------------------------------
+
+priv fn t4a_out_open(
+    ctx: WaveHostCtx,
+    req: port_wave_abi.WaveHostReq,
+    mut rep: port_wave_abi.WaveHostRep,
+) -> i32 needs { port_guest_mem.GuestMemSys, win32_audio.CoreAudioSys } {
+    let sr = u32_lo(req.a0)
+    let ch = u32_lo(req.a1)
+    let cap_in = u32_lo(req.a2)
+    if sr < win32_audio.MIN_SAMPLE_RATE || sr > win32_audio.MAX_SAMPLE_RATE
+        || ch < win32_audio.MIN_CHANNELS || ch > win32_audio.MAX_CHANNELS
+    {
+        rep.r0 = 0u64
+        rep.r1 = T4A_WAVERR_BADFORMAT
+        return port_wave_abi.WAVE_HOST_OK
+    }
+    let .Some(ep) = wave_read_utf8(req, T4A_MAX_ENDPOINT_ID) else {
+        return port_wave_abi.WAVE_HOST_INVALID_ARG
+    }
+    let headless = !t4a_is_live_audio(ctx) || ep == "null-output"
+    let dev_id: u32 = if headless {
+        0u32
+    } else {
+        let .Some(did) = t4a_resolve_ca_device_id(ep, false) else {
+            rep.r0 = 0u64
+            rep.r1 = T4A_MMSYSERR_NODRIVER
+            return port_wave_abi.WAVE_HOST_OK
+        }
+        did
+    }
+    let cap = std.num.clamp(if cap_in == 0u32 { T4A_DEFAULT_OUT_CAP } else { cap_in }, 256u32, win32_audio.MAX_RING_FRAMES)
+    let err: i32 = 0i32
+    let raw = win32_audio.CoreAudioSys.stream_open_device(dev_id, sr, ch, cap, if headless { 1u32 } else { 0u32 }, mut err)
+    if raw == 0u64 {
+        rep.r0 = 0u64
+        rep.r1 = if err == win32_audio.CA_ERR_INVALID_ARG { T4A_WAVERR_BADFORMAT } else { T4A_MMSYSERR_NODRIVER }
+        return port_wave_abi.WAVE_HOST_OK
+    }
+    let flags = t4a_pack_out_flags(ch, sr, headless, false, false)
+    let sid_opt = t4g_with_shared(ctx) { mut tbl =>
+        let sid = t4g_next_id(mut tbl, "w25:aud:next_stream")
+        tbl.entries.insert("w25:aud:out:$sid", WaveSharedHandleEntry { native_val: raw, flags, extra: [] })
+        sid
+    }
+    let .Some(sid) = sid_opt else {
+        win32_audio.CoreAudioSys.stream_destroy(raw)
+        rep.r0 = 0u64
+        rep.r1 = T4A_MMSYSERR_NOMEM
+        return port_wave_abi.WAVE_HOST_OK
+    }
+    rep.r0 = sid
+    rep.r1 = T4A_MMSYSERR_NOERROR
+    rep.r2 = t4a_io_frames_for_rate(sr).to_u64()
+    rep.r3 = if headless { 1u64 } else { 0u64 }
+    port_wave_abi.WAVE_HOST_OK
+}
+
+priv fn t4a_out_start(
+    ctx: WaveHostCtx,
+    req: port_wave_abi.WaveHostReq,
+    mut rep: port_wave_abi.WaveHostRep,
+) -> i32 needs { port_guest_mem.GuestMemSys, win32_audio.CoreAudioSys } {
+    let key = "w25:aud:out:${req.a0}"
+    let .Some((raw, flags)) = t4a_sh_get(ctx, key) else {
+        rep.r0 = 0u64
+        return port_wave_abi.WAVE_HOST_OK
+    }
+    if (flags & T4A_FLAG_INVALIDATED) != 0u64 {
+        rep.r0 = 0u64
+        return port_wave_abi.WAVE_HOST_OK
+    }
+    if (flags & T4A_FLAG_STARTED) != 0u64 {
+        rep.r0 = 1u64
+        return port_wave_abi.WAVE_HOST_OK
+    }
+    let rc = win32_audio.CoreAudioSys.stream_start(raw)
+    if rc == win32_audio.CA_OK {
+        let _ = t4a_sh_set(ctx, key, raw, flags | T4A_FLAG_STARTED)
+        rep.r0 = 1u64
+    } else {
+        if rc == win32_audio.CA_ERR_INVALID_HANDLE {
+            let _ = t4a_sh_set(ctx, key, raw, flags | T4A_FLAG_INVALIDATED)
+        }
+        rep.r0 = 0u64
+    }
+    port_wave_abi.WAVE_HOST_OK
+}
+
+priv fn t4a_out_stop(ctx: WaveHostCtx, req: port_wave_abi.WaveHostReq) -> i32 needs {
+    port_guest_mem.GuestMemSys,
+    win32_audio.CoreAudioSys,
+} {
+    let key = "w25:aud:out:${req.a0}"
+    if t4a_sh_get(ctx, key) is .Some((raw, flags)) {
+        if (flags & T4A_FLAG_STARTED) != 0u64 {
+            let _ = win32_audio.CoreAudioSys.stream_stop(raw)
+            let _ = t4a_sh_set(ctx, key, raw, flags & (std.u64.MAX ^ T4A_FLAG_STARTED))
+        }
+    }
+    port_wave_abi.WAVE_HOST_OK
+}
+
+priv fn t4a_out_close(ctx: WaveHostCtx, req: port_wave_abi.WaveHostReq) -> i32 needs {
+    port_guest_mem.GuestMemSys,
+    win32_audio.CoreAudioSys,
+} {
+    if t4a_sh_remove(ctx, "w25:aud:out:${req.a0}") is .Some((raw, _)) {
+        win32_audio.CoreAudioSys.stream_destroy(raw)
+    }
+    port_wave_abi.WAVE_HOST_OK
+}
+
+priv fn t4a_out_ring_len(
+    ctx: WaveHostCtx,
+    req: port_wave_abi.WaveHostReq,
+    mut rep: port_wave_abi.WaveHostRep,
+) -> i32 needs { port_guest_mem.GuestMemSys, win32_audio.CoreAudioSys } {
+    let key = "w25:aud:out:${req.a0}"
+    let .Some((raw, flags)) = t4a_sh_get(ctx, key) else {
+        rep.r0 = 0u64
+        return port_wave_abi.WAVE_HOST_OK
+    }
+    let pad: u32 = 0u32
+    let rc = win32_audio.CoreAudioSys.stream_get_padding(raw, mut pad)
+    if rc == win32_audio.CA_OK {
+        rep.r0 = pad.to_u64()
+    } else {
+        if rc == win32_audio.CA_ERR_INVALID_HANDLE {
+            let _ = t4a_sh_set(ctx, key, raw, flags | T4A_FLAG_INVALIDATED)
+        }
+        rep.r0 = 0u64
+    }
+    port_wave_abi.WAVE_HOST_OK
+}
+
+priv fn t4a_out_ring_free(
+    ctx: WaveHostCtx,
+    req: port_wave_abi.WaveHostReq,
+    mut rep: port_wave_abi.WaveHostRep,
+) -> i32 needs { port_guest_mem.GuestMemSys, win32_audio.CoreAudioSys } {
+    let key = "w25:aud:out:${req.a0}"
+    let .Some((raw, flags)) = t4a_sh_get(ctx, key) else {
+        rep.r0 = 0u64
+        return port_wave_abi.WAVE_HOST_OK
+    }
+    let cap: u32 = 0u32
+    let pad: u32 = 0u32
+    let rc1 = win32_audio.CoreAudioSys.stream_get_capacity(raw, mut cap)
+    let rc2 = win32_audio.CoreAudioSys.stream_get_padding(raw, mut pad)
+    if rc1 == win32_audio.CA_OK && rc2 == win32_audio.CA_OK {
+        rep.r0 = if cap > pad { (cap - pad).to_u64() } else { 0u64 }
+    } else {
+        if rc1 == win32_audio.CA_ERR_INVALID_HANDLE || rc2 == win32_audio.CA_ERR_INVALID_HANDLE {
+            let _ = t4a_sh_set(ctx, key, raw, flags | T4A_FLAG_INVALIDATED)
+        }
+        rep.r0 = 0u64
+    }
+    port_wave_abi.WAVE_HOST_OK
+}
+
+priv fn t4a_out_ring_push(
+    ctx: WaveHostCtx,
+    req: port_wave_abi.WaveHostReq,
+    mut rep: port_wave_abi.WaveHostRep,
+) -> i32 needs { port_guest_mem.GuestMemSys, win32_audio.CoreAudioSys } {
+    let n = req.in_len.to_u64()
+    if n == 0u64 {
+        rep.r0 = 0u64
+        return port_wave_abi.WAVE_HOST_OK
+    }
+    if n > T4A_MAX_AUDIO_IO || req.in_ptr == 0u64 {
+        return port_wave_abi.WAVE_HOST_INVALID_ARG
+    }
+    let key = "w25:aud:out:${req.a0}"
+    let .Some((raw, flags)) = t4a_sh_get(ctx, key) else {
+        rep.r0 = 0u64
+        return port_wave_abi.WAVE_HOST_OK
+    }
+    let ch = flags & 0xFFFFu64
+    if ch == 0u64 || (n % (ch * 4u64)) != 0u64 {
+        return port_wave_abi.WAVE_HOST_INVALID_ARG
+    }
+    let .Some(bytes) = wave_read_host_bytes(req.in_ptr, n) else {
+        return port_wave_abi.WAVE_HOST_ACCESS_DENIED
+    }
+    let n_samples = n / 4u64
+    let frames = (n_samples / ch).to_u32()
+    let samples: Vec<f32> = Vec.with_capacity(n_samples)
+    for i in 0u64..n_samples {
+        samples.push(std.f32.from_bits(std.bytes.load_u32_le(bytes.view_of(), i * 4u64)))
+    }
+    let written: u32 = 0u32
+    let rc = win32_audio.CoreAudioSys.stream_write_f32(raw, samples.view_of(), frames, mut written)
+    if rc == win32_audio.CA_OK {
+        rep.r0 = written.to_u64()
+    } else {
+        if rc == win32_audio.CA_ERR_INVALID_HANDLE {
+            let _ = t4a_sh_set(ctx, key, raw, flags | T4A_FLAG_INVALIDATED)
+        }
+        rep.r0 = 0u64
+    }
+    port_wave_abi.WAVE_HOST_OK
+}
+
+priv fn t4a_out_clear_impl(ctx: WaveHostCtx, key: str, raw: u64, flags: u64) needs {
+    port_guest_mem.GuestMemSys,
+    win32_audio.CoreAudioSys,
+} {
+    let was_started = (flags & T4A_FLAG_STARTED) != 0u64
+    if was_started {
+        let _ = win32_audio.CoreAudioSys.stream_stop(raw)
+    }
+    let rc_rst = win32_audio.CoreAudioSys.stream_reset(raw)
+    if was_started {
+        if rc_rst == win32_audio.CA_OK && win32_audio.CoreAudioSys.stream_start(raw) == win32_audio.CA_OK {
+            let _ = t4a_sh_set(ctx, key, raw, flags)
+        } else {
+            let _ = t4a_sh_set(ctx, key, raw, (flags & (std.u64.MAX ^ T4A_FLAG_STARTED)) | T4A_FLAG_INVALIDATED)
+        }
+    }
+}
+
+priv fn t4a_out_ring_clear(ctx: WaveHostCtx, req: port_wave_abi.WaveHostReq) -> i32 needs {
+    port_guest_mem.GuestMemSys,
+    win32_audio.CoreAudioSys,
+} {
+    let key = "w25:aud:out:${req.a0}"
+    if t4a_sh_get(ctx, key) is .Some((raw, flags)) {
+        t4a_out_clear_impl(ctx, key, raw, flags)
+    }
+    port_wave_abi.WAVE_HOST_OK
+}
+
+priv fn t4a_out_ring_truncate(ctx: WaveHostCtx, req: port_wave_abi.WaveHostReq) -> i32 needs {
+    port_guest_mem.GuestMemSys,
+    win32_audio.CoreAudioSys,
+} {
+    let key = "w25:aud:out:${req.a0}"
+    let keep = u32_lo(req.a1)
+    let .Some((raw, flags)) = t4a_sh_get(ctx, key) else {
+        return port_wave_abi.WAVE_HOST_OK
+    }
+    if keep == 0u32 {
+        t4a_out_clear_impl(ctx, key, raw, flags)
+        return port_wave_abi.WAVE_HOST_OK
+    }
+    let pad: u32 = 0u32
+    if win32_audio.CoreAudioSys.stream_get_padding(raw, mut pad) != win32_audio.CA_OK || pad <= keep {
+        return port_wave_abi.WAVE_HOST_OK
+    }
+    // `ca_bridge.c` exposes no non-destructive tail-truncate on live hardware streams;
+    // preserve kept frames on headless streams by pulling `keep`, resetting, and re-writing.
+    if (flags & T4A_FLAG_HEADLESS) == 0u64 {
+        return port_wave_abi.WAVE_HOST_OK
+    }
+    let ch = flags & 0xFFFFu64
+    let n_samples = keep.to_u64() * ch
+    if ch == 0u64 || n_samples == 0u64 || n_samples > (T4A_MAX_AUDIO_IO / 4u64) {
+        return port_wave_abi.WAVE_HOST_OK
+    }
+    let was_started = (flags & T4A_FLAG_STARTED) != 0u64
+    if !was_started && win32_audio.CoreAudioSys.stream_start(raw) != win32_audio.CA_OK {
+        return port_wave_abi.WAVE_HOST_OK
+    }
+    let buf: Vec<f32> = Vec.filled(n_samples, 0.0f32)
+    let got: u32 = 0u32
+    let rc_pull = win32_audio.CoreAudioSys.stream_pull_headless_f32(raw, mut buf.view_of_mut(), keep, mut got)
+    let _ = win32_audio.CoreAudioSys.stream_stop(raw)
+    if rc_pull == win32_audio.CA_OK && win32_audio.CoreAudioSys.stream_reset(raw) == win32_audio.CA_OK && got > 0u32 {
+        let wrote: u32 = 0u32
+        let _ = win32_audio.CoreAudioSys.stream_write_f32(raw, buf.view_of(), got, mut wrote)
+    }
+    if was_started {
+        if win32_audio.CoreAudioSys.stream_start(raw) != win32_audio.CA_OK {
+            let _ = t4a_sh_set(ctx, key, raw, (flags & (std.u64.MAX ^ T4A_FLAG_STARTED)) | T4A_FLAG_INVALIDATED)
+        }
+    }
+    port_wave_abi.WAVE_HOST_OK
+}
+
+priv fn t4a_out_is_invalid(
+    ctx: WaveHostCtx,
+    req: port_wave_abi.WaveHostReq,
+    mut rep: port_wave_abi.WaveHostRep,
+) -> i32 needs { port_guest_mem.GuestMemSys, win32_audio.CoreAudioSys } {
+    let key = "w25:aud:out:${req.a0}"
+    let .Some((raw, flags)) = t4a_sh_get(ctx, key) else {
+        rep.r0 = 1u64
+        return port_wave_abi.WAVE_HOST_OK
+    }
+    if (flags & T4A_FLAG_INVALIDATED) != 0u64 {
+        rep.r0 = 1u64
+        return port_wave_abi.WAVE_HOST_OK
+    }
+    let pad: u32 = 0u32
+    if win32_audio.CoreAudioSys.stream_get_padding(raw, mut pad) != win32_audio.CA_OK {
+        let _ = t4a_sh_set(ctx, key, raw, flags | T4A_FLAG_INVALIDATED)
+        rep.r0 = 1u64
+    } else {
+        rep.r0 = 0u64
+    }
+    port_wave_abi.WAVE_HOST_OK
+}
+
+// ---------------------------------------------------------------------------
+// CoreAudio capture stream lifecycle (`0x1602:40..=43, 45..=46`)
+// ---------------------------------------------------------------------------
+
+priv fn t4a_sample_bps(tag: u32) -> u32 {
+    match tag {
+        0u32 => 1u32
+        1u32 => 2u32
+        2u32 => 3u32
+        3u32 | 4u32 => 4u32
+        5u32 => 8u32
+        _ => 0u32
+    }
+}
+
+priv fn t4a_in_open(
+    ctx: WaveHostCtx,
+    req: port_wave_abi.WaveHostReq,
+    mut rep: port_wave_abi.WaveHostRep,
+) -> i32 needs { port_guest_mem.GuestMemSys, win32_audio.CoreAudioSys } {
+    let sr = u32_lo(req.a0)
+    let ch = u32_lo(req.a1)
+    let block_align = (req.a2 & 0xFFFFu64).to_u32()
+    let sample_tag = ((req.a2 >> 16u64) & 0xFFFFu64).to_u32()
+    let bits = (req.a3 & 0xFFFFu64).to_u32()
+    let valid_bits = ((req.a3 >> 16u64) & 0xFFFFu64).to_u32()
+    let bps = t4a_sample_bps(sample_tag)
+    if sr < win32_audio.MIN_SAMPLE_RATE || sr > win32_audio.MAX_SAMPLE_RATE
+        || ch < win32_audio.MIN_CHANNELS || ch > win32_audio.MAX_CHANNELS
+        || bps == 0u32 || block_align == 0u32 || block_align < ch * bps
+    {
+        rep.r0 = 0u64
+        rep.r1 = T4A_WAVERR_BADFORMAT
+        return port_wave_abi.WAVE_HOST_OK
+    }
+    let .Some(ep) = wave_read_utf8(req, T4A_MAX_ENDPOINT_ID) else {
+        return port_wave_abi.WAVE_HOST_INVALID_ARG
+    }
+    let headless = !t4a_is_live_audio(ctx) || ep == "null-input"
+    let dev_id: u32 = if headless {
+        0u32
+    } else {
+        let .Some(did) = t4a_resolve_ca_device_id(ep, true) else {
+            rep.r0 = 0u64
+            rep.r1 = T4A_MMSYSERR_NODRIVER
+            return port_wave_abi.WAVE_HOST_OK
+        }
+        did
+    }
+    let err: i32 = 0i32
+    let raw = win32_audio.CoreAudioSys.stream_open_capture_device(
+        dev_id, sr, ch, T4A_DEFAULT_IN_CAP, if headless { 1u32 } else { 0u32 }, mut err,
+    )
+    if raw == 0u64 {
+        rep.r0 = 0u64
+        rep.r1 = if err == win32_audio.CA_ERR_INVALID_ARG { T4A_WAVERR_BADFORMAT } else { T4A_MMSYSERR_NODRIVER }
+        return port_wave_abi.WAVE_HOST_OK
+    }
+    let flags = t4a_pack_in_flags(ch, sr, headless, false, sample_tag)
+    let meta = std.bytes.Bytes.with_capacity(12u64)
+    meta.push_u32_le(block_align)
+    meta.push_u32_le(bits)
+    meta.push_u32_le(valid_bits)
+    let extra = std.bytes.Bytes.into_vec(move meta)
+    let sid_opt = t4g_with_shared(ctx) { mut tbl =>
+        let sid = t4g_next_id(mut tbl, "w25:aud:next_stream")
+        tbl.entries.insert("w25:aud:in:$sid", WaveSharedHandleEntry { native_val: raw, flags, extra: t4a_clone_bytes(extra.view_of()) })
+        sid
+    }
+    let .Some(sid) = sid_opt else {
+        win32_audio.CoreAudioSys.stream_destroy(raw)
+        rep.r0 = 0u64
+        rep.r1 = T4A_MMSYSERR_NOMEM
+        return port_wave_abi.WAVE_HOST_OK
+    }
+    rep.r0 = sid
+    rep.r1 = T4A_MMSYSERR_NOERROR
+    port_wave_abi.WAVE_HOST_OK
+}
+
+priv fn t4a_in_start(
+    ctx: WaveHostCtx,
+    req: port_wave_abi.WaveHostReq,
+    mut rep: port_wave_abi.WaveHostRep,
+) -> i32 needs { port_guest_mem.GuestMemSys, win32_audio.CoreAudioSys } {
+    let key = "w25:aud:in:${req.a0}"
+    let .Some((raw, flags)) = t4a_sh_get(ctx, key) else {
+        rep.r0 = 0u64
+        return port_wave_abi.WAVE_HOST_OK
+    }
+    if (flags & T4A_FLAG_STARTED) != 0u64 {
+        rep.r0 = 1u64
+        return port_wave_abi.WAVE_HOST_OK
+    }
+    if win32_audio.CoreAudioSys.stream_start(raw) == win32_audio.CA_OK {
+        let _ = t4a_sh_set(ctx, key, raw, flags | T4A_FLAG_STARTED)
+        rep.r0 = 1u64
+    } else {
+        rep.r0 = 0u64
+    }
+    port_wave_abi.WAVE_HOST_OK
+}
+
+priv fn t4a_in_stop(
+    ctx: WaveHostCtx,
+    req: port_wave_abi.WaveHostReq,
+    mut rep: port_wave_abi.WaveHostRep,
+) -> i32 needs { port_guest_mem.GuestMemSys, win32_audio.CoreAudioSys } {
+    let key = "w25:aud:in:${req.a0}"
+    let .Some((raw, flags)) = t4a_sh_get(ctx, key) else {
+        rep.r0 = 0u64
+        return port_wave_abi.WAVE_HOST_OK
+    }
+    if (flags & T4A_FLAG_STARTED) == 0u64 {
+        rep.r0 = 1u64
+        return port_wave_abi.WAVE_HOST_OK
+    }
+    if win32_audio.CoreAudioSys.stream_stop(raw) == win32_audio.CA_OK {
+        let _ = t4a_sh_set(ctx, key, raw, flags & (std.u64.MAX ^ T4A_FLAG_STARTED))
+        rep.r0 = 1u64
+    } else {
+        rep.r0 = 0u64
+    }
+    port_wave_abi.WAVE_HOST_OK
+}
+
+priv fn t4a_in_reset(
+    ctx: WaveHostCtx,
+    req: port_wave_abi.WaveHostReq,
+    mut rep: port_wave_abi.WaveHostRep,
+) -> i32 needs { port_guest_mem.GuestMemSys, win32_audio.CoreAudioSys } {
+    let key = "w25:aud:in:${req.a0}"
+    let .Some((raw, flags)) = t4a_sh_get(ctx, key) else {
+        rep.r0 = 0u64
+        return port_wave_abi.WAVE_HOST_OK
+    }
+    if (flags & T4A_FLAG_STARTED) != 0u64 {
+        let _ = win32_audio.CoreAudioSys.stream_stop(raw)
+        let _ = t4a_sh_set(ctx, key, raw, flags & (std.u64.MAX ^ T4A_FLAG_STARTED))
+    }
+    rep.r0 = if win32_audio.CoreAudioSys.stream_reset(raw) == win32_audio.CA_OK { 1u64 } else { 0u64 }
+    port_wave_abi.WAVE_HOST_OK
+}
+
+priv fn t4a_in_close(ctx: WaveHostCtx, req: port_wave_abi.WaveHostReq) -> i32 needs {
+    port_guest_mem.GuestMemSys,
+    win32_audio.CoreAudioSys,
+} {
+    if t4a_sh_remove(ctx, "w25:aud:in:${req.a0}") is .Some((raw, _)) {
+        win32_audio.CoreAudioSys.stream_destroy(raw)
+    }
+    port_wave_abi.WAVE_HOST_OK
+}
+
+priv fn t4a_in_read(
+    ctx: WaveHostCtx,
+    req: port_wave_abi.WaveHostReq,
+    mut rep: port_wave_abi.WaveHostRep,
+) -> i32 needs { port_guest_mem.GuestMemSys, win32_audio.CoreAudioSys } {
+    let .Some((raw, flags, extra)) = t4a_sh_get_extra(ctx, "w25:aud:in:${req.a0}") else {
+        rep.r3 = T4A_MMSYSERR_INVALHANDLE
+        return port_wave_abi.WAVE_HOST_OK
+    }
+    let ch = flags & 0xFFFFu64
+    let sample_tag = ((flags >> 50u64) & 0xFu64).to_u32()
+    let block_align = t4a_rd_u32_le(extra.view_of(), 0u64).to_u64()
+    if ch == 0u64 || block_align == 0u64 {
+        rep.r3 = T4A_MMSYSERR_INVALHANDLE
+        return port_wave_abi.WAVE_HOST_OK
+    }
+    let pad: u32 = 0u32
+    if win32_audio.CoreAudioSys.stream_get_padding(raw, mut pad) != win32_audio.CA_OK {
+        rep.r3 = T4A_MMSYSERR_NODRIVER
+        return port_wave_abi.WAVE_HOST_OK
+    }
+    if pad == 0u32 {
+        return port_wave_abi.WAVE_HOST_OK
+    }
+    let cap_bytes = req.out_cap.to_u64()
+    if req.out_ptr == 0u64 || cap_bytes < block_align {
+        let want_bytes = std.num.min(pad.to_u64() * block_align, 1_048_576u64)
+        rep.out_len = std.num.max(want_bytes, block_align).to_u32()
+        return port_wave_abi.WAVE_HOST_BUFFER_TOO_SMALL
+    }
+    let max_fit = std.num.min(cap_bytes / block_align, 4096u64)
+    let want = std.num.min(pad.to_u64(), max_fit)
+    let buf: Vec<f32> = Vec.filled(want * ch, 0.0f32)
+    let got: u32 = 0u32
+    if win32_audio.CoreAudioSys.stream_read_f32(raw, mut buf.view_of_mut(), want.to_u32(), mut got) != win32_audio.CA_OK {
+        rep.r3 = T4A_MMSYSERR_NODRIVER
+        return port_wave_abi.WAVE_HOST_OK
+    }
+    if got == 0u32 {
+        return port_wave_abi.WAVE_HOST_OK
+    }
+    let (pcm, silent) = t4a_convert_f32_to_pcm(buf.view_of(), got.to_u64(), ch, sample_tag, block_align)
+    rep.r0 = 1u64
+    rep.r1 = got.to_u64()
+    rep.r2 = if silent { 1u64 } else { 0u64 }
+    rep.r3 = T4A_MMSYSERR_NOERROR
+    wave_write_host_bytes(req, mut rep, pcm.view_of())
 }

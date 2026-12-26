@@ -1,0 +1,259 @@
+// SPDX-License-Identifier: MIT OR Apache-2.0
+/// Focused live tests for `W25-1A` Tier-4 audio and HID handlers:
+/// - `WAVE_OP_AUDIO_MMDEV_OP` (`0x1602`) subops `20..=61`
+/// - `WAVE_OP_SETUPAPI_DEV_OP` (`0x1503`) subops `20..=30`
+namespace port_runner
+
+priv fn w25_t4_audio_verify_streams() needs {
+    port_wave_abi.WaveHostSys,
+    port_guest_mem.GuestMemSys,
+    win32_audio.CoreAudioSys,
+} {
+    let aud = port_wave_abi.WAVE_OP_AUDIO_MMDEV_OP
+    let ok = port_wave_abi.WAVE_HOST_OK
+    let empty_in: [u8; 0] = []
+    let empty_out: [u8; 0] = []
+
+    // Invalid output format -> WAVERR_BADFORMAT (32).
+    let (rc_bad, rep_bad) = wave_test_call_op(aud, 50u64, 100u64, 2u64, 1024u64, 0u64)
+    assert rc_bad == ok && rep_bad.r0 == 0u64 && rep_bad.r1 == 32u64
+
+    // Open headless stereo 48 kHz render stream.
+    let ep_out = std.bytes.of_str("null-output")
+    let (rc_o, rep_o) = wave_test_call_bufs(aud, 50u64, 0u16, 48_000u64, 2u64, 2048u64, 0u64, ep_out.view_of(), mut empty_out)
+    assert rc_o == ok && rep_o.r0 != 0u64 && rep_o.r1 == 0u64 && rep_o.r2 == 480u64 && rep_o.r3 == 1u64
+    let sid = rep_o.r0
+
+    // Valid, initially empty, positive free space.
+    assert wave_test_call_op(aud, 58u64, sid, 0u64, 0u64, 0u64).1.r0 == 0u64
+    assert wave_test_call_op(aud, 53u64, sid, 0u64, 0u64, 0u64).1.r0 == 0u64
+    let free0 = wave_test_call_op(aud, 54u64, sid, 0u64, 0u64, 0u64).1.r0
+    assert free0 >= 2048u64
+
+    // Push 10 stereo frames (20 f32 samples).
+    let pcm = std.bytes.Bytes.with_capacity(80u64)
+    for _ in 0u32..20u32 {
+        pcm.push_u32_le(std.f32.to_bits(0.25f32))
+    }
+    let (rc_p, rep_p) = wave_test_call_bufs(aud, 55u64, 0u16, sid, 0u64, 0u64, 0u64, pcm.view_of(), mut empty_out)
+    assert rc_p == ok && rep_p.r0 == 10u64
+    assert wave_test_call_op(aud, 53u64, sid, 0u64, 0u64, 0u64).1.r0 == 10u64
+    assert wave_test_call_op(aud, 54u64, sid, 0u64, 0u64, 0u64).1.r0 == free0 - 10u64
+
+    // Truncate to 4 frames on headless stream preserves exactly 4 frames.
+    assert wave_test_call_op(aud, 57u64, sid, 4u64, 0u64, 0u64).0 == ok
+    assert wave_test_call_op(aud, 53u64, sid, 0u64, 0u64, 0u64).1.r0 == 4u64
+
+    // Start, clear while started (must stop/reset/restart cleanly), stop, close.
+    assert wave_test_call_op(aud, 51u64, sid, 0u64, 0u64, 0u64).1.r0 == 1u64
+    assert wave_test_call_op(aud, 56u64, sid, 0u64, 0u64, 0u64).0 == ok
+    assert wave_test_call_op(aud, 53u64, sid, 0u64, 0u64, 0u64).1.r0 == 0u64
+    assert wave_test_call_op(aud, 58u64, sid, 0u64, 0u64, 0u64).1.r0 == 0u64
+    assert wave_test_call_op(aud, 59u64, sid, 0u64, 0u64, 0u64).0 == ok
+    assert wave_test_call_op(aud, 52u64, sid, 0u64, 0u64, 0u64).0 == ok
+    // Invalid after close.
+    assert wave_test_call_op(aud, 58u64, sid, 0u64, 0u64, 0u64).1.r0 == 1u64
+
+    // Open headless mono I16 capture stream (tag=1, block_align=2).
+    let ep_in = std.bytes.of_str("null-input")
+    let a2_i16 = (1u64 << 16u64) | 2u64
+    let a3_i16 = (16u64 << 16u64) | 16u64
+    let (rc_ci, rep_ci) = wave_test_call_bufs(aud, 40u64, 0u16, 48_000u64, 1u64, a2_i16, a3_i16, ep_in.view_of(), mut empty_out)
+    assert rc_ci == ok && rep_ci.r0 != 0u64 && rep_ci.r1 == 0u64
+    let cid = rep_ci.r0
+    assert wave_test_call_op(aud, 42u64, cid, 0u64, 0u64, 0u64).1.r0 == 1u64
+    // Empty capture read -> r0 = 0, r3 = 0.
+    let cap_buf: [u8; 64] = [0u8; 64]
+    let (rc_cr, rep_cr) = wave_test_call_bufs(aud, 41u64, 0u16, cid, 0u64, 0u64, 0u64, empty_in, mut cap_buf)
+    assert rc_cr == ok && rep_cr.r0 == 0u64 && rep_cr.r3 == 0u64
+    assert wave_test_call_op(aud, 43u64, cid, 0u64, 0u64, 0u64).1.r0 == 1u64
+    assert wave_test_call_op(aud, 45u64, cid, 0u64, 0u64, 0u64).1.r0 == 1u64
+    assert wave_test_call_op(aud, 46u64, cid, 0u64, 0u64, 0u64).0 == ok
+    // Closed capture read -> MMSYSERR_INVALHANDLE (5).
+    let (rc_cr2, rep_cr2) = wave_test_call_bufs(aud, 41u64, 0u16, cid, 0u64, 0u64, 0u64, empty_in, mut cap_buf)
+    assert rc_cr2 == ok && rep_cr2.r3 == 5u64
+
+    // Direct PCM conversion check for U8, I16, I24, I32, F32, F64.
+    let s4: [f32; 4] = [0.0f32, 1.0f32, -1.0f32, 0.5f32]
+    let (u8_b, u8_s) = t4a_convert_f32_to_pcm(s4, 4u64, 1u64, 0u32, 1u64)
+    assert !u8_s && u8_b.len() == 4u64 && u8_b[0] == 128u8 && u8_b[1] == 255u8 && u8_b[2] == 0u8
+    let (i16_b, i16_s) = t4a_convert_f32_to_pcm(s4, 4u64, 1u64, 1u32, 2u64)
+    assert !i16_s && i16_b.len() == 8u64 && std.bytes.load_u16_le(i16_b.view_of(), 2u64) == 0x7FFFu16
+    assert std.bytes.load_u16_le(i16_b.view_of(), 4u64) == 0x8000u16
+    let z2: [f32; 2] = [0.0f32, 0.0f32]
+    let (_, z_s) = t4a_convert_f32_to_pcm(z2, 2u64, 1u64, 4u32, 4u64)
+    assert z_s
+}
+
+priv fn w25_t4_audio_verify_ops(h: RunnerHandle) needs {
+    port_wave_abi.WaveHostSys,
+    port_guest_mem.GuestMemSys,
+    win32_audio.CoreAudioSys,
+} {
+    let aud = port_wave_abi.WAVE_OP_AUDIO_MMDEV_OP
+    let hid = port_wave_abi.WAVE_OP_SETUPAPI_DEV_OP
+    let ok = port_wave_abi.WAVE_HOST_OK
+    let empty_in: [u8; 0] = []
+
+    win32_rt_base.tls_set_last_error(0x4B4Bu32)
+
+    // 0x1602:20 ds_has_active_objects -> 0 when no mixer active.
+    let (rc_ds, rep_ds) = wave_test_call_op(aud, 20u64, 0u64, 0u64, 0u64, 0u64)
+    assert rc_ds == ok && rep_ds.r0 == 0u64
+
+    // 0x1602:21 & 24 endpoint enumeration (headless runner).
+    let buf: [u8; 512] = [0u8; 512]
+    let (rc_e0, rep_e0) = wave_test_call_bufs(aud, 24u64, 0u16, 0u64, 0u64, 0u64, 0u64, empty_in, mut buf)
+    assert rc_e0 == ok && rep_e0.r0 == 0u64 && rep_e0.out_len == 4u32
+    let (rc_e1, rep_e1) = wave_test_call_bufs(aud, 24u64, 0u16, 0u64, 1u64, 0u64, 0u64, empty_in, mut buf)
+    assert rc_e1 == ok && rep_e1.r0 == 1u64 && std.bytes.load_u32_le(buf, 0u64) == 1u32
+    let (rc_e2, rep_e2) = wave_test_call_bufs(aud, 24u64, 0u16, 1u64, 1u64, 0u64, 0u64, empty_in, mut buf)
+    assert rc_e2 == ok && rep_e2.r0 == 1u64
+    let (rc_c, rep_c) = wave_test_call_bufs(aud, 21u64, 0u16, 0u64, 0u64, 0u64, 0u64, empty_in, mut buf)
+    assert rc_c == ok && rep_c.r0 == 0u64
+    // Buffer too small reports exact out_len.
+    let tiny: [u8; 2] = [0u8; 2]
+    let (rc_sm, rep_sm) = wave_test_call_bufs(aud, 24u64, 0u16, 0u64, 1u64, 0u64, 0u64, empty_in, mut tiny)
+    assert rc_sm == port_wave_abi.WAVE_HOST_BUFFER_TOO_SMALL && rep_sm.out_len == rep_e1.out_len
+
+    // 0x1602:22 purge & 23 server lock count (uninit -> 0, locked -> 1, unlocked -> 0).
+    assert wave_test_call_op(aud, 22u64, 0u64, 0u64, 0u64, 0u64).0 == ok
+    assert wave_test_call_op(aud, 23u64, 0u64, 0u64, 0u64, 0u64).1.r0 == 0u64
+    if take_or_init_audio(h) is .Some(ast) {
+        assert ast.lock_server(true) == win32_abi_core.S_OK
+        put_lazy_with(h, move ast) { ri_h, sg_h => put_lazy_staged(ri_h.ext.audio, sg_h) }
+    } else {
+        assert false
+    }
+    assert wave_test_call_op(aud, 23u64, 0u64, 0u64, 0u64, 0u64).1.r0 == 1u64
+    if take_or_init_audio(h) is .Some(ast) {
+        assert ast.lock_server(false) == win32_abi_core.S_OK
+        put_lazy_with(h, move ast) { ri_h, sg_h => put_lazy_staged(ri_h.ext.audio, sg_h) }
+    } else {
+        assert false
+    }
+    assert wave_test_call_op(aud, 23u64, 0u64, 0u64, 0u64, 0u64).1.r0 == 0u64
+
+    // 0x1602:25..=27 ACM (ext_tx empty -> honest false/0).
+    assert wave_test_call_op(aud, 25u64, 0u64, 0u64, 0u64, 0u64).1.r0 == 0u64
+    assert wave_test_call_op(aud, 26u64, 0x3700_0000_0000_0004u64, 0u64, 0u64, 0u64).1.r0 == 0u64
+    assert wave_test_call_op(aud, 27u64, 0x3700_0000_0000_0004u64, 0u64, 0u64, 0u64).1.r0 == 0u64
+
+    // 0x1602:28..=30 OpenAL doppler velocity round-trip & sticky error latch.
+    let dv_bits = std.f32.to_bits(343.0f32).to_u64()
+    assert wave_test_call_op(aud, 28u64, 0u64, dv_bits, 0u64, 0u64).1.r0 == 0u64
+    assert wave_test_call_op(aud, 28u64, 0x1000u64, std.f32.to_bits(-1.0f32).to_u64(), 0u64, 0u64).1.r0 == 0u64
+    assert wave_test_call_op(aud, 28u64, 0x1000u64, dv_bits, 0u64, 0u64).1.r0 == 1u64
+    let (rc_dv, rep_dv) = wave_test_call_op(aud, 28u64, 0x1000u64, 0u64, 1u64, 0u64)
+    assert rc_dv == ok && rep_dv.r0 == 1u64 && rep_dv.r1 == dv_bits
+    assert wave_test_call_op(aud, 29u64, 0xA003u64, 0u64, 0u64, 0u64).0 == ok
+    assert wave_test_call_op(aud, 30u64, 0x2000u64, 0xA004u64, 0u64, 0u64).0 == ok
+
+    // 0x1602:31..=32 FMOD & 60 joy.
+    assert wave_test_call_op(aud, 31u64, 1u64, 0u64, 0u64, 0u64).0 == ok
+    assert wave_test_call_op(aud, 32u64, 1u64, 0u64, 0u64, 0u64).1.r0 == 0u64
+    assert wave_test_call_op(aud, 32u64, 1u64, 0u64, 1u64, 0u64).1.r0 == 51u64
+    assert wave_test_call_op(aud, 32u64, 1u64, 0u64, 0xFFFF_FFFFu64, 0u64).1.r0 == 31u64
+    assert wave_test_call_op(aud, 60u64, 1u64, 0u64, 0u64, 0u64).0 == ok
+
+    // CoreAudio headless render & capture streams.
+    w25_t4_audio_verify_streams()
+
+    // 0x1503:20..=28 HID (invalid handles / empty ext_tx fail closed).
+    assert wave_test_call_op(hid, 20u64, 0x1234u64, 0u64, 0u64, 0u64).1.r0 == 0u64
+    assert wave_test_call_bufs(hid, 21u64, 0u16, 0x1234u64, 1u64, 0u64, 0u64, empty_in, mut buf).0 == port_wave_abi.WAVE_HOST_NOT_FOUND
+    assert wave_test_call_op(hid, 22u64, 0x1234u64, 64u64, 0u64, 0u64).1.r0 == 6u64
+    assert wave_test_call_op(hid, 23u64, 0x1234u64, 0u64, 0u64, 0u64).0 == port_wave_abi.WAVE_HOST_NOT_FOUND
+    assert wave_test_call_op(hid, 24u64, 0x1234u64, 64u64, 0u64, 0u64).1.r0 == 6u64
+    assert wave_test_call_op(hid, 25u64, 0u64, 0u64, 0u64, 0u64).1.r0 == 0u64
+    assert wave_test_call_bufs(hid, 26u64, 0u16, 0x1234u64, 0u64, 0u64, 0u64, empty_in, mut buf).0 == port_wave_abi.WAVE_HOST_NOT_FOUND
+    assert wave_test_call_bufs(hid, 27u64, 0u16, 0x1234u64, 0u64, 0u64, 0u64, empty_in, mut buf).0 == port_wave_abi.WAVE_HOST_NOT_FOUND
+    assert wave_test_call_op(hid, 28u64, 0x1234u64, 16u64, 0u64, 0u64).1.r0 == 0u64
+
+    // Unused routed subops -> WAVE_HOST_NOT_SUPPORTED (-6).
+    assert wave_test_call_op(aud, 61u64, 0u64, 0u64, 0u64, 0u64).0 == port_wave_abi.WAVE_HOST_NOT_SUPPORTED
+    assert wave_test_call_op(hid, 29u64, 0u64, 0u64, 0u64, 0u64).0 == port_wave_abi.WAVE_HOST_NOT_SUPPORTED
+
+    // Guest LastError preserved across all Tier-4 audio/HID calls.
+    assert win32_rt_base.tls_get_last_error() == 0x4B4Bu32
+}
+
+test "w25_t4_audio_live_ops" {
+    provide {
+        std.sys.SystemFs,
+        std.sys.SystemEnv,
+        std.sys.Clock.Live,
+        std.tasks.PoolTasks,
+        OutputSink.Discard,
+        port_guest_mem.GuestMemSys,
+        port_signals.SignalSyms,
+        x86_jit_exec.JitExecSyms,
+        x86_eh.EhCallbackSyms,
+        port_wave_abi.WaveHostSys,
+        RunnerSyms,
+        WaveShardFfi,
+        win32_ws2.Ws2Sys,
+        win32_bcrypt.BcryptAppleFfi,
+        win32_crypt32.Crypt32AppleFfi,
+        win32_net.NetAppleFfi,
+        win32_steam.SteamBridgeSys,
+        win32_audio.CoreAudioSys,
+        port_zlib.Zlib,
+        port_metal4.Metal4Ffi,
+        win32_window.WindowAppkitFfi,
+        win32_input.InputMacosFfi,
+        bink2_vt.VideoToolbox,
+        win32_d2d.DWriteAppleFfi,
+        shader_tools.DxcDylibSys,
+        win32_vulkan.MoltenVkSys,
+    } {
+        let tmp = std.r#test.TempDir.with_prefix("port-runner-t4aud-")?
+        defer { let _ = (try std.r#test.TempDir.close(move tmp)).is_ok() }
+        let (h, spawn_ch) = make_test_runner_handle(tmp.path(), 2u32, false, RunLimits.new(.None, .None, 0u64))?
+        defer {
+            close_and_drop_spawn_ch(move spawn_ch)
+            destroy_runner_state(h)
+            close_runner_handle(move h)
+        }
+        let .Ok(crt_heap) = try win32_crt.CrtHeap.new() else {
+            assert false
+            return
+        }
+        defer crt_heap.destroy()
+        let empty_b = empty_w2_init_bundle()
+        defer destroy_w2_init_bundle(mut empty_b)
+        let .Some(shards) = create_shard_table_from_bundle(mut empty_b) else {
+            assert false
+            return
+        }
+        defer {
+            destroy_all_shard_table(shards)
+            close_w2_shard_handle(move shards)
+        }
+        let .Ok(scratch) = try port_guest_mem.vm_alloc(0u64, 16384u64, port_guest_mem.PROT_RW, false) else {
+            assert false
+            return
+        }
+        defer { let _ = (try port_guest_mem.vm_free(scratch, 16384u64)).is_ok() }
+        let tl = new_thread_local_state(0u64, scratch, scratch + 16384u64, false, 0u64)
+        defer close_thread_local_handle(move tl)
+        let ctx_h = wave_host_ctx_create(make_wave_host_ctx(
+            share_runner_handle(h),
+            crt_heap.share(),
+            share_shard_table(shards),
+            empty_ext_sink_vec(),
+            share_thread_local(tl),
+            empty_jit_state_vec(),
+            false,
+        ))
+        assert ctx_h != 0u64
+        defer wave_host_ctx_destroy(ctx_h)
+        port_wave_abi.host_set_cb_cfn(.Some(RunnerSyms.wave_host()))
+        let prev_ctx = port_wave_abi.host_swap_ctx(ctx_h)
+        defer {
+            let _ = port_wave_abi.host_swap_ctx(prev_ctx)
+            port_wave_abi.host_set_cb_cfn(.None)
+        }
+        w25_t4_audio_verify_ops(h)
+    }
+}

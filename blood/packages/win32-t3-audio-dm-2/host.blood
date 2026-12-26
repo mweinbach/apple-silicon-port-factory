@@ -158,6 +158,10 @@ pub enum HostAudiosesLoadResult {
 pub service AudioDm2Host default AudioDm2Host.Unavailable {
     // Guest memory, callback validation, and Win64 guest invocation
     fn is_accessible(addr: u64, len: u64, write: bool) -> bool
+    /// Fault- and 4 KiB-subpage-safe guest memory read into `dst`.
+    fn read_guest(addr: u64, mut dst: [u8]) -> bool
+    /// Fault- and 4 KiB-subpage-safe guest memory write from `src`.
+    fn write_guest(addr: u64, src: [u8]) -> bool
     fn is_callable(fn_va: u64) -> bool
     fn call_guest(fn_va: u64, args: [u64]) -> Option<u64>
     fn set_last_error(code: u32)
@@ -245,6 +249,8 @@ priv fn probe_guest_span(addr: u64, len: u64, write: bool) -> bool needs { port_
 /// Default fail-closed `AudioDm2Host` layer.
 pub layer AudioDm2Host.Unavailable: AudioDm2Host needs { port_guest_mem.GuestMemSys } {
     fn is_accessible(addr: u64, len: u64, write: bool) -> bool { probe_guest_span(addr, len, write) }
+    fn read_guest(addr: u64, mut dst: [u8]) -> bool { win32_rt_base.direct_read_into(addr, mut dst) }
+    fn write_guest(addr: u64, src: [u8]) -> bool { win32_rt_base.direct_write_from(addr, src) }
     fn is_callable(_fn_va: u64) -> bool { false }
     fn call_guest(_fn_va: u64, _args: [u64]) -> Option<u64> { .None }
     fn set_last_error(_code: u32) {}

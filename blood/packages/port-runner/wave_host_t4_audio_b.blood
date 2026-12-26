@@ -1,0 +1,478 @@
+// SPDX-License-Identifier: MIT OR Apache-2.0
+/// `WaveHost` v2 Tier-4 audio and HID helpers (`W25-1A`):
+/// - Interleaved `f32` -> WinMM `SampleType` PCM conversion for capture reads
+/// - ACM handle probing (`0x1602:25..=27`) against `win32-media-extra`
+/// - OpenAL doppler velocity & sticky AL/ALC error latch (`0x1602:28..=30`)
+/// - HID queue, buffer-count, indexed-string, and descriptor queries (`0x1503:20..=30`)
+///
+/// Split from `wave_host_t4_audio.blood` so both files stay well below `1,500` LOC.
+namespace port_runner
+
+priv const T4A_ERR_INVALID_HANDLE: u64 = 6u64
+priv const T4A_ERR_NOT_SUPPORTED: u64 = 50u64
+priv const T4A_INVALID_HANDLE_VAL: u64 = 0xFFFF_FFFF_FFFF_FFFFu64
+priv const T4A_HID_DEFAULT_BUFFERS: u64 = 32u64
+priv const T4A_HIDP_STATUS_SUCCESS: u32 = 0x0011_0000u32
+priv const T4A_BAD_OPENAL_HANDLE: u64 = 0xDEAD_BEEF_DEAD_BEEFu64
+
+// ---------------------------------------------------------------------------
+// Capture `f32` -> `SampleType` conversion
+// ---------------------------------------------------------------------------
+
+priv fn t4a_clamp_f32(s: f32) -> f32 {
+    if !std.f32.is_finite(s) {
+        0.0f32
+    } else if s < -1.0f32 {
+        -1.0f32
+    } else if s > 1.0f32 {
+        1.0f32
+    } else {
+        s
+    }
+}
+
+priv fn t4a_push_pcm_sample(mut out: std.bytes.Bytes, c: f32, sample_tag: u32) {
+    match sample_tag {
+        0u32 => {
+            let q = ((c * 127.5f32) + 128.0f32).to_i32()
+            out.push_byte(std.num.clamp(q, 0i32, 255i32).to_u8())
+        }
+        1u32 => {
+            let scaled = if c >= 1.0f32 {
+                32767.0f32
+            } else if c <= -1.0f32 {
+                -32768.0f32
+            } else {
+                c * 32767.0f32
+            }
+            out.push_u16_le(scaled.to_i32().cast_unsigned().to_u16())
+        }
+        2u32 => {
+            let cf = c.to_f64()
+            let scaled = if cf >= 1.0f64 {
+                8388607.0f64
+            } else if cf <= -1.0f64 {
+                -8388608.0f64
+            } else {
+                cf * 8388607.0f64
+            }
+            let q = scaled.to_i64().cast_unsigned().to_u32()
+            out.push_byte((q & 0xFFu32).to_u8())
+            out.push_byte(((q >> 8u32) & 0xFFu32).to_u8())
+            out.push_byte(((q >> 16u32) & 0xFFu32).to_u8())
+        }
+        3u32 => {
+            let cf = c.to_f64()
+            let scaled = if cf >= 1.0f64 {
+                2147483647.0f64
+            } else if cf <= -1.0f64 {
+                -2147483648.0f64
+            } else {
+                cf * 2147483647.0f64
+            }
+            out.push_u32_le(scaled.to_i64().cast_unsigned().to_u32())
+        }
+        4u32 => out.push_u32_le(std.f32.to_bits(c))
+        5u32 => out.push_u64_le(std.f64.to_bits(c.to_f64()))
+        _ => {}
+    }
+}
+
+priv fn t4a_convert_f32_to_pcm(
+    samples: [f32],
+    frames: u64,
+    channels: u64,
+    sample_tag: u32,
+    block_align: u64,
+) -> (Vec<u8>, bool) {
+    let bps = t4a_sample_bps(sample_tag).to_u64()
+    let raw_fb = channels * bps
+    let pad_tail = if block_align > raw_fb { block_align - raw_fb } else { 0u64 }
+    let out = std.bytes.Bytes.with_capacity(frames * block_align)
+    let silent = true
+    for f in 0u64..frames {
+        let base = f * channels
+        for ch in 0u64..channels {
+            let raw = samples[base + ch]
+            if raw != 0.0f32 {
+                silent = false
+            }
+            t4a_push_pcm_sample(mut out, t4a_clamp_f32(raw), sample_tag)
+        }
+        for _ in 0u64..pad_tail {
+            out.push_byte(0u8)
+        }
+    }
+    (std.bytes.Bytes.into_vec(move out), silent)
+}
+
+// ---------------------------------------------------------------------------
+// ACM handle probes (`0x1602:25..=27`) via `win32-media-extra`
+// ---------------------------------------------------------------------------
+
+priv fn t4a_acm_call_metrics(ctx: WaveHostCtx, hao: u64, metric: u32, tmp_va: u64) -> Option<u32> needs { RunnerHostServices } {
+    let .Some(va) = win32_media_extra.export_va("acmMetrics") else { return .None }
+    let rep = port_wave_abi.WaveHostRep.zero()
+    let rc = t4g_call_builtin_va(ctx, va, [hao, metric.to_u64(), tmp_va], mut rep)
+    if rc == port_wave_abi.WAVE_HOST_OK { .Some(u32_lo(rep.r0)) } else { .None }
+}
+
+priv fn t4a_acm_call_stream_size(ctx: WaveHostCtx, has: u64, tmp_va: u64) -> Option<u32> needs { RunnerHostServices } {
+    let .Some(va) = win32_media_extra.export_va("acmStreamSize") else { return .None }
+    let rep = port_wave_abi.WaveHostRep.zero()
+    let rc = t4g_call_builtin_va(
+        ctx, va, [has, 1u64, tmp_va, win32_media_extra.ACM_STREAMSIZEF_SOURCE.to_u64()], mut rep,
+    )
+    if rc == port_wave_abi.WAVE_HOST_OK { .Some(u32_lo(rep.r0)) } else { .None }
+}
+
+priv fn t4a_acm_driver_id_of_obj(
+    ctx: WaveHostCtx,
+    req: port_wave_abi.WaveHostReq,
+    mut rep: port_wave_abi.WaveHostRep,
+) -> i32 needs { RunnerHostServices } {
+    let hao = req.a0
+    if hao == 0u64 || !win32_media_extra.is_media_extra_handle(hao) || ctx.ext_tx.is_empty() {
+        return port_wave_abi.WAVE_HOST_OK
+    }
+    let .Some((tmp, owned)) = t4g_scratch_acquire(0u64, 16u64) else {
+        return port_wave_abi.WAVE_HOST_OK
+    }
+    defer t4g_scratch_release(tmp, owned)
+    if t4a_acm_call_metrics(ctx, hao, win32_media_extra.ACM_METRIC_DRIVER_PRIORITY, tmp) is .Some(st) {
+        if st == win32_media_extra.MMSYSERR_NOERROR {
+            rep.r0 = 1u64
+            rep.r1 = hao
+            return port_wave_abi.WAVE_HOST_OK
+        }
+    }
+    let is_drv = match t4a_acm_call_metrics(ctx, hao, win32_media_extra.ACM_METRIC_DRIVER_SUPPORT, tmp) {
+        .Some(st) => st == win32_media_extra.MMSYSERR_NOERROR
+        .None => false
+    }
+    let is_strm = if is_drv {
+        false
+    } else {
+        match t4a_acm_call_stream_size(ctx, hao, tmp) {
+            .Some(st) => st != win32_media_extra.MMSYSERR_INVALHANDLE && st != win32_media_extra.MMSYSERR_NODRIVER
+            .None => false
+        }
+    }
+    if is_drv || is_strm {
+        let probe_st = win32_media_extra.MediaExtraState.new()
+        let cand = probe_st.pcm_driver_id()
+        if cand != 0u64 {
+            if t4a_acm_call_metrics(ctx, cand, win32_media_extra.ACM_METRIC_DRIVER_PRIORITY, tmp) is .Some(st) {
+                if st == win32_media_extra.MMSYSERR_NOERROR {
+                    rep.r0 = 1u64
+                    rep.r1 = cand
+                }
+            }
+        }
+    }
+    port_wave_abi.WAVE_HOST_OK
+}
+
+priv fn t4a_acm_is_open_driver(
+    ctx: WaveHostCtx,
+    req: port_wave_abi.WaveHostReq,
+    mut rep: port_wave_abi.WaveHostRep,
+) -> i32 needs { RunnerHostServices } {
+    let had = req.a0
+    if had == 0u64 || !win32_media_extra.is_media_extra_handle(had) || ctx.ext_tx.is_empty() {
+        return port_wave_abi.WAVE_HOST_OK
+    }
+    let .Some((tmp, owned)) = t4g_scratch_acquire(0u64, 16u64) else {
+        return port_wave_abi.WAVE_HOST_OK
+    }
+    defer t4g_scratch_release(tmp, owned)
+    let prio_ok = match t4a_acm_call_metrics(ctx, had, win32_media_extra.ACM_METRIC_DRIVER_PRIORITY, tmp) {
+        .Some(st) => st == win32_media_extra.MMSYSERR_NOERROR
+        .None => false
+    }
+    let supp_ok = if prio_ok {
+        false
+    } else {
+        match t4a_acm_call_metrics(ctx, had, win32_media_extra.ACM_METRIC_DRIVER_SUPPORT, tmp) {
+            .Some(st) => st == win32_media_extra.MMSYSERR_NOERROR
+            .None => false
+        }
+    }
+    rep.r0 = if supp_ok && !prio_ok { 1u64 } else { 0u64 }
+    port_wave_abi.WAVE_HOST_OK
+}
+
+priv fn t4a_acm_is_open_stream(
+    ctx: WaveHostCtx,
+    req: port_wave_abi.WaveHostReq,
+    mut rep: port_wave_abi.WaveHostRep,
+) -> i32 needs { RunnerHostServices } {
+    let has = req.a0
+    if has == 0u64 || !win32_media_extra.is_media_extra_handle(has) || ctx.ext_tx.is_empty() {
+        return port_wave_abi.WAVE_HOST_OK
+    }
+    let .Some((tmp, owned)) = t4g_scratch_acquire(0u64, 16u64) else {
+        return port_wave_abi.WAVE_HOST_OK
+    }
+    defer t4g_scratch_release(tmp, owned)
+    let live = match t4a_acm_call_stream_size(ctx, has, tmp) {
+        .Some(st) => st != win32_media_extra.MMSYSERR_INVALHANDLE && st != win32_media_extra.MMSYSERR_NODRIVER
+        .None => false
+    }
+    rep.r0 = if live { 1u64 } else { 0u64 }
+    port_wave_abi.WAVE_HOST_OK
+}
+
+// ---------------------------------------------------------------------------
+// OpenAL doppler velocity & sticky error latches (`0x1602:28..=30`)
+// ---------------------------------------------------------------------------
+
+priv fn t4a_openal_call(ctx: WaveHostCtx, name: str, args: [u64]) -> Option<u64> needs { RunnerHostServices } {
+    let .Some(id) = win32_dsound.export_id_by_name(name) else { return .None }
+    let .Some(va) = win32_dsound.export_token(id) else { return .None }
+    let rep = port_wave_abi.WaveHostRep.zero()
+    if t4g_call_builtin_va(ctx, va, args, mut rep) == port_wave_abi.WAVE_HOST_OK {
+        .Some(rep.r0)
+    } else {
+        .None
+    }
+}
+
+priv fn t4a_al_doppler_velocity(
+    ctx: WaveHostCtx,
+    req: port_wave_abi.WaveHostReq,
+    mut rep: port_wave_abi.WaveHostRep,
+) -> i32 needs { port_guest_mem.GuestMemSys } {
+    let al_ctx = req.a0
+    let bits = u32_lo(req.a1)
+    let is_get = req.a2 != 0u64
+    if is_get {
+        if al_ctx != 0u64 {
+            if t4a_sh_get(ctx, "w25:aud:al_dv:$al_ctx") is .Some((val, _)) {
+                rep.r0 = 1u64
+                rep.r1 = val
+                return port_wave_abi.WAVE_HOST_OK
+            }
+        }
+        rep.r0 = 0u64
+        rep.r1 = 0x3F80_0000u64
+        return port_wave_abi.WAVE_HOST_OK
+    }
+    if al_ctx == 0u64 {
+        rep.r0 = 0u64
+        return port_wave_abi.WAVE_HOST_OK
+    }
+    let v = std.f32.from_bits(bits)
+    if !std.f32.is_finite(v) || v <= 0.0f32 {
+        rep.r0 = 0u64
+        return port_wave_abi.WAVE_HOST_OK
+    }
+    rep.r0 = if t4a_sh_set(ctx, "w25:aud:al_dv:$al_ctx", bits.to_u64(), 0u64) { 1u64 } else { 0u64 }
+    port_wave_abi.WAVE_HOST_OK
+}
+
+priv fn t4a_al_set_error(ctx: WaveHostCtx, req: port_wave_abi.WaveHostReq) -> i32 needs { RunnerHostServices } {
+    let err = t4g_lo_i32(req.a0)
+    if err == 0i32 {
+        return port_wave_abi.WAVE_HOST_OK
+    }
+    let cur_ctx: u64 = if !ctx.ext_tx.is_empty() {
+        let empty: [u64; 0] = []
+        t4a_openal_call(ctx, "alcGetCurrentContext", empty) ?? 0u64
+    } else {
+        0u64
+    }
+    let _ = t4a_sh_set_if_absent(ctx, "w25:aud:al_err:$cur_ctx", err.cast_unsigned().to_u64(), 0u64)
+    // Latch `AL_INVALID_NAME`/`ENUM`/`VALUE` directly into `win32-dsound`'s
+    // live first-error-wins context slot via side-effect-free read-only calls.
+    if !ctx.ext_tx.is_empty() {
+        match err {
+            0xA001i32 => {
+                if t4g_scratch_acquire(0u64, 16u64) is .Some((tmp, owned)) {
+                    defer t4g_scratch_release(tmp, owned)
+                    let _ = t4a_openal_call(ctx, "alGetBufferi", [0xFFFF_FFFFu64, 0x2001u64, tmp])
+                }
+            }
+            0xA002i32 => {
+                let _ = t4a_openal_call(ctx, "alGetInteger", [0x7FFF_FFFFu64])
+            }
+            0xA003i32 => {
+                let _ = t4a_openal_call(ctx, "alGetEnumValue", [0u64])
+            }
+            _ => {}
+        }
+    }
+    port_wave_abi.WAVE_HOST_OK
+}
+
+priv fn t4a_alc_set_error(ctx: WaveHostCtx, req: port_wave_abi.WaveHostReq) -> i32 needs { RunnerHostServices } {
+    let dev_va = req.a0
+    let err = t4g_lo_i32(req.a1)
+    if err == 0i32 {
+        return port_wave_abi.WAVE_HOST_OK
+    }
+    let _ = t4a_sh_set_if_absent(ctx, "w25:aud:alc_err:$dev_va", err.cast_unsigned().to_u64(), 0u64)
+    if !ctx.ext_tx.is_empty() {
+        match err {
+            0xA001i32 => {
+                let _ = t4a_openal_call(ctx, "alcGetString", [T4A_BAD_OPENAL_HANDLE, 0x1004u64])
+            }
+            0xA002i32 => {
+                let _ = t4a_openal_call(ctx, "alcGetContextsDevice", [T4A_BAD_OPENAL_HANDLE])
+            }
+            0xA003i32 => {
+                let _ = t4a_openal_call(ctx, "alcGetString", [dev_va, 0x7FFF_FFFFu64])
+            }
+            0xA004i32 => {
+                let _ = t4a_openal_call(ctx, "alcIsExtensionPresent", [dev_va, 0u64])
+            }
+            _ => {}
+        }
+    }
+    port_wave_abi.WAVE_HOST_OK
+}
+
+// ---------------------------------------------------------------------------
+// HID queries (`0x1503:20..=30`) against `win32-input`
+// ---------------------------------------------------------------------------
+
+priv fn t4a_hid_va(export_id: u32) -> u64 {
+    win32_input.DISPATCH_BASE + (export_id.to_u64() * win32_input.DISPATCH_STRIDE)
+}
+
+priv fn t4a_hid_is_valid(ctx: WaveHostCtx, handle: u64) -> bool needs { RunnerHostServices } {
+    if handle == 0u64 || handle == T4A_INVALID_HANDLE_VAL || ctx.ext_tx.is_empty() {
+        return false
+    }
+    let .Some((tmp, owned)) = t4g_scratch_acquire(0u64, 16u64) else { return false }
+    defer t4g_scratch_release(tmp, owned)
+    port_guest_mem.GuestMemSys.wr_u32(tmp, 12u32)
+    let rep = port_wave_abi.WaveHostRep.zero()
+    let rc = t4g_call_builtin_va(ctx, t4a_hid_va(win32_input.EXP_HIDD_GET_ATTRIBUTES), [handle, tmp], mut rep)
+    rc == port_wave_abi.WAVE_HOST_OK && (rep.r0 & 0xFFu64) != 0u64
+}
+
+priv fn t4a_hid_indexed_string(
+    ctx: WaveHostCtx,
+    req: port_wave_abi.WaveHostReq,
+    mut rep: port_wave_abi.WaveHostRep,
+) -> i32 needs { RunnerHostServices } {
+    let handle = req.a0
+    let idx = (req.a1 & 0xFFu64).to_u32()
+    if !t4a_hid_is_valid(ctx, handle) {
+        return port_wave_abi.WAVE_HOST_NOT_FOUND
+    }
+    let exp_id = match idx {
+        1u32 => win32_input.EXP_HIDD_GET_MANUFACTURER_STRING
+        2u32 => win32_input.EXP_HIDD_GET_PRODUCT_STRING
+        3u32 => win32_input.EXP_HIDD_GET_SERIAL_NUMBER_STRING
+        _ => return port_wave_abi.WAVE_HOST_NOT_FOUND
+    }
+    let .Some((tmp, owned)) = t4g_scratch_acquire(0u64, 512u64) else {
+        return port_wave_abi.WAVE_HOST_NOT_FOUND
+    }
+    defer t4g_scratch_release(tmp, owned)
+    let call_rep = port_wave_abi.WaveHostRep.zero()
+    let rc = t4g_call_builtin_va(ctx, t4a_hid_va(exp_id), [handle, tmp, 512u64], mut call_rep)
+    if rc != port_wave_abi.WAVE_HOST_OK || (call_rep.r0 & 0xFFu64) == 0u64 {
+        return port_wave_abi.WAVE_HOST_NOT_FOUND
+    }
+    let text = (try win32_rt_base.read_wstr_u16_lossy(tmp, 256u64)).ok() ?? ""
+    if text.is_empty() {
+        return port_wave_abi.WAVE_HOST_NOT_FOUND
+    }
+    wave_write_host_str(req, mut rep, text)
+}
+
+priv fn t4a_hid_preparsed(
+    ctx: WaveHostCtx,
+    req: port_wave_abi.WaveHostReq,
+    mut rep: port_wave_abi.WaveHostRep,
+) -> i32 needs { RunnerHostServices } {
+    let pp = req.a0
+    if pp == 0u64 {
+        return port_wave_abi.WAVE_HOST_NOT_FOUND
+    }
+    if t4a_sh_get_extra(ctx, "w25:aud:hid_pp:$pp") is .Some((_, _, raw)) {
+        if !raw.is_empty() {
+            return wave_write_host_bytes(req, mut rep, raw.view_of())
+        }
+    }
+    // Validate `pp` via `HidP_GetCaps`; `win32-input` `PreparsedData` does not
+    // retain raw USB report descriptor bytes once parsed, so return NOT_FOUND.
+    if !ctx.ext_tx.is_empty() {
+        if t4g_scratch_acquire(0u64, 64u64) is .Some((tmp, owned)) {
+            defer t4g_scratch_release(tmp, owned)
+            let call_rep = port_wave_abi.WaveHostRep.zero()
+            let rc = t4g_call_builtin_va(ctx, t4a_hid_va(win32_input.EXP_HIDP_GET_CAPS), [pp, tmp], mut call_rep)
+            if rc == port_wave_abi.WAVE_HOST_OK && u32_lo(call_rep.r0) == T4A_HIDP_STATUS_SUCCESS {
+                rep.r1 = 1u64
+            }
+        }
+    }
+    port_wave_abi.WAVE_HOST_NOT_FOUND
+}
+
+priv fn t4a_op_hid(
+    ctx: WaveHostCtx,
+    req: port_wave_abi.WaveHostReq,
+    mut rep: port_wave_abi.WaveHostRep,
+) -> i32 needs { RunnerHostServices } {
+    match req.subop {
+        20u64 => {
+            if t4a_hid_is_valid(ctx, req.a0) {
+                let _ = t4a_sh_bump(ctx, "w25:aud:hid_flush:${req.a0}")
+                rep.r0 = 1u64
+            } else {
+                rep.r0 = 0u64
+            }
+            port_wave_abi.WAVE_HOST_OK
+        }
+        21u64 => t4a_hid_indexed_string(ctx, req, mut rep)
+        22u64 | 24u64 => {
+            // Neither `input_macos` nor `win32-input` exposes MS OS genre or physical descriptors.
+            rep.r0 = if t4a_hid_is_valid(ctx, req.a0) { T4A_ERR_NOT_SUPPORTED } else { T4A_ERR_INVALID_HANDLE }
+            port_wave_abi.WAVE_HOST_OK
+        }
+        23u64 => {
+            if !t4a_hid_is_valid(ctx, req.a0) {
+                return port_wave_abi.WAVE_HOST_NOT_FOUND
+            }
+            rep.r0 = match t4a_sh_get(ctx, "w25:aud:hid_bufs:${req.a0}") {
+                .Some((v, _)) => v
+                .None => T4A_HID_DEFAULT_BUFFERS
+            }
+            port_wave_abi.WAVE_HOST_OK
+        }
+        25u64 => {
+            let cnt = match t4a_sh_get(ctx, "w25:aud:hid_raw_cnt") {
+                .Some((v, _)) => v
+                .None => 0u64
+            }
+            rep.r0 = if cnt > 0u64 { 1u64 } else { 0u64 }
+            port_wave_abi.WAVE_HOST_OK
+        }
+        26u64 => t4a_hid_preparsed(ctx, req, mut rep)
+        27u64 => {
+            let tok = req.a0
+            if tok != 0u64 {
+                if t4a_sh_get_extra(ctx, "w25:aud:hid_raw:$tok") is .Some((_, _, raw)) {
+                    if !raw.is_empty() {
+                        return wave_write_host_bytes(req, mut rep, raw.view_of())
+                    }
+                }
+            }
+            port_wave_abi.WAVE_HOST_NOT_FOUND
+        }
+        28u64 => {
+            let count = u32_lo(req.a1).to_u64()
+            if count < 2u64 || count > 512u64 || !t4a_hid_is_valid(ctx, req.a0) {
+                rep.r0 = 0u64
+            } else {
+                rep.r0 = if t4a_sh_set(ctx, "w25:aud:hid_bufs:${req.a0}", count, 0u64) { 1u64 } else { 0u64 }
+            }
+            port_wave_abi.WAVE_HOST_OK
+        }
+        _ => port_wave_abi.WAVE_HOST_NOT_SUPPORTED
+    }
+}

@@ -53,35 +53,48 @@ priv layer WaveWinmmExtHost: win32_winmm_ext.WinmmExtHost needs {
     port_guest_mem.GuestMemSys,
     port_wave_abi.WaveHostSys,
 } {
-    // Audio stream-ring ops have no dedicated opcode in the frozen 184-op
-    // `WaveHost` v2 spec; delegate honestly to fail-closed defaults.
-    fn audio_enumerate(_input: bool) -> Result<Vec<win32_winmm_ext.AudioEndpointInfo>, u32> { .Ok([]) }
+    fn audio_enumerate(input: bool) -> Result<Vec<win32_winmm_ext.AudioEndpointInfo>, u32> {
+        ab_w25_winmm_enumerate(input)
+    }
     fn audio_out_open(
-        _endpoint_id: str,
-        _sample_rate: u32,
-        _channels: u16,
-        _capacity_frames: u32,
+        endpoint_id: str,
+        sample_rate: u32,
+        channels: u16,
+        capacity_frames: u32,
     ) -> Result<win32_winmm_ext.AudioOutOpenInfo, u32> {
-        .Err(win32_winmm_ext.MMSYSERR_NODRIVER)
+        ab_w25_audio_out_open(endpoint_id, sample_rate, channels, capacity_frames)
     }
-    fn audio_out_start(_stream_id: u64) -> bool { false }
-    fn audio_out_stop(_stream_id: u64) {}
-    fn audio_out_close(_stream_id: u64) {}
-    fn audio_out_ring_len(_stream_id: u64) -> u32 { 0u32 }
-    fn audio_out_ring_free(_stream_id: u64) -> u32 { 0u32 }
-    fn audio_out_ring_push(_stream_id: u64, _interleaved_f32: [f32]) -> u32 { 0u32 }
-    fn audio_out_ring_clear(_stream_id: u64) {}
-    fn audio_out_ring_truncate(_stream_id: u64, _keep_frames: u32) {}
-    fn audio_out_is_invalid(_stream_id: u64) -> bool { true }
-    fn audio_in_open(_endpoint_id: str, _fmt: win32_winmm_ext.WaveFormatInfo) -> Result<u64, u32> {
-        .Err(win32_winmm_ext.MMSYSERR_NODRIVER)
+    fn audio_out_start(stream_id: u64) -> bool { ab_w25_aud_bool(51u64, stream_id) }
+    fn audio_out_stop(stream_id: u64) { ab_w25_aud_void(59u64, stream_id, 0u64) }
+    fn audio_out_close(stream_id: u64) { ab_w25_aud_void(52u64, stream_id, 0u64) }
+    fn audio_out_ring_len(stream_id: u64) -> u32 { ab_w25_aud_u32(53u64, stream_id) }
+    fn audio_out_ring_free(stream_id: u64) -> u32 { ab_w25_aud_u32(54u64, stream_id) }
+    fn audio_out_ring_push(stream_id: u64, interleaved_f32: [f32]) -> u32 {
+        ab_w25_audio_out_push(stream_id, interleaved_f32)
     }
-    fn audio_in_start(_stream_id: u64) -> bool { false }
-    fn audio_in_stop(_stream_id: u64) -> bool { false }
-    fn audio_in_reset(_stream_id: u64) -> bool { false }
-    fn audio_in_close(_stream_id: u64) {}
-    fn audio_in_read(_stream_id: u64) -> Result<Option<win32_winmm_ext.AudioCapturePacket>, u32> {
-        .Err(win32_winmm_ext.MMSYSERR_NODRIVER)
+    fn audio_out_ring_clear(stream_id: u64) { ab_w25_aud_void(56u64, stream_id, 0u64) }
+    fn audio_out_ring_truncate(stream_id: u64, keep_frames: u32) {
+        ab_w25_aud_void(57u64, stream_id, keep_frames.to_u64())
+    }
+    fn audio_out_is_invalid(stream_id: u64) -> bool {
+        let rep = port_wave_abi.WaveHostRep.zero()
+        if ab_op(port_wave_abi.WAVE_OP_AUDIO_MMDEV_OP, 58u64, stream_id, 0u64, 0u64, 0u64, mut rep)
+            == port_wave_abi.WAVE_HOST_OK
+        {
+            rep.r0 != 0u64
+        } else {
+            true
+        }
+    }
+    fn audio_in_open(endpoint_id: str, fmt: win32_winmm_ext.WaveFormatInfo) -> Result<u64, u32> {
+        ab_w25_audio_in_open(endpoint_id, fmt)
+    }
+    fn audio_in_start(stream_id: u64) -> bool { ab_w25_aud_bool(42u64, stream_id) }
+    fn audio_in_stop(stream_id: u64) -> bool { ab_w25_aud_bool(43u64, stream_id) }
+    fn audio_in_reset(stream_id: u64) -> bool { ab_w25_aud_bool(45u64, stream_id) }
+    fn audio_in_close(stream_id: u64) { ab_w25_aud_void(46u64, stream_id, 0u64) }
+    fn audio_in_read(stream_id: u64) -> Result<Option<win32_winmm_ext.AudioCapturePacket>, u32> {
+        ab_w25_audio_in_read(stream_id)
     }
 
     // Filesystem / MMIO / SearchPath
@@ -248,8 +261,11 @@ priv layer WaveWinmmExtHost: win32_winmm_ext.WinmmExtHost needs {
         ab_probe(addr, len, writable)
     }
 
-    // No host callback-registration opcode in frozen `WaveHost` v2 spec.
-    fn register_native_va(_va: u64) {}
+    fn register_native_va(va: u64) {
+        if va == 0u64 { return }
+        let rep = port_wave_abi.WaveHostRep.zero()
+        let _ = ab_op(port_wave_abi.WAVE_OP_WIN32_KERNEL_STATE, AB_W25_KERN_REGISTER_NATIVE_VA, va, 0u64, 0u64, 0u64, mut rep)
+    }
 
     // Modules, resources, registry, INI profiles
     fn load_library(name: str) -> u64 {
@@ -595,8 +611,9 @@ priv layer WaveWinmmExtHost: win32_winmm_ext.WinmmExtHost needs {
         }
     }
 
-    // No HID capture notification opcode in frozen `WaveHost` v2 spec.
-    fn joy_notify_capture_changed(_has_active: bool) {}
+    fn joy_notify_capture_changed(has_active: bool) {
+        ab_w25_aud_void(60u64, if has_active { 1u64 } else { 0u64 }, 0u64)
+    }
 }
 
 // ---------------------------------------------------------------------------
@@ -627,14 +644,43 @@ priv layer WaveFmodOpenAlExtHost: win32_fmod_openal_ext.FmodOpenAlExtHost needs 
         }
     }
 
-    // Audio endpoint list, version tag override, and mixer pump wakeup have no
-    // dedicated opcode in frozen `WaveHost` v2.
-    fn output_devices() -> Vec<win32_fmod_openal_ext.HostAudioDevice> { [] }
-    fn fmod_version_tag() -> Option<u32> { .None }
-    fn on_fmod_output_init(_system_id: u64, _output_type: u32, _driver_id: i32) -> Result<(), i32> {
-        .Ok(())
+    fn output_devices() -> Vec<win32_fmod_openal_ext.HostAudioDevice> {
+        let .Some(list) = ab_w25_enum_endpoints(24u64, false, false) else { return [] }
+        let out: Vec<win32_fmod_openal_ext.HostAudioDevice> = Vec.with_capacity(list.len())
+        for i in 0u64..list.len() {
+            let e = list[i]
+            out.push(win32_fmod_openal_ext.HostAudioDevice {
+                name: e.name.clone()
+                uid: e.uid.clone()
+                rate: e.rate
+                channels: e.channels
+            })
+        }
+        out
     }
-    fn notify_fmod_active(_active: bool) {}
+    fn fmod_version_tag() -> Option<u32> {
+        ab_w25_fmod_version_tag()
+    }
+    fn on_fmod_output_init(system_id: u64, output_type: u32, driver_id: i32) -> Result<(), i32> {
+        let rep = port_wave_abi.WaveHostRep.zero()
+        let rc = ab_op(
+            port_wave_abi.WAVE_OP_AUDIO_MMDEV_OP,
+            32u64,
+            system_id,
+            output_type.to_u64(),
+            driver_id.cast_unsigned().to_u64(),
+            0u64,
+            mut rep,
+        )
+        if rc != port_wave_abi.WAVE_HOST_OK {
+            return .Ok(())
+        }
+        let code = ab_lo32(rep.r0).cast_signed()
+        if code == 0i32 { .Ok(()) } else { .Err(code) }
+    }
+    fn notify_fmod_active(active: bool) {
+        ab_w25_aud_void(31u64, if active { 1u64 } else { 0u64 }, 0u64)
+    }
 
     fn al_current_context() -> u64 { ab_al_ctx() }
 
@@ -642,9 +688,12 @@ priv layer WaveFmodOpenAlExtHost: win32_fmod_openal_ext.FmodOpenAlExtHost needs 
         if device == 0u64 { return false }
         (ab_call_dll_other("openal32.dll", "alcGetString", AB_PKG_FMOD_OPENAL_EXT, [device, 0u64]) ?? 0u64) != 0u64
     }
-    // `win32-dsound` exports no OpenAL/ALC error-latch setters; fail closed cleanly.
-    fn al_set_error(_err: i32) {}
-    fn alc_set_error(_device: u64, _err: i32) {}
+    fn al_set_error(err: i32) {
+        ab_w25_aud_void(29u64, err.cast_unsigned().to_u64(), 0u64)
+    }
+    fn alc_set_error(device: u64, err: i32) {
+        ab_w25_aud_void(30u64, device, err.cast_unsigned().to_u64())
+    }
 
     fn al_is_buffer(buffer: u32) -> bool {
         let .Some(r) = ab_call_dll_other("openal32.dll", "alIsBuffer", AB_PKG_FMOD_OPENAL_EXT, [buffer.to_u64()]) else {
@@ -808,6 +857,17 @@ priv layer WaveFmodOpenAlExtHost: win32_fmod_openal_ext.FmodOpenAlExtHost needs 
         if param != 0xC000i32 && param != 0xC001i32 && param != 0xC003i32 {
             return .Err(win32_fmod_openal_ext.AL_INVALID_ENUM)
         }
+        if param == 0xC001i32 {
+            let cur = ab_al_ctx()
+            if cur != 0u64 {
+                let drep = port_wave_abi.WaveHostRep.zero()
+                if ab_op(port_wave_abi.WAVE_OP_AUDIO_MMDEV_OP, 28u64, cur, 0u64, 1u64, 0u64, mut drep)
+                    == port_wave_abi.WAVE_HOST_OK && drep.r0 != 0u64
+                {
+                    return .Ok(std.f32.from_bits(ab_lo32(drep.r1)).to_f64())
+                }
+            }
+        }
         let rep = port_wave_abi.WaveHostRep.zero()
         if !ab_call_dll_xmm_other(
             "openal32.dll", "alGetFloat", AB_PKG_FMOD_OPENAL_EXT,
@@ -818,8 +878,19 @@ priv layer WaveFmodOpenAlExtHost: win32_fmod_openal_ext.FmodOpenAlExtHost needs 
         .Ok(std.f32.from_bits(ab_lo32(rep.xmm0_lo)).to_f64())
     }
 
-    // Retain `AL_DOPPLER_VELOCITY` in `FmodOpenAlExtState`'s per-context side map.
-    fn al_set_doppler_velocity(_ctx: u64, _value: f32) -> bool { false }
+    fn al_set_doppler_velocity(ctx: u64, value: f32) -> bool {
+        let rep = port_wave_abi.WaveHostRep.zero()
+        let rc = ab_op(
+            port_wave_abi.WAVE_OP_AUDIO_MMDEV_OP,
+            28u64,
+            ctx,
+            std.f32.to_bits(value).to_u64(),
+            0u64,
+            0u64,
+            mut rep,
+        )
+        rc == port_wave_abi.WAVE_HOST_OK && rep.r0 != 0u64
+    }
 
     fn al_lookup_proc(name: str) -> u64 {
         ab_resolve_dll("openal32.dll", name) ?? 0u64

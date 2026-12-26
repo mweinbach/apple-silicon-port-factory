@@ -102,22 +102,47 @@ priv layer WaveGaming1Host: win32_t3_gaming_1.Gaming1Host needs {
         }
     }
 
-    // The remaining HID queue/descriptor/raw-preparsed methods are not exposed
-    // by `win32-input` exports or frozen `WaveHost` v2 ops (the public `HidD_*`
-    // entry points live in `win32-t3-gaming-1` itself); fail closed.
-    fn hid_flush_queue(_handle: u64) -> bool { false }
-    fn hid_get_num_input_buffers(_handle: u64) -> Option<u32> { .None }
-    fn hid_set_num_input_buffers(_handle: u64, _count: u32) -> bool { false }
-    fn hid_get_indexed_string(_handle: u64, _index: u8) -> Option<str> { .None }
-    fn hid_get_physical_descriptor(_handle: u64, _capacity: u32) -> Result<Vec<u8>, u32> {
-        .Err(AB_ERR_NOT_SUPPORTED)
+    fn hid_flush_queue(handle: u64) -> bool {
+        let rep = port_wave_abi.WaveHostRep.zero()
+        ab_op(port_wave_abi.WAVE_OP_SETUPAPI_DEV_OP, 20u64, handle, 0u64, 0u64, 0u64, mut rep)
+            == port_wave_abi.WAVE_HOST_OK && rep.r0 != 0u64
     }
-    fn hid_get_ms_genre_descriptor(_handle: u64, _capacity: u32) -> Result<Vec<u8>, u32> {
-        .Err(AB_ERR_NOT_SUPPORTED)
+    fn hid_get_num_input_buffers(handle: u64) -> Option<u32> {
+        let rep = port_wave_abi.WaveHostRep.zero()
+        if ab_op(port_wave_abi.WAVE_OP_SETUPAPI_DEV_OP, 23u64, handle, 0u64, 0u64, 0u64, mut rep)
+            == port_wave_abi.WAVE_HOST_OK
+        {
+            .Some(ab_lo32(rep.r0))
+        } else {
+            .None
+        }
     }
-    fn hid_preparsed_descriptor(_pp: u64) -> Option<Vec<u8>> { .None }
-    fn hid_has_raw_preparsed() -> bool { false }
-    fn hid_raw_preparsed_descriptor(_token: u64) -> Option<Vec<u8>> { .None }
+    fn hid_set_num_input_buffers(handle: u64, count: u32) -> bool {
+        let rep = port_wave_abi.WaveHostRep.zero()
+        ab_op(port_wave_abi.WAVE_OP_SETUPAPI_DEV_OP, 28u64, handle, count.to_u64(), 0u64, 0u64, mut rep)
+            == port_wave_abi.WAVE_HOST_OK && rep.r0 != 0u64
+    }
+    fn hid_get_indexed_string(handle: u64, index: u8) -> Option<str> {
+        let raw = ab_w25_hid_bytes(21u64, handle, index.to_u64(), 256u64)?
+        .Some(std.text.from_utf8_lossy(raw.view_of()))
+    }
+    fn hid_get_physical_descriptor(handle: u64, capacity: u32) -> Result<Vec<u8>, u32> {
+        ab_w25_hid_desc_err(24u64, handle, capacity)
+    }
+    fn hid_get_ms_genre_descriptor(handle: u64, capacity: u32) -> Result<Vec<u8>, u32> {
+        ab_w25_hid_desc_err(22u64, handle, capacity)
+    }
+    fn hid_preparsed_descriptor(pp: u64) -> Option<Vec<u8>> {
+        ab_w25_hid_bytes(26u64, pp, 0u64, 512u64)
+    }
+    fn hid_has_raw_preparsed() -> bool {
+        let rep = port_wave_abi.WaveHostRep.zero()
+        ab_op(port_wave_abi.WAVE_OP_SETUPAPI_DEV_OP, 25u64, 0u64, 0u64, 0u64, 0u64, mut rep)
+            == port_wave_abi.WAVE_HOST_OK && rep.r0 != 0u64
+    }
+    fn hid_raw_preparsed_descriptor(token: u64) -> Option<Vec<u8>> {
+        ab_w25_hid_bytes(27u64, token, 0u64, 512u64)
+    }
 }
 
 // ---------------------------------------------------------------------------
@@ -346,22 +371,32 @@ priv layer WaveGaming2Host: win32_t3_gaming_2.Gaming2Host needs {
         (ab_call_dll("user32.dll", "CloseGestureInfoHandle", [hgesture]) ?? 0u64) != 0u64
     }
 
-    // Internal user32 pointer/gesture injection & cursor/key-cache mutations
-    // have no public Win32 export or frozen `WaveHost` v2 opcode; fail closed.
-    fn inject_gesture_packet(_hwnd: u64, _tid: u32, _raw_56: [u8; 56]) -> bool { false }
-    fn promote_pointer(_pointer_id: u32, _flags: u32) -> bool { false }
-    fn post_promoted_pointer_mouse(
-        _hwnd: u64,
-        _flags: u32,
-        _pointer_type: u32,
-        _x: i32,
-        _y: i32,
-        _pointer_id: u32,
-    ) -> bool {
-        false
+    fn inject_gesture_packet(hwnd: u64, tid: u32, raw_56: [u8; 56]) -> bool {
+        ab_w25_inject_gesture(hwnd, tid, raw_56)
     }
-    fn set_cached_cursor_pos(_x: i32, _y: i32) {}
-    fn set_vk_key_down_state(_vk: u16, _down: bool) {}
+    fn promote_pointer(pointer_id: u32, flags: u32) -> bool {
+        ab_w25_promote_pointer(pointer_id, flags)
+    }
+    fn post_promoted_pointer_mouse(
+        hwnd: u64,
+        flags: u32,
+        pointer_type: u32,
+        x: i32,
+        y: i32,
+        pointer_id: u32,
+    ) -> bool {
+        ab_w25_post_promoted_pointer_mouse(hwnd, flags, pointer_type, x, y, pointer_id)
+    }
+    fn set_cached_cursor_pos(x: i32, y: i32) {
+        let _ = ab_fwd(
+            port_wave_abi.WAVE_OP_USER32_INPUT_KBD,
+            11u64,
+            [x.cast_unsigned().to_u64(), y.cast_unsigned().to_u64()],
+        )
+    }
+    fn set_vk_key_down_state(vk: u16, down: bool) {
+        ab_w25_set_vk_key_down_state(vk, down)
+    }
 
     fn send_input_raw(input_40: [u8; 40]) -> u32 {
         let va = ab_stage_bytes(input_40)
