@@ -1,0 +1,1332 @@
+// SPDX-License-Identifier: MIT OR Apache-2.0
+/// Supplemental `win32-com-shell` runner hooks (split from
+/// `runner_hooks_com.blood` to stay under 1,500 LOC):
+/// - `SafeArray{PutElement,GetElement,Destroy}` and `VariantCopy` for
+///   `FADF_UNKNOWN`/`FADF_DISPATCH`/`FADF_VARIANT` and non-owned descriptors
+/// - `ExtractIcon{,Ex}{A,W}` and `SHGetFileInfo{A,W}` icon-query bridging into
+///   `win32-shell32-c` via the one-shot `0x2506_0010` gate
+/// - `SHFileOperation{A,W}` (`FO_{MOVE,COPY,DELETE,RENAME}` plus
+///   `FOF_RENAMEONCOLLISION` / `FOF_WANTMAPPINGHANDLE`)
+namespace port_runner
+
+priv const COM_SHELL_INTERNAL_BASE: u64 = 0xFFFF_4000_1BF0_0000u64
+priv const COM_KIND_SHELL_HOST_GATE: u64 = 0x2506_0010u64
+
+priv const COMB_E_INVALIDARG: i32 = -0x7FF8_FFA9i32
+priv const COMB_E_OUTOFMEMORY: i32 = -0x7FF8_FFF2i32
+priv const COMB_MAX_PATH: u64 = 260u64
+priv const COMB_INVALID_FILE_ATTRS: u32 = 0xFFFF_FFFFu32
+priv const COMB_FILE_ATTR_READONLY: u32 = 0x0001u32
+priv const COMB_FILE_ATTR_HIDDEN: u32 = 0x0002u32
+priv const COMB_FILE_ATTR_DIRECTORY: u32 = 0x0010u32
+
+priv const COMB_SHGFI_PIDL: u32 = 0x0000_0008u32
+priv const COMB_SHGFI_USEFILEATTRIBUTES: u32 = 0x0000_0010u32
+priv const COMB_SHGFI_ICON: u32 = 0x0000_0100u32
+priv const COMB_SHGFI_DISPLAYNAME: u32 = 0x0000_0200u32
+priv const COMB_SHGFI_TYPENAME: u32 = 0x0000_0400u32
+priv const COMB_SHGFI_ATTRIBUTES: u32 = 0x0000_0800u32
+priv const COMB_SHGFI_ICONLOCATION: u32 = 0x0000_1000u32
+priv const COMB_SHGFI_EXETYPE: u32 = 0x0000_2000u32
+priv const COMB_SHGFI_SYSICONINDEX: u32 = 0x0000_4000u32
+priv const COMB_SHGFI_ATTR_SPECIFIED: u32 = 0x0002_0000u32
+
+priv const COMB_FO_MOVE: u32 = 1u32
+priv const COMB_FO_COPY: u32 = 2u32
+priv const COMB_FO_DELETE: u32 = 3u32
+priv const COMB_FO_RENAME: u32 = 4u32
+
+priv const COMB_FOF_MULTIDESTFILES: u16 = 0x0001u16
+priv const COMB_FOF_SILENT: u16 = 0x0004u16
+priv const COMB_FOF_RENAMEONCOLLISION: u16 = 0x0008u16
+priv const COMB_FOF_WANTMAPPINGHANDLE: u16 = 0x0020u16
+priv const COMB_FOF_ALLOWUNDO: u16 = 0x0040u16
+priv const COMB_FOF_FILESONLY: u16 = 0x0080u16
+priv const COMB_FOF_SIMPLEPROGRESS: u16 = 0x0100u16
+priv const COMB_FOF_NOCOPYSECURITYATTRIBS: u16 = 0x0800u16
+priv const COMB_FOF_NORECURSION: u16 = 0x1000u16
+priv const COMB_FOF_WANTNUKEWARNING: u16 = 0x4000u16
+
+priv const COMB_ERR_SUCCESS: u32 = 0u32
+priv const COMB_ERR_FILE_NOT_FOUND: u32 = 2u32
+priv const COMB_ERR_PATH_NOT_FOUND: u32 = 3u32
+priv const COMB_ERR_ACCESS_DENIED: u32 = 5u32
+priv const COMB_ERR_NOT_ENOUGH_MEMORY: u32 = 8u32
+priv const COMB_ERR_NOT_SUPPORTED: u32 = 50u32
+priv const COMB_ERR_INVALID_PARAM: u32 = 87u32
+priv const COMB_DE_MANYSRC1DEST: u32 = 0x72u32
+priv const COMB_DE_OPCANCELLED: u32 = 0x75u32
+priv const COMB_DE_PATHTOODEEP: u32 = 0x79u32
+priv const COMB_DE_MANYDEST: u32 = 0x7Au32
+priv const COMB_DE_INVALIDFILES: u32 = 0x7Cu32
+priv const COMB_ERR_NOACCESS: u32 = 998u32
+priv const COMB_ERR_NO_UNICODE: u32 = 1113u32
+
+// ---------------------------------------------------------------------------
+// Guest memory & heap helpers
+// ---------------------------------------------------------------------------
+
+priv fn comb_span_readable(va: u64, len: u64) -> bool needs { port_guest_mem.GuestMemSys } {
+    if len == 0u64 { return true }
+    if va == 0u64 || len - 1u64 > std.u64.MAX - va { return false }
+    let off: u64 = 0u64
+    while off < len {
+        if (try port_guest_mem.rd_u8(va + off)).is_err() { return false }
+        let rem = len - off
+        off += if rem > 4096u64 { 4096u64 } else { rem }
+    }
+    (try port_guest_mem.rd_u8(va + len - 1u64)).is_ok()
+}
+
+priv fn comb_span_writable(va: u64, len: u64) -> bool needs { port_guest_mem.GuestMemSys } {
+    if len == 0u64 { return true }
+    if va == 0u64 || len - 1u64 > std.u64.MAX - va { return false }
+    let off: u64 = 0u64
+    while off < len {
+        let .Ok(b) = (try port_guest_mem.rd_u8(va + off)) else { return false }
+        if (try port_guest_mem.wr_u8(va + off, b)).is_err() { return false }
+        let rem = len - off
+        off += if rem > 4096u64 { 4096u64 } else { rem }
+    }
+    let .Ok(last) = (try port_guest_mem.rd_u8(va + len - 1u64)) else { return false }
+    (try port_guest_mem.wr_u8(va + len - 1u64, last)).is_ok()
+}
+
+priv fn comb_read_bytes(va: u64, mut out: [u8]) -> bool needs { port_guest_mem.GuestMemSys } {
+    if !comb_span_readable(va, out.len()) { return false }
+    for i in 0u64..out.len() {
+        out[i] = port_guest_mem.GuestMemSys.rd_u8(va + i)
+    }
+    true
+}
+
+priv fn comb_write_bytes(va: u64, data: [u8]) -> bool needs { port_guest_mem.GuestMemSys } {
+    if !comb_span_writable(va, data.len()) { return false }
+    for i in 0u64..data.len() {
+        port_guest_mem.GuestMemSys.wr_u8(va + i, data[i])
+    }
+    true
+}
+
+priv fn comb_zero(va: u64, len: u64) -> bool needs { port_guest_mem.GuestMemSys } {
+    if !comb_span_writable(va, len) { return false }
+    for i in 0u64..len {
+        port_guest_mem.GuestMemSys.wr_u8(va + i, 0u8)
+    }
+    true
+}
+
+priv fn comb_proc_heap(h: RunnerHandle) -> u64 needs { RunnerHostServices, RunnerBaseLayers } {
+    let rep = port_wave_abi.WaveHostRep.zero()
+    let empty: [u64; 0] = []
+    if wave_call_export(h, "kernel32.dll", "GetProcessHeap", empty, mut rep) == port_wave_abi.WAVE_HOST_OK {
+        rep.r0
+    } else {
+        0u64
+    }
+}
+
+priv fn comb_heap_alloc(h: RunnerHandle, bytes: u64) -> u64 needs { RunnerHostServices, RunnerBaseLayers } {
+    let heap = comb_proc_heap(h)
+    if heap == 0u64 { return 0u64 }
+    let rep = port_wave_abi.WaveHostRep.zero()
+    let sz = if bytes == 0u64 { 1u64 } else { bytes }
+    if wave_call_export(h, "kernel32.dll", "HeapAlloc", [heap, 8u64, sz], mut rep) == port_wave_abi.WAVE_HOST_OK {
+        rep.r0
+    } else {
+        0u64
+    }
+}
+
+priv fn comb_heap_free(h: RunnerHandle, va: u64) needs { RunnerHostServices, RunnerBaseLayers } {
+    if va == 0u64 { return }
+    let heap = comb_proc_heap(h)
+    if heap == 0u64 { return }
+    let rep = port_wave_abi.WaveHostRep.zero()
+    let _ = wave_call_export(h, "kernel32.dll", "HeapFree", [heap, 0u64, va], mut rep)
+}
+
+priv fn comb_heap_size(h: RunnerHandle, va: u64) -> Option<u64> needs { RunnerHostServices, RunnerBaseLayers } {
+    if va == 0u64 { return .None }
+    let heap = comb_proc_heap(h)
+    if heap == 0u64 { return .None }
+    let rv = port_wave_abi.WaveHostRep.zero()
+    if wave_call_export(h, "kernel32.dll", "HeapValidate", [heap, 0u64, va], mut rv) != port_wave_abi.WAVE_HOST_OK
+        || u32_lo(rv.r0) == 0u32
+    {
+        return .None
+    }
+    let rs = port_wave_abi.WaveHostRep.zero()
+    if wave_call_export(h, "kernel32.dll", "HeapSize", [heap, 0u64, va], mut rs) != port_wave_abi.WAVE_HOST_OK
+        || rs.r0 == std.u64.MAX
+    {
+        return .None
+    }
+    .Some(rs.r0)
+}
+
+priv fn comb_alloc_wstr(h: RunnerHandle, s: str) -> u64 needs { RunnerHostServices, RunnerBaseLayers } {
+    let enc = win32_rt_base.utf8_to_utf16le(s)
+    let va = comb_heap_alloc(h, enc.len() + 2u64)
+    if va == 0u64 { return 0u64 }
+    let _ = comb_write_bytes(va, enc.view_of())
+    let _ = (try port_guest_mem.wr_u16(va + enc.len(), 0u16)).is_ok()
+    va
+}
+
+priv fn comb_alloc_cstr(h: RunnerHandle, s: str) -> u64 needs { RunnerHostServices, RunnerBaseLayers } {
+    let raw = std.bytes.of_str(s)
+    let va = comb_heap_alloc(h, raw.len() + 1u64)
+    if va == 0u64 { return 0u64 }
+    let _ = comb_write_bytes(va, raw.view_of())
+    let _ = (try port_guest_mem.wr_u8(va + raw.len(), 0u8)).is_ok()
+    va
+}
+
+priv fn comb_ascii_lower(b: u8) -> u8 {
+    if b >= 65u8 && b <= 90u8 { b + 32u8 } else { b }
+}
+
+priv fn comb_ascii_upper(b: u8) -> u8 {
+    if b >= 97u8 && b <= 122u8 { b - 32u8 } else { b }
+}
+
+priv fn comb_to_ascii_lower(s: str) -> str {
+    let b = std.bytes.Bytes.with_capacity(s.len())
+    for i in 0u64..s.len() { b.push_byte(comb_ascii_lower(s.byte(i))) }
+    (try b.to_str()).ok() ?? ""
+}
+
+priv fn comb_to_ascii_upper(s: str) -> str {
+    let b = std.bytes.Bytes.with_capacity(s.len())
+    for i in 0u64..s.len() { b.push_byte(comb_ascii_upper(s.byte(i))) }
+    (try b.to_str()).ok() ?? ""
+}
+
+priv fn comb_utf16_len(s: str) -> u64 {
+    win32_rt_base.utf8_to_utf16le(s).len() / 2u64
+}
+
+priv fn comb_is_ascii_alpha(b: u8) -> bool {
+    (b >= 65u8 && b <= 90u8) || (b >= 97u8 && b <= 122u8)
+}
+
+// ---------------------------------------------------------------------------
+// 1. SafeArray & VariantCopy COM/non-owned bridges
+// ---------------------------------------------------------------------------
+
+priv fn comb_sa_lock_and_elem(
+    h: RunnerHandle,
+    psa: u64,
+    rg_indices: u64,
+) -> Option<Result<(u64, u16, u64), i32>> needs { RunnerHostServices, RunnerBaseLayers } {
+    let .Some(cs) = std.sync.Shared.with(h.inner, { ri_h => take_slot_mt(h, SLOT_COM, ri_h.com) }) else {
+        return .None
+    }
+    let res: Result<(u64, u16, u64), i32> = provide { RunnerGuestIo(std.sync.Mutex.new(share_runner_handle(h))) } {
+        let lhr = win32_com_shell.safe_array_lock(cs, psa)
+        if lhr != win32_abi_core.S_OK {
+            .Err(lhr)
+        } else {
+            let r = win32_com_shell.safe_array_elem_addr(psa, rg_indices)
+            if r.is_err() { let _ = win32_com_shell.safe_array_unlock(cs, psa) }
+            r
+        }
+    }
+    put_slot_with(h, SLOT_COM, move cs) { ri_h, sg_h => put_slot_staged(ri_h.com, sg_h) }
+    .Some(res)
+}
+
+priv fn comb_sa_unlock(h: RunnerHandle, psa: u64) needs { RunnerHostServices, RunnerBaseLayers } {
+    if std.sync.Shared.with(h.inner, { ri_h => take_slot_mt(h, SLOT_COM, ri_h.com) }) is .Some(cs) {
+        let _ = provide { RunnerGuestIo(std.sync.Mutex.new(share_runner_handle(h))) } {
+            win32_com_shell.safe_array_unlock(cs, psa)
+        }
+        put_slot_with(h, SLOT_COM, move cs) { ri_h, sg_h => put_slot_staged(ri_h.com, sg_h) }
+    }
+}
+
+priv fn comb_is_iface_vt(vt: u16) -> bool {
+    vt == win32_com_shell.VT_UNKNOWN || vt == win32_com_shell.VT_DISPATCH
+}
+
+priv fn comb_variant_copy_iface(
+    h: RunnerHandle,
+    dest: u64,
+    src: u64,
+) -> Option<DispatchAction> needs { RunnerHostServices, RunnerBaseLayers } {
+    if dest == 0u64 || src == 0u64 || dest == src { return .None }
+    let src_buf: [u8; 24] = [0u8; 24]
+    if !comb_read_bytes(src, mut src_buf) { return .None }
+    if !comb_span_writable(dest, 24u64) { return .None }
+    let src_vt = std.bytes.load_u16_le(src_buf, 0u64)
+    let .Ok(dst_vt) = (try port_guest_mem.rd_u16(dest)) else { return .None }
+    if comb_is_iface_vt(src_vt) {
+        let punk = std.bytes.load_u64_le(src_buf, 8u64)
+        if punk != 0u64 {
+            if call_guest_com_method(h, punk, 1u64, 0u64, 0u64, 0u64).is_err() {
+                return .Some(hr_ret(COMB_E_INVALIDARG))
+            }
+        }
+        let rep = port_wave_abi.WaveHostRep.zero()
+        let rc = wave_call_export(h, "oleaut32.dll", "VariantClear", [dest], mut rep)
+        if rc != port_wave_abi.WAVE_HOST_OK {
+            if punk != 0u64 { let _ = call_guest_com_method(h, punk, 2u64, 0u64, 0u64, 0u64).is_ok() }
+            return .Some(hr_ret(COMB_E_INVALIDARG))
+        }
+        let chr = u32_lo(rep.r0).cast_signed()
+        if chr < 0i32 {
+            if punk != 0u64 { let _ = call_guest_com_method(h, punk, 2u64, 0u64, 0u64, 0u64).is_ok() }
+            return .Some(hr_ret(chr))
+        }
+        if !comb_write_bytes(dest, src_buf) {
+            if punk != 0u64 { let _ = call_guest_com_method(h, punk, 2u64, 0u64, 0u64, 0u64).is_ok() }
+            return .Some(hr_ret(COMB_E_INVALIDARG))
+        }
+        return .Some(hr_ret(win32_abi_core.S_OK))
+    }
+    if comb_is_iface_vt(dst_vt) {
+        let dpunk = (try port_guest_mem.rd_u64(dest + 8u64)).ok() ?? 0u64
+        if dpunk != 0u64 {
+            let valid_no_oom = src_vt != win32_com_shell.VT_BSTR
+                && (src_vt & win32_com_shell.VT_ARRAY) == 0u16
+                && ((src_vt & win32_com_shell.VT_BYREF) != 0u16 || src_vt <= win32_com_shell.VT_UINT_PTR)
+            if valid_no_oom {
+                let rep = port_wave_abi.WaveHostRep.zero()
+                let rc = wave_call_export(h, "oleaut32.dll", "VariantClear", [dest], mut rep)
+                if rc == port_wave_abi.WAVE_HOST_OK && u32_lo(rep.r0).cast_signed() < 0i32 {
+                    return .Some(hr_ret(u32_lo(rep.r0).cast_signed()))
+                }
+            }
+        }
+    }
+    .None
+}
+
+priv fn comb_sa_put_element(
+    h: RunnerHandle,
+    psa: u64,
+    rg_indices: u64,
+    pv: u64,
+) -> Option<DispatchAction> needs { RunnerHostServices, RunnerBaseLayers } {
+    if psa == 0u64 || rg_indices == 0u64 { return .None }
+    let .Ok(feat) = (try port_guest_mem.rd_u16(psa + 2u64)) else { return .None }
+    let iface_mask = win32_com_shell.FADF_UNKNOWN | win32_com_shell.FADF_DISPATCH
+    if (feat & (iface_mask | win32_com_shell.FADF_VARIANT)) == 0u16 { return .None }
+    let .Some(locked) = comb_sa_lock_and_elem(h, psa, rg_indices) else {
+        return .Some(reentrant_busy_action(h, "com-shell"))
+    }
+    let (elem_va, features, _cb) = match locked {
+        .Ok(v) => v
+        .Err(hr) => return .Some(hr_ret(hr))
+    }
+    if (features & iface_mask) != 0u16 {
+        if !comb_span_writable(elem_va, 8u64) {
+            comb_sa_unlock(h, psa)
+            return .Some(hr_ret(COMB_E_INVALIDARG))
+        }
+        if pv != 0u64 {
+            if call_guest_com_method(h, pv, 1u64, 0u64, 0u64, 0u64).is_err() {
+                comb_sa_unlock(h, psa)
+                return .Some(hr_ret(COMB_E_INVALIDARG))
+            }
+        }
+        let old = (try port_guest_mem.rd_u64(elem_va)).ok() ?? 0u64
+        let _ = (try port_guest_mem.wr_u64(elem_va, pv)).is_ok()
+        if old != 0u64 { let _ = call_guest_com_method(h, old, 2u64, 0u64, 0u64, 0u64).is_ok() }
+        comb_sa_unlock(h, psa)
+        return .Some(hr_ret(win32_abi_core.S_OK))
+    }
+    if pv != 0u64 {
+        if comb_variant_copy_iface(h, elem_va, pv) is .Some(act) {
+            comb_sa_unlock(h, psa)
+            return .Some(act)
+        }
+    }
+    comb_sa_unlock(h, psa)
+    .None
+}
+
+priv fn comb_sa_get_element(
+    h: RunnerHandle,
+    psa: u64,
+    rg_indices: u64,
+    pv: u64,
+) -> Option<DispatchAction> needs { RunnerHostServices, RunnerBaseLayers } {
+    if psa == 0u64 || rg_indices == 0u64 || pv == 0u64 { return .None }
+    let .Ok(feat) = (try port_guest_mem.rd_u16(psa + 2u64)) else { return .None }
+    let iface_mask = win32_com_shell.FADF_UNKNOWN | win32_com_shell.FADF_DISPATCH
+    if (feat & (iface_mask | win32_com_shell.FADF_VARIANT)) == 0u16 { return .None }
+    let .Some(locked) = comb_sa_lock_and_elem(h, psa, rg_indices) else {
+        return .Some(reentrant_busy_action(h, "com-shell"))
+    }
+    let (elem_va, features, _cb) = match locked {
+        .Ok(v) => v
+        .Err(hr) => return .Some(hr_ret(hr))
+    }
+    if (features & iface_mask) != 0u16 {
+        if !comb_span_writable(pv, 8u64) || !comb_span_readable(elem_va, 8u64) {
+            comb_sa_unlock(h, psa)
+            return .Some(hr_ret(COMB_E_INVALIDARG))
+        }
+        let p = (try port_guest_mem.rd_u64(elem_va)).ok() ?? 0u64
+        if p != 0u64 {
+            if call_guest_com_method(h, p, 1u64, 0u64, 0u64, 0u64).is_err() {
+                comb_sa_unlock(h, psa)
+                return .Some(hr_ret(COMB_E_INVALIDARG))
+            }
+        }
+        let _ = (try port_guest_mem.wr_u64(pv, p)).is_ok()
+        comb_sa_unlock(h, psa)
+        return .Some(hr_ret(win32_abi_core.S_OK))
+    }
+    if comb_variant_copy_iface(h, pv, elem_va) is .Some(act) {
+        comb_sa_unlock(h, psa)
+        return .Some(act)
+    }
+    comb_sa_unlock(h, psa)
+    .None
+}
+
+priv fn comb_sa_destroy_non_owned(
+    h: RunnerHandle,
+    psa: u64,
+) -> Option<DispatchAction> needs { RunnerHostServices, RunnerBaseLayers } {
+    if psa == 0u64 { return .None }
+    let owned = match std.sync.Shared.with(h.inner, { ri_h => take_slot_mt(h, SLOT_COM, ri_h.com) }) {
+        .Some(cs) => {
+            let b = win32_com_shell.safe_array_is_owned(cs, psa)
+            put_slot_with(h, SLOT_COM, move cs) { ri_h, sg_h => put_slot_staged(ri_h.com, sg_h) }
+            b
+        }
+        .None => return .Some(reentrant_busy_action(h, "com-shell"))
+    }
+    if owned { return .None }
+    let rd = port_wave_abi.WaveHostRep.zero()
+    let rcd = wave_call_export(h, "oleaut32.dll", "SafeArrayDestroyData", [psa], mut rd)
+    if rcd != port_wave_abi.WAVE_HOST_OK { return .None }
+    let hrd = u32_lo(rd.r0).cast_signed()
+    if hrd < 0i32 { return .Some(hr_ret(hrd)) }
+    let rdesc = port_wave_abi.WaveHostRep.zero()
+    let rcd2 = wave_call_export(h, "oleaut32.dll", "SafeArrayDestroyDescriptor", [psa], mut rdesc)
+    if rcd2 != port_wave_abi.WAVE_HOST_OK { return .None }
+    .Some(hr_ret(u32_lo(rdesc.r0).cast_signed()))
+}
+
+// ---------------------------------------------------------------------------
+// 2. SHGetFileInfo{A,W} & ExtractIcon{,Ex}{A,W} -> win32-shell32-c
+// ---------------------------------------------------------------------------
+
+priv fn comb_read_z_path(va: u64, wide: bool, max_units: u64) -> Option<str> needs { port_guest_mem.GuestMemSys } {
+    if va == 0u64 { return .None }
+    if wide {
+        let b = std.bytes.Bytes.new()
+        let found = for i in 0u64..max_units {
+            let .Ok(u) = (try port_guest_mem.rd_u16(va + i * 2u64)) else { return .None }
+            if u == 0u16 { break true }
+            b.push_u16_le(u)
+        } else { false }
+        if !found { return .None }
+        let raw = std.bytes.Bytes.into_vec(move b)
+        (try win32_rt_base.utf16le_to_utf8_lossy(raw.view_of())).ok()
+    } else {
+        let raw: Vec<u8> = []
+        let found = for i in 0u64..max_units {
+            let .Ok(ch) = (try port_guest_mem.rd_u8(va + i)) else { return .None }
+            if ch == 0u8 { break true }
+            raw.push(ch)
+        } else { false }
+        if !found { return .None }
+        .Some(std.text.from_utf8_lossy(raw.view_of()))
+    }
+}
+
+priv fn comb_write_shfi_str(dst: u64, cap: u64, text: str, wide: bool) needs { port_guest_mem.GuestMemSys } {
+    if wide {
+        let enc = win32_rt_base.utf8_to_utf16le(text)
+        let units = std.num.min(enc.len() / 2u64, cap - 1u64)
+        for i in 0u64..units * 2u64 {
+            let _ = (try port_guest_mem.wr_u8(dst + i, enc[i])).is_ok()
+        }
+        let _ = (try port_guest_mem.wr_u16(dst + units * 2u64, 0u16)).is_ok()
+    } else {
+        let raw = std.bytes.of_str(text)
+        let n = std.num.min(raw.len(), cap - 1u64)
+        for i in 0u64..n {
+            let _ = (try port_guest_mem.wr_u8(dst + i, raw[i])).is_ok()
+        }
+        let _ = (try port_guest_mem.wr_u8(dst + n, 0u8)).is_ok()
+    }
+}
+
+priv fn comb_display_name(win_path: str) -> str {
+    let end = win_path.len()
+    while end > 0u64 && (win_path.byte(end - 1u64) == 92u8 || win_path.byte(end - 1u64) == 47u8) {
+        end -= 1u64
+    }
+    let trimmed = win_path[0u64..end].clone()
+    if trimmed.len() == 2u64 && trimmed.byte(1u64) == 58u8 {
+        return "Local Disk (${comb_to_ascii_upper(trimmed)})"
+    }
+    let last_sep: Option<u64> = .None
+    for i in 0u64..trimmed.len() {
+        let b = trimmed.byte(i)
+        if b == 92u8 || b == 47u8 { last_sep = .Some(i) }
+    }
+    match last_sep {
+        .Some(pos) if pos + 1u64 < trimmed.len() => trimmed[pos + 1u64..trimmed.len()].clone()
+        _ => if trimmed.is_empty() { win_path.clone() } else { move trimmed }
+    }
+}
+
+priv fn comb_describe_type(is_dir: bool, name: str) -> str {
+    if is_dir { return "File folder" }
+    let dot: Option<u64> = .None
+    for i in 0u64..name.len() {
+        if name.byte(i) == 46u8 { dot = .Some(i) }
+    }
+    let .Some(dp) = dot else { return "File" }
+    let up = comb_to_ascii_upper(name[dp + 1u64..name.len()])
+    if up == "EXE" { return "Application" }
+    if up == "DLL" { return "Application extension" }
+    if up == "TXT" { return "Text Document" }
+    if up == "INI" { return "Configuration settings" }
+    if up == "BAT" || up == "CMD" { return "Windows Batch File" }
+    if up == "LNK" { return "Shortcut" }
+    if up.is_empty() { return "File" }
+    "${up} File"
+}
+
+priv fn comb_sh_get_file_info(
+    h: RunnerHandle,
+    psz_path: u64,
+    file_attrs: u32,
+    psfi: u64,
+    cb_file_info: u32,
+    flags: u32,
+    wide: bool,
+    rsp: u64,
+) -> Option<DispatchAction> needs { RunnerHostServices, RunnerBaseLayers } {
+    let icon_mask = COMB_SHGFI_ICON | COMB_SHGFI_ICONLOCATION | COMB_SHGFI_SYSICONINDEX
+    if (flags & icon_mask) == 0u32 || (flags & COMB_SHGFI_EXETYPE) != 0u32 {
+        return .None
+    }
+    let struct_sz = if wide { 696u64 } else { 360u64 }
+    let clen = std.num.min(cb_file_info.to_u64(), struct_sz)
+    let req_mask: u32 = 0u32
+    if psfi != 0u64 && clen > 0u64 {
+        if !comb_span_writable(psfi, clen) { return .Some(.Continue { rax: 0u64 }) }
+        if clen >= 16u64 && (flags & COMB_SHGFI_ATTR_SPECIFIED) != 0u32 {
+            req_mask = port_guest_mem.GuestMemSys.rd_u32(psfi + 12u64)
+        }
+        let _ = comb_zero(psfi, clen)
+    }
+    let eff_path_va = psz_path
+    let eff_flags = flags & (COMB_SHGFI_PIDL ^ 0xFFFF_FFFFu32)
+    let pidl_tmp: u64 = 0u64
+    let win_path = ""
+    if (flags & COMB_SHGFI_PIDL) != 0u32 {
+        if psz_path == 0u64 { return .Some(.Continue { rax: 0u64 }) }
+        let wbuf = comb_heap_alloc(h, COMB_MAX_PATH * 2u64)
+        if wbuf == 0u64 { return .Some(.Continue { rax: 0u64 }) }
+        let rep_p = port_wave_abi.WaveHostRep.zero()
+        let rcp = wave_call_export(h, "shell32.dll", "SHGetPathFromIDListW", [psz_path, wbuf], mut rep_p)
+        if rcp != port_wave_abi.WAVE_HOST_OK || u32_lo(rep_p.r0) == 0u32 {
+            comb_heap_free(h, wbuf)
+            return .Some(.Continue { rax: 0u64 })
+        }
+        let .Some(decoded) = comb_read_z_path(wbuf, true, COMB_MAX_PATH) else {
+            comb_heap_free(h, wbuf)
+            return .Some(.Continue { rax: 0u64 })
+        }
+        win_path = move decoded
+        if wide {
+            pidl_tmp = wbuf
+            eff_path_va = wbuf
+        } else {
+            comb_heap_free(h, wbuf)
+            let abuf = comb_alloc_cstr(h, win_path)
+            if abuf == 0u64 { return .Some(.Continue { rax: 0u64 }) }
+            pidl_tmp = abuf
+            eff_path_va = abuf
+        }
+    } else {
+        let .Some(p) = comb_read_z_path(psz_path, wide, 32_768u64) else {
+            return .Some(.Continue { rax: 0u64 })
+        }
+        win_path = move p
+    }
+    defer comb_heap_free(h, pidl_tmp)
+    let win_attrs = if (eff_flags & COMB_SHGFI_USEFILEATTRIBUTES) != 0u32 {
+        file_attrs
+    } else {
+        let saved_le = win32_rt_base.tls_get_last_error()
+        let rep = port_wave_abi.WaveHostRep.zero()
+        let fn_name = if wide { "GetFileAttributesW" } else { "GetFileAttributesA" }
+        let rc = wave_call_export(h, "kernel32.dll", fn_name, [eff_path_va], mut rep)
+        win32_rt_base.tls_set_last_error(saved_le)
+        if rc != port_wave_abi.WAVE_HOST_OK { return .Some(.Continue { rax: 0u64 }) }
+        let attrs = u32_lo(rep.r0)
+        if attrs == COMB_INVALID_FILE_ATTRS { return .Some(.Continue { rax: 0u64 }) }
+        attrs
+    }
+    if psfi != 0u64 {
+        let is_dir = (win_attrs & COMB_FILE_ATTR_DIRECTORY) != 0u32
+        let disp = comb_display_name(win_path)
+        if cb_file_info >= 16u32 && (flags & COMB_SHGFI_ATTRIBUTES) != 0u32 {
+            let sfgao: u32 = 0x4000_0077u32
+            if is_dir { sfgao |= 0x3000_0000u32 }
+            if (win_attrs & COMB_FILE_ATTR_READONLY) != 0u32 { sfgao |= 0x0004_0000u32 }
+            if (win_attrs & COMB_FILE_ATTR_HIDDEN) != 0u32 { sfgao |= 0x0008_0000u32 }
+            if win_path.len() == 3u64 && comb_is_ascii_alpha(win_path.byte(0u64))
+                && win_path.byte(1u64) == 58u8
+                && (win_path.byte(2u64) == 92u8 || win_path.byte(2u64) == 47u8)
+            {
+                let saved_le = win32_rt_base.tls_get_last_error()
+                let rep = port_wave_abi.WaveHostRep.zero()
+                let fn_dt = if wide { "GetDriveTypeW" } else { "GetDriveTypeA" }
+                let _ = wave_call_export(h, "kernel32.dll", fn_dt, [eff_path_va], mut rep)
+                win32_rt_base.tls_set_last_error(saved_le)
+                let common: u32 = 0xF000_0104u32
+                sfgao = if u32_lo(rep.r0) == 5u32 { common } else { common | 0x0000_0010u32 }
+            }
+            if (eff_flags & COMB_SHGFI_ATTR_SPECIFIED) != 0u32 { sfgao &= req_mask }
+            let _ = (try port_guest_mem.wr_u32(psfi + 12u64, sfgao)).is_ok()
+        }
+        let disp_need = if wide { 536u32 } else { 276u32 }
+        if cb_file_info >= disp_need && (eff_flags & COMB_SHGFI_DISPLAYNAME) != 0u32 {
+            comb_write_shfi_str(psfi + 16u64, 260u64, disp, wide)
+        }
+        let type_need = if wide { 696u32 } else { 356u32 }
+        if cb_file_info >= type_need && (eff_flags & COMB_SHGFI_TYPENAME) != 0u32 {
+            let tname = comb_describe_type(is_dir, disp)
+            comb_write_shfi_str(psfi + (if wide { 536u64 } else { 276u64 }), 80u64, tname, wide)
+        }
+    }
+    let a1 = win_attrs.to_u64() | (if wide { 1u64 << 32u32 } else { 0u64 })
+    let a3 = cb_file_info.to_u64() | (eff_flags.to_u64() << 32u32)
+    let rv = call_shard_internal(
+        WSHARD_SHELL, COM_KIND_SHELL_HOST_GATE, COM_SHELL_INTERNAL_BASE, 0u64,
+        eff_path_va, a1, psfi, a3, rsp,
+    ) ?? 0u64
+    .Some(.Continue { rax: rv })
+}
+
+// ---------------------------------------------------------------------------
+// 3. SHFileOperation{A,W} (mirrors shell32/wine_mappings.rs + shell32.rs)
+// ---------------------------------------------------------------------------
+
+priv struct CombCopyJob {
+    source: str
+    target: str
+    renamed: bool
+}
+
+priv fn comb_read_multistring(
+    h: RunnerHandle,
+    input: u64,
+    wide: bool,
+) -> Result<Vec<str>, u32> needs { RunnerHostServices, RunnerBaseLayers } {
+    let limit: u64 = 32_768u64
+    if input == 0u64 { return .Ok([]) }
+    let out: Vec<str> = []
+    let at: u64 = 0u64
+    let end = limit
+    if comb_heap_size(h, input) is .Some(bytes) {
+        let cap_u = if wide { bytes / 2u64 } else { bytes }
+        if cap_u < end { end = cap_u }
+    }
+    while at < end {
+        let cap = std.num.min(end - at, COMB_MAX_PATH)
+        let len: u64 = 0u64
+        let text = ""
+        if wide {
+            let b = std.bytes.Bytes.new()
+            let found = false
+            for i in 0u64..cap {
+                let .Ok(u) = (try port_guest_mem.rd_u16(input + (at + i) * 2u64)) else {
+                    return .Err(COMB_ERR_NOACCESS)
+                }
+                if u == 0u16 { found = true; len = i; break }
+                b.push_u16_le(u)
+            }
+            if !found { len = cap }
+            if len > 0u64 && found {
+                let raw = std.bytes.Bytes.into_vec(move b)
+                let .Ok(s) = (try win32_rt_base.utf16le_to_utf8(raw.view_of())) else {
+                    return .Err(COMB_ERR_NO_UNICODE)
+                }
+                text = move s
+            }
+            if !found {
+                return .Err(if len == COMB_MAX_PATH || end >= limit { COMB_DE_PATHTOODEEP } else { COMB_ERR_NOACCESS })
+            }
+        } else {
+            let raw: Vec<u8> = []
+            let found = false
+            for i in 0u64..cap {
+                let .Ok(ch) = (try port_guest_mem.rd_u8(input + at + i)) else {
+                    return .Err(COMB_ERR_NOACCESS)
+                }
+                if ch == 0u8 { found = true; len = i; break }
+                raw.push(ch)
+            }
+            if !found {
+                return .Err(if cap == COMB_MAX_PATH || end >= limit { COMB_DE_PATHTOODEEP } else { COMB_ERR_NOACCESS })
+            }
+            if len > 0u64 {
+                let .Ok(s) = (try std.text.from_utf8(raw)) else {
+                    return .Err(COMB_ERR_NO_UNICODE)
+                }
+                text = move s
+            }
+        }
+        if len == 0u64 { return .Ok(move out) }
+        out.push(move text)
+        at += len + 1u64
+    }
+    .Err(if end < limit { COMB_ERR_NOACCESS } else { COMB_DE_PATHTOODEEP })
+}
+
+priv fn comb_is_dos_device(stem_raw: str) -> bool {
+    let end = stem_raw.len()
+    while end > 0u64 && stem_raw.byte(end - 1u64) == 32u8 { end -= 1u64 }
+    let s = comb_to_ascii_upper(stem_raw[0u64..end])
+    if s == "CON" || s == "PRN" || s == "AUX" || s == "NUL" { return true }
+    if s.len() == 4u64 && (s.starts_with("COM") || s.starts_with("LPT")) {
+        let d = s.byte(3u64)
+        return d >= 48u8 && d <= 57u8
+    }
+    s == "CONIN$" || s == "CONOUT$" || s == "CLOCK$"
+}
+
+priv fn comb_valid_mutation_path(p: str) -> bool {
+    if p.len() < 4u64 || !comb_is_ascii_alpha(p.byte(0u64)) || p.byte(1u64) != 58u8 || p.byte(2u64) != 92u8 {
+        return false
+    }
+    let end = if p.byte(p.len() - 1u64) == 92u8 { p.len() - 1u64 } else { p.len() }
+    if end <= 3u64 { return false }
+    let rest = p[3u64..end].clone()
+    for part in rest.split("\\") {
+        if part.is_empty() || part == "." || part == ".." { return false }
+        let last = part.byte(part.len() - 1u64)
+        if last == 32u8 || last == 46u8 { return false }
+        let dot = part.len()
+        for i in 0u64..part.len() {
+            let b = part.byte(i)
+            if b < 32u8 || b == 58u8 || b == 34u8 || b == 60u8 || b == 62u8
+                || b == 124u8 || b == 42u8 || b == 63u8 || b == 47u8 || b == 92u8
+            {
+                return false
+            }
+            if dot == part.len() && b == 46u8 { dot = i }
+        }
+        if comb_is_dos_device(part[0u64..dot]) { return false }
+    }
+    true
+}
+
+priv fn comb_full_path_w(h: RunnerHandle, raw: str) -> Option<str> needs { RunnerHostServices, RunnerBaseLayers } {
+    let p_in = comb_alloc_wstr(h, raw)
+    if p_in == 0u64 { return .None }
+    defer comb_heap_free(h, p_in)
+    let buf_units: u64 = 1024u64
+    let p_out = comb_heap_alloc(h, buf_units * 2u64)
+    if p_out == 0u64 { return .None }
+    defer comb_heap_free(h, p_out)
+    let rep = port_wave_abi.WaveHostRep.zero()
+    let rc = wave_call_export(h, "kernel32.dll", "GetFullPathNameW", [p_in, buf_units, p_out, 0u64], mut rep)
+    let n = u32_lo(rep.r0).to_u64()
+    if rc != port_wave_abi.WAVE_HOST_OK || n == 0u64 || n >= buf_units { return .None }
+    comb_read_z_path(p_out, true, buf_units)
+}
+
+priv fn comb_get_attrs_w(h: RunnerHandle, p: str) -> u32 needs { RunnerHostServices, RunnerBaseLayers } {
+    let va = comb_alloc_wstr(h, p)
+    if va == 0u64 { return COMB_INVALID_FILE_ATTRS }
+    defer comb_heap_free(h, va)
+    let rep = port_wave_abi.WaveHostRep.zero()
+    let rc = wave_call_export(h, "kernel32.dll", "GetFileAttributesW", [va], mut rep)
+    if rc == port_wave_abi.WAVE_HOST_OK { u32_lo(rep.r0) } else { COMB_INVALID_FILE_ATTRS }
+}
+
+priv fn comb_last_err(h: RunnerHandle, fallback: u32) -> u32 needs { RunnerHostServices, RunnerBaseLayers } {
+    let rep = port_wave_abi.WaveHostRep.zero()
+    let empty: [u64; 0] = []
+    let rc = wave_call_export(h, "kernel32.dll", "GetLastError", empty, mut rep)
+    if rc == port_wave_abi.WAVE_HOST_OK && u32_lo(rep.r0) != 0u32 { u32_lo(rep.r0) } else { fallback }
+}
+
+priv fn comb_k32_call2_w(
+    h: RunnerHandle,
+    name: str,
+    a: str,
+    b: str,
+    extra: u64,
+    has_extra: bool,
+) -> Result<(), u32> needs { RunnerHostServices, RunnerBaseLayers } {
+    let va = comb_alloc_wstr(h, a)
+    if va == 0u64 { return .Err(COMB_ERR_NOT_ENOUGH_MEMORY) }
+    defer comb_heap_free(h, va)
+    let vb = comb_alloc_wstr(h, b)
+    if vb == 0u64 { return .Err(COMB_ERR_NOT_ENOUGH_MEMORY) }
+    defer comb_heap_free(h, vb)
+    let rep = port_wave_abi.WaveHostRep.zero()
+    let rc = if has_extra {
+        wave_call_export(h, "kernel32.dll", name, [va, vb, extra], mut rep)
+    } else {
+        wave_call_export(h, "kernel32.dll", name, [va, vb], mut rep)
+    }
+    if rc == port_wave_abi.WAVE_HOST_OK && u32_lo(rep.r0) != 0u32 {
+        .Ok(())
+    } else {
+        .Err(comb_last_err(h, COMB_ERR_ACCESS_DENIED))
+    }
+}
+
+priv fn comb_k32_call1_w(
+    h: RunnerHandle,
+    name: str,
+    a: str,
+    has_null_sa: bool,
+) -> Result<(), u32> needs { RunnerHostServices, RunnerBaseLayers } {
+    let va = comb_alloc_wstr(h, a)
+    if va == 0u64 { return .Err(COMB_ERR_NOT_ENOUGH_MEMORY) }
+    defer comb_heap_free(h, va)
+    let rep = port_wave_abi.WaveHostRep.zero()
+    let rc = if has_null_sa {
+        wave_call_export(h, "kernel32.dll", name, [va, 0u64], mut rep)
+    } else {
+        wave_call_export(h, "kernel32.dll", name, [va], mut rep)
+    }
+    if rc == port_wave_abi.WAVE_HOST_OK && u32_lo(rep.r0) != 0u32 {
+        .Ok(())
+    } else {
+        .Err(comb_last_err(h, COMB_ERR_ACCESS_DENIED))
+    }
+}
+
+priv fn comb_basename(p: str) -> Option<str> {
+    let sep: Option<u64> = .None
+    for i in 0u64..p.len() { if p.byte(i) == 92u8 { sep = .Some(i) } }
+    match sep {
+        .Some(pos) if pos + 1u64 < p.len() => .Some(p[pos + 1u64..p.len()].clone())
+        _ => .None
+    }
+}
+
+priv fn comb_parent(p: str) -> Option<str> {
+    let sep: Option<u64> = .None
+    for i in 0u64..p.len() { if p.byte(i) == 92u8 { sep = .Some(i) } }
+    match sep {
+        .Some(pos) if pos > 2u64 => .Some(p[0u64..pos].clone())
+        _ => .None
+    }
+}
+
+priv fn comb_trim_end_slash(p: str) -> str {
+    let end = p.len()
+    while end > 0u64 && p.byte(end - 1u64) == 92u8 { end -= 1u64 }
+    p[0u64..end].clone()
+}
+
+priv fn comb_mkdir_all(h: RunnerHandle, dir: str) needs { RunnerHostServices, RunnerBaseLayers } {
+    if dir.len() <= 3u64 { return }
+    if comb_get_attrs_w(h, dir) != COMB_INVALID_FILE_ATTRS { return }
+    if comb_parent(dir) is .Some(par) { comb_mkdir_all(h, par) }
+    let _ = comb_k32_call1_w(h, "CreateDirectoryW", dir, true).is_ok()
+}
+
+priv fn comb_collision_files(
+    h: RunnerHandle,
+    input: u64,
+    wide: bool,
+) -> Result<Vec<str>, u32> needs { RunnerHostServices, RunnerBaseLayers } {
+    if input == 0u64 { return .Err(COMB_ERR_INVALID_PARAM) }
+    let raw = comb_read_multistring(h, input, wide)?
+    if raw.is_empty() { return .Err(COMB_DE_INVALIDFILES) }
+    let out: Vec<str> = Vec.with_capacity(raw.len())
+    for item in raw {
+        let norm = item.replace("/", "\\")
+        if norm.starts_with("\\\\?\\") || norm.starts_with("\\\\.\\")
+            || norm.contains("\"") || norm.contains("<") || norm.contains(">") || norm.contains("|")
+        {
+            return .Err(COMB_DE_INVALIDFILES)
+        }
+        if norm.contains("*") || norm.contains("?") { return .Err(COMB_ERR_NOT_SUPPORTED) }
+        let trailing = !norm.is_empty() && norm.byte(norm.len() - 1u64) == 92u8
+        let full = comb_full_path_w(h, norm) ?? norm.clone()
+        if trailing && (full.is_empty() || full.byte(full.len() - 1u64) != 92u8) {
+            full.push("\\")
+        }
+        if comb_utf16_len(full) >= COMB_MAX_PATH { return .Err(COMB_DE_PATHTOODEEP) }
+        if !comb_valid_mutation_path(full) { return .Err(COMB_DE_INVALIDFILES) }
+        if full.len() > 2u64 && full[2u64..full.len()].contains(":") {
+            return .Err(COMB_DE_INVALIDFILES)
+        }
+        out.push(move full)
+    }
+    .Ok(move out)
+}
+
+priv fn comb_unique_shell_name(
+    h: RunnerHandle,
+    requested: str,
+    reserved: Set<str>,
+) -> Option<str> needs { RunnerHostServices, RunnerBaseLayers } {
+    if comb_utf16_len(requested) >= COMB_MAX_PATH { return .None }
+    let low0 = comb_to_ascii_lower(requested)
+    if !reserved.contains(low0) && comb_get_attrs_w(h, requested) == COMB_INVALID_FILE_ATTRS {
+        return .Some(requested.clone())
+    }
+    let sep: u64 = 0u64
+    for i in 0u64..requested.len() { if requested.byte(i) == 92u8 { sep = i + 1u64 } }
+    let dir_prefix = requested[0u64..sep].clone()
+    let base = requested[sep..requested.len()].clone()
+    let dot = base.len()
+    for i in 0u64..base.len() { if base.byte(i) == 46u8 { dot = i } }
+    let stem = base[0u64..dot].clone()
+    let ext = base[dot..base.len()].clone()
+    let n: u64 = 2u64
+    while n <= 10_000u64 {
+        let cand = "${dir_prefix}${stem} (${n})${ext}"
+        if comb_utf16_len(cand) >= COMB_MAX_PATH { return .None }
+        let clow = comb_to_ascii_lower(cand)
+        if !reserved.contains(clow) && comb_get_attrs_w(h, cand) == COMB_INVALID_FILE_ATTRS {
+            return .Some(move cand)
+        }
+        n += 1u64
+    }
+    .None
+}
+
+priv fn comb_fileop_collision_copy(
+    h: RunnerHandle,
+    op_va: u64,
+    w_func: u32,
+    flags: u16,
+    wide: bool,
+    want: bool,
+) -> i32 needs { RunnerHostServices, RunnerBaseLayers } {
+    let alloc_sz = comb_heap_size(h, op_va)
+    let dsa: u64 = 0u64
+    let map_count: i32 = 0i32
+    let allocs: Vec<u64> = []
+    let code: u32 = COMB_ERR_SUCCESS
+    if w_func != COMB_FO_COPY
+        || (flags & (COMB_FOF_ALLOWUNDO | COMB_FOF_NOCOPYSECURITYATTRIBS | COMB_FOF_WANTNUKEWARNING)) != 0u16
+        || (flags & (COMB_FOF_SIMPLEPROGRESS | COMB_FOF_SILENT)) == COMB_FOF_SIMPLEPROGRESS
+    {
+        code = COMB_ERR_NOT_SUPPORTED
+    } else {
+        let p_from = port_guest_mem.GuestMemSys.rd_u64(op_va + 16u64)
+        let p_to = port_guest_mem.GuestMemSys.rd_u64(op_va + 24u64)
+        match comb_collision_files(h, p_from, wide) {
+            .Err(e) => code = e
+            .Ok(sources) => match comb_collision_files(h, p_to, wide) {
+                .Err(e) => code = e
+                .Ok(dests) => {
+                    let multi = (flags & COMB_FOF_MULTIDESTFILES) != 0u16
+                    if multi && dests.len() < sources.len() {
+                        code = COMB_DE_MANYSRC1DEST
+                    } else if dests.len() > (if multi { sources.len() } else { 1u64 }) {
+                        code = COMB_DE_MANYDEST
+                    } else {
+                        let reserved: Set<str> = Set.new()
+                        let jobs: Vec<CombCopyJob> = []
+                        for i in 0u64..sources.len() {
+                            let src = sources[i].clone()
+                            let sat = comb_get_attrs_w(h, src)
+                            if sat == COMB_INVALID_FILE_ATTRS {
+                                code = comb_last_err(h, COMB_ERR_FILE_NOT_FOUND)
+                                break
+                            }
+                            if (sat & COMB_FILE_ATTR_DIRECTORY) != 0u32
+                                || (!src.is_empty() && src.byte(src.len() - 1u64) == 92u8)
+                            {
+                                code = COMB_ERR_NOT_SUPPORTED
+                                break
+                            }
+                            let dst_raw = dests[if multi { i } else { 0u64 }].clone()
+                            let dat = comb_get_attrs_w(h, dst_raw)
+                            let is_dir = dat != COMB_INVALID_FILE_ATTRS && (dat & COMB_FILE_ATTR_DIRECTORY) != 0u32
+                            let requested = if is_dir {
+                                let .Some(bn) = comb_basename(src) else { code = COMB_DE_INVALIDFILES; break }
+                                "${comb_trim_end_slash(dst_raw)}\\${bn}"
+                            } else {
+                                if !dst_raw.is_empty() && dst_raw.byte(dst_raw.len() - 1u64) == 92u8 {
+                                    code = COMB_ERR_PATH_NOT_FOUND
+                                    break
+                                }
+                                if !multi && i != 0u64 {
+                                    code = COMB_DE_MANYSRC1DEST
+                                    break
+                                }
+                                dst_raw.clone()
+                            }
+                            let .Some(target) = comb_unique_shell_name(h, requested, reserved) else {
+                                code = COMB_DE_PATHTOODEEP
+                                break
+                            }
+                            if !wide && (src.len() >= COMB_MAX_PATH || target.len() >= COMB_MAX_PATH) {
+                                code = COMB_DE_PATHTOODEEP
+                                break
+                            }
+                            let renamed = target != requested
+                            let _ = reserved.insert(comb_to_ascii_lower(target))
+                            jobs.push(CombCopyJob { source: move src, target: move target, renamed })
+                        }
+                        if code == COMB_ERR_SUCCESS {
+                            for job in jobs {
+                                let record = job.renamed && want
+                                let old_va: u64 = 0u64
+                                let new_va: u64 = 0u64
+                                if record {
+                                    if dsa == 0u64 {
+                                        let rc_rep = port_wave_abi.WaveHostRep.zero()
+                                        let rc = wave_call_export(h, "comctl32.dll", "DSA_Create", [24u64, 8u64], mut rc_rep)
+                                        if rc != port_wave_abi.WAVE_HOST_OK || rc_rep.r0 == 0u64 {
+                                            code = COMB_ERR_NOT_ENOUGH_MEMORY
+                                            break
+                                        }
+                                        dsa = rc_rep.r0
+                                    }
+                                    old_va = if wide { comb_alloc_wstr(h, job.source) } else { comb_alloc_cstr(h, job.source) }
+                                    new_va = if wide { comb_alloc_wstr(h, job.target) } else { comb_alloc_cstr(h, job.target) }
+                                    let row_va = comb_heap_alloc(h, 24u64)
+                                    if old_va == 0u64 || new_va == 0u64 || row_va == 0u64 {
+                                        comb_heap_free(h, old_va)
+                                        comb_heap_free(h, new_va)
+                                        comb_heap_free(h, row_va)
+                                        code = COMB_ERR_NOT_ENOUGH_MEMORY
+                                        break
+                                    }
+                                    let old_ch = if wide { comb_utf16_len(job.source) } else { job.source.len() }
+                                    let new_ch = if wide { comb_utf16_len(job.target) } else { job.target.len() }
+                                    let _ = (try port_guest_mem.wr_u64(row_va, old_va)).is_ok()
+                                    let _ = (try port_guest_mem.wr_u64(row_va + 8u64, new_va)).is_ok()
+                                    let _ = (try port_guest_mem.wr_u32(row_va + 16u64, old_ch.to_u32())).is_ok()
+                                    let _ = (try port_guest_mem.wr_u32(row_va + 20u64, new_ch.to_u32())).is_ok()
+                                    let ri = port_wave_abi.WaveHostRep.zero()
+                                    let rci = wave_call_export(h, "comctl32.dll", "DSA_InsertItem", [dsa, 0x7FFF_FFFFu64, row_va], mut ri)
+                                    comb_heap_free(h, row_va)
+                                    if rci != port_wave_abi.WAVE_HOST_OK || u32_lo(ri.r0).cast_signed() == -1i32 {
+                                        comb_heap_free(h, old_va)
+                                        comb_heap_free(h, new_va)
+                                        code = COMB_ERR_NOT_ENOUGH_MEMORY
+                                        break
+                                    }
+                                    allocs.push(old_va)
+                                    allocs.push(new_va)
+                                    map_count += 1i32
+                                }
+                                if comb_k32_call2_w(h, "CopyFileW", job.source, job.target, 1u64, true) is .Err(ce) {
+                                    if record {
+                                        map_count -= 1i32
+                                        let rd = port_wave_abi.WaveHostRep.zero()
+                                        let _ = wave_call_export(h, "comctl32.dll", "DSA_DeleteItem", [dsa, map_count.cast_unsigned().to_u64()], mut rd)
+                                        comb_heap_free(h, new_va)
+                                        comb_heap_free(h, old_va)
+                                        let _ = (try allocs.pop()).is_ok()
+                                        let _ = (try allocs.pop()).is_ok()
+                                    }
+                                    code = ce
+                                    break
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+        }
+    }
+    let still_ok = comb_span_readable(op_va, 56u64)
+        && comb_span_writable(op_va + 36u64, 4u64)
+        && (!want || comb_span_writable(op_va + 40u64, 8u64))
+        && match alloc_sz {
+            .Some(n) => comb_heap_size(h, op_va) == .Some(n)
+            .None => true
+        }
+    if !still_ok {
+        if dsa != 0u64 {
+            let rd = port_wave_abi.WaveHostRep.zero()
+            let _ = wave_call_export(h, "comctl32.dll", "DSA_Destroy", [dsa], mut rd)
+        }
+        for va in allocs { comb_heap_free(h, va) }
+        return COMB_ERR_NOACCESS.cast_signed()
+    }
+    if want {
+        let pub_h: u64 = if map_count > 0i32 { dsa } else {
+            if dsa != 0u64 {
+                let rd = port_wave_abi.WaveHostRep.zero()
+                let _ = wave_call_export(h, "comctl32.dll", "DSA_Destroy", [dsa], mut rd)
+            }
+            0u64
+        }
+        let _ = (try port_guest_mem.wr_u64(op_va + 40u64, pub_h)).is_ok()
+    }
+    let _ = (try port_guest_mem.wr_u32(op_va + 36u64, if code != COMB_ERR_SUCCESS { 1u32 } else { 0u32 })).is_ok()
+    code.cast_signed()
+}
+
+priv fn comb_list_dir_w(h: RunnerHandle, dir: str) -> Vec<(str, bool)> needs { RunnerHostServices, RunnerBaseLayers } {
+    let out: Vec<(str, bool)> = []
+    let pat = comb_alloc_wstr(h, "${comb_trim_end_slash(dir)}\\*")
+    let fd = comb_heap_alloc(h, 592u64)
+    if pat == 0u64 || fd == 0u64 {
+        comb_heap_free(h, pat)
+        comb_heap_free(h, fd)
+        return move out
+    }
+    defer comb_heap_free(h, pat)
+    defer comb_heap_free(h, fd)
+    let rf = port_wave_abi.WaveHostRep.zero()
+    let rc = wave_call_export(h, "kernel32.dll", "FindFirstFileW", [pat, fd], mut rf)
+    let fh = rf.r0
+    if rc != port_wave_abi.WAVE_HOST_OK || fh == std.u64.MAX || fh == 0u64 {
+        return move out
+    }
+    while true {
+        if comb_read_z_path(fd + 44u64, true, 260u64) is .Some(name) {
+            if name != "." && name != ".." && !name.is_empty() {
+                let is_dir = (port_guest_mem.GuestMemSys.rd_u32(fd) & COMB_FILE_ATTR_DIRECTORY) != 0u32
+                out.push((move name, is_dir))
+            }
+        }
+        let rn = port_wave_abi.WaveHostRep.zero()
+        if wave_call_export(h, "kernel32.dll", "FindNextFileW", [fh, fd], mut rn) != port_wave_abi.WAVE_HOST_OK
+            || u32_lo(rn.r0) == 0u32
+        {
+            break
+        }
+    }
+    let rcl = port_wave_abi.WaveHostRep.zero()
+    let _ = wave_call_export(h, "kernel32.dll", "FindClose", [fh], mut rcl)
+    move out
+}
+
+priv fn comb_delete_entry(h: RunnerHandle, src: str, no_rec: bool, files_only: bool) -> Result<(), u32> needs {
+    RunnerHostServices, RunnerBaseLayers
+} {
+    let at = comb_get_attrs_w(h, src)
+    if at == COMB_INVALID_FILE_ATTRS { return .Err(comb_last_err(h, COMB_ERR_FILE_NOT_FOUND)) }
+    if (at & COMB_FILE_ATTR_DIRECTORY) == 0u32 {
+        return comb_k32_call1_w(h, "DeleteFileW", src, false)
+    }
+    if files_only { return .Ok(()) }
+    if !no_rec {
+        let entries = comb_list_dir_w(h, src)
+        for ent in entries {
+            comb_delete_entry(h, "${comb_trim_end_slash(src)}\\${ent.0}", false, false)?
+        }
+    }
+    comb_k32_call1_w(h, "RemoveDirectoryW", src, false)
+}
+
+priv fn comb_copy_entry(h: RunnerHandle, src: str, dst: str, no_rec: bool, files_only: bool) -> Result<(), u32> needs {
+    RunnerHostServices, RunnerBaseLayers
+} {
+    let at = comb_get_attrs_w(h, src)
+    if at == COMB_INVALID_FILE_ATTRS { return .Err(comb_last_err(h, COMB_ERR_FILE_NOT_FOUND)) }
+    if (at & COMB_FILE_ATTR_DIRECTORY) == 0u32 {
+        if comb_parent(dst) is .Some(par) { comb_mkdir_all(h, par) }
+        return comb_k32_call2_w(h, "CopyFileW", src, dst, 0u64, true)
+    }
+    if files_only { return .Ok(()) }
+    comb_mkdir_all(h, dst)
+    if !no_rec {
+        let entries = comb_list_dir_w(h, src)
+        for ent in entries {
+            comb_copy_entry(h, "${comb_trim_end_slash(src)}\\${ent.0}", "${comb_trim_end_slash(dst)}\\${ent.0}", false, false)?
+        }
+    }
+    .Ok(())
+}
+
+priv fn comb_move_entry(h: RunnerHandle, src: str, dst: str, no_rec: bool, files_only: bool) -> Result<(), u32> needs {
+    RunnerHostServices, RunnerBaseLayers
+} {
+    let at = comb_get_attrs_w(h, src)
+    if at == COMB_INVALID_FILE_ATTRS { return .Err(comb_last_err(h, COMB_ERR_FILE_NOT_FOUND)) }
+    if (at & COMB_FILE_ATTR_DIRECTORY) != 0u32 && files_only { return .Ok(()) }
+    if comb_parent(dst) is .Some(par) { comb_mkdir_all(h, par) }
+    if comb_k32_call2_w(h, "MoveFileExW", src, dst, 1u64, true).is_ok() { return .Ok(()) }
+    comb_copy_entry(h, src, dst, no_rec, files_only)?
+    comb_delete_entry(h, src, no_rec, files_only)
+}
+
+priv fn comb_sh_file_operation(
+    h: RunnerHandle,
+    op_va: u64,
+    wide: bool,
+) -> DispatchAction needs { RunnerHostServices, RunnerBaseLayers } {
+    if op_va == 0u64 { return .Continue { rax: COMB_ERR_INVALID_PARAM.to_u64() } }
+    if !comb_span_readable(op_va, 56u64) { return .Continue { rax: COMB_ERR_NOACCESS.to_u64() } }
+    let flags = port_guest_mem.GuestMemSys.rd_u16(op_va + 32u64)
+    let want = (flags & COMB_FOF_WANTMAPPINGHANDLE) != 0u16
+    if !comb_span_writable(op_va + 36u64, 4u64) || (want && !comb_span_writable(op_va + 40u64, 8u64)) {
+        return .Continue { rax: COMB_ERR_NOACCESS.to_u64() }
+    }
+    let w_func = port_guest_mem.GuestMemSys.rd_u32(op_va + 8u64)
+    if (flags & COMB_FOF_RENAMEONCOLLISION) != 0u16 {
+        let rc = comb_fileop_collision_copy(h, op_va, w_func, flags, wide, want)
+        return .Continue { rax: rc.cast_unsigned().to_u64() }
+    }
+    if want { let _ = (try port_guest_mem.wr_u64(op_va + 40u64, 0u64)).is_ok() }
+    let p_from = port_guest_mem.GuestMemSys.rd_u64(op_va + 16u64)
+    let p_to = port_guest_mem.GuestMemSys.rd_u64(op_va + 24u64)
+    let res_code: u32 = COMB_ERR_SUCCESS
+    let aborted = false
+    match comb_read_multistring(h, p_from, wide) {
+        .Err(e) => { res_code = e; aborted = true }
+        .Ok(from_list) => {
+            let to_res: Result<Vec<str>, u32> = if w_func == COMB_FO_DELETE {
+                .Ok([])
+            } else {
+                comb_read_multistring(h, p_to, wide)
+            }
+            match to_res {
+                .Err(e) => { res_code = e; aborted = true }
+                .Ok(to_list) => {
+                    let multi = (flags & COMB_FOF_MULTIDESTFILES) != 0u16
+                    let files_only = (flags & COMB_FOF_FILESONLY) != 0u16
+                    let no_rec = (flags & COMB_FOF_NORECURSION) != 0u16
+                    if from_list.is_empty() {
+                        res_code = COMB_ERR_INVALID_PARAM
+                    } else if w_func == COMB_FO_DELETE {
+                        if (flags & COMB_FOF_ALLOWUNDO) != 0u16 {
+                            res_code = COMB_DE_OPCANCELLED
+                        } else {
+                            for src in from_list {
+                                if comb_delete_entry(h, src, no_rec, files_only) is .Err(e) {
+                                    res_code = e
+                                    break
+                                }
+                            }
+                        }
+                    } else if w_func == COMB_FO_RENAME {
+                        if from_list.len() != 1u64 || to_list.len() != 1u64 {
+                            res_code = COMB_ERR_INVALID_PARAM
+                        } else {
+                            let s0 = from_list[0u64].replace("/", "\\")
+                            let d0 = to_list[0u64].replace("/", "\\")
+                            if comb_parent(d0) is .Some(par) { comb_mkdir_all(h, par) }
+                            if comb_k32_call2_w(h, "MoveFileExW", s0, d0, 1u64, true) is .Err(e) {
+                                res_code = e
+                            }
+                        }
+                    } else if w_func == COMB_FO_COPY || w_func == COMB_FO_MOVE {
+                        if to_list.is_empty() {
+                            res_code = COMB_ERR_INVALID_PARAM
+                        } else if multi && to_list.len() == from_list.len() {
+                            for i in 0u64..from_list.len() {
+                                let s = from_list[i].replace("/", "\\")
+                                let d = to_list[i].replace("/", "\\")
+                                let r = if w_func == COMB_FO_COPY {
+                                    comb_copy_entry(h, s, d, no_rec, files_only)
+                                } else {
+                                    comb_move_entry(h, s, d, no_rec, files_only)
+                                }
+                                if r is .Err(e) { res_code = e; break }
+                            }
+                        } else {
+                            let base_dst = to_list[0u64].replace("/", "\\")
+                            let dat = comb_get_attrs_w(h, base_dst)
+                            let dst_dir = (dat != COMB_INVALID_FILE_ATTRS && (dat & COMB_FILE_ATTR_DIRECTORY) != 0u32)
+                                || from_list.len() > 1u64
+                            if dst_dir {
+                                comb_mkdir_all(h, base_dst)
+                                let base_dir = comb_trim_end_slash(base_dst)
+                                for i in 0u64..from_list.len() {
+                                    let s = from_list[i].replace("/", "\\")
+                                    let full_s = comb_full_path_w(h, s) ?? s.clone()
+                                    let .Some(bn) = comb_basename(full_s) else { res_code = COMB_ERR_INVALID_PARAM; break }
+                                    let tgt = "${base_dir}\\${bn}"
+                                    let r = if w_func == COMB_FO_COPY {
+                                        comb_copy_entry(h, s, tgt, no_rec, files_only)
+                                    } else {
+                                        comb_move_entry(h, s, tgt, no_rec, files_only)
+                                    }
+                                    if r is .Err(e) { res_code = e; break }
+                                }
+                            } else if !from_list.is_empty() {
+                                let s = from_list[0u64].replace("/", "\\")
+                                let r = if w_func == COMB_FO_COPY {
+                                    comb_copy_entry(h, s, base_dst, no_rec, files_only)
+                                } else {
+                                    comb_move_entry(h, s, base_dst, no_rec, files_only)
+                                }
+                                if r is .Err(e) { res_code = e }
+                            }
+                        }
+                    } else {
+                        res_code = COMB_ERR_INVALID_PARAM
+                    }
+                    if res_code == COMB_DE_OPCANCELLED { aborted = true }
+                }
+            }
+        }
+    }
+    if !comb_span_readable(op_va, 56u64) || !comb_span_writable(op_va + 36u64, 4u64) {
+        return .Continue { rax: COMB_ERR_NOACCESS.to_u64() }
+    }
+    let _ = (try port_guest_mem.wr_u32(op_va + 36u64, if aborted { 1u32 } else { 0u32 })).is_ok()
+    .Continue { rax: res_code.to_u64() }
+}
+
+// ---------------------------------------------------------------------------
+// Entry dispatcher called from `dispatch_com_shell_entry`
+// ---------------------------------------------------------------------------
+
+priv fn dispatch_com_shell_entry_b(
+    h: RunnerHandle,
+    id: u32,
+    rcx: u64,
+    rdx: u64,
+    r8: u64,
+    r9: u64,
+    rsp: u64,
+    cpu: x86_cpu.Cpu,
+) -> Option<DispatchAction> needs { RunnerHostServices, RunnerBaseLayers } {
+    if id == win32_com_shell.EXP_SAFE_ARRAY_PUT_ELEMENT {
+        return comb_sa_put_element(h, rcx, rdx, r8)
+    }
+    if id == win32_com_shell.EXP_SAFE_ARRAY_GET_ELEMENT {
+        return comb_sa_get_element(h, rcx, rdx, r8)
+    }
+    if id == win32_com_shell.EXP_SAFE_ARRAY_DESTROY {
+        return comb_sa_destroy_non_owned(h, rcx)
+    }
+    if id == win32_com_shell.EXP_VARIANT_COPY {
+        return comb_variant_copy_iface(h, rcx, rdx)
+    }
+    if id == win32_com_shell.EXP_EXTRACT_ICON_EX_W || id == win32_com_shell.EXP_EXTRACT_ICON_EX_A {
+        let count = u32_lo(x86_exec.read_win64_arg(cpu, 4u64) ?? 0u64)
+        let packed = u32_lo(rdx).to_u64() | (count.to_u64() << 32u32)
+        let op = if id == win32_com_shell.EXP_EXTRACT_ICON_EX_W { 1u64 } else { 2u64 }
+        let rv = call_shard_internal(
+            WSHARD_SHELL, COM_KIND_SHELL_HOST_GATE, COM_SHELL_INTERNAL_BASE, op,
+            rcx, packed, r8, r9, rsp,
+        ) ?? 0u64
+        return .Some(.Continue { rax: rv })
+    }
+    if id == win32_com_shell.EXP_EXTRACT_ICON_W || id == win32_com_shell.EXP_EXTRACT_ICON_A {
+        let op = if id == win32_com_shell.EXP_EXTRACT_ICON_W { 3u64 } else { 4u64 }
+        let rv = call_shard_internal(
+            WSHARD_SHELL, COM_KIND_SHELL_HOST_GATE, COM_SHELL_INTERNAL_BASE, op,
+            rdx, u32_lo(r8).to_u64(), 0u64, 0u64, rsp,
+        ) ?? 0u64
+        return .Some(.Continue { rax: rv })
+    }
+    if id == win32_com_shell.EXP_SH_GET_FILE_INFO_W || id == win32_com_shell.EXP_SH_GET_FILE_INFO_A {
+        let flags = u32_lo(x86_exec.read_win64_arg(cpu, 4u64) ?? 0u64)
+        return comb_sh_get_file_info(
+            h, rcx, u32_lo(rdx), r8, u32_lo(r9), flags,
+            id == win32_com_shell.EXP_SH_GET_FILE_INFO_W, rsp,
+        )
+    }
+    if id == win32_com_shell.EXP_SH_FILE_OPERATION_W || id == win32_com_shell.EXP_SH_FILE_OPERATION_A {
+        return .Some(comb_sh_file_operation(h, rcx, id == win32_com_shell.EXP_SH_FILE_OPERATION_W))
+    }
+    .None
+}

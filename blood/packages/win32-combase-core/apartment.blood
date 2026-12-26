@@ -77,23 +77,41 @@ priv fn retire_apartment(mut state: CombaseCoreState, apt: ApartmentId) needs {
     CombaseCoreHost.on_apartment_retired(apt.id, apt.is_mta)
 }
 
-/// Notify `win32_combase_core` when `CoInitializeEx` / `CoUninitialize` enters
-/// or leaves a thread's COM apartment (`mta = .None` on uninitialize).
-pub fn set_proxy_apartment(
-    mut state: CombaseCoreState, tid: u32, mta: Option<bool>
-) needs { port_guest_mem.GuestMemSys, CombaseCoreHost } {
-    let retired: Option<ApartmentId> = .None
+/// Detach `tid` from its COM apartment without invoking guest callbacks or
+/// retiring the apartment yet, returning any apartment whose last member left.
+pub fn detach_proxy_apartment(mut state: CombaseCoreState, tid: u32) -> Option<ApartmentId> {
     if state.thread_apts.remove(tid) is .Some(prev) {
         if prev.is_main_sta {
             state.main_sta_token = 0u64
         }
         let last_mta = release_proxy_registry(mut state, prev.apt.is_mta)
         if last_mta.is_some() {
-            retired = last_mta
-        } else if !prev.apt.is_mta {
-            retired = .Some(prev.apt)
+            return last_mta
+        }
+        if !prev.apt.is_mta {
+            return .Some(prev.apt)
         }
     }
+    .None
+}
+
+/// Complete an uninitialize started by `detach_proxy_apartment` once
+/// re-entrant context/wrapper teardown has run unlocked.
+pub fn finish_detach_proxy_apartment(
+    mut state: CombaseCoreState, tid: u32, retired: Option<ApartmentId>
+) needs { port_guest_mem.GuestMemSys, CombaseCoreHost } {
+    surrogate_clear_thread(mut state, tid)
+    if retired is .Some(apt) {
+        retire_apartment(mut state, apt)
+    }
+}
+
+/// Notify `win32_combase_core` when `CoInitializeEx` / `CoUninitialize` enters
+/// or leaves a thread's COM apartment (`mta = .None` on uninitialize).
+pub fn set_proxy_apartment(
+    mut state: CombaseCoreState, tid: u32, mta: Option<bool>
+) needs { port_guest_mem.GuestMemSys, CombaseCoreHost } {
+    let retired = detach_proxy_apartment(mut state, tid)
     if mta is .Some(is_mta) {
         let is_main = false
         if !is_mta {
@@ -105,11 +123,11 @@ pub fn set_proxy_apartment(
         }
         let apt = retain_proxy_registry(mut state, is_mta)
         state.thread_apts.insert(tid, ThreadAptEntry { apt, is_main_sta: is_main, com_refs: 1u32 })
+        if retired is .Some(ret_apt) {
+            retire_apartment(mut state, ret_apt)
+        }
     } else {
-        surrogate_clear_thread(mut state, tid)
-    }
-    if retired is .Some(apt) {
-        retire_apartment(mut state, apt)
+        finish_detach_proxy_apartment(mut state, tid, retired)
     }
 }
 

@@ -682,12 +682,9 @@ priv fn s32c_sh_update_image_u(name_va: u64, wide: bool, source: i32, flags: u32
         if !file.is_empty() && s32c_ensure_system_images_u().is_some() {
             let pid = Shell32CHost.current_pid()
             if build_update_packets(file, source, flags, index, pid) is .Some((simple, extra)) {
-                let refreshed = if Shell32CStateLease.take() is .Some(st2) {
-                    let ok = images_refresh_slot(mut st2, file, source, flags, index).is_some()
-                    Shell32CStateLease.put(move st2)
-                    ok
-                } else { false }
-                if refreshed { Shell32CHost.sh_change_notify(0x8000u32, 0u32, simple, extra) }
+                if s32c_images_refresh_slot_u(file, source, flags, index).is_some() {
+                    Shell32CHost.sh_change_notify(0x8000u32, 0u32, simple, extra)
+                }
             }
         }
     }
@@ -720,7 +717,7 @@ pub fn try_dispatch_unlocked(
     }
     let .Some(id) = export_id_from_va(DISPATCH_BASE, DISPATCH_STRIDE, va) else { return .Fallback }
     match id {
-        35u32 | 37u32 | 41u32 | 47u32 | 51u32 | 52u32 | 62u32 | 67u32 | 69u32 | 70u32 | 89u32 | 92u32 | 93u32 => {
+        35u32 | 37u32 | 41u32 | 47u32 | 51u32 | 52u32 | 57u32 | 62u32 | 67u32 | 69u32 | 70u32 | 89u32 | 92u32 | 93u32 => {
             let .Some(probe) = Shell32CStateLease.take() else { return .StateUnavailable }
             let dead = probe.destroyed
             Shell32CStateLease.put(move probe)
@@ -735,6 +732,7 @@ pub fn try_dispatch_unlocked(
         47u32 => { s32c_psxa_destroy_u(a.rcx); .Handled(0u64) }
         51u32 => s32c_get_icon_overlay_index_u(a.rcx, false, low_u32(a.rdx).cast_signed())
         52u32 => s32c_get_icon_overlay_index_u(a.rcx, true, low_u32(a.rdx).cast_signed())
+        57u32 => .Handled(i32_to_u64(s32c_sh_handle_update_image_u(a.rcx)))
         62u32 => .Handled(i32_to_u64(s32c_map_pidl_u(a.rcx, a.rdx, a.r8)))
         67u32 => .Handled(s32c_psxa_collect_u(a.rcx, .Some(low_u32(a.rdx)), a.r8, a.r9).to_u64())
         69u32 => { s32c_sh_update_image_u(a.rcx, false, low_u32(a.rdx).cast_signed(), low_u32(a.r8), low_u32(a.r9).cast_signed()); .Handled(0u64) }

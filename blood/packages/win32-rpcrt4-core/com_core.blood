@@ -1248,13 +1248,20 @@ priv fn op_ip_marshal(mut st: Rpcrt4CoreState, stub: u64, obj: u64, fmt: u64) ->
         if ranges_overlap(range.cursor, size, obj, 8u64) || ranges_overlap(range.cursor, size, vt, 24u64) {
             return .Err(RPC_X_BAD_STUB_DATA)
         }
-        let wdtp = match Rpcrt4CoreHost.com_marshal_wdtp(obj, desc.iid, desc.context) {
+        let (wdtp_tok, wdtp) = match Rpcrt4CoreHost.com_prepare_wdtp(obj, desc.iid, desc.context) {
             .Ok(v) => move v
             .Err(e) => return .Err(e)
         }
-        if wdtp.len() != WDTP_BYTES { return .Err(RPC_S_CANNOT_SUPPORT) }
+        if wdtp.len() != WDTP_BYTES {
+            Rpcrt4CoreHost.com_discard_wdtp(wdtp_tok)
+            return .Err(RPC_S_CANNOT_SUPPORT)
+        }
         if ip_desc_load(mut st, stub, fmt) != .Ok(desc) || ip_record_load(mut st, stub, size, true) != .Ok(range) {
+            Rpcrt4CoreHost.com_discard_wdtp(wdtp_tok)
             return .Err(RPC_X_BAD_STUB_DATA)
+        }
+        if Rpcrt4CoreHost.com_publish_wdtp(wdtp_tok) is .Err(e) {
+            return .Err(e)
         }
         for i in 0u64..size { wr_u8(range.cursor, i, wdtp[4u64 + i]) }
     }

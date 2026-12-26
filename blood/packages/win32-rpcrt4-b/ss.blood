@@ -542,7 +542,11 @@ priv fn ss_alloc_callback(mut st: Rpcrt4BState, target: u64, size: u64) -> Resul
         return .Ok(p)
     }
     if t == ss_builtin_va(SS_KIND_DEFAULT, false) { return .Ok(Rpcrt4BHost.heap_alloc(size, false)) }
-    if t == ss_builtin_va(SS_KIND_CRT, false) { return .Ok(Rpcrt4BHost.crt_alloc(size)) }
+    if t == ss_builtin_va(SS_KIND_CRT, false) {
+        let p = Rpcrt4BHost.crt_alloc(size)
+        if p != 0u64 { st.ss_crt_sizes.insert(p, size) }
+        return .Ok(p)
+    }
     if Rpcrt4BHost.valid_callback(t) {
         return .Ok(Rpcrt4BHost.call_guest8(t, size, 0u64, 0u64, 0u64, 0u64, 0u64, 0u64, 0u64))
     }
@@ -562,6 +566,11 @@ priv fn ss_check_block(mut st: Rpcrt4BState, target: u64, block: u64, minimum: u
             match Rpcrt4BHost.heap_size(block) {
                 .Some(s) => Option.Some(s)
                 .None => st.ss_ole_sizes.lookup(block)
+            }
+        } else if t == ss_builtin_va(SS_KIND_CRT, true) {
+            match Rpcrt4BHost.heap_size(block) {
+                .Some(s) => Option.Some(s)
+                .None => st.ss_crt_sizes.lookup(block)
             }
         } else {
             Rpcrt4BHost.heap_size(block)
@@ -598,6 +607,7 @@ priv fn ss_free_callback(mut st: Rpcrt4BState, target: u64, memory: u64) -> Resu
         } else if t == ss_builtin_va(SS_KIND_DEFAULT, true) {
             let _ = Rpcrt4BHost.heap_free(memory)
         } else {
+            if memory != 0u64 { let _ = st.ss_crt_sizes.remove(memory) }
             Rpcrt4BHost.crt_free(memory)
         }
         return .Ok(())

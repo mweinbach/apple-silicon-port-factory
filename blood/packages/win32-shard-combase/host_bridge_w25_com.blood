@@ -303,6 +303,64 @@ priv fn wb_w25_run_core_hook(
     std.sync.Shared.release(move meta)
 }
 
+priv fn wb_w25_detach_proxy_apt(
+    sh: std.sync.Shared<port_wave_abi.ShardPkgTable>,
+    tid: u32,
+) -> Option<win32_combase_core.ApartmentId> needs { port_guest_mem.GuestMemSys } {
+    sh.with { tbl =>
+        if tbl.claim<Vec<win32_combase_core.CombaseCoreState>>(SLOT_COMBASE_CORE, WB_W25_SLOT_TIMEOUT_NS) is .Claimed { lease, value } {
+            let retired = if wb_ensure_combase_core_ready(mut value) {
+                win32_combase_core.detach_proxy_apartment(mut value[0u64], tid)
+            } else {
+                .None
+            }
+            tbl.release<Vec<win32_combase_core.CombaseCoreState>>(SLOT_COMBASE_CORE, move lease, move value)
+            retired
+        } else {
+            .None
+        }
+    }
+}
+
+priv fn wb_w25_finish_uninit_proxy_apt(
+    sh: std.sync.Shared<port_wave_abi.ShardPkgTable>,
+    tid: u32,
+    retired: Option<win32_combase_core.ApartmentId>,
+) needs { port_guest_mem.GuestMemSys, port_wave_abi.WaveHostSys } {
+    provide { WaveCombaseBHost(sh.share()) } {
+        sh.with { tbl =>
+            if tbl.claim<Vec<win32_combase_b.CombaseBState>>(SLOT_COMBASE_B, WB_W25_SLOT_TIMEOUT_NS) is .Claimed { lease, value } {
+                if !value.is_empty() {
+                    win32_combase_b.cancel_clear_thread(mut value[0u64])
+                }
+                tbl.release<Vec<win32_combase_b.CombaseBState>>(SLOT_COMBASE_B, move lease, move value)
+            }
+        }
+    }
+    if retired is .Some(apt) {
+        let b_apt = win32_combase_b.ApartmentId {
+            kind: if apt.is_mta { .Mta } else { .Sta }
+            id: apt.id
+        }
+        let b_meta = new_lease_meta()
+        let b_ctx = LeaseCtx_combase_b { sh: sh.share(), meta: b_meta.share(), timeout_ns: WB_W25_SLOT_TIMEOUT_NS }
+        provide { WaveCombaseBHost(sh.share()), SlotLease_combase_b(move b_ctx) } {
+            win32_combase_b.ctx_uninitialize_apartment_unlocked(b_apt)
+        }
+        std.sync.Shared.release(move b_meta)
+    }
+    provide { WaveCombaseCoreHost(sh.share()) } {
+        sh.with { tbl =>
+            if tbl.claim<Vec<win32_combase_core.CombaseCoreState>>(SLOT_COMBASE_CORE, WB_W25_SLOT_TIMEOUT_NS) is .Claimed { lease, value } {
+                if wb_ensure_combase_core_ready(mut value) {
+                    win32_combase_core.finish_detach_proxy_apartment(mut value[0u64], tid, retired)
+                }
+                tbl.release<Vec<win32_combase_core.CombaseCoreState>>(SLOT_COMBASE_CORE, move lease, move value)
+            }
+        }
+    }
+}
+
 priv fn wb_w25_set_proxy_apt(
     sh: std.sync.Shared<port_wave_abi.ShardPkgTable>,
     mta_flag: u64,
@@ -314,16 +372,9 @@ priv fn wb_w25_set_proxy_apt(
         _ => .None
     }
     if mta.is_none() {
-        provide { WaveCombaseBHost(sh.share()) } {
-            sh.with { tbl =>
-                if tbl.claim<Vec<win32_combase_b.CombaseBState>>(SLOT_COMBASE_B, WB_W25_SLOT_TIMEOUT_NS) is .Claimed { lease, value } {
-                    if !value.is_empty() {
-                        win32_combase_b.cancel_clear_thread(mut value[0u64])
-                    }
-                    tbl.release<Vec<win32_combase_b.CombaseBState>>(SLOT_COMBASE_B, move lease, move value)
-                }
-            }
-        }
+        let retired = wb_w25_detach_proxy_apt(sh, tid)
+        wb_w25_finish_uninit_proxy_apt(sh, tid, retired)
+        return
     }
     provide { WaveCombaseCoreHost(sh.share()) } {
         sh.with { tbl =>
@@ -646,16 +697,17 @@ priv fn wb_w25_try_internal_com_host(
                     win32_combase_c.wait_uninitialize_unlocked(kind, eff_id)
                 }
             }
-            provide { WaveCombaseBHost(sh.share()) } {
-                sh.with { tbl =>
-                    if tbl.claim<Vec<win32_combase_b.CombaseBState>>(SLOT_COMBASE_B, WB_W25_SLOT_TIMEOUT_NS) is .Claimed { lease, value } {
-                        if !value.is_empty() {
-                            win32_combase_b.ctx_uninitialize_thread(mut value[0u64])
-                        }
-                        tbl.release<Vec<win32_combase_b.CombaseBState>>(SLOT_COMBASE_B, move lease, move value)
-                    }
-                }
+            let detached_apt: Option<win32_combase_core.ApartmentId> = if req.r9 != 0u64 {
+                wb_w25_detach_proxy_apt(sh, tid)
+            } else {
+                .None
             }
+            let bt_meta = new_lease_meta()
+            let bt_ctx = LeaseCtx_combase_b { sh: sh.share(), meta: bt_meta.share(), timeout_ns: WB_W25_SLOT_TIMEOUT_NS }
+            provide { WaveCombaseBHost(sh.share()), SlotLease_combase_b(move bt_ctx) } {
+                win32_combase_b.ctx_uninitialize_thread_unlocked()
+            }
+            std.sync.Shared.release(move bt_meta)
             if eff_id != 0u64 {
                 let b_apt = win32_combase_b.ApartmentId {
                     kind: if req.rcx != 0u64 { .Mta } else { .Sta }
@@ -685,6 +737,9 @@ priv fn wb_w25_try_internal_com_host(
             }
             if req.r8 != 0u64 {
                 wb_w25_at_host_shutdown()
+            }
+            if req.r9 != 0u64 {
+                wb_w25_finish_uninit_proxy_apt(sh, tid, detached_apt)
             }
             0u64
         }

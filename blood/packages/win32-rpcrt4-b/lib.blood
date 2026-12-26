@@ -252,7 +252,7 @@ pub service Rpcrt4BHost default Rpcrt4BHost.Unavailable {
     fn server_enter(address: str, endpoint: str) -> Result<u64, i32>
     fn server_leave(permit: u64, replied: bool)
     fn call_push(info: CallPushInfo) -> Result<u64, i32>
-    fn call_pop(frame_id: u64)
+    fn call_pop(frame_id: u64, succeeded: bool)
     fn signal_create() -> u64
     fn signal_status(signal_id: u64) -> i32
     fn signal_cancel(signal_id: u64, code: i32) -> i32
@@ -329,7 +329,7 @@ pub layer Rpcrt4BHost.Unavailable: Rpcrt4BHost {
     fn server_enter(_address: str, _endpoint: str) -> Result<u64, i32> { .Err(RPC_SERVER_UNAVAILABLE) }
     fn server_leave(_permit: u64, _replied: bool) {}
     fn call_push(_info: CallPushInfo) -> Result<u64, i32> { .Err(RPC_SERVER_UNAVAILABLE) }
-    fn call_pop(_frame_id: u64) {}
+    fn call_pop(_frame_id: u64, _succeeded: bool) {}
     fn signal_create() -> u64 { 0u64 }
     fn signal_status(_signal_id: u64) -> i32 { RPC_OK }
     fn signal_cancel(_signal_id: u64, _code: i32) -> i32 { RPC_OK }
@@ -632,6 +632,7 @@ pub struct Rpcrt4BState {
     priv ss_selected: Map<u64, u64> // tid -> env handle
     priv ss_envs: Map<u64, SsEnv> // env handle -> env
     priv ss_ole_sizes: Map<u64, u64> // NdrOleAllocate ptrs allocated via ss_alloc_callback
+    priv ss_crt_sizes: Map<u64, u64> // ucrt malloc ptrs allocated via ss_alloc_callback
     // Async call state & local signal status fallback
     priv async_serial: u32
     priv async_calls: Map<u64, AsyncPending>
@@ -676,6 +677,7 @@ pub fn Rpcrt4BState.new() -> Rpcrt4BState {
         ss_selected: Map.new()
         ss_envs: Map.new()
         ss_ole_sizes: Map.new()
+        ss_crt_sizes: Map.new()
         async_serial: 0u32
         async_calls: Map.new()
         conn_serial: 0u32
@@ -730,6 +732,7 @@ pub fn Rpcrt4BState.destroy(mut st: Rpcrt4BState) needs { port_guest_mem.GuestMe
     st.ss_selected = Map.new()
     st.ss_envs = Map.new()
     st.ss_ole_sizes = Map.new()
+    st.ss_crt_sizes = Map.new()
     st.async_calls = Map.new()
     st.connections = Map.new()
     st.mes_handles = Map.new()
@@ -947,6 +950,9 @@ priv fn known_heap_size(st: Rpcrt4BState, ptr: u64) -> Option<u64> needs { port_
         return .Some(sz)
     }
     if st.ss_ole_sizes.lookup(ptr) is .Some(sz) {
+        return .Some(sz)
+    }
+    if st.ss_crt_sizes.lookup(ptr) is .Some(sz) {
         return .Some(sz)
     }
     local_heap_size(st, ptr)

@@ -528,6 +528,12 @@ priv fn ole_create_link_ex_unlocked(origin: LinkOrigin, a: Win64Args) -> Ole32BU
     Ole32BStateLease.put(move st0)
     if hr < 0i32 { return .Handled(hr_ret(hr)) }
     let .Some(def) = move def_opt else { return .Handled(hr_ret(hr)) }
+    // Re-sync `SourceEvents` advise subscription and `delegate_source` with
+    // `Ole32BStateLease` released: if the bound source is another `ole32-b`
+    // link, `lk_create_impl_ex`'s locked `lk_try_bind` could not `AddRef` the
+    // sink or source across `ole32-core`'s `wole_va_is_busy` guard.
+    lk_subscribe_source_sink_unlocked(def.id)
+    lk_follow_unlocked(def.id)
     if Ole32BStateLease.take() is .Some(st1) {
         if st1.links.remove(def.id) is .Some(lk) {
             lk.priming_va = def.xfer_va
@@ -577,5 +583,5 @@ priv fn try_dispatch_ext_vslot_unlocked(
     if s == VSLOT_LK_DUNADVISE { return lk_dadvise_unlocked(10u64, a0, a1, 0u64, 0u64, 0u64) }
     if s == VSLOT_LK_ENUM_DADVISE { return lk_dadvise_unlocked(11u64, a0, a1, 0u64, 0u64, 0u64) }
     if s == VSLOT_DH_RUN { return dh_run_vslot_unlocked(a0) }
-    .Fallback
+    try_dispatch_lk_vslot_unlocked(s, a0, a1, a2)
 }

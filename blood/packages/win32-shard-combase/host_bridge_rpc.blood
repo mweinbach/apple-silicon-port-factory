@@ -772,7 +772,7 @@ priv layer WaveRpcrt4CoreHost(
         }
     }
 
-    fn com_marshal_wdtp(obj: u64, iid: win32_rpcrt4_core.UuidKey, ctx: u32) -> Result<Vec<u8>, i32> {
+    fn com_prepare_wdtp(obj: u64, iid: win32_rpcrt4_core.UuidKey, ctx: u32) -> Result<(u64, Vec<u8>), i32> {
         let .Some(sc) = wb_scratch_alloc(32u64) else { return .Err(WB_E_OUTOFMEMORY) }
         defer wb_scratch_free(sc)
         port_guest_mem.GuestMemSys.wr_u32(sc.0, ctx)
@@ -787,16 +787,9 @@ priv layer WaveRpcrt4CoreHost(
             sh.with { tbl =>
             match tbl.claim<Vec<win32_combase_b.CombaseBState>>(SLOT_COMBASE_B, 0u64) {
                 .Claimed { lease, value } => {
-                    let r: Result<Vec<u8>, i32> = if wb_ensure_combase_b_ready(mut value) {
+                    let r: Result<(u64, Vec<u8>), i32> = if wb_ensure_combase_b_ready(mut value) {
                         match win32_combase_b.wdtp_prepare(mut value[0u64], sc.0, reqs) {
-                            .Ok { token, packets } => {
-                                if win32_combase_b.wdtp_publish(mut value[0u64], token) is .Some(err) {
-                                    win32_combase_b.wdtp_discard(mut value[0u64], token)
-                                    .Err(err.cast_signed())
-                                } else {
-                                    .Ok(move packets)
-                                }
-                            }
+                            .Ok { token, packets } => .Ok((token, move packets))
                             .Err(e) => .Err(e.cast_signed())
                         }
                     } else {
@@ -806,6 +799,44 @@ priv layer WaveRpcrt4CoreHost(
                     move r
                 }
                 .Reentrant | .Contended | .Invalid => .Err(WB_RPC_CANNOT_SUPPORT)
+            }
+        }
+        }
+    }
+
+    fn com_publish_wdtp(token: u64) -> Result<(), i32> {
+        provide { WaveCombaseBHost(sh.share()) } {
+            sh.with { tbl =>
+            match tbl.claim<Vec<win32_combase_b.CombaseBState>>(SLOT_COMBASE_B, 0u64) {
+                .Claimed { lease, value } => {
+                    let r: Result<(), i32> = if !value.is_empty() {
+                        if win32_combase_b.wdtp_publish(mut value[0u64], token) is .Some(err) {
+                            win32_combase_b.wdtp_discard(mut value[0u64], token)
+                            .Err(err.cast_signed())
+                        } else {
+                            .Ok(())
+                        }
+                    } else {
+                        .Err(WB_RPC_CANNOT_SUPPORT)
+                    }
+                    tbl.release<Vec<win32_combase_b.CombaseBState>>(SLOT_COMBASE_B, move lease, move value)
+                    r
+                }
+                .Reentrant | .Contended | .Invalid => .Err(WB_RPC_CANNOT_SUPPORT)
+            }
+        }
+        }
+    }
+
+    fn com_discard_wdtp(token: u64) {
+        if token == 0u64 { return }
+        provide { WaveCombaseBHost(sh.share()) } {
+            sh.with { tbl =>
+            if tbl.claim<Vec<win32_combase_b.CombaseBState>>(SLOT_COMBASE_B, 0u64) is .Claimed { lease, value } {
+                if !value.is_empty() {
+                    win32_combase_b.wdtp_discard(mut value[0u64], token)
+                }
+                tbl.release<Vec<win32_combase_b.CombaseBState>>(SLOT_COMBASE_B, move lease, move value)
             }
         }
         }
@@ -1177,14 +1208,14 @@ priv layer WaveRpcrt4BHost(
         }
     }
 
-    fn call_pop(frame_id: u64) {
+    fn call_pop(frame_id: u64, succeeded: bool) {
         if frame_id == 0u64 { return }
         let timeout = wb_claim_timeout(SLOT_RPCRT4_B, SLOT_RPCRT4_CORE)
         provide { WaveRpcrt4CoreHost(sh.share(), emit_raise) } {
             sh.with { tbl =>
             if tbl.claim<Vec<win32_rpcrt4_core.Rpcrt4CoreState>>(SLOT_RPCRT4_CORE, timeout) is .Claimed { lease, value } {
                 if !value.is_empty() {
-                    win32_rpcrt4_core.calls_pop_frame(mut value[0u64])
+                    win32_rpcrt4_core.calls_pop_frame_ex(mut value[0u64], succeeded)
                 }
                 tbl.release<Vec<win32_rpcrt4_core.Rpcrt4CoreState>>(SLOT_RPCRT4_CORE, move lease, move value)
             }

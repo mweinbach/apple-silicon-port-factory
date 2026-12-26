@@ -150,7 +150,12 @@ priv fn retain_validated_handler(
     if handler_va == 0u64 { return .Ok(0u64) }
     if validated_com_method(handler_va, 1u64) is .Err(hr) { return .Err(hr) }
     if validated_com_method(handler_va, 2u64) is .Err(hr) { return .Err(hr) }
-    if validated_com_method(handler_va, 3u64) is .Err(hr) { return .Err(hr) }
+    let .Some(vtbl) = guest_rd_u64(handler_va) else { return .Err(E_POINTER) }
+    let .Some(inv_slot) = checked_add64(vtbl, 24u64) else { return .Err(E_POINTER) }
+    if vtbl == 0u64 || !is_accessible(inv_slot, 8u64, false) { return .Err(E_POINTER) }
+    let .Some(inv_va) = guest_rd_u64(inv_slot) else { return .Err(E_POINTER) }
+    if inv_va == 0u64 { return .Err(E_NOTIMPL) }
+    if !is_callable(inv_va) { return .Err(E_POINTER) }
     if !com_add_ref(mut st, handler_va) { return .Err(E_POINTER) }
     .Ok(handler_va)
 }

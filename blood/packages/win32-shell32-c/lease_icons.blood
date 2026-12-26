@@ -478,3 +478,750 @@ priv fn s32c_map_idlist_async_u(
     if separate { let _ = wr_i32(selected_va, open) }
     status
 }
+
+priv fn s32c_alloc_wide_u(s: str) -> u64 needs {
+    port_guest_mem.GuestMemSys, Shell32CStateLease
+} {
+    let .Some(st) = Shell32CStateLease.take() else { return 0u64 }
+    let p = alloc_scratch_wide(mut st, s)
+    Shell32CStateLease.put(move st)
+    p
+}
+
+priv fn s32c_overlay_live_u(pid: u64) -> bool needs { Shell32CStateLease } {
+    let .Some(st) = Shell32CStateLease.take() else { return false }
+    let ok = overlay_provider_still_live(st, pid)
+    Shell32CStateLease.put(move st)
+    ok
+}
+
+priv fn s32c_hloc_materialize_u(
+    handles: [u64; 5],
+    loc: HandlerLoc,
+    extractor: u64,
+    move identity: ExtractedIdentity,
+    shortcut: bool,
+    epoch: u64,
+) -> Result<Option<(i32, ImageEntry)>, i32> needs {
+    port_guest_mem.GuestMemSys, Shell32CHost, Shell32CStateLease
+} {
+    if hloc_check_indexable(loc.flags) is .Err(hr) { return .Err(hr) }
+    let opaque = (loc.flags & GIL_NOTFILENAME) != 0u32
+    let key = hloc_entry(loc, move identity, shortcut)
+    let ordinary: Option<CacheKey> = if !opaque {
+        .Some(cache_key_new(loc.name, loc.index, icon_style_from_gil(loc.flags), shortcut))
+    } else {
+        .None
+    }
+    let probe_res: i32 = 0i32
+    let found_pos: i32 = -1i32
+    if Shell32CStateLease.take() is .Some(st) {
+        if images_epoch(st) != epoch {
+            probe_res = -1i32
+        } else if images_find_entry(st, key) is .Some((pos, _)) {
+            probe_res = 1i32
+            found_pos = pos.to_i32()
+        } else if ordinary is .Some(ord) {
+            if st.images is .Some(imgs) {
+                for i in 0u64..imgs.entries.len() {
+                    if image_entry_file_key(imgs.entries[i]) is .Some(fk) {
+                        if cache_key_eq(fk, ord) { probe_res = 2i32; break }
+                    }
+                }
+            }
+        }
+        Shell32CStateLease.put(move st)
+    } else {
+        return .Err(E_FAIL)
+    }
+    if probe_res == -1i32 { return .Err(E_FAIL) }
+    if probe_res == 1i32 { return .Ok(.Some((found_pos, move key))) }
+    if probe_res == 2i32 { return .Ok(.None) }
+    let icons = match s32c_hloc_draw_u(handles, loc, extractor, shortcut, epoch) {
+        .Ok(.Some(ic)) => ic
+        .Ok(.None) => return .Ok(.None)
+        .Err(hr) => return .Err(hr)
+    }
+    let .Some(st2) = Shell32CStateLease.take() else {
+        destroy_icon_array(icons)
+        return .Err(E_FAIL)
+    }
+    let idx_opt: Option<i32> = if images_epoch(st2) == epoch {
+        images_append(mut st2, image_entry_clone(key), icons, .None)
+    } else {
+        .None
+    }
+    Shell32CStateLease.put(move st2)
+    destroy_icon_array(icons)
+    match idx_opt {
+        .Some(pos) => .Ok(.Some((pos, move key)))
+        .None => .Err(E_FAIL)
+    }
+}
+
+priv fn s32c_handler_activate_u(
+    cls: [u8; 16],
+    path: str,
+) -> Result<(u64, bool), i32> needs {
+    port_guest_mem.GuestMemSys, Shell32CHost, Shell32CStateLease
+} {
+    let init_obj: u64 = 0u64
+    let init_iid = IID_IPERSIST_FILE
+    match Shell32CHost.sh_co_create_instance(cls, IID_IPERSIST_FILE) {
+        .Ok(p) => {
+            if p == 0u64 || s32c_com_read_method_u(p, 2u64).is_none() { return .Err(E_FAIL) }
+            init_obj = p
+        }
+        .Err(hr) if hr == E_NOINTERFACE => {
+            let .Ok(unk) = Shell32CHost.sh_co_create_instance(cls, IID_IUNKNOWN) else { return .Err(E_FAIL) }
+            if unk == 0u64 || s32c_com_read_method_u(unk, 2u64).is_none() { return .Err(E_FAIL) }
+            let cands: [[u8; 16]; 3] = [IID_INIT_WITH_STREAM, IID_INIT_WITH_ITEM, IID_INIT_WITH_FILE]
+            let found = for ci in 0u64..3u64 {
+                match s32c_com_qi_u(unk, cands[ci]) {
+                    .Ok(o) => {
+                        init_obj = o
+                        init_iid = cands[ci]
+                        break true
+                    }
+                    .Err(e) if e == E_NOINTERFACE => continue
+                    .Err(e) => {
+                        s32c_com_release_u(unk)
+                        return .Err(e)
+                    }
+                }
+            } else { false }
+            s32c_com_release_u(unk)
+            if !found { return .Err(E_NOINTERFACE) }
+        }
+        .Err(hr) => return .Err(hr)
+    }
+    let slot = if guid_eq(init_iid, IID_IPERSIST_FILE) { 5u64 } else { 3u64 }
+    if s32c_com_read_method_u(init_obj, slot).is_none() {
+        s32c_com_release_u(init_obj)
+        return .Err(E_NOINTERFACE)
+    }
+    let input_obj: u64 = 0u64
+    let path_va: u64 = 0u64
+    let arg: u64 = 0u64
+    if guid_eq(init_iid, IID_INIT_WITH_STREAM) {
+        match Shell32CHost.sh_create_stream_on_file_read(path) {
+            .Ok(s) => {
+                if s == 0u64 || s32c_com_read_method_u(s, 2u64).is_none() {
+                    s32c_com_release_u(init_obj)
+                    return .Err(E_FAIL)
+                }
+                input_obj = s
+                arg = s
+            }
+            .Err(hr) => {
+                s32c_com_release_u(init_obj)
+                return .Err(hr)
+            }
+        }
+    } else if guid_eq(init_iid, IID_INIT_WITH_ITEM) {
+        match Shell32CHost.sh_create_item_from_parsing_name(path, IID_ISHELL_ITEM) {
+            .Ok(it) => {
+                if it == 0u64 || s32c_com_read_method_u(it, 2u64).is_none() {
+                    s32c_com_release_u(init_obj)
+                    return .Err(E_FAIL)
+                }
+                input_obj = it
+                arg = it
+            }
+            .Err(hr) => {
+                s32c_com_release_u(init_obj)
+                return .Err(hr)
+            }
+        }
+    } else {
+        path_va = s32c_alloc_wide_u(path)
+        if path_va == 0u64 {
+            s32c_com_release_u(init_obj)
+            return .Err(E_OUTOFMEMORY)
+        }
+        arg = path_va
+    }
+    let init_res = s32c_com_call_slot_u(init_obj, slot, arg, 0u64, 0u64)
+    if input_obj != 0u64 { s32c_com_release_u(input_obj) }
+    if path_va != 0u64 { s32c_free_u(path_va) }
+    let init_hr = match init_res {
+        .Some(v) => low_u32(v).cast_signed()
+        .None => E_FAIL
+    }
+    if init_hr != S_OK {
+        s32c_com_release_u(init_obj)
+        return .Err(if init_hr < 0i32 { init_hr } else { E_FAIL })
+    }
+    let out = match s32c_com_qi_u(init_obj, IID_IEXTRACT_ICON_W) {
+        .Ok(o) => .Ok((o, true))
+        .Err(e) if e == E_NOINTERFACE => match s32c_com_qi_u(init_obj, IID_IEXTRACT_ICON_A) {
+            .Ok(o) => .Ok((o, false))
+            .Err(e2) => .Err(e2)
+        }
+        .Err(e) => .Err(e)
+    }
+    s32c_com_release_u(init_obj)
+    out
+}
+
+priv fn s32c_file_location_u(
+    path: str,
+    is_dir: bool,
+    opened: bool,
+    inspect: bool,
+    sys_shell_dll: str,
+) -> (str, i32) needs { Shell32CHost } {
+    if path.len() == 3u64 && ascii_is_alpha(path.byte(0u64))
+        && path.byte(1u64) == 58u8 && (path.byte(2u64) == 92u8 || path.byte(2u64) == 47u8)
+    {
+        let dt = Shell32CHost.get_drive_type(path)
+        let res = match dt {
+            2u32 => 8i32
+            4u32 => 10i32
+            5u32 => 12i32
+            6u32 => 13i32
+            _ => {
+                if class_icon("Drive", path) is .Some(ic) { return move ic }
+                9i32
+            }
+        }
+        return (sys_shell_dll.clone(), -res)
+    }
+    if is_dir {
+        let (file, idx) = class_icon("Folder", path) ?? (sys_shell_dll.clone(), -4i32)
+        if opened {
+            idx = if idx < 0i32 { sat_sub_i32(idx, 1i32) } else { sat_add_i32(idx, 1i32) }
+        }
+        return (move file, idx)
+    }
+    let link = links_is_link(path)
+    if class_for_path(path) is .Some(cls) {
+        if class_icon(cls, path) is .Some((file, idx)) {
+            if file != path || (inspect && !link) { return (move file, idx) }
+        }
+    }
+    if inspect && link {
+        if links_location(path) is .Some(loc) { return move loc }
+    }
+    let ext = match str_rsplit_once_byte(path, 46u8) {
+        .Some((_, e)) => str_to_ascii_lower(e)
+        .None => ""
+    }
+    if inspect && (ext == "exe" || ext == "dll" || ext == "ico" || ext == "scr" || ext == "cpl") {
+        let (cnt, _, _) = Shell32CHost.private_extract_icons_w(path, 0i32, 0i32, 0i32, false, false, 0u32, 0u32)
+        if cnt > 0u32 && cnt != 0xFFFF_FFFFu32 { return (path.clone(), 0i32) }
+    }
+    (sys_shell_dll.clone(), if ext == "exe" { -3i32 } else { 0i32 })
+}
+
+priv fn s32c_selected_location_u(
+    path: str,
+    directory: bool,
+    opened: bool,
+    inspect: bool,
+    sys_shell_dll: str,
+) -> ((str, i32), bool) needs { Shell32CHost } {
+    if inspect && directory {
+        if links_folder_location(path) is .Some(ic) { return (move ic, true) }
+    }
+    (s32c_file_location_u(path, directory, opened, inspect, sys_shell_dll), inspect && !directory && links_is_link(path))
+}
+
+priv fn s32c_handlers_select_file_u(
+    path: str,
+    directory: bool,
+    flags: u32,
+    shortcut: bool,
+    sys_shell_dll: str,
+) -> Option<HandlerSelection> needs {
+    port_guest_mem.GuestMemSys, Shell32CHost, Shell32CStateLease
+} {
+    let tid = Shell32CHost.current_tid()
+    let opened = (flags & SHGFI_OPENICON) != 0u32
+    let in_handler = if Shell32CStateLease.take() is .Some(st) {
+        let b = st.in_handler_tids.contains(tid)
+        Shell32CStateLease.put(move st)
+        b
+    } else { return .None }
+    let inspect = (flags & SHGFI_USEFILEATTRIBUTES) == 0u32 && !in_handler
+    let cls_opt: Option<[u8; 16]> = if inspect && !directory { registered_handler_class(path) } else { .None }
+    let .Some(cls) = cls_opt else {
+        let ((file, group), metadata) = s32c_selected_location_u(path, directory, opened, inspect, sys_shell_dll)
+        let ext_opt: Option<(i32, ImageEntry)> = if metadata && (flags & (SHGFI_ICON | SHGFI_SYSICONINDEX)) != 0u32 {
+            let .Some(handles) = s32c_ensure_system_images_u() else { return .None }
+            let .Some(st) = Shell32CStateLease.take() else { return .None }
+            let r_opt = links_resolve(
+                mut st, handles, file, group, icon_style_plain(),
+                shortcut && (flags & SHGFI_OVERLAYINDEX) == 0u32,
+            )
+            Shell32CStateLease.put(move st)
+            let .Some(r) = move r_opt else { return .None }
+            .Some(move r)
+        } else {
+            .None
+        }
+        return .Some(HandlerSelection {
+            file: move file
+            group
+            style: icon_style_plain()
+            extracted: move ext_opt
+            epoch: .None
+        })
+    }
+    let epoch: u64 = if Shell32CStateLease.take() is .Some(st) {
+        let _ = st.in_handler_tids.insert(tid)
+        let ep = images_epoch(st)
+        Shell32CStateLease.put(move st)
+        ep
+    } else { return .None }
+    let abs = resolve_absolute(path)
+    let out: Option<HandlerSelection> = .None
+    if s32c_handler_activate_u(cls, abs) is .Ok((obj, wide)) {
+        let req = (if opened { GIL_OPENICON } else { 0u32 }) | (if shortcut { GIL_FORSHORTCUT } else { 0u32 })
+        match s32c_hloc_get_u(obj, wide, req) {
+            .Ok(.None) => {
+                let (ff, fg) = s32c_file_location_u(abs, directory, opened, false, sys_shell_dll)
+                out = .Some(HandlerSelection { file: move ff, group: fg, style: icon_style_plain(), extracted: .None, epoch: .None })
+            }
+            .Ok(.Some(loc)) => {
+                let opaque = (loc.flags & GIL_NOTFILENAME) != 0u32
+                if !(opaque && (flags & SHGFI_ICONLOCATION) != 0u32) {
+                    let style = icon_style_from_gil(loc.flags)
+                    let lname = loc.name.clone()
+                    let lidx = loc.index
+                    let ok_mat = true
+                    let mat_opt: Option<(i32, ImageEntry)> = .None
+                    if (flags & (SHGFI_ICON | SHGFI_SYSICONINDEX)) != 0u32 {
+                        if s32c_ensure_system_images_u() is .Some(handles) {
+                            let id = ExtractedIdentity.Handler { class_id: cls, file: abs.clone(), request: req }
+                            match s32c_hloc_materialize_u(
+                                handles, loc, obj, move id,
+                                shortcut && (flags & SHGFI_OVERLAYINDEX) == 0u32,
+                                epoch,
+                            ) {
+                                .Ok(v) => mat_opt = move v
+                                .Err(_) => ok_mat = false
+                            }
+                        } else { ok_mat = false }
+                    }
+                    if ok_mat {
+                        out = .Some(HandlerSelection {
+                            file: move lname
+                            group: lidx
+                            style
+                            extracted: move mat_opt
+                            epoch: .Some(epoch)
+                        })
+                    }
+                }
+            }
+            .Err(_) => {}
+        }
+        s32c_com_release_u(obj)
+    }
+    let ep_mismatch = if Shell32CStateLease.take() is .Some(st2) {
+        let _ = st2.in_handler_tids.remove(tid)
+        let mm = st2.images.is_some() && images_epoch(st2) != epoch
+        Shell32CStateLease.put(move st2)
+        mm
+    } else { true }
+    if ep_mismatch { return .None }
+    move out
+}
+
+priv fn s32c_overlay_membership_u(path: str, attrs: u32) -> Option<(u64, i32, i32)> needs {
+    port_guest_mem.GuestMemSys, Shell32CHost, Shell32CStateLease
+} {
+    let tid = Shell32CHost.current_tid()
+    let entered = if Shell32CStateLease.take() is .Some(st) {
+        let ok = st.in_membership_tids.insert(tid)
+        Shell32CStateLease.put(move st)
+        ok
+    } else { return .None }
+    if !entered { return .None }
+    s32c_ensure_overlays_u()
+    let snap: Vec<(u64, u64, CacheKey, i32, i32)> = []
+    if Shell32CStateLease.take() is .Some(st2) {
+        if st2.images is .Some(imgs) {
+            for i in 0u64..imgs.providers.len() {
+                snap.push((
+                    imgs.providers[i].id,
+                    imgs.providers[i].object,
+                    cache_key_clone(imgs.providers[i].key),
+                    imgs.providers[i].slot,
+                    imgs.providers[i].cell,
+                ))
+            }
+        }
+        Shell32CStateLease.put(move st2)
+    }
+    let abs_va = s32c_alloc_wide_u(resolve_absolute(path))
+    let chosen: Option<(u64, i32, i32)> = .None
+    if abs_va != 0u64 {
+        for i in 0u64..snap.len() {
+            let pid = snap[i].0
+            let obj = snap[i].1
+            let slot = snap[i].3
+            let cell = snap[i].4
+            if !s32c_overlay_live_u(pid) { continue }
+            let is_mem = match s32c_com_call_slot_u(obj, 3u64, abs_va, attrs.to_u64(), 0u64) {
+                .Some(v) => low_u32(v).cast_signed() == S_OK
+                .None => false
+            }
+            if !is_mem { continue }
+            if s32c_overlay_location_u(obj) is .Some((_, k2)) {
+                if cache_key_eq(k2, snap[i].2) && s32c_overlay_live_u(pid) {
+                    chosen = .Some((pid, slot, cell))
+                    break
+                }
+            }
+        }
+        s32c_free_u(abs_va)
+    }
+    if Shell32CStateLease.take() is .Some(st3) {
+        let _ = st3.in_membership_tids.remove(tid)
+        Shell32CStateLease.put(move st3)
+    }
+    chosen
+}
+
+/// Unlocked `SHGetFileInfo{A,W}` icon query backing gated host calls from
+/// `port-runner` (releases `Shell32CStateLease` across COM icon/overlay calls).
+pub fn file_info_icons_u(
+    path: str,
+    win_attrs: u32,
+    flags: u32,
+    info_va: u64,
+    size: u32,
+    wide: bool,
+    sys_shell_dll: str,
+) -> Shell32CUnlockedResult needs {
+    port_guest_mem.GuestMemSys, Shell32CHost, Shell32CStateLease
+} {
+    let .Some(probe) = Shell32CStateLease.take() else { return .StateUnavailable }
+    let dead = probe.destroyed
+    Shell32CStateLease.put(move probe)
+    if dead { return .Handled(0u64) }
+    let is_dir = (win_attrs & FILE_ATTRIBUTE_DIRECTORY) != 0u32
+    let location = (flags & SHGFI_ICONLOCATION) != 0u32
+    let need = if location { 16u64 + MAX_PATH_CHARS * (if wide { 2u64 } else { 1u64 }) } else { 12u64 }
+    if size.to_u64() < need || !icon_accessible(info_va, need, 1u64, true) { return .Handled(0u64) }
+    let shortcut = (flags & SHGFI_LINKOVERLAY) != 0u32 || (!is_dir && links_is_link(path))
+    let .Some(sel) = s32c_handlers_select_file_u(path, is_dir, flags, shortcut, sys_shell_dll) else { return .Handled(0u64) }
+    let sel_file = sel.file.clone()
+    let index = sel.group
+    let icon_h: u64 = 0u64
+    let ret: u64 = 1u64
+    if (flags & (SHGFI_ICON | SHGFI_SYSICONINDEX)) != 0u32 {
+        let .Some(handles) = s32c_ensure_system_images_u() else { return .Handled(0u64) }
+        let overlay = shortcut && (flags & SHGFI_OVERLAYINDEX) != 0u32
+        let provider: Option<(u64, i32, i32)> = if !shortcut
+            && (flags & (SHGFI_ADDOVERLAYS | SHGFI_OVERLAYINDEX)) != 0u32
+        {
+            s32c_overlay_membership_u(path, win_attrs)
+        } else {
+            .None
+        }
+        let pos_opt: Option<(i32, ImageEntry)> = if Shell32CStateLease.take() is .Some(stp) {
+            let r = selection_position(mut stp, sel, shortcut && !overlay)
+            Shell32CStateLease.put(move stp)
+            move r
+        } else { .None }
+        let .Some((pos, key)) = move pos_opt else { return .Handled(0u64) }
+        index = pos
+        if overlay {
+            index = (index.cast_unsigned() | (overlay_slot(OVERLAY_LINK).cast_unsigned() << 24u32)).cast_signed()
+        } else if (flags & SHGFI_OVERLAYINDEX) != 0u32 {
+            if provider is .Some((_, pslot, _)) {
+                index = (index.cast_unsigned() | (pslot.cast_unsigned() << 24u32)).cast_signed()
+            }
+        }
+        if (flags & SHGFI_ICON) != 0u32 {
+            let fx = if shortcut && !overlay {
+                flags | SHGFI_LINKOVERLAY
+            } else {
+                flags & (SHGFI_LINKOVERLAY ^ 0xFFFF_FFFFu32)
+            }
+            let img_opt: Option<u64> = if Shell32CStateLease.take() is .Some(sti) {
+                let r = images_copy_entry(sti, handles, pos, fx & (SHGFI_SELECTED ^ 0xFFFF_FFFFu32), key, sel_file)
+                Shell32CStateLease.put(move sti)
+                r
+            } else { .None }
+            let .Some(img) = img_opt else { return .Handled(0u64) }
+            if overlay && !decorate_icon(mut img, icon_style_plain(), SHGFI_LINKOVERLAY) {
+                Shell32CHost.destroy_icon(img)
+                return .Handled(0u64)
+            }
+            if provider is .Some((pid, _, pcell)) {
+                let list = if (flags & SHGFI_SMALLICON) != 0u32 { 1u64 } else { 0u64 }
+                if !s32c_overlay_live_u(pid) {
+                    Shell32CHost.destroy_icon(img)
+                    return .Handled(0u64)
+                }
+                let ov_ic = Shell32CHost.imagelist_get_icon(handles[list], pcell)
+                match composite_icon(img, ov_ic) {
+                    .Some(merged) => {
+                        Shell32CHost.destroy_icon(img)
+                        img = merged
+                    }
+                    .None => {
+                        Shell32CHost.destroy_icon(img)
+                        return .Handled(0u64)
+                    }
+                }
+            }
+            if !decorate_icon(mut img, icon_style_plain(), flags & SHGFI_SELECTED) {
+                Shell32CHost.destroy_icon(img)
+                return .Handled(0u64)
+            }
+            icon_h = img
+        }
+    }
+    if !icon_accessible(info_va, need, 1u64, true) {
+        if icon_h != 0u64 { Shell32CHost.destroy_icon(icon_h) }
+        return .Handled(0u64)
+    }
+    if location && !write_icon_path(info_va + 16u64, wide, MAX_PATH_CHARS, sel_file) {
+        if icon_h != 0u64 { Shell32CHost.destroy_icon(icon_h) }
+        return .Handled(0u64)
+    }
+    if (flags & SHGFI_SYSICONINDEX) != 0u32 {
+        let list_idx = if (flags & SHGFI_SMALLICON) != 0u32 { 1i32 } else { 0i32 }
+        let (hr, list_ptr): (i32, u64) = if Shell32CStateLease.take() is .Some(stl) {
+            let iid_va = alloc_scratch_guid(mut stl, IID_IIMAGE_LIST)
+            let out_va = internal_alloc(mut stl, 8u64)
+            let h = if iid_va != 0u64 && out_va != 0u64 {
+                sh_get_image_list(mut stl, list_idx, iid_va, out_va)
+            } else {
+                E_OUTOFMEMORY
+            }
+            let p = rd_u64(out_va) ?? 0u64
+            internal_free(mut stl, iid_va)
+            internal_free(mut stl, out_va)
+            Shell32CStateLease.put(move stl)
+            (h, p)
+        } else { (E_FAIL, 0u64) }
+        if hr != S_OK {
+            if icon_h != 0u64 { Shell32CHost.destroy_icon(icon_h) }
+            return .Handled(0u64)
+        }
+        ret = list_ptr
+    }
+    let _ = wr_u64(info_va, icon_h)
+    let _ = wr_i32(info_va + 8u64, index)
+    .Handled(ret)
+}
+
+priv fn s32c_handlers_refresh_u(
+    handles: [u64; 5],
+    original: ImageEntry,
+    epoch: u64,
+) -> Option<[u64; 5]> needs {
+    port_guest_mem.GuestMemSys, Shell32CHost, Shell32CStateLease
+} {
+    let cls: [u8; 16] = GUID_ZERO
+    let file = ""
+    let request: u32 = 0u32
+    let shortcut = false
+    match original {
+        .Extracted { identity: .Handler { class_id, file: f, request: r }, shortcut: sc, .. } => {
+            cls = class_id
+            file = f.clone()
+            request = r
+            shortcut = sc
+        }
+        _ => return .None
+    }
+    let tid = Shell32CHost.current_tid()
+    let entered = if Shell32CStateLease.take() is .Some(st) {
+        let ok = st.in_handler_tids.insert(tid)
+        Shell32CStateLease.put(move st)
+        ok
+    } else { return .None }
+    if !entered { return .None }
+    let out: Option<[u64; 5]> = .None
+    let attrs = Shell32CHost.get_file_attributes(file).ok() ?? INVALID_FILE_ATTRIBUTES
+    if attrs != INVALID_FILE_ATTRIBUTES && (attrs & FILE_ATTRIBUTE_DIRECTORY) == 0u32 {
+        if registered_handler_class(file) is .Some(rc) {
+            if guid_eq(rc, cls) {
+                if s32c_handler_activate_u(cls, file) is .Ok((ext, wide)) {
+                    if s32c_hloc_get_u(ext, wide, request) is .Ok(.Some(loc)) {
+                        if hloc_check_indexable(loc.flags).is_ok() {
+                            let id = ExtractedIdentity.Handler { class_id: cls, file: file.clone(), request }
+                            let ent = hloc_entry(loc, move id, shortcut)
+                            if image_entry_eq(ent, original) {
+                                if s32c_hloc_draw_u(handles, loc, ext, shortcut, epoch) is .Ok(.Some(ic)) {
+                                    out = .Some(ic)
+                                }
+                            }
+                        }
+                    }
+                    s32c_com_release_u(ext)
+                }
+            }
+        }
+    }
+    if Shell32CStateLease.take() is .Some(st2) {
+        let _ = st2.in_handler_tids.remove(tid)
+        Shell32CStateLease.put(move st2)
+    }
+    if out is .Some(ic) {
+        if registered_handler_class(file) is .Some(rc2) {
+            if guid_eq(rc2, cls) { return .Some(ic) }
+        }
+        destroy_icon_array(ic)
+    }
+    .None
+}
+
+priv fn s32c_images_refresh_slot_u(
+    file: str,
+    source: i32,
+    flags: u32,
+    index: i32,
+) -> Option<i32> needs {
+    port_guest_mem.GuestMemSys, Shell32CHost, Shell32CStateLease
+} {
+    if index < 0i32 { return .None }
+    let slot = index.to_u64()
+    let orig_opt: Option<(ImageEntry, u64)> = if Shell32CStateLease.take() is .Some(st) {
+        let r = images_get_entry(st, slot)
+        Shell32CStateLease.put(move st)
+        move r
+    } else { return .None }
+    let .Some((original, epoch)) = move orig_opt else { return .None }
+    if !image_entry_matches_update(original, file, source, flags) { return .None }
+    let .Some(handles) = s32c_ensure_system_images_u() else { return .None }
+    let repl_opt: Option<[u64; 5]> = match original {
+        .File(k) => images_prepare_file(handles, file, cache_key_clone(k))
+        .Metadata(k) => links_prepare(handles, file, cache_key_clone(k))
+        .Extracted { .. } => s32c_handlers_refresh_u(handles, image_entry_clone(original), epoch)
+        _ => .None
+    }
+    let .Some(repl) = repl_opt else { return .None }
+    let ok = if Shell32CStateLease.take() is .Some(st2) {
+        let pub_ok = if std.mem.take(mut st2.images) is .Some(imgs) {
+            let valid = imgs.epoch == epoch
+                && slot < imgs.entries.len()
+                && image_entry_eq(imgs.entries[slot], original)
+            let published = if valid {
+                Shell32CHost.imagelist_publish_batch(imgs.handles, repl, imgs.entries.len(), slot, .None)
+            } else {
+                false
+            }
+            st2.images = .Some(move imgs)
+            published
+        } else {
+            false
+        }
+        Shell32CStateLease.put(move st2)
+        pub_ok
+    } else { false }
+    destroy_icon_array(repl)
+    if ok { .Some(index) } else { .None }
+}
+
+priv fn s32c_sh_handle_update_image_u(pidl_va: u64) -> i32 needs {
+    port_guest_mem.GuestMemSys, Shell32CHost, Shell32CStateLease
+} {
+    if !icon_accessible(pidl_va, 1u64, 2u64, false) { return -1i32 }
+    let sz = (rd_u16(pidl_va) ?? 0u16).to_u64()
+    if sz < UPDATE_NAME_OFF + 2u64 || sz > UPDATE_ITEM_MAX || (sz & 1u64) != 0u64
+        || !icon_accessible(pidl_va, sz + 2u64, 1u64, false)
+        || rd_u16(pidl_va + sz) != .Some(0u16)
+    {
+        return -1i32
+    }
+    let source = rd_i32(pidl_va + 2u64) ?? 0i32
+    let index = rd_i32(pidl_va + 6u64) ?? -1i32
+    let flags = rd_u32(pidl_va + 10u64) ?? 0u32
+    let process = rd_u32(pidl_va + 14u64) ?? 0u32
+    let .Some(file) = read_icon_path(pidl_va + UPDATE_NAME_OFF, true, (sz - UPDATE_NAME_OFF) / 2u64) else {
+        return -1i32
+    }
+    if file.is_empty() || index < 0i32 { return -1i32 }
+    if s32c_ensure_system_images_u().is_none() { return -1i32 }
+    if process == Shell32CHost.current_pid() {
+        let .Some(st) = Shell32CStateLease.take() else { return -1i32 }
+        let eopt = images_get_entry(st, index.to_u64())
+        Shell32CStateLease.put(move st)
+        let .Some((entry, _)) = move eopt else { return -1i32 }
+        return if image_entry_matches_update(entry, file, source, flags) { index } else { -1i32 }
+    }
+    if (flags & GIL_NOTFILENAME) != 0u32 { return -1i32 }
+    let style = icon_style_from_gil(flags)
+    let key = cache_key_new(file, source, style, false)
+    let local: Option<u64> = if Shell32CStateLease.take() is .Some(st) {
+        let found: Option<u64> = .None
+        if st.images is .Some(imgs) {
+            for i in 0u64..imgs.entries.len() {
+                if image_entry_file_key(imgs.entries[i]) is .Some(fk) {
+                    if cache_key_eq(fk, key) { found = .Some(i); break }
+                }
+            }
+        }
+        Shell32CStateLease.put(move st)
+        found
+    } else { return -1i32 }
+    match local {
+        .Some(pos) => s32c_images_refresh_slot_u(file, source, flags, pos.to_i32()) ?? -1i32
+        .None => if Shell32CStateLease.take() is .Some(st2) {
+            let r = images_resolve_file(mut st2, file, source, style, false) ?? -1i32
+            Shell32CStateLease.put(move st2)
+            r
+        } else { -1i32 }
+    }
+}
+
+/// Unlocked `IExtractIcon{W,A}::GetIconLocation` for `SHCreateFileExtractIconW`,
+/// honoring the guest's `GetSystemDirectoryW` spelling on shell fallback paths.
+pub fn file_ext_get_location_u(
+    wide: bool,
+    this: u64,
+    a1: u64,
+    a2: u64,
+    a3: u64,
+    a4: u64,
+    a5: u64,
+    sys_shell_dll: str,
+) -> Shell32CUnlockedResult needs {
+    port_guest_mem.GuestMemSys, Shell32CHost, Shell32CStateLease
+} {
+    let off = if wide { 0u64 } else { 8u64 }
+    let .Some(base) = def_owner(this, off) else { return .Handled(i32_to_u64(E_POINTER)) }
+    if a2 == 0u64 || !icon_accessible(a4, 1u64, 4u64, true) || !optional_icon_out(a5, 4u64) {
+        return .Handled(i32_to_u64(E_POINTER))
+    }
+    let .Some(st) = Shell32CStateLease.take() else { return .StateUnavailable }
+    if st.destroyed { Shell32CStateLease.put(move st); return .Handled(i32_to_u64(E_POINTER)) }
+    let .Some(obj) = st.file_extractors.remove(base) else {
+        Shell32CStateLease.put(move st)
+        return .Handled(i32_to_u64(E_POINTER))
+    }
+    let src = file_source_clone(obj.source)
+    st.file_extractors.insert(base, move obj)
+    Shell32CStateLease.put(move st)
+    let flags = low_u32(a1)
+    let ((file, id), metadata) = match src {
+        .Shell(sid) => ((sys_shell_dll.clone(), -sid), false)
+        .File { path, directory } => s32c_selected_location_u(
+            path, directory, (flags & GIL_OPENICON) != 0u32, (flags & GIL_DEFAULTICON) == 0u32, sys_shell_dll,
+        )
+    }
+    let is_dir_src = match src { .File { directory, .. } => directory, .Shell(_) => false }
+    let custom_folder = metadata && is_dir_src
+    let span = icon_path_bytes(file, wide)
+    let units = if wide { span / 2u64 } else { span }
+    let cap = low_u32(a3).to_u64()
+    if units > cap { return .Handled(i32_to_u64(hresult_from_win32(ERR_INSUFFICIENT_BUFFER))) }
+    if ranges_overlap(a2, span, a4, 4u64)
+        || ranges_overlap(a2, span, a5, 4u64)
+        || ranges_overlap(a4, 4u64, a5, 4u64)
+    {
+        return .Handled(i32_to_u64(E_INVALIDARG))
+    }
+    if !write_icon_path(a2, wide, cap, file) { return .Handled(i32_to_u64(E_POINTER)) }
+    let _ = wr_i32(a4, id)
+    if a5 != 0u64 { let _ = wr_u32(a5, if custom_folder { GIL_PERINSTANCE } else { 0u32 }) }
+    .Handled(i32_to_u64(S_OK))
+}

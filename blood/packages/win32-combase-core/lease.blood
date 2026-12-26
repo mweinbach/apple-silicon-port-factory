@@ -360,9 +360,16 @@ priv fn internal_cml_send_receive_unlocked(
     let deferred_quit: Option<i32> = .None
     let final_hr = RPC_E_CALL_REJECTED
     for attempt in 0u32..MAX_CML_RETRIES {
-        if cml_require_sta_unlocked() != .Ok(apt) {
-            final_hr = RPC_E_WRONG_THREAD
-            break
+        match cml_require_sta_unlocked() {
+            .Ok(cur) if cur == apt => {}
+            .Ok(_) => {
+                final_hr = RPC_E_WRONG_THREAD
+                break
+            }
+            .Err(hr_sta) => {
+                final_hr = hr_sta
+                break
+            }
         }
         if !ext_writable_unlocked(p_msg, RPCOLEMESSAGE_SIZE) || !ext_writable_unlocked(pul_status, 4u64)
             || port_guest_mem.GuestMemSys.rd_u64(p_chnl) != vtbl
@@ -376,9 +383,16 @@ priv fn internal_cml_send_receive_unlocked(
             .Some(v) => (v & 0xFFFF_FFFFu64).to_u32().cast_signed()
             .None => E_NOTIMPL
         }
-        if cml_require_sta_unlocked() != .Ok(apt) {
-            final_hr = RPC_E_WRONG_THREAD
-            break
+        match cml_require_sta_unlocked() {
+            .Ok(cur) if cur == apt => {}
+            .Ok(_) => {
+                final_hr = RPC_E_WRONG_THREAD
+                break
+            }
+            .Err(hr_sta) => {
+                final_hr = hr_sta
+                break
+            }
         }
         if !is_retry_result(hr) {
             final_hr = hr

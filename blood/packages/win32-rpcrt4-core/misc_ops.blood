@@ -170,12 +170,44 @@ pub fn calls_push_frame(mut st: Rpcrt4CoreState, frame: CallFrame) -> Result<(),
     }
     tc.stack.push(f)
     st.thread_calls.insert(tid, move tc)
+    // Mirror `extended::Dispatch::enter`: isolate the thread's EEInfo chain across the local call.
+    let (had_caller, caller_chain): (bool, Vec<ErrRecord>) = match st.err_chains.remove(tid) {
+        .Some(c) => (true, move c)
+        .None => (false, [])
+    }
+    let scopes = st.err_scopes.remove(tid) ?? []
+    scopes.push((st.err_propagate, had_caller, move caller_chain))
+    st.err_scopes.insert(tid, move scopes)
     .Ok(())
 }
 
 /// Pop the innermost server call frame on the calling thread and release server borrows.
 pub fn calls_pop_frame(mut st: Rpcrt4CoreState) needs { port_guest_mem.GuestMemSys, Rpcrt4CoreHost } {
+    calls_pop_frame_ex(mut st, false)
+}
+
+/// Pop the innermost server call frame, propagating a non-empty callee EEInfo chain
+/// only when `!succeeded` and `I_RpcTurnOnEEInfoPropagation` was enabled on entry.
+pub fn calls_pop_frame_ex(mut st: Rpcrt4CoreState, succeeded: bool) needs { port_guest_mem.GuestMemSys, Rpcrt4CoreHost } {
     let tid = current_tid()
+    if st.err_scopes.remove(tid) is .Some(scopes) {
+        if (try scopes.pop()) is .Ok((propagate, had_caller, caller_chain)) {
+            let keep_callee = !succeeded && propagate && match st.err_chains.get_view(tid) {
+                .Some(c) => !c.is_empty()
+                .None => false
+            }
+            if !keep_callee {
+                if had_caller {
+                    st.err_chains.insert(tid, move caller_chain)
+                } else {
+                    let _ = st.err_chains.remove(tid)
+                }
+            }
+        }
+        if !scopes.is_empty() {
+            st.err_scopes.insert(tid, move scopes)
+        }
+    }
     let .Some(tc) = st.thread_calls.remove(tid) else { return }
     let popped = (try tc.stack.pop()).ok()
     if !tc.stack.is_empty() || tc.timeout != 0 {

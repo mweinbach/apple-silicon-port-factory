@@ -148,9 +148,22 @@ pub fn export_id_from_va(base: u64, stride: u64, va: u64) -> Option<u32> {
     .Some(low_u32(id))
 }
 
-/// True iff `va` is a 16-byte-aligned slot in `[DISPATCH_BASE, DISPATCH_END)`.
+/// Internal host-only VA band (16 slots) for gated `win32-shell32-c` helpers
+/// (`file_info_icons_u`, `extract_icon_ex_{w,a}`, `extract_icon_{w,a}`; not in PE EAT).
+pub const INTERNAL_HOST_BASE: u64 = 0xFFFF_4000_1BF0_0000u64
+pub const INTERNAL_HOST_SLOTS: u64 = 16u64
+
+/// True iff `va` is a 16-byte-aligned slot in the internal host-only hook band.
+pub fn is_internal_host_va(va: u64) -> bool {
+    va >= INTERNAL_HOST_BASE
+        && va < INTERNAL_HOST_BASE + INTERNAL_HOST_SLOTS * DISPATCH_STRIDE
+        && ((va - INTERNAL_HOST_BASE) % DISPATCH_STRIDE) == 0u64
+}
+
+/// True iff `va` is a 16-byte-aligned slot in `[DISPATCH_BASE, DISPATCH_END)`
+/// or the internal host hook VA.
 pub fn is_dispatch_va(va: u64) -> bool {
-    export_id_from_va(DISPATCH_BASE, DISPATCH_STRIDE, va).is_some()
+    export_id_from_va(DISPATCH_BASE, DISPATCH_STRIDE, va).is_some() || is_internal_host_va(va)
 }
 
 /// Return the synthetic VA for slot `id` in the default dispatch band.

@@ -546,6 +546,53 @@ priv fn internal_irot_revoke(
 // surrogate500.rs (1 export + STA lifecycle/translate helpers)
 // ---------------------------------------------------------------------------
 
+/// Snapshot non-retired `IOleInPlaceActiveObject` surrogates registered on `tid`
+/// as `(object_va, node_va, cached_hwnd_or_0, get_window_fn, translate_fn)`.
+pub fn surrogate_snapshot_thread(
+    state: CombaseCoreState,
+    tid: u32,
+) -> Vec<(u64, u64, u64, u64, u64)> {
+    let out: Vec<(u64, u64, u64, u64, u64)> = []
+    let .Some(entries) = state.surrogates.get_view(tid) else { return move out }
+    for i in 0u64..entries.len() {
+        let e = entries[i]
+        if !e.retired {
+            out.push((e.object_va, e.node_va, e.hwnd ?? 0u64, e.get_window_fn, e.translate_fn))
+        }
+    }
+    move out
+}
+
+/// True iff surrogate `node_va` is still registered and non-retired on `tid`.
+pub fn surrogate_is_live(state: CombaseCoreState, tid: u32, node_va: u64) -> bool {
+    let .Some(entries) = state.surrogates.get_view(tid) else { return false }
+    for i in 0u64..entries.len() {
+        let e = entries[i]
+        if e.node_va == node_va { return !e.retired }
+    }
+    false
+}
+
+/// Cache resolved `GetWindow` HWND on surrogate `node_va` (and mirror to `node_va + 8`).
+pub fn surrogate_cache_hwnd(
+    mut state: CombaseCoreState,
+    tid: u32,
+    node_va: u64,
+    hwnd: u64,
+) needs { port_guest_mem.GuestMemSys } {
+    let .Some(entries) = state.surrogates.remove(tid) else { return }
+    let updated: Vec<SurrogateEntry> = Vec.with_capacity(entries.len())
+    for i in 0u64..entries.len() {
+        let e = entries[i]
+        if e.node_va == node_va && !e.retired {
+            e.hwnd = .Some(hwnd)
+            let _ = guest_wr_u64(node_va + 8u64, hwnd)
+        }
+        updated.push(e)
+    }
+    state.surrogates.insert(tid, move updated)
+}
+
 /// Release all registered `IOleInPlaceActiveObject` surrogates on `tid`.
 pub fn surrogate_clear_thread(mut state: CombaseCoreState, tid: u32) needs {
     port_guest_mem.GuestMemSys, CombaseCoreHost

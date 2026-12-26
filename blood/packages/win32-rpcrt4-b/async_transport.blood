@@ -546,7 +546,14 @@ priv fn route_dispatch_finish(
     let out_h = raw_rd_u64(prep.msg_va)
     let out_if = raw_rd_u64(prep.msg_va + 40u64)
     let out_rep = raw_rd_u32(prep.msg_va + 8u64)
-    Rpcrt4BHost.call_pop(prep.frame_id)
+    let post_sig = Rpcrt4BHost.signal_status(signal_id)
+    let succeeded = disp_rc == RPC_OK
+        && post_sig == RPC_OK
+        && out_h == prep.incoming
+        && out_if == prep.target_spec
+        && out_rep == NDR_LOCAL_REP
+        && reply.is_ok()
+    Rpcrt4BHost.call_pop(prep.frame_id, succeeded)
     scratch_free(mut st, prep.msg_va)
     scratch_free(mut st, prep.in_va)
     let _ = binding_discard(mut st, prep.incoming)
@@ -554,7 +561,6 @@ priv fn route_dispatch_finish(
         Rpcrt4BHost.server_leave(prep.permit, false)
         return .Err(disp_rc)
     }
-    let post_sig = Rpcrt4BHost.signal_status(signal_id)
     if post_sig != RPC_OK {
         Rpcrt4BHost.server_leave(prep.permit, false)
         return .Err(post_sig)

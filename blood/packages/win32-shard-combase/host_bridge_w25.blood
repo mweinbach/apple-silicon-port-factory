@@ -460,20 +460,136 @@ priv fn wb_w25_at_host_get_tid() -> u32 needs {
     }
 }
 
-/// Serve `CoGetApartmentType` (13) and `InternalCallerIsAppContainer` (92) on
-/// the dedicated AT-host STA worker thread without claiming `SLOT_COMBASE_CORE`
-/// (which the synchronous caller holds during `InternalDoATClassCreate` / `AtProxy`).
+priv fn wb_w25_hwnd_tid(hwnd: u64) -> u32 needs {
+    port_guest_mem.GuestMemSys,
+    port_wave_abi.WaveHostSys,
+} {
+    if hwnd == 0u64 { return 0u32 }
+    wb_u32_lo(wb_fwd(port_wave_abi.WAVE_OP_USER32_WINDOW_QUERY, 2u64, [hwnd, 0u64]) ?? 0u64)
+}
+
+priv fn wb_w25_at_host_translate_surrogate(
+    msg_va: u64,
+    wtid: u32,
+) -> bool needs {
+    port_guest_mem.GuestMemSys,
+    port_wave_abi.WaveHostSys,
+    win32_combase_core.CombaseCoreStateLease,
+} {
+    if msg_va == 0u64 || !wb_probe_span(msg_va, 48u64, false) { return false }
+    let hwnd = port_guest_mem.GuestMemSys.rd_u64(msg_va)
+    let message = port_guest_mem.GuestMemSys.rd_u32(msg_va + 8u64)
+    if message < 0x100u32 || message > 0x109u32 || hwnd == 0u64 { return false }
+    if wb_w25_hwnd_tid(hwnd) != wtid { return false }
+    let entries: Vec<(u64, u64, u64, u64, u64)> = if win32_combase_core.CombaseCoreStateLease.take() is .Some(st) {
+        let snap = win32_combase_core.surrogate_snapshot_thread(st, wtid)
+        win32_combase_core.CombaseCoreStateLease.put(move st)
+        move snap
+    } else {
+        return false
+    }
+    let idx = entries.len()
+    while idx > 0u64 {
+        idx -= 1u64
+        let (obj, node, cached_hwnd, gw_fn, tr_fn) = entries[idx]
+        let parent = cached_hwnd
+        if parent == 0u64 {
+            let live = if win32_combase_core.CombaseCoreStateLease.take() is .Some(st) {
+                let ok = win32_combase_core.surrogate_is_live(st, wtid, node)
+                win32_combase_core.CombaseCoreStateLease.put(move st)
+                ok
+            } else { false }
+            if !live || gw_fn == 0u64 { continue }
+            let .Some(sc) = wb_scratch_alloc(8u64) else { continue }
+            port_guest_mem.GuestMemSys.wr_u64(sc.0, 0u64)
+            let hr_opt = wb_call_guest(gw_fn, [obj, sc.0])
+            let h = port_guest_mem.GuestMemSys.rd_u64(sc.0)
+            wb_scratch_free(sc)
+            if wb_w25_hwnd_tid(hwnd) != wtid { return true }
+            let .Some(hr_u) = hr_opt else { continue }
+            if wb_i32_lo(hr_u) != 0i32 || h == 0u64 || wb_w25_hwnd_tid(h) != wtid { continue }
+            if win32_combase_core.CombaseCoreStateLease.take() is .Some(st2) {
+                win32_combase_core.surrogate_cache_hwnd(mut st2, wtid, node, h)
+                win32_combase_core.CombaseCoreStateLease.put(move st2)
+            }
+            parent = h
+        } else if wb_w25_hwnd_tid(parent) != wtid {
+            continue
+        }
+        if parent != hwnd {
+            let is_ch = wb_u32_lo(wb_dispatch_dll("user32.dll", "IsChild", [parent, hwnd]) ?? 0u64)
+            if is_ch == 0u32 { continue }
+        }
+        let live2 = if win32_combase_core.CombaseCoreStateLease.take() is .Some(st) {
+            let ok = win32_combase_core.surrogate_is_live(st, wtid, node)
+            win32_combase_core.CombaseCoreStateLease.put(move st)
+            ok
+        } else { false }
+        if !live2 || tr_fn == 0u64 { continue }
+        let .Some(msg_copy) = wb_scratch_alloc(48u64) else { return false }
+        let raw_msg: [u8; 48] = [0u8; 48]
+        let ok_rd = (try port_guest_mem.read_into(msg_va, mut raw_msg)).is_ok()
+        let ok_wr = ok_rd && (try port_guest_mem.write_from(msg_copy.0, raw_msg)).is_ok()
+        let tr_opt: Option<u64> = if ok_wr { wb_call_guest(tr_fn, [obj, msg_copy.0]) } else { .None }
+        wb_scratch_free(msg_copy)
+        let consumed = match tr_opt {
+            .Some(v) => wb_i32_lo(v) == 0i32
+            .None => false
+        }
+        return consumed || wb_w25_hwnd_tid(hwnd) != wtid
+    }
+    false
+}
+
+/// Serve `CoGetApartmentType` (13), `InternalCallerIsAppContainer` (92), and
+/// the internal AT-host STA message pump hook (`INTERNAL_HOST_BASE`) on the
+/// dedicated AT-host STA worker thread without holding `SLOT_COMBASE_CORE`.
 priv fn wb_w25_try_at_host_unlocked_core(
     sh: std.sync.Shared<port_wave_abi.ShardPkgTable>,
     req: port_wave_abi.WaveCallReq,
-) -> Option<u32> needs { port_guest_mem.GuestMemSys, port_wave_abi.WaveHostSys } {
+) -> Option<u32> needs {
+    port_guest_mem.GuestMemSys,
+    port_wave_abi.WaveHostSys,
+    win32_combase_core.CombaseCoreStateLease,
+} {
     let base = win32_combase_core.DISPATCH_BASE
     let stride = win32_combase_core.DISPATCH_STRIDE
+    let is_pump = req.va == win32_combase_core.INTERNAL_HOST_BASE
+    let is_mw = req.va == win32_combase_core.INTERNAL_HOST_BASE + stride
     let is_apt = req.va == base + 13u64 * stride
     let is_ac = req.va == base + 92u64 * stride
-    if !is_apt && !is_ac { return .None }
-    let .Some((ctx_va, wtid, _, _)) = wb_w25_at_host_lookup() else { return .None }
-    if wtid == 0u32 || wtid != wb_current_tid() { return .None }
+    if !is_pump && !is_mw && !is_apt && !is_ac { return .None }
+    let .Some((ctx_va, wtid, req_ev, _)) = wb_w25_at_host_lookup() else {
+        return if is_pump { .Some(0u32) } else if is_mw { .Some(WB_WAIT_FAILED) } else { .None }
+    }
+    let cur_tid = wb_current_tid()
+    let pre_reg = is_mw && wtid == 0u32 && req.rdx == ctx_va + 0x58u64
+        && wb_probe_span(ctx_va + 0x68u64, 4u64, false)
+        && port_guest_mem.GuestMemSys.rd_u32(ctx_va + 0x68u64) == cur_tid
+    if !pre_reg && (wtid == 0u32 || wtid != cur_tid) {
+        return if is_pump { .Some(0u32) } else if is_mw { .Some(WB_WAIT_FAILED) } else { .None }
+    }
+    if is_mw {
+        // Interleave posted-message inspection with `WaitForSingleObject(req_ev, 5)`
+        // because `user32!MsgWaitForMultipleObjectsEx(n=1, ...)` does not wake on
+        // queued window messages while waiting on a kernel handle.
+        let .Some(sc) = wb_scratch_alloc(48u64) else { return .Some(WB_WAIT_FAILED) }
+        defer wb_scratch_free(sc)
+        while true {
+            let has_msg = wb_u32_lo(wb_fwd(port_wave_abi.WAVE_OP_USER32_MSG_PUMP, 0u64, [sc.0, 0u64, 0u64, 0u64, 0u64]) ?? 0u64)
+            if has_msg != 0u32 { return .Some(1u32) }
+            let wrc = wb_w25_wait_single(req_ev, 5u32)
+            if wrc != WB_WAIT_TIMEOUT { return .Some(wrc) }
+        }
+        return .Some(WB_WAIT_FAILED)
+    }
+    if is_pump {
+        if !wb_w25_at_host_translate_surrogate(req.rcx, wtid) {
+            let _ = wb_fwd(port_wave_abi.WAVE_OP_USER32_MSG_PUMP, 4u64, [req.rcx])
+            let _ = wb_fwd(port_wave_abi.WAVE_OP_USER32_MSG_PUMP, 5u64, [req.rcx])
+        }
+        return .Some(1u32)
+    }
     if is_apt {
         if req.rcx == 0u64 || req.rdx == 0u64 { return .Some(WB_E_INVALIDARG.cast_unsigned()) }
         if !wb_probe_span(req.rcx, 4u64, true) || !wb_probe_span(req.rdx, 4u64, true) {
@@ -529,7 +645,9 @@ priv fn wb_w25_at_host_lookup() -> Option<(u64, u32, u64, u64)> needs {
 priv fn wb_w25_at_host_ensure_unlocked(
     sh: std.sync.Shared<port_wave_abi.ShardPkgTable>,
 ) -> Option<(u64, u32, u64, u64)> needs { port_guest_mem.GuestMemSys, port_wave_abi.WaveHostSys } {
-    if wb_w25_at_host_lookup() is .Some(cur) { return .Some(cur) }
+    if wb_w25_at_host_lookup() is .Some(cur) {
+        if cur.1 != 0u32 { return .Some(cur) }
+    }
     if !wb_can_invoke_guest() { return .None }
     if wb_slot_owned_here(sh, SLOT_COMBASE_CORE) { return .None }
     let tpage = wb_w25_thunk_page()
@@ -559,11 +677,11 @@ priv fn wb_w25_at_host_ensure_unlocked(
     port_guest_mem.GuestMemSys.wr_u64(ctx_va + 0x08u64, wb_w25_va("ole32.dll", "CoUninitialize"))
     port_guest_mem.GuestMemSys.wr_u64(ctx_va + 0x10u64, fn_tid)
     port_guest_mem.GuestMemSys.wr_u64(ctx_va + 0x18u64, fn_sev)
-    port_guest_mem.GuestMemSys.wr_u64(ctx_va + 0x20u64, fn_mw)
+    port_guest_mem.GuestMemSys.wr_u64(ctx_va + 0x20u64, win32_combase_core.INTERNAL_HOST_BASE + win32_combase_core.DISPATCH_STRIDE)
     port_guest_mem.GuestMemSys.wr_u64(ctx_va + 0x28u64, fn_ws)
     port_guest_mem.GuestMemSys.wr_u64(ctx_va + 0x30u64, wb_w25_va("user32.dll", "PeekMessageW"))
-    port_guest_mem.GuestMemSys.wr_u64(ctx_va + 0x38u64, wb_w25_va("user32.dll", "TranslateMessage"))
-    port_guest_mem.GuestMemSys.wr_u64(ctx_va + 0x40u64, wb_w25_va("user32.dll", "DispatchMessageW"))
+    port_guest_mem.GuestMemSys.wr_u64(ctx_va + 0x38u64, win32_combase_core.INTERNAL_HOST_BASE)
+    port_guest_mem.GuestMemSys.wr_u64(ctx_va + 0x40u64, 0u64)
     port_guest_mem.GuestMemSys.wr_u64(ctx_va + 0x48u64, fn_marshal2)
     port_guest_mem.GuestMemSys.wr_u64(ctx_va + 0x50u64, ready_ev)
     port_guest_mem.GuestMemSys.wr_u64(ctx_va + 0x58u64, req_ev)
@@ -572,12 +690,19 @@ priv fn wb_w25_at_host_ensure_unlocked(
     let _ = wb_stage_bytes(ctx_va + 0xB8u64, WB_W25_IID_IMARSHAL)
     let _ = wb_stage_bytes(ctx_va + 0xC8u64, WB_W25_IID_IAGILE_OBJECT)
 
+    let pre_ex = std.bytes.Bytes.with_capacity(24u64)
+    pre_ex.push_u64_le(req_ev)
+    pre_ex.push_u64_le(done_ev)
+    pre_ex.push_u64_le(0u64)
+    let _ = wb_shared_register(WB_KIND_W25_AT_HOST, 0u64, ctx_va, 0u64, pre_ex.view_of())
+
     let hth = wb_fwd(
         port_wave_abi.WAVE_OP_THREAD_SPAWN,
         0u64,
         [0u64, 0u64, tpage + WB_W25_OFF_AT_HOST, ctx_va, 0u64, 0u64],
     ) ?? 0u64
     if hth == 0u64 {
+        wb_shared_remove(WB_KIND_W25_AT_HOST, 0u64)
         wb_w25_close_handle(ready_ev)
         wb_w25_close_handle(req_ev)
         wb_w25_close_handle(done_ev)
@@ -587,16 +712,19 @@ priv fn wb_w25_at_host_ensure_unlocked(
     let wrc = wb_w25_wait_single(ready_ev, 5000u32)
     wb_w25_close_handle(ready_ev)
     if wrc != 0u32 {
+        wb_shared_remove(WB_KIND_W25_AT_HOST, 0u64)
         wb_w25_close_handle(hth)
         return .None
     }
     let tid = port_guest_mem.GuestMemSys.rd_u32(ctx_va + 0x68u64)
     if wb_w25_at_host_lookup() is .Some(existing) {
-        port_guest_mem.GuestMemSys.wr_u32(ctx_va + 0x6Cu64, 5u32)
-        wb_w25_set_event(req_ev)
-        let _ = wb_w25_wait_single(hth, 200u32)
-        wb_w25_close_handle(hth)
-        return .Some(existing)
+        if existing.0 != ctx_va && existing.1 != 0u32 {
+            port_guest_mem.GuestMemSys.wr_u32(ctx_va + 0x6Cu64, 5u32)
+            wb_w25_set_event(req_ev)
+            let _ = wb_w25_wait_single(hth, 200u32)
+            wb_w25_close_handle(hth)
+            return .Some(existing)
+        }
     }
     let ex = std.bytes.Bytes.with_capacity(24u64)
     ex.push_u64_le(req_ev)

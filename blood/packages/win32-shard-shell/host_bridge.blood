@@ -116,6 +116,23 @@ priv fn bridge_shell32_b(
     }
 }
 
+priv fn wb_shell_sys_dll() -> str needs {
+    port_guest_mem.GuestMemSys,
+    port_wave_abi.WaveHostSys,
+} {
+    if wb_scratch_alloc(528u64) is .Some(sc_sys) {
+        let n = wb_u32(wb_exp2("kernel32.dll", "GetSystemDirectoryW", sc_sys.va, 260u64, 0u64))
+        let s = if n > 0u32 && n < 260u32 {
+            "${wb_read_wstr_z(sc_sys.va, n.to_u64() + 1u64)}\\shell32.dll"
+        } else {
+            win32_shell32_c.SHELL_DLL_PATH.clone()
+        }
+        wb_scratch_free(sc_sys)
+        return move s
+    }
+    win32_shell32_c.SHELL_DLL_PATH.clone()
+}
+
 priv fn try_bridge_unlocked_shell32_c(
     _sh: std.sync.Shared<port_wave_abi.ShardPkgTable>,
     req: port_wave_abi.WaveCallReq,
@@ -124,7 +141,61 @@ priv fn try_bridge_unlocked_shell32_c(
     port_wave_abi.WaveHostSys,
     win32_shell32_c.Shell32CStateLease,
 } {
+    if win32_shell32_c.is_internal_host_va(req.va) {
+        let tid = wb_pid_tid().1.to_u64()
+        if wb3a_sh_get_val(WB3A_SHK_INTERNAL_GATE, tid) != .Some(1u64) {
+            return .Replied(port_wave_abi.WaveCallReply.continue_rax(0u64))
+        }
+        wbc_shared_remove(WB3A_SHK_INTERNAL_GATE, tid)
+        let op = (req.va - win32_shell32_c.INTERNAL_HOST_BASE) / win32_shell32_c.DISPATCH_STRIDE
+        if op == 0u64 {
+            let win_attrs = wb_u32(req.rdx)
+            let wide = (req.rdx >> 32u32) != 0u64
+            let size = wb_u32(req.r9)
+            let flags = wb_u32(req.r9 >> 32u32)
+            let path_str = if wide {
+                wb_read_wstr_z(req.rcx, 32_768u64)
+            } else {
+                let raw = wb_read_cstr_z(req.rcx, 32_768u64)
+                std.text.from_utf8_lossy(raw.view_of())
+            }
+            let sys_shell = wb_shell_sys_dll()
+            let r = provide { WaveShell32CHost } {
+                win32_shell32_c.file_info_icons_u(path_str, win_attrs, flags, req.r8, size, wide, sys_shell)
+            }
+            return match r {
+                .Handled(v) => .Replied(port_wave_abi.WaveCallReply.continue_rax(v))
+                .StateUnavailable => .StateUnavailable
+                .Fallback => .Replied(port_wave_abi.WaveCallReply.continue_rax(0u64))
+            }
+        }
+        let rv: u64 = provide { WaveShell32CHost } {
+            match op {
+                1u64 => win32_shell32_c.extract_icon_ex_w(req.rcx, wb_u32(req.rdx).cast_signed(), req.r8, req.r9, wb_u32(req.rdx >> 32u32)).to_u64()
+                2u64 => win32_shell32_c.extract_icon_ex_a(req.rcx, wb_u32(req.rdx).cast_signed(), req.r8, req.r9, wb_u32(req.rdx >> 32u32)).to_u64()
+                3u64 => win32_shell32_c.extract_icon_w(req.rcx, wb_u32(req.rdx))
+                4u64 => win32_shell32_c.extract_icon_a(req.rcx, wb_u32(req.rdx))
+                _ => 0u64
+            }
+        }
+        return .Replied(port_wave_abi.WaveCallReply.continue_rax(rv))
+    }
     let a = win32_shell32_c.Win64Args.from_host_call(req.rcx, req.rdx, req.r8, req.r9, req.rsp)
+    let fext_w_loc = win32_shell32_c.COM_VTABLE_BASE + 106u64 * win32_shell32_c.DISPATCH_STRIDE
+    let fext_a_loc = win32_shell32_c.COM_VTABLE_BASE + 111u64 * win32_shell32_c.DISPATCH_STRIDE
+    if req.va == fext_w_loc || req.va == fext_a_loc {
+        let sys_shell = wb_shell_sys_dll()
+        let r = provide { WaveShell32CHost } {
+            win32_shell32_c.file_ext_get_location_u(
+                req.va == fext_w_loc, a.rcx, a.rdx, a.r8, a.r9, a.arg(4u64), a.arg(5u64), sys_shell,
+            )
+        }
+        return match r {
+            .Handled(v) => .Replied(port_wave_abi.WaveCallReply.continue_rax(v))
+            .StateUnavailable => .StateUnavailable
+            .Fallback => .Fallback
+        }
+    }
     let res = provide { WaveShell32CHost } {
         win32_shell32_c.try_dispatch_unlocked(req.va, a)
     }

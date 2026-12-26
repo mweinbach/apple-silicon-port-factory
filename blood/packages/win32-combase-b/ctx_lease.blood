@@ -728,10 +728,10 @@ priv fn ctx_send_receive_cross_unlocked(
     if !ctx_same_apt_epoch(start_apt, start_epoch) {
         if CombaseBStateLease.take() is .Some(s) {
             let _ = active_server_call_finish(mut s, srv_tok, p_msg, saved_res1, true)
-            if saved is .Some(sc) { ctx_target_release(mut s, sc) }
             let _ = policy_set_release(mut s, ps_va)
             CombaseBStateLease.put(move s)
         }
+        if saved is .Some(sc) { ctx_target_release_unlocked(sc) }
         return body_hr
     }
     let cap_hr = if CombaseBStateLease.take() is .Some(s) {
@@ -749,20 +749,22 @@ priv fn ctx_send_receive_cross_unlocked(
     if !ctx_same_apt_epoch(start_apt, start_epoch) {
         if CombaseBStateLease.take() is .Some(s) {
             let _ = active_server_call_finish(mut s, srv_tok, p_msg, saved_res1, true)
-            if saved is .Some(sc) { ctx_target_release(mut s, sc) }
             let _ = policy_set_release(mut s, ps_va)
             CombaseBStateLease.put(move s)
         }
+        if saved is .Some(sc) { ctx_target_release_unlocked(sc) }
         return if body_hr < 0i32 { body_hr } else if leave_hr < 0i32 { leave_hr } else { CO_E_NOTINITIALIZED }
     }
+    let prev_ctx: Option<CtxTarget> = .None
     let rres: Result<(), i32> = if CombaseBStateLease.take() is .Some(s) {
         let r = active_server_call_finish(mut s, srv_tok, p_msg, saved_res1, true)
-        if switch_thread_context(mut s, saved) is .Some(prev) { ctx_target_release(mut s, prev) }
+        prev_ctx = switch_thread_context(mut s, saved)
         CombaseBStateLease.put(move s)
         r
     } else {
         .Err(E_FAIL)
     }
+    if prev_ctx is .Some(prev) { ctx_target_release_unlocked(prev) }
     let ret_hr = deliver_policy_events_unlocked(ps_va, CALLTYPE_SYNCRETURN, leave_meta)
     ctx_cleanup_ps_and_depth(ps_va, false)
     if body_hr < 0i32 {
@@ -779,6 +781,18 @@ priv fn ctx_send_receive_cross_unlocked(
 priv fn try_dispatch_ctx_vslot_unlocked(
     slot: u64, a: Win64Args
 ) -> CombaseBUnlockedResult needs { port_guest_mem.GuestMemSys, CombaseBHost, CombaseBStateLease } {
+    if slot == VT_CTX_OBJ_BASE + 2u64 {
+        return .Handled(res_u32(ctx_obj_release_unlocked(a.rcx)))
+    }
+    if slot == VT_CTX_CB_BASE + 2u64 {
+        return .Handled(res_u32(if a.rcx < 8u64 { 0u32 } else { ctx_obj_release_unlocked(a.rcx - 8u64) }))
+    }
+    if slot == VT_CTX_THD_BASE + 2u64 {
+        return .Handled(res_u32(if a.rcx < 16u64 { 0u32 } else { ctx_obj_release_unlocked(a.rcx - 16u64) }))
+    }
+    if slot == VT_CTX_ID_BASE + 2u64 {
+        return .Handled(res_u32(if a.rcx < 24u64 { 0u32 } else { ctx_obj_release_unlocked(a.rcx - 24u64) }))
+    }
     if slot == VT_CTX_OBJ_BASE + 8u64 || slot == VT_CTX_OBJ_BASE + 15u64 {
         return .Handled(res_i32(guest_ctx_internal_callback_unlocked(a.rcx, a.rdx, a.r8, a.r9)))
     }

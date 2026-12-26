@@ -439,8 +439,9 @@ priv fn com_uninit_run(
         let mta_u64: u64 = if cur_mta { 1u64 } else { 0u64 }
         let last_u64: u64 = if is_last_apt { 1u64 } else { 0u64 }
         let retire_id = if !cur_mta || is_last_mta { cb_apt_id } else { 0u64 }
-        let _ = call_combase_internal(12u64, mta_u64, retire_id, last_u64, 0u64, rsp).is_some()
-        if !RunnerThreadLocal.is_com_apt_syncing() {
+        let uninit_proxy: u64 = if RunnerThreadLocal.is_com_apt_syncing() { 0u64 } else { 1u64 }
+        let did_op12 = call_combase_internal(12u64, mta_u64, retire_id, last_u64, uninit_proxy, rsp).is_some()
+        if !did_op12 && !RunnerThreadLocal.is_com_apt_syncing() {
             if call_combase_internal(10u64, 2u64, 0u64, 0u64, 0u64, rsp).is_none() {
                 sync_combase_apartment(h, false, cur_mta)
             }
@@ -624,7 +625,7 @@ priv fn com_try_builtin_get_class_object(
             return .Some(hr)
         }
     }
-    let dlls: [str; 48] = [
+    let dlls: [str; 50] = [
         "shell32.dll", "propsys.dll", "urlmon.dll", "oleacc.dll", "uiautomationcore.dll",
         "ieframe.dll", "mshtml.dll", "shdocvw.dll", "msxml3.dll", "atl.dll",
         "comcat.dll", "comsvcs.dll", "olepro32.dll", "windowscodecs.dll", "quartz.dll",
@@ -634,9 +635,9 @@ priv fn com_try_builtin_get_class_object(
         "msdaps.dll", "netprofm.dll", "hnetcfg.dll", "taskschd.dll", "msctf.dll",
         "dinput8.dll", "dinput.dll", "ddraw.dll", "dxdiagn.dll", "sapi.dll",
         "mmdevapi.dll", "mfmediaengine.dll", "uianimation.dll", "uiribbon.dll", "explorerframe.dll",
-        "thumbcache.dll", "browseui.dll", "itss.dll",
+        "thumbcache.dll", "browseui.dll", "itss.dll", "inetcomm.dll", "msi.dll",
     ]
-    for i in 0u64..48u64 {
+    for i in 0u64..50u64 {
         if com_try_dll_gco_one(h, dlls[i], "DllGetClassObject", clsid_va, iid_va, ppv) is .Some(hr) {
             return .Some(hr)
         }
@@ -1254,6 +1255,9 @@ priv fn dispatch_com_shell_entry(
         if com_create_instance_entry(h, rcx, rdx, u32_lo(r8), r9, ppv, rsp) is .Some(act) {
             return act
         }
+    }
+    if dispatch_com_shell_entry_b(h, id, rcx, rdx, r8, r9, rsp, cpu) is .Some(act) {
+        return act
     }
 
     let cs_args = win32_com_shell.Win64Args.from_host_call_xmm0(rcx, rdx, r8, r9, rsp, cpu.xmm_get(0u8).0)

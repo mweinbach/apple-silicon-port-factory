@@ -750,12 +750,34 @@ pub fn safe_array_destroy_with_hooks(
     S_OK
 }
 
+/// True iff `psa` is a `SAFEARRAY` created by `win32-com-shell`.
+pub fn safe_array_is_owned(state: ComShellState, psa: u64) -> bool {
+    psa != 0 && !state.destroyed && state.safearray_ptrs.contains(psa)
+}
+
+/// True iff `psa` is owned by `win32-com-shell` or points to a readable
+/// Win64 `SAFEARRAY` descriptor (e.g. from `win32-oleaut32-b`'s
+/// `SafeArrayAllocDescriptor` / `SafeArrayAllocData`).
+priv fn safe_array_is_usable(
+    state: ComShellState,
+    psa: u64,
+) -> bool needs { port_guest_mem.GuestMemSys, win32_rt_base.GuestIo } {
+    if psa == 0 || state.destroyed { return false }
+    if state.safearray_ptrs.contains(psa) { return true }
+    if !is_valid_guest_span(psa, SAFEARRAY_HEADER_SIZE) { return false }
+    let .Some(cdims) = guest_rd_u16(psa + SAFEARRAY_OFF_CDIMS) else { return false }
+    if cdims.to_u32() > SAFEARRAY_MAX_DIMS { return false }
+    let extra = if cdims > 1u16 { (cdims.to_u64() - 1u64) * 8u64 } else { 0u64 }
+    let .Some(need) = checked_add64(SAFEARRAY_HEADER_SIZE, extra) else { return false }
+    is_valid_guest_span(psa, need)
+}
+
 /// `SafeArrayLock(psa)` (ordinal `21`).
 pub fn safe_array_lock(
     state: ComShellState,
     psa: u64,
 ) -> i32 needs { port_guest_mem.GuestMemSys, win32_rt_base.GuestIo } {
-    if psa == 0 || state.destroyed || !state.safearray_ptrs.contains(psa) {
+    if !safe_array_is_usable(state, psa) {
         return E_INVALIDARG
     }
     let .Some(locks) = guest_rd_u32(psa + SAFEARRAY_OFF_CLOCKS) else { return E_INVALIDARG }
@@ -769,7 +791,7 @@ pub fn safe_array_unlock(
     state: ComShellState,
     psa: u64,
 ) -> i32 needs { port_guest_mem.GuestMemSys, win32_rt_base.GuestIo } {
-    if psa == 0 || state.destroyed || !state.safearray_ptrs.contains(psa) {
+    if !safe_array_is_usable(state, psa) {
         return E_INVALIDARG
     }
     let .Some(locks) = guest_rd_u32(psa + SAFEARRAY_OFF_CLOCKS) else { return E_INVALIDARG }
@@ -903,7 +925,7 @@ priv fn safe_array_copy_ptr(
     psa: u64,
 ) -> Result<u64, i32> needs { port_guest_mem.GuestMemSys, win32_rt_base.GuestIo } {
     if psa == 0 { return .Ok(0) }
-    if state.destroyed || !state.safearray_ptrs.contains(psa) {
+    if !safe_array_is_usable(state, psa) {
         return .Err(E_INVALIDARG)
     }
     let cdims = (guest_rd_u16(psa + SAFEARRAY_OFF_CDIMS) ?? 0u16).to_u32()
@@ -1044,6 +1066,14 @@ priv fn safe_array_elem_va(
     .Ok((elem_va, features, cb_elem.to_u64()))
 }
 
+/// Compute `(elem_va, features, cb_elements)` for a indexed `SAFEARRAY` slot.
+pub fn safe_array_elem_addr(
+    psa: u64,
+    rg_indices: u64,
+) -> Result<(u64, u16, u64), i32> needs { port_guest_mem.GuestMemSys, win32_rt_base.GuestIo } {
+    safe_array_elem_va(psa, rg_indices)
+}
+
 /// `SafeArrayPutElement(psa, rgIndices, pv)` (ordinal `26`).
 pub fn safe_array_put_element(
     mut state: ComShellState,
@@ -1051,7 +1081,7 @@ pub fn safe_array_put_element(
     rg_indices: u64,
     pv: u64,
 ) -> i32 needs { port_guest_mem.GuestMemSys, win32_rt_base.GuestIo } {
-    if psa == 0 || rg_indices == 0 || state.destroyed || !state.safearray_ptrs.contains(psa) {
+    if rg_indices == 0 || !safe_array_is_usable(state, psa) {
         return E_INVALIDARG
     }
     let lock_hr = safe_array_lock(state, psa)
@@ -1104,7 +1134,7 @@ pub fn safe_array_get_element(
     rg_indices: u64,
     pv: u64,
 ) -> i32 needs { port_guest_mem.GuestMemSys, win32_rt_base.GuestIo } {
-    if psa == 0 || rg_indices == 0 || pv == 0 || state.destroyed || !state.safearray_ptrs.contains(psa) {
+    if rg_indices == 0 || pv == 0 || !safe_array_is_usable(state, psa) {
         return E_INVALIDARG
     }
     let lock_hr = safe_array_lock(state, psa)

@@ -64,16 +64,12 @@ priv fn o32b_set_data_advise_source(
     if (qi_va & BAND_PREFIX_MASK) != BAND_PREFIX_VAL || slot_of(qi_va) != WOLE_GSLOT_OLE32_CORE {
         return
     }
-    provide { WaveOle32CoreHost(sh.share()) } {
-        sh.with { tbl =>
-            if tbl.claim<Vec<win32_ole32_core.Ole32CoreState>>(SLOT_OLE32_CORE, 0u64) is .Claimed { lease, value } {
-                if !value.is_empty() {
-                    win32_ole32_core.ole_set_data_advise_source(mut value[0u64], holder_va, data_obj_va)
-                }
-                tbl.release<Vec<win32_ole32_core.Ole32CoreState>>(SLOT_OLE32_CORE, move lease, move value)
-            }
-        }
+    let c_meta = new_lease_meta()
+    let c_ctx = LeaseCtx_ole32_core { sh: sh.share(), meta: c_meta.share(), timeout_ns: 0u64 }
+    provide { WaveOle32CoreHost(sh.share()), SlotLease_ole32_core(move c_ctx) } {
+        win32_ole32_core.ole_set_data_advise_source_unlocked(holder_va, data_obj_va)
     }
+    std.sync.Shared.release(move c_meta)
 }
 
 priv fn o32b_drag_set_default_cursor(

@@ -342,7 +342,9 @@ pub service Rpcrt4CoreHost default Rpcrt4CoreHost.Unavailable {
 
     // COM / OLEAUT bridge
     fn com_get_marshal_size_max(iid: UuidKey, obj: u64, ctx: u32) -> Result<u32, i32>
-    fn com_marshal_wdtp(obj: u64, iid: UuidKey, ctx: u32) -> Result<Vec<u8>, i32>
+    fn com_prepare_wdtp(obj: u64, iid: UuidKey, ctx: u32) -> Result<(u64, Vec<u8>), i32>
+    fn com_publish_wdtp(token: u64) -> Result<(), i32>
+    fn com_discard_wdtp(token: u64)
     fn com_unmarshal_wdtp(ctx: u32, wdtp_bytes: [u8], iid: UuidKey) -> Result<u64, i32>
     fn oleaut_inspect_type_info(info: u64, iid: UuidKey) -> Option<TypeInfoNativeSnapshot>
 }
@@ -427,7 +429,9 @@ pub layer Rpcrt4CoreHost.Unavailable: Rpcrt4CoreHost {
     fn transport_reallocate(_m: u64, _l: u32) -> Result<(), i32> { .Err(RPC_S_CANNOT_SUPPORT) }
     fn transport_receive(_m: u64) -> Result<(), i32> { .Err(RPC_S_CANNOT_SUPPORT) }
     fn com_get_marshal_size_max(_iid: UuidKey, _obj: u64, _ctx: u32) -> Result<u32, i32> { .Err(RPC_S_CANNOT_SUPPORT) }
-    fn com_marshal_wdtp(_obj: u64, _iid: UuidKey, _ctx: u32) -> Result<Vec<u8>, i32> { .Err(RPC_S_CANNOT_SUPPORT) }
+    fn com_prepare_wdtp(_obj: u64, _iid: UuidKey, _ctx: u32) -> Result<(u64, Vec<u8>), i32> { .Err(RPC_S_CANNOT_SUPPORT) }
+    fn com_publish_wdtp(_token: u64) -> Result<(), i32> { .Err(RPC_S_CANNOT_SUPPORT) }
+    fn com_discard_wdtp(_token: u64) {}
     fn com_unmarshal_wdtp(_ctx: u32, _wdtp: [u8], _iid: UuidKey) -> Result<u64, i32> { .Err(RPC_S_CANNOT_SUPPORT) }
     fn oleaut_inspect_type_info(_info: u64, _iid: UuidKey) -> Option<TypeInfoNativeSnapshot> { .None }
 }
@@ -760,6 +764,7 @@ pub struct Rpcrt4CoreState {
     // extended error info
     priv err_propagate: bool
     priv err_chains: Map<u64, Vec<ErrRecord>>
+    priv err_scopes: Map<u64, Vec<(bool, bool, Vec<ErrRecord>)>>
     priv err_enum_last: u64
     priv err_enums: Map<u64, ErrSnapshot>
 
@@ -831,6 +836,7 @@ pub fn Rpcrt4CoreState.new() -> Rpcrt4CoreState {
         ctx_srv_active: Map.new()
         err_propagate: false
         err_chains: Map.new()
+        err_scopes: Map.new()
         err_enum_last: 0u64
         err_enums: Map.new()
         etw_reg_handle: 0u64
@@ -933,6 +939,7 @@ pub fn Rpcrt4CoreState.destroy(mut st: Rpcrt4CoreState) needs { port_guest_mem.G
     st.ctx_srv_records = Map.new()
     st.ctx_srv_active = Map.new()
     st.err_chains = Map.new()
+    st.err_scopes = Map.new()
     st.err_enums = Map.new()
     st.etw_reg_handle = 0u64
     st.com_pending = []

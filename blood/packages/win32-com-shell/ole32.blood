@@ -845,11 +845,61 @@ pub fn prop_variant_clear_with_hooks(
     mut state: ComShellState,
     pvar: u64,
 ) -> i32 needs { port_guest_mem.GuestMemSys, win32_rt_base.GuestIo, ComShellHooks } {
-    let hr = prop_variant_clear_depth(mut state, pvar, 0u32)
+    prop_variant_clear_with_hooks_depth(mut state, pvar, 0u32)
+}
+
+priv fn prop_variant_clear_with_hooks_depth(
+    mut state: ComShellState,
+    pvar: u64,
+    depth: u32,
+) -> i32 needs { port_guest_mem.GuestMemSys, win32_rt_base.GuestIo, ComShellHooks } {
+    let hr = prop_variant_clear_depth(mut state, pvar, depth)
     if hr != E_NOTIMPL || pvar == 0 || !is_valid_guest_span(pvar, PROPVARIANT_SIZE) {
         return hr
     }
     let vt = guest_rd_u16(pvar) ?? VT_EMPTY
+    if (vt & VT_VECTOR) != 0u16 {
+        let elem_vt = vt & (VT_VECTOR ^ 0xFFFFu16)
+        let count = (guest_rd_u32(pvar + VARIANT_OFF_DATA) ?? 0u32).to_u64()
+        let elems_va = guest_rd_u64(pvar + 16) ?? 0u64
+        if count > 16_777_216u64 || (count > 0 && elems_va == 0) {
+            let _ = guest_zero(pvar, PROPVARIANT_SIZE)
+            return STG_E_INVALIDPARAMETER
+        }
+        if elem_vt == VT_UNKNOWN || elem_vt == VT_DISPATCH {
+            for i in 0u64..count {
+                if checked_add64(elems_va, i * 8) is .Some(slot) {
+                    let p = guest_rd_u64(slot) ?? 0u64
+                    if p != 0 {
+                        if p != state.imalloc_obj_va && !ComShellHooks.release_unknown(p) {
+                            return E_NOTIMPL
+                        }
+                        let _ = guest_wr_u64(slot, 0u64)
+                    }
+                }
+            }
+            co_task_mem_free(mut state, elems_va)
+            let _ = guest_zero(pvar, PROPVARIANT_SIZE)
+            return S_OK
+        }
+        if elem_vt == VT_VARIANT {
+            let declined = false
+            if depth < 16u32 {
+                for i in 0u64..count {
+                    if checked_add64(elems_va, i * PROPVARIANT_SIZE) is .Some(slot) {
+                        if prop_variant_clear_with_hooks_depth(mut state, slot, depth + 1u32) == E_NOTIMPL {
+                            declined = true
+                        }
+                    }
+                }
+            }
+            if declined { return E_NOTIMPL }
+            co_task_mem_free(mut state, elems_va)
+            let _ = guest_zero(pvar, PROPVARIANT_SIZE)
+            return S_OK
+        }
+        return hr
+    }
     if vt == VT_VERSIONED_STREAM {
         let vs = guest_rd_u64(pvar + VARIANT_OFF_DATA) ?? 0
         if vs != 0 && is_valid_guest_span(vs, 24) {
@@ -919,14 +969,30 @@ priv fn prop_variant_clear_depth(
             let _ = guest_zero(pvar, PROPVARIANT_SIZE)
             return S_OK
         }
-        if elem_vt == VT_VARIANT {
-            if depth < 16u32 {
-                for i in 0u64..count {
-                    if checked_add64(elems_va, i * PROPVARIANT_SIZE) is .Some(slot) {
-                        let _ = prop_variant_clear_depth(mut state, slot, depth + 1u32)
+        if elem_vt == VT_UNKNOWN || elem_vt == VT_DISPATCH {
+            for i in 0u64..count {
+                if checked_add64(elems_va, i * 8) is .Some(slot) {
+                    if (guest_rd_u64(slot) ?? 0u64) != 0 {
+                        return E_NOTIMPL
                     }
                 }
             }
+            co_task_mem_free(mut state, elems_va)
+            let _ = guest_zero(pvar, PROPVARIANT_SIZE)
+            return S_OK
+        }
+        if elem_vt == VT_VARIANT {
+            let needs_hooks = false
+            if depth < 16u32 {
+                for i in 0u64..count {
+                    if checked_add64(elems_va, i * PROPVARIANT_SIZE) is .Some(slot) {
+                        if prop_variant_clear_depth(mut state, slot, depth + 1u32) == E_NOTIMPL {
+                            needs_hooks = true
+                        }
+                    }
+                }
+            }
+            if needs_hooks { return E_NOTIMPL }
             co_task_mem_free(mut state, elems_va)
             let _ = guest_zero(pvar, PROPVARIANT_SIZE)
             return S_OK
