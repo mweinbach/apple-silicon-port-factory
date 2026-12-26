@@ -502,7 +502,7 @@ pub fn dispatch_by_id(
         )))
         EXP_D3D_DISASSEMBLE_10_EFFECT => .Some(hresult_to_rax(d3d_disassemble_10_effect(a.r8)))
         EXP_D3D_CREATE_FUNCTION_LINKING_GRAPH => .Some(hresult_to_rax(
-            d3d_create_function_linking_graph(a.rdx),
+            d3d_create_function_linking_graph_ex(mut state, low_u32(a.rcx), a.rdx),
         ))
         _ => .None
     }
@@ -677,10 +677,10 @@ pub fn dispatch_com_va(
     va: u64,
     a: Win64Args,
 ) -> Option<u64> needs { port_guest_mem.GuestMemSys } {
-    let .Some((iface, slot)) = decode_com_method_va(state.dispatch_base, state.dispatch_stride, va) else {
-        return .None
+    if decode_com_method_va(state.dispatch_base, state.dispatch_stride, va) is .Some((iface, slot)) {
+        return dispatch_com_method(mut state, iface, slot, a)
     }
-    dispatch_com_method(mut state, iface, slot, a)
+    dispatch_flg_va(mut state, state.dispatch_base, state.dispatch_stride, va, a)
 }
 
 /// Dispatch either a registered DLL export or a COM vtable method token at `va`
@@ -698,6 +698,9 @@ pub fn dispatch_va(
     }
     if decode_com_method_va(base, stride, va) is .Some((iface, slot)) {
         return dispatch_com_method(mut state, iface, slot, a)
+    }
+    if dispatch_flg_va(mut state, base, stride, va, a) is .Some(r) {
+        return .Some(r)
     }
     if state.dispatch_base != base || state.dispatch_stride != stride {
         return dispatch_com_va(mut state, va, a)

@@ -1,0 +1,590 @@
+// SPDX-License-Identifier: MIT OR Apache-2.0
+/// Clean-room MIT/Apache-2.0 `D3DCreateFunctionLinkingGraph`,
+/// `ID3D11FunctionLinkingGraph` (12 slots `0..=11`), `ID3D11LinkingNode`
+/// (3 slots `0..=2`), and graph-backed `ID3D11ModuleInstance` (13 slots `0..=12`)
+/// matching the Microsoft Learn `<d3d11shader.h>` / `<d3dcompiler.h>` ABI.
+namespace win32_d3dcompiler
+
+priv const COM_FLG_BASE_INDEX: u64 = 0x1F0
+priv const FLG_VTABLE_SLOTS: u64 = 12
+priv const COM_LNODE_BASE_INDEX: u64 = 0x200
+priv const LNODE_VTABLE_SLOTS: u64 = 3
+priv const COM_FLG_MI_BASE_INDEX: u64 = 0x208
+priv const FLG_MI_VTABLE_SLOTS: u64 = 13
+priv const FLG_COM_DISPATCH_END_INDEX: u64 = COM_FLG_MI_BASE_INDEX + FLG_MI_VTABLE_SLOTS
+
+priv const VTABLE_OFF_FLG: u64 = 0x4C0
+priv const VTABLE_OFF_LNODE: u64 = 0x520
+priv const VTABLE_OFF_FLG_MI: u64 = 0x540
+
+priv const KIND_FLG: u64 = 13
+priv const KIND_LNODE: u64 = 14
+priv const KIND_FLG_MI: u64 = 15
+
+priv const D3D11_PARAM_DESC_SIZE: u64 = 56
+priv const MAX_FLG_PARAMS: u64 = 256
+
+/// `IID_ID3D11FunctionLinkingGraph` (`{54133220-1CE8-43D3-8236-9855C5CEECFF}`).
+priv const IID_ID3D11FunctionLinkingGraph: port_bytes.Guid = port_bytes.Guid {
+    data1: 0x5413_3220, data2: 0x1CE8, data3: 0x43D3
+    data4: [0x82, 0x36, 0x98, 0x55, 0xC5, 0xCE, 0xEC, 0xFF]
+}
+
+/// `IID_ID3D11LinkingNode` (`{D80DD70C-8D2F-4751-94A1-03C79B3556DB}`).
+priv const IID_ID3D11LinkingNode: port_bytes.Guid = port_bytes.Guid {
+    data1: 0xD80D_D70C, data2: 0x8D2F, data3: 0x4751
+    data4: [0x94, 0xA1, 0x03, 0xC7, 0x9B, 0x35, 0x56, 0xDB]
+}
+
+priv struct FlgParam {
+    name: str
+    semantic: str
+    var_type: u32
+    var_class: u32
+    rows: u32
+    cols: u32
+    flags: u32
+}
+
+priv struct FlgEdge {
+    src_param: u32
+    src_swizzle: str
+    dst_param: u32
+    dst_swizzle: str
+    dst_mask: u8
+}
+
+priv struct FlgObj {
+    header_va: u64
+    refcount: u32
+    has_input: bool
+    has_output: bool
+    inputs: Vec<FlgParam>
+    outputs: Vec<FlgParam>
+    out_assigned: Vec<u8>
+    edges: Vec<FlgEdge>
+    last_error: str
+}
+
+@derive(Copy)
+priv struct LNodeObj {
+    header_va: u64
+    refcount: u32
+    graph_idx: u32
+    is_output: bool
+}
+
+priv struct FlgMiObj {
+    header_va: u64
+    refcount: u32
+    hlsl: str
+}
+
+@derive(Copy, Eq)
+priv enum FlgObjRef {
+    Graph(u32)
+    Node(u32)
+    ModInst(u32)
+}
+
+/// `IID_ID3D10ShaderReflection` (`{D40E20B6-F8F7-42AD-AB20-4BAF8F15DFAA}`).
+priv const IID_ID3D10ShaderReflection: port_bytes.Guid = port_bytes.Guid {
+    data1: 0xD40E_20B6, data2: 0xF8F7, data3: 0x42AD
+    data4: [0xAB, 0x20, 0x4B, 0xAF, 0x8F, 0x15, 0xDF, 0xAA]
+}
+
+priv const D3D10_SHADER_DESC_SIZE: u64 = 120
+priv const D3D10_SIGNATURE_PARAMETER_DESC_SIZE: u64 = 32
+
+priv fn d3d10_refl_key(slot: u32, gen: u32) -> u64 {
+    (slot.to_u64() << 32u32) | gen.to_u64()
+}
+
+priv struct FlgState {
+    graphs: Vec<Option<FlgObj>>
+    nodes: Vec<Option<LNodeObj>>
+    mod_insts: Vec<Option<FlgMiObj>>
+    objects: Map<u64, FlgObjRef>
+    d3d10_refl: Set<u64>
+}
+
+priv fn flg_state_new() -> FlgState {
+    FlgState {
+        graphs: Vec.new()
+        nodes: Vec.new()
+        mod_insts: Vec.new()
+        objects: Map.new()
+        d3d10_refl: Set.new()
+    }
+}
+
+priv fn flg_state_clear(mut s: FlgState) {
+    s.graphs.clear()
+    s.nodes.clear()
+    s.mod_insts.clear()
+    s.objects.clear()
+    s.d3d10_refl.clear()
+}
+
+priv fn populate_flg_vtables(
+    vtable_va: u64,
+    base: u64,
+    stride: u64,
+) needs { port_guest_mem.GuestMemSys } fails { port_guest_mem.MemError } {
+    for i in 0u64..FLG_VTABLE_SLOTS {
+        port_guest_mem.wr_u64(vtable_va + VTABLE_OFF_FLG + i * 8, base + (COM_FLG_BASE_INDEX + i) * stride)?
+    }
+    for i in 0u64..LNODE_VTABLE_SLOTS {
+        port_guest_mem.wr_u64(vtable_va + VTABLE_OFF_LNODE + i * 8, base + (COM_LNODE_BASE_INDEX + i) * stride)?
+    }
+    for i in 0u64..FLG_MI_VTABLE_SLOTS {
+        port_guest_mem.wr_u64(vtable_va + VTABLE_OFF_FLG_MI + i * 8, base + (COM_FLG_MI_BASE_INDEX + i) * stride)?
+    }
+}
+
+priv fn flg_alloc_hdr(mut state: D3DCompilerState, off: u64, kind: u64, idx: u32) -> Option<u64> needs {
+    port_guest_mem.GuestMemSys
+} {
+    if state.destroyed || state.vtable_page_va == 0 { return .None }
+    let .Ok(hdr) = try state.heap.alloc(win32_rt_base.HEAP_ZERO_MEMORY, COM_HEADER_SIZE) else {
+        return .None
+    }
+    let tag = encode_header_tag(kind, idx, 1u32)
+    if !guest_wr_u64(hdr, state.vtable_page_va + off) || !guest_wr_u64(hdr + 8, tag) {
+        let _ = (try state.heap.free(hdr)).is_ok()
+        return .None
+    }
+    .Some(hdr)
+}
+
+/// `D3DCreateFunctionLinkingGraph(uFlags, ppFunctionLinkingGraph)`.
+pub fn d3d_create_function_linking_graph_ex(
+    mut state: D3DCompilerState,
+    flags: u32,
+    pp_graph: u64,
+) -> i32 needs { port_guest_mem.GuestMemSys } {
+    if flags != 0u32 || pp_graph == 0 || !is_valid_guest_span(pp_graph, 8) {
+        return E_INVALIDARG
+    }
+    if state.destroyed { return E_FAIL }
+    let idx = state.flg.graphs.len().to_u32()
+    let .Some(hdr) = flg_alloc_hdr(mut state, VTABLE_OFF_FLG, KIND_FLG, idx) else {
+        return E_OUTOFMEMORY
+    }
+    state.flg.graphs.push(.Some(FlgObj {
+        header_va: hdr
+        refcount: 1u32
+        has_input: false
+        has_output: false
+        inputs: Vec.new()
+        outputs: Vec.new()
+        out_assigned: Vec.new()
+        edges: Vec.new()
+        last_error: ""
+    }))
+    state.flg.objects.insert(hdr, .Graph(idx))
+    let _ = guest_wr_u64(pp_graph, hdr)
+    S_OK
+}
+
+priv fn flg_release_graph(mut state: D3DCompilerState, gi: u64) -> u32 needs { port_guest_mem.GuestMemSys } {
+    if gi >= state.flg.graphs.len() { return 0u32 }
+    let .Ok(.Some(g)) = try state.flg.graphs.replace(gi, .None) else { return 0u32 }
+    if g.refcount > 1u32 {
+        g.refcount -= 1u32
+        let rc = g.refcount
+        let _ = (try state.flg.graphs.replace(gi, .Some(move g))).is_ok()
+        return rc
+    }
+    let _ = state.flg.objects.remove(g.header_va)
+    poison_and_free_header(mut state, g.header_va)
+    0u32
+}
+
+priv fn flg_read_params(va: u64, count: u32) -> Option<Vec<FlgParam>> needs { port_guest_mem.GuestMemSys } {
+    let n = count.to_u64()
+    if n == 0 || n > MAX_FLG_PARAMS || va == 0 { return .None }
+    let total = checked_mul64(n, D3D11_PARAM_DESC_SIZE)?
+    if !is_valid_guest_span(va, total) { return .None }
+    let out: Vec<FlgParam> = Vec.with_capacity(n)
+    for i in 0u64..n {
+        let p = va + i * D3D11_PARAM_DESC_SIZE
+        let name_va = guest_rd_u64(p)?
+        let sem_va = guest_rd_u64(p + 8)?
+        let name = if name_va != 0 {
+            (try win32_rt_base.read_cstr_u8(name_va, MAX_REFLECT_NAME_BYTES)).ok()?
+        } else {
+            "p$i"
+        }
+        let semantic = if sem_va != 0 {
+            (try win32_rt_base.read_cstr_u8(sem_va, MAX_REFLECT_NAME_BYTES)).ok()?
+        } else {
+            ""
+        }
+        let var_type = guest_rd_u32(p + 16)?
+        let var_class = guest_rd_u32(p + 20)?
+        let rows = guest_rd_u32(p + 24)?
+        let cols = guest_rd_u32(p + 28)?
+        let flags = guest_rd_u32(p + 36)?
+        if rows == 0 || cols == 0 || rows > 4 || cols > 4 { return .None }
+        out.push(FlgParam { name, semantic, var_type, var_class, rows, cols, flags })
+    }
+    .Some(move out)
+}
+
+priv fn flg_parse_swizzle(va: u64, default_cols: u32, unique_dst: bool) -> Option<(str, u8, u64)> needs {
+    port_guest_mem.GuestMemSys
+} {
+    let raw: str = if va == 0 {
+        match default_cols {
+            1u32 => "x"
+            2u32 => "xy"
+            3u32 => "xyz"
+            _ => "xyzw"
+        }
+    } else {
+        (try win32_rt_base.read_cstr_u8(va, 16)).ok()?
+    }
+    if raw.len() == 0 || raw.len() > 4 { return .None }
+    let norm = std.bytes.Bytes.with_capacity(raw.len())
+    let mask = 0u8
+    let seen_xyzw = false
+    let seen_rgba = false
+    for i in 0u64..raw.len() {
+        let ch = raw.byte(i)
+        let (c_out, bit): (u8, u8) = match ch {
+            'x' => { seen_xyzw = true; ('x', 1u8) }
+            'y' => { seen_xyzw = true; ('y', 2u8) }
+            'z' => { seen_xyzw = true; ('z', 4u8) }
+            'w' => { seen_xyzw = true; ('w', 8u8) }
+            'r' => { seen_rgba = true; ('x', 1u8) }
+            'g' => { seen_rgba = true; ('y', 2u8) }
+            'b' => { seen_rgba = true; ('z', 4u8) }
+            'a' => { seen_rgba = true; ('w', 8u8) }
+            _ => return .None
+        }
+        if unique_dst && (mask & bit) != 0u8 { return .None }
+        mask |= bit
+        norm.push_byte(c_out)
+    }
+    if seen_xyzw && seen_rgba { return .None }
+    let s = (try norm.to_str()).ok()?
+    let len = s.len()
+    .Some((move s, mask, len))
+}
+
+priv fn flg_type_str(p: FlgParam) -> str {
+    let base = match p.var_type {
+        1u32 => "bool"
+        2u32 => "int"
+        19u32 => "uint"
+        _ => "float"
+    }
+    if p.var_class == 0u32 || (p.rows == 1u32 && p.cols == 1u32) { return base }
+    if p.var_class == 1u32 || p.rows == 1u32 { return "$base${p.cols}" }
+    "$base${p.rows}x${p.cols}"
+}
+
+priv fn flg_format_hlsl(g: FlgObj) -> str {
+    let b = std.bytes.Bytes.new()
+    b.push_str("void main(\n")
+    let total = g.inputs.len() + g.outputs.len()
+    let em = 0u64
+    for i in 0u64..g.inputs.len() {
+        let p = g.inputs[i]
+        b.push_str("    in ${flg_type_str(p)} _${p.name}")
+        if !p.semantic.is_empty() { b.push_str(" : ${p.semantic}") }
+        em += 1u64
+        b.push_str(if em < total { ",\n" } else { "\n" })
+    }
+    for i in 0u64..g.outputs.len() {
+        let p = g.outputs[i]
+        b.push_str("    out ${flg_type_str(p)} _${p.name}")
+        if !p.semantic.is_empty() { b.push_str(" : ${p.semantic}") }
+        em += 1u64
+        b.push_str(if em < total { ",\n" } else { "\n" })
+    }
+    b.push_str(")\n{\n")
+    for i in 0u64..g.edges.len() {
+        let e = g.edges[i]
+        let sn = g.inputs[e.src_param.to_u64()].name
+        let dn = g.outputs[e.dst_param.to_u64()].name
+        b.push_str("    _$dn.${e.dst_swizzle} = _$sn.${e.src_swizzle};\n")
+    }
+    b.push_str("}\n")
+    (try b.to_str()).ok() ?? ""
+}
+
+priv fn flg_validate(g: FlgObj) -> Option<str> {
+    for i in 0u64..g.outputs.len() {
+        let cols = g.outputs[i].cols
+        let need: u8 = ((1u32 << cols) - 1u32).to_u8()
+        if (g.out_assigned[i] & need) != need {
+            return .Some("error: output parameter '${g.outputs[i].name}' is unassigned\n")
+        }
+    }
+    .None
+}
+
+priv fn flg_dispatch_graph(mut state: D3DCompilerState, slot: u64, a: Win64Args) -> u64 needs {
+    port_guest_mem.GuestMemSys
+} {
+    let this_va = a.rcx
+    let .Some(.Graph(g_idx)) = state.flg.objects.lookup(this_va) else { return hresult_to_rax(E_INVALIDARG) }
+    let gi = g_idx.to_u64()
+    if slot == 2u64 { return flg_release_graph(mut state, gi).to_u64() }
+    let .Ok(.Some(g)) = try state.flg.graphs.replace(gi, .None) else { return hresult_to_rax(E_INVALIDARG) }
+    if slot == 0u64 {
+        let hr = if a.r8 == 0 || !is_valid_guest_span(a.r8, 8) {
+            E_POINTER
+        } else {
+            let _ = guest_wr_u64(a.r8, 0)
+            match guest_read_guid(a.rdx) {
+                .Some(iid) if iid == IID_IUnknown || iid == IID_ID3D11FunctionLinkingGraph => {
+                    g.refcount += 1u32
+                    let _ = guest_wr_u64(a.r8, this_va)
+                    S_OK
+                }
+                .Some(_) => E_NOINTERFACE
+                .None => E_POINTER
+            }
+        }
+        let _ = (try state.flg.graphs.replace(gi, .Some(move g))).is_ok()
+        return hresult_to_rax(hr)
+    }
+    if slot == 1u64 {
+        g.refcount += 1u32
+        let rc = g.refcount.to_u64()
+        let _ = (try state.flg.graphs.replace(gi, .Some(move g))).is_ok()
+        return rc
+    }
+    if slot == 3u64 {
+        let pp_mi = a.rdx
+        let pp_err = a.r8
+        if pp_mi != 0 && is_valid_guest_span(pp_mi, 8) { let _ = guest_wr_u64(pp_mi, 0) }
+        zero_opt_out_ptr(pp_err)
+        if pp_mi == 0 || !is_valid_guest_span(pp_mi, 8) {
+            let _ = (try state.flg.graphs.replace(gi, .Some(move g))).is_ok()
+            return hresult_to_rax(E_INVALIDARG)
+        }
+        if flg_validate(g) is .Some(msg) {
+            g.last_error = msg.clone()
+            let _ = (try state.flg.graphs.replace(gi, .Some(move g))).is_ok()
+            if pp_err != 0 && is_valid_guest_span(pp_err, 8) {
+                let _ = return_cstr_blob(mut state, msg, pp_err)
+            }
+            return hresult_to_rax(E_FAIL)
+        }
+        let hlsl = flg_format_hlsl(g)
+        let _ = (try state.flg.graphs.replace(gi, .Some(move g))).is_ok()
+        let mi_idx = state.flg.mod_insts.len().to_u32()
+        let .Some(hdr) = flg_alloc_hdr(mut state, VTABLE_OFF_FLG_MI, KIND_FLG_MI, mi_idx) else {
+            return hresult_to_rax(E_OUTOFMEMORY)
+        }
+        state.flg.mod_insts.push(.Some(FlgMiObj { header_va: hdr, refcount: 1u32, hlsl }))
+        state.flg.objects.insert(hdr, .ModInst(mi_idx))
+        let _ = guest_wr_u64(pp_mi, hdr)
+        return hresult_to_rax(S_OK)
+    }
+    if slot == 4u64 || slot == 5u64 {
+        let is_out = slot == 5u64
+        let pp_node = a.r9
+        if pp_node == 0 || !is_valid_guest_span(pp_node, 8) || (if is_out { g.has_output } else { g.has_input }) {
+            let _ = (try state.flg.graphs.replace(gi, .Some(move g))).is_ok()
+            return hresult_to_rax(E_INVALIDARG)
+        }
+        let .Some(params) = flg_read_params(a.rdx, low_u32(a.r8)) else {
+            let _ = (try state.flg.graphs.replace(gi, .Some(move g))).is_ok()
+            return hresult_to_rax(E_INVALIDARG)
+        }
+        let n_idx = state.flg.nodes.len().to_u32()
+        let .Some(nhdr) = flg_alloc_hdr(mut state, VTABLE_OFF_LNODE, KIND_LNODE, n_idx) else {
+            let _ = (try state.flg.graphs.replace(gi, .Some(move g))).is_ok()
+            return hresult_to_rax(E_OUTOFMEMORY)
+        }
+        if is_out {
+            g.has_output = true
+            let assigned = Vec.filled(params.len(), 0u8)
+            g.outputs = move params
+            g.out_assigned = move assigned
+        } else {
+            g.has_input = true
+            g.inputs = move params
+        }
+        g.refcount += 1u32
+        let _ = (try state.flg.graphs.replace(gi, .Some(move g))).is_ok()
+        state.flg.nodes.push(.Some(LNodeObj { header_va: nhdr, refcount: 1u32, graph_idx: g_idx, is_output: is_out }))
+        state.flg.objects.insert(nhdr, .Node(n_idx))
+        let _ = guest_wr_u64(pp_node, nhdr)
+        return hresult_to_rax(S_OK)
+    }
+    if slot == 7u64 || slot == 8u64 {
+        let with_swiz = slot == 8u64
+        let src_va = a.rdx
+        let src_idx_i = low_u32(a.r8).cast_signed()
+        let src_sw_va = if with_swiz { a.r9 } else { 0u64 }
+        let dst_va = if with_swiz { a.try_arg(4) ?? 0u64 } else { a.r9 }
+        let dst_idx_i = low_u32(if with_swiz { a.try_arg(5) ?? 0u64 } else { a.try_arg(4) ?? 0u64 }).cast_signed()
+        let dst_sw_va = if with_swiz { a.try_arg(6) ?? 0u64 } else { 0u64 }
+        let hr = E_INVALIDARG
+        if src_idx_i >= 0i32 && dst_idx_i >= 0i32 {
+            let si = src_idx_i.to_u64()
+            let di = dst_idx_i.to_u64()
+            if state.flg.objects.lookup(src_va) is .Some(.Node(sni))
+                && state.flg.objects.lookup(dst_va) is .Some(.Node(dni))
+            {
+                if state.flg.nodes[sni.to_u64()] is .Some(sn) && state.flg.nodes[dni.to_u64()] is .Some(dn) {
+                    if sn.graph_idx == g_idx && dn.graph_idx == g_idx && !sn.is_output && dn.is_output
+                        && si < g.inputs.len() && di < g.outputs.len()
+                    {
+                        if flg_parse_swizzle(src_sw_va, g.inputs[si].cols, false) is .Some((ss, _, slen))
+                            && flg_parse_swizzle(dst_sw_va, g.outputs[di].cols, true) is .Some((ds, dmask, dlen))
+                        {
+                            if slen == dlen && (g.out_assigned[di] & dmask) == 0u8 {
+                                g.out_assigned[di] |= dmask
+                                g.edges.push(FlgEdge {
+                                    src_param: src_idx_i.cast_unsigned()
+                                    src_swizzle: ss
+                                    dst_param: dst_idx_i.cast_unsigned()
+                                    dst_swizzle: ds
+                                    dst_mask: dmask
+                                })
+                                hr = S_OK
+                            }
+                        }
+                    }
+                }
+            }
+        }
+        let _ = (try state.flg.graphs.replace(gi, .Some(move g))).is_ok()
+        return hresult_to_rax(hr)
+    }
+    if slot == 9u64 {
+        let pp_err = a.rdx
+        let msg = g.last_error.clone()
+        let _ = (try state.flg.graphs.replace(gi, .Some(move g))).is_ok()
+        if !init_req_out_ptr(pp_err) { return hresult_to_rax(E_INVALIDARG) }
+        if msg.is_empty() { return hresult_to_rax(S_OK) }
+        return hresult_to_rax(return_cstr_blob(mut state, msg, pp_err))
+    }
+    if slot == 10u64 {
+        let flags = low_u32(a.rdx)
+        let pp_buf = a.r8
+        if flags != 0u32 || pp_buf == 0 || !is_valid_guest_span(pp_buf, 8) {
+            let _ = (try state.flg.graphs.replace(gi, .Some(move g))).is_ok()
+            return hresult_to_rax(E_INVALIDARG)
+        }
+        let hlsl = flg_format_hlsl(g)
+        let _ = (try state.flg.graphs.replace(gi, .Some(move g))).is_ok()
+        return hresult_to_rax(return_cstr_blob(mut state, hlsl, pp_buf))
+    }
+    let _ = (try state.flg.graphs.replace(gi, .Some(move g))).is_ok()
+    hresult_to_rax(E_NOTIMPL)
+}
+
+priv fn flg_dispatch_node(mut state: D3DCompilerState, slot: u64, a: Win64Args) -> u64 needs {
+    port_guest_mem.GuestMemSys
+} {
+    let this_va = a.rcx
+    let .Some(.Node(ni_u)) = state.flg.objects.lookup(this_va) else { return hresult_to_rax(E_INVALIDARG) }
+    let ni = ni_u.to_u64()
+    let .Some(nd) = state.flg.nodes[ni] else { return hresult_to_rax(E_INVALIDARG) }
+    if slot == 0u64 {
+        if a.r8 == 0 || !is_valid_guest_span(a.r8, 8) { return hresult_to_rax(E_POINTER) }
+        let _ = guest_wr_u64(a.r8, 0)
+        if guest_read_guid(a.rdx) is .Some(iid) && (iid == IID_IUnknown || iid == IID_ID3D11LinkingNode) {
+            nd.refcount += 1u32
+            state.flg.nodes[ni] = .Some(nd)
+            let _ = guest_wr_u64(a.r8, this_va)
+            return hresult_to_rax(S_OK)
+        }
+        return hresult_to_rax(E_NOINTERFACE)
+    }
+    if slot == 1u64 {
+        nd.refcount += 1u32
+        state.flg.nodes[ni] = .Some(nd)
+        return nd.refcount.to_u64()
+    }
+    if slot == 2u64 {
+        if nd.refcount > 1u32 {
+            nd.refcount -= 1u32
+            state.flg.nodes[ni] = .Some(nd)
+            return nd.refcount.to_u64()
+        }
+        state.flg.nodes[ni] = .None
+        let _ = state.flg.objects.remove(this_va)
+        poison_and_free_header(mut state, this_va)
+        let _ = flg_release_graph(mut state, nd.graph_idx.to_u64())
+        return 0u64
+    }
+    hresult_to_rax(E_NOTIMPL)
+}
+
+priv fn flg_dispatch_mi(mut state: D3DCompilerState, slot: u64, a: Win64Args) -> u64 needs {
+    port_guest_mem.GuestMemSys
+} {
+    let this_va = a.rcx
+    let .Some(.ModInst(mi_u)) = state.flg.objects.lookup(this_va) else { return hresult_to_rax(E_INVALIDARG) }
+    let mi = mi_u.to_u64()
+    if slot == 2u64 {
+        let .Ok(.Some(obj)) = try state.flg.mod_insts.replace(mi, .None) else { return 0u64 }
+        if obj.refcount > 1u32 {
+            obj.refcount -= 1u32
+            let rc = obj.refcount.to_u64()
+            let _ = (try state.flg.mod_insts.replace(mi, .Some(move obj))).is_ok()
+            return rc
+        }
+        let _ = state.flg.objects.remove(this_va)
+        poison_and_free_header(mut state, this_va)
+        return 0u64
+    }
+    let .Ok(.Some(obj)) = try state.flg.mod_insts.replace(mi, .None) else { return hresult_to_rax(E_INVALIDARG) }
+    let res = match slot {
+        0u64 => {
+            if a.r8 == 0 || !is_valid_guest_span(a.r8, 8) {
+                hresult_to_rax(E_POINTER)
+            } else {
+                let _ = guest_wr_u64(a.r8, 0)
+                if guest_read_guid(a.rdx) is .Some(iid) && (iid == IID_IUnknown || iid == IID_ID3D11ModuleInstance) {
+                    obj.refcount += 1u32
+                    let _ = guest_wr_u64(a.r8, this_va)
+                    hresult_to_rax(S_OK)
+                } else {
+                    hresult_to_rax(E_NOINTERFACE)
+                }
+            }
+        }
+        1u64 => { obj.refcount += 1u32; obj.refcount.to_u64() }
+        3u64 => {
+            let cb_off = low_u32(a.r9)
+            hresult_to_rax(if cb_off != 0u32 { E_FAIL } else { S_FALSE })
+        }
+        4u64 | 5u64 | 6u64 | 7u64 | 8u64 | 9u64 | 10u64 | 11u64 | 12u64 => hresult_to_rax(S_FALSE)
+        _ => hresult_to_rax(E_NOTIMPL)
+    }
+    let _ = (try state.flg.mod_insts.replace(mi, .Some(move obj))).is_ok()
+    res
+}
+
+priv fn dispatch_flg_va(
+    mut state: D3DCompilerState,
+    base: u64,
+    stride: u64,
+    va: u64,
+    a: Win64Args,
+) -> Option<u64> needs { port_guest_mem.GuestMemSys } {
+    if base == 0 || stride == 0 || va < base { return .None }
+    let delta = va - base
+    if (delta % stride) != 0 { return .None }
+    let idx = delta / stride
+    if idx >= COM_FLG_BASE_INDEX && idx < COM_FLG_BASE_INDEX + FLG_VTABLE_SLOTS {
+        return .Some(flg_dispatch_graph(mut state, idx - COM_FLG_BASE_INDEX, a))
+    }
+    if idx >= COM_LNODE_BASE_INDEX && idx < COM_LNODE_BASE_INDEX + LNODE_VTABLE_SLOTS {
+        return .Some(flg_dispatch_node(mut state, idx - COM_LNODE_BASE_INDEX, a))
+    }
+    if idx >= COM_FLG_MI_BASE_INDEX && idx < COM_FLG_MI_BASE_INDEX + FLG_MI_VTABLE_SLOTS {
+        return .Some(flg_dispatch_mi(mut state, idx - COM_FLG_MI_BASE_INDEX, a))
+    }
+    .None
+}

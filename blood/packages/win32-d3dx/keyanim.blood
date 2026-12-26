@@ -710,6 +710,7 @@ priv fn dispatch_keyanim_slot(
 }
 
 priv fn keyanim_is_live(state: D3dxState, va: u64) -> bool {
+    if comp_anim_is_live(state, va) { return true }
     let .Some(.KeyAnim(idx)) = state.ext.ext_objects.lookup(va) else { return false }
     let i = idx.to_u64()
     if i >= state.ext.keyanims.len() { return false }
@@ -720,14 +721,23 @@ priv fn keyanim_is_live(state: D3dxState, va: u64) -> bool {
 }
 
 priv fn keyanim_add_ref(mut state: D3dxState, va: u64) needs { port_guest_mem.GuestMemSys } {
+    if comp_anim_is_live(state, va) {
+        let _ = dispatch_comp_anim_slot(mut state, 1u64, Win64Args.from_host_call(va, 0u64, 0u64, 0u64, 0u64))
+        return
+    }
     let _ = dispatch_keyanim_slot(mut state, 1u64, Win64Args.from_host_call(va, 0u64, 0u64, 0u64, 0u64))
 }
 
 priv fn keyanim_release(mut state: D3dxState, va: u64) needs { port_guest_mem.GuestMemSys } {
+    if comp_anim_is_live(state, va) {
+        let _ = dispatch_comp_anim_slot(mut state, 2u64, Win64Args.from_host_call(va, 0u64, 0u64, 0u64, 0u64))
+        return
+    }
     let _ = dispatch_keyanim_slot(mut state, 2u64, Win64Args.from_host_call(va, 0u64, 0u64, 0u64, 0u64))
 }
 
 priv fn keyanim_matches_name(state: D3dxState, va: u64, want: [u8]) -> bool needs { port_guest_mem.GuestMemSys } {
+    if comp_anim_is_live(state, va) { return comp_anim_matches_name(state, va, want) }
     let .Some(.KeyAnim(idx)) = state.ext.ext_objects.lookup(va) else { return false }
     let .Some(.Some(obj)) = state.ext.keyanims.get_view(idx.to_u64()) else { return false }
     if obj.name_va == 0u64 { return want.is_empty() }
@@ -758,6 +768,11 @@ priv fn keyanim_eval_output(
 }
 
 priv fn keyanim_has_callback_between(state: D3dxState, va: u64, pos0: f64, pos1: f64) -> bool {
+    if comp_anim_is_live(state, va) {
+        let tmp: Vec<PendingAnimCb> = Vec.new()
+        comp_anim_collect_callbacks(state, va, pos0 - 1.0e-12, pos1, 0.0, 1.0, 0u32, mut tmp)
+        return !tmp.is_empty()
+    }
     let .Some(.KeyAnim(idx)) = state.ext.ext_objects.lookup(va) else { return false }
     let .Some(.Some(obj)) = state.ext.keyanims.get_view(idx.to_u64()) else { return false }
     if obj.callbacks.is_empty() || obj.ticks_per_sec <= 0.0 || pos1 < pos0 { return false }
@@ -798,6 +813,10 @@ priv fn keyanim_collect_callbacks(
     track: u32,
     mut out: Vec<PendingAnimCb>,
 ) {
+    if comp_anim_is_live(state, va) {
+        comp_anim_collect_callbacks(state, va, pos0, pos1, t_seg_start, t_seg_end, track, mut out)
+        return
+    }
     let .Some(.KeyAnim(idx)) = state.ext.ext_objects.lookup(va) else { return }
     let .Some(.Some(obj)) = state.ext.keyanims.get_view(idx.to_u64()) else { return }
     if obj.callbacks.is_empty() || obj.ticks_per_sec <= 0.0 || pos1 <= pos0 { return }

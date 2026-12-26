@@ -239,7 +239,7 @@ pub fn d3d_load_module_ex(
     src_size: u64,
     pp_module: u64,
 ) -> i32 needs { port_guest_mem.GuestMemSys } {
-    if !init_req_out_ptr(pp_module) {
+    if pp_module == 0 || !is_valid_guest_span(pp_module, 8) {
         return E_INVALIDARG
     }
     if state.destroyed {
@@ -247,11 +247,14 @@ pub fn d3d_load_module_ex(
     }
     let src = match read_required_src(src_va, src_size) {
         .Ok(b) => move b
-        .Err(hr) => return hr
+        .Err(hr) => {
+            let _ = guest_wr_u64(pp_module, 0)
+            return hr
+        }
     }
     let parsed = match (try hlsl_dxbc.ShaderModule.parse(src.view_of())) {
         .Ok(m) => move m
-        .Err(e) => return map_link_err_hr(e)
+        .Err(_) => return E_FAIL
     }
     let .Some((slot_idx, gen)) = alloc_module_slot(mut state) else {
         return E_OUTOFMEMORY

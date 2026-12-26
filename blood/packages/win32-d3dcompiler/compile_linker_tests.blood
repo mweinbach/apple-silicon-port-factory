@@ -170,9 +170,13 @@ test "preprocess disassemble trace offsets file io debug helpers and 6 new expor
             == .Some(hresult_to_rax(E_NOTIMPL))
         assert port_guest_mem.GuestMemSys.rd_u64(pp_dis) == 0u64
         port_guest_mem.GuestMemSys.wr_u64(pp_dis, POISON_U64)
+        assert dispatch_export(mut state, "D3DCreateFunctionLinkingGraph", Win64Args.from_host_call(1, pp_dis, 0, 0, 0))
+            == .Some(hresult_to_rax(E_INVALIDARG))
+        assert port_guest_mem.GuestMemSys.rd_u64(pp_dis) == POISON_U64
         assert dispatch_export(mut state, "D3DCreateFunctionLinkingGraph", Win64Args.from_host_call(0, pp_dis, 0, 0, 0))
-            == .Some(hresult_to_rax(E_NOTIMPL))
-        assert port_guest_mem.GuestMemSys.rd_u64(pp_dis) == 0u64
+            == .Some(hresult_to_rax(S_OK))
+        let flg_va = port_guest_mem.GuestMemSys.rd_u64(pp_dis)
+        assert flg_va != 0u64 && call_vtable_stack(mut state, flg_va, 2, 0, 0, 0, 0) == 0u64
         port_guest_mem.GuestMemSys.wr_u64(pp_dis, POISON_U64)
         port_guest_mem.GuestMemSys.wr_u64(rsp + 0x20 + 2 * 8, pp_dis)
         assert dispatch_export(mut state, "D3DDisassemble11Trace", Win64Args.from_host_call(0, 0, 0, 0, rsp))

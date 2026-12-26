@@ -64,7 +64,7 @@ priv fn d3dx_put_buffer_unlocked(
 
 priv fn pe_module_base(hmod: u64) -> Option<u64> needs { port_guest_mem.GuestMemSys } {
     let base = if hmod != 0u64 {
-        hmod
+        hmod & 0xFFFF_FFFF_FFFF_FFFCu64
     } else {
         let teb = win32_rt_base.tls_get_teb()
         if teb == 0u64 { return .None }
@@ -1304,6 +1304,31 @@ priv fn d3dx9_filter_texture_unlocked(a: Win64Args) -> i32 needs { port_guest_me
             let _ = d3dx_call_com(ds, 2u64, empty)
             let _ = d3dx_call_com(ss, 2u64, empty)
             if hr < 0i32 { return hr }
+        }
+        return S_OK
+    }
+    if rtype == D3DRTYPE_CUBETEXTURE {
+        for face in 0u64..6u64 {
+            for m in src_lvl.to_u64()..(levels.to_u64() - 1u64) {
+                d3dx_wr_u64_unchecked(sc.0, 0u64)
+                d3dx_wr_u64_unchecked(sc.0 + 8u64, 0u64)
+                let h1 = d3dx_call_com_hr(tex, CUBE_SLOT_GET_SURFACE, [face, m, sc.0]) ?? E_FAIL
+                if h1 < 0i32 { return h1 }
+                let h2 = d3dx_call_com_hr(tex, CUBE_SLOT_GET_SURFACE, [face, m + 1u64, sc.0 + 8u64]) ?? E_FAIL
+                let ss = d3dx_rd_u64_unchecked(sc.0)
+                if h2 < 0i32 {
+                    let _ = d3dx_call_com(ss, 2u64, empty)
+                    return h2
+                }
+                let ds = d3dx_rd_u64_unchecked(sc.0 + 8u64)
+                let hr = match capture_surface_bgra(ss, 0u64) {
+                    .Ok((sw, sh, bgra)) => upload_bgra_to_surface(ds, 0u64, bgra.view_of(), sw, sh, f, 0u32)
+                    .Err(e) => e
+                }
+                let _ = d3dx_call_com(ds, 2u64, empty)
+                let _ = d3dx_call_com(ss, 2u64, empty)
+                if hr < 0i32 { return hr }
+            }
         }
         return S_OK
     }

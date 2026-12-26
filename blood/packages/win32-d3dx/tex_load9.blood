@@ -1,0 +1,268 @@
+// SPDX-License-Identifier: MIT OR Apache-2.0
+/// Clean-room MIT/Apache-2.0 D3DX9 texture creation from memory, file, and
+/// PE32+ resource (`D3DXCreate{,Cube,Volume}TextureFrom{FileInMemory,FileA,FileW,
+/// ResourceA,ResourceW}{,Ex}`, `d3dx9tex.h`).
+namespace win32_d3dx
+
+priv const D3D9_DEV_CREATE_TEX: u64 = 23u64
+priv const D3D9_DEV_CREATE_VOL_TEX: u64 = 24u64
+priv const D3D9_DEV_CREATE_CUBE_TEX: u64 = 25u64
+priv const CUBE_SLOT_GET_SURFACE: u64 = 18u64
+priv const D3DPOOL_MANAGED_U32: u32 = 1u32
+priv const D3DX_DEFAULT_NONPOW2_U32: u32 = 0xFFFF_FFFEu32
+
+priv fn is_plausible_guest_ptr(va: u64) -> bool {
+    va >= 0x1_0000u64
+}
+
+priv fn safe_probe_read_ptr(va: u64, len: u64) -> bool needs { port_guest_mem.GuestMemSys } {
+    if !is_plausible_guest_ptr(va) || !is_valid_guest_span(va, len) { return false }
+    if len == 0u64 { return true }
+    (try port_guest_mem.probe_ld8(va)).is_ok()
+}
+
+priv fn mip_dim(v: u32, lvl: u32) -> u32 {
+    if lvl >= 31u32 { return 1u32 }
+    let s = v >> lvl
+    if s == 0u32 { 1u32 } else { s }
+}
+
+priv fn decode_dds_subresources(bytes: [u8]) -> Option<(ParsedImageInfo, Vec<Vec<u8>>)> {
+    let .Ok(info) = try parse_image_info(bytes) else { return .None }
+    let w = info.width
+    let h = info.height
+    let d = std.num.max(1u32, info.depth)
+    let mips = std.num.max(1u32, info.mip_levels)
+    let faces: u32 = if info.resource_type == D3DRTYPE_CUBETEXTURE { 6u32 } else { 1u32 }
+    if w == 0u32 || h == 0u32 || w > MAX_TEX_DIM || h > MAX_TEX_DIM || d > 2048u32 || mips > 16u32 {
+        return .None
+    }
+    let fourcc = std.bytes.load_u32_le(bytes, 84u64)
+    let pf_flags = std.bytes.load_u32_le(bytes, 80u64)
+    let pos = if (pf_flags & DDPF_FOURCC) != 0u32 && fourcc == FOURCC_DX10 { 148u64 } else { 128u64 }
+    let is_rgba = info.d3d9_format == D3DFMT_A8B8G8R8 || info.d3d9_format == D3DFMT_X8B8G8R8
+        || info.dxgi_format == DXGI_FORMAT_R8G8B8A8_UNORM
+    let subs: Vec<Vec<u8>> = Vec.with_capacity((faces * mips).to_u64())
+    for _ in 0u32..faces {
+        for m in 0u32..mips {
+            let mw = mip_dim(w, m).to_u64()
+            let mh = mip_dim(h, m).to_u64()
+            let md = if info.resource_type == D3DRTYPE_VOLUMETEXTURE { mip_dim(d, m).to_u64() } else { 1u64 }
+            let total = checked_mul64(checked_mul64(mw, mh)?, md)?
+            let need = checked_mul64(total, 4u64)?
+            if pos + need > bytes.len() { return .None }
+            let out = Vec.zeroed_u8(need)
+            for i in 0u64..total {
+                let si = pos + i * 4u64
+                let di = i * 4u64
+                if is_rgba {
+                    out[di] = bytes[si + 2u64]
+                    out[di + 1u64] = bytes[si + 1u64]
+                    out[di + 2u64] = bytes[si]
+                    out[di + 3u64] = bytes[si + 3u64]
+                } else {
+                    out[di] = bytes[si]
+                    out[di + 1u64] = bytes[si + 1u64]
+                    out[di + 2u64] = bytes[si + 2u64]
+                    out[di + 3u64] = if info.d3d9_format == D3DFMT_X8R8G8B8 { 255u8 } else { bytes[si + 3u64] }
+                }
+            }
+            pos += need
+            subs.push(move out)
+        }
+    }
+    .Some((info, move subs))
+}
+
+priv fn decode_all_subresources(bytes: [u8], is_dib: bool) -> Option<(ParsedImageInfo, Vec<Vec<u8>>)> {
+    if !is_dib && bytes.len() >= 128u64 && std.bytes.load_u32_le(bytes, 0u64) == DDS_MAGIC {
+        return decode_dds_subresources(bytes)
+    }
+    let img = decode_image_bytes(bytes, is_dib)?
+    let info = decoded_to_parsed(img)
+    let subs: Vec<Vec<u8>> = [move img.bgra]
+    .Some((info, move subs))
+}
+
+priv fn d3dx9_create_tex_from_bytes(
+    dev: u64,
+    rtype: u32,
+    bytes: [u8],
+    is_dib: bool,
+    w_in: u32,
+    h_in: u32,
+    d_in: u32,
+    mips_in: u32,
+    usage_in: u32,
+    fmt_in: u32,
+    pool: u32,
+    filter: u32,
+    mip_filter: u32,
+    ckey: u32,
+    info_va: u64,
+    pp_tex: u64,
+) -> i32 needs { port_guest_mem.GuestMemSys, D3dxHost } {
+    if dev == 0u64 || pp_tex == 0u64 || !is_valid_guest_span(pp_tex, 8u64) {
+        return D3DERR_INVALIDCALL
+    }
+    if !valid_d3dx_filter(filter) || !valid_d3dx_filter(mip_filter) {
+        return D3DERR_INVALIDCALL
+    }
+    let .Some((info, subs)) = decode_all_subresources(bytes, is_dib) else {
+        return D3DXERR_INVALIDDATA
+    }
+    let want_w = if w_in == 0u32 || w_in == D3DX_DEFAULT_U32 || w_in == D3DX_DEFAULT_NONPOW2_U32 { info.width } else { w_in }
+    let want_h = if h_in == 0u32 || h_in == D3DX_DEFAULT_U32 || h_in == D3DX_DEFAULT_NONPOW2_U32 { info.height } else { h_in }
+    let want_d = if d_in == 0u32 || d_in == D3DX_DEFAULT_U32 || d_in == D3DX_DEFAULT_NONPOW2_U32 { std.num.max(1u32, info.depth) } else { d_in }
+    let req_mips = if mips_in == D3DX_DEFAULT_U32 { 0u32 } else { mips_in }
+    let usage = if usage_in == D3DX_DEFAULT_U32 { 0u32 } else { usage_in }
+    let req_fmt = if fmt_in == D3DFMT_UNKNOWN || fmt_in == D3DX_DEFAULT_U32 { info.d3d9_format } else { fmt_in }
+    let (rw, rh, rd, rmips, rfmt) = match check_tex_req_inner(dev, rtype, want_w, want_h, want_d, req_mips, usage, req_fmt, pool) {
+        .Ok(v) => v
+        .Err(hr) => return hr
+    }
+    let .Some(sc) = d3dx_scratch_alloc(64u64) else { return E_OUTOFMEMORY }
+    defer d3dx_scratch_free(sc)
+    d3dx_wr_u64_unchecked(sc.0, 0u64)
+    let chr = if rtype == D3DRTYPE_TEXTURE {
+        let args: [u64; 8] = [rw.to_u64(), rh.to_u64(), rmips.to_u64(), usage.to_u64(), rfmt.to_u64(), pool.to_u64(), sc.0, 0u64]
+        d3dx_call_com_hr(dev, D3D9_DEV_CREATE_TEX, args) ?? E_FAIL
+    } else if rtype == D3DRTYPE_CUBETEXTURE {
+        let args: [u64; 7] = [rw.to_u64(), rmips.to_u64(), usage.to_u64(), rfmt.to_u64(), pool.to_u64(), sc.0, 0u64]
+        d3dx_call_com_hr(dev, D3D9_DEV_CREATE_CUBE_TEX, args) ?? E_FAIL
+    } else {
+        let args: [u64; 9] = [rw.to_u64(), rh.to_u64(), rd.to_u64(), rmips.to_u64(), usage.to_u64(), rfmt.to_u64(), pool.to_u64(), sc.0, 0u64]
+        d3dx_call_com_hr(dev, D3D9_DEV_CREATE_VOL_TEX, args) ?? E_FAIL
+    }
+    if chr < 0i32 { return chr }
+    let tex = d3dx_rd_u64_unchecked(sc.0)
+    if tex == 0u64 { return E_FAIL }
+    let empty: [u64; 0] = []
+    let src_mips = std.num.max(1u32, info.mip_levels)
+    let src_faces: u32 = if info.resource_type == D3DRTYPE_CUBETEXTURE { 6u32 } else { 1u32 }
+    let copy_mips = std.num.min(src_mips, rmips)
+    let f_use = if filter == D3DX_DEFAULT_U32 { D3DX_FILTER_TRIANGLE } else { filter }
+    let mf_use = if mip_filter == D3DX_DEFAULT_U32 { D3DX_FILTER_BOX } else { mip_filter }
+    let hr = S_OK
+    if rtype == D3DRTYPE_TEXTURE {
+        for m in 0u32..copy_mips {
+            d3dx_wr_u64_unchecked(sc.0 + 8u64, 0u64)
+            let ghr = d3dx_call_com_hr(tex, TEX_SLOT_GET_SURFACE_LEVEL, [m.to_u64(), sc.0 + 8u64]) ?? E_FAIL
+            if ghr < 0i32 { hr = ghr; break }
+            let surf = d3dx_rd_u64_unchecked(sc.0 + 8u64)
+            let uhr = upload_bgra_to_surface(surf, 0u64, subs[m.to_u64()].view_of(), mip_dim(info.width, m), mip_dim(info.height, m), f_use, ckey)
+            let _ = d3dx_call_com(surf, 2u64, empty)
+            if uhr < 0i32 { hr = uhr; break }
+        }
+    } else if rtype == D3DRTYPE_CUBETEXTURE {
+        for face in 0u32..6u32 {
+            let sf = if face < src_faces { face } else { 0u32 }
+            for m in 0u32..copy_mips {
+                d3dx_wr_u64_unchecked(sc.0 + 8u64, 0u64)
+                let ghr = d3dx_call_com_hr(tex, CUBE_SLOT_GET_SURFACE, [face.to_u64(), m.to_u64(), sc.0 + 8u64]) ?? E_FAIL
+                if ghr < 0i32 { hr = ghr; break }
+                let surf = d3dx_rd_u64_unchecked(sc.0 + 8u64)
+                let si = (sf * src_mips + m).to_u64()
+                let uhr = upload_bgra_to_surface(surf, 0u64, subs[si].view_of(), mip_dim(info.width, m), mip_dim(info.height, m), f_use, ckey)
+                let _ = d3dx_call_com(surf, 2u64, empty)
+                if uhr < 0i32 { hr = uhr; break }
+            }
+            if hr < 0i32 { break }
+        }
+    } else {
+        for m in 0u32..copy_mips {
+            d3dx_wr_u64_unchecked(sc.0 + 8u64, 0u64)
+            let ghr = d3dx_call_com_hr(tex, VTEX_SLOT_GET_LEVEL, [m.to_u64(), sc.0 + 8u64]) ?? E_FAIL
+            if ghr < 0i32 { hr = ghr; break }
+            let vol = d3dx_rd_u64_unchecked(sc.0 + 8u64)
+            let uhr = upload_bgra_to_volume(vol, 0u64, subs[m.to_u64()].view_of(), mip_dim(info.width, m), mip_dim(info.height, m), mip_dim(std.num.max(1u32, info.depth), m), f_use, ckey)
+            let _ = d3dx_call_com(vol, 2u64, empty)
+            if uhr < 0i32 { hr = uhr; break }
+        }
+    }
+    if hr == S_OK && rmips > copy_mips {
+        let fa = Win64Args.from_host_call(tex, 0u64, (copy_mips - 1u32).to_u64(), mf_use.to_u64(), 0u64)
+        hr = d3dx9_filter_texture_unlocked(fa)
+    }
+    if hr < 0i32 {
+        let _ = d3dx_call_com(tex, 2u64, empty)
+        let _ = guest_wr_u64(pp_tex, 0u64)
+        return hr
+    }
+    if info_va != 0u64 {
+        let _ = write_d3dx9_image_info(info_va, info)
+    }
+    let _ = guest_wr_u64(pp_tex, tex)
+    S_OK
+}
+
+priv fn d3dx9_read_source_bytes_unlocked(
+    kind: u32, // 0=mem, 1=fileA, 2=fileW, 3=resA, 4=resW
+    a: Win64Args,
+) -> Result<(Vec<u8>, bool, u64), i32> needs { port_guest_mem.GuestMemSys, std.sys.Fs, D3dxStateLease } {
+    if kind == 0u32 {
+        let data_va = a.rdx
+        let sz = low_u32(a.r8).to_u64()
+        if data_va == 0u64 || sz == 0u64 { return .Err(D3DERR_INVALIDCALL) }
+        if !safe_probe_read_ptr(data_va, sz) { return .Err(D3DERR_INVALIDCALL) }
+        let .Some(b) = guest_read_vec(data_va, sz, MAX_IMAGE_FILE_HEADER_BYTES) else { return .Err(D3DERR_INVALIDCALL) }
+        return .Ok((move b, false, 3u64))
+    }
+    if kind == 1u32 || kind == 2u32 {
+        let path_va = a.rdx
+        if path_va == 0u64 { return .Err(D3DERR_INVALIDCALL) }
+        let .Some(wp) = read_guest_path(path_va, kind == 2u32) else { return .Err(D3DXERR_INVALIDDATA) }
+        let .Some(st) = D3dxStateLease.take() else { return .Err(E_FAIL) }
+        let opt = read_vfs_image_bytes(st, wp)
+        D3dxStateLease.put(move st)
+        let .Some(b) = opt else { return .Err(D3DXERR_INVALIDDATA) }
+        return .Ok((move b, false, 2u64))
+    }
+    let hmod = a.rdx
+    let name_va = a.r8
+    if name_va == 0u64 { return .Err(D3DERR_INVALIDCALL) }
+    let .Some((b, is_dib)) = load_d3dx_resource_bytes(hmod, name_va, kind == 4u32) else { return .Err(D3DXERR_INVALIDDATA) }
+    .Ok((move b, is_dib, 3u64))
+}
+
+priv fn d3dx9_load_tex_ex_unlocked(
+    a: Win64Args,
+    rtype: u32,
+    src_kind: u32,
+    is_ex: bool,
+) -> D3dxUnlockedResult needs { port_guest_mem.GuestMemSys, std.sys.Fs, D3dxHost, D3dxStateLease } {
+    let dev = a.rcx
+    let (bytes, is_dib, next_idx) = match d3dx9_read_source_bytes_unlocked(src_kind, a) {
+        .Ok(v) => move v
+        .Err(hr) => return .Handled(DispatchResult.ok_hr(hr))
+    }
+    if !is_ex {
+        let pp = a.try_arg(next_idx) ?? 0u64
+        let hr = d3dx9_create_tex_from_bytes(
+            dev, rtype, bytes.view_of(), is_dib,
+            D3DX_DEFAULT_U32, D3DX_DEFAULT_U32, D3DX_DEFAULT_U32, D3DX_DEFAULT_U32,
+            0u32, D3DFMT_UNKNOWN, D3DPOOL_MANAGED_U32,
+            D3DX_DEFAULT_U32, D3DX_DEFAULT_U32, 0u32, 0u64, pp,
+        )
+        return .Handled(DispatchResult.ok_hr(hr))
+    }
+    let (w, h, d, k) = if rtype == D3DRTYPE_TEXTURE {
+        (low_u32(a.try_arg(next_idx) ?? 0u64), low_u32(a.try_arg(next_idx + 1u64) ?? 0u64), 1u32, next_idx + 2u64)
+    } else if rtype == D3DRTYPE_CUBETEXTURE {
+        let e = low_u32(a.try_arg(next_idx) ?? 0u64)
+        (e, e, 1u32, next_idx + 1u64)
+    } else {
+        (low_u32(a.try_arg(next_idx) ?? 0u64), low_u32(a.try_arg(next_idx + 1u64) ?? 0u64), low_u32(a.try_arg(next_idx + 2u64) ?? 0u64), next_idx + 3u64)
+    }
+    let mips = low_u32(a.try_arg(k) ?? 0u64)
+    let usage = low_u32(a.try_arg(k + 1u64) ?? 0u64)
+    let fmt = low_u32(a.try_arg(k + 2u64) ?? 0u64)
+    let pool = low_u32(a.try_arg(k + 3u64) ?? 0u64)
+    let filter = low_u32(a.try_arg(k + 4u64) ?? 0u64)
+    let mip_filter = low_u32(a.try_arg(k + 5u64) ?? 0u64)
+    let ckey = low_u32(a.try_arg(k + 6u64) ?? 0u64)
+    let info_va = a.try_arg(k + 7u64) ?? 0u64
+    let pp_tex = a.try_arg(k + 9u64) ?? 0u64
+    let hr = d3dx9_create_tex_from_bytes(dev, rtype, bytes.view_of(), is_dib, w, h, d, mips, usage, fmt, pool, filter, mip_filter, ckey, info_va, pp_tex)
+    .Handled(DispatchResult.ok_hr(hr))
+}

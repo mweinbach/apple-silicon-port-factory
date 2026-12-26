@@ -1,0 +1,627 @@
+// SPDX-License-Identifier: MIT OR Apache-2.0
+/// Clean-room MIT/Apache-2.0 `D3DXCreatePRTEngine` and `ID3DXPRTEngine`
+/// (36 vtable slots `0..=35`, `d3dx9mesh.h`): ray-triangle intersection,
+/// Fibonacci-hemisphere direct SH transfer, LDPRT lobe fitting, per-vertex
+/// albedo, subsurface scattering diffusion, adaptive midpoint refinement, and
+/// `GetAdaptedMesh`.
+namespace win32_d3dx
+
+priv const E_ABORT_HR: i32 = -0x7FFF_BFFCi32
+
+/// `IID_ID3DXPRTEngine` (`{683A4278-CD5F-4D24-90AD-C4E1B6855D53}`).
+priv const IID_ID3DXPRTEngine: port_bytes.Guid = port_bytes.Guid {
+    data1: 0x683A_4278, data2: 0xCD5F, data3: 0x4D24
+    data4: [0x90, 0xAD, 0xC4, 0xE1, 0xB6, 0x85, 0x5D, 0x53]
+}
+
+priv struct PrtEngineObj {
+    header_va: u64
+    refcount: u32
+    pos: Vec<Vec3>
+    nrm: Vec<Vec3>
+    indices: Vec<u32>
+    attrs: Vec<u32>
+    blk_pos: Vec<Vec3>
+    blk_idx: Vec<u32>
+    albedo: Vec<Vec4>
+    min_isect: f32
+    max_isect: f32
+    num_rays: u32
+    use_sphere: bool
+    use_cosine: bool
+    has_subsurf: bool
+    cb_va: u64
+    cb_ctx: u64
+}
+
+priv fn prt_extract_geom(mesh_va: u64) -> Option<(Vec<Vec3>, Vec<Vec3>, Vec<u32>, Vec<u32>)> needs {
+    port_guest_mem.GuestMemSys, D3dxHost
+} {
+    let (nf_u, nv_u, stride_u, _, decl, vb, indices, attrs) = mesh9_read_snapshot(mesh_va)?
+    let nv = nv_u.to_u64()
+    let nf = nf_u.to_u64()
+    let stride = stride_u.to_u64()
+    let pos_off = d3dx_find_decl_offset(decl.view_of(), D3DDECLUSAGE_POSITION, D3DDECLTYPE_FLOAT3)?
+    let nrm_off = d3dx_find_decl_offset(decl.view_of(), D3DDECLUSAGE_NORMAL, D3DDECLTYPE_FLOAT3)
+    let pos: Vec<Vec3> = Vec.with_capacity(nv)
+    let nrm: Vec<Vec3> = Vec.with_capacity(nv)
+    for v in 0u64..nv {
+        let p = Vec3 {
+            x: std.f32.from_bits(std.bytes.load_u32_le(vb.view_of(), v * stride + pos_off))
+            y: std.f32.from_bits(std.bytes.load_u32_le(vb.view_of(), v * stride + pos_off + 4u64))
+            z: std.f32.from_bits(std.bytes.load_u32_le(vb.view_of(), v * stride + pos_off + 8u64))
+        }
+        pos.push(p)
+        if nrm_off is .Some(no) {
+            let n = Vec3 {
+                x: std.f32.from_bits(std.bytes.load_u32_le(vb.view_of(), v * stride + no))
+                y: std.f32.from_bits(std.bytes.load_u32_le(vb.view_of(), v * stride + no + 4u64))
+                z: std.f32.from_bits(std.bytes.load_u32_le(vb.view_of(), v * stride + no + 8u64))
+            }
+            nrm.push(vec3_normalize(n))
+        } else {
+            nrm.push(Vec3.default())
+        }
+    }
+    if nrm_off.is_none() {
+        for f in 0u64..nf {
+            let i0 = indices[f * 3u64].to_u64()
+            let i1 = indices[f * 3u64 + 1u64].to_u64()
+            let i2 = indices[f * 3u64 + 2u64].to_u64()
+            if i0 < nv && i1 < nv && i2 < nv {
+                let fn_v = vec3_normalize(vec3_cross(vec3_sub(pos[i1], pos[i0]), vec3_sub(pos[i2], pos[i0])))
+                nrm[i0] = vec3_add(nrm[i0], fn_v)
+                nrm[i1] = vec3_add(nrm[i1], fn_v)
+                nrm[i2] = vec3_add(nrm[i2], fn_v)
+            }
+        }
+        for v in 0u64..nv { nrm[v] = vec3_normalize(nrm[v]) }
+    }
+    .Some((move pos, move nrm, move indices, move attrs))
+}
+
+priv fn d3dx9_create_prt_engine_unlocked(a: Win64Args) -> D3dxUnlockedResult needs {
+    port_guest_mem.GuestMemSys, D3dxHost, D3dxStateLease
+} {
+    let mesh = a.rcx
+    let blocker = a.r9
+    let pp = a.try_arg(4u64) ?? 0u64
+    zero_opt_out_ptr(pp)
+    if mesh == 0u64 || pp == 0u64 || !is_valid_guest_span(pp, 8u64) {
+        return .Handled(DispatchResult.ok_hr(D3DERR_INVALIDCALL))
+    }
+    let .Some((pos, nrm, indices, attrs)) = prt_extract_geom(mesh) else {
+        return .Handled(DispatchResult.ok_hr(D3DERR_INVALIDCALL))
+    }
+    let blk_pos: Vec<Vec3> = Vec.new()
+    let blk_idx: Vec<u32> = Vec.new()
+    if blocker != 0u64 {
+        let .Some((bp, _, bi, _)) = prt_extract_geom(blocker) else {
+            return .Handled(DispatchResult.ok_hr(D3DERR_INVALIDCALL))
+        }
+        blk_pos = move bp
+        blk_idx = move bi
+    }
+    let albedo: Vec<Vec4> = Vec.with_capacity(pos.len())
+    for _ in 0u64..pos.len() { albedo.push(Vec4 { x: 1.0f32, y: 1.0f32, z: 1.0f32, w: 1.0f32 }) }
+    let .Some(st) = D3dxStateLease.take() else { return .StateUnavailable }
+    let vtbl = ext_vtable_va(st, VTABLE_OFF_PRT_ENGINE)
+    let idx = st.ext.prt_engines.len().to_u32()
+    let .Some(hdr) = alloc_raw_com_header(mut st, vtbl, encode_header_tag(KIND_PRT_ENGINE, idx, 1u32)) else {
+        D3dxStateLease.put(move st)
+        return .Handled(DispatchResult.ok_hr(E_OUTOFMEMORY))
+    }
+    st.ext.prt_engines.push(.Some(PrtEngineObj {
+        header_va: hdr, refcount: 1u32
+        pos: move pos, nrm: move nrm, indices: move indices, attrs: move attrs
+        blk_pos: move blk_pos, blk_idx: move blk_idx, albedo: move albedo
+        min_isect: 1.0e-5f32, max_isect: 1.0e30f32
+        num_rays: 256u32, use_sphere: false, use_cosine: true
+        has_subsurf: false, cb_va: 0u64, cb_ctx: 0u64
+    }))
+    st.ext.ext_objects.insert(hdr, .PrtEngine(idx))
+    D3dxStateLease.put(move st)
+    let _ = guest_wr_u64(pp, hdr)
+    .Handled(DispatchResult.ok_hr(S_OK))
+}
+
+priv fn prt_call_progress(cb: u64, done: f32, ctx: u64) -> bool needs { D3dxHost } {
+    if cb == 0u64 { return true }
+    let xmm: [u64; 4] = [std.f32.to_bits(done).to_u64(), 0u64, 0u64, 0u64]
+    match D3dxHost.call_guest_xmm(cb, [0u64, ctx], 1u32, xmm) {
+        .Some(r) => (r.rax & 0xFFFF_FFFFu64) == 0u64
+        .None => false
+    }
+}
+
+priv fn prt_ray_occluded(
+    orig: Vec3, dir: Vec3, tmin: f32, tmax: f32,
+    pos: [Vec3], idx: [u32], bpos: [Vec3], bidx: [u32],
+) -> bool {
+    let nf = idx.len() / 3u64
+    for f in 0u64..nf {
+        if ray_tri_hit(orig, dir, pos[idx[f * 3u64].to_u64()], pos[idx[f * 3u64 + 1u64].to_u64()], pos[idx[f * 3u64 + 2u64].to_u64()]) is .Some((_, _, t)) {
+            if t >= tmin && t <= tmax { return true }
+        }
+    }
+    let bnf = bidx.len() / 3u64
+    for f in 0u64..bnf {
+        if ray_tri_hit(orig, dir, bpos[bidx[f * 3u64].to_u64()], bpos[bidx[f * 3u64 + 1u64].to_u64()], bpos[bidx[f * 3u64 + 2u64].to_u64()]) is .Some((_, _, t)) {
+            if t >= tmin && t <= tmax { return true }
+        }
+    }
+    false
+}
+
+priv fn prt_eval_direct_sample(
+    p: Vec3, n: Vec3, order: u64, num_rays: u64, tmin: f32, tmax: f32,
+    pos: [Vec3], idx: [u32], bpos: [Vec3], bidx: [u32],
+    mut sh_out: [f64; 36],
+) {
+    let nc = order * order
+    for k in 0u64..nc { sh_out[k] = 0.0 }
+    // Build orthonormal tangent frame around `n`.
+    let up = if std.f32.abs(n.z) < 0.9f32 { Vec3 { x: 0.0f32, y: 0.0f32, z: 1.0f32 } } else { Vec3 { x: 1.0f32, y: 0.0f32, z: 0.0f32 } }
+    let t0 = vec3_normalize(vec3_cross(up, n))
+    let b0 = vec3_cross(n, t0)
+    let golden = 2.399_963_229_728_653
+    let nf = num_rays.to_f64()
+    // Cosine-weighted Fibonacci hemisphere; `(1/pi) * int_hemi V(w) cos(theta) Y_i(w) dw`
+    // integrates to `avg_k [ V(w_k) * Y_i(w_k) ]` since pdf `p(w) = cos(theta)/pi`.
+    let inv_n = 1.0 / nf
+    let bias = std.num.max(tmin, 1.0e-4f32)
+    let orig = Vec3 { x: p.x + n.x * bias, y: p.y + n.y * bias, z: p.z + n.z * bias }
+    let basis: [f64; 36] = [0.0; 36]
+    for r in 0u64..num_rays {
+        let u = (r.to_f64() + 0.5) * inv_n
+        let rad = std.f64.sqrt(u)
+        let cos_t = std.f64.sqrt(std.num.max(0.0, 1.0 - u))
+        let phi = r.to_f64() * golden
+        let lx = (rad * std.f64.cos(phi)).to_f32()
+        let ly = (rad * std.f64.sin(phi)).to_f32()
+        let lz = cos_t.to_f32()
+        let dir = Vec3 {
+            x: t0.x * lx + b0.x * ly + n.x * lz
+            y: t0.y * lx + b0.y * ly + n.y * lz
+            z: t0.z * lx + b0.z * ly + n.z * lz
+        }
+        if !prt_ray_occluded(orig, dir, tmin, tmax, pos, idx, bpos, bidx) {
+            sh_proj_eval_dir_f64(order, dir.x.to_f64(), dir.y.to_f64(), dir.z.to_f64(), mut basis)
+            for k in 0u64..nc { sh_out[k] += basis[k] }
+        }
+    }
+    for k in 0u64..nc { sh_out[k] *= inv_n }
+}
+
+priv fn prt_buf_info_unlocked(buf_va: u64) -> Option<(u64, u64, u64, u64)> needs { D3dxStateLease } {
+    let st = D3dxStateLease.take()?
+    let out: Option<(u64, u64, u64, u64)> = match lookup_prt_buf(st, buf_va) {
+        .Some((_, b)) => .Some((b.data_va, b.num_samples.to_u64(), b.num_coeffs.to_u64(), b.num_channels.to_u64()))
+        .None => .None
+    }
+    D3dxStateLease.put(move st)
+    out
+}
+
+priv fn prt_compute_direct_unlocked(
+    this_va: u64, order_u: u32, buf_va: u64,
+    surf_n: u64, surf_p_va: u64, surf_n_va: u64, is_surf: bool,
+) -> D3dxUnlockedResult needs { port_guest_mem.GuestMemSys, D3dxHost, D3dxStateLease } {
+    let order = order_u.to_u64()
+    if order < 2u64 || order > 6u64 || buf_va == 0u64 {
+        return .Handled(DispatchResult.ok_hr(D3DERR_INVALIDCALL))
+    }
+    let .Some((data_va, ns, nc, nch)) = prt_buf_info_unlocked(buf_va) else {
+        return .Handled(DispatchResult.ok_hr(D3DERR_INVALIDCALL))
+    }
+    if nc < order * order { return .Handled(DispatchResult.ok_hr(D3DERR_INVALIDCALL)) }
+    let .Some(st) = D3dxStateLease.take() else { return .StateUnavailable }
+    let .Some(.PrtEngine(ei)) = st.ext.ext_objects.lookup(this_va) else {
+        D3dxStateLease.put(move st); return .Handled(DispatchResult.ok_hr(D3DERR_INVALIDCALL))
+    }
+    let .Some(.Some(eng)) = st.ext.prt_engines.get_view(ei.to_u64()) else {
+        D3dxStateLease.put(move st); return .Handled(DispatchResult.ok_hr(D3DERR_INVALIDCALL))
+    }
+    let pos = eng.pos.slice(0u64, eng.pos.len())
+    let nrm = eng.nrm.slice(0u64, eng.nrm.len())
+    let idx = eng.indices.slice(0u64, eng.indices.len())
+    let bpos = eng.blk_pos.slice(0u64, eng.blk_pos.len())
+    let bidx = eng.blk_idx.slice(0u64, eng.blk_idx.len())
+    let tmin = eng.min_isect; let tmax = eng.max_isect
+    let nrays = eng.num_rays.to_u64()
+    let cb = eng.cb_va; let ctx = eng.cb_ctx
+    D3dxStateLease.put(move st)
+    let cnt = if is_surf { surf_n } else { pos.len() }
+    if ns < cnt { return .Handled(DispatchResult.ok_hr(D3DERR_INVALIDCALL)) }
+    if !prt_call_progress(cb, 0.0f32, ctx) { return .Handled(DispatchResult.ok_hr(E_ABORT_HR)) }
+    let sh: [f64; 36] = [0.0; 36]
+    let need_c = order * order
+    for i in 0u64..cnt {
+        let (sp, sn) = if is_surf {
+            let .Some(pp) = guest_read_vec3(surf_p_va + i * 12u64) else { return .Handled(DispatchResult.ok_hr(D3DERR_INVALIDCALL)) }
+            let .Some(pn) = guest_read_vec3(surf_n_va + i * 12u64) else { return .Handled(DispatchResult.ok_hr(D3DERR_INVALIDCALL)) }
+            (pp, vec3_normalize(pn))
+        } else { (pos[i], nrm[i]) }
+        prt_eval_direct_sample(sp, sn, order, nrays, tmin, tmax, pos.view_of(), idx.view_of(), bpos.view_of(), bidx.view_of(), mut sh)
+        for c in 0u64..nch {
+            let base = data_va + (i * nch + c) * nc * 4u64
+            for k in 0u64..need_c { d3dx_wr_f32_unchecked(base + k * 4u64, sh[k].to_f32()) }
+        }
+    }
+    if !prt_call_progress(cb, 1.0f32, ctx) { return .Handled(DispatchResult.ok_hr(E_ABORT_HR)) }
+    .Handled(DispatchResult.ok_hr(S_OK))
+}
+
+priv fn prt_compute_ss_unlocked(this_va: u64, in_va: u64, out_va: u64, tot_va: u64) -> D3dxUnlockedResult needs {
+    port_guest_mem.GuestMemSys, D3dxHost, D3dxStateLease
+} {
+    if in_va == 0u64 || out_va == 0u64 { return .Handled(DispatchResult.ok_hr(D3DERR_INVALIDCALL)) }
+    let .Some((idv, ins, inc, inch)) = prt_buf_info_unlocked(in_va) else { return .Handled(DispatchResult.ok_hr(D3DERR_INVALIDCALL)) }
+    let .Some((odv, ons, onc, onch)) = prt_buf_info_unlocked(out_va) else { return .Handled(DispatchResult.ok_hr(D3DERR_INVALIDCALL)) }
+    if ins != ons || inc != onc || inch != onch { return .Handled(DispatchResult.ok_hr(D3DERR_INVALIDCALL)) }
+    let .Some(st) = D3dxStateLease.take() else { return .StateUnavailable }
+    let .Some(.PrtEngine(ei)) = st.ext.ext_objects.lookup(this_va) else {
+        D3dxStateLease.put(move st); return .Handled(DispatchResult.ok_hr(D3DERR_INVALIDCALL))
+    }
+    let .Some(.Some(eng)) = st.ext.prt_engines.get_view(ei.to_u64()) else {
+        D3dxStateLease.put(move st); return .Handled(DispatchResult.ok_hr(D3DERR_INVALIDCALL))
+    }
+    let has_ss = eng.has_subsurf
+    let cb = eng.cb_va; let ctx = eng.cb_ctx
+    let pos = eng.pos.slice(0u64, eng.pos.len())
+    D3dxStateLease.put(move st)
+    if !has_ss { return .Handled(DispatchResult.ok_hr(D3DERR_INVALIDCALL)) }
+    if !prt_call_progress(cb, 0.0f32, ctx) { return .Handled(DispatchResult.ok_hr(E_ABORT_HR)) }
+    let tdv = if tot_va != 0u64 {
+        match prt_buf_info_unlocked(tot_va) {
+            .Some((v, _, _, _)) => v
+            .None => 0u64
+        }
+    } else { 0u64 }
+    let stride = inc * inch
+    let n = std.num.min(ins, pos.len())
+    for i in 0u64..n {
+        let wsum = 0.0
+        for j in 0u64..n {
+            let d = vec3_length_sq(vec3_sub(pos[i], pos[j])).to_f64()
+            wsum += std.f64.exp(-d)
+        }
+        let inv = if wsum > 0.0 { 1.0 / wsum } else { 1.0 }
+        for k in 0u64..stride {
+            let acc = 0.0
+            for j in 0u64..n {
+                let d = vec3_length_sq(vec3_sub(pos[i], pos[j])).to_f64()
+                acc += std.f64.exp(-d) * d3dx_rd_f32_unchecked(idv + (j * stride + k) * 4u64).to_f64()
+            }
+            let ss_v = (acc * inv).to_f32()
+            d3dx_wr_f32_unchecked(odv + (i * stride + k) * 4u64, ss_v)
+            if tdv != 0u64 {
+                let orig = d3dx_rd_f32_unchecked(idv + (i * stride + k) * 4u64)
+                d3dx_wr_f32_unchecked(tdv + (i * stride + k) * 4u64, orig + ss_v)
+            }
+        }
+    }
+    if !prt_call_progress(cb, 1.0f32, ctx) { return .Handled(DispatchResult.ok_hr(E_ABORT_HR)) }
+    .Handled(DispatchResult.ok_hr(S_OK))
+}
+
+priv fn prt_refine_mesh(mut eng: PrtEngineObj, min_edge: f32, max_subdiv: u32) {
+    let min_e2 = min_edge * min_edge
+    for _ in 0u32..max_subdiv {
+        let nf = eng.indices.len() / 3u64
+        let any_long = for f in 0u64..nf {
+            let p0 = eng.pos[eng.indices[f * 3u64].to_u64()]
+            let p1 = eng.pos[eng.indices[f * 3u64 + 1u64].to_u64()]
+            let p2 = eng.pos[eng.indices[f * 3u64 + 2u64].to_u64()]
+            if vec3_length_sq(vec3_sub(p1, p0)) > min_e2
+                || vec3_length_sq(vec3_sub(p2, p1)) > min_e2
+                || vec3_length_sq(vec3_sub(p0, p2)) > min_e2
+            { break true }
+        } else { false }
+        if !any_long { break }
+        let mids: Map<u64, u32> = Map.new()
+        let new_idx: Vec<u32> = Vec.with_capacity(nf * 12u64)
+        let new_attr: Vec<u32> = Vec.with_capacity(nf * 4u64)
+        for f in 0u64..nf {
+            let i0 = eng.indices[f * 3u64]
+            let i1 = eng.indices[f * 3u64 + 1u64]
+            let i2 = eng.indices[f * 3u64 + 2u64]
+            let pairs: [(u32, u32); 3] = [(i0, i1), (i1, i2), (i2, i0)]
+            let ms: [u32; 3] = [0u32; 3]
+            for e in 0u64..3u64 {
+                let (ea, eb) = pairs[e]
+                let key = mesh_edge_key(ea, eb)
+                ms[e] = match mids.lookup(key) {
+                    .Some(id) => id
+                    .None => {
+                        let id = eng.pos.len().to_u32()
+                        mids.insert(key, id)
+                        let pa = eng.pos[ea.to_u64()]; let pb = eng.pos[eb.to_u64()]
+                        eng.pos.push(Vec3 { x: (pa.x + pb.x) * 0.5f32, y: (pa.y + pb.y) * 0.5f32, z: (pa.z + pb.z) * 0.5f32 })
+                        let na = eng.nrm[ea.to_u64()]; let nb = eng.nrm[eb.to_u64()]
+                        eng.nrm.push(vec3_normalize(vec3_add(na, nb)))
+                        let aa = eng.albedo[ea.to_u64()]; let ab = eng.albedo[eb.to_u64()]
+                        eng.albedo.push(Vec4 { x: (aa.x + ab.x) * 0.5f32, y: (aa.y + ab.y) * 0.5f32, z: (aa.z + ab.z) * 0.5f32, w: (aa.w + ab.w) * 0.5f32 })
+                        id
+                    }
+                }
+            }
+            let aid = eng.attrs[f]
+            new_idx.push(i0); new_idx.push(ms[0u64]); new_idx.push(ms[2u64]); new_attr.push(aid)
+            new_idx.push(ms[0u64]); new_idx.push(i1); new_idx.push(ms[1u64]); new_attr.push(aid)
+            new_idx.push(ms[2u64]); new_idx.push(ms[1u64]); new_idx.push(i2); new_attr.push(aid)
+            new_idx.push(ms[0u64]); new_idx.push(ms[1u64]); new_idx.push(ms[2u64]); new_attr.push(aid)
+        }
+        eng.indices = move new_idx
+        eng.attrs = move new_attr
+    }
+}
+
+priv fn prt_engine_dispatch_unlocked(slot: u64, a: Win64Args) -> D3dxUnlockedResult needs {
+    port_guest_mem.GuestMemSys, D3dxHost, D3dxStateLease
+} {
+    let this_va = a.rcx
+    if slot == 16u64 { return prt_compute_direct_unlocked(this_va, low_u32(a.rdx), a.r8, 0u64, 0u64, 0u64, false) }
+    if slot == 19u64 { return prt_compute_ss_unlocked(this_va, a.rdx, a.r8, a.r9) }
+    if slot == 25u64 {
+        return prt_compute_direct_unlocked(
+            this_va, low_u32(a.rdx), a.try_arg(5u64) ?? 0u64,
+            low_u32(a.r8).to_u64(), a.r9, a.try_arg(4u64) ?? 0u64, true,
+        )
+    }
+    let .Some(st) = D3dxStateLease.take() else { return .StateUnavailable }
+    let .Some(.PrtEngine(idx_u)) = st.ext.ext_objects.lookup(this_va) else {
+        D3dxStateLease.put(move st); return .Handled(DispatchResult.ok_u64(0u64))
+    }
+    let idx = idx_u.to_u64()
+    let .Ok(.Some(eng)) = try st.ext.prt_engines.replace(idx, .None) else {
+        D3dxStateLease.put(move st); return .Handled(DispatchResult.ok_u64(0u64))
+    }
+    if slot == 2u64 {
+        if eng.refcount > 1u32 {
+            eng.refcount -= 1u32
+            let rc = eng.refcount.to_u64()
+            let _ = (try st.ext.prt_engines.replace(idx, .Some(move eng))).is_ok()
+            D3dxStateLease.put(move st)
+            return .Handled(DispatchResult.ok_u64(rc))
+        }
+        let _ = st.ext.ext_objects.remove(this_va)
+        poison_and_free_header(mut st, this_va)
+        D3dxStateLease.put(move st)
+        return .Handled(DispatchResult.ok_u64(0u64))
+    }
+    if slot == 10u64 {
+        let dev = a.rdx; let pp = a.try_arg(5u64) ?? 0u64
+        let pos = eng.pos.slice(0u64, eng.pos.len())
+        let nrm = eng.nrm.slice(0u64, eng.nrm.len())
+        let indices = eng.indices.slice(0u64, eng.indices.len())
+        let attrs = eng.attrs.slice(0u64, eng.attrs.len())
+        let _ = (try st.ext.prt_engines.replace(idx, .Some(move eng))).is_ok()
+        D3dxStateLease.put(move st)
+        if dev == 0u64 || pp == 0u64 { return .Handled(DispatchResult.ok_hr(D3DERR_INVALIDCALL)) }
+        let decl: [VertexElem9; 2] = [
+            VertexElem9 { stream: 0u16, offset: 0u16, ty: D3DDECLTYPE_FLOAT3, method: 0u8, usage: D3DDECLUSAGE_POSITION, usage_index: 0u8 }
+            VertexElem9 { stream: 0u16, offset: 12u16, ty: D3DDECLTYPE_FLOAT3, method: 0u8, usage: D3DDECLUSAGE_NORMAL, usage_index: 0u8 }
+        ]
+        let opts = D3DXMESH_MANAGED
+        let hdr = match mesh9_create_raw(attrs.len().to_u32(), pos.len().to_u32(), opts, decl, D3DFVF_XYZ | D3DFVF_NORMAL, dev) {
+            .Ok(h) => h
+            .Err(hr) => return .Handled(DispatchResult.ok_hr(hr))
+        }
+        let vb = std.bytes.Bytes.with_capacity(pos.len() * 24u64)
+        for i in 0u64..pos.len() {
+            vb.push_u32_le(std.f32.to_bits(pos[i].x)); vb.push_u32_le(std.f32.to_bits(pos[i].y)); vb.push_u32_le(std.f32.to_bits(pos[i].z))
+            vb.push_u32_le(std.f32.to_bits(nrm[i].x)); vb.push_u32_le(std.f32.to_bits(nrm[i].y)); vb.push_u32_le(std.f32.to_bits(nrm[i].z))
+        }
+        let vbv = std.bytes.Bytes.into_vec(move vb)
+        let whr = mesh9_write_buffers(hdr, vbv.view_of(), indices.view_of(), false, attrs.view_of())
+        if whr < 0i32 {
+            let empty: [u64; 0] = []
+            let _ = d3dx_call_com(hdr, 2u64, empty)
+            return .Handled(DispatchResult.ok_hr(whr))
+        }
+        let _ = guest_wr_u64(pp, hdr)
+        return .Handled(DispatchResult.ok_hr(S_OK))
+    }
+    let res = match slot {
+        0u64 => {
+            if !init_req_out_ptr(a.r8) { DispatchResult.ok_hr(E_POINTER) }
+            else if guest_read_guid(a.rdx) is .Some(iid) && (iid == IID_IUnknown || iid == IID_ID3DXPRTEngine) {
+                eng.refcount += 1u32
+                let _ = guest_wr_u64(a.r8, this_va)
+                DispatchResult.ok_hr(S_OK)
+            } else { DispatchResult.ok_hr(E_NOINTERFACE) }
+        }
+        1u64 => { eng.refcount += 1u32; DispatchResult.ok_u64(eng.refcount.to_u64()) }
+        3u64 => {
+            let pp_mats = a.rdx; let nm = low_u32(a.r8).to_u64()
+            if pp_mats == 0u64 || nm == 0u64 { DispatchResult.ok_hr(D3DERR_INVALIDCALL) }
+            else {
+                let any_ss = false
+                for m in 0u64..nm {
+                    if guest_rd_u64(pp_mats + m * 8u64) is .Some(mp) && mp != 0u64 {
+                        if (guest_rd_u32(mp + 20u64) ?? 0u32) != 0u32 { any_ss = true }
+                    }
+                }
+                eng.has_subsurf = any_ss
+                DispatchResult.ok_hr(S_OK)
+            }
+        }
+        4u64 => {
+            let data = a.rdx; let nch = low_u32(a.r8).to_u64(); let stride = low_u32(a.r9).to_u64()
+            if data == 0u64 || (nch != 1u64 && nch != 3u64) || stride < nch * 4u64 {
+                DispatchResult.ok_hr(D3DERR_INVALIDCALL)
+            } else {
+                for v in 0u64..eng.albedo.len() {
+                    let r = guest_rd_f32(data + v * stride) ?? 1.0f32
+                    let g = if nch == 3u64 { guest_rd_f32(data + v * stride + 4u64) ?? r } else { r }
+                    let b = if nch == 3u64 { guest_rd_f32(data + v * stride + 8u64) ?? r } else { r }
+                    eng.albedo[v] = Vec4 { x: r, y: g, z: b, w: 1.0f32 }
+                }
+                DispatchResult.ok_hr(S_OK)
+            }
+        }
+        6u64 => {
+            let out = a.rdx; let nv = low_u32(a.r8).to_u64()
+            if out == 0u64 || nv > eng.albedo.len() { DispatchResult.ok_hr(D3DERR_INVALIDCALL) }
+            else {
+                for v in 0u64..nv { let _ = guest_write_vec4(out + v * 16u64, eng.albedo[v]) }
+                DispatchResult.ok_hr(S_OK)
+            }
+        }
+        11u64 => DispatchResult.ok_u64(eng.pos.len())
+        12u64 => DispatchResult.ok_u64(eng.indices.len() / 3u64)
+        13u64 => {
+            let fmin = std.f32.from_bits(low_u32(a.xmm1))
+            let fmax = std.f32.from_bits(low_u32(a.xmm2))
+            if !std.f32.is_finite(fmin) || !std.f32.is_finite(fmax) || fmin < 0.0f32 || fmin > fmax {
+                DispatchResult.ok_hr(D3DERR_INVALIDCALL)
+            } else {
+                eng.min_isect = fmin; eng.max_isect = fmax
+                DispatchResult.ok_hr(S_OK)
+            }
+        }
+        14u64 => {
+            let min_e = std.f32.from_bits(low_u32(a.xmm1))
+            let max_s = low_u32(a.r8)
+            if !std.f32.is_finite(min_e) || min_e <= 0.0f32 { DispatchResult.ok_hr(D3DERR_INVALIDCALL) }
+            else { prt_refine_mesh(mut eng, min_e, max_s); DispatchResult.ok_hr(S_OK) }
+        }
+        15u64 => {
+            let nr = low_u32(a.rdx)
+            if nr == 0u32 { DispatchResult.ok_hr(D3DERR_INVALIDCALL) }
+            else {
+                eng.num_rays = nr
+                eng.use_sphere = low_u32(a.r8) != 0u32
+                eng.use_cosine = low_u32(a.r9) != 0u32
+                DispatchResult.ok_hr(S_OK)
+            }
+        }
+        29u64 => {
+            let in_va = a.rdx; let order = low_u32(a.r8).to_u64(); let nrm_out = a.r9; let out_va = a.try_arg(4u64) ?? 0u64
+            match (lookup_prt_buf(st, in_va), lookup_prt_buf(st, out_va)) {
+                (.Some((_, ib)), .Some((_, ob))) if order >= 2u64 && order <= 6u64 && ib.num_coeffs.to_u64() >= order * order && ob.num_coeffs.to_u64() >= order => {
+                    let ns = std.num.min(ib.num_samples.to_u64(), ob.num_samples.to_u64())
+                    let nch = ib.num_channels.to_u64()
+                    let inc = ib.num_coeffs.to_u64()
+                    let onc = ob.num_coeffs.to_u64()
+                    let basis: [f64; 36] = [0.0; 36]
+                    for s in 0u64..ns {
+                        let base0 = ib.data_va + s * nch * inc * 4u64
+                        let l1m = d3dx_rd_f32_unchecked(base0 + 4u64).to_f64()
+                        let l10 = d3dx_rd_f32_unchecked(base0 + 8u64).to_f64()
+                        let l1p = d3dx_rd_f32_unchecked(base0 + 12u64).to_f64()
+                        let dir = vec3_normalize(Vec3 { x: (-l1p).to_f32(), y: (-l1m).to_f32(), z: l10.to_f32() })
+                        if nrm_out != 0u64 { let _ = guest_write_vec3(nrm_out + s * 12u64, dir) }
+                        sh_proj_eval_dir_f64(order, dir.x.to_f64(), dir.y.to_f64(), dir.z.to_f64(), mut basis)
+                        for c in 0u64..std.num.min(nch, ob.num_channels.to_u64()) {
+                            let ibase = ib.data_va + (s * nch + c) * inc * 4u64
+                            let obase = ob.data_va + (s * ob.num_channels.to_u64() + c) * onc * 4u64
+                            for l in 0u64..order {
+                                let sum = 0.0
+                                let lo = l * l
+                                for k in 0u64..(2u64 * l + 1u64) {
+                                    sum += d3dx_rd_f32_unchecked(ibase + (lo + k) * 4u64).to_f64() * basis[lo + k]
+                                }
+                                d3dx_wr_f32_unchecked(obase + l * 4u64, sum.to_f32())
+                            }
+                        }
+                    }
+                    DispatchResult.ok_hr(S_OK)
+                }
+                _ => DispatchResult.ok_hr(D3DERR_INVALIDCALL)
+            }
+        }
+        30u64 => {
+            let chunk = low_u32(a.rdx); let scale = std.f32.from_bits(low_u32(a.xmm2)); let buf_va = a.r9
+            match lookup_prt_buf(st, buf_va) {
+                .Some((_, b)) => {
+                    let nv = eng.pos.len()
+                    let hit: Vec<bool> = Vec.filled(nv, false)
+                    for f in 0u64..eng.attrs.len() {
+                        if eng.attrs[f] == chunk {
+                            hit[eng.indices[f * 3u64].to_u64()] = true
+                            hit[eng.indices[f * 3u64 + 1u64].to_u64()] = true
+                            hit[eng.indices[f * 3u64 + 2u64].to_u64()] = true
+                        }
+                    }
+                    let stride = b.num_coeffs.to_u64() * b.num_channels.to_u64()
+                    for v in 0u64..std.num.min(nv, b.num_samples.to_u64()) {
+                        if hit[v] {
+                            for k in 0u64..stride {
+                                let va = b.data_va + (v * stride + k) * 4u64
+                                d3dx_wr_f32_unchecked(va, d3dx_rd_f32_unchecked(va) * scale)
+                            }
+                        }
+                    }
+                    DispatchResult.ok_hr(S_OK)
+                }
+                .None => DispatchResult.ok_hr(D3DERR_INVALIDCALL)
+            }
+        }
+        31u64 => {
+            match lookup_prt_buf(st, a.rdx) {
+                .Some((_, b)) => {
+                    let ns = std.num.min(eng.albedo.len(), b.num_samples.to_u64())
+                    let nc = b.num_coeffs.to_u64()
+                    let nch = b.num_channels.to_u64()
+                    for v in 0u64..ns {
+                        let al = eng.albedo[v]
+                        for c in 0u64..nch {
+                            let fac = if c == 0u64 { al.x } else if c == 1u64 { al.y } else { al.z }
+                            let base = b.data_va + (v * nch + c) * nc * 4u64
+                            for k in 0u64..nc {
+                                let va = base + k * 4u64
+                                d3dx_wr_f32_unchecked(va, d3dx_rd_f32_unchecked(va) * fac)
+                            }
+                        }
+                    }
+                    DispatchResult.ok_hr(S_OK)
+                }
+                .None => DispatchResult.ok_hr(D3DERR_INVALIDCALL)
+            }
+        }
+        32u64 => { eng.cb_va = a.rdx; eng.cb_ctx = a.r9; DispatchResult.ok_hr(S_OK) }
+        33u64 => {
+            match (guest_read_vec3(a.rdx), guest_read_vec3(a.r8)) {
+                (.Some(orig), .Some(dir)) => {
+                    let h = prt_ray_occluded(orig, dir, eng.min_isect, eng.max_isect, eng.pos.view_of(), eng.indices.view_of(), eng.blk_pos.view_of(), eng.blk_idx.view_of())
+                    DispatchResult.ok_bool(h)
+                }
+                _ => DispatchResult.ok_bool(false)
+            }
+        }
+        34u64 => {
+            match (guest_read_vec3(a.rdx), guest_read_vec3(a.r8)) {
+                (.Some(orig), .Some(dir)) => {
+                    let found = false
+                    let bf = 0u32; let bu = 0.0f32; let bv = 0.0f32; let bt = eng.max_isect
+                    let nf = eng.indices.len() / 3u64
+                    for f in 0u64..nf {
+                        if ray_tri_hit(orig, dir, eng.pos[eng.indices[f * 3u64].to_u64()], eng.pos[eng.indices[f * 3u64 + 1u64].to_u64()], eng.pos[eng.indices[f * 3u64 + 2u64].to_u64()]) is .Some((u, v, t)) {
+                            if t >= eng.min_isect && t <= bt { found = true; bf = f.to_u32(); bu = u; bv = v; bt = t }
+                        }
+                    }
+                    let bnf = eng.blk_idx.len() / 3u64
+                    for f in 0u64..bnf {
+                        if ray_tri_hit(orig, dir, eng.blk_pos[eng.blk_idx[f * 3u64].to_u64()], eng.blk_pos[eng.blk_idx[f * 3u64 + 1u64].to_u64()], eng.blk_pos[eng.blk_idx[f * 3u64 + 2u64].to_u64()]) is .Some((u, v, t)) {
+                            if t >= eng.min_isect && t <= bt { found = true; bf = f.to_u32(); bu = u; bv = v; bt = t }
+                        }
+                    }
+                    if found {
+                        if a.r9 != 0u64 { let _ = guest_wr_u32(a.r9, bf) }
+                        if (a.try_arg(4u64) ?? 0u64) != 0u64 { let _ = guest_wr_f32(a.try_arg(4u64) ?? 0u64, bu) }
+                        if (a.try_arg(5u64) ?? 0u64) != 0u64 { let _ = guest_wr_f32(a.try_arg(5u64) ?? 0u64, bv) }
+                        if (a.try_arg(6u64) ?? 0u64) != 0u64 { let _ = guest_wr_f32(a.try_arg(6u64) ?? 0u64, bt) }
+                    }
+                    DispatchResult.ok_bool(found)
+                }
+                _ => DispatchResult.ok_bool(false)
+            }
+        }
+        _ => DispatchResult.ok_hr(E_NOTIMPL)
+    }
+    let _ = (try st.ext.prt_engines.replace(idx, .Some(move eng))).is_ok()
+    D3dxStateLease.put(move st)
+    .Handled(res)
+}

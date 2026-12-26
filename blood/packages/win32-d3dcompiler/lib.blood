@@ -62,7 +62,7 @@ pub const COM_MODULE_INSTANCE_BASE_INDEX: u64 = 0x1D0
 /// Starting token index for `ID3D11Linker` vtable methods.
 pub const COM_LINKER_BASE_INDEX: u64 = 0x1E0
 /// Exclusive upper bound token index across all export and COM method slots.
-pub const COM_DISPATCH_END_INDEX: u64 = COM_LINKER_BASE_INDEX + LINKER_VTABLE_SLOTS
+pub const COM_DISPATCH_END_INDEX: u64 = FLG_COM_DISPATCH_END_INDEX
 
 /// Exact `<d3dcommon.h>` vtable slot count for `ID3DBlob` (`ID3D10Blob : IUnknown`).
 pub const BLOB_VTABLE_SLOTS: u64 = 5
@@ -117,7 +117,7 @@ priv const SENTINEL_OFF_PARAMETER: u64 = 0x3C0
 priv const VTABLE_OFF_MODULE: u64 = 0x3E0
 priv const VTABLE_OFF_MODULE_INSTANCE: u64 = 0x400
 priv const VTABLE_OFF_LINKER: u64 = 0x480
-priv const VTABLE_PAGE_MIN_BYTES: u64 = 0x500
+priv const VTABLE_PAGE_MIN_BYTES: u64 = 0x700
 priv const STATIC_SENTINEL_COUNT: u64 = 5
 
 priv const KIND_BLOB: u64 = 1
@@ -588,6 +588,7 @@ pub struct D3DCompilerState {
     priv live_module_instances: u64
     priv live_linkers: u64
     priv vfs: Option<win32_rt_base.Vfs>
+    priv flg: FlgState
     priv destroyed: bool
 }
 
@@ -642,6 +643,7 @@ pub fn D3DCompilerState.with_dispatch_base(
         write_vtable_entries(vtable_va + VTABLE_OFF_MODULE, dispatch_base, dispatch_stride, .Module)?
         write_vtable_entries(vtable_va + VTABLE_OFF_MODULE_INSTANCE, dispatch_base, dispatch_stride, .ModuleInstance)?
         write_vtable_entries(vtable_va + VTABLE_OFF_LINKER, dispatch_base, dispatch_stride, .Linker)?
+        populate_flg_vtables(vtable_va, dispatch_base, dispatch_stride)?
         port_guest_mem.wr_u64(vtable_va + SENTINEL_OFF_CBUFFER, vtable_va + VTABLE_OFF_CBUFFER)?
         port_guest_mem.wr_u64(vtable_va + SENTINEL_OFF_CBUFFER + 8, SENTINEL_TAG_CBUFFER)?
         port_guest_mem.wr_u64(vtable_va + SENTINEL_OFF_VARIABLE, vtable_va + VTABLE_OFF_VARIABLE)?
@@ -703,6 +705,7 @@ pub fn D3DCompilerState.with_dispatch_base(
         live_module_instances: 0
         live_linkers: 0
         vfs: .None
+        flg: flg_state_new()
         destroyed: false
     }
 }
@@ -889,6 +892,7 @@ pub fn D3DCompilerState.destroy(mut state: D3DCompilerState) needs { port_guest_
     state.live_module_instances = 0
     state.live_linkers = 0
     state.vfs = .None
+    flg_state_clear(mut state.flg)
     let _ = (try state.heap.destroy()).is_ok()
     if state.vtable_page_va != 0 && state.vtable_page_len != 0 {
         let _ = (try port_guest_mem.vm_free(state.vtable_page_va, state.vtable_page_len)).is_ok()

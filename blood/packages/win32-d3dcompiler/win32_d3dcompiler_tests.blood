@@ -496,8 +496,8 @@ test "blob parts set get strip and signature helpers round trip on unaligned add
         let stripped_sz = blob_get_buffer_size(state, stripped_blob)
         assert dxbc_core.verify_checksum(read_bytes(stripped_ptr, stripped_sz).view_of())
         port_guest_mem.GuestMemSys.wr_u64(pp_got, POISON_U64)
-        assert d3d_get_debug_info(mut state, stripped_ptr, stripped_sz, pp_got) == D3DERR_INVALIDCALL
-        assert port_guest_mem.GuestMemSys.rd_u64(pp_got) == POISON_U64
+        assert d3d_get_debug_info(mut state, stripped_ptr, stripped_sz, pp_got) == E_FAIL
+        assert port_guest_mem.GuestMemSys.rd_u64(pp_got) == 0u64
         assert d3d_strip_shader(mut state, full_ptr, full_sz, 0x80u32, pp_got) == E_INVALIDARG
 
         assert blob_release(mut state, stripped_blob) == 0u32
@@ -585,7 +585,7 @@ test "compress and decompress shaders cover range indices total query and errors
         let b1 = port_guest_mem.GuestMemSys.rd_u64(pp_arr + 8)
         let b2 = port_guest_mem.GuestMemSys.rd_u64(pp_arr + 16)
         let b3 = port_guest_mem.GuestMemSys.rd_u64(pp_arr + 24)
-        assert b0 != 0 && b1 != 0 && b2 == 0 && b3 == 0
+        assert b0 != 0 && b1 != 0 && b2 == POISON_U64 && b3 == POISON_U64
         assert std.bytes.eq(read_bytes(blob_get_buffer_pointer(state, b0), blob_get_buffer_size(state, b0)).view_of(), sh1.view_of())
         assert std.bytes.eq(read_bytes(blob_get_buffer_pointer(state, b1), blob_get_buffer_size(state, b1)).view_of(), sh0.view_of())
         assert blob_release(mut state, b0) == 0u32
@@ -593,13 +593,13 @@ test "compress and decompress shaders cover range indices total query and errors
 
         // Validation: null pointers, u32 range overflow, bad flags, bad count.
         assert d3d_compress_shaders(mut state, 1u32, 0, 0u32, pp_comp) == E_INVALIDARG
-        assert d3d_compress_shaders(mut state, 1u32, tbl_va, 2u32, pp_comp) == E_INVALIDARG
+        assert d3d_compress_shaders(mut state, 1u32, tbl_va, 2u32, pp_comp) == E_FAIL
         assert d3d_compress_shaders(mut state, 1u32, tbl_va, 0u32, 0) == E_INVALIDARG
         assert d3d_decompress_shaders(mut state, comp_ptr, comp_sz, 1u32, 0u32, 0, 0u32, 0, p_total) == E_INVALIDARG
         port_guest_mem.GuestMemSys.wr_u64(pp_arr, POISON_U64)
         assert d3d_decompress_shaders(mut state, comp_ptr, comp_sz, 2u32, std.u32.MAX, 0, 0u32, pp_arr, p_total) == E_INVALIDARG
-        assert port_guest_mem.GuestMemSys.rd_u64(pp_arr) == 0u64
-        assert d3d_decompress_shaders(mut state, comp_ptr, comp_sz, 1u32, 0u32, 0, 1u32, pp_arr, p_total) == E_INVALIDARG
+        assert port_guest_mem.GuestMemSys.rd_u64(pp_arr) == POISON_U64
+        assert d3d_decompress_shaders(mut state, comp_ptr, comp_sz, 1u32, 0u32, 0, 1u32, pp_arr, p_total) == E_FAIL
         assert d3d_decompress_shaders(mut state, comp_ptr, comp_sz, (MAX_BSCD_SHADERS + 1).to_u32(), 0u32, 0, 0u32, pp_arr, 0) == E_INVALIDARG
         assert d3d_decompress_shaders(mut state, 0, comp_sz, 1u32, 0u32, 0, 0u32, pp_arr, 0) == E_INVALIDARG
 

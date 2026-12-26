@@ -208,7 +208,12 @@ pub fn d3d_get_debug_info(
     src_size: u64,
     pp_debug_info: u64,
 ) -> i32 needs { port_guest_mem.GuestMemSys } {
-    d3d_get_blob_part(mut state, src_va, src_size, shader_tools.D3DBlobPart.DebugInfo.to_raw(), 0u32, pp_debug_info)
+    let hr = d3d_get_blob_part(mut state, src_va, src_size, shader_tools.D3DBlobPart.DebugInfo.to_raw(), 0u32, pp_debug_info)
+    if hr == D3DERR_INVALIDCALL {
+        zero_opt_out_ptr(pp_debug_info)
+        return E_FAIL
+    }
+    hr
 }
 
 /// `D3DGetInputSignatureBlob(pSrcData, SrcDataSize, ppSignatureBlob)`.
@@ -263,7 +268,7 @@ pub fn d3d_compress_shaders(
         return E_FAIL
     }
     if flags > shader_tools.D3D_COMPRESS_SHADER_KEEP_ALL_PARTS {
-        return E_INVALIDARG
+        return E_FAIL
     }
     let count = num_shaders.to_u64()
     if count > MAX_BSCD_SHADERS {
@@ -319,11 +324,8 @@ pub fn d3d_decompress_shaders(
     pp_shaders_va: u64,
     p_total_shaders: u64,
 ) -> i32 needs { port_guest_mem.GuestMemSys, port_zlib.Zlib } {
-    if p_total_shaders != 0 {
-        if !is_valid_guest_span(p_total_shaders, 4) {
-            return E_INVALIDARG
-        }
-        let _ = guest_wr_u32(p_total_shaders, 0u32)
+    if p_total_shaders != 0 && !is_valid_guest_span(p_total_shaders, 4) {
+        return E_INVALIDARG
     }
     let count = num_shaders.to_u64()
     if count > MAX_BSCD_SHADERS {
@@ -336,13 +338,9 @@ pub fn d3d_decompress_shaders(
         if pp_shaders_va == 0 || !is_valid_guest_span(pp_shaders_va, out_bytes) {
             return E_INVALIDARG
         }
-        let _ = guest_zero(pp_shaders_va, out_bytes)
     }
-    if state.destroyed {
+    if state.destroyed || flags != 0u32 {
         return E_FAIL
-    }
-    if flags != 0u32 {
-        return E_INVALIDARG
     }
     let src = match read_required_src(src_va, src_size) {
         .Ok(b) => move b
@@ -366,7 +364,7 @@ pub fn d3d_decompress_shaders(
         }
         match (try shader_tools.decompress_shaders_indexed(src.view_of(), indices.view_of())) {
             .Ok(r) => move r
-            .Err(e) => return map_tool_err(e)
+            .Err(_) => return E_FAIL
         }
     } else {
         if count > 0 {
@@ -379,31 +377,33 @@ pub fn d3d_decompress_shaders(
         }
         match (try shader_tools.decompress_shaders_range(src.view_of(), start_index, num_shaders)) {
             .Ok(r) => move r
-            .Err(e) => return map_tool_err(e)
+            .Err(_) => return E_FAIL
         }
     }
 
-    let created: Vec<u64> = Vec.with_capacity(count)
+    let created: Vec<Option<u64>> = Vec.with_capacity(count)
     for i in 0u64..decoded.shaders.len() {
         match decoded.shaders[i] {
             .Some(bytes) => {
                 match (try create_blob_from_bytes(mut state, bytes.view_of())) {
-                    .Ok(va) => created.push(va)
+                    .Ok(va) => created.push(.Some(va))
                     .Err(hr) => {
                         for prev in created {
-                            if prev != 0 {
-                                let _ = blob_release(mut state, prev)
+                            if prev is .Some(pva) && pva != 0 {
+                                let _ = blob_release(mut state, pva)
                             }
                         }
                         return hr.raw
                     }
                 }
             }
-            .None => created.push(0u64)
+            .None => created.push(.None)
         }
     }
     for i in 0u64..created.len() {
-        let _ = guest_wr_u64(pp_shaders_va + i * 8, created[i])
+        if created[i] is .Some(va) {
+            let _ = guest_wr_u64(pp_shaders_va + i * 8, va)
+        }
     }
     if p_total_shaders != 0 {
         let _ = guest_wr_u32(p_total_shaders, decoded.total_shaders)
@@ -430,23 +430,35 @@ pub fn d3d_reflect(
     let .Some(iid) = guest_read_guid(iid_va) else {
         return E_INVALIDARG
     }
-    let is_d3d12 = if iid == IID_ID3D12ShaderReflection {
-        true
-    } else if is_d3d11_refl_iid(iid) || iid == IID_IUnknown {
-        false
-    } else {
-        return E_NOINTERFACE
-    }
     let src = match read_required_src(src_va, src_size) {
         .Ok(b) => move b
         .Err(hr) => return hr
+    }
+    match (try dxbc_core.Container.parse(src.view_of())) {
+        .Err(_) => return E_INVALIDARG
+        .Ok(c) => {
+            if c.total_size != src.len() || (try c.validate_strict()).is_err() {
+                return E_INVALIDARG
+            }
+        }
+    }
+    let is_d3d10 = iid == IID_ID3D10ShaderReflection
+    let is_d3d12 = if iid == IID_ID3D12ShaderReflection {
+        true
+    } else if is_d3d11_refl_iid(iid) || is_d3d10 || iid == IID_IUnknown {
+        false
+    } else {
+        return E_NOINTERFACE
     }
     let refl = match (try shader_tools.reflect_shader(src.view_of())) {
         .Ok(r) => move r
         .Err(e) => return map_tool_err(e)
     }
     match (try create_reflection_object_ex(mut state, move refl, is_d3d12, true)) {
-        .Ok((_, _, va)) => {
+        .Ok((slot_idx, gen, va)) => {
+            if is_d3d10 {
+                let _ = state.flg.d3d10_refl.insert(d3d10_refl_key(slot_idx, gen))
+            }
             let _ = guest_wr_u64(pp_reflector, va)
             S_OK
         }
@@ -738,6 +750,9 @@ pub fn d3d_get_trace_instruction_offsets(
     p_offsets: u64,
     p_total_insts: u64,
 ) -> i32 needs { port_guest_mem.GuestMemSys } {
+    if flags > 1u32 {
+        return E_INVALIDARG
+    }
     zero_opt_out_ptr(p_total_insts)
     if state.destroyed {
         return E_FAIL

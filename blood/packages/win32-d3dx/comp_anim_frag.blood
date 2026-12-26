@@ -1,0 +1,777 @@
+// SPDX-License-Identifier: MIT OR Apache-2.0
+/// Clean-room MIT/Apache-2.0 `D3DXCreateCompressedAnimationSet` /
+/// `ID3DXCompressedAnimationSet` (16 slots `0..=15`), `D3DXGatherFragments*`,
+/// and `ID3DXFragmentLinker` (16 slots `0..=15`).
+namespace win32_d3dx
+
+priv const D3DERR_NOTFOUND: i32 = -0x7789_F79A
+priv const FRAG_STREAM_MAGIC: u32 = 0x3147_4644u32 // "DFG1"
+
+/// `IID_ID3DXAnimationSet` (`{698CFB3F-9289-4D95-9A57-33A94B5A65F9}`).
+priv const IID_ID3DXAnimSet_Comp: port_bytes.Guid = port_bytes.Guid {
+    data1: 0x698C_FB3F, data2: 0x9289, data3: 0x4D95
+    data4: [0x9A, 0x57, 0x33, 0xA9, 0x4B, 0x5A, 0x65, 0xF9]
+}
+
+/// `IID_ID3DXCompressedAnimationSet` (`{6CC2480D-3808-4739-9F88-DE49FACD8D4C}`).
+priv const IID_ID3DXCompressedAnimationSet: port_bytes.Guid = port_bytes.Guid {
+    data1: 0x6CC2_480D, data2: 0x3808, data3: 0x4739
+    data4: [0x9F, 0x88, 0xDE, 0x49, 0xFA, 0xCD, 0x8D, 0x4C]
+}
+
+priv struct CompAnimObj {
+    header_va: u64
+    name_va: u64
+    name_bytes: Vec<u8>
+    refcount: u32
+    ticks_per_sec: f64
+    playback: u32
+    data: Vec<u8>
+    callbacks: Vec<CallbackKey>
+}
+
+priv fn comp_anim_period(obj: CompAnimObj) -> f64 {
+    if obj.ticks_per_sec <= 0.0 || obj.callbacks.is_empty() { return 0.0 }
+    let mx = 0.0
+    for i in 0u64..obj.callbacks.len() {
+        let t = obj.callbacks[i].time.to_f64()
+        if t > mx { mx = t }
+    }
+    mx / obj.ticks_per_sec
+}
+
+priv fn comp_anim_periodic_pos(playback: u32, period: f64, pos: f64) -> f64 {
+    if period <= 0.0 || !std.f64.is_finite(pos) { return 0.0 }
+    if playback == D3DXPLAY_ONCE {
+        if pos < 0.0 { return 0.0 }
+        if pos > period { return period }
+        return pos
+    }
+    if playback == D3DXPLAY_PINGPONG {
+        let span = 2.0 * period
+        let r = pos - std.f64.floor(pos / span) * span
+        return if r > period { span - r } else { r }
+    }
+    pos - std.f64.floor(pos / period) * period
+}
+
+/// `D3DXCreateCompressedAnimationSet(pName, TicksPerSec, Playback, pCompressedData, NumCb, pCb, ppSet)`.
+priv fn d3dx9_create_comp_anim_unlocked(a: Win64Args) -> D3dxUnlockedResult needs {
+    port_guest_mem.GuestMemSys, D3dxHost, D3dxStateLease
+} {
+    let name_va = a.rcx
+    let tps = std.f64.from_bits(a.xmm1)
+    let playback = low_u32(a.r8)
+    let buf_va = a.r9
+    let num_cb = low_u32(a.try_arg(4u64) ?? 0u64).to_u64()
+    let cb_va = a.try_arg(5u64) ?? 0u64
+    let pp_set = a.try_arg(6u64) ?? 0u64
+    if pp_set == 0u64 || !is_valid_guest_span(pp_set, 8u64) {
+        return .Handled(DispatchResult.ok_hr(D3DERR_INVALIDCALL))
+    }
+    let _ = guest_wr_u64(pp_set, 0u64)
+    if name_va == 0u64 || !std.f64.is_finite(tps) || tps <= 0.0 || playback > D3DXPLAY_PINGPONG
+        || buf_va == 0u64 || (num_cb > 0u64 && cb_va == 0u64) || num_cb > MAX_ANIM_KEYS
+    {
+        return .Handled(DispatchResult.ok_hr(D3DERR_INVALIDCALL))
+    }
+    let .Some(name_bytes) = guest_read_raw_cstr(name_va, MAX_PATH_UNITS) else {
+        return .Handled(DispatchResult.ok_hr(D3DERR_INVALIDCALL))
+    }
+    let cbs: Vec<CallbackKey> = Vec.with_capacity(num_cb)
+    for i in 0u64..num_cb {
+        let .Some(ck) = read_cb_key(cb_va + i * 16u64) else {
+            return .Handled(DispatchResult.ok_hr(D3DERR_INVALIDCALL))
+        }
+        cbs.push(ck)
+    }
+    let empty: [u64; 0] = []
+    let .Some(ptr_va) = d3dx_call_com(buf_va, 3u64, empty) else {
+        return .Handled(DispatchResult.ok_hr(D3DERR_INVALIDCALL))
+    }
+    let .Some(sz_u) = d3dx_call_com(buf_va, 4u64, empty) else {
+        return .Handled(DispatchResult.ok_hr(D3DERR_INVALIDCALL))
+    }
+    let sz = low_u32(sz_u).to_u64()
+    if ptr_va == 0u64 || sz == 0u64 {
+        return .Handled(DispatchResult.ok_hr(D3DERR_INVALIDCALL))
+    }
+    let .Some(data) = guest_read_vec(ptr_va, sz, MAX_BUFFER_BYTES) else {
+        return .Handled(DispatchResult.ok_hr(D3DERR_INVALIDCALL))
+    }
+    let .Some(st) = D3dxStateLease.take() else { return .StateUnavailable }
+    let .Some(owned_name) = guest_alloc_cstr_bytes(mut st, name_bytes.view_of()) else {
+        D3dxStateLease.put(move st)
+        return .Handled(DispatchResult.ok_hr(E_OUTOFMEMORY))
+    }
+    let vtbl = ext_vtable_va(st, VTABLE_OFF_COMP_ANIM)
+    let idx = st.ext.comp_anims.len().to_u32()
+    let .Some(hdr) = alloc_raw_com_header(mut st, vtbl, encode_header_tag(KIND_COMP_ANIM, idx, 1u32)) else {
+        let _ = (try st.heap.free(owned_name)).is_ok()
+        D3dxStateLease.put(move st)
+        return .Handled(DispatchResult.ok_hr(E_OUTOFMEMORY))
+    }
+    st.ext.comp_anims.push(.Some(CompAnimObj {
+        header_va: hdr, name_va: owned_name, name_bytes: move name_bytes, refcount: 1u32
+        ticks_per_sec: tps, playback, data: move data, callbacks: move cbs
+    }))
+    st.ext.ext_objects.insert(hdr, .CompAnim(idx))
+    D3dxStateLease.put(move st)
+    let _ = guest_wr_u64(pp_set, hdr)
+    .Handled(DispatchResult.ok_hr(S_OK))
+}
+
+priv fn dispatch_comp_anim_slot(
+    mut state: D3dxState,
+    slot: u64,
+    a: Win64Args,
+) -> DispatchResult needs { port_guest_mem.GuestMemSys } {
+    let this_va = a.rcx
+    let .Some(.CompAnim(idx_u)) = state.ext.ext_objects.lookup(this_va) else {
+        return if slot == 1u64 || slot == 2u64 || slot == 3u64 || slot == 6u64 || slot == 11u64 || slot == 14u64 {
+            DispatchResult.ok_u64(0u64)
+        } else if slot == 4u64 || slot == 5u64 || slot == 12u64 {
+            DispatchResult.ok_f64(0.0)
+        } else {
+            DispatchResult.ok_hr(D3DERR_INVALIDCALL)
+        }
+    }
+    let idx = idx_u.to_u64()
+    let .Ok(.Some(obj)) = try state.ext.comp_anims.replace(idx, .None) else {
+        return DispatchResult.ok_hr(D3DERR_INVALIDCALL)
+    }
+    if slot == 2u64 {
+        if obj.refcount > 1u32 {
+            obj.refcount -= 1u32
+            let rc = obj.refcount.to_u64()
+            let _ = (try state.ext.comp_anims.replace(idx, .Some(move obj))).is_ok()
+            return DispatchResult.ok_u64(rc)
+        }
+        let _ = (try state.heap.free(obj.name_va)).is_ok()
+        let _ = state.ext.ext_objects.remove(this_va)
+        poison_and_free_header(mut state, this_va)
+        return DispatchResult.ok_u64(0u64)
+    }
+    let period = comp_anim_period(obj)
+    let res = match slot {
+        0u64 => {
+            if !init_req_out_ptr(a.r8) { DispatchResult.ok_hr(E_POINTER) }
+            else if guest_read_guid(a.rdx) is .Some(iid) {
+                if iid == IID_IUnknown || iid == IID_ID3DXAnimSet_Comp || iid == IID_ID3DXCompressedAnimationSet {
+                    obj.refcount += 1u32
+                    let _ = guest_wr_u64(a.r8, this_va)
+                    DispatchResult.ok_hr(S_OK)
+                } else { DispatchResult.ok_hr(E_NOINTERFACE) }
+            } else { DispatchResult.ok_hr(E_POINTER) }
+        }
+        1u64 => { obj.refcount += 1u32; DispatchResult.ok_u64(obj.refcount.to_u64()) }
+        3u64 => DispatchResult.ok_u64(obj.name_va)
+        4u64 => DispatchResult.ok_f64(period)
+        5u64 => DispatchResult.ok_f64(comp_anim_periodic_pos(obj.playback, period, std.f64.from_bits(a.xmm1)))
+        6u64 => DispatchResult.ok_u64(0u64)
+        7u64 => DispatchResult.ok_hr(D3DERR_INVALIDCALL)
+        8u64 => {
+            if a.rdx == 0u64 || a.r8 == 0u64 { DispatchResult.ok_hr(D3DERR_INVALIDCALL) }
+            else { DispatchResult.ok_hr(D3DERR_NOTFOUND) }
+        }
+        9u64 => {
+            let pos = std.f64.from_bits(a.xmm1)
+            let p_rot = a.try_arg(4u64) ?? 0u64
+            let p_trans = a.try_arg(5u64) ?? 0u64
+            if !std.f64.is_finite(pos) || a.r9 == 0u64 || p_rot == 0u64 || p_trans == 0u64 {
+                DispatchResult.ok_hr(D3DERR_INVALIDCALL)
+            } else { DispatchResult.ok_hr(E_NOTIMPL) }
+        }
+        10u64 => {
+            let pos = std.f64.from_bits(a.xmm1)
+            let flags = low_u32(a.r8)
+            let p_pos = a.r9
+            let pp_data = a.try_arg(4u64) ?? 0u64
+            if (flags & 0xFFFF_FFFCu32) != 0u32 {
+                DispatchResult.ok_hr(D3DERR_INVALIDCALL)
+            } else if obj.callbacks.is_empty() || !std.f64.is_finite(pos) {
+                DispatchResult.ok_hr(S_FALSE)
+            } else {
+                let excl = (flags & D3DXCB_EXCLUDING_INITIAL) != 0u32
+                let behind = (flags & D3DXCB_BEHIND_INITIAL) != 0u32
+                let has_best = false
+                let best_t = 0.0
+                let best_data = 0u64
+                for i in 0u64..obj.callbacks.len() {
+                    let base = obj.callbacks[i].time.to_f64() / obj.ticks_per_sec
+                    let dv = obj.callbacks[i].data_va
+                    if obj.playback == D3DXPLAY_LOOP && period > 0.0 {
+                        let cyc = std.f64.floor((pos - base) / period)
+                        let c0 = base + cyc * period
+                        consider_cb_candidate(c0 - period, dv, pos, excl, behind, mut has_best, mut best_t, mut best_data)
+                        consider_cb_candidate(c0, dv, pos, excl, behind, mut has_best, mut best_t, mut best_data)
+                        consider_cb_candidate(c0 + period, dv, pos, excl, behind, mut has_best, mut best_t, mut best_data)
+                    } else if obj.playback == D3DXPLAY_PINGPONG && period > 0.0 {
+                        let span = 2.0 * period
+                        let mirror = span - base
+                        let cyc0 = std.f64.floor((pos - base) / span)
+                        let b0 = base + cyc0 * span
+                        consider_cb_candidate(b0 - span, dv, pos, excl, behind, mut has_best, mut best_t, mut best_data)
+                        consider_cb_candidate(b0, dv, pos, excl, behind, mut has_best, mut best_t, mut best_data)
+                        consider_cb_candidate(b0 + span, dv, pos, excl, behind, mut has_best, mut best_t, mut best_data)
+                        let cyc1 = std.f64.floor((pos - mirror) / span)
+                        let b1 = mirror + cyc1 * span
+                        consider_cb_candidate(b1 - span, dv, pos, excl, behind, mut has_best, mut best_t, mut best_data)
+                        consider_cb_candidate(b1, dv, pos, excl, behind, mut has_best, mut best_t, mut best_data)
+                        consider_cb_candidate(b1 + span, dv, pos, excl, behind, mut has_best, mut best_t, mut best_data)
+                    } else {
+                        consider_cb_candidate(base, dv, pos, excl, behind, mut has_best, mut best_t, mut best_data)
+                    }
+                }
+                if !has_best { DispatchResult.ok_hr(S_FALSE) }
+                else {
+                    if p_pos != 0u64 { let _ = guest_wr_f64(p_pos, best_t) }
+                    if pp_data != 0u64 { let _ = guest_wr_u64(pp_data, best_data) }
+                    DispatchResult.ok_hr(S_OK)
+                }
+            }
+        }
+        11u64 => DispatchResult.ok_u64(obj.playback.to_u64())
+        12u64 => DispatchResult.ok_f64(obj.ticks_per_sec)
+        13u64 => {
+            if a.rdx == 0u64 || !is_valid_guest_span(a.rdx, 8u64) {
+                DispatchResult.ok_hr(D3DERR_INVALIDCALL)
+            } else {
+                DispatchResult.ok_hr(write_bytes_blob(mut state, obj.data.view_of(), false, a.rdx))
+            }
+        }
+        14u64 => DispatchResult.ok_u64(obj.callbacks.len())
+        15u64 => {
+            let p = a.rdx
+            if p == 0u64 || !is_valid_guest_span(p, obj.callbacks.len() * 16u64) {
+                DispatchResult.ok_hr(D3DERR_INVALIDCALL)
+            } else {
+                for i in 0u64..obj.callbacks.len() {
+                    let _ = guest_wr_f32(p + i * 16u64, obj.callbacks[i].time)
+                    let _ = guest_wr_u64(p + i * 16u64 + 8u64, obj.callbacks[i].data_va)
+                }
+                DispatchResult.ok_hr(S_OK)
+            }
+        }
+        _ => DispatchResult.ok_hr(E_NOTIMPL)
+    }
+    let _ = (try state.ext.comp_anims.replace(idx, .Some(move obj))).is_ok()
+    res
+}
+
+priv fn comp_anim_is_live(state: D3dxState, va: u64) -> bool {
+    let .Some(.CompAnim(idx)) = state.ext.ext_objects.lookup(va) else { return false }
+    match state.ext.comp_anims.get_view(idx.to_u64()) {
+        .Some(.Some(o)) => o.header_va == va
+        _ => false
+    }
+}
+
+priv fn comp_anim_matches_name(state: D3dxState, va: u64, want: [u8]) -> bool {
+    let .Some(.CompAnim(idx)) = state.ext.ext_objects.lookup(va) else { return false }
+    let .Some(.Some(o)) = state.ext.comp_anims.get_view(idx.to_u64()) else { return false }
+    bytes_equal(o.name_bytes.view_of(), want)
+}
+
+priv fn comp_anim_collect_callbacks(
+    state: D3dxState,
+    va: u64,
+    pos0: f64, pos1: f64,
+    t0: f64, t1: f64,
+    track: u32,
+    mut out: Vec<PendingAnimCb>,
+) {
+    let .Some(.CompAnim(idx)) = state.ext.ext_objects.lookup(va) else { return }
+    let .Some(.Some(o)) = state.ext.comp_anims.get_view(idx.to_u64()) else { return }
+    if o.callbacks.is_empty() || o.ticks_per_sec <= 0.0 || pos1 <= pos0 { return }
+    let span = pos1 - pos0
+    let period = comp_anim_period(o)
+    for i in 0u64..o.callbacks.len() {
+        let base = o.callbacks[i].time.to_f64() / o.ticks_per_sec
+        if o.playback == D3DXPLAY_LOOP && period > 0.0 {
+            let cyc = std.f64.floor((pos0 - base) / period)
+            for d in -1i64..=3i64 {
+                let c = base + (cyc + d.to_f64()) * period
+                if c > pos0 && c <= pos1 {
+                    out.push(PendingAnimCb { track, data_va: o.callbacks[i].data_va, order_t: t0 + (t1 - t0) * ((c - pos0) / span) })
+                }
+            }
+        } else if base > pos0 && base <= pos1 {
+            out.push(PendingAnimCb { track, data_va: o.callbacks[i].data_va, order_t: t0 + (t1 - t0) * ((base - pos0) / span) })
+        }
+    }
+}
+
+// ---------------------------------------------------------------------------
+// `D3DXGatherFragments*` & `ID3DXFragmentLinker` (16 slots `0..=15`)
+// ---------------------------------------------------------------------------
+
+priv struct FragEntry {
+    name: str
+    handle_va: u64
+    target: u32
+}
+
+priv struct FragLinkerExt {
+    header_va: u64
+    dev_va: u64
+    refcount: u32
+    frags: Vec<FragEntry>
+}
+
+@overflow(wrap)
+priv fn frag_fnv1a(bytes: [u8]) -> u32 {
+    let h = 0x811C_9DC5u32
+    for i in 0u64..bytes.len() {
+        h ^= bytes[i].to_u32()
+        h *= 0x0100_0193u32
+    }
+    h
+}
+
+priv fn frag_target_code(tok: str) -> Option<(u32, bool)> {
+    match tok {
+        "vs_1_1" => .Some((0xFFFE_0101u32, true))
+        "vs_2_0" | "vs_2_a" | "vs_2_sw" => .Some((0xFFFE_0200u32, true))
+        "vs_3_0" | "vs_3_sw" => .Some((0xFFFE_0300u32, true))
+        "ps_1_1" => .Some((0xFFFF_0101u32, false))
+        "ps_1_2" => .Some((0xFFFF_0102u32, false))
+        "ps_1_3" => .Some((0xFFFF_0103u32, false))
+        "ps_1_4" => .Some((0xFFFF_0104u32, false))
+        "ps_2_0" | "ps_2_a" | "ps_2_b" | "ps_2_sw" => .Some((0xFFFF_0200u32, false))
+        "ps_3_0" | "ps_3_sw" => .Some((0xFFFF_0300u32, false))
+        _ => .None
+    }
+}
+
+priv fn is_ident_ch(b: u8) -> bool {
+    (b >= 'a' && b <= 'z') || (b >= 'A' && b <= 'Z') || (b >= '0' && b <= '9') || b == '_'
+}
+
+priv fn tokenize_frag_src(src: str) -> Vec<str> {
+    let raw: [u8] = src
+    let out: Vec<str> = Vec.new()
+    let i = 0u64
+    let n = raw.len()
+    while i < n {
+        let b = raw[i]
+        if b == ' ' || b == '\t' || b == '\r' || b == '\n' { i += 1u64; continue }
+        if b == '/' && i + 1u64 < n && raw[i + 1u64] == '/' {
+            while i < n && raw[i] != '\n' { i += 1u64 }
+            continue
+        }
+        if b == '/' && i + 1u64 < n && raw[i + 1u64] == '*' {
+            i += 2u64
+            while i + 1u64 < n && !(raw[i] == '*' && raw[i + 1u64] == '/') { i += 1u64 }
+            if i + 1u64 < n { i += 2u64 }
+            continue
+        }
+        if b == '#' {
+            while i < n && raw[i] != '\n' { i += 1u64 }
+            continue
+        }
+        if is_ident_ch(b) {
+            let buf = std.bytes.Bytes.new()
+            while i < n && is_ident_ch(raw[i]) { buf.push_byte(raw[i]); i += 1u64 }
+            if (try buf.to_str()) is .Ok(s) { out.push(move s) }
+        } else {
+            let buf = std.bytes.Bytes.new()
+            buf.push_byte(b)
+            i += 1u64
+            if (try buf.to_str()) is .Ok(s) { out.push(move s) }
+        }
+    }
+    out
+}
+
+priv fn parse_frag_decls(src: str) -> Result<Vec<(str, u32)>, str> {
+    let toks = tokenize_frag_src(src)
+    let out: Vec<(str, u32)> = Vec.new()
+    let i = 0u64
+    let n = toks.len()
+    while i + 4u64 < n {
+        let kw = toks[i]
+        if kw == "vertexfragment" || kw == "pixelfragment" {
+            let want_vs = kw == "vertexfragment"
+            let name = toks[i + 1u64]
+            if toks[i + 2u64] == "=" && toks[i + 3u64] == "compile_fragment" {
+                let target_str = toks[i + 4u64]
+                let .Some((code, is_vs)) = frag_target_code(target_str) else {
+                    return .Err("error: unsupported fragment target '$target_str'\n")
+                }
+                if is_vs != want_vs {
+                    return .Err("error: fragment '$name' stage mismatches target '$target_str'\n")
+                }
+                out.push((name.clone(), code))
+                i += 5u64
+                continue
+            }
+        }
+        i += 1u64
+    }
+    .Ok(move out)
+}
+
+priv fn encode_frag_stream(items: [(str, u32)]) -> Vec<u8> {
+    let body = std.bytes.Bytes.new()
+    body.push_u32_le(items.len().to_u32())
+    for i in 0u64..items.len() {
+        let (name, target) = items[i]
+        let nb: [u8] = name
+        body.push_u32_le(target)
+        body.push_u32_le(nb.len().to_u32())
+        body.push_bytes(nb)
+        while (body.len() % 4u64) != 0u64 { body.push_byte(0u8) }
+    }
+    let body_v = std.bytes.Bytes.into_vec(move body)
+    let csum = frag_fnv1a(body_v.view_of())
+    let buf = std.bytes.Bytes.with_capacity(16u64 + body_v.len() + 4u64)
+    buf.push_u32_le(FRAG_STREAM_MAGIC)
+    buf.push_u32_le(1u32)
+    buf.push_u32_le(body_v.len().to_u32())
+    buf.push_u32_le(csum)
+    buf.push_bytes(body_v.view_of())
+    while buf.len() < 20u64 || (buf.len() % 4u64) != 0u64 { buf.push_byte(0u8) }
+    std.bytes.Bytes.into_vec(move buf)
+}
+
+priv fn decode_frag_stream(raw: [u8]) -> Option<Vec<(str, u32)>> {
+    if raw.len() < 16u64 { return .None }
+    if std.bytes.load_u32_le(raw, 0u64) != FRAG_STREAM_MAGIC { return .None }
+    if std.bytes.load_u32_le(raw, 4u64) != 1u32 { return .None }
+    let blen = std.bytes.load_u32_le(raw, 8u64).to_u64()
+    let csum = std.bytes.load_u32_le(raw, 12u64)
+    if 16u64 + blen > raw.len() || blen < 4u64 { return .None }
+    if frag_fnv1a(raw[16u64..16u64 + blen]) != csum { return .None }
+    let pos = 16u64
+    let cnt = std.bytes.load_u32_le(raw, pos).to_u64()
+    pos += 4u64
+    if cnt > 4096u64 { return .None }
+    let out: Vec<(str, u32)> = Vec.with_capacity(cnt)
+    for _ in 0u64..cnt {
+        if pos + 8u64 > 16u64 + blen { return .None }
+        let target = std.bytes.load_u32_le(raw, pos)
+        let nlen = std.bytes.load_u32_le(raw, pos + 4u64).to_u64()
+        pos += 8u64
+        if pos + nlen > 16u64 + blen { return .None }
+        let nb = Vec.zeroed_u8(nlen)
+        for k in 0u64..nlen { nb[k] = raw[pos + k] }
+        let name = (try std.text.from_utf8(nb)).ok()?
+        pos += nlen
+        while (pos % 4u64) != 0u64 { pos += 1u64 }
+        out.push((move name, target))
+    }
+    .Some(move out)
+}
+
+priv fn gather_fragments_from_str(
+    src: str,
+    defines_va: u64,
+    inc_va: u64,
+    pp_shader: u64,
+    pp_err: u64,
+) -> D3dxUnlockedResult needs { port_guest_mem.GuestMemSys, D3dxHost, D3dxStateLease } {
+    let .Some(defs) = read_d3d_macros(defines_va) else {
+        return .Handled(DispatchResult.ok_hr(D3DERR_INVALIDCALL))
+    }
+    let pre = if inc_va != 0u64 {
+        provide { D3dxIncludeAdapter(inc_va) } {
+            try shader_tools.preprocess_hlsl_with_resolver(src, "fragments.hlsl", defs.view_of())
+        }
+    } else {
+        try shader_tools.preprocess_hlsl(src, "fragments.hlsl", defs.view_of())
+    }
+    let text = match pre {
+        .Ok(t) => move t
+        .Err(err) => {
+            let b = std.bytes.of_str(err.message())
+            let _ = write_blob_unlocked(b.view_of(), true, pp_err)
+            return .Handled(DispatchResult.ok_hr(E_FAIL))
+        }
+    }
+    let frags = match parse_frag_decls(text) {
+        .Ok(f) => move f
+        .Err(msg) => {
+            let b = std.bytes.of_str(msg)
+            let _ = write_blob_unlocked(b.view_of(), true, pp_err)
+            return .Handled(DispatchResult.ok_hr(E_FAIL))
+        }
+    }
+    let stream = encode_frag_stream(frags.view_of())
+    let .Some(st) = D3dxStateLease.take() else { return .StateUnavailable }
+    let hr = write_bytes_blob(mut st, stream.view_of(), false, pp_shader)
+    if hr == S_OK {
+        if guest_rd_u64(pp_shader) is .Some(bva) {
+            let pva = buffer_get_pointer(st, bva)
+            if pva != 0u64 { st.ext.known_frag_bufs.insert(pva, stream.len()) }
+        }
+    }
+    D3dxStateLease.put(move st)
+    .Handled(DispatchResult.ok_hr(hr))
+}
+
+priv fn d3dx9_gather_fragments_unlocked(a: Win64Args, kind: u32) -> D3dxUnlockedResult needs {
+    port_guest_mem.GuestMemSys, std.sys.Fs, D3dxHost, D3dxStateLease
+} {
+    let shift: u64 = if kind == 1u32 || kind == 2u32 { 0u64 } else { 1u64 }
+    let defs_va = a.try_arg(1u64 + shift) ?? 0u64
+    let inc_va = a.try_arg(2u64 + shift) ?? 0u64
+    let pp_shader = a.try_arg(4u64 + shift) ?? 0u64
+    let pp_err = a.try_arg(5u64 + shift) ?? 0u64
+    zero_opt_out_ptr(pp_shader)
+    zero_opt_out_ptr(pp_err)
+    if pp_shader == 0u64 || !is_valid_guest_span(pp_shader, 8u64) {
+        return .Handled(DispatchResult.ok_hr(D3DERR_INVALIDCALL))
+    }
+    let src: str = if kind == 0u32 {
+        let len = low_u32(a.rdx).to_u64()
+        if a.rcx == 0u64 || len == 0u64 { return .Handled(DispatchResult.ok_hr(D3DERR_INVALIDCALL)) }
+        match read_shader_source(a.rcx, len) {
+            .Ok(s) => move s
+            .Err(_) => return .Handled(DispatchResult.ok_hr(D3DERR_INVALIDCALL))
+        }
+    } else if kind == 1u32 || kind == 2u32 {
+        if a.rcx == 0u64 { return .Handled(DispatchResult.ok_hr(D3DERR_INVALIDCALL)) }
+        let .Some(wp) = read_guest_path(a.rcx, kind == 2u32) else { return .Handled(DispatchResult.ok_hr(D3DXERR_INVALIDDATA)) }
+        let .Some(st) = D3dxStateLease.take() else { return .StateUnavailable }
+        let opt = read_vfs_image_bytes(st, wp)
+        D3dxStateLease.put(move st)
+        let .Some(bytes) = opt else { return .Handled(DispatchResult.ok_hr(D3DXERR_INVALIDDATA)) }
+        match (try std.text.from_utf8(bytes)) {
+            .Ok(s) => move s
+            .Err(_) => return .Handled(DispatchResult.ok_hr(D3DXERR_INVALIDDATA))
+        }
+    } else {
+        let hmod = a.rcx
+        let name_va = a.rdx
+        if name_va == 0u64 { return .Handled(DispatchResult.ok_hr(D3DERR_INVALIDCALL)) }
+        let .Some(bytes) = load_pe_resource_by_type(hmod, name_va, kind == 4u32, D3D_RT_RCDATA) else {
+            return .Handled(DispatchResult.ok_hr(D3DXERR_INVALIDDATA))
+        }
+        match (try std.text.from_utf8(bytes)) {
+            .Ok(s) => move s
+            .Err(_) => return .Handled(DispatchResult.ok_hr(D3DXERR_INVALIDDATA))
+        }
+    }
+    gather_fragments_from_str(src, defs_va, inc_va, pp_shader, pp_err)
+}
+
+priv fn frag_linker_find(frags: [FragEntry], h_va: u64) -> Option<u64> needs { port_guest_mem.GuestMemSys } {
+    if h_va == 0u64 { return .None }
+    for i in 0u64..frags.len() {
+        if frags[i].handle_va == h_va { return .Some(i) }
+    }
+    let .Ok(want) = try win32_rt_base.read_cstr_u8(h_va, MAX_SHADER_NAME_BYTES) else { return .None }
+    for i in 0u64..frags.len() {
+        if frags[i].name == want { return .Some(i) }
+    }
+    .None
+}
+
+priv fn d3dx9_create_frag_linker_ex_unlocked(dev: u64, pp: u64) -> D3dxUnlockedResult needs {
+    port_guest_mem.GuestMemSys, D3dxHost, D3dxStateLease
+} {
+    if dev == 0u64 || pp == 0u64 || !is_valid_guest_span(pp, 8u64) {
+        return .Handled(DispatchResult.ok_hr(D3DERR_INVALIDCALL))
+    }
+    let empty: [u64; 0] = []
+    let _ = d3dx_call_com(dev, 1u64, empty)
+    let .Some(st) = D3dxStateLease.take() else { return .StateUnavailable }
+    let vtbl = ext_vtable_va(st, VTABLE_OFF_FRAG_LINKER)
+    let idx = st.ext.frag_linkers.len().to_u32()
+    let .Some(hdr) = alloc_raw_com_header(mut st, vtbl, encode_header_tag(KIND_FRAG_LINKER, idx, 1u32)) else {
+        D3dxStateLease.put(move st)
+        let _ = d3dx_call_com(dev, 2u64, empty)
+        return .Handled(DispatchResult.ok_hr(E_OUTOFMEMORY))
+    }
+    st.ext.frag_linkers.push(.Some(FragLinkerExt { header_va: hdr, dev_va: dev, refcount: 1u32, frags: Vec.new() }))
+    st.ext.ext_objects.insert(hdr, .FragLinker(idx))
+    D3dxStateLease.put(move st)
+    let _ = guest_wr_u64(pp, hdr)
+    .Handled(DispatchResult.ok_hr(S_OK))
+}
+
+priv fn frag_linker_dispatch_ex_unlocked(slot: u64, a: Win64Args) -> D3dxUnlockedResult needs {
+    port_guest_mem.GuestMemSys, D3dxHost, D3dxStateLease
+} {
+    let this_va = a.rcx
+    let .Some(st) = D3dxStateLease.take() else { return .StateUnavailable }
+    let .Some(.FragLinker(idx_u)) = st.ext.ext_objects.lookup(this_va) else {
+        D3dxStateLease.put(move st)
+        return .Handled(DispatchResult.ok_u64(0u64))
+    }
+    let idx = idx_u.to_u64()
+    let .Ok(.Some(obj)) = try st.ext.frag_linkers.replace(idx, .None) else {
+        D3dxStateLease.put(move st)
+        return .Handled(DispatchResult.ok_u64(0u64))
+    }
+    let empty: [u64; 0] = []
+    if slot == 2u64 {
+        if obj.refcount > 1u32 {
+            obj.refcount -= 1u32
+            let rc = obj.refcount.to_u64()
+            let _ = (try st.ext.frag_linkers.replace(idx, .Some(move obj))).is_ok()
+            D3dxStateLease.put(move st)
+            return .Handled(DispatchResult.ok_u64(rc))
+        }
+        let dev = obj.dev_va
+        for i in 0u64..obj.frags.len() {
+            let _ = (try st.heap.free(obj.frags[i].handle_va)).is_ok()
+        }
+        let _ = st.ext.ext_objects.remove(this_va)
+        poison_and_free_header(mut st, this_va)
+        D3dxStateLease.put(move st)
+        let _ = d3dx_call_com(dev, 2u64, empty)
+        return .Handled(DispatchResult.ok_u64(0u64))
+    }
+    if slot == 3u64 {
+        let dev = obj.dev_va
+        let _ = (try st.ext.frag_linkers.replace(idx, .Some(move obj))).is_ok()
+        D3dxStateLease.put(move st)
+        if a.rdx == 0u64 || !is_valid_guest_span(a.rdx, 8u64) {
+            return .Handled(DispatchResult.ok_hr(D3DERR_INVALIDCALL))
+        }
+        let _ = d3dx_call_com(dev, 1u64, empty)
+        let _ = guest_wr_u64(a.rdx, dev)
+        return .Handled(DispatchResult.ok_hr(S_OK))
+    }
+    let res = match slot {
+        0u64 => {
+            if init_req_out_ptr(a.r8) && guest_read_guid(a.rdx) == .Some(IID_IUnknown) {
+                obj.refcount += 1u32
+                let _ = guest_wr_u64(a.r8, this_va)
+                DispatchResult.ok_hr(S_OK)
+            } else { DispatchResult.ok_hr(E_NOINTERFACE) }
+        }
+        1u64 => { obj.refcount += 1u32; DispatchResult.ok_u64(obj.refcount.to_u64()) }
+        4u64 => DispatchResult.ok_u64(obj.frags.len())
+        5u64 => {
+            let i = low_u32(a.rdx).to_u64()
+            DispatchResult.ok_u64(if i < obj.frags.len() { obj.frags[i].handle_va } else { 0u64 })
+        }
+        6u64 => {
+            match frag_linker_find(obj.frags.view_of(), a.rdx) {
+                .Some(i) => DispatchResult.ok_u64(obj.frags[i].handle_va)
+                .None => DispatchResult.ok_u64(0u64)
+            }
+        }
+        7u64 => {
+            let p_desc = a.r8
+            if p_desc == 0u64 || !is_valid_guest_span(p_desc, 12u64) {
+                DispatchResult.ok_hr(D3DERR_INVALIDCALL)
+            } else {
+                match frag_linker_find(obj.frags.view_of(), a.rdx) {
+                    .Some(i) => {
+                        let _ = guest_wr_u64(p_desc, obj.frags[i].handle_va)
+                        let _ = guest_wr_u32(p_desc + 8u64, obj.frags[i].target)
+                        DispatchResult.ok_hr(S_OK)
+                    }
+                    .None => DispatchResult.ok_hr(D3DERR_INVALIDCALL)
+                }
+            }
+        }
+        8u64 => {
+            let p_frag = a.rdx
+            if p_frag == 0u64 { DispatchResult.ok_hr(D3DERR_INVALIDCALL) }
+            else {
+                match st.ext.known_frag_bufs.lookup(p_frag) {
+                    .None => DispatchResult.ok_hr(E_NOTIMPL)
+                    .Some(sz) => {
+                        match guest_read_vec(p_frag, sz, MAX_BUFFER_BYTES) {
+                            .None => DispatchResult.ok_hr(D3DXERR_INVALIDDATA)
+                            .Some(raw) => match decode_frag_stream(raw.view_of()) {
+                                .None => DispatchResult.ok_hr(D3DXERR_INVALIDDATA)
+                                .Some(items) => {
+                                    let dup = false
+                                    for k in 0u64..items.len() {
+                                        for j in 0u64..obj.frags.len() {
+                                            if obj.frags[j].name == items[k].0 { dup = true; break }
+                                        }
+                                        if dup { break }
+                                    }
+                                    if dup {
+                                        DispatchResult.ok_hr(D3DXERR_INVALIDDATA)
+                                    } else {
+                                        let ok = for k in 0u64..items.len() {
+                                            let (nm, tgt) = items[k]
+                                            let nb = std.bytes.of_str(nm)
+                                            let .Some(hva) = guest_alloc_cstr_bytes(mut st, nb.view_of()) else { break false }
+                                            obj.frags.push(FragEntry { name: nm.clone(), handle_va: hva, target: tgt })
+                                        } else { true }
+                                        DispatchResult.ok_hr(if ok { S_OK } else { E_OUTOFMEMORY })
+                                    }
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+        }
+        9u64 => {
+            let pp = a.rdx
+            if pp == 0u64 || !is_valid_guest_span(pp, 8u64) { DispatchResult.ok_hr(D3DERR_INVALIDCALL) }
+            else {
+                let items: Vec<(str, u32)> = Vec.with_capacity(obj.frags.len())
+                for i in 0u64..obj.frags.len() { items.push((obj.frags[i].name.clone(), obj.frags[i].target)) }
+                let stream = encode_frag_stream(items.view_of())
+                let hr = write_bytes_blob(mut st, stream.view_of(), false, pp)
+                if hr == S_OK && guest_rd_u64(pp) is .Some(bva) {
+                    st.ext.known_frag_bufs.insert(buffer_get_pointer(st, bva), stream.len())
+                }
+                DispatchResult.ok_hr(hr)
+            }
+        }
+        10u64 => {
+            let pp = a.r8
+            if pp == 0u64 || !is_valid_guest_span(pp, 8u64) { DispatchResult.ok_hr(D3DERR_INVALIDCALL) }
+            else {
+                match frag_linker_find(obj.frags.view_of(), a.rdx) {
+                    .None => DispatchResult.ok_hr(D3DERR_INVALIDCALL)
+                    .Some(i) => {
+                        let items: Vec<(str, u32)> = [(obj.frags[i].name.clone(), obj.frags[i].target)]
+                        let stream = encode_frag_stream(items.view_of())
+                        let hr = write_bytes_blob(mut st, stream.view_of(), false, pp)
+                        if hr == S_OK && guest_rd_u64(pp) is .Some(bva) {
+                            st.ext.known_frag_bufs.insert(buffer_get_pointer(st, bva), stream.len())
+                        }
+                        DispatchResult.ok_hr(hr)
+                    }
+                }
+            }
+        }
+        11u64 | 12u64 | 13u64 => {
+            let handles_va = a.r9
+            let cnt = low_u32(a.try_arg(4u64) ?? 0u64).to_u64()
+            let pp_shader = a.try_arg(5u64) ?? 0u64
+            let pp_err = a.try_arg(6u64) ?? 0u64
+            zero_opt_out_ptr(pp_shader)
+            zero_opt_out_ptr(pp_err)
+            if a.rdx == 0u64 || handles_va == 0u64 || cnt == 0u64 || pp_shader == 0u64 {
+                DispatchResult.ok_hr(D3DERR_INVALIDCALL)
+            } else {
+                let want_hi: u32 = if slot == 12u64 { 0xFFFEu32 } else if slot == 13u64 { 0xFFFFu32 } else { 0u32 }
+                let bad = for k in 0u64..cnt {
+                    let hva = guest_rd_u64(handles_va + k * 8u64) ?? 0u64
+                    match frag_linker_find(obj.frags.view_of(), hva) {
+                        .None => break true
+                        .Some(i) => {
+                            if want_hi != 0u32 && (obj.frags[i].target >> 16u32) != want_hi { break true }
+                        }
+                    }
+                } else { false }
+                if bad {
+                    let _ = write_cstr_blob(mut st, "error: invalid fragment handle or stage mismatch\n", pp_err)
+                    DispatchResult.ok_hr(D3DERR_INVALIDCALL)
+                } else {
+                    let _ = write_cstr_blob(mut st, "error: SM1-3 fragment shader linking is not implemented\n", pp_err)
+                    DispatchResult.ok_hr(E_NOTIMPL)
+                }
+            }
+        }
+        14u64 | 15u64 => DispatchResult.ok_hr(S_OK)
+        _ => DispatchResult.ok_hr(E_NOTIMPL)
+    }
+    let _ = (try st.ext.frag_linkers.replace(idx, .Some(move obj))).is_ok()
+    D3dxStateLease.put(move st)
+    .Handled(res)
+}

@@ -230,6 +230,7 @@ priv fn write_sig_param_desc(
     mut obj: ReflectionObj,
     param: dxbc_core.SignatureParameter,
     dst_va: u64,
+    is_d3d10: bool,
 ) -> i32 needs { port_guest_mem.GuestMemSys } {
     let .Some(name_va) = intern_string(mut state, mut obj, param.semantic_name) else {
         return E_OUTOFMEMORY
@@ -242,9 +243,16 @@ priv fn write_sig_param_desc(
     std.bytes.store_u32_le_slice(mut buf, 20, param.component_type)
     buf[24] = param.mask
     buf[25] = param.read_write_mask
-    std.bytes.store_u32_le_slice(mut buf, 28, param.stream)
-    std.bytes.store_u32_le_slice(mut buf, 32, param.min_precision)
-    if !guest_write_bytes(dst_va, buf) {
+    if !is_d3d10 {
+        std.bytes.store_u32_le_slice(mut buf, 28, param.stream)
+        std.bytes.store_u32_le_slice(mut buf, 32, param.min_precision)
+    }
+    let ok = if is_d3d10 {
+        guest_write_bytes(dst_va, buf[0..32])
+    } else {
+        guest_write_bytes(dst_va, buf)
+    }
+    if !ok {
         return E_INVALIDARG
     }
     S_OK
@@ -353,7 +361,14 @@ pub fn refl_query_interface(
         put_reflection(mut state, slot_idx, gen, move obj)
         return E_POINTER
     }
-    let want_d3d12: Option<bool> = if iid == IID_IUnknown {
+    let is_d3d10 = state.flg.d3d10_refl.contains(d3d10_refl_key(slot_idx, gen))
+    let want_d3d12: Option<bool> = if is_d3d10 {
+        if iid == IID_IUnknown || iid == IID_ID3D10ShaderReflection {
+            .Some(false)
+        } else {
+            .None
+        }
+    } else if iid == IID_IUnknown {
         .Some(obj.primary_is_d3d12)
     } else if is_d3d11_refl_iid(iid) {
         .Some(false)
@@ -420,6 +435,7 @@ pub fn refl_release(
         put_reflection(mut state, slot_idx, gen, move obj)
         return rem
     }
+    let _ = state.flg.d3d10_refl.remove(d3d10_refl_key(slot_idx, gen))
     free_reflection_resources(mut state, move obj)
     recycle_reflection_slot(mut state, slot_idx, gen)
     state.live_reflections -= 1
@@ -432,10 +448,16 @@ pub fn refl_get_desc(
     this_va: u64,
     desc_va: u64,
 ) -> i32 needs { port_guest_mem.GuestMemSys } {
-    if desc_va == 0 || !is_valid_guest_span(desc_va, D3D11_SHADER_DESC_SIZE) {
+    if desc_va == 0 {
         return E_INVALIDARG
     }
     let .Some((slot_idx, gen, obj)) = take_reflection(mut state, this_va) else {
+        return E_INVALIDARG
+    }
+    let is_d3d10 = state.flg.d3d10_refl.contains(d3d10_refl_key(slot_idx, gen))
+    let need = if is_d3d10 { D3D10_SHADER_DESC_SIZE } else { D3D11_SHADER_DESC_SIZE }
+    if !is_valid_guest_span(desc_va, need) {
+        put_reflection(mut state, slot_idx, gen, move obj)
         return E_INVALIDARG
     }
     let creator_str = obj.refl.creator.clone()
@@ -488,7 +510,12 @@ pub fn refl_get_desc(
     }
     std.bytes.store_u32_le_slice(mut buf, 124, obj.refl.patch_constant_parameters.len().to_u32())
     put_reflection(mut state, slot_idx, gen, move obj)
-    if !guest_write_bytes(desc_va, buf) {
+    let ok = if is_d3d10 {
+        guest_write_bytes(desc_va, buf[0..120])
+    } else {
+        guest_write_bytes(desc_va, buf)
+    }
+    if !ok {
         return E_INVALIDARG
     }
     S_OK
@@ -627,16 +654,22 @@ pub fn refl_get_input_parameter_desc(
     index: u32,
     desc_va: u64,
 ) -> i32 needs { port_guest_mem.GuestMemSys } {
-    if desc_va == 0 || !is_valid_guest_span(desc_va, D3D11_SIGNATURE_PARAMETER_DESC_SIZE) {
+    if desc_va == 0 {
         return E_INVALIDARG
     }
     let .Some((slot_idx, gen, obj)) = take_reflection(mut state, this_va) else {
         return E_INVALIDARG
     }
+    let is_d3d10 = state.flg.d3d10_refl.contains(d3d10_refl_key(slot_idx, gen))
+    let need = if is_d3d10 { D3D10_SIGNATURE_PARAMETER_DESC_SIZE } else { D3D11_SIGNATURE_PARAMETER_DESC_SIZE }
+    if !is_valid_guest_span(desc_va, need) {
+        put_reflection(mut state, slot_idx, gen, move obj)
+        return E_INVALIDARG
+    }
     let idx = index.to_u64()
     let hr = if idx < obj.refl.input_parameters.len() {
         let p = obj.refl.input_parameters[idx].clone()
-        write_sig_param_desc(mut state, mut obj, p, desc_va)
+        write_sig_param_desc(mut state, mut obj, p, desc_va, is_d3d10)
     } else {
         E_INVALIDARG
     }
@@ -651,16 +684,22 @@ pub fn refl_get_output_parameter_desc(
     index: u32,
     desc_va: u64,
 ) -> i32 needs { port_guest_mem.GuestMemSys } {
-    if desc_va == 0 || !is_valid_guest_span(desc_va, D3D11_SIGNATURE_PARAMETER_DESC_SIZE) {
+    if desc_va == 0 {
         return E_INVALIDARG
     }
     let .Some((slot_idx, gen, obj)) = take_reflection(mut state, this_va) else {
         return E_INVALIDARG
     }
+    let is_d3d10 = state.flg.d3d10_refl.contains(d3d10_refl_key(slot_idx, gen))
+    let need = if is_d3d10 { D3D10_SIGNATURE_PARAMETER_DESC_SIZE } else { D3D11_SIGNATURE_PARAMETER_DESC_SIZE }
+    if !is_valid_guest_span(desc_va, need) {
+        put_reflection(mut state, slot_idx, gen, move obj)
+        return E_INVALIDARG
+    }
     let idx = index.to_u64()
     let hr = if idx < obj.refl.output_parameters.len() {
         let p = obj.refl.output_parameters[idx].clone()
-        write_sig_param_desc(mut state, mut obj, p, desc_va)
+        write_sig_param_desc(mut state, mut obj, p, desc_va, is_d3d10)
     } else {
         E_INVALIDARG
     }
@@ -684,7 +723,7 @@ pub fn refl_get_patch_constant_parameter_desc(
     let idx = index.to_u64()
     let hr = if idx < obj.refl.patch_constant_parameters.len() {
         let p = obj.refl.patch_constant_parameters[idx].clone()
-        write_sig_param_desc(mut state, mut obj, p, desc_va)
+        write_sig_param_desc(mut state, mut obj, p, desc_va, false)
     } else {
         E_INVALIDARG
     }
