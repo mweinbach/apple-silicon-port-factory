@@ -1,7 +1,10 @@
 // SPDX-License-Identifier: MIT OR Apache-2.0
-/// Deferred `ComShellHooks` adapter and unlocked shard `DllGetClassObject`
-/// fallback for `win32-com-shell` dispatch (`SLOT_COM` is always released before
-/// draining deferred COM/GDI/apartment side effects or calling into shards).
+/// Deferred `ComShellHooks` adapter, internal COM/OLE lifecycle bridges,
+/// class-object / activation dispatch, `CoSetProxyBlanket`, drag-drop
+/// registration, and `IMallocSpy` forwarding for `win32-com-shell` dispatch.
+///
+/// `SLOT_COM` is always released before draining deferred side effects,
+/// calling guest COM methods, or invoking domain shards.
 namespace port_runner
 
 @derive(Copy, Eq, Show)
@@ -127,9 +130,35 @@ priv fn drain_com_shell_deferred(
     }
 }
 
+// ---------------------------------------------------------------------------
+// Constants shared with `win32-shard-combase` and `win32-shard-ole`
+// ---------------------------------------------------------------------------
+
+priv const COM_CB_INTERNAL_BASE: u64 = 0xFFFF_4000_18F0_0000u64
+priv const COM_OLE_INTERNAL_BASE: u64 = 0xFFFF_4000_0DF0_0000u64
+
+priv const COM_KIND_OLE_DRAG_TARGET: u64 = 0x2507_0001u64
+priv const COM_KIND_OLE_ACT_DEPTH: u64 = 0x2507_0004u64
+priv const COM_KIND_OLE_HOST_GATE: u64 = 0x2507_0005u64
+priv const COM_KIND_OLE_SKIP_DGC: u64 = 0x2507_0006u64
+priv const COM_KIND_CB_AT_HOST: u64 = 0x2508_0002u64
+priv const COM_KIND_CB_HOST_GATE: u64 = 0x2508_0009u64
+priv const COM_KIND_CB_MALLOC_SPY: u64 = 0x2508_000Au64
+priv const COM_KIND_CB_CLS_EPOCH: u64 = 0x2508_000Bu64
+priv const COM_KIND_CB_FIND_REG: u64 = 0x2508_000Cu64
+
+priv const COM_PEER_ACT_FILTER: str = "w25:combase:activation_filter"
+priv const COM_MAX_ACT_DEPTH: u64 = 32u64
+priv const COM_CLSCTX_APPCONTAINER: u32 = 0x0040_0000u32
+priv const COM_CLASS_E_CLASSNOTAVAILABLE: i32 = -0x7FFB_FEEFi32 // 0x80040111
+priv const COM_E_UNEXPECTED: i32 = -0x7FFF_0001i32 // 0x8000FFFF
+
 priv const COM_STD_OLE_D4: [u8; 8] = [0xC0u8, 0x00u8, 0x00u8, 0x00u8, 0x00u8, 0x00u8, 0x00u8, 0x46u8]
+priv const COM_GUID_NULL: port_bytes.Guid = port_bytes.Guid { data1: 0u32, data2: 0u16, data3: 0u16, data4: [0u8; 8] }
+priv const COM_IID_ICLIENT_SECURITY: port_bytes.Guid = port_bytes.Guid { data1: 0x0000_013Du32, data2: 0u16, data3: 0u16, data4: COM_STD_OLE_D4 }
 priv const COM_CLSID_STD_GIT: port_bytes.Guid = port_bytes.Guid { data1: 0x0000_0323u32, data2: 0u16, data3: 0u16, data4: COM_STD_OLE_D4 }
 priv const COM_CLSID_MANUAL_RESET_EVENT: port_bytes.Guid = port_bytes.Guid { data1: 0x0000_032Cu32, data2: 0u16, data3: 0u16, data4: COM_STD_OLE_D4 }
+priv const COM_CLSID_OBJECT_CONTEXT: port_bytes.Guid = port_bytes.Guid { data1: 0x0000_0335u32, data2: 0u16, data3: 0u16, data4: COM_STD_OLE_D4 }
 priv const COM_CLSID_INPROC_FTM: port_bytes.Guid = port_bytes.Guid { data1: 0x0000_033Au32, data2: 0u16, data3: 0u16, data4: COM_STD_OLE_D4 }
 priv const COM_CLSID_SHELL_LINK: port_bytes.Guid = port_bytes.Guid { data1: 0x0002_1401u32, data2: 0u16, data3: 0u16, data4: COM_STD_OLE_D4 }
 priv const COM_CLSID_SHELL_ITEM: port_bytes.Guid = port_bytes.Guid { data1: 0x9AC9_FBE1u32, data2: 0xE0A2u16, data3: 0x4AD6u16, data4: [0xB4u8, 0xEEu8, 0xE2u8, 0x12u8, 0x01u8, 0x3Eu8, 0xA9u8, 0x17u8] }
@@ -137,8 +166,6 @@ priv const COM_CLSID_COMPUTER: port_bytes.Guid = port_bytes.Guid { data1: 0x20D0
 priv const COM_CLSID_FS_FOLDER: port_bytes.Guid = port_bytes.Guid { data1: 0xF336_4BA0u32, data2: 0x65B9u16, data3: 0x11CEu16, data4: [0xA9u8, 0xBAu8, 0x00u8, 0xAAu8, 0x00u8, 0x4Au8, 0xE8u8, 0x37u8] }
 priv const COM_CLSID_ASSOCIATIONS: port_bytes.Guid = port_bytes.Guid { data1: 0xA070_34FDu32, data2: 0x6CAAu16, data3: 0x4954u16, data4: [0xACu8, 0x3Fu8, 0x97u8, 0xA2u8, 0x72u8, 0x16u8, 0xF9u8, 0x8Au8] }
 priv const COM_CLSID_ASSOC_REG: port_bytes.Guid = port_bytes.Guid { data1: 0x5912_09C7u32, data2: 0x767Bu16, data3: 0x42B2u16, data4: [0x9Fu8, 0xBAu8, 0x44u8, 0xEEu8, 0x46u8, 0x15u8, 0xF2u8, 0xC7u8] }
-
-priv const COM_CLASS_E_CLASSNOTAVAILABLE: i32 = -0x7FFB_FEEF // 0x80040111
 
 priv fn shard_class_factory_export(clsid: port_bytes.Guid) -> Option<(str, str)> {
     if clsid == COM_CLSID_STD_GIT
@@ -159,75 +186,1100 @@ priv fn shard_class_factory_export(clsid: port_bytes.Guid) -> Option<(str, str)>
     .None
 }
 
-/// Resolve a known in-process CLSID via its loaded domain shard's `DllGetClassObject`.
-/// Caller MUST have already verified `CO_E_NOTINITIALIZED` and released `SLOT_COM`.
-priv fn try_shard_dll_get_class_object(
+// ---------------------------------------------------------------------------
+// Shared-handle table and gated internal shard-hook helpers
+// ---------------------------------------------------------------------------
+
+priv fn com_with_shared<R>(
+    f: (mut WaveSharedHandleTable) -> R,
+) -> Option<R> needs { port_guest_mem.GuestMemSys, RunnerThreadLocal } {
+    let host_ctx = RunnerThreadLocal.get_wave_ctx()
+    let .Some(ctx) = wave_host_ctx_clone(host_ctx) else { return .None }
+    defer close_wave_host_ctx(move ctx)
+    (t4c_with_shared(ctx, f)).ok()
+}
+
+priv fn com_shared_lookup(
+    kind: u64,
+    guest_key: u64,
+) -> Option<(u64, u64)> needs { port_guest_mem.GuestMemSys, RunnerThreadLocal } {
+    let key = wave_shared_handle_key(kind, guest_key)
+    let r: Option<Option<(u64, u64)>> = com_with_shared { mut tbl =>
+        match tbl.entries.get_view(key) {
+            .Some(e) => .Some((e.native_val, e.flags))
+            .None => .None
+        }
+    }
+    match r {
+        .Some(v) => v
+        .None => .None
+    }
+}
+
+priv fn com_shared_set(
+    kind: u64,
+    guest_key: u64,
+    native_val: u64,
+    flags: u64,
+) -> bool needs { port_guest_mem.GuestMemSys, RunnerThreadLocal } {
+    let key = wave_shared_handle_key(kind, guest_key)
+    com_with_shared({ mut tbl =>
+        tbl.entries.insert(key.clone(), WaveSharedHandleEntry {
+            native_val
+            flags
+            extra: []
+        })
+    }).is_some()
+}
+
+priv fn com_shared_remove(
+    kind: u64,
+    guest_key: u64,
+) needs { port_guest_mem.GuestMemSys, RunnerThreadLocal } {
+    let key = wave_shared_handle_key(kind, guest_key)
+    let _ = com_with_shared({ mut tbl => let _ = tbl.entries.remove(key) }).is_some()
+}
+
+priv fn call_shard_internal(
+    sid: u8,
+    gate_kind: u64,
+    base_va: u64,
+    op: u64,
+    a0: u64,
+    a1: u64,
+    a2: u64,
+    a3: u64,
+    rsp: u64,
+) -> Option<u64> needs { RunnerHostServices, RunnerBaseLayers } {
+    let va = base_va + op * 16u64
+    if !W2Dispatch.call_w2_shard_contains(sid, va) { return .None }
+    let host_ctx = RunnerThreadLocal.get_wave_ctx()
+    if host_ctx == 0u64 { return .None }
+    let tid = win32_kernel32.get_current_thread_id().to_u64()
+    if !com_shared_set(gate_kind, tid, 1u64, 0u64) { return .None }
+    defer com_shared_remove(gate_kind, tid)
+    let oc = W2Dispatch.call_w2_shard(
+        sid, host_ctx, va,
+        a0, a1, a2, a3, rsp,
+        0u64, 0u64, 0u64, 0u64, 0u64, 0u64, 0u64, 0u64,
+    )
+    match oc {
+        .Continue(rax) => .Some(rax)
+        .ContinueXmm { rax, xmm0: _ } => .Some(rax)
+        _ => .None
+    }
+}
+
+priv fn call_combase_internal(
+    op: u64,
+    a0: u64,
+    a1: u64,
+    a2: u64,
+    a3: u64,
+    rsp: u64,
+) -> Option<u64> needs { RunnerHostServices, RunnerBaseLayers } {
+    call_shard_internal(WSHARD_COMBASE, COM_KIND_CB_HOST_GATE, COM_CB_INTERNAL_BASE, op, a0, a1, a2, a3, rsp)
+}
+
+priv fn call_ole_internal(
+    op: u64,
+    a0: u64,
+    a1: u64,
+    rsp: u64,
+) -> Option<u64> needs { RunnerHostServices, RunnerBaseLayers } {
+    call_shard_internal(WSHARD_OLE, COM_KIND_OLE_HOST_GATE, COM_OLE_INTERNAL_BASE, op, a0, a1, 0u64, 0u64, rsp)
+}
+
+priv fn com_thread_is_closing(
+    h: RunnerHandle,
+    tid_u32: u32,
+) -> bool needs { port_guest_mem.GuestMemSys, RunnerThreadLocal } {
+    if is_process_exiting(h) || is_destroying(h) || t4c_tid_is_exited(h, tid_u32) {
+        return true
+    }
+    let tkey = "w25:com:closing:$tid_u32"
+    match (com_with_shared { mut tbl => t4c_flag_get(tbl, tkey) != 0u64 }) {
+        .Some(v) => v
+        .None => false
+    }
+}
+
+priv fn com_sync_cls_suspend_epoch(
+    mut cs: win32_com_shell.ComShellState,
+    res_seq: u64,
+    susp_seq: u64,
+) {
+    let applied = cs.cls_suspend_epoch()
+    let max_seq = std.num.max(res_seq, susp_seq)
+    if max_seq <= applied { return }
+    if res_seq > applied && susp_seq > applied {
+        if res_seq < susp_seq {
+            win32_com_shell.set_class_objects_suspended(mut cs, false)
+            win32_com_shell.set_class_objects_suspended(mut cs, true)
+        } else {
+            win32_com_shell.set_class_objects_suspended(mut cs, false)
+        }
+    } else if res_seq > applied {
+        win32_com_shell.set_class_objects_suspended(mut cs, false)
+    } else {
+        win32_com_shell.set_class_objects_suspended(mut cs, true)
+    }
+    cs.set_cls_suspend_epoch(max_seq)
+}
+
+priv fn com_read_cls_epoch() -> (u64, u64) needs { port_guest_mem.GuestMemSys, RunnerThreadLocal } {
+    com_shared_lookup(COM_KIND_CB_CLS_EPOCH, 0u64) ?? (0u64, 0u64)
+}
+
+priv fn com_snapshot_apt(
+    h: RunnerHandle,
+    tid: u64,
+) -> Option<(bool, bool, u64, u64)> needs { RunnerHostServices } {
+    let .Some(cs) = std.sync.Shared.with(h.inner) { ri_h => take_slot_mt(h, SLOT_COM, ri_h.com) } else {
+        return .None
+    }
+    let snap = match cs.apartment_for_thread(tid) {
+        .Some(entry) => (true, entry.model == .Mta, entry.refcount, cs.apartment_id_for_thread(tid))
+        .None => (false, false, 0u64, 0u64)
+    }
+    put_slot_with(h, SLOT_COM, move cs) { ri_h, sg_h => put_slot_staged(ri_h.com, sg_h) }
+    .Some(snap)
+}
+
+// ---------------------------------------------------------------------------
+// Apartment & OLE lifecycle (`CoInitializeEx`, `CoUninitialize`, `Ole*`)
+// ---------------------------------------------------------------------------
+
+priv fn com_init_ex_hr(
+    h: RunnerHandle,
+    pv_reserved: u64,
+    model: u32,
+    rsp: u64,
+) -> i32 needs { RunnerHostServices, RunnerBaseLayers } {
+    if pv_reserved != 0u64 { return win32_abi_core.E_INVALIDARG }
+    let tid_u32 = win32_kernel32.get_current_thread_id()
+    let tid = tid_u32.to_u64()
+    if com_thread_is_closing(h, tid_u32) { return COM_E_UNEXPECTED }
+
+    let prev_refs = match com_snapshot_apt(h, tid) {
+        .Some((_, _, r, _)) => r
+        .None => return COM_E_UNEXPECTED
+    }
+    let _ = call_combase_internal(0u64, 3u64, model.to_u64(), prev_refs & 0xFFFF_FFFFu64, 0u64, rsp).is_some()
+
+    let .Some(cs) = std.sync.Shared.with(h.inner) { ri_h => take_slot_mt(h, SLOT_COM, ri_h.com) } else {
+        return COM_E_UNEXPECTED
+    }
+    let hr = win32_com_shell.co_initialize_ex_for_thread(mut cs, tid, pv_reserved, model)
+    put_slot_with(h, SLOT_COM, move cs) { ri_h, sg_h => put_slot_staged(ri_h.com, sg_h) }
+
+    if hr == win32_abi_core.S_OK {
+        let is_mta = (model & win32_com_shell.COINIT_APARTMENTTHREADED) == 0u32
+        if !RunnerThreadLocal.is_com_apt_syncing() {
+            let mta_arg: u64 = if is_mta { 1u64 } else { 0u64 }
+            if call_combase_internal(10u64, mta_arg, 0u64, 0u64, 0u64, rsp).is_none() {
+                sync_combase_apartment(h, true, is_mta)
+            }
+        }
+        let _ = call_combase_internal(2u64, 0u64, 0u64, 0u64, 0u64, rsp).is_some()
+    }
+    let _ = call_combase_internal(1u64, 0u64, 0u64, 0u64, 0u64, rsp).is_some()
+    let post_refs = match com_snapshot_apt(h, tid) {
+        .Some((_, _, r, _)) => r
+        .None => 0u64
+    }
+    match call_combase_internal(0u64, 4u64, model.to_u64(), post_refs & 0xFFFF_FFFFu64, hr.cast_unsigned().to_u64(), rsp) {
+        .Some(v) => u32_lo(v).cast_signed()
+        .None => hr
+    }
+}
+
+priv fn com_uninit_run(
+    h: RunnerHandle,
+    rsp: u64,
+) needs { RunnerHostServices, RunnerBaseLayers } {
+    let tid = win32_kernel32.get_current_thread_id().to_u64()
+    let prev_refs = match com_snapshot_apt(h, tid) {
+        .Some((_, _, r, _)) => r
+        .None => return
+    }
+    let _ = call_combase_internal(0u64, 5u64, 0u64, prev_refs & 0xFFFF_FFFFu64, 0u64, rsp).is_some()
+
+    let at_host_tid = match com_shared_lookup(COM_KIND_CB_AT_HOST, 0u64) {
+        .Some((_, t)) => t
+        .None => 0u64
+    }
+    let is_at_host = at_host_tid != 0u64 && tid == at_host_tid
+
+    let .Some(cs) = std.sync.Shared.with(h.inner) { ri_h => take_slot_mt(h, SLOT_COM, ri_h.com) } else {
+        return
+    }
+    let (cur_init, cur_mta, cur_apt_id) = match cs.apartment_for_thread(tid) {
+        .Some(entry) => (true, entry.model == .Mta, cs.apartment_id_for_thread(tid))
+        .None => (false, false, 0u64)
+    }
+    win32_com_shell.co_uninitialize_for_thread(mut cs, tid)
+    let now_init = cs.apartment_for_thread(tid).is_some()
+    let reached_zero = cur_init && !now_init
+    let rem_apts = cs.active_apartment_count()
+    let is_last_apt = !is_at_host && (rem_apts == 0u64 || (rem_apts == 1u64 && at_host_tid != 0u64 && cs.apartment_for_thread(at_host_tid).is_some()))
+    let is_last_mta = cur_mta && !cs.has_mta_apartment()
+    put_slot_with(h, SLOT_COM, move cs) { ri_h, sg_h => put_slot_staged(ri_h.com, sg_h) }
+
+    if reached_zero {
+        let cflags = call_combase_internal(9u64, 0u64, 0u64, 0u64, 0u64, rsp) ?? 0u64
+        let clean_rot: u64 = if (cflags & 1u64) != 0u64 { 1u64 } else { 0u64 }
+        let sta_id = if cur_apt_id != 0u64 { cur_apt_id } else { tid }
+        if !cur_mta {
+            let _ = call_ole_internal(1u64, sta_id, clean_rot, rsp).is_some()
+        } else if is_last_mta {
+            let _ = call_ole_internal(1u64, 0u64, clean_rot, rsp).is_some()
+        }
+        let cb_apt_id: u64 = if cur_mta { 1u64 } else { sta_id }
+        let mta_u64: u64 = if cur_mta { 1u64 } else { 0u64 }
+        let last_u64: u64 = if is_last_apt { 1u64 } else { 0u64 }
+        let retire_id = if !cur_mta || is_last_mta { cb_apt_id } else { 0u64 }
+        let _ = call_combase_internal(12u64, mta_u64, retire_id, last_u64, 0u64, rsp).is_some()
+        if !RunnerThreadLocal.is_com_apt_syncing() {
+            if call_combase_internal(10u64, 2u64, 0u64, 0u64, 0u64, rsp).is_none() {
+                sync_combase_apartment(h, false, cur_mta)
+            }
+        }
+        let saved_le = win32_rt_base.tls_get_last_error()
+        let rep = port_wave_abi.WaveHostRep.zero()
+        let _ = wave_call_export(h, "oleaut32.dll", "SetErrorInfo", [0u64, 0u64], mut rep)
+        win32_rt_base.tls_set_last_error(saved_le)
+        let _ = call_combase_internal(3u64, 0u64, 0u64, 0u64, 0u64, rsp).is_some()
+        if is_last_apt {
+            let _ = call_ole_internal(2u64, 0u64, 0u64, rsp).is_some()
+        }
+    }
+    let _ = call_combase_internal(1u64, 0u64, 0u64, 0u64, 0u64, rsp).is_some()
+    let post_refs = match com_snapshot_apt(h, tid) {
+        .Some((_, _, r, _)) => r
+        .None => 0u64
+    }
+    let _ = call_combase_internal(0u64, 6u64, 0u64, post_refs & 0xFFFF_FFFFu64, 0u64, rsp).is_some()
+}
+
+priv fn ole_init_entry(
+    h: RunnerHandle,
+    pv_reserved: u64,
+    rsp: u64,
+) -> DispatchAction needs { RunnerHostServices, RunnerBaseLayers } {
+    if pv_reserved != 0u64 { return hr_ret(win32_abi_core.E_INVALIDARG) }
+    let hr = com_init_ex_hr(h, pv_reserved, win32_com_shell.COINIT_APARTMENTTHREADED, rsp)
+    if hr < 0i32 { return hr_ret(hr) }
+    let tid = win32_kernel32.get_current_thread_id().to_u64()
+    let .Some(cs) = std.sync.Shared.with(h.inner) { ri_h => take_slot_mt(h, SLOT_COM, ri_h.com) } else {
+        return reentrant_busy_action(h, "com-shell")
+    }
+    let prev_ole = win32_com_shell.ole_inc_ref_for_thread(mut cs, tid)
+    put_slot_with(h, SLOT_COM, move cs) { ri_h, sg_h => put_slot_staged(ri_h.com, sg_h) }
+    let _ = call_combase_internal(1u64, 0u64, 0u64, 0u64, 0u64, rsp).is_some()
+    hr_ret(if prev_ole == 0u64 { win32_abi_core.S_OK } else { win32_abi_core.S_FALSE })
+}
+
+priv fn ole_uninit_entry(
+    h: RunnerHandle,
+    rsp: u64,
+) -> DispatchAction needs { RunnerHostServices, RunnerBaseLayers } {
+    let tid = win32_kernel32.get_current_thread_id().to_u64()
+    let .Some(cs) = std.sync.Shared.with(h.inner) { ri_h => take_slot_mt(h, SLOT_COM, ri_h.com) } else {
+        return reentrant_busy_action(h, "com-shell")
+    }
+    let prev_ole = cs.ole_refcount_for_thread(tid)
+    let ole_zero = if prev_ole > 0u64 {
+        win32_com_shell.ole_dec_ref_for_thread(mut cs, tid)
+    } else {
+        false
+    }
+    put_slot_with(h, SLOT_COM, move cs) { ri_h, sg_h => put_slot_staged(ri_h.com, sg_h) }
+    if prev_ole > 0u64 {
+        if ole_zero {
+            let _ = call_ole_internal(0u64, 0u64, 0u64, rsp).is_some()
+        }
+        com_uninit_run(h, rsp)
+    }
+    .Continue { rax: 0u64 }
+}
+
+// ---------------------------------------------------------------------------
+// Activation filter, TreatAs, class registration, and builtin COM servers
+// ---------------------------------------------------------------------------
+
+priv fn com_resolve_activation_filter(
+    h: RunnerHandle,
+    clsid: port_bytes.Guid,
+) -> Result<port_bytes.Guid, i32> needs { RunnerHostServices, RunnerBaseLayers } {
+    let filter_va: u64 = match (com_with_shared { mut tbl =>
+        match tbl.peer_services.lookup(COM_PEER_ACT_FILTER) {
+            .Some(sv) => sv.target_va
+            .None => 0u64
+        }
+    }) {
+        .Some(v) => v
+        .None => 0u64
+    }
+    if filter_va == 0u64 { return .Ok(clsid) }
+    let tid = win32_kernel32.get_current_thread_id().to_u64()
+    let depth = match com_shared_lookup(COM_KIND_OLE_ACT_DEPTH, tid) {
+        .Some((d, _)) => d
+        .None => 0u64
+    }
+    if depth >= COM_MAX_ACT_DEPTH { return .Ok(clsid) }
+    let _ = com_shared_set(COM_KIND_OLE_ACT_DEPTH, tid, depth + 1u64, 0u64)
+    defer {
+        if depth == 0u64 {
+            com_shared_remove(COM_KIND_OLE_ACT_DEPTH, tid)
+        } else {
+            let _ = com_shared_set(COM_KIND_OLE_ACT_DEPTH, tid, depth, 0u64)
+        }
+    }
+    let .Some(page) = acquire_burst_page(h) else { return .Err(win32_abi_core.E_OUTOFMEMORY) }
+    defer release_burst_page(h, page)
+    let cbytes = clsid.to_le_bytes()
+    port_guest_mem.GuestMemSys.write_from(page.0, cbytes, 16u64)
+    port_guest_mem.GuestMemSys.zero(page.0 + 16u64, 16u64)
+    match call_guest_com_method(h, filter_va, 3u64, 0u64, page.0, page.0 + 16u64) {
+        .Ok(hr_raw) => {
+            let hr = u32_lo(hr_raw).cast_signed()
+            if hr < 0i32 { return .Err(hr) }
+            match read_guest_guid_va(page.0 + 16u64) {
+                .Some(repl) if repl != COM_GUID_NULL => .Ok(repl)
+                _ => .Ok(clsid)
+            }
+        }
+        .Err(_) => .Err(win32_abi_core.E_FAIL)
+    }
+}
+
+priv fn com_resolve_treat_as(
+    h: RunnerHandle,
+    clsid: port_bytes.Guid,
+    clsctx: u32,
+) -> port_bytes.Guid needs { RunnerHostServices, RunnerBaseLayers } {
+    if (clsctx & COM_CLSCTX_APPCONTAINER) != 0u32 { return clsid }
+    let .Some(page) = acquire_burst_page(h) else { return clsid }
+    defer release_burst_page(h, page)
+    let cbytes = clsid.to_le_bytes()
+    port_guest_mem.GuestMemSys.write_from(page.0, cbytes, 16u64)
+    port_guest_mem.GuestMemSys.zero(page.0 + 16u64, 16u64)
+    let saved_le = win32_rt_base.tls_get_last_error()
+    let rep = port_wave_abi.WaveHostRep.zero()
+    let rc = wave_call_export(h, "combase.dll", "CoGetTreatAsClass", [page.0, page.0 + 16u64], mut rep)
+    win32_rt_base.tls_set_last_error(saved_le)
+    if rc == port_wave_abi.WAVE_HOST_OK && u32_lo(rep.r0).cast_signed() == win32_abi_core.S_OK {
+        if read_guest_guid_va(page.0 + 16u64) is .Some(redir) {
+            return redir
+        }
+    }
+    clsid
+}
+
+priv fn com_try_dll_gco_one(
+    h: RunnerHandle,
+    dll: str,
+    sym: str,
+    clsid_va: u64,
+    iid_va: u64,
+    ppv: u64,
+) -> Option<u64> needs { RunnerHostServices, RunnerBaseLayers } {
+    if wave_resolve_export_va(h, dll, sym).is_none() { return .None }
+    let rep = port_wave_abi.WaveHostRep.zero()
+    let rc = wave_call_export(h, dll, sym, [clsid_va, iid_va, ppv], mut rep)
+    if rc != port_wave_abi.WAVE_HOST_OK { return .None }
+    let hr = u32_lo(rep.r0).cast_signed()
+    if hr == COM_CLASS_E_CLASSNOTAVAILABLE { return .None }
+    .Some(rep.r0 & 0xFFFF_FFFFu64)
+}
+
+priv fn com_try_builtin_get_class_object(
     h: RunnerHandle,
     clsid_va: u64,
     clsid: port_bytes.Guid,
     clsctx: u32,
     iid_va: u64,
     ppv: u64,
+    rsp: u64,
 ) -> Option<u64> needs { RunnerHostServices, RunnerBaseLayers } {
-    if (clsctx & win32_com_shell.CLSCTX_INPROC_SERVER) == 0u32 {
-        return .None
+    if clsid == COM_CLSID_OBJECT_CONTEXT {
+        if call_combase_internal(6u64, clsid_va, iid_va, ppv, 0u64, rsp) is .Some(hr_raw) {
+            return .Some(hr_raw & 0xFFFF_FFFFu64)
+        }
     }
-    let .Some((dll, sym)) = shard_class_factory_export(clsid) else { return .None }
-    let a: [u64; 3] = [clsid_va, iid_va, ppv]
-    let rep = port_wave_abi.WaveHostRep.zero()
-    let rc = wave_call_export(h, dll, sym, a, mut rep)
-    if rc != port_wave_abi.WAVE_HOST_OK {
-        return .None
+    let inproc_mask = win32_com_shell.CLSCTX_INPROC_SERVER | win32_com_shell.CLSCTX_INPROC_HANDLER
+    if clsctx != 0u32 && (clsctx & inproc_mask) == 0u32 { return .None }
+    let cur_tid = win32_kernel32.get_current_thread_id().to_u64()
+    let skip_ole32_dgc = com_shared_lookup(COM_KIND_OLE_SKIP_DGC, cur_tid).is_some()
+    if shard_class_factory_export(clsid) is .Some((dll, sym)) {
+        if !(skip_ole32_dgc && dll == "ole32.dll" && sym == "Ole32DllGetClassObject") {
+            if com_try_dll_gco_one(h, dll, sym, clsid_va, iid_va, ppv) is .Some(hr) {
+                return .Some(hr)
+            }
+        }
     }
-    let hr = u32_lo(rep.r0).cast_signed()
-    if hr == COM_CLASS_E_CLASSNOTAVAILABLE {
-        return .None
+    if !skip_ole32_dgc {
+        if com_try_dll_gco_one(h, "ole32.dll", "Ole32DllGetClassObject", clsid_va, iid_va, ppv) is .Some(hr) {
+            return .Some(hr)
+        }
     }
-    .Some(rep.r0 & 0xFFFF_FFFFu64)
+    let dlls: [str; 48] = [
+        "shell32.dll", "propsys.dll", "urlmon.dll", "oleacc.dll", "uiautomationcore.dll",
+        "ieframe.dll", "mshtml.dll", "shdocvw.dll", "msxml3.dll", "atl.dll",
+        "comcat.dll", "comsvcs.dll", "olepro32.dll", "windowscodecs.dll", "quartz.dll",
+        "devenum.dll", "qcap.dll", "qedit.dll", "qasf.dll", "qdvd.dll",
+        "amstream.dll", "avifil32.dll", "wbemprox.dll", "scrrun.dll", "jscript.dll",
+        "vbscript.dll", "dispex.dll", "mlang.dll", "hlink.dll", "actxprxy.dll",
+        "msdaps.dll", "netprofm.dll", "hnetcfg.dll", "taskschd.dll", "msctf.dll",
+        "dinput8.dll", "dinput.dll", "ddraw.dll", "dxdiagn.dll", "sapi.dll",
+        "mmdevapi.dll", "mfmediaengine.dll", "uianimation.dll", "uiribbon.dll", "explorerframe.dll",
+        "thumbcache.dll", "browseui.dll", "itss.dll",
+    ]
+    for i in 0u64..48u64 {
+        if com_try_dll_gco_one(h, dlls[i], "DllGetClassObject", clsid_va, iid_va, ppv) is .Some(hr) {
+            return .Some(hr)
+        }
+    }
+    .None
 }
 
-/// Instantiate a known in-process CLSID via its loaded domain shard's `DllGetClassObject`
-/// + `IClassFactory::CreateInstance`. Caller MUST have already validated args,
-/// verified `CO_E_NOTINITIALIZED`, and released `SLOT_COM`.
-priv fn try_shard_co_create_instance(
+priv fn com_register_class_object_entry(
     h: RunnerHandle,
-    clsid_va: u64,
-    outer_va: u64,
+    rclsid: u64,
+    p_unk: u64,
+    dw_cls_context: u32,
+    flags: u32,
+    lpdw: u64,
+    rsp: u64,
+) -> DispatchAction needs { RunnerHostServices, RunnerBaseLayers } {
+    let (res_seq, susp_seq) = com_read_cls_epoch()
+    let .Some(cs) = std.sync.Shared.with(h.inner) { ri_h => take_slot_mt(h, SLOT_COM, ri_h.com) } else {
+        return reentrant_busy_action(h, "com-shell")
+    }
+    com_sync_cls_suspend_epoch(mut cs, res_seq, susp_seq)
+    let hr = provide { RunnerGuestIo(std.sync.Mutex.new(share_runner_handle(h))) } {
+        win32_com_shell.co_register_class_object_with_io(mut cs, rclsid, p_unk, dw_cls_context, flags, lpdw)
+    }
+    put_slot_with(h, SLOT_COM, move cs) { ri_h, sg_h => put_slot_staged(ri_h.com, sg_h) }
+    if hr == win32_abi_core.S_OK && p_unk != 0u64 {
+        let cookie = (try port_guest_mem.probe_ld32(lpdw)).ok() ?? 0u32
+        let retained = call_guest_com_method(h, p_unk, 1u64, 0u64, 0u64, 0u64).is_ok()
+        if !retained {
+            if std.sync.Shared.with(h.inner, { ri_h => take_slot_mt(h, SLOT_COM, ri_h.com) }) is .Some(cs2) {
+                let _ = win32_com_shell.revoke_class_object_entry(mut cs2, cookie).is_some()
+                put_slot_with(h, SLOT_COM, move cs2) { ri_h, sg_h => put_slot_staged(ri_h.com, sg_h) }
+            }
+            let _ = (try port_guest_mem.wr_u32(lpdw, 0u32)).is_ok()
+            return hr_ret(win32_abi_core.E_INVALIDARG)
+        }
+        let eff_ctx = if (dw_cls_context & win32_com_shell.CLSCTX_LOCAL_SERVER) != 0u32
+            && (flags & win32_com_shell.REGCLS_MULTIPLEUSE) != 0u32
+        {
+            dw_cls_context | win32_com_shell.CLSCTX_INPROC_SERVER
+        } else {
+            dw_cls_context
+        }
+        let packed = eff_ctx.to_u64() | (flags.to_u64() << 32u32)
+        let _ = call_combase_internal(4u64, cookie.to_u64(), rclsid, p_unk, packed, rsp).is_some()
+    }
+    hr_ret(hr)
+}
+
+priv fn com_revoke_class_object_entry(
+    h: RunnerHandle,
+    dw_register: u32,
+    rsp: u64,
+) -> DispatchAction needs { RunnerHostServices, RunnerBaseLayers } {
+    let .Some(cs) = std.sync.Shared.with(h.inner) { ri_h => take_slot_mt(h, SLOT_COM, ri_h.com) } else {
+        return reentrant_busy_action(h, "com-shell")
+    }
+    let removed = win32_com_shell.revoke_class_object_entry(mut cs, dw_register)
+    put_slot_with(h, SLOT_COM, move cs) { ri_h, sg_h => put_slot_staged(ri_h.com, sg_h) }
+    if removed is .Some(entry) {
+        let _ = call_combase_internal(5u64, dw_register.to_u64(), 0u64, 0u64, 0u64, rsp).is_some()
+        let _ = call_guest_com_method(h, entry.unk_va, 2u64, 0u64, 0u64, 0u64).is_ok()
+        hr_ret(win32_abi_core.S_OK)
+    } else {
+        hr_ret(win32_com_shell.CO_E_OBJNOTREG)
+    }
+}
+
+priv fn com_lookup_registered(
+    h: RunnerHandle,
+    clsid: port_bytes.Guid,
     clsctx: u32,
+) -> Result<Option<win32_com_shell.ClassReg>, bool> needs { RunnerHostServices, RunnerThreadLocal } {
+    let (res_seq, susp_seq) = com_read_cls_epoch()
+    let .Some(cs) = std.sync.Shared.with(h.inner) { ri_h => take_slot_mt(h, SLOT_COM, ri_h.com) } else {
+        return .Err(true)
+    }
+    com_sync_cls_suspend_epoch(mut cs, res_seq, susp_seq)
+    let reg = win32_com_shell.lookup_class_object_for_context(cs, clsid, clsctx)
+    put_slot_with(h, SLOT_COM, move cs) { ri_h, sg_h => put_slot_staged(ri_h.com, sg_h) }
+    .Ok(reg)
+}
+
+priv fn com_try_surrogate_factory(
+    clsid_va: u64,
+    clsctx: u32,
+    local: bool,
+    out_slot_va: u64,
+    rsp: u64,
+) -> Result<u64, i32> needs { RunnerHostServices, RunnerBaseLayers } {
+    if !local || (clsctx & win32_com_shell.CLSCTX_LOCAL_SERVER) == 0u32 { return .Ok(0u64) }
+    port_guest_mem.GuestMemSys.wr_u64(out_slot_va, 0u64)
+    let local_u64: u64 = if local { 1u64 } else { 0u64 }
+    let .Some(hr_raw) = call_combase_internal(8u64, clsid_va, clsctx.to_u64(), local_u64, out_slot_va, rsp) else {
+        return .Ok(0u64)
+    }
+    let hr = u32_lo(hr_raw).cast_signed()
+    if hr < 0i32 { return .Err(hr) }
+    .Ok(port_guest_mem.GuestMemSys.rd_u64(out_slot_va))
+}
+
+priv fn com_instantiate_from_cf_unk(
+    h: RunnerHandle,
+    unk_va: u64,
+    release_unk: bool,
+    outer_va: u64,
     iid_va: u64,
     ppv: u64,
-) -> Option<u64> needs { RunnerHostServices, RunnerBaseLayers } {
-    if (clsctx & win32_com_shell.CLSCTX_INPROC_SERVER) == 0u32 || ppv == 0u64 {
-        return .None
+    scratch_va: u64,
+) -> DispatchAction needs { RunnerHostServices, RunnerBaseLayers } {
+    defer {
+        if release_unk && unk_va != 0u64 {
+            let _ = call_guest_com_method(h, unk_va, 2u64, 0u64, 0u64, 0u64).is_ok()
+        }
     }
-    let .Some(clsid) = read_guest_guid_va(clsid_va) else { return .None }
-    let .Some((dll, sym)) = shard_class_factory_export(clsid) else { return .None }
-    let .Some(page) = acquire_burst_page(h) else {
-        return .Some(win32_abi_core.E_OUTOFMEMORY.cast_unsigned().to_u64())
-    }
-    defer release_burst_page(h, page)
     let iid_bytes = win32_com_shell.IID_ICLASS_FACTORY.to_le_bytes()
+    port_guest_mem.GuestMemSys.write_from(scratch_va, iid_bytes, 16u64)
+    port_guest_mem.GuestMemSys.wr_u64(scratch_va + 16u64, 0u64)
+    match call_guest_com_method(h, unk_va, 0u64, scratch_va, scratch_va + 16u64, 0u64) {
+        .Ok(hr_qi) => {
+            if u32_lo(hr_qi).cast_signed() < 0i32 {
+                return .Continue { rax: hr_qi & 0xFFFF_FFFFu64 }
+            }
+            let cf_va = port_guest_mem.GuestMemSys.rd_u64(scratch_va + 16u64)
+            if cf_va == 0u64 { return hr_ret(win32_abi_core.E_NOINTERFACE) }
+            let ci_res = call_guest_com_method(h, cf_va, 3u64, outer_va, iid_va, ppv)
+            let _ = call_guest_com_method(h, cf_va, 2u64, 0u64, 0u64, 0u64).is_ok()
+            match ci_res {
+                .Ok(hr_ci) => .Continue { rax: hr_ci & 0xFFFF_FFFFu64 }
+                .Err(_) => hr_ret(win32_abi_core.E_FAIL)
+            }
+        }
+        .Err(_) => hr_ret(win32_abi_core.E_FAIL)
+    }
+}
+
+priv fn com_get_class_object_entry(
+    h: RunnerHandle,
+    rclsid: u64,
+    clsctx: u32,
+    server_info: u64,
+    riid: u64,
+    ppv: u64,
+    rsp: u64,
+) -> DispatchAction needs { RunnerHostServices, RunnerBaseLayers } {
+    if ppv == 0u64 || (try port_guest_mem.wr_u64(ppv, 0u64)) is .Err(_) {
+        return hr_ret(win32_abi_core.E_POINTER)
+    }
+    let .Some(orig_clsid) = read_guest_guid_va(rclsid) else { return hr_ret(win32_abi_core.E_INVALIDARG) }
+    if read_guest_guid_va(riid).is_none() { return hr_ret(win32_abi_core.E_INVALIDARG) }
+
+    let tid = win32_kernel32.get_current_thread_id().to_u64()
+    let in_find_reg = com_shared_lookup(COM_KIND_CB_FIND_REG, tid).is_some()
+    let clsid = if in_find_reg {
+        orig_clsid
+    } else {
+        match com_resolve_activation_filter(h, orig_clsid) {
+            .Ok(c) => c
+            .Err(hr) => return hr_ret(hr)
+        }
+    }
+    let reg_opt = match com_lookup_registered(h, clsid, clsctx) {
+        .Ok(r) => r
+        .Err(_) => return reentrant_busy_action(h, "com-shell")
+    }
+    if reg_opt is .Some(entry) {
+        return match call_guest_com_method(h, entry.unk_va, 0u64, riid, ppv, 0u64) {
+            .Ok(hr_raw) => .Continue { rax: hr_raw & 0xFFFF_FFFFu64 }
+            .Err(_) => hr_ret(win32_abi_core.E_FAIL)
+        }
+    }
+    if in_find_reg { return hr_ret(win32_abi_core.REGDB_E_CLASSNOTREG) }
+
+    let .Some(page) = acquire_burst_page(h) else { return hr_ret(win32_abi_core.E_OUTOFMEMORY) }
+    defer release_burst_page(h, page)
+    let cbytes = clsid.to_le_bytes()
+    port_guest_mem.GuestMemSys.write_from(page.0, cbytes, 16u64)
+    match com_try_surrogate_factory(page.0, clsctx, server_info == 0u64, page.0 + 16u64, rsp) {
+        .Ok(punk) if punk != 0u64 => {
+            let res = call_guest_com_method(h, punk, 0u64, riid, ppv, 0u64)
+            let _ = call_guest_com_method(h, punk, 2u64, 0u64, 0u64, 0u64).is_ok()
+            return match res {
+                .Ok(hr_raw) => .Continue { rax: hr_raw & 0xFFFF_FFFFu64 }
+                .Err(_) => hr_ret(win32_abi_core.E_FAIL)
+            }
+        }
+        .Err(hr) => return hr_ret(hr)
+        _ => {}
+    }
+    if com_try_builtin_get_class_object(h, page.0, clsid, clsctx, riid, ppv, rsp) is .Some(hr_raw) {
+        return .Continue { rax: hr_raw }
+    }
+    hr_ret(win32_abi_core.REGDB_E_CLASSNOTREG)
+}
+
+priv fn com_create_instance_entry(
+    h: RunnerHandle,
+    rclsid: u64,
+    outer_va: u64,
+    clsctx: u32,
+    riid: u64,
+    ppv: u64,
+    rsp: u64,
+) -> Option<DispatchAction> needs { RunnerHostServices, RunnerBaseLayers } {
+    if ppv == 0u64 || (try port_guest_mem.wr_u64(ppv, 0u64)) is .Err(_) {
+        return .Some(hr_ret(win32_abi_core.E_POINTER))
+    }
+    let .Some(orig_clsid) = read_guest_guid_va(rclsid) else { return .Some(hr_ret(win32_abi_core.E_INVALIDARG)) }
+    if read_guest_guid_va(riid).is_none() { return .Some(hr_ret(win32_abi_core.E_INVALIDARG)) }
+
+    let filtered = match com_resolve_activation_filter(h, orig_clsid) {
+        .Ok(c) => c
+        .Err(hr) => return .Some(hr_ret(hr))
+    }
+    let clsid = com_resolve_treat_as(h, filtered, clsctx)
+    let .Some(page) = acquire_burst_page(h) else { return .Some(hr_ret(win32_abi_core.E_OUTOFMEMORY)) }
+    defer release_burst_page(h, page)
+    let cbytes = clsid.to_le_bytes()
+    port_guest_mem.GuestMemSys.write_from(page.0, cbytes, 16u64)
+
+    let reg_opt = match com_lookup_registered(h, clsid, clsctx) {
+        .Ok(r) => r
+        .Err(_) => return .Some(reentrant_busy_action(h, "com-shell"))
+    }
+    if reg_opt is .Some(entry) {
+        return .Some(com_instantiate_from_cf_unk(h, entry.unk_va, false, outer_va, riid, ppv, page.0 + 32u64))
+    }
+    match com_try_surrogate_factory(page.0, clsctx, true, page.0 + 16u64, rsp) {
+        .Ok(punk) if punk != 0u64 => {
+            return .Some(com_instantiate_from_cf_unk(h, punk, true, outer_va, riid, ppv, page.0 + 32u64))
+        }
+        .Err(hr) => return .Some(hr_ret(hr))
+        _ => {}
+    }
+    if clsid == COM_CLSID_OBJECT_CONTEXT {
+        if call_combase_internal(7u64, page.0, outer_va, riid, ppv, rsp) is .Some(hr_raw) {
+            return .Some(.Continue { rax: hr_raw & 0xFFFF_FFFFu64 })
+        }
+    }
+    let iid_cf_bytes = win32_com_shell.IID_ICLASS_FACTORY.to_le_bytes()
+    port_guest_mem.GuestMemSys.write_from(page.0 + 32u64, iid_cf_bytes, 16u64)
+    port_guest_mem.GuestMemSys.wr_u64(page.0 + 48u64, 0u64)
+    if com_try_builtin_get_class_object(h, page.0, clsid, clsctx, page.0 + 32u64, page.0 + 48u64, rsp) is .Some(hr_raw) {
+        let ghr = u32_lo(hr_raw).cast_signed()
+        let cf_va = port_guest_mem.GuestMemSys.rd_u64(page.0 + 48u64)
+        if ghr < 0i32 || cf_va == 0u64 {
+            return .Some(hr_ret(if ghr < 0i32 { ghr } else { COM_CLASS_E_CLASSNOTAVAILABLE }))
+        }
+        let ci_res = call_guest_com_method(h, cf_va, 3u64, outer_va, riid, ppv)
+        let _ = call_guest_com_method(h, cf_va, 2u64, 0u64, 0u64, 0u64).is_ok()
+        return .Some(match ci_res {
+            .Ok(hr_ci) => .Continue { rax: hr_ci & 0xFFFF_FFFFu64 }
+            .Err(_) => hr_ret(win32_abi_core.E_FAIL)
+        })
+    }
+    .None
+}
+
+// ---------------------------------------------------------------------------
+// `CoSetProxyBlanket`, drag-drop registration, and `IMallocSpy` forwarding
+// ---------------------------------------------------------------------------
+
+priv fn com_set_proxy_blanket_entry(
+    h: RunnerHandle,
+    p_proxy: u64,
+    rdx: u64,
+    r8: u64,
+    r9: u64,
+    cpu: x86_cpu.Cpu,
+) -> DispatchAction needs { RunnerHostServices, RunnerBaseLayers } {
+    if p_proxy == 0u64 { return hr_ret(win32_abi_core.E_INVALIDARG) }
+    let a4 = x86_exec.read_win64_arg(cpu, 4u64) ?? 0u64
+    let a5 = x86_exec.read_win64_arg(cpu, 5u64) ?? 0u64
+    let a6 = x86_exec.read_win64_arg(cpu, 6u64) ?? 0u64
+    let a7 = x86_exec.read_win64_arg(cpu, 7u64) ?? 0u64
+    let .Some(page) = acquire_burst_page(h) else { return hr_ret(win32_abi_core.E_OUTOFMEMORY) }
+    defer release_burst_page(h, page)
+    let iid_bytes = COM_IID_ICLIENT_SECURITY.to_le_bytes()
     port_guest_mem.GuestMemSys.write_from(page.0, iid_bytes, 16u64)
     port_guest_mem.GuestMemSys.wr_u64(page.0 + 16u64, 0u64)
-    let a: [u64; 3] = [clsid_va, page.0, page.0 + 16u64]
+    let qhr_raw = match call_guest_com_method(h, p_proxy, 0u64, page.0, page.0 + 16u64, 0u64) {
+        .Ok(v) => v
+        .Err(_) => return hr_ret(win32_abi_core.E_NOINTERFACE)
+    }
+    let qhr = u32_lo(qhr_raw).cast_signed()
+    let sec = port_guest_mem.GuestMemSys.rd_u64(page.0 + 16u64)
+    if qhr < 0i32 || sec == 0u64 {
+        return hr_ret(if qhr < 0i32 { qhr } else { win32_abi_core.E_NOINTERFACE })
+    }
+    defer { let _ = call_guest_com_method(h, sec, 2u64, 0u64, 0u64, 0u64).is_ok() }
+    let .Ok(vtbl) = (try port_guest_mem.probe_ld64(sec)) else { return hr_ret(win32_abi_core.E_FAIL) }
+    if vtbl == 0u64 { return hr_ret(win32_abi_core.E_FAIL) }
+    let .Ok(method) = (try port_guest_mem.probe_ld64(vtbl + 32u64)) else { return hr_ret(win32_abi_core.E_FAIL) }
+    if method == 0u64 { return hr_ret(win32_abi_core.E_FAIL) }
+    let req = port_wave_abi.WaveHostReq.for_op(port_wave_abi.WAVE_OP_CO_MARSHAL_OP)
     let rep = port_wave_abi.WaveHostRep.zero()
-    let rc = wave_call_export(h, dll, sym, a, mut rep)
-    if rc != port_wave_abi.WAVE_HOST_OK {
-        return .None
+    let args: [u64; 9] = [sec, p_proxy, rdx, r8, r9, a4, a5, a6, a7]
+    if wave_call_va(h, method, args, req, mut rep) != port_wave_abi.WAVE_HOST_OK {
+        return hr_ret(win32_abi_core.E_FAIL)
     }
-    let hr_cf = u32_lo(rep.r0).cast_signed()
-    if hr_cf < 0i32 {
-        if hr_cf == COM_CLASS_E_CLASSNOTAVAILABLE { return .None }
-        return .Some(rep.r0 & 0xFFFF_FFFFu64)
+    .Continue { rax: rep.r0 & 0xFFFF_FFFFu64 }
+}
+
+priv fn com_register_drag_drop_entry(
+    h: RunnerHandle,
+    hwnd: u64,
+    p_drop: u64,
+) -> Option<DispatchAction> needs { RunnerHostServices, RunnerBaseLayers } {
+    if hwnd == 0u64 { return .Some(hr_ret(win32_com_shell.DRAGDROP_E_INVALIDHWND)) }
+    if p_drop == 0u64 { return .Some(hr_ret(win32_abi_core.E_INVALIDARG)) }
+    let key = wave_shared_handle_key(COM_KIND_OLE_DRAG_TARGET, hwnd)
+    let pre = com_with_shared { mut tbl => tbl.entries.contains(key) }
+    let .Some(already) = pre else { return .None }
+    if already { return .Some(hr_ret(win32_com_shell.DRAGDROP_E_ALREADYREGISTERED)) }
+    if call_guest_com_method(h, p_drop, 1u64, 0u64, 0u64, 0u64).is_err() {
+        return .Some(hr_ret(win32_abi_core.E_INVALIDARG))
     }
-    let cf_va = port_guest_mem.GuestMemSys.rd_u64(page.0 + 16u64)
-    if cf_va == 0u64 {
-        return .Some(win32_abi_core.E_NOINTERFACE.cast_unsigned().to_u64())
+    let tid = win32_kernel32.get_current_thread_id().to_u64()
+    let inserted = com_with_shared { mut tbl =>
+        if tbl.entries.contains(key) {
+            false
+        } else {
+            tbl.entries.insert(key.clone(), WaveSharedHandleEntry {
+                native_val: p_drop
+                flags: tid
+                extra: []
+            })
+            true
+        }
     }
-    let ci_res = call_guest_com_method(h, cf_va, 3u64, outer_va, iid_va, ppv)
-    let _ = call_guest_com_method(h, cf_va, 2u64, 0u64, 0u64, 0u64).is_ok()
-    match ci_res {
-        .Ok(hr_ci) => .Some(hr_ci & 0xFFFF_FFFFu64)
-        .Err(_) => .Some(win32_abi_core.E_FAIL.cast_unsigned().to_u64())
+    match inserted {
+        .Some(true) => .Some(hr_ret(win32_abi_core.S_OK))
+        _ => {
+            let _ = call_guest_com_method(h, p_drop, 2u64, 0u64, 0u64, 0u64).is_ok()
+            .Some(hr_ret(win32_com_shell.DRAGDROP_E_ALREADYREGISTERED))
+        }
+    }
+}
+
+priv fn com_revoke_drag_drop_entry(
+    h: RunnerHandle,
+    hwnd: u64,
+) -> Option<DispatchAction> needs { RunnerHostServices, RunnerBaseLayers } {
+    if hwnd == 0u64 { return .Some(hr_ret(win32_com_shell.DRAGDROP_E_INVALIDHWND)) }
+    let key = wave_shared_handle_key(COM_KIND_OLE_DRAG_TARGET, hwnd)
+    let .Some(removed_va) = (com_with_shared { mut tbl =>
+        match tbl.entries.remove(key) {
+            .Some(e) => e.native_val
+            .None => 0u64
+        }
+    }) else { return .None }
+    if removed_va == 0u64 {
+        return .Some(hr_ret(win32_com_shell.DRAGDROP_E_NOTREGISTERED))
+    }
+    let _ = call_guest_com_method(h, removed_va, 2u64, 0u64, 0u64, 0u64).is_ok()
+    .Some(hr_ret(win32_abi_core.S_OK))
+}
+
+priv fn com_try_malloc_spy(
+    h: RunnerHandle,
+    id: u32,
+    rcx: u64,
+    rdx: u64,
+    r8: u64,
+    rsp: u64,
+) -> Option<DispatchAction> needs { RunnerHostServices, RunnerBaseLayers } {
+    if com_shared_lookup(COM_KIND_CB_MALLOC_SPY, 0u64).is_none() { return .None }
+    let is_exp = id == win32_com_shell.EXP_CO_TASK_MEM_ALLOC
+        || id == win32_com_shell.EXP_CO_TASK_MEM_REALLOC
+        || id == win32_com_shell.EXP_CO_TASK_MEM_FREE
+    let (spy_op, a0, a1) = if is_exp {
+        ((id - win32_com_shell.EXP_CO_TASK_MEM_ALLOC).to_u64(), rcx, rdx)
+    } else {
+        let im_va = match std.sync.Shared.with(h.inner, { ri_h => take_slot_mt(h, SLOT_COM, ri_h.com) }) {
+            .Some(cs) => {
+                let v = cs.imalloc_va()
+                put_slot_with(h, SLOT_COM, move cs) { ri_h, sg_h => put_slot_staged(ri_h.com, sg_h) }
+                v
+            }
+            .None => return .None
+        }
+        if im_va == 0u64 || rcx != im_va { return .None }
+        let slot = id - win32_com_shell.ISTREAM_VTHUNK_ID_BASE
+        match slot {
+            3u32 => (0u64, rdx, 0u64)
+            4u32 => (1u64, rdx, r8)
+            5u32 => (2u64, rdx, 0u64)
+            6u32 => (3u64, rdx, 0u64)
+            7u32 => (4u64, rdx, 0u64)
+            8u32 => (5u64, 0u64, 0u64)
+            _ => return .None
+        }
+    }
+    let .Some(rv) = call_combase_internal(11u64, spy_op, a0, a1, 0u64, rsp) else { return .None }
+    if spy_op == 2u64 {
+        if rv == 0u64 && a0 != 0u64 {
+            if std.sync.Shared.with(h.inner, { ri_h => take_slot_mt(h, SLOT_COM, ri_h.com) }) is .Some(cs) {
+                let _ = win32_com_shell.co_task_mem_free(mut cs, a0)
+                put_slot_with(h, SLOT_COM, move cs) { ri_h, sg_h => put_slot_staged(ri_h.com, sg_h) }
+            }
+        }
+        return .Some(.Continue { rax: 0u64 })
+    }
+    if spy_op == 3u64 && rv == std.u64.MAX && a0 != 0u64 {
+        if std.sync.Shared.with(h.inner, { ri_h => take_slot_mt(h, SLOT_COM, ri_h.com) }) is .Some(cs) {
+            let sz_opt = win32_com_shell.co_task_mem_size(cs, a0)
+            put_slot_with(h, SLOT_COM, move cs) { ri_h, sg_h => put_slot_staged(ri_h.com, sg_h) }
+            if sz_opt is .Some(sz) { return .Some(.Continue { rax: sz }) }
+        }
+    }
+    if spy_op == 4u64 && rv == 0u64 && a0 != 0u64 {
+        if std.sync.Shared.with(h.inner, { ri_h => take_slot_mt(h, SLOT_COM, ri_h.com) }) is .Some(cs) {
+            let known = win32_com_shell.co_task_mem_size(cs, a0).is_some()
+            put_slot_with(h, SLOT_COM, move cs) { ri_h, sg_h => put_slot_staged(ri_h.com, sg_h) }
+            if known { return .Some(.Continue { rax: 1u64 }) }
+        }
+    }
+    .Some(.Continue { rax: rv })
+}
+
+priv fn com_bstr_alloc_proc_heap(
+    h: RunnerHandle,
+    src_va: u64,
+    byte_len: u32,
+) -> u64 needs { RunnerHostServices, RunnerBaseLayers } {
+    let len64 = byte_len.to_u64()
+    if src_va != 0u64 && len64 > 0u64 {
+        if len64 > std.u64.MAX - src_va
+            || (try port_guest_mem.rd_u8(src_va)).is_err()
+            || (try port_guest_mem.rd_u8(src_va + len64 - 1u64)).is_err()
+        {
+            return 0u64
+        }
+    }
+    let padded = len64 + (len64 & 1u64)
+    if padded > std.u64.MAX - 6u64 { return 0u64 }
+    let total = 6u64 + padded
+    let rep_h = port_wave_abi.WaveHostRep.zero()
+    let empty: [u64; 0] = []
+    if wave_call_export(h, "kernel32.dll", "GetProcessHeap", empty, mut rep_h) != port_wave_abi.WAVE_HOST_OK || rep_h.r0 == 0u64 {
+        return 0u64
+    }
+    let heap = rep_h.r0
+    let rep_a = port_wave_abi.WaveHostRep.zero()
+    if wave_call_export(h, "kernel32.dll", "HeapAlloc", [heap, 8u64, total], mut rep_a) != port_wave_abi.WAVE_HOST_OK || rep_a.r0 == 0u64 {
+        return 0u64
+    }
+    let raw = rep_a.r0
+    let bstr = raw + 4u64
+    port_guest_mem.GuestMemSys.wr_u32(raw, byte_len)
+    if src_va != 0u64 && len64 > 0u64 {
+        for i in 0u64..len64 {
+            let b = port_guest_mem.GuestMemSys.rd_u8(src_va + i)
+            port_guest_mem.GuestMemSys.wr_u8(bstr + i, b)
+        }
+    }
+    bstr
+}
+
+priv fn com_bstr_free_any(
+    h: RunnerHandle,
+    bstr: u64,
+) needs { RunnerHostServices, RunnerBaseLayers } {
+    if bstr < 4u64 { return }
+    let claimed = match std.sync.Shared.with(h.inner, { ri_h => take_slot_mt(h, SLOT_COM, ri_h.com) }) {
+        .Some(cs) => {
+            let ok = win32_com_shell.sys_try_free_owned_bstr(mut cs, bstr)
+            put_slot_with(h, SLOT_COM, move cs) { ri_h, sg_h => put_slot_staged(ri_h.com, sg_h) }
+            ok
+        }
+        .None => false
+    }
+    if claimed { return }
+    let rep_h = port_wave_abi.WaveHostRep.zero()
+    let empty: [u64; 0] = []
+    if wave_call_export(h, "kernel32.dll", "GetProcessHeap", empty, mut rep_h) != port_wave_abi.WAVE_HOST_OK || rep_h.r0 == 0u64 {
+        return
+    }
+    let heap = rep_h.r0
+    let base = bstr - 4u64
+    let rep_v = port_wave_abi.WaveHostRep.zero()
+    if wave_call_export(h, "kernel32.dll", "HeapValidate", [heap, 0u64, base], mut rep_v) == port_wave_abi.WAVE_HOST_OK && rep_v.r0 != 0u64 {
+        let rep_f = port_wave_abi.WaveHostRep.zero()
+        let _ = wave_call_export(h, "kernel32.dll", "HeapFree", [heap, 0u64, base], mut rep_f)
+    }
+}
+
+priv fn com_try_bstr_op(
+    h: RunnerHandle,
+    id: u32,
+    rcx: u64,
+    rdx: u64,
+) -> Option<DispatchAction> needs { RunnerHostServices, RunnerBaseLayers } {
+    if id == win32_com_shell.EXP_SYS_ALLOC_STRING_BYTE_LEN {
+        return .Some(.Continue { rax: com_bstr_alloc_proc_heap(h, rcx, u32_lo(rdx)) })
+    }
+    if id == win32_com_shell.EXP_SYS_ALLOC_STRING_LEN {
+        let units = u32_lo(rdx)
+        if units > 0x7FFF_FFF0u32 { return .Some(.Continue { rax: 0u64 }) }
+        return .Some(.Continue { rax: com_bstr_alloc_proc_heap(h, rcx, units * 2u32) })
+    }
+    if id == win32_com_shell.EXP_SYS_ALLOC_STRING {
+        if rcx == 0u64 { return .Some(.Continue { rax: 0u64 }) }
+        let .Ok(units) = (try win32_rt_base.wstr_len_u16(rcx, 0x0100_0000u64)) else {
+            return .Some(.Continue { rax: 0u64 })
+        }
+        return .Some(.Continue { rax: com_bstr_alloc_proc_heap(h, rcx, (units * 2u64).to_u32()) })
+    }
+    if id == win32_com_shell.EXP_SYS_REALLOC_STRING {
+        if rcx == 0u64 { return .Some(.Continue { rax: 0u64 }) }
+        let .Ok(old) = (try port_guest_mem.rd_u64(rcx)) else { return .Some(.Continue { rax: 0u64 }) }
+        if rdx == 0u64 {
+            com_bstr_free_any(h, old)
+            let _ = (try port_guest_mem.wr_u64(rcx, 0u64)).is_ok()
+            return .Some(.Continue { rax: 1u64 })
+        }
+        let .Ok(units) = (try win32_rt_base.wstr_len_u16(rdx, 0x0100_0000u64)) else {
+            return .Some(.Continue { rax: 0u64 })
+        }
+        let repl = com_bstr_alloc_proc_heap(h, rdx, (units * 2u64).to_u32())
+        if repl == 0u64 { return .Some(.Continue { rax: 0u64 }) }
+        com_bstr_free_any(h, old)
+        let _ = (try port_guest_mem.wr_u64(rcx, repl)).is_ok()
+        return .Some(.Continue { rax: 1u64 })
+    }
+    if id == win32_com_shell.EXP_SYS_FREE_STRING {
+        com_bstr_free_any(h, rcx)
+        return .Some(.Continue { rax: 0u64 })
+    }
+    .None
+}
+
+// ---------------------------------------------------------------------------
+// Unified `.ComShell(id)` entry point
+// ---------------------------------------------------------------------------
+
+priv fn dispatch_com_shell_entry(
+    h: RunnerHandle,
+    target: DispatchTarget,
+    id: u32,
+    rcx: u64,
+    rdx: u64,
+    r8: u64,
+    r9: u64,
+    rsp: u64,
+    mut cpu: x86_cpu.Cpu,
+) -> DispatchAction needs { RunnerHostServices, RunnerBaseLayers } {
+    if id == win32_com_shell.EXP_CO_INITIALIZE {
+        return hr_ret(com_init_ex_hr(h, rcx, win32_com_shell.COINIT_APARTMENTTHREADED, rsp))
+    }
+    if id == win32_com_shell.EXP_CO_INITIALIZE_EX {
+        return hr_ret(com_init_ex_hr(h, rcx, u32_lo(rdx), rsp))
+    }
+    if id == win32_com_shell.EXP_CO_UNINITIALIZE {
+        com_uninit_run(h, rsp)
+        return .Continue { rax: 0u64 }
+    }
+    if id == win32_com_shell.EXP_OLE_INITIALIZE {
+        return ole_init_entry(h, rcx, rsp)
+    }
+    if id == win32_com_shell.EXP_OLE_UNINITIALIZE {
+        return ole_uninit_entry(h, rsp)
+    }
+    if id == win32_com_shell.EXP_CO_REGISTER_CLASS_OBJECT {
+        let lpdw = x86_exec.read_win64_arg(cpu, 4u64) ?? 0u64
+        return com_register_class_object_entry(h, rcx, rdx, u32_lo(r8), u32_lo(r9), lpdw, rsp)
+    }
+    if id == win32_com_shell.EXP_CO_REVOKE_CLASS_OBJECT {
+        return com_revoke_class_object_entry(h, u32_lo(rcx), rsp)
+    }
+    if id == win32_com_shell.EXP_CO_GET_CLASS_OBJECT {
+        let ppv = x86_exec.read_win64_arg(cpu, 4u64) ?? 0u64
+        return com_get_class_object_entry(h, rcx, u32_lo(rdx), r8, r9, ppv, rsp)
+    }
+    if id == win32_com_shell.EXP_CO_SET_PROXY_BLANKET {
+        return com_set_proxy_blanket_entry(h, rcx, rdx, r8, r9, cpu)
+    }
+    if id == win32_com_shell.EXP_REGISTER_DRAG_DROP {
+        if com_register_drag_drop_entry(h, rcx, rdx) is .Some(act) { return act }
+    }
+    if id == win32_com_shell.EXP_REVOKE_DRAG_DROP {
+        if com_revoke_drag_drop_entry(h, rcx) is .Some(act) { return act }
+    }
+    if id == win32_com_shell.EXP_CO_TASK_MEM_ALLOC
+        || id == win32_com_shell.EXP_CO_TASK_MEM_REALLOC
+        || id == win32_com_shell.EXP_CO_TASK_MEM_FREE
+        || (id >= win32_com_shell.ISTREAM_VTHUNK_ID_BASE + 3u32 && id <= win32_com_shell.ISTREAM_VTHUNK_ID_BASE + 8u32)
+    {
+        if com_try_malloc_spy(h, id, rcx, rdx, r8, rsp) is .Some(act) { return act }
+    }
+    if id >= win32_com_shell.EXP_SYS_ALLOC_STRING && id <= win32_com_shell.EXP_SYS_FREE_STRING {
+        if com_try_bstr_op(h, id, rcx, rdx) is .Some(act) { return act }
+    }
+    if id == win32_com_shell.EXP_PROP_VARIANT_CLEAR && rcx != 0u64 {
+        if (try port_guest_mem.rd_u16(rcx)) is .Ok(vt) {
+            if (vt & 0x2000u16) != 0u16 && (vt & 0x4000u16) == 0u16 {
+                let psa = (try port_guest_mem.rd_u64(rcx + 8u64)).ok() ?? 0u64
+                if psa != 0u64 {
+                    let rep_sa = port_wave_abi.WaveHostRep.zero()
+                    let sa_rc = wave_call_export(h, "oleaut32.dll", "SafeArrayDestroy", [psa], mut rep_sa)
+                    if sa_rc == port_wave_abi.WAVE_HOST_OK {
+                        let shr = u32_lo(rep_sa.r0).cast_signed()
+                        if shr < 0i32 { return hr_ret(shr) }
+                    }
+                }
+                let _ = (try port_guest_mem.wr_u64(rcx, 0u64)).is_ok()
+                let _ = (try port_guest_mem.wr_u64(rcx + 8u64, 0u64)).is_ok()
+                let _ = (try port_guest_mem.wr_u64(rcx + 16u64, 0u64)).is_ok()
+                return hr_ret(win32_abi_core.S_OK)
+            }
+        }
+    }
+    if id == win32_com_shell.EXP_CO_CREATE_INSTANCE {
+        let ppv = x86_exec.read_win64_arg(cpu, 4u64) ?? 0u64
+        if com_create_instance_entry(h, rcx, rdx, u32_lo(r8), r9, ppv, rsp) is .Some(act) {
+            return act
+        }
+    }
+
+    let cs_args = win32_com_shell.Win64Args.from_host_call_xmm0(rcx, rdx, r8, r9, rsp, cpu.xmm_get(0u8).0)
+    let .Some(cs) = std.sync.Shared.with(h.inner) { ri_h => take_slot_mt(h, SLOT_COM, ri_h.com) } else {
+        return reentrant_busy_action(h, "com-shell")
+    }
+    let init_ops: Vec<ComShellDeferredOp> = []
+    let hook_q = std.sync.Shared.new_mutex(move init_ops)
+    let outcome = provide {
+        RunnerGuestIo(std.sync.Mutex.new(share_runner_handle(h))),
+        RunnerGlobalMemHook(share_runner_handle(h)),
+        RunnerComShellHooks(std.sync.Shared.share(hook_q)),
+    } {
+        win32_com_shell.dispatch_com_shell_by_id_with_hooks(mut cs, id, cs_args)
+    }
+    put_slot_with(h, SLOT_COM, move cs) { ri_h, sg_h => put_slot_staged(ri_h.com, sg_h) }
+    let deferred_ops = std.sync.Shared.with_mutex(hook_q) { mut v => std.mem.replace(mut v, []) }
+    std.sync.Shared.release_mutex(move hook_q)
+    drain_com_shell_deferred(h, deferred_ops)
+    match outcome {
+        .Return(v) => .Continue { rax: v.to_u64() }
+        .Return64(v) => .Continue { rax: v }
+        .Unimplemented => {
+            let lbl = dispatch_target_label(target)
+            log_unimpl_once(h, lbl, "")
+            .Stop(.Fault { exit_code: EXIT_UNIMPL, reason: "unimplemented $lbl" })
+        }
     }
 }

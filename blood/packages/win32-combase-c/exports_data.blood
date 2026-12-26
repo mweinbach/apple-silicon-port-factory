@@ -145,8 +145,19 @@ pub fn export_id_from_va(base: u64, stride: u64, va: u64) -> Option<u32> {
 }
 
 /// True iff `va` lies on a primary export token or an internal COM vtable token.
+/// Reserved aligned sub-band for host-only internal `wcombase` lifecycle hooks
+/// (never added to `DllRegistry`; gated by a one-shot per-TID shared-handle token).
+pub const INTERNAL_HOST_BASE: u64 = 0xFFFF_4000_18F0_0000u64
+pub const INTERNAL_HOST_END: u64 = 0xFFFF_4000_18F0_0200u64
+
+pub fn is_internal_host_va(va: u64) -> bool {
+    va >= INTERNAL_HOST_BASE && va < INTERNAL_HOST_END && ((va - INTERNAL_HOST_BASE) % DISPATCH_STRIDE) == 0u64
+}
+
 pub fn is_dispatch_va(va: u64) -> bool {
-    export_id_from_va(DISPATCH_BASE, DISPATCH_STRIDE, va).is_some() || is_com_vtable_va(va)
+    export_id_from_va(DISPATCH_BASE, DISPATCH_STRIDE, va).is_some()
+        || is_com_vtable_va(va)
+        || is_internal_host_va(va)
 }
 
 /// Register all 100 `combase.dll` exports at default `(DISPATCH_BASE, DISPATCH_STRIDE)`.

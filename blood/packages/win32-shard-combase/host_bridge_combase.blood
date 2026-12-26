@@ -150,7 +150,7 @@ priv fn wb_core_builtin_factory(
             }
         }
     }
-    .Unavailable
+    wb_try_peer_activation_factory(class_name, iid_bytes)
 }
 
 // ---------------------------------------------------------------------------
@@ -303,13 +303,10 @@ priv layer WaveCombaseCoreHost(
     }
 
     fn is_user_an_admin() -> win32_combase_core.HostBoolResult {
-        let req = port_wave_abi.WaveHostReq.for_op(port_wave_abi.WAVE_OP_SEC_TOKEN_INFO)
-        req.subop = 3u64
-        let rep = port_wave_abi.WaveHostRep.zero()
-        if port_wave_abi.host_call(mut req, mut rep) == port_wave_abi.WAVE_HOST_OK {
-            .Handled(rep.r0 != 0u64)
-        } else {
-            .Unavailable
+        let empty: [u64; 0] = []
+        match wb_dispatch_dll("shell32.dll", "IsUserAnAdmin", empty) {
+            .Some(v) => .Handled(v != 0u64)
+            .None => .Unavailable
         }
     }
 
@@ -711,6 +708,7 @@ priv layer WaveCombaseCoreHost(
         let vname = if is_default { "" } else { value_name }
         let .Ok((ty, raw)) = wb_reg_query_path(root, subkey, vname) else { return .None }
         if ty != WB_REG_SZ && ty != WB_REG_EXPAND_SZ { return .None }
+        if (raw.len() & 1u64) != 0u64 { return .None }
         let text = wb_utf16le_bytes_to_str(raw.view_of())
         if expand && ty == WB_REG_EXPAND_SZ {
             .Some(wb_expand_env(text) ?? move text)
@@ -757,45 +755,45 @@ priv layer WaveCombaseCoreHost(
     }
 
     fn read_guest_file_at(win_path: str, offset: u64, len: u64) -> win32_combase_core.HostFileReadResult {
-        if len > WB_MAX_SCRATCH_BYTES { return .Err(WB_ERR_INVALID_PARAMETER.cast_signed()) }
+        if len > WB_MAX_SCRATCH_BYTES { return .Err(wb_hr_from_win32(WB_ERR_INVALID_PARAMETER.cast_signed())) }
         let fh = match wb_open_file_read(win_path) {
             .Ok(h) => h
-            .Err(e) => return .Err(e)
+            .Err(e) => return .Err(wb_hr_from_win32(e))
         }
         defer wb_close_handle(fh)
         if offset > 0u64 {
             let sa: [u64; 4] = [fh, offset, 0u64, 0u64] // FILE_BEGIN
             if (wb_fwd(port_wave_abi.WAVE_OP_VFS_SEEK_STAT, 0u64, sa) ?? 0u64) == 0u64 {
-                return .Err(wb_get_last_error().cast_signed())
+                return .Err(wb_hr_from_win32(wb_get_last_error().cast_signed()))
             }
         }
         if len == 0u64 { return .Ok([]) }
-        let .Some(sc) = wb_scratch_alloc(len + 16u64) else { return .Err(WB_ERR_NOT_ENOUGH_MEMORY.cast_signed()) }
+        let .Some(sc) = wb_scratch_alloc(len + 16u64) else { return .Err(wb_hr_from_win32(WB_ERR_NOT_ENOUGH_MEMORY.cast_signed())) }
         defer wb_scratch_free(sc)
         port_guest_mem.GuestMemSys.wr_u32(sc.0, 0u32)
         let ra: [u64; 5] = [fh, sc.0 + 16u64, len, sc.0, 0u64]
         if (wb_fwd(port_wave_abi.WAVE_OP_VFS_READ, 0u64, ra) ?? 0u64) == 0u64 {
-            return .Err(wb_get_last_error().cast_signed())
+            return .Err(wb_hr_from_win32(wb_get_last_error().cast_signed()))
         }
         let got = std.num.min(port_guest_mem.GuestMemSys.rd_u32(sc.0).to_u64(), len)
         match wb_read_bytes(sc.0 + 16u64, got) {
             .Some(buf) => .Ok(move buf)
-            .None => .Err(WB_ERR_ACCESS_DENIED.cast_signed())
+            .None => .Err(wb_hr_from_win32(WB_ERR_ACCESS_DENIED.cast_signed()))
         }
     }
 
     fn guest_file_size(win_path: str) -> win32_combase_core.HostFileSizeResult {
         let fh = match wb_open_file_read(win_path) {
             .Ok(h) => h
-            .Err(e) => return .Err(e)
+            .Err(e) => return .Err(wb_hr_from_win32(e))
         }
         defer wb_close_handle(fh)
-        let .Some(sc) = wb_scratch_alloc(8u64) else { return .Err(WB_ERR_NOT_ENOUGH_MEMORY.cast_signed()) }
+        let .Some(sc) = wb_scratch_alloc(8u64) else { return .Err(wb_hr_from_win32(WB_ERR_NOT_ENOUGH_MEMORY.cast_signed())) }
         defer wb_scratch_free(sc)
         port_guest_mem.GuestMemSys.wr_u64(sc.0, 0u64)
         let args: [u64; 2] = [fh, sc.0]
         if (wb_fwd(port_wave_abi.WAVE_OP_VFS_SEEK_STAT, 1u64, args) ?? 0u64) == 0u64 {
-            return .Err(wb_get_last_error().cast_signed())
+            return .Err(wb_hr_from_win32(wb_get_last_error().cast_signed()))
         }
         .Ok(port_guest_mem.GuestMemSys.rd_u64(sc.0))
     }

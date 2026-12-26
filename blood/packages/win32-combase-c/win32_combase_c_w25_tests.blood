@@ -1,0 +1,26 @@
+// SPDX-License-Identifier: MIT OR Apache-2.0
+/// Focused unit tests for Wave 25 W3-D `win32_combase_c` borrowed class-object
+/// registration and `wait_uninitialize_unlocked`.
+namespace win32_combase_c
+
+priv layer EmptyCombaseCLease(): CombaseCStateLease {
+    fn take() -> Option<CombaseCState> { .None }
+    fn put(move _st: CombaseCState) {}
+}
+
+test "w25_combase_c_borrowed_reg_and_wait_uninit" {
+    provide { port_guest_mem.GuestMemSys, CombaseCHost.Unavailable } {
+        let st = CombaseCState.new()
+        let clsid = Guid { d1: 0x1234_5678u32, d2: 1u16, d3: 2u16, d4: [0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 1u8] }
+        assert st.dde_entries.is_empty()
+        on_class_object_registered_borrowed(mut st, 77u32, clsid, 0x2000_0000u64, 1u32, 1u32)
+        assert st.dde_entries.len() == 1u64
+        on_class_object_revoked_borrowed(mut st, 77u32)
+        assert st.dde_entries.is_empty()
+        provide { EmptyCombaseCLease() } {
+            wait_uninitialize_unlocked(.Sta, 99u64)
+        }
+        assert st.call_ctrls.is_empty()
+        st.destroy()
+    }
+}

@@ -366,7 +366,7 @@ test "com create instance honors initialization and registry delegation" {
         let _ = guest_wr_u64(ppv_va, 0x9999)
 
         assert co_create_instance(state, clsid_va, 0, 1, iid_va, 0) == E_POINTER
-        assert co_create_instance(state, clsid_va, 0, 1, iid_va, ppv_va) == CO_E_NOTINITIALIZED
+        assert co_create_instance(state, clsid_va, 0, 1, iid_va, ppv_va) == REGDB_E_CLASSNOTREG
         assert (guest_rd_u64(ppv_va) ?? 1) == 0
 
         assert co_initialize_ex(mut state, 0, COINIT_MULTITHREADED) == S_OK
@@ -1558,9 +1558,7 @@ test "CoRegisterClassObject, CoGetClassObject, CoRevokeClassObject, and lookup_c
         assert guest_write_guid(clsid_va, clsid)
         assert guest_write_guid(iid_va, IID_ICLASS_FACTORY)
 
-        // Uninitialized thread returns CO_E_NOTINITIALIZED.
-        assert co_register_class_object(mut state, clsid_va, 0x5000, CLSCTX_INPROC_SERVER, REGCLS_MULTIPLEUSE, cookie_va)
-            == CO_E_NOTINITIALIZED
+        // Matches Rust ole32 oracle: CoRegisterClassObject works before CoInitializeEx.
         assert co_initialize_ex(mut state, 0, COINIT_MULTITHREADED) == S_OK
 
         // Invalid arguments.

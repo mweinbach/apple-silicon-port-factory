@@ -49,7 +49,7 @@ priv fn inspect_pe_module_type(win_path: str) -> Result<i32, i32> needs { Combas
     if win_path.is_empty() { return .Err(E_INVALIDARG) }
     let file_len = match CombaseCoreHost.guest_file_size(win_path) {
         .Ok(n) => n
-        .Err(hr) => return .Err(hr)
+        .Err(hr) => return .Err(if hr < 0i32 { hr } else { hresult_from_win32(hr.cast_unsigned()) })
         .Unavailable => return .Err(hresult_from_win32(ERROR_FILE_NOT_FOUND))
     }
     let bad_exe = hresult_from_win32(ERROR_BAD_EXE_FORMAT)
@@ -577,12 +577,16 @@ priv fn internal_co_register_surrogated_object(mut state: CombaseCoreState, obj_
     if CombaseCoreHost.thread_state_closing() || ts.surrogate_querying { return E_UNEXPECTED }
     ts.surrogate_querying = true
     set_thread_state(mut state, tid, ts)
-    let active_res = com_call_qi(mut state, obj_va, IID_IOLE_INPLACE_ACTIVE_OBJECT)
+    let active_res = com_call_qi_raw(mut state, obj_va, IID_IOLE_INPLACE_ACTIVE_OBJECT)
     let ts2 = get_thread_state(state, tid)
     ts2.surrogate_querying = false
     set_thread_state(mut state, tid, ts2)
     let active = match active_res {
-        .Ok(p) => p
+        .Ok((hr, p)) => {
+            if hr != S_OK && p == 0u64 { return hr }
+            if p == 0u64 { return S_OK }
+            p
+        }
         .Err(hr) => return if hr == E_NOINTERFACE { S_OK } else { hr }
     }
     let .Ok(rel_fn) = com_read_slot(active, 2u64) else { return E_POINTER }

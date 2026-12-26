@@ -1018,6 +1018,15 @@ priv enum LinkOrigin {
     Transfer(u64)
 }
 
+priv struct LkDeferredAdvise {
+    id: u32
+    ident: u64
+    ans: u64
+    xfer_va: u64
+    out_va: u64
+    rendering: LinkRendering
+}
+
 priv fn lk_create_impl(
     mut state: Ole32BState,
     origin: LinkOrigin,
@@ -1027,65 +1036,92 @@ priv fn lk_create_impl(
     stg_va: u64,
     out_va: u64,
 ) -> i32 needs { port_guest_mem.GuestMemSys, Ole32BHost } {
-    if out_va == 0u64 { return E_INVALIDARG }
-    if !clear_out_ptr(out_va) { return E_POINTER }
+    lk_create_impl_ex(mut state, origin, iid_va, spec, site_va, stg_va, out_va, false).0
+}
+
+priv fn lk_create_impl_ex(
+    mut state: Ole32BState,
+    origin: LinkOrigin,
+    iid_va: u64,
+    spec: LinkPresentSpec,
+    site_va: u64,
+    stg_va: u64,
+    out_va: u64,
+    defer_sink: bool,
+) -> (i32, Option<LkDeferredAdvise>) needs { port_guest_mem.GuestMemSys, Ole32BHost } {
+    let hr = lk_create_impl_body(mut state, origin, iid_va, spec, site_va, stg_va, out_va, defer_sink)
+    move hr
+}
+
+priv fn lk_create_impl_body(
+    mut state: Ole32BState,
+    origin: LinkOrigin,
+    iid_va: u64,
+    spec: LinkPresentSpec,
+    site_va: u64,
+    stg_va: u64,
+    out_va: u64,
+    defer_sink: bool,
+) -> (i32, Option<LkDeferredAdvise>) needs { port_guest_mem.GuestMemSys, Ole32BHost } {
+    if out_va == 0u64 { return (E_INVALIDARG, .None) }
+    if !clear_out_ptr(out_va) { return (E_POINTER, .None) }
     if stg_va == 0u64 || iid_va == 0u64 || (spec.flags & OLECREATE_LEAVERUNNING ^ spec.flags) != 0u32
         || com_method_va(state, stg_va, 1u64).is_err() || com_method_va(state, stg_va, 2u64).is_err()
         || com_method_va(state, stg_va, 3u64).is_err() || com_method_va(state, stg_va, 15u64).is_err()
         || com_method_va(state, stg_va, 17u64).is_err() {
-        return E_INVALIDARG
+        return (E_INVALIDARG, .None)
     }
-    if spec.sink_va != 0u64 && com_method_va(state, spec.sink_va, 0u64).is_err() { return E_POINTER }
-    let .Some(iid) = read_guid_opt(iid_va) else { return E_POINTER }
-    let rendering = match lk_capture_rendering(spec) { .Ok(r) => move r, .Err(hr) => return hr }
+    if spec.sink_va != 0u64 && com_method_va(state, spec.sink_va, 0u64).is_err() { return (E_POINTER, .None) }
+    let .Some(iid) = read_guid_opt(iid_va) else { return (E_POINTER, .None) }
+    let rendering = match lk_capture_rendering(spec) { .Ok(r) => move r, .Err(hr) => return (hr, .None) }
     let (src, xfer_va): (LinkSource, u64) = match origin {
         .Moniker(mk_va) => {
-            if mk_va == 0u64 { return E_INVALIDARG }
-            let mk = match com_retain(mut state, mk_va) { .Ok(v) => v, .Err(hr) => return hr }
+            if mk_va == 0u64 { return (E_INVALIDARG, .None) }
+            let mk = match com_retain(mut state, mk_va) { .Ok(v) => v, .Err(hr) => return (hr, .None) }
             (LinkSource { absolute_va: mk, relative_va: 0u64, clsid: GUID_ZERO }, 0u64)
         }
-        .File(pva) => match lk_file_source(mut state, pva) { .Ok(s) => (s, 0u64), .Err(hr) => return hr }
+        .File(pva) => match lk_file_source(mut state, pva) { .Ok(s) => (s, 0u64), .Err(hr) => return (hr, .None) }
         .Transfer(dva) => {
-            if dva == 0u64 { return E_INVALIDARG }
-            let s = match lk_transfer_source(mut state, dva) { .Ok(v) => v, .Err(hr) => return hr }
-            let x = match com_retain(mut state, dva) { .Ok(v) => v, .Err(hr) => { lk_drop_source(mut state, s); return hr } }
+            if dva == 0u64 { return (E_INVALIDARG, .None) }
+            let s = match lk_transfer_source(mut state, dva) { .Ok(v) => v, .Err(hr) => return (hr, .None) }
+            let x = match com_retain(mut state, dva) { .Ok(v) => v, .Err(hr) => { lk_drop_source(mut state, s); return (hr, .None) } }
             (s, x)
         }
     }
-    let ident = match lk_new(mut state) { .Ok(v) => v, .Err(hr) => { lk_drop_source(mut state, src); com_release(mut state, xfer_va); return hr } }
+    let ident = match lk_new(mut state) { .Ok(v) => v, .Err(hr) => { lk_drop_source(mut state, src); com_release(mut state, xfer_va); return (hr, .None) } }
     let .Some(face) = lookup_face(state, ident, KIND_LINK) else {
-        com_release(mut state, ident); lk_drop_source(mut state, src); com_release(mut state, xfer_va); return E_FAIL
+        com_release(mut state, ident); lk_drop_source(mut state, src); com_release(mut state, xfer_va); return (E_FAIL, .None)
     }
     let id = face.id
     let ans = match com_qi(mut state, ident, iid) {
         .Ok(v) => v
-        .Err(hr) => { com_release(mut state, ident); lk_drop_source(mut state, src); com_release(mut state, xfer_va); return hr }
+        .Err(hr) => { com_release(mut state, ident); lk_drop_source(mut state, src); com_release(mut state, xfer_va); return (hr, .None) }
     }
     let hs = lk_set_site(mut state, id, site_va)
-    if hs < 0i32 { com_release(mut state, ans); com_release(mut state, ident); lk_drop_source(mut state, src); com_release(mut state, xfer_va); return hs }
+    if hs < 0i32 { com_release(mut state, ans); com_release(mut state, ident); lk_drop_source(mut state, src); com_release(mut state, xfer_va); return (hs, .None) }
     lk_change_source(mut state, id, .Some(src))
     if xfer_va == 0u64 || (spec.flags & OLECREATE_LEAVERUNNING) != 0u32 {
         match lk_try_bind(mut state, id, 0u32, 0u64, false) {
             .Ok(b) => lk_release_binding_snap(mut state, b)
-            .Err(_) => { com_release(mut state, ans); com_release(mut state, ident); com_release(mut state, xfer_va); return OLE_E_CANT_BINDTOSOURCE }
+            .Err(_) => { com_release(mut state, ans); com_release(mut state, ident); com_release(mut state, xfer_va); return (OLE_E_CANT_BINDTOSOURCE, .None) }
         }
     } else {
         let _ = lk_bind_if_running(mut state, id)
     }
     if spec.sink_va == 0u64 {
         let ha = lk_apply_rendering(mut state, ident, rendering)
-        if ha < 0i32 { com_release(mut state, ans); com_release(mut state, ident); com_release(mut state, xfer_va); return ha }
+        if ha < 0i32 { com_release(mut state, ans); com_release(mut state, ident); com_release(mut state, xfer_va); return (ha, .None) }
         if spec.render == OLERENDER_DRAW || spec.render == OLERENDER_FORMAT {
             if xfer_va != 0u64 {
                 let hc = lk_cached(mut state, id, IID_IOLECACHE2, 6u64, xfer_va, 0u64, 0u64, 0u64)
                 if hc < 0i32 {
                     let is_conn = match state.links.get_view(id) { .Some(lk) => lk.bound.is_some(), .None => false }
                     let hr2 = if is_conn { lk_refresh(mut state, id, 0u64) } else { hc }
-                    if hr2 < 0i32 { com_release(mut state, ans); com_release(mut state, ident); com_release(mut state, xfer_va); return hr2 }
+                    if hr2 < 0i32 { com_release(mut state, ans); com_release(mut state, ident); com_release(mut state, xfer_va); return (hr2, .None) }
                 }
             } else {
                 let hr2 = lk_refresh(mut state, id, 0u64)
-                if hr2 < 0i32 { com_release(mut state, ans); com_release(mut state, ident); com_release(mut state, xfer_va); return hr2 }
+                if hr2 < 0i32 { com_release(mut state, ans); com_release(mut state, ident); com_release(mut state, xfer_va); return (hr2, .None) }
             }
         }
     }
@@ -1098,10 +1134,13 @@ priv fn lk_create_impl(
         lk2.storage_mode = match sv { .Ok(m) => m, .Err(_) => .Fresh }
         state.links.insert(id, move lk2)
     }
-    if sv is .Err(hr) { com_release(mut state, ans); com_release(mut state, ident); com_release(mut state, xfer_va); return hr }
+    if sv is .Err(hr) { com_release(mut state, ans); com_release(mut state, ident); com_release(mut state, xfer_va); return (hr, .None) }
     let hsc = lk_save_completed(mut state, id, 0u64)
-    if hsc < 0i32 { com_release(mut state, ans); com_release(mut state, ident); com_release(mut state, xfer_va); return hsc }
+    if hsc < 0i32 { com_release(mut state, ans); com_release(mut state, ident); com_release(mut state, xfer_va); return (hsc, .None) }
     if spec.sink_va != 0u64 {
+        if defer_sink {
+            return (S_OK, .Some(LkDeferredAdvise { id, ident, ans, xfer_va, out_va, rendering: move rendering }))
+        }
         if state.links.remove(id) is .Some(lk3) {
             lk3.priming_va = xfer_va
             xfer_va = 0u64
@@ -1114,12 +1153,12 @@ priv fn lk_create_impl(
             state.links.insert(id, move lk4)
             com_release(mut state, old_p)
         }
-        if ha < 0i32 { com_release(mut state, ans); com_release(mut state, ident); return ha }
+        if ha < 0i32 { com_release(mut state, ans); com_release(mut state, ident); return (ha, .None) }
     }
     com_release(mut state, xfer_va)
     com_release(mut state, ident)
     guest_wr_u64(out_va, ans)
-    S_OK
+    (S_OK, .None)
 }
 
 priv fn lk_single_spec(render: u32, fmt_va: u64) -> LinkPresentSpec {

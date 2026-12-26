@@ -247,6 +247,41 @@ priv fn o32c_icon_frame(
                     }
                 }
             }
+        } else {
+            let m32_bytes = w.to_u64() * mh.to_u64() * 4u64
+            let m32 = wole_scratch_alloc(40u64 + m32_bytes)
+            if m32 != 0u64 {
+                defer wole_scratch_free(m32)
+                o32c_wr_bih(m32, w, 0i32 - mh.cast_signed(), 32u16, m32_bytes.to_u32())
+                let a32: [u64; 7] = [hdc, hmask, 0u64, mh.to_u64(), m32 + 40u64, m32, 0u64]
+                if wole_call_exp_i32(sh, "gdi32.dll", "GetDIBits", a32, 0i32) != 0i32 {
+                    for y in 0u64..h.to_u64() {
+                        for px in 0u64..w.to_u64() {
+                            let po = m32 + 40u64 + (y * w.to_u64() + px) * 4u64
+                            let b0 = port_guest_mem.GuestMemSys.rd_u8(po)
+                            let g0 = port_guest_mem.GuestMemSys.rd_u8(po + 1u64)
+                            let r0 = port_guest_mem.GuestMemSys.rd_u8(po + 2u64)
+                            if (b0 | g0 | r0) != 0u8 {
+                                let dst = y * m_dst_stride + (px >> 3u64)
+                                mask[dst] = mask[dst] | (1u8 << (7u8 - (px & 7u64).to_u8()))
+                            }
+                            if mono {
+                                let xo = m32 + 40u64 + ((y + h.to_u64()) * w.to_u64() + px) * 4u64
+                                let xb = port_guest_mem.GuestMemSys.rd_u8(xo)
+                                let xg = port_guest_mem.GuestMemSys.rd_u8(xo + 1u64)
+                                let xr = port_guest_mem.GuestMemSys.rd_u8(xo + 2u64)
+                                if (xb | xg | xr) != 0u8 {
+                                    let off = (y * w.to_u64() + px) * 4u64
+                                    colors[off + 0u64] = 0xFFu8
+                                    colors[off + 1u64] = 0xFFu8
+                                    colors[off + 2u64] = 0xFFu8
+                                    colors[off + 3u64] = 0xFFu8
+                                }
+                            }
+                        }
+                    }
+                }
+            }
         }
     }
     .Some(win32_ole32_core.HostIconFrame { width: w, height: h, colors: move colors, mask: move mask })

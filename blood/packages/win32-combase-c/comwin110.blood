@@ -278,6 +278,38 @@ priv fn notify_dde_server_revoke(hwnd: u64, win_token: u64) needs { CombaseCHost
     }
 }
 
+/// Lifecycle hook invoked from `CoRegisterClassObject` without taking an extra
+/// reference when the caller's class-object registry already retains `punk_va`.
+pub fn on_class_object_registered_borrowed(
+    mut state: CombaseCState,
+    cookie: u32,
+    clsid: Guid,
+    punk_va: u64,
+    cls_context: u32,
+    reg_flags: u32,
+) needs { CombaseCHost } {
+    let apt = CombaseCHost.current_apartment()
+    let apartment_id = if apt.kind != .None {
+        apt_id_u32(apt.kind, apt.id)
+    } else {
+        CombaseCHost.current_thread_id()
+    }
+    state.dde_entries.push(DdeClassEntry {
+        cookie
+        clsid
+        punk_va
+        cls_context
+        reg_flags
+        dde_flags: 0u32
+        owner_kind: apt.kind
+        owner_id: apt.id
+        apartment_id
+        suspended: (reg_flags & REGCLS_SUSPENDED) != 0u32
+        dde_hwnd: 0u64
+        dde_win_token: 0u64
+    })
+}
+
 /// Lifecycle hook invoked from `CoRegisterClassObject` (adds a reference on `punk_va`).
 pub fn on_class_object_registered(
     mut state: CombaseCState,
@@ -310,6 +342,27 @@ pub fn on_class_object_registered(
         dde_hwnd: 0u64
         dde_win_token: 0u64
     })
+}
+
+/// Lifecycle hook invoked from `CoRevokeClassObject` when the caller owns and
+/// releases the retained class-object reference.
+pub fn on_class_object_revoked_borrowed(
+    mut state: CombaseCState,
+    cookie: u32,
+) needs { CombaseCHost } {
+    let kept: Vec<DdeClassEntry> = []
+    let removed: Option<DdeClassEntry> = .None
+    for e in state.dde_entries {
+        if removed.is_none() && e.cookie == cookie {
+            removed = .Some(e)
+        } else {
+            kept.push(e)
+        }
+    }
+    state.dde_entries = move kept
+    if removed is .Some(entry) {
+        notify_dde_server_revoke(entry.dde_hwnd, entry.dde_win_token)
+    }
 }
 
 /// Lifecycle hook invoked from `CoRevokeClassObject` outside registry locks.

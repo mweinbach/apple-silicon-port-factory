@@ -211,6 +211,95 @@ pub fn ro_capture_error_context(
     set_hr
 }
 
+/// Re-entrancy-safe `RoCaptureErrorContext` releasing `CombaseCStateLease` across
+/// `set_restricted_error_info` / `tls_alloc_data` so `ole_tls_refresh` can read
+/// `current_error_system_object` without hitting `SLOT_COMBASE_C` re-entrancy.
+pub fn ro_capture_error_context_unlocked(
+    hr: i32,
+) -> i32 needs { port_guest_mem.GuestMemSys, CombaseCHost, CombaseCStateLease } {
+    if hr >= 0i32 { return E_INVALIDARG }
+    let frames = CombaseCHost.guest_backtrace(MAX_ERROR_FRAMES)
+    if frames.is_empty() { return E_FAIL }
+    let (tls_hr, _tls) = CombaseCHost.tls_alloc_data()
+    if tls_hr < 0i32 { return tls_hr }
+    let old = CombaseCHost.peek_restricted_error_info()
+    let reuse_old = if old != 0u64 {
+        if CombaseCStateLease.take() is .Some(st0) {
+            let m = live_error_hr(st0, old) == .Some(hr)
+            CombaseCStateLease.put(move st0)
+            m
+        } else {
+            false
+        }
+    } else {
+        false
+    }
+    let target: u64 = 0u64
+    if reuse_old {
+        let .Some(add_fn) = com_method_hr(old, 1u64).ok() else { return E_OUTOFMEMORY }
+        let .Some(r) = invoke_target_unlocked(add_fn, [old]) else { return E_OUTOFMEMORY }
+        if (r & 0xFFFF_FFFFu64) == 0u64 { return E_OUTOFMEMORY }
+        target = old
+    } else {
+        target = CombaseCHost.create_restricted_error_info(hr)
+        if target == 0u64 { return E_OUTOFMEMORY }
+    }
+    let count = if frames.len() > MAX_ERROR_FRAMES.to_u64() { MAX_ERROR_FRAMES.to_u64() } else { frames.len() }
+    let oom = false
+    if CombaseCStateLease.take() is .Some(st) {
+        if !st.live_errors.contains(target) && !reuse_old {
+            let ref_str = error_next_reference(mut st)
+            let _ = error_register(mut st, target, hr, ref_str)
+        }
+        if st.live_errors.remove(target) is .Some(entry) {
+            let updated = entry
+            let write_trace = true
+            if updated.trace_count == 0u32 {
+                let buf = priv_alloc(mut st, count * 8u64)
+                if buf == 0u64 {
+                    oom = true
+                    write_trace = false
+                } else {
+                    let saved_frames: Vec<u64> = Vec.with_capacity(count)
+                    for i in 0u64..count {
+                        let ip = frames[i]
+                        port_guest_mem.GuestMemSys.wr_u64(buf + i * 8u64, ip)
+                        saved_frames.push(ip)
+                    }
+                    updated.trace_addr = buf
+                    updated.trace_count = count.to_u32()
+                    updated.trace_frames = move saved_frames
+                    updated.owns_trace_alloc = true
+                }
+            }
+            if write_trace {
+                let trace_va = target + RESTRICTED_ERROR_TRACE_OFFSET
+                if writable_range(trace_va, 24u64) {
+                    port_guest_mem.GuestMemSys.wr_u64(trace_va, RESTRICTED_ERROR_TRACE_SIGNATURE)
+                    port_guest_mem.GuestMemSys.wr_u64(trace_va + 8u64, updated.trace_addr)
+                    port_guest_mem.GuestMemSys.wr_u32(trace_va + 16u64, updated.trace_count)
+                    port_guest_mem.GuestMemSys.wr_u32(trace_va + 20u64, 0u32)
+                }
+            }
+            st.live_errors.insert(target, move updated)
+        }
+        CombaseCStateLease.put(move st)
+    } else {
+        oom = true
+    }
+    if oom {
+        if com_method_hr(target, 2u64) is .Ok(rf) {
+            let _ = invoke_target_unlocked(rf, [target])
+        }
+        return E_OUTOFMEMORY
+    }
+    let set_hr = CombaseCHost.set_restricted_error_info(target)
+    if com_method_hr(target, 2u64) is .Ok(rf) {
+        let _ = invoke_target_unlocked(rf, [target])
+    }
+    set_hr
+}
+
 priv fn validate_inspect_reader(machine: u16, callback: u64) -> i32 needs { CombaseCHost } {
     if machine != IMAGE_FILE_MACHINE_AMD64 || callback == 0u64 { return E_INVALIDARG }
     match validate_function(callback) {

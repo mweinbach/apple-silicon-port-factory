@@ -261,7 +261,7 @@ priv fn co_is_ole1_class(clsid_va: u64) -> i32 needs {
     }
 }
 
-priv fn dll_get_activation_factory(class_hstr: u64, factory_va: u64) -> i32 needs {
+priv fn dll_get_activation_factory(mut state: CombaseCoreState, class_hstr: u64, factory_va: u64) -> i32 needs {
     port_guest_mem.GuestMemSys, CombaseCoreHost
 } {
     if factory_va == 0u64 || !is_accessible(factory_va, 8u64, true) { return E_POINTER }
@@ -270,7 +270,13 @@ priv fn dll_get_activation_factory(class_hstr: u64, factory_va: u64) -> i32 need
         .Ok(n) => n
         .Err(hr) => return hr
     }
-    if name == "Windows.Foundation.PropertyValue" || name == "Windows.Foundation.Uri" {
+    if name == PV_CLASS_NAME {
+        return match pv_factory_create_for_iid(mut state, IID_IACTIVATION_FACTORY) {
+            .Ok(ptr) => { let _ = guest_wr_u64(factory_va, ptr); S_OK }
+            .Err(hr) => hr
+        }
+    }
+    if name == "Windows.Foundation.Uri" {
         if CombaseCoreHost.create_builtin_activation_factory(name, IID_IACTIVATION_FACTORY) is .Handled { hr, ptr } {
             if hr >= 0i32 { let _ = guest_wr_u64(factory_va, ptr) }
             return hr
@@ -476,6 +482,85 @@ pub fn hook_apartment_stopped(mut state: CombaseCoreState) needs {
             }
             CombaseCoreHost.free_library(m.hmod)
         }
+    }
+}
+
+/// Re-entrancy-safe `ole98` apartment-start hook releasing `CombaseCoreStateLease`
+/// across `LoadLibraryExW` and `InitHookOle`.
+pub fn hook_apartment_started_unlocked() needs {
+    port_guest_mem.GuestMemSys, CombaseCoreHost, CombaseCoreStateLease
+} {
+    let epoch: u64 = 0u64
+    let should_load = if CombaseCoreStateLease.take() is .Some(st) {
+        st.hook_users += 1u64
+        let go = st.hook_users == 1u64 && st.hook_dll.is_none() && !st.hook_loading
+        if go {
+            st.hook_loading = true
+            epoch = st.hook_epoch
+        }
+        CombaseCoreStateLease.put(move st)
+        go
+    } else {
+        false
+    }
+    if !should_load { return }
+    let loaded_opt = hk_find_and_load_dll()
+    let ok = match loaded_opt {
+        .Some(m) => {
+            if hook_target_live(m.hmod, m.pfn_init) {
+                match invoke_fn_unlocked(m.pfn_init, []) {
+                    .Some(v) => (v & 0xFFFF_FFFFu64).to_u32().cast_signed() == S_OK
+                    .None => false
+                }
+            } else {
+                false
+            }
+        }
+        .None => false
+    }
+    let free_mod: u64 = 0u64
+    if CombaseCoreStateLease.take() is .Some(st2) {
+        if st2.hook_epoch != epoch {
+            if loaded_opt is .Some(m) { free_mod = m.hmod }
+        } else {
+            st2.hook_loading = false
+            if ok {
+                if loaded_opt is .Some(m) { st2.hook_dll = .Some(move m) }
+            } else {
+                if loaded_opt is .Some(m) { free_mod = m.hmod }
+            }
+        }
+        CombaseCoreStateLease.put(move st2)
+    } else {
+        if loaded_opt is .Some(m) { free_mod = m.hmod }
+    }
+    if free_mod != 0u64 { CombaseCoreHost.free_library(free_mod) }
+}
+
+/// Re-entrancy-safe `ole98` apartment-stop hook releasing `CombaseCoreStateLease`
+/// across `UninitHookOle` and `FreeLibrary`.
+pub fn hook_apartment_stopped_unlocked() needs {
+    port_guest_mem.GuestMemSys, CombaseCoreHost, CombaseCoreStateLease
+} {
+    let retired: Option<HookDllState> = if CombaseCoreStateLease.take() is .Some(st) {
+        if st.hook_users > 0u64 { st.hook_users -= 1u64 }
+        let out: Option<HookDllState> = if st.hook_users == 0u64 {
+            st.hook_epoch = wrap_add64(st.hook_epoch, 1u64)
+            st.hook_loading = false
+            std.mem.take(mut st.hook_dll)
+        } else {
+            .None
+        }
+        CombaseCoreStateLease.put(move st)
+        move out
+    } else {
+        .None
+    }
+    if retired is .Some(m) && m.hmod != 0u64 {
+        if hook_target_live(m.hmod, m.pfn_uninit) {
+            let _ = invoke_fn_unlocked(m.pfn_uninit, [])
+        }
+        CombaseCoreHost.free_library(m.hmod)
     }
 }
 

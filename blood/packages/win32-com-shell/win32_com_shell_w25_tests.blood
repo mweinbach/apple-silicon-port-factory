@@ -1,0 +1,64 @@
+// SPDX-License-Identifier: MIT OR Apache-2.0
+/// Focused unit tests for Wave 25 W3-D `win32_com_shell` additions:
+/// separate OLE refcounts, monotonic apartment IDs, MTA tracking, class-object
+/// suspension epoch, `VT_STREAM`/`VT_VERSIONED_STREAM` `PropVariantClear`, and
+/// `sys_try_free_owned_bstr`.
+namespace win32_com_shell
+
+test "w25_com_shell_ole_refs_apt_ids_and_suspend" {
+    provide { port_guest_mem.GuestMemSys, win32_rt_base.GuestIo.Direct, BcryptRngSys, ComRegistry.Empty, std.sys.MemFs } {
+        let tls = save_tls()
+        let st = ComShellState.with_drive_c("C:\\")?
+        let sc = alloc_scratch(256)
+        assert sc != 0
+        defer {
+            free_scratch(sc, 256)
+            st.destroy()
+            restore_tls(tls)
+        }
+        assert !st.has_mta_apartment()
+        assert co_initialize_ex_for_thread(mut st, 10u64, 0u64, COINIT_MULTITHREADED) == S_OK
+        assert st.has_mta_apartment()
+        assert st.apartment_id_for_thread(10u64) == 1u64
+
+        assert co_initialize_ex_for_thread(mut st, 20u64, 0u64, COINIT_APARTMENTTHREADED) == S_OK
+        let sta1 = st.apartment_id_for_thread(20u64)
+        assert sta1 >= 2u64
+        co_uninitialize_for_thread(mut st, 20u64)
+        assert co_initialize_ex_for_thread(mut st, 20u64, 0u64, COINIT_APARTMENTTHREADED) == S_OK
+        assert st.apartment_id_for_thread(20u64) > sta1
+
+        assert ole_inc_ref_for_thread(mut st, 20u64) == 0u64
+        assert ole_inc_ref_for_thread(mut st, 20u64) == 1u64
+        assert st.ole_refcount_for_thread(20u64) == 2u64
+        assert !ole_dec_ref_for_thread(mut st, 20u64)
+        assert ole_dec_ref_for_thread(mut st, 20u64)
+        assert st.ole_refcount_for_thread(20u64) == 0u64
+
+        assert st.cls_suspend_epoch() == 0u64
+        set_class_objects_suspended(mut st, true)
+        set_class_objects_suspended(mut st, false)
+        st.set_cls_suspend_epoch(5u64)
+        assert st.cls_suspend_epoch() == 5u64
+        assert co_revoke_class_object(mut st, 4242u32) == CO_E_OBJNOTREG
+
+        // Null-pointer VT_STREAM (66) and VT_VERSIONED_STREAM (73) clear to VT_EMPTY.
+        assert guest_zero(sc, 24)
+        assert guest_wr_u16(sc, 66u16)
+        assert prop_variant_clear(mut st, sc) == S_OK
+        assert guest_rd_u16(sc) == .Some(0u16)
+
+        assert guest_zero(sc, 24)
+        assert guest_wr_u16(sc, 73u16)
+        assert prop_variant_clear(mut st, sc) == S_OK
+        assert guest_rd_u16(sc) == .Some(0u16)
+
+        // sys_try_free_owned_bstr returns false for unowned and true for owned once.
+        assert !sys_try_free_owned_bstr(mut st, 0u64)
+        assert !sys_try_free_owned_bstr(mut st, sc + 64)
+        let owned = sys_alloc_string_len(mut st, 0u64, 3u32)
+        assert owned != 0u64
+        assert sys_try_free_owned_bstr(mut st, owned)
+        assert !sys_try_free_owned_bstr(mut st, owned)
+    }
+}

@@ -419,6 +419,59 @@ pub fn ctx_factory_create(
     ctx_create_instance(mut state, clsid, iid, outer_va, out_va) ?? CLASS_E_CLASSNOTAVAILABLE
 }
 
+priv const CTX_IID_ICLASS_FACTORY: Guid = Guid { d1: 1u32, d2: 0u16, d3: 0u16, d4: C0_46 }
+
+/// `CoGetClassObject` helper returning an `IClassFactory` for `CLSID_ObjectContext`.
+pub fn ctx_get_class_object(
+    mut state: CombaseBState, clsid: Guid, iid_va: u64, out_va: u64
+) -> i32 needs { port_guest_mem.GuestMemSys, CombaseBHost } {
+    if ctx_clear_out_ptr(state, out_va).is_err() { return E_POINTER }
+    if !ctx_known_class(clsid) { return CLASS_E_CLASSNOTAVAILABLE }
+    let .Some(iid) = ctx_read_guid_checked(state, iid_va) else { return E_INVALIDARG }
+    if iid != IID_IUNKNOWN && iid != CTX_IID_ICLASS_FACTORY { return E_NOINTERFACE }
+    if !ensure_vtables(mut state) { return E_OUTOFMEMORY }
+    let p = alloc_shell_1(mut state, state.vtables.ctx_cf)
+    if p == 0u64 { return E_OUTOFMEMORY }
+    state.ctx_cf_objs.insert(p, 1u32)
+    let _ = guest_wr_u64(out_va, p)
+    S_OK
+}
+
+priv fn ctx_cf_dispatch(
+    mut state: CombaseBState, slot: u64, a: Win64Args
+) -> CombaseBOutcome needs { port_guest_mem.GuestMemSys, CombaseBHost } {
+    let this_va = a.rcx
+    let .Some(refs) = state.ctx_cf_objs.lookup(this_va) else { return res_i32(E_POINTER) }
+    match slot {
+        0u64 => {
+            if ctx_clear_out_ptr(state, a.r8).is_err() { return res_i32(E_POINTER) }
+            let .Some(iid) = ctx_read_guid_checked(state, a.rdx) else { return res_i32(E_INVALIDARG) }
+            if iid != IID_IUNKNOWN && iid != CTX_IID_ICLASS_FACTORY { return res_i32(E_NOINTERFACE) }
+            state.ctx_cf_objs.insert(this_va, sat_add32(refs, 1u32))
+            let _ = guest_wr_u64(a.r8, this_va)
+            res_i32(S_OK)
+        }
+        1u64 => {
+            let next = sat_add32(refs, 1u32)
+            state.ctx_cf_objs.insert(this_va, next)
+            res_u32(next)
+        }
+        2u64 => {
+            if refs <= 1u32 {
+                let _ = state.ctx_cf_objs.remove(this_va)
+                free_scratch(mut state, this_va)
+                return res_u32(0u32)
+            }
+            let next = refs - 1u32
+            state.ctx_cf_objs.insert(this_va, next)
+            res_u32(next)
+        }
+        3u64 => res_i32(ctx_factory_create(mut state, CLSID_OBJECT_CONTEXT, a.r8, a.rdx, a.r9))
+        4u64 => res_i32(S_OK)
+        _ => .Unimplemented
+    }
+}
+
 priv fn create_guest_object_context(
     mut state: CombaseBState, iid: Guid, out_va: u64
 ) -> i32 needs { port_guest_mem.GuestMemSys, CombaseBHost } {

@@ -1,0 +1,896 @@
+// SPDX-License-Identifier: MIT OR Apache-2.0
+/// Unlocked (`CombaseBStateLease`) `CoCreateObjectInContext`, `CStdWrapper::QI`,
+/// and `wrapper_create_iface_proxy` dispatchers for `win32_combase_b` (`0x17`).
+///
+/// Releases the `0x17` slot across `IPolicyMaker`, `IPSFactoryBuffer::CreateProxy`
+/// / `CreateStub`, `IRpcProxyBuffer::Connect`, and server `QueryInterface` so
+/// proxies and stubs can re-enter `IPolicySet`, `CStdWrapper::AddRef`, and
+/// `IRpcChannelBuffer2::AddRef` without hitting `BUSY re-entrant`.
+namespace win32_combase_b
+
+priv fn com_add_ref_unlocked(obj_va: u64) -> Result<u32, i32> needs {
+    port_guest_mem.GuestMemSys, CombaseBHost, CombaseBStateLease
+} {
+    let .Some(st) = CombaseBStateLease.take() else { return .Err(E_FAIL) }
+    let vr = validate_com_method(st, obj_va, 1u64)
+    CombaseBStateLease.put(move st)
+    let fn_va = match vr { .Ok(f) => f, .Err(hr) => return .Err(hr) }
+    let empty: [u64; 0] = []
+    match com_invoke_fn_unlocked(fn_va, obj_va, empty) {
+        .Some(v) => .Ok((v & 0xFFFF_FFFFu64).to_u32())
+        .None => .Err(E_POINTER)
+    }
+}
+
+priv fn com_retain_unlocked(obj_va: u64) -> Result<u64, i32> needs {
+    port_guest_mem.GuestMemSys, CombaseBHost, CombaseBStateLease
+} {
+    if obj_va == 0u64 { return .Err(E_INVALIDARG) }
+    let .Some(st) = CombaseBStateLease.take() else { return .Err(E_FAIL) }
+    let vr = validate_com_method(st, obj_va, 2u64)
+    CombaseBStateLease.put(move st)
+    if vr is .Err(hr) { return .Err(hr) }
+    if com_add_ref_unlocked(obj_va) is .Err(hr) { return .Err(hr) }
+    .Ok(obj_va)
+}
+
+priv fn com_call_raw_unlocked(obj_va: u64, slot: u64) needs {
+    port_guest_mem.GuestMemSys, CombaseBHost, CombaseBStateLease
+} {
+    if obj_va == 0u64 { return }
+    let .Some(st) = CombaseBStateLease.take() else { return }
+    let vr = validate_com_method(st, obj_va, slot)
+    CombaseBStateLease.put(move st)
+    if vr is .Ok(fn_va) {
+        let empty: [u64; 0] = []
+        let _ = com_invoke_fn_unlocked(fn_va, obj_va, empty)
+    }
+}
+
+priv fn ctx_target_release_unlocked(t: CtxTarget) needs {
+    port_guest_mem.GuestMemSys, CombaseBHost, CombaseBStateLease
+} {
+    if CombaseBStateLease.take() is .Some(st) {
+        ctx_target_release(mut st, t)
+        CombaseBStateLease.put(move st)
+    }
+}
+
+priv fn channel_release_unlocked(ch_id: u64) needs {
+    port_guest_mem.GuestMemSys, CombaseBHost, CombaseBStateLease
+} {
+    let .Some(st) = CombaseBStateLease.take() else { return }
+    let .Some(c) = st.channels.remove(ch_id) else {
+        CombaseBStateLease.put(move st)
+        return
+    }
+    if c.refs > 1u32 {
+        c.refs -= 1u32
+        st.channels.insert(ch_id, move c)
+        CombaseBStateLease.put(move st)
+        return
+    }
+    let stub = c.stub_buf_va
+    let sctx = c.server_ctx
+    c.stub_buf_va = 0u64
+    st.channels.insert(ch_id, move c)
+    channel_drain_buffers(mut st, ch_id)
+    let _ = st.channels.remove(ch_id)
+    ctx_target_release(mut st, sctx)
+    CombaseBStateLease.put(move st)
+    com_release_unlocked(stub)
+}
+
+priv fn wrapper_disconnect_internal_unlocked(ptr: u64) needs {
+    port_guest_mem.GuestMemSys, CombaseBHost, CombaseBStateLease
+} {
+    let .Some(st) = CombaseBStateLease.take() else { return }
+    let .Some(e) = st.wrappers.remove(ptr) else {
+        CombaseBStateLease.put(move st)
+        return
+    }
+    if e.disconnected {
+        st.wrappers.insert(ptr, move e)
+        CombaseBStateLease.put(move st)
+        return
+    }
+    e.disconnected = true
+    e.server_epoch = wrap_inc64(e.server_epoch)
+    let canon = e.canonical_unk
+    let sctx = e.server_ctx_ptr
+    let snap: Vec<WrappedIface> = Vec.with_capacity(e.ifaces.len())
+    for i in 0u64..e.ifaces.len() { snap.push(e.ifaces[i]) }
+    st.wrappers.insert(ptr, move e)
+    let (srv_key, pend_key) = light_detach_wrapper(mut st, ptr)
+    wrapper_remove_keys_3(mut st, sctx, ptr, canon, srv_key, pend_key)
+    CombaseBStateLease.put(move st)
+    for i in 0u64..snap.len() {
+        let it = snap[i]
+        let stub: u64 = if CombaseBStateLease.take() is .Some(s1) {
+            channel_set_disconnected(mut s1, it.channel_id)
+            let sb = channel_take_stub(mut s1, it.channel_id)
+            CombaseBStateLease.put(move s1)
+            sb
+        } else {
+            0u64
+        }
+        com_call_raw_unlocked(it.proxy_buf_va, 4u64)
+        if stub != 0u64 {
+            com_call_raw_unlocked(stub, 4u64)
+            com_release_unlocked(stub)
+        }
+        if CombaseBStateLease.take() is .Some(s2) {
+            channel_drain_buffers(mut s2, it.channel_id)
+            CombaseBStateLease.put(move s2)
+        }
+    }
+}
+
+priv fn wrapper_release_core_unlocked(ptr: u64) -> u32 needs {
+    port_guest_mem.GuestMemSys, CombaseBHost, CombaseBStateLease
+} {
+    let .Some(st) = CombaseBStateLease.take() else { return 0u32 }
+    let .Some(e) = st.wrappers.remove(ptr) else {
+        CombaseBStateLease.put(move st)
+        return 0u32
+    }
+    if e.com_refs == std.u32.MAX {
+        st.wrappers.insert(ptr, move e)
+        CombaseBStateLease.put(move st)
+        return std.u32.MAX
+    }
+    if e.com_refs > 1u32 {
+        let rem = e.com_refs - 1u32
+        e.com_refs = rem
+        st.wrappers.insert(ptr, move e)
+        CombaseBStateLease.put(move st)
+        return rem
+    }
+    let was_live = e.com_refs == 1u32
+    e.com_refs = 0u32
+    let canon = e.canonical_unk
+    let sctx_ptr = e.server_ctx_ptr
+    let apt = e.apartment
+    let sctx = e.server_ctx
+    e.pins = sat_add32(e.pins, 1u32)
+    st.wrappers.insert(ptr, move e)
+    if was_live {
+        let (srv_key, pend_key) = light_detach_wrapper(mut st, ptr)
+        wrapper_remove_keys_3(mut st, sctx_ptr, ptr, canon, srv_key, pend_key)
+    }
+    CombaseBStateLease.put(move st)
+    if was_live { wrapper_disconnect_internal_unlocked(ptr) }
+    let srv_unk: u64 = 0u64
+    let ifaces: Vec<WrappedIface> = Vec.new()
+    let free_now = false
+    if CombaseBStateLease.take() is .Some(s1) {
+        if s1.wrappers.remove(ptr) is .Some(em) {
+            em.pins = sat_sub32(em.pins, 1u32)
+            srv_unk = em.server_unk_va
+            em.server_unk_va = 0u64
+            ifaces = em.ifaces
+            em.ifaces = Vec.new()
+            if em.com_refs == 0u32 && em.pins == 0u32 {
+                free_now = true
+            } else {
+                s1.wrappers.insert(ptr, move em)
+            }
+        }
+        CombaseBStateLease.put(move s1)
+    }
+    for i in 0u64..ifaces.len() {
+        com_release_unlocked(ifaces[i].proxy_buf_va)
+        channel_release_unlocked(ifaces[i].channel_id)
+    }
+    if srv_unk != 0u64 {
+        if CombaseBHost.current_apartment_id() == .Some(apt) {
+            match perform_callback_begin_unlocked(sctx) {
+                .Ok(scope) => {
+                    com_release_unlocked(srv_unk)
+                    let _ = perform_callback_end_unlocked(scope, S_OK)
+                }
+                .Err(_) => com_release_unlocked(srv_unk)
+            }
+        } else {
+            com_release_unlocked(srv_unk)
+        }
+    }
+    if was_live { ctx_target_release_unlocked(sctx) }
+    if free_now {
+        if CombaseBStateLease.take() is .Some(sf) {
+            free_scratch(mut sf, ptr)
+            CombaseBStateLease.put(move sf)
+        }
+    }
+    0u32
+}
+
+priv fn wrapper_release_unlocked(w_ptr: u64) needs {
+    port_guest_mem.GuestMemSys, CombaseBHost, CombaseBStateLease
+} {
+    let _ = wrapper_release_core_unlocked(w_ptr)
+}
+
+/// Re-entrancy-safe `ctx_uninitialize_apartment`: disconnects every live wrapper
+/// in `apt` without holding `CombaseBStateLease` across proxy/stub callbacks.
+pub fn ctx_uninitialize_apartment_unlocked(apt: ApartmentId) needs {
+    port_guest_mem.GuestMemSys, CombaseBHost, CombaseBStateLease
+} {
+    let list: Vec<u64> = Vec.new()
+    if CombaseBStateLease.take() is .Some(st) {
+        let keys = st.wrappers.keys_view()
+        for i in 0u64..keys.len() {
+            if st.wrappers.get_view(keys[i]) is .Some(e) {
+                if e.com_refs > 0u32 && e.apartment == apt { list.push(keys[i]) }
+            }
+        }
+        CombaseBStateLease.put(move st)
+    }
+    for i in 0u64..list.len() {
+        wrapper_disconnect_internal_unlocked(list[i])
+    }
+}
+
+priv fn std_wrapper_disconnect_vslot_unlocked(ptr: u64) -> i32 needs {
+    port_guest_mem.GuestMemSys, CombaseBHost, CombaseBStateLease
+} {
+    let live = if CombaseBStateLease.take() is .Some(st) {
+        let ok = wrapper_is_live(st, ptr)
+        CombaseBStateLease.put(move st)
+        ok
+    } else {
+        return E_FAIL
+    }
+    if !live { return E_INVALIDARG }
+    wrapper_disconnect_internal_unlocked(ptr)
+    S_OK
+}
+
+priv fn wrapper_deactivate_pinned_unlocked(ptr: u64) -> bool needs {
+    port_guest_mem.GuestMemSys, CombaseBHost, CombaseBStateLease
+} {
+    let .Some(st) = CombaseBStateLease.take() else { return false }
+    let .Some(e) = st.wrappers.remove(ptr) else {
+        CombaseBStateLease.put(move st)
+        return false
+    }
+    if e.disconnected || e.deactivated {
+        st.wrappers.insert(ptr, move e)
+        CombaseBStateLease.put(move st)
+        return false
+    }
+    e.deactivated = true
+    e.server_epoch = wrap_inc64(e.server_epoch)
+    let old_unk = e.server_unk_va
+    e.server_unk_va = 0u64
+    e.canonical_unk = 0u64
+    let ch_ids: Vec<u64> = Vec.with_capacity(e.ifaces.len())
+    for i in 0u64..e.ifaces.len() { ch_ids.push(e.ifaces[i].channel_id) }
+    st.wrappers.insert(ptr, move e)
+    CombaseBStateLease.put(move st)
+    com_release_unlocked(old_unk)
+    for i in 0u64..ch_ids.len() {
+        let stub: u64 = if CombaseBStateLease.take() is .Some(s1) {
+            let sb = match s1.channels.get_view(ch_ids[i]) { .Some(c) => c.stub_buf_va, .None => 0u64 }
+            CombaseBStateLease.put(move s1)
+            sb
+        } else {
+            0u64
+        }
+        if stub != 0u64 { com_call_raw_unlocked(stub, 4u64) }
+    }
+    true
+}
+
+priv fn co_deactivate_object_unlocked(p_unk: u64, pp_cookie: u64) -> i32 needs {
+    port_guest_mem.GuestMemSys, CombaseBHost, CombaseBStateLease
+} {
+    let .Some(st0) = CombaseBStateLease.take() else { return E_FAIL }
+    if ctx_clear_out_ptr(st0, pp_cookie).is_err() { CombaseBStateLease.put(move st0); return E_POINTER }
+    let ok_unk = p_unk != 0u64 && ctx_is_valid_interface(st0, p_unk)
+    CombaseBStateLease.put(move st0)
+    if !ok_unk { return E_INVALIDARG }
+    let .Ok(canon_va) = ctx_com_qi_raw_unlocked(p_unk, IID_IUNKNOWN) else { return E_UNEXPECTED }
+    let .Some(st1) = CombaseBStateLease.take() else { com_release_unlocked(canon_va); return E_FAIL }
+    let prep: Result<(u64, u64), i32> = match current_context_token_effective(st1) {
+        .None => .Err(CO_E_OBJNOTCONNECTED)
+        .Some(cur_ctx) => {
+            let key = WrapperKey { canonical: canon_va, server_ctx: cur_ctx }
+            match st1.id_by_pid.lookup(key) {
+                .None => .Err(CO_E_OBJNOTCONNECTED)
+                .Some(id_ptr) => match st1.id_objs.lookup(id_ptr) {
+                    .None => { let _ = st1.id_by_pid.remove(key); .Err(CO_E_OBJNOTCONNECTED) }
+                    .Some(e) => if (e.flags & (IDFLAG_DEACTIVATED | IDFLAG_ZOMBIE)) != 0u32 || e.transitioning {
+                        .Err(E_FAIL)
+                    } else if e.wrapper_ptr == 0u64 {
+                        let _ = st1.id_by_pid.remove(key)
+                        .Err(CO_E_OBJNOTCONNECTED)
+                    } else {
+                        match checked_add32(e.transition_pins, 1u32) {
+                            .None => .Err(E_OUTOFMEMORY)
+                            .Some(next_pins) => {
+                                let w_ptr = e.wrapper_ptr
+                                match wrapper_pin_live(mut st1, w_ptr) {
+                                    .Err(hr) => {
+                                        if hr == CO_E_OBJNOTCONNECTED {
+                                            light_zombie_stale(mut st1, id_ptr)
+                                            wrapper_remove_key_if_matches(mut st1, key, w_ptr)
+                                        }
+                                        .Err(hr)
+                                    }
+                                    .Ok(_) => {
+                                        st1.id_objs.insert(id_ptr, IdObjectEntry {
+                                            base_ptr: e.base_ptr, apartment: e.apartment, server_ctx: e.server_ctx,
+                                            wrapper_owned: e.wrapper_owned, external_refs: e.external_refs,
+                                            transition_pins: next_pins, flags: e.flags, transitioning: true,
+                                            server_unk_key: e.server_unk_key, pending_unk_key: e.pending_unk_key,
+                                            wrapper_ptr: w_ptr
+                                        })
+                                        let _ = st1.id_by_pid.remove(key)
+                                        wrapper_remove_key_if_matches(mut st1, key, w_ptr)
+                                        wrapper_clear_canonical_unk(mut st1, w_ptr)
+                                        .Ok((id_ptr, w_ptr))
+                                    }
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+        }
+    }
+    CombaseBStateLease.put(move st1)
+    let (id_ptr, w_ptr) = match prep {
+        .Ok(p) => p
+        .Err(hr) => { com_release_unlocked(canon_va); return hr }
+    }
+    let backend_ok = wrapper_deactivate_pinned_unlocked(w_ptr)
+    if CombaseBStateLease.take() is .Some(su) {
+        wrapper_unpin_live(mut su, w_ptr)
+        CombaseBStateLease.put(move su)
+    }
+    com_release_unlocked(canon_va)
+    let .Some(st2) = CombaseBStateLease.take() else { return E_FAIL }
+    let commit_hr: i32 = match st2.id_objs.lookup(id_ptr) {
+        .Some(cur_e) => if backend_ok {
+            let (next_ext, rhr) = match checked_add32(cur_e.external_refs, 1u32) {
+                .Some(n) => (n, S_OK)
+                .None => (cur_e.external_refs, E_OUTOFMEMORY)
+            }
+            st2.id_objs.insert(id_ptr, IdObjectEntry {
+                base_ptr: cur_e.base_ptr, apartment: cur_e.apartment,
+                server_ctx: cur_e.server_ctx, wrapper_owned: cur_e.wrapper_owned,
+                external_refs: next_ext, transition_pins: cur_e.transition_pins,
+                flags: cur_e.flags | IDFLAG_DEACTIVATED, transitioning: false,
+                server_unk_key: 0u64, pending_unk_key: cur_e.pending_unk_key,
+                wrapper_ptr: cur_e.wrapper_ptr
+            })
+            rhr
+        } else {
+            let detached_w = cur_e.wrapper_ptr
+            st2.id_objs.insert(id_ptr, IdObjectEntry {
+                base_ptr: cur_e.base_ptr, apartment: cur_e.apartment,
+                server_ctx: cur_e.server_ctx, wrapper_owned: false,
+                external_refs: cur_e.external_refs, transition_pins: cur_e.transition_pins,
+                flags: cur_e.flags | IDFLAG_ZOMBIE, transitioning: false,
+                server_unk_key: 0u64, pending_unk_key: cur_e.pending_unk_key,
+                wrapper_ptr: 0u64
+            })
+            id_remove_wrapper_if_matches(mut st2, detached_w, id_ptr)
+            CO_E_OBJNOTCONNECTED
+        }
+        .None => CO_E_OBJNOTCONNECTED
+    }
+    id_unpin_transition(mut st2, id_ptr)
+    let out_hr = if commit_hr < 0i32 {
+        commit_hr
+    } else if ctx_write_out_ptr(st2, pp_cookie, id_ptr).is_err() {
+        let _ = id_obj_release_ptr(mut st2, id_ptr)
+        E_POINTER
+    } else {
+        S_OK
+    }
+    CombaseBStateLease.put(move st2)
+    out_hr
+}
+
+priv fn cleanup_unused_proxy_unlocked(
+    proxy_buf_va: u64, proxy_iface_va: u64, ch_id: u64, disconnect_proxy: bool,
+) needs { port_guest_mem.GuestMemSys, CombaseBHost, CombaseBStateLease } {
+    let stub: u64 = if CombaseBStateLease.take() is .Some(st) {
+        channel_set_disconnected(mut st, ch_id)
+        let s = channel_take_stub(mut st, ch_id)
+        CombaseBStateLease.put(move st)
+        s
+    } else {
+        0u64
+    }
+    if disconnect_proxy { com_call_raw_unlocked(proxy_buf_va, 4u64) }
+    com_release_unlocked(proxy_iface_va)
+    com_release_unlocked(proxy_buf_va)
+    if stub != 0u64 {
+        com_call_raw_unlocked(stub, 4u64)
+        com_release_unlocked(stub)
+    }
+    if CombaseBStateLease.take() is .Some(st2) {
+        channel_release(mut st2, ch_id)
+        CombaseBStateLease.put(move st2)
+    }
+}
+
+priv fn resolve_std_object_context_unlocked(
+    p_ctx: u64, def_tok: u64,
+) -> Result<CtxTarget, i32> needs { port_guest_mem.GuestMemSys, CombaseBHost, CombaseBStateLease } {
+    let .Some(st0) = CombaseBStateLease.take() else { return .Err(E_FAIL) }
+    if p_ctx == def_tok {
+        let r = ctx_target_acquire(mut st0, .Default(def_tok))
+        CombaseBStateLease.put(move st0)
+        if r is .Err(hr) { return .Err(hr) }
+        return .Ok(.Default(def_tok))
+    }
+    if ctx_obj_acquire(mut st0, p_ctx) {
+        CombaseBStateLease.put(move st0)
+        return .Ok(.Guest(p_ctx))
+    }
+    CombaseBStateLease.put(move st0)
+    let .Ok(std_ctx_va) = ctx_com_qi_raw_unlocked(p_ctx, IID_ISTD_OBJECT_CONTEXT) else {
+        return .Err(E_INVALIDARG)
+    }
+    let .Some(st1) = CombaseBStateLease.take() else {
+        com_release_unlocked(std_ctx_va)
+        return .Err(E_FAIL)
+    }
+    if ctx_obj_acquire(mut st1, std_ctx_va) {
+        CombaseBStateLease.put(move st1)
+        com_release_unlocked(std_ctx_va)
+        return .Ok(.Guest(std_ctx_va))
+    }
+    if std_ctx_va == def_tok {
+        let r = ctx_target_acquire(mut st1, .Default(def_tok))
+        CombaseBStateLease.put(move st1)
+        com_release_unlocked(std_ctx_va)
+        if r is .Err(hr) { return .Err(hr) }
+        return .Ok(.Default(def_tok))
+    }
+    CombaseBStateLease.put(move st1)
+    com_release_unlocked(std_ctx_va)
+    .Err(E_INVALIDARG)
+}
+
+priv fn find_or_create_wrapper_unlocked(
+    canon_va: u64, server_ctx: CtxTarget, apt: ApartmentId,
+) -> Result<u64, i32> needs { port_guest_mem.GuestMemSys, CombaseBHost, CombaseBStateLease } {
+    let sctx_ptr = ctx_target_ptr(server_ctx)
+    let key = WrapperKey { canonical: canon_va, server_ctx: sctx_ptr }
+    let .Some(st0) = CombaseBStateLease.take() else { return .Err(E_FAIL) }
+    if st0.wrapper_by_key.lookup(key) is .Some(b) {
+        let p = binding_ptr(b)
+        if st0.wrappers.remove(p) is .Some(e) {
+            if e.com_refs > 0u32 && !e.disconnected {
+                match b {
+                    .Active(_) => {
+                        let .Some(next) = checked_add32(e.com_refs, 1u32) else {
+                            st0.wrappers.insert(p, move e)
+                            CombaseBStateLease.put(move st0)
+                            return .Err(E_OUTOFMEMORY)
+                        }
+                        e.com_refs = next
+                        st0.wrappers.insert(p, move e)
+                        CombaseBStateLease.put(move st0)
+                        return .Ok(p)
+                    }
+                    .Reactivating(_) => {
+                        st0.wrappers.insert(p, move e)
+                        CombaseBStateLease.put(move st0)
+                        return .Err(RPC_E_DISCONNECTED)
+                    }
+                }
+            }
+            st0.wrappers.insert(p, move e)
+        }
+        let _ = st0.wrapper_by_key.remove(key)
+    }
+    let over = st0.wrappers.len() >= MAX_WRAPPERS
+    CombaseBStateLease.put(move st0)
+    if over { return .Err(E_OUTOFMEMORY) }
+    let held_unk = match com_retain_unlocked(canon_va) { .Ok(p) => p, .Err(hr) => return .Err(hr) }
+    let .Some(st1) = CombaseBStateLease.take() else {
+        com_release_unlocked(held_unk)
+        return .Err(E_FAIL)
+    }
+    if ctx_target_acquire(mut st1, server_ctx) is .Err(hr) {
+        CombaseBStateLease.put(move st1)
+        com_release_unlocked(held_unk)
+        return .Err(hr)
+    }
+    if !ensure_vtables(mut st1) {
+        ctx_target_release(mut st1, server_ctx)
+        CombaseBStateLease.put(move st1)
+        com_release_unlocked(held_unk)
+        return .Err(E_OUTOFMEMORY)
+    }
+    let base = alloc_shell_1(mut st1, st1.vtables.std_wrapper)
+    if base == 0u64 {
+        ctx_target_release(mut st1, server_ctx)
+        CombaseBStateLease.put(move st1)
+        com_release_unlocked(held_unk)
+        return .Err(E_OUTOFMEMORY)
+    }
+    if st1.wrapper_by_key.lookup(key) is .Some(b2) {
+        free_scratch(mut st1, base)
+        ctx_target_release(mut st1, server_ctx)
+        let p2 = binding_ptr(b2)
+        let race: Result<u64, i32> = if b2 == .Reactivating(p2) {
+            .Err(RPC_E_DISCONNECTED)
+        } else if st1.wrappers.remove(p2) is .Some(e2) {
+            match checked_add32(e2.com_refs, 1u32) {
+                .Some(next) => { e2.com_refs = next; st1.wrappers.insert(p2, move e2); .Ok(p2) }
+                .None => { st1.wrappers.insert(p2, move e2); .Err(E_OUTOFMEMORY) }
+            }
+        } else {
+            .Err(E_UNEXPECTED)
+        }
+        CombaseBStateLease.put(move st1)
+        com_release_unlocked(held_unk)
+        return race
+    }
+    if light_register_wrapper(mut st1, canon_va, sctx_ptr, apt, base) is .Err(hr) {
+        free_scratch(mut st1, base)
+        ctx_target_release(mut st1, server_ctx)
+        CombaseBStateLease.put(move st1)
+        com_release_unlocked(held_unk)
+        return .Err(hr)
+    }
+    st1.wrappers.insert(base, StdWrapperEntry {
+        com_refs: 1u32, pins: 0u32, base_ptr: base, apartment: apt,
+        canonical_unk: canon_va, server_ctx_ptr: sctx_ptr, server_ctx,
+        disconnected: false, deactivated: false, server_epoch: 0u64,
+        server_unk_va: held_unk, client_contexts: Set.new(), ifaces: Vec.new()
+    })
+    st1.wrapper_by_key.insert(key, .Active(base))
+    CombaseBStateLease.put(move st1)
+    .Ok(base)
+}
+
+priv fn wrapper_create_iface_proxy_unlocked(
+    w_ptr: u64, iid: Guid, server_iface: u64, expected_epoch: u64,
+) -> Result<u64, i32> needs { port_guest_mem.GuestMemSys, CombaseBHost, CombaseBStateLease } {
+    let .Some(st0) = CombaseBStateLease.take() else { return .Err(E_FAIL) }
+    let cached: u64 = 0u64
+    let pre_err: i32 = S_OK
+    if st0.wrappers.get_view(w_ptr) is .Some(e) {
+        if e.disconnected || e.deactivated || e.server_epoch != expected_epoch {
+            pre_err = RPC_E_DISCONNECTED
+        } else {
+            for i in 0u64..e.ifaces.len() {
+                if e.ifaces[i].iid == iid { cached = e.ifaces[i].proxy_iface_va; break }
+            }
+            if cached == 0u64 && e.ifaces.len() >= MAX_IFACES_PER_WRAPPER { pre_err = E_OUTOFMEMORY }
+        }
+    } else {
+        pre_err = RPC_E_DISCONNECTED
+    }
+    CombaseBStateLease.put(move st0)
+    if pre_err < 0i32 { return .Err(pre_err) }
+    if cached != 0u64 {
+        if com_add_ref_unlocked(cached) is .Err(hr) { return .Err(hr) }
+        return .Ok(cached)
+    }
+    let ps_clsid = match CombaseBHost.co_get_ps_clsid(iid) { .Ok(g) => g, .Err(hr) => return .Err(hr) }
+    let (hr_cf, psfb_va) = CombaseBHost.co_get_class_object(ps_clsid, CLSCTX_INPROC_SERVER, IID_IPS_FACTORY_BUFFER)
+    if hr_cf < 0i32 || psfb_va == 0u64 {
+        return .Err(if hr_cf < 0i32 { hr_cf } else { REGDB_E_IIDNOTREG })
+    }
+    let .Some(st1) = CombaseBStateLease.take() else { com_release_unlocked(psfb_va); return .Err(E_FAIL) }
+    let psfb_ok = ctx_is_valid_interface(st1, psfb_va)
+        && validate_com_method(st1, psfb_va, 3u64).is_ok()
+        && validate_com_method(st1, psfb_va, 4u64).is_ok()
+    let sc: u64 = if psfb_ok { alloc_scratch(mut st1, 40u64) } else { 0u64 }
+    CombaseBStateLease.put(move st1)
+    if !psfb_ok { com_release_unlocked(psfb_va); return .Err(E_POINTER) }
+    if sc == 0u64 { com_release_unlocked(psfb_va); return .Err(E_OUTOFMEMORY) }
+    let _ = guest_write_guid(sc, iid)
+    let p_args: [u64; 4] = [w_ptr, sc, sc + 16u64, sc + 24u64]
+    let p_res = com_call_hr_unlocked(psfb_va, 3u64, p_args)
+    let proxy_buf_va = port_guest_mem.GuestMemSys.rd_u64(sc + 16u64)
+    let proxy_iface_va = port_guest_mem.GuestMemSys.rd_u64(sc + 24u64)
+    let hr_p = match p_res {
+        .Ok(h) => h
+        .Err(h) => {
+            if CombaseBStateLease.take() is .Some(sf) { free_scratch(mut sf, sc); CombaseBStateLease.put(move sf) }
+            com_release_unlocked(psfb_va)
+            return .Err(h)
+        }
+    }
+    let proxy_ok = hr_p >= 0i32 && proxy_buf_va != 0u64 && proxy_iface_va != 0u64 && if CombaseBStateLease.take() is .Some(sv) {
+        let ok = ctx_is_valid_interface(sv, proxy_buf_va)
+            && validate_com_method(sv, proxy_buf_va, 3u64).is_ok()
+            && validate_com_method(sv, proxy_buf_va, 4u64).is_ok()
+            && ctx_is_valid_interface(sv, proxy_iface_va)
+        CombaseBStateLease.put(move sv)
+        ok
+    } else {
+        false
+    }
+    if !proxy_ok {
+        if CombaseBStateLease.take() is .Some(sf) { free_scratch(mut sf, sc); CombaseBStateLease.put(move sf) }
+        com_release_unlocked(psfb_va)
+        com_release_unlocked(proxy_iface_va)
+        com_release_unlocked(proxy_buf_va)
+        return .Err(if hr_p < 0i32 { hr_p } else if proxy_buf_va == 0u64 || proxy_iface_va == 0u64 { E_NOINTERFACE } else { E_POINTER })
+    }
+    let s_args: [u64; 3] = [sc, server_iface, sc + 32u64]
+    let s_res = com_call_hr_unlocked(psfb_va, 4u64, s_args)
+    let stub_buf_va = port_guest_mem.GuestMemSys.rd_u64(sc + 32u64)
+    if CombaseBStateLease.take() is .Some(sf) { free_scratch(mut sf, sc); CombaseBStateLease.put(move sf) }
+    com_release_unlocked(psfb_va)
+    let hr_s = match s_res {
+        .Ok(h) => h
+        .Err(h) => { com_release_unlocked(proxy_iface_va); com_release_unlocked(proxy_buf_va); return .Err(h) }
+    }
+    let .Some(st2) = CombaseBStateLease.take() else {
+        com_release_unlocked(proxy_iface_va)
+        com_release_unlocked(proxy_buf_va)
+        com_release_unlocked(stub_buf_va)
+        return .Err(E_FAIL)
+    }
+    let stub_ok = hr_s >= 0i32 && stub_buf_va != 0u64
+        && ctx_is_valid_interface(st2, stub_buf_va)
+        && validate_com_method(st2, stub_buf_va, 4u64).is_ok()
+        && validate_com_method(st2, stub_buf_va, 5u64).is_ok()
+    if !stub_ok {
+        CombaseBStateLease.put(move st2)
+        com_release_unlocked(proxy_iface_va)
+        com_release_unlocked(proxy_buf_va)
+        com_release_unlocked(stub_buf_va)
+        return .Err(if hr_s < 0i32 { hr_s } else if stub_buf_va == 0u64 { E_NOINTERFACE } else { E_POINTER })
+    }
+    let .Some(wv) = st2.wrappers.get_view(w_ptr) else {
+        CombaseBStateLease.put(move st2)
+        com_release_unlocked(proxy_iface_va)
+        com_release_unlocked(proxy_buf_va)
+        com_call_raw_unlocked(stub_buf_va, 4u64)
+        com_release_unlocked(stub_buf_va)
+        return .Err(RPC_E_DISCONNECTED)
+    }
+    let ch_sctx = wv.server_ctx
+    if ctx_target_acquire(mut st2, ch_sctx) is .Err(hr) {
+        CombaseBStateLease.put(move st2)
+        com_release_unlocked(proxy_iface_va)
+        com_release_unlocked(proxy_buf_va)
+        com_call_raw_unlocked(stub_buf_va, 4u64)
+        com_release_unlocked(stub_buf_va)
+        return .Err(hr)
+    }
+    let ch_id = channel_create(mut st2, w_ptr, iid, ch_sctx, stub_buf_va)
+    let ch_res = ctx_channel_create(mut st2, ch_id)
+    CombaseBStateLease.put(move st2)
+    let ch_va = match ch_res {
+        .Ok(c) => c
+        .Err(hr) => { cleanup_unused_proxy_unlocked(proxy_buf_va, proxy_iface_va, ch_id, false); return .Err(hr) }
+    }
+    let c_args: [u64; 1] = [ch_va]
+    let conn_res = com_call_hr_unlocked(proxy_buf_va, 3u64, c_args)
+    if CombaseBStateLease.take() is .Some(sr) {
+        let _ = ctx_channel_release(mut sr, ch_va)
+        CombaseBStateLease.put(move sr)
+    }
+    let hr_c = match conn_res { .Ok(h) => h, .Err(h) => h }
+    if hr_c < 0i32 {
+        cleanup_unused_proxy_unlocked(proxy_buf_va, proxy_iface_va, ch_id, false)
+        return .Err(hr_c)
+    }
+    let .Some(st3) = CombaseBStateLease.take() else {
+        cleanup_unused_proxy_unlocked(proxy_buf_va, proxy_iface_va, ch_id, true)
+        return .Err(E_FAIL)
+    }
+    let .Some(wm) = st3.wrappers.remove(w_ptr) else {
+        CombaseBStateLease.put(move st3)
+        cleanup_unused_proxy_unlocked(proxy_buf_va, proxy_iface_va, ch_id, true)
+        return .Err(RPC_E_DISCONNECTED)
+    }
+    if wm.disconnected || wm.deactivated || wm.server_epoch != expected_epoch {
+        st3.wrappers.insert(w_ptr, move wm)
+        CombaseBStateLease.put(move st3)
+        cleanup_unused_proxy_unlocked(proxy_buf_va, proxy_iface_va, ch_id, true)
+        return .Err(RPC_E_DISCONNECTED)
+    }
+    for i in 0u64..wm.ifaces.len() {
+        if wm.ifaces[i].iid == iid {
+            let ex_va = wm.ifaces[i].proxy_iface_va
+            st3.wrappers.insert(w_ptr, move wm)
+            CombaseBStateLease.put(move st3)
+            cleanup_unused_proxy_unlocked(proxy_buf_va, proxy_iface_va, ch_id, true)
+            if com_add_ref_unlocked(ex_va) is .Err(hr) { return .Err(hr) }
+            return .Ok(ex_va)
+        }
+    }
+    if wm.ifaces.len() >= MAX_IFACES_PER_WRAPPER {
+        st3.wrappers.insert(w_ptr, move wm)
+        CombaseBStateLease.put(move st3)
+        cleanup_unused_proxy_unlocked(proxy_buf_va, proxy_iface_va, ch_id, true)
+        return .Err(E_OUTOFMEMORY)
+    }
+    wm.ifaces.push(WrappedIface { iid, proxy_iface_va, proxy_buf_va, channel_id: ch_id })
+    st3.wrappers.insert(w_ptr, move wm)
+    CombaseBStateLease.put(move st3)
+    .Ok(proxy_iface_va)
+}
+
+priv fn std_wrapper_qi_unlocked(
+    ptr: u64, riid_va: u64, ppv_va: u64,
+) -> i32 needs { port_guest_mem.GuestMemSys, CombaseBHost, CombaseBStateLease } {
+    let .Some(st0) = CombaseBStateLease.take() else { return E_FAIL }
+    if ctx_clear_out_ptr(st0, ppv_va).is_err() { CombaseBStateLease.put(move st0); return E_POINTER }
+    if !wrapper_is_live(st0, ptr) { CombaseBStateLease.put(move st0); return E_INVALIDARG }
+    let .Some(iid) = ctx_read_guid_checked(st0, riid_va) else { CombaseBStateLease.put(move st0); return E_INVALIDARG }
+    let .Some(cur_ctx) = current_active_context_target(st0) else { CombaseBStateLease.put(move st0); return CO_E_NOTINITIALIZED }
+    if is_not_impl_interface(iid) || is_wrapper_impl_interface(iid) {
+        let r = std_wrapper_qi(mut st0, ptr, riid_va, ppv_va)
+        CombaseBStateLease.put(move st0)
+        return r
+    }
+    let info: Result<(u64, u64, CtxTarget), i32> = match st0.wrappers.get_view(ptr) {
+        .Some(e) => if e.disconnected {
+            .Err(RPC_E_DISCONNECTED)
+        } else if !e.client_contexts.contains(ctx_target_ptr(cur_ctx)) {
+            .Err(RPC_E_WRONG_THREAD)
+        } else if e.deactivated || e.server_unk_va == 0u64 {
+            .Err(RPC_E_DISCONNECTED)
+        } else {
+            .Ok((e.server_unk_va, e.server_epoch, e.server_ctx))
+        }
+        .None => .Err(E_INVALIDARG)
+    }
+    CombaseBStateLease.put(move st0)
+    let (srv_unk, srv_epoch, sctx) = match info { .Ok(t) => t, .Err(hr) => return hr }
+    let scope = match perform_callback_begin_unlocked(sctx) { .Ok(s) => s, .Err(hr) => return hr }
+    let wrapped_out: u64 = 0u64
+    let body_hr: i32 = match ctx_com_qi_raw_unlocked(srv_unk, iid) {
+        .Err(h) => h
+        .Ok(iface_va) => {
+            let res = wrapper_create_iface_proxy_unlocked(ptr, iid, iface_va, srv_epoch)
+            com_release_unlocked(iface_va)
+            match res { .Ok(p) => { wrapped_out = p; S_OK }, .Err(h) => h }
+        }
+    }
+    let hr = perform_callback_end_unlocked(scope, body_hr)
+    if hr < 0i32 { com_release_unlocked(wrapped_out); return hr }
+    let ok = if CombaseBStateLease.take() is .Some(sw) {
+        let r = ctx_write_out_ptr(sw, ppv_va, wrapped_out).is_ok()
+        CombaseBStateLease.put(move sw)
+        r
+    } else {
+        false
+    }
+    if !ok { com_release_unlocked(wrapped_out); return E_POINTER }
+    S_OK
+}
+
+priv fn co_create_object_in_context_unlocked(
+    p_unk: u64, p_ctx: u64, riid_va: u64, ppv_va: u64,
+) -> i32 needs { port_guest_mem.GuestMemSys, CombaseBHost, CombaseBStateLease } {
+    let .Some(st0) = CombaseBStateLease.take() else { return E_FAIL }
+    if ctx_clear_out_ptr(st0, ppv_va).is_err() { CombaseBStateLease.put(move st0); return E_POINTER }
+    let .Some(iid) = ctx_read_guid_checked(st0, riid_va) else { CombaseBStateLease.put(move st0); return E_INVALIDARG }
+    let ptrs_ok = p_unk != 0u64 && p_ctx != 0u64
+        && ctx_is_valid_interface(st0, p_unk)
+        && ctx_is_valid_interface(st0, p_ctx)
+    CombaseBStateLease.put(move st0)
+    if !ptrs_ok { return E_INVALIDARG }
+    if is_not_impl_interface(iid) { return E_NOINTERFACE }
+    let .Some(apt) = CombaseBHost.current_apartment_id() else { return CO_E_NOTINITIALIZED }
+    let .Some(def_tok) = CombaseBHost.default_apartment_context_token() else { return CO_E_NOTINITIALIZED }
+    let server_ctx = match resolve_std_object_context_unlocked(p_ctx, def_tok) {
+        .Ok(t) => t
+        .Err(hr) => return hr
+    }
+    let .Some(st1) = CombaseBStateLease.take() else { ctx_target_release_unlocked(server_ctx); return E_FAIL }
+    let chk_hr: i32 = S_OK
+    if server_ctx is .Guest(base) {
+        match st1.ctx_objs.get_view(base) {
+            .Some(e) => if (e.flags & CTXFLAG_FROZEN) == 0u32 {
+                chk_hr = E_INVALIDARG
+            } else if e.apartment != .Some(apt) {
+                chk_hr = RPC_E_WRONG_THREAD
+            }
+            .None => { chk_hr = E_INVALIDARG }
+        }
+    }
+    let cli_opt: Option<CtxTarget> = if chk_hr == S_OK { current_active_context_target(st1) } else { .None }
+    CombaseBStateLease.put(move st1)
+    if chk_hr < 0i32 { ctx_target_release_unlocked(server_ctx); return chk_hr }
+    let .Some(client_ctx) = cli_opt else { ctx_target_release_unlocked(server_ctx); return CO_E_NOTINITIALIZED }
+    if ctx_target_ptr(client_ctx) == ctx_target_ptr(server_ctx) {
+        ctx_target_release_unlocked(server_ctx)
+        return E_INVALIDARG
+    }
+    let scope = match perform_callback_begin_unlocked(server_ctx) {
+        .Ok(s) => s
+        .Err(hr) => { ctx_target_release_unlocked(server_ctx); return hr }
+    }
+    let wrapped_out: u64 = 0u64
+    let body_hr: i32 = match ctx_com_qi_raw_unlocked(p_unk, iid) {
+        .Err(h) => h
+        .Ok(req_va) => match ctx_com_qi_raw_unlocked(p_unk, IID_IUNKNOWN) {
+            .Err(h) => { com_release_unlocked(req_va); h }
+            .Ok(canon_va) => {
+                let w_res = find_or_create_wrapper_unlocked(canon_va, server_ctx, apt)
+                com_release_unlocked(canon_va)
+                match w_res {
+                    .Err(h) => { com_release_unlocked(req_va); h }
+                    .Ok(w_ptr) => {
+                        let cptr = ctx_target_ptr(client_ctx)
+                        let prep: Result<u64, i32> = if CombaseBStateLease.take() is .Some(st2) {
+                            let r: Result<u64, i32> = match st2.wrappers.remove(w_ptr) {
+                                .None => .Err(RPC_E_DISCONNECTED)
+                                .Some(wm) => if wm.disconnected || wm.deactivated {
+                                    st2.wrappers.insert(w_ptr, move wm)
+                                    .Err(RPC_E_DISCONNECTED)
+                                } else if !wm.client_contexts.contains(cptr) && wm.client_contexts.len() >= MAX_CTX_ENTRIES_PER_WRAPPER {
+                                    st2.wrappers.insert(w_ptr, move wm)
+                                    .Err(E_OUTOFMEMORY)
+                                } else {
+                                    let _ = wm.client_contexts.insert(cptr)
+                                    let ep = wm.server_epoch
+                                    st2.wrappers.insert(w_ptr, move wm)
+                                    .Ok(ep)
+                                }
+                            }
+                            CombaseBStateLease.put(move st2)
+                            r
+                        } else {
+                            .Err(E_FAIL)
+                        }
+                        match prep {
+                            .Err(h) => {
+                                com_release_unlocked(req_va)
+                                wrapper_release_unlocked(w_ptr)
+                                h
+                            }
+                            .Ok(epoch) => if is_wrapper_impl_interface(iid) {
+                                com_release_unlocked(req_va)
+                                wrapped_out = w_ptr
+                                S_OK
+                            } else {
+                                if CombaseBStateLease.take() is .Some(sw) {
+                                    wrapper_addref_watch_start(mut sw, w_ptr)
+                                    CombaseBStateLease.put(move sw)
+                                }
+                                let p_res = wrapper_create_iface_proxy_unlocked(w_ptr, iid, req_va, epoch)
+                                let added: u32 = if CombaseBStateLease.take() is .Some(sf) {
+                                    let a = wrapper_addref_watch_finish(mut sf)
+                                    CombaseBStateLease.put(move sf)
+                                    a
+                                } else {
+                                    0u32
+                                }
+                                com_release_unlocked(req_va)
+                                match p_res {
+                                    .Ok(p_va) => {
+                                        if added > 0u32 { wrapper_release_unlocked(w_ptr) }
+                                        wrapped_out = p_va
+                                        S_OK
+                                    }
+                                    .Err(h) => { wrapper_release_unlocked(w_ptr); h }
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+        }
+    }
+    let hr = perform_callback_end_unlocked(scope, body_hr)
+    ctx_target_release_unlocked(server_ctx)
+    if hr < 0i32 { com_release_unlocked(wrapped_out); return hr }
+    let ok = if CombaseBStateLease.take() is .Some(so) {
+        let r = ctx_write_out_ptr(so, ppv_va, wrapped_out).is_ok()
+        CombaseBStateLease.put(move so)
+        r
+    } else {
+        false
+    }
+    if !ok { com_release_unlocked(wrapped_out); return E_POINTER }
+    S_OK
+}

@@ -1,0 +1,35 @@
+// SPDX-License-Identifier: MIT OR Apache-2.0
+/// Focused unit tests for Wave 25 W3-D `win32_combase_b` additions:
+/// `ole_tls_set_error_info`, `has_malloc_spy`, `ctx_uninitialize_apartment_unlocked`,
+/// and unlocked `try_dispatch_unlocked` routing on context/marshal/wrapper slots.
+namespace win32_combase_b
+
+priv layer EmptyCombaseBLease(): CombaseBStateLease {
+    fn take() -> Option<CombaseBState> { .None }
+    fn put(move _st: CombaseBState) {}
+}
+
+test "w25_combase_b_tls_error_and_lease_routing" {
+    provide { port_guest_mem.GuestMemSys, CombaseBHost.Unavailable } {
+        let .Ok(st) = (try CombaseBState.new()) else {
+            assert false
+            return
+        }
+        assert !has_malloc_spy(st)
+        ole_tls_set_error_info(mut st, 0u64)
+        st.destroy()
+        provide { EmptyCombaseBLease() } {
+            let z = Win64Args.from_regs(0u64, 0u64, 0u64, 0u64, 0u64)
+            assert try_dispatch_unlocked(DISPATCH_BASE, z) is .Fallback
+            assert try_dispatch_unlocked(DISPATCH_BASE + 2u64 * DISPATCH_STRIDE, z) is .Handled(_)
+            assert try_dispatch_unlocked(DISPATCH_BASE + 3u64 * DISPATCH_STRIDE, z) is .Handled(_)
+            assert try_dispatch_unlocked(DISPATCH_BASE + 6u64 * DISPATCH_STRIDE, z) is .Handled(_)
+            assert try_dispatch_unlocked(DISPATCH_BASE + 16u64 * DISPATCH_STRIDE, z) is .Handled(_)
+            assert try_dispatch_unlocked(DISPATCH_BASE + 20u64 * DISPATCH_STRIDE, z) is .Handled(_)
+            assert try_dispatch_unlocked(COM_VTABLE_BASE + VT_STD_WRAPPER_BASE * DISPATCH_STRIDE, z) is .Handled(_)
+            assert try_dispatch_unlocked(COM_VTABLE_BASE + (VT_STD_WRAPPER_BASE + 2u64) * DISPATCH_STRIDE, z) is .Handled(_)
+            assert try_dispatch_unlocked(COM_VTABLE_BASE + (VT_STD_WRAPPER_BASE + 8u64) * DISPATCH_STRIDE, z) is .Handled(_)
+            ctx_uninitialize_apartment_unlocked(ApartmentId { kind: .Sta, id: 99u64 })
+        }
+    }
+}

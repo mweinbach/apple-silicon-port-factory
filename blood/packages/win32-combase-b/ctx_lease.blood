@@ -1,0 +1,811 @@
+// SPDX-License-Identifier: MIT OR Apache-2.0
+/// Unlocked (`CombaseBStateLease`) context-callback, service-domain, and
+/// cross-context channel dispatchers for `win32_combase_b` (slot `0x17`).
+///
+/// Releases the `0x17` slot across `IPolicyMaker`, `IPolicy`, `IContextCallback`,
+/// and `IRpcStubBuffer::Invoke` callbacks so guest code can re-enter `IPolicySet`,
+/// `IRpcChannelBuffer2`, `CStdWrapper`, `DcomChannelSetHResult`, and nested
+/// context calls without hitting `BUSY re-entrant`.
+namespace win32_combase_b
+
+priv fn com_call_hr_unlocked(obj_va: u64, slot: u64, extra: [u64]) -> Result<i32, i32> needs {
+    port_guest_mem.GuestMemSys, CombaseBHost, CombaseBStateLease
+} {
+    let .Some(st) = CombaseBStateLease.take() else { return .Err(E_FAIL) }
+    let target_res = validate_com_method(st, obj_va, slot)
+    CombaseBStateLease.put(move st)
+    let fn_va = match target_res { .Ok(v) => v, .Err(hr) => return .Err(hr) }
+    match com_invoke_fn_unlocked(fn_va, obj_va, extra) {
+        .Some(v) => .Ok((v & 0xFFFF_FFFFu64).to_u32().cast_signed())
+        .None => .Err(E_POINTER)
+    }
+}
+
+priv fn ctx_com_qi_raw_unlocked(obj_va: u64, iid: Guid) -> Result<u64, i32> needs {
+    port_guest_mem.GuestMemSys, CombaseBHost, CombaseBStateLease
+} {
+    if obj_va == 0u64 { return .Err(E_POINTER) }
+    let .Some(st) = CombaseBStateLease.take() else { return .Err(E_OUTOFMEMORY) }
+    if validate_com_method(st, obj_va, 0u64) is .Err(hr) {
+        CombaseBStateLease.put(move st)
+        return .Err(hr)
+    }
+    let sc = alloc_scratch(mut st, 24u64)
+    CombaseBStateLease.put(move st)
+    if sc == 0u64 { return .Err(E_OUTOFMEMORY) }
+    let _ = guest_write_guid(sc, iid)
+    let _ = guest_wr_u64(sc + 16u64, 0u64)
+    let args: [u64; 2] = [sc, sc + 16u64]
+    let hr_res = com_call_hr_unlocked(obj_va, 0u64, args)
+    let out = guest_rd_u64(sc + 16u64) ?? 0u64
+    if CombaseBStateLease.take() is .Some(st2) {
+        free_scratch(mut st2, sc)
+        CombaseBStateLease.put(move st2)
+    }
+    let hr = match hr_res { .Ok(h) => h, .Err(h) => return .Err(h) }
+    if hr < 0i32 { return .Err(hr) }
+    if out == 0u64 { return .Err(E_NOINTERFACE) }
+    .Ok(out)
+}
+
+priv fn determine_policy_set_unlocked(
+    client_ctx: CtxTarget, server_ctx: CtxTarget
+) -> Result<u64, i32> needs { port_guest_mem.GuestMemSys, CombaseBHost, CombaseBStateLease } {
+    let .Some(st0) = CombaseBStateLease.take() else { return .Err(E_FAIL) }
+    let ps_res = policy_set_create(mut st0)
+    let ps_va = match ps_res {
+        .Ok(p) => p
+        .Err(hr) => { CombaseBStateLease.put(move st0); return .Err(hr) }
+    }
+    let srv_props = snapshot_ctx_prop_unks(st0, server_ctx)
+    CombaseBStateLease.put(move st0)
+
+    let hr = S_OK
+    let cli_ptr = ctx_target_ptr(client_ctx)
+    let srv_ptr = ctx_target_ptr(server_ctx)
+    for i in 0u64..srv_props.len() {
+        if hr >= 0i32 {
+            if ctx_com_qi_raw_unlocked(srv_props[i], IID_IPOLICY_MAKER) is .Ok(maker_va) {
+                let args: [u64; 3] = [ps_va, cli_ptr, srv_ptr]
+                hr = match com_call_hr_unlocked(maker_va, 5u64, args) { .Ok(h) => h, .Err(h) => h }
+                com_release_unlocked(maker_va)
+            }
+        }
+    }
+    let cli_props: Vec<u64> = if CombaseBStateLease.take() is .Some(st1) {
+        let v = snapshot_ctx_prop_unks(st1, client_ctx)
+        CombaseBStateLease.put(move st1)
+        move v
+    } else {
+        Vec.new()
+    }
+    for i in 0u64..cli_props.len() {
+        if hr >= 0i32 {
+            if ctx_com_qi_raw_unlocked(cli_props[i], IID_IPOLICY_MAKER) is .Ok(maker_va) {
+                let args: [u64; 3] = [ps_va, cli_ptr, srv_ptr]
+                hr = match com_call_hr_unlocked(maker_va, 3u64, args) { .Ok(h) => h, .Err(h) => h }
+                com_release_unlocked(maker_va)
+            }
+        }
+    }
+    if CombaseBStateLease.take() is .Some(st2) {
+        if hr < 0i32 {
+            let _ = policy_set_release(mut st2, ps_va)
+            CombaseBStateLease.put(move st2)
+            return .Err(hr)
+        }
+        if st2.policy_sets.remove(ps_va) is .Some(e) {
+            e.frozen = true
+            st2.policy_sets.insert(ps_va, move e)
+        }
+        CombaseBStateLease.put(move st2)
+    } else if hr < 0i32 {
+        return .Err(hr)
+    }
+    .Ok(ps_va)
+}
+
+priv fn deliver_policy_events_unlocked(
+    ps_va: u64, call_type: u32, meta: PolicyCallMeta
+) -> i32 needs { port_guest_mem.GuestMemSys, CombaseBHost, CombaseBStateLease } {
+    if ps_va == 0u64 { return S_OK }
+    let (mask, slot, reverse) = match call_type {
+        1u32 => (CTXTYPE_CALL, 3u64, false)
+        2u32 => (CTXTYPE_ENTER, 4u64, false)
+        3u32 => (CTXTYPE_LEAVE, 5u64, true)
+        4u32 => (CTXTYPE_RETURN, 6u64, true)
+        _ => return E_UNEXPECTED
+    }
+    let .Some(st0) = CombaseBStateLease.take() else { return E_FAIL }
+    let targets: Vec<u64> = Vec.new()
+    if st0.policy_sets.get_view(ps_va) is .Some(e) {
+        for i in 0u64..e.entries.len() {
+            if (e.entries[i].ctx_event & mask) != 0u32 {
+                targets.push(e.entries[i].policy_va)
+            }
+        }
+    }
+    if targets.is_empty() {
+        CombaseBStateLease.put(move st0)
+        return S_OK
+    }
+    let call_va = match policy_call_create(mut st0, meta) {
+        .Ok(p) => p
+        .Err(hr) => { CombaseBStateLease.put(move st0); return hr }
+    }
+    CombaseBStateLease.put(move st0)
+
+    if reverse {
+        let rev: Vec<u64> = Vec.with_capacity(targets.len())
+        let i = targets.len()
+        while i > 0u64 { i -= 1u64; rev.push(targets[i]) }
+        targets = move rev
+    }
+    let final_hr = S_OK
+    for i in 0u64..targets.len() {
+        if final_hr >= 0i32 {
+            let args: [u64; 1] = [call_va]
+            let hr = match com_call_hr_unlocked(targets[i], slot, args) { .Ok(h) => h, .Err(h) => h }
+            if hr < 0i32 {
+                final_hr = hr
+                if CombaseBStateLease.take() is .Some(st_u) {
+                    if st_u.policy_calls.lookup(call_va) is .Some(ce) {
+                        if ce.nullified_hr == S_OK {
+                            let cm = ce
+                            cm.nullified_hr = hr
+                            st_u.policy_calls.insert(call_va, cm)
+                        }
+                    }
+                    CombaseBStateLease.put(move st_u)
+                }
+            }
+        }
+    }
+    if CombaseBStateLease.take() is .Some(st_end) {
+        if st_end.policy_calls.lookup(call_va) is .Some(ce) {
+            let cm = ce
+            if final_hr >= 0i32 && cm.nullified_hr < 0i32 { final_hr = cm.nullified_hr }
+            cm.p_message = 0u64
+            st_end.policy_calls.insert(call_va, cm)
+        }
+        let _ = policy_call_release(mut st_end, call_va)
+        CombaseBStateLease.put(move st_end)
+    }
+    final_hr
+}
+
+priv fn ctx_same_apt_epoch(start_apt: ApartmentId, start_epoch: u64) -> bool needs {
+    port_guest_mem.GuestMemSys, CombaseBHost, CombaseBStateLease
+} {
+    let ep_ok = if CombaseBStateLease.take() is .Some(st) {
+        let ok = thread_uninit_epoch_get(st) == start_epoch
+        CombaseBStateLease.put(move st)
+        ok
+    } else {
+        false
+    }
+    ep_ok && CombaseBHost.current_apartment_id() == .Some(start_apt)
+}
+
+priv fn ctx_cleanup_ps_and_depth(ps_va: u64, leave_depth: bool) needs {
+    port_guest_mem.GuestMemSys, CombaseBHost, CombaseBStateLease
+} {
+    if CombaseBStateLease.take() is .Some(st) {
+        if ps_va != 0u64 { let _ = policy_set_release(mut st, ps_va) }
+        if leave_depth { cb_depth_leave(mut st) }
+        CombaseBStateLease.put(move st)
+    }
+}
+
+priv fn perform_callback_begin_unlocked(
+    target: CtxTarget
+) -> Result<CallbackScope, i32> needs { port_guest_mem.GuestMemSys, CombaseBHost, CombaseBStateLease } {
+    let .Some(start_apt) = CombaseBHost.current_apartment_id() else { return .Err(CO_E_NOTINITIALIZED) }
+    let .Some(st0) = CombaseBStateLease.take() else { return .Err(E_FAIL) }
+    let .Some(client) = current_active_context_target(st0) else {
+        CombaseBStateLease.put(move st0)
+        return .Err(CO_E_NOTINITIALIZED)
+    }
+    if cb_depth_enter(mut st0) is .Err(hr) {
+        CombaseBStateLease.put(move st0)
+        return .Err(hr)
+    }
+    if ctx_target_ptr(client) == ctx_target_ptr(target) {
+        CombaseBStateLease.put(move st0)
+        return .Ok(CallbackScope {
+            same_ctx: true, start_apt, start_epoch: 0u64, ps_va: 0u64, saved_ctx: .None
+        })
+    }
+    let start_epoch = thread_uninit_epoch_get(st0)
+    CombaseBStateLease.put(move st0)
+
+    let ps_va = match determine_policy_set_unlocked(client, target) {
+        .Ok(p) => p
+        .Err(hr) => { ctx_cleanup_ps_and_depth(0u64, true); return .Err(hr) }
+    }
+    if !ctx_same_apt_epoch(start_apt, start_epoch) {
+        ctx_cleanup_ps_and_depth(ps_va, true)
+        return .Err(CO_E_NOTINITIALIZED)
+    }
+    let meta = PolicyCallMeta {}
+    let call_hr = deliver_policy_events_unlocked(ps_va, CALLTYPE_SYNCCALL, meta)
+    if call_hr < 0i32 {
+        ctx_cleanup_ps_and_depth(ps_va, true)
+        return .Err(call_hr)
+    }
+    if !ctx_same_apt_epoch(start_apt, start_epoch) {
+        ctx_cleanup_ps_and_depth(ps_va, true)
+        return .Err(CO_E_NOTINITIALIZED)
+    }
+    let .Some(st1) = CombaseBStateLease.take() else {
+        ctx_cleanup_ps_and_depth(ps_va, true)
+        return .Err(E_FAIL)
+    }
+    if ctx_target_acquire(mut st1, target) is .Err(hr) {
+        let _ = policy_set_release(mut st1, ps_va)
+        cb_depth_leave(mut st1)
+        CombaseBStateLease.put(move st1)
+        return .Err(hr)
+    }
+    let saved = switch_thread_context(mut st1, .Some(target))
+    CombaseBStateLease.put(move st1)
+
+    let enter_hr = deliver_policy_events_unlocked(ps_va, CALLTYPE_SYNCENTER, meta)
+    if !ctx_same_apt_epoch(start_apt, start_epoch) {
+        if CombaseBStateLease.take() is .Some(st2) {
+            if saved is .Some(sc) { ctx_target_release(mut st2, sc) }
+            let _ = policy_set_release(mut st2, ps_va)
+            cb_depth_leave(mut st2)
+            CombaseBStateLease.put(move st2)
+        }
+        return .Err(if enter_hr < 0i32 { enter_hr } else { CO_E_NOTINITIALIZED })
+    }
+    if enter_hr < 0i32 {
+        let _ = deliver_policy_events_unlocked(ps_va, CALLTYPE_SYNCLEAVE, meta)
+        if ctx_same_apt_epoch(start_apt, start_epoch) {
+            if CombaseBStateLease.take() is .Some(st3) {
+                if switch_thread_context(mut st3, saved) is .Some(prev) {
+                    ctx_target_release(mut st3, prev)
+                }
+                CombaseBStateLease.put(move st3)
+            }
+            let _ = deliver_policy_events_unlocked(ps_va, CALLTYPE_SYNCRETURN, meta)
+        } else if CombaseBStateLease.take() is .Some(st3) {
+            if saved is .Some(sc) { ctx_target_release(mut st3, sc) }
+            CombaseBStateLease.put(move st3)
+        }
+        ctx_cleanup_ps_and_depth(ps_va, true)
+        return .Err(enter_hr)
+    }
+    .Ok(CallbackScope { same_ctx: false, start_apt, start_epoch, ps_va, saved_ctx: saved })
+}
+
+priv fn perform_callback_end_unlocked(
+    scope: CallbackScope, body_hr: i32
+) -> i32 needs { port_guest_mem.GuestMemSys, CombaseBHost, CombaseBStateLease } {
+    if scope.same_ctx {
+        ctx_cleanup_ps_and_depth(0u64, true)
+        return body_hr
+    }
+    if !ctx_same_apt_epoch(scope.start_apt, scope.start_epoch) {
+        if CombaseBStateLease.take() is .Some(st) {
+            if scope.saved_ctx is .Some(sc) { ctx_target_release(mut st, sc) }
+            let _ = policy_set_release(mut st, scope.ps_va)
+            cb_depth_leave(mut st)
+            CombaseBStateLease.put(move st)
+        }
+        return body_hr
+    }
+    let meta = PolicyCallMeta {}
+    let leave_hr = deliver_policy_events_unlocked(scope.ps_va, CALLTYPE_SYNCLEAVE, meta)
+    if !ctx_same_apt_epoch(scope.start_apt, scope.start_epoch) {
+        if CombaseBStateLease.take() is .Some(st) {
+            if scope.saved_ctx is .Some(sc) { ctx_target_release(mut st, sc) }
+            let _ = policy_set_release(mut st, scope.ps_va)
+            cb_depth_leave(mut st)
+            CombaseBStateLease.put(move st)
+        }
+        return if body_hr < 0i32 { body_hr } else if leave_hr < 0i32 { leave_hr } else { CO_E_NOTINITIALIZED }
+    }
+    if CombaseBStateLease.take() is .Some(st) {
+        if switch_thread_context(mut st, scope.saved_ctx) is .Some(prev) {
+            ctx_target_release(mut st, prev)
+        }
+        CombaseBStateLease.put(move st)
+    }
+    let ret_hr = deliver_policy_events_unlocked(scope.ps_va, CALLTYPE_SYNCRETURN, meta)
+    ctx_cleanup_ps_and_depth(scope.ps_va, true)
+    if body_hr < 0i32 { body_hr } else if leave_hr < 0i32 { leave_hr } else { ret_hr }
+}
+
+priv fn enter_service_domain_target_unlocked(
+    target: CtxTarget
+) -> i32 needs { port_guest_mem.GuestMemSys, CombaseBHost, CombaseBStateLease } {
+    if CombaseBHost.current_apartment_id().is_none() { return CO_E_NOTINITIALIZED }
+    let tid = current_tid()
+    let .Some(st0) = CombaseBStateLease.take() else { return E_FAIL }
+    let .Some(client) = current_active_context_target(st0) else {
+        CombaseBStateLease.put(move st0)
+        return CO_E_NOTINITIALIZED
+    }
+    if ctx_target_ptr(client) == ctx_target_ptr(target) {
+        CombaseBStateLease.put(move st0)
+        return E_INVALIDARG
+    }
+    let depth = match st0.service_domains.get_view(tid) { .Some(s) => s.len(), .None => 0u64 }
+    CombaseBStateLease.put(move st0)
+    if depth >= MAX_SERVICE_DOMAIN_DEPTH { return E_OUTOFMEMORY }
+
+    let scope = match perform_callback_begin_unlocked(target) {
+        .Ok(s) => s
+        .Err(hr) => return hr
+    }
+    let .Some(st1) = CombaseBStateLease.take() else {
+        let _ = perform_callback_end_unlocked(scope, E_FAIL)
+        return E_FAIL
+    }
+    if ctx_target_acquire(mut st1, target) is .Err(hr) {
+        CombaseBStateLease.put(move st1)
+        let _ = perform_callback_end_unlocked(scope, hr)
+        return hr
+    }
+    let stack = st1.service_domains.remove(tid) ?? Vec.new()
+    if stack.len() >= MAX_SERVICE_DOMAIN_DEPTH {
+        st1.service_domains.insert(tid, move stack)
+        ctx_target_release(mut st1, target)
+        CombaseBStateLease.put(move st1)
+        let _ = perform_callback_end_unlocked(scope, E_OUTOFMEMORY)
+        return E_OUTOFMEMORY
+    }
+    stack.push(ServiceDomainFrame {
+        saved_ctx: scope.saved_ctx, server_ctx: target, policy_set_va: scope.ps_va
+    })
+    st1.service_domains.insert(tid, move stack)
+    cb_depth_leave(mut st1)
+    CombaseBStateLease.put(move st1)
+    S_OK
+}
+
+priv fn guest_ctx_internal_callback_unlocked(
+    base: u64, pfn_va: u64, p_param: u64, riid_va: u64
+) -> i32 needs { port_guest_mem.GuestMemSys, CombaseBHost, CombaseBStateLease } {
+    let .Some(cur_apt) = CombaseBHost.current_apartment_id() else { return CO_E_NOTINITIALIZED }
+    let .Some(st0) = CombaseBStateLease.take() else { return E_FAIL }
+    let pre_err: i32 = match st0.ctx_objs.get_view(base) {
+        .Some(e) => if e.com_refs == 0u32 || (e.flags & CTXFLAG_FROZEN) == 0u32 {
+            E_INVALIDARG
+        } else {
+            match e.apartment {
+                .Some(target_apt) => if target_apt != cur_apt {
+                    RPC_E_WRONG_THREAD
+                } else if riid_va != 0u64 && ctx_read_guid_checked(st0, riid_va).is_none() {
+                    E_INVALIDARG
+                } else {
+                    S_OK
+                }
+                .None => E_INVALIDARG
+            }
+        }
+        .None => E_INVALIDARG
+    }
+    if pre_err != S_OK {
+        CombaseBStateLease.put(move st0)
+        return pre_err
+    }
+    let _ = ctx_obj_pin(mut st0, base)
+    CombaseBStateLease.put(move st0)
+
+    let target = CtxTarget.Guest(base)
+    let hr: i32 = if pfn_va == 0u64 {
+        enter_service_domain_target_unlocked(target)
+    } else {
+        match ctx_validate_callback_fn(pfn_va) {
+            .Err(eh) => eh
+            .Ok(cb) => match perform_callback_begin_unlocked(target) {
+                .Err(eh) => eh
+                .Ok(scope) => {
+                    let args: [u64; 1] = [p_param]
+                    let body_hr = match CombaseBHost.call_guest(cb, args) {
+                        .Some(r) => (r & 0xFFFF_FFFFu64).to_u32().cast_signed()
+                        .None => E_POINTER
+                    }
+                    perform_callback_end_unlocked(scope, body_hr)
+                }
+            }
+        }
+    }
+    if CombaseBStateLease.take() is .Some(st1) {
+        ctx_obj_unpin(mut st1, base)
+        CombaseBStateLease.put(move st1)
+    }
+    hr
+}
+
+priv fn co_push_service_domain_unlocked(p_obj_ctx: u64) -> CombaseBUnlockedResult needs {
+    port_guest_mem.GuestMemSys, CombaseBHost, CombaseBStateLease
+} {
+    if p_obj_ctx == 0u64 { return .Handled(res_i32(E_INVALIDARG)) }
+    let .Some(st0) = CombaseBStateLease.take() else { return .StateUnavailable }
+    let valid = ctx_is_valid_interface(st0, p_obj_ctx)
+    let is_live = ctx_obj_is_live(st0, p_obj_ctx)
+    CombaseBStateLease.put(move st0)
+    if !valid { return .Handled(res_i32(E_INVALIDARG)) }
+    let .Some(def_tok) = CombaseBHost.default_apartment_context_token() else {
+        return .Handled(res_i32(CO_E_NOTINITIALIZED))
+    }
+    if p_obj_ctx == def_tok {
+        return .Handled(res_i32(enter_service_domain_target_unlocked(.Default(def_tok))))
+    }
+    let .Some(st1) = CombaseBStateLease.take() else { return .StateUnavailable }
+    let sc = alloc_scratch(mut st1, 16u64)
+    CombaseBStateLease.put(move st1)
+    if sc == 0u64 { return .Handled(res_i32(E_OUTOFMEMORY)) }
+    let _ = guest_write_guid(sc, GUID_ZERO)
+    let hr: i32 = if is_live {
+        guest_ctx_internal_callback_unlocked(p_obj_ctx, 0u64, 0u64, sc)
+    } else {
+        let args: [u64; 4] = [0u64, 0u64, sc, std.u32.MAX.to_u64()]
+        match com_call_hr_unlocked(p_obj_ctx, 8u64, args) { .Ok(h) => h, .Err(h) => h }
+    }
+    if CombaseBStateLease.take() is .Some(st2) {
+        free_scratch(mut st2, sc)
+        CombaseBStateLease.put(move st2)
+    }
+    .Handled(res_i32(hr))
+}
+
+priv fn co_pop_service_domain_unlocked(pp_obj_ctx: u64) -> CombaseBUnlockedResult needs {
+    port_guest_mem.GuestMemSys, CombaseBHost, CombaseBStateLease
+} {
+    if pp_obj_ctx == 0u64 { return .Handled(res_i32(E_INVALIDARG)) }
+    let .Some(st0) = CombaseBStateLease.take() else { return .StateUnavailable }
+    if wire_check(st0, pp_obj_ctx, 8u64, true).is_err() {
+        CombaseBStateLease.put(move st0)
+        return .Handled(res_i32(E_INVALIDARG))
+    }
+    port_guest_mem.GuestMemSys.wr_u64(pp_obj_ctx, 0u64)
+    CombaseBStateLease.put(move st0)
+
+    let .Some(start_apt) = CombaseBHost.current_apartment_id() else {
+        return .Handled(res_i32(CONTEXT_E_NOCONTEXT))
+    }
+    let tid = current_tid()
+    let .Some(st1) = CombaseBStateLease.take() else { return .StateUnavailable }
+    let .Some(current) = current_active_context_target(st1) else {
+        CombaseBStateLease.put(move st1)
+        return .Handled(res_i32(CONTEXT_E_NOCONTEXT))
+    }
+    let start_epoch = thread_uninit_epoch_get(st1)
+    let stack = st1.service_domains.remove(tid) ?? Vec.new()
+    if stack.is_empty() {
+        st1.service_domains.insert(tid, move stack)
+        CombaseBStateLease.put(move st1)
+        return .Handled(res_i32(CONTEXT_E_NOCONTEXT))
+    }
+    let top = stack[stack.len() - 1u64]
+    if ctx_target_ptr(top.server_ctx) != ctx_target_ptr(current) {
+        st1.service_domains.insert(tid, move stack)
+        CombaseBStateLease.put(move st1)
+        return .Handled(res_i32(CONTEXT_E_NOCONTEXT))
+    }
+    let _ = (try stack.pop()).ok()
+    st1.service_domains.insert(tid, move stack)
+    if ctx_target_acquire(mut st1, top.server_ctx) is .Err(hr) {
+        let _ = policy_set_release(mut st1, top.policy_set_va)
+        if top.saved_ctx is .Some(sc) { ctx_target_release(mut st1, sc) }
+        ctx_target_release(mut st1, top.server_ctx)
+        CombaseBStateLease.put(move st1)
+        return .Handled(res_i32(hr))
+    }
+    CombaseBStateLease.put(move st1)
+
+    let meta = PolicyCallMeta {}
+    let leave_hr = deliver_policy_events_unlocked(top.policy_set_va, CALLTYPE_SYNCLEAVE, meta)
+    if !ctx_same_apt_epoch(start_apt, start_epoch) {
+        if CombaseBStateLease.take() is .Some(st2) {
+            if top.saved_ctx is .Some(sc) { ctx_target_release(mut st2, sc) }
+            ctx_target_release(mut st2, top.server_ctx)
+            let _ = policy_set_release(mut st2, top.policy_set_va)
+            ctx_target_release(mut st2, top.server_ctx)
+            CombaseBStateLease.put(move st2)
+        }
+        return .Handled(res_i32(if leave_hr < 0i32 { leave_hr } else { CO_E_NOTINITIALIZED }))
+    }
+    if CombaseBStateLease.take() is .Some(st3) {
+        if switch_thread_context(mut st3, top.saved_ctx) is .Some(prev) {
+            ctx_target_release(mut st3, prev)
+        }
+        ctx_target_release(mut st3, top.server_ctx)
+        CombaseBStateLease.put(move st3)
+    }
+    let ret_hr = deliver_policy_events_unlocked(top.policy_set_va, CALLTYPE_SYNCRETURN, meta)
+    let final_hr = if leave_hr < 0i32 { leave_hr } else { ret_hr }
+    let .Some(st4) = CombaseBStateLease.take() else { return .StateUnavailable }
+    let _ = policy_set_release(mut st4, top.policy_set_va)
+    if final_hr < 0i32 {
+        ctx_target_release(mut st4, top.server_ctx)
+        CombaseBStateLease.put(move st4)
+        return .Handled(res_i32(final_hr))
+    }
+    if wire_check(st4, pp_obj_ctx, 8u64, true).is_err() {
+        ctx_target_release(mut st4, top.server_ctx)
+        CombaseBStateLease.put(move st4)
+        return .Handled(res_i32(E_POINTER))
+    }
+    CombaseBStateLease.put(move st4)
+    port_guest_mem.GuestMemSys.wr_u64(pp_obj_ctx, ctx_target_ptr(top.server_ctx))
+    .Handled(res_i32(S_OK))
+}
+
+priv fn ctx_channel_send_receive_unlocked(
+    ch_va: u64, p_msg: u64, p_status: u64
+) -> CombaseBUnlockedResult needs { port_guest_mem.GuestMemSys, CombaseBHost, CombaseBStateLease } {
+    let .Some(start_apt) = CombaseBHost.current_apartment_id() else {
+        // Still validate channel / message / status pointers below when uninitialized.
+        return .Fallback
+    }
+    let .Some(st0) = CombaseBStateLease.take() else { return .StateUnavailable }
+    let .Some(ce) = st0.ctx_channels.lookup(ch_va) else {
+        CombaseBStateLease.put(move st0)
+        return .Handled(res_i32(E_INVALIDARG))
+    }
+    if ce.com_refs == 0u32 {
+        CombaseBStateLease.put(move st0)
+        return .Handled(res_i32(E_INVALIDARG))
+    }
+    let ch_id = ce.channel_id
+    if p_status != 0u64 && ctx_write_u32_checked(st0, p_status, 0u32).is_err() {
+        CombaseBStateLease.put(move st0)
+        return .Handled(res_i32(E_POINTER))
+    }
+    if p_msg == 0u64 || wire_check(st0, p_msg, RPC_OLE_MSG_SIZE, true).is_err() {
+        CombaseBStateLease.put(move st0)
+        return .Handled(res_i32(E_INVALIDARG))
+    }
+    let saved_res1 = port_guest_mem.GuestMemSys.rd_u64(p_msg)
+    let cb_buf = port_guest_mem.GuestMemSys.rd_u32(p_msg + 24u64).to_u64()
+    let i_method = port_guest_mem.GuestMemSys.rd_u32(p_msg + 28u64) & 0x7FFFu32
+    if cb_buf > MAX_CTX_CHANNEL_BUFFER {
+        CombaseBStateLease.put(move st0)
+        return .Handled(res_i32(E_INVALIDARG))
+    }
+    if saved_res1 != 0u64 {
+        let bad = match ctx_call_get_active(st0, saved_res1) {
+            .Some(c) => c.channel_id != ch_id
+            .None => true
+        }
+        if bad {
+            CombaseBStateLease.put(move st0)
+            return .Handled(res_i32(E_INVALIDARG))
+        }
+    }
+    let (stub_va, target, wrapper_ptr, iid) = match st0.channels.get_view(ch_id) {
+        .Some(cv) if !cv.disconnected && cv.stub_buf_va != 0u64 => {
+            (cv.stub_buf_va, cv.server_ctx, cv.wrapper_ptr, cv.iid)
+        }
+        _ => {
+            CombaseBStateLease.put(move st0)
+            return .Handled(res_i32(RPC_E_DISCONNECTED))
+        }
+    }
+    let .Some(client) = current_active_context_target(st0) else {
+        CombaseBStateLease.put(move st0)
+        return .Handled(res_i32(CO_E_NOTINITIALIZED))
+    }
+    if cb_depth_enter(mut st0) is .Err(hr) {
+        CombaseBStateLease.put(move st0)
+        return .Handled(res_i32(hr))
+    }
+    let srv_tok = match ctx_call_create(mut st0, ch_id) {
+        .Ok(t) => t
+        .Err(hr) => { cb_depth_leave(mut st0); CombaseBStateLease.put(move st0); return .Handled(res_i32(hr)) }
+    }
+    let same_ctx = ctx_target_ptr(client) == ctx_target_ptr(target)
+    let start_epoch = thread_uninit_epoch_get(st0)
+    CombaseBStateLease.put(move st0)
+
+    let hr: i32 = if same_ctx {
+        let ent: Result<(), i32> = if CombaseBStateLease.take() is .Some(se) {
+            let r = active_server_call_enter(mut se, srv_tok, p_msg)
+            CombaseBStateLease.put(move se)
+            r
+        } else {
+            .Err(E_FAIL)
+        }
+        match ent {
+            .Err(eh) => eh
+            .Ok(_) => {
+                let args: [u64; 2] = [p_msg, ch_va]
+                let bhr = match com_call_hr_unlocked(stub_va, 5u64, args) { .Ok(h) => h, .Err(h) => h }
+                let rres: Result<(), i32> = if CombaseBStateLease.take() is .Some(sf) {
+                    let r = active_server_call_finish(mut sf, srv_tok, p_msg, saved_res1, true)
+                    CombaseBStateLease.put(move sf)
+                    r
+                } else {
+                    .Err(E_FAIL)
+                }
+                if bhr < 0i32 { bhr } else if rres is .Err(eh) { eh } else { bhr }
+            }
+        }
+    } else {
+        match determine_policy_set_unlocked(client, target) {
+            .Err(eh) => {
+                if CombaseBStateLease.take() is .Some(sr) {
+                    ctx_call_retire(mut sr, srv_tok)
+                    CombaseBStateLease.put(move sr)
+                }
+                eh
+            }
+            .Ok(ps_va) => {
+                ctx_send_receive_cross_unlocked(
+                    start_apt, start_epoch, ps_va, srv_tok, stub_va, ch_va, p_msg,
+                    saved_res1, target, wrapper_ptr, iid, i_method,
+                )
+            }
+        }
+    }
+    if CombaseBStateLease.take() is .Some(st_end) {
+        cb_depth_leave(mut st_end)
+        if p_status != 0u64 {
+            let st_val = if hr < 0i32 { hr.cast_unsigned() } else { 0u32 }
+            if ctx_write_u32_checked(st_end, p_status, st_val).is_err() {
+                CombaseBStateLease.put(move st_end)
+                return .Handled(res_i32(E_POINTER))
+            }
+        }
+        CombaseBStateLease.put(move st_end)
+    }
+    .Handled(res_i32(hr))
+}
+
+priv fn ctx_send_receive_cross_unlocked(
+    start_apt: ApartmentId,
+    start_epoch: u64,
+    ps_va: u64,
+    srv_tok: u64,
+    stub_va: u64,
+    ch_va: u64,
+    p_msg: u64,
+    saved_res1: u64,
+    target: CtxTarget,
+    wrapper_ptr: u64,
+    iid: Guid,
+    i_method: u32,
+) -> i32 needs { port_guest_mem.GuestMemSys, CombaseBHost, CombaseBStateLease } {
+    let call_meta = PolicyCallMeta {
+        identity: wrapper_ptr, iid, p_message: p_msg, i_method,
+        call_source: CALLSOURCE_CROSSCTX, server_hr: S_OK
+    }
+    if !ctx_same_apt_epoch(start_apt, start_epoch) {
+        if CombaseBStateLease.take() is .Some(s) {
+            ctx_call_retire(mut s, srv_tok); let _ = policy_set_release(mut s, ps_va); CombaseBStateLease.put(move s)
+        }
+        return CO_E_NOTINITIALIZED
+    }
+    let call_hr = deliver_policy_events_unlocked(ps_va, CALLTYPE_SYNCCALL, call_meta)
+    if call_hr < 0i32 {
+        if CombaseBStateLease.take() is .Some(s) {
+            ctx_call_retire(mut s, srv_tok); let _ = policy_set_release(mut s, ps_va); CombaseBStateLease.put(move s)
+        }
+        return call_hr
+    }
+    if !ctx_same_apt_epoch(start_apt, start_epoch) {
+        if CombaseBStateLease.take() is .Some(s) {
+            ctx_call_retire(mut s, srv_tok); let _ = policy_set_release(mut s, ps_va); CombaseBStateLease.put(move s)
+        }
+        return CO_E_NOTINITIALIZED
+    }
+    let .Some(s1) = CombaseBStateLease.take() else { return E_FAIL }
+    if ctx_target_acquire(mut s1, target) is .Err(ah) {
+        ctx_call_retire(mut s1, srv_tok); let _ = policy_set_release(mut s1, ps_va); CombaseBStateLease.put(move s1)
+        return ah
+    }
+    let saved = switch_thread_context(mut s1, .Some(target))
+    if active_server_call_enter(mut s1, srv_tok, p_msg) is .Err(eh) {
+        if switch_thread_context(mut s1, saved) is .Some(prev) { ctx_target_release(mut s1, prev) }
+        let _ = policy_set_release(mut s1, ps_va)
+        CombaseBStateLease.put(move s1)
+        return eh
+    }
+    CombaseBStateLease.put(move s1)
+
+    let enter_hr = deliver_policy_events_unlocked(ps_va, CALLTYPE_SYNCENTER, call_meta)
+    if !ctx_same_apt_epoch(start_apt, start_epoch) {
+        if CombaseBStateLease.take() is .Some(s) {
+            let _ = active_server_call_finish(mut s, srv_tok, p_msg, saved_res1, true)
+            if saved is .Some(sc) { ctx_target_release(mut s, sc) }
+            let _ = policy_set_release(mut s, ps_va)
+            CombaseBStateLease.put(move s)
+        }
+        return if enter_hr < 0i32 { enter_hr } else { CO_E_NOTINITIALIZED }
+    }
+    let body_hr: i32 = if enter_hr >= 0i32 {
+        let args: [u64; 2] = [p_msg, ch_va]
+        match com_call_hr_unlocked(stub_va, 5u64, args) { .Ok(h) => h, .Err(h) => h }
+    } else {
+        enter_hr
+    }
+    if !ctx_same_apt_epoch(start_apt, start_epoch) {
+        if CombaseBStateLease.take() is .Some(s) {
+            let _ = active_server_call_finish(mut s, srv_tok, p_msg, saved_res1, true)
+            if saved is .Some(sc) { ctx_target_release(mut s, sc) }
+            let _ = policy_set_release(mut s, ps_va)
+            CombaseBStateLease.put(move s)
+        }
+        return body_hr
+    }
+    let cap_hr = if CombaseBStateLease.take() is .Some(s) {
+        let h = ctx_call_get_hr(s, srv_tok)
+        CombaseBStateLease.put(move s)
+        h
+    } else {
+        S_OK
+    }
+    let leave_meta = PolicyCallMeta {
+        identity: wrapper_ptr, iid, p_message: p_msg, i_method,
+        call_source: CALLSOURCE_CROSSCTX, server_hr: cap_hr
+    }
+    let leave_hr = deliver_policy_events_unlocked(ps_va, CALLTYPE_SYNCLEAVE, leave_meta)
+    if !ctx_same_apt_epoch(start_apt, start_epoch) {
+        if CombaseBStateLease.take() is .Some(s) {
+            let _ = active_server_call_finish(mut s, srv_tok, p_msg, saved_res1, true)
+            if saved is .Some(sc) { ctx_target_release(mut s, sc) }
+            let _ = policy_set_release(mut s, ps_va)
+            CombaseBStateLease.put(move s)
+        }
+        return if body_hr < 0i32 { body_hr } else if leave_hr < 0i32 { leave_hr } else { CO_E_NOTINITIALIZED }
+    }
+    let rres: Result<(), i32> = if CombaseBStateLease.take() is .Some(s) {
+        let r = active_server_call_finish(mut s, srv_tok, p_msg, saved_res1, true)
+        if switch_thread_context(mut s, saved) is .Some(prev) { ctx_target_release(mut s, prev) }
+        CombaseBStateLease.put(move s)
+        r
+    } else {
+        .Err(E_FAIL)
+    }
+    let ret_hr = deliver_policy_events_unlocked(ps_va, CALLTYPE_SYNCRETURN, leave_meta)
+    ctx_cleanup_ps_and_depth(ps_va, false)
+    if body_hr < 0i32 {
+        body_hr
+    } else if leave_hr < 0i32 {
+        leave_hr
+    } else if rres is .Err(eh) {
+        eh
+    } else {
+        ret_hr
+    }
+}
+
+priv fn try_dispatch_ctx_vslot_unlocked(
+    slot: u64, a: Win64Args
+) -> CombaseBUnlockedResult needs { port_guest_mem.GuestMemSys, CombaseBHost, CombaseBStateLease } {
+    if slot == VT_CTX_OBJ_BASE + 8u64 || slot == VT_CTX_OBJ_BASE + 15u64 {
+        return .Handled(res_i32(guest_ctx_internal_callback_unlocked(a.rcx, a.rdx, a.r8, a.r9)))
+    }
+    if slot == VT_CTX_CB_BASE + 3u64 {
+        if a.rcx < 8u64 || a.rdx == 0u64 { return .Handled(res_i32(E_INVALIDARG)) }
+        let base = a.rcx - 8u64
+        let live = if CombaseBStateLease.take() is .Some(st) {
+            let ok = ctx_obj_is_live(st, base)
+            CombaseBStateLease.put(move st)
+            ok
+        } else {
+            return .StateUnavailable
+        }
+        if !live { return .Handled(res_i32(E_INVALIDARG)) }
+        return .Handled(res_i32(guest_ctx_internal_callback_unlocked(base, a.rdx, a.r8, a.r9)))
+    }
+    if slot == VT_CTX_CHNL_BASE + 4u64 {
+        return ctx_channel_send_receive_unlocked(a.rcx, a.rdx, a.r8)
+    }
+    if slot == VT_STD_WRAPPER_BASE {
+        return .Handled(res_i32(std_wrapper_qi_unlocked(a.rcx, a.rdx, a.r8)))
+    }
+    if slot == VT_STD_WRAPPER_BASE + 2u64 {
+        return .Handled(res_u32(wrapper_release_core_unlocked(a.rcx)))
+    }
+    if slot == VT_STD_WRAPPER_BASE + 8u64 {
+        return .Handled(res_i32(std_wrapper_disconnect_vslot_unlocked(a.rcx)))
+    }
+    .Fallback
+}

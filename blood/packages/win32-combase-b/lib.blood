@@ -31,7 +31,7 @@ pub const DISPATCH_END: u64 = DISPATCH_BASE + (EXPORT_COUNT * DISPATCH_STRIDE)
 /// Base VA of internal COM vtable dispatch tokens (inside slot `0x17` band).
 pub const COM_VTABLE_BASE: u64 = DISPATCH_BASE + 0x0001_0000u64
 /// Total internal COM vtable dispatch token slots.
-pub const COM_VTABLE_COUNT: u64 = 140u64
+pub const COM_VTABLE_COUNT: u64 = 145u64
 /// Exclusive upper bound of internal COM vtable dispatch tokens.
 pub const COM_VTABLE_END: u64 = COM_VTABLE_BASE + (COM_VTABLE_COUNT * DISPATCH_STRIDE)
 
@@ -66,6 +66,7 @@ priv const VT_POLICY_SET_BASE: u64 = 108u64    // 4 slots: IPolicySet
 priv const VT_CTX_CHNL_BASE: u64 = 112u64      // 9 slots: IRpcChannelBuffer2
 priv const VT_STD_WRAPPER_BASE: u64 = 121u64   // 9 slots: CStdWrapper (IMarshal2)
 priv const VT_EMPTY_ATTR_BASE: u64 = 130u64    // 10 slots: empty IMapView<HSTRING, IInspectable*>
+priv const VT_CTX_CF_BASE: u64 = 140u64        // 5 slots: CLSID_ObjectContext IClassFactory
 
 // ---------------------------------------------------------------------------
 // HRESULT, Win32, RPC, and marshal constants
@@ -613,6 +614,7 @@ priv struct ComVtables {
     ctx_chnl: u64 = 0u64
     std_wrapper: u64 = 0u64
     empty_attr_view: u64 = 0u64
+    ctx_cf: u64 = 0u64
 }
 
 // cancel.blood
@@ -972,6 +974,7 @@ pub struct CombaseBState {
     // registration
     priv class_regs: Map<u64, ClassRegEntry>
     priv empty_attr_views: Map<u64, u32>
+    priv ctx_cf_objs: Map<u64, u32>
 
     // interface / marshaling
     priv packets: Map<Guid, PacketEntry>
@@ -1058,6 +1061,7 @@ pub fn CombaseBState.new() -> CombaseBState needs { port_guest_mem.GuestMemSys }
 
         class_regs: Map.new()
         empty_attr_views: Map.new()
+        ctx_cf_objs: Map.new()
 
         packets: Map.new()
         packet_objs: Map.new()
@@ -1134,6 +1138,7 @@ pub fn CombaseBState.destroy(mut state: CombaseBState) needs { port_guest_mem.Gu
     state.tls_host_owned.clear()
     state.class_regs.clear()
     state.empty_attr_views.clear()
+    state.ctx_cf_objs.clear()
     state.packets.clear()
     state.packet_objs.clear()
     state.std_marshals.clear()

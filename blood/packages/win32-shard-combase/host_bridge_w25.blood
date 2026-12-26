@@ -12,6 +12,10 @@
 /// - `WB_KIND_W25_BINDING_TRIM`    (`0x2508_0006`): key `0` -> binding-trim epoch counter
 /// - `WB_KIND_W25_DQ_BY_TID`       (`0x2508_0007`): key `tid` -> `queue_id` (`flags = ctx_va`)
 /// - `WB_KIND_W25_ASYNC_LIST`      (`0x2508_0008`): key `0` -> `extra = u32_le count || count * u64_le ctx_va`
+/// - `WB_KIND_W25_HOST_GATE`       (`0x2508_0009`): key `tid` -> one-shot internal host-hook gate
+/// - `WB_KIND_W25_MALLOC_SPY`      (`0x2508_000A`): key `0` -> active `IMallocSpy` flag (`native_val = 1`)
+/// - `WB_KIND_W25_CLS_EPOCH`       (`0x2508_000B`): key `0` -> `(last_resume_seq, last_suspend_seq)`
+/// - `WB_KIND_W25_FIND_REG`        (`0x2508_000C`): key `tid` -> re-entrancy guard for registered-class probe
 namespace win32_shard_combase
 
 priv const WB_KIND_W25_THUNK_PAGE: u64 = 0x2508_0001u64
@@ -309,7 +313,11 @@ priv fn wb_w25_find_registered_class_object(
     clsid: win32_combase_c.Guid,
     clsctx: u32,
 ) -> u64 needs { port_guest_mem.GuestMemSys, port_wave_abi.WaveHostSys } {
-    if wb_w25_class_objects_suspended() { return 0u64 }
+    let tid = wb_current_tid().to_u64()
+    if wb_shared_lookup_8(WB_KIND_W25_FIND_REG, tid).is_some() { return 0u64 }
+    let empty: [u8; 0] = []
+    let armed = wb_shared_register(WB_KIND_W25_FIND_REG, tid, 1u64, 0u64, empty)
+    defer { if armed { wb_shared_remove(WB_KIND_W25_FIND_REG, tid) } }
     let cb = wb_guid_to_bytes(clsid.d1, clsid.d2, clsid.d3, clsid.d4)
     let (hr, ptr) = wb_co_get_class_object_bytes(cb, clsctx, WB_W25_IID_IUNKNOWN)
     if hr >= 0i32 { ptr } else { 0u64 }

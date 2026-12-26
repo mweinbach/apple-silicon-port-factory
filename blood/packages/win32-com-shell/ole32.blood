@@ -69,7 +69,12 @@ pub const VT_LPSTR: u16 = 30
 pub const VT_LPWSTR: u16 = 31
 pub const VT_FILETIME: u16 = 64
 pub const VT_BLOB: u16 = 65
+pub const VT_STREAM: u16 = 66
+pub const VT_STORAGE: u16 = 67
+pub const VT_STREAMED_OBJECT: u16 = 68
+pub const VT_STORED_OBJECT: u16 = 69
 pub const VT_CLSID: u16 = 72
+pub const VT_VERSIONED_STREAM: u16 = 73
 pub const VT_VECTOR: u16 = 0x1000
 
 /// COM concurrency/apartment model assigned to an initialized thread.
@@ -192,6 +197,15 @@ pub fn co_initialize_ex_for_thread(
         return S_FALSE
     }
     state.apartments.insert(tid, ApartmentEntry { model, refcount: 1 })
+    let apt_id: u64 = match model {
+        .Mta => 1u64
+        .Sta => {
+            let assigned = if state.next_apt_id < 2u64 { 2u64 } else { state.next_apt_id }
+            state.next_apt_id = if assigned == std.u64.MAX { 2u64 } else { assigned + 1u64 }
+            assigned
+        }
+    }
+    state.apt_ids.insert(tid, apt_id)
     S_OK
 }
 
@@ -205,6 +219,8 @@ pub fn co_uninitialize_for_thread(mut state: ComShellState, tid: u64) {
     }
     if entry.refcount <= 1 {
         let _ = state.apartments.remove(tid)
+        let _ = state.apt_ids.remove(tid)
+        let _ = state.ole_refs.remove(tid)
     } else {
         state.apartments.insert(tid, ApartmentEntry {
             model: entry.model
@@ -383,7 +399,7 @@ pub fn co_create_instance(
     let .Some(iid) = guest_read_guid(riid) else {
         return E_INVALIDARG
     }
-    if state.destroyed || state.apartments.lookup(current_tid()).is_none() {
+    if state.destroyed {
         return CO_E_NOTINITIALIZED
     }
     if p_unk_outer != 0 && iid != IID_IUNKNOWN {
@@ -453,26 +469,46 @@ pub fn lookup_class_object(state: ComShellState, clsid: port_bytes.Guid) -> Opti
     .None
 }
 
-/// Look up the first active (non-`REGCLS_SUSPENDED`) registered `ClassReg` matching
-/// `clsid` and overlapping `cls_context`.
+/// Look up the most recently registered active (non-`REGCLS_SUSPENDED`) `ClassReg`
+/// matching `clsid` and overlapping `cls_context` (with `0` matching any context).
 pub fn lookup_class_object_for_context(
     state: ComShellState,
     clsid: port_bytes.Guid,
     cls_context: u32,
 ) -> Option<ClassReg> {
-    if state.destroyed || cls_context == 0u32 {
+    if state.destroyed {
         return .None
     }
-    for i in 0u64..state.class_objects.len() {
+    let i = state.class_objects.len()
+    while i > 0u64 {
+        i -= 1u64
         let e = state.class_objects[i]
         if e.clsid == clsid
             && (e.flags & REGCLS_SUSPENDED) == 0u32
-            && (e.clsctx & cls_context) != 0u32
+            && (cls_context == 0u32 || e.clsctx == 0u32 || (e.clsctx & cls_context) != 0u32)
         {
             return .Some(e)
         }
     }
     .None
+}
+
+/// Apply a process-wide `CoSuspendClassObjects` / `CoResumeClassObjects` transition
+/// to currently registered class objects (`!suspend` resumes all; `suspend` suspends
+/// `CLSCTX_LOCAL_SERVER` entries).
+pub fn set_class_objects_suspended(mut state: ComShellState, suspend: bool) {
+    if state.destroyed { return }
+    for i in 0u64..state.class_objects.len() {
+        let e = state.class_objects[i]
+        if !suspend || (e.clsctx & CLSCTX_LOCAL_SERVER) != 0u32 {
+            let next_flags = if suspend {
+                e.flags | REGCLS_SUSPENDED
+            } else {
+                e.flags & (std.u32.MAX ^ REGCLS_SUSPENDED)
+            }
+            state.class_objects[i].flags = next_flags
+        }
+    }
 }
 
 /// Remove and return the registered `ClassReg` for `dw_register`, if present.
@@ -512,17 +548,22 @@ pub fn co_register_class_object_with_io(
     if p_unk == 0 || dw_cls_context == 0u32 {
         return E_INVALIDARG
     }
-    if state.destroyed || state.apartments.lookup(current_tid()).is_none() {
+    if state.destroyed {
         return CO_E_NOTINITIALIZED
     }
     let .Some(cookie) = alloc_class_cookie(mut state) else {
         return E_OUTOFMEMORY
     }
+    let eff_ctx = if (dw_cls_context & CLSCTX_LOCAL_SERVER) != 0u32 && (flags & REGCLS_MULTIPLEUSE) != 0u32 {
+        dw_cls_context | CLSCTX_INPROC_SERVER
+    } else {
+        dw_cls_context
+    }
     state.class_objects.push(ClassReg {
         cookie
         clsid
         unk_va: p_unk
-        clsctx: dw_cls_context
+        clsctx: eff_ctx
         flags
     })
     let _ = guest_wr_u32(lpdw_register, cookie)
@@ -550,8 +591,8 @@ pub fn co_register_class_object(
 pub fn co_revoke_class_object(
     mut state: ComShellState,
     dw_register: u32,
-) -> i32 needs { port_guest_mem.GuestMemSys, win32_rt_base.GuestIo } {
-    if state.destroyed || state.apartments.lookup(current_tid()).is_none() {
+) -> i32 {
+    if state.destroyed {
         return CO_E_NOTINITIALIZED
     }
     match revoke_class_object_entry(mut state, dw_register) {
@@ -586,7 +627,7 @@ pub fn co_get_class_object(
     if pv_reserved != 0 {
         return E_INVALIDARG
     }
-    if state.destroyed || state.apartments.lookup(current_tid()).is_none() {
+    if state.destroyed {
         return CO_E_NOTINITIALIZED
     }
     let .Some(entry) = lookup_class_object_for_context(state, clsid, dw_cls_context) else {
@@ -809,7 +850,22 @@ pub fn prop_variant_clear_with_hooks(
         return hr
     }
     let vt = guest_rd_u16(pvar) ?? VT_EMPTY
-    if vt != VT_UNKNOWN && vt != VT_DISPATCH {
+    if vt == VT_VERSIONED_STREAM {
+        let vs = guest_rd_u64(pvar + VARIANT_OFF_DATA) ?? 0
+        if vs != 0 && is_valid_guest_span(vs, 24) {
+            let inner = guest_rd_u64(vs + 16) ?? 0
+            if inner != 0 && !ComShellHooks.release_unknown(inner) {
+                return E_NOTIMPL
+            }
+        }
+        if vs != 0 { co_task_mem_free(mut state, vs) }
+        let _ = guest_zero(pvar, PROPVARIANT_SIZE)
+        return S_OK
+    }
+    if vt != VT_UNKNOWN && vt != VT_DISPATCH
+        && vt != VT_STREAM && vt != VT_STORAGE
+        && vt != VT_STREAMED_OBJECT && vt != VT_STORED_OBJECT
+    {
         return hr
     }
     let punk = guest_rd_u64(pvar + VARIANT_OFF_DATA) ?? 0
@@ -916,13 +972,29 @@ priv fn prop_variant_clear_depth(
         let _ = guest_zero(pvar, PROPVARIANT_SIZE)
         return S_OK
     }
-    if vt == VT_UNKNOWN || vt == VT_DISPATCH {
+    if vt == VT_UNKNOWN || vt == VT_DISPATCH
+        || vt == VT_STREAM || vt == VT_STORAGE
+        || vt == VT_STREAMED_OBJECT || vt == VT_STORED_OBJECT
+    {
         let punk = guest_rd_u64(pvar + VARIANT_OFF_DATA) ?? 0
         if punk == 0 {
             let _ = guest_zero(pvar, PROPVARIANT_SIZE)
             return S_OK
         }
         return E_NOTIMPL
+    }
+    if vt == VT_VERSIONED_STREAM {
+        let vs = guest_rd_u64(pvar + VARIANT_OFF_DATA) ?? 0
+        if vs == 0 {
+            let _ = guest_zero(pvar, PROPVARIANT_SIZE)
+            return S_OK
+        }
+        if is_valid_guest_span(vs, 24) && (guest_rd_u64(vs + 16) ?? 0) != 0 {
+            return E_NOTIMPL
+        }
+        co_task_mem_free(mut state, vs)
+        let _ = guest_zero(pvar, PROPVARIANT_SIZE)
+        return S_OK
     }
     let _ = guest_zero(pvar, PROPVARIANT_SIZE)
     STG_E_INVALIDPARAMETER
@@ -934,6 +1006,8 @@ priv fn prop_variant_clear_depth(
 
 /// `DRAGDROP_E_NOTREGISTERED` (`0x8004_0100`, `winerror.h`).
 pub const DRAGDROP_E_NOTREGISTERED: i32 = -0x7FFB_FF00
+/// `DRAGDROP_E_ALREADYREGISTERED` (`0x8004_0101`, `winerror.h`).
+pub const DRAGDROP_E_ALREADYREGISTERED: i32 = -0x7FFB_FEFF
 /// `DRAGDROP_E_INVALIDHWND` (`0x8004_0102`, `winerror.h`).
 pub const DRAGDROP_E_INVALIDHWND: i32 = -0x7FFB_FEFE
 /// `MEMCTX_TASK` (`1`, `wtypesbase.h`).
@@ -950,17 +1024,43 @@ pub const TYMED_GDI: u32 = 16
 pub const TYMED_MFPICT: u32 = 32
 pub const TYMED_ENHMF: u32 = 64
 
-/// `OleInitialize(pvReserved)` — initializes STA COM apartment on calling thread.
+/// Increment the per-thread OLE (`OleInitialize`) refcount and return the previous count.
+pub fn ole_inc_ref_for_thread(mut state: ComShellState, tid: u64) -> u64 {
+    let prev = state.ole_refs.lookup(tid) ?? 0u64
+    let next = if prev == std.u64.MAX { prev } else { prev + 1u64 }
+    state.ole_refs.insert(tid, next)
+    prev
+}
+
+/// Decrement the per-thread OLE refcount; returns `true` iff it dropped from `1` to `0`.
+pub fn ole_dec_ref_for_thread(mut state: ComShellState, tid: u64) -> bool {
+    let prev = state.ole_refs.lookup(tid) ?? 0u64
+    if prev == 0u64 { return false }
+    if prev == 1u64 {
+        let _ = state.ole_refs.remove(tid)
+        return true
+    }
+    state.ole_refs.insert(tid, prev - 1u64)
+    false
+}
+
+/// `OleInitialize(pvReserved)` — initializes STA COM apartment and tracks separate OLE refcount.
 pub fn ole_initialize(
     mut state: ComShellState,
     pv_reserved: u64,
 ) -> i32 needs { port_guest_mem.GuestMemSys, win32_rt_base.GuestIo } {
-    co_initialize(mut state, pv_reserved)
+    let tid = current_tid()
+    let hr = co_initialize_ex_for_thread(mut state, tid, pv_reserved, COINIT_APARTMENTTHREADED)
+    if hr < 0 { return hr }
+    if ole_inc_ref_for_thread(mut state, tid) == 0u64 { S_OK } else { S_FALSE }
 }
 
-/// `OleUninitialize()` — releases STA COM apartment on calling thread.
+/// `OleUninitialize()` — releases separate OLE refcount and STA COM apartment.
 pub fn ole_uninitialize(mut state: ComShellState) needs { port_guest_mem.GuestMemSys, win32_rt_base.GuestIo } {
-    co_uninitialize(mut state)
+    let tid = current_tid()
+    if ComShellState.ole_refcount_for_thread(state, tid) == 0u64 { return }
+    let _ = ole_dec_ref_for_thread(mut state, tid)
+    co_uninitialize_for_thread(mut state, tid)
 }
 
 /// `OleInitialize(pvReserved)` with `ComShellHooks`.
@@ -968,14 +1068,20 @@ pub fn ole_initialize_with_hooks(
     mut state: ComShellState,
     pv_reserved: u64,
 ) -> i32 needs { port_guest_mem.GuestMemSys, win32_rt_base.GuestIo, ComShellHooks } {
-    co_initialize_ex_with_hooks(mut state, pv_reserved, COINIT_APARTMENTTHREADED)
+    let tid = current_tid()
+    let hr = co_initialize_ex_for_thread_with_hooks(mut state, tid, pv_reserved, COINIT_APARTMENTTHREADED)
+    if hr < 0 { return hr }
+    if ole_inc_ref_for_thread(mut state, tid) == 0u64 { S_OK } else { S_FALSE }
 }
 
 /// `OleUninitialize()` with `ComShellHooks`.
 pub fn ole_uninitialize_with_hooks(
     mut state: ComShellState,
 ) needs { port_guest_mem.GuestMemSys, win32_rt_base.GuestIo, ComShellHooks } {
-    co_uninitialize_with_hooks(mut state)
+    let tid = current_tid()
+    if ComShellState.ole_refcount_for_thread(state, tid) == 0u64 { return }
+    let _ = ole_dec_ref_for_thread(mut state, tid)
+    co_uninitialize_for_thread_with_hooks(mut state, tid)
 }
 
 /// `CoLockObjectExternal(pUnk, fLock, fLastUnlockReleases)` — honest `E_NOTIMPL`

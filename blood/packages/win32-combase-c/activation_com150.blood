@@ -215,6 +215,57 @@ pub fn activation_registered_factory(
     if after == 0u64 { .Err(REGDB_E_CLASSNOTREG) } else { .Ok(after) }
 }
 
+/// Re-entrancy-safe `activation_registered_factory` releasing `CombaseCStateLease`
+/// across `ISurrogate::LoadDllServer` so the surrogate can call `CoRegisterClassObject`.
+pub fn activation_registered_factory_unlocked(
+    clsid: Guid,
+    context: u32,
+    local: bool,
+) -> Result<u64, i32> needs { port_guest_mem.GuestMemSys, CombaseCHost, CombaseCStateLease } {
+    let found = CombaseCHost.find_registered_class_object(clsid, context)
+    if found != 0u64 || !local || (context & CLSCTX_LOCAL_SERVER) == 0u32 {
+        return .Ok(found)
+    }
+    let tid = CombaseCHost.current_thread_id()
+    let surrogate_va: u64 = 0u64
+    let scratch: u64 = 0u64
+    let skip = false
+    if CombaseCStateLease.take() is .Some(st) {
+        surrogate_va = st.surrogate
+        let loading = st.activation_loading.get_cloned(tid) ?? false
+        if surrogate_va == 0u64 || loading || !CombaseCHost.has_dll_surrogate(clsid) {
+            skip = true
+        } else {
+            scratch = priv_alloc(mut st, 16u64)
+            if scratch != 0u64 {
+                guest_write_guid_raw(scratch, clsid)
+                st.activation_loading.insert(tid, true)
+            }
+        }
+        CombaseCStateLease.put(move st)
+    } else {
+        return .Ok(0u64)
+    }
+    if skip { return .Ok(0u64) }
+    if scratch == 0u64 { return .Err(E_OUTOFMEMORY) }
+    let target_res = com_method_hr(surrogate_va, 3u64)
+    let raw: Option<u64> = match target_res {
+        .Ok(target) => invoke_target_unlocked(target, [surrogate_va, scratch])
+        .Err(_) => .None
+    }
+    if CombaseCStateLease.take() is .Some(st2) {
+        let _ = st2.activation_loading.remove(tid)
+        priv_free(mut st2, scratch)
+        CombaseCStateLease.put(move st2)
+    }
+    if target_res is .Err(hr) { return .Err(hr) }
+    let .Some(rv) = raw else { return .Err(E_FAIL) }
+    let hr = (rv & 0xFFFF_FFFFu64).to_u32().cast_signed()
+    if hr < 0i32 { return .Err(hr) }
+    let after = CombaseCHost.find_registered_class_object(clsid, context)
+    if after == 0u64 { .Err(REGDB_E_CLASSNOTREG) } else { .Ok(after) }
+}
+
 /// Number of currently registered `IChannelHook` entries (for wiring/diagnostics).
 pub fn channel_hook_count(state: CombaseCState) -> u64 {
     state.channel_hooks.len()

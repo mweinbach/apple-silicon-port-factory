@@ -1170,7 +1170,19 @@ priv fn co_wait_for_multiple_handles_unlocked(
         }
         let .Some(cur) = ctrl_get_frame(st_w, tid, token) else {
             CombaseCStateLease.put(move st_w)
-            out_hr = E_UNEXPECTED
+            let apt_gone = CombaseCHost.current_apartment()
+            if apt_gone.kind != .Sta || apt_gone.id != apt_id {
+                let rem = if timeout == INFINITE {
+                    INFINITE
+                } else {
+                    let el = elapsed_ms_since(start_ms)
+                    if el >= timeout { 0u32 } else { timeout - el }
+                }
+                let r = CombaseCHost.wait_for_multiple_objects_ex(handles.view_of(), wait_all, rem, alertable)
+                out_hr = finish_wait(r, index_va, index_gen)
+            } else {
+                out_hr = E_UNEXPECTED
+            }
             break
         }
         let retired = ctrl_is_retired_or_wrong(st_w, tid, apt_id)
@@ -1250,6 +1262,38 @@ priv fn ro_report_failed_delegate_unlocked(
     .Handled(res_i32(hr))
 }
 
+/// Re-entrancy-safe `wait_uninitialize`: retires `CAptCallCtrl`, drops
+/// `InternalSTAInvoke` frames, and releases any `IMessageFilter` without
+/// holding `CombaseCStateLease`.
+pub fn wait_uninitialize_unlocked(
+    apt_kind: ApartmentKind,
+    apt_id: u64,
+) needs { port_guest_mem.GuestMemSys, CombaseCHost, CombaseCStateLease } {
+    let tid = CombaseCHost.current_thread_id()
+    let filter_to_rel: u64 = 0u64
+    if CombaseCStateLease.take() is .Some(st) {
+        sta_uninitialize(mut st, apt_kind, apt_id)
+        if st.call_ctrls.remove(tid) is .Some(ctrl) {
+            if ctrl.apt_kind == apt_kind && ctrl.apt_id == apt_id {
+                retire_ctrl(mut st, move ctrl, true)
+            } else {
+                st.call_ctrls.insert(tid, move ctrl)
+            }
+        }
+        if st.msg_filters.remove(tid) is .Some(entry) {
+            if entry.apt_kind == apt_kind && entry.apt_id == apt_id {
+                filter_to_rel = entry.filter_va
+            } else {
+                st.msg_filters.insert(tid, entry)
+            }
+        }
+        CombaseCStateLease.put(move st)
+    }
+    if filter_to_rel != 0u64 {
+        let _ = com_call_release_unlocked(filter_to_rel)
+    }
+}
+
 /// Dispatch callback-invoking `win32_combase_c` tokens with `CombaseCStateLease`.
 pub fn try_dispatch_unlocked(
     va: u64,
@@ -1312,6 +1356,12 @@ pub fn try_dispatch_unlocked(
     }
     if id == 23u32 {
         return internal_ole_modal_loop_block_fn_unlocked()
+    }
+    if id == 25u32 {
+        return internal_sta_invoke_unlocked(a.rcx, a.u32(1u64), a.r8, a.r9, a.arg(6u64))
+    }
+    if id == 88u32 {
+        return .Handled(res_i32(ro_capture_error_context_unlocked(a.i32(0u64))))
     }
     if id == 96u32 {
         return ro_report_failed_delegate_unlocked(a.rcx, a.rdx)

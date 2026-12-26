@@ -699,7 +699,7 @@ priv fn invoke_fn(mut state: CombaseCoreState, fn_va: u64, args: [u64]) -> Optio
     CombaseCoreHost.call_guest(fn_va, args)
 }
 
-priv fn com_call_qi(mut state: CombaseCoreState, obj_va: u64, iid: Guid) -> Result<u64, i32> needs {
+priv fn com_call_qi_raw(mut state: CombaseCoreState, obj_va: u64, iid: Guid) -> Result<(i32, u64), i32> needs {
     port_guest_mem.GuestMemSys, CombaseCoreHost
 } {
     let qi = com_read_slot(obj_va, 0u64)?
@@ -713,6 +713,13 @@ priv fn com_call_qi(mut state: CombaseCoreState, obj_va: u64, iid: Guid) -> Resu
     let .Some(raw) = res else { return .Err(E_NOTIMPL) }
     let hr = (raw & 0xFFFF_FFFFu64).to_u32().cast_signed()
     if hr < 0i32 { return .Err(hr) }
+    .Ok((hr, out_ptr))
+}
+
+priv fn com_call_qi(mut state: CombaseCoreState, obj_va: u64, iid: Guid) -> Result<u64, i32> needs {
+    port_guest_mem.GuestMemSys, CombaseCoreHost
+} {
+    let (_, out_ptr) = com_call_qi_raw(mut state, obj_va, iid)?
     if out_ptr == 0u64 { return .Err(E_NOINTERFACE) }
     .Ok(out_ptr)
 }
@@ -754,8 +761,12 @@ priv fn ensure_vtables(mut state: CombaseCoreState) -> bool needs { port_guest_m
     let tf_cf = alloc_scratch(mut state, 5u64 * 8u64)
     let at_unk = alloc_scratch(mut state, 3u64 * 8u64)
     let at_cf = alloc_scratch(mut state, 5u64 * 8u64)
+    let pvf = alloc_scratch(mut state, 7u64 * 8u64)
+    let pvs = alloc_scratch(mut state, 45u64 * 8u64)
+    let pv = alloc_scratch(mut state, 45u64 * 8u64)
     if obj_ctx == 0u64 || ctx_cb == 0u64 || rei == 0u64 || lei == 0u64
         || agile == 0u64 || tf == 0u64 || tf_cf == 0u64 || at_unk == 0u64 || at_cf == 0u64
+        || pvf == 0u64 || pvs == 0u64 || pv == 0u64
     {
         return false
     }
@@ -768,6 +779,9 @@ priv fn ensure_vtables(mut state: CombaseCoreState) -> bool needs { port_guest_m
     fill_vtbl(tf_cf, VT_TFCF_BASE, 5u64)
     fill_vtbl(at_unk, VT_ATPROXY_UNK_BASE, 3u64)
     fill_vtbl(at_cf, VT_ATPROXY_CF_BASE, 5u64)
+    fill_vtbl(pvf, VT_PVF_BASE, 7u64)
+    fill_vtbl(pvs, VT_PVS_BASE, 45u64)
+    fill_vtbl(pv, VT_PV_BASE, 45u64)
     state.vtables.obj_ctx = obj_ctx
     state.vtables.ctx_cb = ctx_cb
     state.vtables.rei = rei
@@ -777,6 +791,9 @@ priv fn ensure_vtables(mut state: CombaseCoreState) -> bool needs { port_guest_m
     state.vtables.tf_cf = tf_cf
     state.vtables.at_unk = at_unk
     state.vtables.at_cf = at_cf
+    state.vtables.pvf = pvf
+    state.vtables.pvs = pvs
+    state.vtables.pv = pv
     state.vtables.initialized = true
     true
 }

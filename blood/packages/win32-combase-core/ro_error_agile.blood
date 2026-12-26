@@ -33,19 +33,24 @@ priv fn format_default_error_desc(error: i32) -> Vec<u16> {
 }
 
 /// Create a live `IRestrictedErrorInfo` object (exposed for `win32_combase_c` wiring).
-pub fn create_restricted_error_info(
-    mut state: CombaseCoreState, error: i32, move message: Vec<u16>, lang_ex: u64
+/// Create a new `IRestrictedErrorInfo` with explicit description, restricted
+/// description, and optional capability SID strings.
+pub fn create_restricted_error_info_with_sid(
+    mut state: CombaseCoreState,
+    error: i32,
+    move desc_in: Vec<u16>,
+    move restricted_in: Vec<u16>,
+    move cap_sid: Vec<u16>,
+    lang_ex: u64,
 ) -> u64 needs { port_guest_mem.GuestMemSys, CombaseCoreHost } {
     if !ensure_vtables(mut state) { return 0u64 }
     if lang_ex != 0u64 {
         let _ = com_call_add_ref(mut state, lang_ex)
     }
-    let desc: Vec<u16> = if message.is_empty() {
+    let desc: Vec<u16> = if desc_in.is_empty() {
         format_default_error_desc(error)
     } else {
-        let copy: Vec<u16> = Vec.with_capacity(message.len())
-        for i in 0u64..message.len() { copy.push(message[i]) }
-        move copy
+        move desc_in
     }
     let va = alloc_scratch(mut state, 48u64)
     if va == 0u64 {
@@ -61,12 +66,25 @@ pub fn create_restricted_error_info(
         refs: 1u32
         error
         description: move desc
-        restricted_description: move message
-        capability_sid: Vec.new()
+        restricted_description: move restricted_in
+        capability_sid: move cap_sid
         reference: move reference
         lang_exception: lang_ex
     })
     va
+}
+
+pub fn create_restricted_error_info(
+    mut state: CombaseCoreState, error: i32, move message: Vec<u16>, lang_ex: u64
+) -> u64 needs { port_guest_mem.GuestMemSys, CombaseCoreHost } {
+    let desc: Vec<u16> = if message.is_empty() {
+        Vec.new()
+    } else {
+        let copy: Vec<u16> = Vec.with_capacity(message.len())
+        for i in 0u64..message.len() { copy.push(message[i]) }
+        move copy
+    }
+    create_restricted_error_info_with_sid(mut state, error, move desc, move message, Vec.new(), lang_ex)
 }
 
 /// True iff `va` is a live `IRestrictedErrorInfo` object owned by `state`.
@@ -80,6 +98,28 @@ pub fn restricted_error_code(state: CombaseCoreState, va: u64) -> Option<i32> {
         .Some(e.error)
     } else {
         .None
+    }
+}
+
+/// Return `(error, reference)` for a live `IRestrictedErrorInfo` object owned by `state`.
+pub fn restricted_error_record(state: CombaseCoreState, va: u64) -> Option<(i32, str)> {
+    if state.rei_objs.get_view(va) is .Some(e) {
+        .Some((e.error, utf16_to_str_lossy(e.reference.view_of())))
+    } else {
+        .None
+    }
+}
+
+/// Return `(va, error, reference)` for the calling thread's active restricted error object
+/// (with `va == 0` when none is set, and empty `reference` for foreign objects).
+pub fn thread_restricted_error_record(state: CombaseCoreState, tid: u32) -> (u64, i32, str) {
+    let ts = get_thread_state(state, tid)
+    let va = ts.restricted_error
+    if va == 0u64 { return (0u64, 0i32, "") }
+    if state.rei_objs.get_view(va) is .Some(e) {
+        (va, e.error, utf16_to_str_lossy(e.reference.view_of()))
+    } else {
+        (va, 0i32, "")
     }
 }
 

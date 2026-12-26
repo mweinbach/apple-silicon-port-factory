@@ -50,9 +50,23 @@ priv fn o32b_call_fn8_unlocked(
     }
     if vtable_slot_from_va_at(st.dispatch_base, st.dispatch_stride, fn_va) is .Some(vslot) {
         st.call_depth += 1u32
-        let res = dispatch_vtable_slot_args(mut st, vslot, a0, a1, a2, a3, a4, a5, a6, a7)
-        st.call_depth -= 1u32
         Ole32BStateLease.put(move st)
+        let ext = try_dispatch_ext_vslot_unlocked(vslot.to_u64(), a0, a1, a2, a3, a4)
+        let res: Option<u64> = match ext {
+            .Handled(v) => .Some(v)
+            .StateUnavailable => .None
+            .Fallback => if Ole32BStateLease.take() is .Some(st_i) {
+                let r = dispatch_vtable_slot_args(mut st_i, vslot, a0, a1, a2, a3, a4, a5, a6, a7)
+                Ole32BStateLease.put(move st_i)
+                r
+            } else {
+                .None
+            }
+        }
+        if Ole32BStateLease.take() is .Some(st_d) {
+            if st_d.call_depth > 0u32 { st_d.call_depth -= 1u32 }
+            Ole32BStateLease.put(move st_d)
+        }
         return res
     }
     st.call_depth += 1u32
@@ -650,12 +664,7 @@ priv fn ole_create_embedding_helper_unlocked(
         hr = dh_start_unlocked(id, true)
     }
     if hr >= 0i32 {
-        if Ole32BStateLease.take() is .Some(stq) {
-            hr = dh_inner_qi(mut stq, id, iid_va, out_va)
-            Ole32BStateLease.put(move stq)
-        } else {
-            hr = E_FAIL
-        }
+        hr = dh_inner_qi_unlocked(id, iid_va, out_va)
     }
     dh_inner_release_unlocked(id)
     .Handled(hr_ret(hr))
@@ -762,6 +771,12 @@ pub fn try_dispatch_unlocked(
     a: Win64Args,
 ) -> Ole32BUnlockedResult needs { port_guest_mem.GuestMemSys, Ole32BHost, Ole32BStateLease } {
     if export_id_from_va_at(base, stride, va) is .Some(id) {
+        if id == EXPORT_ID_OLE_CONVERT_ISTG_TO_OLESTM {
+            return ole_convert_istorage_to_olestream_unlocked(a.rcx, a.rdx)
+        }
+        if id == EXPORT_ID_OLE_CONVERT_ISTG_TO_OLESTM_EX {
+            return ole_convert_istorage_to_olestream_ex_unlocked(a)
+        }
         if id == EXPORT_ID_OLE_CREATE_DEFAULT_HANDLER {
             return ole_create_embedding_helper_unlocked(a.rcx, a.rdx, 0u32, 0u64, a.r8, a.r9)
         }
@@ -770,18 +785,28 @@ pub fn try_dispatch_unlocked(
                 a.rcx, a.rdx, a.u32(2u64), a.r9, a.arg(4u64), a.arg(5u64),
             )
         }
+        if id == EXPORT_ID_OLE_CREATE_LINK_EX {
+            return ole_create_link_ex_unlocked(.Moniker(a.rcx), a)
+        }
+        if id == EXPORT_ID_OLE_CREATE_LINK_FROM_DATA_EX {
+            return ole_create_link_ex_unlocked(.Transfer(a.rcx), a)
+        }
+        if id == EXPORT_ID_OLE_CREATE_LINK_TO_FILE_EX {
+            return ole_create_link_ex_unlocked(.File(a.rcx), a)
+        }
         return .Fallback
     }
     if vtable_slot_from_va_at(base, stride, va) is .Some(vslot_u32) {
         let s = vslot_u32.to_u64()
+        let ext = try_dispatch_ext_vslot_unlocked(s, a.rcx, a.rdx, a.r8, a.r9, a.arg(4u64))
+        match ext {
+            .Fallback => {}
+            other => return other
+        }
         return match s {
             x if x == VSLOT_GIT_REGISTER => git_register_unlocked(a.rcx, a.rdx, a.r8, a.r9)
             x if x == VSLOT_GIT_REVOKE => git_revoke_unlocked(a.rcx, a.rdx)
             x if x == VSLOT_GIT_GET => git_get_unlocked(a.rcx, a.rdx, a.r8, a.r9)
-            x if x == VSLOT_DH_RUN => dh_run_vslot_unlocked(a.rcx)
-            x if x == VSLOT_LK_DADVISE => lk_dadvise_unlocked(9u64, a.rcx, a.rdx, a.r8, a.r9, a.arg(4u64))
-            x if x == VSLOT_LK_DUNADVISE => lk_dadvise_unlocked(10u64, a.rcx, a.rdx, 0u64, 0u64, 0u64)
-            x if x == VSLOT_LK_ENUM_DADVISE => lk_dadvise_unlocked(11u64, a.rcx, a.rdx, 0u64, 0u64, 0u64)
             _ => .Fallback
         }
     }

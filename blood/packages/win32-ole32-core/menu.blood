@@ -196,6 +196,17 @@ pub fn ole_create_menu_descriptor(
     handle
 }
 
+/// Tear down calling thread's OLE menu hooks (invoked on final `OleUninitialize`).
+pub fn menu_uninitialize_thread(
+    mut s: Ole32CoreState,
+) needs { port_guest_mem.GuestMemSys, Ole32CoreHost } {
+    if s.destroyed { return }
+    let tid = current_tid()
+    if s.menu_hooks.remove(tid) is .Some(hooks) {
+        let _ = menu_detach(mut s, tid, hooks)
+    }
+}
+
 pub fn ole_destroy_menu_descriptor(
     mut s: Ole32CoreState,
     handle: u64,

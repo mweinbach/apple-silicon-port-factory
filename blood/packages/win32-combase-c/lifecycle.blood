@@ -182,6 +182,52 @@ pub fn lifecycle_notify(
     hr
 }
 
+/// Re-entrancy-safe `IInitializeSpy` notification releasing `CombaseCStateLease`
+/// across trace emission and guest spy callbacks.
+pub fn lifecycle_notify_unlocked(
+    slot: u64,
+    flags: u32,
+    refs: u32,
+    initial_hr: i32,
+) -> i32 needs { port_guest_mem.GuestMemSys, CombaseCHost, CombaseCStateLease } {
+    if slot < 3u64 || slot > 6u64 { return E_INVALIDARG }
+    let hr = initial_hr
+    let apt = CombaseCHost.current_apartment()
+    if slot == 4u64 && hr == S_FALSE && refs > 1u32 {
+        CombaseCHost.trace_coinitialize_reinit(flags, apt.model, hr)
+    }
+    let tid = CombaseCHost.current_thread_id()
+    let snapshot: Vec<SpyEntry> = []
+    if CombaseCStateLease.take() is .Some(st) {
+        if st.init_spies.get_view(tid) is .Some(list) {
+            for i in 0u64..list.len() { snapshot.push(list[i]) }
+        }
+        CombaseCStateLease.put(move st)
+    }
+    for entry in snapshot {
+        let active = if CombaseCStateLease.take() is .Some(st_c) {
+            let ok = spy_is_still_active(st_c, tid, entry.seq)
+            CombaseCStateLease.put(move st_c)
+            ok
+        } else {
+            false
+        }
+        if !active { continue }
+        let .Ok(fn_va) = com_method_hr(entry.object_va, slot) else { continue }
+        let status: Option<u64> = match slot {
+            3u64 => invoke_target_unlocked(fn_va, [entry.object_va, flags.to_u64(), refs.to_u64()])
+            4u64 => invoke_target_unlocked(fn_va, [entry.object_va, hr.cast_unsigned().to_u64(), flags.to_u64(), refs.to_u64()])
+            _ => invoke_target_unlocked(fn_va, [entry.object_va, refs.to_u64()])
+        }
+        if slot == 4u64 {
+            if status is .Some(val) {
+                hr = (val & 0xFFFF_FFFFu64).to_u32().cast_signed()
+            }
+        }
+    }
+    hr
+}
+
 /// `HRESULT WINAPI RoRegisterForApartmentShutdown(IApartmentShutdown *callbackObject, UINT64 *apartmentIdentifier, APARTMENT_SHUTDOWN_REGISTRATION_COOKIE *regCookie)`
 pub fn ro_register_for_apartment_shutdown(
     mut state: CombaseCState,

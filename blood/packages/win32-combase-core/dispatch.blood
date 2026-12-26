@@ -56,7 +56,7 @@ priv fn dispatch_band_0(
         41u32 => res_i32(co_switch_call_context(mut st, a.rcx, a.rdx)) // CoSwitchCallContext
         42u32 => res_i32(co_treat_as_class(a.rcx, a.rdx)) // CoTreatAsClass
         43u32 => res_i32(co_unmarshal_hresult(mut st, a.rcx, a.rdx)) // CoUnmarshalHresult
-        44u32 => res_i32(dll_get_activation_factory(a.rcx, a.rdx)) // DllGetActivationFactory
+        44u32 => res_i32(dll_get_activation_factory(mut st, a.rcx, a.rdx)) // DllGetActivationFactory
         45u32 => res_i32(enable_hook_object(mut st, a.i32(0u64), a.rdx)) // EnableHookObject
         46u32 => res_i32(free_prop_variant_array_worker(mut st, a.u32(0u64), a.rdx, a.i32(2u64))) // FreePropVariantArrayWorker
         47u32 => res_i32(get_func_descs(mut st, a.rcx, a.rdx)) // GetFuncDescs
@@ -199,6 +199,15 @@ priv fn dispatch_com_vtable(
     }
     if slot == VT_WPP_CALLBACK_SLOT {
         return res_u32(wpp_control_callback(mut st, a.u32(0u64), a.rdx, a.r8, a.r9))
+    }
+    if slot < VT_PVS_BASE {
+        return dispatch_pvf_slot(mut st, slot - VT_PVF_BASE, a)
+    }
+    if slot < VT_PV_BASE {
+        return dispatch_pvs_slot(mut st, slot - VT_PVS_BASE, a)
+    }
+    if slot < COM_VTABLE_COUNT {
+        return dispatch_pv_slot(mut st, slot - VT_PV_BASE, a)
     }
     .Unimplemented
 }

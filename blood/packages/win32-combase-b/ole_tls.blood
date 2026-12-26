@@ -104,6 +104,36 @@ pub fn ole_tls_refresh(
     }
 }
 
+/// Write `error_info` (`+0x008`) in the current thread's `TlsData` mirror without
+/// querying `SLOT_COMBASE_CORE`. When `err_va != 0` and `TEB.ReservedForOle` is
+/// still unset, lazily allocates and installs the `TlsData` block so out-of-band
+/// `RoOriginateError*` + `RoInspectThreadErrorInfo` callers see the pointer.
+pub fn ole_tls_set_error_info(
+    mut state: CombaseBState, err_va: u64
+) needs { port_guest_mem.GuestMemSys, CombaseBHost } {
+    let tid = current_tid()
+    let p = tls_own_valid(state, tid, true)
+    if p == 0u64 && err_va != 0u64 {
+        if CombaseBHost.teb_get_reserved_for_ole(true) == .Some(0u64) {
+            let blk = raw_heap_alloc(mut state, OLE_TLS_DATA_SIZE, true)
+            if blk != 0u64 {
+                let head = blk + TLS_OFF_SPIES
+                port_guest_mem.GuestMemSys.wr_u64(head, head)
+                port_guest_mem.GuestMemSys.wr_u64(head + 8u64, head)
+                state.tls_views.insert(tid, blk)
+                if !state.heap_ptrs.contains(blk) {
+                    let _ = state.tls_host_owned.insert(blk)
+                }
+                CombaseBHost.teb_set_reserved_for_ole(blk)
+                p = blk
+            }
+        }
+    }
+    if p != 0u64 {
+        port_guest_mem.GuestMemSys.wr_u64(p + TLS_OFF_ERROR_INFO, err_va)
+    }
+}
+
 /// Update `TlsData.sequence` (`+0x10`) for the current thread.
 pub fn ole_tls_record_sequence(
     state: CombaseBState, seq: u32

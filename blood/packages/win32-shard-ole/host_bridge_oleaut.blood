@@ -188,7 +188,18 @@ priv layer WaveOleaut32AHost(
         if p == 0u64 { return .None }
         defer wole_scratch_free(p)
         let need = wole_op_u32(port_wave_abi.WAVE_OP_LOADER_DLL_DIR, 6u64, [0u64, p, 0u64, 0u64, 0u64, 0u64], 0u32).to_u64()
-        if need == 0u64 || need > WOLE_MAX_STR_UNITS { return .None }
+        if need == 0u64 {
+            if filename.contains("\\") || filename.contains("/") {
+                if wole_call_exp(sh, "kernel32.dll", "GetFileAttributesW", [p]) is .Some(raw) {
+                    let attrs = (raw & 0xFFFF_FFFFu64).to_u32()
+                    if attrs != 0xFFFF_FFFFu32 && (attrs & 0x10u32) == 0u32 {
+                        return .Some(filename.clone())
+                    }
+                }
+            }
+            return .None
+        }
+        if need > WOLE_MAX_STR_UNITS { return .None }
         let dst = wole_scratch_alloc(need * 2u64)
         if dst == 0u64 { return .None }
         defer wole_scratch_free(dst)

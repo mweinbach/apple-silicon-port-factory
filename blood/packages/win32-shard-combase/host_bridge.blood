@@ -160,9 +160,35 @@ priv fn bridge_combase_core(
     port_guest_mem.GuestMemSys,
     port_wave_abi.WaveHostSys,
 } {
-    provide { WaveCombaseCoreHost(sh.share()) } {
+    let rep = provide { WaveCombaseCoreHost(sh.share()) } {
         dispatch_body_combase_core(mut st, req)
     }
+    if rep.status == port_wave_abi.WAVE_STATUS_CONTINUE {
+        if win32_combase_core.export_id_from_va(
+            win32_combase_core.DISPATCH_BASE,
+            win32_combase_core.DISPATCH_STRIDE,
+            req.va,
+        ) is .Some(id) {
+            if id == 49u32 || id == 117u32
+                || (id >= 127u32 && id <= 129u32)
+                || id == 134u32 || id == 135u32 || id == 137u32
+            {
+                let (err_va, err_hr, err_ref) = win32_combase_core.thread_restricted_error_record(st, wb_current_tid())
+                wb_w25_sync_restricted_error(sh, err_va, err_hr, err_ref)
+            }
+        } else if rep.rax == 0u64 {
+            let rei_rel = win32_combase_core.COM_VTABLE_BASE
+                + (win32_combase_core.VT_REI_BASE + 2u64) * win32_combase_core.DISPATCH_STRIDE
+            let lei_rel = win32_combase_core.COM_VTABLE_BASE
+                + (win32_combase_core.VT_LEI_BASE + 2u64) * win32_combase_core.DISPATCH_STRIDE
+            if req.va == rei_rel && req.rcx != 0u64 {
+                wb_w25_unregister_live_error(sh, SLOT_COMBASE_CORE, req.rcx)
+            } else if req.va == lei_rel && req.rcx >= 8u64 {
+                wb_w25_unregister_live_error(sh, SLOT_COMBASE_CORE, req.rcx - 8u64)
+            }
+        }
+    }
+    rep
 }
 
 priv fn try_bridge_unlocked_combase_b(
@@ -177,8 +203,13 @@ priv fn try_bridge_unlocked_combase_b(
     let res = provide { WaveCombaseBHost(sh.share()) } {
         win32_combase_b.try_dispatch_unlocked(req.va, a)
     }
+    let is_spy_reg = req.va == win32_combase_b.DISPATCH_BASE + 15u64 * win32_combase_b.DISPATCH_STRIDE
+        || req.va == win32_combase_b.DISPATCH_BASE + 17u64 * win32_combase_b.DISPATCH_STRIDE
     match res {
-        .Handled(.Return(v)) => .Replied(port_wave_abi.WaveCallReply.continue_rax(v.to_u64()))
+        .Handled(.Return(v)) => {
+            if is_spy_reg { wb_w25_sync_malloc_spy(sh) }
+            .Replied(port_wave_abi.WaveCallReply.continue_rax(v.to_u64()))
+        }
         .Handled(.Return64(v)) => .Replied(port_wave_abi.WaveCallReply.continue_rax(v))
         .Handled(.RaiseException { code, fallback_rax: _ }) => .Replied(port_wave_abi.WaveCallReply.raise_exception(code, 0u32, 0u32, 0u64, 0u64, 0u64, 0u64))
         .Handled(.Unimplemented) => .Replied(port_wave_abi.WaveCallReply.unhandled())
@@ -195,9 +226,15 @@ priv fn bridge_combase_b(
     port_guest_mem.GuestMemSys,
     port_wave_abi.WaveHostSys,
 } {
-    provide { WaveCombaseBHost(sh.share()) } {
+    let rep = provide { WaveCombaseBHost(sh.share()) } {
         dispatch_body_combase_b(mut st, req)
     }
+    if req.va == win32_combase_b.DISPATCH_BASE + 15u64 * win32_combase_b.DISPATCH_STRIDE
+        || req.va == win32_combase_b.DISPATCH_BASE + 17u64 * win32_combase_b.DISPATCH_STRIDE
+    {
+        wb_w25_publish_malloc_spy(win32_combase_b.has_malloc_spy(st))
+    }
+    rep
 }
 
 priv fn try_bridge_unlocked_combase_c(
@@ -208,6 +245,9 @@ priv fn try_bridge_unlocked_combase_c(
     port_wave_abi.WaveHostSys,
     win32_combase_c.CombaseCStateLease,
 } {
+    if wb_w25_try_internal_com_host(sh, req) is .Some(reply) {
+        return .Replied(move reply)
+    }
     let a = win32_combase_c.Win64Args.from_host_call(req.rcx, req.rdx, req.r8, req.r9, req.rsp)
     let res = provide { WaveCombaseCHost(sh.share()) } {
         win32_combase_c.try_dispatch_unlocked(req.va, a)
@@ -218,8 +258,10 @@ priv fn try_bridge_unlocked_combase_c(
                 if req.va == win32_combase_c.DISPATCH_BASE + 1u64 * win32_combase_c.DISPATCH_STRIDE && req.rcx != 0u64 {
                     wb_w25_publish_activation_filter(req.rcx)
                 } else if req.va == win32_combase_c.DISPATCH_BASE + 6u64 * win32_combase_c.DISPATCH_STRIDE {
+                    wb_w25_record_cls_epoch(false)
                     wb_w25_suspend_class_objects(false)
                 } else if req.va == win32_combase_c.DISPATCH_BASE + 8u64 * win32_combase_c.DISPATCH_STRIDE {
+                    wb_w25_record_cls_epoch(true)
                     wb_w25_suspend_class_objects(true)
                 }
             }
@@ -248,9 +290,11 @@ priv fn bridge_combase_c(
             wb_w25_publish_activation_filter(req.rcx)
         } else if req.va == win32_combase_c.DISPATCH_BASE + 6u64 * win32_combase_c.DISPATCH_STRIDE {
             win32_combase_c.on_class_objects_suspended(mut st, false)
+            wb_w25_record_cls_epoch(false)
             wb_w25_suspend_class_objects(false)
         } else if req.va == win32_combase_c.DISPATCH_BASE + 8u64 * win32_combase_c.DISPATCH_STRIDE {
             win32_combase_c.on_class_objects_suspended(mut st, true)
+            wb_w25_record_cls_epoch(true)
             wb_w25_suspend_class_objects(true)
         }
     }

@@ -1,0 +1,94 @@
+// SPDX-License-Identifier: MIT OR Apache-2.0
+/// Focused unit tests for Wave 25 W3-D `win32_combase_core` additions:
+/// `Windows.Foundation.PropertyValue` boxing, `restricted_error_record` /
+/// `thread_restricted_error_record`, and `com_read_slot_notimpl`.
+namespace win32_combase_core
+
+test "w25_combase_core_property_value_and_error_record" {
+    provide { port_guest_mem.GuestMemSys, CombaseCoreHost.Unavailable } {
+        let .Ok(st) = (try CombaseCoreState.new()) else {
+            assert false
+            return
+        }
+        assert restricted_error_record(st, 0u64).is_none()
+        let (eva, ehr, eref) = thread_restricted_error_record(st, 1u32)
+        assert eva == 0u64 && ehr == 0i32 && eref.is_empty()
+
+        let sc = alloc_scratch(mut st, 192u64)
+        assert sc != 0u64
+        let .Ok(pvs) = pv_factory_create_for_iid(mut st, IID_IPROPERTY_VALUE_STATICS) else {
+            st.destroy()
+            assert false
+            return
+        }
+        assert pvs != 0u64
+
+        assert dispatch_pvs_slot(mut st, 10u64, Win64Args.from_regs(pvs, 0xFFFF_FEA7u64, sc + 8u64, 0u64, 0u64)) is .Return(0u32)
+        let pv = guest_rd_u64(sc + 8u64) ?? 0u64
+        assert pv != 0u64
+        assert dispatch_pv_slot(mut st, 6u64, Win64Args.from_regs(pv, sc + 16u64, 0u64, 0u64, 0u64)) is .Return(0u32)
+        assert (guest_rd_u32(sc + 16u64) ?? 0u32) == 4u32
+        assert dispatch_pv_slot(mut st, 7u64, Win64Args.from_regs(pv, sc + 20u64, 0u64, 0u64, 0u64)) is .Return(0u32)
+        assert port_guest_mem.GuestMemSys.rd_u8(sc + 20u64) == 1u8
+        assert dispatch_pv_slot(mut st, 11u64, Win64Args.from_regs(pv, sc + 24u64, 0u64, 0u64, 0u64)) is .Return(0u32)
+        assert (guest_rd_u32(sc + 24u64) ?? 0u32).cast_signed() == -345i32
+        match dispatch_pv_slot(mut st, 19u64, Win64Args.from_regs(pv, sc + 32u64, 0u64, 0u64, 0u64)) {
+            .Return(v) => assert v.cast_signed() == PV_TYPE_E_TYPEMISMATCH
+            _ => assert false
+        }
+        assert dispatch_pv_slot(mut st, 2u64, Win64Args.from_regs(pv, 0u64, 0u64, 0u64, 0u64)) is .Return(0u32)
+
+        // Single/Double return honest E_NOTIMPL without XMM1 in Win64Args.
+        match dispatch_pvs_slot(mut st, 14u64, Win64Args.from_regs(pvs, 0u64, sc + 8u64, 0u64, 0u64)) {
+            .Return(v) => assert v.cast_signed() == E_NOTIMPL
+            _ => assert false
+        }
+
+        // String boxing with embedded NUL ("x\0y").
+        let src = sc + 40u64
+        let _ = guest_wr_u16(src, 0x0078u16)
+        let _ = guest_wr_u16(src + 2u64, 0x0000u16)
+        let _ = guest_wr_u16(src + 4u64, 0x0079u16)
+        let .Ok(hs) = hstring_create_from_guest(mut st, src, 3u32) else {
+            st.destroy()
+            assert false
+            return
+        }
+        assert dispatch_pvs_slot(mut st, 18u64, Win64Args.from_regs(pvs, hs, sc + 48u64, 0u64, 0u64)) is .Return(0u32)
+        let pvs_obj = guest_rd_u64(sc + 48u64) ?? 0u64
+        assert pvs_obj != 0u64
+        assert dispatch_pv_slot(mut st, 19u64, Win64Args.from_regs(pvs_obj, sc + 56u64, 0u64, 0u64, 0u64)) is .Return(0u32)
+        let hs_out = guest_rd_u64(sc + 56u64) ?? 0u64
+        assert hs_out != 0u64
+        let _ = hstring_delete(mut st, hs_out)
+        let _ = hstring_delete(mut st, hs)
+        assert dispatch_pv_slot(mut st, 2u64, Win64Args.from_regs(pvs_obj, 0u64, 0u64, 0u64, 0u64)) is .Return(0u32)
+
+        // UInt8Array boxing.
+        let arr = sc + 64u64
+        port_guest_mem.GuestMemSys.wr_u8(arr, 11u8)
+        port_guest_mem.GuestMemSys.wr_u8(arr + 1u64, 22u8)
+        assert dispatch_pvs_slot(mut st, 26u64, Win64Args.from_regs(pvs, 2u64, arr, sc + 72u64, 0u64)) is .Return(0u32)
+        let pva = guest_rd_u64(sc + 72u64) ?? 0u64
+        assert pva != 0u64
+        assert dispatch_pv_slot(mut st, 26u64, Win64Args.from_regs(pva, sc + 80u64, sc + 88u64, 0u64, 0u64)) is .Return(0u32)
+        assert (guest_rd_u32(sc + 80u64) ?? 0u32) == 2u32
+        let copy_va = guest_rd_u64(sc + 88u64) ?? 0u64
+        assert copy_va != 0u64 && port_guest_mem.GuestMemSys.rd_u8(copy_va) == 11u8 && port_guest_mem.GuestMemSys.rd_u8(copy_va + 1u64) == 22u8
+        free_scratch(mut st, copy_va)
+        assert dispatch_pv_slot(mut st, 2u64, Win64Args.from_regs(pva, 0u64, 0u64, 0u64, 0u64)) is .Return(0u32)
+
+        // Null vtable slot returns E_NOTIMPL via com_read_slot_notimpl.
+        let vtbl = sc + 96u64
+        let obj = sc + 160u64
+        let _ = guest_wr_u64(vtbl + 24u64, 0u64)
+        let _ = guest_wr_u64(obj, vtbl)
+        match com_read_slot_notimpl(obj, 3u64) {
+            .Err(hr) => assert hr == E_NOTIMPL
+            .Ok(_) => assert false
+        }
+
+        assert dispatch_pvs_slot(mut st, 2u64, Win64Args.from_regs(pvs, 0u64, 0u64, 0u64, 0u64)) is .Return(0u32)
+        st.destroy()
+    }
+}

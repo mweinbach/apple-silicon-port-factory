@@ -169,10 +169,10 @@ priv layer WaveCombaseBHost(
     }
 
     fn ole32_thread_snapshot() -> win32_combase_b.OleThreadSnapshot {
-        match wb_co_query_apt() {
-            .Some((init, is_mta, refs)) if init => win32_combase_b.OleThreadSnapshot {
+        match wb_co_query_apt_ex() {
+            .Some((init, is_mta, refs, ole_refs, _)) if init => win32_combase_b.OleThreadSnapshot {
                 com_refs: refs
-                ole_refs: 0u32
+                ole_refs
                 model: if is_mta { WB_OLETLS_MULTITHREADED } else { WB_OLETLS_APARTMENTTHREADED }
                 state: 0u64
             }
@@ -275,13 +275,13 @@ priv layer WaveCombaseBHost(
     }
 
     fn teb_get_reserved_for_ole(_create: bool) -> Option<u64> {
-        let teb = win32_rt_base.tls_get_teb()
+        let teb = wb_current_teb()
         if teb == 0u64 { return .None }
         (try port_guest_mem.probe_ld64(teb + WB_TEB_RESERVED_FOR_OLE)).ok()
     }
 
     fn teb_set_reserved_for_ole(val: u64) {
-        let teb = win32_rt_base.tls_get_teb()
+        let teb = wb_current_teb()
         if teb != 0u64 && wb_probe_span(teb + WB_TEB_RESERVED_FOR_OLE, 8u64, true) {
             port_guest_mem.GuestMemSys.wr_u64(teb + WB_TEB_RESERVED_FOR_OLE, val)
         }
@@ -343,26 +343,41 @@ priv layer WaveCombaseBHost(
         0u32
     }
 
-    fn install_restricted_error_info(hr: i32, desc: [u16], restricted: [u16], _sid: [u16]) -> i32 {
-        let msg = if !restricted.is_empty() { wb_clone_u16s(restricted) } else { wb_clone_u16s(desc) }
+    fn install_restricted_error_info(hr: i32, desc: [u16], restricted: [u16], sid: [u16]) -> i32 {
+        let desc_v = wb_clone_u16s(desc)
+        let restricted_v = wb_clone_u16s(restricted)
+        let sid_v = wb_clone_u16s(sid)
         let timeout = wb_claim_timeout(SLOT_COMBASE_B, SLOT_COMBASE_CORE)
-        let info: u64 = provide { WaveCombaseCoreHost(sh.share()) } {
+        let (info, ref_str): (u64, str) = provide { WaveCombaseCoreHost(sh.share()) } {
             sh.with { tbl =>
             match tbl.claim<Vec<win32_combase_core.CombaseCoreState>>(SLOT_COMBASE_CORE, timeout) {
                 .Claimed { lease, value } => {
-                    let p = if wb_ensure_combase_core_ready(mut value) {
-                        win32_combase_core.create_restricted_error_info(mut value[0u64], hr, msg.clone(), 0u64)
+                    let res_pair: (u64, str) = if wb_ensure_combase_core_ready(mut value) {
+                        let p = win32_combase_core.create_restricted_error_info_with_sid(
+                            mut value[0u64],
+                            hr,
+                            desc_v.clone(),
+                            restricted_v.clone(),
+                            sid_v.clone(),
+                            0u64,
+                        )
+                        let rs = match win32_combase_core.restricted_error_record(value[0u64], p) {
+                            .Some((_, r)) => r
+                            .None => ""
+                        }
+                        (p, rs)
                     } else {
-                        0u64
+                        (0u64, "")
                     }
                     tbl.release<Vec<win32_combase_core.CombaseCoreState>>(SLOT_COMBASE_CORE, move lease, move value)
-                    p
+                    res_pair
                 }
-                .Reentrant | .Contended | .Invalid => 0u64
+                .Reentrant | .Contended | .Invalid => (0u64, "")
             }
         }
         }
         if info == 0u64 { return WB_E_NOTIMPL }
+        wb_w25_register_live_error(sh, SLOT_COMBASE_B, info, hr, ref_str)
         let args: [u64; 1] = [info]
         let set_hr = match wb_combase_core_call(sh, SLOT_COMBASE_B, "SetRestrictedErrorInfo", args) {
             .Some(v) => wb_i32_lo(v)

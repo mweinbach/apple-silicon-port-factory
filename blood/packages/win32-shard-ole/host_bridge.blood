@@ -121,6 +121,58 @@ priv fn bridge_t3_com_atl_2(
     }
 }
 
+priv fn wole_w25_try_internal_host(
+    sh: std.sync.Shared<port_wave_abi.ShardPkgTable>,
+    req: port_wave_abi.WaveCallReq,
+) -> Option<port_wave_abi.WaveCallReply> needs {
+    port_guest_mem.GuestMemSys,
+    port_wave_abi.WaveHostSys,
+    win32_ole32_core.Ole32CoreStateLease,
+} {
+    if !win32_ole32_core.is_internal_host_va(req.va) { return .None }
+    if wole_shared_remove(WOLE_KIND_W25_HOST_GATE, wole_w25_cur_tid()).is_none() {
+        return .Some(port_wave_abi.WaveCallReply.unhandled())
+    }
+    let op = (req.va - win32_ole32_core.INTERNAL_HOST_BASE) / 16u64
+    match op {
+        0u64 => {
+            provide { WaveOle32CoreHost(sh.share()) } {
+                if win32_ole32_core.Ole32CoreStateLease.take() is .Some(st) {
+                    win32_ole32_core.clipboard_uninitialize_thread(mut st)
+                    win32_ole32_core.menu_uninitialize_thread(mut st)
+                    win32_ole32_core.Ole32CoreStateLease.put(move st)
+                }
+            }
+            .Some(port_wave_abi.WaveCallReply.continue_rax(0u64))
+        }
+        1u64 => {
+            provide { WaveOle32BHost(sh.share()) } {
+                sh.with { tbl =>
+                    if tbl.claim<Vec<win32_ole32_b.Ole32BState>>(SLOT_OLE32_B, 5_000_000_000u64) is .Claimed { lease, value } {
+                        if !value.is_empty() {
+                            win32_ole32_b.uninitialize_apartment_ex(mut value[0u64], req.rcx, req.rdx != 0u64)
+                        }
+                        tbl.release<Vec<win32_ole32_b.Ole32BState>>(SLOT_OLE32_B, move lease, move value)
+                    }
+                }
+            }
+            .Some(port_wave_abi.WaveCallReply.continue_rax(0u64))
+        }
+        2u64 => {
+            sh.with { tbl =>
+                if tbl.claim<Vec<win32_ole32_b.Ole32BState>>(SLOT_OLE32_B, 5_000_000_000u64) is .Claimed { lease, value } {
+                    if !value.is_empty() {
+                        win32_ole32_b.ole98_clear_hook_dll(mut value[0u64])
+                    }
+                    tbl.release<Vec<win32_ole32_b.Ole32BState>>(SLOT_OLE32_B, move lease, move value)
+                }
+            }
+            .Some(port_wave_abi.WaveCallReply.continue_rax(0u64))
+        }
+        _ => .Some(port_wave_abi.WaveCallReply.unhandled())
+    }
+}
+
 priv fn try_bridge_unlocked_ole32_core(
     sh: std.sync.Shared<port_wave_abi.ShardPkgTable>,
     req: port_wave_abi.WaveCallReq,
@@ -129,6 +181,9 @@ priv fn try_bridge_unlocked_ole32_core(
     port_wave_abi.WaveHostSys,
     win32_ole32_core.Ole32CoreStateLease,
 } {
+    if wole_w25_try_internal_host(sh, req) is .Some(reply) {
+        return .Replied(move reply)
+    }
     let a = win32_ole32_core.Win64Args.from_host_call(req.rcx, req.rdx, req.r8, req.r9, req.rsp)
     let res = provide { WaveOle32CoreHost(sh.share()) } {
         win32_ole32_core.try_dispatch_unlocked(req.va, a)

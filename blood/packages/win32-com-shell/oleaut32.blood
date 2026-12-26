@@ -176,6 +176,21 @@ pub fn sys_realloc_string(
     1
 }
 
+/// Free `bstr` if it was allocated on `state.heap`, returning `true` when claimed.
+pub fn sys_try_free_owned_bstr(
+    mut state: ComShellState,
+    bstr: u64,
+) -> bool needs { port_guest_mem.GuestMemSys } {
+    if bstr == 0 || bstr < BSTR_HEADER_SIZE || state.destroyed {
+        return false
+    }
+    if !state.bstr_ptrs.remove(bstr) {
+        return false
+    }
+    let _ = (try state.heap.free(bstr - BSTR_HEADER_SIZE)).is_ok()
+    true
+}
+
 /// `SysFreeString(bstrString)` — `0` (`NULL`) and unrecognized pointers are safe no-ops.
 pub fn sys_free_string(
     mut state: ComShellState,

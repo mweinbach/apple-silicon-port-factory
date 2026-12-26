@@ -257,11 +257,15 @@ priv fn member_get(mut st: Win32T3ComAtl1State, m: PropMember) -> Result<[u8; 24
     if persist_check(m.data, m.size, false) is .Err(e) { return .Err(e) }
     if m.vt == VT_DISPATCH || m.vt == VT_UNKNOWN {
         let obj = rd_u64(m.data)
+        let v = pvar_new(m.vt)
         if obj != 0u64 {
             if com_method_va(st, obj, 1u64).is_err() || com_method_va(st, obj, 2u64).is_err() {
                 return .Err(E_POINTER)
             }
+            let _ = com_add_ref(mut st, obj)
+            std.bytes.store_u64_le_slice(mut v, 8u64, obj)
         }
+        return .Ok(v)
     }
     if m.vt == VT_BOOL && m.size != 2u64 {
         let nz = if m.size == 1u64 { rd_u8(m.data) != 0u8 } else { rd_i32(m.data) != 0i32 }

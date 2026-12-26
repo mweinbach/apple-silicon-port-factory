@@ -1,0 +1,593 @@
+// SPDX-License-Identifier: MIT OR Apache-2.0
+/// Clean-room `Windows.Foundation.PropertyValue` activation factory
+/// (`IActivationFactory` + `IPropertyValueStatics`) and `IPropertyValue`
+/// boxing implementation for `win32_combase_core` (slot `0x16`).
+namespace win32_combase_core
+
+priv const IID_IINSPECTABLE: Guid = Guid {
+    d1: 0xAF86_E2E0u32, d2: 0xB12Du16, d3: 0x4C6Au16,
+    d4: [0x9Cu8, 0x5Au8, 0xD7u8, 0xAAu8, 0x65u8, 0x10u8, 0x1Eu8, 0x90u8]
+}
+priv const IID_IPROPERTY_VALUE: Guid = Guid {
+    d1: 0x4BD6_82DDu32, d2: 0x7554u16, d3: 0x40E9u16,
+    d4: [0x9Au8, 0x9Bu8, 0x82u8, 0x65u8, 0x4Eu8, 0xDEu8, 0x7Eu8, 0x62u8]
+}
+priv const IID_IPROPERTY_VALUE_STATICS: Guid = Guid {
+    d1: 0x629B_DBC8u32, d2: 0xD932u16, d3: 0x4FF4u16,
+    d4: [0x96u8, 0xB9u8, 0x8Du8, 0x96u8, 0xC5u8, 0xC1u8, 0xE8u8, 0x58u8]
+}
+priv const PV_TYPE_E_TYPEMISMATCH: i32 = -0x7FFD_7360i32 // 0x8002_8CA0
+priv const PV_CLASS_NAME: str = "Windows.Foundation.PropertyValue"
+priv const PV_MAX_ARRAY_BYTES: u64 = 16u64 * 1024u64 * 1024u64
+
+priv struct PropValEntry {
+    refs: u32
+    prop_type: u32
+    raw: Vec<u8>
+    hstr: u64
+    hstrs: Vec<u64>
+    array_len: u32
+}
+
+priv fn pv_task_alloc(mut state: CombaseCoreState, bytes: u64) -> u64 needs {
+    port_guest_mem.GuestMemSys, CombaseCoreHost
+} {
+    match CombaseCoreHost.co_task_mem_alloc(bytes) {
+        .Handled(p) => p
+        .Unavailable => alloc_scratch(mut state, bytes)
+    }
+}
+
+priv fn pv_write_iids(
+    mut state: CombaseCoreState,
+    count_va: u64,
+    iids_va: u64,
+    list: [Guid],
+) -> i32 needs { port_guest_mem.GuestMemSys, CombaseCoreHost } {
+    if count_va == 0u64 || iids_va == 0u64
+        || !is_accessible(count_va, 4u64, true)
+        || !is_accessible(iids_va, 8u64, true)
+    {
+        return E_POINTER
+    }
+    let n = list.len()
+    let buf = if n > 0u64 { pv_task_alloc(mut state, n * 16u64) } else { 0u64 }
+    if n > 0u64 && buf == 0u64 {
+        let _ = guest_wr_u32(count_va, 0u32)
+        let _ = guest_wr_u64(iids_va, 0u64)
+        return E_OUTOFMEMORY
+    }
+    for i in 0u64..n {
+        let _ = guest_write_guid(buf + i * 16u64, list[i])
+    }
+    let _ = guest_wr_u32(count_va, n.to_u32())
+    let _ = guest_wr_u64(iids_va, buf)
+    S_OK
+}
+
+priv fn pv_get_runtime_class_name(mut state: CombaseCoreState, out_va: u64) -> i32 needs {
+    port_guest_mem.GuestMemSys, CombaseCoreHost
+} {
+    if out_va == 0u64 || !is_accessible(out_va, 8u64, true) { return E_POINTER }
+    let _ = guest_wr_u64(out_va, 0u64)
+    let units = str_to_utf16(PV_CLASS_NAME)
+    match hstring_create_from_units(mut state, units.view_of()) {
+        .Ok(h) => {
+            let _ = guest_wr_u64(out_va, h)
+            S_OK
+        }
+        .Err(hr) => hr
+    }
+}
+
+priv fn pv_get_trust_level(out_va: u64) -> i32 needs { port_guest_mem.GuestMemSys, CombaseCoreHost } {
+    if out_va == 0u64 || !is_accessible(out_va, 4u64, true) { return E_POINTER }
+    let _ = guest_wr_u32(out_va, 0u32)
+    S_OK
+}
+
+priv fn pv_factory_create_for_iid(
+    mut state: CombaseCoreState,
+    iid: Guid,
+) -> Result<u64, i32> needs { port_guest_mem.GuestMemSys } {
+    let want_statics = iid == IID_IPROPERTY_VALUE_STATICS
+    let want_af = iid == IID_IUNKNOWN || iid == IID_IINSPECTABLE
+        || iid == IID_IACTIVATION_FACTORY || iid == IID_IAGILE_OBJECT
+    if !want_af && !want_statics { return .Err(E_NOINTERFACE) }
+    if !ensure_vtables(mut state) { return .Err(E_OUTOFMEMORY) }
+    let base = alloc_scratch(mut state, 24u64)
+    if base == 0u64 { return .Err(E_OUTOFMEMORY) }
+    let _ = guest_wr_u64(base, state.vtables.pvf)
+    let _ = guest_wr_u64(base + 8u64, state.vtables.pvs)
+    let _ = guest_wr_u32(base + 16u64, 1u32)
+    state.pv_factories.insert(base, 1u32)
+    .Ok(if want_statics { base + 8u64 } else { base })
+}
+
+priv fn pv_factory_add_ref(mut state: CombaseCoreState, base: u64) -> u32 needs {
+    port_guest_mem.GuestMemSys
+} {
+    if state.pv_factories.remove(base) is .Some(rc) {
+        let nr = wrap_add32(rc, 1u32)
+        state.pv_factories.insert(base, nr)
+        let _ = guest_wr_u32(base + 16u64, nr)
+        return nr
+    }
+    0u32
+}
+
+priv fn pv_factory_release(mut state: CombaseCoreState, base: u64) -> u32 needs {
+    port_guest_mem.GuestMemSys
+} {
+    if state.pv_factories.remove(base) is .Some(rc) {
+        if rc > 1u32 {
+            let nr = rc - 1u32
+            state.pv_factories.insert(base, nr)
+            let _ = guest_wr_u32(base + 16u64, nr)
+            return nr
+        }
+        free_scratch(mut state, base)
+    }
+    0u32
+}
+
+priv fn pv_factory_qi(
+    mut state: CombaseCoreState,
+    base: u64,
+    riid_va: u64,
+    ppv_va: u64,
+) -> i32 needs { port_guest_mem.GuestMemSys, CombaseCoreHost } {
+    if ppv_va == 0u64 || !is_accessible(ppv_va, 8u64, true) { return E_POINTER }
+    let _ = guest_wr_u64(ppv_va, 0u64)
+    let .Some(iid) = guest_read_guid_checked(riid_va) else { return E_POINTER }
+    if !state.pv_factories.contains(base) { return E_INVALIDARG }
+    if iid == IID_IUNKNOWN || iid == IID_IINSPECTABLE
+        || iid == IID_IACTIVATION_FACTORY || iid == IID_IAGILE_OBJECT
+    {
+        let _ = pv_factory_add_ref(mut state, base)
+        let _ = guest_wr_u64(ppv_va, base)
+        return S_OK
+    }
+    if iid == IID_IPROPERTY_VALUE_STATICS {
+        let _ = pv_factory_add_ref(mut state, base)
+        let _ = guest_wr_u64(ppv_va, base + 8u64)
+        return S_OK
+    }
+    E_NOINTERFACE
+}
+
+priv fn pv_alloc_entry(
+    mut state: CombaseCoreState,
+    out_va: u64,
+    prop_type: u32,
+    move raw: Vec<u8>,
+    hstr: u64,
+    move hstrs: Vec<u64>,
+    array_len: u32,
+) -> i32 needs { port_guest_mem.GuestMemSys, CombaseCoreHost } {
+    if out_va == 0u64 || !is_accessible(out_va, 8u64, true) { return E_POINTER }
+    let _ = guest_wr_u64(out_va, 0u64)
+    if !ensure_vtables(mut state) { return E_OUTOFMEMORY }
+    let va = alloc_scratch(mut state, 16u64)
+    if va == 0u64 { return E_OUTOFMEMORY }
+    let _ = guest_wr_u64(va, state.vtables.pv)
+    let _ = guest_wr_u32(va + 8u64, 1u32)
+    state.pv_objs.insert(va, PropValEntry {
+        refs: 1u32, prop_type, raw: move raw, hstr, hstrs: move hstrs, array_len,
+    })
+    let _ = guest_wr_u64(out_va, va)
+    S_OK
+}
+
+priv fn pv_create_scalar_u64(
+    mut state: CombaseCoreState,
+    prop_type: u32,
+    val: u64,
+    nbytes: u64,
+    out_va: u64,
+) -> i32 needs { port_guest_mem.GuestMemSys, CombaseCoreHost } {
+    let raw: Vec<u8> = Vec.with_capacity(nbytes)
+    for i in 0u64..nbytes {
+        raw.push(((val >> (i * 8u64).to_u32()) & 0xFFu64).to_u8())
+    }
+    pv_alloc_entry(mut state, out_va, prop_type, move raw, 0u64, Vec.new(), 0u32)
+}
+
+priv fn pv_create_scalar_ptr(
+    mut state: CombaseCoreState,
+    prop_type: u32,
+    src_va: u64,
+    nbytes: u64,
+    out_va: u64,
+) -> i32 needs { port_guest_mem.GuestMemSys, CombaseCoreHost } {
+    if out_va == 0u64 || !is_accessible(out_va, 8u64, true) { return E_POINTER }
+    let _ = guest_wr_u64(out_va, 0u64)
+    if src_va == 0u64 || !is_accessible(src_va, nbytes, false) { return E_POINTER }
+    let raw: Vec<u8> = Vec.with_capacity(nbytes)
+    for i in 0u64..nbytes {
+        raw.push(port_guest_mem.GuestMemSys.rd_u8(src_va + i))
+    }
+    pv_alloc_entry(mut state, out_va, prop_type, move raw, 0u64, Vec.new(), 0u32)
+}
+
+priv fn pv_create_string(
+    mut state: CombaseCoreState,
+    hstr: u64,
+    out_va: u64,
+) -> i32 needs { port_guest_mem.GuestMemSys, CombaseCoreHost } {
+    if out_va == 0u64 || !is_accessible(out_va, 8u64, true) { return E_POINTER }
+    let _ = guest_wr_u64(out_va, 0u64)
+    let dup = if hstr == 0u64 {
+        0u64
+    } else {
+        match hstring_duplicate(mut state, hstr) {
+            .Ok(h) => h
+            .Err(hr) => return hr
+        }
+    }
+    let hr = pv_alloc_entry(mut state, out_va, 12u32, Vec.new(), dup, Vec.new(), 0u32)
+    if hr < 0i32 && dup != 0u64 {
+        let _ = hstring_delete(mut state, dup)
+    }
+    hr
+}
+
+priv fn pv_create_flat_array(
+    mut state: CombaseCoreState,
+    prop_type: u32,
+    elem_sz: u64,
+    len: u32,
+    src_va: u64,
+    out_va: u64,
+) -> i32 needs { port_guest_mem.GuestMemSys, CombaseCoreHost } {
+    if out_va == 0u64 || !is_accessible(out_va, 8u64, true) { return E_POINTER }
+    let _ = guest_wr_u64(out_va, 0u64)
+    let n = len.to_u64()
+    if n > PV_MAX_ARRAY_BYTES / elem_sz { return E_OUTOFMEMORY }
+    let total = n * elem_sz
+    if total > 0u64 && (src_va == 0u64 || !is_accessible(src_va, total, false)) { return E_POINTER }
+    let raw: Vec<u8> = Vec.with_capacity(total)
+    for i in 0u64..total {
+        raw.push(port_guest_mem.GuestMemSys.rd_u8(src_va + i))
+    }
+    pv_alloc_entry(mut state, out_va, prop_type, move raw, 0u64, Vec.new(), len)
+}
+
+priv fn pv_create_string_array(
+    mut state: CombaseCoreState,
+    len: u32,
+    src_va: u64,
+    out_va: u64,
+) -> i32 needs { port_guest_mem.GuestMemSys, CombaseCoreHost } {
+    if out_va == 0u64 || !is_accessible(out_va, 8u64, true) { return E_POINTER }
+    let _ = guest_wr_u64(out_va, 0u64)
+    let n = len.to_u64()
+    if n > PV_MAX_ARRAY_BYTES / 8u64 { return E_OUTOFMEMORY }
+    if n > 0u64 && (src_va == 0u64 || !is_accessible(src_va, n * 8u64, false)) { return E_POINTER }
+    let items: Vec<u64> = Vec.with_capacity(n)
+    for i in 0u64..n {
+        let h = port_guest_mem.GuestMemSys.rd_u64(src_va + i * 8u64)
+        let dup = if h == 0u64 {
+            0u64
+        } else {
+            match hstring_duplicate(mut state, h) {
+                .Ok(d) => d
+                .Err(hr) => {
+                    for k in 0u64..items.len() {
+                        if items[k] != 0u64 { let _ = hstring_delete(mut state, items[k]) }
+                    }
+                    return hr
+                }
+            }
+        }
+        items.push(dup)
+    }
+    pv_alloc_entry(mut state, out_va, 1036u32, Vec.new(), 0u64, move items, len)
+}
+
+priv fn dispatch_pvf_slot(
+    mut state: CombaseCoreState, slot: u64, a: Win64Args
+) -> CombaseCoreOutcome needs { port_guest_mem.GuestMemSys, CombaseCoreHost } {
+    let base = a.rcx
+    match slot {
+        0u64 => res_i32(pv_factory_qi(mut state, base, a.rdx, a.r8))
+        1u64 => res_u32(pv_factory_add_ref(mut state, base))
+        2u64 => res_u32(pv_factory_release(mut state, base))
+        3u64 => res_i32(pv_write_iids(mut state, a.rdx, a.r8, [IID_IACTIVATION_FACTORY, IID_IPROPERTY_VALUE_STATICS]))
+        4u64 => res_i32(pv_get_runtime_class_name(mut state, a.rdx))
+        5u64 => res_i32(pv_get_trust_level(a.rdx))
+        6u64 => {
+            if a.rdx != 0u64 && is_accessible(a.rdx, 8u64, true) { let _ = guest_wr_u64(a.rdx, 0u64) }
+            res_i32(E_NOTIMPL)
+        }
+        _ => .Unimplemented
+    }
+}
+
+priv fn dispatch_pvs_slot(
+    mut state: CombaseCoreState, slot: u64, a: Win64Args
+) -> CombaseCoreOutcome needs { port_guest_mem.GuestMemSys, CombaseCoreHost } {
+    if a.rcx < 8u64 {
+        return res_i32(if slot == 1u64 || slot == 2u64 { 0i32 } else { E_INVALIDARG })
+    }
+    let base = a.rcx - 8u64
+    match slot {
+        0u64 => res_i32(pv_factory_qi(mut state, base, a.rdx, a.r8))
+        1u64 => res_u32(pv_factory_add_ref(mut state, base))
+        2u64 => res_u32(pv_factory_release(mut state, base))
+        3u64 => res_i32(pv_write_iids(mut state, a.rdx, a.r8, [IID_IACTIVATION_FACTORY, IID_IPROPERTY_VALUE_STATICS]))
+        4u64 => res_i32(pv_get_runtime_class_name(mut state, a.rdx))
+        5u64 => res_i32(pv_get_trust_level(a.rdx))
+        6u64 => {
+            if a.rdx == 0u64 || !is_accessible(a.rdx, 8u64, true) { return res_i32(E_POINTER) }
+            let _ = guest_wr_u64(a.rdx, 0u64)
+            res_i32(S_OK)
+        }
+        7u64 => res_i32(pv_create_scalar_u64(mut state, 1u32, a.rdx & 0xFFu64, 1u64, a.r8))
+        8u64 => res_i32(pv_create_scalar_u64(mut state, 2u32, a.rdx & 0xFFFFu64, 2u64, a.r8))
+        9u64 => res_i32(pv_create_scalar_u64(mut state, 3u32, a.rdx & 0xFFFFu64, 2u64, a.r8))
+        10u64 => res_i32(pv_create_scalar_u64(mut state, 4u32, a.rdx & 0xFFFF_FFFFu64, 4u64, a.r8))
+        11u64 => res_i32(pv_create_scalar_u64(mut state, 5u32, a.rdx & 0xFFFF_FFFFu64, 4u64, a.r8))
+        12u64 => res_i32(pv_create_scalar_u64(mut state, 6u32, a.rdx, 8u64, a.r8))
+        13u64 => res_i32(pv_create_scalar_u64(mut state, 7u32, a.rdx, 8u64, a.r8))
+        14u64 | 15u64 => res_i32(E_NOTIMPL) // Single/Double arrive in XMM1 (not in Win64Args)
+        16u64 => res_i32(pv_create_scalar_u64(mut state, 10u32, a.rdx & 0xFFFFu64, 2u64, a.r8))
+        17u64 => res_i32(pv_create_scalar_u64(mut state, 11u32, if (a.rdx & 0xFFu64) != 0u64 { 1u64 } else { 0u64 }, 1u64, a.r8))
+        18u64 => res_i32(pv_create_string(mut state, a.rdx, a.r8))
+        19u64 => {
+            if a.r8 == 0u64 || !is_accessible(a.r8, 8u64, true) { return res_i32(E_POINTER) }
+            if a.rdx != 0u64 { let _ = com_call_add_ref(mut state, a.rdx) }
+            let _ = guest_wr_u64(a.r8, a.rdx)
+            res_i32(S_OK)
+        }
+        20u64 => res_i32(pv_create_scalar_ptr(mut state, 16u32, a.rdx, 16u64, a.r8))
+        21u64 => res_i32(pv_create_scalar_u64(mut state, 14u32, a.rdx, 8u64, a.r8))
+        22u64 => res_i32(pv_create_scalar_u64(mut state, 15u32, a.rdx, 8u64, a.r8))
+        23u64 => res_i32(pv_create_scalar_u64(mut state, 17u32, a.rdx, 8u64, a.r8))
+        24u64 => res_i32(pv_create_scalar_u64(mut state, 18u32, a.rdx, 8u64, a.r8))
+        25u64 => res_i32(pv_create_scalar_ptr(mut state, 19u32, a.rdx, 16u64, a.r8))
+        26u64 => res_i32(pv_create_flat_array(mut state, 1025u32, 1u64, a.u32(1u64), a.r8, a.r9))
+        27u64 => res_i32(pv_create_flat_array(mut state, 1026u32, 2u64, a.u32(1u64), a.r8, a.r9))
+        28u64 => res_i32(pv_create_flat_array(mut state, 1027u32, 2u64, a.u32(1u64), a.r8, a.r9))
+        29u64 => res_i32(pv_create_flat_array(mut state, 1028u32, 4u64, a.u32(1u64), a.r8, a.r9))
+        30u64 => res_i32(pv_create_flat_array(mut state, 1029u32, 4u64, a.u32(1u64), a.r8, a.r9))
+        31u64 => res_i32(pv_create_flat_array(mut state, 1030u32, 8u64, a.u32(1u64), a.r8, a.r9))
+        32u64 => res_i32(pv_create_flat_array(mut state, 1031u32, 8u64, a.u32(1u64), a.r8, a.r9))
+        33u64 => res_i32(pv_create_flat_array(mut state, 1032u32, 4u64, a.u32(1u64), a.r8, a.r9))
+        34u64 => res_i32(pv_create_flat_array(mut state, 1033u32, 8u64, a.u32(1u64), a.r8, a.r9))
+        35u64 => res_i32(pv_create_flat_array(mut state, 1034u32, 2u64, a.u32(1u64), a.r8, a.r9))
+        36u64 => res_i32(pv_create_flat_array(mut state, 1035u32, 1u64, a.u32(1u64), a.r8, a.r9))
+        37u64 => res_i32(pv_create_string_array(mut state, a.u32(1u64), a.r8, a.r9))
+        38u64 => res_i32(E_NOTIMPL)
+        39u64 => res_i32(pv_create_flat_array(mut state, 1040u32, 16u64, a.u32(1u64), a.r8, a.r9))
+        40u64 => res_i32(pv_create_flat_array(mut state, 1038u32, 8u64, a.u32(1u64), a.r8, a.r9))
+        41u64 => res_i32(pv_create_flat_array(mut state, 1039u32, 8u64, a.u32(1u64), a.r8, a.r9))
+        42u64 => res_i32(pv_create_flat_array(mut state, 1041u32, 8u64, a.u32(1u64), a.r8, a.r9))
+        43u64 => res_i32(pv_create_flat_array(mut state, 1042u32, 8u64, a.u32(1u64), a.r8, a.r9))
+        44u64 => res_i32(pv_create_flat_array(mut state, 1043u32, 16u64, a.u32(1u64), a.r8, a.r9))
+        _ => .Unimplemented
+    }
+}
+
+priv fn pv_read_scalar(
+    state: CombaseCoreState,
+    va: u64,
+    want_type: u32,
+    nbytes: u64,
+    out_va: u64,
+) -> i32 needs { port_guest_mem.GuestMemSys, CombaseCoreHost } {
+    if out_va == 0u64 || !is_accessible(out_va, nbytes, true) { return E_POINTER }
+    let .Some(e) = state.pv_objs.get_view(va) else { return E_INVALIDARG }
+    if e.prop_type != want_type || e.raw.len() != nbytes { return PV_TYPE_E_TYPEMISMATCH }
+    for i in 0u64..nbytes {
+        port_guest_mem.GuestMemSys.wr_u8(out_va + i, e.raw[i])
+    }
+    S_OK
+}
+
+priv fn pv_read_flat_array(
+    mut state: CombaseCoreState,
+    va: u64,
+    want_type: u32,
+    len_va: u64,
+    out_va: u64,
+) -> i32 needs { port_guest_mem.GuestMemSys, CombaseCoreHost } {
+    if len_va == 0u64 || out_va == 0u64
+        || !is_accessible(len_va, 4u64, true)
+        || !is_accessible(out_va, 8u64, true)
+    {
+        return E_POINTER
+    }
+    let _ = guest_wr_u32(len_va, 0u32)
+    let _ = guest_wr_u64(out_va, 0u64)
+    let (al, total) = match state.pv_objs.get_view(va) {
+        .Some(e) if e.prop_type == want_type => (e.array_len, e.raw.len())
+        .Some(_) => return PV_TYPE_E_TYPEMISMATCH
+        .None => return E_INVALIDARG
+    }
+    if total == 0u64 {
+        let _ = guest_wr_u32(len_va, al)
+        return S_OK
+    }
+    let buf = pv_task_alloc(mut state, total)
+    if buf == 0u64 { return E_OUTOFMEMORY }
+    if state.pv_objs.get_view(va) is .Some(e) {
+        for i in 0u64..total {
+            port_guest_mem.GuestMemSys.wr_u8(buf + i, e.raw[i])
+        }
+    }
+    let _ = guest_wr_u32(len_va, al)
+    let _ = guest_wr_u64(out_va, buf)
+    S_OK
+}
+
+priv fn pv_read_string_array(
+    mut state: CombaseCoreState,
+    va: u64,
+    len_va: u64,
+    out_va: u64,
+) -> i32 needs { port_guest_mem.GuestMemSys, CombaseCoreHost } {
+    if len_va == 0u64 || out_va == 0u64
+        || !is_accessible(len_va, 4u64, true)
+        || !is_accessible(out_va, 8u64, true)
+    {
+        return E_POINTER
+    }
+    let _ = guest_wr_u32(len_va, 0u32)
+    let _ = guest_wr_u64(out_va, 0u64)
+    let src: Vec<u64> = match state.pv_objs.get_view(va) {
+        .Some(e) if e.prop_type == 1036u32 => {
+            let v: Vec<u64> = Vec.with_capacity(e.hstrs.len())
+            for i in 0u64..e.hstrs.len() { v.push(e.hstrs[i]) }
+            move v
+        }
+        .Some(_) => return PV_TYPE_E_TYPEMISMATCH
+        .None => return E_INVALIDARG
+    }
+    let n = src.len()
+    if n == 0u64 { return S_OK }
+    let buf = pv_task_alloc(mut state, n * 8u64)
+    if buf == 0u64 { return E_OUTOFMEMORY }
+    for i in 0u64..n {
+        let dup = if src[i] == 0u64 {
+            0u64
+        } else {
+            match hstring_duplicate(mut state, src[i]) {
+                .Ok(d) => d
+                .Err(hr) => {
+                    for k in 0u64..i {
+                        let old = port_guest_mem.GuestMemSys.rd_u64(buf + k * 8u64)
+                        if old != 0u64 { let _ = hstring_delete(mut state, old) }
+                    }
+                    if !CombaseCoreHost.co_task_mem_free(buf) { free_scratch(mut state, buf) }
+                    return hr
+                }
+            }
+        }
+        let _ = guest_wr_u64(buf + i * 8u64, dup)
+    }
+    let _ = guest_wr_u32(len_va, n.to_u32())
+    let _ = guest_wr_u64(out_va, buf)
+    S_OK
+}
+
+priv fn dispatch_pv_slot(
+    mut state: CombaseCoreState, slot: u64, a: Win64Args
+) -> CombaseCoreOutcome needs { port_guest_mem.GuestMemSys, CombaseCoreHost } {
+    let va = a.rcx
+    match slot {
+        0u64 => {
+            if a.r8 == 0u64 || !is_accessible(a.r8, 8u64, true) { return res_i32(E_POINTER) }
+            let _ = guest_wr_u64(a.r8, 0u64)
+            let .Some(iid) = guest_read_guid_checked(a.rdx) else { return res_i32(E_POINTER) }
+            if !state.pv_objs.contains(va) { return res_i32(E_INVALIDARG) }
+            if iid == IID_IUNKNOWN || iid == IID_IINSPECTABLE || iid == IID_IPROPERTY_VALUE || iid == IID_IAGILE_OBJECT {
+                if state.pv_objs.remove(va) is .Some(e) {
+                    let nr = wrap_add32(e.refs, 1u32)
+                    e.refs = nr
+                    state.pv_objs.insert(va, move e)
+                    let _ = guest_wr_u32(va + 8u64, nr)
+                }
+                let _ = guest_wr_u64(a.r8, va)
+                return res_i32(S_OK)
+            }
+            res_i32(E_NOINTERFACE)
+        }
+        1u64 => {
+            if state.pv_objs.remove(va) is .Some(e) {
+                let nr = wrap_add32(e.refs, 1u32)
+                e.refs = nr
+                state.pv_objs.insert(va, move e)
+                let _ = guest_wr_u32(va + 8u64, nr)
+                return res_u32(nr)
+            }
+            res_u32(0u32)
+        }
+        2u64 => {
+            if state.pv_objs.remove(va) is .Some(e) {
+                if e.refs > 1u32 {
+                    let nr = e.refs - 1u32
+                    e.refs = nr
+                    state.pv_objs.insert(va, move e)
+                    let _ = guest_wr_u32(va + 8u64, nr)
+                    return res_u32(nr)
+                }
+                let h = e.hstr
+                let hs = e.hstrs
+                free_scratch(mut state, va)
+                if h != 0u64 { let _ = hstring_delete(mut state, h) }
+                for i in 0u64..hs.len() {
+                    if hs[i] != 0u64 { let _ = hstring_delete(mut state, hs[i]) }
+                }
+            }
+            res_u32(0u32)
+        }
+        3u64 => res_i32(pv_write_iids(mut state, a.rdx, a.r8, [IID_IPROPERTY_VALUE]))
+        4u64 => res_i32(pv_get_runtime_class_name(mut state, a.rdx))
+        5u64 => res_i32(pv_get_trust_level(a.rdx))
+        6u64 => {
+            if a.rdx == 0u64 || !is_accessible(a.rdx, 4u64, true) { return res_i32(E_POINTER) }
+            let .Some(e) = state.pv_objs.get_view(va) else { return res_i32(E_INVALIDARG) }
+            let _ = guest_wr_u32(a.rdx, e.prop_type)
+            res_i32(S_OK)
+        }
+        7u64 => {
+            if a.rdx == 0u64 || !is_accessible(a.rdx, 1u64, true) { return res_i32(E_POINTER) }
+            let .Some(e) = state.pv_objs.get_view(va) else { return res_i32(E_INVALIDARG) }
+            let is_num = if e.prop_type >= 1u32 && e.prop_type <= 9u32 { 1u8 } else { 0u8 }
+            port_guest_mem.GuestMemSys.wr_u8(a.rdx, is_num)
+            res_i32(S_OK)
+        }
+        8u64 => res_i32(pv_read_scalar(state, va, 1u32, 1u64, a.rdx))
+        9u64 => res_i32(pv_read_scalar(state, va, 2u32, 2u64, a.rdx))
+        10u64 => res_i32(pv_read_scalar(state, va, 3u32, 2u64, a.rdx))
+        11u64 => res_i32(pv_read_scalar(state, va, 4u32, 4u64, a.rdx))
+        12u64 => res_i32(pv_read_scalar(state, va, 5u32, 4u64, a.rdx))
+        13u64 => res_i32(pv_read_scalar(state, va, 6u32, 8u64, a.rdx))
+        14u64 => res_i32(pv_read_scalar(state, va, 7u32, 8u64, a.rdx))
+        15u64 => res_i32(pv_read_scalar(state, va, 8u32, 4u64, a.rdx))
+        16u64 => res_i32(pv_read_scalar(state, va, 9u32, 8u64, a.rdx))
+        17u64 => res_i32(pv_read_scalar(state, va, 10u32, 2u64, a.rdx))
+        18u64 => res_i32(pv_read_scalar(state, va, 11u32, 1u64, a.rdx))
+        19u64 => {
+            if a.rdx == 0u64 || !is_accessible(a.rdx, 8u64, true) { return res_i32(E_POINTER) }
+            let _ = guest_wr_u64(a.rdx, 0u64)
+            let h = match state.pv_objs.get_view(va) {
+                .Some(e) if e.prop_type == 12u32 => e.hstr
+                .Some(_) => return res_i32(PV_TYPE_E_TYPEMISMATCH)
+                .None => return res_i32(E_INVALIDARG)
+            }
+            if h == 0u64 { return res_i32(S_OK) }
+            match hstring_duplicate(mut state, h) {
+                .Ok(d) => { let _ = guest_wr_u64(a.rdx, d); res_i32(S_OK) }
+                .Err(hr) => res_i32(hr)
+            }
+        }
+        20u64 => res_i32(pv_read_scalar(state, va, 16u32, 16u64, a.rdx))
+        21u64 => res_i32(pv_read_scalar(state, va, 14u32, 8u64, a.rdx))
+        22u64 => res_i32(pv_read_scalar(state, va, 15u32, 8u64, a.rdx))
+        23u64 => res_i32(pv_read_scalar(state, va, 17u32, 8u64, a.rdx))
+        24u64 => res_i32(pv_read_scalar(state, va, 18u32, 8u64, a.rdx))
+        25u64 => res_i32(pv_read_scalar(state, va, 19u32, 16u64, a.rdx))
+        26u64 => res_i32(pv_read_flat_array(mut state, va, 1025u32, a.rdx, a.r8))
+        27u64 => res_i32(pv_read_flat_array(mut state, va, 1026u32, a.rdx, a.r8))
+        28u64 => res_i32(pv_read_flat_array(mut state, va, 1027u32, a.rdx, a.r8))
+        29u64 => res_i32(pv_read_flat_array(mut state, va, 1028u32, a.rdx, a.r8))
+        30u64 => res_i32(pv_read_flat_array(mut state, va, 1029u32, a.rdx, a.r8))
+        31u64 => res_i32(pv_read_flat_array(mut state, va, 1030u32, a.rdx, a.r8))
+        32u64 => res_i32(pv_read_flat_array(mut state, va, 1031u32, a.rdx, a.r8))
+        33u64 => res_i32(pv_read_flat_array(mut state, va, 1032u32, a.rdx, a.r8))
+        34u64 => res_i32(pv_read_flat_array(mut state, va, 1033u32, a.rdx, a.r8))
+        35u64 => res_i32(pv_read_flat_array(mut state, va, 1034u32, a.rdx, a.r8))
+        36u64 => res_i32(pv_read_flat_array(mut state, va, 1035u32, a.rdx, a.r8))
+        37u64 => res_i32(pv_read_string_array(mut state, va, a.rdx, a.r8))
+        38u64 => res_i32(E_NOTIMPL)
+        39u64 => res_i32(pv_read_flat_array(mut state, va, 1040u32, a.rdx, a.r8))
+        40u64 => res_i32(pv_read_flat_array(mut state, va, 1038u32, a.rdx, a.r8))
+        41u64 => res_i32(pv_read_flat_array(mut state, va, 1039u32, a.rdx, a.r8))
+        42u64 => res_i32(pv_read_flat_array(mut state, va, 1041u32, a.rdx, a.r8))
+        43u64 => res_i32(pv_read_flat_array(mut state, va, 1042u32, a.rdx, a.r8))
+        44u64 => res_i32(pv_read_flat_array(mut state, va, 1043u32, a.rdx, a.r8))
+        _ => .Unimplemented
+    }
+}

@@ -143,6 +143,10 @@ pub struct ComShellState {
     pub heap: win32_rt_base.GuestHeap
     pub module_image_path: str
     priv apartments: Map<u64, ApartmentEntry>
+    priv ole_refs: Map<u64, u64>
+    priv apt_ids: Map<u64, u64>
+    priv next_apt_id: u64
+    priv cls_suspend_epoch: u64
     priv com_thread_ids: Map<u64, u32>
     priv next_com_thread_id: u32
     /// In-process class objects registered via `CoRegisterClassObject`.
@@ -187,6 +191,10 @@ pub fn ComShellState.new(
         heap: move heap
         module_image_path: img_path
         apartments: Map.new()
+        ole_refs: Map.new()
+        apt_ids: Map.new()
+        next_apt_id: 2
+        cls_suspend_epoch: 0
         com_thread_ids: Map.new()
         next_com_thread_id: 1
         class_objects: Vec.new()
@@ -226,6 +234,41 @@ pub fn ComShellState.active_apartment_count(state: ComShellState) -> u64 {
     state.apartments.len()
 }
 
+/// Return `true` iff at least one thread currently holds an MTA reference.
+pub fn ComShellState.has_mta_apartment(state: ComShellState) -> bool {
+    for k in state.apartments.keys_view() {
+        if state.apartments.get_view(k) is .Some(entry) && entry.model == .Mta {
+            return true
+        }
+    }
+    false
+}
+
+/// Return the separate OLE (`OleInitialize`) refcount for `tid` (`0` if uninitialized).
+pub fn ComShellState.ole_refcount_for_thread(state: ComShellState, tid: u64) -> u64 {
+    state.ole_refs.lookup(tid) ?? 0u64
+}
+
+/// Return the monotonic apartment ID for `tid` (`1` for MTA, unique `>= 2` per STA lifetime, `0` if none).
+pub fn ComShellState.apartment_id_for_thread(state: ComShellState, tid: u64) -> u64 {
+    state.apt_ids.lookup(tid) ?? 0u64
+}
+
+/// Return the process-wide `IMalloc` singleton object VA if created (`0` otherwise).
+pub fn ComShellState.imalloc_va(state: ComShellState) -> u64 {
+    state.imalloc_obj_va
+}
+
+/// Return the last class-object suspend/resume epoch applied to `class_objects`.
+pub fn ComShellState.cls_suspend_epoch(state: ComShellState) -> u64 {
+    state.cls_suspend_epoch
+}
+
+/// Update the last class-object suspend/resume epoch applied to `class_objects`.
+pub fn ComShellState.set_cls_suspend_epoch(mut state: ComShellState, epoch: u64) {
+    state.cls_suspend_epoch = epoch
+}
+
 /// Return the number of currently open BCrypt algorithm handles.
 pub fn ComShellState.open_rng_handle_count(state: ComShellState) -> u64 {
     state.rng_handles.handle_count()
@@ -259,6 +302,9 @@ pub fn ComShellState.destroy(mut state: ComShellState) needs { port_guest_mem.Gu
     }
     state.destroyed = true
     state.apartments.clear()
+    state.ole_refs.clear()
+    state.apt_ids.clear()
+    state.cls_suspend_epoch = 0
     state.com_thread_ids.clear()
     state.class_objects.clear()
     state.bstr_ptrs.clear()

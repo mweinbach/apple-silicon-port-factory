@@ -1,0 +1,694 @@
+// SPDX-License-Identifier: MIT OR Apache-2.0
+/// Wave 25 (`W3-D`) COM/OLE internal host-hook dispatch, `IMallocSpy` /
+/// class-object epoch synchronization, peer WinRT activation-factory lookup,
+/// extended apartment query, and interleaved `MsgWaitForMultipleObjectsEx`
+/// for `win32_shard_combase`.
+namespace win32_shard_combase
+
+priv const WB_KIND_W25_HOST_GATE: u64 = 0x2508_0009u64
+priv const WB_KIND_W25_MALLOC_SPY: u64 = 0x2508_000Au64
+priv const WB_KIND_W25_CLS_EPOCH: u64 = 0x2508_000Bu64
+priv const WB_KIND_W25_FIND_REG: u64 = 0x2508_000Cu64
+
+priv const WB_W25_REGDB_E_CLASSNOTREG: i32 = -0x7FFB_FEACi32 // 0x80040154
+priv const WB_W25_INFINITE: u32 = 0xFFFF_FFFFu32
+priv const WB_W25_MWMO_WAITALL: u32 = 0x1u32
+priv const WB_W25_MWMO_ALERTABLE: u32 = 0x2u32
+priv const WB_W25_WAIT_SLICE_MS: u32 = 5u32
+priv const WB_W25_SLOT_TIMEOUT_NS: u64 = 5_000_000_000u64
+
+priv fn wb_w25_shared_take(
+    kind: u64,
+    key: u64,
+) -> Option<(u64, u64)> needs { port_guest_mem.GuestMemSys, port_wave_abi.WaveHostSys } {
+    let req = port_wave_abi.WaveHostReq.for_op(port_wave_abi.WAVE_OP_SHARED_HANDLE_REMOVE)
+    req.a0 = kind
+    req.a1 = key
+    let rep = port_wave_abi.WaveHostRep.zero()
+    if port_wave_abi.host_call(mut req, mut rep) == port_wave_abi.WAVE_HOST_OK {
+        .Some((rep.r0, rep.r1))
+    } else {
+        .None
+    }
+}
+
+priv fn wb_w25_consume_host_gate() -> bool needs {
+    port_guest_mem.GuestMemSys,
+    port_wave_abi.WaveHostSys,
+} {
+    wb_w25_shared_take(WB_KIND_W25_HOST_GATE, wb_current_tid().to_u64()).is_some()
+}
+
+priv fn wb_w25_publish_malloc_spy(active: bool) needs {
+    port_guest_mem.GuestMemSys,
+    port_wave_abi.WaveHostSys,
+} {
+    if active {
+        let empty: [u8; 0] = []
+        let _ = wb_shared_register(WB_KIND_W25_MALLOC_SPY, 0u64, 1u64, 0u64, empty)
+    } else {
+        wb_shared_remove(WB_KIND_W25_MALLOC_SPY, 0u64)
+    }
+}
+
+priv fn wb_w25_sync_malloc_spy(
+    sh: std.sync.Shared<port_wave_abi.ShardPkgTable>,
+) needs { port_guest_mem.GuestMemSys, port_wave_abi.WaveHostSys } {
+    let active: Option<bool> = sh.with { tbl =>
+        match tbl.claim<Vec<win32_combase_b.CombaseBState>>(SLOT_COMBASE_B, WB_W25_SLOT_TIMEOUT_NS) {
+            .Claimed { lease, value } => {
+                let b = if !value.is_empty() { win32_combase_b.has_malloc_spy(value[0u64]) } else { false }
+                tbl.release<Vec<win32_combase_b.CombaseBState>>(SLOT_COMBASE_B, move lease, move value)
+                .Some(b)
+            }
+            .Reentrant | .Contended | .Invalid => .None
+        }
+    }
+    if active is .Some(b) {
+        wb_w25_publish_malloc_spy(b)
+    }
+}
+
+priv fn wb_w25_record_cls_epoch(suspend: bool) needs {
+    port_guest_mem.GuestMemSys,
+    port_wave_abi.WaveHostSys,
+} {
+    let (res_seq, susp_seq) = match wb_shared_lookup_8(WB_KIND_W25_CLS_EPOCH, 0u64) {
+        .Some((r, s, _, _)) => (r, s)
+        .None => (0u64, 0u64)
+    }
+    let next = std.num.max(res_seq, susp_seq) + 1u64
+    let empty: [u8; 0] = []
+    if suspend {
+        let _ = wb_shared_register(WB_KIND_W25_CLS_EPOCH, 0u64, res_seq, next, empty)
+    } else {
+        let _ = wb_shared_register(WB_KIND_W25_CLS_EPOCH, 0u64, next, susp_seq, empty)
+    }
+}
+
+/// Extended apartment query returning `(initialized, is_mta, com_refs, ole_refs, apt_seq)`.
+priv fn wb_co_query_apt_ex() -> Option<(bool, bool, u32, u32, u32)> needs {
+    port_guest_mem.GuestMemSys,
+    port_wave_abi.WaveHostSys,
+} {
+    let req = port_wave_abi.WaveHostReq.for_op(port_wave_abi.WAVE_OP_CO_APARTMENT_OP)
+    req.subop = 3u64
+    let rep = port_wave_abi.WaveHostRep.zero()
+    if port_wave_abi.host_call(mut req, mut rep) == port_wave_abi.WAVE_HOST_OK {
+        let ole_refs = (rep.r3 & 0xFFFF_FFFFu64).to_u32()
+        let apt_seq = ((rep.r3 >> 32u32) & 0xFFFF_FFFFu64).to_u32()
+        .Some((rep.r0 != 0u64, rep.r1 != 0u64, wb_u32_lo(rep.r2), ole_refs, apt_seq))
+    } else {
+        .None
+    }
+}
+
+priv fn wb_hr_from_win32(e: i32) -> i32 {
+    if e <= 0i32 { e } else { (0x8007_0000u32 | (e.cast_unsigned() & 0xFFFFu32)).cast_signed() }
+}
+
+priv fn wb_try_single_peer_af(
+    dll: str,
+    hs: u64,
+    iid_bytes: [u8; 16],
+    sc_va: u64,
+) -> Option<win32_combase_core.HostI32PtrResult> needs {
+    port_guest_mem.GuestMemSys,
+    port_wave_abi.WaveHostSys,
+} {
+    let .Some((va, _, _)) = wb_peer_probe(dll, "DllGetActivationFactory") else { return .None }
+    if va == 0u64 { return .None }
+    port_guest_mem.GuestMemSys.wr_u64(sc_va, 0u64)
+    let args: [u64; 2] = [hs, sc_va]
+    let .Some(hr_u) = wb_peer_call_va(0x16u64, va, args, false) else { return .None }
+    let hr = wb_i32_lo(hr_u)
+    if hr == WB_CLASS_E_CLASSNOTAVAILABLE { return .None }
+    let fac = port_guest_mem.GuestMemSys.rd_u64(sc_va)
+    if hr < 0i32 || fac == 0u64 {
+        let out_hr = if hr < 0i32 { hr } else { WB_W25_REGDB_E_CLASSNOTREG }
+        return .Some(.Handled { hr: out_hr, ptr: 0u64 })
+    }
+    if !wb_stage_bytes(sc_va + 16u64, iid_bytes) {
+        let rel: [u64; 0] = []
+        let _ = wb_call_com_slot(fac, 2u64, rel)
+        return .Some(.Handled { hr: WB_E_FAIL, ptr: 0u64 })
+    }
+    port_guest_mem.GuestMemSys.wr_u64(sc_va + 8u64, 0u64)
+    let qa: [u64; 2] = [sc_va + 16u64, sc_va + 8u64]
+    let qhr = wb_i32_lo(wb_call_com_slot(fac, 0u64, qa) ?? WB_E_NOINTERFACE.cast_unsigned().to_u64())
+    let rel: [u64; 0] = []
+    let _ = wb_call_com_slot(fac, 2u64, rel)
+    .Some(.Handled { hr: qhr, ptr: port_guest_mem.GuestMemSys.rd_u64(sc_va + 8u64) })
+}
+
+priv fn wb_try_peer_activation_factory(
+    class_name: str,
+    iid_bytes: [u8; 16],
+) -> win32_combase_core.HostI32PtrResult needs {
+    port_guest_mem.GuestMemSys,
+    port_wave_abi.WaveHostSys,
+} {
+    let .Some(sc) = wb_scratch_alloc(32u64) else { return .Unavailable }
+    defer wb_scratch_free(sc)
+    let .Some((hhr, hs)) = wb_hstring_create_str(class_name) else { return .Unavailable }
+    if hhr < 0i32 || hs == 0u64 { return .Unavailable }
+    defer { let _ = wb_hstring_delete(hs) }
+
+    // Prefix-matched providers first to avoid unnecessary cross-shard probes.
+    let hint = ""
+    if class_name.starts_with("Windows.Storage.ApplicationData.") {
+        hint = "windows.storage.applicationdata.dll"
+    } else if class_name.starts_with("Windows.Storage.") {
+        hint = "windows.storage.dll"
+    } else if class_name.starts_with("Windows.Graphics.Capture.") {
+        hint = "graphicscapture.dll"
+    }
+    if !hint.is_empty() {
+        if wb_try_single_peer_af(hint, hs, iid_bytes, sc.0) is .Some(res) { return res }
+    }
+
+    let dlls: [str; 15] = [
+        "wintypes.dll",
+        "windows.storage.dll",
+        "windows.storage.applicationdata.dll",
+        "graphicscapture.dll",
+        "dcomp.dll",
+        "threadpoolwinrt.dll",
+        "twinapi.appcore.dll",
+        "windows.gaming.input.dll",
+        "windows.globalization.dll",
+        "windows.graphics.dll",
+        "windows.media.dll",
+        "windows.networking.connectivity.dll",
+        "windows.ui.dll",
+        "windows.web.dll",
+        "windows.applicationmodel.dll",
+    ]
+    for i in 0u64..15u64 {
+        let dll = dlls[i]
+        if dll == hint { continue }
+        if wb_try_single_peer_af(dll, hs, iid_bytes, sc.0) is .Some(res) { return res }
+    }
+    .Unavailable
+}
+
+priv fn wb_msg_wait_interleaved(
+    handles: [u64],
+    timeout_ms: u32,
+    wake_mask: u32,
+    flags: u32,
+) -> u32 needs { port_guest_mem.GuestMemSys, port_wave_abi.WaveHostSys } {
+    let n = handles.len()
+    if n > 64u64 { return WB_WAIT_FAILED }
+    let sc: (u64, u64) = (0u64, 0u64)
+    if n > 0u64 {
+        let .Some(p) = wb_scratch_alloc(n * 8u64) else { return WB_WAIT_FAILED }
+        sc = p
+        for i in 0u64..n { port_guest_mem.GuestMemSys.wr_u64(sc.0 + i * 8u64, handles[i]) }
+    }
+    defer wb_scratch_free(sc)
+
+    let wait_all = (flags & WB_W25_MWMO_WAITALL) != 0u32
+    if wake_mask == 0u32 || (n > 0u64 && wait_all) {
+        let args: [u64; 5] = [n, sc.0, timeout_ms.to_u64(), wake_mask.to_u64(), flags.to_u64()]
+        return wb_u32_lo(wb_fwd(port_wave_abi.WAVE_OP_USER32_MSG_PUMP, 7u64, args) ?? WB_WAIT_FAILED.to_u64())
+    }
+    let msg_flags: u64 = (flags & (std.u32.MAX ^ WB_W25_MWMO_WAITALL)).to_u64()
+    let infinite = timeout_ms == WB_W25_INFINITE
+    let start_ms = (wb_mono_ns() ?? 0u64) / 1_000_000u64
+    if n == 0u64 {
+        loop (first: bool = true) {
+            let slice_ms = WB_W25_WAIT_SLICE_MS
+            if !infinite {
+                let now_ms = (wb_mono_ns() ?? 0u64) / 1_000_000u64
+                let elapsed = if now_ms >= start_ms { now_ms - start_ms } else { 0u64 }
+                if first && timeout_ms == 0u32 {
+                    slice_ms = 0u32
+                } else if elapsed >= timeout_ms.to_u64() {
+                    let m0: [u64; 5] = [0u64, 0u64, 0u64, wake_mask.to_u64(), msg_flags]
+                    let r_end = wb_u32_lo(wb_fwd(port_wave_abi.WAVE_OP_USER32_MSG_PUMP, 7u64, m0) ?? WB_WAIT_FAILED.to_u64())
+                    return if r_end == 0u32 || r_end == 0xC0u32 { r_end } else { WB_WAIT_TIMEOUT }
+                } else {
+                    let rem = timeout_ms.to_u64() - elapsed
+                    if rem < slice_ms.to_u64() { slice_ms = rem.to_u32() }
+                }
+            }
+            let margs: [u64; 5] = [0u64, 0u64, slice_ms.to_u64(), wake_mask.to_u64(), msg_flags]
+            let mr = wb_u32_lo(wb_fwd(port_wave_abi.WAVE_OP_USER32_MSG_PUMP, 7u64, margs) ?? WB_WAIT_FAILED.to_u64())
+            if mr != WB_WAIT_TIMEOUT { return mr }
+            if !infinite && first && timeout_ms == 0u32 { return WB_WAIT_TIMEOUT }
+            continue(false)
+        }
+    }
+
+    let alertable: u64 = if (flags & WB_W25_MWMO_ALERTABLE) != 0u32 { 1u64 } else { 0u64 }
+
+    // Non-blocking handle check first so already-signaled handles keep Win32 priority.
+    let w0: [u64; 5] = [n, sc.0, 0u64, 0u64, alertable]
+    let r0 = wb_u32_lo(wb_fwd(port_wave_abi.WAVE_OP_HANDLE_WAIT_MULTIPLE, 0u64, w0) ?? WB_WAIT_FAILED.to_u64())
+    if r0 != WB_WAIT_TIMEOUT { return r0 }
+
+    loop (first: bool = true) {
+        let margs: [u64; 5] = [0u64, 0u64, 0u64, wake_mask.to_u64(), msg_flags]
+        let mr = wb_u32_lo(wb_fwd(port_wave_abi.WAVE_OP_USER32_MSG_PUMP, 7u64, margs) ?? WB_WAIT_FAILED.to_u64())
+        if mr == 0u32 { return n.to_u32() }
+        if mr == 0xC0u32 { return 0xC0u32 } // WAIT_IO_COMPLETION
+
+        let slice_ms = WB_W25_WAIT_SLICE_MS
+        if !infinite {
+            let now_ms = (wb_mono_ns() ?? 0u64) / 1_000_000u64
+            let elapsed = if now_ms >= start_ms { now_ms - start_ms } else { 0u64 }
+            if elapsed >= timeout_ms.to_u64() || (first && timeout_ms == 0u32) {
+                return WB_WAIT_TIMEOUT
+            }
+            let rem = timeout_ms.to_u64() - elapsed
+            if rem < slice_ms.to_u64() { slice_ms = rem.to_u32() }
+        }
+        let wa: [u64; 5] = [n, sc.0, 0u64, slice_ms.to_u64(), alertable]
+        let wr = wb_u32_lo(wb_fwd(port_wave_abi.WAVE_OP_HANDLE_WAIT_MULTIPLE, 0u64, wa) ?? WB_WAIT_FAILED.to_u64())
+        if wr != WB_WAIT_TIMEOUT { return wr }
+        continue(false)
+    }
+}
+
+priv fn wb_w25_read_b_guid(va: u64) -> Option<win32_combase_b.Guid> needs {
+    port_guest_mem.GuestMemSys,
+    port_wave_abi.WaveHostSys,
+} {
+    let .Some(bytes) = wb_read_bytes(va, 16u64) else { return .None }
+    .Some(wb_bytes_to_b_guid(bytes.view_of()))
+}
+
+priv fn wb_w25_read_c_guid(va: u64) -> Option<win32_combase_c.Guid> needs {
+    port_guest_mem.GuestMemSys,
+    port_wave_abi.WaveHostSys,
+} {
+    let .Some(bytes) = wb_read_bytes(va, 16u64) else { return .None }
+    .Some(wb_bytes_to_c_guid(bytes.view_of()))
+}
+
+priv fn wb_w25_run_core_hook(
+    sh: std.sync.Shared<port_wave_abi.ShardPkgTable>,
+    started: bool,
+) needs { port_guest_mem.GuestMemSys, port_wave_abi.WaveHostSys } {
+    let meta = new_lease_meta()
+    let ctx = LeaseCtx_combase_core { sh: sh.share(), meta: meta.share(), timeout_ns: WB_W25_SLOT_TIMEOUT_NS }
+    provide { WaveCombaseCoreHost(sh.share()), SlotLease_combase_core(move ctx) } {
+        if started {
+            win32_combase_core.hook_apartment_started_unlocked()
+        } else {
+            win32_combase_core.hook_apartment_stopped_unlocked()
+        }
+    }
+    std.sync.Shared.release(move meta)
+}
+
+priv fn wb_w25_set_proxy_apt(
+    sh: std.sync.Shared<port_wave_abi.ShardPkgTable>,
+    mta_flag: u64,
+) needs { port_guest_mem.GuestMemSys, port_wave_abi.WaveHostSys } {
+    let tid = wb_current_tid()
+    let mta: Option<bool> = match mta_flag {
+        0u64 => .Some(false)
+        1u64 => .Some(true)
+        _ => .None
+    }
+    if mta.is_none() {
+        provide { WaveCombaseBHost(sh.share()) } {
+            sh.with { tbl =>
+                if tbl.claim<Vec<win32_combase_b.CombaseBState>>(SLOT_COMBASE_B, WB_W25_SLOT_TIMEOUT_NS) is .Claimed { lease, value } {
+                    if !value.is_empty() {
+                        win32_combase_b.cancel_clear_thread(mut value[0u64])
+                    }
+                    tbl.release<Vec<win32_combase_b.CombaseBState>>(SLOT_COMBASE_B, move lease, move value)
+                }
+            }
+        }
+    }
+    provide { WaveCombaseCoreHost(sh.share()) } {
+        sh.with { tbl =>
+            if tbl.claim<Vec<win32_combase_core.CombaseCoreState>>(SLOT_COMBASE_CORE, WB_W25_SLOT_TIMEOUT_NS) is .Claimed { lease, value } {
+                if wb_ensure_combase_core_ready(mut value) {
+                    win32_combase_core.set_proxy_apartment(mut value[0u64], tid, mta)
+                }
+                tbl.release<Vec<win32_combase_core.CombaseCoreState>>(SLOT_COMBASE_CORE, move lease, move value)
+            }
+        }
+    }
+}
+
+priv fn wb_w25_malloc_spy_op(
+    sh: std.sync.Shared<port_wave_abi.ShardPkgTable>,
+    op: u64,
+    a0: u64,
+    a1: u64,
+) -> u64 needs { port_guest_mem.GuestMemSys, port_wave_abi.WaveHostSys } {
+    let meta = new_lease_meta()
+    let ctx = LeaseCtx_combase_b { sh: sh.share(), meta: meta.share(), timeout_ns: WB_W25_SLOT_TIMEOUT_NS }
+    let out: u64 = provide { WaveCombaseBHost(sh.share()), SlotLease_combase_b(move ctx) } {
+        match op {
+            0u64 => win32_combase_b.malloc_alloc_unlocked(a0)
+            1u64 => win32_combase_b.malloc_realloc_unlocked(a0, a1)
+            2u64 => if win32_combase_b.malloc_free_unlocked(a0) { 1u64 } else { 0u64 }
+            3u64 => win32_combase_b.malloc_get_size_unlocked(a0)
+            4u64 => win32_combase_b.malloc_did_alloc_unlocked(a0).cast_unsigned().to_u64()
+            5u64 => {
+                win32_combase_b.malloc_heap_minimize_unlocked()
+                0u64
+            }
+            _ => 0u64
+        }
+    }
+    std.sync.Shared.release(move meta)
+    wb_w25_sync_malloc_spy(sh)
+    out
+}
+
+priv fn wb_w25_ensure_combase_c_ready(
+    mut value: Vec<win32_combase_c.CombaseCState>,
+) -> bool needs { port_guest_mem.GuestMemSys } {
+    if !value.is_empty() { return true }
+    value.push(win32_combase_c.CombaseCState.new())
+    true
+}
+
+priv fn wb_w25_register_live_error(
+    sh: std.sync.Shared<port_wave_abi.ShardPkgTable>,
+    caller_slot: u64,
+    err_va: u64,
+    hr: i32,
+    ref_str: str,
+) needs { port_guest_mem.GuestMemSys } {
+    if err_va == 0u64 || ref_str.is_empty() { return }
+    let timeout = wb_claim_timeout(caller_slot, SLOT_COMBASE_C)
+    sh.with { tbl =>
+        if tbl.claim<Vec<win32_combase_c.CombaseCState>>(SLOT_COMBASE_C, timeout) is .Claimed { lease, value } {
+            if wb_w25_ensure_combase_c_ready(mut value) {
+                let _ = win32_combase_c.error_register(mut value[0u64], err_va, hr, ref_str)
+            }
+            tbl.release<Vec<win32_combase_c.CombaseCState>>(SLOT_COMBASE_C, move lease, move value)
+        }
+    }
+}
+
+priv fn wb_w25_unregister_live_error(
+    sh: std.sync.Shared<port_wave_abi.ShardPkgTable>,
+    caller_slot: u64,
+    err_va: u64,
+) needs { port_guest_mem.GuestMemSys } {
+    if err_va == 0u64 { return }
+    let timeout = wb_claim_timeout(caller_slot, SLOT_COMBASE_C)
+    sh.with { tbl =>
+        if tbl.claim<Vec<win32_combase_c.CombaseCState>>(SLOT_COMBASE_C, timeout) is .Claimed { lease, value } {
+            if !value.is_empty() {
+                win32_combase_c.error_unregister(mut value[0u64], err_va)
+            }
+            tbl.release<Vec<win32_combase_c.CombaseCState>>(SLOT_COMBASE_C, move lease, move value)
+        }
+    }
+}
+
+priv fn wb_w25_set_tls_error_info(
+    sh: std.sync.Shared<port_wave_abi.ShardPkgTable>,
+    caller_slot: u64,
+    err_va: u64,
+) needs { port_guest_mem.GuestMemSys, port_wave_abi.WaveHostSys } {
+    let timeout = wb_claim_timeout(caller_slot, SLOT_COMBASE_B)
+    provide { WaveCombaseBHost(sh.share()) } {
+        sh.with { tbl =>
+            if tbl.claim<Vec<win32_combase_b.CombaseBState>>(SLOT_COMBASE_B, timeout) is .Claimed { lease, value } {
+                let ready = if err_va != 0u64 { wb_ensure_combase_b_ready(mut value) } else { !value.is_empty() }
+                if ready {
+                    win32_combase_b.ole_tls_set_error_info(mut value[0u64], err_va)
+                }
+                tbl.release<Vec<win32_combase_b.CombaseBState>>(SLOT_COMBASE_B, move lease, move value)
+            }
+        }
+    }
+}
+
+priv fn wb_w25_sync_restricted_error(
+    sh: std.sync.Shared<port_wave_abi.ShardPkgTable>,
+    err_va: u64,
+    hr: i32,
+    ref_str: str,
+) needs { port_guest_mem.GuestMemSys, port_wave_abi.WaveHostSys } {
+    if err_va != 0u64 && !ref_str.is_empty() {
+        wb_w25_register_live_error(sh, SLOT_COMBASE_CORE, err_va, hr, ref_str)
+    }
+    wb_w25_set_tls_error_info(sh, SLOT_COMBASE_CORE, err_va)
+}
+
+priv fn wb_w25_detach_rot_unlocked(
+    sh: std.sync.Shared<port_wave_abi.ShardPkgTable>,
+    caller_slot: u64,
+) needs { port_guest_mem.GuestMemSys, port_wave_abi.WaveHostSys } {
+    let timeout = if caller_slot == 0u64 { WB_W25_SLOT_TIMEOUT_NS } else { wb_claim_timeout(caller_slot, SLOT_COMBASE_CORE) }
+    sh.with { tbl =>
+        if tbl.claim<Vec<win32_combase_core.CombaseCoreState>>(SLOT_COMBASE_CORE, timeout) is .Claimed { lease, value } {
+            if !value.is_empty() {
+                win32_combase_core.irot_detach_all(mut value[0u64])
+            }
+            tbl.release<Vec<win32_combase_core.CombaseCoreState>>(SLOT_COMBASE_CORE, move lease, move value)
+        }
+    }
+    let empty: [u64; 0] = []
+    let _ = wb_peer_call_name(SLOT_COMBASE_C, "ole32.dll", "DestroyRunningObjectTable", empty, true)
+}
+
+priv fn wb_w25_at_host_shutdown() needs {
+    port_guest_mem.GuestMemSys,
+    port_wave_abi.WaveHostSys,
+} {
+    let .Some((ctx_va, tid_u, extra)) = wb_w25_shared_lookup(WB_KIND_W25_AT_HOST, 0u64, 24u64) else {
+        return
+    }
+    let wtid = wb_u32_lo(tid_u)
+    if wtid != 0u32 && wtid == wb_current_tid() { return }
+    wb_shared_remove(WB_KIND_W25_AT_HOST, 0u64)
+    if ctx_va != 0u64 && extra.len() >= 24u64 {
+        let req_ev = wb_rd_u64_le(extra.view_of(), 0u64)
+        let done_ev = wb_rd_u64_le(extra.view_of(), 8u64)
+        let hth = wb_rd_u64_le(extra.view_of(), 16u64)
+        port_guest_mem.GuestMemSys.wr_u32(ctx_va + 0x6Cu64, 5u32)
+        if req_ev != 0u64 { wb_w25_set_event(req_ev) }
+        if hth != 0u64 { let _ = wb_w25_wait_single(hth, 500u32) }
+        if req_ev != 0u64 { wb_w25_close_handle(req_ev) }
+        if done_ev != 0u64 { wb_w25_close_handle(done_ev) }
+        if hth != 0u64 { wb_w25_close_handle(hth) }
+    }
+}
+
+priv fn wb_w25_try_internal_com_host(
+    sh: std.sync.Shared<port_wave_abi.ShardPkgTable>,
+    req: port_wave_abi.WaveCallReq,
+) -> Option<port_wave_abi.WaveCallReply> needs {
+    port_guest_mem.GuestMemSys,
+    port_wave_abi.WaveHostSys,
+    win32_combase_c.CombaseCStateLease,
+} {
+    if !win32_combase_c.is_internal_host_va(req.va) { return .None }
+    if !wb_w25_consume_host_gate() {
+        return .Some(port_wave_abi.WaveCallReply.unhandled())
+    }
+    let op = (req.va - win32_combase_c.INTERNAL_HOST_BASE) / 16u64
+    let rax: u64 = match op {
+        0u64 => provide { WaveCombaseCHost(sh.share()) } {
+            win32_combase_c.lifecycle_notify_unlocked(
+                req.rcx,
+                wb_u32_lo(req.rdx),
+                wb_u32_lo(req.r8),
+                wb_i32_lo(req.r9),
+            ).cast_unsigned().to_u64()
+        }
+        1u64 => {
+            provide { WaveCombaseBHost(sh.share()) } {
+                sh.with { tbl =>
+                    if tbl.claim<Vec<win32_combase_b.CombaseBState>>(SLOT_COMBASE_B, WB_W25_SLOT_TIMEOUT_NS) is .Claimed { lease, value } {
+                        if wb_ensure_combase_b_ready(mut value) {
+                            win32_combase_b.ole_tls_refresh(value[0u64])
+                        }
+                        tbl.release<Vec<win32_combase_b.CombaseBState>>(SLOT_COMBASE_B, move lease, move value)
+                    }
+                }
+            }
+            0u64
+        }
+        2u64 => {
+            wb_w25_run_core_hook(sh, true)
+            0u64
+        }
+        3u64 => {
+            wb_w25_run_core_hook(sh, false)
+            0u64
+        }
+        4u64 => {
+            if wb_w25_read_c_guid(req.rdx) is .Some(clsid) {
+                let cls_ctx = (req.r9 & 0xFFFF_FFFFu64).to_u32()
+                let flags = ((req.r9 >> 32u32) & 0xFFFF_FFFFu64).to_u32()
+                provide { WaveCombaseCHost(sh.share()) } {
+                    if win32_combase_c.CombaseCStateLease.take() is .Some(st) {
+                        win32_combase_c.on_class_object_registered_borrowed(mut st, wb_u32_lo(req.rcx), clsid, req.r8, cls_ctx, flags)
+                        win32_combase_c.CombaseCStateLease.put(move st)
+                    }
+                }
+            }
+            0u64
+        }
+        5u64 => {
+            provide { WaveCombaseCHost(sh.share()) } {
+                if win32_combase_c.CombaseCStateLease.take() is .Some(st) {
+                    win32_combase_c.on_class_object_revoked_borrowed(mut st, wb_u32_lo(req.rcx))
+                    win32_combase_c.CombaseCStateLease.put(move st)
+                }
+            }
+            0u64
+        }
+        6u64 => {
+            let hr = match wb_w25_read_b_guid(req.rcx) {
+                .Some(clsid) => provide { WaveCombaseBHost(sh.share()) } {
+                    sh.with { tbl =>
+                        match tbl.claim<Vec<win32_combase_b.CombaseBState>>(SLOT_COMBASE_B, WB_W25_SLOT_TIMEOUT_NS) {
+                            .Claimed { lease, value } => {
+                                let r = if wb_ensure_combase_b_ready(mut value) {
+                                    win32_combase_b.ctx_get_class_object(mut value[0u64], clsid, req.rdx, req.r8)
+                                } else {
+                                    WB_E_OUTOFMEMORY
+                                }
+                                tbl.release<Vec<win32_combase_b.CombaseBState>>(SLOT_COMBASE_B, move lease, move value)
+                                r
+                            }
+                            .Reentrant | .Contended | .Invalid => WB_CLASS_E_CLASSNOTAVAILABLE
+                        }
+                    }
+                }
+                .None => WB_E_INVALIDARG
+            }
+            hr.cast_unsigned().to_u64()
+        }
+        7u64 => {
+            let hr = match wb_w25_read_b_guid(req.rcx) {
+                .Some(clsid) => provide { WaveCombaseBHost(sh.share()) } {
+                    sh.with { tbl =>
+                        match tbl.claim<Vec<win32_combase_b.CombaseBState>>(SLOT_COMBASE_B, WB_W25_SLOT_TIMEOUT_NS) {
+                            .Claimed { lease, value } => {
+                                let r = if wb_ensure_combase_b_ready(mut value) {
+                                    win32_combase_b.ctx_factory_create(mut value[0u64], clsid, req.r8, req.rdx, req.r9)
+                                } else {
+                                    WB_E_OUTOFMEMORY
+                                }
+                                tbl.release<Vec<win32_combase_b.CombaseBState>>(SLOT_COMBASE_B, move lease, move value)
+                                r
+                            }
+                            .Reentrant | .Contended | .Invalid => WB_CLASS_E_CLASSNOTAVAILABLE
+                        }
+                    }
+                }
+                .None => WB_E_INVALIDARG
+            }
+            hr.cast_unsigned().to_u64()
+        }
+        8u64 => {
+            if req.r9 != 0u64 && wb_probe_span(req.r9, 8u64, true) {
+                port_guest_mem.GuestMemSys.wr_u64(req.r9, 0u64)
+            }
+            let hr = match wb_w25_read_c_guid(req.rcx) {
+                .Some(clsid) => provide { WaveCombaseCHost(sh.share()) } {
+                    match win32_combase_c.activation_registered_factory_unlocked(clsid, wb_u32_lo(req.rdx), req.r8 != 0u64) {
+                        .Ok(punk) => {
+                            if req.r9 != 0u64 && wb_probe_span(req.r9, 8u64, true) {
+                                port_guest_mem.GuestMemSys.wr_u64(req.r9, punk)
+                            }
+                            WB_S_OK
+                        }
+                        .Err(e) => e
+                    }
+                }
+                .None => WB_E_INVALIDARG
+            }
+            hr.cast_unsigned().to_u64()
+        }
+        9u64 => {
+            if win32_combase_c.CombaseCStateLease.take() is .Some(st) {
+                let flags = win32_combase_c.cleanup_flags(st)
+                win32_combase_c.CombaseCStateLease.put(move st)
+                flags.to_u64()
+            } else {
+                0u64
+            }
+        }
+        10u64 => {
+            wb_w25_set_proxy_apt(sh, req.rcx)
+            0u64
+        }
+        11u64 => wb_w25_malloc_spy_op(sh, req.rcx, req.rdx, req.r8)
+        12u64 => {
+            let tid = wb_current_tid()
+            let core_id = match wb_core_apt_for_tid(sh, SLOT_COMBASE_C, tid) {
+                .Some(a) => a.id
+                .None => 0u64
+            }
+            let eff_id = if core_id != 0u64 { core_id } else { req.rdx }
+            let kind: win32_combase_c.ApartmentKind = if req.rcx != 0u64 { .Mta } else { .Sta }
+            let do_rot = false
+            provide { WaveCombaseCHost(sh.share()) } {
+                if win32_combase_c.CombaseCStateLease.take() is .Some(st) {
+                    if eff_id != 0u64 {
+                        win32_combase_c.lifecycle_uninitialize_apartment(mut st, kind, eff_id)
+                    }
+                    if req.r8 != 0u64 {
+                        do_rot = win32_combase_c.rot_cleanup_enabled(st)
+                        win32_combase_c.clear_cleanup_flag(mut st, 2u32)
+                    }
+                    win32_combase_c.CombaseCStateLease.put(move st)
+                }
+                if eff_id != 0u64 {
+                    win32_combase_c.wait_uninitialize_unlocked(kind, eff_id)
+                }
+            }
+            provide { WaveCombaseBHost(sh.share()) } {
+                sh.with { tbl =>
+                    if tbl.claim<Vec<win32_combase_b.CombaseBState>>(SLOT_COMBASE_B, WB_W25_SLOT_TIMEOUT_NS) is .Claimed { lease, value } {
+                        if !value.is_empty() {
+                            win32_combase_b.ctx_uninitialize_thread(mut value[0u64])
+                        }
+                        tbl.release<Vec<win32_combase_b.CombaseBState>>(SLOT_COMBASE_B, move lease, move value)
+                    }
+                }
+            }
+            if eff_id != 0u64 {
+                let b_apt = win32_combase_b.ApartmentId {
+                    kind: if req.rcx != 0u64 { .Mta } else { .Sta }
+                    id: eff_id
+                }
+                let b_meta = new_lease_meta()
+                let b_ctx = LeaseCtx_combase_b { sh: sh.share(), meta: b_meta.share(), timeout_ns: WB_W25_SLOT_TIMEOUT_NS }
+                provide { WaveCombaseBHost(sh.share()), SlotLease_combase_b(move b_ctx) } {
+                    win32_combase_b.ctx_uninitialize_apartment_unlocked(b_apt)
+                }
+                std.sync.Shared.release(move b_meta)
+                provide { WaveCombaseBHost(sh.share()) } {
+                    sh.with { tbl =>
+                        if tbl.claim<Vec<win32_combase_b.CombaseBState>>(SLOT_COMBASE_B, WB_W25_SLOT_TIMEOUT_NS) is .Claimed { lease, value } {
+                            if !value.is_empty() {
+                                win32_combase_b.interface_uninitialize(mut value[0u64], b_apt)
+                                win32_combase_b.cleanup_uninitialize(mut value[0u64], b_apt)
+                                win32_combase_b.light187_uninitialize_apartment(mut value[0u64], b_apt)
+                            }
+                            tbl.release<Vec<win32_combase_b.CombaseBState>>(SLOT_COMBASE_B, move lease, move value)
+                        }
+                    }
+                }
+            }
+            if do_rot {
+                wb_w25_detach_rot_unlocked(sh, 0u64)
+            }
+            if req.r8 != 0u64 {
+                wb_w25_at_host_shutdown()
+            }
+            0u64
+        }
+        _ => return .Some(port_wave_abi.WaveCallReply.unhandled())
+    }
+    .Some(port_wave_abi.WaveCallReply.continue_rax(rax))
+}

@@ -45,7 +45,7 @@ priv fn ole32_dll_get_class_object(
     if !clear_out_ptr(out_va) { return E_POINTER }
     let .Some(clsid) = read_guid_opt(clsid_va) else { return E_INVALIDARG }
     let .Some(iid) = read_guid_opt(iid_va) else { return E_INVALIDARG }
-    if !builtin_known_class(clsid) && clsid != CLSID_INPROCFREEMARSHALER {
+    if !known_class(clsid) && clsid != CLSID_INPROCFREEMARSHALER {
         return CLASS_E_CLASSNOTAVAILABLE
     }
     if iid != IID_IUNKNOWN && iid != IID_ICLASSFACTORY {
@@ -94,7 +94,14 @@ priv fn git_uninitialize(mut state: Ole32BState, apt_id: u64) needs { port_guest
     for i in 0u64..drop_keys.len() {
         let _ = state.git_entries.remove(drop_keys[i])
     }
-    com_release_all(mut state, drop_stms)
+    for i in 0u64..drop_stms.len() {
+        let stm = drop_stms[i]
+        if stm != 0u64 {
+            let _ = com_call3(mut state, stm, 5u64, 0u64, 0u64, 0u64)
+            let _ = Ole32BHost.co_release_marshal_data(stm)
+            com_release(mut state, stm)
+        }
+    }
 }
 
 priv fn dispatch_git(
@@ -138,10 +145,11 @@ priv fn dispatch_git(
                 com_release(mut state, stm_va)
                 return hr_ret(E_POINTER)
             }
-            if Ole32BHost.current_apartment_id() != .Some(owner) {
+            let cur_apt = Ole32BHost.current_apartment_id()
+            if cur_apt != .Some(owner) {
                 let _ = Ole32BHost.co_release_marshal_data(stm_va)
                 com_release(mut state, stm_va)
-                return hr_ret(CO_E_NOTINITIALIZED)
+                return hr_ret(if cur_apt.is_some() { -0x7FFB_FE03i32 } else { CO_E_NOTINITIALIZED })
             }
             let cookie = git_alloc_cookie(mut state)
             state.git_entries.insert(cookie, GitEntry { owner, stream_va: stm_va })
@@ -360,7 +368,7 @@ priv fn dispatch_builtin_cf(
                 if res.hr >= 0i32 { guest_wr_u64(a3, res.ptr) }
                 return hr_ret(res.hr)
             }
-            hr_ret(builtin_create_instance(mut state, cf.clsid, iid, a1, a3) ?? CLASS_E_CLASSNOTAVAILABLE)
+            hr_ret(create_known_instance(mut state, cf.clsid, a1, iid, a3) ?? CLASS_E_CLASSNOTAVAILABLE)
         }
         4u64 => hr_ret(Ole32BHost.lock_server((a1 & LOW_U32_MASK) != 0u64))
         _ => hr_ret(E_NOTIMPL)

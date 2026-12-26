@@ -182,6 +182,433 @@ priv fn ro_report_unhandled_error_unlocked(info_va: u64) -> CombaseCoreUnlockedR
     }
 }
 
+priv fn cml_require_sta_unlocked() -> Result<ApartmentId, i32> needs {
+    CombaseCoreHost, CombaseCoreStateLease
+} {
+    let .Some(st) = CombaseCoreStateLease.take() else { return .Err(E_UNEXPECTED) }
+    let r = cml_require_sta(st)
+    CombaseCoreStateLease.put(move st)
+    r
+}
+
+priv fn ext_writable_unlocked(va: u64, len: u64) -> bool needs {
+    CombaseCoreHost, CombaseCoreStateLease
+} {
+    let .Some(st) = CombaseCoreStateLease.take() else { return false }
+    let ok = ext_writable(st, va, len)
+    CombaseCoreStateLease.put(move st)
+    ok
+}
+
+priv fn internal_do_at_class_create_unlocked(
+    pfn: u64, rclsid_va: u64, riid_va: u64, ppv_va: u64,
+) -> CombaseCoreUnlockedResult needs {
+    port_guest_mem.GuestMemSys, CombaseCoreHost, CombaseCoreStateLease
+} {
+    if !ext_writable_unlocked(ppv_va, 8u64) { return .Handled(res_i32(E_POINTER)) }
+    let _ = guest_wr_u64(ppv_va, 0u64)
+    let .Some(clsid) = guest_read_guid_checked(rclsid_va) else {
+        return .Handled(res_i32(if rclsid_va == 0u64 { E_INVALIDARG } else { E_POINTER }))
+    }
+    let .Some(iid) = guest_read_guid_checked(riid_va) else {
+        return .Handled(res_i32(if riid_va == 0u64 { E_INVALIDARG } else { E_POINTER }))
+    }
+    if pfn == 0u64 || !validate_fn(pfn) { return .Handled(res_i32(E_INVALIDARG)) }
+    if CombaseCoreHost.thread_state_closing() { return .Handled(res_i32(CO_E_DLLNOTFOUND)) }
+    let tid = CombaseCoreHost.current_thread_id()
+    let .Some(st) = CombaseCoreStateLease.take() else { return .StateUnavailable }
+    if current_apartment_id(st).is_none() {
+        CombaseCoreStateLease.put(move st)
+        return .Handled(res_i32(CO_E_DLLNOTFOUND))
+    }
+    let ts = get_thread_state(st, tid)
+    if ts.at_depth >= MAX_AT_HOST_DEPTH {
+        CombaseCoreStateLease.put(move st)
+        return .Handled(res_i32(E_UNEXPECTED))
+    }
+    ts.at_depth += 1u32
+    set_thread_state(mut st, tid, ts)
+    CombaseCoreStateLease.put(move st)
+    let host_tid = CombaseCoreHost.at_host_get_tid()
+    let hr: i32 = if host_tid != 0u32 && host_tid == tid {
+        let scratch: u64 = if CombaseCoreStateLease.take() is .Some(st_s) {
+            let v = alloc_scratch(mut st_s, 40u64)
+            CombaseCoreStateLease.put(move st_s)
+            v
+        } else {
+            0u64
+        }
+        if scratch == 0u64 {
+            E_OUTOFMEMORY
+        } else {
+            let _ = guest_write_guid(scratch, clsid)
+            let _ = guest_write_guid(scratch + 16u64, iid)
+            let _ = guest_wr_u64(scratch + 32u64, 0u64)
+            let call_res = invoke_fn_unlocked(pfn, [scratch, scratch + 16u64, scratch + 32u64])
+            let raw_obj = guest_rd_u64(scratch + 32u64) ?? 0u64
+            if CombaseCoreStateLease.take() is .Some(st_f) {
+                free_scratch(mut st_f, scratch)
+                CombaseCoreStateLease.put(move st_f)
+            }
+            match call_res {
+                .Some(v) => {
+                    let chr = (v & 0xFFFF_FFFFu64).to_u32().cast_signed()
+                    if chr < 0i32 {
+                        chr
+                    } else if raw_obj == 0u64 {
+                        E_FAIL
+                    } else if ext_writable_unlocked(ppv_va, 8u64) {
+                        let _ = guest_wr_u64(ppv_va, raw_obj)
+                        S_OK
+                    } else {
+                        let _ = com_call_release_unlocked(raw_obj)
+                        E_POINTER
+                    }
+                }
+                .None => E_NOTIMPL
+            }
+        }
+    } else {
+        let r = CombaseCoreHost.at_host_dispatch(.GetClassObject, pfn, 0u64, clsid, iid, 0i32)
+        if r is .Stream(stm) {
+            match CombaseCoreHost.get_interface_and_release_stream(stm, iid) {
+                .Handled { hr: shr, ptr } => {
+                    if shr < 0i32 {
+                        shr
+                    } else if ptr == 0u64 {
+                        E_FAIL
+                    } else if ext_writable_unlocked(ppv_va, 8u64) {
+                        let _ = guest_wr_u64(ppv_va, ptr)
+                        S_OK
+                    } else {
+                        let _ = com_call_release_unlocked(ptr)
+                        E_POINTER
+                    }
+                }
+                .Unavailable => E_NOTIMPL
+            }
+        } else if CombaseCoreStateLease.take() is .Some(st_m) {
+            let mhr = materialize_at_result(mut st_m, r, iid, ppv_va)
+            CombaseCoreStateLease.put(move st_m)
+            mhr
+        } else {
+            E_OUTOFMEMORY
+        }
+    }
+    if CombaseCoreStateLease.take() is .Some(st_e) {
+        let ts_end = get_thread_state(st_e, tid)
+        if ts_end.at_depth > 0u32 { ts_end.at_depth -= 1u32 }
+        set_thread_state(mut st_e, tid, ts_end)
+        CombaseCoreStateLease.put(move st_e)
+    }
+    .Handled(res_i32(hr))
+}
+
+priv fn internal_cml_send_receive_unlocked(
+    wake_mask: u32, p_msg: u64, pul_status: u64, p_chnl: u64,
+) -> CombaseCoreUnlockedResult needs {
+    port_guest_mem.GuestMemSys, CombaseCoreHost, CombaseCoreStateLease
+} {
+    let apt = match cml_require_sta_unlocked() { .Ok(a) => a, .Err(hr) => return .Handled(res_i32(hr)) }
+    if p_msg == 0u64 || pul_status == 0u64 || p_chnl == 0u64 { return .Handled(res_i32(E_INVALIDARG)) }
+    if !ext_writable_unlocked(p_msg, RPCOLEMESSAGE_SIZE) || !ext_writable_unlocked(pul_status, 4u64) {
+        return .Handled(res_i32(E_POINTER))
+    }
+    if !is_accessible(p_chnl, 8u64, false) { return .Handled(res_i32(E_POINTER)) }
+    let vtbl = port_guest_mem.GuestMemSys.rd_u64(p_chnl)
+    if vtbl == 0u64 || !is_accessible(vtbl, 17u64 * 8u64, false) { return .Handled(res_i32(E_POINTER)) }
+    let sr2_slot = vtbl + 16u64 * 8u64
+    let sr2_initial = port_guest_mem.GuestMemSys.rd_u64(sr2_slot)
+    if sr2_initial == 0u64 { return .Handled(res_i32(E_NOTIMPL)) }
+    if !validate_fn(sr2_initial) { return .Handled(res_i32(E_POINTER)) }
+    if spans_overlap(p_msg, RPCOLEMESSAGE_SIZE, pul_status, 4u64)
+        || spans_overlap(p_msg, RPCOLEMESSAGE_SIZE, p_chnl, 8u64)
+        || spans_overlap(pul_status, 4u64, p_chnl, 8u64)
+        || spans_overlap(p_msg, RPCOLEMESSAGE_SIZE, vtbl, 17u64 * 8u64)
+        || spans_overlap(pul_status, 4u64, vtbl, 17u64 * 8u64)
+    {
+        return .Handled(res_i32(E_INVALIDARG))
+    }
+    let tid = CombaseCoreHost.current_thread_id()
+    let .Some(st) = CombaseCoreStateLease.take() else { return .StateUnavailable }
+    let ts = get_thread_state(st, tid)
+    if ts.cml_depth >= MAX_CML_DEPTH {
+        CombaseCoreStateLease.put(move st)
+        return .Handled(res_i32(E_UNEXPECTED))
+    }
+    ts.cml_depth += 1u32
+    set_thread_state(mut st, tid, ts)
+    CombaseCoreStateLease.put(move st)
+    let modal_tok: u64 = match CombaseCoreHost.modal_loop_enter(apt.id, wake_mask) {
+        .Handled { hr, token } => {
+            if hr < 0i32 {
+                if CombaseCoreStateLease.take() is .Some(st_e) {
+                    let ts_e = get_thread_state(st_e, tid)
+                    if ts_e.cml_depth > 0u32 { ts_e.cml_depth -= 1u32 }
+                    set_thread_state(mut st_e, tid, ts_e)
+                    CombaseCoreStateLease.put(move st_e)
+                }
+                return .Handled(res_i32(hr))
+            }
+            token
+        }
+        .Unavailable => 0u64
+    }
+    let start_ms = CombaseCoreHost.monotonic_ms()
+    let auto_retries: u32 = 0u32
+    let total_pumps: u32 = 0u32
+    let deferred_quit: Option<i32> = .None
+    let final_hr = RPC_E_CALL_REJECTED
+    for attempt in 0u32..MAX_CML_RETRIES {
+        if cml_require_sta_unlocked() != .Ok(apt) {
+            final_hr = RPC_E_WRONG_THREAD
+            break
+        }
+        if !ext_writable_unlocked(p_msg, RPCOLEMESSAGE_SIZE) || !ext_writable_unlocked(pul_status, 4u64)
+            || port_guest_mem.GuestMemSys.rd_u64(p_chnl) != vtbl
+            || port_guest_mem.GuestMemSys.rd_u64(sr2_slot) != sr2_initial
+            || !validate_fn(sr2_initial)
+        {
+            final_hr = E_POINTER
+            break
+        }
+        let hr: i32 = match invoke_fn_unlocked(sr2_initial, [p_chnl, p_msg, pul_status]) {
+            .Some(v) => (v & 0xFFFF_FFFFu64).to_u32().cast_signed()
+            .None => E_NOTIMPL
+        }
+        if cml_require_sta_unlocked() != .Ok(apt) {
+            final_hr = RPC_E_WRONG_THREAD
+            break
+        }
+        if !is_retry_result(hr) {
+            final_hr = hr
+            break
+        }
+        let wait_ms: u32 = 0u32
+        let do_retry = false
+        let do_wait = false
+        if CombaseCoreHost.registered_message_filter(apt.id) is .Some(flt) {
+            let .Ok(retry_fn) = com_read_slot(flt, 4u64) else {
+                final_hr = E_POINTER
+                break
+            }
+            let _ = com_call_add_ref_unlocked(flt)
+            let elapsed = CombaseCoreHost.monotonic_ms() - start_ms
+            let el32: u32 = if elapsed > std.u32.MAX.to_u64() { std.u32.MAX } else { elapsed.to_u32() }
+            let rtype = if hr == RPC_E_CALL_REJECTED { SERVERCALL_REJECTED } else { SERVERCALL_RETRYLATER }
+            CombaseCoreHost.modal_loop_set_in_filter(modal_tok, true)
+            let dec: u32 = match invoke_fn_unlocked(retry_fn, [flt, 0u64, el32.to_u64(), rtype.to_u64()]) {
+                .Some(v) => (v & 0xFFFF_FFFFu64).to_u32()
+                .None => std.u32.MAX
+            }
+            CombaseCoreHost.modal_loop_set_in_filter(modal_tok, false)
+            let _ = com_call_release_unlocked(flt)
+            if dec < 100u32 {
+                do_retry = true
+            } else if dec != std.u32.MAX {
+                do_retry = true
+                do_wait = true
+                wait_ms = dec
+            }
+        } else if hr == RPC_E_UNEXPECTED && auto_retries < MAX_AUTO_RETRIES {
+            auto_retries += 1u32
+            do_retry = true
+            do_wait = true
+            wait_ms = auto_retries * 10u32
+        }
+        if !do_retry {
+            final_hr = RPC_E_CALL_REJECTED
+            break
+        }
+        final_hr = RPC_E_SERVERCALL_RETRYLATER
+        if do_wait {
+            if attempt + 1u32 >= MAX_CML_RETRIES { break }
+            let bounded = if wait_ms > MAX_SINGLE_RETRY_WAIT_MS { MAX_SINGLE_RETRY_WAIT_MS } else { wait_ms }
+            CombaseCoreHost.modal_loop_set_retry_timer(modal_tok, bounded)
+            let mask = if (wake_mask & (QS_ALLINPUT | QS_ALLPOSTMESSAGE)) == 0u32 {
+                QS_ALLINPUT
+            } else {
+                wake_mask & (QS_ALLINPUT | QS_ALLPOSTMESSAGE)
+            }
+            let deadline = CombaseCoreHost.monotonic_ms() + bounded.to_u64()
+            let batch: u32 = 0u32
+            for _ in 0u32..MAX_WAIT_ITERS {
+                let last_paint: u64 = 0u64
+                while batch < MAX_WAIT_PUMPS && total_pumps < MAX_TOTAL_PUMPS {
+                    let .Some(msg) = CombaseCoreHost.peek_message(modal_tok, PM_REMOVE_NOYIELD) else { break }
+                    batch += 1u32
+                    total_pumps += 1u32
+                    if msg.message == WM_QUIT {
+                        deferred_quit = .Some((msg.wparam & 0xFFFF_FFFFu64).to_u32().cast_signed())
+                        continue
+                    }
+                    if msg.message == WM_PAINT {
+                        if last_paint == msg.hwnd && msg.hwnd != 0u64 { break }
+                        last_paint = msg.hwnd
+                    }
+                    CombaseCoreHost.translate_dispatch_message(msg)
+                }
+                let now = CombaseCoreHost.monotonic_ms()
+                if now >= deadline || batch >= MAX_WAIT_PUMPS || total_pumps >= MAX_TOTAL_PUMPS { break }
+                let rem = (deadline - now).to_u32()
+                if CombaseCoreHost.msg_wait_input(if rem == 0u32 { 1u32 } else { rem }, mask) != WAIT_OBJECT_0 {
+                    break
+                }
+            }
+        }
+    }
+    if modal_tok != 0u64 { CombaseCoreHost.modal_loop_leave(modal_tok) }
+    if deferred_quit is .Some(code) { CombaseCoreHost.post_quit_message(code) }
+    if CombaseCoreStateLease.take() is .Some(st_end) {
+        let ts_end = get_thread_state(st_end, tid)
+        if ts_end.cml_depth > 0u32 { ts_end.cml_depth -= 1u32 }
+        set_thread_state(mut st_end, tid, ts_end)
+        CombaseCoreStateLease.put(move st_end)
+    }
+    .Handled(res_i32(final_hr))
+}
+
+priv fn com_call_qi_raw_unlocked(obj_va: u64, iid: Guid) -> Result<(i32, u64), i32> needs {
+    port_guest_mem.GuestMemSys, CombaseCoreHost, CombaseCoreStateLease
+} {
+    let qi = com_read_slot(obj_va, 0u64)?
+    let .Some(st) = CombaseCoreStateLease.take() else { return .Err(E_OUTOFMEMORY) }
+    let scratch = alloc_scratch(mut st, 24u64)
+    CombaseCoreStateLease.put(move st)
+    if scratch == 0u64 { return .Err(E_OUTOFMEMORY) }
+    let _ = guest_write_guid(scratch, iid)
+    let _ = guest_wr_u64(scratch + 16u64, 0u64)
+    let res = invoke_fn_unlocked(qi, [obj_va, scratch, scratch + 16u64])
+    let out_ptr = guest_rd_u64(scratch + 16u64) ?? 0u64
+    if CombaseCoreStateLease.take() is .Some(st2) {
+        free_scratch(mut st2, scratch)
+        CombaseCoreStateLease.put(move st2)
+    }
+    let .Some(raw) = res else { return .Err(E_NOTIMPL) }
+    let hr = (raw & 0xFFFF_FFFFu64).to_u32().cast_signed()
+    if hr < 0i32 { return .Err(hr) }
+    .Ok((hr, out_ptr))
+}
+
+priv fn internal_co_register_surrogated_object_unlocked(obj_va: u64) -> CombaseCoreUnlockedResult needs {
+    port_guest_mem.GuestMemSys, CombaseCoreHost, CombaseCoreStateLease
+} {
+    if CombaseCoreHost.thread_state_closing() { return .Handled(res_i32(E_UNEXPECTED)) }
+    let tid = CombaseCoreHost.current_thread_id()
+    let .Some(st0) = CombaseCoreStateLease.take() else { return .StateUnavailable }
+    let apt = current_apartment_id_for(st0, tid)
+    let ts = get_thread_state(st0, tid)
+    if ts.surrogate_querying {
+        CombaseCoreStateLease.put(move st0)
+        return .Handled(res_i32(E_UNEXPECTED))
+    }
+    ts.surrogate_querying = true
+    set_thread_state(mut st0, tid, ts)
+    CombaseCoreStateLease.put(move st0)
+
+    let active_res = com_call_qi_raw_unlocked(obj_va, IID_IOLE_INPLACE_ACTIVE_OBJECT)
+
+    let .Some(st1) = CombaseCoreStateLease.take() else { return .StateUnavailable }
+    let ts2 = get_thread_state(st1, tid)
+    ts2.surrogate_querying = false
+    set_thread_state(mut st1, tid, ts2)
+    let cur_apt = current_apartment_id_for(st1, tid)
+    CombaseCoreStateLease.put(move st1)
+
+    let active = match active_res {
+        .Ok((hr, p)) => {
+            if hr != S_OK && p == 0u64 { return .Handled(res_i32(hr)) }
+            if p == 0u64 { return .Handled(res_i32(S_OK)) }
+            p
+        }
+        .Err(hr) => return .Handled(res_i32(if hr == E_NOINTERFACE { S_OK } else { hr }))
+    }
+    let .Ok(rel_fn) = com_read_slot(active, 2u64) else { return .Handled(res_i32(E_POINTER)) }
+    let gw_res = com_read_slot_notimpl(active, 3u64)
+    let tr_res = com_read_slot_notimpl(active, 5u64)
+    let fail_hr: i32 = S_OK
+    let is_sta = match apt { .Some(a) => !a.is_mta, .None => false }
+    if !is_sta || cur_apt != apt || CombaseCoreHost.thread_state_closing() {
+        fail_hr = CO_E_NOTINITIALIZED
+    } else if gw_res is .Err(hr) {
+        fail_hr = hr
+    } else if tr_res is .Err(hr) {
+        fail_hr = hr
+    } else if CombaseCoreHost.ole_tls_alloc() is .Handled(hr) {
+        if hr != S_OK { fail_hr = hr }
+    }
+    if fail_hr != S_OK {
+        if validate_fn(rel_fn) { let _ = invoke_fn_unlocked(rel_fn, [active]) }
+        return .Handled(res_i32(fail_hr))
+    }
+
+    let .Some(st2) = CombaseCoreStateLease.take() else {
+        if validate_fn(rel_fn) { let _ = invoke_fn_unlocked(rel_fn, [active]) }
+        return .StateUnavailable
+    }
+    let list_len = match st2.surrogates.get_view(tid) { .Some(l) => l.len(), .None => 0u64 }
+    if list_len >= MAX_SURROGATES {
+        CombaseCoreStateLease.put(move st2)
+        if validate_fn(rel_fn) { let _ = invoke_fn_unlocked(rel_fn, [active]) }
+        return .Handled(res_i32(E_OUTOFMEMORY))
+    }
+    let node = alloc_scratch(mut st2, 24u64)
+    if node == 0u64 {
+        CombaseCoreStateLease.put(move st2)
+        if validate_fn(rel_fn) { let _ = invoke_fn_unlocked(rel_fn, [active]) }
+        return .Handled(res_i32(E_OUTOFMEMORY))
+    }
+    let prev: u64 = match st2.surrogates.get_view(tid) {
+        .Some(l) if !l.is_empty() => match l.get_view(l.len() - 1u64) { .Some(e) => e.node_va, .None => 0u64 }
+        _ => 0u64
+    }
+    CombaseCoreStateLease.put(move st2)
+
+    let _ = guest_wr_u64(node, active)
+    let _ = guest_wr_u64(node + 8u64, 0u64)
+    let _ = guest_wr_u64(node + 16u64, prev)
+    if CombaseCoreHost.ole_tls_set_surrogates(node) is .Handled(false) {
+        if CombaseCoreStateLease.take() is .Some(st_f) {
+            free_scratch(mut st_f, node)
+            CombaseCoreStateLease.put(move st_f)
+        }
+        if validate_fn(rel_fn) { let _ = invoke_fn_unlocked(rel_fn, [active]) }
+        return .Handled(res_i32(E_POINTER))
+    }
+
+    let .Some(st3) = CombaseCoreStateLease.take() else { return .StateUnavailable }
+    let list: Vec<SurrogateEntry> = st3.surrogates.remove(tid) ?? Vec.new()
+    let cur_prev: u64 = if list.is_empty() {
+        0u64
+    } else {
+        match list.get_view(list.len() - 1u64) { .Some(e) => e.node_va, .None => 0u64 }
+    }
+    if cur_prev != prev { let _ = guest_wr_u64(node + 16u64, cur_prev) }
+    let gw_fn = match gw_res { .Ok(f) => f, .Err(_) => 0u64 }
+    let tr_fn = match tr_res { .Ok(f) => f, .Err(_) => 0u64 }
+    list.push(SurrogateEntry {
+        object_va: active, node_va: node, hwnd: .None, retired: false,
+        release_fn: rel_fn, get_window_fn: gw_fn, translate_fn: tr_fn
+    })
+    st3.surrogates.insert(tid, move list)
+    CombaseCoreStateLease.put(move st3)
+    .Handled(res_i32(S_OK))
+}
+
+priv fn com_read_slot_notimpl(obj_va: u64, slot: u64) -> Result<u64, i32> needs {
+    port_guest_mem.GuestMemSys, CombaseCoreHost
+} {
+    if obj_va == 0u64 || !is_accessible(obj_va, 8u64, false) { return .Err(E_POINTER) }
+    let vtbl = port_guest_mem.GuestMemSys.rd_u64(obj_va)
+    let .Some(off) = checked_mul64(slot, 8u64) else { return .Err(E_POINTER) }
+    let .Some(entry) = checked_add64(vtbl, off) else { return .Err(E_POINTER) }
+    if vtbl == 0u64 || !is_accessible(entry, 8u64, false) { return .Err(E_POINTER) }
+    let target = port_guest_mem.GuestMemSys.rd_u64(entry)
+    if target == 0u64 { return .Err(E_NOTIMPL) }
+    if !validate_fn(target) { return .Err(E_POINTER) }
+    .Ok(target)
+}
+
 /// Dispatch callback-invoking `win32_combase_core` tokens with `CombaseCoreStateLease`.
 pub fn try_dispatch_unlocked(
     va: u64,
@@ -191,6 +618,18 @@ pub fn try_dispatch_unlocked(
 } {
     let .Some(id) = export_id_from_va(DISPATCH_BASE, DISPATCH_STRIDE, va) else {
         return .Fallback
+    }
+    if id == 27u32 {
+        return .Handled(res_i32(co_get_treat_as_class(a.rcx, a.rdx)))
+    }
+    if id == 89u32 {
+        return internal_cml_send_receive_unlocked(a.u32(0u64), a.rdx, a.r8, a.r9)
+    }
+    if id == 94u32 {
+        return internal_co_register_surrogated_object_unlocked(a.rcx)
+    }
+    if id == 96u32 {
+        return internal_do_at_class_create_unlocked(a.rcx, a.rdx, a.r8, a.r9)
     }
     if id == 111u32 {
         return internal_unmarshal_objref_unlocked(a.rcx, a.rdx)

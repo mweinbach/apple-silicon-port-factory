@@ -225,6 +225,15 @@ priv layer WaveOle32BHost(
         wole_wr_pb_guid(sc, clsid)
         wole_wr_pb_guid(sc + 16u64, iid)
         let a: [u64; 5] = [sc, clsctx.to_u64(), 0u64, sc + 16u64, sc + 32u64]
+        let tid = wole_w25_cur_tid()
+        let armed = wole_slot_owned_by_self(sh, SLOT_OLE32_B)
+        if armed {
+            let empty: [u8; 0] = []
+            let _ = wole_shared_register(WOLE_KIND_W25_SKIP_DGC, tid, 1u64, 0u64, empty)
+        }
+        defer {
+            if armed { let _ = wole_shared_remove(WOLE_KIND_W25_SKIP_DGC, tid) }
+        }
         let hr = wole_op_i32(port_wave_abi.WAVE_OP_CO_GET_CLASS_OBJECT, 0u64, a, WOLE_REGDB_E_CLASSNOTREG)
         let ptr = if hr >= 0i32 { port_guest_mem.GuestMemSys.rd_u64(sc + 32u64) } else { 0u64 }
         win32_ole32_b.HostComResult { hr, ptr }
