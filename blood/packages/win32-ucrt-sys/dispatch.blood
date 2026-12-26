@@ -106,8 +106,15 @@ priv fn dispatch_band_0(
         63u64 => res_u64(ucrt_aligned_offset_recalloc(mut state, mut crt, a.rcx, a.rdx, a.r8, a.r9, a.arg(4u64))) // _aligned_offset_recalloc
         64u64 => res_u64(ucrt_aligned_recalloc(mut state, mut crt, a.rcx, a.rdx, a.r8, a.r9)) // _aligned_recalloc
         65u64 => res_outcome(ucrt_assert(mut crt, a.rcx, a.rdx, arg_u32(a.r8))) // _assert
-        66u64 => { UcrtSysHost.beep(arg_u32(a.rcx), arg_u32(a.rdx))
-            res_u64(0u64) } // _beep
+        66u64 => {
+            let freq = arg_u32(a.rcx)
+            if freq < 37u32 || freq > 32767u32 {
+                win32_rt_base.tls_set_last_error(win32_abi_core.ERROR_INVALID_PARAMETER)
+            } else {
+                UcrtSysHost.beep(freq, arg_u32(a.rdx))
+            }
+            res_u64(0u64)
+        } // _beep
         67u64 => res_f64(ucrt_cabs_unchecked(a.rcx)) // _cabs
         68u64 => res_u64(ucrt_calloc_base(mut crt, a.rcx, a.rdx)) // _calloc_base
         69u64 => res_i32(ucrt_chdir(mut crt, a.rcx)) // _chdir
@@ -143,7 +150,7 @@ priv fn dispatch_band_0(
         99u64 => res_outcome(ucrt_spawn_vec(mut crt, P_OVERLAY, a.rcx, a.rdx, a.r8, false, false)) // _execve
         100u64 => res_outcome(ucrt_spawn_vec(mut crt, P_OVERLAY, a.rcx, a.rdx, 0u64, false, true)) // _execvp
         101u64 => res_outcome(ucrt_spawn_vec(mut crt, P_OVERLAY, a.rcx, a.rdx, a.r8, false, true)) // _execvpe
-        102u64 => res_u64(ucrt_expand(mut crt, a.rcx, a.rdx)) // _expand
+        102u64 => res_u64(ucrt_expand_with_alloc(mut crt, a.rcx, a.rdx)) // _expand
         103u64 => res_i32(ucrt_fd_int(mut crt, a.rcx, arg_i16(a.rdx)).to_i32()) // _fd_int
         104u64 => res_i32(ucrt_fdexp(mut crt, a.rcx, x.f32(1u64), arg_i32(a.r8)).to_i32()) // _fdexp
         105u64 => res_f32(ucrt_fdlog(mut crt, x.f32(0u64), arg_i32(a.rdx))) // _fdlog
@@ -199,10 +206,10 @@ priv fn dispatch_band_1(
         134u64 => res_i32(ucrt_get_daylight_with_io(mut state, mut crt, a.rcx)) // _get_daylight
         135u64 => res_i32(ucrt_get_dstbias_with_io(mut state, mut crt, a.rcx)) // _get_dstbias
         136u64 => res_i32(ucrt_get_pgmptr(mut state, mut crt, a.rcx, false)) // _get_pgmptr
-        137u64 => res_u64(ucrt_get_terminate(state)) // _get_terminate
+        137u64 => res_u64(win32_crt.crt_get_terminate_handler(crt)) // _get_terminate
         138u64 => res_i32(ucrt_get_timezone_with_io(mut state, mut crt, a.rcx)) // _get_timezone
         139u64 => res_i32(ucrt_get_tzname_with_io(mut state, mut crt, a.rcx, a.rdx, a.r8, arg_i32(a.r9))) // _get_tzname
-        140u64 => res_u64(ucrt_get_unexpected(state)) // _get_unexpected
+        140u64 => res_u64(win32_crt.crt_get_unexpected_handler(crt)) // _get_unexpected
         141u64 => res_i32(ucrt_get_pgmptr(mut state, mut crt, a.rcx, true)) // _get_wpgmptr
         142u64 => res_i32(ucrt_getch(mut crt)) // _getch
         143u64 => res_u64(ucrt_getdcwd(mut crt, 0i32, a.rcx, arg_i32(a.rdx), false)) // _getcwd
@@ -368,7 +375,10 @@ priv fn dispatch_band_2(
         282u64 => { let _ = ucrt_controlfp(mut state, arg_u32(a.rcx), arg_u32(a.rdx))
             res_u64(0u64) } // _set_controlfp
         283u64 => res_i32(0i32) // _set_sbh_threshold
-        284u64 => res_u64(ucrt_set_se_translator(mut state, a.rcx)) // _set_se_translator
+        284u64 => {
+            let _ = ucrt_set_se_translator(mut state, a.rcx)
+            res_u64(win32_crt.crt_set_se_translator(mut crt, a.rcx))
+        } // _set_se_translator
         285u64 => { ucrt_seterrormode(mut state, arg_i32(a.rcx))
             res_u64(0u64) } // _seterrormode
         286u64 => res_i32(ucrt_setmbcp(mut state, mut crt, arg_i32(a.rcx))) // _setmbcp
@@ -676,8 +686,14 @@ priv fn dispatch_band_4(
         546u64 => res_f64(win32_crt.crt_ldexp(mut crt, x.f64(0u64), arg_i32(a.rdx))) // scalblnl
         547u64 => res_f32(ucrt_ldexpf(mut crt, x.f32(0u64), arg_i32(a.rdx))) // scalbnf
         548u64 => res_f64(win32_crt.crt_ldexp(mut crt, x.f64(0u64), arg_i32(a.rdx))) // scalbnl
-        549u64 => res_u64(ucrt_set_terminate(mut state, a.rcx)) // set_terminate
-        550u64 => res_u64(ucrt_set_unexpected(mut state, a.rcx)) // set_unexpected
+        549u64 => {
+            let _ = ucrt_set_terminate(mut state, a.rcx)
+            res_u64(win32_crt.crt_set_terminate_handler(mut crt, a.rcx))
+        } // set_terminate
+        550u64 => {
+            let _ = ucrt_set_unexpected(mut state, a.rcx)
+            res_u64(win32_crt.crt_set_unexpected_handler(mut crt, a.rcx))
+        } // set_unexpected
         551u64 => res_i32(ucrt_run_system_with_io(mut crt, a.rcx, false)) // system
         552u64 => res_f64(ucrt_tgamma(mut crt, x.f64(0u64))) // tgamma
         553u64 => res_f32(ucrt_tgammaf(mut crt, x.f32(0u64))) // tgammaf

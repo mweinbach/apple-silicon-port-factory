@@ -10,6 +10,23 @@
 /// `_wasctime*`, `_ctime*`, `_wctime*`, `_get_{timezone,daylight,dstbias}`).
 namespace win32_msvcrt_ext
 
+priv fn cal_fail_if(
+    mut crt: win32_crt.CrtState,
+    vc: bool,
+    invoke: bool,
+    err: i32,
+) -> Option<win32_crt.CrtCallOutcome> needs {
+    port_guest_mem.GuestMemSys,
+    x86_eh.GuestDispatch,
+    MsvcrtExtHost,
+} {
+    let _ = win32_crt.crt_set_errno(mut crt, err)
+    if invoke {
+        return dispatch_invalid_param(crt, vc, 0u64, 0u64, 0u64, 0u32, 0u64)
+    }
+    .None
+}
+
 priv fn cal_fail(
     mut crt: win32_crt.CrtState,
     vc: bool,
@@ -19,8 +36,7 @@ priv fn cal_fail(
     x86_eh.GuestDispatch,
     MsvcrtExtHost,
 } {
-    let _ = win32_crt.crt_set_errno(mut crt, err)
-    dispatch_invalid_param(crt, vc, 0u64, 0u64, 0u64, 0u32, 0u64)
+    cal_fail_if(mut crt, vc, true, err)
 }
 
 priv fn is_leap_year(y: i64) -> bool {
@@ -46,10 +62,11 @@ priv fn write_tm_invalid(out_va: u64) needs { port_guest_mem.GuestMemSys } {
 priv fn unix_to_tm(secs_in: i64, is_local: bool, dst: i32, out_va: u64) -> bool needs {
     port_guest_mem.GuestMemSys,
 } {
-    // Win64 MSVC accepts [0, 32536799999] (up to 3001-01-19).
-    if secs_in < 0i64 || secs_in > 32536799999i64 { return false }
-    let days = secs_in / 86400i64
-    let rem = secs_in % 86400i64
+    // Win64 MSVC `_gmtime64` accepts [-43200, 32536799999] (caller bounds `is_local`/32-bit).
+    if secs_in < -43200i64 || secs_in > 32536799999i64 { return false }
+    let rem0 = secs_in % 86400i64
+    let rem = if rem0 < 0i64 { rem0 + 86400i64 } else { rem0 }
+    let days = (secs_in - rem) / 86400i64
     let hour = (rem / 3600i64).to_i32()
     let min = ((rem % 3600i64) / 60i64).to_i32()
     let sec = (rem % 60i64).to_i32()
@@ -148,14 +165,15 @@ priv fn caltime_into(
     MsvcrtExtHost,
 } {
     if out_va == 0u64 {
-        return (cal_fail(mut crt, vc, win32_crt.EINVAL), win32_crt.EINVAL)
+        return (cal_fail_if(mut crt, vc, vc, win32_crt.EINVAL), win32_crt.EINVAL)
     }
     write_tm_invalid(out_va)
     if t_va == 0u64 {
-        return (cal_fail(mut crt, vc, win32_crt.EINVAL), win32_crt.EINVAL)
+        return (cal_fail_if(mut crt, vc, vc, win32_crt.EINVAL), win32_crt.EINVAL)
     }
     let raw = read_time_arg(t_va, is_64)
-    if raw < 0i64 || (!is_64 && raw > 0x7FFF_FFFFi64) || raw > 32536799999i64 {
+    let min_sec = if is_64 && !is_local { -43200i64 } else { 0i64 }
+    if raw < min_sec || (!is_64 && raw > 0x7FFF_FFFFi64) || raw > 32536799999i64 {
         let _ = win32_crt.crt_set_errno(mut crt, win32_crt.EINVAL)
         return (.None, win32_crt.EINVAL)
     }
@@ -201,7 +219,7 @@ priv fn op_caltime(
     let is_64 = (flags & 2u32) != 0u32
     let is_local = (flags & 4u32) != 0u32
     if t_va == 0u64 {
-        if cal_fail(mut crt, vc, win32_crt.EINVAL) is .Some(out) { return res_ok(out) }
+        if cal_fail_if(mut crt, vc, vc, win32_crt.EINVAL) is .Some(out) { return res_ok(out) }
         return res_u64(0u64)
     }
     let tid = MsvcrtExtHost.current_thread_id()
@@ -235,7 +253,7 @@ priv fn op_ftime(
     let ms = (if ms_total >= 0i64 { ms_total % 1000i64 } else { 0i64 }).to_u16()
     let tz_min = (MsvcrtExtHost.tz_offset_seconds() / 60).to_i16()
     let dst: i16 = if MsvcrtExtHost.is_dst() { 1i16 } else { 0i16 }
-    let _ = g_zero(out_va, 16u64)
+    let _ = g_zero(out_va, if is_64 { 16u64 } else { 12u64 })
     if is_64 {
         let _ = g_wr_i64(out_va + 0u64, secs)
         let _ = g_wr_u16(out_va + 8u64, ms)
@@ -270,8 +288,9 @@ priv fn op_get_tzname(
     }
     let _ = g_wr_u64(len_va, 0u64)
     if index != 0 && index != 1 {
-        if out_va != 0u64 && size > 0u64 { let _ = g_wr_u8(out_va, 0u8) }
-        if cal_fail(mut crt, vc, win32_crt.EINVAL) is .Some(out) { return res_ok(out) }
+        let _ = g_wr_u64(len_va, std.u64.MAX)
+        if vc && out_va != 0u64 && size > 0u64 { let _ = g_wr_u8(out_va, 0u8) }
+        if cal_fail_if(mut crt, vc, vc, win32_crt.EINVAL) is .Some(out) { return res_ok(out) }
         return res_i32(win32_crt.EINVAL)
     }
     let s_va = g_rd_u64(st.tzname_va + index.to_u64() * 8u64) ?? st.cxx.str_empty
@@ -313,13 +332,18 @@ priv fn op_fixed_time(
     let is_time = (flags & 2u32) != 0u32
     let secure = (flags & 4u32) != 0u32
     let wide = (flags & 8u32) != 0u32
-    if out_va == 0u64 || (secure && size_in == 0u64) {
-        if cal_fail(mut crt, vc, win32_crt.EINVAL) is .Some(out) { return res_ok(out) }
+    if out_va == 0u64 {
+        if cal_fail_if(mut crt, vc, vc, win32_crt.EINVAL) is .Some(out) { return res_ok(out) }
         return if secure { res_i32(win32_crt.EINVAL) } else { res_u64(0u64) }
+    }
+    if secure && size_in == 0u64 {
+        let code = if vc { win32_crt.EINVAL } else { win32_crt.ERANGE }
+        if cal_fail_if(mut crt, vc, vc, code) is .Some(out) { return res_ok(out) }
+        return res_i32(code)
     }
     if secure && size_in < 9u64 {
         sec_write_zero_unit(out_va, wide)
-        if cal_fail(mut crt, vc, win32_crt.ERANGE) is .Some(out) { return res_ok(out) }
+        if cal_fail_if(mut crt, vc, vc, win32_crt.ERANGE) is .Some(out) { return res_ok(out) }
         return res_i32(win32_crt.ERANGE)
     }
     let ms = MsvcrtExtHost.now_unix_millis()
@@ -481,7 +505,8 @@ priv fn op_ctime_s(
     let is_64 = (flags & 2u32) != 0u32
     let wide = (flags & 4u32) != 0u32
     if out_va == 0u64 || size < 26u64 || t_va == 0u64 {
-        if out_va != 0u64 && size > 0u64 { sec_write_zero_unit(out_va, wide) }
+        // Legacy CRTs (`version < 140`) leave `out[0]` untouched when `size < 26`.
+        if out_va != 0u64 && size >= 26u64 { sec_write_zero_unit(out_va, wide) }
         if cal_fail(mut crt, vc, win32_crt.EINVAL) is .Some(out) { return res_ok(out) }
         return res_i32(win32_crt.EINVAL)
     }
@@ -492,6 +517,11 @@ priv fn op_ctime_s(
     if out_opt is .Some(out) { return res_ok(out) }
     if rc != 0 {
         sec_write_zero_unit(out_va, wide)
+        if wide && !is_64 {
+            if dispatch_invalid_param(crt, vc, 0u64, 0u64, 0u64, 0u32, 0u64) is .Some(out) {
+                return res_ok(out)
+            }
+        }
         return res_i32(rc)
     }
     op_asctime_s(mut crt, (if vc { 1u32 } else { 0u32 }) | (if wide { 2u32 } else { 0u32 }), out_va, size, tm_buf)

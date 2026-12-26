@@ -41,6 +41,7 @@ priv fn op_coll(
     let wide = (flags & 2u32) != 0u32
     let ignore = (flags & 4u32) != 0u32
     let bounded = (flags & 8u32) != 0u32
+    if bounded && n_in == 0u64 { return res_i32(0) }
     if a_va == 0u64 || b_va == 0u64 || (bounded && n_in > 0x7FFF_FFFFu64) {
         if mb_fail(mut crt, vc, win32_crt.EINVAL) is .Some(out) { return res_ok(out) }
         return res_i32(NLSCMPERROR)
@@ -59,13 +60,14 @@ priv fn op_coll(
     res_i32(0)
 }
 
-/// `flags`: bit0=vc, bit1=wide.
+/// `flags`: bit0=vc, bit1=wide, bit2=has_locale.
 priv fn op_xfrm(
     mut crt: win32_crt.CrtState,
     flags: u32,
     dst: u64,
     src: u64,
     n: u64,
+    loc_ptr: u64,
 ) -> win32_crt.CrtDispatchResult needs {
     port_guest_mem.GuestMemSys,
     x86_eh.GuestDispatch,
@@ -73,6 +75,7 @@ priv fn op_xfrm(
 } {
     let vc = (flags & 1u32) != 0u32
     let wide = (flags & 2u32) != 0u32
+    let has_loc = (flags & 4u32) != 0u32
     if n > 0x7FFF_FFFFu64 || src == 0u64 || (dst == 0u64 && n != 0u64) {
         if dst != 0u64 && n != 0u64 && n <= 0x7FFF_FFFFu64 {
             sec_write_zero_unit(dst, wide)
@@ -81,12 +84,37 @@ priv fn op_xfrm(
         return res_u64(0x7FFF_FFFFu64) // INT_MAX
     }
     let slen = sec_len_bounded(src, win32_crt.MAX_STR_SCAN, wide)
+    let is_non_c = false
+    if has_loc && loc_ptr != 0u64 {
+        let loc_va = g_rd_u64(loc_ptr) ?? 0u64
+        if loc_va != 0u64 {
+            let col_cp = g_rd_u32(loc_va + 8u64) ?? 0u32
+            let col_lcid = g_rd_u32(loc_va + 16u64) ?? 0u32
+            is_non_c = col_cp != 0u32 || col_lcid != 0u32
+        }
+    }
+    if is_non_c {
+        if slen == 0u64 {
+            if dst != 0u64 && n != 0u64 { sec_write_zero_unit(dst, wide) }
+            return res_u64(0u64)
+        }
+        // Without a host `LCMapStringEx(LCMAP_SORTKEY)` implementation, match
+        // `ucrt/locale.rs` and report `EILSEQ` rather than fabricating sort keys.
+        let probe = MsvcrtExtHost.nls_lc_map_string_ex(0u64, 0x400u32, src, slen.to_i32(), 0u64, 0)
+        if probe <= 0 {
+            if dst != 0u64 && n != 0u64 { sec_write_zero_unit(dst, wide) }
+            let _ = win32_crt.crt_set_errno(mut crt, 42) // EILSEQ
+            return res_u64(0x7FFF_FFFFu64)
+        }
+    }
     if dst != 0u64 && n > 0u64 {
         if slen < n {
             for i in 0u64..slen {
                 sec_wr_u(dst, i, wide, sec_rd_u(src, i, wide))
             }
-            sec_wr_u(dst, slen, wide, 0u16)
+            for i in slen..n {
+                sec_wr_u(dst, i, wide, 0u16)
+            }
         } else {
             for i in 0u64..n {
                 sec_wr_u(dst, i, wide, sec_rd_u(src, i, wide))
@@ -116,19 +144,33 @@ priv fn op_mbcoll(
     op_coll(mut crt, cf, a_va, b_va, n)
 }
 
-priv fn is_mb_lead(st: MsvcrtExtState, b: u8) -> bool needs { port_guest_mem.GuestMemSys } {
+priv fn is_mb_lead(st: MsvcrtExtState, loc_ptr: u64, b: u8) -> bool needs { port_guest_mem.GuestMemSys } {
+    if loc_ptr != 0u64 {
+        let mb_va = g_rd_u64(loc_ptr + 8u64) ?? 0u64
+        if mb_va != 0u64 {
+            let bits = g_rd_u8(mb_va + 29u64 + b.to_u64()) ?? 0u8
+            return (bits & 0x04u8) != 0u8 // _M1
+        }
+        let loc_va = g_rd_u64(loc_ptr) ?? 0u64
+        if loc_va != 0u64 {
+            let cp = g_rd_u32(loc_va + 4u64) ?? 0u32
+            return dbcs_lead_byte(cp, b)
+        }
+        return false
+    }
     if st.mbctype_va == 0u64 { return false }
     let bits = g_rd_u8(st.mbctype_va + 1u64 + b.to_u64()) ?? 0u8
     (bits & 0x04u8) != 0u8 // _M1
 }
 
-/// `_ismbslead` / `_ismbstrail` (`flags`: bit0=vc, bit1=trail).
+/// `_ismbslead[_l]` / `_ismbstrail[_l]` (`flags`: bit0=vc, bit1=trail, bit2=has_locale).
 priv fn op_mbpos(
     st: MsvcrtExtState,
     mut crt: win32_crt.CrtState,
     flags: u32,
     start_va: u64,
     pos_va: u64,
+    loc_arg: u64,
 ) -> win32_crt.CrtDispatchResult needs {
     port_guest_mem.GuestMemSys,
     x86_eh.GuestDispatch,
@@ -136,6 +178,7 @@ priv fn op_mbpos(
 } {
     let vc = (flags & 1u32) != 0u32
     let want_trail = (flags & 2u32) != 0u32
+    let loc_ptr = if (flags & 4u32) != 0u32 { loc_arg } else { 0u64 }
     if start_va == 0u64 || pos_va == 0u64 {
         if mb_fail(mut crt, vc, win32_crt.EINVAL) is .Some(out) { return res_ok(out) }
         return res_i32(0)
@@ -147,7 +190,7 @@ priv fn op_mbpos(
         if b == 0u8 { return res_i32(0) }
         if state == 1 {
             state = -1
-        } else if is_mb_lead(st, b) {
+        } else if is_mb_lead(st, loc_ptr, b) {
             state = 1
         } else {
             state = 0
@@ -160,17 +203,21 @@ priv fn op_mbpos(
     res_i32(0)
 }
 
+/// `_mbsbtype[_l]` (`flags`: bit0=vc, bit1=has_locale).
 priv fn op_mbsbtype(
     st: MsvcrtExtState,
     mut crt: win32_crt.CrtState,
-    vc: bool,
+    flags: u32,
     s_va: u64,
     n: u64,
+    loc_arg: u64,
 ) -> win32_crt.CrtDispatchResult needs {
     port_guest_mem.GuestMemSys,
     x86_eh.GuestDispatch,
     MsvcrtExtHost,
 } {
+    let vc = (flags & 1u32) != 0u32
+    let loc_ptr = if (flags & 2u32) != 0u32 { loc_arg } else { 0u64 }
     if s_va == 0u64 {
         if mb_fail(mut crt, vc, win32_crt.EINVAL) is .Some(out) { return res_ok(out) }
         return res_i32(-1) // _MBC_ILLEGAL
@@ -181,7 +228,7 @@ priv fn op_mbsbtype(
         if b == 0u8 { return res_i32(-1) }
         if kind == 1 {
             kind = 2 // _MBC_TRAIL
-        } else if is_mb_lead(st, b) {
+        } else if is_mb_lead(st, loc_ptr, b) {
             kind = 1 // _MBC_LEAD
         } else {
             kind = 0 // _MBC_SINGLE
@@ -211,6 +258,7 @@ priv fn op_configthreadlocale(
     }
     let enabled = flag == 1
     st.per_thread_locale.insert(tid, enabled)
+    on_thread_locale_mode_change(mut st, tid, enabled)
     let _ = win32_crt.crt_configthreadlocale(mut crt, flag)
     if st.ptd_by_tid.lookup(tid) is .Some((ptd_va, _, _)) {
         if ptd_va != 0u64 {

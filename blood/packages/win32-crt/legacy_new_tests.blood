@@ -251,8 +251,8 @@ test "win32_crt registers msvcr80..120 without clobbering win32-msvcp, plus qsor
 
         // Legacy data exports (including `_fmode`) and `msvcrt` non-throwing new rebind.
         assert CRT_DATA_EXPORT_NAMES.len() == 20u64
-        assert crt_legacy_data_exports(state).len() == 44u64
-        assert register_msvcr_legacy_data_exports(mut reg, state) == 44u64
+        assert crt_legacy_data_exports(state).len() == 34u64
+        assert register_msvcr_legacy_data_exports(mut reg, state) == 34u64
         assert (try reg.resolve_name("msvcr120.dll", "_fmode")).is_ok()
         assert register_msvcrt_nothrow_new_exports(mut reg, base, 16u64) == 4u64
         assert reg.resolve_name("msvcrt.dll", "??2@YAPEAX_K@Z")? == .FnPtr(base + EXP_MSVCRT_OP_NEW_NOTHROW.to_u64() * 16u64)
@@ -330,5 +330,49 @@ test "win32_crt registers msvcr80..120 without clobbering win32-msvcp, plus qsor
         crt_lock_file(mut state, dyn_f)
         crt_release_file_lock(mut state, dyn_f)
         assert state.file_lock_depth(dyn_f) == 0u32
+    }
+}
+
+test "win32_crt compat handlers, EXP_FMODE data-only legacy IDs, and PTD errno binding" {
+    provide { port_guest_mem.GuestMemSys, CrtAllocator.GuestHeap, CrtCallbackRunner.Unavailable } {
+        let ps = port_guest_mem.page_size()
+        let page = port_guest_mem.GuestMemSys.vm_alloc(0u64, ps, port_guest_mem.PROT_RW, 0)
+        assert page != 0u64
+        defer { let _ = port_guest_mem.GuestMemSys.vm_free(page, ps) }
+
+        let state = CrtState.default_state()?
+        defer state.destroy()
+
+        // `_fmode` is emitted strictly via `crt_legacy_data_exports` so `msvcr80..120`
+        // synthetic EAT entries remain `.DataPtr` instead of being replaced by `.FnPtr`.
+        for dll in MSVCR_LEGACY_DLL_NAMES {
+            for lid in msvcr_legacy_export_ids(dll) {
+                assert lid != EXP_FMODE
+            }
+        }
+        assert crt_p_pctype(state) != 0u64
+
+        // Shared per-thread `terminate`, `unexpected`, and `_se_translator` slots.
+        assert crt_get_terminate_handler(state) == 0u64
+        assert crt_set_terminate_handler(mut state, 0x1111u64) == 0u64
+        assert crt_get_terminate_handler(state) == 0x1111u64
+        assert crt_set_terminate_handler(mut state, 0u64) == 0x1111u64
+        assert crt_set_unexpected_handler(mut state, 0x2222u64) == 0u64
+        assert crt_get_unexpected_handler(state) == 0x2222u64
+        assert crt_set_unexpected_handler(mut state, 0u64) == 0x2222u64
+        assert crt_set_se_translator(mut state, 0x3333u64) == 0u64
+        assert crt_get_se_translator(state) == 0x3333u64
+        assert crt_set_se_translator(mut state, 0u64) == 0x3333u64
+
+        // Binding PTD `+0x10`/`+0x14` migrates existing `_errno`/`__doserrno` values.
+        assert crt_set_errno(mut state, EINVAL) == 0i32
+        assert crt_set_doserrno(mut state, 87u32) == 0i32
+        let ptd_err = page + 0x10u64
+        let ptd_dos = page + 0x14u64
+        crt_bind_thread_errno_slots(mut state, ptd_err, ptd_dos)
+        assert crt_errno(mut state) == ptd_err
+        assert crt_doserrno(mut state) == ptd_dos
+        assert port_guest_mem.GuestMemSys.rd_u32(ptd_err) == EINVAL.cast_unsigned()
+        assert port_guest_mem.GuestMemSys.rd_u32(ptd_dos) == 87u32
     }
 }

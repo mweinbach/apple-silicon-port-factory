@@ -262,7 +262,7 @@ test "data_ptrs_and_legacy_wctype" {
     } {
         let st = MsvcrtExtState.new()?
         let dlist = data_exports(st)
-        check(dlist.len() == 58u64, "exact 58 data exports")
+        check(dlist.len() == TOTAL_NEW_DATA_ENTRIES, "exact 69 data exports")
 
         let reg = win32_abi_core.DllRegistry.new()
         let _ = register_exports(mut reg, st)
@@ -570,5 +570,101 @@ test "tasks_cancellation_and_msvcr120_and_app_specifics" {
         free_page(page)
         crt.destroy()
         st.destroy()
+    }
+}
+
+test "legacy_locale_refcounts_ptd_slots_and_collate_mb" {
+    provide {
+        port_guest_mem.GuestMemSys,
+        win32_crt.CrtAllocator.GuestHeap,
+        win32_crt.CrtStdio.Buffered,
+        win32_crt.CrtCallbackRunner.Unavailable,
+        x86_eh.GuestDispatch.Unavailable,
+        StubHost,
+    } {
+        let st = MsvcrtExtState.new()?
+        let crt = win32_crt.CrtState.default_state()?
+        let page = alloc_page()?
+        defer {
+            free_page(page)
+            crt.destroy()
+            st.destroy()
+        }
+
+        // Ref-counted `_get_current_locale` / `_setmbcp` / `setlocale` / `_free_locale`.
+        check(op_mbcp(mut st, mut crt, false, 1252).outcome.to_rax() == .Some(0u64), "setmbcp 1252")
+        let a = op_get_current_locale(mut st, mut crt, 120u32).outcome.to_rax() ?? 0u64
+        let b = op_get_current_locale(mut st, mut crt, 120u32).outcome.to_rax() ?? 0u64
+        let loc_a = g_rd_u64(a) ?? 0u64
+        let mb_a = g_rd_u64(a + 8u64) ?? 0u64
+        check(a != 0u64 && b != 0u64 && a != b && loc_a == (g_rd_u64(b) ?? 0u64) && mb_a == (g_rd_u64(b + 8u64) ?? 0u64), "shared loc+mb")
+        let refs_before = g_rd_i32(loc_a) ?? 0
+        check(refs_before == 4 && (g_rd_u32(mb_a + 4u64) ?? 0u32) == 1252u32, "initial refs=4 cp=1252")
+        let _ = op_free_locale(mut st, mut crt, a)
+        check((g_rd_i32(loc_a) ?? 0) == 3, "free decrements loc refs")
+        check(op_mbcp(mut st, mut crt, false, 932).outcome.to_rax() == .Some(0u64), "setmbcp 932")
+        check((g_rd_i32(mb_a) ?? 0) == 1, "old mbcp refs drops to 1")
+        let _ = op_free_locale(mut st, mut crt, b)
+
+        let en_va = page + 0x100u64
+        let c_va = page + 0x140u64
+        let _ = g_write_cstr(en_va, "English_United States.1252")
+        let _ = g_write_cstr(c_va, "C")
+        check((op_setlocale(mut st, mut crt, 0, en_va).outcome.to_rax() ?? 0u64) != 0u64, "setlocale en-US")
+        let first = op_get_current_locale(mut st, mut crt, 120u32).outcome.to_rax() ?? 0u64
+        let first_loc = g_rd_u64(first) ?? 0u64
+        check((g_rd_i32(first_loc + 264u64) ?? 0) == 1, "en-US clike == 1")
+        check((op_setlocale(mut st, mut crt, 1, c_va).outcome.to_rax() ?? 0u64) != 0u64, "setlocale cat1 C")
+        let next = op_get_current_locale(mut st, mut crt, 120u32).outcome.to_rax() ?? 0u64
+        let next_loc = g_rd_u64(next) ?? 0u64
+        check((g_rd_i32(first_loc) ?? 0) == 1 && (g_rd_i32(next_loc) ?? 0) == 3, "first=1 next=3")
+        let _ = op_free_locale(mut st, mut crt, next)
+        let _ = op_free_locale(mut st, mut crt, first)
+        let _ = op_setlocale(mut st, mut crt, 0, c_va)
+
+        // PTD offsets: errno (+0x10), doserrno (+0x14), rand (+0x1C), strtok (+0x20),
+        // wcstok (+0x28), _mbstok (+0x30), strerror (+0x38), _wcserror (+0x40),
+        // __pxcptinfoptrs (+0xA8), __fpecode (+0xB0), locale_flags (+0xC8).
+        let ptd = op_ptd_get(mut st, mut crt, 90u16).outcome.to_rax() ?? 0u64
+        check(ptd != 0u64, "ptd non-null")
+        check(win32_crt.crt_errno(mut crt) == ptd + 0x10u64 && win32_crt.crt_doserrno(mut crt) == ptd + 0x14u64, "ptd errno slots")
+        check(op_ptd_field(mut st, true).outcome.to_rax() == .Some(ptd + 0xA8u64), "ptd xcpt")
+        check(op_ptd_field(mut st, false).outcome.to_rax() == .Some(ptd + 0xB0u64), "ptd fpe")
+        let _ = op_ptd_rand(mut st, false, 1u32)
+        check(op_ptd_rand(mut st, true, 0u32).outcome.to_rax() == .Some(41u64), "msvc rand(1)==41")
+        let s_va = page + 0x200u64
+        let d_va = page + 0x210u64
+        let _ = g_write_cstr(s_va, "a,b")
+        let _ = g_write_cstr(d_va, ",")
+        check(op_strtok(mut st, mut crt, 1u32, s_va, d_va).outcome.to_rax() == .Some(s_va), "strtok tok")
+        check((g_rd_u64(ptd + 0x20u64) ?? 0u64) == s_va + 2u64, "strtok ptd+0x20")
+        let err_s = op_ptd_strerror(mut st, false, 2).outcome.to_rax() ?? 0u64
+        let err_w = op_ptd_strerror(mut st, true, 2).outcome.to_rax() ?? 0u64
+        check(err_s != 0u64 && err_s == (g_rd_u64(ptd + 0x38u64) ?? 0u64), "strerror ptd+0x38")
+        check(err_w != 0u64 && err_w == (g_rd_u64(ptd + 0x40u64) ?? 0u64), "wcserror ptd+0x40")
+        check(op_configthreadlocale(mut st, mut crt, true, 1).outcome.to_rax() == .Some(2u64), "configthreadlocale enable")
+        check((g_rd_i32(ptd + 0xC8u64) ?? 0) == 3, "ptd+0xC8 == 3")
+        let _ = op_configthreadlocale(mut st, mut crt, true, 2)
+
+        // Locale-aware `_ismbslead_l` / `_ismbstrail_l` / `_mbsbtype_l` on CP932.
+        let jp_va = page + 0x240u64
+        let _ = g_write_cstr(jp_va, "Japanese_Japan.932")
+        let ja = op_create_locale(mut st, mut crt, 120u32, 2, jp_va).outcome.to_rax() ?? 0u64
+        let pair_va = page + 0x280u64
+        let _ = g_wr_u8(pair_va, 0x82u8)
+        let _ = g_wr_u8(pair_va + 1u64, 0xA0u8)
+        let _ = g_wr_u8(pair_va + 2u64, 0u8)
+        check(op_mbpos(st, mut crt, 5u32, pair_va, pair_va, ja).outcome.to_rax() == .Some(0xFFFF_FFFFu64), "ismbslead_l")
+        check(op_mbpos(st, mut crt, 7u32, pair_va, pair_va + 1u64, ja).outcome.to_rax() == .Some(0xFFFF_FFFFu64), "ismbstrail_l")
+        check(op_mbsbtype(st, mut crt, 3u32, pair_va, 0u64, ja).outcome.to_rax() == .Some(1u64), "mbsbtype_l lead")
+        check(op_mbsbtype(st, mut crt, 3u32, pair_va, 1u64, ja).outcome.to_rax() == .Some(2u64), "mbsbtype_l trail")
+        let _ = op_free_locale(mut st, mut crt, ja)
+
+        // `_fsopen` rejects invalid mode `"?"` and `_getdiskfree(0, NULL)` distinguishes pre80 vs vc.
+        let bad_mode = page + 0x2A0u64
+        let _ = g_write_cstr(bad_mode, "?")
+        check(!is_valid_fopen_mode(bad_mode, false), "invalid fopen mode rejected")
+        check(op_util_diskfree(mut crt, false, 0u32, 0u64).outcome.to_rax() == .Some(ERROR_INVALID_PARAMETER.to_u64()), "pre80 diskfree")
+        check(op_util_diskfree(mut crt, true, 0u32, 0u64).outcome.to_rax() == .None, "vc diskfree terminates without handler")
     }
 }

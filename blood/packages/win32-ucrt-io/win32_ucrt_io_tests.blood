@@ -1285,3 +1285,28 @@ test "win32_ucrt_io temp uses TEB.ClientId.UniqueProcess when set" {
         }
     }
 }
+
+priv layer CountInvalidDispatch(counter_va: u64): x86_eh.GuestDispatch needs { port_guest_mem.GuestMemSys } {
+    fn call_guest4(_target: u64, _a0: u64, _a1: u64, _a2: u64, _a3: u64) -> u64 fails { x86_eh.EhError } {
+        let cur = rd_u32(counter_va) ?? 0u32
+        port_guest_mem.GuestMemSys.wr_u32(counter_va, cur + 1u32)
+        0u64
+    }
+    fn is_executable_guest(addr: u64) -> bool { addr != 0u64 }
+}
+
+test "win32_ucrt_io io_fputc null stream invokes invalid parameter handler" {
+    provide { port_guest_mem.GuestMemSys } {
+        let mem = port_guest_mem.vm_alloc(0u64, 4096u64, port_guest_mem.PROT_RW, false)?
+        defer { let _ = (try port_guest_mem.vm_free(mem, 4096u64)).is_ok() }
+        provide { win32_crt.CrtAllocator.GuestHeap, win32_crt.CrtStdio.Buffered, win32_crt.CrtCallbackRunner.Unavailable, CountInvalidDispatch(mem), UcrtIoHost.Unavailable } {
+            let crt = win32_crt.CrtState.default_state()?
+            defer crt.destroy()
+            let _ = win32_crt.crt_set_invalid_parameter_handler(mut crt, 0x7777u64)
+            assert io_fputc(mut crt, 120i32, 0u64) == EOF
+            let err_va = win32_crt.crt_errno(mut crt)
+            assert (rd_u32(err_va) ?? 0u32) == win32_crt.EINVAL.cast_unsigned()
+            assert (rd_u32(mem) ?? 0u32) == 1u32
+        }
+    }
+}

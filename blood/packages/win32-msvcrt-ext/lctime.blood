@@ -430,7 +430,12 @@ priv fn op_strftime(
         let _ = win32_crt.crt_set_errno(mut crt, win32_crt.EINVAL)
         return res_u64(0u64)
     }
-    let .Some(rendered) = lct_render(version, table_va, tm_va, fmt, max_units) else {
+    let render_cap = if wide {
+        checked_mul64(max_units, 4u64) ?? std.u64.MAX
+    } else {
+        checked_mul64(max_units, 2u64) ?? std.u64.MAX
+    }
+    let .Some(rendered) = lct_render(version, table_va, tm_va, fmt, render_cap) else {
         let _ = win32_crt.crt_set_errno(mut crt, win32_crt.EINVAL)
         if dispatch_invalid_param(crt, version != 0u16, 0u64, 0u64, 0u64, 0u32, 0u64) is .Some(o) {
             return res_ok(o)

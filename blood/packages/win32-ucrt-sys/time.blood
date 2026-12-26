@@ -819,14 +819,33 @@ pub fn ucrt_setsystime_with_io(
         win32_rt_base.tls_set_last_error(WIN32_ERR_NOACCESS)
         return WIN32_ERR_NOACCESS
     }
+    let ms16 = ms.to_u16()
+    let full_year = tm.year + 1900i32
+    if ms16 >= 1000u16
+        || full_year < 1601i32
+        || full_year > 30827i32
+        || tm.mon < 0i32
+        || tm.mon > 11i32
+        || tm.mday < 1i32
+        || tm.mday > 31i32
+        || tm.hour < 0i32
+        || tm.hour > 23i32
+        || tm.min < 0i32
+        || tm.min > 59i32
+        || tm.sec < 0i32
+        || tm.sec > 59i32
+    {
+        win32_rt_base.tls_set_last_error(win32_abi_core.ERROR_INVALID_PARAMETER)
+        return win32_abi_core.ERROR_INVALID_PARAMETER
+    }
     let rc = UcrtSysHost.set_local_time(
-        (tm.year + 1900i32).cast_unsigned().to_u16(),
+        full_year.cast_unsigned().to_u16(),
         (tm.mon + 1i32).cast_unsigned().to_u16(),
         tm.mday.cast_unsigned().to_u16(),
         tm.hour.cast_unsigned().to_u16(),
         tm.min.cast_unsigned().to_u16(),
         tm.sec.cast_unsigned().to_u16(),
-        ms.to_u16(),
+        ms16,
     )
     if rc != 0u32 { win32_rt_base.tls_set_last_error(rc) }
     rc

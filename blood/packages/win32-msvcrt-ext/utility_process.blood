@@ -392,6 +392,7 @@ priv fn op_util_chdir(
     let vc = (flags & 1u32) != 0u32
     let wide = (flags & 2u32) != 0u32
     if p_va == 0u64 {
+        let _ = win32_crt.crt_set_doserrno(mut crt, 0u32)
         let _ = win32_crt.crt_set_errno(mut crt, win32_crt.EINVAL)
         if vc {
             if dispatch_invalid_param(crt, true, 0u64, 0u64, 0u64, 0u32, 0u64) is .Some(out) {
@@ -404,6 +405,77 @@ priv fn op_util_chdir(
     if err == 0 { return res_i32(0) }
     let _ = win32_crt.crt_set_errno(mut crt, err)
     res_i32(-1)
+}
+
+/// Legacy `_getdiskfree(drive, out)` (`flags`: bit0=vc).
+/// Pre-VC80 (`msvcrt.dll`) returns `ERROR_INVALID_PARAMETER` without invoking
+/// the invalid-parameter handler; VC80..VC120 return `EINVAL` and invoke only
+/// the process-wide invalid-parameter handler. Valid-drive queries require
+/// `MsvcrtExtHost` disk-free wiring and return honest `ERROR_NOT_SUPPORTED`.
+priv fn op_util_diskfree(
+    mut crt: win32_crt.CrtState,
+    vc: bool,
+    drive: u32,
+    out_va: u64,
+) -> win32_crt.CrtDispatchResult needs {
+    port_guest_mem.GuestMemSys,
+    x86_eh.GuestDispatch,
+    MsvcrtExtHost,
+} {
+    if drive > 26u32 || out_va == 0u64 {
+        let _ = win32_crt.crt_set_doserrno(mut crt, 0u32)
+        let _ = win32_crt.crt_set_errno(mut crt, win32_crt.EINVAL)
+        if vc {
+            if dispatch_invalid_param(crt, true, 0u64, 0u64, 0u64, 0u32, 0u64) is .Some(out) {
+                return res_ok(out)
+            }
+            return res_u32(win32_crt.EINVAL.cast_unsigned())
+        }
+        return res_u32(ERROR_INVALID_PARAMETER)
+    }
+    let _ = win32_crt.crt_set_doserrno(mut crt, ERROR_NOT_SUPPORTED)
+    let _ = win32_crt.crt_set_errno(mut crt, win32_crt.EINVAL)
+    res_u32(ERROR_NOT_SUPPORTED)
+}
+
+/// Legacy `msvcr80..100` `_[w]getdcwd_nolock(drive, buf, max)` (`flags`: bit0=vc, bit1=wide).
+/// Validates drive/buffer and invokes the process-wide invalid-parameter handler
+/// (not UCRT's thread-local override). Valid-drive queries require `MsvcrtExtHost`
+/// cwd wiring and return honest `NULL` (`ENOSYS`).
+priv fn op_util_getdcwd_nolock(
+    mut crt: win32_crt.CrtState,
+    flags: u32,
+    drive: i32,
+    buf_va: u64,
+    max: i32,
+) -> win32_crt.CrtDispatchResult needs {
+    port_guest_mem.GuestMemSys,
+    x86_eh.GuestDispatch,
+    MsvcrtExtHost,
+} {
+    let vc = (flags & 1u32) != 0u32
+    if max < 0 || (max == 0 && buf_va != 0u64) {
+        let _ = win32_crt.crt_set_doserrno(mut crt, 0u32)
+        let _ = win32_crt.crt_set_errno(mut crt, win32_crt.EINVAL)
+        if vc {
+            if dispatch_invalid_param(crt, true, 0u64, 0u64, 0u64, 0u32, 0u64) is .Some(out) {
+                return res_ok(out)
+            }
+        }
+        return res_u64(0u64)
+    }
+    if drive != 0 && (drive < 1 || drive > 26) {
+        let _ = win32_crt.crt_set_doserrno(mut crt, 0u32)
+        let _ = win32_crt.crt_set_errno(mut crt, win32_crt.EACCES)
+        if vc {
+            if dispatch_invalid_param(crt, true, 0u64, 0u64, 0u64, 0u32, 0u64) is .Some(out) {
+                return res_ok(out)
+            }
+        }
+        return res_u64(0u64)
+    }
+    let _ = win32_crt.crt_set_errno(mut crt, win32_crt.ENOSYS)
+    res_u64(0u64)
 }
 
 priv fn op_util_set_error_mode(

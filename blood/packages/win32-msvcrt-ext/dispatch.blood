@@ -180,9 +180,11 @@ priv fn push_data(mut out: Vec<win32_crt.CrtDataExport>, dll: str, name: str, va
     out.push(win32_crt.CrtDataExport { dll: dll.clone(), name: name.clone(), va, size })
 }
 
-/// Return the exact 58 legacy `.DataPtr` exports not already registered by `win32_crt`.
+/// Return the exact 69 legacy `.DataPtr` exports not already registered by `win32_crt`
+/// (including per-DLL `_pwctype` slots matching `_wctype + 1` and `msvcr80`'s independent
+/// `_osver`/`_winmajor`/`_winminor`/`_winver` cells).
 pub fn data_exports(st: MsvcrtExtState) -> Vec<win32_crt.CrtDataExport> {
-    let out: Vec<win32_crt.CrtDataExport> = Vec.with_capacity(58u64)
+    let out: Vec<win32_crt.CrtDataExport> = Vec.with_capacity(69u64)
     if st.destroyed { return move out }
 
     // msvcrt.dll (24)
@@ -206,6 +208,7 @@ pub fn data_exports(st: MsvcrtExtState) -> Vec<win32_crt.CrtDataExport> {
     push_data(mut out, MSVCRT_DLL, "_mbctype", st.mbctype_va, 257u64)
     push_data(mut out, MSVCRT_DLL, "_osplatform", st.msvcrt_ver_va[0], 4u64)
     push_data(mut out, MSVCRT_DLL, "_pgmptr", st.pgmptr_va, 8u64)
+    push_data(mut out, MSVCRT_DLL, "_pwctype", st.pwctype_slot_va[0], 8u64)
     push_data(mut out, MSVCRT_DLL, "_sys_errlist", st.sys_errlist_va, 344u64)
     push_data(mut out, MSVCRT_DLL, "_tzname", st.tzname_va, 16u64)
     push_data(mut out, MSVCRT_DLL, "_wctype", st.wctype_words_va[0], 514u64)
@@ -218,6 +221,11 @@ pub fn data_exports(st: MsvcrtExtState) -> Vec<win32_crt.CrtDataExport> {
     push_data(mut out, MSVCR80_DLL, "__lc_handle", st.lc_handle_va, 24u64)
     push_data(mut out, MSVCR80_DLL, "_aexit_rtn", st.aexit_rtn_va[1], 8u64)
     push_data(mut out, MSVCR80_DLL, "_osplatform", st.msvcr80_ver_va[0], 4u64)
+    push_data(mut out, MSVCR80_DLL, "_osver", st.msvcr80_ver_va[1], 4u64)
+    push_data(mut out, MSVCR80_DLL, "_winmajor", st.msvcr80_ver_va[2], 4u64)
+    push_data(mut out, MSVCR80_DLL, "_winminor", st.msvcr80_ver_va[3], 4u64)
+    push_data(mut out, MSVCR80_DLL, "_winver", st.msvcr80_ver_va[4], 4u64)
+    push_data(mut out, MSVCR80_DLL, "_pwctype", st.pwctype_slot_va[1], 8u64)
     push_data(mut out, MSVCR80_DLL, "_wctype", st.wctype_words_va[1], 514u64)
 
     // msvcr90.dll (6)
@@ -226,13 +234,16 @@ pub fn data_exports(st: MsvcrtExtState) -> Vec<win32_crt.CrtDataExport> {
     push_data(mut out, MSVCR90_DLL, "__lc_collate_cp", st.lc_collate_cp_va, 4u64)
     push_data(mut out, MSVCR90_DLL, "__lc_handle", st.lc_handle_va, 24u64)
     push_data(mut out, MSVCR90_DLL, "_aexit_rtn", st.aexit_rtn_va[2], 8u64)
+    push_data(mut out, MSVCR90_DLL, "_pwctype", st.pwctype_slot_va[2], 8u64)
     push_data(mut out, MSVCR90_DLL, "_wctype", st.wctype_words_va[2], 514u64)
 
-    // msvcr100.dll (2)
+    // msvcr100.dll (3)
     push_data(mut out, MSVCR100_DLL, "??_7exception@@6B@", st.cxx.vtables[0], 16u64)
+    push_data(mut out, MSVCR100_DLL, "_pwctype", st.pwctype_slot_va[3], 8u64)
     push_data(mut out, MSVCR100_DLL, "_wctype", st.wctype_words_va[3], 514u64)
 
-    // msvcr110.dll (1)
+    // msvcr110.dll (2)
+    push_data(mut out, MSVCR110_DLL, "_pwctype", st.pwctype_slot_va[4], 8u64)
     push_data(mut out, MSVCR110_DLL, "_wctype", st.wctype_words_va[4], 514u64)
 
     // msvcr120.dll (18) — msvcr120_app.dll forwards all 18 to msvcr120.dll
@@ -250,10 +261,12 @@ pub fn data_exports(st: MsvcrtExtState) -> Vec<win32_crt.CrtDataExport> {
     push_data(mut out, MSVCR120_DLL, "_dstbias", st.dstbias_va, 4u64)
     push_data(mut out, MSVCR120_DLL, "_mbctype", st.mbctype_va, 257u64)
     push_data(mut out, MSVCR120_DLL, "_pgmptr", st.pgmptr_va, 8u64)
+    push_data(mut out, MSVCR120_DLL, "_pwctype", st.pwctype_slot_va[5], 8u64)
     push_data(mut out, MSVCR120_DLL, "_sys_errlist", st.sys_errlist_va, 344u64)
     push_data(mut out, MSVCR120_DLL, "_tzname", st.tzname_va, 16u64)
     push_data(mut out, MSVCR120_DLL, "_wctype", st.wctype_words_va[5], 514u64)
     push_data(mut out, MSVCR120_DLL, "_wpgmptr", st.wpgmptr_va, 8u64)
+    push_data(mut out, MSVCR120_APP_DLL, "_pwctype", st.pwctype_slot_va[5], 8u64)
     move out
 }
 
@@ -453,11 +466,11 @@ priv fn dispatch_op_0_63(
         20u16 => op_lc_handle_func(mut st)
         21u16 => op_setlc_active_func(st)
         22u16 => op_unguarded_readlc_func(st)
-        23u16 => op_p_pctype(mut st)
+        23u16 => op_p_pctype(mut st, crt)
         24u16 => op_p_mb_cur_max(mut st)
         25u16 => op_create_locale(mut st, mut crt, flags, low_i32(a.rcx), a.rdx)
         26u16 => op_get_current_locale(mut st, mut crt, flags)
-        27u16 => op_ptd_get(mut st, low_u16(flags.to_u64()))
+        27u16 => op_ptd_get(mut st, mut crt, low_u16(flags.to_u64()))
         28u16 => op_ptd_index(mut st, low_u16(flags.to_u64()))
         29u16 => op_ptd_bind_fls(mut st, low_u16(flags.to_u64()))
         30u16 => op_ptd_init(mut st, mut crt, low_u16(flags.to_u64()), a.rcx, a.rdx)
@@ -480,9 +493,9 @@ priv fn dispatch_op_0_63(
         46u16 => op_set_unobserved(mut st, flags, a.rcx)
         47u16 => op_report_unobserved(st, flags)
         48u16 => op_reset_new_int(mut crt)
-        49u16 => op_reset_term_int(mut st, low_i32(a.rcx))
-        50u16 => op_reset_unexp_int(mut st, low_i32(a.rcx))
-        51u16 => op_reset_trans_int(mut st, low_i32(a.rcx))
+        49u16 => op_reset_term_int(mut st, mut crt, low_i32(a.rcx))
+        50u16 => op_reset_unexp_int(mut st, mut crt, low_i32(a.rcx))
+        51u16 => op_reset_trans_int(mut st, mut crt, low_i32(a.rcx))
         52u16 => op_validate_ptr(a.rcx)
         53u16 => op_unwind_dtor(a.rcx, a.rdx)
         54u16 => op_unwind_vec(a.rcx, a.rdx, a.r8, low_u32(a.r9), win64_arg(a, 4u64))
@@ -584,17 +597,17 @@ priv fn dispatch_op_64_127(
         106u16 => op_gcvt_s(st, mut crt, a.rcx, a.rdx, low_i32(a.r9), xmm)
         107u16 => op_str_assign_s(mut crt, flags, a.rcx, a.rdx, a.r8, a.r9)
         108u16 => op_strtok_s(mut crt, flags, a.rcx, a.rdx, a.r8)
-        109u16 => op_strtok(mut crt, flags != 0u32, a.rcx, a.rdx)
+        109u16 => op_strtok(mut st, mut crt, flags, a.rcx, a.rdx)
         110u16 => op_strset_s(mut crt, flags, a.rcx, a.rdx, low_u16(a.r8), a.r9)
         111u16 => op_strcase(mut crt, flags, a.rcx, a.rdx)
         112u16 => op_memcpy_s(mut crt, flags, a.rcx, a.rdx, a.r8, a.r9)
         113u16 => op_memicmp(mut crt, flags != 0u32, a.rcx, a.rdx, a.r8)
         114u16 => op_stricmp(mut crt, flags, a.rcx, a.rdx, a.r8)
         115u16 => op_coll(mut crt, flags, a.rcx, a.rdx, a.r8)
-        116u16 => op_xfrm(mut crt, flags, a.rcx, a.rdx, a.r8)
+        116u16 => op_xfrm(mut crt, flags, a.rcx, a.rdx, a.r8, a.r9)
         117u16 => op_mbcoll(mut crt, flags, a.rcx, a.rdx, a.r8)
-        118u16 => op_mbpos(st, mut crt, flags, a.rcx, a.rdx)
-        119u16 => op_mbsbtype(st, mut crt, flags != 0u32, a.rcx, a.rdx)
+        118u16 => op_mbpos(st, mut crt, flags, a.rcx, a.rdx, a.r8)
+        119u16 => op_mbsbtype(st, mut crt, flags, a.rcx, a.rdx, a.r8)
         120u16 => op_configthreadlocale(mut st, mut crt, flags != 0u32, low_i32(a.rcx))
         121u16 => op_mb_conv_s(mut crt, flags, a.rcx, a.rdx, a.r8, a.r9, win64_arg(a, 4u64))
         122u16 => op_mb_rconv(mut crt, flags, a.rcx, a.rdx, a.r8, a.r9)
@@ -720,6 +733,14 @@ priv fn dispatch_op_192_207(
         205u16 => op_m110_spinlock(mut st, flags != 0u32)
         206u16 => op_encoded_null(st)
         207u16 => op_app_winrt_thread(mut st, mut crt, flags, a)
+        208u16 => op_util_diskfree(mut crt, flags != 0u32, low_u32(a.rcx), a.rdx)
+        209u16 => op_util_getdcwd_nolock(mut crt, flags, low_i32(a.rcx), a.rdx, low_i32(a.r8))
+        210u16 => op_free_locale(mut st, mut crt, a.rcx)
+        211u16 => op_setlocale(mut st, mut crt, low_i32(a.rcx), a.rdx)
+        212u16 => op_mbcp(mut st, mut crt, flags != 0u32, low_i32(a.rcx))
+        213u16 => op_ptd_field(mut st, flags != 0u32)
+        214u16 => op_ptd_rand(mut st, flags != 0u32, low_u32(a.rcx))
+        215u16 => op_ptd_strerror(mut st, flags != 0u32, low_i32(a.rcx))
         _ => res_ok(.Unimplemented)
     }
 }

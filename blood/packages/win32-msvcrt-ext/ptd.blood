@@ -143,6 +143,7 @@ priv fn op_ptd_bind_fls(mut st: MsvcrtExtState, version: u16) -> win32_crt.CrtDi
 
 priv fn op_ptd_get(
     mut st: MsvcrtExtState,
+    mut crt: win32_crt.CrtState,
     version: u16,
 ) -> win32_crt.CrtDispatchResult needs {
     port_guest_mem.GuestMemSys,
@@ -162,6 +163,7 @@ priv fn op_ptd_get(
         host_set_last_error(mut st, saved_err)
         return res_u64(stored)
     }
+    win32_crt.crt_bind_thread_errno_slots(mut crt, local_va + 0x10u64, local_va + 0x14u64)
     if active_ver != version {
         let .Some((loc_va, mb_va)) = alloc_legacy_locale_pair(mut st, version) else {
             host_set_last_error(mut st, saved_err)
@@ -254,4 +256,63 @@ priv fn op_ptd_free(
     ext_heap_free(mut st, ext.faults_va)
     crt_or_ext_free(mut st, base_va)
     res_void()
+}
+
+/// `__fpecode` (`is_xcpt == false`, PTD+`0xB0`) and `__pxcptinfoptrs` (`true`, PTD+`0xA8`).
+priv fn op_ptd_field(
+    mut st: MsvcrtExtState,
+    is_xcpt: bool,
+) -> win32_crt.CrtDispatchResult needs { port_guest_mem.GuestMemSys, MsvcrtExtHost } {
+    let tid = MsvcrtExtHost.current_thread_id()
+    let (ptd_va, _, _) = ensure_thread_ptd(mut st, tid)
+    if ptd_va == 0u64 { return res_u64(0u64) }
+    res_u64(ptd_va + (if is_xcpt { 0xA8u64 } else { 0xB0u64 }))
+}
+
+@overflow(wrap)
+priv fn msvc_rand_step(seed: u32) -> u32 {
+    seed * 214013u32 + 2531011u32
+}
+
+/// `srand` (`is_rand == false`) / `rand` (`true`) backed by PTD+`0x1C` (`_holdrand`).
+priv fn op_ptd_rand(
+    mut st: MsvcrtExtState,
+    is_rand: bool,
+    seed_in: u32,
+) -> win32_crt.CrtDispatchResult needs { port_guest_mem.GuestMemSys, MsvcrtExtHost } {
+    let tid = MsvcrtExtHost.current_thread_id()
+    let (ptd_va, _, _) = ensure_thread_ptd(mut st, tid)
+    if ptd_va == 0u64 { return if is_rand { res_i32(0) } else { res_void() } }
+    if !is_rand {
+        let _ = g_wr_u32(ptd_va + 0x1Cu64, seed_in)
+        return res_void()
+    }
+    let cur = g_rd_u32(ptd_va + 0x1Cu64) ?? 1u32
+    let next = msvc_rand_step(cur)
+    let _ = g_wr_u32(ptd_va + 0x1Cu64, next)
+    res_i32(((next >> 16u32) & 0x7FFFu32).cast_signed())
+}
+
+/// `strerror` (`wide == false`, PTD+`0x38`) / `_wcserror` (`true`, PTD+`0x40`).
+priv fn op_ptd_strerror(
+    mut st: MsvcrtExtState,
+    wide: bool,
+    code: i32,
+) -> win32_crt.CrtDispatchResult needs { port_guest_mem.GuestMemSys, MsvcrtExtHost } {
+    let tid = MsvcrtExtHost.current_thread_id()
+    let (ptd_va, _, _) = ensure_thread_ptd(mut st, tid)
+    if ptd_va == 0u64 { return res_u64(0u64) }
+    let off = if wide { 0x40u64 } else { 0x38u64 }
+    let cap = 128u64
+    let buf_va = g_rd_u64(ptd_va + off) ?? 0u64
+    if buf_va == 0u64 {
+        let bytes = cap * (if wide { 2u64 } else { 1u64 })
+        let align = if wide { 2u64 } else { 1u64 }
+        buf_va = arena_alloc(mut st, bytes, align)
+        if buf_va == 0u64 { return res_u64(0u64) }
+        let _ = g_wr_u64(ptd_va + off, buf_va)
+    }
+    let msg = errno_message(code)
+    write_trunc_str(buf_va, cap, wide, msg)
+    res_u64(buf_va)
 }

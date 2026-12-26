@@ -75,6 +75,52 @@ pub fn ucrt_msize_base(
     sz
 }
 
+/// Internal `_expand` helper that also performs an in-place shrink via
+/// `CrtAllocator` when `UcrtSysHost.heap_expand` reports `.Unsupported` and
+/// the block is already at least `want` bytes. Never moves `p`.
+priv fn ucrt_expand_with_alloc(
+    mut crt: win32_crt.CrtState,
+    p: u64,
+    size: u64,
+) -> u64 needs { port_guest_mem.GuestMemSys, win32_crt.CrtAllocator, x86_eh.GuestDispatch, UcrtSysHost } {
+    if p == 0u64 {
+        set_errno(mut crt, EINVAL)
+        notify_invalid_param(crt)
+        return 0u64
+    }
+    let want = if size == 0u64 { 1u64 } else { size }
+    match try UcrtSysHost.heap_expand(p, want) {
+        .Ok(r) => {
+            if r == 0u64 {
+                set_errno(mut crt, ENOMEM)
+            }
+            r
+        }
+        .Err(HostError.Unsupported) => {
+            if win32_crt.CrtAllocator.size(p) is .Some(cur) && want <= cur {
+                if want == cur {
+                    return p
+                }
+                let r = win32_crt.CrtAllocator.realloc(p, want)
+                if r == p {
+                    return p
+                }
+                if r != 0u64 {
+                    // Should not happen when shrinking inside `GuestHeap`; never pretend a moved block stayed in place.
+                    set_errno(mut crt, ENOMEM)
+                    return 0u64
+                }
+            }
+            set_errno(mut crt, ENOMEM)
+            0u64
+        }
+        .Err(_) => {
+            set_errno(mut crt, ENOMEM)
+            0u64
+        }
+    }
+}
+
 /// UCRT `_expand(void *memblock, size_t size)`. Never moves `memblock`.
 pub fn ucrt_expand(
     mut crt: win32_crt.CrtState,
@@ -174,6 +220,7 @@ pub fn ucrt_aligned_offset_malloc(
 
 priv fn lookup_aligned_old_size(
     state: UcrtSysState,
+    crt: win32_crt.CrtState,
     ptr: u64,
 ) -> Option<(u64, bool)> needs { UcrtSysHost } {
     if ptr == 0u64 { return .Some((0u64, false)) }
@@ -181,6 +228,9 @@ priv fn lookup_aligned_old_size(
         return .Some((blk.requested_size, true))
     }
     if UcrtSysHost.crt_aligned_size(ptr) is .Some(sz) {
+        return .Some((sz, false))
+    }
+    if win32_crt.crt_aligned_msize_lookup(crt, ptr) is .Some(sz) {
         return .Some((sz, false))
     }
     .None
@@ -214,7 +264,7 @@ pub fn ucrt_aligned_offset_realloc(
         }
         return 0u64
     }
-    let .Some(old_info) = lookup_aligned_old_size(state, ptr) else {
+    let .Some(old_info) = lookup_aligned_old_size(state, crt, ptr) else {
         set_errno(mut crt, EINVAL)
         notify_invalid_param(crt)
         return 0u64
@@ -229,8 +279,8 @@ pub fn ucrt_aligned_offset_realloc(
     }
     if old_info.1 {
         let _ = try_aligned_free(mut state, ptr)
-    } else {
-        let _ = UcrtSysHost.crt_aligned_free(ptr)
+    } else if !UcrtSysHost.crt_aligned_free(ptr) {
+        win32_crt.crt_aligned_free(mut crt, ptr)
     }
     new_ptr
 }
@@ -261,7 +311,7 @@ pub fn ucrt_aligned_offset_recalloc(
     }
     let old_size = if ptr == 0u64 {
         0u64
-    } else if lookup_aligned_old_size(state, ptr) is .Some(info) {
+    } else if lookup_aligned_old_size(state, crt, ptr) is .Some(info) {
         info.0
     } else if total == 0u64 {
         0u64
@@ -313,6 +363,9 @@ pub fn ucrt_aligned_msize(
         return sz
     }
     if UcrtSysHost.crt_aligned_size(ptr) is .Some(sz) {
+        return sz
+    }
+    if win32_crt.crt_aligned_msize_lookup(crt, ptr) is .Some(sz) {
         return sz
     }
     set_errno(mut crt, EINVAL)

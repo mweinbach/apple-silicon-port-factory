@@ -187,6 +187,9 @@ pub struct CrtState {
     priv new_mode: i32
     priv new_handler: u64
     priv purecall_handler: u64
+    priv terminate_handlers: Map<u64, u64>
+    priv unexpected_handlers: Map<u64, u64>
+    priv se_translators: Map<u64, u64>
     priv abort_behavior: u32
     priv fp_control_word: u32
     priv signal_handlers: [u64; 8]
@@ -559,6 +562,9 @@ pub fn CrtState.new(
         has_active_mbcp: false
         thread_mbcp: Map.new()
         mbcasemap_global_va: 0u64
+        terminate_handlers: Map.new()
+        unexpected_handlers: Map.new()
+        se_translators: Map.new()
         destroyed: false
     }
 }
@@ -651,7 +657,6 @@ pub fn crt_legacy_data_exports(s: CrtState) -> Vec<CrtDataExport> {
     let out: Vec<CrtDataExport> = Vec.with_capacity(44)
     for dll in MSVCR_LEGACY_DLL_NAMES {
         out.push(CrtDataExport { dll: dll.clone(), name: "_fmode", va: s.fmode_va, size: 4 })
-        out.push(CrtDataExport { dll: dll.clone(), name: "_pwctype", va: s.pwctype_ptr_va, size: 8 })
     }
     let vc12_dlls: [str; 2] = ["msvcr120.dll", "msvcr120_app.dll"]
     for dll in vc12_dlls {
@@ -670,10 +675,6 @@ pub fn crt_legacy_data_exports(s: CrtState) -> Vec<CrtDataExport> {
         out.push(CrtDataExport { dll: dll.clone(), name: "_daylight", va: s.daylight_va, size: 4 })
         out.push(CrtDataExport { dll: dll.clone(), name: "_HUGE", va: s.huge_va, size: 8 })
     }
-    out.push(CrtDataExport { dll: "msvcr80.dll", name: "_osver", va: s.osver_va, size: 4 })
-    out.push(CrtDataExport { dll: "msvcr80.dll", name: "_winver", va: s.winver_va, size: 4 })
-    out.push(CrtDataExport { dll: "msvcr80.dll", name: "_winmajor", va: s.winmajor_va, size: 4 })
-    out.push(CrtDataExport { dll: "msvcr80.dll", name: "_winminor", va: s.winminor_va, size: 4 })
     out
 }
 
@@ -714,7 +715,6 @@ pub fn crt_data_exports(s: CrtState) -> Vec<CrtDataExport> {
     out.push(CrtDataExport { dll: MSVCRT_DLL_NAME, name: "_wcmdln", va: s.wcmdln_ptr_va, size: 8 })
     out.push(CrtDataExport { dll: MSVCRT_DLL_NAME, name: "_iob", va: s.iob_base, size: CRT_IOB_COUNT * CRT_IOB_ENTRY_SIZE })
     out.push(CrtDataExport { dll: MSVCRT_DLL_NAME, name: "_pctype", va: s.pctype_ptr_va, size: 8 })
-    out.push(CrtDataExport { dll: MSVCRT_DLL_NAME, name: "_pwctype", va: s.pwctype_ptr_va, size: 8 })
     out.push(CrtDataExport { dll: MSVCRT_DLL_NAME, name: "_sys_nerr", va: s.sys_nerr_va, size: 4 })
     out.push(CrtDataExport { dll: MSVCRT_DLL_NAME, name: "_timezone", va: s.tz_cell_va, size: 4 })
     out.push(CrtDataExport { dll: MSVCRT_DLL_NAME, name: "_daylight", va: s.daylight_va, size: 4 })
@@ -735,6 +735,9 @@ pub fn CrtState.destroy(mut s: CrtState) needs { port_guest_mem.GuestMemSys } {
     s.errno_slots.clear()
     s.doserrno_slots.clear()
     s.tls_invalid_param_handlers.clear()
+    s.terminate_handlers.clear()
+    s.unexpected_handlers.clear()
+    s.se_translators.clear()
     s.atexit_stack.clear()
     s.at_quick_exit_stack.clear()
     s.active_onexit_tables.clear()

@@ -29,25 +29,52 @@ priv fn op_reset_new_int(mut crt: win32_crt.CrtState) -> win32_crt.CrtDispatchRe
     res_u64(win32_crt.crt_set_new_handler(mut crt, 0u64))
 }
 
-priv fn op_reset_term_int(mut st: MsvcrtExtState, literal: i32) -> win32_crt.CrtDispatchResult needs { MsvcrtExtHost } {
+priv fn op_reset_term_int(
+    mut st: MsvcrtExtState,
+    mut crt: win32_crt.CrtState,
+    literal: i32,
+) -> win32_crt.CrtDispatchResult needs { port_guest_mem.GuestMemSys, MsvcrtExtHost } {
     if literal != 0 { return res_u64(0u64) }
+    let prev_crt = win32_crt.crt_set_terminate_handler(mut crt, 0u64)
     if MsvcrtExtHost.set_terminate_handler(0u64) is .Some(prev) { return res_u64(prev) }
+    if prev_crt != 0u64 {
+        st.terminate_fallback = 0u64
+        return res_u64(prev_crt)
+    }
     let prev = st.terminate_fallback
     st.terminate_fallback = 0u64
     res_u64(prev)
 }
 
-priv fn op_reset_unexp_int(mut st: MsvcrtExtState, literal: i32) -> win32_crt.CrtDispatchResult needs { MsvcrtExtHost } {
+priv fn op_reset_unexp_int(
+    mut st: MsvcrtExtState,
+    mut crt: win32_crt.CrtState,
+    literal: i32,
+) -> win32_crt.CrtDispatchResult needs { port_guest_mem.GuestMemSys, MsvcrtExtHost } {
     if literal != 0 { return res_u64(0u64) }
+    let prev_crt = win32_crt.crt_set_unexpected_handler(mut crt, 0u64)
     if MsvcrtExtHost.set_unexpected_handler(0u64) is .Some(prev) { return res_u64(prev) }
+    if prev_crt != 0u64 {
+        st.unexpected_fallback = 0u64
+        return res_u64(prev_crt)
+    }
     let prev = st.unexpected_fallback
     st.unexpected_fallback = 0u64
     res_u64(prev)
 }
 
-priv fn op_reset_trans_int(mut st: MsvcrtExtState, literal: i32) -> win32_crt.CrtDispatchResult needs { MsvcrtExtHost } {
+priv fn op_reset_trans_int(
+    mut st: MsvcrtExtState,
+    mut crt: win32_crt.CrtState,
+    literal: i32,
+) -> win32_crt.CrtDispatchResult needs { port_guest_mem.GuestMemSys, MsvcrtExtHost } {
     if literal != 0 { return res_u64(0u64) }
+    let prev_crt = win32_crt.crt_set_se_translator(mut crt, 0u64)
     if MsvcrtExtHost.set_se_translator(0u64) is .Some(prev) { return res_u64(prev) }
+    if prev_crt != 0u64 {
+        st.translator_fallback = 0u64
+        return res_u64(prev_crt)
+    }
     let prev = st.translator_fallback
     st.translator_fallback = 0u64
     res_u64(prev)

@@ -705,6 +705,25 @@ test "env splitpath cp932 locale mbcs heap aligned and process" {
                 let _ = wr_u32(rec_va, CXX_EXCEPTION_CODE)
                 assert ucrt_frame_unwind_filter_should_terminate(mut crt, ep_va)
                 assert (rd_i32(p_slot) ?? -1i32) == 0i32
+
+                // `_beep` range validation (37..=32767), `_setsystime` ms >= 1000 rejection,
+                // and shared `set_terminate` slot with `win32_crt`.
+                win32_rt_base.tls_set_last_error(0u32)
+                let _ = dispatch_by_name(mut sys, mut crt, "_beep", args4(36u64, 10u64, 0u64, 0u64), xmm0_none())
+                assert win32_rt_base.tls_get_last_error() == 87u32
+                win32_rt_base.tls_set_last_error(0u32)
+                let _ = dispatch_by_name(mut sys, mut crt, "_beep", args4(32768u64, 10u64, 0u64, 0u64), xmm0_none())
+                assert win32_rt_base.tls_get_last_error() == 87u32
+                let tm_va = buf + 1728u64
+                let _ = wr_i32(tm_va + 12u64, 15i32)  // mday
+                let _ = wr_i32(tm_va + 16u64, 5i32)   // mon (June)
+                let _ = wr_i32(tm_va + 20u64, 125i32) // year (2025)
+                assert dispatch_by_name(mut sys, mut crt, "_setsystime", args4(tm_va, 1000u64, 0u64, 0u64), xmm0_none()).rax == 87u64
+                let prev_term = dispatch_by_name(mut sys, mut crt, "_get_terminate", args0(), xmm0_none()).rax
+                assert dispatch_by_name(mut sys, mut crt, "set_terminate", args4(0x4444u64, 0u64, 0u64, 0u64), xmm0_none()).rax == prev_term
+                assert win32_crt.crt_get_terminate_handler(crt) == 0x4444u64
+                assert dispatch_by_name(mut sys, mut crt, "_get_terminate", args0(), xmm0_none()).rax == 0x4444u64
+                let _ = dispatch_by_name(mut sys, mut crt, "set_terminate", args4(prev_term, 0u64, 0u64, 0u64), xmm0_none())
             }
         }
     }

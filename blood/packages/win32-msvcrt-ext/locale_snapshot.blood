@@ -1,0 +1,876 @@
+// SPDX-License-Identifier: LGPL-2.1-or-later
+// Derived from crates/win32-rt/src/ucrt/locale/legacy_layout.rs and
+// Wine 12.0-rc2 dlls/msvcrt/{msvcrt.h,locale.c,mbcs.c}.
+// Copyright 1999 Alexandre Julliard, 2000 Francois Gouget,
+// 2000-2001 Jon Griffiths, 2004 Dimitrie O. Paun and the Wine project authors.
+
+/// Reference-counted per-profile (`0..6`: `msvcrt`, `msvcr80..120`) global and
+/// per-thread `(ThreadLocale, MbcInfo)` snapshots, category name sharing across
+/// incremental `setlocale` updates, and legacy `_free_locale` / `setlocale` /
+/// `_setmbcp` / `_getmbcp` dispatchers.
+namespace win32_msvcrt_ext
+
+priv struct LocNameRec {
+    key: str
+    text_va: u64
+    refs_va: u64
+    wrefs_va: u64
+    data_refs_va: u64
+    refs: i32
+}
+
+@derive(Copy)
+priv struct LocTimeRec {
+    slot: u64
+    is_c: bool
+    ref_off: u64
+    owners: i32
+}
+
+priv struct LocDataRec {
+    version: u16
+    lconv_refs_va: u64
+    name_ids: [u64; 5]
+    name_keys: Vec<str>
+    time_va: u64
+    refs: i32
+}
+
+@derive(Copy)
+priv struct MbcDataRec {
+    cp: u32
+    refs: i32
+}
+
+@derive(Copy)
+priv struct LocPrevious {
+    valid: bool
+    name_ids: [u64; 5]
+    lconv_refs_va: u64
+    time_va: u64
+}
+
+@derive(Copy)
+priv struct ProfileSlot {
+    loc_va: u64
+    mb_va: u64
+    prev_id: u64
+}
+
+@derive(Copy)
+priv struct ManagedPair {
+    loc_va: u64
+    mb_va: u64
+}
+
+priv struct LegacyLocaleMgr {
+    next_id: u64
+    names: Map<u64, LocNameRec>
+    lconv_refs: Map<u64, i32>
+    times: Map<u64, LocTimeRec>
+    c_time_by_slot: [u64; 6]
+    locs: Map<u64, LocDataRec>
+    mbcs: Map<u64, MbcDataRec>
+    pairs: Map<u64, ManagedPair>
+    global_slots: [ProfileSlot; 6]
+    local_slots: Map<u64, ProfileSlot>
+    prev_snaps: Map<u64, LocPrevious>
+    global_cats: Vec<str>
+    thread_cats: Map<u32, Vec<str>>
+    has_global_mbcp: bool
+    global_mbcp: u32
+    thread_mbcp: Map<u32, u32>
+    name_str_cache: Map<str, u64>
+}
+
+priv fn empty_prev() -> LocPrevious {
+    LocPrevious { valid: false, name_ids: [0u64; 5], lconv_refs_va: 0u64, time_va: 0u64 }
+}
+
+priv fn empty_slot() -> ProfileSlot {
+    ProfileSlot { loc_va: 0u64, mb_va: 0u64, prev_id: 0u64 }
+}
+
+priv fn save_prev_snap(mut st: MsvcrtExtState, old_id: u64, loc_va: u64) -> u64 {
+    if old_id != 0u64 { let _ = st.locale_mgr.prev_snaps.remove(old_id) }
+    if loc_va == 0u64 { return 0u64 }
+    let snap = snapshot_loc_prev(st, loc_va)
+    if !snap.valid { return 0u64 }
+    let id = st.locale_mgr.next_id
+    st.locale_mgr.next_id += 1u64
+    st.locale_mgr.prev_snaps.insert(id, snap)
+    id
+}
+
+priv fn take_prev_snap(mut st: MsvcrtExtState, prev_id: u64) -> LocPrevious {
+    if prev_id == 0u64 { return empty_prev() }
+    st.locale_mgr.prev_snaps.remove(prev_id) ?? empty_prev()
+}
+
+priv fn default_c_cats() -> Vec<str> {
+    let out: Vec<str> = Vec.with_capacity(5u64)
+    for _ in 0u64..5u64 { out.push("C") }
+    move out
+}
+
+priv fn clone_str_vec(xs: [str]) -> Vec<str> {
+    let out: Vec<str> = Vec.with_capacity(xs.len())
+    for i in 0u64..xs.len() { out.push(xs[i].clone()) }
+    move out
+}
+
+priv fn legacy_locale_mgr_new() -> LegacyLocaleMgr {
+    LegacyLocaleMgr {
+        next_id: 1u64
+        names: Map.new()
+        lconv_refs: Map.new()
+        times: Map.new()
+        c_time_by_slot: [0u64; 6]
+        locs: Map.new()
+        mbcs: Map.new()
+        pairs: Map.new()
+        global_slots: [empty_slot(); 6]
+        local_slots: Map.new()
+        prev_snaps: Map.new()
+        global_cats: default_c_cats()
+        thread_cats: Map.new()
+        has_global_mbcp: false
+        global_mbcp: 0u32
+        thread_mbcp: Map.new()
+        name_str_cache: Map.new()
+    }
+}
+
+priv fn legacy_locale_mgr_clear(mut mgr: LegacyLocaleMgr) {
+    mgr.names.clear()
+    mgr.lconv_refs.clear()
+    mgr.times.clear()
+    mgr.c_time_by_slot = [0u64; 6]
+    mgr.locs.clear()
+    mgr.mbcs.clear()
+    mgr.pairs.clear()
+    mgr.global_slots = [empty_slot(); 6]
+    mgr.local_slots.clear()
+    mgr.prev_snaps.clear()
+    mgr.global_cats.clear()
+    mgr.thread_cats.clear()
+    mgr.thread_mbcp.clear()
+    mgr.name_str_cache.clear()
+}
+
+priv fn local_slot_key(tid: u32, slot: u64) -> u64 {
+    (tid.to_u64() << 4u64) | (slot & 0xFu64)
+}
+
+priv fn time_ref_offset(version: u16) -> u64 {
+    if version >= 110u16 { 348u64 } else { 352u64 }
+}
+
+priv fn info_from_cat_key(key: str) -> ParsedLocaleInfo {
+    parse_legacy_locale_name(key) ?? c_parsed_locale()
+}
+
+priv fn add_i32_cell(va: u64, delta: i32) needs { port_guest_mem.GuestMemSys } {
+    if va == 0u64 { return }
+    let cur = g_rd_i32(va) ?? 0
+    let _ = g_wr_i32(va, cur + delta)
+}
+
+priv fn alloc_name_rec(
+    mut st: MsvcrtExtState,
+    info: ParsedLocaleInfo,
+) -> Option<u64> needs { port_guest_mem.GuestMemSys } {
+    let raw: [u8] = info.crt_name
+    let text_va = ext_heap_alloc(mut st, raw.len() + 1u64, true)
+    let refs_va = ext_heap_alloc(mut st, 4u64, true)
+    let wrefs_va = ext_heap_alloc(mut st, 4u64, true)
+    let data_refs_va = ext_heap_alloc(mut st, 4u64, true)
+    if text_va == 0u64 || refs_va == 0u64 || wrefs_va == 0u64 || data_refs_va == 0u64 {
+        ext_heap_free(mut st, text_va)
+        ext_heap_free(mut st, refs_va)
+        ext_heap_free(mut st, wrefs_va)
+        ext_heap_free(mut st, data_refs_va)
+        return .None
+    }
+    let _ = g_write_cstr(text_va, info.crt_name)
+    let id = st.locale_mgr.next_id
+    st.locale_mgr.next_id += 1u64
+    let rec = LocNameRec {
+        key: info.crt_name.clone()
+        text_va
+        refs_va
+        wrefs_va
+        data_refs_va
+        refs: 0
+    }
+    st.locale_mgr.names.insert(id, move rec)
+    .Some(id)
+}
+
+priv fn bump_name_rec(mut st: MsvcrtExtState, id: u64, delta: i32) needs { port_guest_mem.GuestMemSys } {
+    let .Some(rec) = st.locale_mgr.names.remove(id) else { return }
+    rec.refs += delta
+    add_i32_cell(rec.refs_va, delta)
+    add_i32_cell(rec.wrefs_va, delta)
+    add_i32_cell(rec.data_refs_va, delta)
+    if rec.refs <= 0 {
+        ext_heap_free(mut st, rec.text_va)
+        ext_heap_free(mut st, rec.refs_va)
+        ext_heap_free(mut st, rec.wrefs_va)
+        ext_heap_free(mut st, rec.data_refs_va)
+    } else {
+        st.locale_mgr.names.insert(id, move rec)
+    }
+}
+
+priv fn bump_lconv_ref(mut st: MsvcrtExtState, va: u64, delta: i32) needs { port_guest_mem.GuestMemSys } {
+    if va == 0u64 { return }
+    let .Some(cnt) = st.locale_mgr.lconv_refs.remove(va) else { return }
+    let next = cnt + delta
+    add_i32_cell(va, delta)
+    if next <= 0 {
+        ext_heap_free(mut st, va)
+    } else {
+        st.locale_mgr.lconv_refs.insert(va, next)
+    }
+}
+
+priv fn get_or_alloc_time(
+    mut st: MsvcrtExtState,
+    slot: u64,
+    version: u16,
+    info: ParsedLocaleInfo,
+) -> Option<u64> needs { port_guest_mem.GuestMemSys, win32_crt.CrtAllocator } {
+    if info.is_c {
+        let cached = st.locale_mgr.c_time_by_slot[slot]
+        if cached != 0u64 && st.locale_mgr.times.contains(cached) {
+            return .Some(cached)
+        }
+    }
+    let block = build_time_snapshot(mut st, version, if info.is_c { 0u32 } else { info.lcid }, true)
+    if block == 0u64 { return .None }
+    let ref_off = time_ref_offset(version)
+    let _ = g_wr_i32(block + ref_off, if info.is_c { -1 } else { 0 })
+    st.locale_mgr.times.insert(block, LocTimeRec { slot, is_c: info.is_c, ref_off, owners: 0 })
+    if info.is_c {
+        st.locale_mgr.c_time_by_slot[slot] = block
+    }
+    .Some(block)
+}
+
+priv fn bump_time_rec(mut st: MsvcrtExtState, time_va: u64, delta: i32) needs { port_guest_mem.GuestMemSys } {
+    if time_va == 0u64 { return }
+    let .Some(rec) = st.locale_mgr.times.remove(time_va) else { return }
+    rec.owners += delta
+    add_i32_cell(time_va + rec.ref_off, delta)
+    if rec.owners <= 0 {
+        if rec.is_c && st.locale_mgr.c_time_by_slot[rec.slot] == time_va {
+            st.locale_mgr.c_time_by_slot[rec.slot] = 0u64
+        }
+        ext_heap_free(mut st, time_va)
+    } else {
+        st.locale_mgr.times.insert(time_va, rec)
+    }
+}
+
+priv fn acquire_loc(mut st: MsvcrtExtState, loc_va: u64) needs { port_guest_mem.GuestMemSys } {
+    let .Some(rec) = st.locale_mgr.locs.remove(loc_va) else { return }
+    rec.refs += 1
+    let ids = rec.name_ids
+    let lc_va = rec.lconv_refs_va
+    let t_va = rec.time_va
+    st.locale_mgr.locs.insert(loc_va, move rec)
+    add_i32_cell(loc_va + 0u64, 1)
+    for i in 0u64..5u64 { bump_name_rec(mut st, ids[i], 1) }
+    bump_lconv_ref(mut st, lc_va, 1)
+    bump_time_rec(mut st, t_va, 1)
+}
+
+priv fn snapshot_loc_prev(st: MsvcrtExtState, loc_va: u64) -> LocPrevious {
+    if loc_va == 0u64 { return empty_prev() }
+    let .Some(rec) = st.locale_mgr.locs.get_view(loc_va) else { return empty_prev() }
+    LocPrevious { valid: true, name_ids: rec.name_ids, lconv_refs_va: rec.lconv_refs_va, time_va: rec.time_va }
+}
+
+priv fn release_loc(mut st: MsvcrtExtState, loc_va: u64) needs { port_guest_mem.GuestMemSys } {
+    if loc_va == 0u64 { return }
+    let .Some(rec) = st.locale_mgr.locs.remove(loc_va) else { return }
+    rec.refs -= 1
+    let dead = rec.refs <= 0
+    let ids = rec.name_ids
+    let lc_va = rec.lconv_refs_va
+    let t_va = rec.time_va
+    if !dead {
+        st.locale_mgr.locs.insert(loc_va, move rec)
+        add_i32_cell(loc_va + 0u64, -1)
+    }
+    for i in 0u64..5u64 { bump_name_rec(mut st, ids[i], -1) }
+    bump_lconv_ref(mut st, lc_va, -1)
+    bump_time_rec(mut st, t_va, -1)
+    if dead {
+        ext_heap_free(mut st, loc_va)
+    }
+}
+
+priv fn build_mbc(mut st: MsvcrtExtState, cp: u32, lcid: u32) -> Option<u64> needs { port_guest_mem.GuestMemSys } {
+    let mb_va = ext_heap_alloc(mut st, MBC_INFO_SIZE, true)
+    if mb_va == 0u64 { return .None }
+    fill_mbcinfo_for_cp(mb_va, cp, lcid)
+    let _ = g_wr_i32(mb_va + 0u64, 0)
+    st.locale_mgr.mbcs.insert(mb_va, MbcDataRec { cp, refs: 0 })
+    .Some(mb_va)
+}
+
+priv fn acquire_mbc(mut st: MsvcrtExtState, mb_va: u64) needs { port_guest_mem.GuestMemSys } {
+    if mb_va == 0u64 { return }
+    let .Some(rec) = st.locale_mgr.mbcs.remove(mb_va) else { return }
+    rec.refs += 1
+    st.locale_mgr.mbcs.insert(mb_va, rec)
+    add_i32_cell(mb_va + 0u64, 1)
+}
+
+priv fn release_mbc(mut st: MsvcrtExtState, mb_va: u64) needs { port_guest_mem.GuestMemSys } {
+    if mb_va == 0u64 { return }
+    let .Some(rec) = st.locale_mgr.mbcs.remove(mb_va) else { return }
+    rec.refs -= 1
+    if rec.refs <= 0 {
+        ext_heap_free(mut st, mb_va)
+    } else {
+        st.locale_mgr.mbcs.insert(mb_va, rec)
+        add_i32_cell(mb_va + 0u64, -1)
+    }
+}
+
+priv fn loc_matches_keys(st: MsvcrtExtState, loc_va: u64, keys: Vec<str>) -> bool {
+    if loc_va == 0u64 || keys.len() != 5u64 { return false }
+    let .Some(rec) = st.locale_mgr.locs.get_view(loc_va) else { return false }
+    if rec.name_keys.len() != 5u64 { return false }
+    for i in 0u64..5u64 {
+        if rec.name_keys[i] != keys[i] { return false }
+    }
+    true
+}
+
+priv fn build_loc_data(
+    mut st: MsvcrtExtState,
+    slot: u64,
+    version: u16,
+    keys: Vec<str>,
+    prev: LocPrevious,
+) -> Option<u64> needs { port_guest_mem.GuestMemSys, win32_crt.CrtAllocator } {
+    let infos: Vec<ParsedLocaleInfo> = Vec.with_capacity(5u64)
+    for i in 0u64..5u64 { infos.push(info_from_cat_key(keys[i])) }
+    let name_ids: [u64; 5] = [0u64; 5]
+    let reused: [bool; 5] = [false; 5]
+    let alloc_ok = for i in 0u64..5u64 {
+        let want = infos[i].crt_name.clone()
+        let pid = if prev.valid { prev.name_ids[i] } else { 0u64 }
+        let matched = if pid != 0u64 {
+            if st.locale_mgr.names.get_view(pid) is .Some(nr) { nr.key == want } else { false }
+        } else { false }
+        if matched {
+            name_ids[i] = pid
+            reused[i] = true
+        } else {
+            let .Some(nid) = alloc_name_rec(mut st, info_from_cat_key(keys[i])) else {
+                break false
+            }
+            name_ids[i] = nid
+        }
+    } else {
+        true
+    }
+    if !alloc_ok {
+        for i in 0u64..5u64 {
+            if name_ids[i] != 0u64 && !reused[i] {
+                bump_name_rec(mut st, name_ids[i], 0)
+            }
+        }
+        return .None
+    }
+    let reuse_lconv = prev.valid && reused[2] && reused[3] && prev.lconv_refs_va != 0u64
+        && st.locale_mgr.lconv_refs.contains(prev.lconv_refs_va)
+    let lconv_refs_va = if reuse_lconv {
+        prev.lconv_refs_va
+    } else {
+        let p = ext_heap_alloc(mut st, 4u64, true)
+        if p != 0u64 { st.locale_mgr.lconv_refs.insert(p, 0) }
+        p
+    }
+    let reuse_time = prev.valid && reused[4] && prev.time_va != 0u64 && st.locale_mgr.times.contains(prev.time_va)
+    let time_va_opt: Option<u64> = if reuse_time {
+        .Some(prev.time_va)
+    } else {
+        get_or_alloc_time(mut st, slot, version, info_from_cat_key(keys[4]))
+    }
+    let loc_va = ext_heap_alloc(mut st, THREAD_LOCALE_SIZE, true)
+    let .Some(time_va) = time_va_opt else {
+        ext_heap_free(mut st, loc_va)
+        return .None
+    }
+    if loc_va == 0u64 || lconv_refs_va == 0u64 {
+        ext_heap_free(mut st, loc_va)
+        if !reuse_time { bump_time_rec(mut st, time_va, 0) }
+        return .None
+    }
+    let ctype = info_from_cat_key(keys[1])
+    let collate = info_from_cat_key(keys[0])
+    let monetary = info_from_cat_key(keys[2])
+    let numeric = info_from_cat_key(keys[3])
+    let _ = g_wr_u32(loc_va + 4u64, ctype.cp)
+    let _ = g_wr_u32(loc_va + 8u64, collate.cp)
+    for i in 0u64..5u64 {
+        let idx = i + 1u64
+        let ci = info_from_cat_key(keys[i])
+        let _ = g_wr_u32(loc_va + 12u64 + idx * 4u64, ci.lcid)
+        let id_va = loc_va + 36u64 + idx * 6u64
+        let _ = g_wr_u16(id_va + 0u64, (ci.lcid & 0xFFFFu32).to_u16())
+        let _ = g_wr_u16(id_va + 2u64, (ci.lcid & 0xFFFFu32).to_u16())
+        let _ = g_wr_u16(id_va + 4u64, (ci.cp & 0xFFFFu32).to_u16())
+        let cat_va = loc_va + 72u64 + idx * 32u64
+        if st.locale_mgr.names.get_view(name_ids[i]) is .Some(nr) {
+            let _ = g_wr_u64(cat_va + 0u64, nr.text_va)
+            let _ = g_wr_u64(cat_va + 16u64, nr.refs_va)
+            if version >= 110u16 && !ci.is_c {
+                let _ = g_wr_u64(cat_va + 24u64, nr.wrefs_va)
+            }
+        }
+        if version >= 110u16 && !ci.is_c {
+            let bcp_w = alloc_arena_wstr(mut st, ci.bcp47)
+            let _ = g_wr_u64(loc_va + 352u64 + idx * 8u64, bcp_w)
+        }
+    }
+    let _ = g_wr_i32(loc_va + 264u64, if ctype.is_c { 0 } else { 1 }) // clike
+    let _ = g_wr_i32(loc_va + 268u64, if ctype.is_c { 1 } else { cp_mb_max(ctype.cp) })
+    if !monetary.is_c || !numeric.is_c {
+        let _ = g_wr_u64(loc_va + 272u64, lconv_refs_va)
+    }
+    if !numeric.is_c {
+        if st.locale_mgr.names.get_view(name_ids[3]) is .Some(nr) {
+            let _ = g_wr_u64(loc_va + 280u64, nr.data_refs_va)
+        }
+    }
+    if !monetary.is_c {
+        if st.locale_mgr.names.get_view(name_ids[2]) is .Some(nr) {
+            let _ = g_wr_u64(loc_va + 288u64, nr.data_refs_va)
+        }
+    }
+    if numeric.decimal_comma {
+        let lc_va = arena_alloc(mut st, 160u64, 8u64)
+        let comma_va = alloc_arena_cstr(mut st, ",")
+        if lc_va != 0u64 && comma_va != 0u64 {
+            if st.lconv_va != 0u64 {
+                let _ = win32_crt.crt_memcpy(lc_va, st.lconv_va, 160u64)
+            }
+            let _ = g_wr_u64(lc_va + 0u64, comma_va)
+            let _ = g_wr_u64(loc_va + 296u64, lc_va)
+        } else {
+            let _ = g_wr_u64(loc_va + 296u64, st.lconv_va)
+        }
+    } else {
+        let _ = g_wr_u64(loc_va + 296u64, st.lconv_va)
+    }
+    if !ctype.is_c {
+        if st.locale_mgr.names.get_view(name_ids[1]) is .Some(nr) {
+            let _ = g_wr_u64(loc_va + 304u64, nr.data_refs_va)
+        }
+    }
+    let ct1 = alloc_cp_ctype1(mut st, ctype.cp)
+    let _ = g_wr_u64(loc_va + 312u64, if ctype.is_c { 0u64 } else { ct1 })
+    let _ = g_wr_u64(loc_va + 320u64, ct1 + 2u64)
+    let (lo_map, hi_map) = alloc_case_maps(mut st, ctype.cp)
+    let _ = g_wr_u64(loc_va + 328u64, lo_map)
+    let _ = g_wr_u64(loc_va + 336u64, hi_map)
+    let _ = g_wr_u64(loc_va + 344u64, time_va)
+    let rec = LocDataRec {
+        version
+        lconv_refs_va
+        name_ids
+        name_keys: clone_str_vec(keys)
+        time_va
+        refs: 0
+    }
+    st.locale_mgr.locs.insert(loc_va, move rec)
+    .Some(loc_va)
+}
+
+priv fn wrap_managed_pair(mut st: MsvcrtExtState, loc_va: u64, mb_va: u64) -> Option<u64> needs { port_guest_mem.GuestMemSys } {
+    let struct_va = ext_heap_alloc(mut st, 16u64, true)
+    if struct_va == 0u64 { return .None }
+    let _ = g_wr_u64(struct_va + 0u64, loc_va)
+    let _ = g_wr_u64(struct_va + 8u64, mb_va)
+    let _ = st.owned_locales.insert(struct_va)
+    st.locale_mgr.pairs.insert(struct_va, ManagedPair { loc_va, mb_va })
+    .Some(struct_va)
+}
+
+priv fn active_cats_for(st: MsvcrtExtState, per_thr: bool, tid: u32) -> Vec<str> {
+    if per_thr {
+        if st.locale_mgr.thread_cats.get_view(tid) is .Some(tc) {
+            return clone_str_vec(tc.view_of())
+        }
+    }
+    if st.locale_mgr.global_cats.len() == 5u64 {
+        clone_str_vec(st.locale_mgr.global_cats.view_of())
+    } else {
+        default_c_cats()
+    }
+}
+
+priv fn active_mbcp_for(st: MsvcrtExtState, crt: win32_crt.CrtState, per_thr: bool, tid: u32) -> u32 needs { port_guest_mem.GuestMemSys } {
+    if per_thr {
+        if st.locale_mgr.thread_mbcp.lookup(tid) is .Some(v) { return v }
+    }
+    if st.locale_mgr.has_global_mbcp {
+        return st.locale_mgr.global_mbcp
+    }
+    if win32_crt.crt_get_mbcp_hint(crt, per_thr) is .Some(h) {
+        return if h < 0 { 0u32 } else { h.cast_unsigned() }
+    }
+    0u32
+}
+
+priv fn lcid_for_mbcp(cp: u32) -> u32 {
+    match cp {
+        932u32 => 0x0411u32
+        936u32 => 0x0804u32
+        949u32 => 0x0412u32
+        950u32 => 0x0404u32
+        _ => 0u32
+    }
+}
+
+priv fn create_managed_locale(
+    mut st: MsvcrtExtState,
+    version: u16,
+    category: i32,
+    info: ParsedLocaleInfo,
+) -> Option<u64> needs { port_guest_mem.GuestMemSys, win32_crt.CrtAllocator } {
+    let .Some(slot) = profile_slot_for_version(version) else { return .None }
+    let keys = default_c_cats()
+    if !info.is_c {
+        let lo = if category == 0 { 0u64 } else { (category - 1).to_u64() }
+        let hi = if category == 0 { 5u64 } else { category.to_u64() }
+        for i in lo..hi { keys[i] = info.crt_name.clone() }
+    }
+    let apply_ctype = !info.is_c && (category == 0 || category == 2)
+    let eff_cp = if apply_ctype { info.cp } else { 0u32 }
+    let eff_lcid = if apply_ctype { info.lcid } else { 0u32 }
+    let .Some(loc_va) = build_loc_data(mut st, slot, version, keys, empty_prev()) else { return .None }
+    acquire_loc(mut st, loc_va)
+    let .Some(mb_va) = build_mbc(mut st, eff_cp, eff_lcid) else {
+        release_loc(mut st, loc_va)
+        return .None
+    }
+    acquire_mbc(mut st, mb_va)
+    let .Some(pair_va) = wrap_managed_pair(mut st, loc_va, mb_va) else {
+        release_loc(mut st, loc_va)
+        release_mbc(mut st, mb_va)
+        return .None
+    }
+    .Some(pair_va)
+}
+
+priv fn ensure_slot_snapshot(
+    mut st: MsvcrtExtState,
+    ps_in: ProfileSlot,
+    slot: u64,
+    version: u16,
+    keys: Vec<str>,
+    cp: u32,
+) -> Option<(ProfileSlot, u64, u64)> needs { port_guest_mem.GuestMemSys, win32_crt.CrtAllocator } {
+    let ps = ps_in
+    if !loc_matches_keys(st, ps.loc_va, keys) {
+        if ps.loc_va != 0u64 {
+            ps.prev_id = save_prev_snap(mut st, ps.prev_id, ps.loc_va)
+            let old = ps.loc_va
+            ps.loc_va = 0u64
+            release_loc(mut st, old)
+        }
+        let prev = take_prev_snap(mut st, ps.prev_id)
+        ps.prev_id = 0u64
+        let .Some(new_loc) = build_loc_data(mut st, slot, version, keys, prev) else { return .None }
+        acquire_loc(mut st, new_loc)
+        ps.loc_va = new_loc
+    }
+    let mb_ok = if ps.mb_va != 0u64 {
+        if st.locale_mgr.mbcs.lookup(ps.mb_va) is .Some(mr) { mr.cp == cp } else { false }
+    } else { false }
+    if !mb_ok {
+        if ps.mb_va != 0u64 {
+            let old_mb = ps.mb_va
+            ps.mb_va = 0u64
+            release_mbc(mut st, old_mb)
+        }
+        let .Some(new_mb) = build_mbc(mut st, cp, lcid_for_mbcp(cp)) else { return .None }
+        acquire_mbc(mut st, new_mb)
+        ps.mb_va = new_mb
+    }
+    .Some((ps, ps.loc_va, ps.mb_va))
+}
+
+priv fn get_current_managed_locale(
+    mut st: MsvcrtExtState,
+    crt: win32_crt.CrtState,
+    version: u16,
+) -> Option<u64> needs { port_guest_mem.GuestMemSys, win32_crt.CrtAllocator, MsvcrtExtHost } {
+    let .Some(slot) = profile_slot_for_version(version) else { return .None }
+    let tid = MsvcrtExtHost.current_thread_id()
+    let per_thr = is_per_thread_locale(st, tid)
+    let keys = active_cats_for(st, per_thr, tid)
+    let cp = active_mbcp_for(st, crt, per_thr, tid)
+    let lkey = local_slot_key(tid, slot)
+    let cur_local = st.locale_mgr.local_slots.lookup(lkey) ?? empty_slot()
+    if per_thr {
+        let .Some((next_local, loc_va, mb_va)) = ensure_slot_snapshot(mut st, cur_local, slot, version, keys, cp) else {
+            return .None
+        }
+        st.locale_mgr.local_slots.insert(lkey, next_local)
+        acquire_loc(mut st, loc_va)
+        acquire_mbc(mut st, mb_va)
+        let .Some(pair_va) = wrap_managed_pair(mut st, loc_va, mb_va) else {
+            release_loc(mut st, loc_va)
+            release_mbc(mut st, mb_va)
+            return .None
+        }
+        return .Some(pair_va)
+    }
+    let cur_global = st.locale_mgr.global_slots[slot]
+    let .Some((next_global, g_loc, g_mb)) = ensure_slot_snapshot(mut st, cur_global, slot, version, keys, cp) else {
+        return .None
+    }
+    st.locale_mgr.global_slots[slot] = next_global
+    if cur_local.loc_va != g_loc {
+        let old = cur_local.loc_va
+        cur_local.loc_va = g_loc
+        acquire_loc(mut st, g_loc)
+        release_loc(mut st, old)
+        let _ = take_prev_snap(mut st, cur_local.prev_id)
+        cur_local.prev_id = 0u64
+    }
+    if cur_local.mb_va != g_mb {
+        let old = cur_local.mb_va
+        cur_local.mb_va = g_mb
+        acquire_mbc(mut st, g_mb)
+        release_mbc(mut st, old)
+    }
+    st.locale_mgr.local_slots.insert(lkey, cur_local)
+    acquire_loc(mut st, g_loc)
+    acquire_mbc(mut st, g_mb)
+    let .Some(pair_va) = wrap_managed_pair(mut st, g_loc, g_mb) else {
+        release_loc(mut st, g_loc)
+        release_mbc(mut st, g_mb)
+        return .None
+    }
+    .Some(pair_va)
+}
+
+priv fn release_slot_fields(
+    mut st: MsvcrtExtState,
+    ps_in: ProfileSlot,
+    rel_loc: bool,
+    rel_mb: bool,
+) -> ProfileSlot needs { port_guest_mem.GuestMemSys } {
+    let ps = ps_in
+    if rel_loc && ps.loc_va != 0u64 {
+        ps.prev_id = save_prev_snap(mut st, ps.prev_id, ps.loc_va)
+        let old = ps.loc_va
+        ps.loc_va = 0u64
+        release_loc(mut st, old)
+    }
+    if rel_mb && ps.mb_va != 0u64 {
+        let old = ps.mb_va
+        ps.mb_va = 0u64
+        release_mbc(mut st, old)
+    }
+    ps
+}
+
+priv fn invalidate_current_locales(
+    mut st: MsvcrtExtState,
+    per_thr: bool,
+    tid: u32,
+    rel_loc: bool,
+    rel_mb: bool,
+) needs { port_guest_mem.GuestMemSys } {
+    if !per_thr {
+        for s in 0u64..6u64 {
+            let ps = st.locale_mgr.global_slots[s]
+            st.locale_mgr.global_slots[s] = release_slot_fields(mut st, ps, rel_loc, rel_mb)
+        }
+    }
+    for s in 0u64..6u64 {
+        let lk = local_slot_key(tid, s)
+        if st.locale_mgr.local_slots.remove(lk) is .Some(ps) {
+            let updated = release_slot_fields(mut st, ps, rel_loc, rel_mb)
+            st.locale_mgr.local_slots.insert(lk, updated)
+        }
+    }
+}
+
+priv fn on_thread_locale_mode_change(mut st: MsvcrtExtState, tid: u32, enabled: bool) needs { port_guest_mem.GuestMemSys } {
+    if enabled && !st.locale_mgr.thread_cats.contains(tid) {
+        let g = active_cats_for(st, false, tid)
+        st.locale_mgr.thread_cats.insert(tid, move g)
+    }
+    invalidate_current_locales(mut st, true, tid, true, true)
+}
+
+priv fn op_free_locale(
+    mut st: MsvcrtExtState,
+    mut crt: win32_crt.CrtState,
+    loc_ptr: u64,
+) -> win32_crt.CrtDispatchResult needs { port_guest_mem.GuestMemSys } {
+    if loc_ptr == 0u64 { return res_void() }
+    if st.locale_mgr.pairs.remove(loc_ptr) is .Some(pair) {
+        let _ = st.owned_locales.remove(loc_ptr)
+        release_loc(mut st, pair.loc_va)
+        release_mbc(mut st, pair.mb_va)
+        ext_heap_free(mut st, loc_ptr)
+        return res_void()
+    }
+    if st.owned_locales.remove(loc_ptr) {
+        let loc_va = g_rd_u64(loc_ptr + 0u64) ?? 0u64
+        let mb_va = g_rd_u64(loc_ptr + 8u64) ?? 0u64
+        ext_heap_free(mut st, loc_va)
+        ext_heap_free(mut st, mb_va)
+        ext_heap_free(mut st, loc_ptr)
+        return res_void()
+    }
+    win32_crt.crt_free_locale(mut crt, loc_ptr)
+    res_void()
+}
+
+priv fn format_cats_name(cats: Vec<str>, category: i32) -> str {
+    if category >= 1 && category <= 5 {
+        return cats[(category - 1).to_u64()].clone()
+    }
+    let all_same = cats[1] == cats[0] && cats[2] == cats[0] && cats[3] == cats[0] && cats[4] == cats[0]
+    if all_same { return cats[0].clone() }
+    "LC_COLLATE=${cats[0]};LC_CTYPE=${cats[1]};LC_MONETARY=${cats[2]};LC_NUMERIC=${cats[3]};LC_TIME=${cats[4]}"
+}
+
+priv fn intern_locale_cstr(mut st: MsvcrtExtState, s: str) -> u64 needs { port_guest_mem.GuestMemSys } {
+    if st.locale_mgr.name_str_cache.lookup(s) is .Some(va) { return va }
+    let va = alloc_arena_cstr(mut st, s)
+    if va != 0u64 { st.locale_mgr.name_str_cache.insert(s.clone(), va) }
+    va
+}
+
+priv fn apply_locale_string(cats_in: [str], category: i32, raw_name: str) -> Option<Vec<str>> {
+    let cats = clone_str_vec(cats_in)
+    if category == 0 && raw_name.contains("=") {
+        let parts = raw_name.split(";")
+        for i in 0u64..parts.len() {
+            let kv = parts[i].split("=")
+            if kv.len() != 2u64 { return .None }
+            let idx: u64 = match kv[0].trim() {
+                "LC_COLLATE" => 0u64
+                "LC_CTYPE" => 1u64
+                "LC_MONETARY" => 2u64
+                "LC_NUMERIC" => 3u64
+                "LC_TIME" => 4u64
+                _ => return .None
+            }
+            let .Some(info) = parse_legacy_locale_name(kv[1]) else { return .None }
+            cats[idx] = info.crt_name
+        }
+        return .Some(move cats)
+    }
+    let .Some(info) = parse_legacy_locale_name(raw_name) else { return .None }
+    if category == 0 {
+        for i in 0u64..5u64 { cats[i] = info.crt_name.clone() }
+    } else {
+        cats[(category - 1).to_u64()] = info.crt_name
+    }
+    .Some(move cats)
+}
+
+priv fn op_setlocale(
+    mut st: MsvcrtExtState,
+    mut crt: win32_crt.CrtState,
+    category: i32,
+    name_va: u64,
+) -> win32_crt.CrtDispatchResult needs { port_guest_mem.GuestMemSys, MsvcrtExtHost } {
+    if category < 0 || category > 5 {
+        let _ = win32_crt.crt_set_errno(mut crt, win32_crt.EINVAL)
+        return res_u64(0u64)
+    }
+    let tid = MsvcrtExtHost.current_thread_id()
+    let per_thr = is_per_thread_locale(st, tid)
+    let cur = active_cats_for(st, per_thr, tid)
+    if name_va == 0u64 {
+        let text = format_cats_name(cur, category)
+        return res_u64(intern_locale_cstr(mut st, text))
+    }
+    let .Some(raw_name) = g_read_cstr_lossy(name_va, 512u64) else {
+        return res_u64(0u64)
+    }
+    let .Some(next) = apply_locale_string(cur, category, raw_name) else {
+        return res_u64(0u64)
+    }
+    let text = format_cats_name(next, category)
+    if per_thr {
+        st.locale_mgr.thread_cats.insert(tid, move next)
+    } else {
+        let ctype = info_from_cat_key(next[1])
+        let collate = info_from_cat_key(next[0])
+        let handles: [u32; 5] = [
+            collate.lcid, ctype.lcid, info_from_cat_key(next[2]).lcid,
+            info_from_cat_key(next[3]).lcid, info_from_cat_key(next[4]).lcid,
+        ]
+        st.locale_mgr.global_cats = move next
+        publish_locale(st, ctype.cp, collate.cp, if ctype.is_c { 1 } else { cp_mb_max(ctype.cp) }, 0u64, handles)
+    }
+    invalidate_current_locales(mut st, per_thr, tid, true, false)
+    let _ = win32_crt.crt_setlocale(mut crt, category, name_va)
+    res_u64(intern_locale_cstr(mut st, text))
+}
+
+priv fn is_valid_legacy_mbcp(cp: u32) -> bool {
+    match cp {
+        437u32 | 850u32 | 932u32 | 936u32 | 949u32 | 950u32 | 1250u32 | 1251u32 | 1252u32
+        | 1253u32 | 1254u32 | 1255u32 | 1256u32 | 1257u32 | 1258u32 | 20127u32 | 28591u32
+        | 65001u32 => true
+        _ => false
+    }
+}
+
+priv fn op_mbcp(
+    mut st: MsvcrtExtState,
+    mut crt: win32_crt.CrtState,
+    is_get: bool,
+    cp_in: i32,
+) -> win32_crt.CrtDispatchResult needs { port_guest_mem.GuestMemSys, MsvcrtExtHost } {
+    let tid = MsvcrtExtHost.current_thread_id()
+    let per_thr = is_per_thread_locale(st, tid)
+    if is_get {
+        return res_i32(active_mbcp_for(st, crt, per_thr, tid).cast_signed())
+    }
+    let resolved: u32 = match cp_in {
+        0 => 0u32       // _MB_CP_SBCS
+        -2 => 437u32    // _MB_CP_OEM
+        -3 => 1252u32   // _MB_CP_ANSI
+        -4 => {
+            let cats = active_cats_for(st, per_thr, tid)
+            info_from_cat_key(cats[1]).cp
+        }
+        _ => {
+            if cp_in > 0 && is_valid_legacy_mbcp(cp_in.cast_unsigned()) {
+                cp_in.cast_unsigned()
+            } else {
+                let _ = win32_crt.crt_set_errno(mut crt, win32_crt.EINVAL)
+                return res_i32(-1)
+            }
+        }
+    }
+    if per_thr {
+        st.locale_mgr.thread_mbcp.insert(tid, resolved)
+    } else {
+        st.locale_mgr.has_global_mbcp = true
+        st.locale_mgr.global_mbcp = resolved
+    }
+    win32_crt.crt_set_mbcp_hint(mut crt, per_thr, resolved.cast_signed())
+    invalidate_current_locales(mut st, per_thr, tid, false, true)
+    res_i32(0)
+}

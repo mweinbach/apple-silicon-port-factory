@@ -227,9 +227,12 @@ priv fn op_strtok_s(
     res_u64(tok)
 }
 
+/// Legacy 2-arg `strtok` (`0x20`), `wcstok` (`0x28`), `_mbstok` (`0x30`).
+/// `flags`: bit0=vc, bit1=wide, bit2=mbcs.
 priv fn op_strtok(
+    mut st: MsvcrtExtState,
     mut crt: win32_crt.CrtState,
-    vc: bool,
+    flags: u32,
     s_va: u64,
     delim_va: u64,
 ) -> win32_crt.CrtDispatchResult needs {
@@ -237,6 +240,9 @@ priv fn op_strtok(
     x86_eh.GuestDispatch,
     MsvcrtExtHost,
 } {
+    let vc = (flags & 1u32) != 0u32
+    let wide = (flags & 2u32) != 0u32
+    let mbcs = (flags & 4u32) != 0u32
     if delim_va == 0u64 {
         let _ = win32_crt.crt_set_errno(mut crt, win32_crt.EINVAL)
         if dispatch_invalid_param(crt, vc, 0u64, 0u64, 0u64, 0u32, 0u64) is .Some(out) {
@@ -244,7 +250,14 @@ priv fn op_strtok(
         }
         return res_u64(0u64)
     }
-    res_u64(win32_crt.crt_strtok(mut crt, s_va, delim_va))
+    let tid = MsvcrtExtHost.current_thread_id()
+    let (ptd_va, _, _) = ensure_thread_ptd(mut st, tid)
+    let off = if wide { 0x28u64 } else if mbcs { 0x30u64 } else { 0x20u64 }
+    let saved = if ptd_va != 0u64 { g_rd_u64(ptd_va + off) ?? 0u64 } else { 0u64 }
+    let (out_opt, tok, next) = strtok_core(mut crt, vc, wide, s_va, delim_va, saved)
+    if ptd_va != 0u64 { let _ = g_wr_u64(ptd_va + off, next) }
+    if out_opt is .Some(out) { return res_ok(out) }
+    res_u64(tok)
 }
 
 /// `flags`: bit0=vc, bit1=wide, bit2=counted.

@@ -73,9 +73,9 @@ priv fn io_fputc(
     mut crt: win32_crt.CrtState,
     ch: i32,
     fp: u64,
-) -> i32 needs { port_guest_mem.GuestMemSys, win32_crt.CrtStdio, UcrtIoHost } {
+) -> i32 needs { port_guest_mem.GuestMemSys, x86_eh.GuestDispatch, win32_crt.CrtStdio, UcrtIoHost } {
     if fp == 0u64 {
-        set_errno(mut crt, win32_crt.EINVAL)
+        let _ = invalid_param(mut crt, win32_crt.EINVAL)
         return EOF
     }
     let b = (ch.cast_unsigned() & 0xFFu32).to_u8()
@@ -556,6 +556,37 @@ pub fn ucrt_freopen_s(
     let out = ucrt_freopen(mut crt, path_va, mode_va, fp, wide)
     let _ = wr_u64(pf_va, out)
     if out == 0u64 { get_errno(mut crt) } else { 0 }
+}
+
+priv const STDIO_EMFILE: i32 = 24i32
+
+priv fn has_stdio_slot_for_open(state: UcrtIoState) -> bool needs { UcrtIoHost } {
+    if state.max_stdio <= IOB_ENTRIES { return false }
+    UcrtIoHost.can_lower_maxstdio(state.max_stdio - 1i32)
+}
+
+priv fn ucrt_tmpfile_limited(
+    state: UcrtIoState,
+    mut crt: win32_crt.CrtState,
+) -> u64 needs { port_guest_mem.GuestMemSys, UcrtIoHost } {
+    if !has_stdio_slot_for_open(state) {
+        set_errno(mut crt, STDIO_EMFILE)
+        return 0u64
+    }
+    ucrt_tmpfile(mut crt)
+}
+
+priv fn ucrt_tmpfile_s_limited(
+    state: UcrtIoState,
+    mut crt: win32_crt.CrtState,
+    out_va: u64,
+) -> i32 needs { port_guest_mem.GuestMemSys, x86_eh.GuestDispatch, UcrtIoHost } {
+    if out_va == 0u64 {
+        return invalid_param(mut crt, win32_crt.EINVAL)
+    }
+    let fp = ucrt_tmpfile_limited(state, mut crt)
+    let _ = wr_u64(out_va, fp)
+    if fp == 0u64 { get_errno(mut crt) } else { 0 }
 }
 
 pub fn ucrt_tmpfile(

@@ -56,7 +56,7 @@ priv fn op_val_stream(
         let mode = low_i32(a.rdx)
         let ok_mode = mode == O_TEXT || mode == O_BINARY || mode == O_WTEXT || mode == O_U16TEXT || mode == O_U8TEXT
         if fd < 0 || !ok_mode {
-            let err = if fd < 0 { win32_crt.EBADF } else { win32_crt.EINVAL }
+            let err = if !ok_mode { win32_crt.EINVAL } else { win32_crt.EBADF }
             if val_bad(mut crt, vc, err) is .Some(out) { return res_ok(out) }
             return res_i32(-1)
         }
@@ -113,6 +113,40 @@ priv fn op_val_stream(
 
 /// `flags`: bit0=vc, sub=(flags>>1): 0=_sopen_s,1=_wsopen_s,2=_fsopen,3=_wfsopen,
 /// 4=fopen,5=_wfopen,6=fopen_s,7=_wfopen_s,8=freopen,9=_wfreopen,10=freopen_s,11=_wfreopen_s.
+priv fn is_valid_fopen_mode(m_va: u64, wide: bool) -> bool needs { port_guest_mem.GuestMemSys } {
+    if m_va == 0u64 { return false }
+    let i = 0u64
+    while i < 64u64 {
+        let c = sec_rd_u(m_va, i, wide)
+        if c == 32u16 || c == 9u16 { i += 1u64 } else { break }
+    }
+    let first = sec_rd_u(m_va, i, wide)
+    if first != 114u16 && first != 119u16 && first != 97u16 { return false } // r/w/a
+    i += 1u64
+    let seen_bt = false
+    let seen_plus = false
+    while i < 64u64 {
+        let c = sec_rd_u(m_va, i, wide)
+        if c == 0u16 { return true }
+        if c == 44u16 { return true } // `,ccs=...`
+        if c == 32u16 || c == 9u16 {
+            i += 1u64
+            continue
+        }
+        if c == 43u16 {
+            if seen_plus { return false }
+            seen_plus = true
+        } else if c == 98u16 || c == 116u16 { // b/t
+            if seen_bt { return false }
+            seen_bt = true
+        } else if c != 99u16 && c != 110u16 && c != 83u16 && c != 82u16 && c != 84u16 && c != 68u16 && c != 78u16 && c != 120u16 {
+            return false // c/n/S/R/T/D/N/x
+        }
+        i += 1u64
+    }
+    true
+}
+
 priv fn op_val_open(
     mut crt: win32_crt.CrtState,
     flags: u32,
@@ -151,7 +185,7 @@ priv fn op_val_open(
         let p_va = a.rcx
         let m_va = a.rdx
         let share = if sub <= 3u32 { low_i32(a.r8) } else { SH_DENYNO }
-        if p_va == 0u64 || m_va == 0u64 {
+        if p_va == 0u64 || m_va == 0u64 || !is_valid_fopen_mode(m_va, wide) {
             if val_bad(mut crt, vc, win32_crt.EINVAL) is .Some(out) { return res_ok(out) }
             return res_u64(0u64)
         }
@@ -167,7 +201,7 @@ priv fn op_val_open(
         let out_va = a.rcx
         let p_va = a.rdx
         let m_va = a.r8
-        if out_va == 0u64 || p_va == 0u64 || m_va == 0u64 {
+        if out_va == 0u64 || p_va == 0u64 || m_va == 0u64 || !is_valid_fopen_mode(m_va, wide) {
             if val_bad(mut crt, vc, win32_crt.EINVAL) is .Some(out) { return res_ok(out) }
             return res_i32(win32_crt.EINVAL)
         }
@@ -187,7 +221,7 @@ priv fn op_val_open(
         let p_va = a.rcx
         let m_va = a.rdx
         let st_va = a.r8
-        if p_va == 0u64 || m_va == 0u64 || st_va == 0u64 {
+        if p_va == 0u64 || m_va == 0u64 || st_va == 0u64 || !is_valid_fopen_mode(m_va, wide) {
             if val_bad(mut crt, vc, win32_crt.EINVAL) is .Some(out) { return res_ok(out) }
             return res_u64(0u64)
         }
@@ -205,7 +239,7 @@ priv fn op_val_open(
     let m_va = a.r8
     let st_va = a.r9
     let empty_path = p_va != 0u64 && sec_rd_u(p_va, 0u64, wide) == 0u16
-    if out_va == 0u64 || p_va == 0u64 || m_va == 0u64 || st_va == 0u64 || empty_path {
+    if out_va == 0u64 || p_va == 0u64 || m_va == 0u64 || st_va == 0u64 || empty_path || !is_valid_fopen_mode(m_va, wide) {
         if val_bad(mut crt, vc, win32_crt.EINVAL) is .Some(out) { return res_ok(out) }
         return res_i32(win32_crt.EINVAL)
     }

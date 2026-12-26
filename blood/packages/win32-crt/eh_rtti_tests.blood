@@ -605,9 +605,10 @@ test "UCRT EH mask, intrinsic setjmp, mangled new handlers, and crt_data_exports
             assert dispatch_crt_by_id(mut state, EXP_INTRINSIC_SETJMPEX, Win64Args.from_regs(jb_page + 1, 0x8888u64, 0, 0, 0)) == .Return(0u32)
             assert guest_read_u64(jb_page + 1 + JB_OFF_FRAME) == .Some(0x8888u64)
 
-            // `crt_data_exports`: 21 entries (`_fmode` on both DLLs + 19 more on `msvcrt.dll`).
+            // `crt_data_exports`: 20 entries (`_fmode` on both DLLs + 18 more on `msvcrt.dll`;
+            // `_pwctype` is exported per-DLL by `win32_msvcrt_ext` so it aliases `_wctype + 1`).
             let exports = crt_data_exports(state)
-            assert exports.len() == 21u64
+            assert exports.len() == 20u64
             let (span_lo, span_len) = state.data_export_span()
             assert span_lo != 0u64 && span_len > 0u64 && span_len < 16_384u64
             let mut_fmode = 0u64
@@ -642,7 +643,7 @@ test "UCRT EH mask, intrinsic setjmp, mangled new handlers, and crt_data_exports
             assert nerr_va == crt_sys_nerr(mut state)
             let pctype_tbl = guest_read_u64(pctype_ptr) ?? 0u64
             assert pctype_tbl != 0u64 && pctype_tbl == crt_pctype_func(mut state)
-            assert guest_read_u64(pwctype_ptr) == .Some(pctype_tbl)
+            assert pwctype_ptr == 0u64
             let acmd_s = guest_read_u64(acmd_va) ?? 0u64
             assert acmd_s == crt_get_narrow_winmain_command_line(mut state)
             assert win32_rt_base.read_cstr_u8(acmd_s, 64)? == "game.exe --arg"
@@ -696,7 +697,7 @@ test "fh3 catch-funclet unwind limit, rethrow resolution, ESTypeList, fh4 typed 
             else if e.name == "__argc" { mut_argc = e.va }
             else if e.name == "_commode" { mut_commode = e.va }
         }
-        assert seen_names.len() == 20u64
+        assert seen_names.len() == 19u64
         assert mut_iob == crt_iob_func(state)
         assert mut_argc == crt_p_argc(state)
         assert mut_commode == crt_p_commode(state)

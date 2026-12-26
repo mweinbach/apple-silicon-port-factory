@@ -1,0 +1,101 @@
+// SPDX-License-Identifier: MIT OR Apache-2.0
+/// Cross-package CRT compatibility accessors shared between `win32_crt`,
+/// `win32_ucrt_sys`, and `win32_msvcrt_ext` (per-thread C++ `terminate`,
+/// `unexpected`, and `_se_translator` handlers, `_pctype` slot VA, and
+/// `_ptiddata` `_errno`/`__doserrno` cell binding).
+namespace win32_crt
+
+/// Return the guest VA of the 8-byte `_pctype` pointer slot (`&__pctype_func`).
+pub fn crt_p_pctype(s: CrtState) -> u64 {
+    if s.destroyed { return 0u64 }
+    s.pctype_ptr_va
+}
+
+/// Return the calling thread's installed `terminate` handler VA (`0` if unset).
+pub fn crt_get_terminate_handler(s: CrtState) -> u64 needs { port_guest_mem.GuestMemSys } {
+    if s.destroyed { return 0u64 }
+    s.terminate_handlers.lookup(current_tid_u64()) ?? 0u64
+}
+
+/// Replace the calling thread's `terminate` handler VA and return the previous value.
+pub fn crt_set_terminate_handler(mut s: CrtState, handler: u64) -> u64 needs { port_guest_mem.GuestMemSys } {
+    if s.destroyed { return 0u64 }
+    let tid = current_tid_u64()
+    let prev = s.terminate_handlers.lookup(tid) ?? 0u64
+    if handler == 0u64 {
+        let _ = s.terminate_handlers.remove(tid)
+    } else {
+        s.terminate_handlers.insert(tid, handler)
+    }
+    prev
+}
+
+/// Return the calling thread's installed `unexpected` handler VA (`0` if unset).
+pub fn crt_get_unexpected_handler(s: CrtState) -> u64 needs { port_guest_mem.GuestMemSys } {
+    if s.destroyed { return 0u64 }
+    s.unexpected_handlers.lookup(current_tid_u64()) ?? 0u64
+}
+
+/// Replace the calling thread's `unexpected` handler VA and return the previous value.
+pub fn crt_set_unexpected_handler(mut s: CrtState, handler: u64) -> u64 needs { port_guest_mem.GuestMemSys } {
+    if s.destroyed { return 0u64 }
+    let tid = current_tid_u64()
+    let prev = s.unexpected_handlers.lookup(tid) ?? 0u64
+    if handler == 0u64 {
+        let _ = s.unexpected_handlers.remove(tid)
+    } else {
+        s.unexpected_handlers.insert(tid, handler)
+    }
+    prev
+}
+
+/// Return the calling thread's installed `_se_translator` handler VA (`0` if unset).
+pub fn crt_get_se_translator(s: CrtState) -> u64 needs { port_guest_mem.GuestMemSys } {
+    if s.destroyed { return 0u64 }
+    s.se_translators.lookup(current_tid_u64()) ?? 0u64
+}
+
+/// Replace the calling thread's `_se_translator` handler VA and return the previous value.
+pub fn crt_set_se_translator(mut s: CrtState, handler: u64) -> u64 needs { port_guest_mem.GuestMemSys } {
+    if s.destroyed { return 0u64 }
+    let tid = current_tid_u64()
+    let prev = s.se_translators.lookup(tid) ?? 0u64
+    if handler == 0u64 {
+        let _ = s.se_translators.remove(tid)
+    } else {
+        s.se_translators.insert(tid, handler)
+    }
+    prev
+}
+
+/// Bind the calling thread's `_errno` and `__doserrno` cell pointers to guest
+/// addresses inside a legacy CRT `_ptiddata` block (`+0x10` / `+0x14`),
+/// preserving any values already stored in previously allocated cells.
+pub fn crt_bind_thread_errno_slots(
+    mut s: CrtState,
+    errno_va: u64,
+    dos_va: u64,
+) needs { port_guest_mem.GuestMemSys } {
+    if s.destroyed { return }
+    let tid = current_tid_u64()
+    if errno_va != 0u64 {
+        let cur = s.errno_slots.get_cloned(tid) ?? 0u64
+        if cur != errno_va {
+            if cur != 0u64 {
+                let val = guest_read_u32(cur) ?? 0u32
+                let _ = guest_write_u32(errno_va, val)
+            }
+            s.errno_slots.insert(tid, errno_va)
+        }
+    }
+    if dos_va != 0u64 {
+        let cur = s.doserrno_slots.get_cloned(tid) ?? 0u64
+        if cur != dos_va {
+            if cur != 0u64 {
+                let val = guest_read_u32(cur) ?? 0u32
+                let _ = guest_write_u32(dos_va, val)
+            }
+            s.doserrno_slots.insert(tid, dos_va)
+        }
+    }
+}

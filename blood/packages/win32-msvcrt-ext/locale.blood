@@ -72,7 +72,7 @@ priv fn op_unguarded_readlc_func(st: MsvcrtExtState) -> win32_crt.CrtDispatchRes
     res_u64(st.unguarded_readlc_va)
 }
 
-priv fn op_p_pctype(mut st: MsvcrtExtState) -> win32_crt.CrtDispatchResult needs {
+priv fn op_p_pctype(mut st: MsvcrtExtState, crt: win32_crt.CrtState) -> win32_crt.CrtDispatchResult needs {
     port_guest_mem.GuestMemSys,
     MsvcrtExtHost,
 } {
@@ -80,7 +80,8 @@ priv fn op_p_pctype(mut st: MsvcrtExtState) -> win32_crt.CrtDispatchResult needs
     if is_per_thread_locale(st, tid) {
         return res_u64(ensure_local_locale(mut st, tid).pctype_va)
     }
-    res_u64(st.pctype_slot_va)
+    let cp = win32_crt.crt_p_pctype(crt)
+    res_u64(if cp != 0u64 { cp } else { st.pctype_slot_va })
 }
 
 priv fn op_p_mb_cur_max(mut st: MsvcrtExtState) -> win32_crt.CrtDispatchResult needs {
@@ -410,87 +411,6 @@ priv fn fill_mbcinfo_for_cp(mb_va: u64, cp: u32, lcid: u32) needs { port_guest_m
     }
 }
 
-priv fn alloc_legacy_locale_pair_for(
-    mut st: MsvcrtExtState,
-    version: u16,
-    category: i32,
-    info: ParsedLocaleInfo,
-) -> Option<(u64, u64)> needs {
-    port_guest_mem.GuestMemSys,
-    win32_crt.CrtAllocator,
-} {
-    let .Some((loc_va, mb_va)) = alloc_legacy_locale_pair(mut st, version) else { return .None }
-    let ref_one_va = arena_alloc(mut st, 4u64, 4u64)
-    if ref_one_va != 0u64 { let _ = g_wr_i32(ref_one_va, 1) }
-    // Ensure all 6 categories have a valid `refs` pointer, and reset baseline to C.
-    let _ = g_wr_u32(loc_va + 4u64, 0u32)
-    let _ = g_wr_u32(loc_va + 8u64, 0u32)
-    let _ = g_wr_i32(loc_va + 268u64, 1)
-    for i in 0u64..6u64 {
-        let _ = g_wr_u32(loc_va + 12u64 + i * 4u64, 0u32)
-        let id_va = loc_va + 36u64 + i * 6u64
-        let _ = g_wr_u16(id_va + 0u64, 0u16)
-        let _ = g_wr_u16(id_va + 2u64, 0u16)
-        let _ = g_wr_u16(id_va + 4u64, 0u16)
-        let cat_va = loc_va + 72u64 + i * 32u64
-        let _ = g_wr_u64(cat_va + 0u64, st.cxx.c_locale_str_va)
-        let _ = g_wr_u64(cat_va + 8u64, st.cxx.c_locale_wstr_va)
-        let _ = g_wr_u64(cat_va + 16u64, ref_one_va)
-        let _ = g_wr_u64(cat_va + 24u64, ref_one_va)
-        let _ = g_wr_u64(loc_va + 352u64 + i * 8u64, st.cxx.c_locale_wstr_va)
-    }
-    let apply_ctype = !info.is_c && (category == 0 || category == 2)
-    let apply_collate = !info.is_c && (category == 0 || category == 1)
-    let apply_numeric = !info.is_c && (category == 0 || category == 4)
-    if !info.is_c {
-        let name_a = alloc_arena_cstr(mut st, info.crt_name)
-        let name_w = alloc_arena_wstr(mut st, info.crt_name)
-        let bcp_w = alloc_arena_wstr(mut st, info.bcp47)
-        let lo_cat: u64 = if category == 0 { 0u64 } else { category.to_u64() }
-        let hi_cat: u64 = if category == 0 { 6u64 } else { category.to_u64() + 1u64 }
-        for i in lo_cat..hi_cat {
-            let _ = g_wr_u32(loc_va + 12u64 + i * 4u64, info.lcid)
-            let id_va = loc_va + 36u64 + i * 6u64
-            let _ = g_wr_u16(id_va + 4u64, (info.cp & 0xFFFFu32).to_u16())
-            let cat_va = loc_va + 72u64 + i * 32u64
-            let _ = g_wr_u64(cat_va + 0u64, name_a)
-            let _ = g_wr_u64(cat_va + 8u64, name_w)
-            let _ = g_wr_u64(loc_va + 352u64 + i * 8u64, bcp_w)
-        }
-    }
-    let eff_cp = if apply_ctype { info.cp } else { 0u32 }
-    let eff_col_cp = if apply_collate { info.cp } else { 0u32 }
-    let _ = g_wr_u32(loc_va + 4u64, eff_cp)
-    let _ = g_wr_u32(loc_va + 8u64, eff_col_cp)
-    let _ = g_wr_i32(loc_va + 264u64, if eff_cp == 0u32 { 1 } else { 0 })
-    let _ = g_wr_i32(loc_va + 268u64, if eff_cp == 0u32 { 1 } else { cp_mb_max(eff_cp) })
-    let ct1 = alloc_cp_ctype1(mut st, eff_cp)
-    let _ = g_wr_u64(loc_va + 312u64, ct1)
-    let _ = g_wr_u64(loc_va + 320u64, ct1 + 2u64)
-    let (lo_map, hi_map) = alloc_case_maps(mut st, eff_cp)
-    let _ = g_wr_u64(loc_va + 328u64, lo_map)
-    let _ = g_wr_u64(loc_va + 336u64, hi_map)
-    if apply_numeric && info.decimal_comma {
-        let lc_va = arena_alloc(mut st, 160u64, 8u64)
-        let comma_va = alloc_arena_cstr(mut st, ",")
-        if lc_va != 0u64 && comma_va != 0u64 {
-            if st.lconv_va != 0u64 {
-                let _ = win32_crt.crt_memcpy(lc_va, st.lconv_va, 160u64)
-            }
-            let _ = g_wr_u64(lc_va + 0u64, comma_va)
-            let _ = g_wr_u64(loc_va + 296u64, lc_va)
-        }
-    }
-    if !info.is_c && (category == 0 || category == 5) && info.lcid == 0x0407u32 {
-        let t = build_time_snapshot(mut st, version, info.lcid, true)
-        if t != 0u64 {
-            let _ = g_wr_u64(loc_va + 344u64, t)
-        }
-    }
-    fill_mbcinfo_for_cp(mb_va, eff_cp, if eff_cp != 0u32 { info.lcid } else { 0u32 })
-    .Some((loc_va, mb_va))
-}
-
 priv fn op_create_locale(
     mut st: MsvcrtExtState,
     mut crt: win32_crt.CrtState,
@@ -513,20 +433,10 @@ priv fn op_create_locale(
         let _ = win32_crt.crt_set_errno(mut crt, win32_crt.EINVAL)
         return res_u64(0u64)
     }
-    let .Some((loc_va, mb_va)) = alloc_legacy_locale_pair_for(mut st, version, category, info) else {
+    let .Some(struct_va) = create_managed_locale(mut st, version, category, info) else {
         let _ = win32_crt.crt_set_errno(mut crt, win32_crt.ENOMEM)
         return res_u64(0u64)
     }
-    let struct_va = ext_heap_alloc(mut st, 16u64, true)
-    if struct_va == 0u64 {
-        ext_heap_free(mut st, loc_va)
-        ext_heap_free(mut st, mb_va)
-        let _ = win32_crt.crt_set_errno(mut crt, win32_crt.ENOMEM)
-        return res_u64(0u64)
-    }
-    let _ = g_wr_u64(struct_va + 0u64, loc_va)
-    let _ = g_wr_u64(struct_va + 8u64, mb_va)
-    let _ = st.owned_locales.insert(struct_va)
     res_u64(struct_va)
 }
 
@@ -534,21 +444,11 @@ priv fn op_get_current_locale(
     mut st: MsvcrtExtState,
     mut crt: win32_crt.CrtState,
     flags: u32,
-) -> win32_crt.CrtDispatchResult needs { port_guest_mem.GuestMemSys, win32_crt.CrtAllocator } {
+) -> win32_crt.CrtDispatchResult needs { port_guest_mem.GuestMemSys, win32_crt.CrtAllocator, MsvcrtExtHost } {
     let version = (flags & 0xFFu32).to_u16()
-    let .Some((loc_va, mb_va)) = alloc_legacy_locale_pair(mut st, version) else {
+    let .Some(struct_va) = get_current_managed_locale(mut st, crt, version) else {
         let _ = win32_crt.crt_set_errno(mut crt, win32_crt.ENOMEM)
         return res_u64(0u64)
     }
-    let struct_va = ext_heap_alloc(mut st, 16u64, true)
-    if struct_va == 0u64 {
-        ext_heap_free(mut st, loc_va)
-        ext_heap_free(mut st, mb_va)
-        let _ = win32_crt.crt_set_errno(mut crt, win32_crt.ENOMEM)
-        return res_u64(0u64)
-    }
-    let _ = g_wr_u64(struct_va + 0u64, loc_va)
-    let _ = g_wr_u64(struct_va + 8u64, mb_va)
-    let _ = st.owned_locales.insert(struct_va)
     res_u64(struct_va)
 }
