@@ -686,11 +686,20 @@ pub fn try_dispatch_unlocked(
     va: u64,
     a: Win64Args,
 ) -> WinStorageEUnlockedResult needs { port_guest_mem.GuestMemSys, WinStorageEHost, WinStorageEStateLease } {
-    if export_id_from_va(DISPATCH_BASE, DISPATCH_STRIDE, va) == .Some(17u32) {
-        return sh_create_transfer_fallback_unlocked(a.rcx, a.rdx, a.r8)
+    if export_id_from_va(DISPATCH_BASE, DISPATCH_STRIDE, va) is .Some(id) {
+        if id == 2u32 { return spps_create_store_ul(a.rcx, a.rdx) }
+        if id == 15u32 { return update_auto_list_init_ul(a.rcx, a.rdx, a.r8) }
+        if id == 17u32 { return sh_create_transfer_fallback_unlocked(a.rcx, a.rdx, a.r8) }
+        return .Fallback
     }
     if !is_com_vtable_va(va) { return .Fallback }
     let slot = (va - COM_VTABLE_BASE) / DISPATCH_STRIDE
+    if slot == VT_CSPD_BASE + 6u64 {
+        return cspd_get_display_name_ul(a.rcx, a.rdx)
+    }
+    if slot >= VT_SPPS_STORE_BASE && slot < VT_TVD_MAIN_BASE {
+        return try_dispatch_spps_unlocked(slot, a)
+    }
     if slot == VT_TRANSFER_SRC_BASE + 2u64 {
         return transfer_release_base_unlocked(a.rcx)
     }

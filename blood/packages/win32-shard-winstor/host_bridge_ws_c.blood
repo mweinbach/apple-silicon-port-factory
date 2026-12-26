@@ -167,7 +167,7 @@ priv layer WaveWinStorageCHost(
         defer { ws_scratch_free(sub); ws_scratch_free(iva); ws_scratch_free(ova) }
         if sub == 0u64 || iva == 0u64 || ova == 0u64 { return .Err(WS_E_OUTOFMEMORY) }
         ws_wr_u64(ova, 0u64)
-        let .Some(hr_u) = ws_call_export("shlwapi.dll", "SHCreatePropertyBagOnRegKey", [hkey, sub, 0u64, iva, ova]) else { return .Err(WS_E_NOTIMPL) }
+        let .Some(hr_u) = ws_call_export_ord("shlwapi.dll", 471u16, [hkey, sub, 0u64, iva, ova]) else { return .Err(WS_E_NOTIMPL) }
         let hr = ws_i32(hr_u)
         if hr < 0i32 { .Err(hr) } else { .Ok(ws_rd_u64(ova)) }
     }
@@ -220,14 +220,11 @@ priv layer WaveWinStorageCHost(
     fn sh_alloc_shared(data: [u8], pid: u32) -> u64 {
         let dva = if data.is_empty() { 0u64 } else { ws_stage_bytes(data) }
         defer ws_scratch_free(dva)
-        ws_call_export("shcore.dll", "SHAllocShared", [dva, data.len(), pid.to_u64()])
-            ?? (ws_call_export("shlwapi.dll", "SHAllocShared", [dva, data.len(), pid.to_u64()]) ?? 0u64)
+        ws_call_export("shlwapi.dll", "SHAllocShared", [dva, data.len(), pid.to_u64()]) ?? 0u64
     }
 
     fn sh_free_shared(hshared: u64, pid: u32) {
-        if ws_call_export("shcore.dll", "SHFreeShared", [hshared, pid.to_u64()]).is_none() {
-            let _ = ws_call_export("shlwapi.dll", "SHFreeShared", [hshared, pid.to_u64()])
-        }
+        let _ = ws_call_export("shlwapi.dll", "SHFreeShared", [hshared, pid.to_u64()])
     }
 
     fn il_free(pidl_va: u64) {
@@ -236,21 +233,21 @@ priv layer WaveWinStorageCHost(
         }
     }
 
-    // 5. `shell32` delegation
+    // 5. `shell32` delegation (ordinal-only exports `#95`, `#172`, `#244`, `#660`)
     fn shell32_sh_log_il_from_fsil(pidl_va: u64) -> u64 {
-        ws_call_export("shell32.dll", "SHLogILFromFSIL", [pidl_va]) ?? 0u64
+        ws_call_export_ord("shell32.dll", 95u16, [pidl_va]) ?? 0u64
     }
 
     fn shell32_sh_create_links(owner: u64, dir_va: u64, obj_va: u64, flags: u32, result_va: u64) -> i32 {
-        ws_i32(ws_call_export("shell32.dll", "SHCreateLinks", [owner, dir_va, obj_va, flags.to_u64(), result_va]) ?? ws_i32_u64(WS_E_NOTIMPL))
+        ws_i32(ws_call_export_ord("shell32.dll", 172u16, [owner, dir_va, obj_va, flags.to_u64(), result_va]) ?? ws_i32_u64(WS_E_NOTIMPL))
     }
 
     fn shell32_sh_init_restricted(reserved: u64, key_va: u64) -> i32 {
-        ws_i32(ws_call_export("shell32.dll", "SHInitRestricted", [reserved, key_va]) ?? 0u64)
+        ws_i32(ws_call_export_ord("shell32.dll", 244u16, [reserved, key_va]) ?? 0u64)
     }
 
     fn shell32_file_icon_init(restore_cache: i32) -> i32 {
-        ws_i32(ws_call_export("shell32.dll", "FileIconInit", [ws_i32_u64(restore_cache)]) ?? 0u64)
+        ws_i32(ws_call_export_ord("shell32.dll", 660u16, [ws_i32_u64(restore_cache)]) ?? 0u64)
     }
 
     fn sh_create_data_object(pidl_folder: u64, cidl: u32, apidl: u64, pdt_inner: u64, iid: port_bytes.Guid, pp_out: u64) -> i32 {
@@ -424,8 +421,16 @@ priv layer WaveWinStorageCHost(
     fn checked_host_dir_status(path: str) -> u32 {
         if ws_vfs_resolve(path).is_none() { return WS_ERR_PATH_NOT_FOUND }
         match ws_get_file_attrs(path) {
-            .Ok(at) => if (at & WS_ATTR_DIR) != 0u32 && (at & WS_ATTR_REPARSE) == 0u32 { 0u32 } else { WS_ERR_PATH_NOT_FOUND }
-            .Err(e) => e
+            .Ok(at) => {
+                if (at & WS_ATTR_REPARSE) != 0u32 { WS_ERR_ACCESS_DENIED }
+                else if (at & WS_ATTR_DIR) == 0u32 { 267u32 } // ERROR_DIRECTORY
+                else { 0u32 }
+            }
+            .Err(e) => if e == WS_ERR_FILE_NOT_FOUND || e == WS_ERR_PATH_NOT_FOUND {
+                WS_ERR_PATH_NOT_FOUND
+            } else {
+                WS_ERR_ACCESS_DENIED
+            }
         }
     }
 
@@ -477,7 +482,12 @@ priv layer WaveWinStorageCHost(
     }
 
     fn get_window_thread_process_id(hwnd: u64) -> u32 {
-        ws_u32(ws_fwd_u64(port_wave_abi.WAVE_OP_USER32_WINDOW_QUERY, 2u64, [hwnd, 0u64]) ?? 0u64)
+        let pva = ws_scratch_alloc(4u64)
+        if pva == 0u64 { return 0u32 }
+        defer ws_scratch_free(pva)
+        ws_wr_u32(pva, 0u32)
+        let tid = ws_u32(ws_fwd_u64(port_wave_abi.WAVE_OP_USER32_WINDOW_QUERY, 2u64, [hwnd, pva]) ?? 0u64)
+        if tid == 0u32 { 0u32 } else { ws_rd_u32(pva) }
     }
 
     fn allow_set_foreground_window(pid: u32) -> bool {
@@ -578,6 +588,11 @@ priv layer WaveWinStorageCHost(
             sh.with { tbl =>
                 match tbl.try_claim<Vec<win32_winstorage_a.WinstorageAState>>(SLOT_WINSTORAGE_A) {
                     .Claimed { lease, value } => {
+                        if value.is_empty() {
+                            if (try win32_winstorage_a.WinstorageAState.new()) is .Ok(fresh) {
+                                value.push(move fresh)
+                            }
+                        }
                         let st = if value.is_empty() { 2u32 } else {
                             win32_winstorage_a.get_selection_state_from_item_array(mut value[0], psia_va)
                         }

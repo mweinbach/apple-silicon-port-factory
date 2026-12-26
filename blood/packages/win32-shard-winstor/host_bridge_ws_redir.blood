@@ -1,0 +1,322 @@
+// SPDX-License-Identifier: MIT OR Apache-2.0
+// Derived from blood/packages/win32-shell32-b/redirect.blood and
+// crates/win32-rt/src/misc/shell32/wine_redirect.rs (Wine 12.0-rc2
+// dlls/shell32/shellpath.c / include/knownfolders.h).
+
+/// Per-user/common `User Shell Folders` redirection helpers shared across
+/// `win32_shard_winstor` (`SHSetKnownFolderPath`, `SHSetFolderPath{A,W}`,
+/// `ws_known_folder_path_raw`, and `sh_get_folder_path_and_sub_dir_w`).
+namespace win32_shard_winstor
+
+priv const WS_REDIR_REG_KEY: str = "Software\\Microsoft\\Windows\\CurrentVersion\\Explorer\\User Shell Folders"
+priv const WS_REDIR_KEY_WRITE: u32 = 0x20006u32
+priv const WS_REDIR_MAX_PATH: u64 = 260u64
+priv const WS_REDIR_DONT_VERIFY: u32 = 0x4000u32
+priv const WS_REDIR_CREATE: u32 = 0x8000u32
+priv const WS_REDIR_ERR_INVALID_DATA: u32 = 13u32
+priv const WS_REDIR_ERR_INVALID_NAME: u32 = 123u32
+priv const WS_REDIR_ERR_FILENAME_LONG: u32 = 206u32
+priv const WS_REDIR_ERR_DIRECTORY: u32 = 267u32
+
+priv const WS_REDIR_COUNT: u64 = 37u64
+
+priv const WS_REDIR_CSIDLS: [u8; 37] = [
+    0x02u8, 0x05u8, 0x06u8, 0x07u8, 0x08u8, 0x09u8, 0x0Bu8, 0x0Du8, 0x0Eu8, 0x10u8,
+    0x15u8, 0x16u8, 0x17u8, 0x18u8, 0x19u8, 0x1Au8, 0x1Cu8, 0x20u8, 0x21u8, 0x22u8,
+    0x27u8, 0x2Du8, 0x2Eu8, 0x2Fu8, 0x30u8, 0x35u8, 0x36u8, 0x37u8, 0x3Bu8,
+    0xFFu8, 0xFFu8, 0xFFu8, 0xFFu8, 0xFFu8, 0xFFu8, 0xFFu8, 0xFFu8,
+]
+
+priv const WS_REDIR_COMMON: [bool; 37] = [
+    false, false, false, false, false, false, false, false, false, false,
+    false, true, true, true, true, false, false, false, false, false,
+    false, true, true, true, false, true, true, true, false,
+    false, false, false, false, false, false, false, false,
+]
+
+priv const WS_REDIR_NAMES: [str; 37] = [
+    "Programs", "Personal", "Favorites", "StartUp", "Recent",
+    "SendTo", "Start Menu", "My Music", "My Videos", "Desktop",
+    "Templates", "Common Start Menu", "Common Programs", "Common StartUp", "Common Desktop",
+    "AppData", "Local AppData", "Cache", "Cookies", "History",
+    "My Pictures", "Common Templates", "Common Documents", "Common Administrative Tools", "Administrative Tools",
+    "CommonMusic", "CommonPictures", "CommonVideo", "CD Burning",
+    "{56784854-C6CB-462B-8169-88E350ACB882}",
+    "{374DE290-123F-4565-9164-39C4925E467B}",
+    "{BFB9D5E0-C6A9-404C-B2B2-AE6DB6AF4968}",
+    "{A520A1A4-1780-4FF6-BD18-167343C5AF16}",
+    "{DE92C1C7-837F-4F69-A3BB-86E631204A23}",
+    "{4C5C32FF-BB9D-43B0-B5B4-2D72E54EAAA4}",
+    "{7D1D3A04-DEBB-4115-95CF-2F29DA2920DA}",
+    "{B7BEDE81-DF94-4682-A7D8-57A52620B86F}",
+]
+
+priv const WS_REDIR_GUIDS: [str; 37] = [
+    "{A77F5D77-2E2B-44C3-A6A2-ABA601054A51}",
+    "{FDD39AD0-238F-46AF-ADB4-6C85480369C7}",
+    "{1777F761-68AD-4D8A-87BD-30B759FA33DD}",
+    "{B97D20BB-F46A-4C97-BA10-5E3608430854}",
+    "{AE50C081-EBD2-438A-8655-8A092E34987A}",
+    "{8983036C-27C0-404B-8F08-102D10DCFD74}",
+    "{625B53C3-AB48-4EC1-BA1F-A1EF4146FC19}",
+    "{4BD8D571-6D19-48D3-BE97-422220080E43}",
+    "{18989B1D-99B5-455B-841C-AB7C74E4DDFC}",
+    "{B4BFCC3A-DB2C-424C-B029-7FE99A87C641}",
+    "{A63293E8-664E-48DB-A079-DF759E0509F7}",
+    "{A4115719-D62E-491D-AA7C-E74B8BE3B067}",
+    "{0139D44E-6AFE-49F2-8690-3DAFCAE6FFB8}",
+    "{82A5EA35-D9CD-47C5-9629-E15D2F714E6E}",
+    "{C4AA340D-F20F-4863-AFEF-F87EF2E6BA25}",
+    "{3EB685DB-65F9-4CF6-A03A-E3EF65729F3D}",
+    "{F1B32785-6FBA-4FCF-9D55-7B8E7F157091}",
+    "{352481E8-33BE-4251-BA85-6007CAEDCF9D}",
+    "{2B0F765D-C0E9-4171-908E-08A611B84FF6}",
+    "{D9DC8A3B-B784-432E-A781-5A1130A75963}",
+    "{33E28130-4E1E-4676-835A-98395C3BC3BB}",
+    "{B94237E7-57AC-4347-9151-B08C6C32D1F7}",
+    "{ED4824AF-DCE4-45A8-81E2-FC7965083634}",
+    "{D0384E7D-BAC3-4797-8F14-CBA229B392B5}",
+    "{724EF170-A42D-4FEF-9F26-B60E846FBA4F}",
+    "{3214FAB5-9757-4298-BB61-92A9DEAA44FF}",
+    "{B6EBFB86-6907-413C-9AF7-4FC2ABF07CC5}",
+    "{2400183A-6185-49FB-A2D8-4A392A602BA3}",
+    "{9E52AB10-F80D-49DF-ACB8-4330F5687855}",
+    "{56784854-C6CB-462B-8169-88E350ACB882}",
+    "{374DE290-123F-4565-9164-39C4925E467B}",
+    "{BFB9D5E0-C6A9-404C-B2B2-AE6DB6AF4968}",
+    "{A520A1A4-1780-4FF6-BD18-167343C5AF16}",
+    "{DE92C1C7-837F-4F69-A3BB-86E631204A23}",
+    "{4C5C32FF-BB9D-43B0-B5B4-2D72E54EAAA4}",
+    "{7D1D3A04-DEBB-4115-95CF-2F29DA2920DA}",
+    "{B7BEDE81-DF94-4682-A7D8-57A52620B86F}",
+]
+
+priv fn ws_redir_to_upper(b: u8) -> u8 {
+    if b >= 97u8 && b <= 122u8 { b - 32u8 } else { b }
+}
+
+priv fn ws_redir_eq_ci(a: str, b: str) -> bool {
+    if a.len() != b.len() { return false }
+    for i in 0u64..a.len() {
+        if ws_redir_to_upper(a.byte(i)) != ws_redir_to_upper(b.byte(i)) { return false }
+    }
+    true
+}
+
+priv fn ws_redir_push_hex(mut out: std.bytes.Bytes, v: u64, digits: u64) {
+    let i = digits
+    while i > 0u64 {
+        i -= 1u64
+        let nib = ((v >> (i * 4u64)) & 0xFu64).to_u8()
+        out.push_byte(if nib < 10u8 { 48u8 + nib } else { 55u8 + nib })
+    }
+}
+
+priv fn ws_redir_format_guid(d1: u32, d2: u16, d3: u16, d4: [u8; 8]) -> str {
+    let b = std.bytes.Bytes.with_capacity(38u64)
+    b.push_byte(123u8) // '{'
+    ws_redir_push_hex(mut b, d1.to_u64(), 8u64)
+    b.push_byte(45u8)
+    ws_redir_push_hex(mut b, d2.to_u64(), 4u64)
+    b.push_byte(45u8)
+    ws_redir_push_hex(mut b, d3.to_u64(), 4u64)
+    b.push_byte(45u8)
+    ws_redir_push_hex(mut b, d4[0u64].to_u64(), 2u64)
+    ws_redir_push_hex(mut b, d4[1u64].to_u64(), 2u64)
+    b.push_byte(45u8)
+    for i in 2u64..8u64 {
+        ws_redir_push_hex(mut b, d4[i].to_u64(), 2u64)
+    }
+    b.push_byte(125u8) // '}'
+    (try b.to_str()).ok() ?? ""
+}
+
+priv fn ws_redir_find_idx(csidl: Option<u8>, guid_str: Option<str>) -> Option<u64> {
+    for i in 0u64..WS_REDIR_COUNT {
+        let hit_c = if csidl is .Some(n) { WS_REDIR_CSIDLS[i] != 0xFFu8 && WS_REDIR_CSIDLS[i] == n } else { false }
+        let hit_g = if guid_str is .Some(g) { ws_redir_eq_ci(WS_REDIR_GUIDS[i], g) } else { false }
+        if hit_c || hit_g { return .Some(i) }
+    }
+    .None
+}
+
+priv fn ws_redir_valid_component(part: str) -> bool {
+    if part.is_empty() || part == "." || part == ".." { return false }
+    let last = part.byte(part.len() - 1u64)
+    if last == 32u8 || last == 46u8 { return false }
+    for i in 0u64..part.len() {
+        let b = part.byte(i)
+        if b < 0x20u8 || b == 34u8 || b == 37u8 || b == 42u8 || b == 58u8 || b == 60u8 || b == 62u8 || b == 63u8 || b == 124u8 {
+            return false
+        }
+    }
+    !ws_is_device_name(part)
+}
+
+priv fn ws_redir_local_path(base_in: str, sub_in: str) -> Result<str, i32> needs {
+    port_guest_mem.GuestMemSys, port_wave_abi.WaveHostSys
+} {
+    let base = base_in.replace("/", "\\")
+    let sub = sub_in.replace("/", "\\")
+    if base.len() < 3u64 || base.byte(1u64) != 58u8 || base.byte(2u64) != 92u8 || sub.starts_with("\\\\") {
+        return .Err(ws_hr_from_win32(WS_REDIR_ERR_INVALID_NAME))
+    }
+    let d0 = ws_redir_to_upper(base.byte(0u64))
+    if d0 < 65u8 || d0 > 90u8 { return .Err(ws_hr_from_win32(WS_REDIR_ERR_INVALID_NAME)) }
+    let tail = base[3u64..base.len()].clone()
+    for part in tail.split("\\") {
+        if part == ".." { return .Err(ws_hr_from_win32(WS_ERR_ACCESS_DENIED)) }
+        if !part.is_empty() && part != "." && !ws_redir_valid_component(part) {
+            return .Err(ws_hr_from_win32(WS_REDIR_ERR_INVALID_NAME))
+        }
+    }
+    for part in sub.split("\\") {
+        if part == ".." { return .Err(ws_hr_from_win32(WS_ERR_ACCESS_DENIED)) }
+        if !part.is_empty() && part != "." && !ws_redir_valid_component(part) {
+            return .Err(ws_hr_from_win32(WS_REDIR_ERR_INVALID_NAME))
+        }
+    }
+    let nb = ws_vfs_normalize(base) ?? move base
+    let full = if sub.is_empty() { move nb } else {
+        let joined = "$nb\\$sub"
+        ws_vfs_normalize(joined) ?? move joined
+    }
+    if win32_rt_base.utf16_code_unit_len(full) >= WS_REDIR_MAX_PATH {
+        return .Err(ws_hr_from_win32(WS_REDIR_ERR_FILENAME_LONG))
+    }
+    .Ok(move full)
+}
+
+priv fn ws_redir_try_unexpand(path: str) -> Option<str> needs {
+    port_guest_mem.GuestMemSys, port_wave_abi.WaveHostSys
+} {
+    let pva = ws_stage_u16z(path)
+    let bva = ws_scratch_alloc(WS_REDIR_MAX_PATH * 2u64)
+    defer { ws_scratch_free(pva); ws_scratch_free(bva) }
+    if pva == 0u64 || bva == 0u64 { return .None }
+    let ok = ws_i32(ws_call_export("shlwapi.dll", "PathUnExpandEnvStringsW", [pva, bva, WS_REDIR_MAX_PATH]) ?? 0u64)
+    if ok == 0i32 { return .None }
+    let unexp = ws_read_wstr(bva, WS_REDIR_MAX_PATH)
+    let exp_u = ws_expand_env_u16(ws_str_to_units(unexp).view_of())?
+    let exp = ws_units_to_str(exp_u.view_of())
+    if ws_redir_eq_ci(exp, path) { .Some(move unexp) } else { .None }
+}
+
+priv fn ws_redir_set_user_location(
+    csidl: Option<u8>,
+    guid_str: Option<str>,
+    token: u64,
+    path: str,
+    dont_unexpand: bool,
+) -> i32 needs { port_guest_mem.GuestMemSys, port_wave_abi.WaveHostSys } {
+    if token != 0u64 { return ws_hr_from_win32(WS_ERR_ACCESS_DENIED) }
+    let .Some(idx) = ws_redir_find_idx(csidl, guid_str) else { return WS_E_INVALIDARG }
+    if WS_REDIR_COMMON[idx] { return ws_hr_from_win32(WS_ERR_ACCESS_DENIED) }
+    if path.is_empty() || path.contains("%") { return WS_E_INVALIDARG }
+    let full = match ws_redir_local_path(path, "") {
+        .Ok(p) => move p
+        .Err(hr) => return hr
+    }
+    if ws_vfs_resolve(full).is_none() { return ws_hr_from_win32(WS_ERR_PATH_NOT_FOUND) }
+    match ws_get_file_attrs(full) {
+        .Ok(at) => {
+            if (at & WS_ATTR_REPARSE) != 0u32 { return ws_hr_from_win32(WS_ERR_ACCESS_DENIED) }
+            if (at & WS_ATTR_DIR) == 0u32 { return ws_hr_from_win32(WS_REDIR_ERR_DIRECTORY) }
+        }
+        .Err(e) => {
+            if e == WS_ERR_FILE_NOT_FOUND || e == WS_ERR_PATH_NOT_FOUND {
+                return ws_hr_from_win32(WS_ERR_PATH_NOT_FOUND)
+            }
+            return ws_hr_from_win32(WS_ERR_ACCESS_DENIED)
+        }
+    }
+    let sym_rc = ws_verify_no_dir_symlinks(full, true)
+    if sym_rc != WS_ERR_SUCCESS { return ws_hr_from_win32(sym_rc) }
+    let stored = path.clone()
+    let kind = WS_REG_SZ
+    if !dont_unexpand {
+        if ws_redir_try_unexpand(path) is .Some(unexp) {
+            stored = move unexp
+            kind = WS_REG_EXPAND_SZ
+        }
+    }
+    let sub_u = ws_str_to_units(WS_REDIR_REG_KEY)
+    let hkey = match ws_reg_create_u16(WS_HKCU, sub_u.view_of(), WS_REDIR_KEY_WRITE) {
+        .Ok(h) => h
+        .Err(e) => return ws_hr_from_win32(e)
+    }
+    let name_u = ws_str_to_units(WS_REDIR_NAMES[idx])
+    let raw = win32_rt_base.utf8_to_utf16le_z(stored)
+    let st = ws_reg_set_u16(hkey, name_u.view_of(), kind, raw.view_of())
+    let _ = ws_reg_close(hkey)
+    ws_hr_from_win32(st)
+}
+
+priv fn ws_redir_query_idx(idx: u64, flags: u32, sub: str) -> Result<Option<str>, i32> needs {
+    port_guest_mem.GuestMemSys, port_wave_abi.WaveHostSys
+} {
+    if WS_REDIR_COMMON[idx] { return .Ok(.None) }
+    let hkey = match ws_reg_open(WS_HKCU, WS_REDIR_REG_KEY, WS_KEY_READ) {
+        .Ok(h) => h
+        .Err(_) => return .Ok(.None)
+    }
+    let name_u = ws_str_to_units(WS_REDIR_NAMES[idx])
+    let qres = ws_reg_query_u16(hkey, true, name_u.view_of(), 4096u64)
+    let _ = ws_reg_close(hkey)
+    let (ty, raw) = match qres {
+        .Ok(v) => v
+        .Err(_) => return .Ok(.None)
+    }
+    if ty != WS_REG_SZ && ty != WS_REG_EXPAND_SZ {
+        return .Err(ws_hr_from_win32(WS_REDIR_ERR_INVALID_DATA))
+    }
+    let units = ws_bytes_to_u16_units(raw.view_of())
+    let val_str = if ty == WS_REG_EXPAND_SZ {
+        let exp = ws_expand_env_u16(units.view_of()) ?? move units
+        ws_units_to_str(exp.view_of())
+    } else {
+        ws_units_to_str(units.view_of())
+    }
+    if val_str.is_empty() { return .Ok(.None) }
+    let full = match ws_redir_local_path(val_str, sub) {
+        .Ok(p) => move p
+        .Err(hr) => return .Err(hr)
+    }
+    if (flags & WS_REDIR_DONT_VERIFY) == 0u32 {
+        match ws_get_file_attrs(full) {
+            .Ok(at) => {
+                if (at & WS_ATTR_REPARSE) != 0u32 { return .Err(ws_hr_from_win32(WS_ERR_ACCESS_DENIED)) }
+                if (at & WS_ATTR_DIR) == 0u32 { return .Err(ws_hr_from_win32(WS_REDIR_ERR_DIRECTORY)) }
+            }
+            .Err(e) => {
+                if e == WS_ERR_FILE_NOT_FOUND || e == WS_ERR_PATH_NOT_FOUND {
+                    if (flags & WS_REDIR_CREATE) == 0u32 {
+                        return .Err(ws_hr_from_win32(WS_ERR_PATH_NOT_FOUND))
+                    }
+                    if ws_vfs_is_protected(full) { return .Err(ws_hr_from_win32(WS_ERR_ACCESS_DENIED)) }
+                    let crc = ws_create_dir_all(full)
+                    if crc != WS_ERR_SUCCESS { return .Err(ws_hr_from_win32(crc)) }
+                } else {
+                    return .Err(ws_hr_from_win32(WS_ERR_ACCESS_DENIED))
+                }
+            }
+        }
+    }
+    .Ok(.Some(move full))
+}
+
+priv fn ws_redir_lookup_guid(d1: u32, d2: u16, d3: u16, d4: [u8; 8], flags: u32) -> Result<Option<str>, i32> needs {
+    port_guest_mem.GuestMemSys, port_wave_abi.WaveHostSys
+} {
+    let gs = ws_redir_format_guid(d1, d2, d3, d4)
+    let .Some(idx) = ws_redir_find_idx(.None, .Some(gs)) else { return .Ok(.None) }
+    ws_redir_query_idx(idx, flags, "")
+}
+
+priv fn ws_redir_lookup_csidl(csidl_low: u8, flags: u32, sub: str) -> Result<Option<str>, i32> needs {
+    port_guest_mem.GuestMemSys, port_wave_abi.WaveHostSys
+} {
+    let norm = if csidl_low == 0u8 { 0x10u8 } else { csidl_low }
+    let .Some(idx) = ws_redir_find_idx(.Some(norm), .None) else { return .Ok(.None) }
+    ws_redir_query_idx(idx, flags, sub)
+}

@@ -761,16 +761,37 @@ priv layer WavePropsysBHost(
         psb_get_propdesc_by_key(sh, key, iid)
     }
     fn ps_create_propdesc_by_name_masked(
-        name: str, mask: u32, _flags: u32, iid: port_bytes.Guid,
+        name: str, mask: u32, flags: u32, iid: port_bytes.Guid,
     ) -> win32_propsys_b.HostPtrResult {
-        if mask != 0u32 { return win32_propsys_b.HostPtrResult { hr: WOLE_E_NOTIMPL, ptr: 0u64 } }
-        let pn = wole_stage_wstr(name)
+        if mask == 0u32 {
+            let pn = wole_stage_wstr(name)
+            let sc = wole_scratch_alloc(24u64)
+            defer wole_scratch_free(pn)
+            defer wole_scratch_free(sc)
+            if pn == 0u64 || sc == 0u64 { return win32_propsys_b.HostPtrResult { hr: WOLE_E_OUTOFMEMORY, ptr: 0u64 } }
+            wole_wr_pb_guid(sc, iid)
+            let hr = wole_call_exp_i32(sh, "propsys.dll", "PSGetPropertyDescriptionByName", [pn, sc, sc + 16u64], WOLE_E_NOTIMPL)
+            let ptr = if hr >= 0i32 { port_guest_mem.GuestMemSys.rd_u64(sc + 16u64) } else { 0u64 }
+            return win32_propsys_b.HostPtrResult { hr, ptr }
+        }
         let sc = wole_scratch_alloc(24u64)
-        defer wole_scratch_free(pn)
+        if sc == 0u64 { return win32_propsys_b.HostPtrResult { hr: WOLE_E_OUTOFMEMORY, ptr: 0u64 } }
         defer wole_scratch_free(sc)
-        if pn == 0u64 || sc == 0u64 { return win32_propsys_b.HostPtrResult { hr: WOLE_E_OUTOFMEMORY, ptr: 0u64 } }
         wole_wr_pb_guid(sc, iid)
-        let hr = wole_call_exp_i32(sh, "propsys.dll", "PSGetPropertyDescriptionByName", [pn, sc, sc + 16u64], WOLE_E_NOTIMPL)
+        port_guest_mem.GuestMemSys.wr_u64(sc + 16u64, 0u64)
+        let hr = sh.with { tbl =>
+            match tbl.claim<Vec<win32_propsys_core.PropsysCoreState>>(SLOT_PROPSYS_CORE, WOLE_SIBLING_TIMEOUT_NS) {
+                .Claimed { lease, value } => {
+                    if value.is_empty() { value.push(win32_propsys_core.PropsysCoreState.new()) }
+                    let r = win32_propsys_core.create_propdesc_by_name_masked(
+                        mut value[0], name, mask, flags, sc, sc + 16u64,
+                    )
+                    tbl.release<Vec<win32_propsys_core.PropsysCoreState>>(SLOT_PROPSYS_CORE, move lease, move value)
+                    r
+                }
+                .Reentrant | .Contended | .Invalid => WOLE_E_NOTIMPL
+            }
+        }
         let ptr = if hr >= 0i32 { port_guest_mem.GuestMemSys.rd_u64(sc + 16u64) } else { 0u64 }
         win32_propsys_b.HostPtrResult { hr, ptr }
     }
@@ -778,13 +799,37 @@ priv layer WavePropsysBHost(
         key: win32_propsys_b.PropertyKey,
         cur_flags_override: Option<u32>,
         mask: u32,
-        _flags: u32,
+        flags: u32,
         iid: port_bytes.Guid,
     ) -> win32_propsys_b.HostPtrResult {
-        if mask != 0u32 || cur_flags_override.is_some() {
-            return win32_propsys_b.HostPtrResult { hr: WOLE_E_NOTIMPL, ptr: 0u64 }
+        if mask == 0u32 && cur_flags_override.is_none() {
+            return psb_get_propdesc_by_key(sh, key, iid)
         }
-        psb_get_propdesc_by_key(sh, key, iid)
+        let sc = wole_scratch_alloc(24u64)
+        if sc == 0u64 { return win32_propsys_b.HostPtrResult { hr: WOLE_E_OUTOFMEMORY, ptr: 0u64 } }
+        defer wole_scratch_free(sc)
+        wole_wr_pb_guid(sc, iid)
+        port_guest_mem.GuestMemSys.wr_u64(sc + 16u64, 0u64)
+        let (has_cur, cur_flags) = match cur_flags_override {
+            .Some(v) => (true, v)
+            .None => (false, 0u32)
+        }
+        let pk = win32_propsys_core.PropertyKey { fmtid: key.fmtid, pid: key.pid }
+        let hr = sh.with { tbl =>
+            match tbl.claim<Vec<win32_propsys_core.PropsysCoreState>>(SLOT_PROPSYS_CORE, WOLE_SIBLING_TIMEOUT_NS) {
+                .Claimed { lease, value } => {
+                    if value.is_empty() { value.push(win32_propsys_core.PropsysCoreState.new()) }
+                    let r = win32_propsys_core.create_propdesc_by_key_masked(
+                        mut value[0], pk, has_cur, cur_flags, mask, flags, sc, sc + 16u64,
+                    )
+                    tbl.release<Vec<win32_propsys_core.PropsysCoreState>>(SLOT_PROPSYS_CORE, move lease, move value)
+                    r
+                }
+                .Reentrant | .Contended | .Invalid => WOLE_E_NOTIMPL
+            }
+        }
+        let ptr = if hr >= 0i32 { port_guest_mem.GuestMemSys.rd_u64(sc + 16u64) } else { 0u64 }
+        win32_propsys_b.HostPtrResult { hr, ptr }
     }
     fn get_acp() -> u32 {
         let e: [u64; 0] = []

@@ -1,0 +1,911 @@
+// SPDX-License-Identifier: LGPL-2.1-or-later
+// Ported from crates/win32-rt/src/misc/propsys/props163.rs
+// (ordinal #400 PSCreatePropertyProvider, CPropertyProvider, and
+// CPropertyDescriptionList; Wine 12 propsys.spec).
+// Copyright (C) 1993-2026 the Wine project authors.
+// See THIRD_PARTY_NOTICES.md and LICENSE-LGPL-2.1.
+
+/// Ownership-transfer lease service and unlocked re-entrant dispatchers for
+/// `win32_propsys_b` (slot `0x5E`), allowing `CPropertyProvider` FTM
+/// `QI(IID_IMarshal)`, recursive `#400`/`#417`, delegate re-entrant `Release`,
+/// and `CPropertyDescriptionList::InitFromKeys` to drop `0x5E` across outbound
+/// guest/COM calls without `BUSY re-entrant` collisions (`zero_props163`,
+/// `zero_props315`).
+namespace win32_propsys_b
+
+/// Ownership-transfer lease over `PropsysBState` (matches
+/// `gen_win32_shards.py` `"lease_service": true` contract).
+pub service PropsysBStateLease {
+    fn take() -> Option<PropsysBState>
+    fn put(move st: PropsysBState)
+}
+
+/// Outcome of `try_dispatch_unlocked`.
+@derive(Copy)
+pub enum PropsysBUnlockedResult {
+    Handled(u64)
+    StateUnavailable
+    Fallback
+}
+
+priv fn ppb_scratch_alloc_ul(bytes: u64) -> Result<u64, i32> needs {
+    port_guest_mem.GuestMemSys, PropsysBStateLease
+} {
+    let .Some(s) = PropsysBStateLease.take() else { return .Err(E_FAIL) }
+    let r = scratch_alloc(mut s, bytes)
+    PropsysBStateLease.put(move s)
+    r
+}
+
+priv fn ppb_heap_free_ul(ptr: u64) needs { port_guest_mem.GuestMemSys, PropsysBStateLease } {
+    if ptr == 0u64 { return }
+    if PropsysBStateLease.take() is .Some(s) {
+        heap_free_raw(mut s, ptr)
+        PropsysBStateLease.put(move s)
+    }
+}
+
+priv fn ppb_task_alloc_ul(bytes: u64) -> u64 needs {
+    port_guest_mem.GuestMemSys, PropsysBHost, PropsysBStateLease
+} {
+    if PropsysBHost.task_alloc(bytes) is .Some(p) { return p }
+    let .Some(s) = PropsysBStateLease.take() else { return 0u64 }
+    let local = heap_alloc_zero(mut s, bytes)
+    if local != 0u64 { let _ = s.local_allocs.insert(local) }
+    PropsysBStateLease.put(move s)
+    local
+}
+
+priv fn ppb_task_alloc_wide_units_ul(units: [u16]) -> u64 needs {
+    port_guest_mem.GuestMemSys, PropsysBHost, PropsysBStateLease
+} {
+    let .Some(total) = checked_mul64(units.len() + 1u64, 2u64) else { return 0u64 }
+    let p = ppb_task_alloc_ul(total)
+    if p == 0u64 { return 0u64 }
+    let b = std.bytes.Bytes.with_capacity(total)
+    for i in 0u64..units.len() { b.push_u16_le(units[i]) }
+    b.push_u16_le(0u16)
+    let raw = std.bytes.Bytes.into_vec(move b)
+    guest_write_bytes(p, raw)
+    p
+}
+
+priv fn ppb_task_free_ul(ptr: u64) needs {
+    port_guest_mem.GuestMemSys, PropsysBHost, PropsysBStateLease
+} {
+    if ptr == 0u64 { return }
+    let local = false
+    if PropsysBStateLease.take() is .Some(s) {
+        if s.local_allocs.remove(ptr) {
+            heap_free_raw(mut s, ptr)
+            local = true
+        }
+        PropsysBStateLease.put(move s)
+    }
+    if !local { let _ = PropsysBHost.task_free(ptr) }
+}
+
+priv fn ppb_cb_enter_ul() -> bool needs { PropsysBStateLease } {
+    let .Some(s) = PropsysBStateLease.take() else { return false }
+    let ok = cb_enter(mut s)
+    PropsysBStateLease.put(move s)
+    ok
+}
+
+priv fn ppb_cb_leave_ul() needs { PropsysBStateLease } {
+    if PropsysBStateLease.take() is .Some(s) {
+        cb_leave(mut s)
+        PropsysBStateLease.put(move s)
+    }
+}
+
+priv fn ppb_validate_pv_ul(pv_va: u64) -> Result<(), i32> needs {
+    port_guest_mem.GuestMemSys, PropsysBHost, PropsysBStateLease
+} {
+    let .Some(s) = PropsysBStateLease.take() else { return .Err(E_FAIL) }
+    let r = validate_propvariant(s, pv_va, 0u32)
+    PropsysBStateLease.put(move s)
+    r
+}
+
+priv fn ppb_is_own_vslot_ul(fn_va: u64) -> Option<u32> needs { PropsysBStateLease } {
+    let .Some(s) = PropsysBStateLease.take() else { return .None }
+    let r = vtable_slot_from_va_at(s.dispatch_base, s.dispatch_stride, fn_va)
+    PropsysBStateLease.put(move s)
+    r
+}
+
+priv fn ppb_p163_method_target_ul(obj_va: u64, slot: u64) -> Option<u64> needs {
+    port_guest_mem.GuestMemSys, PropsysBHost, PropsysBStateLease
+} {
+    if !p163_readable(obj_va, 8u64) { return .None }
+    let vtbl = port_guest_mem.GuestMemSys.rd_u64(obj_va)
+    if vtbl == 0u64 { return .None }
+    let off = checked_mul64(slot, 8u64)?
+    let entry = checked_add64(vtbl, off)?
+    if !p163_readable(entry, 8u64) { return .None }
+    let fn_va = port_guest_mem.GuestMemSys.rd_u64(entry)
+    if fn_va == 0u64 { return .None }
+    if ppb_is_own_vslot_ul(fn_va).is_some() { return .Some(fn_va) }
+    if PropsysBHost.is_code_ptr(fn_va) is .Some(false) { return .None }
+    .Some(fn_va)
+}
+
+priv fn ppb_call_fn_raw_ul(
+    fn_va: u64,
+    a0: u64, a1: u64, a2: u64, a3: u64, a4: u64, a5: u64,
+) -> Option<u64> needs { port_guest_mem.GuestMemSys, PropsysBHost, PropsysBStateLease } {
+    if fn_va == 0u64 { return .None }
+    let .Some(s) = PropsysBStateLease.take() else { return .None }
+    if s.call_depth >= MAX_CALL_DEPTH {
+        PropsysBStateLease.put(move s)
+        return .None
+    }
+    s.call_depth += 1u32
+    let own = vtable_slot_from_va_at(s.dispatch_base, s.dispatch_stride, fn_va)
+    PropsysBStateLease.put(move s)
+    let res: Option<u64> = match own {
+        .Some(vslot) => match dispatch_vslot_ul(vslot, a0, a1, a2, a3, a4) {
+            .Handled(v) => .Some(v)
+            .StateUnavailable => .None
+            .Fallback => match PropsysBStateLease.take() {
+                .Some(s2) => {
+                    let r = dispatch_vtable_slot_args(mut s2, vslot, a0, a1, a2, a3, a4, a5)
+                    PropsysBStateLease.put(move s2)
+                    r
+                }
+                .None => .None
+            }
+        }
+        .None => PropsysBHost.call_guest8(fn_va, a0, a1, a2, a3, a4, a5, 0u64, 0u64)
+    }
+    if PropsysBStateLease.take() is .Some(s3) {
+        if s3.call_depth > 0u32 { s3.call_depth -= 1u32 }
+        PropsysBStateLease.put(move s3)
+    }
+    res
+}
+
+priv fn ppb_p163_call_slot_ul(
+    obj_va: u64, slot: u64, a1: u64, a2: u64, a3: u64, a4: u64, a5: u64,
+) -> i32 needs { port_guest_mem.GuestMemSys, PropsysBHost, PropsysBStateLease } {
+    let .Some(fn_va) = ppb_p163_method_target_ul(obj_va, slot) else { return E_POINTER }
+    match ppb_call_fn_raw_ul(fn_va, obj_va, a1, a2, a3, a4, a5) {
+        .Some(v) => u32_to_hr(v)
+        .None => E_POINTER
+    }
+}
+
+priv fn ppb_safe_release_ul(obj_va: u64) needs {
+    port_guest_mem.GuestMemSys, PropsysBHost, PropsysBStateLease
+} {
+    if obj_va <= 0xFFFFu64 { return }
+    if ppb_p163_method_target_ul(obj_va, 2u64) is .Some(fn_va) {
+        let _ = ppb_call_fn_raw_ul(fn_va, obj_va, 0u64, 0u64, 0u64, 0u64, 0u64)
+    }
+}
+
+priv fn ppb_p163_qi_ul(obj_va: u64, iid: port_bytes.Guid) -> Result<u64, i32> needs {
+    port_guest_mem.GuestMemSys, PropsysBHost, PropsysBStateLease
+} {
+    let .Some(qi_fn) = ppb_p163_method_target_ul(obj_va, 0u64) else { return .Err(E_POINTER) }
+    let sc = match ppb_scratch_alloc_ul(24u64) { .Ok(p) => p, .Err(hr) => return .Err(hr) }
+    write_guid(sc, iid)
+    let hr = match ppb_call_fn_raw_ul(qi_fn, obj_va, sc, sc + 16u64, 0u64, 0u64, 0u64) {
+        .Some(v) => u32_to_hr(v)
+        .None => E_POINTER
+    }
+    let out = guest_rd_u64(sc + 16u64) ?? 0u64
+    ppb_heap_free_ul(sc)
+    if hr < 0i32 { return .Err(hr) }
+    if ppb_p163_method_target_ul(out, 2u64).is_none() { return .Err(E_NOINTERFACE) }
+    .Ok(out)
+}
+
+priv fn ppb_safe_pv_clear_va_ul(pv_va: u64) needs {
+    port_guest_mem.GuestMemSys, PropsysBHost, PropsysBStateLease
+} {
+    let vt = pv_vt(pv_va)
+    match vt {
+        VT_UNKNOWN | VT_DISPATCH | VT_STREAM | VT_STORAGE | VT_STREAMED_OBJECT | VT_STORED_OBJECT => {
+            let obj = guest_rd_u64(pv_va + 8u64) ?? 0u64
+            pv_init(pv_va)
+            if obj != 0u64 { ppb_safe_release_ul(obj) }
+        }
+        VT_VERSIONED_STREAM => {
+            let vs = guest_rd_u64(pv_va + 8u64) ?? 0u64
+            pv_init(pv_va)
+            if vs != 0u64 && p163_readable(vs, 24u64) {
+                let pstm = guest_rd_u64(vs + 16u64) ?? 0u64
+                if pstm != 0u64 { ppb_safe_release_ul(pstm) }
+                ppb_task_free_ul(vs)
+            }
+        }
+        _ => {
+            if (vt & VT_VECTOR) != 0u16 && ((vt & VT_TYPEMASK) == VT_UNKNOWN || (vt & VT_TYPEMASK) == VT_DISPATCH) {
+                let count = guest_rd_u32(pv_va + 8u64).to_u64()
+                let arr = guest_rd_u64(pv_va + 16u64) ?? 0u64
+                pv_init(pv_va)
+                if arr != 0u64 {
+                    if checked_mul64(count, 8u64) is .Some(bytes) {
+                        if count <= MAX_MULTI_VALUES && p163_readable(arr, bytes) {
+                            for i in 0u64..count {
+                                let obj = guest_rd_u64(arr + i * 8u64) ?? 0u64
+                                if obj != 0u64 { ppb_safe_release_ul(obj) }
+                            }
+                        }
+                    }
+                    ppb_task_free_ul(arr)
+                }
+            } else if PropsysBHost.prop_variant_clear(pv_va).is_none() {
+                if PropsysBStateLease.take() is .Some(s) {
+                    let _ = host_pv_clear(mut s, pv_va)
+                    PropsysBStateLease.put(move s)
+                }
+            }
+        }
+    }
+}
+
+priv fn ppb_clear_untrusted_pv_ul(pv_va: u64) needs {
+    port_guest_mem.GuestMemSys, PropsysBHost, PropsysBStateLease
+} {
+    if ppb_validate_pv_ul(pv_va).is_ok() { ppb_safe_pv_clear_va_ul(pv_va) } else { pv_init(pv_va) }
+}
+
+priv fn pp_drop_fields_ul(del: u64, cache: u64, ftm: u64, base: u64) needs {
+    port_guest_mem.GuestMemSys, PropsysBHost, PropsysBStateLease
+} {
+    if del != 0u64 { ppb_safe_release_ul(del) }
+    if cache != 0u64 { ppb_safe_release_ul(cache) }
+    if ftm != 0u64 { ppb_safe_release_ul(ftm) }
+    ppb_heap_free_ul(base)
+}
+
+priv fn pp_unpin_ul(id: u32) needs {
+    port_guest_mem.GuestMemSys, PropsysBHost, PropsysBStateLease
+} {
+    let .Some(s) = PropsysBStateLease.take() else { return }
+    let .Some(o) = s.prop_providers.remove(id) else {
+        PropsysBStateLease.put(move s)
+        return
+    }
+    if o.pins > 0u32 { o.pins -= 1u32 }
+    if o.retired && o.pins == 0u32 {
+        PropsysBStateLease.put(move s)
+        pp_drop_fields_ul(o.delegate_va, o.cache_va, o.ftm_va, o.base_va)
+        return
+    }
+    s.prop_providers.insert(id, o)
+    PropsysBStateLease.put(move s)
+}
+
+priv fn pp_release_id_ul(id: u32) -> u32 needs {
+    port_guest_mem.GuestMemSys, PropsysBHost, PropsysBStateLease
+} {
+    let .Some(s) = PropsysBStateLease.take() else { return 0u32 }
+    let .Some(o) = s.prop_providers.remove(id) else {
+        PropsysBStateLease.put(move s)
+        return 0u32
+    }
+    if o.retired {
+        s.prop_providers.insert(id, o)
+        PropsysBStateLease.put(move s)
+        return 0u32
+    }
+    if o.refs > 1u32 {
+        o.refs -= 1u32
+        let r = o.refs
+        s.prop_providers.insert(id, o)
+        PropsysBStateLease.put(move s)
+        return r
+    }
+    o.refs = 0u32
+    o.retired = true
+    if s.live_prop_providers > 0u64 { s.live_prop_providers -= 1u64 }
+    let base = o.base_va
+    let free_now = o.pins == 0u32
+    detach_com_faces(mut s, base, PP_FACE_COUNT)
+    if !free_now {
+        s.prop_providers.insert(id, o)
+        PropsysBStateLease.put(move s)
+        return 0u32
+    }
+    PropsysBStateLease.put(move s)
+    pp_drop_fields_ul(o.delegate_va, o.cache_va, o.ftm_va, base)
+    0u32
+}
+
+priv fn pp_qi_iid_ul(id: u32, iid: port_bytes.Guid, ppv_va: u64) -> i32 needs {
+    port_guest_mem.GuestMemSys, PropsysBHost, PropsysBStateLease
+} {
+    if iid != IID_IMARSHAL {
+        let .Some(s) = PropsysBStateLease.take() else { return E_FAIL }
+        let hr = pp_qi_iid(mut s, id, iid, ppv_va)
+        PropsysBStateLease.put(move s)
+        return hr
+    }
+    let .Some(s) = PropsysBStateLease.take() else { return E_FAIL }
+    let (base, cur_ftm) = match s.prop_providers.get_view(id) {
+        .Some(o) if !o.retired => (o.base_va, o.ftm_va)
+        _ => { PropsysBStateLease.put(move s); return E_INVALIDARG }
+    }
+    PropsysBStateLease.put(move s)
+    let ftm_va = cur_ftm
+    if ftm_va == 0u64 {
+        let r = PropsysBHost.co_create_free_threaded_marshaler(base)
+        if r.hr < 0i32 { return r.hr }
+        if r.ptr == 0u64 || ppb_p163_method_target_ul(r.ptr, 2u64).is_none() { return E_OUTOFMEMORY }
+        let discard: u64 = 0u64
+        let chosen: u64 = 0u64
+        if PropsysBStateLease.take() is .Some(s2) {
+            if s2.prop_providers.remove(id) is .Some(o0) {
+                let o2 = o0
+                if o2.ftm_va != 0u64 {
+                    chosen = o2.ftm_va
+                    discard = r.ptr
+                } else if o2.retired {
+                    discard = r.ptr
+                } else {
+                    o2.ftm_va = r.ptr
+                    chosen = r.ptr
+                }
+                s2.prop_providers.insert(id, o2)
+            } else {
+                discard = r.ptr
+            }
+            PropsysBStateLease.put(move s2)
+        } else {
+            discard = r.ptr
+        }
+        if discard != 0u64 { ppb_safe_release_ul(discard) }
+        if chosen == 0u64 { return E_INVALIDARG }
+        ftm_va = chosen
+    }
+    let .Some(s3) = PropsysBStateLease.take() else { return E_FAIL }
+    let ar = pp_add_ref(mut s3, id)
+    PropsysBStateLease.put(move s3)
+    if ar == 0u32 { return E_INVALIDARG }
+    let qres = ppb_p163_qi_ul(ftm_va, iid)
+    let _ = pp_release_id_ul(id)
+    match qres {
+        .Err(hr) => hr
+        .Ok(iface) => {
+            if !p163_writable(ppv_va, 8u64) {
+                ppb_safe_release_ul(iface)
+                E_POINTER
+            } else {
+                guest_wr_u64(ppv_va, iface)
+                S_OK
+            }
+        }
+    }
+}
+
+priv fn pp_qi_ul(face: u32, this_va: u64, riid_va: u64, ppv_va: u64) -> PropsysBUnlockedResult needs {
+    port_guest_mem.GuestMemSys, PropsysBHost, PropsysBStateLease
+} {
+    if !p163_writable(ppv_va, 8u64) { return .Handled(hr_ret(E_POINTER)) }
+    guest_wr_u64(ppv_va, 0u64)
+    let .Some(s) = PropsysBStateLease.take() else { return .StateUnavailable }
+    if s.destroyed { PropsysBStateLease.put(move s); return .Fallback }
+    let .Some(id) = lookup_face_exact(s, this_va, KIND_PROP_PROVIDER, face) else {
+        PropsysBStateLease.put(move s)
+        return .Handled(hr_ret(E_INVALIDARG))
+    }
+    PropsysBStateLease.put(move s)
+    let .Some(iid) = read_guid_checked(riid_va) else { return .Handled(hr_ret(E_INVALIDARG)) }
+    let .Some(s2) = PropsysBStateLease.take() else { return .StateUnavailable }
+    if !pp_pin(mut s2, id) { PropsysBStateLease.put(move s2); return .Handled(hr_ret(E_INVALIDARG)) }
+    PropsysBStateLease.put(move s2)
+    let hr = pp_qi_iid_ul(id, iid, ppv_va)
+    pp_unpin_ul(id)
+    .Handled(hr_ret(hr))
+}
+
+priv fn pp_release_this_ul(face: u32, this_va: u64) -> PropsysBUnlockedResult needs {
+    port_guest_mem.GuestMemSys, PropsysBHost, PropsysBStateLease
+} {
+    let .Some(s) = PropsysBStateLease.take() else { return .StateUnavailable }
+    if s.destroyed { PropsysBStateLease.put(move s); return .Fallback }
+    let .Some(id) = lookup_face_exact(s, this_va, KIND_PROP_PROVIDER, face) else {
+        PropsysBStateLease.put(move s)
+        return .Handled(0u64)
+    }
+    PropsysBStateLease.put(move s)
+    .Handled(pp_release_id_ul(id).to_u64())
+}
+
+priv fn pp_get_value_internal_ul(
+    id: u32, key: PropertyKey, pv_out_va: u64, f_append: i32, ppsz_path_va: u64,
+) -> i32 needs { port_guest_mem.GuestMemSys, PropsysBHost, PropsysBStateLease } {
+    if !ppb_cb_enter_ul() { return E_FAIL }
+    defer ppb_cb_leave_ul()
+    let .Some(s) = PropsysBStateLease.take() else { return E_FAIL }
+    let snap = pp_snapshot(s, id)
+    PropsysBStateLease.put(move s)
+    let (_, del_va, cache_va) = match snap { .Ok(t) => t, .Err(hr) => return hr }
+    let sc = match ppb_scratch_alloc_ul(56u64) { .Ok(p) => p, .Err(hr) => return hr }
+    defer ppb_heap_free_ul(sc)
+    write_pkey(sc, key)
+    let local_va = sc + 24u64
+    let aux_va = sc + 48u64
+    let from_cache = false
+    let path_str: Option<str> = .None
+    if ppsz_path_va == 0u64 && cache_va != 0u64 {
+        if ppb_p163_method_target_ul(cache_va, 9u64) is .Some(fn_va) {
+            guest_wr_u32(aux_va, 0u32)
+            if ppb_call_fn_raw_ul(fn_va, cache_va, sc, local_va, aux_va, 0u64, 0u64) is .Some(raw_chr) {
+                if u32_to_hr(raw_chr) == S_OK && guest_rd_u32(aux_va) == PSC_NORMAL {
+                    if ppb_validate_pv_ul(local_va) is .Err(vhr) { return vhr }
+                    from_cache = true
+                } else {
+                    ppb_clear_untrusted_pv_ul(local_va)
+                }
+            }
+        }
+    }
+    let hr: i32 = S_OK
+    if !from_cache {
+        if del_va == 0u64 { return E_INVALIDARG }
+        if ppsz_path_va != 0u64 {
+            let diag_ok = false
+            if ppb_p163_qi_ul(del_va, IID_IPROPERTY_STORE_WITH_DIAGNOSTIC) is .Ok(diag_va) {
+                if ppb_p163_method_target_ul(diag_va, 3u64) is .Some(fn_va) {
+                    guest_wr_u64(aux_va, 0u64)
+                    let fapp_u = f_append.cast_unsigned().to_u64()
+                    if ppb_call_fn_raw_ul(fn_va, diag_va, sc, local_va, fapp_u, aux_va, 0u64) is .Some(raw_dhr) {
+                        let dhr = u32_to_hr(raw_dhr)
+                        let raw_path = guest_rd_u64(aux_va) ?? 0u64
+                        if dhr >= 0i32 {
+                            if ppb_validate_pv_ul(local_va) is .Err(vhr) {
+                                if raw_path != 0u64 { ppb_task_free_ul(raw_path) }
+                                ppb_safe_release_ul(diag_va)
+                                return vhr
+                            }
+                            diag_ok = true
+                            hr = dhr
+                            if raw_path != 0u64 {
+                                if read_bounded_wide(raw_path, MAX_WCHARS) is .Ok(u) {
+                                    path_str = .Some(units_to_str_lossy(u))
+                                }
+                                ppb_task_free_ul(raw_path)
+                            }
+                        } else {
+                            ppb_clear_untrusted_pv_ul(local_va)
+                            if raw_path != 0u64 { ppb_task_free_ul(raw_path) }
+                        }
+                    }
+                }
+                ppb_safe_release_ul(diag_va)
+            }
+            if !diag_ok {
+                hr = ppb_p163_call_slot_ul(del_va, 5u64, sc, local_va, 0u64, 0u64, 0u64)
+                if hr < 0i32 { ppb_clear_untrusted_pv_ul(local_va); return hr }
+                if ppb_validate_pv_ul(local_va) is .Err(vhr) { return vhr }
+                if pv_vt(local_va) != VT_EMPTY {
+                    if ppb_p163_qi_ul(del_va, IID_IOBJECT_WITH_CLASS_IDENTITY) is .Ok(cid_va) {
+                        guest_wr_u64(aux_va, 0u64)
+                        if ppb_p163_call_slot_ul(cid_va, 3u64, aux_va, 0u64, 0u64, 0u64, 0u64) >= 0i32 {
+                            let raw_id = guest_rd_u64(aux_va) ?? 0u64
+                            if raw_id != 0u64 {
+                                if read_bounded_wide(raw_id, MAX_WCHARS) is .Ok(u) {
+                                    path_str = .Some(units_to_str_lossy(u))
+                                }
+                                ppb_task_free_ul(raw_id)
+                            }
+                        }
+                        ppb_safe_release_ul(cid_va)
+                    }
+                }
+            }
+        } else {
+            hr = ppb_p163_call_slot_ul(del_va, 5u64, sc, local_va, 0u64, 0u64, 0u64)
+            if hr < 0i32 { ppb_clear_untrusted_pv_ul(local_va); return hr }
+            if ppb_validate_pv_ul(local_va) is .Err(vhr) { return vhr }
+        }
+    }
+    let vt = pv_vt(local_va)
+    if vt == VT_NULL {
+        ppb_safe_pv_clear_va_ul(local_va)
+    } else if vt != VT_EMPTY && key.fmtid != PSGUID_FOLDER_COLUMNID {
+        let dr = PropsysBHost.ps_get_property_description(key, IID_IPROPERTY_DESCRIPTION)
+        if dr.hr >= 0i32 && ppb_p163_method_target_ul(dr.ptr, 2u64).is_some() {
+            let chr = ppb_p163_call_slot_ul(dr.ptr, 21u64, local_va, 0u64, 0u64, 0u64, 0u64)
+            ppb_safe_release_ul(dr.ptr)
+            if chr < 0i32 {
+                ppb_safe_pv_clear_va_ul(local_va)
+                if chr == E_OUTOFMEMORY { return E_OUTOFMEMORY }
+                hr = INPLACE_S_TRUNCATED
+            } else {
+                hr = chr
+            }
+        }
+    }
+    if hr >= 0i32 && !from_cache && ppsz_path_va == 0u64 && cache_va != 0u64 {
+        let retired = true
+        if PropsysBStateLease.take() is .Some(s2) {
+            retired = pp_is_retired(s2, id)
+            PropsysBStateLease.put(move s2)
+        }
+        if !retired { let _ = ppb_p163_call_slot_ul(cache_va, 6u64, sc, local_va, 0u64, 0u64, 0u64) }
+    }
+    let path_mem: u64 = 0u64
+    if ppsz_path_va != 0u64 && pv_vt(local_va) != VT_EMPTY {
+        let final_path: str = if f_append != 0i32 {
+            match path_str {
+                .Some(ex) => if ex.is_empty() { "PropertyProvider" } else { "$ex\\PropertyProvider" }
+                .None => "PropertyProvider"
+            }
+        } else {
+            match path_str { .Some(ex) => ex.clone(), .None => "" }
+        }
+        let units = win32_rt_base.utf8_to_utf16_units(final_path)
+        if units.len() > MAX_WCHARS { ppb_safe_pv_clear_va_ul(local_va); return E_OUTOFMEMORY }
+        if !units.is_empty() {
+            path_mem = ppb_task_alloc_wide_units_ul(units)
+            if path_mem == 0u64 { ppb_safe_pv_clear_va_ul(local_va); return E_OUTOFMEMORY }
+        }
+    }
+    if !p163_writable(pv_out_va, 24u64) || (ppsz_path_va != 0u64 && !p163_writable(ppsz_path_va, 8u64)) {
+        if path_mem != 0u64 { ppb_task_free_ul(path_mem) }
+        ppb_safe_pv_clear_va_ul(local_va)
+        return E_POINTER
+    }
+    if path_mem != 0u64 { guest_wr_u64(ppsz_path_va, path_mem) }
+    guest_copy(pv_out_va, local_va, 24u64)
+    hr
+}
+
+priv fn pp_get_value_ul(this_va: u64, key_va: u64, pv_va: u64) -> PropsysBUnlockedResult needs {
+    port_guest_mem.GuestMemSys, PropsysBHost, PropsysBStateLease
+} {
+    if !p163_writable(pv_va, 24u64) { return .Handled(hr_ret(E_POINTER)) }
+    pv_init(pv_va)
+    let .Some(s) = PropsysBStateLease.take() else { return .StateUnavailable }
+    if s.destroyed { PropsysBStateLease.put(move s); return .Fallback }
+    let .Some(id) = lookup_face_exact(s, this_va, KIND_PROP_PROVIDER, 0u32) else {
+        PropsysBStateLease.put(move s)
+        return .Handled(hr_ret(E_INVALIDARG))
+    }
+    PropsysBStateLease.put(move s)
+    let .Some(pk) = read_pkey_checked(key_va) else { return .Handled(hr_ret(E_INVALIDARG)) }
+    let .Some(s2) = PropsysBStateLease.take() else { return .StateUnavailable }
+    if !pp_pin(mut s2, id) { PropsysBStateLease.put(move s2); return .Handled(hr_ret(E_INVALIDARG)) }
+    PropsysBStateLease.put(move s2)
+    let hr = pp_get_value_internal_ul(id, pk, pv_va, 0i32, 0u64)
+    pp_unpin_ul(id)
+    .Handled(hr_ret(hr))
+}
+
+priv fn pp_get_value_and_path_ul(
+    this_va: u64, key_va: u64, pv_va: u64, f_append: u64, ppsz_va: u64,
+) -> PropsysBUnlockedResult needs { port_guest_mem.GuestMemSys, PropsysBHost, PropsysBStateLease } {
+    if !p163_writable(ppsz_va, 8u64) { return .Handled(hr_ret(E_INVALIDARG)) }
+    if !p163_writable(pv_va, 24u64) {
+        guest_wr_u64(ppsz_va, 0u64)
+        return .Handled(hr_ret(E_POINTER))
+    }
+    if ranges_overlap(pv_va, 24u64, ppsz_va, 8u64) { return .Handled(hr_ret(E_INVALIDARG)) }
+    guest_wr_u64(ppsz_va, 0u64)
+    pv_init(pv_va)
+    let .Some(s) = PropsysBStateLease.take() else { return .StateUnavailable }
+    if s.destroyed { PropsysBStateLease.put(move s); return .Fallback }
+    let .Some(id) = lookup_face_exact(s, this_va, KIND_PROP_PROVIDER, 5u32) else {
+        PropsysBStateLease.put(move s)
+        return .Handled(hr_ret(E_INVALIDARG))
+    }
+    PropsysBStateLease.put(move s)
+    let .Some(pk) = read_pkey_checked(key_va) else { return .Handled(hr_ret(E_INVALIDARG)) }
+    let .Some(s2) = PropsysBStateLease.take() else { return .StateUnavailable }
+    if !pp_pin(mut s2, id) { PropsysBStateLease.put(move s2); return .Handled(hr_ret(E_INVALIDARG)) }
+    PropsysBStateLease.put(move s2)
+    let hr = pp_get_value_internal_ul(id, pk, pv_va, low_u32(f_append).cast_signed(), ppsz_va)
+    pp_unpin_ul(id)
+    .Handled(hr_ret(hr))
+}
+
+priv fn pp_init_delegate_ul(this_va: u64, a1: u64) -> PropsysBUnlockedResult needs {
+    port_guest_mem.GuestMemSys, PropsysBHost, PropsysBStateLease
+} {
+    let .Some(s) = PropsysBStateLease.take() else { return .StateUnavailable }
+    if s.destroyed { PropsysBStateLease.put(move s); return .Fallback }
+    let .Some(id) = lookup_face_exact(s, this_va, KIND_PROP_PROVIDER, 7u32) else {
+        PropsysBStateLease.put(move s)
+        return .Handled(hr_ret(E_INVALIDARG))
+    }
+    let .Ok((base, _, _)) = pp_snapshot(s, id) else {
+        PropsysBStateLease.put(move s)
+        return .Handled(hr_ret(E_INVALIDARG))
+    }
+    PropsysBStateLease.put(move s)
+    if owns_iface_range(base, PP_FACE_COUNT, a1) || ppb_p163_method_target_ul(a1, 0u64).is_none() {
+        return .Handled(hr_ret(E_INVALIDARG))
+    }
+    let .Some(s2) = PropsysBStateLease.take() else { return .StateUnavailable }
+    if !pp_pin(mut s2, id) { PropsysBStateLease.put(move s2); return .Handled(hr_ret(E_INVALIDARG)) }
+    let entered = cb_enter(mut s2)
+    PropsysBStateLease.put(move s2)
+    if !entered { pp_unpin_ul(id); return .Handled(hr_ret(E_FAIL)) }
+    let hr = match ppb_p163_qi_ul(a1, IID_IPROPERTY_STORE) {
+        .Err(e) => e
+        .Ok(store) => {
+            if owns_iface_range(base, PP_FACE_COUNT, store) {
+                ppb_safe_release_ul(store)
+                E_INVALIDARG
+            } else {
+                let (rhr, drop_va) = match PropsysBStateLease.take() {
+                    .Some(s3) => {
+                        let out = match s3.prop_providers.remove(id) {
+                            .Some(o0) => {
+                                let o = o0
+                                if o.retired {
+                                    s3.prop_providers.insert(id, o)
+                                    (E_INVALIDARG, store)
+                                } else {
+                                    let old = o.delegate_va
+                                    o.delegate_va = store
+                                    s3.prop_providers.insert(id, o)
+                                    (S_OK, old)
+                                }
+                            }
+                            .None => (E_INVALIDARG, store)
+                        }
+                        PropsysBStateLease.put(move s3)
+                        out
+                    }
+                    .None => (E_FAIL, store)
+                }
+                if drop_va != 0u64 { ppb_safe_release_ul(drop_va) }
+                rhr
+            }
+        }
+    }
+    ppb_cb_leave_ul()
+    pp_unpin_ul(id)
+    .Handled(hr_ret(hr))
+}
+
+priv fn propsys_ordinal_400_ul(punk_delegate: u64, riid_va: u64, ppv_va: u64) -> PropsysBUnlockedResult needs {
+    port_guest_mem.GuestMemSys, PropsysBHost, PropsysBStateLease
+} {
+    if !p163_writable(ppv_va, 8u64) { return .Handled(hr_ret(E_POINTER)) }
+    guest_wr_u64(ppv_va, 0u64)
+    let .Some(iid) = read_guid_checked(riid_va) else { return .Handled(hr_ret(E_INVALIDARG)) }
+    if ppb_p163_method_target_ul(punk_delegate, 0u64).is_none() { return .Handled(hr_ret(E_INVALIDARG)) }
+    if !ppb_cb_enter_ul() { return .Handled(hr_ret(E_FAIL)) }
+    let store = match ppb_p163_qi_ul(punk_delegate, IID_IPROPERTY_STORE) {
+        .Ok(st_va) => st_va
+        .Err(hr) => { ppb_cb_leave_ul(); return .Handled(hr_ret(hr)) }
+    }
+    ppb_cb_leave_ul()
+    if !p163_writable(ppv_va, 8u64) {
+        ppb_safe_release_ul(store)
+        return .Handled(hr_ret(E_POINTER))
+    }
+    let .Some(s) = PropsysBStateLease.take() else {
+        ppb_safe_release_ul(store)
+        return .StateUnavailable
+    }
+    if s.destroyed || s.live_prop_providers >= MAX_LIVE_OBJECTS {
+        let dead = s.destroyed
+        PropsysBStateLease.put(move s)
+        ppb_safe_release_ul(store)
+        return if dead { .Fallback } else { .Handled(hr_ret(E_OUTOFMEMORY)) }
+    }
+    let id = alloc_id(mut s)
+    let vtbls = [
+        VT_PP_PROV_BASE, VT_PP_NAMED_BASE, VT_PP_INIT_BASE,
+        VT_PP_OBJPROV_BASE, VT_PP_CAPS_BASE, VT_PP_DIAG_BASE,
+        VT_PP_CLASSID_BASE, VT_PP_DELEGATE_BASE, VT_PP_USN_BASE,
+    ]
+    let .Some(base_va) = alloc_com_faces(mut s, KIND_PROP_PROVIDER, id, vtbls) else {
+        PropsysBStateLease.put(move s)
+        ppb_safe_release_ul(store)
+        return .Handled(hr_ret(E_OUTOFMEMORY))
+    }
+    s.live_prop_providers += 1u64
+    s.prop_providers.insert(id, PropProviderObj {
+        refs: 1u32, pins: 0u32, retired: false, base_va,
+        delegate_va: store, cache_va: 0u64, ftm_va: 0u64,
+    })
+    PropsysBStateLease.put(move s)
+    let hr = pp_qi_iid_ul(id, iid, ppv_va)
+    let _ = pp_release_id_ul(id)
+    .Handled(hr_ret(hr))
+}
+
+priv fn pdl_release_vec_ul(items: [u64]) needs {
+    port_guest_mem.GuestMemSys, PropsysBHost, PropsysBStateLease
+} {
+    for i in 0u64..items.len() { ppb_safe_release_ul(items[i]) }
+}
+
+priv fn pdl_unpin_ul(id: u32) needs {
+    port_guest_mem.GuestMemSys, PropsysBHost, PropsysBStateLease
+} {
+    let .Some(s) = PropsysBStateLease.take() else { return }
+    let .Some(o) = s.desc_lists.remove(id) else { PropsysBStateLease.put(move s); return }
+    if o.pins > 0u32 { o.pins -= 1u32 }
+    if o.retired && o.pins == 0u32 {
+        let items = std.mem.take(mut o.items)
+        let base = o.base_va
+        PropsysBStateLease.put(move s)
+        pdl_release_vec_ul(items)
+        ppb_heap_free_ul(base)
+        return
+    }
+    s.desc_lists.insert(id, move o)
+    PropsysBStateLease.put(move s)
+}
+
+priv fn pdl_release_this_ul(face: u32, this_va: u64) -> PropsysBUnlockedResult needs {
+    port_guest_mem.GuestMemSys, PropsysBHost, PropsysBStateLease
+} {
+    let .Some(s) = PropsysBStateLease.take() else { return .StateUnavailable }
+    if s.destroyed { PropsysBStateLease.put(move s); return .Fallback }
+    let .Some(id) = lookup_face_exact(s, this_va, KIND_DESC_LIST, face) else {
+        PropsysBStateLease.put(move s)
+        return .Handled(0u64)
+    }
+    let .Some(o) = s.desc_lists.remove(id) else {
+        PropsysBStateLease.put(move s)
+        return .Handled(0u64)
+    }
+    if o.retired {
+        s.desc_lists.insert(id, move o)
+        PropsysBStateLease.put(move s)
+        return .Handled(0u64)
+    }
+    if o.refs > 1u32 {
+        o.refs -= 1u32
+        let r = o.refs
+        s.desc_lists.insert(id, move o)
+        PropsysBStateLease.put(move s)
+        return .Handled(r.to_u64())
+    }
+    o.refs = 0u32
+    o.retired = true
+    o.cursor = 0u64
+    if s.live_desc_lists > 0u64 { s.live_desc_lists -= 1u64 }
+    let base = o.base_va
+    let free_now = o.pins == 0u32
+    detach_com_faces(mut s, base, PDL_FACE_COUNT)
+    if !free_now {
+        s.desc_lists.insert(id, move o)
+        PropsysBStateLease.put(move s)
+        return .Handled(0u64)
+    }
+    let items = std.mem.take(mut o.items)
+    PropsysBStateLease.put(move s)
+    pdl_release_vec_ul(items)
+    ppb_heap_free_ul(base)
+    .Handled(0u64)
+}
+
+priv fn pdl_init_from_keys_ul(this_va: u64, a1: u64) -> PropsysBUnlockedResult needs {
+    port_guest_mem.GuestMemSys, PropsysBHost, PropsysBStateLease
+} {
+    let .Some(s) = PropsysBStateLease.take() else { return .StateUnavailable }
+    if s.destroyed { PropsysBStateLease.put(move s); return .Fallback }
+    let .Some(id) = lookup_face_exact(s, this_va, KIND_DESC_LIST, 1u32) else {
+        PropsysBStateLease.put(move s)
+        return .Handled(hr_ret(E_INVALIDARG))
+    }
+    PropsysBStateLease.put(move s)
+    if ppb_p163_method_target_ul(a1, 3u64).is_none() || ppb_p163_method_target_ul(a1, 4u64).is_none() {
+        return .Handled(hr_ret(E_INVALIDARG))
+    }
+    let .Some(s2) = PropsysBStateLease.take() else { return .StateUnavailable }
+    if !pdl_pin(mut s2, id) { PropsysBStateLease.put(move s2); return .Handled(hr_ret(E_INVALIDARG)) }
+    let entered = cb_enter(mut s2)
+    PropsysBStateLease.put(move s2)
+    if !entered { pdl_unpin_ul(id); return .Handled(hr_ret(E_FAIL)) }
+    let sc = match ppb_scratch_alloc_ul(24u64) {
+        .Ok(p) => p
+        .Err(hr) => { ppb_cb_leave_ul(); pdl_unpin_ul(id); return .Handled(hr_ret(hr)) }
+    }
+    let hr = ppb_p163_call_slot_ul(a1, 3u64, sc, 0u64, 0u64, 0u64, 0u64)
+    let cnt_i = guest_rd_u32(sc).cast_signed()
+    if hr < 0i32 || cnt_i < 0i32 || cnt_i.to_i64().cast_unsigned() > MAX_DESC_LIST {
+        ppb_heap_free_ul(sc)
+        ppb_cb_leave_ul()
+        pdl_unpin_ul(id)
+        return .Handled(hr_ret(if hr < 0i32 { hr } else if cnt_i < 0i32 { E_INVALIDARG } else { E_OUTOFMEMORY }))
+    }
+    let count = cnt_i.to_i64().cast_unsigned()
+    let new_items: Vec<u64> = Vec.with_capacity(count)
+    let err_hr: i32 = S_OK
+    for i in 0u64..count {
+        guest_zero(sc, 20u64)
+        let ghr = ppb_p163_call_slot_ul(a1, 4u64, i, sc, 0u64, 0u64, 0u64)
+        if ghr < 0i32 { err_hr = ghr; break }
+        let pk = read_pkey_opt(sc) ?? PropertyKey.zero()
+        let r = PropsysBHost.ps_create_propdesc_by_key_masked(pk, .None, 0x1C0u32, 0x100u32, IID_IPROPERTY_DESCRIPTION)
+        if r.hr < 0i32 { err_hr = r.hr; break }
+        if ppb_p163_method_target_ul(r.ptr, 2u64).is_none() { err_hr = E_NOINTERFACE; break }
+        new_items.push(r.ptr)
+    }
+    ppb_heap_free_ul(sc)
+    let res: i32 = if err_hr < 0i32 {
+        pdl_release_vec_ul(new_items)
+        err_hr
+    } else {
+        let (rhr, drop_items) = match PropsysBStateLease.take() {
+            .Some(s3) => {
+                let out = match s3.desc_lists.remove(id) {
+                    .Some(o) => {
+                        if o.retired {
+                            s3.desc_lists.insert(id, move o)
+                            (E_INVALIDARG, move new_items)
+                        } else {
+                            let old = std.mem.replace(mut o.items, move new_items)
+                            o.cursor = 0u64
+                            s3.desc_lists.insert(id, move o)
+                            (S_OK, move old)
+                        }
+                    }
+                    .None => (E_INVALIDARG, move new_items)
+                }
+                PropsysBStateLease.put(move s3)
+                out
+            }
+            .None => (E_FAIL, move new_items)
+        }
+        pdl_release_vec_ul(drop_items)
+        rhr
+    }
+    ppb_cb_leave_ul()
+    pdl_unpin_ul(id)
+    .Handled(hr_ret(res))
+}
+
+priv fn dispatch_vslot_ul(
+    vslot: u32, a0: u64, a1: u64, a2: u64, a3: u64, a4: u64,
+) -> PropsysBUnlockedResult needs { port_guest_mem.GuestMemSys, PropsysBHost, PropsysBStateLease } {
+    let s = vslot.to_u64()
+    if s >= VT_PP_PROV_BASE && s < VT_AGG_PROV_BASE {
+        let (face, rel) = if s < VT_PP_NAMED_BASE { (0u32, s - VT_PP_PROV_BASE) }
+            else if s < VT_PP_INIT_BASE { (1u32, s - VT_PP_NAMED_BASE) }
+            else if s < VT_PP_OBJPROV_BASE { (2u32, s - VT_PP_INIT_BASE) }
+            else if s < VT_PP_CAPS_BASE { (3u32, s - VT_PP_OBJPROV_BASE) }
+            else if s < VT_PP_DIAG_BASE { (4u32, s - VT_PP_CAPS_BASE) }
+            else if s < VT_PP_CLASSID_BASE { (5u32, s - VT_PP_DIAG_BASE) }
+            else if s < VT_PP_DELEGATE_BASE { (6u32, s - VT_PP_CLASSID_BASE) }
+            else if s < VT_PP_USN_BASE { (7u32, s - VT_PP_DELEGATE_BASE) }
+            else { (8u32, s - VT_PP_USN_BASE) }
+        if rel == 0u64 { return pp_qi_ul(face, a0, a1, a2) }
+        if rel == 2u64 { return pp_release_this_ul(face, a0) }
+        if face == 0u32 && rel == 5u64 { return pp_get_value_ul(a0, a1, a2) }
+        if face == 5u32 && rel == 3u64 { return pp_get_value_and_path_ul(a0, a1, a2, a3, a4) }
+        if face == 7u32 && rel == 3u64 { return pp_init_delegate_ul(a0, a1) }
+        return .Fallback
+    }
+    if s >= VT_PDL_LIST_BASE && s < VTABLE_SLOT_COUNT {
+        let (face, rel) = if s < VT_PDL_INIT_BASE { (0u32, s - VT_PDL_LIST_BASE) }
+            else if s < VT_PDL_KS_BASE { (1u32, s - VT_PDL_INIT_BASE) }
+            else if s < VT_PDL_SET_BASE { (2u32, s - VT_PDL_KS_BASE) }
+            else if s < VT_PDL_ENUM_BASE { (3u32, s - VT_PDL_SET_BASE) }
+            else { (4u32, s - VT_PDL_ENUM_BASE) }
+        if rel == 2u64 { return pdl_release_this_ul(face, a0) }
+        if face == 1u32 && rel == 5u64 { return pdl_init_from_keys_ul(a0, a1) }
+        return .Fallback
+    }
+    .Fallback
+}
+
+/// Dispatch `#400` (`PSCreatePropertyProvider`), `CPropertyProvider`, and
+/// `CPropertyDescriptionList` callback-bearing slots without holding the
+/// `PropsysBState` slot lease across outbound COM or FTM calls.
+pub fn try_dispatch_unlocked(
+    va: u64,
+    a: Win64Args,
+) -> PropsysBUnlockedResult needs { port_guest_mem.GuestMemSys, PropsysBHost, PropsysBStateLease } {
+    if export_id_from_va(va) is .Some(ID_ORDINAL_400) {
+        return propsys_ordinal_400_ul(a.rcx, a.rdx, a.r8)
+    }
+    if vtable_slot_from_va(va) is .Some(vslot) {
+        return dispatch_vslot_ul(vslot, a.rcx, a.rdx, a.r8, a.r9, a.arg(4u64))
+    }
+    .Fallback
+}

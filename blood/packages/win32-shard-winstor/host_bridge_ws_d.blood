@@ -37,6 +37,7 @@ priv fn wsd_create_storage_via_a(
     sh: std.sync.Shared<port_wave_abi.ShardPkgTable>,
     win_path: str,
     is_file: bool,
+    simple: bool,
 ) -> Option<u64> needs { port_guest_mem.GuestMemSys, port_wave_abi.WaveHostSys } {
     provide { WaveWinstorageAHost(sh) } {
         sh.with { tbl =>
@@ -49,10 +50,12 @@ priv fn wsd_create_storage_via_a(
                     }
                     let raw: Option<u64> = if value.is_empty() {
                         .None
-                    } else if is_file {
-                        win32_winstorage_a.create_storage_file(mut value[0], win_path)
                     } else {
-                        win32_winstorage_a.create_storage_folder(mut value[0], win_path)
+                        win32_winstorage_a.create_storage_object(
+                            mut value[0],
+                            win_path,
+                            win32_winstorage_a.StorageObjectOptions { is_file, simple, has_internal: true },
+                        )
                     }
                     tbl.release<Vec<win32_winstorage_a.WinstorageAState>>(SLOT_WINSTORAGE_A, move lease, move value)
                     raw
@@ -205,10 +208,7 @@ priv layer WaveWinstorageDHost(
         simple: bool,
         iid: win32_winstorage_d.Guid,
     ) -> Result<u64, i32> {
-        // win32_winstorage_a::alloc_storage_object is private; avoid creating a
-        // missing folder on disk or dropping the simple flag.
-        if simple { return .Err(WS_E_NOTIMPL) }
-        let .Some(raw_obj) = wsd_create_storage_via_a(sh, win_path, is_file) else {
+        let .Some(raw_obj) = wsd_create_storage_via_a(sh, win_path, is_file, simple) else {
             return .Err(WS_E_OUTOFMEMORY)
         }
         // SLOT_WINSTORAGE_A is released before invoking COM vtable slots on 0x72.
@@ -324,17 +324,11 @@ priv layer WaveWinstorageDHost(
     }
 
     fn sh_file_operation_w(op_va: u64) -> i32 {
-        let a: [u64; 1] = [op_va]
-        match ws_call_export("shell32.dll", "SHFileOperationW", a) {
-            .Some(v) => ws_i32(v)
-            .None => WS_ERR_CALL_NOT_IMPL.cast_signed()
-        }
+        ws_sh_file_operation_w(op_va)
     }
 
     fn sh_free_name_mappings(h_mappings: u64) {
-        if h_mappings == 0u64 { return }
-        let a: [u64; 1] = [h_mappings]
-        let _ = ws_call_export("shell32.dll", "SHFreeNameMappings", a)
+        ws_sh_free_name_mappings(h_mappings)
     }
 
     fn sh_parse_display_name(path: str) -> Result<u64, i32> {

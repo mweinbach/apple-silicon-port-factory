@@ -23,6 +23,23 @@ priv fn wse_ordinal_eq_ci(a: [u16], b: [u16]) -> bool needs { port_guest_mem.Gue
     }
 }
 
+priv fn wse_date_overlaps_any(
+    sh: std.sync.Shared<port_wave_abi.ShardPkgTable>,
+    addr: u64,
+    len: u64,
+) -> bool needs { port_guest_mem.GuestMemSys } {
+    sh.with { tbl =>
+        match tbl.try_claim<Vec<win32_winstorage_b.WinstorageBState>>(SLOT_WINSTORAGE_B) {
+            .Claimed { lease, value } => {
+                let hit = !value.is_empty() && win32_winstorage_b.date_overlaps_any(value[0], addr, len)
+                tbl.release<Vec<win32_winstorage_b.WinstorageBState>>(SLOT_WINSTORAGE_B, move lease, move value)
+                hit
+            }
+            .Reentrant | .Contended | .Invalid => false
+        }
+    }
+}
+
 priv layer WaveWinStorageEHost(
     sh: std.sync.Shared<port_wave_abi.ShardPkgTable>,
 ): win32_winstorage_e.WinStorageEHost needs {
@@ -33,6 +50,7 @@ priv layer WaveWinStorageEHost(
     fn is_accessible(addr: u64, len: u64, write: bool) -> bool {
         if len == 0u64 { return true }
         if addr <= 0xFFFFu64 || addr >= 0xFFFF_0000_0000_0000u64 { return false }
+        if write && wse_date_overlaps_any(sh, addr, len) { return false }
         ws_probe(addr, len, write)
     }
 
@@ -183,16 +201,12 @@ priv layer WaveWinStorageEHost(
 
     fn sh_unlock_shared(ptr: u64) {
         let a: [u64; 1] = [ptr]
-        if ws_call_export("shcore.dll", "SHUnlockShared", a).is_none() {
-            let _ = ws_call_export("shlwapi.dll", "SHUnlockShared", a)
-        }
+        let _ = ws_call_export("shlwapi.dll", "SHUnlockShared", a)
     }
 
     fn sh_free_shared(handle: u64, pid: u32) {
         let a: [u64; 2] = [handle, pid.to_u64()]
-        if ws_call_export("shcore.dll", "SHFreeShared", a).is_none() {
-            let _ = ws_call_export("shlwapi.dll", "SHFreeShared", a)
-        }
+        let _ = ws_call_export("shlwapi.dll", "SHFreeShared", a)
     }
 
     fn sh_load_indirect_string(src: str, max_cch: u32) -> Result<str, i32> {
@@ -467,7 +481,7 @@ priv layer WaveWinStorageEHost(
     }
 
     fn prop_variant_change_type(dst_va: u64, src_va: u64, flags: u16, vt: u16) -> i32 {
-        let a: [u64; 5] = [dst_va, src_va, 0u64, flags.to_u64(), vt.to_u64()]
+        let a: [u64; 4] = [dst_va, src_va, flags.to_u64(), vt.to_u64()]
         match ws_call_export("propsys.dll", "PropVariantChangeType", a) {
             .Some(v) => ws_i32(v)
             .None => WS_E_NOTIMPL
@@ -514,7 +528,7 @@ priv layer WaveWinStorageEHost(
         if iva == 0u64 || ova == 0u64 { return .Some((WS_E_OUTOFMEMORY, 0u64)) }
         ws_wr_u64(ova, 0u64)
         let a: [u64; 2] = [iva, ova]
-        let .Some(hr_u) = ws_call_export("propsys.dll", "PSCreatePropertyDescriptionList", a) else { return .None }
+        let .Some(hr_u) = ws_call_export_ord("propsys.dll", 416u16, a) else { return .None }
         .Some((ws_i32(hr_u), ws_rd_u64(ova)))
     }
 
@@ -603,17 +617,19 @@ priv layer WaveWinStorageEHost(
 
     fn create_date_group_description(unit: u32, riid: port_bytes.Guid) -> (i32, u64) {
         let iva = ws_stage_guid(riid)
-        let ova = ws_scratch_alloc(8u64)
+        let ova = ws_scratch_alloc(16u64)
         defer { ws_scratch_free(iva); ws_scratch_free(ova) }
         if iva == 0u64 || ova == 0u64 { return (WS_E_OUTOFMEMORY, 0u64) }
         ws_wr_u64(ova, 0u64)
+        let ft_va = ova + 8u64
+        ws_wr_u64(ft_va, 0u64)
         let hr = provide { WaveWinstorageBHost(sh) } {
             sh.with { tbl =>
                 match tbl.try_claim<Vec<win32_winstorage_b.WinstorageBState>>(SLOT_WINSTORAGE_B) {
                     .Claimed { lease, value } => {
                         if value.is_empty() { value.push(win32_winstorage_b.WinstorageBState.new()) }
                         let r = win32_winstorage_b.create_date_group_description(
-                            mut value[0], unit, 0u64, 0u64, iva, ova,
+                            mut value[0], unit, ft_va, ft_va, iva, ova,
                         )
                         tbl.release<Vec<win32_winstorage_b.WinstorageBState>>(SLOT_WINSTORAGE_B, move lease, move value)
                         r

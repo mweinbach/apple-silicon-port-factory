@@ -685,7 +685,7 @@ test "command line to argv w quotes backslashes and guest layout" {
 }
 
 test "known folders csidl and sh create directory ex w" {
-    provide { port_guest_mem.GuestMemSys, win32_rt_base.GuestIo.Direct, BcryptRngSys, std.sys.SystemFs, std.sys.SystemEnv } {
+    provide { port_guest_mem.GuestMemSys, win32_rt_base.GuestIo.Direct, GlobalMemHook.HeapOnly, BcryptRngSys, std.sys.SystemFs, std.sys.SystemEnv } {
         let tls = save_tls()
         let tmp = std.r#test.TempDir.with_prefix("win32_com_shell_sh_")?
         defer { tmp.close_quiet() }
@@ -1280,7 +1280,7 @@ test "var i4 from r8 rounds ties to even checks bounds and reads xmm0" {
 }
 
 test "shell execute fail closed special folders pidls drag icons and aumid" {
-    provide { port_guest_mem.GuestMemSys, win32_rt_base.GuestIo.Direct, BcryptRngSys, ComRegistry.Empty, std.sys.SystemFs, std.sys.SystemEnv } {
+    provide { port_guest_mem.GuestMemSys, win32_rt_base.GuestIo.Direct, GlobalMemHook.HeapOnly, BcryptRngSys, ComRegistry.Empty, std.sys.SystemFs, std.sys.SystemEnv } {
         let tls = save_tls()
         let tmp = std.r#test.TempDir.with_prefix("win32_com_shell_p5b_")?
         defer { tmp.close_quiet() }
@@ -1982,6 +1982,7 @@ priv layer FixedGlobalMemHook(
     fn global_unlock(h: u64) -> bool { push_hook_log(log_va, 6u64, h); true }
     fn global_size(_h: u64) -> Option<u64> { .Some(locked_sz) }
     fn global_free(h: u64) -> bool { push_hook_log(log_va, 7u64, h); true }
+    fn read_user_shell_folder(_name: str) -> Option<str> { .None }
 }
 
 test "IMalloc CoGetMalloc, known_size, BSTR prefix size, and ComShellHooks" {
@@ -2118,5 +2119,60 @@ test "IMalloc CoGetMalloc, known_size, BSTR prefix size, and ComShellHooks" {
                 assert port_guest_mem.GuestMemSys.rd_u64(log_va + 16u64 + i * 16u64) == want[i].1
             }
         }
+    }
+}
+
+priv layer RedirGlobalMemHook: GlobalMemHook {
+    fn global_alloc(_f: u32, _b: u64) -> Option<u64> { .None }
+    fn global_realloc(_h: u64, _b: u64, _f: u32) -> Option<u64> { .None }
+    fn global_lock(_h: u64) -> Option<u64> { .None }
+    fn global_unlock(_h: u64) -> bool { false }
+    fn global_size(_h: u64) -> Option<u64> { .None }
+    fn global_free(_h: u64) -> bool { false }
+    fn read_user_shell_folder(name: str) -> Option<str> {
+        if name == "Recent" { return .Some("C:\\Redir\\Recent") }
+        if name == "Local AppData" { return .Some("C:\\not_a_dir") }
+        .None
+    }
+}
+
+test "known folders usf redirect and non-dir rejection" {
+    provide { port_guest_mem.GuestMemSys, win32_rt_base.GuestIo.Direct, RedirGlobalMemHook, BcryptRngSys, std.sys.MemFs } {
+        std.sys.Fs.make_dir_all("/drive_c")?
+        std.sys.Fs.write("/drive_c/not_a_dir", [1u8])?
+        let state = ComShellState.with_drive_c("/drive_c")?
+        let scratch = alloc_scratch(4096)
+        assert scratch != 0
+        defer { free_scratch(scratch, 4096); state.destroy() }
+        let guid_va = scratch + 1
+        let out_ptr_va = scratch + 33
+        let buf_va = scratch + 128
+
+        let _ = guest_write_guid(guid_va, FOLDERID_RECENT)
+        assert sh_get_known_folder_path(mut state, guid_va, KF_FLAG_NOT_PARENT_RELATIVE, 0, out_ptr_va) == E_INVALIDARG
+        assert sh_get_known_folder_path(mut state, guid_va, KF_FLAG_DONT_VERIFY, 0, out_ptr_va) == S_OK
+        let p1 = guest_rd_u64(out_ptr_va) ?? 0
+        assert p1 != 0 && get_wstr(p1) == "C:\\Redir\\Recent"
+        co_task_mem_free(mut state, p1)
+
+        assert sh_get_known_folder_path(mut state, guid_va, KF_FLAG_DEFAULT_PATH, 0, out_ptr_va) == S_OK
+        let p2 = guest_rd_u64(out_ptr_va) ?? 0
+        assert p2 != 0 && get_wstr(p2) != "C:\\Redir\\Recent"
+        co_task_mem_free(mut state, p2)
+
+        assert sh_get_folder_path_w(state, 0, CSIDL_RECENT.to_i32(), 0, 0, buf_va) == S_OK
+        assert get_wstr(buf_va) == "C:\\Redir\\Recent"
+
+        let _ = guest_write_guid(guid_va, FOLDERID_LOCAL_APP_DATA)
+        assert sh_get_known_folder_path(mut state, guid_va, KF_FLAG_DONT_VERIFY, 0, out_ptr_va)
+            == win32_abi_core.hresult_from_win32(267)
+
+        let _ = guest_write_guid(guid_va, FOLDERID_PROFILE)
+        assert sh_get_known_folder_path(mut state, guid_va, 0, 0, out_ptr_va) == S_OK
+        let p3 = guest_rd_u64(out_ptr_va) ?? 0
+        assert p3 != 0
+        co_task_mem_free(mut state, p3)
+        let prof_host = state.vfs.resolve("C:\\users\\user")?
+        assert std.sys.Fs.stat(prof_host)?.kind == .Dir
     }
 }

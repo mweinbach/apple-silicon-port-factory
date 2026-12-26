@@ -1,0 +1,265 @@
+// SPDX-License-Identifier: LGPL-2.1-or-later
+// Ported from crates/win32-rt/src/misc/windows_storage/verbs137.rs
+// (CRegDataDrivenCommand::Invoke / Release; Wine 12 windows.storage.spec).
+// Copyright (C) 1993-2026 the Wine project authors.
+// See THIRD_PARTY_NOTICES.md and LICENSE-LGPL-2.1.
+
+/// Ownership-transfer lease service and unlocked re-entrant dispatchers for
+/// `win32_winstorage_c` (slot `0x74`), allowing `IExplorerCommand::Invoke`
+/// delegates to re-enter `CRegDataDrivenCommand` (e.g. `GetFlags`) without
+/// `BUSY re-entrant` collisions (`zero_verbs137`).
+namespace win32_winstorage_c
+
+/// Ownership-transfer lease over `WinStorageCState` (matches
+/// `gen_win32_shards.py` `"lease_service": true` contract).
+pub service WinStorageCStateLease {
+    fn take() -> Option<WinStorageCState>
+    fn put(move st: WinStorageCState)
+}
+
+/// Outcome of `try_dispatch_unlocked`.
+@derive(Copy)
+pub enum WinStorageCUnlockedResult {
+    Handled(u64)
+    StateUnavailable
+    Fallback
+}
+
+priv fn wsc_invoke_target_ul(fn_va: u64, args: [u64]) -> Option<u64> needs {
+    port_guest_mem.GuestMemSys, WinStorageCHost, WinStorageCStateLease
+} {
+    if is_com_vtable_va(fn_va) {
+        let s_idx = (fn_va - COM_VTABLE_BASE) / DISPATCH_STRIDE
+        if s_idx == VT_REG_CMD_BASE + 2u64 || s_idx == VT_REG_CMD2_BASE + 2u64 {
+            let this = if args.len() > 0u64 { args[0] } else { 0u64 }
+            return match reg_cmd_release_ul(this) {
+                .Handled(v) => .Some(v)
+                _ => .None
+            }
+        }
+        let .Some(st) = WinStorageCStateLease.take() else { return .None }
+        let out = invoke_target_8(mut st, fn_va, args)
+        WinStorageCStateLease.put(move st)
+        return out
+    }
+    WinStorageCHost.call_guest8(fn_va, args)
+}
+
+priv fn wsc_com_call_raw_ul(obj_va: u64, slot: u64, extra: [u64]) -> Result<u64, i32> needs {
+    port_guest_mem.GuestMemSys, WinStorageCHost, WinStorageCStateLease
+} {
+    let fn_va = match validate_com_method(obj_va, slot) {
+        .Ok(v) => v
+        .Err(hr) => return .Err(hr)
+    }
+    let all: Vec<u64> = Vec.with_capacity(1u64 + extra.len())
+    all.push(obj_va)
+    for v in extra { all.push(v) }
+    match wsc_invoke_target_ul(fn_va, all.view_of()) {
+        .Some(r) => .Ok(r)
+        .None => .Err(E_POINTER)
+    }
+}
+
+priv fn wsc_com_call_hr_ul(obj_va: u64, slot: u64, extra: [u64]) -> i32 needs {
+    port_guest_mem.GuestMemSys, WinStorageCHost, WinStorageCStateLease
+} {
+    match wsc_com_call_raw_ul(obj_va, slot, extra) {
+        .Ok(r) => low_u32(r).cast_signed()
+        .Err(hr) => hr
+    }
+}
+
+priv fn wsc_addref_opt_ul(ptr: u64) -> u64 needs {
+    port_guest_mem.GuestMemSys, WinStorageCHost, WinStorageCStateLease
+} {
+    if ptr == 0u64 { return 0u64 }
+    let _ = wsc_com_call_raw_ul(ptr, 1u64, []).is_ok()
+    ptr
+}
+
+priv fn wsc_release_opt_ul(ptr: u64) needs {
+    port_guest_mem.GuestMemSys, WinStorageCHost, WinStorageCStateLease
+} {
+    if ptr != 0u64 {
+        let _ = wsc_com_call_raw_ul(ptr, 2u64, []).is_ok()
+    }
+}
+
+priv fn reg_cmd_finalize_ul(idx: u64) needs {
+    port_guest_mem.GuestMemSys, WinStorageCHost, WinStorageCStateLease
+} {
+    let .Some(st) = WinStorageCStateLease.take() else { return }
+    if st.destroyed || idx >= st.reg_cmds.len() || st.reg_cmds[idx].base_va == 0u64 {
+        WinStorageCStateLease.put(move st)
+        return
+    }
+    let base = st.reg_cmds[idx].base_va
+    let d2 = st.reg_cmds[idx].delegate2
+    let d1 = st.reg_cmds[idx].delegate
+    let ae = st.reg_cmds[idx].assoc_elem
+    let sel = st.reg_cmds[idx].selection
+    let site = st.reg_cmds[idx].site
+    let vk = st.reg_cmds[idx].verb_key
+    let pk = st.reg_cmds[idx].parent_key
+    st.reg_cmds[idx].base_va = 0u64
+    st.reg_cmds[idx].delegate2 = 0u64
+    st.reg_cmds[idx].delegate = 0u64
+    st.reg_cmds[idx].assoc_elem = 0u64
+    st.reg_cmds[idx].selection = 0u64
+    st.reg_cmds[idx].site = 0u64
+    st.reg_cmds[idx].verb_key = 0u64
+    st.reg_cmds[idx].parent_key = 0u64
+    st.reg_cmds[idx].verb_name_w.clear()
+    st.reg_cmds[idx].internal_extension_classes.clear()
+    WinStorageCStateLease.put(move st)
+    wsc_release_opt_ul(d2)
+    wsc_release_opt_ul(d1)
+    wsc_release_opt_ul(ae)
+    wsc_release_opt_ul(sel)
+    wsc_release_opt_ul(site)
+    close_owned_reg_key(vk)
+    close_owned_reg_key(pk)
+    if WinStorageCStateLease.take() is .Some(st2) {
+        if !st2.destroyed { free_com_header(mut st2, base) }
+        WinStorageCStateLease.put(move st2)
+    }
+}
+
+priv fn reg_cmd_unpin_ul(idx: u64) needs {
+    port_guest_mem.GuestMemSys, WinStorageCHost, WinStorageCStateLease
+} {
+    let do_fin = false
+    if WinStorageCStateLease.take() is .Some(st) {
+        if !st.destroyed && idx < st.reg_cmds.len() {
+            if st.reg_cmds[idx].pin_count > 0u32 { st.reg_cmds[idx].pin_count -= 1u32 }
+            if st.reg_cmds[idx].pin_count == 0u32 && !st.reg_cmds[idx].alive && st.reg_cmds[idx].base_va != 0u64 {
+                do_fin = true
+            }
+        }
+        WinStorageCStateLease.put(move st)
+    }
+    if do_fin { reg_cmd_finalize_ul(idx) }
+}
+
+priv fn reg_cmd_release_ul(this: u64) -> WinStorageCUnlockedResult needs {
+    port_guest_mem.GuestMemSys, WinStorageCHost, WinStorageCStateLease
+} {
+    let .Some(st) = WinStorageCStateLease.take() else { return .StateUnavailable }
+    if st.destroyed {
+        WinStorageCStateLease.put(move st)
+        return .Fallback
+    }
+    let .Some(idx) = reg_cmd_find(st, this) else {
+        WinStorageCStateLease.put(move st)
+        return .Handled(0u64)
+    }
+    let cur = st.reg_cmds[idx].refs
+    if cur > 1u32 {
+        st.reg_cmds[idx].refs = cur - 1u32
+        WinStorageCStateLease.put(move st)
+        return .Handled((cur - 1u32).to_u64())
+    }
+    st.reg_cmds[idx].refs = 0u32
+    st.reg_cmds[idx].alive = false
+    let base = st.reg_cmds[idx].base_va
+    for i in 0u64..REG_CMD_IFACE_COUNT {
+        let _ = st.reg_cmd_by_va.remove(base + i * 8u64).is_some()
+    }
+    let do_fin = st.reg_cmds[idx].pin_count == 0u32
+    WinStorageCStateLease.put(move st)
+    if do_fin { reg_cmd_finalize_ul(idx) }
+    .Handled(0u64)
+}
+
+priv fn reg_cmd_invoke_ul(this: u64, psia: u64, pbc: u64) -> WinStorageCUnlockedResult needs {
+    port_guest_mem.GuestMemSys, WinStorageCHost, WinStorageCStateLease
+} {
+    let .Some(st) = WinStorageCStateLease.take() else { return .StateUnavailable }
+    if st.destroyed {
+        WinStorageCStateLease.put(move st)
+        return .Fallback
+    }
+    let .Some(idx) = reg_cmd_pin(mut st, this) else {
+        WinStorageCStateLease.put(move st)
+        return .Handled(hresult_to_rax(E_INVALIDARG))
+    }
+    let sel_cur = if psia == 0u64 { st.reg_cmds[idx].selection } else { 0u64 }
+    let d_raw = st.reg_cmds[idx].delegate
+    let vk = reg_cmd_dup_verb_key(st, idx)
+    let name_units = st.reg_cmds[idx].verb_name_w.clone()
+    let site_raw = st.reg_cmds[idx].site
+    let hi2_va = st.reg_cmds[idx].base_va + REG_CMD_IDX_HANDLER_INFO2 * 8u64
+    WinStorageCStateLease.put(move st)
+
+    let sel: u64 = if psia != 0u64 {
+        if validate_com_method(psia, 0u64) is .Err(hr) {
+            close_owned_reg_key(vk)
+            reg_cmd_unpin_ul(idx)
+            return .Handled(hresult_to_rax(hr))
+        }
+        if validate_com_method(psia, 1u64) is .Err(hr) {
+            close_owned_reg_key(vk)
+            reg_cmd_unpin_ul(idx)
+            return .Handled(hresult_to_rax(hr))
+        }
+        if validate_com_method(psia, 2u64) is .Err(hr) {
+            close_owned_reg_key(vk)
+            reg_cmd_unpin_ul(idx)
+            return .Handled(hresult_to_rax(hr))
+        }
+        wsc_addref_opt_ul(psia)
+    } else {
+        wsc_addref_opt_ul(sel_cur)
+    }
+    if pbc != 0u64 && validate_com_method(pbc, 0u64).is_err() {
+        wsc_release_opt_ul(sel)
+        close_owned_reg_key(vk)
+        reg_cmd_unpin_ul(idx)
+        return .Handled(hresult_to_rax(E_POINTER))
+    }
+    let d = wsc_addref_opt_ul(d_raw)
+    let site = wsc_addref_opt_ul(site_raw)
+    let hr: i32 = if d != 0u64 {
+        wsc_com_call_hr_ul(d, 8u64, [sel, pbc])
+    } else if vk == 0u64 {
+        E_FAIL
+    } else {
+        match WinStorageCStateLease.take() {
+            .None => E_FAIL
+            .Some(st2) => {
+                let nz = priv_write_wide_z(mut st2, name_units.view_of())
+                let r = if nz == 0u64 {
+                    E_OUTOFMEMORY
+                } else {
+                    let ir = invoke_delegate_execute(mut st2, vk, nz, site, sel, hi2_va)
+                    priv_free(mut st2, nz)
+                    ir
+                }
+                WinStorageCStateLease.put(move st2)
+                r
+            }
+        }
+    }
+    wsc_release_opt_ul(site)
+    close_owned_reg_key(vk)
+    wsc_release_opt_ul(d)
+    wsc_release_opt_ul(sel)
+    reg_cmd_unpin_ul(idx)
+    .Handled(hresult_to_rax(hr))
+}
+
+/// Dispatch `CRegDataDrivenCommand` `Invoke` and `Release` thunks without
+/// holding the `WinStorageCState` slot across outbound COM callbacks.
+pub fn try_dispatch_unlocked(
+    va: u64,
+    a: Win64Args,
+) -> WinStorageCUnlockedResult needs { port_guest_mem.GuestMemSys, WinStorageCHost, WinStorageCStateLease } {
+    if !is_com_vtable_va(va) { return .Fallback }
+    let slot = (va - COM_VTABLE_BASE) / DISPATCH_STRIDE
+    match slot {
+        2u64 | 13u64 => reg_cmd_release_ul(a.rcx)
+        8u64 | 19u64 => reg_cmd_invoke_ul(a.rcx, a.rdx, a.r8)
+        _ => .Fallback
+    }
+}

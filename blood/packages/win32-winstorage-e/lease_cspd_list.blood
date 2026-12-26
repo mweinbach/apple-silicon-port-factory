@@ -1,0 +1,452 @@
+// SPDX-License-Identifier: LGPL-2.1-or-later
+// Ported from crates/win32-rt/src/misc/windows_storage/{prop171,list244}.rs
+// (CStorageProviderPropertyDescription::GetDisplayName and ordinal #911
+// UpdateAutoListInitFromTopViewDesc; Wine 12 windows.storage.spec).
+// Copyright (C) 1993-2026 the Wine project authors.
+// See THIRD_PARTY_NOTICES.md and LICENSE-LGPL-2.1.
+
+/// Unlocked (`WinStorageEStateLease`) dispatchers for
+/// `CStorageProviderPropertyDescription::GetDisplayName` (`VT_CSPD_BASE + 6`,
+/// `zero_prop171`) and `UpdateAutoListInitFromTopViewDesc` (export `15`,
+/// `#911`, `zero_list244`) so guest callbacks can re-enter slot `0x76` without
+/// `BUSY re-entrant` collisions.
+namespace win32_winstorage_e
+
+priv fn list_task_alloc_ul(bytes: u64) -> u64 needs {
+    port_guest_mem.GuestMemSys, WinStorageEHost, WinStorageEStateLease
+} {
+    if WinStorageEHost.co_task_mem_alloc(bytes) is .Handled(p) { return p }
+    let .Some(st) = WinStorageEStateLease.take() else { return 0u64 }
+    let p = priv_alloc(mut st, bytes)
+    if p != 0u64 { st.task_ptrs.insert(p, bytes) }
+    WinStorageEStateLease.put(move st)
+    p
+}
+
+priv fn list_task_free_ul(ptr: u64) needs {
+    port_guest_mem.GuestMemSys, WinStorageEHost, WinStorageEStateLease
+} {
+    if ptr == 0u64 { return }
+    let local = false
+    if WinStorageEStateLease.take() is .Some(st) {
+        if st.task_ptrs.remove(ptr).is_some() {
+            priv_free(mut st, ptr)
+            local = true
+        }
+        WinStorageEStateLease.put(move st)
+    }
+    if !local { let _ = WinStorageEHost.co_task_mem_free(ptr) }
+}
+
+priv fn list_task_extent_ul(ptr: u64) -> Option<u64> needs {
+    WinStorageEHost, WinStorageEStateLease
+} {
+    if ptr == 0u64 { return .None }
+    let found: Option<u64> = .None
+    if WinStorageEStateLease.take() is .Some(st) {
+        found = st.task_ptrs.lookup(ptr)
+        WinStorageEStateLease.put(move st)
+    }
+    if found.is_some() { return found }
+    WinStorageEHost.co_task_mem_extent(ptr)
+}
+
+priv fn list_task_owns_ul(ptr: u64) -> bool needs {
+    WinStorageEHost, WinStorageEStateLease
+} {
+    if ptr == 0u64 { return false }
+    let local = false
+    if WinStorageEStateLease.take() is .Some(st) {
+        local = st.task_ptrs.contains(ptr)
+        WinStorageEStateLease.put(move st)
+    }
+    if local { return true }
+    WinStorageEHost.co_task_mem_owns(ptr)
+}
+
+priv fn list_ensure_pali_writable_ul(pali: u64) -> Result<(), i32> needs {
+    WinStorageEHost, WinStorageEStateLease
+} {
+    if pali == 0u64 || checked_add64(pali, AUTOLISTINIT_SIZE).is_none() { return .Err(E_POINTER) }
+    let overlaps = true
+    if WinStorageEStateLease.take() is .Some(st) {
+        overlaps = overlaps_own_com_header(st, pali, AUTOLISTINIT_SIZE)
+        WinStorageEStateLease.put(move st)
+    }
+    if overlaps || !WinStorageEHost.is_accessible(pali, AUTOLISTINIT_SIZE, true) {
+        return .Err(E_POINTER)
+    }
+    .Ok(())
+}
+
+priv fn list_invoke_com_hr_ul(obj_va: u64, slot: u64, extra: [u64]) -> Result<i32, i32> needs {
+    port_guest_mem.GuestMemSys, WinStorageEHost, WinStorageEStateLease
+} {
+    let fn_va = match validate_com_method(obj_va, slot) {
+        .Ok(t) => t
+        .Err(hr) => return .Err(hr)
+    }
+    let all: Vec<u64> = Vec.with_capacity(1u64 + extra.len())
+    all.push(obj_va)
+    for v in extra { all.push(v) }
+    match invoke_target_unlocked(fn_va, all.view_of()) {
+        .Some(v) => .Ok(low_u32(v).cast_signed())
+        .None => .Err(E_POINTER)
+    }
+}
+
+priv fn list_com_release_checked_ul(obj_va: u64) -> Result<(), i32> needs {
+    port_guest_mem.GuestMemSys, WinStorageEHost, WinStorageEStateLease
+} {
+    if obj_va == 0u64 { return .Ok(()) }
+    let fn_va = match validate_com_method(obj_va, 2u64) {
+        .Ok(t) => t
+        .Err(hr) => return .Err(hr)
+    }
+    let args: [u64; 1] = [obj_va]
+    let _ = invoke_target_unlocked(fn_va, args)
+    .Ok(())
+}
+
+priv fn list_rollback_ul(stack_data: u64, stack_keys: u64, sort_cols: u64, hr: i32) -> i32 needs {
+    port_guest_mem.GuestMemSys, WinStorageEHost, WinStorageEStateLease
+} {
+    if stack_data != 0u64 { let _ = list_com_release_checked_ul(stack_data) }
+    if stack_keys != 0u64 { list_task_free_ul(stack_keys) }
+    if sort_cols != 0u64 { list_task_free_ul(sort_cols) }
+    hr
+}
+
+priv fn cspd_unpin_ul(idx: u64) needs { port_guest_mem.GuestMemSys, WinStorageEStateLease } {
+    if WinStorageEStateLease.take() is .Some(st) {
+        if !st.destroyed && idx < st.cspds.len() { cspd_unpin(mut st, idx) }
+        WinStorageEStateLease.put(move st)
+    }
+}
+
+priv fn cspd_get_display_name_ul(this: u64, ppsz_name: u64) -> WinStorageEUnlockedResult needs {
+    port_guest_mem.GuestMemSys, WinStorageEHost, WinStorageEStateLease
+} {
+    if ppsz_name == 0u64 || checked_add64(ppsz_name, 8u64).is_none() || !WinStorageEHost.is_accessible(ppsz_name, 8u64, true) {
+        return .Handled(hresult_to_rax(E_POINTER))
+    }
+    let .Some(st) = WinStorageEStateLease.take() else { return .StateUnavailable }
+    if st.destroyed {
+        WinStorageEStateLease.put(move st)
+        return .Fallback
+    }
+    let pinned = cspd_pin(mut st, this)
+    if pinned is .Some(idx) {
+        if spans_overlap(ppsz_name, 8u64, st.cspds[idx].base_va, CSPD_HEADER_BYTES) {
+            cspd_unpin(mut st, idx)
+            WinStorageEStateLease.put(move st)
+            return .Handled(hresult_to_rax(E_INVALIDARG))
+        }
+        let base = st.cspds[idx].base_va
+        let sid = st.cspds[idx].state_id
+        let prov = st.cspds[idx].provider_id.clone()
+        WinStorageEStateLease.put(move st)
+        port_guest_mem.GuestMemSys.wr_u64(ppsz_name, 0u64)
+        let (hr_co, raw_mgr) = WinStorageEHost.co_create_instance(
+            CLSID_SYNC_ROOT_MANAGER, CLSCTX_INPROC_SERVER, IID_ISYNC_ROOT_MANAGER,
+        )
+        if hr_co < 0i32 { cspd_unpin_ul(idx); return .Handled(hresult_to_rax(hr_co)) }
+        let req3: [u64; 1] = [3u64]
+        let mgr = match spps_adopt_ul(raw_mgr, req3, E_NOINTERFACE) {
+            .Ok(m) => m
+            .Err(hr) => { cspd_unpin_ul(idx); return .Handled(hresult_to_rax(hr)) }
+        }
+        let prov_va = spps_alloc_wide_ul(prov.view_of()) ?? 0u64
+        let sc = spps_alloc_ul(16u64, true) ?? 0u64
+        if prov_va == 0u64 || sc == 0u64 {
+            spps_free_ul(prov_va)
+            spps_free_ul(sc)
+            com_release_quiet_unlocked(mgr)
+            cspd_unpin_ul(idx)
+            return .Handled(hresult_to_rax(E_OUTOFMEMORY))
+        }
+        let hr_info = spps_com_call_ul(mgr, 3u64, [prov_va, sc])
+        let raw_info = port_guest_mem.GuestMemSys.rd_u64(sc)
+        spps_free_ul(prov_va)
+        if hr_info < 0i32 {
+            spps_free_ul(sc)
+            com_release_quiet_unlocked(mgr)
+            cspd_unpin_ul(idx)
+            return .Handled(hresult_to_rax(hr_info))
+        }
+        let req_info: [u64; 4] = [0u64, 1u64, 2u64, 24u64]
+        let info = match spps_adopt_ul(raw_info, req_info, E_FAIL) {
+            .Ok(i) => i
+            .Err(hr) => {
+                spps_free_ul(sc)
+                com_release_quiet_unlocked(mgr)
+                cspd_unpin_ul(idx)
+                return .Handled(hresult_to_rax(hr))
+            }
+        }
+        let hr_name = spps_com_call_ul(info, 24u64, [sid.to_u64(), sc + 8u64])
+        let out_str = port_guest_mem.GuestMemSys.rd_u64(sc + 8u64)
+        spps_free_ul(sc)
+        com_release_quiet_unlocked(info)
+        com_release_quiet_unlocked(mgr)
+        if hr_name < 0i32 { cspd_unpin_ul(idx); return .Handled(hresult_to_rax(hr_name)) }
+        if !WinStorageEHost.is_accessible(ppsz_name, 8u64, true) {
+            list_task_free_ul(out_str)
+            cspd_unpin_ul(idx)
+            return .Handled(hresult_to_rax(E_POINTER))
+        }
+        if spans_overlap(ppsz_name, 8u64, base, CSPD_HEADER_BYTES)
+            || (out_str != 0u64 && spans_overlap(ppsz_name, 8u64, out_str, 2u64))
+        {
+            list_task_free_ul(out_str)
+            cspd_unpin_ul(idx)
+            return .Handled(hresult_to_rax(E_INVALIDARG))
+        }
+        port_guest_mem.GuestMemSys.wr_u64(ppsz_name, out_str)
+        cspd_unpin_ul(idx)
+        return .Handled(hresult_to_rax(S_OK))
+    }
+    WinStorageEStateLease.put(move st)
+    port_guest_mem.GuestMemSys.wr_u64(ppsz_name, 0u64)
+    .Handled(hresult_to_rax(E_INVALIDARG))
+}
+
+priv fn list_should_suppress_grouping_ul(ptvd: u64, psi: u64) -> Result<bool, i32> needs {
+    port_guest_mem.GuestMemSys, WinStorageEHost, WinStorageEStateLease
+} {
+    let sc = spps_alloc_ul(128u64, true) ?? 0u64
+    if sc == 0u64 { return .Err(E_OUTOFMEMORY) }
+    defer spps_free_ul(sc)
+    let hr_tvid = match list_invoke_com_hr_ul(ptvd, 11u64, [sc]) { .Ok(h) => h, .Err(h) => return .Err(h) }
+    if hr_tvid < 0i32 || guest_read_guid_raw(sc) != TOPVIEWID_BY_FOLDER { return .Ok(false) }
+    let _ = guest_zero(sc, 32u64)
+    let hr_gb = match list_invoke_com_hr_ul(ptvd, 4u64, [sc, sc + 24u64]) { .Ok(h) => h, .Err(h) => return .Err(h) }
+    if hr_gb < 0i32 || guest_read_pkey_raw(sc) != PKEY_ITEM_SEARCH_LOCATION { return .Ok(false) }
+    let _ = guest_zero(sc, 16u64)
+    let hr_ft = match list_invoke_com_hr_ul(ptvd, 12u64, [sc]) { .Ok(h) => h, .Err(h) => return .Err(h) }
+    if hr_ft < 0i32 { return .Ok(false) }
+    let ftid = guest_read_guid_raw(sc)
+    guest_write_guid_raw(sc, ftid)
+    guest_write_guid_raw(sc + 16u64, IID_IFOLDER_TYPE_DESCRIPTION)
+    port_guest_mem.GuestMemSys.wr_u64(sc + 32u64, 0u64)
+    let .Some(st) = WinStorageEStateLease.take() else { return .Err(E_FAIL) }
+    let hr_ftd = sh_get_folder_type_description_impl(mut st, sc, sc + 16u64, sc + 32u64)
+    WinStorageEStateLease.put(move st)
+    let ftd_raw = port_guest_mem.GuestMemSys.rd_u64(sc + 32u64)
+    if hr_ftd < 0i32 || ftd_raw == 0u64 { return .Ok(false) }
+    if validate_com_method(ftd_raw, 2u64) is .Err(h) { return .Err(h) }
+    port_guest_mem.GuestMemSys.wr_u64(sc + 40u64, 0u64)
+    let r_name = list_invoke_com_hr_ul(ftd_raw, 6u64, [sc + 40u64])
+    let name_raw = port_guest_mem.GuestMemSys.rd_u64(sc + 40u64)
+    com_release_quiet_unlocked(ftd_raw)
+    let hr_name = match r_name { .Ok(h) => h, .Err(h) => return .Err(h) }
+    if hr_name < 0i32 || name_raw == 0u64 { return .Ok(false) }
+    let units_res = read_wide_units_checked(name_raw, LIST_MAX_CANONICAL_UNITS)
+    list_task_free_ul(name_raw)
+    let .Ok(units) = units_res else { return .Ok(false) }
+    if units.len() == LIST_MAX_CANONICAL_UNITS { return .Ok(false) }
+    let .Some(canonical) = utf16_units_to_str_strict(units.view_of()) else { return .Ok(false) }
+    if canonical.contains("LibraryFolder") { return .Ok(true) }
+    if !canonical.contains("Library") { return .Ok(false) }
+    guest_write_guid_raw(sc, BHID_SFOBJECT)
+    guest_write_guid_raw(sc + 16u64, IID_ILIBRARY_DESCRIPTION)
+    port_guest_mem.GuestMemSys.wr_u64(sc + 32u64, 0u64)
+    let hr_lib = match list_invoke_com_hr_ul(psi, 3u64, [0u64, sc, sc + 16u64, sc + 32u64]) { .Ok(h) => h, .Err(h) => return .Err(h) }
+    let lib_raw = port_guest_mem.GuestMemSys.rd_u64(sc + 32u64)
+    if hr_lib < 0i32 || lib_raw == 0u64 { return .Ok(false) }
+    if validate_com_method(lib_raw, 2u64) is .Err(h) { return .Err(h) }
+    guest_write_guid_raw(sc, IID_INAMED_PROPERTY_STORE)
+    port_guest_mem.GuestMemSys.wr_u64(sc + 16u64, 0u64)
+    let r_bag = list_invoke_com_hr_ul(lib_raw, 12u64, [0u64, sc, sc + 16u64])
+    let bag_raw = port_guest_mem.GuestMemSys.rd_u64(sc + 16u64)
+    com_release_quiet_unlocked(lib_raw)
+    let hr_bag = match r_bag { .Ok(h) => h, .Err(h) => return .Err(h) }
+    if hr_bag < 0i32 || bag_raw == 0u64 { return .Ok(false) }
+    if validate_com_method(bag_raw, 2u64) is .Err(h) { return .Err(h) }
+    let pname_va = spps_alloc_wide_ul(win32_rt_base.utf8_to_utf16_units("HasModifiedLocations")) ?? 0u64
+    if pname_va == 0u64 { com_release_quiet_unlocked(bag_raw); return .Err(E_OUTOFMEMORY) }
+    let _ = guest_zero(sc, 24u64)
+    let r_val = list_invoke_com_hr_ul(bag_raw, 3u64, [pname_va, sc])
+    let w0 = port_guest_mem.GuestMemSys.rd_u64(sc)
+    let w1 = port_guest_mem.GuestMemSys.rd_u64(sc + 8u64)
+    spps_free_ul(pname_va)
+    com_release_quiet_unlocked(bag_raw)
+    let hr_val = match r_val { .Ok(h) => h, .Err(h) => return .Err(h) }
+    let has_mod = hr_val >= 0i32 && (w0 & 0xFFFFu64).to_u16() == VT_BOOL && (w1 & 0xFFFFu64).to_u16() == 0xFFFFu16
+    .Ok(!has_mod)
+}
+
+priv fn update_auto_list_init_body_ul(ptvd: u64, psi: u64, pali: u64) -> i32 needs {
+    port_guest_mem.GuestMemSys, WinStorageEHost, WinStorageEStateLease
+} {
+    let sc = spps_alloc_ul(160u64, true) ?? 0u64
+    if sc == 0u64 { return E_OUTOFMEMORY }
+    defer spps_free_ul(sc)
+    let icon_size: u32 = match list_invoke_com_hr_ul(ptvd, 6u64, [sc]) {
+        .Err(hr) => return hr
+        .Ok(hr) => if hr < 0i32 { 0u32 } else { port_guest_mem.GuestMemSys.rd_u32(sc) }
+    }
+    if list_ensure_pali_writable_ul(pali) is .Err(hr) { return hr }
+    let prev_mode = port_guest_mem.GuestMemSys.rd_u32(pali + ALI_OFF_VIEW_MODE)
+    port_guest_mem.GuestMemSys.wr_u32(sc, prev_mode)
+    let view_mode: u32 = match list_invoke_com_hr_ul(ptvd, 5u64, [sc]) {
+        .Err(hr) => return hr
+        .Ok(hr) => if hr < 0i32 { prev_mode } else { port_guest_mem.GuestMemSys.rd_u32(sc) }
+    }
+    if list_ensure_pali_writable_ul(pali) is .Err(hr) { return hr }
+    let group_pk = PropertyKey.zero()
+    let group_asc: u32 = 1u32
+    if psi == 0u64 {
+        guest_write_pkey_raw(sc, guest_read_pkey_raw(pali + ALI_OFF_GROUP_BY))
+        port_guest_mem.GuestMemSys.wr_u32(sc + 24u64, port_guest_mem.GuestMemSys.rd_u32(pali + ALI_OFF_GROUP_ASC))
+        if list_invoke_com_hr_ul(ptvd, 4u64, [sc, sc + 24u64]) is .Err(hr) { return hr }
+        group_pk = guest_read_pkey_raw(sc)
+        group_asc = port_guest_mem.GuestMemSys.rd_u32(sc + 24u64)
+    } else {
+        let suppress = match list_should_suppress_grouping_ul(ptvd, psi) { .Ok(b) => b, .Err(hr) => return hr }
+        if !suppress {
+            guest_write_pkey_raw(sc, PropertyKey.zero())
+            port_guest_mem.GuestMemSys.wr_u32(sc + 24u64, 1u32)
+            if list_invoke_com_hr_ul(ptvd, 4u64, [sc, sc + 24u64]) is .Err(hr) { return hr }
+            group_pk = guest_read_pkey_raw(sc)
+            group_asc = port_guest_mem.GuestMemSys.rd_u32(sc + 24u64)
+        }
+    }
+    if list_ensure_pali_writable_ul(pali) is .Err(hr) { return hr }
+    let old_sk = port_guest_mem.GuestMemSys.rd_u64(pali + ALI_OFF_STACK_KEYS)
+    let old_sd = port_guest_mem.GuestMemSys.rd_u64(pali + ALI_OFF_STACK_DATA)
+    let old_sc = port_guest_mem.GuestMemSys.rd_u64(pali + ALI_OFF_SORT_COLS)
+    if old_sd != 0u64 {
+        if overlaps_com_header(pali, AUTOLISTINIT_SIZE, old_sd) { return E_INVALIDARG }
+        if validate_com_method(old_sd, 2u64) is .Err(hr) { return hr }
+    }
+    if old_sk != 0u64 {
+        let .Some(len) = list_task_extent_ul(old_sk) else { return E_INVALIDARG }
+        if spans_overlap(old_sk, len, pali, AUTOLISTINIT_SIZE)
+            || overlaps_com_header(old_sk, len, ptvd)
+            || overlaps_com_header(old_sk, len, psi)
+            || overlaps_com_header(old_sk, len, old_sd)
+            || old_sk == old_sc
+        { return E_INVALIDARG }
+    }
+    if old_sc != 0u64 {
+        let .Some(len) = list_task_extent_ul(old_sc) else { return E_INVALIDARG }
+        if spans_overlap(old_sc, len, pali, AUTOLISTINIT_SIZE)
+            || overlaps_com_header(old_sc, len, ptvd)
+            || overlaps_com_header(old_sc, len, psi)
+            || overlaps_com_header(old_sc, len, old_sd)
+            || old_sk == old_sc
+        { return E_INVALIDARG }
+    }
+    port_guest_mem.GuestMemSys.wr_u64(pali + ALI_OFF_SORT_COLS, 0u64)
+    port_guest_mem.GuestMemSys.wr_u32(pali + ALI_OFF_SORT_COUNT, 0u32)
+    port_guest_mem.GuestMemSys.wr_u64(pali + ALI_OFF_STACK_KEYS, 0u64)
+    port_guest_mem.GuestMemSys.wr_u32(pali + ALI_OFF_STACK_COUNT, 0u32)
+    port_guest_mem.GuestMemSys.wr_u64(pali + ALI_OFF_STACK_DATA, 0u64)
+    if old_sk != 0u64 { list_task_free_ul(old_sk) }
+    if old_sc != 0u64 {
+        if !list_task_owns_ul(old_sc) {
+            let _ = list_com_release_checked_ul(old_sd)
+            return E_INVALIDARG
+        }
+        list_task_free_ul(old_sc)
+    }
+    if list_com_release_checked_ul(old_sd) is .Err(hr) { return hr }
+    let pend_sd: u64 = 0u64
+    let pend_sk: u64 = 0u64
+    let pend_sc: u64 = 0u64
+    let _ = guest_zero(sc, PROPERTY_KEY_SIZE)
+    let hr_stack = match list_invoke_com_hr_ul(ptvd, 19u64, [sc]) { .Ok(h) => h, .Err(h) => return list_rollback_ul(pend_sd, pend_sk, pend_sc, h) }
+    let stack_pk = guest_read_pkey_raw(sc)
+    if list_ensure_pali_writable_ul(pali) is .Err(hr) { return list_rollback_ul(pend_sd, pend_sk, pend_sc, hr) }
+    if hr_stack >= 0i32 {
+        guest_write_guid_raw(sc, IID_IUNKNOWN)
+        port_guest_mem.GuestMemSys.wr_u64(sc + 16u64, 0u64)
+        let hr_cat = match list_invoke_com_hr_ul(ptvd, 21u64, [sc, sc + 16u64]) { .Ok(h) => h, .Err(h) => return list_rollback_ul(pend_sd, pend_sk, pend_sc, h) }
+        let cat_raw = port_guest_mem.GuestMemSys.rd_u64(sc + 16u64)
+        if hr_cat >= 0i32 && cat_raw != 0u64 {
+            if overlaps_com_header(pali, AUTOLISTINIT_SIZE, cat_raw) { return list_rollback_ul(pend_sd, pend_sk, pend_sc, E_INVALIDARG) }
+            if validate_com_method(cat_raw, 2u64) is .Err(hr) { return list_rollback_ul(pend_sd, pend_sk, pend_sc, hr) }
+            pend_sd = cat_raw
+        }
+        if list_ensure_pali_writable_ul(pali) is .Err(hr) { return list_rollback_ul(pend_sd, pend_sk, pend_sc, hr) }
+        let dup = list_task_alloc_ul(PROPERTY_KEY_SIZE)
+        if dup == 0u64 { return list_rollback_ul(pend_sd, pend_sk, pend_sc, E_OUTOFMEMORY) }
+        guest_write_pkey_raw(dup, stack_pk)
+        pend_sk = dup
+    }
+    let sort_bytes = LIST_MAX_SORT_COLUMNS * SORT_COLUMN_SIZE
+    let _ = guest_zero(sc, sort_bytes + 8u64)
+    let hr_sort = match list_invoke_com_hr_ul(ptvd, 8u64, [sc, LIST_MAX_SORT_COLUMNS, sc + sort_bytes]) { .Ok(h) => h, .Err(h) => return list_rollback_ul(pend_sd, pend_sk, pend_sc, h) }
+    let sort_count = port_guest_mem.GuestMemSys.rd_u32(sc + sort_bytes)
+    if list_ensure_pali_writable_ul(pali) is .Err(hr) { return list_rollback_ul(pend_sd, pend_sk, pend_sc, hr) }
+    let final_sort_count: u32 = 0u32
+    if hr_sort >= 0i32 {
+        if sort_count.to_u64() > LIST_MAX_SORT_COLUMNS { return list_rollback_ul(pend_sd, pend_sk, pend_sc, E_INVALIDARG) }
+        final_sort_count = sort_count
+        if sort_count > 0u32 {
+            let need = sort_count.to_u64() * SORT_COLUMN_SIZE
+            let dup = list_task_alloc_ul(need)
+            if dup == 0u64 { return list_rollback_ul(pend_sd, pend_sk, pend_sc, E_OUTOFMEMORY) }
+            for i in 0u64..need { port_guest_mem.GuestMemSys.wr_u8(dup + i, port_guest_mem.GuestMemSys.rd_u8(sc + i)) }
+            pend_sc = dup
+        }
+    }
+    port_guest_mem.GuestMemSys.wr_u32(sc, 0u32)
+    port_guest_mem.GuestMemSys.wr_u32(sc + 4u64, 0u32)
+    let hr_ff = match list_invoke_com_hr_ul(ptvd, 7u64, [sc, sc + 4u64]) { .Ok(h) => h, .Err(h) => return list_rollback_ul(pend_sd, pend_sk, pend_sc, h) }
+    let ff_mask = port_guest_mem.GuestMemSys.rd_u32(sc)
+    let ff_flags = port_guest_mem.GuestMemSys.rd_u32(sc + 4u64)
+    if list_ensure_pali_writable_ul(pali) is .Err(hr) { return list_rollback_ul(pend_sd, pend_sk, pend_sc, hr) }
+    if port_guest_mem.GuestMemSys.rd_u64(pali + ALI_OFF_STACK_KEYS) != 0u64
+        || port_guest_mem.GuestMemSys.rd_u64(pali + ALI_OFF_STACK_DATA) != 0u64
+        || port_guest_mem.GuestMemSys.rd_u64(pali + ALI_OFF_SORT_COLS) != 0u64
+    { return list_rollback_ul(pend_sd, pend_sk, pend_sc, E_FAIL) }
+    port_guest_mem.GuestMemSys.wr_u32(pali + ALI_OFF_ICON_SIZE, icon_size)
+    port_guest_mem.GuestMemSys.wr_u32(pali + ALI_OFF_VIEW_MODE, view_mode)
+    guest_write_pkey_raw(pali + ALI_OFF_GROUP_BY, group_pk)
+    port_guest_mem.GuestMemSys.wr_u32(pali + ALI_OFF_GROUP_ASC, group_asc)
+    if pend_sk != 0u64 {
+        port_guest_mem.GuestMemSys.wr_u32(pali + ALI_OFF_STACK_ICON_SIZE, icon_size)
+        port_guest_mem.GuestMemSys.wr_u32(pali + ALI_OFF_STACK_VIEW_MODE, view_mode)
+    }
+    if hr_ff >= 0i32 {
+        let cur = port_guest_mem.GuestMemSys.rd_u32(pali + ALI_OFF_FOLDER_FLAGS)
+        let inv = ff_mask ^ 0xFFFF_FFFFu32
+        port_guest_mem.GuestMemSys.wr_u32(pali + ALI_OFF_FOLDER_FLAGS, (cur & inv) | (ff_flags & ff_mask))
+    }
+    port_guest_mem.GuestMemSys.wr_u64(pali + ALI_OFF_STACK_DATA, pend_sd)
+    port_guest_mem.GuestMemSys.wr_u64(pali + ALI_OFF_STACK_KEYS, pend_sk)
+    port_guest_mem.GuestMemSys.wr_u32(pali + ALI_OFF_STACK_COUNT, if pend_sk != 0u64 { 1u32 } else { 0u32 })
+    port_guest_mem.GuestMemSys.wr_u64(pali + ALI_OFF_SORT_COLS, pend_sc)
+    port_guest_mem.GuestMemSys.wr_u32(pali + ALI_OFF_SORT_COUNT, final_sort_count)
+    S_OK
+}
+
+priv fn update_auto_list_init_ul(ptvd: u64, psi: u64, pali: u64) -> WinStorageEUnlockedResult needs {
+    port_guest_mem.GuestMemSys, WinStorageEHost, WinStorageEStateLease
+} {
+    if list_ensure_pali_writable_ul(pali) is .Err(hr) { return .Handled(hresult_to_rax(hr)) }
+    if ptvd == 0u64
+        || overlaps_com_header(pali, AUTOLISTINIT_SIZE, ptvd)
+        || overlaps_com_header(pali, AUTOLISTINIT_SIZE, psi)
+    { return .Handled(hresult_to_rax(E_POINTER)) }
+    if validate_com_method(ptvd, 6u64) is .Err(hr) { return .Handled(hresult_to_rax(hr)) }
+    if psi != 0u64 {
+        if validate_com_method(psi, 3u64) is .Err(hr) { return .Handled(hresult_to_rax(hr)) }
+    }
+    let .Some(st) = WinStorageEStateLease.take() else { return .StateUnavailable }
+    if st.destroyed {
+        WinStorageEStateLease.put(move st)
+        return .Fallback
+    }
+    let entered = list_enter(mut st, pali)
+    WinStorageEStateLease.put(move st)
+    if !entered { return .Handled(hresult_to_rax(E_FAIL)) }
+    let hr = update_auto_list_init_body_ul(ptvd, psi, pali)
+    if WinStorageEStateLease.take() is .Some(st2) {
+        if !st2.destroyed { list_leave(mut st2) }
+        WinStorageEStateLease.put(move st2)
+    }
+    .Handled(hresult_to_rax(hr))
+}

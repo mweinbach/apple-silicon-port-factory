@@ -180,12 +180,166 @@ priv fn store_release_unlocked(
     .Handled(res_u32(0u32))
 }
 
-/// Dispatch `IPropertyStore` (and sibling face) `QueryInterface` and `Release`
-/// thunks without holding the `PropsysCoreState` slot across FTM calls.
+priv fn alloc_temp_unlocked(bytes: u64) -> Option<u64> needs { port_guest_mem.GuestMemSys, PropsysCoreStateLease } {
+    let .Some(s) = PropsysCoreStateLease.take() else { return .None }
+    let p = alloc_temp(mut s, bytes)
+    PropsysCoreStateLease.put(move s)
+    .Some(p)
+}
+
+priv fn free_temp_unlocked(ptr: u64) needs { port_guest_mem.GuestMemSys, PropsysCoreStateLease } {
+    if ptr == 0u64 { return }
+    if PropsysCoreStateLease.take() is .Some(s) {
+        free_temp(mut s, ptr)
+        PropsysCoreStateLease.put(move s)
+    }
+}
+
+priv fn com_qi_guid_unlocked(
+    obj_va: u64,
+    iid: port_bytes.Guid,
+) -> Option<(i32, u64)> needs { port_guest_mem.GuestMemSys, PropsysCoreHost, PropsysCoreStateLease } {
+    if obj_va == 0u64 { return .Some((E_POINTER, 0u64)) }
+    let tmp = alloc_temp_unlocked(24u64)?
+    if tmp == 0u64 { return .Some((E_OUTOFMEMORY, 0u64)) }
+    write_guid(tmp, iid)
+    let _ = guest_wr_u64(tmp + 16u64, 0u64)
+    let hr = match com_call_raw_unlocked(obj_va, 0u64, tmp, tmp + 16u64) {
+        .Some(v) => low_i32(v)
+        .None => E_NOINTERFACE
+    }
+    let ptr = guest_rd_u64(tmp + 16u64) ?? 0u64
+    free_temp_unlocked(tmp)
+    .Some((hr, if hr >= 0i32 { ptr } else { 0u64 }))
+}
+
+priv fn ps_create_store_from_obj_unlocked(
+    obj_va: u64,
+    access: u32,
+    riid_va: u64,
+    ret_va: u64,
+) -> Option<i32> needs { port_guest_mem.GuestMemSys, PropsysCoreHost, PropsysCoreStateLease } {
+    write_null_out(ret_va)
+    if obj_va == 0u64 || ret_va == 0u64 || riid_va == 0u64 { return .Some(E_POINTER) }
+    let (qhr, qptr) = com_qi_guid_unlocked(obj_va, IID_IPROPERTYSTORE)?
+    if qhr >= 0i32 {
+        if qptr == 0u64 { return .Some(E_NOINTERFACE) }
+        let hr = if read_guid(riid_va) == .Some(IID_IUNKNOWN) {
+            PropsysCoreHost.ps_create_adapter_from_property_store(qptr, riid_va, ret_va)
+        } else {
+            match com_call_raw_unlocked(qptr, 0u64, riid_va, ret_va) {
+                .Some(v) => low_i32(v)
+                .None => E_NOINTERFACE
+            }
+        }
+        com_release_unlocked(qptr)
+        return .Some(hr)
+    }
+    if qhr != E_NOINTERFACE { return .Some(qhr) }
+    let (q2hr, q2ptr) = com_qi_guid_unlocked(obj_va, IID_IPROPERTYSETSTORAGE)?
+    if q2hr < 0i32 { return .Some(q2hr) }
+    if q2ptr == 0u64 { return .Some(E_NOINTERFACE) }
+    let hr = PropsysCoreHost.ps_create_property_store_from_property_set_storage(q2ptr, access, riid_va, ret_va)
+    com_release_unlocked(q2ptr)
+    .Some(hr)
+}
+
+priv fn ord413_unlocked(
+    punk_va: u64,
+    grf_mode: u32,
+    riid_va: u64,
+    ppv_va: u64,
+) -> PropsysCoreUnlockedResult needs { port_guest_mem.GuestMemSys, PropsysCoreHost, PropsysCoreStateLease } {
+    if !mem_writable(ppv_va, 8u64) { return .Handled(res_hr(E_POINTER)) }
+    write_null_out(ppv_va)
+    if !com_has_slot(punk_va, 0u64) { return .Handled(res_hr(E_POINTER)) }
+    if !mem_readable(riid_va, 16u64) { return .Handled(res_hr(E_INVALIDARG)) }
+    let .Some(tmp) = alloc_temp_unlocked(24u64) else { return .StateUnavailable }
+    if tmp == 0u64 { return .Handled(res_hr(E_OUTOFMEMORY)) }
+    write_guid(tmp, IID_IPROPERTYSTORE)
+    let hr_opt = ps_create_store_from_obj_unlocked(punk_va, grf_mode, tmp, tmp + 16u64)
+    let store_va = guest_rd_u64(tmp + 16u64) ?? 0u64
+    free_temp_unlocked(tmp)
+    let .Some(hr) = hr_opt else { return .StateUnavailable }
+    if hr < 0i32 { return .Handled(res_hr(hr)) }
+    let ahr = PropsysCoreHost.ps_create_adapter_from_property_store(store_va, riid_va, ppv_va)
+    com_release_unlocked(store_va)
+    .Handled(res_hr(ahr))
+}
+
+priv fn ord414_unlocked(
+    prgpunk_va: u64,
+    c_objects: u32,
+    grf_mode: u32,
+    riid_va: u64,
+    ppv_va: u64,
+) -> PropsysCoreUnlockedResult needs { port_guest_mem.GuestMemSys, PropsysCoreHost, PropsysCoreStateLease } {
+    if !mem_writable(ppv_va, 8u64) { return .Handled(res_hr(E_POINTER)) }
+    write_null_out(ppv_va)
+    if c_objects == 0u32 { return .Handled(res_hr(E_FAIL)) }
+    if c_objects.to_u64() > RETAIL_MAX_KEY_STORE { return .Handled(res_hr(E_OUTOFMEMORY)) }
+    if !mem_readable(riid_va, 16u64) { return .Handled(res_hr(E_INVALIDARG)) }
+    let .Some(bytes) = checked_mul64(c_objects.to_u64(), 8u64) else { return .Handled(res_hr(E_INVALIDARG)) }
+    if !mem_readable(prgpunk_va, bytes) { return .Handled(res_hr(E_POINTER)) }
+    let .Some(tmp) = alloc_temp_unlocked(24u64) else { return .StateUnavailable }
+    if tmp == 0u64 { return .Handled(res_hr(E_OUTOFMEMORY)) }
+    write_guid(tmp, IID_IPROPERTYSTORE)
+    let hr_opt: Option<i32> = if c_objects == 1u32 {
+        let punk0 = guest_rd_u64(prgpunk_va) ?? 0u64
+        ps_create_store_from_obj_unlocked(punk0, grf_mode, tmp, tmp + 16u64)
+    } else if (grf_mode & STGM_READWRITE_BIT) != 0u32 {
+        .Some(STG_E_ACCESSDENIED)
+    } else {
+        match alloc_temp_unlocked(bytes) {
+            .None => .None
+            .Some(0u64) => .Some(E_OUTOFMEMORY)
+            .Some(arr_tmp) => {
+                let valid = for i in 0u64..c_objects.to_u64() {
+                    let obj = guest_rd_u64(prgpunk_va + i * 8u64) ?? 0u64
+                    if !com_has_slot(obj, 0u64) { break false }
+                    let _ = guest_wr_u64(arr_tmp + i * 8u64, obj)
+                } else {
+                    true
+                }
+                let mhr = if valid {
+                    PropsysCoreHost.ps_create_multiplex_property_store(arr_tmp, c_objects, tmp, tmp + 16u64)
+                } else {
+                    E_POINTER
+                }
+                free_temp_unlocked(arr_tmp)
+                .Some(mhr)
+            }
+        }
+    }
+    let store_va = guest_rd_u64(tmp + 16u64) ?? 0u64
+    free_temp_unlocked(tmp)
+    let .Some(hr) = hr_opt else { return .StateUnavailable }
+    if hr < 0i32 { return .Handled(res_hr(hr)) }
+    let ahr = PropsysCoreHost.ps_create_adapter_from_property_store(store_va, riid_va, ppv_va)
+    com_release_unlocked(store_va)
+    .Handled(res_hr(ahr))
+}
+
+/// Dispatch `IPropertyStore` `QueryInterface`/`Release` thunks and re-entrant
+/// `propsys.dll` exports (`PSCreatePropertyStoreFromObject`, `#413`, `#414`,
+/// `#417`) without holding the `PropsysCoreState` slot across cross-slice or
+/// FTM calls.
 pub fn try_dispatch_unlocked(
     va: u64,
     a: Win64Args,
 ) -> PropsysCoreUnlockedResult needs { port_guest_mem.GuestMemSys, PropsysCoreHost, PropsysCoreStateLease } {
+    if export_id_from_va(DISPATCH_BASE, DISPATCH_STRIDE, va) is .Some(id) {
+        return match id {
+            27u32 => match ps_create_store_from_obj_unlocked(a.rcx, low_u32(a.rdx), a.r8, a.r9) {
+                .Some(hr) => .Handled(res_hr(hr))
+                .None => .StateUnavailable
+            }
+            103u32 => ord413_unlocked(a.rcx, low_u32(a.rdx), a.r8, a.r9)
+            104u32 => ord414_unlocked(a.rcx, low_u32(a.rdx), low_u32(a.r8), a.r9, a.arg(4u64))
+            105u32 => .Handled(res_hr(propsys_ordinal_417(a.rcx, low_u32(a.rdx), a.arg(6u64), a.arg(7u64))))
+            _ => .Fallback
+        }
+    }
     if !is_vthunk_va(va) { return .Fallback }
     let tid = ((va - VTHUNK_BASE) / DISPATCH_STRIDE).to_u32()
     match tid {

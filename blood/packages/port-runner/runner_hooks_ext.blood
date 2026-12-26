@@ -3,8 +3,8 @@
 /// leaf `win32-*` packages to `port-runner` state.
 ///
 /// Lock discipline:
-/// - `RunnerGlobalMemHook` acquires `SLOT_K32 -> SLOT_NT` (only used when
-///   `SLOT_COM` is held or standalone).
+/// - `RunnerGlobalMemHook` acquires `SLOT_K32 -> SLOT_NT` or leaf `SLOT_REG`
+///   (only used when `SLOT_COM` is held or standalone).
 /// - `RunnerWs2IocpHook` and `RunnerWs2FileReadHook` run under `SLOT_WS2` and
 ///   only acquire `SLOT_K32 -> SLOT_NT` (`SLOT_WS2 -> SLOT_K32 -> SLOT_NT`).
 /// - `RunnerIocpExternalHandleHook` NEVER acquires `SLOT_WS2`; callers probe
@@ -85,6 +85,35 @@ priv layer RunnerGlobalMemHook(
         put_slot_with(h, SLOT_NT, move nt) { ri_h, sg_h => put_slot_staged(ri_h.nt, sg_h) }
         put_slot_with(h, SLOT_K32, move k32) { ri_h, sg_h => put_slot_staged(ri_h.k32, sg_h) }
         rem == 0u64
+    }
+
+    fn read_user_shell_folder(name: str) -> Option<str> {
+        if name.is_empty() || name.len() > 120u64 { return .None }
+        let prev_err = win32_rt_base.tls_get_last_error()
+        defer win32_rt_base.tls_set_last_error(prev_err)
+        let page = acquire_burst_page(h)?
+        defer release_burst_page(h, page)
+        if page.1 < 4096u64 { return .None }
+        let sub_va = page.0
+        let val_va = page.0 + 256u64
+        let cb_va = page.0 + 512u64
+        let out_va = page.0 + 520u64
+        let sub = "Software\\Microsoft\\Windows\\CurrentVersion\\Explorer\\User Shell Folders"
+        if (try win32_rt_base.write_wstr_u16(sub_va, 128u64, sub)).is_err() { return .None }
+        if (try win32_rt_base.write_wstr_u16(val_va, 128u64, name)).is_err() { return .None }
+        port_guest_mem.GuestMemSys.wr_u32(cb_va, 2048u32)
+        let .Some(reg) = std.sync.Shared.with(h.inner) { ri_h => take_slot_mt(h, SLOT_REG, ri_h.reg_state) } else {
+            return .None
+        }
+        // `RRF_RT_REG_SZ` (`2`): `reg_get_value_w` auto-expands `REG_EXPAND_SZ` first.
+        let rc = win32_registry.reg_get_value_w(
+            reg, 0x8000_0001u64, sub_va, val_va, 0x0000_0002u32, 0u64, out_va, cb_va,
+        )
+        put_slot_with(h, SLOT_REG, move reg) { ri_h, sg_h => put_slot_staged(ri_h.reg_state, sg_h) }
+        if rc != 0u32 { return .None }
+        let bytes = port_guest_mem.GuestMemSys.rd_u32(cb_va).to_u64()
+        if bytes < 2u64 || bytes > 2048u64 { return .None }
+        (try win32_rt_base.read_wstr_u16_lossy(out_va, bytes / 2u64)).ok()
     }
 }
 

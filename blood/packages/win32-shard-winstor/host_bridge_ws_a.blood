@@ -290,31 +290,8 @@ priv layer WaveWinstorageAHost(
         }
     }
 
-    fn shell_set_user_location(csidl: Option<u8>, guid_str: Option<str>, token: u64, val: str, _dont_unexpand: bool) -> win32_winstorage_a.HostI32Result {
-        let vva = ws_stage_u16z(val)
-        if vva == 0u64 { return .Unavailable }
-        defer ws_scratch_free(vva)
-        if guid_str is .Some(gs) {
-            let gsva = ws_stage_u16z(gs)
-            let gva = ws_scratch_alloc(16u64)
-            defer { ws_scratch_free(gsva); ws_scratch_free(gva) }
-            if gsva == 0u64 || gva == 0u64 { return .Unavailable }
-            if ws_call_export("ole32.dll", "CLSIDFromString", [gsva, gva]) is .Some(phr) {
-                if ws_i32(phr) < 0i32 { return .Handled(ws_i32(phr)) }
-                return match ws_call_export("shell32.dll", "SHSetKnownFolderPath", [gva, 0u64, token, vva]) {
-                    .Some(hr_u) => .Handled(ws_i32(hr_u))
-                    .None => .Unavailable
-                }
-            }
-            return .Unavailable
-        }
-        if csidl is .Some(c) {
-            return match ws_call_export("shell32.dll", "SHSetFolderPathW", [c.to_u64(), token, 0u64, vva]) {
-                .Some(hr_u) => .Handled(ws_i32(hr_u))
-                .None => .Unavailable
-            }
-        }
-        .Unavailable
+    fn shell_set_user_location(csidl: Option<u8>, guid_str: Option<str>, token: u64, val: str, dont_unexpand: bool) -> win32_winstorage_a.HostI32Result {
+        .Handled(ws_redir_set_user_location(csidl, guid_str, token, val, dont_unexpand))
     }
 
     fn shell_child_ui_object(folder: u64, child_pidl_va: u64, iid: port_bytes.Guid) -> win32_winstorage_a.HostI32PtrResult {

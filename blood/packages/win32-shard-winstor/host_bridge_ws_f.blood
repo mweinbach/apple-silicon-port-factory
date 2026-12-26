@@ -313,6 +313,13 @@ priv layer WaveWinStorageFHost(
     }
 
     fn sh_get_folder_path_and_sub_dir_w(csidl: u32, flags: u32, sub_dir: str) -> Result<str, i32> {
+        if flags == 0u32 && csidl <= 0xFFFFu32 {
+            match ws_redir_lookup_csidl((csidl & 0xFFu32).to_u8(), csidl, sub_dir) {
+                .Ok(.Some(p)) => return .Ok(move p)
+                .Err(hr) => return .Err(hr)
+                .Ok(.None) => {}
+            }
+        }
         let sva = if sub_dir.is_empty() { 0u64 } else { ws_stage_u16z(sub_dir) }
         let bva = ws_scratch_alloc(520u64)
         defer { ws_scratch_free(sva); ws_scratch_free(bva) }
@@ -367,8 +374,8 @@ priv layer WaveWinStorageFHost(
         if ova == 0u64 { return (WS_E_OUTOFMEMORY, -1i32) }
         defer ws_scratch_free(ova)
         ws_wr_u32(ova, (-1i32).cast_unsigned())
-        let a: [u64; 8] = [0u64, psf_va, pidl_va, flags.to_u64(), 0u64, 0u64, 0u64, ova]
-        let .Some(hr_u) = ws_call_export("shell32.dll", "SHMapIDListToImageListIndexAsync", a) else {
+        let a: [u64; 9] = [0u64, psf_va, pidl_va, flags.to_u64(), 0u64, 0u64, 0u64, ova, 0u64]
+        let .Some(hr_u) = ws_call_export_ord("shell32.dll", 148u16, a) else {
             return (WS_E_NOTIMPL, -1i32)
         }
         (ws_i32(hr_u), ws_rd_u32(ova).cast_signed())

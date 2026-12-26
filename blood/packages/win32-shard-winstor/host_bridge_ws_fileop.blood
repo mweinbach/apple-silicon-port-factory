@@ -1,0 +1,476 @@
+// SPDX-License-Identifier: MIT OR Apache-2.0
+// Clean-room `SHFileOperationW` bridge for `win32_shard_winstor`
+// (`STORAGE_SHFileOperation` / `SHFileOperationWithAdditionalFlags`), matching
+// Microsoft SDK `SHFILEOPSTRUCTW` / `SHNAMEMAPPINGW` layout and
+// `crates/win32-rt/src/misc/shell32.rs` + `wine_mappings.rs`.
+
+/// Local VFS `SHFileOperationW` and `SHFreeNameMappings` bridge used by
+/// `WaveWinstorageDHost` (`win32_shard_winstor`).
+///
+/// NOTE: When `FOF_WANTMAPPINGHANDLE` returns a `comctl32.dll!DSA_Create`
+/// handle containing 24-byte `SHNAMEMAPPINGW` entries (`old_ptr`, `new_ptr`,
+/// `old_chars`, `new_chars`), `ws_sh_free_name_mappings` destroys tracked
+/// handles via `WS_KIND_W25_NAME_MAP` (`0x2509_0005`). Direct guest calls to
+/// off-limits `shell32.dll!SHFreeNameMappings` ignore handles outside
+/// `win32-shell32-core`'s own map, leaving the `HDSA` until runner teardown.
+namespace win32_shard_winstor
+
+priv const WS_KIND_W25_NAME_MAP: u64 = 0x2509_0005u64
+priv const WS_FO_MOVE: u32 = 1u32
+priv const WS_FO_COPY: u32 = 2u32
+priv const WS_FO_DELETE: u32 = 3u32
+priv const WS_FO_RENAME: u32 = 4u32
+
+priv const WS_FOF_MULTIDESTFILES: u16 = 0x0001u16
+priv const WS_FOF_SILENT: u16 = 0x0004u16
+priv const WS_FOF_RENAMEONCOLLISION: u16 = 0x0008u16
+priv const WS_FOF_WANTMAPPINGHANDLE: u16 = 0x0020u16
+priv const WS_FOF_ALLOWUNDO: u16 = 0x0040u16
+priv const WS_FOF_FILESONLY: u16 = 0x0080u16
+priv const WS_FOF_SIMPLEPROGRESS: u16 = 0x0100u16
+priv const WS_FOF_NORECURSION: u16 = 0x1000u16
+priv const WS_FOF_NOCOPYSECURITYATTRIBS: u16 = 0x0800u16
+priv const WS_FOF_WANTNUKEWARNING: u16 = 0x4000u16
+
+priv const WS_DE_OPCANCELLED: i32 = 0x75i32
+priv const WS_ERR_NOACCESS_U32: u32 = 998u32
+priv const WS_FO_STRUCT_BYTES: u64 = 56u64
+priv const WS_FO_MAX_UNITS: u64 = 65_536u64
+priv const WS_FO_MAX_ITEMS: u64 = 4096u64
+priv const WS_FO_MAX_DEPTH: u32 = 32u32
+priv const WS_FO_MAX_COLLISION: u32 = 1024u32
+
+priv fn ws_fo_read_zz(addr: u64) -> Result<Vec<str>, u32> needs {
+    port_guest_mem.GuestMemSys, port_wave_abi.WaveHostSys
+} {
+    if addr == 0u64 { return .Ok([]) }
+    let out: Vec<str> = []
+    let pos = 0u64
+    while pos < WS_FO_MAX_UNITS {
+        let cur = addr + pos * 2u64
+        if !ws_probe(cur, 2u64, false) { return .Err(WS_ERR_NOACCESS_U32) }
+        if ws_rd_u16(cur) == 0u16 { return .Ok(move out) }
+        let start = pos
+        while pos < WS_FO_MAX_UNITS {
+            let p = addr + pos * 2u64
+            if !ws_probe(p, 2u64, false) { return .Err(WS_ERR_NOACCESS_U32) }
+            if ws_rd_u16(p) == 0u16 { break }
+            pos += 1u64
+        }
+        if pos >= WS_FO_MAX_UNITS { return .Err(WS_ERR_INVALID_PARAM) }
+        let seg_len = pos - start
+        let s = (try win32_rt_base.read_wstr_u16_lossy(addr + start * 2u64, seg_len + 1u64)).ok() ?? ""
+        if !s.is_empty() {
+            if out.len() >= WS_FO_MAX_ITEMS { return .Err(WS_ERR_NOT_ENOUGH_MEM) }
+            out.push(move s)
+        }
+        pos += 1u64
+    }
+    .Err(WS_ERR_INVALID_PARAM)
+}
+
+priv fn ws_fo_has_wildcard(s: str) -> bool {
+    s.contains("*") || s.contains("?")
+}
+
+priv fn ws_fo_basename(p: str) -> Option<str> {
+    let end = p.len()
+    while end > 0u64 && (p.byte(end - 1u64) == 92u8 || p.byte(end - 1u64) == 47u8) { end -= 1u64 }
+    if end == 0u64 { return .None }
+    let start = end
+    while start > 0u64 && p.byte(start - 1u64) != 92u8 && p.byte(start - 1u64) != 47u8 { start -= 1u64 }
+    if start >= end { .None } else { .Some(p[start..end].clone()) }
+}
+
+priv fn ws_fo_is_dot(name: str) -> bool {
+    name == "." || name == ".."
+}
+
+priv fn ws_fo_expand_source(spec: str, files_only: bool) -> Result<Vec<str>, u32> needs {
+    port_guest_mem.GuestMemSys, port_wave_abi.WaveHostSys
+} {
+    if !ws_fo_has_wildcard(spec) {
+        let .Ok(attrs) = ws_get_file_attrs(spec) else { return .Err(WS_ERR_FILE_NOT_FOUND) }
+        if files_only && (attrs & WS_ATTR_DIR) != 0u32 { return .Ok([]) }
+        return .Ok([spec.clone()])
+    }
+    let dir = match ws_parent_dir_win(spec) {
+        .Some(d) => d
+        .None => return .Err(WS_ERR_PATH_NOT_FOUND)
+    }
+    let found = match ws_find_files(spec, WS_FO_MAX_ITEMS) {
+        .Ok(v) => move v
+        .Err(e) if e == WS_ERR_FILE_NOT_FOUND || e == WS_ERR_NO_MORE_FILES => return .Ok([])
+        .Err(e) => return .Err(e)
+    }
+    let out: Vec<str> = []
+    for i in 0u64..found.len() {
+        let attrs = found[i].1
+        let leaf = ws_units_to_str(found[i].0.view_of())
+        if leaf.is_empty() || ws_fo_is_dot(leaf) { continue }
+        if files_only && (attrs & WS_ATTR_DIR) != 0u32 { continue }
+        out.push(ws_join_win(dir, leaf))
+    }
+    .Ok(move out)
+}
+
+priv fn ws_fo_copy_file(src: str, dst: str, fail_if_exists: bool) -> u32 needs {
+    port_guest_mem.GuestMemSys, port_wave_abi.WaveHostSys
+} {
+    let sva = ws_stage_u16z(src)
+    let dva = ws_stage_u16z(dst)
+    defer { ws_scratch_free(sva); ws_scratch_free(dva) }
+    if sva == 0u64 || dva == 0u64 { return WS_ERR_NOT_ENOUGH_MEM }
+    let flag = if fail_if_exists { 1u64 } else { 0u64 }
+    let (rc, rep) = ws_call_export_rep("kernel32.dll", "CopyFileW", [sva, dva, flag])
+    if rc != port_wave_abi.WAVE_HOST_OK { return WS_ERR_CALL_NOT_IMPL }
+    if ws_u32(rep.r0) != 0u32 {
+        WS_ERR_SUCCESS
+    } else if rep.win32_err != 0u32 {
+        rep.win32_err
+    } else {
+        WS_ERR_ACCESS_DENIED
+    }
+}
+
+priv fn ws_fo_copy_entry(src: str, dst: str, no_rec: bool, files_only: bool, depth: u32) -> u32 needs {
+    port_guest_mem.GuestMemSys, port_wave_abi.WaveHostSys
+} {
+    if depth > WS_FO_MAX_DEPTH { return WS_ERR_ACCESS_DENIED }
+    if ws_vfs_is_protected(dst) { return WS_ERR_ACCESS_DENIED }
+    let attrs = match ws_get_file_attrs(src) {
+        .Ok(a) => a
+        .Err(e) => return e
+    }
+    if (attrs & WS_ATTR_REPARSE) != 0u32 { return WS_ERR_ACCESS_DENIED }
+    if (attrs & WS_ATTR_DIR) != 0u32 {
+        if files_only { return WS_ERR_SUCCESS }
+        let mk = ws_create_dir_all(dst)
+        if mk != WS_ERR_SUCCESS { return mk }
+        if no_rec { return WS_ERR_SUCCESS }
+        let children = match ws_find_files(ws_join_win(src, "*"), WS_FO_MAX_ITEMS) {
+            .Ok(v) => move v
+            .Err(e) if e == WS_ERR_FILE_NOT_FOUND || e == WS_ERR_NO_MORE_FILES => return WS_ERR_SUCCESS
+            .Err(e) => return e
+        }
+        for i in 0u64..children.len() {
+            let leaf = ws_units_to_str(children[i].0.view_of())
+            if leaf.is_empty() || ws_fo_is_dot(leaf) { continue }
+            let rc = ws_fo_copy_entry(ws_join_win(src, leaf), ws_join_win(dst, leaf), false, false, depth + 1u32)
+            if rc != WS_ERR_SUCCESS { return rc }
+        }
+        return WS_ERR_SUCCESS
+    }
+    if ws_parent_dir_win(dst) is .Some(par) {
+        let _ = ws_create_dir_all(par)
+    }
+    ws_fo_copy_file(src, dst, false)
+}
+
+priv fn ws_fo_delete_entry(src: str, no_rec: bool, files_only: bool) -> u32 needs {
+    port_guest_mem.GuestMemSys, port_wave_abi.WaveHostSys
+} {
+    if ws_vfs_is_protected(src) { return WS_ERR_ACCESS_DENIED }
+    let attrs = match ws_get_file_attrs(src) {
+        .Ok(a) => a
+        .Err(e) => return e
+    }
+    if (attrs & WS_ATTR_DIR) != 0u32 {
+        if files_only { return WS_ERR_SUCCESS }
+        if no_rec { ws_remove_dir(src) } else { ws_remove_dir_all(src, WS_FO_MAX_DEPTH) }
+    } else {
+        ws_delete_file(src)
+    }
+}
+
+priv fn ws_fo_move_entry(src: str, dst: str, no_rec: bool, files_only: bool) -> u32 needs {
+    port_guest_mem.GuestMemSys, port_wave_abi.WaveHostSys
+} {
+    if ws_vfs_is_protected(src) || ws_vfs_is_protected(dst) { return WS_ERR_ACCESS_DENIED }
+    let attrs = match ws_get_file_attrs(src) {
+        .Ok(a) => a
+        .Err(e) => return e
+    }
+    if (attrs & WS_ATTR_REPARSE) != 0u32 { return WS_ERR_ACCESS_DENIED }
+    if (attrs & WS_ATTR_DIR) != 0u32 && files_only { return WS_ERR_SUCCESS }
+    if ws_parent_dir_win(dst) is .Some(par) {
+        let _ = ws_create_dir_all(par)
+    }
+    if ws_move_file_ex(src, dst, WS_MOVEFILE_REPLACE_EXISTING) == WS_ERR_SUCCESS {
+        return WS_ERR_SUCCESS
+    }
+    let crc = ws_fo_copy_entry(src, dst, no_rec, files_only, 0u32)
+    if crc != WS_ERR_SUCCESS { return crc }
+    ws_fo_delete_entry(src, no_rec, files_only)
+}
+
+priv fn ws_fo_split_stem_ext(leaf: str) -> (str, str) {
+    let dot: Option<u64> = .None
+    for i in 1u64..leaf.len() {
+        if leaf.byte(i) == 46u8 { dot = .Some(i) }
+    }
+    match dot {
+        .Some(d) => (leaf[0u64..d].clone(), leaf[d..leaf.len()].clone())
+        .None => (leaf.clone(), "")
+    }
+}
+
+priv fn ws_fo_pick_collision(target: str) -> Option<(str, bool)> needs {
+    port_guest_mem.GuestMemSys, port_wave_abi.WaveHostSys
+} {
+    if ws_get_file_attrs(target).is_err() { return .Some((target.clone(), false)) }
+    let dir = ws_parent_dir_win(target)?
+    let leaf = ws_fo_basename(target)?
+    let (stem, ext) = ws_fo_split_stem_ext(leaf)
+    for n in 2u32..=WS_FO_MAX_COLLISION {
+        let cand_leaf = "${stem} (${n})${ext}"
+        let cand = ws_join_win(dir, cand_leaf)
+        if ws_get_file_attrs(cand).is_err() {
+            return .Some((move cand, true))
+        }
+    }
+    .None
+}
+
+priv fn ws_fo_alloc_wstr(s: str) -> Option<(u64, i32)> needs {
+    port_guest_mem.GuestMemSys, port_wave_abi.WaveHostSys
+} {
+    let units = win32_rt_base.utf8_to_utf16_units(s)
+    let bytes = (units.len() + 1u64) * 2u64
+    let va = ws_local_alloc(0x40u32, bytes)?
+    if va == 0u64 { return .None }
+    for i in 0u64..units.len() { ws_wr_u16(va + i * 2u64, units[i]) }
+    ws_wr_u16(va + units.len() * 2u64, 0u16)
+    .Some((va, units.len().to_i32()))
+}
+
+priv fn ws_fo_free_strings(vas: [u64]) needs {
+    port_guest_mem.GuestMemSys, port_wave_abi.WaveHostSys
+} {
+    for i in 0u64..vas.len() {
+        if vas[i] != 0u64 { let _ = ws_local_free(vas[i]) }
+    }
+}
+
+priv fn ws_fo_build_dsa(pairs: [(str, str)]) -> Option<u64> needs {
+    port_guest_mem.GuestMemSys, port_wave_abi.WaveHostSys
+} {
+    if pairs.is_empty() { return .Some(0u64) }
+    let hdsa = ws_call_export("comctl32.dll", "DSA_Create", [24u64, 8u64]) ?? 0u64
+    if hdsa == 0u64 { return .None }
+    let item_va = ws_scratch_alloc(24u64)
+    if item_va == 0u64 {
+        let _ = ws_call_export("comctl32.dll", "DSA_Destroy", [hdsa])
+        return .None
+    }
+    defer ws_scratch_free(item_va)
+    let vas: Vec<u64> = []
+    for i in 0u64..pairs.len() {
+        let .Some((old_va, old_n)) = ws_fo_alloc_wstr(pairs[i].0) else {
+            ws_fo_free_strings(vas.view_of())
+            let _ = ws_call_export("comctl32.dll", "DSA_Destroy", [hdsa])
+            return .None
+        }
+        vas.push(old_va)
+        let .Some((new_va, new_n)) = ws_fo_alloc_wstr(pairs[i].1) else {
+            ws_fo_free_strings(vas.view_of())
+            let _ = ws_call_export("comctl32.dll", "DSA_Destroy", [hdsa])
+            return .None
+        }
+        vas.push(new_va)
+        ws_wr_u64(item_va, old_va)
+        ws_wr_u64(item_va + 8u64, new_va)
+        ws_wr_u32(item_va + 16u64, old_n.cast_unsigned())
+        ws_wr_u32(item_va + 20u64, new_n.cast_unsigned())
+        let idx = ws_i32(ws_call_export("comctl32.dll", "DSA_InsertItem", [hdsa, 0x7FFF_FFFFu64, item_va]) ?? 0xFFFF_FFFFu64)
+        if idx < 0i32 {
+            ws_fo_free_strings(vas.view_of())
+            let _ = ws_call_export("comctl32.dll", "DSA_Destroy", [hdsa])
+            return .None
+        }
+    }
+    let payload = std.bytes.Bytes.with_capacity(vas.len() * 8u64)
+    for i in 0u64..vas.len() { payload.push_u64_le(vas[i]) }
+    let raw = std.bytes.Bytes.into_vec(move payload)
+    let _ = ws_sh_reg(WS_KIND_W25_NAME_MAP, hdsa, vas.len(), 0u64, raw.view_of())
+    .Some(hdsa)
+}
+
+priv fn ws_fo_exec_collision_copy(from_list: [str], to_list: [str], flags: u16) -> (u32, u64) needs {
+    port_guest_mem.GuestMemSys, port_wave_abi.WaveHostSys
+} {
+    let bad = WS_FOF_ALLOWUNDO | WS_FOF_NOCOPYSECURITYATTRIBS | WS_FOF_WANTNUKEWARNING
+    if (flags & bad) != 0u16 || (flags & (WS_FOF_SIMPLEPROGRESS | WS_FOF_SILENT)) == WS_FOF_SIMPLEPROGRESS {
+        return (WS_ERR_NOT_SUPPORTED, 0u64)
+    }
+    if from_list.is_empty() || to_list.is_empty() { return (WS_ERR_INVALID_PARAM, 0u64) }
+    for i in 0u64..from_list.len() {
+        if ws_fo_has_wildcard(from_list[i]) { return (WS_ERR_NOT_SUPPORTED, 0u64) }
+    }
+    let multi = (flags & WS_FOF_MULTIDESTFILES) != 0u16 && to_list.len() == from_list.len()
+    let base_is_dir = !multi && (from_list.len() > 1u64 || match ws_get_file_attrs(to_list[0]) {
+        .Ok(a) => (a & WS_ATTR_DIR) != 0u32
+        .Err(_) => false
+    })
+    let want_map = (flags & WS_FOF_WANTMAPPINGHANDLE) != 0u16
+    let mapped: Vec<(str, str)> = []
+    for i in 0u64..from_list.len() {
+        let src = from_list[i]
+        let .Ok(sa) = ws_get_file_attrs(src) else { return (WS_ERR_FILE_NOT_FOUND, 0u64) }
+        if (sa & (WS_ATTR_DIR | WS_ATTR_REPARSE)) != 0u32 { return (WS_ERR_NOT_SUPPORTED, 0u64) }
+        let (dst, renamed) = if multi {
+            let .Some(r) = ws_fo_pick_collision(to_list[i]) else { return (WS_ERR_ALREADY_EXISTS, 0u64) }
+            move r
+        } else if base_is_dir {
+            let .Some(bn) = ws_fo_basename(src) else { return (WS_ERR_INVALID_PARAM, 0u64) }
+            let .Some(r) = ws_fo_pick_collision(ws_join_win(to_list[0], bn)) else { return (WS_ERR_ALREADY_EXISTS, 0u64) }
+            move r
+        } else {
+            let .Some(r) = ws_fo_pick_collision(to_list[0]) else { return (WS_ERR_ALREADY_EXISTS, 0u64) }
+            move r
+        }
+        if ws_vfs_is_protected(dst) { return (WS_ERR_ACCESS_DENIED, 0u64) }
+        if ws_parent_dir_win(dst) is .Some(par) { let _ = ws_create_dir_all(par) }
+        let crc = ws_fo_copy_file(src, dst, true)
+        if crc != WS_ERR_SUCCESS { return (crc, 0u64) }
+        if renamed && want_map { mapped.push((src.clone(), move dst)) }
+    }
+    if !want_map || mapped.is_empty() { return (WS_ERR_SUCCESS, 0u64) }
+    match ws_fo_build_dsa(mapped.view_of()) {
+        .Some(h) => (WS_ERR_SUCCESS, h)
+        .None => (WS_ERR_NOT_ENOUGH_MEM, 0u64)
+    }
+}
+
+priv fn ws_fo_transfer_one(src: str, dst: str, is_copy: bool, no_rec: bool, files_only: bool) -> u32 needs {
+    port_guest_mem.GuestMemSys, port_wave_abi.WaveHostSys
+} {
+    if is_copy {
+        ws_fo_copy_entry(src, dst, no_rec, files_only, 0u32)
+    } else {
+        ws_fo_move_entry(src, dst, no_rec, files_only)
+    }
+}
+
+priv fn ws_sh_file_operation_w(op_va: u64) -> i32 needs {
+    port_guest_mem.GuestMemSys, port_wave_abi.WaveHostSys
+} {
+    if op_va == 0u64 { return WS_ERR_INVALID_PARAM.cast_signed() }
+    if !ws_probe(op_va, WS_FO_STRUCT_BYTES, true) { return WS_ERR_NOACCESS_U32.cast_signed() }
+    let w_func = ws_rd_u32(op_va + 0x08u64)
+    let p_from = ws_rd_u64(op_va + 0x10u64)
+    let p_to = ws_rd_u64(op_va + 0x18u64)
+    let flags = ws_rd_u16(op_va + 0x20u64)
+    ws_wr_u32(op_va + 0x24u64, 0u32)
+    ws_wr_u64(op_va + 0x28u64, 0u64)
+    let from_list = match ws_fo_read_zz(p_from) {
+        .Ok(v) => move v
+        .Err(e) => { ws_wr_u32(op_va + 0x24u64, 1u32); return e.cast_signed() }
+    }
+    let to_list: Vec<str> = if w_func == WS_FO_DELETE {
+        []
+    } else {
+        match ws_fo_read_zz(p_to) {
+            .Ok(v) => move v
+            .Err(e) => { ws_wr_u32(op_va + 0x24u64, 1u32); return e.cast_signed() }
+        }
+    }
+    if (flags & WS_FOF_RENAMEONCOLLISION) != 0u16 {
+        if w_func != WS_FO_COPY { return WS_ERR_NOT_SUPPORTED.cast_signed() }
+        let (rc, hmap) = ws_fo_exec_collision_copy(from_list.view_of(), to_list.view_of(), flags)
+        if !ws_probe(op_va, WS_FO_STRUCT_BYTES, true) {
+            ws_sh_free_name_mappings(hmap)
+            return WS_ERR_NOACCESS_U32.cast_signed()
+        }
+        ws_wr_u64(op_va + 0x28u64, hmap)
+        ws_wr_u32(op_va + 0x24u64, if rc != WS_ERR_SUCCESS { 1u32 } else { 0u32 })
+        return rc.cast_signed()
+    }
+    if from_list.is_empty() { return WS_ERR_INVALID_PARAM.cast_signed() }
+    let files_only = (flags & WS_FOF_FILESONLY) != 0u16
+    let no_rec = (flags & WS_FOF_NORECURSION) != 0u16
+    let rc: i32 = if w_func == WS_FO_DELETE {
+        if (flags & WS_FOF_ALLOWUNDO) != 0u16 {
+            WS_DE_OPCANCELLED
+        } else {
+            let err = 0i32
+            for i in 0u64..from_list.len() {
+                let srcs = match ws_fo_expand_source(from_list[i], files_only) {
+                    .Ok(v) => move v
+                    .Err(e) => { err = e.cast_signed(); break }
+                }
+                for j in 0u64..srcs.len() {
+                    let dr = ws_fo_delete_entry(srcs[j], no_rec, files_only)
+                    if dr != WS_ERR_SUCCESS { err = dr.cast_signed(); break }
+                }
+                if err != 0i32 { break }
+            }
+            err
+        }
+    } else if w_func == WS_FO_RENAME {
+        if from_list.len() != 1u64 || to_list.len() != 1u64 {
+            WS_ERR_INVALID_PARAM.cast_signed()
+        } else if ws_vfs_is_protected(from_list[0]) || ws_vfs_is_protected(to_list[0]) {
+            WS_ERR_ACCESS_DENIED.cast_signed()
+        } else {
+            if ws_parent_dir_win(to_list[0]) is .Some(par) { let _ = ws_create_dir_all(par) }
+            ws_move_file_ex(from_list[0], to_list[0], 0u32).cast_signed()
+        }
+    } else if w_func == WS_FO_COPY || w_func == WS_FO_MOVE {
+        if to_list.is_empty() {
+            WS_ERR_INVALID_PARAM.cast_signed()
+        } else {
+            let expanded: Vec<str> = []
+            let err = 0i32
+            for i in 0u64..from_list.len() {
+                match ws_fo_expand_source(from_list[i], files_only) {
+                    .Ok(v) => for j in 0u64..v.len() { expanded.push(v[j].clone()) }
+                    .Err(e) => { err = e.cast_signed(); break }
+                }
+            }
+            if err == 0i32 {
+                let multi = (flags & WS_FOF_MULTIDESTFILES) != 0u16 && to_list.len() == expanded.len()
+                let base_is_dir = !multi && (expanded.len() > 1u64 || match ws_get_file_attrs(to_list[0]) {
+                    .Ok(a) => (a & WS_ATTR_DIR) != 0u32
+                    .Err(_) => false
+                })
+                if base_is_dir { let _ = ws_create_dir_all(to_list[0]) }
+                for i in 0u64..expanded.len() {
+                    let is_copy = w_func == WS_FO_COPY
+                    let op_r = if multi {
+                        ws_fo_transfer_one(expanded[i], to_list[i], is_copy, no_rec, files_only)
+                    } else if base_is_dir {
+                        let .Some(bn) = ws_fo_basename(expanded[i]) else { err = WS_ERR_INVALID_PARAM.cast_signed(); break }
+                        ws_fo_transfer_one(expanded[i], ws_join_win(to_list[0], bn), is_copy, no_rec, files_only)
+                    } else {
+                        ws_fo_transfer_one(expanded[i], to_list[0], is_copy, no_rec, files_only)
+                    }
+                    if op_r != WS_ERR_SUCCESS { err = op_r.cast_signed(); break }
+                }
+            }
+            err
+        }
+    } else {
+        WS_ERR_INVALID_PARAM.cast_signed()
+    }
+    if !ws_probe(op_va, WS_FO_STRUCT_BYTES, true) { return WS_ERR_NOACCESS_U32.cast_signed() }
+    ws_wr_u32(op_va + 0x24u64, if rc == WS_DE_OPCANCELLED { 1u32 } else { 0u32 })
+    rc
+}
+
+priv fn ws_sh_free_name_mappings(h_mappings: u64) needs {
+    port_guest_mem.GuestMemSys, port_wave_abi.WaveHostSys
+} {
+    if h_mappings == 0u64 { return }
+    if ws_sh_lookup(WS_KIND_W25_NAME_MAP, h_mappings, 8192u64) is .Some((_, _, raw)) {
+        let _ = ws_sh_remove(WS_KIND_W25_NAME_MAP, h_mappings)
+        let n = raw.len() / 8u64
+        for i in 0u64..n {
+            let va = std.bytes.load_u64_le(raw.view_of(), i * 8u64)
+            if va != 0u64 { let _ = ws_local_free(va) }
+        }
+        let _ = ws_call_export("comctl32.dll", "DSA_Destroy", [h_mappings])
+        return
+    }
+    let _ = ws_call_export("shell32.dll", "SHFreeNameMappings", [h_mappings])
+}

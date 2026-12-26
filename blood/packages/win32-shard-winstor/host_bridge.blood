@@ -175,6 +175,25 @@ priv fn try_bridge_unlocked_winstorage_d(
     }
 }
 
+priv fn try_bridge_unlocked_winstorage_c(
+    sh: std.sync.Shared<port_wave_abi.ShardPkgTable>,
+    req: port_wave_abi.WaveCallReq,
+) -> UnlockedDispatchOutcome needs {
+    port_guest_mem.GuestMemSys,
+    port_wave_abi.WaveHostSys,
+    win32_winstorage_c.WinStorageCStateLease,
+} {
+    let a = win32_winstorage_c.Win64Args.from_host_call(req.rcx, req.rdx, req.r8, req.r9, req.rsp)
+    let res = provide { WaveWinStorageCHost(sh) } {
+        win32_winstorage_c.try_dispatch_unlocked(req.va, a)
+    }
+    match res {
+        .Handled(v) => .Replied(port_wave_abi.WaveCallReply.continue_rax(v))
+        .StateUnavailable => .StateUnavailable
+        .Fallback => .Fallback
+    }
+}
+
 priv fn try_bridge_unlocked_winstorage_e(
     sh: std.sync.Shared<port_wave_abi.ShardPkgTable>,
     req: port_wave_abi.WaveCallReq,

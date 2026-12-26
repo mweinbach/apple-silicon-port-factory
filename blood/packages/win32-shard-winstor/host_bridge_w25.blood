@@ -265,6 +265,35 @@ priv fn ws_w25_resolve_va(dll: str, name: str) -> u64 needs {
     }
 }
 
+priv fn ws_w25_resolve_ord(dll: str, ord: u16) -> u64 needs {
+    port_guest_mem.GuestMemSys,
+    port_wave_abi.WaveHostSys,
+} {
+    if dll.is_empty() || ord == 0u16 { return 0u64 }
+    let saved = ws_get_last_error()
+    defer ws_set_last_error(saved)
+    let mbytes = std.bytes.of_str(dll)
+    let mreq = port_wave_abi.WaveHostReq.for_op(port_wave_abi.WAVE_OP_LOADER_GET_MODULE)
+    mreq.subop = 4u64
+    let mrep = port_wave_abi.WaveHostRep.zero()
+    let empty: [u8; 0] = []
+    if port_wave_abi.host_call_bufs(mut mreq, mut mrep, mbytes.view_of(), mut empty) == port_wave_abi.WAVE_HOST_OK
+        && mrep.r0 != 0u64 && mrep.r2 != 0u64
+    {
+        let va = ws_fwd_u64(port_wave_abi.WAVE_OP_LOADER_GET_PROC, 0u64, [mrep.r0, ord.to_u64()]) ?? 0u64
+        if va != 0u64 { return va }
+    }
+    let rreq = port_wave_abi.WaveHostReq.for_op(port_wave_abi.WAVE_OP_RESOLVE_DLL_EXPORT)
+    rreq.flags = 1u16
+    rreq.a0 = ord.to_u64()
+    let rrep = port_wave_abi.WaveHostRep.zero()
+    if port_wave_abi.host_call_bufs(mut rreq, mut rrep, mbytes.view_of(), mut empty) == port_wave_abi.WAVE_HOST_OK {
+        rrep.r0
+    } else {
+        0u64
+    }
+}
+
 priv fn ws_w25_thunk_page() -> u64 needs {
     port_guest_mem.GuestMemSys,
     port_wave_abi.WaveHostSys,
@@ -427,7 +456,7 @@ priv fn ws_w25_scn_spawn_worker(
 
     ws_wr_u64(ctx_va + 0x00u64, ws_w25_resolve_va("ole32.dll", "CoInitializeEx"))
     ws_wr_u64(ctx_va + 0x08u64, ws_w25_resolve_va("ole32.dll", "CoUninitialize"))
-    ws_wr_u64(ctx_va + 0x10u64, ws_w25_resolve_va("shlwapi.dll", "SHCreateWorkerWindowW"))
+    ws_wr_u64(ctx_va + 0x10u64, ws_w25_resolve_ord("shlwapi.dll", 278u16))
     ws_wr_u64(ctx_va + 0x18u64, fn_reg)
     ws_wr_u64(ctx_va + 0x20u64, fn_cw)
     ws_wr_u64(ctx_va + 0x28u64, fn_def)

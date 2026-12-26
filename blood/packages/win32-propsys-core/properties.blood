@@ -673,6 +673,44 @@ priv fn ps_get_property_description_by_name(mut s: PropsysCoreState, name_va: u6
     create_propdesc(mut s, move desc, riid_va, ppv_va)
 }
 
+/// Create an `IPropertyDescription` by canonical name with masked `view_flags`
+/// overrides `(base & !mask) | (flags & mask)` for `win32_propsys_b`.
+pub fn create_propdesc_by_name_masked(
+    mut s: PropsysCoreState,
+    name: str,
+    mask: u32,
+    flags: u32,
+    riid_va: u64,
+    ppv_va: u64,
+) -> i32 needs { port_guest_mem.GuestMemSys } {
+    if ppv_va == 0u64 { return E_INVALIDARG }
+    write_null_out(ppv_va)
+    let .Some(desc) = find_prop_by_name(s, name) else { return TYPE_E_ELEMENTNOTFOUND }
+    let base_vf = prop_desc_view_flags(desc)
+    let vf = (base_vf & (mask ^ 0xFFFF_FFFFu32)) | (flags & mask)
+    create_propdesc_with_flags(mut s, move desc, vf, riid_va, ppv_va)
+}
+
+/// Create an `IPropertyDescription` by `PROPERTYKEY` with optional base view
+/// flags override and masked `view_flags` update `(base & !mask) | (flags & mask)`.
+pub fn create_propdesc_by_key_masked(
+    mut s: PropsysCoreState,
+    pk: PropertyKey,
+    has_cur: bool,
+    cur_flags: u32,
+    mask: u32,
+    flags: u32,
+    riid_va: u64,
+    ppv_va: u64,
+) -> i32 needs { port_guest_mem.GuestMemSys } {
+    if ppv_va == 0u64 { return E_INVALIDARG }
+    write_null_out(ppv_va)
+    let .Some(desc) = find_prop_by_key(s, pk) else { return TYPE_E_ELEMENTNOTFOUND }
+    let base_vf = if has_cur { cur_flags } else { prop_desc_view_flags(desc) }
+    let vf = (base_vf & (mask ^ 0xFFFF_FFFFu32)) | (flags & mask)
+    create_propdesc_with_flags(mut s, move desc, vf, riid_va, ppv_va)
+}
+
 priv fn ps_get_property_key_from_name(s: PropsysCoreState, name_va: u64, pkey_va: u64) -> i32 needs { port_guest_mem.GuestMemSys } {
     if name_va == 0u64 || pkey_va == 0u64 { return E_POINTER }
     let name = read_wide_z_str_lossy(name_va)

@@ -154,7 +154,14 @@ priv fn query_state_repo_progids_inner(
         com_call_release(mut state, vec)
         return .Err(E_OUTOFMEMORY)
     }
-    let size_hr = com_call_hr(mut state, vec, 7u64, [scratch])
+    let size_hr = match com_call_hr_res(mut state, vec, 7u64, [scratch]) {
+        .Ok(h) => h
+        .Err(hr) => {
+            priv_free(mut state, scratch)
+            com_call_release(mut state, vec)
+            return .Err(hr)
+        }
+    }
     let size = port_guest_mem.GuestMemSys.rd_u32(scratch).to_u64()
     if size_hr < 0i32 || size == 0u64 {
         priv_free(mut state, scratch)
@@ -172,7 +179,15 @@ priv fn query_state_repo_progids_inner(
     let fail_hr: i32 = S_OK
     for idx in 0u64..size {
         port_guest_mem.GuestMemSys.wr_u64(scratch, 0u64)
-        let get_hr = com_call_hr(mut state, vec, 6u64, [idx, scratch])
+        let get_hr = match com_call_hr_res(mut state, vec, 6u64, [idx, scratch]) {
+            .Ok(h) => h
+            .Err(hr) => {
+                let raw_hstr = port_guest_mem.GuestMemSys.rd_u64(scratch)
+                assoc_delete_hstring(raw_hstr)
+                fail_hr = hr
+                break
+            }
+        }
         let raw_hstr = port_guest_mem.GuestMemSys.rd_u64(scratch)
         if get_hr < 0i32 {
             assoc_delete_hstring(raw_hstr)
