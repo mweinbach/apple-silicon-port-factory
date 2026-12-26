@@ -1,0 +1,322 @@
+// SPDX-License-Identifier: MIT OR Apache-2.0
+/// Additive Wave 2-F host-bridge helpers for `win32_shard_gdi_d2d`.
+///
+/// Reserved shared-handle `kind` IDs (`0x4750_1080..=0x4750_10FF`).
+/// Zero raw hex literals in `0x1701..0x1703` calls; zero `provide` inside `sh.with`.
+namespace win32_shard_gdi_d2d
+
+priv const GD_SHK_W2F_DC_BUSY: u64 = 0x4750_1080u64
+priv const GD_SHK_W2F_COMMDLG_ERR: u64 = 0x4750_1081u64
+priv const GD_SHK_W2F_DLG_CLEANUP: u64 = 0x4750_1082u64
+priv const GD_SHK_W2F_CAP_BASE: u64 = 0x4750_1083u64
+priv const GD_SHK_W2F_CAP_BASE2: u64 = 0x4750_1084u64
+priv const GD_W2F_MAX_PATH_PTS: u64 = 16384u64
+priv const GD_HKEY_LOCAL_MACHINE: u64 = 0x8000_0002u64
+
+priv fn gd_w2f_cur_tid() -> u64 needs { port_guest_mem.GuestMemSys, port_wave_abi.WaveHostSys } {
+    let empty: [u64; 0] = []
+    gd_lo32(gd_call_dll("kernel32.dll", "GetCurrentThreadId", empty) ?? 1u64).to_u64()
+}
+
+priv fn gd_w2f_set_dc_busy(h: u64, busy: bool) -> bool needs {
+    port_guest_mem.GuestMemSys,
+    port_wave_abi.WaveHostSys,
+} {
+    if h == 0u64 { return false }
+    if busy {
+        gd_shared_reg(GD_SHK_W2F_DC_BUSY, h, 1u64, 0u64)
+    } else {
+        gd_shared_rem(GD_SHK_W2F_DC_BUSY, h)
+    }
+    true
+}
+
+priv fn gd_w2f_is_dc_busy(h: u64) -> bool needs {
+    port_guest_mem.GuestMemSys,
+    port_wave_abi.WaveHostSys,
+} {
+    if h == 0u64 { return false }
+    if gd_shared_lookup(GD_SHK_W2F_DC_BUSY, h) is .Some(p) { p.0 != 0u64 } else { false }
+}
+
+priv fn gd_w2f_brush_clone_external(h: u64) -> Option<u64> needs {
+    port_guest_mem.GuestMemSys,
+    port_wave_abi.WaveHostSys,
+} {
+    if h == 0u64 { return .None }
+    let p: [u64; 1] = [h]
+    let (st, out_h) = gd_gdip_out_handle(GPC_SELF_SLOT, "GdipCloneBrush", p, 0u32, 0u64, 0u64, 0u64, 0u64)
+    if st == 0u32 && out_h != 0u64 { .Some(out_h) } else { .None }
+}
+
+priv fn gd_w2f_cap_create_base(info: win32_gdiplus_c.CustomCapBaseInfo) -> Option<u64> needs {
+    port_guest_mem.GuestMemSys,
+    port_wave_abi.WaveHostSys,
+} {
+    let h: u64 = if info.is_arrow {
+        let bh = info.height_bits.to_u64()
+        let bw = info.width_bits.to_u64()
+        let bf: u64 = if info.filled { 1u64 } else { 0u64 }
+        let p: [u64; 3] = [bh, bw, bf]
+        let (st, cap) = gd_gdip_out_handle(GPC_SELF_SLOT, "GdipCreateAdjustableArrowCap", p, 0x03u32, bh, bw, 0u64, 0u64)
+        if st != 0u32 || cap == 0u64 { return .None }
+        cap
+    } else {
+        gd_gdip_alloc_handle(GPC_SELF_SLOT, 3u32)?
+    }
+    let ca: [u64; 3] = [h, info.start_cap.to_u64(), info.end_cap.to_u64()]
+    let _ = gd_call_dll_other(GPC_SELF_SLOT, GD_GP_DLL, "GdipSetCustomLineCapStrokeCaps", ca)
+    let flags: u64 = (if info.is_arrow { 1u64 } else { 0u64 }) | (if info.filled { 2u64 } else { 0u64 })
+    let dims: u64 = info.height_bits.to_u64() | (info.width_bits.to_u64() << 32u32)
+    let caps: u64 = info.start_cap.to_u64() | (info.end_cap.to_u64() << 32u32)
+    gd_shared_reg(GD_SHK_W2F_CAP_BASE, h, dims, flags)
+    gd_shared_reg(GD_SHK_W2F_CAP_BASE2, h, caps, 0u64)
+    .Some(h)
+}
+
+priv fn gd_w2f_cap_get_base(h: u64) -> Option<win32_gdiplus_c.CustomCapBaseInfo> needs {
+    port_guest_mem.GuestMemSys,
+    port_wave_abi.WaveHostSys,
+} {
+    if h == 0u64 { return .None }
+    let .Some((dims, flags)) = gd_shared_lookup(GD_SHK_W2F_CAP_BASE, h) else {
+        let .Some(sc) = gd_scratch_alloc(8u64) else { return .None }
+        defer gd_scratch_free(sc)
+        let a: [u64; 3] = [h, sc.addr, sc.addr + 4u64]
+        let st = gd_lo32(gd_call_dll_other(GPC_SELF_SLOT, GD_GP_DLL, "GdipGetCustomLineCapStrokeCaps", a) ?? GD_GP_NOT_IMPL.to_u64())
+        if st != 0u32 { return .None }
+        return .Some(win32_gdiplus_c.CustomCapBaseInfo {
+            is_arrow: true
+            height_bits: 0u32
+            width_bits: 0u32
+            filled: true
+            start_cap: port_guest_mem.GuestMemSys.rd_u32(sc.addr)
+            end_cap: port_guest_mem.GuestMemSys.rd_u32(sc.addr + 4u64)
+        })
+    }
+    let caps = if gd_shared_lookup(GD_SHK_W2F_CAP_BASE2, h) is .Some(p) { p.0 } else { 0u64 }
+    .Some(win32_gdiplus_c.CustomCapBaseInfo {
+        is_arrow: (flags & 1u64) != 0u64
+        height_bits: gd_lo32(dims)
+        width_bits: gd_lo32(dims >> 32u32)
+        filled: (flags & 2u64) != 0u64
+        start_cap: gd_lo32(caps)
+        end_cap: gd_lo32(caps >> 32u32)
+    })
+}
+
+priv fn gd_w2f_recording_frame_bounds(
+    sh: std.sync.Shared<port_wave_abi.ShardPkgTable>,
+    h: u64,
+) -> Option<win32_gdiplus_b.GdiRect> needs {
+    port_guest_mem.GuestMemSys,
+    port_wave_abi.WaveHostSys,
+} {
+    if h == 0u64 { return .None }
+    let mf_h = if gd_shared_lookup(GD_SHK_MF_REC_ID, h) is .Some(p) && p.0 != 0u64 { p.0 } else { return .None }
+    sh.with { tbl =>
+        match tbl.try_claim<Vec<win32_gdiplus_c.GdiplusCState>>(SLOT_GDIPLUS_C) {
+            .Claimed { lease, value } => {
+                let res: Option<win32_gdiplus_b.GdiRect> = if !value.is_empty() {
+                    if value[0u64].metafiles.get_view(mf_h) is .Some(mf) {
+                        if !mf.detached && mf.recording {
+                            let b = mf.header.bounds
+                            .Some(win32_gdiplus_b.GdiRect {
+                                left: b.x
+                                top: b.y
+                                right: std.i32.wrapping_add(b.x, b.width)
+                                bottom: std.i32.wrapping_add(b.y, b.height)
+                            })
+                        } else {
+                            .None
+                        }
+                    } else {
+                        .None
+                    }
+                } else {
+                    .None
+                }
+                tbl.release<Vec<win32_gdiplus_c.GdiplusCState>>(SLOT_GDIPLUS_C, move lease, move value)
+                res
+            }
+            .Invalid | .Reentrant | .Contended => .None
+        }
+    }
+}
+
+priv fn gd_w2f_register_font_family(name: str) -> Option<u64> needs {
+    port_guest_mem.GuestMemSys,
+    port_wave_abi.WaveHostSys,
+} {
+    let raw = win32_rt_base.utf8_to_utf16le_z(name)
+    let .Some(sc) = gd_scratch_alloc(raw.len()) else { return .None }
+    defer gd_scratch_free(sc)
+    if !gd_stage_bytes(sc.addr, raw.view_of()) { return .None }
+    let p: [u64; 2] = [sc.addr, 0u64]
+    let (st, h) = gd_gdip_out_handle(GPB_SELF_SLOT, "GdipCreateFontFamilyFromName", p, 0u32, 0u64, 0u64, 0u64, 0u64)
+    if st == 0u32 && h != 0u64 { .Some(h) } else { .None }
+}
+
+priv fn gd_w2f_register_font(fam: u64, sz: f32, style: i32, unit: u32) -> Option<u64> needs {
+    port_guest_mem.GuestMemSys,
+    port_wave_abi.WaveHostSys,
+} {
+    let bs = gd_f32_u64(sz)
+    let p: [u64; 4] = [fam, bs, gd_i32_u64(style), unit.to_u64()]
+    let (st, h) = gd_gdip_out_handle(GPB_SELF_SLOT, "GdipCreateFont", p, 0x02u32, 0u64, bs, 0u64, 0u64)
+    if st == 0u32 && h != 0u64 { .Some(h) } else { .None }
+}
+
+priv fn gd_w2f_b_path_get(h: u64) -> Option<win32_gdiplus_b.PathData> needs {
+    port_guest_mem.GuestMemSys,
+    port_wave_abi.WaveHostSys,
+} {
+    if h == 0u64 { return .None }
+    let .Some(hdr) = gd_scratch_alloc(16u64) else { return .None }
+    defer gd_scratch_free(hdr)
+    let ca: [u64; 2] = [h, hdr.addr]
+    if gd_lo32(gd_call_dll_other(GPB_SELF_SLOT, GD_GP_DLL, "GdipGetPointCount", ca) ?? GD_GP_NOT_IMPL.to_u64()) != 0u32 {
+        return .None
+    }
+    let count = port_guest_mem.GuestMemSys.rd_u32(hdr.addr).to_u64()
+    if count > GD_W2F_MAX_PATH_PTS { return .None }
+    let fa: [u64; 2] = [h, hdr.addr + 4u64]
+    let fill = if gd_lo32(gd_call_dll_other(GPB_SELF_SLOT, GD_GP_DLL, "GdipGetPathFillMode", fa) ?? GD_GP_NOT_IMPL.to_u64()) == 0u32 {
+        port_guest_mem.GuestMemSys.rd_u32(hdr.addr + 4u64)
+    } else {
+        0u32
+    }
+    let entries: Vec<win32_gdiplus_b.PathVertex> = Vec.with_capacity(count)
+    if count > 0u64 {
+        let .Some(sc) = gd_scratch_alloc(count * 9u64) else { return .None }
+        defer gd_scratch_free(sc)
+        let pts_va = sc.addr
+        let tys_va = sc.addr + count * 8u64
+        let pa: [u64; 3] = [h, pts_va, count]
+        let ta: [u64; 3] = [h, tys_va, count]
+        if gd_lo32(gd_call_dll_other(GPB_SELF_SLOT, GD_GP_DLL, "GdipGetPathPoints", pa) ?? GD_GP_NOT_IMPL.to_u64()) != 0u32 {
+            return .None
+        }
+        if gd_lo32(gd_call_dll_other(GPB_SELF_SLOT, GD_GP_DLL, "GdipGetPathTypes", ta) ?? GD_GP_NOT_IMPL.to_u64()) != 0u32 {
+            return .None
+        }
+        for i in 0u64..count {
+            let x = std.f32.from_bits(port_guest_mem.GuestMemSys.rd_u32(pts_va + i * 8u64))
+            let y = std.f32.from_bits(port_guest_mem.GuestMemSys.rd_u32(pts_va + i * 8u64 + 4u64))
+            let kind = port_guest_mem.GuestMemSys.rd_u8(tys_va + i)
+            entries.push(win32_gdiplus_b.PathVertex { point: win32_gdiplus_b.GpPointF { x, y }, kind })
+        }
+    }
+    .Some(win32_gdiplus_b.PathData { fill, entries: move entries })
+}
+
+priv fn gd_w2f_b_path_append(h: u64, data: win32_gdiplus_b.PathData) -> u32 needs {
+    port_guest_mem.GuestMemSys,
+    port_wave_abi.WaveHostSys,
+} {
+    let n = data.entries.len()
+    if n == 0u64 { return win32_gdiplus_b.GP_OK }
+    if n > GD_W2F_MAX_PATH_PTS { return win32_gdiplus_b.GP_INVALID_PARAMETER }
+    let .Some(sc) = gd_scratch_alloc(n * 9u64) else { return 3u32 }
+    defer gd_scratch_free(sc)
+    let pts_va = sc.addr
+    let tys_va = sc.addr + n * 8u64
+    for i in 0u64..n {
+        port_guest_mem.GuestMemSys.wr_u32(pts_va + i * 8u64, std.f32.to_bits(data.entries[i].point.x))
+        port_guest_mem.GuestMemSys.wr_u32(pts_va + i * 8u64 + 4u64, std.f32.to_bits(data.entries[i].point.y))
+        port_guest_mem.GuestMemSys.wr_u8(tys_va + i, data.entries[i].kind)
+    }
+    let p: [u64; 4] = [pts_va, tys_va, n, data.fill.to_u64()]
+    let (st_c, tmp) = gd_gdip_out_handle(GPB_SELF_SLOT, "GdipCreatePath2", p, 0u32, 0u64, 0u64, 0u64, 0u64)
+    if st_c != 0u32 || tmp == 0u64 { return st_c }
+    let aa: [u64; 3] = [h, tmp, 0u64]
+    let st_a = gd_lo32(gd_call_dll_other(GPB_SELF_SLOT, GD_GP_DLL, "GdipAddPathPath", aa) ?? GD_GP_NOT_IMPL.to_u64())
+    let da: [u64; 1] = [tmp]
+    let _ = gd_call_dll_other(GPB_SELF_SLOT, GD_GP_DLL, "GdipDeletePath", da)
+    st_a
+}
+
+priv fn gd_w2f_b_path_set(h: u64, data: win32_gdiplus_b.PathData) -> u32 needs {
+    port_guest_mem.GuestMemSys,
+    port_wave_abi.WaveHostSys,
+} {
+    let ra: [u64; 1] = [h]
+    let st_r = gd_lo32(gd_call_dll_other(GPB_SELF_SLOT, GD_GP_DLL, "GdipResetPath", ra) ?? GD_GP_NOT_IMPL.to_u64())
+    if st_r != 0u32 { return st_r }
+    let fa: [u64; 2] = [h, data.fill.to_u64()]
+    let st_f = gd_lo32(gd_call_dll_other(GPB_SELF_SLOT, GD_GP_DLL, "GdipSetPathFillMode", fa) ?? GD_GP_NOT_IMPL.to_u64())
+    if st_f != 0u32 { return st_f }
+    gd_w2f_b_path_append(h, data)
+}
+
+priv fn gd_w2f_set_commdlg_err(code: u32) needs {
+    port_guest_mem.GuestMemSys,
+    port_wave_abi.WaveHostSys,
+} {
+    gd_shared_reg(GD_SHK_W2F_COMMDLG_ERR, gd_w2f_cur_tid(), code.to_u64(), 0u64)
+}
+
+priv fn gd_w2f_set_dialog_cleanup(hwnd: u64) -> bool needs {
+    port_guest_mem.GuestMemSys,
+    port_wave_abi.WaveHostSys,
+} {
+    if hwnd == 0u64 { return false }
+    let a: [u64; 1] = [hwnd]
+    if (gd_fwd(port_wave_abi.WAVE_OP_USER32_WINDOW_LIFECYCLE, 3u64, a) ?? 0u64) == 0u64 {
+        return false
+    }
+    gd_shared_reg(GD_SHK_W2F_DLG_CLEANUP, hwnd, 1u64, 0u64)
+    true
+}
+
+priv fn gd_w2f_enum_font_families(hdc: u64, charset: u32) -> Option<Vec<(str, u8)>> needs {
+    port_guest_mem.GuestMemSys,
+    port_wave_abi.WaveHostSys,
+} {
+    if hdc == 0u64 { return .None }
+    let sub = win32_rt_base.utf8_to_utf16le_z("SOFTWARE\\Microsoft\\Windows NT\\CurrentVersion\\Fonts")
+    let .Some(sc) = gd_scratch_alloc(sub.len() + 2048u64) else { return .None }
+    defer gd_scratch_free(sc)
+    let sub_va = sc.addr
+    let hk_va = sc.addr + sub.len()
+    let cch_va = hk_va + 8u64
+    let ty_va = hk_va + 16u64
+    let cb_va = hk_va + 24u64
+    let nm_va = hk_va + 32u64
+    let dat_va = hk_va + 544u64
+    if !gd_stage_bytes(sub_va, sub.view_of()) { return .None }
+    port_guest_mem.GuestMemSys.wr_u64(hk_va, 0u64)
+    let oa: [u64; 5] = [GD_HKEY_LOCAL_MACHINE, sub_va, 0u64, 0x0002_0019u64, hk_va]
+    let ost = gd_lo32(gd_fwd(port_wave_abi.WAVE_OP_REG_OPEN_KEY, 0u64, oa) ?? 2u64)
+    if ost != 0u32 { return .None }
+    let hk = port_guest_mem.GuestMemSys.rd_u64(hk_va)
+    defer {
+        let ca: [u64; 1] = [hk]
+        let _ = gd_fwd(port_wave_abi.WAVE_OP_REG_CLOSE_KEY, 0u64, ca)
+    }
+    let cs = if charset == 1u32 { 0u8 } else { (charset & 0xFFu32).to_u8() }
+    let out: Vec<(str, u8)> = []
+    let idx: u32 = 0u32
+    while idx < 512u32 {
+        port_guest_mem.GuestMemSys.wr_u32(cch_va, 250u32)
+        port_guest_mem.GuestMemSys.wr_u32(ty_va, 0u32)
+        port_guest_mem.GuestMemSys.wr_u32(cb_va, 512u32)
+        let ea: [u64; 8] = [hk, idx.to_u64(), nm_va, cch_va, 0u64, ty_va, dat_va, cb_va]
+        let .Some(stu) = gd_fwd(port_wave_abi.WAVE_OP_REG_ENUM_VALUE, 0u64, ea) else { break }
+        let st = gd_lo32(stu)
+        if st == 259u32 { break }
+        idx += 1u32
+        if st != 0u32 { continue }
+        let n_cch = std.num.min(port_guest_mem.GuestMemSys.rd_u32(cch_va).to_u64() + 1u64, 250u64)
+        if (try win32_rt_base.read_wstr_u16_lossy(nm_va, n_cch)) is .Ok(raw_name) {
+            let trimmed = match (try raw_name.find(" (")) {
+                .Ok(pos) => raw_name[0u64..pos].clone()
+                .Err(_) => raw_name.clone()
+            }
+            if !trimmed.is_empty() {
+                out.push((move trimmed, cs))
+            }
+        }
+    }
+    .Some(move out)
+}

@@ -479,7 +479,12 @@ pub fn gdiplus_ordinal_for_index(idx: u64) -> Option<u16> {
     if ord == 0u16 { .None } else { .Some(ord) }
 }
 
-priv fn register_all_unchecked(mut reg: win32_abi_core.DllRegistry, base: u64, stride: u64) {
+priv fn register_all_unchecked_opts(
+    mut reg: win32_abi_core.DllRegistry,
+    base: u64,
+    stride: u64,
+    opts: RegisterOptions,
+) {
     let idx: u64 = 0
     for i in 0u64..GDIPLUS_EXPORT_COUNT {
         let va = base + idx * stride
@@ -490,7 +495,9 @@ priv fn register_all_unchecked(mut reg: win32_abi_core.DllRegistry, base: u64, s
         idx += 1
     }
     for i in 0u64..DCOMP_EXPORT_COUNT {
-        reg.register_export(DLL_DCOMP, .Name(DCOMP_EXPORT_NAMES[i].clone()), .FnPtr(base + idx * stride))
+        if !opts.skip_dcomp {
+            reg.register_export(DLL_DCOMP, .Name(DCOMP_EXPORT_NAMES[i].clone()), .FnPtr(base + idx * stride))
+        }
         idx += 1
     }
     for i in 0u64..DXVA2_EXPORT_COUNT {
@@ -503,17 +510,17 @@ priv fn register_all_unchecked(mut reg: win32_abi_core.DllRegistry, base: u64, s
     }
 }
 
-/// Register all 219 exports across `gdiplus.dll` (190), `dcomp.dll` (8),
-/// `dxva2.dll` (12), and `ddraw.dll` (9) at `DISPATCH_BASE` with stride `16`.
-pub fn register_exports(mut reg: win32_abi_core.DllRegistry) {
-    register_all_unchecked(mut reg, DISPATCH_BASE, DISPATCH_STRIDE)
+/// Register exports with additive `RegisterOptions` at `DISPATCH_BASE` / `16`.
+pub fn register_exports_with_options(mut reg: win32_abi_core.DllRegistry, opts: RegisterOptions) {
+    register_all_unchecked_opts(mut reg, DISPATCH_BASE, DISPATCH_STRIDE, opts)
 }
 
-/// Register all 219 exports at `base + i * stride`, validating atomically first.
-pub fn register_exports_at(
+/// Register exports with additive `RegisterOptions` at `base + i * stride`.
+pub fn register_exports_at_with_options(
     mut reg: win32_abi_core.DllRegistry,
     base: u64,
     stride: u64,
+    opts: RegisterOptions,
 ) fails { RegisterError } {
     if base == 0 { fail .NullBase }
     if stride == 0 { fail .ZeroStride }
@@ -523,7 +530,22 @@ pub fn register_exports_at(
     let _ = try { port_bytes.checked_add_u64(base, span)? } catch {
         _ => fail .AddressOverflow
     }
-    register_all_unchecked(mut reg, base, stride)
+    register_all_unchecked_opts(mut reg, base, stride, opts)
+}
+
+/// Register all exports across `gdiplus.dll`, `dcomp.dll`, `dxva2.dll`, and
+/// `ddraw.dll` at `DISPATCH_BASE` with stride `16`.
+pub fn register_exports(mut reg: win32_abi_core.DllRegistry) {
+    register_all_unchecked_opts(mut reg, DISPATCH_BASE, DISPATCH_STRIDE, RegisterOptions.default())
+}
+
+/// Register all exports at `base + i * stride`, validating atomically first.
+pub fn register_exports_at(
+    mut reg: win32_abi_core.DllRegistry,
+    base: u64,
+    stride: u64,
+) fails { RegisterError } {
+    register_exports_at_with_options(mut reg, base, stride, RegisterOptions.default())?
 }
 
 // ---------------------------------------------------------------------------
@@ -847,19 +869,7 @@ priv fn dispatch_gdiplus_idx(
     }
 }
 
-priv fn dispatch_dcomp_idx(idx: u64, args: Win64Args) -> DispatchResult needs { port_guest_mem.GuestMemSys } {
-    match idx {
-        0 => ret_hr(dcomp_create_device(args.rcx, args.rdx, args.r8)) // DCompositionCreateDevice
-        1 => ret_hr(dcomp_create_device2(args.rcx, args.rdx, args.r8)) // DCompositionCreateDevice2
-        2 => ret_hr(dcomp_create_device3(args.rcx, args.rdx, args.r8)) // DCompositionCreateDevice3
-        3 => ret_hr(dcomp_create_surface_handle(low_u32(args.rcx), args.rdx, args.r8)) // DCompositionCreateSurfaceHandle
-        4 => ret_hr(dcomp_attach_mouse_wheel_to_hwnd(args.rcx, args.rdx, low_i32(args.r8))) // DCompositionAttachMouseWheelToHwnd
-        5 => ret_hr(dcomp_attach_mouse_drag_to_hwnd(args.rcx, args.rdx, low_i32(args.r8))) // DCompositionAttachMouseDragToHwnd
-        6 => ret_hr(media_dll_can_unload_now()) // DllCanUnloadNow
-        7 => ret_hr(media_dll_get_class_object(args.rcx, args.rdx, args.r8)) // DllGetClassObject
-        _ => ret_hr(win32_abi_core.E_NOTIMPL)
-    }
-}
+// (`dispatch_dcomp_idx` moved to `dcomp_hook.blood` as `dispatch_dcomp_idx_with_hook`.)
 
 priv fn dispatch_dxva2_idx(
     mut st: GdiplusState,
@@ -903,12 +913,12 @@ priv fn dispatch_ddraw_idx(
 }
 
 /// Dispatch any synthetic export or DirectDraw COM thunk `va` in `st`'s band
-/// with an active `GdipStreamHook` service for COM `IStream` load/save.
-pub fn dispatch_gdiplus_with_hooks(
+/// with both `GdipStreamHook` and `DcompHostHook` active.
+pub fn dispatch_gdiplus_with_all_hooks(
     mut st: GdiplusState,
     va: u64,
     args: Win64Args,
-) -> Option<DispatchResult> needs { port_guest_mem.GuestMemSys, std.sys.Fs, GdipStreamHook } {
+) -> Option<DispatchResult> needs { port_guest_mem.GuestMemSys, std.sys.Fs, GdipStreamHook, DcompHostHook } {
     if !st.is_gdiplus_va(va) { return .None }
     let id = (va - st.dispatch_base) / DISPATCH_STRIDE
     if id < GDIPLUS_EXPORT_COUNT {
@@ -916,7 +926,7 @@ pub fn dispatch_gdiplus_with_hooks(
     }
     let dcomp_id = id - GDIPLUS_EXPORT_COUNT
     if dcomp_id < DCOMP_EXPORT_COUNT {
-        return .Some(dispatch_dcomp_idx(dcomp_id, args))
+        return .Some(dispatch_dcomp_idx_with_hook(dcomp_id, args))
     }
     let dxva2_id = dcomp_id - DCOMP_EXPORT_COUNT
     if dxva2_id < DXVA2_EXPORT_COUNT {
@@ -927,6 +937,18 @@ pub fn dispatch_gdiplus_with_hooks(
         return .Some(dispatch_ddraw_idx(mut st, ddraw_id, args))
     }
     .Some(dispatch_ddraw_com(mut st, ddraw_id - DDRAW_EXPORT_COUNT, args))
+}
+
+/// Dispatch any synthetic export or DirectDraw COM thunk `va` in `st`'s band
+/// with an active `GdipStreamHook` service for COM `IStream` load/save.
+pub fn dispatch_gdiplus_with_hooks(
+    mut st: GdiplusState,
+    va: u64,
+    args: Win64Args,
+) -> Option<DispatchResult> needs { port_guest_mem.GuestMemSys, std.sys.Fs, GdipStreamHook } {
+    provide { DcompHostHook.Unavailable } {
+        dispatch_gdiplus_with_all_hooks(mut st, va, args)
+    }
 }
 
 /// Dispatch any synthetic `gdiplus.dll`, `dcomp.dll`, `dxva2.dll`, or `ddraw.dll`

@@ -504,15 +504,20 @@ priv fn fn_nt_create_composition_surface_handle(
 
 /// `NtDCompositionDuplicateHandleToProcess` (3 args) -> `NTSTATUS`.
 priv fn fn_nt_dcomp_duplicate_handle_to_process(
-    state: Win32uFState,
+    mut state: Win32uFState,
     resource: u64,
     process_id: i32,
     target_va: u64,
 ) -> i32 needs { port_guest_mem.GuestMemSys, Win32uFHost } {
     if process_id.cast_unsigned() != Win32uFHost.current_pid() { return ST_ACCESS_DENIED }
     if !valid_io(target_va, 8u64, true) { return ST_ACCESS_VIOLATION }
-    if state.local_handles.contains(resource) { return ST_OBJECT_TYPE_MISMATCH }
-    if !Win32uFHost.can_duplicate_comp_handle(resource) {
+    let local_sync_id: u64 = if state.local_handles.lookup(resource) is .Some(entry) {
+        if entry.kind != .DCompSync { return ST_OBJECT_TYPE_MISMATCH }
+        entry.obj_id
+    } else {
+        0u64
+    }
+    if local_sync_id == 0u64 && !Win32uFHost.can_duplicate_comp_handle(resource) {
         if Win32uFHost.is_any_kernel_handle(resource) { return ST_OBJECT_TYPE_MISMATCH }
         return ST_INVALID_HANDLE
     }
@@ -520,7 +525,22 @@ priv fn fn_nt_dcomp_duplicate_handle_to_process(
         .Ok(h) => h
         .Err(st) => { return st }
     }
-    publish_host_handle(dup, target_va)
+    let st = publish_host_handle(dup, target_va)
+    if st == ST_SUCCESS && local_sync_id != 0u64 && dup != 0u64 {
+        state.local_handles.insert(dup, LocalHandleEntry {
+            kind: .DCompSync
+            obj_id: local_sync_id
+            host_backed: true
+        })
+        if state.syncs.lookup(local_sync_id) is .Some(s) {
+            state.syncs.insert(local_sync_id, DCompSyncObj {
+                id: s.id
+                committed: s.committed
+                refs: wrap_add_u64(s.refs, 1u64)
+            })
+        }
+    }
+    st
 }
 
 priv fn clock_deadline(ticks: u64, timeout_ms: u32, count: u32) -> (i64, i32) {

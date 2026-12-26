@@ -79,9 +79,15 @@ priv fn bridge_win32u_d(
     port_guest_mem.GuestMemSys,
     port_wave_abi.WaveHostSys,
 } {
-    provide { WaveWin32uDHost(sh.share()) } {
+    let before = st.cursor_suppression_state
+    let rep = provide { WaveWin32uDHost(sh.share()) } {
         dispatch_body_win32u_d(mut st, req)
     }
+    if st.cursor_suppression_state != before {
+        let s = st.cursor_suppression_state
+        wb_w2f_set_suppress_bit(1u64, s == 1u8 || s == 2u8 || s == 3u8)
+    }
+    rep
 }
 
 priv fn bridge_win32u_e(
@@ -92,9 +98,15 @@ priv fn bridge_win32u_e(
     port_guest_mem.GuestMemSys,
     port_wave_abi.WaveHostSys,
 } {
-    provide { WaveWin32uEHost(sh.share()) } {
+    let before = win32_win32u_e.is_pen_cursor_force_hidden(st)
+    let rep = provide { WaveWin32uEHost(sh.share()) } {
         dispatch_body_win32u_e(mut st, req)
     }
+    let after = win32_win32u_e.is_pen_cursor_force_hidden(st)
+    if after != before {
+        wb_w2f_set_suppress_bit(2u64, after)
+    }
+    rep
 }
 
 priv fn bridge_win32u_f(
@@ -105,7 +117,13 @@ priv fn bridge_win32u_f(
     port_guest_mem.GuestMemSys,
     port_wave_abi.WaveHostSys,
 } {
-    provide { WaveWin32uFHost(sh.share()) } {
+    let before_imm = win32_win32u_f.is_imm_enabled(st)
+    let rep = provide { WaveWin32uFHost(sh.share()) } {
         dispatch_body_win32u_f(mut st, req)
     }
+    let after_imm = win32_win32u_f.is_imm_enabled(st)
+    if after_imm != before_imm {
+        wb_w2f_sync_imm_enabled(after_imm)
+    }
+    rep
 }

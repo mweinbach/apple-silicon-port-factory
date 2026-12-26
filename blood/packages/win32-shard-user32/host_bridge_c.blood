@@ -48,11 +48,11 @@ priv layer WaveUser32CHost(
         let .Some(ok) = wb_fwd2(port_wave_abi.WAVE_OP_USER32_CLASS_OP, 4u64, sc.0, inst) else { return .Unavailable }
         if ok != 0u64 { .Ok } else { .Err(win32_rt_base.tls_get_last_error()) }
     }
-    fn class_has_windows(_atom: u16, _name: str) -> bool { false }
+    fn class_has_windows(atom: u16, name: str) -> bool { wb_w2f_class_has_windows(sh, atom, name) }
 
     // Window queries and mutations (58)
     fn desktop_hwnd() -> u64 { wb_desktop_hwnd() }
-    fn desktop_handle_allowed(h: u64) -> bool { h != 0u64 }
+    fn desktop_handle_allowed(h: u64) -> bool { wb_w2f_desktop_allowed(sh, h) }
     fn window_exists(h: u64) -> bool { wb_is_window(h) }
     fn window_snapshot(h: u64) -> Option<win32_user32_c.WindowSnapshot> {
         let s = wb_win_snap(h)?
@@ -121,7 +121,7 @@ priv layer WaveUser32CHost(
     fn set_window_id(h: u64, id: u64) {
         let _ = wb_fwd3(port_wave_abi.WAVE_OP_USER32_WINDOW_MUTATE, 3u64, h, wb_i32(-12i32), id)
     }
-    fn set_window_nc_activated(_h: u64, _active: bool) {}
+    fn set_window_nc_activated(h: u64, active: bool) { wb_v2_sh_set_u64(WB_SHK_U32_W2F_WIN_NC_ACT, h, if active { 1u64 } else { 0u64 }) }
     fn set_window_arranged(_h: u64, _ha: bool, _a: win32_user32_c.Rect, _n: win32_user32_c.Rect) {}
     fn set_window_pos(h: u64, after: u64, x: i32, y: i32, cx: i32, cy: i32, flags: u32) -> bool {
         let a: [u64; 7] = [h, after, wb_i32(x), wb_i32(y), wb_i32(cx), wb_i32(cy), flags.to_u64()]

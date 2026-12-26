@@ -1074,7 +1074,10 @@ priv fn dispatch_boot_export(
             .Some(if m == WM_QUIT { 0u64 } else { 1u64 })
         }
         "PostMessageA" => .Some(i32_to_rax(post_message_a(mut state.user32, args.rcx, low_u32(args.rdx), args.r8, args.r9)))
-        "MsgWaitForMultipleObjectsEx" => .Some(args.rcx & 0xFFFF_FFFFu64)
+        "MsgWaitForMultipleObjectsEx" => {
+            let flags = low_u32(args.try_arg_u64(4) ?? 0u64)
+            .Some(msg_wait_for_multiple_objects_ex_impl(state, low_u32(args.rcx), args.rdx, low_u32(args.r9), flags))
+        }
         // gdi32.dll
         "GetStockObject" => .Some(HGDIOBJ_STOCK_BASE + (args.rcx & 0xFFu64))
         "CreateFontA" | "CreateFontIndirectA" => {
@@ -1229,6 +1232,7 @@ priv fn dispatch_boot_export(
             let _ = guest_write_u32(va, 72u32)
             port_guest_mem.GuestMemSys.wr_u64(va + 8u64, state.ext.fg_hwnd)
             port_guest_mem.GuestMemSys.wr_u64(va + 16u64, state.ext.focus_hwnd)
+            port_guest_mem.GuestMemSys.wr_u64(va + 24u64, state.ext.capture_hwnd)
             .Some(1u64)
         }
         "GetTopWindow" | "WindowFromPoint" => .Some(state.ext.fg_hwnd)
@@ -1325,14 +1329,7 @@ priv fn dispatch_boot_export(
             state.ext.registered_msgs.insert(move key, atom)
             .Some(atom.to_u64())
         }
-        "SendInput" => {
-            if args.arg_i32(2) <= 0i32 {
-                set_last_error(ERROR_INVALID_PARAMETER)
-            } else {
-                set_last_error(ERROR_CALL_NOT_IMPLEMENTED_U32)
-            }
-            .Some(0u64)
-        }
+        "SendInput" => .Some(send_input_impl(mut state, low_u32(args.rcx), args.rdx, args.arg_i32(2)))
         "CreateDIBSection" => .Some(create_dib_section(
             mut state.gdi32,
             args.rcx,

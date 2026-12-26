@@ -90,7 +90,7 @@ priv layer WaveUser32DHost(
     fn desktop_hwnd() -> u64 {
         wb_fwd0(port_wave_abi.WAVE_OP_USER32_WINDOW_LIFECYCLE, 4u64) ?? win32_user32_d.DESKTOP_HWND_VAL
     }
-    fn desktop_handle_allowed(_hwnd: u64) -> bool { true }
+    fn desktop_handle_allowed(hwnd: u64) -> bool { wb_w2f_desktop_allowed(sh, hwnd) }
     fn window_info(hwnd: u64) -> Option<win32_user32_d.HostWindowInfo> {
         let s = wb_win_snap(hwnd)?
         let cr = WbRect {
@@ -152,7 +152,7 @@ priv layer WaveUser32DHost(
         wb_hit_test_from_point(pt.x, pt.y)
     }
     fn window_has_queue(tid: u32) -> bool { wb_has_gui_thread_info(tid) }
-    fn ensure_gui_thread() -> Option<bool> { .None }
+    fn ensure_gui_thread() -> Option<bool> { wb_w2f_ensure_queue(wb_w2f_cur_tid()); .Some(true) }
     fn current_thread_desktop() -> u64 {
         let tid = match wb_pid_tid() { .Some((_, t, _)) => t, .None => return 0u64 }
         wb_call1(sh, "user32.dll", "GetThreadDesktop", tid.to_u64()) ?? 0u64
@@ -171,7 +171,7 @@ priv layer WaveUser32DHost(
         let tid = match wb_pid_tid() { .Some((_, t, _)) => t, .None => 0u32 }
         match wb_v2_gui_thread_info(tid) { .Some((cap, _, _)) => cap, .None => 0u64 }
     }
-    fn set_active_window(_hwnd: u64) -> Option<u64> { .None }
+    fn set_active_window(hwnd: u64) -> Option<u64> { wb_w2f_set_active_window(hwnd) }
     fn set_capture(hwnd: u64) -> Option<u64> {
         wb_fwd1(port_wave_abi.WAVE_OP_USER32_WINDOW_MUTATE, 9u64, hwnd)
     }
@@ -236,7 +236,7 @@ priv layer WaveUser32DHost(
         let sub = if ansi { 6u64 } else { 5u64 }
         wb_fwd4(port_wave_abi.WAVE_OP_USER32_CLASS_OP, sub, hwnd, msg.to_u64(), wp, lp) ?? 0u64
     }
-    fn queue_set_paint_pending(_hwnd: u64, _pending: bool) {}
+    fn queue_set_paint_pending(hwnd: u64, pending: bool) { wb_v2_sh_set_u64(WB_SHK_U32_W2F_PAINT_PEND, hwnd, if pending { 1u64 } else { 0u64 }) }
     fn set_window_pos_frame(hwnd: u64, redraw: bool) {
         let flags: u64 = 0x0037u64 | (if redraw { 0u64 } else { 0x0008u64 })
         let a: [u64; 7] = [hwnd, 0u64, 0u64, 0u64, 0u64, 0u64, flags]
@@ -768,7 +768,7 @@ priv layer WaveUser32EHost(
     fn host_set_cursor(handle: u64) -> Option<u64> {
         wb_call1(sh, "user32.dll", "SetCursor", handle)
     }
-    fn host_cursor_suppressed() -> bool { false }
+    fn host_cursor_suppressed() -> bool { wb_w2f_cursor_suppressed() }
     fn host_effective_cursor(raw: u64, _visible: bool) -> u64 { raw }
     fn host_animated_frame(_handle: u64, _step: u32) -> Option<win32_user32_e.AnimatedFrame> { .None }
     fn host_icon_step(handle: u64, _step: u32) -> u64 { handle }
@@ -787,12 +787,23 @@ priv layer WaveUser32EHost(
         })
     }
     fn host_icon_frame(_handle: u64) -> Option<win32_user32_e.IconFrame> { .None }
+    fn host_create_icon_from_dib(
+        f_icon: bool,
+        width: u32,
+        height: u32,
+        bgra: [u8],
+        and_mask: [u8],
+        has_mono_xor: bool,
+        mono_xor: [u8],
+    ) -> u64 {
+        wb_w2f_create_icon_from_dib(sh, f_icon, width, height, bgra, and_mask, has_mono_xor, mono_xor)
+    }
     fn host_decode_png(bytes: [u8]) -> Option<win32_user32_e.DecodedImage> { wb_v2_decode_png(bytes) }
     fn host_on_cursor_state_changed() {}
     fn host_set_shell_clip(rotation: u32, regions: [win32_user32_e.Rect]) { wb_v2_set_shell_clip(rotation, regions) }
 
     // Window state and lifecycle (36)
-    fn desktop_handle_allowed(_hwnd: u64) -> bool { true }
+    fn desktop_handle_allowed(hwnd: u64) -> bool { wb_w2f_desktop_allowed(sh, hwnd) }
     fn full_window_handle(hwnd: u64) -> u64 { hwnd }
     fn window_exists(hwnd: u64) -> bool { wb_is_window(hwnd) }
     fn window_snap(hwnd: u64) -> Option<win32_user32_e.WindowSnap> {
@@ -939,9 +950,9 @@ priv layer WaveUser32EHost(
     fn dwm_compose_client(_hwnd: u64, _dest: u64) -> bool { false }
     fn floating_combo_list(_hwnd: u64) -> bool { false }
     fn paint_wallpaper(_hdc: u64, _client: win32_user32_e.Rect) -> i32 { 0i32 }
-    fn on_shell_window_set(_hwnd: u64) {}
-    fn publish_notify_window(_hwnd: u64) {}
-    fn is_ghosting_disabled() -> bool { false }
+    fn on_shell_window_set(hwnd: u64) { wb_v2_sh_set_u64(WB_SHK_U32_W2F_SHELL_WIN, 0u64, hwnd) }
+    fn publish_notify_window(hwnd: u64) { wb_v2_sh_set_u64(WB_SHK_U32_W2F_NOTIFY_WIN, 0u64, hwnd) }
+    fn is_ghosting_disabled() -> bool { wb_v2_sh_get_u64(WB_SHK_U32_W2F_GHOST_OFF, 0u64) == .Some(1u64) }
     fn shift_down() -> bool {
         (wb_lo16(wb_fwd1(port_wave_abi.WAVE_OP_USER32_INPUT_KBD, 0u64, 0x10u64) ?? 0u64) & 0x8000u16) != 0u16
     }

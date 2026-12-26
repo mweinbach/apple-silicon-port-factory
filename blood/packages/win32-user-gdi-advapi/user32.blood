@@ -1083,14 +1083,17 @@ pub fn destroy_window(
     WIN32_TRUE
 }
 
-/// Explicit-`tid` implementation of Win32 `PostMessageW`.
-pub fn post_message_w_for_tid(
+/// Enqueue a `Msg` on `target_tid` with explicit timestamp and cursor coordinates.
+pub fn post_message_with_time_for_tid(
     mut state: User32State,
     caller_tid: u64,
     hwnd: u64,
     message: u32,
     wparam: u64,
     lparam: u64,
+    time_ms: u32,
+    pt_x: i32,
+    pt_y: i32,
 ) -> i32 needs { port_guest_mem.GuestMemSys } {
     let target_tid = if hwnd == 0 {
         if caller_tid == 0 { 1 } else { caller_tid }
@@ -1117,13 +1120,58 @@ pub fn post_message_w_for_tid(
         message
         wparam
         lparam
-        time: monotonic_time_ms()
-        pt_x: 0
-        pt_y: 0
+        time: time_ms
+        pt_x
+        pt_y
     }
     queue.push(msg)
     state.queues.insert(target_tid, move queue)
     WIN32_TRUE
+}
+
+/// Return `true` iff `caller_tid`'s queue contains a message matching `wake_mask`.
+pub fn has_queued_message_matching(state: User32State, caller_tid: u64, wake_mask: u32) -> bool {
+    if wake_mask == 0u32 { return false }
+    let eff_tid = if caller_tid == 0 { 1 } else { caller_tid }
+    let .Some(q) = state.queues.get_view(eff_tid) else { return false }
+    for i in 0u64..q.len() {
+        let m = q[i].message
+        let bit: u32 = if m == 0x0200u32 {
+            0x0002u32 // QS_MOUSEMOVE
+        } else if m >= 0x0201u32 && m <= 0x020Eu32 {
+            0x0004u32 // QS_MOUSEBUTTON
+        } else if m >= WM_KEYDOWN && m <= WM_SYSDEADCHAR {
+            0x0001u32 // QS_KEY
+        } else if m == WM_INPUT {
+            0x0400u32 // QS_RAWINPUT
+        } else if m == 0x000Fu32 {
+            0x0020u32 // QS_PAINT
+        } else if m == 0x0113u32 {
+            0x0010u32 // QS_TIMER
+        } else if m == 0x0312u32 {
+            0x0080u32 // QS_HOTKEY
+        } else if m >= 0x0245u32 && m <= 0x0247u32 {
+            0x0400u32 // QS_POINTER -> QS_RAWINPUT / QS_POSTMESSAGE
+        } else {
+            0x0008u32 // QS_POSTMESSAGE
+        }
+        if (wake_mask & bit) != 0u32 || (wake_mask & 0x0100u32) != 0u32 {
+            return true
+        }
+    }
+    false
+}
+
+/// Explicit-`tid` implementation of Win32 `PostMessageW`.
+pub fn post_message_w_for_tid(
+    mut state: User32State,
+    caller_tid: u64,
+    hwnd: u64,
+    message: u32,
+    wparam: u64,
+    lparam: u64,
+) -> i32 needs { port_guest_mem.GuestMemSys } {
+    post_message_with_time_for_tid(mut state, caller_tid, hwnd, message, wparam, lparam, monotonic_time_ms(), 0, 0)
 }
 
 /// Win32 `PostMessageW(hWnd, Msg, wParam, lParam)`.

@@ -92,7 +92,38 @@ pub fn delete_object_gdi_with_fallback(
     if is_local_gdi_object(ho) {
         return delete_object_gdi(mut state, ho)
     }
-    GdiFallbackHook.delete_object(ho) ?? WIN32_FALSE
+    let was_font = state.fonts.remove(ho)
+    let fb = GdiFallbackHook.delete_object(ho)
+    match fb {
+        .Some(v) if v != WIN32_FALSE => v
+        _ => if was_font { WIN32_TRUE } else { WIN32_FALSE }
+    }
+}
+
+/// Build `(hbmMask, hbmColor)` for `GetIconInfo`. Monochrome (`1bpp`) icons
+/// pack `AND` rows followed by `XOR` rows into a double-height `hbmMask` with
+/// `hbmColor == 0` per Win32 `ICONINFO` semantics.
+priv fn build_icon_info_bitmaps(
+    mut state: Gdi32State,
+    move mask: BitmapObj,
+    move color: BitmapObj,
+) -> (u64, u64) {
+    if color.bpp == 1u16 && mask.width == color.width && mask.height == color.height {
+        let total = mask.bits.len() + color.bits.len()
+        let combined: Vec<u8> = Vec.with_capacity(total)
+        for i in 0u64..mask.bits.len() { combined.push(mask.bits[i]) }
+        for i in 0u64..color.bits.len() { combined.push(color.bits[i]) }
+        let dbl = BitmapObj {
+            width: mask.width
+            height: mask.height * 2u32
+            bpp: 1u16
+            bits: move combined
+        }
+        return (insert_bitmap(mut state, move dbl), 0u64)
+    }
+    let h_mask = insert_bitmap(mut state, move mask)
+    let h_color = insert_bitmap(mut state, move color)
+    (h_mask, h_color)
 }
 
 /// Return the effective Win32 process ID: non-zero `TEB.ClientId.UniqueProcess`

@@ -132,3 +132,120 @@ test "uga GdiFallbackHook OBJ_PAL OBJ_DC TEB pid GWLP_HINSTANCE and EnumDisplayM
         }
     }
 }
+
+test "uga W2-F HFONT delete_object, GetGUIThreadInfo capture, SendInput, MsgWait, and mono GetIconInfo" {
+    provide { port_guest_mem.GuestMemSys } {
+        let saved_err = get_last_error()
+        let saved_teb = win32_rt_base.tls_get_teb()
+        let page = port_guest_mem.vm_alloc(0, 8192u64, port_guest_mem.PROT_RW, false)?
+        defer {
+            win32_rt_base.tls_set_teb(saved_teb)
+            set_last_error(saved_err)
+            let _ = (try port_guest_mem.vm_free(page, 8192u64)).is_ok()
+        }
+        let st = UserGdiAdvapiState.new()
+        defer st.destroy()
+
+        // 1. CreateFontA registers in state.fonts; delete_object_gdi_with_fallback removes it and calls hook.
+        provide { GuestWndProc.Zero } {
+            let hf = dispatch_export(mut st, DLL_GDI32, "CreateFontIndirectA", Win64Args.from_regs(0, 0, 0, 0, 0)) ?? 0u64
+            assert hf != 0u64
+            let dc = create_compatible_dc(mut st.gdi32, 0u64)
+            assert select_object(mut st.gdi32, dc, hf) != 0u64
+            let log_va = page + 0x100u64
+            let _ = (try port_guest_mem.zero(log_va, 24u64)).is_ok()
+            provide { KeyLayoutHook.UsFallback, RecordingGdiFallback(log_va) } {
+                let del_id = EXPORT_DELETE_OBJECT
+                assert dispatch_by_id_with_all_hooks(mut st, del_id, Win64Args.from_regs(hf, 0, 0, 0, 0)) == .Some(1u64)
+                assert port_guest_mem.GuestMemSys.rd_u64(log_va + 16u64) == hf
+            }
+            assert !st.gdi32.fonts.contains(hf)
+            // Direct-only font without a hook still deletes once (TRUE then FALSE).
+            let hf2 = dispatch_export(mut st, DLL_GDI32, "CreateFontA", Win64Args.default()) ?? 0u64
+            assert dispatch_export(mut st, DLL_GDI32, "DeleteObject", Win64Args.from_regs(hf2, 0, 0, 0, 0)) == .Some(1u64)
+            assert dispatch_export(mut st, DLL_GDI32, "DeleteObject", Win64Args.from_regs(hf2, 0, 0, 0, 0)) == .Some(0u64)
+            assert delete_dc(mut st.gdi32, dc) == WIN32_TRUE
+
+            // 2. GetGUIThreadInfo reports hwndCapture at +24 and DestroyWindow clears it.
+            let hw = create_window_ex_w(mut st.user32, CreateWindowExArgs {
+                class_name: ATOM_DIALOG.to_u64(), width: 40i32, height: 40i32,
+            })
+            assert hw != 0u64
+            let _ = dispatch_export(mut st, DLL_USER32, "SetCapture", Win64Args.from_regs(hw, 0, 0, 0, 0))
+            let gti_va = page + 0x200u64
+            let _ = guest_write_u32(gti_va, 72u32)
+            assert dispatch_export(mut st, DLL_USER32, "GetGUIThreadInfo", Win64Args.from_regs(0, gti_va, 0, 0, 0)) == .Some(1u64)
+            assert port_guest_mem.GuestMemSys.rd_u64(gti_va + 24u64) == hw
+
+            // 3. MsgWaitForMultipleObjectsEx returns WAIT_TIMEOUT when empty, count when queued, WAIT_FAILED when count > 63.
+            assert dispatch_export(mut st, DLL_USER32, "MsgWaitForMultipleObjectsEx", Win64Args.from_regs(0, 0, 0, 0x1CFFu64, 0)) == .Some(258u64)
+            assert dispatch_export(mut st, DLL_USER32, "MsgWaitForMultipleObjectsEx", Win64Args.from_regs(64, page, 0, 0x1CFFu64, 0)) == .Some(0xFFFF_FFFFu64)
+            assert post_message_w(mut st.user32, hw, WM_USER + 1u32, 0u64, 0u64) == WIN32_TRUE
+            assert dispatch_export(mut st, DLL_USER32, "MsgWaitForMultipleObjectsEx", Win64Args.from_regs(0, 0, 0, 0x0008u64, 0)) == .Some(0u64)
+            let msg_va = page + 0x280u64
+            assert peek_message_w(mut st.user32, msg_va, hw, 0u32, 0u32, PM_REMOVE) == WIN32_TRUE
+
+            // 4. SendInput injects mouse move with explicit timestamp, buttons, and keyboard, and rejects bad cbSize/VA.
+            let inp_va = page + 0x300u64
+            let _ = (try port_guest_mem.zero(inp_va, 120u64)).is_ok()
+            // [0]: mouse move (+3, +4), time=601
+            let _ = guest_write_u32(inp_va + 0u64, 0u32)
+            let _ = guest_write_u32(inp_va + 8u64, 3u32)
+            let _ = guest_write_u32(inp_va + 12u64, 4u32)
+            let _ = guest_write_u32(inp_va + 20u64, 0x0001u32)
+            let _ = guest_write_u32(inp_va + 24u64, 601u32)
+            // [1]: keydown 'A' (0x41), time=602
+            let _ = guest_write_u32(inp_va + 40u64, 1u32)
+            let _ = guest_write_u32(inp_va + 48u64, 0x001E_0041u32)
+            let _ = guest_write_u32(inp_va + 52u64, 0u32)
+            let _ = guest_write_u32(inp_va + 56u64, 602u32)
+            let _ = dispatch_export(mut st, DLL_USER32, "SetFocus", Win64Args.from_regs(hw, 0, 0, 0, 0))
+            assert dispatch_export(mut st, DLL_USER32, "SendInput", Win64Args.from_regs(2, inp_va, 40, 0, 0)) == .Some(2u64)
+            assert dispatch_export(mut st, DLL_USER32, "SendInput", Win64Args.from_regs(0, 0, 40, 0, 0)) == .Some(0u64)
+            assert dispatch_export(mut st, DLL_USER32, "SendInput", Win64Args.from_regs(1, 0, 40, 0, 0)) == .Some(0u64)
+            assert dispatch_export(mut st, DLL_USER32, "SendInput", Win64Args.from_regs(1, inp_va, 39, 0, 0)) == .Some(0u64)
+            assert peek_message_w(mut st.user32, msg_va, hw, 0u32, 0u32, PM_REMOVE) == WIN32_TRUE
+            assert port_guest_mem.GuestMemSys.rd_u32(msg_va + MSG_OFF_MESSAGE) == 0x0200u32
+            assert port_guest_mem.GuestMemSys.rd_u32(msg_va + MSG_OFF_TIME) == 601u32
+            assert peek_message_w(mut st.user32, msg_va, hw, 0u32, 0u32, PM_REMOVE) == WIN32_TRUE
+            assert port_guest_mem.GuestMemSys.rd_u32(msg_va + MSG_OFF_MESSAGE) == WM_KEYDOWN
+            assert (st.ext.key_state[0x41u64] & 0x80u8) != 0u8
+
+            assert dispatch_export(mut st, DLL_USER32, "DestroyWindow", Win64Args.from_regs(hw, 0, 0, 0, 0)) == .Some(1u64)
+            let _ = guest_write_u32(gti_va, 72u32)
+            assert dispatch_export(mut st, DLL_USER32, "GetGUIThreadInfo", Win64Args.from_regs(0, gti_va, 0, 0, 0)) == .Some(1u64)
+            assert port_guest_mem.GuestMemSys.rd_u64(gti_va + 24u64) == 0u64
+
+            // 5. Monochrome 1bpp icon produces hbmColor == 0 and double-height hbmMask (AND || XOR).
+            let dib_va = page + 0x400u64
+            let _ = (try port_guest_mem.zero(dib_va, 64u64)).is_ok()
+            let _ = guest_write_u32(dib_va + 0u64, 40u32)
+            let _ = guest_write_u32(dib_va + 4u64, 4u32)
+            let _ = guest_write_u32(dib_va + 8u64, (-4i32).cast_unsigned()) // top-down 4x2 (doubled)
+            port_guest_mem.GuestMemSys.wr_u16(dib_va + 12u64, 1u16)
+            port_guest_mem.GuestMemSys.wr_u16(dib_va + 14u64, 1u16)
+            let _ = guest_write_u32(dib_va + 32u64, 2u32)
+            // Palette [0]=black, [1]=white; XOR at +48 (2 rows x 4B), AND at +56 (2 rows x 4B)
+            let _ = guest_write_u32(dib_va + 44u64, 0x00FF_FFFFu32)
+            port_guest_mem.GuestMemSys.wr_u8(dib_va + 48u64, 0x50u8)
+            port_guest_mem.GuestMemSys.wr_u8(dib_va + 52u64, 0xA0u8)
+            port_guest_mem.GuestMemSys.wr_u8(dib_va + 56u64, 0x30u8)
+            port_guest_mem.GuestMemSys.wr_u8(dib_va + 60u64, 0xC0u8)
+            let hico = create_icon_from_resource_ex(mut st.gdi32, dib_va, 64u32, 1i32, 0x0003_0000u32, 4i32, 2i32, 0u32)
+            assert hico != 0u64
+            let ii_va = page + 0x500u64
+            assert get_icon_info(mut st.gdi32, hico, ii_va) == WIN32_TRUE
+            let hmask = port_guest_mem.GuestMemSys.rd_u64(ii_va + 16u64)
+            let hcolor = port_guest_mem.GuestMemSys.rd_u64(ii_va + 24u64)
+            assert hmask != 0u64 && hcolor == 0u64
+            let bits_va = page + 0x540u64
+            assert get_bitmap_bits(st.gdi32, hmask, 8i32, bits_va) == 8i32
+            assert port_guest_mem.GuestMemSys.rd_u8(bits_va + 0u64) == 0x30u8
+            assert port_guest_mem.GuestMemSys.rd_u8(bits_va + 2u64) == 0xC0u8
+            assert port_guest_mem.GuestMemSys.rd_u8(bits_va + 4u64) == 0x50u8
+            assert port_guest_mem.GuestMemSys.rd_u8(bits_va + 6u64) == 0xA0u8
+            assert delete_object_gdi(mut st.gdi32, hmask) == WIN32_TRUE
+            assert destroy_icon(mut st.gdi32, hico) == WIN32_TRUE
+        }
+    }
+}

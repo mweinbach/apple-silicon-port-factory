@@ -535,6 +535,13 @@ pub fn dispatch_by_id_with_all_hooks(
                 id == EXPORT_SYSTEM_PARAMETERS_INFO_W,
             )))
         }
+        if id == EXPORT_DESTROY_WINDOW {
+            let ok = destroy_window(mut state.user32, args.rcx)
+            if ok != WIN32_FALSE && state.ext.capture_hwnd == args.rcx {
+                state.ext.capture_hwnd = 0u64
+            }
+            return .Some(i32_to_rax(ok))
+        }
         return dispatch_user32(mut state.user32, state.display, entry.symbol, args)
     }
     if entry.dll == DLL_GDI32 {
@@ -609,6 +616,13 @@ pub fn dispatch_export_with_all_hooks(
                 low_u32(args.r9),
                 symbol == "SystemParametersInfoW",
             )))
+        }
+        if symbol == "DestroyWindow" {
+            let ok = destroy_window(mut state.user32, args.rcx)
+            if ok != WIN32_FALSE && state.ext.capture_hwnd == args.rcx {
+                state.ext.capture_hwnd = 0u64
+            }
+            return .Some(i32_to_rax(ok))
         }
         if dispatch_user32(mut state.user32, state.display, symbol, args) is .Some(v) { return .Some(v) }
         return dispatch_boot_export_for_dll(mut state, DLL_USER32, symbol, args)

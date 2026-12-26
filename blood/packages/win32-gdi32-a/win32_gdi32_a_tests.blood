@@ -79,6 +79,7 @@ priv struct ProbeHostCfg {
     pub mirror_width: i32
     pub icm_on: bool
     pub digest_va: u64
+    pub alloc_font: u64 = 0u64
 }
 
 priv layer ProbeHost(cfg: ProbeHostCfg): Gdi32AHost needs { port_guest_mem.GuestMemSys } {
@@ -153,6 +154,7 @@ priv layer ProbeHost(cfg: ProbeHostCfg): Gdi32AHost needs { port_guest_mem.Guest
     fn font_remove_mem_resource(_h: u64) -> bool { false }
     fn font_set_eudc_enabled(_enable: bool) -> bool { true }
     fn font_release(_hfont: u64) {}
+    fn font_alloc_handle() -> u64 { cfg.alloc_font }
     fn path_is_recording(_hdc: u64) -> bool { false }
     fn path_move_to(_hdc: u64, _x: i32, _y: i32) {}
     fn path_record_box(_hdc: u64, _r: GdiRect, _hc: bool, _cw: i32, _ch: i32) -> bool { false }
@@ -1111,5 +1113,32 @@ test "internal delete_dc dispatch slot stays unexported and deletes 0xA4 DCs" {
         }
         st.destroy()
         assert dispatch_va(mut st, INTERNAL_DELETE_DC_VA, Win64Args.from_host_call(0u64, 0u64, 0u64, 0u64, 0u64)).is_none()
+    }
+}
+
+test "font_alloc_handle overrides HFONT handle when non-zero and falls back otherwise" {
+    provide { port_guest_mem.GuestMemSys } {
+        let page = port_guest_mem.vm_alloc(0u64, 4096u64, port_guest_mem.PROT_RW, false)?
+        defer { let _ = (try port_guest_mem.vm_free(page, 4096u64)).is_ok() }
+        let _ = (try port_guest_mem.zero(page, 92u64)).is_ok()
+        let st = Gdi32AState.new()?
+        defer st.destroy()
+        let cfg = default_probe_cfg()
+        cfg.alloc_font = 0x0002_0077u64
+        let va_indirect = DISPATCH_BASE + 19u64 * DISPATCH_STRIDE
+        let va_font_w = DISPATCH_BASE + 20u64 * DISPATCH_STRIDE
+        provide { ProbeHost(cfg) } {
+            let h1 = dispatch_va_with_host(mut st, va_indirect, Win64Args.from_host_call(page, 0u64, 0u64, 0u64, 0u64)) ?? 0u64
+            assert h1 == 0x0002_0077u64
+            assert st.fonts.contains(h1)
+            // Duplicate host handle falls back to GDI32A_FONT_TAG.
+            let h2 = dispatch_va_with_host(mut st, va_font_w, Win64Args.from_host_call(16u64, 0u64, 0u64, 0u64, 0u64)) ?? 0u64
+            assert (h2 & GDI32A_TAG_MASK) == GDI32A_FONT_TAG
+        }
+        cfg.alloc_font = 0x0002_0088u64
+        provide { ProbeHost(cfg) } {
+            let h3 = dispatch_va_with_host(mut st, va_font_w, Win64Args.from_host_call(16u64, 0u64, 0u64, 0u64, 0u64)) ?? 0u64
+            assert h3 == 0x0002_0088u64
+        }
     }
 }

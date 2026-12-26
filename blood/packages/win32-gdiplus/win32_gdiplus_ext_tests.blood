@@ -392,3 +392,63 @@ test "lazy ICO rollback, multi-rect clip Exclude/Xor/Complement, and DirectDraw7
         assert st.heap_live_blocks() == 0
     }
 }
+
+priv layer MockDcompHook: DcompHostHook needs { port_guest_mem.GuestMemSys } {
+    fn create_device(version: u32, _rdev: u64, _iid_va: u64, out_va: u64) -> Option<i32> {
+        let _ = guest_wr_u64(out_va, 0xD000u64 + version.to_u64())
+        .Some(win32_abi_core.S_OK)
+    }
+    fn create_surface_handle(access: u32, _sa: u64, out_va: u64) -> Option<i32> {
+        let _ = guest_wr_u64(out_va, 0x5000u64 + access.to_u64())
+        .Some(win32_abi_core.S_OK)
+    }
+    fn attach_mouse_wheel_to_hwnd(_visual: u64, _hwnd: u64, enable: i32) -> Option<i32> {
+        .Some(if enable != 0i32 { win32_abi_core.S_OK } else { win32_abi_core.S_FALSE })
+    }
+    fn attach_mouse_drag_to_hwnd(_visual: u64, _hwnd: u64, _enable: i32) -> Option<i32> {
+        .None
+    }
+}
+
+test "DcompHostHook delegation and RegisterOptions.skip_dcomp" {
+    provide { port_guest_mem.GuestMemSys, std.sys.MemFs } {
+        let (base, len) = alloc_scratch(1)
+        defer free_scratch(base, len)
+        let st = GdiplusState.new()
+        defer st.destroy()
+        let out_va = base + 16u64
+        let .Some(va_dev2) = export_va_for(DLL_DCOMP, "DCompositionCreateDevice2") else { assert false; return }
+        let .Some(va_surf) = export_va_for(DLL_DCOMP, "DCompositionCreateSurfaceHandle") else { assert false; return }
+        let .Some(va_wheel) = export_va_for(DLL_DCOMP, "DCompositionAttachMouseWheelToHwnd") else { assert false; return }
+        let .Some(va_drag) = export_va_for(DLL_DCOMP, "DCompositionAttachMouseDragToHwnd") else { assert false; return }
+
+        // Default dispatch stays E_NOTIMPL and zeroes out-pointer.
+        let _ = guest_wr_u64(out_va, 0xDEADu64)
+        assert dispatch_gdiplus(mut st, va_dev2, Win64Args.from_host_call(0, 0, out_va, 0, 0))
+            == .Some(ret_hr(win32_abi_core.E_NOTIMPL))
+        assert guest_rd_u64(out_va) == .Some(0u64)
+
+        // MockDcompHook intercepts create/surface/wheel; drag returns None -> E_NOTIMPL; NULL out -> E_POINTER.
+        provide { GdipStreamHook.Unavailable, MockDcompHook } {
+            assert dispatch_gdiplus_with_all_hooks(mut st, va_dev2, Win64Args.from_host_call(0, 0, 0, 0, 0))
+                == .Some(ret_hr(win32_abi_core.E_POINTER))
+            assert dispatch_gdiplus_with_all_hooks(mut st, va_dev2, Win64Args.from_host_call(0, 0, out_va, 0, 0))
+                == .Some(ret_hr(win32_abi_core.S_OK))
+            assert guest_rd_u64(out_va) == .Some(0xD002u64)
+            assert dispatch_gdiplus_with_all_hooks(mut st, va_surf, Win64Args.from_host_call(3, 0, out_va, 0, 0))
+                == .Some(ret_hr(win32_abi_core.S_OK))
+            assert guest_rd_u64(out_va) == .Some(0x5003u64)
+            assert dispatch_gdiplus_with_all_hooks(mut st, va_wheel, Win64Args.from_host_call(1, 2, 1, 0, 0))
+                == .Some(ret_hr(win32_abi_core.S_OK))
+            assert dispatch_gdiplus_with_all_hooks(mut st, va_drag, Win64Args.from_host_call(1, 2, 1, 0, 0))
+                == .Some(ret_hr(win32_abi_core.E_NOTIMPL))
+        }
+
+        // RegisterOptions.skip_dcomp skips dcomp.dll while keeping gdiplus/dxva2/ddraw registered at stable VAs.
+        let reg = win32_abi_core.DllRegistry.new()
+        register_exports_with_options(mut reg, RegisterOptions { skip_dcomp: true })
+        assert (try reg.resolve_name(DLL_DCOMP, "DCompositionCreateDevice")).is_err()
+        assert (try reg.resolve_name(DLL_GDIPLUS, "GdiplusStartup")).is_ok()
+        assert (try reg.resolve_name(DLL_DDRAW, "DirectDrawCreate")).is_ok()
+    }
+}

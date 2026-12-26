@@ -101,11 +101,11 @@ priv layer WaveWin32uFHost(
     fn set_window_dialog_dpi_behavior(_h: u64, _m: u32, _v: u32) -> bool { false } // fallback
     fn set_window_dialog_pointer(_h: u64, _p: u64) -> bool { false } // fallback
     fn set_window_msgbox(_h: u64) -> bool { false } // fallback
-    fn set_window_band(_h: u64, _exp: u32, _b: u32) -> bool { false } // fallback
-    fn uiaccess_zorder_enabled() -> bool { false } // fallback
+    fn set_window_band(h: u64, exp: u32, b: u32) -> bool { wb_w2f_set_win_band(h, exp, b) } // live
+    fn uiaccess_zorder_enabled() -> bool { wb_shared_lookup_le(WB_SHK_W2F_UIACCESS_Z, 0u64) is .Some(p) && p.0 != 0u64 } // live
     fn set_window_override_dpi(_h: u64, _hv: bool, _d: u32) {} // fallback
     fn set_window_dpi_defer(_h: u64, _d: bool, _hd: bool, _dd: u32, _hp: bool, _pd: u32) {} // fallback
-    fn set_window_normal_rect(_h: u64, _r: win32_win32u_f.Rect) {} // fallback
+    fn set_window_normal_rect(h: u64, r: win32_win32u_f.Rect) { let _ = wb_w2f_set_win_norm_rect(h, r.left, r.top, r.right, r.bottom) } // live
     fn set_window_arranged_rect(_h: u64, _hv: bool, _r: win32_win32u_f.Rect) {} // fallback
     fn set_window_inherited_monitor(_h: u64, _hv: bool, _hm: u64) {} // fallback
     fn set_window_max_state(_h: u64, _rm: bool, _mx: bool, _mn: bool, _st: u32) {} // fallback
@@ -115,7 +115,7 @@ priv layer WaveWin32uFHost(
     } // live
     fn global_window_dpi() -> u32 { wb_display_dpi() } // live
     fn apply_dpi_change(_h: u64, _o: u32, _n: u32) {} // fallback
-    fn default_minmax(_st: u32, _ex: u32) -> win32_win32u_f.MinMaxSnap { win32_win32u_f.MinMaxSnap {} } // fallback
+    fn default_minmax(st: u32, ex: u32) -> win32_win32u_f.MinMaxSnap { wb_w2f_default_minmax(st, ex) } // live
     fn maximize_bounds_for(hwnd: u64) -> Option<win32_win32u_f.Rect> {
         let r = wb_work_area_for_win(hwnd)
         .Some(win32_win32u_f.Rect { left: r.l, top: r.t, right: r.r, bottom: r.b })
@@ -215,11 +215,11 @@ priv layer WaveWin32uFHost(
     fn do_uninit_message_pump_hook() -> i32 { 0i32 } // fallback
     fn set_thread_state(_st: i32, _mask: i32) -> u32 { 0u32 } // fallback
     fn validate_timer_callback(proc_va: u64) -> i32 { if wb_is_valid_cb(proc_va) { 1i32 } else { 0i32 } } // live
-    fn query_thread_user_flags(_tid: u32) -> u32 { 0u32 } // fallback
-    fn set_thread_user_flags(_tid: u32, _val: u64) -> bool { false } // fallback
-    fn coremsg_init_or_get_iocp(_create: bool) -> u64 { 0u64 } // fallback
-    fn coremsg_attach_window(_hwnd: u64) -> u64 { 0u64 } // fallback
-    fn coremsg_window_registered(_hwnd: u64) -> bool { false } // fallback
+    fn query_thread_user_flags(tid: u32) -> u32 { wb_w2f_get_thr_flags(tid) } // live
+    fn set_thread_user_flags(tid: u32, val: u64) -> bool { wb_w2f_set_thr_flags(tid, val) } // live
+    fn coremsg_init_or_get_iocp(create: bool) -> u64 { wb_w2f_coremsg_iocp(create) } // live
+    fn coremsg_attach_window(hwnd: u64) -> u64 { wb_w2f_coremsg_attach(hwnd) } // live
+    fn coremsg_window_registered(hwnd: u64) -> bool { wb_w2f_coremsg_registered(hwnd) } // live
     fn coremsg_dispatcher_action(_action: win32_win32u_f.DispatcherAction) -> bool { false } // fallback
     fn post_thread_work(_tid: u32, _wid: u64) -> bool { false } // fallback
 
@@ -261,7 +261,7 @@ priv layer WaveWin32uFHost(
     fn force_enable_numpad_translation(_f: i32) -> u64 { 0u64 } // fallback
     fn auto_promote_mouse_in_pointer(_p: u32) -> i32 { 0i32 } // fallback
     fn promote_mouse_in_pointer() -> i32 { 0i32 } // fallback
-    fn is_thread_queue_attached(_tid: u32) -> i32 { 0i32 } // fallback
+    fn is_thread_queue_attached(tid: u32) -> i32 { wb_w2f_queue_attached(tid) } // live
     fn get_foreground_window() -> u64 { wb_fwd(port_wave_abi.WAVE_OP_USER32_WINDOW_QUERY, 17u64, []) ?? 0u64 } // live
     fn set_foreground_window(hwnd: u64) -> i32 {
         wb_i32(wb_fwd(port_wave_abi.WAVE_OP_USER32_WINDOW_MUTATE, 8u64, [hwnd]) ?? 0u64)
@@ -282,11 +282,11 @@ priv layer WaveWin32uFHost(
     fn set_auto_rotation(enable: bool) -> i32 {
         wb_i32(wb_call("user32.dll", "SetDisplayAutoRotationPreferences", [if enable { 1u64 } else { 0u64 }]) ?? 0u64)
     } // live
-    fn set_convertible_slate_override(_v: i32) {} // fallback
-    fn set_system_docked_override(_v: i32) {} // fallback
+    fn set_convertible_slate_override(v: i32) { let _ = wb_shared_reg_le(WB_SHK_W2F_SLATE_OVR, 0u64, wb_i32_u64(v), 0u64) } // live
+    fn set_system_docked_override(v: i32) { let _ = wb_shared_reg_le(WB_SHK_W2F_DOCKED_OVR, 0u64, wb_i32_u64(v), 0u64) } // live
     fn same_desktop(tid_a: u32, tid_b: u32) -> bool { wb_same_desktop(tid_a, tid_b) } // live
     fn on_input_desktop() -> bool { wb_is_interactive() } // live
-    fn input_desktop_id() -> Option<u64> { .None } // fallback
+    fn input_desktop_id() -> Option<u64> { wb_w2f_input_desktop_id() } // live
     fn get_system_metrics(index: i32) -> i32 { wb_sys_metric(index) } // live
     fn get_system_metrics_for_dpi(index: i32, dpi: u32) -> i32 {
         wb_i32(wb_call("user32.dll", "GetSystemMetricsForDpi", [wb_i32_u64(index), dpi.to_u64()]) ?? 0u64)

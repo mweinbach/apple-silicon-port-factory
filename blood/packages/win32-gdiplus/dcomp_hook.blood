@@ -1,0 +1,68 @@
+// SPDX-License-Identifier: MIT OR Apache-2.0
+/// Clean-room additive DirectComposition delegation hook (`DcompHostHook`) and
+/// registration options (`RegisterOptions`) for `win32_gdiplus`.
+///
+/// The default `DcompHostHook.Unavailable` layer declines every call, so
+/// callers preserve the existing fail-closed `E_NOTIMPL` behavior until a
+/// runtime (such as `port-runner` routing `dcomp.dll` `#1017` in `wgfx` and
+/// `win32u.dll!NtCreateCompositionSurfaceHandle` in `wwin32u`) installs a live
+/// layer via `dispatch_gdiplus_with_all_hooks` or registers `dcomp.dll`
+/// elsewhere via `register_exports_with_options`.
+namespace win32_gdiplus
+
+/// Optional host hook for `dcomp.dll` named exports owned by `win32_gdiplus`.
+///
+/// Returning `.None` declines the call and falls back to the built-in
+/// fail-closed `E_NOTIMPL` handler (after validating and zeroing out-pointers).
+pub shareable service DcompHostHook default DcompHostHook.Unavailable {
+    /// `version` is `1` (`DCompositionCreateDevice`), `2`, or `3`.
+    fn create_device(version: u32, rendering_device: u64, iid_va: u64, out_device_va: u64) -> Option<i32>
+    fn create_surface_handle(desired_access: u32, security_attrs_va: u64, out_handle_va: u64) -> Option<i32>
+    fn attach_mouse_wheel_to_hwnd(visual: u64, hwnd: u64, enable: i32) -> Option<i32>
+    fn attach_mouse_drag_to_hwnd(visual: u64, hwnd: u64, enable: i32) -> Option<i32>
+}
+
+/// Fail-closed default `DcompHostHook` declining every call.
+pub layer DcompHostHook.Unavailable: DcompHostHook {
+    fn create_device(_version: u32, _rendering_device: u64, _iid_va: u64, _out_device_va: u64) -> Option<i32> { .None }
+    fn create_surface_handle(_desired_access: u32, _security_attrs_va: u64, _out_handle_va: u64) -> Option<i32> { .None }
+    fn attach_mouse_wheel_to_hwnd(_visual: u64, _hwnd: u64, _enable: i32) -> Option<i32> { .None }
+    fn attach_mouse_drag_to_hwnd(_visual: u64, _hwnd: u64, _enable: i32) -> Option<i32> { .None }
+}
+
+/// Additive options for `register_exports_with_options`.
+@derive(Copy, Default, Eq, Show)
+pub struct RegisterOptions {
+    /// When `true`, skip registering `dcomp.dll`'s 8 exports so another shard
+    /// or runtime component can own them directly without altering thunk indices.
+    pub skip_dcomp: bool = false
+}
+
+priv fn dispatch_dcomp_idx_with_hook(
+    idx: u64,
+    args: Win64Args,
+) -> DispatchResult needs { port_guest_mem.GuestMemSys, DcompHostHook } {
+    match idx {
+        0 => {
+            if args.r8 == 0 || !guest_wr_u64(args.r8, 0) { return ret_hr(win32_abi_core.E_POINTER) }
+            ret_hr(DcompHostHook.create_device(1u32, args.rcx, args.rdx, args.r8) ?? win32_abi_core.E_NOTIMPL)
+        }
+        1 => {
+            if args.r8 == 0 || !guest_wr_u64(args.r8, 0) { return ret_hr(win32_abi_core.E_POINTER) }
+            ret_hr(DcompHostHook.create_device(2u32, args.rcx, args.rdx, args.r8) ?? win32_abi_core.E_NOTIMPL)
+        }
+        2 => {
+            if args.r8 == 0 || !guest_wr_u64(args.r8, 0) { return ret_hr(win32_abi_core.E_POINTER) }
+            ret_hr(DcompHostHook.create_device(3u32, args.rcx, args.rdx, args.r8) ?? win32_abi_core.E_NOTIMPL)
+        }
+        3 => {
+            if args.r8 == 0 || !guest_wr_u64(args.r8, 0) { return ret_hr(win32_abi_core.E_POINTER) }
+            ret_hr(DcompHostHook.create_surface_handle(low_u32(args.rcx), args.rdx, args.r8) ?? win32_abi_core.E_NOTIMPL)
+        }
+        4 => ret_hr(DcompHostHook.attach_mouse_wheel_to_hwnd(args.rcx, args.rdx, low_i32(args.r8)) ?? win32_abi_core.E_NOTIMPL)
+        5 => ret_hr(DcompHostHook.attach_mouse_drag_to_hwnd(args.rcx, args.rdx, low_i32(args.r8)) ?? win32_abi_core.E_NOTIMPL)
+        6 => ret_hr(media_dll_can_unload_now())
+        7 => ret_hr(media_dll_get_class_object(args.rcx, args.rdx, args.r8))
+        _ => ret_hr(win32_abi_core.E_NOTIMPL)
+    }
+}

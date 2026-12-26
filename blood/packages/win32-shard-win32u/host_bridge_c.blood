@@ -107,7 +107,7 @@ priv layer WaveWin32uCHost(
         let .Some(r) = wb_window_rect(hwnd) else { return .None }
         .Some(win32_win32u_c.Rect { left: r.l, top: r.t, right: r.r, bottom: r.b })
     } // live
-    fn window_set_normal_rect(_hwnd: u64, _normal: win32_win32u_c.Rect) -> bool { false } // fallback
+    fn window_set_normal_rect(hwnd: u64, normal: win32_win32u_c.Rect) -> bool { wb_w2f_set_win_norm_rect(hwnd, normal.left, normal.top, normal.right, normal.bottom) } // live
     fn window_set_arranged_and_normal(
         _hwnd: u64, _ha: bool, _a: win32_win32u_c.Rect, _sn: bool, _n: win32_win32u_c.Rect,
     ) -> bool { false } // fallback
@@ -130,7 +130,7 @@ priv layer WaveWin32uCHost(
         (wb_fwd(port_wave_abi.WAVE_OP_USER32_MSG_SEND_POST, 0u64, [hwnd, msg.to_u64(), wp, wb_i64_u64(lp)]) ?? 0u64).cast_signed()
     } // live
     fn window_set_shell_boost(_b: bool, _ac: bool) -> bool { false } // fallback
-    fn window_publish_shell_clip(_sh: u64, _rot: u32, _regs: [win32_win32u_c.Rect]) -> bool { false } // fallback
+    fn window_publish_shell_clip(_sh: u64, rot: u32, regs: [win32_win32u_c.Rect]) -> bool { wb_w2f_publish_shell_clip(rot, regs) } // live
     fn window_dwm_cloaked(hwnd: u64) -> u32 { wb_dwm_attr_u32(hwnd, 14u32).ok() ?? 0u32 } // live
     fn window_get_dc(hwnd: u64) -> u64 { wb_fwd(port_wave_abi.WAVE_OP_GDI32_DC_OP, 0u64, [hwnd]) ?? 0u64 } // live
     fn window_child_from_point_ex(parent: u64, x: i32, y: i32, flags: u32) -> u64 {
@@ -172,9 +172,9 @@ priv layer WaveWin32uCHost(
     fn user_get_sys_color(index: i32) -> u32 {
         wb_u32(wb_fwd(port_wave_abi.WAVE_OP_USER32_METRICS_SPI, 1u64, [wb_i32_u64(index)]) ?? 0u64)
     } // live
-    fn user_spi_get_cursor_size() -> Option<u32> { .None } // fallback
+    fn user_spi_get_cursor_size() -> Option<u32> { wb_w2f_spi_cursor_size() } // live
     fn user_get_dpi_for_system() -> u32 { wb_u32(wb_call("user32.dll", "GetDpiForSystem", []) ?? 0u64) } // live
-    fn user_get_process_dpi_context(_proc: u64) -> u64 { 0u64 } // fallback
+    fn user_get_process_dpi_context(proc: u64) -> u64 { wb_w2f_proc_dpi_ctx(proc) } // live
     fn user_get_thread_dpi_awareness() -> i32 {
         let ctx = wb_call("user32.dll", "GetThreadDpiAwarenessContext", []) ?? 0u64
         wb_i32(wb_call("user32.dll", "GetAwarenessFromDpiAwarenessContext", [ctx]) ?? 0u64)
@@ -187,7 +187,7 @@ priv layer WaveWin32uCHost(
     fn user_get_message_extra_info() -> u64 { wb_call("user32.dll", "GetMessageExtraInfo", []) ?? 0u64 } // live
     fn user_in_send_message_ex() -> u64 { wb_call("user32.dll", "InSendMessageEx", [0u64]) ?? 0u64 } // live
     fn user_get_message_time() -> u32 { wb_u32(wb_call("user32.dll", "GetMessageTime", []) ?? 0u64) } // live
-    fn user_disable_ghosting() -> bool { false } // fallback
+    fn user_disable_ghosting() -> bool { wb_w2f_disable_ghosting() } // live
     fn user_trigger_sound_sentry() -> i32 { 0i32 } // fallback
     fn imm_default_ime_wnd(hwnd: u64) -> u64 { wb_call("imm32.dll", "ImmGetDefaultIMEWnd", [hwnd]) ?? 0u64 } // live
     fn imm_default_input_context() -> u64 { 0u64 } // fallback
@@ -308,8 +308,8 @@ priv layer WaveWin32uCHost(
     fn gdi_get_graphics_mode(hdc: u64) -> i32 {
         wb_i32(wb_call("gdi32.dll", "GetGraphicsMode", [hdc]) ?? 0u64)
     } // live
-    fn gdi_refresh_world_transform(_hdc: u64) -> i32 { 0i32 } // fallback
-    fn gdi_refresh_window_org(_hdc: u64) -> i32 { 0i32 } // fallback
+    fn gdi_refresh_world_transform(hdc: u64) -> i32 { wb_w2f_gdi_dc_live(sh, hdc) } // live
+    fn gdi_refresh_window_org(hdc: u64) -> i32 { wb_w2f_gdi_dc_live(sh, hdc) } // live
     fn gdi_set_virtual_resolution(hdc: u64, hx: u32, hy: u32, vx: u32, vy: u32) -> i32 {
         wb_i32(wb_call("gdi32.dll", "SetVirtualResolution", [hdc, hx.to_u64(), hy.to_u64(), vx.to_u64(), vy.to_u64()]) ?? 0u64)
     } // live
@@ -479,7 +479,7 @@ priv layer WaveWin32uDHost(
         (wb_call("user32.dll", "IsChild", [parent, child]) ?? 0u64) != 0u64
     } // live
     fn window_non_immersive(_hwnd: u64) -> bool { false } // fallback
-    fn window_filter_disabled() -> bool { false } // fallback
+    fn window_filter_disabled() -> bool { wb_shared_lookup_le(WB_SHK_W2F_WIN_FILTER_OFF, 0u64) is .Some(p) && p.0 != 0u64 } // live
     fn window_top_level() -> Vec<u64> { wb_top_level_windows() } // live
     fn window_message_only() -> Vec<u64> { [] } // fallback
     fn window_children(parent: u64) -> Vec<u64> { wb_window_children(parent) } // live
@@ -543,7 +543,7 @@ priv layer WaveWin32uDHost(
     ) -> u64 { 0u64 } // fallback
     fn station_names(_st: u64) -> win32_win32u_d.HostStationNames { .Err(WB_ERR_INVALID_HANDLE) } // fallback
     fn desktop_has_windows(_d: u64) -> win32_win32u_d.HostDesktopHosting { .Err(WB_ERR_INVALID_HANDLE) } // fallback
-    fn queue_attached(_tid: u32) -> bool { false } // fallback
+    fn queue_attached(tid: u32) -> bool { wb_w2f_queue_attached(tid) != 0i32 } // live
 
     fn ink_pen_cursor_force_hidden() -> bool { sib_e_ink_pen_hidden(sh) } // live
     fn has_guest_dispatcher() -> bool { wb_can_invoke_guest() } // live

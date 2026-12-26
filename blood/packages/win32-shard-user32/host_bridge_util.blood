@@ -533,7 +533,7 @@ priv fn wb_atom_get_name(sh: std.sync.Shared<port_wave_abi.ShardPkgTable>, is_gl
     let sym = if is_global { "GlobalGetAtomNameW" } else { "GetAtomNameW" }
     let n = wb_lo32(wb_call3(sh, "kernel32.dll", sym, atom.to_u64(), sc.0, 260u64)?)
     if n == 0u32 { return .None }
-    .Some(wb_read_wstr_lossy(sc.0, n.to_u64()))
+    .Some(wb_read_wstr_lossy(sc.0, std.num.min(n.to_u64() + 1u64, 260u64)))
 }
 
 // ---------------------------------------------------------------------------
@@ -666,7 +666,7 @@ priv fn wb_reg_enum_strings(hk: u64) -> Vec<(str, str)> needs { port_guest_mem.G
         if rt != 1u32 && rt != 2u32 { continue }
         let n_cch = port_guest_mem.GuestMemSys.rd_u32(cch_va).to_u64()
         let cb = std.num.min(port_guest_mem.GuestMemSys.rd_u32(cb_va).to_u64(), 14000u64)
-        let nm = wb_read_wstr_lossy(nm_va, n_cch)
+        let nm = wb_read_wstr_lossy(nm_va, std.num.min(n_cch + 1u64, 1000u64))
         let .Some(bytes) = wb_read_bytes(dat_va, cb) else { continue }
         let val = wb_reg_decode_sz(bytes.view_of())
         out.push((nm, if rt == 2u32 { wb_expand_env(val) } else { val }))
@@ -786,7 +786,7 @@ priv fn wb_full_path_name(win_path: str) -> Option<Result<str, u32>> needs { por
     if wb_stage_wstr(src, sc.1 - 8192u64, win_path).is_none() { return .Some(.Err(WB_ERR_INVALID_PARAMETER)) }
     let n = wb_lo32(wb_fwd4(port_wave_abi.WAVE_OP_VFS_RESOLVE_PATH, 4u64, src, 4096u64, dst, 0u64)?)
     if n == 0u32 || n >= 4096u32 { return .Some(.Err(WB_ERR_FILE_NOT_FOUND)) }
-    .Some(.Ok(wb_read_wstr_lossy(dst, n.to_u64())))
+    .Some(.Ok(wb_read_wstr_lossy(dst, n.to_u64() + 1u64)))
 }
 
 priv fn wb_file_attrs(win_path: str) -> u32 needs { port_guest_mem.GuestMemSys, port_wave_abi.WaveHostSys } {
@@ -827,7 +827,7 @@ priv fn wb_system_dir() -> Option<str> needs { port_guest_mem.GuestMemSys, port_
     defer wb_scratch_free(sc)
     let n = wb_lo32(wb_fwd2(port_wave_abi.WAVE_OP_VFS_SPECIAL_DIRS, 2u64, sc.0, 260u64)?)
     if n == 0u32 || n >= 260u32 { return .None }
-    .Some(wb_read_wstr_lossy(sc.0, n.to_u64()))
+    .Some(wb_read_wstr_lossy(sc.0, n.to_u64() + 1u64))
 }
 
 priv fn wb_module_by_name(name: str) -> Option<(u64, u64, bool)> needs { port_guest_mem.GuestMemSys, port_wave_abi.WaveHostSys } {
@@ -892,7 +892,7 @@ priv fn wb_search_path(name: str) -> Option<str> needs { port_guest_mem.GuestMem
     let a: [u64; 6] = [0u64, nm, 0u64, 4096u64, dst, 0u64]
     let n = wb_lo32(wb_fwd(port_wave_abi.WAVE_OP_LOADER_DLL_DIR, 6u64, a)?)
     if n == 0u32 || n >= 4096u32 { return .None }
-    .Some(wb_read_wstr_lossy(dst, n.to_u64()))
+    .Some(wb_read_wstr_lossy(dst, n.to_u64() + 1u64))
 }
 
 // ---------------------------------------------------------------------------

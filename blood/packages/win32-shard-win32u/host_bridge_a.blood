@@ -35,10 +35,8 @@ priv layer WaveGdi32AHost(
         }
         h
     } // live
-    // `user32.dll!WindowFromDC` (`win32-user32-b` slot `0x27`) only calls
-    // `WaveUser32BHost.window_from_dc`, which unconditionally returns `0u64`.
-    // Return `0u64` directly to avoid `0x27 -> 0x04 -> 0x27` slot re-entrancy.
-    fn external_dc_hwnd(_hdc: u64) -> u64 { 0u64 } // fallback
+    // Reads `WB_SHK_W2F_U32_OUTER_DC` (`0x5755_0006`) directly (zero `0x27` cycle).
+    fn external_dc_hwnd(hdc: u64) -> u64 { wb_w2f_outer_dc_hwnd(hdc) } // live
     fn external_dc_is_outer(hdc: u64) -> bool {
         let ty = wb_uga_obj_type(hdc)
         ty == 3u32 || ty == 10u32
@@ -71,7 +69,7 @@ priv layer WaveGdi32AHost(
         .Some(win32_gdi32_a.GdiPoint { x: p.0, y: p.1 })
     } // live
     fn window_shape_rects(hwnd: u64) -> Option<Vec<win32_gdi32_a.GdiRect>> { wb_window_shape_rects(hwnd) } // live
-    fn window_from_dc(_hdc: u64) -> u64 { 0u64 } // fallback
+    fn window_from_dc(hdc: u64) -> u64 { wb_w2f_outer_dc_hwnd(hdc) } // live
     fn invalidate_rect(hwnd: u64, rect: Option<win32_gdi32_a.GdiRect>, erase: bool) -> bool {
         let r_opt: Option<WbRect> = if rect is .Some(r) {
             .Some(WbRect { l: r.left, t: r.top, r: r.right, b: r.bottom })
@@ -109,7 +107,8 @@ priv layer WaveGdi32AHost(
     fn font_add_mem_resource(_fv: u64, _sz: u32, _res: u64, _nf: u64) -> u64 { 0u64 } // fallback
     fn font_remove_mem_resource(_handle: u64) -> bool { false } // fallback
     fn font_set_eudc_enabled(enable: bool) -> bool { sib_gdi_b_eudc_set(sh, enable) } // live
-    fn font_release(_hfont: u64) {} // fallback
+    fn font_release(hfont: u64) { sib_gdi_b_on_font_deleted(sh, hfont) } // live
+    fn font_alloc_handle() -> u64 { wb_w2f_alloc_host_font() } // live
 
     fn path_is_recording(hdc: u64) -> bool { sib_gdi_b_path_rec(sh, hdc) } // live
     fn path_move_to(hdc: u64, x: i32, y: i32) { sib_gdi_b_path_move(sh, hdc, x, y) } // live
@@ -183,8 +182,8 @@ priv layer WaveGdi32BHost(
     fn dc_resolve_font(hdc: u64) -> Option<win32_gdi32_b.FontData> { sib_gdi_a_dc_font(sh, hdc) } // live
     fn font_data_by_handle(hfont: u64) -> Option<win32_gdi32_b.FontData> { sib_gdi_a_font_data(sh, hfont) } // live
     fn dc_set_current_pos(hdc: u64, x: i32, y: i32) -> bool { sib_gdi_a_set_pos(sh, hdc, x, y) } // live
-    fn dc_set_char_extra(_hdc: u64, _extra: i32) -> Option<i32> { .None } // fallback
-    fn dc_set_text_justification(_hdc: u64, _be: i32, _br: i32) -> bool { false } // fallback
+    fn dc_set_char_extra(hdc: u64, extra: i32) -> Option<i32> { wb_w2f_dc_set_char_extra(hdc, extra) } // live
+    fn dc_set_text_justification(hdc: u64, be: i32, br: i32) -> bool { wb_w2f_dc_set_text_just(hdc, be, br) } // live
     fn dc_pen_info(hdc: u64) -> Option<win32_gdi32_b.PenInfo> { sib_gdi_a_pen_info(sh, hdc) } // live
     fn dc_object_serialize(h: u64) -> Option<win32_gdi32_b.HostGdiObj> { sib_gdi_a_serialize_obj(sh, h) } // live
     fn get_device_caps(hdc: u64, index: i32) -> i32 {

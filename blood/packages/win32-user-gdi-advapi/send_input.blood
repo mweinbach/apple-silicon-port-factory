@@ -1,0 +1,293 @@
+// SPDX-License-Identifier: MIT OR Apache-2.0
+/// Clean-room Win32 `SendInput` and direct `MsgWaitForMultipleObjectsEx`
+/// helpers for `win32_user_gdi_advapi`.
+namespace win32_user_gdi_advapi
+
+priv const WIN64_INPUT_SIZE: i32 = 40i32
+priv const WIN64_INPUT_SIZE_U64: u64 = 40u64
+priv const INPUT_TYPE_MOUSE: u32 = 0u32
+priv const INPUT_TYPE_KEYBOARD: u32 = 1u32
+
+priv const MOUSEEVENTF_MOVE: u32 = 0x0001u32
+priv const MOUSEEVENTF_LEFTDOWN: u32 = 0x0002u32
+priv const MOUSEEVENTF_LEFTUP: u32 = 0x0004u32
+priv const MOUSEEVENTF_RIGHTDOWN: u32 = 0x0008u32
+priv const MOUSEEVENTF_RIGHTUP: u32 = 0x0010u32
+priv const MOUSEEVENTF_MIDDLEDOWN: u32 = 0x0020u32
+priv const MOUSEEVENTF_MIDDLEUP: u32 = 0x0040u32
+priv const MOUSEEVENTF_WHEEL: u32 = 0x0800u32
+priv const MOUSEEVENTF_HWHEEL: u32 = 0x1000u32
+priv const MOUSEEVENTF_VIRTUALDESK: u32 = 0x4000u32
+priv const MOUSEEVENTF_ABSOLUTE: u32 = 0x8000u32
+
+priv const KEYEVENTF_EXTENDEDKEY: u32 = 0x0001u32
+priv const KEYEVENTF_KEYUP: u32 = 0x0002u32
+priv const KEYEVENTF_UNICODE: u32 = 0x0004u32
+
+priv const WM_MOUSEMOVE_U32: u32 = 0x0200u32
+priv const WM_LBUTTONDOWN_U32: u32 = 0x0201u32
+priv const WM_LBUTTONUP_U32: u32 = 0x0202u32
+priv const WM_RBUTTONDOWN_U32: u32 = 0x0204u32
+priv const WM_RBUTTONUP_U32: u32 = 0x0205u32
+priv const WM_MBUTTONDOWN_U32: u32 = 0x0207u32
+priv const WM_MBUTTONUP_U32: u32 = 0x0208u32
+priv const WM_MOUSEWHEEL_U32: u32 = 0x020Au32
+priv const WM_MOUSEHWHEEL_U32: u32 = 0x020Eu32
+
+priv const MK_LBUTTON: u32 = 0x0001u32
+priv const MK_RBUTTON: u32 = 0x0002u32
+priv const MK_MBUTTON: u32 = 0x0010u32
+
+priv const MAXIMUM_WAIT_OBJECTS_MSG: u32 = 63u32
+priv const WAIT_TIMEOUT_U64: u64 = 0x0000_0102u64
+priv const WAIT_FAILED_U64: u64 = 0xFFFF_FFFFu64
+priv const MWMO_VALID_MASK: u32 = 0x0007u32
+priv const QS_ALLINPUT_U32: u32 = 0x1CFFu32
+
+priv fn pack_point_lparam(x: i32, y: i32) -> u64 {
+    let lx = (x.cast_unsigned() & 0xFFFFu32).to_u64()
+    let ly = (y.cast_unsigned() & 0xFFFFu32).to_u64()
+    lx | (ly << 16u32)
+}
+
+priv fn current_mouse_wparam(ext: UgaBootExt) -> u32 {
+    let wp = 0u32
+    if (ext.key_state[0x01u64] & 0x80u8) != 0u8 { wp |= MK_LBUTTON }
+    if (ext.key_state[0x02u64] & 0x80u8) != 0u8 { wp |= MK_RBUTTON }
+    if (ext.key_state[0x04u64] & 0x80u8) != 0u8 { wp |= MK_MBUTTON }
+    wp
+}
+
+priv fn input_target_hwnd(state: UserGdiAdvapiState, want_capture: bool) -> u64 {
+    if want_capture && state.ext.capture_hwnd != 0u64 && state.user32.is_live_window(state.ext.capture_hwnd) {
+        return state.ext.capture_hwnd
+    }
+    if state.ext.focus_hwnd != 0u64 && state.user32.is_live_window(state.ext.focus_hwnd) {
+        return state.ext.focus_hwnd
+    }
+    if state.ext.fg_hwnd != 0u64 && state.user32.is_live_window(state.ext.fg_hwnd) {
+        return state.ext.fg_hwnd
+    }
+    0u64
+}
+
+priv fn screen_to_client_pt(state: UserGdiAdvapiState, hwnd: u64, sx: i32, sy: i32) -> (i32, i32) {
+    if hwnd == 0u64 { return (sx, sy) }
+    match effective_window_rect(state, hwnd) {
+        .Some(r) => (sx - r.left, sy - r.top)
+        .None => (sx, sy)
+    }
+}
+
+priv fn post_mouse_msg(
+    mut state: UserGdiAdvapiState,
+    tid: u64,
+    hwnd: u64,
+    msg: u32,
+    wp: u64,
+    lp: u64,
+    ts: u32,
+) needs { port_guest_mem.GuestMemSys } {
+    let cx = state.ext.cursor_x
+    let cy = state.ext.cursor_y
+    let _ = post_message_with_time_for_tid(mut state.user32, tid, hwnd, msg, wp, lp, ts, cx, cy)
+}
+
+priv fn dispatch_mouse_input(
+    mut state: UserGdiAdvapiState,
+    tid: u64,
+    dx: i32,
+    dy: i32,
+    mouse_data: u32,
+    flags: u32,
+    time_in: u32,
+) needs { port_guest_mem.GuestMemSys } {
+    let ts = if time_in != 0u32 { time_in } else { monotonic_time_ms() }
+    if (flags & MOUSEEVENTF_MOVE) != 0u32 {
+        let nx: i32 = if (flags & MOUSEEVENTF_ABSOLUTE) != 0u32 {
+            let bounds = if (flags & MOUSEEVENTF_VIRTUALDESK) != 0u32 {
+                virtual_screen_rect(state)
+            } else {
+                let w = std.num.max(1u32, state.display.width).cast_signed()
+                let h = std.num.max(1u32, state.display.height).cast_signed()
+                Rect { left: 0i32, top: 0i32, right: w, bottom: h }
+            }
+            let bw = std.num.max(1i32, bounds.right - bounds.left).to_i64()
+            bounds.left + ((dx.to_i64() * bw) / 65536i64).to_i32()
+        } else {
+            std.i32.wrapping_add(state.ext.cursor_x, dx)
+        }
+        let ny: i32 = if (flags & MOUSEEVENTF_ABSOLUTE) != 0u32 {
+            let bounds = if (flags & MOUSEEVENTF_VIRTUALDESK) != 0u32 {
+                virtual_screen_rect(state)
+            } else {
+                let w = std.num.max(1u32, state.display.width).cast_signed()
+                let h = std.num.max(1u32, state.display.height).cast_signed()
+                Rect { left: 0i32, top: 0i32, right: w, bottom: h }
+            }
+            let bh = std.num.max(1i32, bounds.bottom - bounds.top).to_i64()
+            bounds.top + ((dy.to_i64() * bh) / 65536i64).to_i32()
+        } else {
+            std.i32.wrapping_add(state.ext.cursor_y, dy)
+        }
+        let (cx, cy) = clamp_point_to_clip(state.ext, nx, ny)
+        state.ext.cursor_x = cx
+        state.ext.cursor_y = cy
+    }
+    let hwnd = input_target_hwnd(state, true)
+    let (clx, cly) = screen_to_client_pt(state, hwnd, state.ext.cursor_x, state.ext.cursor_y)
+    let client_lp = pack_point_lparam(clx, cly)
+    let screen_lp = pack_point_lparam(state.ext.cursor_x, state.ext.cursor_y)
+    if (flags & MOUSEEVENTF_MOVE) != 0u32 {
+        let wp = current_mouse_wparam(state.ext).to_u64()
+        post_mouse_msg(mut state, tid, hwnd, WM_MOUSEMOVE_U32, wp, client_lp, ts)
+    }
+    if (flags & MOUSEEVENTF_LEFTDOWN) != 0u32 {
+        record_key_event(mut state, 0x01u8, true)
+        post_mouse_msg(mut state, tid, hwnd, WM_LBUTTONDOWN_U32, current_mouse_wparam(state.ext).to_u64(), client_lp, ts)
+    }
+    if (flags & MOUSEEVENTF_LEFTUP) != 0u32 {
+        record_key_event(mut state, 0x01u8, false)
+        post_mouse_msg(mut state, tid, hwnd, WM_LBUTTONUP_U32, current_mouse_wparam(state.ext).to_u64(), client_lp, ts)
+    }
+    if (flags & MOUSEEVENTF_RIGHTDOWN) != 0u32 {
+        record_key_event(mut state, 0x02u8, true)
+        post_mouse_msg(mut state, tid, hwnd, WM_RBUTTONDOWN_U32, current_mouse_wparam(state.ext).to_u64(), client_lp, ts)
+    }
+    if (flags & MOUSEEVENTF_RIGHTUP) != 0u32 {
+        record_key_event(mut state, 0x02u8, false)
+        post_mouse_msg(mut state, tid, hwnd, WM_RBUTTONUP_U32, current_mouse_wparam(state.ext).to_u64(), client_lp, ts)
+    }
+    if (flags & MOUSEEVENTF_MIDDLEDOWN) != 0u32 {
+        record_key_event(mut state, 0x04u8, true)
+        post_mouse_msg(mut state, tid, hwnd, WM_MBUTTONDOWN_U32, current_mouse_wparam(state.ext).to_u64(), client_lp, ts)
+    }
+    if (flags & MOUSEEVENTF_MIDDLEUP) != 0u32 {
+        record_key_event(mut state, 0x04u8, false)
+        post_mouse_msg(mut state, tid, hwnd, WM_MBUTTONUP_U32, current_mouse_wparam(state.ext).to_u64(), client_lp, ts)
+    }
+    if (flags & MOUSEEVENTF_WHEEL) != 0u32 {
+        let wp = current_mouse_wparam(state.ext).to_u64() | ((mouse_data & 0xFFFFu32).to_u64() << 16u32)
+        post_mouse_msg(mut state, tid, hwnd, WM_MOUSEWHEEL_U32, wp, screen_lp, ts)
+    }
+    if (flags & MOUSEEVENTF_HWHEEL) != 0u32 {
+        let wp = current_mouse_wparam(state.ext).to_u64() | ((mouse_data & 0xFFFFu32).to_u64() << 16u32)
+        post_mouse_msg(mut state, tid, hwnd, WM_MOUSEHWHEEL_U32, wp, screen_lp, ts)
+    }
+}
+
+priv fn dispatch_keybd_input(
+    mut state: UserGdiAdvapiState,
+    tid: u64,
+    vk: u16,
+    scan: u16,
+    flags: u32,
+    time_in: u32,
+) needs { port_guest_mem.GuestMemSys } {
+    let ts = if time_in != 0u32 { time_in } else { monotonic_time_ms() }
+    let up = (flags & KEYEVENTF_KEYUP) != 0u32
+    let ext_bit: u64 = if (flags & KEYEVENTF_EXTENDEDKEY) != 0u32 { 1u64 << 24u32 } else { 0u64 }
+    let lp: u64 = 1u64
+        | ((scan.to_u64() & 0xFFu64) << 16u32)
+        | ext_bit
+        | if up { 0xC000_0000u64 } else { 0u64 }
+    let hwnd = input_target_hwnd(state, false)
+    let cx = state.ext.cursor_x
+    let cy = state.ext.cursor_y
+    if (flags & KEYEVENTF_UNICODE) != 0u32 && vk == 0u16 {
+        if !up {
+            let _ = post_message_with_time_for_tid(mut state.user32, tid, hwnd, WM_CHAR, scan.to_u64(), lp, ts, cx, cy)
+        }
+        return
+    }
+    let vk_byte = (vk & 0xFFu16).to_u8()
+    record_key_event(mut state, vk_byte, !up)
+    let msg = if up { WM_KEYUP } else { WM_KEYDOWN }
+    let _ = post_message_with_time_for_tid(mut state.user32, tid, hwnd, msg, vk.to_u64(), lp, ts, cx, cy)
+}
+
+/// Win32 `SendInput(cInputs, pInputs, cbSize)` for Win64 `INPUT` (40 bytes).
+pub fn send_input_impl(
+    mut state: UserGdiAdvapiState,
+    count: u32,
+    inputs_va: u64,
+    cb_size: i32,
+) -> u64 needs { port_guest_mem.GuestMemSys } {
+    if cb_size != WIN64_INPUT_SIZE {
+        set_last_error(ERROR_INVALID_PARAMETER)
+        return 0u64
+    }
+    if count == 0u32 {
+        return 0u64
+    }
+    let total = match (try port_bytes.checked_mul_u64(count.to_u64(), WIN64_INPUT_SIZE_U64)) {
+        .Ok(v) => v
+        .Err(_) => {
+            set_last_error(ERROR_INVALID_PARAMETER)
+            return 0u64
+        }
+    }
+    if inputs_va == 0u64 || !checked_va_span(inputs_va, total) {
+        set_last_error(ERROR_NOACCESS)
+        return 0u64
+    }
+    let tid = current_tid()
+    let injected: u64 = 0u64
+    for i in 0u64..count.to_u64() {
+        let base = inputs_va + i * WIN64_INPUT_SIZE_U64
+        let .Some(kind) = guest_read_u32(base) else {
+            set_last_error(ERROR_NOACCESS)
+            break
+        }
+        if kind == INPUT_TYPE_MOUSE {
+            let .Some(dx_u) = guest_read_u32(base + 8u64) else { break }
+            let .Some(dy_u) = guest_read_u32(base + 12u64) else { break }
+            let .Some(mdata) = guest_read_u32(base + 16u64) else { break }
+            let .Some(flags) = guest_read_u32(base + 20u64) else { break }
+            let .Some(ts) = guest_read_u32(base + 24u64) else { break }
+            dispatch_mouse_input(mut state, tid, dx_u.cast_signed(), dy_u.cast_signed(), mdata, flags, ts)
+            injected += 1u64
+        } else if kind == INPUT_TYPE_KEYBOARD {
+            let .Some(vk_scan) = guest_read_u32(base + 8u64) else { break }
+            let .Some(flags) = guest_read_u32(base + 12u64) else { break }
+            let .Some(ts) = guest_read_u32(base + 16u64) else { break }
+            let vk = (vk_scan & 0xFFFFu32).to_u16()
+            let scan = ((vk_scan >> 16u32) & 0xFFFFu32).to_u16()
+            dispatch_keybd_input(mut state, tid, vk, scan, flags, ts)
+            injected += 1u64
+        } else {
+            // `INPUT_HARDWARE` and unknown kinds are unsupported here.
+            break
+        }
+    }
+    injected
+}
+
+/// Direct `MsgWaitForMultipleObjectsEx(nCount, pHandles, dwMilliseconds, dwWakeMask, dwFlags)`.
+///
+/// Validates `nCount <= MAXIMUM_WAIT_OBJECTS - 1` (`63`) and `dwFlags`, checks
+/// the calling thread's queued messages against `dwWakeMask`, and returns
+/// `nCount` when matching input is queued or `WAIT_TIMEOUT` (`258`) otherwise
+/// (never fabricating wake readiness by returning `nCount` blindly, and never
+/// blocking headless callers because kernel wait handles are dispatched by the
+/// runner's outer wait loop).
+pub fn msg_wait_for_multiple_objects_ex_impl(
+    state: UserGdiAdvapiState,
+    count: u32,
+    handles_va: u64,
+    wake_mask: u32,
+    flags: u32,
+) -> u64 needs { port_guest_mem.GuestMemSys } {
+    if count > MAXIMUM_WAIT_OBJECTS_MSG
+        || (count > 0u32 && handles_va == 0u64)
+        || (flags & ~MWMO_VALID_MASK) != 0u32
+    {
+        set_last_error(ERROR_INVALID_PARAMETER)
+        return WAIT_FAILED_U64
+    }
+    let eff_mask = wake_mask & QS_ALLINPUT_U32
+    if eff_mask != 0u32 && has_queued_message_matching(state.user32, current_tid(), eff_mask) {
+        return count.to_u64()
+    }
+    WAIT_TIMEOUT_U64
+}

@@ -71,3 +71,31 @@ test "leaf desktop sentinel, channel batch query, dead host dconn, and kbd LastE
         }
     }
 }
+
+test "NtDCompositionDuplicateHandleToProcess allows DCompSync and rejects DCompConnection" {
+    provide { port_guest_mem.GuestMemSys } {
+        let state = Win32uFState.new()
+        let sc = scratch_alloc(mut state, 4096u64, true)
+        let buf = scratch_alloc(mut state, 4096u64, true)
+        init_mock(sc)
+        let pid = sc_r32(sc, 0x000u64).to_u64()
+        let sync_va = buf + 0x010u64
+        let dup_va = buf + 0x020u64
+        let conn_va = buf + 0x030u64
+        provide { MockHost(sc) } {
+            sc_w64(sc, 0x200u64, 0x0008_0010u64)
+            assert as_i32(call_host(mut state, "NtDCompositionCreateSynchronizationObject", sync_va, 0u64, 0u64, 0u64)) == ST_SUCCESS
+            let h_sync = rd_u64(sync_va) ?? 0u64
+            assert h_sync == 0x0008_0010u64
+            assert as_i32(call_host(mut state, "NtDCompositionDuplicateHandleToProcess", h_sync, pid, dup_va, 0u64)) == ST_SUCCESS
+            assert rd_u64(dup_va) == .Some(0x0008_1010u64)
+            assert is_owned_handle(state, 0x0008_1010u64)
+
+            sc_w64(sc, 0x200u64, 0x0008_0020u64)
+            sc_w64(sc, 0x208u64, 0x0008_0020u64)
+            assert as_i32(call_host(mut state, "NtDCompositionCreateConnection", 0u64, 0u64, conn_va, 0u64)) == ST_SUCCESS
+            assert as_i32(call_host(mut state, "NtDCompositionDuplicateHandleToProcess", 0x0008_0020u64, pid, dup_va, 0u64)) == ST_OBJECT_TYPE_MISMATCH
+            state.destroy_with_host()
+        }
+    }
+}

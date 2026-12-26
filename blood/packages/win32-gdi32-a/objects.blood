@@ -539,17 +539,24 @@ pub fn gdi_enum_objects(
 // Fonts & text (`gdi32.rs`)
 // ---------------------------------------------------------------------------
 
-pub fn gdi_create_font_w(
-    mut state: Gdi32AState,
+priv fn alloc_font_handle(mut state: Gdi32AState) -> u64 needs { Gdi32AHost } {
+    let host_h = Gdi32AHost.font_alloc_handle()
+    if host_h != 0u64 && !state.fonts.contains(host_h) {
+        host_h
+    } else {
+        alloc_handle(mut state, GDI32A_FONT_TAG)
+    }
+}
+
+priv fn build_font_data(
     height: i32, width: i32, esc: i32, orient: i32, weight: i32,
     italic: u32, underline: u32, strike: u32, charset: u64,
     out_prec: u64, clip_prec: u64, quality: u64, pitch: u64, face_va: u64,
-) -> u64 needs { port_guest_mem.GuestMemSys } {
-    if state.destroyed { return 0u64 }
+) -> FontData needs { port_guest_mem.GuestMemSys } {
     let face = if face_va != 0u64 {
         (try win32_rt_base.read_wstr_u16_lossy(face_va, 256u64)).ok() ?? ""
     } else { "" }
-    let f = FontData {
+    FontData {
         height, width, escapement: esc, orientation: orient, weight,
         italic: if italic != 0u32 { 1u8 } else { 0u8 },
         underline: if underline != 0u32 { 1u8 } else { 0u8 },
@@ -558,6 +565,29 @@ pub fn gdi_create_font_w(
         clip_precision: low_u8(clip_prec), quality: low_u8(quality),
         pitch_and_family: low_u8(pitch), face: move face,
     }
+}
+
+priv fn gdi_create_font_w_with_host(
+    mut state: Gdi32AState,
+    height: i32, width: i32, esc: i32, orient: i32, weight: i32,
+    italic: u32, underline: u32, strike: u32, charset: u64,
+    out_prec: u64, clip_prec: u64, quality: u64, pitch: u64, face_va: u64,
+) -> u64 needs { port_guest_mem.GuestMemSys, Gdi32AHost } {
+    if state.destroyed { return 0u64 }
+    let f = build_font_data(height, width, esc, orient, weight, italic, underline, strike, charset, out_prec, clip_prec, quality, pitch, face_va)
+    let h = alloc_font_handle(mut state)
+    state.fonts.insert(h, move f)
+    h
+}
+
+pub fn gdi_create_font_w(
+    mut state: Gdi32AState,
+    height: i32, width: i32, esc: i32, orient: i32, weight: i32,
+    italic: u32, underline: u32, strike: u32, charset: u64,
+    out_prec: u64, clip_prec: u64, quality: u64, pitch: u64, face_va: u64,
+) -> u64 needs { port_guest_mem.GuestMemSys } {
+    if state.destroyed { return 0u64 }
+    let f = build_font_data(height, width, esc, orient, weight, italic, underline, strike, charset, out_prec, clip_prec, quality, pitch, face_va)
     let h = alloc_handle(mut state, GDI32A_FONT_TAG)
     state.fonts.insert(h, move f)
     h
@@ -594,7 +624,7 @@ pub fn gdi_create_font_indirect_w(
         pitch_and_family: rd_u8(lf_va + 27u64) ?? 0u8
         face: move face
     }
-    let h = alloc_handle(mut state, GDI32A_FONT_TAG)
+    let h = alloc_font_handle(mut state)
     state.fonts.insert(h, move f)
     h
 }
