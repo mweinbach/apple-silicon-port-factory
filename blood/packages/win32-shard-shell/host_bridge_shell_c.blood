@@ -312,8 +312,8 @@ priv layer WaveShell32CHost: win32_shell32_c.Shell32CHost needs {
             .Err(if e == 0u32 { WB_ERR_NOT_SUPPORTED } else { e })
         }
     }
-    fn profile498_record(_filename: str, _units: [u16]) {}
-    fn profile498_invalidate(_filename: str) {}
+    fn profile498_record(filename: str, units: [u16]) { wb3a_profile498_record(filename, units) }
+    fn profile498_invalidate(filename: str) { wb3a_profile498_invalidate(filename) }
     fn current_user_sid() -> Option<str> {
         let .Some(raw) = wb_default_user_sid() else { return .None }
         wb_format_sid_bytes(raw.view_of())
@@ -443,7 +443,9 @@ priv layer WaveShell32CHost: win32_shell32_c.Shell32CHost needs {
         if a == WB_INVALID_FILE_ATTRIBUTES { return .Err(WB_ERR_FILE_NOT_FOUND) }
         .Ok(win32_shell32_c.RecentDocInfo { canonical_name: move full, is_dir: (a & 0x10u32) != 0u32 })
     }
-    fn create_recent_link(_folder: str, _canonical_name: str, _leaf: str) -> Result<(str, Option<str>), i32> { .Err(WB_E_NOTIMPL) }
+    fn create_recent_link(folder: str, canonical_name: str, leaf: str) -> Result<(str, Option<str>), i32> {
+        wb3a_create_recent_link(folder, canonical_name, leaf)
+    }
     fn sh_load_indirect_string(source: str) -> Option<str> {
         let raw = wb_wbytes_z(source)
         let o1 = wb_align8(raw.len())
@@ -468,7 +470,7 @@ priv layer WaveShell32CHost: win32_shell32_c.Shell32CHost needs {
         } else { .None }
     }
     fn il_free(pidl_va: u64) { let _ = wb_exp1("shell32.dll", "ILFree", pidl_va, 0u64) }
-    fn publish_system_images(_handles: [u64; 5], _count: u64) {}
+    fn publish_system_images(handles: [u64; 5], count: u64) { wb3a_publish_system_images(handles, count) }
 
     fn is_window(hwnd: u64) -> bool { wb_is_window(hwnd) }
     fn window_info(hwnd: u64) -> Option<win32_shell32_c.HostWindowInfo> {
@@ -511,7 +513,7 @@ priv layer WaveShell32CHost: win32_shell32_c.Shell32CHost needs {
     fn is_interactive_desktop() -> bool { wb_is_interactive() }
     fn is_macos_active() -> bool { wb_is_interactive() }
     fn is_main_thread() -> bool { wb_pid_tid().2 }
-    fn is_single_surface_mode() -> bool { false }
+    fn is_single_surface_mode() -> bool { wb3a_is_single_surface_mode() }
     fn dialog_box_indirect_w(template: [u8], owner: u64, proc_va: u64, init_param: i64) -> i64 {
         wb_dlg_indirect_bytes(template, owner, proc_va, init_param.cast_unsigned())
     }
@@ -564,7 +566,7 @@ priv layer WaveShell32CHost: win32_shell32_c.Shell32CHost needs {
         let a: [u64; 7] = [id.to_u64(), if data.is_empty() { 0u64 } else { sc.va }, data.len(), 0u64, item, fmt.to_u64(), 0u64]
         wb_exp_r0("user32.dll", "DdeCreateDataHandle", a, 0u64)
     }
-    fn spooler_snapshot() -> Option<win32_shell32_c.SpoolerSnapshot> { .None }
+    fn spooler_snapshot() -> Option<win32_shell32_c.SpoolerSnapshot> { wb3a_spooler_snapshot() }
     fn private_extract_icons_w(
         file: str, index: i32, cx: i32, cy: i32, want_icons: bool, want_ids: bool, count: u32, flags: u32,
     ) -> (u32, Vec<u64>, Vec<u32>) {
@@ -613,10 +615,14 @@ priv layer WaveShell32CHost: win32_shell32_c.Shell32CHost needs {
         if want_small { for i in 0u64..got { sms.push(port_guest_mem.GuestMemSys.rd_u64(sm_va + i * 8u64)) } }
         (r, move lgs, move sms)
     }
-    fn file_icon_from_bytes(_name: str, _bytes: [u8], _index: i32, _w: i32, _h: i32) -> u64 { 0u64 }
-    fn icon_group_index(_file: str, _res_id: i32) -> Option<u32> { .None }
-    fn icon_group_by_image(_file: str, _image_id: u16, _w: i32, _h: i32) -> Option<u32> { .None }
-    fn icon_previews(_file: str, _first: u64, _count: u64) -> Vec<u64> { [] }
+    fn file_icon_from_bytes(name: str, bytes: [u8], index: i32, w: i32, h: i32) -> u64 {
+        wb3a_file_icon_from_bytes(name, bytes, index, w, h)
+    }
+    fn icon_group_index(file: str, res_id: i32) -> Option<u32> { wb3a_icon_group_index(file, res_id) }
+    fn icon_group_by_image(file: str, image_id: u16, w: i32, h: i32) -> Option<u32> {
+        wb3a_icon_group_by_image(file, image_id, w, h)
+    }
+    fn icon_previews(file: str, first: u64, count: u64) -> Vec<u64> { wb3a_icon_previews(file, first, count) }
     fn load_icon_id(id: u32) -> u64 { wb_exp2("user32.dll", "LoadIconW", 0u64, id.to_u64(), 0u64) }
     fn create_icon(w: i32, h: i32, and_mask: [u8], color_bgra: [u8]) -> u64 {
         let o1 = wb_align8(and_mask.len())
@@ -667,9 +673,9 @@ priv layer WaveShell32CHost: win32_shell32_c.Shell32CHost needs {
         ok
     }
     fn imagelist_publish_batch(
-        handles: [u64; 5], icons: [u64; 5], _expected_len: u64, slot: u64, overlay: Option<i32>,
+        handles: [u64; 5], icons: [u64; 5], expected_len: u64, slot: u64, overlay: Option<i32>,
     ) -> bool {
-        let idx_u64 = if slot == std.u64.MAX { 0xFFFF_FFFFu64 } else { slot }
+        let idx_u64 = if slot == std.u64.MAX || slot >= expected_len { 0xFFFF_FFFFu64 } else { slot }
         for i in 0u64..5u64 {
             if handles[i] != 0u64 && icons[i] != 0u64 {
                 let r = wb_i32(wb_exp3("comctl32.dll", "ImageList_ReplaceIcon", handles[i], idx_u64, icons[i], 0xFFFF_FFFFu64))
@@ -681,7 +687,7 @@ priv layer WaveShell32CHost: win32_shell32_c.Shell32CHost needs {
         }
         true
     }
-    fn imagelist_swap_contents(_dst: [u64; 5], _src: [u64; 5]) -> bool { false }
+    fn imagelist_swap_contents(dst: [u64; 5], src: [u64; 5]) -> bool { wb3a_imagelist_swap_contents(dst, src) }
     fn drag_begin(himl: u64, idx: i32, hx: i32, hy: i32) -> Option<u64> {
         if wb_exp4("comctl32.dll", "ImageList_BeginDrag", himl, wb_i32_u64(idx), wb_i32_u64(hx), wb_i32_u64(hy), 0u64) != 0u64 {
             let tok = wb_drag_reg_token()

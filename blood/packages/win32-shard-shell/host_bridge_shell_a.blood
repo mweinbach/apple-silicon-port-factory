@@ -376,8 +376,10 @@ priv layer WaveShell32CoreHost: win32_shell32_core.Shell32CoreHost needs {
         let .Some(u) = wb_load_version_string(win_path, .None, field) else { return .None }
         .Some(wb_units_to_str(u.view_of()))
     }
-    fn property_handler_clsid(_w: str) -> (i32, [u8; 16]) { (win32_shell32_core.NO_PROPERTY_HANDLER, [0u8; 16]) }
-    fn open_property_handler(_i: u64, _w: str, _c: [u8; 16], _rw: bool, _cr: u64, _iid: u64, _o: u64) -> i32 { WB_E_NOTIMPL }
+    fn property_handler_clsid(w: str) -> (i32, [u8; 16]) { wb3a_property_handler_clsid(w) }
+    fn open_property_handler(i: u64, w: str, c: [u8; 16], rw: bool, cr: u64, iid: u64, o: u64) -> i32 {
+        wb3a_open_property_handler(i, w, c, rw, cr, iid, o)
+    }
     fn ps_create_multiplex_store(stores_va: u64, count: u32, iid_va: u64, out_va: u64) -> i32 {
         wb_i32(wb_exp4("propsys.dll", "PSCreateMultiplexPropertyStore", stores_va, count.to_u64(), iid_va, out_va, WB_E_NOTIMPL.cast_unsigned().to_u64()))
     }
@@ -393,16 +395,20 @@ priv layer WaveShell32CoreHost: win32_shell32_core.Shell32CoreHost needs {
         defer wb_scratch_free(sc)
         wb_i32(wb_exp3("propsys.dll", "PSGetPropertyDescriptionListFromString", sc.va, iid_va, out_va, WB_E_NOTIMPL.cast_unsigned().to_u64()))
     }
-    fn is_library_file(_w: str) -> bool { false }
+    fn is_library_file(w: str) -> bool { wb3a_is_library_file(w) }
     fn localized_display_name(w: str) -> Option<str> {
         provide { WaveShell32CHost } { win32_shell32_c.localized_display_name(w) }
     }
-    fn redirect_csidl(_c: i32, _t: u64, _f: u32, _s: str) -> win32_shell32_core.HostRedirectResult { win32_shell32_core.HostRedirectResult {} }
-    fn redirect_create_default(_b: str, _s: str, _c: u32) -> win32_shell32_core.HostRedirectResult {
-        win32_shell32_core.HostRedirectResult { hr: WB_E_NOTIMPL }
+    fn redirect_csidl(c: i32, t: u64, f: u32, s: str) -> win32_shell32_core.HostRedirectResult {
+        wb3a_redirect_csidl(c, t, f, s)
     }
-    fn redirect_known(_g: str, _t: u64, _f: u32) -> win32_shell32_core.HostRedirectResult { win32_shell32_core.HostRedirectResult {} }
-    fn redirect_named(_n: str) -> win32_shell32_core.HostRedirectResult { win32_shell32_core.HostRedirectResult {} }
+    fn redirect_create_default(b: str, s: str, c: u32) -> win32_shell32_core.HostRedirectResult {
+        wb3a_redir_resolve_location(b, s, c)
+    }
+    fn redirect_known(g: str, t: u64, f: u32) -> win32_shell32_core.HostRedirectResult {
+        wb3a_redirect_known(g, t, f)
+    }
+    fn redirect_named(n: str) -> win32_shell32_core.HostRedirectResult { wb3a_redirect_named(n) }
     fn redirect_prepare_directory(dir_win: str) -> i32 {
         let .Some(sc) = wb_alloc_wstr_z(dir_win) else { return WB_E_OUTOFMEMORY }
         defer wb_scratch_free(sc)
@@ -488,7 +494,9 @@ priv layer WaveShell32CoreHost: win32_shell32_core.Shell32CoreHost needs {
             thread_id: tid, text_units: move text_units,
         }
     }
-    fn set_edit_input_filter(_h: u64, _ha: bool, _a: [u16], _hd: bool, _d: [u16]) -> bool { false }
+    fn set_edit_input_filter(h: u64, ha: bool, a: [u16], hd: bool, d: [u16]) -> bool {
+        wb3a_set_edit_input_filter(h, ha, a, hd, d)
+    }
     fn get_menu_item_count(hmenu: u64) -> i32 { wb_i32(wb_exp1("user32.dll", "GetMenuItemCount", hmenu, 0xFFFF_FFFFu64)) }
     fn get_menu_item_id(hmenu: u64, pos: i32) -> u32 { wb_u32(wb_exp2("user32.dll", "GetMenuItemID", hmenu, wb_i32_u64(pos), 0xFFFF_FFFFu64)) }
     fn get_menu_item_info_w(hmenu: u64, item: u32, by_pos: bool, mii_va: u64) -> bool {

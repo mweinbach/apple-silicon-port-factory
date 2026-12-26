@@ -82,7 +82,7 @@ priv layer WaveShdocvwExtHost(
     fn get_double_click_time() -> u32 { wb_u32(wb_exp0("user32.dll", "GetDoubleClickTime", 500u64)) }
     fn get_system_default_lcid() -> u32 { wb_u32(wb_exp0("kernel32.dll", "GetSystemDefaultLCID", 0x0409u64)) }
     fn is_interactive_gui() -> bool { wb_is_interactive() }
-    fn has_modal_driver() -> bool { false }
+    fn has_modal_driver() -> bool { wb3a_has_modal_driver() }
     fn get_module_handle_w(name_va: u64) -> u64 { wb_fwd1(port_wave_abi.WAVE_OP_LOADER_GET_MODULE, 2u64, name_va, 0u64) }
     fn lookup_loaded_module(name: str) -> Option<u64> {
         match wb_module_by_name(name) { .Some((b, _)) => .Some(b), .None => .None }
@@ -601,10 +601,20 @@ priv layer WaveShdocvwExtHost(
     }
     fn end_dialog(hdlg: u64, result: i64) -> i32 { wb_i32(wb_exp2("user32.dll", "EndDialog", hdlg, result.cast_unsigned(), 0u64)) }
     fn dialog_box_param_w(hinst: u64, res_id: u16, owner: u64, dlgproc_va: u64, param: i64) -> i64 {
+        // `win32-shdocvw-ext` (`0x7D`) remains leased across `pack439`/`reset450`
+        // (not in `lease.blood` `try_dispatch_unlocked`); avoid wedging in `GetMessageW`.
+        if (dlgproc_va & 0xFFFF_FFFF_FF00_0000u64) == 0xFFFF_4000_7D00_0000u64 {
+            wb_set_last_err(1459u32)
+            return -1i64
+        }
         let a: [u64; 5] = [hinst, res_id.to_u64(), owner, dlgproc_va, param.cast_unsigned()]
         wb_exp_r0("user32.dll", "DialogBoxParamW", a, 0xFFFF_FFFF_FFFF_FFFFu64).cast_signed()
     }
     fn dialog_box_indirect_param_w(template_bytes: [u8], owner: u64, dlgproc_va: u64, param: i64) -> i64 {
+        if (dlgproc_va & 0xFFFF_FFFF_FF00_0000u64) == 0xFFFF_4000_7D00_0000u64 {
+            wb_set_last_err(1459u32)
+            return -1i64
+        }
         wb_dlg_indirect_bytes(template_bytes, owner, dlgproc_va, param.cast_unsigned())
     }
     fn present_modal_dialog(owner: u64, title: str, body: str, flags: u32) -> i32 { wb_message_box_w(owner, body, title, flags) }

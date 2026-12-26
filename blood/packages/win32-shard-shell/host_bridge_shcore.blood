@@ -21,8 +21,8 @@ priv layer WaveShcoreExtHost: win32_shcore_ext.ShcoreExtHost needs {
 } {
     fn is_accessible(addr: u64, len: u64, write: bool) -> bool { wb_is_accessible(addr, len, write) }
     fn heap_alloc_size(addr: u64) -> Option<u64> { wb_heap_size(addr) }
-    fn output_span_still_valid(addr: u64, len: u64, _token: u64) -> bool { wb_is_accessible(addr, len, true) }
-    fn output_span_token(_addr: u64, _len: u64) -> u64 { 0u64 }
+    fn output_span_still_valid(addr: u64, len: u64, token: u64) -> bool { wb3a_output_span_still_valid(addr, len, token) }
+    fn output_span_token(addr: u64, len: u64) -> u64 { wb3a_span_gen(addr, len) }
     fn is_valid_com_method(addr: u64) -> bool {
         if !wb_is_exec_va(addr) { return false }
         match wb_module_by_addr(addr) { .Some((_, is_bi)) => !is_bi, .None => true }
@@ -52,7 +52,7 @@ priv layer WaveShcoreExtHost: win32_shcore_ext.ShcoreExtHost needs {
         let _ = wb_stage_bytes(sc.va, data)
         wb_exp2("shcore.dll", "SHCreateMemStream", sc.va, data.len(), 0u64)
     }
-    fn sh_get_size_shared(_data_va: u64) -> Option<u32> { .None }
+    fn sh_get_size_shared(data_va: u64) -> Option<u32> { wb3a_sh_get_size_shared(data_va) }
 
     fn create_hstring(text: str) -> u64 fails { win32_shcore_ext.HrError } {
         let units = win32_rt_base.utf8_to_utf16_units(text)
@@ -360,9 +360,9 @@ priv layer WaveShcoreExtHost: win32_shcore_ext.ShcoreExtHost needs {
     }
     fn guest_monitors() -> Vec<win32_shcore_ext.MonitorInfo> { wbc_guest_monitors() }
     fn query_primary_dpi_scale_rel() -> win32_shcore_ext.DpiScaleRel fails { win32_shcore_ext.Win32Error } {
-        fail .Code(WB_ERR_NOT_SUPPORTED)
+        wb3a_query_primary_dpi_scale_rel()?
     }
-    fn apply_dpi_override(_step: i32, _all_monitors: bool) -> u32 { WB_ERR_NOT_SUPPORTED }
+    fn apply_dpi_override(step: i32, all_monitors: bool) -> u32 { wb3a_apply_dpi_override(step, all_monitors) }
     fn on_interactive_station() -> bool { wb_is_interactive() }
     fn broadcast_setting_change(wparam: u64) {
         let _ = wb_fwd4(port_wave_abi.WAVE_OP_USER32_MSG_SEND_POST, 2u64, 0xFFFFu64, 0x001Au64, wparam, 0u64, 0u64)

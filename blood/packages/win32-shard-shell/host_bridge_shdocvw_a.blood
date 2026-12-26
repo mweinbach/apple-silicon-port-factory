@@ -16,11 +16,11 @@ priv layer WaveShdocvwCoreHost: win32_shdocvw_core.ShdocvwCoreHost needs {
     fn is_callable(fn_va: u64) -> bool { wb_is_valid_cb(fn_va) }
     fn heap_size(va: u64) -> Option<u64> { wb_heap_size(va) }
     fn alloc_extent(va: u64) -> Option<u64> { wb_heap_size(va) }
-    fn capture_alloc_watch(_va: u64, _len: u64) -> Option<u64> { .None }
-    fn is_alloc_watch_live(_token: u64) -> bool { false }
-    fn release_alloc_watch(_token: u64) {}
-    fn capture_comctl_identity(_va: u64) -> Option<u64> { .None }
-    fn free_comctl_if_identity(_va: u64, _token: u64) {}
+    fn capture_alloc_watch(va: u64, len: u64) -> Option<u64> { wb3a_capture_alloc_watch(va, len) }
+    fn is_alloc_watch_live(token: u64) -> bool { wb3a_is_alloc_watch_live(token) }
+    fn release_alloc_watch(token: u64) { wb3a_release_alloc_watch(token) }
+    fn capture_comctl_identity(va: u64) -> Option<u64> { wb3a_capture_comctl_identity(va) }
+    fn free_comctl_if_identity(va: u64, token: u64) { wb3a_free_comctl_if_identity(va, token) }
     fn co_task_mem_alloc(bytes: u64) -> u64 { wb_cotask_alloc(bytes) ?? 0u64 }
     fn co_task_mem_free(va: u64) { let _ = wb_cotask_free(va) }
     fn local_alloc(flags: u32, bytes: u64) -> u64 { wb_lg_alloc(flags, bytes) ?? 0u64 }
@@ -44,7 +44,7 @@ priv layer WaveShdocvwCoreHost: win32_shdocvw_core.ShdocvwCoreHost needs {
 
     fn current_process_id() -> u32 { wb_pid_tid().0 }
     fn current_thread_id() -> u32 { wb_pid_tid().1 }
-    fn startup_hotkey() -> u32 { 0u32 }
+    fn startup_hotkey() -> u32 { wb3a_startup_hotkey() }
     fn is_os(feature: u32) -> bool { wb_exp1("shlwapi.dll", "IsOS", feature.to_u64(), 0u64) != 0u64 }
     fn get_system_default_lcid() -> u32 { wb_u32(wb_exp0("kernel32.dll", "GetSystemDefaultLCID", 0u64)) }
     fn get_user_default_lcid() -> u32 { wb_u32(wb_exp0("kernel32.dll", "GetUserDefaultLCID", 0u64)) }
@@ -641,11 +641,18 @@ priv layer WaveShdocvwCoreHost: win32_shdocvw_core.ShdocvwCoreHost needs {
     fn get_dlg_item(hdlg: u64, id: i32) -> u64 { wb_fwd2(port_wave_abi.WAVE_OP_USER32_WINDOW_QUERY, 13u64, hdlg, wb_i32_u64(id), 0u64) }
     fn end_dialog(hdlg: u64, result: i64) -> bool { wb_exp2("user32.dll", "EndDialog", hdlg, result.cast_unsigned(), 0u64) != 0u64 }
     fn dialog_box_indirect_param_w(template_bytes: [u8], dlgproc_va: u64, init_param: u64) -> i64 {
+        // `win32-shdocvw-core` (`0x7C`) remains leased across `assoc450` (not in
+        // `lease.blood` `try_dispatch_unlocked`); invoking an internal `0x7C`
+        // dialog proc would hit `BUSY` on `WM_INITDIALOG` and wedge in `GetMessageW`.
+        if (dlgproc_va & 0xFFFF_FFFF_FF00_0000u64) == 0xFFFF_4000_7C00_0000u64 {
+            wb_set_last_err(1459u32)
+            return -1i64
+        }
         wb_dlg_indirect_bytes(template_bytes, 0u64, dlgproc_va, init_param)
     }
     fn present_modal_dialog(hwnd: u64, caption: str, body: str, u_type: u32) -> i32 { wb_message_box_w(hwnd, body, caption, u_type) }
     fn is_interactive_gui() -> bool { wb_is_interactive() }
-    fn has_modal_driver() -> bool { false }
+    fn has_modal_driver() -> bool { wb3a_has_modal_driver() }
     fn send_message_w(hwnd: u64, msg: u32, wp: u64, lp: u64) -> i64 { wb_fwd4(port_wave_abi.WAVE_OP_USER32_MSG_SEND_POST, 0u64, hwnd, msg.to_u64(), wp, lp, 0u64).cast_signed() }
     fn send_message_timeout_a(hwnd: u64, msg: u32, wp: u64, lp: u64, flags: u32, timeout_ms: u32) -> Option<u64> {
         wb_send_msg_timeout_a(hwnd, msg, wp, lp, flags, timeout_ms)

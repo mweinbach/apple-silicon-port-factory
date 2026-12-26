@@ -1,0 +1,1306 @@
+// SPDX-License-Identifier: MIT OR Apache-2.0
+/// Wave 25 shard-bridge helpers (`W25-3A`, part B) for `win32_shard_shell`.
+///
+/// Covers `shell_a` folder redirection (`User Shell Folders`), `shell_c`
+/// `profile498` cache, recent `.lnk` creation, system image-list publication &
+/// swap, single-surface query, spooler snapshot, PE/ICO icon helpers, and
+/// focused `wb3a_` unit tests.
+namespace win32_shard_shell
+
+priv const WB3A_USER_SHELL_FOLDERS: str = "Software\\Microsoft\\Windows\\CurrentVersion\\Explorer\\User Shell Folders"
+priv const WB3A_REDIR_DEFAULT_PATH: u32 = 0x0400u32
+priv const WB3A_REDIR_DONT_VERIFY: u32 = 0x4000u32
+priv const WB3A_REDIR_CREATE: u32 = 0x8000u32
+priv const WB3A_MAX_ICON_BYTES: u64 = 16u64 * 1024u64 * 1024u64
+priv const WB3A_RT_ICON: u32 = 3u32
+priv const WB3A_RT_GROUP_ICON: u32 = 14u32
+
+priv const WB3A_GUID_DOWNLOADS: str = "{374DE290-123F-4565-9164-39C4925E467B}"
+priv const WB3A_GUID_LOCAL_LOW: str = "{A520A1A4-1780-4FF6-BD18-167343C5AF16}"
+priv const WB3A_GUID_SAVED_GAMES: str = "{4C5C32FF-BB9D-43B0-B5B4-2D72E54EAAA4}"
+
+// ---------------------------------------------------------------------------
+// shell_a folder redirection (`User Shell Folders`)
+// ---------------------------------------------------------------------------
+
+priv fn wb3a_redir_by_csidl(id: i32) -> Option<(str, bool)> {
+    let eff = if id == 0i32 { 0x10i32 } else { id }
+    match eff {
+        0x02i32 => .Some(("Programs", false))
+        0x05i32 => .Some(("Personal", false))
+        0x06i32 => .Some(("Favorites", false))
+        0x07i32 => .Some(("StartUp", false))
+        0x08i32 => .Some(("Recent", false))
+        0x09i32 => .Some(("SendTo", false))
+        0x0Bi32 => .Some(("Start Menu", false))
+        0x0Di32 => .Some(("My Music", false))
+        0x0Ei32 => .Some(("My Videos", false))
+        0x10i32 => .Some(("Desktop", false))
+        0x15i32 => .Some(("Templates", false))
+        0x16i32 => .Some(("Common Start Menu", true))
+        0x17i32 => .Some(("Common Programs", true))
+        0x18i32 => .Some(("Common StartUp", true))
+        0x19i32 => .Some(("Common Desktop", true))
+        0x1Ai32 => .Some(("AppData", false))
+        0x1Ci32 => .Some(("Local AppData", false))
+        0x20i32 => .Some(("Cache", false))
+        0x21i32 => .Some(("Cookies", false))
+        0x22i32 => .Some(("History", false))
+        0x27i32 => .Some(("My Pictures", false))
+        0x2Di32 => .Some(("Common Templates", true))
+        0x2Ei32 => .Some(("Common Documents", true))
+        0x2Fi32 => .Some(("Common Administrative Tools", true))
+        0x30i32 => .Some(("Administrative Tools", false))
+        0x35i32 => .Some(("CommonMusic", true))
+        0x36i32 => .Some(("CommonPictures", true))
+        0x37i32 => .Some(("CommonVideo", true))
+        0x3Bi32 => .Some(("CD Burning", false))
+        _ => .None
+    }
+}
+
+priv fn wb3a_ascii_upper_str(s: str) -> str {
+    let b = std.bytes.Bytes.with_capacity(s.len())
+    for i in 0u64..s.len() { b.push_byte(wbc_ascii_upper(s.byte(i))) }
+    (try b.to_str()).ok() ?? s.clone()
+}
+
+priv fn wb3a_redir_by_guid(guid: str) -> Option<(str, bool)> {
+    let up = wb3a_ascii_upper_str(guid)
+    match up {
+        "{A77F5D77-2E2B-44C3-A6A2-ABA601054A51}" => .Some(("Programs", false))
+        "{FDD39AD0-238F-46AF-ADB4-6C85480369C7}" => .Some(("Personal", false))
+        "{1777F761-68AD-4D8A-87BD-30B759FA33DD}" => .Some(("Favorites", false))
+        "{B97D20BB-F46A-4C97-BA10-5E3608430854}" => .Some(("StartUp", false))
+        "{AE50C081-EBD2-438A-8655-8A092E34987A}" => .Some(("Recent", false))
+        "{8983036C-27C0-404B-8F08-102D10DCFD74}" => .Some(("SendTo", false))
+        "{625B53C3-AB48-4EC1-BA1F-A1EF4146FC19}" => .Some(("Start Menu", false))
+        "{4BD8D571-6D19-48D3-BE97-422220080E43}" => .Some(("My Music", false))
+        "{18989B1D-99B5-455B-841C-AB7C74E4DDFC}" => .Some(("My Videos", false))
+        "{B4BFCC3A-DB2C-424C-B029-7FE99A87C641}" => .Some(("Desktop", false))
+        "{A63293E8-664E-48DB-A079-DF759E0509F7}" => .Some(("Templates", false))
+        "{A4115719-D62E-491D-AA7C-E74B8BE3B067}" => .Some(("Common Start Menu", true))
+        "{0139D44E-6AFE-49F2-8690-3DAFCAE6FFB8}" => .Some(("Common Programs", true))
+        "{82A5EA35-D9CD-47C5-9629-E15D2F714E6E}" => .Some(("Common StartUp", true))
+        "{C4AA340D-F20F-4863-AFEF-F87EF2E6BA25}" => .Some(("Common Desktop", true))
+        "{3EB685DB-65F9-4CF6-A03A-E3EF65729F3D}" => .Some(("AppData", false))
+        "{F1B32785-6FBA-4FCF-9D55-7B8E7F157091}" => .Some(("Local AppData", false))
+        "{352481E8-33BE-4251-BA85-6007CAEDCF9D}" => .Some(("Cache", false))
+        "{2B0F765D-C0E9-4171-908E-08A611B84FF6}" => .Some(("Cookies", false))
+        "{D9DC8A3B-B784-432E-A781-5A1130A75963}" => .Some(("History", false))
+        "{33E28130-4E1E-4676-835A-98395C3BC3BB}" => .Some(("My Pictures", false))
+        "{B94237E7-57AC-4347-9151-B08C6C32D1F7}" => .Some(("Common Templates", true))
+        "{ED4824AF-DCE4-45A8-81E2-FC7965083634}" => .Some(("Common Documents", true))
+        "{D0384E7D-BAC3-4797-8F14-CBA229B392B5}" => .Some(("Common Administrative Tools", true))
+        "{724EF170-A42D-4FEF-9F26-B60E846FBA4F}" => .Some(("Administrative Tools", false))
+        "{3214FAB5-9757-4298-BB61-92A9DEAA44FF}" => .Some(("CommonMusic", true))
+        "{B6EBFB86-6907-413C-9AF7-4FC2ABF07CC5}" => .Some(("CommonPictures", true))
+        "{2400183A-6185-49FB-A2D8-4A392A602BA3}" => .Some(("CommonVideo", true))
+        "{9E52AB10-F80D-49DF-ACB8-4330F5687855}" => .Some(("CD Burning", false))
+        "{56784854-C6CB-462B-8169-88E350ACB882}" => .Some(("{56784854-C6CB-462B-8169-88E350ACB882}", false))
+        "{374DE290-123F-4565-9164-39C4925E467B}" => .Some((WB3A_GUID_DOWNLOADS, false))
+        "{BFB9D5E0-C6A9-404C-B2B2-AE6DB6AF4968}" => .Some(("{BFB9D5E0-C6A9-404C-B2B2-AE6DB6AF4968}", false))
+        "{A520A1A4-1780-4FF6-BD18-167343C5AF16}" => .Some((WB3A_GUID_LOCAL_LOW, false))
+        "{DE92C1C7-837F-4F69-A3BB-86E631204A23}" => .Some(("{DE92C1C7-837F-4F69-A3BB-86E631204A23}", false))
+        "{4C5C32FF-BB9D-43B0-B5B4-2D72E54EAAA4}" => .Some((WB3A_GUID_SAVED_GAMES, false))
+        "{7D1D3A04-DEBB-4115-95CF-2F29DA2920DA}" => .Some(("{7D1D3A04-DEBB-4115-95CF-2F29DA2920DA}", false))
+        "{B7BEDE81-DF94-4682-A7D8-57A52620B86F}" => .Some(("{B7BEDE81-DF94-4682-A7D8-57A52620B86F}", false))
+        _ => .None
+    }
+}
+
+priv fn wb3a_redir_by_name(name: str) -> Option<(str, bool)> {
+    let up = wb3a_ascii_upper_str(name.trim())
+    match up {
+        "DESKTOP" => .Some(("Desktop", false))
+        "PERSONAL" | "MY DOCUMENTS" | "DOCUMENTS" => .Some(("Personal", false))
+        "LOCAL APPDATA" | "LOCALAPPDATA" => .Some(("Local AppData", false))
+        "LOCALAPPDATALOW" | "LOCALLOW" => .Some((WB3A_GUID_LOCAL_LOW, false))
+        "APPDATA" | "ROAMINGAPPDATA" | "ROAMING APPDATA" => .Some(("AppData", false))
+        "SAVEDGAMES" | "SAVED GAMES" => .Some((WB3A_GUID_SAVED_GAMES, false))
+        "DOWNLOADS" => .Some((WB3A_GUID_DOWNLOADS, false))
+        "PICTURES" | "MY PICTURES" => .Some(("My Pictures", false))
+        "MUSIC" | "MY MUSIC" => .Some(("My Music", false))
+        "VIDEOS" | "MY VIDEO" | "MY VIDEOS" => .Some(("My Videos", false))
+        "FAVORITES" => .Some(("Favorites", false))
+        "COMMON DOCUMENTS" | "PUBLICDOCUMENTS" => .Some(("Common Documents", true))
+        "COMMON DESKTOP" | "PUBLICDESKTOP" => .Some(("Common Desktop", true))
+        "STARTUP" => .Some(("StartUp", false))
+        _ => .None
+    }
+}
+
+priv fn wb3a_host_is_under(child: str, parent: str) -> bool {
+    let p = if parent.len() > 1u64 && parent.ends_with("/") {
+        parent[0u64..parent.len() - 1u64]
+    } else {
+        parent[0u64..parent.len()]
+    }
+    if child == p { return true }
+    if child.len() <= p.len() || !child.starts_with(p) { return false }
+    p == "/" || child.byte(p.len()) == 47u8
+}
+
+priv fn wb3a_redir_registered(root: u64, value_name: str) -> Result<Option<str>, i32> needs {
+    port_guest_mem.GuestMemSys,
+    port_wave_abi.WaveHostSys,
+} {
+    let (st, hk) = wb_reg_open_w(root, .Some(WB3A_USER_SHELL_FOLDERS), 1u32)
+    if st == WB_ERR_FILE_NOT_FOUND || st == WB_ERR_PATH_NOT_FOUND { return .Ok(.None) }
+    if st != 0u32 { return .Err(wb_hr_from_win32(st)) }
+    let (qst, ty, data) = wb_reg_query_w(hk, .Some(value_name.clone()), 1024u64)
+    let _ = wb_reg_close(hk)
+    if qst == WB_ERR_FILE_NOT_FOUND || qst == WB_ERR_PATH_NOT_FOUND { return .Ok(.None) }
+    if qst == WB_ERR_MORE_DATA || data.len() > WB3A_MAX_PATH_CHARS * 2u64 {
+        return .Err(wb_hr_from_win32(206u32))
+    }
+    if qst != 0u32 { return .Err(wb_hr_from_win32(qst)) }
+    if ty != 1u32 && ty != 2u32 { return .Ok(.None) }
+    let .Some(val) = wb3a_utf16le_to_str_strict(data.view_of(), true) else {
+        return .Err(wb_hr_from_win32(WB_ERR_INVALID_DATA))
+    }
+    if ty == 2u32 {
+        .Ok(.Some(wb_expand_env(val) ?? val))
+    } else {
+        .Ok(.Some(move val))
+    }
+}
+
+priv fn wb3a_redir_local_path(base_in: str, sub_in: str) -> Result<str, i32> needs {
+    port_guest_mem.GuestMemSys,
+    port_wave_abi.WaveHostSys,
+} {
+    let hr_invalid = wb_hr_from_win32(123u32)
+    let hr_denied = wb_hr_from_win32(WB_ERR_ACCESS_DENIED)
+    let base = base_in.replace("/", "\\")
+    let sub = sub_in.replace("/", "\\")
+    if base.len() < 3u64 || !wb3a_is_ascii_alpha(base.byte(0u64))
+        || base.byte(1u64) != 58u8 || base.byte(2u64) != 92u8
+        || sub.starts_with("\\\\")
+    {
+        return .Err(hr_invalid)
+    }
+    let base_tail = base[3u64..base.len()].clone()
+    for part in base_tail.split("\\") {
+        if part == ".." { return .Err(hr_denied) }
+        if !part.is_empty() && part != "." && (part.contains("%") || !wb3a_is_local_component(part)) {
+            return .Err(hr_invalid)
+        }
+    }
+    for part in sub.split("\\") {
+        if part == ".." { return .Err(hr_denied) }
+        if !part.is_empty() && part != "." && (part.contains("%") || !wb3a_is_local_component(part)) {
+            return .Err(hr_invalid)
+        }
+    }
+    let norm_base = wb_vfs_resolve(base, 1u64).1 ?? base.clone()
+    let full = if sub.is_empty() {
+        norm_base.clone()
+    } else {
+        let joined = if norm_base.ends_with("\\") { "${norm_base}${sub}" } else { "${norm_base}\\${sub}" }
+        let nf = wb_vfs_resolve(joined, 1u64).1 ?? joined.clone()
+        let (be, bh_opt) = wb_vfs_resolve(norm_base, 0u64)
+        if be != 0u32 { return .Err(wb_hr_from_win32(be)) }
+        let (fe, fh_opt) = wb_vfs_resolve(nf, 0u64)
+        if fe != 0u32 { return .Err(wb_hr_from_win32(fe)) }
+        let .Some(bh) = bh_opt else { return .Err(hr_denied) }
+        let .Some(fh) = fh_opt else { return .Err(hr_denied) }
+        if !wb3a_host_is_under(fh, bh) { return .Err(hr_denied) }
+        move nf
+    }
+    if win32_rt_base.utf16_code_unit_len(full) >= WB3A_MAX_PATH_CHARS {
+        return .Err(wb_hr_from_win32(206u32))
+    }
+    .Ok(move full)
+}
+
+priv fn wb3a_redir_ensure_dir(guest: str, flags: u32) -> i32 needs {
+    port_guest_mem.GuestMemSys,
+    port_wave_abi.WaveHostSys,
+} {
+    let hr_denied = wb_hr_from_win32(WB_ERR_ACCESS_DENIED)
+    let hr_missing = wb_hr_from_win32(WB_ERR_PATH_NOT_FOUND)
+    let hr_not_dir = wb_hr_from_win32(267u32)
+    let (re, _) = wb_vfs_resolve(guest, 0u64)
+    if re != 0u32 { return wb_hr_from_win32(re) }
+    let root = guest[0u64..3u64]
+    let dt = wb_get_drive_type_w(root)
+    if dt == 0u32 || dt == 1u32 { return hr_denied }
+    let parts: Vec<str> = []
+    if guest.len() > 3u64 {
+        let guest_tail = guest[3u64..guest.len()].clone()
+        for p in guest_tail.split("\\") {
+            if !p.is_empty() && p != "." { parts.push(p.clone()) }
+        }
+    }
+    let missing = false
+    let cur = root.clone()
+    for i in 0u64..parts.len() {
+        cur = if cur.ends_with("\\") { "${cur}${parts[i]}" } else { "${cur}\\${parts[i]}" }
+        let a = wb_get_file_attrs_w(cur)
+        if a != WB_INVALID_FILE_ATTRIBUTES {
+            if (a & 0x400u32) != 0u32 { return hr_denied }
+            if (a & 0x10u32) == 0u32 { return hr_not_dir }
+        } else {
+            let e = wb_last_err()
+            if e != WB_ERR_FILE_NOT_FOUND && e != WB_ERR_PATH_NOT_FOUND {
+                return wb_hr_from_win32(if e == 0u32 { WB_ERR_ACCESS_DENIED } else { e })
+            }
+            missing = true
+        }
+    }
+    if !missing || (flags & WB3A_REDIR_DONT_VERIFY) != 0u32 { return WB_S_OK }
+    if (flags & WB3A_REDIR_CREATE) == 0u32 { return hr_missing }
+    let cur2 = root.clone()
+    for i in 0u64..parts.len() {
+        cur2 = if cur2.ends_with("\\") { "${cur2}${parts[i]}" } else { "${cur2}\\${parts[i]}" }
+        let a = wb_get_file_attrs_w(cur2)
+        if a == WB_INVALID_FILE_ATTRIBUTES {
+            let ce = wb_dir_op1(0u64, cur2, true)
+            if ce != 0u32 && ce != WBC_ERR_ALREADY_EXISTS {
+                return wb_hr_from_win32(ce)
+            }
+        }
+        let live = wb_get_file_attrs_w(cur2)
+        if live == WB_INVALID_FILE_ATTRIBUTES { return hr_denied }
+        if (live & 0x400u32) != 0u32 { return hr_denied }
+        if (live & 0x10u32) == 0u32 { return hr_not_dir }
+    }
+    WB_S_OK
+}
+
+priv fn wb3a_redir_resolve_location(base: str, sub: str, flags: u32) -> win32_shell32_core.HostRedirectResult needs {
+    port_guest_mem.GuestMemSys,
+    port_wave_abi.WaveHostSys,
+} {
+    let full = match wb3a_redir_local_path(base, sub) {
+        .Ok(p) => move p
+        .Err(hr) => return win32_shell32_core.HostRedirectResult { hr, path: .None }
+    }
+    let hr = wb3a_redir_ensure_dir(full, flags)
+    if hr < 0i32 {
+        win32_shell32_core.HostRedirectResult { hr, path: .None }
+    } else {
+        win32_shell32_core.HostRedirectResult { hr: WB_S_OK, path: .Some(move full) }
+    }
+}
+
+priv fn wb3a_redir_resolve(
+    key: str,
+    common: bool,
+    flags: u32,
+    sub: str,
+) -> win32_shell32_core.HostRedirectResult needs {
+    port_guest_mem.GuestMemSys,
+    port_wave_abi.WaveHostSys,
+} {
+    let base_opt: Option<str> = .None
+    if !common {
+        match wb3a_redir_registered(WB3A_HKCU, key) {
+            .Ok(v) => { base_opt = move v }
+            .Err(hr) => return win32_shell32_core.HostRedirectResult { hr, path: .None }
+        }
+    }
+    if base_opt.is_none() {
+        match wb3a_redir_registered(WB3A_HKLM, key) {
+            .Ok(v) => { base_opt = move v }
+            .Err(hr) => return win32_shell32_core.HostRedirectResult { hr, path: .None }
+        }
+    }
+    match base_opt {
+        .Some(base) => wb3a_redir_resolve_location(base, sub, flags)
+        .None => win32_shell32_core.HostRedirectResult {}
+    }
+}
+
+priv fn wb3a_redirect_csidl(
+    csidl: i32,
+    token: u64,
+    flags: u32,
+    sub_path: str,
+) -> win32_shell32_core.HostRedirectResult needs {
+    port_guest_mem.GuestMemSys,
+    port_wave_abi.WaveHostSys,
+} {
+    if token != 0u64 || flags != 0u32 || csidl < 0i32 || csidl > 0xFFFFi32 {
+        return win32_shell32_core.HostRedirectResult {}
+    }
+    let .Some((key, common)) = wb3a_redir_by_csidl(csidl & 0xFFi32) else {
+        return win32_shell32_core.HostRedirectResult {}
+    }
+    wb3a_redir_resolve(key, common, csidl.cast_unsigned(), sub_path)
+}
+
+priv fn wb3a_redirect_known(
+    guid_braced: str,
+    token: u64,
+    flags: u32,
+) -> win32_shell32_core.HostRedirectResult needs {
+    port_guest_mem.GuestMemSys,
+    port_wave_abi.WaveHostSys,
+} {
+    if token != 0u64 || (flags & WB3A_REDIR_DEFAULT_PATH) != 0u32 {
+        return win32_shell32_core.HostRedirectResult {}
+    }
+    let .Some((key, common)) = wb3a_redir_by_guid(guid_braced) else {
+        return win32_shell32_core.HostRedirectResult {}
+    }
+    wb3a_redir_resolve(key, common, flags, "")
+}
+
+priv fn wb3a_redirect_named(name: str) -> win32_shell32_core.HostRedirectResult needs {
+    port_guest_mem.GuestMemSys,
+    port_wave_abi.WaveHostSys,
+} {
+    let .Some((key, common)) = wb3a_redir_by_name(name) else {
+        return win32_shell32_core.HostRedirectResult {}
+    }
+    wb3a_redir_resolve(key, common, 0u32, "")
+}
+
+// ---------------------------------------------------------------------------
+// shell_c (`profile498`, `create_recent_link`, system images, surface, spooler)
+// ---------------------------------------------------------------------------
+
+priv fn wb3a_canon_key_str(filename: str) -> str needs {
+    port_guest_mem.GuestMemSys,
+    port_wave_abi.WaveHostSys,
+} {
+    let full = wb_vfs_resolve(filename, 1u64).1 ?? (wb_get_full_path_w(filename) ?? filename.clone())
+    full.replace("/", "\\")
+}
+
+priv fn wb3a_profile498_record(filename: str, units: [u16]) needs {
+    port_guest_mem.GuestMemSys,
+    port_wave_abi.WaveHostSys,
+} {
+    if filename.is_empty() { return }
+    let key = wb3a_fnv1a64_ci(wb3a_canon_key_str(filename))
+    let digest = wb3a_fnv1a64_u16(units)
+    let keep = std.num.min(units.len(), 2046u64)
+    let buf = std.bytes.Bytes.with_capacity(4u64 + keep * 2u64)
+    buf.push_u32_le(units.len().to_u32())
+    for i in 0u64..keep { buf.push_u16_le(units[i]) }
+    let _ = wbc_shared_reg(WB3A_SHK_PROFILE498, key, digest, buf.view_of())
+}
+
+priv fn wb3a_profile498_invalidate(filename: str) needs {
+    port_guest_mem.GuestMemSys,
+    port_wave_abi.WaveHostSys,
+} {
+    if filename.is_empty() { return }
+    let key = wb3a_fnv1a64_ci(wb3a_canon_key_str(filename))
+    wbc_shared_remove(WB3A_SHK_PROFILE498, key)
+}
+
+priv fn wb3a_bytes_eq(a: [u8], b: [u8]) -> bool {
+    if a.len() != b.len() { return false }
+    for i in 0u64..a.len() {
+        if a[i] != b[i] { return false }
+    }
+    true
+}
+
+priv fn wb3a_create_recent_link(
+    folder: str,
+    canonical_name: str,
+    leaf: str,
+) -> Result<(str, Option<str>), i32> needs {
+    port_guest_mem.GuestMemSys,
+    port_wave_abi.WaveHostSys,
+} {
+    let hr_denied = wb_hr_from_win32(WB_ERR_ACCESS_DENIED)
+    let (dok, da, _, _, _, _) = wb_get_file_attrs_ex_w(folder)
+    if !dok {
+        let e = wb_last_err()
+        return .Err(wb_hr_from_win32(if e == 0u32 { WB_ERR_PATH_NOT_FOUND } else { e }))
+    }
+    if (da & 0x410u32) != 0x10u32 { return .Err(hr_denied) }
+    let raw_dir = (wb_get_full_path_w(folder) ?? folder.clone()).replace("/", "\\")
+    let dir_end = raw_dir.len()
+    while dir_end > 3u64 && raw_dir.byte(dir_end - 1u64) == 92u8 { dir_end -= 1u64 }
+    let dir_name = raw_dir[0u64..dir_end].clone()
+    let last_sep: u64 = 0u64
+    let has_sep = false
+    for i in 0u64..dir_name.len() {
+        if dir_name.byte(i) == 92u8 {
+            last_sep = i
+            has_sep = true
+        }
+    }
+    let dir_leaf = if has_sep { dir_name[last_sep + 1u64..dir_name.len()] } else { dir_name[0u64..dir_name.len()] }
+    if !wbc_ascii_eq_ci(dir_leaf, "Recent") { return .Err(hr_denied) }
+    let (tok, ta, tcft, taft, twft, tsz) = wb_get_file_attrs_ex_w(canonical_name)
+    if !tok {
+        let e = wb_last_err()
+        return .Err(wb_hr_from_win32(if e == 0u32 { WB_ERR_FILE_NOT_FOUND } else { e }))
+    }
+    if (ta & 0x400u32) != 0u32 { return .Err(hr_denied) }
+    let (ehr, data) = win32_shell32_core.encode_shllink_bytes(win32_shell32_core.ShellFileInfo {
+        code: 0u32
+        name: canonical_name.clone()
+        attributes: ta
+        is_dir: (ta & 0x10u32) != 0u32
+        size: tsz
+        creation_ft: tcft
+        access_ft: taft
+        write_ft: twft
+    })
+    if ehr < 0i32 { return .Err(ehr) }
+    let (dre, dhost_opt) = wb_vfs_resolve(dir_name, 0u64)
+    if dre != 0u32 { return .Err(wb_hr_from_win32(dre)) }
+    let .Some(dir_host) = dhost_opt else { return .Err(hr_denied) }
+    for idx in 1u32..=100u32 {
+        let name = if idx == 1u32 { "${leaf}.lnk" } else { "${leaf} (${idx}).lnk" }
+        let full = "${dir_name}\\${name}"
+        if win32_rt_base.utf16_code_unit_len(full) >= WB3A_MAX_PATH_CHARS || !wb3a_is_local_component(name) {
+            return .Err(WB_E_INVALIDARG)
+        }
+        let (fre, fhost_opt) = wb_vfs_resolve(full, 0u64)
+        if fre != 0u32 { return .Err(wb_hr_from_win32(fre)) }
+        let .Some(full_host) = fhost_opt else { return .Err(hr_denied) }
+        if !wb3a_host_is_under(full_host, dir_host) { return .Err(hr_denied) }
+        let (fok, fa, _, _, _, fsz) = wb_get_file_attrs_ex_w(full)
+        if fok {
+            if (fa & 0x410u32) == 0u32 && fsz == data.len() {
+                let (oerr, rh) = wb_create_file_w(full, 0x8000_0000u32, 7u32, 3u32, 0x0020_0000u32)
+                if oerr == 0u32 && rh != WB_INVALID_HANDLE_VALUE {
+                    let same = false
+                    if wb_ex_by_handle_stat(rh) is .Some(st) {
+                        if (st.attrs & 0x410u32) == 0u32 && st.size == data.len() {
+                            let (rerr, old) = wb_ex_read_up_to(rh, data.len() + 1u64)
+                            if rerr == 0u32 && wb3a_bytes_eq(old.view_of(), data.view_of()) {
+                                same = true
+                            }
+                        }
+                    }
+                    let _ = wb_close_handle(rh)
+                    if same { return .Ok((move name, .None)) }
+                }
+            }
+            continue
+        }
+        let aerr = wb_last_err()
+        if aerr != WB_ERR_FILE_NOT_FOUND && aerr != WB_ERR_PATH_NOT_FOUND {
+            return .Err(wb_hr_from_win32(if aerr == 0u32 { WB_ERR_ACCESS_DENIED } else { aerr }))
+        }
+        let (cerr, wh) = wb_create_file_w(full, 0x4000_0000u32, 0u32, 1u32, 0x0020_0080u32)
+        if cerr == WBC_ERR_FILE_EXISTS || cerr == WBC_ERR_ALREADY_EXISTS { continue }
+        if cerr != 0u32 || wh == WB_INVALID_HANDLE_VALUE {
+            return .Err(wb_hr_from_win32(if cerr == 0u32 { WB_ERR_ACCESS_DENIED } else { cerr }))
+        }
+        let werr = wb_ex_write_all(wh, data.view_of())
+        let _ = wb_close_handle(wh)
+        if werr != 0u32 {
+            wb_ex_delete_file_w(full)
+            return .Err(wb_hr_from_win32(werr))
+        }
+        return .Ok((move name, .Some(move full)))
+    }
+    .Err(wb_hr_from_win32(WBC_ERR_ALREADY_EXISTS))
+}
+
+priv fn wb3a_publish_system_images(handles: [u64; 5], count: u64) needs {
+    port_guest_mem.GuestMemSys,
+    port_wave_abi.WaveHostSys,
+} {
+    let extra = std.bytes.Bytes.with_capacity(40u64)
+    for i in 0u64..5u64 { extra.push_u64_le(handles[i]) }
+    let _ = wbc_shared_reg(WB3A_SHK_SYS_IMAGES, 0u64, count, extra.view_of())
+}
+
+priv fn wb3a_is_single_surface_mode() -> bool needs {
+    port_guest_mem.GuestMemSys,
+    port_wave_abi.WaveHostSys,
+} {
+    match wb3a_op4(port_wave_abi.WAVE_OP_USER32_DESKTOP_SESSION, 10u64, 0u64, 0u64, 0u64, 0u64) {
+        .Some(rep) => rep.r0 != 0u64
+        .None => false
+    }
+}
+
+priv fn wb3a_rd_wstr_ptr(slot_va: u64, max_cch: u64) -> str needs {
+    port_guest_mem.GuestMemSys,
+    port_wave_abi.WaveHostSys,
+} {
+    let .Some(p) = wb_read_u64_safe(slot_va) else { return "" }
+    if p < 0x10000u64 { return "" }
+    wb_read_wstr_z(p, max_cch)
+}
+
+priv fn wb3a_enum_printer_jobs(printer_name: str, mut jobs: Vec<win32_shell32_c.SpoolerJob>) needs {
+    port_guest_mem.GuestMemSys,
+    port_wave_abi.WaveHostSys,
+} {
+    if printer_name.is_empty() { return }
+    let raw = wb_wbytes_z(printer_name)
+    let .Some(sc) = wb_scratch_alloc(16u64 + raw.len()) else { return }
+    defer wb_scratch_free(sc)
+    let _ = wb_stage_bytes(sc.va + 16u64, raw.view_of())
+    if wb_exp3("winspool.drv", "OpenPrinterW", sc.va + 16u64, sc.va, 0u64, 0u64) == 0u64 { return }
+    let hp = port_guest_mem.GuestMemSys.rd_u64(sc.va)
+    if hp == 0u64 { return }
+    defer { let _ = wb_exp1("winspool.drv", "ClosePrinter", hp, 0u64) }
+    port_guest_mem.GuestMemSys.wr_u32(sc.va + 8u64, 0u32)
+    port_guest_mem.GuestMemSys.wr_u32(sc.va + 12u64, 0u32)
+    let q: [u64; 8] = [hp, 0u64, 256u64, 1u64, 0u64, 0u64, sc.va + 8u64, sc.va + 12u64]
+    let _ = wb_exp_r0("winspool.drv", "EnumJobsW", q, 0u64)
+    let need = port_guest_mem.GuestMemSys.rd_u32(sc.va + 8u64).to_u64()
+    if need == 0u64 || need > WB_MAX_HEAP_SCRATCH { return }
+    let .Some(buf) = wb_scratch_alloc(need) else { return }
+    defer wb_scratch_free(buf)
+    let g: [u64; 8] = [hp, 0u64, 256u64, 1u64, buf.va, need, sc.va + 8u64, sc.va + 12u64]
+    if wb_exp_r0("winspool.drv", "EnumJobsW", g, 0u64) == 0u64 { return }
+    let count = port_guest_mem.GuestMemSys.rd_u32(sc.va + 12u64).to_u64()
+    for i in 0u64..count {
+        let base = buf.va + i * 96u64
+        if (i + 1u64) * 96u64 > need { break }
+        let jp = wb3a_rd_wstr_ptr(base + 8u64, 512u64)
+        jobs.push(win32_shell32_c.SpoolerJob {
+            id: port_guest_mem.GuestMemSys.rd_u32(base + 0u64)
+            printer_name: if jp.is_empty() { printer_name.clone() } else { move jp }
+            document: wb3a_rd_wstr_ptr(base + 32u64, 512u64)
+            status: port_guest_mem.GuestMemSys.rd_u32(base + 56u64)
+            pages_printed: port_guest_mem.GuestMemSys.rd_u32(base + 72u64)
+            total_pages: port_guest_mem.GuestMemSys.rd_u32(base + 68u64)
+        })
+    }
+}
+
+priv fn wb3a_spooler_snapshot() -> Option<win32_shell32_c.SpoolerSnapshot> needs {
+    port_guest_mem.GuestMemSys,
+    port_wave_abi.WaveHostSys,
+} {
+    let saved = wb_last_err()
+    defer wb_set_last_err(saved)
+    if wb_resolve("winspool.drv", "EnumPrintersW").is_none() { return .None }
+    let .Some(sc) = wb_scratch_alloc(16u64) else { return .None }
+    defer wb_scratch_free(sc)
+    let default_printer: Option<str> = .None
+    port_guest_mem.GuestMemSys.wr_u32(sc.va, 0u32)
+    let _ = wb_exp2("winspool.drv", "GetDefaultPrinterW", 0u64, sc.va, 0u64)
+    let cch = port_guest_mem.GuestMemSys.rd_u32(sc.va).to_u64()
+    if cch > 0u64 && cch <= 4096u64 {
+        if wb_scratch_alloc(cch * 2u64) is .Some(db) {
+            defer wb_scratch_free(db)
+            port_guest_mem.GuestMemSys.wr_u32(sc.va, cch.to_u32())
+            if wb_exp2("winspool.drv", "GetDefaultPrinterW", db.va, sc.va, 0u64) != 0u64 {
+                default_printer = .Some(wb_read_wstr_z(db.va, cch))
+            }
+        }
+    }
+    port_guest_mem.GuestMemSys.wr_u32(sc.va + 4u64, 0u32)
+    port_guest_mem.GuestMemSys.wr_u32(sc.va + 8u64, 0u32)
+    let q: [u64; 7] = [6u64, 0u64, 2u64, 0u64, 0u64, sc.va + 4u64, sc.va + 8u64]
+    let ok0 = wb_exp_r0("winspool.drv", "EnumPrintersW", q, 0u64) != 0u64
+    let need = port_guest_mem.GuestMemSys.rd_u32(sc.va + 4u64).to_u64()
+    let printers: Vec<win32_shell32_c.SpoolerPrinter> = []
+    let jobs: Vec<win32_shell32_c.SpoolerJob> = []
+    if !ok0 && wb_last_err() != WB_ERR_INSUFFICIENT_BUFFER {
+        if need == 0u64 { return .None }
+    }
+    if need > 0u64 {
+        if need > WB_MAX_HEAP_SCRATCH { return .None }
+        let .Some(buf) = wb_scratch_alloc(need) else { return .None }
+        defer wb_scratch_free(buf)
+        let g: [u64; 7] = [6u64, 0u64, 2u64, buf.va, need, sc.va + 4u64, sc.va + 8u64]
+        if wb_exp_r0("winspool.drv", "EnumPrintersW", g, 0u64) == 0u64 { return .None }
+        let count = port_guest_mem.GuestMemSys.rd_u32(sc.va + 8u64).to_u64()
+        for i in 0u64..count {
+            let base = buf.va + i * 136u64
+            if (i + 1u64) * 136u64 > need { break }
+            let name = wb3a_rd_wstr_ptr(base + 8u64, 512u64)
+            let port_name = wb3a_rd_wstr_ptr(base + 24u64, 512u64)
+            let driver_name = wb3a_rd_wstr_ptr(base + 32u64, 512u64)
+            let dm = wb_read_u64_safe(base + 56u64) ?? 0u64
+            let attrs = port_guest_mem.GuestMemSys.rd_u32(base + 104u64)
+            let status = port_guest_mem.GuestMemSys.rd_u32(base + 124u64)
+            let orient: i16 = 0i16
+            let paper: i16 = 0i16
+            let copies: i16 = 0i16
+            let color: i16 = 0i16
+            let duplex: i16 = 0i16
+            if dm >= 0x10000u64 && wb_is_accessible(dm, 96u64, false) {
+                let dsz = port_guest_mem.GuestMemSys.rd_u16(dm + 68u64)
+                if dsz >= 78u16 { orient = wb_i16(port_guest_mem.GuestMemSys.rd_u16(dm + 76u64).to_u64()) }
+                if dsz >= 80u16 { paper = wb_i16(port_guest_mem.GuestMemSys.rd_u16(dm + 78u64).to_u64()) }
+                if dsz >= 88u16 { copies = wb_i16(port_guest_mem.GuestMemSys.rd_u16(dm + 86u64).to_u64()) }
+                if dsz >= 94u16 { color = wb_i16(port_guest_mem.GuestMemSys.rd_u16(dm + 92u64).to_u64()) }
+                if dsz >= 96u16 { duplex = wb_i16(port_guest_mem.GuestMemSys.rd_u16(dm + 94u64).to_u64()) }
+            }
+            wb3a_enum_printer_jobs(name, mut jobs)
+            printers.push(win32_shell32_c.SpoolerPrinter {
+                name: move name
+                driver_name: move driver_name
+                port_name: move port_name
+                attributes: attrs
+                status
+                paper_size: paper
+                orientation: orient
+                copies
+                color
+                duplex
+            })
+        }
+    }
+    .Some(win32_shell32_c.SpoolerSnapshot {
+        default_printer: move default_printer
+        printers: move printers
+        jobs: move jobs
+    })
+}
+
+priv struct Wb3aImlMeta {
+    cx: i32 = 0i32
+    cy: i32 = 0i32
+    flags: u32 = 0u32
+    bk: u32 = 0xFFFF_FFFFu32
+    count: i32 = 0i32
+    overlays: [i32; 15] = [-1i32; 15]
+}
+
+priv fn wb3a_iml_snapshot(h: u64) -> Option<Wb3aImlMeta> needs {
+    port_guest_mem.GuestMemSys,
+    port_wave_abi.WaveHostSys,
+} {
+    let .Some(sc) = wb_scratch_alloc(32u64) else { return .None }
+    defer wb_scratch_free(sc)
+    if wb_exp3("comctl32.dll", "ImageList_GetIconSize", h, sc.va, sc.va + 4u64, 0u64) == 0u64 {
+        return .None
+    }
+    let m = Wb3aImlMeta {
+        cx: port_guest_mem.GuestMemSys.rd_u32(sc.va).cast_signed()
+        cy: port_guest_mem.GuestMemSys.rd_u32(sc.va + 4u64).cast_signed()
+        flags: wb_u32(wb_exp1("comctl32.dll", "ImageList_GetFlags", h, 0u64))
+        bk: wb_u32(wb_exp1("comctl32.dll", "ImageList_GetBkColor", h, 0xFFFF_FFFFu64))
+        count: wb_i32(wb_exp1("comctl32.dll", "ImageList_GetImageCount", h, 0u64))
+        overlays: [-1i32; 15]
+    }
+    wb_stage_guid16(sc.va + 8u64, WB3A_IID_IIMAGELIST)
+    port_guest_mem.GuestMemSys.wr_u64(sc.va + 24u64, 0u64)
+    let qhr = wb_i32(wb_exp3("comctl32.dll", "HIMAGELIST_QueryInterface", h, sc.va + 8u64, sc.va + 24u64, WB_E_NOINTERFACE.cast_unsigned().to_u64()))
+    let obj = if qhr >= 0i32 { port_guest_mem.GuestMemSys.rd_u64(sc.va + 24u64) } else { 0u64 }
+    if obj != 0u64 {
+        defer wb3a_com_release(obj)
+        for ov in 1i32..=15i32 {
+            port_guest_mem.GuestMemSys.wr_u32(sc.va, 0xFFFF_FFFFu32)
+            let a: [u64; 2] = [wb_i32_u64(ov), sc.va]
+            if wb_call_com_slot(obj, 31u32, a) is .Some(raw) {
+                if wb_i32(raw) >= 0i32 {
+                    m.overlays[(ov - 1i32).cast_unsigned().to_u64()] = port_guest_mem.GuestMemSys.rd_u32(sc.va).cast_signed()
+                }
+            }
+        }
+    }
+    .Some(move m)
+}
+
+priv fn wb3a_iml_apply(target: u64, tmp: u64, meta: Wb3aImlMeta) -> bool needs {
+    port_guest_mem.GuestMemSys,
+    port_wave_abi.WaveHostSys,
+} {
+    let cur_flags = wb_u32(wb_exp1("comctl32.dll", "ImageList_GetFlags", target, 0u64))
+    if cur_flags != meta.flags {
+        if wb_exp2("comctl32.dll", "ImageList_SetFlags", target, meta.flags.to_u64(), 0u64) == 0u64 {
+            return false
+        }
+    }
+    if wb_exp3("comctl32.dll", "ImageList_SetIconSize", target, wb_i32_u64(meta.cx), wb_i32_u64(meta.cy), 0u64) == 0u64 {
+        return false
+    }
+    let _ = wb_exp2("comctl32.dll", "ImageList_SetBkColor", target, meta.bk.to_u64(), 0u64)
+    if meta.count > 0i32 {
+        if wb_exp2("comctl32.dll", "ImageList_SetImageCount", target, meta.count.cast_unsigned().to_u64(), 0u64) == 0u64 {
+            return false
+        }
+        for k in 0i32..meta.count {
+            let a: [u64; 5] = [target, wb_i32_u64(k), tmp, wb_i32_u64(k), 0u64]
+            if wb_exp_r0("comctl32.dll", "ImageList_Copy", a, 0u64) == 0u64 { return false }
+        }
+    }
+    for i in 0u64..15u64 {
+        let img = meta.overlays[i]
+        if img >= 0i32 && img < meta.count {
+            if wb_exp3("comctl32.dll", "ImageList_SetOverlayImage", target, wb_i32_u64(img), i + 1u64, 0u64) == 0u64 {
+                return false
+            }
+        }
+    }
+    true
+}
+
+priv fn wb3a_imagelist_swap_contents(dst: [u64; 5], src: [u64; 5]) -> bool needs {
+    port_guest_mem.GuestMemSys,
+    port_wave_abi.WaveHostSys,
+} {
+    let saved = wb_last_err()
+    defer wb_set_last_err(saved)
+    let all: [u64; 10] = [
+        dst[0u64], dst[1u64], dst[2u64], dst[3u64], dst[4u64],
+        src[0u64], src[1u64], src[2u64], src[3u64], src[4u64],
+    ]
+    for i in 0u64..10u64 {
+        if all[i] == 0u64 { return false }
+        for j in (i + 1u64)..10u64 {
+            if all[i] == all[j] { return false }
+        }
+    }
+    let md: Vec<Wb3aImlMeta> = Vec.with_capacity(5u64)
+    let ms: Vec<Wb3aImlMeta> = Vec.with_capacity(5u64)
+    for i in 0u64..5u64 {
+        let .Some(dm) = wb3a_iml_snapshot(dst[i]) else { return false }
+        let .Some(sm) = wb3a_iml_snapshot(src[i]) else { return false }
+        md.push(move dm)
+        ms.push(move sm)
+    }
+    let td: [u64; 5] = [0u64; 5]
+    let ts: [u64; 5] = [0u64; 5]
+    defer {
+        for i in 0u64..5u64 {
+            if td[i] != 0u64 { let _ = wb_exp1("comctl32.dll", "ImageList_Destroy", td[i], 0u64) }
+            if ts[i] != 0u64 { let _ = wb_exp1("comctl32.dll", "ImageList_Destroy", ts[i], 0u64) }
+        }
+    }
+    for i in 0u64..5u64 {
+        td[i] = wb_exp1("comctl32.dll", "ImageList_Duplicate", dst[i], 0u64)
+        if td[i] == 0u64 { return false }
+        ts[i] = wb_exp1("comctl32.dll", "ImageList_Duplicate", src[i], 0u64)
+        if ts[i] == 0u64 { return false }
+    }
+    let ok = for i in 0u64..5u64 {
+        if !wb3a_iml_apply(dst[i], ts[i], ms[i]) || !wb3a_iml_apply(src[i], td[i], md[i]) {
+            break false
+        }
+    } else {
+        true
+    }
+    if !ok {
+        for i in 0u64..5u64 {
+            let _ = wb3a_iml_apply(dst[i], td[i], md[i])
+            let _ = wb3a_iml_apply(src[i], ts[i], ms[i])
+        }
+    }
+    ok
+}
+
+// ---------------------------------------------------------------------------
+// shell_c PE/ICO/builtin icon helpers
+// ---------------------------------------------------------------------------
+
+@derive(Copy)
+priv struct Wb3aPeInfo {
+    sec_off: u64 = 0u64
+    sec_cnt: u64 = 0u64
+    rsrc_off: u64 = 0u64
+}
+
+priv fn wb3a_pe_rva_to_off(data: [u8], sec_off: u64, sec_cnt: u64, rva: u64) -> Option<u64> {
+    for i in 0u64..sec_cnt {
+        let base = sec_off + i * 40u64
+        if base + 40u64 > data.len() { return .None }
+        let v_sz = wbc_rd_u32_le(data, base + 8u64).to_u64()
+        let v_va = wbc_rd_u32_le(data, base + 12u64).to_u64()
+        let r_sz = wbc_rd_u32_le(data, base + 16u64).to_u64()
+        let r_pt = wbc_rd_u32_le(data, base + 20u64).to_u64()
+        let span = std.num.max(v_sz, r_sz)
+        if rva >= v_va && rva < v_va + span && r_pt != 0u64 {
+            let off = r_pt + (rva - v_va)
+            if off <= data.len() && (rva - v_va) <= r_sz { return .Some(off) }
+        }
+    }
+    .None
+}
+
+priv fn wb3a_pe_parse(data: [u8]) -> Option<Wb3aPeInfo> {
+    if data.len() < 0x40u64 || wb_ex_rd_u16_le(data, 0u64) != 0x5A4Du16 { return .None }
+    let lfanew = wbc_rd_u32_le(data, 0x3Cu64).to_u64()
+    if lfanew == 0u64 || lfanew + 26u64 > data.len() { return .None }
+    if wbc_rd_u32_le(data, lfanew) != 0x0000_4550u32 { return .None }
+    let n_sec = std.num.min(wb_ex_rd_u16_le(data, lfanew + 6u64).to_u64(), 96u64)
+    let opt_sz = wb_ex_rd_u16_le(data, lfanew + 20u64).to_u64()
+    let magic = wb_ex_rd_u16_le(data, lfanew + 24u64)
+    let dd_rel: u64 = if magic == 0x010Bu16 { 0x60u64 } else if magic == 0x020Bu16 { 0x70u64 } else { return .None }
+    if opt_sz < dd_rel + 24u64 || lfanew + 24u64 + opt_sz > data.len() { return .None }
+    if wbc_rd_u32_le(data, lfanew + 24u64 + dd_rel - 4u64) <= 2u32 { return .None }
+    let rsrc_rva = wbc_rd_u32_le(data, lfanew + 24u64 + dd_rel + 16u64).to_u64()
+    let rsrc_sz = wbc_rd_u32_le(data, lfanew + 24u64 + dd_rel + 20u64).to_u64()
+    if rsrc_rva == 0u64 || rsrc_sz < 16u64 || n_sec == 0u64 { return .None }
+    let sec_off = lfanew + 24u64 + opt_sz
+    let .Some(rsrc_off) = wb3a_pe_rva_to_off(data, sec_off, n_sec, rsrc_rva) else { return .None }
+    .Some(Wb3aPeInfo { sec_off, sec_cnt: n_sec, rsrc_off })
+}
+
+priv fn wb3a_rsrc_dir_counts(data: [u8], dir_off: u64) -> Option<(u64, u64)> {
+    if dir_off + 16u64 > data.len() { return .None }
+    let named = wb_ex_rd_u16_le(data, dir_off + 12u64).to_u64()
+    let ids = wb_ex_rd_u16_le(data, dir_off + 14u64).to_u64()
+    let tot = std.num.min(named + ids, 4096u64)
+    if dir_off + 16u64 + tot * 8u64 > data.len() { return .None }
+    .Some((named, tot))
+}
+
+priv fn wb3a_rsrc_find_id_entry(data: [u8], dir_off: u64, want_id: u32) -> Option<(u64, u32)> {
+    let .Some((named, tot)) = wb3a_rsrc_dir_counts(data, dir_off) else { return .None }
+    for i in named..tot {
+        let eo = dir_off + 16u64 + i * 8u64
+        let nid = wbc_rd_u32_le(data, eo)
+        if nid == want_id {
+            return .Some((i, wbc_rd_u32_le(data, eo + 4u64)))
+        }
+    }
+    .None
+}
+
+priv fn wb3a_rsrc_first_leaf(data: [u8], pe: Wb3aPeInfo, off_data_in: u32) -> Option<(u64, u64)> {
+    let cur = off_data_in
+    for _depth in 0u64..8u64 {
+        let rel = (cur & 0x7FFF_FFFFu32).to_u64()
+        let abs = pe.rsrc_off + rel
+        if (cur & 0x8000_0000u32) == 0u32 {
+            if abs + 16u64 > data.len() { return .None }
+            let rva = wbc_rd_u32_le(data, abs).to_u64()
+            let sz = wbc_rd_u32_le(data, abs + 4u64).to_u64()
+            if sz == 0u64 || sz > WB3A_MAX_ICON_BYTES { return .None }
+            let .Some(doff) = wb3a_pe_rva_to_off(data, pe.sec_off, pe.sec_cnt, rva) else { return .None }
+            if doff + sz > data.len() { return .None }
+            return .Some((doff, sz))
+        }
+        let .Some((_, tot)) = wb3a_rsrc_dir_counts(data, abs) else { return .None }
+        if tot == 0u64 { return .None }
+        cur = wbc_rd_u32_le(data, abs + 20u64)
+    }
+    .None
+}
+
+priv fn wb3a_is_ico_bytes(data: [u8]) -> bool {
+    if data.len() < 6u64 { return false }
+    if data[0u64] != 0u8 || data[1u64] != 0u8 || data[2u64] != 1u8 || data[3u64] != 0u8 { return false }
+    let cnt = wb_ex_rd_u16_le(data, 4u64).to_u64()
+    cnt > 0u64 && data.len() >= 6u64 + cnt * 16u64
+}
+
+priv fn wb3a_icon_metric(idx: i32) -> i32 needs {
+    port_guest_mem.GuestMemSys,
+    port_wave_abi.WaveHostSys,
+} {
+    let v = wb_i32(wb_fwd1(port_wave_abi.WAVE_OP_USER32_METRICS_SPI, 0u64, wb_i32_u64(idx), 32u64))
+    if v > 0i32 && v <= 1024i32 { v } else { 32i32 }
+}
+
+priv fn wb3a_lookup_icon_id(grp: [u8], w: i32, h: i32) -> u16 needs {
+    port_guest_mem.GuestMemSys,
+    port_wave_abi.WaveHostSys,
+} {
+    if grp.is_empty() || grp.len() > WB_MAX_HEAP_SCRATCH { return 0u16 }
+    let .Some(sc) = wb_scratch_alloc(grp.len()) else { return 0u16 }
+    defer wb_scratch_free(sc)
+    let _ = wb_stage_bytes(sc.va, grp)
+    let a: [u64; 5] = [sc.va, 1u64, wb_i32_u64(w), wb_i32_u64(h), 0u64]
+    let id = wb_i32(wb_exp_r0("user32.dll", "LookupIconIdFromDirectoryEx", a, 0u64))
+    if id >= 1i32 && id <= 0xFFFFi32 { id.to_u16() } else { 0u16 }
+}
+
+priv fn wb3a_create_icon_res(img: [u8], w: i32, h: i32) -> u64 needs {
+    port_guest_mem.GuestMemSys,
+    port_wave_abi.WaveHostSys,
+} {
+    if img.is_empty() || img.len() > WB_MAX_HEAP_SCRATCH { return 0u64 }
+    let .Some(sc) = wb_scratch_alloc(img.len()) else { return 0u64 }
+    defer wb_scratch_free(sc)
+    let _ = wb_stage_bytes(sc.va, img)
+    let a: [u64; 7] = [sc.va, img.len(), 1u64, 0x0003_0000u64, wb_i32_u64(w), wb_i32_u64(h), 0u64]
+    wb_exp_r0("user32.dll", "CreateIconFromResourceEx", a, 0u64)
+}
+
+priv fn wb3a_ico_build_grpdir(ico: [u8]) -> Option<Vec<u8>> {
+    if !wb3a_is_ico_bytes(ico) { return .None }
+    let cnt = wb_ex_rd_u16_le(ico, 4u64).to_u64()
+    let out = std.bytes.Bytes.with_capacity(6u64 + cnt * 14u64)
+    out.push_bytes(ico[0u64..6u64])
+    for i in 0u64..cnt {
+        let eo = 6u64 + i * 16u64
+        out.push_bytes(ico[eo..eo + 12u64])
+        out.push_u16_le((i + 1u64).to_u16())
+    }
+    .Some(std.bytes.Bytes.into_vec(move out))
+}
+
+priv fn wb3a_system_shell32_path() -> str needs {
+    port_guest_mem.GuestMemSys,
+    port_wave_abi.WaveHostSys,
+} {
+    let sys = wb_get_special_dir_w(1u64) ?? "C:\\Windows\\System32"
+    if sys.ends_with("\\") { "${sys}shell32.dll" } else { "${sys}\\shell32.dll" }
+}
+
+priv fn wb3a_is_materialized_builtin_shell(path: str, bytes: [u8]) -> bool needs {
+    port_guest_mem.GuestMemSys,
+    port_wave_abi.WaveHostSys,
+} {
+    if bytes.is_empty() || bytes.len() > WB3A_MAX_ICON_BYTES { return false }
+    let sys_shell = wb3a_system_shell32_path()
+    if !wbc_ascii_eq_ci(path.replace("/", "\\"), sys_shell) { return false }
+    let .Some((base, is_bi)) = wb_module_by_name("shell32.dll") else { return false }
+    if !is_bi || base < 0x10000u64 { return false }
+    let .Some(mp) = wb_module_path(base) else { return false }
+    if !wbc_ascii_eq_ci(mp.replace("/", "\\"), sys_shell) { return false }
+    if !wb_is_accessible(base, bytes.len(), false) { return false }
+    let img = wb_read_bytes(base, bytes.len())
+    wb3a_bytes_eq(img.view_of(), bytes)
+}
+
+priv fn wb3a_extract_builtin_one(index: i32, w: i32, h: i32) -> u64 needs {
+    port_guest_mem.GuestMemSys,
+    port_wave_abi.WaveHostSys,
+} {
+    let .Some(sc) = wb_scratch_alloc(8u64) else { return 0u64 }
+    defer wb_scratch_free(sc)
+    port_guest_mem.GuestMemSys.wr_u64(sc.va, 0u64)
+    provide { WaveShell32CHost } {
+        let n = win32_shell32_c.extract_builtin_icons(index, w, h, sc.va, 0u64, 1u32, 0u32)
+        if n == 1u32 { port_guest_mem.GuestMemSys.rd_u64(sc.va) } else { 0u64 }
+    }
+}
+
+priv fn wb3a_pe_decode_group(data: [u8], pe: Wb3aPeInfo, grp_off_data: u32, w: i32, h: i32) -> u64 needs {
+    port_guest_mem.GuestMemSys,
+    port_wave_abi.WaveHostSys,
+} {
+    let .Some((goff, gsz)) = wb3a_rsrc_first_leaf(data, pe, grp_off_data) else { return 0u64 }
+    let grp = data[goff..goff + gsz]
+    if grp.len() < 6u64 || grp[0u64] != 0u8 || grp[1u64] != 0u8 || grp[2u64] != 1u8 || grp[3u64] != 0u8 {
+        return 0u64
+    }
+    let id = wb3a_lookup_icon_id(grp, w, h)
+    if id == 0u16 { return 0u64 }
+    let .Some((_, ic_od)) = wb3a_rsrc_find_id_entry(data, pe.rsrc_off, WB3A_RT_ICON) else { return 0u64 }
+    if (ic_od & 0x8000_0000u32) == 0u32 { return 0u64 }
+    let ic_dir = pe.rsrc_off + (ic_od & 0x7FFF_FFFFu32).to_u64()
+    let .Some((_, leaf_od)) = wb3a_rsrc_find_id_entry(data, ic_dir, id.to_u32()) else { return 0u64 }
+    let .Some((ioff, isz)) = wb3a_rsrc_first_leaf(data, pe, leaf_od) else { return 0u64 }
+    wb3a_create_icon_res(data[ioff..ioff + isz], w, h)
+}
+
+priv fn wb3a_file_icon_from_bytes(name: str, bytes: [u8], index: i32, w: i32, h: i32) -> u64 needs {
+    port_guest_mem.GuestMemSys,
+    port_wave_abi.WaveHostSys,
+} {
+    if w < 0i32 || w > 1024i32 || h < 0i32 || h > 1024i32 { return 0u64 }
+    if wb3a_is_materialized_builtin_shell(name, bytes) {
+        return wb3a_extract_builtin_one(index, w, h)
+    }
+    let sw = if w == 0i32 { wb3a_icon_metric(11i32) } else { w }
+    let sh = if h == 0i32 { wb3a_icon_metric(12i32) } else { h }
+    if wb3a_is_ico_bytes(bytes) {
+        if index != 0i32 && index != -1i32 { return 0u64 }
+        let .Some(grp) = wb3a_ico_build_grpdir(bytes) else { return 0u64 }
+        let id = wb3a_lookup_icon_id(grp.view_of(), sw, sh)
+        if id == 0u16 { return 0u64 }
+        let eo = 6u64 + (id - 1u16).to_u64() * 16u64
+        if eo + 16u64 > bytes.len() { return 0u64 }
+        let isz = wbc_rd_u32_le(bytes, eo + 8u64).to_u64()
+        let ioff = wbc_rd_u32_le(bytes, eo + 12u64).to_u64()
+        if isz == 0u64 || ioff + isz > bytes.len() { return 0u64 }
+        return wb3a_create_icon_res(bytes[ioff..ioff + isz], sw, sh)
+    }
+    let .Some(pe) = wb3a_pe_parse(bytes) else { return 0u64 }
+    let .Some((_, g_od)) = wb3a_rsrc_find_id_entry(bytes, pe.rsrc_off, WB3A_RT_GROUP_ICON) else { return 0u64 }
+    if (g_od & 0x8000_0000u32) == 0u32 { return 0u64 }
+    let l2 = pe.rsrc_off + (g_od & 0x7FFF_FFFFu32).to_u64()
+    let .Some((_, tot)) = wb3a_rsrc_dir_counts(bytes, l2) else { return 0u64 }
+    let pos: u64 = if index >= 0i32 {
+        index.cast_unsigned().to_u64()
+    } else {
+        let mag = 0i64 - index.to_i64()
+        if mag < 1i64 || mag > 0xFFFFi64 { return 0u64 }
+        let .Some((idx, _)) = wb3a_rsrc_find_id_entry(bytes, l2, mag.to_u32()) else { return 0u64 }
+        idx
+    }
+    if pos >= tot { return 0u64 }
+    let od = wbc_rd_u32_le(bytes, l2 + 16u64 + pos * 8u64 + 4u64)
+    wb3a_pe_decode_group(bytes, pe, od, sw, sh)
+}
+
+priv enum Wb3aIconSource {
+    Missing
+    Builtin
+    Bytes(Vec<u8>)
+}
+
+priv fn wb3a_open_icon_source(file: str) -> Wb3aIconSource needs {
+    port_guest_mem.GuestMemSys,
+    port_wave_abi.WaveHostSys,
+} {
+    if file.is_empty() { return .Missing }
+    wb_set_last_err(0u32)
+    let .Some(resolved) = wb_search_path_w(file) else {
+        let sys_shell = wb3a_system_shell32_path()
+        if wb_last_err() == WB_ERR_FILE_NOT_FOUND
+            && (wbc_ascii_eq_ci(file, "shell32.dll") || wbc_ascii_eq_ci(file.replace("/", "\\"), sys_shell))
+        {
+            return .Builtin
+        }
+        return .Missing
+    }
+    let (err, _, data) = wb_read_file_all_prefix(resolved, WB3A_MAX_ICON_BYTES, true)
+    if err != 0u32 || data.is_empty() { return .Missing }
+    if wb3a_is_materialized_builtin_shell(resolved, data.view_of()) { return .Builtin }
+    .Bytes(move data)
+}
+
+priv fn wb3a_icon_group_index(file: str, res_id: i32) -> Option<u32> needs {
+    port_guest_mem.GuestMemSys,
+    port_wave_abi.WaveHostSys,
+} {
+    match wb3a_open_icon_source(file) {
+        .Missing => .None
+        .Builtin => {
+            let .Some(i) = win32_shell32_c.builtin_icon_index(res_id) else { return .None }
+            .Some(i.to_u32())
+        }
+        .Bytes(data) => {
+            if wb3a_is_ico_bytes(data.view_of()) {
+                return if res_id == 0i32 || res_id == -1i32 { .Some(0u32) } else { .None }
+            }
+            let .Some(pe) = wb3a_pe_parse(data.view_of()) else { return .None }
+            let .Some((_, g_od)) = wb3a_rsrc_find_id_entry(data.view_of(), pe.rsrc_off, WB3A_RT_GROUP_ICON) else {
+                return .None
+            }
+            if (g_od & 0x8000_0000u32) == 0u32 { return .None }
+            let l2 = pe.rsrc_off + (g_od & 0x7FFF_FFFFu32).to_u64()
+            let .Some((_, tot)) = wb3a_rsrc_dir_counts(data.view_of(), l2) else { return .None }
+            if res_id >= 0i32 {
+                let pos = res_id.cast_unsigned().to_u64()
+                if pos < tot { .Some(pos.to_u32()) } else { .None }
+            } else {
+                let mag = 0i64 - res_id.to_i64()
+                if mag < 1i64 || mag > 0xFFFFi64 { return .None }
+                let .Some((idx, _)) = wb3a_rsrc_find_id_entry(data.view_of(), l2, mag.to_u32()) else { return .None }
+                .Some(idx.to_u32())
+            }
+        }
+    }
+}
+
+priv fn wb3a_icon_group_by_image(file: str, image_id: u16, w: i32, h: i32) -> Option<u32> needs {
+    port_guest_mem.GuestMemSys,
+    port_wave_abi.WaveHostSys,
+} {
+    if w < 0i32 || w > 1024i32 || h < 0i32 || h > 1024i32 { return .None }
+    let sw = if w == 0i32 { wb3a_icon_metric(11i32) } else { w }
+    let sh = if h == 0i32 { wb3a_icon_metric(12i32) } else { h }
+    match wb3a_open_icon_source(file) {
+        .Missing => .None
+        .Builtin => {
+            if image_id == 0u16 { return .None }
+            let .Some(i) = win32_shell32_c.builtin_icon_index(0i32 - image_id.to_i32()) else { return .None }
+            .Some(i.to_u32())
+        }
+        .Bytes(data) => {
+            if wb3a_is_ico_bytes(data.view_of()) {
+                let .Some(grp) = wb3a_ico_build_grpdir(data.view_of()) else { return .None }
+                return if wb3a_lookup_icon_id(grp.view_of(), sw, sh) == image_id { .Some(0u32) } else { .None }
+            }
+            let .Some(pe) = wb3a_pe_parse(data.view_of()) else { return .None }
+            let .Some((_, ic_od)) = wb3a_rsrc_find_id_entry(data.view_of(), pe.rsrc_off, WB3A_RT_ICON) else { return .None }
+            if (ic_od & 0x8000_0000u32) == 0u32 { return .None }
+            let ic_dir = pe.rsrc_off + (ic_od & 0x7FFF_FFFFu32).to_u64()
+            if wb3a_rsrc_find_id_entry(data.view_of(), ic_dir, image_id.to_u32()).is_none() { return .None }
+            let .Some((_, g_od)) = wb3a_rsrc_find_id_entry(data.view_of(), pe.rsrc_off, WB3A_RT_GROUP_ICON) else {
+                return .None
+            }
+            if (g_od & 0x8000_0000u32) == 0u32 { return .None }
+            let l2 = pe.rsrc_off + (g_od & 0x7FFF_FFFFu32).to_u64()
+            let .Some((_, tot)) = wb3a_rsrc_dir_counts(data.view_of(), l2) else { return .None }
+            let budget = WB3A_MAX_ICON_BYTES
+            for i in 0u64..tot {
+                let od = wbc_rd_u32_le(data.view_of(), l2 + 16u64 + i * 8u64 + 4u64)
+                let .Some((goff, gsz)) = wb3a_rsrc_first_leaf(data.view_of(), pe, od) else { continue }
+                if gsz < 6u64 { continue }
+                let cnt = wb_ex_rd_u16_le(data.view_of(), goff + 4u64).to_u64()
+                let cost = std.num.min(6u64 + 14u64 * cnt, gsz)
+                if cost > budget { return .None }
+                budget -= cost
+                if wb3a_lookup_icon_id(data[goff..goff + gsz], sw, sh) == image_id {
+                    return .Some(i.to_u32())
+                }
+            }
+            .None
+        }
+    }
+}
+
+priv fn wb3a_icon_previews(file: str, first: u64, count: u64) -> Vec<u64> needs {
+    port_guest_mem.GuestMemSys,
+    port_wave_abi.WaveHostSys,
+} {
+    let cap = std.num.min(count, 256u64)
+    let out: Vec<u64> = Vec.with_capacity(cap)
+    for _ in 0u64..cap { out.push(0u64) }
+    if cap == 0u64 { return move out }
+    match wb3a_open_icon_source(file) {
+        .Missing => {}
+        .Builtin => {
+            let total: u64 = provide { WaveShell32CHost } {
+                win32_shell32_c.extract_builtin_icons(0i32, 0i32, 0i32, 0u64, 0u64, 0u32, 0u32).to_u64()
+            }
+            if first < total {
+                let lim = std.num.min(total - first, cap)
+                for off in 0u64..lim {
+                    out[off] = wb3a_extract_builtin_one((first + off).to_i32(), 48i32, 48i32)
+                }
+            }
+        }
+        .Bytes(data) => {
+            if wb3a_is_ico_bytes(data.view_of()) {
+                if first == 0u64 {
+                    out[0u64] = wb3a_file_icon_from_bytes(file, data.view_of(), 0i32, 48i32, 48i32)
+                }
+            } else if wb3a_pe_parse(data.view_of()) is .Some(pe) {
+                if wb3a_rsrc_find_id_entry(data.view_of(), pe.rsrc_off, WB3A_RT_GROUP_ICON) is .Some((_, g_od)) {
+                    if (g_od & 0x8000_0000u32) != 0u32 {
+                        let l2 = pe.rsrc_off + (g_od & 0x7FFF_FFFFu32).to_u64()
+                        if wb3a_rsrc_dir_counts(data.view_of(), l2) is .Some((_, tot)) {
+                            if first < tot {
+                                let lim = std.num.min(tot - first, cap)
+                                for off in 0u64..lim {
+                                    let od = wbc_rd_u32_le(data.view_of(), l2 + 16u64 + (first + off) * 8u64 + 4u64)
+                                    out[off] = wb3a_pe_decode_group(data.view_of(), pe, od, 48i32, 48i32)
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+        }
+    }
+    move out
+}
+
+// ---------------------------------------------------------------------------
+// Focused `wb3a_` unit tests
+// ---------------------------------------------------------------------------
+
+test "wb3a_pure_helpers_guid_paths_xml_and_ico" {
+    let .Some(g) = wb3a_parse_braced_guid("{55272A00-42CB-11CE-8135-00AA004BB851}") else {
+        assert false
+        return
+    }
+    assert wbc_arr16_eq(g, WB3A_IID_IPROPERTYBAG)
+    assert wb3a_parse_braced_guid("55272A00-42CB-11CE-8135-00AA004BB851").is_none()
+    assert wb3a_parse_braced_guid("{55272A00-42CB-11CE-8135-00AA004BB85Z}").is_none()
+
+    assert wb3a_is_local_component("report.lnk")
+    assert !wb3a_is_local_component("CON.txt")
+    assert !wb3a_is_local_component("com1")
+    assert !wb3a_is_local_component("trail.")
+    assert wb3a_is_clean_drive_path("C:\\Users\\Test\\Documents")
+    assert !wb3a_is_clean_drive_path("C:\\Users\\..\\evil")
+    assert !wb3a_is_clean_drive_path("C:\\")
+
+    assert wb3a_redir_by_csidl(0x00i32) is .Some(("Desktop", false))
+    assert wb3a_redir_by_guid("{374de290-123f-4565-9164-39c4925e467b}") is .Some((_, false))
+    assert wb3a_redir_by_name("  My Documents ") is .Some(("Personal", false))
+
+    let xml = "<!-- ok --><libraryDescription><searchConnectorDescriptionList><simpleLocation><url>C:\\Docs</url></simpleLocation></searchConnectorDescriptionList></libraryDescription>"
+    let xml_bytes = std.bytes.of_str(xml)
+    let .Some(urls) = wb3a_extract_library_urls(xml_bytes.view_of()) else {
+        assert false
+        return
+    }
+    assert urls.len() == 1u64 && urls[0u64] == "C:\\Docs"
+    let bad_xml = std.bytes.of_str("<!DOCTYPE x><libraryDescription></libraryDescription>")
+    assert wb3a_extract_library_urls(bad_xml.view_of()).is_none()
+
+    let ico = std.bytes.Bytes.new()
+    ico.push_u16_le(0u16)
+    ico.push_u16_le(1u16)
+    ico.push_u16_le(1u16)
+    for _ in 0u64..16u64 { ico.push_byte(0u8) }
+    assert wb3a_is_ico_bytes(ico.view_of())
+    let .Some(grp) = wb3a_ico_build_grpdir(ico.view_of()) else {
+        assert false
+        return
+    }
+    assert grp.len() == 20u64 && wb_ex_rd_u16_le(grp.view_of(), 18u64) == 1u16
+}
+
+priv shareable extern service WB3A_TestSyms {
+    @c_symbol("wshell_wb3a_test_wave_cb")
+    fn wb3a_cb() -> std.ffi.CFn<fn(u64, u32, u64, u64) -> i32>
+}
+
+@c_fn("wshell_wb3a_test_wave_cb")
+priv fn wb3a_test_wave_cb(_ctx: u64, op: u32, req_ptr: u64, rep_ptr: u64) -> i32 {
+    provide { port_guest_mem.GuestMemSys } {
+        let .Some(req) = port_wave_abi.read_host_req(req_ptr) else {
+            return port_wave_abi.WAVE_HOST_INVALID_ARG
+        }
+        let rep = port_wave_abi.WaveHostRep.zero()
+        rep.tls3 = req.tls3
+        let rc = if op == port_wave_abi.WAVE_OP_WIN32_COMPOSITOR_STATE && req.subop == 0x77u64 {
+            rep.r0 = 1u64
+            rep.r1 = (-2i64).cast_unsigned()
+            rep.r2 = 1u64
+            rep.r3 = 4u64
+            port_wave_abi.WAVE_HOST_OK
+        } else if op == port_wave_abi.WAVE_OP_WIN32_COMPOSITOR_STATE && req.subop == 0x76u64 {
+            let step = req.a0.to_u32().cast_signed()
+            rep.r0 = if step >= -2i32 && step <= 4i32 { 0u64 } else { 87u64 }
+            port_wave_abi.WAVE_HOST_OK
+        } else if op == port_wave_abi.WAVE_OP_WIN32_COMPOSITOR_STATE && req.subop == 0x8Eu64 {
+            rep.r0 = if req.a0 != 0u64 { 1u64 } else { 0u64 }
+            port_wave_abi.WAVE_HOST_OK
+        } else if op == port_wave_abi.WAVE_OP_WIN32_COMPOSITOR_STATE && req.subop == 0x90u64 {
+            rep.r0 = if req.in_len == 4u32 { 1u64 } else { 0u64 }
+            port_wave_abi.WAVE_HOST_OK
+        } else if op == port_wave_abi.WAVE_OP_USER32_TIMER_HOOK && req.subop == 10u64 {
+            rep.r0 = 1u64
+            port_wave_abi.WAVE_HOST_OK
+        } else if op == port_wave_abi.WAVE_OP_LOADER_MODULE_PATH && req.subop == 10u64 {
+            rep.r0 = 0x0241u64
+            port_wave_abi.WAVE_HOST_OK
+        } else if op == port_wave_abi.WAVE_OP_USER32_DESKTOP_SESSION && req.subop == 10u64 {
+            rep.r0 = 1u64
+            port_wave_abi.WAVE_HOST_OK
+        } else if op == port_wave_abi.WAVE_OP_RUNTIME_GEN && req.subop == 4u64 {
+            rep.r0 = if req.a0 != 0u64 && req.a1 != 0u64 { 1u64 } else { 0u64 }
+            rep.r1 = 0xCAFEu64
+            port_wave_abi.WAVE_HOST_OK
+        } else if op == port_wave_abi.WAVE_OP_SHARED_HANDLE_LOOKUP && req.a0 == WB3A_SHK_APPCOMPAT_EPOCH {
+            rep.r0 = 42u64
+            port_wave_abi.WAVE_HOST_OK
+        } else {
+            port_wave_abi.WAVE_HOST_NOT_SUPPORTED
+        }
+        let _ = port_wave_abi.write_host_rep(rep_ptr, rep)
+        rc
+    }
+}
+
+test "wb3a_rpc_wrappers_wire_contracts" {
+    provide { port_guest_mem.GuestMemSys, port_wave_abi.WaveHostSys, WB3A_TestSyms } {
+        let prev_le = win32_rt_base.tls_get_last_error()
+        defer win32_rt_base.tls_set_last_error(prev_le)
+        win32_rt_base.tls_set_last_error(0x1337u32)
+        port_wave_abi.host_set_subpage_flag_ptr(0u64)
+        port_wave_abi.host_set_cb_cfn(.Some(WB3A_TestSyms.wb3a_cb()))
+        defer port_wave_abi.host_set_cb_cfn(.None)
+
+        assert wb3a_has_modal_driver()
+        assert win32_rt_base.tls_get_last_error() == 0x1337u32
+        assert wb3a_startup_hotkey() == 0x0241u32
+        assert win32_rt_base.tls_get_last_error() == 0x1337u32
+        assert wb3a_is_single_surface_mode()
+        assert wb3a_appcompat_epoch() == 42u64
+        assert wb3a_apply_dpi_override(2i32, true) == 0u32
+        assert wb3a_apply_dpi_override(9i32, false) == 87u32
+        let dpi = (try wb3a_query_primary_dpi_scale_rel()).ok() ?? win32_shcore_ext.DpiScaleRel {}
+        assert dpi.min_rel == -2i32 && dpi.cur_rel == 1i32 && dpi.max_rel == 4i32
+        assert wb3a_set_edit_autocomplete(0x1000u64, 0u64, true, 0u32)
+        assert !wb3a_set_edit_autocomplete(0u64, 0u64, true, 0u32)
+        let two_u16: [u16; 2] = [65u16, 66u16]
+        assert wb3a_edit_accepts_insert(0x1000u64, two_u16)
+        assert wb3a_span_gen(0x20000u64, 8u64) == 0xCAFEu64
+    }
+}
