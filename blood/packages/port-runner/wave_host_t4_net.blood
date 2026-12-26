@@ -1,19 +1,44 @@
 // SPDX-License-Identifier: MIT OR Apache-2.0
-/// `WaveHost` v2 Tier-4 networking, MIB, WinINet, and SAM/account stub
-/// dispatcher (`W25-0` contract; filled by `W25-1D`), backed by
-/// `native/net_mib_bridge.{h,c}` (Darwin sysctl/getifaddrs/ICMP/MIB/HTTP
-/// listener).
+/// `WaveHost` v2 Tier-4 networking, MIB, WinINet, and SAM/account dispatcher
+/// (`W25-1D`), backed by `native/net_mib_bridge.{h,c}` (Darwin sysctl,
+/// `getifaddrs`, `getifmaddrs`, guarded `libproc`, unprivileged `SOCK_DGRAM`
+/// loopback ICMP, POSIX TCP HTTP listener & raw stream table), `win32_ws2`,
+/// `win32_net.NetAppleFfi`, and per-runner serialized state stored inside
+/// `WDIR_SLOT_SHARED_HANDLES` under `"w25:net:*"` keys (zero leaks on destroy,
+/// zero global mutable statics).
 ///
-/// Routed opcodes / subop ranges (all disjoint from pre-existing T1..T3 ops):
-/// - `WAVE_OP_NET_MIB_OP` (`0x1109`): all subops (`0..=65`)
-/// - `WAVE_OP_WININET_OP` (`0x1804`): all subops (`0..=15`)
-/// - `WAVE_OP_SEC_SID_ACCOUNT` (`0x1004`): subops `10..=34`
-/// - `WAVE_OP_WS2_SOCKET_OP` (`0x1101`): subops `20..=21`
-/// - `WAVE_OP_DNS_RESOLVE` (`0x1104`): subop `10`
-///
-/// Returns honest `WAVE_HOST_UNAVAILABLE` (`-38`) until `W25-1D` implements
-/// the handlers.
+/// Routed opcodes / subop ranges:
+/// - `WAVE_OP_NET_MIB_OP` (`0x1109`): `0..=16`, `20..=22`, `25..=41`, `50..=55`, `60..=65`
+/// - `WAVE_OP_WININET_OP` (`0x1804`): `0..=6`, `10..=15`
+/// - `WAVE_OP_SEC_SID_ACCOUNT` (`0x1004`): `10..=28`, `30..=34` (in `wave_host_t4_net_b.blood`)
+/// - `WAVE_OP_WS2_SOCKET_OP` (`0x1101`): `20..=21`
+/// - `WAVE_OP_DNS_RESOLVE` (`0x1104`): `10` (alias of `0x1109:41` `resolv_v6`)
 namespace port_runner
+
+priv const T4N_KEY_ROUTES_V4: str = "w25:net:routes_v4"
+priv const T4N_KEY_NEIGHBOURS_V4: str = "w25:net:neighbours_v4"
+priv const T4N_KEY_IF_STATUS: str = "w25:net:if_status"
+priv const T4N_KEY_IPV4_TTL: str = "w25:net:ipv4_ttl"
+priv const T4N_KEY_WATCHES: str = "w25:net:watches"
+priv const T4N_KEY_NLA_WATCH: str = "w25:net:nla_watch"
+priv const T4N_KEY_ESTATS: str = "w25:net:tcp_estats"
+priv const T4N_KEY_STAGED_REQ: str = "w25:net:staged_req"
+priv const T4N_KEY_WS2_POST: str = "w25:net:ws2_post_routine"
+priv const T4N_KEY_SAM: str = "w25:net:sam"
+priv const T4N_KEY_MSTASK: str = "w25:net:mstask"
+priv const T4N_KEY_SVC_BITS: str = "w25:net:svc_bits"
+priv const T4N_KEY_CURL_ASYNC: str = "w25:net:curl_async"
+priv const T4N_KEY_NSI_NEXT_DEV: str = "w25:net:nsi_next_dev"
+
+priv const T4N_ERR_INVALID_HANDLE: u32 = 6u32
+priv const T4N_ERR_NOT_SUPPORTED: u32 = 50u32
+priv const T4N_ERR_INVALID_PARAMETER: u32 = 87u32
+priv const T4N_ERR_ALREADY_EXISTS: u32 = 183u32
+priv const T4N_ERR_IO_PENDING: u32 = 997u32
+priv const T4N_ERR_NOT_FOUND: u32 = 1168u32
+priv const T4N_ERR_INET_BAD_STATE: u32 = 12019u32
+priv const T4N_MAX_WATCHERS: u64 = 512u64
+priv const T4N_MAX_OVERLAYS: u64 = 1024u64
 
 /// Private FFI surface binding `native/net_mib_bridge.{h,c}`
 /// (`aspf_runner_net_mib_dispatch`). Provided directly at
@@ -38,21 +63,123 @@ priv shareable extern service RunnerNetMibFfi {
     ) -> i32 = "aspf_runner_net_mib_dispatch"
 }
 
-priv fn wave_t4_net_mib_call_bridge(
+// ---------------------------------------------------------------------------
+// Per-runner `"w25:net:*"` state helpers (inside `WDIR_SLOT_SHARED_HANDLES`)
+// ---------------------------------------------------------------------------
+
+priv fn t4n_store_get(dh: u64, key: str) -> Option<(u64, u64, Vec<u8>)> needs { port_guest_mem.GuestMemSys } {
+    if dh == 0u64 { return .None }
+    let .Some(sh) = port_wave_abi.shared_table_clone(dh) else { return .None }
+    defer port_wave_abi.shared_table_release(move sh)
+    sh.with { tbl =>
+        match tbl.claim<WaveSharedHandleTable>(WDIR_SLOT_SHARED_HANDLES, 0u64) {
+            .Claimed { lease, value } => {
+                let out: Option<(u64, u64, Vec<u8>)> = if value.entries.get_view(key) is .Some(ev) {
+                    let cp: Vec<u8> = Vec.with_capacity(ev.extra.len())
+                    for i in 0u64..ev.extra.len() { cp.push(ev.extra[i]) }
+                    .Some((ev.native_val, ev.flags, move cp))
+                } else {
+                    .None
+                }
+                tbl.release<WaveSharedHandleTable>(WDIR_SLOT_SHARED_HANDLES, move lease, move value)
+                move out
+            }
+            .Reentrant | .Contended | .Invalid => .None
+        }
+    }
+}
+
+priv fn t4n_store_set(
+    dh: u64,
+    key: str,
+    native_val: u64,
+    flags: u64,
+    move extra: Vec<u8>,
+) -> bool needs { port_guest_mem.GuestMemSys } {
+    if dh == 0u64 { return false }
+    let .Some(sh) = port_wave_abi.shared_table_clone(dh) else { return false }
+    defer port_wave_abi.shared_table_release(move sh)
+    sh.with { tbl =>
+        match tbl.claim<WaveSharedHandleTable>(WDIR_SLOT_SHARED_HANDLES, 0u64) {
+            .Claimed { lease, value } => {
+                let cp: Vec<u8> = Vec.with_capacity(extra.len())
+                for i in 0u64..extra.len() { cp.push(extra[i]) }
+                value.entries.insert(
+                    key.clone(),
+                    WaveSharedHandleEntry { native_val, flags, extra: move cp },
+                )
+                tbl.release<WaveSharedHandleTable>(WDIR_SLOT_SHARED_HANDLES, move lease, move value)
+                true
+            }
+            .Reentrant | .Contended | .Invalid => false
+        }
+    }
+}
+
+priv fn t4n_guest_pid(h: RunnerHandle) -> u32 needs { port_guest_mem.GuestMemSys } {
+    let teb_va = win32_rt_base.tls_get_teb()
+    if teb_va != 0u64 {
+        if (try port_guest_mem.probe_ld64(teb_va + win32_abi_core.TEB_CLIENT_ID_PROCESS)) is .Ok(v) {
+            let tp = u32_lo(v)
+            if tp != 0u32 { return tp }
+        }
+    }
+    with_meta(h) { mut m => m.guest_pid }
+}
+
+priv fn t4n_read_in(req: port_wave_abi.WaveHostReq, max_len: u64) -> Option<Vec<u8>> needs { port_guest_mem.GuestMemSys } {
+    let n = req.in_len.to_u64()
+    if n == 0u64 { return .Some([]) }
+    if n > max_len || req.in_ptr == 0u64 { return .None }
+    wave_read_host_bytes(req.in_ptr, n)
+}
+
+priv fn t4n_mib_exec_grow(
+    subop: u32,
+    a0: u64,
+    a1: u64,
+    a2: u64,
+    a3: u64,
+    a7: u64,
+    in_data: [u8],
+    init_cap: u64,
+) -> (i32, [u64; 6], Vec<u8>) needs { RunnerNetMibFfi } {
+    let dummy_in: [u8; 1] = [0u8]
+    let in_sl: [u8] = if in_data.is_empty() { dummy_in } else { in_data }
+    let cap = std.num.max(init_cap, 64u64)
+    let out = Vec.zeroed_u8(cap)
+    let rep_u64: [u64; 6] = [0u64; 6]
+    let rc = RunnerNetMibFfi.dispatch(
+        subop, a0, a1, a2, a3, 0u64, 0u64, 0u64, a7,
+        in_sl, u32_lo(in_data.len()), mut out.view_of_mut(), u32_lo(cap), mut rep_u64,
+    )
+    if rc == port_wave_abi.WAVE_HOST_BUFFER_TOO_SMALL {
+        let need = u32_lo(rep_u64[4]).to_u64()
+        if need > cap && need <= WAVE_MAX_CRYPTO_IO {
+            let out2 = Vec.zeroed_u8(need)
+            let rep2: [u64; 6] = [0u64; 6]
+            let rc2 = RunnerNetMibFfi.dispatch(
+                subop, a0, a1, a2, a3, 0u64, 0u64, 0u64, a7,
+                in_sl, u32_lo(in_data.len()), mut out2.view_of_mut(), u32_lo(need), mut rep2,
+            )
+            return (rc2, rep2, move out2)
+        }
+    }
+    (rc, rep_u64, move out)
+}
+
+priv fn wave_t4_net_mib_call_args(
+    subop: u32,
+    a0: u64,
+    a1: u64,
+    a2: u64,
+    a3: u64,
+    a7: u64,
     req: port_wave_abi.WaveHostReq,
     mut rep: port_wave_abi.WaveHostRep,
 ) -> i32 needs { port_guest_mem.GuestMemSys, RunnerNetMibFfi } {
-    let in_len = req.in_len.to_u64()
-    if in_len > WAVE_MAX_CRYPTO_IO || (in_len > 0u64 && req.in_ptr == 0u64) {
+    let .Some(in_data) = t4n_read_in(req, WAVE_MAX_CRYPTO_IO) else {
         return port_wave_abi.WAVE_HOST_INVALID_ARG
-    }
-    let in_data: Vec<u8> = if in_len > 0u64 {
-        let .Some(d) = wave_read_host_bytes(req.in_ptr, in_len) else {
-            return port_wave_abi.WAVE_HOST_ACCESS_DENIED
-        }
-        move d
-    } else {
-        []
     }
     let dummy_in: [u8; 1] = [0u8]
     let out_cap = if req.out_ptr == 0u64 {
@@ -64,20 +191,8 @@ priv fn wave_t4_net_mib_call_bridge(
     let rep_u64: [u64; 6] = [0u64; 6]
     let in_slice: [u8] = if in_data.is_empty() { dummy_in } else { in_data.view_of() }
     let rc = RunnerNetMibFfi.dispatch(
-        req.subop.to_u32(),
-        req.a0,
-        req.a1,
-        req.a2,
-        req.a3,
-        req.a4,
-        req.a5,
-        req.a6,
-        req.a7,
-        in_slice,
-        in_len.to_u32(),
-        mut out_buf.view_of_mut(),
-        out_cap.to_u32(),
-        mut rep_u64,
+        subop, a0, a1, a2, a3, req.a4, req.a5, req.a6, a7,
+        in_slice, u32_lo(in_data.len()), mut out_buf.view_of_mut(), u32_lo(out_cap), mut rep_u64,
     )
     rep.r0 = rep_u64[0]
     rep.r1 = rep_u64[1]
@@ -94,13 +209,863 @@ priv fn wave_t4_net_mib_call_bridge(
     rc
 }
 
+// ---------------------------------------------------------------------------
+// Guest route / neighbor / TTL / interface-status overlays (`0x1109:3..5, 32..39`)
+// ---------------------------------------------------------------------------
+
+// Guest route v4 entry wire format (32 B):
+//   [4 prefix][1 prefix_len][1 is_gw][1 is_lo][1 pad][4 next_hop][4 if_index][8 luid][4 metric][4 pad]
+priv fn t4n_route_eq_key(a: [u8], b: [u8]) -> bool {
+    if a.len() < 24u64 || b.len() < 24u64 { return false }
+    if a[0] != b[0] || a[1] != b[1] || a[2] != b[2] || a[3] != b[3] || a[4] != b[4] { return false }
+    if a[8] != b[8] || a[9] != b[9] || a[10] != b[10] || a[11] != b[11] { return false }
+    (wave_rd_u64_le(a, 16u64) ?? 0u64) == (wave_rd_u64_le(b, 16u64) ?? 0u64)
+}
+
+priv fn t4n_load_fixed_recs(dh: u64, key: str, rec_sz: u64) -> Vec<Vec<u8>> needs { port_guest_mem.GuestMemSys } {
+    let out: Vec<Vec<u8>> = []
+    let .Some((_, _, raw)) = t4n_store_get(dh, key) else { return move out }
+    let sl = raw.view_of()
+    let cnt = (wave_rd_u32_le(sl, 0u64) ?? 0u32).to_u64()
+    let off: u64 = 4u64
+    for _ in 0u64..cnt {
+        if off + rec_sz > sl.len() { break }
+        let rec: Vec<u8> = Vec.with_capacity(rec_sz)
+        for j in 0u64..rec_sz { rec.push(sl[off + j]) }
+        out.push(move rec)
+        off += rec_sz
+    }
+    move out
+}
+
+priv fn t4n_save_fixed_recs(dh: u64, key: str, recs: [Vec<u8>]) needs { port_guest_mem.GuestMemSys } {
+    let b = std.bytes.Bytes.new()
+    b.push_u32_le(u32_lo(recs.len()))
+    for i in 0u64..recs.len() { b.push_bytes(recs[i].view_of()) }
+    let _ = t4n_store_set(dh, key, recs.len(), 0u64, std.bytes.Bytes.into_vec(move b))
+}
+
+priv fn t4n_apply_route_v4(dh: u64, op: u64, rec: [u8]) -> u32 needs { port_guest_mem.GuestMemSys } {
+    if rec.len() < 32u64 { return T4N_ERR_INVALID_PARAMETER }
+    let list = t4n_load_fixed_recs(dh, T4N_KEY_ROUTES_V4, 32u64)
+    let found: i64 = -1i64
+    for i in 0u64..list.len() {
+        if t4n_route_eq_key(list[i].view_of(), rec) { found = i.cast_signed(); break }
+    }
+    if op == 3u64 { // DELETE
+        if found < 0i64 { return T4N_ERR_NOT_FOUND }
+        let next: Vec<Vec<u8>> = []
+        for i in 0u64..list.len() {
+            if i.cast_signed() != found {
+                let cp: Vec<u8> = []
+                for j in 0u64..32u64 { cp.push(list[i][j]) }
+                next.push(move cp)
+            }
+        }
+        t4n_save_fixed_recs(dh, T4N_KEY_ROUTES_V4, next.view_of())
+        return 0u32
+    }
+    if op != 1u64 && op != 2u64 { return T4N_ERR_INVALID_PARAMETER }
+    if op == 1u64 && found >= 0i64 { return T4N_ERR_ALREADY_EXISTS }
+    if found < 0i64 && list.len() >= T4N_MAX_OVERLAYS { return 8u32 }
+    let next: Vec<Vec<u8>> = []
+    for i in 0u64..list.len() {
+        let cp: Vec<u8> = Vec.with_capacity(32u64)
+        if i.cast_signed() == found {
+            for j in 0u64..32u64 { cp.push(rec[j]) }
+        } else {
+            for j in 0u64..32u64 { cp.push(list[i][j]) }
+        }
+        next.push(move cp)
+    }
+    if found < 0i64 {
+        let entry2: Vec<u8> = Vec.with_capacity(32u64)
+        for j in 0u64..32u64 { entry2.push(rec[j]) }
+        next.push(move entry2)
+    }
+    t4n_save_fixed_recs(dh, T4N_KEY_ROUTES_V4, next.view_of())
+    0u32
+}
+
+priv fn t4n_merge_routes_v4(dh: u64, base_raw: [u8]) -> Vec<u8> needs { port_guest_mem.GuestMemSys } {
+    let ov = t4n_load_fixed_recs(dh, T4N_KEY_ROUTES_V4, 32u64)
+    if ov.is_empty() {
+        let cp: Vec<u8> = Vec.with_capacity(base_raw.len())
+        for i in 0u64..base_raw.len() { cp.push(base_raw[i]) }
+        return move cp
+    }
+    let out: Vec<Vec<u8>> = []
+    let bcnt = (wave_rd_u32_le(base_raw, 0u64) ?? 0u32).to_u64()
+    let off: u64 = 4u64
+    for _ in 0u64..bcnt {
+        if off + 32u64 > base_raw.len() { break }
+        let sl = base_raw[off..(off + 32u64)]
+        let masked = for k in 0u64..ov.len() {
+            if t4n_route_eq_key(ov[k].view_of(), sl) { break true }
+        } else { false }
+        if !masked {
+            let cp: Vec<u8> = Vec.with_capacity(32u64)
+            for j in 0u64..32u64 { cp.push(sl[j]) }
+            out.push(move cp)
+        }
+        off += 32u64
+    }
+    for k in 0u64..ov.len() {
+        let cp: Vec<u8> = Vec.with_capacity(32u64)
+        for j in 0u64..32u64 { cp.push(ov[k][j]) }
+        out.push(move cp)
+    }
+    let b = std.bytes.Bytes.new()
+    b.push_u32_le(u32_lo(out.len()))
+    for i in 0u64..out.len() { b.push_bytes(out[i].view_of()) }
+    std.bytes.Bytes.into_vec(move b)
+}
+
+// Guest neighbour v4 wire record (48 B):
+//   [8 luid][4 ip][1 phys_len][1 permanent][2 pad][32 phys]
+priv fn t4n_nbr_eq(a: [u8], b: [u8]) -> bool {
+    if a.len() < 12u64 || b.len() < 12u64 { return false }
+    (wave_rd_u64_le(a, 0u64) ?? 0u64) == (wave_rd_u64_le(b, 0u64) ?? 0u64)
+        && a[8] == b[8] && a[9] == b[9] && a[10] == b[10] && a[11] == b[11]
+}
+
+priv fn t4n_apply_nbr_v4(dh: u64, op: u64, rec: [u8]) -> u32 needs { port_guest_mem.GuestMemSys } {
+    if rec.len() < 48u64 { return T4N_ERR_INVALID_PARAMETER }
+    let list = t4n_load_fixed_recs(dh, T4N_KEY_NEIGHBOURS_V4, 48u64)
+    let found: i64 = -1i64
+    for i in 0u64..list.len() {
+        if t4n_nbr_eq(list[i].view_of(), rec) { found = i.cast_signed(); break }
+    }
+    if op == 3u64 {
+        if found < 0i64 { return T4N_ERR_NOT_FOUND }
+        let next: Vec<Vec<u8>> = []
+        for i in 0u64..list.len() {
+            if i.cast_signed() != found {
+                let cp: Vec<u8> = []
+                for j in 0u64..48u64 { cp.push(list[i][j]) }
+                next.push(move cp)
+            }
+        }
+        t4n_save_fixed_recs(dh, T4N_KEY_NEIGHBOURS_V4, next.view_of())
+        return 0u32
+    }
+    if op != 1u64 && op != 2u64 { return T4N_ERR_INVALID_PARAMETER }
+    if op == 1u64 && found >= 0i64 { return T4N_ERR_ALREADY_EXISTS }
+    if found < 0i64 && list.len() >= T4N_MAX_OVERLAYS { return 8u32 }
+    let next: Vec<Vec<u8>> = []
+    for i in 0u64..list.len() {
+        let cp: Vec<u8> = []
+        if i.cast_signed() == found {
+            for j in 0u64..48u64 { cp.push(rec[j]) }
+        } else {
+            for j in 0u64..48u64 { cp.push(list[i][j]) }
+        }
+        next.push(move cp)
+    }
+    if found < 0i64 {
+        let cp: Vec<u8> = []
+        for j in 0u64..48u64 { cp.push(rec[j]) }
+        next.push(move cp)
+    }
+    t4n_save_fixed_recs(dh, T4N_KEY_NEIGHBOURS_V4, next.view_of())
+    0u32
+}
+
+priv fn t4n_merge_netio_routes(dh: u64, family: u64, base_raw: [u8]) -> Vec<u8> needs { port_guest_mem.GuestMemSys } {
+    let ov = if family == 0u64 || family == 2u64 { t4n_load_fixed_recs(dh, T4N_KEY_ROUTES_V4, 32u64) } else { [] }
+    if ov.is_empty() {
+        let cp: Vec<u8> = Vec.with_capacity(base_raw.len())
+        for i in 0u64..base_raw.len() { cp.push(base_raw[i]) }
+        return move cp
+    }
+    // NetIO route record is 96 B.
+    let b = std.bytes.Bytes.new()
+    let bcnt = (wave_rd_u32_le(base_raw, 0u64) ?? 0u32).to_u64()
+    b.push_u32_le(u32_lo(bcnt + ov.len()))
+    let blen = bcnt * 96u64
+    if 4u64 + blen <= base_raw.len() {
+        b.push_bytes(base_raw[4u64..(4u64 + blen)])
+    }
+    for k in 0u64..ov.len() {
+        let r = ov[k].view_of()
+        let luid = wave_rd_u64_le(r, 16u64) ?? 0u64
+        let idx = wave_rd_u32_le(r, 12u64) ?? 0u32
+        let metric = wave_rd_u32_le(r, 24u64) ?? 0u32
+        b.push_u64_le(luid)
+        b.push_u32_le(idx)
+        // prefix sockaddr_inet (28 B)
+        b.push_u16_le(2u16); b.push_u16_le(0u16); b.push_bytes(r[0u64..4u64])
+        for _ in 0u64..20u64 { b.push_byte(0u8) }
+        b.push_byte(r[4]); b.push_byte(0u8); b.push_byte(0u8); b.push_byte(0u8)
+        // next_hop sockaddr_inet (28 B)
+        b.push_u16_le(2u16); b.push_u16_le(0u16); b.push_bytes(r[8u64..12u64])
+        for _ in 0u64..20u64 { b.push_byte(0u8) }
+        b.push_u32_le(metric)
+        b.push_u32_le(if r[5] != 0u8 { 3u32 } else { 2u32 })
+        b.push_byte(r[6]); b.push_byte(0u8); b.push_byte(0u8); b.push_byte(0u8)
+        b.push_u32_le(0u32); b.push_u32_le(0u32); b.push_u32_le(0u32)
+    }
+    std.bytes.Bytes.into_vec(move b)
+}
+
+priv fn t4n_merge_netio_nbrs(dh: u64, family: u64, base_raw: [u8]) -> Vec<u8> needs { port_guest_mem.GuestMemSys } {
+    let ov = if family == 0u64 || family == 2u64 { t4n_load_fixed_recs(dh, T4N_KEY_NEIGHBOURS_V4, 48u64) } else { [] }
+    if ov.is_empty() {
+        let cp: Vec<u8> = Vec.with_capacity(base_raw.len())
+        for i in 0u64..base_raw.len() { cp.push(base_raw[i]) }
+        return move cp
+    }
+    // NetIO neighbour record is 88 B.
+    let b = std.bytes.Bytes.new()
+    let bcnt = (wave_rd_u32_le(base_raw, 0u64) ?? 0u32).to_u64()
+    b.push_u32_le(u32_lo(bcnt + ov.len()))
+    let blen = bcnt * 88u64
+    if 4u64 + blen <= base_raw.len() {
+        b.push_bytes(base_raw[4u64..(4u64 + blen)])
+    }
+    for k in 0u64..ov.len() {
+        let r = ov[k].view_of()
+        let luid = wave_rd_u64_le(r, 0u64) ?? 0u64
+        let idx = u32_lo((luid >> 24u32) & 0xFF_FFFFu64)
+        let plen = std.num.min(r[12].to_u32(), 32u32)
+        let perm = r[13] != 0u8
+        b.push_u16_le(2u16); b.push_u16_le(0u16); b.push_bytes(r[8u64..12u64])
+        for _ in 0u64..20u64 { b.push_byte(0u8) }
+        b.push_u32_le(idx)
+        b.push_u64_le(luid)
+        b.push_bytes(r[16u64..48u64])
+        b.push_u32_le(plen)
+        b.push_u32_le(if perm { 6u32 } else { 4u32 })
+        b.push_byte(0u8); b.push_byte(0u8); b.push_byte(0u8); b.push_byte(0u8)
+        b.push_u32_le(0u32)
+    }
+    std.bytes.Bytes.into_vec(move b)
+}
+
+// ---------------------------------------------------------------------------
+// MIB / NSI watcher table (`0x1109:25..=30, 36, 40`)
+// ---------------------------------------------------------------------------
+
+// Stored under `T4N_KEY_WATCHES`:
+//   [u64 next_handle][u32 n_mib][mib: 24B (u64 h, u32 table, u32 family, u64 cb, u64 ctx) = 32B]
+//   [u32 n_nsi][nsi: 32B (u32 table_id, u32 flags, u64 ov_va, u64 ev_h, u64 dev_h)]
+// flags bit 0 = legacy_route, bit 1 = subset
+@derive(Copy)
+priv struct T4nMibWatch {
+    handle: u64
+    table: u32
+    family: u32
+    cb_va: u64
+    ctx_va: u64
+}
+
+@derive(Copy)
+priv struct T4nNsiWatch {
+    table_id: u32
+    flags: u32
+    ov_va: u64
+    ev_h: u64
+    dev_h: u64
+}
+
+priv fn t4n_watches_load(dh: u64) -> (u64, Vec<T4nMibWatch>, Vec<T4nNsiWatch>) needs { port_guest_mem.GuestMemSys } {
+    let mibs: Vec<T4nMibWatch> = []
+    let nsis: Vec<T4nNsiWatch> = []
+    let .Some((_, _, raw)) = t4n_store_get(dh, T4N_KEY_WATCHES) else {
+        return (0x4D49_4201u64, move mibs, move nsis)
+    }
+    let sl = raw.view_of()
+    let next_h = wave_rd_u64_le(sl, 0u64) ?? 0x4D49_4201u64
+    if next_h == 0u64 { next_h = 0x4D49_4201u64 }
+    let nm = (wave_rd_u32_le(sl, 8u64) ?? 0u32).to_u64()
+    let off: u64 = 12u64
+    for _ in 0u64..nm {
+        if off + 32u64 > sl.len() { break }
+        mibs.push(T4nMibWatch {
+            handle: wave_rd_u64_le(sl, off) ?? 0u64
+            table: wave_rd_u32_le(sl, off + 8u64) ?? 0u32
+            family: wave_rd_u32_le(sl, off + 12u64) ?? 0u32
+            cb_va: wave_rd_u64_le(sl, off + 16u64) ?? 0u64
+            ctx_va: wave_rd_u64_le(sl, off + 24u64) ?? 0u64
+        })
+        off += 32u64
+    }
+    let nn = (wave_rd_u32_le(sl, off) ?? 0u32).to_u64()
+    off += 4u64
+    for _ in 0u64..nn {
+        if off + 32u64 > sl.len() { break }
+        nsis.push(T4nNsiWatch {
+            table_id: wave_rd_u32_le(sl, off) ?? 0u32
+            flags: wave_rd_u32_le(sl, off + 4u64) ?? 0u32
+            ov_va: wave_rd_u64_le(sl, off + 8u64) ?? 0u64
+            ev_h: wave_rd_u64_le(sl, off + 16u64) ?? 0u64
+            dev_h: wave_rd_u64_le(sl, off + 24u64) ?? 0u64
+        })
+        off += 32u64
+    }
+    (next_h, move mibs, move nsis)
+}
+
+priv fn t4n_watches_save(
+    dh: u64,
+    next_h: u64,
+    mibs: [T4nMibWatch],
+    nsis: [T4nNsiWatch],
+) needs { port_guest_mem.GuestMemSys } {
+    let b = std.bytes.Bytes.new()
+    b.push_u64_le(next_h)
+    b.push_u32_le(u32_lo(mibs.len()))
+    for i in 0u64..mibs.len() {
+        b.push_u64_le(mibs[i].handle)
+        b.push_u32_le(mibs[i].table)
+        b.push_u32_le(mibs[i].family)
+        b.push_u64_le(mibs[i].cb_va)
+        b.push_u64_le(mibs[i].ctx_va)
+    }
+    b.push_u32_le(u32_lo(nsis.len()))
+    for i in 0u64..nsis.len() {
+        b.push_u32_le(nsis[i].table_id)
+        b.push_u32_le(nsis[i].flags)
+        b.push_u64_le(nsis[i].ov_va)
+        b.push_u64_le(nsis[i].ev_h)
+        b.push_u64_le(nsis[i].dev_h)
+    }
+    let _ = t4n_store_set(dh, T4N_KEY_WATCHES, next_h, 0u64, std.bytes.Bytes.into_vec(move b))
+}
+
+priv fn t4n_nsi_matches(w: T4nNsiWatch, kind: u32, ipv6: bool, restricted: bool) -> bool {
+    if (w.flags & 1u32) != 0u32 {
+        if kind != 4u32 || ipv6 { return false }
+        return (w.flags & 2u32) == 0u32 || !restricted
+    }
+    if w.table_id == 10u32 { return kind == 3u32 && !ipv6 }
+    if w.table_id == 16u32 { return kind == 4u32 && !ipv6 }
+    true
+}
+
+priv fn t4n_mib_matches(w: T4nMibWatch, kind: u32, ipv6: bool) -> bool {
+    let want_fam: u32 = if ipv6 { 23u32 } else { 2u32 }
+    if w.family != 0u32 && w.family != want_fam { return false }
+    match w.table {
+        1u32 => kind == 6u32 || kind == 2u32
+        2u32 => kind == 3u32
+        3u32 => kind == 4u32
+        _ => false
+    }
+}
+
+priv fn t4n_signal_event(h: RunnerHandle, ev_h: u64) needs { port_guest_mem.GuestMemSys } {
+    let raw_ev = ev_h & (0xFFFF_FFFF_FFFF_FFFFu64 ^ 1u64)
+    if raw_ev == 0u64 { return }
+    provide { RunnerEventSignaler(share_runner_handle(h)) } {
+        win32_ws2.EventSignaler.signal_event(raw_ev)
+    }
+}
+
+priv fn t4n_handle_watch_ops(
+    ctx: WaveHostCtx,
+    dh: u64,
+    req: port_wave_abi.WaveHostReq,
+    mut rep: port_wave_abi.WaveHostRep,
+) -> i32 needs { RunnerHostServices } {
+    match req.subop {
+        25u64 => { // mib_watch_open(table=a0, family=a1, cb=a2, ctx=a3) -> r0=handle
+            if req.a2 == 0u64 {
+                rep.ntstatus = T4N_ERR_INVALID_PARAMETER.cast_signed()
+                return port_wave_abi.WAVE_HOST_INVALID_ARG
+            }
+            let (next_h, mibs, nsis) = t4n_watches_load(dh)
+            if mibs.len() >= T4N_MAX_WATCHERS {
+                rep.ntstatus = 8i32
+                return port_wave_abi.WAVE_HOST_NOT_SUPPORTED
+            }
+            let wh = next_h
+            mibs.push(T4nMibWatch {
+                handle: wh, table: u32_lo(req.a0), family: u32_lo(req.a1), cb_va: req.a2, ctx_va: req.a3,
+            })
+            t4n_watches_save(dh, next_h + 1u64, mibs.view_of(), nsis.view_of())
+            rep.r0 = wh
+            port_wave_abi.WAVE_HOST_OK
+        }
+        26u64 => { // mib_watch_cancel(handle=a0)
+            let (next_h, mibs, nsis) = t4n_watches_load(dh)
+            let kept: Vec<T4nMibWatch> = []
+            let found = false
+            for i in 0u64..mibs.len() {
+                if mibs[i].handle == req.a0 {
+                    found = true
+                } else {
+                    kept.push(T4nMibWatch {
+                        handle: mibs[i].handle, table: mibs[i].table, family: mibs[i].family,
+                        cb_va: mibs[i].cb_va, ctx_va: mibs[i].ctx_va,
+                    })
+                }
+            }
+            if !found {
+                rep.ntstatus = T4N_ERR_INVALID_HANDLE.cast_signed()
+                return port_wave_abi.WAVE_HOST_NOT_FOUND
+            }
+            t4n_watches_save(dh, next_h, kept.view_of(), nsis.view_of())
+            port_wave_abi.WAVE_HOST_OK
+        }
+        27u64 | 29u64 => { // nsi_request_change(table=a0, handle_out=a1, ov=a2, ev_h=a3) / legacy_route(subset=a0)
+            let is_legacy = req.subop == 29u64
+            let table_id = if is_legacy { 16u32 } else { u32_lo(req.a0) }
+            let flags: u32 = if is_legacy { 1u32 | (if req.a0 != 0u64 { 2u32 } else { 0u32 }) } else { 0u32 }
+            let handle_out = req.a1
+            let ov_va = req.a2
+            let ev_h = req.a3
+            if ov_va == 0u64 {
+                // Synchronous NotifyAddrChange(NULL, NULL) would block indefinitely; return honest NOT_SUPPORTED.
+                rep.ntstatus = T4N_ERR_NOT_SUPPORTED.cast_signed()
+                return port_wave_abi.WAVE_HOST_NOT_SUPPORTED
+            }
+            let (next_h, mibs, nsis) = t4n_watches_load(dh)
+            if nsis.len() >= T4N_MAX_WATCHERS {
+                rep.ntstatus = 8i32
+                return port_wave_abi.WAVE_HOST_NOT_SUPPORTED
+            }
+            let dev_h = next_h | 0x004E_5349_0000_0000u64
+            nsis.push(T4nNsiWatch { table_id, flags, ov_va, ev_h, dev_h })
+            t4n_watches_save(dh, next_h + 1u64, mibs.view_of(), nsis.view_of())
+            if handle_out != 0u64 {
+                let _ = (try port_guest_mem.wr_u64(handle_out, dev_h)).is_ok()
+            }
+            let _ = (try port_guest_mem.wr_u64(ov_va, 0x0000_0103u64)).is_ok() // STATUS_PENDING
+            let _ = (try port_guest_mem.wr_u64(ov_va + 8u64, 0u64)).is_ok()
+            rep.r0 = dev_h
+            rep.ntstatus = T4N_ERR_IO_PENDING.cast_signed()
+            port_wave_abi.WAVE_HOST_OK
+        }
+        28u64 => { // nsi_cancel_change(overlapped_va=a0)
+            let (next_h, mibs, nsis) = t4n_watches_load(dh)
+            let kept: Vec<T4nNsiWatch> = []
+            let found = false
+            let cancel_ov: u64 = 0u64
+            let cancel_ev: u64 = 0u64
+            for i in 0u64..nsis.len() {
+                if !found && nsis[i].ov_va == req.a0 {
+                    found = true
+                    cancel_ov = nsis[i].ov_va
+                    cancel_ev = nsis[i].ev_h
+                } else {
+                    kept.push(T4nNsiWatch {
+                        table_id: nsis[i].table_id, flags: nsis[i].flags,
+                        ov_va: nsis[i].ov_va, ev_h: nsis[i].ev_h, dev_h: nsis[i].dev_h,
+                    })
+                }
+            }
+            if !found {
+                rep.ntstatus = T4N_ERR_NOT_FOUND.cast_signed()
+                return port_wave_abi.WAVE_HOST_NOT_FOUND
+            }
+            t4n_watches_save(dh, next_h, mibs.view_of(), kept.view_of())
+            if cancel_ov != 0u64 {
+                let _ = (try port_guest_mem.wr_u64(cancel_ov, 0xC000_0120u64)).is_ok() // STATUS_CANCELLED
+                let _ = (try port_guest_mem.wr_u64(cancel_ov + 8u64, 0u64)).is_ok()
+            }
+            t4n_signal_event(ctx.h, cancel_ev)
+            port_wave_abi.WAVE_HOST_OK
+        }
+        30u64 => { // nsi_notify_change(kind=a0, ipv6=a1, restricted=a2) -> signals NSI, returns matched MIB (cb,ctx)
+            let kind = u32_lo(req.a0)
+            let ipv6 = req.a1 != 0u64
+            let restricted = req.a2 != 0u64
+            let (next_h, mibs, nsis) = t4n_watches_load(dh)
+            let kept_nsi: Vec<T4nNsiWatch> = []
+            let fired: Vec<(u64, u64)> = []
+            for i in 0u64..nsis.len() {
+                if t4n_nsi_matches(nsis[i], kind, ipv6, restricted) {
+                    fired.push((nsis[i].ov_va, nsis[i].ev_h))
+                } else {
+                    kept_nsi.push(T4nNsiWatch {
+                        table_id: nsis[i].table_id, flags: nsis[i].flags,
+                        ov_va: nsis[i].ov_va, ev_h: nsis[i].ev_h, dev_h: nsis[i].dev_h,
+                    })
+                }
+            }
+            let b = std.bytes.Bytes.new()
+            let mc: u32 = 0u32
+            for i in 0u64..mibs.len() {
+                if t4n_mib_matches(mibs[i], kind, ipv6) { mc += 1u32 }
+            }
+            b.push_u32_le(mc)
+            for i in 0u64..mibs.len() {
+                if t4n_mib_matches(mibs[i], kind, ipv6) {
+                    b.push_u64_le(mibs[i].cb_va)
+                    b.push_u64_le(mibs[i].ctx_va)
+                }
+            }
+            t4n_watches_save(dh, next_h, mibs.view_of(), kept_nsi.view_of())
+            for i in 0u64..fired.len() {
+                let (ov, ev) = fired[i]
+                if ov != 0u64 {
+                    let _ = (try port_guest_mem.wr_u64(ov, 0u64)).is_ok()
+                }
+                t4n_signal_event(ctx.h, ev)
+            }
+            rep.r0 = fired.len()
+            wave_write_host_bytes(req, mut rep, b.view_of())
+        }
+        36u64 => { // open_nsi_async_device -> r0=handle
+            let cur = if t4n_store_get(dh, T4N_KEY_NSI_NEXT_DEV) is .Some((v, _, _)) { v } else { 1u64 }
+            let _ = t4n_store_set(dh, T4N_KEY_NSI_NEXT_DEV, cur + 1u64, 0u64, [])
+            rep.r0 = 0x4E53_4400_0000_0000u64 | cur
+            port_wave_abi.WAVE_HOST_OK
+        }
+        40u64 => { // wait_sync_change(ticket=a0) -> bounded check (honest NOT_SUPPORTED without blocking thread forever)
+            rep.ntstatus = T4N_ERR_NOT_SUPPORTED.cast_signed()
+            port_wave_abi.WAVE_HOST_NOT_SUPPORTED
+        }
+        _ => port_wave_abi.WAVE_HOST_UNAVAILABLE
+    }
+}
+
+// ---------------------------------------------------------------------------
+// `0x1109` dispatcher
+// ---------------------------------------------------------------------------
+
+priv fn wave_t4_net_mib_op(
+    ctx: WaveHostCtx,
+    req: port_wave_abi.WaveHostReq,
+    mut rep: port_wave_abi.WaveHostRep,
+) -> i32 needs { RunnerHostServices, RunnerNetMibFfi } {
+    let dh = shard_table_direct_handle(ctx.shards)
+    let s = req.subop
+    let empty: [u8; 0] = []
+    match s {
+        0u64 | 1u64 | 2u64 | 6u64 | 8u64 | 9u64 | 12u64 | 15u64 | 41u64 => {
+            wave_t4_net_mib_call_args(u32_lo(s), req.a0, req.a1, req.a2, req.a3, dh, req, mut rep)
+        }
+        3u64 => {
+            let (rc, r6, raw) = t4n_mib_exec_grow(3u32, 0u64, 0u64, 0u64, 0u64, dh, empty, 4096u64)
+            rep.ntstatus = u32_lo(r6[5]).cast_signed()
+            if rc != port_wave_abi.WAVE_HOST_OK { return rc }
+            let n = std.num.min(u32_lo(r6[4]).to_u64(), raw.len())
+            let merged = t4n_merge_routes_v4(dh, raw.view_of()[0u64..n])
+            wave_write_host_bytes(req, mut rep, merged.view_of())
+        }
+        4u64 => {
+            let (rc, r6, raw) = t4n_mib_exec_grow(4u32, req.a0, 0u64, 0u64, 0u64, dh, empty, 4096u64)
+            rep.ntstatus = u32_lo(r6[5]).cast_signed()
+            if rc != port_wave_abi.WAVE_HOST_OK { return rc }
+            let n = std.num.min(u32_lo(r6[4]).to_u64(), raw.len())
+            let merged = t4n_merge_netio_nbrs(dh, req.a0, raw.view_of()[0u64..n])
+            wave_write_host_bytes(req, mut rep, merged.view_of())
+        }
+        5u64 => {
+            let (rc, r6, raw) = t4n_mib_exec_grow(5u32, req.a0, 0u64, 0u64, 0u64, dh, empty, 8192u64)
+            rep.ntstatus = u32_lo(r6[5]).cast_signed()
+            if rc != port_wave_abi.WAVE_HOST_OK { return rc }
+            let n = std.num.min(u32_lo(r6[4]).to_u64(), raw.len())
+            let merged = t4n_merge_netio_routes(dh, req.a0, raw.view_of()[0u64..n])
+            wave_write_host_bytes(req, mut rep, merged.view_of())
+        }
+        7u64 => {
+            let ttl_ov = if t4n_store_get(dh, T4N_KEY_IPV4_TTL) is .Some((v, f, _)) && f != 0u64 { v } else { 0u64 }
+            wave_t4_net_mib_call_args(7u32, req.a0, ttl_ov, 0u64, 0u64, dh, req, mut rep)
+        }
+        10u64 | 11u64 | 14u64 => {
+            let gpid = t4n_guest_pid(ctx.h).to_u64()
+            wave_t4_net_mib_call_args(u32_lo(s), req.a0, gpid, req.a2, req.a3, dh, req, mut rep)
+        }
+        13u64 => { // tcp_observed_window: a0 = mode (0=query, 1=disable, 2=enable), in = 56B TcpConnKey
+            let .Some(key_b) = t4n_read_in(req, 56u64) else { return port_wave_abi.WAVE_HOST_INVALID_ARG }
+            if key_b.len() != 56u64 { return port_wave_abi.WAVE_HOST_INVALID_ARG }
+            let mode = req.a0
+            let list = t4n_load_fixed_recs(dh, T4N_KEY_ESTATS, 56u64)
+            let enabled = for i in 0u64..list.len() {
+                if list[i].len() == 56u64 {
+                    let eq = for j in 0u64..56u64 { if list[i][j] != key_b[j] { break false } } else { true }
+                    if eq { break true }
+                }
+            } else { false }
+            if mode == 2u64 && !enabled {
+                let cp: Vec<u8> = []
+                for j in 0u64..56u64 { cp.push(key_b[j]) }
+                list.push(move cp)
+                t4n_save_fixed_recs(dh, T4N_KEY_ESTATS, list.view_of())
+                enabled = true
+            } else if mode == 1u64 && enabled {
+                let next: Vec<Vec<u8>> = []
+                for i in 0u64..list.len() {
+                    let eq = for j in 0u64..56u64 { if list[i][j] != key_b[j] { break false } } else { true }
+                    if !eq {
+                        let cp: Vec<u8> = []
+                        for j in 0u64..56u64 { cp.push(list[i][j]) }
+                        next.push(move cp)
+                    }
+                }
+                t4n_save_fixed_recs(dh, T4N_KEY_ESTATS, next.view_of())
+                enabled = false
+            }
+            if !enabled {
+                rep.r0 = 0u64
+                return port_wave_abi.WAVE_HOST_OK
+            }
+            let (rc, r6, rod) = t4n_mib_exec_grow(13u32, 0u64, 0u64, 0u64, 0u64, dh, key_b.view_of(), 16u64)
+            rep.ntstatus = u32_lo(r6[5]).cast_signed()
+            if rc != port_wave_abi.WAVE_HOST_OK { return rc }
+            rep.r0 = 1u64
+            wave_write_host_bytes(req, mut rep, rod.view_of()[0u64..16u64])
+        }
+        16u64 => { // guest_igmp_groups(a0 = ipv4_ne)
+            let b0 = (req.a0 & 0xFFu64).to_u8()
+            let v4 = u32_lo(req.a0)
+            if b0 == 127u8 || v4 == 0u32 {
+                let out: [u8; 8] = [1u8, 0u8, 0u8, 0u8, 224u8, 0u8, 0u8, 1u8]
+                return wave_write_host_bytes(req, mut rep, out)
+            }
+            wave_t4_net_mib_call_args(16u32, req.a0, 0u64, 0u64, 0u64, dh, req, mut rep)
+        }
+        20u64 | 21u64 | 22u64 | 60u64 | 61u64 | 62u64 | 63u64 | 64u64 => {
+            wave_t4_net_mib_call_args(u32_lo(s), req.a0, req.a1, req.a2, req.a3, dh, req, mut rep)
+        }
+        25u64 | 26u64 | 27u64 | 28u64 | 29u64 | 30u64 | 36u64 | 40u64 => {
+            t4n_handle_watch_ops(ctx, dh, req, mut rep)
+        }
+        31u64 => { // set_network_location_watch(active=a0)
+            let active = if req.a0 != 0u64 { 1u64 } else { 0u64 }
+            let ok = t4n_store_set(dh, T4N_KEY_NLA_WATCH, active, 1u64, [])
+            rep.r0 = if ok { 1u64 } else { 0u64 }
+            if ok { port_wave_abi.WAVE_HOST_OK } else { port_wave_abi.WAVE_HOST_UNAVAILABLE }
+        }
+        32u64 => { // apply_guest_neighbour_v4(op=a0, in=48B rec)
+            let .Some(rec) = t4n_read_in(req, 64u64) else { return port_wave_abi.WAVE_HOST_INVALID_ARG }
+            let werr = t4n_apply_nbr_v4(dh, req.a0, rec.view_of())
+            rep.ntstatus = werr.cast_signed()
+            rep.r0 = werr.to_u64()
+            port_wave_abi.WAVE_HOST_OK
+        }
+        33u64 => { // apply_guest_route_v4(op=a0, in=32B rec)
+            let .Some(rec) = t4n_read_in(req, 64u64) else { return port_wave_abi.WAVE_HOST_INVALID_ARG }
+            let werr = t4n_apply_route_v4(dh, req.a0, rec.view_of())
+            rep.ntstatus = werr.cast_signed()
+            rep.r0 = werr.to_u64()
+            port_wave_abi.WAVE_HOST_OK
+        }
+        34u64 => { // guest_neighbours_v4
+            let list = t4n_load_fixed_recs(dh, T4N_KEY_NEIGHBOURS_V4, 48u64)
+            let b = std.bytes.Bytes.new()
+            b.push_u32_le(u32_lo(list.len()))
+            for i in 0u64..list.len() { b.push_bytes(list[i].view_of()) }
+            wave_write_host_bytes(req, mut rep, b.view_of())
+        }
+        35u64 => { // ipv4_default_ttl
+            if t4n_store_get(dh, T4N_KEY_IPV4_TTL) is .Some((v, f, _)) && f != 0u64 {
+                rep.r0 = v
+                return port_wave_abi.WAVE_HOST_OK
+            }
+            wave_t4_net_mib_call_args(35u32, 0u64, 0u64, 0u64, 0u64, dh, req, mut rep)
+        }
+        37u64 => { // overlay_ipv4_routes(in = [u32 cnt][cnt*32B])
+            let .Some(raw) = t4n_read_in(req, WAVE_MAX_CRYPTO_IO) else { return port_wave_abi.WAVE_HOST_INVALID_ARG }
+            if raw.len() < 4u64 { return port_wave_abi.WAVE_HOST_INVALID_ARG }
+            let merged = t4n_merge_routes_v4(dh, raw.view_of())
+            wave_write_host_bytes(req, mut rep, merged.view_of())
+        }
+        38u64 => { // set_interface_status_local(luid=a0, up=a1)
+            if req.a0 == 0u64 { return port_wave_abi.WAVE_HOST_INVALID_ARG }
+            let list = t4n_load_fixed_recs(dh, T4N_KEY_IF_STATUS, 16u64)
+            let next: Vec<Vec<u8>> = []
+            for i in 0u64..list.len() {
+                if (wave_rd_u64_le(list[i].view_of(), 0u64) ?? 0u64) != req.a0 {
+                    let cp: Vec<u8> = []
+                    for j in 0u64..16u64 { cp.push(list[i][j]) }
+                    next.push(move cp)
+                }
+            }
+            let e = std.bytes.Bytes.with_capacity(16u64)
+            e.push_u64_le(req.a0)
+            e.push_u64_le(if req.a1 != 0u64 { 1u64 } else { 0u64 })
+            next.push(std.bytes.Bytes.into_vec(move e))
+            t4n_save_fixed_recs(dh, T4N_KEY_IF_STATUS, next.view_of())
+            port_wave_abi.WAVE_HOST_OK
+        }
+        39u64 => { // set_ipv4_default_ttl_local(ttl=a0)
+            if req.a0 < 1u64 || req.a0 > 255u64 {
+                rep.ntstatus = T4N_ERR_INVALID_PARAMETER.cast_signed()
+                return port_wave_abi.WAVE_HOST_INVALID_ARG
+            }
+            let _ = t4n_store_set(dh, T4N_KEY_IPV4_TTL, req.a0, 1u64, [])
+            port_wave_abi.WAVE_HOST_OK
+        }
+        50u64 | 51u64 | 52u64 | 53u64 | 54u64 | 55u64 => {
+            wave_t4_net_curl_op(ctx, dh, req, mut rep)
+        }
+        65u64 => { // http_wait_for_demand_start (non-blocking peek)
+            rep.ntstatus = T4N_ERR_NOT_SUPPORTED.cast_signed()
+            port_wave_abi.WAVE_HOST_NOT_SUPPORTED
+        }
+        _ => port_wave_abi.WAVE_HOST_UNAVAILABLE
+    }
+}
+
+// ---------------------------------------------------------------------------
+// `0x1804` (`WAVE_OP_WININET_OP`) dispatcher
+// ---------------------------------------------------------------------------
+
+priv fn t4n_staged_find_remove(dh: u64, req_h: u64, remove: bool) -> Option<(u64, u64)> needs { port_guest_mem.GuestMemSys } {
+    let list = t4n_load_fixed_recs(dh, T4N_KEY_STAGED_REQ, 24u64)
+    let found: Option<(u64, u64)> = .None
+    let next: Vec<Vec<u8>> = []
+    for i in 0u64..list.len() {
+        let sl = list[i].view_of()
+        let h = wave_rd_u64_le(sl, 0u64) ?? 0u64
+        if h == req_h && found.is_none() {
+            found = .Some((wave_rd_u64_le(sl, 8u64) ?? 0u64, wave_rd_u64_le(sl, 16u64) ?? 0u64))
+            if !remove {
+                let cp: Vec<u8> = []
+                for j in 0u64..24u64 { cp.push(sl[j]) }
+                next.push(move cp)
+            }
+        } else {
+            let cp: Vec<u8> = []
+            for j in 0u64..24u64 { cp.push(sl[j]) }
+            next.push(move cp)
+        }
+    }
+    if remove && found.is_some() {
+        t4n_save_fixed_recs(dh, T4N_KEY_STAGED_REQ, next.view_of())
+    }
+    found
+}
+
+priv fn wave_t4_net_wininet_op(
+    ctx: WaveHostCtx,
+    req: port_wave_abi.WaveHostReq,
+    mut rep: port_wave_abi.WaveHostRep,
+) -> i32 needs { RunnerHostServices, RunnerNetMibFfi } {
+    let dh = shard_table_direct_handle(ctx.shards)
+    match req.subop {
+        // Subops 0, 1, 2, 11 require direct access to `win32_net.NetState` inside
+        // the `ext_worker`-owned `ExtHandle` (and private `NetObject` fields /
+        // WebSocket raw fd upgrade). Both `win32-net` and `ext_cold.blood` are
+        // off-limits in `W25-1D`, so return honest `WAVE_HOST_UNAVAILABLE`.
+        0u64 | 1u64 | 2u64 | 11u64 => port_wave_abi.WAVE_HOST_UNAVAILABLE
+        3u64 => { // request_cache_lease_id: `NetObject` carries no cache-lease field yet.
+            rep.ntstatus = T4N_ERR_INVALID_HANDLE.cast_signed()
+            port_wave_abi.WAVE_HOST_NOT_FOUND
+        }
+        4u64 => { // stage_request(req_h=a0, total_len=a1, context=a2, rollback=a3)
+            if req.a0 == 0u64 {
+                rep.ntstatus = T4N_ERR_INVALID_HANDLE.cast_signed()
+                return port_wave_abi.WAVE_HOST_INVALID_ARG
+            }
+            if req.a3 != 0u64 {
+                let _ = t4n_staged_find_remove(dh, req.a0, true)
+                return port_wave_abi.WAVE_HOST_OK
+            }
+            if t4n_staged_find_remove(dh, req.a0, false).is_some() {
+                rep.ntstatus = T4N_ERR_INET_BAD_STATE.cast_signed()
+                return port_wave_abi.WAVE_HOST_NOT_SUPPORTED
+            }
+            let list = t4n_load_fixed_recs(dh, T4N_KEY_STAGED_REQ, 24u64)
+            let b = std.bytes.Bytes.with_capacity(24u64)
+            b.push_u64_le(req.a0)
+            b.push_u64_le(req.a1)
+            b.push_u64_le(req.a2)
+            list.push(std.bytes.Bytes.into_vec(move b))
+            t4n_save_fixed_recs(dh, T4N_KEY_STAGED_REQ, list.view_of())
+            port_wave_abi.WAVE_HOST_OK
+        }
+        5u64 => { // end_request(req_h=a0)
+            if req.a0 == 0u64 {
+                rep.ntstatus = T4N_ERR_INVALID_HANDLE.cast_signed()
+                return port_wave_abi.WAVE_HOST_INVALID_ARG
+            }
+            let .Some((total, cval)) = t4n_staged_find_remove(dh, req.a0, true) else {
+                rep.ntstatus = T4N_ERR_INET_BAD_STATE.cast_signed()
+                return port_wave_abi.WAVE_HOST_NOT_FOUND
+            }
+            rep.r0 = total
+            rep.r1 = cval
+            port_wave_abi.WAVE_HOST_OK
+        }
+        6u64 => { // peer_certificates(in = url utf8): `NetAppleFfi` does not export SecTrust DER chains yet.
+            let .Some(url) = wave_read_utf8(req, 4096u64) else { return port_wave_abi.WAVE_HOST_INVALID_ARG }
+            if !url.starts_with("https://") && !url.starts_with("HTTPS://") {
+                return port_wave_abi.WAVE_HOST_NOT_FOUND
+            }
+            if !with_meta(ctx.h, { mut m => m.net_online }) {
+                return port_wave_abi.WAVE_HOST_NOT_FOUND
+            }
+            port_wave_abi.WAVE_HOST_UNAVAILABLE
+        }
+        10u64 => { // schedule_proxy_resolve(handle=a0) -> r0=1 (RunInline)
+            if req.a0 == 0u64 { return port_wave_abi.WAVE_HOST_INVALID_ARG }
+            rep.r0 = 1u64
+            port_wave_abi.WAVE_HOST_OK
+        }
+        12u64 | 13u64 | 14u64 | 15u64 => {
+            let c_sub = u32_lo(req.subop - 12u64 + 70u64)
+            wave_t4_net_mib_call_args(c_sub, req.a0, req.a1, req.a2, req.a3, dh, req, mut rep)
+        }
+        _ => port_wave_abi.WAVE_HOST_UNAVAILABLE
+    }
+}
+
+// ---------------------------------------------------------------------------
+// `0x1101` (`20..=21`) WS2 helpers
+// ---------------------------------------------------------------------------
+
+priv fn wave_t4_net_ws2_op(
+    ctx: WaveHostCtx,
+    req: port_wave_abi.WaveHostReq,
+    mut rep: port_wave_abi.WaveHostRep,
+) -> i32 needs { RunnerHostServices } {
+    let dh = shard_table_direct_handle(ctx.shards)
+    match req.subop {
+        20u64 => { // on_post_routine_set(routine=a0)
+            let prev = if t4n_store_get(dh, T4N_KEY_WS2_POST) is .Some((v, _, _)) { v } else { 0u64 }
+            let _ = t4n_store_set(dh, T4N_KEY_WS2_POST, req.a0, 1u64, [])
+            rep.r0 = prev
+            port_wave_abi.WAVE_HOST_OK
+        }
+        21u64 => { // on_provider_config_changed
+            let .Some(ws) = std.sync.Shared.with(ctx.h.inner, { ri_h => try_take_slot_mt(ctx.h, SLOT_WS2, ri_h.ws2) }) else {
+                return port_wave_abi.WAVE_HOST_BUSY_REENTRANT
+            }
+            let n = provide {
+                RunnerEventSignaler(share_runner_handle(ctx.h)),
+                RunnerWs2IocpHook(share_runner_handle(ctx.h)),
+            } {
+                ws.publish_provider_config_change()
+            }
+            put_slot_with(ctx.h, SLOT_WS2, move ws) { ri_h, sg_h => put_slot_staged(ri_h.ws2, sg_h) }
+            rep.r0 = n.to_u64()
+            port_wave_abi.WAVE_HOST_OK
+        }
+        _ => port_wave_abi.WAVE_HOST_UNAVAILABLE
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Top-level `wave_op_t4_net` entry point
+// ---------------------------------------------------------------------------
+
 priv fn wave_op_t4_net(
-    _ctx: WaveHostCtx,
+    ctx: WaveHostCtx,
     req: port_wave_abi.WaveHostReq,
     mut rep: port_wave_abi.WaveHostRep,
 ) -> i32 needs { RunnerHostServices, RunnerNetMibFfi } {
     if req.op == port_wave_abi.WAVE_OP_NET_MIB_OP {
-        return wave_t4_net_mib_call_bridge(req, mut rep)
+        return wave_t4_net_mib_op(ctx, req, mut rep)
     }
-    port_wave_abi.WAVE_HOST_UNAVAILABLE
+    if req.op == port_wave_abi.WAVE_OP_WININET_OP {
+        return wave_t4_net_wininet_op(ctx, req, mut rep)
+    }
+    let saved_le = win32_rt_base.tls_get_last_error()
+    let rc: i32 = if req.op == port_wave_abi.WAVE_OP_SEC_SID_ACCOUNT {
+        wave_t4_net_sec_op(ctx, req, mut rep)
+    } else if req.op == port_wave_abi.WAVE_OP_WS2_SOCKET_OP {
+        wave_t4_net_ws2_op(ctx, req, mut rep)
+    } else if req.op == port_wave_abi.WAVE_OP_DNS_RESOLVE && req.subop == 10u64 {
+        let dh = shard_table_direct_handle(ctx.shards)
+        wave_t4_net_mib_call_args(41u32, 0u64, 0u64, 0u64, 0u64, dh, req, mut rep)
+    } else {
+        port_wave_abi.WAVE_HOST_UNAVAILABLE
+    }
+    win32_rt_base.tls_set_last_error(saved_le)
+    rc
 }

@@ -1,0 +1,980 @@
+// SPDX-License-Identifier: MIT OR Apache-2.0
+/// Companion dispatcher for `wave_host_t4_net.blood`:
+/// - `WAVE_OP_SEC_SID_ACCOUNT` (`0x1004`): persistent per-runner SAM store
+///   (`10..=28`), `guest_service_bits` (`30`), and `mstask` AT job store (`31..=34`).
+/// - `WAVE_OP_NET_MIB_OP` (`0x1109`): `libcurl` bridge (`50..=55`) via `NetAppleFfi`
+///   for downstream `W25-2B` (`wnetras`).
+///
+/// All mutable state is binary-serialized under `"w25:net:*"` keys inside
+/// `WDIR_SLOT_SHARED_HANDLES` (automatically reclaimed on runner teardown).
+namespace port_runner
+
+priv const T4N_SID_USER: u32 = 1u32
+priv const T4N_SID_GROUP: u32 = 2u32
+priv const T4N_SID_ALIAS: u32 = 4u32
+
+priv const T4N_RID_ADMIN: u32 = 500u32
+priv const T4N_RID_GUEST: u32 = 501u32
+priv const T4N_RID_DOMAIN_USERS: u32 = 513u32
+priv const T4N_RID_ALIAS_ADMINS: u32 = 544u32
+priv const T4N_RID_ALIAS_USERS: u32 = 545u32
+priv const T4N_RID_ALIAS_GUESTS: u32 = 546u32
+
+priv const T4N_NERR_BAD_USERNAME: u32 = 2202u32
+priv const T4N_NERR_GROUP_NOT_FOUND: u32 = 2220u32
+priv const T4N_NERR_USER_NOT_FOUND: u32 = 2221u32
+priv const T4N_NERR_GROUP_EXISTS: u32 = 2223u32
+priv const T4N_NERR_SPE_GROUP_OP: u32 = 2234u32
+priv const T4N_NERR_USER_IN_GROUP: u32 = 2236u32
+priv const T4N_NERR_USER_NOT_IN_GROUP: u32 = 2237u32
+priv const T4N_APE_AT_ID_NOT_FOUND: u32 = 0x0EDEu32
+priv const T4N_ERR_ACCESS_DENIED: u32 = 5u32
+priv const T4N_GRP_ATTR_DEFAULT: u32 = 7u32
+
+// ---------------------------------------------------------------------------
+// ASCII / SID helpers
+// ---------------------------------------------------------------------------
+
+priv fn t4n_ascii_lower_byte(b: u8) -> u8 {
+    if b >= 65u8 && b <= 90u8 { b + 32u8 } else { b }
+}
+
+priv fn t4n_eq_icase(a: str, b: str) -> bool {
+    if a.len() != b.len() { return false }
+    for i in 0u64..a.len() {
+        if t4n_ascii_lower_byte(a.byte(i)) != t4n_ascii_lower_byte(b.byte(i)) { return false }
+    }
+    true
+}
+
+priv fn t4n_bytes_eq(a: [u8], b: [u8]) -> bool {
+    if a.len() != b.len() { return false }
+    for i in 0u64..a.len() {
+        if a[i] != b[i] { return false }
+    }
+    true
+}
+
+priv fn t4n_encode_sid(subs: [u32]) -> Vec<u8> {
+    let b = std.bytes.Bytes.with_capacity(8u64 + subs.len() * 4u64)
+    b.push_byte(1u8)
+    b.push_byte(subs.len().to_u8())
+    b.push_byte(0u8); b.push_byte(0u8); b.push_byte(0u8); b.push_byte(0u8); b.push_byte(0u8); b.push_byte(5u8)
+    for i in 0u64..subs.len() { b.push_u32_le(subs[i]) }
+    std.bytes.Bytes.into_vec(move b)
+}
+
+priv fn t4n_push_str_lp(mut b: std.bytes.Bytes, s: str) {
+    let raw = std.bytes.of_str(s)
+    wave_push_lp(mut b, raw.view_of())
+}
+
+priv fn t4n_rd_str_lp(buf: [u8], mut off: u64) -> Option<str> {
+    let .Some(raw) = wave_rd_lp(buf, mut off) else { return .None }
+    .Some(std.text.from_utf8_lossy(raw.view_of()))
+}
+
+// ---------------------------------------------------------------------------
+// Persistent per-runner SAM store (`0x1004:10..=28`)
+// ---------------------------------------------------------------------------
+
+priv struct T4nSamUser {
+    rid: u32
+    name: str
+    full_name: str
+    admin_comment: str
+    user_comment: str
+    primary_group_rid: u32
+    uac: u32
+    home_dir: str
+    profile: str
+}
+
+priv struct T4nSamGroup {
+    rid: u32
+    name: str
+    comment: str
+    members: Vec<u32>
+}
+
+priv struct T4nSamAlias {
+    builtin: bool
+    rid: u32
+    name: str
+    comment: str
+    members: Vec<Vec<u8>>
+}
+
+priv struct T4nSamDb {
+    next_rid: u32
+    computer_name: str
+    users: Vec<T4nSamUser>
+    groups: Vec<T4nSamGroup>
+    aliases: Vec<T4nSamAlias>
+}
+
+priv fn t4n_sam_seed(ctx: WaveHostCtx) -> T4nSamDb needs { RunnerHostServices, RunnerNetMibFfi } {
+    let comp = with_meta(ctx.h) { mut m =>
+        if m.computer_name is .Some(cn) && !cn.is_empty() { cn.clone() } else { "WORKSTATION" }
+    }
+    let empty: [u8; 0] = []
+    let (rc, r6, ubuf) = t4n_mib_exec_grow(42u32, 0u64, 0u64, 0u64, 0u64, 0u64, empty, 256u64)
+    let uid: u32 = if rc == port_wave_abi.WAVE_HOST_OK { u32_lo(r6[0]) } else { 1000u32 }
+    let uname: str = ""
+    let ufull: str = ""
+    if rc == port_wave_abi.WAVE_HOST_OK {
+        let sl = ubuf.view_of()
+        let nlen = (wave_rd_u16_le(sl, 0u64) ?? 0u16).to_u64()
+        if 2u64 + nlen <= sl.len() {
+            uname = std.text.from_utf8_lossy(sl[2u64..(2u64 + nlen)])
+            let goff = 2u64 + nlen
+            let glen = (wave_rd_u16_le(sl, goff) ?? 0u16).to_u64()
+            if goff + 2u64 + glen <= sl.len() {
+                ufull = std.text.from_utf8_lossy(sl[(goff + 2u64)..(goff + 2u64 + glen)])
+            }
+        }
+    }
+    if uname.is_empty() {
+        uname = "player"
+    }
+    let cur_rid: u32 = if uid > 0xFFFF_FFFFu32 - 1000u32 { 0xFFFF_FFFFu32 } else { 1000u32 + uid }
+    let admin_sid = t4n_encode_sid([21u32, 1000u32, 2000u32, 3000u32, T4N_RID_ADMIN])
+    let cur_sid = t4n_encode_sid([21u32, 1000u32, 2000u32, 3000u32, cur_rid])
+    let cur_sid2 = t4n_encode_sid([21u32, 1000u32, 2000u32, 3000u32, cur_rid])
+    let prof: str = "C:\\Users\\"
+    prof.push(uname)
+    let users: Vec<T4nSamUser> = []
+    users.push(T4nSamUser {
+        rid: T4N_RID_ADMIN, name: "Administrator", full_name: "Administrator"
+        admin_comment: "Built-in account for administering the computer/domain", user_comment: ""
+        primary_group_rid: T4N_RID_DOMAIN_USERS, uac: 0x0210u32
+        home_dir: "C:\\Users\\Administrator", profile: "C:\\Users\\Administrator"
+    })
+    users.push(T4nSamUser {
+        rid: T4N_RID_GUEST, name: "Guest", full_name: "Guest"
+        admin_comment: "Built-in account for guest access", user_comment: ""
+        primary_group_rid: T4N_RID_DOMAIN_USERS, uac: 0x0211u32
+        home_dir: "", profile: ""
+    })
+    let has_cur = t4n_eq_icase(uname, "Administrator") || t4n_eq_icase(uname, "Guest")
+    if !has_cur {
+        users.push(T4nSamUser {
+            rid: cur_rid, name: uname.clone(), full_name: ufull
+            admin_comment: "", user_comment: ""
+            primary_group_rid: T4N_RID_DOMAIN_USERS, uac: 0x0210u32
+            home_dir: prof.clone(), profile: prof
+        })
+    }
+    let groups: Vec<T4nSamGroup> = []
+    let gm: Vec<u32> = []
+    gm.push(T4N_RID_ADMIN); gm.push(T4N_RID_GUEST); gm.push(cur_rid)
+    groups.push(T4nSamGroup {
+        rid: T4N_RID_DOMAIN_USERS, name: "None", comment: "Ordinary users", members: move gm,
+    })
+    let aliases: Vec<T4nSamAlias> = []
+    let am: Vec<Vec<u8>> = []
+    am.push(move admin_sid); am.push(move cur_sid)
+    aliases.push(T4nSamAlias {
+        builtin: true, rid: T4N_RID_ALIAS_ADMINS, name: "Administrators"
+        comment: "Administrators have complete and unrestricted access", members: move am,
+    })
+    let um: Vec<Vec<u8>> = []
+    um.push(move cur_sid2)
+    aliases.push(T4nSamAlias {
+        builtin: true, rid: T4N_RID_ALIAS_USERS, name: "Users"
+        comment: "Users are prevented from making accidental system-wide changes", members: move um,
+    })
+    aliases.push(T4nSamAlias {
+        builtin: true, rid: T4N_RID_ALIAS_GUESTS, name: "Guests"
+        comment: "Guests have the same access as members of the Users group", members: [],
+    })
+    let nr = std.num.max(cur_rid, 1000u32) + 100u32
+    T4nSamDb { next_rid: nr, computer_name: comp, users: move users, groups: move groups, aliases: move aliases }
+}
+
+priv fn t4n_sam_encode(db: T4nSamDb) -> Vec<u8> {
+    let b = std.bytes.Bytes.new()
+    b.push_u32_le(1u32) // version
+    b.push_u32_le(db.next_rid)
+    t4n_push_str_lp(mut b, db.computer_name)
+    b.push_u32_le(u32_lo(db.users.len()))
+    for i in 0u64..db.users.len() {
+        let u = db.users[i]
+        b.push_u32_le(u.rid)
+        t4n_push_str_lp(mut b, u.name)
+        t4n_push_str_lp(mut b, u.full_name)
+        t4n_push_str_lp(mut b, u.admin_comment)
+        t4n_push_str_lp(mut b, u.user_comment)
+        b.push_u32_le(u.primary_group_rid)
+        b.push_u32_le(u.uac)
+        t4n_push_str_lp(mut b, u.home_dir)
+        t4n_push_str_lp(mut b, u.profile)
+    }
+    b.push_u32_le(u32_lo(db.groups.len()))
+    for i in 0u64..db.groups.len() {
+        let g = db.groups[i]
+        b.push_u32_le(g.rid)
+        t4n_push_str_lp(mut b, g.name)
+        t4n_push_str_lp(mut b, g.comment)
+        b.push_u32_le(u32_lo(g.members.len()))
+        for j in 0u64..g.members.len() { b.push_u32_le(g.members[j]) }
+    }
+    b.push_u32_le(u32_lo(db.aliases.len()))
+    for i in 0u64..db.aliases.len() {
+        let a = db.aliases[i]
+        b.push_byte(if a.builtin { 1u8 } else { 0u8 })
+        b.push_u32_le(a.rid)
+        t4n_push_str_lp(mut b, a.name)
+        t4n_push_str_lp(mut b, a.comment)
+        b.push_u32_le(u32_lo(a.members.len()))
+        for j in 0u64..a.members.len() { wave_push_lp(mut b, a.members[j].view_of()) }
+    }
+    std.bytes.Bytes.into_vec(move b)
+}
+
+priv fn t4n_sam_decode(raw: [u8]) -> Option<T4nSamDb> {
+    if raw.len() < 8u64 { return .None }
+    if (wave_rd_u32_le(raw, 0u64) ?? 0u32) != 1u32 { return .None }
+    let next_rid = wave_rd_u32_le(raw, 4u64) ?? 2000u32
+    let off: u64 = 8u64
+    let comp = t4n_rd_str_lp(raw, mut off) ?? "WORKSTATION"
+    let .Some(nu_u) = wave_rd_u32_le(raw, off) else { return .None }
+    let nu = nu_u.to_u64()
+    off += 4u64
+    let users: Vec<T4nSamUser> = []
+    for _ in 0u64..nu {
+        let .Some(rid) = wave_rd_u32_le(raw, off) else { return .None }
+        off += 4u64
+        let .Some(name) = t4n_rd_str_lp(raw, mut off) else { return .None }
+        let .Some(full_name) = t4n_rd_str_lp(raw, mut off) else { return .None }
+        let .Some(admin_comment) = t4n_rd_str_lp(raw, mut off) else { return .None }
+        let .Some(user_comment) = t4n_rd_str_lp(raw, mut off) else { return .None }
+        let .Some(pg) = wave_rd_u32_le(raw, off) else { return .None }
+        let .Some(uac) = wave_rd_u32_le(raw, off + 4u64) else { return .None }
+        off += 8u64
+        let .Some(home_dir) = t4n_rd_str_lp(raw, mut off) else { return .None }
+        let .Some(profile) = t4n_rd_str_lp(raw, mut off) else { return .None }
+        users.push(T4nSamUser { rid, name, full_name, admin_comment, user_comment, primary_group_rid: pg, uac, home_dir, profile })
+    }
+    let .Some(ng_u) = wave_rd_u32_le(raw, off) else { return .None }
+    let ng = ng_u.to_u64()
+    off += 4u64
+    let groups: Vec<T4nSamGroup> = []
+    for _ in 0u64..ng {
+        let .Some(rid) = wave_rd_u32_le(raw, off) else { return .None }
+        off += 4u64
+        let .Some(name) = t4n_rd_str_lp(raw, mut off) else { return .None }
+        let .Some(comment) = t4n_rd_str_lp(raw, mut off) else { return .None }
+        let .Some(nm_u) = wave_rd_u32_le(raw, off) else { return .None }
+        let nm = nm_u.to_u64()
+        off += 4u64
+        let members: Vec<u32> = []
+        for _ in 0u64..nm {
+            let .Some(mr) = wave_rd_u32_le(raw, off) else { return .None }
+            members.push(mr)
+            off += 4u64
+        }
+        groups.push(T4nSamGroup { rid, name, comment, members: move members })
+    }
+    let .Some(na_u) = wave_rd_u32_le(raw, off) else { return .None }
+    let na = na_u.to_u64()
+    off += 4u64
+    let aliases: Vec<T4nSamAlias> = []
+    for _ in 0u64..na {
+        if off >= raw.len() { return .None }
+        let builtin = raw[off] != 0u8
+        off += 1u64
+        let .Some(rid) = wave_rd_u32_le(raw, off) else { return .None }
+        off += 4u64
+        let .Some(name) = t4n_rd_str_lp(raw, mut off) else { return .None }
+        let .Some(comment) = t4n_rd_str_lp(raw, mut off) else { return .None }
+        let .Some(nm_u) = wave_rd_u32_le(raw, off) else { return .None }
+        let nm = nm_u.to_u64()
+        off += 4u64
+        let members: Vec<Vec<u8>> = []
+        for _ in 0u64..nm {
+            let .Some(sd) = wave_rd_lp(raw, mut off) else { return .None }
+            members.push(move sd)
+        }
+        aliases.push(T4nSamAlias { builtin, rid, name, comment, members: move members })
+    }
+    .Some(T4nSamDb { next_rid, computer_name: comp, users: move users, groups: move groups, aliases: move aliases })
+}
+
+priv fn t4n_sam_load(ctx: WaveHostCtx, dh: u64) -> T4nSamDb needs { RunnerHostServices, RunnerNetMibFfi } {
+    if t4n_store_get(dh, T4N_KEY_SAM) is .Some((_, _, raw)) {
+        if t4n_sam_decode(raw.view_of()) is .Some(db) { return move db }
+    }
+    let db = t4n_sam_seed(ctx)
+    let _ = t4n_store_set(dh, T4N_KEY_SAM, 1u64, 0u64, t4n_sam_encode(db))
+    move db
+}
+
+priv fn t4n_sam_save(dh: u64, db: T4nSamDb) needs { port_guest_mem.GuestMemSys } {
+    let _ = t4n_store_set(dh, T4N_KEY_SAM, 1u64, 0u64, t4n_sam_encode(db))
+}
+
+priv fn t4n_sam_has_member(members: [u32], rid: u32) -> bool {
+    for i in 0u64..members.len() { if members[i] == rid { return true } }
+    false
+}
+
+priv fn t4n_sam_op(
+    ctx: WaveHostCtx,
+    dh: u64,
+    req: port_wave_abi.WaveHostReq,
+    mut rep: port_wave_abi.WaveHostRep,
+) -> i32 needs { RunnerHostServices, RunnerNetMibFfi } {
+    let db = t4n_sam_load(ctx, dh)
+    match req.subop {
+        10u64 => { // sam_group_exists(in = name)
+            let .Some(name) = wave_read_utf8(req, 512u64) else { return port_wave_abi.WAVE_HOST_INVALID_ARG }
+            let hit = for i in 0u64..db.groups.len() { if t4n_eq_icase(db.groups[i].name, name) { break true } } else { false }
+            if !hit {
+                hit = for i in 0u64..db.aliases.len() { if t4n_eq_icase(db.aliases[i].name, name) { break true } } else { false }
+            }
+            rep.r0 = if hit { 1u64 } else { 0u64 }
+            port_wave_abi.WAVE_HOST_OK
+        }
+        11u64 => { // sam_user_exists(in = name)
+            let .Some(name) = wave_read_utf8(req, 512u64) else { return port_wave_abi.WAVE_HOST_INVALID_ARG }
+            let hit = for i in 0u64..db.users.len() { if t4n_eq_icase(db.users[i].name, name) { break true } } else { false }
+            rep.r0 = if hit { 1u64 } else { 0u64 }
+            port_wave_abi.WAVE_HOST_OK
+        }
+        12u64 => { // sam_user_groups(in = name) -> [u32 cnt][lp str...]
+            let .Some(name) = wave_read_utf8(req, 512u64) else { return port_wave_abi.WAVE_HOST_INVALID_ARG }
+            let urid: u32 = 0u32
+            for i in 0u64..db.users.len() { if t4n_eq_icase(db.users[i].name, name) { urid = db.users[i].rid; break } }
+            let b = std.bytes.Bytes.new()
+            let names: Vec<str> = []
+            if urid != 0u32 {
+                for i in 0u64..db.groups.len() {
+                    if t4n_sam_has_member(db.groups[i].members.view_of(), urid) {
+                        names.push(db.groups[i].name.clone())
+                    }
+                }
+            }
+            b.push_u32_le(u32_lo(names.len()))
+            for i in 0u64..names.len() { t4n_push_str_lp(mut b, names[i]) }
+            wave_write_host_bytes(req, mut rep, b.view_of())
+        }
+        13u64 => { // sam_enum_users -> [u32 cnt][[u32 rid][u32 sid_type][lp name]...]
+            let b = std.bytes.Bytes.new()
+            b.push_u32_le(u32_lo(db.users.len()))
+            for i in 0u64..db.users.len() {
+                b.push_u32_le(db.users[i].rid)
+                b.push_u32_le(T4N_SID_USER)
+                t4n_push_str_lp(mut b, db.users[i].name)
+            }
+            wave_write_host_bytes(req, mut rep, b.view_of())
+        }
+        14u64 => { // sam_enum_groups -> [u32 cnt][[u32 rid][lp name][lp comment]...]
+            let b = std.bytes.Bytes.new()
+            b.push_u32_le(u32_lo(db.groups.len()))
+            for i in 0u64..db.groups.len() {
+                b.push_u32_le(db.groups[i].rid)
+                t4n_push_str_lp(mut b, db.groups[i].name)
+                t4n_push_str_lp(mut b, db.groups[i].comment)
+            }
+            wave_write_host_bytes(req, mut rep, b.view_of())
+        }
+        15u64 => { // sam_enum_aliases(builtin=a0)
+            let want_b = req.a0 != 0u64
+            let cnt: u32 = 0u32
+            for i in 0u64..db.aliases.len() { if db.aliases[i].builtin == want_b { cnt += 1u32 } }
+            let b = std.bytes.Bytes.new()
+            b.push_u32_le(cnt)
+            for i in 0u64..db.aliases.len() {
+                if db.aliases[i].builtin == want_b {
+                    b.push_u32_le(db.aliases[i].rid)
+                    t4n_push_str_lp(mut b, db.aliases[i].name)
+                    t4n_push_str_lp(mut b, db.aliases[i].comment)
+                }
+            }
+            wave_write_host_bytes(req, mut rep, b.view_of())
+        }
+        16u64 => { // sam_lookup_id(builtin=a0, rid=a1) -> [u32 rid][u32 sid_type][lp name]
+            let builtin = req.a0 != 0u64
+            let rid = u32_lo(req.a1)
+            let b = std.bytes.Bytes.new()
+            if builtin {
+                for i in 0u64..db.aliases.len() {
+                    if db.aliases[i].builtin && db.aliases[i].rid == rid {
+                        b.push_u32_le(rid); b.push_u32_le(T4N_SID_ALIAS); t4n_push_str_lp(mut b, db.aliases[i].name)
+                        return wave_write_host_bytes(req, mut rep, b.view_of())
+                    }
+                }
+            } else {
+                for i in 0u64..db.users.len() {
+                    if db.users[i].rid == rid {
+                        b.push_u32_le(rid); b.push_u32_le(T4N_SID_USER); t4n_push_str_lp(mut b, db.users[i].name)
+                        return wave_write_host_bytes(req, mut rep, b.view_of())
+                    }
+                }
+                for i in 0u64..db.groups.len() {
+                    if db.groups[i].rid == rid {
+                        b.push_u32_le(rid); b.push_u32_le(T4N_SID_GROUP); t4n_push_str_lp(mut b, db.groups[i].name)
+                        return wave_write_host_bytes(req, mut rep, b.view_of())
+                    }
+                }
+                for i in 0u64..db.aliases.len() {
+                    if !db.aliases[i].builtin && db.aliases[i].rid == rid {
+                        b.push_u32_le(rid); b.push_u32_le(T4N_SID_ALIAS); t4n_push_str_lp(mut b, db.aliases[i].name)
+                        return wave_write_host_bytes(req, mut rep, b.view_of())
+                    }
+                }
+            }
+            rep.ntstatus = T4N_NERR_USER_NOT_FOUND.cast_signed()
+            port_wave_abi.WAVE_HOST_NOT_FOUND
+        }
+        17u64 => { // sam_get_group_members(group_rid=a0) -> [u32 cnt][[u32 rid][u32 attrs]...]
+            let grid = u32_lo(req.a0)
+            for i in 0u64..db.groups.len() {
+                if db.groups[i].rid == grid {
+                    let b = std.bytes.Bytes.new()
+                    b.push_u32_le(u32_lo(db.groups[i].members.len()))
+                    for j in 0u64..db.groups[i].members.len() {
+                        b.push_u32_le(db.groups[i].members[j])
+                        b.push_u32_le(T4N_GRP_ATTR_DEFAULT)
+                    }
+                    return wave_write_host_bytes(req, mut rep, b.view_of())
+                }
+            }
+            rep.ntstatus = T4N_NERR_GROUP_NOT_FOUND.cast_signed()
+            port_wave_abi.WAVE_HOST_NOT_FOUND
+        }
+        18u64 => { // sam_get_alias_membership(builtin=a0, in=[u32 cnt][lp sid...]) -> [u32 cnt][u32 rid...]
+            let want_b = req.a0 != 0u64
+            let .Some(raw) = t4n_read_in(req, 65_536u64) else { return port_wave_abi.WAVE_HOST_INVALID_ARG }
+            let sl = raw.view_of()
+            let scnt = (wave_rd_u32_le(sl, 0u64) ?? 0u32).to_u64()
+            let off: u64 = 4u64
+            let sids: Vec<Vec<u8>> = []
+            for _ in 0u64..scnt {
+                if wave_rd_lp(sl, mut off) is .Some(sd) { sids.push(move sd) }
+            }
+            let rids: Vec<u32> = []
+            for i in 0u64..db.aliases.len() {
+                if db.aliases[i].builtin != want_b { continue }
+                let hit = false
+                for j in 0u64..db.aliases[i].members.len() {
+                    for k in 0u64..sids.len() {
+                        if t4n_bytes_eq(db.aliases[i].members[j].view_of(), sids[k].view_of()) {
+                            hit = true; break
+                        }
+                    }
+                    if hit { break }
+                }
+                if hit { rids.push(db.aliases[i].rid) }
+            }
+            let b = std.bytes.Bytes.new()
+            b.push_u32_le(u32_lo(rids.len()))
+            for i in 0u64..rids.len() { b.push_u32_le(rids[i]) }
+            wave_write_host_bytes(req, mut rep, b.view_of())
+        }
+        19u64 => { // sam_get_alias_members(builtin=a0, alias_rid=a1) -> [u32 cnt][lp sid...]
+            let want_b = req.a0 != 0u64
+            let arid = u32_lo(req.a1)
+            for i in 0u64..db.aliases.len() {
+                if db.aliases[i].builtin == want_b && db.aliases[i].rid == arid {
+                    let b = std.bytes.Bytes.new()
+                    b.push_u32_le(u32_lo(db.aliases[i].members.len()))
+                    for j in 0u64..db.aliases[i].members.len() {
+                        wave_push_lp(mut b, db.aliases[i].members[j].view_of())
+                    }
+                    return wave_write_host_bytes(req, mut rep, b.view_of())
+                }
+            }
+            rep.ntstatus = T4N_NERR_GROUP_NOT_FOUND.cast_signed()
+            port_wave_abi.WAVE_HOST_NOT_FOUND
+        }
+        20u64 => { // sam_create_group(in = [lp name][lp comment]) -> r0 = rid
+            let .Some(raw) = t4n_read_in(req, 4096u64) else { return port_wave_abi.WAVE_HOST_INVALID_ARG }
+            let off: u64 = 0u64
+            let .Some(name) = t4n_rd_str_lp(raw.view_of(), mut off) else { return port_wave_abi.WAVE_HOST_INVALID_ARG }
+            let comment = t4n_rd_str_lp(raw.view_of(), mut off) ?? ""
+            if name.is_empty() || name.len() > 256u64 {
+                rep.ntstatus = T4N_NERR_BAD_USERNAME.cast_signed()
+                return port_wave_abi.WAVE_HOST_INVALID_ARG
+            }
+            for i in 0u64..db.groups.len() {
+                if t4n_eq_icase(db.groups[i].name, name) {
+                    rep.ntstatus = T4N_NERR_GROUP_EXISTS.cast_signed()
+                    return port_wave_abi.WAVE_HOST_NOT_SUPPORTED
+                }
+            }
+            for i in 0u64..db.users.len() {
+                if t4n_eq_icase(db.users[i].name, name) {
+                    rep.ntstatus = T4N_NERR_GROUP_EXISTS.cast_signed()
+                    return port_wave_abi.WAVE_HOST_NOT_SUPPORTED
+                }
+            }
+            let rid = db.next_rid
+            db.next_rid += 1u32
+            db.groups.push(T4nSamGroup { rid, name, comment, members: [] })
+            t4n_sam_save(dh, db)
+            rep.r0 = rid.to_u64()
+            port_wave_abi.WAVE_HOST_OK
+        }
+        21u64 => { // sam_set_group_name(group_rid=a0, in=name)
+            let grid = u32_lo(req.a0)
+            let .Some(name) = wave_read_utf8(req, 512u64) else { return port_wave_abi.WAVE_HOST_INVALID_ARG }
+            if name.is_empty() {
+                rep.ntstatus = T4N_NERR_BAD_USERNAME.cast_signed()
+                return port_wave_abi.WAVE_HOST_INVALID_ARG
+            }
+            if grid <= T4N_RID_DOMAIN_USERS {
+                rep.ntstatus = T4N_ERR_ACCESS_DENIED.cast_signed()
+                return port_wave_abi.WAVE_HOST_ACCESS_DENIED
+            }
+            for i in 0u64..db.groups.len() {
+                if db.groups[i].rid != grid && t4n_eq_icase(db.groups[i].name, name) {
+                    rep.ntstatus = T4N_NERR_GROUP_EXISTS.cast_signed()
+                    return port_wave_abi.WAVE_HOST_NOT_SUPPORTED
+                }
+            }
+            let next: Vec<T4nSamGroup> = []
+            let found = false
+            for i in 0u64..db.groups.len() {
+                let g = db.groups[i]
+                let ms: Vec<u32> = []
+                for j in 0u64..g.members.len() { ms.push(g.members[j]) }
+                if g.rid == grid {
+                    found = true
+                    next.push(T4nSamGroup { rid: g.rid, name: name.clone(), comment: g.comment.clone(), members: move ms })
+                } else {
+                    next.push(T4nSamGroup { rid: g.rid, name: g.name.clone(), comment: g.comment.clone(), members: move ms })
+                }
+            }
+            if !found {
+                rep.ntstatus = T4N_NERR_GROUP_NOT_FOUND.cast_signed()
+                return port_wave_abi.WAVE_HOST_NOT_FOUND
+            }
+            db.groups = move next
+            t4n_sam_save(dh, db)
+            port_wave_abi.WAVE_HOST_OK
+        }
+        22u64 => { // sam_set_group_comment(group_rid=a0, in=comment)
+            let grid = u32_lo(req.a0)
+            let .Some(comment) = wave_read_utf8(req, 2048u64) else { return port_wave_abi.WAVE_HOST_INVALID_ARG }
+            let next: Vec<T4nSamGroup> = []
+            let found = false
+            for i in 0u64..db.groups.len() {
+                let g = db.groups[i]
+                let ms: Vec<u32> = []
+                for j in 0u64..g.members.len() { ms.push(g.members[j]) }
+                if g.rid == grid {
+                    found = true
+                    next.push(T4nSamGroup { rid: g.rid, name: g.name.clone(), comment: comment.clone(), members: move ms })
+                } else {
+                    next.push(T4nSamGroup { rid: g.rid, name: g.name.clone(), comment: g.comment.clone(), members: move ms })
+                }
+            }
+            if !found {
+                rep.ntstatus = T4N_NERR_GROUP_NOT_FOUND.cast_signed()
+                return port_wave_abi.WAVE_HOST_NOT_FOUND
+            }
+            db.groups = move next
+            t4n_sam_save(dh, db)
+            port_wave_abi.WAVE_HOST_OK
+        }
+        23u64 => { // sam_delete_group(group_rid=a0)
+            let grid = u32_lo(req.a0)
+            if grid <= T4N_RID_DOMAIN_USERS {
+                rep.ntstatus = T4N_NERR_SPE_GROUP_OP.cast_signed()
+                return port_wave_abi.WAVE_HOST_ACCESS_DENIED
+            }
+            let next: Vec<T4nSamGroup> = []
+            let found = false
+            for i in 0u64..db.groups.len() {
+                let g = db.groups[i]
+                if g.rid == grid {
+                    found = true
+                } else {
+                    let ms: Vec<u32> = []
+                    for j in 0u64..g.members.len() { ms.push(g.members[j]) }
+                    next.push(T4nSamGroup { rid: g.rid, name: g.name.clone(), comment: g.comment.clone(), members: move ms })
+                }
+            }
+            if !found {
+                rep.ntstatus = T4N_NERR_GROUP_NOT_FOUND.cast_signed()
+                return port_wave_abi.WAVE_HOST_NOT_FOUND
+            }
+            db.groups = move next
+            t4n_sam_save(dh, db)
+            port_wave_abi.WAVE_HOST_OK
+        }
+        24u64 => { // sam_add_member_to_group(group_rid=a0, user_rid=a1)
+            let grid = u32_lo(req.a0)
+            let urid = u32_lo(req.a1)
+            let u_ok = for i in 0u64..db.users.len() { if db.users[i].rid == urid { break true } } else { false }
+            if !u_ok {
+                rep.ntstatus = T4N_NERR_USER_NOT_FOUND.cast_signed()
+                return port_wave_abi.WAVE_HOST_NOT_FOUND
+            }
+            let next: Vec<T4nSamGroup> = []
+            let found = false
+            let dup = false
+            for i in 0u64..db.groups.len() {
+                let g = db.groups[i]
+                let ms: Vec<u32> = []
+                for j in 0u64..g.members.len() { ms.push(g.members[j]) }
+                if g.rid == grid {
+                    found = true
+                    if t4n_sam_has_member(ms.view_of(), urid) { dup = true } else { ms.push(urid) }
+                }
+                next.push(T4nSamGroup { rid: g.rid, name: g.name.clone(), comment: g.comment.clone(), members: move ms })
+            }
+            if !found {
+                rep.ntstatus = T4N_NERR_GROUP_NOT_FOUND.cast_signed()
+                return port_wave_abi.WAVE_HOST_NOT_FOUND
+            }
+            if dup {
+                rep.ntstatus = T4N_NERR_USER_IN_GROUP.cast_signed()
+                return port_wave_abi.WAVE_HOST_NOT_SUPPORTED
+            }
+            db.groups = move next
+            t4n_sam_save(dh, db)
+            port_wave_abi.WAVE_HOST_OK
+        }
+        25u64 => { // sam_remove_member_from_group(group_rid=a0, user_rid=a1)
+            let grid = u32_lo(req.a0)
+            let urid = u32_lo(req.a1)
+            let next: Vec<T4nSamGroup> = []
+            let found = false
+            let removed = false
+            for i in 0u64..db.groups.len() {
+                let g = db.groups[i]
+                let ms: Vec<u32> = []
+                if g.rid == grid {
+                    found = true
+                    for j in 0u64..g.members.len() {
+                        if g.members[j] == urid { removed = true } else { ms.push(g.members[j]) }
+                    }
+                } else {
+                    for j in 0u64..g.members.len() { ms.push(g.members[j]) }
+                }
+                next.push(T4nSamGroup { rid: g.rid, name: g.name.clone(), comment: g.comment.clone(), members: move ms })
+            }
+            if !found {
+                rep.ntstatus = T4N_NERR_GROUP_NOT_FOUND.cast_signed()
+                return port_wave_abi.WAVE_HOST_NOT_FOUND
+            }
+            if !removed {
+                rep.ntstatus = T4N_NERR_USER_NOT_IN_GROUP.cast_signed()
+                return port_wave_abi.WAVE_HOST_NOT_FOUND
+            }
+            db.groups = move next
+            t4n_sam_save(dh, db)
+            port_wave_abi.WAVE_HOST_OK
+        }
+        26u64 => { // sam_get_user_groups(user_rid=a0) -> [u32 cnt][[u32 rid][u32 attrs]...]
+            let urid = u32_lo(req.a0)
+            let u_ok = for i in 0u64..db.users.len() { if db.users[i].rid == urid { break true } } else { false }
+            if !u_ok {
+                rep.ntstatus = T4N_NERR_USER_NOT_FOUND.cast_signed()
+                return port_wave_abi.WAVE_HOST_NOT_FOUND
+            }
+            let rids: Vec<u32> = []
+            for i in 0u64..db.groups.len() {
+                if t4n_sam_has_member(db.groups[i].members.view_of(), urid) { rids.push(db.groups[i].rid) }
+            }
+            let b = std.bytes.Bytes.new()
+            b.push_u32_le(u32_lo(rids.len()))
+            for i in 0u64..rids.len() {
+                b.push_u32_le(rids[i]); b.push_u32_le(T4N_GRP_ATTR_DEFAULT)
+            }
+            wave_write_host_bytes(req, mut rep, b.view_of())
+        }
+        27u64 => { // sam_query_user(rid=a0)
+            let rid = u32_lo(req.a0)
+            for i in 0u64..db.users.len() {
+                if db.users[i].rid == rid {
+                    let u = db.users[i]
+                    let b = std.bytes.Bytes.new()
+                    b.push_u32_le(u.rid)
+                    t4n_push_str_lp(mut b, u.name)
+                    t4n_push_str_lp(mut b, u.full_name)
+                    t4n_push_str_lp(mut b, u.admin_comment)
+                    t4n_push_str_lp(mut b, u.user_comment)
+                    b.push_u32_le(u.primary_group_rid)
+                    b.push_u32_le(u.uac)
+                    t4n_push_str_lp(mut b, u.home_dir)
+                    t4n_push_str_lp(mut b, u.profile)
+                    return wave_write_host_bytes(req, mut rep, b.view_of())
+                }
+            }
+            rep.ntstatus = T4N_NERR_USER_NOT_FOUND.cast_signed()
+            port_wave_abi.WAVE_HOST_NOT_FOUND
+        }
+        28u64 => { // sam_replica_source -> computer_name (or empty for standalone workstation)
+            wave_write_host_str(req, mut rep, "")
+        }
+        _ => port_wave_abi.WAVE_HOST_UNAVAILABLE
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Persistent per-runner `mstask` AT job store (`0x1004:31..=34`)
+// ---------------------------------------------------------------------------
+
+priv struct T4nAtJob {
+    id: u32
+    job_time: u64
+    dom: u32
+    dow: u8
+    flags: u8
+    command: str
+}
+
+priv fn t4n_at_load(dh: u64) -> (u32, Vec<T4nAtJob>) needs { port_guest_mem.GuestMemSys } {
+    let jobs: Vec<T4nAtJob> = []
+    let .Some((_, _, raw)) = t4n_store_get(dh, T4N_KEY_MSTASK) else { return (1u32, move jobs) }
+    let sl = raw.view_of()
+    let next_id = wave_rd_u32_le(sl, 0u64) ?? 1u32
+    if next_id == 0u32 { next_id = 1u32 }
+    let cnt = (wave_rd_u32_le(sl, 4u64) ?? 0u32).to_u64()
+    let off: u64 = 8u64
+    for _ in 0u64..cnt {
+        if off + 18u64 > sl.len() { break }
+        let .Some(id) = wave_rd_u32_le(sl, off) else { break }
+        let .Some(jt) = wave_rd_u64_le(sl, off + 4u64) else { break }
+        let .Some(dom) = wave_rd_u32_le(sl, off + 12u64) else { break }
+        let dow = sl[off + 16u64]
+        let flags = sl[off + 17u64]
+        off += 18u64
+        let .Some(cmd) = t4n_rd_str_lp(sl, mut off) else { break }
+        jobs.push(T4nAtJob { id, job_time: jt, dom, dow, flags, command: cmd })
+    }
+    (next_id, move jobs)
+}
+
+priv fn t4n_at_push_one(mut b: std.bytes.Bytes, j: T4nAtJob) {
+    b.push_u32_le(j.id)
+    b.push_u64_le(j.job_time)
+    b.push_u32_le(j.dom)
+    b.push_byte(j.dow)
+    b.push_byte(j.flags)
+    t4n_push_str_lp(mut b, j.command)
+}
+
+priv fn t4n_at_save(dh: u64, next_id: u32, jobs: [T4nAtJob]) needs { port_guest_mem.GuestMemSys } {
+    let b = std.bytes.Bytes.new()
+    b.push_u32_le(next_id)
+    b.push_u32_le(u32_lo(jobs.len()))
+    for i in 0u64..jobs.len() { t4n_at_push_one(mut b, jobs[i]) }
+    let _ = t4n_store_set(dh, T4N_KEY_MSTASK, next_id.to_u64(), 0u64, std.bytes.Bytes.into_vec(move b))
+}
+
+priv fn wave_t4_net_sec_op(
+    ctx: WaveHostCtx,
+    req: port_wave_abi.WaveHostReq,
+    mut rep: port_wave_abi.WaveHostRep,
+) -> i32 needs { RunnerHostServices, RunnerNetMibFfi } {
+    let dh = shard_table_direct_handle(ctx.shards)
+    let s = req.subop
+    if s >= 10u64 && s <= 28u64 {
+        return t4n_sam_op(ctx, dh, req, mut rep)
+    }
+    if s == 30u64 { // guest_service_bits (OR of registered service bits)
+        let bits = if t4n_store_get(dh, T4N_KEY_SVC_BITS) is .Some((v, _, _)) { u32_lo(v) } else { 0u32 }
+        rep.r0 = bits.to_u64()
+        return port_wave_abi.WAVE_HOST_OK
+    }
+    match s {
+        31u64 => { // mstask_job_add(job_time=a0, dom=a1, dow=a2, flags=a3, in=command)
+            let .Some(cmd) = wave_read_utf8(req, 4096u64) else { return port_wave_abi.WAVE_HOST_INVALID_ARG }
+            let (next_id, jobs) = t4n_at_load(dh)
+            if jobs.len() >= 1024u64 {
+                rep.ntstatus = 8i32
+                return port_wave_abi.WAVE_HOST_NOT_SUPPORTED
+            }
+            let id = next_id
+            jobs.push(T4nAtJob {
+                id, job_time: req.a0, dom: u32_lo(req.a1),
+                dow: (req.a2 & 0xFFu64).to_u8(), flags: (req.a3 & 0xFFu64).to_u8(), command: cmd,
+            })
+            t4n_at_save(dh, next_id + 1u32, jobs.view_of())
+            rep.r0 = id.to_u64()
+            port_wave_abi.WAVE_HOST_OK
+        }
+        32u64 => { // mstask_job_del(first=a0, last=a1)
+            let first = u32_lo(req.a0)
+            let last = u32_lo(req.a1)
+            if first > last {
+                rep.ntstatus = T4N_ERR_INVALID_PARAMETER.cast_signed()
+                return port_wave_abi.WAVE_HOST_INVALID_ARG
+            }
+            let (next_id, jobs) = t4n_at_load(dh)
+            let kept: Vec<T4nAtJob> = []
+            let removed: u32 = 0u32
+            for i in 0u64..jobs.len() {
+                if jobs[i].id >= first && jobs[i].id <= last {
+                    removed += 1u32
+                } else {
+                    kept.push(T4nAtJob {
+                        id: jobs[i].id, job_time: jobs[i].job_time, dom: jobs[i].dom,
+                        dow: jobs[i].dow, flags: jobs[i].flags, command: jobs[i].command.clone(),
+                    })
+                }
+            }
+            if removed == 0u32 {
+                rep.ntstatus = T4N_APE_AT_ID_NOT_FOUND.cast_signed()
+                return port_wave_abi.WAVE_HOST_NOT_FOUND
+            }
+            t4n_at_save(dh, next_id, kept.view_of())
+            rep.r0 = removed.to_u64()
+            port_wave_abi.WAVE_HOST_OK
+        }
+        33u64 => { // mstask_job_get_info(id=a0)
+            let id = u32_lo(req.a0)
+            let (_, jobs) = t4n_at_load(dh)
+            for i in 0u64..jobs.len() {
+                if jobs[i].id == id {
+                    let b = std.bytes.Bytes.new()
+                    t4n_at_push_one(mut b, jobs[i])
+                    return wave_write_host_bytes(req, mut rep, b.view_of())
+                }
+            }
+            rep.ntstatus = T4N_APE_AT_ID_NOT_FOUND.cast_signed()
+            port_wave_abi.WAVE_HOST_NOT_FOUND
+        }
+        34u64 => { // mstask_job_enum -> [u32 cnt][jobs...]
+            let (_, jobs) = t4n_at_load(dh)
+            let b = std.bytes.Bytes.new()
+            b.push_u32_le(u32_lo(jobs.len()))
+            for i in 0u64..jobs.len() { t4n_at_push_one(mut b, jobs[i]) }
+            wave_write_host_bytes(req, mut rep, b.view_of())
+        }
+        _ => port_wave_abi.WAVE_HOST_UNAVAILABLE
+    }
+}
+
+// ---------------------------------------------------------------------------
+// `0x1109:50..=55` `libcurl` bridge via `win32_net.NetAppleFfi` (for `W25-2B`)
+// ---------------------------------------------------------------------------
+
+priv fn t4n_curl_exec_one(
+    h: RunnerHandle,
+    req: port_wave_abi.WaveHostReq,
+    mut rep: port_wave_abi.WaveHostRep,
+) -> Option<Vec<u8>> needs { RunnerHostServices } {
+    if !with_meta(h, { mut m => m.net_online }) {
+        rep.ntstatus = win32_net.NET_FFI_ERR_CANNOT_CONNECT
+        return .None
+    }
+    let .Some(raw) = t4n_read_in(req, WAVE_MAX_CRYPTO_IO) else { return .None }
+    let off: u64 = 0u64
+    let .Some(method) = wave_rd_lp(raw.view_of(), mut off) else { return .None }
+    let .Some(url) = wave_rd_lp(raw.view_of(), mut off) else { return .None }
+    let .Some(hdrs) = wave_rd_lp(raw.view_of(), mut off) else { return .None }
+    let body = wave_rd_rest(raw.view_of(), off)
+    if method.is_empty() || url.is_empty() { return .None }
+    let opts = win32_net.NetHttpOpts {
+        timeout_ms: u32_lo(req.a0)
+        max_body_bytes: u32_lo(req.a1)
+        redirect_policy: u32_lo(req.a2)
+        tls_ignore_flags: u32_lo(req.a3)
+    }
+    let dummy: [u8; 1] = [0u8]
+    let hs: [u8] = if hdrs.is_empty() { dummy } else { hdrs.view_of() }
+    let bs: [u8] = if body.is_empty() { dummy } else { body.view_of() }
+    let meta = win32_net.NetHttpMeta.default()
+    let rc = win32_net.NetAppleFfi.http_request(
+        method.view_of(), u32_lo(method.len()),
+        url.view_of(), u32_lo(url.len()),
+        hs, u32_lo(hdrs.len()),
+        bs, u32_lo(body.len()),
+        opts, mut meta,
+    )
+    rep.ntstatus = rc
+    if rc != win32_net.NET_FFI_OK { return .None }
+    let ubuf = Vec.zeroed_u8(std.num.max(meta.url_len.to_u64(), 1u64))
+    let hbuf = Vec.zeroed_u8(std.num.max(meta.headers_len.to_u64(), 1u64))
+    let bbuf = Vec.zeroed_u8(std.num.max(meta.body_len.to_u64(), 1u64))
+    let crc = win32_net.NetAppleFfi.http_copy(
+        meta.resp_id,
+        mut ubuf.view_of_mut(), meta.url_len,
+        mut hbuf.view_of_mut(), meta.headers_len,
+        mut bbuf.view_of_mut(), meta.body_len,
+    )
+    let _ = win32_net.NetAppleFfi.http_free(meta.resp_id)
+    if crc != win32_net.NET_FFI_OK {
+        rep.ntstatus = crc
+        return .None
+    }
+    let out = std.bytes.Bytes.new()
+    out.push_u32_le(meta.status_code)
+    wave_push_lp(mut out, ubuf.view_of()[0u64..meta.url_len.to_u64()])
+    wave_push_lp(mut out, hbuf.view_of()[0u64..meta.headers_len.to_u64()])
+    wave_push_lp(mut out, bbuf.view_of()[0u64..meta.body_len.to_u64()])
+    .Some(std.bytes.Bytes.into_vec(move out))
+}
+
+priv fn wave_t4_net_curl_op(
+    ctx: WaveHostCtx,
+    dh: u64,
+    req: port_wave_abi.WaveHostReq,
+    mut rep: port_wave_abi.WaveHostRep,
+) -> i32 needs { RunnerHostServices } {
+    match req.subop {
+        50u64 => { // curl_execute_sync
+            let .Some(blob) = t4n_curl_exec_one(ctx.h, req, mut rep) else {
+                return port_wave_abi.WAVE_HOST_ACCESS_DENIED
+            }
+            wave_write_host_bytes(req, mut rep, blob.view_of())
+        }
+        51u64 => { // curl_async_start -> executes via NetAppleFfi and stores completed payload under id
+            let .Some(blob) = t4n_curl_exec_one(ctx.h, req, mut rep) else {
+                return port_wave_abi.WAVE_HOST_ACCESS_DENIED
+            }
+            let cur = if t4n_store_get(dh, T4N_KEY_CURL_ASYNC) is .Some((v, _, _)) { v } else { 1u64 }
+            let _ = t4n_store_set(dh, T4N_KEY_CURL_ASYNC, cur + 1u64, 0u64, [])
+            let tkey = "w25:net:curl:$cur"
+            let _ = t4n_store_set(dh, tkey, cur, 1u64, move blob)
+            rep.r0 = cur
+            port_wave_abi.WAVE_HOST_OK
+        }
+        52u64 => { // curl_async_poll(transfer_id=a0)
+            let tid = req.a0
+            let tkey = "w25:net:curl:$tid"
+            let .Some((_, f, blob)) = t4n_store_get(dh, tkey) else {
+                return port_wave_abi.WAVE_HOST_NOT_FOUND
+            }
+            if f == 0u64 { return port_wave_abi.WAVE_HOST_NOT_FOUND }
+            let rc = wave_write_host_bytes(req, mut rep, blob.view_of())
+            if rc == port_wave_abi.WAVE_HOST_OK {
+                let _ = t4n_store_set(dh, tkey, 0u64, 0u64, [])
+            }
+            rc
+        }
+        53u64 => { // curl_async_cancel(transfer_id=a0)
+            let tid = req.a0
+            let tkey = "w25:net:curl:$tid"
+            let _ = t4n_store_set(dh, tkey, 0u64, 0u64, [])
+            port_wave_abi.WAVE_HOST_OK
+        }
+        54u64 => { // curl_async_wait(in=[u64 tids...]) -> r0=1 if any ready
+            let .Some(raw) = t4n_read_in(req, 4096u64) else { return port_wave_abi.WAVE_HOST_INVALID_ARG }
+            let sl = raw.view_of()
+            let cnt = sl.len() / 8u64
+            let ready = for i in 0u64..cnt {
+                let tid = wave_rd_u64_le(sl, i * 8u64) ?? 0u64
+                if tid != 0u64 {
+                    let tkey = "w25:net:curl:$tid"
+                    if t4n_store_get(dh, tkey) is .Some((_, f, _)) && f != 0u64 { break true }
+                }
+            } else { false }
+            rep.r0 = if ready { 1u64 } else { 0u64 }
+            port_wave_abi.WAVE_HOST_OK
+        }
+        55u64 => { // curl_version_caps -> r0 = feature mask (IPV6=1 | SSL=4 | LIBZ=8 | HTTPS_PROXY=2097152), r1 = abi
+            let abi = win32_net.NetAppleFfi.abi_version()
+            rep.r0 = (1u64 | 4u64 | 8u64)
+            rep.r1 = abi.to_u64()
+            wave_write_host_str(req, mut rep, "SecureTransport/NSURLSession")
+        }
+        _ => port_wave_abi.WAVE_HOST_UNAVAILABLE
+    }
+}

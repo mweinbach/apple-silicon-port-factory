@@ -132,8 +132,8 @@ priv layer WaveWininetExtHost(
     }
     fn set_event(handle: u64) -> bool { nb_event_set(handle) }
 
-    fn set_last_response_info(_code: u32, _text: Option<str>) {}
-    fn wpp_autodial_callback(_opcode: u32, _param: u64) {}
+    fn set_last_response_info(code: u32, text: Option<str>) { nb_w25_set_last_response_info(code, text) }
+    fn wpp_autodial_callback(opcode: u32, param: u64) { nb_w25_wpp_autodial_callback(opcode, param) }
 
     fn url_canonicalize(url_va: u64, out_va: u64, len_va: u64, flags: u32, wide: bool) -> win32_wininet_ext.HostI32Result {
         let sym = if wide { "UrlCanonicalizeW" } else { "UrlCanonicalizeA" }
@@ -197,13 +197,19 @@ priv layer WaveWininetExtHost(
         if rc != port_wave_abi.WAVE_HOST_OK { return .Unavailable }
         if rep.r0 != 0u64 { .Handled(0u32) } else { .Handled(if rep.win32_err == 0u32 { NB_ERR_INVALID_HANDLE } else { rep.win32_err }) }
     }
-    fn seek_internet_response(_r: u64, _dl: i32, _hh: bool, _dh: i32, _m: u32) -> win32_wininet_ext.HostU64Result { .Unavailable }
-    fn set_wininet_callback(_h: u64, _cb: u64, _w: bool) -> win32_wininet_ext.HostCallbackResult { .Unavailable }
+    fn seek_internet_response(r: u64, dl: i32, hh: bool, dh: i32, m: u32) -> win32_wininet_ext.HostU64Result {
+        nb_w25_seek_internet_response(r, dl, hh, dh, m)
+    }
+    fn set_wininet_callback(h: u64, cb: u64, w: bool) -> win32_wininet_ext.HostCallbackResult {
+        nb_w25_set_wininet_callback(h, cb, w)
+    }
     fn request_status(handle: u64) -> win32_wininet_ext.HostRequestStatus { nb_wininet_request_status(handle) }
     fn session_policy(session: u64) -> win32_wininet_ext.HostSessionPolicy { nb_wininet_session_policy(sh, session) }
-    fn request_cache_lease_id(_r: u64) -> win32_wininet_ext.HostU64Result { .Unavailable }
-    fn stage_request(_r: u64, _hh: bool, _hdr: str, _b: u64, _bl: u32, _tl: u32, _c: u64) -> win32_wininet_ext.HostUnitResult { .Unavailable }
-    fn end_request(_r: u64) -> win32_wininet_ext.HostUnitResult { .Unavailable }
+    fn request_cache_lease_id(r: u64) -> win32_wininet_ext.HostU64Result { nb_w25_request_cache_lease_id(r) }
+    fn stage_request(r: u64, hh: bool, hdr: str, b: u64, bl: u32, tl: u32, c: u64) -> win32_wininet_ext.HostUnitResult {
+        nb_w25_stage_request(r, hh, hdr, b, bl, tl, c)
+    }
+    fn end_request(r: u64) -> win32_wininet_ext.HostUnitResult { nb_w25_end_request(r) }
     fn get_proxy_bypass() -> win32_wininet_ext.HostOptStrResult { nb_wininet_proxy_bypass(sh) }
     fn require_direct_wininet() -> win32_wininet_ext.HostUnitResult { nb_wininet_require_direct(sh) }
     fn refresh_wininet_settings() -> win32_wininet_ext.HostUnitResult { nb_wininet_refresh_settings(sh) }
@@ -251,7 +257,7 @@ priv layer WaveWininetExtHost(
         .Handled(r != 0u64)
     }
 
-    fn peer_certificates(_url: str) -> win32_wininet_ext.HostCertChainResult { .Unavailable }
+    fn peer_certificates(url: str) -> win32_wininet_ext.HostCertChainResult { nb_w25_peer_certificates(url) }
     fn crypt_build_peer_chain(certs: [Vec<u8>]) -> win32_wininet_ext.HostU64Result {
         if certs.is_empty() || certs[0].is_empty() { return .Err(NB_ERR_INVALID_PARAMETER) }
         let leaf_va = nb_stage_bytes(certs[0].view_of())
@@ -708,10 +714,10 @@ priv layer WaveWinHttpExtHost(
         }
         .Ready { status_code, headers: move headers }
     }
-    fn take_request_upgrade(_request: u64) -> win32_winhttp_ext.HostUpgradeResult { .Unavailable }
+    fn take_request_upgrade(request: u64) -> win32_winhttp_ext.HostUpgradeResult { nb_w25_winhttp_take_upgrade(request) }
 
-    fn schedule_proxy_resolve(_h: u64, _c: u64, _host: str, _s: bool) -> win32_winhttp_ext.HostScheduleResult {
-        .Unavailable
+    fn schedule_proxy_resolve(h: u64, _c: u64, _host: str, _s: bool) -> win32_winhttp_ext.HostScheduleResult {
+        nb_w25_winhttp_schedule_proxy(h)
     }
     fn call_status_callback(target: u64, handle: u64, context: u64, status: u32, info_va: u64, info_len: u32) {
         let _ = nb_call_guest(target, [handle, context, status.to_u64(), info_va, info_len.to_u64()])
@@ -736,10 +742,10 @@ priv layer WaveWinHttpExtHost(
         let .Some(dig) = nb_sha1_20(joined.view_of()) else { return .Unavailable }
         .Ok(nb_base64_encode(dig.view_of()))
     }
-    fn ws_stream_read(_id: u64, _len: u64, _t: i32) -> win32_winhttp_ext.HostBytesResult { .Unavailable }
-    fn ws_stream_write(_id: u64, _data: [u8]) -> win32_winhttp_ext.HostU32Result { .Unavailable }
-    fn ws_stream_abort(_id: u64) {}
-    fn ws_stream_close(_id: u64) {}
+    fn ws_stream_read(id: u64, len: u64, t: i32) -> win32_winhttp_ext.HostBytesResult { nb_w25_ws_stream_read(id, len, t) }
+    fn ws_stream_write(id: u64, data: [u8]) -> win32_winhttp_ext.HostU32Result { nb_w25_ws_stream_write(id, data) }
+    fn ws_stream_abort(id: u64) { nb_w25_ws_stream_ctrl(14u64, id) }
+    fn ws_stream_close(id: u64) { nb_w25_ws_stream_ctrl(15u64, id) }
 }
 
 // ---------------------------------------------------------------------------

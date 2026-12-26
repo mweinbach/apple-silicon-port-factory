@@ -265,7 +265,7 @@ priv layer WaveNetApi32CoreHost(
     }
     fn reg_delete_value(hkey: u64, name: str) -> u32 { nb_reg_del_value(hkey, name) }
 
-    fn guest_service_bits() -> u32 { 0u32 }
+    fn guest_service_bits() -> u32 { nb_w25_guest_service_bits() }
     fn legacy_server_service_bits() -> u32 {
         sh.with { tbl =>
             match tbl.try_claim<Vec<win32_netapi32_b.NetApi32BState>>(SLOT_NETAPI32_B) {
@@ -299,23 +299,23 @@ priv layer WaveNetApi32CoreHost(
         nb_lo32(r)
     }
 
-    // SAM bridge: no SAM backend opcode in WaveHost v2 (honest ERROR_NOT_SUPPORTED).
-    fn sam_replica_source() -> str fails { win32_netapi32_core.HostErr } { fail win32_netapi32_core.HostErr.of(NB_ERR_NOT_SUPPORTED) }
-    fn sam_enum_users() -> Vec<win32_netapi32_core.HostSamRidName> fails { win32_netapi32_core.HostErr } { fail win32_netapi32_core.HostErr.of(NB_ERR_NOT_SUPPORTED) }
-    fn sam_enum_groups() -> Vec<win32_netapi32_core.HostSamGroup> fails { win32_netapi32_core.HostErr } { fail win32_netapi32_core.HostErr.of(NB_ERR_NOT_SUPPORTED) }
-    fn sam_enum_aliases(_builtin: bool) -> Vec<win32_netapi32_core.HostSamAlias> fails { win32_netapi32_core.HostErr } { fail win32_netapi32_core.HostErr.of(NB_ERR_NOT_SUPPORTED) }
-    fn sam_query_user(_rid: u32, _include_detail: bool) -> win32_netapi32_core.HostSamUser fails { win32_netapi32_core.HostErr } { fail win32_netapi32_core.HostErr.of(NB_ERR_NOT_SUPPORTED) }
-    fn sam_lookup_id(_builtin: bool, _rid: u32) -> win32_netapi32_core.HostSamRidName fails { win32_netapi32_core.HostErr } { fail win32_netapi32_core.HostErr.of(NB_ERR_NOT_SUPPORTED) }
-    fn sam_get_group_members(_group_rid: u32) -> Vec<win32_netapi32_core.HostSamGroupMembership> fails { win32_netapi32_core.HostErr } { fail win32_netapi32_core.HostErr.of(NB_ERR_NOT_SUPPORTED) }
-    fn sam_get_user_groups(_user_rid: u32) -> Vec<win32_netapi32_core.HostSamGroupMembership> fails { win32_netapi32_core.HostErr } { fail win32_netapi32_core.HostErr.of(NB_ERR_NOT_SUPPORTED) }
-    fn sam_get_alias_membership(_builtin: bool, _sids: [Vec<u8>]) -> Vec<u32> fails { win32_netapi32_core.HostErr } { fail win32_netapi32_core.HostErr.of(NB_ERR_NOT_SUPPORTED) }
-    fn sam_get_alias_members(_builtin: bool, _alias_rid: u32) -> Vec<Vec<u8>> fails { win32_netapi32_core.HostErr } { fail win32_netapi32_core.HostErr.of(NB_ERR_NOT_SUPPORTED) }
-    fn sam_create_group(_name: str, _comment: str) -> u32 fails { win32_netapi32_core.HostErr } { fail win32_netapi32_core.HostErr.of(NB_ERR_NOT_SUPPORTED) }
-    fn sam_set_group_name(_group_rid: u32, _name: str) fails { win32_netapi32_core.HostErr } { fail win32_netapi32_core.HostErr.of(NB_ERR_NOT_SUPPORTED) }
-    fn sam_set_group_comment(_group_rid: u32, _comment: str) fails { win32_netapi32_core.HostErr } { fail win32_netapi32_core.HostErr.of(NB_ERR_NOT_SUPPORTED) }
-    fn sam_delete_group(_group_rid: u32) fails { win32_netapi32_core.HostErr } { fail win32_netapi32_core.HostErr.of(NB_ERR_NOT_SUPPORTED) }
-    fn sam_add_member_to_group(_group_rid: u32, _user_rid: u32, _attrs: u32) fails { win32_netapi32_core.HostErr } { fail win32_netapi32_core.HostErr.of(NB_ERR_NOT_SUPPORTED) }
-    fn sam_remove_member_from_group(_group_rid: u32, _user_rid: u32) fails { win32_netapi32_core.HostErr } { fail win32_netapi32_core.HostErr.of(NB_ERR_NOT_SUPPORTED) }
+    // SAM bridge (`0x1004` subops `13..=28`, persistent per-runner store).
+    fn sam_replica_source() -> str fails { win32_netapi32_core.HostErr } { nb_w25_sam_replica_source()? }
+    fn sam_enum_users() -> Vec<win32_netapi32_core.HostSamRidName> fails { win32_netapi32_core.HostErr } { nb_w25_sam_enum_users()? }
+    fn sam_enum_groups() -> Vec<win32_netapi32_core.HostSamGroup> fails { win32_netapi32_core.HostErr } { nb_w25_sam_enum_groups()? }
+    fn sam_enum_aliases(builtin: bool) -> Vec<win32_netapi32_core.HostSamAlias> fails { win32_netapi32_core.HostErr } { nb_w25_sam_enum_aliases(builtin)? }
+    fn sam_query_user(rid: u32, include_detail: bool) -> win32_netapi32_core.HostSamUser fails { win32_netapi32_core.HostErr } { nb_w25_sam_query_user(rid, include_detail)? }
+    fn sam_lookup_id(builtin: bool, rid: u32) -> win32_netapi32_core.HostSamRidName fails { win32_netapi32_core.HostErr } { nb_w25_sam_lookup_id(builtin, rid)? }
+    fn sam_get_group_members(group_rid: u32) -> Vec<win32_netapi32_core.HostSamGroupMembership> fails { win32_netapi32_core.HostErr } { nb_w25_sam_memberships(17u64, group_rid)? }
+    fn sam_get_user_groups(user_rid: u32) -> Vec<win32_netapi32_core.HostSamGroupMembership> fails { win32_netapi32_core.HostErr } { nb_w25_sam_memberships(26u64, user_rid)? }
+    fn sam_get_alias_membership(builtin: bool, sids: [Vec<u8>]) -> Vec<u32> fails { win32_netapi32_core.HostErr } { nb_w25_sam_get_alias_membership(builtin, sids)? }
+    fn sam_get_alias_members(builtin: bool, alias_rid: u32) -> Vec<Vec<u8>> fails { win32_netapi32_core.HostErr } { nb_w25_sam_get_alias_members(builtin, alias_rid)? }
+    fn sam_create_group(name: str, comment: str) -> u32 fails { win32_netapi32_core.HostErr } { nb_w25_sam_create_group(name, comment)? }
+    fn sam_set_group_name(group_rid: u32, name: str) fails { win32_netapi32_core.HostErr } { nb_w25_sam_set_group_str(21u64, group_rid, name)? }
+    fn sam_set_group_comment(group_rid: u32, comment: str) fails { win32_netapi32_core.HostErr } { nb_w25_sam_set_group_str(22u64, group_rid, comment)? }
+    fn sam_delete_group(group_rid: u32) fails { win32_netapi32_core.HostErr } { nb_w25_sam_unit_op(23u64, group_rid.to_u64(), 0u64, 0u64)? }
+    fn sam_add_member_to_group(group_rid: u32, user_rid: u32, attrs: u32) fails { win32_netapi32_core.HostErr } { nb_w25_sam_unit_op(24u64, group_rid.to_u64(), user_rid.to_u64(), attrs.to_u64())? }
+    fn sam_remove_member_from_group(group_rid: u32, user_rid: u32) fails { win32_netapi32_core.HostErr } { nb_w25_sam_unit_op(25u64, group_rid.to_u64(), user_rid.to_u64(), 0u64)? }
 
     fn get_file_security(path_va: u64, info: u32) -> Vec<u8> fails { win32_netapi32_core.HostErr } {
         let need_va = nb_scratch_alloc(8u64)
@@ -376,18 +376,18 @@ priv layer WaveNetApi32CoreHost(
         nb_ntstatus_to_dos(status) ?? NB_ERR_MR_MID_NOT_FOUND
     }
 
-    // AT scheduler (`mstask`): no backend opcode in WaveHost v2.
+    // AT scheduler (`mstask`, `0x1004` subops `31..=34`, persistent per-runner store).
     fn mstask_job_add(
-        _job_time: u64, _days_of_month: u32, _days_of_week: u8, _flags: u8, _command: str,
+        job_time: u64, days_of_month: u32, days_of_week: u8, flags: u8, command: str,
     ) -> u32 fails { win32_netapi32_core.HostErr } {
-        fail win32_netapi32_core.HostErr.of(NB_ERR_NOT_SUPPORTED)
+        nb_w25_mstask_add(job_time, days_of_month, days_of_week, flags, command)?
     }
-    fn mstask_job_del(_first: u32, _last: u32) -> u32 { NB_ERR_NOT_SUPPORTED }
-    fn mstask_job_get_info(_id: u32) -> win32_netapi32_core.HostAtJob fails { win32_netapi32_core.HostErr } {
-        fail win32_netapi32_core.HostErr.of(NB_ERR_NOT_SUPPORTED)
+    fn mstask_job_del(first: u32, last: u32) -> u32 { nb_w25_mstask_del(first, last) }
+    fn mstask_job_get_info(id: u32) -> win32_netapi32_core.HostAtJob fails { win32_netapi32_core.HostErr } {
+        nb_w25_mstask_get_info(id)?
     }
     fn mstask_job_enum() -> Vec<win32_netapi32_core.HostAtJob> fails { win32_netapi32_core.HostErr } {
-        fail win32_netapi32_core.HostErr.of(NB_ERR_NOT_SUPPORTED)
+        nb_w25_mstask_enum()?
     }
 
     fn use_add(local: str, remote: str, assignment: u32, user: Option<str>) -> u32 {
@@ -678,10 +678,10 @@ priv layer WaveNetApi32BHost(
         if rep.r0 == 0u64 { .Err(if rep.win32_err == 0u32 { NB_ERR_INVALID_HANDLE } else { rep.win32_err }) } else { .Ok(()) }
     }
 
-    // SAM bridge: no backend opcode in WaveHost v2.
-    fn sam_user_exists(_name: str) -> bool { false }
-    fn sam_group_exists(_name: str) -> bool { false }
-    fn sam_user_groups(_name: str) -> Vec<str> { [] }
+    // SAM bridge (`0x1004` subops `10..=12`, persistent per-runner store).
+    fn sam_user_exists(name: str) -> bool { nb_w25_sam_exists(11u64, name) }
+    fn sam_group_exists(name: str) -> bool { nb_w25_sam_exists(10u64, name) }
+    fn sam_user_groups(name: str) -> Vec<str> { nb_w25_sam_user_groups_names(name) }
     fn browser_server_enum(
         server: Option<str>,
         transport: Option<str>,

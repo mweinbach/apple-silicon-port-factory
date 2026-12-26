@@ -1,0 +1,379 @@
+// SPDX-License-Identifier: MIT OR Apache-2.0
+/// Wave 25 (`W25-1D`) `WaveHost` v2 helpers for `WaveNetApi32BHost` (`0x5C`)
+/// and `WaveNetApi32CoreHost` (`0x5B`) routed over `WAVE_OP_SEC_SID_ACCOUNT`
+/// (`0x1004` subops `10..=28`, `30..=34`).
+namespace win32_shard_net
+
+priv fn nb_w25_sam_exists(subop: u64, name: str) -> bool needs {
+    port_guest_mem.GuestMemSys,
+    port_wave_abi.WaveHostSys,
+} {
+    let raw = std.bytes.of_str(name)
+    let (rc, rep, _) = w25_call_bufs_grow(port_wave_abi.WAVE_OP_SEC_SID_ACCOUNT, subop, 0u64, 0u64, 0u64, 0u64, raw.view_of(), 0u64)
+    rc == port_wave_abi.WAVE_HOST_OK && rep.r0 != 0u64
+}
+
+priv fn nb_w25_sam_user_groups_names(name: str) -> Vec<str> needs {
+    port_guest_mem.GuestMemSys,
+    port_wave_abi.WaveHostSys,
+} {
+    let raw = std.bytes.of_str(name)
+    let (rc, rep, buf) = w25_call_bufs_grow(port_wave_abi.WAVE_OP_SEC_SID_ACCOUNT, 12u64, 0u64, 0u64, 0u64, 0u64, raw.view_of(), 512u64)
+    if rc != port_wave_abi.WAVE_HOST_OK { return [] }
+    let sl = buf.view_of()[0u64..std.num.min(rep.out_len.to_u64(), buf.len())]
+    let cnt = (w25_rd_u32(sl, 0u64) ?? 0u32).to_u64()
+    let off: u64 = 4u64
+    let out: Vec<str> = Vec.with_capacity(cnt)
+    for _ in 0u64..cnt {
+        let .Some(s) = w25_rd_str(sl, mut off) else { break }
+        out.push(s)
+    }
+    move out
+}
+
+priv fn nb_w25_guest_service_bits() -> u32 needs {
+    port_guest_mem.GuestMemSys,
+    port_wave_abi.WaveHostSys,
+} {
+    let rep = port_wave_abi.WaveHostRep.zero()
+    let rc = nb_op(port_wave_abi.WAVE_OP_SEC_SID_ACCOUNT, 30u64, 0u64, 0u64, 0u64, 0u64, mut rep)
+    if rc == port_wave_abi.WAVE_HOST_OK { nb_lo32(rep.r0) } else { 0u32 }
+}
+
+priv fn nb_w25_sam_replica_source() -> str needs {
+    port_guest_mem.GuestMemSys,
+    port_wave_abi.WaveHostSys,
+} fails { win32_netapi32_core.HostErr } {
+    let empty: [u8; 0] = []
+    let (rc, rep, buf) = w25_call_bufs_grow(port_wave_abi.WAVE_OP_SEC_SID_ACCOUNT, 28u64, 0u64, 0u64, 0u64, 0u64, empty, 256u64)
+    if rc != port_wave_abi.WAVE_HOST_OK {
+        fail win32_netapi32_core.HostErr.of(w25_aux_err(rc, rep, NB_ERR_NOT_SUPPORTED))
+    }
+    let n = std.num.min(rep.out_len.to_u64(), buf.len())
+    std.text.from_utf8_lossy(buf.view_of()[0u64..n])
+}
+
+priv fn nb_w25_sam_enum_users() -> Vec<win32_netapi32_core.HostSamRidName> needs {
+    port_guest_mem.GuestMemSys,
+    port_wave_abi.WaveHostSys,
+} fails { win32_netapi32_core.HostErr } {
+    let empty: [u8; 0] = []
+    let (rc, rep, buf) = w25_call_bufs_grow(port_wave_abi.WAVE_OP_SEC_SID_ACCOUNT, 13u64, 0u64, 0u64, 0u64, 0u64, empty, 1024u64)
+    if rc != port_wave_abi.WAVE_HOST_OK {
+        fail win32_netapi32_core.HostErr.of(w25_aux_err(rc, rep, NB_ERR_NOT_SUPPORTED))
+    }
+    let sl = buf.view_of()[0u64..std.num.min(rep.out_len.to_u64(), buf.len())]
+    let cnt = (w25_rd_u32(sl, 0u64) ?? 0u32).to_u64()
+    let off: u64 = 4u64
+    let out: Vec<win32_netapi32_core.HostSamRidName> = Vec.with_capacity(cnt)
+    for _ in 0u64..cnt {
+        let .Some(rid) = w25_rd_u32(sl, off) else { break }
+        let .Some(sid_type) = w25_rd_u32(sl, off + 4u64) else { break }
+        off += 8u64
+        let .Some(name) = w25_rd_str(sl, mut off) else { break }
+        out.push(win32_netapi32_core.HostSamRidName { rid, name, sid_type })
+    }
+    move out
+}
+
+priv fn nb_w25_sam_enum_groups() -> Vec<win32_netapi32_core.HostSamGroup> needs {
+    port_guest_mem.GuestMemSys,
+    port_wave_abi.WaveHostSys,
+} fails { win32_netapi32_core.HostErr } {
+    let empty: [u8; 0] = []
+    let (rc, rep, buf) = w25_call_bufs_grow(port_wave_abi.WAVE_OP_SEC_SID_ACCOUNT, 14u64, 0u64, 0u64, 0u64, 0u64, empty, 1024u64)
+    if rc != port_wave_abi.WAVE_HOST_OK {
+        fail win32_netapi32_core.HostErr.of(w25_aux_err(rc, rep, NB_ERR_NOT_SUPPORTED))
+    }
+    let sl = buf.view_of()[0u64..std.num.min(rep.out_len.to_u64(), buf.len())]
+    let cnt = (w25_rd_u32(sl, 0u64) ?? 0u32).to_u64()
+    let off: u64 = 4u64
+    let out: Vec<win32_netapi32_core.HostSamGroup> = Vec.with_capacity(cnt)
+    for _ in 0u64..cnt {
+        let .Some(rid) = w25_rd_u32(sl, off) else { break }
+        off += 4u64
+        let .Some(name) = w25_rd_str(sl, mut off) else { break }
+        let .Some(comment) = w25_rd_str(sl, mut off) else { break }
+        out.push(win32_netapi32_core.HostSamGroup { rid, name, comment })
+    }
+    move out
+}
+
+priv fn nb_w25_sam_enum_aliases(builtin: bool) -> Vec<win32_netapi32_core.HostSamAlias> needs {
+    port_guest_mem.GuestMemSys,
+    port_wave_abi.WaveHostSys,
+} fails { win32_netapi32_core.HostErr } {
+    let empty: [u8; 0] = []
+    let (rc, rep, buf) = w25_call_bufs_grow(
+        port_wave_abi.WAVE_OP_SEC_SID_ACCOUNT, 15u64, if builtin { 1u64 } else { 0u64 }, 0u64, 0u64, 0u64, empty, 1024u64,
+    )
+    if rc != port_wave_abi.WAVE_HOST_OK {
+        fail win32_netapi32_core.HostErr.of(w25_aux_err(rc, rep, NB_ERR_NOT_SUPPORTED))
+    }
+    let sl = buf.view_of()[0u64..std.num.min(rep.out_len.to_u64(), buf.len())]
+    let cnt = (w25_rd_u32(sl, 0u64) ?? 0u32).to_u64()
+    let off: u64 = 4u64
+    let out: Vec<win32_netapi32_core.HostSamAlias> = Vec.with_capacity(cnt)
+    for _ in 0u64..cnt {
+        let .Some(rid) = w25_rd_u32(sl, off) else { break }
+        off += 4u64
+        let .Some(name) = w25_rd_str(sl, mut off) else { break }
+        let .Some(comment) = w25_rd_str(sl, mut off) else { break }
+        out.push(win32_netapi32_core.HostSamAlias { rid, name, comment })
+    }
+    move out
+}
+
+priv fn nb_w25_sam_query_user(rid: u32, _include_detail: bool) -> win32_netapi32_core.HostSamUser needs {
+    port_guest_mem.GuestMemSys,
+    port_wave_abi.WaveHostSys,
+} fails { win32_netapi32_core.HostErr } {
+    let empty: [u8; 0] = []
+    let (rc, rep, buf) = w25_call_bufs_grow(
+        port_wave_abi.WAVE_OP_SEC_SID_ACCOUNT, 27u64, rid.to_u64(), 0u64, 0u64, 0u64, empty, 512u64,
+    )
+    if rc != port_wave_abi.WAVE_HOST_OK {
+        fail win32_netapi32_core.HostErr.of(w25_aux_err(rc, rep, NB_ERR_NOT_SUPPORTED))
+    }
+    let sl = buf.view_of()[0u64..std.num.min(rep.out_len.to_u64(), buf.len())]
+    let off: u64 = 4u64
+    let urid = w25_rd_u32(sl, 0u64) ?? rid
+    let name = w25_rd_str(sl, mut off) ?? ""
+    let full_name = w25_rd_str(sl, mut off) ?? ""
+    let admin_comment = w25_rd_str(sl, mut off) ?? ""
+    let user_comment = w25_rd_str(sl, mut off) ?? ""
+    let pg = w25_rd_u32(sl, off) ?? 513u32
+    let uac = w25_rd_u32(sl, off + 4u64) ?? 0x0210u32
+    off += 8u64
+    let home_dir = w25_rd_str(sl, mut off) ?? ""
+    let profile = w25_rd_str(sl, mut off) ?? ""
+    win32_netapi32_core.HostSamUser {
+        rid: urid, name, full_name, admin_comment, user_comment
+        primary_group_id: pg, user_account_control: uac
+        home_dir, home_drive: "", script_path: "", profile
+    }
+}
+
+priv fn nb_w25_sam_lookup_id(builtin: bool, rid: u32) -> win32_netapi32_core.HostSamRidName needs {
+    port_guest_mem.GuestMemSys,
+    port_wave_abi.WaveHostSys,
+} fails { win32_netapi32_core.HostErr } {
+    let empty: [u8; 0] = []
+    let (rc, rep, buf) = w25_call_bufs_grow(
+        port_wave_abi.WAVE_OP_SEC_SID_ACCOUNT, 16u64, if builtin { 1u64 } else { 0u64 }, rid.to_u64(), 0u64, 0u64, empty, 256u64,
+    )
+    if rc != port_wave_abi.WAVE_HOST_OK {
+        fail win32_netapi32_core.HostErr.of(w25_aux_err(rc, rep, NB_ERR_NOT_SUPPORTED))
+    }
+    let sl = buf.view_of()[0u64..std.num.min(rep.out_len.to_u64(), buf.len())]
+    let out_rid = w25_rd_u32(sl, 0u64) ?? rid
+    let sid_type = w25_rd_u32(sl, 4u64) ?? 8u32
+    let off: u64 = 8u64
+    let name = w25_rd_str(sl, mut off) ?? ""
+    win32_netapi32_core.HostSamRidName { rid: out_rid, name, sid_type }
+}
+
+priv fn nb_w25_sam_memberships(subop: u64, rid: u32) -> Vec<win32_netapi32_core.HostSamGroupMembership> needs {
+    port_guest_mem.GuestMemSys,
+    port_wave_abi.WaveHostSys,
+} fails { win32_netapi32_core.HostErr } {
+    let empty: [u8; 0] = []
+    let (rc, rep, buf) = w25_call_bufs_grow(
+        port_wave_abi.WAVE_OP_SEC_SID_ACCOUNT, subop, rid.to_u64(), 0u64, 0u64, 0u64, empty, 512u64,
+    )
+    if rc != port_wave_abi.WAVE_HOST_OK {
+        fail win32_netapi32_core.HostErr.of(w25_aux_err(rc, rep, NB_ERR_NOT_SUPPORTED))
+    }
+    let sl = buf.view_of()[0u64..std.num.min(rep.out_len.to_u64(), buf.len())]
+    let cnt = (w25_rd_u32(sl, 0u64) ?? 0u32).to_u64()
+    let out: Vec<win32_netapi32_core.HostSamGroupMembership> = Vec.with_capacity(cnt)
+    let off: u64 = 4u64
+    for _ in 0u64..cnt {
+        if off + 8u64 > sl.len() { break }
+        out.push(win32_netapi32_core.HostSamGroupMembership {
+            rid: w25_rd_u32(sl, off) ?? 0u32
+            attributes: w25_rd_u32(sl, off + 4u64) ?? 7u32
+        })
+        off += 8u64
+    }
+    move out
+}
+
+priv fn nb_w25_sam_get_alias_membership(builtin: bool, sids: [Vec<u8>]) -> Vec<u32> needs {
+    port_guest_mem.GuestMemSys,
+    port_wave_abi.WaveHostSys,
+} fails { win32_netapi32_core.HostErr } {
+    let b = std.bytes.Bytes.new()
+    b.push_u32_le(nb_lo32(sids.len()))
+    for i in 0u64..sids.len() {
+        b.push_u32_le(nb_lo32(sids[i].len()))
+        b.push_bytes(sids[i].view_of())
+    }
+    let (rc, rep, buf) = w25_call_bufs_grow(
+        port_wave_abi.WAVE_OP_SEC_SID_ACCOUNT, 18u64, if builtin { 1u64 } else { 0u64 }, 0u64, 0u64, 0u64, b.view_of(), 256u64,
+    )
+    if rc != port_wave_abi.WAVE_HOST_OK {
+        fail win32_netapi32_core.HostErr.of(w25_aux_err(rc, rep, NB_ERR_NOT_SUPPORTED))
+    }
+    let sl = buf.view_of()[0u64..std.num.min(rep.out_len.to_u64(), buf.len())]
+    let cnt = (w25_rd_u32(sl, 0u64) ?? 0u32).to_u64()
+    let out: Vec<u32> = Vec.with_capacity(cnt)
+    for i in 0u64..cnt {
+        let .Some(r) = w25_rd_u32(sl, 4u64 + i * 4u64) else { break }
+        out.push(r)
+    }
+    move out
+}
+
+priv fn nb_w25_sam_get_alias_members(builtin: bool, alias_rid: u32) -> Vec<Vec<u8>> needs {
+    port_guest_mem.GuestMemSys,
+    port_wave_abi.WaveHostSys,
+} fails { win32_netapi32_core.HostErr } {
+    let empty: [u8; 0] = []
+    let (rc, rep, buf) = w25_call_bufs_grow(
+        port_wave_abi.WAVE_OP_SEC_SID_ACCOUNT, 19u64, if builtin { 1u64 } else { 0u64 }, alias_rid.to_u64(), 0u64, 0u64, empty, 512u64,
+    )
+    if rc != port_wave_abi.WAVE_HOST_OK {
+        fail win32_netapi32_core.HostErr.of(w25_aux_err(rc, rep, NB_ERR_NOT_SUPPORTED))
+    }
+    let sl = buf.view_of()[0u64..std.num.min(rep.out_len.to_u64(), buf.len())]
+    let cnt = (w25_rd_u32(sl, 0u64) ?? 0u32).to_u64()
+    let off: u64 = 4u64
+    let out: Vec<Vec<u8>> = Vec.with_capacity(cnt)
+    for _ in 0u64..cnt {
+        let .Some(sd) = w25_rd_lp(sl, mut off) else { break }
+        out.push(move sd)
+    }
+    move out
+}
+
+priv fn nb_w25_sam_create_group(name: str, comment: str) -> u32 needs {
+    port_guest_mem.GuestMemSys,
+    port_wave_abi.WaveHostSys,
+} fails { win32_netapi32_core.HostErr } {
+    let b = std.bytes.Bytes.new()
+    w25_push_str(mut b, name)
+    w25_push_str(mut b, comment)
+    let (rc, rep, _) = w25_call_bufs_grow(port_wave_abi.WAVE_OP_SEC_SID_ACCOUNT, 20u64, 0u64, 0u64, 0u64, 0u64, b.view_of(), 0u64)
+    if rc != port_wave_abi.WAVE_HOST_OK {
+        fail win32_netapi32_core.HostErr.of(w25_aux_err(rc, rep, NB_ERR_NOT_SUPPORTED))
+    }
+    nb_lo32(rep.r0)
+}
+
+priv fn nb_w25_sam_set_group_str(subop: u64, group_rid: u32, text: str) needs {
+    port_guest_mem.GuestMemSys,
+    port_wave_abi.WaveHostSys,
+} fails { win32_netapi32_core.HostErr } {
+    let raw = std.bytes.of_str(text)
+    let (rc, rep, _) = w25_call_bufs_grow(
+        port_wave_abi.WAVE_OP_SEC_SID_ACCOUNT, subop, group_rid.to_u64(), 0u64, 0u64, 0u64, raw.view_of(), 0u64,
+    )
+    if rc != port_wave_abi.WAVE_HOST_OK {
+        fail win32_netapi32_core.HostErr.of(w25_aux_err(rc, rep, NB_ERR_NOT_SUPPORTED))
+    }
+}
+
+priv fn nb_w25_sam_unit_op(subop: u64, a0: u64, a1: u64, a2: u64) needs {
+    port_guest_mem.GuestMemSys,
+    port_wave_abi.WaveHostSys,
+} fails { win32_netapi32_core.HostErr } {
+    let rep = port_wave_abi.WaveHostRep.zero()
+    let rc = nb_op(port_wave_abi.WAVE_OP_SEC_SID_ACCOUNT, subop, a0, a1, a2, 0u64, mut rep)
+    if rc != port_wave_abi.WAVE_HOST_OK {
+        fail win32_netapi32_core.HostErr.of(w25_aux_err(rc, rep, NB_ERR_NOT_SUPPORTED))
+    }
+}
+
+// ---------------------------------------------------------------------------
+// `mstask` AT job store (`0x1004:31..=34`)
+// ---------------------------------------------------------------------------
+
+priv fn w25_rd_at_job(sl: [u8], mut off: u64) -> Option<win32_netapi32_core.HostAtJob> {
+    if off + 18u64 > sl.len() { return .None }
+    let .Some(job_id) = w25_rd_u32(sl, off) else { return .None }
+    let .Some(job_time) = w25_rd_u64(sl, off + 4u64) else { return .None }
+    let .Some(days_of_month) = w25_rd_u32(sl, off + 12u64) else { return .None }
+    let days_of_week = sl[off + 16u64]
+    let flags = sl[off + 17u64]
+    off += 18u64
+    let .Some(command) = w25_rd_str(sl, mut off) else { return .None }
+    .Some(win32_netapi32_core.HostAtJob { job_id, job_time, days_of_month, days_of_week, flags, command })
+}
+
+priv fn nb_w25_mstask_add(
+    job_time: u64,
+    days_of_month: u32,
+    days_of_week: u8,
+    flags: u8,
+    command: str,
+) -> u32 needs {
+    port_guest_mem.GuestMemSys,
+    port_wave_abi.WaveHostSys,
+} fails { win32_netapi32_core.HostErr } {
+    let raw = std.bytes.of_str(command)
+    let (rc, rep, _) = w25_call_bufs_grow(
+        port_wave_abi.WAVE_OP_SEC_SID_ACCOUNT,
+        31u64,
+        job_time,
+        days_of_month.to_u64(),
+        days_of_week.to_u64(),
+        flags.to_u64(),
+        raw.view_of(),
+        0u64,
+    )
+    if rc != port_wave_abi.WAVE_HOST_OK {
+        fail win32_netapi32_core.HostErr.of(w25_aux_err(rc, rep, NB_ERR_NOT_SUPPORTED))
+    }
+    nb_lo32(rep.r0)
+}
+
+priv fn nb_w25_mstask_del(first: u32, last: u32) -> u32 needs {
+    port_guest_mem.GuestMemSys,
+    port_wave_abi.WaveHostSys,
+} {
+    let rep = port_wave_abi.WaveHostRep.zero()
+    let rc = nb_op(port_wave_abi.WAVE_OP_SEC_SID_ACCOUNT, 32u64, first.to_u64(), last.to_u64(), 0u64, 0u64, mut rep)
+    w25_aux_err(rc, rep, NB_ERR_NOT_SUPPORTED)
+}
+
+priv fn nb_w25_mstask_get_info(id: u32) -> win32_netapi32_core.HostAtJob needs {
+    port_guest_mem.GuestMemSys,
+    port_wave_abi.WaveHostSys,
+} fails { win32_netapi32_core.HostErr } {
+    let empty: [u8; 0] = []
+    let (rc, rep, buf) = w25_call_bufs_grow(
+        port_wave_abi.WAVE_OP_SEC_SID_ACCOUNT, 33u64, id.to_u64(), 0u64, 0u64, 0u64, empty, 512u64,
+    )
+    if rc != port_wave_abi.WAVE_HOST_OK {
+        fail win32_netapi32_core.HostErr.of(w25_aux_err(rc, rep, NB_ERR_NOT_SUPPORTED))
+    }
+    let sl = buf.view_of()[0u64..std.num.min(rep.out_len.to_u64(), buf.len())]
+    let off: u64 = 0u64
+    let .Some(job) = w25_rd_at_job(sl, mut off) else {
+        fail win32_netapi32_core.HostErr.of(NB_ERR_NOT_SUPPORTED)
+    }
+    move job
+}
+
+priv fn nb_w25_mstask_enum() -> Vec<win32_netapi32_core.HostAtJob> needs {
+    port_guest_mem.GuestMemSys,
+    port_wave_abi.WaveHostSys,
+} fails { win32_netapi32_core.HostErr } {
+    let empty: [u8; 0] = []
+    let (rc, rep, buf) = w25_call_bufs_grow(
+        port_wave_abi.WAVE_OP_SEC_SID_ACCOUNT, 34u64, 0u64, 0u64, 0u64, 0u64, empty, 1024u64,
+    )
+    if rc != port_wave_abi.WAVE_HOST_OK {
+        fail win32_netapi32_core.HostErr.of(w25_aux_err(rc, rep, NB_ERR_NOT_SUPPORTED))
+    }
+    let sl = buf.view_of()[0u64..std.num.min(rep.out_len.to_u64(), buf.len())]
+    let cnt = (w25_rd_u32(sl, 0u64) ?? 0u32).to_u64()
+    let off: u64 = 4u64
+    let out: Vec<win32_netapi32_core.HostAtJob> = Vec.with_capacity(cnt)
+    for _ in 0u64..cnt {
+        let .Some(job) = w25_rd_at_job(sl, mut off) else { break }
+        out.push(move job)
+    }
+    move out
+}

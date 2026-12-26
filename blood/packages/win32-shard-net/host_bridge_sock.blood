@@ -241,8 +241,8 @@ priv layer WaveWinsockExtHost(
         .Some(move out)
     }
 
-    fn on_provider_config_changed() {}
-    fn on_post_routine_set(_routine: u64) {}
+    fn on_provider_config_changed() { nb_w25_ws2_on_provider_config_changed() }
+    fn on_post_routine_set(routine: u64) { nb_w25_ws2_on_post_routine_set(routine) }
     fn validate_event(h_event: u64) -> bool { nb_event_is_valid(h_event) }
     fn reset_event(h_event: u64) { nb_event_reset(h_event) }
     fn set_event(h_event: u64) { let _ = nb_event_set(h_event) }
@@ -250,9 +250,10 @@ priv layer WaveWinsockExtHost(
     fn post_iocp(h_port: u64, bytes: u32, key: u64, overlapped: u64, _status: u64) {
         let _ = nb_fwd(port_wave_abi.WAVE_OP_IOCP_OP, 1u64, [h_port, bytes.to_u64(), key, overlapped])
     }
-    // QueueUserAPC carries only 1 parameter; do not fabricate a 4-arg IO APC.
-    fn validate_apc_thread() -> Option<u64> { .None }
-    fn queue_io_apc(_tt: u64, _r: u64, _e: u32, _b: u32, _ov: u64, _res: u32) {}
+    fn validate_apc_thread() -> Option<u64> { nb_w25_ws2_validate_apc_thread() }
+    fn queue_io_apc(tt: u64, r: u64, e: u32, b: u32, ov: u64, res: u32) {
+        nb_w25_ws2_queue_io_apc(tt, r, e, b, ov, res)
+    }
 
     fn network_location_adapters() -> Option<Vec<win32_winsock_ext.NetworkLocationAdapter>> {
         let .Ok(raw) = nb_enumerate_adapters() else { return .None }
@@ -270,7 +271,7 @@ priv layer WaveWinsockExtHost(
         }
         .Some(move out)
     }
-    fn set_network_location_watch(_active: bool) -> bool { false }
+    fn set_network_location_watch(active: bool) -> bool { nb_w25_ws2_set_nla_watch(active) }
     fn enumerate_host_interfaces() -> Option<Vec<win32_winsock_ext.HostInterfaceInfo>> {
         let .Ok(raw) = nb_enumerate_adapters() else { return .None }
         let out: Vec<win32_winsock_ext.HostInterfaceInfo> = []
@@ -644,42 +645,58 @@ priv layer WaveIphlpapiExtHost: win32_iphlpapi_ext.IphlpapiExtHost needs {
         for a in raw { out.push(nb_adapter_to_iphlp_iface(a)) }
         .Ok(move out)
     }
-    fn read_ipv4_routes() -> Result<Vec<win32_iphlpapi_ext.HostRouteV4>, u32> { .Err(NB_ERR_NOT_SUPPORTED) }
+    fn read_ipv4_routes() -> Result<Vec<win32_iphlpapi_ext.HostRouteV4>, u32> { nb_w25_read_ipv4_routes() }
     fn read_netio_unicast(family: u16) -> Result<Vec<win32_iphlpapi_ext.NetioUnicast>, u32> {
         nb_read_netio_unicast(family)
     }
-    fn read_netio_neighbours(_family: u16) -> Result<Vec<win32_iphlpapi_ext.NetioNeighbour>, u32> { .Err(NB_ERR_NOT_SUPPORTED) }
-    fn read_netio_routes(_family: u16) -> Result<Vec<win32_iphlpapi_ext.NetioRoute>, u32> { .Err(NB_ERR_NOT_SUPPORTED) }
+    fn read_netio_neighbours(family: u16) -> Result<Vec<win32_iphlpapi_ext.NetioNeighbour>, u32> {
+        nb_w25_read_netio_neighbours(family)
+    }
+    fn read_netio_routes(family: u16) -> Result<Vec<win32_iphlpapi_ext.NetioRoute>, u32> {
+        nb_w25_read_netio_routes(family)
+    }
     fn read_netio_interfaces(family: u16) -> Result<Vec<win32_iphlpapi_ext.NetioInterface>, u32> {
         nb_read_netio_interfaces(family)
     }
-    fn read_anycast_v6() -> Result<Vec<win32_iphlpapi_ext.AnycastEntry>, u32> { .Err(NB_ERR_NOT_SUPPORTED) }
+    fn read_anycast_v6() -> Result<Vec<win32_iphlpapi_ext.AnycastEntry>, u32> { nb_w25_read_anycast_v6() }
     fn read_dns_servers_v4() -> Result<Vec<[u8; 4]>, u32> { nb_dns_servers_v4(0x64u64) }
-    fn guest_igmp_groups(_addr: [u8; 4]) -> Result<Vec<[u8; 4]>, u32> { .Err(NB_ERR_NOT_SUPPORTED) }
-    fn dhcp_lease(_if_index: u32, _renew: bool) -> u32 { NB_ERR_NOT_SUPPORTED }
+    fn guest_igmp_groups(addr: [u8; 4]) -> Result<Vec<[u8; 4]>, u32> { nb_w25_guest_igmp_groups(addr) }
+    fn dhcp_lease(if_index: u32, renew: bool) -> u32 { nb_w25_dhcp_lease(if_index, renew) }
 
-    fn read_icmp_stats(_family: u16) -> Result<win32_iphlpapi_ext.IcmpStatsRaw, u32> { .Err(NB_ERR_NOT_SUPPORTED) }
-    fn read_ip_stats(_family: u16) -> Result<win32_iphlpapi_ext.IpStatsRaw, u32> { .Err(NB_ERR_NOT_SUPPORTED) }
-    fn read_tcp_stats(_family: u16) -> Result<win32_iphlpapi_ext.TcpStatsRaw, u32> { .Err(NB_ERR_NOT_SUPPORTED) }
-    fn read_udp_stats(_family: u16) -> Result<win32_iphlpapi_ext.UdpStatsRaw, u32> { .Err(NB_ERR_NOT_SUPPORTED) }
-    fn read_tcp_endpoints(_table_kind: u32) -> Result<Vec<win32_iphlpapi_ext.TransportEndpoint>, u32> { .Err(NB_ERR_NOT_SUPPORTED) }
-    fn read_udp_endpoints() -> Result<Vec<win32_iphlpapi_ext.TransportEndpoint>, u32> { .Err(NB_ERR_NOT_SUPPORTED) }
-    fn tcp_observed_window(_key: win32_iphlpapi_ext.TcpConnKey, _enable: Option<bool>) -> Result<Option<[u8; 16]>, u32> { .Err(NB_ERR_NOT_SUPPORTED) }
-    fn tcp_abort_loopback(_key: win32_iphlpapi_ext.TcpConnKey) -> u32 { NB_ERR_NOT_SUPPORTED }
+    fn read_icmp_stats(family: u16) -> Result<win32_iphlpapi_ext.IcmpStatsRaw, u32> { nb_w25_read_icmp_stats(family) }
+    fn read_ip_stats(family: u16) -> Result<win32_iphlpapi_ext.IpStatsRaw, u32> { nb_w25_read_ip_stats(family) }
+    fn read_tcp_stats(family: u16) -> Result<win32_iphlpapi_ext.TcpStatsRaw, u32> { nb_w25_read_tcp_stats(family) }
+    fn read_udp_stats(family: u16) -> Result<win32_iphlpapi_ext.UdpStatsRaw, u32> { nb_w25_read_udp_stats(family) }
+    fn read_tcp_endpoints(table_kind: u32) -> Result<Vec<win32_iphlpapi_ext.TransportEndpoint>, u32> {
+        nb_w25_read_endpoints(10u64, table_kind.to_u64())
+    }
+    fn read_udp_endpoints() -> Result<Vec<win32_iphlpapi_ext.TransportEndpoint>, u32> {
+        nb_w25_read_endpoints(11u64, 0u64)
+    }
+    fn tcp_observed_window(key: win32_iphlpapi_ext.TcpConnKey, enable: Option<bool>) -> Result<Option<[u8; 16]>, u32> {
+        nb_w25_tcp_observed_window(key, enable)
+    }
+    fn tcp_abort_loopback(key: win32_iphlpapi_ext.TcpConnKey) -> u32 { nb_w25_tcp_abort_loopback(key) }
 
-    fn icmp_open(_ipv6: bool) -> Result<u64, u32> { .Err(NB_ERR_NOT_SUPPORTED) }
-    fn icmp_close(_handle: u64) -> u32 { NB_ERR_NOT_SUPPORTED }
+    fn icmp_open(ipv6: bool) -> Result<u64, u32> { nb_w25_icmp_open(ipv6) }
+    fn icmp_close(handle: u64) -> u32 { nb_w25_icmp_close(handle) }
     fn icmp_echo(
-        _handle: u64, _ipv6: bool, _data: [u8], _opts: win32_iphlpapi_ext.EchoOptions, _timeout_ms: u32,
-    ) -> Result<win32_iphlpapi_ext.EchoReply, u32> { .Err(NB_ERR_NOT_SUPPORTED) }
+        handle: u64, ipv6: bool, data: [u8], opts: win32_iphlpapi_ext.EchoOptions, timeout_ms: u32,
+    ) -> Result<win32_iphlpapi_ext.EchoReply, u32> {
+        nb_w25_icmp_echo(handle, ipv6, data, opts, timeout_ms)
+    }
     fn icmp_submit_event(
-        _handle: u64, _ipv6: bool, _event_h: u64, _data: [u8],
-        _opts: win32_iphlpapi_ext.EchoOptions, _reply_va: u64, _timeout_ms: u32,
-    ) -> u32 { NB_ERR_NOT_SUPPORTED }
+        handle: u64, ipv6: bool, event_h: u64, data: [u8],
+        opts: win32_iphlpapi_ext.EchoOptions, reply_va: u64, timeout_ms: u32,
+    ) -> u32 {
+        nb_w25_icmp_submit_event(handle, ipv6, event_h, data, opts, reply_va, timeout_ms)
+    }
     fn icmp_submit_apc(
-        _handle: u64, _ipv6: bool, _apc_va: u64, _ctx_va: u64,
-        _data: [u8], _opts: win32_iphlpapi_ext.EchoOptions, _reply_va: u64, _timeout_ms: u32,
-    ) -> u32 { NB_ERR_NOT_SUPPORTED }
+        handle: u64, ipv6: bool, apc_va: u64, ctx_va: u64,
+        data: [u8], opts: win32_iphlpapi_ext.EchoOptions, reply_va: u64, timeout_ms: u32,
+    ) -> u32 {
+        nb_w25_icmp_submit_apc(handle, ipv6, apc_va, ctx_va, data, opts, reply_va, timeout_ms)
+    }
 
     fn event_validate_modify(event_h: u64) -> u32 {
         if nb_event_is_valid(event_h) { NB_ERR_SUCCESS } else { NB_ERR_INVALID_HANDLE }
@@ -689,14 +706,20 @@ priv layer WaveIphlpapiExtHost: win32_iphlpapi_ext.IphlpapiExtHost needs {
     fn call_guest_mib_callback(callback_va: u64, context_va: u64, row_va: u64, notification: u32) -> bool {
         nb_call_guest(callback_va, [context_va, row_va, notification.to_u64()]).is_some()
     }
-    fn nsi_request_change(_table_id: u32, _handle_out_va: u64, _overlapped_va: u64) -> u32 { NB_ERR_NOT_SUPPORTED }
-    fn nsi_legacy_route_change(_handle_out_va: u64, _overlapped_va: u64, _subset: bool) -> u32 { NB_ERR_NOT_SUPPORTED }
-    fn nsi_cancel_change(_overlapped_va: u64) -> u32 { NB_ERR_NOT_SUPPORTED }
-    fn nsi_notify_change(_event: win32_iphlpapi_ext.NsiChangeEvent) {}
+    fn nsi_request_change(table_id: u32, handle_out_va: u64, overlapped_va: u64) -> u32 {
+        nb_w25_nsi_request_change(table_id, handle_out_va, overlapped_va)
+    }
+    fn nsi_legacy_route_change(handle_out_va: u64, overlapped_va: u64, subset: bool) -> u32 {
+        nb_w25_nsi_legacy_route_change(handle_out_va, overlapped_va, subset)
+    }
+    fn nsi_cancel_change(overlapped_va: u64) -> u32 { nb_w25_nsi_cancel_change(overlapped_va) }
+    fn nsi_notify_change(event: win32_iphlpapi_ext.NsiChangeEvent) { nb_w25_nsi_notify_change(event) }
     fn mib_watch_open(
-        _table: u32, _family: u16, _callback_va: u64, _context_va: u64,
-    ) -> Result<u64, u32> { .Err(NB_ERR_NOT_SUPPORTED) }
-    fn mib_watch_cancel(_handle: u64) -> u32 { NB_ERR_NOT_SUPPORTED }
+        table: u32, family: u16, callback_va: u64, context_va: u64,
+    ) -> Result<u64, u32> {
+        nb_w25_mib_watch_open(table, family, callback_va, context_va)
+    }
+    fn mib_watch_cancel(handle: u64) -> u32 { nb_w25_mib_watch_cancel(handle) }
 
     fn heap_alloc(heap: u64, flags: u32, size: u64) -> u64 {
         nb_heap_alloc_raw(heap, flags.to_u64(), size) ?? 0u64
@@ -712,10 +735,9 @@ priv layer WaveIphlpapiExtHost: win32_iphlpapi_ext.IphlpapiExtHost needs {
         let rc = nb_op(port_wave_abi.WAVE_OP_LOCAL_GLOBAL_ALLOC, 0u64, flags.to_u64(), size, 0u64, 0u64, mut rep)
         if rc == port_wave_abi.WAVE_HOST_OK { rep.r0 } else { 0u64 }
     }
-    // `win32_shell_misc.FreeMibTable` only frees its own private `GuestHeap`
-    // entries, so leave `mib_alloc` at `0` to use `IphlpapiExtState`'s heap.
-    fn mib_alloc(_size: u64) -> u64 { 0u64 }
-    fn mib_free(_ptr: u64) {}
+    // Allocate MIB buffers on the shared process heap (`0x0301`/`0x0303`).
+    fn mib_alloc(size: u64) -> u64 { nb_heap_alloc_raw(0u64, NB_HEAP_ZERO_MEMORY, size) ?? 0u64 }
+    fn mib_free(ptr: u64) { let _ = nb_heap_free_raw(0u64, 0u64, ptr) }
     fn pin_log_buffer(addr: u64, size: u64) -> Option<u64> { nb_pf_pin_log_buffer(addr, size) }
     fn log_buffer_is_writable(token: u64, offset: u64, len: u64) -> bool {
         nb_pf_log_buffer_is_writable(token, offset, len)

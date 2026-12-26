@@ -1,0 +1,366 @@
+// SPDX-License-Identifier: MIT OR Apache-2.0
+/// Wave 25 (`W25-1D`) `WaveHost` v2 helpers for `WaveWininetExtHost` (`0x66`)
+/// and `WaveWinHttpExtHost` (`0x67`), plus the honest `zero_autodial638`
+/// classic WPP/ETW provider (`#1494`).
+namespace win32_shard_net
+
+priv const NB_W25_INET_OPT_HANDLE_TYPE: u64 = 9u64
+priv const NB_INET_OPT_CONTEXT_VALUE: u64 = 45u64
+priv const NB_INET_HANDLE_HTTP_REQUEST: u32 = 13u32
+priv const NB_HTTP_ADDREQ_FLAG_ADD: u64 = 0x2000_0000u64
+priv const NB_WPP_TRACE_FLAGS: u64 = 0x2Au64
+
+// ---------------------------------------------------------------------------
+// `zero_autodial638` (`#1494`): classic WPP/ETW provider for
+// `InternetAutodialCallback(opcode, param)`
+// ---------------------------------------------------------------------------
+// Control GUID: {4e749b6a-667d-4c72-80ef-373ee3246b08}
+// Message GUID: {c02de742-6e65-3816-3326-019721b6cef9}
+
+priv fn w25_wpp_ensure_state() -> Option<u64> needs {
+    port_guest_mem.GuestMemSys,
+    port_wave_abi.WaveHostSys,
+} {
+    if w25_sh_lookup(NB_KIND_W25_WPP_STATE, 1u64) is .Some((ctx_va, reg_ok)) && ctx_va != 0u64 && reg_ok != 0u64 {
+        return .Some(ctx_va)
+    }
+    let .Some(page) = w25_ensure_thunk_page() else { return .None }
+    let ctx_va = nb_scratch_alloc(16u64)
+    if ctx_va == 0u64 { return .None }
+    let sc = nb_scratch_alloc(48u64)
+    if sc == 0u64 {
+        nb_scratch_free(ctx_va)
+        return .None
+    }
+    defer nb_scratch_free(sc)
+    let ctrl_d4: [u8; 8] = [0x80u8, 0xEFu8, 0x37u8, 0x3Eu8, 0xE3u8, 0x24u8, 0x6Bu8, 0x08u8]
+    nb_write_guid_parts(sc, 0x4E74_9B6Au32, 0x667Du16, 0x4C72u16, ctrl_d4)
+    // TRACE_GUID_REGISTRATION at sc+16: { Guid = sc, RegHandle = 0 }
+    port_guest_mem.GuestMemSys.wr_u64(sc + 16u64, sc)
+    port_guest_mem.GuestMemSys.wr_u64(sc + 24u64, 0u64)
+    port_guest_mem.GuestMemSys.wr_u64(sc + 32u64, 0u64)
+    let args: [u64; 8] = [page + NB_THUNK_OFF_WPP, ctx_va, sc, 1u64, sc + 16u64, 0u64, 0u64, sc + 32u64]
+    let .Some(rc_u) = nb_call_dll_other("advapi32.dll", "RegisterTraceGuidsW", 0x66u64, args) else {
+        nb_scratch_free(ctx_va)
+        return .None
+    }
+    if nb_lo32(rc_u) != 0u32 {
+        nb_scratch_free(ctx_va)
+        return .None
+    }
+    let reg_h = port_guest_mem.GuestMemSys.rd_u64(sc + 32u64)
+    let _ = w25_sh_reg(NB_KIND_W25_WPP_STATE, 1u64, ctx_va, if reg_h != 0u64 { reg_h } else { 1u64 })
+    .Some(ctx_va)
+}
+
+priv fn w25_wpp_emit(logger: u64, msg_va: u64, id: u64, pairs_va: u64) needs {
+    port_guest_mem.GuestMemSys,
+    port_wave_abi.WaveHostSys,
+} {
+    let args: [u64; 5] = [logger, NB_WPP_TRACE_FLAGS, msg_va, id, pairs_va]
+    let _ = nb_call_dll_other("advapi32.dll", "TraceMessageVa", 0x66u64, args)
+}
+
+priv fn nb_w25_wpp_autodial_callback(opcode: u32, param: u64) needs {
+    port_guest_mem.GuestMemSys,
+    port_wave_abi.WaveHostSys,
+} {
+    let lrep = port_wave_abi.WaveHostRep.zero()
+    let has_le = nb_op(port_wave_abi.WAVE_OP_LAST_ERROR_GET_SET, 0u64, 0u64, 0u64, 0u64, 0u64, mut lrep) == port_wave_abi.WAVE_HOST_OK
+    let saved_le = lrep.r0
+    defer {
+        if has_le {
+            let srep = port_wave_abi.WaveHostRep.zero()
+            let _ = nb_op(port_wave_abi.WAVE_OP_LAST_ERROR_GET_SET, 1u64, saved_le, 0u64, 0u64, 0u64, mut srep)
+        }
+    }
+    let .Some(ctx_va) = w25_wpp_ensure_state() else { return }
+    let enabled = port_guest_mem.GuestMemSys.rd_u64(ctx_va + 8u64)
+    let logger = port_guest_mem.GuestMemSys.rd_u64(ctx_va + 0u64)
+    if enabled == 0u64 || logger == 0u64 || logger == NB_INVALID_HANDLE { return }
+    let lv = nb_lo32(nb_call_dll_other("advapi32.dll", "GetTraceEnableLevel", 0x66u64, [logger]) ?? 0u64) & 0xFFu32
+    let fl = nb_lo32(nb_call_dll_other("advapi32.dll", "GetTraceEnableFlags", 0x66u64, [logger]) ?? 0u64)
+    if lv < 4u32 || (fl & 8u32) == 0u32 { return }
+    // Scratch: [0..16] msg GUID, [16..20] opcode, [24..32] param, [32..80] pairs (0x13), [80..96] empty pairs (0x14).
+    let sc = nb_scratch_alloc(96u64)
+    if sc == 0u64 { return }
+    defer nb_scratch_free(sc)
+    let msg_d4: [u8; 8] = [0x33u8, 0x26u8, 0x01u8, 0x97u8, 0x21u8, 0xB6u8, 0xCEu8, 0xF9u8]
+    nb_write_guid_parts(sc, 0xC02D_E742u32, 0x6E65u16, 0x3816u16, msg_d4)
+    port_guest_mem.GuestMemSys.wr_u32(sc + 16u64, opcode)
+    port_guest_mem.GuestMemSys.wr_u64(sc + 24u64, param)
+    port_guest_mem.GuestMemSys.wr_u64(sc + 32u64, sc + 16u64)
+    port_guest_mem.GuestMemSys.wr_u64(sc + 40u64, 4u64)
+    port_guest_mem.GuestMemSys.wr_u64(sc + 48u64, sc + 24u64)
+    port_guest_mem.GuestMemSys.wr_u64(sc + 56u64, 8u64)
+    port_guest_mem.GuestMemSys.wr_u64(sc + 64u64, 0u64)
+    port_guest_mem.GuestMemSys.wr_u64(sc + 72u64, 0u64)
+    port_guest_mem.GuestMemSys.wr_u64(sc + 80u64, 0u64)
+    port_guest_mem.GuestMemSys.wr_u64(sc + 88u64, 0u64)
+    w25_wpp_emit(logger, sc, 0x13u64, sc + 32u64)
+    w25_wpp_emit(logger, sc, 0x14u64, sc + 80u64)
+}
+
+// ---------------------------------------------------------------------------
+// `WaveWininetExtHost` (`0x66`) `0x1804` helpers
+// ---------------------------------------------------------------------------
+
+priv fn w25_wininet_query_handle_type(handle: u64) -> Result<u32, u32> needs {
+    port_guest_mem.GuestMemSys,
+    port_wave_abi.WaveHostSys,
+} {
+    let .Some(va) = nb_resolve_dll("wininet.dll", "InternetQueryOptionW") else { return .Err(NB_ERR_NOT_SUPPORTED) }
+    if nb_is_own_slot(va, 0x66u64) { return .Err(NB_ERR_NOT_SUPPORTED) }
+    let sc = nb_scratch_alloc(16u64)
+    if sc == 0u64 { return .Err(NB_ERR_NOT_ENOUGH_MEMORY) }
+    defer nb_scratch_free(sc)
+    port_guest_mem.GuestMemSys.wr_u32(sc, 0u32)
+    port_guest_mem.GuestMemSys.wr_u32(sc + 4u64, 4u32)
+    let rep = port_wave_abi.WaveHostRep.zero()
+    let rc = nb_call_va_rep(va, [handle, NB_W25_INET_OPT_HANDLE_TYPE, sc, sc + 4u64], mut rep)
+    if rc != port_wave_abi.WAVE_HOST_OK { return .Err(NB_ERR_NOT_SUPPORTED) }
+    if rep.r0 == 0u64 {
+        return .Err(if rep.win32_err == 0u32 { NB_ERR_INVALID_HANDLE } else { rep.win32_err })
+    }
+    .Ok(port_guest_mem.GuestMemSys.rd_u32(sc))
+}
+
+priv fn nb_w25_set_last_response_info(code: u32, text: Option<str>) needs {
+    port_guest_mem.GuestMemSys,
+    port_wave_abi.WaveHostSys,
+} {
+    let (has_text, raw): (u64, Vec<u8>) = match text {
+        .Some(s) => (1u64, std.bytes.of_str(s))
+        .None => (0u64, [])
+    }
+    let _ = w25_call_bufs_grow(
+        port_wave_abi.WAVE_OP_WININET_OP, 0u64, code.to_u64(), has_text, 0u64, 0u64, raw.view_of(), 0u64,
+    )
+}
+
+priv fn nb_w25_seek_internet_response(
+    request: u64,
+    dist_lo: i32,
+    has_high: bool,
+    dist_hi: i32,
+    method: u32,
+) -> win32_wininet_ext.HostU64Result needs {
+    port_guest_mem.GuestMemSys,
+    port_wave_abi.WaveHostSys,
+} {
+    let rep = port_wave_abi.WaveHostRep.zero()
+    let packed_method = method.to_u64() | (if has_high { 1u64 << 32u32 } else { 0u64 })
+    let rc = nb_op(
+        port_wave_abi.WAVE_OP_WININET_OP, 1u64,
+        request, dist_lo.cast_unsigned().to_u64(), dist_hi.cast_unsigned().to_u64(), packed_method, mut rep,
+    )
+    if rc == port_wave_abi.WAVE_HOST_UNAVAILABLE { return .Unavailable }
+    if rc != port_wave_abi.WAVE_HOST_OK { return .Err(w25_aux_err(rc, rep, NB_ERR_NOT_SUPPORTED)) }
+    .Ok(rep.r0)
+}
+
+priv fn nb_w25_set_wininet_callback(
+    handle: u64,
+    callback: u64,
+    wide: bool,
+) -> win32_wininet_ext.HostCallbackResult needs {
+    port_guest_mem.GuestMemSys,
+    port_wave_abi.WaveHostSys,
+} {
+    let rep = port_wave_abi.WaveHostRep.zero()
+    let rc = nb_op(
+        port_wave_abi.WAVE_OP_WININET_OP, 2u64,
+        handle, callback, if wide { 1u64 } else { 0u64 }, 0u64, mut rep,
+    )
+    if rc == port_wave_abi.WAVE_HOST_UNAVAILABLE { return .Unavailable }
+    if rc != port_wave_abi.WAVE_HOST_OK { return .Err(w25_aux_err(rc, rep, NB_ERR_INVALID_HANDLE)) }
+    .Ok(rep.r0)
+}
+
+priv fn nb_w25_request_cache_lease_id(request: u64) -> win32_wininet_ext.HostU64Result needs {
+    port_guest_mem.GuestMemSys,
+    port_wave_abi.WaveHostSys,
+} {
+    if request == 0u64 { return .Err(NB_ERR_INVALID_HANDLE) }
+    match w25_wininet_query_handle_type(request) {
+        .Ok(ty) => if ty != NB_INET_HANDLE_HTTP_REQUEST { return .Err(NB_W25_ERR_INET_BAD_TYPE) }
+        .Err(e) => return .Err(e)
+    }
+    let rep = port_wave_abi.WaveHostRep.zero()
+    let rc = nb_op(port_wave_abi.WAVE_OP_WININET_OP, 3u64, request, 0u64, 0u64, 0u64, mut rep)
+    if rc == port_wave_abi.WAVE_HOST_UNAVAILABLE { return .Unavailable }
+    if rc != port_wave_abi.WAVE_HOST_OK { return .Err(w25_aux_err(rc, rep, NB_ERR_INVALID_HANDLE)) }
+    .Ok(rep.r0)
+}
+
+priv fn nb_w25_stage_request(
+    request: u64,
+    has_headers: bool,
+    headers: str,
+    body_va: u64,
+    body_len: u32,
+    total_len: u32,
+    context: u64,
+) -> win32_wininet_ext.HostUnitResult needs {
+    port_guest_mem.GuestMemSys,
+    port_wave_abi.WaveHostSys,
+} {
+    match w25_wininet_query_handle_type(request) {
+        .Ok(ty) => if ty != NB_INET_HANDLE_HTTP_REQUEST { return .Err(NB_W25_ERR_INET_BAD_TYPE) }
+        .Err(e) => return .Err(e)
+    }
+    let srep = port_wave_abi.WaveHostRep.zero()
+    let src = nb_op(port_wave_abi.WAVE_OP_WININET_OP, 4u64, request, total_len.to_u64(), context, 0u64, mut srep)
+    if src == port_wave_abi.WAVE_HOST_UNAVAILABLE { return .Unavailable }
+    if src != port_wave_abi.WAVE_HOST_OK { return .Err(w25_aux_err(src, srep, NB_W25_ERR_INET_BAD_STATE)) }
+    if has_headers && !headers.is_empty() {
+        let .Some(va) = nb_resolve_dll("wininet.dll", "HttpAddRequestHeadersW") else {
+            let rrep = port_wave_abi.WaveHostRep.zero()
+            let _ = nb_op(port_wave_abi.WAVE_OP_WININET_OP, 4u64, request, 0u64, 0u64, 1u64, mut rrep)
+            return .Unavailable
+        }
+        if nb_is_own_slot(va, 0x66u64) { return .Unavailable }
+        let hva = nb_stage_wstr(headers)
+        if hva == 0u64 { return .Err(NB_ERR_NOT_ENOUGH_MEMORY) }
+        defer nb_scratch_free(hva)
+        let hrep = port_wave_abi.WaveHostRep.zero()
+        let hrc = nb_call_va_rep(va, [request, hva, 0xFFFF_FFFFu64, NB_HTTP_ADDREQ_FLAG_ADD], mut hrep)
+        if hrc != port_wave_abi.WAVE_HOST_OK || hrep.r0 == 0u64 {
+            let rrep = port_wave_abi.WaveHostRep.zero()
+            let _ = nb_op(port_wave_abi.WAVE_OP_WININET_OP, 4u64, request, 0u64, 0u64, 1u64, mut rrep)
+            return .Err(if hrep.win32_err == 0u32 { NB_ERR_INVALID_PARAMETER } else { hrep.win32_err })
+        }
+    }
+    if body_len > 0u32 {
+        let .Some(va) = nb_resolve_dll("wininet.dll", "InternetWriteFile") else { return .Unavailable }
+        if nb_is_own_slot(va, 0x66u64) { return .Unavailable }
+        let wva = nb_scratch_alloc(8u64)
+        if wva == 0u64 { return .Err(NB_ERR_NOT_ENOUGH_MEMORY) }
+        defer nb_scratch_free(wva)
+        let wrep = port_wave_abi.WaveHostRep.zero()
+        let wrc = nb_call_va_rep(va, [request, body_va, body_len.to_u64(), wva], mut wrep)
+        if wrc != port_wave_abi.WAVE_HOST_OK || wrep.r0 == 0u64 {
+            let rrep = port_wave_abi.WaveHostRep.zero()
+            let _ = nb_op(port_wave_abi.WAVE_OP_WININET_OP, 4u64, request, 0u64, 0u64, 1u64, mut rrep)
+            return .Err(if wrep.win32_err == 0u32 { NB_ERR_INVALID_PARAMETER } else { wrep.win32_err })
+        }
+    }
+    if context != 0u64 {
+        if nb_resolve_dll("wininet.dll", "InternetSetOptionW") is .Some(va) && !nb_is_own_slot(va, 0x66u64) {
+            let cva = nb_scratch_alloc(8u64)
+            if cva != 0u64 {
+                port_guest_mem.GuestMemSys.wr_u64(cva, context)
+                let crep = port_wave_abi.WaveHostRep.zero()
+                let _ = nb_call_va_rep(va, [request, NB_INET_OPT_CONTEXT_VALUE, cva, 8u64], mut crep)
+                nb_scratch_free(cva)
+            }
+        }
+    }
+    .Ok
+}
+
+priv fn nb_w25_end_request(request: u64) -> win32_wininet_ext.HostUnitResult needs {
+    port_guest_mem.GuestMemSys,
+    port_wave_abi.WaveHostSys,
+} {
+    match w25_wininet_query_handle_type(request) {
+        .Ok(ty) => if ty != NB_INET_HANDLE_HTTP_REQUEST { return .Err(NB_W25_ERR_INET_BAD_TYPE) }
+        .Err(e) => return .Err(e)
+    }
+    let erep = port_wave_abi.WaveHostRep.zero()
+    let erc = nb_op(port_wave_abi.WAVE_OP_WININET_OP, 5u64, request, 0u64, 0u64, 0u64, mut erep)
+    if erc == port_wave_abi.WAVE_HOST_UNAVAILABLE { return .Unavailable }
+    if erc != port_wave_abi.WAVE_HOST_OK { return .Err(w25_aux_err(erc, erep, NB_W25_ERR_INET_BAD_STATE)) }
+    let .Some(va) = nb_resolve_dll("wininet.dll", "HttpSendRequestW") else { return .Unavailable }
+    if nb_is_own_slot(va, 0x66u64) { return .Unavailable }
+    let srep = port_wave_abi.WaveHostRep.zero()
+    let src = nb_call_va_rep(va, [request, 0u64, 0u64, 0u64, 0u64], mut srep)
+    if src != port_wave_abi.WAVE_HOST_OK { return .Unavailable }
+    if srep.r0 != 0u64 { .Ok } else { .Err(if srep.win32_err == 0u32 { NB_W25_ERR_INET_BAD_STATE } else { srep.win32_err }) }
+}
+
+priv fn nb_w25_peer_certificates(url: str) -> win32_wininet_ext.HostCertChainResult needs {
+    port_guest_mem.GuestMemSys,
+    port_wave_abi.WaveHostSys,
+} {
+    let raw = std.bytes.of_str(url)
+    let (rc, rep, buf) = w25_call_bufs_grow(port_wave_abi.WAVE_OP_WININET_OP, 6u64, 0u64, 0u64, 0u64, 0u64, raw.view_of(), 4096u64)
+    if rc == port_wave_abi.WAVE_HOST_UNAVAILABLE { return .Unavailable }
+    if rc != port_wave_abi.WAVE_HOST_OK { return .NotFound }
+    let sl = buf.view_of()[0u64..std.num.min(rep.out_len.to_u64(), buf.len())]
+    let cnt = (w25_rd_u32(sl, 0u64) ?? 0u32).to_u64()
+    if cnt == 0u64 { return .NotFound }
+    let off: u64 = 4u64
+    let out: Vec<Vec<u8>> = Vec.with_capacity(cnt)
+    for _ in 0u64..cnt {
+        let .Some(der) = w25_rd_lp(sl, mut off) else { break }
+        out.push(move der)
+    }
+    if out.is_empty() { .NotFound } else { .Ok(move out) }
+}
+
+// ---------------------------------------------------------------------------
+// `WaveWinHttpExtHost` (`0x67`) `0x1804` helpers
+// ---------------------------------------------------------------------------
+
+priv fn nb_w25_winhttp_take_upgrade(request: u64) -> win32_winhttp_ext.HostUpgradeResult needs {
+    port_guest_mem.GuestMemSys,
+    port_wave_abi.WaveHostSys,
+} {
+    let rep = port_wave_abi.WaveHostRep.zero()
+    let rc = nb_op(port_wave_abi.WAVE_OP_WININET_OP, 11u64, request, 0u64, 0u64, 0u64, mut rep)
+    if rc == port_wave_abi.WAVE_HOST_UNAVAILABLE { return .Unavailable }
+    if rc != port_wave_abi.WAVE_HOST_OK { return .Err(w25_aux_err(rc, rep, NB_ERR_NOT_SUPPORTED)) }
+    .Ready {
+        stream_id: rep.r0
+        callback_addr: rep.r1
+        callback_mask: nb_lo32(rep.r2)
+        async_mode: rep.r3 != 0u64
+    }
+}
+
+priv fn nb_w25_winhttp_schedule_proxy(handle: u64) -> win32_winhttp_ext.HostScheduleResult needs {
+    port_guest_mem.GuestMemSys,
+    port_wave_abi.WaveHostSys,
+} {
+    let rep = port_wave_abi.WaveHostRep.zero()
+    let rc = nb_op(port_wave_abi.WAVE_OP_WININET_OP, 10u64, handle, 0u64, 0u64, 0u64, mut rep)
+    if rc == port_wave_abi.WAVE_HOST_OK && rep.r0 == 1u64 { return .RunInline }
+    if rc == port_wave_abi.WAVE_HOST_UNAVAILABLE { return .Unavailable }
+    .Failed(w25_aux_err(rc, rep, NB_ERR_NOT_SUPPORTED))
+}
+
+priv fn nb_w25_ws_stream_read(stream_id: u64, exact_len: u64, timeout_ms: i32) -> win32_winhttp_ext.HostBytesResult needs {
+    port_guest_mem.GuestMemSys,
+    port_wave_abi.WaveHostSys,
+} {
+    if exact_len > NB_MAX_IO { return .Err(NB_ERR_INVALID_PARAMETER) }
+    let empty: [u8; 0] = []
+    let cap = if exact_len == 0u64 { 1u64 } else { exact_len }
+    let (rc, rep, buf) = w25_call_bufs_grow(
+        port_wave_abi.WAVE_OP_WININET_OP, 12u64, stream_id, exact_len, timeout_ms.cast_unsigned().to_u64(), 0u64, empty, cap,
+    )
+    if rc == port_wave_abi.WAVE_HOST_UNAVAILABLE { return .Unavailable }
+    if rc != port_wave_abi.WAVE_HOST_OK { return .Err(w25_aux_err(rc, rep, NB_ERR_INVALID_HANDLE)) }
+    let n = std.num.min(rep.out_len.to_u64(), buf.len())
+    let out: Vec<u8> = Vec.with_capacity(n)
+    for i in 0u64..n { out.push(buf[i]) }
+    .Ok(move out)
+}
+
+priv fn nb_w25_ws_stream_write(stream_id: u64, data: [u8]) -> win32_winhttp_ext.HostU32Result needs {
+    port_guest_mem.GuestMemSys,
+    port_wave_abi.WaveHostSys,
+} {
+    let (rc, rep, _) = w25_call_bufs_grow(port_wave_abi.WAVE_OP_WININET_OP, 13u64, stream_id, 0u64, 0u64, 0u64, data, 0u64)
+    if rc == port_wave_abi.WAVE_HOST_UNAVAILABLE { return .Unavailable }
+    .Handled(w25_aux_err(rc, rep, NB_ERR_INVALID_HANDLE))
+}
+
+priv fn nb_w25_ws_stream_ctrl(subop: u64, stream_id: u64) needs {
+    port_guest_mem.GuestMemSys,
+    port_wave_abi.WaveHostSys,
+} {
+    let rep = port_wave_abi.WaveHostRep.zero()
+    let _ = nb_op(port_wave_abi.WAVE_OP_WININET_OP, subop, stream_id, 0u64, 0u64, 0u64, mut rep)
+}

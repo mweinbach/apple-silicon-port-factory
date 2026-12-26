@@ -1,0 +1,887 @@
+// SPDX-License-Identifier: MIT OR Apache-2.0
+/// Wave 25 (`W25-1D`) `WaveHost` v2 helpers for `WaveIphlpapiExtHost` (`0x64`)
+/// and `WaveWinsockExtHost` (`0x5F`), plus the shared immutable W^X
+/// `PAGE_EXECUTE_READ` x86-64 thunk page (WPP control callback, 4-arg Winsock
+/// IO APC trampoline, 3-arg ICMP `PIO_APC_ROUTINE` trampoline).
+///
+/// All new shared-handle `kind` IDs are strictly reserved inside
+/// `0x250E_0000..=0x250E_00FF` (zero raw hex literals at `0x1701..0x1704`).
+namespace win32_shard_net
+
+// Reserved `W25-1D` (`wnet`) shared-handle `kind` IDs (`0x250E_0000..=0x250E_00FF`).
+priv const NB_KIND_W25_THUNK_PAGE: u64 = 0x250E_0001u64
+priv const NB_KIND_W25_WPP_STATE: u64 = 0x250E_0002u64
+
+priv const NB_MEM_COMMIT_RESERVE: u64 = 0x3000u64
+priv const NB_MEM_RELEASE: u64 = 0x8000u64
+priv const NB_PAGE_READWRITE: u64 = 0x04u64
+priv const NB_PAGE_EXECUTE_READ: u64 = 0x20u64
+priv const NB_DUP_SAME_ACCESS: u64 = 0x02u64
+priv const NB_CURRENT_THREAD_PSEUDO: u64 = 0xFFFF_FFFF_FFFF_FFFEu64
+
+priv const NB_THUNK_OFF_WPP: u64 = 0x00u64
+priv const NB_THUNK_OFF_WS2_APC: u64 = 0x40u64
+priv const NB_THUNK_OFF_ICMP_APC: u64 = 0x70u64
+
+priv const NB_IP_GENERAL_FAILURE: u32 = 11050u32
+priv const NB_ERR_IO_PENDING: u32 = 997u32
+priv const NB_ERR_DEV_NOT_EXIST: u32 = 55u32
+priv const NB_ERR_NOT_FOUND: u32 = 1168u32
+priv const NB_W25_ERR_INET_BAD_TYPE: u32 = 12018u32
+priv const NB_W25_ERR_INET_BAD_STATE: u32 = 12019u32
+
+// ---------------------------------------------------------------------------
+// Generic LE slice / `WaveHost` buffer helpers for `W25-1D`
+// ---------------------------------------------------------------------------
+
+priv fn w25_rd_u16(b: [u8], off: u64) -> Option<u16> {
+    if off + 2u64 > b.len() { return .None }
+    .Some(b[off].to_u16() | (b[off + 1u64].to_u16() << 8u16))
+}
+
+priv fn w25_rd_u32(b: [u8], off: u64) -> Option<u32> {
+    if off + 4u64 > b.len() { return .None }
+    .Some(
+        b[off].to_u32()
+            | (b[off + 1u64].to_u32() << 8u32)
+            | (b[off + 2u64].to_u32() << 16u32)
+            | (b[off + 3u64].to_u32() << 24u32),
+    )
+}
+
+priv fn w25_rd_u64(b: [u8], off: u64) -> Option<u64> {
+    let .Some(lo) = w25_rd_u32(b, off) else { return .None }
+    let .Some(hi) = w25_rd_u32(b, off + 4u64) else { return .None }
+    .Some(lo.to_u64() | (hi.to_u64() << 32u32))
+}
+
+priv fn w25_rd_lp(b: [u8], mut off: u64) -> Option<Vec<u8>> {
+    let .Some(n_u) = w25_rd_u32(b, off) else { return .None }
+    let n = n_u.to_u64()
+    off += 4u64
+    if off + n > b.len() { return .None }
+    let out: Vec<u8> = Vec.with_capacity(n)
+    for i in 0u64..n { out.push(b[off + i]) }
+    off += n
+    .Some(move out)
+}
+
+priv fn w25_rd_str(b: [u8], mut off: u64) -> Option<str> {
+    let .Some(raw) = w25_rd_lp(b, mut off) else { return .None }
+    .Some(std.text.from_utf8_lossy(raw.view_of()))
+}
+
+priv fn w25_push_str(mut b: std.bytes.Bytes, s: str) {
+    let raw = std.bytes.of_str(s)
+    b.push_u32_le(nb_lo32(raw.len()))
+    b.push_bytes(raw.view_of())
+}
+
+priv fn w25_call_bufs_grow(
+    op: u32,
+    subop: u64,
+    a0: u64,
+    a1: u64,
+    a2: u64,
+    a3: u64,
+    inp: [u8],
+    init_cap: u64,
+) -> (i32, port_wave_abi.WaveHostRep, Vec<u8>) needs {
+    port_guest_mem.GuestMemSys,
+    port_wave_abi.WaveHostSys,
+} {
+    let cap = if init_cap == 0u64 { 64u64 } else { init_cap }
+    let out = Vec.zeroed_u8(cap)
+    let req = port_wave_abi.WaveHostReq.for_op(op)
+    req.subop = subop
+    req.a0 = a0
+    req.a1 = a1
+    req.a2 = a2
+    req.a3 = a3
+    let rep = port_wave_abi.WaveHostRep.zero()
+    let rc = port_wave_abi.host_call_bufs(mut req, mut rep, inp, mut out.view_of_mut())
+    if rc == port_wave_abi.WAVE_HOST_BUFFER_TOO_SMALL {
+        let need = rep.out_len.to_u64()
+        if need > cap && need <= NB_MAX_IO {
+            let out2 = Vec.zeroed_u8(need)
+            let req2 = port_wave_abi.WaveHostReq.for_op(op)
+            req2.subop = subop
+            req2.a0 = a0
+            req2.a1 = a1
+            req2.a2 = a2
+            req2.a3 = a3
+            let rep2 = port_wave_abi.WaveHostRep.zero()
+            let rc2 = port_wave_abi.host_call_bufs(mut req2, mut rep2, inp, mut out2.view_of_mut())
+            return (rc2, rep2, move out2)
+        }
+    }
+    (rc, rep, move out)
+}
+
+priv fn w25_aux_err(rc: i32, rep: port_wave_abi.WaveHostRep, fallback: u32) -> u32 {
+    if rc == port_wave_abi.WAVE_HOST_OK { return NB_ERR_SUCCESS }
+    let aux = rep.ntstatus.cast_unsigned()
+    if aux != 0u32 { return aux }
+    if rc == port_wave_abi.WAVE_HOST_INVALID_ARG { return NB_ERR_INVALID_PARAMETER }
+    if rc == port_wave_abi.WAVE_HOST_ACCESS_DENIED { return NB_ERR_ACCESS_DENIED }
+    if rc == port_wave_abi.WAVE_HOST_NOT_FOUND { return NB_ERR_NOT_FOUND }
+    fallback
+}
+
+priv fn w25_sh_lookup(kind: u64, key: u64) -> Option<(u64, u64)> needs {
+    port_guest_mem.GuestMemSys,
+    port_wave_abi.WaveHostSys,
+} {
+    let rep = port_wave_abi.WaveHostRep.zero()
+    let rc = nb_op(port_wave_abi.WAVE_OP_SHARED_HANDLE_LOOKUP, 0u64, kind, key, 0u64, 0u64, mut rep)
+    if rc == port_wave_abi.WAVE_HOST_OK { .Some((rep.r0, rep.r1)) } else { .None }
+}
+
+priv fn w25_sh_reg(kind: u64, key: u64, native_val: u64, flags: u64) -> bool needs {
+    port_guest_mem.GuestMemSys,
+    port_wave_abi.WaveHostSys,
+} {
+    let rep = port_wave_abi.WaveHostRep.zero()
+    let rc = nb_op(port_wave_abi.WAVE_OP_SHARED_HANDLE_REGISTER, 0u64, kind, key, native_val, flags, mut rep)
+    rc == port_wave_abi.WAVE_HOST_OK
+}
+
+// ---------------------------------------------------------------------------
+// Immutable W^X `PAGE_EXECUTE_READ` x86-64 thunk page (1 page per runner)
+// ---------------------------------------------------------------------------
+
+priv fn w25_ensure_thunk_page() -> Option<u64> needs {
+    port_guest_mem.GuestMemSys,
+    port_wave_abi.WaveHostSys,
+} {
+    if w25_sh_lookup(NB_KIND_W25_THUNK_PAGE, 1u64) is .Some((va, _)) && va != 0u64 {
+        return .Some(va)
+    }
+    let crep = port_wave_abi.WaveHostRep.zero()
+    let crc = nb_op(port_wave_abi.WAVE_OP_CAN_INVOKE_GUEST, 0u64, 0u64, 0u64, 0u64, 0u64, mut crep)
+    if crc != port_wave_abi.WAVE_HOST_OK || crep.r0 == 0u64 { return .None }
+    let arep = port_wave_abi.WaveHostRep.zero()
+    let arc = nb_op(port_wave_abi.WAVE_OP_VM_ALLOC, 0u64, 0u64, 4096u64, NB_MEM_COMMIT_RESERVE, NB_PAGE_READWRITE, mut arep)
+    if arc != port_wave_abi.WAVE_HOST_OK || arep.r0 == 0u64 { return .None }
+    let page = arep.r0
+    // 0x00: _wpp_cb (64 B) — EnablePolicy::Latest WPP classic control callback.
+    let wpp: [u8; 64] = [
+        0x48u8, 0x85u8, 0xD2u8, 0x74u8, 0x38u8, 0x83u8, 0xF9u8, 0x04u8,
+        0x75u8, 0x17u8, 0x4Du8, 0x85u8, 0xC9u8, 0x74u8, 0x2Eu8, 0x49u8,
+        0x8Bu8, 0x41u8, 0x08u8, 0x48u8, 0x89u8, 0x02u8, 0xB8u8, 0x01u8,
+        0x00u8, 0x00u8, 0x00u8, 0x48u8, 0x89u8, 0x42u8, 0x08u8, 0xEBu8,
+        0x1Cu8, 0x83u8, 0xF9u8, 0x05u8, 0x75u8, 0x17u8, 0x4Du8, 0x85u8,
+        0xC9u8, 0x74u8, 0x09u8, 0x49u8, 0x8Bu8, 0x41u8, 0x08u8, 0x48u8,
+        0x3Bu8, 0x02u8, 0x75u8, 0x09u8, 0x31u8, 0xC0u8, 0x48u8, 0x89u8,
+        0x02u8, 0x48u8, 0x89u8, 0x42u8, 0x08u8, 0x31u8, 0xC0u8, 0xC3u8,
+    ]
+    // 0x40: _ws2_apc (48 B) — 4-arg LPWSAOVERLAPPED_COMPLETION_ROUTINE + HeapFree.
+    let ws2: [u8; 48] = [
+        0x53u8, 0x48u8, 0x83u8, 0xECu8, 0x20u8, 0x48u8, 0x89u8, 0xCBu8,
+        0x4Cu8, 0x8Bu8, 0x13u8, 0x8Bu8, 0x4Bu8, 0x08u8, 0x8Bu8, 0x53u8,
+        0x10u8, 0x4Cu8, 0x8Bu8, 0x43u8, 0x18u8, 0x44u8, 0x8Bu8, 0x4Bu8,
+        0x20u8, 0x41u8, 0xFFu8, 0xD2u8, 0xFFu8, 0x53u8, 0x28u8, 0x48u8,
+        0x89u8, 0xC1u8, 0x31u8, 0xD2u8, 0x49u8, 0x89u8, 0xD8u8, 0xFFu8,
+        0x53u8, 0x30u8, 0x48u8, 0x83u8, 0xC4u8, 0x20u8, 0x5Bu8, 0xC3u8,
+    ]
+    // 0x70: _icmp_apc (45 B) — 3-arg PIO_APC_ROUTINE + HeapFree.
+    let icmp: [u8; 45] = [
+        0x53u8, 0x48u8, 0x83u8, 0xECu8, 0x20u8, 0x48u8, 0x89u8, 0xCBu8,
+        0x4Cu8, 0x8Bu8, 0x13u8, 0x48u8, 0x8Bu8, 0x4Bu8, 0x08u8, 0x48u8,
+        0x8Du8, 0x53u8, 0x10u8, 0x45u8, 0x31u8, 0xC0u8, 0x41u8, 0xFFu8,
+        0xD2u8, 0xFFu8, 0x53u8, 0x20u8, 0x48u8, 0x89u8, 0xC1u8, 0x31u8,
+        0xD2u8, 0x49u8, 0x89u8, 0xD8u8, 0xFFu8, 0x53u8, 0x28u8, 0x48u8,
+        0x83u8, 0xC4u8, 0x20u8, 0x5Bu8, 0xC3u8,
+    ]
+    let ok = (try port_guest_mem.write_from(page + NB_THUNK_OFF_WPP, wpp)).is_ok()
+        && (try port_guest_mem.write_from(page + NB_THUNK_OFF_WS2_APC, ws2)).is_ok()
+        && (try port_guest_mem.write_from(page + NB_THUNK_OFF_ICMP_APC, icmp)).is_ok()
+    if !ok {
+        let frep = port_wave_abi.WaveHostRep.zero()
+        let _ = nb_op(port_wave_abi.WAVE_OP_VM_FREE, 0u64, page, 0u64, NB_MEM_RELEASE, 0u64, mut frep)
+        return .None
+    }
+    let prep = port_wave_abi.WaveHostRep.zero()
+    let prc = nb_op(port_wave_abi.WAVE_OP_VM_PROTECT, 0u64, page, 4096u64, NB_PAGE_EXECUTE_READ, 0u64, mut prep)
+    if prc != port_wave_abi.WAVE_HOST_OK || prep.r0 == 0u64 {
+        let frep = port_wave_abi.WaveHostRep.zero()
+        let _ = nb_op(port_wave_abi.WAVE_OP_VM_FREE, 0u64, page, 0u64, NB_MEM_RELEASE, 0u64, mut frep)
+        return .None
+    }
+    let _ = w25_sh_reg(NB_KIND_W25_THUNK_PAGE, 1u64, page, 0u64)
+    .Some(page)
+}
+
+priv fn w25_dup_current_thread() -> Option<u64> needs {
+    port_guest_mem.GuestMemSys,
+    port_wave_abi.WaveHostSys,
+} {
+    let sc = nb_scratch_alloc(8u64)
+    if sc == 0u64 { return .None }
+    defer nb_scratch_free(sc)
+    port_guest_mem.GuestMemSys.wr_u64(sc, 0u64)
+    let args: [u64; 7] = [
+        NB_INVALID_HANDLE, NB_CURRENT_THREAD_PSEUDO, NB_INVALID_HANDLE, sc, 0u64, 0u64, NB_DUP_SAME_ACCESS,
+    ]
+    let rep = port_wave_abi.WaveHostRep.zero()
+    let rc = nb_fwd_rep(port_wave_abi.WAVE_OP_HANDLE_DUP, 0u64, args, mut rep)
+    if rc != port_wave_abi.WAVE_HOST_OK || rep.r0 == 0u64 { return .None }
+    let dup = port_guest_mem.GuestMemSys.rd_u64(sc)
+    if dup == 0u64 { .None } else { .Some(dup) }
+}
+
+// ---------------------------------------------------------------------------
+// `WaveWinsockExtHost` (`0x5F`) W25 helpers
+// ---------------------------------------------------------------------------
+
+priv fn nb_w25_ws2_on_provider_config_changed() needs {
+    port_guest_mem.GuestMemSys,
+    port_wave_abi.WaveHostSys,
+} {
+    let rep = port_wave_abi.WaveHostRep.zero()
+    let _ = nb_op(port_wave_abi.WAVE_OP_WS2_SOCKET_OP, 21u64, 0u64, 0u64, 0u64, 0u64, mut rep)
+}
+
+priv fn nb_w25_ws2_on_post_routine_set(routine: u64) needs {
+    port_guest_mem.GuestMemSys,
+    port_wave_abi.WaveHostSys,
+} {
+    let rep = port_wave_abi.WaveHostRep.zero()
+    let _ = nb_op(port_wave_abi.WAVE_OP_WS2_SOCKET_OP, 20u64, routine, 0u64, 0u64, 0u64, mut rep)
+}
+
+priv fn nb_w25_ws2_validate_apc_thread() -> Option<u64> needs {
+    port_guest_mem.GuestMemSys,
+    port_wave_abi.WaveHostSys,
+} {
+    if w25_ensure_thunk_page().is_none() { return .None }
+    if nb_resolve_dll("kernel32.dll", "GetProcessHeap").is_none() { return .None }
+    if nb_resolve_dll("kernel32.dll", "HeapFree").is_none() { return .None }
+    w25_dup_current_thread()
+}
+
+priv fn nb_w25_ws2_queue_io_apc(
+    thread_token: u64,
+    routine: u64,
+    wsa_err: u32,
+    bytes: u32,
+    overlapped: u64,
+    reserved: u32,
+) needs {
+    port_guest_mem.GuestMemSys,
+    port_wave_abi.WaveHostSys,
+} {
+    defer { if thread_token != 0u64 { let _ = nb_close_handle(thread_token) } }
+    if thread_token == 0u64 || routine == 0u64 { return }
+    let .Some(page) = w25_ensure_thunk_page() else { return }
+    let .Some(fn_gph) = nb_resolve_dll("kernel32.dll", "GetProcessHeap") else { return }
+    let .Some(fn_hf) = nb_resolve_dll("kernel32.dll", "HeapFree") else { return }
+    let blk = nb_scratch_alloc(56u64)
+    if blk == 0u64 { return }
+    port_guest_mem.GuestMemSys.wr_u64(blk + 0u64, routine)
+    port_guest_mem.GuestMemSys.wr_u64(blk + 8u64, wsa_err.to_u64())
+    port_guest_mem.GuestMemSys.wr_u64(blk + 16u64, bytes.to_u64())
+    port_guest_mem.GuestMemSys.wr_u64(blk + 24u64, overlapped)
+    port_guest_mem.GuestMemSys.wr_u64(blk + 32u64, reserved.to_u64())
+    port_guest_mem.GuestMemSys.wr_u64(blk + 40u64, fn_gph)
+    port_guest_mem.GuestMemSys.wr_u64(blk + 48u64, fn_hf)
+    let rep = port_wave_abi.WaveHostRep.zero()
+    let rc = nb_op(port_wave_abi.WAVE_OP_QUEUE_USER_APC, 0u64, page + NB_THUNK_OFF_WS2_APC, thread_token, blk, 0u64, mut rep)
+    if rc != port_wave_abi.WAVE_HOST_OK || rep.r0 == 0u64 {
+        nb_scratch_free(blk)
+    }
+}
+
+priv fn nb_w25_ws2_set_nla_watch(active: bool) -> bool needs {
+    port_guest_mem.GuestMemSys,
+    port_wave_abi.WaveHostSys,
+} {
+    let rep = port_wave_abi.WaveHostRep.zero()
+    let rc = nb_op(port_wave_abi.WAVE_OP_NET_MIB_OP, 31u64, if active { 1u64 } else { 0u64 }, 0u64, 0u64, 0u64, mut rep)
+    rc == port_wave_abi.WAVE_HOST_OK && rep.r0 != 0u64
+}
+
+// ---------------------------------------------------------------------------
+// `WaveIphlpapiExtHost` (`0x64`) MIB / route / neighbour / stats / endpoints
+// ---------------------------------------------------------------------------
+
+priv fn w25_rd_sa_inet(sl: [u8], off: u64) -> win32_iphlpapi_ext.SockAddrInet {
+    let sa = win32_iphlpapi_ext.SockAddrInet.default()
+    if off + 28u64 > sl.len() { return sa }
+    sa.family = w25_rd_u16(sl, off) ?? 0u16
+    sa.port = w25_rd_u16(sl, off + 2u64) ?? 0u16
+    let body: [u8; 24] = [0u8; 24]
+    for i in 0u64..24u64 { body[i] = sl[off + 4u64 + i] }
+    sa.body = body
+    sa
+}
+
+priv fn nb_w25_read_ipv4_routes() -> Result<Vec<win32_iphlpapi_ext.HostRouteV4>, u32> needs {
+    port_guest_mem.GuestMemSys,
+    port_wave_abi.WaveHostSys,
+} {
+    let empty: [u8; 0] = []
+    let (rc, rep, buf) = w25_call_bufs_grow(port_wave_abi.WAVE_OP_NET_MIB_OP, 3u64, 0u64, 0u64, 0u64, 0u64, empty, 4096u64)
+    if rc != port_wave_abi.WAVE_HOST_OK { return .Err(w25_aux_err(rc, rep, NB_ERR_NOT_SUPPORTED)) }
+    let sl = buf.view_of()[0u64..std.num.min(rep.out_len.to_u64(), buf.len())]
+    let cnt = (w25_rd_u32(sl, 0u64) ?? 0u32).to_u64()
+    let out: Vec<win32_iphlpapi_ext.HostRouteV4> = Vec.with_capacity(cnt)
+    let off: u64 = 4u64
+    for _ in 0u64..cnt {
+        if off + 32u64 > sl.len() { break }
+        out.push(win32_iphlpapi_ext.HostRouteV4 {
+            prefix: [sl[off], sl[off + 1u64], sl[off + 2u64], sl[off + 3u64]]
+            prefix_len: sl[off + 4u64]
+            is_gateway: sl[off + 5u64] != 0u8
+            is_loopback: sl[off + 6u64] != 0u8
+            next_hop: [sl[off + 8u64], sl[off + 9u64], sl[off + 10u64], sl[off + 11u64]]
+            if_index: w25_rd_u32(sl, off + 12u64) ?? 0u32
+            luid: w25_rd_u64(sl, off + 16u64) ?? 0u64
+            metric: w25_rd_u32(sl, off + 24u64) ?? 0u32
+        })
+        off += 32u64
+    }
+    .Ok(move out)
+}
+
+priv fn nb_w25_read_netio_neighbours(family: u16) -> Result<Vec<win32_iphlpapi_ext.NetioNeighbour>, u32> needs {
+    port_guest_mem.GuestMemSys,
+    port_wave_abi.WaveHostSys,
+} {
+    let empty: [u8; 0] = []
+    let (rc, rep, buf) = w25_call_bufs_grow(port_wave_abi.WAVE_OP_NET_MIB_OP, 4u64, family.to_u64(), 0u64, 0u64, 0u64, empty, 4096u64)
+    if rc != port_wave_abi.WAVE_HOST_OK { return .Err(w25_aux_err(rc, rep, NB_ERR_NOT_SUPPORTED)) }
+    let sl = buf.view_of()[0u64..std.num.min(rep.out_len.to_u64(), buf.len())]
+    let cnt = (w25_rd_u32(sl, 0u64) ?? 0u32).to_u64()
+    let out: Vec<win32_iphlpapi_ext.NetioNeighbour> = Vec.with_capacity(cnt)
+    let off: u64 = 4u64
+    for _ in 0u64..cnt {
+        if off + 88u64 > sl.len() { break }
+        let phys: [u8; 32] = [0u8; 32]
+        for i in 0u64..32u64 { phys[i] = sl[off + 40u64 + i] }
+        out.push(win32_iphlpapi_ext.NetioNeighbour {
+            address: w25_rd_sa_inet(sl, off)
+            index: w25_rd_u32(sl, off + 28u64) ?? 0u32
+            luid: w25_rd_u64(sl, off + 32u64) ?? 0u64
+            physical: phys
+            physical_len: w25_rd_u32(sl, off + 72u64) ?? 0u32
+            state: w25_rd_u32(sl, off + 76u64) ?? 0u32
+            flags: sl[off + 80u64]
+            time: w25_rd_u32(sl, off + 84u64) ?? 0u32
+        })
+        off += 88u64
+    }
+    .Ok(move out)
+}
+
+priv fn nb_w25_read_netio_routes(family: u16) -> Result<Vec<win32_iphlpapi_ext.NetioRoute>, u32> needs {
+    port_guest_mem.GuestMemSys,
+    port_wave_abi.WaveHostSys,
+} {
+    let empty: [u8; 0] = []
+    let (rc, rep, buf) = w25_call_bufs_grow(port_wave_abi.WAVE_OP_NET_MIB_OP, 5u64, family.to_u64(), 0u64, 0u64, 0u64, empty, 8192u64)
+    if rc != port_wave_abi.WAVE_HOST_OK { return .Err(w25_aux_err(rc, rep, NB_ERR_NOT_SUPPORTED)) }
+    let sl = buf.view_of()[0u64..std.num.min(rep.out_len.to_u64(), buf.len())]
+    let cnt = (w25_rd_u32(sl, 0u64) ?? 0u32).to_u64()
+    let out: Vec<win32_iphlpapi_ext.NetioRoute> = Vec.with_capacity(cnt)
+    let off: u64 = 4u64
+    for _ in 0u64..cnt {
+        if off + 96u64 > sl.len() { break }
+        out.push(win32_iphlpapi_ext.NetioRoute {
+            luid: w25_rd_u64(sl, off) ?? 0u64
+            index: w25_rd_u32(sl, off + 8u64) ?? 0u32
+            prefix: w25_rd_sa_inet(sl, off + 12u64)
+            prefix_length: sl[off + 40u64]
+            next_hop: w25_rd_sa_inet(sl, off + 44u64)
+            site_prefix_length: sl[off + 92u64]
+            valid: 0xFFFF_FFFFu32
+            preferred: 0xFFFF_FFFFu32
+            metric: w25_rd_u32(sl, off + 72u64) ?? 0u32
+            protocol: w25_rd_u32(sl, off + 76u64) ?? 0u32
+            loopback: sl[off + 80u64]
+            autoconfigure: sl[off + 81u64]
+            publish: sl[off + 82u64]
+            immortal: sl[off + 83u64]
+            age: w25_rd_u32(sl, off + 84u64) ?? 0u32
+            origin: w25_rd_u32(sl, off + 88u64) ?? 0u32
+        })
+        off += 96u64
+    }
+    .Ok(move out)
+}
+
+priv fn nb_w25_read_anycast_v6() -> Result<Vec<win32_iphlpapi_ext.AnycastEntry>, u32> needs {
+    port_guest_mem.GuestMemSys,
+    port_wave_abi.WaveHostSys,
+} {
+    let empty: [u8; 0] = []
+    let (rc, rep, buf) = w25_call_bufs_grow(port_wave_abi.WAVE_OP_NET_MIB_OP, 2u64, 0u64, 0u64, 0u64, 0u64, empty, 512u64)
+    if rc != port_wave_abi.WAVE_HOST_OK { return .Err(w25_aux_err(rc, rep, NB_ERR_NOT_SUPPORTED)) }
+    let sl = buf.view_of()[0u64..std.num.min(rep.out_len.to_u64(), buf.len())]
+    let cnt = (w25_rd_u32(sl, 0u64) ?? 0u32).to_u64()
+    let out: Vec<win32_iphlpapi_ext.AnycastEntry> = Vec.with_capacity(cnt)
+    let off: u64 = 4u64
+    for _ in 0u64..cnt {
+        if off + 32u64 > sl.len() { break }
+        let addr: [u8; 16] = [0u8; 16]
+        for i in 0u64..16u64 { addr[i] = sl[off + i] }
+        out.push(win32_iphlpapi_ext.AnycastEntry {
+            addr
+            scope_id: w25_rd_u32(sl, off + 16u64) ?? 0u32
+            index: w25_rd_u32(sl, off + 20u64) ?? 0u32
+            luid: w25_rd_u64(sl, off + 24u64) ?? 0u64
+        })
+        off += 32u64
+    }
+    .Ok(move out)
+}
+
+priv fn nb_w25_guest_igmp_groups(addr: [u8; 4]) -> Result<Vec<[u8; 4]>, u32> needs {
+    port_guest_mem.GuestMemSys,
+    port_wave_abi.WaveHostSys,
+} {
+    let ne = addr[0].to_u64() | (addr[1].to_u64() << 8u32) | (addr[2].to_u64() << 16u32) | (addr[3].to_u64() << 24u32)
+    let empty: [u8; 0] = []
+    let (rc, rep, buf) = w25_call_bufs_grow(port_wave_abi.WAVE_OP_NET_MIB_OP, 16u64, ne, 0u64, 0u64, 0u64, empty, 256u64)
+    if rc != port_wave_abi.WAVE_HOST_OK { return .Err(w25_aux_err(rc, rep, NB_ERR_NOT_SUPPORTED)) }
+    let sl = buf.view_of()[0u64..std.num.min(rep.out_len.to_u64(), buf.len())]
+    let cnt = (w25_rd_u32(sl, 0u64) ?? 0u32).to_u64()
+    let out: Vec<[u8; 4]> = Vec.with_capacity(cnt)
+    let off: u64 = 4u64
+    for _ in 0u64..cnt {
+        if off + 4u64 > sl.len() { break }
+        out.push([sl[off], sl[off + 1u64], sl[off + 2u64], sl[off + 3u64]])
+        off += 4u64
+    }
+    .Ok(move out)
+}
+
+priv fn nb_w25_dhcp_lease(if_index: u32, renew: bool) -> u32 needs {
+    port_guest_mem.GuestMemSys,
+    port_wave_abi.WaveHostSys,
+} {
+    let rep = port_wave_abi.WaveHostRep.zero()
+    let rc = nb_op(port_wave_abi.WAVE_OP_NET_MIB_OP, 15u64, if_index.to_u64(), 0u64, 0u64, 0u64, mut rep)
+    if rc != port_wave_abi.WAVE_HOST_OK { return NB_ERR_NOT_SUPPORTED }
+    if rep.r0 == 0u64 { return NB_ERR_DEV_NOT_EXIST }
+    let sym = if renew { "DhcpRenewIpAddressLease" } else { "DhcpReleaseIpAddressLease" }
+    if nb_call_dll("dhcpcsvc.dll", sym, [if_index.to_u64(), 0u64, 0u64, 0u64]) is .Some(v) {
+        return nb_lo32(v)
+    }
+    NB_ERR_ACCESS_DENIED
+}
+
+priv fn nb_w25_read_icmp_stats(family: u16) -> Result<win32_iphlpapi_ext.IcmpStatsRaw, u32> needs {
+    port_guest_mem.GuestMemSys,
+    port_wave_abi.WaveHostSys,
+} {
+    let empty: [u8; 0] = []
+    let (rc, rep, buf) = w25_call_bufs_grow(port_wave_abi.WAVE_OP_NET_MIB_OP, 6u64, family.to_u64(), 0u64, 0u64, 0u64, empty, 2064u64)
+    if rc != port_wave_abi.WAVE_HOST_OK || rep.out_len.to_u64() < 2064u64 {
+        return .Err(w25_aux_err(rc, rep, NB_ERR_NOT_SUPPORTED))
+    }
+    let sl = buf.view_of()
+    let in_tc: Vec<u32> = Vec.with_capacity(256u64)
+    let out_tc: Vec<u32> = Vec.with_capacity(256u64)
+    for i in 0u64..256u64 { in_tc.push(w25_rd_u32(sl, 16u64 + i * 4u64) ?? 0u32) }
+    for i in 0u64..256u64 { out_tc.push(w25_rd_u32(sl, 1040u64 + i * 4u64) ?? 0u32) }
+    .Ok(win32_iphlpapi_ext.IcmpStatsRaw {
+        in_msgs: w25_rd_u32(sl, 0u64) ?? 0u32
+        in_errors: w25_rd_u32(sl, 4u64) ?? 0u32
+        in_type_counts: move in_tc
+        out_msgs: w25_rd_u32(sl, 8u64) ?? 0u32
+        out_errors: w25_rd_u32(sl, 12u64) ?? 0u32
+        out_type_counts: move out_tc
+    })
+}
+
+priv fn nb_w25_read_ip_stats(family: u16) -> Result<win32_iphlpapi_ext.IpStatsRaw, u32> needs {
+    port_guest_mem.GuestMemSys,
+    port_wave_abi.WaveHostSys,
+} {
+    let empty: [u8; 0] = []
+    let (rc, rep, buf) = w25_call_bufs_grow(port_wave_abi.WAVE_OP_NET_MIB_OP, 7u64, family.to_u64(), 0u64, 0u64, 0u64, empty, 92u64)
+    if rc != port_wave_abi.WAVE_HOST_OK || rep.out_len.to_u64() < 92u64 {
+        return .Err(w25_aux_err(rc, rep, NB_ERR_NOT_SUPPORTED))
+    }
+    let f: [u32; 23] = [0u32; 23]
+    for i in 0u64..23u64 { f[i] = w25_rd_u32(buf.view_of(), i * 4u64) ?? 0u32 }
+    .Ok(win32_iphlpapi_ext.IpStatsRaw { fields: f })
+}
+
+priv fn nb_w25_read_tcp_stats(family: u16) -> Result<win32_iphlpapi_ext.TcpStatsRaw, u32> needs {
+    port_guest_mem.GuestMemSys,
+    port_wave_abi.WaveHostSys,
+} {
+    let empty: [u8; 0] = []
+    let (rc, rep, buf) = w25_call_bufs_grow(port_wave_abi.WAVE_OP_NET_MIB_OP, 8u64, family.to_u64(), 0u64, 0u64, 0u64, empty, 60u64)
+    if rc != port_wave_abi.WAVE_HOST_OK || rep.out_len.to_u64() < 60u64 {
+        return .Err(w25_aux_err(rc, rep, NB_ERR_NOT_SUPPORTED))
+    }
+    let f: [u32; 15] = [0u32; 15]
+    for i in 0u64..15u64 { f[i] = w25_rd_u32(buf.view_of(), i * 4u64) ?? 0u32 }
+    .Ok(win32_iphlpapi_ext.TcpStatsRaw { fields: f })
+}
+
+priv fn nb_w25_read_udp_stats(family: u16) -> Result<win32_iphlpapi_ext.UdpStatsRaw, u32> needs {
+    port_guest_mem.GuestMemSys,
+    port_wave_abi.WaveHostSys,
+} {
+    let empty: [u8; 0] = []
+    let (rc, rep, buf) = w25_call_bufs_grow(port_wave_abi.WAVE_OP_NET_MIB_OP, 9u64, family.to_u64(), 0u64, 0u64, 0u64, empty, 20u64)
+    if rc != port_wave_abi.WAVE_HOST_OK || rep.out_len.to_u64() < 20u64 {
+        return .Err(w25_aux_err(rc, rep, NB_ERR_NOT_SUPPORTED))
+    }
+    let f: [u32; 5] = [0u32; 5]
+    for i in 0u64..5u64 { f[i] = w25_rd_u32(buf.view_of(), i * 4u64) ?? 0u32 }
+    .Ok(win32_iphlpapi_ext.UdpStatsRaw { fields: f })
+}
+
+priv fn nb_w25_read_endpoints(subop: u64, arg: u64) -> Result<Vec<win32_iphlpapi_ext.TransportEndpoint>, u32> needs {
+    port_guest_mem.GuestMemSys,
+    port_wave_abi.WaveHostSys,
+} {
+    let empty: [u8; 0] = []
+    let (rc, rep, buf) = w25_call_bufs_grow(port_wave_abi.WAVE_OP_NET_MIB_OP, subop, arg, 0u64, 0u64, 0u64, empty, 4096u64)
+    if rc != port_wave_abi.WAVE_HOST_OK { return .Err(w25_aux_err(rc, rep, NB_ERR_NOT_SUPPORTED)) }
+    let sl = buf.view_of()[0u64..std.num.min(rep.out_len.to_u64(), buf.len())]
+    let cnt = (w25_rd_u32(sl, 0u64) ?? 0u32).to_u64()
+    let out: Vec<win32_iphlpapi_ext.TransportEndpoint> = Vec.with_capacity(cnt)
+    let off: u64 = 4u64
+    for _ in 0u64..cnt {
+        if off + 80u64 > sl.len() { break }
+        let loc: [u8; 28] = [0u8; 28]
+        let rem: [u8; 28] = [0u8; 28]
+        for i in 0u64..28u64 {
+            loc[i] = sl[off + i]
+            rem[i] = sl[off + 28u64 + i]
+        }
+        out.push(win32_iphlpapi_ext.TransportEndpoint {
+            local: loc
+            remote: rem
+            state: w25_rd_u32(sl, off + 56u64) ?? 0u32
+            pid: w25_rd_u32(sl, off + 60u64) ?? 0u32
+            created: w25_rd_u64(sl, off + 64u64) ?? 0u64
+            flags: w25_rd_u32(sl, off + 72u64) ?? 0u32
+            module: 0u64
+        })
+        off += 80u64
+    }
+    .Ok(move out)
+}
+
+priv fn w25_pack_tcp_key(key: win32_iphlpapi_ext.TcpConnKey) -> [u8; 56] {
+    let k: [u8; 56] = [0u8; 56]
+    for i in 0u64..28u64 {
+        k[i] = key.local[i]
+        k[28u64 + i] = key.remote[i]
+    }
+    k
+}
+
+priv fn nb_w25_tcp_observed_window(
+    key: win32_iphlpapi_ext.TcpConnKey,
+    enable: Option<bool>,
+) -> Result<Option<[u8; 16]>, u32> needs {
+    port_guest_mem.GuestMemSys,
+    port_wave_abi.WaveHostSys,
+} {
+    let mode: u64 = match enable { .None => 0u64, .Some(false) => 1u64, .Some(true) => 2u64 }
+    let kb = w25_pack_tcp_key(key)
+    let (rc, rep, buf) = w25_call_bufs_grow(port_wave_abi.WAVE_OP_NET_MIB_OP, 13u64, mode, 0u64, 0u64, 0u64, kb, 16u64)
+    if rc != port_wave_abi.WAVE_HOST_OK { return .Err(w25_aux_err(rc, rep, NB_ERR_NOT_SUPPORTED)) }
+    if rep.r0 == 0u64 { return .Ok(.None) }
+    let rod: [u8; 16] = [0u8; 16]
+    for i in 0u64..16u64 { rod[i] = buf[i] }
+    .Ok(.Some(rod))
+}
+
+priv fn nb_w25_tcp_abort_loopback(key: win32_iphlpapi_ext.TcpConnKey) -> u32 needs {
+    port_guest_mem.GuestMemSys,
+    port_wave_abi.WaveHostSys,
+} {
+    let kb = w25_pack_tcp_key(key)
+    let (rc, rep, _) = w25_call_bufs_grow(port_wave_abi.WAVE_OP_NET_MIB_OP, 12u64, 0u64, 0u64, 0u64, 0u64, kb, 0u64)
+    w25_aux_err(rc, rep, NB_ERR_NOT_SUPPORTED)
+}
+
+// ---------------------------------------------------------------------------
+// ICMP echo (sync + async event + async APC) & MIB/NSI watches
+// ---------------------------------------------------------------------------
+
+priv fn w25_pack_echo_opts(opts: win32_iphlpapi_ext.EchoOptions) -> u64 {
+    opts.ttl.to_u64()
+        | (opts.tos.to_u64() << 8u32)
+        | (if opts.df { 1u64 << 16u32 } else { 0u64 })
+        | (if opts.zero_hops { 1u64 << 24u32 } else { 0u64 })
+}
+
+priv fn nb_w25_icmp_open(ipv6: bool) -> Result<u64, u32> needs {
+    port_guest_mem.GuestMemSys,
+    port_wave_abi.WaveHostSys,
+} {
+    let rep = port_wave_abi.WaveHostRep.zero()
+    let rc = nb_op(port_wave_abi.WAVE_OP_NET_MIB_OP, 20u64, if ipv6 { 1u64 } else { 0u64 }, 0u64, 0u64, 0u64, mut rep)
+    if rc != port_wave_abi.WAVE_HOST_OK { return .Err(w25_aux_err(rc, rep, NB_ERR_NOT_SUPPORTED)) }
+    .Ok(rep.r0)
+}
+
+priv fn nb_w25_icmp_close(handle: u64) -> u32 needs {
+    port_guest_mem.GuestMemSys,
+    port_wave_abi.WaveHostSys,
+} {
+    let rep = port_wave_abi.WaveHostRep.zero()
+    let rc = nb_op(port_wave_abi.WAVE_OP_NET_MIB_OP, 21u64, handle, 0u64, 0u64, 0u64, mut rep)
+    w25_aux_err(rc, rep, NB_ERR_INVALID_HANDLE)
+}
+
+priv fn nb_w25_icmp_echo(
+    handle: u64,
+    ipv6: bool,
+    data: [u8],
+    opts: win32_iphlpapi_ext.EchoOptions,
+    timeout_ms: u32,
+) -> Result<win32_iphlpapi_ext.EchoReply, u32> needs {
+    port_guest_mem.GuestMemSys,
+    port_wave_abi.WaveHostSys,
+} {
+    if opts.zero_hops { return .Err(NB_IP_GENERAL_FAILURE) }
+    let packed = w25_pack_echo_opts(opts)
+    let out_cap = if data.len() == 0u64 { 1u64 } else { data.len() }
+    let (rc, rep, buf) = w25_call_bufs_grow(
+        port_wave_abi.WAVE_OP_NET_MIB_OP,
+        22u64,
+        handle,
+        if ipv6 { 1u64 } else { 0u64 },
+        packed,
+        timeout_ms.to_u64(),
+        data,
+        out_cap,
+    )
+    if rc != port_wave_abi.WAVE_HOST_OK { return .Err(w25_aux_err(rc, rep, NB_IP_GENERAL_FAILURE)) }
+    let n = std.num.min(rep.out_len.to_u64(), buf.len())
+    let rdata: Vec<u8> = Vec.with_capacity(n)
+    for i in 0u64..n { rdata.push(buf[i]) }
+    .Ok(win32_iphlpapi_ext.EchoReply {
+        data: move rdata
+        ttl: (rep.r1 & 0xFFu64).to_u8()
+        tos: ((rep.r1 >> 8u32) & 0xFFu64).to_u8()
+        elapsed: nb_lo32(rep.r0)
+    })
+}
+
+priv fn w25_write_icmp_reply_pending(
+    reply_va: u64,
+    ipv6: bool,
+    move res: Result<win32_iphlpapi_ext.EchoReply, u32>,
+) -> u64 needs { port_guest_mem.GuestMemSys, port_wave_abi.WaveHostSys } {
+    let hdr: u64 = if ipv6 { 36u64 } else { 40u64 }
+    if !nb_probe(reply_va, hdr, true) { return 0u64 }
+    let _ = (try port_guest_mem.zero(reply_va, hdr)).is_ok()
+    match move res {
+        .Err(code) => {
+            port_guest_mem.GuestMemSys.wr_u32(reply_va + (if ipv6 { 28u64 } else { 4u64 }), code)
+            hdr
+        }
+        .Ok(echo) => {
+            let dlen = echo.data.len()
+            if !nb_probe(reply_va, hdr + dlen, true) { return 0u64 }
+            let dva = reply_va + hdr
+            if dlen > 0u64 {
+                let _ = (try port_guest_mem.write_from(dva, echo.data.view_of())).is_ok()
+            }
+            if ipv6 {
+                let lo6: [u8; 16] = [0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 1u8]
+                let _ = (try port_guest_mem.write_from(reply_va + 6u64, lo6)).is_ok()
+                port_guest_mem.GuestMemSys.wr_u32(reply_va + 32u64, echo.elapsed)
+            } else {
+                port_guest_mem.GuestMemSys.wr_u32(reply_va + 0u64, 0x0100_007Fu32)
+                port_guest_mem.GuestMemSys.wr_u32(reply_va + 8u64, echo.elapsed)
+                port_guest_mem.GuestMemSys.wr_u16(reply_va + 12u64, nb_lo16(dlen))
+                port_guest_mem.GuestMemSys.wr_u16(reply_va + 14u64, 1u16)
+                port_guest_mem.GuestMemSys.wr_u64(reply_va + 16u64, dva)
+                port_guest_mem.GuestMemSys.wr_u8(reply_va + 24u64, echo.ttl)
+                port_guest_mem.GuestMemSys.wr_u8(reply_va + 25u64, echo.tos)
+            }
+            hdr + dlen
+        }
+    }
+}
+
+priv fn nb_w25_icmp_submit_event(
+    handle: u64,
+    ipv6: bool,
+    event_h: u64,
+    data: [u8],
+    opts: win32_iphlpapi_ext.EchoOptions,
+    reply_va: u64,
+    timeout_ms: u32,
+) -> u32 needs {
+    port_guest_mem.GuestMemSys,
+    port_wave_abi.WaveHostSys,
+} {
+    if !nb_event_is_valid(event_h) { return NB_ERR_INVALID_HANDLE }
+    nb_event_reset(event_h)
+    let res = nb_w25_icmp_echo(handle, ipv6, data, opts, timeout_ms)
+    let _ = w25_write_icmp_reply_pending(reply_va, ipv6, move res)
+    let _ = nb_event_set(event_h)
+    NB_ERR_SUCCESS
+}
+
+priv fn nb_w25_icmp_submit_apc(
+    handle: u64,
+    ipv6: bool,
+    apc_va: u64,
+    ctx_va: u64,
+    data: [u8],
+    opts: win32_iphlpapi_ext.EchoOptions,
+    reply_va: u64,
+    timeout_ms: u32,
+) -> u32 needs {
+    port_guest_mem.GuestMemSys,
+    port_wave_abi.WaveHostSys,
+} {
+    if !nb_is_valid_callback(apc_va) { return NB_ERR_INVALID_PARAMETER }
+    let .Some(page) = w25_ensure_thunk_page() else { return NB_ERR_NOT_SUPPORTED }
+    let .Some(fn_gph) = nb_resolve_dll("kernel32.dll", "GetProcessHeap") else { return NB_ERR_NOT_SUPPORTED }
+    let .Some(fn_hf) = nb_resolve_dll("kernel32.dll", "HeapFree") else { return NB_ERR_NOT_SUPPORTED }
+    let blk = nb_scratch_alloc(48u64)
+    if blk == 0u64 { return NB_ERR_NOT_ENOUGH_MEMORY }
+    let res = nb_w25_icmp_echo(handle, ipv6, data, opts, timeout_ms)
+    let written = w25_write_icmp_reply_pending(reply_va, ipv6, move res)
+    let iosb_st: u64 = if written == 0u64 { 0xC000_000Du64 } else { 0u64 }
+    port_guest_mem.GuestMemSys.wr_u64(blk + 0u64, apc_va)
+    port_guest_mem.GuestMemSys.wr_u64(blk + 8u64, ctx_va)
+    port_guest_mem.GuestMemSys.wr_u64(blk + 16u64, iosb_st)
+    port_guest_mem.GuestMemSys.wr_u64(blk + 24u64, written)
+    port_guest_mem.GuestMemSys.wr_u64(blk + 32u64, fn_gph)
+    port_guest_mem.GuestMemSys.wr_u64(blk + 40u64, fn_hf)
+    let rep = port_wave_abi.WaveHostRep.zero()
+    let rc = nb_op(
+        port_wave_abi.WAVE_OP_QUEUE_USER_APC,
+        0u64,
+        page + NB_THUNK_OFF_ICMP_APC,
+        NB_CURRENT_THREAD_PSEUDO,
+        blk,
+        0u64,
+        mut rep,
+    )
+    if rc != port_wave_abi.WAVE_HOST_OK || rep.r0 == 0u64 {
+        nb_scratch_free(blk)
+        return NB_ERR_NOT_SUPPORTED
+    }
+    NB_ERR_SUCCESS
+}
+
+priv fn w25_nsi_submit(subop: u64, a0: u64, handle_out_va: u64, overlapped_va: u64) -> u32 needs {
+    port_guest_mem.GuestMemSys,
+    port_wave_abi.WaveHostSys,
+} {
+    if overlapped_va == 0u64 {
+        if handle_out_va != 0u64 && !nb_probe(handle_out_va, 8u64, true) { return NB_ERR_INVALID_PARAMETER }
+        return NB_ERR_NOT_SUPPORTED
+    }
+    if handle_out_va == 0u64 { return NB_ERR_INVALID_PARAMETER }
+    if !nb_probe(handle_out_va, 8u64, true) || !nb_probe(overlapped_va, 32u64, true) {
+        return NB_ERR_INVALID_PARAMETER
+    }
+    let raw_ev = port_guest_mem.GuestMemSys.rd_u64(overlapped_va + 24u64)
+    let ev_h = raw_ev & (0xFFFF_FFFF_FFFF_FFFFu64 ^ 1u64)
+    if ev_h != 0u64 {
+        if !nb_event_is_valid(ev_h) { return NB_ERR_INVALID_HANDLE }
+        nb_event_reset(ev_h)
+    }
+    let rep = port_wave_abi.WaveHostRep.zero()
+    let rc = nb_op(port_wave_abi.WAVE_OP_NET_MIB_OP, subop, a0, handle_out_va, overlapped_va, ev_h, mut rep)
+    if rc != port_wave_abi.WAVE_HOST_OK { return w25_aux_err(rc, rep, NB_ERR_NOT_SUPPORTED) }
+    NB_ERR_IO_PENDING
+}
+
+priv fn nb_w25_nsi_request_change(table_id: u32, handle_out_va: u64, overlapped_va: u64) -> u32 needs {
+    port_guest_mem.GuestMemSys,
+    port_wave_abi.WaveHostSys,
+} {
+    let st = w25_nsi_submit(27u64, table_id.to_u64(), handle_out_va, overlapped_va)
+    if st != NB_ERR_SUCCESS { win32_rt_base.tls_set_last_error(st) }
+    st
+}
+
+priv fn nb_w25_nsi_legacy_route_change(handle_out_va: u64, overlapped_va: u64, subset: bool) -> u32 needs {
+    port_guest_mem.GuestMemSys,
+    port_wave_abi.WaveHostSys,
+} {
+    w25_nsi_submit(29u64, if subset { 1u64 } else { 0u64 }, handle_out_va, overlapped_va)
+}
+
+priv fn nb_w25_nsi_cancel_change(overlapped_va: u64) -> u32 needs {
+    port_guest_mem.GuestMemSys,
+    port_wave_abi.WaveHostSys,
+} {
+    if overlapped_va == 0u64 { return NB_ERR_INVALID_PARAMETER }
+    let rep = port_wave_abi.WaveHostRep.zero()
+    let rc = nb_op(port_wave_abi.WAVE_OP_NET_MIB_OP, 28u64, overlapped_va, 0u64, 0u64, 0u64, mut rep)
+    w25_aux_err(rc, rep, NB_ERR_NOT_FOUND)
+}
+
+priv fn nb_w25_nsi_notify_change(event: win32_iphlpapi_ext.NsiChangeEvent) needs {
+    port_guest_mem.GuestMemSys,
+    port_wave_abi.WaveHostSys,
+} {
+    let empty: [u8; 0] = []
+    let (rc, rep, buf) = w25_call_bufs_grow(
+        port_wave_abi.WAVE_OP_NET_MIB_OP,
+        30u64,
+        event.kind.to_u64(),
+        if event.ipv6 { 1u64 } else { 0u64 },
+        if event.restricted { 1u64 } else { 0u64 },
+        0u64,
+        empty,
+        1024u64,
+    )
+    if rc != port_wave_abi.WAVE_HOST_OK { return }
+    let sl = buf.view_of()[0u64..std.num.min(rep.out_len.to_u64(), buf.len())]
+    let cnt = (w25_rd_u32(sl, 0u64) ?? 0u32).to_u64()
+    if cnt == 0u64 { return }
+    let if_index = nb_lo32((event.luid >> 24u32) & 0xFF_FFFFu64)
+    let row = win32_iphlpapi_ext.encode_mib_change_row(event, if_index, if event.ipv6 { if_index } else { 0u32 })
+    let row_va = nb_stage_bytes(row.view_of())
+    defer nb_scratch_free(row_va)
+    let off: u64 = 4u64
+    for _ in 0u64..cnt {
+        if off + 16u64 > sl.len() { break }
+        let cb = w25_rd_u64(sl, off) ?? 0u64
+        let ctx_v = w25_rd_u64(sl, off + 8u64) ?? 0u64
+        if cb != 0u64 && nb_is_valid_callback(cb) {
+            let _ = nb_call_guest(cb, [ctx_v, row_va, event.notification.to_u64()])
+        }
+        off += 16u64
+    }
+}
+
+priv fn nb_w25_mib_watch_open(
+    table: u32,
+    family: u16,
+    callback_va: u64,
+    context_va: u64,
+) -> Result<u64, u32> needs {
+    port_guest_mem.GuestMemSys,
+    port_wave_abi.WaveHostSys,
+} {
+    if !nb_is_valid_callback(callback_va) { return .Err(NB_ERR_INVALID_PARAMETER) }
+    let rep = port_wave_abi.WaveHostRep.zero()
+    let rc = nb_op(
+        port_wave_abi.WAVE_OP_NET_MIB_OP, 25u64,
+        table.to_u64(), family.to_u64(), callback_va, context_va, mut rep,
+    )
+    if rc != port_wave_abi.WAVE_HOST_OK { return .Err(w25_aux_err(rc, rep, NB_ERR_NOT_SUPPORTED)) }
+    .Ok(rep.r0)
+}
+
+priv fn nb_w25_mib_watch_cancel(handle: u64) -> u32 needs {
+    port_guest_mem.GuestMemSys,
+    port_wave_abi.WaveHostSys,
+} {
+    let rep = port_wave_abi.WaveHostRep.zero()
+    let rc = nb_op(port_wave_abi.WAVE_OP_NET_MIB_OP, 26u64, handle, 0u64, 0u64, 0u64, mut rep)
+    w25_aux_err(rc, rep, NB_ERR_INVALID_HANDLE)
+}
