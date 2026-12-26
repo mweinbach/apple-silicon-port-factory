@@ -186,20 +186,8 @@ priv layer WaveMsiCoreHost(
 
     fn log_close(sink_id: u64) { let _ = wb_close_handle(sink_id) }
 
-    // External `win32-msi` handle bridge (only exports exposed by `win32-msi`)
-    fn host_open_database_ro(guest_path: str) -> u32 {
-        let pva = wb_stage_u16z(guest_path)
-        let hva = wb_scratch_alloc(8u64)
-        defer { wb_scratch_free(pva); wb_scratch_free(hva) }
-        if pva == 0u64 || hva == 0u64 { return 0u32 }
-        wb_wr_u32(hva, 0u32)
-        let a: [u64; 3] = [pva, 0u64, hva]
-        if wb_u32(wb_call_export("msi.dll", "MsiOpenDatabaseW", a) ?? WB_ERR_NOT_SUPPORTED.to_u64()) == 0u32 {
-            wb_rd_u32(hva)
-        } else {
-            0u32
-        }
-    }
+    // Unified `msi.dll`: all handles live in `MsiCoreState` (or `SLOT_MSI_C` for views).
+    fn host_open_database_ro(_guest_path: str) -> u32 { 0u32 }
 
     fn host_get_database_bytes(_h_db: u32) -> Option<Vec<u8>> { .None }
     fn host_get_database_path(_h_db: u32) -> Option<str> { .None }
@@ -224,34 +212,24 @@ priv layer WaveMsiCoreHost(
     }
     fn host_summary_persist(_h_si: u32) -> u32 { WB_ERR_INVALID_HANDLE }
 
-    fn host_alloc_record(fields: [str]) -> u32 {
-        let count = if fields.is_empty() { 0u64 } else { fields.len() - 1u64 }
-        let ca: [u64; 1] = [count]
-        let h = wb_u32(wb_call_export("msi.dll", "MsiCreateRecord", ca) ?? 0u64)
-        if h == 0u32 { return 0u32 }
-        for i in 0u64..fields.len() {
-            let sva = wb_stage_u16z(fields[i])
-            if sva == 0u64 {
-                let da: [u64; 1] = [h.to_u64()]
-                let _ = wb_call_export("msi.dll", "MsiCloseHandle", da)
-                return 0u32
-            }
-            let sa: [u64; 3] = [h.to_u64(), i, sva]
-            let rc = wb_u32(wb_call_export("msi.dll", "MsiRecordSetStringW", sa) ?? WB_ERR_FUNCTION_FAILED.to_u64())
-            wb_scratch_free(sva)
-            if rc != 0u32 {
-                let da: [u64; 1] = [h.to_u64()]
-                let _ = wb_call_export("msi.dll", "MsiCloseHandle", da)
-                return 0u32
-            }
-        }
-        h
-    }
+    fn host_alloc_record(_fields: [str]) -> u32 { 0u32 }
 
     fn host_close_handle(h: u32) -> u32 {
         if h == 0u32 { return WB_ERR_INVALID_HANDLE }
-        let a: [u64; 1] = [h.to_u64()]
-        wb_u32(wb_call_export("msi.dll", "MsiCloseHandle", a) ?? WB_ERR_INVALID_HANDLE.to_u64())
+        sh.with { tbl =>
+            match tbl.try_claim<Vec<win32_msi_c.MsiCState>>(SLOT_MSI_C) {
+                .Claimed { lease, value } => {
+                    let rc = if value.is_empty() {
+                        WB_ERR_INVALID_HANDLE
+                    } else {
+                        win32_msi_c.close_view_handle(mut value[0], h)
+                    }
+                    tbl.release<Vec<win32_msi_c.MsiCState>>(SLOT_MSI_C, move lease, move value)
+                    rc
+                }
+                .Reentrant | .Contended | .Invalid => WB_ERR_INVALID_HANDLE
+            }
+        }
     }
 
     // Cross-slice `win32-msi-b` (0x59) and `win32-msi-c` (0x5A) hooks

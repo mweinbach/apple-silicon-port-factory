@@ -704,6 +704,14 @@ priv fn wb_remove_dir_all(path: str, depth: u32) -> u32 needs { port_guest_mem.G
     }
 }
 
+priv fn wb_norm_hkey(root: u64) -> u64 {
+    if root >= 0x8000_0000u64 && root <= 0x8000_0007u64 {
+        root | 0xFFFF_FFFF_0000_0000u64
+    } else {
+        root
+    }
+}
+
 priv fn wb_reg_open(root: u64, subkey: str, sam: u32) -> Result<u64, u32> needs { port_guest_mem.GuestMemSys, port_wave_abi.WaveHostSys } {
     let sva = wb_stage_u16z(subkey)
     if sva == 0u64 { return .Err(WB_ERR_NOT_ENOUGH_MEM) }
@@ -712,13 +720,14 @@ priv fn wb_reg_open(root: u64, subkey: str, sam: u32) -> Result<u64, u32> needs 
     if out_va == 0u64 { return .Err(WB_ERR_NOT_ENOUGH_MEM) }
     defer wb_scratch_free(out_va)
     wb_wr_u64(out_va, 0u64)
-    let a: [u64; 5] = [root, sva, 0u64, sam.to_u64(), out_va]
+    let a: [u64; 5] = [wb_norm_hkey(root), sva, 0u64, sam.to_u64(), out_va]
     let .Some(st_u) = wb_fwd_u64(port_wave_abi.WAVE_OP_REG_OPEN_KEY, 0u64, a) else { return .Err(WB_ERR_NOT_SUPPORTED) }
     let st = wb_u32(st_u)
     if st == 0u32 { .Ok(wb_rd_u64(out_va)) } else { .Err(st) }
 }
 
 priv fn wb_reg_create(root: u64, subkey: str, sam: u32) -> Result<(u64, u32), u32> needs { port_guest_mem.GuestMemSys, port_wave_abi.WaveHostSys } {
+    let root_norm = wb_norm_hkey(root)
     let sva = wb_stage_u16z(subkey)
     if sva == 0u64 { return .Err(WB_ERR_NOT_ENOUGH_MEM) }
     defer wb_scratch_free(sva)
@@ -727,7 +736,7 @@ priv fn wb_reg_create(root: u64, subkey: str, sam: u32) -> Result<(u64, u32), u3
     defer wb_scratch_free(out_va)
     wb_wr_u64(out_va, 0u64)
     wb_wr_u32(out_va + 8u64, 0u32)
-    let a: [u64; 9] = [root, sva, 0u64, 0u64, 0u64, sam.to_u64(), 0u64, out_va, out_va + 8u64]
+    let a: [u64; 9] = [root_norm, sva, 0u64, 0u64, 0u64, sam.to_u64(), 0u64, out_va, out_va + 8u64]
     let .Some(st_u) = wb_fwd_u64(port_wave_abi.WAVE_OP_REG_CREATE_KEY, 0u64, a) else { return .Err(WB_ERR_NOT_SUPPORTED) }
     let st = wb_u32(st_u)
     if st == 0u32 { .Ok((wb_rd_u64(out_va), wb_rd_u32(out_va + 8u64))) } else { .Err(st) }
@@ -955,10 +964,10 @@ priv fn wb_windows_dir_w() -> Option<str> needs { port_guest_mem.GuestMemSys, po
 }
 
 priv fn wb_msi_ui_level() -> Option<u32> needs { port_guest_mem.GuestMemSys, port_wave_abi.WaveHostSys } {
-    let a: [u64; 2] = [0u64, 0u64]
-    let .Some(r) = wb_call_export("msi.dll", "MsiSetInternalUI", a) else { return .None }
-    let v = wb_u32(r)
-    if v == 0u32 { .None } else { .Some(v) }
+    match wb_msi_ui_get() {
+        .Some((lvl, _)) => .Some(lvl)
+        .None => .None
+    }
 }
 
 priv fn wb_get_local_systime() -> Option<(u16, u16, u16, u16, u16, u16)> needs { port_guest_mem.GuestMemSys, port_wave_abi.WaveHostSys } {

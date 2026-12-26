@@ -377,6 +377,15 @@ pub fn on_close_handle(mut state: MsiBState, handle: u32) needs { port_guest_mem
     }
 }
 
+/// Roll back any active transaction and release all file-record arrays on `MsiCloseAllHandles`.
+pub fn on_close_all_handles(mut state: MsiBState) needs { port_guest_mem.GuestMemSys, MsiBHost } {
+    if state.destroyed { return }
+    let hs: Vec<u32> = []
+    if state.active_tx is .Some(tx) { hs.push(tx.handle) }
+    for k in state.handle_to_array.keys_view() { hs.push(k) }
+    for h in hs { on_close_handle(mut state, h) }
+}
+
 /// Purge cached patch/transform overlays for a removed user SID (`MsiDeleteUserData`).
 pub fn purge_user_sid(mut state: MsiBState, sid: str) {
     let pkeys = state.patches.keys_view()

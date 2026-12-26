@@ -1,0 +1,180 @@
+// SPDX-License-Identifier: MIT OR Apache-2.0
+/// `WaveHost` v2 additive extension `WAVE_OP_SQLITE_OP` (`0x1802`, backed by
+/// `native/sqlite_bridge.{h,c}` and Apple's built-in `/usr/lib/libsqlite3.dylib`).
+///
+/// Zero new TLS or global slots; all guest/host buffer reads and writes are
+/// align-1 safe via `port_guest_mem`.
+namespace port_runner
+
+priv const WAVE_SQLITE_SYNTH_MIN: u64 = 0xFFFF_0000_0000_0000u64
+priv const WAVE_SQLITE_MAX_SUBOP: u64 = 127u64
+
+/// Private FFI surface binding `native/sqlite_bridge.{h,c}` (`aspf_runner_sqlite_*`).
+/// Provided directly at `@c_fn("aspf_runner_wave_host")` so `RunnerHostServices`
+/// and `runtime.blood` stay untouched.
+priv shareable extern service RunnerSqliteFfi {
+    @c_symbol("aspf_runner_sqlite_guest_cb")
+    fn guest_cb() -> std.ffi.CFn<fn(u64, u64, u32, u64) -> u64>
+    fn push_guest_cb(
+        cb: std.ffi.CFn<fn(u64, u64, u32, u64) -> u64>,
+        ctx_h: u64,
+    ) -> u64 = "aspf_runner_sqlite_push_guest_cb"
+    fn pop_guest_cb(token: u64) = "aspf_runner_sqlite_pop_guest_cb"
+    fn dispatch(
+        subop: u32,
+        a0: u64,
+        a1: u64,
+        a2: u64,
+        a3: u64,
+        a4: u64,
+        a5: u64,
+        a6: u64,
+        a7: u64,
+        @ptr in_buf: [u8],
+        in_len: u32,
+        @ptr mut out_buf: [u8],
+        out_cap: u32,
+        @ptr mut rep_u64: [u64],
+    ) -> i32 = "aspf_runner_sqlite_dispatch"
+}
+
+/// Same-thread callback trampoline invoked by `native/sqlite_bridge.c` when a
+/// `libsqlite3` operation fires a guest-registered hook, SQL function,
+/// collation, destructor, R*Tree predicate, virtual table, or VFS callback.
+@c_fn("aspf_runner_sqlite_guest_cb")
+priv fn runner_sqlite_guest_cb(ctx_h: u64, fn_va: u64, nargs: u32, args_ptr: u64) -> u64 {
+    if ctx_h == 0u64 || fn_va == 0u64 || nargs > 7u32 {
+        return 0u64
+    }
+    let .Some(ctx) = wave_host_ctx_clone(ctx_h) else {
+        return 0u64
+    }
+    let out_shards = share_shard_table(ctx.shards)
+    provide {
+        std.sys.SystemFs,
+        std.sys.Clock.Live,
+        std.tasks.PoolTasks,
+        port_guest_mem.GuestMemSys,
+        port_signals.SignalSyms,
+        x86_jit_exec.JitExecSyms,
+        x86_eh.EhCallbackSyms,
+        port_wave_abi.WaveHostSys,
+        RunnerSyms,
+        WaveShardFfi,
+        WaveCaptureOutputSink(std.sync.Mutex.new(move out_shards)),
+        RunnerProcessSpawner.Unavailable,
+        win32_ws2.Ws2Sys,
+        win32_bcrypt.BcryptAppleFfi,
+        win32_crypt32.Crypt32AppleFfi,
+        win32_net.NetAppleFfi,
+        win32_steam.SteamBridgeSys,
+        win32_audio.CoreAudioSys,
+        port_zlib.Zlib,
+        port_metal4.Metal4Ffi,
+        win32_window.WindowAppkitFfi,
+        win32_input.InputMacosFfi,
+        bink2_vt.VideoToolbox,
+        win32_d2d.DWriteAppleFfi,
+        shader_tools.DxcDylibSys,
+        win32_vulkan.MoltenVkSys,
+    } {
+        defer close_wave_host_ctx(move ctx)
+        let op = if fn_va >= WAVE_SQLITE_SYNTH_MIN {
+            port_wave_abi.WAVE_OP_DISPATCH_DLL_EXPORT
+        } else {
+            port_wave_abi.WAVE_OP_CALL_GUEST
+        }
+        let req = port_wave_abi.WaveHostReq.for_op(op)
+        req.a0 = fn_va
+        req.nargs = nargs
+        if nargs > 0u32 && args_ptr == 0u64 {
+            return 0u64
+        }
+        let vals: [u64; 7] = [0u64; 7]
+        for i in 0u32..nargs {
+            let .Ok(v) = try port_guest_mem.probe_ld64(args_ptr + i.to_u64() * 8u64) else {
+                return 0u64
+            }
+            vals[i.to_u64()] = v
+        }
+        req.a1 = vals[0]
+        req.a2 = vals[1]
+        req.a3 = vals[2]
+        req.a4 = vals[3]
+        req.a5 = vals[4]
+        req.a6 = vals[5]
+        req.a7 = vals[6]
+        let rep = port_wave_abi.WaveHostRep.zero()
+        let rc = run_with_wave_base_layers(ctx, req, mut rep)
+        if rc == port_wave_abi.WAVE_HOST_OK { rep.r0 } else { 0u64 }
+    }
+}
+
+/// Dispatch `WAVE_OP_SQLITE_OP` (`0x1802`).
+priv fn wave_op_sqlite(
+    ctx_h: u64,
+    req: port_wave_abi.WaveHostReq,
+    mut rep: port_wave_abi.WaveHostRep,
+) -> i32 needs { port_guest_mem.GuestMemSys, RunnerSqliteFfi } {
+    if req.subop > WAVE_SQLITE_MAX_SUBOP {
+        return port_wave_abi.WAVE_HOST_NOT_SUPPORTED
+    }
+    let in_len = req.in_len.to_u64()
+    if in_len > WAVE_MAX_CRYPTO_IO {
+        return port_wave_abi.WAVE_HOST_INVALID_ARG
+    }
+    let in_data: Vec<u8> = if in_len > 0u64 {
+        let .Some(d) = wave_read_host_bytes(req.in_ptr, in_len) else {
+            return port_wave_abi.WAVE_HOST_ACCESS_DENIED
+        }
+        move d
+    } else {
+        []
+    }
+    let dummy_in: [u8; 1] = [0u8]
+    let out_cap = if req.out_ptr == 0u64 {
+        0u64
+    } else {
+        std.num.min(req.out_cap.to_u64(), WAVE_MAX_CRYPTO_IO)
+    }
+    let out_buf: Vec<u8> = if out_cap > 0u64 { Vec.zeroed_u8(out_cap) } else { [0u8] }
+    let rep_u64: [u64; 6] = [0u64; 6]
+    let tok = if req.subop >= 10u64 {
+        RunnerSqliteFfi.push_guest_cb(RunnerSqliteFfi.guest_cb(), ctx_h)
+    } else {
+        0u64
+    }
+    defer {
+        if tok != 0u64 { RunnerSqliteFfi.pop_guest_cb(tok) }
+    }
+    let in_slice: [u8] = if in_data.is_empty() { dummy_in } else { in_data.view_of() }
+    let rc = RunnerSqliteFfi.dispatch(
+        req.subop.to_u32(),
+        req.a0,
+        req.a1,
+        req.a2,
+        req.a3,
+        req.a4,
+        req.a5,
+        req.a6,
+        req.a7,
+        in_slice,
+        in_len.to_u32(),
+        mut out_buf.view_of_mut(),
+        out_cap.to_u32(),
+        mut rep_u64,
+    )
+    rep.r0 = rep_u64[0]
+    rep.r1 = rep_u64[1]
+    rep.r2 = rep_u64[2]
+    rep.r3 = rep_u64[3]
+    rep.out_len = u32_lo(rep_u64[4])
+    rep.ntstatus = u32_lo(rep_u64[5]).cast_signed()
+    if rc == port_wave_abi.WAVE_HOST_OK && rep.out_len > 0u32 {
+        let wn = rep.out_len.to_u64()
+        if wn > out_cap || (try port_guest_mem.write_from(req.out_ptr, out_buf.view_of()[0u64..wn])).is_err() {
+            return port_wave_abi.WAVE_HOST_ACCESS_DENIED
+        }
+    }
+    rc
+}

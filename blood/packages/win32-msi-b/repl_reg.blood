@@ -1,0 +1,292 @@
+// SPDX-License-Identifier: LGPL-2.1-or-later
+// Derived from crates/win32-rt/src/misc/msi.rs and blood/packages/win32-msi/
+// (adapted from Wine 12.0-rc2 dlls/msi/{msi,registry}.c).
+// Copyright 2002-2005 Mike McCormack, 2005 Aric Stewart for CodeWeavers.
+// See THIRD_PARTY_NOTICES.md and LICENSE-LGPL-2.1.
+
+/// Unified `msi.dll` registration/query replacement exports (`20` `named@ord`
+/// entries) in the `REPL_BASE_OFFSET` (`+0x0002_0000`) sub-band of slot `0x59`,
+/// delegating directly to `win32_msi_b`'s registry-backed query helpers.
+///
+/// `EXPORT_COUNT` (`113`) and `DISPATCH_END` remain unchanged.
+namespace win32_msi_b
+
+/// Byte offset within slot `0x59`'s 16 MiB band for the `20` replacement exports.
+pub const REPL_BASE_OFFSET: u64 = 0x0002_0000u64
+/// Number of `win32-msi` replacement exports owned by `win32_msi_b`.
+pub const REPL_EXPORT_COUNT: u64 = 20u64
+
+priv const USERINFOSTATE_MOREDATA: i32 = -3i32
+priv const USERINFOSTATE_INVALIDARG: i32 = -2i32
+priv const USERINFOSTATE_UNKNOWN: i32 = -1i32
+priv const USERINFOSTATE_ABSENT: i32 = 0i32
+priv const USERINFOSTATE_PRESENT: i32 = 1i32
+
+/// Exact `msi.dll` export names for the `20` replacement slots (`0..20`).
+pub const REPL_EXPORT_NAMES: [str; 20] = [
+    "MsiQueryProductStateA" // 0 (@112)
+    "MsiQueryProductStateW" // 1 (@113)
+    "MsiGetProductInfoA" // 2 (@67)
+    "MsiGetProductInfoW" // 3 (@70)
+    "MsiGetProductInfoExA" // 4 (@247)
+    "MsiGetProductInfoExW" // 5 (@248)
+    "MsiEnumProductsA" // 6 (@44)
+    "MsiEnumProductsW" // 7 (@45)
+    "MsiEnumRelatedProductsA" // 8 (@204)
+    "MsiEnumRelatedProductsW" // 9 (@205)
+    "MsiEnumClientsA" // 10 (@36)
+    "MsiEnumClientsW" // 11 (@37)
+    "MsiQueryFeatureStateA" // 12 (@110)
+    "MsiQueryFeatureStateW" // 13 (@111)
+    "MsiGetComponentPathA" // 14 (@172)
+    "MsiGetComponentPathW" // 15 (@173)
+    "MsiInstallProductA" // 16 (@87)
+    "MsiInstallProductW" // 17 (@88)
+    "MsiGetUserInfoA" // 18 (@81)
+    "MsiGetUserInfoW" // 19 (@82)
+]
+
+/// Verified fixed PE32+ ordinals aligned 1:1 with `REPL_EXPORT_NAMES`.
+pub const REPL_EXPORT_ORDINALS: [u16; 20] = [
+    112u16 // 0: MsiQueryProductStateA
+    113u16 // 1: MsiQueryProductStateW
+    67u16 // 2: MsiGetProductInfoA
+    70u16 // 3: MsiGetProductInfoW
+    247u16 // 4: MsiGetProductInfoExA
+    248u16 // 5: MsiGetProductInfoExW
+    44u16 // 6: MsiEnumProductsA
+    45u16 // 7: MsiEnumProductsW
+    204u16 // 8: MsiEnumRelatedProductsA
+    205u16 // 9: MsiEnumRelatedProductsW
+    36u16 // 10: MsiEnumClientsA
+    37u16 // 11: MsiEnumClientsW
+    110u16 // 12: MsiQueryFeatureStateA
+    111u16 // 13: MsiQueryFeatureStateW
+    172u16 // 14: MsiGetComponentPathA
+    173u16 // 15: MsiGetComponentPathW
+    87u16 // 16: MsiInstallProductA
+    88u16 // 17: MsiInstallProductW
+    81u16 // 18: MsiGetUserInfoA
+    82u16 // 19: MsiGetUserInfoW
+]
+
+pub fn repl_id_from_va(base: u64, stride: u64, va: u64) -> Option<u32> {
+    if base == 0u64 || stride == 0u64 { return .None }
+    let .Some(rbase) = checked_add64(base, REPL_BASE_OFFSET) else { return .None }
+    if va < rbase { return .None }
+    let off = va - rbase
+    if (off % stride) != 0u64 { return .None }
+    let id = off / stride
+    if id < REPL_EXPORT_COUNT { .Some(low_u32(id)) } else { .None }
+}
+
+pub fn register_repl_exports_at(
+    mut reg: win32_abi_core.DllRegistry,
+    base: u64,
+    stride: u64,
+) -> u64 fails { RegisterError } {
+    let .Some(rbase) = checked_add64(base, REPL_BASE_OFFSET) else { fail .AddressOverflow }
+    let .Some(rspan) = checked_mul64(REPL_EXPORT_COUNT, stride) else { fail .AddressOverflow }
+    if checked_add64(rbase, rspan).is_none() { fail .AddressOverflow }
+    let count: u64 = 0u64
+    for i in 0u64..REPL_EXPORT_COUNT {
+        let va = rbase + i * stride
+        let nm = REPL_EXPORT_NAMES[i]
+        if !has_direct_concrete(reg, .Name(nm.clone())) {
+            reg.register_export(MSI_DLL, .Name(nm.clone()), .FnPtr(va))
+            count += 1u64
+        }
+        let ord = REPL_EXPORT_ORDINALS[i]
+        if ord != 0u16 && !has_direct_concrete(reg, .Ordinal(ord)) {
+            reg.register_export(MSI_DLL, .Ordinal(ord), .FnPtr(va))
+            count += 1u64
+        }
+    }
+    count
+}
+
+// ---------------------------------------------------------------------------
+// Exported Win64 registration/query APIs
+// ---------------------------------------------------------------------------
+
+priv fn repl_query_product_state(prod_va: u64, wide: bool) -> i32 needs { port_guest_mem.GuestMemSys, MsiBHost } {
+    if prod_va == 0u64 { return INSTALLSTATE_INVALIDARG }
+    let .Some(prod) = read_text_opt(prod_va, wide, 256u64) else { return INSTALLSTATE_INVALIDARG }
+    reg_product_state(prod)
+}
+
+/// Also called directly by `automation_ops.blood` to avoid a `0x59 -> 0x59` self-call.
+pub fn repl_get_product_info(
+    prod_va: u64,
+    attr_va: u64,
+    buf_va: u64,
+    pcch_va: u64,
+    wide: bool,
+) -> u32 needs { port_guest_mem.GuestMemSys, MsiBHost } {
+    if prod_va == 0u64 || attr_va == 0u64 || (buf_va != 0u64 && pcch_va == 0u64) {
+        return ERROR_INVALID_PARAMETER
+    }
+    let .Some(prod) = read_text_opt(prod_va, wide, 256u64) else { return ERROR_INVALID_PARAMETER }
+    let .Some(attr) = read_text_opt(attr_va, wide, 256u64) else { return ERROR_INVALID_PARAMETER }
+    match reg_product_property(prod, .None, .None, attr) {
+        .Ok(val) => write_msi_string(val, buf_va, pcch_va, wide)
+        .Err(e) => e
+    }
+}
+
+priv fn repl_get_product_info_ex(
+    prod_va: u64,
+    user_va: u64,
+    ctx: u32,
+    prop_va: u64,
+    buf_va: u64,
+    pcch_va: u64,
+    wide: bool,
+) -> u32 needs { port_guest_mem.GuestMemSys, MsiBHost } {
+    if prod_va == 0u64 || prop_va == 0u64 || (buf_va != 0u64 && pcch_va == 0u64) {
+        return ERROR_INVALID_PARAMETER
+    }
+    let .Some(prod) = read_text_opt(prod_va, wide, 256u64) else { return ERROR_INVALID_PARAMETER }
+    let user = read_text_opt(user_va, wide, 512u64)
+    let .Some(prop) = read_text_opt(prop_va, wide, 256u64) else { return ERROR_INVALID_PARAMETER }
+    match reg_product_property(prod, user, .Some(ctx), prop) {
+        .Ok(val) => write_msi_string(val, buf_va, pcch_va, wide)
+        .Err(e) => e
+    }
+}
+
+priv fn repl_enum_products(
+    index: u32,
+    prod_va: u64,
+    wide: bool,
+) -> u32 needs { port_guest_mem.GuestMemSys, MsiBHost } {
+    if prod_va == 0u64 { return ERROR_INVALID_PARAMETER }
+    msi_enum_products_ex(0u64, 0u64, ALL_CONTEXTS, index, prod_va, 0u64, 0u64, 0u64, wide)
+}
+
+priv fn repl_enum_related_products(
+    upg_va: u64,
+    reserved: u32,
+    index: u32,
+    prod_va: u64,
+    wide: bool,
+) -> u32 needs { port_guest_mem.GuestMemSys, MsiBHost } {
+    if upg_va == 0u64 || reserved != 0u32 || prod_va == 0u64 { return ERROR_INVALID_PARAMETER }
+    let .Some(upg) = read_text_opt(upg_va, wide, 256u64) else { return ERROR_INVALID_PARAMETER }
+    let list = match reg_related_products(upg) {
+        .Ok(v) => move v
+        .Err(e) => return e
+    }
+    let idx = index.to_u64()
+    if idx >= list.len() { return ERROR_NO_MORE_ITEMS }
+    write_fixed_z(prod_va, 39u64, list[idx], wide)
+    ERROR_SUCCESS
+}
+
+priv fn repl_enum_clients(
+    mut state: MsiBState,
+    comp_va: u64,
+    index: u32,
+    prod_va: u64,
+    wide: bool,
+) -> u32 needs { port_guest_mem.GuestMemSys, MsiBHost } {
+    if comp_va == 0u64 || prod_va == 0u64 { return ERROR_INVALID_PARAMETER }
+    enum_components_impl(mut state, true, comp_va, 0u64, ALL_CONTEXTS, index, prod_va, 0u64, 0u64, 0u64, false, wide)
+}
+
+priv fn repl_query_feature_state(
+    mut state: MsiBState,
+    prod_va: u64,
+    feat_va: u64,
+    wide: bool,
+) -> i32 needs { port_guest_mem.GuestMemSys, MsiBHost } {
+    if prod_va == 0u64 || feat_va == 0u64 { return INSTALLSTATE_INVALIDARG }
+    let .Some(prod) = read_text_opt(prod_va, wide, 256u64) else { return INSTALLSTATE_INVALIDARG }
+    let .Some(feat) = read_text_opt(feat_va, wide, 256u64) else { return INSTALLSTATE_INVALIDARG }
+    let .Some(code) = pack_guid(prod) else { return INSTALLSTATE_INVALIDARG }
+    let scope = match scope_locate(code) {
+        .Ok(s) => move s
+        .Err(e) => return if e == ERROR_UNKNOWN_PRODUCT { INSTALLSTATE_UNKNOWN } else { INSTALLSTATE_INVALIDARG }
+    }
+    match reg_feature_state(mut state, prod, .None, scope.context, feat) {
+        .Ok(st) => st
+        .Err(e) => {
+            if e == ERROR_UNKNOWN_PRODUCT || e == ERROR_UNKNOWN_FEATURE { INSTALLSTATE_UNKNOWN }
+            else if e == ERROR_BAD_CONFIGURATION { INSTALLSTATE_BADCONFIG }
+            else { INSTALLSTATE_INVALIDARG }
+        }
+    }
+}
+
+priv fn repl_get_user_info(
+    prod_va: u64,
+    user_va: u64,
+    pcch_user: u64,
+    org_va: u64,
+    pcch_org: u64,
+    serial_va: u64,
+    pcch_serial: u64,
+    wide: bool,
+) -> i32 needs { port_guest_mem.GuestMemSys, MsiBHost } {
+    if (user_va != 0u64 && pcch_user == 0u64)
+        || (org_va != 0u64 && pcch_org == 0u64)
+        || (serial_va != 0u64 && pcch_serial == 0u64)
+    {
+        return USERINFOSTATE_INVALIDARG
+    }
+    if prod_va == 0u64 { return USERINFOSTATE_INVALIDARG }
+    let .Some(prod) = read_text_opt(prod_va, wide, 256u64) else { return USERINFOSTATE_INVALIDARG }
+    let .Some(code) = pack_guid(prod) else { return USERINFOSTATE_INVALIDARG }
+    let scope = match scope_locate(code) {
+        .Ok(s) => move s
+        .Err(_) => return USERINFOSTATE_UNKNOWN
+    }
+    let .Some(ph) = scope_open_props(scope, code) else { return USERINFOSTATE_ABSENT }
+    let u_opt: Option<str> = match key_text(ph, "RegOwner") { .Ok(v) => move v, .Err(_) => .None }
+    let o_opt: Option<str> = match key_text(ph, "RegCompany") { .Ok(v) => move v, .Err(_) => .None }
+    let p_opt: Option<str> = match key_text(ph, "ProductID") { .Ok(v) => move v, .Err(_) => .None }
+    MsiBHost.reg_close_key(ph)
+    if u_opt.is_none() && o_opt.is_none() && p_opt.is_none() { return USERINFOSTATE_ABSENT }
+    let u = match u_opt { .Some(s) => move s, .None => "" }
+    let o = match o_opt { .Some(s) => move s, .None => "" }
+    let p = match p_opt { .Some(s) => move s, .None => "" }
+    let more = false
+    let su = write_msi_string(u, user_va, pcch_user, wide)
+    if su == ERROR_MORE_DATA { more = true } else if su != ERROR_SUCCESS { return USERINFOSTATE_INVALIDARG }
+    let so = write_msi_string(o, org_va, pcch_org, wide)
+    if so == ERROR_MORE_DATA { more = true } else if so != ERROR_SUCCESS { return USERINFOSTATE_INVALIDARG }
+    let sp = write_msi_string(p, serial_va, pcch_serial, wide)
+    if sp == ERROR_MORE_DATA { more = true } else if sp != ERROR_SUCCESS { return USERINFOSTATE_INVALIDARG }
+    if more { USERINFOSTATE_MOREDATA } else { USERINFOSTATE_PRESENT }
+}
+
+pub fn dispatch_repl_by_id(
+    mut state: MsiBState,
+    id: u32,
+    a: Win64Args,
+) -> Option<u64> needs { port_guest_mem.GuestMemSys, MsiBHost } {
+    if state.destroyed || id.to_u64() >= REPL_EXPORT_COUNT { return .None }
+    match id {
+        0u32 => .Some(i32_to_u64(repl_query_product_state(a.rcx, false)))
+        1u32 => .Some(i32_to_u64(repl_query_product_state(a.rcx, true)))
+        2u32 => .Some(repl_get_product_info(a.rcx, a.rdx, a.r8, a.r9, false).to_u64())
+        3u32 => .Some(repl_get_product_info(a.rcx, a.rdx, a.r8, a.r9, true).to_u64())
+        4u32 => .Some(repl_get_product_info_ex(a.rcx, a.rdx, low_u32(a.r8), a.r9, a.arg(4u64), a.arg(5u64), false).to_u64())
+        5u32 => .Some(repl_get_product_info_ex(a.rcx, a.rdx, low_u32(a.r8), a.r9, a.arg(4u64), a.arg(5u64), true).to_u64())
+        6u32 => .Some(repl_enum_products(low_u32(a.rcx), a.rdx, false).to_u64())
+        7u32 => .Some(repl_enum_products(low_u32(a.rcx), a.rdx, true).to_u64())
+        8u32 => .Some(repl_enum_related_products(a.rcx, low_u32(a.rdx), low_u32(a.r8), a.r9, false).to_u64())
+        9u32 => .Some(repl_enum_related_products(a.rcx, low_u32(a.rdx), low_u32(a.r8), a.r9, true).to_u64())
+        10u32 => .Some(repl_enum_clients(mut state, a.rcx, low_u32(a.rdx), a.r8, false).to_u64())
+        11u32 => .Some(repl_enum_clients(mut state, a.rcx, low_u32(a.rdx), a.r8, true).to_u64())
+        12u32 => .Some(i32_to_u64(repl_query_feature_state(mut state, a.rcx, a.rdx, false)))
+        13u32 => .Some(i32_to_u64(repl_query_feature_state(mut state, a.rcx, a.rdx, true)))
+        14u32 => .Some(i32_to_u64(msi_get_component_path_ex(a.rcx, a.rdx, 0u64, ALL_CONTEXTS, a.r8, a.r9, false)))
+        15u32 => .Some(i32_to_u64(msi_get_component_path_ex(a.rcx, a.rdx, 0u64, ALL_CONTEXTS, a.r8, a.r9, true)))
+        16u32 => .Some(ERROR_CALL_NOT_IMPLEMENTED.to_u64())
+        17u32 => .Some(ERROR_CALL_NOT_IMPLEMENTED.to_u64())
+        18u32 => .Some(i32_to_u64(repl_get_user_info(a.rcx, a.rdx, a.r8, a.r9, a.arg(4u64), a.arg(5u64), a.arg(6u64), false)))
+        19u32 => .Some(i32_to_u64(repl_get_user_info(a.rcx, a.rdx, a.r8, a.r9, a.arg(4u64), a.arg(5u64), a.arg(6u64), true)))
+        _ => .None
+    }
+}

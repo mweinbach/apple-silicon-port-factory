@@ -73,8 +73,10 @@ test "registration_contract_and_ordinals" {
     assert (try register_exports_at(mut reg, std.u64.MAX - 16u64, 16u64)).is_err()
 
     let inserted = register_exports(mut reg)?
-    assert inserted == 225u64
+    assert inserted == 265u64 // 225 + 40 repl
     assert register_exports(mut reg)? == 0u64
+    assert (reg.resolve_name("msi.dll", "MsiQueryProductStateW")?) == .FnPtr(DISPATCH_BASE + REPL_BASE_OFFSET + 16u64)
+    assert (reg.resolve_ordinal("msi.dll", 113u16)?) == .FnPtr(DISPATCH_BASE + REPL_BASE_OFFSET + 16u64)
 
     let ord_seen: Set<u16> = Set.new()
     let unnumbered: u64 = 0u64
@@ -121,7 +123,7 @@ test "registration_contract_and_ordinals" {
     )
     reg2.register_export("msi.dll", .Ordinal(191u16), .Forward { dll: "other.dll", key: .Name("X") })
     let ins2 = register_exports(mut reg2)?
-    assert ins2 == 224u64
+    assert ins2 == 264u64 // 224 + 40 repl
     assert (reg2.resolve_name("msi.dll", "MsiFormatRecordW")?) == .FnPtr(0xFFFF_1234_0000_0000u64)
     let .Some(pc_id) = export_id_by_name("MsiGetProductCodeW") else { assert false; return }
     assert (reg2.resolve_name("msi.dll", "MsiGetProductCodeW")?) == .FnPtr(DISPATCH_BASE + pc_id.to_u64() * 16u64)

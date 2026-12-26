@@ -199,7 +199,37 @@ priv fn msi_open_database_impl(
         return ERROR_INVALID_PARAMETER
     }
     if sz_persist == MSIDBOPEN_CREATE || sz_persist == MSIDBOPEN_CREATEDIRECT {
-        return ERROR_CALL_NOT_IMPLEMENTED
+        let path = match read_guest_str_req(sz_database_path, MAX_MSI_STRING_SCAN, wide) {
+            .Ok(s) => move s
+            .Err(code) => return code
+        }
+        let raw = match (try MsiDatabase.empty_cfb_bytes()) {
+            .Ok(b) => move b
+            .Err(err) => return err.code
+        }
+        if !path.is_empty() {
+            let host_path = try {
+                state.vfs.resolve(path)?
+            } catch {
+                e => return if map_vfs_err_open(e) == ERROR_BAD_PATHNAME { ERROR_BAD_PATHNAME } else { ERROR_OPEN_FAILED }
+            }
+            if (try std.sys.Fs.lstat(host_path)) is .Ok(st) && st.kind != .File {
+                return ERROR_OPEN_FAILED
+            }
+            if (try std.sys.Fs.write(host_path, raw)).is_err() {
+                return ERROR_OPEN_FAILED
+            }
+        }
+        let db = match (try MsiDatabase.from_bytes(move raw)) {
+            .Ok(d) => move d
+            .Err(err) => return err.code
+        }
+        db.writable = true
+        let .Some(handle) = slab_alloc(mut state.databases, move db) else {
+            return ERROR_OUTOFMEMORY
+        }
+        let _ = guest_write_u32(ph_database, handle)
+        return ERROR_SUCCESS
     }
     if sz_persist != MSIDBOPEN_READONLY
         && sz_persist != MSIDBOPEN_TRANSACT
@@ -256,10 +286,13 @@ pub fn msi_open_database_w(
 /// Win32 `MsiGetDatabaseState`. Returns `MSIDBSTATE_READ` (`0`) for valid
 /// databases (all opened databases are read-only) or `MSIDBSTATE_ERROR` (`-1`).
 pub fn msi_get_database_state(state: MsiState, h_database: u32) -> i32 {
-    if state.destroyed || !slab_contains(state.databases, h_database) {
+    if state.destroyed {
         return MSIDBSTATE_ERROR
     }
-    MSIDBSTATE_READ
+    let .Some(db) = slab_get(state.databases, h_database) else {
+        return MSIDBSTATE_ERROR
+    }
+    if db.writable { MSIDBSTATE_WRITE } else { MSIDBSTATE_READ }
 }
 
 priv fn msi_database_open_view_impl(

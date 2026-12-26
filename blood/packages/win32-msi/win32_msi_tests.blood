@@ -388,10 +388,23 @@ test "end-to-end MSI open, SQL view, two-call strings, binary stream, summary in
             let p_cch = buf + 577         // +1 unaligned
             let p_out = buf + 601         // +1 unaligned
 
-            // CREATE / CREATEDIRECT honestly return ERROR_CALL_NOT_IMPLEMENTED.
-            put_w(p_path, win_file)
-            assert msi_open_database_w(mut state, p_path, MSIDBOPEN_CREATE, p_hdb) == ERROR_CALL_NOT_IMPLEMENTED
-            assert msi_open_database_w(mut state, p_path, MSIDBOPEN_CREATEDIRECT, p_hdb) == ERROR_CALL_NOT_IMPLEMENTED
+            // CREATE / CREATEDIRECT create a valid writable empty MSI (and reject traversal).
+            put_w(p_path, "C:\\pkg\\created1.msi")
+            assert msi_open_database_w(mut state, p_path, MSIDBOPEN_CREATE, p_hdb) == ERROR_SUCCESS
+            let h_c1 = port_guest_mem.GuestMemSys.rd_u32(p_hdb)
+            assert h_c1 != 0 && msi_get_database_state(state, h_c1) == MSIDBSTATE_WRITE
+            assert msi_close_handle(mut state, h_c1) == ERROR_SUCCESS
+            put_w(p_path, "C:\\pkg\\created2.msi")
+            assert msi_open_database_w(mut state, p_path, MSIDBOPEN_CREATEDIRECT, p_hdb) == ERROR_SUCCESS
+            let h_c2 = port_guest_mem.GuestMemSys.rd_u32(p_hdb)
+            assert h_c2 != 0 && msi_get_database_state(state, h_c2) == MSIDBSTATE_WRITE
+            assert msi_close_handle(mut state, h_c2) == ERROR_SUCCESS
+            put_w(p_path, "")
+            assert msi_open_database_w(mut state, p_path, MSIDBOPEN_CREATE, p_hdb) == ERROR_SUCCESS
+            let h_cm = port_guest_mem.GuestMemSys.rd_u32(p_hdb)
+            assert h_cm != 0 && msi_close_handle(mut state, h_cm) == ERROR_SUCCESS
+            put_w(p_path, "C:\\..\\evil.msi")
+            assert msi_open_database_w(mut state, p_path, MSIDBOPEN_CREATE, p_hdb) == ERROR_BAD_PATHNAME
 
             // Missing file returns ERROR_OPEN_FAILED; traversal returns ERROR_BAD_PATHNAME.
             put_w(p_path, "C:\\pkg\\nope.msi")

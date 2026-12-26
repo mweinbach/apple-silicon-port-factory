@@ -587,48 +587,50 @@ priv fn auto_installer(mut state: MsiBState, this_va: u64, id: i32, args: AutoAr
             heap_free_raw(mut state, a_va)
             return .Err(E_OUTOFMEMORY)
         }
-        let r = if id == 18i32 {
-            let pf: [u64; 2] = [c_va, a_va]
-            host_call_wstr(mut state, "MsiGetProductInfoW", pf)
+        let cap: u64 = 128u64
+        let buf = heap_alloc_raw(mut state, cap * 2u64 + 8u64, true)
+        let r: Result<AutoOutput, i32> = if buf == 0u64 {
+            .Err(E_OUTOFMEMORY)
         } else {
-            let cap: u64 = 128u64
-            let buf = heap_alloc_raw(mut state, cap * 2u64 + 8u64, true)
-            let res: Result<AutoOutput, i32> = if buf == 0u64 {
-                .Err(E_OUTOFMEMORY)
+            let lva = buf + cap * 2u64
+            let _ = wr_u32(lva, cap.to_u32())
+            let st = if id == 18i32 {
+                repl_get_product_info(c_va, a_va, buf, lva, true)
             } else {
-                let lva = buf + cap * 2u64
-                let _ = wr_u32(lva, cap.to_u32())
-                let st = msi_get_patch_info(c_va, a_va, buf, lva, false, 0u64, 0u64, 0u32, true)
-                if st == ERROR_MORE_DATA {
-                    let need = (rd_u32(lva) ?? 0u32).to_u64() + 1u64
-                    heap_free_raw(mut state, buf)
-                    buf = 0u64
-                    if need <= 16u64 * 1024u64 * 1024u64 {
-                        cap = need
-                        buf = heap_alloc_raw(mut state, cap * 2u64 + 8u64, true)
-                        if buf != 0u64 {
-                            lva = buf + cap * 2u64
-                            let _ = wr_u32(lva, cap.to_u32())
-                            st = msi_get_patch_info(c_va, a_va, buf, lva, false, 0u64, 0u64, 0u32, true)
+                msi_get_patch_info(c_va, a_va, buf, lva, false, 0u64, 0u64, 0u32, true)
+            }
+            if st == ERROR_MORE_DATA {
+                let need = (rd_u32(lva) ?? 0u32).to_u64() + 1u64
+                heap_free_raw(mut state, buf)
+                buf = 0u64
+                if need <= 16u64 * 1024u64 * 1024u64 {
+                    cap = need
+                    buf = heap_alloc_raw(mut state, cap * 2u64 + 8u64, true)
+                    if buf != 0u64 {
+                        lva = buf + cap * 2u64
+                        let _ = wr_u32(lva, cap.to_u32())
+                        st = if id == 18i32 {
+                            repl_get_product_info(c_va, a_va, buf, lva, true)
+                        } else {
+                            msi_get_patch_info(c_va, a_va, buf, lva, false, 0u64, 0u64, 0u32, true)
                         }
                     }
                 }
-                if buf == 0u64 {
-                    .Err(E_OUTOFMEMORY)
+            }
+            if buf == 0u64 {
+                .Err(E_OUTOFMEMORY)
+            } else {
+                let n = (rd_u32(lva) ?? 0u32).to_u64()
+                if st == ERROR_SUCCESS && n < cap {
+                    let u: Vec<u16> = Vec.with_capacity(n)
+                    for i in 0u64..n { u.push(rd_u16(buf + i * 2u64) ?? 0u16) }
+                    .Ok(.Text(move u))
                 } else {
-                    let n = (rd_u32(lva) ?? 0u32).to_u64()
-                    if st == ERROR_SUCCESS && n < cap {
-                        let u: Vec<u16> = Vec.with_capacity(n)
-                        for i in 0u64..n { u.push(rd_u16(buf + i * 2u64) ?? 0u16) }
-                        .Ok(.Text(move u))
-                    } else {
-                        .Err(DISP_E_EXCEPTION)
-                    }
+                    .Err(DISP_E_EXCEPTION)
                 }
             }
-            heap_free_raw(mut state, buf)
-            move res
         }
+        heap_free_raw(mut state, buf)
         heap_free_raw(mut state, c_va)
         heap_free_raw(mut state, a_va)
         return move r

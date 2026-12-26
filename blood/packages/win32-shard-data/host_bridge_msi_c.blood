@@ -6,6 +6,10 @@ priv fn msi_c_check_leaf(name: str) -> bool {
     !name.is_empty() && name != "." && name != ".." && !name.contains("\\") && !name.contains("/")
 }
 
+/// Internal `HostInstall.db_handle` tag (`kind=12, gen=0xFFF`) mapping directly
+/// into `MsiCoreState.db_pool`; never returned to guest callers.
+priv const MSI_C_INTERNAL_DB_POOL_PREFIX: u32 = 0xFFFC_0000u32
+
 priv layer WaveMsiCHost(
     sh: std.sync.Shared<port_wave_abi.ShardPkgTable>,
 ): win32_msi_c.MsiCHost needs {
@@ -26,7 +30,15 @@ priv layer WaveMsiCHost(
             match tbl.try_claim<Vec<win32_msi_core.MsiCoreState>>(SLOT_MSI_CORE) {
                 .Claimed { lease, value } => {
                     let out: Option<win32_msi_c.HostDatabase> = if value.is_empty() { .None } else {
-                        match value[0].databases.values.lookup(handle) {
+                        let pool_id: Option<u32> = match value[0].databases.values.lookup(handle) {
+                            .Some(id) => .Some(id)
+                            .None => if (handle & 0xFFFF_0000u32) == MSI_C_INTERNAL_DB_POOL_PREFIX {
+                                .Some(handle & 0xFFFFu32)
+                            } else {
+                                .None
+                            }
+                        }
+                        match pool_id {
                             .Some(db_id) => match value[0].db_pool.get_view(db_id) {
                                 .Some(db) => .Some(win32_msi_c.HostDatabase { id: db_id.to_u64(), db: msi_core_db_to_c(db) })
                                 .None => .None
@@ -138,8 +150,7 @@ priv layer WaveMsiCHost(
             }
         }
         if closed_core is .Some(rc) { return rc }
-        let a: [u64; 1] = [handle.to_u64()]
-        wb_u32(wb_call_export("msi.dll", "MsiCloseHandle", a) ?? WB_ERR_INVALID_HANDLE.to_u64())
+        WB_ERR_INVALID_HANDLE
     }
 
     fn set_error_record(move rec: Option<win32_msi_c.MsiRecord>) {
@@ -165,7 +176,11 @@ priv layer WaveMsiCHost(
                     let out: Option<win32_msi_c.HostInstall> = if value.is_empty() { .None } else {
                         match value[0].installs.values.get_view(handle) {
                             .Some(inst) => .Some(win32_msi_c.HostInstall {
-                                db_handle: inst.db_id
+                                db_handle: if inst.db_id != 0u32 && inst.db_id <= 0xFFFFu32 {
+                                    MSI_C_INTERNAL_DB_POOL_PREFIX | inst.db_id
+                                } else {
+                                    0u32
+                                }
                                 db_id: inst.db_id.to_u64()
                                 ui_level: inst.ui_level
                                 has_log: inst.log_id != 0u32
@@ -342,12 +357,10 @@ priv layer WaveMsiCHost(
     }
 
     fn ui_owner_hwnd() -> u64 {
-        let hva = wb_scratch_alloc(8u64)
-        if hva == 0u64 { return 0u64 }
-        defer wb_scratch_free(hva)
-        wb_wr_u64(hva, 0u64)
-        let a: [u64; 2] = [0u64, hva]
-        if wb_call_export("msi.dll", "MsiSetInternalUI", a).is_some() { wb_rd_u64(hva) } else { 0u64 }
+        match wb_msi_ui_get() {
+            .Some((_, owner)) => owner
+            .None => 0u64
+        }
     }
 
     fn ui_message_box_w(owner: u64, text: str, caption: Option<str>, style: u32) -> i32 {

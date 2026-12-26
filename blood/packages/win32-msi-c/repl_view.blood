@@ -1,0 +1,233 @@
+// SPDX-License-Identifier: LGPL-2.1-or-later
+// Derived from crates/win32-rt/src/misc/msi.rs and blood/packages/win32-msi/
+// (adapted from Wine 12.0-rc2 dlls/msi/msiquery.c).
+// Copyright 2002-2005 Mike McCormack for CodeWeavers and the Wine project authors.
+// See THIRD_PARTY_NOTICES.md and LICENSE-LGPL-2.1.
+
+/// Unified `msi.dll` view replacement exports (`6` `named@ord` entries) in the
+/// `REPL_BASE_OFFSET` (`+0x0002_0000`) sub-band of slot `0x5A`, using disjoint
+/// `MSIHANDLE` kind `HANDLE_KIND_VIEW = 11` (above `win32-msi` `1..=5` and
+/// `win32-msi-core` `6..=10`).
+///
+/// `EXPORT_COUNT` (`47`) and `DISPATCH_END` remain unchanged.
+namespace win32_msi_c
+
+/// Disjoint 4-bit handle kind tag (bits `19:16`) for views owned by `win32_msi_c`.
+pub const HANDLE_KIND_VIEW: u32 = 11u32
+
+/// Byte offset within slot `0x5A`'s 16 MiB band for the `6` replacement exports.
+pub const REPL_BASE_OFFSET: u64 = 0x0002_0000u64
+/// Number of `win32-msi` replacement exports owned by `win32_msi_c`.
+pub const REPL_EXPORT_COUNT: u64 = 6u64
+
+priv const ERROR_INVALID_HANDLE_STATE: u32 = 1609u32
+priv const MAX_MSI_SQL_SCAN: u64 = 65_536u64
+
+/// Exact `msi.dll` export names for the `6` view replacement slots (`0..6`).
+pub const REPL_EXPORT_NAMES: [str; 6] = [
+    "MsiDatabaseOpenViewA" // 0 (@31)
+    "MsiDatabaseOpenViewW" // 1 (@32)
+    "MsiViewExecute" // 2 (@159)
+    "MsiViewFetch" // 3 (@160)
+    "MsiViewClose" // 4 (@158)
+    "MsiViewGetColumnInfo" // 5 (@166)
+]
+
+/// Verified fixed PE32+ ordinals aligned 1:1 with `REPL_EXPORT_NAMES`.
+pub const REPL_EXPORT_ORDINALS: [u16; 6] = [
+    31u16 // 0: MsiDatabaseOpenViewA
+    32u16 // 1: MsiDatabaseOpenViewW
+    159u16 // 2: MsiViewExecute
+    160u16 // 3: MsiViewFetch
+    158u16 // 4: MsiViewClose
+    166u16 // 5: MsiViewGetColumnInfo
+]
+
+pub fn repl_id_from_va_at(va: u64, base: u64, stride: u64) -> Option<u64> {
+    if base == 0u64 || stride == 0u64 { return .None }
+    let .Some(rbase) = checked_add64(base, REPL_BASE_OFFSET) else { return .None }
+    if va < rbase { return .None }
+    let off = va - rbase
+    if (off % stride) != 0u64 { return .None }
+    let id = off / stride
+    if id < REPL_EXPORT_COUNT { .Some(id) } else { .None }
+}
+
+pub fn repl_id_from_va(va: u64) -> Option<u64> {
+    repl_id_from_va_at(va, DISPATCH_BASE, DISPATCH_STRIDE)
+}
+
+priv fn reg_has_concrete(reg: win32_abi_core.DllRegistry, key: win32_abi_core.ExportKey) -> bool {
+    if !reg.contains_direct(MSI_DLL, key) { return false }
+    match try reg.resolve_detailed(MSI_DLL, key) {
+        .Ok(r) => r.hops == 0u64 && (r.target is .FnPtr(_) || r.target is .DataPtr(_))
+        .Err(_) => false
+    }
+}
+
+pub fn register_repl_exports_at(
+    mut reg: win32_abi_core.DllRegistry,
+    base: u64,
+    stride: u64,
+) -> Result<u64, RegisterError> {
+    let .Some(rbase) = checked_add64(base, REPL_BASE_OFFSET) else { return .Err(.AddressOverflow) }
+    let .Some(rspan) = checked_mul64(REPL_EXPORT_COUNT, stride) else { return .Err(.AddressOverflow) }
+    if checked_add64(rbase, rspan).is_none() { return .Err(.AddressOverflow) }
+    for i in 0u64..REPL_EXPORT_COUNT {
+        let va = rbase + (i * stride)
+        let nm = REPL_EXPORT_NAMES[i]
+        if !reg_has_concrete(reg, .Name(nm.clone())) {
+            reg.register_export(MSI_DLL, .Name(nm.clone()), .FnPtr(va))
+        }
+        let ord = REPL_EXPORT_ORDINALS[i]
+        if ord != 0u16 && !reg_has_concrete(reg, .Ordinal(ord)) {
+            reg.register_export(MSI_DLL, .Ordinal(ord), .FnPtr(va))
+        }
+    }
+    .Ok(REPL_EXPORT_COUNT)
+}
+
+// ---------------------------------------------------------------------------
+// Disjoint generational view `MSIHANDLE` allocation & lifecycle
+// ---------------------------------------------------------------------------
+
+priv fn alloc_view_handle(mut s: MsiCState) -> u32 {
+    if s.destroyed || s.views.len() >= 65_535u64 { return 0u32 }
+    for _ in 0u32..65_535u32 {
+        let seq = s.next_view_seq
+        s.next_view_seq = std.u32.wrapping_add(seq, 1u32)
+        if s.next_view_seq == 0u32 { s.next_view_seq = 1u32 }
+        let slot1 = (seq % 65_535u32) + 1u32
+        let gen = ((seq / 65_535u32) % 4095u32) + 1u32
+        let h = (gen << 20u32) | (HANDLE_KIND_VIEW << 16u32) | slot1
+        if !s.views.contains(h) { return h }
+    }
+    0u32
+}
+
+/// True iff `h` is a live view `MSIHANDLE` owned by `win32_msi_c`.
+pub fn owns_view_handle(s: MsiCState, h: u32) -> bool {
+    !s.destroyed && ((h >> 16u32) & 0xFu32) == HANDLE_KIND_VIEW && s.views.contains(h)
+}
+
+/// Close and free a single view `MSIHANDLE`, returning `ERROR_SUCCESS` or `ERROR_INVALID_HANDLE`.
+pub fn close_view_handle(mut s: MsiCState, h: u32) -> u32 {
+    if !owns_view_handle(s, h) { return ERROR_INVALID_HANDLE }
+    s.on_handle_closed(h)
+    ERROR_SUCCESS
+}
+
+/// Close and free all live view `MSIHANDLE`s and return the number closed.
+pub fn close_all_view_handles(mut s: MsiCState) -> u32 {
+    if s.destroyed { return 0u32 }
+    let keys: Vec<u32> = []
+    for k in s.views.keys_view() { keys.push(k) }
+    let closed: u32 = 0u32
+    for k in keys {
+        s.on_handle_closed(k)
+        closed += 1u32
+    }
+    closed
+}
+
+// ---------------------------------------------------------------------------
+// Exported Win64 view APIs
+// ---------------------------------------------------------------------------
+
+priv fn repl_open_view(
+    mut s: MsiCState,
+    h_db: u32,
+    query_va: u64,
+    ph_view_va: u64,
+    wide: bool,
+) -> u32 needs { port_guest_mem.GuestMemSys, MsiCHost } {
+    if s.destroyed { return ERROR_INVALID_HANDLE }
+    if query_va == 0u64 || ph_view_va == 0u64 || MsiCHost.guest_inaccessible(ph_view_va, 4u64, true) {
+        return ERROR_INVALID_PARAMETER
+    }
+    let _ = wr_u32(ph_view_va, 0u32)
+    let sql = match read_input_text(query_va, wide, MAX_MSI_SQL_SCAN) {
+        .Ok(t) => move t
+        .Err(e) => return e
+    }
+    let vh = alloc_view_handle(mut s)
+    if vh == 0u32 { return ERROR_OUTOFMEMORY }
+    match view_open(mut s, h_db, vh, sql) {
+        .Ok(()) => {
+            let _ = wr_u32(ph_view_va, vh)
+            ERROR_SUCCESS
+        }
+        .Err(e) => e
+    }
+}
+
+priv fn repl_view_fetch(
+    mut s: MsiCState,
+    h_view: u32,
+    ph_rec_va: u64,
+) -> u32 needs { port_guest_mem.GuestMemSys, MsiCHost } {
+    if s.destroyed { return ERROR_INVALID_HANDLE }
+    if ph_rec_va == 0u64 || MsiCHost.guest_inaccessible(ph_rec_va, 4u64, true) {
+        return ERROR_INVALID_PARAMETER
+    }
+    match view_fetch(mut s, h_view) {
+        .Ok(rh) => {
+            let _ = wr_u32(ph_rec_va, rh)
+            ERROR_SUCCESS
+        }
+        .Err(e) => {
+            let _ = wr_u32(ph_rec_va, 0u32)
+            e
+        }
+    }
+}
+
+priv fn repl_view_close(mut s: MsiCState, h_view: u32) -> u32 {
+    if s.destroyed { return ERROR_INVALID_HANDLE }
+    let .Some(v) = s.views.get_view(h_view) else { return ERROR_INVALID_HANDLE }
+    if !v.executed { return ERROR_INVALID_HANDLE_STATE }
+    view_close(mut s, h_view)
+}
+
+priv fn repl_view_get_col_info(
+    s: MsiCState,
+    h_view: u32,
+    info: u32,
+    ph_rec_va: u64,
+) -> u32 needs { port_guest_mem.GuestMemSys, MsiCHost } {
+    if s.destroyed { return ERROR_INVALID_HANDLE }
+    if ph_rec_va == 0u64 || MsiCHost.guest_inaccessible(ph_rec_va, 4u64, true) {
+        return ERROR_INVALID_PARAMETER
+    }
+    if info != MSICOLINFO_NAMES && info != MSICOLINFO_TYPES {
+        return ERROR_INVALID_PARAMETER
+    }
+    let .Some(v) = s.views.get_view(h_view) else { return ERROR_INVALID_HANDLE }
+    let n = v.result_cols.len()
+    let rec = MsiRecord.new(n.to_u32())
+    for i in 0u64..n {
+        let col = v.result_cols[i]
+        let txt = if info == MSICOLINFO_NAMES { col.name.clone() } else { col.col_type.clone() }
+        rec.fields[i + 1u64] = .Str(move txt)
+    }
+    let .Some(rh) = MsiCHost.record_alloc(move rec) else { return ERROR_OUTOFMEMORY }
+    let _ = wr_u32(ph_rec_va, rh)
+    ERROR_SUCCESS
+}
+
+pub fn dispatch_repl_by_id(
+    mut s: MsiCState,
+    id: u64,
+    a: Win64Args,
+) -> Option<u64> needs { port_guest_mem.GuestMemSys, MsiCHost } {
+    if s.destroyed || id >= REPL_EXPORT_COUNT { return .None }
+    match id {
+        0u64 => .Some(repl_open_view(mut s, a.u32(0u64), a.arg(1u64), a.arg(2u64), false).to_u64())
+        1u64 => .Some(repl_open_view(mut s, a.u32(0u64), a.arg(1u64), a.arg(2u64), true).to_u64())
+        2u64 => .Some(view_execute(mut s, a.u32(0u64), a.u32(1u64)).to_u64())
+        3u64 => .Some(repl_view_fetch(mut s, a.u32(0u64), a.arg(1u64)).to_u64())
+        4u64 => .Some(repl_view_close(mut s, a.u32(0u64)).to_u64())
+        5u64 => .Some(repl_view_get_col_info(s, a.u32(0u64), a.u32(1u64), a.arg(2u64)).to_u64())
+        _ => .None
+    }
+}

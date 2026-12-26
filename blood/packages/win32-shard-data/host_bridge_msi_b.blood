@@ -319,8 +319,12 @@ priv layer WaveMsiBHost(
     fn get_ui_level() -> u32 { wb_msi_ui_level() ?? 2u32 }
 
     fn set_ui_level(level: u32) -> u32 {
-        let a: [u64; 2] = [level.to_u64(), 0u64]
-        wb_u32(wb_call_export("msi.dll", "MsiSetInternalUI", a) ?? 0u64)
+        let base = level & 0x1Fu32
+        let flags = level & (std.u32.MAX ^ 0x1Fu32)
+        if base > 5u32 || (flags & (std.u32.MAX ^ 0x03E0u32)) != 0u32 { return 0u32 }
+        let (prev, owner) = wb_msi_ui_get() ?? (2u32, 0u64)
+        if level != 0u32 { wb_msi_ui_set(level, owner) }
+        prev
     }
 
     fn rpc_is_server_listening(_endpoint: str) -> u32 { 1722u32 }
@@ -444,11 +448,22 @@ priv layer WaveMsiBHost(
     // 6. Sibling MSI core (`win32-msi-core`, `win32-msi-c`, `win32-msi`)
     fn msi_is_handle_valid(h: u32) -> bool {
         if h == 0u32 { return false }
-        sh.with { tbl =>
+        let in_core = sh.with { tbl =>
             match tbl.try_claim<Vec<win32_msi_core.MsiCoreState>>(SLOT_MSI_CORE) {
                 .Claimed { lease, value } => {
                     let ok = !value.is_empty() && value[0].owns_handle(h)
                     tbl.release<Vec<win32_msi_core.MsiCoreState>>(SLOT_MSI_CORE, move lease, move value)
+                    ok
+                }
+                .Reentrant | .Contended | .Invalid => false
+            }
+        }
+        if in_core { return true }
+        sh.with { tbl =>
+            match tbl.try_claim<Vec<win32_msi_c.MsiCState>>(SLOT_MSI_C) {
+                .Claimed { lease, value } => {
+                    let ok = !value.is_empty() && win32_msi_c.owns_view_handle(value[0], h)
+                    tbl.release<Vec<win32_msi_c.MsiCState>>(SLOT_MSI_C, move lease, move value)
                     ok
                 }
                 .Reentrant | .Contended | .Invalid => false
@@ -474,9 +489,31 @@ priv layer WaveMsiBHost(
                 }
             }
         }
-        if closed_core is .Some(rc) { return rc }
-        let a: [u64; 1] = [h.to_u64()]
-        wb_u32(wb_call_export("msi.dll", "MsiCloseHandle", a) ?? WB_ERR_INVALID_HANDLE.to_u64())
+        if closed_core is .Some(rc) {
+            if rc == 0u32 {
+                sh.with { tbl =>
+                    if tbl.try_claim<Vec<win32_msi_c.MsiCState>>(SLOT_MSI_C) is .Claimed { lease, value } {
+                        if !value.is_empty() { value[0].on_handle_closed(h) }
+                        tbl.release<Vec<win32_msi_c.MsiCState>>(SLOT_MSI_C, move lease, move value)
+                    }
+                }
+            }
+            return rc
+        }
+        sh.with { tbl =>
+            match tbl.try_claim<Vec<win32_msi_c.MsiCState>>(SLOT_MSI_C) {
+                .Claimed { lease, value } => {
+                    let rc = if value.is_empty() {
+                        WB_ERR_INVALID_HANDLE
+                    } else {
+                        win32_msi_c.close_view_handle(mut value[0], h)
+                    }
+                    tbl.release<Vec<win32_msi_c.MsiCState>>(SLOT_MSI_C, move lease, move value)
+                    rc
+                }
+                .Reentrant | .Contended | .Invalid => WB_ERR_INVALID_HANDLE
+            }
+        }
     }
 
     fn msi_alloc_transaction_handle() -> u32 {

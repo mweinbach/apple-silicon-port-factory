@@ -1,0 +1,522 @@
+// SPDX-License-Identifier: MIT OR Apache-2.0
+/// Flat little-endian wire helpers and metadata/event sync for
+/// `WAVE_OP_SQLITE_OP` (`0x1802`, `native/sqlite_bridge.{h,c}` + Apple
+/// `/usr/lib/libsqlite3.dylib`).
+namespace win32_shard_data
+
+priv const SQ_SLAB_MASK: u64 = 0xFFFF_FF00_0000_0000u64
+priv const SQ_SLAB_MAGIC: u64 = 0x0000_5B00_0000_0000u64
+
+priv const SQ_OP_PROBE: u64 = 1u64
+priv const SQ_OP_TAKE_SPILL: u64 = 2u64
+priv const SQ_OP_SYNC_META: u64 = 3u64
+priv const SQ_OP_POLL_EVENTS: u64 = 4u64
+
+priv const SQ_META_HOOK: u64 = 1u64
+priv const SQ_META_FUNC: u64 = 2u64
+priv const SQ_META_COLL: u64 = 3u64
+priv const SQ_META_PTR: u64 = 4u64
+priv const SQ_META_AV: u64 = 5u64
+priv const SQ_META_CD: u64 = 6u64
+priv const SQ_META_VTAB: u64 = 7u64
+priv const SQ_META_RTREE: u64 = 8u64
+priv const SQ_META_VFS_ENTRY: u64 = 9u64
+
+priv const SQ_EVT_FILE_PROJ: u64 = 1u64
+priv const SQ_EVT_JOURNAL: u64 = 2u64
+priv const SQ_EVT_DESTROY_TOK: u64 = 3u64
+priv const SQ_EVT_DESTROY_BRIDGE: u64 = 4u64
+
+priv struct SqPending {
+    pub hooks: Vec<(u64, u64)> = []
+    pub toks: Vec<(u64, u64, u64)> = [] // (meta_kind, tok, db_h)
+    pub used_native: bool = false
+}
+
+priv fn sq_call(
+    subop: u64,
+    a0: u64,
+    a1: u64,
+    a2: u64,
+    a3: u64,
+    a4: u64,
+    a5: u64,
+) -> Option<port_wave_abi.WaveHostRep> needs {
+    port_guest_mem.GuestMemSys,
+    port_wave_abi.WaveHostSys,
+} {
+    let req = port_wave_abi.WaveHostReq.for_op(port_wave_abi.WAVE_OP_SQLITE_OP)
+    req.subop = subop
+    req.a0 = a0
+    req.a1 = a1
+    req.a2 = a2
+    req.a3 = a3
+    req.a4 = a4
+    req.a5 = a5
+    let rep = port_wave_abi.WaveHostRep.zero()
+    if port_wave_abi.host_call(mut req, mut rep) == port_wave_abi.WAVE_HOST_OK {
+        .Some(move rep)
+    } else {
+        .None
+    }
+}
+
+priv fn sq_call_in(
+    subop: u64,
+    a0: u64,
+    a1: u64,
+    a2: u64,
+    a3: u64,
+    a4: u64,
+    a5: u64,
+    in_buf: [u8],
+) -> Option<port_wave_abi.WaveHostRep> needs {
+    port_guest_mem.GuestMemSys,
+    port_wave_abi.WaveHostSys,
+} {
+    let req = port_wave_abi.WaveHostReq.for_op(port_wave_abi.WAVE_OP_SQLITE_OP)
+    req.subop = subop
+    req.a0 = a0
+    req.a1 = a1
+    req.a2 = a2
+    req.a3 = a3
+    req.a4 = a4
+    req.a5 = a5
+    let rep = port_wave_abi.WaveHostRep.zero()
+    let empty: [u8; 0] = []
+    if port_wave_abi.host_call_bufs(mut req, mut rep, in_buf, mut empty) == port_wave_abi.WAVE_HOST_OK {
+        .Some(move rep)
+    } else {
+        .None
+    }
+}
+
+priv fn sq_call_out(
+    subop: u64,
+    a0: u64,
+    a1: u64,
+    in_buf: [u8],
+    init_cap: u64,
+) -> Option<(port_wave_abi.WaveHostRep, Vec<u8>)> needs {
+    port_guest_mem.GuestMemSys,
+    port_wave_abi.WaveHostSys,
+} {
+    let cap = if init_cap == 0u64 { 128u64 } else { init_cap }
+    let out = Vec.zeroed_u8(cap)
+    let req = port_wave_abi.WaveHostReq.for_op(port_wave_abi.WAVE_OP_SQLITE_OP)
+    req.subop = subop
+    req.a0 = a0
+    req.a1 = a1
+    let rep = port_wave_abi.WaveHostRep.zero()
+    let rc = port_wave_abi.host_call_bufs(mut req, mut rep, in_buf, mut out.view_of_mut())
+    if rc == port_wave_abi.WAVE_HOST_OK {
+        let n = rep.out_len.to_u64()
+        if n <= out.len() { return .Some((move rep, out.slice(0u64, n))) }
+        return .None
+    }
+    if rc != port_wave_abi.WAVE_HOST_BUFFER_TOO_SMALL || rep.out_len == 0u32 || rep.r3 == 0u64 {
+        return .None
+    }
+    let need = rep.out_len.to_u64()
+    let seq = rep.r3
+    let out2 = Vec.zeroed_u8(need)
+    let req2 = port_wave_abi.WaveHostReq.for_op(port_wave_abi.WAVE_OP_SQLITE_OP)
+    req2.subop = SQ_OP_TAKE_SPILL
+    req2.a0 = seq
+    let rep2 = port_wave_abi.WaveHostRep.zero()
+    let empty: [u8; 0] = []
+    if port_wave_abi.host_call_bufs(mut req2, mut rep2, empty, mut out2.view_of_mut()) != port_wave_abi.WAVE_HOST_OK {
+        return .None
+    }
+    let got = std.num.min(rep2.out_len.to_u64(), out2.len())
+    .Some((move rep, out2.slice(0u64, got)))
+}
+
+priv fn sq_call_in7(
+    subop: u64,
+    a0: u64, a1: u64, a2: u64, a3: u64, a4: u64, a5: u64, a6: u64,
+    in_buf: [u8],
+) -> Option<port_wave_abi.WaveHostRep> needs {
+    port_guest_mem.GuestMemSys,
+    port_wave_abi.WaveHostSys,
+} {
+    let req = port_wave_abi.WaveHostReq.for_op(port_wave_abi.WAVE_OP_SQLITE_OP)
+    req.subop = subop
+    req.a0 = a0; req.a1 = a1; req.a2 = a2; req.a3 = a3; req.a4 = a4; req.a5 = a5; req.a6 = a6
+    let rep = port_wave_abi.WaveHostRep.zero()
+    let empty: [u8; 0] = []
+    if port_wave_abi.host_call_bufs(mut req, mut rep, in_buf, mut empty) == port_wave_abi.WAVE_HOST_OK {
+        .Some(move rep)
+    } else {
+        .None
+    }
+}
+
+priv fn sq_is_slab_handle(addr: u64) -> bool {
+    (addr & SQ_SLAB_MASK) == SQ_SLAB_MAGIC && (addr & 7u64) == 0u64
+}
+
+priv fn sq_probe_handle(h: u64) -> bool needs { port_guest_mem.GuestMemSys, port_wave_abi.WaveHostSys } {
+    match sq_call(SQ_OP_PROBE, h, 0u64, 0u64, 0u64, 0u64, 0u64) {
+        .Some(r) => r.r0 != 0u64
+        .None => false
+    }
+}
+
+priv fn sq_hook_kind_u64(k: win32_winsqlite3_ext.HostHookKind) -> u64 {
+    match k {
+        .Busy => 0u64
+        .Progress => 1u64
+        .Commit => 2u64
+        .Rollback => 3u64
+        .Update => 4u64
+        .Trace => 5u64
+        .TraceV2 => 6u64
+        .Profile => 7u64
+        .Authorizer => 8u64
+        .Wal => 9u64
+        .CollationNeeded => 10u64
+        .CollationNeeded16 => 11u64
+    }
+}
+
+priv fn sq_hook_kind_from_u64(v: u64) -> Option<win32_winsqlite3_ext.HostHookKind> {
+    match v {
+        0u64 => .Some(.Busy)
+        1u64 => .Some(.Progress)
+        2u64 => .Some(.Commit)
+        3u64 => .Some(.Rollback)
+        4u64 => .Some(.Update)
+        5u64 => .Some(.Trace)
+        6u64 => .Some(.TraceV2)
+        7u64 => .Some(.Profile)
+        8u64 => .Some(.Authorizer)
+        9u64 => .Some(.Wal)
+        10u64 => .Some(.CollationNeeded)
+        11u64 => .Some(.CollationNeeded16)
+        _ => .None
+    }
+}
+
+priv fn sq_parse_entry_id(priv_name: str) -> u64 {
+    let n = priv_name.len()
+    let i = n
+    let last_us: u64 = n
+    while i > 0u64 {
+        i -= 1u64
+        if priv_name.byte(i) == 95u8 { // '_'
+            last_us = i
+            break
+        }
+    }
+    if last_us + 1u64 >= n { return 0u64 }
+    let tail = priv_name[last_us + 1u64..n]
+    (try std.num.parse_u64(tail)).ok() ?? 0u64
+}
+
+priv fn sq_note_tok(
+    pending: std.sync.Shared<std.sync.Mutex<SqPending>>,
+    kind: u64,
+    tok: u64,
+    db_h: u64,
+) {
+    if tok == 0u64 { return }
+    pending.with { m =>
+        m.with { mut p =>
+            p.toks.push((kind, tok, db_h))
+            p.used_native = true
+        }
+    }
+}
+
+priv fn sq_note_hook(
+    pending: std.sync.Shared<std.sync.Mutex<SqPending>>,
+    db_h: u64,
+    kind: u64,
+) {
+    pending.with { m =>
+        m.with { mut p =>
+            p.hooks.push((db_h, kind))
+            p.used_native = true
+        }
+    }
+}
+
+priv fn sq_sync_vfs_entries(
+    st: win32_winsqlite3_ext.Winsqlite3ExtState,
+) needs { port_guest_mem.GuestMemSys, port_wave_abi.WaveHostSys } {
+    let snap = win32_winsqlite3_ext.vfs_guest_entries_snapshot(st)
+    for i in 0u64..snap.len() {
+        let (eid, gva, view) = snap[i]
+        let b = std.bytes.Bytes.with_capacity(128u64)
+        for mi in 0u64..16u64 {
+            let mv = if mi < view.methods.len() { view.methods[mi] } else { 0u64 }
+            b.push_u64_le(mv)
+        }
+        let _ = sq_call_in(
+            SQ_OP_SYNC_META,
+            SQ_META_VFS_ENTRY,
+            eid,
+            gva,
+            view.app_data,
+            wb_i32_u64(view.file_size),
+            wb_i32_u64(view.max_path),
+            b.view_of(),
+        )
+    }
+}
+
+priv fn sq_flush_pending_and_events(
+    mut st: win32_winsqlite3_ext.Winsqlite3ExtState,
+    hooks: Vec<(u64, u64)>,
+    toks: Vec<(u64, u64, u64)>,
+    sync_vfs: bool,
+) needs { port_guest_mem.GuestMemSys, port_wave_abi.WaveHostSys } {
+    for i in 0u64..hooks.len() {
+        let (db_h, ku) = hooks[i]
+        if sq_hook_kind_from_u64(ku) is .Some(hk) {
+            if win32_winsqlite3_ext.lookup_guest_hook(st, db_h, hk) is .Some(gh) {
+                let empty: [u8; 0] = []
+                let _ = sq_call_in(SQ_OP_SYNC_META, SQ_META_HOOK, ku, db_h, gh.guest_fn, gh.guest_arg, 0u64, empty)
+            }
+        }
+    }
+    let empty: [u8; 0] = []
+    for i in 0u64..toks.len() {
+        let (kind, tok, db_h) = toks[i]
+        match kind {
+            SQ_META_FUNC => if win32_winsqlite3_ext.lookup_guest_func(st, tok) is .Some(r) {
+                let b = std.bytes.Bytes.with_capacity(56u64)
+                b.push_u64_le(r.x_func); b.push_u64_le(r.x_step); b.push_u64_le(r.x_final)
+                b.push_u64_le(r.x_value); b.push_u64_le(r.x_inverse); b.push_u64_le(r.x_destroy)
+                b.push_u64_le(r.guest_arg)
+                let _ = sq_call_in(SQ_OP_SYNC_META, kind, tok, db_h, 0u64, 0u64, 0u64, b.view_of())
+            }
+            SQ_META_COLL => if win32_winsqlite3_ext.lookup_guest_collation(st, tok) is .Some(r) {
+                let _ = sq_call_in(SQ_OP_SYNC_META, kind, tok, db_h, r.x_compare, r.x_destroy, r.guest_arg, empty)
+            }
+            SQ_META_PTR => if win32_winsqlite3_ext.lookup_guest_pointer(st, tok) is .Some(r) {
+                let _ = sq_call_in(SQ_OP_SYNC_META, kind, tok, db_h, r.pointer, r.destructor, 0u64, empty)
+            }
+            SQ_META_AV => if win32_winsqlite3_ext.lookup_autovacuum(st, tok) is .Some(r) {
+                let _ = sq_call_in(SQ_OP_SYNC_META, kind, tok, db_h, r.callback, r.destroy, r.argument, empty)
+            }
+            SQ_META_CD => if win32_winsqlite3_ext.lookup_clientdata(st, tok) is .Some(r) {
+                let _ = sq_call_in(SQ_OP_SYNC_META, kind, tok, db_h, r.value, r.destroy, 0u64, empty)
+            }
+            SQ_META_RTREE => if win32_winsqlite3_ext.lookup_rtree_reg(st, tok) is .Some(r) {
+                let is_g = if r.is_geometry { 1u64 } else { 0u64 }
+                let _ = sq_call_in7(SQ_OP_SYNC_META, kind, tok, db_h, r.callback, r.destructor, r.context, is_g, empty)
+            }
+            SQ_META_VTAB => if win32_winsqlite3_ext.lookup_vtab_reg(st, tok) is .Some(r) {
+                let b = std.bytes.Bytes.with_capacity(192u64)
+                for mi in 0u64..24u64 {
+                    let mv = if mi < r.view.methods.len() { r.view.methods[mi] } else { 0u64 }
+                    b.push_u64_le(mv)
+                }
+                let _ = sq_call_in7(SQ_OP_SYNC_META, kind, tok, db_h, r.original_va, r.aux, r.destructor, wb_i32_u64(r.shadow_slot), b.view_of())
+            }
+            _ => {}
+        }
+    }
+    if sync_vfs {
+        sq_sync_vfs_entries(st)
+    }
+    // Drain pending native->Blood events (bounded loop).
+    for _ in 0u32..16u32 {
+        let .Some((rep, data)) = sq_call_out(SQ_OP_POLL_EVENTS, 0u64, 0u64, empty, 2048u64) else { break }
+        let count = rep.r0
+        if count == 0u64 { break }
+        let dv = data.view_of()
+        for ei in 0u64..count {
+            let off = ei * 32u64
+            if off + 32u64 > dv.len() { break }
+            let tag = std.bytes.load_u64_le(dv, off)
+            let ea = std.bytes.load_u64_le(dv, off + 8u64)
+            let eb = std.bytes.load_u64_le(dv, off + 16u64)
+            let ec = std.bytes.load_u64_le(dv, off + 24u64)
+            if tag == SQ_EVT_FILE_PROJ {
+                win32_winsqlite3_ext.vfs_set_file_projection(mut st, ea, eb)
+            } else if tag == SQ_EVT_JOURNAL {
+                let jop = ec >> 56u32
+                let open_g = ec & 0x00FF_FFFF_FFFF_FFFFu64
+                if jop == 0u64 { win32_winsqlite3_ext.vfs_bind_journal(mut st, ea, eb) }
+                else if jop == 1u64 { win32_winsqlite3_ext.vfs_set_journal_open(mut st, ea, open_g) }
+                else { win32_winsqlite3_ext.vfs_unbind_journal(mut st, ea) }
+            } else if tag == SQ_EVT_DESTROY_BRIDGE {
+                win32_winsqlite3_ext.notify_bridge_destroyed(mut st, ea)
+            } else if tag == SQ_EVT_DESTROY_TOK {
+                let unsynced = ec != 0u64
+                match ea {
+                    SQ_META_FUNC => if win32_winsqlite3_ext.remove_guest_func(mut st, eb) is .Some(r) {
+                        if unsynced && r.x_destroy != 0u64 { let ca: [u64; 1] = [r.guest_arg]; let _ = wb_call_guest(r.x_destroy, ca) }
+                    }
+                    SQ_META_COLL => if win32_winsqlite3_ext.remove_guest_collation(mut st, eb) is .Some(r) {
+                        if unsynced && r.x_destroy != 0u64 { let ca: [u64; 1] = [r.guest_arg]; let _ = wb_call_guest(r.x_destroy, ca) }
+                    }
+                    SQ_META_PTR => if win32_winsqlite3_ext.remove_guest_pointer(mut st, eb) is .Some(r) {
+                        if unsynced && r.destructor != 0u64 { let ca: [u64; 1] = [r.pointer]; let _ = wb_call_guest(r.destructor, ca) }
+                    }
+                    SQ_META_AV => if win32_winsqlite3_ext.remove_autovacuum(mut st, eb) is .Some(r) {
+                        if unsynced && r.destroy != 0u64 { let ca: [u64; 1] = [r.argument]; let _ = wb_call_guest(r.destroy, ca) }
+                    }
+                    SQ_META_CD => if win32_winsqlite3_ext.remove_clientdata(mut st, eb) is .Some(r) {
+                        if unsynced && r.destroy != 0u64 { let ca: [u64; 1] = [r.value]; let _ = wb_call_guest(r.destroy, ca) }
+                    }
+                    SQ_META_VTAB => if win32_winsqlite3_ext.remove_vtab_reg(mut st, eb) is .Some(r) {
+                        if unsynced && r.destructor != 0u64 { let ca: [u64; 1] = [r.aux]; let _ = wb_call_guest(r.destructor, ca) }
+                    }
+                    SQ_META_RTREE => if win32_winsqlite3_ext.remove_rtree_reg(mut st, eb) is .Some(r) {
+                        if unsynced && r.destructor != 0u64 { let ca: [u64; 1] = [r.context]; let _ = wb_call_guest(r.destructor, ca) }
+                    }
+                    _ => {}
+                }
+            }
+        }
+        if rep.r1 == 0u64 { break }
+    }
+}
+
+priv fn sq_op0_i32_ord(op: win32_winsqlite3_ext.HostOp0I32) -> u64 {
+    match op {
+        .LibversionNumber => 0u64
+        .Threadsafe => 1u64
+        .Initialize => 2u64
+        .Shutdown => 3u64
+        .OsInit => 4u64
+        .OsEnd => 5u64
+        .KeywordCount => 6u64
+    }
+}
+
+priv fn sq_op_ptr_i32_ord(op: win32_winsqlite3_ext.HostOpPtrI32) -> u64 {
+    match op {
+        .Close => 0u64
+        .CloseV2 => 1u64
+        .Errcode => 2u64
+        .ExtendedErrcode => 3u64
+        .ErrorOffset => 4u64
+        .SystemErrno => 5u64
+        .Step => 6u64
+        .Finalize => 7u64
+        .Reset => 8u64
+        .ClearBindings => 9u64
+        .BindParameterCount => 10u64
+        .ColumnCount => 11u64
+        .DataCount => 12u64
+        .Changes => 13u64
+        .TotalChanges => 14u64
+        .GetAutocommit => 15u64
+        .IsInterrupted => 16u64
+        .Complete => 17u64
+        .Complete16 => 18u64
+        .DbReleaseMemory => 19u64
+        .DbCacheflush => 20u64
+        .StmtReadonly => 21u64
+        .StmtBusy => 22u64
+        .StmtIsExplain => 23u64
+        .Expired => 24u64
+        .CompileoptionUsed => 25u64
+        .MutexTry => 26u64
+        .BackupFinish => 27u64
+        .BackupRemaining => 28u64
+        .BackupPagecount => 29u64
+        .BlobClose => 30u64
+        .BlobBytes => 31u64
+        .StrErrcode => 32u64
+        .StrLength => 33u64
+        .AggregateCount => 34u64
+        .ValueType => 35u64
+        .ValueNumericType => 36u64
+        .ValueInt => 37u64
+        .ValueBytes => 38u64
+        .ValueBytes16 => 39u64
+        .ValueFromBind => 40u64
+        .ValueNochange => 41u64
+        .ValueEncoding => 42u64
+        .VtabOnConflict => 43u64
+        .VtabNochange => 44u64
+        .VtabDistinct => 45u64
+    }
+}
+
+priv fn sq_op_ptr_ptr_ord(op: win32_winsqlite3_ext.HostOpPtrPtr) -> u64 {
+    match op {
+        .Errmsg => 0u64
+        .Errmsg16 => 1u64
+        .DbHandle => 2u64
+        .DbMutex => 3u64
+        .Sql => 4u64
+        .ExpandedSql => 5u64
+        .FilenameDatabase => 6u64
+        .FilenameJournal => 7u64
+        .FilenameWal => 8u64
+        .StrNew => 9u64
+        .StrFinish => 10u64
+        .StrValue => 11u64
+        .ContextDbHandle => 12u64
+        .ValueText => 13u64
+        .ValueText16 => 14u64
+        .ValueText16Le => 15u64
+        .ValueText16Be => 16u64
+        .ValueBlob => 17u64
+        .ValueDup => 18u64
+        .RawUserData => 19u64
+    }
+}
+
+priv fn sq_op_ptr_void_ord(op: win32_winsqlite3_ext.HostOpPtrVoid) -> u64 {
+    match op {
+        .Interrupt => 0u64
+        .FreeTable => 1u64
+        .FreeFilename => 2u64
+        .MutexFree => 3u64
+        .MutexEnter => 4u64
+        .MutexLeave => 5u64
+        .StrReset => 6u64
+        .ValueFree => 7u64
+        .ResultNull => 8u64
+        .ResultErrorNomem => 9u64
+        .ResultErrorToobig => 10u64
+    }
+}
+
+priv fn sq_op_ptr_i32_i32_ord(op: win32_winsqlite3_ext.HostOpPtrI32I32) -> u64 {
+    match op {
+        .ExtendedResultCodes => 0u64
+        .BindNull => 1u64
+        .ColumnType => 2u64
+        .ColumnInt => 3u64
+        .ColumnBytes => 4u64
+        .ColumnBytes16 => 5u64
+        .BusyTimeout => 6u64
+        .StmtExplain => 7u64
+        .BackupStep => 8u64
+        .WalAutocheckpoint => 9u64
+        .KeywordCheck => 10u64
+    }
+}
+
+priv fn sq_op_ptr_i32_ptr_ord(op: win32_winsqlite3_ext.HostOpPtrI32Ptr) -> u64 {
+    match op {
+        .BindParameterName => 0u64
+        .ColumnName => 1u64
+        .ColumnName16 => 2u64
+        .ColumnDecltype => 3u64
+        .ColumnDecltype16 => 4u64
+        .ColumnDatabaseName => 5u64
+        .ColumnDatabaseName16 => 6u64
+        .ColumnTableName => 7u64
+        .ColumnTableName16 => 8u64
+        .ColumnOriginName => 9u64
+        .ColumnOriginName16 => 10u64
+        .ColumnText => 11u64
+        .ColumnText16 => 12u64
+        .ColumnBlob => 13u64
+        .ColumnValue => 14u64
+        .DbName => 15u64
+        .UriKey => 16u64
+        .GetAuxdata => 17u64
+        .VtabCollation => 18u64
+    }
+}

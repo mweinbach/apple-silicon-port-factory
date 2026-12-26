@@ -536,6 +536,7 @@ priv const WSHARD_SID_WINSTOR: u8 = 8u8
 priv const WSHARD_SID_CODECS: u8 = 10u8
 priv const WSHARD_SID_NETRAS: u8 = 14u8
 priv const WSHARD_SID_DOTNET: u8 = 15u8
+priv const WSHARD_SID_DATA: u8 = 16u8
 priv const WSHARD_SID_DIAG: u8 = 17u8
 
 /// Direct-band overlap skip flags gated on `cached[sid].recs.len() > 0` so
@@ -551,6 +552,7 @@ priv struct ExtBandSkipFlags {
     skip_comctl32: bool = false
     skip_mscoree: bool = false
     skip_dbghelp: bool = false
+    skip_msi: bool = false
 }
 
 priv fn ext_band_skip_flags_from_mask(mask: u32) -> ExtBandSkipFlags {
@@ -563,6 +565,7 @@ priv fn ext_band_skip_flags_from_mask(mask: u32) -> ExtBandSkipFlags {
         skip_comctl32: (mask & (1u32 << WSHARD_SID_USER32.to_u32())) != 0u32
         skip_mscoree: (mask & (1u32 << WSHARD_SID_DOTNET.to_u32())) != 0u32
         skip_dbghelp: (mask & (1u32 << WSHARD_SID_DIAG.to_u32())) != 0u32
+        skip_msi: (mask & (1u32 << WSHARD_SID_DATA.to_u32())) != 0u32
     }
 }
 
@@ -576,6 +579,7 @@ priv fn ext_band_skip_flags_legacy() -> ExtBandSkipFlags {
         skip_comctl32: false
         skip_mscoree: false
         skip_dbghelp: false
+        skip_msi: false
     }
 }
 
@@ -730,6 +734,10 @@ priv fn init_and_register_w45(
     if skip_flags.skip_dbghelp && diag_idx < b.shard_exports.len() && !b.shard_exports[diag_idx].recs.is_empty() {
         apply_shard_dll_fn_overrides(mut reg, b.shard_exports[diag_idx], "dbghelp.dll")
     }
+    let data_idx = WSHARD_SID_DATA.to_u64()
+    if skip_flags.skip_msi && data_idx < b.shard_exports.len() && !b.shard_exports[data_idx].recs.is_empty() {
+        apply_shard_dll_fn_overrides(mut reg, b.shard_exports[data_idx], "msi.dll")
+    }
     backfill_w45_companion_ordinals(mut reg)
     true
 }
@@ -818,6 +826,10 @@ priv fn append_w45_mapper_exports(
     let diag_idx = WSHARD_SID_DIAG.to_u64()
     if diag_idx < cached.len() && !cached[diag_idx].recs.is_empty() {
         apply_shard_dll_eat_overrides(mut lists, cached[diag_idx], "dbghelp.dll")
+    }
+    let data_idx = WSHARD_SID_DATA.to_u64()
+    if data_idx < cached.len() && !cached[data_idx].recs.is_empty() {
+        apply_shard_dll_eat_overrides(mut lists, cached[data_idx], "msi.dll")
     }
     append_w45_companion_eat_ordinals(mut lists, reg)
 }

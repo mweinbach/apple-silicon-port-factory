@@ -8,6 +8,9 @@ namespace win32_shard_data
 priv const WB_SLOT_HEX_MSI_CORE: u64 = 0x58u64
 priv const WB_PEER_FLAG_PRESERVE_LE: u16 = 8u16
 priv const WB_KIND_MSI_PINNED: u64 = 0x5A01u64
+/// Shared handle kind for process-wide MSI internal UI level & owner HWND (reserved `0x5A10..=0x5A7F`).
+priv const WB_KIND_MSI_UI_LEVEL: u64 = 0x5A10u64
+priv const WB_KEY_MSI_UI_LEVEL: u64 = 1u64
 priv const WB_ATTR_REPARSE: u32 = 0x0400u32
 
 // ---------------------------------------------------------------------------
@@ -379,143 +382,36 @@ priv fn msi_c_reg_ensure_access_with_repair(
 }
 
 // ---------------------------------------------------------------------------
-// Read-only `win32-msi` direct-package queries (`0x1704`, `reserved = 0x58`)
+// Shared MSI internal UI level (`0x1701..0x1702`, `WB_KIND_MSI_UI_LEVEL`)
 // ---------------------------------------------------------------------------
 
-priv fn msi_sql_safe_ident(s: str) -> bool {
-    if s.is_empty() || s.len() > 256u64 { return false }
-    for i in 0u64..s.len() {
-        let b = s.byte(i)
-        if b == 0u8 || b == 96u8 || b == 39u8 || b == 10u8 || b == 13u8 { return false }
+priv fn wb_msi_ui_get() -> Option<(u32, u64)> needs { port_guest_mem.GuestMemSys, port_wave_abi.WaveHostSys } {
+    let .Some((val, flags, _)) = wb_sh_lookup_bytes(WB_KIND_MSI_UI_LEVEL, WB_KEY_MSI_UI_LEVEL) else {
+        return .None
     }
-    true
+    let lvl = wb_u32(val)
+    if lvl == 0u32 { .None } else { .Some((lvl, flags)) }
 }
 
-priv fn msi_ext_db_valid(
-    h_db: u32,
-) -> bool needs { port_guest_mem.GuestMemSys, port_wave_abi.WaveHostSys } {
-    if h_db == 0u32 { return false }
-    let a: [u64; 1] = [h_db.to_u64()]
-    let .Some(st) = wb_peer_call(WB_SLOT_HEX_MSI_CORE, "msi.dll", "MsiGetDatabaseState", a, true) else {
-        return false
-    }
-    wb_i32(st) != -1i32
+priv fn wb_msi_ui_set(level: u32, owner: u64) needs { port_guest_mem.GuestMemSys, port_wave_abi.WaveHostSys } {
+    let empty: [u8; 0] = []
+    let _ = wb_sh_reg_bytes(WB_KIND_MSI_UI_LEVEL, WB_KEY_MSI_UI_LEVEL, level.to_u64(), owner, empty)
 }
 
-priv fn msi_ext_open_view(
-    h_db: u32,
-    sql: str,
-) -> Result<u32, u32> needs { port_guest_mem.GuestMemSys, port_wave_abi.WaveHostSys } {
-    let sva = wb_stage_u16z(sql)
-    let hva = wb_scratch_alloc(8u64)
-    defer { wb_scratch_free(sva); wb_scratch_free(hva) }
-    if sva == 0u64 || hva == 0u64 { return .Err(WB_ERR_NOT_ENOUGH_MEM) }
-    wb_wr_u32(hva, 0u32)
-    let a: [u64; 3] = [h_db.to_u64(), sva, hva]
-    let .Some(rc) = wb_peer_call(WB_SLOT_HEX_MSI_CORE, "msi.dll", "MsiDatabaseOpenViewW", a, true) else {
-        return .Err(WB_ERR_INVALID_HANDLE)
-    }
-    let code = wb_u32(rc)
-    if code != 0u32 { return .Err(code) }
-    .Ok(wb_rd_u32(hva))
+// ---------------------------------------------------------------------------
+// Unified `msi.dll`: unknown handles are invalid (no split `win32-msi` table)
+// ---------------------------------------------------------------------------
+
+priv fn msi_core_host_is_table_persistent(_h_db: u32, _table: str) -> i32 {
+    win32_msi_core.MSICONDITION_ERROR
 }
 
-priv fn msi_ext_close(h: u32) needs { port_guest_mem.GuestMemSys, port_wave_abi.WaveHostSys } {
-    if h == 0u32 { return }
-    let a: [u64; 1] = [h.to_u64()]
-    let _ = wb_peer_call(WB_SLOT_HEX_MSI_CORE, "msi.dll", "MsiCloseHandle", a, true)
+priv fn msi_core_host_get_db_property(_h_db: u32, _name: str) -> win32_msi_core.HostStringResult {
+    win32_msi_core.HostStringResult {}
 }
 
-priv fn msi_ext_rec_get_str(
-    h_rec: u32,
-    field: u32,
-) -> Option<str> needs { port_guest_mem.GuestMemSys, port_wave_abi.WaveHostSys } {
-    let cva = wb_scratch_alloc(8u64)
-    let bva = wb_scratch_alloc(1024u64)
-    defer { wb_scratch_free(cva); wb_scratch_free(bva) }
-    if cva == 0u64 || bva == 0u64 { return .None }
-    wb_wr_u32(cva, 512u32)
-    let a: [u64; 4] = [h_rec.to_u64(), field.to_u64(), bva, cva]
-    let rc = wb_u32(wb_peer_call(WB_SLOT_HEX_MSI_CORE, "msi.dll", "MsiRecordGetStringW", a, true)?)
-    if rc == 0u32 {
-        return .Some(wb_read_wstr(bva, 512u64))
-    }
-    if rc == WB_ERR_MORE_DATA {
-        let need = wb_rd_u32(cva).to_u64() + 1u64
-        if need > 65536u64 { return .None }
-        let big = wb_scratch_alloc(need * 2u64)
-        if big == 0u64 { return .None }
-        defer wb_scratch_free(big)
-        wb_wr_u32(cva, need.to_u32())
-        let a2: [u64; 4] = [h_rec.to_u64(), field.to_u64(), big, cva]
-        if wb_u32(wb_peer_call(WB_SLOT_HEX_MSI_CORE, "msi.dll", "MsiRecordGetStringW", a2, true)?) == 0u32 {
-            return .Some(wb_read_wstr(big, need))
-        }
-    }
-    .None
-}
-
-priv fn msi_core_host_is_table_persistent(
-    h_db: u32,
-    table: str,
-) -> i32 needs { port_guest_mem.GuestMemSys, port_wave_abi.WaveHostSys } {
-    if !msi_ext_db_valid(h_db) { return win32_msi_core.MSICONDITION_ERROR }
-    if !msi_sql_safe_ident(table) { return win32_msi_core.MSICONDITION_NONE }
-    if table == "_Tables" || table == "_Columns" || table == "_Streams" || table == "_Storages" {
-        return win32_msi_core.MSICONDITION_NONE
-    }
-    let sql = "SELECT * FROM `$table`"
-    match msi_ext_open_view(h_db, sql) {
-        .Ok(vh) => {
-            msi_ext_close(vh)
-            win32_msi_core.MSICONDITION_TRUE
-        }
-        .Err(_) => win32_msi_core.MSICONDITION_NONE
-    }
-}
-
-priv fn msi_core_host_get_db_property(
-    h_db: u32,
-    name: str,
-) -> win32_msi_core.HostStringResult needs { port_guest_mem.GuestMemSys, port_wave_abi.WaveHostSys } {
-    if !msi_ext_db_valid(h_db) { return win32_msi_core.HostStringResult {} }
-    if !msi_sql_safe_ident(name) {
-        return win32_msi_core.HostStringResult { status: 0u32, value: "" }
-    }
-    let sql = "SELECT `Value` FROM `Property` WHERE `Property`='$name'"
-    let .Ok(vh) = msi_ext_open_view(h_db, sql) else {
-        return win32_msi_core.HostStringResult { status: 0u32, value: "" }
-    }
-    defer msi_ext_close(vh)
-    let ea: [u64; 2] = [vh.to_u64(), 0u64]
-    let erc = wb_u32(wb_peer_call(WB_SLOT_HEX_MSI_CORE, "msi.dll", "MsiViewExecute", ea, true) ?? 1u64)
-    if erc != 0u32 { return win32_msi_core.HostStringResult { status: 0u32, value: "" } }
-    let rva = wb_scratch_alloc(8u64)
-    if rva == 0u64 { return win32_msi_core.HostStringResult { status: WB_ERR_NOT_ENOUGH_MEM, value: "" } }
-    defer wb_scratch_free(rva)
-    wb_wr_u32(rva, 0u32)
-    let fa: [u64; 2] = [vh.to_u64(), rva]
-    let frc = wb_u32(wb_peer_call(WB_SLOT_HEX_MSI_CORE, "msi.dll", "MsiViewFetch", fa, true) ?? 259u64)
-    if frc != 0u32 { return win32_msi_core.HostStringResult { status: 0u32, value: "" } }
-    let rh = wb_rd_u32(rva)
-    defer msi_ext_close(rh)
-    let val = msi_ext_rec_get_str(rh, 1u32) ?? ""
-    win32_msi_core.HostStringResult { status: 0u32, value: move val }
-}
-
-priv fn msi_core_host_check_stream_field(
-    h_rec: u32,
-    field: u32,
-) -> u32 needs { port_guest_mem.GuestMemSys, port_wave_abi.WaveHostSys } {
-    if h_rec == 0u32 { return WB_ERR_INVALID_HANDLE }
-    let a: [u64; 1] = [h_rec.to_u64()]
-    let .Some(cnt_u) = wb_peer_call(WB_SLOT_HEX_MSI_CORE, "msi.dll", "MsiRecordGetFieldCount", a, true) else {
-        return WB_ERR_INVALID_HANDLE
-    }
-    let cnt = wb_u32(cnt_u)
-    if cnt == 0xFFFF_FFFFu32 { return WB_ERR_INVALID_HANDLE }
-    if field > cnt { return WB_ERR_INVALID_PARAM }
-    WB_ERR_SUCCESS
+priv fn msi_core_host_check_stream_field(_h_rec: u32, _field: u32) -> u32 {
+    WB_ERR_INVALID_HANDLE
 }
 
 // ---------------------------------------------------------------------------

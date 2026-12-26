@@ -1,0 +1,153 @@
+// SPDX-License-Identifier: MIT OR Apache-2.0
+/// Focused tests for `WAVE_OP_SQLITE_OP` (`0x1802`, `native/sqlite_bridge.{h,c}`
+/// + Apple `/usr/lib/libsqlite3.dylib`).
+namespace port_runner
+
+priv fn w24_sqlite_verify_ops(scratch: u64) needs {
+    port_wave_abi.WaveHostSys,
+    port_guest_mem.GuestMemSys,
+} {
+    let empty_in: [u8; 0] = []
+    let empty_out: [u8; 0] = []
+
+    // has_symbol (present & absent) + libversion_number + out-of-range subop.
+    let s_ok = std.bytes.of_str("sqlite3_open_v2")
+    let (rsh, rh) = wave_test_call_bufs(port_wave_abi.WAVE_OP_SQLITE_OP, 0u64, 0u16, 0u64, 0u64, 0u64, 0u64, s_ok.view_of(), mut empty_out)
+    assert rsh == port_wave_abi.WAVE_HOST_OK && rh.r0 == 1u64
+    let s_no = std.bytes.of_str("sqlite3_nonexistent_w24_probe")
+    let (rsm, rm) = wave_test_call_bufs(port_wave_abi.WAVE_OP_SQLITE_OP, 0u64, 0u16, 0u64, 0u64, 0u64, 0u64, s_no.view_of(), mut empty_out)
+    assert rsm == port_wave_abi.WAVE_HOST_OK && rm.r0 == 0u64
+    let (rcv, rv) = wave_test_call_op(port_wave_abi.WAVE_OP_SQLITE_OP, 10u64, 0u64, 0u64, 0u64, 0u64)
+    assert rcv == port_wave_abi.WAVE_HOST_OK && rv.r0 >= 3_000_000u64
+    assert wave_test_call_op(port_wave_abi.WAVE_OP_SQLITE_OP, 200u64, 0u64, 0u64, 0u64, 0u64).0 == port_wave_abi.WAVE_HOST_NOT_SUPPORTED
+
+    // Open :memory:, probe handle (8-byte aligned, tag 1 = DB, gen >= 1),
+    // prepare SELECT 40 + 2, step (100 = ROW), column_int (42), finalize, close,
+    // verify stale handle rejected (21 = MISUSE) and probe returns 0.
+    let ob = std.bytes.Bytes.new()
+    wave_push_lp(mut ob, std.bytes.of_str(":memory:").view_of())
+    let ov = std.bytes.Bytes.into_vec(move ob)
+    let (rco, ro) = wave_test_call_bufs(port_wave_abi.WAVE_OP_SQLITE_OP, 50u64, 0u16, 0u64, 0u64, 0u64, 0u64, ov.view_of(), mut empty_out)
+    assert rco == port_wave_abi.WAVE_HOST_OK && ro.r0 == 0u64 && ro.r1 != 0u64
+    let db = ro.r1
+    assert (db & 7u64) == 0u64
+    let (_, rp1) = wave_test_call_op(port_wave_abi.WAVE_OP_SQLITE_OP, 1u64, db, 0u64, 0u64, 0u64)
+    assert rp1.r0 == 1u64 && rp1.r1 == 1u64 && rp1.r2 >= 1u64
+
+    let sql = std.bytes.of_str("SELECT 40 + 2;")
+    let sql_va = scratch + 256u64
+    assert (try port_guest_mem.write_from(sql_va, sql.view_of())).is_ok()
+    port_guest_mem.GuestMemSys.wr_u8(sql_va + sql.len(), 0u8)
+    let preq = port_wave_abi.WaveHostReq.for_op(port_wave_abi.WAVE_OP_SQLITE_OP)
+    preq.subop = 51u64
+    preq.a0 = db
+    preq.a1 = 2u64
+    preq.a2 = 0u64
+    preq.a3 = sql_va
+    preq.a4 = 0xFFFF_FFFF_FFFF_FFFFu64
+    preq.a5 = 0u64
+    let prep = port_wave_abi.WaveHostRep.zero()
+    assert port_wave_abi.host_call(mut preq, mut prep) == port_wave_abi.WAVE_HOST_OK
+    assert prep.r0 == 0u64 && prep.r1 != 0u64 && prep.r2 == sql_va + sql.len()
+    let stmt = prep.r1
+    assert (stmt & 7u64) == 0u64
+
+    // sqlite3_db_handle(stmt) returns exact same canonical db slab handle.
+    let (_, rdh) = wave_test_call_op(port_wave_abi.WAVE_OP_SQLITE_OP, 26u64, 2u64, stmt, 0u64, 0u64)
+    assert rdh.r0 == db
+    // sqlite3_next_stmt(db, 0) returns exact same stmt handle.
+    let (_, rns) = wave_test_call_op(port_wave_abi.WAVE_OP_SQLITE_OP, 34u64, 1u64, db, 0u64, 0u64)
+    assert rns.r0 == stmt
+
+    // step -> 100 (SQLITE_ROW), column_int(0) -> 42, finalize -> 0.
+    let (_, rst) = wave_test_call_op(port_wave_abi.WAVE_OP_SQLITE_OP, 23u64, 6u64, stmt, 0u64, 0u64)
+    assert rst.r0 == 100u64
+    let (_, rci) = wave_test_call_op(port_wave_abi.WAVE_OP_SQLITE_OP, 28u64, 3u64, stmt, 0u64, 0u64)
+    assert rci.r0 == 42u64
+    let (_, rfn) = wave_test_call_op(port_wave_abi.WAVE_OP_SQLITE_OP, 23u64, 7u64, stmt, 0u64, 0u64)
+    assert rfn.r0 == 0u64
+    assert wave_test_call_op(port_wave_abi.WAVE_OP_SQLITE_OP, 1u64, stmt, 0u64, 0u64, 0u64).1.r0 == 0u64
+
+    // vfs_find(NULL) finds default built-in Apple VFS.
+    let vbuf: [u8; 64] = [0u8; 64]
+    let (rvf, rvr) = wave_test_call_bufs(port_wave_abi.WAVE_OP_SQLITE_OP, 108u64, 0u16, 0u64, 0u64, 0u64, 0u64, empty_in, mut vbuf)
+    assert rvf == port_wave_abi.WAVE_HOST_OK && rvr.r0 == 1u64 && rvr.r1 != 0u64 && rvr.out_len > 0u32
+
+    // Close DB, verify stale generation fails closed and double-close returns MISUSE (21).
+    assert wave_test_call_op(port_wave_abi.WAVE_OP_SQLITE_OP, 23u64, 0u64, db, 0u64, 0u64).1.r0 == 0u64
+    assert wave_test_call_op(port_wave_abi.WAVE_OP_SQLITE_OP, 1u64, db, 0u64, 0u64, 0u64).1.r0 == 0u64
+    assert wave_test_call_op(port_wave_abi.WAVE_OP_SQLITE_OP, 23u64, 0u64, db, 0u64, 0u64).1.r0 == 21u64
+}
+
+test "w24_sqlite_open_query_and_slab" {
+    provide {
+        std.sys.SystemFs,
+        std.sys.SystemEnv,
+        std.sys.Clock.Live,
+        std.tasks.PoolTasks,
+        OutputSink.Discard,
+        port_guest_mem.GuestMemSys,
+        port_signals.SignalSyms,
+        x86_jit_exec.JitExecSyms,
+        x86_eh.EhCallbackSyms,
+        port_wave_abi.WaveHostSys,
+        RunnerSyms,
+        WaveShardFfi,
+        win32_ws2.Ws2Sys,
+        win32_bcrypt.BcryptAppleFfi,
+        win32_crypt32.Crypt32AppleFfi,
+        win32_net.NetAppleFfi,
+        win32_steam.SteamBridgeSys,
+        win32_audio.CoreAudioSys,
+        port_zlib.Zlib,
+        port_metal4.Metal4Ffi,
+        win32_window.WindowAppkitFfi,
+        win32_input.InputMacosFfi,
+        bink2_vt.VideoToolbox,
+        win32_d2d.DWriteAppleFfi,
+        shader_tools.DxcDylibSys,
+        win32_vulkan.MoltenVkSys,
+    } {
+        let tmp = std.r#test.TempDir.with_prefix("port-runner-sq-")?
+        defer { let _ = (try std.r#test.TempDir.close(move tmp)).is_ok() }
+        let (h, spawn_ch) = make_test_runner_handle(tmp.path(), 2u32, false, RunLimits.new(.None, .None, 0u64))?
+        defer {
+            close_and_drop_spawn_ch(move spawn_ch)
+            destroy_runner_state(h)
+            close_runner_handle(move h)
+        }
+        let .Ok(crt_heap) = try win32_crt.CrtHeap.new() else { assert false; return }
+        defer crt_heap.destroy()
+        let empty_b = empty_w2_init_bundle()
+        defer destroy_w2_init_bundle(mut empty_b)
+        let .Some(shards) = create_shard_table_from_bundle(mut empty_b) else { assert false; return }
+        defer {
+            destroy_all_shard_table(shards)
+            close_w2_shard_handle(move shards)
+        }
+        let .Ok(scratch) = try port_guest_mem.vm_alloc(0u64, 16384u64, port_guest_mem.PROT_RW, false) else {
+            assert false; return
+        }
+        defer { let _ = (try port_guest_mem.vm_free(scratch, 16384u64)).is_ok() }
+        let tl = new_thread_local_state(0u64, scratch, scratch + 16384u64, false, 0u64)
+        defer close_thread_local_handle(move tl)
+        let ctx_h = wave_host_ctx_create(make_wave_host_ctx(
+            share_runner_handle(h),
+            crt_heap.share(),
+            share_shard_table(shards),
+            empty_ext_sink_vec(),
+            share_thread_local(tl),
+            empty_jit_state_vec(),
+            false,
+        ))
+        assert ctx_h != 0u64
+        defer wave_host_ctx_destroy(ctx_h)
+        port_wave_abi.host_set_cb_cfn(.Some(RunnerSyms.wave_host()))
+        let prev_ctx = port_wave_abi.host_swap_ctx(ctx_h)
+        defer {
+            let _ = port_wave_abi.host_swap_ctx(prev_ctx)
+            port_wave_abi.host_set_cb_cfn(.None)
+        }
+        w24_sqlite_verify_ops(scratch)
+    }
+}

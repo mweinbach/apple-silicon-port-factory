@@ -424,6 +424,8 @@ priv fn vfs_try_open(
         .None => {
             let priv_name: str = PRIVATE_VFS_PREFIX
             std.text.push_u64(mut priv_name, bridge_id)
+            priv_name.push("_")
+            std.text.push_u64(mut priv_name, entry_id)
             let reg_res = Winsqlite3Host.vfs_register_bridge(bridge_id, priv_name, file_size, max_path, has_last_err, has_time64)
             let nv = match reg_res {
                 .Handled { rc: rrc, ptr } => {
@@ -582,4 +584,27 @@ priv fn vfs_util_time64(out_va: u64) -> i32 needs { port_guest_mem.GuestMemSys, 
     let .Some(ms) = Winsqlite3Host.unix_epoch_ms() else { return SQLITE_ERROR }
     let _ = guest_wr_i64(out_va, EPOCH_JULIAN_MS + ms)
     SQLITE_OK
+}
+
+/// Snapshot all registered non-builtin guest VFS entries for native bridge sync.
+pub fn vfs_guest_entries_snapshot(st: Winsqlite3ExtState) -> Vec<(u64, u64, VfsView)> {
+    let out: Vec<(u64, u64, VfsView)> = []
+    for i in 0u64..st.vfs_entries.len() {
+        let e = st.vfs_entries[i]
+        if e.native_name.is_none() {
+            let mv: Vec<u64> = Vec.with_capacity(e.view.methods.len())
+            for mi in 0u64..e.view.methods.len() { mv.push(e.view.methods[mi]) }
+            let vc = VfsView {
+                version: e.view.version
+                file_size: e.view.file_size
+                max_path: e.view.max_path
+                next: e.view.next
+                name_va: e.view.name_va
+                app_data: e.view.app_data
+                methods: move mv
+            }
+            out.push((e.id, e.guest_va, move vc))
+        }
+    }
+    move out
 }

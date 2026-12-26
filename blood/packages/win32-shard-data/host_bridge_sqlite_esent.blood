@@ -5,16 +5,40 @@ namespace win32_shard_data
 // ---------------------------------------------------------------------------
 // 1. `WaveWinsqlite3Host` (`win32_winsqlite3_ext`, slot `0x68`)
 // ---------------------------------------------------------------------------
-// Bridges runtime, guest-memory, callback, VFS path, clock, sleep, log, and
-// CSPRNG hooks via `WaveHost` v2. Native `libsqlite3` ops honestly return
-// `.Unavailable` because `WaveHost` v2 defines no SQLite3 backend opcode
-// (and `winsqlite3.dll` routes back to this slot).
+// Bridges runtime, guest-memory, callback, VFS path, clock, sleep, log,
+// CSPRNG hooks, and all 94 native `libsqlite3` operations via `WaveHost` v2
+// and additive `WAVE_OP_SQLITE_OP` (`0x1802`).
 
-priv layer WaveWinsqlite3Host: win32_winsqlite3_ext.Winsqlite3Host needs {
+priv fn sq_opt_i32(r: Option<port_wave_abi.WaveHostRep>) -> win32_winsqlite3_ext.HostI32 {
+    match r { .Some(v) => .Handled(wb_i32(v.r0)), .None => .Unavailable }
+}
+
+priv fn sq_opt_i64(r: Option<port_wave_abi.WaveHostRep>) -> win32_winsqlite3_ext.HostI64 {
+    match r { .Some(v) => .Handled(v.r0.cast_signed()), .None => .Unavailable }
+}
+
+priv fn sq_opt_u64(r: Option<port_wave_abi.WaveHostRep>) -> win32_winsqlite3_ext.HostU64 {
+    match r { .Some(v) => .Handled(v.r0), .None => .Unavailable }
+}
+
+priv fn sq_opt_ptr(r: Option<port_wave_abi.WaveHostRep>) -> win32_winsqlite3_ext.HostPtr {
+    match r { .Some(v) => .Handled(v.r0), .None => .Unavailable }
+}
+
+priv fn sq_opt_unit(r: Option<port_wave_abi.WaveHostRep>) -> win32_winsqlite3_ext.HostUnit {
+    if r.is_some() { .Handled } else { .Unavailable }
+}
+
+priv layer WaveWinsqlite3Host(
+    pending: std.sync.Shared<std.sync.Mutex<SqPending>>,
+): win32_winsqlite3_ext.Winsqlite3Host needs {
     port_guest_mem.GuestMemSys,
     port_wave_abi.WaveHostSys,
 } {
     fn check_guest_range(addr: u64, len: u64, write: bool) -> Option<bool> {
+        if !write && len <= 8u64 && sq_is_slab_handle(addr) {
+            return .Some(sq_probe_handle(addr))
+        }
         .Some(wb_probe(addr, len, write))
     }
 
@@ -90,100 +114,431 @@ priv layer WaveWinsqlite3Host: win32_winsqlite3_ext.Winsqlite3Host needs {
         if (try port_guest_mem.write_from(dst_va, out.view_of())).is_ok() { .Handled } else { .Unavailable }
     }
 
-    // Native SQLite3 backend ops (unbacked in WaveHost v2 -> `.Unavailable`)
-    fn op0_i32(_op: win32_winsqlite3_ext.HostOp0I32) -> win32_winsqlite3_ext.HostI32 { .Unavailable }
-    fn op0_ptr(_op: win32_winsqlite3_ext.HostOp0Ptr) -> win32_winsqlite3_ext.HostPtr { .Unavailable }
-    fn op0_i64(_op: win32_winsqlite3_ext.HostOp0I64) -> win32_winsqlite3_ext.HostI64 { .Unavailable }
-    fn thread_cleanup() -> win32_winsqlite3_ext.HostUnit { .Unavailable }
-    fn enable_shared_cache(_enable: i32) -> win32_winsqlite3_ext.HostI32 { .Unavailable }
-    fn errstr(_code: i32) -> win32_winsqlite3_ext.HostPtr { .Unavailable }
-    fn compileoption_get(_n: i32) -> win32_winsqlite3_ext.HostPtr { .Unavailable }
-    fn mutex_alloc(_id: i32) -> win32_winsqlite3_ext.HostPtr { .Unavailable }
-    fn release_memory(_n: i32) -> win32_winsqlite3_ext.HostI32 { .Unavailable }
-    fn memory_highwater(_reset_flag: i32) -> win32_winsqlite3_ext.HostI64 { .Unavailable }
-    fn soft_heap_limit(_n: i32) -> win32_winsqlite3_ext.HostUnit { .Unavailable }
-    fn soft_heap_limit64(_n: i64) -> win32_winsqlite3_ext.HostI64 { .Unavailable }
-    fn hard_heap_limit64(_n: i64) -> win32_winsqlite3_ext.HostI64 { .Unavailable }
-    fn op_ptr_i32(_op: win32_winsqlite3_ext.HostOpPtrI32, _p: u64) -> win32_winsqlite3_ext.HostI32 { .Unavailable }
-    fn op_ptr_i64(_op: win32_winsqlite3_ext.HostOpPtrI64, _p: u64) -> win32_winsqlite3_ext.HostI64 { .Unavailable }
-    fn op_ptr_u32_subtype(_val: u64) -> win32_winsqlite3_ext.HostU32 { .Unavailable }
-    fn op_ptr_ptr(_op: win32_winsqlite3_ext.HostOpPtrPtr, _p: u64) -> win32_winsqlite3_ext.HostPtr { .Unavailable }
-    fn op_ptr_void(_op: win32_winsqlite3_ext.HostOpPtrVoid, _p: u64) -> win32_winsqlite3_ext.HostUnit { .Unavailable }
-    fn op_ptr_i32_i32(_op: win32_winsqlite3_ext.HostOpPtrI32I32, _p: u64, _a: i32) -> win32_winsqlite3_ext.HostI32 { .Unavailable }
-    fn op_ptr_i32_i64(_stmt: u64, _col: i32) -> win32_winsqlite3_ext.HostI64 { .Unavailable }
-    fn op_ptr_i32_ptr(_op: win32_winsqlite3_ext.HostOpPtrI32Ptr, _p: u64, _a: i32) -> win32_winsqlite3_ext.HostPtr { .Unavailable }
-    fn op_ptr_i32_void(_op: win32_winsqlite3_ext.HostOpPtrI32Void, _p: u64, _a: i32) -> win32_winsqlite3_ext.HostUnit { .Unavailable }
-    fn op_ptr_i64_void(_is_rowid: bool, _p: u64, _v: i64) -> win32_winsqlite3_ext.HostUnit { .Unavailable }
-    fn op_ptr_ptr_i32(_op: win32_winsqlite3_ext.HostOpPtrPtrI32, _a: u64, _b: u64) -> win32_winsqlite3_ext.HostI32 { .Unavailable }
-    fn op_ptr_ptr_ptr(_op: win32_winsqlite3_ext.HostOpPtrPtrPtr, _a: u64, _b: u64) -> win32_winsqlite3_ext.HostPtr { .Unavailable }
-    fn op_ptr_i32_i32_i32(_op: win32_winsqlite3_ext.HostOpPtrI32I32I32, _p: u64, _a: i32, _b: i32) -> win32_winsqlite3_ext.HostI32 { .Unavailable }
-    fn op_ptr_i32_u64_i32(_op: win32_winsqlite3_ext.HostOpPtrI32U64I32, _p: u64, _a: i32, _b: u64) -> win32_winsqlite3_ext.HostI32 { .Unavailable }
-    fn malloc64(_n: u64, _is_64: bool) -> win32_winsqlite3_ext.HostPtr { .Unavailable }
-    fn realloc64(_ptr: u64, _n: u64, _is_64: bool) -> win32_winsqlite3_ext.HostPtr { .Unavailable }
-    fn free_ptr(_ptr: u64) -> win32_winsqlite3_ext.HostUnit { .Unavailable }
-    fn msize(_ptr: u64) -> win32_winsqlite3_ext.HostU64 { .Unavailable }
-    fn bind_double(_stmt: u64, _idx: i32, _val_bits: u64) -> win32_winsqlite3_ext.HostI32 { .Unavailable }
-    fn column_double(_stmt: u64, _col: i32) -> win32_winsqlite3_ext.HostF64Bits { .Unavailable }
-    fn result_double(_ctx: u64, _val_bits: u64) -> win32_winsqlite3_ext.HostUnit { .Unavailable }
-    fn value_double(_val: u64) -> win32_winsqlite3_ext.HostF64Bits { .Unavailable }
-    fn open(_kind: u32, _path_utf8: str, _flags: i32, _vfs_name: Option<str>) -> win32_winsqlite3_ext.HostOpenResult { .Unavailable }
-    fn prepare(_db: u64, _v: u32, _u16: bool, _sql: u64, _n: i32, _fl: u32) -> win32_winsqlite3_ext.HostPrepareResult { .Unavailable }
-    fn bind_bytes(_stmt: u64, _idx: i32, _data: u64, _n: i32, _enc: i32, _st: bool) -> win32_winsqlite3_ext.HostI32 { .Unavailable }
-    fn result_bytes(_ctx: u64, _data: u64, _n: i32, _enc: i32, _st: bool) -> win32_winsqlite3_ext.HostUnit { .Unavailable }
-    fn result_error(_ctx: u64, _data: u64, _n: i32, _u16: bool) -> win32_winsqlite3_ext.HostUnit { .Unavailable }
-    fn result_value(_ctx: u64, _val: u64) -> win32_winsqlite3_ext.HostUnit { .Unavailable }
-    fn result_zeroblob64(_ctx: u64, _n: u64) -> win32_winsqlite3_ext.HostI32 { .Unavailable }
-    fn aggregate_context(_ctx: u64, _n_bytes: i32) -> win32_winsqlite3_ext.HostPtr { .Unavailable }
-    fn set_auxdata(_ctx: u64, _n: i32, _data_va: u64) -> win32_winsqlite3_ext.HostUnit { .Unavailable }
-    fn set_errmsg(_db: u64, _code: i32, _msg_va: u64) -> win32_winsqlite3_ext.HostI32 { .Unavailable }
-    fn get_table(_db: u64, _sql_va: u64, _want_err: bool) -> win32_winsqlite3_ext.HostGetTableResult { .Unavailable }
-    fn table_column_metadata(_db: u64, _dn: u64, _tn: u64, _cn: u64) -> win32_winsqlite3_ext.HostColMetaResult { .Unavailable }
-    fn keyword_name(_index: i32) -> win32_winsqlite3_ext.HostKeywordResult { .Unavailable }
-    fn strnicmp(_a: u64, _b: u64, _n: i32) -> win32_winsqlite3_ext.HostI32 { .Unavailable }
-    fn strlike(_pattern: u64, _text: u64, _esc: u32) -> win32_winsqlite3_ext.HostI32 { .Unavailable }
-    fn uri_boolean(_filename: u64, _param: u64, _b_default: i32) -> win32_winsqlite3_ext.HostI32 { .Unavailable }
-    fn uri_int64(_filename: u64, _param: u64, _b_default: i64) -> win32_winsqlite3_ext.HostI64 { .Unavailable }
-    fn create_filename(_db: u64, _j: u64, _w: u64, _params: [u64]) -> win32_winsqlite3_ext.HostPtr { .Unavailable }
-    fn str_append(_s: u64, _z: u64, _n: i32) -> win32_winsqlite3_ext.HostUnit { .Unavailable }
-    fn str_appendall(_s: u64, _z: u64) -> win32_winsqlite3_ext.HostUnit { .Unavailable }
-    fn str_appendchar(_s: u64, _n: i32, _ch: u8) -> win32_winsqlite3_ext.HostUnit { .Unavailable }
-    fn str_append_fmt(_s: u64, _spec: str, _ns: u32, _s0: i32, _s1: i32, _arg: win32_winsqlite3_ext.HostFmtArg) -> win32_winsqlite3_ext.HostUnit { .Unavailable }
-    fn status32(_is_db: bool, _db: u64, _op: i32, _reset: i32) -> win32_winsqlite3_ext.HostPairI32 { .Unavailable }
-    fn status64(_is_db: bool, _db: u64, _op: i32, _reset: i32) -> win32_winsqlite3_ext.HostPairI64 { .Unavailable }
-    fn config(_op: i32, _a1: u64, _a2: u64) -> win32_winsqlite3_ext.HostI32 { .Unavailable }
-    fn db_config(_db: u64, _op: i32, _a1: u64, _want_out: bool) -> win32_winsqlite3_ext.HostI32OutResult { .Unavailable }
-    fn test_control(_op: i32, _a: u64, _b: u64) -> win32_winsqlite3_ext.HostI32OutResult { .Unavailable }
-    fn backup_init(_dd: u64, _dn: u64, _sd: u64, _sn: u64) -> win32_winsqlite3_ext.HostPtr { .Unavailable }
-    fn blob_open(_db: u64, _zd: u64, _zt: u64, _zc: u64, _row: i64, _fl: i32) -> win32_winsqlite3_ext.HostPtrOutResult { .Unavailable }
-    fn blob_reopen(_blob: u64, _row: i64) -> win32_winsqlite3_ext.HostI32 { .Unavailable }
-    fn blob_io(_is_write: bool, _blob: u64, _buf: u64, _n: i32, _off: i32) -> win32_winsqlite3_ext.HostI32 { .Unavailable }
-    fn wal_checkpoint_v2(_db: u64, _zd: u64, _mode: i32) -> win32_winsqlite3_ext.HostPairI32 { .Unavailable }
-    fn serialize(_db: u64, _schema: u64, _flags: u32) -> win32_winsqlite3_ext.HostSerializeResult { .Unavailable }
-    fn deserialize(_db: u64, _schema: u64, _data: u64, _ds: i64, _sb: i64, _fl: u32) -> win32_winsqlite3_ext.HostI32 { .Unavailable }
-    fn file_control(_db: u64, _zd: u64, _op: i32, _arg: u64) -> win32_winsqlite3_ext.HostI32 { .Unavailable }
-    fn file_control_ptr(_db: u64, _zd: u64, _op: i32) -> win32_winsqlite3_ext.HostPtrOutResult { .Unavailable }
-    fn exec_pragma_utf16le(_db: u64) -> win32_winsqlite3_ext.HostI32 { .Unavailable }
-    fn bind_guest_pointer(_stmt: u64, _idx: i32, _ptr_id: u64) -> win32_winsqlite3_ext.HostI32 { .Unavailable }
-    fn result_guest_pointer(_ctx: u64, _ptr_id: u64) -> win32_winsqlite3_ext.HostUnit { .Unavailable }
-    fn value_guest_pointer(_val: u64) -> win32_winsqlite3_ext.HostU64 { .Unavailable }
-    fn set_db_hook(_db: u64, _kind: win32_winsqlite3_ext.HostHookKind, _en: bool, _param: u32, _tok: u64) -> win32_winsqlite3_ext.HostI32 { .Unavailable }
-    fn create_collation(_db: u64, _name: str, _rep: i32, _tok: u64, _rm: bool) -> win32_winsqlite3_ext.HostI32 { .Unavailable }
-    fn create_function(_db: u64, _name: str, _na: i32, _rep: i32, _tok: u64, _mask: u32, _win: bool) -> win32_winsqlite3_ext.HostI32 { .Unavailable }
-    fn overload_function(_db: u64, _name: u64, _na: i32) -> win32_winsqlite3_ext.HostI32 { .Unavailable }
-    fn set_autovacuum(_db: u64, _tok: u64, _cb: bool, _clr: bool) -> win32_winsqlite3_ext.HostI32 { .Unavailable }
-    fn set_clientdata(_db: u64, _key: str, _tok: u64, _clr: bool) -> win32_winsqlite3_ext.HostI32 { .Unavailable }
-    fn get_clientdata(_db: u64, _key: str) -> win32_winsqlite3_ext.HostU64 { .Unavailable }
-    fn rtree_register(_db: u64, _name: u64, _tok: u64) -> win32_winsqlite3_ext.HostI32 { .Unavailable }
-    fn vtab_register(_db: u64, _name: u64, _tok: u64, _v: i32, _mask: u32, _ep: bool, _sh: i32, _rm: bool) -> win32_winsqlite3_ext.HostI32 { .Unavailable }
-    fn vtab_drop_modules(_db: u64, _keep: [u64], _all: bool) -> win32_winsqlite3_ext.HostI32 { .Unavailable }
-    fn vtab_declare(_db: u64, _sql: u64) -> win32_winsqlite3_ext.HostI32 { .Unavailable }
-    fn vtab_config(_db: u64, _op: i32, _val: i32) -> win32_winsqlite3_ext.HostI32 { .Unavailable }
-    fn vtab_in(_info: u64, _idx: i32, _handle: i32) -> win32_winsqlite3_ext.HostI32 { .Unavailable }
-    fn vtab_in_iter(_first: bool, _val: u64) -> win32_winsqlite3_ext.HostPtrOutResult { .Unavailable }
-    fn vtab_rhs_value(_info: u64, _idx: i32) -> win32_winsqlite3_ext.HostPtrOutResult { .Unavailable }
-    fn vfs_find(_name: Option<str>) -> Option<win32_winsqlite3_ext.HostVfsInfo> { .None }
-    fn vfs_register_bridge(_id: u64, _name: str, _fs: i32, _mp: i32, _le: bool, _t64: bool) -> win32_winsqlite3_ext.HostPtrOutResult { .Unavailable }
-    fn vfs_unregister_bridge(_va: u64) -> win32_winsqlite3_ext.HostI32 { .Unavailable }
+    // Native SQLite3 backend ops via `WAVE_OP_SQLITE_OP` (`0x1802`)
+    fn op0_i32(op: win32_winsqlite3_ext.HostOp0I32) -> win32_winsqlite3_ext.HostI32 {
+        sq_opt_i32(sq_call(10u64, sq_op0_i32_ord(op), 0u64, 0u64, 0u64, 0u64, 0u64))
+    }
+    fn op0_ptr(op: win32_winsqlite3_ext.HostOp0Ptr) -> win32_winsqlite3_ext.HostPtr {
+        let ord = match op { .Libversion => 0u64, .Sourceid => 1u64 }
+        sq_opt_ptr(sq_call(11u64, ord, 0u64, 0u64, 0u64, 0u64, 0u64))
+    }
+    fn op0_i64(op: win32_winsqlite3_ext.HostOp0I64) -> win32_winsqlite3_ext.HostI64 {
+        let _ = op
+        sq_opt_i64(sq_call(12u64, 0u64, 0u64, 0u64, 0u64, 0u64, 0u64))
+    }
+    fn thread_cleanup() -> win32_winsqlite3_ext.HostUnit {
+        sq_opt_unit(sq_call(13u64, 0u64, 0u64, 0u64, 0u64, 0u64, 0u64))
+    }
+    fn enable_shared_cache(enable: i32) -> win32_winsqlite3_ext.HostI32 {
+        sq_opt_i32(sq_call(14u64, wb_i32_u64(enable), 0u64, 0u64, 0u64, 0u64, 0u64))
+    }
+    fn errstr(code: i32) -> win32_winsqlite3_ext.HostPtr {
+        sq_opt_ptr(sq_call(15u64, wb_i32_u64(code), 0u64, 0u64, 0u64, 0u64, 0u64))
+    }
+    fn compileoption_get(n: i32) -> win32_winsqlite3_ext.HostPtr {
+        sq_opt_ptr(sq_call(16u64, wb_i32_u64(n), 0u64, 0u64, 0u64, 0u64, 0u64))
+    }
+    fn mutex_alloc(id: i32) -> win32_winsqlite3_ext.HostPtr {
+        sq_opt_ptr(sq_call(17u64, wb_i32_u64(id), 0u64, 0u64, 0u64, 0u64, 0u64))
+    }
+    fn release_memory(n: i32) -> win32_winsqlite3_ext.HostI32 {
+        sq_opt_i32(sq_call(18u64, wb_i32_u64(n), 0u64, 0u64, 0u64, 0u64, 0u64))
+    }
+    fn memory_highwater(reset_flag: i32) -> win32_winsqlite3_ext.HostI64 {
+        sq_opt_i64(sq_call(19u64, wb_i32_u64(reset_flag), 0u64, 0u64, 0u64, 0u64, 0u64))
+    }
+    fn soft_heap_limit(n: i32) -> win32_winsqlite3_ext.HostUnit {
+        sq_opt_unit(sq_call(20u64, wb_i32_u64(n), 0u64, 0u64, 0u64, 0u64, 0u64))
+    }
+    fn soft_heap_limit64(n: i64) -> win32_winsqlite3_ext.HostI64 {
+        sq_opt_i64(sq_call(21u64, n.cast_unsigned(), 0u64, 0u64, 0u64, 0u64, 0u64))
+    }
+    fn hard_heap_limit64(n: i64) -> win32_winsqlite3_ext.HostI64 {
+        sq_opt_i64(sq_call(22u64, n.cast_unsigned(), 0u64, 0u64, 0u64, 0u64, 0u64))
+    }
+    fn op_ptr_i32(op: win32_winsqlite3_ext.HostOpPtrI32, p: u64) -> win32_winsqlite3_ext.HostI32 {
+        let ord = sq_op_ptr_i32_ord(op)
+        if ord == 0u64 || ord == 1u64 || ord == 6u64 || ord == 7u64 {
+            pending.with { m => m.with { mut s => s.used_native = true } }
+        }
+        sq_opt_i32(sq_call(23u64, ord, p, 0u64, 0u64, 0u64, 0u64))
+    }
+    fn op_ptr_i64(op: win32_winsqlite3_ext.HostOpPtrI64, p: u64) -> win32_winsqlite3_ext.HostI64 {
+        let ord = match op { .Changes64 => 0u64, .TotalChanges64 => 1u64, .LastInsertRowid => 2u64, .ValueInt64 => 3u64 }
+        sq_opt_i64(sq_call(24u64, ord, p, 0u64, 0u64, 0u64, 0u64))
+    }
+    fn op_ptr_u32_subtype(val: u64) -> win32_winsqlite3_ext.HostU32 {
+        match sq_call(25u64, val, 0u64, 0u64, 0u64, 0u64, 0u64) {
+            .Some(v) => .Handled(wb_u32(v.r0))
+            .None => .Unavailable
+        }
+    }
+    fn op_ptr_ptr(op: win32_winsqlite3_ext.HostOpPtrPtr, p: u64) -> win32_winsqlite3_ext.HostPtr {
+        sq_opt_ptr(sq_call(26u64, sq_op_ptr_ptr_ord(op), p, 0u64, 0u64, 0u64, 0u64))
+    }
+    fn op_ptr_void(op: win32_winsqlite3_ext.HostOpPtrVoid, p: u64) -> win32_winsqlite3_ext.HostUnit {
+        sq_opt_unit(sq_call(27u64, sq_op_ptr_void_ord(op), p, 0u64, 0u64, 0u64, 0u64))
+    }
+    fn op_ptr_i32_i32(op: win32_winsqlite3_ext.HostOpPtrI32I32, p: u64, a: i32) -> win32_winsqlite3_ext.HostI32 {
+        sq_opt_i32(sq_call(28u64, sq_op_ptr_i32_i32_ord(op), p, wb_i32_u64(a), 0u64, 0u64, 0u64))
+    }
+    fn op_ptr_i32_i64(stmt: u64, col: i32) -> win32_winsqlite3_ext.HostI64 {
+        sq_opt_i64(sq_call(29u64, stmt, wb_i32_u64(col), 0u64, 0u64, 0u64, 0u64))
+    }
+    fn op_ptr_i32_ptr(op: win32_winsqlite3_ext.HostOpPtrI32Ptr, p: u64, a: i32) -> win32_winsqlite3_ext.HostPtr {
+        sq_opt_ptr(sq_call(30u64, sq_op_ptr_i32_ptr_ord(op), p, wb_i32_u64(a), 0u64, 0u64, 0u64))
+    }
+    fn op_ptr_i32_void(op: win32_winsqlite3_ext.HostOpPtrI32Void, p: u64, a: i32) -> win32_winsqlite3_ext.HostUnit {
+        let ord = match op { .ResultInt => 0u64, .ResultZeroblob => 1u64, .ResultErrorCode => 2u64, .ResultSubtype => 3u64 }
+        sq_opt_unit(sq_call(31u64, ord, p, wb_i32_u64(a), 0u64, 0u64, 0u64))
+    }
+    fn op_ptr_i64_void(is_rowid: bool, p: u64, v: i64) -> win32_winsqlite3_ext.HostUnit {
+        sq_opt_unit(sq_call(32u64, if is_rowid { 1u64 } else { 0u64 }, p, v.cast_unsigned(), 0u64, 0u64, 0u64))
+    }
+    fn op_ptr_ptr_i32(op: win32_winsqlite3_ext.HostOpPtrPtrI32, a: u64, b: u64) -> win32_winsqlite3_ext.HostI32 {
+        let ord = match op {
+            .BindParameterIndex => 0u64, .TransferBindings => 1u64, .TxnState => 2u64,
+            .DbReadonly => 3u64, .WalCheckpoint => 4u64, .Stricmp => 5u64, .Strglob => 6u64,
+        }
+        sq_opt_i32(sq_call(33u64, ord, a, b, 0u64, 0u64, 0u64))
+    }
+    fn op_ptr_ptr_ptr(op: win32_winsqlite3_ext.HostOpPtrPtrPtr, a: u64, b: u64) -> win32_winsqlite3_ext.HostPtr {
+        let ord = match op { .DbFilename => 0u64, .NextStmt => 1u64, .UriParameter => 2u64 }
+        sq_opt_ptr(sq_call(34u64, ord, a, b, 0u64, 0u64, 0u64))
+    }
+    fn op_ptr_i32_i32_i32(op: win32_winsqlite3_ext.HostOpPtrI32I32I32, p: u64, a: i32, b: i32) -> win32_winsqlite3_ext.HostI32 {
+        let ord = match op { .BindInt => 0u64, .BindZeroblob => 1u64, .Limit => 2u64, .StmtStatus => 3u64, .SetlkTimeout => 4u64 }
+        sq_opt_i32(sq_call(35u64, ord, p, wb_i32_u64(a), wb_i32_u64(b), 0u64, 0u64))
+    }
+    fn op_ptr_i32_u64_i32(op: win32_winsqlite3_ext.HostOpPtrI32U64I32, p: u64, a: i32, b: u64) -> win32_winsqlite3_ext.HostI32 {
+        let ord = match op { .BindInt64 => 0u64, .BindZeroblob64 => 1u64, .BindValue => 2u64 }
+        sq_opt_i32(sq_call(36u64, ord, p, wb_i32_u64(a), b, 0u64, 0u64))
+    }
+    fn malloc64(n: u64, is_64: bool) -> win32_winsqlite3_ext.HostPtr {
+        sq_opt_ptr(sq_call(40u64, n, if is_64 { 1u64 } else { 0u64 }, 0u64, 0u64, 0u64, 0u64))
+    }
+    fn realloc64(ptr: u64, n: u64, is_64: bool) -> win32_winsqlite3_ext.HostPtr {
+        sq_opt_ptr(sq_call(41u64, ptr, n, if is_64 { 1u64 } else { 0u64 }, 0u64, 0u64, 0u64))
+    }
+    fn free_ptr(ptr: u64) -> win32_winsqlite3_ext.HostUnit {
+        sq_opt_unit(sq_call(42u64, ptr, 0u64, 0u64, 0u64, 0u64, 0u64))
+    }
+    fn msize(ptr: u64) -> win32_winsqlite3_ext.HostU64 {
+        sq_opt_u64(sq_call(43u64, ptr, 0u64, 0u64, 0u64, 0u64, 0u64))
+    }
+    fn bind_double(stmt: u64, idx: i32, val_bits: u64) -> win32_winsqlite3_ext.HostI32 {
+        sq_opt_i32(sq_call(44u64, stmt, wb_i32_u64(idx), val_bits, 0u64, 0u64, 0u64))
+    }
+    fn column_double(stmt: u64, col: i32) -> win32_winsqlite3_ext.HostF64Bits {
+        match sq_call(45u64, stmt, wb_i32_u64(col), 0u64, 0u64, 0u64, 0u64) {
+            .Some(v) => .Handled(v.r0)
+            .None => .Unavailable
+        }
+    }
+    fn result_double(ctx: u64, val_bits: u64) -> win32_winsqlite3_ext.HostUnit {
+        sq_opt_unit(sq_call(46u64, ctx, val_bits, 0u64, 0u64, 0u64, 0u64))
+    }
+    fn value_double(val: u64) -> win32_winsqlite3_ext.HostF64Bits {
+        match sq_call(47u64, val, 0u64, 0u64, 0u64, 0u64, 0u64) {
+            .Some(v) => .Handled(v.r0)
+            .None => .Unavailable
+        }
+    }
+    fn open(kind: u32, path_utf8: str, flags: i32, vfs_name: Option<str>) -> win32_winsqlite3_ext.HostOpenResult {
+        pending.with { m => m.with { mut s => s.used_native = true } }
+        let pb = std.bytes.of_str(path_utf8)
+        let b = std.bytes.Bytes.with_capacity(pb.len() + 16u64)
+        b.push_u32_le(pb.len().to_u32())
+        b.push_bytes(pb.view_of())
+        let has_vfs: u64 = if vfs_name is .Some(vn) {
+            let vb = std.bytes.of_str(vn)
+            b.push_u32_le(vb.len().to_u32())
+            b.push_bytes(vb.view_of())
+            1u64
+        } else {
+            0u64
+        }
+        match sq_call_in(50u64, kind.to_u64(), wb_i32_u64(flags), has_vfs, 0u64, 0u64, 0u64, b.view_of()) {
+            .Some(r) => .Handled { rc: wb_i32(r.r0), db: r.r1 }
+            .None => .Unavailable
+        }
+    }
+    fn prepare(db: u64, v: u32, u16_mode: bool, sql: u64, n: i32, fl: u32) -> win32_winsqlite3_ext.HostPrepareResult {
+        match sq_call(51u64, db, v.to_u64(), if u16_mode { 1u64 } else { 0u64 }, sql, wb_i32_u64(n), fl.to_u64()) {
+            .Some(r) => .Handled { rc: wb_i32(r.r0), stmt: r.r1, tail: r.r2 }
+            .None => .Unavailable
+        }
+    }
+    fn bind_bytes(stmt: u64, idx: i32, data: u64, n: i32, enc: i32, is_st: bool) -> win32_winsqlite3_ext.HostI32 {
+        sq_opt_i32(sq_call(52u64, stmt, wb_i32_u64(idx), data, wb_i32_u64(n), wb_i32_u64(enc), if is_st { 1u64 } else { 0u64 }))
+    }
+    fn result_bytes(ctx: u64, data: u64, n: i32, enc: i32, is_st: bool) -> win32_winsqlite3_ext.HostUnit {
+        sq_opt_unit(sq_call(53u64, ctx, data, wb_i32_u64(n), wb_i32_u64(enc), if is_st { 1u64 } else { 0u64 }, 0u64))
+    }
+    fn result_error(ctx: u64, data: u64, n: i32, u16_mode: bool) -> win32_winsqlite3_ext.HostUnit {
+        sq_opt_unit(sq_call(54u64, ctx, data, wb_i32_u64(n), if u16_mode { 1u64 } else { 0u64 }, 0u64, 0u64))
+    }
+    fn result_value(ctx: u64, val: u64) -> win32_winsqlite3_ext.HostUnit {
+        sq_opt_unit(sq_call(55u64, ctx, val, 0u64, 0u64, 0u64, 0u64))
+    }
+    fn result_zeroblob64(ctx: u64, n: u64) -> win32_winsqlite3_ext.HostI32 {
+        sq_opt_i32(sq_call(56u64, ctx, n, 0u64, 0u64, 0u64, 0u64))
+    }
+    fn aggregate_context(ctx: u64, n_bytes: i32) -> win32_winsqlite3_ext.HostPtr {
+        sq_opt_ptr(sq_call(57u64, ctx, wb_i32_u64(n_bytes), 0u64, 0u64, 0u64, 0u64))
+    }
+    fn set_auxdata(ctx: u64, n: i32, data_va: u64) -> win32_winsqlite3_ext.HostUnit {
+        sq_opt_unit(sq_call(58u64, ctx, wb_i32_u64(n), data_va, 0u64, 0u64, 0u64))
+    }
+    fn set_errmsg(db: u64, code: i32, msg_va: u64) -> win32_winsqlite3_ext.HostI32 {
+        sq_opt_i32(sq_call(59u64, db, wb_i32_u64(code), msg_va, 0u64, 0u64, 0u64))
+    }
+    fn get_table(db: u64, sql_va: u64, want_err: bool) -> win32_winsqlite3_ext.HostGetTableResult {
+        match sq_call(60u64, db, sql_va, if want_err { 1u64 } else { 0u64 }, 0u64, 0u64, 0u64) {
+            .Some(r) => .Handled {
+                rc: wb_i32(r.r0)
+                result: r.r1
+                nrow: wb_i32(r.r2)
+                ncol: wb_i32(r.r2 >> 32u32)
+                errmsg: r.r3
+            }
+            .None => .Unavailable
+        }
+    }
+    fn table_column_metadata(db: u64, dn: u64, tn: u64, cn: u64) -> win32_winsqlite3_ext.HostColMetaResult {
+        match sq_call(61u64, db, dn, tn, cn, 0u64, 0u64) {
+            .Some(r) => .Handled {
+                rc: wb_i32(r.r0)
+                data_type: r.r1
+                coll_seq: r.r2
+                not_null: (r.r3 & 1u64).to_i32()
+                primary_key: ((r.r3 >> 16u32) & 0xFFFFu64).to_i32()
+                autoinc: ((r.r3 >> 32u32) & 1u64).to_i32()
+            }
+            .None => .Unavailable
+        }
+    }
+    fn keyword_name(index: i32) -> win32_winsqlite3_ext.HostKeywordResult {
+        match sq_call(62u64, wb_i32_u64(index), 0u64, 0u64, 0u64, 0u64, 0u64) {
+            .Some(r) => .Handled { rc: wb_i32(r.r0), name_va: r.r1, name_len: wb_i32(r.r2) }
+            .None => .Unavailable
+        }
+    }
+    fn strnicmp(a: u64, b: u64, n: i32) -> win32_winsqlite3_ext.HostI32 {
+        sq_opt_i32(sq_call(63u64, a, b, wb_i32_u64(n), 0u64, 0u64, 0u64))
+    }
+    fn strlike(pattern: u64, text: u64, esc: u32) -> win32_winsqlite3_ext.HostI32 {
+        sq_opt_i32(sq_call(64u64, pattern, text, esc.to_u64(), 0u64, 0u64, 0u64))
+    }
+    fn uri_boolean(filename: u64, param: u64, b_default: i32) -> win32_winsqlite3_ext.HostI32 {
+        sq_opt_i32(sq_call(65u64, filename, param, wb_i32_u64(b_default), 0u64, 0u64, 0u64))
+    }
+    fn uri_int64(filename: u64, param: u64, b_default: i64) -> win32_winsqlite3_ext.HostI64 {
+        sq_opt_i64(sq_call(66u64, filename, param, b_default.cast_unsigned(), 0u64, 0u64, 0u64))
+    }
+    fn create_filename(db: u64, j: u64, w: u64, params: [u64]) -> win32_winsqlite3_ext.HostPtr {
+        let b = std.bytes.Bytes.with_capacity(params.len() * 8u64)
+        for i in 0u64..params.len() { b.push_u64_le(params[i]) }
+        sq_opt_ptr(sq_call_in(67u64, db, j, w, 0u64, 0u64, 0u64, b.view_of()))
+    }
+    fn str_append(s: u64, z: u64, n: i32) -> win32_winsqlite3_ext.HostUnit {
+        sq_opt_unit(sq_call(70u64, s, z, wb_i32_u64(n), 0u64, 0u64, 0u64))
+    }
+    fn str_appendall(s: u64, z: u64) -> win32_winsqlite3_ext.HostUnit {
+        sq_opt_unit(sq_call(71u64, s, z, 0u64, 0u64, 0u64, 0u64))
+    }
+    fn str_appendchar(s: u64, n: i32, ch: u8) -> win32_winsqlite3_ext.HostUnit {
+        sq_opt_unit(sq_call(72u64, s, wb_i32_u64(n), ch.to_u64(), 0u64, 0u64, 0u64))
+    }
+    fn str_append_fmt(s: u64, spec: str, ns: u32, s0: i32, s1: i32, arg: win32_winsqlite3_ext.HostFmtArg) -> win32_winsqlite3_ext.HostUnit {
+        let (ak, ab): (u64, u64) = match arg {
+            .Int(v) => (0u64, wb_i32_u64(v))
+            .UInt(v) => (1u64, v.to_u64())
+            .Long(v) => (2u64, wb_i32_u64(v))
+            .ULong(v) => (3u64, v.to_u64())
+            .Int64(v) => (4u64, v.cast_unsigned())
+            .UInt64(v) => (5u64, v)
+            .DoubleBits(v) => (6u64, v)
+            .Ptr(v) => (7u64, v)
+            .OwnedStr(v) => (8u64, v)
+        }
+        let sb = std.bytes.of_str(spec)
+        sq_opt_unit(sq_call_in(73u64, s, ns.to_u64(), wb_i32_u64(s0), wb_i32_u64(s1), ak, ab, sb.view_of()))
+    }
+    fn status32(is_db: bool, db: u64, op: i32, reset: i32) -> win32_winsqlite3_ext.HostPairI32 {
+        match sq_call(74u64, if is_db { 1u64 } else { 0u64 }, db, wb_i32_u64(op), wb_i32_u64(reset), 0u64, 0u64) {
+            .Some(r) => .Handled { rc: wb_i32(r.r0), a: wb_i32(r.r1), b: wb_i32(r.r2) }
+            .None => .Unavailable
+        }
+    }
+    fn status64(is_db: bool, db: u64, op: i32, reset: i32) -> win32_winsqlite3_ext.HostPairI64 {
+        match sq_call(75u64, if is_db { 1u64 } else { 0u64 }, db, wb_i32_u64(op), wb_i32_u64(reset), 0u64, 0u64) {
+            .Some(r) => .Handled { rc: wb_i32(r.r0), a: r.r1.cast_signed(), b: r.r2.cast_signed() }
+            .None => .Unavailable
+        }
+    }
+    fn config(op: i32, a1: u64, a2: u64) -> win32_winsqlite3_ext.HostI32 {
+        sq_opt_i32(sq_call(76u64, wb_i32_u64(op), a1, a2, 0u64, 0u64, 0u64))
+    }
+    fn db_config(db: u64, op: i32, a1: u64, want_out: bool) -> win32_winsqlite3_ext.HostI32OutResult {
+        match sq_call(77u64, db, wb_i32_u64(op), a1, if want_out { 1u64 } else { 0u64 }, 0u64, 0u64) {
+            .Some(r) => .Handled { rc: wb_i32(r.r0), val: wb_i32(r.r1) }
+            .None => .Unavailable
+        }
+    }
+    fn test_control(op: i32, a: u64, b: u64) -> win32_winsqlite3_ext.HostI32OutResult {
+        match sq_call(78u64, wb_i32_u64(op), a, b, 0u64, 0u64, 0u64) {
+            .Some(r) => .Handled { rc: wb_i32(r.r0), val: wb_i32(r.r1) }
+            .None => .Unavailable
+        }
+    }
+    fn backup_init(dd: u64, dn: u64, sd: u64, sn: u64) -> win32_winsqlite3_ext.HostPtr {
+        sq_opt_ptr(sq_call(79u64, dd, dn, sd, sn, 0u64, 0u64))
+    }
+    fn blob_open(db: u64, zd: u64, zt: u64, zc: u64, row: i64, fl: i32) -> win32_winsqlite3_ext.HostPtrOutResult {
+        match sq_call(80u64, db, zd, zt, zc, row.cast_unsigned(), wb_i32_u64(fl)) {
+            .Some(r) => .Handled { rc: wb_i32(r.r0), ptr: r.r1 }
+            .None => .Unavailable
+        }
+    }
+    fn blob_reopen(blob: u64, row: i64) -> win32_winsqlite3_ext.HostI32 {
+        sq_opt_i32(sq_call(81u64, blob, row.cast_unsigned(), 0u64, 0u64, 0u64, 0u64))
+    }
+    fn blob_io(is_write: bool, blob: u64, buf: u64, n: i32, off: i32) -> win32_winsqlite3_ext.HostI32 {
+        sq_opt_i32(sq_call(82u64, if is_write { 1u64 } else { 0u64 }, blob, buf, wb_i32_u64(n), wb_i32_u64(off), 0u64))
+    }
+    fn wal_checkpoint_v2(db: u64, zd: u64, mode: i32) -> win32_winsqlite3_ext.HostPairI32 {
+        match sq_call(83u64, db, zd, wb_i32_u64(mode), 0u64, 0u64, 0u64) {
+            .Some(r) => .Handled { rc: wb_i32(r.r0), a: wb_i32(r.r1), b: wb_i32(r.r2) }
+            .None => .Unavailable
+        }
+    }
+    fn serialize(db: u64, schema: u64, flags: u32) -> win32_winsqlite3_ext.HostSerializeResult {
+        match sq_call(84u64, db, schema, flags.to_u64(), 0u64, 0u64, 0u64) {
+            .Some(r) => .Handled { ptr: r.r0, size: r.r1.cast_signed() }
+            .None => .Unavailable
+        }
+    }
+    fn deserialize(db: u64, schema: u64, data: u64, ds: i64, sb: i64, fl: u32) -> win32_winsqlite3_ext.HostI32 {
+        sq_opt_i32(sq_call(85u64, db, schema, data, ds.cast_unsigned(), sb.cast_unsigned(), fl.to_u64()))
+    }
+    fn file_control(db: u64, zd: u64, op: i32, arg: u64) -> win32_winsqlite3_ext.HostI32 {
+        sq_opt_i32(sq_call(86u64, db, zd, wb_i32_u64(op), arg, 0u64, 0u64))
+    }
+    fn file_control_ptr(db: u64, zd: u64, op: i32) -> win32_winsqlite3_ext.HostPtrOutResult {
+        match sq_call(87u64, db, zd, wb_i32_u64(op), 0u64, 0u64, 0u64) {
+            .Some(r) => .Handled { rc: wb_i32(r.r0), ptr: r.r1 }
+            .None => .Unavailable
+        }
+    }
+    fn exec_pragma_utf16le(db: u64) -> win32_winsqlite3_ext.HostI32 {
+        sq_opt_i32(sq_call(88u64, db, 0u64, 0u64, 0u64, 0u64, 0u64))
+    }
+    fn bind_guest_pointer(stmt: u64, idx: i32, ptr_id: u64) -> win32_winsqlite3_ext.HostI32 {
+        sq_note_tok(pending, SQ_META_PTR, ptr_id, 0u64)
+        sq_opt_i32(sq_call(90u64, stmt, wb_i32_u64(idx), ptr_id, 0u64, 0u64, 0u64))
+    }
+    fn result_guest_pointer(ctx: u64, ptr_id: u64) -> win32_winsqlite3_ext.HostUnit {
+        sq_note_tok(pending, SQ_META_PTR, ptr_id, 0u64)
+        sq_opt_unit(sq_call(91u64, ctx, ptr_id, 0u64, 0u64, 0u64, 0u64))
+    }
+    fn value_guest_pointer(val: u64) -> win32_winsqlite3_ext.HostU64 {
+        sq_opt_u64(sq_call(92u64, val, 0u64, 0u64, 0u64, 0u64, 0u64))
+    }
+    fn set_db_hook(db: u64, kind: win32_winsqlite3_ext.HostHookKind, en: bool, param: u32, tok: u64) -> win32_winsqlite3_ext.HostI32 {
+        let ku = sq_hook_kind_u64(kind)
+        if en { sq_note_hook(pending, db, ku) }
+        sq_opt_i32(sq_call(93u64, db, ku, if en { 1u64 } else { 0u64 }, param.to_u64(), tok, 0u64))
+    }
+    fn create_collation(db: u64, name: str, rep: i32, tok: u64, rm: bool) -> win32_winsqlite3_ext.HostI32 {
+        if !rm { sq_note_tok(pending, SQ_META_COLL, tok, db) }
+        let nb = std.bytes.of_str(name)
+        sq_opt_i32(sq_call_in(94u64, db, wb_i32_u64(rep), tok, if rm { 1u64 } else { 0u64 }, 0u64, 0u64, nb.view_of()))
+    }
+    fn create_function(db: u64, name: str, na: i32, rep: i32, tok: u64, mask: u32, win: bool) -> win32_winsqlite3_ext.HostI32 {
+        if tok != 0u64 { sq_note_tok(pending, SQ_META_FUNC, tok, db) }
+        let nb = std.bytes.of_str(name)
+        sq_opt_i32(sq_call_in(95u64, db, wb_i32_u64(na), wb_i32_u64(rep), tok, mask.to_u64(), if win { 1u64 } else { 0u64 }, nb.view_of()))
+    }
+    fn overload_function(db: u64, name: u64, na: i32) -> win32_winsqlite3_ext.HostI32 {
+        sq_opt_i32(sq_call(96u64, db, name, wb_i32_u64(na), 0u64, 0u64, 0u64))
+    }
+    fn set_autovacuum(db: u64, tok: u64, cb: bool, clr: bool) -> win32_winsqlite3_ext.HostI32 {
+        if !clr { sq_note_tok(pending, SQ_META_AV, tok, db) }
+        sq_opt_i32(sq_call(97u64, db, tok, if cb { 1u64 } else { 0u64 }, if clr { 1u64 } else { 0u64 }, 0u64, 0u64))
+    }
+    fn set_clientdata(db: u64, key: str, tok: u64, clr: bool) -> win32_winsqlite3_ext.HostI32 {
+        if !clr { sq_note_tok(pending, SQ_META_CD, tok, db) }
+        let kb = std.bytes.of_str(key)
+        sq_opt_i32(sq_call_in(98u64, db, tok, if clr { 1u64 } else { 0u64 }, 0u64, 0u64, 0u64, kb.view_of()))
+    }
+    fn get_clientdata(db: u64, key: str) -> win32_winsqlite3_ext.HostU64 {
+        let kb = std.bytes.of_str(key)
+        sq_opt_u64(sq_call_in(99u64, db, 0u64, 0u64, 0u64, 0u64, 0u64, kb.view_of()))
+    }
+    fn rtree_register(db: u64, name: u64, tok: u64) -> win32_winsqlite3_ext.HostI32 {
+        sq_note_tok(pending, SQ_META_RTREE, tok, db)
+        sq_opt_i32(sq_call(100u64, db, name, tok, 0u64, 0u64, 0u64))
+    }
+    fn vtab_register(db: u64, name: u64, tok: u64, v: i32, mask: u32, ep: bool, sh_slot: i32, rm: bool) -> win32_winsqlite3_ext.HostI32 {
+        if !rm { sq_note_tok(pending, SQ_META_VTAB, tok, db) }
+        let packed = (if ep { 1u64 } else { 0u64 }) | (((sh_slot + 1i32).cast_unsigned().to_u64() & 0x7FFFu64) << 1u32) | (if rm { 1u64 << 16u32 } else { 0u64 })
+        sq_opt_i32(sq_call(101u64, db, name, tok, wb_i32_u64(v), mask.to_u64(), packed))
+    }
+    fn vtab_drop_modules(db: u64, keep: [u64], all: bool) -> win32_winsqlite3_ext.HostI32 {
+        pending.with { m => m.with { mut s => s.used_native = true } }
+        let b = std.bytes.Bytes.with_capacity(keep.len() * 8u64)
+        for i in 0u64..keep.len() { b.push_u64_le(keep[i]) }
+        sq_opt_i32(sq_call_in(102u64, db, if all { 1u64 } else { 0u64 }, 0u64, 0u64, 0u64, 0u64, b.view_of()))
+    }
+    fn vtab_declare(db: u64, sql: u64) -> win32_winsqlite3_ext.HostI32 {
+        sq_opt_i32(sq_call(103u64, db, sql, 0u64, 0u64, 0u64, 0u64))
+    }
+    fn vtab_config(db: u64, op: i32, val: i32) -> win32_winsqlite3_ext.HostI32 {
+        sq_opt_i32(sq_call(104u64, db, wb_i32_u64(op), wb_i32_u64(val), 0u64, 0u64, 0u64))
+    }
+    fn vtab_in(info: u64, idx: i32, handle: i32) -> win32_winsqlite3_ext.HostI32 {
+        sq_opt_i32(sq_call(105u64, info, wb_i32_u64(idx), wb_i32_u64(handle), 0u64, 0u64, 0u64))
+    }
+    fn vtab_in_iter(first: bool, val: u64) -> win32_winsqlite3_ext.HostPtrOutResult {
+        match sq_call(106u64, if first { 1u64 } else { 0u64 }, val, 0u64, 0u64, 0u64, 0u64) {
+            .Some(r) => .Handled { rc: wb_i32(r.r0), ptr: r.r1 }
+            .None => .Unavailable
+        }
+    }
+    fn vtab_rhs_value(info: u64, idx: i32) -> win32_winsqlite3_ext.HostPtrOutResult {
+        match sq_call(107u64, info, wb_i32_u64(idx), 0u64, 0u64, 0u64, 0u64) {
+            .Some(r) => .Handled { rc: wb_i32(r.r0), ptr: r.r1 }
+            .None => .Unavailable
+        }
+    }
+    fn vfs_find(name: Option<str>) -> Option<win32_winsqlite3_ext.HostVfsInfo> {
+        let (has_n, nb): (u64, Vec<u8>) = match name {
+            .Some(s) => (1u64, std.bytes.of_str(s))
+            .None => (0u64, [])
+        }
+        let .Some((r, out)) = sq_call_out(108u64, has_n, 0u64, nb.view_of(), 64u64) else { return .None }
+        if r.r0 == 0u64 || r.r1 == 0u64 { return .None }
+        .Some(win32_winsqlite3_ext.HostVfsInfo {
+            native_va: r.r1
+            name: std.text.from_utf8_lossy(out.view_of())
+            file_size: wb_i32(r.r2)
+            max_path: wb_i32(r.r2 >> 32u32)
+        })
+    }
+    fn vfs_register_bridge(id: u64, name: str, fs: i32, mp: i32, le: bool, t64: bool) -> win32_winsqlite3_ext.HostPtrOutResult {
+        pending.with { m => m.with { mut s => s.used_native = true } }
+        let flags = (if le { 1u64 } else { 0u64 }) | (if t64 { 2u64 } else { 0u64 })
+        let eid = sq_parse_entry_id(name)
+        let nb = std.bytes.of_str(name)
+        match sq_call_in(109u64, id, wb_i32_u64(fs), wb_i32_u64(mp), flags, eid, 0u64, nb.view_of()) {
+            .Some(r) => .Handled { rc: wb_i32(r.r0), ptr: r.r1 }
+            .None => .Unavailable
+        }
+    }
+    fn vfs_unregister_bridge(va: u64) -> win32_winsqlite3_ext.HostI32 {
+        sq_opt_i32(sq_call(110u64, va, 0u64, 0u64, 0u64, 0u64, 0u64))
+    }
 }
 
 // ---------------------------------------------------------------------------

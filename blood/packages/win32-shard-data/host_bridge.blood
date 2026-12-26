@@ -14,9 +14,60 @@ priv fn bridge_msi_core(
     port_guest_mem.GuestMemSys,
     port_wave_abi.WaveHostSys,
 } {
-    provide { WaveMsiCoreHost(sh) } {
+    let rid = win32_msi_core.repl_id_from_default_va(req.va)
+    if rid == .Some(win32_msi_core.REPL_ID_SET_INTERNAL_UI) {
+        if wb_msi_ui_get() is .Some((lvl, owner)) {
+            st.ui_level = lvl
+            st.ui_owner = owner
+        }
+    }
+    let reply = provide { WaveMsiCoreHost(sh) } {
         dispatch_body_msi_core(mut st, req)
     }
+    if rid == .Some(win32_msi_core.REPL_ID_SET_INTERNAL_UI) {
+        wb_msi_ui_set(st.ui_level, st.ui_owner)
+    } else if rid == .Some(win32_msi_core.REPL_ID_CLOSE_HANDLE) && reply.rax == 0u64 {
+        let h = wb_u32(req.rcx)
+        if h != 0u32 {
+            sh.with { tbl =>
+                if tbl.try_claim<Vec<win32_msi_c.MsiCState>>(SLOT_MSI_C) is .Claimed { lease, value } {
+                    if !value.is_empty() { value[0].on_handle_closed(h) }
+                    tbl.release<Vec<win32_msi_c.MsiCState>>(SLOT_MSI_C, move lease, move value)
+                }
+            }
+            provide { WaveMsiBHost(sh) } {
+                sh.with { tbl =>
+                    if tbl.try_claim<Vec<win32_msi_b.MsiBState>>(SLOT_MSI_B) is .Claimed { lease, value } {
+                        if !value.is_empty() { win32_msi_b.on_close_handle(mut value[0], h) }
+                        tbl.release<Vec<win32_msi_b.MsiBState>>(SLOT_MSI_B, move lease, move value)
+                    }
+                }
+            }
+        }
+    } else if rid == .Some(win32_msi_core.REPL_ID_CLOSE_ALL_HANDLES) {
+        let extra = sh.with { tbl =>
+            match tbl.try_claim<Vec<win32_msi_c.MsiCState>>(SLOT_MSI_C) {
+                .Claimed { lease, value } => {
+                    let n = if value.is_empty() { 0u32 } else { win32_msi_c.close_all_view_handles(mut value[0]) }
+                    tbl.release<Vec<win32_msi_c.MsiCState>>(SLOT_MSI_C, move lease, move value)
+                    n
+                }
+                .Reentrant | .Contended | .Invalid => 0u32
+            }
+        }
+        reply.rax += extra.to_u64()
+        provide { WaveMsiBHost(sh) } {
+            sh.with { tbl =>
+                if tbl.try_claim<Vec<win32_msi_b.MsiBState>>(SLOT_MSI_B) is .Claimed { lease, value } {
+                    if !value.is_empty() {
+                        win32_msi_b.on_close_all_handles(mut value[0])
+                    }
+                    tbl.release<Vec<win32_msi_b.MsiBState>>(SLOT_MSI_B, move lease, move value)
+                }
+            }
+        }
+    }
+    move reply
 }
 
 priv fn bridge_msi_b(
@@ -53,9 +104,26 @@ priv fn bridge_winsqlite3_ext(
     port_guest_mem.GuestMemSys,
     port_wave_abi.WaveHostSys,
 } {
-    provide { WaveWinsqlite3Host } {
+    let vfs_before = st.vfs_count()
+    let pending = std.sync.Shared.new(std.sync.Mutex.new(SqPending {}))
+    let reply = provide { WaveWinsqlite3Host(pending) } {
         dispatch_body_winsqlite3_ext(mut st, req)
     }
+    let (hooks, toks, used) = pending.with { m =>
+        m.with { mut p =>
+            (
+                std.mem.replace(mut p.hooks, []),
+                std.mem.replace(mut p.toks, []),
+                p.used_native,
+            )
+        }
+    }
+    std.sync.Shared.release_mutex(move pending)
+    let sync_vfs = st.vfs_count() != vfs_before
+    if !hooks.is_empty() || !toks.is_empty() || used || sync_vfs {
+        sq_flush_pending_and_events(mut st, hooks, toks, sync_vfs)
+    }
+    move reply
 }
 
 priv fn bridge_esent_ext(

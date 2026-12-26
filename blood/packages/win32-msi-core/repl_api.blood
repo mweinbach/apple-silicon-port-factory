@@ -1,0 +1,648 @@
+// SPDX-License-Identifier: LGPL-2.1-or-later
+// Derived from crates/win32-rt/src/misc/msi.rs and blood/packages/win32-msi/
+// (adapted from Wine 12.0-rc2 dlls/msi/{msi,database,record,suminfo,handle}.c).
+// Copyright 2002-2005 Mike McCormack, 2004-2005 Aric Stewart for CodeWeavers.
+// See THIRD_PARTY_NOTICES.md and LICENSE-LGPL-2.1.
+
+/// Unified `msi.dll` replacement exports (`25` `named@ord` entries) registered
+/// in the `REPL_BASE_OFFSET` (`+0x0002_0000`) sub-band of slot `0x58` so all
+/// live `MSIHANDLE`s (databases, records, summary info, installs, previews)
+/// live in `MsiCoreState` without a split `win32-msi` handle table.
+///
+/// `EXPORT_COUNT` (`85`) and `DISPATCH_END` remain unchanged.
+namespace win32_msi_core
+
+/// Byte offset within slot `0x58`'s 16 MiB band for the `25` replacement exports.
+pub const REPL_BASE_OFFSET: u64 = 0x0002_0000u64
+/// Number of `win32-msi` replacement exports owned by `win32_msi_core`.
+pub const REPL_EXPORT_COUNT: u64 = 25u64
+
+pub const REPL_ID_CLOSE_HANDLE: u32 = 0u32
+pub const REPL_ID_CLOSE_ALL_HANDLES: u32 = 1u32
+pub const REPL_ID_SET_INTERNAL_UI: u32 = 24u32
+
+priv const ERROR_CALL_NOT_IMPLEMENTED: u32 = 120u32
+priv const ERROR_BAD_PATHNAME: u32 = 161u32
+priv const MSIRECORD_MAXFIELDS: u32 = 65_535u32
+priv const MSI_INVALID_FIELD_COUNT: u32 = 0xFFFF_FFFFu32
+priv const VT_EMPTY: u32 = 0u32
+priv const VT_I2: u32 = 2u32
+priv const VT_I4: u32 = 3u32
+priv const VT_LPSTR: u32 = 30u32
+priv const VT_FILETIME: u32 = 64u32
+priv const PID_SECURITY: u32 = 19u32
+priv const INSTALLUILEVEL_NOCHANGE: u32 = 0u32
+priv const VALID_UI_FLAGS_MASK: u32 = 0x03E0u32
+priv const MAX_RECORD_STRING_SCAN: u64 = 1024u64 * 1024u64
+
+/// Exact `msi.dll` export names for the `25` replacement slots (`0..25`).
+pub const REPL_EXPORT_NAMES: [str; 25] = [
+    "MsiCloseHandle" // 0 (@8)
+    "MsiCloseAllHandles" // 1 (@7)
+    "MsiOpenDatabaseA" // 2 (@91)
+    "MsiOpenDatabaseW" // 3 (@92)
+    "MsiGetDatabaseState" // 4 (@52)
+    "MsiCreateRecord" // 5 (@17)
+    "MsiRecordGetFieldCount" // 6 (@115)
+    "MsiRecordIsNull" // 7 (@119)
+    "MsiRecordGetInteger" // 8 (@116)
+    "MsiRecordSetInteger" // 9 (@121)
+    "MsiRecordGetStringA" // 10 (@117)
+    "MsiRecordGetStringW" // 11 (@118)
+    "MsiRecordSetStringA" // 12 (@124)
+    "MsiRecordSetStringW" // 13 (@125)
+    "MsiRecordDataSize" // 14 (@114)
+    "MsiRecordReadStream" // 15 (@120)
+    "MsiRecordClearData" // 16 (@167)
+    "MsiGetSummaryInformationA" // 17 (@77)
+    "MsiGetSummaryInformationW" // 18 (@78)
+    "MsiSummaryInfoGetPropertyCount" // 19 (@149)
+    "MsiSummaryInfoGetPropertyA" // 20 (@148)
+    "MsiSummaryInfoGetPropertyW" // 21 (@150)
+    "MsiGetFileVersionA" // 22 (@194)
+    "MsiGetFileVersionW" // 23 (@195)
+    "MsiSetInternalUI" // 24 (@141)
+]
+
+/// Verified fixed PE32+ ordinals aligned 1:1 with `REPL_EXPORT_NAMES`.
+pub const REPL_EXPORT_ORDINALS: [u16; 25] = [
+    8u16 // 0: MsiCloseHandle
+    7u16 // 1: MsiCloseAllHandles
+    91u16 // 2: MsiOpenDatabaseA
+    92u16 // 3: MsiOpenDatabaseW
+    52u16 // 4: MsiGetDatabaseState
+    17u16 // 5: MsiCreateRecord
+    115u16 // 6: MsiRecordGetFieldCount
+    119u16 // 7: MsiRecordIsNull
+    116u16 // 8: MsiRecordGetInteger
+    121u16 // 9: MsiRecordSetInteger
+    117u16 // 10: MsiRecordGetStringA
+    118u16 // 11: MsiRecordGetStringW
+    124u16 // 12: MsiRecordSetStringA
+    125u16 // 13: MsiRecordSetStringW
+    114u16 // 14: MsiRecordDataSize
+    120u16 // 15: MsiRecordReadStream
+    167u16 // 16: MsiRecordClearData
+    77u16 // 17: MsiGetSummaryInformationA
+    78u16 // 18: MsiGetSummaryInformationW
+    149u16 // 19: MsiSummaryInfoGetPropertyCount
+    148u16 // 20: MsiSummaryInfoGetPropertyA
+    150u16 // 21: MsiSummaryInfoGetPropertyW
+    194u16 // 22: MsiGetFileVersionA
+    195u16 // 23: MsiGetFileVersionW
+    141u16 // 24: MsiSetInternalUI
+]
+
+pub fn repl_id_from_va(base: u64, stride: u64, va: u64) -> Option<u32> {
+    if base == 0u64 || stride == 0u64 { return .None }
+    let .Some(rbase) = checked_add64(base, REPL_BASE_OFFSET) else { return .None }
+    if va < rbase { return .None }
+    let off = va - rbase
+    if (off % stride) != 0u64 { return .None }
+    let id = off / stride
+    if id < REPL_EXPORT_COUNT { .Some(id.to_u32()) } else { .None }
+}
+
+pub fn repl_id_from_default_va(va: u64) -> Option<u32> {
+    repl_id_from_va(DISPATCH_BASE, DISPATCH_STRIDE, va)
+}
+
+pub fn is_repl_va(va: u64) -> bool {
+    repl_id_from_default_va(va).is_some()
+}
+
+pub fn register_repl_exports_at(
+    mut reg: win32_abi_core.DllRegistry,
+    base: u64,
+    stride: u64,
+) -> u64 fails { RegisterError } {
+    let .Some(rbase) = checked_add64(base, REPL_BASE_OFFSET) else { fail .AddressOverflow }
+    let .Some(rspan) = checked_mul64(REPL_EXPORT_COUNT, stride) else { fail .AddressOverflow }
+    if checked_add64(rbase, rspan).is_none() { fail .AddressOverflow }
+    let count: u64 = 0u64
+    for i in 0u64..REPL_EXPORT_COUNT {
+        let va = rbase + i * stride
+        let nm = REPL_EXPORT_NAMES[i]
+        if !reg_has_direct_concrete_name(reg, nm) {
+            reg.register_export(MSI_DLL, .Name(nm.clone()), .FnPtr(va))
+            count += 1u64
+        }
+        let ord = REPL_EXPORT_ORDINALS[i]
+        if ord != 0u16 && !reg_has_direct_concrete_ord(reg, ord) {
+            reg.register_export(MSI_DLL, .Ordinal(ord), .FnPtr(va))
+            count += 1u64
+        }
+    }
+    count
+}
+
+// ---------------------------------------------------------------------------
+// Handle lifecycle & database open
+// ---------------------------------------------------------------------------
+
+priv fn repl_read_path(va: u64, wide: bool, max_units: u64) -> Option<str> needs { port_guest_mem.GuestMemSys } {
+    if wide { read_wide_z(va, max_units) } else { read_ansi_z(va, max_units) }
+}
+
+priv fn repl_msi_close_handle(mut st: MsiCoreState, h: u32) -> u32 needs { MsiCoreHost } {
+    if st.destroyed { return ERROR_INVALID_HANDLE }
+    if h == 0u32 { return ERROR_SUCCESS }
+    if st.owns_handle(h) { return st.close_handle_with_host(h) }
+    MsiCoreHost.host_close_handle(h)
+}
+
+priv fn repl_msi_open_database(
+    mut st: MsiCoreState,
+    path_va: u64,
+    persist_va: u64,
+    ph_db_va: u64,
+    wide: bool,
+) -> u32 needs { port_guest_mem.GuestMemSys, MsiCoreHost } {
+    clear_error_record(mut st)
+    if st.destroyed { return ERROR_INVALID_HANDLE }
+    if path_va == 0u64 || ph_db_va == 0u64 || MsiCoreHost.is_inaccessible(ph_db_va, 4u64, true) {
+        return ERROR_INVALID_PARAMETER
+    }
+    let _ = wr_u32(ph_db_va, 0u32)
+    let .Some(path) = repl_read_path(path_va, wide, MAX_STRING_SCAN) else {
+        return ERROR_INVALID_PARAMETER
+    }
+    let db: MsiDatabase = if persist_va > 0xFFFFu64 {
+        let .Some(out_path) = repl_read_path(persist_va, wide, MAX_STRING_SCAN) else {
+            return ERROR_INVALID_PARAMETER
+        }
+        if path.is_empty() || path.ends_with("\\") || path.ends_with("/") {
+            return ERROR_OPEN_FAILED
+        }
+        if out_path.is_empty() || out_path.ends_with("\\") || out_path.ends_with("/") {
+            return ERROR_OPEN_FAILED
+        }
+        let abs_in = absolute_win_path(path)
+        let abs_out = absolute_win_path(out_path)
+        let rd = MsiCoreHost.read_file_bytes(abs_in, MAX_MSI_FILE_BYTES)
+        if !rd.ok {
+            return if rd.win32_error == ERROR_OUTOFMEMORY { ERROR_OUTOFMEMORY } else { ERROR_OPEN_FAILED }
+        }
+        match storage_open_bytes(rd.data.view_of(), .Some(move abs_out), false, true, false, false) {
+            .Ok(d) => move d
+            .Err(e) => return e
+        }
+    } else {
+        let patch_file = (persist_va & MSIDBOPEN_PATCHFILE) != 0u64
+        let mode = persist_va & (0xFFFFu64 ^ MSIDBOPEN_PATCHFILE)
+        if mode == MSIDBOPEN_CREATE || mode == MSIDBOPEN_CREATEDIRECT {
+            if patch_file { return ERROR_CALL_NOT_IMPLEMENTED }
+            if path.is_empty() {
+                let fresh = MsiDatabase.new(.None, false)
+                fresh.image = .Some(CfbImage.empty_new())
+                move fresh
+            } else {
+                if path.ends_with("\\") || path.ends_with("/") { return ERROR_OPEN_FAILED }
+                let abs = absolute_win_path(path)
+                let fresh = MsiDatabase.new(.Some(move abs), false)
+                fresh.image = .Some(CfbImage.empty_new())
+                let crc = storage_commit(fresh)
+                if crc != ERROR_SUCCESS { return ERROR_OPEN_FAILED }
+                move fresh
+            }
+        } else if mode == MSIDBOPEN_READONLY || mode == MSIDBOPEN_TRANSACT || mode == MSIDBOPEN_DIRECT {
+            if path.is_empty() { return ERROR_BAD_PATHNAME }
+            if path.ends_with("\\") || path.ends_with("/") { return ERROR_OPEN_FAILED }
+            let abs = absolute_win_path(path)
+            let rd = MsiCoreHost.read_file_bytes(abs, MAX_MSI_FILE_BYTES)
+            if !rd.ok {
+                return if rd.win32_error == ERROR_OUTOFMEMORY { ERROR_OUTOFMEMORY } else { ERROR_OPEN_FAILED }
+            }
+            let read_only = mode == MSIDBOPEN_READONLY || patch_file
+            match storage_open_bytes(rd.data.view_of(), .Some(move abs), read_only, false, false, patch_file) {
+                .Ok(d) => move d
+                .Err(e) => return e
+            }
+        } else {
+            return ERROR_INVALID_PARAMETER
+        }
+    }
+    let h = st.insert_database(move db)
+    if h == 0u32 { return ERROR_OUTOFMEMORY }
+    let _ = wr_u32(ph_db_va, h)
+    ERROR_SUCCESS
+}
+
+// ---------------------------------------------------------------------------
+// Records
+// ---------------------------------------------------------------------------
+
+priv fn repl_msi_create_record(mut st: MsiCoreState, count: u32) -> u32 {
+    if st.destroyed || count > MSIRECORD_MAXFIELDS { return 0u32 }
+    st.insert_record(MsiRecord.new(count))
+}
+
+priv fn repl_msi_record_get_field_count(st: MsiCoreState, h_rec: u32) -> u32 {
+    if st.destroyed { return MSI_INVALID_FIELD_COUNT }
+    match st.records.values.get_view(h_rec) {
+        .Some(rec) => rec.field_count()
+        .None => MSI_INVALID_FIELD_COUNT
+    }
+}
+
+priv fn repl_msi_record_is_null(st: MsiCoreState, h_rec: u32, field: u32) -> i32 {
+    if st.destroyed { return 0i32 }
+    let .Some(rec) = st.records.values.get_view(h_rec) else { return 0i32 }
+    let idx = field.to_u64()
+    if idx >= rec.fields.len() { return 1i32 }
+    if rec.fields[idx] is .Null { 1i32 } else { 0i32 }
+}
+
+priv fn repl_parse_msi_i32(s: str) -> i32 {
+    if s.is_empty() { return MSI_NULL_INTEGER }
+    let neg = s.byte(0u64) == 45u8 // '-'
+    let i: u64 = if neg { 1u64 } else { 0u64 }
+    if i >= s.len() { return MSI_NULL_INTEGER }
+    let acc: u32 = 0u32
+    while i < s.len() {
+        let b = s.byte(i)
+        if b < 48u8 || b > 57u8 { return MSI_NULL_INTEGER }
+        acc = std.u32.wrapping_add(std.u32.wrapping_mul(acc, 10u32), (b - 48u8).to_u32())
+        i += 1u64
+    }
+    if neg { std.u32.wrapping_sub(0u32, acc).cast_signed() } else { acc.cast_signed() }
+}
+
+priv fn repl_msi_record_get_integer(st: MsiCoreState, h_rec: u32, field: u32) -> i32 {
+    if st.destroyed { return MSI_NULL_INTEGER }
+    let .Some(rec) = st.records.values.get_view(h_rec) else { return MSI_NULL_INTEGER }
+    let idx = field.to_u64()
+    if idx >= rec.fields.len() { return MSI_NULL_INTEGER }
+    match rec.fields[idx] {
+        .Int(v) => v
+        .Str(s) => repl_parse_msi_i32(s)
+        .Null | .Stream { .. } => MSI_NULL_INTEGER
+    }
+}
+
+priv fn repl_msi_record_set_integer(mut st: MsiCoreState, h_rec: u32, field: u32, val: i32) -> u32 {
+    if st.destroyed { return ERROR_INVALID_HANDLE }
+    let .Some(rec) = st.records.values.remove(h_rec) else { return ERROR_INVALID_HANDLE }
+    let idx = field.to_u64()
+    if idx >= rec.fields.len() {
+        st.records.values.insert(h_rec, move rec)
+        return ERROR_INVALID_PARAMETER
+    }
+    rec.fields[idx] = if val == MSI_NULL_INTEGER { .Null } else { .Int(val) }
+    st.records.values.insert(h_rec, move rec)
+    ERROR_SUCCESS
+}
+
+priv fn repl_msi_record_get_string(
+    st: MsiCoreState,
+    h_rec: u32,
+    field: u32,
+    buf_va: u64,
+    pcch_va: u64,
+    wide: bool,
+) -> u32 needs { port_guest_mem.GuestMemSys } {
+    if st.destroyed { return ERROR_INVALID_HANDLE }
+    if pcch_va == 0u64 { return ERROR_INVALID_PARAMETER }
+    let .Some(rec) = st.records.values.get_view(h_rec) else { return ERROR_INVALID_HANDLE }
+    let idx = field.to_u64()
+    let text: str = if idx >= rec.fields.len() {
+        ""
+    } else {
+        match rec.fields[idx] {
+            .Null => ""
+            .Int(v) => i64_to_str(v.to_i64())
+            .Str(s) => s.clone()
+            .Stream { .. } => return ERROR_INVALID_DATA
+        }
+    }
+    if buf_va == 0u64 {
+        let rc = if wide { write_msi_string_w(text, 0u64, pcch_va) } else { write_msi_string_a(text, 0u64, pcch_va) }
+        return if rc == ERROR_SUCCESS { ERROR_MORE_DATA } else { rc }
+    }
+    if wide { write_msi_string_w(text, buf_va, pcch_va) } else { write_msi_string_a(text, buf_va, pcch_va) }
+}
+
+priv fn repl_msi_record_set_string(
+    mut st: MsiCoreState,
+    h_rec: u32,
+    field: u32,
+    val_va: u64,
+    wide: bool,
+) -> u32 needs { port_guest_mem.GuestMemSys } {
+    if st.destroyed { return ERROR_INVALID_HANDLE }
+    let .Some(rec) = st.records.values.remove(h_rec) else { return ERROR_INVALID_HANDLE }
+    let idx = field.to_u64()
+    if idx >= rec.fields.len() {
+        st.records.values.insert(h_rec, move rec)
+        return ERROR_INVALID_PARAMETER
+    }
+    if val_va == 0u64 {
+        rec.fields[idx] = .Null
+        st.records.values.insert(h_rec, move rec)
+        return ERROR_SUCCESS
+    }
+    let .Some(s) = repl_read_path(val_va, wide, MAX_RECORD_STRING_SCAN) else {
+        st.records.values.insert(h_rec, move rec)
+        return ERROR_INVALID_PARAMETER
+    }
+    rec.fields[idx] = if s.is_empty() { .Null } else { .Str(move s) }
+    st.records.values.insert(h_rec, move rec)
+    ERROR_SUCCESS
+}
+
+priv fn repl_msi_record_data_size(st: MsiCoreState, h_rec: u32, field: u32) -> u32 {
+    if st.destroyed { return 0u32 }
+    let .Some(rec) = st.records.values.get_view(h_rec) else { return 0u32 }
+    let idx = field.to_u64()
+    if idx >= rec.fields.len() { return 0u32 }
+    match rec.fields[idx] {
+        .Null => 0u32
+        .Int(_) => 4u32
+        .Str(s) => s.len().to_u32()
+        .Stream { data, .. } => data.len().to_u32()
+    }
+}
+
+priv fn repl_msi_record_read_stream(
+    mut st: MsiCoreState,
+    h_rec: u32,
+    field: u32,
+    buf_va: u64,
+    pcb_va: u64,
+) -> u32 needs { port_guest_mem.GuestMemSys } {
+    if st.destroyed { return ERROR_INVALID_HANDLE }
+    if pcb_va == 0u64 { return ERROR_INVALID_PARAMETER }
+    let .Some(rec) = st.records.values.remove(h_rec) else { return ERROR_INVALID_HANDLE }
+    let idx = field.to_u64()
+    if idx == 0u64 || idx >= rec.fields.len() {
+        st.records.values.insert(h_rec, move rec)
+        return ERROR_INVALID_PARAMETER
+    }
+    let is_stream = rec.fields[idx] is .Stream { .. }
+    if !is_stream {
+        st.records.values.insert(h_rec, move rec)
+        return ERROR_INVALID_DATA
+    }
+    let status: u32 = ERROR_SUCCESS
+    if std.mem.replace(mut rec.fields[idx], .Null) is .Stream { data, pos } {
+        let rem = if pos < data.len() { data.len() - pos } else { 0u64 }
+        let next_pos = pos
+        if buf_va == 0u64 {
+            if !wr_u32(pcb_va, rem.to_u32()) { status = ERROR_INVALID_PARAMETER }
+        } else {
+            let want = (rd_u32(pcb_va) ?? 0u32).to_u64()
+            let take = std.num.min(want, rem)
+            if take > 0u64 && !wr_bytes(buf_va, data.view_of()[pos..(pos + take)]) {
+                status = ERROR_INVALID_PARAMETER
+            } else {
+                next_pos = pos + take
+                let _ = wr_u32(pcb_va, take.to_u32())
+            }
+        }
+        rec.fields[idx] = .Stream { data: move data, pos: next_pos }
+    }
+    st.records.values.insert(h_rec, move rec)
+    status
+}
+
+priv fn repl_msi_record_clear_data(mut st: MsiCoreState, h_rec: u32) -> u32 {
+    if st.destroyed { return ERROR_INVALID_HANDLE }
+    let .Some(rec) = st.records.values.remove(h_rec) else { return ERROR_INVALID_HANDLE }
+    for elem in mut rec.fields {
+        elem = .Null
+    }
+    st.records.values.insert(h_rec, move rec)
+    ERROR_SUCCESS
+}
+
+// ---------------------------------------------------------------------------
+// Summary information, file version, and internal UI
+// ---------------------------------------------------------------------------
+
+priv fn repl_msi_get_summary_info(
+    mut st: MsiCoreState,
+    h_db: u32,
+    path_va: u64,
+    update_count: u32,
+    ph_si_va: u64,
+    wide: bool,
+) -> u32 needs { port_guest_mem.GuestMemSys, MsiCoreHost } {
+    if st.destroyed { return ERROR_INVALID_HANDLE }
+    if ph_si_va == 0u64 { return ERROR_INVALID_PARAMETER }
+    let _ = wr_u32(ph_si_va, 0u32)
+    if h_db != 0u32 {
+        if path_va != 0u64 {
+            let .Some(p) = repl_read_path(path_va, wide, MAX_STRING_SCAN) else {
+                return ERROR_INVALID_PARAMETER
+            }
+            if !p.is_empty() { return ERROR_INVALID_PARAMETER }
+        }
+        let .Some(db_id) = st.databases.values.lookup(h_db) else { return ERROR_INVALID_HANDLE }
+        let is_ro = match st.db_pool.get_view(db_id) {
+            .Some(db) => db.read_only
+            .None => return ERROR_INVALID_HANDLE
+        }
+        if update_count > 0u32 && is_ro { return ERROR_ACCESS_DENIED }
+        let acc: SummaryAccess = if update_count > 0u32 { .ReadWrite } else { .ReadOnly }
+        let h = st.insert_summary(h_db, acc, update_count)
+        if h == 0u32 { return ERROR_OUTOFMEMORY }
+        let _ = wr_u32(ph_si_va, h)
+        return ERROR_SUCCESS
+    }
+    if path_va == 0u64 { return ERROR_INVALID_PARAMETER }
+    let .Some(path) = repl_read_path(path_va, wide, MAX_STRING_SCAN) else {
+        return ERROR_INVALID_PARAMETER
+    }
+    if path.is_empty() { return ERROR_BAD_PATHNAME }
+    let abs = absolute_win_path(path)
+    let rd = MsiCoreHost.read_file_bytes(abs, MAX_MSI_FILE_BYTES)
+    if !rd.ok {
+        if rd.win32_error == ERROR_OUTOFMEMORY { return ERROR_OUTOFMEMORY }
+        return if rd.not_found { ERROR_FILE_NOT_FOUND } else { ERROR_INSTALL_PACKAGE_OPEN_FAILED }
+    }
+    let db = match storage_open_bytes(rd.data.view_of(), .Some(move abs), update_count == 0u32, false, true, false) {
+        .Ok(d) => move d
+        .Err(e) => return e
+    }
+    let props = clone_summary_map(db.summary)
+    let db_id = alloc_db_in_pool(mut st, move db)
+    let si = MsiSummaryInfo {
+        db_id
+        writable: update_count > 0u32
+        save_on_persist: update_count > 0u32
+        remaining: update_count
+        props: move props
+    }
+    let h = st.summaries.insert(move si)
+    if h == 0u32 {
+        release_db(mut st, db_id)
+        return ERROR_OUTOFMEMORY
+    }
+    let _ = wr_u32(ph_si_va, h)
+    ERROR_SUCCESS
+}
+
+priv fn repl_msi_summary_get_prop_count(
+    st: MsiCoreState,
+    h_si: u32,
+    out_va: u64,
+) -> u32 needs { port_guest_mem.GuestMemSys } {
+    if st.destroyed { return ERROR_INVALID_HANDLE }
+    if out_va == 0u64 { return ERROR_INVALID_PARAMETER }
+    let .Some(si) = st.summaries.values.get_view(h_si) else { return ERROR_INVALID_HANDLE }
+    let _ = wr_u32(out_va, si.props.len().to_u32())
+    ERROR_SUCCESS
+}
+
+priv fn repl_msi_summary_get_prop(
+    st: MsiCoreState,
+    h_si: u32,
+    prop_id: u32,
+    pvt_va: u64,
+    pi_va: u64,
+    pft_va: u64,
+    buf_va: u64,
+    pcch_va: u64,
+    wide: bool,
+) -> u32 needs { port_guest_mem.GuestMemSys } {
+    if st.destroyed { return ERROR_INVALID_HANDLE }
+    if pvt_va == 0u64 { return ERROR_INVALID_PARAMETER }
+    let .Some(si) = st.summaries.values.get_view(h_si) else { return ERROR_INVALID_HANDLE }
+    if prop_id == 0u32 || prop_id > PID_SECURITY { return ERROR_UNKNOWN_PROPERTY }
+    let .Some(val) = si.props.get_view(prop_id) else {
+        let _ = wr_u32(pvt_va, VT_EMPTY)
+        return ERROR_SUCCESS
+    }
+    match val {
+        .Int(n) => {
+            let vt = if prop_id == PID_CODEPAGE { VT_I2 } else { VT_I4 }
+            let _ = wr_u32(pvt_va, vt)
+            if pi_va == 0u64 { return ERROR_INVALID_PARAMETER }
+            let _ = wr_u32(pi_va, n.cast_unsigned())
+            ERROR_SUCCESS
+        }
+        .FileTime(ft) => {
+            let _ = wr_u32(pvt_va, VT_FILETIME)
+            if pft_va == 0u64 { return ERROR_INVALID_PARAMETER }
+            let _ = wr_u64(pft_va, ft)
+            ERROR_SUCCESS
+        }
+        .Str(s) => {
+            let _ = wr_u32(pvt_va, VT_LPSTR)
+            let owned = s.clone()
+            if buf_va == 0u64 {
+                let rc = if wide { write_msi_string_w(owned, 0u64, pcch_va) } else { write_msi_string_a(owned, 0u64, pcch_va) }
+                return if rc == ERROR_SUCCESS { ERROR_MORE_DATA } else { rc }
+            }
+            if wide { write_msi_string_w(owned, buf_va, pcch_va) } else { write_msi_string_a(owned, buf_va, pcch_va) }
+        }
+    }
+}
+
+priv fn repl_msi_get_file_version(
+    st: MsiCoreState,
+    path_va: u64,
+    ver_va: u64,
+    pcch_ver: u64,
+    lang_va: u64,
+    pcch_lang: u64,
+    wide: bool,
+) -> u32 needs { port_guest_mem.GuestMemSys, MsiCoreHost } {
+    if (ver_va != 0u64 && pcch_ver == 0u64) || (lang_va != 0u64 && pcch_lang == 0u64) {
+        return ERROR_INVALID_PARAMETER
+    }
+    if path_va == 0u64 { return ERROR_INVALID_PARAMETER }
+    let .Some(path) = repl_read_path(path_va, wide, MAX_STRING_SCAN) else {
+        return ERROR_INVALID_PARAMETER
+    }
+    if st.destroyed { return ERROR_FILE_NOT_FOUND }
+    if path.is_empty() { return ERROR_BAD_PATHNAME }
+    let abs = absolute_win_path(path)
+    let fv = match query_file_version_at(abs) {
+        .Ok(v) => move v
+        .Err(e) => return e
+    }
+    let n = fv.numbers
+    let vstr: str = ""
+    std.text.push_u64(mut vstr, n[0u64].to_u64())
+    vstr.push(".")
+    std.text.push_u64(mut vstr, n[1u64].to_u64())
+    vstr.push(".")
+    std.text.push_u64(mut vstr, n[2u64].to_u64())
+    vstr.push(".")
+    std.text.push_u64(mut vstr, n[3u64].to_u64())
+    let lstr: str = ""
+    for i in 0u64..fv.languages.len() {
+        if i > 0u64 { lstr.push(",") }
+        std.text.push_u64(mut lstr, fv.languages[i].to_u64())
+    }
+    let more = false
+    let vs = if wide { write_msi_string_w(vstr, ver_va, pcch_ver) } else { write_msi_string_a(vstr, ver_va, pcch_ver) }
+    if vs == ERROR_MORE_DATA { more = true } else if vs != ERROR_SUCCESS { return vs }
+    let ls = if wide { write_msi_string_w(lstr, lang_va, pcch_lang) } else { write_msi_string_a(lstr, lang_va, pcch_lang) }
+    if ls == ERROR_MORE_DATA { more = true } else if ls != ERROR_SUCCESS { return ls }
+    if more { ERROR_MORE_DATA } else { ERROR_SUCCESS }
+}
+
+priv fn repl_msi_set_internal_ui(
+    mut st: MsiCoreState,
+    dw_level: u32,
+    ph_wnd: u64,
+) -> u32 needs { port_guest_mem.GuestMemSys, MsiCoreHost } {
+    if st.destroyed { return INSTALLUILEVEL_NOCHANGE }
+    let base = dw_level & 0x1Fu32
+    let flags = dw_level & (std.u32.MAX ^ 0x1Fu32)
+    if base > INSTALLUILEVEL_FULL || (flags & (std.u32.MAX ^ VALID_UI_FLAGS_MASK)) != 0u32 {
+        return INSTALLUILEVEL_NOCHANGE
+    }
+    let prev = st.ui_level
+    let can_hwnd = ph_wnd != 0u64 && !MsiCoreHost.is_inaccessible(ph_wnd, 8u64, true)
+    if dw_level != INSTALLUILEVEL_NOCHANGE {
+        st.ui_level = dw_level
+        if can_hwnd {
+            let next_hwnd = rd_u64(ph_wnd) ?? 0u64
+            let old_hwnd = st.ui_owner
+            let _ = wr_u64(ph_wnd, old_hwnd)
+            st.ui_owner = next_hwnd
+        }
+    } else if can_hwnd {
+        let _ = wr_u64(ph_wnd, st.ui_owner)
+    }
+    prev
+}
+
+pub fn dispatch_repl_by_id(
+    mut st: MsiCoreState,
+    id: u32,
+    a: Win64Args,
+) -> Option<u64> needs { port_guest_mem.GuestMemSys, MsiCoreHost } {
+    if st.destroyed || id.to_u64() >= REPL_EXPORT_COUNT { return .None }
+    match id {
+        0u32 => .Some(repl_msi_close_handle(mut st, a.arg_u32(0u64)).to_u64())
+        1u32 => .Some(st.close_all_handles_with_host().to_u64())
+        2u32 => .Some(repl_msi_open_database(mut st, a.rcx, a.rdx, a.r8, false).to_u64())
+        3u32 => .Some(repl_msi_open_database(mut st, a.rcx, a.rdx, a.r8, true).to_u64())
+        4u32 => .Some(i32_to_u64(st.get_database_state(a.arg_u32(0u64))))
+        5u32 => .Some(repl_msi_create_record(mut st, a.arg_u32(0u64)).to_u64())
+        6u32 => .Some(repl_msi_record_get_field_count(st, a.arg_u32(0u64)).to_u64())
+        7u32 => .Some(i32_to_u64(repl_msi_record_is_null(st, a.arg_u32(0u64), a.arg_u32(1u64))))
+        8u32 => .Some(i32_to_u64(repl_msi_record_get_integer(st, a.arg_u32(0u64), a.arg_u32(1u64))))
+        9u32 => .Some(repl_msi_record_set_integer(mut st, a.arg_u32(0u64), a.arg_u32(1u64), a.arg_i32(2u64)).to_u64())
+        10u32 => .Some(repl_msi_record_get_string(st, a.arg_u32(0u64), a.arg_u32(1u64), a.r8, a.r9, false).to_u64())
+        11u32 => .Some(repl_msi_record_get_string(st, a.arg_u32(0u64), a.arg_u32(1u64), a.r8, a.r9, true).to_u64())
+        12u32 => .Some(repl_msi_record_set_string(mut st, a.arg_u32(0u64), a.arg_u32(1u64), a.r8, false).to_u64())
+        13u32 => .Some(repl_msi_record_set_string(mut st, a.arg_u32(0u64), a.arg_u32(1u64), a.r8, true).to_u64())
+        14u32 => .Some(repl_msi_record_data_size(st, a.arg_u32(0u64), a.arg_u32(1u64)).to_u64())
+        15u32 => .Some(repl_msi_record_read_stream(mut st, a.arg_u32(0u64), a.arg_u32(1u64), a.r8, a.r9).to_u64())
+        16u32 => .Some(repl_msi_record_clear_data(mut st, a.arg_u32(0u64)).to_u64())
+        17u32 => .Some(repl_msi_get_summary_info(mut st, a.arg_u32(0u64), a.rdx, a.arg_u32(2u64), a.r9, false).to_u64())
+        18u32 => .Some(repl_msi_get_summary_info(mut st, a.arg_u32(0u64), a.rdx, a.arg_u32(2u64), a.r9, true).to_u64())
+        19u32 => .Some(repl_msi_summary_get_prop_count(st, a.arg_u32(0u64), a.rdx).to_u64())
+        20u32 => .Some(repl_msi_summary_get_prop(st, a.arg_u32(0u64), a.arg_u32(1u64), a.r8, a.r9, a.arg(4u64), a.arg(5u64), a.arg(6u64), false).to_u64())
+        21u32 => .Some(repl_msi_summary_get_prop(st, a.arg_u32(0u64), a.arg_u32(1u64), a.r8, a.r9, a.arg(4u64), a.arg(5u64), a.arg(6u64), true).to_u64())
+        22u32 => .Some(repl_msi_get_file_version(st, a.rcx, a.rdx, a.r8, a.r9, a.arg(4u64), false).to_u64())
+        23u32 => .Some(repl_msi_get_file_version(st, a.rcx, a.rdx, a.r8, a.r9, a.arg(4u64), true).to_u64())
+        24u32 => .Some(repl_msi_set_internal_ui(mut st, a.arg_u32(0u64), a.rdx).to_u64())
+        _ => .None
+    }
+}

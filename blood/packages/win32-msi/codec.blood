@@ -259,9 +259,36 @@ pub struct MsiDatabase {
     priv cfb: ms_cfb.CompoundFile<ms_cfb.Buffer>
     pub codepage: u32
     pub long_refs: bool
+    pub writable: bool = false
     priv strings: Vec<str>
     priv tables: Vec<str>
     priv columns: Vec<MsiColumn>
+}
+
+/// Build a minimal valid empty MS-CFB v3 MSI container (`_StringPool` + `_StringData`).
+pub fn MsiDatabase.empty_cfb_bytes() -> Vec<u8> fails { MsiError } {
+    let cf = try {
+        ms_cfb.CompoundFile.create_with_version(.V3, ms_cfb.Buffer.new())?
+    } catch {
+        _ => fail MsiError { code: ERROR_OPEN_FAILED }
+    }
+    let clsid: [u8; 16] = [
+        0x84u8, 0x10u8, 0x0Cu8, 0x00u8, 0x00u8, 0x00u8, 0x00u8, 0x00u8,
+        0xC0u8, 0x00u8, 0x00u8, 0x00u8, 0x00u8, 0x00u8, 0x00u8, 0x46u8,
+    ]
+    let pool: [u8; 4] = [0u8, 0u8, 0u8, 0u8]
+    let empty: [u8; 0] = []
+    try {
+        cf.set_storage_clsid("/", ms_cfb.Uuid.from_bytes_le(clsid))?
+        cf.write_new_stream(encode_stream_name("_StringPool", true), pool)?
+        cf.write_new_stream(encode_stream_name("_StringData", true), empty)?
+        cf.write_new_stream(encode_stream_name("_Tables", true), empty)?
+        cf.write_new_stream(encode_stream_name("_Columns", true), empty)?
+        cf.flush()?
+    } catch {
+        _ => fail MsiError { code: ERROR_OPEN_FAILED }
+    }
+    cf.into_inner().into_vec()
 }
 
 priv fn read_raw_cfb_path(

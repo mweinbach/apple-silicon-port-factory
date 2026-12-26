@@ -441,24 +441,24 @@ priv struct SeqAction {
     cond: str
 }
 
-priv fn run_sequence(h: u32, table_opt: Option<str>) -> u32 needs { MsiCHost } {
-    let .Some(table_name) = table_opt else { return ERROR_INVALID_PARAMETER }
-    let .Some(inst) = MsiCHost.install_get(h) else { return ERROR_INVALID_HANDLE }
-    let .Some(hdb) = MsiCHost.db_get(inst.db_handle) else { return ERROR_INVALID_HANDLE }
-    let .Some(key) = hdb.db.find_table_key(table_name) else { return ERROR_BAD_QUERY_SYNTAX }
-    let .Some(tbl) = hdb.db.tables.get_view(key) else { return ERROR_BAD_QUERY_SYNTAX }
-    let .Some(c_act) = tbl.col_index("Action") else { return ERROR_BAD_QUERY_SYNTAX }
-    let .Some(c_cond) = tbl.col_index("Condition") else { return ERROR_BAD_QUERY_SYNTAX }
-    let .Some(c_seq) = tbl.col_index("Sequence") else { return ERROR_BAD_QUERY_SYNTAX }
+priv fn run_sequence_actions(h: u32, table_opt: Option<str>) -> Result<Vec<SeqAction>, u32> needs { MsiCHost } {
+    let .Some(table_name) = table_opt else { return .Err(ERROR_INVALID_PARAMETER) }
+    let .Some(inst) = MsiCHost.install_get(h) else { return .Err(ERROR_INVALID_HANDLE) }
+    let .Some(hdb) = MsiCHost.db_get(inst.db_handle) else { return .Err(ERROR_INVALID_HANDLE) }
+    let .Some(key) = hdb.db.find_table_key(table_name) else { return .Err(ERROR_BAD_QUERY_SYNTAX) }
+    let .Some(tbl) = hdb.db.tables.get_view(key) else { return .Err(ERROR_BAD_QUERY_SYNTAX) }
+    let .Some(c_act) = tbl.col_index("Action") else { return .Err(ERROR_BAD_QUERY_SYNTAX) }
+    let .Some(c_cond) = tbl.col_index("Condition") else { return .Err(ERROR_BAD_QUERY_SYNTAX) }
+    let .Some(c_seq) = tbl.col_index("Sequence") else { return .Err(ERROR_BAD_QUERY_SYNTAX) }
     let actions: Vec<SeqAction> = []
     for i in 0u64..tbl.rows.len() {
         let row = tbl.rows[i]
         if c_seq >= row.len() { continue }
         let .Int(seq) = row[c_seq] else { continue }
         if seq <= 0i32 { continue }
-        let .Some(name) = cell_text_at(row.view_of(), c_act) else { return ERROR_FUNCTION_FAILED }
-        let .Some(cond) = cell_text_at(row.view_of(), c_cond) else { return ERROR_FUNCTION_FAILED }
-        if name.is_empty() { return ERROR_FUNCTION_FAILED }
+        let .Some(name) = cell_text_at(row.view_of(), c_act) else { return .Err(ERROR_FUNCTION_FAILED) }
+        let .Some(cond) = cell_text_at(row.view_of(), c_cond) else { return .Err(ERROR_FUNCTION_FAILED) }
+        if name.is_empty() { return .Err(ERROR_FUNCTION_FAILED) }
         actions.push(SeqAction { seq, order: i, name: move name, cond: move cond })
     }
     actions.sort_by { a, b =>
@@ -468,11 +468,49 @@ priv fn run_sequence(h: u32, table_opt: Option<str>) -> u32 needs { MsiCHost } {
         else if a.order > b.order { .Greater }
         else { .Equal }
     }
+    .Ok(move actions)
+}
+
+priv fn run_sequence(h: u32, table_opt: Option<str>) -> u32 needs { MsiCHost } {
+    let actions = match run_sequence_actions(h, table_opt) {
+        .Ok(v) => move v
+        .Err(e) => return e
+    }
     for act in actions {
         let ev = evaluate_condition_handle(h, act.cond)
         if ev == MSICONDITION_FALSE { continue }
         if ev == MSICONDITION_ERROR { return ERROR_FUNCTION_FAILED }
         let rc = MsiCHost.install_do_action(h, act.name)
+        if rc != ERROR_SUCCESS { return rc }
+    }
+    ERROR_SUCCESS
+}
+
+priv fn dispatch_msi_sequence(
+    mut s: MsiCState,
+    h: u32,
+    table: u64,
+    wide: bool,
+) -> u32 needs { port_guest_mem.GuestMemSys, MsiCHost } {
+    let opt: Option<str> = if table == 0u64 {
+        .None
+    } else if wide {
+        .Some(read_wide_z(table, MSI_MAX_STR))
+    } else {
+        .Some(read_ansi_z(table, MSI_MAX_STR))
+    }
+    let actions = match run_sequence_actions(h, opt) {
+        .Ok(v) => move v
+        .Err(e) => return e
+    }
+    for act in actions {
+        let ev = evaluate_condition_handle(h, act.cond)
+        if ev == MSICONDITION_FALSE { continue }
+        if ev == MSICONDITION_ERROR { return ERROR_FUNCTION_FAILED }
+        let rc = MsiCHost.install_do_action(h, act.name)
+        if rc == ERROR_FUNCTION_NOT_CALLED {
+            rc = custom_action(mut s, h, act.name)
+        }
         if rc != ERROR_SUCCESS { return rc }
     }
     ERROR_SUCCESS
