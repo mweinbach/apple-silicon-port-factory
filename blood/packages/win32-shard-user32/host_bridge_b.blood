@@ -74,7 +74,7 @@ priv layer WaveUser32BHost(
     }
     fn window_internal_text(hwnd: u64) -> Option<Vec<u16>> { wb_window_text_units(hwnd) }
     fn window_set_text_units(hwnd: u64, units: [u16]) { wb_set_window_text_units(hwnd, units) }
-    fn window_default_get_icon(_hwnd: u64, _kind: u32) -> u64 { 0u64 }
+    fn window_default_get_icon(hwnd: u64, kind: u32) -> u64 { wb3b_default_get_icon(sh, hwnd, kind.to_u64()) }
     fn window_get_class_long_ptr(hwnd: u64, index: i32) -> u64 {
         wb_call2(sh, "user32.dll", "GetClassLongPtrW", hwnd, wb_i32(index)) ?? 0u64
     }
@@ -87,7 +87,7 @@ priv layer WaveUser32BHost(
     fn window_set_long_ptr(hwnd: u64, index: i32, value: i64) -> i64 {
         (wb_fwd3(port_wave_abi.WAVE_OP_USER32_WINDOW_MUTATE, 3u64, hwnd, wb_i32(index), value.cast_unsigned()) ?? 0u64).cast_signed()
     }
-    fn window_set_msgbox_flag(_hwnd: u64) {}
+    fn window_set_msgbox_flag(hwnd: u64) { wb3b_window_set_msgbox_flag(hwnd) }
     fn window_set_nc_dpi_scaling(hwnd: u64) -> bool {
         if !wb_is_window(hwnd) { return false }
         wb_v2_sh_set_u64(WB_SHK_U32_NC_DPI, hwnd, 1u64)
@@ -161,7 +161,9 @@ priv layer WaveUser32BHost(
         wb_lo32_i(wb_call2(sh, "user32.dll", "EnumWindows", callback, param.cast_unsigned()) ?? 0u64)
     }
     fn window_map_desktop_object(hwnd: u64) -> u64 { if wb_is_window(hwnd) { hwnd } else { 0u64 } }
-    fn window_publish_menu(_hwnd: u64, _prev_offset: u64, _has_image: bool, _image: [u8]) -> u64 { 0u64 }
+    fn window_publish_menu(hwnd: u64, prev_offset: u64, has_image: bool, image: [u8]) -> u64 {
+        wb3b_window_publish_menu(hwnd, prev_offset, has_image, image)
+    }
     fn window_get_dpi(hwnd: u64) -> u32 {
         let d = wb_lo32(wb_fwd1(port_wave_abi.WAVE_OP_USER32_MONITOR_DPI, 6u64, hwnd) ?? 96u64)
         if d == 0u32 { 96u32 } else { d }
@@ -170,8 +172,8 @@ priv layer WaveUser32BHost(
         let d = wb_lo32(wb_call0(sh, "win32u.dll", "NtUserGetDpiForCurrentProcess") ?? 96u64)
         if d == 0u32 { 96u32 } else { d }
     }
-    fn nc_caption_height(_base_96: bool) -> i32 { 23i32 }
-    fn window_modern_app(_hwnd: u64) -> u64 { 0u64 }
+    fn nc_caption_height(base_96: bool) -> i32 { wb3b_nc_caption_height(sh, base_96) }
+    fn window_modern_app(hwnd: u64) -> u64 { wb3b_window_modern_app(hwnd) }
     fn monitor_primary_rect() -> win32_user32_b.Rect {
         match wb_primary_monitor_info() {
             .Some((r, _)) => wb_b_rect(r)
@@ -202,10 +204,14 @@ priv layer WaveUser32BHost(
         let hr = wb_lo32_i(wb_call4(sh, "shcore.dll", "GetDpiForMonitor", hmonitor, 0u64, sc.0, sc.0 + 4u64)?)
         if hr == 0i32 { .Some(port_guest_mem.GuestMemSys.rd_u32(sc.0)) } else { .None }
     }
-    fn get_system_metric_override(_index: i32) -> Option<i32> { .None }
-    fn spi_touchpad_parameters(_action: u32, _uparam: u32, _pv: u64, _winini: u32) -> i32 { 0i32 }
-    fn spi_scaling_override(_action: u32, _uparam: u32, _pv: u64, _winini: u32) -> i32 { 0i32 }
-    fn spi_has_active_overlays() -> bool { false }
+    fn get_system_metric_override(index: i32) -> Option<i32> { wb3b_get_system_metric_override(index) }
+    fn spi_touchpad_parameters(action: u32, uparam: u32, pv: u64, winini: u32) -> i32 {
+        wb3b_spi_touchpad_parameters(action, uparam, pv, winini)
+    }
+    fn spi_scaling_override(action: u32, uparam: u32, pv: u64, winini: u32) -> i32 {
+        wb3b_spi_scaling_override(action, uparam, pv, winini)
+    }
+    fn spi_has_active_overlays() -> bool { wb3b_spi_has_active_overlays() }
     fn register_device_notification_w(recipient: u64, filter_va: u64, flags: u32) -> Option<u64> {
         wb_fwd3(port_wave_abi.WAVE_OP_USER32_TIMER_HOOK, 7u64, recipient, filter_va, flags.to_u64())
     }
@@ -280,12 +286,14 @@ priv layer WaveUser32BHost(
     fn kill_timer(hwnd: u64, id: u64) {
         let _ = wb_fwd2(port_wave_abi.WAVE_OP_USER32_TIMER_HOOK, 1u64, hwnd, id)
     }
-    fn ensure_queue(_tid: u32) {}
-    fn detach_current_queue() {}
+    fn ensure_queue(tid: u32) { wb3b_ensure_queue(tid) }
+    fn detach_current_queue() { wb3b_detach_current_queue() }
     fn queue_exists(tid: u32) -> bool { wb_is_thread_alive(tid) == .Some(true) }
     fn thread_exists(tid: u32) -> bool { wb_is_thread_alive(tid) == .Some(true) }
-    fn send_owner_copydata(_target_tid: u32, _recipient: u64, _sender: u64, _tag: u64, _bytes: [u8]) -> Option<i32> { .None }
-    fn enqueue_logoff(_flags: u32) -> bool { false }
+    fn send_owner_copydata(target_tid: u32, recipient: u64, sender: u64, tag: u64, bytes: [u8]) -> Option<i32> {
+        wb3b_send_owner_copydata(target_tid, recipient, sender, tag, bytes)
+    }
+    fn enqueue_logoff(flags: u32) -> bool { wb3b_enqueue_logoff(flags) }
 
     // Input, focus, cursor, win32u (18)
     fn get_capture() -> u64 { wb_call0(sh, "user32.dll", "GetCapture") ?? 0u64 }
@@ -301,7 +309,7 @@ priv layer WaveUser32BHost(
         }
     }
     fn mk_state() -> u64 { wb_mk_key_state() }
-    fn reset_system_cursors() {}
+    fn reset_system_cursors() { wb3b_reset_system_cursors() }
     fn inject_keyboard(vk: u16, scan: u16, flags: u32, extra: u64) -> bool {
         let .Some(sc) = wb_scratch_alloc(48u64) else { return false }
         defer wb_scratch_free(sc)
@@ -435,9 +443,7 @@ priv layer WaveUser32BHost(
         (wb_fwd4(port_wave_abi.WAVE_OP_USER32_CLASS_OP, 5u64, hwnd, msg.to_u64(), wp, lp.cast_unsigned()) ?? 0u64).cast_signed()
     }
     fn scroll_wndproc(hwnd: u64, msg: u32, wp: u64, lp: i64) -> i64 { wb_v2_call_ctrl_wndproc(sh, 0u32, hwnd, msg, wp, lp) }
-    fn original_scroll_draw_va() -> u64 {
-        provide { win32_user32_b.User32BHost.Unavailable } { win32_user32_b.User32BHost.original_scroll_draw_va() }
-    }
+    fn original_scroll_draw_va() -> u64 { wb3b_original_scroll_draw_va() }
     fn button_wndproc(hwnd: u64, msg: u32, wp: u64, lp: i64) -> i64 { wb_v2_call_ctrl_wndproc(sh, 1u32, hwnd, msg, wp, lp) }
     fn static_wndproc(hwnd: u64, msg: u32, wp: u64, lp: i64) -> i64 { wb_v2_call_ctrl_wndproc(sh, 2u32, hwnd, msg, wp, lp) }
 
@@ -468,7 +474,7 @@ priv layer WaveUser32BHost(
         wb_fwd3(port_wave_abi.WAVE_OP_GDI32_OBJECT_OP, 6u64, wb_i32(style), wb_i32(width), color.to_u64()) ?? 0u64
     }
     fn gdi_create_font_indirect_w(lf92: [u8]) -> u64 { wb_gdi_create_font_w(sh, lf92) }
-    fn gdi_set_system_object(_h: u64, _is_sys: bool) {}
+    fn gdi_set_system_object(h: u64, is_sys: bool) { wb3b_gdi_set_system_object(h, is_sys) }
     fn gdi_select_object(hdc: u64, h: u64) -> u64 { wb_fwd2(port_wave_abi.WAVE_OP_GDI32_OBJECT_OP, 0u64, hdc, h) ?? 0u64 }
     fn gdi_delete_object(h: u64) -> bool { wb_nz(wb_fwd1(port_wave_abi.WAVE_OP_GDI32_OBJECT_OP, 1u64, h)) }
     fn gdi_delete_meta_file(hmf: u64) { let _ = wb_call1(sh, "gdi32.dll", "DeleteMetaFile", hmf) }
@@ -575,21 +581,27 @@ priv layer WaveUser32BHost(
         let a: [u64; 9] = [hdc, wb_i32(x), wb_i32(y), hicon, wb_i32(w), wb_i32(h), 0u64, 0u64, 3u64]
         wb_nz(wb_call(sh, "user32.dll", "DrawIconEx", a))
     }
-    fn gdi_draw_frame_control(_hdc: u64, _l: i32, _t: i32, _r: i32, _b: i32, _ty: u32, _st: u32) -> Option<i32> { .None }
-    fn gdi_draw_caption_glyph(_hdc: u64, _l: i32, _t: i32, _r: i32, _b: i32, _glyph: u32, _color: u32) -> bool { false }
-    fn gdi_draw_mirrored_caption_help(_hdc: u64, _l: i32, _t: i32, _r: i32, _b: i32, _st: u32) -> bool { false }
+    fn gdi_draw_frame_control(hdc: u64, l: i32, t: i32, r: i32, b: i32, ty: u32, st: u32) -> Option<i32> {
+        wb3b_gdi_draw_frame_control(hdc, l, t, r, b, ty, st)
+    }
+    fn gdi_draw_caption_glyph(hdc: u64, l: i32, t: i32, r: i32, b: i32, glyph: u32, color: u32) -> bool {
+        wb3b_gdi_draw_caption_glyph(hdc, l, t, r, b, glyph, color)
+    }
+    fn gdi_draw_mirrored_caption_help(hdc: u64, l: i32, t: i32, r: i32, b: i32, st: u32) -> bool {
+        wb3b_gdi_draw_mirrored_caption_help(hdc, l, t, r, b, st)
+    }
     fn gdi_realize_palette(hdc: u64) -> u32 { wb_lo32(wb_call1(sh, "gdi32.dll", "RealizePalette", hdc) ?? std.u32.MAX.to_u64()) }
     fn gdi_enable_eudc(enable: bool) -> i32 { wb_lo32_i(wb_call1(sh, "gdi32.dll", "EnableEUDC", wb_b(enable)) ?? 0u64) }
-    fn dwm_caption_style(_hwnd: u64) -> win32_user32_b.CaptionStyle { win32_user32_b.CaptionStyle {} }
+    fn dwm_caption_style(hwnd: u64) -> win32_user32_b.CaptionStyle { wb3b_dwm_caption_style(hwnd) }
     fn uxtheme_nonclient_flags(hwnd: u64) -> u32 { wb_v2_uxtheme_nc_flags(sh, hwnd) }
-    fn caption_uses_lpk() -> bool { false }
-    fn lw_load_fonts(_remote: bool) {}
+    fn caption_uses_lpk() -> bool { wb3b_caption_uses_lpk() }
+    fn lw_load_fonts(remote: bool) { wb3b_lw_load_fonts(remote) }
 
     // Kernel32: process, jobs, atoms, heap, resources, NLS, VFS (24)
     fn current_pid() -> u32 { match wb_pid_tid() { .Some((p, _, _)) => p, .None => 0u32 } }
     fn get_process_id(hproc: u64) -> u32 { wb_get_process_id(sh, hproc) }
     fn is_self_process(hproc: u64) -> bool { wb_is_self_process(sh, hproc) }
-    fn grant_user_handle(_job: u64, _handle: u64, _grant: bool) -> u32 { WB_ERR_NOT_SUPPORTED }
+    fn grant_user_handle(job: u64, handle: u64, grant: bool) -> u32 { wb3b_grant_user_handle(sh, job, handle, grant) }
     fn global_add_atom_w(name: str) -> Option<u16> { wb_atom_add(sh, true, name) }
     fn global_add_atom_a(name: str) -> Option<u16> { wb_atom_add_a(sh, name) }
     fn global_get_atom_name_w(atom: u16, buf_va: u64, max_count: i32) -> i32 {
@@ -675,7 +687,7 @@ priv layer WaveUser32BHost(
         if write_req && eff.valid && eff.rid < integrity_rid { return .Err(WB_ERR_ACCESS_DENIED) }
         wb_v2_user_object_check(sd, desired, mapping)
     }
-    fn advapi_trace_mixed_dpi() {}
+    fn advapi_trace_mixed_dpi() { wb3b_advapi_trace_mixed_dpi() }
 
     // PowrProf, Imm32, Ole32 (9)
     fn powrprof_register_setting(setting_va: u64, flags: u32, recipient: u64) -> Result<u64, u32> {
@@ -727,19 +739,19 @@ priv layer WaveUser32BHost(
     fn imm_call_wndproc(hwnd: u64, msg: u32, wp: u64, lp: i64) -> i64 {
         (wb_call4(sh, "imm32.dll", "CtfImmDispatchDefImeMessage", hwnd, msg.to_u64(), wp, lp.cast_unsigned()) ?? 0u64).cast_signed()
     }
-    fn ole_clipboard_metafile(_hglobal: u64) -> Option<u64> { .None }
+    fn ole_clipboard_metafile(hglobal: u64) -> Option<u64> { wb3b_ole_clipboard_metafile(sh, hglobal) }
 
     // Platform / AppKit & guest execution (17)
-    fn platform_is_ios() -> bool { false }
+    fn platform_is_ios() -> bool { wb3b_platform_is_ios() }
     fn platform_is_active() -> bool { wb_is_interactive() }
     fn platform_is_main_thread() -> bool { match wb_pid_tid() { .Some((_, _, m)) => m, .None => false } }
-    fn platform_single_surface() -> bool { false }
-    fn platform_beep() -> bool { false }
+    fn platform_single_surface() -> bool { wb3b_single_surface_mode() }
+    fn platform_beep() -> bool { wb3b_platform_beep() }
     fn platform_alert(_caption: str, _text: str, _buttons: [str], _is_error: bool) -> Option<u64> { .None }
-    fn platform_clipboard_change_count() -> Option<i64> { .None }
-    fn platform_clipboard_get_text() -> Option<str> { .None }
-    fn platform_clipboard_set_text(_text: str) -> Option<i64> { .None }
-    fn platform_clipboard_clear() -> Option<i64> { .None }
+    fn platform_clipboard_change_count() -> Option<i64> { wb3b_platform_clipboard_change_count() }
+    fn platform_clipboard_get_text() -> Option<str> { wb3b_platform_clipboard_get_text() }
+    fn platform_clipboard_set_text(text: str) -> Option<i64> { wb3b_platform_clipboard_set_text(text) }
+    fn platform_clipboard_clear() -> Option<i64> { wb3b_platform_clipboard_clear() }
     fn can_invoke_guest_hooks() -> bool { wb_can_invoke_guest() }
     fn has_guest_dispatcher() -> bool { wb_can_invoke_guest() }
     fn has_guest13_dispatcher() -> bool { wb_can_invoke_guest() }
@@ -749,7 +761,7 @@ priv layer WaveUser32BHost(
         let a: [u64; 8] = [a0, a1, a2, a3, a4, a5, a6, a7]
         wb_call_guest(sh, addr, a) ?? 0u64
     }
-    fn register_native_va(_va: u64) {}
+    fn register_native_va(va: u64) { wb3b_register_native_va(va) }
     fn on_hook_changed(id_hook: i32, tid: u32, handle: u64, lpfn: u64, added: bool) {
         let req = port_wave_abi.WaveHostReq.for_op(port_wave_abi.WAVE_OP_USER32_TIMER_HOOK)
         req.subop = 11u64
