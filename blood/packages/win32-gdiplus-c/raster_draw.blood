@@ -108,6 +108,227 @@ pub fn brush_insert_new(
     }
 }
 
+priv const TEX_INTERP_BICUBIC: i32 = 4i32
+priv const TEX_INTERP_HQ_BILINEAR: i32 = 6i32
+priv const TEX_INTERP_HQ_BICUBIC: i32 = 7i32
+priv const TEX_FILTER_MAX_PIXELS: u64 = 16_777_216u64
+
+priv struct TextureFilter {
+    pixels: Vec<u32>
+    has_owned: bool
+    width: u32
+    height: u32
+    fx: f32
+    fy: f32
+    mode: i32
+    wrap: u32
+    outside: u32
+}
+
+priv struct FilteredSampler {
+    base: SamplerCtx
+    filter: Option<TextureFilter>
+}
+
+priv fn tf_clamp_i32_to_u8(v: f64) -> u8 {
+    let r = std.f64.round(v)
+    if r <= 0.0f64 { 0u8 } else if r >= 255.0f64 { 255u8 } else { r.to_u8() }
+}
+
+priv fn tf_cubic_weights(t: f64) -> [f64; 4] {
+    let q = 1.0f64 - t
+    [
+        -0.5f64 * t * q * q,
+        1.0f64 + t * t * (1.5f64 * t - 2.5f64),
+        1.0f64 + q * q * (1.5f64 * q - 2.5f64),
+        -0.5f64 * q * t * t,
+    ]
+}
+
+priv fn tf_reduce(pixels: [u32], sw: u32, sh: u32, w: u32, h: u32) -> Result<Vec<u32>, u32> {
+    let .Some(n) = checked_mul64(w.to_u64(), h.to_u64()) else { return .Err(GP_OUT_OF_MEMORY) }
+    if n > TEX_FILTER_MAX_PIXELS { return .Err(GP_OUT_OF_MEMORY) }
+    let dst: Vec<u32> = Vec.with_capacity(n)
+    let units = sw.to_u64() * sh.to_u64()
+    let sw64 = sw.to_u64()
+    let sh64 = sh.to_u64()
+    let w64 = w.to_u64()
+    let h64 = h.to_u64()
+    for y in 0u64..h64 {
+        let top = y * sh64
+        let bottom = top + sh64
+        let j0 = top / h64
+        let j1 = (bottom + h64 - 1u64) / h64
+        for x in 0u64..w64 {
+            let left = x * sw64
+            let right = left + sw64
+            let i0 = left / w64
+            let i1 = (right + w64 - 1u64) / w64
+            let alpha: u64 = 0u64
+            let rr: u64 = 0u64
+            let gg: u64 = 0u64
+            let bb: u64 = 0u64
+            for j in j0..j1 {
+                let wy = std.num.min(bottom, (j + 1u64) * h64) - std.num.max(top, j * h64)
+                let row = j * sw64
+                for i in i0..i1 {
+                    let wx = std.num.min(right, (i + 1u64) * w64) - std.num.max(left, i * w64)
+                    let px = pixels[row + i]
+                    let a = ((px >> 24u32) & 0xFFu32).to_u64()
+                    let wt = a * wx * wy
+                    alpha += wt
+                    rr += ((px >> 16u32) & 0xFFu32).to_u64() * wt
+                    gg += ((px >> 8u32) & 0xFFu32).to_u64() * wt
+                    bb += (px & 0xFFu32).to_u64() * wt
+                }
+            }
+            let out_a = (alpha + units / 2u64) / units
+            if out_a == 0u64 {
+                dst.push(0u32)
+            } else {
+                let r = (rr + alpha / 2u64) / alpha
+                let g = (gg + alpha / 2u64) / alpha
+                let b = (bb + alpha / 2u64) / alpha
+                dst.push(((out_a.to_u32() & 0xFFu32) << 24u32) | ((r.to_u32() & 0xFFu32) << 16u32) | ((g.to_u32() & 0xFFu32) << 8u32) | (b.to_u32() & 0xFFu32))
+            }
+        }
+    }
+    .Ok(move dst)
+}
+
+priv fn tf_build(t: TextureObj, mut inverse: Matrix6, mode: i32) -> Result<(Matrix6, TextureFilter), u32> {
+    if !t.has_inv { return .Err(GP_INVALID_PARAMETER) }
+    let comb = mat_mul(inverse, t.inv)
+    if !mat_is_finite(comb) { return .Err(GP_INVALID_PARAMETER) }
+    let sw = t.source.width
+    let sh = t.source.height
+    let colors = match t.adjusted {
+        .Some(v) => v.view_of()
+        .None => t.source.pixels.view_of()
+    }
+    if sw == 0u32 || sh == 0u32 || checked_mul64(sw.to_u64(), sh.to_u64()) != .Some(colors.len()) {
+        return .Err(GP_INVALID_PARAMETER)
+    }
+    let sx = std.f64.sqrt(comb.m0.to_f64() * comb.m0.to_f64() + comb.m2.to_f64() * comb.m2.to_f64())
+    let sy = std.f64.sqrt(comb.m1.to_f64() * comb.m1.to_f64() + comb.m3.to_f64() * comb.m3.to_f64())
+    let out_w = sw
+    let out_h = sh
+    let owned: Vec<u32> = []
+    let has_owned = false
+    if (mode == TEX_INTERP_HQ_BILINEAR || mode == TEX_INTERP_HQ_BICUBIC) && (sx > 1.0f64 || sy > 1.0f64) {
+        if !std.f64.is_finite(sx) || !std.f64.is_finite(sy) || sx < 0.0f64 || sy < 0.0f64 {
+            return .Err(GP_INVALID_PARAMETER)
+        }
+        let rw_f = std.f64.round(sw.to_f64() / std.num.max(sx, 1.0f64))
+        let rh_f = std.f64.round(sh.to_f64() / std.num.max(sy, 1.0f64))
+        let rw = if rw_f < 1.0f64 { 1u32 } else if rw_f > sw.to_f64() { sw } else { rw_f.to_u32() }
+        let rh = if rh_f < 1.0f64 { 1u32 } else if rh_f > sh.to_f64() { sh } else { rh_f.to_u32() }
+        if rw != sw || rh != sh {
+            owned = match tf_reduce(colors, sw, sh, rw, rh) {
+                .Ok(v) => move v
+                .Err(e) => return .Err(e)
+            }
+            out_w = rw
+            out_h = rh
+            has_owned = true
+        }
+    }
+    .Ok((comb, TextureFilter {
+        pixels: move owned
+        has_owned
+        width: out_w
+        height: out_h
+        fx: (out_w.to_f64() / sw.to_f64()).to_f32()
+        fy: (out_h.to_f64() / sh.to_f64()).to_f32()
+        mode
+        wrap: t.wrap
+        outside: t.outside
+    }))
+}
+
+priv fn tf_sample_cubic(pixels: [u32], w: u32, h: u32, x: f64, y: f64, wrap: u32, outside: u32) -> u32 {
+    let ix = std.f64.floor(x)
+    let iy = std.f64.floor(y)
+    let cx = std.f64.to_i32_sat(ix)
+    let cy = std.f64.to_i32_sat(iy)
+    let tx = x - ix
+    let ty = y - iy
+    if tx == 0.0f64 && ty == 0.0f64 {
+        return sample_wrapped(pixels, w, h, cx, cy, wrap, outside, true)
+    }
+    let wx = tf_cubic_weights(tx)
+    let wy = tf_cubic_weights(ty)
+    let alpha = 0.0f64
+    let rr = 0.0f64
+    let gg = 0.0f64
+    let bb = 0.0f64
+    for j in 0u64..4u64 {
+        if wy[j] == 0.0f64 { continue }
+        let sy = std.num.clamp(cy.to_i64() + j.to_i64() - 1i64, std.i32.MIN.to_i64(), std.i32.MAX.to_i64()).to_i32()
+        for i in 0u64..4u64 {
+            if wx[i] == 0.0f64 { continue }
+            let sx = std.num.clamp(cx.to_i64() + i.to_i64() - 1i64, std.i32.MIN.to_i64(), std.i32.MAX.to_i64()).to_i32()
+            let px = sample_wrapped(pixels, w, h, sx, sy, wrap, outside, true)
+            let wt = ((px >> 24u32) & 0xFFu32).to_f64() * wy[j] * wx[i]
+            alpha += wt
+            rr += ((px >> 16u32) & 0xFFu32).to_f64() * wt
+            gg += ((px >> 8u32) & 0xFFu32).to_f64() * wt
+            bb += (px & 0xFFu32).to_f64() * wt
+        }
+    }
+    if alpha < 0.5f64 { return 0u32 }
+    let oa = tf_clamp_i32_to_u8(alpha)
+    let r = tf_clamp_i32_to_u8(rr / alpha)
+    let g = tf_clamp_i32_to_u8(gg / alpha)
+    let b = tf_clamp_i32_to_u8(bb / alpha)
+    (oa.to_u32() << 24u32) | (r.to_u32() << 16u32) | (g.to_u32() << 8u32) | b.to_u32()
+}
+
+priv fn tf_sample_at(f: TextureFilter, t: TextureObj, x: f32, y: f32) -> u32 {
+    let sx = x.to_f64() * f.fx.to_f64()
+    let sy = y.to_f64() * f.fy.to_f64()
+    let pixels = if f.has_owned {
+        f.pixels.view_of()
+    } else {
+        match t.adjusted {
+            .Some(v) => v.view_of()
+            .None => t.source.pixels.view_of()
+        }
+    }
+    if f.mode == TEX_INTERP_BICUBIC || f.mode == TEX_INTERP_HQ_BICUBIC {
+        tf_sample_cubic(pixels, f.width, f.height, sx - 0.5f64, sy - 0.5f64, f.wrap, f.outside)
+    } else {
+        sample_argb_snapshot(pixels, f.width, f.height, sx.to_f32(), sy.to_f32(), false, f.wrap, f.outside, true)
+    }
+}
+
+priv fn prepare_sampler_filtered(brush: GpBrushObj, g: GraphicsInfo) -> Result<FilteredSampler, u32> needs { GdiplusCHost } {
+    let base = match prepare_sampler(brush, g) {
+        .Ok(s) => s
+        .Err(e) => return .Err(e)
+    }
+    let mode = g.interpolation_mode
+    if mode == TEX_INTERP_BICUBIC || mode == TEX_INTERP_HQ_BILINEAR || mode == TEX_INTERP_HQ_BICUBIC {
+        if brush is .Texture(t) {
+            let (comb, flt) = match tf_build(t, mut base.inverse, mode) {
+                .Ok(v) => move v
+                .Err(e) => return .Err(e)
+            }
+            base.inverse = comb
+            return .Ok(FilteredSampler { base, filter: .Some(move flt) })
+        }
+    }
+    .Ok(FilteredSampler { base, filter: .None })
+}
+
+priv fn sample_brush_filtered(brush: GpBrushObj, s: FilteredSampler, x: i32, y: i32) -> u32 needs { GdiplusCHost } {
+    if brush is .Texture(t) && s.filter is .Some(f) {
+        let pt = mat_transform_pt(s.base.inverse, x.to_f32(), y.to_f32())
+        return tf_sample_at(f, t, pt.x + 0.5f32, pt.y + 0.5f32)
+    }
+    sample_brush_at(brush, s.base, x, y)
+}
+
 @derive(Copy, Eq, Show)
 pub struct SamplerCtx {
     pub inverse: Matrix6
@@ -597,8 +818,8 @@ pub fn raster_fill_path(
         let snap = path_to_snapshot(p)
         return GdiplusCHost.graphics_record_fill_path(graphics_h, brush_h, p.fill, snap.xs_bits.view_of(), snap.ys_bits.view_of(), snap.types.view_of())
     }
-    let sampler = match prepare_sampler(brush, g) {
-        .Ok(s) => s
+    let sampler = match prepare_sampler_filtered(brush, g) {
+        .Ok(s) => move s
         .Err(e) => return e
     }
     let xmin = std.f32.INFINITY
@@ -686,7 +907,7 @@ pub fn raster_fill_path(
                     if n == 0u8 { continue }
                     let x = x0 + i.to_i32()
                     if !graphics_accepts_pixel(st, graphics_h, g, x, y) { continue }
-                    let color = sample_brush_at(brush, sampler, x, y)
+                    let color = sample_brush_filtered(brush, sampler, x, y)
                     let a = ((color >> 24u32) * n.to_u32() + samples / 2u32) / samples
                     let src = (color & 0x00FF_FFFFu32) | (a << 24u32)
                     row_px[i] = if replace { src } else { alpha_blend_argb(row_px[i], src) }
@@ -703,7 +924,7 @@ pub fn raster_fill_path(
                     if n == 0u8 { continue }
                     let x = x0 + i.to_i32()
                     if !graphics_accepts_pixel(st, graphics_h, g, x, y) { continue }
-                    let color = sample_brush_at(brush, sampler, x, y)
+                    let color = sample_brush_filtered(brush, sampler, x, y)
                     let a = ((color >> 24u32) * n.to_u32() + samples / 2u32) / samples
                     let src = (color & 0x00FF_FFFFu32) | (a << 24u32)
                     let _ = GdiplusCHost.graphics_plot_hdc_pixel(g.target_handle, x, y, src, replace)

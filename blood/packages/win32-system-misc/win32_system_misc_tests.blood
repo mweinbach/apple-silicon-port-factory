@@ -406,7 +406,7 @@ test "msimg32 alpha blend and gradient fill math plus hook override" {
         assert transparent_blt(0x10u64, 0, 0, 4, 4, 0x20u64, 0, 0, 4, 4, 0x00FF00u32) == WIN32_FALSE
         assert get_last_error() == ERROR_INVALID_HANDLE
         assert v_set_ddrawflag() == WIN32_FALSE
-        assert get_last_error() == ERROR_INVALID_HANDLE
+        assert get_last_error() == win32_abi_core.ERROR_CALL_NOT_IMPLEMENTED
 
         // Unaligned TRIVERTEX + GRADIENT_RECT buffer.
         let v_va = base + 129
@@ -452,7 +452,7 @@ test "comdlg32 struct size validation cancel and get file title" {
 
         // GetOpenFileNameW: bad size -> CDERR_STRUCTSIZE; missing file -> CDERR_INITIALIZATION;
         // missing hook -> CDERR_NOHOOK; unterminated/bad defExt/bad filter -> FNERR_INVALIDFILENAME;
-        // valid 152 and 136 -> cancel (0).
+        // valid 152 and 136 -> headless dialog failure (`CDERR_DIALOGFAILURE`).
         let file_va = base + 300
         assert guest_zero(file_va, 64)
         assert guest_write_u32(dlg_va, 76u32)
@@ -468,7 +468,7 @@ test "comdlg32 struct size validation cancel and get file title" {
         assert guest_write_u64(dlg_va + 48u64, file_va)
         assert guest_write_u32(dlg_va + 56u64, 16u32)
         assert get_open_file_name(mut st, dlg_va) == WIN32_FALSE
-        assert comm_dlg_extended_error(st) == CDERR_OK
+        assert comm_dlg_extended_error(st) == CDERR_DIALOGFAILURE
         wr_wstr(file_va, "Existing")
         assert guest_write_u32(dlg_va + 56u64, 1u32)
         assert get_open_file_name(mut st, dlg_va) == WIN32_FALSE
@@ -489,7 +489,7 @@ test "comdlg32 struct size validation cancel and get file title" {
         assert guest_write_u64(dlg_va + 24u64, 0u64)
         assert guest_write_u32(dlg_va, OPENFILENAME_SIZE_V400_X64)
         assert get_save_file_name(mut st, dlg_va) == WIN32_FALSE
-        assert comm_dlg_extended_error(st) == CDERR_OK
+        assert comm_dlg_extended_error(st) == CDERR_DIALOGFAILURE
 
         // ChooseColor, ChooseFont, PrintDlg (incl. PD_RETURNDEFAULT), PageSetupDlg, PrintDlgEx.
         assert guest_zero(dlg_va, 256)

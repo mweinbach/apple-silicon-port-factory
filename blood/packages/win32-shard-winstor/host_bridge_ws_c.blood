@@ -2,6 +2,67 @@
 /// Live `WaveWinStorageCHost` layer bridging `win32_winstorage_c` (`0x74`).
 namespace win32_shard_winstor
 
+priv fn ws_dropfiles_read_at(hdrop: u64, want_idx: Option<u32>) -> (u32, Option<Vec<u16>>) needs {
+    port_guest_mem.GuestMemSys,
+    port_wave_abi.WaveHostSys,
+} {
+    if hdrop == 0u64 { return (0u32, .None) }
+    let sz = ws_call_export("kernel32.dll", "GlobalSize", [hdrop]) ?? 0u64
+    if sz < 20u64 || sz > 4_194_304u64 { return (0u32, .None) }
+    let ptr = ws_call_export("kernel32.dll", "GlobalLock", [hdrop]) ?? 0u64
+    if ptr == 0u64 { return (0u32, .None) }
+    defer { let _ = ws_call_export("kernel32.dll", "GlobalUnlock", [hdrop]) }
+    let p_files = ws_rd_u32(ptr).to_u64()
+    let f_wide = ws_rd_u32(ptr + 16u64) != 0u32
+    if p_files < 20u64 || p_files >= sz { return (0u32, .None) }
+    let cur = p_files
+    let count: u32 = 0u32
+    while count < 4096u32 {
+        if f_wide {
+            if cur + 2u64 > sz { break }
+            if ws_rd_u16(ptr + cur) == 0u16 { break }
+            let start = cur
+            while cur + 2u64 <= sz && ws_rd_u16(ptr + cur) != 0u16 { cur += 2u64 }
+            let n = (cur - start) / 2u64
+            if want_idx is .Some(wi) && wi == count && n <= 32768u64 {
+                return (count + 1u32, .Some(ws_read_u16_n(ptr + start, n)))
+            }
+            if cur + 2u64 > sz { break }
+            cur += 2u64
+        } else {
+            if cur >= sz { break }
+            if port_guest_mem.GuestMemSys.rd_u8(ptr + cur) == 0u8 { break }
+            let start = cur
+            while cur < sz && port_guest_mem.GuestMemSys.rd_u8(ptr + cur) != 0u8 { cur += 1u64 }
+            let n = cur - start
+            if want_idx is .Some(wi) && wi == count && n <= 32768u64 {
+                let raw = ws_read_bytes(ptr + start, n)
+                let units: Vec<u16> = Vec.with_capacity(n)
+                for i in 0u64..raw.len() { units.push(raw[i].to_u16()) }
+                return (count + 1u32, .Some(move units))
+            }
+            if cur >= sz { break }
+            cur += 1u64
+        }
+        count += 1u32
+    }
+    (count, .None)
+}
+
+priv fn ws_dropfiles_count(hdrop: u64) -> u32 needs {
+    port_guest_mem.GuestMemSys,
+    port_wave_abi.WaveHostSys,
+} {
+    ws_dropfiles_read_at(hdrop, .None).0
+}
+
+priv fn ws_dropfiles_get(hdrop: u64, index: u32) -> Option<Vec<u16>> needs {
+    port_guest_mem.GuestMemSys,
+    port_wave_abi.WaveHostSys,
+} {
+    ws_dropfiles_read_at(hdrop, .Some(index)).1
+}
+
 priv layer WaveWinStorageCHost(
     sh: std.sync.Shared<port_wave_abi.ShardPkgTable>,
 ): win32_winstorage_c.WinStorageCHost needs {
@@ -269,12 +330,15 @@ priv layer WaveWinStorageCHost(
     }
 
     fn drag_query_file_count(hdrop: u64) -> u32 {
-        ws_u32(ws_call_export("shell32.dll", "DragQueryFileW", [hdrop, 0xFFFF_FFFFu64, 0u64, 0u64]) ?? 0u64)
+        let n = ws_u32(ws_call_export("shell32.dll", "DragQueryFileW", [hdrop, 0xFFFF_FFFFu64, 0u64, 0u64]) ?? 0u64)
+        if n != 0u32 { return n }
+        ws_dropfiles_count(hdrop)
     }
 
     fn drag_query_file_w(hdrop: u64, index: u32) -> Option<Vec<u16>> {
         let need = ws_u32(ws_call_export("shell32.dll", "DragQueryFileW", [hdrop, index.to_u64(), 0u64, 0u64]) ?? 0u64)
-        if need == 0u32 || need > 32768u32 { return .None }
+        if need == 0u32 { return ws_dropfiles_get(hdrop, index) }
+        if need > 32768u32 { return .None }
         let bva = ws_scratch_alloc((need.to_u64() + 1u64) * 2u64)
         if bva == 0u64 { return .None }
         defer ws_scratch_free(bva)

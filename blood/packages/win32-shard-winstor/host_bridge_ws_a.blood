@@ -283,6 +283,24 @@ priv layer WaveWinstorageAHost(
         }
     }
 
+    fn sh_def_extract_icon_w(icon_file_va: u64, icon_index: i32, flags: u32, icon_size: u32) -> (i32, u64, u64) {
+        let ova = ws_scratch_alloc(16u64)
+        if ova == 0u64 { return (WS_E_OUTOFMEMORY, 0u64, 0u64) }
+        defer ws_scratch_free(ova)
+        ws_wr_u64(ova, 0u64)
+        ws_wr_u64(ova + 8u64, 0u64)
+        let a: [u64; 6] = [icon_file_va, ws_i32_u64(icon_index), flags.to_u64(), ova, ova + 8u64, icon_size.to_u64()]
+        let .Some(hr_u) = ws_call_export("shell32.dll", "SHDefExtractIconW", a) else {
+            return (WS_E_NOTIMPL, 0u64, 0u64)
+        }
+        (ws_i32(hr_u), ws_rd_u64(ova), ws_rd_u64(ova + 8u64))
+    }
+
+    fn destroy_icon(hicon: u64) {
+        if hicon == 0u64 { return }
+        let _ = ws_call_export("user32.dll", "DestroyIcon", [hicon])
+    }
+
     fn shell_get_temporary_property_for_item(item: u64, key_va: u64, pv_va: u64) -> win32_winstorage_a.HostI32Result {
         match ws_call_export("shell32.dll", "SHGetTemporaryPropertyForItem", [item, key_va, pv_va]) {
             .Some(hr_u) => .Handled(ws_i32(hr_u))

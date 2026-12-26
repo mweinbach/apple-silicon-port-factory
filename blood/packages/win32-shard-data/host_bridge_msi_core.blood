@@ -25,6 +25,23 @@ priv fn msi_drive_letter_str(idx: u32) -> str {
     (try std.text.from_utf8(std.bytes.Bytes.into_vec(move b))).ok() ?? "C:"
 }
 
+priv fn msi_query_feature_state_all_ctxs(
+    mut st: win32_msi_b.MsiBState,
+    product_code: str,
+    feature: str,
+) -> i32 needs { win32_msi_b.MsiBHost } {
+    let ctxs: [u32; 3] = [1u32, 2u32, 4u32]
+    for i in 0u64..3u64 {
+        match win32_msi_b.reg_feature_state(mut st, product_code, .None, ctxs[i], feature) {
+            .Ok(v) => return v
+            .Err(e) => {
+                if e == 1610u32 { return -6i32 }
+            }
+        }
+    }
+    -1i32
+}
+
 priv layer WaveMsiCoreHost(
     sh: std.sync.Shared<port_wave_abi.ShardPkgTable>,
 ): win32_msi_core.MsiCoreHost needs {
@@ -365,18 +382,25 @@ priv layer WaveMsiCoreHost(
 
     fn reg_feature_state(product_code: str, feature: str) -> i32 {
         provide { WaveMsiBHost(sh) } {
-            sh.with { tbl =>
+            let claimed_res: Option<i32> = sh.with { tbl =>
                 match tbl.try_claim<Vec<win32_msi_b.MsiBState>>(SLOT_MSI_B) {
                     .Claimed { lease, value } => {
                         if value.is_empty() { value.push(win32_msi_b.MsiBState.new()) }
-                        let st = match win32_msi_b.reg_feature_state(mut value[0], product_code, .None, 7u32, feature) {
-                            .Ok(v) => v
-                            .Err(_) => -1i32
-                        }
+                        let st = msi_query_feature_state_all_ctxs(mut value[0], product_code, feature)
                         tbl.release<Vec<win32_msi_b.MsiBState>>(SLOT_MSI_B, move lease, move value)
-                        st
+                        .Some(st)
                     }
-                    .Reentrant | .Contended | .Invalid => -1i32
+                    .Reentrant => .None
+                    .Contended | .Invalid => .Some(-1i32)
+                }
+            }
+            match claimed_res {
+                .Some(st) => st
+                .None => {
+                    // `run_maintenance` already holds `SLOT_MSI_B`; read uncached via a
+                    // scratch `MsiBState` so maintenance costing sees installed features.
+                    let scratch = win32_msi_b.MsiBState.new()
+                    msi_query_feature_state_all_ctxs(mut scratch, product_code, feature)
                 }
             }
         }
@@ -511,6 +535,7 @@ priv layer WaveMsiCoreHost(
     }
 
     fn is_valid_codepage(codepage: u32) -> bool {
+        if codepage == 0u32 { return true }
         let a: [u64; 1] = [codepage.to_u64()]
         match wb_call_export("kernel32.dll", "IsValidCodePage", a) {
             .Some(v) => wb_u32(v) != 0u32

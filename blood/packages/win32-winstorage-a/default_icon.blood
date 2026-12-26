@@ -1,0 +1,294 @@
+// SPDX-License-Identifier: LGPL-2.1-or-later
+// Derived from crates/win32-rt/src/misc/shell32/icons_ext.rs and
+// windows_storage.rs (Wine 12.0-rc2 dlls/windows.storage/windows.storage.spec).
+// Copyright (C) the Wine project authors.
+// See THIRD_PARTY_NOTICES.md and LICENSE-LGPL-2.1.
+
+/// `SHCreateDefaultExtractIcon` (`IDefaultExtractIconInit`, `IExtractIconW`,
+/// `IExtractIconA`) owned locally in `win32_winstorage_a` when `shell32.dll`
+/// does not export `SHCreateDefaultExtractIcon` (matching Windows 10/11 where
+/// `windows.storage.dll` owns the export).
+namespace win32_winstorage_a
+
+priv const DEI_GIL_OPENICON: u32 = 0x0001u32
+priv const DEI_GIL_FORSHORTCUT: u32 = 0x0080u32
+priv const DEI_GIL_DEFAULTICON: u32 = 0x0040u32
+priv const DEI_ERR_INSUFFICIENT_BUFFER: u32 = 122u32
+priv const DEI_MAX_PATH: u64 = 32_768u64
+
+priv fn iid_default_extract_icon_init() -> port_bytes.Guid {
+    port_bytes.Guid {
+        data1: 0x41DE_D17Du32
+        data2: 0xD6B3u16
+        data3: 0x4261u16
+        data4: [0x99u8, 0x7Du8, 0x88u8, 0xC6u8, 0x0Eu8, 0x4Bu8, 0x1Du8, 0x58u8]
+    }
+}
+
+priv fn iid_extract_icon_w() -> port_bytes.Guid {
+    port_bytes.Guid {
+        data1: 0x0002_14FAu32
+        data2: 0x0000u16
+        data3: 0x0000u16
+        data4: [0xC0u8, 0x00u8, 0x00u8, 0x00u8, 0x00u8, 0x00u8, 0x00u8, 0x46u8]
+    }
+}
+
+priv fn iid_extract_icon_a() -> port_bytes.Guid {
+    port_bytes.Guid {
+        data1: 0x0002_14EBu32
+        data2: 0x0000u16
+        data3: 0x0000u16
+        data4: [0xC0u8, 0x00u8, 0x00u8, 0x00u8, 0x00u8, 0x00u8, 0x00u8, 0x46u8]
+    }
+}
+
+pub struct DefaultExtractIconObj {
+    pub refs: u32
+    pub flags: u32
+    pub has_loc0: bool
+    pub loc0_path: str
+    pub loc0_idx: i32
+    pub has_loc1: bool
+    pub loc1_path: str
+    pub loc1_idx: i32
+    pub has_loc2: bool
+    pub loc2_path: str
+    pub loc2_idx: i32
+    pub has_loc3: bool
+    pub loc3_path: str
+    pub loc3_idx: i32
+}
+
+priv fn dei_hresult_from_win32(code: u32) -> i32 {
+    if code == 0u32 { 0i32 } else { (0x8007_0000u32 | (code & 0xFFFFu32)).cast_signed() }
+}
+
+priv fn dei_qi(
+    mut st: WinstorageAState,
+    this_va: u64,
+    iid_va: u64,
+    out_va: u64,
+) -> i32 needs { port_guest_mem.GuestMemSys, WinstorageAHost } {
+    if out_va == 0u64 || !WinstorageAHost.is_accessible(out_va, 8u64, true) { return E_POINTER }
+    let _ = guest_wr_u64(out_va, 0u64)
+    let .Some(entry) = lookup_com(st, this_va, KIND_DEFAULT_EXTRACT_ICON) else { return E_POINTER }
+    if iid_va == 0u64 || !WinstorageAHost.is_accessible(iid_va, 16u64, false) { return E_POINTER }
+    let .Some(iid) = read_guid(iid_va) else { return E_POINTER }
+    let target: Option<u64> = if iid == IID_IUNKNOWN || iid == iid_default_extract_icon_init() {
+        .Some(entry.base)
+    } else if iid == iid_extract_icon_w() {
+        .Some(entry.base + 8u64)
+    } else if iid == iid_extract_icon_a() {
+        .Some(entry.base + 16u64)
+    } else {
+        .None
+    }
+    let .Some(t) = target else { return E_NOINTERFACE }
+    let .Some(obj) = st.default_extractors.remove(entry.id) else { return E_POINTER }
+    obj.refs = if obj.refs < std.u32.MAX { obj.refs + 1u32 } else { std.u32.MAX }
+    st.default_extractors.insert(entry.id, move obj)
+    let _ = guest_wr_u64(out_va, t)
+    S_OK
+}
+
+priv fn dei_add_ref(mut st: WinstorageAState, this_va: u64) -> u32 {
+    let .Some(entry) = lookup_com(st, this_va, KIND_DEFAULT_EXTRACT_ICON) else { return 0u32 }
+    let .Some(obj) = st.default_extractors.remove(entry.id) else { return 0u32 }
+    obj.refs = if obj.refs < std.u32.MAX { obj.refs + 1u32 } else { std.u32.MAX }
+    let r = obj.refs
+    st.default_extractors.insert(entry.id, move obj)
+    r
+}
+
+priv fn dei_release(mut st: WinstorageAState, this_va: u64) -> u32 needs { port_guest_mem.GuestMemSys } {
+    let .Some(entry) = lookup_com(st, this_va, KIND_DEFAULT_EXTRACT_ICON) else { return 0u32 }
+    let .Some(obj) = st.default_extractors.remove(entry.id) else { return 0u32 }
+    if obj.refs > 1u32 {
+        obj.refs -= 1u32
+        let r = obj.refs
+        st.default_extractors.insert(entry.id, move obj)
+        return r
+    }
+    free_com_header(mut st, entry.base, entry.num_views)
+    0u32
+}
+
+priv fn dei_assign(mut st: WinstorageAState, this_va: u64, which: u32, path: str, idx: i32) -> i32 {
+    let .Some(entry) = lookup_com(st, this_va, KIND_DEFAULT_EXTRACT_ICON) else { return E_POINTER }
+    let .Some(obj) = st.default_extractors.remove(entry.id) else { return E_POINTER }
+    match which {
+        0u32 => { obj.has_loc0 = true; obj.loc0_path = path.clone(); obj.loc0_idx = idx }
+        1u32 => { obj.has_loc1 = true; obj.loc1_path = path.clone(); obj.loc1_idx = idx }
+        2u32 => { obj.has_loc2 = true; obj.loc2_path = path.clone(); obj.loc2_idx = idx }
+        3u32 => { obj.has_loc3 = true; obj.loc3_path = path.clone(); obj.loc3_idx = idx }
+        _ => {}
+    }
+    st.default_extractors.insert(entry.id, move obj)
+    S_OK
+}
+
+priv fn dei_selected(obj: DefaultExtractIconObj, flags: u32) -> Option<(str, i32)> {
+    if (flags & DEI_GIL_DEFAULTICON) != 0u32 && obj.has_loc3 { return .Some((obj.loc3_path.clone(), obj.loc3_idx)) }
+    if (flags & DEI_GIL_FORSHORTCUT) != 0u32 && obj.has_loc2 { return .Some((obj.loc2_path.clone(), obj.loc2_idx)) }
+    if (flags & DEI_GIL_OPENICON) != 0u32 && obj.has_loc1 { return .Some((obj.loc1_path.clone(), obj.loc1_idx)) }
+    if obj.has_loc0 { return .Some((obj.loc0_path.clone(), obj.loc0_idx)) }
+    if obj.has_loc3 { return .Some((obj.loc3_path.clone(), obj.loc3_idx)) }
+    .None
+}
+
+priv fn dei_read_path(va: u64, wide: bool) -> Option<str> needs { port_guest_mem.GuestMemSys, WinstorageAHost } {
+    if va == 0u64 { return .None }
+    if wide {
+        return match read_wide_string_checked(va, DEI_MAX_PATH) {
+            .Ok(s) => .Some(move s)
+            .Err(_) => .None
+        }
+    }
+    let out = std.bytes.Bytes.new()
+    for i in 0u64..DEI_MAX_PATH {
+        if !WinstorageAHost.is_accessible(va + i, 1u64, false) { return .None }
+        let b = port_guest_mem.GuestMemSys.rd_u8(va + i)
+        if b == 0u8 {
+            return (try std.text.from_utf8_slice(out.view_of())).ok()
+        }
+        out.push_byte(b)
+    }
+    .None
+}
+
+pub fn dispatch_dei_init_slot(
+    mut st: WinstorageAState,
+    slot: u32,
+    a: Win64Args,
+) -> u64 needs { port_guest_mem.GuestMemSys, WinstorageAHost } {
+    match slot {
+        0u32 => i32_to_rax(dei_qi(mut st, a.rcx, a.rdx, a.r8))
+        1u32 => dei_add_ref(mut st, a.rcx).to_u64()
+        2u32 => dei_release(mut st, a.rcx).to_u64()
+        3u32 => {
+            let .Some(entry) = lookup_com(st, a.rcx, KIND_DEFAULT_EXTRACT_ICON) else { return i32_to_rax(E_POINTER) }
+            let .Some(obj) = st.default_extractors.remove(entry.id) else { return i32_to_rax(E_POINTER) }
+            obj.flags = a.u32(1u64)
+            st.default_extractors.insert(entry.id, move obj)
+            i32_to_rax(S_OK)
+        }
+        4u32 => {
+            if a.rdx == 0u64 { return i32_to_rax(E_INVALIDARG) }
+            i32_to_rax(E_NOTIMPL)
+        }
+        5u32 | 6u32 | 7u32 | 8u32 => {
+            let .Some(p) = dei_read_path(a.rdx, true) else { return i32_to_rax(E_INVALIDARG) }
+            i32_to_rax(dei_assign(mut st, a.rcx, slot - 5u32, p, a.i32(2u64)))
+        }
+        _ => i32_to_rax(E_NOTIMPL)
+    }
+}
+
+pub fn dispatch_dei_extract_slot(
+    mut st: WinstorageAState,
+    wide: bool,
+    slot: u32,
+    a: Win64Args,
+) -> u64 needs { port_guest_mem.GuestMemSys, WinstorageAHost } {
+    match slot {
+        0u32 => i32_to_rax(dei_qi(mut st, a.rcx, a.rdx, a.r8))
+        1u32 => dei_add_ref(mut st, a.rcx).to_u64()
+        2u32 => dei_release(mut st, a.rcx).to_u64()
+        3u32 => {
+            let buf_va = a.r8
+            let cap = a.u32(3u64).to_u64()
+            let idx_va = a.arg(4u64)
+            let flg_va = a.arg(5u64)
+            if buf_va == 0u64 || idx_va == 0u64 || !WinstorageAHost.is_accessible(idx_va, 4u64, true)
+                || (flg_va != 0u64 && !WinstorageAHost.is_accessible(flg_va, 4u64, true))
+            {
+                return i32_to_rax(E_POINTER)
+            }
+            let .Some(entry) = lookup_com(st, a.rcx, KIND_DEFAULT_EXTRACT_ICON) else { return i32_to_rax(E_POINTER) }
+            let .Some(obj) = st.default_extractors.remove(entry.id) else { return i32_to_rax(E_POINTER) }
+            let sel = dei_selected(obj, a.u32(1u64))
+            let oflags = obj.flags
+            st.default_extractors.insert(entry.id, move obj)
+            let .Some((p, id)) = sel else { return i32_to_rax(S_FALSE) }
+            if wide {
+                let units = str_to_units(p)
+                let need_bytes = (units.len() + 1u64) * 2u64
+                if cap < units.len() + 1u64 {
+                    return i32_to_rax(dei_hresult_from_win32(DEI_ERR_INSUFFICIENT_BUFFER))
+                }
+                if !WinstorageAHost.is_accessible(buf_va, need_bytes, true) { return i32_to_rax(E_POINTER) }
+                if !write_wide_units_z(buf_va, units.view_of()) { return i32_to_rax(E_POINTER) }
+            } else {
+                let need_bytes = p.len() + 1u64
+                if cap < need_bytes {
+                    return i32_to_rax(dei_hresult_from_win32(DEI_ERR_INSUFFICIENT_BUFFER))
+                }
+                if !WinstorageAHost.is_accessible(buf_va, need_bytes, true) { return i32_to_rax(E_POINTER) }
+                for i in 0u64..p.len() { port_guest_mem.GuestMemSys.wr_u8(buf_va + i, p.byte(i)) }
+                port_guest_mem.GuestMemSys.wr_u8(buf_va + p.len(), 0u8)
+            }
+            let _ = guest_wr_u32(idx_va, id.cast_unsigned())
+            if flg_va != 0u64 { let _ = guest_wr_u32(flg_va, oflags) }
+            i32_to_rax(S_OK)
+        }
+        4u32 => {
+            let file_va = a.rdx
+            let icon_idx = a.i32(2u64)
+            let large_va = a.r9
+            let small_va = a.arg(4u64)
+            let size = a.u32(5u64)
+            if (large_va == 0u64 && small_va == 0u64)
+                || (large_va != 0u64 && !WinstorageAHost.is_accessible(large_va, 8u64, true))
+                || (small_va != 0u64 && !WinstorageAHost.is_accessible(small_va, 8u64, true))
+                || (large_va != 0u64 && small_va != 0u64 && spans_overlap(large_va, 8u64, small_va, 8u64))
+            {
+                return i32_to_rax(E_INVALIDARG)
+            }
+            let .Some(p) = dei_read_path(file_va, wide) else { return i32_to_rax(E_INVALIDARG) }
+            if p.is_empty() { return i32_to_rax(E_INVALIDARG) }
+            let .Some(entry) = lookup_com(st, a.rcx, KIND_DEFAULT_EXTRACT_ICON) else { return i32_to_rax(E_POINTER) }
+            let flags = if st.default_extractors.get_view(entry.id) is .Some(obj) { obj.flags } else { return i32_to_rax(E_POINTER) }
+            let units = str_to_units(p)
+            let .Some(wva) = scratch_alloc(mut st, (units.len() + 1u64) * 2u64) else { return i32_to_rax(E_OUTOFMEMORY) }
+            let _ = write_wide_units_z(wva, units.view_of())
+            let (hr, lh, sh) = WinstorageAHost.sh_def_extract_icon_w(wva, icon_idx, flags, size)
+            scratch_free(mut st, wva)
+            if hr != S_OK {
+                if lh != 0u64 { WinstorageAHost.destroy_icon(lh) }
+                if sh != 0u64 { WinstorageAHost.destroy_icon(sh) }
+                return i32_to_rax(hr)
+            }
+            if large_va != 0u64 { let _ = guest_wr_u64(large_va, lh) } else if lh != 0u64 { WinstorageAHost.destroy_icon(lh) }
+            if small_va != 0u64 { let _ = guest_wr_u64(small_va, sh) } else if sh != 0u64 { WinstorageAHost.destroy_icon(sh) }
+            i32_to_rax(S_OK)
+        }
+        _ => i32_to_rax(E_NOTIMPL)
+    }
+}
+
+pub fn create_local_default_extract_icon(
+    mut st: WinstorageAState,
+    iid_va: u64,
+    out_va: u64,
+) -> i32 needs { port_guest_mem.GuestMemSys, WinstorageAHost } {
+    if out_va == 0u64 || !WinstorageAHost.is_accessible(out_va, 8u64, true) { return E_POINTER }
+    let _ = guest_wr_u64(out_va, 0u64)
+    if iid_va == 0u64 || !WinstorageAHost.is_accessible(iid_va, 16u64, false) { return E_POINTER }
+    let .Some(id) = alloc_obj_id(mut st) else { return E_OUTOFMEMORY }
+    let .Some(base) = alloc_com_header(
+        mut st, KIND_DEFAULT_EXTRACT_ICON, id,
+        [VT_DEI_INIT, VT_DEI_EXTRACT_W, VT_DEI_EXTRACT_A],
+    ) else { return E_OUTOFMEMORY }
+    st.default_extractors.insert(id, DefaultExtractIconObj {
+        refs: 1u32
+        flags: 0u32
+        has_loc0: false, loc0_path: "", loc0_idx: 0i32
+        has_loc1: false, loc1_path: "", loc1_idx: 0i32
+        has_loc2: false, loc2_path: "", loc2_idx: 0i32
+        has_loc3: false, loc3_path: "", loc3_idx: 0i32
+    })
+    let hr = dei_qi(mut st, base, iid_va, out_va)
+    let _ = dei_release(mut st, base)
+    hr
+}

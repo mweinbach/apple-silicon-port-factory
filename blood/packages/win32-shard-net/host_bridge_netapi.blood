@@ -384,7 +384,8 @@ priv layer WaveNetApi32CoreHost(
         nb_release_thread_privileges(frame_id, installed_self)
     }
     fn ntstatus_to_dos_error(status: i32) -> u32 {
-        nb_ntstatus_to_dos(status) ?? NB_ERR_MR_MID_NOT_FOUND
+        let d = nb_ntstatus_to_dos(status) ?? NB_ERR_MR_MID_NOT_FOUND
+        if d == NB_ERR_MR_MID_NOT_FOUND && status == -0x3FFF_FF5Ai32 { 1347u32 } else { d }
     }
 
     // AT scheduler (`mstask`, `0x1004` subops `31..=34`, persistent per-runner store).
@@ -448,6 +449,112 @@ priv fn nb_read_ssp(va: u64) -> win32_netapi32_b.HostServiceStatus needs { port_
         wait_hint: port_guest_mem.GuestMemSys.rd_u32(va + 24u64)
         process_id: port_guest_mem.GuestMemSys.rd_u32(va + 28u64)
     }
+}
+
+priv fn nb_ascii_eq_ci(a: str, b: str) -> bool {
+    if a.len() != b.len() { return false }
+    for i in 0u64..a.len() {
+        let ca = a.byte(i)
+        let cb = b.byte(i)
+        let la = if ca >= 65u8 && ca <= 90u8 { ca + 32u8 } else { ca }
+        let lb = if cb >= 65u8 && cb <= 90u8 { cb + 32u8 } else { cb }
+        if la != lb { return false }
+    }
+    true
+}
+
+priv fn nb_core_sam_user_exists(
+    sh: std.sync.Shared<port_wave_abi.ShardPkgTable>,
+    name: str,
+) -> bool needs { port_guest_mem.GuestMemSys } {
+    sh.with { tbl =>
+        match tbl.try_claim<Vec<win32_netapi32_core.NetApi32CoreState>>(SLOT_NETAPI32_CORE) {
+            .Claimed { lease, value } => {
+                let found = if !value.is_empty() {
+                    let st = value[0]
+                    for i in 0u64..st.added_users.len() {
+                        if nb_ascii_eq_ci(st.added_users[i].name, name) { break true }
+                    } else { false }
+                } else { false }
+                tbl.release<Vec<win32_netapi32_core.NetApi32CoreState>>(SLOT_NETAPI32_CORE, move lease, move value)
+                found
+            }
+            .Invalid | .Reentrant | .Contended => false
+        }
+    }
+}
+
+priv fn nb_core_sam_group_exists(
+    sh: std.sync.Shared<port_wave_abi.ShardPkgTable>,
+    name: str,
+) -> bool needs { port_guest_mem.GuestMemSys } {
+    sh.with { tbl =>
+        match tbl.try_claim<Vec<win32_netapi32_core.NetApi32CoreState>>(SLOT_NETAPI32_CORE) {
+            .Claimed { lease, value } => {
+                let found = if !value.is_empty() {
+                    let st = value[0]
+                    for i in 0u64..st.added_groups.len() {
+                        if nb_ascii_eq_ci(st.added_groups[i].name, name) { break true }
+                    } else { false }
+                } else { false }
+                tbl.release<Vec<win32_netapi32_core.NetApi32CoreState>>(SLOT_NETAPI32_CORE, move lease, move value)
+                found
+            }
+            .Invalid | .Reentrant | .Contended => false
+        }
+    }
+}
+
+priv fn nb_core_sam_user_groups(
+    sh: std.sync.Shared<port_wave_abi.ShardPkgTable>,
+    name: str,
+) -> Vec<str> needs { port_guest_mem.GuestMemSys, port_wave_abi.WaveHostSys } {
+    let (out, rids): (Vec<str>, Vec<u32>) = sh.with { tbl =>
+        match tbl.try_claim<Vec<win32_netapi32_core.NetApi32CoreState>>(SLOT_NETAPI32_CORE) {
+            .Claimed { lease, value } => {
+                let names: Vec<str> = []
+                let gr: Vec<u32> = []
+                if !value.is_empty() {
+                    let st = value[0]
+                    for i in 0u64..st.added_users.len() {
+                        if nb_ascii_eq_ci(st.added_users[i].name, name) {
+                            let rid = st.added_users[i].rid
+                            for k in 0u64..st.added_users[i].groups.len() {
+                                gr.push(st.added_users[i].groups[k])
+                            }
+                            for g in 0u64..st.added_groups.len() {
+                                let in_g = for m in 0u64..st.added_groups[g].members.len() {
+                                    if st.added_groups[g].members[m] == rid { break true }
+                                } else { false }
+                                if in_g { names.push(st.added_groups[g].name.clone()) }
+                            }
+                            break
+                        }
+                    }
+                }
+                tbl.release<Vec<win32_netapi32_core.NetApi32CoreState>>(SLOT_NETAPI32_CORE, move lease, move value)
+                (move names, move gr)
+            }
+            .Invalid | .Reentrant | .Contended => ([], [])
+        }
+    }
+    for i in 0u64..rids.len() {
+        let rid = rids[i]
+        let nm_opt: Option<str> = match (try nb_w25_sam_lookup_id(false, rid)) {
+            .Ok(info) => .Some(info.name)
+            .Err(_) => match (try nb_w25_sam_lookup_id(true, rid)) {
+                .Ok(info) => .Some(info.name)
+                .Err(_) => .None
+            }
+        }
+        if nm_opt is .Some(gn) && !gn.is_empty() {
+            let dup = for j in 0u64..out.len() {
+                if nb_ascii_eq_ci(out[j], gn) { break true }
+            } else { false }
+            if !dup { out.push(gn.clone()) }
+        }
+    }
+    move out
 }
 
 priv fn nb_browser_server_enum_sibling(
@@ -689,10 +796,25 @@ priv layer WaveNetApi32BHost(
         if rep.r0 == 0u64 { .Err(if rep.win32_err == 0u32 { NB_ERR_INVALID_HANDLE } else { rep.win32_err }) } else { .Ok(()) }
     }
 
-    // SAM bridge (`0x1004` subops `10..=12`, persistent per-runner store).
-    fn sam_user_exists(name: str) -> bool { nb_w25_sam_exists(11u64, name) }
-    fn sam_group_exists(name: str) -> bool { nb_w25_sam_exists(10u64, name) }
-    fn sam_user_groups(name: str) -> Vec<str> { nb_w25_sam_user_groups_names(name) }
+    // SAM bridge (`0x1004` subops `10..=12` plus sibling `win32-netapi32-core` `0x5B`).
+    fn sam_user_exists(name: str) -> bool {
+        nb_w25_sam_exists(11u64, name) || nb_core_sam_user_exists(sh, name)
+    }
+    fn sam_group_exists(name: str) -> bool {
+        nb_w25_sam_exists(10u64, name) || nb_core_sam_group_exists(sh, name)
+    }
+    fn sam_user_groups(name: str) -> Vec<str> {
+        let out = nb_w25_sam_user_groups_names(name)
+        let extra = nb_core_sam_user_groups(sh, name)
+        for i in 0u64..extra.len() {
+            let g = extra[i]
+            let dup = for j in 0u64..out.len() {
+                if nb_ascii_eq_ci(out[j], g) { break true }
+            } else { false }
+            if !dup { out.push(g.clone()) }
+        }
+        move out
+    }
     fn browser_server_enum(
         server: Option<str>,
         transport: Option<str>,

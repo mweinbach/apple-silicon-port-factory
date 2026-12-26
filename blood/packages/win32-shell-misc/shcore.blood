@@ -1013,7 +1013,72 @@ priv fn dispatch_owned_com_method(
             state.mem_streams.insert(this_ptr, move ms)
             .Some(i32_to_rax(S_OK))
         }
-        COM_STREAM_COPY_TO => .Some(i32_to_rax(E_NOTIMPL))
+        COM_STREAM_COPY_TO => {
+            let pstm = a.rdx
+            let cb = a.r8
+            let pcb_read_va = a.r9
+            let pcb_written_va = a.try_arg(4) ?? 0
+            if pcb_read_va != 0 { let _ = guest_write_u64(pcb_read_va, 0) }
+            if pcb_written_va != 0 { let _ = guest_write_u64(pcb_written_va, 0) }
+            if pstm == 0 { return .Some(i32_to_rax(STG_E_INVALIDPOINTER)) }
+            let .Some(src) = state.mem_streams.remove(this_ptr) else {
+                return .Some(i32_to_rax(E_INVALIDARG))
+            }
+            let avail = if src.pos < src.data.len() { src.data.len() - src.pos } else { 0 }
+            let take = if cb < avail { cb } else { avail }
+            let chunk: Vec<u8> = Vec.with_capacity(take)
+            for i in 0..take { chunk.push(src.data[src.pos + i]) }
+            state.mem_streams.insert(this_ptr, move src)
+            let written: u64 = 0
+            let hr = S_OK
+            if state.mem_streams.contains(pstm) {
+                if take > 0 {
+                    let .Some(dst) = state.mem_streams.remove(pstm) else {
+                        return .Some(i32_to_rax(E_INVALIDARG))
+                    }
+                    let .Some(end_pos) = checked_add64(dst.pos, take) else {
+                        state.mem_streams.insert(pstm, move dst)
+                        return .Some(i32_to_rax(STG_E_MEDIUMFULL))
+                    }
+                    if end_pos > MAX_MEM_STREAM_BYTES {
+                        state.mem_streams.insert(pstm, move dst)
+                        return .Some(i32_to_rax(STG_E_MEDIUMFULL))
+                    }
+                    if end_pos > dst.data.len() {
+                        let pad = end_pos - dst.data.len()
+                        for _ in 0..pad { dst.data.push(0u8) }
+                    }
+                    for i in 0..take { dst.data[dst.pos + i] = chunk[i] }
+                    dst.pos = end_pos
+                    state.mem_streams.insert(pstm, move dst)
+                    written = take
+                }
+            } else if take > 0 {
+                let .Some(write_va) = read_vtbl_slot(pstm, 32) else {
+                    return .Some(i32_to_rax(E_FAIL))
+                }
+                let .Some(buf_va) = state_heap_alloc(mut state, take + 8, true) else {
+                    return .Some(i32_to_rax(E_OUTOFMEMORY))
+                }
+                let _ = guest_write_exact(buf_va, chunk.view_of())
+                let done_va = buf_va + take
+                let .Some(raw) = GuestCallHook.call4(write_va, pstm, buf_va, take, done_va) else {
+                    let _ = state_heap_free(mut state, buf_va)
+                    return .Some(i32_to_rax(E_NOTIMPL))
+                }
+                let w32 = guest_read_u32(done_va) ?? 0u32
+                let _ = state_heap_free(mut state, buf_va)
+                hr = low_u32(raw).cast_signed()
+                written = if w32.to_u64() < take { w32.to_u64() } else { take }
+            }
+            if state.mem_streams.remove(this_ptr) is .Some(src2) {
+                if pstm != this_ptr && hr >= 0 { src2.pos += take }
+                state.mem_streams.insert(this_ptr, move src2)
+            }
+            if pcb_read_va != 0 { let _ = guest_write_u64(pcb_read_va, take) }
+            if pcb_written_va != 0 { let _ = guest_write_u64(pcb_written_va, written) }
+            .Some(i32_to_rax(hr))
+        }
         COM_STREAM_COMMIT => .Some(i32_to_rax(S_OK))
         COM_STREAM_REVERT => .Some(i32_to_rax(S_OK))
         COM_STREAM_LOCK_REGION => .Some(i32_to_rax(STG_E_INVALIDFUNCTION))

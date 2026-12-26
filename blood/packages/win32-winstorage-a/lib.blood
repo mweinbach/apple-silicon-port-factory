@@ -44,7 +44,7 @@ pub const DISPATCH_END: u64 = DISPATCH_BASE + (EXPORT_COUNT * DISPATCH_STRIDE)
 /// Base VA of internal COM vtable dispatch tokens (`0x1000` bytes = 256 slots per interface).
 pub const COM_VTABLE_BASE: u64 = DISPATCH_BASE + 0x0001_0000u64
 pub const COM_VTABLE_IFACE_STRIDE: u64 = 0x1000u64
-pub const COM_VTABLE_IFACE_COUNT: u32 = 38u32
+pub const COM_VTABLE_IFACE_COUNT: u32 = 41u32
 pub const COM_VTABLE_END: u64 = COM_VTABLE_BASE + (COM_VTABLE_IFACE_COUNT.to_u64() * COM_VTABLE_IFACE_STRIDE)
 
 pub const WIN64_HOST_CALL_STACK_ARGS_OFFSET: u64 = 0x20u64
@@ -92,8 +92,11 @@ pub const VT_ASSOC_HANDLER: u32 = 34u32
 pub const VT_ASSOC_INVOKER: u32 = 35u32
 pub const VT_ASSOC_ENUM: u32 = 36u32
 pub const VT_ASSOC_PROGID: u32 = 37u32
+pub const VT_DEI_INIT: u32 = 38u32
+pub const VT_DEI_EXTRACT_W: u32 = 39u32
+pub const VT_DEI_EXTRACT_A: u32 = 40u32
 
-pub const VTABLE_SLOT_COUNTS: [u32; 38] = [
+pub const VTABLE_SLOT_COUNTS: [u32; 41] = [
     9u32,  // 0: IBuffer
     4u32,  // 1: IBufferByteAccess
     7u32,  // 2: Buffer IActivationFactory
@@ -132,6 +135,9 @@ pub const VTABLE_SLOT_COUNTS: [u32; 38] = [
     5u32,  // 35: IAssocHandlerInvoker
     4u32,  // 36: IEnumAssocHandlers
     5u32,  // 37: IObjectWithProgID
+    9u32,  // 38: IDefaultExtractIconInit
+    5u32,  // 39: IExtractIconW
+    5u32,  // 40: IExtractIconA
 ]
 
 // Dense `u32` COM object kind discriminants (zero top-byte tag constants)
@@ -152,6 +158,7 @@ pub const KIND_ASSOC_REG: u32 = 13u32
 pub const KIND_ASSOC_HANDLER: u32 = 14u32
 pub const KIND_ASSOC_INVOKER: u32 = 15u32
 pub const KIND_ASSOC_ENUM: u32 = 16u32
+pub const KIND_DEFAULT_EXTRACT_ICON: u32 = 17u32
 
 // ---------------------------------------------------------------------------
 // Public errors, stats, data-export descriptor, and Win64 argument frame
@@ -306,6 +313,7 @@ pub struct WinstorageAState {
     pub assoc_handlers: Map<u32, AssocHandlerObj>
     pub assoc_invokers: Map<u32, AssocInvokerObj>
     pub assoc_enums: Map<u32, AssocEnumObj>
+    pub default_extractors: Map<u32, DefaultExtractIconObj>
 }
 
 pub fn WinstorageAState.new() -> WinstorageAState needs { port_guest_mem.GuestMemSys } fails { WinstorageError } {
@@ -340,6 +348,7 @@ pub fn WinstorageAState.new() -> WinstorageAState needs { port_guest_mem.GuestMe
         assoc_handlers: Map.new()
         assoc_invokers: Map.new()
         assoc_enums: Map.new()
+        default_extractors: Map.new()
     }
 }
 
@@ -382,6 +391,7 @@ pub fn WinstorageAState.destroy(mut st: WinstorageAState) needs { port_guest_mem
     st.assoc_handlers.clear()
     st.assoc_invokers.clear()
     st.assoc_enums.clear()
+    st.default_extractors.clear()
     if st.globals_page_va != 0u64 && st.globals_page_len != 0u64 {
         let _ = (try port_guest_mem.vm_free(st.globals_page_va, st.globals_page_len)).is_ok()
         st.globals_page_va = 0u64

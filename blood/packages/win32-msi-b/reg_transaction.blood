@@ -245,6 +245,7 @@ pub fn tx_commit_journal(
     move transforms: Map<str, CachedTransform>,
 ) {
     state.reg_revision = wrap_add_u64(state.reg_revision, 1u64)
+    note_msi_registry_write(mut state)
     if std.mem.replace(mut state.active_tx, .None) is .Some(tx) {
         let out = std.mem.replace(mut tx.journal.entries, Vec.new())
         let incoming = std.mem.replace(mut changes.entries, Vec.new())
@@ -322,6 +323,7 @@ pub fn msi_begin_transaction(
     }
     state.active_tx = .Some(move tx)
     state.reg_revision = wrap_add_u64(state.reg_revision, 1u64)
+    note_msi_registry_write(mut state)
     let _ = wr_u32(id_va, handle)
     let _ = wr_u64(event_va, caller_event)
     ERROR_SUCCESS
@@ -368,6 +370,7 @@ pub fn msi_end_transaction(mut state: MsiBState, decision: u32) -> u32 needs { M
     }
     let _ = state.closed_tx_handles.insert(tx.handle)
     state.reg_revision = wrap_add_u64(state.reg_revision, 1u64)
+    note_msi_registry_write(mut state)
     MsiBHost.close_event_handle(tx.owner_event)
     if decision == 0u32 {
         state.patches = move tx.prior_patches

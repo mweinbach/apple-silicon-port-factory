@@ -91,7 +91,8 @@ priv fn nb_access_check_thread_token(
         .Ok(h) => h
         .Err(1008u32) => return NB_STATUS_NO_TOKEN
         .Err(50u32) => return NB_STATUS_NO_TOKEN
-        .Err(5u32) | .Err(1347u32) => return NB_STATUS_ACCESS_DENIED
+        .Err(1347u32) => return -0x3FFF_FF5Ai32 // STATUS_CANT_OPEN_ANONYMOUS
+        .Err(5u32) => return NB_STATUS_ACCESS_DENIED
         .Err(_) => return NB_STATUS_ACCESS_DENIED
     }
     defer nb_close_h(tok)
@@ -122,6 +123,15 @@ priv fn nb_access_check_thread_token(
     let rc = nb_fwd_rep(port_wave_abi.WAVE_OP_SEC_ACCESS_CHECK, 5u64, args, mut rep)
     if rc == port_wave_abi.WAVE_HOST_OK {
         let nt = nb_lo32(rep.r0).cast_signed()
+        if nt == -0x3FFF_FFF8i32 {
+            let rep_p = port_wave_abi.WaveHostRep.zero()
+            let args_p: [u64; 8] = [sd_va, 0xFFFF_FFFF_FFFF_FFFBu64, mapped.to_u64(), gm_va, ps_va, pl_va, gr_va, st_va]
+            let rc_p = nb_fwd_rep(port_wave_abi.WAVE_OP_SEC_ACCESS_CHECK, 5u64, args_p, mut rep_p)
+            if rc_p == port_wave_abi.WAVE_HOST_OK {
+                let nt_p = nb_lo32(rep_p.r0).cast_signed()
+                return if nt_p != 0i32 { nt_p } else { port_guest_mem.GuestMemSys.rd_u32(st_va).cast_signed() }
+            }
+        }
         return if nt != 0i32 { nt } else { port_guest_mem.GuestMemSys.rd_u32(st_va).cast_signed() }
     }
     port_guest_mem.GuestMemSys.wr_u32(st_va, 0u32)
@@ -263,12 +273,19 @@ priv fn nb_create_security_object(
     gm: [u32; 4],
 ) -> u64 needs { port_guest_mem.GuestMemSys, port_wave_abi.WaveHostSys } fails { win32_netapi32_core.HostNtStatus } {
     let dacl_size: u64 = 8u64
+    let sacl_size: u64 = 8u64
     let has_dacl = false
+    let has_sacl = false
     let sid_total: u64 = 0u64
     for i in 0u64..aces.len() {
         if aces[i].ace_type == 2u8 {
-            // SACL audit ACEs require RtlAddAuditAccessAceEx (absent in advapi32-b); do not silently drop.
-            fail win32_netapi32_core.HostNtStatus.of(NB_STATUS_NOT_IMPLEMENTED)
+            has_sacl = true
+            sacl_size += 8u64 + aces[i].sid.len()
+            sid_total += aces[i].sid.len()
+            if sacl_size > 0xFFFFu64 {
+                fail win32_netapi32_core.HostNtStatus.of(NB_STATUS_ALLOTTED_EXCEEDED)
+            }
+            continue
         }
         if aces[i].ace_type > 1u8 {
             fail win32_netapi32_core.HostNtStatus.of(NB_STATUS_INVALID_PARAM)
@@ -282,7 +299,7 @@ priv fn nb_create_security_object(
     }
     let own_len = if owner_sid is .Some(o) { o.len() } else { 0u64 }
     let grp_len = if group_sid is .Some(g) { g.len() } else { 0u64 }
-    let need = 128u64 + own_len + grp_len + dacl_size + sid_total
+    let need = 128u64 + own_len + grp_len + dacl_size + sacl_size + sid_total
     let sc = nb_scratch_alloc(need)
     if sc == 0u64 { fail win32_netapi32_core.HostNtStatus.of(NB_STATUS_NO_MEMORY) }
     defer nb_scratch_free(sc)
@@ -320,6 +337,7 @@ priv fn nb_create_security_object(
             fail win32_netapi32_core.HostNtStatus.of(NB_STATUS_NOT_IMPLEMENTED)
         }
         for i in 0u64..aces.len() {
+            if aces[i].ace_type == 2u8 { continue }
             let sl = aces[i].sid.len()
             if (try port_guest_mem.write_from(cur, aces[i].sid.view_of())).is_err() {
                 fail win32_netapi32_core.HostNtStatus.of(NB_STATUS_NO_MEMORY)
@@ -332,6 +350,30 @@ priv fn nb_create_security_object(
             cur += sl
         }
         if (nb_fwd(port_wave_abi.WAVE_OP_SEC_DESCRIPTOR_OP, 3u64, [sd_va, 1u64, acl_va, 0u64]) ?? 0u64) == 0u64 {
+            fail win32_netapi32_core.HostNtStatus.of(NB_STATUS_INVALID_PARAM)
+        }
+    }
+    if has_sacl {
+        let sacl_va = cur
+        cur += sacl_size
+        if (nb_peer_call(0x5Bu64, "advapi32.dll", "InitializeAcl", [sacl_va, sacl_size, 2u64], false) ?? 0u64) == 0u64 {
+            fail win32_netapi32_core.HostNtStatus.of(NB_STATUS_NOT_IMPLEMENTED)
+        }
+        for i in 0u64..aces.len() {
+            if aces[i].ace_type != 2u8 { continue }
+            let sl = aces[i].sid.len()
+            if (try port_guest_mem.write_from(cur, aces[i].sid.view_of())).is_err() {
+                fail win32_netapi32_core.HostNtStatus.of(NB_STATUS_NO_MEMORY)
+            }
+            let succ = if (aces[i].ace_flags & 0x40u8) != 0u8 { 1u64 } else { 0u64 }
+            let fail_f = if (aces[i].ace_flags & 0x80u8) != 0u8 { 1u64 } else { 0u64 }
+            let extra = (aces[i].inherit_flags | (aces[i].ace_flags & 0x3Fu8)).to_u64()
+            if (nb_peer_call(0x5Bu64, "advapi32.dll", "AddAuditAccessAceEx", [sacl_va, 2u64, extra, aces[i].mask.to_u64(), cur, succ, fail_f], false) ?? 0u64) == 0u64 {
+                fail win32_netapi32_core.HostNtStatus.of(NB_STATUS_INVALID_PARAM)
+            }
+            cur += sl
+        }
+        if (nb_peer_call(0x5Bu64, "advapi32.dll", "SetSecurityDescriptorSacl", [sd_va, 1u64, sacl_va, 0u64], false) ?? 0u64) == 0u64 {
             fail win32_netapi32_core.HostNtStatus.of(NB_STATUS_INVALID_PARAM)
         }
     }
@@ -348,6 +390,18 @@ priv fn nb_create_security_object(
     if rc == port_wave_abi.WAVE_HOST_OK {
         let nt = nb_lo32(rep.r0).cast_signed()
         if nt == 0i32 { return port_guest_mem.GuestMemSys.rd_u64(out_va) }
+        // `OpenProcessToken` may yield a legacy handle unrecognized by `win32-advapi32-b` (`0x54`);
+        // retry with the standard Win8+ `GetCurrentProcessToken()` pseudo-handle (`(HANDLE)-4`).
+        if nt == -0x3FFF_FFF8i32 {
+            let rep_p = port_wave_abi.WaveHostRep.zero()
+            let args_p: [u64; 6] = [0u64, sd_va, out_va, 0u64, 0xFFFF_FFFF_FFFF_FFFCu64, gm_va]
+            let rc_p = nb_fwd_rep(port_wave_abi.WAVE_OP_SEC_DESCRIPTOR_OP, 22u64, args_p, mut rep_p)
+            if rc_p == port_wave_abi.WAVE_HOST_OK {
+                let nt_p = nb_lo32(rep_p.r0).cast_signed()
+                if nt_p == 0i32 { return port_guest_mem.GuestMemSys.rd_u64(out_va) }
+                fail win32_netapi32_core.HostNtStatus.of(nt_p)
+            }
+        }
         fail win32_netapi32_core.HostNtStatus.of(nt)
     }
     let rep2 = port_wave_abi.WaveHostRep.zero()

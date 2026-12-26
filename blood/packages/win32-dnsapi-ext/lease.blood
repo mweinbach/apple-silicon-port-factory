@@ -1,0 +1,351 @@
+// SPDX-License-Identifier: LGPL-2.1-or-later
+// Ported from crates/win32-rt/src/misc/dnsapi.rs and submodules
+// (ported from Wine 11.23 dlls/dnsapi/, cross-checked against Wine 12.0-rc2).
+// Copyright (C) 2006-2026 the Wine project authors.
+// See THIRD_PARTY_NOTICES.md and LICENSE-LGPL-2.1.
+
+/// Ownership-transfer lease service and unlocked re-entrant dispatchers for
+/// `win32_dnsapi_ext` (slot `0x62`), dropping the `0x62` slot around every
+/// guest allocator/free/DHCP callback and SCM service control dispatch so
+/// callbacks can re-enter `DnsServiceNotificationDeregister_*`, `DnsNotifyResolver`,
+/// `DnsFindAuthoritativeZone`, `DnsQuery_*`, and `DnsFree` without `BUSY`.
+namespace win32_dnsapi_ext
+
+/// Ownership-transfer lease over `DnsapiExtState` (matches
+/// `gen_win32_shards.py` `"lease_service": true` contract).
+pub service DnsapiExtStateLease {
+    fn take() -> Option<DnsapiExtState>
+    fn put(move st: DnsapiExtState)
+}
+
+/// Outcome of `try_dispatch_unlocked`.
+@derive(Copy)
+pub enum DnsapiExtUnlockedResult {
+    Handled(u64)
+    StateUnavailable
+    Fallback
+}
+
+priv fn custom_allocate_unlocked(
+    size: u64,
+    netinfo: bool,
+    output: u64,
+) -> u64 needs { port_guest_mem.GuestMemSys, DnsapiExtHost, DnsapiExtStateLease } {
+    let .Some(st) = DnsapiExtStateLease.take() else { return 0u64 }
+    if st.destroyed {
+        DnsapiExtStateLease.put(move st)
+        return 0u64
+    }
+    let alloc_cb = st.custom_alloc_cb
+    let free_cb = st.custom_free_cb
+    if alloc_cb == 0u64 {
+        let p = custom_allocate(mut st, size, netinfo, output)
+        DnsapiExtStateLease.put(move st)
+        return p
+    }
+    if st.custom_blocks.len() >= MAX_CUSTOM_ALLOCS
+        || size > MAX_CUSTOM_ALLOC_BYTES - st.custom_bytes
+        || (netinfo && st.netinfo_count >= MAX_LIVE_NETINFO)
+        || st.callback_depth >= MAX_CALLBACK_DEPTH
+        || !DnsapiExtHost.valid_callback(alloc_cb)
+    {
+        DnsapiExtStateLease.put(move st)
+        return 0u64
+    }
+    st.callback_depth += 1u32
+    DnsapiExtStateLease.put(move st)
+
+    let res = DnsapiExtHost.call_guest8(alloc_cb, size, 0u64, 0u64, 0u64, 0u64, 0u64, 0u64, 0u64)
+
+    let .Some(st2) = DnsapiExtStateLease.take() else { return 0u64 }
+    st2.callback_depth = sat_sub_u32(st2.callback_depth, 1u32)
+    let addr = res ?? 0u64
+    if st2.destroyed || addr == 0u64 || !guest_ok(addr, size, true) {
+        DnsapiExtStateLease.put(move st2)
+        return 0u64
+    }
+    let .Some(end) = checked_add_u64(addr, size) else {
+        DnsapiExtStateLease.put(move st2)
+        return 0u64
+    }
+    if custom_range_overlaps(st2, addr, end)
+        || (output != 0u64 && output < end && sat_add_u64(output, 8u64) > addr)
+        || st2.custom_blocks.len() >= MAX_CUSTOM_ALLOCS
+        || size > MAX_CUSTOM_ALLOC_BYTES - st2.custom_bytes
+        || (netinfo && st2.netinfo_count >= MAX_LIVE_NETINFO)
+    {
+        DnsapiExtStateLease.put(move st2)
+        return 0u64
+    }
+    st2.custom_bytes += size
+    if netinfo { st2.netinfo_count += 1u64 }
+    let _ = st2.custom_blocks.insert(addr, CustomBlock { addr, len: size, netinfo, free_cb })
+    let _ = guest_zero_bytes(addr, size)
+    DnsapiExtStateLease.put(move st2)
+    addr
+}
+
+priv fn custom_release_blocks_unlocked(
+    blocks: [CustomBlock],
+) needs { port_guest_mem.GuestMemSys, DnsapiExtHost, DnsapiExtStateLease } {
+    for i in 0u64..blocks.len() {
+        let blk = blocks[i]
+        if blk.free_cb != 0u64 {
+            let .Some(st) = DnsapiExtStateLease.take() else { return }
+            let can_call = !st.destroyed
+                && st.callback_depth < MAX_CALLBACK_DEPTH
+                && DnsapiExtHost.valid_callback(blk.free_cb)
+            if can_call { st.callback_depth += 1u32 }
+            DnsapiExtStateLease.put(move st)
+            if can_call {
+                let _ = DnsapiExtHost.call_guest8(
+                    blk.free_cb, blk.addr, 0u64, 0u64, 0u64, 0u64, 0u64, 0u64, 0u64,
+                )
+                if DnsapiExtStateLease.take() is .Some(st2) {
+                    st2.callback_depth = sat_sub_u32(st2.callback_depth, 1u32)
+                    DnsapiExtStateLease.put(move st2)
+                }
+            }
+        } else if blk.netinfo {
+            if DnsapiExtStateLease.take() is .Some(st) {
+                if !st.destroyed { let _ = heap_free(mut st, blk.addr) }
+                DnsapiExtStateLease.put(move st)
+            }
+        }
+    }
+}
+
+priv fn dispatch_service_notifications_unlocked() needs {
+    port_guest_mem.GuestMemSys, DnsapiExtHost, DnsapiExtStateLease
+} {
+    let .Some(st) = DnsapiExtStateLease.take() else { return }
+    if st.destroyed || st.notify_entries.is_empty() {
+        DnsapiExtStateLease.put(move st)
+        return
+    }
+    let snaps: Vec<NotifySnap> = []
+    let keys = st.notify_entries.keys_view()
+    for i in 0u64..keys.len() {
+        let k = keys[i]
+        if st.notify_entries.get_view(k) is .Some(e) {
+            snaps.push(NotifySnap {
+                key: k.clone(), name: e.service_name.clone(), code: e.control_code, gen: e.generation,
+            })
+        }
+    }
+    DnsapiExtStateLease.put(move st)
+    let saved = get_last_err()
+    for i in 0u64..snaps.len() {
+        let .Some(s) = snaps.get_view(i) else { continue }
+        let .Some(st1) = DnsapiExtStateLease.take() else { break }
+        if st1.destroyed || !st1.active_notify_services.insert(s.key.clone()) {
+            DnsapiExtStateLease.put(move st1)
+            continue
+        }
+        DnsapiExtStateLease.put(move st1)
+        let rc = DnsapiExtHost.scm_control_service(s.name, s.code)
+        if DnsapiExtStateLease.take() is .Some(st2) {
+            let _ = st2.active_notify_services.remove(s.key)
+            if !st2.destroyed && rc == ERR_SERVICE_DOES_NOT_EXIST {
+                let same_gen = match st2.notify_entries.get_view(s.key) {
+                    .Some(cur) => cur.generation == s.gen
+                    .None => false
+                }
+                if same_gen {
+                    if st2.notify_entries.remove(s.key) is .Some(old) {
+                        st2.notify_total_bytes = sat_sub_u64(st2.notify_total_bytes, old.accounted_bytes)
+                    }
+                }
+            }
+            DnsapiExtStateLease.put(move st2)
+        }
+    }
+    set_last_err(saved)
+}
+
+priv fn dns_allocate_record_unlocked(w_buffer_length: u16) -> DnsapiExtUnlockedResult needs {
+    port_guest_mem.GuestMemSys, DnsapiExtHost, DnsapiExtStateLease
+} {
+    let size = max_u64(DNS_RECORD_HEADER_SIZE + w_buffer_length.to_u64(), DNS_RECORD_MIN_SIZE)
+    let rec = custom_allocate_unlocked(size, false, 0u64)
+    if rec == 0u64 {
+        set_last_err(ERR_NOT_ENOUGH_MEMORY)
+        return .Handled(0u64)
+    }
+    wr_hdr(rec, DnsRecordHeader {
+        p_next: 0u64
+        p_name: 0u64
+        w_type: DNS_TYPE_ZERO
+        w_data_length: w_buffer_length
+        flags: 0u32
+        dw_ttl: 0u32
+        dw_reserved: 0u32
+    })
+    .Handled(rec)
+}
+
+priv fn dns_async_register_host_addrs_unlocked(
+    a: Win64Args,
+    kind: StrKind,
+) -> DnsapiExtUnlockedResult needs {
+    port_guest_mem.GuestMemSys, DnsapiExtHost, DnsapiExtStateLease
+} {
+    let .Some(st) = DnsapiExtStateLease.take() else { return .StateUnavailable }
+    if st.destroyed {
+        DnsapiExtStateLease.put(move st)
+        return .Fallback
+    }
+    let rc = dns_async_register_host_addrs_inner(
+        mut st, a.arg(0u64), a.arg(1u64), a.arg(2u64), a.u32_arg(3u64), a.arg(4u64),
+        a.u32_arg(5u64), a.arg(6u64), a.arg(7u64), a.u32_arg(8u64), a.u32_arg(9u64), kind, false,
+    )
+    DnsapiExtStateLease.put(move st)
+    if rc == ERR_SUCCESS {
+        dispatch_service_notifications_unlocked()
+    }
+    .Handled(rc.to_u64())
+}
+
+priv fn dns_dhcp_srv_register_host_name_unlocked(a: Win64Args) -> DnsapiExtUnlockedResult needs {
+    port_guest_mem.GuestMemSys, DnsapiExtHost, DnsapiExtStateLease
+} {
+    let saved = get_last_err()
+    let pfn_cb = a.arg(4u64)
+    let pv_data = a.arg(5u64)
+    let .Some(st) = DnsapiExtStateLease.take() else { return .StateUnavailable }
+    if st.destroyed {
+        DnsapiExtStateLease.put(move st)
+        return .Fallback
+    }
+    let raw = dns_dhcp_srv_register_host_name_inner(
+        mut st, a.arg(0u64), a.arg(1u64), a.u32_arg(2u64), a.u32_arg(3u64),
+        pfn_cb, pv_data, a.arg(6u64), a.u32_arg(7u64), false,
+    )
+    DnsapiExtStateLease.put(move st)
+    if (raw & 0x8000_0000u32) != 0u32 {
+        let cb_status = raw & 0x7FFF_FFFFu32
+        let _ = DnsapiExtHost.call_guest8(pfn_cb, cb_status.to_u64(), pv_data, 0u64, 0u64, 0u64, 0u64, 0u64, 0u64)
+        if DnsapiExtStateLease.take() is .Some(st2) {
+            st2.dhcp_in_flight = sat_sub_u64(st2.dhcp_in_flight, 1u64)
+            DnsapiExtStateLease.put(move st2)
+        }
+        set_last_err(saved)
+        return .Handled(ERR_SUCCESS.to_u64())
+    }
+    .Handled(raw.to_u64())
+}
+
+priv fn dns_find_authoritative_zone_unlocked(
+    psz_name: u64,
+    dw_flags: u32,
+    p_server_list: u64,
+    pp_query_results: u64,
+) -> DnsapiExtUnlockedResult needs {
+    port_guest_mem.GuestMemSys, DnsapiExtHost, DnsapiExtStateLease
+} {
+    let .Some(st) = DnsapiExtStateLease.take() else { return .StateUnavailable }
+    if st.destroyed {
+        DnsapiExtStateLease.put(move st)
+        return .Fallback
+    }
+    let prep = prepare_authoritative_zone(mut st, psz_name, dw_flags, p_server_list, pp_query_results)
+    DnsapiExtStateLease.put(move st)
+    let faz = match prep {
+        .Ok(f) => move f
+        .Err(e) => return .Handled(e.to_u64())
+    }
+    let .Some(total) = xp_netinfo_size(faz.zone_name, faz.primary_server, faz.servers.len()) else {
+        return .Handled(ERR_OUTOFMEMORY.to_u64())
+    }
+    let base = custom_allocate_unlocked(total, true, pp_query_results)
+    if base == 0u64 { return .Handled(ERR_OUTOFMEMORY.to_u64()) }
+    fill_xp_netinfo(base, faz.zone_name, faz.primary_server, faz.servers.view_of())
+    if !guest_ok(pp_query_results, 8u64, true) || !guest_wr_u64(pp_query_results, base) {
+        let taken: Vec<CustomBlock> = []
+        if DnsapiExtStateLease.take() is .Some(st2) {
+            if custom_take_block(mut st2, base, true) is .Some(blk) { taken.push(blk) }
+            DnsapiExtStateLease.put(move st2)
+        }
+        custom_release_blocks_unlocked(taken.view_of())
+        return .Handled(ERR_INVALID_PARAMETER.to_u64())
+    }
+    .Handled(ERR_SUCCESS.to_u64())
+}
+
+priv fn dns_free_unlocked(data: u64, free_type: u32, check_owned: bool) -> DnsapiExtUnlockedResult needs {
+    port_guest_mem.GuestMemSys, DnsapiExtHost, DnsapiExtStateLease
+} {
+    if data == 0u64 { return .Handled(0u64) }
+    let .Some(st) = DnsapiExtStateLease.take() else { return .StateUnavailable }
+    if st.destroyed {
+        DnsapiExtStateLease.put(move st)
+        return .Fallback
+    }
+    if check_owned && custom_record_capacity(mut st, data).is_none() {
+        DnsapiExtStateLease.put(move st)
+        return .Handled(0u64)
+    }
+    let deferred = dns_record_list_free_split(mut st, data, free_type, true)
+    DnsapiExtStateLease.put(move st)
+    custom_release_blocks_unlocked(deferred.view_of())
+    .Handled(if check_owned { 1u64 } else { 0u64 })
+}
+
+priv fn dns_notify_resolver_unlocked() -> DnsapiExtUnlockedResult needs {
+    port_guest_mem.GuestMemSys, DnsapiExtHost, DnsapiExtStateLease
+} {
+    let .Some(st) = DnsapiExtStateLease.take() else { return .StateUnavailable }
+    if st.destroyed {
+        DnsapiExtStateLease.put(move st)
+        return .Fallback
+    }
+    if st.notify_depth >= MAX_NOTIFY_DEPTH {
+        DnsapiExtStateLease.put(move st)
+        return .Handled(0u64)
+    }
+    st.notify_depth += 1u32
+    let saved = get_last_err()
+    cache_flush_all(mut st)
+    DnsapiExtStateLease.put(move st)
+
+    let _ = DnsapiExtHost.scm_control_service("dnscache", SERVICE_CONTROL_PARAMCHANGE)
+    if DnsapiExtHost.reg_hklm_key_exists(DNS_SERVER_REG_SUBKEY) == ERR_SUCCESS {
+        let _ = DnsapiExtHost.scm_control_service("dns", SERVICE_CONTROL_PARAMCHANGE)
+    }
+    set_last_err(saved)
+    if DnsapiExtStateLease.take() is .Some(st2) {
+        st2.notify_depth = sat_sub_u32(st2.notify_depth, 1u32)
+        DnsapiExtStateLease.put(move st2)
+    }
+    .Handled(0u64)
+}
+
+/// Dispatch callback-invoking `win32_dnsapi_ext` tokens with `DnsapiExtStateLease`.
+pub fn try_dispatch_unlocked(
+    va: u64,
+    a: Win64Args,
+) -> DnsapiExtUnlockedResult needs {
+    port_guest_mem.GuestMemSys, DnsapiExtHost, DnsapiExtStateLease
+} {
+    if internal_w25_id(va) is .Some(iid) {
+        if iid == 1u64 {
+            return dns_free_unlocked(a.rcx, low_u32(a.rdx), true)
+        }
+        return .Fallback
+    }
+    if va < DISPATCH_BASE || va >= DISPATCH_END { return .Fallback }
+    let delta = va - DISPATCH_BASE
+    if (delta % DISPATCH_STRIDE) != 0u64 { return .Fallback }
+    let id = delta / DISPATCH_STRIDE
+    match id {
+        6u64 => dns_allocate_record_unlocked(low_u16(a.rcx))
+        8u64 => dns_async_register_host_addrs_unlocked(a, .Ansi)
+        9u64 => dns_async_register_host_addrs_unlocked(a, .Utf8)
+        10u64 => dns_async_register_host_addrs_unlocked(a, .Wide)
+        21u64 => dns_dhcp_srv_register_host_name_unlocked(a)
+        31u64 => dns_find_authoritative_zone_unlocked(a.rcx, low_u32(a.rdx), a.r8, a.r9)
+        36u64 => dns_free_unlocked(a.rcx, low_u32(a.rdx), false)
+        76u64 => dns_notify_resolver_unlocked()
+        _ => .Fallback
+    }
+}

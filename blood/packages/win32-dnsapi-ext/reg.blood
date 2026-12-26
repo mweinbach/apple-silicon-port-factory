@@ -606,7 +606,7 @@ priv fn vec_contains_v6(v: [[u8; 16]], x: [u8; 16]) -> bool {
     false
 }
 
-pub fn dns_async_register_host_addrs_impl(
+priv fn dns_async_register_host_addrs_inner(
     mut st: DnsapiExtState,
     lpstr_adapter: u64,
     lpstr_host: u64,
@@ -619,6 +619,7 @@ pub fn dns_async_register_host_addrs_impl(
     dw_ttl: u32,
     dw_flags: u32,
     kind: StrKind,
+    run_notify: bool,
 ) -> u32 needs { port_guest_mem.GuestMemSys, DnsapiExtHost } {
     let saved = get_last_err()
     if p_reg_status != 0u64 && !guest_ok(p_reg_status, REGISTER_HOST_STATUS_SIZE, true) {
@@ -864,9 +865,29 @@ pub fn dns_async_register_host_addrs_impl(
     st.async_total_ptrs += pc
     let _ = st.async_adapters.insert(move adapter_key, move new_reg)
     signal_register_status(p_reg_status, final_status)
-    dispatch_service_notifications(mut st)
+    if run_notify { dispatch_service_notifications(mut st) }
     set_last_err(saved)
     ERR_SUCCESS
+}
+
+pub fn dns_async_register_host_addrs_impl(
+    mut st: DnsapiExtState,
+    lpstr_adapter: u64,
+    lpstr_host: u64,
+    p_host_addrs: u64,
+    dw_host_addr_count: u32,
+    pip_dns_servers: u64,
+    dw_dns_server_count: u32,
+    lpstr_domain: u64,
+    p_reg_status: u64,
+    dw_ttl: u32,
+    dw_flags: u32,
+    kind: StrKind,
+) -> u32 needs { port_guest_mem.GuestMemSys, DnsapiExtHost } {
+    dns_async_register_host_addrs_inner(
+        mut st, lpstr_adapter, lpstr_host, p_host_addrs, dw_host_addr_count,
+        pip_dns_servers, dw_dns_server_count, lpstr_domain, p_reg_status, dw_ttl, dw_flags, kind, true,
+    )
 }
 
 // ---------------------------------------------------------------------------
@@ -887,7 +908,7 @@ pub fn dns_dhcp_srv_register_term(mut st: DnsapiExtState) -> u32 {
     ERR_SUCCESS
 }
 
-pub fn dns_dhcp_srv_register_host_name_w(
+priv fn dns_dhcp_srv_register_host_name_inner(
     mut st: DnsapiExtState,
     host_addr: u64,
     pwsz_name: u64,
@@ -897,6 +918,7 @@ pub fn dns_dhcp_srv_register_host_name_w(
     pv_data: u64,
     pip_dns_servers: u64,
     dw_dns_server_count: u32,
+    run_cb: bool,
 ) -> u32 needs { port_guest_mem.GuestMemSys, DnsapiExtHost } {
     let saved = get_last_err()
     if host_addr == 0u64 || !guest_ok(host_addr, REGISTER_HOST_ENTRY_MIN_READ, false) {
@@ -963,11 +985,31 @@ pub fn dns_dhcp_srv_register_host_name_w(
     if st.dhcp_init && !st.dhcp_stop_notify && st.dhcp_gen == snap_gen
         && pfn_cb != 0u64 && DnsapiExtHost.valid_callback(pfn_cb)
     {
-        let _ = DnsapiExtHost.call_guest8(pfn_cb, cb_status.to_u64(), pv_data, 0u64, 0u64, 0u64, 0u64, 0u64, 0u64)
+        if run_cb {
+            let _ = DnsapiExtHost.call_guest8(pfn_cb, cb_status.to_u64(), pv_data, 0u64, 0u64, 0u64, 0u64, 0u64, 0u64)
+        } else {
+            return cb_status | 0x8000_0000u32
+        }
     }
     st.dhcp_in_flight = sat_sub_u64(st.dhcp_in_flight, 1u64)
     set_last_err(saved)
     ERR_SUCCESS
+}
+
+pub fn dns_dhcp_srv_register_host_name_w(
+    mut st: DnsapiExtState,
+    host_addr: u64,
+    pwsz_name: u64,
+    dw_ttl: u32,
+    dw_flags: u32,
+    pfn_cb: u64,
+    pv_data: u64,
+    pip_dns_servers: u64,
+    dw_dns_server_count: u32,
+) -> u32 needs { port_guest_mem.GuestMemSys, DnsapiExtHost } {
+    dns_dhcp_srv_register_host_name_inner(
+        mut st, host_addr, pwsz_name, dw_ttl, dw_flags, pfn_cb, pv_data, pip_dns_servers, dw_dns_server_count, true,
+    )
 }
 
 // ---------------------------------------------------------------------------

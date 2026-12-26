@@ -739,6 +739,13 @@ priv fn wb_reg_create(root: u64, subkey: str, sam: u32) -> Result<(u64, u32), u3
     let a: [u64; 9] = [root_norm, sva, 0u64, 0u64, 0u64, sam.to_u64(), 0u64, out_va, out_va + 8u64]
     let .Some(st_u) = wb_fwd_u64(port_wave_abi.WAVE_OP_REG_CREATE_KEY, 0u64, a) else { return .Err(WB_ERR_NOT_SUPPORTED) }
     let st = wb_u32(st_u)
+    if st == 1021u32 {
+        wb_wr_u64(out_va, 0u64)
+        wb_wr_u32(out_va + 8u64, 0u32)
+        let av: [u64; 9] = [root_norm, sva, 0u64, 0u64, 1u64, sam.to_u64(), 0u64, out_va, out_va + 8u64]
+        let .Some(sv_u) = wb_fwd_u64(port_wave_abi.WAVE_OP_REG_CREATE_KEY, 0u64, av) else { return .Err(WB_ERR_NOT_SUPPORTED) }
+        st = wb_u32(sv_u)
+    }
     if st == 0u32 { .Ok((wb_rd_u64(out_va), wb_rd_u32(out_va + 8u64))) } else { .Err(st) }
 }
 

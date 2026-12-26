@@ -35,6 +35,12 @@ priv fn invoke_target_unlocked(
     args: [u64],
 ) -> Option<u64> needs { port_guest_mem.GuestMemSys, WinStorageFHost, WinStorageFStateLease } {
     if is_com_vtable_va(fn_va) {
+        let slot = (fn_va - COM_VTABLE_BASE) / DISPATCH_STRIDE
+        if slot >= 88u64 && slot < 104u64 {
+            if try_dispatch_cond_factory_slot_args(slot - 88u64, args) is .Some(v) {
+                return .Some(v)
+            }
+        }
         let .Some(state) = WinStorageFStateLease.take() else { return .None }
         let out = invoke_target(mut state, fn_va, args)
         WinStorageFStateLease.put(move state)
@@ -236,17 +242,55 @@ priv fn status_get_message_id_unlocked(
     .Handled(hr_rax(S_OK))
 }
 
-/// Dispatch `IInfoBarMessage::{Release,GetMessageID}` without holding the
+/// Dispatch `IInfoBarMessage::{Release,GetMessageID}`, `SHIconIndexFromPIDL`,
+/// and structured-query condition factories/exports without holding the
 /// `WinStorageFState` slot lease across external COM calls.
 pub fn try_dispatch_unlocked(
     va: u64,
     a: Win64Args,
 ) -> WinStorageFUnlockedResult needs { port_guest_mem.GuestMemSys, WinStorageFHost, WinStorageFStateLease } {
+    if export_id_from_va(DISPATCH_BASE, DISPATCH_STRIDE, va) is .Some(id) {
+        return match id {
+            13u32 => .Handled(hr_rax(sh_create_leaf_condition_ex_unlocked(
+                a.rcx, a.u32(1u64), a.r8, a.r9, a.arg(4u64), a.arg(5u64),
+                a.arg(6u64), a.arg(7u64), a.arg(8u64), a.arg(9u64), a.arg(10u64),
+            )))
+            14u32 => .Handled(hr_rax(sh_create_and_or_condition_ex_unlocked(a.u32(0u64), a.rdx, a.r8, a.r9, a.arg(4u64))))
+            15u32 => .Handled(hr_rax(sh_create_and_or_condition_unlocked(a.u32(0u64), a.rdx, a.r8, a.r9)))
+            16u32 => .Handled(hr_rax(sh_create_leaf_condition_unlocked(a.rcx, a.u32(1u64), a.r8, a.r9, a.arg(4u64), a.arg(5u64))))
+            17u32 => .Handled(hr_rax(sh_combine_multiple_conditions_unlocked(a.u32(0u64), a.rdx, a.u32(2u64), a.r9, a.arg(4u64))))
+            18u32 => .Handled(hr_rax(sh_create_not_condition_ex_unlocked(a.rcx, a.rdx, a.r8, a.r9)))
+            19u32 => .Handled(hr_rax(sh_create_not_condition_unlocked(a.rcx, a.rdx, a.r8)))
+            20u32 => .Handled(hr_rax(create_condition_range_unlocked(
+                a.rcx, a.u32(1u64), a.r8, a.u32(3u64), a.arg(4u64),
+                a.arg(5u64), a.arg(6u64), a.arg(7u64),
+            )))
+            21u32 => .Handled(hr_rax(sh_combine_multiple_conditions_ex_unlocked(
+                a.u32(0u64), a.rdx, a.u32(2u64), a.r9, a.arg(4u64), a.arg(5u64),
+            )))
+            22u32 => .Handled(hr_rax(sh_create_condition_factory_unlocked(a.rcx, a.rdx)))
+            23u32 => sh_icon_index_from_pidl_unlocked(a.rcx, a.rdx, a.u32(2u64), a.r9)
+            _ => .Fallback
+        }
+    }
     if !is_com_vtable_va(va) { return .Fallback }
     let slot = (va - COM_VTABLE_BASE) / DISPATCH_STRIDE
     if slot == STATUS_MSG_SLOT_RELEASE { return status_release_unlocked(a.rcx) }
     if slot == STATUS_MSG_SLOT_GET_MESSAGE_ID {
         return status_get_message_id_unlocked(a.rcx, a.rdx, a.r8)
+    }
+    if slot == 92u64 {
+        return .Handled(hr_rax(cf_make_and_or_unlocked(a.u32(1u64), a.r8, a.i32(3u64), a.arg(4u64))))
+    }
+    if slot == 97u64 {
+        return .Handled(hr_rax(cf_create_compound_from_obj_array_unlocked(
+            a.u32(1u64), a.r8, a.u32(3u64), a.arg(4u64), a.arg(5u64),
+        )))
+    }
+    if slot == 98u64 {
+        return .Handled(hr_rax(cf_create_compound_from_array_unlocked(
+            a.u32(1u64), a.r8, a.u32(3u64), a.u32(4u64), a.arg(5u64), a.arg(6u64),
+        )))
     }
     .Fallback
 }
