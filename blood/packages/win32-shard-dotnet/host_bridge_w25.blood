@@ -14,6 +14,19 @@ priv const WDN_KIND_W25_SENTINEL_SEQ: u64 = 0x2510_0002u64
 priv const WDN_ICU_OP_UBRK_CLONE: u64 = 212u64
 priv const WDN_GMH_FROM_ADDRESS: u64 = 4u64
 priv const WDN_ERR_FILE_NOT_FOUND: u32 = 2u32
+priv const WDN_CAPI_PROV_RSA_AES: u64 = 24u64
+priv const WDN_CAPI_VERIFYCONTEXT: u64 = 0xF000_0000u64
+priv const WDN_CAPI_AT_KEYEXCHANGE: u64 = 1u64
+priv const WDN_CAPI_AT_SIGNATURE: u64 = 2u64
+priv const WDN_CAPI_EXPORTABLE: u64 = 1u64
+priv const WDN_CAPI_PRIVATEKEYBLOB: u64 = 7u64
+priv const WDN_CAPI_HP_HASHVAL: u64 = 2u64
+priv const WDN_CAPI_CALG_RSA_KEYX: u32 = 0x0000_A400u32
+priv const WDN_CAPI_CALG_MD5: u64 = 0x0000_8003u64
+priv const WDN_CAPI_CALG_SHA1: u64 = 0x0000_8004u64
+priv const WDN_CAPI_CALG_SHA_256: u64 = 0x0000_800Cu64
+priv const WDN_CAPI_CALG_SHA_384: u64 = 0x0000_800Du64
+priv const WDN_CAPI_CALG_SHA_512: u64 = 0x0000_800Eu64
 
 priv fn w25n_ubrk_clone_fallback(handle: u64) -> u64 needs {
     port_guest_mem.GuestMemSys,
@@ -33,7 +46,33 @@ priv fn w25n_ubrk_clone_fallback(handle: u64) -> u64 needs {
     rep.r0
 }
 
-priv fn w25n_rsa_generate_capi_private(bits: u32) -> win32_mscoree_clr.HostBytes needs {
+priv fn w25n_capi_alg(alg: win32_mscoree_clr.DigestAlg) -> Option<(u64, u64)> {
+    match alg {
+        .Md5 => .Some((WDN_CAPI_CALG_MD5, 16u64))
+        .Sha1 => .Some((WDN_CAPI_CALG_SHA1, 20u64))
+        .Sha256 => .Some((WDN_CAPI_CALG_SHA_256, 32u64))
+        .Sha384 => .Some((WDN_CAPI_CALG_SHA_384, 48u64))
+        .Sha512 => .Some((WDN_CAPI_CALG_SHA_512, 64u64))
+        .Md2 | .Md4 => .None
+    }
+}
+
+priv fn w25n_capi_acquire(
+    sh: std.sync.Shared<port_wave_abi.ShardPkgTable>,
+    ph_prov_va: u64,
+) -> Option<u64> needs { port_guest_mem.GuestMemSys, port_wave_abi.WaveHostSys } {
+    port_guest_mem.GuestMemSys.wr_u64(ph_prov_va, 0u64)
+    let a: [u64; 5] = [ph_prov_va, 0u64, 0u64, WDN_CAPI_PROV_RSA_AES, WDN_CAPI_VERIFYCONTEXT]
+    let ok = wdn_u32_lo(wdn_export_r0(sh, WDN_BAND_MSCOREE_CLR, "cryptsp.dll", "CryptAcquireContextW", a) ?? 0u64)
+    if ok == 0u32 { return .None }
+    let h = port_guest_mem.GuestMemSys.rd_u64(ph_prov_va)
+    if h == 0u64 { .None } else { .Some(h) }
+}
+
+priv fn w25n_rsa_generate_capi_private(
+    sh: std.sync.Shared<port_wave_abi.ShardPkgTable>,
+    bits: u32,
+) -> win32_mscoree_clr.HostBytes needs {
     port_guest_mem.GuestMemSys,
     port_wave_abi.WaveHostSys,
 } {
@@ -43,23 +82,49 @@ priv fn w25n_rsa_generate_capi_private(bits: u32) -> win32_mscoree_clr.HostBytes
     }
     let k = b / 8u64
     let cap = 20u64 + k * 2u64 + (k / 2u64) * 5u64
-    let out = Vec.zeroed_u8(cap)
-    let req = port_wave_abi.WaveHostReq.for_op(port_wave_abi.WAVE_OP_BCRYPT_ASYM_OP)
-    req.subop = 10u64
-    req.a0 = b
-    let rep = port_wave_abi.WaveHostRep.zero()
-    let empty: [u8; 0] = []
-    let rc = port_wave_abi.host_call_bufs(mut req, mut rep, empty, mut out.view_of_mut())
-    if rc == port_wave_abi.WAVE_HOST_OK && rep.out_len.to_u64() == cap {
-        .Ok(move out)
-    } else if rc == port_wave_abi.WAVE_HOST_INVALID_ARG {
-        .Err(WDN_E_INVALIDARG)
-    } else {
-        .Err(win32_mscoree_clr.CORSEC_E_CRYPTO)
+    let .Some(sc) = wdn_alloc_scratch(32u64 + cap) else {
+        return .Err(WDN_E_OUTOFMEMORY)
     }
+    defer {
+        let _ = (try port_guest_mem.zero(sc.0, sc.1)).is_ok()
+        wdn_free_scratch(sc)
+    }
+    let ph_prov = sc.0
+    let ph_key = sc.0 + 8u64
+    let pdw_len = sc.0 + 16u64
+    let pb_data = sc.0 + 32u64
+    let .Some(h_prov) = w25n_capi_acquire(sh, ph_prov) else {
+        return .Err(win32_mscoree_clr.CORSEC_E_CRYPTO)
+    }
+    defer {
+        let ra: [u64; 2] = [h_prov, 0u64]
+        let _ = wdn_export_r0(sh, WDN_BAND_MSCOREE_CLR, "cryptsp.dll", "CryptReleaseContext", ra)
+    }
+    port_guest_mem.GuestMemSys.wr_u64(ph_key, 0u64)
+    let ga: [u64; 4] = [h_prov, WDN_CAPI_AT_SIGNATURE, (b << 16u64) | WDN_CAPI_EXPORTABLE, ph_key]
+    if wdn_u32_lo(wdn_export_r0(sh, WDN_BAND_MSCOREE_CLR, "cryptsp.dll", "CryptGenKey", ga) ?? 0u64) == 0u32 {
+        return .Err(win32_mscoree_clr.CORSEC_E_CRYPTO)
+    }
+    let h_key = port_guest_mem.GuestMemSys.rd_u64(ph_key)
+    if h_key == 0u64 { return .Err(win32_mscoree_clr.CORSEC_E_CRYPTO) }
+    defer {
+        let ka: [u64; 1] = [h_key]
+        let _ = wdn_export_r0(sh, WDN_BAND_MSCOREE_CLR, "cryptsp.dll", "CryptDestroyKey", ka)
+    }
+    port_guest_mem.GuestMemSys.wr_u32(pdw_len, cap.to_u32())
+    let ea: [u64; 6] = [h_key, 0u64, WDN_CAPI_PRIVATEKEYBLOB, 0u64, pb_data, pdw_len]
+    if wdn_u32_lo(wdn_export_r0(sh, WDN_BAND_MSCOREE_CLR, "cryptsp.dll", "CryptExportKey", ea) ?? 0u64) == 0u32 {
+        return .Err(win32_mscoree_clr.CORSEC_E_CRYPTO)
+    }
+    let got = port_guest_mem.GuestMemSys.rd_u32(pdw_len).to_u64()
+    if got != cap { return .Err(win32_mscoree_clr.CORSEC_E_CRYPTO) }
+    let out = Vec.zeroed_u8(cap)
+    port_guest_mem.GuestMemSys.read_into(pb_data, mut out, cap)
+    .Ok(move out)
 }
 
 priv fn w25n_rsa_sign_pkcs1(
+    sh: std.sync.Shared<port_wave_abi.ShardPkgTable>,
     priv_capi_blob: [u8],
     alg: win32_mscoree_clr.DigestAlg,
     digest: [u8],
@@ -67,7 +132,7 @@ priv fn w25n_rsa_sign_pkcs1(
     port_guest_mem.GuestMemSys,
     port_wave_abi.WaveHostSys,
 } {
-    let .Some((alg_id, want_dlen)) = wdn_alg_code(alg) else {
+    let .Some((calg, want_dlen)) = w25n_capi_alg(alg) else {
         return .Err(win32_mscoree_clr.CORSEC_E_CRYPTO)
     }
     if digest.len() != want_dlen || priv_capi_blob.len() < 20u64 || priv_capi_blob.len() > 65_536u64 {
@@ -77,25 +142,75 @@ priv fn w25n_rsa_sign_pkcs1(
     if bitlen < 384u64 || bitlen > 16_384u64 || (bitlen % 16u64) != 0u64 {
         return .Err(WDN_E_INVALIDARG)
     }
-    let sig_len = bitlen / 8u64
-    let payload = std.bytes.Bytes.with_capacity(8u64 + priv_capi_blob.len() + digest.len())
-    payload.push_u32_le(priv_capi_blob.len().to_u32())
-    payload.push_bytes(priv_capi_blob)
-    payload.push_u32_le(digest.len().to_u32())
-    payload.push_bytes(digest)
-    let out = Vec.zeroed_u8(sig_len)
-    let req = port_wave_abi.WaveHostReq.for_op(port_wave_abi.WAVE_OP_BCRYPT_ASYM_OP)
-    req.subop = 11u64
-    req.a0 = alg_id
-    let rep = port_wave_abi.WaveHostRep.zero()
-    let rc = port_wave_abi.host_call_bufs(mut req, mut rep, payload.view_of(), mut out.view_of_mut())
-    if rc == port_wave_abi.WAVE_HOST_OK && rep.out_len.to_u64() == sig_len {
-        .Ok(move out)
-    } else if rc == port_wave_abi.WAVE_HOST_INVALID_ARG {
-        .Err(WDN_E_INVALIDARG)
+    let ai_alg = std.bytes.load_u32_le(priv_capi_blob, 4u64)
+    let key_spec = if ai_alg == WDN_CAPI_CALG_RSA_KEYX || ai_alg == 1u32 {
+        WDN_CAPI_AT_KEYEXCHANGE
     } else {
-        .Err(win32_mscoree_clr.CORSEC_E_CRYPTO)
+        WDN_CAPI_AT_SIGNATURE
     }
+    let sig_len = bitlen / 8u64
+    let need = 64u64 + priv_capi_blob.len() + digest.len() + sig_len
+    let .Some(sc) = wdn_alloc_scratch(need) else {
+        return .Err(WDN_E_OUTOFMEMORY)
+    }
+    defer {
+        let _ = (try port_guest_mem.zero(sc.0, sc.1)).is_ok()
+        wdn_free_scratch(sc)
+    }
+    let ph_prov = sc.0
+    let ph_key = sc.0 + 8u64
+    let ph_hash = sc.0 + 16u64
+    let pdw_len = sc.0 + 24u64
+    let pb_blob = sc.0 + 64u64
+    let pb_dig = pb_blob + priv_capi_blob.len()
+    let pb_sig = pb_dig + digest.len()
+    port_guest_mem.GuestMemSys.write_from(pb_blob, priv_capi_blob, priv_capi_blob.len())
+    port_guest_mem.GuestMemSys.write_from(pb_dig, digest, digest.len())
+    let .Some(h_prov) = w25n_capi_acquire(sh, ph_prov) else {
+        return .Err(win32_mscoree_clr.CORSEC_E_CRYPTO)
+    }
+    defer {
+        let ra: [u64; 2] = [h_prov, 0u64]
+        let _ = wdn_export_r0(sh, WDN_BAND_MSCOREE_CLR, "cryptsp.dll", "CryptReleaseContext", ra)
+    }
+    port_guest_mem.GuestMemSys.wr_u64(ph_key, 0u64)
+    let ia: [u64; 6] = [h_prov, pb_blob, priv_capi_blob.len(), 0u64, 0u64, ph_key]
+    if wdn_u32_lo(wdn_export_r0(sh, WDN_BAND_MSCOREE_CLR, "cryptsp.dll", "CryptImportKey", ia) ?? 0u64) == 0u32 {
+        return .Err(win32_mscoree_clr.CORSEC_E_CRYPTO)
+    }
+    let h_key = port_guest_mem.GuestMemSys.rd_u64(ph_key)
+    if h_key == 0u64 { return .Err(win32_mscoree_clr.CORSEC_E_CRYPTO) }
+    defer {
+        let ka: [u64; 1] = [h_key]
+        let _ = wdn_export_r0(sh, WDN_BAND_MSCOREE_CLR, "cryptsp.dll", "CryptDestroyKey", ka)
+    }
+    port_guest_mem.GuestMemSys.wr_u64(ph_hash, 0u64)
+    let ca: [u64; 5] = [h_prov, calg, 0u64, 0u64, ph_hash]
+    if wdn_u32_lo(wdn_export_r0(sh, WDN_BAND_MSCOREE_CLR, "cryptsp.dll", "CryptCreateHash", ca) ?? 0u64) == 0u32 {
+        return .Err(win32_mscoree_clr.CORSEC_E_CRYPTO)
+    }
+    let h_hash = port_guest_mem.GuestMemSys.rd_u64(ph_hash)
+    if h_hash == 0u64 { return .Err(win32_mscoree_clr.CORSEC_E_CRYPTO) }
+    defer {
+        let ha: [u64; 1] = [h_hash]
+        let _ = wdn_export_r0(sh, WDN_BAND_MSCOREE_CLR, "cryptsp.dll", "CryptDestroyHash", ha)
+    }
+    let pa: [u64; 4] = [h_hash, WDN_CAPI_HP_HASHVAL, pb_dig, 0u64]
+    if wdn_u32_lo(wdn_export_r0(sh, WDN_BAND_MSCOREE_CLR, "cryptsp.dll", "CryptSetHashParam", pa) ?? 0u64) == 0u32 {
+        return .Err(win32_mscoree_clr.CORSEC_E_CRYPTO)
+    }
+    port_guest_mem.GuestMemSys.wr_u32(pdw_len, sig_len.to_u32())
+    let sa: [u64; 6] = [h_hash, key_spec, 0u64, 0u64, pb_sig, pdw_len]
+    if wdn_u32_lo(wdn_export_r0(sh, WDN_BAND_MSCOREE_CLR, "cryptsp.dll", "CryptSignHashW", sa) ?? 0u64) == 0u32 {
+        return .Err(win32_mscoree_clr.CORSEC_E_CRYPTO)
+    }
+    let got = port_guest_mem.GuestMemSys.rd_u32(pdw_len).to_u64()
+    if got != sig_len { return .Err(win32_mscoree_clr.CORSEC_E_CRYPTO) }
+    let sig_le = Vec.zeroed_u8(sig_len)
+    port_guest_mem.GuestMemSys.read_into(pb_sig, mut sig_le, sig_len)
+    let out = Vec.zeroed_u8(sig_len)
+    for i in 0u64..sig_len { out[i] = sig_le[sig_len - 1u64 - i] }
+    .Ok(move out)
 }
 
 priv fn w25n_mod_real_win_path(hmod: u64) -> Option<str> needs {
@@ -217,15 +332,15 @@ priv fn w25n_acquire_verified_module(hmod: u64) -> win32_mscoree_core.HostModule
     })
 }
 
-priv fn w25n_loader_load_verified_library(
+priv fn w25n_load_verified_library_err(
     win_path: str,
     bytes: [u8],
-) -> win32_mscorwks_core.HostU64Result needs {
+) -> Result<u64, u32> needs {
     port_guest_mem.GuestMemSys,
     port_wave_abi.WaveHostSys,
 } {
     if win_path.is_empty() || bytes.is_empty() || bytes.len() > win32_mscoree_core.MAX_IMAGE_BYTES {
-        return .Unavailable
+        return .Err(win32_abi_core.ERROR_INVALID_PARAMETER)
     }
     let pb = std.bytes.of_str(win_path)
     let payload = std.bytes.Bytes.with_capacity(4u64 + pb.len() + bytes.len())
@@ -238,13 +353,35 @@ priv fn w25n_loader_load_verified_library(
     let empty: [u8; 0] = []
     let rc = port_wave_abi.host_call_bufs(mut req, mut rep, payload.view_of(), mut empty)
     if rc == port_wave_abi.WAVE_HOST_OK && rep.r0 != 0u64 {
-        return .Handled(rep.r0)
+        return .Ok(rep.r0)
     }
-    if rc == port_wave_abi.WAVE_HOST_OK && rep.r1 != 0u64 {
-        let la: [u64; 1] = [rep.r1]
-        let _ = wdn_fwd_r0(port_wave_abi.WAVE_OP_LAST_ERROR_GET_SET, 1u64, la)
+    let err = if rc == port_wave_abi.WAVE_HOST_OK && rep.r1 != 0u64 {
+        wdn_u32_lo(rep.r1)
+    } else if rep.win32_err != 0u32 {
+        rep.win32_err
+    } else {
+        win32_abi_core.ERROR_MOD_NOT_FOUND
     }
-    .Unavailable
+    .Err(err)
+}
+
+priv fn w25n_loader_load_verified_library(
+    win_path: str,
+    bytes: [u8],
+) -> win32_mscorwks_core.HostU64Result needs {
+    port_guest_mem.GuestMemSys,
+    port_wave_abi.WaveHostSys,
+} {
+    match w25n_load_verified_library_err(win_path, bytes) {
+        .Ok(h) => .Handled(h)
+        .Err(err) => {
+            if err != win32_abi_core.ERROR_MOD_NOT_FOUND {
+                let la: [u64; 1] = [err.to_u64()]
+                let _ = wdn_fwd_r0(port_wave_abi.WAVE_OP_LAST_ERROR_GET_SET, 1u64, la)
+            }
+            .Unavailable
+        }
+    }
 }
 
 priv fn w25n_valid_child_leaf(child: str) -> bool {

@@ -6009,22 +6009,27 @@ priv layer RunnerLoaderHooks(
             .BuiltinFirst { target, .. } => target.clone()
             _ => eff_norm.clone()
         }
-        let existing: Option<u64> = with_mapper(h) { mut slot =>
+        let existing: Option<(u64, bool)> = with_mapper(h) { mut slot =>
             let .Some(m) = std.mem.take(mut slot) else { return .None }
             let idx_opt: Option<u64> = match m.find_module_index(lookup_name) {
                 .Some(i) => .Some(i)
                 .None => m.find_module_index(base_name)
             }
-            let out: Option<u64> = if idx_opt is .Some(idx) {
+            let out: Option<(u64, bool)> = if idx_opt is .Some(idx) {
                 bump_module_ref_count(mut m.state.modules[idx])
-                .Some(m.state.modules[idx].base)
+                .Some((m.state.modules[idx].base, m.state.modules[idx].is_builtin))
             } else {
                 .None
             }
             slot = .Some(move m)
             out
         }
-        if existing is .Some(b) {
+        if existing is .Some((b, is_bi)) {
+            if !is_bi {
+                if explicit_host is .Some(hp) {
+                    with_meta(h) { mut m => m.loaded_dll_host_paths.insert(b, hp.clone()) }
+                }
+            }
             return b
         }
 

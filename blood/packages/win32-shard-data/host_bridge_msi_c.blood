@@ -339,11 +339,22 @@ priv layer WaveMsiCHost(
     }
 
     fn install_running_or_tx_open() -> bool {
-        sh.with { tbl =>
+        let core_busy = sh.with { tbl =>
             match tbl.try_claim<Vec<win32_msi_core.MsiCoreState>>(SLOT_MSI_CORE) {
                 .Claimed { lease, value } => {
                     let busy = !value.is_empty() && !value[0].installs.values.is_empty()
                     tbl.release<Vec<win32_msi_core.MsiCoreState>>(SLOT_MSI_CORE, move lease, move value)
+                    busy
+                }
+                .Reentrant | .Contended | .Invalid => false
+            }
+        }
+        if core_busy { return true }
+        sh.with { tbl =>
+            match tbl.try_claim<Vec<win32_msi_b.MsiBState>>(SLOT_MSI_B) {
+                .Claimed { lease, value } => {
+                    let busy = !value.is_empty() && win32_msi_b.has_open_tx_or_install(value[0])
+                    tbl.release<Vec<win32_msi_b.MsiBState>>(SLOT_MSI_B, move lease, move value)
                     busy
                 }
                 .Reentrant | .Contended | .Invalid => false
@@ -532,9 +543,21 @@ priv layer WaveMsiCHost(
                 match tbl.try_claim<Vec<win32_msi_b.MsiBState>>(SLOT_MSI_B) {
                     .Claimed { lease, value } => {
                         if value.is_empty() { value.push(win32_msi_b.MsiBState.new()) }
-                        let st = match win32_msi_b.reg_feature_state(mut value[0], product, .None, 7u32, feature) {
-                            .Ok(v) => v
-                            .Err(_) => -1i32
+                        let ctxs: [u32; 3] = [1u32, 2u32, 4u32]
+                        let st: i32 = -1i32
+                        for i in 0u64..3u64 {
+                            match win32_msi_b.reg_feature_state(mut value[0], product, .None, ctxs[i], feature) {
+                                .Ok(v) => {
+                                    st = v
+                                    break
+                                }
+                                .Err(e) => {
+                                    if e == 1610u32 {
+                                        st = -6i32
+                                        break
+                                    }
+                                }
+                            }
                         }
                         tbl.release<Vec<win32_msi_b.MsiBState>>(SLOT_MSI_B, move lease, move value)
                         st
@@ -657,10 +680,11 @@ priv layer WaveMsiCHost(
     }
 
     fn fs_validate_confined_dir(normalized: str) -> u32 {
-        if wb_vfs_resolve(normalized).is_none() { return WB_ERR_PATH_NOT_FOUND }
+        if wb_vfs_resolve(normalized).is_none() { return WB_ERR_INVALID_PARAM }
         let at = wb_get_file_attrs_w(normalized)
-        if at == WB_INVALID_ATTRS { return WB_ERR_PATH_NOT_FOUND }
-        if (at & WB_ATTR_DIR) == 0u32 { return WB_ERR_DIRECTORY }
+        if at == WB_INVALID_ATTRS || (at & WB_ATTR_DIR) == 0u32 || (at & 0x0400u32) != 0u32 {
+            return WB_ERR_INVALID_PARAM
+        }
         WB_ERR_SUCCESS
     }
 

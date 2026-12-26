@@ -34,6 +34,37 @@ priv fn wdn_wks_res_hp(opt: Option<Result<u64, i32>>) -> win32_mscorwks_core.Hos
     }
 }
 
+priv fn wdn_find_heap_block(
+    sh: std.sync.Shared<port_wave_abi.ShardPkgTable>,
+    self_band: u64,
+    addr: u64,
+    len: u64,
+) -> Option<(u64, u64)> needs { port_guest_mem.GuestMemSys, port_wave_abi.WaveHostSys } {
+    if addr == 0u64 || len == 0u64 { return .None }
+    let empty: [u64; 0] = []
+    let saved_le = wdn_u32_lo(wdn_fwd_r0(port_wave_abi.WAVE_OP_LAST_ERROR_GET_SET, 0u64, empty) ?? 0u64)
+    defer {
+        let ea: [u64; 1] = [saved_le.to_u64()]
+        let _ = wdn_fwd_r0(port_wave_abi.WAVE_OP_LAST_ERROR_GET_SET, 1u64, ea)
+    }
+    let pa: [u64; 3] = [0u64, 0u64, 0u64]
+    let .Some(pheap) = wdn_fwd_r0(port_wave_abi.WAVE_OP_HEAP_VALIDATE, 1u64, pa) else { return .None }
+    if pheap == 0u64 { return .None }
+    let .Some(sc) = wdn_alloc_scratch(48u64) else { return .None }
+    defer wdn_free_scratch(sc)
+    port_guest_mem.GuestMemSys.wr_u64(sc.0, 0u64)
+    for _i in 0u64..8192u64 {
+        let wa: [u64; 2] = [pheap, sc.0]
+        let .Some(ok) = wdn_export_r0(sh, self_band, "kernel32.dll", "HeapWalk", wa) else { return .None }
+        if wdn_u32_lo(ok) == 0u32 { return .None }
+        let base = port_guest_mem.GuestMemSys.rd_u64(sc.0)
+        let sz = port_guest_mem.GuestMemSys.rd_u32(sc.0 + 8u64).to_u64()
+        if base > addr { return .None }
+        if addr == base || (addr - base) < sz { return .Some((base, sz)) }
+    }
+    .None
+}
+
 // ---------------------------------------------------------------------------
 // 3. `WaveMscorwksCoreHost` (`win32-mscorwks-core`, slot `0x80`)
 // ---------------------------------------------------------------------------
@@ -63,10 +94,33 @@ priv layer WaveMscorwksCoreHost(
         if ptr == 0u64 { true } else { wdn_heap_free(0u64, 0u32, ptr) ?? false }
     }
     fn co_task_mem_alloc(bytes: u64) -> win32_mscorwks_core.HostPtrResult {
-        wdn_wks_ptr(wdn_cotask_alloc(bytes))
+        let a: [u64; 1] = [bytes]
+        match wdn_export_r0(sh, WDN_BAND_MSCORWKS_CORE, "ole32.dll", "CoTaskMemAlloc", a) {
+            .Some(p) => .Handled(p)
+            .None => wdn_wks_ptr(wdn_cotask_alloc(bytes))
+        }
     }
-    fn co_task_mem_free(ptr: u64) -> bool { wdn_cotask_free(ptr) }
+    fn co_task_mem_free(ptr: u64) -> bool {
+        if ptr == 0u64 { return true }
+        let a: [u64; 1] = [ptr]
+        if wdn_export_r0(sh, WDN_BAND_MSCORWKS_CORE, "ole32.dll", "CoTaskMemFree", a).is_some() {
+            true
+        } else {
+            wdn_cotask_free(ptr)
+        }
+    }
     fn co_task_mem_extent(ptr: u64) -> Option<u64> { wdn_cotask_mem_extent(sh, WDN_BAND_MSCORWKS_CORE, ptr) }
+    fn find_heap_block(addr: u64, len: u64) -> Option<(u64, u64)> {
+        wdn_find_heap_block(sh, WDN_BAND_MSCORWKS_CORE, addr, len)
+    }
+    fn heap_block_size(base: u64) -> Option<u64> {
+        let empty: [u64; 0] = []
+        let saved_le = wdn_u32_lo(wdn_fwd_r0(port_wave_abi.WAVE_OP_LAST_ERROR_GET_SET, 0u64, empty) ?? 0u64)
+        let res = wdn_heap_size(base)
+        let ea: [u64; 1] = [saved_le.to_u64()]
+        let _ = wdn_fwd_r0(port_wave_abi.WAVE_OP_LAST_ERROR_GET_SET, 1u64, ea)
+        res
+    }
 
     fn is_callable(fn_va: u64) -> bool { wdn_is_callable(fn_va) }
     fn is_validated_guest_callback(fn_va: u64) -> bool { wdn_is_callable(fn_va) }
@@ -161,7 +215,12 @@ priv layer WaveMscorwksCoreHost(
         let empty: [u64; 0] = []
         let .Some(r0) = wdn_fwd_r0(port_wave_abi.WAVE_OP_THREAD_TLS_FLS, 0u64, empty) else { return .None }
         let idx = wdn_u32_lo(r0)
-        if idx == std.u32.MAX { .None } else { .Some(idx) }
+        if idx == std.u32.MAX { return .None }
+        if idx < 64u32 {
+            let pa: [u64; 1] = [idx.to_u64()]
+            let _ = wdn_fwd_r0(port_wave_abi.WAVE_OP_THREAD_TLS_FLS, 8u64, pa)
+        }
+        .Some(idx)
     }
     fn tls_get(index: u32) -> u64 {
         let a: [u64; 1] = [index.to_u64()]
@@ -306,7 +365,18 @@ priv layer WaveMscorwksCoreHost(
         max_bytes: u64,
         require_fixed_mount: bool,
     ) -> win32_mscorwks_core.HostBytesResult {
-        if require_fixed_mount { return .Unavailable }
+        if require_fixed_mount {
+            match wdn_fixed_mount_root(sh, WDN_BAND_MSCORWKS_CORE, win_path) {
+                .Found(_) => ()
+                .NotFound => return .Err(WDN_ERR_ACCESS_DENIED)
+                .Unavailable => return .Unavailable
+            }
+            return match wdn_pin_and_read_file(win_path, max_bytes) {
+                .Ok(p) => .Ok(move p.bytes)
+                .Err(e) => .Err(e)
+                .Unavailable => .Unavailable
+            }
+        }
         match wdn_file_read_all(win_path, max_bytes, false) {
             .Ok(b) => .Ok(move b)
             .Err(e) => if e == win32_abi_core.ERROR_NOT_SUPPORTED { .Unavailable } else { .Err(e) }
@@ -609,12 +679,14 @@ priv layer WaveMscorwksExtHost(
         if rep.r0 != 0u64 { win32_abi_core.S_OK } else { wdn_hr_nz(rep.win32_err, WDN_E_FAIL) }
     }
     fn zap_create_default() -> win32_mscorwks_ext.HostPtrResult {
-        let .Some(sc) = wdn_alloc_scratch(32u64) else {
+        let .Some(sc) = wdn_alloc_scratch(64u64) else {
             return win32_mscorwks_ext.HostPtrResult { hr: WDN_E_OUTOFMEMORY, ptr: 0u64 }
         }
         defer wdn_free_scratch(sc)
-        port_guest_mem.GuestMemSys.wr_u64(sc.0, 0u64)
-        let a: [u64; 2] = [sc.0, 0u64]
+        let _ = (try port_guest_mem.zero(sc.0, 64u64)).is_ok()
+        let opts_va = sc.0 + 8u64
+        port_guest_mem.GuestMemSys.wr_u32(opts_va, 0x38u32)
+        let a: [u64; 2] = [sc.0, opts_va]
         match wdn_export_hr(sh, WDN_BAND_MSCORWKS_EXT, "mscorwks.dll", "LegacyNGenCreateZapper", a) {
             .Some(hr) => win32_mscorwks_ext.HostPtrResult {
                 hr
@@ -624,9 +696,17 @@ priv layer WaveMscorwksExtHost(
         }
     }
     fn zap_display(zapper_handle: u64, name_va: u64) -> i32 {
-        let a: [u64; 4] = [zapper_handle, name_va, 1u64, 0u64]
-        wdn_export_hr(sh, WDN_BAND_MSCORWKS_EXT, "mscorwks.dll", "LegacyNGenTryEnumerateFusionCache", a)
-            ?? WDN_E_NOTIMPL
+        let a: [u64; 4] = [zapper_handle, name_va, 0u64, 0u64]
+        let .Some(hr) = wdn_export_hr(sh, WDN_BAND_MSCORWKS_EXT, "mscorwks.dll", "LegacyNGenTryEnumerateFusionCache", a) else {
+            return WDN_E_NOTIMPL
+        }
+        if hr == win32_abi_core.S_FALSE {
+            win32_abi_core.S_OK
+        } else if hr == win32_abi_core.S_OK {
+            WDN_E_NOTIMPL
+        } else {
+            hr
+        }
     }
     fn zap_release(zapper_handle: u64) {
         if zapper_handle == 0u64 { return }

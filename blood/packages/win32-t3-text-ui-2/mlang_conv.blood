@@ -828,6 +828,63 @@ priv fn ml_encode_units(enc: u32, units: [u16], opts: MlEncodeOpts) -> Result<Ve
     }
 }
 
+priv fn ml_utf7_direct(u: u16) -> bool {
+    if u > 0x7Fu16 { return false }
+    let b = u.to_u8()
+    (b >= 'A' && b <= 'Z') || (b >= 'a' && b <= 'z') || (b >= '0' && b <= '9')
+        || b == 0u8 || b == '\t' || b == '\r' || b == '\n' || b == ' '
+        || b == '\'' || b == '(' || b == ')' || b == '+' || (b >= ',' && b <= '/')
+        || b == ':' || b == '?'
+}
+
+priv fn ml_utf7_write_partial(units: [u16], p_dst: u64, cap: u64) needs { port_guest_mem.GuestMemSys } {
+    let b64 = "ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/"
+    let pos: u64 = 0u64
+    let i: u64 = 0u64
+    while i < units.len() && pos < cap {
+        if ml_utf7_direct(units[i]) {
+            let b = units[i].to_u8()
+            let _ = guest_wr_u8(p_dst + pos, b)
+            pos += 1u64
+            if b == '+' {
+                if pos >= cap { return }
+                let _ = guest_wr_u8(p_dst + pos, '-')
+                pos += 1u64
+            }
+            i += 1u64
+            continue
+        }
+        let _ = guest_wr_u8(p_dst + pos, '+')
+        pos += 1u64
+        let bits: u32 = 0u32
+        let value: u32 = 0u32
+        while i < units.len() && !ml_utf7_direct(units[i]) {
+            value = (value << 16u32) | units[i].to_u32()
+            i += 1u64
+            bits += 16u32
+            while bits >= 6u32 {
+                if pos >= cap { return }
+                bits -= 6u32
+                let idx = ((value >> bits) & 63u32).to_u64()
+                let _ = guest_wr_u8(p_dst + pos, b64.byte(idx))
+                pos += 1u64
+            }
+        }
+        if bits == 0u32 {
+            if pos >= cap { return }
+            let _ = guest_wr_u8(p_dst + pos, '-')
+            pos += 1u64
+        } else {
+            // A padded final sextet is emitted only if the closing dash also fits.
+            if pos + 2u64 > cap { return }
+            let tail = b64.byte(((value << (6u32 - bits)) & 63u32).to_u64())
+            let _ = guest_wr_u8(p_dst + pos, tail)
+            let _ = guest_wr_u8(p_dst + pos + 1u64, '-')
+            pos += 2u64
+        }
+    }
+}
+
 priv fn ml_encode_inet_fail(pc_src: u64, hr: i32) -> i32 needs { port_guest_mem.GuestMemSys } {
     if pc_src != 0u64 { let _ = guest_wr_i32(pc_src, 0i32) }
     hr
@@ -897,7 +954,10 @@ priv fn ml_encode_inet(
         if is_jis {
             if cap_u >= encoded.len() { let _ = guest_wr_bytes(p_dst, encoded.view_of()) }
         } else {
-            if encoded.len() > cap_u { return ml_encode_inet_fail(pc_src, win32_abi_core.E_FAIL) }
+            if encoded.len() > cap_u {
+                if enc == CP_UTF7 { ml_utf7_write_partial(work_units.view_of(), p_dst, cap_u) }
+                return ml_encode_inet_fail(pc_src, win32_abi_core.E_FAIL)
+            }
             let _ = guest_wr_bytes(p_dst, encoded.view_of())
         }
     }
@@ -1075,6 +1135,103 @@ priv struct MlDetectRec {
     hint_miss: bool = false
 }
 
+priv fn ml_lang_script_mask(lang: str) -> u32 {
+    let sb = std.bytes.Bytes.new()
+    for i in 0u64..lang.len() {
+        let b = lang.byte(i)
+        if b == '-' || b == '_' { break }
+        sb.push_byte(if b >= 'A' && b <= 'Z' { b + 32u8 } else { b })
+    }
+    let tag = (try sb.to_str()).ok() ?? ""
+    // Bitmask: 0=Latin, 1=Greek, 2=Cyrillic, 3=Hebrew, 4=Arabic, 5=Thai,
+    // 6=Han, 7=Hiragana, 8=Katakana, 9=Hangul, 10=Devanagari, 11=Armenian, 12=Georgian.
+    match tag {
+        "ja" => (1u32 << 6u32) | (1u32 << 7u32) | (1u32 << 8u32)
+        "zh" => 1u32 << 6u32
+        "ko" => (1u32 << 9u32) | (1u32 << 6u32)
+        "el" => 1u32 << 1u32
+        "ru" | "uk" | "bg" | "be" | "mk" | "sr" | "kk" | "ky" | "mn" | "tg" => 1u32 << 2u32
+        "he" | "iw" | "yi" => 1u32 << 3u32
+        "ar" | "fa" | "ur" | "ps" => 1u32 << 4u32
+        "th" => 1u32 << 5u32
+        "hi" | "mr" | "ne" | "sa" => 1u32 << 10u32
+        "hy" => 1u32 << 11u32
+        "ka" => 1u32 << 12u32
+        "en" | "fr" | "de" | "es" | "it" | "pt" | "nl" | "pl" | "cs" | "sk"
+            | "sv" | "da" | "no" | "nb" | "nn" | "fi" | "hu" | "ro" | "tr"
+            | "vi" | "id" | "ms" | "hr" | "sl" | "et" | "lv" | "lt" | "ca"
+            | "eu" | "gl" | "is" | "ga" | "cy" | "mt" | "sq" | "af" | "sw"
+            | "az" | "uz" | "tl" | "fil" => 1u32
+        _ => 0u32
+    }
+}
+
+priv fn ml_char_script_mask(c: u32) -> u32 {
+    if (c >= 0x0041u32 && c <= 0x005Au32) || (c >= 0x0061u32 && c <= 0x007Au32)
+        || (c >= 0x00C0u32 && c <= 0x02AFu32 && c != 0x00D7u32 && c != 0x00F7u32)
+        || (c >= 0x1E00u32 && c <= 0x1EFFu32) || (c >= 0x2C60u32 && c <= 0x2C7Fu32)
+        || (c >= 0xA720u32 && c <= 0xA7FFu32) || (c >= 0xFF21u32 && c <= 0xFF3Au32)
+        || (c >= 0xFF41u32 && c <= 0xFF5Au32)
+    { return 1u32 }
+    if (c >= 0x0370u32 && c <= 0x03FFu32) || (c >= 0x1F00u32 && c <= 0x1FFFu32) { return 1u32 << 1u32 }
+    if (c >= 0x0400u32 && c <= 0x052Fu32) || (c >= 0x2DE0u32 && c <= 0x2DFFu32)
+        || (c >= 0xA640u32 && c <= 0xA69Fu32)
+    { return 1u32 << 2u32 }
+    if c >= 0x0590u32 && c <= 0x05FFu32 { return 1u32 << 3u32 }
+    if (c >= 0x0600u32 && c <= 0x06FFu32) || (c >= 0x0750u32 && c <= 0x077Fu32)
+        || (c >= 0x08A0u32 && c <= 0x08FFu32) || (c >= 0xFB50u32 && c <= 0xFDFFu32)
+        || (c >= 0xFE70u32 && c <= 0xFEFFu32)
+    { return 1u32 << 4u32 }
+    if c >= 0x0E00u32 && c <= 0x0E7Fu32 { return 1u32 << 5u32 }
+    if (c >= 0x3400u32 && c <= 0x4DBFu32) || (c >= 0x4E00u32 && c <= 0x9FFFu32)
+        || (c >= 0xF900u32 && c <= 0xFAFFu32)
+        || (c >= 0x20000u32 && c <= 0x323AFu32) || c == 0x3005u32
+    { return 1u32 << 6u32 }
+    if c >= 0x3040u32 && c <= 0x309Fu32 { return 1u32 << 7u32 }
+    if (c >= 0x30A0u32 && c <= 0x30FFu32) || (c >= 0x31F0u32 && c <= 0x31FFu32)
+        || (c >= 0xFF66u32 && c <= 0xFF9Fu32)
+    { return 1u32 << 8u32 }
+    if (c >= 0x1100u32 && c <= 0x11FFu32) || (c >= 0x3130u32 && c <= 0x318Fu32)
+        || (c >= 0xAC00u32 && c <= 0xD7AFu32)
+    { return 1u32 << 9u32 }
+    if c >= 0x0900u32 && c <= 0x097Fu32 { return 1u32 << 10u32 }
+    if c >= 0x0530u32 && c <= 0x058Fu32 { return 1u32 << 11u32 }
+    if (c >= 0x10A0u32 && c <= 0x10FFu32) || (c >= 0x1C90u32 && c <= 0x1CBFu32) { return 1u32 << 12u32 }
+    0u32
+}
+
+priv fn ml_doc_coverage(cp: u32, data: [u8], lang: str) -> i32 needs { TextUi2Host } {
+    let want = ml_lang_script_mask(lang)
+    if want == 0u32 { return 0i32 }
+    let .Ok(units) = ml_mb_to_unicode_bytes(cp, data) else { return 0i32 }
+    let matched: u64 = 0u64
+    let total: u64 = 0u64
+    let i: u64 = 0u64
+    while i < units.len() {
+        let u = units[i].to_u32()
+        i += 1u64
+        let c = if u >= 0xD800u32 && u <= 0xDBFFu32 && i < units.len() {
+            let lo = units[i].to_u32()
+            if lo >= 0xDC00u32 && lo <= 0xDFFFu32 {
+                i += 1u64
+                0x10000u32 + ((u - 0xD800u32) << 10u32) + (lo - 0xDC00u32)
+            } else { continue }
+        } else if u >= 0xD800u32 && u <= 0xDFFFu32 {
+            continue
+        } else { u }
+        let sm = ml_char_script_mask(c)
+        let alpha = match TextUi2Host.icu_char_type(c) {
+            .Some(cat) => (cat >= 1i32 && cat <= 5i32) || cat == 10i32
+            .None => sm != 0u32
+        }
+        if alpha {
+            total += 1u64
+            if (sm & want) != 0u32 { matched += 1u64 }
+        }
+    }
+    if total == 0u64 { 0i32 } else { ((100u64 * matched) / total).to_i32() }
+}
+
 priv fn ml_detect_encoding_bytes(data: [u8], flags: u32, pref: u32, cap: u64) -> Result<Vec<MlDetectRec>, i32> needs { TextUi2Host } {
     if data.is_empty() { return .Ok(Vec.new()) }
     if data.len() >= 4u64 {
@@ -1129,7 +1286,13 @@ priv fn ml_detect_encoding_bytes(data: [u8], flags: u32, pref: u32, cap: u64) ->
         } else {
             match TextUi2Host.nls_resolve_locale_tag(lang_s) { .Some(l) => l & 0x3FFu32, .None => 0u32 }
         }
-        let cov = if prim == 0u32 { 0i32 } else { matches[i].coverage }
+        let cov = if prim == 0u32 {
+            0i32
+        } else if matches[i].coverage != 0i32 {
+            matches[i].coverage
+        } else {
+            ml_doc_coverage(cp, data, lang_s)
+        }
         cands.push(MlDetectRec { lang_id: prim, cp, doc_pct: cov, conf: matches[i].confidence, hint_miss: (flags & kind) == 0u32 })
     }
     // Stable two-pass partition: matching hints first, then misses.

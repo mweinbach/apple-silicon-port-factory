@@ -236,12 +236,675 @@ priv fn op_dfshim_forward_unlocked(
     .Handled(hr_to_rax((ret & 0xFFFF_FFFFu64).to_u32().cast_signed()))
 }
 
+// ---------------------------------------------------------------------------
+// Unlocked helpers for re-entrant `IStateManager` & `IEnumSTORE_ASSEMBLY_FILE`
+// ---------------------------------------------------------------------------
+
+priv fn ul_take_scratch(bytes: u64) -> Option<u64> needs { port_guest_mem.GuestMemSys, MscorwksCoreStateLease } {
+    let .Some(st) = MscorwksCoreStateLease.take() else { return .None }
+    let va = scratch_alloc(mut st, bytes)
+    MscorwksCoreStateLease.put(move st)
+    va
+}
+
+priv fn ul_free_scratch(va: u64) needs { port_guest_mem.GuestMemSys, MscorwksCoreStateLease } {
+    if va == 0u64 { return }
+    let .Some(st) = MscorwksCoreStateLease.take() else { return }
+    scratch_free(mut st, va)
+    MscorwksCoreStateLease.put(move st)
+}
+
+priv fn ul_take_wide_z(text: str) -> Option<u64> needs { port_guest_mem.GuestMemSys, MscorwksCoreStateLease } {
+    let .Some(st) = MscorwksCoreStateLease.take() else { return .None }
+    let va = scratch_wide_z(mut st, text)
+    MscorwksCoreStateLease.put(move st)
+    va
+}
+
+priv fn ul_writable_guest(addr: u64, len: u64) -> Option<bool> needs { port_guest_mem.GuestMemSys, MscorwksCoreHost, MscorwksCoreStateLease } {
+    let .Some(st) = MscorwksCoreStateLease.take() else { return .None }
+    let ok = !st.destroyed && writable_guest(st, addr, len)
+    MscorwksCoreStateLease.put(move st)
+    .Some(ok)
+}
+
+priv fn ul_writable_out_ptr(addr: u64) -> Option<bool> needs { port_guest_mem.GuestMemSys, MscorwksCoreHost, MscorwksCoreStateLease } {
+    let .Some(st) = MscorwksCoreStateLease.take() else { return .None }
+    let ok = !st.destroyed && writable_out_ptr(st, addr)
+    MscorwksCoreStateLease.put(move st)
+    .Some(ok)
+}
+
+priv fn ul_lookup_com_id(this_va: u64, kind: u32) -> Result<Option<u32>, ()> needs { MscorwksCoreStateLease } {
+    let .Some(st) = MscorwksCoreStateLease.take() else { return .Err(()) }
+    let out: Option<u32> = if st.destroyed {
+        .None
+    } else {
+        match lookup_com(st, this_va, kind) {
+            .Some(e) => .Some(e.id)
+            .None => .None
+        }
+    }
+    MscorwksCoreStateLease.put(move st)
+    .Ok(out)
+}
+
+priv fn ul_alloc_cotask_wide(text: str) -> Result<(u64, u64), i32> needs { port_guest_mem.GuestMemSys, MscorwksCoreHost, MscorwksCoreStateLease } {
+    let raw = win32_rt_base.utf8_to_utf16le_z(text)
+    let len = raw.len()
+    let alloc_n = if len == 0u64 { 1u64 } else { len }
+    let ptr = match MscorwksCoreHost.co_task_mem_alloc(len) {
+        .Handled(p) => if p == 0u64 { return .Err(E_OUTOFMEMORY) } else { p }
+        .Unavailable => {
+            let .Some(st) = MscorwksCoreStateLease.take() else { return .Err(E_FAIL) }
+            if st.destroyed {
+                MscorwksCoreStateLease.put(move st)
+                return .Err(E_OUTOFMEMORY)
+            }
+            let .Ok(p) = (try st.heap.alloc(0u32, alloc_n)) else {
+                MscorwksCoreStateLease.put(move st)
+                return .Err(E_OUTOFMEMORY)
+            }
+            st.local_cotask_allocs.insert(p, len)
+            MscorwksCoreStateLease.put(move st)
+            p
+        }
+    }
+    if !guest_write_slice(ptr, raw.view_of()) {
+        ul_free_cotask_ptr(ptr)
+        return .Err(E_POINTER)
+    }
+    .Ok((ptr, len))
+}
+
+priv fn ul_free_cotask_ptr(ptr: u64) needs { port_guest_mem.GuestMemSys, MscorwksCoreHost, MscorwksCoreStateLease } {
+    if ptr == 0u64 { return }
+    if MscorwksCoreHost.co_task_mem_free(ptr) { return }
+    let .Some(st) = MscorwksCoreStateLease.take() else { return }
+    if st.local_cotask_allocs.remove(ptr).is_some() && !st.destroyed {
+        let _ = (try st.heap.free(ptr)).is_ok()
+    }
+    MscorwksCoreStateLease.put(move st)
+}
+
+priv fn ul_take_cotask_string(raw: u64, max_units: u64) -> Result<str, i32> needs { port_guest_mem.GuestMemSys, MscorwksCoreHost, MscorwksCoreStateLease } {
+    let ext_opt: Option<u64> = match MscorwksCoreHost.co_task_mem_extent(raw) {
+        .Some(n) => .Some(n)
+        .None => {
+            let .Some(st) = MscorwksCoreStateLease.take() else { return .Err(E_FAIL) }
+            let n = st.local_cotask_allocs.lookup(raw)
+            MscorwksCoreStateLease.put(move st)
+            n
+        }
+    }
+    let .Some(ext) = ext_opt else { return .Err(E_POINTER) }
+    let lim = std.num.min(max_units, ext / 2u64)
+    let res = read_guest_wide_lossy_checked(raw, lim)
+    ul_free_cotask_ptr(raw)
+    match res {
+        .Ok(s) => .Ok(move s)
+        .Err(_) => .Err(E_POINTER)
+    }
+}
+
+priv fn ul_call_fn(fn_va: u64, full_args: [u64]) -> Option<u64> needs { port_guest_mem.GuestMemSys, MscorwksCoreHost, MscorwksCoreStateLease } {
+    if decode_vtable_va(fn_va) is .Some(target) {
+        let a0 = if full_args.len() > 0u64 { full_args[0u64] } else { 0u64 }
+        let a1 = if full_args.len() > 1u64 { full_args[1u64] } else { 0u64 }
+        let a2 = if full_args.len() > 2u64 { full_args[2u64] } else { 0u64 }
+        let a3 = if full_args.len() > 3u64 { full_args[3u64] } else { 0u64 }
+        let stack_va: u64 = 0u64
+        if full_args.len() > 4u64 {
+            let extra = full_args.len() - 4u64
+            let .Some(sva) = ul_take_scratch(extra * 8u64) else { return .None }
+            for i in 0u64..extra {
+                let _ = guest_wr_u64(sva + i * 8u64, full_args[4u64 + i])
+            }
+            stack_va = sva
+        }
+        let .Some(st) = MscorwksCoreStateLease.take() else {
+            ul_free_scratch(stack_va)
+            return .None
+        }
+        let res = dispatch_com_vtable(mut st, target.iface, target.slot, Win64Args.from_regs(a0, a1, a2, a3, stack_va))
+        MscorwksCoreStateLease.put(move st)
+        ul_free_scratch(stack_va)
+        return .Some(res)
+    }
+    MscorwksCoreHost.call_guest(fn_va, full_args)
+}
+
+priv fn ul_com_release(obj: u64) needs { port_guest_mem.GuestMemSys, MscorwksCoreHost, MscorwksCoreStateLease } {
+    if obj == 0u64 { return }
+    let .Ok(fn_va) = validated_com_method(obj, 2u32) else { return }
+    let _ = ul_call_fn(fn_va, [obj])
+}
+
+priv fn ul_com_qi(obj: u64, iid: port_bytes.Guid) -> Result<u64, i32> needs { port_guest_mem.GuestMemSys, MscorwksCoreHost, MscorwksCoreStateLease } {
+    if obj == 0u64 { return .Err(E_POINTER) }
+    let .Ok(qi_va) = validated_com_method(obj, 0u32) else { return .Err(E_POINTER) }
+    let .Some(buf) = ul_take_scratch(24u64) else { return .Err(E_OUTOFMEMORY) }
+    let _ = write_guid(buf, iid)
+    let _ = guest_wr_u64(buf + 16u64, 0u64)
+    let res = ul_call_fn(qi_va, [obj, buf, buf + 16u64])
+    let out = guest_rd_u64(buf + 16u64) ?? 0u64
+    ul_free_scratch(buf)
+    let .Some(raw_hr) = res else { return .Err(E_POINTER) }
+    let hr = (raw_hr & 0xFFFF_FFFFu64).to_u32().cast_signed()
+    if hr < 0i32 { return .Err(hr) }
+    if out == 0u64 { return .Err(E_NOINTERFACE) }
+    if validated_com_method(out, 2u32).is_err() { return .Err(E_POINTER) }
+    .Ok(out)
+}
+
+priv fn ul_read_identity_com(obj: u64) -> Result<SmIdentity, i32> needs { port_guest_mem.GuestMemSys, MscorwksCoreHost, MscorwksCoreStateLease } {
+    let iface = match ul_com_qi(obj, IID_IDEFINITION_IDENTITY) { .Ok(p) => p, .Err(hr) => return .Err(hr) }
+    let res = ul_read_identity_iface(iface)
+    ul_com_release(iface)
+    res
+}
+
+priv fn ul_read_identity_iface(iface: u64) -> Result<SmIdentity, i32> needs { port_guest_mem.GuestMemSys, MscorwksCoreHost, MscorwksCoreStateLease } {
+    let .Ok(enum_fn) = validated_com_method(iface, 5u32) else { return .Err(E_POINTER) }
+    let .Some(sc) = ul_take_scratch(40u64) else { return .Err(E_OUTOFMEMORY) }
+    let hr = match ul_call_fn(enum_fn, [iface, sc]) {
+        .Some(r) => (r & 0xFFFF_FFFFu64).to_u32().cast_signed()
+        .None => { ul_free_scratch(sc); return .Err(E_POINTER) }
+    }
+    let enum_raw = guest_rd_u64(sc) ?? 0u64
+    if hr >= 0i32 {
+        if enum_raw == 0u64 { ul_free_scratch(sc); return .Err(E_INVALIDARG) }
+        if validated_com_method(enum_raw, 2u32).is_err() { ul_free_scratch(sc); return .Err(E_POINTER) }
+        let enum_if = match ul_com_qi(enum_raw, IID_IENUM_IDENTITY_ATTRIBUTE) {
+            .Ok(p) => p
+            .Err(h) => { ul_com_release(enum_raw); ul_free_scratch(sc); return .Err(h) }
+        }
+        let snap = SmIdentity.new()
+        let out_hr = S_OK
+        for i in 0u64..(SM_MAX_ATTRS + 1u64) {
+            let .Ok(next_fn) = validated_com_method(enum_if, 3u32) else { out_hr = E_POINTER; break }
+            let _ = (try port_guest_mem.zero(sc, 32u64)).is_ok()
+            let nhr = match ul_call_fn(next_fn, [enum_if, 1u64, sc, sc + 24u64]) {
+                .Some(r) => (r & 0xFFFF_FFFFu64).to_u32().cast_signed()
+                .None => { out_hr = E_POINTER; break }
+            }
+            if nhr < 0i32 { out_hr = nhr; break }
+            let fetched = guest_rd_u64(sc + 24u64) ?? 0u64
+            if fetched == 0u64 { break }
+            if i == SM_MAX_ATTRS || fetched != 1u64 { out_hr = E_INVALIDARG; break }
+            let p_ns = guest_rd_u64(sc) ?? 0u64
+            let p_nm = guest_rd_u64(sc + 8u64) ?? 0u64
+            let p_val = guest_rd_u64(sc + 16u64) ?? 0u64
+            let ns = if p_ns == 0u64 { "" } else {
+                match read_guest_wide_lossy_checked(p_ns, SM_MAX_STR_CHARS) { .Ok(s) => move s, .Err(_) => { out_hr = E_POINTER; break } }
+            }
+            if p_nm == 0u64 { out_hr = E_INVALIDARG; break }
+            let nm = match read_guest_wide_lossy_checked(p_nm, SM_MAX_STR_CHARS) { .Ok(s) => move s, .Err(_) => { out_hr = E_POINTER; break } }
+            let val = if p_val == 0u64 { "" } else {
+                match read_guest_wide_lossy_checked(p_val, SM_MAX_STR_CHARS) { .Ok(s) => move s, .Err(_) => { out_hr = E_POINTER; break } }
+            }
+            if nm.is_empty() || snap.contains(ns, ascii_lower(nm)) { out_hr = E_INVALIDARG; break }
+            snap.insert(ns, nm, val)
+            if nhr == S_FALSE { break }
+        }
+        ul_com_release(enum_if)
+        ul_com_release(enum_raw)
+        ul_free_scratch(sc)
+        if out_hr < 0i32 { return .Err(out_hr) }
+        return .Ok(move snap)
+    }
+    if hr != E_NOTIMPL { ul_free_scratch(sc); return .Err(hr) }
+    let snap = SmIdentity.new()
+    let known = ["Name", "Version", "Culture", "Language", "PublicKeyToken", "ProcessorArchitecture", "Type", "VersionScope"]
+    for i in 0u64..known.len() {
+        let .Ok(get_fn) = validated_com_method(iface, 3u32) else { ul_free_scratch(sc); return .Err(E_POINTER) }
+        let .Some(nw) = ul_take_wide_z(known[i]) else { ul_free_scratch(sc); return .Err(E_OUTOFMEMORY) }
+        let _ = guest_wr_u64(sc, 0u64)
+        let ghr = match ul_call_fn(get_fn, [iface, 0u64, nw, sc]) {
+            .Some(r) => (r & 0xFFFF_FFFFu64).to_u32().cast_signed()
+            .None => { ul_free_scratch(nw); ul_free_scratch(sc); return .Err(E_POINTER) }
+        }
+        let out_w = guest_rd_u64(sc) ?? 0u64
+        ul_free_scratch(nw)
+        if ghr < 0i32 { ul_free_scratch(sc); return .Err(ghr) }
+        if out_w != 0u64 {
+            match ul_take_cotask_string(out_w, SM_MAX_STR_CHARS) {
+                .Ok(v) => { if !v.is_empty() { snap.insert("", known[i], v) } }
+                .Err(h) => { ul_free_scratch(sc); return .Err(h) }
+            }
+        }
+    }
+    ul_free_scratch(sc)
+    .Ok(move snap)
+}
+
+priv fn ul_read_opt_cotask(iface: u64, slot: u32) -> Result<Option<str>, i32> needs { port_guest_mem.GuestMemSys, MscorwksCoreHost, MscorwksCoreStateLease } {
+    let .Ok(getter) = validated_com_method(iface, slot) else { return .Err(E_POINTER) }
+    let .Some(sc) = ul_take_scratch(8u64) else { return .Err(E_OUTOFMEMORY) }
+    let hr = match ul_call_fn(getter, [iface, sc]) {
+        .Some(r) => (r & 0xFFFF_FFFFu64).to_u32().cast_signed()
+        .None => { ul_free_scratch(sc); return .Err(E_POINTER) }
+    }
+    let out_w = guest_rd_u64(sc) ?? 0u64
+    ul_free_scratch(sc)
+    if hr < 0i32 { return if hr == E_NOTIMPL { .Ok(.None) } else { .Err(hr) } }
+    if out_w == 0u64 { return .Ok(.None) }
+    match ul_take_cotask_string(out_w, SM_MAX_STR_CHARS) {
+        .Ok(v) => .Ok(if v.is_empty() { .None } else { .Some(move v) })
+        .Err(h) => .Err(h)
+    }
+}
+
+priv fn ul_read_def_app_id_com(obj: u64) -> Result<SmAppId, i32> needs { port_guest_mem.GuestMemSys, MscorwksCoreHost, MscorwksCoreStateLease } {
+    let app = match ul_com_qi(obj, IID_IDEFINITION_APPID) { .Ok(p) => p, .Err(hr) => return .Err(hr) }
+    let sub_id = match ul_read_opt_cotask(app, 3u32) { .Ok(v) => move v, .Err(hr) => { ul_com_release(app); return .Err(hr) } }
+    let codebase = match ul_read_opt_cotask(app, 5u32) { .Ok(v) => move v, .Err(hr) => { ul_com_release(app); return .Err(hr) } }
+    let .Ok(enum_fn) = validated_com_method(app, 7u32) else { ul_com_release(app); return .Err(E_POINTER) }
+    let .Some(sc) = ul_take_scratch(16u64) else { ul_com_release(app); return .Err(E_OUTOFMEMORY) }
+    let hr = match ul_call_fn(enum_fn, [app, sc]) {
+        .Some(r) => (r & 0xFFFF_FFFFu64).to_u32().cast_signed()
+        .None => { ul_free_scratch(sc); ul_com_release(app); return .Err(E_POINTER) }
+    }
+    let enum_raw = guest_rd_u64(sc) ?? 0u64
+    if hr < 0i32 { ul_free_scratch(sc); ul_com_release(app); return .Err(hr) }
+    let comps: Vec<SmIdentity> = []
+    if enum_raw != 0u64 {
+        if validated_com_method(enum_raw, 2u32).is_err() { ul_free_scratch(sc); ul_com_release(app); return .Err(E_POINTER) }
+        let enum_if = match ul_com_qi(enum_raw, IID_IENUM_DEFINITION_IDENTITY) {
+            .Ok(p) => p
+            .Err(h) => { ul_com_release(enum_raw); ul_free_scratch(sc); ul_com_release(app); return .Err(h) }
+        }
+        let out_hr = S_OK
+        for i in 0u64..(SM_MAX_APP_PATH + 1u64) {
+            let .Ok(next_fn) = validated_com_method(enum_if, 3u32) else { out_hr = E_POINTER; break }
+            let _ = guest_wr_u64(sc, 0u64)
+            let _ = guest_wr_u64(sc + 8u64, 0u64)
+            let nhr = match ul_call_fn(next_fn, [enum_if, 1u64, sc, sc + 8u64]) {
+                .Some(r) => (r & 0xFFFF_FFFFu64).to_u32().cast_signed()
+                .None => { out_hr = E_POINTER; break }
+            }
+            if nhr < 0i32 { out_hr = nhr; break }
+            let item_raw = guest_rd_u64(sc) ?? 0u64
+            let fetched = guest_rd_u64(sc + 8u64) ?? 0u64
+            if nhr == S_FALSE && fetched == 0u64 && item_raw == 0u64 { break }
+            if item_raw == 0u64 { out_hr = E_INVALIDARG; break }
+            if validated_com_method(item_raw, 2u32).is_err() { out_hr = E_POINTER; break }
+            if i == SM_MAX_APP_PATH || fetched != 1u64 { ul_com_release(item_raw); out_hr = E_INVALIDARG; break }
+            let id_res = ul_read_identity_com(item_raw)
+            ul_com_release(item_raw)
+            match id_res { .Ok(id) => comps.push(move id), .Err(h) => { out_hr = h; break } }
+            if nhr == S_FALSE { break }
+        }
+        ul_com_release(enum_if)
+        ul_com_release(enum_raw)
+        if out_hr < 0i32 { ul_free_scratch(sc); ul_com_release(app); return .Err(out_hr) }
+    }
+    ul_free_scratch(sc)
+    ul_com_release(app)
+    let snap = SmAppId { subscription_id: move sub_id, codebase: move codebase, components: move comps }
+    if snap.components.is_empty() { return .Err(E_INVALIDARG) }
+    for i in 0u64..snap.components.len() {
+        if (snap.components[i].get_null_ns("name") ?? "").is_empty() { return .Err(E_INVALIDARG) }
+    }
+    let formatted = format_sm_app_id_utf8(snap)
+    let raw_f = std.bytes.of_str(formatted)
+    let rt_ok = match parse_sm_app_id_utf8(raw_f.view_of()) {
+        .Some(p) => p.canonical_eq(snap)
+        .None => false
+    }
+    if !rt_ok { return .Err(E_NOTIMPL) }
+    .Ok(move snap)
+}
+
+priv fn sm_set_running_state_unlocked(
+    this_va: u64,
+    dw_flags: u32,
+    p_context: u64,
+    ul_state: u32,
+    pul_disp: u64,
+) -> MscorwksCoreUnlockedResult needs { port_guest_mem.GuestMemSys, MscorwksCoreHost, MscorwksCoreStateLease } {
+    let entry_id = match ul_lookup_com_id(this_va, KIND_STATE_MANAGER) {
+        .Ok(.Some(id)) => id
+        .Ok(.None) => return .Handled(hr_to_rax(E_INVALIDARG))
+        .Err(_) => return .StateUnavailable
+    }
+    let disp_w = heap_watch_none()
+    if pul_disp != 0u64 {
+        let .Some(w_ok) = ul_writable_guest(pul_disp, 4u64) else { return .StateUnavailable }
+        if !w_ok { return .Handled(hr_to_rax(E_POINTER)) }
+        disp_w = heap_watch_capture(pul_disp, 4u64)
+        if !heap_watch_live(disp_w) { return .Handled(hr_to_rax(E_POINTER)) }
+        let _ = guest_wr_u32(pul_disp, 0u32)
+    }
+    if dw_flags != 0u32 { return .Handled(hr_to_rax(E_INVALIDARG)) }
+    if p_context == 0u64 { return .Handled(hr_to_rax(E_POINTER)) }
+    if ul_state != SM_RUNNING_STATE_STARTING && ul_state != SM_RUNNING_STATE_RUNNING {
+        return .Handled(hr_to_rax(E_INVALIDARG))
+    }
+    let act = match ul_com_qi(p_context, IID_IACT_CONTEXT) { .Ok(p) => p, .Err(hr) => return .Handled(hr_to_rax(hr)) }
+    let .Ok(get_app_fn) = validated_com_method(act, 3u32) else {
+        ul_com_release(act)
+        return .Handled(hr_to_rax(E_POINTER))
+    }
+    let .Some(sc) = ul_take_scratch(8u64) else {
+        ul_com_release(act)
+        return .Handled(hr_to_rax(E_OUTOFMEMORY))
+    }
+    let ghr = match ul_call_fn(get_app_fn, [act, sc]) {
+        .Some(r) => (r & 0xFFFF_FFFFu64).to_u32().cast_signed()
+        .None => E_POINTER
+    }
+    let app_raw = guest_rd_u64(sc) ?? 0u64
+    ul_free_scratch(sc)
+    ul_com_release(act)
+    if ghr < 0i32 { return .Handled(hr_to_rax(ghr)) }
+    if app_raw == 0u64 { return .Handled(hr_to_rax(E_INVALIDARG)) }
+    if validated_com_method(app_raw, 2u32).is_err() { return .Handled(hr_to_rax(E_POINTER)) }
+    let app_res = ul_read_def_app_id_com(app_raw)
+    ul_com_release(app_raw)
+    let app = match app_res { .Ok(a) => move a, .Err(hr) => return .Handled(hr_to_rax(hr)) }
+    let app_key = match generate_def_app_id_key_form(app) { .Ok(k) => move k, .Err(hr) => return .Handled(hr_to_rax(hr)) }
+    let fam_key = match create_family_key_form(app) { .Ok(k) => move k, .Err(hr) => return .Handled(hr_to_rax(hr)) }
+    let loc_key = match create_location_group_key_form(app) { .Ok(k) => move k, .Err(hr) => return .Handled(hr_to_rax(hr)) }
+    let idg_key = match create_identity_group_key_form(app) { .Ok(k) => move k, .Err(hr) => return .Handled(hr_to_rax(hr)) }
+    let live_id = match ul_lookup_com_id(this_va, KIND_STATE_MANAGER) {
+        .Ok(.Some(id)) => id
+        .Ok(.None) => return .Handled(hr_to_rax(E_INVALIDARG))
+        .Err(_) => return .StateUnavailable
+    }
+    if live_id != entry_id { return .Handled(hr_to_rax(E_INVALIDARG)) }
+    if pul_disp != 0u64 {
+        let .Some(w_ok) = ul_writable_guest(pul_disp, 4u64) else { return .StateUnavailable }
+        if !heap_watch_live(disp_w) || !w_ok { return .Handled(hr_to_rax(E_POINTER)) }
+    }
+    let fam_paths = [
+        "$SM_REG_ROOT\\Families\\$fam_key",
+        "$SM_REG_ROOT\\Families\\$loc_key",
+        "$SM_REG_ROOT\\Families\\$idg_key",
+    ]
+    let app_path = "$SM_REG_ROOT\\Applications\\$app_key"
+    let running = ul_state == SM_RUNNING_STATE_RUNNING
+    for idx in 0u64..3u64 {
+        match MscorwksCoreHost.reg_query_value(HKEY_CURRENT_USER_ID, fam_paths[idx], "LastRunVersion") {
+            .NotFound => ()
+            .Unavailable => return .Handled(hr_to_rax(E_NOTIMPL))
+            .Err(code) => return .Handled(hr_to_rax(hresult_from_win32(code)))
+            .Found(v) => {
+                if v.reg_type != REG_BINARY || v.data.len() > SM_MAX_REG_BYTES { return .Handled(hr_to_rax(E_INTERNAL_ERROR)) }
+                let .Some(prev) = parse_sm_app_id_utf8(v.data.view_of()) else { return .Handled(hr_to_rax(E_INTERNAL_ERROR)) }
+                if running || prev.canonical_eq(app) { continue }
+                if prev.components.len() != app.components.len() { return .Handled(hr_to_rax(E_INTERNAL_ERROR)) }
+                let last_i = app.components.len() - 1u64
+                let cv_s = app.components[last_i].get_null_ns("version") ?? ""
+                let pv_s = prev.components[last_i].get_null_ns("version") ?? ""
+                if parse_four_part_version(cv_s) is .Some((_, _, cv)) {
+                    if parse_four_part_version(pv_s) is .Some((_, _, pv)) {
+                        if cv < pv { break }
+                        let has_cb = match app.codebase.clone() { .Some(s) => !s.is_empty(), .None => false }
+                        if idx != 2u64 || has_cb { return .Handled(hr_to_rax(E_NOTIMPL)) }
+                        break
+                    }
+                }
+                break
+            }
+        }
+    }
+    let disp = SM_DISP_STARTING
+    if running {
+        match MscorwksCoreHost.reg_query_value(HKEY_CURRENT_USER_ID, app_path, "HasRunBefore") {
+            .NotFound => disp = SM_DISP_RUNNING_FIRST_TIME
+            .Unavailable => return .Handled(hr_to_rax(E_NOTIMPL))
+            .Err(code) => return .Handled(hr_to_rax(hresult_from_win32(code)))
+            .Found(v) => {
+                if v.reg_type == REG_BINARY && v.data.len() == 1u64 && v.data[0u64] == 1u8 {
+                    disp = SM_DISP_RUNNING
+                } else {
+                    return .Handled(hr_to_rax(E_INTERNAL_ERROR))
+                }
+            }
+        }
+        let enc = std.bytes.of_str(format_sm_app_id_utf8(app))
+        let ops: Vec<HostRegWriteOp> = []
+        for idx in 0u64..3u64 {
+            ops.push(HostRegWriteOp { hive: HKEY_CURRENT_USER_ID, subkey: fam_paths[idx].clone(), value_name: "LastRunVersion", reg_type: REG_BINARY, data: enc.clone(), create_if_missing_only: false })
+        }
+        ops.push(HostRegWriteOp { hive: HKEY_CURRENT_USER_ID, subkey: app_path, value_name: "HasRunBefore", reg_type: REG_BINARY, data: [1u8], create_if_missing_only: false })
+        match MscorwksCoreHost.reg_commit_batch(ops.view_of()) {
+            .Handled(0u32) => ()
+            .Handled(code) => return .Handled(hr_to_rax(hresult_from_win32(code)))
+            .Unavailable => return .Handled(hr_to_rax(E_NOTIMPL))
+        }
+    }
+    if pul_disp != 0u64 {
+        let .Some(w_ok) = ul_writable_guest(pul_disp, 4u64) else { return .StateUnavailable }
+        if !heap_watch_live(disp_w) || !w_ok || !guest_wr_u32(pul_disp, disp) {
+            return .Handled(hr_to_rax(E_POINTER))
+        }
+    }
+    .Handled(hr_to_rax(S_OK))
+}
+
+priv fn sm_get_fs_location_unlocked(
+    this_va: u64,
+    dw_flags: u32,
+    p_app_id: u64,
+    p_component: u64,
+    p_coords: u64,
+    ppsz_path: u64,
+) -> MscorwksCoreUnlockedResult needs { port_guest_mem.GuestMemSys, MscorwksCoreHost, MscorwksCoreStateLease } {
+    let entry_id = match ul_lookup_com_id(this_va, KIND_STATE_MANAGER) {
+        .Ok(.Some(id)) => id
+        .Ok(.None) => return .Handled(hr_to_rax(E_INVALIDARG))
+        .Err(_) => return .StateUnavailable
+    }
+    let .Some(w_ok) = ul_writable_out_ptr(ppsz_path) else { return .StateUnavailable }
+    if !w_ok { return .Handled(hr_to_rax(E_POINTER)) }
+    let path_w = heap_watch_capture(ppsz_path, 8u64)
+    if !heap_watch_live(path_w) { return .Handled(hr_to_rax(E_POINTER)) }
+    let _ = guest_wr_u64(ppsz_path, 0u64)
+    if dw_flags != 0u32 { return .Handled(hr_to_rax(E_INVALIDARG)) }
+    if p_app_id == 0u64 { return .Handled(hr_to_rax(E_POINTER)) }
+    if p_coords != 0u64 { return .Handled(hr_to_rax(E_NOTIMPL)) }
+    let app = match ul_read_def_app_id_com(p_app_id) { .Ok(a) => move a, .Err(hr) => return .Handled(hr_to_rax(hr)) }
+    if p_component != 0u64 {
+        let comp = match ul_com_qi(p_component, IID_IDEFINITION_IDENTITY) { .Ok(p) => p, .Err(hr) => return .Handled(hr_to_rax(hr)) }
+        ul_com_release(comp)
+        return .Handled(hr_to_rax(E_NOTIMPL))
+    }
+    let key_form = match generate_def_app_id_key_form(app) { .Ok(k) => move k, .Err(hr) => return .Handled(hr_to_rax(hr)) }
+    let live_id = match ul_lookup_com_id(this_va, KIND_STATE_MANAGER) {
+        .Ok(.Some(id)) => id
+        .Ok(.None) => return .Handled(hr_to_rax(E_INVALIDARG))
+        .Err(_) => return .StateUnavailable
+    }
+    if live_id != entry_id { return .Handled(hr_to_rax(E_INVALIDARG)) }
+    let .Some(w_ok2) = ul_writable_out_ptr(ppsz_path) else { return .StateUnavailable }
+    if !heap_watch_live(path_w) || !w_ok2 { return .Handled(hr_to_rax(E_POINTER)) }
+    let local_app = match sm_resolve_local_app_data() { .Ok(p) => move p, .Err(hr) => return .Handled(hr_to_rax(hr)) }
+    let rand_str = ""
+    let need_commit = false
+    match MscorwksCoreHost.reg_query_value(HKEY_CURRENT_USER_ID, SM_REG_ROOT, "StateStore_RandomString") {
+        .Found(v) => {
+            if v.reg_type != REG_SZ || v.data.len() > 130u64 { return .Handled(hr_to_rax(E_INTERNAL_ERROR)) }
+            let .Some(s) = decode_utf16le_z_strict(v.data.view_of()) else { return .Handled(hr_to_rax(E_INTERNAL_ERROR)) }
+            rand_str = move s
+        }
+        .NotFound => {
+            let .Some(bytes) = MscorwksCoreHost.random_u8_15() else { return .Handled(hr_to_rax(E_NOTIMPL)) }
+            rand_str = encode_retail_base32(bytes)
+            need_commit = true
+        }
+        .Err(code) => return .Handled(hr_to_rax(hresult_from_win32(code)))
+        .Unavailable => return .Handled(hr_to_rax(E_NOTIMPL))
+    }
+    let (r1, r2) = match format_random_path_elements(rand_str) { .Ok(p) => move p, .Err(hr) => return .Handled(hr_to_rax(hr)) }
+    if need_commit {
+        let raw_z = win32_rt_base.utf8_to_utf16le_z(rand_str)
+        let op = HostRegWriteOp { hive: HKEY_CURRENT_USER_ID, subkey: SM_REG_ROOT, value_name: "StateStore_RandomString", reg_type: REG_SZ, data: move raw_z, create_if_missing_only: true }
+        match MscorwksCoreHost.reg_commit_batch([move op]) {
+            .Handled(0u32) => ()
+            .Handled(code) => return .Handled(hr_to_rax(hresult_from_win32(code)))
+            .Unavailable => return .Handled(hr_to_rax(E_NOTIMPL))
+        }
+    }
+    let full = "$local_app\\Apps\\2.0\\Data\\$r1\\$r2\\$key_form\\Data"
+    let (ptr, byte_len) = match ul_alloc_cotask_wide(full) { .Ok(v) => v, .Err(hr) => return .Handled(hr_to_rax(hr)) }
+    let w_ok3 = ul_writable_out_ptr(ppsz_path) ?? false
+    if spans_overlap(ptr, byte_len, ppsz_path, 8u64) || !heap_watch_live(path_w) || !w_ok3 || !guest_wr_u64(ppsz_path, ptr) {
+        ul_free_cotask_ptr(ptr)
+        return .Handled(hr_to_rax(E_POINTER))
+    }
+    .Handled(hr_to_rax(S_OK))
+}
+
+priv fn enum_store_file_next_unlocked(
+    this_va: u64,
+    celt_u32: u32,
+    rgelt: u64,
+    pfetched: u64,
+) -> MscorwksCoreUnlockedResult needs { port_guest_mem.GuestMemSys, MscorwksCoreHost, MscorwksCoreStateLease } {
+    let entry_id = match ul_lookup_com_id(this_va, KIND_ENUM_STORE_FILE) {
+        .Ok(.Some(id)) => id
+        .Ok(.None) => return .Handled(hr_to_rax(E_INVALIDARG))
+        .Err(_) => return .StateUnavailable
+    }
+    let celt = celt_u32.to_u64()
+    let .Some(pf_ok) = ul_writable_guest(pfetched, 4u64) else { return .StateUnavailable }
+    if pfetched == 0u64 || !pf_ok { return .Handled(hr_to_rax(E_POINTER)) }
+    let pf_w = heap_watch_capture(pfetched, 4u64)
+    if !heap_watch_live(pf_w) { return .Handled(hr_to_rax(E_POINTER)) }
+    let _ = guest_wr_u32(pfetched, 0u32)
+    if celt > 0u64 && rgelt == 0u64 { return .Handled(hr_to_rax(E_INVALIDARG)) }
+    let .Some(out_b) = checked_mul64(celt, 24u64) else { return .Handled(hr_to_rax(E_INVALIDARG)) }
+    if celt == 0u64 { return .Handled(hr_to_rax(S_OK)) }
+    let .Some(rg_ok) = ul_writable_guest(rgelt, out_b) else { return .StateUnavailable }
+    if !rg_ok { return .Handled(hr_to_rax(E_POINTER)) }
+    if spans_overlap(rgelt, out_b, pfetched, 4u64) { return .Handled(hr_to_rax(E_INVALIDARG)) }
+    let rg_w = heap_watch_capture(rgelt, out_b)
+    if !heap_watch_live(rg_w) { return .Handled(hr_to_rax(E_POINTER)) }
+
+    for _attempt in 0u64..16u64 {
+        let .Some(st0) = MscorwksCoreStateLease.take() else { return .StateUnavailable }
+        let start: u64 = 0u64
+        let snap: Vec<(str, bool)> = []
+        let alive = false
+        if !st0.destroyed {
+            if lookup_com(st0, this_va, KIND_ENUM_STORE_FILE) is .Some(live0) {
+                if live0.id == entry_id {
+                    if st0.enum_store_files.get_view(entry_id) is .Some(obj0) {
+                        alive = true
+                        start = std.num.min(obj0.pos, obj0.items.len())
+                        let take = std.num.min(celt, obj0.items.len() - start)
+                        for i in 0u64..take {
+                            snap.push((obj0.items[start + i].name.clone(), obj0.items[start + i].present))
+                        }
+                    }
+                }
+            }
+        }
+        MscorwksCoreStateLease.put(move st0)
+        if !alive { return .Handled(hr_to_rax(E_INVALIDARG)) }
+        if snap.is_empty() {
+            let ok_now = ul_writable_guest(pfetched, 4u64) ?? false
+            if !heap_watch_live(pf_w) || !ok_now || !guest_wr_u32(pfetched, 0u32) {
+                return .Handled(hr_to_rax(E_POINTER))
+            }
+            return .Handled(hr_to_rax(S_FALSE))
+        }
+        let allocs: Vec<(u64, u64, bool)> = []
+        let alloc_err: Option<i32> = .None
+        for i in 0u64..snap.len() {
+            match ul_alloc_cotask_wide(snap[i].0) {
+                .Ok((w, bl)) => {
+                    let bad = spans_overlap(w, bl, rgelt, out_b) || spans_overlap(w, bl, pfetched, 4u64)
+                    if bad {
+                        ul_free_cotask_ptr(w)
+                        alloc_err = .Some(E_POINTER)
+                        break
+                    }
+                    allocs.push((w, bl, snap[i].1))
+                }
+                .Err(hr) => {
+                    alloc_err = .Some(hr)
+                    break
+                }
+            }
+        }
+        if alloc_err is .Some(hr) {
+            for j in 0u64..allocs.len() { ul_free_cotask_ptr(allocs[j].0) }
+            return .Handled(hr_to_rax(hr))
+        }
+        let .Some(st1) = MscorwksCoreStateLease.take() else {
+            for j in 0u64..allocs.len() { ul_free_cotask_ptr(allocs[j].0) }
+            return .StateUnavailable
+        }
+        let outcome: i32 = 0i32 // 0 = retry, 1 = S_OK, 2 = S_FALSE, <0 = error hr
+        if st1.destroyed {
+            outcome = E_INVALIDARG
+        } else if lookup_com(st1, this_va, KIND_ENUM_STORE_FILE) is .Some(live1) {
+            if live1.id != entry_id {
+                outcome = E_INVALIDARG
+            } else if st1.enum_store_files.remove(entry_id) is .Some(obj1) {
+                let cur = std.num.min(obj1.pos, obj1.items.len())
+                if cur != start {
+                    st1.enum_store_files.insert(entry_id, move obj1)
+                    outcome = 0i32
+                } else if !heap_watch_live(rg_w) || !heap_watch_live(pf_w)
+                    || !writable_guest(st1, rgelt, out_b) || !writable_guest(st1, pfetched, 4u64)
+                {
+                    st1.enum_store_files.insert(entry_id, move obj1)
+                    outcome = E_POINTER
+                } else {
+                    for i in 0u64..allocs.len() {
+                        let dst = rgelt + i * 24u64
+                        let _ = guest_wr_u32(dst, 24u32)
+                        let _ = guest_wr_u32(dst + 4u64, 0u32)
+                        let _ = guest_wr_u64(dst + 8u64, allocs[i].0)
+                        let _ = guest_wr_u32(dst + 16u64, if allocs[i].2 { ST_FILE_STATUS_PRESENT } else { 0u32 })
+                        let _ = guest_wr_u32(dst + 20u64, 0u32)
+                    }
+                    let _ = guest_wr_u32(pfetched, allocs.len().to_u32())
+                    obj1.pos = start + allocs.len()
+                    st1.enum_store_files.insert(entry_id, move obj1)
+                    outcome = if allocs.len() == celt { 1i32 } else { 2i32 }
+                }
+            } else {
+                outcome = E_INVALIDARG
+            }
+        } else {
+            outcome = E_INVALIDARG
+        }
+        MscorwksCoreStateLease.put(move st1)
+        if outcome == 1i32 { return .Handled(hr_to_rax(S_OK)) }
+        if outcome == 2i32 { return .Handled(hr_to_rax(S_FALSE)) }
+        for j in 0u64..allocs.len() { ul_free_cotask_ptr(allocs[j].0) }
+        if outcome < 0i32 { return .Handled(hr_to_rax(outcome)) }
+    }
+    .Handled(hr_to_rax(E_FAIL))
+}
+
 /// Dispatch re-entrant `mscorwks.dll` ClickOnce forwarding exports (`15`
-/// `GetUserStateManager`, `17` `GetUserStore`) without holding
-/// `MscorwksCoreState` across guest DLL init or forwarding calls.
+/// `GetUserStateManager`, `17` `GetUserStore`) and re-entrant COM slots
+/// (`IStateManager::{SetApplicationRunningState,GetApplicationStateFilesystemLocation}`,
+/// `IEnumSTORE_ASSEMBLY_FILE::Next`) without holding `MscorwksCoreState`
+/// across guest callbacks or `IMallocSpy` hooks.
 pub fn try_dispatch_unlocked(va: u64, a: Win64Args) -> MscorwksCoreUnlockedResult needs {
     port_guest_mem.GuestMemSys, MscorwksCoreHost, MscorwksCoreStateLease
 } {
+    if decode_vtable_va(va) is .Some(vt) {
+        if vt.iface == VT_STATE_MANAGER {
+            if vt.slot == 4u32 {
+                return sm_set_running_state_unlocked(a.rcx, a.u32(1u64), a.r8, a.u32(3u64), a.arg(4u64))
+            }
+            if vt.slot == 5u32 {
+                return sm_get_fs_location_unlocked(a.rcx, a.u32(1u64), a.r8, a.r9, a.arg(4u64), a.arg(5u64))
+            }
+        }
+        if vt.iface == VT_ENUM_STORE_ASSEMBLY_FILE && vt.slot == 3u32 {
+            return enum_store_file_next_unlocked(a.rcx, a.u32(1u64), a.r8, a.r9)
+        }
+        return .Fallback
+    }
     let .Some(id) = export_id_from_va(DISPATCH_BASE, DISPATCH_STRIDE, va) else {
         return .Fallback
     }

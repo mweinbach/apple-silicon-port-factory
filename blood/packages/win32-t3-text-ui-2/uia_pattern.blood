@@ -402,12 +402,21 @@ priv fn uia_pat_floating(mut st: TextUi2State, handle: u64, kind: i32, slot: u64
 priv fn uia_adapt_vector(st: TextUi2State, arr: u64, requested: u16) -> Result<u64, i32> needs { port_guest_mem.GuestMemSys, TextUi2Host } {
     if arr == 0u64 { return .Ok(0u64) }
     let desc = wrap_sub_u64(arr, 16u64)
-    if TextUi2Host.heap_block_size(desc) != .Some(48u64)
-        || !guest_writable(desc, 48u64)
+    if !guest_writable(desc, 48u64)
         || (guest_rd_u16(arr) ?? 0u16) != 1u16
         || (guest_rd_u32(arr + 8u64) ?? 1u32) != 0u32
     {
         return .Err(win32_abi_core.E_INVALIDARG)
+    }
+    let heap_owned = TextUi2Host.heap_block_size(desc) == .Some(48u64)
+    if !heap_owned {
+        let .Some(accessed) = TextUi2Host.safe_array_access_data(arr) else {
+            return .Err(win32_abi_core.E_INVALIDARG)
+        }
+        let uhr = TextUi2Host.safe_array_unaccess_data(arr)
+        if uhr < 0i32 || accessed != (guest_rd_u64(arr + 16u64) ?? 0u64) {
+            return .Err(win32_abi_core.E_INVALIDARG)
+        }
     }
     let .Some(vt) = TextUi2Host.safe_array_get_vartype(arr) else { return .Err(win32_abi_core.E_INVALIDARG) }
     let sz = (guest_rd_u32(arr + 4u64) ?? 0u32).to_u64()
@@ -417,7 +426,7 @@ priv fn uia_adapt_vector(st: TextUi2State, arr: u64, requested: u16) -> Result<u
     let flags = guest_rd_u16(arr + 2u64) ?? 0u16
     let .Some(bytes) = checked_mul_u64(sz, count) else { return .Err(win32_abi_core.E_INVALIDARG) }
     if (bytes == 0u64 && data != 0u64)
-        || (bytes != 0u64 && (TextUi2Host.heap_block_size(data) != .Some(bytes) || !guest_writable(data, bytes)))
+        || (bytes != 0u64 && ((heap_owned && TextUi2Host.heap_block_size(data) != .Some(bytes)) || !guest_writable(data, bytes)))
     {
         return .Err(win32_abi_core.E_INVALIDARG)
     }

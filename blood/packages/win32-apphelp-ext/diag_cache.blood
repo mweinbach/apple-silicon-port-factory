@@ -166,26 +166,59 @@ priv fn format_counted_unicode_or_ansi(va: u64, wide: bool) -> str needs { port_
     if wide { utf16le_bytes_to_str_z(raw.view_of()) } else { std.text.from_utf8_lossy(raw.view_of()) }
 }
 
+priv fn push_lim(mut out: std.bytes.Bytes, s: str, limit: u64) {
+    for i in 0u64..s.len() {
+        if out.len() >= limit { return }
+        let b = s.byte(i)
+        out.push_byte(if b == 0u8 { ' ' } else { b })
+    }
+}
+
+priv fn push_lim_byte(mut out: std.bytes.Bytes, b: u8, limit: u64) {
+    if out.len() < limit {
+        out.push_byte(if b == 0u8 { ' ' } else { b })
+    }
+}
+
+priv fn push_padded_lim(mut out: std.bytes.Bytes, sign: str, body: str, width: u64, left: bool, zero: bool, limit: u64) {
+    let total = sign.len() + body.len()
+    let pad = sat_sub_u64(width, total)
+    if !left && !zero {
+        for _ in 0u64..pad { push_lim_byte(mut out, ' ', limit) }
+    }
+    push_lim(mut out, sign, limit)
+    if !left && zero {
+        for _ in 0u64..pad { push_lim_byte(mut out, '0', limit) }
+    }
+    push_lim(mut out, body, limit)
+    if left {
+        for _ in 0u64..pad { push_lim_byte(mut out, ' ', limit) }
+    }
+}
+
 priv fn format_shim_printf(
     prefix: str,
     fmt: str,
     a: Win64Args,
-) -> str needs { port_guest_mem.GuestMemSys, ApphelpExtHost } {
+) -> Option<str> needs { port_guest_mem.GuestMemSys, ApphelpExtHost } {
+    let total_limit = 512u64
     let out = std.bytes.Bytes.new()
-    push_capped(mut out, prefix)
+    push_lim(mut out, prefix, total_limit)
+    let rem = sat_sub_u64(total_limit, out.len())
+    let body = std.bytes.Bytes.new()
     let i = 0u64
     let n = fmt.len()
     let va_idx = 0u64
-    while i < n && out.len() < MAX_DBG_OUTPUT_BYTES {
+    while i < n && body.len() < rem {
         let ch = fmt.byte(i)
         if ch != '%' {
-            push_capped_byte(mut out, ch)
+            push_lim_byte(mut body, ch, rem)
             i += 1u64
             continue
         }
         i += 1u64
-        if i >= n { push_capped_byte(mut out, '%'); break }
-        if fmt.byte(i) == '%' { push_capped_byte(mut out, '%'); i += 1u64; continue }
+        if i >= n { break }
+        if fmt.byte(i) == '%' { push_lim_byte(mut body, '%', rem); i += 1u64; continue }
         let left = false
         let plus = false
         let space = false
@@ -256,38 +289,52 @@ priv fn format_shim_printf(
         if i >= n { break }
         let spec = fmt.byte(i)
         i += 1u64
-        let raw = read_va_slot(a, mut va_idx)
+        if spec == '$' || spec == 'f' || spec == 'e' || spec == 'E' || spec == 'g' || spec == 'G' || spec == 'a' || spec == 'A' {
+            return .None
+        }
+        if spec == 'n' {
+            let dst = read_va_slot(a, mut va_idx)
+            if dst == 0u64 || !guest_ok(dst, 4u64, true) { return .None }
+            port_guest_mem.GuestMemSys.wr_u32(dst, body.len().to_u32())
+            continue
+        }
         match spec {
             0x64u8 | 0x69u8 => {
+                let raw = read_va_slot(a, mut va_idx)
                 let sv = if is_64 { raw.cast_signed() } else { low_i32(raw).to_i64() }
                 let neg = sv < 0i64
                 let mag = if neg { wrap_sub_u64(0u64, sv.cast_unsigned()) } else { sv.cast_unsigned() }
                 let sign = if neg { "-" } else if plus { "+" } else if space { " " } else { "" }
-                push_padded_field(mut out, sign, std.text.show(mag), width, left, zero && !has_prec)
+                push_padded_lim(mut body, sign, std.text.show(mag), width, left, zero && !has_prec, rem)
             }
             0x75u8 => {
+                let raw = read_va_slot(a, mut va_idx)
                 let uv = if is_64 { raw } else { low_u32(raw).to_u64() }
-                push_padded_field(mut out, "", std.text.show(uv), width, left, zero && !has_prec)
+                push_padded_lim(mut body, "", std.text.show(uv), width, left, zero && !has_prec, rem)
             }
             0x78u8 | 0x58u8 => {
+                let raw = read_va_slot(a, mut va_idx)
                 let uv = if is_64 { raw } else { low_u32(raw).to_u64() }
                 let upper = spec == 0x58u8
                 let sign = if alt && uv != 0u64 { if upper { "0X" } else { "0x" } } else { "" }
-                push_padded_field(mut out, sign, format_hex_u64_min(uv, upper), width, left, zero && !has_prec)
+                push_padded_lim(mut body, sign, format_hex_u64_min(uv, upper), width, left, zero && !has_prec, rem)
             }
             0x6Fu8 => {
+                let raw = read_va_slot(a, mut va_idx)
                 let uv = if is_64 { raw } else { low_u32(raw).to_u64() }
                 let sign = if alt && uv != 0u64 { "0" } else { "" }
-                push_padded_field(mut out, sign, format_octal_u64(uv), width, left, zero && !has_prec)
+                push_padded_lim(mut body, sign, format_octal_u64(uv), width, left, zero && !has_prec, rem)
             }
             0x70u8 => {
-                let body = format_hex_u64_min(raw, true)
+                let raw = read_va_slot(a, mut va_idx)
+                let fbody = format_hex_u64_min(raw, true)
                 let padded = std.bytes.Bytes.with_capacity(16u64)
-                for _ in body.len()..16u64 { padded.push_byte('0') }
-                padded.push_str(body)
-                push_padded_field(mut out, "", (try padded.to_str()).ok() ?? body, width, left, false)
+                for _ in fbody.len()..16u64 { padded.push_byte('0') }
+                padded.push_str(fbody)
+                push_padded_lim(mut body, "", (try padded.to_str()).ok() ?? fbody, width, left, false, rem)
             }
             0x63u8 | 0x43u8 => {
+                let raw = read_va_slot(a, mut va_idx)
                 let cb = std.bytes.Bytes.new()
                 if spec == 0x43u8 || is_long || is_wide_mod {
                     let u: [u16; 1] = [low_u16(raw)]
@@ -295,9 +342,10 @@ priv fn format_shim_printf(
                 } else {
                     cb.push_byte(low_u8(raw))
                 }
-                push_padded_field(mut out, "", (try cb.to_str()).ok() ?? "", width, left, false)
+                push_padded_lim(mut body, "", (try cb.to_str()).ok() ?? "", width, left, false, rem)
             }
             0x73u8 | 0x53u8 => {
+                let raw = read_va_slot(a, mut va_idx)
                 let wide = (spec == 0x53u8 || is_long || is_wide_mod) && !is_short
                 let text = if raw == 0u64 {
                     "(null)"
@@ -311,19 +359,21 @@ priv fn format_shim_printf(
                     let cut = text.floor_char_boundary(prec)
                     text = text[0u64..cut].clone()
                 }
-                push_padded_field(mut out, "", text, width, left, false)
+                push_padded_lim(mut body, "", text, width, left, false, rem)
             }
             0x5Au8 => {
+                let raw = read_va_slot(a, mut va_idx)
                 let text = format_counted_unicode_or_ansi(raw, is_wide_mod || is_long)
-                push_padded_field(mut out, "", text, width, left, false)
+                push_padded_lim(mut body, "", text, width, left, false, rem)
             }
             _ => {
-                push_capped_byte(mut out, '%')
-                push_capped_byte(mut out, spec)
+                push_lim_byte(mut body, spec, rem)
             }
         }
     }
-    (try out.to_str()).ok() ?? ""
+    let body_vec = std.bytes.Bytes.into_vec(move body)
+    out.push_bytes(body_vec.view_of())
+    .Some((try out.to_str()).ok() ?? "")
 }
 
 priv fn emit_shim_log(level: u32, func: str, message: str) needs { ApphelpExtHost } {
@@ -370,7 +420,10 @@ pub fn shim_dbg_print(a: Win64Args) -> u32 needs { port_guest_mem.GuestMemSys, A
         return 0u32
     }
     let prefix = build_shim_prefix(level, func_name, true)
-    let line = format_shim_printf(prefix, fmt, a)
+    let .Some(line) = format_shim_printf(prefix, fmt, a) else {
+        set_last_err(saved)
+        return 0u32
+    }
     let ok = ApphelpExtHost.debug_print(0u32, 0u32, line)
     set_last_err(saved)
     bool_to_u32(ok)

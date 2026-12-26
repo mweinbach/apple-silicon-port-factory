@@ -248,13 +248,19 @@ priv layer WaveOdbcExtHost: win32_odbc_ext.OdbcExtHost needs {
         let root = if hklm { WB_HKLM } else { WB_HKCU }
         let hk = wb_reg_open(root, subkey, WB_KEY_READ)?
         defer wb_reg_close(hk)
-        match wb_reg_query(hk, val, 16u64) {
-            .Ok((ty, data)) => if ty == WB_REG_DWORD && data.len() >= 4u64 {
+        match wb_reg_query(hk, val, 64u64) {
+            .Ok((ty, data)) => if ty == WB_REG_DWORD && data.len() == 4u64 {
                 .Ok(.Some(std.bytes.load_u32_le(data.view_of(), 0u64)))
             } else {
-                .Ok(.None)
+                .Err(13u32) // ERROR_INVALID_DATA
             }
-            .Err(e) => if e == WB_ERR_FILE_NOT_FOUND { .Ok(.None) } else { .Err(e) }
+            .Err(e) => if e == WB_ERR_FILE_NOT_FOUND {
+                .Ok(.None)
+            } else if e == WB_ERR_MORE_DATA {
+                .Err(13u32) // ERROR_INVALID_DATA
+            } else {
+                .Err(e)
+            }
         }
     }
 

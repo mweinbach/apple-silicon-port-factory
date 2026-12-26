@@ -518,10 +518,39 @@ priv fn validate_db_binding(snap: [u8], base: u64, is_page: bool) -> i32 {
     S_OK
 }
 
-priv fn snapshot_unchanged(binding: u64, expected: [u8]) -> bool needs {
+@derive(Copy, Eq)
+priv struct BindingWatch {
+    has_heap: bool
+    heap_sz: u64
+    has_gen0: bool
+    gen0: u64
+    has_gen1: bool
+    gen1: u64
+}
+
+priv fn capture_binding_watch(binding: u64) -> BindingWatch needs { WebXml1Host } {
+    let last = binding + BINDING_ARRAY_BYTES - 1u64
+    let (has_heap, heap_sz) = match WebXml1Host.heap_block_size(binding) {
+        .Some(sz) => (true, sz)
+        .None => (false, 0u64)
+    }
+    let (has_gen0, gen0) = match WebXml1Host.allocation_generation(binding) {
+        .Some(g) => (true, g)
+        .None => (false, 0u64)
+    }
+    let (has_gen1, gen1) = match WebXml1Host.allocation_generation(last) {
+        .Some(g) => (true, g)
+        .None => (false, 0u64)
+    }
+    BindingWatch { has_heap, heap_sz, has_gen0, gen0, has_gen1, gen1 }
+}
+
+priv fn snapshot_unchanged(binding: u64, expected: [u8], watch: BindingWatch) -> bool needs {
     port_guest_mem.GuestMemSys, WebXml1Host
 } {
     if !accessible_bytes(binding, BINDING_ARRAY_BYTES, false) { return false }
+    let cur_w = capture_binding_watch(binding)
+    if cur_w != watch { return false }
     let cur = rd_bytes(binding, BINDING_ARRAY_BYTES)
     if cur.len() != expected.len() { return false }
     for i in 0u64..cur.len() {
@@ -695,6 +724,7 @@ priv fn rowset_acquire(
         return .Err(E_INVALIDARG)
     }
 
+    let bwatch = capture_binding_watch(binding)
     let snap = rd_bytes(binding, BINDING_ARRAY_BYTES)
     if snap.len() != BINDING_ARRAY_BYTES {
         rowset_release_slot(mut st)
@@ -753,7 +783,7 @@ priv fn rowset_acquire(
     let o1 = OFFSET_OB_VALUE
     let o2 = DBBINDING_SIZE + OFFSET_OB_STATUS
     let o3 = DBBINDING_SIZE + OFFSET_OB_VALUE
-    if !snapshot_unchanged(binding, snap.view_of())
+    if !snapshot_unchanged(binding, snap.view_of(), bwatch)
         || !accessible_bytes(binding + o0, 8u64, true)
         || !accessible_bytes(binding + o1, 8u64, true)
         || !accessible_bytes(binding + o2, 8u64, true)
@@ -779,7 +809,7 @@ priv fn rowset_acquire(
     let h_row: u64 = 0u64
     let h_key: u64 = 0u64
     let err_hr: i32 = S_OK
-    if !snapshot_unchanged(binding, snap.view_of()) {
+    if !snapshot_unchanged(binding, snap.view_of(), bwatch) {
         err_hr = E_POINTER
     } else {
         match rs_create_accessor(mut st, r_acc, binding, 2u64) {
@@ -788,7 +818,7 @@ priv fn rowset_acquire(
         }
     }
     if err_hr == S_OK {
-        if !snapshot_unchanged(binding, snap.view_of()) {
+        if !snapshot_unchanged(binding, snap.view_of(), bwatch) {
             err_hr = E_POINTER
         } else {
             match rs_create_accessor(mut st, r_acc, binding, 1u64) {
@@ -797,7 +827,7 @@ priv fn rowset_acquire(
             }
         }
     }
-    if err_hr == S_OK && !snapshot_unchanged(binding, snap.view_of()) {
+    if err_hr == S_OK && !snapshot_unchanged(binding, snap.view_of(), bwatch) {
         err_hr = E_POINTER
     }
     if err_hr != S_OK {

@@ -666,7 +666,12 @@ priv fn ext_com_slot(obj: u64, slot: u64) -> Option<u64> needs { port_guest_mem.
     let bytes = checked_mul_u64(slot + 1u64, 8u64)?
     if !guest_readable(vtbl, bytes) { return .None }
     let entry = guest_rd_u64(vtbl + slot * 8u64)?
-    if entry <= 0xFFFFu64 || !guest_readable(entry, 1u64) || TextUi2Host.is_unregistered_host_text(entry) {
+    if entry <= 0xFFFFu64 || TextUi2Host.is_unregistered_host_text(entry) {
+        return .None
+    }
+    if entry >= 0xFFFF_0000_0000_0000u64 {
+        if !TextUi2Host.is_validated_guest_callback(entry) { return .None }
+    } else if !guest_readable(entry, 1u64) {
         return .None
     }
     .Some(entry)

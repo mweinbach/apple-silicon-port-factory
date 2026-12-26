@@ -766,6 +766,43 @@ pub fn str_lt(a: str, b: str) -> bool {
 }
 
 // ---------------------------------------------------------------------------
+// Process-heap output buffer liveness watch (catches `HeapFree` retirement)
+// ---------------------------------------------------------------------------
+
+@derive(Copy, Eq, Show)
+pub struct HeapWatch {
+    pub tracked: bool
+    pub base: u64
+    pub size: u64
+    pub oob: bool
+}
+
+pub fn heap_watch_none() -> HeapWatch {
+    HeapWatch { tracked: false, base: 0u64, size: 0u64, oob: false }
+}
+
+pub fn heap_watch_capture(addr: u64, len: u64) -> HeapWatch needs { MscorwksCoreHost } {
+    if addr == 0u64 || len == 0u64 { return heap_watch_none() }
+    match MscorwksCoreHost.find_heap_block(addr, len) {
+        .Some((base, sz)) => {
+            let off = addr - base
+            let oob = off > sz || len > sz - off
+            HeapWatch { tracked: true, base, size: sz, oob }
+        }
+        .None => heap_watch_none()
+    }
+}
+
+pub fn heap_watch_live(w: HeapWatch) -> bool needs { MscorwksCoreHost } {
+    if !w.tracked { return true }
+    if w.oob { return false }
+    match MscorwksCoreHost.heap_block_size(w.base) {
+        .Some(cur) => cur == w.size
+        .None => false
+    }
+}
+
+// ---------------------------------------------------------------------------
 // GuestHeap scratch buffers & validated COM dispatch
 // ---------------------------------------------------------------------------
 

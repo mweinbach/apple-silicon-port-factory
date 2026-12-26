@@ -314,6 +314,7 @@ priv fn wxml_rowset_acquire_u(rowset_ptr: u64, binding: u64) -> Result<ExternalR
         wxml_rs_release_slot_u()
         return .Err(E_INVALIDARG)
     }
+    let bwatch = capture_binding_watch(binding)
     let snap = rd_bytes(binding, BINDING_ARRAY_BYTES)
     if snap.len() != BINDING_ARRAY_BYTES {
         wxml_rs_release_slot_u()
@@ -364,7 +365,7 @@ priv fn wxml_rowset_acquire_u(rowset_ptr: u64, binding: u64) -> Result<ExternalR
     let o1 = OFFSET_OB_VALUE
     let o2 = DBBINDING_SIZE + OFFSET_OB_STATUS
     let o3 = DBBINDING_SIZE + OFFSET_OB_VALUE
-    if !snapshot_unchanged(binding, snap.view_of())
+    if !snapshot_unchanged(binding, snap.view_of(), bwatch)
         || !accessible_bytes(binding + o0, 8u64, true)
         || !accessible_bytes(binding + o1, 8u64, true)
         || !accessible_bytes(binding + o2, 8u64, true)
@@ -389,7 +390,7 @@ priv fn wxml_rowset_acquire_u(rowset_ptr: u64, binding: u64) -> Result<ExternalR
     let h_row: u64 = 0u64
     let h_key: u64 = 0u64
     let err_hr: i32 = S_OK
-    if !snapshot_unchanged(binding, snap.view_of()) {
+    if !snapshot_unchanged(binding, snap.view_of(), bwatch) {
         err_hr = E_POINTER
     } else {
         match wxml_rs_create_accessor_u(r_acc, binding, 2u64) {
@@ -398,7 +399,7 @@ priv fn wxml_rowset_acquire_u(rowset_ptr: u64, binding: u64) -> Result<ExternalR
         }
     }
     if err_hr == S_OK {
-        if !snapshot_unchanged(binding, snap.view_of()) {
+        if !snapshot_unchanged(binding, snap.view_of(), bwatch) {
             err_hr = E_POINTER
         } else {
             match wxml_rs_create_accessor_u(r_acc, binding, 1u64) {
@@ -407,7 +408,7 @@ priv fn wxml_rowset_acquire_u(rowset_ptr: u64, binding: u64) -> Result<ExternalR
             }
         }
     }
-    if err_hr == S_OK && !snapshot_unchanged(binding, snap.view_of()) {
+    if err_hr == S_OK && !snapshot_unchanged(binding, snap.view_of(), bwatch) {
         err_hr = E_POINTER
     }
     if err_hr != S_OK {

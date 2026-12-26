@@ -485,6 +485,29 @@ priv fn store_fill_txn_fail(st: MscorwksCoreState, c_op: u64, rg_disp: u64, rg_r
     hr
 }
 
+priv fn store_fill_txn_fail_w(
+    st: MscorwksCoreState,
+    c_op: u64,
+    rg_disp: u64,
+    rg_res: u64,
+    disp_w: HeapWatch,
+    res_w: HeapWatch,
+    fail_idx: u64,
+    hr: i32,
+) -> i32 needs { port_guest_mem.GuestMemSys, MscorwksCoreHost } {
+    let bytes = c_op * 4u64
+    if !heap_watch_live(disp_w) || !heap_watch_live(res_w)
+        || !writable_guest(st, rg_disp, bytes) || !writable_guest(st, rg_res, bytes)
+    {
+        return E_POINTER
+    }
+    for i in 0u64..c_op {
+        let _ = guest_wr_u32(rg_disp + i * 4u64, ST_DISP_FAILED)
+        let _ = guest_wr_u32(rg_res + i * 4u64, (if i == fail_idx { hr } else { S_FALSE }).cast_unsigned())
+    }
+    hr
+}
+
 priv fn store_transact(
     mut st: MscorwksCoreState,
     this_va: u64,
@@ -525,6 +548,9 @@ priv fn store_transact(
         for i in 0u64..c_op { let _ = guest_wr_u32(rg_disp + i * 4u64, ST_DISP_FAILED) }
         return E_POINTER
     }
+    let disp_w = heap_watch_capture(rg_disp, u32_bytes)
+    let res_w = heap_watch_capture(rg_res, u32_bytes)
+    if !heap_watch_live(disp_w) || !heap_watch_live(res_w) { return E_POINTER }
     let captured: Vec<CapturedStageOp> = []
     for i in 0u64..c_op {
         let (op_code, data_va) = raw_ops[i]
@@ -568,24 +594,24 @@ priv fn store_transact(
     for idx in 0u64..captured.len() {
         let app_ids = match store_read_app_id_com(mut st, captured[idx].app_va) {
             .Ok(v) => move v
-            .Err(hr) => return store_fill_txn_fail(st, c_op, rg_disp, rg_res, idx, hr)
+            .Err(hr) => return store_fill_txn_fail_w(st, c_op, rg_disp, rg_res, disp_w, res_w, idx, hr)
         }
         let target: StoreIdRecord = if captured[idx].comp_va != 0u64 {
             match store_read_identity_com(mut st, captured[idx].comp_va, IID_IDEFINITION_IDENTITY) {
                 .Ok(r) => move r
-                .Err(hr) => return store_fill_txn_fail(st, c_op, rg_disp, rg_res, idx, hr)
+                .Err(hr) => return store_fill_txn_fail_w(st, c_op, rg_disp, rg_res, disp_w, res_w, idx, hr)
             }
         } else if !app_ids.is_empty() {
             app_ids[app_ids.len() - 1u64].clone_copy()
         } else {
-            return store_fill_txn_fail(st, c_op, rg_disp, rg_res, idx, E_INVALIDARG)
+            return store_fill_txn_fail_w(st, c_op, rg_disp, rg_res, disp_w, res_w, idx, E_INVALIDARG)
         }
-        if target.name().is_none() { return store_fill_txn_fail(st, c_op, rg_disp, rg_res, idx, E_INVALIDARG) }
+        if target.name().is_none() { return store_fill_txn_fail_w(st, c_op, rg_disp, rg_res, disp_w, res_w, idx, E_INVALIDARG) }
         if captured[idx].is_file {
             let lim = std.num.min(budget, ST_MAX_FILE_BYTES)
             let bytes = match store_read_file_bounded(captured[idx].path, lim, true) {
                 .Ok(b) => move b
-                .Err(hr) => return store_fill_txn_fail(st, c_op, rg_disp, rg_res, idx, hr)
+                .Err(hr) => return store_fill_txn_fail_w(st, c_op, rg_disp, rg_res, disp_w, res_w, idx, hr)
             }
             budget -= bytes.len()
             prepared.push(.StageFile { comp_key: target.canonical_key(), rel_key: captured[idx].rel_key.clone(), rel_display: captured[idx].rel_display.clone(), bytes: move bytes })
@@ -593,15 +619,15 @@ priv fn store_transact(
             let lim = std.num.min(budget, ST_MAX_MANIFEST_BYTES)
             let mbytes = match store_read_file_bounded(captured[idx].path, lim, false) {
                 .Ok(b) => move b
-                .Err(hr) => return store_fill_txn_fail(st, c_op, rg_disp, rg_res, idx, hr)
+                .Err(hr) => return store_fill_txn_fail_w(st, c_op, rg_disp, rg_res, disp_w, res_w, idx, hr)
             }
             budget -= mbytes.len()
             let (ident, files) = match store_parse_manifest(mbytes.view_of()) {
                 .Ok(p) => move p
-                .Err(hr) => return store_fill_txn_fail(st, c_op, rg_disp, rg_res, idx, hr)
+                .Err(hr) => return store_fill_txn_fail_w(st, c_op, rg_disp, rg_res, disp_w, res_w, idx, hr)
             }
             let key = ident.canonical_key()
-            if target.canonical_key() != key { return store_fill_txn_fail(st, c_op, rg_disp, rg_res, idx, E_INVALIDARG) }
+            if target.canonical_key() != key { return store_fill_txn_fail_w(st, c_op, rg_disp, rg_res, disp_w, res_w, idx, E_INVALIDARG) }
             prepared.push(.StageComp { key: move key, identity: move ident, manifest: move mbytes, files: move files })
         }
     }
@@ -627,7 +653,7 @@ priv fn store_transact(
                         (d, move prev, ob)
                     }
                     .None => {
-                        if pending_count >= ST_MAX_COMPONENTS { return store_fill_txn_fail(st, c_op, rg_disp, rg_res, idx, E_OUTOFMEMORY) }
+                        if pending_count >= ST_MAX_COMPONENTS { return store_fill_txn_fail_w(st, c_op, rg_disp, rg_res, disp_w, res_w, idx, E_OUTOFMEMORY) }
                         pending_count += 1u64
                         (ST_DISP_INSTALLED, StagedComponent { identity: identity.clone_copy(), manifest_bytes: [], files: Map.new() }, 0u64)
                     }
@@ -646,7 +672,7 @@ priv fn store_transact(
                 comp.files = move next_files
                 let new_b = comp.total_bytes()
                 let updated = (if pending_total >= old_b { pending_total - old_b } else { 0u64 }) + new_b
-                if updated > ST_MAX_TOTAL_BYTES { return store_fill_txn_fail(st, c_op, rg_disp, rg_res, idx, E_OUTOFMEMORY) }
+                if updated > ST_MAX_TOTAL_BYTES { return store_fill_txn_fail_w(st, c_op, rg_disp, rg_res, disp_w, res_w, idx, E_OUTOFMEMORY) }
                 pending_total = updated
                 overlay.insert(key.clone(), move comp)
                 disps.push(disp)
@@ -657,23 +683,27 @@ priv fn store_transact(
                 } else if st.user_store.components.get_view(comp_key) is .Some(c) {
                     .Some(c.clone_copy())
                 } else { .None }
-                let .Some(comp) = comp_opt else { return store_fill_txn_fail(st, c_op, rg_disp, rg_res, idx, E_SXS_ASSEMBLY_NOT_FOUND) }
+                let .Some(comp) = comp_opt else { return store_fill_txn_fail_w(st, c_op, rg_disp, rg_res, disp_w, res_w, idx, E_SXS_ASSEMBLY_NOT_FOUND) }
                 let old_b = comp.total_bytes()
-                let .Some(ef) = comp.files.remove(rel_key) else { return store_fill_txn_fail(st, c_op, rg_disp, rg_res, idx, E_INVALIDARG) }
+                let .Some(ef) = comp.files.remove(rel_key) else { return store_fill_txn_fail_w(st, c_op, rg_disp, rg_res, disp_w, res_w, idx, E_INVALIDARG) }
                 let disp = if ef.present {
                     if ef.bytes == bytes { ST_DISP_ALREADY_INSTALLED } else { ST_DISP_REFRESHED }
                 } else { ST_DISP_INSTALLED }
                 comp.files.insert(rel_key.clone(), StagedFile { display_name: rel_display.clone(), present: true, bytes: bytes.clone() })
                 let new_b = comp.total_bytes()
                 let updated = (if pending_total >= old_b { pending_total - old_b } else { 0u64 }) + new_b
-                if updated > ST_MAX_TOTAL_BYTES { return store_fill_txn_fail(st, c_op, rg_disp, rg_res, idx, E_OUTOFMEMORY) }
+                if updated > ST_MAX_TOTAL_BYTES { return store_fill_txn_fail_w(st, c_op, rg_disp, rg_res, disp_w, res_w, idx, E_OUTOFMEMORY) }
                 pending_total = updated
                 overlay.insert(comp_key.clone(), move comp)
                 disps.push(disp)
             }
         }
     }
-    if !writable_guest(st, rg_disp, u32_bytes) || !writable_guest(st, rg_res, u32_bytes) { return E_POINTER }
+    if !heap_watch_live(disp_w) || !heap_watch_live(res_w)
+        || !writable_guest(st, rg_disp, u32_bytes) || !writable_guest(st, rg_res, u32_bytes)
+    {
+        return E_POINTER
+    }
     for i in 0u64..disps.len() {
         let _ = guest_wr_u32(rg_disp + i * 4u64, disps[i])
         let _ = guest_wr_u32(rg_res + i * 4u64, S_OK.cast_unsigned())
@@ -693,6 +723,8 @@ priv fn store_bind_ref(mut st: MscorwksCoreState, this_va: u64, dw_flags: u32, p
     let .Some(entry) = lookup_com(st, this_va, KIND_STORE) else { return E_INVALIDARG }
     let iid_opt = read_guest_guid(riid_va)
     if !writable_out_ptr(st, ppv_va) { return E_POINTER }
+    let out_w = heap_watch_capture(ppv_va, 8u64)
+    if !heap_watch_live(out_w) { return E_POINTER }
     let _ = guest_wr_u64(ppv_va, 0u64)
     if (dw_flags & (std.u32.MAX ^ 0x1u32)) != 0u32 { return E_INVALIDARG }
     if p_ref == 0u64 { return E_POINTER }
@@ -718,7 +750,7 @@ priv fn store_bind_ref(mut st: MscorwksCoreState, this_va: u64, dw_flags: u32, p
     if iid == IID_ISTREAM { return E_NOTIMPL }
     let obj = match store_materialize_iface(mut st, comp, iid) { .Ok(p) => p, .Err(hr) => return hr }
     let .Some(live) = lookup_com(st, this_va, KIND_STORE) else { com_release(mut st, obj); return E_INVALIDARG }
-    if live.id != entry.id || !writable_out_ptr(st, ppv_va) || !guest_wr_u64(ppv_va, obj) {
+    if live.id != entry.id || !heap_watch_live(out_w) || !writable_out_ptr(st, ppv_va) || !guest_wr_u64(ppv_va, obj) {
         com_release(mut st, obj)
         return if live.id != entry.id { E_INVALIDARG } else { E_POINTER }
     }
@@ -729,6 +761,8 @@ priv fn store_get_asm_info(mut st: MscorwksCoreState, this_va: u64, dw_flags: u3
     let .Some(entry) = lookup_com(st, this_va, KIND_STORE) else { return E_INVALIDARG }
     let iid_opt = read_guest_guid(riid_va)
     if !writable_out_ptr(st, ppv_va) { return E_POINTER }
+    let out_w = heap_watch_capture(ppv_va, 8u64)
+    if !heap_watch_live(out_w) { return E_POINTER }
     let _ = guest_wr_u64(ppv_va, 0u64)
     if dw_flags != 0u32 { return E_INVALIDARG }
     if p_def == 0u64 { return E_POINTER }
@@ -740,7 +774,7 @@ priv fn store_get_asm_info(mut st: MscorwksCoreState, this_va: u64, dw_flags: u3
     let .Some(comp) = comp_opt else { return E_SXS_ASSEMBLY_NOT_FOUND }
     let obj = match store_materialize_iface(mut st, comp, iid) { .Ok(p) => p, .Err(hr) => return hr }
     let .Some(live) = lookup_com(st, this_va, KIND_STORE) else { com_release(mut st, obj); return E_INVALIDARG }
-    if live.id != entry.id || !writable_out_ptr(st, ppv_va) || !guest_wr_u64(ppv_va, obj) {
+    if live.id != entry.id || !heap_watch_live(out_w) || !writable_out_ptr(st, ppv_va) || !guest_wr_u64(ppv_va, obj) {
         com_release(mut st, obj)
         return if live.id != entry.id { E_INVALIDARG } else { E_POINTER }
     }
@@ -751,6 +785,8 @@ priv fn store_enum_asms(mut st: MscorwksCoreState, this_va: u64, dw_flags: u32, 
     let .Some(entry) = lookup_com(st, this_va, KIND_STORE) else { return E_INVALIDARG }
     let iid_opt = read_guest_guid(riid_va)
     if !writable_out_ptr(st, ppv_va) { return E_POINTER }
+    let out_w = heap_watch_capture(ppv_va, 8u64)
+    if !heap_watch_live(out_w) { return E_POINTER }
     let _ = guest_wr_u64(ppv_va, 0u64)
     if (dw_flags & (std.u32.MAX ^ 0x7u32)) != 0u32 { return E_INVALIDARG }
     let .Some(iid) = iid_opt else { return E_POINTER }
@@ -769,6 +805,7 @@ priv fn store_enum_asms(mut st: MscorwksCoreState, this_va: u64, dw_flags: u32, 
     }
     let .Some(live) = lookup_com(st, this_va, KIND_STORE) else { return E_INVALIDARG }
     if live.id != entry.id { return E_INVALIDARG }
+    if !heap_watch_live(out_w) || !writable_out_ptr(st, ppv_va) { return E_POINTER }
     if st.enum_store_asms.len() >= ST_MAX_ENUMS { return E_OUTOFMEMORY }
     let .Some(id) = alloc_obj_id(mut st) else { return E_OUTOFMEMORY }
     let .Some(va) = alloc_com_header(mut st, KIND_ENUM_STORE_ASM, id, [VT_ENUM_STORE_ASSEMBLY]) else { return E_OUTOFMEMORY }
@@ -781,6 +818,8 @@ priv fn store_enum_files(mut st: MscorwksCoreState, this_va: u64, dw_flags: u32,
     let .Some(entry) = lookup_com(st, this_va, KIND_STORE) else { return E_INVALIDARG }
     let iid_opt = read_guest_guid(riid_va)
     if !writable_out_ptr(st, ppv_va) { return E_POINTER }
+    let out_w = heap_watch_capture(ppv_va, 8u64)
+    if !heap_watch_live(out_w) { return E_POINTER }
     let _ = guest_wr_u64(ppv_va, 0u64)
     if (dw_flags & (std.u32.MAX ^ 0x3u32)) != 0u32 { return E_INVALIDARG }
     if p_def == 0u64 { return E_POINTER }
@@ -802,6 +841,7 @@ priv fn store_enum_files(mut st: MscorwksCoreState, this_va: u64, dw_flags: u32,
     }
     let .Some(live) = lookup_com(st, this_va, KIND_STORE) else { return E_INVALIDARG }
     if live.id != entry.id { return E_INVALIDARG }
+    if !heap_watch_live(out_w) || !writable_out_ptr(st, ppv_va) { return E_POINTER }
     if st.enum_store_files.len() >= ST_MAX_ENUMS { return E_OUTOFMEMORY }
     let .Some(id) = alloc_obj_id(mut st) else { return E_OUTOFMEMORY }
     let .Some(va) = alloc_com_header(mut st, KIND_ENUM_STORE_FILE, id, [VT_ENUM_STORE_ASSEMBLY_FILE]) else { return E_OUTOFMEMORY }
