@@ -6,6 +6,30 @@
 /// sibling-sharing layers replace `<Host>.Unavailable`.
 namespace win32_shard_audio
 
+priv fn try_bridge_unlocked_winmm_ext(
+    _sh: std.sync.Shared<port_wave_abi.ShardPkgTable>,
+    req: port_wave_abi.WaveCallReq,
+) -> UnlockedDispatchOutcome needs {
+    port_guest_mem.GuestMemSys,
+    port_wave_abi.WaveHostSys,
+    win32_winmm_ext.WinmmExtStateLease,
+} {
+    let a: [u64; 7] = [
+        req.rcx, req.rdx, req.r8, req.r9,
+        read_stack_u64(req.rsp, 0x20u64),
+        read_stack_u64(req.rsp, 0x28u64),
+        read_stack_u64(req.rsp, 0x30u64),
+    ]
+    let res = provide { WaveWinmmExtHost } {
+        win32_winmm_ext.try_dispatch_unlocked(req.va, a)
+    }
+    match res {
+        .Handled(v) => .Replied(port_wave_abi.WaveCallReply.continue_rax(v))
+        .StateUnavailable => .StateUnavailable
+        .Fallback => .Fallback
+    }
+}
+
 priv fn bridge_winmm_ext(
     _sh: std.sync.Shared<port_wave_abi.ShardPkgTable>,
     mut st: win32_winmm_ext.WinmmExtState,

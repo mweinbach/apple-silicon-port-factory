@@ -363,12 +363,13 @@ priv fn wave_port_tick(
 }
 
 priv fn wave_dispatch_notifs(
+    mut state: WinmmExtState,
     cb: MmCallback,
     handle: u64,
     notifs: Vec<WaveNotif>,
-) needs { WinmmExtHost } {
+) needs { WinmmExtHost, WinmmExtStateLease } {
     for n in notifs {
-        mm_callback_notify(cb, handle, n.msg, n.header)
+        mm_callback_notify(mut state, cb, handle, n.msg, n.header)
     }
 }
 
@@ -381,11 +382,11 @@ priv fn wave_take_notifs(mut p: WavePort) -> (MmCallback, Vec<WaveNotif>, bool) 
     (p.callback, move list, true)
 }
 
-priv fn wave_finish_dispatch(mut state: WinmmExtState, handle: u64, cb: MmCallback, notifs: Vec<WaveNotif>, acquired: bool) needs { WinmmExtHost } {
+priv fn wave_finish_dispatch(mut state: WinmmExtState, handle: u64, cb: MmCallback, notifs: Vec<WaveNotif>, acquired: bool) needs { WinmmExtHost, WinmmExtStateLease } {
     if !acquired {
         return
     }
-    wave_dispatch_notifs(cb, handle, notifs)
+    wave_dispatch_notifs(mut state, cb, handle, notifs)
     loop {
         let more: Vec<WaveNotif> = []
         let next_cb = cb
@@ -402,7 +403,7 @@ priv fn wave_finish_dispatch(mut state: WinmmExtState, handle: u64, cb: MmCallba
         } else {
             return
         }
-        wave_dispatch_notifs(next_cb, handle, more)
+        wave_dispatch_notifs(mut state, next_cb, handle, more)
     }
 }
 
@@ -418,7 +419,7 @@ priv fn wave_endpoints(input: bool) -> Vec<AudioEndpointInfo> needs { WinmmExtHo
 }
 
 /// Pump all running waveOut/waveIn ports and deliver queued completion callbacks.
-pub fn pump_wave_ports(mut state: WinmmExtState) needs { port_guest_mem.GuestMemSys, WinmmExtHost } {
+pub fn pump_wave_ports(mut state: WinmmExtState) needs { port_guest_mem.GuestMemSys, WinmmExtHost, WinmmExtStateLease } {
     let keys: Vec<u64> = []
     for k in state.wave_ports.keys_view() {
         keys.push(k)
@@ -452,7 +453,7 @@ priv fn wave_open_impl(
     instance: u64,
     flags: u32,
     input: bool,
-) -> u32 needs { port_guest_mem.GuestMemSys, WinmmExtHost } {
+) -> u32 needs { port_guest_mem.GuestMemSys, WinmmExtHost, WinmmExtStateLease } {
     let query = (flags & WAVE_FORMAT_QUERY) != 0u32
     if (!query && !mm_writable(out_va, 8u64)) || fmt_va == 0u64 {
         return MMSYSERR_INVALPARAM
@@ -576,7 +577,7 @@ priv fn wave_open_impl(
     MMSYSERR_NOERROR
 }
 
-priv fn wave_close_impl(mut state: WinmmExtState, handle: u64, input: bool) -> u32 needs { WinmmExtHost } {
+priv fn wave_close_impl(mut state: WinmmExtState, handle: u64, input: bool) -> u32 needs { WinmmExtHost, WinmmExtStateLease } {
     let .Some(p_raw) = state.wave_ports.remove(handle) else { return MMSYSERR_INVALHANDLE }
     let p = move p_raw
     if p.is_input != input {
@@ -598,12 +599,12 @@ priv fn wave_close_impl(mut state: WinmmExtState, handle: u64, input: bool) -> u
     }
     let cb = p.callback
     let notifs = std.mem.take(mut p.notifications)
-    wave_dispatch_notifs(cb, handle, notifs)
+    wave_dispatch_notifs(mut state, cb, handle, notifs)
     mm_callback_release(cb)
     MMSYSERR_NOERROR
 }
 
-priv fn wave_reset_impl(mut state: WinmmExtState, handle: u64, input: bool) -> u32 needs { port_guest_mem.GuestMemSys, WinmmExtHost } {
+priv fn wave_reset_impl(mut state: WinmmExtState, handle: u64, input: bool) -> u32 needs { port_guest_mem.GuestMemSys, WinmmExtHost, WinmmExtStateLease } {
     let .Some(p_raw) = state.wave_ports.remove(handle) else { return MMSYSERR_INVALHANDLE }
     let p = move p_raw
     if p.is_input != input {
@@ -1071,11 +1072,11 @@ pub fn wave_out_get_num_devs() -> u32 needs { WinmmExtHost } {
     wave_endpoints(false).len().to_u32()
 }
 
-pub fn wave_out_open(mut state: WinmmExtState, out_va: u64, id: u32, fmt_va: u64, cb: u64, inst: u64, flags: u32) -> u32 needs { port_guest_mem.GuestMemSys, WinmmExtHost } {
+pub fn wave_out_open(mut state: WinmmExtState, out_va: u64, id: u32, fmt_va: u64, cb: u64, inst: u64, flags: u32) -> u32 needs { port_guest_mem.GuestMemSys, WinmmExtHost, WinmmExtStateLease } {
     wave_open_impl(mut state, out_va, id, fmt_va, cb, inst, flags, false)
 }
 
-pub fn wave_out_close(mut state: WinmmExtState, handle: u64) -> u32 needs { WinmmExtHost } {
+pub fn wave_out_close(mut state: WinmmExtState, handle: u64) -> u32 needs { WinmmExtHost, WinmmExtStateLease } {
     wave_close_impl(mut state, handle, false)
 }
 
@@ -1104,7 +1105,7 @@ pub fn wave_out_pause(mut state: WinmmExtState, handle: u64) -> u32 needs { Winm
     ret
 }
 
-pub fn wave_out_restart(mut state: WinmmExtState, handle: u64) -> u32 needs { port_guest_mem.GuestMemSys, WinmmExtHost } {
+pub fn wave_out_restart(mut state: WinmmExtState, handle: u64) -> u32 needs { port_guest_mem.GuestMemSys, WinmmExtHost, WinmmExtStateLease } {
     let .Some(p_raw) = state.wave_ports.remove(handle) else { return MMSYSERR_INVALHANDLE }
     let p = move p_raw
     if p.is_input {
@@ -1137,11 +1138,11 @@ pub fn wave_out_restart(mut state: WinmmExtState, handle: u64) -> u32 needs { po
     status
 }
 
-pub fn wave_out_reset(mut state: WinmmExtState, handle: u64) -> u32 needs { port_guest_mem.GuestMemSys, WinmmExtHost } {
+pub fn wave_out_reset(mut state: WinmmExtState, handle: u64) -> u32 needs { port_guest_mem.GuestMemSys, WinmmExtHost, WinmmExtStateLease } {
     wave_reset_impl(mut state, handle, false)
 }
 
-pub fn wave_out_break_loop(mut state: WinmmExtState, handle: u64) -> u32 needs { port_guest_mem.GuestMemSys, WinmmExtHost } {
+pub fn wave_out_break_loop(mut state: WinmmExtState, handle: u64) -> u32 needs { port_guest_mem.GuestMemSys, WinmmExtHost, WinmmExtStateLease } {
     let .Some(p_raw) = state.wave_ports.remove(handle) else { return MMSYSERR_INVALHANDLE }
     let p = move p_raw
     if p.is_input {
@@ -1288,11 +1289,11 @@ pub fn wave_in_get_dev_caps_w(mut state: WinmmExtState, id: u64, dst: u64, size:
     wave_caps_impl(state, id, dst, size, true, true)
 }
 
-pub fn wave_in_open(mut state: WinmmExtState, out_va: u64, id: u32, fmt_va: u64, cb: u64, inst: u64, flags: u32) -> u32 needs { port_guest_mem.GuestMemSys, WinmmExtHost } {
+pub fn wave_in_open(mut state: WinmmExtState, out_va: u64, id: u32, fmt_va: u64, cb: u64, inst: u64, flags: u32) -> u32 needs { port_guest_mem.GuestMemSys, WinmmExtHost, WinmmExtStateLease } {
     wave_open_impl(mut state, out_va, id, fmt_va, cb, inst, flags, true)
 }
 
-pub fn wave_in_close(mut state: WinmmExtState, handle: u64) -> u32 needs { WinmmExtHost } {
+pub fn wave_in_close(mut state: WinmmExtState, handle: u64) -> u32 needs { WinmmExtHost, WinmmExtStateLease } {
     wave_close_impl(mut state, handle, true)
 }
 
@@ -1320,7 +1321,7 @@ pub fn wave_in_start(mut state: WinmmExtState, handle: u64) -> u32 needs { port_
     ret
 }
 
-pub fn wave_in_stop(mut state: WinmmExtState, handle: u64) -> u32 needs { port_guest_mem.GuestMemSys, WinmmExtHost } {
+pub fn wave_in_stop(mut state: WinmmExtState, handle: u64) -> u32 needs { port_guest_mem.GuestMemSys, WinmmExtHost, WinmmExtStateLease } {
     let .Some(p_raw) = state.wave_ports.remove(handle) else { return MMSYSERR_INVALHANDLE }
     let p = move p_raw
     if !p.is_input {
@@ -1340,7 +1341,7 @@ pub fn wave_in_stop(mut state: WinmmExtState, handle: u64) -> u32 needs { port_g
     ret
 }
 
-pub fn wave_in_reset(mut state: WinmmExtState, handle: u64) -> u32 needs { port_guest_mem.GuestMemSys, WinmmExtHost } {
+pub fn wave_in_reset(mut state: WinmmExtState, handle: u64) -> u32 needs { port_guest_mem.GuestMemSys, WinmmExtHost, WinmmExtStateLease } {
     wave_reset_impl(mut state, handle, true)
 }
 

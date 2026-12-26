@@ -679,7 +679,7 @@ priv fn create_ordering_group_inner(
         generated
     } else {
         if find_group_idx_by_guid(state, req_guid).is_some() {
-            win32_rt_base.tls_set_last_error(win32_abi_core.ERROR_INVALID_PARAMETER)
+            win32_rt_base.tls_set_last_error(win32_abi_core.ERROR_ALREADY_EXISTS)
             return win32_abi_core.FALSE
         }
         req_guid
@@ -816,6 +816,13 @@ pub fn AvrtState.join_thread_ordering_group(
     let gid = state.groups[g_idx].id
     let period_hns = state.groups[g_idx].period_hns
     let tid = current_thread_id()
+    for mi in 0u64..state.groups[g_idx].member_handles.len() {
+        let mh = state.groups[g_idx].member_handles[mi]
+        if get_group_member(state, mh) is .Some(m) && m.owner_tid == tid {
+            win32_rt_base.tls_set_last_error(win32_abi_core.ERROR_ALREADY_EXISTS)
+            return win32_abi_core.FALSE
+        }
+    }
     let rt_applied = false
     if state.rt_enabled && period_hns > 0 {
         let period_ns = std.num.max(period_hns.cast_unsigned().saturating_mul(100u64), 1_000_000u64)
@@ -919,12 +926,17 @@ pub fn AvrtState.wait_on_thread_ordering_group(
     mut state: AvrtState,
     context: u64,
 ) -> i32 needs { port_guest_mem.GuestMemSys } {
+    let tid = current_thread_id()
     let .Some(m) = get_group_member(state, context) else {
-        win32_rt_base.tls_set_last_error(win32_abi_core.ERROR_INVALID_HANDLE)
+        win32_rt_base.tls_set_last_error(win32_abi_core.ERROR_ACCESS_DENIED)
+        return win32_abi_core.FALSE
+    }
+    if m.owner_tid != tid {
+        win32_rt_base.tls_set_last_error(win32_abi_core.ERROR_ACCESS_DENIED)
         return win32_abi_core.FALSE
     }
     let .Some(g_idx) = find_group_idx_by_id(state, m.group_id) else {
-        win32_rt_base.tls_set_last_error(win32_abi_core.ERROR_INVALID_HANDLE)
+        win32_rt_base.tls_set_last_error(win32_abi_core.ERROR_ACCESS_DENIED)
         return win32_abi_core.FALSE
     }
     state.groups[g_idx].wait_count += 1u64

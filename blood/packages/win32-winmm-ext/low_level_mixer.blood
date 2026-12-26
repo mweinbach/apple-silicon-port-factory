@@ -14,12 +14,12 @@ namespace win32_winmm_ext
 
 // --- Installable mixer delegation helpers (called by mixer.blood) ---
 
-pub fn ll_mixer_count(mut state: WinmmExtState) -> u32 needs { port_guest_mem.GuestMemSys, WinmmExtHost } {
+pub fn ll_mixer_count(mut state: WinmmExtState) -> u32 needs { port_guest_mem.GuestMemSys, WinmmExtHost, WinmmExtStateLease } {
     ll_ensure_catalog(mut state)
     state.ll_mixer.count
 }
 
-pub fn ll_mixer_caps(mut state: WinmmExtState, id: u64, dst: u64, size: u32, wide: bool) -> u32 needs { port_guest_mem.GuestMemSys, WinmmExtHost } {
+pub fn ll_mixer_caps(mut state: WinmmExtState, id: u64, dst: u64, size: u32, wide: bool) -> u32 needs { port_guest_mem.GuestMemSys, WinmmExtHost, WinmmExtStateLease } {
     ll_get_caps(mut state, .Mixer, id, dst, size, wide)
 }
 
@@ -30,7 +30,7 @@ pub fn ll_mixer_open(
     cb: u64,
     inst: u64,
     flags: u32,
-) -> u32 needs { port_guest_mem.GuestMemSys, WinmmExtHost } {
+) -> u32 needs { port_guest_mem.GuestMemSys, WinmmExtHost, WinmmExtStateLease } {
     let selected = id
     let cls = flags & MIXER_OBJECT_MASK
     if cls != 0u32 || id > 0xFFFFu32 {
@@ -42,7 +42,7 @@ pub fn ll_mixer_open(
     ll_open(mut state, out_va, selected, cb, inst, flags & CALLBACK_TYPEMASK, .Mixer, false)
 }
 
-pub fn ll_mixer_close(mut state: WinmmExtState, handle: u64) -> u32 needs { port_guest_mem.GuestMemSys, WinmmExtHost } {
+pub fn ll_mixer_close(mut state: WinmmExtState, handle: u64) -> u32 needs { port_guest_mem.GuestMemSys, WinmmExtHost, WinmmExtStateLease } {
     ll_close(mut state, handle, .Mixer, false)
 }
 
@@ -50,7 +50,7 @@ priv fn ll_target_mixer(
     mut state: WinmmExtState,
     object: u64,
     cls: u32,
-) -> Result<(u32, LowLevelDevice), u32> needs { port_guest_mem.GuestMemSys, WinmmExtHost } {
+) -> Result<(u32, LowLevelDevice), u32> needs { port_guest_mem.GuestMemSys, WinmmExtHost, WinmmExtStateLease } {
     let kind: LowLevelKind = if cls == 0x3000_0000u32 || cls == 0xB000_0000u32 {
         .MidiOut
     } else if cls == 0x4000_0000u32 || cls == 0xC000_0000u32 {
@@ -171,7 +171,7 @@ priv fn ll_resolve_mixer_id_val(
     mut state: WinmmExtState,
     object: u64,
     flags: u32,
-) -> Result<u32, u32> needs { port_guest_mem.GuestMemSys, WinmmExtHost } {
+) -> Result<u32, u32> needs { port_guest_mem.GuestMemSys, WinmmExtHost, WinmmExtStateLease } {
     if flags == MIXER_OBJECT_HMIXER || (flags == 0u32 && object > 0xFFFFu64) {
         let .Some(p) = state.ll_ports.lookup(object) else { return .Err(MMSYSERR_INVALHANDLE) }
         if p.kind != .Mixer { return .Err(MMSYSERR_INVALHANDLE) }
@@ -194,7 +194,7 @@ pub fn ll_mixer_id(
     object: u64,
     dst: u64,
     flags: u32,
-) -> u32 needs { port_guest_mem.GuestMemSys, WinmmExtHost } {
+) -> u32 needs { port_guest_mem.GuestMemSys, WinmmExtHost, WinmmExtStateLease } {
     match ll_resolve_mixer_id_val(mut state, object, flags) {
         .Ok(mid) => {
             let _ = guest_wr_u32(dst, mid)
@@ -215,7 +215,7 @@ pub fn ll_mixer_message(
     msg: u32,
     p1: u64,
     p2: u64,
-) -> u32 needs { port_guest_mem.GuestMemSys, WinmmExtHost } {
+) -> u32 needs { port_guest_mem.GuestMemSys, WinmmExtHost, WinmmExtStateLease } {
     if state.ll_ports.lookup(id) is .Some(p) {
         if p.kind == .Mixer {
             return MMSYSERR_NOTSUPPORTED
@@ -252,7 +252,7 @@ priv fn ll_call_mixer(
     msg: u32,
     req_va: u64,
     flags: u32,
-) -> u32 needs { port_guest_mem.GuestMemSys, WinmmExtHost } {
+) -> u32 needs { port_guest_mem.GuestMemSys, WinmmExtHost, WinmmExtStateLease } {
     let query = (flags & 0xFu32).to_u64()
     let cls = flags & MIXER_OBJECT_MASK
     if cls == MIXER_OBJECT_HMIXER {
@@ -279,7 +279,7 @@ pub fn ll_mixer_line(
     dst: u64,
     flags: u32,
     wide: bool,
-) -> u32 needs { port_guest_mem.GuestMemSys, WinmmExtHost } {
+) -> u32 needs { port_guest_mem.GuestMemSys, WinmmExtHost, WinmmExtStateLease } {
     if wide {
         return ll_call_mixer(mut state, object, MXDM_GETLINEINFO, dst, flags)
     }
@@ -340,7 +340,7 @@ priv fn ll_translated_array(
     count: u64,
     stride: u64,
     array_va: u64,
-) -> u32 needs { port_guest_mem.GuestMemSys, WinmmExtHost } {
+) -> u32 needs { port_guest_mem.GuestMemSys, WinmmExtHost, WinmmExtStateLease } {
     let controls = msg == MXDM_GETLINECONTROLS
     let (offset, ansi_size, wide_size) = if controls { (16u64, 148u64, 228u64) } else { (20u64, 72u64, 136u64) }
     let .Some(needed) = ll_array_size(count, stride, ansi_size) else { return MMSYSERR_INVALPARAM }
@@ -410,7 +410,7 @@ pub fn ll_mixer_controls(
     req_va: u64,
     flags: u32,
     wide: bool,
-) -> u32 needs { port_guest_mem.GuestMemSys, WinmmExtHost } {
+) -> u32 needs { port_guest_mem.GuestMemSys, WinmmExtHost, WinmmExtStateLease } {
     let count = (guest_rd_u32(req_va + 12u64) ?? 0u32).to_u64()
     let stride = (guest_rd_u32(req_va + 16u64) ?? 0u32).to_u64()
     let array_va = guest_rd_u64(req_va + 20u64) ?? 0u64
@@ -434,7 +434,7 @@ priv fn ll_mixer_details(
     flags: u32,
     set: bool,
     wide: bool,
-) -> u32 needs { port_guest_mem.GuestMemSys, WinmmExtHost } {
+) -> u32 needs { port_guest_mem.GuestMemSys, WinmmExtHost, WinmmExtStateLease } {
     let msg = if set { MXDM_SETCONTROLDETAILS } else { MXDM_GETCONTROLDETAILS }
     let stride = (guest_rd_u32(req_va + 20u64) ?? 0u32).to_u64()
     let array_va = guest_rd_u64(req_va + 24u64) ?? 0u64

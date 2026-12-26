@@ -241,6 +241,12 @@ test "mmdevapi ord6 producer hardening and heuristics rank" {
             assert(invoke_com_slot(mut st, p1, 9u32, [0u64, 0u64, 0u64, factors, rank_out]) == 0u64)
             assert(t_rd32(rank_out) == 0x6000_0032u32)
 
+            // Corrupting secondary IMMEndpoint vtable slot (+8) must fail primary IMMDevice::GetState
+            let saved_ep_vt = t_rd64(ep)
+            t_wr64(ep, saved_ep_vt ^ 0x1000u64)
+            assert(invoke_com_slot(mut st, dev, 6u32, [st_out]) == hr_to_rax(E_INVALIDARG))
+            t_wr64(ep, saved_ep_vt)
+
             safe_com_release(mut st, ep)
             safe_com_release(mut st, dev)
             safe_com_release(mut st, p1)

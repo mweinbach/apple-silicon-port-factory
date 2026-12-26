@@ -45,8 +45,9 @@ pub struct DriverSlot {
     pub release_actions: Vec<DriverReleaseAction>
 }
 
-priv fn drv_send_raw(entry: u64, driver_id: u64, handle: u64, msg: u32, p1: i64, p2: i64) -> i64 needs { WinmmExtHost } {
-    WinmmExtHost.call_guest(
+priv fn drv_send_raw(mut state: WinmmExtState, entry: u64, driver_id: u64, handle: u64, msg: u32, p1: i64, p2: i64) -> i64 needs { WinmmExtHost, WinmmExtStateLease } {
+    winmm_call_guest(
+        mut state,
         entry,
         driver_id,
         handle,
@@ -59,9 +60,9 @@ priv fn drv_send_raw(entry: u64, driver_id: u64, handle: u64, msg: u32, p1: i64,
     ).cast_signed()
 }
 
-priv fn drv_shutdown(entry: u64, driver_id: u64, handle: u64) needs { WinmmExtHost } {
-    let _ = drv_send_raw(entry, driver_id, handle, DRV_DISABLE, 0i64, 0i64)
-    let _ = drv_send_raw(entry, driver_id, handle, DRV_FREE, 0i64, 0i64)
+priv fn drv_shutdown(mut state: WinmmExtState, entry: u64, driver_id: u64, handle: u64) needs { WinmmExtHost, WinmmExtStateLease } {
+    let _ = drv_send_raw(mut state, entry, driver_id, handle, DRV_DISABLE, 0i64, 0i64)
+    let _ = drv_send_raw(mut state, entry, driver_id, handle, DRV_FREE, 0i64, 0i64)
 }
 
 priv fn drv_run_release_actions(mut state: WinmmExtState, actions: Vec<DriverReleaseAction>) {
@@ -201,7 +202,7 @@ priv fn drv_open_instances(
     file: str,
     arg_ptr: i64,
     data: i64,
-) -> Option<u64> needs { WinmmExtHost } {
+) -> Option<u64> needs { WinmmExtHost, WinmmExtStateLease } {
     if drv_module_transitioning(state, lib_base) {
         WinmmExtHost.free_library(lib_base)
         return .None
@@ -212,18 +213,18 @@ priv fn drv_open_instances(
         return .None
     }
     if first {
-        if drv_send_raw(entry, 0u64, handle, DRV_LOAD, 0i64, 0i64) != 1i64 {
+        if drv_send_raw(mut state, entry, 0u64, handle, DRV_LOAD, 0i64, 0i64) != 1i64 {
             drv_retire(mut state, handle)
             return .None
         }
-        let _ = drv_send_raw(entry, 0u64, handle, DRV_ENABLE, 0i64, 0i64)
+        let _ = drv_send_raw(mut state, entry, 0u64, handle, DRV_ENABLE, 0i64, 0i64)
     }
     let session = first && data != 0i64
     let open_p2 = if session { 0i64 } else { data }
-    let driver_id = drv_send_raw(entry, 0u64, handle, DRV_OPEN, arg_ptr, open_p2).cast_unsigned()
+    let driver_id = drv_send_raw(mut state, entry, 0u64, handle, DRV_OPEN, arg_ptr, open_p2).cast_unsigned()
     if driver_id == 0u64 {
         if first {
-            drv_shutdown(entry, 0u64, handle)
+            drv_shutdown(mut state, entry, 0u64, handle)
         }
         drv_retire(mut state, handle)
         return .None
@@ -236,7 +237,7 @@ priv fn drv_open_instances(
     if drv_load_library(file) is .Some((b2, e2)) {
         if b2 == lib_base {
             if drv_insert(mut state, b2, e2) is .Some(h2) {
-                let id2 = drv_send_raw(e2, 0u64, h2, DRV_OPEN, 0i64, data).cast_unsigned()
+                let id2 = drv_send_raw(mut state, e2, 0u64, h2, DRV_OPEN, 0i64, data).cast_unsigned()
                 if id2 != 0u64 {
                     drv_publish(mut state, handle, driver_id, .Session)
                     drv_publish(mut state, h2, id2, .Open)
@@ -250,8 +251,8 @@ priv fn drv_open_instances(
             WinmmExtHost.free_library(b2)
         }
     }
-    let _ = drv_send_raw(entry, driver_id, handle, DRV_CLOSE, 0i64, 0i64)
-    drv_shutdown(entry, driver_id, handle)
+    let _ = drv_send_raw(mut state, entry, driver_id, handle, DRV_CLOSE, 0i64, 0i64)
+    drv_shutdown(mut state, entry, driver_id, handle)
     drv_retire(mut state, handle)
     .None
 }
@@ -260,7 +261,7 @@ priv fn drv_try_open(
     mut state: WinmmExtState,
     command: str,
     data: i64,
-) -> Option<u64> needs { port_guest_mem.GuestMemSys, WinmmExtHost } {
+) -> Option<u64> needs { port_guest_mem.GuestMemSys, WinmmExtHost, WinmmExtStateLease } {
     let .Some((file, args_opt)) = drv_command_parts(command) else { return .None }
     let arg_va: u64 = 0u64
     if args_opt is .Some(args) {
@@ -322,7 +323,7 @@ pub fn open_driver_str(
     name: str,
     section: Option<str>,
     data: i64,
-) -> u64 needs { port_guest_mem.GuestMemSys, WinmmExtHost } {
+) -> u64 needs { port_guest_mem.GuestMemSys, WinmmExtHost, WinmmExtStateLease } {
     if name.is_empty() {
         return 0u64
     }
@@ -345,7 +346,7 @@ priv fn open_driver_encoded(
     section_va: u64,
     data: i64,
     wide: bool,
-) -> u64 needs { port_guest_mem.GuestMemSys, WinmmExtHost } {
+) -> u64 needs { port_guest_mem.GuestMemSys, WinmmExtHost, WinmmExtStateLease } {
     if name_va <= 0xFFFFu64 || (section_va != 0u64 && section_va <= 0xFFFFu64) {
         return 0u64
     }
@@ -364,7 +365,7 @@ pub fn open_driver_w(
     name_va: u64,
     section_va: u64,
     data: i64,
-) -> u64 needs { port_guest_mem.GuestMemSys, WinmmExtHost } {
+) -> u64 needs { port_guest_mem.GuestMemSys, WinmmExtHost, WinmmExtStateLease } {
     open_driver_encoded(mut state, name_va, section_va, data, true)
 }
 
@@ -373,7 +374,7 @@ pub fn open_driver_a(
     name_va: u64,
     section_va: u64,
     data: i64,
-) -> u64 needs { port_guest_mem.GuestMemSys, WinmmExtHost } {
+) -> u64 needs { port_guest_mem.GuestMemSys, WinmmExtHost, WinmmExtStateLease } {
     open_driver_encoded(mut state, name_va, section_va, data, false)
 }
 
@@ -390,7 +391,7 @@ priv fn drv_begin_call(mut state: WinmmExtState, handle: u64) -> Option<(u64, u6
     .Some(info)
 }
 
-priv fn drv_end_call(mut state: WinmmExtState, handle: u64, lib_base: u64) needs { WinmmExtHost } {
+priv fn drv_end_call(mut state: WinmmExtState, handle: u64, lib_base: u64) needs { WinmmExtHost, WinmmExtStateLease } {
     let should_drain = false
     if state.drivers.remove(handle) is .Some(slot_raw) {
         let slot = move slot_raw
@@ -412,9 +413,9 @@ pub fn send_driver_checked(
     msg: u32,
     p1: i64,
     p2: i64,
-) -> Option<i64> needs { WinmmExtHost } {
+) -> Option<i64> needs { WinmmExtHost, WinmmExtStateLease } {
     let .Some((entry, driver_id, base)) = drv_begin_call(mut state, handle) else { return .None }
-    let ret = drv_send_raw(entry, driver_id, handle, msg, p1, p2)
+    let ret = drv_send_raw(mut state, entry, driver_id, handle, msg, p1, p2)
     drv_end_call(mut state, handle, base)
     .Some(ret)
 }
@@ -425,7 +426,7 @@ pub fn send_driver_message(
     msg: u32,
     p1: i64,
     p2: i64,
-) -> i64 needs { WinmmExtHost } {
+) -> i64 needs { WinmmExtHost, WinmmExtStateLease } {
     send_driver_checked(mut state, handle, msg, p1, p2) ?? 0i64
 }
 
@@ -501,16 +502,16 @@ priv fn drv_begin_close(mut state: WinmmExtState, handle: u64) -> Option<Closing
     })
 }
 
-priv fn drv_finish_close(mut state: WinmmExtState, c: ClosingDriver, p1: i64, p2: i64) needs { WinmmExtHost } {
-    let _ = drv_send_raw(c.entry, c.driver_id, c.handle, DRV_CLOSE, p1, p2)
+priv fn drv_finish_close(mut state: WinmmExtState, c: ClosingDriver, p1: i64, p2: i64) needs { WinmmExtHost, WinmmExtStateLease } {
+    let _ = drv_send_raw(mut state, c.entry, c.driver_id, c.handle, DRV_CLOSE, p1, p2)
     if c.has_session {
-        let _ = drv_send_raw(c.sess_entry, c.sess_driver_id, c.sess_handle, DRV_CLOSE, 0i64, 0i64)
+        let _ = drv_send_raw(mut state, c.sess_entry, c.sess_driver_id, c.sess_handle, DRV_CLOSE, 0i64, 0i64)
     }
     if c.last {
         if c.has_session {
-            drv_shutdown(c.sess_entry, c.sess_driver_id, c.sess_handle)
+            drv_shutdown(mut state, c.sess_entry, c.sess_driver_id, c.sess_handle)
         } else {
-            drv_shutdown(c.entry, c.driver_id, c.handle)
+            drv_shutdown(mut state, c.entry, c.driver_id, c.handle)
         }
     }
     if c.has_session {
@@ -525,7 +526,7 @@ pub fn release_driver(
     mut state: WinmmExtState,
     handle: u64,
     action: Option<DriverReleaseAction>,
-) needs { WinmmExtHost } {
+) needs { WinmmExtHost, WinmmExtStateLease } {
     let base: u64 = 0u64
     let found = false
     if state.drivers.remove(handle) is .Some(slot_raw) {
@@ -550,7 +551,7 @@ pub fn release_driver(
     drain_driver_releases(mut state, base)
 }
 
-priv fn drain_driver_releases(mut state: WinmmExtState, base: u64) needs { WinmmExtHost } {
+priv fn drain_driver_releases(mut state: WinmmExtState, base: u64) needs { WinmmExtHost, WinmmExtStateLease } {
     loop {
         let pending_handle: u64 = 0u64
         for k in state.drivers.keys_view() {
@@ -574,7 +575,7 @@ pub fn close_driver(
     handle: u64,
     p1: i64,
     p2: i64,
-) -> i64 needs { WinmmExtHost } {
+) -> i64 needs { WinmmExtHost, WinmmExtStateLease } {
     let .Some(closing) = drv_begin_close(mut state, handle) else { return 0i64 }
     let base = closing.lib_base
     drv_finish_close(mut state, closing, p1, p2)

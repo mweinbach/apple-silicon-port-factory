@@ -323,12 +323,13 @@ priv fn mmio_proc_send(
     msg: u32,
     a: i64,
     b: i64,
-) -> (i64, MmioInfo) needs { port_guest_mem.GuestMemSys, WinmmExtHost } {
+) -> (i64, MmioInfo) needs { port_guest_mem.GuestMemSys, WinmmExtHost, WinmmExtStateLease } {
     let .Some(va) = state_alloc_guest(mut state, MMIOINFO_SIZE) else {
         return (MMSYSERR_NOMEM.to_u64().cast_signed(), info)
     }
     let _ = write_mmio_info(va, info)
-    let ret = WinmmExtHost.call_guest(
+    let ret = winmm_call_guest(
+        mut state,
         proc.callback,
         va,
         msg.to_u64(),
@@ -351,7 +352,7 @@ priv fn mmio_proc_filenames(
     msg: u32,
     a_opt: Option<str>,
     b_opt: Option<str>,
-) -> (i64, MmioInfo) needs { port_guest_mem.GuestMemSys, WinmmExtHost } {
+) -> (i64, MmioInfo) needs { port_guest_mem.GuestMemSys, WinmmExtHost, WinmmExtStateLease } {
     let a_va: u64 = 0u64
     let b_va: u64 = 0u64
     if a_opt is .Some(a) {
@@ -494,7 +495,7 @@ priv fn mmio_backing_send(
     msg: u32,
     a: i64,
     b: i64,
-) -> i64 needs { port_guest_mem.GuestMemSys, WinmmExtHost } {
+) -> i64 needs { port_guest_mem.GuestMemSys, WinmmExtHost, WinmmExtStateLease } {
     if !st.has_proc {
         return MMSYSERR_NOTSUPPORTED.to_u64().cast_signed()
     }
@@ -518,7 +519,7 @@ priv fn mmio_backing_seek_disk(
     mut state: WinmmExtState,
     mut st: MmioBacking,
     target: u64,
-) -> Result<(), u32> needs { port_guest_mem.GuestMemSys, WinmmExtHost } {
+) -> Result<(), u32> needs { port_guest_mem.GuestMemSys, WinmmExtHost, WinmmExtStateLease } {
     if target > 0x7FFF_FFFFu64 {
         return .Err(MMIOERR_CANNOTSEEK)
     }
@@ -543,7 +544,7 @@ priv fn mmio_backing_disk_write(
     mut st: MmioBacking,
     src_va: u64,
     count: u64,
-) -> Result<u64, u32> needs { port_guest_mem.GuestMemSys, WinmmExtHost } {
+) -> Result<u64, u32> needs { port_guest_mem.GuestMemSys, WinmmExtHost, WinmmExtStateLease } {
     let n: u64 = if st.file is .Some(fh) {
         let .Some(written) = WinmmExtHost.file_write(fh, src_va, count.to_u32()) else {
             return .Err(MMIOERR_CANNOTWRITE)
@@ -568,7 +569,7 @@ priv fn mmio_backing_disk_read(
     mut st: MmioBacking,
     dst_va: u64,
     raw_count: u64,
-) -> Result<u64, u32> needs { port_guest_mem.GuestMemSys, WinmmExtHost } {
+) -> Result<u64, u32> needs { port_guest_mem.GuestMemSys, WinmmExtHost, WinmmExtStateLease } {
     let avail = if st.disk_offset >= 0x7FFF_FFFFu64 { 0u64 } else { 0x7FFF_FFFFu64 - st.disk_offset }
     let count = if raw_count < avail { raw_count } else { avail }
     if count == 0u64 {
@@ -597,7 +598,7 @@ priv fn mmio_backing_flush(
     mut state: WinmmExtState,
     mut st: MmioBacking,
     empty: bool,
-) -> Result<(), u32> needs { port_guest_mem.GuestMemSys, WinmmExtHost } {
+) -> Result<(), u32> needs { port_guest_mem.GuestMemSys, WinmmExtHost, WinmmExtStateLease } {
     if !mmio_is_memory(st) {
         if (st.flags & MMIO_DIRTY) != 0u32 {
             if st.disk_offset != st.offset {
@@ -619,7 +620,7 @@ priv fn mmio_backing_flush(
 priv fn mmio_backing_refill(
     mut state: WinmmExtState,
     mut st: MmioBacking,
-) -> Result<(), u32> needs { port_guest_mem.GuestMemSys, WinmmExtHost } {
+) -> Result<(), u32> needs { port_guest_mem.GuestMemSys, WinmmExtHost, WinmmExtStateLease } {
     let _ = mmio_backing_flush(mut state, mut st, true)?
     let got = mmio_backing_disk_read(mut state, mut st, st.buf_base, st.buf_len)?
     st.end_read = got
@@ -630,7 +631,7 @@ priv fn mmio_backing_seek_to(
     mut state: WinmmExtState,
     mut st: MmioBacking,
     target: u64,
-) -> Result<u64, u32> needs { port_guest_mem.GuestMemSys, WinmmExtHost } {
+) -> Result<u64, u32> needs { port_guest_mem.GuestMemSys, WinmmExtHost, WinmmExtStateLease } {
     if target > 0x7FFF_FFFFu64 {
         return .Err(MMIOERR_CANNOTSEEK)
     }
@@ -663,7 +664,7 @@ priv fn mmio_backing_read_into(
     mut st: MmioBacking,
     dst_va: u64,
     count: u64,
-) -> Result<u64, u32> needs { port_guest_mem.GuestMemSys, WinmmExtHost } {
+) -> Result<u64, u32> needs { port_guest_mem.GuestMemSys, WinmmExtHost, WinmmExtStateLease } {
     if count == 0u64 {
         return .Ok(0u64)
     }
@@ -709,7 +710,7 @@ priv fn mmio_backing_write_from(
     mut st: MmioBacking,
     src_va: u64,
     count: u64,
-) -> Result<u64, u32> needs { port_guest_mem.GuestMemSys, WinmmExtHost } {
+) -> Result<u64, u32> needs { port_guest_mem.GuestMemSys, WinmmExtHost, WinmmExtStateLease } {
     if !mmio_is_writable(st) {
         return .Err(MMIOERR_CANNOTWRITE)
     }
@@ -846,7 +847,7 @@ priv fn mmio_open_impl(
     info_va: u64,
     flags: u32,
     wide: bool,
-) -> u64 needs { port_guest_mem.GuestMemSys, WinmmExtHost } {
+) -> u64 needs { port_guest_mem.GuestMemSys, WinmmExtHost, WinmmExtStateLease } {
     let info = if info_va == 0u64 {
         MmioInfo.zero()
     } else {
@@ -1016,21 +1017,21 @@ pub fn mmio_open_str(
     mut state: WinmmExtState,
     name: str,
     flags: u32,
-) -> u64 needs { port_guest_mem.GuestMemSys, WinmmExtHost } {
+) -> u64 needs { port_guest_mem.GuestMemSys, WinmmExtHost, WinmmExtStateLease } {
     mmio_open_impl(mut state, .Some(name.clone()), 0u64, flags, true)
 }
 
-pub fn mmio_open_a(mut state: WinmmExtState, name_va: u64, info_va: u64, flags: u32) -> u64 needs { port_guest_mem.GuestMemSys, WinmmExtHost } {
+pub fn mmio_open_a(mut state: WinmmExtState, name_va: u64, info_va: u64, flags: u32) -> u64 needs { port_guest_mem.GuestMemSys, WinmmExtHost, WinmmExtStateLease } {
     let name_opt = read_guest_text_opt(name_va, false, 32768u64)
     mmio_open_impl(mut state, name_opt, info_va, flags, false)
 }
 
-pub fn mmio_open_w(mut state: WinmmExtState, name_va: u64, info_va: u64, flags: u32) -> u64 needs { port_guest_mem.GuestMemSys, WinmmExtHost } {
+pub fn mmio_open_w(mut state: WinmmExtState, name_va: u64, info_va: u64, flags: u32) -> u64 needs { port_guest_mem.GuestMemSys, WinmmExtHost, WinmmExtStateLease } {
     let name_opt = read_guest_text_opt(name_va, true, 32768u64)
     mmio_open_impl(mut state, name_opt, info_va, flags, true)
 }
 
-pub fn mmio_send_message(mut state: WinmmExtState, handle: u64, msg: u32, a: i64, b: i64) -> i64 needs { port_guest_mem.GuestMemSys, WinmmExtHost } {
+pub fn mmio_send_message(mut state: WinmmExtState, handle: u64, msg: u32, a: i64, b: i64) -> i64 needs { port_guest_mem.GuestMemSys, WinmmExtHost, WinmmExtStateLease } {
     if msg < MMIOM_USER {
         return MMSYSERR_INVALPARAM.to_u64().cast_signed()
     }
@@ -1080,7 +1081,7 @@ pub fn mmio_set_buffer(
     ptr: u64,
     len: i32,
     _flags: u32,
-) -> u32 needs { port_guest_mem.GuestMemSys, WinmmExtHost } {
+) -> u32 needs { port_guest_mem.GuestMemSys, WinmmExtHost, WinmmExtStateLease } {
     let st = match mmio_checkout(mut state, handle) {
         .Ok(s) => s
         .Err(e) => return e
@@ -1123,7 +1124,7 @@ pub fn mmio_set_buffer(
     MMSYSERR_NOERROR
 }
 
-pub fn mmio_flush(mut state: WinmmExtState, handle: u64, flags: u32) -> u32 needs { port_guest_mem.GuestMemSys, WinmmExtHost } {
+pub fn mmio_flush(mut state: WinmmExtState, handle: u64, flags: u32) -> u32 needs { port_guest_mem.GuestMemSys, WinmmExtHost, WinmmExtStateLease } {
     let st = match mmio_checkout(mut state, handle) {
         .Ok(s) => s
         .Err(e) => return e
@@ -1141,7 +1142,7 @@ pub fn mmio_advance(
     handle: u64,
     info_va: u64,
     flags: u32,
-) -> u32 needs { port_guest_mem.GuestMemSys, WinmmExtHost } {
+) -> u32 needs { port_guest_mem.GuestMemSys, WinmmExtHost, WinmmExtStateLease } {
     let st = match mmio_checkout(mut state, handle) {
         .Ok(s) => s
         .Err(e) => return e

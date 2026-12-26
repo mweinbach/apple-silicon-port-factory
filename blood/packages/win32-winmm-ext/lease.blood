@@ -1,0 +1,90 @@
+// SPDX-License-Identifier: LGPL-2.1-or-later
+// Derived from crates/win32-rt/src/misc/winmm* and third_party/wine-12/dlls/winmm
+// (LGPL-2.1-or-later). Copyright 1993-1994 Martin Ayotte, 1998-2002 Eric Pouech,
+// and the Wine project. See LICENSE-LGPL-2.1.
+
+/// Ownership-transfer lease service and unlocked re-entrant dispatcher for
+/// `win32_winmm_ext` (slot `0x01`), releasing `WinmmExtState` across guest
+/// callbacks (`DriverProc`, `DriverCallback`, `midMessage`/`modMessage`/
+/// `auxMessage`/`mxdMessage`, MCI yield procs, and custom MMIO IOProcs) so
+/// re-entrant `winmm.dll` calls observe live state instead of `BUSY re-entrant`.
+namespace win32_winmm_ext
+
+/// Ownership-transfer lease over `WinmmExtState` (mirrors `Gaming2StateLease`).
+pub service WinmmExtStateLease {
+    fn take() -> Option<WinmmExtState>
+    fn put(move st: WinmmExtState)
+}
+
+/// No-op lease for direct non-leased callers (`dispatch_va*` and unit tests).
+priv layer NoopWinmmExtLease: WinmmExtStateLease {
+    fn take() -> Option<WinmmExtState> { .None }
+    fn put(move _st: WinmmExtState) {}
+}
+
+/// Outcome of `try_dispatch_unlocked`.
+@derive(Copy)
+pub enum WinmmExtUnlockedResult {
+    Handled(u64)
+    StateUnavailable
+    Fallback
+}
+
+/// Invoke a guest callback VA while temporarily returning `state` to the active
+/// `WinmmExtStateLease` (if leased), then re-acquiring the updated `state`.
+priv fn winmm_call_guest(
+    mut state: WinmmExtState,
+    fn_va: u64,
+    a0: u64,
+    a1: u64,
+    a2: u64,
+    a3: u64,
+    a4: u64,
+    a5: u64,
+    a6: u64,
+    a7: u64,
+) -> u64 needs { WinmmExtHost, WinmmExtStateLease } {
+    if !state.lease_active {
+        return WinmmExtHost.call_guest(fn_va, a0, a1, a2, a3, a4, a5, a6, a7)
+    }
+    let saved = std.mem.replace(mut state, winmm_empty_placeholder())
+    WinmmExtStateLease.put(move saved)
+    let ret = WinmmExtHost.call_guest(fn_va, a0, a1, a2, a3, a4, a5, a6, a7)
+    if WinmmExtStateLease.take() is .Some(restored) {
+        let _ = std.mem.replace(mut state, move restored)
+    }
+    ret
+}
+
+/// Dispatch a default-band `win32_winmm_ext` export or internal callback thunk
+/// under `WinmmExtStateLease`, releasing `WinmmExtState` around guest callbacks.
+pub fn try_dispatch_unlocked(
+    va: u64,
+    args: [u64],
+) -> WinmmExtUnlockedResult needs {
+    port_guest_mem.GuestMemSys, WinmmExtHost, WinmmExtStateLease
+} {
+    if export_id_from_va(va) is .Some(id) {
+        // Stateless exports (`DefDriverProc`, `DriverCallback`, `DrvDefDriverProc`,
+        // `mciDriverNotify`) touch no `WinmmExtState` and run without taking the lease.
+        match id {
+            1u32 => return .Handled(def_driver_proc(a_u64(args, 0u64), a_u64(args, 1u64), a_u32(args, 2u64), a_i64(args, 3u64), a_i64(args, 4u64)).cast_unsigned())
+            2u32 => return .Handled(driver_callback(a_u64(args, 0u64), a_u32(args, 1u64), a_u64(args, 2u64), a_u32(args, 3u64), a_u64(args, 4u64), a_u64(args, 5u64), a_u64(args, 6u64)).to_u64())
+            4u32 => return .Handled(drv_def_driver_proc(a_u64(args, 0u64), a_u64(args, 1u64), a_u32(args, 2u64), a_i64(args, 3u64), a_i64(args, 4u64)).cast_unsigned())
+            25u32 => return .Handled(mci_driver_notify(a_u64(args, 0u64), a_u32(args, 1u64), a_u32(args, 2u64)).to_u64())
+            _ => {}
+        }
+    } else if !is_thunk_va(va) {
+        return .Fallback
+    }
+    let .Some(st) = WinmmExtStateLease.take() else { return .StateUnavailable }
+    let prev = st.lease_active
+    st.lease_active = true
+    let res = dispatch_va_with_lease_at(mut st, DISPATCH_BASE, DISPATCH_STRIDE, va, args)
+    st.lease_active = prev
+    WinmmExtStateLease.put(move st)
+    match res {
+        .Some(v) => .Handled(v)
+        .None => .Fallback
+    }
+}

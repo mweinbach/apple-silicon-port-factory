@@ -167,7 +167,7 @@ priv fn sound_from_vec(move raw: Vec<u8>) -> Option<SoundData> {
     parse_wav_riff_bytes(move trimmed)
 }
 
-priv fn sound_from_file(mut state: WinmmExtState, name: str) -> Option<SoundData> needs { port_guest_mem.GuestMemSys, WinmmExtHost } {
+priv fn sound_from_file(mut state: WinmmExtState, name: str) -> Option<SoundData> needs { port_guest_mem.GuestMemSys, WinmmExtHost, WinmmExtStateLease } {
     if name.is_empty() {
         return .None
     }
@@ -264,7 +264,7 @@ priv fn sound_scheme(app: str, name: str) -> Option<str> needs { WinmmExtHost } 
     .None
 }
 
-priv fn sound_profile(mut state: WinmmExtState, name: str, flags: u32) -> Option<SoundData> needs { port_guest_mem.GuestMemSys, WinmmExtHost } {
+priv fn sound_profile(mut state: WinmmExtState, name: str, flags: u32) -> Option<SoundData> needs { port_guest_mem.GuestMemSys, WinmmExtHost, WinmmExtStateLease } {
     let ini_file = sound_ini(name)
     if ini_file.is_none() && (flags & SND_NODEFAULT) == 0u32 {
         ini_file = sound_ini("Default")
@@ -304,7 +304,7 @@ priv fn sound_resolve(
     module: u64,
     flags: u32,
     wide: bool,
-) -> Option<SoundData> needs { port_guest_mem.GuestMemSys, WinmmExtHost } {
+) -> Option<SoundData> needs { port_guest_mem.GuestMemSys, WinmmExtHost, WinmmExtStateLease } {
     let kind = flags & SND_SOURCES
     if kind == SND_RESOURCE {
         if module == 0u64 && !WinmmExtHost.has_guest_loader() {
@@ -442,7 +442,7 @@ pub fn play_sound_str(
     mut state: WinmmExtState,
     name: str,
     flags: u32,
-) -> u32 needs { port_guest_mem.GuestMemSys, WinmmExtHost } {
+) -> u32 needs { port_guest_mem.GuestMemSys, WinmmExtHost, WinmmExtStateLease } {
     let .Some(va) = state_alloc_wide_z(mut state, name) else { return 0u32 }
     let ret = play_sound_impl(mut state, va, 0u64, flags, true)
     state_free_guest(mut state, va)
@@ -455,7 +455,7 @@ priv fn play_sound_impl(
     module: u64,
     flags: u32,
     wide: bool,
-) -> u32 needs { port_guest_mem.GuestMemSys, WinmmExtHost } {
+) -> u32 needs { port_guest_mem.GuestMemSys, WinmmExtHost, WinmmExtStateLease } {
     let no_stop = (flags & SND_NOSTOP) != 0u32
     if name_va == 0u64 || (flags & SND_PURGE) != 0u32 {
         return if ps_stop_current(mut state, no_stop) { 1u32 } else { 0u32 }
@@ -536,18 +536,18 @@ priv fn play_sound_impl(
     if ok { 1u32 } else { 0u32 }
 }
 
-pub fn play_sound_a(mut state: WinmmExtState, name_va: u64, module: u64, flags: u32) -> u32 needs { port_guest_mem.GuestMemSys, WinmmExtHost } {
+pub fn play_sound_a(mut state: WinmmExtState, name_va: u64, module: u64, flags: u32) -> u32 needs { port_guest_mem.GuestMemSys, WinmmExtHost, WinmmExtStateLease } {
     play_sound_impl(mut state, name_va, module, flags, false)
 }
 
-pub fn play_sound_w(mut state: WinmmExtState, name_va: u64, module: u64, flags: u32) -> u32 needs { port_guest_mem.GuestMemSys, WinmmExtHost } {
+pub fn play_sound_w(mut state: WinmmExtState, name_va: u64, module: u64, flags: u32) -> u32 needs { port_guest_mem.GuestMemSys, WinmmExtHost, WinmmExtStateLease } {
     play_sound_impl(mut state, name_va, module, flags, true)
 }
 
-pub fn snd_play_sound_a(mut state: WinmmExtState, name_va: u64, flags: u32) -> u32 needs { port_guest_mem.GuestMemSys, WinmmExtHost } {
+pub fn snd_play_sound_a(mut state: WinmmExtState, name_va: u64, flags: u32) -> u32 needs { port_guest_mem.GuestMemSys, WinmmExtHost, WinmmExtStateLease } {
     play_sound_impl(mut state, name_va, 0u64, flags & SND_LEGACY_FLAGS, false)
 }
 
-pub fn snd_play_sound_w(mut state: WinmmExtState, name_va: u64, flags: u32) -> u32 needs { port_guest_mem.GuestMemSys, WinmmExtHost } {
+pub fn snd_play_sound_w(mut state: WinmmExtState, name_va: u64, flags: u32) -> u32 needs { port_guest_mem.GuestMemSys, WinmmExtHost, WinmmExtStateLease } {
     play_sound_impl(mut state, name_va, 0u64, flags & SND_LEGACY_FLAGS, true)
 }

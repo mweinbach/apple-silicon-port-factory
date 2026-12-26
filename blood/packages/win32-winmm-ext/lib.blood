@@ -434,6 +434,7 @@ pub struct WinmmExtState {
     pub dispatch_base: u64
     pub dispatch_stride: u64
     pub destroyed: bool
+    priv lease_active: bool = false
     priv heap: Option<win32_rt_base.GuestHeap>
     priv vm_allocs: Map<u64, u64>
     priv next_hdrvr: u64
@@ -528,6 +529,49 @@ pub fn WinmmExtState.with_dispatch_base(
         joy_slots: move jslots
         joy_thresholds: move jthresh
         joy_captures: move jcaps
+        joy_next_gen: 1u64
+    }
+}
+
+/// Zero-allocation placeholder swapped into `mut state` while `WinmmExtState`
+/// is returned to `WinmmExtStateLease` across a guest callback.
+priv fn winmm_empty_placeholder() -> WinmmExtState {
+    WinmmExtState {
+        dispatch_base: DISPATCH_BASE
+        dispatch_stride: DISPATCH_STRIDE
+        destroyed: true
+        lease_active: false
+        heap: .None
+        vm_allocs: Map.new()
+        next_hdrvr: HDRVR_INITIAL
+        next_mm_handle: MM_HANDLE_INITIAL
+        mm_handle_exhausted: false
+        next_mmio_handle: MMIO_HANDLE_INITIAL
+        next_proc_id: 1u64
+        next_mci_table_gen: 1u64
+        drivers: Map.new()
+        mmio_procs: []
+        mmio_streams: Map.new()
+        wave_ports: Map.new()
+        wave_mixers: Map.new()
+        mixer_handles: Map.new()
+        ll_initialized: false
+        ll_aux: LowLevelGroup.empty()
+        ll_mixer: LowLevelGroup.empty()
+        ll_midi_in: LowLevelGroup.empty()
+        ll_midi_out: LowLevelGroup.empty()
+        ll_midi_map: .First
+        ll_drivers: Map.new()
+        ll_ports: Map.new()
+        play_sound: .None
+        mci_devices: []
+        mci_free_ids: []
+        mci_retiring: Map.new()
+        mci_tables: []
+        joy_started: false
+        joy_slots: []
+        joy_thresholds: []
+        joy_captures: []
         joy_next_gen: 1u64
     }
 }
@@ -684,10 +728,12 @@ pub fn WinmmExtState.pump(
     if state.destroyed {
         return
     }
-    pump_wave_ports(mut state)
-    pump_play_sound(mut state, now_ms)
-    pump_mci_playbacks(mut state)
-    pump_joy_captures(mut state, now_ms)
+    provide { NoopWinmmExtLease } {
+        pump_wave_ports(mut state)
+        pump_play_sound(mut state, now_ms)
+        pump_mci_playbacks(mut state)
+        pump_joy_captures(mut state, now_ms)
+    }
 }
 
 /// Return the active thunk VA for `thunk_id` using `state`'s dispatch base/stride.
@@ -1291,14 +1337,15 @@ priv fn mm_callback_release(cb: MmCallback) needs { WinmmExtHost } {
 }
 
 priv fn mm_callback_notify(
+    mut state: WinmmExtState,
     cb: MmCallback,
     device: u64,
     msg: u32,
     param: u64,
-) needs { WinmmExtHost } {
+) needs { WinmmExtHost, WinmmExtStateLease } {
     if cb.event_token != 0u64 {
         let _ = WinmmExtHost.signal_retained_event(cb.event_token)
     } else if cb.kind != 0u32 && cb.callback != 0u64 {
-        let _ = driver_callback(cb.callback, cb.kind, device, msg, cb.instance, param, 0u64)
+        let _ = driver_callback_unlocked(mut state, cb.callback, cb.kind, device, msg, cb.instance, param, 0u64)
     }
 }

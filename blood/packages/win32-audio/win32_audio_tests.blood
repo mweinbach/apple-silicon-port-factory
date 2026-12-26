@@ -1167,12 +1167,18 @@ test "device enum hotplug poll session endpoint volume channel volume capture lo
         assert av_st.active_group_count() == 1u64
         let hp = (try port_guest_mem.rd_u64(ctx_p)).ok() ?? 0u64
         assert hp != 0u64
-        assert av_st.join_thread_ordering_group(ctx_c, guid_va, true) == win32_abi_core.TRUE
-        let hc = (try port_guest_mem.rd_u64(ctx_c)).ok() ?? 0u64
-        assert av_st.wait_on_thread_ordering_group(hc) == win32_abi_core.TRUE
+        // Duplicate active GUID and same-thread re-join must fail with ERROR_ALREADY_EXISTS without overwriting ctx_c.
+        assert (try port_guest_mem.wr_u64(ctx_c, 0xABCDu64)) is .Ok(())
+        assert av_st.create_thread_ordering_group(ctx_c, period_va, guid_va, 0u64) == win32_abi_core.FALSE
+        assert win32_rt_base.tls_get_last_error() == win32_abi_core.ERROR_ALREADY_EXISTS
+        assert av_st.join_thread_ordering_group(ctx_c, guid_va, true) == win32_abi_core.FALSE
+        assert win32_rt_base.tls_get_last_error() == win32_abi_core.ERROR_ALREADY_EXISTS
+        assert (try port_guest_mem.rd_u64(ctx_c)).ok() == .Some(0xABCDu64)
+        assert av_st.wait_on_thread_ordering_group(hp) == win32_abi_core.TRUE
         assert av_st.leave_thread_ordering_group(hp) == win32_abi_core.FALSE
-        assert av_st.leave_thread_ordering_group(hc) == win32_abi_core.TRUE
         assert av_st.delete_thread_ordering_group(hp) == win32_abi_core.TRUE
+        assert av_st.wait_on_thread_ordering_group(hp) == win32_abi_core.FALSE
+        assert win32_rt_base.tls_get_last_error() == win32_abi_core.ERROR_ACCESS_DENIED
         assert av_st.active_group_count() == 0u64
         // `THREAD_ORDER_GROUP_INFINITE_TIMEOUT` (`(LARGE_INTEGER*)-1`) must not be dereferenced.
         assert (try write_guid_guest(guid_va, nil)) is .Ok(())
@@ -1194,6 +1200,10 @@ test "device enum hotplug poll session endpoint volume channel volume capture lo
         assert hm != 0u64
         assert av_st.revert_thread_characteristics(hm) == win32_abi_core.TRUE
         av_st.destroy()
+
+        // AudioState.new_headless() exposes both deterministic render and capture endpoints.
+        assert (try st.enumerator.get_default_audio_endpoint(DATA_FLOW_CAPTURE, ROLE_CONSOLE)).is_ok()
+        assert (try st.enumerator.get_default_audio_endpoint(DATA_FLOW_RENDER, ROLE_CONSOLE)).is_ok()
 
         free_page(page, sz)
         st.destroy()

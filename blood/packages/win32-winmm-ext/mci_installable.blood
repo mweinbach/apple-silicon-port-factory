@@ -43,7 +43,7 @@ priv fn mci_inst_send(
     msg: u32,
     flags: u64,
     param: u64,
-) -> Result<u32, u32> needs { WinmmExtHost } {
+) -> Result<u32, u32> needs { WinmmExtHost, WinmmExtStateLease } {
     let .Some(raw) = send_driver_checked(mut state, handle, msg, flags.cast_signed(), param.cast_signed()) else {
         return .Err(MCI_INVALID_ID)
     }
@@ -65,7 +65,7 @@ pub fn mci_inst_open(
     text: bool,
     common: u32,
     callback: Option<u64>,
-) -> Result<MciReply, u32> needs { port_guest_mem.GuestMemSys, WinmmExtHost } {
+) -> Result<MciReply, u32> needs { port_guest_mem.GuestMemSys, WinmmExtHost, WinmmExtStateLease } {
     let .Some(name) = o.kind else { return .Err(MCI_TYPE_REQUIRED) }
     if name.is_empty() || name.trim() != name {
         return .Err(MCI_INVALID_NAME)
@@ -184,7 +184,7 @@ pub fn mci_inst_open(
     .Ok(.Opened { id })
 }
 
-priv fn mci_inst_reject(mut state: WinmmExtState, id: u32, handle: u64) needs { WinmmExtHost } {
+priv fn mci_inst_reject(mut state: WinmmExtState, id: u32, handle: u64) needs { WinmmExtHost, WinmmExtStateLease } {
     if mci_find_idx(state, id) is .Some(idx) {
         let data = state.mci_devices[idx].driver_data
         let _ = mci_remove_at(mut state, idx)
@@ -229,7 +229,7 @@ pub fn mci_inst_finish_close(
     c: MciClosingInst,
     common: u32,
     callback: Option<u64>,
-) -> Result<(), u32> needs { port_guest_mem.GuestMemSys, WinmmExtHost } {
+) -> Result<(), u32> needs { port_guest_mem.GuestMemSys, WinmmExtHost, WinmmExtStateLease } {
     let .Some(hwnd_va) = state_alloc_guest(mut state, 8u64) else { return .Err(MCI_OUT_OF_MEMORY) }
     let _ = guest_wr_u64(hwnd_va, callback ?? 0u64)
     let res: Result<u32, u32> = if c.release_only {
@@ -281,7 +281,7 @@ priv fn mci_inst_end_call(mut state: WinmmExtState, id: u32) {
     }
 }
 
-pub fn mci_inst_private(mut state: WinmmExtState, id: u32, msg: u32, flags: u64, param: u64) -> Result<(), u32> needs { WinmmExtHost } {
+pub fn mci_inst_private(mut state: WinmmExtState, id: u32, msg: u32, flags: u64, param: u64) -> Result<(), u32> needs { WinmmExtHost, WinmmExtStateLease } {
     let h = mci_inst_begin_call(mut state, id)?
     let res = mci_inst_send(mut state, h, msg, flags, param)
     mci_inst_end_call(mut state, id)
@@ -294,7 +294,7 @@ priv fn mci_inst_query_info(
     flags: u64,
     callback: u64,
     cap_in: u32,
-) -> Result<str, u32> needs { port_guest_mem.GuestMemSys, WinmmExtHost } {
+) -> Result<str, u32> needs { port_guest_mem.GuestMemSys, WinmmExtHost, WinmmExtStateLease } {
     let cap = if cap_in < 65536u32 { cap_in.to_u64() } else { 65536u64 }
     let .Some(buf_va) = state_alloc_guest(mut state, cap * 2u64) else { return .Err(MCI_OUT_OF_MEMORY) }
     let .Some(p_va) = state_alloc_guest(mut state, 20u64) else {
@@ -332,7 +332,7 @@ pub fn mci_inst_command(
     param: u64,
     wide: bool,
     snap: [u8],
-) -> Result<(), u32> needs { port_guest_mem.GuestMemSys, WinmmExtHost } {
+) -> Result<(), u32> needs { port_guest_mem.GuestMemSys, WinmmExtHost, WinmmExtStateLease } {
     let h = mci_inst_begin_call(mut state, id)?
     if msg == MCI_INFO && !wide {
         let base = (flags & 0xFFFF_FFFFu64).to_u32() & ((MCI_F_NOTIFY | MCI_F_WAIT) ^ std.u32.MAX)
@@ -375,7 +375,7 @@ priv fn fmt2(v: u8) -> str {
     b.to_str() catch { std.Malformed { .. } => "00" }
 }
 
-priv fn mci_inst_render(mut state: WinmmExtState, handle: u64, result: u32, data: u64) -> Result<MciReply, u32> needs { WinmmExtHost } {
+priv fn mci_inst_render(mut state: WinmmExtState, handle: u64, result: u32, data: u64) -> Result<MciReply, u32> needs { WinmmExtHost, WinmmExtStateLease } {
     let val = (data & 0xFFFF_FFFFu64).to_u32()
     let res_id = (val >> 16) & 0xFFFFu32
     let a = (val & 0xFFu32).to_u8()
@@ -429,7 +429,7 @@ pub fn mci_inst_text_command(
     op: MciOperation,
     wait: bool,
     callback: Option<u64>,
-) -> Result<MciReply, u32> needs { port_guest_mem.GuestMemSys, WinmmExtHost } {
+) -> Result<MciReply, u32> needs { port_guest_mem.GuestMemSys, WinmmExtHost, WinmmExtStateLease } {
     let h = mci_inst_begin_call(mut state, id)?
     let flags: u32 = if wait { MCI_F_WAIT } else { 0u32 }
     if callback.is_some() { flags = flags | MCI_F_NOTIFY }

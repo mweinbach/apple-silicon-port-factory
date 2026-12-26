@@ -19,24 +19,25 @@ namespace win32_winmm_ext
 // 1. Registration, dispatch contract, ordinals, thunks, destroy idempotency
 // ---------------------------------------------------------------------------
 
-test "win32_winmm_ext registers 159 disjoint exports + ordinals #3/#4 + 4 thunks" {
-    provide { port_guest_mem.GuestMemSys } {
-        assert EXPORT_COUNT == 159u64
+test "win32_winmm_ext registers 178 exports + ordinals #2/#3/#4 + 4 thunks" {
+    provide { port_guest_mem.GuestMemSys, NoopWinmmExtLease } {
+        assert EXPORT_COUNT == 178u64
         assert DATA_EXPORT_COUNT == 0u64
-        assert FIXED_ORDINAL_COUNT == 2u64
+        assert FIXED_ORDINAL_COUNT == 3u64
         assert DISPATCH_BASE == 0xFFFF_4000_0100_0000u64
         assert DISPATCH_STRIDE == 16u64
-        assert DISPATCH_END == DISPATCH_BASE + 159u64 * 16u64
+        assert DISPATCH_END == DISPATCH_BASE + 178u64 * 16u64
         assert DISPATCH_END < THUNK_BASE
         assert THUNK_COUNT == 4u64
         assert THUNK_END < BAND_END
         assert BAND_END == 0xFFFF_4000_0200_0000u64
 
-        let base_names: Set<str> = Set.new()
-        for bn in win32_winmm.WINMM_EXPORT_NAMES {
-            let _ = base_names.insert(bn.clone())
+        // Disjoint from the 7 core timer exports in `win32_winmm`; covers all 19 non-timer overrides.
+        let timer_names: Set<str> = Set.new()
+        for bi in 0u64..7u64 {
+            let _ = timer_names.insert(win32_winmm.WINMM_EXPORT_NAMES[bi].clone())
         }
-        assert base_names.len() == 26u64
+        assert timer_names.len() == 7u64
 
         let reg = win32_abi_core.DllRegistry.new()
         register_exports(mut reg)
@@ -48,7 +49,7 @@ test "win32_winmm_ext registers 159 disjoint exports + ordinals #3/#4 + 4 thunks
                 assert false
                 return
             }
-            assert !base_names.contains(name)
+            assert !timer_names.contains(name)
             assert seen.insert(name.clone())
             assert export_id_by_name(name) == .Some(id)
             let .Some(va) = export_va_by_id(id) else {
@@ -61,16 +62,22 @@ test "win32_winmm_ext registers 159 disjoint exports + ordinals #3/#4 + 4 thunks
             assert export_id_from_va(va) == .Some(id)
             assert reg.resolve_name(WINMM_DLL, name)? == .FnPtr(va)
         }
-        assert export_name_by_id(159u32).is_none()
+        assert export_name_by_id(178u32).is_none()
+        for bi in 7u64..win32_winmm.WINMM_EXPORT_COUNT {
+            assert seen.contains(win32_winmm.WINMM_EXPORT_NAMES[bi])
+        }
         assert export_id_by_name("NotAnExport").is_none()
         assert !is_dispatch_va(DISPATCH_BASE + 1u64)
         assert !is_dispatch_va(DISPATCH_END)
 
-        // Fixed ordinals: #3 -> mciExecute (id 27), #4 -> CloseDriver (id 0).
+        // Fixed ordinals: #2 -> PlaySoundA (id 159), #3 -> mciExecute (id 27), #4 -> CloseDriver (id 0).
+        let .Some(play_a_id) = export_id_by_name("PlaySoundA") else { assert false; return }
         let .Some(mci_exec_id) = export_id_by_name("mciExecute") else { assert false; return }
         let .Some(close_drv_id) = export_id_by_name("CloseDriver") else { assert false; return }
+        let .Some(play_a_va) = export_va_by_id(play_a_id) else { assert false; return }
         let .Some(mci_exec_va) = export_va_by_id(mci_exec_id) else { assert false; return }
         let .Some(close_drv_va) = export_va_by_id(close_drv_id) else { assert false; return }
+        assert reg.resolve_ordinal(WINMM_DLL, 2u16)? == .FnPtr(play_a_va)
         assert reg.resolve_ordinal(WINMM_DLL, 3u16)? == .FnPtr(mci_exec_va)
         assert reg.resolve_ordinal(WINMM_DLL, 4u16)? == .FnPtr(close_drv_va)
 
@@ -114,7 +121,7 @@ test "win32_winmm_ext registers 159 disjoint exports + ordinals #3/#4 + 4 thunks
 // ---------------------------------------------------------------------------
 
 test "win32_winmm_ext errors, callbacks, and task helpers" {
-    provide { port_guest_mem.GuestMemSys } {
+    provide { port_guest_mem.GuestMemSys, NoopWinmmExtLease } {
         let (page, plen) = t_alloc(4096u64)?
         defer t_free(page, plen)
 
@@ -189,7 +196,7 @@ test "win32_winmm_ext errors, callbacks, and task helpers" {
 // ---------------------------------------------------------------------------
 
 test "win32_winmm_ext mmio memory, RIFF chunks, IOProcs, and disk files" {
-    provide { port_guest_mem.GuestMemSys } {
+    provide { port_guest_mem.GuestMemSys, NoopWinmmExtLease } {
         let (page, plen) = t_alloc(32768u64)?
         defer t_free(page, plen)
 
@@ -319,7 +326,7 @@ test "win32_winmm_ext mmio memory, RIFF chunks, IOProcs, and disk files" {
 // ---------------------------------------------------------------------------
 
 test "win32_winmm_ext installable drivers lifecycle and hidden session" {
-    provide { port_guest_mem.GuestMemSys } {
+    provide { port_guest_mem.GuestMemSys, NoopWinmmExtLease } {
         let (page, plen) = t_alloc(4096u64)?
         defer t_free(page, plen)
 
@@ -372,7 +379,7 @@ test "win32_winmm_ext installable drivers lifecycle and hidden session" {
 // ---------------------------------------------------------------------------
 
 test "win32_winmm_ext format, waveOut/waveIn, and mixer" {
-    provide { port_guest_mem.GuestMemSys } {
+    provide { port_guest_mem.GuestMemSys, NoopWinmmExtLease } {
         let (page, plen) = t_alloc(16384u64)?
         defer t_free(page, plen)
 
@@ -555,7 +562,7 @@ test "win32_winmm_ext format, waveOut/waveIn, and mixer" {
 // ---------------------------------------------------------------------------
 
 test "win32_winmm_ext aux, midiIn/Out, thru, and midiStream" {
-    provide { port_guest_mem.GuestMemSys } {
+    provide { port_guest_mem.GuestMemSys, NoopWinmmExtLease } {
         let (page, plen) = t_alloc(8192u64)?
         defer t_free(page, plen)
 
@@ -640,7 +647,7 @@ test "win32_winmm_ext aux, midiIn/Out, thru, and midiStream" {
 // ---------------------------------------------------------------------------
 
 test "win32_winmm_ext PlaySound and MCI waveaudio + resource tables" {
-    provide { port_guest_mem.GuestMemSys } {
+    provide { port_guest_mem.GuestMemSys, NoopWinmmExtLease } {
         let (page, plen) = t_alloc(16384u64)?
         defer t_free(page, plen)
 
@@ -752,7 +759,7 @@ test "win32_winmm_ext PlaySound and MCI waveaudio + resource tables" {
 // ---------------------------------------------------------------------------
 
 test "win32_winmm_ext joy API, dedup, threshold, and capture polling" {
-    provide { port_guest_mem.GuestMemSys } {
+    provide { port_guest_mem.GuestMemSys, NoopWinmmExtLease } {
         let (page, plen) = t_alloc(4096u64)?
         defer t_free(page, plen)
 

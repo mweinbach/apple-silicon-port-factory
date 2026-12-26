@@ -215,6 +215,17 @@ priv fn t4a_mmdev_purge_cache(ctx: WaveHostCtx) -> i32 needs {
     port_guest_mem.GuestMemSys,
     win32_audio.CoreAudioSys,
 } {
+    // Lock ordering: release `audio_com` before acquiring `audio`.
+    match std.sync.Shared.with(ctx.h.inner, { ri_h => take_lazy(ri_h.ext.audio_com) }) {
+        .Ready(cst) => {
+            cst.device_cache.clear()
+            put_lazy_with(ctx.h, move cst) { ri_h, sg_h => put_lazy_staged(ri_h.ext.audio_com, sg_h) }
+        }
+        .Init => {
+            std.sync.Shared.with(ctx.h.inner) { ri_h => release_lazy_uninit(ri_h.ext.audio_com) }
+        }
+        .Busy => {}
+    }
     match std.sync.Shared.with(ctx.h.inner, { ri_h => take_lazy(ri_h.ext.audio) }) {
         .Ready(ast) => {
             if !ast.is_headless() {

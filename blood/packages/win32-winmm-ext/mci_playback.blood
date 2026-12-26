@@ -301,7 +301,7 @@ priv fn mci_break_pressed(bk: MciBreakKey) -> bool needs { WinmmExtHost } {
     WinmmExtHost.is_key_pressed_remove(bk.key, bk.window ?? 0u64)
 }
 
-priv fn mci_yield_dispatch(default_va: u64, y: MciYield, id: u32) -> u32 needs { WinmmExtHost } {
+priv fn mci_yield_dispatch(mut state: WinmmExtState, default_va: u64, y: MciYield, id: u32) -> u32 needs { WinmmExtHost, WinmmExtStateLease } {
     let is_default = y.proc_va == default_va
     let bk_opt = y.key
     if bk_opt.is_none() && is_default {
@@ -320,14 +320,14 @@ priv fn mci_yield_dispatch(default_va: u64, y: MciYield, id: u32) -> u32 needs {
         }
     }
     if !is_default && y.proc_va != 0u64 {
-        return (WinmmExtHost.call_guest(y.proc_va, id.to_u64(), y.data.to_u64(), 0u64, 0u64, 0u64, 0u64, 0u64, 0u64) & 0xFFFF_FFFFu64).to_u32()
+        return (winmm_call_guest(mut state, y.proc_va, id.to_u64(), y.data.to_u64(), 0u64, 0u64, 0u64, 0u64, 0u64, 0u64) & 0xFFFF_FFFFu64).to_u32()
     }
     WinmmExtHost.pump_sent_messages()
     0u32
 }
 
 /// Internal MCI default yield procedure (`THUNK_ID_MCI_DEFAULT_YIELD`).
-pub fn mci_default_yield(state: WinmmExtState, id: u32, data: u32) -> u32 needs { WinmmExtHost } {
+pub fn mci_default_yield(mut state: WinmmExtState, id: u32, data: u32) -> u32 needs { WinmmExtHost, WinmmExtStateLease } {
     let key: Option<MciBreakKey> = .None
     if mci_find_idx(state, id) is .Some(idx) {
         let ys = state.mci_devices[idx].yield_state
@@ -336,7 +336,7 @@ pub fn mci_default_yield(state: WinmmExtState, id: u32, data: u32) -> u32 needs 
         }
     }
     let def_va = state_thunk_va(state, THUNK_ID_MCI_DEFAULT_YIELD)
-    mci_yield_dispatch(def_va, MciYield { proc_va: def_va, data, key }, id)
+    mci_yield_dispatch(mut state, def_va, MciYield { proc_va: def_va, data, key }, id)
 }
 
 pub fn mci_set_yield_proc(mut state: WinmmExtState, id: u32, proc_va: u64, data: u32) -> u32 {
@@ -372,14 +372,14 @@ pub fn mci_get_yield_proc(state: WinmmExtState, id: u32, data_va: u64) -> u64 ne
     ys.proc_va
 }
 
-pub fn mci_driver_yield(mut state: WinmmExtState, id: u32) -> u32 needs { WinmmExtHost } {
+pub fn mci_driver_yield(mut state: WinmmExtState, id: u32) -> u32 needs { WinmmExtHost, WinmmExtStateLease } {
     let def_va = state_thunk_va(state, THUNK_ID_MCI_DEFAULT_YIELD)
     let ys = if mci_find_idx(state, id) is .Some(idx) {
         state.mci_devices[idx].yield_state
     } else {
         MciYield { proc_va: 0u64, data: 0u32, key: .None }
     }
-    mci_yield_dispatch(def_va, ys, id)
+    mci_yield_dispatch(mut state, def_va, ys, id)
 }
 
 // --- Wave device & playback helpers ---
@@ -407,7 +407,7 @@ priv fn mci_wave_default() -> MciWave {
     }
 }
 
-priv fn mci_wave_open(mut state: WinmmExtState, file: str) -> Result<MciWave, u32> needs { port_guest_mem.GuestMemSys, WinmmExtHost } {
+priv fn mci_wave_open(mut state: WinmmExtState, file: str) -> Result<MciWave, u32> needs { port_guest_mem.GuestMemSys, WinmmExtHost, WinmmExtStateLease } {
     let wave = mci_wave_default()
     if file.is_empty() {
         return .Ok(move wave)
@@ -539,7 +539,7 @@ priv fn mci_pb_reclaim(mut state: WinmmExtState, wh: u64, buf_in: MciPlaybackBuf
     }
 }
 
-priv fn mci_pb_submit(mut state: WinmmExtState, wh: u64, fh: u64, cap: u32, left: u32, buf_in: MciPlaybackBuf) -> Result<(MciPlaybackBuf, u32), u32> needs { port_guest_mem.GuestMemSys, WinmmExtHost } {
+priv fn mci_pb_submit(mut state: WinmmExtState, wh: u64, fh: u64, cap: u32, left: u32, buf_in: MciPlaybackBuf) -> Result<(MciPlaybackBuf, u32), u32> needs { port_guest_mem.GuestMemSys, WinmmExtHost, WinmmExtStateLease } {
     let buf = buf_in
     let len = if left < cap { left } else { cap }
     let got = mmio_read(mut state, fh, buf.data_va, len.cast_signed())
@@ -557,7 +557,7 @@ priv fn mci_pb_submit(mut state: WinmmExtState, wh: u64, fh: u64, cap: u32, left
     .Ok((buf, len))
 }
 
-priv fn mci_pb_fill(mut state: WinmmExtState, fh: u64, pb_in: MciPlayback) -> Result<MciPlayback, u32> needs { port_guest_mem.GuestMemSys, WinmmExtHost } {
+priv fn mci_pb_fill(mut state: WinmmExtState, fh: u64, pb_in: MciPlayback) -> Result<MciPlayback, u32> needs { port_guest_mem.GuestMemSys, WinmmExtHost, WinmmExtStateLease } {
     let pb = pb_in
     while pb.left != 0u32 {
         if pb.next_buf == 0u32 {
@@ -600,7 +600,7 @@ priv fn mci_pb_post(creator: u32, dev_id: u32, cb: u64, status: u32) needs { Win
     }
 }
 
-priv fn mci_pb_close_hw(mut state: WinmmExtState, pb: MciPlayback) needs { port_guest_mem.GuestMemSys, WinmmExtHost } {
+priv fn mci_pb_close_hw(mut state: WinmmExtState, pb: MciPlayback) needs { port_guest_mem.GuestMemSys, WinmmExtHost, WinmmExtStateLease } {
     let _ = wave_out_reset(mut state, pb.wave_handle)
     let _ = mci_pb_reclaim(mut state, pb.wave_handle, pb.buf0)
     let _ = mci_pb_reclaim(mut state, pb.wave_handle, pb.buf1)
@@ -611,7 +611,7 @@ priv fn mci_pb_close_hw(mut state: WinmmExtState, pb: MciPlayback) needs { port_
     state_free_guest(mut state, pb.buf1.data_va)
 }
 
-priv fn mci_pb_finish_device(mut state: WinmmExtState, dev_id: u32, creator: u32, pb: MciPlayback, status: u32, final_pos: u32) needs { port_guest_mem.GuestMemSys, WinmmExtHost } {
+priv fn mci_pb_finish_device(mut state: WinmmExtState, dev_id: u32, creator: u32, pb: MciPlayback, status: u32, final_pos: u32) needs { port_guest_mem.GuestMemSys, WinmmExtHost, WinmmExtStateLease } {
     mci_pb_close_hw(mut state, pb)
     if mci_find_idx(state, dev_id) is .Some(idx) {
         if state.mci_devices[idx].wave is .Some(w) {
@@ -631,7 +631,7 @@ priv fn mci_pb_finish_device(mut state: WinmmExtState, dev_id: u32, creator: u32
 }
 
 /// Stop an active MCI playback on device `dev_id` (if any), sending `MCI_NOTIFY_ABORTED`.
-pub fn mci_pb_stop(mut state: WinmmExtState, dev_id: u32) -> Result<u32, u32> needs { port_guest_mem.GuestMemSys, WinmmExtHost } {
+pub fn mci_pb_stop(mut state: WinmmExtState, dev_id: u32) -> Result<u32, u32> needs { port_guest_mem.GuestMemSys, WinmmExtHost, WinmmExtStateLease } {
     let .Some(idx) = mci_find_idx(state, dev_id) else { return .Err(MCI_INVALID_ID) }
     let creator = state.mci_devices[idx].creator
     let .Some(wv_raw) = std.mem.take(mut state.mci_devices[idx].wave) else { return .Err(MCI_INVALID_ID) }
@@ -652,7 +652,7 @@ pub fn mci_pb_stop(mut state: WinmmExtState, dev_id: u32) -> Result<u32, u32> ne
 }
 
 /// Advance all active MCI waveaudio playbacks once (reclaiming/refilling waveOut buffers).
-pub fn pump_mci_playbacks(mut state: WinmmExtState) needs { port_guest_mem.GuestMemSys, WinmmExtHost } {
+pub fn pump_mci_playbacks(mut state: WinmmExtState) needs { port_guest_mem.GuestMemSys, WinmmExtHost, WinmmExtStateLease } {
     let ids: Vec<u32> = []
     for d in state.mci_devices {
         if d.wave is .Some(w) {
@@ -739,7 +739,7 @@ priv fn mci_pb_start(
     cue: bool,
     wait: bool,
     callback: Option<u64>,
-) -> Result<MciReply, u32> needs { port_guest_mem.GuestMemSys, WinmmExtHost } {
+) -> Result<MciReply, u32> needs { port_guest_mem.GuestMemSys, WinmmExtHost, WinmmExtStateLease } {
     let creator = WinmmExtHost.current_thread_id()
     let .Some(idx) = mci_find_idx(state, id) else { return .Err(MCI_INVALID_ID) }
     if state.mci_devices[idx].creator != creator { return .Err(MCI_INVALID_ID) }
@@ -908,7 +908,7 @@ priv fn mci_pb_start(
     .Ok(.Deferred)
 }
 
-priv fn mci_pb_wait(mut state: WinmmExtState, id: u32) needs { port_guest_mem.GuestMemSys, WinmmExtHost } {
+priv fn mci_pb_wait(mut state: WinmmExtState, id: u32) needs { port_guest_mem.GuestMemSys, WinmmExtHost, WinmmExtStateLease } {
     for _ in 0u32..200_000u32 {
         pump_wave_ports(mut state)
         pump_mci_playbacks(mut state)

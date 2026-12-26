@@ -575,16 +575,23 @@ pub fn lookup_com_kind(st: AudioDm2State, this_va: u64, expected_kind: u32) -> O
 }
 
 /// Tamper-checked lookup: verifies `this_va` is live, matches `expected_kind`,
-/// and still contains its untampered vtable pointer.
+/// and every interface vtable slot of its owning COM header (`0..iface_count`)
+/// still contains its untampered vtable pointer.
 pub fn lookup_com_checked(
     st: AudioDm2State,
     this_va: u64,
     expected_kind: u32,
 ) -> Option<ComEntry> needs { port_guest_mem.GuestMemSys, AudioDm2Host } {
     let .Some(e) = lookup_com_kind(st, this_va, expected_kind) else { return .None }
-    if !AudioDm2Host.is_accessible(this_va, 8u64, false) { return .None }
-    let .Some(vt) = guest_rd_u64(this_va) else { return .None }
-    if vt != e.expected_vtbl { return .None }
+    let cnt = e.iface_count.to_u64()
+    if cnt == 0u64 { return .None }
+    for k in 0u64..cnt {
+        let slot_va = e.base + k * 8u64
+        let .Some(se) = st.com_map.lookup(slot_va) else { return .None }
+        if !AudioDm2Host.is_accessible(slot_va, 8u64, false) { return .None }
+        let .Some(vt) = guest_rd_u64(slot_va) else { return .None }
+        if vt != se.expected_vtbl { return .None }
+    }
     .Some(e)
 }
 

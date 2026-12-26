@@ -156,6 +156,38 @@ pub fn driver_callback(
     }
 }
 
+/// `driver_callback` variant that releases `WinmmExtState` across `DCB_FUNCTION` calls.
+priv fn driver_callback_unlocked(
+    mut state: WinmmExtState,
+    callback: u64,
+    flags: u32,
+    device: u64,
+    msg: u32,
+    user: u64,
+    p1: u64,
+    p2: u64,
+) -> u32 needs { WinmmExtHost, WinmmExtStateLease } {
+    if callback == 0u64 {
+        return 0u32
+    }
+    if (flags & 7u32) == 3u32 {
+        let _ = winmm_call_guest(
+            mut state,
+            callback,
+            device,
+            msg.to_u64(),
+            user,
+            p1,
+            p2,
+            0u64,
+            0u64,
+            0u64,
+        )
+        return 1u32
+    }
+    driver_callback(callback, flags, device, msg, user, p1, p2)
+}
+
 /// English STRINGTABLE from Wine `dlls/winmm/winmm.rc`, preserving resource gaps.
 pub fn multimedia_error(code: u32) -> Option<str> {
     match code {
