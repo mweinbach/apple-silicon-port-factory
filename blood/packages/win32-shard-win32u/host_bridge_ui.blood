@@ -574,21 +574,31 @@ priv fn wb_inject_kbd(vk: u16, scan: u16, flags: u32, time: u32, extra: u64) -> 
     sent == 1u32
 }
 
+priv fn wb_create_win_class_arg(class_ptr: u64, class_atom: u16) -> u64 {
+    if class_ptr != 0u64 { class_ptr } else { class_atom.to_u64() }
+}
+
+priv fn wb_create_win_ex_args(req: win32_win32u_f.CreateWindowReq, title_va: u64) -> [u64; 12] {
+    [
+        req.exstyle.to_u64(), wb_create_win_class_arg(req.class_ptr, req.class_atom),
+        title_va, req.style.to_u64(),
+        wb_i32_u64(req.x), wb_i32_u64(req.y), wb_i32_u64(req.w), wb_i32_u64(req.h),
+        req.parent, req.menu, req.instance, req.param,
+    ]
+}
+
 priv fn wb_create_win_ex_w(req: win32_win32u_f.CreateWindowReq) -> u64 needs {
     port_guest_mem.GuestMemSys,
     port_wave_abi.WaveHostSys,
 } {
-    let cls = if req.class_atom != 0u16 { req.class_atom.to_u64() } else { req.class_ptr }
+    // Preserve `req.class_ptr` from `NtUserCreateWindowEx` (the staged
+    // NUL-terminated UTF-16LE class name for string-class callers, or the
+    // validated `MAKEINTATOM` in `1..=0xFFFF` for atom callers) so
+    // `CREATESTRUCTW.lpszClass` is not overwritten with the raw class atom.
     let ts = wb_stage_u16z(req.title_units.view_of())
     let title = if ts.0 != 0u64 { ts.0 } else { req.name_ptr }
-    let hw = wb_fwd(
-        port_wave_abi.WAVE_OP_USER32_WINDOW_LIFECYCLE, 0u64,
-        [
-            req.exstyle.to_u64(), cls, title, req.style.to_u64(),
-            wb_i32_u64(req.x), wb_i32_u64(req.y), wb_i32_u64(req.w), wb_i32_u64(req.h),
-            req.parent, req.menu, req.instance, req.param,
-        ],
-    ) ?? 0u64
+    let args = wb_create_win_ex_args(req, title)
+    let hw = wb_fwd(port_wave_abi.WAVE_OP_USER32_WINDOW_LIFECYCLE, 0u64, args) ?? 0u64
     wb_free(ts.0, ts.1)
     hw
 }

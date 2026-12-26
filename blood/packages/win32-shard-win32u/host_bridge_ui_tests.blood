@@ -1,0 +1,61 @@
+// SPDX-License-Identifier: MIT OR Apache-2.0
+/// Focused regression tests for `win32_shard_win32u` `NtUserCreateWindowEx`
+/// forwarding (`wb_create_win_class_arg` / `wb_create_win_ex_args`).
+namespace win32_shard_win32u
+
+priv fn make_create_req(
+    class_atom: u16,
+    class_ptr: u64,
+    instance: u64,
+    param: u64,
+) -> win32_win32u_f.CreateWindowReq {
+    win32_win32u_f.CreateWindowReq {
+        exstyle: 0x0000_0008u32
+        class_atom
+        title_units: []
+        style: 0x1000_0000u32
+        x: -7i32
+        y: 11i32
+        w: 91i32
+        h: 30i32
+        parent: 0xFFFF_FFFF_FFFF_FFFDu64
+        menu: 0x22u64
+        instance
+        param
+        class_ptr
+        name_ptr: 0u64
+    }
+}
+
+test "wb_create_win_ex_w preserves class_ptr over class_atom" {
+    let str_ptr = 0x0000_0001_0C80_0050u64
+    let inst = 0x0000_1234_9999_0000u64
+    let param = 0x0000_1A2B_3C4D_5E6Fu64
+    let title_va = 0x0000_0001_0C80_0100u64
+
+    // String-class caller: `class_ptr` must be forwarded instead of `class_atom`.
+    assert wb_create_win_class_arg(str_ptr, 0xC00Au16) == str_ptr
+    let a_str = wb_create_win_ex_args(make_create_req(0xC00Au16, str_ptr, inst, param), title_va)
+    assert a_str[0] == 0x8u64
+    assert a_str[1] == str_ptr
+    assert a_str[2] == title_va
+    assert a_str[3] == 0x1000_0000u64
+    assert a_str[4] == (-7i32).cast_unsigned().to_u64()
+    assert a_str[5] == 11u64 && a_str[6] == 91u64 && a_str[7] == 30u64
+    assert a_str[8] == 0xFFFF_FFFF_FFFF_FFFDu64
+    assert a_str[9] == 0x22u64
+    assert a_str[10] == inst
+    assert a_str[11] == param
+
+    // Explicit `MAKEINTATOM` caller: integer atom in `1..=0xFFFF` is preserved.
+    assert wb_create_win_class_arg(0xC00Au64, 0xC00Au16) == 0xC00Au64
+    assert wb_create_win_class_arg(0xFFFFu64, 0xFFFFu16) == 0xFFFFu64
+    let a_atom = wb_create_win_ex_args(make_create_req(0xC00Au16, 0xC00Au64, 0u64, 0u64), 0u64)
+    assert a_atom[1] == 0xC00Au64
+
+    // Null `class_ptr` falls back to `class_atom` (and stays 0 when both are 0).
+    assert wb_create_win_class_arg(0u64, 0xC00Au16) == 0xC00Au64
+    assert wb_create_win_class_arg(0u64, 0u16) == 0u64
+    let a_fb = wb_create_win_ex_args(make_create_req(0xC00Au16, 0u64, 0u64, 0u64), 0u64)
+    assert a_fb[1] == 0xC00Au64
+}
