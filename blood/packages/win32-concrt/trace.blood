@@ -189,6 +189,60 @@ priv fn trace_agents(
     state_free(mut state, rec)
 }
 
+/// Read `(ctrl_va, provider_va, classes_va, class_count)` for VC10 ETW registration.
+pub fn trace_vc10_register_args(state: ConcrtState) -> Option<(u64, u64, u64, u32)> {
+    if state.destroyed || !state.meta.ready { return .None }
+    .Some((
+        state_vtable_token(state, VT_ETW_CTRL_VC10),
+        state.meta.base + SLAB_OFF_ETW_PROVIDER,
+        state.meta.base + SLAB_OFF_ETW_CLASSES,
+        ETW_CLASS_COUNT,
+    ))
+}
+
+/// Record the VC10 ETW registration handle.
+pub fn trace_vc10_set_registration(mut state: ConcrtState, reg: u64) {
+    state.trace.legacy_registration = reg
+}
+
+/// Clear VC10 ETW state after unregistering the provider.
+pub fn trace_vc10_after_unregister(
+    mut state: ConcrtState,
+) needs { port_guest_mem.GuestMemSys, ConcrtHost } {
+    state.trace.legacy_registration = 0u64
+    let _ = trace_control(mut state, true, WMI_DISABLE_EVENTS, 0u64)
+}
+
+/// Prepare a 64-byte PPL ETW record from `state` if enabled; caller emits unlocked and frees.
+pub fn trace_vc10_prepare_ppl(
+    mut state: ConcrtState,
+    guid_va: u64,
+    level: u8,
+    opcode: i32,
+) -> Option<(u64, u64)> needs { port_guest_mem.GuestMemSys } {
+    let sess = state.trace.legacy_session
+    if sess == 0u64 || !state.meta.ready || guid_va == 0u64 { return .None }
+    let info_va = state.meta.base + SLAB_OFF_LEGACY_TRACE_INFO
+    let cur_flags = guest_rd_u32(info_va + 0u64) ?? 0u32
+    let cur_level = guest_rd_u8(info_va + 4u64) ?? 0u8
+    if level > cur_level || (cur_flags & ETW_FLAG_PPL) == 0u32 { return .None }
+    let .Some(rec) = state_alloc(mut state, 64u64, true) else { return .None }
+    let _ = guest_wr_u16(rec + 0u64, 64u16)
+    let _ = guest_wr_u8(rec + 4u64, (opcode & 0xFFi32).to_u8())
+    let _ = guest_wr_u8(rec + 5u64, level)
+    let _ = guest_copy(rec + 24u64, guid_va, 16u64)
+    let _ = guest_wr_u32(rec + 44u64, WNODE_FLAG_TRACED_GUID)
+    .Some((sess, rec))
+}
+
+/// Free a record buffer returned by `trace_vc10_prepare_ppl`.
+pub fn trace_vc10_free_record(
+    mut state: ConcrtState,
+    rec: u64,
+) needs { port_guest_mem.GuestMemSys } {
+    state_free(mut state, rec)
+}
+
 /// VC10 `EnableTracing` helper (explicit reference-counted registration).
 pub fn trace_vc10_enable(mut state: ConcrtState) -> i32 needs { ConcrtHost } {
     if state.trace.legacy_refs == 0u32 {

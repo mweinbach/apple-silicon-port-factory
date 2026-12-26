@@ -306,17 +306,19 @@ test "registration has 166 unique exports and zero overlap with win32_msvcp" {
 
         let reg = win32_abi_core.DllRegistry.new()
         let _ = win32_msvcp.register_exports(mut reg, msvcp)
-        // Verify none of our 166 exports already exist on concrt140.dll in win32_msvcp.
-        assert EXPORT_COUNT == 166u64
+        // Verify the base 166 exports are disjoint from win32_msvcp; 166..203 intentionally override it.
+        assert EXPORT_COUNT == 203u64
         for i in 0u64..EXPORT_COUNT {
             let .Some(name) = export_name_by_id(i.to_u32()) else {
             assert false // missing id
             return
         }
-            assert !reg.contains_direct(CONCRT140_DLL, .Name(name.clone()))
+            if i < 166u64 {
+                assert !reg.contains_direct(CONCRT140_DLL, .Name(name.clone()))
+            }
             assert export_id_by_name(name) == .Some(i.to_u32())
         }
-        assert export_name_by_id(166u32).is_none()
+        assert export_name_by_id(203u32).is_none()
         // Reject invalid bounds before mutating.
         assert (try register_exports_at(mut reg, 0u64, 16u64)) is .Err(.NullBase)
         assert (try register_exports_at(mut reg, DISPATCH_BASE, 0u64)) is .Err(.ZeroStride)

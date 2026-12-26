@@ -27,6 +27,13 @@ priv fn is_msvcp_unlocked_op(op: u16) -> bool {
         || op == OP_OS_INS_U32
         || op == OP_OS_INS_I64
         || op == OP_OS_INS_U64
+        || op == OP_STC_DTOR
+        || op == OP_STC_SCHED
+        || op == OP_STC_RUN_WAIT
+        || op == OP_STC_CANCEL
+        || op == OP_TC_DTOR
+        || op == OP_TC_SCHED
+        || op == OP_TC_RUN_WAIT
 }
 
 priv fn is_internal_msvcp_thunk(state: MsvcpState, fn_va: u64) -> bool {
@@ -358,6 +365,374 @@ priv fn ostream_try_num_put_unlocked(
     .Handled { outcome: .Return(stream), pending: .None }
 }
 
+// ---------------------------------------------------------------------------
+// Unlocked `_StructuredTaskCollection` / `_TaskCollection` dispatch & worker
+// ---------------------------------------------------------------------------
+
+priv fn coll_finish_async_unlocked(
+    this_va: u64,
+    chore_va: u64,
+    vc10: bool,
+) needs { port_guest_mem.GuestMemSys, MsvcpHostHooks } {
+    if (guest_read_u8(chore_va + 32) ?? 0u8) != 0u8 {
+        let vt = guest_read_u64(chore_va) ?? 0u64
+        let del_fn = if vt != 0u64 { guest_read_u64(vt) ?? 0u64 } else { 0u64 }
+        if del_fn != 0u64 {
+            let _ = (try MsvcpHostHooks.call_guest(del_fn, chore_va, 1u64, 0u64, 0u64)).is_ok()
+        }
+    }
+    if vc10 { return }
+    let notify = guest_read_u64(this_va + 216) ?? 0u64
+    let outer = guest_read_u64(this_va + 224) ?? 0u64
+    if notify != 0u64 && outer != 0u64 {
+        let _ = (try MsvcpHostHooks.call_guest(notify, outer, 0u64, 0u64, 0u64)).is_ok()
+    }
+}
+
+priv fn coll_schedule_unlocked(
+    this_va: u64,
+    chore_va: u64,
+    unstructured: bool,
+    ver: u8,
+) -> MsvcpUnlockedResult needs { port_guest_mem.GuestMemSys, MsvcpHostHooks, ThreadSpawnHook, MsvcpStateLease } {
+    if this_va == 0u64 || chore_va == 0u64 {
+        return .Handled { outcome: .Return(0u64), pending: .None }
+    }
+    let .Some(state) = MsvcpStateLease.take() else { return .StateUnavailable }
+    let owner = guest_read_u64(chore_va + 16) ?? 0u64
+    if owner != 0u64 {
+        let oc = throw_ex_str(
+            mut state,
+            EX_CONCRT_INV_MULT_SCHED,
+            "Concurrency::invalid_multiple_scheduling",
+            "Chore scheduled multiple times",
+            true,
+            0,
+            0,
+        )
+        let pe = take_pending_exception(mut state)
+        MsvcpStateLease.put(move state)
+        return .Handled { outcome: move oc, pending: move pe }
+    }
+    let eff_ver = coll_effective_ver(state, this_va, unstructured, ver)
+    let vc10 = eff_ver == 100u8
+    let poff = coll_progress_off(eff_ver, unstructured)
+    if (guest_read_u64(this_va + poff) ?? 0u64) == 0u64 {
+        let ctx = coll_ensure_context(mut state)
+        let _ = guest_write_u64(this_va + poff, ctx)
+    }
+    let _ = guest_write_u64(chore_va + 24, thunk_vtable_token(TVT_CHORE_WRAPPER))
+    let outer = if unstructured && !vc10 && (guest_read_u64(this_va + 216) ?? 0u64) != 0u64 {
+        guest_read_u64(this_va + 224) ?? 0u64
+    } else {
+        0u64
+    }
+    let canceled = coll_is_canceling(state, this_va, unstructured, eff_ver)
+    if canceled {
+        let _ = guest_write_u64(chore_va + 16, 0u64)
+        if outer != 0u64 { coll_inc_async_notify(mut state, outer) }
+        MsvcpStateLease.put(move state)
+        if unstructured {
+            coll_finish_async_unlocked(this_va, chore_va, vc10)
+        }
+        return .Handled { outcome: .Return(0u64), pending: .None }
+    }
+    let _ = guest_write_u64(chore_va + 16, this_va)
+    coll_add_count(this_va + poff + 8, 1)
+    if outer != 0u64 { coll_inc_async_notify(mut state, outer) }
+    let cid = state.concrt.next_chore_id
+    state.concrt.next_chore_id += 1u64
+    state.concrt.scheduled_chores.insert(cid, ScheduledChore {
+        coll_va: this_va, chore_va, unstructured, vc10, poff,
+    })
+    let entry = match state.concrt.task_collections.remove(this_va) {
+        .Some(e) => move e
+        .None => TaskCollectionEntry {
+            chores: Vec.new(), canceling: false, permanent_cancel: false,
+            unstructured, vc10, parent: 0u64, running_count: 0u64, scheduled: false,
+        }
+    }
+    entry.scheduled = true
+    entry.running_count += 1u64
+    state.concrt.task_collections.insert(this_va, move entry)
+    MsvcpStateLease.put(move state)
+
+    let worker_va = thunk_vtable_token(TVT_CHORE_WORKER)
+    match (try ThreadSpawnHook.spawn(worker_va, cid)) {
+        .Ok((th, tid)) => {
+            let _ = (try ThreadSpawnHook.detach(th, tid)).is_ok()
+        }
+        .Err(_) => {
+            if MsvcpStateLease.take() is .Some(st_f) {
+                let _ = st_f.concrt.scheduled_chores.remove(cid)
+                if outer != 0u64 { coll_dec_async_notify(mut st_f, outer) }
+                if st_f.concrt.task_collections.remove(this_va) is .Some(ef) {
+                    if ef.running_count > 0u64 { ef.running_count -= 1u64 }
+                    ef.chores.push(chore_va)
+                    st_f.concrt.task_collections.insert(this_va, move ef)
+                }
+                MsvcpStateLease.put(move st_f)
+            }
+        }
+    }
+    .Handled { outcome: .Return(0u64), pending: .None }
+}
+
+priv fn chore_worker_unlocked(
+    cid: u64,
+) -> MsvcpUnlockedResult needs { port_guest_mem.GuestMemSys, MsvcpHostHooks, MsvcpStateLease } {
+    let .Some(state) = MsvcpStateLease.take() else { return .StateUnavailable }
+    let .Some(item) = state.concrt.scheduled_chores.remove(cid) else {
+        MsvcpStateLease.put(move state)
+        return .Handled { outcome: .Return(0u64), pending: .None }
+    }
+    let canceled = coll_is_canceling(state, item.coll_va, item.unstructured, if item.vc10 { 100u8 } else { 140u8 })
+    let proc_va = if !canceled { guest_read_u64(item.chore_va + 8) ?? 0u64 } else { 0u64 }
+    if !canceled {
+        coll_push_active(mut state, item.coll_va)
+    }
+    MsvcpStateLease.put(move state)
+
+    if proc_va != 0u64 {
+        let _ = (try MsvcpHostHooks.call_guest(proc_va, item.chore_va, 0u64, 0u64, 0u64)).is_ok()
+    }
+    let _ = guest_write_u64(item.chore_va + 16, 0u64)
+    if !canceled {
+        if MsvcpStateLease.take() is .Some(st_p) {
+            coll_pop_active(mut st_p)
+            MsvcpStateLease.put(move st_p)
+        }
+    }
+    if item.unstructured {
+        coll_finish_async_unlocked(item.coll_va, item.chore_va, item.vc10)
+    }
+    if MsvcpStateLease.take() is .Some(st_d) {
+        if item.unstructured {
+            coll_add_count(item.coll_va + item.poff + 8, -1)
+        }
+        if st_d.concrt.task_collections.remove(item.coll_va) is .Some(ed) {
+            if ed.running_count > 0u64 { ed.running_count -= 1u64 }
+            st_d.concrt.task_collections.insert(item.coll_va, move ed)
+        }
+        MsvcpStateLease.put(move st_d)
+    }
+    .Handled { outcome: .Return(0u64), pending: .None }
+}
+
+priv fn coll_run_and_wait_unlocked(
+    this_va: u64,
+    inline_chore: u64,
+    unstructured: bool,
+    ver: u8,
+) -> MsvcpUnlockedResult needs { port_guest_mem.GuestMemSys, MsvcpHostHooks, MsvcpStateLease } {
+    if this_va == 0u64 {
+        return .Handled { outcome: .Return(TASK_STATUS_COMPLETED), pending: .None }
+    }
+    let .Some(state) = MsvcpStateLease.take() else { return .StateUnavailable }
+    if inline_chore != 0u64 {
+        let owner = guest_read_u64(inline_chore + 16) ?? 0u64
+        if owner != 0u64 {
+            let oc = throw_ex_str(
+                mut state,
+                EX_CONCRT_INV_MULT_SCHED,
+                "Concurrency::invalid_multiple_scheduling",
+                "Chore scheduled multiple times",
+                true,
+                0,
+                0,
+            )
+            let pe = take_pending_exception(mut state)
+            MsvcpStateLease.put(move state)
+            return .Handled { outcome: move oc, pending: move pe }
+        }
+    }
+    let eff_ver = coll_effective_ver(state, this_va, unstructured, ver)
+    let vc10 = eff_ver == 100u8
+    let poff = coll_progress_off(eff_ver, unstructured)
+    if (guest_read_u64(this_va + poff) ?? 0u64) == 0u64 {
+        let ctx = coll_ensure_context(mut state)
+        let _ = guest_write_u64(this_va + poff, ctx)
+    }
+    let was_canceling = coll_is_canceling(state, this_va, unstructured, eff_ver)
+    let fallback_chores: Vec<u64> = Vec.new()
+    if state.concrt.task_collections.remove(this_va) is .Some(e) {
+        let taken = std.mem.replace(mut e.chores, Vec.new())
+        fallback_chores = move taken
+        state.concrt.task_collections.insert(this_va, move e)
+    }
+    let outer = if unstructured && !vc10 && (guest_read_u64(this_va + 216) ?? 0u64) != 0u64 {
+        guest_read_u64(this_va + 224) ?? 0u64
+    } else {
+        0u64
+    }
+    let run_inline_proc: u64 = 0u64
+    if inline_chore != 0u64 {
+        let _ = guest_write_u64(inline_chore + 24, thunk_vtable_token(TVT_CHORE_WRAPPER))
+        if outer != 0u64 { coll_inc_async_notify(mut state, outer) }
+        if !was_canceling {
+            let _ = guest_write_u64(inline_chore + 16, this_va)
+            run_inline_proc = guest_read_u64(inline_chore + 8) ?? 0u64
+            coll_push_active(mut state, this_va)
+        }
+    }
+    MsvcpStateLease.put(move state)
+
+    if inline_chore != 0u64 {
+        if run_inline_proc != 0u64 {
+            let _ = (try MsvcpHostHooks.call_guest(run_inline_proc, inline_chore, 0u64, 0u64, 0u64)).is_ok()
+        }
+        let _ = guest_write_u64(inline_chore + 16, 0u64)
+        if !was_canceling {
+            if MsvcpStateLease.take() is .Some(st_p) {
+                coll_pop_active(mut st_p)
+                MsvcpStateLease.put(move st_p)
+            }
+        }
+        if unstructured {
+            coll_finish_async_unlocked(this_va, inline_chore, vc10)
+        }
+    }
+    for i in 0u64..fallback_chores.len() {
+        let c = fallback_chores[i]
+        if c != 0u64 {
+            if outer != 0u64 {
+                if MsvcpStateLease.take() is .Some(st_n) {
+                    coll_inc_async_notify(mut st_n, outer)
+                    MsvcpStateLease.put(move st_n)
+                }
+            }
+            if !was_canceling {
+                let cp = guest_read_u64(c + 8) ?? 0u64
+                if cp != 0u64 {
+                    if MsvcpStateLease.take() is .Some(st_a) {
+                        coll_push_active(mut st_a, this_va)
+                        MsvcpStateLease.put(move st_a)
+                    }
+                    let _ = (try MsvcpHostHooks.call_guest(cp, c, 0u64, 0u64, 0u64)).is_ok()
+                    if MsvcpStateLease.take() is .Some(st_b) {
+                        coll_pop_active(mut st_b)
+                        MsvcpStateLease.put(move st_b)
+                    }
+                }
+            }
+            let _ = guest_write_u64(c + 16, 0u64)
+            if unstructured {
+                coll_finish_async_unlocked(this_va, c, vc10)
+            }
+            coll_add_count(this_va + poff + 8, -1)
+        }
+    }
+
+    let (has_dl, dl, freq) = make_deadline_ms(win32_abi_core.INFINITE)
+    let spin: u32 = 0u32
+    let wf: Option<std.sync.WaitFlag> = .None
+    defer close_wait_flag(mut wf)
+    loop {
+        let .Some(st_w) = MsvcpStateLease.take() else { return .StateUnavailable }
+        let rem = match st_w.concrt.task_collections.get_view(this_va) {
+            .Some(ew) => ew.running_count
+            .None => 0u64
+        }
+        if rem == 0u64 {
+            let final_canceled = was_canceling || coll_is_canceling(st_w, this_va, unstructured, eff_ver)
+            let flags = if unstructured { UNSTRUCTURED_INIT_FLAGS } else { STRUCTURED_INIT_FLAGS }
+            let _ = guest_write_u32(this_va + 8, flags)
+            let _ = guest_write_i32(this_va + poff + 8, 0)
+            let _ = guest_write_u32(this_va + poff + 12, if unstructured { COLL_INIT_FINISHED } else { 0u32 })
+            let exc_word = guest_read_u64(this_va + poff + 16) ?? 0u64
+            if unstructured {
+                let _ = guest_write_u64(this_va + poff + 16, exc_word & (std.u64.MAX ^ COLL_EXC_CANCELED_BIT))
+            } else if final_canceled {
+                let _ = guest_write_u64(this_va + poff + 16, exc_word | COLL_EXC_CANCELED_BIT)
+            }
+            if st_w.concrt.task_collections.remove(this_va) is .Some(ef) {
+                ef.canceling = false
+                ef.scheduled = false
+                st_w.concrt.task_collections.insert(this_va, move ef)
+            }
+            MsvcpStateLease.put(move st_w)
+            return .Handled {
+                outcome: .Return(if final_canceled { TASK_STATUS_CANCELED } else { TASK_STATUS_COMPLETED })
+                pending: .None
+            }
+        }
+        MsvcpStateLease.put(move st_w)
+        let _ = wait_backoff(has_dl, dl, freq, spin, mut wf)
+        spin += 1u32
+    }
+}
+
+priv fn coll_abort_unlocked(
+    this_va: u64,
+    ver: u8,
+) -> MsvcpUnlockedResult needs { port_guest_mem.GuestMemSys, MsvcpHostHooks, MsvcpStateLease } {
+    let .Some(state) = MsvcpStateLease.take() else { return .StateUnavailable }
+    coll_cancel(mut state, this_va, false, ver)
+    MsvcpStateLease.put(move state)
+    let _ = coll_run_and_wait_unlocked(this_va, 0u64, false, ver)
+    .Handled { outcome: .Return(0u64), pending: .None }
+}
+
+priv fn coll_dtor_unlocked(
+    this_va: u64,
+    unstructured: bool,
+    ver: u8,
+) -> MsvcpUnlockedResult needs { port_guest_mem.GuestMemSys, MsvcpHostHooks, MsvcpStateLease } {
+    if this_va == 0u64 {
+        return .Handled { outcome: .Return(0u64), pending: .None }
+    }
+    let .Some(state) = MsvcpStateLease.take() else { return .StateUnavailable }
+    let tid = current_tid()
+    let on_stack = match state.concrt.active_collections.get_view(tid) {
+        .Some(stk) => for i in 0u64..stk.len() {
+            if stk[i] == this_va { break true }
+        } else {
+            false
+        }
+        .None => false
+    }
+    if on_stack {
+        MsvcpStateLease.put(move state)
+        return .Handled { outcome: .Return(0u64), pending: .None }
+    }
+    let eff_ver = coll_effective_ver(state, this_va, unstructured, ver)
+    let poff = coll_progress_off(eff_ver, unstructured)
+    let count = guest_read_i32(this_va + poff + 8) ?? 0
+    let (scheduled, in_flight) = match state.concrt.task_collections.get_view(this_va) {
+        .Some(e) => (e.scheduled, e.running_count > 0u64 || !e.chores.is_empty())
+        .None => (false, false)
+    }
+    let missing = scheduled || in_flight || (if unstructured { count > 0 } else { count != 0 })
+    if missing {
+        coll_cancel(mut state, this_va, unstructured, eff_ver)
+        MsvcpStateLease.put(move state)
+        let _ = coll_run_and_wait_unlocked(this_va, 0u64, unstructured, eff_ver)
+        let .Some(st2) = MsvcpStateLease.take() else { return .StateUnavailable }
+        let _ = st2.concrt.task_collections.remove(this_va)
+        let _ = guest_write_i32(this_va + poff + 8, 0)
+        if missing && MsvcpHostHooks.uncaught_exceptions() == 0 {
+            let oc = throw_ex_str(
+                mut st2,
+                EX_CONCRT_MISSING_WAIT,
+                "Concurrency::missing_wait",
+                "Missing call to _RunAndWait",
+                true,
+                0,
+                0,
+            )
+            let pe = take_pending_exception(mut st2)
+            MsvcpStateLease.put(move st2)
+            return .Handled { outcome: move oc, pending: move pe }
+        }
+        MsvcpStateLease.put(move st2)
+        return .Handled { outcome: .Return(0u64), pending: .None }
+    }
+    let _ = state.concrt.task_collections.remove(this_va)
+    let _ = guest_write_i32(this_va + poff + 8, 0)
+    MsvcpStateLease.put(move state)
+    .Handled { outcome: .Return(0u64), pending: .None }
+}
+
 /// Fast-path check indicating whether `token` may need `try_dispatch_msvcp_unlocked`
 /// (avoids taking `MsvcpStateLease` for non-callback core exports such as `_Thrd_*`
 /// or `_Mtx_*`).
@@ -368,16 +743,22 @@ pub fn msvcp_token_may_reenter(token: u64) -> bool {
         }
         return false
     }
+    if thunk_vtable_id_from_token(token) == .Some(TVT_CHORE_WORKER) {
+        return true
+    }
     legacy_index_from_token(token).is_some()
 }
 
-/// Dispatch `_Ipfx` and custom-facet `num_put` numeric insertions using
-/// `MsvcpStateLease` so guest callbacks can re-enter `win32_msvcp`.
+/// Dispatch `_Ipfx`, custom-facet `num_put` numeric insertions, and task
+/// collection schedule/wait/worker hooks using `MsvcpStateLease`.
 pub fn try_dispatch_msvcp_unlocked(
     token: u64,
     frame: port_guest_mem.CallFrame,
     stack_args_va: u64,
-) -> MsvcpUnlockedResult needs { port_guest_mem.GuestMemSys, MsvcpHostHooks, MsvcpHostHooks6, MsvcpStateLease } {
+) -> MsvcpUnlockedResult needs { port_guest_mem.GuestMemSys, MsvcpHostHooks, MsvcpHostHooks6, ThreadSpawnHook, MsvcpStateLease } {
+    if thunk_vtable_id_from_token(token) == .Some(TVT_CHORE_WORKER) {
+        return chore_worker_unlocked(frame.gpr[0])
+    }
     let op_info: Option<(u16, u8, u8)> = if export_id_from_token(token) is .Some(id) {
         if id >= CORE_EXT_FIRST_ID && id.to_u64() < MSVCP_FN_EXPORT_COUNT {
             let e = CORE_EXT_OPS[(id - CORE_EXT_FIRST_ID).to_u64()]
@@ -405,6 +786,13 @@ pub fn try_dispatch_msvcp_unlocked(
     if op == OP_IS_IPFX {
         return istream_ipfx_unlocked(args.rcx, args.u8(1) != 0u8, aux, ver)
     }
+    if op == OP_STC_DTOR { return coll_dtor_unlocked(args.rcx, false, ver) }
+    if op == OP_TC_DTOR { return coll_dtor_unlocked(args.rcx, true, ver) }
+    if op == OP_STC_SCHED { return coll_schedule_unlocked(args.rcx, args.rdx, false, ver) }
+    if op == OP_TC_SCHED { return coll_schedule_unlocked(args.rcx, args.rdx, true, ver) }
+    if op == OP_STC_RUN_WAIT { return coll_run_and_wait_unlocked(args.rcx, args.rdx, false, ver) }
+    if op == OP_TC_RUN_WAIT { return coll_run_and_wait_unlocked(args.rcx, args.rdx, true, ver) }
+    if op == OP_STC_CANCEL && aux == 1u8 { return coll_abort_unlocked(args.rcx, ver) }
     if ostream_num_put_args(op, args.rcx, args, ver) is .Some((vslot, val)) {
         return ostream_try_num_put_unlocked(args.rcx, aux, vslot, val, ver)
     }

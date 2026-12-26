@@ -1031,10 +1031,18 @@ priv fn append_w1_mapper_exports(
     for pair in win32_ucrt_sys.collect_os_mode_aliases(reg) {
         stage_batch_export(mut fn_batch, win32_ucrt_sys.UCRTBASE_DLL, port_builtin_pe.ImageExport.code(pair.0, pair.1))
     }
-    // 5. win32_concrt (166)
+    // 5. win32_concrt (203; merged with overwrite=true so it shadows legacy win32_msvcp shims)
+    let concrt_batch: Map<str, Vec<port_builtin_pe.ImageExport>> = Map.new()
     for i in 0u64..win32_concrt.EXPORT_COUNT {
         let name = win32_concrt.CONCRT_EXPORT_NAMES[i]
-        stage_batch_export(mut fn_batch, win32_concrt.CONCRT140_DLL, port_builtin_pe.ImageExport.code(name, win32_concrt.DISPATCH_BASE + i * s))
+        stage_batch_export(mut concrt_batch, win32_concrt.CONCRT140_DLL, port_builtin_pe.ImageExport.code(name, win32_concrt.DISPATCH_BASE + i * s))
+    }
+    let msvcr120_sync: [u64; 4] = [3u64, 59u64, 101u64, 104u64]
+    for idx in msvcr120_sync {
+        let name = win32_concrt.CONCRT_EXPORT_NAMES[idx]
+        if reg.contains_direct("msvcr120.dll", .Name(name.clone())) {
+            stage_batch_export(mut concrt_batch, "msvcr120.dll", port_builtin_pe.ImageExport.code(name, win32_concrt.DISPATCH_BASE + idx * s))
+        }
     }
     // 6. win32_msvcp_streams (3,276)
     let specs = win32_msvcp_streams.export_specs()
@@ -1059,6 +1067,7 @@ priv fn append_w1_mapper_exports(
     for leg_dll in win32_crt.MSVCR_LEGACY_DLL_NAMES {
         refresh_msvcrt_ext_eat_overrides(mut lists, reg, leg_dll)
     }
+    merge_dll_batch(mut lists, mut concrt_batch, true)
 
     // 8. All Wave W1 `DataPtr` exports (preserve existing core DataPtrs; overwrite standard streams;
     // guard 32-bit RVA span).

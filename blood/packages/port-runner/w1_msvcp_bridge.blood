@@ -314,6 +314,62 @@ priv fn dispatch_w1_concrt_shutdown_unlocked(
     .Continue { rax: 0u64 }
 }
 
+priv linear struct RunnerConcrtLeaseCtx {
+    h: RunnerHandle
+    init_failed: std.sync.Shared<std.sync.Mutex<bool>>
+}
+
+priv fn close_concrt_lease_ctx(move ctx: RunnerConcrtLeaseCtx) {
+    let RunnerConcrtLeaseCtx { h, init_failed } = move ctx
+    std.sync.Shared.release_mutex(move init_failed)
+    close_runner_handle(move h)
+}
+
+priv layer RunnerConcrtStateLease(
+    move ctx: RunnerConcrtLeaseCtx,
+): win32_concrt.ConcrtStateLease needs { port_guest_mem.GuestMemSys } {
+    defer close_concrt_lease_ctx(move ctx)
+
+    fn take() -> Option<win32_concrt.ConcrtState> {
+        match std.sync.Shared.with(ctx.h.inner, { ri_h => take_lazy(ri_h.ext.w1.concrt) }) {
+            .Ready(s) => .Some(move s)
+            .Init => {
+                let ccfg = win32_concrt.ConcrtConfig {
+                    num_cpus: runner_cpu_count(ctx.h)
+                    physical_memory: win32_concrt.DEFAULT_PHYSICAL_MEMORY
+                    dispatch_base: win32_concrt.DISPATCH_BASE
+                    dispatch_stride: win32_concrt.DISPATCH_STRIDE
+                }
+                let .Ok(s) = try win32_concrt.ConcrtState.with_config(ccfg) else {
+                    std.sync.Shared.with(ctx.h.inner) { ri_h => release_lazy_uninit(ri_h.ext.w1.concrt) }
+                    std.sync.Shared.with_mutex(ctx.init_failed) { mut f => f = true }
+                    return .None
+                }
+                .Some(move s)
+            }
+            .Busy => .None
+        }
+    }
+
+    fn put(move st: win32_concrt.ConcrtState) {
+        put_w1_concrt_state(ctx.h, move st)
+    }
+}
+
+priv fn w1_take_msvcp_state(
+    h: RunnerHandle,
+) -> Option<win32_msvcp.MsvcpState> needs { port_guest_mem.GuestMemSys } {
+    let init_failed = std.sync.Shared.new_mutex(false)
+    let lctx = RunnerMsvcpLeaseCtx { h: share_runner_handle(h), init_failed: init_failed.share() }
+    let res = provide { RunnerMsvcpStateLease(move lctx) } { win32_msvcp.MsvcpStateLease.take() }
+    std.sync.Shared.release_mutex(move init_failed)
+    move res
+}
+
+priv fn w1_put_msvcp_state(h: RunnerHandle, move ms: win32_msvcp.MsvcpState) {
+    put_lazy_with(h, move ms) { ri_h, sg_h => put_lazy_staged(ri_h.ext.msvcp, sg_h) }
+}
+
 priv fn dispatch_w1_concrt(
     h: RunnerHandle,
     target: DispatchTarget,
@@ -337,12 +393,78 @@ priv fn dispatch_w1_concrt(
         if vslot == win32_concrt.VT_PROXY_BASE + 1u32 {
             return dispatch_w1_concrt_shutdown_unlocked(h, target, raw_target_va, rcx, mut cpu)
         }
+        if vslot == win32_concrt.VT_ASYNC_NOTIFY {
+            let matched = if w1_take_msvcp_state(h) is .Some(ms) {
+                let ok = win32_msvcp.msvcp_async_notify_consume(mut ms, rcx)
+                w1_put_msvcp_state(h, move ms)
+                ok
+            } else {
+                false
+            }
+            if matched {
+                if take_w1_concrt_state(h) is .Ok(stc) {
+                    provide { RunnerConcrtHost(share_runner_handle(h)) } {
+                        win32_concrt.async_collection_release(mut stc, rcx)
+                    }
+                    put_w1_concrt_state(h, move stc)
+                }
+            }
+            return .Continue { rax: 0u64 }
+        }
+    }
+    let exp_id_opt = win32_concrt.export_id_from_va(win32_concrt.DISPATCH_BASE, win32_concrt.DISPATCH_STRIDE, va)
+    if exp_id_opt is .Some(eid) {
+        if eid == 3u32 || eid == 59u32 || eid == 104u32 {
+            if w1_take_msvcp_state(h) is .Some(ms) {
+                let rv = if eid == 3u32 {
+                    win32_msvcp.msvcp_beacon_ctor(mut ms, rcx)
+                } else if eid == 59u32 {
+                    win32_msvcp.msvcp_beacon_dtor(mut ms, rcx)
+                    0u64
+                } else if win32_msvcp.msvcp_beacon_confirm(ms, rcx) {
+                    1u64
+                } else {
+                    0u64
+                }
+                w1_put_msvcp_state(h, move ms)
+                return .Continue { rax: rv }
+            }
+        }
+        if (eid == 88u32 || eid == 161u32) && w1_take_msvcp_state(h) is .Some(ms) {
+            let canc = win32_msvcp.msvcp_is_current_coll_canceling(ms)
+            w1_put_msvcp_state(h, move ms)
+            if canc { return .Continue { rax: 1u64 } }
+        }
+    }
+    let args = win32_msvcp.Win64Args.from_host_call(rcx, rdx, r8, r9, rsp)
+    if win32_concrt.concrt_token_may_reenter(va) {
+        let init_failed = std.sync.Shared.new_mutex(false)
+        let lctx = RunnerConcrtLeaseCtx { h: share_runner_handle(h), init_failed: init_failed.share() }
+        let ures = provide {
+            RunnerConcrtHost(share_runner_handle(h)),
+            RunnerConcrtStateLease(move lctx),
+        } {
+            win32_concrt.try_dispatch_concrt_unlocked(va, args)
+        }
+        let failed = std.sync.Shared.with_mutex(init_failed) { f => f }
+        std.sync.Shared.release_mutex(move init_failed)
+        match move ures {
+            .Handled { outcome, pending } => {
+                return finish_w1_concrt_outcome(h, target, raw_target_va, .Some(move outcome), move pending, mut cpu)
+            }
+            .StateUnavailable => {
+                if failed {
+                    return .Stop(.Fault { exit_code: EXIT_FAULT, reason: "concrt init failed" })
+                }
+                return reentrant_busy_action(h, "win32-concrt")
+            }
+            .Fallback => {}
+        }
     }
     let st = match take_w1_concrt_state(h) {
         .Ok(s) => move s
         .Err(act) => return act
     }
-    let args = win32_msvcp.Win64Args.from_host_call(rcx, rdx, r8, r9, rsp)
     let out_opt = provide { RunnerConcrtHost(share_runner_handle(h)) } {
         win32_concrt.dispatch_va_with_host(mut st, win32_concrt.DISPATCH_BASE, win32_concrt.DISPATCH_STRIDE, va, args)
     }
@@ -352,6 +474,12 @@ priv fn dispatch_w1_concrt(
         .None
     }
     put_w1_concrt_state(h, move st)
+    if exp_id_opt == .Some(179u32) && out_opt is .Some(.Return(ctx_va)) && ctx_va != 0u64 {
+        if w1_take_msvcp_state(h) is .Some(ms) {
+            win32_msvcp.msvcp_set_thread_concrt_ctx(mut ms, ctx_va)
+            w1_put_msvcp_state(h, move ms)
+        }
+    }
     finish_w1_concrt_outcome(h, target, raw_target_va, move out_opt, move pe_opt, mut cpu)
 }
 

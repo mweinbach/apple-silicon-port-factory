@@ -69,7 +69,9 @@ pub const VT_RES_COUNT: u32 = 8
 pub const VT_THR_BASE: u32 = 105
 pub const VT_THR_COUNT: u32 = 4
 pub const VT_WORKER_RUN: u32 = 109
-pub const VT_COUNT: u64 = 110
+pub const VT_TIMER_THREAD: u32 = 110
+pub const VT_TASK_RUN: u32 = 111
+pub const VT_COUNT: u64 = 112
 
 /// Exclusive upper bound token index across exports and vtable slots.
 pub const VTABLE_END_INDEX: u64 = VTABLE_BASE_INDEX + VT_COUNT
@@ -370,6 +372,8 @@ pub struct ConcrtState {
     priv next_cursor_id: u64
     priv next_queue_id: u64
     priv next_job_ticket: u64
+    priv next_task_id: u64
+    priv queued_tasks: Map<u64, QueuedTask>
     // Shared timer queue handle
     priv shared_timer_queue: u64
     // Resource affinity domain
@@ -510,6 +514,8 @@ pub fn ConcrtState.with_config(
         next_cursor_id: 1u64
         next_queue_id: 1u64
         next_job_ticket: 1u64
+        next_task_id: 1u64
+        queued_tasks: Map.new()
         shared_timer_queue: 0u64
         res_configured: 0u64
         res_live: 0u64
@@ -554,6 +560,7 @@ pub fn ConcrtState.destroy(
     }
     state.destroyed = true
     state.pending_exception = .None
+    state.queued_tasks.clear()
     state.host_heap_ptrs.clear()
     state.aligned_allocs.clear()
     state.owned_policies.clear()
@@ -652,6 +659,11 @@ pub fn peek_pending_exception(
         })
         .None => .None
     }
+}
+
+/// Return the default synthetic dispatch token for the detached `_Timer` worker.
+pub fn timer_worker_token() -> u64 {
+    vtable_token(DISPATCH_BASE, DISPATCH_STRIDE, VT_TIMER_THREAD)
 }
 
 /// Return the synthetic vtable/trampoline token for slot `slot` (`0..VT_COUNT`).

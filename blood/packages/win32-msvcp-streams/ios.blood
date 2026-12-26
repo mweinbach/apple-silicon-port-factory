@@ -169,6 +169,77 @@ priv fn loc_drop_retained_cell(mut state: MsvcpStreamsState, ver: u8, cell_va: u
     }
 }
 
+priv fn loc_imp_from_pair(ver: u8, a: u64, b: u64) -> u64 {
+    if ver >= 140 { b } else { a }
+}
+
+priv fn loc_incref_imp(
+    mut state: MsvcpStreamsState,
+    ver: u8,
+    imp: u64,
+) needs { port_guest_mem.GuestMemSys, MsvcpStreamHost } {
+    if imp == 0 { return }
+    if ver <= 100 {
+        let r = rd_u64(imp + 8) ?? 0
+        let _ = wr_u64(imp + 8, wrap_add64(r, 1))
+        return
+    }
+    let vt = rd_u64(imp) ?? 0
+    let inc_fn = if vt != 0 { rd_u64(vt + 8) ?? 0 } else { 0 }
+    if inc_fn != 0 {
+        let _ = call_guest_va(mut state, inc_fn, imp, 0, 0, 0, 0, 0, 0, 0)
+    } else {
+        let r = rd_u32(imp + 8) ?? 0
+        let _ = wr_u32(imp + 8, std.u32.wrapping_add(r, 1u32))
+    }
+}
+
+priv fn loc_decref_imp(
+    mut state: MsvcpStreamsState,
+    ver: u8,
+    imp: u64,
+) needs { port_guest_mem.GuestMemSys, MsvcpStreamHost } {
+    if imp == 0 { return }
+    if ver <= 100 {
+        let r = rd_u64(imp + 8) ?? 0
+        if r == 0 { return }
+        let next = r - 1
+        let _ = wr_u64(imp + 8, next)
+        if next == 0 {
+            let vt = rd_u64(imp) ?? 0
+            let del_fn = if vt != 0 { rd_u64(vt) ?? 0 } else { 0 }
+            if del_fn != 0 {
+                let _ = call_guest_va(mut state, del_fn, imp, 1, 0, 0, 0, 0, 0, 0)
+            }
+        }
+        return
+    }
+    let vt = rd_u64(imp) ?? 0
+    let dec_fn = if vt != 0 { rd_u64(vt + 16) ?? 0 } else { 0 }
+    if dec_fn != 0 {
+        let last = call_guest_va(mut state, dec_fn, imp, 0, 0, 0, 0, 0, 0, 0) ?? 0
+        if last != 0 {
+            let lvt = rd_u64(last) ?? 0
+            let del_fn = if lvt != 0 { rd_u64(lvt) ?? 0 } else { 0 }
+            if del_fn != 0 {
+                let _ = call_guest_va(mut state, del_fn, last, 1, 0, 0, 0, 0, 0, 0)
+            }
+        }
+    } else {
+        let r = rd_u32(imp + 8) ?? 0
+        if r > 1u32 { let _ = wr_u32(imp + 8, r - 1u32) }
+    }
+}
+
+priv fn ios_ctype_facet(ver: u8, k: u8, imp: u64) -> u64 needs { port_guest_mem.GuestMemSys } {
+    if imp == 0 || ver < 140 { return 0 }
+    let fid: u64 = if k == KIND_CHAR { 7 } else if k == KIND_SHORT { 8 } else { 9 }
+    let facets = rd_u64(imp + 16) ?? 0
+    let fcount = rd_u64(imp + 24) ?? 0
+    if facets == 0 || fid >= fcount { return 0 }
+    rd_u64(facets + fid * 8) ?? 0
+}
+
 priv fn loc_alloc_cell(mut state: MsvcpStreamsState, ver: u8) -> u64 needs { port_guest_mem.GuestMemSys, MsvcpStreamHost } {
     if ver == 60 { return 0 }
     let sz: u64 = if ver >= 140 { 16 } else { 8 }
@@ -662,28 +733,41 @@ pub fn ios_copyfmt_body(
         record_bad_alloc(mut state, ver)
         return false
     }
-    let _ = wr_u64(this + woff, new_w)
-    let _ = wr_i32(this + ios_off_flags(ver), ios_flags_get(ver, rhs))
-    let _ = wr_i64(this + ios_off_prec(ver), ios_prec_get(ver, rhs))
-    let _ = wr_i64(this + ios_off_width(ver), ios_width_get(ver, rhs))
-    let (la, lb) = loc_read_raw(ver, rhs + ios_off_loc(ver))
     let loff = ios_off_loc(ver)
-    if ver == 60 {
-        let _ = wr_u64(this + loff, la)
-    } else {
-        let lp = rd_u64(this + loff) ?? 0
+    let lp: u64 = 0
+    if ver != 60 {
+        lp = rd_u64(this + loff) ?? 0
         if lp == 0 {
             lp = loc_alloc_cell(mut state, ver)
             if lp == 0 {
+                free_node_list(mut state, new_w)
                 record_bad_alloc(mut state, ver)
                 return false
             }
             let _ = wr_u64(this + loff, lp)
         }
-        loc_drop_retained_cell(mut state, ver, lp)
+    }
+    let (oa, ob) = loc_read_raw(ver, this + loff)
+    let old_imp = loc_imp_from_pair(ver, oa, ob)
+    let (la, lb) = loc_read_raw(ver, rhs + loff)
+    let new_imp = loc_imp_from_pair(ver, la, lb)
+    if new_imp != 0 && new_imp != old_imp {
+        loc_incref_imp(mut state, ver, new_imp)
+    }
+    if ver == 60 {
+        let _ = wr_u64(this + loff, la)
+    } else {
+        let _ = state.retained_loc_cells.remove(lp)
         let _ = wr_u64(lp, la)
         if ver >= 140 { let _ = wr_u64(lp + 8, lb) }
     }
+    if old_imp != 0 && old_imp != new_imp {
+        loc_decref_imp(mut state, ver, old_imp)
+    }
+    let _ = wr_u64(this + woff, new_w)
+    let _ = wr_i32(this + ios_off_flags(ver), ios_flags_get(ver, rhs))
+    let _ = wr_i64(this + ios_off_prec(ver), ios_prec_get(ver, rhs))
+    let _ = wr_i64(this + ios_off_width(ver), ios_width_get(ver, rhs))
     let (_, new_c) = copy_node_list(mut state, rd_u64(rhs + coff) ?? 0)
     let _ = wr_u64(this + coff, new_c)
     true
@@ -708,35 +792,7 @@ priv fn ios_base_copyfmt(
 ) -> u64 needs { port_guest_mem.GuestMemSys, MsvcpStreamHost } {
     if this == 0 || rhs == 0 || this == rhs { return this }
     ios_tidy(mut state, ver, this)
-    let (ok_w, new_w) = copy_node_list(mut state, rd_u64(rhs + ios_off_words(ver)) ?? 0)
-    if !ok_w {
-        record_bad_alloc(mut state, ver)
-        return 0
-    }
-    let _ = wr_u64(this + ios_off_words(ver), new_w)
-    let _ = wr_i32(this + ios_off_flags(ver), ios_flags_get(ver, rhs))
-    let _ = wr_i64(this + ios_off_prec(ver), ios_prec_get(ver, rhs))
-    let _ = wr_i64(this + ios_off_width(ver), ios_width_get(ver, rhs))
-    let (la, lb) = loc_read_raw(ver, rhs + ios_off_loc(ver))
-    let loff = ios_off_loc(ver)
-    if ver == 60 {
-        let _ = wr_u64(this + loff, la)
-    } else {
-        let lp = rd_u64(this + loff) ?? 0
-        if lp == 0 {
-            lp = loc_alloc_cell(mut state, ver)
-            if lp == 0 {
-                record_bad_alloc(mut state, ver)
-                return 0
-            }
-            let _ = wr_u64(this + loff, lp)
-        }
-        loc_drop_retained_cell(mut state, ver, lp)
-        let _ = wr_u64(lp, la)
-        if ver >= 140 { let _ = wr_u64(lp + 8, lb) }
-    }
-    let (_, new_c) = copy_node_list(mut state, rd_u64(rhs + ios_off_calls(ver)) ?? 0)
-    let _ = wr_u64(this + ios_off_calls(ver), new_c)
+    if !ios_copyfmt_body(mut state, ver, this, rhs, false) { return 0 }
     ios_callfns(mut state, ver, this, EV_COPYFMT)
     let _ = ios_except_set(mut state, ver, this, rd_i32(rhs + ios_off_except(ver)) ?? 0)
     this
@@ -899,12 +955,60 @@ priv fn ios_basic_imbue(
     out
 }
 
-priv fn ios_widen(ch: u8, wide: bool) -> u64 {
-    let _ = wide
+priv fn ios_widen(
+    mut state: MsvcpStreamsState,
+    ver: u8,
+    this: u64,
+    k: u8,
+    ch: u8,
+) -> u64 needs { port_guest_mem.GuestMemSys, MsvcpStreamHost } {
+    if this != 0 {
+        let (la, lb) = loc_read_raw(ver, this + ios_off_loc(ver))
+        let imp = loc_imp_from_pair(ver, la, lb)
+        let facet = ios_ctype_facet(ver, k, imp)
+        if facet != 0 {
+            let fvt = rd_u64(facet) ?? 0
+            let slot: u64 = if k == KIND_CHAR { 8 } else { 12 }
+            let fn_va = if fvt != 0 { rd_u64(fvt + slot * 8) ?? 0 } else { 0 }
+            if fn_va != 0 {
+                loc_incref_imp(mut state, ver, imp)
+                let res = call_guest_va(mut state, fn_va, facet, ch.to_u64(), 0, 0, 0, 0, 0, 0)
+                loc_decref_imp(mut state, ver, imp)
+                if res is .Some(v) {
+                    return if k == KIND_CHAR { v & 0xFFu64 } else { v & 0xFFFFu64 }
+                }
+            }
+        }
+    }
     ch.to_u64()
 }
 
-priv fn ios_narrow(ch: u16, def: u8, wide: bool) -> u64 {
+priv fn ios_narrow(
+    mut state: MsvcpStreamsState,
+    ver: u8,
+    this: u64,
+    k: u8,
+    ch: u16,
+    def: u8,
+) -> u64 needs { port_guest_mem.GuestMemSys, MsvcpStreamHost } {
+    let wide = kind_wide(k)
+    if this != 0 {
+        let (la, lb) = loc_read_raw(ver, this + ios_off_loc(ver))
+        let imp = loc_imp_from_pair(ver, la, lb)
+        let facet = ios_ctype_facet(ver, k, imp)
+        if facet != 0 {
+            let fvt = rd_u64(facet) ?? 0
+            let slot: u64 = if k == KIND_CHAR { 10 } else { 14 }
+            let fn_va = if fvt != 0 { rd_u64(fvt + slot * 8) ?? 0 } else { 0 }
+            if fn_va != 0 {
+                let cv: u64 = if wide { ch.to_u64() } else { (ch & 0xFFu16).to_u64() }
+                loc_incref_imp(mut state, ver, imp)
+                let res = call_guest_va(mut state, fn_va, facet, cv, def.to_u64(), 0, 0, 0, 0, 0)
+                loc_decref_imp(mut state, ver, imp)
+                if res is .Some(v) { return v & 0xFFu64 }
+            }
+        }
+    }
     if !wide { return (ch & 0xFFu16).to_u64() }
     if ch <= 0xFFu16 { ch.to_u64() } else { def.to_u64() }
 }

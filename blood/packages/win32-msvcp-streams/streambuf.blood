@@ -540,14 +540,26 @@ priv fn sb_dtor(mut state: MsvcpStreamsState, ver: u8, buf: u64) needs { port_gu
     }
 }
 
-priv fn sb_getloc(ver: u8, buf: u64, out: u64) -> u64 needs { port_guest_mem.GuestMemSys } {
+priv fn sb_getloc(
+    mut state: MsvcpStreamsState,
+    ver: u8,
+    buf: u64,
+    out: u64,
+) -> u64 needs { port_guest_mem.GuestMemSys, MsvcpStreamHost } {
     if out == 0 { return 0 }
     if buf == 0 {
         let _ = wr_u64(out, 0)
         if ver >= 140 { let _ = wr_u64(out + 8, 0) }
         return out
     }
-    loc_copy_out(ver, buf + sb_cells_off(ver) + SB_PLOCALE, out)
+    let field = buf + sb_cells_off(ver) + SB_PLOCALE
+    let (la, lb) = loc_read_raw(ver, field)
+    let imp = loc_imp_from_pair(ver, la, lb)
+    if imp != 0 {
+        loc_incref_imp(mut state, ver, imp)
+    }
+    let _ = wr_u64(out, la)
+    if ver >= 140 { let _ = wr_u64(out + 8, lb) }
     out
 }
 
@@ -559,7 +571,7 @@ priv fn sb_pubimbue(
     loc: u64,
 ) -> u64 needs { port_guest_mem.GuestMemSys, MsvcpStreamHost } {
     if out == 0 { return 0 }
-    let _ = sb_getloc(ver, buf, out)
+    let _ = sb_getloc(mut state, ver, buf, out)
     if buf != 0 && loc != 0 {
         let _ = sb_vcall(mut state, ver, buf, VSL_IMBUE, loc, 0, 0, 0)
         if !loc_assign_from_ptr(mut state, ver, buf + sb_cells_off(ver) + SB_PLOCALE, loc) {

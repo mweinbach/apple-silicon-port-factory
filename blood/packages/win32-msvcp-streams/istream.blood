@@ -198,14 +198,41 @@ priv fn is_ipfx(mut state: MsvcpStreamsState, ver: u8, this: u64, wide: bool, no
         return 0
     }
     if noskip == 0 && (ios_flags_get(ver, base) & FMT_SKIPWS) != 0 {
+        let held_imp: u64 = 0
+        let ctype_tbl: u64 = 0
+        if !wide {
+            let (la, lb) = loc_read_raw(ver, base + ios_off_loc(ver))
+            let imp = loc_imp_from_pair(ver, la, lb)
+            if imp != 0 && imp != loc_default_classic_imp(state, ver) {
+                let facet = ios_ctype_facet(ver, KIND_CHAR, imp)
+                if facet != 0 {
+                    ctype_tbl = rd_u64(facet + 0x18) ?? 0
+                }
+                loc_incref_imp(mut state, ver, imp)
+                held_imp = imp
+            }
+        }
+        let eof = false
         loop {
             let c = sb_peek_i32(mut state, ver, sb, wide)
             if c == CHAR_EOF {
-                ios_basic_setstate(mut state, ver, base, IOS_EOF | IOS_FAIL, 0)
-                return 0
+                eof = true
+                break
             }
-            if !is_c_space(c.to_u16()) { break }
+            let ws = if ctype_tbl != 0 && c >= 0 && c <= 255 {
+                ((rd_u16(ctype_tbl + c.to_u64() * 2) ?? 0u16) & 0x0048u16) != 0u16
+            } else {
+                is_c_space(c.to_u16())
+            }
+            if !ws { break }
             let _ = sb_bump_i32(mut state, ver, sb, wide)
+        }
+        if held_imp != 0 {
+            loc_decref_imp(mut state, ver, held_imp)
+        }
+        if eof {
+            ios_basic_setstate(mut state, ver, base, IOS_EOF | IOS_FAIL, 0)
+            return 0
         }
     }
     if ios_rdstate(ver, base) == IOS_GOOD { 1 } else { 0 }

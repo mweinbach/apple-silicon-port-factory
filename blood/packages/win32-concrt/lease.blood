@@ -1,0 +1,1219 @@
+// SPDX-License-Identifier: LGPL-2.1-or-later
+// Ported from Wine 11.23 dlls/concrt140/ & dlls/msvcrt/concurrency.c (LGPL-2.1-or-later)
+// Additional ABI contracts from Wine 12.0-rc2 dlls/concrt140/concrt140.spec and
+// dlls/msvcrt/concurrency.c, Copyright 2017 Piotr Caban (LGPL-2.1-or-later).
+// Upstream: crates/win32-rt/src/misc/concrt140.rs.
+/// Ownership-transfer lease (`ConcrtStateLease`) and unlocked dispatchers for
+/// `win32_concrt` entry points and vtable trampolines that block, wait, or
+/// invoke guest callbacks (agents, `ISource` ports, timers, queued tasks,
+/// `Context::Block`, `event::wait_for_multiple`, ETW registration/tracing, and
+/// `_Concurrent_queue_base_v4`).
+namespace win32_concrt
+
+/// Ownership-transfer lease over `ConcrtState` (mirrors `win32_msvcp.MsvcpStateLease`).
+pub service ConcrtStateLease {
+    fn take() -> Option<ConcrtState>
+    fn put(move st: ConcrtState)
+}
+
+/// Outcome of `try_dispatch_concrt_unlocked`.
+pub enum ConcrtUnlockedResult {
+    Handled {
+        outcome: win32_msvcp.MsvcpOutcome
+        pending: Option<win32_msvcp.MsvcpPendingException>
+    }
+    StateUnavailable
+    Fallback
+}
+
+priv fn ok_ret(v: u64) -> ConcrtUnlockedResult {
+    .Handled { outcome: .Return(v), pending: .None }
+}
+
+priv fn ok_bool(b: bool) -> ConcrtUnlockedResult {
+    ok_ret(if b { 1u64 } else { 0u64 })
+}
+
+priv fn ok_outcome(
+    move state: ConcrtState,
+    move oc: win32_msvcp.MsvcpOutcome,
+) -> ConcrtUnlockedResult needs { ConcrtStateLease } {
+    let pe: Option<win32_msvcp.MsvcpPendingException> = if oc is .Throw { .. } {
+        take_pending_exception(mut state)
+    } else {
+        .None
+    }
+    ConcrtStateLease.put(move state)
+    .Handled { outcome: move oc, pending: move pe }
+}
+
+priv fn call_unlocked(
+    fn_va: u64,
+    rcx: u64,
+    rdx: u64,
+    r8: u64,
+    r9: u64,
+) -> Option<u64> needs { port_guest_mem.GuestMemSys, ConcrtHost, ConcrtStateLease } {
+    if fn_va == 0u64 { return .None }
+    let a = win32_msvcp.Win64Args.from_regs(rcx, rdx, r8, r9, 0u64)
+    if concrt_token_may_reenter(fn_va) {
+        return match try_dispatch_concrt_unlocked(fn_va, a) {
+            .Handled { outcome: .Return(v), .. } => .Some(v)
+            _ => .None
+        }
+    }
+    let .Some(st) = ConcrtStateLease.take() else { return .None }
+    let own = is_own_callable(st, fn_va)
+    if own {
+        let base = st.dispatch_base
+        let stride = st.dispatch_stride
+        let res = dispatch_va_with_host(mut st, base, stride, fn_va, a)
+        ConcrtStateLease.put(move st)
+        return match move res {
+            .Some(.Return(v)) => .Some(v)
+            _ => .None
+        }
+    }
+    ConcrtStateLease.put(move st)
+    (try ConcrtHost.call_guest(fn_va, rcx, rdx, r8, r9)).ok()
+}
+
+priv fn read_vmethod_unlocked(
+    obj_va: u64,
+    slot: u64,
+) -> Option<u64> needs { port_guest_mem.GuestMemSys, ConcrtHost, ConcrtStateLease } {
+    let .Some(st) = ConcrtStateLease.take() else { return .None }
+    let fn_va = read_virtual_method(st, obj_va, slot)
+    ConcrtStateLease.put(move st)
+    .Some(fn_va)
+}
+
+// ---------------------------------------------------------------------------
+// Timers (`VT_TIMER_THREAD`, `VT_TIMER_TP_CB`, start/stop/dtor)
+// ---------------------------------------------------------------------------
+
+priv fn timer_is_canceled(blk: u64) -> bool needs { port_guest_mem.GuestMemSys } {
+    ((try port_guest_mem.atomic_load_u32(blk + 24u64, .Acquire)).ok() ?? 1u32) != 0u32
+}
+
+priv fn timer_wait_ms(
+    blk: u64,
+    ms: u32,
+) -> bool needs { port_guest_mem.GuestMemSys } {
+    if timer_is_canceled(blk) { return false }
+    if ms == 0u32 { return true }
+    let (has_dl, dl, freq) = make_deadline(ms)
+    let spin: u32 = 0u32
+    let wf: Option<std.sync.WaitFlag> = .None
+    defer close_wait_flag(mut wf)
+    while !timer_is_canceled(blk) {
+        if !wait_backoff(has_dl, dl, freq, spin, mut wf) {
+            return !timer_is_canceled(blk)
+        }
+        spin += 1u32
+    }
+    false
+}
+
+priv fn timer_thread_unlocked(
+    blk: u64,
+) -> ConcrtUnlockedResult needs { port_guest_mem.GuestMemSys, ConcrtHost, ConcrtStateLease } {
+    if blk == 0u64 { return ok_ret(0u64) }
+    let _ = guest_wr_u64(blk + 32u64, port_guest_mem.thr_self_id())
+    port_guest_mem.fence(.Release)
+    let cb_va = guest_rd_u64(blk + 0u64) ?? 0u64
+    let ctx_va = guest_rd_u64(blk + 8u64) ?? 0u64
+    let elapse = guest_rd_u32(blk + 16u64) ?? 0u32
+    let period = guest_rd_u32(blk + 20u64) ?? 0u32
+    if timer_wait_ms(blk, elapse) {
+        while !timer_is_canceled(blk) {
+            if cb_va != 0u64 {
+                let _ = call_unlocked(cb_va, 0u64, ctx_va, blk, 0u64)
+            }
+            if period == 0u32 || !timer_wait_ms(blk, period) {
+                break
+            }
+        }
+    }
+    let _ = (try port_guest_mem.atomic_store_u32(blk + 28u64, 3u32, .Release)).is_ok()
+    ok_ret(0u64)
+}
+
+priv fn timer_tp_cb_unlocked(
+    ctx_va: u64,
+) -> ConcrtUnlockedResult needs { port_guest_mem.GuestMemSys, ConcrtHost, ConcrtStateLease } {
+    if ctx_va == 0u64 { return ok_ret(0u64) }
+    let .Some(cb) = read_vmethod_unlocked(ctx_va, 1u64) else { return .StateUnavailable }
+    if cb != 0u64 {
+        let _ = call_unlocked(cb, ctx_va, 0u64, 0u64, 0u64)
+    }
+    ok_ret(0u64)
+}
+
+priv fn timer_start_unlocked(
+    this_va: u64,
+) -> ConcrtUnlockedResult needs { port_guest_mem.GuestMemSys, ConcrtHost, ConcrtStateLease } {
+    if this_va == 0u64 { return ok_ret(0u64) }
+    let prev = guest_rd_u64(this_va + 8u64) ?? 0u64
+    if prev != 0u64 {
+        timer_stop(this_va)
+    }
+    let .Some(st) = ConcrtStateLease.take() else { return .StateUnavailable }
+    let cb_tok = state_vtable_token(st, VT_TIMER_TP_CB)
+    ConcrtStateLease.put(move st)
+    let handle = ConcrtHost.create_timer(cb_tok, this_va)
+    if handle == 0u64 { return ok_ret(0u64) }
+    let _ = guest_wr_u64(this_va + 8u64, handle)
+    let elapse = guest_rd_u32(this_va + 16u64) ?? 0u32
+    let repeat = (guest_rd_u8(this_va + 20u64) ?? 0u8) != 0u8
+    let _ = ConcrtHost.set_timer(handle, elapse, if repeat { elapse } else { 0u32 })
+    ok_ret(0u64)
+}
+
+// ---------------------------------------------------------------------------
+// Queued scheduler tasks (`VT_TASK_RUN`)
+// ---------------------------------------------------------------------------
+
+priv fn task_run_unlocked(
+    task_id: u64,
+) -> ConcrtUnlockedResult needs { port_guest_mem.GuestMemSys, ConcrtHost, ConcrtStateLease } {
+    let .Some(st) = ConcrtStateLease.take() else { return .StateUnavailable }
+    let .Some(task) = st.queued_tasks.remove(task_id) else {
+        ConcrtStateLease.put(move st)
+        return ok_ret(0u64)
+    }
+    let (lease_mask, vp_id) = match st.schedulers.get_view(task.sched_va) {
+        .Some(r) => {
+            let idx = resources_worker_index(st, r.lease_mask) % r.vprocs.len()
+            (r.lease_mask, r.vprocs[idx])
+        }
+        .None => (0u64, std.u32.MAX)
+    }
+    let eff_mask = if lease_mask != 0u64 { effective_mask(st, lease_mask) } else { 0u64 }
+    let binding = SchedulerBinding {
+        scheduler_va: task.sched_va
+        group_id: group_id(st, task.grp_va)
+        vproc_id: vp_id
+    }
+    let ctx_va = get_current_context(mut st)
+    let saved_stack: Vec<SchedulerBinding> = Vec.new()
+    if st.contexts.remove(ctx_va) is .Some(ctx) {
+        let next_stack: Vec<SchedulerBinding> = [binding]
+        let old = std.mem.replace(mut ctx.schedulers, move next_stack)
+        saved_stack = move old
+        st.contexts.insert(ctx_va, move ctx)
+    }
+    ConcrtStateLease.put(move st)
+
+    let saved_aff: Option<u64> = if lease_mask != 0u64 {
+        let prev = ConcrtHost.get_thread_affinity()
+        ConcrtHost.set_thread_affinity(eff_mask)
+        .Some(prev)
+    } else {
+        .None
+    }
+    let _ = call_unlocked(task.proc_va, task.data_va, 0u64, 0u64, 0u64)
+
+    let .Some(st2) = ConcrtStateLease.take() else { return .StateUnavailable }
+    let finished: Vec<SchedulerBinding> = Vec.new()
+    if st2.contexts.remove(ctx_va) is .Some(ctx) {
+        let old = std.mem.replace(mut ctx.schedulers, move saved_stack)
+        finished = move old
+        st2.contexts.insert(ctx_va, move ctx)
+    }
+    let restore_mask: Option<u64> = if saved_aff is .Some(prev) {
+        .Some(prev & host_process_mask(st2))
+    } else {
+        .None
+    }
+    let _ = group_release(mut st2, task.grp_va)
+    let i = finished.len()
+    while i > 0u64 {
+        i -= 1u64
+        let _ = scheduler_release(mut st2, finished[i].scheduler_va)
+    }
+    ConcrtStateLease.put(move st2)
+    if restore_mask is .Some(rm) {
+        ConcrtHost.set_thread_affinity(rm)
+    }
+    ok_ret(0u64)
+}
+
+// ---------------------------------------------------------------------------
+// Blocking context & event waits
+// ---------------------------------------------------------------------------
+
+@overflow(wrap)
+priv fn context_block_unlocked(
+    ctx_arg: u64,
+) -> ConcrtUnlockedResult needs { port_guest_mem.GuestMemSys, ConcrtHost, ConcrtStateLease } {
+    let .Some(st) = ConcrtStateLease.take() else { return .StateUnavailable }
+    let ctx_va = if ctx_arg == 0u64 { get_current_context(mut st) } else { ctx_arg }
+    let slot_opt: Option<u64> = match st.contexts.get_view(ctx_va) {
+        .Some(c) => .Some(c.block_slot_va)
+        .None => .None
+    }
+    ConcrtStateLease.put(move st)
+    let .Some(slot_va) = slot_opt else { return ok_ret(0u64) }
+    let prev = (try port_guest_mem.atomic_fetch_sub_u32(slot_va, 1u32, .AcqRel)).ok() ?? 0u32
+    let cur = prev.cast_signed() - 1i32
+    if cur >= 0i32 { return ok_ret(0u64) }
+    let (has_dl, dl, freq) = make_deadline(COOPERATIVE_TIMEOUT_INFINITE)
+    let spin: u32 = 0u32
+    let wf: Option<std.sync.WaitFlag> = .None
+    defer close_wait_flag(mut wf)
+    while ((try port_guest_mem.atomic_load_u32(slot_va, .Acquire)).ok() ?? 0u32).cast_signed() < 0i32 {
+        let _ = wait_backoff(has_dl, dl, freq, spin, mut wf)
+        spin += 1u32
+    }
+    ok_ret(0u64)
+}
+
+priv fn event_wait_for_multiple_unlocked(
+    events_va: u64,
+    count: u64,
+    wait_all: bool,
+    timeout_ms: u32,
+) -> ConcrtUnlockedResult needs { port_guest_mem.GuestMemSys, ConcrtHost, ConcrtStateLease } {
+    if count == 0u64 { return ok_ret(0u64) }
+    if events_va == 0u64 { return ok_ret(COOPERATIVE_WAIT_TIMEOUT) }
+    if ConcrtHost.wait_multiple_events(events_va, count, wait_all, timeout_ms) is .Some(res) {
+        return ok_ret(res)
+    }
+    let .Some(span) = checked_mul64(count, 8u64) else { return ok_ret(COOPERATIVE_WAIT_TIMEOUT) }
+    if !ConcrtHost.is_accessible(events_va, span, false) { return ok_ret(COOPERATIVE_WAIT_TIMEOUT) }
+    let .Some(st) = ConcrtStateLease.take() else { return .StateUnavailable }
+    let evs: Vec<win32_rt_base.Event> = Vec.with_capacity(count)
+    let ok = for i in 0u64..count {
+        let ptr = guest_rd_u64(events_va + i * 8u64) ?? 0u64
+        if ptr == 0u64 {
+            break false
+        }
+        let .Some(ev) = st.events.get_cloned(ptr) else {
+            break false
+        }
+        evs.push(ev)
+    } else {
+        true
+    }
+    ConcrtStateLease.put(move st)
+    if !ok { return ok_ret(COOPERATIVE_WAIT_TIMEOUT) }
+    let (has_dl, dl, freq) = make_deadline(timeout_ms)
+    let spin: u32 = 0u32
+    let wf: Option<std.sync.WaitFlag> = .None
+    defer close_wait_flag(mut wf)
+    loop {
+        let signaled: u64 = 0u64
+        for i in 0u64..count {
+            let is_sig = (try evs[i].is_signaled()).ok() ?? false
+            if is_sig {
+                if !wait_all { return ok_ret(i) }
+                signaled += 1u64
+            }
+        }
+        if wait_all && signaled == count { return ok_ret(0u64) }
+        if timeout_ms == 0u32 || !wait_backoff(has_dl, dl, freq, spin, mut wf) {
+            return ok_ret(COOPERATIVE_WAIT_TIMEOUT)
+        }
+        spin += 1u32
+    }
+}
+
+// ---------------------------------------------------------------------------
+// ETW registration & tracing (unlocked so synchronous `VT_ETW_CTRL` works)
+// ---------------------------------------------------------------------------
+
+priv fn trace_ensure_provider_unlocked() -> bool needs { port_guest_mem.GuestMemSys, ConcrtHost, ConcrtStateLease } {
+    let .Some(st) = ConcrtStateLease.take() else { return false }
+    if st.trace.registration != 0u64 || !st.meta.ready {
+        ConcrtStateLease.put(move st)
+        return true
+    }
+    let ctrl = state_vtable_token(st, VT_ETW_CTRL)
+    let prov = st.meta.base + SLAB_OFF_ETW_PROVIDER
+    let cls = st.meta.base + SLAB_OFF_ETW_CLASSES
+    ConcrtStateLease.put(move st)
+    let reg = ConcrtHost.etw_register(ctrl, prov, cls, ETW_CLASS_COUNT)
+    if reg == 0u64 { return true }
+    let .Some(st2) = ConcrtStateLease.take() else { return false }
+    let dup = if st2.trace.registration == 0u64 {
+        st2.trace.registration = reg
+        false
+    } else {
+        true
+    }
+    ConcrtStateLease.put(move st2)
+    if dup {
+        let _ = ConcrtHost.etw_unregister(reg)
+    }
+    true
+}
+
+priv fn trace_info_unlocked() -> ConcrtUnlockedResult needs { port_guest_mem.GuestMemSys, ConcrtHost, ConcrtStateLease } {
+    if !trace_ensure_provider_unlocked() { return .StateUnavailable }
+    let .Some(st) = ConcrtStateLease.take() else { return .StateUnavailable }
+    let va = if st.meta.ready { st.meta.base + SLAB_OFF_TRACE_INFO } else { 0u64 }
+    ConcrtStateLease.put(move st)
+    ok_ret(va)
+}
+
+priv fn trace_emit_unlocked(
+    sess: u64,
+    rec: u64,
+    len: u64,
+) -> bool needs { port_guest_mem.GuestMemSys, ConcrtHost, ConcrtStateLease } {
+    ConcrtHost.etw_trace_event(sess, rec, len)
+    let .Some(st) = ConcrtStateLease.take() else { return false }
+    state_free(mut st, rec)
+    ConcrtStateLease.put(move st)
+    true
+}
+
+priv fn trace_ppl_unlocked(
+    guid_va: u64,
+    level: u8,
+    opcode: i32,
+) -> ConcrtUnlockedResult needs { port_guest_mem.GuestMemSys, ConcrtHost, ConcrtStateLease } {
+    if !trace_ensure_provider_unlocked() { return .StateUnavailable }
+    if guid_va == 0u64 { return ok_ret(0u64) }
+    let .Some(st) = ConcrtStateLease.take() else { return .StateUnavailable }
+    let sess = st.trace.session
+    let info_va = if st.meta.ready { st.meta.base + SLAB_OFF_TRACE_INFO } else { 0u64 }
+    let cur_flags = if info_va != 0u64 { guest_rd_u32(info_va + 0u64) ?? 0u32 } else { 0u32 }
+    let cur_level = if info_va != 0u64 { guest_rd_u8(info_va + 4u64) ?? 0u8 } else { 0u8 }
+    if sess == 0u64 || level > cur_level || (cur_flags & ETW_FLAG_PPL) == 0u32 {
+        ConcrtStateLease.put(move st)
+        return ok_ret(0u64)
+    }
+    let .Some(rec) = state_alloc(mut st, 64u64, true) else {
+        ConcrtStateLease.put(move st)
+        return ok_ret(0u64)
+    }
+    let _ = guest_wr_u16(rec + 0u64, 64u16)
+    let _ = guest_wr_u8(rec + 4u64, (opcode & 0xFFi32).to_u8())
+    let _ = guest_wr_u8(rec + 5u64, level)
+    let _ = guest_copy(rec + 24u64, guid_va, 16u64)
+    let _ = guest_wr_u32(rec + 44u64, WNODE_FLAG_TRACED_GUID)
+    ConcrtStateLease.put(move st)
+    if !trace_emit_unlocked(sess, rec, 64u64) { return .StateUnavailable }
+    ok_ret(0u64)
+}
+
+priv fn trace_agents_unlocked(
+    opcode: i32,
+    id: i64,
+    extra: u64,
+) -> ConcrtUnlockedResult needs { port_guest_mem.GuestMemSys, ConcrtHost, ConcrtStateLease } {
+    if !trace_ensure_provider_unlocked() { return .StateUnavailable }
+    let .Some(st) = ConcrtStateLease.take() else { return .StateUnavailable }
+    let sess = st.trace.session
+    let info_va = if st.meta.ready { st.meta.base + SLAB_OFF_TRACE_INFO } else { 0u64 }
+    let cur_flags = if info_va != 0u64 { guest_rd_u32(info_va + 0u64) ?? 0u32 } else { 0u32 }
+    let cur_level = if info_va != 0u64 { guest_rd_u8(info_va + 4u64) ?? 0u8 } else { 0u8 }
+    if sess == 0u64 || ETW_INFO_LEVEL > cur_level || (cur_flags & ETW_FLAG_AGENTS) == 0u32 {
+        ConcrtStateLease.put(move st)
+        return ok_ret(0u64)
+    }
+    let .Some(rec) = state_alloc(mut st, 120u64, true) else {
+        ConcrtStateLease.put(move st)
+        return ok_ret(0u64)
+    }
+    let _ = guest_wr_u16(rec + 0u64, 120u16)
+    let _ = guest_wr_u8(rec + 4u64, (opcode & 0xFFi32).to_u8())
+    let _ = guest_wr_u8(rec + 5u64, ETW_INFO_LEVEL)
+    write_guid_le(rec + 24u64, 0xB9B5_B78Cu32, 0x0713u16, 0x4898u16, 0xA21A_C679u32, 0x49DC_ED07u32)
+    let _ = guest_wr_u32(rec + 44u64, WNODE_FLAG_TRACED_GUID)
+    let _ = guest_wr_u64(rec + 48u64, id.cast_unsigned())
+    if opcode == 0i32 || opcode == 5i32 || opcode == 6i32 {
+        let _ = guest_wr_u64(rec + 56u64, extra)
+    } else if opcode == 2i32 {
+        let _ = guest_wr_u32(rec + 56u64, low_u32(extra))
+    } else if opcode == 7i32 && extra != 0u64 {
+        for i in 0u64..31u64 {
+            let ch = guest_rd_u16(extra + i * 2u64) ?? 0u16
+            if ch == 0u16 { break }
+            let _ = guest_wr_u16(rec + 56u64 + i * 2u64, ch)
+        }
+    }
+    ConcrtStateLease.put(move st)
+    if !trace_emit_unlocked(sess, rec, 120u64) { return .StateUnavailable }
+    ok_ret(0u64)
+}
+
+// ---------------------------------------------------------------------------
+// `ISource<agent_status>` ports & `agent` lifecycle (unlocked callbacks)
+// ---------------------------------------------------------------------------
+
+priv fn port_notify_unlocked(
+    src_va: u64,
+    target_va: u64,
+    slot: u64,
+) -> bool needs { port_guest_mem.GuestMemSys, ConcrtHost, ConcrtStateLease } {
+    let .Some(cb) = read_vmethod_unlocked(target_va, slot) else { return false }
+    if cb != 0u64 {
+        let _ = call_unlocked(cb, target_va, src_va, 0u64, 0u64)
+    }
+    true
+}
+
+priv fn port_offer_unlocked(
+    src_va: u64,
+    target_va: u64,
+    msg_va: u64,
+) -> bool needs { port_guest_mem.GuestMemSys, ConcrtHost, ConcrtStateLease } {
+    let .Some(st) = ConcrtStateLease.take() else { return false }
+    let ok = match st.ports.get_view(src_va) {
+        .Some(p) => !p.closing && p.msg_va == msg_va && p.targets.contains(target_va)
+        .None => false
+    }
+    let prop = if ok { read_virtual_method(st, target_va, 1u64) } else { 0u64 }
+    ConcrtStateLease.put(move st)
+    if ok && prop != 0u64 {
+        let _ = call_unlocked(prop, target_va, msg_va, src_va, 0u64)
+    }
+    true
+}
+
+priv fn port_publish_unlocked(
+    src_va: u64,
+    revision: u64,
+    phase: i32,
+) -> bool needs { port_guest_mem.GuestMemSys, ConcrtHost, ConcrtStateLease } {
+    let .Some(st) = ConcrtStateLease.take() else { return false }
+    let .Some(p) = st.ports.remove(src_va) else {
+        ConcrtStateLease.put(move st)
+        return true
+    }
+    if p.closing || p.revision >= revision {
+        st.ports.insert(src_va, move p)
+        ConcrtStateLease.put(move st)
+        return true
+    }
+    let old_msg = p.msg_va
+    let (new_msg, new_id) = msg_alloc(mut st, phase, 1i32)
+    let targets_copy: Vec<u64> = Vec.with_capacity(p.targets.len())
+    for i in 0u64..p.targets.len() {
+        targets_copy.push(p.targets[i])
+    }
+    st.ports.insert(src_va, PortRecord {
+        link_slot: p.link_slot
+        closing: p.closing
+        refs: p.refs
+        revision
+        targets: move p.targets
+        msg_va: new_msg
+        msg_id: new_id
+        msg_phase: phase
+        res_owner: p.res_owner
+        res_msg_va: p.res_msg_va
+        res_msg_id: p.res_msg_id
+        res_msg_phase: p.res_msg_phase
+    })
+    msg_release_borrowed(mut st, old_msg)
+    ConcrtStateLease.put(move st)
+    for i in 0u64..targets_copy.len() {
+        if !port_offer_unlocked(src_va, targets_copy[i], new_msg) { return false }
+    }
+    true
+}
+
+priv fn port_disconnect_unlocked(
+    src_va: u64,
+    target_va: u64,
+) -> bool needs { port_guest_mem.GuestMemSys, ConcrtHost, ConcrtStateLease } {
+    let .Some(st) = ConcrtStateLease.take() else { return false }
+    let .Some(p) = st.ports.remove(src_va) else {
+        ConcrtStateLease.put(move st)
+        return true
+    }
+    let kept: Vec<u64> = Vec.with_capacity(p.targets.len())
+    let found = false
+    for i in 0u64..p.targets.len() {
+        if !found && p.targets[i] == target_va {
+            found = true
+        } else {
+            kept.push(p.targets[i])
+        }
+    }
+    let unlink_slot = p.link_slot + 1u64
+    st.ports.insert(src_va, PortRecord {
+        link_slot: p.link_slot
+        closing: p.closing
+        refs: p.refs
+        revision: p.revision
+        targets: move kept
+        msg_va: p.msg_va
+        msg_id: p.msg_id
+        msg_phase: p.msg_phase
+        res_owner: p.res_owner
+        res_msg_va: p.res_msg_va
+        res_msg_id: p.res_msg_id
+        res_msg_phase: p.res_msg_phase
+    })
+    ConcrtStateLease.put(move st)
+    if found {
+        return port_notify_unlocked(src_va, target_va, unlink_slot)
+    }
+    true
+}
+
+priv fn port_disconnect_all_unlocked(
+    src_va: u64,
+) -> bool needs { port_guest_mem.GuestMemSys, ConcrtHost, ConcrtStateLease } {
+    let .Some(st) = ConcrtStateLease.take() else { return false }
+    let copy: Vec<u64> = match st.ports.get_view(src_va) {
+        .Some(p) => {
+            let v: Vec<u64> = Vec.with_capacity(p.targets.len())
+            for i in 0u64..p.targets.len() { v.push(p.targets[i]) }
+            v
+        }
+        .None => {
+            ConcrtStateLease.put(move st)
+            return true
+        }
+    }
+    ConcrtStateLease.put(move st)
+    for i in 0u64..copy.len() {
+        if !port_disconnect_unlocked(src_va, copy[i]) { return false }
+    }
+    true
+}
+
+priv fn port_shutdown_unlocked(
+    src_va: u64,
+) -> bool needs { port_guest_mem.GuestMemSys, ConcrtHost, ConcrtStateLease } {
+    let .Some(st) = ConcrtStateLease.take() else { return false }
+    let .Some(p) = st.ports.remove(src_va) else {
+        ConcrtStateLease.put(move st)
+        return true
+    }
+    if p.closing {
+        st.ports.insert(src_va, move p)
+        ConcrtStateLease.put(move st)
+        return true
+    }
+    p.closing = true
+    st.ports.insert(src_va, move p)
+    ConcrtStateLease.put(move st)
+    if !port_disconnect_all_unlocked(src_va) { return false }
+    let .Some(st2) = ConcrtStateLease.take() else { return false }
+    if st2.ports.remove(src_va) is .Some(p2) {
+        let rmsg = p2.res_msg_va
+        p2.res_owner = 0u64
+        p2.res_msg_va = 0u64
+        let cmsg = p2.msg_va
+        p2.msg_va = 0u64
+        st2.ports.insert(src_va, move p2)
+        msg_release_borrowed(mut st2, rmsg)
+        msg_release_borrowed(mut st2, cmsg)
+    }
+    ConcrtStateLease.put(move st2)
+    true
+}
+
+priv fn port_link_unlocked(
+    src_va: u64,
+    target_va: u64,
+) -> ConcrtUnlockedResult needs { port_guest_mem.GuestMemSys, ConcrtHost, ConcrtStateLease } {
+    let .Some(st) = ConcrtStateLease.take() else { return .StateUnavailable }
+    if target_va == 0u64 {
+        let oc = throw_invalid_arg(mut st, "_PTarget")
+        return ok_outcome(move st, move oc)
+    }
+    let .Some(p) = st.ports.remove(src_va) else {
+        ConcrtStateLease.put(move st)
+        return ok_ret(0u64)
+    }
+    if p.closing {
+        st.ports.insert(src_va, move p)
+        ConcrtStateLease.put(move st)
+        return ok_ret(0u64)
+    }
+    if p.targets.contains(target_va) {
+        st.ports.insert(src_va, move p)
+        let oc = throw_ex_str(mut st, EX_INVALID_LINK_TARGET, "Concurrency::invalid_link_target", "_Link", true, 0i32)
+        return ok_outcome(move st, move oc)
+    }
+    p.targets.push(target_va)
+    let msg_va = p.msg_va
+    let link_slot = p.link_slot
+    st.ports.insert(src_va, move p)
+    ConcrtStateLease.put(move st)
+    if !port_notify_unlocked(src_va, target_va, link_slot) { return .StateUnavailable }
+    if !port_offer_unlocked(src_va, target_va, msg_va) { return .StateUnavailable }
+    ok_ret(0u64)
+}
+
+priv fn agent_dispatch_unlocked(
+    ident_id: u64,
+) -> ConcrtUnlockedResult needs { port_guest_mem.GuestMemSys, ConcrtHost, ConcrtStateLease } {
+    let .Some(st) = ConcrtStateLease.take() else { return .StateUnavailable }
+    let .Some(ident) = st.agent_idents.remove(ident_id) else {
+        ConcrtStateLease.put(move st)
+        return ok_ret(0u64)
+    }
+    let addr = ident.address
+    let .Some(rec) = st.agents.get_cloned(addr) else {
+        ConcrtStateLease.put(move st)
+        return ok_ret(0u64)
+    }
+    if rec.ident_id != ident_id || rec.phase != AGENT_RUNNABLE {
+        ConcrtStateLease.put(move st)
+        return ok_ret(0u64)
+    }
+    let upd = agent_transition(mut st, addr, AGENT_STARTED)
+    ConcrtStateLease.put(move st)
+    if upd is .Some((src_va, rev, ph)) {
+        if !port_publish_unlocked(src_va, rev, ph) { return .StateUnavailable }
+    }
+    let .Some(st2) = ConcrtStateLease.take() else { return .StateUnavailable }
+    let run_fn = match st2.agents.get_cloned(addr) {
+        .Some(cur) if cur.ident_id == ident_id && cur.phase == AGENT_STARTED => read_virtual_method(st2, addr, 1u64)
+        _ => 0u64
+    }
+    ConcrtStateLease.put(move st2)
+    if run_fn != 0u64 {
+        let _ = call_unlocked(run_fn, addr, 0u64, 0u64, 0u64)
+    }
+    ok_ret(0u64)
+}
+
+priv fn agent_start_unlocked(
+    this_va: u64,
+) -> ConcrtUnlockedResult needs { port_guest_mem.GuestMemSys, ConcrtHost, ConcrtStateLease } {
+    let .Some(st) = ConcrtStateLease.take() else { return .StateUnavailable }
+    let .Some(rec) = st.agents.get_cloned(this_va) else {
+        ConcrtStateLease.put(move st)
+        return ok_bool(false)
+    }
+    if rec.phase != AGENT_CREATED {
+        ConcrtStateLease.put(move st)
+        return ok_bool(false)
+    }
+    let .Some(ident) = st.agent_idents.get_cloned(rec.ident_id) else {
+        ConcrtStateLease.put(move st)
+        return ok_bool(false)
+    }
+    let upd = agent_transition(mut st, this_va, AGENT_RUNNABLE)
+    let proc = state_vtable_token(st, VT_AGENT_DISPATCH)
+    ConcrtStateLease.put(move st)
+    if upd is .Some((src_va, rev, ph)) {
+        if !port_publish_unlocked(src_va, rev, ph) { return .StateUnavailable }
+    }
+    let submitted = match ident.target {
+        .Default => {
+            let .Some(st2) = ConcrtStateLease.take() else { return .StateUnavailable }
+            let sched = get_current_scheduler(mut st2)
+            let ok = enqueue_task(mut st2, sched, proc, rec.ident_id, 0u64)
+            ConcrtStateLease.put(move st2)
+            ok
+        }
+        .Scheduler(s, sl) => {
+            let .Some(cb) = read_vmethod_unlocked(s, sl) else { return .StateUnavailable }
+            cb != 0u64 && call_unlocked(cb, s, proc, rec.ident_id, 0u64).is_some()
+        }
+        .Group(g) => {
+            let .Some(cb) = read_vmethod_unlocked(g, 0u64) else { return .StateUnavailable }
+            cb != 0u64 && call_unlocked(cb, g, proc, rec.ident_id, 0u64).is_some()
+        }
+    }
+    if submitted { return ok_bool(true) }
+    let .Some(st3) = ConcrtStateLease.take() else { return .StateUnavailable }
+    let rev_upd: Option<(u64, u64, i32)> = match st3.agents.get_cloned(this_va) {
+        .Some(cur) if cur.ident_id == rec.ident_id && cur.phase == AGENT_RUNNABLE => {
+            agent_transition(mut st3, this_va, AGENT_CREATED)
+        }
+        _ => .None
+    }
+    ConcrtStateLease.put(move st3)
+    if rev_upd is .Some((src_va, rev, ph)) {
+        if !port_publish_unlocked(src_va, rev, ph) { return .StateUnavailable }
+    }
+    ok_bool(false)
+}
+
+priv fn agent_finish_unlocked(
+    this_va: u64,
+    dest: i32,
+) -> ConcrtUnlockedResult needs { port_guest_mem.GuestMemSys, ConcrtHost, ConcrtStateLease } {
+    let .Some(st) = ConcrtStateLease.take() else { return .StateUnavailable }
+    let .Some(rec) = st.agents.get_cloned(this_va) else {
+        ConcrtStateLease.put(move st)
+        return ok_bool(false)
+    }
+    if agent_is_terminal(rec.phase) || (dest == AGENT_CANCELED && rec.phase == AGENT_STARTED) {
+        ConcrtStateLease.put(move st)
+        return ok_bool(false)
+    }
+    let upd = agent_transition(mut st, this_va, dest)
+    ConcrtStateLease.put(move st)
+    if upd is .Some((src_va, rev, ph)) {
+        if !port_publish_unlocked(src_va, rev, ph) { return .StateUnavailable }
+    }
+    ok_bool(true)
+}
+
+priv fn agent_dtor_unlocked(
+    this_va: u64,
+    free_self: bool,
+    ret: u64,
+) -> ConcrtUnlockedResult needs { port_guest_mem.GuestMemSys, ConcrtHost, ConcrtStateLease } {
+    if this_va == 0u64 { return ok_ret(ret) }
+    let .Some(st) = ConcrtStateLease.take() else { return .StateUnavailable }
+    let .Some(rec) = st.agents.get_cloned(this_va) else {
+        let _ = guest_wr_u64(this_va, st.meta.vt_agent)
+        if free_self { host_free(mut st, this_va) }
+        ConcrtStateLease.put(move st)
+        return ok_ret(ret)
+    }
+    let has_port = rec.has_port
+    let ident_id = rec.ident_id
+    ConcrtStateLease.put(move st)
+    if has_port {
+        if !port_shutdown_unlocked(this_va + 8u64) { return .StateUnavailable }
+    }
+    let .Some(st2) = ConcrtStateLease.take() else { return .StateUnavailable }
+    let same = match st2.agents.get_cloned(this_va) {
+        .Some(cur) => cur.ident_id == ident_id
+        .None => false
+    }
+    if same {
+        let _ = st2.agents.remove(this_va)
+        let _ = st2.ports.remove(this_va + 8u64)
+        let _ = guest_wr_u64(this_va, st2.meta.vt_agent)
+    }
+    if free_self { host_free(mut st2, this_va) }
+    ConcrtStateLease.put(move st2)
+    ok_ret(ret)
+}
+
+priv fn agent_wait_unlocked(
+    agent_va: u64,
+    timeout_ms: u32,
+) -> ConcrtUnlockedResult needs { port_guest_mem.GuestMemSys, ConcrtHost, ConcrtStateLease } {
+    let (has_dl, dl, freq) = make_deadline(timeout_ms)
+    let spin: u32 = 0u32
+    let wf: Option<std.sync.WaitFlag> = .None
+    defer close_wait_flag(mut wf)
+    loop {
+        let .Some(st) = ConcrtStateLease.take() else { return .StateUnavailable }
+        if agent_va == 0u64 {
+            let oc = throw_invalid_arg(mut st, "pAgent")
+            return ok_outcome(move st, move oc)
+        }
+        let .Some(rec) = st.agents.get_cloned(agent_va) else {
+            let oc = throw_invalid_arg(mut st, "pAgent")
+            return ok_outcome(move st, move oc)
+        }
+        if agent_is_terminal(rec.phase) {
+            let ph = rec.phase
+            ConcrtStateLease.put(move st)
+            return ok_ret(ph.cast_unsigned().to_u64())
+        }
+        if timeout_ms == 0u32 {
+            let oc = throw_ex_str(mut st, EX_OP_TIMED_OUT, "Concurrency::operation_timed_out", "Unknown exception", false, 0i32)
+            return ok_outcome(move st, move oc)
+        }
+        ConcrtStateLease.put(move st)
+        if !wait_backoff(has_dl, dl, freq, spin, mut wf) {
+            let .Some(st_t) = ConcrtStateLease.take() else { return .StateUnavailable }
+            let oc = throw_ex_str(mut st_t, EX_OP_TIMED_OUT, "Concurrency::operation_timed_out", "Unknown exception", false, 0i32)
+            return ok_outcome(move st_t, move oc)
+        }
+        spin += 1u32
+    }
+}
+
+priv fn agent_wait_for_all_unlocked(
+    count: u64,
+    list_va: u64,
+    out_va: u64,
+    timeout_ms: u32,
+) -> ConcrtUnlockedResult needs { port_guest_mem.GuestMemSys, ConcrtHost, ConcrtStateLease } {
+    let (has_dl, dl, freq) = make_deadline(timeout_ms)
+    let spin: u32 = 0u32
+    let wf: Option<std.sync.WaitFlag> = .None
+    defer close_wait_flag(mut wf)
+    loop {
+        let .Some(st) = ConcrtStateLease.take() else { return .StateUnavailable }
+        let span_opt = checked_mul64(count, 8u64)
+        let bad_in = list_va == 0u64 || span_opt.is_none() || !ConcrtHost.is_accessible(list_va, span_opt ?? 0u64, false)
+        let bad_out = if out_va != 0u64 {
+            let os = checked_mul64(count, 4u64)
+            os.is_none() || !ConcrtHost.is_accessible(out_va, os ?? 0u64, true)
+        } else {
+            false
+        }
+        if bad_in || bad_out {
+            let oc = throw_invalid_arg(mut st, "pAgents")
+            return ok_outcome(move st, move oc)
+        }
+        let phases: Vec<i32> = Vec.with_capacity(count)
+        let ready = true
+        for i in 0u64..count {
+            let a = guest_rd_u64(list_va + i * 8u64) ?? 0u64
+            let .Some(rec) = st.agents.get_cloned(a) else {
+                let oc = throw_invalid_arg(mut st, "pAgents")
+                return ok_outcome(move st, move oc)
+            }
+            if !agent_is_terminal(rec.phase) {
+                ready = false
+            } else if ready {
+                phases.push(rec.phase)
+            }
+        }
+        if ready {
+            ConcrtStateLease.put(move st)
+            if out_va != 0u64 {
+                for i in 0u64..count {
+                    let _ = guest_wr_i32(out_va + i * 4u64, phases[i])
+                }
+            }
+            return ok_ret(0u64)
+        }
+        if timeout_ms == 0u32 {
+            let oc = throw_ex_str(mut st, EX_OP_TIMED_OUT, "Concurrency::operation_timed_out", "Unknown exception", false, 0i32)
+            return ok_outcome(move st, move oc)
+        }
+        ConcrtStateLease.put(move st)
+        if !wait_backoff(has_dl, dl, freq, spin, mut wf) {
+            let .Some(st_t) = ConcrtStateLease.take() else { return .StateUnavailable }
+            let oc = throw_ex_str(mut st_t, EX_OP_TIMED_OUT, "Concurrency::operation_timed_out", "Unknown exception", false, 0i32)
+            return ok_outcome(move st_t, move oc)
+        }
+        spin += 1u32
+    }
+}
+
+priv fn agent_wait_for_one_unlocked(
+    count: u64,
+    list_va: u64,
+    out_status_va: u64,
+    out_index_va: u64,
+    timeout_ms: u32,
+) -> ConcrtUnlockedResult needs { port_guest_mem.GuestMemSys, ConcrtHost, ConcrtStateLease } {
+    let (has_dl, dl, freq) = make_deadline(timeout_ms)
+    let spin: u32 = 0u32
+    let wf: Option<std.sync.WaitFlag> = .None
+    defer close_wait_flag(mut wf)
+    loop {
+        let .Some(st) = ConcrtStateLease.take() else { return .StateUnavailable }
+        let span_opt = checked_mul64(count, 8u64)
+        let bad = count == 0u64 || list_va == 0u64 || out_status_va == 0u64 || out_index_va == 0u64
+            || span_opt.is_none() || !ConcrtHost.is_accessible(list_va, span_opt ?? 0u64, false)
+        if bad {
+            let oc = throw_invalid_arg(mut st, "pAgents")
+            return ok_outcome(move st, move oc)
+        }
+        let found: Option<(u64, i32)> = .None
+        for i in 0u64..count {
+            let a = guest_rd_u64(list_va + i * 8u64) ?? 0u64
+            let .Some(rec) = st.agents.get_cloned(a) else {
+                let oc = throw_invalid_arg(mut st, "pAgents")
+                return ok_outcome(move st, move oc)
+            }
+            if found.is_none() && agent_is_terminal(rec.phase) {
+                found = .Some((i, rec.phase))
+            }
+        }
+        if found is .Some((idx, ph)) {
+            ConcrtStateLease.put(move st)
+            let _ = guest_wr_i32(out_status_va, ph)
+            let _ = guest_wr_u64(out_index_va, idx)
+            return ok_ret(0u64)
+        }
+        if timeout_ms == 0u32 {
+            let oc = throw_ex_str(mut st, EX_OP_TIMED_OUT, "Concurrency::operation_timed_out", "Unknown exception", false, 0i32)
+            return ok_outcome(move st, move oc)
+        }
+        ConcrtStateLease.put(move st)
+        if !wait_backoff(has_dl, dl, freq, spin, mut wf) {
+            let .Some(st_t) = ConcrtStateLease.take() else { return .StateUnavailable }
+            let oc = throw_ex_str(mut st_t, EX_OP_TIMED_OUT, "Concurrency::operation_timed_out", "Unknown exception", false, 0i32)
+            return ok_outcome(move st_t, move oc)
+        }
+        spin += 1u32
+    }
+}
+
+// ---------------------------------------------------------------------------
+// `_Concurrent_queue_base_v4` (unlocked callbacks)
+// ---------------------------------------------------------------------------
+
+@overflow(wrap)
+priv fn queue_push_unlocked(
+    this_va: u64,
+    src_va: u64,
+    slot: u64,
+) -> ConcrtUnlockedResult needs { port_guest_mem.GuestMemSys, ConcrtHost, ConcrtStateLease } {
+    let .Some(st) = ConcrtStateLease.take() else { return .StateUnavailable }
+    if this_va == 0u64 || src_va == 0u64 {
+        let oc = throw_ex_str(mut st, EX_STD_RUNTIME_ERROR, "std::runtime_error", "concurrent_queue: invalid push argument", true, 0i32)
+        return ok_outcome(move st, move oc)
+    }
+    let data_va = guest_rd_u64(this_va + 8u64) ?? 0u64
+    let alloc_count = guest_rd_u64(this_va + 16u64) ?? 0u64
+    if alloc_count == 0u64 {
+        ConcrtStateLease.put(move st)
+        return ok_ret(0u64)
+    }
+    let .Some(q) = st.queues.remove(data_va) else {
+        let oc = throw_ex_str(mut st, EX_STD_RUNTIME_ERROR, "std::runtime_error", "concurrent_queue: invalid push argument", true, 0i32)
+        return ok_outcome(move st, move oc)
+    }
+    let legacy = q.legacy_vtable
+    let pos = q.tail
+    q.tail = pos + 1u64
+    let stripe_idx = pos % Q_STRIPES
+    let ticket = pos / Q_STRIPES
+    let index = ticket & (alloc_count - 1u64)
+    let page = if index == 0u64 {
+        0u64
+    } else {
+        match q.stripes.get_view(stripe_idx) {
+            .Some(ls) => stripe_back(ls)
+            .None => 0u64
+        }
+    }
+    st.queues.insert(data_va, move q)
+    let alloc_fn = if page == 0u64 { queue_method(st, this_va, legacy, 4u64) } else { 0u64 }
+    let ctor_fn = queue_method(st, this_va, legacy, slot)
+    ConcrtStateLease.put(move st)
+
+    let new_page = page == 0u64
+    if new_page {
+        if alloc_fn != 0u64 {
+            page = call_unlocked(alloc_fn, this_va, 0u64, 0u64, 0u64) ?? 0u64
+        }
+        if page != 0u64 {
+            let _ = guest_wr_u64(page + 0u64, 0u64)
+            let _ = guest_wr_u64(page + 8u64, 0u64)
+        }
+    }
+    if page != 0u64 && ctor_fn != 0u64 {
+        let _ = call_unlocked(ctor_fn, this_va, page, index, src_va)
+    }
+    let .Some(st2) = ConcrtStateLease.take() else { return .StateUnavailable }
+    if st2.queues.remove(data_va) is .Some(q2) {
+        if (try q2.stripes.replace(stripe_idx, stripe_new())) is .Ok(lane) {
+            if index == 0u64 {
+                lane.pages.push(page)
+            } else if lane.page_head < lane.pages.len() {
+                let last_i = lane.pages.len() - 1u64
+                let _ = (try lane.pages.replace(last_i, page)).is_ok()
+            }
+            if page != 0u64 {
+                let active = stripe_len(lane)
+                if new_page && active > 1u64 {
+                    let prev_page = lane.pages[lane.pages.len() - 2u64]
+                    if prev_page != 0u64 {
+                        let _ = guest_wr_u64(prev_page + 0u64, page)
+                    }
+                }
+                let mask = guest_rd_u64(page + 8u64) ?? 0u64
+                let _ = guest_wr_u64(page + 8u64, mask | (1u64 << index))
+            }
+            lane.write_ticket = queue_next_ticket(ticket)
+            let _ = (try q2.stripes.replace(stripe_idx, move lane)).is_ok()
+        }
+        st2.queues.insert(data_va, move q2)
+    }
+    if page == 0u64 {
+        let oc = throw_bad_alloc(mut st2)
+        return ok_outcome(move st2, move oc)
+    }
+    ConcrtStateLease.put(move st2)
+    ok_ret(0u64)
+}
+
+@overflow(wrap)
+priv fn queue_pop_if_present_unlocked(
+    this_va: u64,
+    dst_va: u64,
+) -> ConcrtUnlockedResult needs { port_guest_mem.GuestMemSys, ConcrtHost, ConcrtStateLease } {
+    if this_va == 0u64 || dst_va == 0u64 { return ok_bool(false) }
+    let data_va = guest_rd_u64(this_va + 8u64) ?? 0u64
+    let alloc_count = guest_rd_u64(this_va + 16u64) ?? 0u64
+    if alloc_count == 0u64 { return ok_bool(false) }
+    loop {
+        let .Some(st) = ConcrtStateLease.take() else { return .StateUnavailable }
+        let .Some(q) = st.queues.remove(data_va) else {
+            ConcrtStateLease.put(move st)
+            return ok_bool(false)
+        }
+        let legacy = q.legacy_vtable
+        if q.head == q.tail {
+            st.queues.insert(data_va, move q)
+            ConcrtStateLease.put(move st)
+            return ok_bool(false)
+        }
+        let pos = q.head
+        q.head = pos + 1u64
+        let stripe_idx = pos % Q_STRIPES
+        let ticket = pos / Q_STRIPES
+        let page = match q.stripes.get_view(stripe_idx) {
+            .Some(ls) => stripe_front(ls)
+            .None => 0u64
+        }
+        let index = ticket & (alloc_count - 1u64)
+        let present = page != 0u64 && ((guest_rd_u64(page + 8u64) ?? 0u64) & (1u64 << index)) != 0u64
+        st.queues.insert(data_va, move q)
+        let take_fn = if present { queue_method(st, this_va, legacy, 2u64) } else { 0u64 }
+        let exhausted = index + 1u64 == alloc_count
+        let dealloc_fn = if exhausted && page != 0u64 { queue_method(st, this_va, legacy, 5u64) } else { 0u64 }
+        ConcrtStateLease.put(move st)
+        if present && take_fn != 0u64 {
+            let _ = call_unlocked(take_fn, this_va, dst_va, page, index)
+        }
+        let .Some(st2) = ConcrtStateLease.take() else { return .StateUnavailable }
+        if st2.queues.remove(data_va) is .Some(q2) {
+            if (try q2.stripes.replace(stripe_idx, stripe_new())) is .Ok(lane) {
+                if exhausted { stripe_pop_front(mut lane) }
+                lane.read_ticket = queue_next_ticket(ticket)
+                let _ = (try q2.stripes.replace(stripe_idx, move lane)).is_ok()
+            }
+            st2.queues.insert(data_va, move q2)
+        }
+        ConcrtStateLease.put(move st2)
+        if dealloc_fn != 0u64 {
+            let _ = call_unlocked(dealloc_fn, this_va, page, 0u64, 0u64)
+        }
+        if present { return ok_bool(true) }
+    }
+}
+
+priv fn queue_finish_clear_unlocked(
+    this_va: u64,
+) -> ConcrtUnlockedResult needs { port_guest_mem.GuestMemSys, ConcrtHost, ConcrtStateLease } {
+    if this_va == 0u64 { return ok_ret(0u64) }
+    let .Some(st) = ConcrtStateLease.take() else { return .StateUnavailable }
+    let data_va = guest_rd_u64(this_va + 8u64) ?? 0u64
+    let .Some(q) = st.queues.remove(data_va) else {
+        ConcrtStateLease.put(move st)
+        return ok_ret(0u64)
+    }
+    let legacy = q.legacy_vtable
+    st.queues.insert(data_va, queue_data_new(legacy))
+    let dealloc_fn = queue_method(st, this_va, legacy, 5u64)
+    let pages: Vec<u64> = Vec.new()
+    if dealloc_fn != 0u64 {
+        for si in 0u64..q.stripes.len() {
+            if q.stripes.get_view(si) is .Some(lane) {
+                for pi in lane.page_head..lane.pages.len() {
+                    let page = lane.pages[pi]
+                    if page != 0u64 { pages.push(page) }
+                }
+            }
+        }
+    }
+    ConcrtStateLease.put(move st)
+    for i in 0u64..pages.len() {
+        let _ = call_unlocked(dealloc_fn, this_va, pages[i], 0u64, 0u64)
+    }
+    ok_ret(0u64)
+}
+
+// ---------------------------------------------------------------------------
+// Public entry points
+// ---------------------------------------------------------------------------
+
+/// Fast-path check for whether `va` should run through `try_dispatch_concrt_unlocked`.
+pub fn concrt_token_may_reenter(va: u64) -> bool {
+    if export_id_from_va(DISPATCH_BASE, DISPATCH_STRIDE, va) is .Some(id) {
+        return match id {
+            63u32 | 72u32 | 112u32 | 148u32 | 149u32 | 150u32 | 151u32 | 158u32 | 162u32 | 165u32
+                | 190u32 | 191u32 | 192u32 | 193u32 | 198u32 | 199u32 | 200u32 | 201u32 | 202u32 => true
+            _ => false
+        }
+    }
+    if vtable_slot_from_va(DISPATCH_BASE, DISPATCH_STRIDE, va) is .Some(slot) {
+        if slot == VT_CTX_BASE + 6u32 || (slot >= VT_SOURCE_BASE && slot <= VT_SOURCE_BASE + 3u32) {
+            return true
+        }
+        return match slot {
+            VT_TIMER_DTOR | VT_AGENT_DTOR | VT_AGENT_DISPATCH | VT_TIMER_TP_CB | VT_TIMER_THREAD | VT_TASK_RUN => true
+            _ => false
+        }
+    }
+    false
+}
+
+/// Dispatch blocking/callback-invoking `win32_concrt` tokens using `ConcrtStateLease`.
+pub fn try_dispatch_concrt_unlocked(
+    va: u64,
+    a: win32_msvcp.Win64Args,
+) -> ConcrtUnlockedResult needs { port_guest_mem.GuestMemSys, ConcrtHost, ConcrtStateLease } {
+    if export_id_from_va(DISPATCH_BASE, DISPATCH_STRIDE, va) is .Some(id) {
+        return match id {
+            63u32 => {
+                timer_stop(a.rcx)
+                ok_ret(0u64)
+            }
+            72u32 => context_block_unlocked(0u64)
+            112u32 => trace_info_unlocked()
+            148u32 => timer_start_unlocked(a.rcx)
+            149u32 => {
+                timer_stop(a.rcx)
+                ok_ret(0u64)
+            }
+            150u32 => trace_agents_unlocked(a.i32(0u64), a.rdx.cast_signed(), a.r8)
+            151u32 => trace_ppl_unlocked(a.rcx, a.u8(1u64), a.i32(2u64))
+            158u32 => agent_finish_unlocked(a.rcx, AGENT_DONE)
+            162u32 => agent_start_unlocked(a.rcx)
+            165u32 => event_wait_for_multiple_unlocked(a.rcx, a.rdx, (a.r8 & 0xFFu64) != 0u64, a.u32(3u64))
+            190u32 => queue_push_unlocked(a.rcx, a.rdx, 1u64)
+            191u32 => queue_push_unlocked(a.rcx, a.rdx, 0u64)
+            192u32 => queue_pop_if_present_unlocked(a.rcx, a.rdx)
+            193u32 => queue_finish_clear_unlocked(a.rcx)
+            198u32 => agent_dtor_unlocked(a.rcx, false, 0u64)
+            199u32 => agent_finish_unlocked(a.rcx, AGENT_CANCELED)
+            200u32 => agent_wait_unlocked(a.rcx, a.u32(1u64))
+            201u32 => agent_wait_for_all_unlocked(a.rcx, a.rdx, a.r8, a.u32(3u64))
+            202u32 => agent_wait_for_one_unlocked(a.rcx, a.rdx, a.r8, a.r9, a.u32(4u64))
+            _ => .Fallback
+        }
+    }
+    if vtable_slot_from_va(DISPATCH_BASE, DISPATCH_STRIDE, va) is .Some(slot) {
+        if slot == VT_CTX_BASE + 6u32 {
+            return context_block_unlocked(a.rcx)
+        }
+        if slot == VT_SOURCE_BASE {
+            if !port_shutdown_unlocked(a.rcx) { return .StateUnavailable }
+            return ok_ret(a.rcx)
+        }
+        if slot == VT_SOURCE_BASE + 1u32 {
+            return port_link_unlocked(a.rcx, a.rdx)
+        }
+        if slot == VT_SOURCE_BASE + 2u32 {
+            if a.rdx == 0u64 {
+                let .Some(st) = ConcrtStateLease.take() else { return .StateUnavailable }
+                let oc = throw_invalid_arg(mut st, "_PTarget")
+                return ok_outcome(move st, move oc)
+            }
+            if !port_disconnect_unlocked(a.rcx, a.rdx) { return .StateUnavailable }
+            return ok_ret(0u64)
+        }
+        if slot == VT_SOURCE_BASE + 3u32 {
+            if !port_disconnect_all_unlocked(a.rcx) { return .StateUnavailable }
+            return ok_ret(0u64)
+        }
+        return match slot {
+            VT_TIMER_DTOR => {
+                timer_stop(a.rcx)
+                if (a.u32(1u64) & 1u32) != 0u32 && a.rcx != 0u64 {
+                    let .Some(st) = ConcrtStateLease.take() else { return .StateUnavailable }
+                    host_free(mut st, a.rcx)
+                    ConcrtStateLease.put(move st)
+                }
+                ok_ret(a.rcx)
+            }
+            VT_AGENT_DTOR => agent_dtor_unlocked(a.rcx, (a.u32(1u64) & 1u32) != 0u32, a.rcx)
+            VT_AGENT_DISPATCH => agent_dispatch_unlocked(a.rcx)
+            VT_TIMER_TP_CB => timer_tp_cb_unlocked(a.rdx)
+            VT_TIMER_THREAD => timer_thread_unlocked(a.rcx)
+            VT_TASK_RUN => task_run_unlocked(a.rcx)
+            _ => .Fallback
+        }
+    }
+    .Fallback
+}

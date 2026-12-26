@@ -617,6 +617,12 @@ priv fn sb_ctor(
     let ploc_va = sb + SB_OFF_PLOCALE + sb_cells_shift(ver)
     let classic = locale_ensure_classic_imp(mut state, ver)
     let glob = locale_get_global_imp(mut state, ver)
+    if ver == 60u8 {
+        let imp = if glob != 0u64 { glob } else { classic }
+        facet_incref_ver(mut state, imp, ver)
+        let _ = guest_write_u64(ploc_va, imp)
+        return sb
+    }
     if glob != 0u64 && (locale_has_version_slots(state, ver) || glob != classic) {
         if host_alloc(mut state, locale_size(ver), false) is .Some(slot) {
             facet_incref_ver(mut state, glob, ver)
@@ -633,6 +639,13 @@ priv fn sb_dtor(mut state: MsvcpState, sb: u64, ver: u8) needs { port_guest_mem.
     if sb == 0 { return }
     let ploc_va = sb + SB_OFF_PLOCALE + sb_cells_shift(ver)
     let ploc = guest_read_u64(ploc_va) ?? 0
+    if ver == 60u8 {
+        if ploc != 0 {
+            facet_decref_ver(mut state, ploc, ver)
+            let _ = guest_write_u64(ploc_va, 0)
+        }
+        return
+    }
     if ploc != 0 && !is_classic_locale_va(state, ploc) {
         let imp = locale_read_imp(state, ploc, ver)
         if imp != 0 {
@@ -1063,7 +1076,14 @@ priv fn strsb_init_common(
     let vt = if ver == 60 { state.meta.vt_strsb_vc60 } else { state.meta.vt_strsb }
     let _ = guest_write_u64(sb, vt)
     sb_init_ptrs(sb, ver)
-    let _ = guest_write_u64(sb + SB_OFF_PLOCALE + sb_cells_shift(ver), classic_locale_for_ver(state, ver))
+    let strsb_loc = if ver == 60u8 {
+        let c = guest_read_u64(classic_locale_for_ver(state, ver)) ?? 0
+        if c != 0 { facet_vt_incref(c, true) }
+        c
+    } else {
+        classic_locale_for_ver(state, ver)
+    }
+    let _ = guest_write_u64(sb + SB_OFF_PLOCALE + sb_cells_shift(ver), strsb_loc)
     let _ = guest_write_u64(sb + strsb_off_pendsave(ver), 0)
     let _ = guest_write_u64(sb + strsb_off_seekhigh(ver), 0)
     let _ = guest_write_i64(sb + strsb_off_alsize(ver), strsb_clamp_min(alsize))
@@ -1485,7 +1505,14 @@ priv fn stringbuf_ctor(state: MsvcpState, sb: u64, mode: i32, ver: u8) -> u64 ne
     let _ = guest_zero(sb, ext)
     let _ = guest_write_u64(sb, vt)
     sb_init_ptrs(sb, ver)
-    let _ = guest_write_u64(sb + SB_OFF_PLOCALE + sb_cells_shift(ver), classic_locale_for_ver(state, ver))
+    let sbuf_loc = if ver == 60u8 {
+        let c = guest_read_u64(classic_locale_for_ver(state, ver)) ?? 0
+        if c != 0 { facet_vt_incref(c, true) }
+        c
+    } else {
+        classic_locale_for_ver(state, ver)
+    }
+    let _ = guest_write_u64(sb + SB_OFF_PLOCALE + sb_cells_shift(ver), sbuf_loc)
     let _ = guest_write_u64(sb + SBUF_OFF_SEEKHIGH, 0)
     let _ = guest_write_i32(sb + stringbuf_state_off(ver), stringbuf_state_from_openmode(mode))
     sb
@@ -1553,6 +1580,11 @@ priv fn stringbuf_vcall(
             }
             .Return(sb)
         }
+        3 => .Return(stringbuf_overflow(mut state, sb, a1, ver))
+        4 => .Return(stringbuf_pbackfail(sb, a1, ver))
+        6 => .Return(stringbuf_underflow(sb, ver))
+        10 => .Return(stringbuf_seekoff(sb, a1, a2.cast_signed(), (a3 & 0xFFFF_FFFFu64).to_u32().cast_signed(), (a4 & 0xFFFF_FFFFu64).to_u32(), ver))
+        11 => .Return(stringbuf_seekpos(sb, a1, a2, (a3 & 0xFFFF_FFFFu64).to_u32(), ver))
         _ => sb_vcall_default(mut state, sb, 1, slot, a1, a2, a3, a4, ver)
     }
 }

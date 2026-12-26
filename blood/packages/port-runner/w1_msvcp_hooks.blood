@@ -57,6 +57,140 @@ priv fn w1_cpu_mask(h: RunnerHandle) -> u64 {
     if n == 0u32 { 1u64 } else if n >= 64u32 { std.u64.MAX } else { (1u64 << n) - 1u64 }
 }
 
+priv fn w1_call_export(
+    h: RunnerHandle,
+    dll: str,
+    name: str,
+    args: [u64],
+) -> Option<u64> needs { RunnerHostServices, RunnerBaseLayers } {
+    let .Some(va) = wave_resolve_export_va(h, dll, name) else { return .None }
+    invoke_guest_callback_args(h, va, args).ok()
+}
+
+priv fn w1_concrt_etw_register_raw(
+    h: RunnerHandle,
+    ctrl_va: u64,
+    provider_va: u64,
+    classes_va: u64,
+    class_count: u32,
+) -> Result<u64, u32> needs { RunnerHostServices, RunnerBaseLayers } {
+    let n = class_count.to_u64()
+    let regs_bytes = n * 16u64
+    let buf = win32_crt.CrtAllocator.alloc(regs_bytes + 8u64, true)
+    if buf == 0u64 { return .Err(win32_abi_core.ERROR_NOT_ENOUGH_MEMORY) }
+    defer { let _ = win32_crt.CrtAllocator.free(buf) }
+    for i in 0u64..n {
+        port_guest_mem.GuestMemSys.wr_u64(buf + i * 16u64, classes_va + i * 16u64)
+    }
+    let out_va = buf + regs_bytes
+    let args: [u64; 8] = [ctrl_va, 0u64, provider_va, n, if n == 0u64 { 0u64 } else { buf }, 0u64, 0u64, out_va]
+    let .Some(rc_u64) = w1_call_export(h, "advapi32.dll", "RegisterTraceGuidsW", args) else {
+        return .Err(50u32)
+    }
+    let rc = (rc_u64 & 0xFFFF_FFFFu64).to_u32()
+    if rc != 0u32 { return .Err(rc) }
+    .Ok(port_guest_mem.GuestMemSys.rd_u64(out_va))
+}
+
+priv fn w1_concrt_etw_unregister(
+    h: RunnerHandle,
+    reg_handle: u64,
+) -> u32 needs { RunnerHostServices, RunnerBaseLayers } {
+    let args: [u64; 1] = [reg_handle]
+    match w1_call_export(h, "advapi32.dll", "UnregisterTraceGuids", args) {
+        .Some(v) => (v & 0xFFFF_FFFFu64).to_u32()
+        .None => 50u32
+    }
+}
+
+priv fn w1_concrt_etw_trace_event(
+    h: RunnerHandle,
+    session: u64,
+    record_va: u64,
+) needs { RunnerHostServices, RunnerBaseLayers } {
+    let args: [u64; 2] = [session, record_va]
+    let _ = w1_call_export(h, "advapi32.dll", "TraceEvent", args)
+}
+
+priv fn w1_concrt_etw_query_node(
+    h: RunnerHandle,
+    node_va: u64,
+) -> (u64, u32, u8) needs { RunnerHostServices, RunnerBaseLayers } {
+    let a0: [u64; 1] = [node_va]
+    let logger = w1_call_export(h, "advapi32.dll", "GetTraceLoggerHandle", a0) ?? std.u64.MAX
+    if logger == std.u64.MAX { return (std.u64.MAX, 0u32, 0u8) }
+    let a1: [u64; 1] = [logger]
+    let flags = ((w1_call_export(h, "advapi32.dll", "GetTraceEnableFlags", a1) ?? 0u64) & 0xFFFF_FFFFu64).to_u32()
+    let level = ((w1_call_export(h, "advapi32.dll", "GetTraceEnableLevel", a1) ?? 0u64) & 0xFFu64).to_u8()
+    (logger, flags, level)
+}
+
+priv fn w1_concrt_etw_register_vc10(
+    h: RunnerHandle,
+) -> Result<u64, u32> needs { RunnerHostServices, RunnerBaseLayers } {
+    let st = match take_w1_concrt_state(h) {
+        .Ok(s) => move s
+        .Err(_) => return .Err(50u32)
+    }
+    let info = win32_concrt.trace_vc10_register_args(st)
+    put_w1_concrt_state(h, move st)
+    let .Some((ctrl, prov, cls, cnt)) = info else { return .Err(50u32) }
+    let res = w1_concrt_etw_register_raw(h, ctrl, prov, cls, cnt)
+    if res is .Ok(reg) {
+        if take_w1_concrt_state(h) is .Ok(st2) {
+            win32_concrt.trace_vc10_set_registration(mut st2, reg)
+            put_w1_concrt_state(h, move st2)
+        }
+    }
+    res
+}
+
+priv fn w1_concrt_etw_unregister_vc10(
+    h: RunnerHandle,
+    handle: u64,
+) -> u32 needs { RunnerHostServices, RunnerBaseLayers } {
+    let rc = w1_concrt_etw_unregister(h, handle)
+    if take_w1_concrt_state(h) is .Ok(st) {
+        provide { RunnerConcrtHost(share_runner_handle(h)) } {
+            win32_concrt.trace_vc10_after_unregister(mut st)
+        }
+        put_w1_concrt_state(h, move st)
+    }
+    rc
+}
+
+priv fn w1_concrt_etw_trace_vc10(
+    h: RunnerHandle,
+    guid_va: u64,
+    level: u8,
+    opcode: i32,
+) needs { RunnerHostServices, RunnerBaseLayers } {
+    let st = match take_w1_concrt_state(h) {
+        .Ok(s) => move s
+        .Err(_) => return
+    }
+    let prep = win32_concrt.trace_vc10_prepare_ppl(mut st, guid_va, level, opcode)
+    put_w1_concrt_state(h, move st)
+    let .Some((sess, rec)) = prep else { return }
+    w1_concrt_etw_trace_event(h, sess, rec)
+    if take_w1_concrt_state(h) is .Ok(st2) {
+        win32_concrt.trace_vc10_free_record(mut st2, rec)
+        put_w1_concrt_state(h, move st2)
+    }
+}
+
+priv fn w1_query_proc_affinity(
+    h: RunnerHandle,
+) -> Option<(u64, u64)> needs { RunnerHostServices, RunnerBaseLayers } {
+    let buf = win32_crt.CrtAllocator.alloc(16u64, true)
+    if buf == 0u64 { return .None }
+    defer { let _ = win32_crt.CrtAllocator.free(buf) }
+    let args: [u64; 3] = [std.u64.MAX, buf, buf + 8u64]
+    let ok = (w1_call_export(h, "kernel32.dll", "GetProcessAffinityMask", args) ?? 0u64) != 0u64
+    if !ok { return .None }
+    .Some((port_guest_mem.GuestMemSys.rd_u64(buf), port_guest_mem.GuestMemSys.rd_u64(buf + 8u64)))
+}
+
 priv layer RunnerConcrtHost(
     move h: RunnerHandle,
 ): win32_concrt.ConcrtHost needs { RunnerHostServices, RunnerBaseLayers } {
@@ -77,7 +211,21 @@ priv layer RunnerConcrtHost(
     fn is_accessible(addr: u64, len: u64, _write: bool) -> bool {
         addr != 0u64 && (len == 0u64 || addr <= std.u64.MAX - len)
     }
-    fn queue_work(_proc_va: u64, _data_va: u64) -> win32_concrt.WorkSubmit { .Unavailable }
+    fn queue_work(proc_va: u64, data_va: u64) -> win32_concrt.WorkSubmit {
+        if proc_va == 0u64 { return .Unavailable }
+        let req = win32_kernel32.SpawnThreadRequest {
+            security_attrs_va: 0u64
+            stack_size: 0u64
+            start_va: proc_va
+            param: data_va
+            flags: 0u32
+            thread_id_out_va: 0u64
+        }
+        let th = spawn_guest_thread(h, req)
+        if th == 0u64 { return .Unavailable }
+        let _ = close_thread_handle(h, th)
+        .Queued
+    }
     fn spawn_worker(entry_va: u64, arg: u64, stack_size: u64) -> bool {
         if entry_va == 0u64 { return false }
         let req = win32_kernel32.SpawnThreadRequest {
@@ -93,25 +241,112 @@ priv layer RunnerConcrtHost(
         let _ = close_thread_handle(h, th)
         true
     }
-    fn set_event(_handle: u64) -> bool { false }
+    fn set_event(handle: u64) -> bool {
+        let args: [u64; 1] = [handle]
+        (w1_call_export(h, "kernel32.dll", "SetEvent", args) ?? 0u64) != 0u64
+    }
     fn wait_multiple_events(_events_va: u64, _count: u64, _wait_all: bool, _timeout_ms: u32) -> Option<u64> { .None }
-    fn create_timer_queue() -> u64 { 0u64 }
-    fn create_timer(_cb_va: u64, _ctx_va: u64) -> u64 { 0u64 }
-    fn set_timer(_timer: u64, _elapse_ms: u32, _period_ms: u32) -> bool { false }
-    fn close_timer(_timer: u64) {}
-    fn etw_register(_ctrl_va: u64, _provider_va: u64, _classes_va: u64, _class_count: u32) -> u64 { 0u64 }
-    fn etw_unregister(_reg_handle: u64) -> u32 { 50u32 }
-    fn etw_trace_event(_session: u64, _record_va: u64, _len: u64) {}
-    fn etw_query_node(_node_va: u64) -> (u64, u32, u8) { (0u64, 0u32, 0u8) }
+    fn create_timer_queue() -> u64 {
+        let args: [u64; 0] = []
+        w1_call_export(h, "kernel32.dll", "CreateTimerQueue", args) ?? 0u64
+    }
+    fn create_timer(cb_va: u64, ctx_va: u64) -> u64 {
+        let blk = win32_crt.CrtAllocator.alloc(40u64, true)
+        if blk == 0u64 { return 0u64 }
+        port_guest_mem.GuestMemSys.wr_u64(blk + 0u64, cb_va)
+        port_guest_mem.GuestMemSys.wr_u64(blk + 8u64, ctx_va)
+        blk
+    }
+    fn set_timer(timer: u64, elapse_ms: u32, period_ms: u32) -> bool {
+        if timer == 0u64 { return false }
+        port_guest_mem.GuestMemSys.wr_u32(timer + 16u64, elapse_ms)
+        port_guest_mem.GuestMemSys.wr_u32(timer + 20u64, period_ms)
+        let _ = (try port_guest_mem.atomic_store_u32(timer + 24u64, 0u32, .Release)).is_ok()
+        let flags = (try port_guest_mem.atomic_load_u32(timer + 28u64, .Acquire)).ok() ?? 0u32
+        if (flags & 1u32) != 0u32 { return true }
+        let _ = (try port_guest_mem.atomic_store_u32(timer + 28u64, 1u32, .Release)).is_ok()
+        let req = win32_kernel32.SpawnThreadRequest {
+            security_attrs_va: 0u64
+            stack_size: 0u64
+            start_va: win32_concrt.timer_worker_token()
+            param: timer
+            flags: 0u32
+            thread_id_out_va: 0u64
+        }
+        let th = spawn_guest_thread(h, req)
+        if th == 0u64 {
+            let _ = (try port_guest_mem.atomic_store_u32(timer + 28u64, 0u32, .Release)).is_ok()
+            return false
+        }
+        let _ = close_thread_handle(h, th)
+        true
+    }
+    fn close_timer(timer: u64) {
+        if timer == 0u64 { return }
+        let _ = (try port_guest_mem.atomic_store_u32(timer + 24u64, 1u32, .Release)).is_ok()
+        let self_tid = port_guest_mem.thr_self_id()
+        let wtid = port_guest_mem.GuestMemSys.rd_u64(timer + 32u64)
+        let self_stop = self_tid != 0u64 && wtid == self_tid
+        if !self_stop {
+            while !is_process_exiting(h) {
+                let flags = (try port_guest_mem.atomic_load_u32(timer + 28u64, .Acquire)).ok() ?? 0u32
+                if (flags & 1u32) == 0u32 || (flags & 2u32) != 0u32 { break }
+                sleep_brief_ns(100_000u64)
+            }
+            let _ = win32_crt.CrtAllocator.free(timer)
+        }
+    }
+    fn etw_register(ctrl_va: u64, provider_va: u64, classes_va: u64, class_count: u32) -> u64 {
+        w1_concrt_etw_register_raw(h, ctrl_va, provider_va, classes_va, class_count).ok() ?? 0u64
+    }
+    fn etw_unregister(reg_handle: u64) -> u32 { w1_concrt_etw_unregister(h, reg_handle) }
+    fn etw_trace_event(session: u64, record_va: u64, _len: u64) {
+        w1_concrt_etw_trace_event(h, session, record_va)
+    }
+    fn etw_query_node(node_va: u64) -> (u64, u32, u8) { w1_concrt_etw_query_node(h, node_va) }
     fn output_debug_string_w(wstr_va: u64) {
         if w1_read_guest_cstr_opt(wstr_va, true) is .Some(s) { emit_stderr_line(s) }
     }
-    fn current_processor() -> u32 { 0u32 }
-    fn active_processor_mask() -> u64 { w1_cpu_mask(h) }
-    fn process_affinity_mask() -> u64 { w1_cpu_mask(h) }
-    fn expand_process_affinity(_mask: u64) -> bool { false }
-    fn get_thread_affinity() -> u64 { w1_cpu_mask(h) }
-    fn set_thread_affinity(_mask: u64) {}
+    fn current_processor() -> u32 {
+        let args: [u64; 0] = []
+        ((w1_call_export(h, "kernel32.dll", "GetCurrentProcessorNumber", args) ?? 0u64) & 0xFFFF_FFFFu64).to_u32()
+    }
+    fn active_processor_mask() -> u64 {
+        match w1_query_proc_affinity(h) {
+            .Some((_, sm)) => if sm != 0u64 { sm } else { w1_cpu_mask(h) }
+            .None => w1_cpu_mask(h)
+        }
+    }
+    fn process_affinity_mask() -> u64 {
+        match w1_query_proc_affinity(h) {
+            .Some((pm, _)) => if pm != 0u64 { pm } else { w1_cpu_mask(h) }
+            .None => w1_cpu_mask(h)
+        }
+    }
+    fn expand_process_affinity(mask: u64) -> bool {
+        let .Some((pm, _)) = w1_query_proc_affinity(h) else { return false }
+        if (mask & pm) == mask { return true }
+        let args: [u64; 2] = [std.u64.MAX, pm | mask]
+        (w1_call_export(h, "kernel32.dll", "SetProcessAffinityMask", args) ?? 0u64) != 0u64
+    }
+    fn get_thread_affinity() -> u64 {
+        let buf = win32_crt.CrtAllocator.alloc(16u64, true)
+        if buf == 0u64 { return w1_cpu_mask(h) }
+        defer { let _ = win32_crt.CrtAllocator.free(buf) }
+        let args: [u64; 2] = [std.u64.MAX - 1u64, buf]
+        let ok = (w1_call_export(h, "kernel32.dll", "GetThreadGroupAffinity", args) ?? 0u64) != 0u64
+        if !ok { return w1_cpu_mask(h) }
+        let m = port_guest_mem.GuestMemSys.rd_u64(buf)
+        if m != 0u64 { m } else { w1_cpu_mask(h) }
+    }
+    fn set_thread_affinity(mask: u64) {
+        let buf = win32_crt.CrtAllocator.alloc(16u64, true)
+        if buf == 0u64 { return }
+        defer { let _ = win32_crt.CrtAllocator.free(buf) }
+        port_guest_mem.GuestMemSys.wr_u64(buf, mask)
+        let args: [u64; 3] = [std.u64.MAX - 1u64, buf, 0u64]
+        let _ = w1_call_export(h, "kernel32.dll", "SetThreadGroupAffinity", args)
+    }
     fn yield_thread() { let _ = win32_ntdll.nt_yield_execution() }
     fn flush_write_buffers() { port_guest_mem.fence(.SeqCst) }
 }
@@ -588,12 +823,18 @@ priv layer RunnerMsvcpLegacyHost(
     fn current_codepage() -> u32 { 0u32 }
     fn current_collate_cp() -> u32 { 0u32 }
     fn current_locale_name(_category: u32) -> u64 { 0u64 }
-    fn get_locale_info_ex(_l: u64, _t: u32, _o: u64, _c: i32) -> i32 { 0i32 }
-    fn compare_string_ex(_l: u64, _f: u32, _s1: u64, _n1: i32, _s2: u64, _n2: i32) -> i32 { 0i32 }
-    fn lcmap_string_ex(_l: u64, _f: u32, _s: u64, _sl: i32, _d: u64, _dl: i32) -> i32 { 0i32 }
-    fn compare_string_a(_l: u32, _f: u32, _s1: u64, _n1: i32, _s2: u64, _n2: i32) -> i32 { 0i32 }
-    fn compare_string_w(_l: u32, _f: u32, _s1: u64, _n1: i32, _s2: u64, _n2: i32) -> i32 { 0i32 }
-    fn lcmap_string_w(_l: u32, _f: u32, _s: u64, _sl: i32, _d: u64, _dl: i32) -> i32 { 0i32 }
+    fn get_locale_info_ex(l: u64, t: u32, o: u64, c: i32) -> i32 { win32_kernel32.get_locale_info_ex(l, t, o, c) }
+    fn compare_string_ex(l: u64, f: u32, s1: u64, n1: i32, s2: u64, n2: i32) -> i32 { win32_kernel32.compare_string_ex(l, f, s1, n1, s2, n2) }
+    fn lcmap_string_ex(l: u64, f: u32, s: u64, sl: i32, d: u64, dl: i32) -> i32 { w1_nls_lcmap_ex(l, f, s, sl, d, dl) }
+    fn compare_string_a(l: u32, f: u32, s1: u64, n1: i32, s2: u64, n2: i32) -> i32 {
+        let args: [u64; 6] = [l.to_u64(), f.to_u64(), s1, n1.to_i64().cast_unsigned(), s2, n2.to_i64().cast_unsigned()]
+        ((w1_call_export(h, "kernel32.dll", "CompareStringA", args) ?? 0u64) & 0xFFFF_FFFFu64).to_u32().cast_signed()
+    }
+    fn compare_string_w(l: u32, f: u32, s1: u64, n1: i32, s2: u64, n2: i32) -> i32 {
+        let args: [u64; 6] = [l.to_u64(), f.to_u64(), s1, n1.to_i64().cast_unsigned(), s2, n2.to_i64().cast_unsigned()]
+        ((w1_call_export(h, "kernel32.dll", "CompareStringW", args) ?? 0u64) & 0xFFFF_FFFFu64).to_u32().cast_signed()
+    }
+    fn lcmap_string_w(_l: u32, f: u32, s: u64, sl: i32, d: u64, dl: i32) -> i32 { w1_nls_lcmap_ex(0u64, f, s, sl, d, dl) }
     fn lcid_to_locale_name(_lcid: u32) -> Option<Vec<u16>> { .None }
     fn create_locale_vc10(page: u32) -> u64 {
         let spec = if page == 0u32 { "C" } else { ".$page" }

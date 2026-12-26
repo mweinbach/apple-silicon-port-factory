@@ -146,6 +146,131 @@ pub fn policy_ctor_default(
     this_va
 }
 
+/// Construct a copy of `other_va`'s `SchedulerPolicy` into `this_va`.
+pub fn policy_ctor_copy(
+    mut state: ConcrtState,
+    this_va: u64,
+    other_va: u64,
+) -> u64 needs { port_guest_mem.GuestMemSys, ConcrtHost } {
+    if this_va == 0u64 { return 0u64 }
+    let vals = if other_va != 0u64 {
+        let ob = guest_rd_u64(other_va) ?? 0u64
+        if ob != 0u64 { pv_read_guest(ob) } else { policy_values_default() }
+    } else {
+        policy_values_default()
+    }
+    let buf = allocate_policy(mut state, vals)
+    let _ = guest_wr_u64(this_va, buf)
+    this_va
+}
+
+/// Copy-assign `other_va` into `this_va`.
+pub fn policy_assign(
+    mut state: ConcrtState,
+    this_va: u64,
+    other_va: u64,
+) -> u64 needs { port_guest_mem.GuestMemSys, ConcrtHost } {
+    if this_va == 0u64 || this_va == other_va { return this_va }
+    let vals = if other_va != 0u64 {
+        let ob = guest_rd_u64(other_va) ?? 0u64
+        if ob != 0u64 { pv_read_guest(ob) } else { policy_values_default() }
+    } else {
+        policy_values_default()
+    }
+    let cur = guest_rd_u64(this_va) ?? 0u64
+    if cur != 0u64 && state.owned_policies.contains(cur) {
+        pv_write_guest(cur, vals)
+    } else {
+        let nb = allocate_policy(mut state, vals)
+        let _ = guest_wr_u64(this_va, nb)
+    }
+    this_va
+}
+
+/// Read `SchedulerPolicy::GetPolicyValue(key)`.
+pub fn policy_get_value(
+    mut state: ConcrtState,
+    this_va: u64,
+    key: u32,
+) -> win32_msvcp.MsvcpOutcome needs { port_guest_mem.GuestMemSys, ConcrtHost } {
+    if key.to_u64() >= POLICY_KEY_COUNT {
+        return throw_ex_str(mut state, EX_INVALID_POLICY_KEY, "Concurrency::invalid_scheduler_policy_key", "Invalid policy", true, 0i32)
+    }
+    let vals = if this_va != 0u64 {
+        let buf = guest_rd_u64(this_va) ?? 0u64
+        if buf != 0u64 { pv_read_guest(buf) } else { policy_values_default() }
+    } else {
+        policy_values_default()
+    }
+    ret_u32(pv_get(vals, key))
+}
+
+/// Update `SchedulerPolicy::SetPolicyValue(key, val)`.
+pub fn policy_set_value(
+    mut state: ConcrtState,
+    this_va: u64,
+    key: u32,
+    val: u32,
+) -> win32_msvcp.MsvcpOutcome needs { port_guest_mem.GuestMemSys, ConcrtHost } {
+    if validate_policy_single(key, val) is .Err((cid, kind, msg)) {
+        return throw_ex_str(mut state, cid, kind, msg, true, 0i32)
+    }
+    if this_va == 0u64 { return ret_u32(0u32) }
+    let buf = guest_rd_u64(this_va) ?? 0u64
+    let vals = if buf != 0u64 { pv_read_guest(buf) } else { policy_values_default() }
+    let prev = pv_get(vals, key)
+    let next = pv_set(mut vals, key, val)
+    if buf != 0u64 {
+        pv_write_guest(buf, next)
+    } else {
+        let nb = allocate_policy(mut state, next)
+        let _ = guest_wr_u64(this_va, nb)
+    }
+    ret_u32(prev)
+}
+
+/// Update `SchedulerPolicy::SetConcurrencyLimits(min_c, max_c)`.
+pub fn policy_set_limits(
+    mut state: ConcrtState,
+    this_va: u64,
+    min_c: u32,
+    max_c: u32,
+) -> win32_msvcp.MsvcpOutcome needs { port_guest_mem.GuestMemSys, ConcrtHost } {
+    if min_c > max_c {
+        return throw_ex_str(
+            mut state,
+            EX_INVALID_POLICY_THREAD,
+            "Concurrency::invalid_scheduler_policy_thread_specification",
+            "Unknown exception",
+            false,
+            0i32,
+        )
+    }
+    if max_c == 0u32 {
+        return throw_ex_str(
+            mut state,
+            EX_INVALID_POLICY_VAL,
+            "Concurrency::invalid_scheduler_policy_value",
+            "MaxConcurrency",
+            true,
+            0i32,
+        )
+    }
+    if this_va != 0u64 {
+        let buf = guest_rd_u64(this_va) ?? 0u64
+        let vals = if buf != 0u64 { pv_read_guest(buf) } else { policy_values_default() }
+        let v1 = pv_set(mut vals, POLICY_MIN_CONCURRENCY, min_c)
+        let v2 = pv_set(mut v1, POLICY_MAX_CONCURRENCY, max_c)
+        if buf != 0u64 {
+            pv_write_guest(buf, v2)
+        } else {
+            let nb = allocate_policy(mut state, v2)
+            let _ = guest_wr_u64(this_va, nb)
+        }
+    }
+    .Return(0u64)
+}
+
 /// Destroy a `SchedulerPolicy` allocated by `win32_concrt`.
 pub fn policy_dtor(
     mut state: ConcrtState,
@@ -568,6 +693,14 @@ priv fn group_dtor(
 // Task submission (`enqueue_task` / `run_scheduled_task`)
 // ---------------------------------------------------------------------------
 
+@derive(Copy, Eq, Show)
+priv struct QueuedTask {
+    sched_va: u64
+    grp_va: u64
+    proc_va: u64
+    data_va: u64
+}
+
 priv fn enqueue_task(
     mut state: ConcrtState,
     sched_va: u64,
@@ -577,7 +710,20 @@ priv fn enqueue_task(
 ) -> bool needs { port_guest_mem.GuestMemSys, ConcrtHost } {
     if sched_va == 0u64 || proc_va == 0u64 { return false }
     if !state.schedulers.contains(sched_va) { return false }
-    match ConcrtHost.queue_work(proc_va, data_va) {
+    let _ = scheduler_reference(mut state, sched_va)
+    let _ = group_reference(mut state, grp_va)
+    let tid = state.next_task_id
+    state.next_task_id += 1u64
+    state.queued_tasks.insert(tid, QueuedTask { sched_va, grp_va, proc_va, data_va })
+    let tramp = state_vtable_token(state, VT_TASK_RUN)
+    let submit = ConcrtHost.queue_work(tramp, tid)
+    if submit is .Queued {
+        return true
+    }
+    let _ = state.queued_tasks.remove(tid)
+    let _ = group_release(mut state, grp_va)
+    let _ = scheduler_release(mut state, sched_va)
+    match submit {
         .Queued => true
         .RunInline => {
             let _ = scheduler_reference(mut state, sched_va)

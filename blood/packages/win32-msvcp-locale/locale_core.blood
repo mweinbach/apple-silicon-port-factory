@@ -1399,3 +1399,40 @@ priv fn locale_combine(
     host_free(mut st, info)
     res
 }
+
+priv fn locale_ctor_named_old(
+    mut st: MsvcpLocaleState,
+    ver: u8,
+    dst_va: u64,
+    name_va: u64,
+    cat: i32,
+) -> u64 needs { port_guest_mem.GuestMemSys, MsvcpLocaleHost } {
+    if dst_va == 0u64 { return 0u64 }
+    let info = host_alloc(mut st, 168u64, true)
+    if info == 0u64 {
+        throw_bad_alloc(mut st, ver)
+        return 0u64
+    }
+    if info_construct(mut st, ver, info, cat, name_va) == 0u64 {
+        host_free(mut st, info)
+        return 0u64
+    }
+    let active = info_active_name(st, ver, info)
+    let is_star = active != 0u64 && (rd_u8(active) ?? 0u8) == 0x2Au8 && (rd_u8(active + 1u64) ?? 1u8) == 0u8
+    if active == 0u64 || is_star {
+        info_destroy(mut st, ver, info)
+        host_free(mut st, info)
+        throw_bad_name(mut st, ver)
+        return 0u64
+    }
+    let imp = locimp_new(mut st, ver, 0u8)
+    let ok = imp != 0u64 && make_all(mut st, ver, info, cat, imp, 0u64) == imp
+    info_destroy(mut st, ver, info)
+    host_free(mut st, info)
+    if !ok {
+        if imp != 0u64 { release_facet_100(mut st, imp) }
+        return 0u64
+    }
+    wr_u64(dst_va, imp)
+    dst_va
+}

@@ -372,7 +372,7 @@ priv const OP_STC_SCHED: u16 = 322
 priv const OP_STC_RUN_WAIT: u16 = 323
 priv const OP_STC_CANCEL: u16 = 324
 priv const OP_STC_IS_CANCELING: u16 = 325
-priv const OP_STC_NOOP: u16 = 326
+priv const OP_STC_CLEANUP_TOKEN: u16 = 326
 priv const OP_TC_CTOR0: u16 = 327
 priv const OP_TC_CTOR1: u16 = 328
 priv const OP_TC_DTOR: u16 = 329
@@ -760,8 +760,18 @@ priv fn dispatch_msvcp_op(
         OP_SB_PUBSYNC => .Return(sb_dispatch_vslot(mut state, args.rcx, SB_SLOT_SYNC, 0, 0, 0, 0) ?? 0)
         OP_SB_IN_AVAIL => .Return(sb_in_avail(mut state, args.rcx).cast_unsigned())
         OP_SB_GETLOC => {
-            let ploc = if args.rcx != 0 { guest_read_u64(args.rcx + SB_OFF_PLOCALE + sb_cells_shift(ver)) ?? 0 } else { 0 }
-            .Return(locale_copy_from_ploc(mut state, ploc, args.rdx, ver))
+            if ver == 60u8 {
+                let imp = if args.rcx != 0 { guest_read_u64(args.rcx + SB_OFF_PLOCALE) ?? 0 } else { 0 }
+                let chosen = if imp != 0 { imp } else { locale_default_imp_fallback(mut state, ver) }
+                if args.rdx != 0 {
+                    facet_incref_ver(mut state, chosen, ver)
+                    locale_write_imp(args.rdx, chosen, ver)
+                }
+                .Return(args.rdx)
+            } else {
+                let ploc = if args.rcx != 0 { guest_read_u64(args.rcx + SB_OFF_PLOCALE + sb_cells_shift(ver)) ?? 0 } else { 0 }
+                .Return(locale_copy_from_ploc(mut state, ploc, args.rdx, ver))
+            }
         }
         OP_SB_PUBSETBUF => .Return(sb_dispatch_vslot(mut state, args.rcx, SB_SLOT_SETBUF, args.rdx, args.r8, 0, 0) ?? args.rcx)
         OP_SB_NOOP => .Return(0)
@@ -1199,7 +1209,10 @@ priv fn dispatch_msvcp_op(
             .Return(0)
         }
         OP_STC_IS_CANCELING | OP_TC_IS_CANCELING => ret_bool(coll_is_canceling(state, args.rcx, op == OP_TC_IS_CANCELING, ver))
-        OP_STC_NOOP => .Return(0)
+        OP_STC_CLEANUP_TOKEN => {
+            coll_cleanup_token(mut state, args.rcx)
+            .Return(0)
+        }
         OP_TC_CTOR0 => .Return(coll_ctor(mut state, args.rcx, 0, true, ver))
         OP_TC_CTOR1 => .Return(coll_ctor(mut state, args.rcx, args.rdx, true, ver))
         OP_TC_SCHED => coll_schedule(mut state, args.rcx, args.rdx, true, ver)
@@ -1224,8 +1237,12 @@ priv fn dispatch_msvcp_op(
         OP_CTX_CURRENT => .Return(coll_ensure_context(mut state))
         OP_CTX_OVERSUB => context_oversubscribe(mut state, args.u8(0) != 0u8)
         OP_CONCRT_ALLOC => concrt_alloc(mut state, args.rcx)
-        OP_CONCRT_FREE | OP_CONCRT_NFS_FREE => {
+        OP_CONCRT_FREE => {
             host_free(mut state, args.rcx)
+            .Return(0)
+        }
+        OP_CONCRT_NFS_FREE => {
+            concrt_nfs_free(mut state, args.rcx)
             .Return(0)
         }
         OP_CONCRT_NFS_ALLOC => concrt_nfs_allocate(mut state, args.rcx, args.rdx)
@@ -1530,7 +1547,6 @@ priv fn push_leg_locale(mut out: Vec<MsvcpLegacySpec>, dll_id: u8, ver: u8) {
     }
     if ver < 100 {
         push_leg(mut out, dll_id, ver, "??0locale@std@@QEAA@XZ", OP_LOC_CTOR0, 0)
-        push_leg(mut out, dll_id, ver, "??0locale@std@@QEAA@PEBDH@Z", OP_LOC_CTOR_NAMED, 0)
         push_leg(mut out, dll_id, ver, "??0locale@std@@QEAA@AEBV01@@Z", OP_LOC_CTOR_COPY, 0)
         push_leg(mut out, dll_id, ver, "??0locale@std@@QEAA@AEBV01@PEBDH@Z", OP_LOC_CTOR_REPLACE, 0)
         push_leg(mut out, dll_id, ver, "??1locale@std@@QEAA@XZ", OP_LOC_DTOR, 0)

@@ -9,12 +9,13 @@
 namespace win32_concrt
 
 /// Total unique `concrt140.dll` export slots registered by `win32_concrt`.
-pub const EXPORT_COUNT: u64 = 166
+pub const EXPORT_COUNT: u64 = 203
 /// Exclusive upper bound of the default export token range.
 pub const EXPORT_DISPATCH_END: u64 = DISPATCH_BASE + (EXPORT_COUNT * DISPATCH_STRIDE)
 
-/// Exact sorted `concrt140.dll` export names (`0..166`), disjoint from `win32_msvcp`.
-pub const CONCRT_EXPORT_NAMES: [str; 166] = [
+/// Exact `concrt140.dll` export names (`0..166` disjoint from `win32_msvcp`,
+/// `166..203` overriding older simplified shims in `win32_msvcp`).
+pub const CONCRT_EXPORT_NAMES: [str; 203] = [
     r#"??0?$_SpinWait@$00@details@Concurrency@@QEAA@P6AXXZ@Z"#
     r#"??0?$_SpinWait@$0A@@details@Concurrency@@QEAA@P6AXXZ@Z"#
     "??0SchedulerPolicy@Concurrency@@QEAA@_KZZ"
@@ -181,6 +182,43 @@ pub const CONCRT_EXPORT_NAMES: [str; 166] = [
     "?status@agent@Concurrency@@QEAA?AW4agent_status@2@XZ"
     r#"?status_port@agent@Concurrency@@QEAAPEAV?$ISource@W4agent_status@Concurrency@@@2@XZ"#
     "?wait_for_multiple@event@Concurrency@@SA_KPEAPEAV12@_K_NI@Z"
+    "?GetProcessorCount@Concurrency@@YAIXZ"
+    "?GetNumberOfVirtualProcessors@CurrentScheduler@Concurrency@@SAIXZ"
+    "?_GetNumberOfVirtualProcessors@_CurrentScheduler@details@Concurrency@@SAIXZ"
+    "??0SchedulerPolicy@Concurrency@@QEAA@XZ"
+    "??0SchedulerPolicy@Concurrency@@QEAA@AEBV01@@Z"
+    "??1SchedulerPolicy@Concurrency@@QEAA@XZ"
+    "??4SchedulerPolicy@Concurrency@@QEAAAEAV01@AEBV01@@Z"
+    "?GetPolicyValue@SchedulerPolicy@Concurrency@@QEBAIW4PolicyElementKey@2@@Z"
+    "?SetPolicyValue@SchedulerPolicy@Concurrency@@QEAAIW4PolicyElementKey@2@I@Z"
+    "?SetConcurrencyLimits@SchedulerPolicy@Concurrency@@QEAAXII@Z"
+    "?Get@CurrentScheduler@Concurrency@@SAPEAVScheduler@2@XZ"
+    "?Detach@CurrentScheduler@Concurrency@@SAXXZ"
+    "?SetDefaultSchedulerPolicy@Scheduler@Concurrency@@SAXAEBVSchedulerPolicy@2@@Z"
+    "?CurrentContext@Context@Concurrency@@SAPEAV12@XZ"
+    "?Oversubscribe@Context@Concurrency@@SAX_N@Z"
+    "?Alloc@Concurrency@@YAPEAX_K@Z"
+    "?Free@Concurrency@@YAXPEAX@Z"
+    "?NFS_Allocate@details@Concurrency@@YAPEAX_K0PEAX@Z"
+    "?NFS_Free@details@Concurrency@@YAXPEAX@Z"
+    "?NFS_GetLineSize@details@Concurrency@@YA_KXZ"
+    "??0_Concurrent_queue_base_v4@details@Concurrency@@IEAA@_K@Z"
+    "??1_Concurrent_queue_base_v4@details@Concurrency@@MEAA@XZ"
+    "?_Internal_empty@_Concurrent_queue_base_v4@details@Concurrency@@IEBA_NXZ"
+    "?_Internal_size@_Concurrent_queue_base_v4@details@Concurrency@@IEBA_KXZ"
+    "?_Internal_push@_Concurrent_queue_base_v4@details@Concurrency@@IEAAXPEBX@Z"
+    "?_Internal_move_push@_Concurrent_queue_base_v4@details@Concurrency@@IEAAXPEAX@Z"
+    "?_Internal_pop_if_present@_Concurrent_queue_base_v4@details@Concurrency@@IEAA_NPEAX@Z"
+    "?_Internal_finish_clear@_Concurrent_queue_base_v4@details@Concurrency@@IEAAXXZ"
+    "?_Internal_swap@_Concurrent_queue_base_v4@details@Concurrency@@IEAAXAEAV123@@Z"
+    "?set_task_execution_resources@Concurrency@@YAX_K@Z"
+    "?set_task_execution_resources@Concurrency@@YAXGPEAU_GROUP_AFFINITY@@@Z"
+    "??0agent@Concurrency@@QEAA@XZ"
+    "??1agent@Concurrency@@UEAA@XZ"
+    "?cancel@agent@Concurrency@@QEAA_NXZ"
+    "?wait@agent@Concurrency@@SA?AW4agent_status@2@PEAV12@I@Z"
+    "?wait_for_all@agent@Concurrency@@SAX_KPEAPEAV12@PEAW4agent_status@2@I@Z"
+    "?wait_for_one@agent@Concurrency@@SAX_KPEAPEAV12@AEAW4agent_status@2@AEA_KI@Z"
 ]
 
 /// Return the exact symbol name for dense slot `id` (`0..166`).
@@ -256,6 +294,13 @@ pub fn register_exports_at(
     for i in 0u64..EXPORT_COUNT {
         let va = base + i * stride
         reg.register_export(CONCRT140_DLL, .Name(CONCRT_EXPORT_NAMES[i]), .FnPtr(va))
+    }
+    let msvcr120_sync: [u64; 4] = [3u64, 59u64, 101u64, 104u64]
+    for idx in msvcr120_sync {
+        let name = CONCRT_EXPORT_NAMES[idx]
+        if reg.contains_direct("msvcr120.dll", .Name(name.clone())) {
+            reg.register_export("msvcr120.dll", .Name(name), .FnPtr(base + idx * stride))
+        }
     }
 }
 
@@ -588,7 +633,75 @@ priv fn dispatch_export_hi(
     }
 }
 
-/// Dispatch an export by dense slot `id` (`0..166`) with active `ConcrtHost`.
+priv fn dispatch_export_extra(
+    mut state: ConcrtState,
+    id: u32,
+    a: win32_msvcp.Win64Args,
+) -> Option<win32_msvcp.MsvcpOutcome> needs { port_guest_mem.GuestMemSys, ConcrtHost } {
+    match id {
+        166u32 => .Some(ret_u32(get_processor_count(state)))
+        167u32 => .Some(ret_u32(current_scheduler_get_num_vprocs(state)))
+        168u32 => .Some(ret_u32(current_scheduler_get_num_vprocs(state)))
+        169u32 => .Some(.Return(policy_ctor_default(mut state, a.rcx)))
+        170u32 => .Some(.Return(policy_ctor_copy(mut state, a.rcx, a.rdx)))
+        171u32 => .Some({
+            policy_dtor(mut state, a.rcx)
+            .Return(0u64)
+        })
+        172u32 => .Some(.Return(policy_assign(mut state, a.rcx, a.rdx)))
+        173u32 => .Some(policy_get_value(mut state, a.rcx, a.u32(1u64)))
+        174u32 => .Some(policy_set_value(mut state, a.rcx, a.u32(1u64), a.u32(2u64)))
+        175u32 => .Some(policy_set_limits(mut state, a.rcx, a.u32(1u64), a.u32(2u64)))
+        176u32 => .Some(.Return(get_current_scheduler(mut state)))
+        177u32 => .Some(current_scheduler_detach(mut state))
+        178u32 => .Some(scheduler_set_default_policy(mut state, a.rcx))
+        179u32 => .Some(.Return(get_current_context(mut state)))
+        180u32 => .Some({
+            let ctx = get_current_context(mut state)
+            ext_ctx_oversubscribe(mut state, ctx, (a.rcx & 0xFFu64) != 0u64)
+        })
+        181u32 => .Some(concrt_alloc(mut state, a.rcx))
+        182u32 => .Some({
+            host_free(mut state, a.rcx)
+            .Return(0u64)
+        })
+        183u32 => .Some(cache_allocate(mut state, a.rcx, a.rdx))
+        184u32 => .Some({
+            cache_free(mut state, a.rcx)
+            .Return(0u64)
+        })
+        185u32 => .Some(.Return(cache_line_size()))
+        186u32 => .Some(.Return(queue_ctor(mut state, a.rcx, a.rdx)))
+        187u32 => .Some({
+            queue_dtor(mut state, a.rcx)
+            .Return(0u64)
+        })
+        188u32 => .Some(ret_bool(queue_empty(state, a.rcx)))
+        189u32 => .Some(.Return(queue_size(state, a.rcx)))
+        190u32 => .Some(queue_push(mut state, a.rcx, a.rdx))
+        191u32 => .Some(queue_move_push(mut state, a.rcx, a.rdx))
+        192u32 => .Some(ret_bool(queue_pop_if_present(mut state, a.rcx, a.rdx)))
+        193u32 => .Some({
+            queue_finish_clear(mut state, a.rcx)
+            .Return(0u64)
+        })
+        194u32 => .Some(queue_swap(mut state, a.rcx, a.rdx))
+        195u32 => .Some(resources_set_mask(mut state, a.rcx))
+        196u32 => .Some(resources_set_groups(mut state, (a.rcx & 0xFFFFu64).to_u16(), a.rdx))
+        197u32 => .Some(.Return(agent_ctor(mut state, a.rcx)))
+        198u32 => .Some({
+            agent_dtor(mut state, a.rcx)
+            .Return(0u64)
+        })
+        199u32 => .Some(ret_bool(agent_cancel(mut state, a.rcx)))
+        200u32 => .Some(agent_wait(mut state, a.rcx))
+        201u32 => .Some(agent_wait_for_all(mut state, a.rcx, a.rdx, a.r8))
+        202u32 => .Some(agent_wait_for_one(mut state, a.rcx, a.rdx, a.r8, a.r9))
+        _ => .None
+    }
+}
+
+/// Dispatch an export by dense slot `id` (`0..EXPORT_COUNT`) with active `ConcrtHost`.
 pub fn dispatch_by_id_with_host(
     mut state: ConcrtState,
     id: u32,
@@ -597,8 +710,10 @@ pub fn dispatch_by_id_with_host(
 ) -> Option<win32_msvcp.MsvcpOutcome> needs { port_guest_mem.GuestMemSys, ConcrtHost } {
     if id < 83u32 {
         dispatch_export_lo(mut state, id, va, a)
-    } else if id.to_u64() < EXPORT_COUNT {
+    } else if id < 166u32 {
         dispatch_export_hi(mut state, id, va, a)
+    } else if id.to_u64() < EXPORT_COUNT {
+        dispatch_export_extra(mut state, id, a)
     } else {
         .None
     }

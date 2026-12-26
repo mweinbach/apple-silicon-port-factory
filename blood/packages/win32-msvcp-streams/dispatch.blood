@@ -188,7 +188,7 @@ priv fn dispatch_op_a(
         OP_BIOS_COPY_CTOR60 => ios_basic_copy_ctor60(mut state, r0, r1, wide)
         OP_BIOS_IMBUE => ios_basic_imbue(mut state, ver, r0, r1, r2)
         OP_BIOS_MOVE => { ios_basic_move(ver, r0, r1, wide); 0 }
-        OP_BIOS_NARROW => ios_narrow(a.u16(1), a.u8(2), wide)
+        OP_BIOS_NARROW => ios_narrow(mut state, ver, r0, k, a.u16(1), a.u8(2))
         OP_BIOS_RDBUF_SET => ios_rdbuf_set(mut state, ver, r0, r1)
         OP_BIOS_SETSTATE => { ios_basic_setstate(mut state, ver, r0, a.i32(1), 0); 0 }
         OP_BIOS_SETSTATE_RERAISE => { ios_basic_setstate(mut state, ver, r0, a.i32(1), a.u8(2)); 0 }
@@ -197,14 +197,14 @@ priv fn dispatch_op_a(
         OP_BIOS_SWAP => { ios_basic_swap(ver, r0, r1, wide); 0 }
         OP_BIOS_TIE_GET => ios_tie_get(r0)
         OP_BIOS_TIE_SET => ios_tie_set(r0, r1)
-        OP_BIOS_WIDEN => ios_widen(a.u8(1), wide)
+        OP_BIOS_WIDEN => ios_widen(mut state, ver, r0, k, a.u8(1))
         OP_EXC_DTOR => { exc_dtor(mut state, ver, r0); 0 }
         OP_EXC_RT_DTOR => { exc_rt_dtor(mut state, ver, r0); 0 }
         OP_EXC_RT_WHAT => exc_rt_what(state, ver, r0)
         OP_EXT_ARRAY => ext_array(mut state, ver, r0, wide, r1)
         OP_EXT_CHAR => ext_char(mut state, ver, r0, wide, r1)
         OP_EXT_CPX => ext_cpx(mut state, ver, r0, wide, sub != 0, r1)
-        OP_EXT_LINE => ext_line(mut state, ver, r0, wide, r1, if sub != 0 { a.u16(2) } else { 0x0A })
+        OP_EXT_LINE => ext_line(mut state, ver, r0, wide, r1, if sub != 0 { if wide { a.u16(2) } else { a.u8(2).to_u16() } } else { 0x0A })
         OP_EXT_WORD => ext_word(mut state, ver, r0, wide, r1)
         OP_EXT_WS => ext_ws(mut state, ver, r0, wide)
         OP_FB_ASSIGN60 => fb_assign60(mut state, r0, r1, k)
@@ -340,13 +340,13 @@ priv fn dispatch_op_b(
         OP_IS_EXT_SHORT => is_ext_short(mut state, ver, r0, wide, r1)
         OP_IS_EXT_ULONG => is_ext_ulong(mut state, ver, r0, wide, r1)
         OP_IS_GET_SB => {
-            let delim: i32 = if sub != 0 { a.u16(2).to_i32() } else { 0x0A }
+            let delim: i32 = if sub != 0 { if wide { a.u16(2).to_i32() } else { a.u8(2).to_i32() } } else { 0x0A }
             is_get_sb(mut state, ver, r0, wide, r1, delim, true)
         }
         OP_IS_GET_STR => {
             let has_delim = (sub & 1u8) != 0
             let consume = (sub & 2u8) != 0
-            let delim: u16 = if has_delim { a.u16(3) } else { 0x0A }
+            let delim: u16 = if has_delim { if wide { a.u16(3) } else { a.u8(3).to_u16() } } else { 0x0A }
             is_get_str(mut state, ver, r0, wide, r1, r2.cast_signed(), delim, consume)
         }
         OP_IS_IGNORE => is_ignore(mut state, ver, r0, wide, r1.cast_signed(), a.i32(2))
@@ -430,7 +430,7 @@ priv fn dispatch_op_c(
         OP_SBUF_UNDERFLOW => sbuf_underflow(ver, r0, wide)
         OP_SB_COPY_ASSIGN => sb_copy_assign(mut state, ver, r0, r1)
         OP_SB_COPY_CTOR => sb_copy_ctor(mut state, ver, r0, r1, k)
-        OP_SB_GETLOC => sb_getloc(ver, r0, r1)
+        OP_SB_GETLOC => sb_getloc(mut state, ver, r0, r1)
         OP_SB_GNAVAIL => sb_gnavail(ver, r0).cast_unsigned()
         OP_SB_GNDEC => sb_gndec(ver, r0, wide)
         OP_SB_GNINC => sb_gninc(ver, r0, wide)
@@ -781,15 +781,12 @@ pub fn try_dispatch_stateless(
         OP_BIOS_SET_RDBUF => { ios_set_rdbuf(rcx, rdx); .Some(0) }
         OP_BIOS_SWAP => { ios_basic_swap(ver, rcx, rdx, wide); .Some(0) }
         OP_BIOS_MOVE => { ios_basic_move(ver, rcx, rdx, wide); .Some(0) }
-        OP_BIOS_WIDEN => .Some(ios_widen((rdx & 0xFFu64).to_u8(), wide))
-        OP_BIOS_NARROW => .Some(ios_narrow((rdx & 0xFFFFu64).to_u16(), (r8 & 0xFFu64).to_u8(), wide))
         OP_SB_GNAVAIL => .Some(sb_gnavail(ver, rcx).cast_unsigned())
         OP_SB_PNAVAIL => .Some(sb_pnavail(ver, rcx).cast_unsigned())
         OP_SB_GNDEC => .Some(sb_gndec(ver, rcx, wide))
         OP_SB_GNINC => .Some(sb_gninc(ver, rcx, wide))
         OP_SB_GNPREINC => .Some(sb_gnpreinc(ver, rcx, wide))
         OP_SB_PNINC => .Some(sb_pninc(ver, rcx, wide))
-        OP_SB_GETLOC => .Some(sb_getloc(ver, rcx, rdx))
         OP_SB_INIT_EMPTY => { sb_init_empty(ver, rcx); .Some(0) }
         OP_SBUF_MODE => .Some(sbuf_mode_from_open((rdx & 0xFFFF_FFFFu64).to_u32().cast_signed()).to_i64().cast_unsigned() & 0xFFFF_FFFFu64)
         OP_SBUF_PBACKFAIL => .Some(sbuf_pbackfail(ver, rcx, wide, rdx))
