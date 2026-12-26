@@ -1,0 +1,343 @@
+// SPDX-License-Identifier: LGPL-2.1-or-later
+// Derived from db/win32_apis.tsv and crates/win32-rt/src/misc/winsqlite3.rs
+// (adapted from Wine 12.0-rc2 dlls/winsqlite3/winsqlite3.spec and
+// public-domain SQLite 3.54.1 include/winsqlite/winsqlite3.h).
+// Copyright 2026 Paul Gofman for CodeWeavers, and the Wine project authors.
+//
+// Range-split stateless dispatch for the 165 `win32_winsqlite3_ext` exports
+// that do not touch `Winsqlite3ExtState`, enabling `try_dispatch_unlocked` to
+// invoke `Winsqlite3Host` (including `sqlite3_step`, `finalize`, `reset`,
+// backup, blob, WAL, and callback helpers) without holding `SLOT_WINSQLITE3_EXT`.
+namespace win32_winsqlite3_ext
+
+priv fn dispatch_stateless_band_0(
+    id: u32,
+    a: Win64Args,
+) -> Option<DispatchResult> needs { port_guest_mem.GuestMemSys, Winsqlite3Host } {
+    match id {
+        0u32 => .Some(ret_u64(match Winsqlite3Host.aggregate_context(a.rcx, a.i32_arg(1u64)) { .Handled(v) => v, .Unavailable => 0u64 }))
+        1u32 => .Some(ret_i32(host_ptr_i32(.AggregateCount, a.rcx, 0i32)))
+        4u32 => .Some(ret_i32(if a.rcx == 0u64 { SQLITE_OK } else { host_ptr_i32(.BackupFinish, a.rcx, SQLITE_ERROR) }))
+        5u32 => .Some(ret_u64(match Winsqlite3Host.backup_init(a.rcx, a.rdx, a.r8, a.r9) { .Handled(v) => v, .Unavailable => 0u64 }))
+        6u32 => .Some(ret_i32(host_ptr_i32(.BackupPagecount, a.rcx, 0i32)))
+        7u32 => .Some(ret_i32(host_ptr_i32(.BackupRemaining, a.rcx, 0i32)))
+        8u32 => .Some(ret_i32(host_ptr_i32_i32(.BackupStep, a.rcx, a.i32_arg(1u64), SQLITE_ERROR)))
+        11u32 => .Some(ret_i32(sqlite3_bind_double_fn(a.rcx, a.i32_arg(1u64), a.f64_bits(2u64))))
+        12u32 => .Some(ret_i32(match Winsqlite3Host.op_ptr_i32_i32_i32(.BindInt, a.rcx, a.i32_arg(1u64), a.i32_arg(2u64)) { .Handled(v) => v, .Unavailable => SQLITE_ERROR }))
+        13u32 => .Some(ret_i32(match Winsqlite3Host.op_ptr_i32_u64_i32(.BindInt64, a.rcx, a.i32_arg(1u64), a.r8) { .Handled(v) => v, .Unavailable => SQLITE_ERROR }))
+        14u32 => .Some(ret_i32(sqlite3_bind_null_fn(a.rcx, a.i32_arg(1u64))))
+        15u32 => .Some(ret_i32(host_ptr_i32(.BindParameterCount, a.rcx, 0i32)))
+        16u32 => .Some(ret_i32(host_ptr_ptr_i32(.BindParameterIndex, a.rcx, a.rdx, 0i32)))
+        17u32 => .Some(ret_u64(host_ptr_i32_ptr(.BindParameterName, a.rcx, a.i32_arg(1u64))))
+        22u32 => .Some(ret_i32(match Winsqlite3Host.op_ptr_i32_u64_i32(.BindValue, a.rcx, a.i32_arg(1u64), a.r8) { .Handled(v) => v, .Unavailable => SQLITE_ERROR }))
+        23u32 => .Some(ret_i32(match Winsqlite3Host.op_ptr_i32_i32_i32(.BindZeroblob, a.rcx, a.i32_arg(1u64), a.i32_arg(2u64)) { .Handled(v) => v, .Unavailable => SQLITE_ERROR }))
+        24u32 => .Some(ret_i32(sqlite3_bind_zeroblob64_fn(a.rcx, a.i32_arg(1u64), a.r8)))
+        25u32 => .Some(ret_i32(host_ptr_i32(.BlobBytes, a.rcx, 0i32)))
+        26u32 => .Some(ret_i32(if a.rcx == 0u64 { SQLITE_OK } else { host_ptr_i32(.BlobClose, a.rcx, SQLITE_ERROR) }))
+        27u32 => .Some(ret_i32(sqlite3_blob_open_fn(a.rcx, a.rdx, a.r8, a.r9, a.i64_arg(4u64), a.i32_arg(5u64), a.arg(6u64))))
+        28u32 => .Some(ret_i32(match Winsqlite3Host.blob_io(false, a.rcx, a.rdx, a.i32_arg(2u64), a.i32_arg(3u64)) { .Handled(v) => v, .Unavailable => SQLITE_ERROR }))
+        29u32 => .Some(ret_i32(match Winsqlite3Host.blob_reopen(a.rcx, a.i64_arg(1u64)) { .Handled(v) => v, .Unavailable => SQLITE_ERROR }))
+        30u32 => .Some(ret_i32(match Winsqlite3Host.blob_io(true, a.rcx, a.rdx, a.i32_arg(2u64), a.i32_arg(3u64)) { .Handled(v) => v, .Unavailable => SQLITE_ERROR }))
+        34u32 => .Some(ret_i32(host_ptr_i32(.Changes, a.rcx, 0i32)))
+        35u32 => .Some(ret_i64(sqlite3_changes64_fn(a.rcx)))
+        36u32 => .Some(ret_i32(sqlite3_clear_bindings_fn(a.rcx)))
+        41u32 => .Some(ret_u64(host_ptr_i32_ptr(.ColumnBlob, a.rcx, a.i32_arg(1u64))))
+        42u32 => .Some(ret_i32(host_ptr_i32_i32(.ColumnBytes, a.rcx, a.i32_arg(1u64), 0i32)))
+        43u32 => .Some(ret_i32(host_ptr_i32_i32(.ColumnBytes16, a.rcx, a.i32_arg(1u64), 0i32)))
+        44u32 => .Some(ret_i32(host_ptr_i32(.ColumnCount, a.rcx, 0i32)))
+        45u32 => .Some(ret_u64(host_ptr_i32_ptr(.ColumnDatabaseName, a.rcx, a.i32_arg(1u64))))
+        46u32 => .Some(ret_u64(host_ptr_i32_ptr(.ColumnDatabaseName16, a.rcx, a.i32_arg(1u64))))
+        47u32 => .Some(ret_u64(host_ptr_i32_ptr(.ColumnDecltype, a.rcx, a.i32_arg(1u64))))
+        48u32 => .Some(ret_u64(host_ptr_i32_ptr(.ColumnDecltype16, a.rcx, a.i32_arg(1u64))))
+        49u32 => .Some(ret_f64_bits(sqlite3_column_double_fn(a.rcx, a.i32_arg(1u64))))
+        50u32 => .Some(ret_i32(host_ptr_i32_i32(.ColumnInt, a.rcx, a.i32_arg(1u64), 0i32)))
+        51u32 => .Some(ret_i64(match Winsqlite3Host.op_ptr_i32_i64(a.rcx, a.i32_arg(1u64)) { .Handled(v) => v, .Unavailable => 0i64 }))
+        52u32 => .Some(ret_u64(host_ptr_i32_ptr(.ColumnName, a.rcx, a.i32_arg(1u64))))
+        53u32 => .Some(ret_u64(host_ptr_i32_ptr(.ColumnName16, a.rcx, a.i32_arg(1u64))))
+        54u32 => .Some(ret_u64(host_ptr_i32_ptr(.ColumnOriginName, a.rcx, a.i32_arg(1u64))))
+        55u32 => .Some(ret_u64(host_ptr_i32_ptr(.ColumnOriginName16, a.rcx, a.i32_arg(1u64))))
+        56u32 => .Some(ret_u64(host_ptr_i32_ptr(.ColumnTableName, a.rcx, a.i32_arg(1u64))))
+        57u32 => .Some(ret_u64(host_ptr_i32_ptr(.ColumnTableName16, a.rcx, a.i32_arg(1u64))))
+        58u32 => .Some(ret_u64(host_ptr_i32_ptr(.ColumnText, a.rcx, a.i32_arg(1u64))))
+        59u32 => .Some(ret_u64(host_ptr_i32_ptr(.ColumnText16, a.rcx, a.i32_arg(1u64))))
+        _ => .None
+    }
+}
+
+priv fn dispatch_stateless_band_1(
+    id: u32,
+    a: Win64Args,
+) -> Option<DispatchResult> needs { port_guest_mem.GuestMemSys, Winsqlite3Host } {
+    match id {
+        60u32 => .Some(ret_i32(host_ptr_i32_i32(.ColumnType, a.rcx, a.i32_arg(1u64), SQLITE_NULL)))
+        61u32 => .Some(ret_u64(host_ptr_i32_ptr(.ColumnValue, a.rcx, a.i32_arg(1u64))))
+        63u32 => .Some(ret_u64(sqlite3_compileoption_get_fn(a.i32_arg(0u64))))
+        64u32 => .Some(ret_i32(sqlite3_compileoption_used_fn(a.rcx)))
+        65u32 => .Some(ret_i32(if a.rcx == 0u64 { 0i32 } else { host_ptr_i32(.Complete, a.rcx, 0i32) }))
+        67u32 => .Some(ret_i32(sqlite3_config_fn(a.i32_arg(0u64), a.rdx, a.r8)))
+        68u32 => .Some(ret_u64(sqlite3_context_db_handle_fn(a.rcx)))
+        72u32 => .Some(ret_u64(sqlite3_create_filename_fn(a.rcx, a.rdx, a.r8, a.i32_arg(3u64), a.arg(4u64))))
+        79u32 => .Some(ret_i32(host_ptr_i32(.DataCount, a.rcx, 0i32)))
+        81u32 => .Some(ret_i32(host_ptr_i32(.DbCacheflush, a.rcx, SQLITE_ERROR)))
+        82u32 => .Some(ret_i32(sqlite3_db_config_fn(a.rcx, a.i32_arg(1u64), a.r8, a.r9)))
+        83u32 => .Some(ret_u64(host_ptr_ptr_ptr(.DbFilename, a.rcx, a.rdx)))
+        84u32 => .Some(ret_u64(sqlite3_db_handle_fn(a.rcx)))
+        85u32 => .Some(ret_u64(host_ptr_ptr(.DbMutex, a.rcx)))
+        86u32 => .Some(ret_u64(host_ptr_i32_ptr(.DbName, a.rcx, a.i32_arg(1u64))))
+        87u32 => .Some(ret_i32(host_ptr_ptr_i32(.DbReadonly, a.rcx, a.rdx, -1i32)))
+        88u32 => .Some(ret_i32(host_ptr_i32(.DbReleaseMemory, a.rcx, SQLITE_ERROR)))
+        89u32 => .Some(ret_i32(write_pair_i32(a.r8, a.r9, Winsqlite3Host.status32(true, a.rcx, a.i32_arg(1u64), a.i32_arg(4u64)))))
+        90u32 => .Some(ret_i32(sqlite3_db_status64_fn(a.rcx, a.i32_arg(1u64), a.r8, a.r9, a.i32_arg(4u64))))
+        94u32 => .Some(ret_i32(sqlite3_enable_load_extension_fn(a.rcx, a.i32_arg(1u64))))
+        95u32 => .Some(ret_i32(sqlite3_enable_shared_cache_fn(a.i32_arg(0u64))))
+        99u32 => .Some(ret_i32(sqlite3_error_offset_fn(a.rcx)))
+        103u32 => .Some(ret_i32(host_ptr_i32(.Expired, a.rcx, 0i32)))
+        105u32 => .Some(ret_i32(sqlite3_extended_result_codes_fn(a.rcx, a.i32_arg(1u64))))
+        107u32 => .Some(ret_u64(if a.rcx == 0u64 { 0u64 } else { host_ptr_ptr(.FilenameDatabase, a.rcx) }))
+        108u32 => .Some(ret_u64(if a.rcx == 0u64 { 0u64 } else { host_ptr_ptr(.FilenameJournal, a.rcx) }))
+        109u32 => .Some(ret_u64(if a.rcx == 0u64 { 0u64 } else { host_ptr_ptr(.FilenameWal, a.rcx) }))
+        110u32 => .Some(ret_i32(sqlite3_finalize_fn(a.rcx)))
+        112u32 => {
+            if a.rcx != 0u64 { host_ptr_void(.FreeFilename, a.rcx) }
+            .Some(ret_void())
+        }
+        113u32 => {
+            host_ptr_void(.FreeTable, a.rcx)
+            .Some(ret_void())
+        }
+        114u32 => .Some(ret_i32(host_ptr_i32(.GetAutocommit, a.rcx, 0i32)))
+        115u32 => .Some(ret_u64(host_ptr_i32_ptr(.GetAuxdata, a.rcx, a.i32_arg(1u64))))
+        118u32 => .Some(ret_i32(sqlite3_global_recover_fn()))
+        121u32 => {
+            host_ptr_void(.Interrupt, a.rcx)
+            .Some(ret_void())
+        }
+        122u32 => .Some(ret_i32(host_ptr_i32(.IsInterrupted, a.rcx, 0i32)))
+        123u32 => .Some(ret_i32(host_ptr_i32_i32(.KeywordCheck, a.rcx, a.i32_arg(1u64), 0i32)))
+        124u32 => .Some(ret_i32(match Winsqlite3Host.op0_i32(.KeywordCount) { .Handled(v) => v, .Unavailable => 0i32 }))
+        125u32 => .Some(ret_i32(sqlite3_keyword_name_fn(a.i32_arg(0u64), a.rdx, a.r8)))
+        126u32 => .Some(ret_i64(host_ptr_i64(.LastInsertRowid, a.rcx, 0i64)))
+        128u32 => .Some(ret_i32(sqlite3_libversion_number_fn()))
+        129u32 => .Some(ret_i32(sqlite3_limit_fn(a.rcx, a.i32_arg(1u64), a.i32_arg(2u64))))
+        134u32 => .Some(ret_i32(sqlite3_memory_alarm_fn(a.rcx, a.rdx, a.i64_arg(2u64))))
+        139u32 => .Some(ret_u64(sqlite3_mutex_alloc_fn(a.i32_arg(0u64))))
+        140u32 => {
+            host_ptr_void(.MutexEnter, a.rcx)
+            .Some(ret_void())
+        }
+        141u32 => {
+            host_ptr_void(.MutexFree, a.rcx)
+            .Some(ret_void())
+        }
+        _ => .None
+    }
+}
+
+priv fn dispatch_stateless_band_2(
+    id: u32,
+    a: Win64Args,
+) -> Option<DispatchResult> needs { port_guest_mem.GuestMemSys, Winsqlite3Host } {
+    match id {
+        142u32 => {
+            host_ptr_void(.MutexLeave, a.rcx)
+            .Some(ret_void())
+        }
+        143u32 => .Some(ret_i32(sqlite3_mutex_try_fn(a.rcx)))
+        144u32 => .Some(ret_u64(host_ptr_ptr_ptr(.NextStmt, a.rcx, a.rdx)))
+        148u32 => .Some(ret_i32(sqlite3_os_end_fn()))
+        149u32 => .Some(ret_i32(sqlite3_os_init_fn()))
+        150u32 => .Some(ret_i32(match Winsqlite3Host.overload_function(a.rcx, a.rdx, a.i32_arg(2u64)) { .Handled(v) => v, .Unavailable => SQLITE_ERROR }))
+        159u32 => {
+            sqlite3_randomness_fn(a.i32_arg(0u64), a.rdx)
+            .Some(ret_void())
+        }
+        162u32 => .Some(ret_i32(sqlite3_release_memory_fn(a.i32_arg(0u64))))
+        163u32 => .Some(ret_i32(sqlite3_reset_fn(a.rcx)))
+        167u32 => {
+            sqlite3_result_double_fn(a.rcx, a.f64_bits(1u64))
+            .Some(ret_void())
+        }
+        170u32 => {
+            host_ptr_i32_void(.ResultErrorCode, a.rcx, a.i32_arg(1u64))
+            .Some(ret_void())
+        }
+        171u32 => {
+            host_ptr_void(.ResultErrorNomem, a.rcx)
+            .Some(ret_void())
+        }
+        172u32 => {
+            host_ptr_void(.ResultErrorToobig, a.rcx)
+            .Some(ret_void())
+        }
+        173u32 => {
+            host_ptr_i32_void(.ResultInt, a.rcx, a.i32_arg(1u64))
+            .Some(ret_void())
+        }
+        174u32 => {
+            let _ = Winsqlite3Host.op_ptr_i64_void(false, a.rcx, a.i64_arg(1u64))
+            .Some(ret_void())
+        }
+        175u32 => {
+            host_ptr_void(.ResultNull, a.rcx)
+            .Some(ret_void())
+        }
+        177u32 => {
+            host_ptr_i32_void(.ResultSubtype, a.rcx, a.i32_arg(1u64))
+            .Some(ret_void())
+        }
+        183u32 => {
+            let _ = Winsqlite3Host.result_value(a.rcx, a.rdx)
+            .Some(ret_void())
+        }
+        184u32 => {
+            host_ptr_i32_void(.ResultZeroblob, a.rcx, a.i32_arg(1u64))
+            .Some(ret_void())
+        }
+        185u32 => .Some(ret_i32(sqlite3_result_zeroblob64_fn(a.rcx, a.rdx)))
+        189u32 => .Some(ret_u64(sqlite3_serialize_fn(a.rcx, a.rdx, a.r8, a.u32_arg(3u64))))
+        191u32 => {
+            // Never pass a raw Win64 `xDelete` pointer to native SQLite.
+            let _ = Winsqlite3Host.set_auxdata(a.rcx, a.i32_arg(1u64), a.r8)
+            .Some(ret_void())
+        }
+        193u32 => .Some(ret_i32(sqlite3_set_errmsg_fn(a.rcx, a.i32_arg(1u64), a.r8)))
+        194u32 => {
+            let _ = Winsqlite3Host.op_ptr_i64_void(true, a.rcx, a.i64_arg(1u64))
+            .Some(ret_void())
+        }
+        195u32 => .Some(ret_i32(sqlite3_setlk_timeout_fn(a.rcx, a.i32_arg(1u64), a.i32_arg(2u64))))
+        197u32 => .Some(ret_i32(sqlite3_sleep_fn(a.i32_arg(0u64))))
+        202u32 => .Some(ret_u64(host_ptr_ptr(.Sql, a.rcx)))
+        203u32 => .Some(ret_i32(write_pair_i32(a.rdx, a.r8, Winsqlite3Host.status32(false, 0u64, a.i32_arg(0u64), a.i32_arg(3u64)))))
+        204u32 => .Some(ret_i32(write_pair_i64(a.rdx, a.r8, Winsqlite3Host.status64(false, 0u64, a.i32_arg(0u64), a.i32_arg(3u64)))))
+        205u32 => .Some(ret_i32(sqlite3_step_fn(a.rcx)))
+        206u32 => .Some(ret_i32(host_ptr_i32(.StmtBusy, a.rcx, 0i32)))
+        207u32 => .Some(ret_i32(host_ptr_i32_i32(.StmtExplain, a.rcx, a.i32_arg(1u64), SQLITE_ERROR)))
+        208u32 => .Some(ret_i32(host_ptr_i32(.StmtIsExplain, a.rcx, 0i32)))
+        209u32 => .Some(ret_i32(host_ptr_i32(.StmtReadonly, a.rcx, 0i32)))
+        210u32 => .Some(ret_i32(match Winsqlite3Host.op_ptr_i32_i32_i32(.StmtStatus, a.rcx, a.i32_arg(1u64), a.i32_arg(2u64)) { .Handled(v) => v, .Unavailable => 0i32 }))
+        222u32 => .Some(ret_i32(sqlite3_strglob_fn(a.rcx, a.rdx)))
+        223u32 => .Some(ret_i32(sqlite3_stricmp_fn(a.rcx, a.rdx)))
+        224u32 => .Some(ret_i32(sqlite3_strlike_fn(a.rcx, a.rdx, a.u32_arg(2u64))))
+        225u32 => .Some(ret_i32(sqlite3_strnicmp_fn(a.rcx, a.rdx, a.i32_arg(2u64))))
+        226u32 => .Some(ret_i32(sqlite3_system_errno_fn(a.rcx)))
+        227u32 => .Some(ret_i32(sqlite3_table_column_metadata_fn(a.rcx, a.rdx, a.r8, a.r9, a.arg(4u64), a.arg(5u64), a.arg(6u64), a.arg(7u64), a.arg(8u64))))
+        229u32 => {
+            sqlite3_thread_cleanup_fn()
+            .Some(ret_void())
+        }
+        230u32 => .Some(ret_i32(sqlite3_threadsafe_fn()))
+        231u32 => .Some(ret_i32(host_ptr_i32(.TotalChanges, a.rcx, 0i32)))
+        232u32 => .Some(ret_i64(sqlite3_total_changes64_fn(a.rcx)))
+        _ => .None
+    }
+}
+
+priv fn dispatch_stateless_band_3(
+    id: u32,
+    a: Win64Args,
+) -> Option<DispatchResult> needs { port_guest_mem.GuestMemSys, Winsqlite3Host } {
+    match id {
+        235u32 => .Some(ret_i32(host_ptr_ptr_i32(.TransferBindings, a.rcx, a.rdx, SQLITE_ERROR)))
+        236u32 => .Some(ret_i32(host_ptr_ptr_i32(.TxnState, a.rcx, a.rdx, -1i32)))
+        238u32 => .Some(ret_i32(match Winsqlite3Host.uri_boolean(a.rcx, a.rdx, a.i32_arg(2u64)) { .Handled(v) => v, .Unavailable => a.i32_arg(2u64) }))
+        239u32 => .Some(ret_i64(match Winsqlite3Host.uri_int64(a.rcx, a.rdx, a.i64_arg(2u64)) { .Handled(v) => v, .Unavailable => a.i64_arg(2u64) }))
+        240u32 => .Some(ret_u64(host_ptr_i32_ptr(.UriKey, a.rcx, a.i32_arg(1u64))))
+        241u32 => .Some(ret_u64(host_ptr_ptr_ptr(.UriParameter, a.rcx, a.rdx)))
+        243u32 => .Some(ret_u64(host_ptr_ptr(.ValueBlob, a.rcx)))
+        244u32 => .Some(ret_i32(host_ptr_i32(.ValueBytes, a.rcx, 0i32)))
+        245u32 => .Some(ret_i32(host_ptr_i32(.ValueBytes16, a.rcx, 0i32)))
+        246u32 => .Some(ret_f64_bits(sqlite3_value_double_fn(a.rcx)))
+        247u32 => .Some(ret_u64(host_ptr_ptr(.ValueDup, a.rcx)))
+        248u32 => .Some(ret_i32(host_ptr_i32(.ValueEncoding, a.rcx, SQLITE_UTF8)))
+        249u32 => {
+            host_ptr_void(.ValueFree, a.rcx)
+            .Some(ret_void())
+        }
+        250u32 => .Some(ret_i32(host_ptr_i32(.ValueFromBind, a.rcx, 0i32)))
+        251u32 => .Some(ret_i32(host_ptr_i32(.ValueInt, a.rcx, 0i32)))
+        252u32 => .Some(ret_i64(host_ptr_i64(.ValueInt64, a.rcx, 0i64)))
+        253u32 => .Some(ret_i32(host_ptr_i32(.ValueNochange, a.rcx, 0i32)))
+        254u32 => .Some(ret_i32(host_ptr_i32(.ValueNumericType, a.rcx, SQLITE_NULL)))
+        256u32 => .Some(ret_u32(match Winsqlite3Host.op_ptr_u32_subtype(a.rcx) { .Handled(v) => v, .Unavailable => 0u32 }))
+        257u32 => .Some(ret_u64(host_ptr_ptr(.ValueText, a.rcx)))
+        258u32 => .Some(ret_u64(host_ptr_ptr(.ValueText16, a.rcx)))
+        259u32 => .Some(ret_u64(host_ptr_ptr(.ValueText16Be, a.rcx)))
+        260u32 => .Some(ret_u64(host_ptr_ptr(.ValueText16Le, a.rcx)))
+        261u32 => .Some(ret_i32(host_ptr_i32(.ValueType, a.rcx, SQLITE_NULL)))
+        276u32 => .Some(ret_i32(host_ptr_i32_i32(.WalAutocheckpoint, a.rcx, a.i32_arg(1u64), SQLITE_ERROR)))
+        277u32 => .Some(ret_i32(host_ptr_ptr_i32(.WalCheckpoint, a.rcx, a.rdx, SQLITE_ERROR)))
+        278u32 => .Some(ret_i32(write_pair_i32(a.r9, a.arg(4u64), Winsqlite3Host.wal_checkpoint_v2(a.rcx, a.rdx, a.i32_arg(2u64)))))
+        280u32 => .Some(ret_i32(sqlite3_win32_is_nt_fn()))
+        286u32 => {
+            sqlite3_win32_sleep_fn(a.u32_arg(0u64))
+            .Some(ret_void())
+        }
+        291u32 => {
+            sqlite3_win32_write_debug_fn(a.rcx, a.i32_arg(1u64))
+            .Some(ret_void())
+        }
+        _ => .None
+    }
+}
+
+priv fn dispatch_stateless_id(
+    id: u32,
+    a: Win64Args,
+) -> Option<DispatchResult> needs { port_guest_mem.GuestMemSys, Winsqlite3Host } {
+    if id <= 59u32 { return dispatch_stateless_band_0(id, a) }
+    if id <= 141u32 { return dispatch_stateless_band_1(id, a) }
+    if id <= 232u32 { return dispatch_stateless_band_2(id, a) }
+    if id <= 291u32 { return dispatch_stateless_band_3(id, a) }
+    .None
+}
+
+priv fn is_stateless_band_0(id: u32) -> bool {
+    match id {
+        0u32 | 1u32 | 4u32 | 5u32 | 6u32 | 7u32 | 8u32 | 11u32 | 12u32 | 13u32 => true
+        14u32 | 15u32 | 16u32 | 17u32 | 22u32 | 23u32 | 24u32 | 25u32 | 26u32 | 27u32 => true
+        28u32 | 29u32 | 30u32 | 34u32 | 35u32 | 36u32 | 41u32 | 42u32 | 43u32 | 44u32 => true
+        45u32 | 46u32 | 47u32 | 48u32 | 49u32 | 50u32 | 51u32 | 52u32 | 53u32 | 54u32 => true
+        55u32 | 56u32 | 57u32 | 58u32 | 59u32 => true
+        _ => false
+    }
+}
+
+priv fn is_stateless_band_1(id: u32) -> bool {
+    match id {
+        60u32 | 61u32 | 63u32 | 64u32 | 65u32 | 67u32 | 68u32 | 72u32 | 79u32 | 81u32 => true
+        82u32 | 83u32 | 84u32 | 85u32 | 86u32 | 87u32 | 88u32 | 89u32 | 90u32 | 94u32 => true
+        95u32 | 99u32 | 103u32 | 105u32 | 107u32 | 108u32 | 109u32 | 110u32 | 112u32 | 113u32 => true
+        114u32 | 115u32 | 118u32 | 121u32 | 122u32 | 123u32 | 124u32 | 125u32 | 126u32 | 128u32 => true
+        129u32 | 134u32 | 139u32 | 140u32 | 141u32 => true
+        _ => false
+    }
+}
+
+priv fn is_stateless_band_2(id: u32) -> bool {
+    match id {
+        142u32 | 143u32 | 144u32 | 148u32 | 149u32 | 150u32 | 159u32 | 162u32 | 163u32 | 167u32 => true
+        170u32 | 171u32 | 172u32 | 173u32 | 174u32 | 175u32 | 177u32 | 183u32 | 184u32 | 185u32 => true
+        189u32 | 191u32 | 193u32 | 194u32 | 195u32 | 197u32 | 202u32 | 203u32 | 204u32 | 205u32 => true
+        206u32 | 207u32 | 208u32 | 209u32 | 210u32 | 222u32 | 223u32 | 224u32 | 225u32 | 226u32 => true
+        227u32 | 229u32 | 230u32 | 231u32 | 232u32 => true
+        _ => false
+    }
+}
+
+priv fn is_stateless_band_3(id: u32) -> bool {
+    match id {
+        235u32 | 236u32 | 238u32 | 239u32 | 240u32 | 241u32 | 243u32 | 244u32 | 245u32 | 246u32 => true
+        247u32 | 248u32 | 249u32 | 250u32 | 251u32 | 252u32 | 253u32 | 254u32 | 256u32 | 257u32 => true
+        258u32 | 259u32 | 260u32 | 261u32 | 276u32 | 277u32 | 278u32 | 280u32 | 286u32 | 291u32 => true
+        _ => false
+    }
+}
+
+priv fn is_stateless_export_id(id: u32) -> bool {
+    if id <= 59u32 { return is_stateless_band_0(id) }
+    if id <= 141u32 { return is_stateless_band_1(id) }
+    if id <= 232u32 { return is_stateless_band_2(id) }
+    if id <= 291u32 { return is_stateless_band_3(id) }
+    false
+}

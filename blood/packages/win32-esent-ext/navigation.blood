@@ -177,6 +177,23 @@ pub fn nav_update(
         .Ok(e) => e
         .Err(e) => return e
     }
+    let rc = nav_update_body(mut st, sid, tid, out, cap, actual, ev)
+    if rc == JET_ERR_SUCCESS {
+        callback_after(mut st, ev)
+        callback_finish(mut st, ev)
+    }
+    rc
+}
+
+priv fn nav_update_body(
+    mut st: EsentExtState,
+    sid: u64,
+    tid: u64,
+    out: u64,
+    cap: u32,
+    actual: u64,
+    ev: CallbackEvent,
+) -> i32 needs { port_guest_mem.GuestMemSys } {
     let taken = match take_table_ro(mut st, sid, tid) {
         .Ok(t) => t
         .Err(e) => {
@@ -276,8 +293,53 @@ pub fn nav_update(
         st.cursors.insert(tid, move c)
     }
     let _ = copy_key(bookmark.view_of(), out, cap, actual)
-    callback_after(mut st, ev)
-    callback_finish(mut st, ev)
+    JET_ERR_SUCCESS
+}
+
+priv fn nav_delete_body(
+    mut st: EsentExtState,
+    sid: u64,
+    tid: u64,
+    ev: CallbackEvent,
+) -> i32 {
+    let taken = match take_table_ro(mut st, sid, tid) {
+        .Ok(t) => t
+        .Err(e) => {
+            callback_finish(mut st, ev)
+            return e
+        }
+    }
+    let (confirm_err, ro, pos_opt): (Option<i32>, bool, Option<u32>) = if st.cursors.get_view(tid) is .Some(c) {
+        let ce: Option<i32> = match callback_confirm(c, ev) { .Ok(_) => .None, .Err(e) => .Some(e) }
+        (ce, c.read_only, c.pos)
+    } else {
+        (.Some(JET_ERR_INVALID_TABLE_ID), false, .None)
+    }
+    if confirm_err is .Some(e) {
+        put_table(mut st, move taken)
+        callback_finish(mut st, ev)
+        return e
+    }
+    if ro {
+        put_table(mut st, move taken)
+        callback_finish(mut st, ev)
+        return JET_ERR_PERMISSION_DENIED
+    }
+    let .Some(row_id) = pos_opt else {
+        put_table(mut st, move taken)
+        callback_finish(mut st, ev)
+        return JET_ERR_NO_CURRENT_RECORD
+    }
+    let has_row = taken.table.records.contains(row_id)
+    put_table(mut st, move taken)
+    if !has_row {
+        callback_finish(mut st, ev)
+        return JET_ERR_NO_CURRENT_RECORD
+    }
+    if remove_row(mut st, sid, tid, row_id) is .Err(e) {
+        callback_finish(mut st, ev)
+        return e
+    }
     JET_ERR_SUCCESS
 }
 
@@ -326,47 +388,12 @@ pub fn nav_delete(mut st: EsentExtState, sid: u64, tid: u64) -> i32 needs { Esen
         .Ok(e) => e
         .Err(e) => return e
     }
-    let taken = match take_table_ro(mut st, sid, tid) {
-        .Ok(t) => t
-        .Err(e) => {
-            callback_finish(mut st, ev)
-            return e
-        }
-    }
-    let (confirm_err, ro, pos_opt): (Option<i32>, bool, Option<u32>) = if st.cursors.get_view(tid) is .Some(c) {
-        let ce: Option<i32> = match callback_confirm(c, ev) { .Ok(_) => .None, .Err(e) => .Some(e) }
-        (ce, c.read_only, c.pos)
-    } else {
-        (.Some(JET_ERR_INVALID_TABLE_ID), false, .None)
-    }
-    if confirm_err is .Some(e) {
-        put_table(mut st, move taken)
+    let rc = nav_delete_body(mut st, sid, tid, ev)
+    if rc == JET_ERR_SUCCESS {
+        callback_after(mut st, ev)
         callback_finish(mut st, ev)
-        return e
     }
-    if ro {
-        put_table(mut st, move taken)
-        callback_finish(mut st, ev)
-        return JET_ERR_PERMISSION_DENIED
-    }
-    let .Some(row_id) = pos_opt else {
-        put_table(mut st, move taken)
-        callback_finish(mut st, ev)
-        return JET_ERR_NO_CURRENT_RECORD
-    }
-    let has_row = taken.table.records.contains(row_id)
-    put_table(mut st, move taken)
-    if !has_row {
-        callback_finish(mut st, ev)
-        return JET_ERR_NO_CURRENT_RECORD
-    }
-    if remove_row(mut st, sid, tid, row_id) is .Err(e) {
-        callback_finish(mut st, ev)
-        return e
-    }
-    callback_after(mut st, ev)
-    callback_finish(mut st, ev)
-    JET_ERR_SUCCESS
+    rc
 }
 
 pub fn nav_move_cursor(mut st: EsentExtState, sid: u64, tid: u64, delta: i32, flags: u32) -> i32 {

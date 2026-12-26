@@ -1,0 +1,858 @@
+// SPDX-License-Identifier: LGPL-2.1-or-later
+// Export inventory: Wine 11.23 and Wine 12.0-rc2, dlls/esent/esent.spec
+// (Wine project authors, LGPL-2.1-or-later). Wine only declares stub names
+// for ESE. The in-memory implementations below follow Microsoft's ESE API
+// reference and Extensible-Storage-Engine/dev/ese/published/inc/jethdr.w (MIT).
+// Ported from crates/win32-rt/src/misc/esent.rs and submodules.
+// See THIRD_PARTY_NOTICES.md and LICENSE-LGPL-2.1.
+
+/// Unlocked lease-based status-callback entry points (`JetBackup*`,
+/// `JetRestore*`, `JetExternalRestore*`, `JetCompact*`) for `win32_esent_ext`.
+/// Releases `EsentExtStateLease` across every `JET_PFNSTATUS` callback so
+/// guest callbacks (e.g. `JetStopBackupInstance`) can re-enter without `BUSY`.
+namespace win32_esent_ext
+
+priv fn ese_take_live() -> Option<EsentExtState> needs { EsentExtStateLease } {
+    let .Some(st) = EsentExtStateLease.take() else { return .None }
+    if st.destroyed {
+        EsentExtStateLease.put(move st)
+        return .None
+    }
+    .Some(move st)
+}
+
+priv fn ese_handled(code: i32) -> EsentExtUnlockedResult {
+    .Handled(i32_to_rax(code))
+}
+
+/// Invoke `JET_PFNSTATUS` with `EsentExtStateLease` released across the guest
+/// call. Returns `.None` only if the lease cannot be re-acquired while staging
+/// or freeing `JET_SNPROG`.
+priv fn invoke_status_unlocked(
+    pfn: u64,
+    sesid: u64,
+    snp: u32,
+    snt: u32,
+    prog_opt: Option<JetSnprog>,
+) -> Option<i32> needs { port_guest_mem.GuestMemSys, EsentExtHost, EsentExtStateLease } {
+    if pfn == 0u64 { return .Some(JET_ERR_SUCCESS) }
+    if !valid_callback(pfn) { return .Some(JET_ERR_INVALID_PARAMETER) }
+    let pv = if prog_opt is .Some(prog) {
+        let buf: Vec<u8> = Vec.with_capacity(12u64)
+        buf.push_u32_le(prog.cb_struct)
+        buf.push_u32_le(prog.cunit_done)
+        buf.push_u32_le(prog.cunit_total)
+        let .Some(st) = ese_take_live() else { return .None }
+        let staged = stage_temp_bytes(mut st, buf.view_of())
+        EsentExtStateLease.put(move st)
+        let .Some(addr) = staged else { return .Some(JET_ERR_OUT_OF_MEMORY) }
+        addr
+    } else {
+        0u64
+    }
+    let res = EsentExtHost.call_guest8(
+        pfn,
+        sesid,
+        snp.to_u64(),
+        snt.to_u64(),
+        pv,
+        0u64,
+        0u64,
+        0u64,
+        0u64,
+    )
+    if pv != 0u64 {
+        if EsentExtStateLease.take() is .Some(st) {
+            free_temp_va(mut st, pv)
+            EsentExtStateLease.put(move st)
+        }
+    }
+    .Some(if res is .Some(raw) { low_i32(raw) } else { JET_ERR_CALLBACK_FAILED })
+}
+
+priv fn finish_backup_unlocked(
+    inst_id: u64,
+    pfn_status: u64,
+    err: i32,
+) -> EsentExtUnlockedResult needs { port_guest_mem.GuestMemSys, EsentExtHost, EsentExtStateLease } {
+    if EsentExtStateLease.take() is .Some(st) {
+        if st.instances.remove(inst_id) is .Some(inst) {
+            inst.backup_active = false
+            inst.backup_abort = false
+            st.instances.insert(inst_id, move inst)
+        }
+        EsentExtStateLease.put(move st)
+    }
+    let snt = if err >= 0i32 { JET_SNT_COMPLETE } else { JET_SNT_FAIL }
+    let _ = invoke_status_unlocked(pfn_status, JET_SESID_NIL, JET_SNP_BACKUP, snt, .None)
+    ese_handled(err)
+}
+
+priv fn fail_status_unlocked(
+    pfn: u64,
+    sesid: u64,
+    snp: u32,
+    err: i32,
+) -> EsentExtUnlockedResult needs { port_guest_mem.GuestMemSys, EsentExtHost, EsentExtStateLease } {
+    let _ = invoke_status_unlocked(pfn, sesid, snp, JET_SNT_FAIL, .None)
+    ese_handled(err)
+}
+
+priv fn check_backup_aborted_unlocked(inst_id: u64) -> Option<bool> needs { EsentExtStateLease } {
+    let .Some(st) = ese_take_live() else { return .None }
+    let aborted = is_backup_aborted(st, inst_id)
+    EsentExtStateLease.put(move st)
+    .Some(aborted)
+}
+
+priv fn backup_instance_unlocked(
+    instance: u64,
+    sz_backup_path: u64,
+    grbit: u32,
+    pfn_status: u64,
+    wide: bool,
+) -> EsentExtUnlockedResult needs { port_guest_mem.GuestMemSys, EsentExtHost, EsentExtStateLease } {
+    if pfn_status == 0u64 { return .Fallback }
+    let .Some(st0) = EsentExtStateLease.take() else { return .StateUnavailable }
+    if st0.destroyed {
+        EsentExtStateLease.put(move st0)
+        return .Fallback
+    }
+    let valid_mask = BAK_BIT_INCREMENTAL | BAK_BIT_ATOMIC
+    if (grbit & bitnot_u32(valid_mask)) != 0u32 || (grbit & valid_mask) == valid_mask {
+        EsentExtStateLease.put(move st0)
+        return ese_handled(JET_ERR_INVALID_GRBIT)
+    }
+    if (grbit & BAK_BIT_INCREMENTAL) != 0u32 {
+        EsentExtStateLease.put(move st0)
+        return ese_handled(JET_ERR_FEATURE_NOT_AVAILABLE)
+    }
+    if !valid_callback(pfn_status) {
+        EsentExtStateLease.put(move st0)
+        return ese_handled(JET_ERR_INVALID_PARAMETER)
+    }
+    let backup_win = match db_filename(sz_backup_path, wide) {
+        .Ok(p) => p
+        .Err(e) => { EsentExtStateLease.put(move st0); return ese_handled(e) }
+    }
+    let backup_root = match resolve_guest_path(backup_win) {
+        .Ok(p) => p
+        .Err(e) => { EsentExtStateLease.put(move st0); return ese_handled(e) }
+    }
+    let atomic = (grbit & BAK_BIT_ATOMIC) != 0u32
+    let .Some(inst_id) = resolve_instance(st0, instance) else {
+        EsentExtStateLease.put(move st0)
+        return ese_handled(JET_ERR_INVALID_INSTANCE)
+    }
+    let create_dir = (get_param_num(st0, inst_id, JET_PARAM_CREATE_PATH_IF_NOT_EXIST) ?? 1u64) != 0u64
+    let base_name = instance_base_name(st0, inst_id)
+    let .Some(inst) = st0.instances.remove(inst_id) else {
+        EsentExtStateLease.put(move st0)
+        return ese_handled(JET_ERR_INVALID_INSTANCE)
+    }
+    if !inst.initialized {
+        st0.instances.insert(inst_id, move inst)
+        EsentExtStateLease.put(move st0)
+        return ese_handled(JET_ERR_NOT_INITIALIZED)
+    }
+    if inst.frozen_by_snapshot.is_some() {
+        st0.instances.insert(inst_id, move inst)
+        EsentExtStateLease.put(move st0)
+        return ese_handled(JET_ERR_OS_SNAPSHOT_NOT_ALLOWED)
+    }
+    if inst.backup_active || inst.ext_backup.is_some() {
+        st0.instances.insert(inst_id, move inst)
+        EsentExtStateLease.put(move st0)
+        return ese_handled(JET_ERR_BACKUP_IN_PROGRESS)
+    }
+    let sig = inst.signature
+    let gen_low = inst.log_gen_low
+    let gen_high = inst.log_gen_high
+    let cat_id = inst.cat_id
+    inst.backup_active = true
+    inst.backup_abort = false
+    st0.instances.insert(inst_id, move inst)
+    let db_snapshots: Vec<DbSnapPair> = []
+    if st0.catalog_pool.get_view(cat_id) is .Some(slot) {
+        let dvs = slot.dbs.values_view()
+        for i in 0u64..dvs.len() {
+            if dvs[i].attached {
+                db_snapshots.push(DbSnapPair { orig_path: dvs[i].path.clone(), db: clone_database(dvs[i]) })
+            }
+        }
+    }
+    EsentExtStateLease.put(move st0)
+    db_snapshots.sort_by { a, b => std.text.cmp(ascii_upper(a.orig_path), ascii_upper(b.orig_path)) }
+
+    let .Some(rc0) = invoke_status_unlocked(pfn_status, JET_SESID_NIL, JET_SNP_BACKUP, JET_SNT_BEGIN, .None) else {
+        return .StateUnavailable
+    }
+    if rc0 < 0i32 { return finish_backup_unlocked(inst_id, pfn_status, rc0) }
+
+    let clean_target = trim_trailing_seps(backup_root)
+    if clean_target.is_empty() {
+        return finish_backup_unlocked(inst_id, pfn_status, JET_ERR_INVALID_PATH)
+    }
+    if EsentExtHost.vfs_is_protected(clean_target) {
+        return finish_backup_unlocked(inst_id, pfn_status, JET_ERR_FILE_ACCESS_DENIED)
+    }
+
+    let write_dir = clean_target.clone()
+    let stage_dir_opt: Option<str> = .None
+    let prev_dir_opt: Option<str> = .None
+    if atomic {
+        let st_kind = EsentExtHost.vfs_stat(clean_target)
+        if st_kind == .File || st_kind == .Error {
+            return finish_backup_unlocked(inst_id, pfn_status, JET_ERR_INVALID_PATH)
+        }
+        if st_kind == .Missing && !create_dir {
+            return finish_backup_unlocked(inst_id, pfn_status, JET_ERR_NO_BACKUP_DIRECTORY)
+        }
+        if st_kind == .Unmapped {
+            return finish_backup_unlocked(inst_id, pfn_status, JET_ERR_INVALID_FILENAME)
+        }
+        let .Some(parent) = win_parent(clean_target) else {
+            return finish_backup_unlocked(inst_id, pfn_status, JET_ERR_INVALID_PATH)
+        }
+        if EsentExtHost.vfs_is_protected(parent) {
+            return finish_backup_unlocked(inst_id, pfn_status, JET_ERR_FILE_ACCESS_DENIED)
+        }
+        if ensure_backup_dir(parent, create_dir) is .Err(e) {
+            return finish_backup_unlocked(inst_id, pfn_status, e)
+        }
+        let .Some(sts) = ese_take_live() else { return .StateUnavailable }
+        let seq = sts.next_stage_seq
+        sts.next_stage_seq = next_nonzero_u64(seq)
+        EsentExtStateLease.put(move sts)
+        let pid = EsentExtHost.process_id()
+        let stage_dir = join_win_path(parent, ".ese_atomic_stage_${pid}_${seq}")
+        let prev_dir = join_win_path(parent, ".ese_atomic_prev_${pid}_${seq}")
+        if EsentExtHost.vfs_is_protected(stage_dir) || EsentExtHost.vfs_is_protected(prev_dir) {
+            return finish_backup_unlocked(inst_id, pfn_status, JET_ERR_FILE_ACCESS_DENIED)
+        }
+        if ensure_backup_dir(stage_dir, true) is .Err(_) {
+            return finish_backup_unlocked(inst_id, pfn_status, JET_ERR_MAKE_BACKUP_DIRECTORY_FAIL)
+        }
+        write_dir = stage_dir.clone()
+        stage_dir_opt = .Some(stage_dir)
+        prev_dir_opt = .Some(prev_dir)
+    } else {
+        if ensure_backup_dir(clean_target, create_dir) is .Err(e) {
+            return finish_backup_unlocked(inst_id, pfn_status, e)
+        }
+        match dir_is_empty(clean_target) {
+            .Ok(true) => {}
+            .Ok(false) => return finish_backup_unlocked(inst_id, pfn_status, JET_ERR_BACKUP_DIRECTORY_NOT_EMPTY)
+            .Err(e) => return finish_backup_unlocked(inst_id, pfn_status, e)
+        }
+    }
+
+    let written_files: Vec<str> = []
+    let total_steps = sat_add_u32(db_snapshots.len().to_u32(), 1u32)
+    let manifest_entries: Vec<BackupManifestEntry> = []
+    let used_names: Set<str> = Set.new()
+    for i in 0u64..db_snapshots.len() {
+        let .Some(aborted0) = check_backup_aborted_unlocked(inst_id) else {
+            cleanup_backup_outputs(stage_dir_opt, written_files.view_of())
+            return .StateUnavailable
+        }
+        if aborted0 {
+            cleanup_backup_outputs(stage_dir_opt, written_files.view_of())
+            return finish_backup_unlocked(inst_id, pfn_status, JET_ERR_BACKUP_ABORT_BY_SERVER)
+        }
+        let orig_path = db_snapshots[i].orig_path
+        let base = win_basename(orig_path)
+        let rel = if used_names.insert(ascii_lower(base)) {
+            base
+        } else {
+            "${i}_${base}"
+        }
+        let .Some(ste) = ese_take_live() else {
+            cleanup_backup_outputs(stage_dir_opt, written_files.view_of())
+            return .StateUnavailable
+        }
+        let encoded = encode_database(db_snapshots[i].db, ste.table_autoinc)
+        EsentExtStateLease.put(move ste)
+        let out_file = join_win_path(write_dir, rel)
+        if write_guest_file(out_file, encoded.view_of()) is .Err(e) {
+            cleanup_backup_outputs(stage_dir_opt, written_files.view_of())
+            return finish_backup_unlocked(inst_id, pfn_status, e)
+        }
+        written_files.push(out_file)
+        let read_p = max_u32(min_u32(db_snapshots[i].db.space.reserved_count, 8u32), 1u32)
+        if ese_take_live() is .Some(strd) {
+            stats_record_read(mut strd, read_p)
+            EsentExtStateLease.put(move strd)
+        } else {
+            cleanup_backup_outputs(stage_dir_opt, written_files.view_of())
+            return .StateUnavailable
+        }
+        manifest_entries.push(BackupManifestEntry { orig_win_path: orig_path.clone(), rel_filename: rel })
+        let prog = JetSnprog { cb_struct: 12u32, cunit_done: i.to_u32() + 1u32, cunit_total: total_steps }
+        let .Some(rcp) = invoke_status_unlocked(pfn_status, JET_SESID_NIL, JET_SNP_BACKUP, JET_SNT_PROGRESS, .Some(prog)) else {
+            cleanup_backup_outputs(stage_dir_opt, written_files.view_of())
+            return .StateUnavailable
+        }
+        if rcp < 0i32 {
+            cleanup_backup_outputs(stage_dir_opt, written_files.view_of())
+            return finish_backup_unlocked(inst_id, pfn_status, rcp)
+        }
+        let .Some(aborted1) = check_backup_aborted_unlocked(inst_id) else {
+            cleanup_backup_outputs(stage_dir_opt, written_files.view_of())
+            return .StateUnavailable
+        }
+        if aborted1 {
+            cleanup_backup_outputs(stage_dir_opt, written_files.view_of())
+            return finish_backup_unlocked(inst_id, pfn_status, JET_ERR_BACKUP_ABORT_BY_SERVER)
+        }
+    }
+
+    let manifest = BackupManifest {
+        gen_low,
+        gen_high,
+        base_name,
+        signature: sig,
+        databases: move manifest_entries,
+    }
+    let mbytes = encode_manifest(manifest)
+    let mfile = join_win_path(write_dir, MANIFEST_FILE)
+    if write_guest_file(mfile, mbytes.view_of()) is .Err(e) {
+        cleanup_backup_outputs(stage_dir_opt, written_files.view_of())
+        return finish_backup_unlocked(inst_id, pfn_status, e)
+    }
+    written_files.push(mfile)
+    let prog_end = JetSnprog { cb_struct: 12u32, cunit_done: total_steps, cunit_total: total_steps }
+    let .Some(rce) = invoke_status_unlocked(pfn_status, JET_SESID_NIL, JET_SNP_BACKUP, JET_SNT_PROGRESS, .Some(prog_end)) else {
+        cleanup_backup_outputs(stage_dir_opt, written_files.view_of())
+        return .StateUnavailable
+    }
+    if rce < 0i32 {
+        cleanup_backup_outputs(stage_dir_opt, written_files.view_of())
+        return finish_backup_unlocked(inst_id, pfn_status, rce)
+    }
+    let .Some(aborted2) = check_backup_aborted_unlocked(inst_id) else {
+        cleanup_backup_outputs(stage_dir_opt, written_files.view_of())
+        return .StateUnavailable
+    }
+    if aborted2 {
+        cleanup_backup_outputs(stage_dir_opt, written_files.view_of())
+        return finish_backup_unlocked(inst_id, pfn_status, JET_ERR_BACKUP_ABORT_BY_SERVER)
+    }
+
+    if stage_dir_opt is .Some(stage_dir) {
+        let prev_dir = prev_dir_opt ?? ""
+        let cur_stat = EsentExtHost.vfs_stat(clean_target)
+        if cur_stat == .Dir || cur_stat == .File {
+            if EsentExtHost.vfs_rename(clean_target, prev_dir) != 0i32 {
+                let _ = EsentExtHost.vfs_remove_dir_all(stage_dir)
+                return finish_backup_unlocked(inst_id, pfn_status, JET_ERR_FILE_ACCESS_DENIED)
+            }
+            if EsentExtHost.vfs_rename(stage_dir, clean_target) != 0i32 {
+                let _ = EsentExtHost.vfs_rename(prev_dir, clean_target)
+                let _ = EsentExtHost.vfs_remove_dir_all(stage_dir)
+                return finish_backup_unlocked(inst_id, pfn_status, JET_ERR_FILE_ACCESS_DENIED)
+            }
+            let _ = EsentExtHost.vfs_remove_dir_all(prev_dir)
+        } else if EsentExtHost.vfs_rename(stage_dir, clean_target) != 0i32 {
+            let _ = EsentExtHost.vfs_remove_dir_all(stage_dir)
+            return finish_backup_unlocked(inst_id, pfn_status, JET_ERR_MAKE_BACKUP_DIRECTORY_FAIL)
+        }
+    }
+    finish_backup_unlocked(inst_id, pfn_status, JET_ERR_SUCCESS)
+}
+
+priv fn restore_instance_unlocked(
+    instance: u64,
+    allow_default_create: bool,
+    sz_source: u64,
+    sz_dest: u64,
+    pfn_status: u64,
+    wide: bool,
+) -> EsentExtUnlockedResult needs { port_guest_mem.GuestMemSys, EsentExtHost, EsentExtStateLease } {
+    if pfn_status == 0u64 { return .Fallback }
+    let .Some(st0) = EsentExtStateLease.take() else { return .StateUnavailable }
+    if st0.destroyed {
+        EsentExtStateLease.put(move st0)
+        return .Fallback
+    }
+    if !valid_callback(pfn_status) {
+        EsentExtStateLease.put(move st0)
+        return ese_handled(JET_ERR_INVALID_PARAMETER)
+    }
+    let src_win = match db_filename(sz_source, wide) {
+        .Ok(p) => p
+        .Err(e) => { EsentExtStateLease.put(move st0); return ese_handled(e) }
+    }
+    let dest_win = match read_opt_path(sz_dest, wide) {
+        .Ok(p) => p
+        .Err(e) => { EsentExtStateLease.put(move st0); return ese_handled(e) }
+    }
+    let src_root = match resolve_guest_path(src_win) {
+        .Ok(p) => p
+        .Err(e) => { EsentExtStateLease.put(move st0); return ese_handled(e) }
+    }
+    if EsentExtHost.vfs_stat(src_root) != .Dir {
+        EsentExtStateLease.put(move st0)
+        return ese_handled(JET_ERR_FILE_NOT_FOUND)
+    }
+    let dest_root_opt: Option<str> = if dest_win is .Some(d) {
+        let dr = match resolve_guest_path(d) {
+            .Ok(p) => p
+            .Err(e) => { EsentExtStateLease.put(move st0); return ese_handled(e) }
+        }
+        if ensure_backup_dir(dr, true) is .Err(e) {
+            EsentExtStateLease.put(move st0)
+            return ese_handled(e)
+        }
+        .Some(dr)
+    } else { .None }
+
+    let inst_id = if resolve_instance(st0, instance) is .Some(existing) {
+        existing
+    } else if allow_default_create && (instance == 0u64 || instance == JET_INSTANCE_NIL) {
+        alloc_instance(mut st0, "default", "default")
+    } else {
+        EsentExtStateLease.put(move st0)
+        return ese_handled(JET_ERR_INVALID_INSTANCE)
+    }
+    if st0.instances.get_view(inst_id) is .Some(inst) {
+        if inst.initialized {
+            EsentExtStateLease.put(move st0)
+            return ese_handled(JET_ERR_ALREADY_INITIALIZED)
+        }
+    } else {
+        EsentExtStateLease.put(move st0)
+        return ese_handled(JET_ERR_INVALID_INSTANCE)
+    }
+    EsentExtStateLease.put(move st0)
+
+    let mraw = match read_guest_file(join_win_path(src_root, MANIFEST_FILE)) {
+        .Ok(b) => b
+        .Err(e) => return ese_handled(e)
+    }
+    let manifest = match decode_manifest(mraw.view_of()) {
+        .Ok(m) => m
+        .Err(e) => return ese_handled(e)
+    }
+
+    let .Some(rc0) = invoke_status_unlocked(pfn_status, JET_SESID_NIL, JET_SNP_RESTORE, JET_SNT_BEGIN, .None) else {
+        return .StateUnavailable
+    }
+    if rc0 < 0i32 { return fail_status_unlocked(pfn_status, JET_SESID_NIL, JET_SNP_RESTORE, rc0) }
+
+    let total = max_u32(manifest.databases.len().to_u32(), 1u32)
+    let validated: Vec<ValidatedRestoreFile> = []
+    for i in 0u64..manifest.databases.len() {
+        let orig_path = manifest.databases[i].orig_win_path
+        let rel_name = manifest.databases[i].rel_filename
+        if !is_safe_rel_filename(rel_name) {
+            return fail_status_unlocked(pfn_status, JET_SESID_NIL, JET_SNP_RESTORE, JET_ERR_INVALID_BACKUP)
+        }
+        let raw = match read_guest_file(join_win_path(src_root, rel_name)) {
+            .Ok(b) => b
+            .Err(e) => return fail_status_unlocked(pfn_status, JET_SESID_NIL, JET_SNP_RESTORE, e)
+        }
+        let target_win = if dest_win is .Some(d) {
+            join_win_path(d, win_basename(orig_path))
+        } else { orig_path.clone() }
+        if decode_database(raw.view_of(), target_win, 1u64) is .Err(e) {
+            return fail_status_unlocked(pfn_status, JET_SESID_NIL, JET_SNP_RESTORE, e)
+        }
+        let out_win: Option<str> = if dest_root_opt is .Some(dr) {
+            .Some(join_win_path(dr, win_basename(orig_path)))
+        } else if EsentExtHost.vfs_is_mapped(target_win) {
+            .Some(target_win.clone())
+        } else { .None }
+        validated.push(ValidatedRestoreFile { target_win, out_win, raw: move raw })
+        let prog = JetSnprog { cb_struct: 12u32, cunit_done: i.to_u32() + 1u32, cunit_total: total }
+        let .Some(rcp) = invoke_status_unlocked(pfn_status, JET_SESID_NIL, JET_SNP_RESTORE, JET_SNT_PROGRESS, .Some(prog)) else {
+            return .StateUnavailable
+        }
+        if rcp < 0i32 { return fail_status_unlocked(pfn_status, JET_SESID_NIL, JET_SNP_RESTORE, rcp) }
+    }
+
+    let .Some(stc) = ese_take_live() else { return .StateUnavailable }
+    let pre_err: Option<i32> = if stc.instances.get_view(inst_id) is .Some(inst) {
+        if inst.initialized { .Some(JET_ERR_ALREADY_INITIALIZED) } else { .None }
+    } else { .Some(JET_ERR_INVALID_INSTANCE) }
+    EsentExtStateLease.put(move stc)
+    if pre_err is .Some(e) {
+        return fail_status_unlocked(pfn_status, JET_SESID_NIL, JET_SNP_RESTORE, e)
+    }
+
+    for i in 0u64..validated.len() {
+        if validated[i].out_win is .Some(ow) {
+            if write_guest_file(ow, validated[i].raw.view_of()) is .Err(e) {
+                return fail_status_unlocked(pfn_status, JET_SESID_NIL, JET_SNP_RESTORE, e)
+            }
+        }
+    }
+
+    let .Some(st1) = ese_take_live() else { return .StateUnavailable }
+    let next_id = st1.next_tableid
+    let decoded_keys: Vec<str> = []
+    let decoded_dbs: Vec<DecodedDatabase> = []
+    for i in 0u64..validated.len() {
+        let tw = validated[i].target_win
+        match decode_database(validated[i].raw.view_of(), tw, next_id) {
+            .Ok(dec) => {
+                next_id = dec.next_identity
+                decoded_keys.push(ascii_upper(tw))
+                decoded_dbs.push(move dec)
+            }
+            .Err(e) => {
+                EsentExtStateLease.put(move st1)
+                return fail_status_unlocked(pfn_status, JET_SESID_NIL, JET_SNP_RESTORE, e)
+            }
+        }
+    }
+    let .Some(inst) = st1.instances.remove(inst_id) else {
+        EsentExtStateLease.put(move st1)
+        return fail_status_unlocked(pfn_status, JET_SESID_NIL, JET_SNP_RESTORE, JET_ERR_INVALID_INSTANCE)
+    }
+    if inst.initialized {
+        st1.instances.insert(inst_id, move inst)
+        EsentExtStateLease.put(move st1)
+        return fail_status_unlocked(pfn_status, JET_SESID_NIL, JET_SNP_RESTORE, JET_ERR_ALREADY_INITIALIZED)
+    }
+    inst.signature = manifest.signature
+    inst.log_gen_low = max_u32(manifest.gen_low, 1u32)
+    inst.log_gen_high = max_u32(manifest.gen_high, inst.log_gen_low)
+    st1.instances.insert(inst_id, move inst)
+    st1.next_tableid = next_id
+    let .Some(cat_id) = ensure_inst_cat_unique(mut st1, inst_id) else {
+        EsentExtStateLease.put(move st1)
+        return fail_status_unlocked(pfn_status, JET_SESID_NIL, JET_SNP_RESTORE, JET_ERR_INVALID_INSTANCE)
+    }
+    for i in 0u64..decoded_dbs.len() {
+        let k = decoded_keys[i]
+        let dec = decoded_dbs[i]
+        apply_decoded_autoincs(mut st1, dec.autoincs.view_of())
+        put_db_into_cat(mut st1, cat_id, k, clone_database(dec.db))
+    }
+    EsentExtStateLease.put(move st1)
+    let _ = invoke_status_unlocked(pfn_status, JET_SESID_NIL, JET_SNP_RESTORE, JET_SNT_COMPLETE, .None)
+    ese_handled(JET_ERR_SUCCESS)
+}
+
+priv fn external_restore_unlocked(
+    sz_ckpt: u64,
+    sz_log: u64,
+    rgrstmap: u64,
+    crstfilemap: i32,
+    sz_bak_log: u64,
+    gen_low: i32,
+    gen_high: i32,
+    plog_info: u64,
+    sz_target_inst: u64,
+    sz_target_log: u64,
+    sz_target_ckpt: u64,
+    pfn_status: u64,
+    wide: bool,
+) -> EsentExtUnlockedResult needs { port_guest_mem.GuestMemSys, EsentExtHost, EsentExtStateLease } {
+    if pfn_status == 0u64 { return .Fallback }
+    let .Some(st0) = EsentExtStateLease.take() else { return .StateUnavailable }
+    if st0.destroyed {
+        EsentExtStateLease.put(move st0)
+        return .Fallback
+    }
+    if crstfilemap < 0i32
+        || (crstfilemap > 0i32 && !valid_array(rgrstmap, 16u64, crstfilemap.cast_unsigned().to_u64(), false))
+        || !valid_callback(pfn_status)
+    {
+        EsentExtStateLease.put(move st0)
+        return ese_handled(JET_ERR_INVALID_PARAMETER)
+    }
+    let ckpt = match read_opt_path(sz_ckpt, wide) { .Ok(v) => v, .Err(e) => { EsentExtStateLease.put(move st0); return ese_handled(e) } }
+    let log = match read_opt_path(sz_log, wide) { .Ok(v) => v, .Err(e) => { EsentExtStateLease.put(move st0); return ese_handled(e) } }
+    let bak_log = match read_opt_path(sz_bak_log, wide) { .Ok(v) => v, .Err(e) => { EsentExtStateLease.put(move st0); return ese_handled(e) } }
+    let target_name = match read_opt_path(sz_target_inst, wide) { .Ok(v) => v, .Err(e) => { EsentExtStateLease.put(move st0); return ese_handled(e) } }
+    let target_log = match read_opt_path(sz_target_log, wide) { .Ok(v) => v, .Err(e) => { EsentExtStateLease.put(move st0); return ese_handled(e) } }
+    let target_ckpt = match read_opt_path(sz_target_ckpt, wide) { .Ok(v) => v, .Err(e) => { EsentExtStateLease.put(move st0); return ese_handled(e) } }
+
+    let has_log_range = if plog_info != 0u64 {
+        let min_cb: u32 = if wide { 20u32 } else { 16u32 }
+        if !valid_bytes(plog_info, min_cb.to_u64(), false) {
+            EsentExtStateLease.put(move st0)
+            return ese_handled(JET_ERR_INVALID_PARAMETER)
+        }
+        let cb_size = guest_rd_u32(plog_info) ?? 0u32
+        let lo = guest_rd_u32(plog_info + 4u64) ?? 0u32
+        let hi = guest_rd_u32(plog_info + 8u64) ?? 0u32
+        if cb_size < min_cb || lo > hi {
+            EsentExtStateLease.put(move st0)
+            return ese_handled(JET_ERR_INVALID_PARAMETER)
+        }
+        lo != 0u32 || hi != 0u32
+    } else {
+        if gen_low < 0i32 || gen_high < gen_low {
+            EsentExtStateLease.put(move st0)
+            return ese_handled(JET_ERR_INVALID_PARAMETER)
+        }
+        gen_low != 0i32 || gen_high != 0i32
+    }
+    if ckpt.is_some()
+        || log.is_some()
+        || bak_log.is_some()
+        || target_log.is_some()
+        || target_ckpt.is_some()
+        || has_log_range
+        || crstfilemap == 0i32
+    {
+        EsentExtStateLease.put(move st0)
+        return ese_handled(JET_ERR_FEATURE_NOT_AVAILABLE)
+    }
+    let n = crstfilemap.cast_unsigned().to_u64()
+    let pairs: Vec<RstMapPair> = []
+    for i in 0u64..n {
+        let p = rgrstmap + (i * 16u64)
+        let old_p = match db_filename(guest_rd_u64(p) ?? 0u64, wide) { .Ok(v) => v, .Err(e) => { EsentExtStateLease.put(move st0); return ese_handled(e) } }
+        let new_p = match db_filename(guest_rd_u64(p + 8u64) ?? 0u64, wide) { .Ok(v) => v, .Err(e) => { EsentExtStateLease.put(move st0); return ese_handled(e) } }
+        pairs.push(RstMapPair { old_p, new_p })
+    }
+    if find_instance_by_opt_name(st0, target_name) is .Some(tid0) {
+        if st0.instances.get_view(tid0) is .Some(inst) {
+            if inst.initialized {
+                EsentExtStateLease.put(move st0)
+                return ese_handled(JET_ERR_ALREADY_INITIALIZED)
+            }
+        }
+    }
+    EsentExtStateLease.put(move st0)
+
+    let .Some(rc0) = invoke_status_unlocked(pfn_status, JET_SESID_NIL, JET_SNP_RESTORE, JET_SNT_BEGIN, .None) else {
+        return .StateUnavailable
+    }
+    if rc0 < 0i32 { return fail_status_unlocked(pfn_status, JET_SESID_NIL, JET_SNP_RESTORE, rc0) }
+
+    let total = max_u32(pairs.len().to_u32(), 1u32)
+    let validated: Vec<ValidatedRestoreFile> = []
+    for i in 0u64..pairs.len() {
+        let old_p = pairs[i].old_p
+        let new_p = pairs[i].new_p
+        let new_root = match resolve_guest_path(new_p) {
+            .Ok(h) => h
+            .Err(e) => return fail_status_unlocked(pfn_status, JET_SESID_NIL, JET_SNP_RESTORE, e)
+        }
+        let (raw, copy_to): (Vec<u8>, Option<str>) = if EsentExtHost.vfs_stat(new_root) == .File {
+            match read_guest_file(new_root) {
+                .Ok(b) => (move b, .None)
+                .Err(e) => return fail_status_unlocked(pfn_status, JET_SESID_NIL, JET_SNP_RESTORE, e)
+            }
+        } else if resolve_guest_path(old_p) is .Ok(old_root) {
+            match read_guest_file(old_root) {
+                .Ok(b) => (move b, .Some(new_root))
+                .Err(e) => return fail_status_unlocked(pfn_status, JET_SESID_NIL, JET_SNP_RESTORE, e)
+            }
+        } else {
+            return fail_status_unlocked(pfn_status, JET_SESID_NIL, JET_SNP_RESTORE, JET_ERR_FILE_NOT_FOUND)
+        }
+        if decode_database(raw.view_of(), new_p, 1u64) is .Err(e) {
+            return fail_status_unlocked(pfn_status, JET_SESID_NIL, JET_SNP_RESTORE, e)
+        }
+        validated.push(ValidatedRestoreFile { target_win: new_p.clone(), out_win: copy_to, raw: move raw })
+        let prog = JetSnprog { cb_struct: 12u32, cunit_done: i.to_u32() + 1u32, cunit_total: total }
+        let .Some(rcp) = invoke_status_unlocked(pfn_status, JET_SESID_NIL, JET_SNP_RESTORE, JET_SNT_PROGRESS, .Some(prog)) else {
+            return .StateUnavailable
+        }
+        if rcp < 0i32 { return fail_status_unlocked(pfn_status, JET_SESID_NIL, JET_SNP_RESTORE, rcp) }
+    }
+
+    for i in 0u64..validated.len() {
+        if validated[i].out_win is .Some(dest) {
+            if write_guest_file(dest, validated[i].raw.view_of()) is .Err(e) {
+                return fail_status_unlocked(pfn_status, JET_SESID_NIL, JET_SNP_RESTORE, e)
+            }
+        }
+    }
+
+    let .Some(st1) = ese_take_live() else { return .StateUnavailable }
+    let next_id = st1.next_tableid
+    let decoded_keys: Vec<str> = []
+    let decoded_dbs: Vec<DecodedDatabase> = []
+    for i in 0u64..validated.len() {
+        let tw = validated[i].target_win
+        match decode_database(validated[i].raw.view_of(), tw, next_id) {
+            .Ok(dec) => {
+                next_id = dec.next_identity
+                decoded_keys.push(ascii_upper(tw))
+                decoded_dbs.push(move dec)
+            }
+            .Err(e) => {
+                EsentExtStateLease.put(move st1)
+                return fail_status_unlocked(pfn_status, JET_SESID_NIL, JET_SNP_RESTORE, e)
+            }
+        }
+    }
+    st1.next_tableid = next_id
+    if find_instance_by_opt_name(st1, target_name) is .Some(tid0) {
+        if st1.instances.get_view(tid0) is .Some(inst) {
+            if inst.initialized {
+                EsentExtStateLease.put(move st1)
+                return fail_status_unlocked(pfn_status, JET_SESID_NIL, JET_SNP_RESTORE, JET_ERR_ALREADY_INITIALIZED)
+            }
+        }
+        if ensure_inst_cat_unique(mut st1, tid0) is .Some(cat_id) {
+            for i in 0u64..decoded_dbs.len() {
+                apply_decoded_autoincs(mut st1, decoded_dbs[i].autoincs.view_of())
+                put_db_into_cat(mut st1, cat_id, decoded_keys[i].clone(), clone_database(decoded_dbs[i].db))
+            }
+        }
+    }
+    EsentExtStateLease.put(move st1)
+    let _ = invoke_status_unlocked(pfn_status, JET_SESID_NIL, JET_SNP_RESTORE, JET_SNT_COMPLETE, .None)
+    ese_handled(JET_ERR_SUCCESS)
+}
+
+priv fn compact_unlocked(
+    sesid: u64,
+    sz_src: u64,
+    sz_dest: u64,
+    pfn_status: u64,
+    pconvert: u64,
+    grbit: u32,
+    wide: bool,
+) -> EsentExtUnlockedResult needs { port_guest_mem.GuestMemSys, EsentExtHost, EsentExtStateLease } {
+    if pfn_status == 0u64 { return .Fallback }
+    let .Some(st0) = EsentExtStateLease.take() else { return .StateUnavailable }
+    if st0.destroyed {
+        EsentExtStateLease.put(move st0)
+        return .Fallback
+    }
+    if (grbit & bitnot_u32(COMPACT_BIT_STATS | COMPACT_BIT_REPAIR)) != 0u32 {
+        EsentExtStateLease.put(move st0)
+        return ese_handled(JET_ERR_INVALID_GRBIT)
+    }
+    if (grbit & COMPACT_BIT_REPAIR) != 0u32 || pconvert != 0u64 {
+        EsentExtStateLease.put(move st0)
+        return ese_handled(JET_ERR_FEATURE_NOT_AVAILABLE)
+    }
+    if !valid_callback(pfn_status) {
+        EsentExtStateLease.put(move st0)
+        return ese_handled(JET_ERR_INVALID_PARAMETER)
+    }
+    let src_win = match db_filename(sz_src, wide) { .Ok(v) => v, .Err(e) => { EsentExtStateLease.put(move st0); return ese_handled(e) } }
+    let dest_win = match db_filename(sz_dest, wide) { .Ok(v) => v, .Err(e) => { EsentExtStateLease.put(move st0); return ese_handled(e) } }
+    let src_key = ascii_upper(src_win)
+    let dest_key = ascii_upper(dest_win)
+    if src_key == dest_key {
+        EsentExtStateLease.put(move st0)
+        return ese_handled(JET_ERR_DATABASE_DUPLICATE)
+    }
+    let (inst_id, depth) = if st0.sessions.get_view(sesid) is .Some(s) {
+        (s.instance_id, s.depth())
+    } else {
+        EsentExtStateLease.put(move st0)
+        return ese_handled(JET_ERR_INVALID_SESID)
+    }
+    if depth != 0u32 {
+        EsentExtStateLease.put(move st0)
+        return ese_handled(JET_ERR_IN_TRANSACTION)
+    }
+    if st0.instances.get_view(inst_id) is .Some(inst) {
+        if inst.frozen_by_snapshot.is_some() {
+            EsentExtStateLease.put(move st0)
+            return ese_handled(JET_ERR_OS_SNAPSHOT_NOT_ALLOWED)
+        }
+    } else {
+        EsentExtStateLease.put(move st0)
+        return ese_handled(JET_ERR_INVALID_INSTANCE)
+    }
+    if db_in_use(st0, inst_id, src_key) {
+        EsentExtStateLease.put(move st0)
+        return ese_handled(JET_ERR_DATABASE_IN_USE)
+    }
+    let cat_id = match active_cat_id(st0, sesid) { .Ok(c) => c, .Err(e) => { EsentExtStateLease.put(move st0); return ese_handled(e) } }
+    if cat_contains_db(st0, cat_id, dest_key) {
+        EsentExtStateLease.put(move st0)
+        return ese_handled(JET_ERR_DATABASE_DUPLICATE)
+    }
+    let existing_opt: Option<JetDatabase> = if st0.catalog_pool.get_view(cat_id) is .Some(slot) {
+        if slot.dbs.get_view(src_key) is .Some(db) { .Some(clone_database(db)) } else { .None }
+    } else { .None }
+    let compacted = if existing_opt is .Some(db) {
+        move db
+    } else {
+        let .Some(loaded_res) = try_load_from_vfs(src_win, st0.next_tableid) else {
+            EsentExtStateLease.put(move st0)
+            return ese_handled(JET_ERR_FILE_NOT_FOUND)
+        }
+        let loaded = match loaded_res { .Ok(v) => v, .Err(e) => { EsentExtStateLease.put(move st0); return ese_handled(e) } }
+        st0.next_tableid = loaded.next_identity
+        apply_decoded_autoincs(mut st0, loaded.autoincs.view_of())
+        move loaded.db
+    }
+    EsentExtStateLease.put(move st0)
+
+    let .Some(rc0) = invoke_status_unlocked(pfn_status, sesid, JET_SNP_COMPACT, JET_SNT_BEGIN, .None) else {
+        return .StateUnavailable
+    }
+    if rc0 < 0i32 { return fail_status_unlocked(pfn_status, sesid, JET_SNP_COMPACT, rc0) }
+
+    let payload = db_payload_size(compacted)
+    compacted.path = dest_win.clone()
+    compacted.attached = false
+    compacted.read_only = false
+    space_compact(mut compacted.space, payload)
+
+    let tkeys = compacted.tables.keys()
+    tkeys.sort_by { a, b => std.text.cmp(ascii_lower(a), ascii_lower(b)) }
+    let total = max_u32(tkeys.len().to_u32(), 1u32)
+    let stats_report = ""
+    for i in 0u64..tkeys.len() {
+        if compacted.tables.get_view(tkeys[i]) is .Some(tbl) {
+            let line = "${tbl.name}\trecords=${tbl.records.len()}\tindexes=${tbl.indexes.len()}\n"
+            stats_report.push(line)
+        }
+        let prog = JetSnprog { cb_struct: 12u32, cunit_done: i.to_u32() + 1u32, cunit_total: total }
+        let .Some(rcp) = invoke_status_unlocked(pfn_status, sesid, JET_SNP_COMPACT, JET_SNT_PROGRESS, .Some(prog)) else {
+            return .StateUnavailable
+        }
+        if rcp < 0i32 { return fail_status_unlocked(pfn_status, sesid, JET_SNP_COMPACT, rcp) }
+    }
+
+    if EsentExtHost.vfs_is_mapped(dest_win) {
+        let ds = EsentExtHost.vfs_stat(dest_win)
+        if ds == .File || ds == .Dir {
+            return fail_status_unlocked(pfn_status, sesid, JET_SNP_COMPACT, JET_ERR_DATABASE_DUPLICATE)
+        }
+        let .Some(ste) = ese_take_live() else { return .StateUnavailable }
+        let encoded = encode_database(compacted, ste.table_autoinc)
+        EsentExtStateLease.put(move ste)
+        if write_guest_file(dest_win, encoded.view_of()) is .Err(e) {
+            return fail_status_unlocked(pfn_status, sesid, JET_SNP_COMPACT, e)
+        }
+        if (grbit & COMPACT_BIT_STATS) != 0u32 {
+            if win_parent(dest_win) is .Some(parent) {
+                let sbytes = std.bytes.of_str(stats_report)
+                if write_guest_file(join_win_path(parent, "DFRGINFO.TXT"), sbytes.view_of()) is .Err(e) {
+                    return fail_status_unlocked(pfn_status, sesid, JET_SNP_COMPACT, e)
+                }
+            }
+        }
+    }
+
+    let .Some(st1) = ese_take_live() else { return .StateUnavailable }
+    let .Some(inst) = st1.instances.get_view(inst_id) else {
+        EsentExtStateLease.put(move st1)
+        return ese_handled(JET_ERR_INVALID_INSTANCE)
+    }
+    if inst.frozen_by_snapshot.is_some() {
+        EsentExtStateLease.put(move st1)
+        return fail_status_unlocked(pfn_status, sesid, JET_SNP_COMPACT, JET_ERR_OS_SNAPSHOT_NOT_ALLOWED)
+    }
+    let .Some(wcat) = ensure_inst_cat_unique(mut st1, inst_id) else {
+        EsentExtStateLease.put(move st1)
+        return ese_handled(JET_ERR_INVALID_INSTANCE)
+    }
+    if cat_contains_db(st1, wcat, dest_key) {
+        EsentExtStateLease.put(move st1)
+        return fail_status_unlocked(pfn_status, sesid, JET_SNP_COMPACT, JET_ERR_DATABASE_DUPLICATE)
+    }
+    put_db_into_cat(mut st1, wcat, dest_key, move compacted)
+    stats_record_read(mut st1, total)
+    stats_record_dirty(mut st1, total)
+    EsentExtStateLease.put(move st1)
+    let _ = invoke_status_unlocked(pfn_status, sesid, JET_SNP_COMPACT, JET_SNT_COMPLETE, .None)
+    ese_handled(JET_ERR_SUCCESS)
+}

@@ -1,0 +1,251 @@
+// SPDX-License-Identifier: LGPL-2.1-or-later
+// Derived from crates/win32-rt/src/misc/msi.rs and owned slice 0x58 submodules
+// (adapted from Wine 11.23 / 12.0-rc2 dlls/msi/ and include/{msi,msiquery,msidefs}.h).
+// Copyright 2002-2005 Mike McCormack, 2004-2005 Aric Stewart, 2005 Juan Lang,
+// 2007 Robert Shearman, 2010 Hans Leidekker for CodeWeavers, and the Wine project authors.
+// See THIRD_PARTY_NOTICES.md and LICENSE-LGPL-2.1.
+
+/// Focused re-entrancy unit tests for `win32_msi_core` lease dispatch (`lease.blood`).
+namespace win32_msi_core
+
+priv struct LtSlot { st: Option<MsiCoreState> }
+
+@derive(Copy)
+priv struct LtProbe { hits: u64, reentered: u64, blocked: u64 }
+
+priv fn lt_rel_slot(move c: std.sync.Shared<std.sync.Mutex<LtSlot>>) {
+    std.sync.Shared.release_mutex(move c)
+}
+
+priv fn lt_rel_probe(move p: std.sync.Shared<std.sync.Mutex<LtProbe>>) {
+    std.sync.Shared.release_mutex(move p)
+}
+
+priv layer LtLease(move cell: std.sync.Shared<std.sync.Mutex<LtSlot>>): MsiCoreStateLease {
+    defer lt_rel_slot(move cell)
+    fn take() -> Option<MsiCoreState> {
+        std.sync.Shared.with_mutex(cell) { mut s => std.mem.replace(mut s.st, .None) }
+    }
+    fn put(move st: MsiCoreState) {
+        std.sync.Shared.with_mutex(cell) { mut s => s.st = .Some(move st) }
+    }
+}
+
+priv layer LtProbeHost(
+    move probe: std.sync.Shared<std.sync.Mutex<LtProbe>>,
+): MsiCoreHost needs { MsiCoreHost, MsiCoreStateLease } {
+    defer lt_rel_probe(move probe)
+    fn is_inaccessible(va: u64, bytes: u64, write: bool) -> bool { MsiCoreHost.is_inaccessible(va, bytes, write) }
+    fn set_last_error(code: u32) { MsiCoreHost.set_last_error(code) }
+    fn current_thread_id() -> u64 { MsiCoreHost.current_thread_id() }
+    fn get_env(name: str) -> Option<str> { MsiCoreHost.get_env(name) }
+    fn expand_env(text: str) -> str { MsiCoreHost.expand_env(text) }
+    fn get_folder_path(csidl: i32) -> Option<str> { MsiCoreHost.get_folder_path(csidl) }
+    fn get_current_dir() -> Option<str> { MsiCoreHost.get_current_dir() }
+    fn list_mounts() -> Vec<HostMount> { MsiCoreHost.list_mounts() }
+    fn path_to_win(path: str) -> Option<str> { MsiCoreHost.path_to_win(path) }
+    fn read_file_bytes(guest_path: str, max_bytes: u64) -> HostFileRead { MsiCoreHost.read_file_bytes(guest_path, max_bytes) }
+    fn read_file_stat(guest_path: str) -> HostFileStat { MsiCoreHost.read_file_stat(guest_path) }
+    fn write_file_atomic(guest_path: str, data: [u8]) -> bool { MsiCoreHost.write_file_atomic(guest_path, data) }
+    fn list_dir(guest_path: str) -> Vec<HostDirEntry> { MsiCoreHost.list_dir(guest_path) }
+    fn disk_free_space(drive_root: str) -> Option<u64> { MsiCoreHost.disk_free_space(drive_root) }
+    fn drive_is_writable_fixed(drive_root: str) -> bool { MsiCoreHost.drive_is_writable_fixed(drive_root) }
+    fn read_ini_string(guest_path: str, section: str, key: str) -> Option<str> { MsiCoreHost.read_ini_string(guest_path, section, key) }
+    fn log_open(guest_path: str, append: bool) -> u64 { MsiCoreHost.log_open(guest_path, append) }
+    fn log_write(sink_id: u64, line: str, flush: bool) -> bool { MsiCoreHost.log_write(sink_id, line, flush) }
+    fn log_close(sink_id: u64) { MsiCoreHost.log_close(sink_id) }
+    fn host_open_database_ro(guest_path: str) -> u32 { MsiCoreHost.host_open_database_ro(guest_path) }
+    fn host_get_database_bytes(h_db: u32) -> Option<Vec<u8>> { MsiCoreHost.host_get_database_bytes(h_db) }
+    fn host_get_database_path(h_db: u32) -> Option<str> { MsiCoreHost.host_get_database_path(h_db) }
+    fn host_commit_database(h_db: u32) -> u32 { MsiCoreHost.host_commit_database(h_db) }
+    fn host_get_database_primary_keys(h_db: u32, table: str) -> HostPrimaryKeys { MsiCoreHost.host_get_database_primary_keys(h_db, table) }
+    fn host_is_table_persistent(h_db: u32, table: str) -> i32 { MsiCoreHost.host_is_table_persistent(h_db, table) }
+    fn host_get_db_property(h_db: u32, name: str) -> HostStringResult { MsiCoreHost.host_get_db_property(h_db, name) }
+    fn host_set_db_property(h_db: u32, name: str, value: Option<str>) -> u32 { MsiCoreHost.host_set_db_property(h_db, name, value) }
+    fn host_record_reset_stream(h_rec: u32, field: u32) -> u32 { MsiCoreHost.host_record_reset_stream(h_rec, field) }
+    fn host_record_check_stream_field(h_rec: u32, field: u32) -> u32 { MsiCoreHost.host_record_check_stream_field(h_rec, field) }
+    fn host_record_set_stream(h_rec: u32, field: u32, data: [u8]) -> u32 { MsiCoreHost.host_record_set_stream(h_rec, field, data) }
+    fn host_summary_set_property(h_si: u32, prop_id: u32, vt: u32, val: HostSummaryVal) -> u32 { MsiCoreHost.host_summary_set_property(h_si, prop_id, vt, val) }
+    fn host_summary_persist(h_si: u32) -> u32 { MsiCoreHost.host_summary_persist(h_si) }
+    fn host_alloc_record(fields: [str]) -> u32 { MsiCoreHost.host_alloc_record(fields) }
+    fn host_close_handle(h: u32) -> u32 { MsiCoreHost.host_close_handle(h) }
+    fn automation_busy() -> bool { MsiCoreHost.automation_busy() }
+    fn automation_create_installer(riid_le: [u8; 16]) -> HostComCreate {
+        std.sync.Shared.with_mutex(probe) { mut p => p.hits += 1u64 }
+        if MsiCoreStateLease.take() is .Some(st) {
+            MsiCoreStateLease.put(move st)
+            std.sync.Shared.with_mutex(probe) { mut p => p.reentered += 1u64 }
+        } else {
+            std.sync.Shared.with_mutex(probe) { mut p => p.blocked += 1u64 }
+        }
+        MsiCoreHost.automation_create_installer(riid_le)
+    }
+    fn offline_context_acquire(mutating: bool) -> u32 { MsiCoreHost.offline_context_acquire(mutating) }
+    fn offline_context_release() { MsiCoreHost.offline_context_release() }
+    fn offline_is_active() -> bool { MsiCoreHost.offline_is_active() }
+    fn offline_remap_path(path: str) -> Option<str> { MsiCoreHost.offline_remap_path(path) }
+    fn reg_open_product(product_code: str) -> HostProductOpen { MsiCoreHost.reg_open_product(product_code) }
+    fn reg_valid_cache_path(path: str) -> bool { MsiCoreHost.reg_valid_cache_path(path) }
+    fn reg_product_state(product_code: str) -> i32 { MsiCoreHost.reg_product_state(product_code) }
+    fn reg_product_property(product_code: str, prop_name: str) -> Option<str> { MsiCoreHost.reg_product_property(product_code, prop_name) }
+    fn reg_related_products(upgrade_code: str) -> Option<Vec<str>> { MsiCoreHost.reg_related_products(upgrade_code) }
+    fn reg_feature_state(product_code: str, feature: str) -> i32 { MsiCoreHost.reg_feature_state(product_code, feature) }
+    fn reg_component_state(product_code: str, context: u32, comp_guid: str) -> i32 { MsiCoreHost.reg_component_state(product_code, context, comp_guid) }
+    fn reg_component_registration(product_code: str, comp_guid: str, context: u32) -> HostCompReg { MsiCoreHost.reg_component_registration(product_code, comp_guid, context) }
+    fn reg_component_product(comp_guid: str) -> Option<str> { MsiCoreHost.reg_component_product(comp_guid) }
+    fn reg_get_value(root: i32, key: str, name: str, view64: bool) -> HostRegValue { MsiCoreHost.reg_get_value(root, key, name, view64) }
+    fn eval_condition(h_install: u32, expr: str) -> i32 {
+        std.sync.Shared.with_mutex(probe) { mut p => p.hits += 1u64 }
+        if MsiCoreStateLease.take() is .Some(st) {
+            MsiCoreStateLease.put(move st)
+            std.sync.Shared.with_mutex(probe) { mut p => p.reentered += 1u64 }
+        } else {
+            std.sync.Shared.with_mutex(probe) { mut p => p.blocked += 1u64 }
+        }
+        let _ = h_install
+        let _ = expr.len()
+        0i32
+    }
+    fn run_custom_action(h_install: u32, action: str) -> u32 {
+        std.sync.Shared.with_mutex(probe) { mut p => p.hits += 1u64 }
+        if MsiCoreStateLease.take() is .Some(st) {
+            MsiCoreStateLease.put(move st)
+            std.sync.Shared.with_mutex(probe) { mut p => p.reentered += 1u64 }
+        } else {
+            std.sync.Shared.with_mutex(probe) { mut p => p.blocked += 1u64 }
+        }
+        let _ = h_install
+        let _ = action.len()
+        1602u32
+    }
+    fn ui_level() -> u32 { MsiCoreHost.ui_level() }
+    fn ui_show_error(text: str) {
+        std.sync.Shared.with_mutex(probe) { mut p => p.hits += 1u64 }
+        if MsiCoreStateLease.take() is .Some(st) {
+            MsiCoreStateLease.put(move st)
+            std.sync.Shared.with_mutex(probe) { mut p => p.reentered += 1u64 }
+        } else {
+            std.sync.Shared.with_mutex(probe) { mut p => p.blocked += 1u64 }
+        }
+        MsiCoreHost.ui_show_error(text)
+    }
+    fn hash_bytes(alg: HashAlg, data: [u8]) -> Option<Vec<u8>> { MsiCoreHost.hash_bytes(alg, data) }
+    fn verify_trust_blob(blob: [u8]) -> HostTrustResult { MsiCoreHost.verify_trust_blob(blob) }
+    fn cert_create_context(encoding: u32, der: [u8]) -> u64 { MsiCoreHost.cert_create_context(encoding, der) }
+    fn pe_version_resource(guest_path: str) -> Option<Vec<u8>> { MsiCoreHost.pe_version_resource(guest_path) }
+    fn pe_file_checksums(guest_path: str) -> HostChecksums { MsiCoreHost.pe_file_checksums(guest_path) }
+    fn decode_codepage(codepage: u32, data: [u8]) -> Option<str> { MsiCoreHost.decode_codepage(codepage, data) }
+    fn encode_codepage(codepage: u32, text: str) -> Option<Vec<u8>> { MsiCoreHost.encode_codepage(codepage, text) }
+    fn is_valid_codepage(codepage: u32) -> bool { MsiCoreHost.is_valid_codepage(codepage) }
+    fn message_box_ex(owner: u64, text_va: u64, caption_va: u64, style: u32, lang: u16, wide: bool) -> HostMsgBox {
+        std.sync.Shared.with_mutex(probe) { mut p => p.hits += 1u64 }
+        if MsiCoreStateLease.take() is .Some(st) {
+            MsiCoreStateLease.put(move st)
+            std.sync.Shared.with_mutex(probe) { mut p => p.reentered += 1u64 }
+        } else {
+            std.sync.Shared.with_mutex(probe) { mut p => p.blocked += 1u64 }
+        }
+        MsiCoreHost.message_box_ex(owner, text_va, caption_va, style, lang, wide)
+    }
+    fn preview_create_dialog(template: [u8], parent: u64) -> u64 { MsiCoreHost.preview_create_dialog(template, parent) }
+    fn preview_show_dialog(hwnd: u64) -> bool { MsiCoreHost.preview_show_dialog(hwnd) }
+    fn preview_destroy_window(hwnd: u64) { MsiCoreHost.preview_destroy_window(hwnd) }
+    fn preview_get_dlg_item(hwnd: u64, id: i32) -> u64 { MsiCoreHost.preview_get_dlg_item(hwnd, id) }
+    fn preview_is_window(hwnd: u64) -> bool { MsiCoreHost.preview_is_window(hwnd) }
+    fn preview_get_client_rect(hwnd: u64) -> HostRect { MsiCoreHost.preview_get_client_rect(hwnd) }
+    fn preview_font_metrics() -> HostFontMetrics { MsiCoreHost.preview_font_metrics() }
+    fn get_system_metrics(index: i32) -> i32 { MsiCoreHost.get_system_metrics(index) }
+}
+
+test "msi_core lease dispatch fallback unavailable destroyed and action reentrancy" {
+    provide { port_guest_mem.GuestMemSys } {
+        let page = t_alloc(8192u64)
+        let buf = t_alloc(4096u64)
+        let rsp = t_alloc(256u64)
+        defer { t_free(page, 8192u64); t_free(buf, 4096u64); t_free(rsp, 256u64) }
+        let slot = std.sync.Shared.new_mutex(LtSlot { st: .None })
+        defer std.sync.Shared.release_mutex(move slot)
+        let probe = std.sync.Shared.new_mutex(LtProbe { hits: 0u64, reentered: 0u64, blocked: 0u64 })
+        defer std.sync.Shared.release_mutex(move probe)
+        let va_do_a = DISPATCH_BASE + 14u64 * DISPATCH_STRIDE
+        let va_feat_a = DISPATCH_BASE + 28u64 * DISPATCH_STRIDE
+        let va_msg_a = DISPATCH_BASE + 49u64 * DISPATCH_STRIDE
+        let va_cf = COM_VTABLE_BASE + VT_CF_CREATE_INSTANCE.to_u64() * DISPATCH_STRIDE
+        let z = Win64Args.from_host_call(0u64, 0u64, 0u64, 0u64, rsp)
+        let lref = slot.share()
+        provide { MockHostLayer(page), LtLease(move lref) } {
+            assert try_dispatch_unlocked(0xFFFF_4000_0000_0000u64, z) is .Fallback
+            assert try_dispatch_unlocked(va_feat_a, z) is .Fallback
+            assert try_dispatch_unlocked(va_do_a, z) is .StateUnavailable
+            assert try_dispatch_unlocked(va_msg_a, z) is .StateUnavailable
+            assert try_dispatch_unlocked(va_cf, z) is .StateUnavailable
+
+            let db = MsiDatabase.new(.Some("C:\\Src\\setup.msi"), false)
+            let _ = db.set_property("INSTALLLEVEL", .Some("1"))
+            db.read_only = true
+            db.tables.insert("Directory", t_make_table(
+                "Directory",
+                [("Directory", "s72", true), ("Directory_Parent", "S72", false), ("DefaultDir", "s255", false)],
+                [[.Str("TARGETDIR"), .Null, .Str("SourceDir")]],
+                true,
+            ))
+            db.tables.insert("Feature", t_make_table(
+                "Feature",
+                [("Feature", "s72", true), ("Feature_Parent", "S72", false), ("Level", "i2", false), ("Attributes", "i2", false)],
+                [[.Str("Core"), .Null, .Int(1i32), .Int(0i32)]],
+                true,
+            ))
+            db.tables.insert("Condition", t_make_table(
+                "Condition",
+                [("Feature_", "s72", true), ("Level", "i2", true), ("Condition", "S255", false)],
+                [[.Str("Core"), .Int(0i32), .Str("1 = 0")]],
+                true,
+            ))
+            db.tables.insert("LaunchCondition", t_make_table(
+                "LaunchCondition",
+                [("Condition", "s255", true), ("Description", "l255", false)],
+                [[.Str("&Core = 3"), .Str("Need Core")]],
+                true,
+            ))
+            let st = MsiCoreState.new()
+            let h_db = st.insert_database(move db)
+            let hs = "#"
+            hs.push(u64_to_str(h_db.to_u64()))
+            t_wr_a(buf, hs)
+            let h_inst_va = buf + 64u64
+            assert t_call(mut st, "MsiOpenPackageA", buf, h_inst_va, 0u64, 0u64, rsp) == 0u64
+            let h_inst = rd_u32(h_inst_va) ?? 0u32
+            t_wr_a(buf, "CostInitialize")
+            assert t_call(mut st, "MsiDoActionA", h_inst.to_u64(), buf, 0u64, 0u64, rsp) == 0u64
+            std.sync.Shared.with_mutex(slot) { mut s => s.st = .Some(move st) }
+
+            let pref = probe.share()
+            provide { LtProbeHost(move pref) } {
+                t_wr_a(buf, "LaunchConditions")
+                let r_lc = try_dispatch_unlocked(va_do_a, Win64Args.from_host_call(h_inst.to_u64(), buf, 0u64, 0u64, rsp))
+                assert r_lc is .Handled(1602u64) || r_lc is .Handled(1603u64)
+
+                t_wr_a(buf, "CostFinalize")
+                let r_cf = try_dispatch_unlocked(va_do_a, Win64Args.from_host_call(h_inst.to_u64(), buf, 0u64, 0u64, rsp))
+                assert r_cf is .Handled(0u64)
+
+                assert msi_do_action_by_name_unlocked(h_inst, "Stop") is .Handled(1602u64)
+
+                t_wr_a(buf, "hi")
+                t_wr_a(buf + 32u64, "cap")
+                assert try_dispatch_unlocked(va_msg_a, Win64Args.from_host_call(0u64, buf, buf + 32u64, 0u64, rsp)) is .Handled(_)
+                let out_ppv = buf + 128u64
+                assert try_dispatch_unlocked(va_cf, Win64Args.from_host_call(0u64, 0u64, buf + 160u64, out_ppv, rsp)) is .Handled(_)
+            }
+            let (hits, re, blk) = std.sync.Shared.with_mutex(probe) { p => (p.hits, p.reentered, p.blocked) }
+            assert hits >= 6u64 && re == hits && blk == 0u64
+
+            let .Some(st_end) = std.sync.Shared.with_mutex(slot) { mut s => std.mem.replace(mut s.st, .None) } else {
+                assert false; return
+            }
+            st_end.destroy_with_host()
+            std.sync.Shared.with_mutex(slot) { mut s => s.st = .Some(move st_end) }
+            assert try_dispatch_unlocked(va_msg_a, z) is .Fallback
+        }
+    }
+}

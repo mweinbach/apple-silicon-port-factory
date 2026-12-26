@@ -1,0 +1,606 @@
+// SPDX-License-Identifier: LGPL-2.1-or-later
+// Export inventory: Wine 11.23 and Wine 12.0-rc2, dlls/esent/esent.spec
+// (Wine project authors, LGPL-2.1-or-later). Wine only declares stub names
+// for ESE. The in-memory implementations below follow Microsoft's ESE API
+// reference and Extensible-Storage-Engine/dev/ese/published/inc/jethdr.w (MIT).
+// Ported from crates/win32-rt/src/misc/esent.rs and submodules.
+// See THIRD_PARTY_NOTICES.md and LICENSE-LGPL-2.1.
+
+/// Lease-based unlocked dispatcher for `win32_esent_ext` (slot `0x85`).
+/// Releases `EsentExtStateLease` across every guest callback invocation
+/// (`JetDefragment*`, `JetDatabaseScan`, `JetBackup*`, `JetRestore*`,
+/// `JetExternalRestore*`, `JetCompact*`, `JetDBUtilities*` space dump,
+/// `JetEnumerateColumns`, `JetUpdate*`/`JetDelete` table callbacks,
+/// cursor/table local-storage flush callbacks, `JetTracing` tag registration,
+/// and deferred `JET_PFNTRACEEMIT` notifications) so callbacks can re-enter
+/// `esent.dll` without tripping shard `BUSY`.
+namespace win32_esent_ext
+
+/// Short-lived borrow lease over the shard's `EsentExtState` slot.
+/// Every path MUST return a taken `EsentExtState` via `put` before returning
+/// or calling into guest code.
+pub service EsentExtStateLease {
+    fn take() -> Option<EsentExtState>
+    fn put(move st: EsentExtState)
+}
+
+/// Outcome of `try_dispatch_unlocked`.
+@derive(Copy, Eq, Show)
+pub enum EsentExtUnlockedResult {
+    Fallback
+    Handled(u64)
+    StateUnavailable
+}
+
+priv fn tracing_is_active(st: EsentExtState) -> bool {
+    st.tracing.global_enabled && st.tracing.emit_callback != 0u64
+}
+
+priv fn tracing_emit_unlocked(
+    tag_id: u32,
+    dbid: Option<u32>,
+    message: str,
+) needs { port_guest_mem.GuestMemSys, EsentExtHost, EsentExtStateLease } {
+    let .Some(st0) = ese_take_live() else { return }
+    let pt_opt = tracing_prepare(mut st0, tag_id, dbid, message)
+    EsentExtStateLease.put(move st0)
+    let .Some(pt) = pt_opt else { return }
+    let _ = EsentExtHost.call_guest8(
+        pt.cb,
+        pt.tag_id.to_u64(),
+        pt.prefix_va,
+        pt.msg_va,
+        pt.ul,
+        0u64,
+        0u64,
+        0u64,
+        0u64,
+    )
+    if EsentExtStateLease.take() is .Some(st1) {
+        tracing_finish(mut st1, pt)
+        EsentExtStateLease.put(move st1)
+    }
+}
+
+priv fn register_single_tag_unlocked(
+    tag_id: u32,
+    cb: u64,
+) -> Option<i32> needs { port_guest_mem.GuestMemSys, EsentExtHost, EsentExtStateLease } {
+    let idx = tag_id.to_u64()
+    if idx == 0u64 || idx >= JET_TRACETAG_MAX || !valid_callback(cb) {
+        return .Some(JET_ERR_INVALID_PARAMETER)
+    }
+    let desc_bytes = text_z(TRACE_DESCS[idx], false)
+    let zero8: [u8; 8] = [0u8; 8]
+    let .Some(st0) = ese_take_live() else { return .None }
+    let .Some(desc_va) = stage_temp_bytes(mut st0, desc_bytes.view_of()) else {
+        EsentExtStateLease.put(move st0)
+        return .Some(JET_ERR_OUT_OF_MEMORY)
+    }
+    let .Some(reg_va) = stage_temp_bytes(mut st0, zero8) else {
+        free_temp_va(mut st0, desc_va)
+        EsentExtStateLease.put(move st0)
+        return .Some(JET_ERR_OUT_OF_MEMORY)
+    }
+    EsentExtStateLease.put(move st0)
+    let _ = EsentExtHost.call_guest8(
+        cb,
+        tag_id.to_u64(),
+        desc_va,
+        reg_va,
+        0u64,
+        0u64,
+        0u64,
+        0u64,
+        0u64,
+    )
+    let registered = guest_rd_u64(reg_va) ?? 0u64
+    let .Some(st1) = ese_take_live() else { return .None }
+    free_temp_va(mut st1, desc_va)
+    free_temp_va(mut st1, reg_va)
+    st1.tracing.tag_data[idx] = registered
+    EsentExtStateLease.put(move st1)
+    .Some(JET_ERR_SUCCESS)
+}
+
+priv fn tracing_unlocked(
+    traceop: u32,
+    tracetag: u32,
+    ul: u64,
+) -> EsentExtUnlockedResult needs { port_guest_mem.GuestMemSys, EsentExtHost, EsentExtStateLease } {
+    if traceop != JET_TRACEOP_REGISTER_TAG && traceop != JET_TRACEOP_REGISTER_ALL_TAGS {
+        return .Fallback
+    }
+    let .Some(st0) = EsentExtStateLease.take() else { return .StateUnavailable }
+    let dead = st0.destroyed
+    EsentExtStateLease.put(move st0)
+    if dead { return .Fallback }
+    if traceop == JET_TRACEOP_REGISTER_TAG {
+        let .Some(rc) = register_single_tag_unlocked(tracetag, ul) else { return .StateUnavailable }
+        return ese_handled(rc)
+    }
+    if !valid_callback(ul) { return ese_handled(JET_ERR_INVALID_PARAMETER) }
+    for i in 1u64..JET_TRACETAG_MAX {
+        let .Some(rc) = register_single_tag_unlocked(i.to_u32(), ul) else { return .StateUnavailable }
+        if rc < 0i32 { return ese_handled(rc) }
+    }
+    ese_handled(JET_ERR_SUCCESS)
+}
+
+priv fn callback_event_emit_unlocked(
+    ev: CallbackEvent,
+    reason: u32,
+    stop_on_error: bool,
+) -> Option<Result<(), i32>> needs { EsentExtHost, EsentExtStateLease } {
+    if !ev.active { return .Some(.Ok(())) }
+    let .Some(st0) = ese_take_live() else { return .None }
+    let ids = callback_collect_ids(st0, ev.table, reason)
+    EsentExtStateLease.put(move st0)
+    for i in 0u64..ids.len() {
+        let id = ids[i]
+        let .Some(st) = ese_take_live() else { return .None }
+        let reg_opt = st.callbacks.entries.lookup(id)
+        EsentExtStateLease.put(move st)
+        let .Some(r) = reg_opt else { continue }
+        if (r.flags & reason) == 0u32 { continue }
+        let rc = if valid_callback(r.callback) {
+            if EsentExtHost.call_guest8(
+                r.callback,
+                ev.sid,
+                ev.dbid.to_u64(),
+                ev.tid,
+                reason.to_u64(),
+                0u64,
+                0u64,
+                r.context,
+                0u64,
+            ) is .Some(raw) {
+                low_i32(raw)
+            } else {
+                JET_ERR_CALLBACK_FAILED
+            }
+        } else {
+            JET_ERR_CALLBACK_FAILED
+        }
+        if stop_on_error && rc < 0i32 {
+            return .Some(.Err(rc))
+        }
+    }
+    .Some(.Ok(()))
+}
+
+priv fn update_unlocked(
+    sid: u64,
+    tid: u64,
+    out: u64,
+    cap: u32,
+    actual: u64,
+) -> EsentExtUnlockedResult needs { port_guest_mem.GuestMemSys, EsentExtHost, EsentExtStateLease } {
+    let .Some(st0) = EsentExtStateLease.take() else { return .StateUnavailable }
+    if st0.destroyed {
+        EsentExtStateLease.put(move st0)
+        return .Fallback
+    }
+    if !valid_out(out, cap, actual) {
+        EsentExtStateLease.put(move st0)
+        return ese_handled(JET_ERR_INVALID_PARAMETER)
+    }
+    let ev = match callback_before_prepare(mut st0, sid, tid, false) {
+        .Ok(v) => v
+        .Err(e) => { EsentExtStateLease.put(move st0); return ese_handled(e) }
+    }
+    if !ev.active {
+        let rc = nav_update_body(mut st0, sid, tid, out, cap, actual, ev)
+        if rc >= 0i32 { stats_record_dirty(mut st0, 1u32) }
+        EsentExtStateLease.put(move st0)
+        return ese_handled(rc)
+    }
+    EsentExtStateLease.put(move st0)
+    let .Some(before_res) = callback_event_emit_unlocked(ev, ev.reason, true) else {
+        return .StateUnavailable
+    }
+    if before_res is .Err(e) {
+        if EsentExtStateLease.take() is .Some(stf) {
+            callback_finish(mut stf, ev)
+            EsentExtStateLease.put(move stf)
+        }
+        return ese_handled(e)
+    }
+    let .Some(st1) = ese_take_live() else { return .StateUnavailable }
+    let rc = nav_update_body(mut st1, sid, tid, out, cap, actual, ev)
+    EsentExtStateLease.put(move st1)
+    if rc == JET_ERR_SUCCESS {
+        let _ = callback_event_emit_unlocked(ev, ev.reason << 1u32, false)
+        let .Some(st2) = ese_take_live() else { return .StateUnavailable }
+        callback_finish(mut st2, ev)
+        stats_record_dirty(mut st2, 1u32)
+        EsentExtStateLease.put(move st2)
+    } else if rc >= 0i32 {
+        let .Some(st2) = ese_take_live() else { return .StateUnavailable }
+        stats_record_dirty(mut st2, 1u32)
+        EsentExtStateLease.put(move st2)
+    }
+    ese_handled(rc)
+}
+
+priv fn delete_unlocked(
+    sid: u64,
+    tid: u64,
+) -> EsentExtUnlockedResult needs { EsentExtHost, EsentExtStateLease } {
+    let .Some(st0) = EsentExtStateLease.take() else { return .StateUnavailable }
+    if st0.destroyed {
+        EsentExtStateLease.put(move st0)
+        return .Fallback
+    }
+    let ev = match callback_before_prepare(mut st0, sid, tid, true) {
+        .Ok(v) => v
+        .Err(e) => { EsentExtStateLease.put(move st0); return ese_handled(e) }
+    }
+    if !ev.active {
+        let rc = nav_delete_body(mut st0, sid, tid, ev)
+        if rc >= 0i32 { stats_record_dirty(mut st0, 1u32) }
+        EsentExtStateLease.put(move st0)
+        return ese_handled(rc)
+    }
+    EsentExtStateLease.put(move st0)
+    let .Some(before_res) = callback_event_emit_unlocked(ev, ev.reason, true) else {
+        return .StateUnavailable
+    }
+    if before_res is .Err(e) {
+        if EsentExtStateLease.take() is .Some(stf) {
+            callback_finish(mut stf, ev)
+            EsentExtStateLease.put(move stf)
+        }
+        return ese_handled(e)
+    }
+    let .Some(st1) = ese_take_live() else { return .StateUnavailable }
+    let rc = nav_delete_body(mut st1, sid, tid, ev)
+    EsentExtStateLease.put(move st1)
+    if rc == JET_ERR_SUCCESS {
+        let _ = callback_event_emit_unlocked(ev, ev.reason << 1u32, false)
+        let .Some(st2) = ese_take_live() else { return .StateUnavailable }
+        callback_finish(mut st2, ev)
+        stats_record_dirty(mut st2, 1u32)
+        EsentExtStateLease.put(move st2)
+    } else if rc >= 0i32 {
+        let .Some(st2) = ese_take_live() else { return .StateUnavailable }
+        stats_record_dirty(mut st2, 1u32)
+        EsentExtStateLease.put(move st2)
+    }
+    ese_handled(rc)
+}
+
+priv fn enumerate_columns_unlocked(
+    sid: u64,
+    tid: u64,
+    count: u32,
+    requests_va: u64,
+    actual_va: u64,
+    out_va: u64,
+    callback: u64,
+    context: u64,
+    flags: u32,
+) -> EsentExtUnlockedResult needs { port_guest_mem.GuestMemSys, EsentExtHost, EsentExtStateLease } {
+    let .Some(st0) = EsentExtStateLease.take() else { return .StateUnavailable }
+    if st0.destroyed {
+        EsentExtStateLease.put(move st0)
+        return .Fallback
+    }
+    if !valid_array(actual_va, 4u64, 1u64, true) || !valid_array(out_va, 8u64, 1u64, true) {
+        EsentExtStateLease.put(move st0)
+        return ese_handled(JET_ERR_INVALID_PARAMETER)
+    }
+    let _ = guest_wr_u32(actual_va, 0u32)
+    let _ = guest_wr_u64(out_va, 0u64)
+    if !valid_callback(callback) {
+        EsentExtStateLease.put(move st0)
+        return ese_handled(JET_ERR_INVALID_PARAMETER)
+    }
+    let snap = match enum_snapshot(mut st0, sid, tid, count, requests_va, flags) {
+        .Ok(v) => v
+        .Err(e) => { EsentExtStateLease.put(move st0); return ese_handled(e) }
+    }
+    EsentExtStateLease.put(move st0)
+    ese_handled(enum_emit_snapshot(snap, actual_va, out_va, callback, context, flags))
+}
+
+priv fn defragment_unlocked(
+    sesid: u64,
+    by_dbid: bool,
+    dbid_in: u32,
+    sz_db_name: u64,
+    sz_table_name: u64,
+    pc_passes: u64,
+    pc_seconds: u64,
+    callback: u64,
+    pv_context: u64,
+    grbit: u32,
+    wide: bool,
+) -> EsentExtUnlockedResult needs { port_guest_mem.GuestMemSys, EsentExtHost, EsentExtStateLease } {
+    if callback == 0u64 { return .Fallback }
+    let .Some(st0) = EsentExtStateLease.take() else { return .StateUnavailable }
+    if st0.destroyed {
+        EsentExtStateLease.put(move st0)
+        return .Fallback
+    }
+    let prep_opt = match defragment_prepare(
+        mut st0, sesid, by_dbid, dbid_in, sz_db_name, sz_table_name, pc_passes, pc_seconds, callback, grbit, wide,
+    ) {
+        .Ok(v) => v
+        .Err(e) => { EsentExtStateLease.put(move st0); return ese_handled(e) }
+    }
+    EsentExtStateLease.put(move st0)
+    let .Some(prep) = prep_opt else { return ese_handled(JET_ERR_SUCCESS) }
+    let _ = EsentExtHost.call_guest8(
+        callback,
+        sesid,
+        prep.dbid_for_cb.to_u64(),
+        JET_TABLEID_NIL,
+        CBTYP_ONLINE_DEFRAG_COMPLETED.to_u64(),
+        0u64,
+        0u64,
+        pv_context,
+        0u64,
+    )
+    let .Some(st1) = ese_take_live() else { return .StateUnavailable }
+    if st1.instances.remove(prep.inst_id) is .Some(inst) {
+        let _ = inst.defrag_active.remove(prep.db_key)
+        st1.instances.insert(prep.inst_id, move inst)
+    }
+    EsentExtStateLease.put(move st1)
+    ese_handled(JET_ERR_SUCCESS)
+}
+
+priv fn database_scan_unlocked(
+    sesid: u64,
+    dbid: u32,
+    pc_seconds: u64,
+    pfn_callback: u64,
+    grbit: u32,
+) -> EsentExtUnlockedResult needs { port_guest_mem.GuestMemSys, EsentExtHost, EsentExtStateLease } {
+    let .Some(st0) = EsentExtStateLease.take() else { return .StateUnavailable }
+    if st0.destroyed {
+        EsentExtStateLease.put(move st0)
+        return .Fallback
+    }
+    let trace_on = tracing_is_active(st0)
+    if pfn_callback == 0u64 && !trace_on {
+        EsentExtStateLease.put(move st0)
+        return .Fallback
+    }
+    let prep_opt = match database_scan_prepare(mut st0, sesid, dbid, pc_seconds, pfn_callback, grbit) {
+        .Ok(v) => v
+        .Err(e) => { EsentExtStateLease.put(move st0); return ese_handled(e) }
+    }
+    let .Some(prep) = prep_opt else {
+        EsentExtStateLease.put(move st0)
+        return ese_handled(JET_ERR_SUCCESS)
+    }
+    let ava: u64 = if prep.start && pfn_callback != 0u64 {
+        let arg_buf: Vec<u8> = Vec.with_capacity(12u64)
+        arg_buf.push_u64_le(0u64)
+        arg_buf.push_u32_le(prep.cpg_pass)
+        stage_temp_bytes(mut st0, arg_buf.view_of()) ?? 0u64
+    } else {
+        0u64
+    }
+    EsentExtStateLease.put(move st0)
+    if prep.start && pfn_callback != 0u64 && ava != 0u64 {
+        let _ = EsentExtHost.call_guest8(
+            pfn_callback,
+            sesid,
+            dbid.to_u64(),
+            JET_TABLEID_NIL,
+            CBTYP_SCAN_COMPLETED.to_u64(),
+            ava,
+            ava + 8u64,
+            0u64,
+            0u64,
+        )
+    }
+    let .Some(st1) = ese_take_live() else { return .StateUnavailable }
+    if ava != 0u64 { free_temp_va(mut st1, ava) }
+    if prep.start {
+        if st1.instances.remove(prep.inst_id) is .Some(inst) {
+            let _ = inst.scan_active.remove(prep.db_key)
+            st1.instances.insert(prep.inst_id, move inst)
+        }
+        if pc_seconds != 0u64 { let _ = guest_wr_u32(pc_seconds, 0u32) }
+    }
+    let need_trace = tracing_is_active(st1)
+    EsentExtStateLease.put(move st1)
+    if need_trace {
+        tracing_emit_unlocked(JET_TRACETAG_API, .Some(dbid), "JetDatabaseScan")
+    }
+    ese_handled(JET_ERR_SUCCESS)
+}
+
+priv fn dbutilities_unlocked(
+    pdbutil: u64,
+    wide: bool,
+) -> EsentExtUnlockedResult needs { port_guest_mem.GuestMemSys, EsentExtHost, EsentExtStateLease } {
+    if !valid_bytes(pdbutil, JET_DBUTIL_SIZE, false) { return .Fallback }
+    let cb_struct = guest_rd_u32(pdbutil) ?? 0u32
+    let sesid = guest_rd_u64(pdbutil + 8u64) ?? 0u64
+    let op = guest_rd_u32(pdbutil + 32u64) ?? 0u32
+    if cb_struct.to_u64() != JET_DBUTIL_SIZE || op != 27u32 {
+        return .Fallback
+    }
+    let .Some(st0) = EsentExtStateLease.take() else { return .StateUnavailable }
+    if st0.destroyed {
+        EsentExtStateLease.put(move st0)
+        return .Fallback
+    }
+    let u = pdbutil + 48u64
+    let win_path = match db_filename(guest_rd_u64(u) ?? 0u64, wide) {
+        .Ok(v) => v
+        .Err(e) => { EsentExtStateLease.put(move st0); return ese_handled(e) }
+    }
+    let pg_first = guest_rd_u32(u + 8u64) ?? 0u32
+    let pg_last = guest_rd_u32(u + 12u64) ?? 0u32
+    let pfn_cb = guest_rd_u64(u + 16u64) ?? 0u64
+    let pv_ctx = guest_rd_u64(u + 24u64) ?? 0u64
+    if pg_first == 0u32 || pg_first > pg_last || !valid_callback(pfn_cb) {
+        EsentExtStateLease.put(move st0)
+        return ese_handled(JET_ERR_INVALID_PARAMETER)
+    }
+    let db = match load_db_for_util(st0, sesid, win_path) {
+        .Ok(v) => v
+        .Err(e) => { EsentExtStateLease.put(move st0); return ese_handled(e) }
+    }
+    let total_pages = max_u32(db.space.reserved_count, 1u32)
+    let used_pages = max_u32(space_used_pages(db.space, db_payload_size(db)), 1u32)
+    EsentExtStateLease.put(move st0)
+    let last = min_u32(pg_last, total_pages)
+    let pgno = pg_first
+    while pgno <= last {
+        let flags = if pgno == 1u32 {
+            SPCATF_ROOT
+        } else if pgno <= used_pages {
+            SPCATF_STRICTLY_LEAF
+        } else {
+            SPCATF_AVAILABLE
+        }
+        let _ = EsentExtHost.call_guest8(
+            pfn_cb,
+            pgno.to_u64(),
+            1u64,
+            flags.to_u64(),
+            pv_ctx,
+            0u64,
+            0u64,
+            0u64,
+            0u64,
+        )
+        if pgno == std.u32.MAX { break }
+        pgno += 1u32
+    }
+    ese_handled(JET_ERR_SUCCESS)
+}
+
+priv fn flush_and_trace_unlocked(
+    id: u64,
+    a: Win64Args,
+) -> EsentExtUnlockedResult needs { port_guest_mem.GuestMemSys, EsentExtHost, EsentExtStateLease } {
+    let .Some(st0) = EsentExtStateLease.take() else { return .StateUnavailable }
+    if st0.destroyed {
+        EsentExtStateLease.put(move st0)
+        return .Fallback
+    }
+    let rc: i32 = match id {
+        27u64 => api_jet_close_database_no_flush(mut st0, a.rcx, low_u32(a.rdx), low_u32(a.r8))
+        30u64 => api_jet_close_table_no_flush(mut st0, a.rcx, a.rdx)
+        31u64 => tx_commit_no_flush(mut st0, a.rcx, low_u32(a.rdx))
+        114u64 => api_jet_end_session_no_flush(mut st0, a.rcx, low_u32(a.rdx))
+        273u64 => tx_rollback_no_flush(mut st0, a.rcx, low_u32(a.rdx))
+        308u64 => api_jet_term_no_flush(mut st0, a.rcx, 0u32)
+        _ => api_jet_term_no_flush(mut st0, a.rcx, low_u32(a.rdx))
+    }
+    let do_flush = if id == 308u64 || id == 309u64 {
+        true
+    } else if id == 31u64 {
+        let fl = low_u32(a.rdx)
+        rc == JET_ERR_SUCCESS && fl != 2u32 && fl != 8u32
+    } else {
+        rc == JET_ERR_SUCCESS
+    }
+    let items: Vec<FlushEntry> = if do_flush { callbacks_take_flush(mut st0) } else { [] }
+    EsentExtStateLease.put(move st0)
+    if !items.is_empty() {
+        callbacks_emit_flush(items.view_of())
+    }
+    if rc == JET_ERR_SUCCESS && id == 31u64 {
+        tracing_emit_unlocked(JET_TRACETAG_TRANSACTIONS, .None, "JetCommitTransaction")
+    } else if rc == JET_ERR_SUCCESS && id == 273u64 {
+        tracing_emit_unlocked(JET_TRACETAG_TRANSACTIONS, .None, "JetRollback")
+    }
+    ese_handled(rc)
+}
+
+priv fn traced_simple_unlocked(
+    id: u64,
+    a: Win64Args,
+) -> EsentExtUnlockedResult needs { port_guest_mem.GuestMemSys, EsentExtHost, EsentExtStateLease } {
+    let .Some(st0) = EsentExtStateLease.take() else { return .StateUnavailable }
+    if st0.destroyed || !tracing_is_active(st0) {
+        EsentExtStateLease.put(move st0)
+        return .Fallback
+    }
+    let saved_cb = st0.tracing.emit_callback
+    st0.tracing.emit_callback = 0u64
+    let res = if id < 106u64 {
+        dispatch_0(mut st0, id, a)
+    } else {
+        dispatch_1(mut st0, id, a)
+    }
+    st0.tracing.emit_callback = saved_cb
+    EsentExtStateLease.put(move st0)
+    let .Some(rc) = res else { return .Fallback }
+    if rc == JET_ERR_SUCCESS {
+        if id == 21u64 || id == 22u64 || id == 23u64 || id == 104u64 {
+            tracing_emit_unlocked(JET_TRACETAG_SESSIONS, .None, "JetBeginSession")
+        } else if id == 24u64 {
+            tracing_emit_unlocked(JET_TRACETAG_BACKUP, .None, "JetBeginSurrogateBackup")
+        } else if id == 25u64 || id == 26u64 {
+            tracing_emit_unlocked(JET_TRACETAG_TRANSACTIONS, .None, "JetBeginTransaction")
+        } else if id == 37u64 || id == 38u64 || id == 39u64 {
+            tracing_emit_unlocked(JET_TRACETAG_DDL_WRITE, .Some(low_u32(a.rdx)), "JetConvertDDL")
+        } else if id >= 40u64 && id <= 45u64 {
+            if a.r9 != 0u64 {
+                let dbid = guest_rd_u32(a.r9) ?? 0u32
+                tracing_emit_unlocked(JET_TRACETAG_DATABASES, .Some(dbid), "JetCreateDatabase")
+            }
+        } else if id == 115u64 {
+            tracing_emit_unlocked(JET_TRACETAG_BACKUP, .None, "JetEndSurrogateBackup")
+        } else if id == 195u64 {
+            tracing_emit_unlocked(JET_TRACETAG_API, .None, "JetGetVersion")
+        } else {
+            tracing_emit_unlocked(JET_TRACETAG_INSTANCES, .None, "JetInit")
+        }
+    }
+    ese_handled(rc)
+}
+
+/// Dispatch `esent.dll` export `va` using `EsentExtStateLease` whenever the
+/// export may invoke a guest callback, releasing the lease across every guest
+/// call. Returns `.Fallback` for non-callback exports or unknown VAs.
+pub fn try_dispatch_unlocked(
+    va: u64,
+    a: Win64Args,
+) -> EsentExtUnlockedResult needs { port_guest_mem.GuestMemSys, EsentExtHost, EsentExtStateLease } {
+    let .Some(id) = export_id_from_va(DISPATCH_BASE, DISPATCH_STRIDE, va) else { return .Fallback }
+    match id {
+        10u64 | 11u64 => backup_instance_unlocked(0u64, a.rcx, low_u32(a.rdx), a.r8, false)
+        12u64 | 13u64 => backup_instance_unlocked(a.rcx, a.rdx, low_u32(a.r8), a.r9, false)
+        14u64 => backup_instance_unlocked(a.rcx, a.rdx, low_u32(a.r8), a.r9, true)
+        15u64 => backup_instance_unlocked(0u64, a.rcx, low_u32(a.rdx), a.r8, true)
+        21u64 | 22u64 | 23u64 | 24u64 | 25u64 | 26u64 | 37u64 | 38u64 | 39u64
+            | 40u64 | 41u64 | 42u64 | 43u64 | 44u64 | 45u64 | 104u64 | 115u64
+            | 195u64 | 202u64 | 203u64 | 204u64 | 205u64 | 206u64 => traced_simple_unlocked(id, a)
+        27u64 | 30u64 | 31u64 | 114u64 | 273u64 | 308u64 | 309u64 => flush_and_trace_unlocked(id, a)
+        32u64 | 33u64 => compact_unlocked(a.rcx, a.rdx, a.r8, a.r9, a.arg(4u64), a.u32(5u64), false)
+        34u64 => compact_unlocked(a.rcx, a.rdx, a.r8, a.r9, a.arg(4u64), a.u32(5u64), true)
+        71u64 | 72u64 => dbutilities_unlocked(a.rcx, false)
+        73u64 => dbutilities_unlocked(a.rcx, true)
+        74u64 => database_scan_unlocked(a.rcx, low_u32(a.rdx), a.r8, a.arg(4u64), a.u32(5u64))
+        76u64 | 77u64 => defragment_unlocked(a.rcx, true, low_u32(a.rdx), 0u64, a.r8, a.r9, a.arg(4u64), a.arg(5u64), 0u64, a.u32(6u64), false)
+        78u64 => defragment_unlocked(a.rcx, true, low_u32(a.rdx), 0u64, a.r8, a.r9, a.arg(4u64), a.arg(5u64), 0u64, a.u32(6u64), true)
+        79u64 | 80u64 => defragment_unlocked(a.rcx, false, 0u32, a.rdx, a.r8, a.r9, a.arg(4u64), a.arg(5u64), a.arg(6u64), a.u32(7u64), false)
+        81u64 => defragment_unlocked(a.rcx, false, 0u32, a.rdx, a.r8, a.r9, a.arg(4u64), a.arg(5u64), a.arg(6u64), a.u32(7u64), true)
+        84u64 => delete_unlocked(a.rcx, a.rdx)
+        116u64 => enumerate_columns_unlocked(a.rcx, a.rdx, low_u32(a.r8), a.r9, a.arg(4u64), a.arg(5u64), a.arg(6u64), a.arg(7u64), a.u32(9u64))
+        118u64 | 122u64 => external_restore_unlocked(a.rcx, a.rdx, a.r8, low_i32(a.r9), a.arg(4u64), a.i32(5u64), a.i32(6u64), 0u64, 0u64, 0u64, 0u64, a.arg(7u64), false)
+        119u64 | 120u64 => external_restore_unlocked(a.rcx, a.rdx, a.r8, low_i32(a.r9), a.arg(4u64), 0i32, 0i32, a.arg(5u64), a.arg(6u64), a.arg(7u64), a.arg(8u64), a.arg(9u64), false)
+        121u64 => external_restore_unlocked(a.rcx, a.rdx, a.r8, low_i32(a.r9), a.arg(4u64), 0i32, 0i32, a.arg(5u64), a.arg(6u64), a.arg(7u64), a.arg(8u64), a.arg(9u64), true)
+        123u64 => external_restore_unlocked(a.rcx, a.rdx, a.r8, low_i32(a.r9), a.arg(4u64), a.i32(5u64), a.i32(6u64), 0u64, 0u64, 0u64, 0u64, a.arg(7u64), true)
+        260u64 | 264u64 => restore_instance_unlocked(0u64, true, a.rcx, 0u64, a.rdx, false)
+        261u64 | 262u64 => restore_instance_unlocked(0u64, true, a.rcx, a.rdx, a.r8, false)
+        263u64 => restore_instance_unlocked(0u64, true, a.rcx, a.rdx, a.r8, true)
+        265u64 | 266u64 => restore_instance_unlocked(a.rcx, false, a.rdx, a.r8, a.r9, false)
+        267u64 => restore_instance_unlocked(a.rcx, false, a.rdx, a.r8, a.r9, true)
+        268u64 => restore_instance_unlocked(0u64, true, a.rcx, 0u64, a.rdx, true)
+        310u64 => tracing_unlocked(low_u32(a.rcx), low_u32(a.rdx), a.r8)
+        314u64 | 315u64 => update_unlocked(a.rcx, a.rdx, a.r8, low_u32(a.r9), a.arg(4u64))
+        _ => .Fallback
+    }
+}

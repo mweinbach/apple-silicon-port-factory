@@ -1,0 +1,412 @@
+// SPDX-License-Identifier: LGPL-2.1-or-later
+// Derived from crates/win32-rt/src/misc/msi/{ui.rs,ui/message.rs,condition.rs}
+// and msi.rs (adapted from Wine 12.0-rc2 dlls/msi/{msi,package,custom}.c and
+// dlls/msi/msi.spec).
+// Copyright 2002-2005 Mike McCormack, Aric Stewart, and CodeWeavers, and the
+// Wine project authors.
+// See THIRD_PARTY_NOTICES.md and LICENSE-LGPL-2.1.
+// Ownership-transfer lease service and unlocked re-entrant dispatcher for
+// `win32_msi_c` (slot `0x5A`), allowing `MsiProcessMessage`, `MsiSequence{A,W}`,
+// type-19 `custom_action`, `ui_show_error`, and descriptor-feature delegators
+// to release `SLOT_MSI_C` across external UI callbacks and `MsiDoAction`
+// re-entry (e.g. `installer_message:71` calling `MsiSetExternalUIA`).
+namespace win32_msi_c
+
+/// Ownership-transfer lease over `MsiCState` (matches `gen_win32_shards.py`
+/// `"lease_service": true` contract).
+pub service MsiCStateLease {
+    fn take() -> Option<MsiCState>
+    fn put(move st: MsiCState)
+}
+
+/// Outcome of `try_dispatch_unlocked` and unlocked cross-slice helpers.
+@derive(Copy)
+pub enum MsiCUnlockedResult {
+    Handled(u64)
+    StateUnavailable
+    Fallback
+}
+
+@derive(Copy)
+priv enum TakeCheck {
+    Ready
+    Destroyed
+    Unavailable
+}
+
+priv fn check_live_unlocked() -> TakeCheck needs { MsiCStateLease } {
+    let .Some(s) = MsiCStateLease.take() else { return .Unavailable }
+    let dead = s.destroyed
+    MsiCStateLease.put(move s)
+    if dead { .Destroyed } else { .Ready }
+}
+
+priv fn dispatch_external_ui_unlocked(
+    kind: u32,
+    message: str,
+    move record: MsiRecord,
+) -> Option<i32> needs { port_guest_mem.GuestMemSys, MsiCHost, MsiCStateLease } {
+    let .Some(s0) = MsiCStateLease.take() else { return .None }
+    let rec_h = s0.ui_record
+    MsiCStateLease.put(move s0)
+    if handler_wants(rec_h, kind) {
+        if MsiCHost.record_alloc(move record) is .Some(handle) {
+            let res = MsiCHost.call_guest3(rec_h.address, rec_h.context, kind.to_u64(), handle.to_u64()) ?? 0u64
+            let _ = MsiCHost.handle_close(handle)
+            let code = low_u32(res).cast_signed()
+            if code != 0i32 { return .Some(code) }
+        }
+    }
+    // Re-read text handler in case the record handler replaced or cleared it.
+    let .Some(s1) = MsiCStateLease.take() else { return .None }
+    let txt_h = s1.ui_text
+    if !handler_wants(txt_h, kind) {
+        MsiCStateLease.put(move s1)
+        return .Some(0i32)
+    }
+    let page: u64 = if txt_h.wide {
+        let bytes = win32_rt_base.utf8_to_utf16le_z(message)
+        let p = guest_vm_alloc_zero(mut s1, bytes.len())
+        if p != 0u64 { let _ = wr_bytes(p, bytes.view_of()) }
+        p
+    } else {
+        let raw = std.bytes.of_str(message)
+        raw.push(0u8)
+        let p = guest_vm_alloc_zero(mut s1, raw.len())
+        if p != 0u64 { let _ = wr_bytes(p, raw.view_of()) }
+        p
+    }
+    MsiCStateLease.put(move s1)
+    if page == 0u64 { return .Some(0i32) }
+    let res = MsiCHost.call_guest3(txt_h.address, txt_h.context, kind.to_u64(), page) ?? 0u64
+    if MsiCStateLease.take() is .Some(s2) {
+        guest_vm_free(mut s2, page)
+        MsiCStateLease.put(move s2)
+    }
+    .Some(low_u32(res).cast_signed())
+}
+
+/// Present a type-19 custom-action error (or LaunchCondition description) via
+/// external UI or `MsiMessageBoxW` without holding `MsiCStateLease` across the
+/// guest callback. Returns `false` only if `MsiCStateLease.take()` failed.
+pub fn ui_show_error_unlocked(
+    level: u32,
+    code: Option<i32>,
+    message: str,
+) -> bool needs { port_guest_mem.GuestMemSys, MsiCHost, MsiCStateLease } {
+    let f1: FieldVal = match code {
+        .Some(c) => .Int(c)
+        .None => .Null
+    }
+    let rec = MsiRecord { fields: [.Str(message.clone()), move f1] }
+    let .Some(ext) = dispatch_external_ui_unlocked(INSTALLMESSAGE_ERROR, message, move rec) else {
+        return false
+    }
+    if ext != 0i32 { return true }
+    if (level & 7u32) == INSTALLUILEVEL_NONE { return true }
+    let owner = MsiCHost.ui_owner_hwnd()
+    let _ = MsiCHost.ui_message_box_w(owner, message, .None, 0u32)
+    true
+}
+
+/// Execute supported immediate custom actions (type 19 error, 35 set directory,
+/// 51 set property) without holding `MsiCStateLease` across callbacks.
+pub fn custom_action_unlocked(
+    h: u32,
+    action: str,
+) -> MsiCUnlockedResult needs { port_guest_mem.GuestMemSys, MsiCHost, MsiCStateLease } {
+    let .Some(inst) = MsiCHost.install_get(h) else { return .Handled(ERROR_INVALID_HANDLE.to_u64()) }
+    let .Some(hdb) = MsiCHost.db_get(inst.db_handle) else { return .Handled(ERROR_INVALID_HANDLE.to_u64()) }
+    let .Some(tbl) = hdb.db.tables.get_view("CustomAction") else { return .Handled(ERROR_FUNCTION_NOT_CALLED.to_u64()) }
+    let .Some(c_name) = tbl.col_index("Action") else { return .Handled(ERROR_BAD_QUERY_SYNTAX.to_u64()) }
+    let .Some(c_kind) = tbl.col_index("Type") else { return .Handled(ERROR_BAD_QUERY_SYNTAX.to_u64()) }
+    let .Some(c_src) = tbl.col_index("Source") else { return .Handled(ERROR_BAD_QUERY_SYNTAX.to_u64()) }
+    let .Some(c_tgt) = tbl.col_index("Target") else { return .Handled(ERROR_BAD_QUERY_SYNTAX.to_u64()) }
+    let found_idx: Option<u64> = .None
+    for i in 0u64..tbl.rows.len() {
+        if cell_text_at(tbl.rows[i].view_of(), c_name) is .Some(n) && n == action {
+            found_idx = .Some(i)
+            break
+        }
+    }
+    let .Some(ri) = found_idx else { return .Handled(ERROR_FUNCTION_NOT_CALLED.to_u64()) }
+    let row = tbl.rows[ri]
+    if c_kind >= row.len() { return .Handled(ERROR_FUNCTION_FAILED.to_u64()) }
+    let .Int(raw_kind) = row[c_kind] else { return .Handled(ERROR_FUNCTION_FAILED.to_u64()) }
+    let .Some(source) = cell_text_at(row.view_of(), c_src) else { return .Handled(ERROR_FUNCTION_FAILED.to_u64()) }
+    let .Some(target) = cell_text_at(row.view_of(), c_tgt) else { return .Handled(ERROR_FUNCTION_FAILED.to_u64()) }
+    let kind = raw_kind & (-0x2001i32)
+    if kind != 19i32 && kind != 35i32 && kind != 51i32 {
+        return .Handled(ERROR_FUNCTION_NOT_CALLED.to_u64())
+    }
+    if (kind == 19i32) != source.is_empty() {
+        return .Handled(ERROR_INVALID_PARAMETER.to_u64())
+    }
+    let rec = MsiRecord { fields: [.Str(move target)] }
+    let formatted = match MsiCHost.install_format_record(.Some(h), rec) {
+        .Ok(t) => move t
+        .Err(e) => return .Handled(e.to_u64())
+    }
+    if kind == 19i32 {
+        let (code, text) = ui_error_text(h, formatted)
+        if !ui_show_error_unlocked(inst.ui_level, code, text) {
+            return .StateUnavailable
+        }
+        return .Handled(ERROR_INSTALL_FAILURE.to_u64())
+    }
+    if kind == 35i32 {
+        return .Handled(MsiCHost.install_set_target_path(h, source, formatted).to_u64())
+    }
+    let rc = if formatted.is_empty() {
+        MsiCHost.install_set_property(h, source, .None)
+    } else {
+        MsiCHost.install_set_property(h, source, .Some(move formatted))
+    }
+    .Handled(rc.to_u64())
+}
+
+priv fn send_message_unlocked(
+    msg: PreparedMessage,
+    level: u32,
+    install_h: u32,
+    has_log: bool,
+) -> Option<i32> needs { port_guest_mem.GuestMemSys, MsiCHost, MsiCStateLease } {
+    let cls = msg.kind >> 24u32
+    let .Some(ext) = dispatch_external_ui_unlocked(msg.kind, msg.text, msg.record.clone_rec()) else {
+        return .None
+    }
+    if ext != 0i32 { return .Some(ext) }
+    let result: i32 = 0i32
+    if (level & 7u32) != INSTALLUILEVEL_NONE {
+        if cls == MSG_ACTION_START || cls == MSG_ACTION_DATA || cls == MSG_PROGRESS || cls == MSG_COMMON_DATA {
+            result = 1i32
+        } else if (cls <= 3u32 || cls == 7u32) && (level & INSTALLUILEVEL_PROGRESSONLY) == 0u32 {
+            let owner = MsiCHost.ui_owner_hwnd()
+            let style = msg.kind & 0x00FF_FFFFu32
+            if (style & 0xF0u32) == 0u32 {
+                let icon: u32 = if cls == 2u32 {
+                    0x40u32
+                } else if cls == 3u32 {
+                    0x80u32
+                } else {
+                    0x30u32
+                }
+                style = style | icon
+            }
+            result = MsiCHost.ui_message_box_w(owner, msg.text, .Some("Windows Installer"), style)
+        }
+    }
+    if result == 0i32 && has_log {
+        MsiCHost.install_log_message(install_h, msg.kind)
+    }
+    .Some(result)
+}
+
+priv fn process_message_unlocked(
+    h: u32,
+    kind: u32,
+    rec_h: u32,
+) -> MsiCUnlockedResult needs { port_guest_mem.GuestMemSys, MsiCHost, MsiCStateLease } {
+    match check_live_unlocked() {
+        .Ready => {}
+        .Destroyed => return .Fallback
+        .Unavailable => return .StateUnavailable
+    }
+    let cls = kind >> 24u32
+    if cls == 12u32 || cls == 13u32 {
+        return .Handled(i32_to_rax(-1i32))
+    }
+    let record = match MsiCHost.record_get(rec_h) {
+        .Some(r) => move r
+        .None => return .Handled(i32_to_rax(if cls == MSG_COMMON_DATA { -1i32 } else { ERROR_INVALID_HANDLE.cast_signed() }))
+    }
+    if record.fields.is_empty() {
+        return .Handled(i32_to_rax(ERROR_INVALID_HANDLE.cast_signed()))
+    }
+    let code = record.as_int(1u64)
+    if cls == MSG_COMMON_DATA && code != 2i32 {
+        return .Handled(i32_to_rax(-1i32))
+    }
+    let .Some(inst) = MsiCHost.install_get(h) else {
+        return .Handled(i32_to_rax(ERROR_INVALID_HANDLE.cast_signed()))
+    }
+
+    let ignore_result = false
+    let debug_msg: Option<PreparedMessage> = .None
+    let template: Option<str> = .None
+
+    if (cls <= 4u32 || cls == 7u32) && code != MSI_NULL_INTEGER {
+        let explicit = !record.is_null(0u64)
+        let text: Option<str> = if explicit {
+            .Some(record.as_string(0u64))
+        } else if code >= 32i32 {
+            msg_resource(h, code)
+        } else {
+            .None
+        }
+        if text.is_none() && code >= 2000i32 {
+            if code == 2726i32 {
+                let diag = record.clone_rec()
+                diag.fields[0u64] = .Str("DEBUG: Error [1]:  Action not found: [2]")
+                let diag_txt = match MsiCHost.install_format_record(.Some(h), diag.clone_rec()) {
+                    .Ok(t) => move t
+                    .Err(e) => return .Handled(i32_to_rax(e.cast_signed()))
+                }
+                debug_msg = .Some(PreparedMessage { kind: INSTALLMESSAGE_INFO, record: move diag, text: move diag_txt })
+            }
+            ignore_result = true
+            template = msg_resource(h, 5i32)
+        } else {
+            ignore_result = text.is_none()
+            let prefix = msg_resource(h, cls.cast_signed()) ?? ""
+            if text is .Some(v) { prefix.push(v) }
+            template = .Some(move prefix)
+        }
+        // Match `api_msi_process_message`: touch `session_messages` entry for `h`.
+        let .Some(s_sm) = MsiCStateLease.take() else { return .StateUnavailable }
+        if !s_sm.session_messages.contains(h) {
+            s_sm.session_messages.insert(h, SessionMessages.new())
+        }
+        MsiCStateLease.put(move s_sm)
+    } else if cls == MSG_ACTION_START || cls == MSG_ACTION_DATA || cls == MSG_PROGRESS || cls == MSG_COMMON_DATA {
+        let .Some(s_sm) = MsiCStateLease.take() else { return .StateUnavailable }
+        let sm = match s_sm.session_messages.remove(h) {
+            .Some(existing) => move existing
+            .None => SessionMessages.new()
+        }
+        if cls == MSG_ACTION_START {
+            if record.fields.len() > 3u64 {
+                if record.fields[3u64] is .Str(tmpl) {
+                    sm.action_name = .Some(record.as_string(1u64))
+                    sm.action_template = tmpl.clone()
+                } else {
+                    sm.action_name = .None
+                    sm.action_template = ""
+                }
+            } else {
+                sm.action_name = .None
+                sm.action_template = ""
+            }
+            sm.per_record = 0i64
+        } else if cls == MSG_ACTION_DATA {
+            msg_increment(mut sm, sm.per_record)
+            if sm.action_name is .Some(aname) {
+                let built: str = "{{"
+                built.push(aname)
+                built.push(": }}")
+                built.push(sm.action_template)
+                template = .Some(move built)
+            }
+        } else if cls == MSG_PROGRESS {
+            msg_progress(mut sm, record)
+        } else {
+            sm.cancel_enabled = record.as_int(2u64) == 1i32
+        }
+        s_sm.session_messages.insert(h, move sm)
+        MsiCStateLease.put(move s_sm)
+        if cls == MSG_ACTION_START {
+            template = msg_resource(h, 8i32)
+        } else if cls == MSG_COMMON_DATA {
+            template = msg_resource(h, 11i32)
+        }
+    } else {
+        let .Some(s_sm) = MsiCStateLease.take() else { return .StateUnavailable }
+        if !s_sm.session_messages.contains(h) {
+            s_sm.session_messages.insert(h, SessionMessages.new())
+        }
+        MsiCStateLease.put(move s_sm)
+    }
+
+    if template is .Some(tmpl) {
+        record.fields[0u64] = if tmpl.is_empty() { .Null } else { .Str(move tmpl) }
+    }
+    let formatted = match MsiCHost.install_format_record(.Some(h), record.clone_rec()) {
+        .Ok(t) => move t
+        .Err(e) => return .Handled(i32_to_rax(e.cast_signed()))
+    }
+    if MsiCHost.record_get(rec_h) is .Some(orig) {
+        if !orig.fields.is_empty() {
+            orig.fields[0u64] = field_clone(record.fields[0u64])
+            let _ = MsiCHost.record_set(rec_h, move orig)
+        }
+    }
+    if debug_msg is .Some(dbg_m) {
+        if send_message_unlocked(dbg_m, inst.ui_level, h, inst.has_log).is_none() {
+            return .StateUnavailable
+        }
+    }
+    let main_msg = PreparedMessage { kind, record: move record, text: move formatted }
+    let .Some(res) = send_message_unlocked(main_msg, inst.ui_level, h, inst.has_log) else {
+        return .StateUnavailable
+    }
+    .Handled(i32_to_rax(if ignore_result { 0i32 } else { res }))
+}
+
+priv fn sequence_unlocked(
+    h: u32,
+    table: u64,
+    wide: bool,
+) -> MsiCUnlockedResult needs { port_guest_mem.GuestMemSys, MsiCHost, MsiCStateLease } {
+    match check_live_unlocked() {
+        .Ready => {}
+        .Destroyed => return .Fallback
+        .Unavailable => return .StateUnavailable
+    }
+    let opt: Option<str> = if table == 0u64 {
+        .None
+    } else if wide {
+        .Some(read_wide_z(table, MSI_MAX_STR))
+    } else {
+        .Some(read_ansi_z(table, MSI_MAX_STR))
+    }
+    let actions = match run_sequence_actions(h, opt) {
+        .Ok(v) => move v
+        .Err(e) => return .Handled(e.to_u64())
+    }
+    for act in actions {
+        let ev = evaluate_condition_handle(h, act.cond)
+        if ev == MSICONDITION_FALSE { continue }
+        if ev == MSICONDITION_ERROR { return .Handled(ERROR_FUNCTION_FAILED.to_u64()) }
+        let rc = MsiCHost.install_do_action(h, act.name)
+        if rc == ERROR_FUNCTION_NOT_CALLED {
+            match custom_action_unlocked(h, act.name) {
+                .Handled(v) => rc = low_u32(v)
+                .StateUnavailable => return .StateUnavailable
+                .Fallback => {}
+            }
+        }
+        if rc != ERROR_SUCCESS { return .Handled(rc.to_u64()) }
+    }
+    .Handled(ERROR_SUCCESS.to_u64())
+}
+
+/// Dispatch callback-invoking and cross-slice `win32_msi_c` exports with
+/// `MsiCStateLease` released across guest callbacks and `MsiCHost` re-entry.
+pub fn try_dispatch_unlocked(
+    va: u64,
+    a: Win64Args,
+) -> MsiCUnlockedResult needs { port_guest_mem.GuestMemSys, MsiCHost, MsiCStateLease } {
+    let .Some(id) = export_id_from_va(va) else { return .Fallback }
+    match id {
+        0u64 | 1u64 | 22u64 | 23u64 | 35u64 | 36u64 => {
+            match check_live_unlocked() {
+                .Ready => {}
+                .Destroyed => return .Fallback
+                .Unavailable => return .StateUnavailable
+            }
+            let rax: u64 = match id {
+                0u64 => api_msi_configure_feature_from_descriptor_a(a.arg(0u64), a.i32(1u64)).to_u64()
+                1u64 => api_msi_configure_feature_from_descriptor_w(a.arg(0u64), a.i32(1u64)).to_u64()
+                22u64 => i32_to_rax(api_msi_evaluate_condition_a(a.u32(0u64), a.arg(1u64)))
+                23u64 => i32_to_rax(api_msi_evaluate_condition_w(a.u32(0u64), a.arg(1u64)))
+                35u64 => api_msi_reinstall_feature_from_descriptor_a(a.arg(0u64), a.u32(1u64)).to_u64()
+                _ => api_msi_reinstall_feature_from_descriptor_w(a.arg(0u64), a.u32(1u64)).to_u64()
+            }
+            .Handled(rax)
+        }
+        32u64 => process_message_unlocked(a.u32(0u64), a.u32(1u64), a.u32(2u64))
+        37u64 => sequence_unlocked(a.u32(0u64), a.arg(1u64), false)
+        38u64 => sequence_unlocked(a.u32(0u64), a.arg(1u64), true)
+        _ => .Fallback
+    }
+}

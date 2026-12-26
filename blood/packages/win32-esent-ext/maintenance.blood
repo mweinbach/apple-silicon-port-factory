@@ -342,7 +342,13 @@ pub fn compact_inner(
 // Online Defragmentation (`JetDefragment{,2,3}{,A,W}`)
 // ---------------------------------------------------------------------------
 
-priv fn defragment_inner(
+priv struct DefragPrep {
+    inst_id: u64
+    db_key: str
+    dbid_for_cb: u32
+}
+
+priv fn defragment_prepare(
     mut st: EsentExtState,
     sesid: u64,
     by_dbid: bool,
@@ -352,28 +358,27 @@ priv fn defragment_inner(
     pc_passes: u64,
     pc_seconds: u64,
     callback: u64,
-    pv_context: u64,
     grbit: u32,
     wide: bool,
-) -> i32 needs { port_guest_mem.GuestMemSys, EsentExtHost } {
+) -> Result<Option<DefragPrep>, i32> needs { port_guest_mem.GuestMemSys, EsentExtHost } {
     let valid_mask = DEFRAG_BIT_BATCH_START
         | DEFRAG_BIT_BATCH_STOP
         | DEFRAG_BIT_AVAIL_SPACE_ONLY
         | DEFRAG_BIT_NO_PARTIAL_MERGES
         | DEFRAG_BIT_BTREE
-    if (grbit & bitnot_u32(valid_mask)) != 0u32 { return JET_ERR_INVALID_GRBIT }
+    if (grbit & bitnot_u32(valid_mask)) != 0u32 { return .Err(JET_ERR_INVALID_GRBIT) }
     let start = (grbit & DEFRAG_BIT_BATCH_START) != 0u32
     let stop = (grbit & DEFRAG_BIT_BATCH_STOP) != 0u32
-    if start == stop { return JET_ERR_INVALID_GRBIT }
+    if start == stop { return .Err(JET_ERR_INVALID_GRBIT) }
     if (grbit & (DEFRAG_BIT_AVAIL_SPACE_ONLY | DEFRAG_BIT_NO_PARTIAL_MERGES | DEFRAG_BIT_BTREE)) != 0u32 {
-        return JET_ERR_FEATURE_NOT_AVAILABLE
+        return .Err(JET_ERR_FEATURE_NOT_AVAILABLE)
     }
     if (pc_passes != 0u64 && !valid_array(pc_passes, 4u64, 1u64, stop))
         || (pc_seconds != 0u64 && !valid_array(pc_seconds, 4u64, 1u64, stop))
     {
-        return JET_ERR_INVALID_PARAMETER
+        return .Err(JET_ERR_INVALID_PARAMETER)
     }
-    if callback != 0u64 && !valid_callback(callback) { return JET_ERR_INVALID_PARAMETER }
+    if callback != 0u64 && !valid_callback(callback) { return .Err(JET_ERR_INVALID_PARAMETER) }
     let run_pass = if start {
         let p_zero = pc_passes != 0u64 && (guest_rd_u32(pc_passes) ?? 1u32) == 0u32
         let s_zero = pc_seconds != 0u64 && (guest_rd_u32(pc_seconds) ?? 1u32) == 0u32
@@ -382,32 +387,32 @@ priv fn defragment_inner(
     let table_filter: Option<str> = if sz_table_name == 0u64 {
         .None
     } else {
-        match object_name(sz_table_name, wide) { .Ok(n) => .Some(ascii_lower(n)), .Err(e) => return e }
+        match object_name(sz_table_name, wide) { .Ok(n) => .Some(ascii_lower(n)), .Err(e) => return .Err(e) }
     }
     let db_name_key = if by_dbid {
         ""
     } else {
-        match db_filename(sz_db_name, wide) { .Ok(p) => ascii_upper(p), .Err(e) => return e }
+        match db_filename(sz_db_name, wide) { .Ok(p) => ascii_upper(p), .Err(e) => return .Err(e) }
     }
-    let inst_id = if st.sessions.get_view(sesid) is .Some(s) { s.instance_id } else { return JET_ERR_INVALID_SESID }
-    let cat_id = match active_cat_id(st, sesid) { .Ok(c) => c, .Err(e) => return e }
+    let inst_id = if st.sessions.get_view(sesid) is .Some(s) { s.instance_id } else { return .Err(JET_ERR_INVALID_SESID) }
+    let cat_id = match active_cat_id(st, sesid) { .Ok(c) => c, .Err(e) => return .Err(e) }
     let (db_key, dbid_for_cb) = if by_dbid {
-        let k = match session_db_key(st, sesid, dbid_in) { .Ok(v) => v, .Err(e) => return e }
+        let k = match session_db_key(st, sesid, dbid_in) { .Ok(v) => v, .Err(e) => return .Err(e) }
         (k, dbid_in)
     } else {
         let att = if st.catalog_pool.get_view(cat_id) is .Some(slot) {
             if slot.dbs.get_view(db_name_key) is .Some(db) { db.attached } else { false }
         } else { false }
-        if !att { return JET_ERR_DATABASE_NOT_FOUND }
+        if !att { return .Err(JET_ERR_DATABASE_NOT_FOUND) }
         (db_name_key, JET_DBID_NIL)
     }
     if st.catalog_pool.get_view(cat_id) is .Some(slot) {
-        let .Some(db) = slot.dbs.get_view(db_key) else { return JET_ERR_DATABASE_NOT_FOUND }
-        if db.read_only { return JET_ERR_PERMISSION_DENIED }
+        let .Some(db) = slot.dbs.get_view(db_key) else { return .Err(JET_ERR_DATABASE_NOT_FOUND) }
+        if db.read_only { return .Err(JET_ERR_PERMISSION_DENIED) }
         if table_filter is .Some(tf) {
-            if !db.tables.contains(tf) { return JET_ERR_OBJECT_NOT_FOUND }
+            if !db.tables.contains(tf) { return .Err(JET_ERR_OBJECT_NOT_FOUND) }
         }
-    } else { return JET_ERR_DATABASE_NOT_FOUND }
+    } else { return .Err(JET_ERR_DATABASE_NOT_FOUND) }
 
     if stop {
         let removed = if st.instances.remove(inst_id) is .Some(inst) {
@@ -415,15 +420,15 @@ priv fn defragment_inner(
             st.instances.insert(inst_id, move inst)
             r
         } else { false }
-        if !removed { return JET_WRN_DEFRAG_NOT_RUNNING }
+        if !removed { return .Err(JET_WRN_DEFRAG_NOT_RUNNING) }
         if pc_passes != 0u64 { let _ = guest_wr_u32(pc_passes, 1u32) }
         if pc_seconds != 0u64 { let _ = guest_wr_u32(pc_seconds, 0u32) }
-        return JET_ERR_SUCCESS
+        return .Ok(.None)
     }
     if st.instances.get_view(inst_id) is .Some(inst) {
-        if inst.defrag_active.contains(db_key) { return JET_WRN_DEFRAG_ALREADY_RUNNING }
+        if inst.defrag_active.contains(db_key) { return .Err(JET_WRN_DEFRAG_ALREADY_RUNNING) }
     }
-    let wcat = match ensure_writable_cat(mut st, sesid) { .Ok(c) => c, .Err(e) => return e }
+    let wcat = match ensure_writable_cat(mut st, sesid) { .Ok(c) => c, .Err(e) => return .Err(e) }
     if run_pass {
         if take_db_from_cat(mut st, wcat, db_key) is .Some(db) {
             let payload = db_payload_size(db)
@@ -450,11 +455,35 @@ priv fn defragment_inner(
         stats_record_read(mut st, 1u32)
         stats_record_dirty(mut st, 1u32)
     }
+    .Ok(.Some(DefragPrep { inst_id, db_key, dbid_for_cb }))
+}
+
+priv fn defragment_inner(
+    mut st: EsentExtState,
+    sesid: u64,
+    by_dbid: bool,
+    dbid_in: u32,
+    sz_db_name: u64,
+    sz_table_name: u64,
+    pc_passes: u64,
+    pc_seconds: u64,
+    callback: u64,
+    pv_context: u64,
+    grbit: u32,
+    wide: bool,
+) -> i32 needs { port_guest_mem.GuestMemSys, EsentExtHost } {
+    let prep_opt = match defragment_prepare(
+        mut st, sesid, by_dbid, dbid_in, sz_db_name, sz_table_name, pc_passes, pc_seconds, callback, grbit, wide,
+    ) {
+        .Ok(v) => v
+        .Err(e) => return e
+    }
+    let .Some(prep) = prep_opt else { return JET_ERR_SUCCESS }
     if callback != 0u64 {
         let _ = EsentExtHost.call_guest8(
             callback,
             sesid,
-            dbid_for_cb.to_u64(),
+            prep.dbid_for_cb.to_u64(),
             JET_TABLEID_NIL,
             CBTYP_ONLINE_DEFRAG_COMPLETED.to_u64(),
             0u64,
@@ -463,9 +492,9 @@ priv fn defragment_inner(
             0u64,
         )
     }
-    if st.instances.remove(inst_id) is .Some(inst) {
-        let _ = inst.defrag_active.remove(db_key)
-        st.instances.insert(inst_id, move inst)
+    if st.instances.remove(prep.inst_id) is .Some(inst) {
+        let _ = inst.defrag_active.remove(prep.db_key)
+        st.instances.insert(prep.inst_id, move inst)
     }
     JET_ERR_SUCCESS
 }
@@ -473,6 +502,70 @@ priv fn defragment_inner(
 // ---------------------------------------------------------------------------
 // Online Database Scan (`JetDatabaseScan`)
 // ---------------------------------------------------------------------------
+
+priv struct ScanPrep {
+    inst_id: u64
+    db_key: str
+    start: bool
+    cpg_pass: u32
+}
+
+priv fn database_scan_prepare(
+    mut st: EsentExtState,
+    sesid: u64,
+    dbid: u32,
+    pc_seconds: u64,
+    pfn_callback: u64,
+    grbit: u32,
+) -> Result<Option<ScanPrep>, i32> needs { port_guest_mem.GuestMemSys, EsentExtHost } {
+    let valid_mask = SCAN_BIT_BATCH_START
+        | SCAN_BIT_BATCH_STOP
+        | SCAN_BIT_ZERO_PAGES
+        | SCAN_BIT_CONTINUOUS
+    if (grbit & bitnot_u32(valid_mask)) != 0u32 { return .Err(JET_ERR_INVALID_GRBIT) }
+    let start = (grbit & SCAN_BIT_BATCH_START) != 0u32
+    let stop = (grbit & SCAN_BIT_BATCH_STOP) != 0u32
+    let continuous = (grbit & SCAN_BIT_CONTINUOUS) != 0u32
+    let mode_cnt = (if start { 1u32 } else { 0u32 })
+        + (if stop { 1u32 } else { 0u32 })
+        + (if continuous { 1u32 } else { 0u32 })
+    if mode_cnt != 1u32 { return .Err(JET_ERR_INVALID_GRBIT) }
+    if pc_seconds != 0u64 && !valid_array(pc_seconds, 4u64, 1u64, true) {
+        return .Err(JET_ERR_INVALID_PARAMETER)
+    }
+    if pfn_callback != 0u64 && !valid_callback(pfn_callback) { return .Err(JET_ERR_INVALID_PARAMETER) }
+
+    let inst_id = if st.sessions.get_view(sesid) is .Some(s) { s.instance_id } else { return .Err(JET_ERR_INVALID_SESID) }
+    let db_key = match session_db_key(st, sesid, dbid) { .Ok(k) => k, .Err(e) => return .Err(e) }
+    let cat_id = match active_cat_id(st, sesid) { .Ok(c) => c, .Err(e) => return .Err(e) }
+    if !cat_contains_db(st, cat_id, db_key) { return .Err(JET_ERR_DATABASE_NOT_FOUND) }
+
+    if stop {
+        let removed = if st.instances.remove(inst_id) is .Some(inst) {
+            let r = inst.scan_active.remove(db_key)
+            st.instances.insert(inst_id, move inst)
+            r
+        } else { false }
+        if !removed { return .Err(JET_WRN_DATABASE_SCAN_NOT_RUNNING) }
+        if pc_seconds != 0u64 { let _ = guest_wr_u32(pc_seconds, 0u32) }
+        return .Ok(.None)
+    }
+    if st.instances.get_view(inst_id) is .Some(inst) {
+        if inst.scan_active.contains(db_key) { return .Err(JET_WRN_DATABASE_SCAN_ALREADY_RUNNING) }
+    }
+    let cpg_pass = 1u32
+    if st.catalog_pool.get_view(cat_id) is .Some(slot) {
+        let .Some(db) = slot.dbs.get_view(db_key) else { return .Err(JET_ERR_DATABASE_NOT_FOUND) }
+        if verify_ese0_db(db) is .Err(e) { return .Err(e) }
+        cpg_pass = max_u32(db.space.reserved_count, 1u32)
+    }
+    if st.instances.remove(inst_id) is .Some(inst) {
+        let _ = inst.scan_active.insert(db_key.clone())
+        st.instances.insert(inst_id, move inst)
+    }
+    stats_record_read(mut st, cpg_pass)
+    .Ok(.Some(ScanPrep { inst_id, db_key, start, cpg_pass }))
+}
 
 pub fn api_jet_database_scan(
     mut st: EsentExtState,
@@ -483,57 +576,16 @@ pub fn api_jet_database_scan(
     pfn_callback: u64,
     grbit: u32,
 ) -> i32 needs { port_guest_mem.GuestMemSys, EsentExtHost } {
-    let valid_mask = SCAN_BIT_BATCH_START
-        | SCAN_BIT_BATCH_STOP
-        | SCAN_BIT_ZERO_PAGES
-        | SCAN_BIT_CONTINUOUS
-    if (grbit & bitnot_u32(valid_mask)) != 0u32 { return JET_ERR_INVALID_GRBIT }
-    let start = (grbit & SCAN_BIT_BATCH_START) != 0u32
-    let stop = (grbit & SCAN_BIT_BATCH_STOP) != 0u32
-    let continuous = (grbit & SCAN_BIT_CONTINUOUS) != 0u32
-    let mode_cnt = (if start { 1u32 } else { 0u32 })
-        + (if stop { 1u32 } else { 0u32 })
-        + (if continuous { 1u32 } else { 0u32 })
-    if mode_cnt != 1u32 { return JET_ERR_INVALID_GRBIT }
-    if pc_seconds != 0u64 && !valid_array(pc_seconds, 4u64, 1u64, true) {
-        return JET_ERR_INVALID_PARAMETER
+    let prep_opt = match database_scan_prepare(mut st, sesid, dbid, pc_seconds, pfn_callback, grbit) {
+        .Ok(v) => v
+        .Err(e) => return e
     }
-    if pfn_callback != 0u64 && !valid_callback(pfn_callback) { return JET_ERR_INVALID_PARAMETER }
-
-    let inst_id = if st.sessions.get_view(sesid) is .Some(s) { s.instance_id } else { return JET_ERR_INVALID_SESID }
-    let db_key = match session_db_key(st, sesid, dbid) { .Ok(k) => k, .Err(e) => return e }
-    let cat_id = match active_cat_id(st, sesid) { .Ok(c) => c, .Err(e) => return e }
-    if !cat_contains_db(st, cat_id, db_key) { return JET_ERR_DATABASE_NOT_FOUND }
-
-    if stop {
-        let removed = if st.instances.remove(inst_id) is .Some(inst) {
-            let r = inst.scan_active.remove(db_key)
-            st.instances.insert(inst_id, move inst)
-            r
-        } else { false }
-        if !removed { return JET_WRN_DATABASE_SCAN_NOT_RUNNING }
-        if pc_seconds != 0u64 { let _ = guest_wr_u32(pc_seconds, 0u32) }
-        return JET_ERR_SUCCESS
-    }
-    if st.instances.get_view(inst_id) is .Some(inst) {
-        if inst.scan_active.contains(db_key) { return JET_WRN_DATABASE_SCAN_ALREADY_RUNNING }
-    }
-    let cpg_pass = 1u32
-    if st.catalog_pool.get_view(cat_id) is .Some(slot) {
-        let .Some(db) = slot.dbs.get_view(db_key) else { return JET_ERR_DATABASE_NOT_FOUND }
-        if verify_ese0_db(db) is .Err(e) { return e }
-        cpg_pass = max_u32(db.space.reserved_count, 1u32)
-    }
-    if st.instances.remove(inst_id) is .Some(inst) {
-        let _ = inst.scan_active.insert(db_key.clone())
-        st.instances.insert(inst_id, move inst)
-    }
-    stats_record_read(mut st, cpg_pass)
-    if start {
+    let .Some(prep) = prep_opt else { return JET_ERR_SUCCESS }
+    if prep.start {
         if pfn_callback != 0u64 {
             let arg_buf: Vec<u8> = Vec.with_capacity(12u64)
             arg_buf.push_u64_le(0u64)
-            arg_buf.push_u32_le(cpg_pass)
+            arg_buf.push_u32_le(prep.cpg_pass)
             if stage_temp_bytes(mut st, arg_buf.view_of()) is .Some(ava) {
                 let _ = EsentExtHost.call_guest8(
                     pfn_callback,
@@ -549,9 +601,9 @@ pub fn api_jet_database_scan(
                 free_temp_va(mut st, ava)
             }
         }
-        if st.instances.remove(inst_id) is .Some(inst) {
-            let _ = inst.scan_active.remove(db_key)
-            st.instances.insert(inst_id, move inst)
+        if st.instances.remove(prep.inst_id) is .Some(inst) {
+            let _ = inst.scan_active.remove(prep.db_key)
+            st.instances.insert(prep.inst_id, move inst)
         }
         if pc_seconds != 0u64 { let _ = guest_wr_u32(pc_seconds, 0u32) }
     }

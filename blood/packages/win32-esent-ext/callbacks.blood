@@ -151,11 +151,16 @@ priv fn any_cursor_for_table(st: EsentExtState, table_id: u64) -> bool {
     false
 }
 
-/// Evict callback registrations and local-storage entries whose owning cursor
-/// or table has no remaining open cursors, firing the stored callback for each.
-pub fn callbacks_flush(mut st: EsentExtState) needs { EsentExtHost } {
+@derive(Copy)
+priv struct FlushEntry {
+    kind: u32
+    callback: u64
+    value: u64
+}
+
+priv fn callbacks_take_flush(mut st: EsentExtState) -> Vec<FlushEntry> {
     if st.callbacks.locals.len() == 0u64 && st.callbacks.entries.len() == 0u64 {
-        return
+        return []
     }
     let drop_entries: Vec<u64> = []
     let eks = st.callbacks.entries.keys_view()
@@ -190,31 +195,40 @@ pub fn callbacks_flush(mut st: EsentExtState) needs { EsentExtHost } {
         else if a.id > b.id { .Greater }
         else { .Equal }
     }
-    let release_kinds: Vec<u32> = []
-    let release_vals: Vec<LocalVal> = []
+    let out: Vec<FlushEntry> = []
     for i in 0u64..drop_locals.len() {
         let k = drop_locals[i]
         if st.callbacks.locals.remove(k) is .Some(lv) {
-            release_kinds.push(k.kind)
-            release_vals.push(lv)
+            out.push(FlushEntry { kind: k.kind, callback: lv.callback, value: lv.value })
         }
     }
-    for i in 0u64..release_vals.len() {
-        let lv = release_vals[i]
-        if valid_callback(lv.callback) {
+    move out
+}
+
+priv fn callbacks_emit_flush(items: [FlushEntry]) needs { EsentExtHost } {
+    for i in 0u64..items.len() {
+        let item = items[i]
+        if valid_callback(item.callback) {
             let _ = EsentExtHost.call_guest8(
-                lv.callback,
+                item.callback,
                 JET_SESID_NIL,
                 JET_DBID_NIL.to_u64(),
                 JET_TABLEID_NIL,
-                release_kinds[i].to_u64(),
-                lv.value,
+                item.kind.to_u64(),
+                item.value,
                 0u64,
                 0u64,
                 0u64,
             )
         }
     }
+}
+
+/// Evict callback registrations and local-storage entries whose owning cursor
+/// or table has no remaining open cursors, firing the stored callback for each.
+pub fn callbacks_flush(mut st: EsentExtState) needs { EsentExtHost } {
+    let items = callbacks_take_flush(mut st)
+    callbacks_emit_flush(items.view_of())
 }
 
 @derive(Copy, Eq, Show)
@@ -228,6 +242,21 @@ pub struct CallbackEvent {
     pub active: bool
 }
 
+priv fn callback_collect_ids(st: EsentExtState, table: u64, reason: u32) -> Vec<u64> {
+    let ids: Vec<u64> = []
+    let eks = st.callbacks.entries.keys_view()
+    let evs = st.callbacks.entries.values_view()
+    for i in 0u64..eks.len() {
+        if evs[i].table == table && (evs[i].flags & reason) != 0u32 {
+            ids.push(eks[i])
+        }
+    }
+    ids.sort_by { a, b =>
+        if a > b { .Less } else if a < b { .Greater } else { .Equal }
+    }
+    move ids
+}
+
 priv fn callback_event_emit(
     mut st: EsentExtState,
     ev: CallbackEvent,
@@ -235,17 +264,7 @@ priv fn callback_event_emit(
     stop_on_error: bool,
 ) -> Result<(), i32> needs { EsentExtHost } {
     if !ev.active { return .Ok(()) }
-    let ids: Vec<u64> = []
-    let eks = st.callbacks.entries.keys_view()
-    let evs = st.callbacks.entries.values_view()
-    for i in 0u64..eks.len() {
-        if evs[i].table == ev.table && (evs[i].flags & reason) != 0u32 {
-            ids.push(eks[i])
-        }
-    }
-    ids.sort_by { a, b =>
-        if a > b { .Less } else if a < b { .Greater } else { .Equal }
-    }
+    let ids = callback_collect_ids(st, ev.table, reason)
     for i in 0u64..ids.len() {
         let id = ids[i]
         let .Some(r) = st.callbacks.entries.lookup(id) else { continue }
@@ -276,12 +295,12 @@ priv fn callback_event_emit(
     .Ok(())
 }
 
-pub fn callback_before(
+priv fn callback_before_prepare(
     mut st: EsentExtState,
     sid: u64,
     tid: u64,
     delete: bool,
-) -> Result<CallbackEvent, i32> needs { EsentExtHost } {
+) -> Result<CallbackEvent, i32> {
     if !st.sessions.contains(sid) { return .Err(JET_ERR_INVALID_SESID) }
     let (dbid, table, pos, reason, ro) = {
         let .Some(c) = st.cursors.get_view(tid) else { return .Err(JET_ERR_INVALID_TABLE_ID) }
@@ -312,8 +331,21 @@ pub fn callback_before(
     if active {
         let _ = st.callbacks.active.insert(tid)
     }
-    if callback_event_emit(mut st, ev, reason, true) is .Err(e) {
-        if active {
+    .Ok(ev)
+}
+
+pub fn callback_before(
+    mut st: EsentExtState,
+    sid: u64,
+    tid: u64,
+    delete: bool,
+) -> Result<CallbackEvent, i32> needs { EsentExtHost } {
+    let ev = match callback_before_prepare(mut st, sid, tid, delete) {
+        .Ok(v) => v
+        .Err(e) => return .Err(e)
+    }
+    if callback_event_emit(mut st, ev, ev.reason, true) is .Err(e) {
+        if ev.active {
             let _ = st.callbacks.active.remove(tid)
         }
         return .Err(e)

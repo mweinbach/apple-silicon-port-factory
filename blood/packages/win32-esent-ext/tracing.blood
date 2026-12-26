@@ -82,6 +82,66 @@ priv const TRACE_DESCS: [str; 60] = [
     "BlockCacheOperations",
 ]
 
+@derive(Copy)
+priv struct PendingTrace {
+    tag_id: u32
+    cb: u64
+    ul: u64
+    msg_va: u64
+    prefix_va: u64
+    tid: u32
+}
+
+priv fn tracing_prepare(
+    mut st: EsentExtState,
+    tag_id: u32,
+    dbid: Option<u32>,
+    message: str,
+) -> Option<PendingTrace> needs { port_guest_mem.GuestMemSys, EsentExtHost } {
+    let idx = tag_id.to_u64()
+    if idx == 0u64 || idx >= JET_TRACETAG_MAX { return .None }
+    if !st.tracing.global_enabled || !st.tracing.tag_enabled[idx] || st.tracing.emit_callback == 0u64 {
+        return .None
+    }
+    let tid = EsentExtHost.current_tid()
+    if st.tracing.in_emit.contains(tid) { return .None }
+    if st.tracing.threadid_filter != 0u32 {
+        if st.tracing.threadid_filter == std.u32.MAX || st.tracing.threadid_filter != tid {
+            return .None
+        }
+    }
+    if dbid is .Some(id) {
+        if st.tracing.dbid_filter != DBID_FILTER_ALL
+            && (st.tracing.dbid_filter == JET_DBID_NIL || st.tracing.dbid_filter != id)
+        {
+            return .None
+        }
+    }
+    let cb = st.tracing.emit_callback
+    let ul = st.tracing.tag_data[idx]
+    if !valid_callback(cb) { return .None }
+    let prefix_copy: Option<Vec<u8>> = if st.tracing.prefix is .Some(pbuf) {
+        .Some(clone_u8_vec(pbuf.view_of()))
+    } else {
+        .None
+    }
+    let msg_bytes = text_z(message, false)
+    let .Some(msg_va) = stage_temp_bytes(mut st, msg_bytes.view_of()) else { return .None }
+    let prefix_va = if prefix_copy is .Some(pc) {
+        stage_temp_bytes(mut st, pc.view_of()) ?? 0u64
+    } else {
+        0u64
+    }
+    let _ = st.tracing.in_emit.insert(tid)
+    .Some(PendingTrace { tag_id, cb, ul, msg_va, prefix_va, tid })
+}
+
+priv fn tracing_finish(mut st: EsentExtState, pt: PendingTrace) needs { port_guest_mem.GuestMemSys } {
+    let _ = st.tracing.in_emit.remove(pt.tid)
+    free_temp_va(mut st, pt.msg_va)
+    free_temp_va(mut st, pt.prefix_va)
+}
+
 /// Emit a trace message to the registered guest `JET_PFNTRACEEMIT` callback if
 /// tracing is enabled and the tag, thread ID, and DBID filters all pass.
 pub fn tracing_emit(
@@ -90,55 +150,19 @@ pub fn tracing_emit(
     dbid: Option<u32>,
     message: str,
 ) needs { port_guest_mem.GuestMemSys, EsentExtHost } {
-    let idx = tag_id.to_u64()
-    if idx == 0u64 || idx >= JET_TRACETAG_MAX { return }
-    if !st.tracing.global_enabled || !st.tracing.tag_enabled[idx] || st.tracing.emit_callback == 0u64 {
-        return
-    }
-    let tid = EsentExtHost.current_tid()
-    if st.tracing.in_emit.contains(tid) { return }
-    if st.tracing.threadid_filter != 0u32 {
-        if st.tracing.threadid_filter == std.u32.MAX || st.tracing.threadid_filter != tid {
-            return
-        }
-    }
-    if dbid is .Some(id) {
-        if st.tracing.dbid_filter != DBID_FILTER_ALL
-            && (st.tracing.dbid_filter == JET_DBID_NIL || st.tracing.dbid_filter != id)
-        {
-            return
-        }
-    }
-    let cb = st.tracing.emit_callback
-    let ul = st.tracing.tag_data[idx]
-    if !valid_callback(cb) { return }
-    let prefix_copy: Option<Vec<u8>> = if st.tracing.prefix is .Some(pbuf) {
-        .Some(clone_u8_vec(pbuf.view_of()))
-    } else {
-        .None
-    }
-    let msg_bytes = text_z(message, false)
-    let .Some(msg_va) = stage_temp_bytes(mut st, msg_bytes.view_of()) else { return }
-    let prefix_va = if prefix_copy is .Some(pc) {
-        stage_temp_bytes(mut st, pc.view_of()) ?? 0u64
-    } else {
-        0u64
-    }
-    let _ = st.tracing.in_emit.insert(tid)
+    let .Some(pt) = tracing_prepare(mut st, tag_id, dbid, message) else { return }
     let _ = EsentExtHost.call_guest8(
-        cb,
-        tag_id.to_u64(),
-        prefix_va,
-        msg_va,
-        ul,
+        pt.cb,
+        pt.tag_id.to_u64(),
+        pt.prefix_va,
+        pt.msg_va,
+        pt.ul,
         0u64,
         0u64,
         0u64,
         0u64,
     )
-    let _ = st.tracing.in_emit.remove(tid)
-    free_temp_va(mut st, msg_va)
-    free_temp_va(mut st, prefix_va)
+    tracing_finish(mut st, pt)
 }
 
 priv fn register_single_tag(

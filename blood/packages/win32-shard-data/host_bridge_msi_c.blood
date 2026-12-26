@@ -232,13 +232,26 @@ priv layer WaveMsiCHost(
     fn install_format_record(handle: Option<u32>, rec: win32_msi_c.MsiRecord) -> Result<str, u32> {
         let tmpl = if rec.fields.is_empty() { "" } else { rec.as_string(0u64) }
         let .Some(h) = handle else { return .Ok(move tmpl) }
+        let fields: Vec<Option<str>> = Vec.with_capacity(rec.fields.len())
+        for i in 0u64..rec.fields.len() {
+            if rec.fields[i] is .Null {
+                fields.push(.None)
+            } else {
+                fields.push(.Some(rec.as_string(i)))
+            }
+        }
         provide { WaveMsiCoreHost(sh) } {
             sh.with { tbl =>
                 match tbl.try_claim<Vec<win32_msi_core.MsiCoreState>>(SLOT_MSI_CORE) {
                     .Claimed { lease, value } => {
                         let res: Result<str, u32> = if value.is_empty() { .Err(WB_ERR_INVALID_HANDLE) } else {
                             match value[0].installs.values.get_view(h) {
-                                .Some(inst) => win32_msi_core.format_install_text(value[0], inst, tmpl)
+                                .Some(inst) => match win32_msi_core.render_with_props(
+                                    value[0], tmpl, inst.properties, inst.plan, inst.db_id, fields.view_of(), win32_msi_core.FMT_MAX_WORK,
+                                ) {
+                                    .Ok((text, _)) => .Ok(move text)
+                                    .Err(e) => .Err(e)
+                                }
                                 .None => .Err(WB_ERR_INVALID_HANDLE)
                             }
                         }

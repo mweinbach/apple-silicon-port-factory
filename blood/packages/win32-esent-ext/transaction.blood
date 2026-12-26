@@ -223,7 +223,7 @@ pub fn tx_begin(mut st: EsentExtState, sid: u64, flags: u32) -> i32 {
     JET_ERR_SUCCESS
 }
 
-pub fn tx_commit(mut st: EsentExtState, sid: u64, flags: u32) -> i32 needs { EsentExtHost } {
+priv fn tx_commit_no_flush(mut st: EsentExtState, sid: u64, flags: u32) -> i32 needs { EsentExtHost } {
     if !st.sessions.contains(sid) { return JET_ERR_INVALID_SESID }
     if flags == 2u32 || flags == 8u32 { return JET_ERR_SUCCESS }
     if flags != 0u32 && flags != 1u32 { return JET_ERR_INVALID_GRBIT }
@@ -301,11 +301,18 @@ pub fn tx_commit(mut st: EsentExtState, sid: u64, flags: u32) -> i32 needs { Ese
             reconcile_session(mut st, others[i], false)
         }
     }
-    callbacks_flush(mut st)
     JET_ERR_SUCCESS
 }
 
-pub fn tx_rollback(mut st: EsentExtState, sid: u64, flags: u32) -> i32 needs { EsentExtHost } {
+pub fn tx_commit(mut st: EsentExtState, sid: u64, flags: u32) -> i32 needs { EsentExtHost } {
+    let rc = tx_commit_no_flush(mut st, sid, flags)
+    if rc == JET_ERR_SUCCESS && flags != 2u32 && flags != 8u32 {
+        callbacks_flush(mut st)
+    }
+    rc
+}
+
+priv fn tx_rollback_no_flush(mut st: EsentExtState, sid: u64, flags: u32) -> i32 {
     if (flags & bitnot_u32(1u32)) != 0u32 { return JET_ERR_INVALID_GRBIT }
     let .Some(sess) = st.sessions.remove(sid) else { return JET_ERR_INVALID_SESID }
     if sess.depth() == 0u32 {
@@ -339,8 +346,13 @@ pub fn tx_rollback(mut st: EsentExtState, sid: u64, flags: u32) -> i32 needs { E
     }
     reconcile_session(mut st, sid, true)
     release_temporary(mut st, sid)
-    callbacks_flush(mut st)
     JET_ERR_SUCCESS
+}
+
+pub fn tx_rollback(mut st: EsentExtState, sid: u64, flags: u32) -> i32 needs { EsentExtHost } {
+    let rc = tx_rollback_no_flush(mut st, sid, flags)
+    if rc == JET_ERR_SUCCESS { callbacks_flush(mut st) }
+    rc
 }
 
 pub fn api_jet_get_session_info(

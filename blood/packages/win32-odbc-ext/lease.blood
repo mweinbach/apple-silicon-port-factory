@@ -1,0 +1,666 @@
+// SPDX-License-Identifier: LGPL-2.1-or-later
+// Derived from crates/win32-rt/src/misc/{odbc32,odbccp32}.rs,
+// crates/win32-rt/src/misc/odbc32/{odbc157,retail}.rs, and
+// crates/win32-rt/src/misc/odbccp32/retail.rs (adapted from Wine 11.23 /
+// 12.0-rc2 dlls/{odbc32,odbccp32}/).
+// Copyright 1993-2026 the Wine project authors, 1999 Xiang Li, Corel
+// Corporation, and Port Factory contributors.
+// See THIRD_PARTY_NOTICES.md and LICENSE-LGPL-2.1.
+// Ownership-transfer lease service and unlocked re-entrant dispatcher for
+// `win32_odbc_ext` (slot `0x86`):
+//   - Releases `OdbcExtStateLease` while waiting on cross-thread `LockHandle`
+//     ownership (matching `odbc157.rs` `Mutex` + `Condvar` contract for
+//     `LockHandle`, live `SQL*` handle consumers, and handle-generic retail
+//     diagnostics, unlocking `zero_odbc157:278`).
+//   - Releases `OdbcExtStateLease` across `ValidateErrorQueue` (`#166`)
+//     Win64 callbacks, `SelectTransDlg` (`#250`) `ConfigTranslator` / dialog
+//     calls, and `SQLLoad{DataSources,Driver}ListBox` (`#226`, `#227`)
+//     `SendMessageW` calls.
+namespace win32_odbc_ext
+
+/// Ownership-transfer lease over `OdbcExtState` (matches `gen_win32_shards.py`
+/// `"lease_service": true` contract).
+pub service OdbcExtStateLease {
+    fn take() -> Option<OdbcExtState>
+    fn put(move st: OdbcExtState)
+}
+
+/// Outcome of `try_dispatch_unlocked`.
+@derive(Copy)
+pub enum OdbcExtUnlockedResult {
+    Handled(u64)
+    StateUnavailable
+    Fallback
+}
+
+priv const WAIT_INIT_NS: u64 = 50_000u64
+priv const WAIT_MAX_NS: u64 = 1_000_000u64
+
+priv fn wait_brief_ns(ns: u64) {
+    let wf = std.sync.WaitFlag.new()
+    let _ = wf.wait_timeout(ns)
+    std.sync.WaitFlag.close(move wf)
+}
+
+priv fn next_wait_ns(cur: u64) -> u64 {
+    let doubled = cur * 2u64
+    if doubled > WAIT_MAX_NS { WAIT_MAX_NS } else { doubled }
+}
+
+priv fn is_contended_by_peer(st: OdbcExtState, id: u64, expected: Option<i16>, me: u64) -> bool {
+    if id == 0u64 || !handle_is_live(st, id, expected) { return false }
+    if st.locks.lookup(id) is .Some(entry) {
+        return entry.owner_tid != me && entry.depth > 0u64
+    }
+    false
+}
+
+/// Wait with `OdbcExtStateLease` released until neither `(h1, t1)` nor optional
+/// `(h2, t2)` is locked by another thread (or becomes retired/destroyed).
+/// Returns `.Some(st)` holding the lease when ready, or `.None` if `take()` failed.
+priv fn take_when_uncontended(
+    h1: u64,
+    t1: Option<i16>,
+    h2: u64,
+    t2: Option<i16>,
+) -> Option<OdbcExtState> needs { OdbcExtHost, OdbcExtStateLease } {
+    let me = OdbcExtHost.current_thread_id()
+    let step = WAIT_INIT_NS
+    loop {
+        let .Some(st) = OdbcExtStateLease.take() else { return .None }
+        if st.destroyed { return .Some(move st) }
+        let busy1 = is_contended_by_peer(st, h1, t1, me)
+        let busy2 = h2 != 0u64 && h2 != h1 && is_contended_by_peer(st, h2, t2, me)
+        if !busy1 && !busy2 {
+            return .Some(move st)
+        }
+        OdbcExtStateLease.put(move st)
+        wait_brief_ns(step)
+        step = next_wait_ns(step)
+    }
+}
+
+/// Wait until `(handle, expected)` is uncontended, then acquire (or recurse on)
+/// `handle` if it is still live.
+priv fn lock_handle_unlocked(
+    handle: u64,
+    handle_type: i32,
+    lock: i32,
+) -> OdbcExtUnlockedResult needs { OdbcExtHost, OdbcExtStateLease } {
+    let .Some(ty) = parse_lock_handle_type(handle_type) else {
+        let .Some(st) = OdbcExtStateLease.take() else { return .StateUnavailable }
+        let dead = st.destroyed
+        OdbcExtStateLease.put(move st)
+        return if dead { .Fallback } else { .Handled(0u64) }
+    }
+    if handle == 0u64 || lock == 0i32 {
+        let .Some(st) = OdbcExtStateLease.take() else { return .StateUnavailable }
+        if st.destroyed {
+            OdbcExtStateLease.put(move st)
+            return .Fallback
+        }
+        if handle != 0u64 && handle_is_live(st, handle, .Some(ty)) {
+            release_handle_lock(mut st, handle)
+        }
+        OdbcExtStateLease.put(move st)
+        return .Handled(0u64)
+    }
+    let .Some(st) = take_when_uncontended(handle, .Some(ty), 0u64, .None) else {
+        return .StateUnavailable
+    }
+    if st.destroyed {
+        OdbcExtStateLease.put(move st)
+        return .Fallback
+    }
+    let _ = acquire_handle_lock(mut st, handle, .Some(ty))
+    OdbcExtStateLease.put(move st)
+    .Handled(0u64)
+}
+
+priv fn validate_error_queue_unlocked(
+    handle: u64,
+    validator: u64,
+) -> OdbcExtUnlockedResult needs { port_guest_mem.GuestMemSys, OdbcExtHost, OdbcExtStateLease } {
+    if handle == 0u64 || !OdbcExtHost.valid_callback(validator) {
+        let .Some(st) = OdbcExtStateLease.take() else { return .StateUnavailable }
+        let dead = st.destroyed
+        OdbcExtStateLease.put(move st)
+        return if dead { .Fallback } else { .Handled(i32_to_rax(WIN32_FALSE)) }
+    }
+    let .Some(st) = take_when_uncontended(handle, .None, 0u64, .None) else {
+        return .StateUnavailable
+    }
+    if st.destroyed {
+        OdbcExtStateLease.put(move st)
+        return .Fallback
+    }
+    let scratch = ensure_scratch_page(mut st)
+    if scratch == 0u64 {
+        OdbcExtStateLease.put(move st)
+        return .Handled(i32_to_rax(WIN32_FALSE))
+    }
+    let locked = acquire_handle_lock(mut st, handle, .None)
+    let states_opt: Option<Vec<str>> = if handle_diag_len(st, handle) is .Some(n) {
+        let xs: Vec<str> = Vec.with_capacity(n)
+        for i in 0u64..n {
+            if handle_diag_get(st, handle, i) is .Some(rec) {
+                xs.push(diag_sqlstate_str(rec.sqlstate))
+            }
+        }
+        .Some(move xs)
+    } else {
+        .None
+    }
+    if locked { release_handle_lock(mut st, handle) }
+    OdbcExtStateLease.put(move st)
+    let .Some(states) = states_opt else { return .Handled(i32_to_rax(WIN32_FALSE)) }
+    let buf_va = scratch + 0x40u64
+    for i in 0u64..states.len() {
+        if !OdbcExtHost.valid_callback(validator) { return .Handled(i32_to_rax(WIN32_FALSE)) }
+        let s = states[i]
+        for j in 0u64..5u64 {
+            let b = if j < s.len() { s.byte(j) } else { 0u8 }
+            let _ = wr_u16(buf_va + j * 2u64, b.to_u16())
+        }
+        let _ = wr_u16(buf_va + 10u64, 0u16)
+        let .Some(ret) = OdbcExtHost.call_guest1(validator, buf_va) else {
+            return .Handled(i32_to_rax(WIN32_FALSE))
+        }
+        if low_u32(ret) == 0u32 { return .Handled(i32_to_rax(WIN32_FALSE)) }
+    }
+    .Handled(i32_to_rax(WIN32_TRUE))
+}
+
+priv fn select_trans_ok_unlocked(
+    scratch: u64,
+    hdlg: u64,
+    selected: str,
+    params_va: u64,
+    params: SelectTransParams,
+) -> Option<bool> needs { port_guest_mem.GuestMemSys, OdbcExtHost, OdbcExtStateLease } {
+    let .Some(st0) = OdbcExtStateLease.take() else { return .None }
+    let setup_opt = cfg_get_value_ci(st0.config, "ODBCINST.INI", selected, "Setup")
+    OdbcExtStateLease.put(move st0)
+    let .Some(setup_path) = setup_opt else { return .Some(false) }
+    if setup_path.is_empty() || !OdbcExtHost.has_loader() { return .Some(false) }
+    let hmod = OdbcExtHost.load_library_ex(setup_path, LOAD_WITH_ALTERED_SEARCH_PATH)
+    if hmod == 0u64 { return .Some(false) }
+    let proc = OdbcExtHost.get_proc_address(hmod, "ConfigTranslator")
+    if proc == 0u64 || !OdbcExtHost.valid_callback(proc) {
+        OdbcExtHost.free_library(hmod)
+        return .Some(false)
+    }
+    if params.pv_option == 0u64 || mem_inaccessible(params.pv_option, 4u64, true) {
+        OdbcExtHost.free_library(hmod)
+        return .Some(false)
+    }
+    let opt_val = rd_u32(params.pv_option) ?? 0u32
+    let opt_va = scratch + SCR_OPT_OFF
+    let _ = wr_u32(opt_va, opt_val)
+    let .Some(cb_ret) = OdbcExtHost.call_guest2(proc, hdlg, opt_va) else {
+        OdbcExtHost.free_library(hmod)
+        return .Some(false)
+    }
+    if low_u32(cb_ret) == 0u32 {
+        OdbcExtHost.free_library(hmod)
+        return .Some(false)
+    }
+    let out_opt = rd_u32(opt_va) ?? opt_val
+    let .Some(st1) = OdbcExtStateLease.take() else {
+        OdbcExtHost.free_library(hmod)
+        return .None
+    }
+    let trans_opt = cfg_get_value_ci(st1.config, "ODBCINST.INI", selected, "Translator")
+    OdbcExtStateLease.put(move st1)
+    let .Some(trans_path) = trans_opt else {
+        OdbcExtHost.free_library(hmod)
+        return .Some(false)
+    }
+    if trans_path.is_empty() {
+        OdbcExtHost.free_library(hmod)
+        return .Some(false)
+    }
+    let .Some(live) = read_trans_params(params_va) else {
+        OdbcExtHost.free_library(hmod)
+        return .Some(false)
+    }
+    if !OdbcExtHost.is_window(hdlg)
+        || OdbcExtHost.get_window_long_ptr(hdlg, GWLP_USERDATA).cast_unsigned() != params_va
+        || !mem_writable_opt(live.pv_option, 4u64)
+        || !mem_writable_opt(live.pcb_name_out, 2u64)
+        || !mem_writable_opt(live.pcb_path_out, 2u64)
+        || !mem_writable_opt(live.lpsz_name, live.cb_name_max.to_u64() * 2u64)
+        || !mem_writable_opt(live.lpsz_path, live.cb_path_max.to_u64() * 2u64)
+    {
+        OdbcExtHost.free_library(hmod)
+        return .Some(false)
+    }
+    let name_len = write_wide_bounded_safe(live.lpsz_name, live.cb_name_max, selected)
+    if live.pcb_name_out != 0u64 { let _ = wr_u16(live.pcb_name_out, name_len) }
+    let path_len = write_wide_bounded_safe(live.lpsz_path, live.cb_path_max, trans_path)
+    if live.pcb_path_out != 0u64 { let _ = wr_u16(live.pcb_path_out, path_len) }
+    if live.pv_option != 0u64 { let _ = wr_u32(live.pv_option, out_opt) }
+    OdbcExtHost.free_library(hmod)
+    .Some(true)
+}
+
+priv fn select_trans_dlg_unlocked(
+    hdlg: u64,
+    msg: u32,
+    wparam: u64,
+    lparam: i64,
+) -> OdbcExtUnlockedResult needs { port_guest_mem.GuestMemSys, OdbcExtHost, OdbcExtStateLease } {
+    if hdlg == 0u64 || !OdbcExtHost.is_window(hdlg) {
+        let .Some(st) = OdbcExtStateLease.take() else { return .StateUnavailable }
+        let dead = st.destroyed
+        OdbcExtStateLease.put(move st)
+        return if dead { .Fallback } else { .Handled(0u64) }
+    }
+    let .Some(st0) = OdbcExtStateLease.take() else { return .StateUnavailable }
+    if st0.destroyed {
+        OdbcExtStateLease.put(move st0)
+        return .Fallback
+    }
+    let scratch = ensure_scratch_page(mut st0)
+    OdbcExtStateLease.put(move st0)
+    if scratch == 0u64 { return .Handled(0u64) }
+    let stored_va = OdbcExtHost.get_window_long_ptr(hdlg, GWLP_USERDATA).cast_unsigned()
+    if msg == WM_INITDIALOG {
+        let _ = OdbcExtHost.set_window_long_ptr(hdlg, GWLP_USERDATA, lparam)
+        center_window(hdlg)
+        let list_hwnd = OdbcExtHost.get_dlg_item(hdlg, IDC_TRANS_LIST)
+        if list_hwnd != 0u64 && OdbcExtHost.is_window(list_hwnd) {
+            let .Some(st1) = OdbcExtStateLease.take() else { return .StateUnavailable }
+            let translators = cfg_section_keys_sorted(st1.config, "ODBCINST.INI", "ODBC Translators")
+            OdbcExtStateLease.put(move st1)
+            for i in 0u64..translators.len() {
+                let (va, _) = write_scratch_wide(scratch, SCR_TEXT_OFF, translators[i])
+                let _ = OdbcExtHost.send_message_w(list_hwnd, LB_ADDSTRING, 0u64, va.cast_signed())
+            }
+            let (no_va, _) = write_scratch_wide(scratch, SCR_TEXT_OFF, NO_TRANSLATOR_LABEL)
+            let _ = OdbcExtHost.send_message_w(list_hwnd, LB_INSERTSTRING, 0u64, no_va.cast_signed())
+            let sel_idx: i32 = if read_trans_params(lparam.cast_unsigned()) is .Some(params) {
+                if params.lpsz_name != 0u64 {
+                    if read_terminated_text(params.lpsz_name, true, MAX_TRANS_NAME_CHARS + 1u64) is .Some(initial) {
+                        if !initial.is_empty() { find_exact_listbox_index(scratch, list_hwnd, initial) } else { 0i32 }
+                    } else { 0i32 }
+                } else { 0i32 }
+            } else { 0i32 }
+            let _ = OdbcExtHost.send_message_w(list_hwnd, LB_SETCURSEL, sel_idx.to_i64().cast_unsigned(), 0i64)
+            let _ = OdbcExtHost.set_focus(list_hwnd)
+        }
+        return .Handled(0u64)
+    }
+    if msg == WM_COMMAND {
+        let ctrl_id = low_u16(wparam)
+        let notify = low_u16(wparam >> 16u64)
+        if ctrl_id == IDOK {
+            let list_hwnd = OdbcExtHost.get_dlg_item(hdlg, IDC_TRANS_LIST)
+            if list_hwnd == 0u64 || !OdbcExtHost.is_window(list_hwnd) { return .Handled(1u64) }
+            let cur = OdbcExtHost.send_message_w(list_hwnd, LB_GETCURSEL, 0u64, 0i64)
+            if cur < 0i64 { return .Handled(1u64) }
+            let tlen = OdbcExtHost.send_message_w(list_hwnd, LB_GETTEXTLEN, cur.cast_unsigned(), 0i64)
+            if tlen < 0i64 || tlen.cast_unsigned() > MAX_TRANS_NAME_CHARS { return .Handled(1u64) }
+            let buf_va = scratch + SCR_TEXT_OFF
+            let _ = zero_guest_bytes(buf_va, (tlen.cast_unsigned() + 1u64) * 2u64)
+            let got = OdbcExtHost.send_message_w(list_hwnd, LB_GETTEXT, cur.cast_unsigned(), buf_va.cast_signed())
+            if got < 0i64 { return .Handled(1u64) }
+            let selected = read_wide_z(buf_va, tlen.cast_unsigned() + 1u64)
+            let .Some(params) = read_trans_params(stored_va) else { return .Handled(1u64) }
+            if ascii_eq_ci(selected, NO_TRANSLATOR_LABEL) {
+                if params.pcb_path_out != 0u64 && !mem_inaccessible(params.pcb_path_out, 2u64, true) {
+                    let _ = wr_u16(params.pcb_path_out, 0u16)
+                }
+                if params.pcb_name_out != 0u64 && !mem_inaccessible(params.pcb_name_out, 2u64, true) {
+                    let _ = wr_u16(params.pcb_name_out, 0u16)
+                }
+                let _ = OdbcExtHost.end_dialog(hdlg, IDOK.to_i64())
+                return .Handled(1u64)
+            }
+            let .Some(ok) = select_trans_ok_unlocked(scratch, hdlg, selected, stored_va, params) else {
+                return .StateUnavailable
+            }
+            if ok { let _ = OdbcExtHost.end_dialog(hdlg, IDOK.to_i64()) }
+            return .Handled(1u64)
+        }
+        if ctrl_id == IDCANCEL {
+            let .Some(st1) = OdbcExtStateLease.take() else { return .StateUnavailable }
+            cfg_push_error(mut st1.config, ODBC_ERROR_USER_CANCELED, "User canceled")
+            OdbcExtStateLease.put(move st1)
+            let _ = OdbcExtHost.end_dialog(hdlg, IDCANCEL.to_i64())
+            return .Handled(1u64)
+        }
+        if ctrl_id == IDHELP_ODBC { return .Handled(1u64) }
+        if ctrl_id == IDC_TRANS_LIST.cast_unsigned().to_u16() && notify == LBN_DBLCLK {
+            let _ = OdbcExtHost.post_message_a(hdlg, WM_COMMAND, IDOK.to_u64(), 0i64)
+            return .Handled(1u64)
+        }
+    }
+    .Handled(0u64)
+}
+
+priv fn load_driver_list_box_unlocked(
+    hwnd: u64,
+) -> OdbcExtUnlockedResult needs { port_guest_mem.GuestMemSys, OdbcExtHost, OdbcExtStateLease } {
+    let .Some(st0) = OdbcExtStateLease.take() else { return .StateUnavailable }
+    if st0.destroyed {
+        OdbcExtStateLease.put(move st0)
+        return .Fallback
+    }
+    let scratch = if hwnd != 0u64 && OdbcExtHost.is_window(hwnd) { ensure_scratch_page(mut st0) } else { 0u64 }
+    let rows: Vec<(str, Option<str>)> = []
+    if scratch != 0u64 {
+        let drv_names = cfg_section_keys_sorted(st0.config, "ODBCINST.INI", "ODBC Drivers")
+        for i in 0u64..drv_names.len() {
+            let dname = drv_names[i]
+            let dpath = cfg_get_value_ci(st0.config, "ODBCINST.INI", dname, "Driver")
+            rows.push((dname.clone(), move dpath))
+        }
+    }
+    OdbcExtStateLease.put(move st0)
+    if scratch == 0u64 { return .Handled(0u64) }
+    let cur_style = OdbcExtHost.get_window_long_ptr(hwnd, GWL_STYLE).cast_unsigned()
+    let new_style = (cur_style & (std.u64.MAX ^ 0x3u64)) | 0x19u64
+    let _ = OdbcExtHost.set_window_long_ptr(hwnd, GWL_STYLE, new_style.cast_signed())
+    let lvc = scratch + SCR_STRUCT_OFF
+    for col in 0u64..5u64 {
+        let (tva, _) = write_scratch_wide(scratch, SCR_TEXT_OFF, DRIVER_COLUMNS[col])
+        let _ = zero_guest_bytes(lvc, 0x38u64)
+        let _ = wr_u32(lvc + 0x00u64, LVCF_ALL_DRIVER)
+        let _ = wr_i32(lvc + 0x08u64, 100i32)
+        let _ = wr_u64(lvc + 0x10u64, tva)
+        let _ = wr_i32(lvc + 0x1Cu64, col.to_i32())
+        let rc = OdbcExtHost.send_message_w(hwnd, LVM_INSERTCOLUMNW, col, lvc.cast_signed())
+        if rc.to_i32() == -1i32 { return .Handled(0u64) }
+    }
+    let lvi = scratch + SCR_STRUCT_OFF
+    for row in 0u64..rows.len() {
+        if !OdbcExtHost.is_window(hwnd) { return .Handled(0u64) }
+        let dname = rows[row].0
+        let (dva, _) = write_scratch_wide(scratch, SCR_TEXT_OFF, dname)
+        let _ = zero_guest_bytes(lvi, 0x58u64)
+        let _ = wr_u32(lvi + 0x00u64, LVIF_TEXT)
+        let _ = wr_i32(lvi + 0x04u64, row.to_i32())
+        let _ = wr_u64(lvi + 0x18u64, dva)
+        let ins = OdbcExtHost.send_message_w(hwnd, LVM_INSERTITEMW, 0u64, lvi.cast_signed()).to_i32()
+        if ins != -1i32 {
+            if rows[row].1 is .Some(dpath) {
+                if !dpath.is_empty() {
+                    let vi = OdbcExtHost.query_file_version_company(dpath)
+                    let ver = if vi.version is .Some(v) { v.clone() } else { NOT_MARKED_LABEL }
+                    let comp = if vi.company is .Some(c) { c.clone() } else { NOT_MARKED_LABEL }
+                    let fup = file_basename_upper(dpath)
+                    let dt = if OdbcExtHost.query_file_short_date(dpath) is .Some(d) { d.clone() } else { NOT_MARKED_LABEL }
+                    set_lv_subitem_text(scratch, hwnd, ins, 1i32, ver)
+                    set_lv_subitem_text(scratch, hwnd, ins, 2i32, comp)
+                    set_lv_subitem_text(scratch, hwnd, ins, 3i32, fup)
+                    set_lv_subitem_text(scratch, hwnd, ins, 4i32, dt)
+                }
+            }
+        }
+    }
+    if !OdbcExtHost.is_window(hwnd) { return .Handled(0u64) }
+    for col in 0u64..5u64 {
+        let _ = OdbcExtHost.send_message_w(hwnd, LVM_SETCOLUMNWIDTH, col, LVSCW_AUTOSIZE_USEHEADER)
+    }
+    let count = OdbcExtHost.send_message_w(hwnd, LVM_GETITEMCOUNT, 0u64, 0i64).to_i32()
+    let _ = OdbcExtHost.enable_window(hwnd, count != 0i32)
+    let _ = OdbcExtHost.enable_window(hwnd, true)
+    .Handled(0u64)
+}
+
+priv fn load_dsn_list_box_unlocked(
+    hwnd: u64,
+) -> OdbcExtUnlockedResult needs { port_guest_mem.GuestMemSys, OdbcExtHost, OdbcExtStateLease } {
+    if hwnd == 0u64 || !OdbcExtHost.is_window(hwnd) {
+        let .Some(st) = OdbcExtStateLease.take() else { return .StateUnavailable }
+        let dead = st.destroyed
+        OdbcExtStateLease.put(move st)
+        return if dead { .Fallback } else { .Handled(0u64) }
+    }
+    let .Some(st0) = OdbcExtStateLease.take() else { return .StateUnavailable }
+    if st0.destroyed {
+        OdbcExtStateLease.put(move st0)
+        return .Fallback
+    }
+    let scratch = ensure_scratch_page(mut st0)
+    OdbcExtStateLease.put(move st0)
+    if scratch == 0u64 { return .Handled(0u64) }
+    let lvi = scratch + SCR_STRUCT_OFF
+    let tbuf = scratch + SCR_TEXT_OFF
+    let prev_name = ""
+    let prev_lparam: i64 = 0i64
+    let sel_idx = OdbcExtHost.send_message_w(hwnd, LVM_GETNEXTITEM, std.u64.MAX, LVNI_SELECTED).to_i32()
+    if sel_idx >= 0i32 {
+        let _ = zero_guest_bytes(tbuf, 256u64)
+        let _ = zero_guest_bytes(lvi, 0x58u64)
+        let _ = wr_u64(lvi + 0x18u64, tbuf)
+        let _ = wr_i32(lvi + 0x20u64, 128i32)
+        let _ = OdbcExtHost.send_message_w(hwnd, LVM_GETITEMTEXTW, sel_idx.to_i64().cast_unsigned(), lvi.cast_signed())
+        prev_name = read_wide_z(tbuf, 128u64)
+        let _ = zero_guest_bytes(lvi, 0x58u64)
+        let _ = wr_u32(lvi + 0x00u64, LVIF_PARAM)
+        let _ = wr_i32(lvi + 0x04u64, sel_idx)
+        let _ = OdbcExtHost.send_message_w(hwnd, LVM_GETITEMW, 0u64, lvi.cast_signed())
+        prev_lparam = rd_i64(lvi + 0x28u64) ?? 0i64
+    }
+    let _ = OdbcExtHost.send_message_w(hwnd, LVM_DELETEALLITEMS, 0u64, 0i64)
+    let .Some(st1) = OdbcExtStateLease.take() else { return .StateUnavailable }
+    let mode = st1.config.config_mode
+    let dsns = cfg_section_entries_sorted(st1.config, "ODBC.INI", "ODBC Data Sources", false)
+    let installed = cfg_installed_driver_names(st1.config)
+    let default_drv: Option<str> = .None
+    if cfg_get_value_ci(st1.config, "ODBCINST.INI", "Default", "Driver") is .Some(dname) {
+        if !dname.is_empty() {
+            let a_opt = cfg_get_value_ci(st1.config, "ODBCINST.INI", dname, "Driver")
+            let b_opt = cfg_get_value_ci(st1.config, "ODBC.INI", "Default", "Driver")
+            if a_opt is .Some(a) && b_opt is .Some(b) {
+                if !a.is_empty() && !b.is_empty() && file_basename_upper(a) == file_basename_upper(b) {
+                    default_drv = .Some(dname.clone())
+                }
+            }
+        }
+    }
+    OdbcExtStateLease.put(move st1)
+    let base_flags: u32 = if mode == ODBC_USER_DSN { 0x04u32 } else { 0x0Cu32 }
+    let row_idx: i32 = 0i32
+    let has_any = false
+    for i in 0u64..dsns.len() {
+        if !OdbcExtHost.is_window(hwnd) { return .Handled(0u64) }
+        let dsn_name = dsns[i].0
+        let drv_name = dsns[i].1
+        if utf16_unit_len(dsn_name) > MAX_DSN_NAME_CHARS || drv_name.is_empty() { continue }
+        let flags = base_flags | compute_driver_arch_bits(drv_name, installed.view_of())
+        let .Some(plat) = dsn_platform_label(mode, flags) else { return .Handled(0u64) }
+        let (nva, _) = write_scratch_wide(scratch, SCR_TEXT_OFF, dsn_name)
+        let _ = zero_guest_bytes(lvi, 0x58u64)
+        let _ = wr_u32(lvi + 0x00u64, LVIF_DSN_INSERT)
+        let _ = wr_i32(lvi + 0x04u64, row_idx)
+        let _ = wr_u32(lvi + 0x10u64, LVIS_FOCUSED_SEL)
+        let _ = wr_u64(lvi + 0x18u64, nva)
+        let _ = wr_i64(lvi + 0x28u64, flags.to_i64())
+        let ins = OdbcExtHost.send_message_w(hwnd, LVM_INSERTITEMW, 0u64, lvi.cast_signed()).to_i32()
+        if ins == -1i32 { return .Handled(0u64) }
+        set_lv_subitem_text(scratch, hwnd, ins, 1i32, plat)
+        set_lv_subitem_text(scratch, hwnd, ins, 2i32, drv_name)
+        has_any = true
+        row_idx += 1i32
+    }
+    if default_drv is .Some(ddrv) {
+        if !OdbcExtHost.is_window(hwnd) { return .Handled(0u64) }
+        let flags = base_flags | compute_driver_arch_bits(ddrv, installed.view_of())
+        let .Some(plat) = dsn_platform_label(mode, flags) else { return .Handled(0u64) }
+        let (nva, _) = write_scratch_wide(scratch, SCR_TEXT_OFF, "Default")
+        let _ = zero_guest_bytes(lvi, 0x58u64)
+        let _ = wr_u32(lvi + 0x00u64, LVIF_DSN_INSERT)
+        let _ = wr_i32(lvi + 0x04u64, row_idx)
+        let _ = wr_u32(lvi + 0x10u64, LVIS_FOCUSED_SEL)
+        let _ = wr_u64(lvi + 0x18u64, nva)
+        let _ = wr_i64(lvi + 0x28u64, flags.to_i64())
+        let ins = OdbcExtHost.send_message_w(hwnd, LVM_INSERTITEMW, 0u64, lvi.cast_signed()).to_i32()
+        if ins == -1i32 { return .Handled(0u64) }
+        set_lv_subitem_text(scratch, hwnd, ins, 1i32, plat)
+        set_lv_subitem_text(scratch, hwnd, ins, 2i32, ddrv)
+        has_any = true
+    }
+    if !OdbcExtHost.is_window(hwnd) { return .Handled(0u64) }
+    let target_idx: i32 = 0i32
+    if !prev_name.is_empty() {
+        let (nva, _) = write_scratch_wide(scratch, SCR_TEXT_OFF, prev_name)
+        let lvfi = scratch + SCR_STRUCT_OFF + 0x80u64
+        let _ = zero_guest_bytes(lvfi, 0x28u64)
+        let _ = wr_u32(lvfi + 0x00u64, LVFI_STRING)
+        let _ = wr_u64(lvfi + 0x08u64, nva)
+        let found = OdbcExtHost.send_message_w(hwnd, LVM_FINDITEMW, std.u64.MAX, lvfi.cast_signed()).to_i32()
+        if found != -1i32 {
+            let _ = zero_guest_bytes(lvi, 0x58u64)
+            let _ = wr_u32(lvi + 0x00u64, LVIF_PARAM)
+            let _ = wr_i32(lvi + 0x04u64, found)
+            if OdbcExtHost.send_message_w(hwnd, LVM_GETITEMW, 0u64, lvi.cast_signed()) != 0i64 {
+                let lp = rd_i64(lvi + 0x28u64) ?? 0i64
+                if lp == prev_lparam {
+                    target_idx = found
+                } else {
+                    let found2 = OdbcExtHost.send_message_w(hwnd, LVM_FINDITEMW, found.to_i64().cast_unsigned(), lvfi.cast_signed()).to_i32()
+                    target_idx = if found2 != -1i32 { found2 } else { 0i32 }
+                }
+            }
+        }
+    }
+    let _ = zero_guest_bytes(lvi, 0x58u64)
+    let _ = wr_u32(lvi + 0x00u64, LVIF_STATE)
+    let _ = wr_i32(lvi + 0x04u64, target_idx)
+    let _ = wr_u32(lvi + 0x0Cu64, LVIS_SELECTED)
+    let _ = wr_u32(lvi + 0x10u64, LVIS_SELECTED)
+    let _ = OdbcExtHost.send_message_w(hwnd, LVM_SETITEMW, 0u64, lvi.cast_signed())
+    let _ = OdbcExtHost.enable_window(hwnd, has_any)
+    .Handled(0u64)
+}
+
+@derive(Copy)
+priv struct LockTargets {
+    h1: u64
+    t1: Option<i16>
+    h2: u64
+    t2: Option<i16>
+}
+
+priv fn lock_one(h: u64, ty: Option<i16>) -> Option<LockTargets> {
+    if h == 0u64 { .None } else { .Some(LockTargets { h1: h, t1: ty, h2: 0u64, t2: .None }) }
+}
+
+priv fn handle_lock_targets(
+    id: u32,
+    a: Win64Args,
+) -> Option<LockTargets> needs { port_guest_mem.GuestMemSys, OdbcExtHost } {
+    if id == 2u32 || id == 163u32 {
+        return if a.rdx != 0u64 {
+            lock_one(a.rdx, .Some(SQL_HANDLE_DBC))
+        } else {
+            lock_one(a.rcx, .Some(SQL_HANDLE_ENV))
+        }
+    }
+    if id == 9u32 || id == 10u32 {
+        let p = a.rcx
+        let need: u64 = if id == 9u32 { 0x40u64 } else { 0x28u64 }
+        if p == 0u64 || mem_inaccessible(p, need, false) { return .None }
+        return lock_one(rd_u64(p + 0x08u64) ?? 0u64, .None)
+    }
+    if id == 11u32 { return lock_one(a.rdx, .None) }
+    if id == 164u32 || id == 165u32 { return lock_one(a.rcx, .None) }
+    if id == 14u32 || id == 15u32 {
+        let child_ty = a.i16(0u64)
+        return if child_ty == SQL_HANDLE_DBC {
+            lock_one(a.rdx, .Some(SQL_HANDLE_ENV))
+        } else if child_ty == SQL_HANDLE_STMT || child_ty == SQL_HANDLE_DESC {
+            lock_one(a.rdx, .Some(SQL_HANDLE_DBC))
+        } else {
+            .None
+        }
+    }
+    if id == 41u32 {
+        if a.rcx == 0u64 && a.rdx == 0u64 { return .None }
+        return .Some(LockTargets {
+            h1: a.rcx
+            t1: .Some(SQL_HANDLE_DESC)
+            h2: a.rdx
+            t2: .Some(SQL_HANDLE_DESC)
+        })
+    }
+    if id == 56u32 || id == 72u32 || (id >= 90u32 && id <= 95u32) {
+        let ty = parse_lock_handle_type(a.i16(0u64).to_i32())
+        return if ty.is_some() { lock_one(a.rdx, ty) } else { .None }
+    }
+    if id >= 57u32 && id <= 59u32 {
+        if a.r8 != 0u64 { return lock_one(a.r8, .Some(SQL_HANDLE_STMT)) }
+        if a.rdx != 0u64 { return lock_one(a.rdx, .Some(SQL_HANDLE_DBC)) }
+        return lock_one(a.rcx, .Some(SQL_HANDLE_ENV))
+    }
+    // Single-handle ENV exports
+    if id == 12u32 || (id >= 42u32 && id <= 44u32) || (id >= 53u32 && id <= 55u32)
+        || id == 71u32 || id == 96u32 || id == 143u32
+    {
+        return lock_one(a.rcx, .Some(SQL_HANDLE_ENV))
+    }
+    // Single-handle DBC exports
+    if id == 5u32 || id == 16u32 || (id >= 20u32 && id <= 22u32)
+        || (id >= 38u32 && id <= 40u32) || (id >= 49u32 && id <= 52u32)
+        || id == 70u32 || (id >= 74u32 && id <= 79u32)
+        || (id >= 97u32 && id <= 100u32) || (id >= 109u32 && id <= 111u32)
+        || (id >= 130u32 && id <= 135u32)
+    {
+        return lock_one(a.rcx, .Some(SQL_HANDLE_DBC))
+    }
+    // Single-handle DESC exports
+    if (id >= 84u32 && id <= 89u32) || (id >= 139u32 && id <= 142u32) {
+        return lock_one(a.rcx, .Some(SQL_HANDLE_DESC))
+    }
+    // Single-handle STMT exports
+    if (id >= 17u32 && id <= 19u32) || (id >= 23u32 && id <= 37u32)
+        || (id >= 45u32 && id <= 48u32) || (id >= 60u32 && id <= 69u32)
+        || id == 73u32 || (id >= 80u32 && id <= 83u32)
+        || (id >= 101u32 && id <= 108u32) || (id >= 112u32 && id <= 129u32)
+        || (id >= 136u32 && id <= 138u32) || (id >= 144u32 && id <= 162u32)
+    {
+        return lock_one(a.rcx, .Some(SQL_HANDLE_STMT))
+    }
+    .None
+}
+
+/// Dispatch `win32_odbc_ext` exports with `OdbcExtStateLease` released across
+/// cross-thread `LockHandle` waits and guest callbacks/UI messages.
+pub fn try_dispatch_unlocked(
+    va: u64,
+    a: Win64Args,
+) -> OdbcExtUnlockedResult needs { port_guest_mem.GuestMemSys, OdbcExtHost, OdbcExtStateLease } {
+    let .Some(id) = export_id_from_va(va) else { return .Fallback }
+    if id == 3u32 {
+        return lock_handle_unlocked(a.rcx, a.i32(1u64), a.i32(2u64))
+    }
+    if id == 166u32 {
+        return validate_error_queue_unlocked(a.rcx, a.rdx)
+    }
+    if id == 226u32 {
+        return load_dsn_list_box_unlocked(a.rcx)
+    }
+    if id == 227u32 {
+        return load_driver_list_box_unlocked(a.rcx)
+    }
+    if id == 250u32 {
+        return select_trans_dlg_unlocked(a.rcx, a.u32(1u64), a.r8, a.i64(3u64))
+    }
+    let .Some(tgt) = handle_lock_targets(id, a) else { return .Fallback }
+    let .Some(st) = take_when_uncontended(tgt.h1, tgt.t1, tgt.h2, tgt.t2) else {
+        return .StateUnavailable
+    }
+    if st.destroyed {
+        OdbcExtStateLease.put(move st)
+        return .Fallback
+    }
+    let res = dispatch_by_id_with_host(mut st, id, a)
+    OdbcExtStateLease.put(move st)
+    match res {
+        .Some(rax) => .Handled(rax)
+        .None => .Fallback
+    }
+}

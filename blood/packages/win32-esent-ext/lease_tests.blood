@@ -1,0 +1,182 @@
+// SPDX-License-Identifier: LGPL-2.1-or-later
+// Export inventory: Wine 11.23 and Wine 12.0-rc2, dlls/esent/esent.spec
+// (Wine project authors, LGPL-2.1-or-later). Wine only declares stub names
+// for ESE. The in-memory implementations below follow Microsoft's ESE API
+// reference and Extensible-Storage-Engine/dev/ese/published/inc/jethdr.w (MIT).
+// Ported from crates/win32-rt/src/misc/esent.rs and submodules.
+// See THIRD_PARTY_NOTICES.md and LICENSE-LGPL-2.1.
+
+/// Focused re-entrancy unit tests for `win32_esent_ext` (`lease.blood`).
+namespace win32_esent_ext
+
+priv struct LtSlot { st: Option<EsentExtState> }
+
+@derive(Copy)
+priv struct LtProbe {
+    hits: u64
+    reentered: u64
+    blocked: u64
+    mode: u64
+    inst: u64
+    sid: u64
+    dbid: u32
+    extra: i32
+}
+
+priv fn lt_rel_slot(move c: std.sync.Shared<std.sync.Mutex<LtSlot>>) {
+    std.sync.Shared.release_mutex(move c)
+}
+
+priv fn lt_rel_probe(move p: std.sync.Shared<std.sync.Mutex<LtProbe>>) {
+    std.sync.Shared.release_mutex(move p)
+}
+
+priv fn lt_stk(mut h: win32_rt_base.GuestHeap, extra: [u64]) -> u64 needs { port_guest_mem.GuestMemSys } {
+    let rsp = halloc(mut h, 32u64 + extra.len() * 8u64 + 16u64)
+    for i in 0u64..extra.len() {
+        let _ = guest_wr_u64(rsp + 32u64 + i * 8u64, extra[i])
+    }
+    rsp
+}
+
+priv layer LtLease(move cell: std.sync.Shared<std.sync.Mutex<LtSlot>>): EsentExtStateLease {
+    defer lt_rel_slot(move cell)
+    fn take() -> Option<EsentExtState> {
+        std.sync.Shared.with_mutex(cell) { mut s => std.mem.replace(mut s.st, .None) }
+    }
+    fn put(move st: EsentExtState) {
+        std.sync.Shared.with_mutex(cell) { mut s => s.st = .Some(move st) }
+    }
+}
+
+priv layer LtProbeHost(
+    move probe: std.sync.Shared<std.sync.Mutex<LtProbe>>,
+): EsentExtHost needs { port_guest_mem.GuestMemSys, EsentExtHost, EsentExtStateLease } {
+    defer lt_rel_probe(move probe)
+    fn guest_inaccessible(addr: u64, len: u64, write: bool) -> bool { EsentExtHost.guest_inaccessible(addr, len, write) }
+    fn is_valid_callback(addr: u64) -> bool { EsentExtHost.is_valid_callback(addr) }
+    fn call_guest8(addr: u64, a0: u64, a1: u64, a2: u64, a3: u64, a4: u64, a5: u64, a6: u64, a7: u64) -> Option<u64> {
+        let (mode, target_inst, target_sid, target_dbid) = std.sync.Shared.with_mutex(probe) { mut p =>
+            p.hits += 1u64
+            (p.mode, p.inst, p.sid, p.dbid)
+        }
+        if EsentExtStateLease.take() is .Some(st) {
+            let re_rc: i32 = if mode == 1u64 && addr == CB_SCAN_VA {
+                defragment_inner(mut st, target_sid, true, target_dbid, 0u64, 0u64, 0u64, 0u64, 0u64, 0u64, DEFRAG_BIT_BATCH_START, false)
+            } else if mode == 2u64 && addr == CB_SCAN_VA {
+                api_jet_database_scan(mut st, target_sid, target_dbid, 0u64, 0u32, 0u64, SCAN_BIT_BATCH_START)
+            } else if mode == 3u64 && addr == CB_STATUS_VA && a2 == JET_SNT_PROGRESS.to_u64() {
+                api_jet_stop_backup_instance(mut st, target_inst)
+            } else {
+                0i32
+            }
+            EsentExtStateLease.put(move st)
+            std.sync.Shared.with_mutex(probe) { mut p =>
+                p.reentered += 1u64
+                if re_rc != 0i32 { p.extra = re_rc }
+            }
+        } else {
+            std.sync.Shared.with_mutex(probe) { mut p => p.blocked += 1u64 }
+        }
+        EsentExtHost.call_guest8(addr, a0, a1, a2, a3, a4, a5, a6, a7)
+    }
+    fn current_tid() -> u32 { EsentExtHost.current_tid() }
+    fn process_id() -> u32 { EsentExtHost.process_id() }
+    fn computer_name() -> Option<str> { EsentExtHost.computer_name() }
+    fn now_signature_time() -> Option<SignatureTime> { EsentExtHost.now_signature_time() }
+    fn wer_register_memory_block(addr: u64, size: u32) -> i32 { EsentExtHost.wer_register_memory_block(addr, size) }
+    fn wer_unregister_memory_block(addr: u64) -> i32 { EsentExtHost.wer_unregister_memory_block(addr) }
+    fn vfs_is_mapped(win_path: str) -> bool { EsentExtHost.vfs_is_mapped(win_path) }
+    fn vfs_is_protected(win_path: str) -> bool { EsentExtHost.vfs_is_protected(win_path) }
+    fn vfs_stat(win_path: str) -> VfsStat { EsentExtHost.vfs_stat(win_path) }
+    fn vfs_read_file(win_path: str) -> Result<Vec<u8>, i32> { EsentExtHost.vfs_read_file(win_path) }
+    fn vfs_write_file(win_path: str, data: [u8]) -> i32 { EsentExtHost.vfs_write_file(win_path, data) }
+    fn vfs_ensure_dir(win_path: str, create_if_missing: bool) -> i32 { EsentExtHost.vfs_ensure_dir(win_path, create_if_missing) }
+    fn vfs_dir_is_empty(win_path: str) -> Result<bool, i32> { EsentExtHost.vfs_dir_is_empty(win_path) }
+    fn vfs_remove_file(win_path: str) -> i32 { EsentExtHost.vfs_remove_file(win_path) }
+    fn vfs_remove_dir_all(win_path: str) -> i32 { EsentExtHost.vfs_remove_dir_all(win_path) }
+    fn vfs_rename(src_win_path: str, dst_win_path: str) -> i32 { EsentExtHost.vfs_rename(src_win_path, dst_win_path) }
+}
+
+test "esent_ext lease dispatch fallback unavailable destroyed and callback reentrancy" {
+    provide { port_guest_mem.GuestMemSys } {
+        let .Ok(h) = (try win32_rt_base.GuestHeap.create(0u32, 0u64, 0u64)) else { assert false; return }
+        defer { let _ = (try h.destroy()).is_ok() }
+        let bump = halloc(mut h, 4096u64)
+        let mock = std.sync.Shared.new_mutex(make_mock_state(bump, 4096u64))
+        defer std.sync.Shared.release_mutex(move mock)
+        let slot = std.sync.Shared.new_mutex(LtSlot { st: .None })
+        defer std.sync.Shared.release_mutex(move slot)
+        let probe = std.sync.Shared.new_mutex(LtProbe {
+            hits: 0u64, reentered: 0u64, blocked: 0u64, mode: 0u64, inst: 0u64, sid: 0u64, dbid: 0u32, extra: 0i32,
+        })
+        defer std.sync.Shared.release_mutex(move probe)
+
+        let va_idle = va_of("JetIdle")
+        let va_scan = va_of("JetDatabaseScan")
+        let va_defrag2 = va_of("JetDefragment2A")
+        let va_bak = va_of("JetBackupInstanceA")
+        let va_trace = va_of("JetTracing")
+        let va_ver = va_of("JetGetVersion")
+        let z = Win64Args.from_host_call(0u64, 0u64, 0u64, 0u64, 0u64)
+
+        let mref = mock.share()
+        let lref = slot.share()
+        provide { MockEsentHost(move mref), LtLease(move lref) } {
+            assert try_dispatch_unlocked(0xFFFF_4000_0000_0000u64, z) is .Fallback
+            assert try_dispatch_unlocked(va_idle, z) is .Fallback
+            assert try_dispatch_unlocked(va_bak, Win64Args.from_host_call(0u64, 0u64, 0u64, 0u64, 0u64)) is .Fallback
+            assert try_dispatch_unlocked(va_trace, Win64Args.from_host_call(1u64, 0u64, 0u64, 0u64, 0u64)) is .Fallback
+            assert try_dispatch_unlocked(va_scan, z) is .StateUnavailable
+            assert try_dispatch_unlocked(va_bak, Win64Args.from_host_call(0u64, 0u64, 0u64, CB_STATUS_VA, 0u64)) is .StateUnavailable
+            assert try_dispatch_unlocked(va_trace, Win64Args.from_host_call(5u64, 1u64, CB_TRACE_REG_VA, 0u64, 0u64)) is .StateUnavailable
+
+            let .Ok(st) = try EsentExtState.new() else { assert false; return }
+            let (inst, sid, dbid) = open_basic_env(mut st, mut h, "lease_i", "C:\\ese\\lease.edb")
+            std.sync.Shared.with_mutex(slot) { mut s => s.st = .Some(move st) }
+
+            let pref = probe.share()
+            provide { LtProbeHost(move pref) } {
+                // 1. JetDefragment2A callback re-enters JetDefragment -> 2000 (ALREADY_RUNNING)
+                std.sync.Shared.with_mutex(probe) { mut p => p.mode = 1u64; p.inst = inst; p.sid = sid; p.dbid = dbid; p.extra = 0i32 }
+                let rsp_d = lt_stk(mut h, [0u64, CB_SCAN_VA, DEFRAG_BIT_BATCH_START.to_u64()])
+                let r_d = try_dispatch_unlocked(va_defrag2, Win64Args.from_host_call(sid, dbid.to_u64(), 0u64, 0u64, rsp_d))
+                assert r_d is .Handled(0u64)
+                assert std.sync.Shared.with_mutex(probe) { p => p.extra } == JET_WRN_DEFRAG_ALREADY_RUNNING
+
+                // 2. JetDatabaseScan callback re-enters JetDatabaseScan -> 2002 (ALREADY_RUNNING)
+                std.sync.Shared.with_mutex(probe) { mut p => p.mode = 2u64; p.extra = 0i32 }
+                let rsp_s = lt_stk(mut h, [CB_SCAN_VA, SCAN_BIT_BATCH_START.to_u64()])
+                let r_s = try_dispatch_unlocked(va_scan, Win64Args.from_host_call(sid, dbid.to_u64(), 0u64, 0u64, rsp_s))
+                assert r_s is .Handled(0u64)
+                assert std.sync.Shared.with_mutex(probe) { p => p.extra } == JET_WRN_DATABASE_SCAN_ALREADY_RUNNING
+
+                // 3. JetBackupInstanceA callback calls JetStopBackupInstance -> -801
+                std.sync.Shared.with_mutex(probe) { mut p => p.mode = 3u64; p.extra = 0i32 }
+                let bak = hcstr(mut h, "C:\\ese\\lease_bak")
+                let r_b = try_dispatch_unlocked(va_bak, Win64Args.from_host_call(inst, bak, 0u64, CB_STATUS_VA, 0u64))
+                assert r_b is .Handled(v) && v == i32_to_rax(JET_ERR_BACKUP_ABORT_BY_SERVER)
+
+                // 4. JetTracing register tag + emit on JetGetVersion release lease
+                std.sync.Shared.with_mutex(probe) { mut p => p.mode = 0u64 }
+                assert try_dispatch_unlocked(va_trace, Win64Args.from_host_call(5u64, JET_TRACETAG_API.to_u64(), CB_TRACE_REG_VA, 0u64, 0u64)) is .Handled(0u64)
+                let .Some(stt) = std.sync.Shared.with_mutex(slot) { mut s => std.mem.replace(mut s.st, .None) } else { assert false; return }
+                assert jcall(mut stt, "JetTracing", [7u64, 0u64, CB_TRACE_EMIT_VA]) == 0i32
+                assert jcall(mut stt, "JetTracing", [2u64, JET_TRACETAG_API.to_u64(), 1u64]) == 0i32
+                assert jcall(mut stt, "JetTracing", [1u64, 0u64, 1u64]) == 0i32
+                std.sync.Shared.with_mutex(slot) { mut s => s.st = .Some(move stt) }
+                let pver = halloc(mut h, 4u64)
+                assert try_dispatch_unlocked(va_ver, Win64Args.from_host_call(sid, pver, 0u64, 0u64, 0u64)) is .Handled(0u64)
+            }
+            let (hits, re, blk) = std.sync.Shared.with_mutex(probe) { p => (p.hits, p.reentered, p.blocked) }
+            assert hits >= 6u64 && re == hits && blk == 0u64
+
+            let .Some(st_end) = std.sync.Shared.with_mutex(slot) { mut s => std.mem.replace(mut s.st, .None) } else {
+                assert false; return
+            }
+            st_end.destroy_with_host()
+            std.sync.Shared.with_mutex(slot) { mut s => s.st = .Some(move st_end) }
+            assert try_dispatch_unlocked(va_scan, z) is .Fallback
+        }
+    }
+}

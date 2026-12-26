@@ -1,0 +1,248 @@
+// SPDX-License-Identifier: LGPL-2.1-or-later
+// Derived from crates/win32-rt/src/misc/{odbc32,odbcbcp,odbccp32,odbccu32}.rs,
+// crates/win32-rt/src/misc/odbc32/{catalog,descriptors,input,metadata,msg187,
+// odbc157,parameters,perf,retail,rowset}.rs, and
+// crates/win32-rt/src/misc/odbccp32/retail.rs (adapted from Wine 11.23 /
+// 12.0-rc2 dlls/{odbc32,odbcbcp,odbccp32,odbccu32}/ and
+// include/{sql,sqlext,sqltypes,sqlucode,odbcinst}.h).
+// Copyright 1993-2026 the Wine project authors, 1999 Xiang Li, Corel
+// Corporation, 2005 Mike McCormack for CodeWeavers, 2005 Hans Leidekker,
+// 2007 Bill Medland, and 2017 Daniel Lehman. See THIRD_PARTY_NOTICES.md and
+// LICENSE-LGPL-2.1.
+
+/// Focused re-entrancy and cross-thread lock-wait tests for `win32_odbc_ext` (`lease.blood`).
+namespace win32_odbc_ext
+
+priv struct LtSlot {
+    st: Option<OdbcExtState>
+    takes: u64
+    unlock_on_take: u64
+    unlock_handle: u64
+    unlock_kind: i16
+    free_on_unlock: bool
+}
+
+@derive(Copy)
+priv struct LtProbe { hits: u64, reentered: u64, blocked: u64 }
+
+priv fn lt_rel_slot(move c: std.sync.Shared<std.sync.Mutex<LtSlot>>) {
+    std.sync.Shared.release_mutex(move c)
+}
+
+priv fn lt_rel_probe(move p: std.sync.Shared<std.sync.Mutex<LtProbe>>) {
+    std.sync.Shared.release_mutex(move p)
+}
+
+priv layer LtLease(
+    move cell: std.sync.Shared<std.sync.Mutex<LtSlot>>,
+): OdbcExtStateLease needs { OdbcExtHost } {
+    defer lt_rel_slot(move cell)
+    fn take() -> Option<OdbcExtState> {
+        let (st_opt, do_unlock, h, k, do_free) = std.sync.Shared.with_mutex(cell) { mut s =>
+            s.takes += 1u64
+            let trig = s.unlock_on_take != 0u64 && s.takes >= s.unlock_on_take
+            if trig { s.unlock_on_take = 0u64 }
+            (std.mem.replace(mut s.st, .None), trig, s.unlock_handle, s.unlock_kind, s.free_on_unlock)
+        }
+        if do_unlock {
+            match st_opt {
+                .Some(st) => {
+                    // Simulate peer thread releasing LockHandle (and optionally freeing the handle).
+                    let _ = st.locks.remove(h)
+                    if do_free {
+                        let _ = api_sql_free_handle(mut st, k, h)
+                    }
+                    return .Some(move st)
+                }
+                .None => return .None
+            }
+        }
+        move st_opt
+    }
+    fn put(move st: OdbcExtState) {
+        std.sync.Shared.with_mutex(cell) { mut s => s.st = .Some(move st) }
+    }
+}
+
+priv layer LtProbeHost(
+    move probe: std.sync.Shared<std.sync.Mutex<LtProbe>>,
+): OdbcExtHost needs { OdbcExtHost, OdbcExtStateLease } {
+    defer lt_rel_probe(move probe)
+    fn guest_inaccessible(addr: u64, len: u64, write: bool) -> bool { OdbcExtHost.guest_inaccessible(addr, len, write) }
+    fn valid_callback(addr: u64) -> bool { OdbcExtHost.valid_callback(addr) }
+    fn current_thread_id() -> u64 { OdbcExtHost.current_thread_id() }
+    fn get_last_error() -> u32 { OdbcExtHost.get_last_error() }
+    fn set_last_error(code: u32) { OdbcExtHost.set_last_error(code) }
+    fn call_guest1(addr: u64, a0: u64) -> Option<u64> {
+        std.sync.Shared.with_mutex(probe) { mut p => p.hits += 1u64 }
+        if OdbcExtStateLease.take() is .Some(st) {
+            OdbcExtStateLease.put(move st)
+            std.sync.Shared.with_mutex(probe) { mut p => p.reentered += 1u64 }
+        } else {
+            std.sync.Shared.with_mutex(probe) { mut p => p.blocked += 1u64 }
+        }
+        OdbcExtHost.call_guest1(addr, a0)
+    }
+    fn call_guest2(addr: u64, a0: u64, a1: u64) -> Option<u64> {
+        std.sync.Shared.with_mutex(probe) { mut p => p.hits += 1u64 }
+        if OdbcExtStateLease.take() is .Some(st) {
+            OdbcExtStateLease.put(move st)
+            std.sync.Shared.with_mutex(probe) { mut p => p.reentered += 1u64 }
+        } else {
+            std.sync.Shared.with_mutex(probe) { mut p => p.blocked += 1u64 }
+        }
+        OdbcExtHost.call_guest2(addr, a0, a1)
+    }
+    fn sqlite_libversion_number() -> i32 { OdbcExtHost.sqlite_libversion_number() }
+    fn sqlite_open(path: str) -> SqliteOpenResult { OdbcExtHost.sqlite_open(path) }
+    fn sqlite_close(db: u64) -> i32 { OdbcExtHost.sqlite_close(db) }
+    fn sqlite_errmsg(db: u64) -> str { OdbcExtHost.sqlite_errmsg(db) }
+    fn sqlite_get_autocommit(db: u64) -> i32 { OdbcExtHost.sqlite_get_autocommit(db) }
+    fn sqlite_exec(db: u64, sql: str) -> i32 { OdbcExtHost.sqlite_exec(db, sql) }
+    fn sqlite_changes(db: u64) -> i32 { OdbcExtHost.sqlite_changes(db) }
+    fn sqlite_limit(db: u64, id: i32, new_val: i32) -> i32 { OdbcExtHost.sqlite_limit(db, id, new_val) }
+    fn sqlite_prepare_v2(db: u64, sql: str) -> SqlitePrepareResult { OdbcExtHost.sqlite_prepare_v2(db, sql) }
+    fn sqlite_finalize(stmt: u64) -> i32 { OdbcExtHost.sqlite_finalize(stmt) }
+    fn sqlite_reset(stmt: u64) -> i32 { OdbcExtHost.sqlite_reset(stmt) }
+    fn sqlite_stmt_readonly(stmt: u64) -> i32 { OdbcExtHost.sqlite_stmt_readonly(stmt) }
+    fn sqlite_sql(stmt: u64) -> Option<str> { OdbcExtHost.sqlite_sql(stmt) }
+    fn sqlite_bind_parameter_count(stmt: u64) -> i32 { OdbcExtHost.sqlite_bind_parameter_count(stmt) }
+    fn sqlite_bind_parameter_index(stmt: u64, name: str) -> i32 { OdbcExtHost.sqlite_bind_parameter_index(stmt, name) }
+    fn sqlite_bind_null(stmt: u64, idx: i32) -> i32 { OdbcExtHost.sqlite_bind_null(stmt, idx) }
+    fn sqlite_bind_int64(stmt: u64, idx: i32, val: i64) -> i32 { OdbcExtHost.sqlite_bind_int64(stmt, idx, val) }
+    fn sqlite_bind_double(stmt: u64, idx: i32, val: f64) -> i32 { OdbcExtHost.sqlite_bind_double(stmt, idx, val) }
+    fn sqlite_bind_text(stmt: u64, idx: i32, data: [u8]) -> i32 { OdbcExtHost.sqlite_bind_text(stmt, idx, data) }
+    fn sqlite_bind_text16(stmt: u64, idx: i32, data: [u8]) -> i32 { OdbcExtHost.sqlite_bind_text16(stmt, idx, data) }
+    fn sqlite_bind_blob(stmt: u64, idx: i32, data: [u8]) -> i32 { OdbcExtHost.sqlite_bind_blob(stmt, idx, data) }
+    fn sqlite_step(stmt: u64) -> i32 { OdbcExtHost.sqlite_step(stmt) }
+    fn sqlite_column_count(stmt: u64) -> i32 { OdbcExtHost.sqlite_column_count(stmt) }
+    fn sqlite_column_name(stmt: u64, idx: i32) -> Option<str> { OdbcExtHost.sqlite_column_name(stmt, idx) }
+    fn sqlite_column_decltype(stmt: u64, idx: i32) -> Option<str> { OdbcExtHost.sqlite_column_decltype(stmt, idx) }
+    fn sqlite_column_origin_name(stmt: u64, idx: i32) -> Option<str> { OdbcExtHost.sqlite_column_origin_name(stmt, idx) }
+    fn sqlite_column_table_name(stmt: u64, idx: i32) -> Option<str> { OdbcExtHost.sqlite_column_table_name(stmt, idx) }
+    fn sqlite_column_type(stmt: u64, idx: i32) -> i32 { OdbcExtHost.sqlite_column_type(stmt, idx) }
+    fn sqlite_column_int64(stmt: u64, idx: i32) -> i64 { OdbcExtHost.sqlite_column_int64(stmt, idx) }
+    fn sqlite_column_double(stmt: u64, idx: i32) -> f64 { OdbcExtHost.sqlite_column_double(stmt, idx) }
+    fn sqlite_column_bytes_data(stmt: u64, idx: i32) -> Vec<u8> { OdbcExtHost.sqlite_column_bytes_data(stmt, idx) }
+    fn reg_query_dword(hklm: bool, subkey: str, value: str) -> Result<Option<u32>, u32> { OdbcExtHost.reg_query_dword(hklm, subkey, value) }
+    fn reg_query_string_w(root: u64, subkey: str, value: str) -> Option<Vec<u16>> { OdbcExtHost.reg_query_string_w(root, subkey, value) }
+    fn reg_key_exists(root: u64, subkey: str, sam: u32) -> bool { OdbcExtHost.reg_key_exists(root, subkey, sam) }
+    fn query_perf_counter() -> i64 { OdbcExtHost.query_perf_counter() }
+    fn query_perf_freq() -> i64 { OdbcExtHost.query_perf_freq() }
+    fn current_exe_path() -> Option<str> { OdbcExtHost.current_exe_path() }
+    fn get_system_dir_w() -> Vec<u16> { OdbcExtHost.get_system_dir_w() }
+    fn get_personal_dir_w() -> Vec<u16> { OdbcExtHost.get_personal_dir_w() }
+    fn get_user_default_ui_lang() -> u16 { OdbcExtHost.get_user_default_ui_lang() }
+    fn get_file_attributes(path: [u16]) -> u32 { OdbcExtHost.get_file_attributes(path) }
+    fn create_directory(path: [u16]) -> bool { OdbcExtHost.create_directory(path) }
+    fn read_disk_file_bounded(win_path: str, max_bytes: u64) -> Option<Vec<u8>> { OdbcExtHost.read_disk_file_bounded(win_path, max_bytes) }
+    fn query_file_version_company(driver_path: str) -> DriverVersionInfo { OdbcExtHost.query_file_version_company(driver_path) }
+    fn query_file_short_date(driver_path: str) -> Option<str> { OdbcExtHost.query_file_short_date(driver_path) }
+    fn has_loader() -> bool { OdbcExtHost.has_loader() }
+    fn load_library_ex(path: str, flags: u32) -> u64 { OdbcExtHost.load_library_ex(path, flags) }
+    fn get_proc_address(hmod: u64, name: str) -> u64 { OdbcExtHost.get_proc_address(hmod, name) }
+    fn free_library(hmod: u64) { OdbcExtHost.free_library(hmod) }
+    fn is_window(hwnd: u64) -> bool { OdbcExtHost.is_window(hwnd) }
+    fn get_parent(hwnd: u64) -> u64 { OdbcExtHost.get_parent(hwnd) }
+    fn get_dlg_item(hdlg: u64, ctrl_id: i32) -> u64 { OdbcExtHost.get_dlg_item(hdlg, ctrl_id) }
+    fn get_window_long_ptr(hwnd: u64, index: i32) -> i64 { OdbcExtHost.get_window_long_ptr(hwnd, index) }
+    fn set_window_long_ptr(hwnd: u64, index: i32, val: i64) -> i64 { OdbcExtHost.set_window_long_ptr(hwnd, index, val) }
+    fn get_window_rect(hwnd: u64) -> Option<WinRect> { OdbcExtHost.get_window_rect(hwnd) }
+    fn get_system_metrics(index: i32) -> i32 { OdbcExtHost.get_system_metrics(index) }
+    fn move_window(hwnd: u64, x: i32, y: i32, w: i32, h: i32, repaint: bool) -> bool { OdbcExtHost.move_window(hwnd, x, y, w, h, repaint) }
+    fn enable_window(hwnd: u64, enable: bool) -> bool { OdbcExtHost.enable_window(hwnd, enable) }
+    fn set_focus(hwnd: u64) -> u64 { OdbcExtHost.set_focus(hwnd) }
+    fn end_dialog(hdlg: u64, result: i64) -> bool { OdbcExtHost.end_dialog(hdlg, result) }
+    fn send_message_w(hwnd: u64, msg: u32, wparam: u64, lparam: i64) -> i64 { OdbcExtHost.send_message_w(hwnd, msg, wparam, lparam) }
+    fn post_message_a(hwnd: u64, msg: u32, wparam: u64, lparam: i64) -> bool { OdbcExtHost.post_message_a(hwnd, msg, wparam, lparam) }
+}
+
+test "odbc_ext lease dispatch fallback unavailable callback reentrancy and lock wait" {
+    provide { port_guest_mem.GuestMemSys } {
+        let (ctl, clen) = t_alloc_page(4096u64)
+        let (pg, plen) = t_alloc_page(TEST_PAGE_BYTES)
+        defer { t_free_page(pg, plen); t_free_page(ctl, clen) }
+        assert wr_u64(ctl + CTL_THREAD_ID, 1u64)
+        let pe = build_mock_odbcint_pe()
+        assert wr_u64(ctl + CTL_PE_LEN, pe.len())
+        assert write_guest_bytes(ctl + CTL_PE_BASE, pe.view_of())
+
+        let slot = std.sync.Shared.new_mutex(LtSlot {
+            st: .None, takes: 0u64, unlock_on_take: 0u64, unlock_handle: 0u64, unlock_kind: 0i16, free_on_unlock: false,
+        })
+        defer std.sync.Shared.release_mutex(move slot)
+        let probe = std.sync.Shared.new_mutex(LtProbe { hits: 0u64, reentered: 0u64, blocked: 0u64 })
+        defer std.sync.Shared.release_mutex(move probe)
+
+        let va_close_perf = DISPATCH_BASE + 0u64 * DISPATCH_STRIDE
+        let va_lock = DISPATCH_BASE + 3u64 * DISPATCH_STRIDE
+        let va_cancel = DISPATCH_BASE + 24u64 * DISPATCH_STRIDE
+        let va_valq = DISPATCH_BASE + 166u64 * DISPATCH_STRIDE
+        let z = Win64Args.from_host_call(0u64, 0u64, 0u64, 0u64, 0u64)
+
+        provide { MockOdbcHost(ctl) } {
+            let lref = slot.share()
+            provide { LtLease(move lref) } {
+                assert try_dispatch_unlocked(0xFFFF_4000_0000_0000u64, z) is .Fallback
+                assert try_dispatch_unlocked(va_close_perf, z) is .Fallback
+                assert try_dispatch_unlocked(va_lock, Win64Args.from_host_call(0x100u64, SQL_HANDLE_DBC.to_i64().cast_unsigned(), 1u64, 0u64, 0u64)) is .StateUnavailable
+                assert try_dispatch_unlocked(va_valq, Win64Args.from_host_call(0x100u64, MOCK_CB_VALID, 0u64, 0u64, 0u64)) is .StateUnavailable
+
+                let st = OdbcExtState.new()
+                assert api_sql_alloc_handle_std(mut st, SQL_HANDLE_ENV, 0u64, pg) == SQL_SUCCESS
+                let henv = rd_u64(pg) ?? 0u64
+                assert api_sql_set_env_attr(mut st, henv, SQL_ATTR_ODBC_VERSION, SQL_OV_ODBC3, 0i32) == SQL_SUCCESS
+                assert api_sql_alloc_handle(mut st, SQL_HANDLE_DBC, henv, pg + 8u64) == SQL_SUCCESS
+                let hdbc = rd_u64(pg + 8u64) ?? 0u64
+                t_put_a(pg + 256u64, "DRIVER={SQLite3 ODBC Driver};DATABASE=:memory:;")
+                assert driver_connect_impl(mut st, hdbc, pg + 256u64, -3i16, pg + 512u64, 128i16, pg + 500u64, false) == SQL_SUCCESS
+                assert api_sql_alloc_handle(mut st, SQL_HANDLE_STMT, hdbc, pg + 16u64) == SQL_SUCCESS
+                let hstmt = rd_u64(pg + 16u64) ?? 0u64
+                api_post_odbc_error(mut st, 1u16, hdbc, 2u16, 5u16)
+                api_lock_handle(mut st, hdbc, SQL_HANDLE_DBC.to_i32(), 1i32)
+                api_lock_handle(mut st, hstmt, SQL_HANDLE_STMT.to_i32(), 1i32)
+                std.sync.Shared.with_mutex(slot) { mut s => s.st = .Some(move st) }
+
+                // 1. ValidateErrorQueue releases lease across call_guest1
+                let pref = probe.share()
+                provide { LtProbeHost(move pref) } {
+                    let rv = try_dispatch_unlocked(va_valq, Win64Args.from_host_call(hdbc, MOCK_CB_VALID, 0u64, 0u64, 0u64))
+                    assert rv is .Handled(1u64)
+                }
+                let (hits, re, blk) = std.sync.Shared.with_mutex(probe) { p => (p.hits, p.reentered, p.blocked) }
+                assert hits == 1u64 && re == 1u64 && blk == 0u64
+
+                // 2. Cross-thread LockHandle waits without holding lease until peer unlocks
+                assert wr_u64(ctl + CTL_THREAD_ID, 2u64)
+                std.sync.Shared.with_mutex(slot) { mut s =>
+                    s.takes = 0u64
+                    s.unlock_on_take = 3u64
+                    s.unlock_handle = hdbc
+                    s.unlock_kind = SQL_HANDLE_DBC
+                    s.free_on_unlock = false
+                }
+                assert try_dispatch_unlocked(va_lock, Win64Args.from_host_call(hdbc, SQL_HANDLE_DBC.to_i64().cast_unsigned(), 1u64, 0u64, 0u64)) is .Handled(_)
+                let takes_dbc = std.sync.Shared.with_mutex(slot) { s => s.takes }
+                assert takes_dbc >= 3u64
+
+                // 3. Cross-thread SQLCancel waits until peer frees hstmt -> SQL_INVALID_HANDLE (-2)
+                std.sync.Shared.with_mutex(slot) { mut s =>
+                    s.takes = 0u64
+                    s.unlock_on_take = 2u64
+                    s.unlock_handle = hstmt
+                    s.unlock_kind = SQL_HANDLE_STMT
+                    s.free_on_unlock = true
+                }
+                let rc_cancel = try_dispatch_unlocked(va_cancel, Win64Args.from_host_call(hstmt, 0u64, 0u64, 0u64, 0u64))
+                assert rc_cancel is .Handled(v) && v == i16_to_rax(SQL_INVALID_HANDLE)
+
+                let .Some(st_end) = std.sync.Shared.with_mutex(slot) { mut s => std.mem.replace(mut s.st, .None) } else {
+                    assert false; return
+                }
+                st_end.destroy_with_host()
+                std.sync.Shared.with_mutex(slot) { mut s => s.st = .Some(move st_end) }
+                assert try_dispatch_unlocked(va_lock, Win64Args.from_host_call(hdbc, SQL_HANDLE_DBC.to_i64().cast_unsigned(), 0u64, 0u64, 0u64)) is .Fallback
+            }
+        }
+    }
+}

@@ -1,0 +1,176 @@
+// SPDX-License-Identifier: LGPL-2.1-or-later
+// Derived from crates/win32-rt/src/misc/msi/{condition,descriptor,install137,
+// interchange,resources,retail,ui,view}.rs and subdirectories (plus thin
+// wrappers from msi.rs and helper decoders from compound.rs and
+// registration/filelist.rs), adapted from Wine 12.0-rc2 dlls/msi.
+// Copyright 1997 Marcus Meissner, 1998 Juergen Schmied, 2002-2005 Mike
+// McCormack, 2004-2005 Aric Stewart, 2005-2007 Robert Shearman, 2007-2008
+// James Hawkins, and 2010-2015 Hans Leidekker for CodeWeavers, and the Wine
+// project authors. See THIRD_PARTY_NOTICES.md and LICENSE-LGPL-2.1.
+
+/// Focused re-entrancy unit tests for `win32_msi_c` lease dispatch (`lease.blood`).
+namespace win32_msi_c
+
+priv struct LtSlot { st: Option<MsiCState> }
+
+@derive(Copy)
+priv struct LtProbe { hits: u64, reentered: u64, blocked: u64, extra: u64 }
+
+priv fn lt_rel_slot(move c: std.sync.Shared<std.sync.Mutex<LtSlot>>) {
+    std.sync.Shared.release_mutex(move c)
+}
+
+priv fn lt_rel_probe(move p: std.sync.Shared<std.sync.Mutex<LtProbe>>) {
+    std.sync.Shared.release_mutex(move p)
+}
+
+priv layer LtLease(move cell: std.sync.Shared<std.sync.Mutex<LtSlot>>): MsiCStateLease {
+    defer lt_rel_slot(move cell)
+    fn take() -> Option<MsiCState> {
+        std.sync.Shared.with_mutex(cell) { mut s => std.mem.replace(mut s.st, .None) }
+    }
+    fn put(move st: MsiCState) {
+        std.sync.Shared.with_mutex(cell) { mut s => s.st = .Some(move st) }
+    }
+}
+
+priv layer LtProbeHost(
+    move probe: std.sync.Shared<std.sync.Mutex<LtProbe>>,
+): MsiCHost needs { MsiCHost, MsiCStateLease } {
+    defer lt_rel_probe(move probe)
+    fn guest_inaccessible(addr: u64, len: u64, write: bool) -> bool { MsiCHost.guest_inaccessible(addr, len, write) }
+    fn call_guest3(addr: u64, a0: u64, a1: u64, a2: u64) -> Option<u64> {
+        std.sync.Shared.with_mutex(probe) { mut p => p.hits += 1u64 }
+        if MsiCStateLease.take() is .Some(st) {
+            if addr == 0x2000_0000u64 {
+                let prev = api_msi_set_external_ui_w(mut st, 0x3333_0000u64, 0u32, 0u64)
+                std.sync.Shared.with_mutex(probe) { mut p => p.extra = prev }
+            }
+            MsiCStateLease.put(move st)
+            std.sync.Shared.with_mutex(probe) { mut p => p.reentered += 1u64 }
+        } else {
+            std.sync.Shared.with_mutex(probe) { mut p => p.blocked += 1u64 }
+        }
+        MsiCHost.call_guest3(addr, a0, a1, a2)
+    }
+    fn db_get(handle: u32) -> Option<HostDatabase> { MsiCHost.db_get(handle) }
+    fn db_commit(handle: u32, move db: MsiDatabase) -> u32 { MsiCHost.db_commit(handle, move db) }
+    fn record_get(handle: u32) -> Option<MsiRecord> { MsiCHost.record_get(handle) }
+    fn record_alloc(move rec: MsiRecord) -> Option<u32> { MsiCHost.record_alloc(move rec) }
+    fn record_set(handle: u32, move rec: MsiRecord) -> bool { MsiCHost.record_set(handle, move rec) }
+    fn handle_close(handle: u32) -> u32 { MsiCHost.handle_close(handle) }
+    fn set_error_record(move rec: Option<MsiRecord>) { MsiCHost.set_error_record(move rec) }
+    fn install_get(handle: u32) -> Option<HostInstall> { MsiCHost.install_get(handle) }
+    fn install_set_property(handle: u32, name: str, value: Option<str>) -> u32 { MsiCHost.install_set_property(handle, name, value) }
+    fn install_log_message(handle: u32, kind: u32) { MsiCHost.install_log_message(handle, kind) }
+    fn install_format_record(handle: Option<u32>, rec: MsiRecord) -> Result<str, u32> { MsiCHost.install_format_record(handle, rec) }
+    fn install_error_lookup(handle: u32, id: i32) -> Option<str> { MsiCHost.install_error_lookup(handle, id) }
+    fn install_condition_state(handle: u32, sigil: u8, name: str) -> Option<i32> { MsiCHost.install_condition_state(handle, sigil, name) }
+    fn install_do_action(handle: u32, action: str) -> u32 { MsiCHost.install_do_action(handle, action) }
+    fn install_set_target_path(handle: u32, folder: str, path: str) -> u32 { MsiCHost.install_set_target_path(handle, folder, path) }
+    fn install_running_or_tx_open() -> bool { MsiCHost.install_running_or_tx_open() }
+    fn ui_owner_hwnd() -> u64 { MsiCHost.ui_owner_hwnd() }
+    fn ui_message_box_w(owner: u64, text: str, caption: Option<str>, style: u32) -> i32 {
+        std.sync.Shared.with_mutex(probe) { mut p => p.hits += 1u64 }
+        if MsiCStateLease.take() is .Some(st) {
+            MsiCStateLease.put(move st)
+            std.sync.Shared.with_mutex(probe) { mut p => p.reentered += 1u64 }
+        } else {
+            std.sync.Shared.with_mutex(probe) { mut p => p.blocked += 1u64 }
+        }
+        MsiCHost.ui_message_box_w(owner, text, caption, style)
+    }
+    fn get_user_default_lang_id() -> u16 { MsiCHost.get_user_default_lang_id() }
+    fn get_env(name: str) -> Option<str> { MsiCHost.get_env(name) }
+    fn expand_env(text: str) -> Option<str> { MsiCHost.expand_env(text) }
+    fn now_filetime() -> u64 { MsiCHost.now_filetime() }
+    fn local_to_utc_filetime(year: u16, month: u16, day: u16, hour: u16, minute: u16, second: u16) -> Option<u64> { MsiCHost.local_to_utc_filetime(year, month, day, hour, minute, second) }
+    fn cp_is_supported(cp: u32) -> bool { MsiCHost.cp_is_supported(cp) }
+    fn cp_decode_to_utf16(cp: u32, bytes: [u8]) -> Option<Vec<u16>> { MsiCHost.cp_decode_to_utf16(cp, bytes) }
+    fn cp_encode_from_utf16(cp: u32, units: [u16]) -> Option<CpEncodeResult> { MsiCHost.cp_encode_from_utf16(cp, units) }
+    fn reg_first_feature(product: str) -> Result<str, u32> { MsiCHost.reg_first_feature(product) }
+    fn reg_sole_feature(product: str) -> Result<str, u32> { MsiCHost.reg_sole_feature(product) }
+    fn reg_enum_products_all() -> Result<Vec<str>, u32> { MsiCHost.reg_enum_products_all() }
+    fn reg_product_property(product: str, user: Option<str>, context: Option<u32>, name: str) -> Result<str, u32> { MsiCHost.reg_product_property(product, user, context, name) }
+    fn reg_applied_patches(product: str, user: Option<str>, context: u32) -> Result<Vec<AppliedPatch>, u32> { MsiCHost.reg_applied_patches(product, user, context) }
+    fn reg_purge_user_sid(sid: str) { MsiCHost.reg_purge_user_sid(sid) }
+    fn note_msi_config_change() { MsiCHost.note_msi_config_change() }
+    fn msi_configure_feature_w(product: str, feature: str, state: i32) -> u32 { MsiCHost.msi_configure_feature_w(product, feature, state) }
+    fn msi_reinstall_feature_w(product: str, feature: str, mode: u32) -> u32 { MsiCHost.msi_reinstall_feature_w(product, feature, mode) }
+    fn msi_query_feature_state_w(product: str, feature: str) -> i32 { MsiCHost.msi_query_feature_state_w(product, feature) }
+    fn msi_com_is_busy() -> bool { MsiCHost.msi_com_is_busy() }
+    fn path_to_absolute(raw: str) -> Option<str> { MsiCHost.path_to_absolute(raw) }
+    fn fs_read_shortcut(path: str, max_bytes: u64) -> Result<Vec<u8>, u32> { MsiCHost.fs_read_shortcut(path, max_bytes) }
+    fn fs_archive_read_file(folder: str, subdir: Option<str>, alt_subdir: Option<str>, leaf: str, max_bytes: u64) -> Result<Vec<u8>, u32> { MsiCHost.fs_archive_read_file(folder, subdir, alt_subdir, leaf, max_bytes) }
+    fn fs_archive_write_export(folder: str, archive_leaf: str, archive_bytes: [u8], sidecar_dir: Option<str>, sidecars: [NamedBytes], source_win_path: Option<str>) -> u32 { MsiCHost.fs_archive_write_export(folder, archive_leaf, archive_bytes, sidecar_dir, sidecars, source_win_path) }
+    fn fs_read_location_bytes(path: str, max_bytes: u64) -> Result<Vec<u8>, u32> { MsiCHost.fs_read_location_bytes(path, max_bytes) }
+    fn fs_location_exists(path: str) -> Option<bool> { MsiCHost.fs_location_exists(path) }
+    fn fs_publish_location(path: str, bytes: [u8], protected_sources: [str]) -> u32 { MsiCHost.fs_publish_location(path, bytes, protected_sources) }
+    fn fs_validate_confined_dir(normalized: str) -> u32 { MsiCHost.fs_validate_confined_dir(normalized) }
+    fn fs_resolve_existing_inode_ro(normalized: str) -> Result<Option<FileInode>, u32> { MsiCHost.fs_resolve_existing_inode_ro(normalized) }
+    fn fs_pin_file_for_delete(normalized: str) -> Result<Option<PinnedFile>, u32> { MsiCHost.fs_pin_file_for_delete(normalized) }
+    fn fs_commit_pinned_delete(token: u64) -> u32 { MsiCHost.fs_commit_pinned_delete(token) }
+    fn fs_release_pinned_file(token: u64) { MsiCHost.fs_release_pinned_file(token) }
+    fn reg_open_key(root: u64, subkey: str, sam: u32) -> Result<u64, u32> { MsiCHost.reg_open_key(root, subkey, sam) }
+    fn reg_close_key(hkey: u64) { MsiCHost.reg_close_key(hkey) }
+    fn reg_create_key_inheriting(root: u64, subkey: str, sam: u32) -> Result<RegCreateResult, u32> { MsiCHost.reg_create_key_inheriting(root, subkey, sam) }
+    fn reg_delete_key(parent: u64, child: str) -> u32 { MsiCHost.reg_delete_key(parent, child) }
+    fn reg_enum_subkeys(hkey: u64) -> Result<Vec<str>, u32> { MsiCHost.reg_enum_subkeys(hkey) }
+    fn reg_query_string(hkey: u64, name: str) -> Result<Option<str>, u32> { MsiCHost.reg_query_string(hkey, name) }
+    fn reg_enum_string_values(hkey: u64) -> Result<Vec<RegStringValue>, u32> { MsiCHost.reg_enum_string_values(hkey) }
+    fn reg_query_dword(hkey: u64, name: str) -> Result<Option<u32>, u32> { MsiCHost.reg_query_dword(hkey, name) }
+    fn reg_set_dword(hkey: u64, name: str, value: u32) -> u32 { MsiCHost.reg_set_dword(hkey, name, value) }
+    fn reg_preflight_access(hkey: u64, desired: u32, allow_repair: bool) -> Result<bool, u32> { MsiCHost.reg_preflight_access(hkey, desired, allow_repair) }
+    fn reg_ensure_access_with_repair(parent: u64, child: str, desired: u32) -> u32 { MsiCHost.reg_ensure_access_with_repair(parent, child, desired) }
+    fn token_is_elevated() -> bool { MsiCHost.token_is_elevated() }
+    fn sid_canonicalize(text: str) -> Option<str> { MsiCHost.sid_canonicalize(text) }
+    fn special_folder_pairs() -> Vec<StrPair> { MsiCHost.special_folder_pairs() }
+}
+
+test "msi_c lease dispatch fallback unavailable destroyed and callback reentrancy" {
+    provide { port_guest_mem.GuestMemSys, TestMsiHost } {
+        let slot = std.sync.Shared.new_mutex(LtSlot { st: .None })
+        defer std.sync.Shared.release_mutex(move slot)
+        let probe = std.sync.Shared.new_mutex(LtProbe { hits: 0u64, reentered: 0u64, blocked: 0u64, extra: 0u64 })
+        defer std.sync.Shared.release_mutex(move probe)
+        let va_set_ui = DISPATCH_BASE + 39u64 * DISPATCH_STRIDE
+        let va_msg = DISPATCH_BASE + 32u64 * DISPATCH_STRIDE
+        let va_eval = DISPATCH_BASE + 22u64 * DISPATCH_STRIDE
+        let va_seq = DISPATCH_BASE + 37u64 * DISPATCH_STRIDE
+        let z = Win64Args.from_host_call(0u64, 0u64, 0u64, 0u64, 0u64)
+        let lref = slot.share()
+        provide { LtLease(move lref) } {
+            assert try_dispatch_unlocked(0xFFFF_4000_0000_0000u64, z) is .Fallback
+            assert try_dispatch_unlocked(va_set_ui, z) is .Fallback
+            assert try_dispatch_unlocked(va_msg, z) is .StateUnavailable
+            assert try_dispatch_unlocked(va_eval, z) is .StateUnavailable
+            assert try_dispatch_unlocked(va_seq, z) is .StateUnavailable
+
+            let st = MsiCState.new()
+            assert api_msi_set_external_ui_a(mut st, 0x1111_0000u64, 0u32, 0u64) == 0u64
+            let all_mask = 0xFFFFu32
+            assert api_msi_set_external_ui_w(mut st, 0x2000_0000u64, all_mask, 0xCAFEu64) == 0u64
+            let prev_va = guest_vm_alloc_zero(mut st, 16u64)
+            assert api_msi_set_external_ui_record(mut st, 0x2000_0001u64, all_mask, 0xBEEFu64, prev_va) == ERROR_SUCCESS
+            std.sync.Shared.with_mutex(slot) { mut s => s.st = .Some(move st) }
+
+            let pref = probe.share()
+            provide { LtProbeHost(move pref) } {
+                let ma = Win64Args.from_host_call(10u64, INSTALLMESSAGE_INFO.to_u64(), 27u64, 0u64, 0u64)
+                let res = try_dispatch_unlocked(va_msg, ma)
+                assert res is .Handled(1u64)
+                assert ui_show_error_unlocked(5u32, .Some(1603i32), "boom")
+                assert custom_action_unlocked(10u32, "Missing") is .Handled(_)
+            }
+            let (hits, re, blk, ex) = std.sync.Shared.with_mutex(probe) { p => (p.hits, p.reentered, p.blocked, p.extra) }
+            assert hits >= 2u64 && re == hits && blk == 0u64 && ex == 0x2000_0000u64
+
+            let .Some(st_end) = std.sync.Shared.with_mutex(slot) { mut s => std.mem.replace(mut s.st, .None) } else {
+                assert false; return
+            }
+            st_end.destroy_with_host()
+            std.sync.Shared.with_mutex(slot) { mut s => s.st = .Some(move st_end) }
+            assert try_dispatch_unlocked(va_msg, z) is .Fallback
+        }
+    }
+}

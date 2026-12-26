@@ -419,10 +419,13 @@ priv layer WaveMsiCoreHost(
         }
     }
 
-    fn eval_condition(_h_install: u32, expr: str) -> i32 {
-        // `SLOT_MSI_CORE` is currently leased by the caller; re-entering `MsiCHost.install_get`
-        // would return `.Reentrant`. Evaluate empty expressions honestly; fail closed otherwise.
-        if expr.trim().is_empty() { 2i32 } else { 3i32 }
+    fn eval_condition(h_install: u32, expr: str) -> i32 {
+        // When `SLOT_MSI_CORE` is released (e.g. under `MsiCoreStateLease`), delegate to
+        // `win32_msi_c.evaluate_condition_handle`; otherwise fail closed on non-empty input.
+        if sh.with({ tbl => tbl.is_owned_by_self(SLOT_MSI_CORE) }) {
+            return if expr.trim().is_empty() { 2i32 } else { 3i32 }
+        }
+        provide { WaveMsiCHost(sh) } { win32_msi_c.evaluate_condition_handle(h_install, expr) }
     }
 
     fn run_custom_action(_h_install: u32, _action: str) -> u32 {

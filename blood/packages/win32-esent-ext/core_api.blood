@@ -79,11 +79,11 @@ pub fn api_jet_init(
     JET_ERR_SUCCESS
 }
 
-pub fn api_jet_term(
+priv fn api_jet_term_no_flush(
     mut st: EsentExtState,
     instance: u64,
     _grbit: u32,
-) -> i32 needs { EsentExtHost } {
+) -> i32 {
     let .Some(id) = resolve_instance(st, instance) else { return JET_ERR_SUCCESS }
     let inst_cat: Option<u64> = if st.instances.remove(id) is .Some(inst) {
         .Some(inst.cat_id)
@@ -119,8 +119,17 @@ pub fn api_jet_term(
         let iks = st.instances.keys_view()
         st.default_instance = if iks.len() > 0u64 { .Some(iks[0u64]) } else { .None }
     }
-    callbacks_flush(mut st)
     JET_ERR_SUCCESS
+}
+
+pub fn api_jet_term(
+    mut st: EsentExtState,
+    instance: u64,
+    grbit: u32,
+) -> i32 needs { EsentExtHost } {
+    let rc = api_jet_term_no_flush(mut st, instance, grbit)
+    callbacks_flush(mut st)
+    rc
 }
 
 pub fn api_jet_set_system_parameter(
@@ -302,11 +311,11 @@ pub fn api_jet_dup_session(
     JET_ERR_SUCCESS
 }
 
-pub fn api_jet_end_session(
+priv fn api_jet_end_session_no_flush(
     mut st: EsentExtState,
     sesid: u64,
     _grbit: u32,
-) -> i32 needs { EsentExtHost } {
+) -> i32 {
     let .Some(sess) = st.sessions.remove(sesid) else { return JET_ERR_INVALID_SESID }
     for ti in 0u64..sess.transactions.len() {
         cat_release(mut st, sess.transactions[ti].cat_id)
@@ -318,8 +327,17 @@ pub fn api_jet_end_session(
         if cvs[i].sesid == sesid { drop_c.push(cks[i]) }
     }
     for i in 0u64..drop_c.len() { let _ = st.cursors.remove(drop_c[i]) }
-    callbacks_flush(mut st)
     JET_ERR_SUCCESS
+}
+
+pub fn api_jet_end_session(
+    mut st: EsentExtState,
+    sesid: u64,
+    grbit: u32,
+) -> i32 needs { EsentExtHost } {
+    let rc = api_jet_end_session_no_flush(mut st, sesid, grbit)
+    if rc == JET_ERR_SUCCESS { callbacks_flush(mut st) }
+    rc
 }
 
 pub fn api_jet_get_version(
@@ -398,12 +416,12 @@ pub fn api_jet_create_database2(
     rc
 }
 
-pub fn api_jet_close_database(
+priv fn api_jet_close_database_no_flush(
     mut st: EsentExtState,
     sesid: u64,
     dbid: u32,
     _grbit: u32,
-) -> i32 needs { EsentExtHost } {
+) -> i32 {
     let .Some(s) = st.sessions.remove(sesid) else { return JET_ERR_INVALID_SESID }
     let inst_id = s.instance_id
     let .Some(db_key) = s.open_dbs.remove(dbid) else {
@@ -425,8 +443,18 @@ pub fn api_jet_close_database(
         if cvs[i].sesid == sesid && cvs[i].dbid == dbid { drop_c.push(cks[i]) }
     }
     for i in 0u64..drop_c.len() { let _ = st.cursors.remove(drop_c[i]) }
-    callbacks_flush(mut st)
     JET_ERR_SUCCESS
+}
+
+pub fn api_jet_close_database(
+    mut st: EsentExtState,
+    sesid: u64,
+    dbid: u32,
+    grbit: u32,
+) -> i32 needs { EsentExtHost } {
+    let rc = api_jet_close_database_no_flush(mut st, sesid, dbid, grbit)
+    if rc == JET_ERR_SUCCESS { callbacks_flush(mut st) }
+    rc
 }
 
 pub fn api_jet_open_table(
@@ -471,16 +499,25 @@ pub fn api_jet_open_table(
     JET_ERR_SUCCESS
 }
 
+priv fn api_jet_close_table_no_flush(
+    mut st: EsentExtState,
+    sesid: u64,
+    tableid: u64,
+) -> i32 {
+    if check_cursor_meta(st, sesid, tableid) is .Err(e) { return e }
+    let _ = st.cursors.remove(tableid)
+    release_temporary(mut st, sesid)
+    JET_ERR_SUCCESS
+}
+
 pub fn api_jet_close_table(
     mut st: EsentExtState,
     sesid: u64,
     tableid: u64,
 ) -> i32 needs { EsentExtHost } {
-    if check_cursor_meta(st, sesid, tableid) is .Err(e) { return e }
-    let _ = st.cursors.remove(tableid)
-    release_temporary(mut st, sesid)
-    callbacks_flush(mut st)
-    JET_ERR_SUCCESS
+    let rc = api_jet_close_table_no_flush(mut st, sesid, tableid)
+    if rc == JET_ERR_SUCCESS { callbacks_flush(mut st) }
+    rc
 }
 
 pub fn api_jet_delete_table(

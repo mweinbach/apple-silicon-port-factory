@@ -1,0 +1,844 @@
+// SPDX-License-Identifier: LGPL-2.1-or-later
+// Derived from db/win32_apis.tsv and crates/win32-rt/src/misc/winsqlite3.rs
+// and submodules (adapted from Wine 12.0-rc2 dlls/winsqlite3/winsqlite3.spec
+// and public-domain SQLite 3.54.1 include/winsqlite/winsqlite3.h / libs/sqlite3).
+// Copyright 2026 Paul Gofman for CodeWeavers, and the Wine project authors.
+// Ownership-transfer lease service and unlocked re-entrant dispatcher for
+// `win32_winsqlite3_ext` (slot `0x68`), releasing `SLOT_WINSQLITE3_EXT` across
+// all `Winsqlite3Host` calls that may invoke guest SQLite callbacks (hooks,
+// SQL/window functions, collations, typed-pointer/clientdata/vtab/rtree
+// destructors, `sqlite3_exec` row callbacks, auto-extensions, virtual tables,
+// and custom VFS trampolines).
+namespace win32_winsqlite3_ext
+
+/// Ownership-transfer lease over `Winsqlite3ExtState` (matches
+/// `gen_win32_shards.py` `"lease_service": true` contract).
+pub service Winsqlite3ExtStateLease {
+    fn take() -> Option<Winsqlite3ExtState>
+    fn put(move st: Winsqlite3ExtState)
+}
+
+/// Outcome of `try_dispatch_unlocked`.
+@derive(Copy)
+pub enum Winsqlite3ExtUnlockedResult {
+    Handled(DispatchResult)
+    StateUnavailable
+    Fallback
+}
+
+@derive(Copy)
+priv enum SqTakeCheck {
+    Ready
+    Destroyed
+    Unavailable
+}
+
+priv fn sq_check_live() -> SqTakeCheck needs { Winsqlite3ExtStateLease } {
+    let .Some(st) = Winsqlite3ExtStateLease.take() else { return .Unavailable }
+    let dead = st.destroyed
+    Winsqlite3ExtStateLease.put(move st)
+    if dead { .Destroyed } else { .Ready }
+}
+
+priv fn sq_res_i32(v: i32) -> Winsqlite3ExtUnlockedResult { .Handled(ret_i32(v)) }
+priv fn sq_res_u64(v: u64) -> Winsqlite3ExtUnlockedResult { .Handled(ret_u64(v)) }
+
+priv fn sq_free_staged_opt(inp: StagedInput) needs { port_guest_mem.GuestMemSys, Winsqlite3ExtStateLease } {
+    if inp.staged_va != 0u64 {
+        if Winsqlite3ExtStateLease.take() is .Some(st) {
+            free_staged(mut st, inp)
+            Winsqlite3ExtStateLease.put(move st)
+        }
+    }
+}
+
+priv fn sq_free_temp_opt(va: u64) needs { port_guest_mem.GuestMemSys, Winsqlite3ExtStateLease } {
+    if va != 0u64 {
+        if Winsqlite3ExtStateLease.take() is .Some(st) {
+            heap_free_temp(mut st, va)
+            Winsqlite3ExtStateLease.put(move st)
+        }
+    }
+}
+
+priv fn sq_release_conn_lease(db: u64, gen: u64) needs { Winsqlite3ExtStateLease } {
+    if Winsqlite3ExtStateLease.take() is .Some(st) {
+        conn_release_lease(mut st, db, gen)
+        Winsqlite3ExtStateLease.put(move st)
+    }
+}
+
+priv fn sq_vtab_pop_and_release(db: u64, gen: u64) needs { Winsqlite3ExtStateLease } {
+    if Winsqlite3ExtStateLease.take() is .Some(st) {
+        vtab_pop_call(mut st)
+        conn_release_lease(mut st, db, gen)
+        Winsqlite3ExtStateLease.put(move st)
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Values, pointers, and `sqlite3_prepare*` / `exec` / `get_table`
+// ---------------------------------------------------------------------------
+
+priv fn values_bind_unlocked(
+    stmt: u64,
+    idx: i32,
+    ptr: u64,
+    length: InputLength,
+    encoding: i32,
+    destructor: u64,
+) -> Option<i32> needs { port_guest_mem.GuestMemSys, Winsqlite3Host, Winsqlite3ExtStateLease } {
+    if !valid_destructor(destructor, ptr) { return .Some(SQLITE_MISUSE) }
+    let rc: i32 = if !mapped_sqlite_handle(stmt) {
+        SQLITE_MISUSE
+    } else {
+        let db = sqlite3_db_handle_fn(stmt)
+        let lim = db_length_limit(db)
+        let .Some(st) = Winsqlite3ExtStateLease.take() else { return .None }
+        let val_res = validate_input(mut st, ptr, length, encoding, lim)
+        Winsqlite3ExtStateLease.put(move st)
+        match val_res {
+            .Ok(inp) => {
+                let res = if inp.ptr == 0u64 {
+                    sqlite3_bind_null_fn(stmt, idx)
+                } else {
+                    let is_static = inp.staged_va == 0u64 && destructor == SQLITE_STATIC
+                    match Winsqlite3Host.bind_bytes(stmt, idx, inp.ptr, inp.len, inp.encoding, is_static) {
+                        .Handled(v) => v
+                        .Unavailable => SQLITE_ERROR
+                    }
+                }
+                sq_free_staged_opt(inp)
+                res
+            }
+            .Err(code) => {
+                if code == SQLITE_TOOBIG || code == SQLITE_NOMEM {
+                    let unbind = sqlite3_bind_null_fn(stmt, idx)
+                    if unbind != SQLITE_OK {
+                        unbind
+                    } else {
+                        let _ = sqlite3_set_errmsg_fn(db, code, 0u64)
+                        code
+                    }
+                } else {
+                    code
+                }
+            }
+        }
+    }
+    invoke_custom_destructor(destructor, ptr)
+    .Some(rc)
+}
+
+priv fn values_send_unlocked(
+    ctx: u64,
+    ptr: u64,
+    length: InputLength,
+    encoding: i32,
+    destructor: u64,
+) -> Option<()> needs { port_guest_mem.GuestMemSys, Winsqlite3Host, Winsqlite3ExtStateLease } {
+    let valid = mapped_sqlite_handle(ctx)
+    if !valid_destructor(destructor, ptr) {
+        if valid { result_fail(ctx, SQLITE_MISUSE) }
+        return .Some(())
+    }
+    if valid {
+        let too_big = match length {
+            .Bytes(n) => n > std.i32.MAX.to_u64()
+            .Terminated => false
+        }
+        if too_big {
+            result_fail(ctx, SQLITE_TOOBIG)
+        } else {
+            let db = sqlite3_context_db_handle_fn(ctx)
+            let lim = db_length_limit(db)
+            let .Some(st) = Winsqlite3ExtStateLease.take() else { return .None }
+            let val_res = validate_input(mut st, ptr, length, encoding, lim)
+            Winsqlite3ExtStateLease.put(move st)
+            match val_res {
+                .Ok(inp) => {
+                    if inp.ptr == 0u64 {
+                        let _ = Winsqlite3Host.op_ptr_void(.ResultNull, ctx)
+                    } else {
+                        let is_static = inp.staged_va == 0u64 && destructor == SQLITE_STATIC
+                        if Winsqlite3Host.result_bytes(ctx, inp.ptr, inp.len, inp.encoding, is_static) is .Unavailable {
+                            result_fail(ctx, SQLITE_ERROR)
+                        }
+                    }
+                    sq_free_staged_opt(inp)
+                }
+                .Err(code) => result_fail(ctx, code)
+            }
+        }
+    }
+    invoke_custom_destructor(destructor, ptr)
+    .Some(())
+}
+
+priv fn values_error_unlocked(
+    ctx: u64,
+    ptr: u64,
+    length: i32,
+    encoding: i32,
+) -> Option<()> needs { port_guest_mem.GuestMemSys, Winsqlite3Host, Winsqlite3ExtStateLease } {
+    if !mapped_sqlite_handle(ctx) { return .Some(()) }
+    let db = sqlite3_context_db_handle_fn(ctx)
+    let lim = db_length_limit(db)
+    let .Some(st) = Winsqlite3ExtStateLease.take() else { return .None }
+    let val_res = validate_input(mut st, ptr, length_from_i32(length), encoding, lim)
+    Winsqlite3ExtStateLease.put(move st)
+    match val_res {
+        .Ok(inp) => {
+            if Winsqlite3Host.result_error(ctx, inp.ptr, inp.len, encoding != SQLITE_UTF8) is .Unavailable {
+                result_fail(ctx, SQLITE_ERROR)
+            }
+            sq_free_staged_opt(inp)
+        }
+        .Err(code) => result_fail(ctx, code)
+    }
+    .Some(())
+}
+
+priv fn create_guest_pointer_unlocked(
+    pointer: u64,
+    type_name_va: u64,
+    destructor: u64,
+) -> Result<Option<u64>, ()> needs { port_guest_mem.GuestMemSys, Winsqlite3Host, Winsqlite3ExtStateLease } {
+    if destructor != 0u64 && !is_callable(destructor) { return .Ok(.None) }
+    if !readable_sqlite_text(type_name_va) {
+        if destructor != 0u64 { let _ = call_guest1(destructor, pointer) }
+        return .Ok(.None)
+    }
+    let name_bytes = read_cstr_bytes_strict(type_name_va, 65536u64) ?? []
+    let type_name = bytes_to_utf8_lossy(name_bytes.view_of())
+    let .Some(st) = Winsqlite3ExtStateLease.take() else { return .Err(()) }
+    let id = next_id_ptr(mut st)
+    st.guest_pointers.insert(id, GuestPointerRecord { pointer, type_name: move type_name, destructor })
+    Winsqlite3ExtStateLease.put(move st)
+    .Ok(.Some(id))
+}
+
+priv fn destroy_guest_pointer_unlocked(
+    id: u64,
+) needs { Winsqlite3Host, Winsqlite3ExtStateLease } {
+    let rec_opt: Option<GuestPointerRecord> = if Winsqlite3ExtStateLease.take() is .Some(st) {
+        let r = st.guest_pointers.remove(id)
+        Winsqlite3ExtStateLease.put(move st)
+        move r
+    } else {
+        .None
+    }
+    if rec_opt is .Some(rec) {
+        if rec.destructor != 0u64 { let _ = call_guest1(rec.destructor, rec.pointer) }
+    }
+}
+
+priv fn bind_pointer_unlocked(
+    stmt: u64,
+    idx: i32,
+    ptr: u64,
+    type_name_va: u64,
+    destructor: u64,
+) -> Option<i32> needs { port_guest_mem.GuestMemSys, Winsqlite3Host, Winsqlite3ExtStateLease } {
+    let id_opt = match create_guest_pointer_unlocked(ptr, type_name_va, destructor) {
+        .Ok(v) => v
+        .Err(_) => return .None
+    }
+    let .Some(id) = id_opt else { return .Some(SQLITE_MISUSE) }
+    if !mapped_sqlite_handle(stmt) {
+        destroy_guest_pointer_unlocked(id)
+        return .Some(SQLITE_MISUSE)
+    }
+    match Winsqlite3Host.bind_guest_pointer(stmt, idx, id) {
+        .Handled(rc) => .Some(rc)
+        .Unavailable => {
+            destroy_guest_pointer_unlocked(id)
+            .Some(SQLITE_ERROR)
+        }
+    }
+}
+
+priv fn result_pointer_unlocked(
+    ctx: u64,
+    ptr: u64,
+    type_name_va: u64,
+    destructor: u64,
+) -> Option<()> needs { port_guest_mem.GuestMemSys, Winsqlite3Host, Winsqlite3ExtStateLease } {
+    let valid_ctx = mapped_sqlite_handle(ctx)
+    let id_opt = match create_guest_pointer_unlocked(ptr, type_name_va, destructor) {
+        .Ok(v) => v
+        .Err(_) => return .None
+    }
+    let .Some(id) = id_opt else {
+        if valid_ctx { result_fail(ctx, SQLITE_MISUSE) }
+        return .Some(())
+    }
+    if !valid_ctx {
+        destroy_guest_pointer_unlocked(id)
+        return .Some(())
+    }
+    if Winsqlite3Host.result_guest_pointer(ctx, id) is .Unavailable {
+        destroy_guest_pointer_unlocked(id)
+        result_fail(ctx, SQLITE_ERROR)
+    }
+    .Some(())
+}
+
+priv fn prepare_run_unlocked(
+    db: u64,
+    version: u32,
+    is_utf16: bool,
+    sql_va: u64,
+    bytes: i32,
+    prep_flags: u32,
+    stmt_out: u64,
+    tail_out: u64,
+) -> Option<i32> needs { port_guest_mem.GuestMemSys, Winsqlite3Host, Winsqlite3ExtStateLease } {
+    if !prepare_outputs_writable(stmt_out, tail_out) { return .Some(SQLITE_MISUSE) }
+    let .Some(st0) = Winsqlite3ExtStateLease.take() else { return .None }
+    let prep: Result<(u64, StagedInput), i32> = match conn_acquire_lease(mut st0, db) {
+        .Err(code) => .Err(code)
+        .Ok(gen) => {
+            let enc = if is_utf16 { SQLITE_UTF16 } else { SQLITE_UTF8 }
+            match validate_sql_input(mut st0, sql_va, bytes, enc) {
+                .Err(code) => {
+                    conn_release_lease(mut st0, db, gen)
+                    .Err(code)
+                }
+                .Ok(inp) => .Ok((gen, inp))
+            }
+        }
+    }
+    Winsqlite3ExtStateLease.put(move st0)
+    let stmt: u64 = 0u64
+    let guest_tail: u64 = sql_va
+    let rc: i32 = match prep {
+        .Err(code) => code
+        .Ok((gen, inp)) => {
+            let r = match Winsqlite3Host.prepare(db, version, is_utf16, inp.ptr, inp.len, prep_flags) {
+                .Handled { rc: prc, stmt: s, tail } => {
+                    stmt = s
+                    if tail_out != 0u64 {
+                        guest_tail = match checked_sub64(tail, inp.ptr) {
+                            .Some(delta) => {
+                                if delta <= inp.len.to_u64() {
+                                    wrap_add64(sql_va, delta)
+                                } else {
+                                    0u64
+                                }
+                            }
+                            .None => 0u64
+                        }
+                    }
+                    prc
+                }
+                .Unavailable => SQLITE_ERROR
+            }
+            if Winsqlite3ExtStateLease.take() is .Some(st1) {
+                free_staged(mut st1, inp)
+                conn_release_lease(mut st1, db, gen)
+                Winsqlite3ExtStateLease.put(move st1)
+            }
+            r
+        }
+    }
+    if !prepare_outputs_writable(stmt_out, tail_out) {
+        if stmt != 0u64 { let _ = sqlite3_finalize_fn(stmt) }
+        return .Some(SQLITE_MISUSE)
+    }
+    let _ = guest_wr_u64(stmt_out, stmt)
+    if tail_out != 0u64 { let _ = guest_wr_u64(tail_out, guest_tail) }
+    .Some(rc)
+}
+
+priv fn write_exec_db_err_unlocked(
+    db: u64,
+    errmsg: u64,
+) needs { port_guest_mem.GuestMemSys, Winsqlite3Host, Winsqlite3ExtStateLease } {
+    if errmsg == 0u64 || !is_accessible(errmsg, 8u64, true) { return }
+    if Winsqlite3ExtStateLease.take() is .Some(st) {
+        write_exec_db_err(mut st, db, errmsg)
+        Winsqlite3ExtStateLease.put(move st)
+    }
+}
+
+priv fn exec_unlocked(
+    db: u64,
+    sql_va: u64,
+    callback: u64,
+    arg: u64,
+    errmsg: u64,
+) -> Option<i32> needs { port_guest_mem.GuestMemSys, Winsqlite3Host, Winsqlite3ExtStateLease } {
+    if errmsg != 0u64 && is_accessible(errmsg, 8u64, true) {
+        let _ = guest_wr_u64(errmsg, 0u64)
+    }
+    if db == 0u64 { return .Some(SQLITE_MISUSE) }
+    if sql_va == 0u64 { return .Some(SQLITE_OK) }
+    let .Some(st0) = Winsqlite3ExtStateLease.take() else { return .None }
+    let scratch_opt = heap_alloc_temp(mut st0, 16u64)
+    Winsqlite3ExtStateLease.put(move st0)
+    let .Some(scratch) = scratch_opt else { return .Some(SQLITE_NOMEM) }
+    let stmt_slot = scratch
+    let tail_slot = scratch + 8u64
+    let cur = sql_va
+    while is_accessible(cur, 1u64, false) {
+        let b = port_guest_mem.GuestMemSys.rd_u8(cur)
+        while b != 0u8 && is_ascii_space(b) {
+            let .Some(nxt) = checked_add64(cur, 1u64) else {
+                sq_free_temp_opt(scratch)
+                return .Some(SQLITE_MISUSE)
+            }
+            cur = nxt
+            if !is_accessible(cur, 1u64, false) {
+                sq_free_temp_opt(scratch)
+                return .Some(SQLITE_MISUSE)
+            }
+            b = port_guest_mem.GuestMemSys.rd_u8(cur)
+        }
+        if b == 0u8 { break }
+        let _ = guest_wr_u64(stmt_slot, 0u64)
+        let _ = guest_wr_u64(tail_slot, 0u64)
+        let .Some(rc) = prepare_run_unlocked(db, 2u32, false, cur, -1i32, 0u32, stmt_slot, tail_slot) else {
+            sq_free_temp_opt(scratch)
+            return .None
+        }
+        if rc != SQLITE_OK {
+            write_exec_db_err_unlocked(db, errmsg)
+            sq_free_temp_opt(scratch)
+            return .Some(rc)
+        }
+        let stmt = guest_rd_u64(stmt_slot) ?? 0u64
+        let tail = guest_rd_u64(tail_slot) ?? 0u64
+        if stmt != 0u64 {
+            let ncol = host_ptr_i32(.ColumnCount, stmt, 0i32)
+            let aborted = false
+            let step_rc = SQLITE_DONE
+            let row_loop = true
+            while row_loop {
+                step_rc = sqlite3_step_fn(stmt)
+                if step_rc == SQLITE_ROW {
+                    if callback != 0u64 {
+                        let n: u64 = if ncol > 0i32 { ncol.to_u64() } else { 0u64 }
+                        let arr_bytes = (n * 2u64) * 8u64
+                        let arr_va: u64 = if arr_bytes == 0u64 {
+                            0u64
+                        } else {
+                            let .Some(sta) = Winsqlite3ExtStateLease.take() else {
+                                let _ = sqlite3_finalize_fn(stmt)
+                                sq_free_temp_opt(scratch)
+                                return .None
+                            }
+                            let a_opt = heap_alloc_temp(mut sta, arr_bytes)
+                            Winsqlite3ExtStateLease.put(move sta)
+                            a_opt ?? 0u64
+                        }
+                        if arr_bytes > 0u64 && arr_va == 0u64 {
+                            let _ = sqlite3_finalize_fn(stmt)
+                            sq_free_temp_opt(scratch)
+                            return .Some(SQLITE_NOMEM)
+                        }
+                        let vals_va = arr_va
+                        let cols_va = arr_va + n * 8u64
+                        for i in 0u64..n {
+                            let ci = i.to_i32()
+                            let tv = host_ptr_i32_ptr(.ColumnText, stmt, ci)
+                            let nv = host_ptr_i32_ptr(.ColumnName, stmt, ci)
+                            let _ = guest_wr_u64(vals_va + i * 8u64, tv)
+                            let _ = guest_wr_u64(cols_va + i * 8u64, nv)
+                        }
+                        let cb_ret_opt = Winsqlite3Host.call_guest(
+                            callback, arg, ncol.cast_unsigned().to_u64(), vals_va, cols_va,
+                            0u64, 0u64, 0u64, 0u64,
+                        )
+                        sq_free_temp_opt(arr_va)
+                        let cb_ret: i32 = match cb_ret_opt {
+                            .Some(v) => (v & 0xFFFF_FFFFu64).to_u32().cast_signed()
+                            .None => 1i32
+                        }
+                        if cb_ret != 0i32 {
+                            aborted = true
+                            row_loop = false
+                        }
+                    }
+                } else {
+                    row_loop = false
+                }
+            }
+            let fin_rc = sqlite3_finalize_fn(stmt)
+            if aborted {
+                if errmsg != 0u64 && is_accessible(errmsg, 8u64, true) {
+                    if Winsqlite3ExtStateLease.take() is .Some(ste) {
+                        let _ = guest_wr_u64(errmsg, alloc_sqlite_cstring(mut ste, "query aborted"))
+                        Winsqlite3ExtStateLease.put(move ste)
+                    }
+                }
+                sq_free_temp_opt(scratch)
+                return .Some(SQLITE_ABORT)
+            }
+            let final_err = if step_rc != SQLITE_DONE && step_rc != SQLITE_OK { step_rc } else { fin_rc }
+            if final_err != SQLITE_OK {
+                write_exec_db_err_unlocked(db, errmsg)
+                sq_free_temp_opt(scratch)
+                return .Some(final_err)
+            }
+        }
+        if tail == 0u64 || tail == cur { break }
+        cur = tail
+    }
+    sq_free_temp_opt(scratch)
+    .Some(SQLITE_OK)
+}
+
+priv fn get_table_unlocked(
+    db: u64,
+    z_sql: u64,
+    paz_result: u64,
+    pn_row: u64,
+    pn_col: u64,
+    pz_errmsg: u64,
+) -> Option<i32> needs { port_guest_mem.GuestMemSys, Winsqlite3Host, Winsqlite3ExtStateLease } {
+    let .Some(st0) = Winsqlite3ExtStateLease.take() else { return .None }
+    let lres = conn_acquire_lease(mut st0, db)
+    Winsqlite3ExtStateLease.put(move st0)
+    let .Ok(gen) = lres else {
+        return .Some(match lres { .Err(rc) => rc, .Ok(_) => SQLITE_ERROR })
+    }
+    let hres = Winsqlite3Host.get_table(db, z_sql, pz_errmsg != 0u64)
+    let rc: i32 = match hres {
+        .Handled { rc: grc, result, nrow, ncol, errmsg } => {
+            if paz_result != 0u64 && is_accessible(paz_result, 8u64, true) { let _ = guest_wr_u64(paz_result, result) }
+            if pn_row != 0u64 && is_accessible(pn_row, 4u64, true) { let _ = guest_wr_i32(pn_row, nrow) }
+            if pn_col != 0u64 && is_accessible(pn_col, 4u64, true) { let _ = guest_wr_i32(pn_col, ncol) }
+            if Winsqlite3ExtStateLease.take() is .Some(st1) {
+                if pz_errmsg != 0u64 && is_accessible(pz_errmsg, 8u64, true) {
+                    let tracked = alloc_returned_string(mut st1, errmsg)
+                    let _ = guest_wr_u64(pz_errmsg, tracked)
+                }
+                conn_release_lease(mut st1, db, gen)
+                Winsqlite3ExtStateLease.put(move st1)
+            }
+            grc
+        }
+        .Unavailable => {
+            sq_release_conn_lease(db, gen)
+            SQLITE_ERROR
+        }
+    }
+    .Some(rc)
+}
+
+// ---------------------------------------------------------------------------
+// Open / close / auto-extensions / VFS
+// ---------------------------------------------------------------------------
+
+priv fn close_unlocked(
+    db: u64,
+    is_v2: bool,
+) -> Option<i32> needs { port_guest_mem.GuestMemSys, Winsqlite3Host, Winsqlite3ExtStateLease } {
+    if db == 0u64 { return .Some(SQLITE_OK) }
+    let .Some(st0) = Winsqlite3ExtStateLease.take() else { return .None }
+    let begin: Result<u64, i32> = if vtab_in_callback(st0, db) || vfs_in_callback(st0, db) {
+        .Err(SQLITE_BUSY)
+    } else {
+        conn_begin_close(mut st0, db)
+    }
+    Winsqlite3ExtStateLease.put(move st0)
+    let .Ok(gen) = begin else {
+        return .Some(match begin { .Err(rc) => rc, .Ok(_) => SQLITE_ERROR })
+    }
+    let op: HostOpPtrI32 = if is_v2 { .CloseV2 } else { .Close }
+    let rc: i32 = match Winsqlite3Host.op_ptr_i32(op, db) {
+        .Handled(v) => v
+        .Unavailable => SQLITE_ERROR
+    }
+    if Winsqlite3ExtStateLease.take() is .Some(st1) {
+        conn_finish_close(mut st1, db, gen, rc, is_v2)
+        Winsqlite3ExtStateLease.put(move st1)
+    }
+    .Some(rc)
+}
+
+priv fn dispatch_stateful_unlocked(
+    id: u32,
+    a: Win64Args,
+) -> Winsqlite3ExtUnlockedResult needs { port_guest_mem.GuestMemSys, Winsqlite3Host, Winsqlite3ExtStateLease } {
+    match id {
+        2u32 => {
+            let entry = a.rcx
+            if !is_callable(entry) { return sq_res_i32(SQLITE_MISUSE) }
+            let rc = match Winsqlite3Host.op0_i32(.Initialize) { .Handled(v) => v, .Unavailable => SQLITE_ERROR }
+            if rc != SQLITE_OK { return sq_res_i32(rc) }
+            let .Some(st) = Winsqlite3ExtStateLease.take() else { return .StateUnavailable }
+            st.initialized = true
+            let seen = for i in 0u64..st.auto_extensions.len() {
+                if st.auto_extensions[i] == entry { break true }
+            } else { false }
+            if !seen { st.auto_extensions.push(entry) }
+            Winsqlite3ExtStateLease.put(move st)
+            sq_res_i32(SQLITE_OK)
+        }
+        3u32 => {
+            let (db, cb, arg, dtor) = (a.rcx, a.rdx, a.r8, a.r9)
+            if db == 0u64 { return sq_res_i32(SQLITE_MISUSE) }
+            if cb == 0u64 && dtor == 0u64 {
+                return sq_res_i32(match Winsqlite3Host.set_autovacuum(db, 0u64, false, true) { .Handled(v) => v, .Unavailable => SQLITE_ERROR })
+            }
+            let .Some(st0) = Winsqlite3ExtStateLease.take() else { return .StateUnavailable }
+            let tok = next_id_ctx(mut st0)
+            st0.autovacuum_hooks.insert(tok, AutoVacuumRecord { callback: cb, argument: arg, destroy: dtor })
+            Winsqlite3ExtStateLease.put(move st0)
+            let rc = match Winsqlite3Host.set_autovacuum(db, tok, cb != 0u64, false) { .Handled(v) => v, .Unavailable => SQLITE_ERROR }
+            if rc != SQLITE_OK {
+                if Winsqlite3ExtStateLease.take() is .Some(st1) {
+                    let _ = st1.autovacuum_hooks.remove(tok)
+                    Winsqlite3ExtStateLease.put(move st1)
+                }
+            }
+            sq_res_i32(rc)
+        }
+        9u32 => match values_bind_unlocked(a.rcx, a.i32_arg(1u64), a.r8, length_from_i32(a.i32_arg(3u64)), ENC_BLOB, a.arg(4u64)) { .Some(v) => sq_res_i32(v), .None => .StateUnavailable }
+        10u32 => match values_bind_unlocked(a.rcx, a.i32_arg(1u64), a.r8, .Bytes(a.r9), ENC_BLOB, a.arg(4u64)) { .Some(v) => sq_res_i32(v), .None => .StateUnavailable }
+        18u32 => match bind_pointer_unlocked(a.rcx, a.i32_arg(1u64), a.r8, a.r9, a.arg(4u64)) { .Some(v) => sq_res_i32(v), .None => .StateUnavailable }
+        19u32 => match values_bind_unlocked(a.rcx, a.i32_arg(1u64), a.r8, length_from_i32(a.i32_arg(3u64)), SQLITE_UTF8, a.arg(4u64)) { .Some(v) => sq_res_i32(v), .None => .StateUnavailable }
+        20u32 => match values_bind_unlocked(a.rcx, a.i32_arg(1u64), a.r8, length_from_i32(a.i32_arg(3u64)), SQLITE_UTF16, a.arg(4u64)) { .Some(v) => sq_res_i32(v), .None => .StateUnavailable }
+        21u32 => match values_bind_unlocked(a.rcx, a.i32_arg(1u64), a.r8, .Bytes(a.r9), a.u8_arg(5u64).to_i32(), a.arg(4u64)) { .Some(v) => sq_res_i32(v), .None => .StateUnavailable }
+        31u32 => match set_hook_rc_unlocked(a.rcx, .Busy, a.rdx != 0u64, 0u32, a.rdx, a.r8) { .Some(v) => sq_res_i32(v), .None => .StateUnavailable }
+        32u32 => {
+            let rc = host_ptr_i32_i32(.BusyTimeout, a.rcx, a.i32_arg(1u64), SQLITE_ERROR)
+            if rc == SQLITE_OK && a.rcx != 0u64 {
+                if Winsqlite3ExtStateLease.take() is .Some(st) {
+                    let _ = conn_set_hook(mut st, a.rcx, .Busy, .None)
+                    Winsqlite3ExtStateLease.put(move st)
+                }
+            }
+            sq_res_i32(rc)
+        }
+        37u32 => match close_unlocked(a.rcx, false) { .Some(v) => sq_res_i32(v), .None => .StateUnavailable }
+        38u32 => match close_unlocked(a.rcx, true) { .Some(v) => sq_res_i32(v), .None => .StateUnavailable }
+        39u32 => match set_hook_rc_unlocked(a.rcx, .CollationNeeded, a.r8 != 0u64, 0u32, a.r8, a.rdx) { .Some(v) => sq_res_i32(v), .None => .StateUnavailable }
+        40u32 => match set_hook_rc_unlocked(a.rcx, .CollationNeeded16, a.r8 != 0u64, 0u32, a.r8, a.rdx) { .Some(v) => sq_res_i32(v), .None => .StateUnavailable }
+        62u32 => match set_hook_prev_unlocked(a.rcx, .Commit, a.rdx, a.r8) { .Some(v) => sq_res_u64(v), .None => .StateUnavailable }
+        69u32 | 70u32 | 71u32 => {
+            if a.rdx == 0u64 { return sq_res_i32(SQLITE_MISUSE) }
+            let nm = if id == 70u32 { strip_embedded_nul(read_wstr_lossy(a.rdx, 4096u64)) } else { read_cstr_lossy(a.rdx, 4096u64) }
+            let dtor = if id == 71u32 { a.arg(5u64) } else { 0u64 }
+            match create_collation_unlocked(a.rcx, nm, a.i32_arg(2u64), a.r9, a.arg(4u64), dtor) { .Some(v) => sq_res_i32(v), .None => .StateUnavailable }
+        }
+        73u32 | 74u32 | 75u32 | 78u32 => {
+            if a.rdx == 0u64 { return sq_res_i32(SQLITE_MISUSE) }
+            let nm = if id == 74u32 { strip_embedded_nul(read_wstr_lossy(a.rdx, 4096u64)) } else { read_cstr_lossy(a.rdx, 4096u64) }
+            let is_win = id == 78u32
+            let rec = if is_win {
+                GuestFuncRecord { x_func: 0u64, x_step: a.arg(5u64), x_final: a.arg(6u64), x_value: a.arg(7u64), x_inverse: a.arg(8u64), x_destroy: a.arg(9u64), guest_arg: a.arg(4u64) }
+            } else {
+                GuestFuncRecord { x_func: a.arg(5u64), x_step: a.arg(6u64), x_final: a.arg(7u64), x_destroy: if id == 75u32 { a.arg(8u64) } else { 0u64 }, guest_arg: a.arg(4u64), ..GuestFuncRecord {} }
+            }
+            match create_function_unlocked(a.rcx, nm, a.i32_arg(2u64), a.i32_arg(3u64), rec, is_win) { .Some(v) => sq_res_i32(v), .None => .StateUnavailable }
+        }
+        76u32 | 77u32 => match create_module_unlocked(a.rcx, a.rdx, a.r8, a.r9, if id == 77u32 { a.arg(4u64) } else { 0u64 }) { .Some(v) => sq_res_i32(v), .None => .StateUnavailable }
+        91u32 => {
+            let .Some(st) = Winsqlite3ExtStateLease.take() else { return .StateUnavailable }
+            let ok = vtab_constructing(st, a.rcx)
+            Winsqlite3ExtStateLease.put(move st)
+            if !ok || !readable_sqlite_text(a.rdx) { return sq_res_i32(SQLITE_MISUSE) }
+            sq_res_i32(match Winsqlite3Host.vtab_declare(a.rcx, a.rdx) { .Handled(v) => v, .Unavailable => SQLITE_ERROR })
+        }
+        92u32 => {
+            let flags = a.u32_arg(5u64)
+            if (flags & SQLITE_DESERIALIZE_FREEONCLOSE) != 0u32 {
+                let .Some(st) = Winsqlite3ExtStateLease.take() else { return .StateUnavailable }
+                alloc_relinquish(mut st, a.r8)
+                Winsqlite3ExtStateLease.put(move st)
+            }
+            sq_res_i32(match Winsqlite3Host.deserialize(a.rcx, a.rdx, a.r8, a.i64_arg(3u64), a.i64_arg(4u64), flags) { .Handled(v) => v, .Unavailable => SQLITE_ERROR })
+        }
+        93u32 => match drop_modules_unlocked(a.rcx, a.rdx) { .Some(v) => sq_res_i32(v), .None => .StateUnavailable }
+        101u32 => match exec_unlocked(a.rcx, a.rdx, a.r8, a.r9, a.arg(4u64)) { .Some(v) => sq_res_i32(v), .None => .StateUnavailable }
+        106u32 => match file_control_unlocked(a.rcx, a.rdx, a.i32_arg(2u64), a.r9) { .Some(v) => sq_res_i32(v), .None => .StateUnavailable }
+        117u32 => match get_table_unlocked(a.rcx, a.rdx, a.r8, a.r9, a.arg(4u64), a.arg(5u64)) { .Some(v) => sq_res_i32(v), .None => .StateUnavailable }
+        120u32 => {
+            let rc = match Winsqlite3Host.op0_i32(.Initialize) { .Handled(v) => v, .Unavailable => SQLITE_ERROR }
+            if rc == SQLITE_OK {
+                if Winsqlite3ExtStateLease.take() is .Some(st) { st.initialized = true; Winsqlite3ExtStateLease.put(move st) }
+            }
+            sq_res_i32(rc)
+        }
+        145u32 => match open_unlocked(0u32, a.rcx, a.rdx, 0i32, 0u64) { .Some(v) => sq_res_i32(v), .None => .StateUnavailable }
+        146u32 => match open_unlocked(2u32, a.rcx, a.rdx, 0i32, 0u64) { .Some(v) => sq_res_i32(v), .None => .StateUnavailable }
+        147u32 => match open_unlocked(1u32, a.rcx, a.rdx, a.i32_arg(2u64), a.r9) { .Some(v) => sq_res_i32(v), .None => .StateUnavailable }
+        151u32 => match prepare_run_unlocked(a.rcx, 1u32, false, a.rdx, a.i32_arg(2u64), 0u32, a.r9, a.arg(4u64)) { .Some(v) => sq_res_i32(v), .None => .StateUnavailable }
+        152u32 => match prepare_run_unlocked(a.rcx, 1u32, true, a.rdx, a.i32_arg(2u64), 0u32, a.r9, a.arg(4u64)) { .Some(v) => sq_res_i32(v), .None => .StateUnavailable }
+        153u32 => match prepare_run_unlocked(a.rcx, 2u32, true, a.rdx, a.i32_arg(2u64), 0u32, a.r9, a.arg(4u64)) { .Some(v) => sq_res_i32(v), .None => .StateUnavailable }
+        154u32 => {
+            let fl = a.u32_arg(3u64)
+            match prepare_run_unlocked(a.rcx, if fl == 0u32 { 2u32 } else { 3u32 }, true, a.rdx, a.i32_arg(2u64), fl, a.arg(4u64), a.arg(5u64)) { .Some(v) => sq_res_i32(v), .None => .StateUnavailable }
+        }
+        155u32 => match prepare_run_unlocked(a.rcx, 2u32, false, a.rdx, a.i32_arg(2u64), 0u32, a.r9, a.arg(4u64)) { .Some(v) => sq_res_i32(v), .None => .StateUnavailable }
+        156u32 => {
+            let fl = a.u32_arg(3u64)
+            match prepare_run_unlocked(a.rcx, if fl == 0u32 { 2u32 } else { 3u32 }, false, a.rdx, a.i32_arg(2u64), fl, a.arg(4u64), a.arg(5u64)) { .Some(v) => sq_res_i32(v), .None => .StateUnavailable }
+        }
+        _ => dispatch_stateful_unlocked_hi(id, a)
+    }
+}
+
+priv fn dispatch_stateful_unlocked_hi(
+    id: u32,
+    a: Win64Args,
+) -> Winsqlite3ExtUnlockedResult needs { port_guest_mem.GuestMemSys, Winsqlite3Host, Winsqlite3ExtStateLease } {
+    match id {
+        157u32 => match set_hook_prev_unlocked(a.rcx, .Profile, a.rdx, a.r8) { .Some(v) => sq_res_u64(v), .None => .StateUnavailable }
+        158u32 => {
+            if a.rcx != 0u64 {
+                let n_ops = a.i32_arg(1u64)
+                let en = a.r8 != 0u64 && n_ops > 0i32
+                let p = if en { n_ops.cast_unsigned() } else { 0u32 }
+                if set_hook_rc_unlocked(a.rcx, .Progress, en, p, a.r8, a.r9).is_none() { return .StateUnavailable }
+            }
+            .Handled(ret_void())
+        }
+        165u32 => match values_send_unlocked(a.rcx, a.rdx, length_from_i32(a.i32_arg(2u64)), ENC_BLOB, a.r9) { .Some(_) => .Handled(ret_void()), .None => .StateUnavailable }
+        166u32 => match values_send_unlocked(a.rcx, a.rdx, .Bytes(a.r8), ENC_BLOB, a.r9) { .Some(_) => .Handled(ret_void()), .None => .StateUnavailable }
+        168u32 => match values_error_unlocked(a.rcx, a.rdx, a.i32_arg(2u64), SQLITE_UTF8) { .Some(_) => .Handled(ret_void()), .None => .StateUnavailable }
+        169u32 => match values_error_unlocked(a.rcx, a.rdx, a.i32_arg(2u64), SQLITE_UTF16) { .Some(_) => .Handled(ret_void()), .None => .StateUnavailable }
+        176u32 => match result_pointer_unlocked(a.rcx, a.rdx, a.r8, a.r9) { .Some(_) => .Handled(ret_void()), .None => .StateUnavailable }
+        178u32 => match values_send_unlocked(a.rcx, a.rdx, length_from_i32(a.i32_arg(2u64)), SQLITE_UTF8, a.r9) { .Some(_) => .Handled(ret_void()), .None => .StateUnavailable }
+        179u32 => match values_send_unlocked(a.rcx, a.rdx, length_from_i32(a.i32_arg(2u64)), SQLITE_UTF16, a.r9) { .Some(_) => .Handled(ret_void()), .None => .StateUnavailable }
+        180u32 => match values_send_unlocked(a.rcx, a.rdx, length_from_i32(a.i32_arg(2u64)), SQLITE_UTF16BE, a.r9) { .Some(_) => .Handled(ret_void()), .None => .StateUnavailable }
+        181u32 => match values_send_unlocked(a.rcx, a.rdx, length_from_i32(a.i32_arg(2u64)), SQLITE_UTF16LE, a.r9) { .Some(_) => .Handled(ret_void()), .None => .StateUnavailable }
+        182u32 => match values_send_unlocked(a.rcx, a.rdx, .Bytes(a.r8), a.u8_arg(4u64).to_i32(), a.r9) { .Some(_) => .Handled(ret_void()), .None => .StateUnavailable }
+        186u32 => match set_hook_prev_unlocked(a.rcx, .Rollback, a.rdx, a.r8) { .Some(v) => sq_res_u64(v), .None => .StateUnavailable }
+        187u32 => match rtree_register_unlocked(a.rcx, a.rdx, a.r8, a.r9, 0u64, true) { .Some(v) => sq_res_i32(v), .None => .StateUnavailable }
+        188u32 => match rtree_register_unlocked(a.rcx, a.rdx, a.r8, a.r9, a.arg(4u64), false) { .Some(v) => sq_res_i32(v), .None => .StateUnavailable }
+        190u32 => match set_hook_rc_unlocked(a.rcx, .Authorizer, a.rdx != 0u64, 0u32, a.rdx, a.r8) { .Some(v) => sq_res_i32(v), .None => .StateUnavailable }
+        192u32 => {
+            let (db, name_va, val, dtor) = (a.rcx, a.rdx, a.r8, a.r9)
+            if db == 0u64 || name_va == 0u64 { return sq_res_i32(SQLITE_MISUSE) }
+            let .Some(key) = prefixed_clientdata_key(name_va) else { return sq_res_i32(SQLITE_MISUSE) }
+            if val == 0u64 {
+                return sq_res_i32(match Winsqlite3Host.set_clientdata(db, key, 0u64, true) { .Handled(v) => v, .Unavailable => SQLITE_ERROR })
+            }
+            let .Some(st0) = Winsqlite3ExtStateLease.take() else { return .StateUnavailable }
+            let tok = next_id_cd(mut st0)
+            st0.client_data.insert(tok, ClientDataRecord { value: val, destroy: dtor })
+            Winsqlite3ExtStateLease.put(move st0)
+            match Winsqlite3Host.set_clientdata(db, key, tok, false) {
+                .Handled(v) => sq_res_i32(v)
+                .Unavailable => {
+                    if Winsqlite3ExtStateLease.take() is .Some(st1) {
+                        let _ = st1.client_data.remove(tok)
+                        Winsqlite3ExtStateLease.put(move st1)
+                    }
+                    sq_res_i32(SQLITE_ERROR)
+                }
+            }
+        }
+        196u32 => {
+            let rc = match Winsqlite3Host.op0_i32(.Shutdown) { .Handled(v) => v, .Unavailable => SQLITE_ERROR }
+            if rc == SQLITE_OK {
+                if Winsqlite3ExtStateLease.take() is .Some(st) {
+                    st.initialized = false
+                    ext_reset(mut st)
+                    Winsqlite3ExtStateLease.put(move st)
+                }
+            }
+            sq_res_i32(rc)
+        }
+        228u32 => {
+            let op = a.i32_arg(0u64)
+            if op == 15i32 || op == 16i32 || op == 24i32 {
+                let .Some(st0) = Winsqlite3ExtStateLease.take() else { return .StateUnavailable }
+                let lres = conn_acquire_lease(mut st0, a.rdx)
+                Winsqlite3ExtStateLease.put(move st0)
+                let .Ok(gen) = lres else { return sq_res_i32(SQLITE_MISUSE) }
+                let rc: i32 = if op == SQLITE_TESTCTRL_GETOPT {
+                    if !is_accessible_nonnull(a.r8, 4u64, true) {
+                        SQLITE_MISUSE
+                    } else if sqlite3_libversion_number_fn() < 3_054_000i32 {
+                        SQLITE_NOTFOUND
+                    } else {
+                        match Winsqlite3Host.test_control(op, a.rdx, 0u64) {
+                            .Handled { rc: trc, val } => {
+                                if trc == SQLITE_OK { let _ = guest_wr_i32(a.r8, val) }
+                                trc
+                            }
+                            .Unavailable => SQLITE_NOTFOUND
+                        }
+                    }
+                } else {
+                    match Winsqlite3Host.test_control(op, a.rdx, a.r8 & 0xFFFF_FFFFu64) {
+                        .Handled { rc: trc, .. } => trc
+                        .Unavailable => SQLITE_NOTFOUND
+                    }
+                }
+                sq_release_conn_lease(a.rdx, gen)
+                return sq_res_i32(rc)
+            }
+            .Fallback
+        }
+        233u32 => match set_hook_prev_unlocked(a.rcx, .Trace, a.rdx, a.r8) { .Some(v) => sq_res_u64(v), .None => .StateUnavailable }
+        234u32 => {
+            let mask = a.u32_arg(1u64)
+            let en = a.r8 != 0u64 && mask != 0u32
+            match set_hook_rc_unlocked(a.rcx, .TraceV2, en, if en { mask } else { 0u32 }, a.r8, a.r9) { .Some(v) => sq_res_i32(v), .None => .StateUnavailable }
+        }
+        237u32 => match set_hook_prev_unlocked(a.rcx, .Update, a.rdx, a.r8) { .Some(v) => sq_res_u64(v), .None => .StateUnavailable }
+        279u32 => match set_hook_prev_unlocked(a.rcx, .Wal, a.rdx, a.r8) { .Some(v) => sq_res_u64(v), .None => .StateUnavailable }
+        _ => .Fallback
+    }
+}
+
+priv fn is_stateful_unlocked_id(id: u32) -> bool {
+    match id {
+        2u32 | 3u32 | 9u32 | 10u32 | 18u32 | 19u32 | 20u32 | 21u32 | 31u32 | 32u32 => true
+        37u32 | 38u32 | 39u32 | 40u32 | 62u32 | 69u32 | 70u32 | 71u32 | 73u32 | 74u32 => true
+        75u32 | 76u32 | 77u32 | 78u32 | 91u32 | 92u32 | 93u32 | 101u32 | 106u32 | 117u32 => true
+        120u32 | 145u32 | 146u32 | 147u32 | 151u32 | 152u32 | 153u32 | 154u32 | 155u32 | 156u32 => true
+        157u32 | 158u32 | 165u32 | 166u32 | 168u32 | 169u32 | 176u32 | 178u32 | 179u32 | 180u32 => true
+        181u32 | 182u32 | 186u32 | 187u32 | 188u32 | 190u32 | 192u32 | 196u32 | 228u32 | 233u32 => true
+        234u32 | 237u32 | 279u32 => true
+        _ => false
+    }
+}
+
+/// Dispatch `win32_winsqlite3_ext` tokens with `Winsqlite3ExtStateLease`
+/// released across all `Winsqlite3Host` calls that may invoke guest callbacks.
+pub fn try_dispatch_unlocked(
+    va: u64,
+    a: Win64Args,
+) -> Winsqlite3ExtUnlockedResult needs { port_guest_mem.GuestMemSys, Winsqlite3Host, Winsqlite3ExtStateLease } {
+    if is_vfs_util_va(va) {
+        match sq_check_live() {
+            .Ready => {}
+            .Destroyed => return .Fallback
+            .Unavailable => return .StateUnavailable
+        }
+        return match dispatch_vfs_util(va, a) {
+            .Some(r) => .Handled(r)
+            .None => .Fallback
+        }
+    }
+    let .Some(id) = export_id_from_va(DISPATCH_BASE, DISPATCH_STRIDE, va) else {
+        return .Fallback
+    }
+    if is_stateless_export_id(id) {
+        match sq_check_live() {
+            .Ready => {}
+            .Destroyed => return .Fallback
+            .Unavailable => return .StateUnavailable
+        }
+        return match dispatch_stateless_id(id, a) {
+            .Some(r) => .Handled(r)
+            .None => .Fallback
+        }
+    }
+    if !is_stateful_unlocked_id(id) {
+        return .Fallback
+    }
+    match sq_check_live() {
+        .Ready => {}
+        .Destroyed => return .Fallback
+        .Unavailable => return .StateUnavailable
+    }
+    dispatch_stateful_unlocked(id, a)
+}

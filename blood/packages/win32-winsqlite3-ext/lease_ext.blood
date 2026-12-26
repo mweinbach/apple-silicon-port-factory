@@ -1,0 +1,713 @@
+// SPDX-License-Identifier: LGPL-2.1-or-later
+// Derived from db/win32_apis.tsv and crates/win32-rt/src/misc/winsqlite3.rs
+// and submodules (adapted from Wine 12.0-rc2 dlls/winsqlite3/winsqlite3.spec
+// and public-domain SQLite 3.54.1 include/winsqlite/winsqlite3.h / libs/sqlite3).
+// Copyright 2026 Paul Gofman for CodeWeavers, and the Wine project authors.
+// Ownership-transfer lease service and unlocked re-entrant dispatcher for
+// `win32_winsqlite3_ext` (slot `0x68`), releasing `SLOT_WINSQLITE3_EXT` across
+// all `Winsqlite3Host` calls that may invoke guest SQLite callbacks (hooks,
+// SQL/window functions, collations, typed-pointer/clientdata/vtab/rtree
+// destructors, `sqlite3_exec` row callbacks, auto-extensions, virtual tables,
+// and custom VFS trampolines).
+namespace win32_winsqlite3_ext
+
+// Unlocked open/VFS/auto-extension/hook/vtab/R*Tree helpers split from `lease.blood`.
+
+priv fn sq_make_open_fail(code: i32, reason: str) -> Option<OpenFailure> needs { port_guest_mem.GuestMemSys, Winsqlite3ExtStateLease } {
+    let .Some(st) = Winsqlite3ExtStateLease.take() else { return .None }
+    let f = make_open_failure(mut st, code, reason)
+    Winsqlite3ExtStateLease.put(move st)
+    .Some(f)
+}
+
+priv fn ext_run_unlocked(
+    db: u64,
+) -> Result<Option<OpenFailure>, ()> needs { port_guest_mem.GuestMemSys, Winsqlite3Host, Winsqlite3ExtStateLease } {
+    let .Some(st0) = Winsqlite3ExtStateLease.take() else { return .Err(()) }
+    let gen: u64 = match conn_acquire_lease(mut st0, db) {
+        .Ok(g) => g
+        .Err(code) => {
+            let f = make_open_failure(mut st0, code, "invalid database handle")
+            Winsqlite3ExtStateLease.put(move st0)
+            return .Ok(.Some(f))
+        }
+    }
+    let api_va = ensure_api_routines_table(mut st0)
+    let msg_opt = heap_alloc_temp(mut st0, 8u64)
+    let msg_slot = match msg_opt {
+        .Some(p) => p
+        .None => {
+            conn_release_lease(mut st0, db, gen)
+            let f = make_open_failure(mut st0, SQLITE_NOMEM, "out of memory")
+            Winsqlite3ExtStateLease.put(move st0)
+            return .Ok(.Some(f))
+        }
+    }
+    Winsqlite3ExtStateLease.put(move st0)
+    let idx: u64 = 0u64
+    let err_out: Option<OpenFailure> = .None
+    loop {
+        let .Some(sti) = Winsqlite3ExtStateLease.take() else {
+            sq_free_temp_opt(msg_slot)
+            sq_release_conn_lease(db, gen)
+            return .Err(())
+        }
+        if idx >= sti.auto_extensions.len() {
+            Winsqlite3ExtStateLease.put(move sti)
+            break
+        }
+        let entry = sti.auto_extensions[idx]
+        Winsqlite3ExtStateLease.put(move sti)
+        idx += 1u64
+        if !is_callable(entry) {
+            err_out = sq_make_open_fail(SQLITE_MISUSE, "invalid extension address")
+            break
+        }
+        let _ = guest_wr_u64(msg_slot, 0u64)
+        let rc_opt = Winsqlite3Host.call_guest(entry, db, msg_slot, api_va, 0u64, 0u64, 0u64, 0u64, 0u64)
+        let rc: i32 = match rc_opt {
+            .Some(v) => (v & 0xFFFF_FFFFu64).to_u32().cast_signed()
+            .None => SQLITE_ERROR
+        }
+        let raw_msg = guest_rd_u64(msg_slot) ?? 0u64
+        let .Some(stm) = Winsqlite3ExtStateLease.take() else {
+            sq_free_temp_opt(msg_slot)
+            sq_release_conn_lease(db, gen)
+            return .Err(())
+        }
+        match alloc_take_string(mut stm, raw_msg) {
+            .Err(code) => {
+                err_out = .Some(make_open_failure(mut stm, code, "invalid extension error buffer"))
+                Winsqlite3ExtStateLease.put(move stm)
+                break
+            }
+            .Ok(taken) => {
+                if rc != SQLITE_OK {
+                    let reason = if taken == 0u64 { "" } else { read_cstr_lossy(taken, 64u64 * 1024u64) }
+                    sqlite3_free_fn(mut stm, taken)
+                    err_out = .Some(make_open_failure(mut stm, rc, reason))
+                    Winsqlite3ExtStateLease.put(move stm)
+                    break
+                }
+                sqlite3_free_fn(mut stm, taken)
+                Winsqlite3ExtStateLease.put(move stm)
+            }
+        }
+    }
+    if Winsqlite3ExtStateLease.take() is .Some(st1) {
+        heap_free_temp(mut st1, msg_slot)
+        conn_release_lease(mut st1, db, gen)
+        Winsqlite3ExtStateLease.put(move st1)
+    }
+    .Ok(err_out)
+}
+
+priv fn ext_finish_open_unlocked(
+    db_in: u64,
+    rc_in: i32,
+    flags: i32,
+    out_va: u64,
+    bridge_id: u64,
+) -> Option<i32> needs { port_guest_mem.GuestMemSys, Winsqlite3Host, Winsqlite3ExtStateLease } {
+    let db = db_in
+    let rc = rc_in
+    let .Some(st0) = Winsqlite3ExtStateLease.take() else { return .None }
+    conn_opened(mut st0, db, rc)
+    if bridge_id != 0u64 { conn_attach_vfs(mut st0, db, bridge_id) }
+    Winsqlite3ExtStateLease.put(move st0)
+    if rc == SQLITE_OK && db != 0u64 {
+        let er = match ext_run_unlocked(db) {
+            .Ok(v) => v
+            .Err(_) => return .None
+        }
+        if er is .Some(failure) {
+            let want_ext = (flags & SQLITE_OPEN_EXRESCODE) != 0i32
+            rc = if want_ext { failure.code } else { failure.code & 0xFFi32 }
+            if (rc & 0xFFi32) == SQLITE_NOMEM {
+                if Winsqlite3ExtStateLease.take() is .Some(stf) {
+                    conn_free_failure(mut stf, failure)
+                    Winsqlite3ExtStateLease.put(move stf)
+                }
+                let _ = close_unlocked(db, true)
+                db = 0u64
+            } else if Winsqlite3ExtStateLease.take() is .Some(stf) {
+                conn_failed_extension(mut stf, db, failure, want_ext)
+                Winsqlite3ExtStateLease.put(move stf)
+            }
+        }
+    }
+    if !is_accessible_nonnull(out_va, 8u64, true) {
+        let _ = close_unlocked(db, true)
+        return .Some(SQLITE_MISUSE)
+    }
+    let _ = guest_wr_u64(out_va, db)
+    .Some(rc)
+}
+
+priv enum VfsOpenPlan {
+    Passthrough
+    Immediate(i32)
+    Alias { bridge_id: u64, entry_id: u64, guest_vfs_va: u64, native_name: str }
+    Custom { bridge_id: u64, entry_id: u64, guest_vfs_va: u64, file_size: i32, max_path: i32, has_last_err: bool, has_time64: bool }
+}
+
+priv fn vfs_try_open_unlocked(
+    raw: str,
+    flags: i32,
+    requested_va: u64,
+    wide: bool,
+    out_va: u64,
+) -> Result<Option<i32>, ()> needs { port_guest_mem.GuestMemSys, Winsqlite3Host, Winsqlite3ExtStateLease } {
+    let query: Option<str> = if requested_va == 0u64 {
+        .None
+    } else {
+        match vfs_name_at(requested_va) {
+            .Ok(s) => .Some(move s)
+            .Err(rc) => return .Ok(.Some(rc))
+        }
+    }
+    let .Some(st0) = Winsqlite3ExtStateLease.take() else { return .Err(()) }
+    let plan: VfsOpenPlan = if st0.vfs_builtins.is_empty() {
+        .Passthrough
+    } else {
+        let orig_copy_va = st0.vfs_builtins[0u64].copy_va
+        let q_clone: Option<str> = match query { .Some(s) => .Some(s.clone()), .None => .None }
+        match vfs_find_entry_idx_by_name(st0, q_clone) {
+            .Some(i) => {
+                let gva = st0.vfs_entries[i].guest_va
+                let is_builtin = gva == orig_copy_va || (query.is_some() && for bi in 0u64..st0.vfs_builtins.len() {
+                    if st0.vfs_builtins[bi].copy_va == gva { break true }
+                } else { false })
+                if is_builtin {
+                    .Passthrough
+                } else if raw.starts_with("file:") && raw.contains("?") {
+                    .Immediate(SQLITE_CANTOPEN)
+                } else {
+                    let entry_id = st0.vfs_entries[i].id
+                    let guest_vfs_va = st0.vfs_entries[i].guest_va
+                    let file_size = st0.vfs_entries[i].view.file_size
+                    let max_path = st0.vfs_entries[i].view.max_path
+                    let has_last_err = st0.vfs_entries[i].view.methods[VFS_M_LAST_ERROR] != 0u64
+                    let has_time64 = st0.vfs_entries[i].view.methods[VFS_M_TIME64] != 0u64
+                    let bridge_id = next_id_vfs(mut st0)
+                    match st0.vfs_entries[i].native_name {
+                        .Some(ns) => .Alias { bridge_id, entry_id, guest_vfs_va, native_name: ns.clone() }
+                        .None => .Custom { bridge_id, entry_id, guest_vfs_va, file_size, max_path, has_last_err, has_time64 }
+                    }
+                }
+            }
+            .None => {
+                if query.is_none() {
+                    .Immediate(SQLITE_CANTOPEN)
+                } else if query is .Some(qn) {
+                    let matched_bi = for bi in 0u64..st0.vfs_builtins.len() {
+                        if read_cstr_lossy(st0.vfs_builtins[bi].name_va, 65536u64) == qn {
+                            break true
+                        }
+                    } else { false }
+                    if matched_bi { .Immediate(SQLITE_CANTOPEN) } else { .Passthrough }
+                } else {
+                    .Passthrough
+                }
+            }
+        }
+    }
+    Winsqlite3ExtStateLease.put(move st0)
+    let (bridge_id, entry_id, guest_vfs_va, native_vfs_va, is_alias, db, rc): (u64, u64, u64, u64, bool, u64, i32) = match plan {
+        .Passthrough => return .Ok(.None)
+        .Immediate(code) => return .Ok(.Some(code))
+        .Alias { bridge_id, entry_id, guest_vfs_va, native_name } => {
+            let path = strip_embedded_nul(translate_sqlite_path(raw))
+            match Winsqlite3Host.open(1u32, path, flags, .Some(native_name)) {
+                .Handled { rc: orc, db: odb } => (bridge_id, entry_id, guest_vfs_va, 0u64, true, odb, orc)
+                .Unavailable => return .Ok(.Some(SQLITE_ERROR))
+            }
+        }
+        .Custom { bridge_id, entry_id, guest_vfs_va, file_size, max_path, has_last_err, has_time64 } => {
+            let priv_name: str = PRIVATE_VFS_PREFIX
+            std.text.push_u64(mut priv_name, bridge_id)
+            priv_name.push("_")
+            std.text.push_u64(mut priv_name, entry_id)
+            let nv = match Winsqlite3Host.vfs_register_bridge(bridge_id, priv_name, file_size, max_path, has_last_err, has_time64) {
+                .Handled { rc: rrc, ptr } => if rrc != SQLITE_OK { return .Ok(.Some(rrc)) } else { ptr }
+                .Unavailable => return .Ok(.Some(SQLITE_NOTFOUND))
+            }
+            let (odb, open_rc) = match Winsqlite3Host.open(1u32, strip_embedded_nul(raw), flags, .Some(priv_name)) {
+                .Handled { rc: orc, db: d } => (d, orc)
+                .Unavailable => (0u64, SQLITE_ERROR)
+            }
+            let unreg_rc = match Winsqlite3Host.vfs_unregister_bridge(nv) {
+                .Handled(v) => v
+                .Unavailable => SQLITE_NOTFOUND
+            }
+            let eff_rc = if unreg_rc != SQLITE_OK { SQLITE_ERROR } else { open_rc }
+            (bridge_id, entry_id, guest_vfs_va, nv, false, odb, eff_rc)
+        }
+    }
+    if rc == SQLITE_OK && db != 0u64 && wide {
+        rc = match Winsqlite3Host.exec_pragma_utf16le(db) {
+            .Handled(v) => v
+            .Unavailable => SQLITE_NOTFOUND
+        }
+    }
+    let .Some(st1) = Winsqlite3ExtStateLease.take() else { return .Err(()) }
+    if vfs_find_entry_idx_by_id(st1, entry_id) is .Some(ei) {
+        st1.vfs_entries[ei].ref_count += 1u64
+    }
+    st1.vfs_bridges.insert(bridge_id, VfsBridgeRecord {
+        id: bridge_id
+        entry_id
+        guest_vfs_va
+        native_vfs_va
+        is_native_alias: is_alias
+        db
+    })
+    Winsqlite3ExtStateLease.put(move st1)
+    let .Some(fin) = ext_finish_open_unlocked(db, rc, flags, out_va, bridge_id) else { return .Err(()) }
+    if db == 0u64 {
+        if Winsqlite3ExtStateLease.take() is .Some(st2) {
+            vfs_release_bridge(mut st2, bridge_id)
+            Winsqlite3ExtStateLease.put(move st2)
+        }
+    }
+    .Ok(.Some(fin))
+}
+
+priv fn open_unlocked(
+    mode: u32,
+    filename: u64,
+    pp_db: u64,
+    flags_in: i32,
+    vfs_va: u64,
+) -> Option<i32> needs { port_guest_mem.GuestMemSys, Winsqlite3Host, Winsqlite3ExtStateLease } {
+    if !is_accessible_nonnull(pp_db, 8u64, true) { return .Some(SQLITE_MISUSE) }
+    let _ = guest_wr_u64(pp_db, 0u64)
+    let wide = mode == 2u32
+    let raw = if filename == 0u64 {
+        ""
+    } else if wide {
+        read_wstr_lossy(filename, 64u64 * 1024u64)
+    } else {
+        read_cstr_lossy(filename, 64u64 * 1024u64)
+    }
+    let vfs_flags = if mode == 1u32 { flags_in } else { SQLITE_OPEN_CREATE | SQLITE_OPEN_READWRITE }
+    match vfs_try_open_unlocked(raw, vfs_flags, if mode == 1u32 { vfs_va } else { 0u64 }, wide, pp_db) {
+        .Err(_) => return .None
+        .Ok(.Some(rc)) => return .Some(rc)
+        .Ok(.None) => {}
+    }
+    let vfs_opt: Option<str> = if mode != 1u32 || vfs_va == 0u64 {
+        .None
+    } else {
+        let .Some(nb) = read_cstr_bytes_strict(vfs_va, 65536u64) else { return .Some(SQLITE_MISUSE) }
+        .Some(bytes_to_utf8_lossy(nb.view_of()))
+    }
+    let translated = strip_embedded_nul(translate_sqlite_path(raw))
+    let open_flags = if mode == 1u32 { flags_in } else { 0i32 }
+    match Winsqlite3Host.open(mode, translated, open_flags, vfs_opt) {
+        .Handled { rc, db } => ext_finish_open_unlocked(db, rc, open_flags, pp_db, 0u64)
+        .Unavailable => .Some(SQLITE_ERROR)
+    }
+}
+
+priv fn file_control_unlocked(
+    db: u64,
+    z_db_name: u64,
+    op: i32,
+    arg_va: u64,
+) -> Option<i32> needs { port_guest_mem.GuestMemSys, Winsqlite3Host, Winsqlite3ExtStateLease } {
+    let .Some(st0) = Winsqlite3ExtStateLease.take() else { return .None }
+    let lres = conn_acquire_lease(mut st0, db)
+    Winsqlite3ExtStateLease.put(move st0)
+    let .Ok(gen) = lres else {
+        return .Some(match lres { .Err(rc) => rc, .Ok(_) => SQLITE_ERROR })
+    }
+    let is_ptr_op = op == SQLITE_FCNTL_FILE_POINTER || op == SQLITE_FCNTL_VFS_POINTER || op == SQLITE_FCNTL_JOURNAL_POINTER
+    let rc: i32 = if is_ptr_op {
+        if !is_accessible_nonnull(arg_va, 8u64, true) {
+            SQLITE_MISUSE
+        } else {
+            match Winsqlite3Host.file_control_ptr(db, z_db_name, op) {
+                .Unavailable => SQLITE_NOTFOUND
+                .Handled { rc: frc, ptr: native } => {
+                    if frc != SQLITE_OK {
+                        frc
+                    } else if native == 0u64 {
+                        let _ = guest_wr_u64(arg_va, 0u64)
+                        SQLITE_OK
+                    } else {
+                        let .Some(stp) = Winsqlite3ExtStateLease.take() else { return .None }
+                        let bid = conn_vfs_bridge(stp, db)
+                        let proj: Result<u64, i32> = if stp.vfs_bridges.get_cloned(bid) is .Some(br) {
+                            if op == SQLITE_FCNTL_VFS_POINTER && (native == br.native_vfs_va || br.is_native_alias) {
+                                .Ok(br.guest_vfs_va)
+                            } else if op != SQLITE_FCNTL_VFS_POINTER && !br.is_native_alias {
+                                match stp.vfs_file_map.get_cloned(native) {
+                                    .Some(gf) => .Ok(gf)
+                                    .None => .Err(SQLITE_NOTFOUND)
+                                }
+                            } else {
+                                .Ok(native)
+                            }
+                        } else if op == SQLITE_FCNTL_VFS_POINTER {
+                            let found: Option<u64> = .None
+                            for bi in 0u64..stp.vfs_builtins.len() {
+                                if stp.vfs_builtins[bi].original_native_va == native {
+                                    found = .Some(stp.vfs_builtins[bi].copy_va)
+                                    break
+                                }
+                            }
+                            match found { .Some(gva) => .Ok(gva), .None => .Err(SQLITE_NOTFOUND) }
+                        } else {
+                            .Ok(native)
+                        }
+                        conn_release_lease(mut stp, db, gen)
+                        Winsqlite3ExtStateLease.put(move stp)
+                        return .Some(match proj {
+                            .Ok(out_p) => { let _ = guest_wr_u64(arg_va, out_p); SQLITE_OK }
+                            .Err(code) => code
+                        })
+                    }
+                }
+            }
+        }
+    } else {
+        match Winsqlite3Host.file_control(db, z_db_name, op, arg_va) {
+            .Handled(v) => v
+            .Unavailable => SQLITE_NOTFOUND
+        }
+    }
+    sq_release_conn_lease(db, gen)
+    .Some(rc)
+}
+
+// ---------------------------------------------------------------------------
+// Hooks, functions, collations, clientdata, autovacuum, vtab, rtree, misc
+// ---------------------------------------------------------------------------
+
+priv fn set_hook_rc_unlocked(
+    db: u64,
+    kind: HostHookKind,
+    enabled: bool,
+    param: u32,
+    callback: u64,
+    arg: u64,
+) -> Option<i32> needs { Winsqlite3Host, Winsqlite3ExtStateLease } {
+    if db == 0u64 { return .Some(SQLITE_MISUSE) }
+    let tok: u64 = if enabled {
+        let .Some(st) = Winsqlite3ExtStateLease.take() else { return .None }
+        let t = next_id_ctx(mut st)
+        Winsqlite3ExtStateLease.put(move st)
+        t
+    } else { 0u64 }
+    let rc = match Winsqlite3Host.set_db_hook(db, kind, enabled, param, tok) {
+        .Handled(v) => v
+        .Unavailable => return .Some(SQLITE_ERROR)
+    }
+    if rc == SQLITE_OK {
+        let .Some(st) = Winsqlite3ExtStateLease.take() else { return .None }
+        let next: Option<GuestHook> = if enabled { .Some(GuestHook { guest_fn: callback, guest_arg: arg }) } else { .None }
+        let _ = conn_set_hook(mut st, db, kind, next)
+        Winsqlite3ExtStateLease.put(move st)
+    }
+    .Some(rc)
+}
+
+priv fn set_hook_prev_unlocked(
+    db: u64,
+    kind: HostHookKind,
+    callback: u64,
+    arg: u64,
+) -> Option<u64> needs { Winsqlite3Host, Winsqlite3ExtStateLease } {
+    if db == 0u64 { return .Some(0u64) }
+    let enabled = callback != 0u64
+    let tok: u64 = if enabled {
+        let .Some(st) = Winsqlite3ExtStateLease.take() else { return .None }
+        let t = next_id_ctx(mut st)
+        Winsqlite3ExtStateLease.put(move st)
+        t
+    } else { 0u64 }
+    if Winsqlite3Host.set_db_hook(db, kind, enabled, 0u32, tok) is .Unavailable { return .Some(0u64) }
+    let .Some(st) = Winsqlite3ExtStateLease.take() else { return .None }
+    let next: Option<GuestHook> = if enabled { .Some(GuestHook { guest_fn: callback, guest_arg: arg }) } else { .None }
+    let prev = conn_set_hook(mut st, db, kind, next)
+    Winsqlite3ExtStateLease.put(move st)
+    .Some(match prev { .Some(p) => p.guest_arg, .None => 0u64 })
+}
+
+priv fn create_collation_unlocked(
+    db: u64,
+    name_str: str,
+    text_rep: i32,
+    p_arg: u64,
+    x_compare: u64,
+    x_destroy: u64,
+) -> Option<i32> needs { Winsqlite3Host, Winsqlite3ExtStateLease } {
+    if x_compare == 0u64 {
+        return .Some(match Winsqlite3Host.create_collation(db, name_str, text_rep, 0u64, true) {
+            .Handled(rc) => rc
+            .Unavailable => SQLITE_ERROR
+        })
+    }
+    let .Some(st0) = Winsqlite3ExtStateLease.take() else { return .None }
+    let tok = next_id_ctx(mut st0)
+    st0.guest_collations.insert(tok, GuestCollationRecord { x_compare, x_destroy, guest_arg: p_arg })
+    Winsqlite3ExtStateLease.put(move st0)
+    let (rc, drop_tok) = match Winsqlite3Host.create_collation(db, name_str, text_rep, tok, false) {
+        .Handled(v) => (v, v != SQLITE_OK && db == 0u64)
+        .Unavailable => (SQLITE_ERROR, true)
+    }
+    if drop_tok {
+        if Winsqlite3ExtStateLease.take() is .Some(st1) {
+            let _ = st1.guest_collations.remove(tok)
+            Winsqlite3ExtStateLease.put(move st1)
+        }
+    }
+    .Some(rc)
+}
+
+priv fn create_function_unlocked(
+    db: u64,
+    name_str: str,
+    n_arg: i32,
+    text_rep: i32,
+    rec: GuestFuncRecord,
+    is_window: bool,
+) -> Option<i32> needs { Winsqlite3Host, Winsqlite3ExtStateLease } {
+    let mask: u32 = (if rec.x_func != 0u64 { 1u32 } else { 0u32 })
+        | (if rec.x_step != 0u64 { 2u32 } else { 0u32 })
+        | (if rec.x_final != 0u64 { 4u32 } else { 0u32 })
+        | (if rec.x_value != 0u64 { 8u32 } else { 0u32 })
+        | (if rec.x_inverse != 0u64 { 16u32 } else { 0u32 })
+    if !is_window && (mask & 7u32) == 0u32 {
+        return .Some(match Winsqlite3Host.create_function(db, name_str, n_arg, text_rep, 0u64, 0u32, false) {
+            .Handled(rc) => rc
+            .Unavailable => SQLITE_ERROR
+        })
+    }
+    let .Some(st0) = Winsqlite3ExtStateLease.take() else { return .None }
+    let tok = next_id_ctx(mut st0)
+    st0.guest_funcs.insert(tok, rec)
+    Winsqlite3ExtStateLease.put(move st0)
+    let (rc, drop_tok) = match Winsqlite3Host.create_function(db, name_str, n_arg, text_rep, tok, mask, is_window) {
+        .Handled(v) => (v, v != SQLITE_OK && db == 0u64)
+        .Unavailable => (SQLITE_ERROR, true)
+    }
+    if drop_tok {
+        if Winsqlite3ExtStateLease.take() is .Some(st1) {
+            let _ = st1.guest_funcs.remove(tok)
+            Winsqlite3ExtStateLease.put(move st1)
+        }
+    }
+    .Some(rc)
+}
+
+priv fn create_module_unlocked(
+    db: u64,
+    name_va: u64,
+    module_va: u64,
+    aux: u64,
+    destructor: u64,
+) -> Option<i32> needs { port_guest_mem.GuestMemSys, Winsqlite3Host, Winsqlite3ExtStateLease } {
+    if destructor != 0u64 && !is_callable(destructor) { return .Some(SQLITE_MISUSE) }
+    let .Some(st0) = Winsqlite3ExtStateLease.take() else { return .None }
+    let lres = conn_acquire_lease(mut st0, db)
+    Winsqlite3ExtStateLease.put(move st0)
+    let .Ok(gen) = lres else {
+        vtab_release_aux(destructor, aux)
+        return .Some(match lres { .Err(rc) => rc, .Ok(_) => SQLITE_ERROR })
+    }
+    if !readable_sqlite_text(name_va) {
+        sq_release_conn_lease(db, gen)
+        vtab_release_aux(destructor, aux)
+        return .Some(SQLITE_MISUSE)
+    }
+    let .Some(st1) = Winsqlite3ExtStateLease.take() else { return .None }
+    if vtab_busy(st1, db) {
+        conn_release_lease(mut st1, db, gen)
+        Winsqlite3ExtStateLease.put(move st1)
+        vtab_release_aux(destructor, aux)
+        return .Some(SQLITE_LOCKED)
+    }
+    vtab_push_call(mut st1, db, true)
+    Winsqlite3ExtStateLease.put(move st1)
+    let release_aux = false
+    let rc: i32 = if module_va == 0u64 {
+        let r = match Winsqlite3Host.vtab_register(db, name_va, 0u64, 0i32, 0u32, false, -1i32, true) {
+            .Handled(v) => v
+            .Unavailable => SQLITE_ERROR
+        }
+        if r != SQLITE_OK { release_aux = true }
+        r
+    } else {
+        match vtab_module_read(module_va) {
+            .Err(erc) => { release_aux = true; erc }
+            .Ok(view) => {
+                let fail_rc: Option<i32> = .None
+                if view.methods[VM_INTEGRITY] != 0u64 {
+                    let .Some(st2) = Winsqlite3ExtStateLease.take() else {
+                        sq_vtab_pop_and_release(db, gen)
+                        return .None
+                    }
+                    let omit = match alloc_static_cstr(mut st2.heap, "OMIT_INTEGRITY_CHECK") {
+                        .Some(va) => {
+                            Winsqlite3ExtStateLease.put(move st2)
+                            let u = sqlite3_compileoption_used_fn(va)
+                            sq_free_temp_opt(va)
+                            u
+                        }
+                        .None => { Winsqlite3ExtStateLease.put(move st2); 1i32 }
+                    }
+                    if sqlite3_libversion_number_fn() < 3_044_000i32 || omit != 0i32 {
+                        fail_rc = .Some(SQLITE_ERROR)
+                    }
+                }
+                if fail_rc is .Some(frc) {
+                    release_aux = true
+                    frc
+                } else {
+                    let shadow_fn = view.methods[VM_SHADOW_NAME]
+                    let mask: u32 = 0u32
+                    for i in 0u64..VM_COUNT {
+                        if view.methods[i] != 0u64 { mask |= 1u32 << i.to_u32() }
+                    }
+                    let eponymous = view.methods[VM_CREATE] == view.methods[VM_CONNECT]
+                    let ver = view.version
+                    let .Some(st3) = Winsqlite3ExtStateLease.take() else {
+                        sq_vtab_pop_and_release(db, gen)
+                        return .None
+                    }
+                    let reg_info: Option<(u64, i32)> = if shadow_fn == 0u64 {
+                        let tok = next_id_vtab(mut st3)
+                        st3.vtab_regs.insert(tok, VtabRegRecord { db, original_va: module_va, aux, destructor, shadow_slot: -1i32, view: move view })
+                        .Some((tok, -1i32))
+                    } else if vtab_acquire_shadow(mut st3, db, shadow_fn) is .Some(si) {
+                        let tok = next_id_vtab(mut st3)
+                        st3.vtab_regs.insert(tok, VtabRegRecord { db, original_va: module_va, aux, destructor, shadow_slot: si, view: move view })
+                        .Some((tok, si))
+                    } else {
+                        .None
+                    }
+                    Winsqlite3ExtStateLease.put(move st3)
+                    match reg_info {
+                        .None => { release_aux = true; SQLITE_NOMEM }
+                        .Some((tok, shadow_slot)) => {
+                            let (r, unreg_if) = match Winsqlite3Host.vtab_register(db, name_va, tok, ver, mask, eponymous, shadow_slot, false) {
+                                .Handled(v) => (v, v == SQLITE_MISUSE)
+                                .Unavailable => (SQLITE_ERROR, true)
+                            }
+                            if unreg_if {
+                                if Winsqlite3ExtStateLease.take() is .Some(st4) {
+                                    let had = st4.vtab_regs.contains(tok)
+                                    let _ = remove_vtab_reg(mut st4, tok)
+                                    Winsqlite3ExtStateLease.put(move st4)
+                                    if had || r == SQLITE_ERROR { release_aux = true }
+                                }
+                            }
+                            r
+                        }
+                    }
+                }
+            }
+        }
+    }
+    sq_vtab_pop_and_release(db, gen)
+    if release_aux { vtab_release_aux(destructor, aux) }
+    .Some(rc)
+}
+
+priv fn drop_modules_unlocked(
+    db: u64,
+    keep_va: u64,
+) -> Option<i32> needs { port_guest_mem.GuestMemSys, Winsqlite3Host, Winsqlite3ExtStateLease } {
+    let .Some(st0) = Winsqlite3ExtStateLease.take() else { return .None }
+    let lres = conn_acquire_lease(mut st0, db)
+    Winsqlite3ExtStateLease.put(move st0)
+    let .Ok(gen) = lres else {
+        return .Some(match lres { .Err(rc) => rc, .Ok(_) => SQLITE_ERROR })
+    }
+    let names: Vec<u64> = []
+    if keep_va != 0u64 {
+        let max_items: u64 = 65536u64
+        loop {
+            if names.len() >= max_items { sq_release_conn_lease(db, gen); return .Some(SQLITE_NOMEM) }
+            let .Some(off) = checked_mul64(names.len(), 8u64) else { sq_release_conn_lease(db, gen); return .Some(SQLITE_MISUSE) }
+            let .Some(slot) = checked_add64(keep_va, off) else { sq_release_conn_lease(db, gen); return .Some(SQLITE_MISUSE) }
+            if !is_accessible(slot, 8u64, false) { sq_release_conn_lease(db, gen); return .Some(SQLITE_MISUSE) }
+            let name = guest_rd_u64(slot) ?? 0u64
+            if name == 0u64 { break }
+            if !readable_sqlite_text(name) { sq_release_conn_lease(db, gen); return .Some(SQLITE_MISUSE) }
+            names.push(name)
+        }
+    }
+    let .Some(st1) = Winsqlite3ExtStateLease.take() else { return .None }
+    if vtab_busy(st1, db) {
+        conn_release_lease(mut st1, db, gen)
+        Winsqlite3ExtStateLease.put(move st1)
+        return .Some(SQLITE_LOCKED)
+    }
+    vtab_push_call(mut st1, db, true)
+    Winsqlite3ExtStateLease.put(move st1)
+    let rc = match Winsqlite3Host.vtab_drop_modules(db, names.view_of(), keep_va == 0u64) {
+        .Handled(v) => v
+        .Unavailable => SQLITE_ERROR
+    }
+    sq_vtab_pop_and_release(db, gen)
+    .Some(rc)
+}
+
+priv fn rtree_register_unlocked(
+    db: u64,
+    name_va: u64,
+    callback: u64,
+    context: u64,
+    destructor: u64,
+    is_geometry: bool,
+) -> Option<i32> needs { port_guest_mem.GuestMemSys, Winsqlite3Host, Winsqlite3ExtStateLease } {
+    if destructor != 0u64 && !is_callable(destructor) { return .Some(SQLITE_MISUSE) }
+    let .Some(st0) = Winsqlite3ExtStateLease.take() else { return .None }
+    let lres = conn_acquire_lease(mut st0, db)
+    Winsqlite3ExtStateLease.put(move st0)
+    let .Ok(gen) = lres else {
+        vtab_release_aux(destructor, context)
+        return .Some(match lres { .Err(rc) => rc, .Ok(_) => SQLITE_ERROR })
+    }
+    if !readable_sqlite_text(name_va) || !is_callable(callback) {
+        sq_release_conn_lease(db, gen)
+        vtab_release_aux(destructor, context)
+        return .Some(SQLITE_MISUSE)
+    }
+    let .Some(st1) = Winsqlite3ExtStateLease.take() else { sq_release_conn_lease(db, gen); return .None }
+    let int_only = match alloc_static_cstr(mut st1.heap, "RTREE_INT_ONLY") {
+        .Some(va) => {
+            Winsqlite3ExtStateLease.put(move st1)
+            let u = sqlite3_compileoption_used_fn(va)
+            sq_free_temp_opt(va)
+            u
+        }
+        .None => { Winsqlite3ExtStateLease.put(move st1); 0i32 }
+    }
+    if int_only != 0i32 {
+        sq_release_conn_lease(db, gen)
+        vtab_release_aux(destructor, context)
+        return .Some(SQLITE_ERROR)
+    }
+    let .Some(st2) = Winsqlite3ExtStateLease.take() else { sq_release_conn_lease(db, gen); return .None }
+    let tok = next_id_rtree(mut st2)
+    st2.rtree_regs.insert(tok, RtreeRegRecord { db, callback, context, destructor, is_geometry })
+    Winsqlite3ExtStateLease.put(move st2)
+    let (rc, drop_tok) = match Winsqlite3Host.rtree_register(db, name_va, tok) {
+        .Handled(v) => (v, false)
+        .Unavailable => (SQLITE_ERROR, true)
+    }
+    if drop_tok {
+        if Winsqlite3ExtStateLease.take() is .Some(st3) {
+            let _ = st3.rtree_regs.remove(tok)
+            Winsqlite3ExtStateLease.put(move st3)
+        }
+        vtab_release_aux(destructor, context)
+    }
+    sq_release_conn_lease(db, gen)
+    .Some(rc)
+}
+

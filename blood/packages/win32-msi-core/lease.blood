@@ -1,0 +1,446 @@
+// SPDX-License-Identifier: LGPL-2.1-or-later
+// Derived from crates/win32-rt/src/misc/msi.rs and owned slice 0x58 submodules
+// (adapted from Wine 11.23 / 12.0-rc2 dlls/msi/ and include/{msi,msiquery,msidefs}.h).
+// Copyright 2002-2005 Mike McCormack, 2004-2005 Aric Stewart, 2005 Juan Lang,
+// 2007 Robert Shearman, 2010 Hans Leidekker for CodeWeavers, and the Wine
+// project authors.
+// See THIRD_PARTY_NOTICES.md and LICENSE-LGPL-2.1.
+// Ownership-transfer lease service and unlocked re-entrant dispatcher for
+// `win32_msi_core` (slot `0x58`), allowing `MsiDoAction{A,W}` (`CostFinalize`,
+// `LaunchConditions`, and custom actions), `MsiMessageBox{,Ex}{A,W}`, and
+// `IClassFactory::CreateInstance` to release `SLOT_MSI_CORE` across
+// `MsiCoreHost.{eval_condition,ui_show_error,run_custom_action,message_box_ex,
+// automation_create_installer}` (unlocking `msi_feature:120` and `msi_ui:92`).
+namespace win32_msi_core
+
+/// Ownership-transfer lease over `MsiCoreState` (matches `gen_win32_shards.py`
+/// `"lease_service": true` contract).
+pub service MsiCoreStateLease {
+    fn take() -> Option<MsiCoreState>
+    fn put(move st: MsiCoreState)
+}
+
+/// Outcome of `try_dispatch_unlocked` and `msi_do_action_by_name_unlocked`.
+@derive(Copy)
+pub enum MsiCoreUnlockedResult {
+    Handled(u64)
+    StateUnavailable
+    Fallback
+}
+
+@derive(Copy)
+priv enum CoreTakeCheck {
+    Ready
+    Destroyed
+    Unavailable
+}
+
+priv fn core_check_live() -> CoreTakeCheck needs { MsiCoreStateLease } {
+    let .Some(st) = MsiCoreStateLease.take() else { return .Unavailable }
+    let dead = st.destroyed
+    MsiCoreStateLease.put(move st)
+    if dead { .Destroyed } else { .Ready }
+}
+
+/// Evaluate `expr` with `MsiCoreStateLease` released during
+/// `MsiCoreHost.eval_condition`, mirroring `eval_condition_expr`.
+priv fn eval_condition_unlocked(
+    h_install: u32,
+    expr: str,
+) -> Option<i32> needs { MsiCoreHost, MsiCoreStateLease } {
+    let trimmed = expr.trim().clone()
+    if trimmed.is_empty() { return .Some(MSICONDITION_NONE) }
+    let r = MsiCoreHost.eval_condition(h_install, trimmed)
+    if r != MSICONDITION_ERROR { return .Some(r) }
+    if trimmed == "1" { return .Some(MSICONDITION_TRUE) }
+    if trimmed == "0" { return .Some(MSICONDITION_FALSE) }
+    if valid_msi_id(trimmed) {
+        let .Some(st) = MsiCoreStateLease.take() else { return .None }
+        let res = match st.installs.values.get_view(h_install) {
+            .Some(inst) => match inst.properties.get_view(trimmed) {
+                .Some(v) if !v.is_empty() => MSICONDITION_TRUE
+                _ => MSICONDITION_FALSE
+            }
+            .None => MSICONDITION_FALSE
+        }
+        MsiCoreStateLease.put(move st)
+        return .Some(res)
+    }
+    .Some(MSICONDITION_ERROR)
+}
+
+/// Execute `LaunchConditions` with `MsiCoreStateLease` released across
+/// `eval_condition` and `ui_show_error`. Caller starts with lease NOT held.
+priv fn run_launch_conditions_unlocked(
+    h: u32,
+) -> Option<u32> needs { MsiCoreHost, MsiCoreStateLease } {
+    let .Some(st0) = MsiCoreStateLease.take() else { return .None }
+    let conds: Vec<(str, Option<str>)> = []
+    let prep_err: Option<u32> = if st0.installs.values.get_view(h) is .Some(inst) {
+        let err: Option<u32> = .None
+        if st0.db_pool.get_view(inst.db_id) is .Some(db) {
+            if db.find_table_key("LaunchCondition") is .Some(lk) {
+                if db.tables.get_view(lk) is .Some(lt) {
+                    for r in 0u64..lt.rows.len() {
+                        if tbl_text(lt, r, "Condition") is .Some(expr) {
+                            conds.push((move expr, tbl_text(lt, r, "Description")))
+                        } else {
+                            err = .Some(ERROR_INSTALL_PACKAGE_INVALID)
+                            break
+                        }
+                    }
+                }
+            }
+        }
+        err
+    } else {
+        .Some(ERROR_INVALID_HANDLE)
+    }
+    MsiCoreStateLease.put(move st0)
+    if prep_err is .Some(e) { return .Some(e) }
+    for i in 0u64..conds.len() {
+        let .Some(ev) = eval_condition_unlocked(h, conds[i].0) else { return .None }
+        if ev != MSICONDITION_TRUE {
+            if conds[i].1 is .Some(desc) {
+                let .Some(st1) = MsiCoreStateLease.take() else { return .None }
+                let fmt_res: Result<str, u32> = match st1.installs.values.get_view(h) {
+                    .Some(inst) => format_install_text(st1, inst, desc)
+                    .None => .Err(ERROR_INVALID_HANDLE)
+                }
+                MsiCoreStateLease.put(move st1)
+                match fmt_res {
+                    .Ok(msg) => MsiCoreHost.ui_show_error(msg)
+                    .Err(e) => return .Some(e)
+                }
+            }
+            return .Some(ERROR_INSTALL_FAILURE)
+        }
+    }
+    .Some(ERROR_SUCCESS)
+}
+
+priv struct CompCondItem {
+    cid: u64
+    is_inst: bool
+    recheck: bool
+    cond: str
+}
+
+/// Evaluate `selection_conditions` with `inst` stored back inside `st` and
+/// `MsiCoreStateLease` released across every `MsiCoreHost.eval_condition` call.
+/// Caller starts with lease NOT held.
+priv fn selection_conditions_unlocked(
+    h_install: u32,
+) -> Option<u32> needs { MsiCoreHost, MsiCoreStateLease } {
+    let .Some(st0) = MsiCoreStateLease.take() else { return .None }
+    let .Some(inst0) = st0.installs.values.remove(h_install) else {
+        MsiCoreStateLease.put(move st0)
+        return .Some(ERROR_INVALID_HANDLE)
+    }
+    clear_preselection(mut inst0)
+    for feat in mut inst0.plan.features {
+        feat.level = feat.base_level
+        feat.property_request = .None
+    }
+    let relist = match inst0.properties.get_view("REINSTALL") {
+        .Some(v) => v.to_owned()
+        .None => ""
+    }
+    let all_re = eq_ascii_icase(relist, "ALL")
+    let re_set: Set<str> = Set.new()
+    for p in relist.split(",") { let _ = re_set.insert(p.clone()) }
+    let items: Vec<CompCondItem> = []
+    for cid in 0u64..inst0.plan.components.len() {
+        let c_inst = inst0.plan.components[cid].state.installed
+        let is_inst = c_inst == INSTALLSTATE_LOCAL || c_inst == INSTALLSTATE_SOURCE
+        let recheck = false
+        if (inst0.plan.components[cid].attrs & COMP_TRANSITIVE) != 0u32 {
+            if all_re {
+                recheck = true
+            } else {
+                for i in 0u64..inst0.plan.components[cid].features.len() {
+                    let fi = inst0.plan.components[cid].features[i]
+                    if re_set.contains(inst0.plan.features[fi].name) { recheck = true }
+                }
+            }
+        }
+        items.push(CompCondItem {
+            cid
+            is_inst
+            recheck
+            cond: inst0.plan.components[cid].condition.clone()
+        })
+    }
+    st0.installs.values.insert(h_install, move inst0)
+    MsiCoreStateLease.put(move st0)
+
+    let comp_enabled: Vec<(u64, bool, bool)> = Vec.with_capacity(items.len())
+    for i in 0u64..items.len() {
+        let it = items[i]
+        let enabled = if it.is_inst && !it.recheck {
+            true
+        } else if it.cond.trim().is_empty() {
+            true
+        } else {
+            let .Some(ev) = eval_condition_unlocked(h_install, it.cond) else { return .None }
+            if ev == MSICONDITION_FALSE { false }
+            else if ev == MSICONDITION_ERROR { return .Some(ERROR_FUNCTION_FAILED) }
+            else { true }
+        }
+        comp_enabled.push((it.cid, it.is_inst, enabled))
+    }
+
+    let .Some(st1) = MsiCoreStateLease.take() else { return .None }
+    let .Some(inst1) = st1.installs.values.remove(h_install) else {
+        MsiCoreStateLease.put(move st1)
+        return .Some(ERROR_INVALID_HANDLE)
+    }
+    for i in 0u64..comp_enabled.len() {
+        let (cid, is_inst, enabled) = comp_enabled[i]
+        if cid < inst1.plan.components.len() {
+            inst1.plan.components[cid].transitive_removal = is_inst && !enabled
+            inst1.plan.components[cid].enabled = enabled || is_inst
+            if !inst1.plan.components[cid].enabled {
+                inst1.plan.components[cid].state.action = INSTALLSTATE_UNKNOWN
+            }
+        }
+    }
+    let preselected = for i in 0u64..12u64 {
+        if inst1.properties.get_view(OVERRIDE_PROPS[i]) is .Some(v) {
+            if !v.is_empty() {
+                inst1.plan.set_preselected = prop_number(inst1.properties, "Preselected", 0i32) != 1i32
+                inst1.properties.insert("Preselected", "1")
+                break true
+            }
+        }
+    } else { false }
+    if preselected {
+        st1.installs.values.insert(h_install, move inst1)
+        MsiCoreStateLease.put(move st1)
+        return .Some(ERROR_SUCCESS)
+    }
+    let cond_rows: Vec<(u64, i32, str)> = []
+    let row_err: Option<u32> = .None
+    if st1.db_pool.get_view(inst1.db_id) is .Some(db) {
+        if db.find_table_key("Condition") is .Some(ck) {
+            if db.tables.get_view(ck) is .Some(ct) {
+                for r in 0u64..ct.rows.len() {
+                    let .Some(fnm) = tbl_text(ct, r, "Feature_") else {
+                        row_err = .Some(ERROR_INSTALL_PACKAGE_INVALID)
+                        break
+                    }
+                    let .Some(fid) = inst1.plan.feature_ids.lookup(fnm) else { continue }
+                    let .Some(lvl) = tbl_number(ct, r, "Level") else {
+                        row_err = .Some(ERROR_INSTALL_PACKAGE_INVALID)
+                        break
+                    }
+                    let expr = tbl_text(ct, r, "Condition") ?? ""
+                    cond_rows.push((fid, lvl, move expr))
+                }
+            }
+        }
+    }
+    st1.installs.values.insert(h_install, move inst1)
+    MsiCoreStateLease.put(move st1)
+    if row_err is .Some(e) { return .Some(e) }
+
+    let updates: Vec<(u64, i32)> = []
+    for i in 0u64..cond_rows.len() {
+        let .Some(ev) = eval_condition_unlocked(h_install, cond_rows[i].2) else { return .None }
+        if ev == MSICONDITION_TRUE {
+            updates.push((cond_rows[i].0, cond_rows[i].1))
+        } else if ev == MSICONDITION_ERROR {
+            return .Some(ERROR_FUNCTION_FAILED)
+        }
+    }
+    if !updates.is_empty() {
+        let .Some(st2) = MsiCoreStateLease.take() else { return .None }
+        if st2.installs.values.remove(h_install) is .Some(inst2) {
+            for i in 0u64..updates.len() {
+                let (fid, lvl) = updates[i]
+                if fid < inst2.plan.features.len() {
+                    inst2.plan.features[fid].level = lvl
+                }
+            }
+            st2.installs.values.insert(h_install, move inst2)
+        }
+        MsiCoreStateLease.put(move st2)
+    }
+    .Some(ERROR_SUCCESS)
+}
+
+/// Execute `CostFinalize` with `MsiCoreStateLease` released across condition
+/// evaluation callbacks. Caller starts with lease NOT held.
+priv fn run_cost_finalize_unlocked(
+    h: u32,
+) -> Option<u32> needs { MsiCoreHost, MsiCoreStateLease } {
+    let .Some(st0) = MsiCoreStateLease.take() else { return .None }
+    let .Some(inst0) = st0.installs.values.remove(h) else {
+        MsiCoreStateLease.put(move st0)
+        return .Some(ERROR_INVALID_HANDLE)
+    }
+    if !inst0.plan.initialized {
+        st0.installs.values.insert(h, move inst0)
+        MsiCoreStateLease.put(move st0)
+        return .Some(ERROR_FUNCTION_NOT_CALLED)
+    }
+    begin_costing(mut inst0)
+    apply_feature_attributes(mut inst0)
+    load_installed_states(mut inst0)
+    let targets_res: Result<TargetPaths, u32> = match st0.db_pool.get_view(inst0.db_id) {
+        .Some(db) => resolve_targets(db, inst0, .None, .None)
+        .None => .Err(ERROR_INVALID_HANDLE)
+    }
+    let targets = match targets_res {
+        .Ok(t) => move t
+        .Err(e) => {
+            st0.installs.values.insert(h, move inst0)
+            MsiCoreStateLease.put(move st0)
+            return .Some(e)
+        }
+    }
+    publish_targets(targets, mut inst0)
+    st0.installs.values.insert(h, move inst0)
+    MsiCoreStateLease.put(move st0)
+
+    let .Some(rc_cond) = selection_conditions_unlocked(h) else { return .None }
+    if rc_cond != ERROR_SUCCESS { return .Some(rc_cond) }
+
+    let .Some(st1) = MsiCoreStateLease.take() else { return .None }
+    let .Some(inst1) = st1.installs.values.remove(h) else {
+        MsiCoreStateLease.put(move st1)
+        return .Some(ERROR_INVALID_HANDLE)
+    }
+    let rc_cost = calculate_costs(st1, mut inst1, targets)
+    if rc_cost != ERROR_SUCCESS {
+        st1.installs.values.insert(h, move inst1)
+        MsiCoreStateLease.put(move st1)
+        return .Some(rc_cost)
+    }
+    let rc_ov = selection_overrides(mut inst1)
+    if rc_ov != ERROR_SUCCESS {
+        st1.installs.values.insert(h, move inst1)
+        MsiCoreStateLease.put(move st1)
+        return .Some(rc_ov)
+    }
+    if !inst1.properties.contains("INSTALLLEVEL") {
+        inst1.properties.insert("INSTALLLEVEL", "1")
+    }
+    select_features(mut inst1)
+    inst1.plan.finalized = true
+    refresh_disk_space(mut inst1)
+    inst1.properties.insert("CostingComplete", "1")
+    st1.installs.values.insert(h, move inst1)
+    MsiCoreStateLease.put(move st1)
+    .Some(ERROR_SUCCESS)
+}
+
+priv fn is_inline_std_action(name: str) -> bool {
+    name == "CostInitialize"
+        || name == "ResolveSource"
+        || name == "FindRelatedProducts"
+        || name == "MigrateFeatureStates"
+        || name == "AppSearch"
+        || name == "CCPSearch"
+        || name == "RMCCPSearch"
+        || name == "FileCost"
+        || name == "InstallValidate"
+}
+
+/// Run an MSI standard or custom action by name without holding
+/// `MsiCoreStateLease` across `eval_condition`, `ui_show_error`, or
+/// `run_custom_action`. Intended both for `MsiDoAction{A,W}` and cross-slice
+/// `WaveMsiCHost.install_do_action` callers.
+pub fn msi_do_action_by_name_unlocked(
+    h: u32,
+    name: str,
+) -> MsiCoreUnlockedResult needs { MsiCoreHost, MsiCoreStateLease } {
+    let .Some(st0) = MsiCoreStateLease.take() else { return .StateUnavailable }
+    if st0.destroyed {
+        MsiCoreStateLease.put(move st0)
+        return .Fallback
+    }
+    let log_id = log_action_start(mut st0, h, name)
+    if is_inline_std_action(name) {
+        let status = run_action_inner(mut st0, h, name)
+        log_action_completed(mut st0, log_id, status)
+        MsiCoreStateLease.put(move st0)
+        return .Handled(status.to_u64())
+    }
+    let has_inst = st0.installs.contains(h)
+    MsiCoreStateLease.put(move st0)
+    let status: u32 = if name == "LaunchConditions" {
+        let .Some(rc) = run_launch_conditions_unlocked(h) else { return .StateUnavailable }
+        rc
+    } else if name == "CostFinalize" {
+        let .Some(rc) = run_cost_finalize_unlocked(h) else { return .StateUnavailable }
+        rc
+    } else if !has_inst {
+        ERROR_INVALID_HANDLE
+    } else {
+        MsiCoreHost.run_custom_action(h, name)
+    }
+    if MsiCoreStateLease.take() is .Some(st1) {
+        log_action_completed(mut st1, log_id, status)
+        MsiCoreStateLease.put(move st1)
+    }
+    .Handled(status.to_u64())
+}
+
+/// Dispatch callback-invoking and re-entrant `win32_msi_core` tokens with
+/// `MsiCoreStateLease` released across external UI, condition evaluation,
+/// custom action, message box, and automation factory host calls.
+pub fn try_dispatch_unlocked(
+    va: u64,
+    a: Win64Args,
+) -> MsiCoreUnlockedResult needs { port_guest_mem.GuestMemSys, MsiCoreHost, MsiCoreStateLease } {
+    if export_id_from_va(DISPATCH_BASE, DISPATCH_STRIDE, va) is .Some(id) {
+        if id == 14u32 || id == 15u32 {
+            let wide = id == 15u32
+            let opt = if wide { read_wide_z(a.rdx, 4096u64) } else { read_ansi_z(a.rdx, 4096u64) }
+            let .Some(name) = opt else {
+                match core_check_live() {
+                    .Ready => return .Handled(ERROR_INVALID_PARAMETER.to_u64())
+                    .Destroyed => return .Fallback
+                    .Unavailable => return .StateUnavailable
+                }
+            }
+            return msi_do_action_by_name_unlocked(a.arg_u32(0u64), name)
+        }
+        if id >= 49u32 && id <= 52u32 {
+            match core_check_live() {
+                .Ready => {}
+                .Destroyed => return .Fallback
+                .Unavailable => return .StateUnavailable
+            }
+            let rc: u32 = match id {
+                49u32 => msi_message_box_ex(a.rcx, a.rdx, a.r8, a.arg_u32(3u64), 0u32, a.arg_u16(4u64), a.arg_u32(5u64), false)
+                50u32 => msi_message_box_ex(a.rcx, a.rdx, a.r8, a.arg_u32(3u64), a.arg_u32(4u64), a.arg_u16(5u64), a.arg_u32(6u64), false)
+                51u32 => msi_message_box_ex(a.rcx, a.rdx, a.r8, a.arg_u32(3u64), a.arg_u32(4u64), a.arg_u16(5u64), a.arg_u32(6u64), true)
+                _ => msi_message_box_ex(a.rcx, a.rdx, a.r8, a.arg_u32(3u64), 0u32, a.arg_u16(4u64), a.arg_u32(5u64), true)
+            }
+            return .Handled(rc.to_u64())
+        }
+        return .Fallback
+    }
+    if com_slot_from_va(DISPATCH_BASE, DISPATCH_STRIDE, va) == .Some(VT_CF_CREATE_INSTANCE) {
+        match core_check_live() {
+            .Ready => {}
+            .Destroyed => return .Fallback
+            .Unavailable => return .StateUnavailable
+        }
+        let a0 = a.rdx
+        let a1 = a.r8
+        let a2 = a.r9
+        if a2 == 0u64 { return .Handled(i32_to_u64(E_POINTER)) }
+        let _ = wr_u64(a2, 0u64)
+        if a0 != 0u64 { return .Handled(i32_to_u64(CLASS_E_NOAGGREGATION)) }
+        let .Some(riid) = rd_guid(a1) else { return .Handled(i32_to_u64(E_POINTER)) }
+        let res = MsiCoreHost.automation_create_installer(riid.to_le_bytes())
+        if res.hr == S_OK && res.iface_va != 0u64 {
+            let _ = wr_u64(a2, res.iface_va)
+        }
+        return .Handled(i32_to_u64(res.hr))
+    }
+    .Fallback
+}
