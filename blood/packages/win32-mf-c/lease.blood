@@ -378,9 +378,222 @@ priv fn mf_get_multiple_service_providers_unlocked(
     .Some(hr)
 }
 
+priv fn asf_dest_release_stream_unlocked(factory_va: u64, shutdown: bool) -> i32 needs {
+    port_guest_mem.GuestMemSys, MfCHost, MfCStateLease
+} {
+    if factory_va == 0u64 { return S_OK }
+    let slot: u64 = if shutdown { 34u64 } else { 35u64 }
+    let empty: [u64; 0] = []
+    com_call_hr_unlocked(factory_va, slot, empty)
+}
+
+priv fn asf_dest_open_unlocked(
+    is_streaming: bool,
+    file_path: str,
+    factory_va: u64,
+) -> Result<u64, i32> needs { port_guest_mem.GuestMemSys, MfCHost, MfCStateLease } {
+    if !is_streaming {
+        let .Some(st) = MfCStateLease.take() else { return .Err(E_UNEXPECTED) }
+        let w = alloc_wide_z_str(mut st, file_path)
+        MfCStateLease.put(move st)
+        if w == 0u64 { return .Err(E_OUTOFMEMORY) }
+        // MF_ACCESSMODE_WRITE (2), MF_OPENMODE_FAIL_IF_EXIST (1), flags = 0
+        let (hr, stream_va) = MfCHost.mf_create_file(2u32, 1u32, 0u32, w)
+        priv_free_u(w)
+        if hr < 0i32 { return .Err(hr) }
+        if stream_va == 0u64 { return .Err(E_UNEXPECTED) }
+        return .Ok(stream_va)
+    }
+    let scratch = priv_alloc_zero_u(24u64)
+    if scratch == 0u64 { return .Err(E_OUTOFMEMORY) }
+    guest_write_guid_raw(scratch, IID_IMF_BYTE_STREAM)
+    let args: [u64; 2] = [scratch, scratch + 16u64]
+    let hr = com_call_hr_unlocked(factory_va, 33u64, args)
+    let created = if readable_range(scratch, 24u64) {
+        port_guest_mem.GuestMemSys.rd_u64(scratch + 16u64)
+    } else { 0u64 }
+    priv_free_u(scratch)
+    if hr < 0i32 { return .Err(hr) }
+    if created == 0u64 { return .Err(E_UNEXPECTED) }
+    let (qhr, stream_va) = com_call_qi_unlocked(created, IID_IMF_BYTE_STREAM)
+    com_call_release_unlocked(created)
+    if qhr < 0i32 || stream_va == 0u64 {
+        let _ = asf_dest_release_stream_unlocked(factory_va, true)
+        return .Err(if qhr < 0i32 { qhr } else { E_NOINTERFACE })
+    }
+    .Ok(stream_va)
+}
+
+priv fn asf_activate_object_unlocked(
+    this_va: u64,
+    riid_va: u64,
+    ppv_va: u64,
+) -> Option<i32> needs { port_guest_mem.GuestMemSys, MfCHost, MfCStateLease } {
+    if ppv_va == 0u64 { return .Some(E_POINTER) }
+    write_null_out(ppv_va)
+    let .Some(st) = MfCStateLease.take() else { return .None }
+    let has = st.asf_activations.contains(this_va)
+    MfCStateLease.put(move st)
+    if !has { return .Some(E_INVALIDARG) }
+    let iid = match read_guest_guid(riid_va) {
+        .Ok(g) => g
+        .Err(hr) => return .Some(hr)
+    }
+    if iid != IID_IUNKNOWN && iid != IID_IMF_MEDIA_SINK && iid != IID_IMF_FINALIZABLE_MEDIA_SINK
+        && iid != IID_IMF_CLOCK_STATE_SINK && iid != IID_IMF_MEDIA_EVENT_GENERATOR
+        && iid != IID_IMF_ASF_CONTENT_INFO
+    {
+        return .Some(E_NOINTERFACE)
+    }
+    let .Some(st1) = MfCStateLease.take() else { return .None }
+    let .Some(entry) = st1.asf_activations.remove(this_va) else {
+        MfCStateLease.put(move st1)
+        return .Some(E_INVALIDARG)
+    }
+    if entry.phase == .Active {
+        let sink_va = entry.sink_va
+        st1.asf_activations.insert(this_va, move entry)
+        MfCStateLease.put(move st1)
+        let (qhr, out) = com_call_qi_unlocked(sink_va, iid)
+        if qhr >= 0i32 {
+            let .Some(stw) = MfCStateLease.take() else {
+                com_call_release_unlocked(out)
+                return .None
+            }
+            let _ = write_checked_u64(stw, ppv_va, out)
+            MfCStateLease.put(move stw)
+        }
+        return .Some(qhr)
+    }
+    if entry.phase == .Busy {
+        st1.asf_activations.insert(this_va, move entry)
+        MfCStateLease.put(move st1)
+        return .Some(MF_E_INVALIDREQUEST)
+    }
+    entry.phase = .Busy
+    let info_va = entry.info_va
+    let is_streaming = entry.dest is .Stream(_)
+    let file_path = if entry.dest is .File(s) { s.clone() } else { "" }
+    let factory_va = if entry.dest is .Stream(p) { p } else { 0u64 }
+    st1.asf_activations.insert(this_va, move entry)
+    MfCStateLease.put(move st1)
+
+    let vhr = MfCHost.asf_validate_sink_profile(info_va)
+    let created_res: Result<u64, i32> = if vhr < 0i32 {
+        .Err(vhr)
+    } else {
+        match asf_dest_open_unlocked(is_streaming, file_path, factory_va) {
+            .Err(hr) => .Err(hr)
+            .Ok(stream_va) => {
+                let (chr, sink_va) = MfCHost.asf_create_configured_sink(stream_va, info_va, is_streaming)
+                com_call_release_unlocked(stream_va)
+                if chr < 0i32 || sink_va == 0u64 {
+                    if is_streaming {
+                        let _ = asf_dest_release_stream_unlocked(factory_va, true)
+                    }
+                    .Err(if chr < 0i32 { chr } else { E_UNEXPECTED })
+                } else {
+                    .Ok(sink_va)
+                }
+            }
+        }
+    }
+
+    let .Some(st2) = MfCStateLease.take() else {
+        if created_res is .Ok(sink_va) { com_call_release_unlocked(sink_va) }
+        return .None
+    }
+    match created_res {
+        .Ok(sink_va) => {
+            if st2.asf_activations.remove(this_va) is .Some(e2) {
+                e2.phase = .Active
+                e2.sink_va = sink_va
+                st2.asf_activations.insert(this_va, move e2)
+                MfCStateLease.put(move st2)
+                let (qhr, out) = com_call_qi_unlocked(sink_va, iid)
+                if qhr >= 0i32 {
+                    let .Some(stw) = MfCStateLease.take() else {
+                        com_call_release_unlocked(out)
+                        return .None
+                    }
+                    let _ = write_checked_u64(stw, ppv_va, out)
+                    MfCStateLease.put(move stw)
+                }
+                .Some(qhr)
+            } else {
+                MfCStateLease.put(move st2)
+                com_call_release_unlocked(sink_va)
+                .Some(E_INVALIDARG)
+            }
+        }
+        .Err(hr) => {
+            if st2.asf_activations.remove(this_va) is .Some(e2) {
+                e2.phase = .Idle
+                st2.asf_activations.insert(this_va, move e2)
+            }
+            MfCStateLease.put(move st2)
+            .Some(hr)
+        }
+    }
+}
+
+priv fn asf_release_instance_unlocked(
+    this_va: u64,
+    shutdown: bool,
+) -> Option<i32> needs { port_guest_mem.GuestMemSys, MfCHost, MfCStateLease } {
+    let .Some(st1) = MfCStateLease.take() else { return .None }
+    let .Some(entry) = st1.asf_activations.remove(this_va) else {
+        MfCStateLease.put(move st1)
+        return .Some(E_INVALIDARG)
+    }
+    if entry.phase == .Idle {
+        st1.asf_activations.insert(this_va, move entry)
+        MfCStateLease.put(move st1)
+        return .Some(S_OK)
+    }
+    if entry.phase == .Busy {
+        st1.asf_activations.insert(this_va, move entry)
+        MfCStateLease.put(move st1)
+        return .Some(MF_E_INVALIDREQUEST)
+    }
+    let sink_va = entry.sink_va
+    let factory_va = if entry.dest is .Stream(p) { p } else { 0u64 }
+    entry.phase = .Busy
+    entry.sink_va = 0u64
+    st1.asf_activations.insert(this_va, move entry)
+    MfCStateLease.put(move st1)
+
+    let hr = if shutdown {
+        let empty: [u64; 0] = []
+        com_call_hr_unlocked(sink_va, 11u64, empty)
+    } else {
+        S_OK
+    }
+    let child = asf_dest_release_stream_unlocked(factory_va, shutdown)
+    let keep = !shutdown && child < 0i32
+    let .Some(st2) = MfCStateLease.take() else {
+        if !keep { com_call_release_unlocked(sink_va) }
+        return .None
+    }
+    if st2.asf_activations.remove(this_va) is .Some(e2) {
+        if keep {
+            e2.phase = .Active
+            e2.sink_va = sink_va
+        } else {
+            e2.phase = .Idle
+            e2.sink_va = 0u64
+        }
+        st2.asf_activations.insert(this_va, move e2)
+    }
+    MfCStateLease.put(move st2)
+    if !keep { com_call_release_unlocked(sink_va) }
+    .Some(if hr < 0i32 && hr != MF_E_SHUTDOWN { hr } else { child })
+}
+
 /// Dispatch `MFCreateSequencerSourceRemoteStream`, `MFGetMultipleServiceProviders`,
-/// `IMFCollection` mutating/element slots, and `CSeqSourceRemoteStream` / pump
-/// callback slots without holding `MfCState` across guest COM callbacks or waits.
+/// `IMFCollection` mutating/element slots, ASF `IMFActivate` slots `33..=35`, and
+/// `CSeqSourceRemoteStream` / pump callback slots without holding `MfCState`
+/// across guest COM callbacks or waits.
 pub fn try_dispatch_unlocked(
     va: u64,
     a: Win64Args,
@@ -400,6 +613,20 @@ pub fn try_dispatch_unlocked(
     }
     if !is_com_vtable_va(va) { return .Fallback }
     let slot = (va - COM_VTABLE_BASE) / DISPATCH_STRIDE
+    if slot >= VT_ASF_ACTIVATE_BASE && slot < VT_TRANSCODE_ACT_BASE {
+        let s = slot - VT_ASF_ACTIVATE_BASE
+        if s != 33u64 && s != 34u64 && s != 35u64 { return .Fallback }
+        let .Some(st) = MfCStateLease.take() else { return .StateUnavailable }
+        let dead = st.destroyed
+        MfCStateLease.put(move st)
+        if dead { return .Fallback }
+        let r = if s == 33u64 {
+            asf_activate_object_unlocked(a.rcx, a.rdx, a.r8)
+        } else {
+            asf_release_instance_unlocked(a.rcx, s == 34u64)
+        }
+        return match r { .Some(hr) => .Handled(hresult_to_rax(hr)), .None => .StateUnavailable }
+    }
     if slot >= VT_COLL_BASE && slot < VT_EVR_SINK_BASE {
         let cs = slot - VT_COLL_BASE
         if cs != 2u64 && cs != 4u64 && cs != 5u64 && cs != 6u64 && cs != 7u64 && cs != 8u64 {

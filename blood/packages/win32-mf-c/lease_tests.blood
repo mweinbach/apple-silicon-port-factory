@@ -137,3 +137,41 @@ test "mf_c lease dispatch fallback busy and service provider reentrancy" {
         }
     }
 }
+
+test "mf_c asf activate unlocked reentrancy returns MF_E_INVALIDREQUEST" {
+    provide { port_guest_mem.GuestMemSys } {
+        let st = new()
+        let cfg = t_alloc(mut st, 0x1000u64)
+        assert ensure_vtables(mut st)
+        let hdr = alloc_com_header(mut st, [st.vtables.asf_activate])
+        assert hdr != 0u64
+        let out = t_alloc(mut st, 8u64)
+        let g_sink = t_guid(mut st, IID_IMF_MEDIA_SINK)
+        st.asf_activations.insert(hdr, AsfActivationEntry {
+            refs: 1u32
+            attrs: attr_store_new()
+            phase: .Busy
+            sink_va: 0u64
+            info_va: 0u64
+            dest: .Stream(0u64)
+        })
+        let slot = std.sync.Shared.new_mutex(LtSlot { st: .Some(move st) })
+        defer std.sync.Shared.release_mutex(move slot)
+        let lref = slot.share()
+        provide { MockMfHost(cfg), LtLease(move lref) } {
+            let va_act = COM_VTABLE_BASE + (VT_ASF_ACTIVATE_BASE + 33u64) * DISPATCH_STRIDE
+            let va_shut = COM_VTABLE_BASE + (VT_ASF_ACTIVATE_BASE + 34u64) * DISPATCH_STRIDE
+            let va_det = COM_VTABLE_BASE + (VT_ASF_ACTIVATE_BASE + 35u64) * DISPATCH_STRIDE
+            let a_act = Win64Args.from_host_call(hdr, g_sink, out, 0u64, 0u64)
+            let a_rel = Win64Args.from_host_call(hdr, 0u64, 0u64, 0u64, 0u64)
+            let want = hresult_to_rax(MF_E_INVALIDREQUEST)
+            assert try_dispatch_unlocked(va_act, a_act) is .Handled(v) && v == want
+            assert try_dispatch_unlocked(va_shut, a_rel) is .Handled(v) && v == want
+            assert try_dispatch_unlocked(va_det, a_rel) is .Handled(v) && v == want
+            let .Some(st_end) = std.sync.Shared.with_mutex(slot) { mut c => std.mem.replace(mut c.st, .None) } else {
+                assert false; return
+            }
+            st_end.destroy()
+        }
+    }
+}

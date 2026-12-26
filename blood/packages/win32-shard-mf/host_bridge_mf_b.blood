@@ -134,8 +134,8 @@ priv layer WaveMfCHost(
     }
     fn co_task_mem_free(ptr: u64) -> bool { wmf_cotask_free(ptr) }
     fn co_task_mem_extent(ptr: u64) -> Option<u64> { wmf_cotask_mem_extent(sh, WMF_BAND_MF_C, ptr) }
-    fn span_generation(_addr: u64, _len: u64) -> u64 { 0u64 }
-    fn callback_generation(_fn_va: u64) -> u64 { 0u64 }
+    fn span_generation(addr: u64, len: u64) -> u64 { wmf_span_gen(addr, len) }
+    fn callback_generation(fn_va: u64) -> u64 { wmf_cb_gen(fn_va) }
 
     fn current_thread_id() -> u32 { wmf_tid() }
     fn current_apartment() -> win32_mf_c.ApartmentInfo {
@@ -250,7 +250,9 @@ priv layer WaveMfCHost(
         wmf_export_hr_ptr(sh, WMF_BAND_MF_C, "mf.dll", "MFCreateSourceResolver", empty)
             ?? (WMF_E_NOTIMPL, 0u64)
     }
-    fn asf_validate_sink_profile(_info_va: u64) -> i32 { WMF_E_NOTIMPL }
+    fn asf_validate_sink_profile(info_va: u64) -> i32 {
+        wmf_validate_asf_sink_profile(sh, WMF_BAND_MF_C, info_va)
+    }
     fn asf_create_configured_sink(stream_va: u64, info_va: u64, streaming: bool) -> (i32, u64) {
         if streaming || info_va != 0u64 { return (WMF_E_NOTIMPL, 0u64) }
         let a: [u64; 1] = [stream_va]
@@ -291,7 +293,9 @@ priv layer WaveMfCHost(
         }
         (hr, port_guest_mem.GuestMemSys.rd_u64(pm), port_guest_mem.GuestMemSys.rd_u64(pp))
     }
-    fn evr_presenter_record_sample(_presenter_va: u64, _sample_va: u64, _mt_va: u64) {}
+    fn evr_presenter_record_sample(presenter_va: u64, sample_va: u64, mt_va: u64) {
+        wmf_evr_presenter_record_sample(presenter_va, sample_va, mt_va)
+    }
 
     fn local_block_map_id(ptr_va: u64) -> Option<u64> {
         if !allow_mfb || ptr_va == 0u64 { return .None }
@@ -447,8 +451,8 @@ priv layer WaveMfCHost(
     }
 
     fn is_external_mf_own_object(ptr_va: u64) -> bool { wmf_is_external_own_com(sh, WMF_BAND_MF_C, ptr_va) }
-    fn notify_stream_event(_stream_id: u64) {}
-    fn wait_for_stream_event(_stream_id: u64) -> bool { false }
+    fn notify_stream_event(stream_id: u64) { wmf_notify_stream_event(stream_id) }
+    fn wait_for_stream_event(stream_id: u64) -> bool { wmf_wait_for_stream_event(sh, stream_id) }
 }
 
 // ---------------------------------------------------------------------------
@@ -462,8 +466,8 @@ priv layer WaveMfDHost(
 
     fn is_accessible(addr: u64, len: u64, write: bool) -> bool { wmf_probe(addr, len, write) }
     fn is_callable(fn_va: u64) -> bool { wmf_is_callable(fn_va) }
-    fn span_generation(_addr: u64, _len: u64) -> u64 { 0u64 }
-    fn callback_generation(_fn_va: u64) -> u64 { 0u64 }
+    fn span_generation(addr: u64, len: u64) -> u64 { wmf_span_gen(addr, len) }
+    fn callback_generation(fn_va: u64) -> u64 { wmf_cb_gen(fn_va) }
     fn call_guest(fn_va: u64, args: [u64]) -> Option<u64> {
         wmf_call_guest(sh, WMF_BAND_MF_D, fn_va, args)
     }
@@ -619,7 +623,9 @@ priv layer WaveMfDHost(
         let a: [u64; 2] = [url_va, content_info_va]
         wmf_d_res(wmf_export_hr_ptr(sh, WMF_BAND_MF_D, "mf.dll", "MFCreateASFMediaSinkActivate", a))
     }
-    fn mf_validate_asf_sink_profile(_content_info_va: u64) -> i32 { WMF_E_NOTIMPL }
+    fn mf_validate_asf_sink_profile(content_info_va: u64) -> i32 {
+        wmf_validate_asf_sink_profile(sh, WMF_BAND_MF_D, content_info_va)
+    }
     fn mf_create_source_resolver() -> Result<u64, i32> {
         let empty: [u64; 0] = []
         wmf_d_res(wmf_export_hr_ptr(sh, WMF_BAND_MF_D, "mf.dll", "MFCreateSourceResolver", empty))

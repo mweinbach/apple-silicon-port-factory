@@ -1,0 +1,539 @@
+// SPDX-License-Identifier: MIT OR Apache-2.0
+/// Wave 25 (`W25-2A`) live WASAPI COM bridge helpers for `win32_shard_mf`
+/// (`WaveMfCoreHost` capture enumeration/open and `WaveMfBHost` SAR endpoint/
+/// client operations).
+///
+/// Routes directly through `mmdevapi.dll!DllGetClassObject` (`win32-audio` /
+/// `port-runner/audio_com.blood`) so render, capture, `IAudioClock`, and
+/// `ISimpleAudioVolume` work live in both headless and CoreAudio modes without
+/// colliding with `W25-1A`'s pending `0x1602` wire schema.
+namespace win32_shard_mf
+
+priv const WMF_CLSCTX_ALL: u64 = 0x17u64
+priv const WMF_VT_LPWSTR: u16 = 31u16
+
+priv fn wmf_open_mm_enumerator(
+    sh: std.sync.Shared<port_wave_abi.ShardPkgTable>,
+    self_band: u64,
+) -> Option<u64> needs { port_guest_mem.GuestMemSys, port_wave_abi.WaveHostSys } {
+    let .Some(sc) = wmf_alloc_scratch(80u64) else { return .None }
+    defer wmf_free_scratch(sc)
+    let clsid = wmf_guid_bytes_parts(
+        0xBCDE_0395u32, 0xE52Fu16, 0x467Cu16,
+        [0x8Eu8, 0x3Du8, 0xC4u8, 0x57u8, 0x92u8, 0x91u8, 0x69u8, 0x2Eu8],
+    )
+    let iid_cf = wmf_guid_bytes_parts(
+        0x0000_0001u32, 0u16, 0u16, [0xC0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0x46u8],
+    )
+    let iid_enum = wmf_guid_bytes_parts(
+        0xA956_64D2u32, 0x9614u16, 0x4F35u16,
+        [0xA7u8, 0x46u8, 0xDEu8, 0x8Du8, 0xB6u8, 0x36u8, 0x17u8, 0xE6u8],
+    )
+    wmf_stage_guid(sc.0, clsid)
+    wmf_stage_guid(sc.0 + 16u64, iid_cf)
+    wmf_stage_guid(sc.0 + 32u64, iid_enum)
+    port_guest_mem.GuestMemSys.wr_u64(sc.0 + 48u64, 0u64)
+    port_guest_mem.GuestMemSys.wr_u64(sc.0 + 56u64, 0u64)
+    let ga: [u64; 3] = [sc.0, sc.0 + 16u64, sc.0 + 48u64]
+    let hr_cf = wmf_export_hr(sh, self_band, "mmdevapi.dll", "DllGetClassObject", ga)?
+    let cf = port_guest_mem.GuestMemSys.rd_u64(sc.0 + 48u64)
+    if hr_cf < 0i32 || cf == 0u64 { return .None }
+    let ca: [u64; 3] = [0u64, sc.0 + 32u64, sc.0 + 56u64]
+    let cr = wmf_call_com_slot(sh, self_band, cf, 3u32, ca)
+    wmf_com_release(sh, self_band, cf)
+    let en = port_guest_mem.GuestMemSys.rd_u64(sc.0 + 56u64)
+    if cr is .Some(cr_u) {
+        if wmf_i32_lo(cr_u) >= 0i32 && en != 0u64 { return .Some(en) }
+    }
+    if en != 0u64 { wmf_com_release(sh, self_band, en) }
+    .None
+}
+
+priv fn wmf_iid_audio_client() -> [u8; 16] {
+    wmf_guid_bytes_parts(
+        0x1CB9_AD4Cu32, 0xDBFAu16, 0x4C32u16,
+        [0xB1u8, 0x78u8, 0xC2u8, 0xF5u8, 0x68u8, 0xA7u8, 0x03u8, 0xB2u8],
+    )
+}
+
+priv fn wmf_mm_get_device_by_id(
+    sh: std.sync.Shared<port_wave_abi.ShardPkgTable>,
+    self_band: u64,
+    en_va: u64,
+    id: str,
+) -> Result<u64, i32> needs { port_guest_mem.GuestMemSys, port_wave_abi.WaveHostSys } {
+    let .Some(sc) = wmf_alloc_scratch(id.len() * 2u64 + 64u64) else { return .Err(WMF_E_OUTOFMEMORY) }
+    defer wmf_free_scratch(sc)
+    port_guest_mem.GuestMemSys.wr_u64(sc.0, 0u64)
+    if wmf_stage_utf16z(sc.0 + 16u64, sc.1 - 16u64, id).is_none() { return .Err(WMF_E_INVALIDARG) }
+    let a: [u64; 2] = [sc.0 + 16u64, sc.0]
+    let .Some(r0) = wmf_call_com_slot(sh, self_band, en_va, 5u32, a) else { return .Err(WMF_E_NOTIMPL) }
+    let hr = wmf_i32_lo(r0)
+    let dev = port_guest_mem.GuestMemSys.rd_u64(sc.0)
+    if hr < 0i32 || dev == 0u64 { .Err(if hr < 0i32 { hr } else { WMF_E_FAIL }) } else { .Ok(dev) }
+}
+
+priv fn wmf_mm_activate_client(
+    sh: std.sync.Shared<port_wave_abi.ShardPkgTable>,
+    self_band: u64,
+    dev_va: u64,
+) -> Result<u64, i32> needs { port_guest_mem.GuestMemSys, port_wave_abi.WaveHostSys } {
+    let .Some(sc) = wmf_alloc_scratch(48u64) else { return .Err(WMF_E_OUTOFMEMORY) }
+    defer wmf_free_scratch(sc)
+    wmf_stage_guid(sc.0, wmf_iid_audio_client())
+    port_guest_mem.GuestMemSys.wr_u64(sc.0 + 16u64, 0u64)
+    let a: [u64; 4] = [sc.0, WMF_CLSCTX_ALL, 0u64, sc.0 + 16u64]
+    let .Some(r0) = wmf_call_com_slot(sh, self_band, dev_va, 3u32, a) else { return .Err(WMF_E_NOTIMPL) }
+    let hr = wmf_i32_lo(r0)
+    let ac = port_guest_mem.GuestMemSys.rd_u64(sc.0 + 16u64)
+    if hr < 0i32 || ac == 0u64 { .Err(if hr < 0i32 { hr } else { WMF_E_FAIL }) } else { .Ok(ac) }
+}
+
+priv fn wmf_mm_device_id(
+    sh: std.sync.Shared<port_wave_abi.ShardPkgTable>,
+    self_band: u64,
+    dev_va: u64,
+) -> Option<str> needs { port_guest_mem.GuestMemSys, port_wave_abi.WaveHostSys } {
+    let .Some(sc) = wmf_alloc_scratch(16u64) else { return .None }
+    defer wmf_free_scratch(sc)
+    port_guest_mem.GuestMemSys.wr_u64(sc.0, 0u64)
+    let a: [u64; 1] = [sc.0]
+    let r0 = wmf_call_com_slot(sh, self_band, dev_va, 5u32, a)?
+    let p = port_guest_mem.GuestMemSys.rd_u64(sc.0)
+    if wmf_i32_lo(r0) < 0i32 || p == 0u64 { return .None }
+    let s = (try win32_rt_base.read_wstr_u16_lossy(p, 1024u64)).ok() ?? ""
+    let _ = wmf_cotask_free(p)
+    if s.is_empty() { .None } else { .Some(move s) }
+}
+
+priv fn wmf_mm_friendly_name(
+    sh: std.sync.Shared<port_wave_abi.ShardPkgTable>,
+    self_band: u64,
+    dev_va: u64,
+) -> Option<str> needs { port_guest_mem.GuestMemSys, port_wave_abi.WaveHostSys } {
+    let .Some(sc) = wmf_alloc_scratch(64u64) else { return .None }
+    defer wmf_free_scratch(sc)
+    port_guest_mem.GuestMemSys.wr_u64(sc.0, 0u64)
+    let oa: [u64; 2] = [0u64, sc.0] // STGM_READ
+    let r0 = wmf_call_com_slot(sh, self_band, dev_va, 4u32, oa)?
+    let ps = port_guest_mem.GuestMemSys.rd_u64(sc.0)
+    if wmf_i32_lo(r0) < 0i32 || ps == 0u64 { return .None }
+    defer wmf_com_release(sh, self_band, ps)
+    // PKEY_Device_FriendlyName = {A45C254E-DF1C-4EFD-8020-67D146A850E0}, pid = 14
+    let pk = wmf_guid_bytes_parts(
+        0xA45C_254Eu32, 0xDF1Cu16, 0x4EFDu16,
+        [0x80u8, 0x20u8, 0x67u8, 0xD1u8, 0x46u8, 0xA8u8, 0x50u8, 0xE0u8],
+    )
+    wmf_stage_guid(sc.0 + 16u64, pk)
+    port_guest_mem.GuestMemSys.wr_u32(sc.0 + 32u64, 14u32)
+    port_guest_mem.GuestMemSys.wr_u64(sc.0 + 40u64, 0u64)
+    port_guest_mem.GuestMemSys.wr_u64(sc.0 + 48u64, 0u64)
+    port_guest_mem.GuestMemSys.wr_u64(sc.0 + 56u64, 0u64)
+    let va: [u64; 2] = [sc.0 + 16u64, sc.0 + 40u64]
+    let vr = wmf_call_com_slot(sh, self_band, ps, 5u32, va)?
+    if wmf_i32_lo(vr) < 0i32 { return .None }
+    let vt = port_guest_mem.GuestMemSys.rd_u16(sc.0 + 40u64)
+    let lp = port_guest_mem.GuestMemSys.rd_u64(sc.0 + 48u64)
+    let out: Option<str> = if vt == WMF_VT_LPWSTR && lp != 0u64 {
+        let s = (try win32_rt_base.read_wstr_u16_lossy(lp, 1024u64)).ok() ?? ""
+        if s.is_empty() { .None } else { .Some(move s) }
+    } else {
+        .None
+    }
+    let _ = wmf_prop_variant_clear(sc.0 + 40u64)
+    move out
+}
+
+priv fn wmf_mm_read_mix_format(
+    sh: std.sync.Shared<port_wave_abi.ShardPkgTable>,
+    self_band: u64,
+    dev_va: u64,
+) -> Option<(u16, u32, u16, u16, Vec<u8>)> needs {
+    port_guest_mem.GuestMemSys, port_wave_abi.WaveHostSys,
+} {
+    let ac = wmf_mm_activate_client(sh, self_band, dev_va).ok()?
+    defer wmf_com_release(sh, self_band, ac)
+    let .Some(sc) = wmf_alloc_scratch(16u64) else { return .None }
+    defer wmf_free_scratch(sc)
+    port_guest_mem.GuestMemSys.wr_u64(sc.0, 0u64)
+    let a: [u64; 1] = [sc.0]
+    let r0 = wmf_call_com_slot(sh, self_band, ac, 8u32, a)?
+    let wf_va = port_guest_mem.GuestMemSys.rd_u64(sc.0)
+    if wmf_i32_lo(r0) < 0i32 || wf_va == 0u64 { return .None }
+    defer { let _ = wmf_cotask_free(wf_va) }
+    let hdr = Vec.zeroed_u8(18u64)
+    if !wmf_read_guest_into(wf_va, mut hdr.view_of_mut()) { return .None }
+    let ch = std.bytes.load_u16_le(hdr.view_of(), 2u64)
+    let sr = std.bytes.load_u32_le(hdr.view_of(), 4u64)
+    let ba = std.bytes.load_u16_le(hdr.view_of(), 12u64)
+    let bits = std.bytes.load_u16_le(hdr.view_of(), 14u64)
+    let cb = std.bytes.load_u16_le(hdr.view_of(), 16u64).to_u64()
+    if ch == 0u16 || sr == 0u32 || ba == 0u16 || cb > 128u64 { return .None }
+    let total = 18u64 + cb
+    let full = Vec.zeroed_u8(total)
+    if !wmf_read_guest_into(wf_va, mut full.view_of_mut()) { return .None }
+    .Some((ch, sr, bits, ba, move full))
+}
+
+priv fn wmf_enumerate_capture_endpoints(
+    sh: std.sync.Shared<port_wave_abi.ShardPkgTable>,
+) -> Vec<win32_mf_core.HostCaptureEndpoint> needs {
+    port_guest_mem.GuestMemSys, port_wave_abi.WaveHostSys,
+} {
+    let .Some(en) = wmf_open_mm_enumerator(sh, WMF_BAND_MF_CORE) else { return [] }
+    defer wmf_com_release(sh, WMF_BAND_MF_CORE, en)
+    let .Some(sc) = wmf_alloc_scratch(32u64) else { return [] }
+    defer wmf_free_scratch(sc)
+    port_guest_mem.GuestMemSys.wr_u64(sc.0, 0u64)
+    let ea: [u64; 3] = [1u64, 1u64, sc.0] // eCapture, DEVICE_STATE_ACTIVE
+    let .Some(er) = wmf_call_com_slot(sh, WMF_BAND_MF_CORE, en, 3u32, ea) else { return [] }
+    let coll = port_guest_mem.GuestMemSys.rd_u64(sc.0)
+    if wmf_i32_lo(er) < 0i32 || coll == 0u64 { return [] }
+    defer wmf_com_release(sh, WMF_BAND_MF_CORE, coll)
+    port_guest_mem.GuestMemSys.wr_u32(sc.0 + 8u64, 0u32)
+    let ca: [u64; 1] = [sc.0 + 8u64]
+    let .Some(cr) = wmf_call_com_slot(sh, WMF_BAND_MF_CORE, coll, 3u32, ca) else { return [] }
+    if wmf_i32_lo(cr) < 0i32 { return [] }
+    let cnt = std.num.min(port_guest_mem.GuestMemSys.rd_u32(sc.0 + 8u64).to_u64(), 64u64)
+    let out: Vec<win32_mf_core.HostCaptureEndpoint> = []
+    for i in 0u64..cnt {
+        port_guest_mem.GuestMemSys.wr_u64(sc.0 + 16u64, 0u64)
+        let ia: [u64; 2] = [i, sc.0 + 16u64]
+        let .Some(ir) = wmf_call_com_slot(sh, WMF_BAND_MF_CORE, coll, 4u32, ia) else { continue }
+        let dev = port_guest_mem.GuestMemSys.rd_u64(sc.0 + 16u64)
+        if wmf_i32_lo(ir) < 0i32 || dev == 0u64 { continue }
+        if wmf_mm_device_id(sh, WMF_BAND_MF_CORE, dev) is .Some(id) {
+            if wmf_mm_read_mix_format(sh, WMF_BAND_MF_CORE, dev) is .Some((_, sr, _, ba, wf)) {
+                let name = wmf_mm_friendly_name(sh, WMF_BAND_MF_CORE, dev) ?? id.clone()
+                out.push(win32_mf_core.HostCaptureEndpoint {
+                    id: move id
+                    friendly_name: move name
+                    mix_format_bytes: move wf
+                    sample_rate: sr
+                    block_align: ba
+                })
+            }
+        }
+        wmf_com_release(sh, WMF_BAND_MF_CORE, dev)
+    }
+    move out
+}
+
+priv fn wmf_open_capture_client(
+    sh: std.sync.Shared<port_wave_abi.ShardPkgTable>,
+    endpoint_id: str,
+) -> win32_mf_core.HostI32PtrResult needs { port_guest_mem.GuestMemSys, port_wave_abi.WaveHostSys } {
+    if endpoint_id.is_empty() { return .Handled { hr: WMF_E_INVALIDARG, ptr: 0u64 } }
+    let .Some(en) = wmf_open_mm_enumerator(sh, WMF_BAND_MF_CORE) else { return .Unavailable }
+    defer wmf_com_release(sh, WMF_BAND_MF_CORE, en)
+    let dev = match wmf_mm_get_device_by_id(sh, WMF_BAND_MF_CORE, en, endpoint_id) {
+        .Ok(d) => d
+        .Err(hr) => return .Handled { hr, ptr: 0u64 }
+    }
+    defer wmf_com_release(sh, WMF_BAND_MF_CORE, dev)
+    match wmf_mm_activate_client(sh, WMF_BAND_MF_CORE, dev) {
+        .Ok(ac) => .Handled { hr: win32_abi_core.S_OK, ptr: ac }
+        .Err(hr) => .Handled { hr, ptr: 0u64 }
+    }
+}
+
+priv fn wmf_audio_select_endpoint(
+    sh: std.sync.Shared<port_wave_abi.ShardPkgTable>,
+    requested_id: Option<str>,
+) -> Result<win32_mf_b.AudioEndpointInfo, i32> needs {
+    port_guest_mem.GuestMemSys, port_wave_abi.WaveHostSys,
+} {
+    let .Some(en) = wmf_open_mm_enumerator(sh, WMF_BAND_MF_B) else {
+        return .Err(win32_mf_b.MF_E_NO_AUDIO_PLAYBACK_DEVICE)
+    }
+    defer wmf_com_release(sh, WMF_BAND_MF_B, en)
+    let dev: u64 = match requested_id {
+        .Some(id) => match wmf_mm_get_device_by_id(sh, WMF_BAND_MF_B, en, id) {
+            .Ok(d) => d
+            .Err(_) => return .Err(win32_mf_b.MF_E_NO_AUDIO_PLAYBACK_DEVICE)
+        }
+        .None => {
+            let .Some(sc) = wmf_alloc_scratch(16u64) else { return .Err(WMF_E_OUTOFMEMORY) }
+            defer wmf_free_scratch(sc)
+            port_guest_mem.GuestMemSys.wr_u64(sc.0, 0u64)
+            let a1: [u64; 3] = [0u64, 1u64, sc.0] // eRender, eMultimedia
+            let r1 = wmf_call_com_slot(sh, WMF_BAND_MF_B, en, 4u32, a1)
+            let d = port_guest_mem.GuestMemSys.rd_u64(sc.0)
+            if r1 is .Some(r1_u) && wmf_i32_lo(r1_u) >= 0i32 && d != 0u64 {
+                d
+            } else {
+                let a0: [u64; 3] = [0u64, 0u64, sc.0] // eRender, eConsole
+                let r0 = wmf_call_com_slot(sh, WMF_BAND_MF_B, en, 4u32, a0)
+                let d0 = port_guest_mem.GuestMemSys.rd_u64(sc.0)
+                if r0 is .Some(r0_u) && wmf_i32_lo(r0_u) >= 0i32 && d0 != 0u64 {
+                    d0
+                } else {
+                    return .Err(win32_mf_b.MF_E_NO_AUDIO_PLAYBACK_DEVICE)
+                }
+            }
+        }
+    }
+    defer wmf_com_release(sh, WMF_BAND_MF_B, dev)
+    let .Some(ep_id) = wmf_mm_device_id(sh, WMF_BAND_MF_B, dev) else {
+        return .Err(win32_mf_b.MF_E_NO_AUDIO_PLAYBACK_DEVICE)
+    }
+    let .Some((ch, sr, bits, ba, wf)) = wmf_mm_read_mix_format(sh, WMF_BAND_MF_B, dev) else {
+        return .Err(win32_mf_b.MF_E_NO_AUDIO_PLAYBACK_DEVICE)
+    }
+    .Ok(win32_mf_b.AudioEndpointInfo {
+        endpoint_id: move ep_id
+        channels: ch
+        sample_rate: sr
+        bits_per_sample: bits
+        block_align: ba
+        extensible_wf_bytes: move wf
+    })
+}
+
+priv fn wmf_ac_get_service(
+    sh: std.sync.Shared<port_wave_abi.ShardPkgTable>,
+    ac_va: u64,
+    iid: [u8; 16],
+) -> u64 needs { port_guest_mem.GuestMemSys, port_wave_abi.WaveHostSys } {
+    let .Some(sc) = wmf_alloc_scratch(32u64) else { return 0u64 }
+    defer wmf_free_scratch(sc)
+    wmf_stage_guid(sc.0, iid)
+    port_guest_mem.GuestMemSys.wr_u64(sc.0 + 16u64, 0u64)
+    let a: [u64; 2] = [sc.0, sc.0 + 16u64]
+    let .Some(r0) = wmf_call_com_slot(sh, WMF_BAND_MF_B, ac_va, 14u32, a) else { return 0u64 }
+    if wmf_i32_lo(r0) < 0i32 { 0u64 } else { port_guest_mem.GuestMemSys.rd_u64(sc.0 + 16u64) }
+}
+
+priv fn wmf_audio_client_open(
+    sh: std.sync.Shared<port_wave_abi.ShardPkgTable>,
+    endpoint_id: str,
+    stream_flags: u32,
+    has_category: bool,
+    category: u32,
+    has_session: bool,
+    session_id: port_bytes.Guid,
+    wf_bytes: [u8],
+) -> Result<win32_mf_b.AudioClientInfo, i32> needs {
+    port_guest_mem.GuestMemSys, port_wave_abi.WaveHostSys,
+} {
+    if endpoint_id.is_empty() || wf_bytes.len() < 18u64 { return .Err(WMF_E_INVALIDARG) }
+    let ch = std.bytes.load_u16_le(wf_bytes, 2u64)
+    let ba = std.bytes.load_u16_le(wf_bytes, 12u64)
+    let bits = std.bytes.load_u16_le(wf_bytes, 14u64)
+    if ch == 0u16 || ba == 0u16 { return .Err(WMF_E_INVALIDARG) }
+    let .Some(en) = wmf_open_mm_enumerator(sh, WMF_BAND_MF_B) else {
+        return .Err(win32_mf_b.MF_E_NO_AUDIO_PLAYBACK_DEVICE)
+    }
+    defer wmf_com_release(sh, WMF_BAND_MF_B, en)
+    let dev = wmf_mm_get_device_by_id(sh, WMF_BAND_MF_B, en, endpoint_id)?
+    defer wmf_com_release(sh, WMF_BAND_MF_B, dev)
+    let ac = wmf_mm_activate_client(sh, WMF_BAND_MF_B, dev)?
+    let .Some(sc) = wmf_alloc_scratch(wf_bytes.len() + 96u64) else {
+        wmf_com_release(sh, WMF_BAND_MF_B, ac)
+        return .Err(WMF_E_OUTOFMEMORY)
+    }
+    defer wmf_free_scratch(sc)
+    if has_category {
+        // AudioClientProperties { cbSize=16, bIsOffload=0, eCategory, Options=0 }
+        port_guest_mem.GuestMemSys.wr_u32(sc.0, 16u32)
+        port_guest_mem.GuestMemSys.wr_u32(sc.0 + 4u64, 0u32)
+        port_guest_mem.GuestMemSys.wr_u32(sc.0 + 8u64, category)
+        port_guest_mem.GuestMemSys.wr_u32(sc.0 + 12u64, 0u32)
+        let pa: [u64; 1] = [sc.0]
+        let _ = wmf_call_com_slot(sh, WMF_BAND_MF_B, ac, 16u32, pa)
+    }
+    let sess_va: u64 = if has_session {
+        wmf_stage_guid(sc.0 + 16u64, wmf_pb_bytes(session_id))
+        sc.0 + 16u64
+    } else {
+        0u64
+    }
+    let wf_va = sc.0 + 48u64
+    port_guest_mem.GuestMemSys.write_from(wf_va, wf_bytes, wf_bytes.len())
+    let ia: [u64; 6] = [0u64, stream_flags.to_u64(), 1_000_000u64, 0u64, wf_va, sess_va]
+    let .Some(ir) = wmf_call_com_slot(sh, WMF_BAND_MF_B, ac, 3u32, ia) else {
+        wmf_com_release(sh, WMF_BAND_MF_B, ac)
+        return .Err(WMF_E_NOTIMPL)
+    }
+    let ihr = wmf_i32_lo(ir)
+    if ihr < 0i32 {
+        wmf_com_release(sh, WMF_BAND_MF_B, ac)
+        return .Err(ihr)
+    }
+    port_guest_mem.GuestMemSys.wr_u32(sc.0 + 32u64, 0u32)
+    let ba_a: [u64; 1] = [sc.0 + 32u64]
+    let cap_frames = match wmf_call_com_slot(sh, WMF_BAND_MF_B, ac, 4u32, ba_a) {
+        .Some(r0) if wmf_i32_lo(r0) >= 0i32 => port_guest_mem.GuestMemSys.rd_u32(sc.0 + 32u64)
+        _ => { wmf_com_release(sh, WMF_BAND_MF_B, ac); return .Err(WMF_E_FAIL) }
+    }
+    let iid_rc = wmf_guid_bytes_parts(
+        0xF294_ACFCu32, 0x3146u16, 0x4483u16,
+        [0xA7u8, 0xBFu8, 0xADu8, 0xDCu8, 0xA7u8, 0xC2u8, 0x60u8, 0xE2u8],
+    )
+    let iid_clk = wmf_guid_bytes_parts(
+        0xCD63_314Fu32, 0x3FBAu16, 0x4A1Bu16,
+        [0x81u8, 0x2Cu8, 0xEFu8, 0x96u8, 0x35u8, 0x87u8, 0x28u8, 0xE7u8],
+    )
+    let rc_va = wmf_ac_get_service(sh, ac, iid_rc)
+    let clk_va = wmf_ac_get_service(sh, ac, iid_clk)
+    if rc_va == 0u64 || clk_va == 0u64 {
+        wmf_com_release(sh, WMF_BAND_MF_B, clk_va)
+        wmf_com_release(sh, WMF_BAND_MF_B, rc_va)
+        wmf_com_release(sh, WMF_BAND_MF_B, ac)
+        return .Err(WMF_E_FAIL)
+    }
+    port_guest_mem.GuestMemSys.wr_u64(sc.0 + 40u64, 0u64)
+    let fa: [u64; 1] = [sc.0 + 40u64]
+    let freq = match wmf_call_com_slot(sh, WMF_BAND_MF_B, clk_va, 3u32, fa) {
+        .Some(r0) if wmf_i32_lo(r0) >= 0i32 => port_guest_mem.GuestMemSys.rd_u64(sc.0 + 40u64)
+        _ => 0u64
+    }
+    if freq == 0u64 {
+        wmf_com_release(sh, WMF_BAND_MF_B, clk_va)
+        wmf_com_release(sh, WMF_BAND_MF_B, rc_va)
+        wmf_com_release(sh, WMF_BAND_MF_B, ac)
+        return .Err(WMF_E_FAIL)
+    }
+    let iid_vol = wmf_guid_bytes_parts(
+        0x87CE_5498u32, 0x68D6u16, 0x44E5u16,
+        [0x92u8, 0x15u8, 0x6Du8, 0xA4u8, 0x7Eu8, 0xF8u8, 0x83u8, 0xD8u8],
+    )
+    let iid_svol = wmf_guid_bytes_parts(
+        0x9301_4887u32, 0x242Du16, 0x4068u16,
+        [0x8Au8, 0x15u8, 0xCFu8, 0x5Eu8, 0x93u8, 0xB9u8, 0x0Fu8, 0xE3u8],
+    )
+    let iid_pol = wmf_guid_bytes_parts(
+        0xF4B1_A599u32, 0x7266u16, 0x4319u16,
+        [0xA8u8, 0xCAu8, 0xE7u8, 0x0Au8, 0xCBu8, 0x11u8, 0xE8u8, 0xCDu8],
+    )
+    let vol_va = wmf_ac_get_service(sh, ac, iid_vol)
+    let ch_va = wmf_ac_get_service(sh, ac, iid_svol)
+    let pol_va = wmf_ac_get_service(sh, ac, iid_pol)
+    let h = wmf_next_seq()
+    let fmt_bits = ch.to_u64() | (bits.to_u64() << 16u32) | (ba.to_u64() << 32u32)
+    let _ = wmf_shared_reg(WMF_KIND_AUDIO_CLIENT, h, ac, fmt_bits)
+    let _ = wmf_shared_reg(WMF_KIND_AUDIO_RENDER, h, rc_va, clk_va)
+    .Ok(win32_mf_b.AudioClientInfo {
+        handle: h
+        capacity_frames: cap_frames
+        clock_frequency: freq
+        volume_va: vol_va
+        channels_va: ch_va
+        policy_va: pol_va
+    })
+}
+
+priv fn wmf_audio_client_start(
+    sh: std.sync.Shared<port_wave_abi.ShardPkgTable>,
+    handle: u64,
+) -> i32 needs { port_guest_mem.GuestMemSys, port_wave_abi.WaveHostSys } {
+    let .Some((ac, _)) = wmf_shared_lookup(WMF_KIND_AUDIO_CLIENT, handle) else { return WMF_E_INVALIDARG }
+    let empty: [u64; 0] = []
+    match wmf_call_com_slot(sh, WMF_BAND_MF_B, ac, 10u32, empty) {
+        .Some(r0) => wmf_i32_lo(r0)
+        .None => WMF_E_FAIL
+    }
+}
+
+priv fn wmf_audio_client_stop(
+    sh: std.sync.Shared<port_wave_abi.ShardPkgTable>,
+    handle: u64,
+    reset: bool,
+) -> i32 needs { port_guest_mem.GuestMemSys, port_wave_abi.WaveHostSys } {
+    let .Some((ac, _)) = wmf_shared_lookup(WMF_KIND_AUDIO_CLIENT, handle) else { return WMF_E_INVALIDARG }
+    let empty: [u64; 0] = []
+    let .Some(r0) = wmf_call_com_slot(sh, WMF_BAND_MF_B, ac, 11u32, empty) else { return WMF_E_FAIL }
+    let hr = wmf_i32_lo(r0)
+    if hr >= 0i32 && reset {
+        if wmf_call_com_slot(sh, WMF_BAND_MF_B, ac, 12u32, empty) is .Some(rr) {
+            return wmf_i32_lo(rr)
+        }
+        return WMF_E_FAIL
+    }
+    hr
+}
+
+priv fn wmf_audio_client_position(
+    sh: std.sync.Shared<port_wave_abi.ShardPkgTable>,
+    handle: u64,
+) -> Result<(u64, i64), i32> needs { port_guest_mem.GuestMemSys, port_wave_abi.WaveHostSys } {
+    let .Some((_, clk_va)) = wmf_shared_lookup(WMF_KIND_AUDIO_RENDER, handle) else {
+        return .Err(WMF_E_INVALIDARG)
+    }
+    if clk_va == 0u64 { return .Err(WMF_E_INVALIDARG) }
+    let .Some(sc) = wmf_alloc_scratch(32u64) else { return .Err(WMF_E_OUTOFMEMORY) }
+    defer wmf_free_scratch(sc)
+    port_guest_mem.GuestMemSys.wr_u64(sc.0, 0u64)
+    port_guest_mem.GuestMemSys.wr_u64(sc.0 + 8u64, 0u64)
+    let a: [u64; 2] = [sc.0, sc.0 + 8u64]
+    let .Some(r0) = wmf_call_com_slot(sh, WMF_BAND_MF_B, clk_va, 4u32, a) else { return .Err(WMF_E_FAIL) }
+    let hr = wmf_i32_lo(r0)
+    if hr < 0i32 { return .Err(hr) }
+    .Ok((port_guest_mem.GuestMemSys.rd_u64(sc.0), port_guest_mem.GuestMemSys.rd_u64(sc.0 + 8u64).cast_signed()))
+}
+
+priv fn wmf_audio_client_padding(
+    sh: std.sync.Shared<port_wave_abi.ShardPkgTable>,
+    handle: u64,
+) -> Result<u32, i32> needs { port_guest_mem.GuestMemSys, port_wave_abi.WaveHostSys } {
+    let .Some((ac, _)) = wmf_shared_lookup(WMF_KIND_AUDIO_CLIENT, handle) else {
+        return .Err(WMF_E_INVALIDARG)
+    }
+    let .Some(sc) = wmf_alloc_scratch(16u64) else { return .Err(WMF_E_OUTOFMEMORY) }
+    defer wmf_free_scratch(sc)
+    port_guest_mem.GuestMemSys.wr_u32(sc.0, 0u32)
+    let a: [u64; 1] = [sc.0]
+    let .Some(r0) = wmf_call_com_slot(sh, WMF_BAND_MF_B, ac, 6u32, a) else { return .Err(WMF_E_FAIL) }
+    let hr = wmf_i32_lo(r0)
+    if hr < 0i32 { .Err(hr) } else { .Ok(port_guest_mem.GuestMemSys.rd_u32(sc.0)) }
+}
+
+priv fn wmf_audio_client_submit_f32(
+    sh: std.sync.Shared<port_wave_abi.ShardPkgTable>,
+    handle: u64,
+    data: [u8],
+) -> i32 needs { port_guest_mem.GuestMemSys, port_wave_abi.WaveHostSys } {
+    if data.is_empty() { return win32_abi_core.S_OK }
+    let .Some((_, fmt_bits)) = wmf_shared_lookup(WMF_KIND_AUDIO_CLIENT, handle) else {
+        return WMF_E_INVALIDARG
+    }
+    let .Some((rc_va, _)) = wmf_shared_lookup(WMF_KIND_AUDIO_RENDER, handle) else {
+        return WMF_E_INVALIDARG
+    }
+    let ba = (fmt_bits >> 32u32) & 0xFFFFu64
+    if ba == 0u64 || (data.len() % ba) != 0u64 { return WMF_E_INVALIDARG }
+    let frames = data.len() / ba
+    if frames == 0u64 || frames > std.u32.MAX.to_u64() { return WMF_E_INVALIDARG }
+    let .Some(sc) = wmf_alloc_scratch(16u64) else { return WMF_E_OUTOFMEMORY }
+    defer wmf_free_scratch(sc)
+    port_guest_mem.GuestMemSys.wr_u64(sc.0, 0u64)
+    let ga: [u64; 2] = [frames, sc.0]
+    let .Some(gr) = wmf_call_com_slot(sh, WMF_BAND_MF_B, rc_va, 3u32, ga) else { return WMF_E_FAIL }
+    let ghr = wmf_i32_lo(gr)
+    if ghr < 0i32 { return ghr }
+    let dst = port_guest_mem.GuestMemSys.rd_u64(sc.0)
+    if dst == 0u64 || !wmf_write_guest_from(dst, data) {
+        let ra0: [u64; 2] = [0u64, 0u64]
+        let _ = wmf_call_com_slot(sh, WMF_BAND_MF_B, rc_va, 4u32, ra0)
+        return WMF_E_FAIL
+    }
+    let ra: [u64; 2] = [frames, 0u64]
+    match wmf_call_com_slot(sh, WMF_BAND_MF_B, rc_va, 4u32, ra) {
+        .Some(rr) => wmf_i32_lo(rr)
+        .None => WMF_E_FAIL
+    }
+}
+
+priv fn wmf_audio_client_close(
+    sh: std.sync.Shared<port_wave_abi.ShardPkgTable>,
+    handle: u64,
+) needs { port_guest_mem.GuestMemSys, port_wave_abi.WaveHostSys } {
+    if handle == 0u64 { return }
+    if wmf_shared_remove(WMF_KIND_AUDIO_RENDER, handle) is .Some((rc_va, clk_va)) {
+        wmf_com_release(sh, WMF_BAND_MF_B, clk_va)
+        wmf_com_release(sh, WMF_BAND_MF_B, rc_va)
+    }
+    if wmf_shared_remove(WMF_KIND_AUDIO_CLIENT, handle) is .Some((ac_va, _)) {
+        wmf_com_release(sh, WMF_BAND_MF_B, ac_va)
+    }
+}

@@ -114,14 +114,20 @@ priv layer WaveMfplatCoreHost(
     fn sys_free_string(bstr: u64) -> bool { wmf_bstr_free(bstr) }
 
     fn is_platform_active() -> bool { wmf_is_platform_active(sh, WMF_BAND_MFPLAT_CORE) }
-    fn platform_version() -> Option<u32> { .None }
+    fn platform_version() -> Option<u32> { wmf_platform_version() }
     fn system_time_100ns() -> Option<i64> { wmf_mf_system_time(sh, WMF_BAND_MFPLAT_CORE) }
     fn now_filetime_100ns() -> Option<u64> { wmf_now_filetime() }
     fn current_thread_id() -> u64 { wmf_tid().to_u64() }
-    fn is_queue_thread(_queue_id: u32) -> Option<bool> { .None }
-    fn block_queue_thread() -> win32_mfplat_core.HostHrResult { .Unavailable }
-    fn unblock_queue_thread() -> win32_mfplat_core.HostHrResult { .Unavailable }
-    fn work_queue_exists(_queue_id: u32) -> Option<bool> { .None }
+    fn is_queue_thread(queue_id: u32) -> Option<bool> { wmf_is_queue_thread(queue_id) }
+    fn block_queue_thread() -> win32_mfplat_core.HostHrResult {
+        let empty: [u64; 0] = []
+        wmf_mf_simple_hr(23u64, empty)
+    }
+    fn unblock_queue_thread() -> win32_mfplat_core.HostHrResult {
+        let empty: [u64; 0] = []
+        wmf_mf_simple_hr(31u64, empty)
+    }
+    fn work_queue_exists(queue_id: u32) -> Option<bool> { wmf_work_queue_exists(queue_id) }
     fn alloc_work_queue(kind: u32) -> win32_mfplat_core.HostHrU32Result {
         let .Some(sc) = wmf_alloc_scratch(32u64) else {
             return .Handled { hr: WMF_E_OUTOFMEMORY, val: 0u32 }
@@ -142,14 +148,15 @@ priv layer WaveMfplatCoreHost(
         let a: [u64; 1] = [queue_id.to_u64()]
         wmf_pc_hr(wmf_export_hr(sh, WMF_BAND_MFPLAT_CORE, "mfplat.dll", "MFUnlockWorkQueue", a))
     }
-    // Owned by slot `0x37` itself: stay `.Unavailable` to avoid self-reentrancy.
-    fn put_work_item_ex2(_queue_id: u32, _priority: i32, _result_va: u64) -> win32_mfplat_core.HostHrResult {
-        .Unavailable
+    fn put_work_item_ex2(queue_id: u32, priority: i32, result_va: u64) -> win32_mfplat_core.HostHrResult {
+        wmf_put_work_item_ex2(sh, queue_id, priority, result_va)
     }
-    fn schedule_work_item_ex(_result_va: u64, _timeout_ms: i64) -> win32_mfplat_core.HostHrPtrResult {
-        .Unavailable
+    fn schedule_work_item_ex(result_va: u64, timeout_ms: i64) -> win32_mfplat_core.HostHrPtrResult {
+        wmf_schedule_work_item_ex(sh, result_va, timeout_ms)
     }
-    fn invoke_callback(_result_va: u64) -> win32_mfplat_core.HostHrResult { .Unavailable }
+    fn invoke_callback(result_va: u64) -> win32_mfplat_core.HostHrResult {
+        wmf_invoke_callback(sh, result_va)
+    }
     fn put_waiting_work_item(event_handle: u64, priority: i32, result_va: u64) -> Result<u64, i32> {
         let a: [u64; 3] = [event_handle, wmf_i32_u64(priority), result_va]
         match wmf_export_hr_ptr(sh, WMF_BAND_MFPLAT_CORE, "mfplat.dll", "MFPutWaitingWorkItem", a) {
@@ -161,10 +168,10 @@ priv layer WaveMfplatCoreHost(
         let a: [u64; 1] = [key]
         wmf_export_hr(sh, WMF_BAND_MFPLAT_CORE, "mfplat.dll", "MFCancelWorkItem", a) ?? -0x3FF2_C941i32
     }
-    fn bind_completion_tap(_file_handle: u64, _queue_id: u32) -> Result<u64, u32> {
-        .Err(win32_abi_core.ERROR_NOT_SUPPORTED)
+    fn bind_completion_tap(file_handle: u64, queue_id: u32) -> Result<u64, u32> {
+        wmf_bind_completion_tap(file_handle, queue_id)
     }
-    fn unbind_completion_tap(_tap_id: u64) {}
+    fn unbind_completion_tap(tap_id: u64) { wmf_unbind_completion_tap(tap_id) }
 
     fn event_create_auto() -> Option<u64> {
         let a: [u64; 4] = [0u64, 0u64, 0u64, 0u64]
@@ -358,7 +365,9 @@ priv layer WaveMfplatCoreHost(
         let a: [u64; 1] = [sc.0]
         wmf_pc_hp(wmf_export_hr_ptr(sh, WMF_BAND_MFPLAT_CORE, "propsys.dll", "PSCreateMemoryPropertyStore", a))
     }
-    fn create_external_tracked_sample() -> win32_mfplat_core.HostHrPtrResult { .Unavailable }
+    fn create_external_tracked_sample() -> win32_mfplat_core.HostHrPtrResult {
+        wmf_create_external_tracked_sample(sh)
+    }
     fn stream_over_ras(unk_va: u64) -> Result<u64, i32> {
         let .Some(sc) = wmf_alloc_scratch(32u64) else { return .Err(WMF_E_OUTOFMEMORY) }
         defer wmf_free_scratch(sc)
@@ -431,14 +440,16 @@ priv layer WaveMfplatCoreHost(
         let n = std.num.min(port_guest_mem.GuestMemSys.rd_u32(cch_va).to_u64(), out_cch)
         .Some(.Ok(wmf_read_scratch_u16s(out_va, n)))
     }
-    fn register_local_scheme_handler(_scheme: str, _activate_va: u64) -> win32_mfplat_core.HostHrResult {
-        .Unavailable
+    fn register_local_scheme_handler(scheme: str, activate_va: u64) -> win32_mfplat_core.HostHrResult {
+        wmf_register_local_scheme_handler(sh, scheme, activate_va)
     }
     fn register_local_byte_stream_handler(
-        _ext: Option<str>,
-        _mime: Option<str>,
-        _activate_va: u64,
-    ) -> win32_mfplat_core.HostHrResult { .Unavailable }
+        ext: Option<str>,
+        mime: Option<str>,
+        activate_va: u64,
+    ) -> win32_mfplat_core.HostHrResult {
+        wmf_register_local_byte_stream_handler(sh, ext, mime, activate_va)
+    }
 }
 
 // ---------------------------------------------------------------------------
@@ -579,7 +590,9 @@ priv layer WaveMfplatBHost(
         wmf_export_hr_ptr(sh, WMF_BAND_MFPLAT_B, "evr.dll", "MFCreateVideoSampleFromSurface", a)
             ?? (WMF_E_NOTIMPL, 0u64)
     }
-    fn evr_attach_sample_lease(_sample_va: u64, _lease_id: u64) -> bool { false }
+    fn evr_attach_sample_lease(sample_va: u64, lease_id: u64) -> bool {
+        wmf_evr_attach_sample_lease(sample_va, lease_id)
+    }
 
     fn active_generation() -> Option<u64> {
         let (gen, cnt, _, _) = wmf_rtwq_read_plat()?
@@ -737,20 +750,20 @@ priv layer WaveMfplatBHost(
         wmf_i32_lo(wmf_fwd_r0(port_wave_abi.WAVE_OP_WS2_SOCKET_OP, 4u64, a) ?? std.u64.MAX)
     }
     fn submit_socket_op(
-        _op_id: u64,
-        _sock: u64,
+        op_id: u64,
+        sock: u64,
         _protocol: i32,
         _flags: u32,
-        _kind: win32_mfplat_b.SocketOpKind,
+        kind: win32_mfplat_b.SocketOpKind,
         _payload: [u8],
-        _remote: [u8],
+        remote: [u8],
         _recv_buf_va: u64,
         _recv_len: u32,
         _remote_out_va: u64,
-        _generation: u64,
-    ) -> i32 { WMF_E_NOTIMPL }
-    fn submit_accept_op(_op_id: u64, _listen_sock: u64, _family: u16, _generation: u64) -> i32 {
-        WMF_E_NOTIMPL
+        generation: u64,
+    ) -> i32 { wmf_submit_socket_op(op_id, sock, kind, remote, generation) }
+    fn submit_accept_op(op_id: u64, listen_sock: u64, family: u16, generation: u64) -> i32 {
+        wmf_submit_accept_op(op_id, listen_sock, family, generation)
     }
 }
 
@@ -821,16 +834,12 @@ priv layer WaveMfreadwriteExtHost(
         wmf_rw_com(wmf_export_hr_ptr(sh, WMF_BAND_MFREADWRITE_EXT, "mfplat.dll", "MFCreateAlignedMemoryBuffer", a))
     }
     fn writer_encoder(
-        _input_mt_va: u64,
-        _target_mt_va: u64,
-        _major: port_bytes.Guid,
-        _params_va: u64,
+        input_mt_va: u64,
+        target_mt_va: u64,
+        major: port_bytes.Guid,
+        params_va: u64,
     ) -> win32_mfreadwrite_ext.HostEncoderMftResult {
-        win32_mfreadwrite_ext.HostEncoderMftResult {
-            hr: win32_mfreadwrite_ext.MF_E_TOPO_CODEC_NOT_FOUND
-            ptr: 0u64
-            category: port_bytes.Guid.nil()
-        }
+        wmf_writer_encoder(sh, input_mt_va, target_mt_va, major, params_va)
     }
     fn create_resampler_mft() -> win32_mfreadwrite_ext.HostComResult {
         let .Some(sc) = wmf_alloc_scratch(96u64) else {
@@ -883,7 +892,7 @@ priv layer WaveMfreadwriteExtHost(
         }
     }
     fn prop_variant_clear(pv_va: u64) -> i32 { wmf_prop_variant_clear(pv_va) ?? WMF_E_NOTIMPL }
-    fn wait_finalize(_writer_va: u64) -> Option<i32> { .None }
+    fn wait_finalize(writer_va: u64) -> Option<i32> { wmf_wait_finalize(sh, writer_va) }
 
     fn file_open_output(win_path: str) -> win32_mfreadwrite_ext.HostHandleResult {
         match wmf_file_open(
@@ -927,55 +936,46 @@ priv layer WaveMfreadwriteExtHost(
     }
     fn file_close(handle: u64) { wmf_file_close(handle) }
 
-    // No WaveHost v2 VideoToolbox / AudioToolbox encoder opcodes exist.
     fn video_encoder_open(
-        _c: win32_mfreadwrite_ext.VideoCodec,
-        _f: win32_mfreadwrite_ext.VideoInputFormat,
-        _w: u32,
-        _h: u32,
-        _fn_: u32,
-        _fd: u32,
-        _br: u32,
+        codec: win32_mfreadwrite_ext.VideoCodec,
+        input_fmt: win32_mfreadwrite_ext.VideoInputFormat,
+        width: u32,
+        height: u32,
+        fps_num: u32,
+        fps_den: u32,
+        avg_bitrate: u32,
     ) -> win32_mfreadwrite_ext.HostHandleResult {
-        win32_mfreadwrite_ext.HostHandleResult {
-            hr: win32_mfreadwrite_ext.MF_E_TOPO_CODEC_NOT_FOUND
-            handle: 0u64
-        }
+        wmf_vid_enc_open(codec, input_fmt, width, height, fps_num, fps_den, avg_bitrate)
     }
     fn video_encoder_encode(
-        _h: u64,
-        _s: [u8],
-        _hs: bool,
-        _ss: i32,
-        _pts: i64,
-        _dur: i64,
+        handle: u64,
+        src: [u8],
+        has_stride: bool,
+        src_stride: i32,
+        pts_100ns: i64,
+        dur_100ns: i64,
     ) -> win32_mfreadwrite_ext.HostEncodeResult {
-        win32_mfreadwrite_ext.HostEncodeResult { hr: WMF_E_FAIL, packets: [] }
+        wmf_vid_enc_encode(handle, src, has_stride, src_stride, pts_100ns, dur_100ns)
     }
-    fn video_encoder_flush(_h: u64) -> win32_mfreadwrite_ext.HostEncodeResult {
-        win32_mfreadwrite_ext.HostEncodeResult { hr: WMF_E_FAIL, packets: [] }
+    fn video_encoder_flush(handle: u64) -> win32_mfreadwrite_ext.HostEncodeResult {
+        wmf_vid_enc_flush(handle)
     }
-    fn video_encoder_discard(_h: u64) -> i32 { WMF_E_FAIL }
-    fn video_encoder_codec_config(_h: u64) -> Option<Vec<u8>> { .None }
-    fn video_encoder_close(_h: u64) {}
+    fn video_encoder_discard(handle: u64) -> i32 { wmf_vid_enc_hr_op(36u64, handle) }
+    fn video_encoder_codec_config(handle: u64) -> Option<Vec<u8>> { wmf_vid_enc_config(handle) }
+    fn video_encoder_close(handle: u64) { let _ = wmf_vid_enc_hr_op(29u64, handle) }
 
     fn audio_encoder_open(
-        _sr: u32,
-        _ch: u16,
-        _bits: u16,
-        _fl: bool,
-        _br: u32,
+        sample_rate: u32,
+        channels: u16,
+        bits_per_sample: u16,
+        is_float: bool,
+        avg_bitrate: u32,
     ) -> win32_mfreadwrite_ext.HostAudioEncOpenResult {
-        win32_mfreadwrite_ext.HostAudioEncOpenResult {
-            hr: win32_mfreadwrite_ext.MF_E_TOPO_CODEC_NOT_FOUND
-            handle: 0u64
-            leading_prime_frames: 0u32
-            audio_specific_config: []
-        }
+        wmf_aud_enc_open(sample_rate, channels, bits_per_sample, is_float, avg_bitrate)
     }
-    fn audio_encoder_encode(_h: u64, _pcm: [u8], _eof: bool) -> win32_mfreadwrite_ext.HostEncodeResult {
-        win32_mfreadwrite_ext.HostEncodeResult { hr: WMF_E_FAIL, packets: [] }
+    fn audio_encoder_encode(handle: u64, pcm: [u8], eof: bool) -> win32_mfreadwrite_ext.HostEncodeResult {
+        wmf_aud_enc_encode(handle, pcm, eof)
     }
-    fn audio_encoder_reset(_h: u64) -> i32 { WMF_E_FAIL }
-    fn audio_encoder_close(_h: u64) {}
+    fn audio_encoder_reset(handle: u64) -> i32 { wmf_vid_enc_hr_op(43u64, handle) }
+    fn audio_encoder_close(handle: u64) { let _ = wmf_vid_enc_hr_op(44u64, handle) }
 }

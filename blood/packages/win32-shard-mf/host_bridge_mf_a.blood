@@ -62,19 +62,21 @@ priv layer WaveMfCoreHost(
         wmf_core_hp(wmf_export_hr_ptr(sh, WMF_BAND_MF_CORE, "propsys.dll", "PSCreateMemoryPropertyStore", a))
     }
     fn create_compressed_audio_sink(
-        _kind: win32_mf_core.AudioSinkKind,
-        _stream_va: u64,
-        _audio_type_va: u64,
-    ) -> win32_mf_core.HostI32PtrResult { .Unavailable }
-    fn create_asf_streaming_media_sink(_stream_va: u64) -> win32_mf_core.HostI32PtrResult {
-        .Unavailable
+        kind: win32_mf_core.AudioSinkKind,
+        stream_va: u64,
+        audio_type_va: u64,
+    ) -> win32_mf_core.HostI32PtrResult {
+        wmf_create_compressed_audio_sink(kind, stream_va, audio_type_va)
+    }
+    fn create_asf_streaming_media_sink(stream_va: u64) -> win32_mf_core.HostI32PtrResult {
+        wmf_create_asf_streaming_media_sink(stream_va)
     }
     fn create_asf_byte_stream_handler() -> win32_mf_core.HostI32PtrResult {
         let empty: [u64; 0] = []
         wmf_core_hp(wmf_export_hr_ptr(sh, WMF_BAND_MF_CORE, "mfasfsrcsnk.dll", "MFCreateASFByteStreamHandler", empty))
     }
-    fn create_index_byte_stream(_parent_va: u64, _offset: u64) -> win32_mf_core.HostI32PtrResult {
-        .Unavailable
+    fn create_index_byte_stream(parent_va: u64, offset: u64) -> win32_mf_core.HostI32PtrResult {
+        wmf_create_index_byte_stream(sh, parent_va, offset)
     }
 
     fn mf_create_attributes(initial_size: u32) -> win32_mf_core.HostI32PtrResult {
@@ -217,8 +219,12 @@ priv layer WaveMfCoreHost(
     }
     fn is_external_own_com_object(obj_va: u64) -> bool { wmf_is_external_own_com(sh, WMF_BAND_MF_CORE, obj_va) }
 
-    fn enumerate_capture_endpoints() -> Vec<win32_mf_core.HostCaptureEndpoint> { [] }
-    fn open_capture_client(_endpoint_id: str) -> win32_mf_core.HostI32PtrResult { .Unavailable }
+    fn enumerate_capture_endpoints() -> Vec<win32_mf_core.HostCaptureEndpoint> {
+        wmf_enumerate_capture_endpoints(sh)
+    }
+    fn open_capture_client(endpoint_id: str) -> win32_mf_core.HostI32PtrResult {
+        wmf_open_capture_client(sh, endpoint_id)
+    }
 
     fn is_offline() -> bool { wmf_is_offline() }
     fn http_fetch_loopback(req: win32_mf_core.HostHttpRequest) -> win32_mf_core.HostHttpResult {
@@ -272,10 +278,12 @@ priv layer WaveMfBHost(
         match wmf_cotask_alloc(bytes) { .Some(p) => .Handled(p), .None => .Unavailable }
     }
     fn co_task_mem_free(ptr: u64) -> bool { wmf_cotask_free(ptr) }
-    fn span_generation(_addr: u64, _len: u64) -> u64 { 0u64 }
+    fn span_generation(addr: u64, len: u64) -> u64 { wmf_span_gen(addr, len) }
 
     fn system_time_100ns() -> Option<i64> { wmf_mf_system_time(sh, WMF_BAND_MF_B) }
-    fn notify_work_ready(_kind: win32_mf_b.WorkKind, _owner_id: u64) {}
+    fn notify_work_ready(kind: win32_mf_b.WorkKind, owner_id: u64) {
+        wmf_notify_work_ready(kind, owner_id)
+    }
 
     fn co_create_instance(
         clsid: port_bytes.Guid,
@@ -526,24 +534,31 @@ priv layer WaveMfBHost(
     }
     fn block_file_close(handle: u64) { wmf_file_close(handle) }
 
-    fn audio_select_endpoint(_requested_id: Option<str>) -> Result<win32_mf_b.AudioEndpointInfo, i32> {
-        .Err(win32_mf_b.MF_E_NO_AUDIO_PLAYBACK_DEVICE)
+    fn audio_select_endpoint(requested_id: Option<str>) -> Result<win32_mf_b.AudioEndpointInfo, i32> {
+        wmf_audio_select_endpoint(sh, requested_id)
     }
     fn audio_client_open(
-        _endpoint_id: str,
-        _stream_flags: u32,
-        _has_category: bool,
-        _category: u32,
-        _has_session: bool,
-        _session_id: port_bytes.Guid,
-        _extensible_wf_bytes: [u8],
+        endpoint_id: str,
+        stream_flags: u32,
+        has_category: bool,
+        category: u32,
+        has_session: bool,
+        session_id: port_bytes.Guid,
+        extensible_wf_bytes: [u8],
     ) -> Result<win32_mf_b.AudioClientInfo, i32> {
-        .Err(win32_mf_b.E_NOTIMPL)
+        wmf_audio_client_open(
+            sh, endpoint_id, stream_flags, has_category, category,
+            has_session, session_id, extensible_wf_bytes,
+        )
     }
-    fn audio_client_start(_handle: u64) -> i32 { win32_mf_b.E_NOTIMPL }
-    fn audio_client_stop(_handle: u64, _reset: bool) -> i32 { win32_mf_b.E_NOTIMPL }
-    fn audio_client_position(_handle: u64) -> Result<(u64, i64), i32> { .Err(win32_mf_b.E_NOTIMPL) }
-    fn audio_client_padding(_handle: u64) -> Result<u32, i32> { .Err(win32_mf_b.E_NOTIMPL) }
-    fn audio_client_submit_f32(_handle: u64, _data: [u8]) -> i32 { win32_mf_b.E_NOTIMPL }
-    fn audio_client_close(_handle: u64) {}
+    fn audio_client_start(handle: u64) -> i32 { wmf_audio_client_start(sh, handle) }
+    fn audio_client_stop(handle: u64, reset: bool) -> i32 { wmf_audio_client_stop(sh, handle, reset) }
+    fn audio_client_position(handle: u64) -> Result<(u64, i64), i32> {
+        wmf_audio_client_position(sh, handle)
+    }
+    fn audio_client_padding(handle: u64) -> Result<u32, i32> { wmf_audio_client_padding(sh, handle) }
+    fn audio_client_submit_f32(handle: u64, data: [u8]) -> i32 {
+        wmf_audio_client_submit_f32(sh, handle, data)
+    }
+    fn audio_client_close(handle: u64) { wmf_audio_client_close(sh, handle) }
 }
