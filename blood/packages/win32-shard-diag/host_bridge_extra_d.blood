@@ -1,0 +1,853 @@
+// SPDX-License-Identifier: MIT OR Apache-2.0
+/// Wave 1 `W1-C` `WaveHost` v2 helpers for `win32_shard_diag`:
+/// - `SetupApiCoreHost` (`0x0F`): driver-scope query/update, device IDs,
+///   driver registry text, device installer presence, and guest `.HW` params.
+/// - `SetupApiBHost` (`0x10`): HID warmup, HID file-handle `devinst` resolution,
+///   and MS-CAB member extraction (`NONE` and single-block `MSZIP` via `0x1505`).
+/// - `PdhPerfExtHost` (`0x89`): periodic `PdhCollectQueryDataEx` worker thread
+///   backed by an immutable W^X `PAGE_EXECUTE_READ` guest thunk and duplicated
+///   event handles (zero deadlock on `stop_query_timer` while `0x89` is leased).
+///
+/// Reserved `0x1701..0x1703` shared-handle `kind` IDs (`0x0F10..=0x0F7F`):
+/// only `0x0F10..=0x0F13` are used here.
+namespace win32_shard_diag
+
+priv const WD_KIND_SETUP_DEVINFO: u64 = 0x0F10u64
+priv const WD_KIND_SETUP_DRV_FLAGS: u64 = 0x0F11u64
+priv const WD_KIND_PDH_TIMER: u64 = 0x0F12u64
+priv const WD_KIND_PDH_THUNK: u64 = 0x0F13u64
+
+priv const WD_DEVINSTALL_PARAMS_W_SIZE: u32 = 584u32
+priv const WD_DRV_FLAGS_RO_MASK: u32 = 0x0000_0430u32
+priv const WD_DRV_FLAGSEX_RO_MASK: u32 = 0x0000_0030u32
+priv const WD_SPDRP_HARDWAREID: u64 = 1u64
+priv const WD_SPDRP_COMPATIBLEIDS: u64 = 2u64
+priv const WD_CM_DRP_HARDWAREID: u64 = 2u64
+priv const WD_CM_DRP_COMPATIBLEIDS: u64 = 3u64
+priv const WD_CM_REGISTRY_HARDWARE: u64 = 0u64
+priv const WD_CM_REGISTRY_SOFTWARE: u64 = 1u64
+priv const WD_REG_DISP_OPEN_ALWAYS: u64 = 0u64
+priv const WD_REG_DISP_OPEN_EXISTING: u64 = 1u64
+priv const WD_KEY_SET_VALUE: u32 = 0x0002u32
+priv const WD_KEY_QUERY_VALUE: u32 = 0x0001u32
+priv const WD_CR_SUCCESS: u32 = 0u32
+priv const WD_CR_NO_SUCH_DEVNODE: u32 = 0x0Du32
+priv const WD_CR_INVALID_DEVNODE: u32 = 0x05u32
+priv const WD_CR_BUFFER_SMALL: u32 = 0x1Au32
+priv const WD_CR_NO_SUCH_VALUE: u32 = 0x25u32
+priv const WD_CR_NO_SUCH_REGISTRY_KEY: u32 = 0x2Eu32
+priv const WD_CR_ACCESS_DENIED: u32 = 0x33u32
+priv const WD_MAX_CAB_BYTES: u64 = 32u64 * 1024u64 * 1024u64
+priv const WD_MEM_COMMIT_RESERVE: u64 = 0x3000u64
+priv const WD_MEM_RELEASE: u64 = 0x8000u64
+priv const WD_PAGE_READWRITE: u64 = 0x04u64
+priv const WD_PAGE_EXECUTE_READ: u64 = 0x20u64
+priv const WD_DUPLICATE_SAME_ACCESS: u64 = 2u64
+
+@overflow(wrap)
+priv fn wd_mix_scope_key(a: u64, b: u64) -> u64 {
+    let x = a ^ (b * 0x9E37_79B9_7F4A_7C15u64) ^ 0xD6E8_FEB8_6659_FD93u64
+    x = (x ^ (x >> 30u32)) * 0xBF58_476D_1CE4_E5B9u64
+    x = (x ^ (x >> 27u32)) * 0x94D0_49BB_1331_11EBu64
+    let out = x ^ (x >> 31u32)
+    if out == 0u64 { 1u64 } else { out }
+}
+
+priv fn wd_scope_header_matches(raw: [u8], set: u64, device_key: u64) -> bool {
+    raw.len() >= 16u64
+        && std.bytes.load_u64_le(raw, 0u64) == set
+        && std.bytes.load_u64_le(raw, 8u64) == device_key
+}
+
+priv fn wd_cr_to_win32(cr: u32) -> u32 {
+    if cr == WD_CR_SUCCESS { WB_ERR_OK }
+    else if cr == WD_CR_INVALID_DEVNODE || cr == WD_CR_NO_SUCH_DEVNODE { WB_ERR_NO_SUCH_DEVINST }
+    else if cr == WD_CR_BUFFER_SMALL { WB_ERR_INSUFFICIENT_BUFFER }
+    else if cr == WD_CR_NO_SUCH_VALUE || cr == WD_CR_NO_SUCH_REGISTRY_KEY { WB_ERR_FILE_NOT_FOUND }
+    else if cr == WD_CR_ACCESS_DENIED { WB_ERR_ACCESS_DENIED }
+    else { WB_ERR_GEN_FAILURE }
+}
+
+priv fn wd_decode_utf16_multisz(raw: [u8]) -> Vec<str> {
+    let out: Vec<str> = []
+    let n = raw.len() / 2u64
+    let cur = std.bytes.Bytes.new()
+    for i in 0u64..n {
+        let u = wd_rd_u16_le(raw, i * 2u64)
+        if u == 0u16 {
+            if cur.is_empty() { break }
+            let s = (try win32_rt_base.utf16le_to_utf8_lossy(cur.view_of())).ok() ?? ""
+            if !s.is_empty() { out.push(move s) }
+            cur.clear()
+        } else {
+            cur.push_u16_le(u)
+        }
+    }
+    if !cur.is_empty() {
+        let s = (try win32_rt_base.utf16le_to_utf8_lossy(cur.view_of())).ok() ?? ""
+        if !s.is_empty() { out.push(move s) }
+    }
+    move out
+}
+
+priv fn wd_cache_devinfo(
+    set: u64,
+    device_key: u64,
+    data_bytes: [u8],
+) needs { port_guest_mem.GuestMemSys, port_wave_abi.WaveHostSys } {
+    if data_bytes.len() != 32u64 { return }
+    let buf = std.bytes.Bytes.with_capacity(48u64)
+    buf.push_u64_le(set)
+    buf.push_u64_le(device_key)
+    buf.push_bytes(data_bytes)
+    let _ = wd_sh_reg(WD_KIND_SETUP_DEVINFO, wd_mix_scope_key(set, device_key), device_key, 0u64, buf.view_of())
+}
+
+priv fn wd_lookup_devinfo(
+    set: u64,
+    device_key: u64,
+) -> Option<[u8; 32]> needs { port_guest_mem.GuestMemSys, port_wave_abi.WaveHostSys } {
+    if set == 0u64 || set == WB_INVALID_HANDLE || device_key == 0u64 { return .None }
+    if wd_sh_lookup(WD_KIND_SETUP_DEVINFO, wd_mix_scope_key(set, device_key)) is .Some((_, _, raw)) {
+        if raw.len() == 48u64 && wd_scope_header_matches(raw.view_of(), set, device_key) {
+            let out: [u8; 32] = [0u8; 32]
+            for i in 0u64..32u64 { out[i] = raw[16u64 + i] }
+            return .Some(out)
+        }
+    }
+    // Fallback scan over `SetupDiEnumDeviceInfo` for `set`.
+    let .Some(sc) = wb_scratch_alloc(32u64) else { return .None }
+    defer wb_scratch_free(sc)
+    for idx in 0u64..4096u64 {
+        port_guest_mem.GuestMemSys.zero(sc.0, 32u64)
+        port_guest_mem.GuestMemSys.wr_u32(sc.0, 32u32)
+        let a: [u64; 3] = [set, idx, sc.0]
+        let (rc, rep) = wb_dispatch_export_no_self(SLOT_HEX_SETUPAPI_CORE, "setupapi.dll", "SetupDiEnumDeviceInfo", a)
+        if rc != port_wave_abi.WAVE_HOST_OK || rep.r0 == 0u64 { break }
+        let devinst = port_guest_mem.GuestMemSys.rd_u32(sc.0 + 20u64)
+        let reserved = port_guest_mem.GuestMemSys.rd_u64(sc.0 + 24u64)
+        let key = if reserved != 0u64 { reserved } else { devinst.to_u64() }
+        if key == device_key || devinst.to_u64() == device_key {
+            let out: [u8; 32] = [0u8; 32]
+            let _ = (try port_guest_mem.read_into(sc.0, mut out)).is_ok()
+            return .Some(out)
+        }
+    }
+    .None
+}
+
+// ---------------------------------------------------------------------------
+// `SetupApiCoreHost` (`0x0F`) driver-scope & device-property helpers
+// ---------------------------------------------------------------------------
+
+priv fn wd_setup_query_driver_scope(
+    set: u64,
+    has_data: bool,
+    data_bytes: [u8; 32],
+) -> win32_setupapi_core.DriverScopeInfo needs {
+    port_guest_mem.GuestMemSys,
+    port_wave_abi.WaveHostSys,
+} fails { win32_setupapi_core.HostErr } {
+    if set == 0u64 || set == WB_INVALID_HANDLE {
+        fail win32_setupapi_core.HostErr.of(WB_ERR_INVALID_HANDLE)
+    }
+    let .Some(sc) = wb_scratch_alloc(1280u64) else {
+        fail win32_setupapi_core.HostErr.of(WB_ERR_NOT_ENOUGH_MEMORY)
+    }
+    defer wb_scratch_free(sc)
+    let did_va = sc.0
+    let params_va = sc.0 + 32u64
+    let guid_va = sc.0 + 624u64
+    let status_va = sc.0 + 640u64
+    let prob_va = sc.0 + 644u64
+    let req_va = sc.0 + 648u64
+    let id_va = sc.0 + 656u64
+
+    let data_arg = if has_data {
+        if !wb_stage_bytes(did_va, data_bytes) {
+            fail win32_setupapi_core.HostErr.of(WB_ERR_INVALID_PARAMETER)
+        }
+        did_va
+    } else {
+        0u64
+    }
+    port_guest_mem.GuestMemSys.zero(params_va, WD_DEVINSTALL_PARAMS_W_SIZE.to_u64())
+    port_guest_mem.GuestMemSys.wr_u32(params_va, WD_DEVINSTALL_PARAMS_W_SIZE)
+    let ga: [u64; 3] = [set, data_arg, params_va]
+    let (grc, grep) = wd_peer_call_rep(SLOT_HEX_SETUPAPI_CORE, "setupapi.dll", "SetupDiGetDeviceInstallParamsW", ga, true)
+    if grc != port_wave_abi.WAVE_HOST_OK {
+        fail win32_setupapi_core.HostErr.of(WB_ERR_NOT_SUPPORTED)
+    }
+    if grep.r0 == 0u64 {
+        fail win32_setupapi_core.HostErr.of(wb_err_or(grep.win32_err, WB_ERR_INVALID_HANDLE))
+    }
+
+    let flags = port_guest_mem.GuestMemSys.rd_u32(params_va + 4u64)
+    let flags_ex = port_guest_mem.GuestMemSys.rd_u32(params_va + 8u64)
+    let parent = port_guest_mem.GuestMemSys.rd_u64(params_va + 16u64)
+    let file_queue = port_guest_mem.GuestMemSys.rd_u64(params_va + 40u64)
+    let driver_path = wb_read_wstr(params_va + 60u64, 260u64) ?? ""
+
+    let class_guid: [u8; 16] = [0u8; 16]
+    let has_class = false
+    let devinst: u32 = 0u32
+    let device_key: u64 = 0u64
+    let is_guest_device = false
+    let present = false
+    let removed = false
+
+    if has_data {
+        for i in 0u64..16u64 { class_guid[i] = data_bytes[4u64 + i] }
+        has_class = true
+        devinst = wd_rd_u32_le(data_bytes, 20u64)
+        let reserved = std.bytes.load_u64_le(data_bytes, 24u64)
+        device_key = if reserved != 0u64 { reserved } else { devinst.to_u64() }
+        wd_cache_devinfo(set, device_key, data_bytes)
+        if devinst != 0u32 {
+            port_guest_mem.GuestMemSys.wr_u32(status_va, 0u32)
+            port_guest_mem.GuestMemSys.wr_u32(prob_va, 0u32)
+            let sa: [u64; 4] = [status_va, prob_va, devinst.to_u64(), 0u64]
+            let (src, srep) = wd_peer_call_rep(SLOT_HEX_SETUPAPI_CORE, "setupapi.dll", "CM_Get_DevNode_Status", sa, true)
+            if src == port_wave_abi.WAVE_HOST_OK && wb_lo32(srep.r0) == WD_CR_SUCCESS {
+                let st_bits = port_guest_mem.GuestMemSys.rd_u32(status_va)
+                let prob = port_guest_mem.GuestMemSys.rd_u32(prob_va)
+                removed = (st_bits & 0x0100_0000u32) != 0u32
+                present = !removed && prob != 0x2Du32
+            }
+            port_guest_mem.GuestMemSys.zero(id_va, 520u64)
+            let ia: [u64; 4] = [devinst.to_u64(), id_va, 260u64, 0u64]
+            let (irc, irep) = wd_peer_call_rep(SLOT_HEX_SETUPAPI_CORE, "setupapi.dll", "CM_Get_Device_IDW", ia, true)
+            if irc == port_wave_abi.WAVE_HOST_OK && wb_lo32(irep.r0) == WD_CR_SUCCESS {
+                let id_s = wb_read_wstr(id_va, 260u64) ?? ""
+                is_guest_device = id_s.len() > 5u64 && std.text.eq_ignore_ascii_case(id_s[0u64..5u64], "ROOT\\")
+            }
+        }
+    } else {
+        port_guest_mem.GuestMemSys.zero(guid_va, 16u64)
+        let ca: [u64; 2] = [set, guid_va]
+        let (crc, crep) = wd_peer_call_rep(SLOT_HEX_SETUPAPI_CORE, "setupapi.dll", "SetupDiGetDeviceInfoListClass", ca, true)
+        if crc == port_wave_abi.WAVE_HOST_OK && crep.r0 != 0u64 {
+            let _ = (try port_guest_mem.read_into(guid_va, mut class_guid)).is_ok()
+            has_class = true
+        }
+    }
+
+    // Merge internal driver-list flags mirrored across `SetupDiSetDeviceInstallParamsW`
+    // (which masks off read-only `DI_DID*` / `DI_FLAGSEX_DID*` bits per Windows API).
+    if wd_sh_lookup(WD_KIND_SETUP_DRV_FLAGS, wd_mix_scope_key(set, device_key)) is .Some((packed, _, hdr)) {
+        if wd_scope_header_matches(hdr.view_of(), set, device_key) {
+            let ro_f = wb_lo32(packed) & WD_DRV_FLAGS_RO_MASK
+            let ro_fx = wb_lo32(packed >> 32u32) & WD_DRV_FLAGSEX_RO_MASK
+            flags = (flags & (0xFFFF_FFFFu32 ^ WD_DRV_FLAGS_RO_MASK)) | ro_f
+            flags_ex = (flags_ex & (0xFFFF_FFFFu32 ^ WD_DRV_FLAGSEX_RO_MASK)) | ro_fx
+        }
+    }
+
+    // Query optional class install parameters.
+    let has_class_params = false
+    let class_params_function: u32 = 0u32
+    let class_params_raw: Vec<u8> = []
+    port_guest_mem.GuestMemSys.wr_u32(req_va, 0u32)
+    let pa0: [u64; 5] = [set, data_arg, 0u64, 0u64, req_va]
+    let (prc0, _) = wd_peer_call_rep(SLOT_HEX_SETUPAPI_CORE, "setupapi.dll", "SetupDiGetClassInstallParamsW", pa0, true)
+    let need = if prc0 == port_wave_abi.WAVE_HOST_OK { port_guest_mem.GuestMemSys.rd_u32(req_va).to_u64() } else { 0u64 }
+    if need >= 8u64 && need <= 4096u64 {
+        if wb_scratch_alloc(need) is .Some(psc) {
+            defer wb_scratch_free(psc)
+            port_guest_mem.GuestMemSys.zero(psc.0, need)
+            port_guest_mem.GuestMemSys.wr_u32(psc.0, 8u32)
+            let pa1: [u64; 5] = [set, data_arg, psc.0, need, req_va]
+            let (prc1, prep1) = wd_peer_call_rep(SLOT_HEX_SETUPAPI_CORE, "setupapi.dll", "SetupDiGetClassInstallParamsW", pa1, true)
+            if prc1 == port_wave_abi.WAVE_HOST_OK && prep1.r0 != 0u64 {
+                if wb_read_bytes(psc.0, need) is .Some(raw) {
+                    has_class_params = true
+                    class_params_function = wd_rd_u32_le(raw.view_of(), 4u64)
+                    class_params_raw = move raw
+                }
+            }
+        }
+    }
+
+    win32_setupapi_core.DriverScopeInfo {
+        device_key
+        has_class
+        class_guid
+        has_device: has_data
+        is_guest_device
+        present
+        removed
+        devinst
+        flags
+        flags_ex
+        parent
+        file_queue
+        driver_path: move driver_path
+        has_class_params
+        class_params_function
+        class_params_raw: move class_params_raw
+    }
+}
+
+priv fn wd_setup_update_driver_scope_params(
+    set: u64,
+    has_data: bool,
+    data_bytes: [u8; 32],
+    flags: u32,
+    flags_ex: u32,
+    driver_path: str,
+) needs {
+    port_guest_mem.GuestMemSys,
+    port_wave_abi.WaveHostSys,
+} fails { win32_setupapi_core.HostErr } {
+    if set == 0u64 || set == WB_INVALID_HANDLE {
+        fail win32_setupapi_core.HostErr.of(WB_ERR_INVALID_HANDLE)
+    }
+    let .Some(sc) = wb_scratch_alloc(640u64) else {
+        fail win32_setupapi_core.HostErr.of(WB_ERR_NOT_ENOUGH_MEMORY)
+    }
+    defer wb_scratch_free(sc)
+    let did_va = sc.0
+    let params_va = sc.0 + 32u64
+    let data_arg = if has_data {
+        if !wb_stage_bytes(did_va, data_bytes) {
+            fail win32_setupapi_core.HostErr.of(WB_ERR_INVALID_PARAMETER)
+        }
+        did_va
+    } else {
+        0u64
+    }
+    port_guest_mem.GuestMemSys.zero(params_va, WD_DEVINSTALL_PARAMS_W_SIZE.to_u64())
+    port_guest_mem.GuestMemSys.wr_u32(params_va, WD_DEVINSTALL_PARAMS_W_SIZE)
+    let ga: [u64; 3] = [set, data_arg, params_va]
+    let (grc, grep) = wd_peer_call_rep(SLOT_HEX_SETUPAPI_CORE, "setupapi.dll", "SetupDiGetDeviceInstallParamsW", ga, true)
+    if grc != port_wave_abi.WAVE_HOST_OK {
+        fail win32_setupapi_core.HostErr.of(WB_ERR_NOT_SUPPORTED)
+    }
+    if grep.r0 == 0u64 {
+        fail win32_setupapi_core.HostErr.of(wb_err_or(grep.win32_err, WB_ERR_INVALID_HANDLE))
+    }
+    port_guest_mem.GuestMemSys.wr_u32(params_va + 4u64, flags)
+    port_guest_mem.GuestMemSys.wr_u32(params_va + 8u64, flags_ex)
+    port_guest_mem.GuestMemSys.zero(params_va + 60u64, 520u64)
+    if !driver_path.is_empty() {
+        let _ = wb_stage_wstr(params_va + 60u64, 520u64, driver_path)
+    }
+    let sa: [u64; 3] = [set, data_arg, params_va]
+    let (src, srep) = wd_peer_call_rep(SLOT_HEX_SETUPAPI_CORE, "setupapi.dll", "SetupDiSetDeviceInstallParamsW", sa, true)
+    if src != port_wave_abi.WAVE_HOST_OK {
+        fail win32_setupapi_core.HostErr.of(WB_ERR_NOT_SUPPORTED)
+    }
+    if srep.r0 == 0u64 {
+        fail win32_setupapi_core.HostErr.of(wb_err_or(srep.win32_err, WB_ERR_INVALID_PARAMETER))
+    }
+    let device_key = if has_data {
+        let reserved = std.bytes.load_u64_le(data_bytes, 24u64)
+        if reserved != 0u64 { reserved } else { wd_rd_u32_le(data_bytes, 20u64).to_u64() }
+    } else {
+        0u64
+    }
+    let hdr = std.bytes.Bytes.with_capacity(16u64)
+    hdr.push_u64_le(set)
+    hdr.push_u64_le(device_key)
+    let packed = (flags & WD_DRV_FLAGS_RO_MASK).to_u64()
+        | ((flags_ex & WD_DRV_FLAGSEX_RO_MASK).to_u64() << 32u32)
+    let _ = wd_sh_reg(WD_KIND_SETUP_DRV_FLAGS, wd_mix_scope_key(set, device_key), packed, 1u64, hdr.view_of())
+}
+
+priv fn wd_setup_device_ids(
+    set: u64,
+    device_key: u64,
+    compatible: bool,
+) -> Vec<str> needs { port_guest_mem.GuestMemSys, port_wave_abi.WaveHostSys } {
+    let .Some(did) = wd_lookup_devinfo(set, device_key) else { return [] }
+    let devinst = wd_rd_u32_le(did, 20u64)
+    let .Some(sc) = wb_scratch_alloc(8256u64) else { return [] }
+    defer wb_scratch_free(sc)
+    let did_va = sc.0
+    let ty_va = sc.0 + 32u64
+    let len_va = sc.0 + 36u64
+    let buf_va = sc.0 + 48u64
+    if !wb_stage_bytes(did_va, did) { return [] }
+    if devinst != 0u32 {
+        port_guest_mem.GuestMemSys.wr_u32(ty_va, 0u32)
+        port_guest_mem.GuestMemSys.wr_u32(len_va, 8192u32)
+        let prop = if compatible { WD_CM_DRP_COMPATIBLEIDS } else { WD_CM_DRP_HARDWAREID }
+        let ca: [u64; 6] = [devinst.to_u64(), prop, ty_va, buf_va, len_va, 0u64]
+        let (crc, crep) = wd_peer_call_rep(SLOT_HEX_SETUPAPI_CORE, "setupapi.dll", "CM_Get_DevNode_Registry_PropertyW", ca, true)
+        if crc == port_wave_abi.WAVE_HOST_OK && wb_lo32(crep.r0) == WD_CR_SUCCESS {
+            let n = std.num.min(port_guest_mem.GuestMemSys.rd_u32(len_va).to_u64(), 8192u64)
+            if wb_read_bytes(buf_va, n) is .Some(raw) {
+                return wd_decode_utf16_multisz(raw.view_of())
+            }
+        }
+    }
+    port_guest_mem.GuestMemSys.wr_u32(ty_va, 0u32)
+    port_guest_mem.GuestMemSys.wr_u32(len_va, 0u32)
+    let sp = if compatible { WD_SPDRP_COMPATIBLEIDS } else { WD_SPDRP_HARDWAREID }
+    let sa: [u64; 7] = [set, did_va, sp, ty_va, buf_va, 8192u64, len_va]
+    let (src, srep) = wb_dispatch_export_no_self(SLOT_HEX_SETUPAPI_CORE, "setupapi.dll", "SetupDiGetDeviceRegistryPropertyW", sa)
+    if src == port_wave_abi.WAVE_HOST_OK && srep.r0 != 0u64 {
+        let n = std.num.min(port_guest_mem.GuestMemSys.rd_u32(len_va).to_u64(), 8192u64)
+        if wb_read_bytes(buf_va, n) is .Some(raw) {
+            return wd_decode_utf16_multisz(raw.view_of())
+        }
+    }
+    []
+}
+
+priv fn wd_cm_open_devnode_key(
+    devinst: u32,
+    access: u32,
+    disp: u64,
+    flags: u64,
+) -> Result<u64, u32> needs { port_guest_mem.GuestMemSys, port_wave_abi.WaveHostSys } {
+    if devinst == 0u32 { return .Err(WD_CR_NO_SUCH_DEVNODE) }
+    let .Some(sc) = wb_scratch_alloc(16u64) else { return .Err(0x02u32) }
+    defer wb_scratch_free(sc)
+    port_guest_mem.GuestMemSys.wr_u64(sc.0, 0u64)
+    let a: [u64; 6] = [devinst.to_u64(), access.to_u64(), 0u64, disp, sc.0, flags]
+    let (rc, rep) = wd_peer_call_rep(SLOT_HEX_SETUPAPI_CORE, "setupapi.dll", "CM_Open_DevNode_Key", a, true)
+    if rc != port_wave_abi.WAVE_HOST_OK { return .Err(0x13u32) }
+    let cr = wb_lo32(rep.r0)
+    if cr != WD_CR_SUCCESS { return .Err(cr) }
+    .Ok(port_guest_mem.GuestMemSys.rd_u64(sc.0))
+}
+
+priv fn wd_setup_device_driver_text(
+    set: u64,
+    device_key: u64,
+    pid: u32,
+) -> Option<str> needs { port_guest_mem.GuestMemSys, port_wave_abi.WaveHostSys } {
+    let val_name = match pid {
+        3u32 => "DriverVersion"
+        4u32 => "DriverDesc"
+        5u32 => "InfPath"
+        6u32 => "InfSection"
+        7u32 => "InfSectionExt"
+        8u32 => "MatchingDeviceId"
+        9u32 => "ProviderName"
+        _ => return .None
+    }
+    let did = wd_lookup_devinfo(set, device_key)?
+    let devinst = wd_rd_u32_le(did, 20u64)
+    let .Ok(hk) = wd_cm_open_devnode_key(devinst, WD_KEY_QUERY_VALUE, WD_REG_DISP_OPEN_EXISTING, WD_CM_REGISTRY_SOFTWARE) else {
+        return .None
+    }
+    defer { let _ = wb_reg_close(hk) }
+    let .Ok((ty, data)) = wb_reg_query_w(hk, .Some(val_name.clone())) else { return .None }
+    if ty != 1u32 || (data.len() % 2u64) != 0u64 { return .None }
+    let text = wd_decode_utf16z(data.view_of())
+    if text.is_empty() { .None } else { .Some(move text) }
+}
+
+priv fn wd_setup_has_device_installer(
+    set: u64,
+    device_key: u64,
+) -> bool needs {
+    port_guest_mem.GuestMemSys,
+    port_wave_abi.WaveHostSys,
+} fails { win32_setupapi_core.HostErr } {
+    let .Some(did) = wd_lookup_devinfo(set, device_key) else {
+        fail win32_setupapi_core.HostErr.of(WB_ERR_NO_SUCH_DEVINST)
+    }
+    let cls: [u8; 16] = [0u8; 16]
+    for i in 0u64..16u64 { cls[i] = did[4u64 + i] }
+    if wd_setup_has_class_installer(cls)? { return true }
+    let devinst = wd_rd_u32_le(did, 20u64)
+    let hk = match wd_cm_open_devnode_key(devinst, WD_KEY_QUERY_VALUE, WD_REG_DISP_OPEN_EXISTING, WD_CM_REGISTRY_SOFTWARE) {
+        .Ok(h) => h
+        .Err(cr) if cr == WD_CR_NO_SUCH_REGISTRY_KEY || cr == WD_CR_NO_SUCH_VALUE => return false
+        .Err(cr) => fail win32_setupapi_core.HostErr.of(wd_cr_to_win32(cr))
+    }
+    defer { let _ = wb_reg_close(hk) }
+    match wb_reg_query_w(hk, .Some("CoInstallers32")) {
+        .Ok(_) => true
+        .Err(e) if e == WB_ERR_FILE_NOT_FOUND || e == WB_ERR_PATH_NOT_FOUND => false
+        .Err(e) => fail win32_setupapi_core.HostErr.of(e)
+    }
+}
+
+priv fn wd_setup_install_guest_device_params(
+    _set: u64,
+    devinst: u32,
+    params: Vec<win32_setupapi_core.HostDeviceParam>,
+) needs {
+    port_guest_mem.GuestMemSys,
+    port_wave_abi.WaveHostSys,
+} fails { win32_setupapi_core.HostErr } {
+    let hk = match wd_cm_open_devnode_key(devinst, WD_KEY_SET_VALUE | WD_KEY_QUERY_VALUE, WD_REG_DISP_OPEN_ALWAYS, WD_CM_REGISTRY_HARDWARE) {
+        .Ok(h) => h
+        .Err(cr) => fail win32_setupapi_core.HostErr.of(wd_cr_to_win32(cr))
+    }
+    defer { let _ = wb_reg_close(hk) }
+    for p in params {
+        let err = wb_reg_set_w(hk, .Some(p.name.clone()), p.reg_type, p.data.view_of())
+        if err != WB_ERR_OK {
+            fail win32_setupapi_core.HostErr.of(err)
+        }
+    }
+}
+
+// ---------------------------------------------------------------------------
+// `SetupApiBHost` (`0x10`) HID warmup, HID handle lookup, and CAB extraction
+// ---------------------------------------------------------------------------
+
+priv fn wd_setup_b_ensure_hid_started() needs {
+    port_guest_mem.GuestMemSys,
+    port_wave_abi.WaveHostSys,
+} {
+    let .Some(sc) = wb_scratch_alloc(32u64) else { return }
+    defer wb_scratch_free(sc)
+    let ga: [u64; 1] = [sc.0]
+    let (grc, _) = wb_op(port_wave_abi.WAVE_OP_SETUPAPI_DEV_OP, 7u64, ga)
+    if grc != port_wave_abi.WAVE_HOST_OK { return }
+    // DIGCF_PRESENT | DIGCF_DEVICEINTERFACE = 0x12.
+    let da: [u64; 4] = [sc.0, 0u64, 0u64, 0x12u64]
+    let (drc, drep) = wb_op(port_wave_abi.WAVE_OP_SETUPAPI_DEV_OP, 0u64, da)
+    if drc == port_wave_abi.WAVE_HOST_OK && drep.r0 != 0u64 && drep.r0 != WB_INVALID_HANDLE {
+        let ca: [u64; 1] = [drep.r0]
+        let _ = wb_op(port_wave_abi.WAVE_OP_SETUPAPI_DEV_OP, 6u64, ca)
+    }
+}
+
+priv fn wd_setup_b_hid_handle_devinst(
+    hfile: u64,
+) -> Option<(u32, bool)> needs { port_guest_mem.GuestMemSys, port_wave_abi.WaveHostSys } {
+    if hfile == 0u64 || hfile == WB_INVALID_HANDLE { return .None }
+    let .Some(sc) = wb_scratch_alloc(16u64) else { return .None }
+    defer wb_scratch_free(sc)
+    port_guest_mem.GuestMemSys.zero(sc.0, 16u64)
+    port_guest_mem.GuestMemSys.wr_u32(sc.0, 12u32)
+    let aa: [u64; 2] = [hfile, sc.0]
+    let (arc, arep) = wb_op(port_wave_abi.WAVE_OP_SETUPAPI_DEV_OP, 8u64, aa)
+    if arc != port_wave_abi.WAVE_HOST_OK || wb_lo32(arep.r0) == 0u32 { return .None }
+    let vid = port_guest_mem.GuestMemSys.rd_u16(sc.0 + 4u64)
+    let pid = port_guest_mem.GuestMemSys.rd_u16(sc.0 + 6u64)
+    let path_opt = wb_vfs_final_path(hfile)
+    let devs = wd_setup_b_hid_devices()
+    if path_opt is .Some(fp) {
+        for d in devs {
+            if !d.path.is_empty() && std.text.eq_ignore_ascii_case(d.path, fp) {
+                return .Some((d.inst, true))
+            }
+        }
+    }
+    let matched: Option<u32> = .None
+    for d in devs {
+        if d.vendor_id == vid && d.product_id == pid {
+            if matched.is_some() { return .None }
+            matched = .Some(d.inst)
+        }
+    }
+    match matched {
+        .Some(inst) => .Some((inst, true))
+        .None => .None
+    }
+}
+
+priv fn wd_cab_inflate_raw(
+    src: [u8],
+    expect_len: u64,
+) -> Result<Vec<u8>, u32> needs { port_guest_mem.GuestMemSys, port_wave_abi.WaveHostSys } {
+    let init_a: [u64; 1] = [(-15i32).cast_unsigned().to_u64()]
+    let (irc, irep) = wb_op(port_wave_abi.WAVE_OP_ZLIB_OP, 9u64, init_a)
+    if irc != port_wave_abi.WAVE_HOST_OK || irep.r0 == 0u64 {
+        return .Err(WB_ERR_NOT_SUPPORTED)
+    }
+    let strm = irep.r0
+    defer {
+        let fa: [u64; 1] = [strm]
+        let _ = wb_op(port_wave_abi.WAVE_OP_ZLIB_OP, 12u64, fa)
+    }
+    let out: Vec<u8> = Vec.with_capacity(expect_len)
+    let chunk = Vec.zeroed_u8(std.num.min(std.num.max(expect_len, 1u64), 65536u64))
+    let pos: u64 = 0u64
+    loop {
+        let req = port_wave_abi.WaveHostReq.for_op(port_wave_abi.WAVE_OP_ZLIB_OP)
+        req.subop = 10u64
+        req.a0 = strm
+        req.a1 = 4u64 // Z_FINISH
+        let rep = port_wave_abi.WaveHostRep.zero()
+        let rem = src[pos..src.len()]
+        let rc = wb_call_bufs(mut req, mut rep, rem, mut chunk.view_of_mut(), true)
+        if rc != port_wave_abi.WAVE_HOST_OK { return .Err(WB_ERR_INVALID_DATA) }
+        let zrc = wb_lo32(rep.r0).cast_signed()
+        let consumed = rep.r1
+        let wrote = std.num.min(rep.out_len.to_u64(), chunk.len())
+        if out.len() + wrote > expect_len { return .Err(WB_ERR_INVALID_DATA) }
+        for i in 0u64..wrote { out.push(chunk[i]) }
+        pos += std.num.min(consumed, src.len() - pos)
+        if zrc == 1i32 { break } // Z_STREAM_END
+        if zrc != 0i32 && zrc != -5i32 { return .Err(WB_ERR_INVALID_DATA) }
+        if consumed == 0u64 && wrote == 0u64 { return .Err(WB_ERR_INVALID_DATA) }
+    }
+    if out.len() != expect_len { return .Err(WB_ERR_INVALID_DATA) }
+    .Ok(move out)
+}
+
+priv fn wd_setup_b_extract_cab_member(
+    cab_path: str,
+    member: str,
+    max_bytes: u64,
+) -> Result<Vec<u8>, u32> needs { port_guest_mem.GuestMemSys, port_wave_abi.WaveHostSys } {
+    if cab_path.is_empty() || member.is_empty() { return .Err(WB_ERR_INVALID_PARAMETER) }
+    let data_vec = wb_vfs_read_all(cab_path, WD_MAX_CAB_BYTES)?
+    let d = data_vec.view_of()
+    if d.len() < 36u64 { return .Err(WB_ERR_INVALID_DATA) }
+    // "MSCF"
+    if d[0u64] != 0x4Du8 || d[1u64] != 0x53u8 || d[2u64] != 0x43u8 || d[3u64] != 0x46u8 {
+        return .Err(WB_ERR_INVALID_DATA)
+    }
+    let coff_files = wd_rd_u32_le(d, 16u64).to_u64()
+    let c_folders = wd_rd_u16_le(d, 26u64).to_u64()
+    let c_files = wd_rd_u16_le(d, 28u64).to_u64()
+    let flags = wd_rd_u16_le(d, 30u64)
+    if (flags & 0x0003u16) != 0u16 { return .Err(WB_ERR_NOT_SUPPORTED) }
+    let hdr_off: u64 = 36u64
+    let cb_folder_resv: u64 = 0u64
+    let cb_data_resv: u64 = 0u64
+    if (flags & 0x0004u16) != 0u16 {
+        if d.len() < 40u64 { return .Err(WB_ERR_INVALID_DATA) }
+        let cb_hdr = wd_rd_u16_le(d, 36u64).to_u64()
+        cb_folder_resv = d[38u64].to_u64()
+        cb_data_resv = d[39u64].to_u64()
+        hdr_off = 40u64 + cb_hdr
+        if hdr_off > d.len() { return .Err(WB_ERR_INVALID_DATA) }
+    }
+    let fpos = coff_files
+    let found = false
+    let cb_file: u64 = 0u64
+    let uoff: u64 = 0u64
+    let i_folder: u64 = 0u64
+    for _ in 0u64..c_files {
+        if fpos + 17u64 > d.len() { return .Err(WB_ERR_INVALID_DATA) }
+        let nstart = fpos + 16u64
+        let nend = nstart
+        while nend < d.len() && d[nend] != 0u8 { nend += 1u64 }
+        if nend >= d.len() { return .Err(WB_ERR_INVALID_DATA) }
+        let nm = std.text.from_utf8_lossy(d[nstart..nend])
+        if std.text.eq_ignore_ascii_case(nm, member) {
+            cb_file = wd_rd_u32_le(d, fpos).to_u64()
+            uoff = wd_rd_u32_le(d, fpos + 4u64).to_u64()
+            i_folder = wd_rd_u16_le(d, fpos + 8u64).to_u64()
+            found = true
+            break
+        }
+        fpos = nend + 1u64
+    }
+    if !found { return .Err(WB_ERR_FILE_NOT_FOUND) }
+    if i_folder >= 0xFFFDu64 { return .Err(WB_ERR_NOT_SUPPORTED) }
+    if i_folder >= c_folders || cb_file > max_bytes { return .Err(WB_ERR_INVALID_DATA) }
+    let .Ok(need_end) = try std.u64.checked_add(uoff, cb_file) else { return .Err(WB_ERR_INVALID_DATA) }
+    let folder_stride = 8u64 + cb_folder_resv
+    let fold_off = hdr_off + i_folder * folder_stride
+    if fold_off + 8u64 > d.len() { return .Err(WB_ERR_INVALID_DATA) }
+    let coff_start = wd_rd_u32_le(d, fold_off).to_u64()
+    let c_cf_data = wd_rd_u16_le(d, fold_off + 4u64).to_u64()
+    let method = wd_rd_u16_le(d, fold_off + 6u64) & 0x000Fu16
+    if method == 0u16 {
+        let out: Vec<u8> = Vec.with_capacity(cb_file)
+        let off = coff_start
+        let spos: u64 = 0u64
+        for _ in 0u64..c_cf_data {
+            if off + 8u64 + cb_data_resv > d.len() { return .Err(WB_ERR_INVALID_DATA) }
+            let cb_data = wd_rd_u16_le(d, off + 4u64).to_u64()
+            let cb_uncomp = wd_rd_u16_le(d, off + 6u64).to_u64()
+            if cb_data != cb_uncomp { return .Err(WB_ERR_INVALID_DATA) }
+            off += 8u64 + cb_data_resv
+            if off + cb_data > d.len() { return .Err(WB_ERR_INVALID_DATA) }
+            let bend = spos + cb_uncomp
+            if bend > uoff && spos < need_end {
+                let s = if uoff > spos { uoff - spos } else { 0u64 }
+                let e = if need_end < bend { need_end - spos } else { cb_uncomp }
+                for k in s..e { out.push(d[off + k]) }
+            }
+            spos = bend
+            off += cb_data
+            if spos >= need_end { break }
+        }
+        return if out.len() == cb_file { .Ok(move out) } else { .Err(WB_ERR_INVALID_DATA) }
+    }
+    if method == 1u16 {
+        // MSZIP: single-block extraction (no cross-block preset dict in `WAVE_OP_ZLIB_OP`).
+        if c_cf_data == 0u64 { return .Err(WB_ERR_INVALID_DATA) }
+        if coff_start + 8u64 + cb_data_resv > d.len() { return .Err(WB_ERR_INVALID_DATA) }
+        let cb_data = wd_rd_u16_le(d, coff_start + 4u64).to_u64()
+        let cb_uncomp = wd_rd_u16_le(d, coff_start + 6u64).to_u64()
+        let pay_off = coff_start + 8u64 + cb_data_resv
+        if pay_off + cb_data > d.len() || cb_data < 2u64 { return .Err(WB_ERR_INVALID_DATA) }
+        if d[pay_off] != 0x43u8 || d[pay_off + 1u64] != 0x4Bu8 { return .Err(WB_ERR_INVALID_DATA) }
+        if need_end > cb_uncomp { return .Err(WB_ERR_NOT_SUPPORTED) }
+        let inflated = wd_cab_inflate_raw(d[(pay_off + 2u64)..(pay_off + cb_data)], cb_uncomp)?
+        return .Ok(inflated.slice(uoff, need_end))
+    }
+    .Err(WB_ERR_NOT_SUPPORTED)
+}
+
+// ---------------------------------------------------------------------------
+// `PdhPerfExtHost` (`0x89`) periodic query timer (`PdhCollectQueryDataEx`)
+// ---------------------------------------------------------------------------
+
+priv fn wd_pdh_ensure_timer_thunk() -> Option<u64> needs {
+    port_guest_mem.GuestMemSys,
+    port_wave_abi.WaveHostSys,
+} {
+    if wd_sh_lookup(WD_KIND_PDH_THUNK, 1u64) is .Some((va, _, _)) && va != 0u64 {
+        return .Some(va)
+    }
+    let aa: [u64; 4] = [0u64, 4096u64, WD_MEM_COMMIT_RESERVE, WD_PAGE_READWRITE]
+    let (arc, arep) = wb_op(port_wave_abi.WAVE_OP_VM_ALLOC, 0u64, aa)
+    if arc != port_wave_abi.WAVE_HOST_OK || arep.r0 == 0u64 { return .None }
+    let page = arep.r0
+    // Win64 x86-64 worker: wait on ctx[0] (stop_event) for ctx[1] ms; on
+    // WAIT_TIMEOUT call PdhCollectQueryData(ctx[2]) -> SetEvent(ctx[3]).
+    // On stop/error close ctx[0], ctx[3], free ctx on process heap, return 0.
+    let code: [u8; 81] = [
+        0x53u8, 0x48u8, 0x83u8, 0xECu8, 0x20u8, 0x48u8, 0x89u8, 0xCBu8,
+        0x48u8, 0x8Bu8, 0x0Bu8, 0x8Bu8, 0x53u8, 0x08u8, 0xFFu8, 0x53u8,
+        0x20u8, 0x3Du8, 0x02u8, 0x01u8, 0x00u8, 0x00u8, 0x75u8, 0x16u8,
+        0x48u8, 0x8Bu8, 0x4Bu8, 0x10u8, 0xFFu8, 0x53u8, 0x28u8, 0x85u8,
+        0xC0u8, 0x75u8, 0x0Bu8, 0x48u8, 0x8Bu8, 0x4Bu8, 0x18u8, 0xFFu8,
+        0x53u8, 0x30u8, 0x85u8, 0xC0u8, 0x75u8, 0xDAu8, 0x48u8, 0x8Bu8,
+        0x0Bu8, 0xFFu8, 0x53u8, 0x38u8, 0x48u8, 0x8Bu8, 0x4Bu8, 0x18u8,
+        0xFFu8, 0x53u8, 0x38u8, 0xFFu8, 0x53u8, 0x48u8, 0x48u8, 0x89u8,
+        0xC1u8, 0x31u8, 0xD2u8, 0x49u8, 0x89u8, 0xD8u8, 0xFFu8, 0x53u8,
+        0x40u8, 0x31u8, 0xC0u8, 0x48u8, 0x83u8, 0xC4u8, 0x20u8, 0x5Bu8,
+        0xC3u8,
+    ]
+    if !wb_stage_bytes(page, code) {
+        let fa: [u64; 3] = [page, 0u64, WD_MEM_RELEASE]
+        let _ = wb_op(port_wave_abi.WAVE_OP_VM_FREE, 0u64, fa)
+        return .None
+    }
+    let pa: [u64; 4] = [page, 4096u64, WD_PAGE_EXECUTE_READ, 0u64]
+    let (prc, prep) = wb_op(port_wave_abi.WAVE_OP_VM_PROTECT, 0u64, pa)
+    if prc != port_wave_abi.WAVE_HOST_OK || prep.r0 == 0u64 {
+        let fa: [u64; 3] = [page, 0u64, WD_MEM_RELEASE]
+        let _ = wb_op(port_wave_abi.WAVE_OP_VM_FREE, 0u64, fa)
+        return .None
+    }
+    let empty: [u8; 0] = []
+    let _ = wd_sh_reg(WD_KIND_PDH_THUNK, 1u64, page, 0u64, empty)
+    .Some(page)
+}
+
+priv fn wd_dup_self_handle(h: u64) -> Option<u64> needs {
+    port_guest_mem.GuestMemSys,
+    port_wave_abi.WaveHostSys,
+} {
+    let .Some(sc) = wb_scratch_alloc(8u64) else { return .None }
+    defer wb_scratch_free(sc)
+    port_guest_mem.GuestMemSys.wr_u64(sc.0, 0u64)
+    let a: [u64; 7] = [WB_INVALID_HANDLE, h, WB_INVALID_HANDLE, sc.0, 0u64, 0u64, WD_DUPLICATE_SAME_ACCESS]
+    let (rc, rep) = wb_op(port_wave_abi.WAVE_OP_HANDLE_DUP, 0u64, a)
+    if rc != port_wave_abi.WAVE_HOST_OK || rep.r0 == 0u64 { return .None }
+    let dup = port_guest_mem.GuestMemSys.rd_u64(sc.0)
+    if dup == 0u64 { .None } else { .Some(dup) }
+}
+
+priv fn wd_pdh_start_query_timer(
+    query_id: u64,
+    interval_secs: u32,
+    event_handle: u64,
+) -> u64 needs {
+    port_guest_mem.GuestMemSys,
+    port_wave_abi.WaveHostSys,
+} fails { win32_pdh_perf_ext.PdhError } {
+    let empty_a: [u64; 0] = []
+    let (crc, crep) = wb_op(port_wave_abi.WAVE_OP_CAN_INVOKE_GUEST, 0u64, empty_a)
+    if crc != port_wave_abi.WAVE_HOST_OK || crep.r0 == 0u64 {
+        fail .Code(win32_pdh_perf_ext.PDH_NOT_IMPLEMENTED)
+    }
+    if interval_secs == 0u32 || interval_secs > std.u32.MAX / 1000u32 {
+        fail .Code(win32_pdh_perf_ext.PDH_INVALID_ARGUMENT)
+    }
+    let .Some((va_wfso, k0)) = wb_resolve_export("kernel32.dll", "WaitForSingleObject") else {
+        fail .Code(win32_pdh_perf_ext.PDH_NOT_IMPLEMENTED)
+    }
+    let .Some((va_collect, k1)) = wb_resolve_export("pdh.dll", "PdhCollectQueryData") else {
+        fail .Code(win32_pdh_perf_ext.PDH_NOT_IMPLEMENTED)
+    }
+    let .Some((va_set_ev, k2)) = wb_resolve_export("kernel32.dll", "SetEvent") else {
+        fail .Code(win32_pdh_perf_ext.PDH_NOT_IMPLEMENTED)
+    }
+    let .Some((va_close, k3)) = wb_resolve_export("kernel32.dll", "CloseHandle") else {
+        fail .Code(win32_pdh_perf_ext.PDH_NOT_IMPLEMENTED)
+    }
+    let .Some((va_hfree, k4)) = wb_resolve_export("kernel32.dll", "HeapFree") else {
+        fail .Code(win32_pdh_perf_ext.PDH_NOT_IMPLEMENTED)
+    }
+    let .Some((va_gph, k5)) = wb_resolve_export("kernel32.dll", "GetProcessHeap") else {
+        fail .Code(win32_pdh_perf_ext.PDH_NOT_IMPLEMENTED)
+    }
+    if k0 != 1u64 || k1 != 1u64 || k2 != 1u64 || k3 != 1u64 || k4 != 1u64 || k5 != 1u64 {
+        fail .Code(win32_pdh_perf_ext.PDH_NOT_IMPLEMENTED)
+    }
+    let .Some(thunk_va) = wd_pdh_ensure_timer_thunk() else {
+        fail .Code(win32_pdh_perf_ext.PDH_NOT_IMPLEMENTED)
+    }
+    let ea: [u64; 4] = [0u64, 1u64, 0u64, 0u64]
+    let (erc, erep) = wb_op(port_wave_abi.WAVE_OP_EVENT_CREATE_OPEN, 2u64, ea)
+    if erc != port_wave_abi.WAVE_HOST_OK || erep.r0 == 0u64 {
+        fail .Code(win32_pdh_perf_ext.PDH_NOT_IMPLEMENTED)
+    }
+    let stop_ev = erep.r0
+    let .Some(dup_stop) = wd_dup_self_handle(stop_ev) else {
+        let _ = wb_close_handle(stop_ev)
+        fail .Code(win32_pdh_perf_ext.PDH_NOT_IMPLEMENTED)
+    }
+    let .Some(dup_ready) = wd_dup_self_handle(event_handle) else {
+        let _ = wb_close_handle(dup_stop)
+        let _ = wb_close_handle(stop_ev)
+        fail .Code(win32_pdh_perf_ext.PDH_INVALID_HANDLE)
+    }
+    let (hok, ctx_va) = wb_heap_alloc(80u64, true)
+    if !hok || ctx_va == 0u64 {
+        let _ = wb_close_handle(dup_ready)
+        let _ = wb_close_handle(dup_stop)
+        let _ = wb_close_handle(stop_ev)
+        fail .Code(win32_pdh_perf_ext.PDH_NOT_IMPLEMENTED)
+    }
+    port_guest_mem.GuestMemSys.wr_u64(ctx_va + 0x00u64, stop_ev)
+    port_guest_mem.GuestMemSys.wr_u64(ctx_va + 0x08u64, interval_secs.to_u64() * 1000u64)
+    port_guest_mem.GuestMemSys.wr_u64(ctx_va + 0x10u64, query_id)
+    port_guest_mem.GuestMemSys.wr_u64(ctx_va + 0x18u64, dup_ready)
+    port_guest_mem.GuestMemSys.wr_u64(ctx_va + 0x20u64, va_wfso)
+    port_guest_mem.GuestMemSys.wr_u64(ctx_va + 0x28u64, va_collect)
+    port_guest_mem.GuestMemSys.wr_u64(ctx_va + 0x30u64, va_set_ev)
+    port_guest_mem.GuestMemSys.wr_u64(ctx_va + 0x38u64, va_close)
+    port_guest_mem.GuestMemSys.wr_u64(ctx_va + 0x40u64, va_hfree)
+    port_guest_mem.GuestMemSys.wr_u64(ctx_va + 0x48u64, va_gph)
+    let ta: [u64; 6] = [0u64, 0u64, thunk_va, ctx_va, 0u64, 0u64]
+    let (trc, trep) = wb_op(port_wave_abi.WAVE_OP_THREAD_SPAWN, 0u64, ta)
+    if trc != port_wave_abi.WAVE_HOST_OK || trep.r0 == 0u64 {
+        let _ = wb_heap_free(ctx_va)
+        let _ = wb_close_handle(dup_ready)
+        let _ = wb_close_handle(dup_stop)
+        let _ = wb_close_handle(stop_ev)
+        fail .Code(win32_pdh_perf_ext.PDH_NOT_IMPLEMENTED)
+    }
+    let h_thread = trep.r0
+    let tok = wd_alloc_luid()
+    let empty_b: [u8; 0] = []
+    if tok == 0u64 || !wd_sh_reg(WD_KIND_PDH_TIMER, tok, dup_stop, h_thread, empty_b) {
+        let sa: [u64; 1] = [dup_stop]
+        let _ = wb_op(port_wave_abi.WAVE_OP_EVENT_OP, 0u64, sa)
+        let _ = wb_close_handle(dup_stop)
+        let _ = wb_close_handle(h_thread)
+        fail .Code(win32_pdh_perf_ext.PDH_NOT_IMPLEMENTED)
+    }
+    tok
+}
+
+priv fn wd_pdh_stop_query_timer(timer_id: u64) needs {
+    port_guest_mem.GuestMemSys,
+    port_wave_abi.WaveHostSys,
+} {
+    if timer_id == 0u64 { return }
+    let .Some((dup_stop, h_thread)) = wd_sh_remove(WD_KIND_PDH_TIMER, timer_id) else { return }
+    let sa: [u64; 1] = [dup_stop]
+    let _ = wb_op(port_wave_abi.WAVE_OP_EVENT_OP, 0u64, sa)
+    let _ = wb_close_handle(dup_stop)
+    let _ = wb_close_handle(h_thread)
+}

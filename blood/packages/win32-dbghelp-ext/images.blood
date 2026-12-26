@@ -82,6 +82,146 @@ pub fn image_nt_header(
     nt_addr
 }
 
+@derive(Copy, Eq, Show)
+priv struct PeSection {
+    address: u64
+    virtual_start: u32
+    size: u32
+    raw_offset: u32
+}
+
+priv fn pe_section_read(
+    address: u64,
+) -> Option<PeSection> needs { port_guest_mem.GuestMemSys, DbghelpExtHost } {
+    let .Some(data) = fetch_guest(address, 12u64, 12u64) else { return .None }
+    .Some(PeSection {
+        address
+        virtual_start: rd_u32(data, 0u64) ?? 0u32
+        size: rd_u32(data, 4u64) ?? 0u32
+        raw_offset: rd_u32(data, 8u64) ?? 0u32
+    })
+}
+
+priv fn pe_section_contains(sec: PeSection, rva: u32) -> bool {
+    rva >= sec.virtual_start && (rva - sec.virtual_start) < sec.size
+}
+
+priv fn pe_section_find(
+    nt: u64,
+    rva: u32,
+) -> Option<PeSection> needs { port_guest_mem.GuestMemSys, DbghelpExtHost } {
+    if nt == 0u64 { return .None }
+    let .Some(header) = fetch_guest(nt, 0u64, 24u64) else { return .None }
+    if (rd_u32(header, 0u64) ?? 0u32) != IMAGE_NT_SIGNATURE { return .None }
+    let count = (rd_u16(header, 6u64) ?? 0u16).to_u64()
+    let opt_sz = (rd_u16(header, 20u64) ?? 0u16).to_u64()
+    let .Some(first) = checked_add64(nt, 24u64 + opt_sz) else { return .None }
+    for i in 0u64..count {
+        let .Some(off) = checked_mul64(40u64, i) else { return .None }
+        let .Some(sec_va) = checked_add64(first, off) else { return .None }
+        let .Some(sec) = pe_section_read(sec_va) else { return .None }
+        if pe_section_contains(sec, rva) { return .Some(sec) }
+    }
+    .None
+}
+
+/// `PIMAGE_SECTION_HEADER ImageRvaToSection(NtHeaders, Base, Rva)`.
+pub fn image_rva_to_section(
+    nt: u64,
+    _base: u64,
+    rva: u32,
+) -> u64 needs { port_guest_mem.GuestMemSys, DbghelpExtHost } {
+    match pe_section_find(nt, rva) {
+        .Some(sec) => sec.address
+        .None => 0u64
+    }
+}
+
+/// `PVOID ImageRvaToVa(NtHeaders, Base, Rva, LastRvaSection)`.
+pub fn image_rva_to_va(
+    nt: u64,
+    base: u64,
+    rva: u32,
+    cache_va: u64,
+) -> u64 needs { port_guest_mem.GuestMemSys, DbghelpExtHost } {
+    let cached = if cache_va == 0u64 { 0u64 } else { guest_rd_u64(cache_va) ?? 0u64 }
+    let sec_opt: Option<PeSection> = if cached != 0u64 {
+        match pe_section_read(cached) {
+            .Some(s) if pe_section_contains(s, rva) => .Some(s)
+            _ => .None
+        }
+    } else {
+        .None
+    }
+    let sec = match sec_opt {
+        .Some(s) => s
+        .None => match pe_section_find(nt, rva) {
+            .Some(s) => s
+            .None => return 0u64
+        }
+    }
+    let .Some(offset) = checked_add32(sec.raw_offset, rva - sec.virtual_start) else { return 0u64 }
+    let .Some(addr) = checked_add64(base, offset.to_u64()) else { return 0u64 }
+    if cache_va != 0u64 {
+        let _ = guest_wr_u64(cache_va, sec.address)
+    }
+    addr
+}
+
+/// `PVOID ImageDirectoryEntryToDataEx(Base, MappedAsImage, DirectoryEntry, Size, FoundHeader)`.
+pub fn image_directory_entry_to_data_ex(
+    base: u64,
+    mapped_as_image: u8,
+    directory: u16,
+    size_va: u64,
+    section_va: u64,
+) -> u64 needs { port_guest_mem.GuestMemSys, DbghelpExtHost } {
+    if section_va != 0u64 {
+        let _ = guest_wr_u64(section_va, 0u64)
+    }
+    if size_va == 0u64 {
+        set_last_error(ERROR_INVALID_PARAMETER)
+        return 0u64
+    }
+    let _ = guest_wr_u32(size_va, 0u32)
+    let nt = image_nt_header(base)
+    if nt == 0u64 { return 0u64 }
+    let .Some(prefix) = fetch_guest(nt, 0u64, 26u64) else { return 0u64 }
+    let opt_magic = rd_u16(prefix, 24u64) ?? 0u16
+    let dir_table: u64 = match opt_magic {
+        0x010Bu16 => 96u64
+        0x020Bu16 => 112u64
+        _ => return 0u64
+    }
+    let dir_idx = directory.to_u64()
+    let offset = dir_table + 8u64 * dir_idx
+    let opt_sz = (rd_u16(prefix, 20u64) ?? 0u16).to_u64()
+    if offset + 8u64 > opt_sz { return 0u64 }
+    let .Some(cnt_raw) = fetch_guest(nt, 24u64 + dir_table - 4u64, 4u64) else { return 0u64 }
+    let cnt = (rd_u32(cnt_raw, 0u64) ?? 0u32).to_u64()
+    if dir_idx >= cnt { return 0u64 }
+    let .Some(entry) = fetch_guest(nt, 24u64 + offset, 8u64) else { return 0u64 }
+    let rva = rd_u32(entry, 0u64) ?? 0u32
+    if rva == 0u32 { return 0u64 }
+    let .Some(hdrs_raw) = fetch_guest(nt, 24u64 + 60u64, 4u64) else { return 0u64 }
+    let size_of_headers = rd_u32(hdrs_raw, 0u64) ?? 0u32
+    let _ = guest_wr_u32(size_va, rd_u32(entry, 4u64) ?? 0u32)
+    if mapped_as_image != 0u8 || rva < size_of_headers {
+        return checked_add64(base, rva.to_u64()) ?? 0u64
+    }
+    image_rva_to_va(nt, base, rva, section_va)
+}
+
+/// `PVOID ImageDirectoryEntryToData(Base, MappedAsImage, DirectoryEntry, Size)`.
+pub fn image_directory_entry_to_data(
+    base: u64,
+    mapped_as_image: u8,
+    directory: u16,
+    size_va: u64,
+) -> u64 needs { port_guest_mem.GuestMemSys, DbghelpExtHost } {
+    image_directory_entry_to_data_ex(base, mapped_as_image, directory, size_va, 0u64)
+}
+
 /// `DWORD GetTimestampForLoadedLibrary(HMODULE Module)`.
 pub fn get_timestamp_for_loaded_library(
     module: u64,

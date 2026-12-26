@@ -450,31 +450,32 @@ priv layer WaveSetupApiCoreHost: win32_setupapi_core.SetupApiCoreHost needs {
     }
     fn query_driver_scope(
         set: u64,
-        _has_data: bool,
-        _data_bytes: [u8; 32],
+        has_data: bool,
+        data_bytes: [u8; 32],
     ) -> win32_setupapi_core.DriverScopeInfo fails { win32_setupapi_core.HostErr } {
-        if set == 0u64 || set == WB_INVALID_HANDLE {
-            fail win32_setupapi_core.HostErr.of(WB_ERR_INVALID_HANDLE)
-        }
-        fail win32_setupapi_core.HostErr.of(WB_ERR_NOT_SUPPORTED)
+        wd_setup_query_driver_scope(set, has_data, data_bytes)?
     }
     fn update_driver_scope_params(
-        _set: u64,
-        _has_data: bool,
-        _data_bytes: [u8; 32],
-        _flags: u32,
-        _flags_ex: u32,
-        _driver_path: str,
+        set: u64,
+        has_data: bool,
+        data_bytes: [u8; 32],
+        flags: u32,
+        flags_ex: u32,
+        driver_path: str,
     ) fails { win32_setupapi_core.HostErr } {
-        fail win32_setupapi_core.HostErr.of(WB_ERR_NOT_SUPPORTED)
+        wd_setup_update_driver_scope_params(set, has_data, data_bytes, flags, flags_ex, driver_path)?
     }
-    fn device_ids(_set: u64, _device_key: u64, _compatible: bool) -> Vec<str> { [] }
-    fn device_driver_text(_set: u64, _device_key: u64, _pid: u32) -> Option<str> { .None }
+    fn device_ids(set: u64, device_key: u64, compatible: bool) -> Vec<str> {
+        wd_setup_device_ids(set, device_key, compatible)
+    }
+    fn device_driver_text(set: u64, device_key: u64, pid: u32) -> Option<str> {
+        wd_setup_device_driver_text(set, device_key, pid)
+    }
     fn is_excluded_class(class_guid: [u8; 16]) -> bool fails { win32_setupapi_core.HostErr } {
         wd_setup_is_excluded_class(class_guid)?
     }
-    fn has_device_installer(_set: u64, _device_key: u64) -> bool fails { win32_setupapi_core.HostErr } {
-        fail win32_setupapi_core.HostErr.of(WB_ERR_NOT_SUPPORTED)
+    fn has_device_installer(set: u64, device_key: u64) -> bool fails { win32_setupapi_core.HostErr } {
+        wd_setup_has_device_installer(set, device_key)?
     }
     fn has_class_installer(class_guid: [u8; 16]) -> bool fails { win32_setupapi_core.HostErr } {
         wd_setup_has_class_installer(class_guid)?
@@ -503,11 +504,11 @@ priv layer WaveSetupApiCoreHost: win32_setupapi_core.SetupApiCoreHost needs {
         rep.r0
     }
     fn install_guest_device_params(
-        _set: u64,
-        _devinst: u32,
-        _params: Vec<win32_setupapi_core.HostDeviceParam>,
+        set: u64,
+        devinst: u32,
+        params: Vec<win32_setupapi_core.HostDeviceParam>,
     ) fails { win32_setupapi_core.HostErr } {
-        fail win32_setupapi_core.HostErr.of(WB_ERR_NOT_SUPPORTED)
+        wd_setup_install_guest_device_params(set, devinst, params)?
     }
     fn remove_device(set: u64, data_va: u64) fails { win32_setupapi_core.HostErr } {
         let a: [u64; 2] = [set, data_va]
@@ -676,7 +677,7 @@ priv layer WaveSetupApiBHost(
         move out
     }
 
-    fn ensure_hid_started() {}
+    fn ensure_hid_started() { wd_setup_b_ensure_hid_started() }
     fn hid_devices() -> Vec<win32_setupapi_b.HostHidDevice> { wd_setup_b_hid_devices() }
     fn hid_max_inst() -> u32 {
         let devs = wd_setup_b_hid_devices()
@@ -684,7 +685,7 @@ priv layer WaveSetupApiBHost(
         for i in 0u64..devs.len() { mx = std.num.max(mx, devs[i].inst) }
         mx
     }
-    fn hid_handle_devinst(_hfile: u64) -> Option<(u32, bool)> { .None }
+    fn hid_handle_devinst(hfile: u64) -> Option<(u32, bool)> { wd_setup_b_hid_handle_devinst(hfile) }
     fn display_adapter() -> Option<win32_setupapi_b.HostDisplayAdapter> { wd_setup_b_display_adapter() }
 
     fn get_thread_locale() -> u32 { wb_get_thread_locale() }
@@ -834,8 +835,8 @@ priv layer WaveSetupApiBHost(
         }
         .Ok(move out)
     }
-    fn extract_cab_member(_cab_path: str, _member: str, _max_bytes: u64) -> Result<Vec<u8>, u32> {
-        .Err(WB_ERR_NOT_SUPPORTED)
+    fn extract_cab_member(cab_path: str, member: str, max_bytes: u64) -> Result<Vec<u8>, u32> {
+        wd_setup_b_extract_cab_member(cab_path, member, max_bytes)
     }
     fn inf_get_section_rows(hinf: u64, section: str) -> Option<Vec<win32_setupapi_b.InfRow>> {
         wd_setup_b_inf_rows(sh, hinf, section)

@@ -267,7 +267,7 @@ test "dispatch contract, 166 ascending names, zero overlap, registry, destroy" {
     // Pre-existing direct concrete FnPtr is preserved; WineStub is replaced.
     reg.register_export(DBGHELP_DLL, .Name("SymNext"), .FnPtr(0xDEAD_BEEFu64))
     reg.register_export(DBGHELP_DLL, .Name("SymPrev"), .WineStub { module: "dbghelp", key: .Name("SymPrev"), syscall: false })
-    assert register_exports(mut reg) == 165u64
+    assert register_exports(mut reg) == 199u64
     assert register_exports(mut reg) == 0u64
     let .Ok(r_next) = try reg.resolve_detailed(DBGHELP_DLL, .Name("SymNext")) else { assert false
  return }
@@ -633,11 +633,174 @@ test "StackWalk64, StackWalkEx, and SymGetUnwindInfo" {
             // Real-mode address translation (mode = 2): seg=0x100, off=0x20 -> 0x1020.
             let lin = try sw_linear_addr(mut st, CURRENT_PROCESS_HANDLE, 0u64, Address64 { offset: 0x20u64, segment: 0x100u16, mode: 2u32 }, 0u64)
             assert lin == .Ok(flat_addr(0x1020u64))
+
+            // Replacement-band canonical SymFunctionTableAccess64 / SymGetModuleBase64 work as StackWalk64 defaults.
+            port_guest_mem.GuestMemSys.zero(sf_va, 272u64)
+            let _ = guest_wr_u64(sf_va + 0u64, code_va + 0x10u64)
+            let _ = guest_wr_u32(sf_va + 12u64, ADDR_MODE_FLAT)
+            let _ = guest_wr_u64(sf_va + 48u64, stack_va)
+            let _ = guest_wr_u32(sf_va + 60u64, ADDR_MODE_FLAT)
+            let _ = guest_wr_u64(ctx_va + win32_abi_core.CTX_OFF_RIP, code_va + 0x10u64)
+            let _ = guest_wr_u64(ctx_va + win32_abi_core.CTX_OFF_RSP, stack_va)
+            let repl_ft = dbghelp_repl_va_by_id(32u32) ?? 0u64
+            let repl_mb = dbghelp_repl_va_by_id(15u32) ?? 0u64
+            assert stack_walk_64(mut st, IMAGE_FILE_MACHINE_AMD64, CURRENT_PROCESS_HANDLE, 0u64, sf_va, ctx_va, 0u64, repl_ft, repl_mb, 0u64) == WIN32_TRUE
+            assert guest_rd_u64(sf_va + 16u64) == .Some(0x1_4000_2000u64)
         }
         free_guest(mut st, ubuf)
         free_guest(mut st, ctx_va)
         free_guest(mut st, sf_va)
         free_guest(mut st, mem)
+        free_guest(mut st, cfg)
+        st.destroy()
+    }
+}
+
+test "34 core replacements, canonical aliases, unified dispatch, and Image* helpers" {
+    assert DBGHELP_REPL_COUNT == 34u64
+    assert DBGHELP_REPL_BASE == DISPATCH_BASE + DBGHELP_REPL_BASE_OFFSET
+    assert DBGHELP_REPL_END == DBGHELP_REPL_BASE + 34u64 * DISPATCH_STRIDE
+    assert DBGHELP_REPL_END < DISPATCH_BAND_LIMIT
+    for i in 0u64..DBGHELP_REPL_COUNT {
+        let id = i.to_u32()
+        let .Some(nm) = dbghelp_repl_name_by_id(id) else {
+            assert false
+            return
+        }
+        assert nm == IMM_DBGHELP_NAMES[i]
+        assert dbghelp_repl_id_by_name(nm) == .Some(id)
+        let .Some(va) = dbghelp_repl_va_by_id(id) else {
+            assert false
+            return
+        }
+        assert va == DBGHELP_REPL_BASE + i * DISPATCH_STRIDE
+        assert dbghelp_repl_slot_from_va_at(DISPATCH_BASE, DISPATCH_STRIDE, va) == .Some(id)
+        assert is_dispatch_va(va)
+        assert !is_dispatch_va(va + 1u64)
+    }
+    assert dbghelp_repl_name_by_id(34u32).is_none()
+    assert dbghelp_repl_va_by_id(34u32).is_none()
+    assert !is_dispatch_va(DBGHELP_REPL_END)
+
+    // Pre-existing direct concrete replacement FnPtr is preserved; aliases resolve to canonical VAs.
+    let reg = win32_abi_core.DllRegistry.new()
+    reg.register_export(DBGHELP_DLL, .Name("SymCleanup"), .FnPtr(0xCAFE_BABEu64))
+    assert register_exports(mut reg) == 199u64
+    assert reg.resolve_name(DBGHELP_DLL, "SymCleanup")? == .FnPtr(0xCAFE_BABEu64)
+    assert reg.resolve_name(DBGHELP_DLL, "StackWalk")? == reg.resolve_name(DBGHELP_DLL, "StackWalk64")?
+    assert reg.resolve_name(DBGHELP_DLL, "SymFunctionTableAccess")? == reg.resolve_name(DBGHELP_DLL, "SymFunctionTableAccess64")?
+    assert reg.resolve_name(DBGHELP_DLL, "SymGetLineFromAddr")? == reg.resolve_name(DBGHELP_DLL, "SymGetLineFromAddr64")?
+    assert reg.resolve_name(DBGHELP_DLL, "SymGetLineFromAddrW")? == reg.resolve_name(DBGHELP_DLL, "SymGetLineFromAddrW64")?
+    assert reg.resolve_name(DBGHELP_DLL, "SymGetModuleBase")? == reg.resolve_name(DBGHELP_DLL, "SymGetModuleBase64")?
+    assert reg.resolve_name(DBGHELP_DLL, "SymGetModuleInfo")? == reg.resolve_name(DBGHELP_DLL, "SymGetModuleInfo64")?
+    assert reg.resolve_name(DBGHELP_DLL, "SymGetModuleInfoW")? == reg.resolve_name(DBGHELP_DLL, "SymGetModuleInfoW64")?
+    assert reg.resolve_name(DBGHELP_DLL, "SymGetSymFromAddr")? == reg.resolve_name(DBGHELP_DLL, "SymGetSymFromAddr64")?
+    assert reg.resolve_name(DBGHELP_DLL, "SymLoadModule")? == reg.resolve_name(DBGHELP_DLL, "SymLoadModule64")?
+    assert reg.resolve_name(DBGHELP_DLL, "SymUnloadModule")? == reg.resolve_name(DBGHELP_DLL, "SymUnloadModule64")?
+    assert reg.resolve_name(DBGHELP_DLL, "EnumerateLoadedModules")? == reg.resolve_name(DBGHELP_DLL, "EnumerateLoadedModules64")?
+    assert reg.resolve_name(DBGHELP_DLL, "EnumerateLoadedModulesEx")? == reg.resolve_name(DBGHELP_DLL, "EnumerateLoadedModules64")?
+    assert reg.resolve_name(DBGHELP_DLL, "EnumerateLoadedModulesExW")? == reg.resolve_name(DBGHELP_DLL, "EnumerateLoadedModulesW64")?
+    assert reg.resolve_name(DBGHELP_DLL, "SymAddSourceStream")? == reg.resolve_name(DBGHELP_DLL, "SymAddSourceStreamA")?
+    assert reg.resolve_name(DBGHELP_DLL, "SymEnumerateModules")? == reg.resolve_name(DBGHELP_DLL, "SymEnumerateModules64")?
+    assert reg.resolve_name(DBGHELP_DLL, "SymGetLineFromName")? == reg.resolve_name(DBGHELP_DLL, "SymGetLineFromName64")?
+    assert reg.resolve_name(DBGHELP_DLL, "SymGetLineNext")? == reg.resolve_name(DBGHELP_DLL, "SymGetLineNext64")?
+    assert reg.resolve_name(DBGHELP_DLL, "SymGetLinePrev")? == reg.resolve_name(DBGHELP_DLL, "SymGetLinePrev64")?
+    assert reg.resolve_name(DBGHELP_DLL, "SymMatchString")? == reg.resolve_name(DBGHELP_DLL, "SymMatchStringA")?
+    assert reg.resolve_name(DBGHELP_DLL, "SymUnDName")? == reg.resolve_name(DBGHELP_DLL, "SymUnDName64")?
+
+    provide { port_guest_mem.GuestMemSys } {
+        let .Ok(st) = try DbghelpExtState.new() else {
+            assert false
+            return
+        }
+        let .Some(cfg) = alloc_guest_zero(mut st, 128u64) else {
+            assert false
+            return
+        }
+        let .Some(buf) = alloc_guest_zero(mut st, 4096u64) else {
+            assert false
+            return
+        }
+        provide { MockDbgHost(cfg) } {
+            // Unified session across replacement (SymInitialize/SymFromAddr/SymCleanup) and primary (SymAddSymbol).
+            let init_va = dbghelp_repl_va_by_id(7u32) ?? 0u64
+            let clean_va = dbghelp_repl_va_by_id(9u32) ?? 0u64
+            let from_va = dbghelp_repl_va_by_id(18u32) ?? 0u64
+            let add_va = export_va_by_id(export_id_by_name("SymAddSymbol") ?? 999u32) ?? 0u64
+            let .Some(sym_nm) = alloc_guest_cstr(mut st, "UnifiedSym") else {
+                assert false
+                return
+            }
+            let stk = buf + 0x000u64
+            let disp_va = buf + 0x080u64
+            let info_va = buf + 0x100u64
+            let _ = guest_wr_u64(stk + WIN64_HOST_CALL_STACK_OFFSET, 0x20u64)
+            let _ = guest_wr_u64(stk + WIN64_HOST_CALL_STACK_OFFSET + 8u64, 0u64)
+            let _ = guest_wr_u32(info_va + 0u64, 88u32)
+            let _ = guest_wr_u32(info_va + 0x50u64, 64u32)
+            assert dispatch_va_with_host(mut st, init_va, Win64Args.from_host_call(CURRENT_PROCESS_HANDLE, 0u64, 1u64, 0u64, stk)) == .Some(1u64)
+            assert dispatch_va_with_host(mut st, add_va, Win64Args.from_host_call(CURRENT_PROCESS_HANDLE, 0x1_4000_0000u64, sym_nm, 0x1_4000_1200u64, stk)) == .Some(1u64)
+            assert dispatch_va_with_host(mut st, from_va, Win64Args.from_host_call(CURRENT_PROCESS_HANDLE, 0x1_4000_1208u64, disp_va, info_va, stk)) == .Some(1u64)
+            assert guest_rd_u64(disp_va) == .Some(8u64)
+            assert t_read_cstr(info_va + 0x54u64) == "UnifiedSym"
+            assert dispatch_va_with_host(mut st, clean_va, Win64Args.from_host_call(CURRENT_PROCESS_HANDLE, 0u64, 0u64, 0u64, stk)) == .Some(1u64)
+            assert dispatch_va_with_host(mut st, from_va, Win64Args.from_host_call(CURRENT_PROCESS_HANDLE, 0x1_4000_1208u64, disp_va, info_va, stk)) == .Some(0u64)
+            assert get_last_error() == ERROR_INVALID_ADDRESS
+            free_guest(mut st, sym_nm)
+
+            // PE32+ (0x020B) & PE32 (0x010B) ImageRvaToSection / ImageRvaToVa / ImageDirectoryEntryToData(Ex).
+            for is_pe64 in [true, false] {
+                let pe = buf + 0x400u64
+                port_guest_mem.GuestMemSys.zero(pe, 0x800u64)
+                let nt_off: u64 = 0x80u64
+                let nt = pe + nt_off
+                let opt_sz: u64 = if is_pe64 { 0xF0u64 } else { 0xE0u64 }
+                let dir_off: u64 = if is_pe64 { 112u64 } else { 96u64 }
+                let sec = nt + 24u64 + opt_sz
+                let _ = guest_wr_u16(pe, 0x5A4Du16)
+                let _ = guest_wr_u32(pe + 0x3Cu64, nt_off.to_u32())
+                let _ = guest_wr_u32(nt, 0x0000_4550u32)
+                let _ = guest_wr_u16(nt + 6u64, 1u16)
+                let _ = guest_wr_u16(nt + 20u64, opt_sz.to_u16())
+                let _ = guest_wr_u16(nt + 24u64, if is_pe64 { 0x020Bu16 } else { 0x010Bu16 })
+                let _ = guest_wr_u32(nt + 24u64 + 60u64, 0x200u32) // SizeOfHeaders
+                let _ = guest_wr_u32(nt + 24u64 + dir_off - 4u64, 2u32) // NumberOfRvaAndSizes
+                let _ = guest_wr_u32(nt + 24u64 + dir_off + 0u64, 0x2040u32) // Export RVA (in section)
+                let _ = guest_wr_u32(nt + 24u64 + dir_off + 4u64, 0x50u32)
+                let _ = guest_wr_u32(nt + 24u64 + dir_off + 8u64, 0x100u32) // Import RVA (in headers)
+                let _ = guest_wr_u32(nt + 24u64 + dir_off + 12u64, 0x14u32)
+                // Section: VirtualSize=0x300, VirtualAddress=0x2000, SizeOfRawData=0x300, PointerToRawData=0x400.
+                let _ = guest_wr_u32(sec + 8u64, 0x300u32)
+                let _ = guest_wr_u32(sec + 12u64, 0x2000u32)
+                let _ = guest_wr_u32(sec + 16u64, 0x300u32)
+                let _ = guest_wr_u32(sec + 20u64, 0x400u32)
+
+                let sz_va = buf + 0x200u64
+                let found_va = buf + 0x208u64
+                assert image_rva_to_section(nt, pe, 0x2040u32) == sec
+                assert image_rva_to_section(nt, pe, 0x5000u32) == 0u64
+                let _ = guest_wr_u64(found_va, 0u64)
+                assert image_rva_to_va(nt, pe, 0x2040u32, found_va) == pe + 0x440u64
+                assert guest_rd_u64(found_va) == .Some(sec)
+                assert image_rva_to_va(nt, pe, 0x2080u32, found_va) == pe + 0x480u64
+                assert image_directory_entry_to_data_ex(pe, 0u8, 0u16, 0u64, found_va) == 0u64
+                assert get_last_error() == ERROR_INVALID_PARAMETER
+                assert guest_rd_u64(found_va) == .Some(0u64)
+                assert image_directory_entry_to_data(pe, 1u8, 0u16, sz_va) == pe + 0x2040u64
+                assert guest_rd_u32(sz_va) == .Some(0x50u32)
+                let _ = guest_wr_u64(found_va, 0u64)
+                let ex_va = dbghelp_repl_va_by_id(4u32) ?? 0u64
+                let _ = guest_wr_u64(stk + WIN64_HOST_CALL_STACK_OFFSET, found_va)
+                assert dispatch_va_with_host(mut st, ex_va, Win64Args.from_host_call(pe, 0u64, 0u64, sz_va, stk)) == .Some(pe + 0x440u64)
+                assert guest_rd_u32(sz_va) == .Some(0x50u32)
+                assert guest_rd_u64(found_va) == .Some(sec)
+                assert image_directory_entry_to_data_ex(pe, 0u8, 1u16, sz_va, found_va) == pe + 0x100u64
+                assert guest_rd_u32(sz_va) == .Some(0x14u32)
+                assert guest_rd_u64(found_va) == .Some(0u64)
+                assert image_directory_entry_to_data(pe, 1u8, 2u16, sz_va) == 0u64
+            }
+        }
+        free_guest(mut st, buf)
         free_guest(mut st, cfg)
         st.destroy()
     }

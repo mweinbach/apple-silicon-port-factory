@@ -550,6 +550,7 @@ priv struct ExtBandSkipFlags {
     skip_avifil32: bool = false
     skip_comctl32: bool = false
     skip_mscoree: bool = false
+    skip_dbghelp: bool = false
 }
 
 priv fn ext_band_skip_flags_from_mask(mask: u32) -> ExtBandSkipFlags {
@@ -561,6 +562,7 @@ priv fn ext_band_skip_flags_from_mask(mask: u32) -> ExtBandSkipFlags {
         skip_avifil32: (mask & (1u32 << WSHARD_SID_CODECS.to_u32())) != 0u32
         skip_comctl32: (mask & (1u32 << WSHARD_SID_USER32.to_u32())) != 0u32
         skip_mscoree: (mask & (1u32 << WSHARD_SID_DOTNET.to_u32())) != 0u32
+        skip_dbghelp: (mask & (1u32 << WSHARD_SID_DIAG.to_u32())) != 0u32
     }
 }
 
@@ -573,6 +575,7 @@ priv fn ext_band_skip_flags_legacy() -> ExtBandSkipFlags {
         skip_avifil32: true
         skip_comctl32: false
         skip_mscoree: false
+        skip_dbghelp: false
     }
 }
 
@@ -627,22 +630,69 @@ priv fn create_w45_shards(
     true
 }
 
-priv fn apply_wuser32_comctl32_overrides(
+priv fn apply_shard_dll_fn_overrides(
     mut reg: win32_abi_core.DllRegistry,
     ce: CachedShardExports,
+    dll: str,
 ) {
     let str_view = ce.strs.view_of()
     for rec in ce.recs {
         let .Some(dec) = port_wave_abi.decode_export_rec(rec, str_view) else { continue }
         if dec.kind != port_wave_abi.WAVE_EXPORT_KIND_FN_PTR { continue }
-        if !std.text.eq_ignore_ascii_case(dec.dll, "comctl32.dll") { continue }
+        if !std.text.eq_ignore_ascii_case(dec.dll, dll) { continue }
         if dec.name is .Some(nm) {
-            reg.register_export("comctl32.dll", .Name(nm.clone()), .FnPtr(dec.va))
+            reg.register_export(dll, .Name(nm.clone()), .FnPtr(dec.va))
         }
         if dec.ordinal is .Some(ord) && ord != 0u16 {
-            reg.register_export("comctl32.dll", .Ordinal(ord), .FnPtr(dec.va))
+            reg.register_export(dll, .Ordinal(ord), .FnPtr(dec.va))
         }
     }
+}
+
+priv fn apply_shard_dll_eat_overrides(
+    mut lists: Map<str, Vec<port_builtin_pe.ImageExport>>,
+    ce: CachedShardExports,
+    dll: str,
+) {
+    let canon = port_manifest.dll_map.canonical_dll(dll)
+    let .Some(exps) = lists.remove(canon.clone()) else { return }
+    let by_name: Map<str, u64> = Map.new()
+    let by_ord: Map<u16, u64> = Map.new()
+    let str_view = ce.strs.view_of()
+    for rec in ce.recs {
+        let .Some(dec) = port_wave_abi.decode_export_rec(rec, str_view) else { continue }
+        if dec.kind == port_wave_abi.WAVE_EXPORT_KIND_FN_PTR
+            && std.text.eq_ignore_ascii_case(dec.dll, dll)
+        {
+            if dec.name is .Some(nm) {
+                by_name.insert(nm.clone(), dec.va)
+            }
+            if dec.ordinal is .Some(ord) && ord != 0u16 {
+                by_ord.insert(ord, dec.va)
+            }
+        }
+    }
+    if !by_name.is_empty() || !by_ord.is_empty() {
+        for ei in 0u64..exps.len() {
+            if exps[ei].name is .Some(nm) {
+                if by_name.lookup(nm) is .Some(new_va) {
+                    let cur = exps[ei].clone()
+                    let owned_nm = nm.clone()
+                    if cur.ordinals.is_empty() {
+                        exps[ei] = port_builtin_pe.ImageExport.code(owned_nm, new_va)
+                    } else {
+                        exps[ei] = port_builtin_pe.ImageExport.code_with_ordinals(.Some(owned_nm), cur.ordinals, new_va)
+                    }
+                }
+            } else if exps[ei].ordinals.len() == 1u64 {
+                let ord = exps[ei].ordinals[0]
+                if by_ord.lookup(ord) is .Some(new_va) {
+                    exps[ei] = port_builtin_pe.ImageExport.ordinal_code(ord, new_va)
+                }
+            }
+        }
+    }
+    lists.insert(canon, move exps)
 }
 
 priv fn init_and_register_w45(
@@ -667,12 +717,18 @@ priv fn init_and_register_w45(
             let _ = port_wave_abi.apply_export_rec(mut reg, rec, str_view)
         }
     }
-    // Let `wuser32` win for every `comctl32.dll` `.FnPtr` export it provides
-    // (including `register_v5_overrides_post`; `minimal` keeps `win32_shell_misc`
-    // exports when `wuser32` is omitted).
+    // Let `wuser32` win for `comctl32.dll` and `wdiag` win for `dbghelp.dll`
+    // (the 34 replacement exports in `win32-dbghelp-ext`), preserving
+    // `win32_shell_misc` / `win32_dbghelp_imm` in `minimal` / pruned builds
+    // when the owning shard is omitted.
+    let skip_flags = ext_band_skip_flags_from_mask(b.shard_loaded_mask)
     let u32_idx = WSHARD_SID_USER32.to_u64()
-    if u32_idx < b.shard_exports.len() && !b.shard_exports[u32_idx].recs.is_empty() {
-        apply_wuser32_comctl32_overrides(mut reg, b.shard_exports[u32_idx])
+    if skip_flags.skip_comctl32 && u32_idx < b.shard_exports.len() && !b.shard_exports[u32_idx].recs.is_empty() {
+        apply_shard_dll_fn_overrides(mut reg, b.shard_exports[u32_idx], "comctl32.dll")
+    }
+    let diag_idx = WSHARD_SID_DIAG.to_u64()
+    if skip_flags.skip_dbghelp && diag_idx < b.shard_exports.len() && !b.shard_exports[diag_idx].recs.is_empty() {
+        apply_shard_dll_fn_overrides(mut reg, b.shard_exports[diag_idx], "dbghelp.dll")
     }
     backfill_w45_companion_ordinals(mut reg)
     true
@@ -753,49 +809,15 @@ priv fn append_w45_mapper_exports(
     merge_dll_batch_dedup_ords(mut lists, mut fn_batch)
     merge_dll_batch_dedup_ords(mut lists, mut data_batch)
     merge_dll_batch_dedup_ords(mut lists, mut fwd_batch)
-    // Mirror exact `wuser32` `comctl32.dll` `.FnPtr` overrides into the synthetic PE EAT.
+    // Mirror exact `wuser32` `comctl32.dll` and `wdiag` `dbghelp.dll` `.FnPtr`
+    // overrides into the synthetic PE EAT (matching `init_and_register_w45`).
     let u32_idx = WSHARD_SID_USER32.to_u64()
     if u32_idx < cached.len() && !cached[u32_idx].recs.is_empty() {
-        let cc_canon = port_manifest.dll_map.canonical_dll("comctl32.dll")
-        if lists.remove(cc_canon.clone()) is .Some(exps) {
-            let by_name: Map<str, u64> = Map.new()
-            let by_ord: Map<u16, u64> = Map.new()
-            let str_view = cached[u32_idx].strs.view_of()
-            for rec in cached[u32_idx].recs {
-                let .Some(dec) = port_wave_abi.decode_export_rec(rec, str_view) else { continue }
-                if dec.kind == port_wave_abi.WAVE_EXPORT_KIND_FN_PTR
-                    && std.text.eq_ignore_ascii_case(dec.dll, "comctl32.dll")
-                {
-                    if dec.name is .Some(nm) {
-                        by_name.insert(nm.clone(), dec.va)
-                    }
-                    if dec.ordinal is .Some(ord) && ord != 0u16 {
-                        by_ord.insert(ord, dec.va)
-                    }
-                }
-            }
-            if !by_name.is_empty() || !by_ord.is_empty() {
-                for ei in 0u64..exps.len() {
-                    if exps[ei].name is .Some(nm) {
-                        if by_name.lookup(nm) is .Some(new_va) {
-                            let cur = exps[ei].clone()
-                            let owned_nm = nm.clone()
-                            if cur.ordinals.is_empty() {
-                                exps[ei] = port_builtin_pe.ImageExport.code(owned_nm, new_va)
-                            } else {
-                                exps[ei] = port_builtin_pe.ImageExport.code_with_ordinals(.Some(owned_nm), cur.ordinals, new_va)
-                            }
-                        }
-                    } else if exps[ei].ordinals.len() == 1u64 {
-                        let ord = exps[ei].ordinals[0]
-                        if by_ord.lookup(ord) is .Some(new_va) {
-                            exps[ei] = port_builtin_pe.ImageExport.ordinal_code(ord, new_va)
-                        }
-                    }
-                }
-            }
-            lists.insert(cc_canon, move exps)
-        }
+        apply_shard_dll_eat_overrides(mut lists, cached[u32_idx], "comctl32.dll")
+    }
+    let diag_idx = WSHARD_SID_DIAG.to_u64()
+    if diag_idx < cached.len() && !cached[diag_idx].recs.is_empty() {
+        apply_shard_dll_eat_overrides(mut lists, cached[diag_idx], "dbghelp.dll")
     }
     append_w45_companion_eat_ordinals(mut lists, reg)
 }

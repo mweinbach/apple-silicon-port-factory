@@ -283,20 +283,35 @@ priv fn wd_symbolize(addr: u64) -> Option<str> needs {
     port_wave_abi.WaveHostSys,
 } {
     if addr == 0u64 { return .None }
-    let sc = wb_scratch_alloc(512u64)?
-    defer wb_scratch_free(sc)
-    let zeros = Vec.zeroed_u8(512u64)
-    if !wb_stage_bytes(sc.0, zeros.view_of()) { return .None }
-    let disp_va = sc.0
-    let sym_va = sc.0 + 16u64
-    // SYMBOL_INFO: SizeOfStruct(+0)=88, MaxNameLen(+0x50)=256, Name(+0x54).
-    port_guest_mem.GuestMemSys.wr_u32(sym_va, 88u32)
-    port_guest_mem.GuestMemSys.wr_u32(sym_va + 0x50u64, 256u32)
-    let a: [u64; 4] = [WB_INVALID_HANDLE, addr, disp_va, sym_va]
-    let ok = wd_peer_call(SLOT_HEX_DBGHELP_EXT, "dbghelp.dll", "SymFromAddr", a, true)?
-    if ok == 0u64 { return .None }
-    let name = wb_read_cstr(sym_va + 0x54u64, 256u64) ?? ""
-    if name.is_empty() { .None } else { .Some(move name) }
+    let (base, size, is_builtin) = wb_get_module_by_addr(addr)?
+    if base == 0u64 || addr < base { return .None }
+    let rva = addr - base
+    if size != 0u32 && rva >= size.to_u64() { return .None }
+    let _ = is_builtin
+    let mpath = wb_module_path(base) ?? ""
+    let stem = wb_basename(mpath)
+    if stem.is_empty() { return .None }
+    let b = std.bytes.Bytes.with_capacity(stem.len() + 20u64)
+    b.push_str(stem)
+    b.push_str("+0x")
+    let hex_digits = "0123456789abcdef"
+    if rva == 0u64 {
+        b.push_byte('0')
+    } else {
+        let rev: [u8; 16] = [0u8; 16]
+        let n: u64 = 0u64
+        let v = rva
+        while v > 0u64 {
+            rev[n] = hex_digits.byte(v & 0xFu64)
+            v = v >> 4u32
+            n += 1u64
+        }
+        while n > 0u64 {
+            n -= 1u64
+            b.push_byte(rev[n])
+        }
+    }
+    .Some(std.text.from_utf8_lossy(b.view_of()))
 }
 
 priv fn wd_get_thread_selector_entry(

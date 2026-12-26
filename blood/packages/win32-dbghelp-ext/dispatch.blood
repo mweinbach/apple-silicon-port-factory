@@ -228,9 +228,11 @@ pub fn export_id_from_va(va: u64) -> Option<u32> {
     export_id_from_va_at(DISPATCH_BASE, DISPATCH_STRIDE, va)
 }
 
-/// Return `true` iff `va` maps to an active export token in the default slot `0x60` band.
+/// Return `true` iff `va` maps to an active export token (primary or 34-slot
+/// replacement sub-band) in the default slot `0x60` band.
 pub fn is_dispatch_va(va: u64) -> bool {
     export_id_from_va(va).is_some()
+        || dbghelp_repl_slot_from_va_at(DISPATCH_BASE, DISPATCH_STRIDE, va).is_some()
 }
 
 /// Return the fixed ordinal for slot ID `id` (`dbghelp.spec` defines none).
@@ -254,21 +256,139 @@ priv fn has_direct_concrete_name(reg: win32_abi_core.DllRegistry, name: str) -> 
     }
 }
 
-priv fn canonical_export_index(i: u64) -> u64 {
+/// Exact case-sensitive names of the 34 core `dbghelp.dll` replacement exports
+/// (matching `win32_dbghelp_imm` indices `0..34`), mapped at `+DBGHELP_REPL_BASE_OFFSET`.
+pub const DBGHELP_REPL_NAMES: [str; 34] = [
+    "ImageNtHeader",
+    "ImageRvaToSection",
+    "ImageRvaToVa",
+    "ImageDirectoryEntryToData",
+    "ImageDirectoryEntryToDataEx",
+    "SymSetOptions",
+    "SymGetOptions",
+    "SymInitialize",
+    "SymInitializeW",
+    "SymCleanup",
+    "SymRefreshModuleList",
+    "SymLoadModule64",
+    "SymLoadModuleEx",
+    "SymLoadModuleExW",
+    "SymUnloadModule64",
+    "SymGetModuleBase64",
+    "SymGetModuleInfo64",
+    "SymGetModuleInfoW64",
+    "SymFromAddr",
+    "SymFromAddrW",
+    "SymGetSymFromAddr64",
+    "SymFromName",
+    "SymFromNameW",
+    "SymGetLineFromAddr64",
+    "SymGetLineFromAddrW64",
+    "SymSetSearchPath",
+    "SymSetSearchPathW",
+    "SymGetSearchPath",
+    "SymGetSearchPathW",
+    "UnDecorateSymbolName",
+    "UnDecorateSymbolNameW",
+    "StackWalk64",
+    "SymFunctionTableAccess64",
+    "MiniDumpWriteDump",
+]
+
+/// Return the exact `dbghelp.dll` replacement export name for slot ID `0..DBGHELP_REPL_COUNT`.
+pub fn dbghelp_repl_name_by_id(id: u32) -> Option<str> {
+    let idx = id.to_u64()
+    if idx >= DBGHELP_REPL_COUNT { return .None }
+    .Some(DBGHELP_REPL_NAMES[idx].clone())
+}
+
+/// Look up a replacement slot ID (`0..DBGHELP_REPL_COUNT`) by exact case-sensitive name.
+pub fn dbghelp_repl_id_by_name(name: str) -> Option<u32> {
+    for i in 0u64..DBGHELP_REPL_COUNT {
+        if DBGHELP_REPL_NAMES[i] == name { return .Some(i.to_u32()) }
+    }
+    .None
+}
+
+/// Return the default synthetic dispatch VA for replacement slot ID `0..DBGHELP_REPL_COUNT`.
+pub fn dbghelp_repl_va_by_id(id: u32) -> Option<u64> {
+    if id.to_u64() >= DBGHELP_REPL_COUNT { return .None }
+    .Some(DBGHELP_REPL_BASE + (id.to_u64() * DISPATCH_STRIDE))
+}
+
+/// Decode a replacement slot ID (`0..DBGHELP_REPL_COUNT`) from synthetic VA `va` at `(base, stride)`.
+pub fn dbghelp_repl_slot_from_va_at(base: u64, stride: u64, va: u64) -> Option<u32> {
+    if base == 0u64 || stride == 0u64 { return .None }
+    let .Some(rbase) = checked_add64(base, DBGHELP_REPL_BASE_OFFSET) else { return .None }
+    if va < rbase { return .None }
+    let off = va - rbase
+    if (off % stride) != 0u64 { return .None }
+    let idx = off / stride
+    if idx >= DBGHELP_REPL_COUNT { return .None }
+    .Some(idx.to_u32())
+}
+
+priv fn canonical_export_va(base: u64, stride: u64, i: u64) -> u64 {
+    let rbase = base + DBGHELP_REPL_BASE_OFFSET
     match i {
-        56u64 => 57u64 // SymEnumerateSymbols -> SymEnumerateSymbols64
-        58u64 => 59u64 // SymEnumerateSymbolsW -> SymEnumerateSymbolsW64
-        105u64 => 106u64 // SymGetSymFromName -> SymGetSymFromName64
-        107u64 => 108u64 // SymGetSymNext -> SymGetSymNext64
-        109u64 => 110u64 // SymGetSymPrev -> SymGetSymPrev64
-        129u64 => 130u64 // SymRegisterCallback -> SymRegisterCallback64
-        132u64 => 133u64 // SymRegisterFunctionEntryCallback -> SymRegisterFunctionEntryCallback64
-        _ => i
+        // Cross-band canonical aliases into the 34-slot replacement sub-band.
+        25u64 => rbase + 31u64 * stride  // StackWalk -> StackWalk64
+        72u64 => rbase + 32u64 * stride  // SymFunctionTableAccess -> SymFunctionTableAccess64
+        77u64 => rbase + 23u64 * stride  // SymGetLineFromAddr -> SymGetLineFromAddr64
+        78u64 => rbase + 24u64 * stride  // SymGetLineFromAddrW -> SymGetLineFromAddrW64
+        90u64 => rbase + 15u64 * stride  // SymGetModuleBase -> SymGetModuleBase64
+        91u64 => rbase + 16u64 * stride  // SymGetModuleInfo -> SymGetModuleInfo64
+        92u64 => rbase + 17u64 * stride  // SymGetModuleInfoW -> SymGetModuleInfoW64
+        104u64 => rbase + 20u64 * stride // SymGetSymFromAddr -> SymGetSymFromAddr64
+        118u64 => rbase + 11u64 * stride // SymLoadModule -> SymLoadModule64
+        163u64 => rbase + 14u64 * stride // SymUnloadModule -> SymUnloadModule64
+        // Intra-band canonical aliases.
+        4u64 => base + 5u64 * stride     // EnumerateLoadedModules -> EnumerateLoadedModules64
+        6u64 => base + 5u64 * stride     // EnumerateLoadedModulesEx -> EnumerateLoadedModules64
+        7u64 => base + 8u64 * stride     // EnumerateLoadedModulesExW -> EnumerateLoadedModulesW64
+        27u64 => base + 28u64 * stride   // SymAddSourceStream -> SymAddSourceStreamA
+        53u64 => base + 54u64 * stride   // SymEnumerateModules -> SymEnumerateModules64
+        56u64 => base + 57u64 * stride   // SymEnumerateSymbols -> SymEnumerateSymbols64
+        58u64 => base + 59u64 * stride   // SymEnumerateSymbolsW -> SymEnumerateSymbolsW64
+        81u64 => base + 82u64 * stride   // SymGetLineFromName -> SymGetLineFromName64
+        84u64 => base + 85u64 * stride   // SymGetLineNext -> SymGetLineNext64
+        87u64 => base + 88u64 * stride   // SymGetLinePrev -> SymGetLinePrev64
+        105u64 => base + 106u64 * stride // SymGetSymFromName -> SymGetSymFromName64
+        107u64 => base + 108u64 * stride // SymGetSymNext -> SymGetSymNext64
+        109u64 => base + 110u64 * stride // SymGetSymPrev -> SymGetSymPrev64
+        121u64 => base + 122u64 * stride // SymMatchString -> SymMatchStringA
+        129u64 => base + 130u64 * stride // SymRegisterCallback -> SymRegisterCallback64
+        132u64 => base + 133u64 * stride // SymRegisterFunctionEntryCallback -> SymRegisterFunctionEntryCallback64
+        161u64 => base + 162u64 * stride // SymUnDName -> SymUnDName64
+        _ => base + i * stride
     }
 }
 
-/// Register the 166 `dbghelp.dll` exports into `reg` at `(base, stride)`,
-/// preserving any pre-existing direct concrete `.FnPtr`/`.DataPtr` entries.
+/// Register the 34 core `dbghelp.dll` replacement exports at
+/// `base + DBGHELP_REPL_BASE_OFFSET + i * stride`, preserving any pre-existing
+/// direct concrete `.FnPtr`/`.DataPtr` entries.
+pub fn register_dbghelp_replacements(
+    mut reg: win32_abi_core.DllRegistry,
+    base: u64,
+    stride: u64,
+) -> u64 {
+    if base == 0u64 || stride == 0u64 { return 0u64 }
+    let .Some(rbase) = checked_add64(base, DBGHELP_REPL_BASE_OFFSET) else { return 0u64 }
+    let .Some(rspan) = checked_mul64(DBGHELP_REPL_COUNT, stride) else { return 0u64 }
+    if checked_add64(rbase, rspan).is_none() { return 0u64 }
+    let added = 0u64
+    for i in 0u64..DBGHELP_REPL_COUNT {
+        let name = DBGHELP_REPL_NAMES[i].clone()
+        if has_direct_concrete_name(reg, name) { continue }
+        reg.register_export(DBGHELP_DLL, .Name(move name), .FnPtr(rbase + i * stride))
+        added += 1u64
+    }
+    added
+}
+
+/// Register all 200 `dbghelp.dll` exports (166 primary + 34 core replacements)
+/// into `reg` at `(base, stride)`, preserving any pre-existing direct concrete
+/// `.FnPtr`/`.DataPtr` entries.
 pub fn register_exports_at(
     mut reg: win32_abi_core.DllRegistry,
     base: u64,
@@ -278,18 +398,21 @@ pub fn register_exports_at(
     if stride == 0u64 { fail .ZeroStride }
     let .Some(span) = checked_mul64(EXPORT_COUNT, stride) else { fail .AddressOverflow }
     if checked_add64(base, span).is_none() { fail .AddressOverflow }
+    let .Some(rbase) = checked_add64(base, DBGHELP_REPL_BASE_OFFSET) else { fail .AddressOverflow }
+    let .Some(rspan) = checked_mul64(DBGHELP_REPL_COUNT, stride) else { fail .AddressOverflow }
+    if checked_add64(rbase, rspan).is_none() { fail .AddressOverflow }
     let added = 0u64
     for i in 0u64..EXPORT_COUNT {
         let name = EXPORT_NAMES[i].clone()
         if has_direct_concrete_name(reg, name) { continue }
-        let va = base + canonical_export_index(i) * stride
+        let va = canonical_export_va(base, stride, i)
         reg.register_export(DBGHELP_DLL, .Name(move name), .FnPtr(va))
         added += 1u64
     }
-    added
+    added + register_dbghelp_replacements(mut reg, base, stride)
 }
 
-/// Register the 166 `dbghelp.dll` exports into `reg` at `(DISPATCH_BASE, DISPATCH_STRIDE)`.
+/// Register all 200 `dbghelp.dll` exports (166 primary + 34 replacements) into `reg` at `(DISPATCH_BASE, DISPATCH_STRIDE)`.
 pub fn register_exports(mut reg: win32_abi_core.DllRegistry) -> u64 {
     match try register_exports_at(mut reg, DISPATCH_BASE, DISPATCH_STRIDE) {
         .Ok(n) => n
@@ -502,6 +625,52 @@ pub fn dispatch_by_id_with_host(
     }
 }
 
+/// Dispatch one of the 34 core `dbghelp.dll` replacement slots (`0..DBGHELP_REPL_COUNT`).
+pub fn dispatch_dbghelp_repl_by_id_with_host(
+    mut st: DbghelpExtState,
+    id: u32,
+    a: Win64Args,
+) -> Option<u64> needs { port_guest_mem.GuestMemSys, DbghelpExtHost } {
+    if st.destroyed { return .None }
+    match id {
+        0u32 => .Some(image_nt_header(a.rcx))
+        1u32 => .Some(image_rva_to_section(a.rcx, a.rdx, a.u32(2u64)))
+        2u32 => .Some(image_rva_to_va(a.rcx, a.rdx, a.u32(2u64), a.r9))
+        3u32 => .Some(image_directory_entry_to_data(a.rcx, a.u8(1u64), a.u16(2u64), a.r9))
+        4u32 => .Some(image_directory_entry_to_data_ex(a.rcx, a.u8(1u64), a.u16(2u64), a.r9, a.arg(4u64)))
+        5u32 => .Some(sym_set_options(mut st, a.u32(0u64)).to_u64())
+        6u32 => .Some(sym_get_options(st).to_u64())
+        7u32 => .Some(i32_to_rax(sym_initialize(mut st, a.rcx, a.rdx, a.i32(2u64))))
+        8u32 => .Some(i32_to_rax(sym_initialize_w(mut st, a.rcx, a.rdx, a.i32(2u64))))
+        9u32 => .Some(i32_to_rax(sym_cleanup(mut st, a.rcx)))
+        10u32 => .Some(i32_to_rax(sym_refresh_module_list(mut st, a.rcx)))
+        11u32 => .Some(sym_load_module_64(mut st, a.rcx, a.rdx, a.r8, a.r9, a.arg(4u64), a.u32(5u64)))
+        12u32 => .Some(sym_load_module_ex(mut st, a.rcx, a.rdx, a.r8, a.r9, a.arg(4u64), a.u32(5u64), a.arg(6u64), a.u32(7u64)))
+        13u32 => .Some(sym_load_module_ex_w(mut st, a.rcx, a.rdx, a.r8, a.r9, a.arg(4u64), a.u32(5u64), a.arg(6u64), a.u32(7u64)))
+        14u32 => .Some(i32_to_rax(sym_unload_module_64(mut st, a.rcx, a.rdx)))
+        15u32 => .Some(sym_get_module_base_64(st, a.rcx, a.rdx))
+        16u32 => .Some(i32_to_rax(sym_get_module_info_64(st, a.rcx, a.rdx, a.r8)))
+        17u32 => .Some(i32_to_rax(sym_get_module_info_w64(st, a.rcx, a.rdx, a.r8)))
+        18u32 => .Some(i32_to_rax(sym_from_addr(mut st, a.rcx, a.rdx, a.r8, a.r9)))
+        19u32 => .Some(i32_to_rax(sym_from_addr_w(mut st, a.rcx, a.rdx, a.r8, a.r9)))
+        20u32 => .Some(i32_to_rax(sym_get_sym_from_addr_64(mut st, a.rcx, a.rdx, a.r8, a.r9)))
+        21u32 => .Some(i32_to_rax(sym_from_name(mut st, a.rcx, a.rdx, a.r8)))
+        22u32 => .Some(i32_to_rax(sym_from_name_w(mut st, a.rcx, a.rdx, a.r8)))
+        23u32 => .Some(i32_to_rax(sym_get_line_from_addr_64(mut st, a.rcx, a.rdx, a.r8, a.r9)))
+        24u32 => .Some(i32_to_rax(sym_get_line_from_addr_w64(mut st, a.rcx, a.rdx, a.r8, a.r9)))
+        25u32 => .Some(i32_to_rax(sym_set_search_path(mut st, a.rcx, a.rdx)))
+        26u32 => .Some(i32_to_rax(sym_set_search_path_w(mut st, a.rcx, a.rdx)))
+        27u32 => .Some(i32_to_rax(sym_get_search_path(st, a.rcx, a.rdx, a.u32(2u64))))
+        28u32 => .Some(i32_to_rax(sym_get_search_path_w(st, a.rcx, a.rdx, a.u32(2u64))))
+        29u32 => .Some(undecorate_symbol_name(a.rcx, a.rdx, a.u32(2u64), a.u32(3u64)).to_u64())
+        30u32 => .Some(undecorate_symbol_name_w(a.rcx, a.rdx, a.u32(2u64), a.u32(3u64)).to_u64())
+        31u32 => .Some(i32_to_rax(stack_walk_64(mut st, a.u32(0u64), a.rdx, a.r8, a.r9, a.arg(4u64), a.arg(5u64), a.arg(6u64), a.arg(7u64), a.arg(8u64))))
+        32u32 => .Some(sym_function_table_access_64(st, a.rcx, a.rdx))
+        33u32 => .Some(i32_to_rax(mini_dump_write_dump(st, a.rcx, a.u32(1u64), a.r8, a.u32(3u64), a.arg(4u64), a.arg(5u64), a.arg(6u64))))
+        _ => .None
+    }
+}
+
 /// Dispatch an export VA relative to `(base, stride)` with active `DbghelpExtHost`.
 pub fn dispatch_va_at_with_host(
     mut st: DbghelpExtState,
@@ -511,8 +680,13 @@ pub fn dispatch_va_at_with_host(
     a: Win64Args,
 ) -> Option<u64> needs { port_guest_mem.GuestMemSys, DbghelpExtHost } {
     if st.destroyed { return .None }
-    let .Some(id) = export_id_from_va_at(base, stride, va) else { return .None }
-    dispatch_by_id_with_host(mut st, id, a)
+    if export_id_from_va_at(base, stride, va) is .Some(id) {
+        return dispatch_by_id_with_host(mut st, id, a)
+    }
+    if dbghelp_repl_slot_from_va_at(base, stride, va) is .Some(rid) {
+        return dispatch_dbghelp_repl_by_id_with_host(mut st, rid, a)
+    }
+    .None
 }
 
 /// Dispatch an export VA relative to `(base, stride)` using fail-closed
@@ -575,6 +749,11 @@ pub fn dispatch_by_name(
     a: Win64Args,
 ) -> Option<u64> needs { port_guest_mem.GuestMemSys, DbghelpExtHost } {
     if st.destroyed { return .None }
-    let .Some(id) = export_id_by_name(name) else { return .None }
-    dispatch_by_id_with_host(mut st, id, a)
+    if export_id_by_name(name) is .Some(id) {
+        return dispatch_by_id_with_host(mut st, id, a)
+    }
+    if dbghelp_repl_id_by_name(name) is .Some(rid) {
+        return dispatch_dbghelp_repl_by_id_with_host(mut st, rid, a)
+    }
+    .None
 }

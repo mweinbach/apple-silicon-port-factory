@@ -133,10 +133,18 @@ priv layer WaveDbghelpExtHost: win32_dbghelp_ext.DbghelpExtHost needs {
     fn set_env(key: str, value: Option<str>) -> bool { wb_set_env(key, value) }
     fn default_search_path() -> Option<str> {
         let parts: Vec<str> = []
-        if wb_vfs_cwd() is .Some(cwd) && !cwd.is_empty() { parts.push(move cwd) }
-        if wb_get_env("_NT_SYMBOL_PATH") is .Some(p) && !p.is_empty() { parts.push(move p) }
-        if wb_get_env("_NT_ALT_SYMBOL_PATH") is .Some(p) && !p.is_empty() { parts.push(move p) }
-        if parts.is_empty() { .None } else { .Some(std.text.join(parts, ";")) }
+        if wb_get_module_by_name("") is .Some((base, _, _)) {
+            if wb_module_path(base) is .Some(exe) {
+                let dir = wb_parent_dir(exe)
+                if !dir.is_empty() { parts.push(move dir) }
+            }
+        }
+        parts.push(".")
+        parts.push("C:\\Windows\\System32")
+        parts.push("C:\\Windows\\system")
+        parts.push("C:\\Windows")
+        if wb_get_env("PATH") is .Some(p) && !p.is_empty() { parts.push(move p) }
+        .Some(std.text.join(parts, ";"))
     }
     fn abs_win_path(raw: str) -> Option<str> { wb_vfs_full_path_w(raw).ok() }
     fn list_mounts() -> Option<Vec<win32_dbghelp_ext.HostMount>> {
@@ -249,6 +257,12 @@ priv layer WaveDbghelpExtHost: win32_dbghelp_ext.DbghelpExtHost needs {
     }
     fn fs_read_handle(handle: u64, max_bytes: u64) -> win32_dbghelp_ext.HostHandleBytes {
         let win_path = wb_vfs_final_path(handle) ?? ""
+        let saved = wb_vfs_seek(handle, 0i64, 1u32).ok()
+        defer {
+            if saved is .Some(pos) {
+                let _ = wb_vfs_seek(handle, pos.cast_signed(), 0u32)
+            }
+        }
         let _ = wb_vfs_seek(handle, 0i64, 0u32)
         match wb_vfs_read(handle, max_bytes) {
             .Ok(bytes) => win32_dbghelp_ext.HostHandleBytes { err: 0u32, win_path: move win_path, bytes: move bytes }
@@ -308,9 +322,11 @@ priv layer WaveDbghelpExtHost: win32_dbghelp_ext.DbghelpExtHost needs {
         let src_va = sc.0
         let dst_va = sc.0 + name.len() + 16u64
         if wb_stage_cstr(src_va, name.len() + 16u64, name).is_none() { return .None }
-        let a: [u64; 4] = [src_va, dst_va, 4096u64, flags.to_u64()]
-        let (rc, rep) = wb_dispatch_export_no_self(SLOT_HEX_DBGHELP_EXT, "dbghelp.dll", "UnDecorateSymbolName", a)
-        if rc != port_wave_abi.WAVE_HOST_OK || wb_lo32(rep.r0) == 0u32 { return .None }
+        // `dbghelp.dll!UnDecorateSymbolName` now lives in slot `0x60`; delegate
+        // MSVC undecoration to `ucrtbase.dll!__unDName` (`win32-ucrt-sys`).
+        let a: [u64; 6] = [dst_va, src_va, 4096u64, 0u64, 0u64, (flags & 0xFFFFu32).to_u64()]
+        let (rc, rep) = wb_dispatch_export_no_self(SLOT_HEX_DBGHELP_EXT, "ucrtbase.dll", "__unDName", a)
+        if rc != port_wave_abi.WAVE_HOST_OK || rep.r0 == 0u64 { return .None }
         wb_read_cstr(dst_va, 4096u64)
     }
 }
@@ -786,13 +802,13 @@ priv layer WavePdhPerfExtHost: win32_pdh_perf_ext.PdhPerfExtHost needs {
         rc == port_wave_abi.WAVE_HOST_OK && rep.r0 != 0u64
     }
     fn start_query_timer(
-        _query_id: u64,
-        _interval_secs: u32,
-        _event_handle: u64,
+        query_id: u64,
+        interval_secs: u32,
+        event_handle: u64,
     ) -> u64 fails { win32_pdh_perf_ext.PdhError } {
-        fail .Code(win32_pdh_perf_ext.PDH_NOT_IMPLEMENTED)
+        wd_pdh_start_query_timer(query_id, interval_secs, event_handle)?
     }
-    fn stop_query_timer(_timer_id: u64) {}
+    fn stop_query_timer(timer_id: u64) { wd_pdh_stop_query_timer(timer_id) }
     fn start_pla_collector(
         _subkey: str,
         _interval_ms: u64,
