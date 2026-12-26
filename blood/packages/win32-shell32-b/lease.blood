@@ -1,0 +1,1069 @@
+// SPDX-License-Identifier: LGPL-2.1-or-later
+// Derived from crates/win32-rt/src/misc/shell32.rs and
+// crates/win32-rt/src/misc/shell32/{filemenu,wine_com}.rs,
+// adapted from Wine 12.0-rc2 dlls/shell32/{pidl,shellole,shlmenu}.c.
+// Copyright (C) 1993-2026 the Wine project authors; 1997 Marcus Meissner,
+// 1998-2002 Juergen Schmied, 1999 Kai Morich, 2004 Mike Hearn for CodeWeavers,
+// 2005 Robert Shearman, 2011 Jay Yang. See THIRD_PARTY_NOTICES.md and LICENSE-LGPL-2.1.
+// Ownership-transfer lease service and unlocked re-entrant dispatchers for
+// `win32_shell32_b` (slot `0x1A`), releasing the slot lease across
+// `IShellFolder`/`IEnumIDList` proxy calls, `IClassFactory::CreateInstance` /
+// `LockServer`, `SHCoCreateInstance`, `FileMenu_*` icon/enumeration/callback
+// loops, and external shell-instance creation.
+
+namespace win32_shell32_b
+
+/// Ownership-transfer lease over `Shell32BState` (mirrors `CombaseCStateLease`).
+pub service Shell32BStateLease {
+    fn take() -> Option<Shell32BState>
+    fn put(move st: Shell32BState)
+}
+
+/// Outcome of `try_dispatch_unlocked`.
+@derive(Copy)
+pub enum Shell32BUnlockedResult {
+    Handled(u64)
+    StateUnavailable
+    Fallback
+}
+
+priv fn s32b_alloc_unlocked(size: u64, zero: bool) -> u64 needs {
+    port_guest_mem.GuestMemSys, Shell32BStateLease
+} {
+    let .Some(st) = Shell32BStateLease.take() else { return 0u64 }
+    let p = heap_alloc_raw(mut st, size, zero)
+    Shell32BStateLease.put(move st)
+    p
+}
+
+priv fn s32b_alloc_bytes_unlocked(data: [u8]) -> u64 needs {
+    port_guest_mem.GuestMemSys, Shell32BStateLease
+} {
+    let .Some(st) = Shell32BStateLease.take() else { return 0u64 }
+    let p = alloc_scratch_bytes(mut st, data)
+    Shell32BStateLease.put(move st)
+    p
+}
+
+priv fn s32b_free_unlocked(va: u64) needs {
+    port_guest_mem.GuestMemSys, Shell32BStateLease
+} {
+    if va == 0u64 { return }
+    let .Some(st) = Shell32BStateLease.take() else { return }
+    heap_free_raw(mut st, va)
+    Shell32BStateLease.put(move st)
+}
+
+priv fn s32b_free_cotask_unlocked(va: u64) needs {
+    port_guest_mem.GuestMemSys, Shell32BHost, Shell32BStateLease
+} {
+    if va == 0u64 { return }
+    let .Some(st) = Shell32BStateLease.take() else {
+        let _ = Shell32BHost.co_task_mem_free(va)
+        return
+    }
+    free_cotask(mut st, va)
+    Shell32BStateLease.put(move st)
+}
+
+priv fn s32b_com_call_raw_unlocked(
+    obj_va: u64,
+    slot: u64,
+    extra: [u64],
+) -> Option<u64> needs { port_guest_mem.GuestMemSys, Shell32BHost, Shell32BStateLease } {
+    let .Some(fn_va) = com_method(obj_va, slot) else { return .None }
+    if is_com_vtable_va(fn_va) {
+        let s_idx = (fn_va - COM_VTABLE_BASE) / DISPATCH_STRIDE
+        let rdx = if extra.len() > 0u64 { extra[0u64] } else { 0u64 }
+        let r8 = if extra.len() > 1u64 { extra[1u64] } else { 0u64 }
+        let r9 = if extra.len() > 2u64 { extra[2u64] } else { 0u64 }
+        let stack_va: u64 = 0u64
+        if extra.len() > 3u64 {
+            let n = extra.len() - 3u64
+            let p = s32b_alloc_unlocked(n * 8u64, false)
+            if p == 0u64 { return .None }
+            for i in 0u64..n {
+                port_guest_mem.GuestMemSys.wr_u64(p + i * 8u64, extra[3u64 + i])
+            }
+            stack_va = p
+        }
+        let a = Win64Args { rcx: obj_va, rdx, r8, r9, stack_args_va: stack_va }
+        let out: Option<u64> = match try_dispatch_unlocked(fn_va, a) {
+            .Handled(r) => .Some(r)
+            .StateUnavailable => .None
+            .Fallback => {
+                let .Some(st) = Shell32BStateLease.take() else {
+                    if stack_va != 0u64 { s32b_free_unlocked(stack_va) }
+                    return .None
+                }
+                let r = dispatch_com_slot(mut st, s_idx, a)
+                Shell32BStateLease.put(move st)
+                r
+            }
+        }
+        if stack_va != 0u64 { s32b_free_unlocked(stack_va) }
+        return out
+    }
+    let all: Vec<u64> = Vec.with_capacity(1u64 + extra.len())
+    all.push(obj_va)
+    for i in 0u64..extra.len() { all.push(extra[i]) }
+    Shell32BHost.call_guest(fn_va, all.view_of())
+}
+
+priv fn s32b_com_call_slot3_unlocked(
+    obj_va: u64,
+    slot: u64,
+    a0: u64,
+    a1: u64,
+    a2: u64,
+) -> i32 needs { port_guest_mem.GuestMemSys, Shell32BHost, Shell32BStateLease } {
+    let args: [u64; 3] = [a0, a1, a2]
+    let .Some(r) = s32b_com_call_raw_unlocked(obj_va, slot, args) else { return E_NOINTERFACE }
+    low_u32(r).cast_signed()
+}
+
+priv fn s32b_com_release_unlocked(obj_va: u64) -> u32 needs {
+    port_guest_mem.GuestMemSys, Shell32BHost, Shell32BStateLease
+} {
+    if obj_va == 0u64 { return 0u32 }
+    let empty: [u64; 0] = []
+    low_u32(s32b_com_call_raw_unlocked(obj_va, 2u64, empty) ?? 0u64)
+}
+
+priv fn s32b_com_qi_va_unlocked(obj_va: u64, iid_va: u64) -> (i32, u64) needs {
+    port_guest_mem.GuestMemSys, Shell32BHost, Shell32BStateLease
+} {
+    let .Some(iid) = rd_guid(iid_va) else { return (E_POINTER, 0u64) }
+    if obj_va == 0u64 { return (E_INVALIDARG, 0u64) }
+    let scratch = s32b_alloc_unlocked(24u64, true)
+    if scratch == 0u64 { return (E_OUTOFMEMORY, 0u64) }
+    let _ = wr_guid(scratch, iid)
+    let args: [u64; 2] = [scratch, scratch + 16u64]
+    let hr = match s32b_com_call_raw_unlocked(obj_va, 0u64, args) {
+        .Some(r) => low_u32(r).cast_signed()
+        .None => E_NOINTERFACE
+    }
+    let out = rd_u64(scratch + 16u64) ?? 0u64
+    s32b_free_unlocked(scratch)
+    (hr, out)
+}
+
+priv fn s32b_create_shell_instance_unlocked(
+    clsid: Guid,
+    iid: Guid,
+    outer_va: u64,
+    out_va: u64,
+) -> Option<i32> needs { port_guest_mem.GuestMemSys, Shell32BHost, Shell32BStateLease } {
+    if Shell32BStateLease.take() is .Some(st) {
+        let local = create_folder_instance(mut st, clsid, iid, outer_va, out_va)
+        Shell32BStateLease.put(move st)
+        if local.is_some() { return local }
+    } else {
+        return .Some(E_FAIL)
+    }
+    if Shell32BHost.shell_create_external_instance(clsid, iid, outer_va) is .Some((hr, obj)) {
+        if out_va != 0u64 {
+            let _ = wr_u64(out_va, if hr >= 0i32 { obj } else { 0u64 })
+        }
+        return .Some(hr)
+    }
+    .None
+}
+
+priv fn s32b_sh_co_create_instance_unlocked(
+    class_name_va: u64,
+    clsid_va_in: u64,
+    outer_va: u64,
+    iid_va: u64,
+    out_va: u64,
+) -> Shell32BUnlockedResult needs { port_guest_mem.GuestMemSys, Shell32BHost, Shell32BStateLease } {
+    let .Some(probe) = Shell32BStateLease.take() else { return .StateUnavailable }
+    let dead = probe.destroyed
+    Shell32BStateLease.put(move probe)
+    if dead { return .Fallback }
+    if out_va == 0u64 { return .Handled(i32_to_u64(E_POINTER)) }
+    wr_null_out(out_va)
+    let parsed_va: u64 = 0u64
+    let clsid_va = if clsid_va_in == 0u64 {
+        if class_name_va == 0u64 { return .Handled(i32_to_u64(REGDB_E_CLASSNOTREG)) }
+        parsed_va = s32b_alloc_unlocked(16u64, true)
+        if parsed_va == 0u64 { return .Handled(i32_to_u64(E_OUTOFMEMORY)) }
+        let hr = Shell32BHost.clsid_from_string(class_name_va, parsed_va)
+        if hr < 0i32 {
+            s32b_free_unlocked(parsed_va)
+            return .Handled(i32_to_u64(hr))
+        }
+        parsed_va
+    } else {
+        clsid_va_in
+    }
+    let iid_opt = rd_guid(iid_va)
+    let cls_opt = rd_guid(clsid_va)
+    if iid_opt.is_none() || cls_opt.is_none() {
+        if parsed_va != 0u64 { s32b_free_unlocked(parsed_va) }
+        return .Handled(i32_to_u64(E_POINTER))
+    }
+    let .Some(iid) = iid_opt else { return .Handled(i32_to_u64(E_POINTER)) }
+    let .Some(class) = cls_opt else { return .Handled(i32_to_u64(E_POINTER)) }
+    if class != CLSID_SHELL_LINK {
+        if s32b_create_shell_instance_unlocked(class, iid, outer_va, out_va) is .Some(hr) {
+            if parsed_va != 0u64 { s32b_free_unlocked(parsed_va) }
+            return .Handled(i32_to_u64(hr))
+        }
+    }
+    let (hr, obj) = Shell32BHost.co_create_instance(clsid_va, outer_va, CLSCTX_INPROC_SERVER, iid_va)
+    if parsed_va != 0u64 { s32b_free_unlocked(parsed_va) }
+    if hr >= 0i32 { let _ = wr_u64(out_va, obj) }
+    .Handled(i32_to_u64(hr))
+}
+
+priv fn s32b_factory_create_unlocked(
+    this_va: u64,
+    outer_va: u64,
+    iid_va: u64,
+    out_va: u64,
+) -> Shell32BUnlockedResult needs { port_guest_mem.GuestMemSys, Shell32BHost, Shell32BStateLease } {
+    if out_va == 0u64 { return .Handled(i32_to_u64(E_POINTER)) }
+    wr_null_out(out_va)
+    let .Some(req) = rd_guid(iid_va) else { return .Handled(i32_to_u64(E_POINTER)) }
+    let .Some(st) = Shell32BStateLease.take() else { return .StateUnavailable }
+    if st.destroyed {
+        Shell32BStateLease.put(move st)
+        return .Fallback
+    }
+    let .Some(id) = st.factory_by_va.lookup(this_va) else {
+        Shell32BStateLease.put(move st)
+        return .Handled(i32_to_u64(E_INVALIDARG))
+    }
+    let .Some(e) = st.factories.lookup(id) else {
+        Shell32BStateLease.put(move st)
+        return .Handled(i32_to_u64(E_INVALIDARG))
+    }
+    Shell32BStateLease.put(move st)
+    if e.is_builtin {
+        let hr = s32b_create_shell_instance_unlocked(e.clsid, req, outer_va, out_va) ?? CLASS_E_CLASSNOTAVAILABLE
+        return .Handled(i32_to_u64(hr))
+    }
+    if req != IID_IUNKNOWN && e.has_iface && e.iface != req {
+        return .Handled(i32_to_u64(E_NOINTERFACE))
+    }
+    let args: [u64; 3] = [outer_va, iid_va, out_va]
+    let .Some(r) = Shell32BHost.call_guest(e.callback_va, args) else {
+        return .Handled(i32_to_u64(E_FAIL))
+    }
+    .Handled(i32_to_u64(low_u32(r).cast_signed()))
+}
+
+priv fn s32b_factory_lock_unlocked(
+    this_va: u64,
+    lock: i32,
+) -> Shell32BUnlockedResult needs { Shell32BHost, Shell32BStateLease } {
+    let .Some(st) = Shell32BStateLease.take() else { return .StateUnavailable }
+    if st.destroyed {
+        Shell32BStateLease.put(move st)
+        return .Fallback
+    }
+    let .Some(id) = st.factory_by_va.lookup(this_va) else {
+        Shell32BStateLease.put(move st)
+        return .Handled(i32_to_u64(E_INVALIDARG))
+    }
+    if lock == 0i32 {
+        let .Some(e) = st.factories.remove(id) else {
+            Shell32BStateLease.put(move st)
+            return .Handled(i32_to_u64(E_UNEXPECTED))
+        }
+        if e.locks == 0u32 {
+            let _ = st.factories.insert(id, e)
+            Shell32BStateLease.put(move st)
+            return .Handled(i32_to_u64(E_UNEXPECTED))
+        }
+        e.locks = e.locks - 1u32
+        let _ = st.factories.insert(id, e)
+        Shell32BStateLease.put(move st)
+        return .Handled(i32_to_u64(Shell32BHost.co_lock_object_external(this_va, false, true)))
+    }
+    Shell32BStateLease.put(move st)
+    let hr = Shell32BHost.co_lock_object_external(this_va, true, false)
+    if hr < 0i32 { return .Handled(i32_to_u64(hr)) }
+    let .Some(st2) = Shell32BStateLease.take() else {
+        let _ = Shell32BHost.co_lock_object_external(this_va, false, true)
+        return .StateUnavailable
+    }
+    let .Some(e2) = st2.factories.remove(id) else {
+        Shell32BStateLease.put(move st2)
+        let _ = Shell32BHost.co_lock_object_external(this_va, false, true)
+        return .Handled(i32_to_u64(E_UNEXPECTED))
+    }
+    let .Some(next) = checked_add32(e2.locks, 1u32) else {
+        let _ = st2.factories.insert(id, e2)
+        Shell32BStateLease.put(move st2)
+        let _ = Shell32BHost.co_lock_object_external(this_va, false, true)
+        return .Handled(i32_to_u64(E_OUTOFMEMORY))
+    }
+    e2.locks = next
+    let _ = st2.factories.insert(id, e2)
+    Shell32BStateLease.put(move st2)
+    .Handled(i32_to_u64(S_OK))
+}
+
+priv fn s32b_sh_bind_impl_unlocked(
+    folder_va: u64,
+    pidl_va: u64,
+    ctx_va: u64,
+    iid_va: u64,
+    out_va: u64,
+    parent: bool,
+    last_va: u64,
+) -> Shell32BUnlockedResult needs { port_guest_mem.GuestMemSys, Shell32BHost, Shell32BStateLease } {
+    let .Some(probe) = Shell32BStateLease.take() else { return .StateUnavailable }
+    let dead = probe.destroyed
+    Shell32BStateLease.put(move probe)
+    if dead { return .Fallback }
+    if last_va != 0u64 { let _ = wr_u64(last_va, 0u64) }
+    wr_null_out(out_va)
+    if out_va == 0u64 || (parent && pidl_va == 0u64) { return .Handled(i32_to_u64(E_INVALIDARG)) }
+    if iid_va == 0u64 { return .Handled(i32_to_u64(E_POINTER)) }
+    let list: Vec<u8> = if pidl_va == 0u64 {
+        [0u8, 0u8]
+    } else if read_pidl_bytes(pidl_va) is .Some(b) {
+        move b
+    } else {
+        return .Handled(i32_to_u64(E_INVALIDARG))
+    }
+    let .Some(offset) = pidl_last_offset(list.view_of()) else {
+        return .Handled(i32_to_u64(E_INVALIDARG))
+    }
+    let owned_desktop: u64 = 0u64
+    let root = if folder_va == 0u64 {
+        let .Some(st) = Shell32BStateLease.take() else { return .StateUnavailable }
+        let d = desktop_folder(mut st)
+        Shell32BStateLease.put(move st)
+        owned_desktop = d
+        if owned_desktop == 0u64 { return .Handled(i32_to_u64(E_OUTOFMEMORY)) }
+        owned_desktop
+    } else {
+        folder_va
+    }
+    let bound: u64 = 0u64
+    let hr: i32 = if offset == 0u64 {
+        let (h, b) = s32b_com_qi_va_unlocked(root, iid_va)
+        bound = b
+        h
+    } else {
+        let parent_copy: u64 = 0u64
+        let target = if parent {
+            list[offset] = 0u8
+            list[offset + 1u64] = 0u8
+            parent_copy = s32b_alloc_bytes_unlocked(list.slice(0u64, offset + 2u64).view_of())
+            if parent_copy == 0u64 {
+                if owned_desktop != 0u64 { let _ = s32b_com_release_unlocked(owned_desktop) }
+                return .Handled(i32_to_u64(E_OUTOFMEMORY))
+            }
+            parent_copy
+        } else {
+            pidl_va
+        }
+        let b_out = s32b_alloc_unlocked(8u64, true)
+        if b_out == 0u64 {
+            if parent_copy != 0u64 { s32b_free_unlocked(parent_copy) }
+            if owned_desktop != 0u64 { let _ = s32b_com_release_unlocked(owned_desktop) }
+            return .Handled(i32_to_u64(E_OUTOFMEMORY))
+        }
+        let args: [u64; 4] = [target, ctx_va, iid_va, b_out]
+        let h = match s32b_com_call_raw_unlocked(root, 5u64, args) {
+            .Some(v) => low_u32(v).cast_signed()
+            .None => E_NOINTERFACE
+        }
+        bound = rd_u64(b_out) ?? 0u64
+        s32b_free_unlocked(b_out)
+        if parent_copy != 0u64 { s32b_free_unlocked(parent_copy) }
+        h
+    }
+    if owned_desktop != 0u64 { let _ = s32b_com_release_unlocked(owned_desktop) }
+    if hr >= 0i32 {
+        if bound == 0u64 { return .Handled(i32_to_u64(E_NOINTERFACE)) }
+        let _ = wr_u64(out_va, bound)
+        if last_va != 0u64 { let _ = wr_u64(last_va, pidl_va + offset) }
+    }
+    .Handled(i32_to_u64(hr))
+}
+
+// ---------------------------------------------------------------------------
+// Unlocked `FileMenu_*` population (`#109`, `#110`, `#113`, `#124`, `#125`)
+// ---------------------------------------------------------------------------
+
+priv fn s32b_fm_is_current_unlocked(menu: u64, token: u64) -> bool needs {
+    port_guest_mem.GuestMemSys, Shell32BHost, Shell32BStateLease
+} {
+    let .Some(st) = Shell32BStateLease.take() else { return false }
+    let ok = fm_is_current_load(mut st, menu, token)
+    Shell32BStateLease.put(move st)
+    ok
+}
+
+priv fn s32b_fm_abort_gen_unlocked() -> Option<u64> needs { Shell32BStateLease } {
+    let .Some(st) = Shell32BStateLease.take() else { return .None }
+    let g = st.fm_abort_gen
+    Shell32BStateLease.put(move st)
+    .Some(g)
+}
+
+priv fn s32b_fm_strret_read_unlocked(
+    sr_va: u64,
+    child_va: u64,
+    label_va: u64,
+    cap: u32,
+) -> Option<Vec<u16>> needs { port_guest_mem.GuestMemSys, Shell32BHost, Shell32BStateLease } {
+    let utype = rd_u32(sr_va) ?? 99u32
+    if utype == 0u32 {
+        let p = rd_u64(sr_va + 8u64) ?? 0u64
+        if p != 0u64 {
+            let units: Option<Vec<u16>> = match checked_units_u16(p, cap.to_u64()) {
+                .Ok(u) => .Some(move u)
+                .Err(_) => .None
+            }
+            s32b_free_cotask_unlocked(p)
+            return move units
+        }
+    }
+    if Shell32BHost.str_ret_to_buf_w(sr_va, child_va, label_va, cap) < 0i32 {
+        return .None
+    }
+    match checked_units_u16(label_va, cap.to_u64()) {
+        .Ok(u) => if u.len() == cap.to_u64() { .None } else { .Some(move u) }
+        .Err(_) => .None
+    }
+}
+
+priv fn s32b_fm_describe_unlocked(
+    folder: u64,
+    child_va: u64,
+) -> Option<(Vec<u16>, bool, i32)> needs { port_guest_mem.GuestMemSys, Shell32BHost, Shell32BStateLease } {
+    let scratch = s32b_alloc_unlocked(808u64, true)
+    if scratch == 0u64 { return .None }
+    let _ = wr_u64(scratch, child_va)
+    let _ = wr_u32(scratch + 8u64, SFGAO_FOLDER)
+    let hr_a = s32b_com_call_slot3_unlocked(folder, 9u64, 1u64, scratch, scratch + 8u64)
+    let attrs = rd_u32(scratch + 8u64) ?? 0u32
+    if hr_a < 0i32 {
+        s32b_free_unlocked(scratch)
+        return .None
+    }
+    let is_folder = (attrs & SFGAO_FOLDER) != 0u32
+    let sr_va = scratch + 16u64
+    let label_va = scratch + 288u64
+    let hr_n = s32b_com_call_slot3_unlocked(folder, 11u64, child_va, 0x8001u64, sr_va)
+    if hr_n < 0i32 {
+        s32b_free_unlocked(scratch)
+        return .None
+    }
+    let .Some(raw_label) = s32b_fm_strret_read_unlocked(sr_va, child_va, label_va, MAX_PATH_CHARS.to_u32()) else {
+        s32b_free_unlocked(scratch)
+        return .None
+    }
+    s32b_free_unlocked(scratch)
+    let text = if is_folder { move raw_label } else { fm_remove_extension(raw_label.view_of()) }
+    let icon = Shell32BHost.shell_map_pidl_to_sys_icon(folder, child_va)
+    .Some((move text, is_folder, icon))
+}
+
+priv fn s32b_fm_enumerate_unlocked(
+    folder_pidl: [u8],
+    filter: u32,
+) -> Option<(u64, u64)> needs { port_guest_mem.GuestMemSys, Shell32BHost, Shell32BStateLease } {
+    let scratch = s32b_alloc_unlocked(40u64, true)
+    if scratch == 0u64 { return .None }
+    let hr_d: i32 = if Shell32BStateLease.take() is .Some(st) {
+        let h = sh_get_desktop_folder(mut st, scratch)
+        Shell32BStateLease.put(move st)
+        h
+    } else {
+        s32b_free_unlocked(scratch)
+        return .None
+    }
+    let desktop = rd_u64(scratch) ?? 0u64
+    if hr_d < 0i32 || desktop == 0u64 {
+        s32b_free_unlocked(scratch)
+        return .None
+    }
+    let folder = if folder_pidl.len() == 2u64 && folder_pidl[0u64] == 0u8 && folder_pidl[1u64] == 0u8 {
+        desktop
+    } else {
+        let pva = s32b_alloc_bytes_unlocked(folder_pidl)
+        if pva == 0u64 {
+            s32b_free_unlocked(scratch)
+            let _ = s32b_com_release_unlocked(desktop)
+            return .None
+        }
+        let iid_va = scratch + 8u64
+        let out_va = scratch + 24u64
+        let _ = wr_guid(iid_va, IID_FOLDER)
+        let _ = wr_u64(out_va, 0u64)
+        let args: [u64; 4] = [pva, 0u64, iid_va, out_va]
+        let r = s32b_com_call_raw_unlocked(desktop, 5u64, args)
+        let f = rd_u64(out_va) ?? 0u64
+        s32b_free_unlocked(pva)
+        let _ = s32b_com_release_unlocked(desktop)
+        let ok = if r is .Some(v) { low_u32(v).cast_signed() >= 0i32 && f != 0u64 } else { false }
+        if !ok {
+            s32b_free_unlocked(scratch)
+            return .None
+        }
+        f
+    }
+    let enum_out = scratch + 32u64
+    let _ = wr_u64(enum_out, 0u64)
+    let hr_e = s32b_com_call_slot3_unlocked(folder, 4u64, 0u64, filter.to_u64(), enum_out)
+    let objs = rd_u64(enum_out) ?? 0u64
+    s32b_free_unlocked(scratch)
+    if hr_e < 0i32 || objs == 0u64 {
+        let _ = s32b_com_release_unlocked(folder)
+        return .None
+    }
+    .Some((folder, objs))
+}
+
+priv fn s32b_fm_prepare_unlocked(
+    menu: u64,
+    token: u64,
+    source: FmSource,
+    is_replace: bool,
+    is_insert: bool,
+) -> bool needs { port_guest_mem.GuestMemSys, Shell32BHost, Shell32BStateLease } {
+    let .Some(st) = Shell32BStateLease.take() else { return false }
+    let ok = true
+    if !fm_is_current_load(mut st, menu, token) {
+        ok = false
+    } else if is_replace {
+        if !fm_clear(mut st, menu, .All) || !fm_is_live(mut st, menu) {
+            ok = false
+        } else if st.fm_menus.remove(menu) is .Some(m) {
+            m.loading_gen = token
+            let _ = st.fm_menus.insert(menu, move m)
+        }
+    }
+    if ok && !fm_is_current_load(mut st, menu, token) { ok = false }
+    if ok && (is_insert || is_replace) {
+        if !fm_set_source_on(mut st, menu, fm_clone_source(source)) { ok = false }
+    }
+    Shell32BStateLease.put(move st)
+    ok
+}
+
+priv fn s32b_fm_insert_row_unlocked(
+    menu: u64,
+    token: u64,
+    abort_gen: u64,
+    source: FmSource,
+    child: [u8],
+    move text: Vec<u16>,
+    icon: i32,
+    move popup_src: Option<FmSource>,
+) -> u8 needs { port_guest_mem.GuestMemSys, Shell32BHost, Shell32BStateLease } {
+    // 0 = fail, 1 = inserted, 2 = aborted
+    let .Some(st) = Shell32BStateLease.take() else { return 0u8 }
+    if st.fm_abort_gen != abort_gen {
+        Shell32BStateLease.put(move st)
+        return 2u8
+    }
+    if !fm_is_current_load(mut st, menu, token) {
+        Shell32BStateLease.put(move st)
+        return 0u8
+    }
+    let submenu: u64 = match popup_src {
+        .Some(ps) => {
+            let h = fm_create_inner(mut st, FmStyle {}, .Some(move ps))
+            if h == 0u64 {
+                Shell32BStateLease.put(move st)
+                return 0u8
+            }
+            h
+        }
+        .None => 0u64
+    }
+    let row = FmRow {
+        text: .Some(move text)
+        id: source.id
+        icon
+        submenu
+        height: 0i32
+        batch_gen: token
+        selection: .Some(FmSelection {
+            folder: clone_bytes(source.folder.view_of())
+            child: clone_bytes(child)
+        })
+    }
+    let ok = fm_is_current_load(mut st, menu, token) && fm_append(mut st, menu, move row)
+    if !ok && submenu != 0u64 {
+        let _ = Shell32BHost.destroy_menu(submenu)
+        if st.fm_menus.remove(submenu) is .Some(sm) {
+            fm_free_menu_mem(mut st, move sm)
+        }
+    }
+    Shell32BStateLease.put(move st)
+    if ok { 1u8 } else { 0u8 }
+}
+
+priv fn s32b_fm_load_rows_body_unlocked(
+    menu: u64,
+    token: u64,
+    abort_gen: u64,
+    source: FmSource,
+    is_replace: bool,
+    is_insert: bool,
+    append_sep: bool,
+    folder: u64,
+    objs: u64,
+) -> Option<i32> needs { port_guest_mem.GuestMemSys, Shell32BHost, Shell32BStateLease } {
+    if !s32b_fm_prepare_unlocked(menu, token, source, is_replace, is_insert) { return .None }
+    let count: i32 = 0i32
+    let budget = MAX_SELECTION_BYTES
+    let next_buf = s32b_alloc_unlocked(16u64, true)
+    if next_buf == 0u64 { return .None }
+    while true {
+        let .Some(cur_abort) = s32b_fm_abort_gen_unlocked() else {
+            s32b_free_unlocked(next_buf)
+            return .None
+        }
+        if cur_abort != abort_gen { break }
+        if !s32b_fm_is_current_unlocked(menu, token) {
+            s32b_free_unlocked(next_buf)
+            return .None
+        }
+        let _ = wr_u64(next_buf, 0u64)
+        let _ = wr_u32(next_buf + 8u64, 0u32)
+        let hr = s32b_com_call_slot3_unlocked(objs, 3u64, 1u64, next_buf, next_buf + 8u64)
+        let raw = rd_u64(next_buf) ?? 0u64
+        let fetched = rd_u32(next_buf + 8u64) ?? 0u32
+        if hr == S_FALSE && fetched == 0u32 && raw == 0u64 { break }
+        let child_opt = read_pidl_bytes(raw)
+        s32b_free_cotask_unlocked(raw)
+        let .Some(child) = child_opt else {
+            s32b_free_unlocked(next_buf)
+            return .None
+        }
+        if hr != S_OK || fetched != 1u32 || child.len() <= 2u64 || count.cast_unsigned().to_u64() >= MAX_SELECTION_ITEMS {
+            s32b_free_unlocked(next_buf)
+            return .None
+        }
+        let child_va = s32b_alloc_bytes_unlocked(child.view_of())
+        if child_va == 0u64 {
+            s32b_free_unlocked(next_buf)
+            return .None
+        }
+        let desc = s32b_fm_describe_unlocked(folder, child_va)
+        s32b_free_unlocked(child_va)
+        let .Some((text, is_folder, icon)) = desc else {
+            s32b_free_unlocked(next_buf)
+            return .None
+        }
+        let .Some(b1) = checked_sub64(budget, child.len() + text.len() * 2u64) else {
+            s32b_free_unlocked(next_buf)
+            return .None
+        }
+        budget = b1
+        let popup_src: Option<FmSource> = if is_folder {
+            let plen = source.folder.len() - 2u64
+            let .Some(b2) = checked_sub64(budget, plen) else {
+                s32b_free_unlocked(next_buf)
+                return .None
+            }
+            budget = b2
+            let .Some(abs) = pidl_combine(source.folder.view_of(), child.view_of()) else {
+                s32b_free_unlocked(next_buf)
+                return .None
+            }
+            .Some(FmSource {
+                folder: move abs
+                folder_va: 0u64
+                id: 0u32
+                flags: 0u32
+                filter: SHCONTF_FOLDERS | SHCONTF_NONFOLDERS
+                callback: 0u64
+            })
+        } else {
+            .None
+        }
+        let ins = s32b_fm_insert_row_unlocked(menu, token, abort_gen, source, child.view_of(), move text, icon, move popup_src)
+        if ins == 2u8 { break }
+        if ins == 0u8 {
+            s32b_free_unlocked(next_buf)
+            return .None
+        }
+        count += 1i32
+        if source.callback != 0u64 {
+            if !is_callable_ext(source.callback) {
+                s32b_free_unlocked(next_buf)
+                return .None
+            }
+            let cb_f = s32b_alloc_bytes_unlocked(source.folder.view_of())
+            let cb_c = s32b_alloc_bytes_unlocked(child.view_of())
+            if cb_f != 0u64 && cb_c != 0u64 {
+                let args: [u64; 2] = [cb_f, cb_c]
+                let _ = Shell32BHost.call_guest(source.callback, args)
+            }
+            if cb_f != 0u64 { s32b_free_unlocked(cb_f) }
+            if cb_c != 0u64 { s32b_free_unlocked(cb_c) }
+        }
+    }
+    s32b_free_unlocked(next_buf)
+    let .Some(st) = Shell32BStateLease.take() else { return .None }
+    if !fm_is_current_load(mut st, menu, token) {
+        Shell32BStateLease.put(move st)
+        return .None
+    }
+    if Shell32BHost.get_menu_item_count(menu) == 0i32
+        && (source.flags & FMF_NO_EMPTY_ITEM) == 0u32
+        && st.fm_abort_gen == abort_gen
+    {
+        let empty = FmRow {
+            text: .Some(str_to_u16s("(empty)"))
+            id: source.id
+            icon: -1i32
+            submenu: 0u64
+            height: 0i32
+            batch_gen: token
+            selection: .None
+        }
+        if !fm_append(mut st, menu, move empty) {
+            Shell32BStateLease.put(move st)
+            return .None
+        }
+        count += 1i32
+    }
+    if append_sep {
+        let sep = FmRow {
+            text: .None
+            id: 0u32
+            icon: -1i32
+            submenu: 0u64
+            height: 0i32
+            batch_gen: token
+            selection: .None
+        }
+        if !fm_append(mut st, menu, move sep) {
+            Shell32BStateLease.put(move st)
+            return .None
+        }
+    }
+    Shell32BStateLease.put(move st)
+    .Some(count)
+}
+
+priv fn s32b_fm_populate_unlocked(
+    menu: u64,
+    move load: FmLoad,
+) -> (bool, Option<i32>) needs { port_guest_mem.GuestMemSys, Shell32BHost, Shell32BStateLease } {
+    // Returns `(lease_ok, count_opt)`.
+    let .Some(st) = Shell32BStateLease.take() else { return (false, .None) }
+    if !fm_is_live(mut st, menu) {
+        Shell32BStateLease.put(move st)
+        return (true, .None)
+    }
+    let token = alloc_gen(mut st)
+    let abort_gen = st.fm_abort_gen
+    let (loading, initialized) = if st.fm_menus.get_view(menu) is .Some(m) {
+        (m.loading_gen != 0u64, m.initialized)
+    } else {
+        Shell32BStateLease.put(move st)
+        return (true, .None)
+    }
+    if loading {
+        Shell32BStateLease.put(move st)
+        return (true, .None)
+    }
+    let is_replace = false
+    let is_insert = false
+    let append_sep = false
+    let src_opt: Option<FmSource> = match load {
+        .Popup => {
+            if initialized {
+                Shell32BStateLease.put(move st)
+                return (true, .Some(0i32))
+            }
+            if st.fm_menus.get_view(menu) is .Some(m) {
+                if m.source is .Some(s) {
+                    .Some(fm_clone_source(s))
+                } else {
+                    Shell32BStateLease.put(move st)
+                    return (true, .Some(0i32))
+                }
+            } else {
+                .None
+            }
+        }
+        .Insert(s) => {
+            if initialized {
+                let _ = fm_set_source_on(mut st, menu, fm_clone_source(s))
+                Shell32BStateLease.put(move st)
+                return (true, .Some(0i32))
+            }
+            is_insert = true
+            .Some(fm_clone_source(s))
+        }
+        .Replace(s) => {
+            is_replace = true
+            .Some(fm_clone_source(s))
+        }
+        .Append { folder, separator } => {
+            append_sep = separator
+            let existing: Option<FmSource> = if st.fm_menus.get_view(menu) is .Some(m) {
+                if m.source is .Some(s) { .Some(fm_clone_source(s)) } else { .None }
+            } else {
+                .None
+            }
+            match existing {
+                .Some(base) => {
+                    if folder is .Some(f) { base.folder = clone_bytes(f.view_of()) }
+                    .Some(move base)
+                }
+                .None => {
+                    match folder {
+                        .Some(f) => .Some(FmSource {
+                            folder: clone_bytes(f.view_of())
+                            folder_va: 0u64
+                            id: 0u32
+                            flags: 0u32
+                            filter: SHCONTF_FOLDERS | SHCONTF_NONFOLDERS
+                            callback: 0u64
+                        })
+                        .None => .None
+                    }
+                }
+            }
+        }
+    }
+    let .Some(source) = src_opt else {
+        Shell32BStateLease.put(move st)
+        return (true, .None)
+    }
+    if st.fm_menus.remove(menu) is .Some(m) {
+        m.loading_gen = token
+        let _ = st.fm_menus.insert(menu, move m)
+    }
+    Shell32BStateLease.put(move st)
+
+    let count: Option<i32> = if source.callback != 0u64 && !is_callable_ext(source.callback) {
+        .None
+    } else if s32b_fm_enumerate_unlocked(source.folder.view_of(), source.filter) is .Some((folder, objs)) {
+        let r = s32b_fm_load_rows_body_unlocked(menu, token, abort_gen, source, is_replace, is_insert, append_sep, folder, objs)
+        let _ = s32b_com_release_unlocked(objs)
+        let _ = s32b_com_release_unlocked(folder)
+        r
+    } else {
+        .None
+    }
+
+    let .Some(st2) = Shell32BStateLease.take() else { return (false, .None) }
+    let still_mine = if st2.fm_menus.get_view(menu) is .Some(m) { m.loading_gen == token } else { false }
+    if !still_mine {
+        Shell32BStateLease.put(move st2)
+        return (true, .None)
+    }
+    if st2.fm_menus.remove(menu) is .Some(m) {
+        m.loading_gen = 0u64
+        let _ = st2.fm_menus.insert(menu, move m)
+    }
+    if count.is_none() || !fm_is_live(mut st2, menu) {
+        if Shell32BHost.is_menu(menu) { let _ = fm_remove_rows(mut st2, menu, .Batch(token)) }
+        fm_reap(mut st2)
+        Shell32BStateLease.put(move st2)
+        return (true, .None)
+    }
+    if st2.fm_menus.remove(menu) is .Some(m) {
+        m.initialized = true
+        m.loading_gen = 0u64
+        fm_sync_menu_data(m)
+        let _ = st2.fm_menus.insert(menu, move m)
+    }
+    Shell32BStateLease.put(move st2)
+    (true, count)
+}
+
+priv fn s32b_fm_insert_unlocked(
+    menu: u64,
+    id: u32,
+    pidl_va: u64,
+    flags: u32,
+    filter: u32,
+    callback: u64,
+) -> Shell32BUnlockedResult needs { port_guest_mem.GuestMemSys, Shell32BHost, Shell32BStateLease } {
+    let .Some(probe) = Shell32BStateLease.take() else { return .StateUnavailable }
+    let dead = probe.destroyed
+    Shell32BStateLease.put(move probe)
+    if dead { return .Fallback }
+    if callback != 0u64 && !is_callable_ext(callback) { return .Handled(0u64) }
+    let .Some(folder) = read_pidl_bytes(pidl_va) else { return .Handled(0u64) }
+    let src = FmSource { folder: move folder, folder_va: 0u64, id, flags, filter, callback }
+    let (ok, cnt) = s32b_fm_populate_unlocked(menu, .Insert(move src))
+    if !ok { return .StateUnavailable }
+    .Handled(i32_to_u64(cnt ?? 0i32))
+}
+
+priv fn s32b_child_ui_object_unlocked(
+    folder_va: u64,
+    child_va: u64,
+    iid: Guid,
+) -> Result<u64, i32> needs { port_guest_mem.GuestMemSys, Shell32BHost, Shell32BStateLease } {
+    let scratch = s32b_alloc_unlocked(32u64, true)
+    if scratch == 0u64 { return .Err(E_OUTOFMEMORY) }
+    let _ = wr_u64(scratch, child_va)
+    let _ = wr_guid(scratch + 8u64, iid)
+    let _ = wr_u64(scratch + 24u64, 0u64)
+    let args: [u64; 6] = [0u64, 1u64, scratch, scratch + 8u64, 0u64, scratch + 24u64]
+    let hr = match s32b_com_call_raw_unlocked(folder_va, 10u64, args) {
+        .Some(v) => low_u32(v).cast_signed()
+        .None => E_NOINTERFACE
+    }
+    let obj = rd_u64(scratch + 24u64) ?? 0u64
+    s32b_free_unlocked(scratch)
+    if hr < 0i32 { return .Err(hr) }
+    if obj == 0u64 || !com_interface_valid(obj, 3u64) { return .Err(E_NOINTERFACE) }
+    .Ok(obj)
+}
+
+priv fn s32b_read_cida_unlocked(
+    data_va: u64,
+) -> Result<(Vec<u8>, Vec<Vec<u8>>), i32> needs { port_guest_mem.GuestMemSys, Shell32BHost, Shell32BStateLease } {
+    let cf = Shell32BHost.register_clipboard_format_w("Shell IDList Array") & 0xFFFFu32
+    if cf == 0u32 { return .Err(DV_E_FORMATETC) }
+    let scratch = s32b_alloc_unlocked(56u64, true)
+    if scratch == 0u64 { return .Err(E_OUTOFMEMORY) }
+    let _ = wr_u64(scratch, cf.to_u64())
+    let _ = wr_u64(scratch + 8u64, 0u64)
+    let _ = wr_u64(scratch + 16u64, 0xFFFF_FFFF_0000_0001u64)
+    let _ = wr_u64(scratch + 24u64, 1u64)
+    let med = scratch + 32u64
+    let hr = s32b_com_call_slot3_unlocked(data_va, 3u64, scratch, med, 0u64)
+    if hr < 0i32 {
+        s32b_free_unlocked(scratch)
+        return .Err(hr)
+    }
+    let tymed = low_u32(rd_u64(med) ?? 0u64)
+    let hglobal = rd_u64(med + 8u64) ?? 0u64
+    let res: Result<(Vec<u8>, Vec<Vec<u8>>), i32> = if tymed != 1u32 || hglobal == 0u64 {
+        .Err(DV_E_TYMED)
+    } else if Shell32BHost.global_lock_info(hglobal) is .Some((gva, gsz)) {
+        let parsed = parse_cida_view(gva, gsz)
+        Shell32BHost.global_unlock(hglobal)
+        move parsed
+    } else {
+        .Err(E_FAIL)
+    }
+    Shell32BHost.release_stg_medium(med)
+    s32b_free_unlocked(scratch)
+    move res
+}
+
+priv fn s32b_sh_get_real_idl_unlocked(
+    folder_va: u64,
+    simple_va: u64,
+    out_va: u64,
+) -> Shell32BUnlockedResult needs { port_guest_mem.GuestMemSys, Shell32BHost, Shell32BStateLease } {
+    let .Some(probe) = Shell32BStateLease.take() else { return .StateUnavailable }
+    let dead = probe.destroyed
+    Shell32BStateLease.put(move probe)
+    if dead { return .Fallback }
+    if out_va == 0u64 { return .Handled(i32_to_u64(E_POINTER)) }
+    wr_null_out(out_va)
+    if folder_va == 0u64 || simple_va == 0u64 { return .Handled(i32_to_u64(E_INVALIDARG)) }
+    let data = match s32b_child_ui_object_unlocked(folder_va, simple_va, IID_DATA_OBJECT) {
+        .Ok(d) => d
+        .Err(hr) => return .Handled(i32_to_u64(hr))
+    }
+    let hr = match s32b_read_cida_unlocked(data) {
+        .Ok((parent, children)) => {
+            if children.len() != 1u64 {
+                E_FAIL
+            } else if parent.len() + children[0u64].len() > MAX_PIDL_BODY + 4u64 {
+                E_OUTOFMEMORY
+            } else if pidl_combine(parent.view_of(), children[0u64].view_of()) is .Some(abs) {
+                let ptr: u64 = if Shell32BStateLease.take() is .Some(st) {
+                    let p = alloc_cotask_bytes(mut st, abs.view_of())
+                    Shell32BStateLease.put(move st)
+                    p
+                } else {
+                    0u64
+                }
+                if ptr == 0u64 {
+                    E_OUTOFMEMORY
+                } else {
+                    let _ = wr_u64(out_va, ptr)
+                    S_OK
+                }
+            } else {
+                E_OUTOFMEMORY
+            }
+        }
+        .Err(e) => e
+    }
+    let _ = s32b_com_release_unlocked(data)
+    .Handled(i32_to_u64(hr))
+}
+
+/// Dispatch callback-invoking `win32_shell32_b` tokens under `Shell32BStateLease`.
+pub fn try_dispatch_unlocked(
+    va: u64,
+    a: Win64Args,
+) -> Shell32BUnlockedResult needs {
+    port_guest_mem.GuestMemSys, Shell32BHost, Shell32BStateLease
+} {
+    if export_id_from_va(DISPATCH_BASE, DISPATCH_STRIDE, va) is .Some(id) {
+        match id {
+            23u32 => return s32b_sh_bind_impl_unlocked(a.rcx, a.rdx, 0u64, a.r8, a.r9, true, a.arg(4u64))
+            24u32 => return s32b_sh_bind_impl_unlocked(a.rcx, a.rdx, a.r8, a.r9, a.arg(4u64), false, 0u64)
+            25u32 => return s32b_sh_bind_impl_unlocked(0u64, a.rcx, 0u64, a.rdx, a.r8, true, a.r9)
+            34u32 => return s32b_sh_co_create_instance_unlocked(a.rcx, a.rdx, a.r8, a.r9, a.arg(4u64))
+            45u32 => return s32b_sh_get_real_idl_unlocked(a.rcx, a.rdx, a.r8)
+            88u32 => {
+                let .Some(probe) = Shell32BStateLease.take() else { return .StateUnavailable }
+                let dead = probe.destroyed
+                Shell32BStateLease.put(move probe)
+                if dead { return .Fallback }
+                let (ok, cnt) = s32b_fm_populate_unlocked(a.rcx, .Popup)
+                if !ok { return .StateUnavailable }
+                return .Handled(i32_to_u64(if cnt.is_some() { WIN32_TRUE } else { WIN32_FALSE }))
+            }
+            89u32 => return s32b_fm_insert_unlocked(a.rcx, low_u32(a.rdx), a.r8, low_u32(a.r9), a.arg_u32(4u64), a.arg(5u64))
+            92u32 => {
+                let .Some(probe) = Shell32BStateLease.take() else { return .StateUnavailable }
+                let dead = probe.destroyed
+                Shell32BStateLease.put(move probe)
+                if dead { return .Fallback }
+                let .Some(folder) = read_pidl_bytes(a.r8) else { return .Handled(0u64) }
+                let src = FmSource { folder: move folder, folder_va: 0u64, id: low_u32(a.rdx), flags: 0u32, filter: low_u32(a.r9), callback: a.arg(4u64) }
+                let (ok, cnt) = s32b_fm_populate_unlocked(a.rcx, .Replace(move src))
+                if !ok { return .StateUnavailable }
+                return .Handled(i32_to_u64(cnt ?? 0i32))
+            }
+            100u32 => {
+                let .Some(probe) = Shell32BStateLease.take() else { return .StateUnavailable }
+                let dead = probe.destroyed
+                Shell32BStateLease.put(move probe)
+                if dead { return .Fallback }
+                let folder: Option<Vec<u8>> = if a.rdx == 0u64 {
+                    .None
+                } else if read_pidl_bytes(a.rdx) is .Some(b) {
+                    .Some(move b)
+                } else {
+                    return .Handled(0u64)
+                }
+                let (ok, _) = s32b_fm_populate_unlocked(a.rcx, .Append { folder: move folder, separator: low_u32(a.r8) != 0u32 })
+                if !ok { return .StateUnavailable }
+                return .Handled(0u64)
+            }
+            101u32 => return s32b_fm_insert_unlocked(a.rcx, low_u32(a.r8), a.r9, a.arg_u32(4u64), a.arg_u32(5u64), a.arg(6u64))
+            _ => return .Fallback
+        }
+    }
+    if is_com_vtable_va(va) {
+        let slot = (va - COM_VTABLE_BASE) / DISPATCH_STRIDE
+        if slot == 3u64 {
+            return s32b_factory_create_unlocked(a.rcx, a.rdx, a.r8, a.r9)
+        }
+        if slot == 4u64 {
+            return s32b_factory_lock_unlocked(a.rcx, low_u32(a.rdx).cast_signed())
+        }
+    }
+    .Fallback
+}

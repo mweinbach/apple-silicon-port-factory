@@ -23,7 +23,10 @@ priv layer WaveShcoreExtHost: win32_shcore_ext.ShcoreExtHost needs {
     fn heap_alloc_size(addr: u64) -> Option<u64> { wb_heap_size(addr) }
     fn output_span_still_valid(addr: u64, len: u64, _token: u64) -> bool { wb_is_accessible(addr, len, true) }
     fn output_span_token(_addr: u64, _len: u64) -> u64 { 0u64 }
-    fn is_valid_com_method(addr: u64) -> bool { wb_is_valid_cb(addr) }
+    fn is_valid_com_method(addr: u64) -> bool {
+        if !wb_is_exec_va(addr) { return false }
+        match wb_module_by_addr(addr) { .Some((_, is_bi)) => !is_bi, .None => true }
+    }
     fn module_from_address(addr: u64) -> u64 {
         match wb_module_by_addr(addr) { .Some((b, _)) => b, .None => 0u64 }
     }
@@ -255,23 +258,27 @@ priv layer WaveShcoreExtHost: win32_shcore_ext.ShcoreExtHost needs {
         wb_shc_load_res_bytes(h, name_va, type_va)?
     }
 
-    fn oplock_open_path(_path: str, _open_reparse_point: bool) -> win32_shcore_ext.OplockHoldInfo fails { win32_shcore_ext.HrError } {
-        fail .Hr(WB_E_NOTIMPL)
+    fn oplock_open_path(path: str, open_reparse_point: bool) -> win32_shcore_ext.OplockHoldInfo fails { win32_shcore_ext.HrError } {
+        wb_shc_oplock_open_path(path, open_reparse_point)?
     }
-    fn oplock_open_handle(_h_file: u64, _with_folder_watch: bool) -> win32_shcore_ext.OplockHoldInfo fails { win32_shcore_ext.HrError } {
-        fail .Hr(-0x7FF8_FFFAi32)
+    fn oplock_open_handle(h_file: u64, with_folder_watch: bool) -> win32_shcore_ext.OplockHoldInfo fails { win32_shcore_ext.HrError } {
+        wb_shc_oplock_open_handle(h_file, with_folder_watch)?
     }
-    fn oplock_probe_no_conflict(_hold_token: u64) -> i32 { -0x7FF8_FED4i32 }
-    fn oplock_release_hold(_hold_token: u64) {}
-    fn open_pinned_local_file(_path: str) -> win32_shcore_ext.PinnedFileOpen fails { win32_shcore_ext.HrError } {
-        fail .Hr(WB_E_NOTIMPL)
+    fn oplock_probe_no_conflict(hold_token: u64) -> i32 { wb_shc_oplock_probe(hold_token) }
+    fn oplock_release_hold(hold_token: u64) { wb_shc_oplock_release(hold_token) }
+    fn open_pinned_local_file(path: str) -> win32_shcore_ext.PinnedFileOpen fails { win32_shcore_ext.HrError } {
+        wb_shc_open_pinned(path)?
     }
-    fn verify_pinned_identity(_token: u64, _identity: win32_shcore_ext.FileIdentity, _win_path: str) -> bool { false }
-    fn verify_pinned_fd(_token: u64, _identity: win32_shcore_ext.FileIdentity) -> Option<win32_shcore_ext.FileInfo> { .None }
-    fn pread_pinned(_token: u64, _offset: u64, _count: u32) -> Vec<u8> fails { win32_shcore_ext.HrError } {
-        fail .Hr(WB_E_NOTIMPL)
+    fn verify_pinned_identity(token: u64, identity: win32_shcore_ext.FileIdentity, win_path: str) -> bool {
+        wb_shc_verify_pinned_identity(token, identity, win_path)
     }
-    fn close_pinned_file(_token: u64) {}
+    fn verify_pinned_fd(token: u64, identity: win32_shcore_ext.FileIdentity) -> Option<win32_shcore_ext.FileInfo> {
+        wb_shc_verify_pinned_fd(token, identity)
+    }
+    fn pread_pinned(token: u64, offset: u64, count: u32) -> Vec<u8> fails { win32_shcore_ext.HrError } {
+        wb_shc_pread_pinned(token, offset, count)?
+    }
+    fn close_pinned_file(token: u64) { wb_shc_close_pinned(token) }
 
     fn create_event(manual_reset: bool, initial_state: bool) -> u64 { wb_event_create(manual_reset, initial_state) }
     fn is_event_handle(handle: u64) -> bool {

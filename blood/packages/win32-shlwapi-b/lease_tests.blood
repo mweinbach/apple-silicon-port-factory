@@ -1,0 +1,44 @@
+// SPDX-License-Identifier: LGPL-2.1-or-later
+// Derived from crates/win32-rt/src/misc/shlwapi/ord102.rs (Wine 12.0-rc2
+// dlls/shlwapi/shlwapi.spec; Copyright the Wine project authors).
+// See THIRD_PARTY_NOTICES.md and LICENSE-LGPL-2.1.
+// Focused unit tests for `ShlwapiBStateLease` and `try_dispatch_unlocked`.
+namespace win32_shlwapi_b
+
+priv fn drop_lease_box(move m: std.sync.Shared<std.sync.Mutex<Option<ShlwapiBState>>>) {
+    std.sync.Shared.release_mutex(move m)
+}
+
+priv layer TestShlwapiLease(
+    move slot: std.sync.Shared<std.sync.Mutex<Option<ShlwapiBState>>>,
+): ShlwapiBStateLease {
+    defer drop_lease_box(move slot)
+    fn take() -> Option<ShlwapiBState> {
+        std.sync.Shared.with_mutex(slot) { mut opt => std.mem.take(mut opt) }
+    }
+    fn put(move st: ShlwapiBState) {
+        std.sync.Shared.with_mutex(slot) { mut opt =>
+            let _ = std.mem.replace(mut opt, .Some(move st))
+        }
+    }
+}
+
+test "shlwapi_b_lease_dispatch_fallback_busy_and_put" {
+    provide { port_guest_mem.GuestMemSys, ShlwapiBHost.Unavailable } {
+        let st = ShlwapiBState.new()
+        let box = std.sync.Shared.new_mutex(Option<ShlwapiBState>.Some(move st))
+        let etw_va = DISPATCH_BASE + 111u64 * DISPATCH_STRIDE
+        let other_va = DISPATCH_BASE
+        let zero = Win64Args.from_host_call(0u64, 0u64, 0u64, 0u64, 0u64)
+        provide { TestShlwapiLease(box.share()) } {
+            assert try_dispatch_unlocked(other_va, zero) is .Fallback
+            let .Some(held) = ShlwapiBStateLease.take() else { assert false; return }
+            assert try_dispatch_unlocked(etw_va, zero) is .StateUnavailable
+            ShlwapiBStateLease.put(move held)
+            assert try_dispatch_unlocked(etw_va, zero) is .Handled(_)
+        }
+        let rem = std.sync.Shared.with_mutex(box) { mut opt => std.mem.take(mut opt) }
+        drop_lease_box(move box)
+        if rem is .Some(s) { s.destroy() } else { assert false }
+    }
+}

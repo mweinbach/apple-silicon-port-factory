@@ -1,0 +1,46 @@
+// SPDX-License-Identifier: LGPL-2.1-or-later
+// Derived from crates/win32-rt/src/misc/shell32/{dataobject,wine_search}.rs
+// (adapted from Wine 12.0-rc2 dlls/shell32/{shellitem,dataobject,shlmenu}.c;
+// Copyright the Wine project authors). See THIRD_PARTY_NOTICES.md and LICENSE-LGPL-2.1.
+// Focused unit tests for `Shell32CoreStateLease` and `try_dispatch_unlocked`.
+namespace win32_shell32_core
+
+priv fn drop_lease_box(move m: std.sync.Shared<std.sync.Mutex<Option<Shell32CoreState>>>) {
+    std.sync.Shared.release_mutex(move m)
+}
+
+priv layer TestShell32CoreLease(
+    move slot: std.sync.Shared<std.sync.Mutex<Option<Shell32CoreState>>>,
+): Shell32CoreStateLease {
+    defer drop_lease_box(move slot)
+    fn take() -> Option<Shell32CoreState> {
+        std.sync.Shared.with_mutex(slot) { mut opt => std.mem.take(mut opt) }
+    }
+    fn put(move st: Shell32CoreState) {
+        std.sync.Shared.with_mutex(slot) { mut opt =>
+            let _ = std.mem.replace(mut opt, .Some(move st))
+        }
+    }
+}
+
+test "shell32_core_lease_dispatch_fallback_busy_and_handled" {
+    provide { port_guest_mem.GuestMemSys, Shell32CoreHost.Unavailable } {
+        let st = Shell32CoreState.new()
+        let box = std.sync.Shared.new_mutex(Option<Shell32CoreState>.Some(move st))
+        let zero = Win64Args.from_host_call(0u64, 0u64, 0u64, 0u64, 0u64)
+        provide { TestShell32CoreLease(box.share()) } {
+            assert try_dispatch_unlocked(DISPATCH_BASE, zero) is .Fallback
+            let .Some(held) = Shell32CoreStateLease.take() else { assert false; return }
+            assert try_dispatch_unlocked(DISPATCH_BASE + 119u64 * DISPATCH_STRIDE, zero) is .StateUnavailable
+            Shell32CoreStateLease.put(move held)
+            assert try_dispatch_unlocked(DISPATCH_BASE + 116u64 * DISPATCH_STRIDE, zero) is .Handled(_)
+            assert try_dispatch_unlocked(DISPATCH_BASE + 119u64 * DISPATCH_STRIDE, zero) is .Handled(_)
+            assert try_dispatch_unlocked(DISPATCH_BASE + 131u64 * DISPATCH_STRIDE, zero) is .Handled(_)
+            assert try_dispatch_unlocked(DISPATCH_BASE + 132u64 * DISPATCH_STRIDE, zero) is .Handled(_)
+            assert try_dispatch_unlocked(DISPATCH_BASE + 133u64 * DISPATCH_STRIDE, zero) is .Handled(_)
+        }
+        let rem = std.sync.Shared.with_mutex(box) { mut opt => std.mem.take(mut opt) }
+        drop_lease_box(move box)
+        if rem is .Some(s) { s.destroy() } else { assert false }
+    }
+}

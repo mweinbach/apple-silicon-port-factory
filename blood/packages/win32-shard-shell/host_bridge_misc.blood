@@ -88,7 +88,9 @@ priv layer WaveApphelpExtHost: win32_apphelp_ext.ApphelpExtHost needs {
     }
     fn base_dump_appcompat_cache() -> bool { wb_exp0("kernel32.dll", "BaseDumpAppcompatCache", 0u64) != 0u64 }
     fn base_flush_appcompat_cache() -> bool { wb_exp0("kernel32.dll", "BaseFlushAppcompatCache", 0u64) != 0u64 }
-    fn appcompat_cache_remove(_canonical_win: str, _file_handle: u64) -> bool { false }
+    fn appcompat_cache_remove(canonical_win: str, file_handle: u64) -> bool {
+        wb_apphelp_cache_remove(canonical_win, file_handle)
+    }
     fn resolve_guest_path(raw: str, must_exist: bool) -> Result<win32_apphelp_ext.HostResolvedPath, u32> {
         let abs = wb_get_full_path_w(raw) ?? raw.replace("/", "\\")
         let (rerr, ropt) = wb_vfs_resolve(abs, 0u64)
@@ -162,11 +164,13 @@ priv layer WaveApphelpExtHost: win32_apphelp_ext.ApphelpExtHost needs {
         }
         .Ok(move out)
     }
-    fn verify_and_open_exe_handle(_canonical_win: str, _caller_handle: u64) -> Option<win32_apphelp_ext.HostVerifiedHandle> { .None }
+    fn verify_and_open_exe_handle(canonical_win: str, caller_handle: u64) -> Option<win32_apphelp_ext.HostVerifiedHandle> {
+        wb_apphelp_verify_open_exe(canonical_win, caller_handle)
+    }
     fn close_handle(handle: u64) -> bool { wb_close_handle(handle) }
-    fn stage_sdb_create(_abs_win: str) -> Result<u64, u32> { .Err(WB_ERR_ACCESS_DENIED) }
-    fn stage_sdb_publish(_stage_id: u64, _data: [u8]) -> Result<bool, u32> { .Err(WB_ERR_INVALID_HANDLE) }
-    fn stage_sdb_discard(_stage_id: u64) {}
+    fn stage_sdb_create(abs_win: str) -> Result<u64, u32> { wb_sdb_stage_create(abs_win) }
+    fn stage_sdb_publish(stage_id: u64, data: [u8]) -> Result<bool, u32> { wb_sdb_stage_publish(stage_id, data) }
+    fn stage_sdb_discard(stage_id: u64) { wb_sdb_stage_discard(stage_id) }
     fn load_version_blob(abs_win: str) -> Option<Vec<u8>> { wb_load_version_blob(abs_win) }
     fn load_library_datafile(abs_win: str) -> Result<u64, u32> {
         let h = wb_load_library_ex_w(abs_win, 0x02u32)
@@ -490,6 +494,6 @@ priv layer WaveUrlmonHlinkHost: win32_urlmon_hlink_ext.UrlmonHlinkHost needs {
     fn wpad_env_url() -> Option<str> { wb_get_env("PORT_WPAD_URL") }
     fn wpad_dns_exists() -> bool { wb_dns_resolve_ipv4("wpad").is_some() }
 
-    fn get_custom_user_agent() -> Option<str> { .None }
-    fn set_custom_user_agent(_ua: str) {}
+    fn get_custom_user_agent() -> Option<str> { wb_urlmon_get_custom_ua() }
+    fn set_custom_user_agent(ua: str) { wb_urlmon_set_custom_ua(ua) }
 }

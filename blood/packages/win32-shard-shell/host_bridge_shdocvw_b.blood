@@ -318,7 +318,7 @@ priv layer WaveShdocvwExtHost(
         let hr = wb_i32(wb_exp4("shlwapi.dll", "AssocGetPerceivedType", sc.va + 16u64, sc.va, sc.va + 4u64, 0u64, WB_E_NOTIMPL.cast_unsigned().to_u64()))
         if hr >= 0i32 { .Ok(port_guest_mem.GuestMemSys.rd_u32(sc.va).cast_signed()) } else { .Err(hr) }
     }
-    fn assoc_effective_protocol(_scheme: str) -> Option<str> { .None }
+    fn assoc_effective_protocol(scheme: str) -> Option<str> { wb_sdve_assoc_effective_protocol(scheme) }
     fn url_canonicalize_w(units: [u16]) -> Result<Vec<u16>, i32> {
         let o1 = wb_align8((units.len() + 1u64) * 2u64)
         let .Some(sc) = wb_scratch_alloc(o1 + 8u64 + 4096u64) else { return .Err(WB_E_OUTOFMEMORY) }
@@ -458,14 +458,22 @@ priv layer WaveShdocvwExtHost(
         port_guest_mem.GuestMemSys.wr_u64(sc.va + 40u64, wc.cursor)
         port_guest_mem.GuestMemSys.wr_u64(sc.va + 48u64, wc.background)
         port_guest_mem.GuestMemSys.wr_u64(sc.va + 64u64, sc.va + 72u64)
-        wb_u16(wb_fwd1(port_wave_abi.WAVE_OP_USER32_CLASS_OP, 2u64, sc.va, 0u64))
+        let atom = wb_u16(wb_fwd1(port_wave_abi.WAVE_OP_USER32_CLASS_OP, 2u64, sc.va, 0u64))
+        if atom != 0u16 { wb_cls_cache_put(wc) }
+        atom
     }
     fn get_class_info_w(hinst: u64, class_name: str) -> Option<win32_shdocvw_ext.WndClassInfo> {
+        let prev_err = wb_last_err()
         let raw = wb_wbytes_z(class_name)
         let .Some(sc) = wb_scratch_alloc(72u64 + raw.len()) else { return .None }
         defer wb_scratch_free(sc)
         let _ = wb_stage_bytes(sc.va + 72u64, raw.view_of())
-        if wb_exp3("user32.dll", "GetClassInfoW", hinst, sc.va + 72u64, sc.va, 0u64) == 0u64 { return .None }
+        if wb_exp3("user32.dll", "GetClassInfoW", hinst, sc.va + 72u64, sc.va, 0u64) == 0u64 {
+            if prev_err == WB_ERR_CLASS_ALREADY_EXISTS {
+                return wb_cls_cache_get(hinst, class_name)
+            }
+            return .None
+        }
         .Some(win32_shdocvw_ext.WndClassInfo {
             style: port_guest_mem.GuestMemSys.rd_u32(sc.va + 0u64)
             wndproc: port_guest_mem.GuestMemSys.rd_u64(sc.va + 8u64)

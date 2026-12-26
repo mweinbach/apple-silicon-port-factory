@@ -1,0 +1,1000 @@
+// SPDX-License-Identifier: LGPL-2.1-or-later
+// Derived from crates/win32-rt/src/misc/shcore/{factory137,streams54}.rs
+// (adapted from Wine 12.0-rc2 dlls/shcore/main.c and dlls/shcore/shcore.spec;
+// Copyright 2002 Jon Griffiths, 2016 Sebastian Lackner, and the Wine project authors).
+// See THIRD_PARTY_NOTICES.md and LICENSE-LGPL-2.1.
+// Ownership-transfer lease service and unlocked re-entrant dispatchers for
+// `win32_shcore_ext` (slot `0x63`), releasing the slot lease across FTM
+// creation/QI/release, oplock weak-reference callbacks, and WinRT stream copy
+// (`RandomAccessStreamCopyAsync` / `IRandomAccessStreamStatics::Copy*Async`)
+// and `ClassicStream` (`Read`/`Write`/`Release`) callbacks into `IBuffer`
+// (`slots 168..169`) and `IOplockProvider` (`slot 212`).
+namespace win32_shcore_ext
+
+/// Ownership-transfer lease over `ShcoreExtState` (mirrors `D3dxStateLease`).
+pub service ShcoreExtStateLease {
+    fn take() -> Option<ShcoreExtState>
+    fn put(move st: ShcoreExtState)
+}
+
+/// Outcome of `try_dispatch_unlocked`.
+@derive(Copy)
+pub enum ShcoreExtUnlockedResult {
+    Handled(u64)
+    StateUnavailable
+    Fallback
+}
+
+priv fn shc_alloc_unlocked(size: u64, zero: bool) -> u64 needs {
+    port_guest_mem.GuestMemSys, ShcoreExtStateLease
+} {
+    let .Some(st) = ShcoreExtStateLease.take() else { return 0u64 }
+    let p = state_heap_alloc(mut st, size, zero)
+    ShcoreExtStateLease.put(move st)
+    p
+}
+
+priv fn shc_free_unlocked(va: u64) needs {
+    port_guest_mem.GuestMemSys, ShcoreExtStateLease
+} {
+    if va == 0u64 { return }
+    let .Some(st) = ShcoreExtStateLease.take() else { return }
+    state_heap_free(mut st, va)
+    ShcoreExtStateLease.put(move st)
+}
+
+priv fn shc_invoke_fn_unlocked(
+    fn_va: u64,
+    args: [u64],
+) -> Option<u64> needs { port_guest_mem.GuestMemSys, ShcoreExtHost, ShcoreExtStateLease } {
+    if fn_va == 0u64 { return .None }
+    let .Some(st) = ShcoreExtStateLease.take() else { return .None }
+    if st.destroyed {
+        ShcoreExtStateLease.put(move st)
+        return .None
+    }
+    if com_slot_from_va_at(st.dispatch_base, st.dispatch_stride, fn_va) is .Some(_) {
+        let out = invoke_fn(mut st, fn_va, args)
+        ShcoreExtStateLease.put(move st)
+        return out
+    }
+    ShcoreExtStateLease.put(move st)
+    ShcoreExtHost.call_guest(fn_va, args)
+}
+
+priv fn shc_com_call_raw_unlocked(
+    obj: u64,
+    slot: u64,
+    extra_args: [u64],
+) -> Option<u64> needs { port_guest_mem.GuestMemSys, ShcoreExtHost, ShcoreExtStateLease } {
+    if check_com_slot(obj, slot) != S_OK { return .None }
+    let vtbl = rd_u64(obj)
+    let fn_va = rd_u64(vtbl + slot * 8u64)
+    let full: Vec<u64> = Vec.with_capacity(1u64 + extra_args.len())
+    full.push(obj)
+    for i in 0u64..extra_args.len() { full.push(extra_args[i]) }
+    shc_invoke_fn_unlocked(fn_va, full.view_of())
+}
+
+priv fn shc_com_call_hr_unlocked(
+    obj: u64,
+    slot: u64,
+    extra_args: [u64],
+) -> i32 needs { port_guest_mem.GuestMemSys, ShcoreExtHost, ShcoreExtStateLease } {
+    let chk = check_com_slot(obj, slot)
+    if chk != S_OK { return chk }
+    match shc_com_call_raw_unlocked(obj, slot, extra_args) {
+        .Some(v) => low_u32(v).cast_signed()
+        .None => E_NOTIMPL
+    }
+}
+
+priv fn shc_com_release_unlocked(obj: u64) needs {
+    port_guest_mem.GuestMemSys, ShcoreExtHost, ShcoreExtStateLease
+} {
+    if obj != 0u64 {
+        let _ = shc_com_call_raw_unlocked(obj, 2u64, [])
+    }
+}
+
+priv fn shc_com_qi_guid_unlocked(
+    obj: u64,
+    iid: Guid,
+) -> Result<u64, i32> needs { port_guest_mem.GuestMemSys, ShcoreExtHost, ShcoreExtStateLease } {
+    if obj == 0u64 { return .Err(E_POINTER) }
+    let scratch = shc_alloc_unlocked(24u64, true)
+    if scratch == 0u64 { return .Err(E_OUTOFMEMORY) }
+    wr_guid(scratch, iid)
+    let out_va = scratch + 16u64
+    let hr = shc_com_call_hr_unlocked(obj, 0u64, [scratch, out_va])
+    let res = rd_u64(out_va)
+    shc_free_unlocked(scratch)
+    if hr < 0i32 { return .Err(hr) }
+    if res == 0u64 { return .Err(E_NOINTERFACE) }
+    .Ok(res)
+}
+
+priv fn shc_com_get_u64_unlocked(obj: u64, slot: u64) -> Result<u64, i32> needs {
+    port_guest_mem.GuestMemSys, ShcoreExtHost, ShcoreExtStateLease
+} {
+    let p = shc_alloc_unlocked(8u64, true)
+    if p == 0u64 { return .Err(E_OUTOFMEMORY) }
+    let hr = shc_com_call_hr_unlocked(obj, slot, [p])
+    let v = rd_u64(p)
+    shc_free_unlocked(p)
+    if hr < 0i32 { .Err(hr) } else { .Ok(v) }
+}
+
+priv fn shc_com_get_u32_unlocked(obj: u64, slot: u64) -> Result<u32, i32> needs {
+    port_guest_mem.GuestMemSys, ShcoreExtHost, ShcoreExtStateLease
+} {
+    let p = shc_alloc_unlocked(4u64, true)
+    if p == 0u64 { return .Err(E_OUTOFMEMORY) }
+    let hr = shc_com_call_hr_unlocked(obj, slot, [p])
+    let v = rd_u32(p)
+    shc_free_unlocked(p)
+    if hr < 0i32 { .Err(hr) } else { .Ok(v) }
+}
+
+priv fn shc_com_get_i32_unlocked(obj: u64, slot: u64) -> Result<i32, i32> needs {
+    port_guest_mem.GuestMemSys, ShcoreExtHost, ShcoreExtStateLease
+} {
+    match shc_com_get_u32_unlocked(obj, slot) {
+        .Ok(v) => .Ok(v.cast_signed())
+        .Err(h) => .Err(h)
+    }
+}
+
+priv fn shc_com_get_u8_unlocked(obj: u64, slot: u64) -> Result<u8, i32> needs {
+    port_guest_mem.GuestMemSys, ShcoreExtHost, ShcoreExtStateLease
+} {
+    let p = shc_alloc_unlocked(4u64, true)
+    if p == 0u64 { return .Err(E_OUTOFMEMORY) }
+    let hr = shc_com_call_hr_unlocked(obj, slot, [p])
+    let v = rd_u8(p)
+    shc_free_unlocked(p)
+    if hr < 0i32 { .Err(hr) } else { .Ok(v) }
+}
+
+priv fn shc_await_check_info_unlocked(op: u64) -> i32 needs {
+    port_guest_mem.GuestMemSys, ShcoreExtHost, ShcoreExtStateLease
+} {
+    let info = match shc_com_qi_guid_unlocked(op, IID_IASYNCINFO) {
+        .Ok(p) => p
+        .Err(h) => return h
+    }
+    let status = match shc_com_get_i32_unlocked(info, 7u64) {
+        .Ok(s) => s
+        .Err(h) => { shc_com_release_unlocked(info); return h }
+    }
+    if status == 0i32 {
+        let _ = shc_com_call_hr_unlocked(info, 9u64, [])
+        shc_com_release_unlocked(info)
+        return E_PENDING
+    }
+    if status == 2i32 {
+        shc_com_release_unlocked(info)
+        return HRESULT_CANCELLED
+    }
+    if status == 3i32 {
+        let err_hr = match shc_com_get_i32_unlocked(info, 8u64) {
+            .Ok(h) => if h < 0i32 { h } else { E_FAIL }
+            .Err(_) => E_FAIL
+        }
+        shc_com_release_unlocked(info)
+        return err_hr
+    }
+    shc_com_release_unlocked(info)
+    if status == 1i32 { S_OK } else { E_UNEXPECTED }
+}
+
+priv fn shc_await_u64_unlocked(op: u64, with_prog: bool) -> Result<u64, i32> needs {
+    port_guest_mem.GuestMemSys, ShcoreExtHost, ShcoreExtStateLease
+} {
+    if op == 0u64 { return .Err(E_UNEXPECTED) }
+    let chk = shc_await_check_info_unlocked(op)
+    if chk < 0i32 { shc_com_release_unlocked(op); return .Err(chk) }
+    let r = shc_com_get_u64_unlocked(op, if with_prog { 10u64 } else { 8u64 })
+    shc_com_release_unlocked(op)
+    r
+}
+
+priv fn shc_await_u32_unlocked(op: u64, with_prog: bool) -> Result<u32, i32> needs {
+    port_guest_mem.GuestMemSys, ShcoreExtHost, ShcoreExtStateLease
+} {
+    if op == 0u64 { return .Err(E_UNEXPECTED) }
+    let chk = shc_await_check_info_unlocked(op)
+    if chk < 0i32 { shc_com_release_unlocked(op); return .Err(chk) }
+    let r = shc_com_get_u32_unlocked(op, if with_prog { 10u64 } else { 8u64 })
+    shc_com_release_unlocked(op)
+    r
+}
+
+priv fn shc_await_u8_unlocked(op: u64, with_prog: bool) -> Result<u8, i32> needs {
+    port_guest_mem.GuestMemSys, ShcoreExtHost, ShcoreExtStateLease
+} {
+    if op == 0u64 { return .Err(E_UNEXPECTED) }
+    let chk = shc_await_check_info_unlocked(op)
+    if chk < 0i32 { shc_com_release_unlocked(op); return .Err(chk) }
+    let r = shc_com_get_u8_unlocked(op, if with_prog { 10u64 } else { 8u64 })
+    shc_com_release_unlocked(op)
+    r
+}
+
+priv fn shc_read_chunk_unlocked(input: u64, dst_va: u64, want: u32) -> Result<u32, i32> needs {
+    port_guest_mem.GuestMemSys, ShcoreExtHost, ShcoreExtStateLease
+} {
+    let .Some(st) = ShcoreExtStateLease.take() else { return .Err(E_FAIL) }
+    let rbuf_res = create_winrt_buffer(mut st, want, [])
+    ShcoreExtStateLease.put(move st)
+    let rbuf = match rbuf_res { .Ok(b) => b, .Err(h) => return .Err(h) }
+    let op_slot = shc_alloc_unlocked(8u64, true)
+    if op_slot == 0u64 { shc_com_release_unlocked(rbuf); return .Err(E_OUTOFMEMORY) }
+    let hr = shc_com_call_hr_unlocked(input, 6u64, [rbuf, want.to_u64(), 0u64, op_slot])
+    let op = rd_u64(op_slot)
+    shc_free_unlocked(op_slot)
+    shc_com_release_unlocked(rbuf)
+    if hr < 0i32 { return .Err(hr) }
+    let filled = match shc_await_u64_unlocked(op, true) { .Ok(p) => p, .Err(h) => return .Err(h) }
+    if filled == 0u64 { return .Err(E_UNEXPECTED) }
+    let len = match shc_com_get_u32_unlocked(filled, 7u64) {
+        .Ok(v) => v
+        .Err(h) => { shc_com_release_unlocked(filled); return .Err(h) }
+    }
+    let cap = match shc_com_get_u32_unlocked(filled, 6u64) {
+        .Ok(v) => v
+        .Err(h) => { shc_com_release_unlocked(filled); return .Err(h) }
+    }
+    if len > cap { shc_com_release_unlocked(filled); return .Err(E_INVALIDARG) }
+    if len > want { shc_com_release_unlocked(filled); return .Err(STG_E_READFAULT) }
+    if len != 0u32 {
+        let bba = match shc_com_qi_guid_unlocked(filled, IID_IBUFFER_BYTE_ACCESS) {
+            .Ok(p) => p
+            .Err(h) => { shc_com_release_unlocked(filled); return .Err(h) }
+        }
+        let ptr = match shc_com_get_u64_unlocked(bba, 3u64) {
+            .Ok(v) => v
+            .Err(h) => { shc_com_release_unlocked(bba); shc_com_release_unlocked(filled); return .Err(h) }
+        }
+        if ptr == 0u64 || !accessible_bytes(ptr, len.to_u64(), false) || !accessible_bytes(dst_va, len.to_u64(), true) {
+            shc_com_release_unlocked(bba)
+            shc_com_release_unlocked(filled)
+            return .Err(if ptr == 0u64 { E_POINTER } else { STG_E_INVALIDPOINTER })
+        }
+        let tmp = rd_bytes(ptr, len.to_u64())
+        wr_bytes(dst_va, tmp.view_of())
+        shc_com_release_unlocked(bba)
+    }
+    shc_com_release_unlocked(filled)
+    .Ok(len)
+}
+
+priv fn shc_write_chunk_unlocked(output: u64, src_va: u64, len: u32) -> Result<u32, i32> needs {
+    port_guest_mem.GuestMemSys, ShcoreExtHost, ShcoreExtStateLease
+} {
+    if len != 0u32 && !accessible_bytes(src_va, len.to_u64(), false) { return .Err(STG_E_INVALIDPOINTER) }
+    let data: Vec<u8> = if len == 0u32 { [] } else { rd_bytes(src_va, len.to_u64()) }
+    let .Some(st) = ShcoreExtStateLease.take() else { return .Err(E_FAIL) }
+    let wbuf_res = create_winrt_buffer(mut st, len, data.view_of())
+    ShcoreExtStateLease.put(move st)
+    let wbuf = match wbuf_res { .Ok(b) => b, .Err(h) => return .Err(h) }
+    let op_slot = shc_alloc_unlocked(8u64, true)
+    if op_slot == 0u64 { shc_com_release_unlocked(wbuf); return .Err(E_OUTOFMEMORY) }
+    let hr = shc_com_call_hr_unlocked(output, 6u64, [wbuf, op_slot])
+    let op = rd_u64(op_slot)
+    shc_free_unlocked(op_slot)
+    shc_com_release_unlocked(wbuf)
+    if hr < 0i32 { return .Err(hr) }
+    let sent = match shc_await_u32_unlocked(op, true) { .Ok(v) => v, .Err(h) => return .Err(h) }
+    if sent > len { .Err(STG_E_WRITEFAULT) } else { .Ok(sent) }
+}
+
+priv fn shc_copy_streams_unlocked(input: u64, output: u64, spec: WinRtCopySpec) -> Result<u64, i32> needs {
+    port_guest_mem.GuestMemSys, ShcoreExtHost, ShcoreExtStateLease
+} {
+    let scratch = shc_alloc_unlocked(TRANSFER_LIMIT.to_u64(), false)
+    if scratch == 0u64 { return .Err(E_OUTOFMEMORY) }
+    let total: u64 = 0u64
+    let err_hr: i32 = S_OK
+    while true {
+        let want: u32 = if spec.has_limit {
+            let rem = saturating_sub64(spec.limit, total)
+            if rem == 0u64 { break }
+            low_u32(min_u64(rem, TRANSFER_LIMIT.to_u64()))
+        } else {
+            TRANSFER_LIMIT
+        }
+        let got = match shc_read_chunk_unlocked(input, scratch, want) {
+            .Ok(g) => g
+            .Err(h) => { err_hr = h; break }
+        }
+        if got == 0u32 { break }
+        let sent: u32 = 0u32
+        while sent < got {
+            match shc_write_chunk_unlocked(output, scratch + sent.to_u64(), got - sent) {
+                .Ok(n) => {
+                    if n == 0u32 { err_hr = STG_E_WRITEFAULT; break }
+                    sent += n
+                }
+                .Err(h) => { err_hr = h; break }
+            }
+        }
+        if err_hr < 0i32 { break }
+        let .Some(next) = checked_add64(total, got.to_u64()) else { err_hr = STG_E_MEDIUMFULL; break }
+        total = next
+        if spec.has_limit && got < want { break }
+    }
+    shc_free_unlocked(scratch)
+    if err_hr < 0i32 { return .Err(err_hr) }
+    if spec.flush_dest || spec.close_dest {
+        let op = match shc_com_get_u64_unlocked(output, 7u64) { .Ok(p) => p, .Err(h) => return .Err(h) }
+        let ok = match shc_await_u8_unlocked(op, false) { .Ok(b) => b, .Err(h) => return .Err(h) }
+        if ok == 0u8 { return .Err(STG_E_WRITEFAULT) }
+    }
+    if spec.close_dest {
+        if shc_com_qi_guid_unlocked(output, IID_ICLOSABLE) is .Ok(cl) {
+            let hr = shc_com_call_hr_unlocked(cl, 6u64, [])
+            shc_com_release_unlocked(cl)
+            if hr < 0i32 { return .Err(hr) }
+        }
+    }
+    .Ok(total)
+}
+
+priv fn shc_rstat_copy_unlocked(
+    source: u64,
+    dest: u64,
+    spec: WinRtCopySpec,
+    out: u64,
+) -> ShcoreExtUnlockedResult needs { port_guest_mem.GuestMemSys, ShcoreExtHost, ShcoreExtStateLease } {
+    if !accessible_bytes(out, 8u64, true) { return .Handled(ret_i32(E_POINTER)) }
+    wr_u64(out, 0u64)
+    if !readable_com(source, 7u64) || !readable_com(dest, 8u64) { return .Handled(ret_i32(E_INVALIDARG)) }
+    let .Some(probe) = ShcoreExtStateLease.take() else { return .StateUnavailable }
+    ShcoreExtStateLease.put(move probe)
+    let r = shc_copy_streams_unlocked(source, dest, spec)
+    let copy_hr: i32 = S_OK
+    let copied: u64 = 0u64
+    match r {
+        .Ok(total) => { copied = total }
+        .Err(h) => { copy_hr = h }
+    }
+    let .Some(st) = ShcoreExtStateLease.take() else { return .StateUnavailable }
+    let op = create_completed_async_op(mut st, IID_IASYNC_OP_PROG_U64_U64, true, copy_hr, .U64(copied))
+    ShcoreExtStateLease.put(move st)
+    wr_u64(out, op)
+    .Handled(ret_i32(S_OK))
+}
+
+priv fn ras_copy_async_unlocked(a: Win64Args) -> ShcoreExtUnlockedResult needs {
+    port_guest_mem.GuestMemSys, ShcoreExtHost, ShcoreExtStateLease
+} {
+    let source = a.arg(0u64); let dest = a.arg(1u64)
+    let bytes_to_copy = a.arg(2u64); let flags = a.u32(3u64)
+    let riid = a.arg(4u64); let ppv = a.arg(5u64)
+    if !accessible_bytes(ppv, 8u64, true) { return .Handled(ret_i32(E_POINTER)) }
+    wr_u64(ppv, 0u64)
+    if !accessible_bytes(riid, 16u64, false) || !readable_com(source, 3u64) || !readable_com(dest, 3u64) {
+        return .Handled(ret_i32(E_POINTER))
+    }
+    let .Some(probe) = ShcoreExtStateLease.take() else { return .StateUnavailable }
+    ShcoreExtStateLease.put(move probe)
+    let input = match shc_com_qi_guid_unlocked(source, IID_IINPUT_STREAM) {
+        .Ok(p) => p
+        .Err(h) => return .Handled(ret_i32(h))
+    }
+    let output = match shc_com_qi_guid_unlocked(dest, IID_IOUTPUT_STREAM) {
+        .Ok(p) => p
+        .Err(h) => { shc_com_release_unlocked(input); return .Handled(ret_i32(h)) }
+    }
+    if !readable_com(input, 7u64) || !readable_com(output, 8u64) {
+        shc_com_release_unlocked(input)
+        shc_com_release_unlocked(output)
+        return .Handled(ret_i32(E_INVALIDARG))
+    }
+    let spec = WinRtCopySpec { has_limit: true, limit: bytes_to_copy, flush_dest: (flags & 1u32) != 0u32, close_dest: (flags & 2u32) != 0u32 }
+    let copy_res = shc_copy_streams_unlocked(input, output, spec)
+    shc_com_release_unlocked(input)
+    shc_com_release_unlocked(output)
+    let copy_hr: i32 = S_OK
+    let copied: u64 = 0u64
+    match copy_res {
+        .Ok(n) => { copied = n }
+        .Err(h) => { copy_hr = h }
+    }
+    let .Some(st) = ShcoreExtStateLease.take() else { return .StateUnavailable }
+    let op = create_completed_async_op(mut st, IID_IASYNC_OP_PROG_U64_U64, true, copy_hr, .U64(copied))
+    ShcoreExtStateLease.put(move st)
+    if op == 0u64 { return .Handled(ret_i32(E_OUTOFMEMORY)) }
+    let hr = shc_com_call_hr_unlocked(op, 0u64, [riid, ppv])
+    shc_com_release_unlocked(op)
+    .Handled(ret_i32(hr))
+}
+
+priv fn shc_rsrc_release_unlocked(sid: u64) needs {
+    port_guest_mem.GuestMemSys, ShcoreExtHost, ShcoreExtStateLease
+} {
+    if sid == 0u64 { return }
+    let .Some(st) = ShcoreExtStateLease.take() else { return }
+    let .Some(s) = st.ras_sources.remove(sid) else {
+        ShcoreExtStateLease.put(move st)
+        return
+    }
+    if s.refs > 1u32 {
+        st.ras_sources.insert(sid, RasSource {
+            stream_va: s.stream_va, is_winrt: s.is_winrt, classic_mode: s.classic_mode,
+            has_read_version: s.has_read_version, stamp_size: s.stamp_size, stamp_mtime: s.stamp_mtime,
+            busy: s.busy, refs: s.refs - 1u32,
+        })
+        ShcoreExtStateLease.put(move st)
+        return
+    }
+    let stream_va = s.stream_va
+    ShcoreExtStateLease.put(move st)
+    shc_com_release_unlocked(stream_va)
+}
+
+priv fn shc_rsrc_position_unlocked(s: RasSource) -> Result<u64, i32> needs {
+    port_guest_mem.GuestMemSys, ShcoreExtHost, ShcoreExtStateLease
+} {
+    if s.is_winrt {
+        shc_com_get_u64_unlocked(s.stream_va, 10u64)
+    } else {
+        let p = shc_alloc_unlocked(8u64, true)
+        if p == 0u64 { return .Err(E_OUTOFMEMORY) }
+        let hr = shc_com_call_hr_unlocked(s.stream_va, 5u64, [0u64, 1u64, p])
+        let v = rd_u64(p)
+        shc_free_unlocked(p)
+        if hr < 0i32 { .Err(hr) } else { .Ok(v) }
+    }
+}
+
+priv fn shc_rsrc_seek_unlocked(s: RasSource, pos: u64) -> i32 needs {
+    port_guest_mem.GuestMemSys, ShcoreExtHost, ShcoreExtStateLease
+} {
+    if s.is_winrt {
+        shc_com_call_hr_unlocked(s.stream_va, 11u64, [pos])
+    } else {
+        if pos > 0x7FFF_FFFF_FFFF_FFFFu64 { return E_INVALIDARG }
+        shc_com_call_hr_unlocked(s.stream_va, 5u64, [pos, 0u64, 0u64])
+    }
+}
+
+priv fn shc_rsrc_access_unlocked(s: RasSource) -> Result<(bool, bool), i32> needs {
+    port_guest_mem.GuestMemSys, ShcoreExtHost, ShcoreExtStateLease
+} {
+    if s.is_winrt {
+        let cr = match shc_com_get_u8_unlocked(s.stream_va, 13u64) {
+            .Ok(v) => v
+            .Err(h) => return .Err(h)
+        }
+        let cw = match shc_com_get_u8_unlocked(s.stream_va, 14u64) {
+            .Ok(v) => v
+            .Err(h) => return .Err(h)
+        }
+        .Ok((cr != 0u8, cw != 0u8))
+    } else {
+        .Ok((s.classic_mode != STGM_WRITE, s.classic_mode != STGM_READ))
+    }
+}
+
+priv fn shc_cstm_release_unlocked(this: u64) -> ShcoreExtUnlockedResult needs {
+    port_guest_mem.GuestMemSys, ShcoreExtHost, ShcoreExtStateLease
+} {
+    let .Some(st) = ShcoreExtStateLease.take() else { return .StateUnavailable }
+    let .Some(e) = st.classic_streams.remove(this) else {
+        ShcoreExtStateLease.put(move st)
+        return .Handled(0u64)
+    }
+    if e.refs > 1u32 {
+        let r = e.refs - 1u32
+        st.classic_streams.insert(this, ClassicStreamEntry { source_id: e.source_id, has_cursor: e.has_cursor, cursor: e.cursor, refs: r })
+        ShcoreExtStateLease.put(move st)
+        return .Handled(ret_u32(r))
+    }
+    state_heap_free(mut st, this)
+    let sid = e.source_id
+    ShcoreExtStateLease.put(move st)
+    shc_rsrc_release_unlocked(sid)
+    .Handled(0u64)
+}
+
+priv fn shc_cstm_transfer_unlocked(
+    this: u64,
+    data_va: u64,
+    size: u32,
+    count_va: u64,
+    write: bool,
+) -> ShcoreExtUnlockedResult needs {
+    port_guest_mem.GuestMemSys, ShcoreExtHost, ShcoreExtStateLease
+} {
+    if count_va != 0u64 { wr_u32(count_va, 0u32) }
+    if data_va == 0u64 && size != 0u32 { return .Handled(ret_i32(STG_E_INVALIDPOINTER)) }
+    let .Some(st) = ShcoreExtStateLease.take() else { return .StateUnavailable }
+    let .Some(view) = st.classic_streams.lookup(this) else {
+        ShcoreExtStateLease.put(move st)
+        return .Handled(ret_i32(E_HANDLE))
+    }
+    let .Some(src) = st.ras_sources.lookup(view.source_id) else {
+        ShcoreExtStateLease.put(move st)
+        return .Handled(ret_i32(E_HANDLE))
+    }
+    if !rsrc_set_busy(mut st, view.source_id, true) {
+        ShcoreExtStateLease.put(move st)
+        return .Handled(ret_i32(HRESULT_BUSY))
+    }
+    ShcoreExtStateLease.put(move st)
+    let done: u32 = 0u32
+    let err_hr: i32 = S_OK
+    let saved: u64 = 0u64
+    let ok_enter = true
+    if view.has_cursor {
+        match shc_rsrc_position_unlocked(src) {
+            .Ok(sv2) => {
+                saved = sv2
+                let sh = shc_rsrc_seek_unlocked(src, view.cursor)
+                if sh < 0i32 { err_hr = sh; ok_enter = false }
+            }
+            .Err(h) => { err_hr = h; ok_enter = false }
+        }
+    }
+    if ok_enter {
+        match shc_rsrc_access_unlocked(src) {
+            .Err(h) => { err_hr = h }
+            .Ok(acc) => {
+                if (write && !acc.1) || (!write && !acc.0) {
+                    err_hr = STG_E_ACCESSDENIED
+                } else {
+                    let iid = if write { IID_IOUTPUT_STREAM } else { IID_IINPUT_STREAM }
+                    match shc_com_qi_guid_unlocked(src.stream_va, iid) {
+                        .Err(h) => { err_hr = h }
+                        .Ok(xfer) => {
+                            while done < size {
+                                let rem = size - done
+                                let chunk = if rem < TRANSFER_LIMIT { rem } else { TRANSFER_LIMIT }
+                                let at = data_va + done.to_u64()
+                                let step = if write {
+                                    shc_write_chunk_unlocked(xfer, at, chunk)
+                                } else {
+                                    shc_read_chunk_unlocked(xfer, at, chunk)
+                                }
+                                match step {
+                                    .Ok(n) => {
+                                        done += n
+                                        if n != chunk { break }
+                                    }
+                                    .Err(h) => { err_hr = h; break }
+                                }
+                            }
+                            shc_com_release_unlocked(xfer)
+                        }
+                    }
+                }
+            }
+        }
+        if view.has_cursor {
+            if shc_rsrc_position_unlocked(src) is .Ok(adv) {
+                if ShcoreExtStateLease.take() is .Some(st_u) {
+                    cstm_update_cursor(mut st_u, this, adv)
+                    ShcoreExtStateLease.put(move st_u)
+                }
+            }
+            let _ = shc_rsrc_seek_unlocked(src, saved)
+        }
+    }
+    if ShcoreExtStateLease.take() is .Some(st_e) {
+        let _ = rsrc_set_busy(mut st_e, view.source_id, false)
+        ShcoreExtStateLease.put(move st_e)
+    }
+    if count_va != 0u64 { wr_u32(count_va, done) }
+    if err_hr < 0i32 { return .Handled(ret_i32(err_hr)) }
+    if done == size { return .Handled(ret_i32(S_OK)) }
+    .Handled(ret_i32(if write { STG_E_MEDIUMFULL } else { S_FALSE }))
+}
+
+priv fn shc_release_weak_unlocked(obj: u64) needs {
+    port_guest_mem.GuestMemSys, ShcoreExtHost, ShcoreExtStateLease
+} {
+    if obj == 0u64 { return }
+    let .Some(st) = ShcoreExtStateLease.take() else { return }
+    let fn_opt = validated_com_method_or_self(st, obj, 2u64)
+    ShcoreExtStateLease.put(move st)
+    if fn_opt is .Some(rel_fn) {
+        let _ = shc_invoke_fn_unlocked(rel_fn, [obj])
+    }
+}
+
+priv fn shc_valid_com_or_self_unlocked(obj: u64, min_slots: u64) -> bool needs {
+    port_guest_mem.GuestMemSys, ShcoreExtHost, ShcoreExtStateLease
+} {
+    let .Some(st) = ShcoreExtStateLease.take() else { return false }
+    let ok = valid_com_vtable_or_self(st, obj, min_slots)
+    ShcoreExtStateLease.put(move st)
+    ok
+}
+
+priv fn shc_validated_method_unlocked(obj: u64, slot: u64) -> Option<u64> needs {
+    port_guest_mem.GuestMemSys, ShcoreExtHost, ShcoreExtStateLease
+} {
+    let .Some(st) = ShcoreExtStateLease.take() else { return .None }
+    let r = validated_com_method_or_self(st, obj, slot)
+    ShcoreExtStateLease.put(move st)
+    r
+}
+
+priv fn shc_acquire_weak_cb_unlocked(callback: u64) -> Result<u64, i32> needs {
+    port_guest_mem.GuestMemSys, ShcoreExtHost, ShcoreExtStateLease
+} {
+    if callback == 0u64 { return .Ok(0u64) }
+    if !shc_valid_com_or_self_unlocked(callback, 3u64) { return .Err(E_POINTER) }
+    let .Some(qi_fn) = shc_validated_method_unlocked(callback, 0u64) else { return .Err(E_POINTER) }
+    let scratch = shc_alloc_unlocked(32u64, true)
+    if scratch == 0u64 { return .Err(E_OUTOFMEMORY) }
+    wr_guid(scratch, IID_IWEAKREFERENCESOURCE)
+    let ws_out = scratch + 16u64
+    let wr_out = scratch + 24u64
+    let hr_qi = match shc_invoke_fn_unlocked(qi_fn, [callback, scratch, ws_out]) {
+        .Some(v) => low_u32(v).cast_signed()
+        .None => E_NOINTERFACE
+    }
+    let weak_src = rd_u64(ws_out)
+    if hr_qi < 0i32 || weak_src == 0u64 {
+        shc_free_unlocked(scratch)
+        return .Err(if hr_qi < 0i32 { hr_qi } else { E_NOINTERFACE })
+    }
+    if !shc_valid_com_or_self_unlocked(weak_src, 4u64) {
+        shc_release_weak_unlocked(weak_src)
+        shc_free_unlocked(scratch)
+        return .Err(E_POINTER)
+    }
+    let .Some(gw_fn) = shc_validated_method_unlocked(weak_src, 3u64) else {
+        shc_release_weak_unlocked(weak_src)
+        shc_free_unlocked(scratch)
+        return .Err(E_POINTER)
+    }
+    let hr_w = match shc_invoke_fn_unlocked(gw_fn, [weak_src, wr_out]) {
+        .Some(v) => low_u32(v).cast_signed()
+        .None => E_FAIL
+    }
+    let weak_ref = rd_u64(wr_out)
+    shc_free_unlocked(scratch)
+    shc_release_weak_unlocked(weak_src)
+    if hr_w < 0i32 || weak_ref == 0u64 { return .Err(if hr_w < 0i32 { hr_w } else { E_FAIL }) }
+    if !shc_valid_com_or_self_unlocked(weak_ref, 3u64) {
+        shc_release_weak_unlocked(weak_ref)
+        return .Err(E_POINTER)
+    }
+    .Ok(weak_ref)
+}
+
+priv fn shc_opl_abort_unlocked(this: u64) needs { ShcoreExtStateLease } {
+    if ShcoreExtStateLease.take() is .Some(st) {
+        opl_abort(mut st, this)
+        ShcoreExtStateLease.put(move st)
+    }
+}
+
+priv fn shc_opl_commit_unlocked(this: u64, hold: OplockHoldInfo, callback: u64) -> i32 needs {
+    port_guest_mem.GuestMemSys, ShcoreExtHost, ShcoreExtStateLease
+} {
+    let weak_cb = match shc_acquire_weak_cb_unlocked(callback) {
+        .Ok(w) => w
+        .Err(hr) => {
+            ShcoreExtHost.oplock_release_hold(hold.hold_token)
+            shc_opl_abort_unlocked(this)
+            return hr
+        }
+    }
+    let ev = ShcoreExtHost.create_event(true, false)
+    if ev == 0u64 {
+        ShcoreExtHost.oplock_release_hold(hold.hold_token)
+        shc_release_weak_unlocked(weak_cb)
+        shc_opl_abort_unlocked(this)
+        return E_OUTOFMEMORY
+    }
+    let probe = ShcoreExtHost.oplock_probe_no_conflict(hold.hold_token)
+    let .Some(st) = ShcoreExtStateLease.take() else {
+        let _ = ShcoreExtHost.close_handle(ev)
+        ShcoreExtHost.oplock_release_hold(hold.hold_token)
+        shc_release_weak_unlocked(weak_cb)
+        return HRESULT_ERROR_INVALID_STATE
+    }
+    let .Some(e) = st.oplock_providers.remove(this) else {
+        ShcoreExtStateLease.put(move st)
+        let _ = ShcoreExtHost.close_handle(ev)
+        ShcoreExtHost.oplock_release_hold(hold.hold_token)
+        shc_release_weak_unlocked(weak_cb)
+        return HRESULT_ERROR_INVALID_STATE
+    }
+    if e.phase != PHASE_REQUESTING || probe < 0i32 || st.oplock_leases.len() >= MAX_ACTIVE_OPLOCKS {
+        let hr = if e.phase != PHASE_REQUESTING {
+            st.oplock_providers.insert(this, e)
+            HRESULT_ERROR_INVALID_STATE
+        } else {
+            st.oplock_providers.insert(this, OplockProviderEntry {
+                phase: PHASE_IDLE, retired: e.retired, lease_id: 0u64,
+                hold_token: 0u64, event_handle: 0u64, weak_cb: 0u64, ftm_va: e.ftm_va, refs: e.refs,
+            })
+            if probe < 0i32 { probe } else { E_OUTOFMEMORY }
+        }
+        ShcoreExtStateLease.put(move st)
+        let _ = ShcoreExtHost.close_handle(ev)
+        ShcoreExtHost.oplock_release_hold(hold.hold_token)
+        shc_release_weak_unlocked(weak_cb)
+        return hr
+    }
+    let lid = st.alloc_id()
+    st.oplock_leases.push(ActiveOplockLease {
+        lease_id: lid, dev: hold.dev, ino: hold.ino,
+        has_watch_dir: hold.has_watch_dir, watch_dev: hold.watch_dev, watch_ino: hold.watch_ino,
+        provider_va: this,
+    })
+    st.oplock_providers.insert(this, OplockProviderEntry {
+        phase: PHASE_ACTIVE, retired: e.retired, lease_id: lid,
+        hold_token: hold.hold_token, event_handle: ev, weak_cb, ftm_va: e.ftm_va, refs: e.refs,
+    })
+    ShcoreExtStateLease.put(move st)
+    S_OK
+}
+
+priv fn shc_opl_qi_raw_unlocked(this: u64, iid: Guid, out_va: u64) -> ShcoreExtUnlockedResult needs {
+    port_guest_mem.GuestMemSys, ShcoreExtHost, ShcoreExtStateLease
+} {
+    if !accessible_bytes(out_va, 8u64, true) { return .Handled(ret_i32(E_POINTER)) }
+    wr_u64(out_va, 0u64)
+    let .Some(st) = ShcoreExtStateLease.take() else { return .StateUnavailable }
+    if iid == IID_IUNKNOWN || iid == IID_IOPLOCK_PROVIDER {
+        let hr = opl_qi_raw(mut st, this, iid, out_va)
+        ShcoreExtStateLease.put(move st)
+        return .Handled(ret_i32(hr))
+    }
+    let .Some(e) = st.oplock_providers.get_view(this) else {
+        ShcoreExtStateLease.put(move st)
+        return .Handled(ret_i32(E_INVALIDARG))
+    }
+    let ftm = e.ftm_va
+    ShcoreExtStateLease.put(move st)
+    if iid != IID_IMARSHAL && iid != IID_IAGILEOBJECT {
+        return .Handled(ret_i32(E_NOINTERFACE))
+    }
+    if ftm == 0u64 {
+        let created = match try ShcoreExtHost.co_create_ftm(this) {
+            .Ok(c) => c
+            .Err(.Hr(h)) => return .Handled(ret_i32(h))
+        }
+        if created == 0u64 { return .Handled(ret_i32(E_OUTOFMEMORY)) }
+        let drop_created = false
+        let retired_or_gone = false
+        if ShcoreExtStateLease.take() is .Some(st2) {
+            if st2.oplock_providers.remove(this) is .Some(em) {
+                if em.ftm_va != 0u64 {
+                    ftm = em.ftm_va
+                    st2.oplock_providers.insert(this, em)
+                    drop_created = true
+                } else if em.retired {
+                    st2.oplock_providers.insert(this, em)
+                    drop_created = true
+                    retired_or_gone = true
+                } else {
+                    ftm = created
+                    st2.oplock_providers.insert(this, OplockProviderEntry {
+                        phase: em.phase, retired: em.retired, lease_id: em.lease_id,
+                        hold_token: em.hold_token, event_handle: em.event_handle,
+                        weak_cb: em.weak_cb, ftm_va: created, refs: em.refs,
+                    })
+                }
+            } else {
+                drop_created = true
+                retired_or_gone = true
+            }
+            ShcoreExtStateLease.put(move st2)
+        } else {
+            drop_created = true
+            retired_or_gone = true
+        }
+        if drop_created { shc_com_release_unlocked(created) }
+        if retired_or_gone { return .Handled(ret_i32(E_INVALIDARG)) }
+    }
+    match shc_com_qi_guid_unlocked(ftm, iid) {
+        .Ok(iface) => { wr_u64(out_va, iface); .Handled(ret_i32(S_OK)) }
+        .Err(h) => .Handled(ret_i32(h))
+    }
+}
+
+priv fn shc_opl_release_unlocked(this: u64) -> ShcoreExtUnlockedResult needs {
+    port_guest_mem.GuestMemSys, ShcoreExtHost, ShcoreExtStateLease
+} {
+    let .Some(st) = ShcoreExtStateLease.take() else { return .StateUnavailable }
+    let .Some(e) = st.oplock_providers.remove(this) else {
+        ShcoreExtStateLease.put(move st)
+        return .Handled(0u64)
+    }
+    if e.refs > 1u32 {
+        let r = e.refs - 1u32
+        st.oplock_providers.insert(this, OplockProviderEntry {
+            phase: e.phase, retired: e.retired, lease_id: e.lease_id,
+            hold_token: e.hold_token, event_handle: e.event_handle,
+            weak_cb: e.weak_cb, ftm_va: e.ftm_va, refs: r,
+        })
+        ShcoreExtStateLease.put(move st)
+        return .Handled(ret_u32(r))
+    }
+    unregister_lease(mut st, e.lease_id)
+    ShcoreExtStateLease.put(move st)
+    if e.hold_token != 0u64 { ShcoreExtHost.oplock_release_hold(e.hold_token) }
+    if e.event_handle != 0u64 { let _ = ShcoreExtHost.close_handle(e.event_handle) }
+    if e.weak_cb != 0u64 { shc_release_weak_unlocked(e.weak_cb) }
+    if e.ftm_va != 0u64 { shc_com_release_unlocked(e.ftm_va) }
+    shc_free_unlocked(this)
+    .Handled(0u64)
+}
+
+priv fn shc_opl_request_unlocked(a: Win64Args) -> ShcoreExtUnlockedResult needs {
+    port_guest_mem.GuestMemSys, ShcoreExtHost, ShcoreExtStateLease
+} {
+    let this = a.arg(0u64); let path_va = a.arg(1u64)
+    let option = a.u32(2u64); let cb = a.arg(3u64)
+    let .Some(st) = ShcoreExtStateLease.take() else { return .StateUnavailable }
+    if !st.oplock_providers.contains(this) {
+        ShcoreExtStateLease.put(move st)
+        return .Handled(ret_i32(E_INVALIDARG))
+    }
+    if !opl_begin(mut st, this) {
+        ShcoreExtStateLease.put(move st)
+        return .Handled(ret_i32(HRESULT_ERROR_INVALID_STATE))
+    }
+    ShcoreExtStateLease.put(move st)
+    if path_va == 0u64 { shc_opl_abort_unlocked(this); return .Handled(ret_i32(S_FALSE)) }
+    let .Some(units) = read_checked_wide_z(path_va, 32768u64) else {
+        shc_opl_abort_unlocked(this); return .Handled(ret_i32(E_POINTER))
+    }
+    if path_is_network_units(units.view_of()) {
+        shc_opl_abort_unlocked(this); return .Handled(ret_i32(S_FALSE))
+    }
+    let drv = path_get_drive_number_units(units.view_of())
+    if drv < 0i32 {
+        shc_opl_abort_unlocked(this); return .Handled(ret_i32(S_FALSE))
+    }
+    let dtype = ShcoreExtHost.get_drive_type(drv)
+    if dtype != DRIVE_REMOVABLE && dtype != DRIVE_FIXED {
+        shc_opl_abort_unlocked(this); return .Handled(ret_i32(S_FALSE))
+    }
+    let path_str = wunits_to_str_lossy(units.view_of())
+    let hold = match try ShcoreExtHost.oplock_open_path(path_str, option == REQUEST_OPLOCK_OPEN_REPARSE_POINT) {
+        .Ok(h) => h
+        .Err(.Hr(hr)) => { shc_opl_abort_unlocked(this); return .Handled(ret_i32(hr)) }
+    }
+    .Handled(ret_i32(shc_opl_commit_unlocked(this, hold, cb)))
+}
+
+priv fn shc_opl_request_handle_unlocked(
+    this: u64,
+    h_file: u64,
+    cb: u64,
+    with_folder: bool,
+) -> ShcoreExtUnlockedResult needs { port_guest_mem.GuestMemSys, ShcoreExtHost, ShcoreExtStateLease } {
+    let .Some(st) = ShcoreExtStateLease.take() else { return .StateUnavailable }
+    if !st.oplock_providers.contains(this) {
+        ShcoreExtStateLease.put(move st)
+        return .Handled(ret_i32(E_INVALIDARG))
+    }
+    if !opl_begin(mut st, this) {
+        ShcoreExtStateLease.put(move st)
+        return .Handled(ret_i32(HRESULT_ERROR_INVALID_STATE))
+    }
+    ShcoreExtStateLease.put(move st)
+    if h_file == 0u64 || h_file == INVALID_HANDLE_VALUE {
+        shc_opl_abort_unlocked(this); return .Handled(ret_i32(HRESULT_ERROR_INVALID_HANDLE))
+    }
+    let hold = match try ShcoreExtHost.oplock_open_handle(h_file, with_folder) {
+        .Ok(h) => h
+        .Err(.Hr(hr)) => { shc_opl_abort_unlocked(this); return .Handled(ret_i32(hr)) }
+    }
+    .Handled(ret_i32(shc_opl_commit_unlocked(this, hold, cb)))
+}
+
+priv fn shc_opl_relinquish_unlocked(this: u64) -> ShcoreExtUnlockedResult needs {
+    port_guest_mem.GuestMemSys, ShcoreExtHost, ShcoreExtStateLease
+} {
+    let .Some(st) = ShcoreExtStateLease.take() else { return .StateUnavailable }
+    let .Some(e) = st.oplock_providers.remove(this) else {
+        ShcoreExtStateLease.put(move st)
+        return .Handled(ret_i32(E_INVALIDARG))
+    }
+    if e.phase == PHASE_REQUESTING {
+        st.oplock_providers.insert(this, e)
+        ShcoreExtStateLease.put(move st)
+        return .Handled(ret_i32(HRESULT_ERROR_INVALID_STATE))
+    }
+    if e.phase == PHASE_IDLE || e.phase == PHASE_RELINQUISHED {
+        st.oplock_providers.insert(this, e)
+        ShcoreExtStateLease.put(move st)
+        return .Handled(ret_i32(S_OK))
+    }
+    unregister_lease(mut st, e.lease_id)
+    st.oplock_providers.insert(this, OplockProviderEntry {
+        phase: PHASE_RELINQUISHED, retired: e.retired, lease_id: 0u64,
+        hold_token: 0u64, event_handle: 0u64, weak_cb: 0u64, ftm_va: e.ftm_va, refs: e.refs,
+    })
+    ShcoreExtStateLease.put(move st)
+    if e.hold_token != 0u64 { ShcoreExtHost.oplock_release_hold(e.hold_token) }
+    if e.event_handle != 0u64 { let _ = ShcoreExtHost.close_handle(e.event_handle) }
+    if e.weak_cb != 0u64 { shc_release_weak_unlocked(e.weak_cb) }
+    .Handled(ret_i32(S_OK))
+}
+
+priv fn shc_create_oplock_unlocked(iid_va: u64, ppv_va: u64) -> ShcoreExtUnlockedResult needs {
+    port_guest_mem.GuestMemSys, ShcoreExtHost, ShcoreExtStateLease
+} {
+    if !accessible_bytes(ppv_va, 8u64, true) { return .Handled(ret_i32(E_POINTER)) }
+    wr_u64(ppv_va, 0u64)
+    let .Some(iid) = read_checked_guid(iid_va) else { return .Handled(ret_i32(E_POINTER)) }
+    let .Some(st) = ShcoreExtStateLease.take() else { return .StateUnavailable }
+    if st.oplock_providers.len() >= MAX_LIVE_PROVIDERS || !ensure_com_vtables(mut st) {
+        ShcoreExtStateLease.put(move st)
+        return .Handled(ret_i32(E_OUTOFMEMORY))
+    }
+    let obj = alloc_com_obj(mut st, st.vtables.opl)
+    if obj == 0u64 {
+        ShcoreExtStateLease.put(move st)
+        return .Handled(ret_i32(E_OUTOFMEMORY))
+    }
+    st.oplock_providers.insert(obj, OplockProviderEntry {
+        phase: PHASE_IDLE, retired: false, lease_id: 0u64,
+        hold_token: 0u64, event_handle: 0u64, weak_cb: 0u64, ftm_va: 0u64, refs: 1u32,
+    })
+    ShcoreExtStateLease.put(move st)
+    let hr_res = shc_opl_qi_raw_unlocked(obj, iid, ppv_va)
+    let _ = shc_opl_release_unlocked(obj)
+    hr_res
+}
+
+/// Dispatch callback-invoking `win32_shcore_ext` tokens under `ShcoreExtStateLease`.
+pub fn try_dispatch_unlocked(
+    va: u64,
+    a: Win64Args,
+) -> ShcoreExtUnlockedResult needs {
+    port_guest_mem.GuestMemSys, ShcoreExtHost, ShcoreExtStateLease
+} {
+    if export_id_from_va_at(DISPATCH_BASE, DISPATCH_STRIDE, va) is .Some(id) {
+        if id == 71u32 { return ras_copy_async_unlocked(a) }
+        if id == 85u32 { return shc_create_oplock_unlocked(a.arg(0u64), a.arg(1u64)) }
+        return .Fallback
+    }
+    let .Some(slot) = com_slot_from_va_at(DISPATCH_BASE, DISPATCH_STRIDE, va) else {
+        return .Fallback
+    }
+    match slot {
+        134u32 => shc_cstm_release_unlocked(a.arg(0u64))
+        135u32 => shc_cstm_transfer_unlocked(a.arg(0u64), a.arg(1u64), a.u32(2u64), a.arg(3u64), false)
+        136u32 => shc_cstm_transfer_unlocked(a.arg(0u64), a.arg(1u64), a.u32(2u64), a.arg(3u64), true)
+        159u32 => shc_rstat_copy_unlocked(a.arg(1u64), a.arg(2u64), WinRtCopySpec {}, a.arg(3u64))
+        160u32 => shc_rstat_copy_unlocked(a.arg(1u64), a.arg(2u64), WinRtCopySpec { has_limit: true, limit: a.arg(3u64), flush_dest: false, close_dest: false }, a.arg(4u64))
+        161u32 => shc_rstat_copy_unlocked(a.arg(1u64), a.arg(2u64), WinRtCopySpec { has_limit: false, limit: 0u64, flush_dest: false, close_dest: true }, a.arg(3u64))
+        209u32 => {
+            let this = a.arg(0u64); let outer = a.arg(1u64)
+            let iid_va = a.arg(2u64); let ppv_va = a.arg(3u64)
+            if !accessible_bytes(ppv_va, 8u64, true) { return .Handled(ret_i32(E_POINTER)) }
+            wr_u64(ppv_va, 0u64)
+            let .Some(st) = ShcoreExtStateLease.take() else { return .StateUnavailable }
+            let ok = st.factories.contains(this)
+            ShcoreExtStateLease.put(move st)
+            if !ok { return .Handled(ret_i32(E_INVALIDARG)) }
+            if outer != 0u64 { return .Handled(ret_i32(CLASS_E_NOAGGREGATION)) }
+            shc_create_oplock_unlocked(iid_va, ppv_va)
+        }
+        211u32 => {
+            let this = a.arg(0u64); let iid_va = a.arg(1u64); let out_va = a.arg(2u64)
+            if !accessible_bytes(out_va, 8u64, true) { return .Handled(ret_i32(E_POINTER)) }
+            wr_u64(out_va, 0u64)
+            let .Some(iid) = read_checked_guid(iid_va) else { return .Handled(ret_i32(E_POINTER)) }
+            shc_opl_qi_raw_unlocked(this, iid, out_va)
+        }
+        213u32 => shc_opl_release_unlocked(a.arg(0u64))
+        215u32 => shc_opl_request_unlocked(a)
+        216u32 => shc_opl_request_handle_unlocked(a.arg(0u64), a.arg(1u64), a.arg(2u64), false)
+        218u32 => shc_opl_relinquish_unlocked(a.arg(0u64))
+        219u32 => shc_opl_request_handle_unlocked(a.arg(0u64), a.arg(1u64), a.arg(2u64), true)
+        _ => .Fallback
+    }
+}

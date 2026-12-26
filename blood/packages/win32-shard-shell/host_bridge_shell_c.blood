@@ -126,9 +126,7 @@ priv layer WaveShell32CHost: win32_shell32_c.Shell32CHost needs {
         wb_u32(wb_fwd4(port_wave_abi.WAVE_OP_HANDLE_WAIT_MULTIPLE, 1u64, 2u64, sc.va, 0u64, timeout_ms.to_u64(), 0xFFFF_FFFFu64))
     }
     fn pin_and_read_cpl(path: str) -> Result<win32_shell32_c.CplPinnedFile, u32> {
-        let (err, _, bytes) = wb_read_file_all_prefix(path, 64u64 * 1024u64 * 1024u64, true)
-        if err != 0u32 { return .Err(err) }
-        .Ok(win32_shell32_c.CplPinnedFile { pin_id: 0u64, resolved_path: wb_get_full_path_w(path) ?? path, bytes: move bytes })
+        wb_cpl_pin_and_read(path)
     }
     fn load_verified_cpl(_pin_id: u64, resolved_path: str, _bytes: [u8]) -> Result<u64, u32> {
         let h = wb_load_library_ex_w(resolved_path, 0u32)
@@ -137,7 +135,7 @@ priv layer WaveShell32CHost: win32_shell32_c.Shell32CHost needs {
             .Err(if e == 0u32 { WB_ERR_MOD_NOT_FOUND } else { e })
         }
     }
-    fn release_cpl_pin(_pin_id: u64) {}
+    fn release_cpl_pin(pin_id: u64) { wb_cpl_release_pin(pin_id) }
     fn free_library(hmod: u64) { let _ = wb_free_library(hmod) }
     fn is_cpl_module_live(hmod: u64) -> bool {
         if hmod == 0u64 { return false }
@@ -686,15 +684,15 @@ priv layer WaveShell32CHost: win32_shell32_c.Shell32CHost needs {
     fn imagelist_swap_contents(_dst: [u64; 5], _src: [u64; 5]) -> bool { false }
     fn drag_begin(himl: u64, idx: i32, hx: i32, hy: i32) -> Option<u64> {
         if wb_exp4("comctl32.dll", "ImageList_BeginDrag", himl, wb_i32_u64(idx), wb_i32_u64(hx), wb_i32_u64(hy), 0u64) != 0u64 {
-            .Some(if himl == 0u64 { 1u64 } else { himl })
+            let tok = wb_drag_reg_token()
+            if tok != 0u64 { .Some(tok) } else {
+                let _ = wb_exp0("comctl32.dll", "ImageList_EndDrag", 0u64)
+                .None
+            }
         } else { .None }
     }
-    fn drag_is_active(token: u64) -> bool { token != 0u64 }
-    fn drag_end(token: u64) -> bool {
-        if token == 0u64 { return false }
-        let _ = wb_exp0("comctl32.dll", "ImageList_EndDrag", 0u64)
-        true
-    }
+    fn drag_is_active(token: u64) -> bool { wb_drag_is_active(token) }
+    fn drag_end(token: u64) -> bool { wb_drag_end_token(token) }
     fn drag_update(_token: u64, action: u32, hwnd: u64, x: i32, y: i32) -> bool {
         match action {
             0u32 => wb_exp3("comctl32.dll", "ImageList_DragEnter", hwnd, wb_i32_u64(x), wb_i32_u64(y), 0u64) != 0u64

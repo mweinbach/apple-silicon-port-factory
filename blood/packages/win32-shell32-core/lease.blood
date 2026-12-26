@@ -1,0 +1,463 @@
+// SPDX-License-Identifier: LGPL-2.1-or-later
+// Derived from crates/win32-rt/src/misc/shell32/{dataobject,wine_search}.rs
+// (adapted from Wine 12.0-rc2 dlls/shell32/{shellitem,dataobject,shlmenu}.c;
+// Copyright 1998-2000 Juergen Schmied, 2008 Vincent Povirk for CodeWeavers,
+// and the Wine project authors). See THIRD_PARTY_NOTICES.md and LICENSE-LGPL-2.1.
+// Ownership-transfer lease service and unlocked re-entrant dispatchers for
+// `win32_shell32_core` (slot `0x19`), allowing `SHFindComputer` and
+// `SHCreateShellItemArrayFromDataObject` / `SHGetItemFromDataObject` to release
+// the slot lease across external COM and sibling `shell32-c` calls that re-enter
+// `0x19` (`SHCreateShellItem`, recursive `SHFindComputer`).
+namespace win32_shell32_core
+
+/// Ownership-transfer lease over `Shell32CoreState` (mirrors `D3dxStateLease`).
+pub service Shell32CoreStateLease {
+    fn take() -> Option<Shell32CoreState>
+    fn put(move st: Shell32CoreState)
+}
+
+/// Outcome of `try_dispatch_unlocked`.
+@derive(Copy)
+pub enum Shell32CoreUnlockedResult {
+    Handled(u64)
+    StateUnavailable
+    Fallback
+}
+
+priv fn s32c_alloc_unlocked(bytes: u64) -> u64 needs {
+    port_guest_mem.GuestMemSys, Shell32CoreStateLease
+} {
+    let .Some(st) = Shell32CoreStateLease.take() else { return 0u64 }
+    let p = alloc_internal(mut st, bytes)
+    Shell32CoreStateLease.put(move st)
+    p
+}
+
+priv fn s32c_free_unlocked(va: u64) needs {
+    port_guest_mem.GuestMemSys, Shell32CoreStateLease
+} {
+    if va == 0u64 { return }
+    let .Some(st) = Shell32CoreStateLease.take() else { return }
+    let _ = free_internal(mut st, va)
+    Shell32CoreStateLease.put(move st)
+}
+
+priv fn s32c_com_call_unlocked(
+    iface_va: u64,
+    slot: u32,
+    a0: u64,
+    a1: u64,
+    a2: u64,
+    a3: u64,
+    a4: u64,
+) -> Option<u64> needs { port_guest_mem.GuestMemSys, Shell32CoreHost, Shell32CoreStateLease } {
+    if iface_va == 0u64 { return .None }
+    let .Some(st) = Shell32CoreStateLease.take() else { return .None }
+    if is_owned_com_object(st, iface_va) {
+        let out = com_call(mut st, iface_va, slot, a0, a1, a2, a3, a4)
+        Shell32CoreStateLease.put(move st)
+        return out
+    }
+    Shell32CoreStateLease.put(move st)
+    let res = Shell32CoreHost.call_com_slot(iface_va, slot, a0, a1, a2, a3, a4)
+    if res.ok { .Some(res.value) } else { .None }
+}
+
+priv fn s32c_com_call_hr_unlocked(
+    iface_va: u64,
+    slot: u32,
+    a0: u64,
+    a1: u64,
+    a2: u64,
+) -> i32 needs { port_guest_mem.GuestMemSys, Shell32CoreHost, Shell32CoreStateLease } {
+    match s32c_com_call_unlocked(iface_va, slot, a0, a1, a2, 0u64, 0u64) {
+        .Some(v) => low_u32(v).cast_signed()
+        .None => E_NOINTERFACE
+    }
+}
+
+priv fn s32c_com_release_unlocked(iface_va: u64) needs {
+    port_guest_mem.GuestMemSys, Shell32CoreHost, Shell32CoreStateLease
+} {
+    if iface_va != 0u64 {
+        let _ = s32c_com_call_unlocked(iface_va, 2u32, 0u64, 0u64, 0u64, 0u64, 0u64)
+    }
+}
+
+priv fn s32c_return_com_unlocked(
+    obj: u64,
+    riid_va: u64,
+    out_va: u64,
+) -> i32 needs { port_guest_mem.GuestMemSys, Shell32CoreHost, Shell32CoreStateLease } {
+    let hr = s32c_com_call_hr_unlocked(obj, 0u32, riid_va, out_va, 0u64)
+    s32c_com_release_unlocked(obj)
+    hr
+}
+
+priv fn s32c_extract_global_unlocked(
+    object: u64,
+    cf: u16,
+) -> (i32, u64, u64) needs { port_guest_mem.GuestMemSys, Shell32CoreHost, Shell32CoreStateLease } {
+    if cf == 0u16 { return (DV_E_FORMATETC, 0u64, 0u64) }
+    let scratch = s32c_alloc_unlocked(56u64)
+    if scratch == 0u64 { return (E_OUTOFMEMORY, 0u64, 0u64) }
+    let _ = wr_bytes(scratch, make_formatetc_hglobal(cf))
+    let med = scratch + 32u64
+    let _ = zero_mem(med, 24u64)
+    let hr = s32c_com_call_hr_unlocked(object, 3u32, scratch, med, 0u64)
+    if hr < 0i32 {
+        s32c_free_unlocked(scratch)
+        return (hr, 0u64, 0u64)
+    }
+    let tymed = rd_u32(med) ?? 0u32
+    let hglobal = rd_u64(med + 8u64) ?? 0u64
+    if tymed != TYMED_HGLOBAL || hglobal == 0u64 {
+        Shell32CoreHost.release_stg_medium(med)
+        s32c_free_unlocked(scratch)
+        return (DV_E_TYMED, 0u64, 0u64)
+    }
+    (S_OK, hglobal, scratch)
+}
+
+priv fn s32c_finish_medium_unlocked(scratch: u64) needs {
+    port_guest_mem.GuestMemSys, Shell32CoreHost, Shell32CoreStateLease
+} {
+    if scratch != 0u64 {
+        Shell32CoreHost.release_stg_medium(scratch + 32u64)
+        s32c_free_unlocked(scratch)
+    }
+}
+
+priv fn shell_find_computer_unlocked() -> Shell32CoreUnlockedResult needs {
+    port_guest_mem.GuestMemSys, Shell32CoreHost, Shell32CoreStateLease
+} {
+    let .Some(st) = Shell32CoreStateLease.take() else { return .StateUnavailable }
+    if st.find_computer_depth >= 8u32 {
+        Shell32CoreStateLease.put(move st)
+        return .Handled(i32_to_u64(FALSE_I32))
+    }
+    st.find_computer_depth += 1u32
+    let params_str = "{996E1EB1-B524-11d1-9120-00A0C98BA67D}"
+    let args = alloc_internal(mut st, 40u64)
+    let cmd = alloc_internal(mut st, 56u64 + params_str.len() + 1u64)
+    Shell32CoreStateLease.put(move st)
+    let ok = false
+    if args != 0u64 && cmd != 0u64 {
+        let _ = wr_guid(args, CLSID_SHELL_SEARCH_EXT)
+        let _ = wr_guid(args + 16u64, IID_ICONTEXT_MENU)
+        let _ = wr_u64(args + 32u64, 0u64)
+        let hr = Shell32CoreHost.co_create_instance(args, 0u64, 1u32, args + 16u64, args + 32u64)
+        if hr >= 0i32 && readable(args + 32u64, 8u64) {
+            let menu = rd_u64(args + 32u64) ?? 0u64
+            if menu != 0u64 && readable_interface(menu, 3u64) {
+                let res = E_NOINTERFACE
+                if readable_interface(menu, 5u64) {
+                    let _ = wr_u32(cmd, 56u32)
+                    let p_va = cmd + 56u64
+                    let _ = wr_bytes(p_va, params_str)
+                    let _ = wr_u8(p_va + params_str.len(), 0u8)
+                    let _ = wr_u64(cmd + 24u64, p_va)
+                    let _ = wr_i32(cmd + 40u64, 1i32)
+                    res = s32c_com_call_hr_unlocked(menu, 4u32, cmd, 0u64, 0u64)
+                }
+                s32c_com_release_unlocked(menu)
+                ok = res >= 0i32
+            }
+        }
+    }
+    if Shell32CoreStateLease.take() is .Some(st2) {
+        if cmd != 0u64 { let _ = free_internal(mut st2, cmd) }
+        if args != 0u64 { let _ = free_internal(mut st2, args) }
+        if st2.find_computer_depth > 0u32 { st2.find_computer_depth -= 1u32 }
+        Shell32CoreStateLease.put(move st2)
+    }
+    .Handled(i32_to_u64(bool_to_i32(ok)))
+}
+
+priv fn shell_create_item_array_from_do_unlocked(
+    object: u64,
+    iid_va: u64,
+    out_va: u64,
+) -> Shell32CoreUnlockedResult needs {
+    port_guest_mem.GuestMemSys, Shell32CoreHost, Shell32CoreStateLease
+} {
+    if out_va == 0u64 { return .Handled(i32_to_u64(E_POINTER)) }
+    let _ = wr_u64(out_va, 0u64)
+    if object == 0u64 || iid_va == 0u64 { return .Handled(i32_to_u64(E_INVALIDARG)) }
+    let .Some(probe) = Shell32CoreStateLease.take() else { return .StateUnavailable }
+    Shell32CoreStateLease.put(move probe)
+    let cf = Shell32CoreHost.register_clipboard_format("Shell IDList Array")
+    let (ghr, hglobal, scratch) = s32c_extract_global_unlocked(object, cf)
+    if ghr < 0i32 { return .Handled(i32_to_u64(ghr)) }
+    let snap = parse_cida_from_hglobal(hglobal)
+    s32c_finish_medium_unlocked(scratch)
+    if snap.hr < 0i32 { return .Handled(i32_to_u64(snap.hr)) }
+    let n = snap.children.len()
+    let p_va = s32c_alloc_unlocked(snap.parent.len())
+    let arr_va = s32c_alloc_unlocked(n * 8u64 + 8u64)
+    if p_va == 0u64 || arr_va == 0u64 {
+        s32c_free_unlocked(p_va)
+        s32c_free_unlocked(arr_va)
+        return .Handled(i32_to_u64(E_OUTOFMEMORY))
+    }
+    let _ = wr_bytes(p_va, snap.parent)
+    let child_vas: Vec<u64> = []
+    let oom = for i in 0u64..n {
+        let cv = s32c_alloc_unlocked(snap.children[i].len())
+        if cv == 0u64 { break true }
+        let _ = wr_bytes(cv, snap.children[i])
+        let _ = wr_u64(arr_va + i * 8u64, cv)
+        child_vas.push(cv)
+    } else { false }
+    let out_slot = arr_va + n * 8u64
+    let _ = wr_u64(out_slot, 0u64)
+    let hr = if oom {
+        E_OUTOFMEMORY
+    } else {
+        // Lease released so `shell32-c!SHCreateShellItemArray` (`0x1B`) can call
+        // back into `shell32-core!SHCreateShellItem` (`0x19`) without `BUSY`.
+        let ahr = Shell32CoreHost.sh_create_shell_item_array(p_va, 0u64, low_u32(n), arr_va, out_slot)
+        if ahr < 0i32 {
+            ahr
+        } else {
+            let array_obj = rd_u64(out_slot) ?? 0u64
+            if array_obj == 0u64 { E_FAIL } else { s32c_return_com_unlocked(array_obj, iid_va, out_va) }
+        }
+    }
+    for cv in child_vas { s32c_free_unlocked(cv) }
+    s32c_free_unlocked(arr_va)
+    s32c_free_unlocked(p_va)
+    .Handled(i32_to_u64(hr))
+}
+
+priv fn shell_get_item_from_do_unlocked(
+    object: u64,
+    flags: u32,
+    iid_va: u64,
+    out_va: u64,
+) -> Shell32CoreUnlockedResult needs {
+    port_guest_mem.GuestMemSys, Shell32CoreHost, Shell32CoreStateLease
+} {
+    if out_va == 0u64 { return .Handled(i32_to_u64(E_POINTER)) }
+    let _ = wr_u64(out_va, 0u64)
+    if object == 0u64 || iid_va == 0u64 { return .Handled(i32_to_u64(E_INVALIDARG)) }
+    let .Some(probe) = Shell32CoreStateLease.take() else { return .StateUnavailable }
+    Shell32CoreStateLease.put(move probe)
+    let only_one = (flags & DOGIF_ONLY_IF_ONE) != 0u32
+    let cf = Shell32CoreHost.register_clipboard_format("Shell IDList Array")
+    let (ghr, hglobal, scratch) = s32c_extract_global_unlocked(object, cf)
+    let hr = if ghr < 0i32 {
+        ghr
+    } else {
+        let snap = parse_cida_from_hglobal(hglobal)
+        s32c_finish_medium_unlocked(scratch)
+        if snap.hr < 0i32 {
+            snap.hr
+        } else if only_one && snap.children.len() != 1u64 {
+            E_FAIL
+        } else {
+            let p_va = s32c_alloc_unlocked(snap.parent.len())
+            let c_va = s32c_alloc_unlocked(snap.children[0].len())
+            if p_va == 0u64 || c_va == 0u64 {
+                s32c_free_unlocked(p_va)
+                s32c_free_unlocked(c_va)
+                E_OUTOFMEMORY
+            } else {
+                let _ = wr_bytes(p_va, snap.parent)
+                let _ = wr_bytes(c_va, snap.children[0])
+                let chr = Shell32CoreHost.sh_create_item_with_parent(p_va, 0u64, c_va, iid_va, out_va)
+                let final_hr = if chr == E_NOTIMPL {
+                    if Shell32CoreStateLease.take() is .Some(st) {
+                        let combined = shell_il_combine(mut st, p_va, c_va)
+                        let r = if combined == 0u64 {
+                            E_OUTOFMEMORY
+                        } else {
+                            let cr = shell_create_item_from_id_list(mut st, combined, iid_va, out_va)
+                            shell_il_free_inner(mut st, combined)
+                            cr
+                        }
+                        Shell32CoreStateLease.put(move st)
+                        r
+                    } else {
+                        E_FAIL
+                    }
+                } else {
+                    chr
+                }
+                s32c_free_unlocked(c_va)
+                s32c_free_unlocked(p_va)
+                final_hr
+            }
+        }
+    }
+    if hr >= 0i32 || (flags & DOGIF_NO_HDROP) != 0u32 { return .Handled(i32_to_u64(hr)) }
+    let (hhr, hdrop, hscratch) = s32c_extract_global_unlocked(object, CF_HDROP)
+    if hhr < 0i32 { return .Handled(i32_to_u64(hhr)) }
+    let count = Shell32CoreHost.drag_query_file_count(hdrop)
+    let path_opt: Option<str> = if count == 0u32 || (only_one && count != 1u32) {
+        .None
+    } else {
+        Shell32CoreHost.drag_query_file_path(hdrop, 0u32)
+    }
+    s32c_finish_medium_unlocked(hscratch)
+    let .Some(wp) = path_opt else { return .Handled(i32_to_u64(E_FAIL)) }
+    if wp.is_empty() { return .Handled(i32_to_u64(E_FAIL)) }
+    let .Some(st2) = Shell32CoreStateLease.take() else { return .StateUnavailable }
+    let w_va = cotask_alloc_wide(mut st2, wp)
+    let res = if w_va == 0u64 {
+        E_OUTOFMEMORY
+    } else {
+        let r = shell_create_item_from_parsing_name(mut st2, w_va, 0u64, iid_va, out_va)
+        cotask_free(mut st2, w_va)
+        r
+    }
+    Shell32CoreStateLease.put(move st2)
+    .Handled(i32_to_u64(res))
+}
+
+priv fn s32c_com_qi_guid_unlocked(
+    obj: u64,
+    iid: port_bytes.Guid,
+) -> (i32, u64) needs { port_guest_mem.GuestMemSys, Shell32CoreHost, Shell32CoreStateLease } {
+    let scratch = s32c_alloc_unlocked(24u64)
+    if scratch == 0u64 { return (E_OUTOFMEMORY, 0u64) }
+    let _ = wr_guid(scratch, iid)
+    let _ = wr_u64(scratch + 16u64, 0u64)
+    let hr = s32c_com_call_hr_unlocked(obj, 0u32, scratch, scratch + 16u64, 0u64)
+    let out = rd_u64(scratch + 16u64) ?? 0u64
+    s32c_free_unlocked(scratch)
+    (hr, out)
+}
+
+priv fn s32c_get_persisted_pidl_unlocked(
+    obj: u64,
+    iid: port_bytes.Guid,
+    out_va: u64,
+) -> i32 needs { port_guest_mem.GuestMemSys, Shell32CoreHost, Shell32CoreStateLease } {
+    let (hr, persist) = s32c_com_qi_guid_unlocked(obj, iid)
+    if hr < 0i32 || persist == 0u64 {
+        return if hr < 0i32 { hr } else { E_NOINTERFACE }
+    }
+    let res = s32c_com_call_hr_unlocked(persist, 5u32, out_va, 0u64, 0u64)
+    s32c_com_release_unlocked(persist)
+    res
+}
+
+priv fn s32c_get_id_list_from_object_unlocked(
+    punk: u64,
+    ppidl_va: u64,
+) -> Shell32CoreUnlockedResult needs { port_guest_mem.GuestMemSys, Shell32CoreHost, Shell32CoreStateLease } {
+    if ppidl_va == 0u64 { return .Handled(i32_to_u64(E_POINTER)) }
+    let _ = wr_u64(ppidl_va, 0u64)
+    if punk == 0u64 { return .Handled(i32_to_u64(E_NOINTERFACE)) }
+    let .Some(probe) = Shell32CoreStateLease.take() else { return .StateUnavailable }
+    Shell32CoreStateLease.put(move probe)
+    let hr1 = s32c_get_persisted_pidl_unlocked(punk, IID_IPERSIST_IDLIST, ppidl_va)
+    if hr1 >= 0i32 { return .Handled(i32_to_u64(hr1)) }
+    let hr2 = s32c_get_persisted_pidl_unlocked(punk, IID_IPERSIST_FOLDER2, ppidl_va)
+    if hr2 >= 0i32 { return .Handled(i32_to_u64(hr2)) }
+    let (dhr, data) = s32c_com_qi_guid_unlocked(punk, IID_IDATA_OBJECT)
+    if dhr >= 0i32 && data != 0u64 {
+        let scratch = s32c_alloc_unlocked(24u64)
+        if scratch != 0u64 {
+            let _ = wr_guid(scratch, IID_ISHELL_ITEM)
+            let _ = wr_u64(scratch + 16u64, 0u64)
+            let ihr: i32 = match shell_get_item_from_do_unlocked(data, 8u32, scratch, scratch + 16u64) {
+                .Handled(v) => low_u32(v).cast_signed()
+                .StateUnavailable | .Fallback => E_FAIL
+            }
+            let item = rd_u64(scratch + 16u64) ?? 0u64
+            s32c_free_unlocked(scratch)
+            s32c_com_release_unlocked(data)
+            if ihr >= 0i32 && item != 0u64 {
+                let res = s32c_get_persisted_pidl_unlocked(item, IID_IPERSIST_IDLIST, ppidl_va)
+                s32c_com_release_unlocked(item)
+                if res >= 0i32 { return .Handled(i32_to_u64(res)) }
+            }
+        } else {
+            s32c_com_release_unlocked(data)
+        }
+    }
+    let (vhr, view) = s32c_com_qi_guid_unlocked(punk, IID_IFOLDER_VIEW)
+    if vhr < 0i32 || view == 0u64 {
+        return .Handled(i32_to_u64(if vhr < 0i32 { vhr } else { E_NOINTERFACE }))
+    }
+    let scratch = s32c_alloc_unlocked(24u64)
+    if scratch == 0u64 {
+        s32c_com_release_unlocked(view)
+        return .Handled(i32_to_u64(E_OUTOFMEMORY))
+    }
+    let _ = wr_guid(scratch, IID_ISHELL_FOLDER)
+    let _ = wr_u64(scratch + 16u64, 0u64)
+    let fhr = s32c_com_call_hr_unlocked(view, 5u32, scratch, scratch + 16u64, 0u64)
+    let folder = rd_u64(scratch + 16u64) ?? 0u64
+    s32c_free_unlocked(scratch)
+    s32c_com_release_unlocked(view)
+    if fhr < 0i32 || folder == 0u64 {
+        return .Handled(i32_to_u64(if fhr < 0i32 { fhr } else { E_NOINTERFACE }))
+    }
+    let r = s32c_get_persisted_pidl_unlocked(folder, IID_IPERSIST_IDLIST, ppidl_va)
+    let final_hr = if r < 0i32 {
+        s32c_get_persisted_pidl_unlocked(folder, IID_IPERSIST_FOLDER2, ppidl_va)
+    } else {
+        r
+    }
+    s32c_com_release_unlocked(folder)
+    .Handled(i32_to_u64(final_hr))
+}
+
+priv fn s32c_get_item_from_object_unlocked(
+    obj: u64,
+    iid_va: u64,
+    out_va: u64,
+) -> Shell32CoreUnlockedResult needs { port_guest_mem.GuestMemSys, Shell32CoreHost, Shell32CoreStateLease } {
+    if out_va == 0u64 { return .Handled(i32_to_u64(E_POINTER)) }
+    let _ = wr_u64(out_va, 0u64)
+    let scratch = s32c_alloc_unlocked(8u64)
+    if scratch == 0u64 {
+        let .Some(probe) = Shell32CoreStateLease.take() else { return .StateUnavailable }
+        Shell32CoreStateLease.put(move probe)
+        return .Handled(i32_to_u64(E_OUTOFMEMORY))
+    }
+    let hr = match s32c_get_id_list_from_object_unlocked(obj, scratch) {
+        .Handled(v) => low_u32(v).cast_signed()
+        .StateUnavailable => { s32c_free_unlocked(scratch); return .StateUnavailable }
+        .Fallback => E_FAIL
+    }
+    let pidl = rd_u64(scratch) ?? 0u64
+    s32c_free_unlocked(scratch)
+    if hr < 0i32 { return .Handled(i32_to_u64(hr)) }
+    let .Some(st) = Shell32CoreStateLease.take() else { return .StateUnavailable }
+    let res = shell_create_item_from_id_list(mut st, pidl, iid_va, out_va)
+    shell_il_free_inner(mut st, pidl)
+    Shell32CoreStateLease.put(move st)
+    .Handled(i32_to_u64(res))
+}
+
+/// Dispatch callback-invoking `win32_shell32_core` tokens under `Shell32CoreStateLease`.
+pub fn try_dispatch_unlocked(
+    va: u64,
+    a: Win64Args,
+) -> Shell32CoreUnlockedResult needs {
+    port_guest_mem.GuestMemSys, Shell32CoreHost, Shell32CoreStateLease
+} {
+    let .Some(id) = export_id_from_va(DISPATCH_BASE, DISPATCH_STRIDE, va) else {
+        return .Fallback
+    }
+    if id == 116u32 {
+        return shell_create_item_array_from_do_unlocked(a.rcx, a.rdx, a.r8)
+    }
+    if id == 119u32 {
+        return shell_find_computer_unlocked()
+    }
+    if id == 131u32 {
+        return s32c_get_id_list_from_object_unlocked(a.rcx, a.rdx)
+    }
+    if id == 132u32 {
+        return shell_get_item_from_do_unlocked(a.rcx, a.arg_u32(1u64), a.r8, a.r9)
+    }
+    if id == 133u32 {
+        return s32c_get_item_from_object_unlocked(a.rcx, a.rdx, a.r8)
+    }
+    .Fallback
+}

@@ -14,6 +14,29 @@ priv enum DispatchSlotOutcome {
     Invalid
 }
 
+priv const LEASE_STATUS_OK: u64 = 0u64
+priv const LEASE_STATUS_BUSY: u64 = 1u64
+priv const LEASE_STATUS_INVALID: u64 = 2u64
+priv const LEASE_STATUS_INIT_FAILED: u64 = 3u64
+
+priv struct LeaseMeta {
+    lease_h: std.sync.Atomic<u64>
+    status: std.sync.Atomic<u64>
+}
+
+priv fn new_lease_meta() -> std.sync.Shared<LeaseMeta> {
+    std.sync.Shared.new(LeaseMeta {
+        lease_h: std.sync.Atomic.new(0u64)
+        status: std.sync.Atomic.new(LEASE_STATUS_OK)
+    })
+}
+
+priv enum UnlockedDispatchOutcome {
+    Replied(port_wave_abi.WaveCallReply)
+    Fallback
+    StateUnavailable
+}
+
 priv fn reply_opt_u64(res: Option<u64>) -> port_wave_abi.WaveCallReply {
     match res {
         .Some(rax) => port_wave_abi.WaveCallReply.continue_rax(rax)
@@ -106,6 +129,88 @@ priv fn try_reentrant_stateless_shlwapi_b(
     }
 }
 
+priv linear struct LeaseCtx_shlwapi_b {
+    sh: std.sync.Shared<port_wave_abi.ShardPkgTable>
+    meta: std.sync.Shared<LeaseMeta>
+    timeout_ns: u64
+}
+
+priv fn close_lease_ctx_shlwapi_b(move ctx: LeaseCtx_shlwapi_b) {
+    let LeaseCtx_shlwapi_b { sh, meta, timeout_ns: _ } = move ctx
+    let lh = meta.with { m => m.lease_h.swap(0u64, .AcqRel) }
+    if lh != 0u64 {
+        sh.with { tbl =>
+            if std.hot.try_box_into_inner<std.hot.BoxLease<Vec<win32_shlwapi_b.ShlwapiBState>>>(lh) is .Some(lease) {
+                tbl.release<Vec<win32_shlwapi_b.ShlwapiBState>>(SLOT_SHLWAPI_B, move lease, [])
+            }
+        }
+    }
+    port_wave_abi.shared_table_release(move sh)
+    std.sync.Shared.release(move meta)
+}
+
+priv layer SlotLease_shlwapi_b(
+    move ctx: LeaseCtx_shlwapi_b,
+): win32_shlwapi_b.ShlwapiBStateLease needs { port_guest_mem.GuestMemSys } {
+    defer close_lease_ctx_shlwapi_b(move ctx)
+
+    fn take() -> Option<win32_shlwapi_b.ShlwapiBState> {
+        if ctx.meta.with({ m => m.lease_h.load(.Acquire) != 0u64 }) {
+            ctx.meta.with { m => m.status.store(LEASE_STATUS_BUSY, .Release) }
+            return .None
+        }
+        ctx.sh.with { tbl =>
+            match tbl.claim<Vec<win32_shlwapi_b.ShlwapiBState>>(SLOT_SHLWAPI_B, ctx.timeout_ns) {
+                .Claimed { lease, value } => {
+                    if value.is_empty() { value.push(win32_shlwapi_b.ShlwapiBState.new()) }
+                    if (try value.pop()) is .Ok(st) {
+                        match std.hot.try_box_new<std.hot.BoxLease<Vec<win32_shlwapi_b.ShlwapiBState>>>(move lease) {
+                            .Ok(lh) => {
+                                ctx.meta.with { m =>
+                                    m.lease_h.store(lh, .Release)
+                                    m.status.store(LEASE_STATUS_OK, .Release)
+                                }
+                                .Some(move st)
+                            }
+                            .Err(ret_lease) => {
+                                value.push(move st)
+                                tbl.release<Vec<win32_shlwapi_b.ShlwapiBState>>(SLOT_SHLWAPI_B, move ret_lease, move value)
+                                ctx.meta.with { m => m.status.store(LEASE_STATUS_INVALID, .Release) }
+                                .None
+                            }
+                        }
+                    } else {
+                        tbl.release<Vec<win32_shlwapi_b.ShlwapiBState>>(SLOT_SHLWAPI_B, move lease, move value)
+                        ctx.meta.with { m => m.status.store(LEASE_STATUS_INVALID, .Release) }
+                        .None
+                    }
+                }
+                .Reentrant | .Contended => {
+                    ctx.meta.with { m => m.status.store(LEASE_STATUS_BUSY, .Release) }
+                    .None
+                }
+                .Invalid => {
+                    ctx.meta.with { m => m.status.store(LEASE_STATUS_INVALID, .Release) }
+                    .None
+                }
+            }
+        }
+    }
+
+    fn put(move st: win32_shlwapi_b.ShlwapiBState) {
+        let lh = ctx.meta.with { m => m.lease_h.swap(0u64, .AcqRel) }
+        if lh == 0u64 { return }
+        let staged = std.sync.Mutex.new<Vec<win32_shlwapi_b.ShlwapiBState>>([move st])
+        ctx.sh.with { tbl =>
+            if std.hot.try_box_into_inner<std.hot.BoxLease<Vec<win32_shlwapi_b.ShlwapiBState>>>(lh) is .Some(lease) {
+                let v = staged.with { mut s => std.mem.replace(mut s, []) }
+                tbl.release<Vec<win32_shlwapi_b.ShlwapiBState>>(SLOT_SHLWAPI_B, move lease, move v)
+            }
+        }
+        let _ = std.sync.Mutex.into_inner(move staged)
+    }
+}
+
 priv fn dispatch_pkg_shlwapi_b(
     sh: std.sync.Shared<port_wave_abi.ShardPkgTable>,
     req: port_wave_abi.WaveCallReq,
@@ -113,6 +218,26 @@ priv fn dispatch_pkg_shlwapi_b(
     port_guest_mem.GuestMemSys,
     port_wave_abi.WaveHostSys,
 } {
+    let lease_meta = new_lease_meta()
+    let lease_ctx = LeaseCtx_shlwapi_b { sh: sh.share(), meta: lease_meta.share(), timeout_ns: 0u64 }
+    let unlocked = provide { SlotLease_shlwapi_b(move lease_ctx) } {
+        try_bridge_unlocked_shlwapi_b(sh, req)
+    }
+    let lease_st = lease_meta.with { m => m.status.load(.Acquire) }
+    std.sync.Shared.release(move lease_meta)
+    match unlocked {
+        .Replied(reply) => return .Replied(move reply)
+        .StateUnavailable => {
+            if lease_st == LEASE_STATUS_INVALID { return .Invalid }
+            if sh.with({ tbl => tbl.is_owned_by_self(SLOT_SHLWAPI_B) }) {
+                if try_reentrant_stateless_shlwapi_b(sh, req) is .Some(reply) {
+                    return .Replied(move reply)
+                }
+            }
+            return .Busy
+        }
+        .Fallback => {}
+    }
     let out: DispatchSlotOutcome = sh.with { tbl =>
         match tbl.claim<Vec<win32_shlwapi_b.ShlwapiBState>>(SLOT_SHLWAPI_B, 0u64) {
             .Claimed { lease, value } => {
@@ -141,6 +266,88 @@ priv fn dispatch_body_shell32_core(
     reply_opt_u64(win32_shell32_core.dispatch_va_with_host(mut st, req.va, a))
 }
 
+priv linear struct LeaseCtx_shell32_core {
+    sh: std.sync.Shared<port_wave_abi.ShardPkgTable>
+    meta: std.sync.Shared<LeaseMeta>
+    timeout_ns: u64
+}
+
+priv fn close_lease_ctx_shell32_core(move ctx: LeaseCtx_shell32_core) {
+    let LeaseCtx_shell32_core { sh, meta, timeout_ns: _ } = move ctx
+    let lh = meta.with { m => m.lease_h.swap(0u64, .AcqRel) }
+    if lh != 0u64 {
+        sh.with { tbl =>
+            if std.hot.try_box_into_inner<std.hot.BoxLease<Vec<win32_shell32_core.Shell32CoreState>>>(lh) is .Some(lease) {
+                tbl.release<Vec<win32_shell32_core.Shell32CoreState>>(SLOT_SHELL32_CORE, move lease, [])
+            }
+        }
+    }
+    port_wave_abi.shared_table_release(move sh)
+    std.sync.Shared.release(move meta)
+}
+
+priv layer SlotLease_shell32_core(
+    move ctx: LeaseCtx_shell32_core,
+): win32_shell32_core.Shell32CoreStateLease needs { port_guest_mem.GuestMemSys } {
+    defer close_lease_ctx_shell32_core(move ctx)
+
+    fn take() -> Option<win32_shell32_core.Shell32CoreState> {
+        if ctx.meta.with({ m => m.lease_h.load(.Acquire) != 0u64 }) {
+            ctx.meta.with { m => m.status.store(LEASE_STATUS_BUSY, .Release) }
+            return .None
+        }
+        ctx.sh.with { tbl =>
+            match tbl.claim<Vec<win32_shell32_core.Shell32CoreState>>(SLOT_SHELL32_CORE, ctx.timeout_ns) {
+                .Claimed { lease, value } => {
+                    if value.is_empty() { value.push(win32_shell32_core.Shell32CoreState.new()) }
+                    if (try value.pop()) is .Ok(st) {
+                        match std.hot.try_box_new<std.hot.BoxLease<Vec<win32_shell32_core.Shell32CoreState>>>(move lease) {
+                            .Ok(lh) => {
+                                ctx.meta.with { m =>
+                                    m.lease_h.store(lh, .Release)
+                                    m.status.store(LEASE_STATUS_OK, .Release)
+                                }
+                                .Some(move st)
+                            }
+                            .Err(ret_lease) => {
+                                value.push(move st)
+                                tbl.release<Vec<win32_shell32_core.Shell32CoreState>>(SLOT_SHELL32_CORE, move ret_lease, move value)
+                                ctx.meta.with { m => m.status.store(LEASE_STATUS_INVALID, .Release) }
+                                .None
+                            }
+                        }
+                    } else {
+                        tbl.release<Vec<win32_shell32_core.Shell32CoreState>>(SLOT_SHELL32_CORE, move lease, move value)
+                        ctx.meta.with { m => m.status.store(LEASE_STATUS_INVALID, .Release) }
+                        .None
+                    }
+                }
+                .Reentrant | .Contended => {
+                    ctx.meta.with { m => m.status.store(LEASE_STATUS_BUSY, .Release) }
+                    .None
+                }
+                .Invalid => {
+                    ctx.meta.with { m => m.status.store(LEASE_STATUS_INVALID, .Release) }
+                    .None
+                }
+            }
+        }
+    }
+
+    fn put(move st: win32_shell32_core.Shell32CoreState) {
+        let lh = ctx.meta.with { m => m.lease_h.swap(0u64, .AcqRel) }
+        if lh == 0u64 { return }
+        let staged = std.sync.Mutex.new<Vec<win32_shell32_core.Shell32CoreState>>([move st])
+        ctx.sh.with { tbl =>
+            if std.hot.try_box_into_inner<std.hot.BoxLease<Vec<win32_shell32_core.Shell32CoreState>>>(lh) is .Some(lease) {
+                let v = staged.with { mut s => std.mem.replace(mut s, []) }
+                tbl.release<Vec<win32_shell32_core.Shell32CoreState>>(SLOT_SHELL32_CORE, move lease, move v)
+            }
+        }
+        let _ = std.sync.Mutex.into_inner(move staged)
+    }
+}
+
 priv fn dispatch_pkg_shell32_core(
     sh: std.sync.Shared<port_wave_abi.ShardPkgTable>,
     req: port_wave_abi.WaveCallReq,
@@ -148,6 +355,21 @@ priv fn dispatch_pkg_shell32_core(
     port_guest_mem.GuestMemSys,
     port_wave_abi.WaveHostSys,
 } {
+    let lease_meta = new_lease_meta()
+    let lease_ctx = LeaseCtx_shell32_core { sh: sh.share(), meta: lease_meta.share(), timeout_ns: 0u64 }
+    let unlocked = provide { SlotLease_shell32_core(move lease_ctx) } {
+        try_bridge_unlocked_shell32_core(sh, req)
+    }
+    let lease_st = lease_meta.with { m => m.status.load(.Acquire) }
+    std.sync.Shared.release(move lease_meta)
+    match unlocked {
+        .Replied(reply) => return .Replied(move reply)
+        .StateUnavailable => {
+            if lease_st == LEASE_STATUS_INVALID { return .Invalid }
+            return .Busy
+        }
+        .Fallback => {}
+    }
     sh.with { tbl =>
         match tbl.claim<Vec<win32_shell32_core.Shell32CoreState>>(SLOT_SHELL32_CORE, 0u64) {
             .Claimed { lease, value } => {
@@ -170,6 +392,88 @@ priv fn dispatch_body_shell32_b(
     reply_opt_u64(win32_shell32_b.dispatch_va_with_host(mut st, req.va, a))
 }
 
+priv linear struct LeaseCtx_shell32_b {
+    sh: std.sync.Shared<port_wave_abi.ShardPkgTable>
+    meta: std.sync.Shared<LeaseMeta>
+    timeout_ns: u64
+}
+
+priv fn close_lease_ctx_shell32_b(move ctx: LeaseCtx_shell32_b) {
+    let LeaseCtx_shell32_b { sh, meta, timeout_ns: _ } = move ctx
+    let lh = meta.with { m => m.lease_h.swap(0u64, .AcqRel) }
+    if lh != 0u64 {
+        sh.with { tbl =>
+            if std.hot.try_box_into_inner<std.hot.BoxLease<Vec<win32_shell32_b.Shell32BState>>>(lh) is .Some(lease) {
+                tbl.release<Vec<win32_shell32_b.Shell32BState>>(SLOT_SHELL32_B, move lease, [])
+            }
+        }
+    }
+    port_wave_abi.shared_table_release(move sh)
+    std.sync.Shared.release(move meta)
+}
+
+priv layer SlotLease_shell32_b(
+    move ctx: LeaseCtx_shell32_b,
+): win32_shell32_b.Shell32BStateLease needs { port_guest_mem.GuestMemSys } {
+    defer close_lease_ctx_shell32_b(move ctx)
+
+    fn take() -> Option<win32_shell32_b.Shell32BState> {
+        if ctx.meta.with({ m => m.lease_h.load(.Acquire) != 0u64 }) {
+            ctx.meta.with { m => m.status.store(LEASE_STATUS_BUSY, .Release) }
+            return .None
+        }
+        ctx.sh.with { tbl =>
+            match tbl.claim<Vec<win32_shell32_b.Shell32BState>>(SLOT_SHELL32_B, ctx.timeout_ns) {
+                .Claimed { lease, value } => {
+                    if value.is_empty() { value.push(win32_shell32_b.Shell32BState.new()) }
+                    if (try value.pop()) is .Ok(st) {
+                        match std.hot.try_box_new<std.hot.BoxLease<Vec<win32_shell32_b.Shell32BState>>>(move lease) {
+                            .Ok(lh) => {
+                                ctx.meta.with { m =>
+                                    m.lease_h.store(lh, .Release)
+                                    m.status.store(LEASE_STATUS_OK, .Release)
+                                }
+                                .Some(move st)
+                            }
+                            .Err(ret_lease) => {
+                                value.push(move st)
+                                tbl.release<Vec<win32_shell32_b.Shell32BState>>(SLOT_SHELL32_B, move ret_lease, move value)
+                                ctx.meta.with { m => m.status.store(LEASE_STATUS_INVALID, .Release) }
+                                .None
+                            }
+                        }
+                    } else {
+                        tbl.release<Vec<win32_shell32_b.Shell32BState>>(SLOT_SHELL32_B, move lease, move value)
+                        ctx.meta.with { m => m.status.store(LEASE_STATUS_INVALID, .Release) }
+                        .None
+                    }
+                }
+                .Reentrant | .Contended => {
+                    ctx.meta.with { m => m.status.store(LEASE_STATUS_BUSY, .Release) }
+                    .None
+                }
+                .Invalid => {
+                    ctx.meta.with { m => m.status.store(LEASE_STATUS_INVALID, .Release) }
+                    .None
+                }
+            }
+        }
+    }
+
+    fn put(move st: win32_shell32_b.Shell32BState) {
+        let lh = ctx.meta.with { m => m.lease_h.swap(0u64, .AcqRel) }
+        if lh == 0u64 { return }
+        let staged = std.sync.Mutex.new<Vec<win32_shell32_b.Shell32BState>>([move st])
+        ctx.sh.with { tbl =>
+            if std.hot.try_box_into_inner<std.hot.BoxLease<Vec<win32_shell32_b.Shell32BState>>>(lh) is .Some(lease) {
+                let v = staged.with { mut s => std.mem.replace(mut s, []) }
+                tbl.release<Vec<win32_shell32_b.Shell32BState>>(SLOT_SHELL32_B, move lease, move v)
+            }
+        }
+        let _ = std.sync.Mutex.into_inner(move staged)
+    }
+}
+
 priv fn dispatch_pkg_shell32_b(
     sh: std.sync.Shared<port_wave_abi.ShardPkgTable>,
     req: port_wave_abi.WaveCallReq,
@@ -177,6 +481,21 @@ priv fn dispatch_pkg_shell32_b(
     port_guest_mem.GuestMemSys,
     port_wave_abi.WaveHostSys,
 } {
+    let lease_meta = new_lease_meta()
+    let lease_ctx = LeaseCtx_shell32_b { sh: sh.share(), meta: lease_meta.share(), timeout_ns: 0u64 }
+    let unlocked = provide { SlotLease_shell32_b(move lease_ctx) } {
+        try_bridge_unlocked_shell32_b(sh, req)
+    }
+    let lease_st = lease_meta.with { m => m.status.load(.Acquire) }
+    std.sync.Shared.release(move lease_meta)
+    match unlocked {
+        .Replied(reply) => return .Replied(move reply)
+        .StateUnavailable => {
+            if lease_st == LEASE_STATUS_INVALID { return .Invalid }
+            return .Busy
+        }
+        .Fallback => {}
+    }
     sh.with { tbl =>
         match tbl.claim<Vec<win32_shell32_b.Shell32BState>>(SLOT_SHELL32_B, 0u64) {
             .Claimed { lease, value } => {
@@ -228,6 +547,95 @@ priv fn dispatch_body_shcore_ext(
     reply_opt_u64(win32_shcore_ext.dispatch_va_with_host(mut st, req.va, a))
 }
 
+priv linear struct LeaseCtx_shcore_ext {
+    sh: std.sync.Shared<port_wave_abi.ShardPkgTable>
+    meta: std.sync.Shared<LeaseMeta>
+    timeout_ns: u64
+}
+
+priv fn close_lease_ctx_shcore_ext(move ctx: LeaseCtx_shcore_ext) {
+    let LeaseCtx_shcore_ext { sh, meta, timeout_ns: _ } = move ctx
+    let lh = meta.with { m => m.lease_h.swap(0u64, .AcqRel) }
+    if lh != 0u64 {
+        sh.with { tbl =>
+            if std.hot.try_box_into_inner<std.hot.BoxLease<Vec<win32_shcore_ext.ShcoreExtState>>>(lh) is .Some(lease) {
+                tbl.release<Vec<win32_shcore_ext.ShcoreExtState>>(SLOT_SHCORE_EXT, move lease, [])
+            }
+        }
+    }
+    port_wave_abi.shared_table_release(move sh)
+    std.sync.Shared.release(move meta)
+}
+
+priv layer SlotLease_shcore_ext(
+    move ctx: LeaseCtx_shcore_ext,
+): win32_shcore_ext.ShcoreExtStateLease needs { port_guest_mem.GuestMemSys } {
+    defer close_lease_ctx_shcore_ext(move ctx)
+
+    fn take() -> Option<win32_shcore_ext.ShcoreExtState> {
+        if ctx.meta.with({ m => m.lease_h.load(.Acquire) != 0u64 }) {
+            ctx.meta.with { m => m.status.store(LEASE_STATUS_BUSY, .Release) }
+            return .None
+        }
+        ctx.sh.with { tbl =>
+            match tbl.claim<Vec<win32_shcore_ext.ShcoreExtState>>(SLOT_SHCORE_EXT, ctx.timeout_ns) {
+                .Claimed { lease, value } => {
+                    let ready = true
+                    if value.is_empty() {
+                        if (try win32_shcore_ext.ShcoreExtState.new()) is .Ok(fresh) { value.push(move fresh) } else { ready = false }
+                    }
+                    if !ready {
+                        tbl.release<Vec<win32_shcore_ext.ShcoreExtState>>(SLOT_SHCORE_EXT, move lease, move value)
+                        ctx.meta.with { m => m.status.store(LEASE_STATUS_INIT_FAILED, .Release) }
+                        .None
+                    } else if (try value.pop()) is .Ok(st) {
+                        match std.hot.try_box_new<std.hot.BoxLease<Vec<win32_shcore_ext.ShcoreExtState>>>(move lease) {
+                            .Ok(lh) => {
+                                ctx.meta.with { m =>
+                                    m.lease_h.store(lh, .Release)
+                                    m.status.store(LEASE_STATUS_OK, .Release)
+                                }
+                                .Some(move st)
+                            }
+                            .Err(ret_lease) => {
+                                value.push(move st)
+                                tbl.release<Vec<win32_shcore_ext.ShcoreExtState>>(SLOT_SHCORE_EXT, move ret_lease, move value)
+                                ctx.meta.with { m => m.status.store(LEASE_STATUS_INVALID, .Release) }
+                                .None
+                            }
+                        }
+                    } else {
+                        tbl.release<Vec<win32_shcore_ext.ShcoreExtState>>(SLOT_SHCORE_EXT, move lease, move value)
+                        ctx.meta.with { m => m.status.store(LEASE_STATUS_INVALID, .Release) }
+                        .None
+                    }
+                }
+                .Reentrant | .Contended => {
+                    ctx.meta.with { m => m.status.store(LEASE_STATUS_BUSY, .Release) }
+                    .None
+                }
+                .Invalid => {
+                    ctx.meta.with { m => m.status.store(LEASE_STATUS_INVALID, .Release) }
+                    .None
+                }
+            }
+        }
+    }
+
+    fn put(move st: win32_shcore_ext.ShcoreExtState) {
+        let lh = ctx.meta.with { m => m.lease_h.swap(0u64, .AcqRel) }
+        if lh == 0u64 { return }
+        let staged = std.sync.Mutex.new<Vec<win32_shcore_ext.ShcoreExtState>>([move st])
+        ctx.sh.with { tbl =>
+            if std.hot.try_box_into_inner<std.hot.BoxLease<Vec<win32_shcore_ext.ShcoreExtState>>>(lh) is .Some(lease) {
+                let v = staged.with { mut s => std.mem.replace(mut s, []) }
+                tbl.release<Vec<win32_shcore_ext.ShcoreExtState>>(SLOT_SHCORE_EXT, move lease, move v)
+            }
+        }
+        let _ = std.sync.Mutex.into_inner(move staged)
+    }
+}
+
 priv fn dispatch_pkg_shcore_ext(
     sh: std.sync.Shared<port_wave_abi.ShardPkgTable>,
     req: port_wave_abi.WaveCallReq,
@@ -235,6 +643,22 @@ priv fn dispatch_pkg_shcore_ext(
     port_guest_mem.GuestMemSys,
     port_wave_abi.WaveHostSys,
 } {
+    let lease_meta = new_lease_meta()
+    let lease_ctx = LeaseCtx_shcore_ext { sh: sh.share(), meta: lease_meta.share(), timeout_ns: 0u64 }
+    let unlocked = provide { SlotLease_shcore_ext(move lease_ctx) } {
+        try_bridge_unlocked_shcore_ext(sh, req)
+    }
+    let lease_st = lease_meta.with { m => m.status.load(.Acquire) }
+    std.sync.Shared.release(move lease_meta)
+    match unlocked {
+        .Replied(reply) => return .Replied(move reply)
+        .StateUnavailable => {
+            if lease_st == LEASE_STATUS_INIT_FAILED { return .Replied(init_fault()) }
+            if lease_st == LEASE_STATUS_INVALID { return .Invalid }
+            return .Busy
+        }
+        .Fallback => {}
+    }
     sh.with { tbl =>
         match tbl.claim<Vec<win32_shcore_ext.ShcoreExtState>>(SLOT_SHCORE_EXT, 0u64) {
             .Claimed { lease, value } => {
@@ -351,6 +775,95 @@ priv fn dispatch_body_urlmon_hlink_ext(
     reply_opt_u64(win32_urlmon_hlink_ext.dispatch_va_with_host(mut st, req.va, a))
 }
 
+priv linear struct LeaseCtx_urlmon_hlink_ext {
+    sh: std.sync.Shared<port_wave_abi.ShardPkgTable>
+    meta: std.sync.Shared<LeaseMeta>
+    timeout_ns: u64
+}
+
+priv fn close_lease_ctx_urlmon_hlink_ext(move ctx: LeaseCtx_urlmon_hlink_ext) {
+    let LeaseCtx_urlmon_hlink_ext { sh, meta, timeout_ns: _ } = move ctx
+    let lh = meta.with { m => m.lease_h.swap(0u64, .AcqRel) }
+    if lh != 0u64 {
+        sh.with { tbl =>
+            if std.hot.try_box_into_inner<std.hot.BoxLease<Vec<win32_urlmon_hlink_ext.UrlmonHlinkState>>>(lh) is .Some(lease) {
+                tbl.release<Vec<win32_urlmon_hlink_ext.UrlmonHlinkState>>(SLOT_URLMON_HLINK_EXT, move lease, [])
+            }
+        }
+    }
+    port_wave_abi.shared_table_release(move sh)
+    std.sync.Shared.release(move meta)
+}
+
+priv layer SlotLease_urlmon_hlink_ext(
+    move ctx: LeaseCtx_urlmon_hlink_ext,
+): win32_urlmon_hlink_ext.UrlmonHlinkStateLease needs { port_guest_mem.GuestMemSys } {
+    defer close_lease_ctx_urlmon_hlink_ext(move ctx)
+
+    fn take() -> Option<win32_urlmon_hlink_ext.UrlmonHlinkState> {
+        if ctx.meta.with({ m => m.lease_h.load(.Acquire) != 0u64 }) {
+            ctx.meta.with { m => m.status.store(LEASE_STATUS_BUSY, .Release) }
+            return .None
+        }
+        ctx.sh.with { tbl =>
+            match tbl.claim<Vec<win32_urlmon_hlink_ext.UrlmonHlinkState>>(SLOT_URLMON_HLINK_EXT, ctx.timeout_ns) {
+                .Claimed { lease, value } => {
+                    let ready = true
+                    if value.is_empty() {
+                        if (try win32_urlmon_hlink_ext.UrlmonHlinkState.new()) is .Ok(fresh) { value.push(move fresh) } else { ready = false }
+                    }
+                    if !ready {
+                        tbl.release<Vec<win32_urlmon_hlink_ext.UrlmonHlinkState>>(SLOT_URLMON_HLINK_EXT, move lease, move value)
+                        ctx.meta.with { m => m.status.store(LEASE_STATUS_INIT_FAILED, .Release) }
+                        .None
+                    } else if (try value.pop()) is .Ok(st) {
+                        match std.hot.try_box_new<std.hot.BoxLease<Vec<win32_urlmon_hlink_ext.UrlmonHlinkState>>>(move lease) {
+                            .Ok(lh) => {
+                                ctx.meta.with { m =>
+                                    m.lease_h.store(lh, .Release)
+                                    m.status.store(LEASE_STATUS_OK, .Release)
+                                }
+                                .Some(move st)
+                            }
+                            .Err(ret_lease) => {
+                                value.push(move st)
+                                tbl.release<Vec<win32_urlmon_hlink_ext.UrlmonHlinkState>>(SLOT_URLMON_HLINK_EXT, move ret_lease, move value)
+                                ctx.meta.with { m => m.status.store(LEASE_STATUS_INVALID, .Release) }
+                                .None
+                            }
+                        }
+                    } else {
+                        tbl.release<Vec<win32_urlmon_hlink_ext.UrlmonHlinkState>>(SLOT_URLMON_HLINK_EXT, move lease, move value)
+                        ctx.meta.with { m => m.status.store(LEASE_STATUS_INVALID, .Release) }
+                        .None
+                    }
+                }
+                .Reentrant | .Contended => {
+                    ctx.meta.with { m => m.status.store(LEASE_STATUS_BUSY, .Release) }
+                    .None
+                }
+                .Invalid => {
+                    ctx.meta.with { m => m.status.store(LEASE_STATUS_INVALID, .Release) }
+                    .None
+                }
+            }
+        }
+    }
+
+    fn put(move st: win32_urlmon_hlink_ext.UrlmonHlinkState) {
+        let lh = ctx.meta.with { m => m.lease_h.swap(0u64, .AcqRel) }
+        if lh == 0u64 { return }
+        let staged = std.sync.Mutex.new<Vec<win32_urlmon_hlink_ext.UrlmonHlinkState>>([move st])
+        ctx.sh.with { tbl =>
+            if std.hot.try_box_into_inner<std.hot.BoxLease<Vec<win32_urlmon_hlink_ext.UrlmonHlinkState>>>(lh) is .Some(lease) {
+                let v = staged.with { mut s => std.mem.replace(mut s, []) }
+                tbl.release<Vec<win32_urlmon_hlink_ext.UrlmonHlinkState>>(SLOT_URLMON_HLINK_EXT, move lease, move v)
+            }
+        }
+        let _ = std.sync.Mutex.into_inner(move staged)
+    }
+}
+
 priv fn dispatch_pkg_urlmon_hlink_ext(
     sh: std.sync.Shared<port_wave_abi.ShardPkgTable>,
     req: port_wave_abi.WaveCallReq,
@@ -358,6 +871,22 @@ priv fn dispatch_pkg_urlmon_hlink_ext(
     port_guest_mem.GuestMemSys,
     port_wave_abi.WaveHostSys,
 } {
+    let lease_meta = new_lease_meta()
+    let lease_ctx = LeaseCtx_urlmon_hlink_ext { sh: sh.share(), meta: lease_meta.share(), timeout_ns: 0u64 }
+    let unlocked = provide { SlotLease_urlmon_hlink_ext(move lease_ctx) } {
+        try_bridge_unlocked_urlmon_hlink_ext(sh, req)
+    }
+    let lease_st = lease_meta.with { m => m.status.load(.Acquire) }
+    std.sync.Shared.release(move lease_meta)
+    match unlocked {
+        .Replied(reply) => return .Replied(move reply)
+        .StateUnavailable => {
+            if lease_st == LEASE_STATUS_INIT_FAILED { return .Replied(init_fault()) }
+            if lease_st == LEASE_STATUS_INVALID { return .Invalid }
+            return .Busy
+        }
+        .Fallback => {}
+    }
     sh.with { tbl =>
         match tbl.claim<Vec<win32_urlmon_hlink_ext.UrlmonHlinkState>>(SLOT_URLMON_HLINK_EXT, 0u64) {
             .Claimed { lease, value } => {

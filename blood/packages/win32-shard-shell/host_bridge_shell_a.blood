@@ -236,9 +236,9 @@ priv layer WaveShell32CoreHost: win32_shell32_core.Shell32CoreHost needs {
         wb_write_file(h, data).0
     }
     fn copy_file_excl(src_win: str, dst_win: str) -> u32 { wb_dir_op2(7u64, src_win, dst_win, 1u64) }
-    fn verify_and_pin_pe64(_abs_win: str) -> (bool, u32, u64) { (false, WB_ERR_NOT_SUPPORTED, 0u64) }
-    fn release_pe64_pin(_pin_id: u64) {}
-    fn is_notify_suspended() -> bool { false }
+    fn verify_and_pin_pe64(abs_win: str) -> (bool, u32, u64) { wb_s32c_verify_pin_pe64(abs_win) }
+    fn release_pe64_pin(pin_id: u64) { wb_s32c_release_pe64(pin_id) }
+    fn is_notify_suspended() -> bool { wb_s32c_is_notify_suspended() }
     fn shell_change_notify_path(event: i32, win_path: str) {
         let .Some(sc) = wb_alloc_wstr_z(win_path) else { return }
         defer wb_scratch_free(sc)
@@ -319,12 +319,11 @@ priv layer WaveShell32CoreHost: win32_shell32_core.Shell32CoreHost needs {
         let n = wb_u32(wb_exp4("shell32.dll", "DragQueryFileW", hdrop, index.to_u64(), sc.va, 1024u64, 0u64))
         if n > 0u32 && n < 1024u32 { .Some(wb_read_wstr_z(sc.va, n.to_u64() + 1u64)) } else { .None }
     }
-    fn sh_create_item_with_parent(_parent_va: u64, _folder_va: u64, _child_va: u64, _iid_va: u64, _out_va: u64) -> i32 {
-        // `shell32.dll!SHCreateItemWithParent` (`win32-shell32-c` slot `0x1B`)
-        // calls back into `SHCreateShellItem` (`win32-shell32-core` slot `0x19`),
-        // re-entering `SLOT_SHELL32_CORE`. Return `E_NOTIMPL` so `dataobject.blood`
-        // takes its built-in `shell_il_combine` + `shell_create_item_from_id_list` path.
-        WB_E_NOTIMPL
+    fn sh_create_item_with_parent(parent_va: u64, folder_va: u64, child_va: u64, iid_va: u64, out_va: u64) -> i32 {
+        // Safe because `SHGetItemFromDataObject` (the sole caller in `0x19`)
+        // releases `Shell32CoreStateLease` before invoking this hook.
+        let a: [u64; 5] = [parent_va, folder_va, child_va, iid_va, out_va]
+        wb_i32(wb_exp_r0("shell32.dll", "SHCreateItemWithParent", a, WB_E_NOTIMPL.cast_unsigned().to_u64()))
     }
     fn sh_create_shell_item_array(parent_va: u64, folder_va: u64, count: u32, children_va: u64, out_va: u64) -> i32 {
         let a: [u64; 5] = [parent_va, folder_va, count.to_u64(), children_va, out_va]

@@ -1,0 +1,264 @@
+// SPDX-License-Identifier: MIT OR Apache-2.0
+/// Focused unit tests for the generated `lease_service` (`SlotLease_*`)
+/// ownership-transfer layers and `W2-A` bridge helpers in `win32_shard_shell`.
+namespace win32_shard_shell
+
+priv fn nested_reacquire_shell32_b(
+    sh: std.sync.Shared<port_wave_abi.ShardPkgTable>,
+) -> (bool, u64) needs { port_guest_mem.GuestMemSys } {
+    let m = new_lease_meta()
+    let ctx = LeaseCtx_shell32_b { sh: sh.share(), meta: m.share(), timeout_ns: 0u64 }
+    let ok = provide { SlotLease_shell32_b(move ctx) } {
+        if win32_shell32_b.Shell32BStateLease.take() is .Some(st) {
+            win32_shell32_b.Shell32BStateLease.put(move st)
+            true
+        } else {
+            false
+        }
+    }
+    let status = m.with { x => x.status.load(.Acquire) }
+    std.sync.Shared.release(move m)
+    (ok, status)
+}
+
+priv fn nested_reacquire_shell32_core(
+    sh: std.sync.Shared<port_wave_abi.ShardPkgTable>,
+) -> (bool, u64) needs { port_guest_mem.GuestMemSys } {
+    let m = new_lease_meta()
+    let ctx = LeaseCtx_shell32_core { sh: sh.share(), meta: m.share(), timeout_ns: 0u64 }
+    let ok = provide { SlotLease_shell32_core(move ctx) } {
+        if win32_shell32_core.Shell32CoreStateLease.take() is .Some(st) {
+            win32_shell32_core.Shell32CoreStateLease.put(move st)
+            true
+        } else {
+            false
+        }
+    }
+    let status = m.with { x => x.status.load(.Acquire) }
+    std.sync.Shared.release(move m)
+    (ok, status)
+}
+
+priv fn nested_reacquire_shlwapi_b(
+    sh: std.sync.Shared<port_wave_abi.ShardPkgTable>,
+) -> (bool, u64) needs { port_guest_mem.GuestMemSys } {
+    let m = new_lease_meta()
+    let ctx = LeaseCtx_shlwapi_b { sh: sh.share(), meta: m.share(), timeout_ns: 0u64 }
+    let ok = provide { SlotLease_shlwapi_b(move ctx) } {
+        if win32_shlwapi_b.ShlwapiBStateLease.take() is .Some(st) {
+            win32_shlwapi_b.ShlwapiBStateLease.put(move st)
+            true
+        } else {
+            false
+        }
+    }
+    let status = m.with { x => x.status.load(.Acquire) }
+    std.sync.Shared.release(move m)
+    (ok, status)
+}
+
+priv fn nested_reacquire_shcore_ext(
+    sh: std.sync.Shared<port_wave_abi.ShardPkgTable>,
+) -> (bool, u64) needs { port_guest_mem.GuestMemSys } {
+    let m = new_lease_meta()
+    let ctx = LeaseCtx_shcore_ext { sh: sh.share(), meta: m.share(), timeout_ns: 0u64 }
+    let ok = provide { SlotLease_shcore_ext(move ctx) } {
+        if win32_shcore_ext.ShcoreExtStateLease.take() is .Some(st) {
+            win32_shcore_ext.ShcoreExtStateLease.put(move st)
+            true
+        } else {
+            false
+        }
+    }
+    let status = m.with { x => x.status.load(.Acquire) }
+    std.sync.Shared.release(move m)
+    (ok, status)
+}
+
+priv fn nested_reacquire_urlmon_hlink_ext(
+    sh: std.sync.Shared<port_wave_abi.ShardPkgTable>,
+) -> (bool, u64) needs { port_guest_mem.GuestMemSys } {
+    let m = new_lease_meta()
+    let ctx = LeaseCtx_urlmon_hlink_ext { sh: sh.share(), meta: m.share(), timeout_ns: 0u64 }
+    let ok = provide { SlotLease_urlmon_hlink_ext(move ctx) } {
+        if win32_urlmon_hlink_ext.UrlmonHlinkStateLease.take() is .Some(st) {
+            win32_urlmon_hlink_ext.UrlmonHlinkStateLease.put(move st)
+            true
+        } else {
+            false
+        }
+    }
+    let status = m.with { x => x.status.load(.Acquire) }
+    std.sync.Shared.release(move m)
+    (ok, status)
+}
+
+test "wshell_slot_leases_reentrancy_and_busy" {
+    provide { port_guest_mem.GuestMemSys } {
+        let h = create_impl()
+        assert h != 0u64
+        defer destroy_impl(h)
+        let .Some(sh) = port_wave_abi.shared_table_clone(h) else {
+            assert false
+            return
+        }
+        defer port_wave_abi.shared_table_release(move sh)
+
+        // 1. shlwapi-b (0x09)
+        let m1 = new_lease_meta()
+        provide { SlotLease_shlwapi_b(LeaseCtx_shlwapi_b { sh: sh.share(), meta: m1.share(), timeout_ns: 0u64 }) } {
+            let .Some(st) = win32_shlwapi_b.ShlwapiBStateLease.take() else { assert false; return }
+            assert win32_shlwapi_b.ShlwapiBStateLease.take().is_none()
+            let (ok_h, st_h) = nested_reacquire_shlwapi_b(sh)
+            assert !ok_h && st_h == LEASE_STATUS_BUSY
+            win32_shlwapi_b.ShlwapiBStateLease.put(move st)
+            let (ok_f, st_f) = nested_reacquire_shlwapi_b(sh)
+            assert ok_f && st_f == LEASE_STATUS_OK
+        }
+        std.sync.Shared.release(move m1)
+
+        // 2. shell32-core (0x19)
+        let m2 = new_lease_meta()
+        provide { SlotLease_shell32_core(LeaseCtx_shell32_core { sh: sh.share(), meta: m2.share(), timeout_ns: 0u64 }) } {
+            let .Some(st) = win32_shell32_core.Shell32CoreStateLease.take() else { assert false; return }
+            assert win32_shell32_core.Shell32CoreStateLease.take().is_none()
+            let (ok_h, st_h) = nested_reacquire_shell32_core(sh)
+            assert !ok_h && st_h == LEASE_STATUS_BUSY
+            win32_shell32_core.Shell32CoreStateLease.put(move st)
+            let (ok_f, st_f) = nested_reacquire_shell32_core(sh)
+            assert ok_f && st_f == LEASE_STATUS_OK
+        }
+        std.sync.Shared.release(move m2)
+
+        // 3. shell32-b (0x1A)
+        let m3 = new_lease_meta()
+        provide { SlotLease_shell32_b(LeaseCtx_shell32_b { sh: sh.share(), meta: m3.share(), timeout_ns: 0u64 }) } {
+            let .Some(st) = win32_shell32_b.Shell32BStateLease.take() else { assert false; return }
+            assert win32_shell32_b.Shell32BStateLease.take().is_none()
+            let (ok_h, st_h) = nested_reacquire_shell32_b(sh)
+            assert !ok_h && st_h == LEASE_STATUS_BUSY
+            win32_shell32_b.Shell32BStateLease.put(move st)
+            let (ok_f, st_f) = nested_reacquire_shell32_b(sh)
+            assert ok_f && st_f == LEASE_STATUS_OK
+        }
+        std.sync.Shared.release(move m3)
+
+        // 4. shcore-ext (0x63, fallible)
+        let m4 = new_lease_meta()
+        provide { SlotLease_shcore_ext(LeaseCtx_shcore_ext { sh: sh.share(), meta: m4.share(), timeout_ns: 0u64 }) } {
+            let .Some(st) = win32_shcore_ext.ShcoreExtStateLease.take() else { assert false; return }
+            assert win32_shcore_ext.ShcoreExtStateLease.take().is_none()
+            let (ok_h, st_h) = nested_reacquire_shcore_ext(sh)
+            assert !ok_h && st_h == LEASE_STATUS_BUSY
+            win32_shcore_ext.ShcoreExtStateLease.put(move st)
+            let (ok_f, st_f) = nested_reacquire_shcore_ext(sh)
+            assert ok_f && st_f == LEASE_STATUS_OK
+        }
+        std.sync.Shared.release(move m4)
+
+        // 5. urlmon-hlink-ext (0x8A, fallible)
+        let m5 = new_lease_meta()
+        provide { SlotLease_urlmon_hlink_ext(LeaseCtx_urlmon_hlink_ext { sh: sh.share(), meta: m5.share(), timeout_ns: 0u64 }) } {
+            let .Some(st) = win32_urlmon_hlink_ext.UrlmonHlinkStateLease.take() else { assert false; return }
+            assert win32_urlmon_hlink_ext.UrlmonHlinkStateLease.take().is_none()
+            let (ok_h, st_h) = nested_reacquire_urlmon_hlink_ext(sh)
+            assert !ok_h && st_h == LEASE_STATUS_BUSY
+            win32_urlmon_hlink_ext.UrlmonHlinkStateLease.put(move st)
+            let (ok_f, st_f) = nested_reacquire_urlmon_hlink_ext(sh)
+            assert ok_f && st_f == LEASE_STATUS_OK
+        }
+        std.sync.Shared.release(move m5)
+    }
+}
+
+test "wshell_slot_lease_defer_releases_unreturned_slot" {
+    provide { port_guest_mem.GuestMemSys } {
+        let h = create_impl()
+        assert h != 0u64
+        defer destroy_impl(h)
+        let .Some(sh) = port_wave_abi.shared_table_clone(h) else {
+            assert false
+            return
+        }
+        defer port_wave_abi.shared_table_release(move sh)
+
+        let mb = new_lease_meta()
+        provide { SlotLease_shell32_b(LeaseCtx_shell32_b { sh: sh.share(), meta: mb.share(), timeout_ns: 0u64 }) } {
+            let st_opt = win32_shell32_b.Shell32BStateLease.take()
+            assert st_opt.is_some()
+            if st_opt is .Some(st) { st.destroy() }
+        }
+        std.sync.Shared.release(move mb)
+        let (ok_b, st_b) = nested_reacquire_shell32_b(sh)
+        assert ok_b && st_b == LEASE_STATUS_OK
+
+        let ms = new_lease_meta()
+        provide { SlotLease_shcore_ext(LeaseCtx_shcore_ext { sh: sh.share(), meta: ms.share(), timeout_ns: 0u64 }) } {
+            let st_opt = win32_shcore_ext.ShcoreExtStateLease.take()
+            assert st_opt.is_some()
+            if st_opt is .Some(st) { st.destroy() }
+        }
+        std.sync.Shared.release(move ms)
+        let (ok_s, st_s) = nested_reacquire_shcore_ext(sh)
+        assert ok_s && st_s == LEASE_STATUS_OK
+    }
+}
+
+test "wshell_extra_bridge_keys_and_filetime" {
+    assert wb_cls_cache_key(0x1000u64, "OCHost") == wb_cls_cache_key(0x1000u64, "ochost")
+    assert wb_cls_cache_key(0x1000u64, "OCHost") != wb_cls_cache_key(0x2000u64, "OCHost")
+    assert wb_cls_cache_key(0x1000u64, "OCHost") != wb_cls_cache_key(0x1000u64, "Link Window")
+    let (s0, n0) = wb_ex_filetime_to_unix(WB_FILETIME_UNIX_EPOCH)
+    assert s0 == 0i64 && n0 == 0i64
+    let (s1, n1) = wb_ex_filetime_to_unix(WB_FILETIME_UNIX_EPOCH + 10_000_005u64)
+    assert s1 == 1i64 && n1 == 500i64
+    let (s2, n2) = wb_ex_filetime_to_unix(WB_FILETIME_UNIX_EPOCH - 5u64)
+    assert s2 == -1i64 && n2 == 999_999_500i64
+    let le: [u8; 2] = [0x64u8, 0x86u8]
+    assert wb_ex_rd_u16_le(le, 0u64) == 0x8664u16
+    assert wb_ex_rd_u16_le(le, 1u64) == 0u16
+}
+
+test "wshell_extra_bridge_shell_link_and_fail_closed" {
+    provide { port_guest_mem.GuestMemSys, port_wave_abi.WaveHostSys } {
+        let h = create_impl()
+        assert h != 0u64
+        defer destroy_impl(h)
+        let .Some(sh) = port_wave_abi.shared_table_clone(h) else {
+            assert false
+            return
+        }
+        defer port_wave_abi.shared_table_release(move sh)
+        // Non-ShellLink CLSID returns None without touching SLOT_SHELL32_C.
+        let other = win32_shell32_b.Guid { d1: 1u32, d2: 0u16, d3: 0u16, d4: [0u8; 8] }
+        let iid_unk = win32_shell32_b.Guid { d1: 0u32, d2: 0u16, d3: 0u16, d4: [0xC0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0x46u8] }
+        assert wb_s32b_create_shell_link(sh, other, iid_unk, 0u64).is_none()
+        // CLSID_SHELL_LINK creates a live IShellLink instance (or OOM if scratch unavailable without host).
+        let clsid_sl = win32_shell32_b.Guid {
+            d1: 0x0002_1401u32, d2: 0u16, d3: 0u16,
+            d4: [0xC0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0x46u8],
+        }
+        assert wb_s32b_create_shell_link(sh, clsid_sl, iid_unk, 0u64).is_some()
+        // AppHelp SDB staging and shdocvw class cache fail closed without a WaveHost callback.
+        assert wb_sdb_stage_publish(0u64, []).is_err()
+        assert wb_sdb_stage_publish(42u64, []).is_err()
+        wb_sdb_stage_discard(0u64)
+        assert wb_cls_cache_get(0x1000u64, "OCHost").is_none()
+        assert wb_cls_cache_get(0x1000u64, "").is_none()
+        assert !wb_drag_is_active(0u64)
+        assert !wb_drag_is_active(99u64)
+        assert wb_urlmon_get_custom_ua().is_none()
+        // All reserved W2-A shared-handle kind IDs stay strictly inside 0x1B10..=0x1BFF and distinct.
+        let kinds: [u64; 8] = [
+            WB_SHK_APPHELP_SDB_STAGE, WB_SHK_URLMON_CUSTOM_UA, WB_SHK_SHCORE_PINNED_FILE,
+            WB_SHK_SHCORE_OPLOCK_HOLD, WB_SHK_SHELL32_PE64_PIN, WB_SHK_SHELL32_CPL_PIN,
+            WB_SHK_SHELL32_DRAG_TOKEN, WB_SHK_SHELL_CLASS_CACHE,
+        ]
+        for i in 0u64..8u64 {
+            assert kinds[i] >= 0x1B10u64 && kinds[i] <= 0x1BFFu64
+            for j in (i + 1u64)..8u64 {
+                assert kinds[i] != kinds[j]
+            }
+        }
+    }
+}

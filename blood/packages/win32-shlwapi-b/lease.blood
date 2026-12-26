@@ -1,0 +1,140 @@
+// SPDX-License-Identifier: LGPL-2.1-or-later
+// Derived from crates/win32-rt/src/misc/shlwapi/ord102.rs (verified retail
+// shlwapi.dll ordinal-only export #255 EventTraceHandler; Wine 12.0-rc2
+// dlls/shlwapi/shlwapi.spec; Copyright the Wine project authors).
+// See THIRD_PARTY_NOTICES.md and LICENSE-LGPL-2.1.
+// Ownership-transfer lease service and unlocked re-entrant dispatcher for
+// `win32_shlwapi_b` (slot `0x09`), releasing the slot lease across
+// `RegisterTraceGuidsW` so synchronous `VT_ETW_CTRL_CB` (`slot 27`) callbacks
+// can update `etw_logger_handle` without hitting `BUSY re-entrant`.
+namespace win32_shlwapi_b
+
+/// Ownership-transfer lease over `ShlwapiBState` (mirrors `D3dxStateLease`).
+pub service ShlwapiBStateLease {
+    fn take() -> Option<ShlwapiBState>
+    fn put(move st: ShlwapiBState)
+}
+
+/// Outcome of `try_dispatch_unlocked`.
+@derive(Copy)
+pub enum ShlwapiBUnlockedResult {
+    Handled(u64)
+    StateUnavailable
+    Fallback
+}
+
+priv fn shlb_alloc_unlocked(size: u64, zero: bool) -> u64 needs {
+    port_guest_mem.GuestMemSys, ShlwapiBStateLease
+} {
+    let .Some(st) = ShlwapiBStateLease.take() else { return 0u64 }
+    let va = internal_heap_alloc(mut st, size, zero)
+    ShlwapiBStateLease.put(move st)
+    va
+}
+
+priv fn shlb_free_unlocked(va: u64) needs {
+    port_guest_mem.GuestMemSys, ShlwapiBStateLease
+} {
+    if va == 0u64 { return }
+    let .Some(st) = ShlwapiBStateLease.take() else { return }
+    free_scratch(mut st, va)
+    ShlwapiBStateLease.put(move st)
+}
+
+priv fn event_trace_handler_unlocked(
+    dw_event: u32,
+    data_va: u64,
+) -> ShlwapiBUnlockedResult needs {
+    port_guest_mem.GuestMemSys, ShlwapiBHost, ShlwapiBStateLease
+} {
+    let payload: Option<Vec<u16>> = if data_va == 0u64 {
+        .None
+    } else {
+        let .Some(u) = read_wide_z_strict(data_va, 32768u64) else {
+            set_last_error(ERR_NOACCESS)
+            return .Handled(0u64)
+        }
+        .Some(move u)
+    }
+    let .Some(st0) = ShlwapiBStateLease.take() else { return .StateUnavailable }
+    let cfg = read_perf_config(mut st0)
+    if (cfg.mode & SPMODE_EVENTTRACE) == 0u32 || (cfg.event_trace & 1u32) == 0u32 {
+        ShlwapiBStateLease.put(move st0)
+        return .Handled(0u64)
+    }
+    let need_reg = st0.etw_reg_handle == 0u64
+    let cb = if need_reg { vtable_token(st0, VT_ETW_CTRL_CB) } else { 0u64 }
+    let reg_buf = if need_reg { internal_heap_alloc(mut st0, 56u64, true) } else { 0u64 }
+    ShlwapiBStateLease.put(move st0)
+
+    if need_reg && reg_buf != 0u64 {
+        let ctrl_va = reg_buf
+        let trace_va = reg_buf + 16u64
+        let entry_va = reg_buf + 32u64
+        let out_va = reg_buf + 48u64
+        let _ = wr_guid(ctrl_va, C_BROWSER_CONTROL_GUID)
+        let _ = wr_guid(trace_va, C_BROWSER_TRACE_GUID)
+        let _ = wr_u64(entry_va, trace_va)
+        // Release slot across `RegisterTraceGuidsW` so synchronous `VT_ETW_CTRL_CB`
+        // (and any nested callbacks) can claim `SLOT_SHLWAPI_B` cleanly.
+        let rc = ShlwapiBHost.etw_register_classic(cb, ctrl_va, entry_va, out_va)
+        let rh = rd_u64(out_va) ?? 0u64
+        if ShlwapiBStateLease.take() is .Some(st1) {
+            free_scratch(mut st1, reg_buf)
+            if rc == ERR_SUCCESS && rh != 0u64 && st1.etw_reg_handle == 0u64 {
+                st1.etw_reg_handle = rh
+            }
+            ShlwapiBStateLease.put(move st1)
+        }
+    }
+
+    let event_type = (dw_event & 0xFFu32).to_u8()
+    let .Some(st2) = ShlwapiBStateLease.take() else { return .Handled(0u64) }
+    let logger = st2.etw_logger_handle
+    ShlwapiBStateLease.put(move st2)
+
+    if logger != 0u64 {
+        let rec = shlb_alloc_unlocked(64u64, true)
+        if rec != 0u64 {
+            let _ = wr_u16(rec, 64u16)
+            let _ = wr_u8(rec + 4u64, event_type)
+            let _ = wr_guid(rec + 24u64, C_BROWSER_TRACE_GUID)
+            let _ = wr_u32(rec + 44u64, 0x0012_0000u32)
+            let pay_va: u64 = 0u64
+            if payload is .Some(u) {
+                if ShlwapiBStateLease.take() is .Some(st3) {
+                    pay_va = alloc_scratch_w(mut st3, u.view_of())
+                    ShlwapiBStateLease.put(move st3)
+                }
+                let _ = wr_u64(rec + 48u64, pay_va)
+                let _ = wr_u32(rec + 56u64, ((u.len() + 1u64) * 2u64).to_u32())
+            }
+            let _ = ShlwapiBHost.call_kernel(.TraceEvent, logger, rec, 0u64, 0u64, 0u64, 0u64)
+            shlb_free_unlocked(pay_va)
+            shlb_free_unlocked(rec)
+        }
+    }
+    if event_type == 0x12u8 && (cfg.mode & SPMODE_EVENT) != 0u32 {
+        if ShlwapiBStateLease.take() is .Some(st4) {
+            signal_sw_event(mut st4)
+            ShlwapiBStateLease.put(move st4)
+        }
+    }
+    .Handled(0u64)
+}
+
+/// Dispatch callback-invoking `win32_shlwapi_b` tokens under `ShlwapiBStateLease`.
+pub fn try_dispatch_unlocked(
+    va: u64,
+    a: Win64Args,
+) -> ShlwapiBUnlockedResult needs {
+    port_guest_mem.GuestMemSys, ShlwapiBHost, ShlwapiBStateLease
+} {
+    let .Some(id) = export_id_from_va(DISPATCH_BASE, DISPATCH_STRIDE, va) else {
+        return .Fallback
+    }
+    if id == 111u32 {
+        return event_trace_handler_unlocked(a.u32(0u64), a.rdx)
+    }
+    .Fallback
+}

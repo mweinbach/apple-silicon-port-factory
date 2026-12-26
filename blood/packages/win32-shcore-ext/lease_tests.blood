@@ -1,0 +1,56 @@
+// SPDX-License-Identifier: LGPL-2.1-or-later
+// Derived from crates/win32-rt/src/misc/shcore/{factory137,streams54}.rs
+// (adapted from Wine 12.0-rc2 dlls/shcore/main.c; Copyright the Wine project authors).
+// See THIRD_PARTY_NOTICES.md and LICENSE-LGPL-2.1.
+// Focused unit tests for `ShcoreExtStateLease` and `try_dispatch_unlocked`.
+namespace win32_shcore_ext
+
+priv fn drop_lease_box(move m: std.sync.Shared<std.sync.Mutex<Option<ShcoreExtState>>>) {
+    std.sync.Shared.release_mutex(move m)
+}
+
+priv layer TestShcoreLease(
+    move slot: std.sync.Shared<std.sync.Mutex<Option<ShcoreExtState>>>,
+): ShcoreExtStateLease {
+    defer drop_lease_box(move slot)
+    fn take() -> Option<ShcoreExtState> {
+        std.sync.Shared.with_mutex(slot) { mut opt => std.mem.take(mut opt) }
+    }
+    fn put(move st: ShcoreExtState) {
+        std.sync.Shared.with_mutex(slot) { mut opt =>
+            let _ = std.mem.replace(mut opt, .Some(move st))
+        }
+    }
+}
+
+test "shcore_ext_lease_dispatch_and_relinquish_phase" {
+    provide { port_guest_mem.GuestMemSys, ShcoreExtHost.Unavailable } {
+        let .Ok(st) = (try ShcoreExtState.new()) else { assert false; return }
+        let fake_this = 0x1234_0000u64
+        st.oplock_providers.insert(fake_this, OplockProviderEntry {
+            phase: PHASE_REQUESTING, retired: false, lease_id: 0u64,
+            hold_token: 0u64, event_handle: 0u64, weak_cb: 0u64, ftm_va: 0u64, refs: 1u32,
+        })
+        let box = std.sync.Shared.new_mutex(Option<ShcoreExtState>.Some(move st))
+        let zero = Win64Args.from_host_call(0u64, 0u64, 0u64, 0u64, 0u64)
+        let rel_va = DISPATCH_BASE + (COM_VTABLE_BASE_INDEX + 218u64) * DISPATCH_STRIDE
+        let rel_args = Win64Args.from_host_call(fake_this, 0u64, 0u64, 0u64, 0u64)
+        provide { TestShcoreLease(box.share()) } {
+            assert try_dispatch_unlocked(DISPATCH_BASE, zero) is .Fallback
+            let .Some(held) = ShcoreExtStateLease.take() else { assert false; return }
+            assert try_dispatch_unlocked(rel_va, rel_args) is .StateUnavailable
+            ShcoreExtStateLease.put(move held)
+            match try_dispatch_unlocked(rel_va, rel_args) {
+                .Handled(v) => assert low_u32(v).cast_signed() == HRESULT_ERROR_INVALID_STATE
+                _ => assert false
+            }
+            assert try_dispatch_unlocked(DISPATCH_BASE + 71u64 * DISPATCH_STRIDE, zero) is .Handled(_)
+            assert try_dispatch_unlocked(DISPATCH_BASE + (COM_VTABLE_BASE_INDEX + 135u64) * DISPATCH_STRIDE, zero) is .Handled(_)
+            assert try_dispatch_unlocked(DISPATCH_BASE + (COM_VTABLE_BASE_INDEX + 136u64) * DISPATCH_STRIDE, zero) is .Handled(_)
+            assert try_dispatch_unlocked(DISPATCH_BASE + (COM_VTABLE_BASE_INDEX + 159u64) * DISPATCH_STRIDE, zero) is .Handled(_)
+        }
+        let rem = std.sync.Shared.with_mutex(box) { mut opt => std.mem.take(mut opt) }
+        drop_lease_box(move box)
+        if rem is .Some(s) { s.destroy() } else { assert false }
+    }
+}
