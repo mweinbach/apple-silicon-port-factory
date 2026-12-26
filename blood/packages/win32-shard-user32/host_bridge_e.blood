@@ -98,8 +98,8 @@ priv layer WaveUxthemeExtHost(
 
     // Guest Win64 callback dispatch (5)
     fn has_guest_dispatcher() -> bool { wb_can_invoke_guest() }
-    fn has_native_va_registrar() -> bool { false }
-    fn register_native_va(_va: u64) {}
+    fn has_native_va_registrar() -> bool { wb3f_has_native_va_registrar() }
+    fn register_native_va(va: u64) { wb3f_register_native_va(va) }
     fn is_guest_callable(addr: u64) -> bool { wb_is_valid_callback(addr) }
     fn call_guest8(
         entry: u64, a0: u64, a1: u64, a2: u64, a3: u64, a4: u64, a5: u64, a6: u64, a7: u64,
@@ -273,7 +273,7 @@ priv layer WaveUxthemeExtHost(
         wb_fwd2(port_wave_abi.WAVE_OP_GDI32_OBJECT_OP, 0u64, dc, obj) ?? 0u64
     }
     fn gdi_delete_object(obj: u64) -> bool { wb_nz(wb_fwd1(port_wave_abi.WAVE_OP_GDI32_OBJECT_OP, 1u64, obj)) }
-    fn gdi_set_system_object(_obj: u64, _is_sys: bool) {}
+    fn gdi_set_system_object(obj: u64, is_sys: bool) { wb3f_gdi_set_system_object(obj, is_sys) }
     fn gdi_create_solid_brush(color: u32) -> u64 {
         wb_fwd1(port_wave_abi.WAVE_OP_GDI32_OBJECT_OP, 7u64, color.to_u64()) ?? 0u64
     }
@@ -684,7 +684,7 @@ priv layer WaveUxthemeExtHost(
         let a: [u64; 1] = [wb_i32(-1i32)]
         .Some(wb_lo32_i(wb_call_ord(sh, "uxtheme.dll", 135u16, a)?))
     }
-    fn shell_misc_is_dark_mode_allowed(_hwnd: u64) -> Option<bool> { .None }
+    fn shell_misc_is_dark_mode_allowed(hwnd: u64) -> Option<bool> { wb3f_shell_misc_is_dark_mode_allowed(hwnd) }
 }
 
 priv layer WaveImm32ExtHost(
@@ -767,10 +767,10 @@ priv layer WaveImm32ExtHost(
         }
     }
     fn current_exe_leaf() -> Option<str> { .Some(wb_path_basename(wb_module_path(0u64)?)) }
-    fn is_winlogon_thread() -> bool { false }
+    fn is_winlogon_thread() -> bool { wb3f_is_winlogon_thread(sh) }
     fn is_local_system() -> bool { wb_v2_is_local_system() }
-    fn is_process_immersive() -> bool { false }
-    fn is_extension_point_disabled() -> bool { false }
+    fn is_process_immersive() -> bool { wb3f_is_process_immersive() }
+    fn is_extension_point_disabled() -> bool { wb3f_is_extension_point_disabled(sh) }
     fn is_explicit_mta_apartment() -> bool {
         let req = port_wave_abi.WaveHostReq.for_op(port_wave_abi.WAVE_OP_CO_APARTMENT_OP)
         req.subop = 3u64
@@ -940,7 +940,7 @@ priv layer WaveImm32ExtHost(
         if wb_lo32_i(wb_fwd(port_wave_abi.WAVE_OP_USER32_INPUT_KBD, 9u64, a)?) <= 0i32 { return .None }
         .Some(port_guest_mem.GuestMemSys.rd_u16(sc.0 + 256u64))
     }
-    fn soft_key_blocked() -> bool { false }
+    fn soft_key_blocked() -> bool { wb3f_soft_key_blocked() }
     fn post_input_key(hwnd: u64, msg: u32, wp: u64, lp: i64) {
         let _ = wb_fwd4(port_wave_abi.WAVE_OP_USER32_MSG_SEND_POST, 2u64, hwnd, msg.to_u64(), wp, lp.cast_unsigned())
     }

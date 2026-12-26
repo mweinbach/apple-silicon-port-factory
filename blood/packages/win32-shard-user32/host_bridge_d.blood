@@ -142,7 +142,9 @@ priv layer WaveUser32DHost(
     }
     fn children_of(hwnd: u64) -> Vec<u64> { wb_v2_children_of(hwnd) }
     fn top_level_windows() -> Vec<u64> { wb_top_level_windows() }
-    fn child_layout_offset(_parent_hwnd: u64, _child_rect: win32_user32_d.WinRect) -> Option<i32> { .None }
+    fn child_layout_offset(parent_hwnd: u64, child_rect: win32_user32_d.WinRect) -> Option<i32> {
+        wb3f_child_layout_offset(parent_hwnd, child_rect)
+    }
     fn window_from_point(pt: win32_user32_d.WinPoint) -> u64 {
         let packed = pt.x.cast_unsigned().to_u64() | (pt.y.cast_unsigned().to_u64() << 32u64)
         let hit = wb_fwd1(port_wave_abi.WAVE_OP_USER32_WINDOW_QUERY, 19u64, packed) ?? 0u64
@@ -160,8 +162,8 @@ priv layer WaveUser32DHost(
     fn same_desktop(tid_a: u32, tid_b: u32) -> bool { wb_v2_same_desktop(sh, tid_a, tid_b) }
     fn on_interactive_station() -> bool { wb_v2_on_interactive_station(sh) }
     fn set_station_lock(hwinsta: u64, locked: bool) -> Option<bool> { wb_v2_set_station_lock(sh, hwinsta, locked) }
-    fn has_journal_record_hook() -> bool { false }
-    fn acknowledge_attach(_tid: u32) {}
+    fn has_journal_record_hook() -> bool { wb3f_has_journal_record_hook() }
+    fn acknowledge_attach(tid: u32) { wb3f_acknowledge_attach(tid) }
 
     // Activation, focus, capture, key state, raw input (13)
     fn active_window() -> u64 { wb_fwd0(port_wave_abi.WAVE_OP_USER32_WINDOW_QUERY, 16u64) ?? 0u64 }
@@ -186,18 +188,12 @@ priv layer WaveUser32DHost(
     fn async_key_down(vk: u8) -> bool {
         (wb_lo16(wb_fwd1(port_wave_abi.WAVE_OP_USER32_INPUT_KBD, 1u64, vk.to_u64()) ?? 0u64) & 0x8000u16) != 0u16
     }
-    fn raw_device_kind(h_device: u64) -> win32_user32_d.HostRawKind {
-        if h_device == win32_user32_d.UGA_RAW_MOUSE_HANDLE || h_device == win32_user32_d.RUST_RAW_MOUSE_HANDLE {
-            .Mouse
-        } else if h_device == win32_user32_d.UGA_RAW_KEYBOARD_HANDLE || h_device == win32_user32_d.RUST_RAW_KEYBOARD_HANDLE {
-            .Keyboard
-        } else {
-            .Unknown
-        }
+    fn raw_device_kind(h_device: u64) -> win32_user32_d.HostRawKind { wb3f_raw_device_kind(sh, h_device) }
+    fn raw_hid_info(inst: u32) -> Option<win32_user32_d.HostRawHidInfo> { wb3f_raw_hid_info(inst) }
+    fn deliver_synthetic_hid_raw(device: u64, usage_page: u16, usage: u16, report: [u8]) {
+        wb3f_deliver_synthetic_hid_raw(device, usage_page, usage, report)
     }
-    fn raw_hid_info(_inst: u32) -> Option<win32_user32_d.HostRawHidInfo> { .None }
-    fn deliver_synthetic_hid_raw(_device: u64, _usage_page: u16, _usage: u16, _report: [u8]) {}
-    fn remove_ext_input_device(_device: u64) -> bool { false }
+    fn remove_ext_input_device(device: u64) -> bool { wb3f_remove_ext_input_device(device) }
 
     // Messaging & system dispatch (16)
     fn send_message(hwnd: u64, msg: u32, wp: u64, lp: u64) -> Option<u64> {
@@ -260,14 +256,14 @@ priv layer WaveUser32DHost(
         }
         any
     }
-    fn pointer_redirect_target(_kind: u32) -> Option<u64> { .None }
-    fn delegate_holds_frame(_tid: u32, _hwnd: u64, _frame_id: u64) -> bool { false }
-    fn on_pointer_device_change(_handle: u64, _reason: u32) {}
-    fn on_pointer_device_removed(_handle: u64) {}
+    fn pointer_redirect_target(kind: u32) -> Option<u64> { wb3f_pointer_redirect_target(kind) }
+    fn delegate_holds_frame(tid: u32, hwnd: u64, frame_id: u64) -> bool { wb3f_delegate_holds_frame(tid, hwnd, frame_id) }
+    fn on_pointer_device_change(handle: u64, reason: u32) { wb3f_on_pointer_device_change(handle, reason) }
+    fn on_pointer_device_removed(handle: u64) { wb3f_on_pointer_device_removed(handle) }
     fn on_pointer_touch_hit_test(
-        _recipient: u64, _pointer_id: u32, _pt: win32_user32_d.WinPoint,
-        _bounds: win32_user32_d.WinRect, _visible: win32_user32_d.WinRect, _orientation: u32,
-    ) -> Option<u64> { .None }
+        recipient: u64, pointer_id: u32, pt: win32_user32_d.WinPoint,
+        bounds: win32_user32_d.WinRect, visible: win32_user32_d.WinRect, orientation: u32,
+    ) -> Option<u64> { wb3f_on_pointer_touch_hit_test(recipient, pointer_id, pt, bounds, visible, orientation) }
 
     // Menu, cursor, metrics, SPI, registry, IME, codepage (18)
     fn is_menu(hmenu: u64) -> bool { wb_nz(wb_call1(sh, "user32.dll", "IsMenu", hmenu)) }
@@ -325,7 +321,7 @@ priv layer WaveUser32DHost(
         .Some(wb_v2_peer_xshard(0x29u64, "win32u.dll", "NtUserSetImeHotKey", false, a)? != 0u64)
     }
     fn imm_load_ime(hkl: u64) -> Option<bool> { .Some(wb_call1(sh, "imm32.dll", "ImmLoadIME", hkl)? != 0u64) }
-    fn imm_switch_layout(_old_hkl: u64, _new_hkl: u64) -> Option<bool> { .None }
+    fn imm_switch_layout(old_hkl: u64, new_hkl: u64) -> Option<bool> { wb3f_imm_switch_layout(old_hkl, new_hkl) }
     fn imm_free_layout(hkl: u64) -> Option<bool> { .Some(wb_call1(sh, "imm32.dll", "ImmFreeLayout", hkl)? != 0u64) }
     fn get_oemcp() -> Option<u32> {
         .Some(wb_lo32(wb_fwd0(port_wave_abi.WAVE_OP_LOCALE_CODEPAGE, 1u64)?))
@@ -336,9 +332,9 @@ priv layer WaveUser32DHost(
         if units.is_empty() { .None } else { .Some(units[0]) }
     }
     fn translate_host_key(
-        _mac: u16, _shift: bool, _caps: bool, _option: bool, _ctrl: bool, _preserve: bool, dead_key: u32,
+        mac: u16, shift: bool, caps: bool, option: bool, ctrl: bool, preserve: bool, dead_key: u32,
     ) -> (win32_user32_d.HostKeyTranslate, u32) {
-        (.Unavailable, dead_key)
+        wb3f_translate_host_key(mac, shift, caps, option, ctrl, preserve, dead_key)
     }
     fn map_virtual_key_ex(code: u32, map_type: u32, hkl: u64) -> Option<u32> {
         .Some(wb_lo32(wb_fwd3(port_wave_abi.WAVE_OP_USER32_INPUT_KBD, 6u64, code.to_u64(), map_type.to_u64(), hkl)?))
@@ -393,7 +389,7 @@ priv layer WaveUser32DHost(
     fn gdi_get_layout(hdc: u64) -> u32 {
         wb_lo32(wb_call1(sh, "gdi32.dll", "GetLayout", hdc) ?? 0u64)
     }
-    fn gdi_dc_layout_width(_hdc: u64) -> Option<i32> { .None }
+    fn gdi_dc_layout_width(hdc: u64) -> Option<i32> { wb3f_gdi_dc_layout_width(sh, hdc) }
     fn gdi_exclude_clip_region(hdc: u64, rects: [win32_user32_d.WinRect]) -> i32 {
         let rs = wb_d_to_wb_rects(rects)
         let hrgn = wb_gdi_create_rgn_from_rects(sh, WbRect {}, rs.view_of())
@@ -416,7 +412,7 @@ priv layer WaveUser32DHost(
     fn window_class_style(hwnd: u64) -> u32 {
         wb_lo32(wb_call2(sh, "user32.dll", "GetClassLongPtrW", hwnd, wb_i32(-26i32)) ?? 0u64)
     }
-    fn dce_refresh(_hwnd: u64) {}
+    fn dce_refresh(hwnd: u64) { wb3f_dce_refresh(hwnd) }
 
     // Display / DPI / monitors / PTP / security (15)
     fn system_dpi() -> u32 { wb_system_dpi(sh) }
@@ -474,8 +470,8 @@ priv layer WaveUser32DHost(
         if id == 1u32 { wb_fwd2(port_wave_abi.WAVE_OP_USER32_MONITOR_DPI, 3u64, 0u64, 1u64) ?? 0u64 } else { 0u64 }
     }
     fn native_display_active() -> bool { wb_v2_native_display_active() }
-    fn live_ptp_devices() -> Vec<win32_user32_d.HostPtpDevice> { [] }
-    fn live_ptp_device(_handle: u64) -> Option<win32_user32_d.HostPtpDevice> { .None }
+    fn live_ptp_devices() -> Vec<win32_user32_d.HostPtpDevice> { wb3f_live_ptp_devices() }
+    fn live_ptp_device(handle: u64) -> Option<win32_user32_d.HostPtpDevice> { wb3f_live_ptp_device(handle) }
     fn is_app_container() -> Option<bool> {
         let b = wb_token_info(29u32, 8u64)?
         if b.len() < 4u64 { return .None }
@@ -743,8 +739,8 @@ priv layer WaveUser32EHost(
         wb_lo32_i(wb_call3(sh, "gdi32.dll", "ExtSelectClipRgn", hdc, hrgn, 5u64) ?? 0u64) != 0i32
     }
     fn gdi_draw_icon_frame(
-        _hdc: u64, _x: i32, _y: i32, _w: i32, _h: i32, _brush: u64, _flags: u32, _frame: win32_user32_e.IconFrame,
-    ) -> i32 { -1i32 }
+        hdc: u64, x: i32, y: i32, w: i32, h: i32, brush: u64, flags: u32, frame: win32_user32_e.IconFrame,
+    ) -> i32 { wb3f_gdi_draw_icon_frame(hdc, x, y, w, h, brush, flags, frame) }
 
     // Resource metering (2)
     fn gdi_gui_resource_counts() -> (u32, u32) {
@@ -764,15 +760,15 @@ priv layer WaveUser32EHost(
     fn host_set_cursor_pos(x: i32, y: i32) -> Option<i32> {
         .Some(wb_lo32_i(wb_fwd2(port_wave_abi.WAVE_OP_USER32_INPUT_KBD, 11u64, wb_i32(x), wb_i32(y))?))
     }
-    fn host_cursor_state() -> Option<win32_user32_e.HostCursorState> { .None }
+    fn host_cursor_state() -> Option<win32_user32_e.HostCursorState> { wb3f_host_cursor_state() }
     fn host_set_cursor(handle: u64) -> Option<u64> {
         wb_call1(sh, "user32.dll", "SetCursor", handle)
     }
     fn host_cursor_suppressed() -> bool { wb_w2f_cursor_suppressed() }
-    fn host_effective_cursor(raw: u64, _visible: bool) -> u64 { raw }
-    fn host_animated_frame(_handle: u64, _step: u32) -> Option<win32_user32_e.AnimatedFrame> { .None }
-    fn host_icon_step(handle: u64, _step: u32) -> u64 { handle }
-    fn host_release_win32u_cursor(_handle: u64) -> bool { false }
+    fn host_effective_cursor(raw: u64, visible: bool) -> u64 { wb3f_host_effective_cursor(raw, visible) }
+    fn host_animated_frame(handle: u64, step: u32) -> Option<win32_user32_e.AnimatedFrame> { wb3f_host_animated_frame(handle, step) }
+    fn host_icon_step(handle: u64, step: u32) -> u64 { wb3f_host_icon_step(handle, step) }
+    fn host_release_win32u_cursor(handle: u64) -> bool { wb3f_host_release_win32u_cursor(handle) }
     fn host_get_icon_info(handle: u64) -> Option<win32_user32_e.IconInfo> {
         let sc = wb_scratch_alloc(32u64)?
         defer wb_scratch_free(sc)
@@ -786,7 +782,7 @@ priv layer WaveUser32EHost(
             hbm_color: port_guest_mem.GuestMemSys.rd_u64(sc.0 + 24u64)
         })
     }
-    fn host_icon_frame(_handle: u64) -> Option<win32_user32_e.IconFrame> { .None }
+    fn host_icon_frame(handle: u64) -> Option<win32_user32_e.IconFrame> { wb3f_host_icon_frame(handle) }
     fn host_create_icon_from_dib(
         f_icon: bool,
         width: u32,
@@ -799,12 +795,12 @@ priv layer WaveUser32EHost(
         wb_w2f_create_icon_from_dib(sh, f_icon, width, height, bgra, and_mask, has_mono_xor, mono_xor)
     }
     fn host_decode_png(bytes: [u8]) -> Option<win32_user32_e.DecodedImage> { wb_v2_decode_png(bytes) }
-    fn host_on_cursor_state_changed() {}
+    fn host_on_cursor_state_changed() { wb3f_host_on_cursor_state_changed() }
     fn host_set_shell_clip(rotation: u32, regions: [win32_user32_e.Rect]) { wb_v2_set_shell_clip(rotation, regions) }
 
     // Window state and lifecycle (36)
     fn desktop_handle_allowed(hwnd: u64) -> bool { wb_w2f_desktop_allowed(sh, hwnd) }
-    fn full_window_handle(hwnd: u64) -> u64 { hwnd }
+    fn full_window_handle(hwnd: u64) -> u64 { wb3f_full_window_handle(hwnd) }
     fn window_exists(hwnd: u64) -> bool { wb_is_window(hwnd) }
     fn window_snap(hwnd: u64) -> Option<win32_user32_e.WindowSnap> {
         let s = wb_win_snap(hwnd)?
@@ -885,9 +881,9 @@ priv layer WaveUser32EHost(
         .Some(win32_user32_e.Point { x, y })
     }
     fn physical_child_rects(
-        _parent: u64, rect: win32_user32_e.Rect, client: win32_user32_e.Rect,
+        parent: u64, rect: win32_user32_e.Rect, client: win32_user32_e.Rect,
     ) -> Option<(win32_user32_e.Rect, win32_user32_e.Rect)> {
-        .Some((rect, client))
+        wb3f_physical_child_rects(parent, rect, client)
     }
     fn caption_bounds(
         outer: win32_user32_e.Rect, client: win32_user32_e.Rect, style: u32, _exstyle: u32,
@@ -905,8 +901,8 @@ priv layer WaveUser32EHost(
         let a: [u64; 7] = [hwnd, after, wb_i32(x), wb_i32(y), wb_i32(cx), wb_i32(cy), flags.to_u64()]
         wb_lo32_i(wb_fwd(port_wave_abi.WAVE_OP_USER32_WINDOW_MUTATE, 1u64, a) ?? 0u64)
     }
-    fn ensure_dialog_extra(_hwnd: u64, _min_bytes: u64) {}
-    fn set_dialog_default_proc_ansi(_hwnd: u64) -> bool { false }
+    fn ensure_dialog_extra(hwnd: u64, min_bytes: u64) { wb3f_ensure_dialog_extra(hwnd, min_bytes) }
+    fn set_dialog_default_proc_ansi(hwnd: u64) -> bool { wb3f_set_dialog_default_proc_ansi(hwnd) }
     fn read_window_extra_u64(hwnd: u64, offset: u64) -> Option<u64> {
         if !wb_is_window(hwnd) || offset > 0x7FFFu64 { return .None }
         wb_fwd2(port_wave_abi.WAVE_OP_USER32_WINDOW_QUERY, 3u64, hwnd, offset)
@@ -945,13 +941,13 @@ priv layer WaveUser32EHost(
         let a: [u64; 7] = [hwnd, 0u64, 0u64, 0u64, 0u64, 0u64, 0x0037u64]
         let _ = wb_fwd(port_wave_abi.WAVE_OP_USER32_WINDOW_MUTATE, 1u64, a)
     }
-    fn layered_has_surface(_hwnd: u64) -> bool { false }
-    fn layered_compose(_hwnd: u64, _dest: u64, _w: i32, _h: i32) -> Option<bool> { .None }
-    fn dwm_compose_client(_hwnd: u64, _dest: u64) -> bool { false }
-    fn floating_combo_list(_hwnd: u64) -> bool { false }
-    fn paint_wallpaper(_hdc: u64, _client: win32_user32_e.Rect) -> i32 { 0i32 }
+    fn layered_has_surface(hwnd: u64) -> bool { wb3f_layered_has_surface(hwnd) }
+    fn layered_compose(hwnd: u64, dest: u64, w: i32, h: i32) -> Option<bool> { wb3f_layered_compose(hwnd, dest, w, h) }
+    fn dwm_compose_client(hwnd: u64, dest: u64) -> bool { wb3f_dwm_compose_client(hwnd, dest) }
+    fn floating_combo_list(hwnd: u64) -> bool { wb3f_floating_combo_list(sh, hwnd) }
+    fn paint_wallpaper(hdc: u64, client: win32_user32_e.Rect) -> i32 { wb3f_paint_wallpaper(hdc, client) }
     fn on_shell_window_set(hwnd: u64) { wb_v2_sh_set_u64(WB_SHK_U32_W2F_SHELL_WIN, 0u64, hwnd) }
-    fn publish_notify_window(hwnd: u64) { wb_v2_sh_set_u64(WB_SHK_U32_W2F_NOTIFY_WIN, 0u64, hwnd) }
+    fn publish_notify_window(hwnd: u64) { wb3f_publish_notify_window(sh, hwnd) }
     fn is_ghosting_disabled() -> bool { wb_v2_sh_get_u64(WB_SHK_U32_W2F_GHOST_OFF, 0u64) == .Some(1u64) }
     fn shift_down() -> bool {
         (wb_lo16(wb_fwd1(port_wave_abi.WAVE_OP_USER32_INPUT_KBD, 0u64, 0x10u64) ?? 0u64) & 0x8000u16) != 0u16
@@ -972,11 +968,13 @@ priv layer WaveUser32EHost(
         let sub = if ansi { 6u64 } else { 5u64 }
         (wb_fwd4(port_wave_abi.WAVE_OP_USER32_CLASS_OP, sub, hwnd, msg.to_u64(), wp, lp.cast_unsigned()) ?? 0u64).cast_signed()
     }
-    fn user_api_proc(_hwnd: u64, _msg: u32, _wp: u64, _lp: i64, _wide: bool) -> Option<i64> { .None }
+    fn user_api_proc(hwnd: u64, msg: u32, wp: u64, lp: i64, wide: bool) -> Option<i64> {
+        wb3f_user_api_proc(sh, hwnd, msg, wp, lp, wide)
+    }
     fn has_guest_dispatcher() -> bool { wb_can_invoke_guest() }
     fn is_validated_wndproc(proc_va: u64) -> bool { wb_is_valid_callback(proc_va) }
-    fn is_typed_wndproc(_proc_va: u64) -> bool { false }
-    fn is_def_dlg_proc_thunk(_proc_va: u64) -> bool { false }
+    fn is_typed_wndproc(proc_va: u64) -> bool { wb3f_is_typed_wndproc(proc_va) }
+    fn is_def_dlg_proc_thunk(proc_va: u64) -> bool { wb3f_is_def_dlg_proc_thunk(proc_va) }
     fn can_invoke_guest_hooks() -> bool { wb_can_invoke_guest() }
     fn dispatch_wndproc(proc_va: u64, hwnd: u64, msg: u32, wp: u64, lp: i64) -> i64 {
         let a: [u64; 4] = [hwnd, msg.to_u64(), wp, lp.cast_unsigned()]
@@ -988,8 +986,8 @@ priv layer WaveUser32EHost(
         let a: [u64; 4] = [hwnd, msg.to_u64(), wp, lp.cast_unsigned()]
         (wb_call_guest(sh, proc_va, a) ?? 0u64).cast_signed()
     }
-    fn directory_target(_hwnd: u64, _combo: bool) -> bool { false }
-    fn directory_selection(_hwnd: u64, _combo: bool) -> Option<Vec<u16>> { .None }
+    fn directory_target(hwnd: u64, combo: bool) -> bool { wb3f_directory_target(sh, hwnd, combo) }
+    fn directory_selection(hwnd: u64, combo: bool) -> Option<Vec<u16>> { wb3f_directory_selection(sh, hwnd, combo) }
     fn get_cwd() -> str { wb_fwd_str_out(port_wave_abi.WAVE_OP_VFS_GET_SET_CWD, 4u64, 0u64, "") ?? "" }
     fn find_dialog_resource(wide: bool, hinst: u64, name_va: u64) -> Option<(u64, u64)> {
         wb_find_load_resource(hinst, name_va, 5u64, wide)
@@ -1017,11 +1015,11 @@ priv layer WaveUser32EHost(
     fn disk_file_read(path_s: str, offset: u64, len: u64) -> Result<Vec<u8>, u32> {
         wb_file_read_range(path_s, offset, len) ?? .Err(win32_user32_e.ERR_FILE_NOT_FOUND)
     }
-    fn builtin_shell_icon_count() -> u64 { 0u64 }
-    fn builtin_shell_icon_index(_index: i32) -> Option<u64> { .None }
+    fn builtin_shell_icon_count() -> u64 { wb3f_builtin_shell_icon_count() }
+    fn builtin_shell_icon_index(index: i32) -> Option<u64> { wb3f_builtin_shell_icon_index(index) }
     fn builtin_shell_extract_icon(
-        _index: i32, _cx: i32, _cy: i32, _flags: u32,
-    ) -> Option<(win32_user32_e.IconData, u32)> { .None }
+        index: i32, cx: i32, cy: i32, flags: u32,
+    ) -> Option<(win32_user32_e.IconData, u32)> { wb3f_builtin_shell_extract_icon(index, cx, cy, flags) }
     fn wide_to_acp(units: [u16]) -> Option<Vec<u8>> { wb_wide_to_mb(0u32, units) }
     fn acp_to_utf8(bytes: [u8]) -> Option<str> {
         let units = wb_mb_to_wide(0u32, bytes, false)?
