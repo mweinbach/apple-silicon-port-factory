@@ -920,3 +920,271 @@ pub fn resolve_layout_family(st: GdiplusBState, fam_h: u64, style: i32, em_size:
     if !std.f32.is_finite(lh) || (eff_style & -16i32) != 0i32 { fail gp_fail(GP_INVALID_PARAMETER) }
     ResolvedLayoutFont { host_face_id: info.host_face_id, style: eff_style, em_size, line_height: lh }
 }
+
+// ---------------------------------------------------------------------------
+// Cross-package font-family & font creation hooks (for `win32-gdiplus` bridge)
+// ---------------------------------------------------------------------------
+
+pub fn create_font_family_from_name_ext(
+    mut st: GdiplusBState,
+    name_va: u64,
+    coll_h: u64,
+    out_va: u64,
+) -> u32 needs { port_guest_mem.GuestMemSys, GdiplusBHost } {
+    if !GdiplusBHost.is_initialized() { return GP_GDIPLUS_NOT_INITIALIZED }
+    if out_va == 0u64 || !guest_buf_ok(out_va, 8u64, true) { return GP_INVALID_PARAMETER }
+    let _ = wr_u64(out_va, 0u64)
+    if name_va == 0u64 { return GP_INVALID_PARAMETER }
+    let units = rd_wstr_z(name_va, 256u64) catch { GpErr { code } => return code }
+    let name = utf16_to_str_lossy(units.view_of())
+    if name.is_empty() { return GP_FONT_FAMILY_NOT_FOUND }
+    let cid: u32 = if coll_h == 0u64 {
+        ensure_installed_collection(mut st) catch { GpErr { code } => return code }
+    } else {
+        let .Some(id) = decode_collection_handle(coll_h) else { return GP_INVALID_PARAMETER }
+        if !st.collections.contains(id) { return GP_INVALID_PARAMETER }
+        id
+    }
+    let fam_h = find_named_family(st, cid, name) catch { GpErr { code } => return code }
+    let _ = wr_u64(out_va, fam_h)
+    GP_OK
+}
+
+pub fn get_generic_font_family_ext(
+    mut st: GdiplusBState,
+    kind: u32,
+    out_va: u64,
+) -> u32 needs { port_guest_mem.GuestMemSys, GdiplusBHost } {
+    if !GdiplusBHost.is_initialized() { return GP_GDIPLUS_NOT_INITIALIZED }
+    if out_va == 0u64 || !guest_buf_ok(out_va, 8u64, true) { return GP_INVALID_PARAMETER }
+    let _ = wr_u64(out_va, 0u64)
+    let cid = ensure_installed_collection(mut st) catch { GpErr { code } => return code }
+    let fam_res = if kind == 1u32 {
+        let cands: [str; 5] = ["Times New Roman", "Georgia", "Liberation Serif", "Times", "Serif"]
+        try find_family_in(st, cid, cands)
+    } else if kind == 2u32 {
+        let cands: [str; 5] = ["Courier New", "Menlo", "Monaco", "Liberation Mono", "Courier"]
+        try find_family_in(st, cid, cands)
+    } else {
+        let cands: [str; 5] = ["Arial", "Microsoft Sans Serif", "Tahoma", "Liberation Sans", "Helvetica"]
+        try find_family_in(st, cid, cands)
+    }
+    let fam_h = match fam_res {
+        .Ok(h) => h
+        .Err(_) => {
+            let .Some(coll) = st.collections.get_view(cid) else { return GP_FONT_FAMILY_NOT_FOUND }
+            if coll.ids.is_empty() { return GP_FONT_FAMILY_NOT_FOUND }
+            coll.ids[0u64]
+        }
+    }
+    let _ = wr_u64(out_va, fam_h)
+    GP_OK
+}
+
+pub fn clone_font_family_ext(
+    mut st: GdiplusBState,
+    fam_h: u64,
+    out_va: u64,
+) -> Option<u32> needs { port_guest_mem.GuestMemSys, GdiplusBHost } {
+    if !GdiplusBHost.is_initialized() { return .Some(GP_GDIPLUS_NOT_INITIALIZED) }
+    if !st.families.contains(fam_h) { return .None }
+    if out_va == 0u64 || !guest_buf_ok(out_va, 8u64, true) { return .Some(GP_INVALID_PARAMETER) }
+    if st.families.remove(fam_h) is .Some(f) {
+        f.clones += 1u64
+        st.families.insert(fam_h, move f)
+    }
+    let _ = wr_u64(out_va, fam_h)
+    .Some(GP_OK)
+}
+
+pub fn delete_font_family_ext(
+    mut st: GdiplusBState,
+    fam_h: u64,
+) -> Option<u32> needs { GdiplusBHost } {
+    if !GdiplusBHost.is_initialized() { return .Some(GP_GDIPLUS_NOT_INITIALIZED) }
+    if !st.families.contains(fam_h) { return .None }
+    if st.families.remove(fam_h) is .Some(f) {
+        if f.clones > 0u64 { f.clones -= 1u64 }
+        st.families.insert(fam_h, move f)
+    }
+    prune_family(mut st, fam_h)
+    .Some(GP_OK)
+}
+
+pub fn get_family_name_ext(
+    st: GdiplusBState,
+    fam_h: u64,
+    out_va: u64,
+    lang: u16,
+) -> Option<u32> needs { port_guest_mem.GuestMemSys, GdiplusBHost } {
+    if !GdiplusBHost.is_initialized() { return .Some(GP_GDIPLUS_NOT_INITIALIZED) }
+    let .Some(name) = family_display_name(st, fam_h, lang) else { return .None }
+    if out_va == 0u64 || !guest_buf_ok(out_va, FACE_SIZE * 2u64, true) { return .Some(GP_INVALID_PARAMETER) }
+    let units = str_to_utf16(name)
+    let n = if units.len() >= FACE_SIZE { FACE_SIZE - 1u64 } else { units.len() }
+    for i in 0u64..n { let _ = wr_u16(out_va + i * 2u64, units[i]) }
+    let _ = wr_u16(out_va + n * 2u64, 0u16)
+    .Some(GP_OK)
+}
+
+pub fn is_style_available_ext(
+    st: GdiplusBState,
+    fam_h: u64,
+    style: i32,
+    out_va: u64,
+) -> Option<u32> needs { port_guest_mem.GuestMemSys, GdiplusBHost } {
+    if !GdiplusBHost.is_initialized() { return .Some(GP_GDIPLUS_NOT_INITIALIZED) }
+    let .Some(fam) = st.families.lookup(fam_h) else { return .None }
+    if out_va == 0u64 || !guest_buf_ok(out_va, 4u64, true) { return .Some(GP_INVALID_PARAMETER) }
+    if (style & -16i32) != 0i32 { return .Some(GP_INVALID_PARAMETER) }
+    let wt = if (style & FONT_STYLE_BOLD) == 0i32 { 400u16 } else { 700u16 }
+    let ok = (try select_face(fam, style, wt)).is_ok()
+    let _ = wr_i32(out_va, if ok { 1i32 } else { 0i32 })
+    .Some(GP_OK)
+}
+
+pub fn get_family_metric_ext(
+    st: GdiplusBState,
+    fam_h: u64,
+    style: i32,
+    which: u32,
+    out_va: u64,
+) -> Option<u32> needs { port_guest_mem.GuestMemSys, GdiplusBHost } {
+    if !GdiplusBHost.is_initialized() { return .Some(GP_GDIPLUS_NOT_INITIALIZED) }
+    let .Some(fam) = st.families.lookup(fam_h) else { return .None }
+    if out_va == 0u64 || !guest_buf_ok(out_va, 2u64, true) { return .Some(GP_INVALID_PARAMETER) }
+    if (style & -16i32) != 0i32 { return .Some(GP_INVALID_PARAMETER) }
+    let wt = if (style & FONT_STYLE_BOLD) == 0i32 { 400u16 } else { 700u16 }
+    let face = select_face(fam, style, wt) catch { GpErr { code } => return .Some(code) }
+    let val = match which {
+        0u32 => face.metrics.em
+        1u32 => face.metrics.ascent
+        2u32 => face.metrics.descent
+        _ => face.metrics.spacing
+    }
+    let _ = wr_u16(out_va, val)
+    .Some(GP_OK)
+}
+
+pub fn create_font_from_family_ext(
+    mut st: GdiplusBState,
+    fam_h: u64,
+    size: f32,
+    style: i32,
+    unit: u32,
+    out_va: u64,
+) -> Option<u32> needs { port_guest_mem.GuestMemSys, GdiplusBHost } {
+    if !GdiplusBHost.is_initialized() { return .Some(GP_GDIPLUS_NOT_INITIALIZED) }
+    let .Some(fam) = st.families.lookup(fam_h) else { return .None }
+    if out_va == 0u64 || !guest_buf_ok(out_va, 8u64, true) { return .Some(GP_INVALID_PARAMETER) }
+    let _ = wr_u64(out_va, 0u64)
+    if !std.f32.is_finite(size) || size <= 0.0f32 || unit > 6u32 || (style & -16i32) != 0i32 {
+        return .Some(GP_INVALID_PARAMETER)
+    }
+    let wt = if (style & FONT_STYLE_BOLD) == 0i32 { 400u16 } else { 700u16 }
+    let face = select_face(fam, style, wt) catch { GpErr { code } => return .Some(code) }
+    let charset = face_charset(face.code_pages, 1u8)
+    let .Some(h) = GdiplusBHost.font_register_font(
+        fam_h, size, style, unit, face.weight, charset, face.host_face_id,
+    ) else {
+        return .Some(GP_OUT_OF_MEMORY)
+    }
+    st.fonts.insert(h, FontExtObj {
+        family: fam_h
+        family_name: fam.name.clone()
+        host_face_id: face.host_face_id
+        metrics: face.metrics
+        weight: face.weight
+        size
+        style
+        unit
+        charset
+    })
+    let _ = wr_u64(out_va, h)
+    .Some(GP_OK)
+}
+
+pub fn clone_font_ext(
+    mut st: GdiplusBState,
+    font_h: u64,
+    out_va: u64,
+) -> Option<u32> needs { port_guest_mem.GuestMemSys, GdiplusBHost } {
+    if !GdiplusBHost.is_initialized() { return .Some(GP_GDIPLUS_NOT_INITIALIZED) }
+    let .Some(font) = st.fonts.lookup(font_h) else { return .None }
+    if out_va == 0u64 || !guest_buf_ok(out_va, 8u64, true) { return .Some(GP_INVALID_PARAMETER) }
+    let _ = wr_u64(out_va, 0u64)
+    let .Some(h) = GdiplusBHost.font_register_font(
+        font.family, font.size, font.style, font.unit, font.weight, font.charset, font.host_face_id,
+    ) else {
+        return .Some(GP_OUT_OF_MEMORY)
+    }
+    st.fonts.insert(h, FontExtObj {
+        family: font.family
+        family_name: font.family_name.clone()
+        host_face_id: font.host_face_id
+        metrics: font.metrics
+        weight: font.weight
+        size: font.size
+        style: font.style
+        unit: font.unit
+        charset: font.charset
+    })
+    let _ = wr_u64(out_va, h)
+    .Some(GP_OK)
+}
+
+pub fn get_font_height_given_dpi_ext(
+    st: GdiplusBState,
+    font_h: u64,
+    dpi: f32,
+    out_va: u64,
+) -> Option<u32> needs { port_guest_mem.GuestMemSys, GdiplusBHost } {
+    if !GdiplusBHost.is_initialized() { return .Some(GP_GDIPLUS_NOT_INITIALIZED) }
+    let .Some(font) = st.fonts.lookup(font_h) else { return .None }
+    if out_va == 0u64 || !guest_buf_ok(out_va, 4u64, true) { return .Some(GP_INVALID_PARAMETER) }
+    if !std.f32.is_finite(dpi) || dpi <= 0.0f32 { return .Some(GP_INVALID_PARAMETER) }
+    let em_px = if font.unit == UNIT_WORLD || font.unit == UNIT_PIXEL {
+        font.size
+    } else {
+        font.size * unit_factor(font.unit, dpi)
+    }
+    let h = if font.metrics.em != 0u16 { font_metrics_height(font.metrics, em_px) } else { em_px }
+    if !std.f32.is_finite(h) { return .Some(GP_INVALID_PARAMETER) }
+    let _ = wr_f32(out_va, h)
+    .Some(GP_OK)
+}
+
+pub fn get_font_height_ext(
+    st: GdiplusBState,
+    font_h: u64,
+    graphics: u64,
+    out_va: u64,
+) -> Option<u32> needs { port_guest_mem.GuestMemSys, GdiplusBHost } {
+    if !GdiplusBHost.is_initialized() { return .Some(GP_GDIPLUS_NOT_INITIALIZED) }
+    let .Some(font) = st.fonts.lookup(font_h) else { return .None }
+    if out_va == 0u64 || !guest_buf_ok(out_va, 4u64, true) { return .Some(GP_INVALID_PARAMETER) }
+    let .Some(g) = GdiplusBHost.graphics_get(graphics) else { return .Some(GP_INVALID_PARAMETER) }
+    if g.dc_locked { return .Some(GP_OBJECT_BUSY) }
+    let em = em_in_page_units(font, g)
+    let h = if font.metrics.em != 0u16 { font_metrics_height(font.metrics, em) } else { em }
+    if !std.f32.is_finite(h) { return .Some(GP_INVALID_PARAMETER) }
+    let _ = wr_f32(out_va, h)
+    .Some(GP_OK)
+}
+
+pub fn get_family_from_font_ext(
+    mut st: GdiplusBState,
+    font_h: u64,
+    out_va: u64,
+) -> Option<u32> needs { port_guest_mem.GuestMemSys, GdiplusBHost } {
+    if !GdiplusBHost.is_initialized() { return .Some(GP_GDIPLUS_NOT_INITIALIZED) }
+    let .Some(font) = st.fonts.lookup(font_h) else { return .None }
+    if out_va == 0u64 || !guest_buf_ok(out_va, 8u64, true) { return .Some(GP_INVALID_PARAMETER) }
+    let _ = wr_u64(out_va, 0u64)
+    if st.families.remove(font.family) is .Some(f) {
+        f.clones += 1u64
+        st.families.insert(font.family, move f)
+    }
+    let _ = wr_u64(out_va, font.family)
+    .Some(GP_OK)
+}

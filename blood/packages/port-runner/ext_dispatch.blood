@@ -3812,6 +3812,9 @@ priv fn dispatch_ext_media_input(
         .D3dx(va) => dispatch_ext_d3dx_reentrant(h, ext, target, va, rcx, rdx, r8, r9, rsp, x0, x1, x2, x3, mut cpu)
         .GpuVendor(va) => dispatch_ext_gpu_vendor(h, ext, target, va, rcx, rdx, r8, r9, rsp, x0, x1, x2, x3)
         .Gdiplus(va) => {
+            if w3c_gdiplus_pre_dispatch(va, rcx, rdx, r8, r9, rsp, x0, x1, x2, x3) is .Some(pre_rax) {
+                return .Continue { rax: pre_rax }
+            }
             let st = match std.sync.Shared.with(ext.inner, { ex_h => take_lazy(ex_h.gdiplus) }) {
                 .Ready(s) => {
                     if make_vfs_snapshot(h) is .Some(vfs) {
@@ -3845,11 +3848,17 @@ priv fn dispatch_ext_media_input(
                 }
             }
             match res {
-                .Some(r) => finish_xmm_result(mut cpu, r.rax, r.xmm0, r.returns_xmm0)
+                .Some(r) => {
+                    w3c_gdiplus_post_dispatch(va, r.rax, rcx, rdx, r8, r9)
+                    finish_xmm_result(mut cpu, r.rax, r.xmm0, r.returns_xmm0)
+                }
                 .None => finish_opt_u64(h, target, .None)
             }
         }
         .MediaExtra(va) => {
+            if w3c_usp10_pre_dispatch(va, rcx, rdx, r8, r9, rsp) is .Some(usp_rax) {
+                return .Continue { rax: usp_rax }
+            }
             let st = match std.sync.Shared.with(ext.inner, { ex_h => take_lazy(ex_h.media_extra) }) {
                 .Ready(s) => move s
                 .Init => win32_media_extra.MediaExtraState.new()
@@ -3858,6 +3867,9 @@ priv fn dispatch_ext_media_input(
             let args = win32_media_extra.Win64Args.from_regs(rcx, rdx, r8, r9, rsp)
             let res = win32_media_extra.dispatch_va(mut st, va, args)
             put_ext_lazy_with(ext, move st) { ex_h, sg_h => put_lazy_staged(ex_h.media_extra, sg_h) }
+            if res is .Some(rax) {
+                w3c_usp10_post_dispatch(va, rax, rsp)
+            }
             finish_opt_u64(h, target, res)
         }
         .Input(va) => {

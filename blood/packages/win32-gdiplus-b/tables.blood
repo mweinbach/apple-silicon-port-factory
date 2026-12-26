@@ -301,9 +301,17 @@ pub fn export_id_from_va(base: u64, stride: u64, va: u64) -> Option<u32> {
     if idx < EXPORT_COUNT { .Some(idx.to_u32()) } else { .None }
 }
 
-/// True iff `va` lies on an aligned slot inside `[DISPATCH_BASE, DISPATCH_END)`.
+/// Internal unlocked dispatch range inside slot `0x31` reserved for
+/// `win32-shard-gdi-d2d` pre/post GDI+ and `usp10` routing (`DISPATCH_END`
+/// remains unchanged for the 117 public exports).
+pub const W3C_INTERNAL_BASE: u64 = 0xFFFF_4000_3101_0000u64
+pub const W3C_INTERNAL_END: u64 = 0xFFFF_4000_3104_0000u64
+
+/// True iff `va` lies on an aligned slot inside `[DISPATCH_BASE, DISPATCH_END)`
+/// or the internal `[W3C_INTERNAL_BASE, W3C_INTERNAL_END)` routing range.
 pub fn is_dispatch_va(va: u64) -> bool {
-    export_id_from_va(DISPATCH_BASE, DISPATCH_STRIDE, va).is_some()
+    if export_id_from_va(DISPATCH_BASE, DISPATCH_STRIDE, va).is_some() { return true }
+    va >= W3C_INTERNAL_BASE && va < W3C_INTERNAL_END && ((va - W3C_INTERNAL_BASE) % DISPATCH_STRIDE) == 0u64
 }
 
 priv fn has_direct_concrete_name(reg: win32_abi_core.DllRegistry, name: str) -> bool {

@@ -1,0 +1,1047 @@
+// SPDX-License-Identifier: LGPL-2.1-or-later
+// Derived from crates/win32-rt/src/misc/usp10.rs and usp10/opentype.rs
+// (adapted from Wine 11.23/12.0-rc2 dlls/usp10/ and
+// dlls/gdi32/uniscribe/{usp10,shape,opentype}.c).
+// Copyright 2005 Steven Edwards for CodeWeavers, 2006 Hans Leidekker,
+// 2010, 2012 CodeWeavers, Aric Stewart, and the Wine project authors.
+
+/// Uniscribe glyph mapping, shaping, OpenType `GSUB`/`GPOS` range layout
+/// (Single/Multiple/Alternate/Ligature, Single/Pair/MarkBase/MarkLig/MarkMark),
+/// and placement (`ScriptGetCMap`, `ScriptShape`, `ScriptShapeOpenType`,
+/// `ScriptPlace`, `ScriptPlaceOpenType`).
+namespace win32_t3_text_ui_1
+
+priv const SGCM_RTL: u32 = 0x0000_0001u32
+priv const SCRIPT_ARABIC_NUMERIC: u16 = 7u16
+priv const SCRIPT_PERSIAN: u16 = 10u16
+
+priv const SCRIPT_JUSTIFY_NONE: u16 = 0u16
+priv const SCRIPT_JUSTIFY_ARABIC_KASHIDA: u16 = 8u16
+priv const SCRIPT_JUSTIFY_ARABIC_ALEF: u16 = 9u16
+priv const SCRIPT_JUSTIFY_ARABIC_HA: u16 = 10u16
+priv const SCRIPT_JUSTIFY_ARABIC_RA: u16 = 11u16
+priv const SCRIPT_JUSTIFY_ARABIC_BA: u16 = 12u16
+priv const SCRIPT_JUSTIFY_ARABIC_BARA: u16 = 13u16
+
+priv fn usp_arg(rcx: u64, rdx: u64, r8: u64, r9: u64, rsp: u64, idx: u64) -> u64 needs { port_guest_mem.GuestMemSys } {
+    match idx {
+        0u64 => rcx
+        1u64 => rdx
+        2u64 => r8
+        3u64 => r9
+        _ => port_guest_mem.GuestMemSys.rd_u64(rsp + 0x20u64 + (idx - 4u64) * 8u64)
+    }
+}
+
+priv fn usp_is_combining_mark(ch: u32) -> bool {
+    (ch >= 0x0300u32 && ch <= 0x036Fu32)
+        || (ch >= 0x0483u32 && ch <= 0x0489u32)
+        || (ch >= 0x0591u32 && ch <= 0x05BDu32)
+        || ch == 0x05BFu32 || ch == 0x05C1u32 || ch == 0x05C2u32
+        || ch == 0x05C4u32 || ch == 0x05C5u32 || ch == 0x05C7u32
+        || (ch >= 0x0610u32 && ch <= 0x061Au32)
+        || (ch >= 0x064Bu32 && ch <= 0x065Fu32)
+        || ch == 0x0670u32
+        || (ch >= 0x06D6u32 && ch <= 0x06EDu32)
+        || (ch >= 0x0900u32 && ch <= 0x0903u32)
+        || (ch >= 0x093Au32 && ch <= 0x094Fu32)
+        || (ch >= 0x0951u32 && ch <= 0x0957u32)
+        || ch == 0x0E31u32
+        || (ch >= 0x0E34u32 && ch <= 0x0E3Au32)
+        || (ch >= 0x0E47u32 && ch <= 0x0E4Eu32)
+        || (ch >= 0x1DC0u32 && ch <= 0x1DFFu32)
+        || (ch >= 0x20D0u32 && ch <= 0x20FFu32)
+        || (ch >= 0xFE20u32 && ch <= 0xFE2Fu32)
+}
+
+priv fn usp_is_zero_width(ch: u16) -> bool {
+    ch <= 0x0008u16 || ch == 0x000Bu16 || ch == 0x000Cu16
+        || (ch >= 0x000Eu16 && ch <= 0x001Fu16)
+        || ch == 0x00ADu16
+        || (ch >= 0x200Bu16 && ch <= 0x200Fu16)
+        || (ch >= 0x202Au16 && ch <= 0x202Eu16)
+        || (ch >= 0x2060u16 && ch <= 0x206Fu16)
+        || ch == 0xFEFFu16
+        || usp_is_combining_mark(ch.to_u32())
+}
+
+priv fn usp_mirror_char(ch: u16) -> u16 {
+    match ch {
+        0x0028u16 => 0x0029u16
+        0x0029u16 => 0x0028u16
+        0x003Cu16 => 0x003Eu16
+        0x003Eu16 => 0x003Cu16
+        0x005Bu16 => 0x005Du16
+        0x005Du16 => 0x005Bu16
+        0x007Bu16 => 0x007Du16
+        0x007Du16 => 0x007Bu16
+        0x00ABu16 => 0x00BBu16
+        0x00BBu16 => 0x00ABu16
+        0x2039u16 => 0x203Au16
+        0x203Au16 => 0x2039u16
+        _ => ch
+    }
+}
+
+priv fn usp_arabic_forms(ch: u16) -> Option<(u16, u16, u16, u16)> {
+    // 0 in init/med means no form.
+    match ch {
+        0x0621u16 => .Some((0xFE80u16, 0xFE80u16, 0u16, 0u16))
+        0x0622u16 => .Some((0xFE81u16, 0xFE82u16, 0u16, 0u16))
+        0x0623u16 => .Some((0xFE83u16, 0xFE84u16, 0u16, 0u16))
+        0x0624u16 => .Some((0xFE85u16, 0xFE86u16, 0u16, 0u16))
+        0x0625u16 => .Some((0xFE87u16, 0xFE88u16, 0u16, 0u16))
+        0x0626u16 => .Some((0xFE89u16, 0xFE8Au16, 0xFE8Bu16, 0xFE8Cu16))
+        0x0627u16 => .Some((0xFE8Du16, 0xFE8Eu16, 0u16, 0u16))
+        0x0628u16 => .Some((0xFE8Fu16, 0xFE90u16, 0xFE91u16, 0xFE92u16))
+        0x0629u16 => .Some((0xFE93u16, 0xFE94u16, 0u16, 0u16))
+        0x062Au16 => .Some((0xFE95u16, 0xFE96u16, 0xFE97u16, 0xFE98u16))
+        0x062Bu16 => .Some((0xFE99u16, 0xFE9Au16, 0xFE9Bu16, 0xFE9Cu16))
+        0x062Cu16 => .Some((0xFE9Du16, 0xFE9Eu16, 0xFE9Fu16, 0xFEA0u16))
+        0x062Du16 => .Some((0xFEA1u16, 0xFEA2u16, 0xFEA3u16, 0xFEA4u16))
+        0x062Eu16 => .Some((0xFEA5u16, 0xFEA6u16, 0xFEA7u16, 0xFEA8u16))
+        0x062Fu16 => .Some((0xFEA9u16, 0xFEAAu16, 0u16, 0u16))
+        0x0630u16 => .Some((0xFEABu16, 0xFEACu16, 0u16, 0u16))
+        0x0631u16 => .Some((0xFEADu16, 0xFEAEu16, 0u16, 0u16))
+        0x0632u16 => .Some((0xFEAFu16, 0xFEB0u16, 0u16, 0u16))
+        0x0633u16 => .Some((0xFEB1u16, 0xFEB2u16, 0xFEB3u16, 0xFEB4u16))
+        0x0634u16 => .Some((0xFEB5u16, 0xFEB6u16, 0xFEB7u16, 0xFEB8u16))
+        0x0635u16 => .Some((0xFEB9u16, 0xFEBAu16, 0xFEBBu16, 0xFEBCu16))
+        0x0636u16 => .Some((0xFEBDu16, 0xFEBEu16, 0xFEBFu16, 0xFEC0u16))
+        0x0637u16 => .Some((0xFEC1u16, 0xFEC2u16, 0xFEC3u16, 0xFEC4u16))
+        0x0638u16 => .Some((0xFEC5u16, 0xFEC6u16, 0xFEC7u16, 0xFEC8u16))
+        0x0639u16 => .Some((0xFEC9u16, 0xFECAu16, 0xFECBu16, 0xFECCu16))
+        0x063Au16 => .Some((0xFECDu16, 0xFECEu16, 0xFECFu16, 0xFED0u16))
+        0x0641u16 => .Some((0xFED1u16, 0xFED2u16, 0xFED3u16, 0xFED4u16))
+        0x0642u16 => .Some((0xFED5u16, 0xFED6u16, 0xFED7u16, 0xFED8u16))
+        0x0643u16 => .Some((0xFED9u16, 0xFEDAu16, 0xFEDBu16, 0xFEDCu16))
+        0x0644u16 => .Some((0xFEDDu16, 0xFEDEu16, 0xFEDFu16, 0xFEE0u16))
+        0x0645u16 => .Some((0xFEE1u16, 0xFEE2u16, 0xFEE3u16, 0xFEE4u16))
+        0x0646u16 => .Some((0xFEE5u16, 0xFEE6u16, 0xFEE7u16, 0xFEE8u16))
+        0x0647u16 => .Some((0xFEE9u16, 0xFEEAu16, 0xFEEBu16, 0xFEECu16))
+        0x0648u16 => .Some((0xFEEDu16, 0xFEEEu16, 0u16, 0u16))
+        0x0649u16 => .Some((0xFEEFu16, 0xFEF0u16, 0u16, 0u16))
+        0x064Au16 => .Some((0xFEF1u16, 0xFEF2u16, 0xFEF3u16, 0xFEF4u16))
+        _ => .None
+    }
+}
+
+priv fn usp_arabic_joins_left(ch: u16) -> bool {
+    if ch == 0x0640u16 || ch == 0x200Du16 { return true }
+    if usp_arabic_forms(ch) is .Some(f) { f.2 != 0u16 } else { false }
+}
+
+priv fn usp_arabic_joins_right(ch: u16) -> bool {
+    ch == 0x0640u16 || ch == 0x200Du16 || (ch != 0x0621u16 && usp_arabic_forms(ch).is_some())
+}
+
+priv fn usp_arabic_shape_code(chars: [u16], i: u64, ch: u16, before: bool, after: bool) -> u16 {
+    let .Some((iso, fin, init, med)) = usp_arabic_forms(ch) else { return ch }
+    let prev = before
+    let p = i
+    while p > 0u64 {
+        p -= 1u64
+        if !usp_is_combining_mark(chars[p].to_u32()) {
+            prev = usp_arabic_joins_left(chars[p])
+            break
+        }
+    }
+    let next = after
+    for q in (i + 1u64)..chars.len() {
+        if !usp_is_combining_mark(chars[q].to_u32()) {
+            next = usp_arabic_joins_right(chars[q])
+            break
+        }
+    }
+    if prev && next {
+        if med != 0u16 { med } else { fin }
+    } else if prev {
+        fin
+    } else if next {
+        if init != 0u16 { init } else { iso }
+    } else {
+        iso
+    }
+}
+
+priv fn usp_arabic_just(ch: u16, shaped: u16) -> u16 {
+    if ch == 0x0640u16 { return SCRIPT_JUSTIFY_ARABIC_KASHIDA }
+    let .Some((iso, fin, init, med)) = usp_arabic_forms(ch) else { return SCRIPT_JUSTIFY_NONE }
+    if shaped == iso { return SCRIPT_JUSTIFY_NONE }
+    if ch == 0x0633u16 {
+        if init != 0u16 && shaped == init { return SCRIPT_JUSTIFY_ARABIC_SEEN }
+        if med != 0u16 && shaped == med { return SCRIPT_JUSTIFY_ARABIC_SEEN_M }
+    }
+    if shaped == fin {
+        return match ch {
+            0x0622u16 | 0x0623u16 | 0x0625u16 | 0x0627u16 => SCRIPT_JUSTIFY_ARABIC_ALEF
+            0x0647u16 => SCRIPT_JUSTIFY_ARABIC_HA
+            0x0631u16 => SCRIPT_JUSTIFY_ARABIC_RA
+            0x0628u16 => SCRIPT_JUSTIFY_ARABIC_BA
+            _ => SCRIPT_JUSTIFY_NONE
+        }
+    }
+    if med != 0u16 && shaped == med { SCRIPT_JUSTIFY_ARABIC_NORMAL } else { SCRIPT_JUSTIFY_NONE }
+}
+
+priv fn usp_needs_char_justify(script: u16) -> bool {
+    script == 32u16 || script == 33u16 || script == 34u16 || script == 35u16
+}
+
+priv fn usp_vis_new(just: u16, cluster_start: bool, diacritic: bool, zw: bool) -> u16 {
+    (just & 0x000Fu16)
+        | (if cluster_start { 1u16 << 4u16 } else { 0u16 })
+        | (if diacritic { 1u16 << 5u16 } else { 0u16 })
+        | (if zw { 1u16 << 6u16 } else { 0u16 })
+}
+
+priv fn usp_cmap_key(chars: [u16], i: u64) -> (u32, u64) {
+    let first = chars[i]
+    if first >= 0xD800u16 && first <= 0xDBFFu16 && i + 1u64 < chars.len() {
+        let second = chars[i + 1u64]
+        if second >= 0xDC00u16 && second <= 0xDFFFu16 {
+            return ((first.to_u32() << 16u32) | second.to_u32(), 2u64)
+        }
+    }
+    (first.to_u32(), 1u64)
+}
+
+priv fn usp_cache_map_chars(
+    mut st: Win32T3TextUi1State,
+    handle: u64,
+    hdc: u64,
+    chars: [u16],
+) -> (Vec<u16>, bool, i32) needs { Win32T3TextUi1Host } {
+    let n = chars.len()
+    let out: Vec<u16> = Vec.with_capacity(n)
+    for _ in 0u64..n { out.push(0u16) }
+    let missing = false
+    let i = 0u64
+    let .Some(cache) = st.usp_caches.remove(handle) else { return ([], false, E_INVALIDARG) }
+    while i < n {
+        let (code, len) = usp_cmap_key(chars, i)
+        if cache.cmap.lookup(code) is .Some(g) {
+            out[i] = g
+            if g == 0u16 { missing = true }
+            i += len
+        } else {
+            break
+        }
+    }
+    if i != n {
+        if hdc == 0u64 {
+            st.usp_caches.insert(handle, move cache)
+            return ([], false, E_PENDING)
+        }
+        let .Some(gs) = Win32T3TextUi1Host.gdi_get_glyph_indices(hdc, chars[i..n], 1u32) else {
+            st.usp_caches.insert(handle, move cache)
+            return ([], false, E_FAIL)
+        }
+        if gs.len() != n - i {
+            st.usp_caches.insert(handle, move cache)
+            return ([], false, E_FAIL)
+        }
+        for k in 0u64..gs.len() { out[i + k] = gs[k] }
+        while i < n {
+            let (code, len) = usp_cmap_key(chars, i)
+            if out[i] == std.u16.MAX {
+                out[i] = 0u16
+                missing = true
+            }
+            if len == 2u64 { out[i + 1u64] = 0u16 }
+            cache.cmap.insert(code, out[i])
+            i += len
+        }
+    }
+    st.usp_caches.insert(handle, move cache)
+    (move out, missing, S_OK)
+}
+
+priv fn usp_cache_glyph_abc(
+    mut st: Win32T3TextUi1State,
+    handle: u64,
+    hdc: u64,
+    glyphs: [u16],
+) -> (Vec<Abc>, i32) needs { Win32T3TextUi1Host } {
+    let n = glyphs.len()
+    let widths: Vec<Abc> = Vec.with_capacity(n)
+    let .Some(cache) = st.usp_caches.remove(handle) else { return ([], E_INVALIDARG) }
+    for i in 0u64..n {
+        if cache.abc_widths.lookup(glyphs[i]) is .Some(w) {
+            widths.push(w)
+        } else {
+            break
+        }
+    }
+    let first = widths.len()
+    if first != n {
+        if hdc == 0u64 {
+            st.usp_caches.insert(handle, move cache)
+            return ([], E_PENDING)
+        }
+        let .Some(got) = Win32T3TextUi1Host.gdi_get_char_abc_widths_i(hdc, glyphs[first..n]) else {
+            st.usp_caches.insert(handle, move cache)
+            return ([], E_FAIL)
+        }
+        if got.len() != n - first {
+            st.usp_caches.insert(handle, move cache)
+            return ([], E_FAIL)
+        }
+        for k in 0u64..got.len() {
+            cache.abc_widths.insert(glyphs[first + k], got[k])
+            widths.push(got[k])
+        }
+    }
+    st.usp_caches.insert(handle, move cache)
+    (move widths, S_OK)
+}
+
+priv fn usp_fallback_advance(ave_in: i32, ch: u16) -> i32 {
+    if usp_is_zero_width(ch) { return 0i32 }
+    let ave = max_i32(ave_in, 4i32)
+    match ch {
+        0x0020u16 | 0x0021u16 | 0x0027u16 | 0x002Cu16 | 0x002Eu16
+        | 0x003Au16 | 0x003Bu16 | 0x0049u16 | 0x0069u16 | 0x006Cu16 | 0x007Cu16 => max_i32(ave * 2i32 / 3i32, 3i32)
+        0x004Du16 | 0x0057u16 | 0x006Du16 | 0x0077u16 => ave + max_i32(ave / 3i32, 1i32)
+        _ => ave
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Core shaping (`shape_chars_core` / `shape_for_font`)
+// ---------------------------------------------------------------------------
+
+priv fn usp_shape_chars_core(
+    chars: [u16],
+    word0: u16,
+    state: u16,
+) -> (Vec<u16>, Vec<u16>, Vec<u16>) {
+    let n = chars.len()
+    let script = sa_script(word0)
+    let rtl = sa_f_rtl(word0) && !sa_f_logical_order(word0)
+    let no_gi = sa_f_no_glyph_index(word0)
+    let inhibit_mirror = (state & 0x0040u16) != 0u16
+    let sub_digits = (state & 0x0100u16) != 0u16
+    let arabic_num_ctx = (state & 0x0800u16) != 0u16
+    let glyphs: Vec<u16> = Vec.with_capacity(n)
+    let vis: Vec<u16> = Vec.with_capacity(n)
+    let log_clust: Vec<u16> = Vec.with_capacity(n)
+    for _ in 0u64..n { log_clust.push(0u16) }
+    for i in 0u64..n {
+        let orig = chars[i]
+        let ch = orig
+        if sub_digits && ch >= 0x0030u16 && ch <= 0x0039u16 {
+            if arabic_num_ctx || script == SCRIPT_ARABIC_NUMERIC {
+                ch = 0x0660u16 + (ch - 0x0030u16)
+            } else if script == SCRIPT_PERSIAN {
+                ch = 0x06F0u16 + (ch - 0x0030u16)
+            }
+        }
+        if rtl && !inhibit_mirror { ch = usp_mirror_char(ch) }
+        if script == SCRIPT_ARABIC && !no_gi {
+            ch = usp_arabic_shape_code(chars, i, ch, (word0 & 0x1000u16) != 0u16, (word0 & 0x2000u16) != 0u16)
+        }
+        let comb = usp_is_combining_mark(orig.to_u32())
+        let zw = usp_is_zero_width(orig)
+        let just = if orig == 0x0020u16 {
+            if script == SCRIPT_ARABIC { SCRIPT_JUSTIFY_ARABIC_BLANK } else { SCRIPT_JUSTIFY_BLANK }
+        } else if script == SCRIPT_ARABIC && !comb {
+            let form = if no_gi {
+                usp_arabic_shape_code(chars, i, ch, (word0 & 0x1000u16) != 0u16, (word0 & 0x2000u16) != 0u16)
+            } else { ch }
+            usp_arabic_just(orig, form)
+        } else if usp_needs_char_justify(script) && !comb {
+            SCRIPT_JUSTIFY_CHARACTER
+        } else {
+            SCRIPT_JUSTIFY_NONE
+        }
+        let gi = glyphs.len().to_u16()
+        log_clust[i] = if comb && i > 0u64 { log_clust[i - 1u64] } else { gi }
+        glyphs.push(ch)
+        vis.push(usp_vis_new(just, !comb, comb, zw))
+    }
+    if rtl && n > 0u64 {
+        let lo = 0u64
+        let hi = n - 1u64
+        while lo < hi {
+            let tg = glyphs[lo]; glyphs[lo] = glyphs[hi]; glyphs[hi] = tg
+            let tv = vis[lo]; vis[lo] = vis[hi]; vis[hi] = tv
+            lo += 1u64
+            hi -= 1u64
+        }
+        let start = 0u64
+        while start < n {
+            let end = start + 1u64
+            while end < n && log_clust[end] == log_clust[start] { end += 1u64 }
+            let mapped = (n - end).to_u16()
+            for k in start..end { log_clust[k] = mapped }
+            start = end
+        }
+    }
+    (move glyphs, move log_clust, move vis)
+}
+
+priv fn usp_shape_for_font(
+    mut st: Win32T3TextUi1State,
+    handle: u64,
+    hdc: u64,
+    chars: [u16],
+    mut word0: u16,
+    state: u16,
+) -> (Vec<u16>, Vec<u16>, Vec<u16>, i32) needs { Win32T3TextUi1Host } {
+    let (codes, clusters, vis) = usp_shape_chars_core(chars, word0, state)
+    let rtl = sa_f_rtl(word0) && !sa_f_logical_order(word0)
+    let n = chars.len()
+    for i in 1u64..n {
+        if chars[i - 1u64] >= 0xD800u16 && chars[i - 1u64] <= 0xDBFFu16
+            && chars[i] >= 0xDC00u16 && chars[i] <= 0xDFFFu16
+        {
+            let first = if rtl { n - i - 1u64 } else { i - 1u64 }
+            if rtl {
+                let tc = codes[first]; codes[first] = codes[first + 1u64]; codes[first + 1u64] = tc
+                let tv = vis[first]; vis[first] = vis[first + 1u64]; vis[first + 1u64] = tv
+            }
+            let end = i + 1u64
+            while end < n && usp_is_combining_mark(chars[end].to_u32()) { end += 1u64 }
+            let cs = if rtl { (n - end).to_u16() } else { first.to_u16() }
+            for k in (i - 1u64)..end { clusters[k] = cs }
+            vis[first + 1u64] = usp_vis_new(SCRIPT_JUSTIFY_NONE, false, false, true)
+        }
+    }
+    let indexed = match st.usp_caches.get_view(handle) {
+        .Some(c) => c.indexed
+        .None => return ([], [], [], E_INVALIDARG)
+    }
+    if !indexed || sa_f_no_glyph_index(word0) {
+        word0 = word0 | 0x8000u16
+        return (move codes, move clusters, move vis, S_OK)
+    }
+    let (glyphs, _, hr) = usp_cache_map_chars(mut st, handle, hdc, codes.view_of())
+    if hr != S_OK { return ([], [], [], hr) }
+    let has_surr = false
+    for i in 0u64..codes.len() {
+        if codes[i] >= 0xD800u16 && codes[i] <= 0xDBFFu16 { has_surr = true; break }
+    }
+    if has_surr {
+        let out_g: Vec<u16> = Vec.with_capacity(codes.len())
+        let out_v: Vec<u16> = Vec.with_capacity(codes.len())
+        let imap: Vec<u16> = Vec.with_capacity(codes.len())
+        let r = 0u64
+        while r < codes.len() {
+            let paired = codes[r] >= 0xD800u16 && codes[r] <= 0xDBFFu16
+                && r + 1u64 < codes.len() && codes[r + 1u64] >= 0xDC00u16 && codes[r + 1u64] <= 0xDFFFu16
+            let wi = out_g.len().to_u16()
+            out_g.push(glyphs[r])
+            out_v.push(vis[r])
+            imap.push(wi)
+            if paired { imap.push(wi); r += 2u64 } else { r += 1u64 }
+        }
+        for i in 0u64..clusters.len() { clusters[i] = imap[clusters[i].to_u64()] }
+        return (move out_g, move clusters, move out_v, S_OK)
+    }
+    (move glyphs, move clusters, move vis, S_OK)
+}
+
+// ---------------------------------------------------------------------------
+// OpenType feature ranges + GSUB/GPOS range evaluation
+// ---------------------------------------------------------------------------
+
+priv struct OtFeatureRange {
+    end: u64
+    records: Vec<(u32, u64)>
+}
+
+priv struct OtFeatures {
+    script: u32
+    language: u32
+    ranges: Vec<OtFeatureRange>
+}
+
+priv fn ot_features_active(f: OtFeatures) -> bool {
+    for i in 0u64..f.ranges.len() {
+        if !f.ranges[i].records.is_empty() { return true }
+    }
+    false
+}
+
+priv fn ot_features_read(
+    script: u32,
+    language: u32,
+    lengths_va: u64,
+    props_va: u64,
+    count_i: i32,
+    chars: u64,
+) -> (Option<OtFeatures>, i32) needs { port_guest_mem.GuestMemSys, Win32T3TextUi1Host } {
+    if count_i < 0i32 || count_i.to_u64() > chars { return (.None, E_INVALIDARG) }
+    let count = count_i.to_u64()
+    if !guest_buffer(lengths_va, count, 4u64, false) || !guest_buffer(props_va, count, 8u64, false) {
+        return (.None, E_INVALIDARG)
+    }
+    let ranges: Vec<OtFeatureRange> = Vec.with_capacity(count)
+    let end = 0u64
+    let avail: u64 = 1u64 << 20u64
+    for i in 0u64..count {
+        let len_i = port_guest_mem.GuestMemSys.rd_u32(lengths_va + i * 4u64).cast_signed()
+        if len_i <= 0i32 || len_i.to_u64() > chars - end { return (.None, E_INVALIDARG) }
+        end += len_i.to_u64()
+        let p = port_guest_mem.GuestMemSys.rd_u64(props_va + i * 8u64)
+        let recs: Vec<(u32, u64)> = []
+        if p != 0u64 {
+            if !guest_buffer(p, 12u64, 1u64, false) { return (.None, E_INVALIDARG) }
+            let start_va = port_guest_mem.GuestMemSys.rd_u64(p)
+            let n_i = port_guest_mem.GuestMemSys.rd_u32(p + 8u64).cast_signed()
+            if n_i < 0i32 || n_i.to_u64() > 65535u64 { return (.None, E_INVALIDARG) }
+            let n = n_i.to_u64()
+            if !guest_buffer(start_va, n, 8u64, false) { return (.None, E_INVALIDARG) }
+            if n > avail { return (.None, E_OUTOFMEMORY) }
+            avail -= n
+            let seen: Set<u32> = Set.new()
+            let j = n
+            while j > 0u64 {
+                j -= 1u64
+                let tag = port_guest_mem.GuestMemSys.rd_u32(start_va + j * 8u64)
+                let val = port_guest_mem.GuestMemSys.rd_u32(start_va + j * 8u64 + 4u64)
+                if val > 0x7FFF_FFFFu32 { return (.None, E_INVALIDARG) }
+                if seen.insert(tag) && val != 0u32 {
+                    recs.push((tag, val.to_u64()))
+                }
+            }
+            if recs.len() > 1u64 {
+                let lo = 0u64
+                let hi = recs.len() - 1u64
+                while lo < hi {
+                    let t = recs[lo]; recs[lo] = recs[hi]; recs[hi] = t
+                    lo += 1u64; hi -= 1u64
+                }
+            }
+        }
+        ranges.push(OtFeatureRange { end, records: move recs })
+    }
+    if count > 0u64 && end != chars { return (.None, E_INVALIDARG) }
+    (.Some(OtFeatures { script, language, ranges: move ranges }), S_OK)
+}
+
+priv fn ot_features_spans(
+    f: OtFeatures,
+    clusters: [u16],
+    glyphs: u64,
+    rtl: bool,
+) -> (Vec<(u64, u64)>, i32) {
+    if f.ranges.is_empty() || f.ranges[f.ranges.len() - 1u64].end != clusters.len() {
+        return ([], E_INVALIDARG)
+    }
+    let prev = 0u64
+    for i in 0u64..clusters.len() {
+        let c = clusters[i].to_u64()
+        if c >= glyphs { return ([], E_INVALIDARG) }
+        let idx = if rtl { glyphs - 1u64 - c } else { c }
+        if idx < prev { return ([], E_NOTIMPL) }
+        prev = idx
+    }
+    let spans: Vec<(u64, u64)> = Vec.with_capacity(f.ranges.len())
+    let start = 0u64
+    let next = 0u64
+    for ri in 0u64..f.ranges.len() {
+        next = max_u64(next, f.ranges[ri].end)
+        while next < clusters.len() && clusters[next] == clusters[next - 1u64] { next += 1u64 }
+        let end = if next == clusters.len() {
+            glyphs
+        } else if rtl {
+            glyphs - clusters[next - 1u64].to_u64()
+        } else {
+            clusters[next].to_u64()
+        }
+        spans.push((start, end))
+        start = end
+    }
+    (move spans, S_OK)
+}
+
+priv fn ot_resolve_tags(buf: [u8], f: OtFeatures) -> (u32, u32, i32) {
+    let .Some(sc_off) = ot_scripts(buf) else { return (0u32, 0u32, E_FAIL) }
+    let (sc_hit, sc_ok) = ot_tagged(buf, sc_off, 0u64, f.script)
+    if !sc_ok { return (0u32, 0u32, E_FAIL) }
+    let script = if sc_hit.is_some() { f.script } else { ot_tag(0x44u8, 0x46u8, 0x4Cu8, 0x54u8) }
+    let (lg_hit, lg_ok) = ot_language(buf, script, f.language)
+    if !lg_ok { return (0u32, 0u32, E_FAIL) }
+    let language = if lg_hit.is_some() { f.language } else { ot_default_lang() }
+    (script, language, S_OK)
+}
+
+@derive(Copy, Default)
+priv struct GsubItem {
+    glyph: u16 = 0u16
+    vis: u16 = 0u16
+    orig_count: u64 = 1u64
+}
+
+priv fn ot_value_record(buf: [u8], parent: u64, vf: u16, at_in: u64, ppem: i32, em: u16) -> ([i32; 3], i32) {
+    let zero: [i32; 3] = [0i32, 0i32, 0i32]
+    if (vf & 0xFF00u16) != 0u16 { return (zero, E_FAIL) }
+    let at = at_in
+    let res: [i32; 3] = [0i32, 0i32, 0i32]
+    for bit in 0u64..8u64 {
+        if (vf & (1u16 << bit.to_u16())) == 0u16 { continue }
+        let .Some(raw) = ot_word(buf, parent, at) else { return (zero, E_FAIL) }
+        at += 2u64
+        if raw == 0u16 { continue }
+        let val = if bit < 4u64 {
+            f64_round_half_away_i32(u16_to_i32_sext(raw).to_f64() * ppem.to_f64() / em.to_f64())
+        } else {
+            let .Some(dev) = ot_child(buf, parent, raw.to_u64()) else { return (zero, E_FAIL) }
+            let (dv, hr) = ot_device(buf, dev, ppem)
+            if hr != S_OK { return (zero, hr) }
+            dv
+        }
+        let field = bit % 4u64
+        if field == 3u64 {
+            if bit == 3u64 || val != 0i32 { return (zero, E_NOTIMPL) }
+        } else {
+            res[field] = sat_add_i32(res[field], val)
+        }
+    }
+    (res, S_OK)
+}
+
+priv fn ot_anchor(buf: [u8], base: u64, ppem: i32) -> (i32, i32, i32, i32, i32) {
+    let .Some(fmt) = ot_word(buf, base, 0u64) else { return (0, 0, 0, 0, E_FAIL) }
+    let .Some(dxw) = ot_word(buf, base, 2u64) else { return (0, 0, 0, 0, E_FAIL) }
+    let .Some(dyw) = ot_word(buf, base, 4u64) else { return (0, 0, 0, 0, E_FAIL) }
+    let dx = u16_to_i32_sext(dxw)
+    let dy = u16_to_i32_sext(dyw)
+    let ax = 0i32
+    let ay = 0i32
+    if fmt == 1u16 {
+        return (dx, dy, 0, 0, S_OK)
+    }
+    if fmt == 2u16 {
+        if ot_word(buf, base, 6u64).is_none() { return (0, 0, 0, 0, E_FAIL) }
+        return (dx, dy, 0, 0, S_OK)
+    }
+    if fmt == 3u16 {
+        let .Some(xo) = ot_word(buf, base, 6u64) else { return (0, 0, 0, 0, E_FAIL) }
+        let .Some(yo) = ot_word(buf, base, 8u64) else { return (0, 0, 0, 0, E_FAIL) }
+        if xo != 0u16 {
+            let .Some(doff) = ot_child(buf, base, xo.to_u64()) else { return (0, 0, 0, 0, E_FAIL) }
+            let (dv, hr) = ot_device(buf, doff, ppem)
+            if hr != S_OK { return (0, 0, 0, 0, hr) }
+            ax = dv
+        }
+        if yo != 0u16 {
+            let .Some(doff) = ot_child(buf, base, yo.to_u64()) else { return (0, 0, 0, 0, E_FAIL) }
+            let (dv, hr) = ot_device(buf, doff, ppem)
+            if hr != S_OK { return (0, 0, 0, 0, hr) }
+            ay = dv
+        }
+        return (dx, dy, ax, ay, S_OK)
+    }
+    (0, 0, 0, 0, E_FAIL)
+}
+
+priv fn ot_gdef_classes_off(gdef: [u8]) -> Option<u64> {
+    if gdef.is_empty() { return .None }
+    let w = ot_word(gdef, 0u64, 4u64)?
+    if w == 0u16 { .None } else { ot_offset(gdef, 0u64, 4u64) }
+}
+
+// Public Win64 entrypoints
+// ---------------------------------------------------------------------------
+
+pub fn usp_script_get_cmap(
+    mut st: Win32T3TextUi1State,
+    rcx: u64, rdx: u64, r8: u64, r9: u64, rsp: u64,
+) -> i32 needs { port_guest_mem.GuestMemSys, Win32T3TextUi1Host } {
+    let hdc = rcx
+    let psc = rdx
+    let chars_va = r8
+    let c_chars_i = (r9 & 0xFFFF_FFFFu64).to_u32().cast_signed()
+    let dw_flags = (usp_arg(rcx, rdx, r8, r9, rsp, 4u64) & 0xFFFF_FFFFu64).to_u32()
+    let out_va = usp_arg(rcx, rdx, r8, r9, rsp, 5u64)
+    if chars_va == 0u64 || out_va == 0u64 || c_chars_i < 0i32 { return E_INVALIDARG }
+    let c_chars = c_chars_i.to_u64()
+    if !guest_buffer(chars_va, c_chars, 2u64, false) || !guest_buffer(out_va, c_chars, 2u64, true) {
+        return E_INVALIDARG
+    }
+    let (h, hr) = ensure_cache(mut st, hdc, psc)
+    if hr != S_OK { return hr }
+    let result = S_OK
+    let at = 0u64
+    let block: Vec<u16> = Vec.with_capacity(1024u64)
+    while at < c_chars {
+        let n = min_u64(1024u64, c_chars - at)
+        block.clear()
+        for i in 0u64..n {
+            let u = port_guest_mem.GuestMemSys.rd_u16(chars_va + (at + i) * 2u64)
+            block.push(if (dw_flags & SGCM_RTL) != 0u32 { usp_mirror_char(u) } else { u })
+        }
+        if at + n < c_chars && block[n - 1u64] >= 0xD800u16 && block[n - 1u64] <= 0xDBFFu16 {
+            n -= 1u64
+        }
+        let (gs, missing, mhr) = usp_cache_map_chars(mut st, h, hdc, block.view_of()[0u64..n])
+        if mhr != S_OK { return mhr }
+        if missing { result = S_FALSE }
+        for i in 0u64..gs.len() {
+            port_guest_mem.GuestMemSys.wr_u16(out_va + (at + i) * 2u64, gs[i])
+        }
+        at += n
+    }
+    result
+}
+
+pub fn usp_script_shape(
+    mut st: Win32T3TextUi1State,
+    rcx: u64, rdx: u64, r8: u64, r9: u64, rsp: u64,
+) -> i32 needs { port_guest_mem.GuestMemSys, Win32T3TextUi1Host } {
+    let hdc = rcx
+    let psc = rdx
+    let chars_va = r8
+    let c_chars_i = (r9 & 0xFFFF_FFFFu64).to_u32().cast_signed()
+    let c_max_i = (usp_arg(rcx, rdx, r8, r9, rsp, 4u64) & 0xFFFF_FFFFu64).to_u32().cast_signed()
+    let psa = usp_arg(rcx, rdx, r8, r9, rsp, 5u64)
+    let out_g = usp_arg(rcx, rdx, r8, r9, rsp, 6u64)
+    let log_c = usp_arg(rcx, rdx, r8, r9, rsp, 7u64)
+    let psva = usp_arg(rcx, rdx, r8, r9, rsp, 8u64)
+    let pc_g = usp_arg(rcx, rdx, r8, r9, rsp, 9u64)
+    if chars_va == 0u64 || psa == 0u64 || out_g == 0u64 || log_c == 0u64 || psva == 0u64 || pc_g == 0u64
+        || c_chars_i < 0i32 || c_max_i < 0i32
+    {
+        return E_INVALIDARG
+    }
+    if c_chars_i > 65535i32 { return E_OUTOFMEMORY }
+    let c_chars = c_chars_i.to_u64()
+    if !guest_buffer(chars_va, c_chars, 2u64, false) || !guest_buffer(psa, 1u64, 4u64, true)
+        || !guest_buffer(log_c, c_chars, 2u64, true) || !guest_buffer(pc_g, 1u64, 4u64, true)
+    {
+        return E_INVALIDARG
+    }
+    let (h, hr) = ensure_cache(mut st, hdc, psc)
+    if hr != S_OK { return hr }
+    let word0 = port_guest_mem.GuestMemSys.rd_u16(psa)
+    let state = port_guest_mem.GuestMemSys.rd_u16(psa + 2u64)
+    let chars: Vec<u16> = Vec.with_capacity(c_chars)
+    for i in 0u64..c_chars { chars.push(port_guest_mem.GuestMemSys.rd_u16(chars_va + i * 2u64)) }
+    let (glyphs, clust, vis, shr) = usp_shape_for_font(mut st, h, hdc, chars.view_of(), mut word0, state)
+    if shr != S_OK { return shr }
+    if glyphs.len() > c_max_i.to_u64() { return E_OUTOFMEMORY }
+    if !guest_buffer(out_g, glyphs.len(), 2u64, true) || !guest_buffer(psva, glyphs.len(), 2u64, true) {
+        return E_INVALIDARG
+    }
+    port_guest_mem.GuestMemSys.wr_u16(psa, word0)
+    for i in 0u64..glyphs.len() {
+        port_guest_mem.GuestMemSys.wr_u16(out_g + i * 2u64, glyphs[i])
+        port_guest_mem.GuestMemSys.wr_u16(psva + i * 2u64, vis[i])
+    }
+    for i in 0u64..clust.len() { port_guest_mem.GuestMemSys.wr_u16(log_c + i * 2u64, clust[i]) }
+    port_guest_mem.GuestMemSys.wr_u32(pc_g, glyphs.len().to_u32())
+    S_OK
+}
+
+pub fn usp_script_shape_open_type(
+    mut st: Win32T3TextUi1State,
+    rcx: u64, rdx: u64, r8: u64, r9: u64, rsp: u64,
+) -> i32 needs { port_guest_mem.GuestMemSys, Win32T3TextUi1Host } {
+    let hdc = rcx
+    let psc = rdx
+    let psa = r8
+    let tag_script = (r9 & 0xFFFF_FFFFu64).to_u32()
+    let tag_lang = (usp_arg(rcx, rdx, r8, r9, rsp, 4u64) & 0xFFFF_FFFFu64).to_u32()
+    let rc_chars = usp_arg(rcx, rdx, r8, r9, rsp, 5u64)
+    let rp_props = usp_arg(rcx, rdx, r8, r9, rsp, 6u64)
+    let c_ranges = (usp_arg(rcx, rdx, r8, r9, rsp, 7u64) & 0xFFFF_FFFFu64).to_u32().cast_signed()
+    let chars_va = usp_arg(rcx, rdx, r8, r9, rsp, 8u64)
+    let c_chars_i = (usp_arg(rcx, rdx, r8, r9, rsp, 9u64) & 0xFFFF_FFFFu64).to_u32().cast_signed()
+    let c_max_i = (usp_arg(rcx, rdx, r8, r9, rsp, 10u64) & 0xFFFF_FFFFu64).to_u32().cast_signed()
+    let log_c = usp_arg(rcx, rdx, r8, r9, rsp, 11u64)
+    let p_cprops = usp_arg(rcx, rdx, r8, r9, rsp, 12u64)
+    let out_g = usp_arg(rcx, rdx, r8, r9, rsp, 13u64)
+    let out_gp = usp_arg(rcx, rdx, r8, r9, rsp, 14u64)
+    let pc_g = usp_arg(rcx, rdx, r8, r9, rsp, 15u64)
+    if chars_va == 0u64 || log_c == 0u64 || out_g == 0u64 || out_gp == 0u64 || pc_g == 0u64
+        || c_chars_i < 0i32 || c_max_i < 0i32
+    {
+        return E_INVALIDARG
+    }
+    if c_chars_i > 65535i32 { return E_OUTOFMEMORY }
+    let c_chars = c_chars_i.to_u64()
+    if !guest_buffer(chars_va, c_chars, 2u64, false)
+        || (psa != 0u64 && !guest_buffer(psa, 1u64, 4u64, true))
+        || !guest_buffer(log_c, c_chars, 2u64, true)
+        || !guest_buffer(pc_g, 1u64, 4u64, true)
+        || (p_cprops != 0u64 && !guest_buffer(p_cprops, c_chars, 2u64, true))
+    {
+        return E_INVALIDARG
+    }
+    let word0 = if psa != 0u64 { port_guest_mem.GuestMemSys.rd_u16(psa) } else { 0u16 }
+    let state = if psa != 0u64 { port_guest_mem.GuestMemSys.rd_u16(psa + 2u64) } else { 0u16 }
+    let script = if tag_script == 0u32 { script_ot_tag(sa_script(word0)) } else { tag_script }
+    let (feat_opt, fhr) = ot_features_read(script, tag_lang, rc_chars, rp_props, c_ranges, c_chars)
+    if fhr != S_OK { return fhr }
+    let .Some(features) = feat_opt else { return E_INVALIDARG }
+    let (h, hr) = ensure_cache(mut st, hdc, psc)
+    if hr != S_OK { return hr }
+    let chars: Vec<u16> = Vec.with_capacity(c_chars)
+    for i in 0u64..c_chars { chars.push(port_guest_mem.GuestMemSys.rd_u16(chars_va + i * 2u64)) }
+    let (glyphs, clust, vis, shr) = usp_shape_for_font(mut st, h, hdc, chars.view_of(), mut word0, state)
+    if shr != S_OK { return shr }
+    if ot_features_active(features) && !sa_f_no_glyph_index(word0) && (psa == 0u64 || sa_script(word0) != SCRIPT_UNDEFINED) {
+        let lhr = cache_ensure_layout(mut st, h, hdc)
+        if lhr != S_OK { return lhr }
+        let rtl = sa_f_rtl(word0) && !sa_f_logical_order(word0)
+        let .Some(cache) = st.usp_caches.remove(h) else { return E_INVALIDARG }
+        let sub_hr = match cache.layout {
+            .Some(lay) => ot_substitute_ranges(lay, features, mut glyphs, mut clust.view_of_mut(), mut vis, rtl)
+            .None => E_FAIL
+        }
+        st.usp_caches.insert(h, move cache)
+        if sub_hr != S_OK { return sub_hr }
+        if sa_script(word0) == SCRIPT_ARABIC && c_chars > 1u64 {
+            for i in 1u64..c_chars {
+                let c = clust[i]
+                if clust[i - 1u64] == c && (i == 1u64 || clust[i - 2u64] != c)
+                    && (i + 1u64 == c_chars || clust[i + 1u64] != c)
+                    && ((chars[i - 1u64] == 0x0628u16 && chars[i] == 0x0631u16)
+                        || (chars[i - 1u64] == 0x0631u16 && chars[i] == 0x0628u16))
+                {
+                    vis[c.to_u64()] = (vis[c.to_u64()] & 0xFFF0u16) | SCRIPT_JUSTIFY_ARABIC_BARA
+                }
+            }
+        }
+    }
+    if glyphs.len() > c_max_i.to_u64() { return E_OUTOFMEMORY }
+    if !guest_buffer(out_g, glyphs.len(), 2u64, true) || !guest_buffer(out_gp, glyphs.len(), 4u64, true) {
+        return E_INVALIDARG
+    }
+    if psa != 0u64 { port_guest_mem.GuestMemSys.wr_u16(psa, word0) }
+    for i in 0u64..glyphs.len() {
+        port_guest_mem.GuestMemSys.wr_u16(out_g + i * 2u64, glyphs[i])
+        port_guest_mem.GuestMemSys.wr_u16(out_gp + i * 4u64, vis[i])
+        port_guest_mem.GuestMemSys.wr_u16(out_gp + i * 4u64 + 2u64, 0u16)
+    }
+    for i in 0u64..c_chars {
+        let c = clust[i]
+        port_guest_mem.GuestMemSys.wr_u16(log_c + i * 2u64, c)
+        if p_cprops != 0u64 {
+            let alone = !usp_is_combining_mark(chars[i].to_u32())
+                && (i == 0u64 || clust[i - 1u64] != c)
+                && (i + 1u64 == c_chars || clust[i + 1u64] != c)
+            port_guest_mem.GuestMemSys.wr_u16(p_cprops + i * 2u64, if alone { 1u16 } else { 0u16 })
+        }
+    }
+    port_guest_mem.GuestMemSys.wr_u32(pc_g, glyphs.len().to_u32())
+    S_OK
+}
+
+priv fn usp_place_run(
+    mut st: Win32T3TextUi1State,
+    hdc: u64,
+    psc: u64,
+    glyphs: [u16],
+    vis: [u16],
+    word0: u16,
+    pi_adv: u64,
+    p_goff: u64,
+    p_abc: u64,
+    has_adj: bool,
+    adj: [[i32; 3]],
+) -> i32 needs { port_guest_mem.GuestMemSys, Win32T3TextUi1Host } {
+    let ng = glyphs.len()
+    if pi_adv == 0u64 || !guest_buffer(pi_adv, ng, 4u64, true)
+        || (p_goff != 0u64 && !guest_buffer(p_goff, ng, 8u64, true))
+        || (p_abc != 0u64 && !guest_buffer(p_abc, 1u64, 12u64, true))
+    {
+        return E_INVALIDARG
+    }
+    let (h, hr) = ensure_cache(mut st, hdc, psc)
+    if hr != S_OK { return hr }
+    let (indexed, ave) = match st.usp_caches.get_view(h) {
+        .Some(c) => (c.indexed, c.ave_char_width)
+        .None => return E_INVALIDARG
+    }
+    let no_gi = sa_f_no_glyph_index(word0)
+    let reverse = sa_f_rtl(word0) && sa_f_logical_order(word0)
+    let phys_abc: Vec<Abc> = []
+    if indexed && ng > 0u64 {
+        let mapped: Vec<u16> = if no_gi {
+            let (m, _, mhr) = usp_cache_map_chars(mut st, h, hdc, glyphs)
+            if mhr != S_OK { return mhr }
+            move m
+        } else {
+            let v: Vec<u16> = Vec.with_capacity(ng)
+            for i in 0u64..ng { v.push(glyphs[i]) }
+            move v
+        }
+        let (ws, ahr) = usp_cache_glyph_abc(mut st, h, hdc, mapped.view_of())
+        if ahr != S_OK { return ahr }
+        phys_abc = move ws
+    }
+    let pen = 0i64
+    let has_ink = false
+    let ink_l = 0i64
+    let ink_r = 0i64
+    let adv_out: Vec<i32> = Vec.with_capacity(ng)
+    let du_out: Vec<i32> = Vec.with_capacity(ng)
+    let dv_out: Vec<i32> = Vec.with_capacity(ng)
+    for i in 0u64..ng {
+        let va = vis[i]
+        let w = if va_f_zero_width(va) && !va_f_diacritic(va) {
+            Abc.default()
+        } else if indexed {
+            phys_abc[i]
+        } else {
+            let fa = usp_fallback_advance(ave, glyphs[i])
+            Abc { abc_a: 0i32, abc_b: if fa > 0i32 { fa.cast_unsigned() } else { 0u32 }, abc_c: 0i32 }
+        }
+        let (du, dv, extra) = if has_adj { (adj[i][0u64], adj[i][1u64], adj[i][2u64]) } else { (0i32, 0i32, 0i32) }
+        let base_adv = if va_f_zero_width(va) { 0i32 } else { abc_advance(w) }
+        let adv = sat_add_i32(base_adv, extra)
+        if w.abc_b > 0u32 {
+            let origin = if reverse { 0i64 - pen - adv.to_i64() - du.to_i64() } else { pen + du.to_i64() }
+            let left = origin + w.abc_a.to_i64()
+            let right = left + w.abc_b.to_u64().to_i64()
+            if !has_ink {
+                has_ink = true; ink_l = left; ink_r = right
+            } else {
+                if left < ink_l { ink_l = left }
+                if right > ink_r { ink_r = right }
+            }
+        }
+        adv_out.push(adv)
+        du_out.push(du)
+        dv_out.push(dv)
+        pen += adv.to_i64()
+    }
+    if p_abc != 0u64 {
+        let (left, right) = if has_ink {
+            if reverse { (ink_l + pen, ink_r + pen) } else { (ink_l, ink_r) }
+        } else { (0i64, 0i64) }
+        let span = right - left
+        let c_val = pen - right
+        if left < std.i32.MIN.to_i64() || left > std.i32.MAX.to_i64()
+            || span < 0i64 || span > 0xFFFF_FFFFi64
+            || c_val < std.i32.MIN.to_i64() || c_val > std.i32.MAX.to_i64()
+        {
+            return E_FAIL
+        }
+        port_guest_mem.GuestMemSys.wr_u32(p_abc + 0u64, left.to_i32().cast_unsigned())
+        port_guest_mem.GuestMemSys.wr_u32(p_abc + 4u64, span.to_u32())
+        port_guest_mem.GuestMemSys.wr_u32(p_abc + 8u64, c_val.to_i32().cast_unsigned())
+    }
+    for i in 0u64..ng {
+        port_guest_mem.GuestMemSys.wr_u32(pi_adv + i * 4u64, adv_out[i].cast_unsigned())
+        if p_goff != 0u64 {
+            port_guest_mem.GuestMemSys.wr_u32(p_goff + i * 8u64, du_out[i].cast_unsigned())
+            port_guest_mem.GuestMemSys.wr_u32(p_goff + i * 8u64 + 4u64, dv_out[i].cast_unsigned())
+        }
+    }
+    S_OK
+}
+
+pub fn usp_script_place(
+    mut st: Win32T3TextUi1State,
+    rcx: u64, rdx: u64, r8: u64, r9: u64, rsp: u64,
+) -> i32 needs { port_guest_mem.GuestMemSys, Win32T3TextUi1Host } {
+    let hdc = rcx
+    let psc = rdx
+    let glyphs_va = r8
+    let c_glyphs_i = (r9 & 0xFFFF_FFFFu64).to_u32().cast_signed()
+    let psva = usp_arg(rcx, rdx, r8, r9, rsp, 4u64)
+    let psa = usp_arg(rcx, rdx, r8, r9, rsp, 5u64)
+    let pi_adv = usp_arg(rcx, rdx, r8, r9, rsp, 6u64)
+    let p_goff = usp_arg(rcx, rdx, r8, r9, rsp, 7u64)
+    let p_abc = usp_arg(rcx, rdx, r8, r9, rsp, 8u64)
+    if glyphs_va == 0u64 || psva == 0u64 || pi_adv == 0u64 || c_glyphs_i < 0i32 { return E_INVALIDARG }
+    let ng = c_glyphs_i.to_u64()
+    if !guest_buffer(glyphs_va, ng, 2u64, false) || !guest_buffer(psva, ng, 2u64, false)
+        || !guest_buffer(psa, 1u64, 4u64, false)
+    {
+        return E_INVALIDARG
+    }
+    let word0 = port_guest_mem.GuestMemSys.rd_u16(psa)
+    let glyphs: Vec<u16> = Vec.with_capacity(ng)
+    let vis: Vec<u16> = Vec.with_capacity(ng)
+    for i in 0u64..ng {
+        glyphs.push(port_guest_mem.GuestMemSys.rd_u16(glyphs_va + i * 2u64))
+        vis.push(port_guest_mem.GuestMemSys.rd_u16(psva + i * 2u64))
+    }
+    let empty_adj: [[i32; 3]; 0] = []
+    usp_place_run(mut st, hdc, psc, glyphs.view_of(), vis.view_of(), word0, pi_adv, p_goff, p_abc, false, empty_adj)
+}
+
+pub fn usp_script_place_open_type(
+    mut st: Win32T3TextUi1State,
+    rcx: u64, rdx: u64, r8: u64, r9: u64, rsp: u64,
+) -> i32 needs { port_guest_mem.GuestMemSys, Win32T3TextUi1Host } {
+    let hdc = rcx
+    let psc = rdx
+    let psa = r8
+    let tag_script = (r9 & 0xFFFF_FFFFu64).to_u32()
+    let lang = (usp_arg(rcx, rdx, r8, r9, rsp, 4u64) & 0xFFFF_FFFFu64).to_u32()
+    let lengths = usp_arg(rcx, rdx, r8, r9, rsp, 5u64)
+    let props = usp_arg(rcx, rdx, r8, r9, rsp, 6u64)
+    let ranges = (usp_arg(rcx, rdx, r8, r9, rsp, 7u64) & 0xFFFF_FFFFu64).to_u32().cast_signed()
+    let chars_va = usp_arg(rcx, rdx, r8, r9, rsp, 8u64)
+    let clust_va = usp_arg(rcx, rdx, r8, r9, rsp, 9u64)
+    let cprops_va = usp_arg(rcx, rdx, r8, r9, rsp, 10u64)
+    let c_chars_i = (usp_arg(rcx, rdx, r8, r9, rsp, 11u64) & 0xFFFF_FFFFu64).to_u32().cast_signed()
+    let glyphs_va = usp_arg(rcx, rdx, r8, r9, rsp, 12u64)
+    let gprops_va = usp_arg(rcx, rdx, r8, r9, rsp, 13u64)
+    let c_glyphs_i = (usp_arg(rcx, rdx, r8, r9, rsp, 14u64) & 0xFFFF_FFFFu64).to_u32().cast_signed()
+    let pi_adv = usp_arg(rcx, rdx, r8, r9, rsp, 15u64)
+    let p_goff = usp_arg(rcx, rdx, r8, r9, rsp, 16u64)
+    let p_abc = usp_arg(rcx, rdx, r8, r9, rsp, 17u64)
+    if glyphs_va == 0u64 || gprops_va == 0u64 || pi_adv == 0u64 || c_glyphs_i < 0i32 || c_chars_i < 0i32 {
+        return E_INVALIDARG
+    }
+    if c_glyphs_i > 65535i32 || c_chars_i > 65535i32 { return E_OUTOFMEMORY }
+    let ng = c_glyphs_i.to_u64()
+    let nc = c_chars_i.to_u64()
+    if !guest_buffer(glyphs_va, ng, 2u64, false)
+        || !guest_buffer(gprops_va, ng, 4u64, false)
+        || (psa != 0u64 && !guest_buffer(psa, 1u64, 4u64, false))
+        || (ranges != 0i32 && (!guest_buffer(clust_va, nc, 2u64, false)
+            || !guest_buffer(chars_va, nc, 2u64, false)
+            || (cprops_va != 0u64 && !guest_buffer(cprops_va, nc, 2u64, false))))
+    {
+        return E_INVALIDARG
+    }
+    let word0 = if psa != 0u64 { port_guest_mem.GuestMemSys.rd_u16(psa) } else { 0u16 }
+    let script = if tag_script == 0u32 { script_ot_tag(sa_script(word0)) } else { tag_script }
+    let (feat_opt, fhr) = ot_features_read(script, lang, lengths, props, ranges, nc)
+    if fhr != S_OK { return fhr }
+    let .Some(features) = feat_opt else { return E_INVALIDARG }
+    let glyphs: Vec<u16> = Vec.with_capacity(ng)
+    let vis: Vec<u16> = Vec.with_capacity(ng)
+    for i in 0u64..ng {
+        glyphs.push(port_guest_mem.GuestMemSys.rd_u16(glyphs_va + i * 2u64))
+        vis.push(port_guest_mem.GuestMemSys.rd_u16(gprops_va + i * 4u64))
+    }
+    let has_adj = false
+    let adj: Vec<[i32; 3]> = []
+    if ot_features_active(features) && !sa_f_no_glyph_index(word0) && (psa == 0u64 || sa_script(word0) != SCRIPT_UNDEFINED) {
+        let (h, chr) = ensure_cache(mut st, hdc, psc)
+        if chr != S_OK { return chr }
+        let lhr = cache_ensure_layout(mut st, h, hdc)
+        if lhr != S_OK { return lhr }
+        let (widths, whr) = usp_cache_glyph_abc(mut st, h, hdc, glyphs.view_of())
+        if whr != S_OK { return whr }
+        let chars: Vec<u16> = Vec.with_capacity(nc)
+        let clust: Vec<u16> = Vec.with_capacity(nc)
+        for i in 0u64..nc {
+            chars.push(port_guest_mem.GuestMemSys.rd_u16(chars_va + i * 2u64))
+            clust.push(port_guest_mem.GuestMemSys.rd_u16(clust_va + i * 2u64))
+        }
+        let rtl = sa_f_rtl(word0) && !sa_f_logical_order(word0)
+        let reverse = sa_f_rtl(word0) && sa_f_logical_order(word0)
+        let .Some(cache) = st.usp_caches.remove(h) else { return E_INVALIDARG }
+        let ppem = cache.height
+        let (pos_v, phr): (Vec<[i32; 3]>, i32) = match cache.layout {
+            .Some(lay) => ot_position_run(lay, features, glyphs.view_of(), clust.view_of(), vis.view_of(), rtl, ppem, widths.view_of(), chars.view_of(), reverse)
+            .None => ([], E_FAIL)
+        }
+        st.usp_caches.insert(h, move cache)
+        if phr != S_OK { return phr }
+        adj = move pos_v
+        has_adj = true
+    }
+    usp_place_run(mut st, hdc, psc, glyphs.view_of(), vis.view_of(), word0, pi_adv, p_goff, p_abc, has_adj, adj.view_of())
+}

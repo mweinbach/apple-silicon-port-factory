@@ -350,23 +350,11 @@ priv fn gd_gdip_create_bitmap_raw(
     if !pal_entries.is_empty() {
         let (gf, ge) = gd_gdip_read_palette(self_slot, bm)
         if !gd_pal_matches(gf, ge.view_of(), pal_flags, pal_entries) {
-            // `win32_gdiplus` does not export `GdipSetImagePalette`; try once on another slot, else fail honestly.
-            let n = pal_entries.len()
-            let set_ok = if gd_scratch_alloc(8u64 + n * 4u64) is .Some(psc) {
-                port_guest_mem.GuestMemSys.wr_u32(psc.addr, pal_flags)
-                port_guest_mem.GuestMemSys.wr_u32(psc.addr + 4u64, n.to_u32())
-                for i in 0u64..n { port_guest_mem.GuestMemSys.wr_u32(psc.addr + 8u64 + i * 4u64, pal_entries[i]) }
-                let sa: [u64; 2] = [bm, psc.addr]
-                let ok = gd_lo32(gd_call_dll_other(self_slot, GD_GP_DLL, "GdipSetImagePalette", sa) ?? 6u64) == 0u32
-                gd_scratch_free(psc)
-                ok
-            } else {
-                false
-            }
-            if !set_ok {
+            let set_rc = gd_w3c_set_image_palette(bm, pal_flags, pal_entries)
+            if set_rc != 0u32 {
                 let da: [u64; 1] = [bm]
                 let _ = gd_call_dll_other(self_slot, GD_GP_DLL, "GdipDisposeImage", da)
-                return .Err(6u32)
+                return .Err(set_rc)
             }
         }
     }
@@ -392,6 +380,8 @@ priv struct GdGfxRaw {
     quality: i32 = 0i32
     pixel_offset: i32 = 0i32
     text_hint: u32 = 0u32
+    bounds_l: i32 = 0i32
+    bounds_t: i32 = 0i32
     bounds_w: i32 = 0i32
     bounds_h: i32 = 0i32
     has_clip: bool = false
@@ -490,6 +480,18 @@ priv fn gd_gdip_read_graphics_raw(
         } else if g.target_kind == 1u32 && th != 0u64 {
             g.bounds_w = gd_gdi_get_device_caps(th, 8i32)
             g.bounds_h = gd_gdi_get_device_caps(th, 10i32)
+        } else if g.target_kind == 2u32 && th != 0u64 {
+            if gd_w3c_rec_bounds_get_c(gd_lo32(th)) is .Some(rb) {
+                g.bounds_l = rb.left
+                g.bounds_t = rb.top
+                g.bounds_w = rb.right
+                g.bounds_h = rb.bottom
+            } else {
+                g.bounds_l = -0x0040_0000i32
+                g.bounds_t = -0x0040_0000i32
+                g.bounds_w = 0x0040_0000i32
+                g.bounds_h = 0x0040_0000i32
+            }
         }
     }
     .Some(g)
@@ -513,6 +515,26 @@ priv fn gd_gdip_write_graphics_raw(
     cw: f32,
     ch: f32,
 ) -> u32 needs { port_guest_mem.GuestMemSys, port_wave_abi.WaveHostSys } {
+    // Reset world transform and page transform before installing the
+    // already-device-space clip rect so `GdipSetClipRect` does not re-transform it.
+    let rwa: [u64; 1] = [h]
+    let _ = gd_call_dll_other(self_slot, GD_GP_DLL, "GdipResetWorldTransform", rwa)
+    let pua: [u64; 2] = [h, 2u64] // UnitPixel
+    let _ = gd_call_dll_other(self_slot, GD_GP_DLL, "GdipSetPageUnit", pua)
+    let one_b = gd_f32_u64(1.0f32)
+    let p1a: [u64; 2] = [h, one_b]
+    let _ = gd_call_dll_other_xmm(self_slot, GD_GP_DLL, "GdipSetPageScale", p1a, 0x02u32, 0u64, one_b, 0u64, 0u64)
+    if !has_clip {
+        let ra: [u64; 1] = [h]
+        let _ = gd_call_dll_other(self_slot, GD_GP_DLL, "GdipResetClip", ra)
+    } else {
+        let bx = gd_f32_u64(cx)
+        let by = gd_f32_u64(cy)
+        let bw = gd_f32_u64(cw)
+        let bh = gd_f32_u64(ch)
+        let ca: [u64; 6] = [h, bx, by, bw, bh, 0u64]
+        let _ = gd_call_dll_other_xmm(self_slot, GD_GP_DLL, "GdipSetClipRect", ca, 0x0Eu32, 0u64, bx, by, bw)
+    }
     let (mst, hm) = gd_gdip_create_matrix(self_slot, world)
     if mst != 0u32 { return mst }
     let wa: [u64; 2] = [h, hm]
@@ -535,17 +557,6 @@ priv fn gd_gdip_write_graphics_raw(
     for i in 0u64..6u64 {
         let a: [u64; 2] = [h, pairs[i].1]
         let _ = gd_call_dll_other(self_slot, GD_GP_DLL, pairs[i].0, a)
-    }
-    if !has_clip {
-        let ra: [u64; 1] = [h]
-        let _ = gd_call_dll_other(self_slot, GD_GP_DLL, "GdipResetClip", ra)
-    } else {
-        let bx = gd_f32_u64(cx)
-        let by = gd_f32_u64(cy)
-        let bw = gd_f32_u64(cw)
-        let bh = gd_f32_u64(ch)
-        let ca: [u64; 6] = [h, bx, by, bw, bh, 0u64]
-        let _ = gd_call_dll_other_xmm(self_slot, GD_GP_DLL, "GdipSetClipRect", ca, 0x0Eu32, 0u64, bx, by, bw)
     }
     0u32
 }
@@ -707,7 +718,9 @@ priv fn gd_gdip_draw_argb_snapshot(
         gd_f32_u64(src.x), gd_f32_u64(src.y), gd_f32_u64(src.width), gd_f32_u64(src.height),
         2u64, 0u64, 0u64, 0u64,
     ]
+    gd_w3c_bypass_enter()
     let st = gd_lo32(gd_call_dll_other_xmm(self_slot, GD_GP_DLL, "GdipDrawImageRectRect", draw_a, 0x0Cu32, 0u64, 0u64, dx, dy) ?? GD_GP_NOT_IMPL.to_u64())
+    gd_w3c_bypass_leave()
     if have_c {
         let rca: [u64; 2] = [graphics, old_c.to_u64()]
         let _ = gd_call_dll_other(self_slot, GD_GP_DLL, "GdipSetCompositingMode", rca)

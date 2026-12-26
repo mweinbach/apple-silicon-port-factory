@@ -677,20 +677,11 @@ pub fn recording_finish(mut s: GdipCoreState, rid: u32) -> u32 needs { port_gues
     }
 }
 
-/// `GpStatus GdipComment(GpGraphics *graphics, UINT sizeData, GDIPCONST BYTE *data)` (ordinal 63).
-pub fn gdip_comment(
-    mut s: GdipCoreState,
-    graphics: u64,
-    size: u32,
-    bytes_va: u64,
-) -> u32 needs { port_guest_mem.GuestMemSys, GdiplusCoreHost } {
-    if !GdiplusCoreHost.is_initialized() { return STATUS_GDIPLUS_NOT_INITIALIZED }
-    let .Some(gs) = GdiplusCoreHost.graphics_get_state(graphics) else { return STATUS_INVALID_PARAMETER }
-    let len = size.to_u64()
+pub fn recording_comment_raw(mut s: GdipCoreState, gs: HostGraphicsSnapshot, payload: [u8]) -> u32 {
+    let len = payload.len()
+    if len == 0u64 { return STATUS_INVALID_PARAMETER }
     if len > MAX_REC_RECORD { return STATUS_OUT_OF_MEMORY }
-    if len == 0u64 || !guest_buf_ok(bytes_va, len, 1u64, false) { return STATUS_INVALID_PARAMETER }
     if !gs.is_recording || gs.recorder_id == 0u32 { return STATUS_INVALID_PARAMETER }
-    let .Some(payload) = guest_read_vec(bytes_va, len) else { return STATUS_INVALID_PARAMETER }
     let .Some(r) = s.recorders.remove(gs.recorder_id) else { return STATUS_INVALID_PARAMETER }
     if r.phase != .Drawing {
         s.recorders.insert(gs.recorder_id, move r)
@@ -715,4 +706,21 @@ pub fn gdip_comment(
     }
     s.recorders.insert(gs.recorder_id, move r)
     STATUS_OK
+}
+
+/// `GpStatus GdipComment(GpGraphics *graphics, UINT sizeData, GDIPCONST BYTE *data)` (ordinal 63).
+pub fn gdip_comment(
+    mut s: GdipCoreState,
+    graphics: u64,
+    size: u32,
+    bytes_va: u64,
+) -> u32 needs { port_guest_mem.GuestMemSys, GdiplusCoreHost } {
+    if !GdiplusCoreHost.is_initialized() { return STATUS_GDIPLUS_NOT_INITIALIZED }
+    let .Some(gs) = GdiplusCoreHost.graphics_get_state(graphics) else { return STATUS_INVALID_PARAMETER }
+    let len = size.to_u64()
+    if len > MAX_REC_RECORD { return STATUS_OUT_OF_MEMORY }
+    if len == 0u64 || !guest_buf_ok(bytes_va, len, 1u64, false) { return STATUS_INVALID_PARAMETER }
+    if !gs.is_recording || gs.recorder_id == 0u32 { return STATUS_INVALID_PARAMETER }
+    let .Some(payload) = guest_read_vec(bytes_va, len) else { return STATUS_INVALID_PARAMETER }
+    recording_comment_raw(mut s, gs, payload.view_of())
 }

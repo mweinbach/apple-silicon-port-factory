@@ -1,0 +1,1018 @@
+// SPDX-License-Identifier: MIT OR Apache-2.0
+/// Wave 25 W3-C unlocked pre/post routing between direct `win32-gdiplus` /
+/// `win32-media-extra` (`usp10.dll`) and `win32-shard-gdi-d2d` leaf slices
+/// (`win32-gdiplus-core`, `win32-gdiplus-b`, `win32-gdiplus-c`,
+/// `win32-t3-text-ui-1`), plus internal `win32-gdiplus` mutation helpers.
+///
+/// Reserved shared-handle `kind` IDs (`0x2505_0080..=0x2505_00BF`).
+/// Zero `layer` declarations (`s25_calibrate` stays unchanged at `567/567`).
+/// Zero `provide` inside `sh.with`; every slot claim is released immediately.
+namespace win32_shard_gdi_d2d
+
+priv const GD_W3C_PRE_BASE: u64 = 0xFFFF_4000_3101_0000u64
+priv const GD_W3C_POST_BASE: u64 = 0xFFFF_4000_3102_0000u64
+priv const GD_W3C_USP_BASE: u64 = 0xFFFF_4000_3103_0000u64
+priv const GD_W3C_PASSTHROUGH: u64 = 0x1_0000_0000u64
+
+// Internal non-exported bridge slots in `win32-gdiplus` (index 314..319).
+priv const GD_W3C_GP_VA_SET_PALETTE: u64 = 0xFFFF_4744_5000_13A0u64
+priv const GD_W3C_GP_VA_SET_FMT: u64 = 0xFFFF_4744_5000_13B0u64
+priv const GD_W3C_GP_VA_CREATE_REC_GFX: u64 = 0xFFFF_4744_5000_13C0u64
+priv const GD_W3C_GP_VA_SET_PATH: u64 = 0xFFFF_4744_5000_13D0u64
+priv const GD_W3C_GP_VA_GET_PATH: u64 = 0xFFFF_4744_5000_13E0u64
+priv const GD_W3C_GP_VA_ENC_TIFF: u64 = 0xFFFF_4744_5000_13F0u64
+
+// Reserved shared-handle kind IDs inside `0x2505_0080..=0x2505_00BF`.
+priv const GD_W3C_SHK_BYPASS: u64 = 0x2505_0080u64
+priv const GD_W3C_SHK_ABORT_BUSY: u64 = 0x2505_0081u64
+priv const GD_W3C_SHK_GFX_BUSY: u64 = 0x2505_0082u64
+priv const GD_W3C_SHK_REC_OPEN: u64 = 0x2505_0084u64
+priv const GD_W3C_SHK_REC_GFX_IMG: u64 = 0x2505_0085u64
+priv const GD_W3C_SHK_REC_SPOOL: u64 = 0x2505_0086u64
+priv const GD_W3C_SHK_REC_BOUNDS: u64 = 0x2505_0087u64
+
+priv fn gd_w3c_tid() -> u64 needs { port_guest_mem.GuestMemSys } {
+    let t = win32_rt_base.tls_get_teb()
+    if t != 0u64 { t } else { 1u64 }
+}
+
+priv fn gd_w3c_bypass_enter() needs { port_guest_mem.GuestMemSys, port_wave_abi.WaveHostSys } {
+    let tid = gd_w3c_tid()
+    let d = if gd_shared_lookup(GD_W3C_SHK_BYPASS, tid) is .Some(p) { p.0 } else { 0u64 }
+    gd_shared_reg(GD_W3C_SHK_BYPASS, tid, d + 1u64, 0u64)
+}
+
+priv fn gd_w3c_bypass_leave() needs { port_guest_mem.GuestMemSys, port_wave_abi.WaveHostSys } {
+    let tid = gd_w3c_tid()
+    let d = if gd_shared_lookup(GD_W3C_SHK_BYPASS, tid) is .Some(p) { p.0 } else { 0u64 }
+    if d <= 1u64 {
+        gd_shared_rem(GD_W3C_SHK_BYPASS, tid)
+    } else {
+        gd_shared_reg(GD_W3C_SHK_BYPASS, tid, d - 1u64, 0u64)
+    }
+}
+
+priv fn gd_w3c_raw_gp(
+    self_slot: u64,
+    sym: str,
+    args: [u64],
+) -> Option<u64> needs { port_guest_mem.GuestMemSys, port_wave_abi.WaveHostSys } {
+    gd_w3c_bypass_enter()
+    let r = gd_call_dll_other(self_slot, GD_GP_DLL, sym, args)
+    gd_w3c_bypass_leave()
+    r
+}
+
+priv fn gd_w3c_set_image_palette(
+    handle: u64,
+    flags: u32,
+    entries: [u32],
+) -> u32 needs { port_guest_mem.GuestMemSys, port_wave_abi.WaveHostSys } {
+    let n = entries.len()
+    if n > 256u64 { return 2u32 }
+    if n == 0u64 {
+        let a: [u64; 4] = [handle, flags.to_u64(), 0u64, 0u64]
+        return gd_lo32(gd_call_va(GD_W3C_GP_VA_SET_PALETTE, a) ?? GD_GP_NOT_IMPL.to_u64())
+    }
+    let .Some(sc) = gd_scratch_alloc(n * 4u64) else { return 3u32 }
+    defer gd_scratch_free(sc)
+    for i in 0u64..n {
+        port_guest_mem.GuestMemSys.wr_u32(sc.addr + i * 4u64, entries[i])
+    }
+    let a: [u64; 4] = [handle, flags.to_u64(), n, sc.addr]
+    gd_lo32(gd_call_va(GD_W3C_GP_VA_SET_PALETTE, a) ?? GD_GP_NOT_IMPL.to_u64())
+}
+
+priv fn gd_w3c_set_bitmap_extra_format(
+    handle: u64,
+    fmt: i32,
+    stride: u32,
+    raw_bytes: [u8],
+    pal_flags: u32,
+    pal_entries: [u32],
+) -> u32 needs { port_guest_mem.GuestMemSys, port_wave_abi.WaveHostSys } {
+    let n_pal = pal_entries.len()
+    if n_pal > 256u64 { return 2u32 }
+    let rlen = raw_bytes.len()
+    let has_pal = n_pal > 0u64 || pal_flags != 0u32
+    let pal_bytes = if has_pal { 8u64 + n_pal * 4u64 } else { 0u64 }
+    let total = rlen + pal_bytes
+    if total == 0u64 {
+        let a: [u64; 6] = [handle, gd_i32_u64(fmt), stride.to_u64(), 0u64, 0u64, 0u64]
+        return gd_lo32(gd_call_va(GD_W3C_GP_VA_SET_FMT, a) ?? GD_GP_NOT_IMPL.to_u64())
+    }
+    let .Some(sc) = gd_scratch_alloc(total + 16u64) else { return 3u32 }
+    defer gd_scratch_free(sc)
+    let raw_va = if rlen > 0u64 { sc.addr } else { 0u64 }
+    if rlen > 0u64 && !gd_stage_bytes(sc.addr, raw_bytes) { return 2u32 }
+    let pal_va = if has_pal {
+        let pv = sc.addr + rlen
+        port_guest_mem.GuestMemSys.wr_u32(pv + 0u64, pal_flags)
+        port_guest_mem.GuestMemSys.wr_u32(pv + 4u64, n_pal.to_u32())
+        for i in 0u64..n_pal {
+            port_guest_mem.GuestMemSys.wr_u32(pv + 8u64 + i * 4u64, pal_entries[i])
+        }
+        pv
+    } else {
+        0u64
+    }
+    let a: [u64; 6] = [handle, gd_i32_u64(fmt), stride.to_u64(), raw_va, rlen, pal_va]
+    gd_lo32(gd_call_va(GD_W3C_GP_VA_SET_FMT, a) ?? GD_GP_NOT_IMPL.to_u64())
+}
+
+priv fn gd_w3c_create_rec_gfx(
+    dpi_x: f32,
+    dpi_y: f32,
+) -> (u32, u64) needs { port_guest_mem.GuestMemSys, port_wave_abi.WaveHostSys } {
+    let .Some(sc) = gd_scratch_alloc(8u64) else { return (3u32, 0u64) }
+    defer gd_scratch_free(sc)
+    port_guest_mem.GuestMemSys.wr_u64(sc.addr, 0u64)
+    let dx = if std.f32.is_finite(dpi_x) && dpi_x > 0.0f32 { dpi_x } else { 96.0f32 }
+    let dy = if std.f32.is_finite(dpi_y) && dpi_y > 0.0f32 { dpi_y } else { 96.0f32 }
+    let a: [u64; 3] = [gd_f32_u64(dx), gd_f32_u64(dy), sc.addr]
+    let st = gd_lo32(gd_call_va(GD_W3C_GP_VA_CREATE_REC_GFX, a) ?? GD_GP_NOT_IMPL.to_u64())
+    (st, port_guest_mem.GuestMemSys.rd_u64(sc.addr))
+}
+
+priv fn gd_w3c_get_gfx_origin(
+    sh: std.sync.Shared<port_wave_abi.ShardPkgTable>,
+    h: u64,
+) -> (i32, i32) needs { port_guest_mem.GuestMemSys } {
+    if h == 0u64 { return (0i32, 0i32) }
+    sh.with { tbl =>
+        match tbl.try_claim<Vec<win32_gdiplus_b.GdiplusBState>>(SLOT_GDIPLUS_B) {
+            .Claimed { lease, value } => {
+                let res = if value.is_empty() { (0i32, 0i32) } else { win32_gdiplus_b.get_graphics_origin(value[0u64], h) }
+                tbl.release<Vec<win32_gdiplus_b.GdiplusBState>>(SLOT_GDIPLUS_B, move lease, move value)
+                res
+            }
+            .Invalid | .Reentrant | .Contended => (0i32, 0i32)
+        }
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Metafile queries, clone, dispose, and recording graphics lifecycle
+// ---------------------------------------------------------------------------
+
+priv fn gd_w3c_is_metafile(
+    sh: std.sync.Shared<port_wave_abi.ShardPkgTable>,
+    h: u64,
+) -> bool needs { port_guest_mem.GuestMemSys } {
+    if h == 0u64 { return false }
+    sh.with { tbl =>
+        match tbl.try_claim<Vec<win32_gdiplus_c.GdiplusCState>>(SLOT_GDIPLUS_C) {
+            .Claimed { lease, value } => {
+                let ok = !value.is_empty() && win32_gdiplus_c.metafile_is_active(value[0u64], h)
+                tbl.release<Vec<win32_gdiplus_c.GdiplusCState>>(SLOT_GDIPLUS_C, move lease, move value)
+                ok
+            }
+            .Invalid | .Reentrant | .Contended => false
+        }
+    }
+}
+
+priv fn gd_w3c_metafile_query(
+    sh: std.sync.Shared<port_wave_abi.ShardPkgTable>,
+    id: u64,
+    h: u64,
+    out1: u64,
+    out2: u64,
+) -> Option<u32> needs { port_guest_mem.GuestMemSys, port_wave_abi.WaveHostSys } {
+    if !gd_w3c_is_metafile(sh, h) { return .None }
+    let info: Option<(u32, win32_gdiplus_c.GpRectF, f32, f32, port_bytes.Guid)> = sh.with { tbl =>
+        match tbl.try_claim<Vec<win32_gdiplus_c.GdiplusCState>>(SLOT_GDIPLUS_C) {
+            .Claimed { lease, value } => {
+                let r: Option<(u32, win32_gdiplus_c.GpRectF, f32, f32, port_bytes.Guid)> = if !value.is_empty() {
+                    if value[0u64].metafiles.get_view(h) is .Some(mv) && !mv.detached {
+                        .Some((
+                            mv.header.kind,
+                            mv.bounds,
+                            std.f32.from_bits(mv.header.dpi_x_bits),
+                            std.f32.from_bits(mv.header.dpi_y_bits),
+                            mv.raw_format,
+                        ))
+                    } else { .None }
+                } else { .None }
+                tbl.release<Vec<win32_gdiplus_c.GdiplusCState>>(SLOT_GDIPLUS_C, move lease, move value)
+                r
+            }
+            .Invalid | .Reentrant | .Contended => .None
+        }
+    }
+    let .Some((_kind, bnd, dx, dy, raw_fmt)) = info else { return .None }
+    let w_u = if bnd.width > 0.0f32 { std.f32.to_u32_sat(bnd.width) } else { 0u32 }
+    let h_u = if bnd.height > 0.0f32 { std.f32.to_u32_sat(bnd.height) } else { 0u32 }
+    match id {
+        20u64 => { // GdipGetImageType
+            if out1 == 0u64 { return .Some(2u32) }
+            port_guest_mem.GuestMemSys.wr_u32(out1, 2u32)
+            .Some(0u32)
+        }
+        21u64 => { // GdipGetImageWidth
+            if out1 == 0u64 { return .Some(2u32) }
+            port_guest_mem.GuestMemSys.wr_u32(out1, w_u)
+            .Some(0u32)
+        }
+        22u64 => { // GdipGetImageHeight
+            if out1 == 0u64 { return .Some(2u32) }
+            port_guest_mem.GuestMemSys.wr_u32(out1, h_u)
+            .Some(0u32)
+        }
+        23u64 => { // GdipGetImageDimension
+            if out1 == 0u64 || out2 == 0u64 { return .Some(2u32) }
+            port_guest_mem.GuestMemSys.wr_u32(out1, std.f32.to_bits(bnd.width))
+            port_guest_mem.GuestMemSys.wr_u32(out2, std.f32.to_bits(bnd.height))
+            .Some(0u32)
+        }
+        24u64 => { // GdipGetImagePixelFormat
+            if out1 == 0u64 { return .Some(2u32) }
+            port_guest_mem.GuestMemSys.wr_u32(out1, 0x0026_200Au32)
+            .Some(0u32)
+        }
+        25u64 => { // GdipGetImageHorizontalResolution
+            if out1 == 0u64 { return .Some(2u32) }
+            port_guest_mem.GuestMemSys.wr_u32(out1, std.f32.to_bits(dx))
+            .Some(0u32)
+        }
+        26u64 => { // GdipGetImageVerticalResolution
+            if out1 == 0u64 { return .Some(2u32) }
+            port_guest_mem.GuestMemSys.wr_u32(out1, std.f32.to_bits(dy))
+            .Some(0u32)
+        }
+        28u64 => { // GdipGetImageFlags
+            if out1 == 0u64 { return .Some(2u32) }
+            port_guest_mem.GuestMemSys.wr_u32(out1, 0x0000_0001u32)
+            .Some(0u32)
+        }
+        29u64 => { // GdipGetImageRawFormat
+            if out1 == 0u64 { return .Some(2u32) }
+            let enc = raw_fmt.to_le_bytes()
+            for i in 0u64..16u64 { port_guest_mem.GuestMemSys.wr_u8(out1 + i, enc[i]) }
+            .Some(0u32)
+        }
+        30u64 => { // GdipGetImageBounds
+            if out1 == 0u64 || out2 == 0u64 { return .Some(2u32) }
+            port_guest_mem.GuestMemSys.wr_u32(out1 + 0u64, std.f32.to_bits(bnd.x))
+            port_guest_mem.GuestMemSys.wr_u32(out1 + 4u64, std.f32.to_bits(bnd.y))
+            port_guest_mem.GuestMemSys.wr_u32(out1 + 8u64, std.f32.to_bits(bnd.width))
+            port_guest_mem.GuestMemSys.wr_u32(out1 + 12u64, std.f32.to_bits(bnd.height))
+            port_guest_mem.GuestMemSys.wr_u32(out2, 2u32) // UnitPixel
+            .Some(0u32)
+        }
+        46u64 => { // GdipGetImagePaletteSize
+            if out1 == 0u64 { return .Some(2u32) }
+            port_guest_mem.GuestMemSys.wr_u32(out1, 8u32)
+            .Some(0u32)
+        }
+        47u64 => { // GdipGetImagePalette
+            if out1 == 0u64 { return .Some(2u32) }
+            if out2 < 8u64 { return .Some(5u32) }
+            port_guest_mem.GuestMemSys.wr_u32(out1, 0u32)
+            port_guest_mem.GuestMemSys.wr_u32(out1 + 4u64, 0u32)
+            .Some(0u32)
+        }
+        _ => .None
+    }
+}
+
+priv fn gd_w3c_clone_image_pre(
+    sh: std.sync.Shared<port_wave_abi.ShardPkgTable>,
+    src: u64,
+    out_va: u64,
+) -> Option<u32> needs { port_guest_mem.GuestMemSys, port_wave_abi.WaveHostSys } {
+    if !gd_w3c_is_metafile(sh, src) { return .None }
+    if out_va == 0u64 { return .Some(2u32) }
+    port_guest_mem.GuestMemSys.wr_u64(out_va, 0u64)
+    let sh_c = sh.share()
+    let res = provide { WaveGdiplusCHost(move sh_c) } {
+        sh.with { tbl =>
+            match tbl.try_claim<Vec<win32_gdiplus_c.GdiplusCState>>(SLOT_GDIPLUS_C) {
+                .Claimed { lease, value } => {
+                    let r: Result<u64, u32> = if !value.is_empty() {
+                        win32_gdiplus_c.metafile_clone(mut value[0u64], src)
+                    } else { Result.Err(2u32) }
+                    tbl.release<Vec<win32_gdiplus_c.GdiplusCState>>(SLOT_GDIPLUS_C, move lease, move value)
+                    r
+                }
+                .Invalid | .Reentrant | .Contended => Result.Err(4u32)
+            }
+        }
+    }
+    match res {
+        .Ok(ch) => {
+            port_guest_mem.GuestMemSys.wr_u64(out_va, ch)
+            .Some(0u32)
+        }
+        .Err(e) => .Some(e)
+    }
+}
+
+priv fn gd_w3c_dispose_image_pre(
+    sh: std.sync.Shared<port_wave_abi.ShardPkgTable>,
+    h: u64,
+) -> Option<u32> needs { port_guest_mem.GuestMemSys, port_wave_abi.WaveHostSys } {
+    if h == 0u64 { return .None }
+    // If `h` is a metafile, dispose it in `SLOT_GDIPLUS_C`.
+    if gd_w3c_is_metafile(sh, h) {
+        if gd_shared_lookup(GD_W3C_SHK_REC_OPEN, h).is_some() {
+            return .Some(4u32)
+        }
+        let rec_id = if gd_shared_lookup(GD_SHK_MF_REC_ID, h) is .Some(p) { gd_lo32(p.0) } else { 0u32 }
+        if rec_id != 0u32 {
+            let sh_core = sh.share()
+            provide { WaveGdiplusCoreHost(move sh_core) } {
+                sh.with { tbl =>
+                    if tbl.try_claim<Vec<win32_gdiplus_core.GdipCoreState>>(SLOT_GDIPLUS_CORE) is .Claimed { lease, value } {
+                        if !value.is_empty() { win32_gdiplus_core.recording_abandon(mut value[0u64], rec_id) }
+                        tbl.release<Vec<win32_gdiplus_core.GdipCoreState>>(SLOT_GDIPLUS_CORE, move lease, move value)
+                    }
+                }
+            }
+            let _ = gd_w3c_spool_take(rec_id)
+            gd_shared_rem(GD_W3C_SHK_REC_BOUNDS, rec_id.to_u64())
+            gd_shared_rem(GD_SHK_MF_REC_ID, h)
+        }
+        let sh_c = sh.share()
+        let res = provide { WaveGdiplusCHost(move sh_c) } {
+            sh.with { tbl =>
+                match tbl.try_claim<Vec<win32_gdiplus_c.GdiplusCState>>(SLOT_GDIPLUS_C) {
+                    .Claimed { lease, value } => {
+                        let r: Option<u32> = if !value.is_empty() { win32_gdiplus_c.metafile_dispose(mut value[0u64], h) } else { Option.None }
+                        tbl.release<Vec<win32_gdiplus_c.GdiplusCState>>(SLOT_GDIPLUS_C, move lease, move value)
+                        r
+                    }
+                    .Invalid | .Reentrant | .Contended => Option.Some(4u32)
+                }
+            }
+        }
+        if res is .Some(0u32) {
+            gd_w25_mf_cache_rem(h)
+            gd_w25_enc_src_rem(h)
+        }
+        return res
+    }
+    // Check abort-busy in `SLOT_GDIPLUS_B`.
+    let busy = sh.with { tbl =>
+        match tbl.try_claim<Vec<win32_gdiplus_b.GdiplusBState>>(SLOT_GDIPLUS_B) {
+            .Claimed { lease, value } => {
+                let b = !value.is_empty() && win32_gdiplus_b.busy_abort_image(value[0u64], h)
+                tbl.release<Vec<win32_gdiplus_b.GdiplusBState>>(SLOT_GDIPLUS_B, move lease, move value)
+                b
+            }
+            .Invalid | .Reentrant | .Contended => false
+        }
+    }
+    if busy { return .Some(4u32) }
+    // Run `dispose_image_resources` (DDraw Release + deferred save commit) before bitmap removal.
+    let sh_core = sh.share()
+    provide { WaveGdiplusCoreHost(move sh_core) } {
+        sh.with { tbl =>
+            if tbl.try_claim<Vec<win32_gdiplus_core.GdipCoreState>>(SLOT_GDIPLUS_CORE) is .Claimed { lease, value } {
+                if !value.is_empty() { win32_gdiplus_core.dispose_image_resources(mut value[0u64], h) }
+                tbl.release<Vec<win32_gdiplus_core.GdipCoreState>>(SLOT_GDIPLUS_CORE, move lease, move value)
+            }
+        }
+    }
+    sh.with { tbl =>
+        if tbl.try_claim<Vec<win32_gdiplus_c.GdiplusCState>>(SLOT_GDIPLUS_C) is .Claimed { lease, value } {
+            if !value.is_empty() { win32_gdiplus_c.remove_image_properties(mut value[0u64], h) }
+            tbl.release<Vec<win32_gdiplus_c.GdiplusCState>>(SLOT_GDIPLUS_C, move lease, move value)
+        }
+    }
+    sh.with { tbl =>
+        if tbl.try_claim<Vec<win32_gdiplus_b.GdiplusBState>>(SLOT_GDIPLUS_B) is .Claimed { lease, value } {
+            if !value.is_empty() { win32_gdiplus_b.dispose_abort_image(mut value[0u64], h) }
+            tbl.release<Vec<win32_gdiplus_b.GdiplusBState>>(SLOT_GDIPLUS_B, move lease, move value)
+        }
+    }
+    gd_w25_enc_src_rem(h)
+    .None
+}
+
+priv fn gd_w3c_get_img_gfx_pre(
+    sh: std.sync.Shared<port_wave_abi.ShardPkgTable>,
+    img: u64,
+    out_va: u64,
+) -> Option<u32> needs { port_guest_mem.GuestMemSys, port_wave_abi.WaveHostSys } {
+    if !gd_w3c_is_metafile(sh, img) { return .None }
+    if out_va != 0u64 { port_guest_mem.GuestMemSys.wr_u64(out_va, 0u64) }
+    if out_va == 0u64 || !gd_probe(out_va, 8u64, true) { return .Some(2u32) }
+    let .Some((rid_u, _)) = gd_shared_lookup(GD_SHK_MF_REC_ID, img) else {
+        return .Some(3u32) // non-recording metafile -> OutOfMemory
+    }
+    let rid = gd_lo32(rid_u)
+    if rid == 0u32 || gd_shared_lookup(GD_W3C_SHK_REC_OPEN, img).is_some() {
+        return .Some(2u32) // already open -> InvalidParameter
+    }
+    let dpis: Option<(f32, f32)> = sh.with { tbl =>
+        match tbl.try_claim<Vec<win32_gdiplus_core.GdipCoreState>>(SLOT_GDIPLUS_CORE) {
+            .Claimed { lease, value } => {
+                let r = if !value.is_empty() {
+                    win32_gdiplus_core.recording_open_graphics(mut value[0u64], img, rid)
+                } else { .None }
+                tbl.release<Vec<win32_gdiplus_core.GdipCoreState>>(SLOT_GDIPLUS_CORE, move lease, move value)
+                r
+            }
+            .Invalid | .Reentrant | .Contended => .None
+        }
+    }
+    let .Some((dx, dy)) = dpis else { return .Some(2u32) }
+    let (st, gh) = gd_w3c_create_rec_gfx(dx, dy)
+    if st != 0u32 || gh == 0u64 { return .Some(if st != 0u32 { st } else { 3u32 }) }
+    gd_shared_reg(GD_SHK_GFX_TARGET, gh, 2u64, rid.to_u64())
+    gd_shared_reg(GD_W3C_SHK_REC_GFX_IMG, gh, img, rid.to_u64())
+    gd_shared_reg(GD_W3C_SHK_REC_OPEN, img, gh, rid.to_u64())
+    port_guest_mem.GuestMemSys.wr_u64(out_va, gh)
+    .Some(0u32)
+}
+
+priv fn gd_w3c_delete_gfx_pre(
+    sh: std.sync.Shared<port_wave_abi.ShardPkgTable>,
+    gh: u64,
+) -> Option<u32> needs { port_guest_mem.GuestMemSys, port_wave_abi.WaveHostSys } {
+    if gh == 0u64 { return .None }
+    if gd_w2f_is_dc_busy(gh) { return .Some(4u32) }
+    let finish_rc: u32 = if gd_shared_lookup(GD_W3C_SHK_REC_GFX_IMG, gh) is .Some((img, rid_u)) && img != 0u64 {
+        let rid = gd_lo32(rid_u)
+        let rc = if rid != 0u32 {
+            let sh_core = sh.share()
+            provide { WaveGdiplusCoreHost(move sh_core) } {
+                sh.with { tbl =>
+                    match tbl.try_claim<Vec<win32_gdiplus_core.GdipCoreState>>(SLOT_GDIPLUS_CORE) {
+                        .Claimed { lease, value } => {
+                            let r = if !value.is_empty() {
+                                win32_gdiplus_core.recording_finish(mut value[0u64], rid)
+                            } else { 0u32 }
+                            tbl.release<Vec<win32_gdiplus_core.GdipCoreState>>(SLOT_GDIPLUS_CORE, move lease, move value)
+                            r
+                        }
+                        .Invalid | .Reentrant | .Contended => 0u32
+                    }
+                }
+            }
+        } else { 0u32 }
+        gd_shared_rem(GD_W3C_SHK_REC_OPEN, img)
+        gd_shared_rem(GD_W3C_SHK_REC_GFX_IMG, gh)
+        if rid != 0u32 { gd_shared_rem(GD_W3C_SHK_REC_BOUNDS, rid.to_u64()) }
+        rc
+    } else { 0u32 }
+    gd_shared_rem(GD_SHK_GFX_TARGET, gh)
+    sh.with { tbl =>
+        if tbl.try_claim<Vec<win32_gdiplus_b.GdiplusBState>>(SLOT_GDIPLUS_B) is .Claimed { lease, value } {
+            if !value.is_empty() { win32_gdiplus_b.dispose_graphics_ext(mut value[0u64], gh) }
+            tbl.release<Vec<win32_gdiplus_b.GdiplusBState>>(SLOT_GDIPLUS_B, move lease, move value)
+        }
+    }
+    if finish_rc != 0u32 {
+        let a: [u64; 1] = [gh]
+        let _ = gd_w3c_raw_gp(GPB_SELF_SLOT, "GdipDeleteGraphics", a)
+        return .Some(finish_rc)
+    }
+    .None
+}
+
+// ---------------------------------------------------------------------------
+// Drawing & recording intercepts
+// ---------------------------------------------------------------------------
+
+priv fn gd_w3c_is_recording_gfx(gh: u64) -> bool needs { port_guest_mem.GuestMemSys, port_wave_abi.WaveHostSys } {
+    if gh == 0u64 { return false }
+    gd_shared_lookup(GD_SHK_GFX_TARGET, gh) is .Some((tk, _)) && tk == 2u64
+}
+
+priv fn gd_w3c_has_abort(
+    sh: std.sync.Shared<port_wave_abi.ShardPkgTable>,
+    gh: u64,
+    img: u64,
+) -> bool needs { port_guest_mem.GuestMemSys } {
+    sh.with { tbl =>
+        match tbl.try_claim<Vec<win32_gdiplus_b.GdiplusBState>>(SLOT_GDIPLUS_B) {
+            .Claimed { lease, value } => {
+                let has = !value.is_empty()
+                    && ((gh != 0u64 && value[0u64].abort_graphics.contains(gh))
+                        || (img != 0u64 && value[0u64].abort_images.contains(img)))
+                tbl.release<Vec<win32_gdiplus_b.GdiplusBState>>(SLOT_GDIPLUS_B, move lease, move value)
+                has
+            }
+            .Invalid | .Reentrant | .Contended => false
+        }
+    }
+}
+
+priv fn gd_w3c_gfx_clear_pre(
+    sh: std.sync.Shared<port_wave_abi.ShardPkgTable>,
+    gh: u64,
+    color: u32,
+) -> Option<u32> needs { port_guest_mem.GuestMemSys, port_wave_abi.WaveHostSys } {
+    if !gd_w3c_is_recording_gfx(gh) { return .None }
+    let .Some(gs) = gd_v3_gfx_snapshot_for_core(GPC_SELF_SLOT, gh) else { return .Some(2u32) }
+    let rc = sh.with { tbl =>
+        match tbl.try_claim<Vec<win32_gdiplus_core.GdipCoreState>>(SLOT_GDIPLUS_CORE) {
+            .Claimed { lease, value } => {
+                let r = if !value.is_empty() {
+                    win32_gdiplus_core.recording_clear(mut value[0u64], gs, color)
+                } else { 2u32 }
+                tbl.release<Vec<win32_gdiplus_core.GdipCoreState>>(SLOT_GDIPLUS_CORE, move lease, move value)
+                r
+            }
+            .Reentrant => 0xFFFF_FFFFu32
+            .Invalid | .Contended => 4u32
+        }
+    }
+    if rc == 0xFFFF_FFFFu32 {
+        .Some(if gd_w3c_spool_clear(gs, color) { 0u32 } else { 3u32 })
+    } else {
+        .Some(rc)
+    }
+}
+
+priv fn gd_w3c_fill_rect_pre(
+    sh: std.sync.Shared<port_wave_abi.ShardPkgTable>,
+    id: u64,
+    req: port_wave_abi.WaveCallReq,
+) -> Option<u32> needs { port_guest_mem.GuestMemSys, port_wave_abi.WaveHostSys } {
+    let gh = req.rcx
+    let bh = req.rdx
+    let is_int = id == 100u64
+    let is_rec = gd_w3c_is_recording_gfx(gh)
+    let is_ext_brush = bh != 0u64 && gd_shared_lookup(GD_SHK_HANDLE_KIND, bh).is_some()
+    if !is_rec && !is_ext_brush { return .None }
+    if is_rec {
+        let .Some(gs) = gd_v3_gfx_snapshot_for_core(GPC_SELF_SLOT, gh) else { return .Some(2u32) }
+        let a = win32_gdiplus_b.Win64Args.from_regs_xmm(
+            req.rcx, req.rdx, req.r8, req.r9, req.rsp, req.xmm0_lo, req.xmm1_lo, req.xmm2_lo, req.xmm3_lo,
+        )
+        let rx = if is_int { a.i32_arg(2u64).to_f32() } else { a.f32_arg(2u64) }
+        let ry = if is_int { a.i32_arg(3u64).to_f32() } else { a.f32_arg(3u64) }
+        let rw = if is_int { a.i32_arg(4u64).to_f32() } else { a.f32_arg(4u64) }
+        let rh = if is_int { a.i32_arg(5u64).to_f32() } else { a.f32_arg(5u64) }
+        let .Some(sc) = gd_scratch_alloc(8u64) else { return .Some(3u32) }
+        defer gd_scratch_free(sc)
+        let ca: [u64; 2] = [bh, sc.addr]
+        if gd_lo32(gd_w3c_raw_gp(GPC_SELF_SLOT, "GdipGetSolidFillColor", ca) ?? 2u64) != 0u32 {
+            return .Some(6u32)
+        }
+        let col = port_guest_mem.GuestMemSys.rd_u32(sc.addr)
+        let rect = win32_gdiplus_core.GpRectF { x: rx, y: ry, width: rw, height: rh }
+        let sh_core = sh.share()
+        let rc = provide { WaveGdiplusCoreHost(move sh_core) } {
+            sh.with { tbl =>
+                match tbl.try_claim<Vec<win32_gdiplus_core.GdipCoreState>>(SLOT_GDIPLUS_CORE) {
+                    .Claimed { lease, value } => {
+                        let r = if !value.is_empty() {
+                            win32_gdiplus_core.recording_fill_rect(mut value[0u64], gs, .Solid(col), rect)
+                        } else { 2u32 }
+                        tbl.release<Vec<win32_gdiplus_core.GdipCoreState>>(SLOT_GDIPLUS_CORE, move lease, move value)
+                        r
+                    }
+                    .Reentrant => 0xFFFF_FFFFu32
+                    .Invalid | .Contended => 4u32
+                }
+            }
+        }
+        if rc == 0xFFFF_FFFFu32 {
+            return .Some(if gd_w3c_spool_fill_rect(gs, col, rx, ry, rw, rh) { 0u32 } else { 3u32 })
+        }
+        return .Some(rc)
+    }
+    // Extended brush (texture / hatch / line / path gradient): delegate to `win32_gdiplus_c`.
+    let .Some(sc) = gd_scratch_alloc(16u64) else { return .Some(3u32) }
+    defer gd_scratch_free(sc)
+    let a = win32_gdiplus_b.Win64Args.from_regs_xmm(
+        req.rcx, req.rdx, req.r8, req.r9, req.rsp, req.xmm0_lo, req.xmm1_lo, req.xmm2_lo, req.xmm3_lo,
+    )
+    if is_int {
+        port_guest_mem.GuestMemSys.wr_u32(sc.addr + 0u64, a.i32_arg(2u64).cast_unsigned())
+        port_guest_mem.GuestMemSys.wr_u32(sc.addr + 4u64, a.i32_arg(3u64).cast_unsigned())
+        port_guest_mem.GuestMemSys.wr_u32(sc.addr + 8u64, a.i32_arg(4u64).cast_unsigned())
+        port_guest_mem.GuestMemSys.wr_u32(sc.addr + 12u64, a.i32_arg(5u64).cast_unsigned())
+    } else {
+        port_guest_mem.GuestMemSys.wr_u32(sc.addr + 0u64, std.f32.to_bits(a.f32_arg(2u64)))
+        port_guest_mem.GuestMemSys.wr_u32(sc.addr + 4u64, std.f32.to_bits(a.f32_arg(3u64)))
+        port_guest_mem.GuestMemSys.wr_u32(sc.addr + 8u64, std.f32.to_bits(a.f32_arg(4u64)))
+        port_guest_mem.GuestMemSys.wr_u32(sc.addr + 12u64, std.f32.to_bits(a.f32_arg(5u64)))
+    }
+    let sh_c = sh.share()
+    let rc = provide { WaveGdiplusCHost(move sh_c) } {
+        sh.with { tbl =>
+            match tbl.try_claim<Vec<win32_gdiplus_c.GdiplusCState>>(SLOT_GDIPLUS_C) {
+                .Claimed { lease, value } => {
+                    let r = if !value.is_empty() {
+                        if is_int {
+                            win32_gdiplus_c.gdip_fill_rectangles_i(value[0u64], gh, bh, sc.addr, 1i32)
+                        } else {
+                            win32_gdiplus_c.gdip_fill_rectangles(value[0u64], gh, bh, sc.addr, 1i32)
+                        }
+                    } else { 2u32 }
+                    tbl.release<Vec<win32_gdiplus_c.GdiplusCState>>(SLOT_GDIPLUS_C, move lease, move value)
+                    r
+                }
+                .Invalid | .Reentrant | .Contended => 4u32
+            }
+        }
+    }
+    .Some(rc)
+}
+
+priv fn gd_w3c_draw_image_pre(
+    sh: std.sync.Shared<port_wave_abi.ShardPkgTable>,
+    id: u64,
+    req: port_wave_abi.WaveCallReq,
+) -> Option<u32> needs { port_guest_mem.GuestMemSys, port_wave_abi.WaveHostSys } {
+    let gh = req.rcx
+    let img = req.rdx
+    let a = win32_gdiplus_b.Win64Args.from_regs_xmm(
+        req.rcx, req.rdx, req.r8, req.r9, req.rsp, req.xmm0_lo, req.xmm1_lo, req.xmm2_lo, req.xmm3_lo,
+    )
+    let is_mf = gd_w3c_is_metafile(sh, img)
+    let has_ab = gd_w3c_has_abort(sh, gh, img)
+    let attrs: u64 = match id {
+        95u64 | 96u64 => a.arg(11u64)
+        _ => 0u64
+    }
+    let cb: u64 = match id {
+        95u64 | 96u64 => a.arg(12u64)
+        _ => 0u64
+    }
+    let ctx: u64 = match id {
+        95u64 | 96u64 => a.arg(13u64)
+        _ => 0u64
+    }
+    if !is_mf && !has_ab && attrs == 0u64 && cb == 0u64 {
+        return .None
+    }
+    // Resolve source bounds & destination rectangle.
+    let (dx, dy, dw, dh, sx, sy, sw, shgt, unit): (f32, f32, f32, f32, f32, f32, f32, f32, u32) = match id {
+        95u64 | 96u64 => {
+            let is_i = id == 96u64
+            (
+                if is_i { a.i32_arg(2u64).to_f32() } else { a.f32_arg(2u64) },
+                if is_i { a.i32_arg(3u64).to_f32() } else { a.f32_arg(3u64) },
+                if is_i { a.i32_arg(4u64).to_f32() } else { a.f32_arg(4u64) },
+                if is_i { a.i32_arg(5u64).to_f32() } else { a.f32_arg(5u64) },
+                if is_i { a.i32_arg(6u64).to_f32() } else { a.f32_arg(6u64) },
+                if is_i { a.i32_arg(7u64).to_f32() } else { a.f32_arg(7u64) },
+                if is_i { a.i32_arg(8u64).to_f32() } else { a.f32_arg(8u64) },
+                if is_i { a.i32_arg(9u64).to_f32() } else { a.f32_arg(9u64) },
+                a.u32_arg(10u64),
+            )
+        }
+        93u64 | 94u64 => {
+            let is_i = id == 94u64
+            let (bx, by, bw, bh) = gd_w3c_img_bounds(sh, img) ?? return .Some(2u32)
+            (
+                if is_i { a.i32_arg(2u64).to_f32() } else { a.f32_arg(2u64) },
+                if is_i { a.i32_arg(3u64).to_f32() } else { a.f32_arg(3u64) },
+                if is_i { a.i32_arg(4u64).to_f32() } else { a.f32_arg(4u64) },
+                if is_i { a.i32_arg(5u64).to_f32() } else { a.f32_arg(5u64) },
+                bx, by, bw, bh, 2u32,
+            )
+        }
+        91u64 | 92u64 => {
+            let is_i = id == 92u64
+            let (bx, by, bw, bh) = gd_w3c_img_bounds(sh, img) ?? return .Some(2u32)
+            (
+                if is_i { a.i32_arg(2u64).to_f32() } else { a.f32_arg(2u64) },
+                if is_i { a.i32_arg(3u64).to_f32() } else { a.f32_arg(3u64) },
+                bw, bh, bx, by, bw, bh, 2u32,
+            )
+        }
+        _ => return .None
+    }
+    let pts: [win32_gdiplus_b.GpPointF; 3] = [
+        win32_gdiplus_b.GpPointF { x: dx, y: dy },
+        win32_gdiplus_b.GpPointF { x: dx + dw, y: dy },
+        win32_gdiplus_b.GpPointF { x: dx, y: dy + dh },
+    ]
+    let src = win32_gdiplus_b.GpRectF { x: sx, y: sy, width: sw, height: shgt }
+    if has_ab || cb != 0u64 {
+        if img != 0u64 { gd_shared_reg(GD_W3C_SHK_ABORT_BUSY, img, 1u64, 0u64) }
+        if gh != 0u64 { gd_shared_reg(GD_W3C_SHK_GFX_BUSY, gh, 1u64, 0u64) }
+    }
+    let sh_b = sh.share()
+    let rc = provide { WaveGdiplusBHost(move sh_b) } {
+        sh.with { tbl =>
+            match tbl.try_claim<Vec<win32_gdiplus_b.GdiplusBState>>(SLOT_GDIPLUS_B) {
+                .Claimed { lease, value } => {
+                    if value.is_empty() { value.push(win32_gdiplus_b.GdiplusBState.new()) }
+                    let r = win32_gdiplus_b.draw_image_with_abort(
+                        mut value[0u64], gh, img, pts, src, unit, attrs, cb, ctx,
+                    )
+                    tbl.release<Vec<win32_gdiplus_b.GdiplusBState>>(SLOT_GDIPLUS_B, move lease, move value)
+                    r
+                }
+                .Invalid | .Reentrant | .Contended => 4u32
+            }
+        }
+    }
+    if has_ab || cb != 0u64 {
+        if img != 0u64 { gd_shared_rem(GD_W3C_SHK_ABORT_BUSY, img) }
+        if gh != 0u64 { gd_shared_rem(GD_W3C_SHK_GFX_BUSY, gh) }
+    }
+    .Some(rc)
+}
+
+priv fn gd_w3c_img_bounds(
+    sh: std.sync.Shared<port_wave_abi.ShardPkgTable>,
+    img: u64,
+) -> Option<(f32, f32, f32, f32)> needs { port_guest_mem.GuestMemSys, port_wave_abi.WaveHostSys } {
+    if gd_gdip_mf_info_from_c(sh, img) is .Some(mi) {
+        return .Some((mi.bounds.x, mi.bounds.y, mi.bounds.width, mi.bounds.height))
+    }
+    let .Some(sc) = gd_scratch_alloc(8u64) else { return .None }
+    defer gd_scratch_free(sc)
+    let wa: [u64; 2] = [img, sc.addr]
+    let ha: [u64; 2] = [img, sc.addr + 4u64]
+    if gd_lo32(gd_w3c_raw_gp(GPB_SELF_SLOT, "GdipGetImageWidth", wa) ?? 1u64) != 0u32 { return .None }
+    if gd_lo32(gd_w3c_raw_gp(GPB_SELF_SLOT, "GdipGetImageHeight", ha) ?? 1u64) != 0u32 { return .None }
+    .Some((
+        0.0f32,
+        0.0f32,
+        port_guest_mem.GuestMemSys.rd_u32(sc.addr).to_f32(),
+        port_guest_mem.GuestMemSys.rd_u32(sc.addr + 4u64).to_f32(),
+    ))
+}
+
+// ---------------------------------------------------------------------------
+// Font family & font hooks
+// ---------------------------------------------------------------------------
+
+priv fn gd_w3c_font_pre(
+    sh: std.sync.Shared<port_wave_abi.ShardPkgTable>,
+    id: u64,
+    req: port_wave_abi.WaveCallReq,
+) -> Option<u32> needs { port_guest_mem.GuestMemSys, port_wave_abi.WaveHostSys } {
+    let sh_b = sh.share()
+    provide { WaveGdiplusBHost(move sh_b) } {
+        sh.with { tbl =>
+            match tbl.try_claim<Vec<win32_gdiplus_b.GdiplusBState>>(SLOT_GDIPLUS_B) {
+                .Claimed { lease, value } => {
+                    if value.is_empty() { value.push(win32_gdiplus_b.GdiplusBState.new()) }
+                    let r: Option<u32> = match id {
+                        167u64 => .Some(win32_gdiplus_b.create_font_family_from_name_ext(mut value[0u64], req.rcx, req.rdx, req.r8))
+                        168u64 => win32_gdiplus_b.delete_font_family_ext(mut value[0u64], req.rcx)
+                        169u64 => win32_gdiplus_b.clone_font_family_ext(mut value[0u64], req.rcx, req.rdx)
+                        170u64 => .Some(win32_gdiplus_b.get_generic_font_family_ext(mut value[0u64], 0u32, req.rcx))
+                        171u64 => .Some(win32_gdiplus_b.get_generic_font_family_ext(mut value[0u64], 1u32, req.rcx))
+                        172u64 => .Some(win32_gdiplus_b.get_generic_font_family_ext(mut value[0u64], 2u32, req.rcx))
+                        173u64 => win32_gdiplus_b.get_family_name_ext(value[0u64], req.rcx, req.rdx, (req.r8 & 0xFFFFu64).to_u16())
+                        174u64 => win32_gdiplus_b.get_family_metric_ext(value[0u64], req.rcx, gd_lo_i32(req.rdx), 0u32, req.r8)
+                        175u64 => win32_gdiplus_b.get_family_metric_ext(value[0u64], req.rcx, gd_lo_i32(req.rdx), 1u32, req.r8)
+                        176u64 => win32_gdiplus_b.get_family_metric_ext(value[0u64], req.rcx, gd_lo_i32(req.rdx), 2u32, req.r8)
+                        177u64 => win32_gdiplus_b.get_family_metric_ext(value[0u64], req.rcx, gd_lo_i32(req.rdx), 3u32, req.r8)
+                        178u64 => win32_gdiplus_b.is_style_available_ext(value[0u64], req.rcx, gd_lo_i32(req.rdx), req.r8)
+                        179u64 => {
+                            let a = win32_gdiplus_b.Win64Args.from_regs_xmm(
+                                req.rcx, req.rdx, req.r8, req.r9, req.rsp, req.xmm0_lo, req.xmm1_lo, req.xmm2_lo, req.xmm3_lo,
+                            )
+                            win32_gdiplus_b.create_font_from_family_ext(
+                                mut value[0u64], req.rcx, a.f32_arg(1u64), a.i32_arg(2u64), a.u32_arg(3u64), a.arg(4u64),
+                            )
+                        }
+                        180u64 => {
+                            win32_gdiplus_b.dispose_font_ext(mut value[0u64], req.rcx)
+                            gd_v3_font_clear_meta(req.rcx)
+                            .None
+                        }
+                        181u64 => win32_gdiplus_b.clone_font_ext(mut value[0u64], req.rcx, req.rdx)
+                        185u64 => win32_gdiplus_b.get_font_height_ext(value[0u64], req.rcx, req.rdx, req.r8)
+                        186u64 => {
+                            let a = win32_gdiplus_b.Win64Args.from_regs_xmm(
+                                req.rcx, req.rdx, req.r8, req.r9, req.rsp, req.xmm0_lo, req.xmm1_lo, req.xmm2_lo, req.xmm3_lo,
+                            )
+                            win32_gdiplus_b.get_font_height_given_dpi_ext(value[0u64], req.rcx, a.f32_arg(1u64), req.r8)
+                        }
+                        187u64 => win32_gdiplus_b.get_family_from_font_ext(mut value[0u64], req.rcx, req.rdx)
+                        188u64 => {
+                            let a = win32_gdiplus_b.Win64Args.from_regs_xmm(
+                                req.rcx, req.rdx, req.r8, req.r9, req.rsp, req.xmm0_lo, req.xmm1_lo, req.xmm2_lo, req.xmm3_lo,
+                            )
+                            .Some(win32_gdiplus_b.measure_string_ext(
+                                value[0u64], req.rcx, req.rdx, a.i32_arg(2u64), req.r9,
+                                a.arg(4u64), a.arg(5u64), a.arg(6u64), a.arg(7u64), a.arg(8u64),
+                            ))
+                        }
+                        _ => .None
+                    }
+                    tbl.release<Vec<win32_gdiplus_b.GdiplusBState>>(SLOT_GDIPLUS_B, move lease, move value)
+                    r
+                }
+                .Invalid | .Reentrant | .Contended => .None
+            }
+        }
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Top-level pre / post / usp10 dispatchers
+// ---------------------------------------------------------------------------
+
+priv fn gd_w3c_pre(
+    sh: std.sync.Shared<port_wave_abi.ShardPkgTable>,
+    id: u64,
+    req: port_wave_abi.WaveCallReq,
+) -> Option<u32> needs { port_guest_mem.GuestMemSys, port_wave_abi.WaveHostSys } {
+    if id == 189u64 {
+        return .Some(gd_w3c_draw_string_pre(sh, req))
+    }
+    if (id >= 167u64 && id <= 181u64) || (id >= 185u64 && id <= 188u64) {
+        return gd_w3c_font_pre(sh, id, req)
+    }
+    if id >= 8u64 && id <= 15u64 {
+        return gd_w3c_load_pre(sh, id, req)
+    }
+    if (id >= 20u64 && id <= 30u64) || id == 46u64 || id == 47u64 {
+        return gd_w3c_metafile_query(sh, id, req.rcx, req.rdx, req.r8)
+    }
+    if id >= 91u64 && id <= 98u64 {
+        return gd_w3c_draw_image_pre(sh, id, req)
+    }
+    match id {
+        1u64 => { // GdiplusShutdown
+            let sh_core = sh.share()
+            provide { WaveGdiplusCoreHost(move sh_core) } {
+                sh.with { tbl =>
+                    if tbl.try_claim<Vec<win32_gdiplus_core.GdipCoreState>>(SLOT_GDIPLUS_CORE) is .Claimed { lease, value } {
+                        if !value.is_empty() { win32_gdiplus_core.clear_all_resources(mut value[0u64]) }
+                        tbl.release<Vec<win32_gdiplus_core.GdipCoreState>>(SLOT_GDIPLUS_CORE, move lease, move value)
+                    }
+                }
+            }
+            .None
+        }
+        16u64 => gd_w3c_clone_image_pre(sh, req.rcx, req.rdx)
+        19u64 => gd_w3c_dispose_image_pre(sh, req.rcx)
+        40u64 | 41u64 => gd_w3c_save_pre(sh, id, req)
+        50u64 => { // GdipDisposeImageAttributes
+            sh.with { tbl =>
+                if tbl.try_claim<Vec<win32_gdiplus_b.GdiplusBState>>(SLOT_GDIPLUS_B) is .Claimed { lease, value } {
+                    if !value.is_empty() { win32_gdiplus_b.dispose_image_attributes(mut value[0u64], req.rcx) }
+                    tbl.release<Vec<win32_gdiplus_b.GdiplusBState>>(SLOT_GDIPLUS_B, move lease, move value)
+                }
+            }
+            .None
+        }
+        54u64 => gd_w3c_get_img_gfx_pre(sh, req.rcx, req.rdx)
+        55u64 => gd_w3c_delete_gfx_pre(sh, req.rcx)
+        57u64 => gd_w3c_gfx_clear_pre(sh, req.rcx, gd_lo32(req.rdx))
+        99u64 | 100u64 => gd_w3c_fill_rect_pre(sh, id, req)
+        112u64 => { // GdipGetBrushType
+            if req.rcx != 0u64 && req.rdx != 0u64 {
+                if gd_shared_lookup(GD_SHK_HANDLE_KIND, req.rcx) is .Some((k, _)) {
+                    let bt: u32 = match k {
+                        5u64 => 1u32 // HatchFill
+                        6u64 => 2u32 // TextureFill
+                        7u64 => 3u32 // PathGradient
+                        11u64 => 4u32 // LinearGradient
+                        _ => return .None
+                    }
+                    port_guest_mem.GuestMemSys.wr_u32(req.rdx, bt)
+                    return .Some(0u32)
+                }
+            }
+            .None
+        }
+        113u64 => { // GdipDeleteBrush
+            gd_shared_rem(GD_SHK_HANDLE_KIND, req.rcx)
+            .None
+        }
+        144u64 => { // GdipDeletePath
+            sh.with { tbl =>
+                if tbl.try_claim<Vec<win32_gdiplus_c.GdiplusCState>>(SLOT_GDIPLUS_C) is .Claimed { lease, value } {
+                    if !value.is_empty() { win32_gdiplus_c.path_delete_ext(mut value[0u64], req.rcx) }
+                    tbl.release<Vec<win32_gdiplus_c.GdiplusCState>>(SLOT_GDIPLUS_C, move lease, move value)
+                }
+            }
+            .None
+        }
+        146u64 => { // GdipResetPath
+            sh.with { tbl =>
+                if tbl.try_claim<Vec<win32_gdiplus_c.GdiplusCState>>(SLOT_GDIPLUS_C) is .Claimed { lease, value } {
+                    if !value.is_empty() { win32_gdiplus_c.path_reset_ext(mut value[0u64], req.rcx) }
+                    tbl.release<Vec<win32_gdiplus_c.GdiplusCState>>(SLOT_GDIPLUS_C, move lease, move value)
+                }
+            }
+            .None
+        }
+        157u64 => { // GdipDeleteStringFormat
+            sh.with { tbl =>
+                if tbl.try_claim<Vec<win32_gdiplus_b.GdiplusBState>>(SLOT_GDIPLUS_B) is .Claimed { lease, value } {
+                    if !value.is_empty() { win32_gdiplus_b.dispose_string_format_ext(mut value[0u64], req.rcx) }
+                    tbl.release<Vec<win32_gdiplus_b.GdiplusBState>>(SLOT_GDIPLUS_B, move lease, move value)
+                }
+            }
+            .None
+        }
+        _ => .None
+    }
+}
+
+priv fn gd_w3c_post(
+    sh: std.sync.Shared<port_wave_abi.ShardPkgTable>,
+    id: u64,
+    req: port_wave_abi.WaveCallReq,
+) needs { port_guest_mem.GuestMemSys, port_wave_abi.WaveHostSys } {
+    if (id >= 147u64 && id <= 152u64) || id == 155u64 {
+        if req.rcx != 0u64 {
+            sh.with { tbl =>
+                if tbl.try_claim<Vec<win32_gdiplus_c.GdiplusCState>>(SLOT_GDIPLUS_C) is .Claimed { lease, value } {
+                    if !value.is_empty() { win32_gdiplus_c.path_delete_ext(mut value[0u64], req.rcx) }
+                    tbl.release<Vec<win32_gdiplus_c.GdiplusCState>>(SLOT_GDIPLUS_C, move lease, move value)
+                }
+            }
+        }
+        return
+    }
+    if req.rdx == 0u64 { return }
+    let dst = port_guest_mem.GuestMemSys.rd_u64(req.rdx)
+    if dst == 0u64 { return }
+    match id {
+        16u64 => { // GdipCloneImage(src, &dst)
+            sh.with { tbl =>
+                if tbl.try_claim<Vec<win32_gdiplus_c.GdiplusCState>>(SLOT_GDIPLUS_C) is .Claimed { lease, value } {
+                    if !value.is_empty() { win32_gdiplus_c.clone_image_properties(mut value[0u64], req.rcx, dst) }
+                    tbl.release<Vec<win32_gdiplus_c.GdiplusCState>>(SLOT_GDIPLUS_C, move lease, move value)
+                }
+            }
+        }
+        51u64 => { // GdipCloneImageAttributes(src, &dst)
+            sh.with { tbl =>
+                if tbl.try_claim<Vec<win32_gdiplus_b.GdiplusBState>>(SLOT_GDIPLUS_B) is .Claimed { lease, value } {
+                    if !value.is_empty() { win32_gdiplus_b.clone_image_attributes(mut value[0u64], req.rcx, dst) }
+                    tbl.release<Vec<win32_gdiplus_b.GdiplusBState>>(SLOT_GDIPLUS_B, move lease, move value)
+                }
+            }
+        }
+        52u64 => gd_shared_reg(GD_SHK_GFX_TARGET, dst, 1u64, req.rcx)
+        54u64 => gd_shared_reg(GD_SHK_GFX_TARGET, dst, 0u64, req.rcx)
+        158u64 => { // GdipCloneStringFormat(src, &dst)
+            sh.with { tbl =>
+                if tbl.try_claim<Vec<win32_gdiplus_b.GdiplusBState>>(SLOT_GDIPLUS_B) is .Claimed { lease, value } {
+                    if !value.is_empty() { win32_gdiplus_b.clone_string_format_ext(mut value[0u64], req.rcx, dst) }
+                    tbl.release<Vec<win32_gdiplus_b.GdiplusBState>>(SLOT_GDIPLUS_B, move lease, move value)
+                }
+            }
+        }
+        _ => ()
+    }
+}
+
+priv fn gd_w3c_usp_pre(
+    sh: std.sync.Shared<port_wave_abi.ShardPkgTable>,
+    id: u64,
+    req: port_wave_abi.WaveCallReq,
+) -> Option<u64> needs { port_guest_mem.GuestMemSys, port_wave_abi.WaveHostSys } {
+    if id == 37u64 { // ScriptFreeCache(psc)
+        let psc = req.rcx
+        if psc == 0u64 || !gd_probe(psc, 8u64, true) { return .None }
+        let h = port_guest_mem.GuestMemSys.rd_u64(psc)
+        if h == 0u64 { return .None }
+        let removed = sh.with { tbl =>
+            match tbl.try_claim<Vec<win32_t3_text_ui_1.Win32T3TextUi1State>>(SLOT_T3_TEXT_UI_1) {
+                .Claimed { lease, value } => {
+                    let ok = !value.is_empty() && win32_t3_text_ui_1.on_usp_cache_freed(mut value[0u64], h)
+                    tbl.release<Vec<win32_t3_text_ui_1.Win32T3TextUi1State>>(SLOT_T3_TEXT_UI_1, move lease, move value)
+                    ok
+                }
+                .Invalid | .Reentrant | .Contended => false
+            }
+        }
+        if removed {
+            port_guest_mem.GuestMemSys.wr_u64(psc, 0u64)
+            return .Some(0u64) // S_OK
+        }
+        return .None
+    }
+    if id == 26u64 || id == 27u64 || id == 28u64 || id == 29u64 || id == 35u64 {
+        return gd_w3c_usp_shape_pre(sh, id, req)
+    }
+    .None
+}
+
+priv fn gd_w3c_dispatch(
+    sh: std.sync.Shared<port_wave_abi.ShardPkgTable>,
+    req: port_wave_abi.WaveCallReq,
+) -> port_wave_abi.WaveCallReply needs { port_guest_mem.GuestMemSys, port_wave_abi.WaveHostSys } {
+    let va = req.va
+    if va >= GD_W3C_PRE_BASE && va < GD_W3C_POST_BASE {
+        let id = (va - GD_W3C_PRE_BASE) / 16u64
+        return match gd_w3c_pre(sh, id, req) {
+            .Some(rc) => port_wave_abi.WaveCallReply.continue_rax(rc.to_u64())
+            .None => port_wave_abi.WaveCallReply.continue_rax(GD_W3C_PASSTHROUGH)
+        }
+    }
+    if va >= GD_W3C_POST_BASE && va < GD_W3C_USP_BASE {
+        let id = (va - GD_W3C_POST_BASE) / 16u64
+        gd_w3c_post(sh, id, req)
+        return port_wave_abi.WaveCallReply.continue_rax(GD_W3C_PASSTHROUGH)
+    }
+    if va >= GD_W3C_USP_BASE && va < win32_gdiplus_b.W3C_INTERNAL_END {
+        let id = (va - GD_W3C_USP_BASE) / 16u64
+        return match gd_w3c_usp_pre(sh, id, req) {
+            .Some(rc) => port_wave_abi.WaveCallReply.continue_rax(rc)
+            .None => port_wave_abi.WaveCallReply.continue_rax(GD_W3C_PASSTHROUGH)
+        }
+    }
+    port_wave_abi.WaveCallReply.continue_rax(GD_W3C_PASSTHROUGH)
+}

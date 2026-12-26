@@ -1175,7 +1175,7 @@ priv fn default_graphics_obj(target_bitmap: u64, dpi_x: f32, dpi_y: f32) -> Grap
         dpi_x
         dpi_y
         smoothing_mode: SMOOTHING_MODE_DEFAULT
-        interpolation_mode: INTERPOLATION_MODE_DEFAULT
+        interpolation_mode: INTERPOLATION_MODE_BILINEAR
         compositing_mode: COMPOSITING_MODE_SOURCE_OVER
         compositing_quality: COMPOSITING_QUALITY_DEFAULT
         pixel_offset_mode: PIXEL_OFFSET_MODE_DEFAULT
@@ -1233,7 +1233,7 @@ pub fn gdip_create_bitmap_from_scan0(
     if !require_init(st) { return GP_GDIPLUS_NOT_INITIALIZED }
     if out_bitmap_va == 0 || !guest_span_ok(out_bitmap_va, 8) { return GP_INVALID_PARAMETER }
     if width <= 0 || height <= 0 { return GP_INVALID_PARAMETER }
-    if pf_is_ext(format_raw) {
+    if pf_is_ext(format_raw) || (scan0 != 0 && pf_is_known(format_raw)) {
         match ext_create_bitmap_from_scan0(mut st, width.to_i64().to_u32(), height.to_i64().to_u32(), stride, format_raw, scan0) {
             .Ok(h) => {
                 let _ = guest_wr_u64(out_bitmap_va, h)
@@ -3833,7 +3833,7 @@ pub fn gdip_create_font(
     if !require_init(st) { return GP_GDIPLUS_NOT_INITIALIZED }
     if out_va == 0 || !guest_span_ok(out_va, 8) { return GP_INVALID_PARAMETER }
     if resolve_slot(st, ff_h, .FontFamily).is_none() { return GP_INVALID_PARAMETER }
-    if !std.f32.is_finite(em_size) || em_size <= 0.0 || !is_valid_page_unit(unit) {
+    if !std.f32.is_finite(em_size) || em_size <= 0.0 || unit == UNIT_DISPLAY || unit > UNIT_MILLIMETER {
         return GP_INVALID_PARAMETER
     }
     let f = FontObj { em_size, style, unit }

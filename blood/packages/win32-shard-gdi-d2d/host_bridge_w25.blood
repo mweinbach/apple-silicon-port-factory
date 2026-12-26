@@ -451,7 +451,18 @@ priv fn gd_w25_gdi_blt_tile(
     }
     let out = gd_v3_vec_u32_zero(dpx)
     let v = raw.view_of()
-    for i in 0u64..dpx { out[i] = std.bytes.load_u32_le(v, i * 4u64) }
+    let fg_rop = (op >> 16u32) & 0xFFu32
+    let keep_dst_a = ty != 78u32 && ty != 79u32 && ty != 114u32 && ty != 116u32
+        && fg_rop != 0xCCu32 && fg_rop != 0xAAu32 && fg_rop != 0xF0u32
+        && fg_rop != 0x00u32 && fg_rop != 0xFFu32 && fg_rop != 0x33u32
+    for i in 0u64..dpx {
+        let px = std.bytes.load_u32_le(v, i * 4u64)
+        out[i] = if keep_dst_a {
+            (dp[i] & 0xFF00_0000u32) | (px & 0x00FF_FFFFu32)
+        } else {
+            px
+        }
+    }
     .Ok(move out)
 }
 

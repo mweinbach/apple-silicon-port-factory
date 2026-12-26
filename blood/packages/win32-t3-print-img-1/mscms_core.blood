@@ -944,7 +944,9 @@ priv fn op_install_color_profile_w(mut state: PrintImgState, machine: u64, prof_
     if machine != 0u64 { return fail_bool(ERROR_NOT_SUPPORTED) }
     if prof_va == 0u64 { return fail_bool(ERROR_INVALID_PARAMETER) }
     let src_s = read_wide_z_opt(prof_va, 4096u64) ?? ""
-    let .Some((bytes, _)) = load_profile_bytes_from_path(src_s) else {
+    // Windows `InstallColorProfileW` requires an existing source file; do not
+    // materialize the synthesized built-in fallback onto disk when absent.
+    let .Some((bytes, .Some(_))) = load_profile_bytes_from_path(src_s) else {
         return fail_bool(ERROR_FILE_NOT_FOUND)
     }
     if !is_valid_icc_profile(bytes.view_of()) { return fail_bool(ERROR_INVALID_PROFILE) }

@@ -112,36 +112,8 @@ priv fn gd_w2f_recording_frame_bounds(
     port_guest_mem.GuestMemSys,
     port_wave_abi.WaveHostSys,
 } {
-    if h == 0u64 { return .None }
-    let mf_h = if gd_shared_lookup(GD_SHK_MF_REC_ID, h) is .Some(p) && p.0 != 0u64 { p.0 } else { return .None }
-    sh.with { tbl =>
-        match tbl.try_claim<Vec<win32_gdiplus_c.GdiplusCState>>(SLOT_GDIPLUS_C) {
-            .Claimed { lease, value } => {
-                let res: Option<win32_gdiplus_b.GdiRect> = if !value.is_empty() {
-                    if value[0u64].metafiles.get_view(mf_h) is .Some(mf) {
-                        if !mf.detached && mf.recording {
-                            let b = mf.header.bounds
-                            .Some(win32_gdiplus_b.GdiRect {
-                                left: b.x
-                                top: b.y
-                                right: std.i32.wrapping_add(b.x, b.width)
-                                bottom: std.i32.wrapping_add(b.y, b.height)
-                            })
-                        } else {
-                            .None
-                        }
-                    } else {
-                        .None
-                    }
-                } else {
-                    .None
-                }
-                tbl.release<Vec<win32_gdiplus_c.GdiplusCState>>(SLOT_GDIPLUS_C, move lease, move value)
-                res
-            }
-            .Invalid | .Reentrant | .Contended => .None
-        }
-    }
+    let r = gd_v3_recording_frame_bounds_c(sh, h)?
+    .Some(win32_gdiplus_b.GdiRect { left: r.left, top: r.top, right: r.right, bottom: r.bottom })
 }
 
 priv fn gd_w2f_register_font_family(name: str) -> Option<u64> needs {
@@ -153,7 +125,9 @@ priv fn gd_w2f_register_font_family(name: str) -> Option<u64> needs {
     defer gd_scratch_free(sc)
     if !gd_stage_bytes(sc.addr, raw.view_of()) { return .None }
     let p: [u64; 2] = [sc.addr, 0u64]
+    gd_w3c_bypass_enter()
     let (st, h) = gd_gdip_out_handle(GPB_SELF_SLOT, "GdipCreateFontFamilyFromName", p, 0u32, 0u64, 0u64, 0u64, 0u64)
+    gd_w3c_bypass_leave()
     if st == 0u32 && h != 0u64 { .Some(h) } else { .None }
 }
 
@@ -163,7 +137,9 @@ priv fn gd_w2f_register_font(fam: u64, sz: f32, style: i32, unit: u32) -> Option
 } {
     let bs = gd_f32_u64(sz)
     let p: [u64; 4] = [fam, bs, gd_i32_u64(style), unit.to_u64()]
+    gd_w3c_bypass_enter()
     let (st, h) = gd_gdip_out_handle(GPB_SELF_SLOT, "GdipCreateFont", p, 0x02u32, 0u64, bs, 0u64, 0u64)
+    gd_w3c_bypass_leave()
     if st == 0u32 && h != 0u64 { .Some(h) } else { .None }
 }
 
@@ -171,43 +147,19 @@ priv fn gd_w2f_b_path_get(h: u64) -> Option<win32_gdiplus_b.PathData> needs {
     port_guest_mem.GuestMemSys,
     port_wave_abi.WaveHostSys,
 } {
-    if h == 0u64 { return .None }
-    let .Some(hdr) = gd_scratch_alloc(16u64) else { return .None }
-    defer gd_scratch_free(hdr)
-    let ca: [u64; 2] = [h, hdr.addr]
-    if gd_lo32(gd_call_dll_other(GPB_SELF_SLOT, GD_GP_DLL, "GdipGetPointCount", ca) ?? GD_GP_NOT_IMPL.to_u64()) != 0u32 {
-        return .None
+    let snap = gd_w3c_get_path_data(h)?
+    let n = snap.xs_bits.len()
+    let entries: Vec<win32_gdiplus_b.PathVertex> = Vec.with_capacity(n)
+    for i in 0u64..n {
+        entries.push(win32_gdiplus_b.PathVertex {
+            point: win32_gdiplus_b.GpPointF {
+                x: std.f32.from_bits(snap.xs_bits[i])
+                y: std.f32.from_bits(snap.ys_bits[i])
+            }
+            kind: snap.types[i]
+        })
     }
-    let count = port_guest_mem.GuestMemSys.rd_u32(hdr.addr).to_u64()
-    if count > GD_W2F_MAX_PATH_PTS { return .None }
-    let fa: [u64; 2] = [h, hdr.addr + 4u64]
-    let fill = if gd_lo32(gd_call_dll_other(GPB_SELF_SLOT, GD_GP_DLL, "GdipGetPathFillMode", fa) ?? GD_GP_NOT_IMPL.to_u64()) == 0u32 {
-        port_guest_mem.GuestMemSys.rd_u32(hdr.addr + 4u64)
-    } else {
-        0u32
-    }
-    let entries: Vec<win32_gdiplus_b.PathVertex> = Vec.with_capacity(count)
-    if count > 0u64 {
-        let .Some(sc) = gd_scratch_alloc(count * 9u64) else { return .None }
-        defer gd_scratch_free(sc)
-        let pts_va = sc.addr
-        let tys_va = sc.addr + count * 8u64
-        let pa: [u64; 3] = [h, pts_va, count]
-        let ta: [u64; 3] = [h, tys_va, count]
-        if gd_lo32(gd_call_dll_other(GPB_SELF_SLOT, GD_GP_DLL, "GdipGetPathPoints", pa) ?? GD_GP_NOT_IMPL.to_u64()) != 0u32 {
-            return .None
-        }
-        if gd_lo32(gd_call_dll_other(GPB_SELF_SLOT, GD_GP_DLL, "GdipGetPathTypes", ta) ?? GD_GP_NOT_IMPL.to_u64()) != 0u32 {
-            return .None
-        }
-        for i in 0u64..count {
-            let x = std.f32.from_bits(port_guest_mem.GuestMemSys.rd_u32(pts_va + i * 8u64))
-            let y = std.f32.from_bits(port_guest_mem.GuestMemSys.rd_u32(pts_va + i * 8u64 + 4u64))
-            let kind = port_guest_mem.GuestMemSys.rd_u8(tys_va + i)
-            entries.push(win32_gdiplus_b.PathVertex { point: win32_gdiplus_b.GpPointF { x, y }, kind })
-        }
-    }
-    .Some(win32_gdiplus_b.PathData { fill, entries: move entries })
+    .Some(win32_gdiplus_b.PathData { fill: snap.fill_mode, entries: move entries })
 }
 
 priv fn gd_w2f_b_path_append(h: u64, data: win32_gdiplus_b.PathData) -> u32 needs {
@@ -217,18 +169,23 @@ priv fn gd_w2f_b_path_append(h: u64, data: win32_gdiplus_b.PathData) -> u32 need
     let n = data.entries.len()
     if n == 0u64 { return win32_gdiplus_b.GP_OK }
     if n > GD_W2F_MAX_PATH_PTS { return win32_gdiplus_b.GP_INVALID_PARAMETER }
-    let .Some(sc) = gd_scratch_alloc(n * 9u64) else { return 3u32 }
-    defer gd_scratch_free(sc)
-    let pts_va = sc.addr
-    let tys_va = sc.addr + n * 8u64
-    for i in 0u64..n {
-        port_guest_mem.GuestMemSys.wr_u32(pts_va + i * 8u64, std.f32.to_bits(data.entries[i].point.x))
-        port_guest_mem.GuestMemSys.wr_u32(pts_va + i * 8u64 + 4u64, std.f32.to_bits(data.entries[i].point.y))
-        port_guest_mem.GuestMemSys.wr_u8(tys_va + i, data.entries[i].kind)
-    }
-    let p: [u64; 4] = [pts_va, tys_va, n, data.fill.to_u64()]
-    let (st_c, tmp) = gd_gdip_out_handle(GPB_SELF_SLOT, "GdipCreatePath2", p, 0u32, 0u64, 0u64, 0u64, 0u64)
+    let p: [u64; 1] = [(data.fill & 1u32).to_u64()]
+    let (st_c, tmp) = gd_gdip_out_handle(GPB_SELF_SLOT, "GdipCreatePath", p, 0u32, 0u64, 0u64, 0u64, 0u64)
     if st_c != 0u32 || tmp == 0u64 { return st_c }
+    let xs: Vec<u32> = Vec.with_capacity(n)
+    let ys: Vec<u32> = Vec.with_capacity(n)
+    let ts: Vec<u8> = Vec.with_capacity(n)
+    for i in 0u64..n {
+        xs.push(std.f32.to_bits(data.entries[i].point.x))
+        ys.push(std.f32.to_bits(data.entries[i].point.y))
+        ts.push(data.entries[i].kind)
+    }
+    let sst = gd_w3c_set_path_data(tmp, data.fill & 1u32, xs.view_of(), ys.view_of(), ts.view_of())
+    if sst != 0u32 {
+        let da: [u64; 1] = [tmp]
+        let _ = gd_call_dll_other(GPB_SELF_SLOT, GD_GP_DLL, "GdipDeletePath", da)
+        return sst
+    }
     let aa: [u64; 3] = [h, tmp, 0u64]
     let st_a = gd_lo32(gd_call_dll_other(GPB_SELF_SLOT, GD_GP_DLL, "GdipAddPathPath", aa) ?? GD_GP_NOT_IMPL.to_u64())
     let da: [u64; 1] = [tmp]
@@ -236,17 +193,40 @@ priv fn gd_w2f_b_path_append(h: u64, data: win32_gdiplus_b.PathData) -> u32 need
     st_a
 }
 
-priv fn gd_w2f_b_path_set(h: u64, data: win32_gdiplus_b.PathData) -> u32 needs {
+priv fn gd_w2f_b_path_set(
+    sh: std.sync.Shared<port_wave_abi.ShardPkgTable>,
+    h: u64,
+    data: win32_gdiplus_b.PathData,
+) -> u32 needs {
     port_guest_mem.GuestMemSys,
     port_wave_abi.WaveHostSys,
 } {
-    let ra: [u64; 1] = [h]
-    let st_r = gd_lo32(gd_call_dll_other(GPB_SELF_SLOT, GD_GP_DLL, "GdipResetPath", ra) ?? GD_GP_NOT_IMPL.to_u64())
-    if st_r != 0u32 { return st_r }
-    let fa: [u64; 2] = [h, data.fill.to_u64()]
-    let st_f = gd_lo32(gd_call_dll_other(GPB_SELF_SLOT, GD_GP_DLL, "GdipSetPathFillMode", fa) ?? GD_GP_NOT_IMPL.to_u64())
-    if st_f != 0u32 { return st_f }
-    gd_w2f_b_path_append(h, data)
+    let n = data.entries.len()
+    let xs: Vec<u32> = Vec.with_capacity(n)
+    let ys: Vec<u32> = Vec.with_capacity(n)
+    let ts: Vec<u8> = Vec.with_capacity(n)
+    for i in 0u64..n {
+        xs.push(std.f32.to_bits(data.entries[i].point.x))
+        ys.push(std.f32.to_bits(data.entries[i].point.y))
+        ts.push(data.entries[i].kind)
+    }
+    let st = gd_w3c_set_path_data(h, data.fill, xs.view_of(), ys.view_of(), ts.view_of())
+    if st == 0u32 {
+        let snap = win32_gdiplus_c.PathSnapshot {
+            fill_mode: data.fill
+            new_figure: n == 0u64
+            xs_bits: move xs
+            ys_bits: move ys
+            types: move ts
+        }
+        sh.with { tbl =>
+            if tbl.try_claim<Vec<win32_gdiplus_c.GdiplusCState>>(SLOT_GDIPLUS_C) is .Claimed { lease, value } {
+                if !value.is_empty() { win32_gdiplus_c.path_replace_ext(mut value[0u64], h, snap) }
+                tbl.release<Vec<win32_gdiplus_c.GdiplusCState>>(SLOT_GDIPLUS_C, move lease, move value)
+            }
+        }
+    }
+    st
 }
 
 priv fn gd_w2f_set_commdlg_err(code: u32) needs {

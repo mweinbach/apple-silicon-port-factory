@@ -168,50 +168,7 @@ priv fn gd_v3_c_path_get(h: u64) -> Option<win32_gdiplus_c.PathSnapshot> needs {
     port_guest_mem.GuestMemSys,
     port_wave_abi.WaveHostSys,
 } {
-    if h == 0u64 { return .None }
-    let .Some(hdr) = gd_scratch_alloc(16u64) else { return .None }
-    defer gd_scratch_free(hdr)
-    let ca: [u64; 2] = [h, hdr.addr]
-    if gd_lo32(gd_call_dll_other(GPC_SELF_SLOT, GD_GP_DLL, "GdipGetPointCount", ca) ?? GD_GP_NOT_IMPL.to_u64()) != 0u32 {
-        return .None
-    }
-    let count = port_guest_mem.GuestMemSys.rd_u32(hdr.addr).to_u64()
-    if count > GD_W2F_MAX_PATH_PTS { return .None }
-    let fa: [u64; 2] = [h, hdr.addr + 4u64]
-    let fill_mode = if gd_lo32(gd_call_dll_other(GPC_SELF_SLOT, GD_GP_DLL, "GdipGetPathFillMode", fa) ?? GD_GP_NOT_IMPL.to_u64()) == 0u32 {
-        port_guest_mem.GuestMemSys.rd_u32(hdr.addr + 4u64)
-    } else {
-        0u32
-    }
-    let xs: Vec<u32> = Vec.with_capacity(count)
-    let ys: Vec<u32> = Vec.with_capacity(count)
-    let ts: Vec<u8> = Vec.with_capacity(count)
-    if count > 0u64 {
-        let .Some(sc) = gd_scratch_alloc(count * 9u64) else { return .None }
-        defer gd_scratch_free(sc)
-        let pts_va = sc.addr
-        let tys_va = sc.addr + count * 8u64
-        let pa: [u64; 3] = [h, pts_va, count]
-        let ta: [u64; 3] = [h, tys_va, count]
-        if gd_lo32(gd_call_dll_other(GPC_SELF_SLOT, GD_GP_DLL, "GdipGetPathPoints", pa) ?? GD_GP_NOT_IMPL.to_u64()) != 0u32 {
-            return .None
-        }
-        if gd_lo32(gd_call_dll_other(GPC_SELF_SLOT, GD_GP_DLL, "GdipGetPathTypes", ta) ?? GD_GP_NOT_IMPL.to_u64()) != 0u32 {
-            return .None
-        }
-        for i in 0u64..count {
-            xs.push(port_guest_mem.GuestMemSys.rd_u32(pts_va + i * 8u64))
-            ys.push(port_guest_mem.GuestMemSys.rd_u32(pts_va + i * 8u64 + 4u64))
-            ts.push(port_guest_mem.GuestMemSys.rd_u8(tys_va + i))
-        }
-    }
-    .Some(win32_gdiplus_c.PathSnapshot {
-        fill_mode,
-        new_figure: count == 0u64,
-        xs_bits: move xs,
-        ys_bits: move ys,
-        types: move ts,
-    })
+    gd_w3c_get_path_data(h)
 }
 
 priv fn gd_v3_c_path_set(h: u64, snap: win32_gdiplus_c.PathSnapshot) -> bool needs {
@@ -222,32 +179,8 @@ priv fn gd_v3_c_path_set(h: u64, snap: win32_gdiplus_c.PathSnapshot) -> bool nee
     if h == 0u64 || n != snap.ys_bits.len() || n != snap.types.len() || n > GD_W2F_MAX_PATH_PTS {
         return false
     }
-    let ra: [u64; 1] = [h]
-    if gd_lo32(gd_call_dll_other(GPC_SELF_SLOT, GD_GP_DLL, "GdipResetPath", ra) ?? GD_GP_NOT_IMPL.to_u64()) != 0u32 {
-        return false
-    }
-    let fa: [u64; 2] = [h, snap.fill_mode.to_u64()]
-    if gd_lo32(gd_call_dll_other(GPC_SELF_SLOT, GD_GP_DLL, "GdipSetPathFillMode", fa) ?? GD_GP_NOT_IMPL.to_u64()) != 0u32 {
-        return false
-    }
-    if n == 0u64 { return true }
-    let .Some(sc) = gd_scratch_alloc(n * 9u64) else { return false }
-    defer gd_scratch_free(sc)
-    let pts_va = sc.addr
-    let tys_va = sc.addr + n * 8u64
-    for i in 0u64..n {
-        port_guest_mem.GuestMemSys.wr_u32(pts_va + i * 8u64, snap.xs_bits[i])
-        port_guest_mem.GuestMemSys.wr_u32(pts_va + i * 8u64 + 4u64, snap.ys_bits[i])
-        port_guest_mem.GuestMemSys.wr_u8(tys_va + i, snap.types[i])
-    }
-    let p: [u64; 4] = [pts_va, tys_va, n, snap.fill_mode.to_u64()]
-    let (st_c, tmp) = gd_gdip_out_handle(GPC_SELF_SLOT, "GdipCreatePath2", p, 0u32, 0u64, 0u64, 0u64, 0u64)
-    if st_c != 0u32 || tmp == 0u64 { return false }
-    let aa: [u64; 3] = [h, tmp, 0u64]
-    let ok = gd_lo32(gd_call_dll_other(GPC_SELF_SLOT, GD_GP_DLL, "GdipAddPathPath", aa) ?? GD_GP_NOT_IMPL.to_u64()) == 0u32
-    let da: [u64; 1] = [tmp]
-    let _ = gd_call_dll_other(GPC_SELF_SLOT, GD_GP_DLL, "GdipDeletePath", da)
-    ok
+    let packed = (snap.fill_mode & 1u32) | 0x200u32 | (if snap.new_figure { 0x100u32 } else { 0u32 })
+    gd_w3c_set_path_data(h, packed, snap.xs_bits.view_of(), snap.ys_bits.view_of(), snap.types.view_of()) == 0u32
 }
 
 priv fn gd_v3_brush_ext_invertible(
@@ -500,13 +433,14 @@ priv fn gd_v3_recording_frame_bounds_c(
 } {
     let rid = gd_v3_recorder_id_for_gfx(h)
     if rid == 0u32 { return .None }
-    sh.with { tbl =>
+    let reent = false
+    let res = sh.with { tbl =>
         match tbl.try_claim<Vec<win32_gdiplus_core.GdipCoreState>>(SLOT_GDIPLUS_CORE) {
             .Claimed { lease, value } => {
-                let res: Option<win32_gdiplus_c.GdiRect> = if !value.is_empty() {
+                let r: Option<win32_gdiplus_c.GdiRect> = if !value.is_empty() {
                     match win32_gdiplus_core.recording_frame_bounds(value[0u64], rid) {
-                        .Some(r) => .Some(win32_gdiplus_c.GdiRect {
-                            left: r.left, top: r.top, right: r.right, bottom: r.bottom,
+                        .Some(rc) => .Some(win32_gdiplus_c.GdiRect {
+                            left: rc.left, top: rc.top, right: rc.right, bottom: rc.bottom,
                         })
                         .None => .None
                     }
@@ -514,11 +448,13 @@ priv fn gd_v3_recording_frame_bounds_c(
                     .None
                 }
                 tbl.release<Vec<win32_gdiplus_core.GdipCoreState>>(SLOT_GDIPLUS_CORE, move lease, move value)
-                res
+                r
             }
-            .Invalid | .Reentrant | .Contended => .None
+            .Reentrant => { reent = true; Option.None }
+            .Invalid | .Contended => Option.None
         }
     }
+    if reent { gd_w3c_rec_bounds_get_c(rid) } else { res }
 }
 
 priv fn gd_v3_record_fill_path(
@@ -560,7 +496,7 @@ priv fn gd_v3_record_fill_path(
     }
     let path = win32_gdiplus_core.GpPathData { fill: fill_mode.cast_signed(), entries: move entries }
     let sh_core = sh.share()
-    provide { WaveGdiplusCoreHost(move sh_core) } {
+    let rc = provide { WaveGdiplusCoreHost(move sh_core) } {
         sh.with { tbl =>
             match tbl.try_claim<Vec<win32_gdiplus_core.GdipCoreState>>(SLOT_GDIPLUS_CORE) {
                 .Claimed { lease, value } => {
@@ -574,9 +510,15 @@ priv fn gd_v3_record_fill_path(
                     tbl.release<Vec<win32_gdiplus_core.GdipCoreState>>(SLOT_GDIPLUS_CORE, move lease, move value)
                     st
                 }
-                .Invalid | .Reentrant | .Contended => GD_GP_BUSY
+                .Reentrant => 0xFFFF_FFFFu32
+                .Invalid | .Contended => GD_GP_BUSY
             }
         }
+    }
+    if rc == 0xFFFF_FFFFu32 {
+        if gd_w3c_spool_fill_path(gs, col, fill_mode.cast_signed(), xs, ys, ts) { 0u32 } else { GD_GP_OOM }
+    } else {
+        rc
     }
 }
 
@@ -601,7 +543,7 @@ priv fn gd_v3_record_image_points(
     let p1 = win32_gdiplus_core.GpPointF { x: p1x, y: p1y }
     let p2 = win32_gdiplus_core.GpPointF { x: p2x, y: p2y }
     let src = win32_gdiplus_core.GpRectF { x: sx, y: sy, width: sw, height: sh_f }
-    sh.with { tbl =>
+    let rc = sh.with { tbl =>
         match tbl.try_claim<Vec<win32_gdiplus_core.GdipCoreState>>(SLOT_GDIPLUS_CORE) {
             .Claimed { lease, value } => {
                 let st = if !value.is_empty() {
@@ -614,8 +556,14 @@ priv fn gd_v3_record_image_points(
                 tbl.release<Vec<win32_gdiplus_core.GdipCoreState>>(SLOT_GDIPLUS_CORE, move lease, move value)
                 st
             }
-            .Invalid | .Reentrant | .Contended => GD_GP_BUSY
+            .Reentrant => 0xFFFF_FFFFu32
+            .Invalid | .Contended => GD_GP_BUSY
         }
+    }
+    if rc == 0xFFFF_FFFFu32 {
+        if gd_w3c_spool_image_points(gs, w, hp, pixels, p0x, p0y, p1x, p1y, p2x, p2y, sx, sy, sw, sh_f) { 0u32 } else { GD_GP_OOM }
+    } else {
+        rc
     }
 }
 
@@ -1006,6 +954,7 @@ priv fn gd_v3_gfx_invert_region(
 }
 
 priv fn gd_v3_draw_image_rect_rect(
+    sh: std.sync.Shared<port_wave_abi.ShardPkgTable>,
     g: u64,
     img: u64,
     dm: [f32; 6],
@@ -1017,6 +966,25 @@ priv fn gd_v3_draw_image_rect_rect(
 } {
     let aligned = dm[1u64] == 0.0f32 && dm[2u64] == 0.0f32
     let .Some(graw) = gd_gdip_read_graphics_raw(GPB_SELF_SLOT, g) else { return GD_GP_INVALID }
+    if graw.target_kind == 2u32 {
+        let .Some((iw, ih)) = gd_v3_image_dims(GPB_SELF_SLOT, img) else { return GD_GP_INVALID }
+        let px = match gd_gdip_read_argb_u32_rect(GPB_SELF_SLOT, img, 0i32, 0i32, iw, ih) {
+            .Ok(v) => move v
+            .Err(e) => return e
+        }
+        if effects is .Some(eff) {
+            for elem in mut px {
+                elem = win32_gdiplus_b.resolved_effects_apply(eff, elem)
+            }
+        }
+        return gd_v3_record_image_points(
+            sh, GPB_SELF_SLOT, g, iw, ih, px.view_of(),
+            dm[4u64], dm[5u64],
+            dm[4u64] + dm[0u64], dm[5u64] + dm[1u64],
+            dm[4u64] + dm[2u64], dm[5u64] + dm[3u64],
+            src.x, src.y, src.width, src.height,
+        )
+    }
     if effects is .Some(eff) {
         let .Some((iw, ih)) = gd_v3_image_dims(GPB_SELF_SLOT, img) else { return GD_GP_INVALID }
         let px = match gd_gdip_read_argb_u32_rect(GPB_SELF_SLOT, img, 0i32, 0i32, iw, ih) {
@@ -1063,7 +1031,9 @@ priv fn gd_v3_draw_image_rect_rect(
         gd_f32_u64(src.x), gd_f32_u64(src.y), gd_f32_u64(src.width), gd_f32_u64(src.height),
         2u64, 0u64, 0u64, 0u64,
     ]
+    gd_w3c_bypass_enter()
     let st = gd_lo32(gd_call_dll_other_xmm(GPB_SELF_SLOT, GD_GP_DLL, "GdipDrawImageRectRect", draw_a, 0x0Cu32, 0u64, 0u64, dx, dy) ?? GD_GP_NOT_IMPL.to_u64())
+    gd_w3c_bypass_leave()
     if old_hm != 0u64 {
         if have_m {
             let rwa: [u64; 2] = [g, old_hm]
@@ -1141,6 +1111,56 @@ priv fn gd_v3_gdi_gradient_fill(
     let .Ok(npix) = try std.u64.checked_mul(w.to_u64(), hp.to_u64()) else { return .Err(GD_GP_OOM) }
     let want = npix * 4u64
     if want == 0u64 || want > GD_MAX_PIXELS_BYTES { return .Err(GD_GP_INVALID) }
+    if mode == 0u32 || mode == 1u32 {
+        let out = gd_v3_vec_u32_zero(npix)
+        let vcnt = verts.len() / 4u64
+        let vert = mode == 1u32
+        let wi = w.to_i32()
+        let hi = hp.to_i32()
+        let mi = 0u64
+        while mi + 1u64 < mesh.len() {
+            let i0 = mesh[mi].to_u64()
+            let i1 = mesh[mi + 1u64].to_u64()
+            mi += 2u64
+            if i0 >= vcnt || i1 >= vcnt { continue }
+            let x0 = verts[i0 * 4u64].cast_signed()
+            let y0 = verts[i0 * 4u64 + 1u64].cast_signed()
+            let x1 = verts[i1 * 4u64].cast_signed()
+            let y1 = verts[i1 * 4u64 + 1u64].cast_signed()
+            let start = if vert { y0.to_i64() } else { x0.to_i64() }
+            let span = (if vert { y1.to_i64() } else { x1.to_i64() }) - start
+            if span == 0i64 { continue }
+            let rg0 = verts[i0 * 4u64 + 2u64]
+            let ba0 = verts[i0 * 4u64 + 3u64]
+            let rg1 = verts[i1 * 4u64 + 2u64]
+            let ba1 = verts[i1 * 4u64 + 3u64]
+            let r0 = (rg0 & 0xFFFFu32).to_i64()
+            let g0 = (rg0 >> 16u32).to_i64()
+            let b0 = (ba0 & 0xFFFFu32).to_i64()
+            let a0 = (ba0 >> 16u32).to_i64()
+            let r1 = (rg1 & 0xFFFFu32).to_i64()
+            let g1 = (rg1 >> 16u32).to_i64()
+            let b1 = (ba1 & 0xFFFFu32).to_i64()
+            let a1 = (ba1 >> 16u32).to_i64()
+            let lx = std.num.max(std.num.min(x0, x1), 0i32)
+            let rx = std.num.min(std.num.max(x0, x1), wi)
+            let ty = std.num.max(std.num.min(y0, y1), 0i32)
+            let by = std.num.min(std.num.max(y0, y1), hi)
+            if rx <= lx || by <= ty { continue }
+            for y in ty..by {
+                for x in lx..rx {
+                    let t = (if vert { y.to_i64() } else { x.to_i64() }) - start
+                    let u = span - t
+                    let rv = (((r0 * u + r1 * t) / span) / 256i64).to_u32() & 0xFFu32
+                    let gv = (((g0 * u + g1 * t) / span) / 256i64).to_u32() & 0xFFu32
+                    let bv = (((b0 * u + b1 * t) / span) / 256i64).to_u32() & 0xFFu32
+                    let av = (((a0 * u + a1 * t) / span) / 256i64).to_u32() & 0xFFu32
+                    out[y.to_u64() * w.to_u64() + x.to_u64()] = (av << 24u32) | (rv << 16u32) | (gv << 8u32) | bv
+                }
+            }
+        }
+        return .Ok(move out)
+    }
     let b = std.bytes.Bytes.with_capacity(8u64 + (verts.len() + mesh.len()) * 4u64)
     b.push_u32_le(verts.len().to_u32())
     b.push_u32_le(mesh.len().to_u32())

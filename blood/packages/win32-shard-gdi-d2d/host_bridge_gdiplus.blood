@@ -148,16 +148,7 @@ priv layer WaveGdiplusCoreHost(
     }
 
     fn set_image_palette(handle: u64, palette: win32_gdiplus_core.GpPalette) -> u32 {
-        let n = palette.entries.len()
-        let .Some(sc) = gd_scratch_alloc(8u64 + n * 4u64) else { return win32_gdiplus_core.STATUS_OUT_OF_MEMORY }
-        defer gd_scratch_free(sc)
-        port_guest_mem.GuestMemSys.wr_u32(sc.addr + 0u64, palette.flags)
-        port_guest_mem.GuestMemSys.wr_u32(sc.addr + 4u64, n.to_u32())
-        for i in 0u64..n {
-            port_guest_mem.GuestMemSys.wr_u32(sc.addr + 8u64 + i * 4u64, palette.entries[i])
-        }
-        let a: [u64; 2] = [handle, sc.addr]
-        gd_lo32(gd_call_dll_other(GPCORE_SELF_SLOT, GD_GP_DLL, "GdipSetImagePalette", a) ?? GD_GP_NOT_IMPL.to_u64())
+        gd_w3c_set_image_palette(handle, palette.flags, palette.entries.view_of())
     }
 
     fn dispose_image(handle: u64) -> u32 {
@@ -326,8 +317,19 @@ priv layer WaveGdiplusCoreHost(
     }
 
     fn get_image_graphics_context(image: u64) -> win32_gdiplus_core.HostStatusHandle {
+        if gd_shared_lookup(GD_SHK_MF_REC_ID, image) is .Some((rid_u, _)) && rid_u != 0u64 {
+            let (st, h) = gd_w3c_create_rec_gfx(96.0f32, 96.0f32)
+            if st == 0u32 && h != 0u64 {
+                gd_shared_reg(GD_SHK_GFX_TARGET, h, 2u64, rid_u)
+                gd_shared_reg(GD_W3C_SHK_REC_GFX_IMG, h, image, rid_u)
+                gd_shared_reg(GD_W3C_SHK_REC_OPEN, image, h, rid_u)
+            }
+            return win32_gdiplus_core.HostStatusHandle { status: st, handle: h }
+        }
         let p: [u64; 1] = [image]
+        gd_w3c_bypass_enter()
         let (status, handle) = gd_gdip_out_handle(GPCORE_SELF_SLOT, "GdipGetImageGraphicsContext", p, 0u32, 0u64, 0u64, 0u64, 0u64)
+        gd_w3c_bypass_leave()
         if status == 0u32 && handle != 0u64 {
             gd_shared_reg(GD_SHK_GFX_TARGET, handle, 0u64, image)
         }
@@ -336,8 +338,16 @@ priv layer WaveGdiplusCoreHost(
 
     fn delete_graphics(graphics: u64) -> u32 {
         let a: [u64; 1] = [graphics]
+        gd_w3c_bypass_enter()
         let st = gd_lo32(gd_call_dll_other(GPCORE_SELF_SLOT, GD_GP_DLL, "GdipDeleteGraphics", a) ?? GD_GP_NOT_IMPL.to_u64())
-        if st == 0u32 { gd_shared_rem(GD_SHK_GFX_TARGET, graphics) }
+        gd_w3c_bypass_leave()
+        if st == 0u32 {
+            if gd_shared_lookup(GD_W3C_SHK_REC_GFX_IMG, graphics) is .Some((img, _)) {
+                gd_shared_rem(GD_W3C_SHK_REC_OPEN, img)
+                gd_shared_rem(GD_W3C_SHK_REC_GFX_IMG, graphics)
+            }
+            gd_shared_rem(GD_SHK_GFX_TARGET, graphics)
+        }
         st
     }
 
@@ -412,6 +422,13 @@ priv layer WaveGdiplusCoreHost(
         }
         if res.status == 0u32 && res.handle != 0u64 {
             gd_shared_reg(GD_SHK_MF_REC_ID, res.handle, rid.to_u64(), 0u64)
+            if (fl & 1u32) != 0u32 || (b.width > 0.0f32 && b.height > 0.0f32) {
+                let l = std.f32.round(b.x).to_i32_sat()
+                let t = std.f32.round(b.y).to_i32_sat()
+                let rr = std.f32.round(b.x + b.width).to_i32_sat()
+                let bb = std.f32.round(b.y + b.height).to_i32_sat()
+                gd_w3c_rec_bounds_put(rid, l, t, rr, bb)
+            }
         }
         res
     }
@@ -435,11 +452,16 @@ priv layer WaveGdiplusCoreHost(
             }
         }
         if st == 0u32 {
+            if gd_shared_lookup(GD_SHK_MF_REC_ID, handle) is .Some((rid_u, _)) {
+                gd_shared_rem(GD_W3C_SHK_REC_BOUNDS, rid_u)
+            }
             gd_shared_rem(GD_SHK_MF_REC_ID, handle)
             gd_w25_mf_cache_rem(handle)
         }
         st
     }
+
+    fn recording_spool_take(rid: u32) -> Vec<u8> { gd_w3c_spool_take(rid) }
 
     fn metafile_load(move bytes: Vec<u8>) -> win32_gdiplus_core.HostStatusHandle {
         let sh_c = sh.share()
@@ -816,8 +838,8 @@ priv layer WaveGdiplusCoreHost(
     fn wic_encode_image(png: bool, w: u32, h: u32, fmt: u32, s: u32, px: [u8], pal: [u32], xr: f64, yr: f64) -> Option<Vec<u8>> {
         gd_wic_encode_image(png, w, h, fmt, s, px, pal, xr, yr)
     }
-    fn codec_encode_frames(cid: u32, frames: [win32_gdiplus_core.HostEncodingFrame], _sk: u32, _sq: f64, _st: u16) -> Option<Vec<u8>> {
-        gd_codec_encode_frames(cid, frames)
+    fn codec_encode_frames(cid: u32, frames: [win32_gdiplus_core.HostEncodingFrame], sk: u32, sq: f64, st: u16) -> Option<Vec<u8>> {
+        gd_codec_encode_frames(cid, frames, sk, sq, st)
     }
     fn codec_decode_frame0(bytes: [u8]) -> Option<win32_gdiplus_core.HostBgraBitmap> {
         gd_codec_decode_frame0(bytes)
@@ -861,23 +883,18 @@ priv layer WaveGdiplusCHost(
     fn path_create(snap: win32_gdiplus_c.PathSnapshot) -> Option<u64> {
         let n = snap.xs_bits.len()
         if n != snap.ys_bits.len() || n != snap.types.len() { return .None }
-        if n == 0u64 {
-            let p: [u64; 1] = [snap.fill_mode.to_u64()]
-            let (st, h) = gd_gdip_out_handle(GPC_SELF_SLOT, "GdipCreatePath", p, 0u32, 0u64, 0u64, 0u64, 0u64)
-            return if st == 0u32 { .Some(h) } else { .None }
+        let p: [u64; 1] = [(snap.fill_mode & 1u32).to_u64()]
+        let (st, h) = gd_gdip_out_handle(GPC_SELF_SLOT, "GdipCreatePath", p, 0u32, 0u64, 0u64, 0u64, 0u64)
+        if st != 0u32 || h == 0u64 { return .None }
+        if n > 0u64 {
+            let packed = (snap.fill_mode & 1u32) | 0x200u32 | (if snap.new_figure { 0x100u32 } else { 0u32 })
+            if gd_w3c_set_path_data(h, packed, snap.xs_bits.view_of(), snap.ys_bits.view_of(), snap.types.view_of()) != 0u32 {
+                let da: [u64; 1] = [h]
+                let _ = gd_w3c_raw_gp(GPC_SELF_SLOT, "GdipDeletePath", da)
+                return .None
+            }
         }
-        let .Some(sc) = gd_scratch_alloc(n * 9u64) else { return .None }
-        defer gd_scratch_free(sc)
-        let pts_va = sc.addr
-        let tys_va = sc.addr + n * 8u64
-        for i in 0u64..n {
-            port_guest_mem.GuestMemSys.wr_u32(pts_va + i * 8u64, snap.xs_bits[i])
-            port_guest_mem.GuestMemSys.wr_u32(pts_va + i * 8u64 + 4u64, snap.ys_bits[i])
-            port_guest_mem.GuestMemSys.wr_u8(tys_va + i, snap.types[i])
-        }
-        let p: [u64; 4] = [pts_va, tys_va, n, snap.fill_mode.to_u64()]
-        let (st, h) = gd_gdip_out_handle(GPC_SELF_SLOT, "GdipCreatePath2", p, 0u32, 0u64, 0u64, 0u64, 0u64)
-        if st == 0u32 { .Some(h) } else { .None }
+        .Some(h)
     }
 
     fn cap_get_base(h: u64) -> Option<win32_gdiplus_c.CustomCapBaseInfo> { gd_w2f_cap_get_base(h) }
@@ -1017,9 +1034,20 @@ priv layer WaveGdiplusCHost(
         let cf = port_guest_mem.GuestMemSys.rd_u32(sc.addr + 8u64).cast_signed()
         gd_scratch_free(sc)
         if !ok { return win32_gdiplus_c.GP_INVALID_PARAMETER }
-        // `win32_gdiplus` does not expose in-place format/size mutation over `WaveHost`.
-        if cw != data.width || ch != data.height || cf != data.format {
+        if cw != data.width || ch != data.height {
             return win32_gdiplus_c.GP_NOT_IMPLEMENTED
+        }
+        if cf != data.format {
+            let rc = gd_w3c_set_bitmap_extra_format(
+                h, data.format, data.stride.to_u32(), data.bytes.view_of(),
+                data.palette_flags, data.palette_entries.view_of(),
+            )
+            if rc != 0u32 { return rc }
+            let is_basic = data.format == 0x0002_1808i32
+                || data.format == 0x0002_2009i32
+                || data.format == 0x0026_200Ai32
+                || data.format == 0x000E_200Bi32
+            if !is_basic { return 0u32 }
         }
         gd_gdip_lock_write_rect(GPC_SELF_SLOT, h, 0i32, 0i32, data.width, data.height, data.format, data.stride, data.bytes.view_of())
     }
@@ -1075,15 +1103,15 @@ priv layer WaveGdiplusCHost(
             interpolation_mode: g.interp
             compositing_mode: g.compositing
             pixel_offset: g.pixel_offset
-            origin_x: 0i32
-            origin_y: 0i32
-            bounds_left: 0i32
-            bounds_top: 0i32
+            origin_x: gd_w3c_get_gfx_origin(sh, h).0
+            origin_y: gd_w3c_get_gfx_origin(sh, h).1
+            bounds_left: g.bounds_l
+            bounds_top: g.bounds_t
             bounds_right: g.bounds_w
             bounds_bottom: g.bounds_h
             has_clip_rect: g.has_clip
             clip_rect: win32_gdiplus_c.GpRectF { x: g.clip_x, y: g.clip_y, width: g.clip_w, height: g.clip_h }
-            has_dc_lease: false
+            has_dc_lease: gd_w2f_is_dc_busy(h)
         })
     }
     fn graphics_reset_page_transform(h: u64) -> u32 {

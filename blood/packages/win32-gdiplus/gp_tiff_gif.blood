@@ -574,6 +574,25 @@ priv fn tiff_read_u32_list(d: [u8], ent: u64, ftype: u16, cnt: u64, big: bool) -
     .Some(move out)
 }
 
+priv fn tiff_read_rational(d: [u8], ent: u64, ftype: u16, cnt: u64, big: bool) -> Option<f64> {
+    if ftype != 5u16 || cnt < 1u64 { return .None }
+    let off = tiff_u32(d, ent + 8u64, big).to_u64()
+    if off + 8u64 > d.len() { return .None }
+    let num = tiff_u32(d, off, big)
+    let den = tiff_u32(d, off + 4u64, big)
+    if den == 0u32 { return .None }
+    .Some(num.to_f64() / den.to_f64())
+}
+
+priv fn tiff_palette_from_cmap(cmap: [u32]) -> GpPaletteData {
+    let n = cmap.len() / 3u64
+    let entries: Vec<u32> = Vec.with_capacity(n)
+    for i in 0u64..n {
+        entries.push(pack_argb(255u8, (cmap[i] >> 8).to_u8(), (cmap[n + i] >> 8).to_u8(), (cmap[2u64 * n + i] >> 8).to_u8()))
+    }
+    GpPaletteData { flags: 0u32, entries: move entries }
+}
+
 priv fn tiff_decode_ifd(d: [u8], ifd_off: u64, big: bool) -> Result<(GpDecodedFrame, u64), u32> {
     if ifd_off + 2u64 > d.len() { return .Err(GP_UNKNOWN_IMAGE_FORMAT) }
     let nent = tiff_u16(d, ifd_off, big).to_u64()
@@ -586,6 +605,9 @@ priv fn tiff_decode_ifd(d: [u8], ifd_off: u64, big: bool) -> Result<(GpDecodedFr
     let comp: u16 = 1u16
     let photo: u32 = 1u32
     let rps: u32 = 0u32
+    let xres_opt: Option<f64> = .None
+    let yres_opt: Option<f64> = .None
+    let res_unit: u32 = 2u32
     let strip_offs: Vec<u32> = Vec.new()
     let strip_cnts: Vec<u32> = Vec.new()
     let cmap: Vec<u32> = Vec.new()
@@ -612,6 +634,9 @@ priv fn tiff_decode_ifd(d: [u8], ifd_off: u64, big: bool) -> Result<(GpDecodedFr
             279u16 => {
                 if tiff_read_u32_list(d, e, ftype, cnt, big) is .Some(v) { strip_cnts = move v }
             }
+            282u16 => xres_opt = tiff_read_rational(d, e, ftype, cnt, big)
+            283u16 => yres_opt = tiff_read_rational(d, e, ftype, cnt, big)
+            296u16 => res_unit = tiff_read_scalar_u32(d, e, ftype, big)
             320u16 => {
                 if tiff_read_u32_list(d, e, ftype, cnt, big) is .Some(v) { cmap = move v }
             }
@@ -676,7 +701,8 @@ priv fn tiff_decode_ifd(d: [u8], ifd_off: u64, big: bool) -> Result<(GpDecodedFr
     let pal: Option<GpPaletteData> = .None
     if bps == 1u32 && spp == 1u32 {
         out_fmt = PIXEL_FORMAT_1BPP_INDEXED
-        let white_is_zero = photo == 0u32 || comp == TIFF_COMP_CCITT3 || comp == TIFF_COMP_CCITT4
+        let is_pal = photo == 3u32 && cmap.len() >= 3u64
+        let white_is_zero = !is_pal && (photo == 0u32 || comp == TIFF_COMP_CCITT3 || comp == TIFF_COMP_CCITT4)
         let .Ok(rs) = (try port_bytes.align_up_u64(row_bytes, 4u64)) else { return .Err(GP_OUT_OF_MEMORY) }
         raw_stride = rs.to_u32()
         raw = Vec.zeroed_u8(rs * hu)
@@ -686,24 +712,19 @@ priv fn tiff_decode_ifd(d: [u8], ifd_off: u64, big: bool) -> Result<(GpDecodedFr
                 raw[y * rs + i] = if white_is_zero { b ^ 0xFFu8 } else { b }
             }
         }
-        let p = default_palette_for(PIXEL_FORMAT_1BPP_INDEXED)
+        let p = if is_pal { tiff_palette_from_cmap(cmap.view_of()) } else { default_palette_for(PIXEL_FORMAT_1BPP_INDEXED) }
         argb = build_argb_from_raw(PIXEL_FORMAT_1BPP_INDEXED, w, h, raw.view_of(), raw_stride, .Some(clone_palette(p)))
         pal = .Some(move p)
-    } else if bps == 8u32 && spp == 1u32 && photo == 3u32 && !cmap.is_empty() {
-        out_fmt = PIXEL_FORMAT_8BPP_INDEXED
-        let n = cmap.len() / 3u64
-        let entries: Vec<u32> = Vec.with_capacity(n)
-        for i in 0u64..n {
-            entries.push(pack_argb(255u8, (cmap[i] >> 8).to_u8(), (cmap[n + i] >> 8).to_u8(), (cmap[2u64 * n + i] >> 8).to_u8()))
-        }
-        let p = GpPaletteData { flags: 0u32, entries: move entries }
+    } else if (bps == 4u32 || bps == 8u32) && spp == 1u32 && photo == 3u32 && cmap.len() >= 3u64 {
+        out_fmt = if bps == 4u32 { PIXEL_FORMAT_4BPP_INDEXED } else { PIXEL_FORMAT_8BPP_INDEXED }
+        let p = tiff_palette_from_cmap(cmap.view_of())
         let .Ok(rs) = (try port_bytes.align_up_u64(row_bytes, 4u64)) else { return .Err(GP_OUT_OF_MEMORY) }
         raw_stride = rs.to_u32()
         raw = Vec.zeroed_u8(rs * hu)
         for y in 0u64..hu {
             for i in 0u64..row_bytes { raw[y * rs + i] = decoded[y * row_bytes + i] }
         }
-        argb = build_argb_from_raw(PIXEL_FORMAT_8BPP_INDEXED, w, h, raw.view_of(), raw_stride, .Some(clone_palette(p)))
+        argb = build_argb_from_raw(out_fmt, w, h, raw.view_of(), raw_stride, .Some(clone_palette(p)))
         pal = .Some(move p)
     } else if bps == 8u32 && spp == 1u32 {
         out_fmt = PIXEL_FORMAT_24BPP_RGB
@@ -730,9 +751,23 @@ priv fn tiff_decode_ifd(d: [u8], ifd_off: u64, big: bool) -> Result<(GpDecodedFr
     } else {
         return .Err(GP_UNKNOWN_IMAGE_FORMAT)
     }
+    let dpi_x: f32 = DEFAULT_DPI
+    let dpi_y: f32 = DEFAULT_DPI
+    let has_dpi = false
+    let res_scale: f64 = if res_unit == 3u32 { 2.54f64 } else { 1.0f64 }
+    if res_unit != 1u32 {
+        if xres_opt is .Some(xv) && xv > 0.0f64 && std.f64.is_finite(xv) {
+            dpi_x = (xv * res_scale).to_f32()
+            has_dpi = true
+        }
+        if yres_opt is .Some(yv) && yv > 0.0f64 && std.f64.is_finite(yv) {
+            dpi_y = (yv * res_scale).to_f32()
+            has_dpi = true
+        }
+    }
     let frame = GpDecodedFrame {
         width: w, height: h, pixel_format: out_fmt, raw_format: IMAGE_FORMAT_TIFF,
-        dpi_x: DEFAULT_DPI, dpi_y: DEFAULT_DPI, has_real_dpi: false,
+        dpi_x, dpi_y, has_real_dpi: has_dpi,
         argb_pixels: move argb, raw_bytes: move raw, raw_stride, palette: move pal,
     }
     .Ok((move frame, next_ifd))

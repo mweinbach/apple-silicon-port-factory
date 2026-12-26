@@ -16,7 +16,7 @@ priv const PIXEL_FORMAT_16BPP_ARGB1555: i32 = 0x0006_1007
 priv const PIXEL_FORMAT_32BPP_CMYK: i32 = 0x0000_200F
 priv const PIXEL_FORMAT_48BPP_RGB: i32 = 0x0010_300C
 priv const PIXEL_FORMAT_64BPP_ARGB: i32 = 0x0034_400D
-priv const PIXEL_FORMAT_64BPP_PARGB: i32 = 0x001A_400E
+priv const PIXEL_FORMAT_64BPP_PARGB: i32 = 0x001C_400E
 
 priv const PALETTE_FLAGS_HAS_ALPHA: u32 = 0x0000_0001
 priv const PALETTE_FLAGS_GRAY_SCALE: u32 = 0x0000_0002
@@ -205,9 +205,6 @@ priv fn pf_lock_allowed(src_fmt: i32, req_fmt: i32) -> bool {
     if req_fmt == PIXEL_FORMAT_16BPP_GRAY_SCALE || req_fmt == PIXEL_FORMAT_32BPP_CMYK {
         return false
     }
-    if pf_is_indexed(req_fmt) {
-        return false
-    }
     true
 }
 
@@ -330,6 +327,66 @@ priv fn indexed_get_px(fmt: i32, row: [u8], x: u64) -> u64 {
         if (x & 1u64) == 0 { (byte >> 4).to_u64() } else { (byte & 0x0Fu8).to_u64() }
     } else {
         row[x].to_u64()
+    }
+}
+
+priv fn indexed_set_px(fmt: i32, mut row: [u8], x: u64, idx: u8) {
+    if fmt == PIXEL_FORMAT_1BPP_INDEXED {
+        let sh = 7u32 - (x & 7u64).to_u32()
+        let mask = ((1u32 << sh).to_u8()) ^ 0xFFu8
+        row[x >> 3] = (row[x >> 3] & mask) | (((idx.to_u32() & 1u32) << sh).to_u8())
+    } else if fmt == PIXEL_FORMAT_4BPP_INDEXED {
+        if (x & 1u64) == 0 {
+            row[x >> 1] = (row[x >> 1] & 0x0Fu8) | ((idx & 0x0Fu8) << 4)
+        } else {
+            row[x >> 1] = (row[x >> 1] & 0xF0u8) | (idx & 0x0Fu8)
+        }
+    } else {
+        row[x] = idx
+    }
+}
+
+priv fn palette_nearest_in(entries: [u32], limit: u64, argb: u32) -> u8 {
+    let n = std.num.min(entries.len(), limit)
+    if n == 0u64 { return 0u8 }
+    let (a0, r0, g0, b0) = unpack_argb(argb)
+    let best_i = 0u64
+    let best_d = std.i64.MAX
+    for i in 0u64..n {
+        let (a1, r1, g1, b1) = unpack_argb(entries[i])
+        let da = a0.to_i64() - a1.to_i64()
+        let dr = r0.to_i64() - r1.to_i64()
+        let dg = g0.to_i64() - g1.to_i64()
+        let db = b0.to_i64() - b1.to_i64()
+        let d = da * da + dr * dr + dg * dg + db * db
+        if d < best_d {
+            best_d = d
+            best_i = i
+            if d == 0i64 { break }
+        }
+    }
+    best_i.to_u8()
+}
+
+priv fn indexed_max_entries(fmt: i32) -> u64 {
+    if fmt == PIXEL_FORMAT_1BPP_INDEXED { 2u64 }
+    else if fmt == PIXEL_FORMAT_4BPP_INDEXED { 16u64 }
+    else { 256u64 }
+}
+
+priv fn encode_bgra_to_indexed_row(
+    fmt: i32,
+    src_bgra: [u8],
+    width: u32,
+    entries: [u32],
+    mut dst: [u8],
+) {
+    let lim = indexed_max_entries(fmt)
+    for i in 0u64..dst.len() { dst[i] = 0u8 }
+    for x in 0u64..width.to_u64() {
+        let o = x * 4u64
+        let argb = pack_argb(src_bgra[o + 3u64], src_bgra[o + 2u64], src_bgra[o + 1u64], src_bgra[o])
+        indexed_set_px(fmt, mut dst, x, palette_nearest_in(entries, lim, argb))
     }
 }
 
@@ -823,7 +880,16 @@ priv fn ext_lock_bits(
                     for i in 0u64..(bmp_w.to_u64() * 4u64) { bgra_full[i] = bmp_pixels[off + i] }
                 }
                 let r_off = rx.to_u64() * 4u64
-                encode_bgra_to_row(req_fmt, bgra_full.view_of()[r_off..r_off + rw.to_u64() * 4u64], rw, mut drow.view_of_mut())
+                if pf_is_indexed(req_fmt) {
+                    let fb = default_palette_for(req_fmt)
+                    let entries = match ex.palette {
+                        .Some(p) => p.entries.view_of()
+                        .None => fb.entries.view_of()
+                    }
+                    encode_bgra_to_indexed_row(req_fmt, bgra_full.view_of()[r_off..r_off + rw.to_u64() * 4u64], rw, entries, mut drow.view_of_mut())
+                } else {
+                    encode_bgra_to_row(req_fmt, bgra_full.view_of()[r_off..r_off + rw.to_u64() * 4u64], rw, mut drow.view_of_mut())
+                }
             }
             let rva = strided_row_va(buf_va, stride, y.to_u64())
             if !guest_wr_bytes(rva, drow.view_of()) {
@@ -925,6 +991,39 @@ priv fn ext_unlock_bits(
                     decode_row_to_bgra(src_fmt, lrow.view_of(), lk.width, ex.palette, mut bgra.view_of_mut())
                 } else {
                     decode_row_to_bgra(lk.format_raw, lrow.view_of(), lk.width, ex.palette, mut bgra.view_of_mut())
+                    if ex.has_ext_format {
+                        if pf_is_indexed(src_fmt) {
+                            if ext_read_raw_row(ex, dy, src_rb, mut srow.view_of_mut()) {
+                                let lim = indexed_max_entries(src_fmt)
+                                let fb = default_palette_for(src_fmt)
+                                let entries = match ex.palette {
+                                    .Some(p) => p.entries.view_of()
+                                    .None => fb.entries.view_of()
+                                }
+                                for i in 0u32..lk.width {
+                                    let o = i.to_u64() * 4u64
+                                    let new_argb = pack_argb(bgra[o + 3u64], bgra[o + 2u64], bgra[o + 1u64], bgra[o])
+                                    let tx = lk.x.to_u64() + i.to_u64()
+                                    let cur_idx = indexed_get_px(src_fmt, srow.view_of(), tx)
+                                    let cur_argb = if cur_idx < entries.len() { entries[cur_idx] } else { 0xFF00_0000u32 }
+                                    if cur_idx >= entries.len() || cur_argb != new_argb {
+                                        indexed_set_px(src_fmt, mut srow.view_of_mut(), tx, palette_nearest_in(entries, lim, new_argb))
+                                    }
+                                }
+                                let _ = ext_write_raw_row(mut ex, dy, src_rb, srow.view_of())
+                            }
+                        } else if pf_row_bytes(src_fmt, lk.width.to_u64()) is .Some(erb) {
+                            let erow = Vec.zeroed_u8(erb)
+                            encode_bgra_to_row(src_fmt, bgra.view_of(), lk.width, mut erow.view_of_mut())
+                            let bpx = pf_bpp(src_fmt) / 8u64
+                            if lk.x == 0 && lk.width == bmp.width {
+                                let _ = ext_write_raw_row(mut ex, dy, src_rb, erow.view_of())
+                            } else if bpx > 0u64 && ext_read_raw_row(ex, dy, src_rb, mut srow.view_of_mut()) {
+                                for i in 0u64..erb { srow[lk.x.to_u64() * bpx + i] = erow[i] }
+                                let _ = ext_write_raw_row(mut ex, dy, src_rb, srow.view_of())
+                            }
+                        }
+                    }
                 }
                 for i in 0u32..lk.width {
                     let o = i.to_u64() * 4u64
@@ -934,7 +1033,7 @@ priv fn ext_unlock_bits(
         }
     }
     ex.active_ext_lock = .None
-    if ex.has_ext_format || ex.palette.is_some() || !ex.frames.is_empty()
+    if ex.has_ext_format || ex.ext_scan0 != 0 || ex.palette.is_some() || !ex.frames.is_empty()
         || !ex.ico_entries.is_empty() || ex.frame_dim != FRAME_DIMENSION_PAGE
     {
         st.bmp_extra.insert(bmp_h, move ex)
@@ -1037,6 +1136,43 @@ priv fn gdip_sync_aliased_shadow(mut st: GdiplusState, bmp_h: u64) needs { port_
     put_bitmap(mut st, idx, move bmp)
 }
 
+priv fn gdip_gfx_target_handle(mut st: GdiplusState, g_h: u64) -> u64 {
+    if g_h == 0u64 { return 0u64 }
+    let .Some((gi, g)) = take_graphics(mut st, g_h) else { return 0u64 }
+    let target = g.target_bitmap
+    put_graphics(mut st, gi, move g)
+    target
+}
+
+priv fn gdip_sync_gfx_aliased_target(mut st: GdiplusState, g_h: u64) needs { port_guest_mem.GuestMemSys } {
+    let target = gdip_gfx_target_handle(mut st, g_h)
+    if target != 0u64 { gdip_sync_aliased_shadow(mut st, target) }
+}
+
+priv fn gdip_flush_gfx_aliased_target(mut st: GdiplusState, g_h: u64) needs { port_guest_mem.GuestMemSys } {
+    let target = gdip_gfx_target_handle(mut st, g_h)
+    if target == 0u64 { return }
+    let aliased = match st.bmp_extra.get_view(target) {
+        .Some(ex) => ex.has_ext_format && ex.ext_scan0 != 0 && !pf_is_indexed(ex.format_raw)
+        .None => false
+    }
+    if !aliased { return }
+    let .Some((idx, bmp)) = take_bitmap(mut st, target) else { return }
+    if st.bmp_extra.remove(target) is .Some(ex) {
+        if pf_row_bytes(ex.format_raw, bmp.width.to_u64()) is .Some(rb) {
+            let row = Vec.zeroed_u8(rb)
+            let w4 = bmp.width.to_u64() * 4u64
+            for y in 0u32..bmp.height {
+                let off = y.to_u64() * w4
+                encode_bgra_to_row(ex.format_raw, bmp.pixels.view_of()[off..off + w4], bmp.width, mut row.view_of_mut())
+                let _ = ext_write_raw_row(mut ex, y, rb, row.view_of())
+            }
+        }
+        st.bmp_extra.insert(target, move ex)
+    }
+    put_bitmap(mut st, idx, move bmp)
+}
+
 priv fn ext_clone_bitmap_area(
     mut st: GdiplusState,
     ux: u32,
@@ -1074,6 +1210,11 @@ priv fn ext_clone_bitmap_area(
     let .Ok(rs) = (try port_bytes.align_up_u64(rb, 4u64)) else {
         if src_ex is .Some(e) { st.bmp_extra.insert(src_h, move e) }
         return .Err(GP_OUT_OF_MEMORY)
+    }
+    let dst_pal: Option<GpPaletteData> = if pf_is_indexed(dst_fmt) {
+        if src_pal.is_some() { clone_opt_palette(src_pal) } else { .Some(default_palette_for(dst_fmt)) }
+    } else {
+        .None
     }
     let raw_out = Vec.zeroed_u8(rs * uh.to_u64())
     let argb_out = Vec.zeroed_u8(uw.to_u64() * uh.to_u64() * 4u64)
@@ -1114,15 +1255,51 @@ priv fn ext_clone_bitmap_area(
             for i in 0u64..slice.len() { argb_out[ry.to_u64() * uw.to_u64() * 4u64 + i] = slice[i] }
             if pf_is_ext(dst_fmt) && !pf_is_indexed(dst_fmt) {
                 encode_bgra_to_row(dst_fmt, slice, uw, mut raw_out.items.slice_mut(doff, doff + rb))
+            } else if pf_is_indexed(dst_fmt) {
+                if dst_pal is .Some(dp) && !dp.entries.is_empty() {
+                    let bpp = pf_bpp(dst_fmt)
+                    let ent = dp.entries.view_of()
+                    for i in 0u64..uw.to_u64() {
+                        let pb = slice[i * 4u64].to_i64()
+                        let pg = slice[i * 4u64 + 1u64].to_i64()
+                        let pr = slice[i * 4u64 + 2u64].to_i64()
+                        let pa = slice[i * 4u64 + 3u64].to_i64()
+                        let best: u8 = 0u8
+                        let best_d: i64 = std.i64.MAX
+                        for k in 0u64..ent.len() {
+                            let c = ent[k]
+                            let ca = ((c >> 24u32) & 0xFFu32).to_i64()
+                            let cr = ((c >> 16u32) & 0xFFu32).to_i64()
+                            let cg = ((c >> 8u32) & 0xFFu32).to_i64()
+                            let cb = (c & 0xFFu32).to_i64()
+                            let da = pa - ca
+                            let dr = pr - cr
+                            let dg = pg - cg
+                            let db = pb - cb
+                            let d = da * da + dr * dr + dg * dg + db * db
+                            if d < best_d {
+                                best_d = d
+                                best = k.to_u8()
+                                if d == 0i64 { break }
+                            }
+                        }
+                        if bpp == 1u64 {
+                            if (best & 1u8) != 0u8 {
+                                raw_out[doff + (i >> 3)] = raw_out[doff + (i >> 3)] | ((1u32 << (7u32 - (i & 7u64).to_u32())).to_u8())
+                            }
+                        } else if bpp == 4u64 {
+                            let sh = if (i & 1u64) == 0u64 { 4u32 } else { 0u32 }
+                            raw_out[doff + (i >> 1)] = raw_out[doff + (i >> 1)] | (((best & 0x0Fu8).to_u32() << sh).to_u8())
+                        } else {
+                            raw_out[doff + i] = best
+                        }
+                    }
+                    decode_row_to_bgra(dst_fmt, raw_out.view_of()[doff..doff + rb], uw, dst_pal, mut argb_out.items.slice_mut(ry.to_u64() * uw.to_u64() * 4u64, (ry.to_u64() + 1u64) * uw.to_u64() * 4u64))
+                }
             }
         }
     }
     if src_ex is .Some(e) { st.bmp_extra.insert(src_h, move e) }
-    let dst_pal: Option<GpPaletteData> = if pf_is_indexed(dst_fmt) {
-        if src_pal.is_some() { clone_opt_palette(src_pal) } else { .Some(default_palette_for(dst_fmt)) }
-    } else {
-        .None
-    }
     let frame = GpDecodedFrame {
         width: uw, height: uh, pixel_format: dst_fmt, raw_format: IMAGE_FORMAT_MEMORY_BMP,
         dpi_x, dpi_y, has_real_dpi: false,

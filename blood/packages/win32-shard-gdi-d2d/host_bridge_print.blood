@@ -322,13 +322,84 @@ priv fn pr_special_dir_w(
     (try win32_rt_base.read_wstr_u16_lossy(sc.addr, got + 1u64)).ok()
 }
 
+priv fn pr_predef_root_name(root: u64) -> Option<str> {
+    let lo = root & 0xFFFF_FFFFu64
+    let hi = root >> 32u32
+    if hi != 0u64 && hi != 0xFFFF_FFFFu64 { return .None }
+    match lo {
+        0x8000_0000u64 => .Some("HKCR")
+        0x8000_0001u64 => .Some("HKCU")
+        0x8000_0002u64 => .Some("HKLM")
+        0x8000_0003u64 => .Some("HKU")
+        0x8000_0004u64 => .Some("HKPD")
+        0x8000_0005u64 => .Some("HKCC")
+        _ => .None
+    }
+}
+
+// Matches `win32-shard-ntdll`'s `WH_SH_KIND_REG_PATH` (`0x5250_0001`) so keys
+// opened here via `WAVE_OP_REG_OPEN_KEY` can be renamed by `ntdll!NtRenameKey`.
+priv const PR_SHK_REG_PATH: u64 = 0x5250_0001u64
+
+priv fn pr_record_reg_path(
+    hkey: u64,
+    root: u64,
+    subkey: str,
+) needs { port_guest_mem.GuestMemSys, port_wave_abi.WaveHostSys } {
+    if hkey == 0u64 || pr_predef_root_name(hkey).is_some() { return }
+    let .Some(base) = pr_predef_root_name(root) else { return }
+    let full = if subkey.is_empty() { base } else { "$base\\$subkey" }
+    let raw = std.bytes.of_str(full)
+    if raw.len() > 4096u64 { return }
+    let saved = gd_last_err()
+    defer gd_set_last_err(saved)
+    let req = port_wave_abi.WaveHostReq.for_op(port_wave_abi.WAVE_OP_SHARED_HANDLE_REGISTER)
+    req.a0 = PR_SHK_REG_PATH
+    req.a1 = hkey
+    let rep = port_wave_abi.WaveHostRep.zero()
+    let empty: [u8; 0] = []
+    let _ = port_wave_abi.host_call_bufs(mut req, mut rep, raw.view_of(), mut empty)
+}
+
+priv fn pr_ensure_parent_dirs(
+    win_path: str,
+) needs { port_guest_mem.GuestMemSys, port_wave_abi.WaveHostSys } {
+    let n = win_path.len()
+    if n <= 3u64 { return }
+    let saved = gd_last_err()
+    defer gd_set_last_err(saved)
+    let start: u64 = if win_path.byte(1u64) == 0x3Au8 && (win_path.byte(2u64) == 0x5Cu8 || win_path.byte(2u64) == 0x2Fu8) {
+        3u64
+    } else {
+        1u64
+    }
+    for i in start..n {
+        let b = win_path.byte(i)
+        if b == 0x5Cu8 || b == 0x2Fu8 {
+            if i == start { continue }
+            let raw = win32_rt_base.utf8_to_utf16le_z(win_path[0u64..i])
+            if gd_scratch_alloc(raw.len()) is .Some(sc) {
+                if gd_stage_bytes(sc.addr, raw.view_of()) {
+                    let a: [u64; 2] = [sc.addr, 0u64]
+                    let _ = gd_fwd(port_wave_abi.WAVE_OP_VFS_DIR_OP, 0u64, a)
+                }
+                gd_scratch_free(sc)
+            }
+        }
+    }
+}
+
 /// Live `WaveHost` v2 layer for `win32_t3_print_img_1.PrintImgHost` (slot `0x91`).
 priv layer WavePrintImgHost: win32_t3_print_img_1.PrintImgHost needs {
     port_guest_mem.GuestMemSys,
     port_wave_abi.WaveHostSys,
 } {
     fn is_accessible(addr: u64, len: u64, write: bool) -> bool {
-        gd_probe(addr, len, write)
+        if !gd_probe(addr, len, write) { return false }
+        if len > 0u64 {
+            if gd_heap_size(addr) is .Some(sz) && len > sz { return false }
+        }
+        true
     }
     fn call_guest(fn_va: u64, args: [u64]) -> Option<u64> {
         gd_call_va(fn_va, args)
@@ -576,6 +647,7 @@ priv layer WavePrintImgHost: win32_t3_print_img_1.PrintImgHost needs {
         .Some((move bytes, move host_path))
     }
     fn vfs_write_file(win_path: str, data: [u8]) -> u32 {
+        pr_ensure_parent_dirs(win_path)
         gd_vfs_write_all(win_path, data)
     }
     fn vfs_remove_file(win_path: str) -> u32 {
@@ -613,13 +685,19 @@ priv layer WavePrintImgHost: win32_t3_print_img_1.PrintImgHost needs {
     }
 
     fn reg_open_key(root: u64, subkey: str, sam: u32) -> Result<u64, u32> {
-        gd_reg_open(root, subkey, sam)
+        let h = gd_reg_open(root, subkey, sam)?
+        pr_record_reg_path(h, root, subkey)
+        .Ok(h)
     }
     fn reg_create_key(root: u64, subkey: str, sam: u32) -> Result<u64, u32> {
-        gd_reg_create(root, subkey, sam)
+        let h = gd_reg_create(root, subkey, sam)?
+        pr_record_reg_path(h, root, subkey)
+        .Ok(h)
     }
     fn reg_close_key(hkey: u64) -> u32 {
-        gd_reg_close(hkey)
+        let rc = gd_reg_close(hkey)
+        if rc == 0u32 { gd_shared_rem(PR_SHK_REG_PATH, hkey) }
+        rc
     }
     fn reg_query_value(hkey: u64, name: str) -> Result<(u32, Vec<u8>), u32> {
         gd_reg_query(hkey, name)
@@ -725,46 +803,92 @@ priv layer WavePrintImgHost: win32_t3_print_img_1.PrintImgHost needs {
         source: u32,
         ramp: Option<win32_t3_print_img_1.CalibrationGammaRamp>,
     ) -> u32 {
-        // Without a per-adapter display DC wire op, only primary source 0 maps to GetDC(0).
-        if source != 0u32 { return PR_ERR_NOT_IMPL }
-        let .Some(sc) = gd_scratch_alloc(768u64 * 2u64) else { return 8u32 }
-        defer gd_scratch_free(sc)
+        let kreq = port_wave_abi.WaveHostReq.for_op(port_wave_abi.WAVE_OP_GPU_KMT_OP)
+        kreq.subop = 0u64
+        let krep = port_wave_abi.WaveHostRep.zero()
+        let luid = if port_wave_abi.host_call(mut kreq, mut krep) == port_wave_abi.WAVE_HOST_OK {
+            krep.r0
+        } else {
+            0u64
+        }
+        if luid == 0u64 { return PR_ERR_NOT_IMPL }
+        let saved_le = gd_last_err()
+        defer win32_rt_base.tls_set_last_error(saved_le)
         match ramp {
+            .None => {
+                let .Some(sc) = gd_scratch_alloc(32u64) else { return 8u32 }
+                defer gd_scratch_free(sc)
+                port_guest_mem.GuestMemSys.wr_u64(sc.addr + 0u64, luid)
+                port_guest_mem.GuestMemSys.wr_u32(sc.addr + 8u64, source)
+                port_guest_mem.GuestMemSys.wr_u32(sc.addr + 12u64, 1u32) // GAMMARAMP_DEFAULT
+                port_guest_mem.GuestMemSys.wr_u32(sc.addr + 16u64, 0u32)
+                port_guest_mem.GuestMemSys.wr_u32(sc.addr + 20u64, 0u32)
+                port_guest_mem.GuestMemSys.wr_u64(sc.addr + 24u64, 0u64)
+                let a: [u64; 1] = [sc.addr]
+                let .Some(r) = gd_call_dll("win32u.dll", "NtGdiDdDDISetMonitorColorSpaceTransform", a) else {
+                    return PR_ERR_NOT_IMPL
+                }
+                gd_ntstatus_to_calib_err(gd_lo_i32(r))
+            }
             .Some(r) => {
                 if r.entries.len() != 768u64 { return 87u32 }
-                for i in 0u64..768u64 {
-                    port_guest_mem.GuestMemSys.wr_u16(sc.addr + i * 2u64, r.entries[i])
+                // D3DKMT_SETMONITORCOLORSPACETRANSFORM (32 B) + 3x4 matrix & 4096-entry LUT (49204 B).
+                let payload_sz = 49204u64
+                let .Some(sc) = gd_scratch_alloc(32u64 + payload_sz) else { return 8u32 }
+                defer gd_scratch_free(sc)
+                let pay = sc.addr + 32u64
+                let one_bits = std.f32.to_bits(1.0f32)
+                for i in 0u64..12u64 {
+                    port_guest_mem.GuestMemSys.wr_u32(pay + i * 4u64, if i == 0u64 || i == 5u64 || i == 10u64 { one_bits } else { 0u32 })
                 }
-            }
-            .None => {
-                for ch in 0u64..3u64 {
-                    for i in 0u64..256u64 {
-                        let v = (i * 257u64).to_u16()
-                        port_guest_mem.GuestMemSys.wr_u16(sc.addr + (ch * 256u64 + i) * 2u64, v)
+                port_guest_mem.GuestMemSys.wr_u32(pay + 48u64, one_bits) // scalarMultiplier
+                let lut = pay + 52u64
+                for k in 0u64..4096u64 {
+                    let t = k.to_f64() * 255.0f64 / 4095.0f64
+                    let i0 = std.num.min(t.to_u64(), 255u64)
+                    let i1 = std.num.min(i0 + 1u64, 255u64)
+                    let f = t - i0.to_f64()
+                    for ch in 0u64..3u64 {
+                        let e0 = r.entries[ch * 256u64 + i0].to_f64()
+                        let e1 = r.entries[ch * 256u64 + i1].to_f64()
+                        let v = ((e0 * (1.0f64 - f) + e1 * f) / 65535.0f64).to_f32()
+                        port_guest_mem.GuestMemSys.wr_u32(lut + k * 12u64 + ch * 4u64, std.f32.to_bits(v))
                     }
                 }
+                // Pin both bracketing LUT taps around each 256-entry sample `i * 4095 / 255`
+                // (spacing >= 16, disjoint) so `kmt_display` recovers every `u16` bit-exact.
+                for i in 0u64..256u64 {
+                    let pos = (i.to_f64() / 255.0f64) * 4095.0f64
+                    let lo = std.num.min(pos.to_u64(), 4095u64)
+                    let hi = std.num.min(lo + 1u64, 4095u64)
+                    for ch in 0u64..3u64 {
+                        let vb = std.f32.to_bits((r.entries[ch * 256u64 + i].to_f64() / 65535.0f64).to_f32())
+                        port_guest_mem.GuestMemSys.wr_u32(lut + lo * 12u64 + ch * 4u64, vb)
+                        port_guest_mem.GuestMemSys.wr_u32(lut + hi * 12u64 + ch * 4u64, vb)
+                    }
+                }
+                port_guest_mem.GuestMemSys.wr_u64(sc.addr + 0u64, luid)
+                port_guest_mem.GuestMemSys.wr_u32(sc.addr + 8u64, source)
+                port_guest_mem.GuestMemSys.wr_u32(sc.addr + 12u64, 4u32) // GAMMARAMP_MATRIX_3X4
+                port_guest_mem.GuestMemSys.wr_u32(sc.addr + 16u64, payload_sz.to_u32())
+                port_guest_mem.GuestMemSys.wr_u32(sc.addr + 20u64, 0u32)
+                port_guest_mem.GuestMemSys.wr_u64(sc.addr + 24u64, pay)
+                let a: [u64; 1] = [sc.addr]
+                let .Some(res) = gd_call_dll("win32u.dll", "NtGdiDdDDISetMonitorColorSpaceTransform", a) else {
+                    return PR_ERR_NOT_IMPL
+                }
+                gd_ntstatus_to_calib_err(gd_lo_i32(res))
             }
         }
-        let da: [u64; 1] = [0u64]
-        let .Some(hdc) = gd_fwd(port_wave_abi.WAVE_OP_GDI32_DC_OP, 0u64, da) else {
-            return PR_ERR_NOT_IMPL
-        }
-        if hdc == 0u64 { return PR_ERR_NOT_IMPL }
-        defer {
-            let ra: [u64; 2] = [0u64, hdc]
-            let _ = gd_fwd(port_wave_abi.WAVE_OP_GDI32_DC_OP, 1u64, ra)
-        }
-        let sa: [u64; 2] = [hdc, sc.addr]
-        let .Some(ok) = gd_call_dll("gdi32.dll", "SetDeviceGammaRamp", sa) else {
-            return PR_ERR_NOT_IMPL
-        }
-        if ok != 0u64 {
-            0u32
-        } else {
-            let e = gd_last_err()
-            if e != 0u32 { e } else { PR_ERR_NOT_IMPL }
-        }
     }
+}
+
+priv fn gd_ntstatus_to_calib_err(st: i32) -> u32 {
+    if st == 0i32 { return 0u32 }
+    let u = st.cast_unsigned()
+    if u == 0xC000_0022u32 { return 5u32 }
+    if u == 0xC000_0017u32 { return 8u32 }
+    87u32
 }
 
 priv fn pr2_mf_out_handle(
