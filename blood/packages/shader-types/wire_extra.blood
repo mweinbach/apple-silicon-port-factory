@@ -1,0 +1,60 @@
+// SPDX-License-Identifier: MIT OR Apache-2.0
+namespace shader_types
+
+// `ShaderError` wire codec helpers split out of `wire.blood` to keep file size <= 1,500 LOC.
+
+pub fn put_shader_error(mut w: std.bytes.Bytes, e: ShaderError) {
+    match e {
+        .Load { message } => {
+            w.push_byte(0u8)
+            put_str(mut w, message)
+        }
+        .InvalidInput { message } => {
+            w.push_byte(1u8)
+            put_str(mut w, message)
+        }
+        .Convert { code, message } => {
+            w.push_byte(2u8)
+            port_bytes.append_u32_le(mut w, code.to_raw())
+            put_str(mut w, message)
+        }
+        .StageMismatch { expected, actual } => {
+            w.push_byte(3u8)
+            port_bytes.append_u32_le(mut w, expected.to_raw())
+            port_bytes.append_u32_le(mut w, actual.to_raw())
+        }
+        .Io { message } => {
+            w.push_byte(4u8)
+            put_str(mut w, message)
+        }
+        .Helper { message } => {
+            w.push_byte(5u8)
+            put_str(mut w, message)
+        }
+        .Metal { message } => {
+            w.push_byte(6u8)
+            put_str(mut w, message)
+        }
+        .Unsupported { message } => {
+            w.push_byte(7u8)
+            put_str(mut w, message)
+        }
+    }
+}
+
+pub fn get_shader_error(mut r: port_bytes.Reader) -> ShaderError fails { ShaderError } {
+    match wire_u8(mut r)? {
+        0 => .Load { message: wire_string(mut r)? }
+        1 => .InvalidInput { message: wire_string(mut r)? }
+        2 => .Convert { code: ErrorCode.from_raw(wire_u32(mut r)?), message: wire_string(mut r)? }
+        3 => .StageMismatch {
+            expected: ShaderStage.from_raw(wire_u32(mut r)?),
+            actual: ShaderStage.from_raw(wire_u32(mut r)?),
+        }
+        4 => .Io { message: wire_string(mut r)? }
+        5 => .Helper { message: wire_string(mut r)? }
+        6 => .Metal { message: wire_string(mut r)? }
+        7 => .Unsupported { message: wire_string(mut r)? }
+        _ => fail wire_bad("error tag")
+    }
+}

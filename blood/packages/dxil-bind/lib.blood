@@ -161,8 +161,10 @@ pub const SHADER_FLAG_RAYTRACING_TIER_1_1: u64 = 1u64 << 25
 pub const SHADER_FLAG_ATOMIC_INT64_TYPED: u64 = 1u64 << 27
 /// DXIL `ShaderFlags::AtomicInt64OnGroupShared` (bit 28).
 pub const SHADER_FLAG_ATOMIC_INT64_SHARED: u64 = 1u64 << 28
-/// DXIL `ShaderFlags::AtomicInt64OnDescriptorHeapResource` (bit 29).
-pub const SHADER_FLAG_ATOMIC_INT64_HEAP: u64 = 1u64 << 29
+/// DXIL `ShaderFlags::DerivativesInMeshAndAmpShaders` (bit 29).
+pub const SHADER_FLAG_DERIVATIVES_IN_MESH_AND_AMP: u64 = 1u64 << 29
+/// DXIL `ShaderFlags::AtomicInt64OnDescriptorHeapResource` (bit 32).
+pub const SHADER_FLAG_ATOMIC_INT64_HEAP: u64 = 1u64 << 32
 /// DXIL `ShaderFlags::ResourceDescriptorHeapIndexing` (bit 30).
 pub const SHADER_FLAG_RESOURCE_DESCRIPTOR_HEAP: u64 = 1u64 << 30
 /// DXIL `ShaderFlags::SamplerDescriptorHeapIndexing` (bit 31).
@@ -229,6 +231,8 @@ pub struct StageEmitConfig {
     pub nvapi_ext_slot: shader_types.NvapiExtSlotProvenance = .Unknown
     /// Opt-in emulated `[[mesh]]` vertex-pulling lowering for raster VS using wave ops.
     pub vertex_wave_mesh: bool = false
+    /// Opt-in non-repeating once-per-unique-vertex compute pre-pass for pre-GS VS.
+    pub pre_gs_vertex_prepass: bool = false
 }
 
 /// Return the default Metal entry point name for `stage`.
@@ -312,7 +316,13 @@ pub fn StageEmitConfig.from_options(
             .Some(s) => s.clone()
             .None => if opts.geometry_tessellation_emulation {
                 match stage {
-                    .Vertex => if opts.input_topology == .Some(.Patch) { "pf_tess_vertex_v2" } else { "pf_geometry_object_v3" }
+                    .Vertex => if opts.input_topology == .Some(.Patch) {
+                        "pf_tess_vertex_v2"
+                    } else if opts.pre_gs_vertex_prepass {
+                        "pf_geometry_vs_prepass_v1"
+                    } else {
+                        "pf_geometry_object_v3"
+                    }
                     .Geometry => if opts.input_topology == .Some(.Patch) { "pf_tess_geometry_v3" } else { "pf_geometry_mesh" }
                     _ => default_entry_name(stage)
                 }
@@ -369,6 +379,7 @@ pub fn StageEmitConfig.from_options(
         input_topology: opts.input_topology
         nvapi_ext_slot: opts.nvapi_ext_slot
         vertex_wave_mesh: opts.vertex_wave_mesh
+        pre_gs_vertex_prepass: opts.pre_gs_vertex_prepass
     }
 }
 
@@ -722,6 +733,15 @@ pub fn validate_compile_options(
     if opts.vertex_wave_mesh && (stage != .Vertex || opts.geometry_tessellation_emulation || opts.native_ordered_routing) {
         fail .Unsupported("vertex_wave_mesh is only supported on standalone raster vertex shaders")
     }
+    if opts.pre_gs_vertex_prepass
+        && (stage != .Vertex
+            || !opts.geometry_tessellation_emulation
+            || opts.vertex_wave_mesh
+            || opts.native_ordered_routing
+            || opts.input_topology == .Some(.Patch))
+    {
+        fail .Unsupported("pre_gs_vertex_prepass is only supported for pre-GS (non-patch) emulated vertex shaders")
+    }
     if opts.function_constant_space.is_some()
         || opts.framebuffer_fetch_space.is_some()
         || (opts.compatibility_flags & (~ALLOWED_COMPAT_FLAGS)) != 0u32
@@ -843,12 +863,11 @@ pub fn shader_has_raster_order(shader: dxil_parse.Shader) -> bool {
     false
 }
 
-priv fn is_supported_atomic64_tex_op(
+priv fn is_supported_atomic64_op(
     shader: dxil_parse.Shader,
     inst: dxil_parse.Inst,
-    has_atomic64_uav: bool,
 ) -> bool {
-    if !has_atomic64_uav || !(inst.op is .Dx { opcode: 78u32, callee: _ }) || inst.args.len() != 6u64 {
+    if !(inst.op is .Dx { opcode: 78u32, callee: _ }) || inst.args.len() != 6u64 {
         return false
     }
     let .Some(rid) = inst.result else { return false }
@@ -904,11 +923,24 @@ pub fn check_excluded_features(
     } else {
         false
     }
-    let atomic64_mask = SHADER_FLAG_ATOMIC_INT64_SHARED | SHADER_FLAG_ATOMIC_INT64_HEAP
-    if (flags & atomic64_mask) != 0u64
+    let has_supported_a64_op = for b in shader.blocks {
+        let found = for inst in b.code {
+            if is_supported_atomic64_op(shader, inst) { break true }
+        } else { false }
+        if found { break true }
+    } else { false }
+    if (flags & SHADER_FLAG_ATOMIC_INT64_SHARED) != 0u64
+        || ((flags & SHADER_FLAG_ATOMIC_INT64_HEAP) != 0u64 && !has_supported_a64_op)
         || ((flags & SHADER_FLAG_ATOMIC_INT64_TYPED) != 0u64 && !has_atomic64_uav)
     {
         fail .Unsupported("excluded feature: 64-bit UAV/shared atomics")
+    }
+    if (flags & SHADER_FLAG_DERIVATIVES_IN_MESH_AND_AMP) != 0u64 {
+        let dst = stage_for_feature_check(shader)?
+        let bad_minor = if shader.wave.profile is .Some(prof) { prof.minor < 6u8 } else { false }
+        if (dst != .Mesh && dst != .Amplification) || bad_minor {
+            fail .Unsupported("DerivativesInMeshAndAmpShaders requires SM 6.6+ mesh or amplification shader")
+        }
     }
     for r in shader.resources {
         if r.kind == .AccelerationStructure {
@@ -960,9 +992,14 @@ pub fn check_excluded_features(
             }
             if opcode == 78u32 || opcode == 79u32 {
                 if inst.result is .Some(rid) && rid < shader.values.len() && shader.values[rid].ty == dxil_parse.ULONG {
-                    if !is_supported_atomic64_tex_op(shader, inst, has_atomic64_uav) {
+                    if !is_supported_atomic64_op(shader, inst) {
                         fail .Unsupported("excluded feature: 64-bit UAV/shared atomics")
                     }
+                }
+            }
+            if opcode >= 83u32 && opcode <= 86u32 && shader.graphics.is_none() && shader.tessellation.is_none() {
+                if shader.wave.profile is .Some(prof) && prof.minor < 6u8 {
+                    fail .Unsupported("compute/mesh/amplification derivatives require SM 6.6")
                 }
             }
             if callee_name_opt(shader, callee) is .Some(name) {
@@ -977,7 +1014,7 @@ pub fn check_excluded_features(
                 }
                 if name == "dx.op.atomicCompareExchange.i64"
                     || (name == "dx.op.atomicBinOp.i64"
-                        && !is_supported_atomic64_tex_op(shader, inst, has_atomic64_uav))
+                        && !is_supported_atomic64_op(shader, inst))
                 {
                     fail .Unsupported("excluded feature: 64-bit UAV/shared atomics")
                 }

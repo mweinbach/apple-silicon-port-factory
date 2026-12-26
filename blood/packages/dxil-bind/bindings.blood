@@ -87,6 +87,8 @@ pub struct ResourceAccess {
     /// (requires an `R8Uint`/`R16Uint`/`R32Uint` raw-bit view descriptor tagged
     /// with `TEXTURE_META_RAW_BIT_VIEW` in the upper 32 bits of `metadata`).
     pub raw_bit_view: bool = false
+    /// True iff any access to this resource extracts lane 4 (tiled/sparse residency status).
+    pub residency: bool = false
     pub sampled: bool
     pub texel_load: bool
     pub comparison: bool
@@ -292,6 +294,13 @@ pub fn ResourceAccess.select_root_word(
 /// as an `R8Uint`/`R16Uint`/`R32Uint` raw-bit alias view for `TextureGatherRaw`
 /// (must match `d3d12_resources.TEXTURE_META_RAW_BIT_VIEW`).
 pub const TEXTURE_META_RAW_BIT_VIEW: u32 = 0x5241_5701u32
+/// Explicit `DescriptorTableEntry.metadata` bit 61 marking a committed/placed
+/// non-reserved buffer descriptor as fully resident (NEVER set for reserved buffers).
+pub const BUFFER_META_ALL_RESIDENT: u64 = 1u64 << 61u64
+/// Explicit `DescriptorTableEntry.metadata` bit 62 marking a reserved buffer
+/// descriptor carrying a 64 KiB tile-residency sideband pointer in `texture_view_id`.
+pub const BUFFER_META_RESIDENCY_SIDEBAND: u64 = 1u64 << 62u64
+pub const BUFFER_META_RESIDENCY_MASK: u64 = BUFFER_META_ALL_RESIDENT | BUFFER_META_RESIDENCY_SIDEBAND
 
 /// Validate UAV-specific coherence, counter, and binding invariants on `a`.
 pub fn ResourceAccess.check_uav_requirements(
@@ -382,11 +391,15 @@ pub fn ResourceAccess.check_counter_descriptor(
     let .Structured { stride } = a.kind else {
         fail .Invalid("expected structured counter UAV")
     }
+    let res_bits = slot.metadata & BUFFER_META_RESIDENCY_MASK
+    if res_bits == BUFFER_META_RESIDENCY_MASK || (res_bits & BUFFER_META_RESIDENCY_SIDEBAND) != 0u64 {
+        fail .Unsupported("structured counter UAV cannot carry a residency sideband pointer")
+    }
     let bytes = slot.metadata & dxbc_core.BUF_SIZE_MASK
     let index = (slot.metadata >> dxbc_core.TEX_VIEW_OFFSET) & dxbc_core.TEX_VIEW_MASK
     let expected_meta = dxbc_core.buffer_metadata(bytes, index.to_u32(), false)
     if !a.counter
-        || slot.metadata != expected_meta
+        || (slot.metadata & (~BUFFER_META_ALL_RESIDENT)) != expected_meta
         || bytes == 0u64
         || stride == 0u32
         || (bytes % stride.to_u64()) != 0u64
@@ -430,6 +443,12 @@ priv fn check_descriptor_slot(
                 || (a.texel_load && !a.read)
             {
                 fail .Invalid("inconsistent typed buffer access")
+            }
+            if a.residency && slot != null_entry {
+                let rb = slot.metadata & BUFFER_META_RESIDENCY_MASK
+                if rb != BUFFER_META_ALL_RESIDENT && rb != BUFFER_META_RESIDENCY_SIDEBAND {
+                    fail .Unsupported("residency-queried typed buffer requires all_resident or sideband metadata bit")
+                }
             }
             if a.atomic {
                 check_typed_buffer_atomic_descriptor(a, component, slot)?
@@ -502,10 +521,19 @@ priv fn check_descriptor_slot(
             if slot == null_entry {
                 return
             }
+            let rb = slot.metadata & BUFFER_META_RESIDENCY_MASK
+            let base_high = (slot.metadata & (~BUFFER_META_RESIDENCY_MASK)) >> 32u64
+            let bad_res = rb == BUFFER_META_RESIDENCY_MASK
+                || (a.residency && rb == 0u64)
+                || if rb == BUFFER_META_RESIDENCY_SIDEBAND {
+                    slot.texture_view_id == 0u64 || (slot.texture_view_id % 8u64) != 0u64
+                } else {
+                    slot.texture_view_id != 0u64
+                }
             if slot.gpu_va == 0u64
                 || (slot.gpu_va % 4u64) != 0u64
-                || slot.texture_view_id != 0u64
-                || high != 0u64
+                || bad_res
+                || base_high != 0u64
                 || stride == 0u32
                 || (low % stride) != 0u32
             {
@@ -516,10 +544,21 @@ priv fn check_descriptor_slot(
             if slot == null_entry {
                 return
             }
+            let rb = slot.metadata & BUFFER_META_RESIDENCY_MASK
+            let base_high = (slot.metadata & (~BUFFER_META_RESIDENCY_MASK)) >> 32u64
+            let is_cbv = a.kind is .ConstantBuffer { .. }
+            let bad_res = rb == BUFFER_META_RESIDENCY_MASK
+                || (is_cbv && rb != 0u64)
+                || (a.residency && rb == 0u64)
+                || if rb == BUFFER_META_RESIDENCY_SIDEBAND {
+                    slot.texture_view_id == 0u64 || (slot.texture_view_id % 8u64) != 0u64
+                } else {
+                    slot.texture_view_id != 0u64
+                }
             if slot.gpu_va == 0u64
                 || (slot.gpu_va % 4u64) != 0u64
-                || slot.texture_view_id != 0u64
-                || high != 0u64
+                || bad_res
+                || base_high != 0u64
                 || (low % 4u32) != 0u32
             {
                 fail .Unsupported("descriptor encoding for ${std.text.show(a.kind)}")
@@ -585,13 +624,20 @@ pub fn typed_buffer_word_slot(component: u32, slot: dxbc_core.DescriptorTableEnt
     let fmt = if signed { dxbc_core.SwTypedFormat.R32Sint } else { dxbc_core.SwTypedFormat.R32Uint }
     let native_tag = dxbc_core.buffer_metadata_word_uav(0u64, signed)
     let sw_tag = dxbc_core.buffer_metadata_sw(0u64, fmt, dxbc_core.DEFAULT_SWIZZLE)
-    let bytes = slot.metadata & dxbc_core.BUF_SIZE_MASK
-    let tag = if slot.texture_view_id == 0u64 {
+    let rb = slot.metadata & BUFFER_META_RESIDENCY_MASK
+    if rb == BUFFER_META_RESIDENCY_MASK { return false }
+    let has_sb = rb == BUFFER_META_RESIDENCY_SIDEBAND
+    if has_sb && (slot.texture_view_id == 0u64 || (slot.texture_view_id % 8u64) != 0u64) {
+        return false
+    }
+    let clean_meta = slot.metadata & (~BUFFER_META_RESIDENCY_MASK)
+    let bytes = clean_meta & dxbc_core.BUF_SIZE_MASK
+    let tag = if slot.texture_view_id == 0u64 || has_sb {
         sw_tag
     } else {
-        native_tag | (slot.metadata & (dxbc_core.TEX_VIEW_MASK << dxbc_core.TEX_VIEW_OFFSET))
+        native_tag | (clean_meta & (dxbc_core.TEX_VIEW_MASK << dxbc_core.TEX_VIEW_OFFSET))
     }
-    slot.metadata == (tag | bytes)
+    clean_meta == (tag | bytes)
         && bytes != 0u64
         && (bytes % 4u64) == 0u64
         && slot.gpu_va != 0u64
@@ -628,7 +674,12 @@ pub fn check_typed_buffer_descriptor(
     if class == .Uav && typed_buffer_word_slot(component, slot) {
         return
     }
-    let meta = slot.metadata
+    let rb = slot.metadata & BUFFER_META_RESIDENCY_MASK
+    if rb == BUFFER_META_RESIDENCY_MASK {
+        fail .Unsupported("typed buffer descriptor sets both all_resident and residency sideband bits")
+    }
+    let has_sb = rb == BUFFER_META_RESIDENCY_SIDEBAND
+    let meta = slot.metadata & (~BUFFER_META_RESIDENCY_MASK)
     let size = meta & dxbc_core.BUF_SIZE_MASK
     let tag = (meta >> dxbc_core.SW_FORMAT_OFFSET) & dxbc_core.SW_FORMAT_MASK
     if slot.gpu_va == 0u64 || size == 0u64 {
@@ -639,6 +690,9 @@ pub fn check_typed_buffer_descriptor(
     }
     let mapping = ((meta >> dxbc_core.SWIZZLE_OFFSET) & dxbc_core.SWIZZLE_MASK).to_u32()
     if tag == 0u64 && mapping == 0u32 {
+        if has_sb {
+            fail .Unsupported("reserved typed buffer descriptor requires software typed format tag")
+        }
         let prefix = ((meta >> dxbc_core.TEX_VIEW_OFFSET) & dxbc_core.TEX_VIEW_MASK).to_u32()
         if slot.texture_view_id == 0u64 || meta != dxbc_core.buffer_metadata(size, prefix, true) {
             fail .Unsupported("native typed buffer descriptor encoding")
@@ -661,6 +715,9 @@ pub fn check_typed_buffer_descriptor(
     let bpe = fmt.bpe()
     let align = std.num.min(bpe, 4u64)
     if tag == 0u64 {
+        if has_sb {
+            fail .Unsupported("reserved typed buffer descriptor requires software typed format tag")
+        }
         let prefix = ((meta >> dxbc_core.TEX_VIEW_OFFSET) & dxbc_core.TEX_VIEW_MASK).to_u32()
         if class != .Srv
             || slot.texture_view_id == 0u64
@@ -686,7 +743,12 @@ pub fn check_typed_buffer_descriptor(
     } else {
         false
     }
-    if slot.texture_view_id != 0u64
+    let bad_view = if has_sb {
+        slot.texture_view_id == 0u64 || (slot.texture_view_id % 8u64) != 0u64
+    } else {
+        slot.texture_view_id != 0u64
+    }
+    if bad_view
         || meta != dxbc_core.buffer_metadata_sw(size, fmt, mapping)
         || bad_swizzle
         || (size % bpe) != 0u64
@@ -1297,6 +1359,36 @@ priv fn build_bindings(
                 accumulate_usage(shader, inst, opcode, handles, sel.counter_handles, mut access)?
             } catch {
                 e => fail e.at(inst.loc.to_string())
+            }
+        }
+    }
+    let res_extracted: Set<u64> = Set.new()
+    for b in verify_plan.order {
+        for inst in shader.blocks[b].code {
+            if inst.op is .Extract(4u32) && inst.args.len() == 1u64 {
+                let src = inst.args[0]
+                if src < shader.values.len() && shader.values[src].ty is .Resource(_) {
+                    let _ = res_extracted.insert(src)
+                }
+            }
+        }
+    }
+    if !res_extracted.is_empty() {
+        for b in verify_plan.order {
+            for inst in shader.blocks[b].code {
+                if inst.result is .Some(rid) && res_extracted.contains(rid) {
+                    if inst.op is .Dx { opcode: _, callee: _ } && !inst.args.is_empty() {
+                        if handles.get_cloned(inst.args[0]) is .Some(n) {
+                            access[n].residency = true
+                            if (access[n].kind == .Raw || access[n].kind is .Structured { .. })
+                                && access[n].binding is .Root { .. }
+                            {
+                                fail BindError.Unsupported("residency query on an unsized root buffer descriptor")
+                                    .at(inst.loc.to_string())
+                            }
+                        }
+                    }
+                }
             }
         }
     }

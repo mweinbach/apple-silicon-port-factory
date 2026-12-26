@@ -724,6 +724,7 @@ pub fn Metadata.entry(
             | (1u64 << 15)
             | (1u64 << 23)
             | (1u64 << 33)
+            | TILED_RESOURCES_FLAG
             | MSAD_SHADER_FLAG
             | ARRAYS_SHADER_FLAGS
             | U64_SHADER_FLAG
@@ -735,7 +736,10 @@ pub fn Metadata.entry(
             known |= PRECISION_FLAGS
         }
         if profile.minor >= 6u8 {
-            known |= ATOMIC_INT64_TYPED_SHADER_FLAG
+            known |= ATOMIC_INT64_TYPED_SHADER_FLAG | ATOMIC_INT64_HEAP_SHADER_FLAG
+            if profile.kind == .Mesh || profile.kind == .Amplification {
+                known |= DERIV_MESH_AMP_SHADER_FLAG
+            }
         }
         if profile.minor >= 7u8 {
             // Post-body `advanced_texture_ops_check_profile` enforces that op 223
@@ -886,10 +890,13 @@ pub fn check_container(c: dxbc_core.Container, ir: Shader) fails { DxilParseErro
     } else if ir.geometry.is_some() {
         fail .Invalid("geometry state without graphics interface")
     }
-    let known: u64 = 0x808u64 | MSAD_FEATURE_FLAG | features | WAVE_FEATURE | ARRAYS_FEATURES | U64_FEATURE
+    let known: u64 = 0x808u64 | TILED_RESOURCES_FEATURE | MSAD_FEATURE_FLAG | features | WAVE_FEATURE | ARRAYS_FEATURES | U64_FEATURE
     if c.program() is .Some(p) {
         if p.minor >= 6u8 {
-            known |= ATOMIC_INT64_TYPED_FEATURE
+            known |= ATOMIC_INT64_TYPED_FEATURE | ATOMIC_INT64_HEAP_FEATURE
+            if p.kind == .Mesh || p.kind == .Amplification {
+                known |= DERIV_MESH_AMP_FEATURE
+            }
         }
         if p.minor >= 7u8 {
             known |= ADV_TEX_FEATURE

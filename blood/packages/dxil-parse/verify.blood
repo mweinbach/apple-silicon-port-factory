@@ -237,6 +237,9 @@ pub fn verify_ordinary_with_targets(
     for b in ir.blocks {
         for inst in b.code {
             if inst.op is .Extract(lane) {
+                if lane == 4u32 && ir.ty(inst.args[0])? is .Resource(_) {
+                    continue
+                }
                 if lane >= 32u32 || (lanes[inst.args[0]] & (1u32 << lane)) == 0u32 {
                     fail err_invalid("extract of an unavailable resource lane")
                         .at(inst.loc.to_string())
@@ -395,8 +398,14 @@ priv fn verify_instruction(
                     fail .Invalid("cmpxchg extraction must be i32 field 0 or i1 field 1")
                 }
             } else {
+                if index == 4u32 && src_ty is .Resource(_) {
+                    if ty != UINT {
+                        fail .Invalid("residency status extraction must be i32")
+                    }
+                    return
+                }
                 if index >= 4u32 {
-                    fail .Unsupported("resource residency status")
+                    fail .Invalid("aggregate extraction index $index out of range")
                 }
                 let expected: Ty = match src_ty {
                     .Resource(s) | .CBuffer(s) => .Scalar(s)
@@ -490,6 +499,11 @@ priv fn verify_dx(
             fail .Unsupported("non-geometry graphics intrinsic")
         }
         graphics_verify(ir, mut plan, inst, op, name, ty)?
+    } else if op >= 83u32 && op <= 86u32 && ir.graphics.is_none() && ir.tessellation.is_none() {
+        group_derivative_verify(ir, inst, name, ty)?
+    } else if op == 71u32 {
+        check_signature(ir, name, ty, a, "checkAccessFullyMapped.i32", BOOL, [UINT])?
+        ir.defined(a[0])?
     } else if (op == 80u32 || (op >= 244u32 && op <= 246u32)) && ir.graphics.is_some() {
         fail .Unsupported("barrier in vertex or pixel stage")
     } else if op == 70u32 {
@@ -597,7 +611,7 @@ priv fn verify_dx(
         }
         if raw {
             let align = ir.uint(a[a.len() - 1u64])?
-            if align < 4u32 || !is_pow2_u32(align) {
+            if align < 2u32 || !is_pow2_u32(align) {
                 fail .Unsupported("raw buffer alignment $align")
             }
         }

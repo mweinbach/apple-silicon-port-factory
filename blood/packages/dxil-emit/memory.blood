@@ -672,15 +672,30 @@ priv fn emit_buffer_op(
     out.push_str("  { // ${inst.loc.to_string()} buffer\n")
     emit_buffer_bind(mut out, r, ro_const, is_local, mut st)?
 
-    let prefix: str = if r.globally_coherent {
+    let align: u32 = if op == 139u32 || op == 140u32 {
+        shader_uint(shader, a[a.len() - 1u64])?
+    } else {
+        4u32
+    }
+    if align < 2u32 || !((align & (align - 1u32)) == 0u32) {
+        fail .Unsupported("raw buffer alignment $align")
+    }
+    let align2 = align == 2u32
+    if align2 && (r.globally_coherent || dxil_bind.atomic_may_alias_for(plan.access, r, cfg.is_compat())) {
+        fail .Unsupported("2-byte aligned raw buffer access on atomic or coherent buffer")
+    }
+    let (load_fn, store_fn): (str, str) = if align2 {
+        st.flags.need_buf_rw_a2 = true
+        ("pf_load_u32_a2", "pf_store_u32_a2")
+    } else if r.globally_coherent {
         st.flags.need_coherent = true
-        "pf_coherent"
+        ("pf_coherent_load", "pf_coherent_store")
     } else if dxil_bind.atomic_may_alias_for(plan.access, r, cfg.is_compat()) {
         st.flags.need_atomic_buf = true
-        "pf_atomic"
+        ("pf_atomic_load", "pf_atomic_store")
     } else {
         st.flags.need_buf_rw = true
-        "pf"
+        ("pf_load", "pf_store")
     }
 
     let struct_stride: Option<(u32, str)> = .None
@@ -707,26 +722,62 @@ priv fn emit_buffer_op(
             .CBuffer(.F32) | .Resource(.F32) => "float"
             _ => "uint"
         }
+        let want_res = st.residency_values.contains(id)
+        if want_res {
+            if r.binding is .Root { .. } || r.binding is .Constants { .. } {
+                fail .Unsupported("residency query on an unsized root buffer descriptor")
+            }
+            st.flags.need_residency = true
+            out.push_str("    uint pf_rb = (uint(slot.meta >> 32) >> 29) & 3u;\n")
+            out.push_str("    bool pf_all_res = p != nullptr && (pf_rb == 1u || pf_rb == 2u);\n")
+        }
         for j in 0u32..4u32 {
             if (mask & (1u32 << j)) != 0u32 {
                 let lane_off = j * 4u32
-                let call = "${prefix}_load(p, size, base + ${lane_off}ul)"
-                let guarded: str = if struct_stride is .Some((stride, field_str)) {
-                    let need = lane_off.to_u64() + 4u64
-                    if (try shader.uint(a[2])) is .Ok(cf) {
-                        if cf.to_u64() + need <= stride.to_u64() {
-                            call
+                let call = "$load_fn(p, size, base + ${lane_off}ul)"
+                if want_res {
+                    let in_stride_cond: str = if struct_stride is .Some((stride, field_str)) {
+                        let need = lane_off.to_u64() + 4u64
+                        if (try shader.uint(a[2])) is .Ok(cf) {
+                            if cf.to_u64() + need <= stride.to_u64() { "true" } else { "false" }
                         } else {
-                            "0u"
+                            "(ulong($field_str) + ${need}ul <= ${stride}ul)"
                         }
                     } else {
-                        "(ulong($field_str) + ${need}ul <= ${stride}ul ? $call : 0u)"
+                        "true"
+                    }
+                    if in_stride_cond == "false" {
+                        out.push_str("    v$id[$j] = as_type<$comp>(0u);\n")
+                    } else {
+                        out.push_str("    if ($in_stride_cond) {\n")
+                        out.push_str("      ulong pf_lo = base + ${lane_off}ul;\n")
+                        out.push_str("      bool pf_in = pf_lo <= size && (size - pf_lo) >= 4ul;\n")
+                        out.push_str("      bool pf_lok = p != nullptr && (pf_rb == 1u || (pf_rb == 2u && (!pf_in || pf_residency_check(p, slot.view, slot.meta, pf_lo, 4ul))));\n")
+                        out.push_str("      pf_all_res = pf_all_res && pf_lok;\n")
+                        out.push_str("      v$id[$j] = as_type<$comp>(pf_lok ? $load_fn(p, size, pf_lo) : 0u);\n")
+                        out.push_str("    } else {\n      v$id[$j] = as_type<$comp>(0u);\n    }\n")
                     }
                 } else {
-                    call
+                    let guarded: str = if struct_stride is .Some((stride, field_str)) {
+                        let need = lane_off.to_u64() + 4u64
+                        if (try shader.uint(a[2])) is .Ok(cf) {
+                            if cf.to_u64() + need <= stride.to_u64() {
+                                call
+                            } else {
+                                "0u"
+                            }
+                        } else {
+                            "(ulong($field_str) + ${need}ul <= ${stride}ul ? $call : 0u)"
+                        }
+                    } else {
+                        call
+                    }
+                    out.push_str("    v$id[$j] = as_type<$comp>($guarded);\n")
                 }
-                out.push_str("    v$id[$j] = as_type<$comp>($guarded);\n")
             }
+        }
+        if want_res {
+            out.push_str("    v${id}_res = pf_all_res ? 1u : 0u;\n")
         }
     } else {
         if a.len() < 8u64 {
@@ -737,7 +788,7 @@ priv fn emit_buffer_op(
             if (mask & (1u32 << j)) != 0u32 {
                 let lane_off = j * 4u32
                 let val_expr = value_str(shader, a[3u64 + j.to_u64()])?
-                let stmt = "${prefix}_store(p, size, base + ${lane_off}ul, as_type<uint>($val_expr));"
+                let stmt = "$store_fn(p, size, base + ${lane_off}ul, as_type<uint>($val_expr));"
                 if struct_stride is .Some((stride, field_str)) {
                     let need = lane_off.to_u64() + 4u64
                     if (try shader.uint(a[2])) is .Ok(cf) {
@@ -816,8 +867,6 @@ priv fn emit_interlocked(
     let is_local = is_local_resource(st, ridx)
     if is_u64 {
         if op != 78u32
-            || !r.atomic64
-            || r.kind.texture_component().is_none()
             || (info.op != .UMin && info.op != .UMax)
             || shader_ty(shader, info.new_value)? != dxil_parse.ULONG
         {
@@ -827,12 +876,21 @@ priv fn emit_interlocked(
             fail .Invalid("missing atomic instruction result")
         }
         if dxil_parse.value_has_any_use(shader, rid) {
-            fail .Unsupported("excluded feature: fetching 64-bit typed texture atomic")
+            fail .Unsupported("fetching 64-bit UAV atomic is unsupported in Metal 4.0")
         }
         if r.globally_coherent {
             out.push_str(DEVICE_FENCE_MSL)
         }
-        emit_texture_atomic(mut out, shader, r, is_local, st, info, .None)?
+        if r.kind.texture_component().is_some() {
+            if !r.atomic64 {
+                fail .Unsupported("excluded feature: 64-bit UAV atomics")
+            }
+            emit_texture_atomic(mut out, shader, r, is_local, st, info, .None)?
+        } else if r.kind == .Raw || r.kind is .Structured { .. } {
+            emit_buffer_atomic64(mut out, shader, inst, r, is_local, info, mut st)?
+        } else {
+            fail .Unsupported("excluded feature: 64-bit UAV atomics")
+        }
         if r.globally_coherent {
             out.push_str(DEVICE_FENCE_MSL)
         }
@@ -896,5 +954,39 @@ priv fn emit_buffer_atomic(
     out.push_str("    if (p != nullptr && (offset & 3ul) == 0ul && offset <= size && (size - offset) >= 4ul) {\n")
     out.push_str("      ${qual}device atomic_uint* cell = reinterpret_cast<${qual}device atomic_uint*>(p) + (offset >> 2);\n")
     emit_atomic_word(mut out, info.op, dest, new_val, cmp_opt, false)?
+    out.push_str("    }\n  }\n")
+}
+
+/// Emit non-fetching 64-bit `UMin`/`UMax` on a Raw or Structured UAV buffer via
+/// Metal 4.0 `atomic_min_explicit` / `atomic_max_explicit` on `device atomic_ulong*`.
+priv fn emit_buffer_atomic64(
+    mut out: std.bytes.Bytes,
+    shader: dxil_parse.Shader,
+    inst: dxil_parse.Inst,
+    r: dxil_bind.ResourceAccess,
+    is_local: bool,
+    info: dxil_bind.InterlockedInfo,
+    mut st: EmitState,
+) fails { EmitError } {
+    let fn_name = if info.op == .UMin { "atomic_min_explicit" } else { "atomic_max_explicit" }
+    let index = value_str(shader, info.coordinates[0])?
+    let new_val = value_str(shader, info.new_value)?
+    out.push_str("  { // ${inst.loc.to_string()} interlocked64\n")
+    emit_buffer_bind(mut out, r, false, is_local, mut st)?
+    match r.kind {
+        .Raw => out.push_str("    ulong offset = ulong($index);\n")
+        .Structured { stride } => {
+            if stride < 8u32 || (stride % 4u32) != 0u32 {
+                fail .Invalid("structured 64-bit atomic stride $stride invalid")
+            }
+            let field = value_str(shader, info.coordinates[1])?
+            out.push_str("    ulong offset = ulong($index) * ${stride}ul + ulong($field);\n")
+            out.push_str("    if ($field > ${stride - 8u32}u) size = 0ul;\n")
+        }
+        _ => fail .Unsupported("64-bit buffer atomic view ${std.text.show(r.kind)}")
+    }
+    let qual = if r.globally_coherent { "coherent(device) " } else { "" }
+    out.push_str("    if (p != nullptr && (ulong(p) & 7ul) == 0ul && (offset & 7ul) == 0ul && offset <= size && (size - offset) >= 8ul) {\n")
+    out.push_str("      $fn_name(reinterpret_cast<${qual}device atomic_ulong*>(p) + (offset >> 3), $new_val, memory_order_relaxed);\n")
     out.push_str("    }\n  }\n")
 }

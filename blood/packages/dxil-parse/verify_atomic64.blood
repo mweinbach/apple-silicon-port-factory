@@ -1,0 +1,158 @@
+// SPDX-License-Identifier: MIT OR Apache-2.0
+namespace dxil_parse
+
+// 64-bit UAV atomic verification and SM 6.6+ CS/AS/MS derivative verification
+// helpers split out of `verify_ops.blood` to keep file size <= 1,500 LOC.
+//
+// Metal 4.0 `metal_atomic` (Apple metal 32023.928) defines ONLY non-fetching
+// `atomic_min_explicit` and `atomic_max_explicit` on `device atomic_ulong*`
+// (and `atomic_min`/`atomic_max` on `atomic64`-tagged typed textures).
+// `atomicCompareExchange.i64`, fetching `atomicBinOp.i64`, `Add`/`And`/`Or`/
+// `Xor`/`Exchange`/`IMin`/`IMax`, `atomic_long`, and TGSM `atomic_ulong` are
+// all absent in Metal 4.0 and stay honestly rejected with `.Unsupported`.
+
+priv fn atomic64_verify(
+    ir: Shader,
+    mut plan: VerifyPlan,
+    inst: Inst,
+    opcode: u32,
+    name: str,
+    ty: Ty,
+) fails { DxilParseError } {
+    if opcode != 78u32 {
+        fail .Unsupported("64-bit UAV atomicCompareExchange is unsupported in Metal 4.0")
+    }
+    let a = inst.args
+    check_signature(ir, name, ty, a, "atomicBinOp.i64", ULONG, [.Handle, UINT, UINT, UINT, UINT, ULONG])?
+    let n = require_handle(plan, a[0], "unresolved atomic handle")?
+    let r = plan.access[n]
+    if r.class != .Uav {
+        fail .Invalid("interlocked operation requires a UAV")
+    }
+    let aop = AtomicOp.from_dxil(ir.uint(a[1])?)?
+    if aop != .UMin && aop != .UMax {
+        fail .Unsupported("64-bit UAV atomic only supports non-fetching UMin/UMax in Metal 4.0")
+    }
+    let .Some(rid) = inst.result else {
+        fail .Invalid("missing atomic instruction result")
+    }
+    if value_has_any_use(ir, rid) {
+        fail .Unsupported("fetching 64-bit UAV atomic is unsupported in Metal 4.0")
+    }
+    let count: u64 = match r.kind {
+        .Raw => 1u64
+        .Structured { stride } if stride >= 8u32 && (stride % 4u32) == 0u32 => 2u64
+        _ if r.kind.texture_component().is_some() => {
+            if r.is_heap || !r.atomic64 {
+                fail .Unsupported("64-bit typed texture atomic requires non-heap atomic64-tagged view")
+            }
+            atomic_texture_check(r.kind, aop)?
+        }
+        _ => fail .Unsupported("64-bit UAV atomic requires atomic64-tagged texture or raw/structured buffer")
+    }
+    let coords: [u64; 3] = [a[2], a[3], a[4]]
+    for k in 0u64..count {
+        ir.defined(coords[k])?
+    }
+    for k in count..3u64 {
+        if !ir.undef(coords[k]) {
+            fail .Invalid("unused atomic coordinates must be undef")
+        }
+    }
+    let is_buf = r.kind == .Raw || r.kind is .Structured { .. }
+    if is_buf {
+        let byte_id = coords[count - 1u64]
+        let is_const = ir.value(byte_id)?.data is .Bits(_) || ir.value(byte_id)?.data is .Zero
+        if is_const {
+            let offset = ir.uint(byte_id)?
+            let bad_stride = if r.kind is .Structured { stride } { offset > stride - 8u32 } else { false }
+            if (offset % 8u32) != 0u32 || bad_stride {
+                fail .Unsupported("unaligned or out-of-element 64-bit atomic byte offset $offset")
+            }
+        }
+    }
+    ir.defined(a[5])?
+    plan.access[n].read = true
+    plan.access[n].write = true
+    plan.access[n].atomic = true
+}
+
+/// Post-body guard for `AtomicInt64OnDescriptorHeapResource` (`1 << 32` / SFI0 `1 << 28`):
+/// admit strictly when `minor >= 6` and the body uses at least one non-fetching
+/// `UMin`/`UMax` `atomicBinOp.i64` (and zero `atomicCompareExchange.i64`).
+priv fn atomic_int64_heap_check_profile(
+    ir: Shader,
+    profile: dxbc_core.ProgramInfo,
+    c: dxbc_core.Container,
+    flags: u64,
+) fails { DxilParseError } {
+    let flagged = (flags & ATOMIC_INT64_HEAP_SHADER_FLAG) != 0u64
+    let featured = (c.feature_flags() & ATOMIC_INT64_HEAP_FEATURE) != 0u64
+    if !flagged && !featured {
+        return
+    }
+    let has_supported = false
+    for b in ir.blocks {
+        for inst in b.code {
+            let .Dx { opcode, callee: _ } = inst.op else { continue }
+            if opcode != 78u32 && opcode != 79u32 {
+                continue
+            }
+            let is_u64 = inst.result is .Some(rid) && rid < ir.values.len() && ir.values[rid].ty == ULONG
+            if !is_u64 {
+                continue
+            }
+            if opcode == 79u32 || inst.args.len() != 6u64 {
+                fail err_unsupported("64-bit heap atomic beyond non-fetching UMin/UMax is unsupported in Metal 4.0")
+            }
+            let aop = AtomicOp.from_dxil(ir.uint(inst.args[1])?)?
+            let .Some(rid) = inst.result else { continue }
+            if (aop != .UMin && aop != .UMax) || value_has_any_use(ir, rid) {
+                fail err_unsupported("64-bit heap atomic beyond non-fetching UMin/UMax is unsupported in Metal 4.0")
+            }
+            has_supported = true
+        }
+    }
+    if profile.minor < 6u8 || !has_supported {
+        fail err_unsupported("AtomicInt64OnDescriptorHeapResource without supported non-fetching UMin/UMax")
+    }
+}
+
+/// Return `true` iff `threads` satisfies D3D12 SM 6.6+ quad-layout rules:
+/// 2D/3D spatial quads (`x % 2 == 0 && y % 2 == 0`) or 1D quads (`x % 4 == 0 && y == 1 && z == 1`).
+pub fn threads_have_quad_layout(threads: [u32; 3]) -> bool {
+    let x = threads[0]
+    let y = threads[1]
+    let z = threads[2]
+    if x == 0u32 || y == 0u32 || z == 0u32 {
+        return false
+    }
+    let prod = std.u32.saturating_mul(std.u32.saturating_mul(x, y), z)
+    if (prod % 4u32) != 0u32 {
+        return false
+    }
+    ((x % 2u32) == 0u32 && (y % 2u32) == 0u32)
+        || (y == 1u32 && z == 1u32 && (x % 4u32) == 0u32)
+}
+
+priv fn group_derivative_verify(
+    ir: Shader,
+    inst: Inst,
+    name: str,
+    ty: Ty,
+) fails { DxilParseError } {
+    if ir.wave.profile is .Some(prof) && prof.minor < 6u8 {
+        fail .Unsupported("compute/mesh/amplification derivatives require SM 6.6")
+    }
+    let threads = if ir.mesh is .Some(ms) { ms.threads } else { ir.threads }
+    if !threads_have_quad_layout(threads) {
+        fail .Unsupported("non-quad threadgroup layout [${threads[0]}, ${threads[1]}, ${threads[2]}] for derivatives")
+    }
+    let a = inst.args
+    if ir.native_16bit && name == "dx.op.unary.f16" {
+        check_signature(ir, name, ty, a, "unary.f16", MIN_FLOAT, [MIN_FLOAT])?
+    } else {
+        check_signature(ir, name, ty, a, "unary.f32", FLOAT, [FLOAT])?
+    }
+    ir.defined(a[0])?
+}

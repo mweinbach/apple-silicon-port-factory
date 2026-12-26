@@ -22,10 +22,12 @@ priv fn typed_buffer_word_guard(scalar: Scalar) -> str {
     let fmt: dxbc_core.SwTypedFormat = if signed { .R32Sint } else { .R32Uint }
     let native = dxbc_core.buffer_metadata_word_uav(0u64, signed)
     let software = dxbc_core.buffer_metadata_sw(0u64, fmt, dxbc_core.DEFAULT_SWIZZLE)
-    let keep = ~(dxbc_core.TEX_VIEW_MASK.to_u32())
+    let res_mask: u32 = 3u32 << 29u32
+    let keep = ~(dxbc_core.TEX_VIEW_MASK.to_u32() | res_mask)
+    let sw_keep = ~res_mask
     let nat_hi = (native >> 32u64).to_u32()
     let sw_hi = (software >> 32u64).to_u32()
-    "((uint(meta >> 32) & ${fmt_hex_padded(keep.to_u64(), 8)}u) == ${nat_hi}u || uint(meta >> 32) == ${sw_hi}u)"
+    "((uint(meta >> 32) & ${fmt_hex_padded(keep.to_u64(), 8)}u) == ${nat_hi}u || (uint(meta >> 32) & ${fmt_hex_padded(sw_keep.to_u64(), 8)}u) == ${sw_hi}u)"
 }
 
 priv fn atomic_uint_body(op: AtomicOp, elem: str, has_result: bool) -> str {

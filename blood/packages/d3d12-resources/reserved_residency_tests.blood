@@ -1,0 +1,145 @@
+// SPDX-License-Identifier: MIT OR Apache-2.0
+/// Live Metal 4 unit tests for reserved (placement-sparse 64 KiB tiled)
+/// resources, tile-pool heaps, and buffer residency descriptor/sideband bits.
+namespace d3d12_resources
+
+test "reserved buffer and texture creation descriptor residency bits and bitmap updates" {
+    provide { port_metal4.Metal4Ffi, port_guest_mem.GuestMemSys } {
+        let pool = port_metal4.pool_push()
+        defer port_metal4.pool_pop(pool)
+        let dev = D3d12Device.open()?
+        defer dev.destroy()
+
+        // Tile-pool heap (128 KiB = 2 x 64 KiB tiles); upload tile pool must be rejected.
+        let tile_heap = dev.create_tile_heap(d3d12_types.HeapDesc {
+            size_in_bytes: 2u64 * TILE_SIZE_BYTES
+            properties: heap_props_default()
+            alignment: 0u64
+            flags: HEAP_FLAG_NONE
+        }, "test-tile-pool")?
+        assert dev.get_heap(tile_heap)?.is_tile_pool()
+        assert (try dev.create_tile_heap(d3d12_types.HeapDesc {
+            size_in_bytes: TILE_SIZE_BYTES
+            properties: heap_props_upload()
+            alignment: 0u64
+            flags: HEAP_FLAG_NONE
+        }, "bad-upload-pool")) is .Err(.InvalidArg { .. })
+
+        // Ordinary placement heap is NOT a tile pool, and placed buffers get ALL_RESIDENT.
+        let ord_heap = dev.create_heap(d3d12_types.HeapDesc {
+            size_in_bytes: TILE_SIZE_BYTES
+            properties: heap_props_default()
+            alignment: 0u64
+            flags: HEAP_FLAG_NONE
+        }, "test-ord-heap")?
+        assert !dev.get_heap(ord_heap)?.is_tile_pool()
+        let placed_buf = dev.create_placed_resource(
+            ord_heap, 0u64, buffer_desc(4096u64, d3d12_types.RESOURCE_FLAG_ALLOW_UNORDERED_ACCESS),
+            STATE_COMMON, .None, "test-placed-buf",
+        )?
+        assert !dev.is_reserved_resource(placed_buf)?
+
+        // Committed buffer also gets ALL_RESIDENT (never sideband).
+        let comm_buf = dev.create_committed_resource(
+            heap_props_default(), HEAP_FLAG_NONE,
+            buffer_desc(4096u64, d3d12_types.RESOURCE_FLAG_ALLOW_UNORDERED_ACCESS),
+            STATE_COMMON, .None, "test-comm-buf",
+        )?
+        assert !dev.is_reserved_resource(comm_buf)?
+
+        // Reserved buffer (100 KiB -> rounds up to 2 x 64 KiB tiles), starts all unmapped.
+        let res_buf = dev.create_reserved_resource(
+            buffer_desc(100u64 * 1024u64, d3d12_types.RESOURCE_FLAG_ALLOW_UNORDERED_ACCESS),
+            STATE_COMMON, .None, "test-res-buf",
+        )?
+        assert dev.is_reserved_resource(res_buf)?
+        assert dev.reserved_buffer_tile_count(res_buf)? == 2u32
+        let sb_va = dev.reserved_buffer_sideband_va(res_buf)?
+        assert sb_va != 0u64 && (sb_va & 7u64) == 0u64
+        assert !dev.reserved_buffer_tile_resident(res_buf, 0u32)?
+        assert !dev.reserved_buffer_tile_resident(res_buf, 1u32)?
+        assert (try dev.reserved_buffer_tile_resident(res_buf, 2u32)) is .Err(.OutOfBounds { .. })
+
+        // Verify descriptor metadata bits for committed, placed, and reserved buffers.
+        let dh = dev.create_descriptor_heap(d3d12_types.DescriptorHeapDesc {
+            heap_type: DESC_HEAP_TYPE_CBV_SRV_UAV
+            num_descriptors: 8u32
+            flags: 0u32
+        }, "test-res-dh")?
+        let base = dev.get_desc_heap(dh)?.cpu_descriptor_handle_for_heap_start()
+        let inc = RESOURCE_DESCRIPTOR_SIZE
+
+        let typed_srv = SrvDesc { format: 3u32, view_dimension: SRV_DIM_BUFFER, first_element: 0u64, num_elements: 16u32 }
+        let raw_srv = SrvDesc { format: 39u32, view_dimension: SRV_DIM_BUFFER, first_element: 0u64, num_elements: 64u32, flags: BUFFER_SRV_FLAG_RAW }
+        let sub_srv = SrvDesc { format: 3u32, view_dimension: SRV_DIM_BUFFER, first_element: 4096u64, num_elements: 16u32 }
+
+        dev.create_srv(.Some(comm_buf), .Some(typed_srv), base.offset(0u32, inc)?)?
+        let e_comm = dev.read_descriptor_entry(base.offset(0u32, inc)?)?
+        assert is_all_resident_buffer_entry(e_comm) && !is_residency_sideband_buffer_entry(e_comm)
+
+        dev.create_srv(.Some(placed_buf), .Some(raw_srv), base.offset(1u32, inc)?)?
+        let e_placed = dev.read_descriptor_entry(base.offset(1u32, inc)?)?
+        assert is_all_resident_buffer_entry(e_placed) && !is_residency_sideband_buffer_entry(e_placed)
+
+        // Reserved typed SRV: forced software format, sideband VA in texture_view_id, NEVER all_resident.
+        dev.create_srv(.Some(res_buf), .Some(typed_srv), base.offset(2u32, inc)?)?
+        let e_rt = dev.read_descriptor_entry(base.offset(2u32, inc)?)?
+        assert is_residency_sideband_buffer_entry(e_rt) && !is_all_resident_buffer_entry(e_rt)
+        assert e_rt.texture_view_id == sb_va
+        assert ((e_rt.metadata >> dxbc_core.SW_FORMAT_OFFSET) & dxbc_core.SW_FORMAT_MASK) != 0u64
+
+        // Sub-range view shares the same sideband VA.
+        dev.create_srv(.Some(res_buf), .Some(sub_srv), base.offset(3u32, inc)?)?
+        let e_sub = dev.read_descriptor_entry(base.offset(3u32, inc)?)?
+        assert is_residency_sideband_buffer_entry(e_sub) && e_sub.texture_view_id == sb_va
+        assert e_sub.gpu_va == e_rt.gpu_va + 4096u64 * 16u64
+
+        // Reserved raw SRV: sideband VA + bit 62.
+        dev.create_srv(.Some(res_buf), .Some(raw_srv), base.offset(4u32, inc)?)?
+        let e_rr = dev.read_descriptor_entry(base.offset(4u32, inc)?)?
+        assert is_residency_sideband_buffer_entry(e_rr) && !is_all_resident_buffer_entry(e_rr)
+        assert e_rr.texture_view_id == sb_va
+
+        // Reserved structured UAV with counter is honestly rejected; without counter succeeds.
+        let uav_ctr = UavDesc {
+            view_dimension: UAV_DIM_BUFFER, first_element: 0u64, num_elements: 16u32,
+            structure_byte_stride: 16u32, counter_offset_in_bytes: 0u64,
+        }
+        assert (try dev.create_uav(.Some(res_buf), .Some(comm_buf), .Some(uav_ctr), base.offset(5u32, inc)?)) is .Err(.Unsupported { .. })
+        assert (try dev.create_uav(.Some(res_buf), .Some(res_buf), .Some(uav_ctr), base.offset(5u32, inc)?)) is .Err(.Unsupported { .. })
+        assert (try dev.create_uav(.Some(comm_buf), .Some(res_buf), .Some(uav_ctr), base.offset(5u32, inc)?)) is .Err(.Unsupported { .. })
+        let uav_no_ctr = UavDesc {
+            view_dimension: UAV_DIM_BUFFER, first_element: 0u64, num_elements: 16u32, structure_byte_stride: 16u32,
+        }
+        dev.create_uav(.Some(res_buf), .None, .Some(uav_no_ctr), base.offset(5u32, inc)?)?
+        assert is_residency_sideband_buffer_entry(dev.read_descriptor_entry(base.offset(5u32, inc)?)?)
+
+        // Bitmap updates validate bounds atomically before mutating.
+        assert (try dev.update_reserved_buffer_bitmap(res_buf, [(0u32, true), (9u32, true)])) is .Err(.OutOfBounds { .. })
+        assert !dev.reserved_buffer_tile_resident(res_buf, 0u32)?
+        dev.update_reserved_buffer_bitmap(res_buf, [(1u32, true)])?
+        assert !dev.reserved_buffer_tile_resident(res_buf, 0u32)?
+        assert dev.reserved_buffer_tile_resident(res_buf, 1u32)?
+        dev.update_reserved_buffer_bitmap(res_buf, [(0u32, true), (1u32, false)])?
+        assert dev.reserved_buffer_tile_resident(res_buf, 0u32)?
+        assert !dev.reserved_buffer_tile_resident(res_buf, 1u32)?
+
+        // Reserved 2D texture succeeds; reserved 1D and MSAA textures are rejected honestly.
+        let res_tex = dev.create_reserved_resource(
+            texture_2d_desc(28u32, 256u32, 256u32, 1u16, 1u16, 1u32, 0u32),
+            STATE_COMMON, .None, "test-res-tex2d",
+        )?
+        assert dev.is_reserved_resource(res_tex)?
+        assert dev.reserved_buffer_tile_count(res_tex)? == 0u32
+        assert dev.reserved_buffer_sideband_va(res_tex)? == 0u64
+        let td_1d = d3d12_types.ResourceDesc {
+            dimension: d3d12_types.DIM_TEXTURE1D, width: 256u64, height: 1u32,
+            depth_or_array_size: 1u16, mip_levels: 1u16, format: 28u32, sample_count: 1u32,
+        }
+        assert (try dev.create_reserved_resource(td_1d, STATE_COMMON, .None, "bad-1d")) is .Err(.Unsupported { .. })
+        assert (try dev.create_reserved_resource(
+            texture_2d_desc(28u32, 256u32, 256u32, 1u16, 1u16, 4u32, d3d12_types.RESOURCE_FLAG_ALLOW_RENDER_TARGET),
+            STATE_COMMON, .None, "bad-msaa",
+        )) is .Err(.Unsupported { .. })
+    }
+}

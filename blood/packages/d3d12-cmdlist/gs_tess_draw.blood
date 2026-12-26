@@ -96,6 +96,7 @@ priv fn apply_emulated_render_state(
     params_va: u64,
     info_va: u64,
     vbs_va: u64,
+    prepass_read_va: u64,
 ) -> Option<port_metal4.RenderEncoder> needs { port_metal4.Metal4Ffi } fails { CmdError } {
     validate_inactive_dsv(
         dev, cl.state.dsv, "graphics-emulated", snap.pso_raw, snap.cache_key,
@@ -154,6 +155,9 @@ priv fn apply_emulated_render_state(
     tbl.set_address(params_va, dxbc_core.ARGUMENT_BUFFER_DRAW_ARGUMENTS_BIND_POINT.to_u32())
     tbl.set_address(info_va, dxbc_core.ARGUMENT_BUFFER_UNIFORMS_BIND_POINT.to_u32())
     tbl.set_address(vbs_va, dxbc_core.VERTEX_BUFFER_BIND_POINT.to_u32())
+    if prepass_read_va != 0u64 {
+        tbl.set_address(prepass_read_va, dxbc_core.TESSELLATOR_TABLES_BIND_POINT.to_u32())
+    }
     let stages = port_metal4.RENDER_STAGE_OBJECT
         | port_metal4.RENDER_STAGE_MESH
         | port_metal4.RENDER_STAGE_FRAGMENT
@@ -321,8 +325,19 @@ priv fn draw_geometry_emulated(
     let vbs_raw = pack_emulated_vertex_inputs(psos, pso_id, cl.state.vertex_buffers.view_of())?
     let vbs_va = alloc_cmd_upload(mut scratch, mut cl, vbs_raw, 16u64)?
 
+    let prepass_read_va: u64 = if !snap.gs_prepass_pso.is_null() {
+        let .Some(pva) = run_gs_vs_prepass(
+            mut scratch, dev, mut cl, snap.gs_prepass_pso, indexed, cut, count, instances, draw_params, vbs_va,
+        )? else {
+            return
+        }
+        pva
+    } else {
+        0u64
+    }
+
     let first_info_va = prepare_va ?? info_va
-    let .Some(re) = apply_emulated_render_state(mut scratch, dev, mut cl, snap, params_va, first_info_va, vbs_va)? else {
+    let .Some(re) = apply_emulated_render_state(mut scratch, dev, mut cl, snap, params_va, first_info_va, vbs_va, prepass_read_va)? else {
         return
     }
     let one = port_metal4.Size3 { x: 1u32, y: 1u32, z: 1u32 }
@@ -409,7 +424,7 @@ priv fn draw_tessellation_emulated(
     let vbs_raw = pack_emulated_vertex_inputs(psos, pso_id, cl.state.vertex_buffers.view_of())?
     let vbs_va = alloc_cmd_upload(mut scratch, mut cl, vbs_raw, 16u64)?
 
-    let .Some(re) = apply_emulated_render_state(mut scratch, dev, mut cl, snap, params_va, info_va, vbs_va)? else {
+    let .Some(re) = apply_emulated_render_state(mut scratch, dev, mut cl, snap, params_va, info_va, vbs_va, 0u64)? else {
         return
     }
     let grid = if emu.has_gs {
@@ -423,6 +438,198 @@ priv fn draw_tessellation_emulated(
     try { re.draw_mesh_threadgroups(grid, obj_tg, mesh_tg)? } catch { e => fail err_from_metal(e) }
     cl.enc.enc_written_stages |= STAGE_MASK_RENDER
     cl.enc.has_unreplayable_ext = true
+}
+
+priv const GS_PREPASS_MAX_SPAN: u64 = 1u64 << 24u64
+priv const GS_PREPASS_MAX_BYTES: u64 = 256u64 * 1024u64 * 1024u64
+priv const GS_PREPASS_REGS_BYTES: u64 = 512u64
+
+priv fn read_cpu_index_bytes(
+    dev: d3d12_resources.D3d12Device,
+    index_va: u64,
+    start_index: u32,
+    avail: u64,
+    elem_sz: u64,
+) -> Vec<u8> needs { port_metal4.Metal4Ffi } fails { CmdError } {
+    let rel_off = checked_mul_u64(start_index.to_u64(), elem_sz, "index buffer offset")?
+    let need = checked_mul_u64(avail, elem_sz, "index buffer read length")?
+    let cands = dev.resolve_buffer_va(index_va)
+    for i in 0u64..cands.len() {
+        let e = cands[i]
+        let base_off = index_va - e.start
+        let total_off = match (try checked_add_u64(base_off, rel_off, "index offset")) {
+            .Ok(v) => v
+            .Err(_) => continue
+        }
+        let end_off = match (try checked_add_u64(total_off, need, "index end")) {
+            .Ok(v) => v
+            .Err(_) => continue
+        }
+        let can_read = match (try dev.get_resource(e.resource)) {
+            .Ok(r) => r.is_cpu_accessible() && end_off <= r.desc().width
+            .Err(_) => false
+        }
+        if !can_read {
+            continue
+        }
+        let out: Vec<u8> = Vec.with_capacity(need)
+        for _ in 0u64..need {
+            out.push(0u8)
+        }
+        try { dev.read_buffer(e.resource, total_off, mut out.items.slice_mut(0u64, need))? } catch {
+            err => fail CmdError.from_resource(err)
+        }
+        return move out
+    }
+    fail .NotImplemented {
+        message: "pre-GS vertex pre-pass requires a CPU-accessible index buffer for exact unique-vertex deduplication"
+    }
+}
+
+priv fn run_gs_vs_prepass(
+    mut scratch: ScratchState,
+    dev: d3d12_resources.D3d12Device,
+    mut cl: GraphicsCommandList,
+    prepass_pso: port_metal4.ComputePipeline,
+    indexed: Option<(u16, u64, u32)>,
+    cut: u32,
+    count: u32,
+    instances: u32,
+    draw_params: [u8; 20],
+    vbs_va: u64,
+) -> Option<u64> needs { port_metal4.Metal4Ffi } fails { CmdError } {
+    if count == 0u32 || instances == 0u32 {
+        return .None
+    }
+    let min_v: u32 = 0u32
+    let vert_count: u32 = count
+    let base_vertex: u32 = std.bytes.load_u32_le(draw_params, 8u64)
+    let first_instance: u32 = std.bytes.load_u32_le(draw_params, 12u64)
+    let seen_va: u64 = 0u64
+    let flags: u32 = 0u32
+
+    if indexed is .Some((index_type, index_va, index_bytes)) {
+        let start_index = std.bytes.load_u32_le(draw_params, 8u64)
+        base_vertex = std.bytes.load_u32_le(draw_params, 12u64)
+        first_instance = std.bytes.load_u32_le(draw_params, 16u64)
+        let elem_sz: u64 = if index_type == 1u16 { 2u64 } else { 4u64 }
+        let total_in_view = index_bytes.to_u64() / elem_sz
+        let start_u64 = start_index.to_u64()
+        let avail = if start_u64 >= total_in_view { 0u64 } else { std.num.min(count.to_u64(), total_in_view - start_u64) }
+        if avail == 0u64 {
+            return .None
+        }
+        let raw = read_cpu_index_bytes(dev, index_va, start_index, avail, elem_sz)?
+        let lo: u32 = std.u32.MAX
+        let hi: u32 = 0u32
+        let any = false
+        for i in 0u64..avail {
+            let v: u32 = if index_type == 1u16 {
+                std.bytes.load_u16_le(raw.view_of(), i * 2u64).to_u32()
+            } else {
+                std.bytes.load_u32_le(raw.view_of(), i * 4u64)
+            }
+            if cut != 0u32 && v == cut {
+                continue
+            }
+            if !any || v < lo { lo = v }
+            if !any || v > hi { hi = v }
+            any = true
+        }
+        if !any {
+            return .None
+        }
+        let span = hi.to_u64() - lo.to_u64() + 1u64
+        if span > GS_PREPASS_MAX_SPAN {
+            fail .InvalidCall { message: "pre-GS vertex pre-pass index span $span exceeds limit $GS_PREPASS_MAX_SPAN" }
+        }
+        let word_bytes = ((span + 31u64) / 32u64) * 4u64
+        let seen: Vec<u8> = Vec.with_capacity(word_bytes)
+        for _ in 0u64..word_bytes {
+            seen.push(0u8)
+        }
+        for i in 0u64..avail {
+            let v: u32 = if index_type == 1u16 {
+                std.bytes.load_u16_le(raw.view_of(), i * 2u64).to_u32()
+            } else {
+                std.bytes.load_u32_le(raw.view_of(), i * 4u64)
+            }
+            if cut != 0u32 && v == cut {
+                continue
+            }
+            let rel = (v - lo).to_u64()
+            let byte_i = rel >> 3u64
+            let bit = (1u32 << (rel & 7u64).to_u32()).to_u8()
+            seen[byte_i] = seen[byte_i] | bit
+        }
+        min_v = lo
+        vert_count = span.to_u32()
+        seen_va = alloc_cmd_upload(mut scratch, mut cl, seen.view_of(), 16u64)?
+        flags = 1u32
+    }
+
+    let total_verts = checked_mul_u64(instances.to_u64(), vert_count.to_u64(), "pre-GS prepass vertex count")?
+    let reg_bytes = checked_mul_u64(total_verts, GS_PREPASS_REGS_BYTES, "pre-GS prepass buffer size")?
+    if reg_bytes > GS_PREPASS_MAX_BYTES {
+        fail .OutOfMemory { message: "pre-GS vertex pre-pass buffer ($reg_bytes B) exceeds limit" }
+    }
+    let regs_va = alloc_scratch_gpu_va(mut scratch, mut cl, reg_bytes, 16u64)?
+
+    let info_bytes: [u8; 48] = [0u8; 48]
+    std.bytes.store_u64_le_slice(mut info_bytes, 0u64, regs_va)
+    std.bytes.store_u64_le_slice(mut info_bytes, 8u64, 0u64)
+    std.bytes.store_u64_le_slice(mut info_bytes, 16u64, seen_va)
+    std.bytes.store_u32_le_slice(mut info_bytes, 24u64, vert_count)
+    std.bytes.store_u32_le_slice(mut info_bytes, 28u64, min_v)
+    std.bytes.store_u32_le_slice(mut info_bytes, 32u64, instances)
+    std.bytes.store_u32_le_slice(mut info_bytes, 36u64, base_vertex)
+    std.bytes.store_u32_le_slice(mut info_bytes, 40u64, first_instance)
+    std.bytes.store_u32_le_slice(mut info_bytes, 44u64, flags)
+    let pre_info_va = alloc_cmd_upload(mut scratch, mut cl, info_bytes, 16u64)?
+
+    let root_va = cl.state.graphics_root_va
+    if cl.state.graphics_root.slot_plan.is_some()
+        && (cl.state.graphics_root.dirty || root_va == 0u64)
+    {
+        let va = upload_graphics_root_args(mut scratch, mut cl)?
+        cl.state.graphics_root_va = va
+        root_va = va
+    }
+    let dummy_va: u64 = if cl.state.cbv_srv_uav_heap_va == 0u64 || cl.state.sampler_heap_va == 0u64 || root_va == 0u64 {
+        let z: [u8; 16] = [0u8; 16]
+        alloc_cmd_upload(mut scratch, mut cl, z, 16u64)?
+    } else {
+        0u64
+    }
+    let cbv_va = if cl.state.cbv_srv_uav_heap_va != 0u64 { cl.state.cbv_srv_uav_heap_va } else { dummy_va }
+    let smp_va = if cl.state.sampler_heap_va != 0u64 { cl.state.sampler_heap_va } else { dummy_va }
+    let eff_root_va = if root_va != 0u64 { root_va } else { dummy_va }
+
+    let ce = ensure_compute_encoder(dev, mut cl, port_metal4.STAGE_DISPATCH)?
+    let tbl = cl.cs_arg_table
+    d3d12_pipeline.bind_descriptor_heaps(tbl, cbv_va, smp_va)
+    d3d12_pipeline.bind_argument_buffer(tbl, eff_root_va)
+    tbl.set_address(pre_info_va, dxbc_core.ARGUMENT_BUFFER_UNIFORMS_BIND_POINT.to_u32())
+    tbl.set_address(vbs_va, dxbc_core.VERTEX_BUFFER_BIND_POINT.to_u32())
+    ce.set_arg_table(tbl)
+    ce.set_pso(prepass_pso)
+    retain_aux_once(mut cl, prepass_pso.handle())
+    let tg = d3d12_pipeline.GS_PREPASS_THREADS
+    let gx = div_ceil_u32(vert_count, tg)
+    ce.dispatch_threadgroups(gx, instances, 1u32, tg, 1u32, 1u32)
+    cl.enc.enc_written_stages |= port_metal4.STAGE_DISPATCH
+    cl.enc.enc_close_vis = port_metal4.VISIBILITY_DEVICE
+    cl.enc.cs_arg_table_bound = false
+    cl.enc.has_unreplayable_ext = true
+    cl.state.dirty |= DIRTY_CS_ALL
+
+    let read_bytes: [u8; 24] = [0u8; 24]
+    std.bytes.store_u64_le_slice(mut read_bytes, 0u64, regs_va)
+    std.bytes.store_u32_le_slice(mut read_bytes, 8u64, min_v)
+    std.bytes.store_u32_le_slice(mut read_bytes, 12u64, vert_count)
+    std.bytes.store_u32_le_slice(mut read_bytes, 16u64, instances)
+    std.bytes.store_u32_le_slice(mut read_bytes, 20u64, 0u32)
+    .Some(alloc_cmd_upload(mut scratch, mut cl, read_bytes, 16u64)?)
 }
 
 priv fn draw_emulated_graphics(

@@ -575,6 +575,9 @@ priv fn encode_counter_buffer_view(
     let .Some(cb) = ctr.mtl_buffer() else {
         fail .InvalidArg { message: "UAV counter resource is not a buffer" }
     }
+    if ctr.is_reserved {
+        fail .Unsupported { message: "reserved buffer cannot be used as a UAV counter resource" }
+    }
     if (ctr.desc.flags & d3d12_types.RESOURCE_FLAG_ALLOW_UNORDERED_ACCESS) == 0 {
         fail .InvalidArg { message: "UAV counter resource lacks ALLOW_UNORDERED_ACCESS" }
     }
@@ -606,7 +609,9 @@ priv fn encode_counter_buffer_view(
         texture_view_offset_in_elements: el_off.to_u32()
         typed_buffer: false
     }
-    dxbc_core.DescriptorTableEntry.buffer_view(bv)
+    let mut_entry = dxbc_core.DescriptorTableEntry.buffer_view(bv)
+    mut_entry.metadata |= BUFFER_META_ALL_RESIDENT
+    mut_entry
 }
 
 priv fn encode_buffer_entry_no_counter(
@@ -629,7 +634,15 @@ priv fn encode_buffer_entry_no_counter(
         let .Some((off, size)) = plan_raw_or_structured(len, elem, req.first, req.num) else {
             return dxbc_core.DescriptorTableEntry.null()
         }
-        return dxbc_core.DescriptorTableEntry.buffer(base + off, dxbc_core.buffer_metadata(size, 0, false))
+        let base_meta = dxbc_core.buffer_metadata(size, 0, false)
+        if r.is_reserved {
+            return dxbc_core.DescriptorTableEntry {
+                gpu_va: base + off
+                texture_view_id: r.residency_sideband_va
+                metadata: base_meta | BUFFER_META_RESIDENCY_SIDEBAND
+            }
+        }
+        return dxbc_core.DescriptorTableEntry.buffer(base + off, base_meta | BUFFER_META_ALL_RESIDENT)
     }
     let required = d3d12_types.SUPPORT1_BUFFER
         | if req.writable { d3d12_types.SUPPORT1_TYPED_UNORDERED_ACCESS_VIEW } else { d3d12_types.SUPPORT1_SHADER_LOAD }
@@ -655,7 +668,7 @@ priv fn encode_buffer_entry_no_counter(
         8 => 121 // RGB32Sint
         _ => fi.mtl
     }
-    if is_texture_buffer_format_supported(mtl_fmt, req.writable, apple_gpu_family) {
+    if !r.is_reserved && is_texture_buffer_format_supported(mtl_fmt, req.writable, apple_gpu_family) {
         let align = std.num.max(dev.min_tex_buf_align(mtl_fmt), 1)
         if offset % align == 0 && elements <= MAX_TEXTURE_BUFFER_WIDTH {
             let tv_id = r.get_or_create_buffer_view_id(
@@ -672,20 +685,33 @@ priv fn encode_buffer_entry_no_counter(
             } else {
                 dxbc_core.buffer_metadata(meta_size, 0, true)
             }
-            return dxbc_core.DescriptorTableEntry { gpu_va: base + offset, texture_view_id: tv_id, metadata: meta }
+            return dxbc_core.DescriptorTableEntry {
+                gpu_va: base + offset
+                texture_view_id: tv_id
+                metadata: meta | BUFFER_META_ALL_RESIDENT
+            }
         }
     }
-    // Unaligned or non-native typed buffer: encode software-emulated descriptor metadata.
+    // Unaligned, non-native, or reserved typed buffer: encode software-emulated descriptor metadata.
+    // Reserved typed buffers keep `texture_view_id` free for the 64 KiB residency sideband GPU VA.
     if bytes > std.u32.MAX.to_u64() {
         fail .Overflow { message: "software typed buffer view exceeds 32-bit byte count" }
     }
     let .Some((sw_fmt, _)) = dxbc_core.SwTypedFormat.from_dxgi(req.dxgi) else {
         fail .Unsupported { message: "no software typed buffer encoding for ${d3d12_types.format_name(req.dxgi)}" }
     }
+    let sw_meta = dxbc_core.buffer_metadata_sw(bytes, sw_fmt, mapping & 0xFFFu32)
+    if r.is_reserved {
+        return dxbc_core.DescriptorTableEntry {
+            gpu_va: base + offset
+            texture_view_id: r.residency_sideband_va
+            metadata: sw_meta | BUFFER_META_RESIDENCY_SIDEBAND
+        }
+    }
     dxbc_core.DescriptorTableEntry {
         gpu_va: base + offset
         texture_view_id: 0
-        metadata: dxbc_core.buffer_metadata_sw(bytes, sw_fmt, mapping & 0xFFFu32)
+        metadata: sw_meta | BUFFER_META_ALL_RESIDENT
     }
 }
 
@@ -948,6 +974,9 @@ priv fn encode_uav_self_counter(
     mut new_ids: Vec<u64>,
 ) -> dxbc_core.DescriptorTableEntry needs { port_metal4.Metal4Ffi } fails { D3d12Error } {
     validate_uav_flag(r)?
+    if r.is_reserved {
+        fail .Unsupported { message: "reserved structured UAV with counter is unsupported" }
+    }
     let .Some(d) = desc_opt else {
         fail .InvalidArg { message: "UAV counter requires a structured buffer UavDesc" }
     }
@@ -982,6 +1011,9 @@ priv fn encode_uav_with_counter(
     mut new_ctr_ids: Vec<u64>,
 ) -> dxbc_core.DescriptorTableEntry needs { port_metal4.Metal4Ffi } fails { D3d12Error } {
     validate_uav_flag(r)?
+    if r.is_reserved {
+        fail .Unsupported { message: "reserved structured UAV with counter is unsupported" }
+    }
     let .Some(d) = desc_opt else {
         fail .InvalidArg { message: "UAV counter requires a structured buffer UavDesc" }
     }

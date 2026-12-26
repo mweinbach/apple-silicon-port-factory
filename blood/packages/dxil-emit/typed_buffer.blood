@@ -36,10 +36,12 @@ priv fn typed_buffer_word_guard(component: u32) -> str fails { EmitError } {
     let .Some((native, software)) = typed_buffer_word_tags(component) else {
         fail .Invalid("non-integer typed buffer atomic")
     }
-    let keep = ~(dxbc_core.TEX_VIEW_MASK.to_u32())
+    let res_mask: u32 = 3u32 << 29u32
+    let keep = ~(dxbc_core.TEX_VIEW_MASK.to_u32() | res_mask)
+    let sw_keep = ~res_mask
     let nat_hi = (native >> 32u64).to_u32()
     let sw_hi = (software >> 32u64).to_u32()
-    "((uint(slot.meta >> 32) & ${fmt_hex_u32_lit(keep)}) == ${nat_hi}u || uint(slot.meta >> 32) == ${sw_hi}u)"
+    "((uint(slot.meta >> 32) & ${fmt_hex_u32_lit(keep)}) == ${nat_hi}u || (uint(slot.meta >> 32) & ${fmt_hex_u32_lit(sw_keep)}) == ${sw_hi}u)"
 }
 
 priv fn emit_typed_buffer_atomic_offset(
@@ -58,6 +60,7 @@ priv fn emit_typed_buffer_view(
     inst: dxil_parse.Inst,
     op: u32,
     slot: str,
+    raw_slot: Option<str>,
     component: u32,
     fence: bool,
 ) fails { EmitError } {
@@ -68,7 +71,11 @@ priv fn emit_typed_buffer_view(
         68 => {
             let .Some(id) = inst.result else { fail .Invalid("typed buffer load missing result") }
             let idx = value_str(shader, a[1])?
-            out.push_str("  v$id = as_type<$vec_ty>(pf_tb::load($slot, $idx));\n")
+            if raw_slot is .Some(rs) {
+                out.push_str("  v$id = as_type<$vec_ty>(pf_tb::load_status($slot, $rs, $idx, v${id}_res));\n")
+            } else {
+                out.push_str("  v$id = as_type<$vec_ty>(pf_tb::load($slot, $idx));\n")
+            }
         }
         69 => {
             let idx = value_str(shader, a[1])?
@@ -123,7 +130,16 @@ priv fn emit_typed_buffer_op(
             68 => {
                 let .Some(id) = inst.result else { fail .Invalid("typed buffer load missing result") }
                 let idx = value_str(shader, inst.args[1])?
-                out.push_str("      v$id = uint4(pf_atomic_load(p, size, ulong($idx) * 4ul), 0u, 0u, 1u);\n")
+                if st.residency_values.contains(id) {
+                    st.flags.need_residency = true
+                    out.push_str("      ulong pf_off = ulong($idx) * 4ul;\n")
+                    out.push_str("      bool pf_in = pf_off <= size && (size - pf_off) >= 4ul;\n")
+                    out.push_str("      bool pf_res = !pf_in || pf_residency_check(p, slot.view, slot.meta, pf_off, 4ul);\n")
+                    out.push_str("      v${id}_res = pf_res ? 1u : 0u;\n")
+                    out.push_str("      v$id = uint4(pf_res ? pf_atomic_load(p, size, pf_off) : 0u, 0u, 0u, 1u);\n")
+                } else {
+                    out.push_str("      v$id = uint4(pf_atomic_load(p, size, ulong($idx) * 4ul), 0u, 0u, 1u);\n")
+                }
             }
             69 => {
                 let idx = value_str(shader, inst.args[1])?
@@ -144,14 +160,26 @@ priv fn emit_typed_buffer_op(
         } else {
             st.flags.need_typed_buffer = true
             let view = table_expr_for(st, r, typed_buffer_descriptor_type(component, access)?, is_local)?
-            emit_typed_buffer_view(mut out, shader, inst, op, view, component, fence)?
+            let raw_opt: Option<str> = if op == 68u32 && inst.result is .Some(rid) && st.residency_values.contains(rid) {
+                st.flags.need_residency = true
+                .Some(table_expr_for(st, r, "pf_tb::RawSlot", is_local)?)
+            } else {
+                .None
+            }
+            emit_typed_buffer_view(mut out, shader, inst, op, view, raw_opt, component, fence)?
         }
         out.push_str("    }\n  }\n")
         return
     }
     st.flags.need_typed_buffer = true
     let slot = table_expr_for(st, r, typed_buffer_descriptor_type(component, access)?, is_local)?
-    emit_typed_buffer_view(mut out, shader, inst, op, slot, component, fence)?
+    let raw_opt: Option<str> = if op == 68u32 && inst.result is .Some(rid) && st.residency_values.contains(rid) {
+        st.flags.need_residency = true
+        .Some(table_expr_for(st, r, "pf_tb::RawSlot", is_local)?)
+    } else {
+        .None
+    }
+    emit_typed_buffer_view(mut out, shader, inst, op, slot, raw_opt, component, fence)?
 }
 
 priv fn push_sw_format_entry(mut out: std.bytes.Bytes, name: str, fmt: dxbc_core.SwTypedFormat) {
@@ -384,9 +412,40 @@ template<typename T, access A> inline void store(constant Slot<T, A>& v, uint in
 }
 "#
 
-priv fn emit_typed_buffer_preamble(mut out: std.bytes.Bytes) {
+priv const TYPED_BUFFER_RESIDENCY_MSL: str = r#"struct RawSlot { device uchar* data; ulong view; ulong meta; };
+static_assert(sizeof(RawSlot) == 24, "typed buffer raw slot ABI");
+template<typename T, access A> inline vec<T, 4> load_status(
+    constant Slot<T, A>& v, constant RawSlot& raw, uint index, thread uint& status
+) {
+    ulong m = raw.meta;
+    // Top 3 bits (63=typed, 62=sideband, 61=all_resident) via u32 high word to
+    // avoid Apple AGX GlobalISel's `s31` legalization abort on mixed i64 masks.
+    uint top = uint(m >> 32) >> 29;
+    if (top == 5u) {
+        status = 1u;
+        return load(v, index);
+    }
+    if (top != 6u) {
+        status = 0u;
+        return vec<T, 4>(0);
+    }
+    uint f = format(m);
+    if (f == 0u || raw.data == nullptr) { status = 0u; return vec<T, 4>(0); }
+    uint bytes = stride(f);
+    if (bytes == 0u) { status = 0u; return vec<T, 4>(0); }
+    if (index >= uint(m) / bytes) { status = 1u; return decode(f, nullptr, bytes, T(0)); }
+    if (!pf_residency_check(raw.data, raw.view, m, ulong(index) * ulong(bytes), ulong(bytes))) {
+        status = 0u;
+        return decode(f, nullptr, bytes, T(0));
+    }
+    status = 1u;
+    return swizzle(decode(f, raw.data + ulong(index) * ulong(bytes), bytes, T(0)), mapping(m));
+}
+"#
+
+priv fn emit_typed_buffer_preamble(mut out: std.bytes.Bytes, with_residency: bool) {
     out.push_str("namespace pf_tb {\n")
-    out.push_str("inline bool typed(ulong m) { return (m >> ${dxbc_core.TYPED_BUFFER_OFFSET}) != 0; }\n")
+    out.push_str("inline bool typed(ulong m) { return (uint(m >> 32) >> 31) != 0u; }\n")
     out.push_str("inline uint format(ulong m) { return uint(m >> ${dxbc_core.SW_FORMAT_OFFSET}) & ${dxbc_core.SW_FORMAT_MASK}u; }\n")
     out.push_str("inline uint prefix(ulong m) { return uint(m >> ${dxbc_core.TEX_VIEW_OFFSET}) & ${dxbc_core.TEX_VIEW_MASK}u; }\n")
     out.push_str("inline uint mapping(ulong m) { return uint(m >> ${dxbc_core.SWIZZLE_OFFSET}) & ${dxbc_core.SWIZZLE_MASK}u; }\n")
@@ -449,5 +508,8 @@ priv fn emit_typed_buffer_preamble(mut out: std.bytes.Bytes) {
     }
     out.push_str("default: return 0u;\n}\n}\n")
     out.push_str(TYPED_BUFFER_BODY_MSL)
+    if with_residency {
+        out.push_str(TYPED_BUFFER_RESIDENCY_MSL)
+    }
     out.push_str("}\n")
 }

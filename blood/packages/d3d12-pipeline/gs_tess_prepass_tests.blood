@@ -1,0 +1,81 @@
+// SPDX-License-Identifier: MIT OR Apache-2.0
+/// Live Metal 4 pipeline test for the non-repeating pre-GS vertex compute
+/// pre-pass (`HeapWrite.dxil` + `HeapAdjacent.dxil` + `Readback.dxil`).
+namespace d3d12_pipeline
+
+test "live metal4 compiles pre-GS VS compute pre-pass for HeapWrite pipeline" {
+    provide { port_metal4.Metal4Ffi, std.sys.SystemFs } {
+        let dev = open_metal_device()?
+        defer port_metal4.release(dev.handle())
+        let comp = try { port_metal4.Compiler.new(dev)? } catch { e => fail err_from_metal(e) }
+        defer port_metal4.release(comp.handle())
+
+        let gs_dir = "../crates/dxil-metal/tests/fixtures/geometry"
+        let vs_bytes = try { std.sys.Fs.read(std.path.join(gs_dir, "HeapWrite.dxil"))? } catch {
+            e => fail PipelineError.Unavailable { message: std.text.show(e) }
+        }
+        let gs_bytes = try { std.sys.Fs.read(std.path.join(gs_dir, "HeapAdjacent.dxil"))? } catch {
+            e => fail PipelineError.Unavailable { message: std.text.show(e) }
+        }
+        let ps_bytes = try { std.sys.Fs.read(std.path.join(gs_dir, "Readback.dxil"))? } catch {
+            e => fail PipelineError.Unavailable { message: std.text.show(e) }
+        }
+
+        let rs = dxbc_core.RootSignatureDesc {
+            version: .V1_1
+            flags: dxbc_core.RS_CBV_SRV_UAV_HEAP_DIRECTLY_INDEXED | dxbc_core.RS_SAMPLER_HEAP_DIRECTLY_INDEXED
+            parameters: [
+                dxbc_core.RootParameter {
+                    visibility: VISIBILITY_ALL
+                    kind: .DescriptorTable([dxbc_core.DescriptorRange {
+                        range_type: .Srv
+                        num_descriptors: 1u32
+                        base_shader_register: 0u32
+                        register_space: 0u32
+                        flags: 0u32
+                        offset_in_descriptors_from_table_start: 0u32
+                    }])
+                },
+            ]
+            static_samplers: []
+        }
+
+        // Default raster PSO without GS must still reject `HeapWrite.dxil` (no SV_Position).
+        let raster_res = try GraphicsPipeline.create(dev, comp, GraphicsPipelineDesc {
+            vs: .Dxil { bytes: vs_bytes.clone() }
+            ps: .Some(.Dxil { bytes: ps_bytes.clone() })
+            root_signature: .Some(rs.clone())
+            rtv_formats: [28u32]
+            topology_type: d3d12_types.TOPO_TYPE_TRIANGLE
+            label: "test-heapwrite-raster-neg"
+        })
+        match raster_res {
+            .Ok(p) => { p.close(); std.r#test.fail_msg("HeapWrite must stay rejected in default raster mode"); return }
+            .Err(_) => {}
+        }
+
+        // Emulated GS PSO promotes `HeapWrite.dxil` into the non-repeating compute pre-pass.
+        let pso = try {
+            GraphicsPipeline.create(dev, comp, GraphicsPipelineDesc {
+                vs: .Dxil { bytes: vs_bytes }
+                gs: .Some(.Dxil { bytes: gs_bytes })
+                ps: .Some(.Dxil { bytes: ps_bytes })
+                root_signature: .Some(rs)
+                rtv_formats: [28u32]
+                topology_type: d3d12_types.TOPO_TYPE_TRIANGLE
+                label: "test-heapwrite-prepass"
+            })?
+        } catch {
+            e => { std.r#test.fail_msg("HeapWrite GS prepass PSO failed: ${e.message()}"); return }
+        }
+        defer pso.close()
+        assert pso.is_emulated()
+        assert !pso.gs_prepass_pso().is_null()
+        let .Some(info) = pso.gs_draw_info() else {
+            std.r#test.fail_msg("missing GsDrawInfo")
+            return
+        }
+        assert info.has_vs_prepass
+        assert info.input_primitive == 7u32 // triangleadj
+    }
+}

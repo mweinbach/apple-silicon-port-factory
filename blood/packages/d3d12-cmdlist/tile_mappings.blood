@@ -1,0 +1,381 @@
+// SPDX-License-Identifier: MIT OR Apache-2.0
+/// `ID3D12CommandQueue::UpdateTileMappings` backed by Metal 4 placement-sparse
+/// queue updates (`MTL4CommandQueue.update{Buffer,Texture}Mappings`) and the
+/// reserved-buffer 64 KiB tile-residency bitmap sideband.
+namespace d3d12_cmdlist
+
+/// `D3D12_TILE_RANGE_FLAG_NONE`: map a contiguous range of heap tiles.
+pub const TILE_RANGE_FLAG_NONE: u32 = 0u32
+/// `D3D12_TILE_RANGE_FLAG_NULL`: unmap the resource tiles.
+pub const TILE_RANGE_FLAG_NULL: u32 = 1u32
+/// `D3D12_TILE_RANGE_FLAG_SKIP`: leave the resource tiles unchanged.
+pub const TILE_RANGE_FLAG_SKIP: u32 = 2u32
+/// `D3D12_TILE_RANGE_FLAG_REUSE_SINGLE_TILE`: map every tile to one heap tile.
+pub const TILE_RANGE_FLAG_REUSE_SINGLE_TILE: u32 = 4u32
+
+/// `D3D12_TILED_RESOURCE_COORDINATE` (in 64 KiB tiles).
+@derive(Copy, Eq, Hash, Show)
+pub struct TileCoordinate {
+    pub x: u32 = 0u32
+    pub y: u32 = 0u32
+    pub z: u32 = 0u32
+    pub subresource: u32 = 0u32
+}
+
+/// `D3D12_TILE_REGION_SIZE` (in 64 KiB tiles).
+@derive(Copy, Eq, Hash, Show)
+pub struct TileRegionSize {
+    pub num_tiles: u32 = 0u32
+    pub use_box: bool = false
+    pub width: u32 = 0u32
+    pub height: u16 = 1u16
+    pub depth: u16 = 1u16
+}
+
+/// Single tile-range entry pairing `D3D12_TILE_RANGE_FLAGS`, heap tile offset,
+/// and tile count.
+@derive(Copy, Eq, Hash, Show)
+pub struct TileRangeMapping {
+    pub flag: u32 = TILE_RANGE_FLAG_NONE
+    pub heap_tile_offset: u32 = 0u32
+    pub tile_count: u32 = 0u32
+}
+
+priv fn resolve_tile_heap(
+    dev: d3d12_resources.D3d12Device,
+    heap_opt: Option<d3d12_resources.HeapId>,
+) -> Option<(port_metal4.Heap, u64)> needs { port_metal4.Metal4Ffi } fails { CmdError } {
+    let .Some(hid) = heap_opt else { return .None }
+    let (mtl, is_pool, bytes) = try {
+        let h = dev.get_heap(hid)?
+        (h.mtl_heap(), h.is_tile_pool(), h.size())
+    } catch {
+        e => fail CmdError.from_resource(e)
+    }
+    if !is_pool {
+        fail .InvalidArg { message: "UpdateTileMappings heap must be created with create_tile_heap" }
+    }
+    .Some((mtl, bytes / d3d12_resources.TILE_SIZE_BYTES))
+}
+
+@derive(Copy)
+priv struct RangeCursor {
+    index: u64
+    consumed: u64
+    implicit_heap_tile: u64
+}
+
+priv fn RangeCursor.next(
+    mut cur: RangeCursor,
+    ranges: [TileRangeMapping],
+    need: u64,
+) -> (u32, u64, u64) fails { CmdError } {
+    if ranges.is_empty() {
+        let off = cur.implicit_heap_tile
+        cur.implicit_heap_tile += need
+        return (TILE_RANGE_FLAG_NONE, off, need)
+    }
+    if cur.index >= ranges.len() {
+        fail .InvalidArg { message: "UpdateTileMappings tile ranges cover fewer tiles than regions" }
+    }
+    let r = ranges[cur.index]
+    let total = r.tile_count.to_u64()
+    if total == 0u64 {
+        fail .InvalidArg { message: "UpdateTileMappings tile range at index ${cur.index} has zero tile_count" }
+    }
+    let rem = total - cur.consumed
+    let step = std.num.min(need, rem)
+    let heap_off = match r.flag {
+        TILE_RANGE_FLAG_NONE => r.heap_tile_offset.to_u64() + cur.consumed
+        TILE_RANGE_FLAG_REUSE_SINGLE_TILE => r.heap_tile_offset.to_u64()
+        TILE_RANGE_FLAG_NULL | TILE_RANGE_FLAG_SKIP => 0u64
+        other => fail .InvalidArg { message: "unknown D3D12_TILE_RANGE_FLAGS value $other" }
+    }
+    cur.consumed += step
+    if cur.consumed == total {
+        cur.index += 1u64
+        cur.consumed = 0u64
+    }
+    (r.flag, heap_off, step)
+}
+
+priv fn plan_buffer_tile_ops(
+    total_tiles: u64,
+    heap_tiles_opt: Option<u64>,
+    regions: [TileCoordinate],
+    region_sizes: [TileRegionSize],
+    ranges: [TileRangeMapping],
+) -> (Vec<port_metal4.SparseBufferUpdateOp>, Vec<(u32, bool)>) fails { CmdError } {
+    let ops: Vec<port_metal4.SparseBufferUpdateOp> = []
+    let bitmap: Vec<(u32, bool)> = []
+    let cur = RangeCursor { index: 0u64, consumed: 0u64, implicit_heap_tile: 0u64 }
+    for ri in 0u64..regions.len() {
+        let c = regions[ri]
+        let s = region_sizes[ri]
+        if c.subresource != 0u32 || c.y != 0u32 || c.z != 0u32 {
+            fail .InvalidArg { message: "buffer UpdateTileMappings requires subresource=0, y=0, z=0" }
+        }
+        let reg_tiles: u64 = if s.use_box {
+            if s.height != 1u16 || s.depth != 1u16 {
+                fail .InvalidArg { message: "buffer UpdateTileMappings box requires height=1, depth=1" }
+            }
+            s.width.to_u64()
+        } else {
+            s.num_tiles.to_u64()
+        }
+        let start = c.x.to_u64()
+        let end = checked_add_u64(start, reg_tiles, "buffer tile range")?
+        if end > total_tiles {
+            fail .OutOfBounds { message: "buffer tile range [$start, $end) exceeds tile count $total_tiles" }
+        }
+        let pos = start
+        let left = reg_tiles
+        while left > 0u64 {
+            let (flag, heap_off, step) = cur.next(ranges, left)?
+            if flag == TILE_RANGE_FLAG_SKIP {
+                pos += step
+                left -= step
+                continue
+            }
+            if flag == TILE_RANGE_FLAG_NULL {
+                ops.push(port_metal4.SparseBufferUpdateOp {
+                    mode: port_metal4.SPARSE_MAPPING_UNMAP
+                    _pad: 0u32
+                    range_loc: pos
+                    range_len: step
+                    heap_offset: 0u64
+                })
+                for k in 0u64..step {
+                    bitmap.push(((pos + k).to_u32(), false))
+                }
+            } else {
+                let .Some(ht) = heap_tiles_opt else {
+                    fail .InvalidArg { message: "UpdateTileMappings map range requires a tile heap" }
+                }
+                if flag == TILE_RANGE_FLAG_NONE {
+                    let hend = checked_add_u64(heap_off, step, "heap tile range")?
+                    if hend > ht {
+                        fail .OutOfBounds { message: "heap tile range [$heap_off, $hend) exceeds heap tile count $ht" }
+                    }
+                    ops.push(port_metal4.SparseBufferUpdateOp {
+                        mode: port_metal4.SPARSE_MAPPING_MAP
+                        _pad: 0u32
+                        range_loc: pos
+                        range_len: step
+                        heap_offset: heap_off
+                    })
+                    for k in 0u64..step {
+                        bitmap.push(((pos + k).to_u32(), true))
+                    }
+                } else {
+                    if heap_off >= ht {
+                        fail .OutOfBounds { message: "reused heap tile $heap_off >= heap tile count $ht" }
+                    }
+                    for k in 0u64..step {
+                        ops.push(port_metal4.SparseBufferUpdateOp {
+                            mode: port_metal4.SPARSE_MAPPING_MAP
+                            _pad: 0u32
+                            range_loc: pos + k
+                            range_len: 1u64
+                            heap_offset: heap_off
+                        })
+                        bitmap.push(((pos + k).to_u32(), true))
+                    }
+                }
+            }
+            pos += step
+            left -= step
+        }
+    }
+    (move ops, move bitmap)
+}
+
+priv fn plan_texture_tile_ops(
+    mips: u32,
+    array_size: u32,
+    heap_tiles_opt: Option<u64>,
+    regions: [TileCoordinate],
+    region_sizes: [TileRegionSize],
+    ranges: [TileRangeMapping],
+) -> Vec<port_metal4.SparseTextureUpdateOp> fails { CmdError } {
+    let ops: Vec<port_metal4.SparseTextureUpdateOp> = []
+    let total_subs = mips.to_u64() * array_size.to_u64()
+    let cur = RangeCursor { index: 0u64, consumed: 0u64, implicit_heap_tile: 0u64 }
+    for ri in 0u64..regions.len() {
+        let c = regions[ri]
+        let s = region_sizes[ri]
+        if c.subresource.to_u64() >= total_subs {
+            fail .OutOfBounds { message: "texture tile subresource ${c.subresource} >= $total_subs" }
+        }
+        if !s.use_box {
+            fail .NotImplemented { message: "texture UpdateTileMappings without use_box=true is not implemented" }
+        }
+        let w = s.width
+        let h = s.height.to_u32()
+        let d = s.depth.to_u32()
+        let reg_tiles = checked_mul_u64(checked_mul_u64(w.to_u64(), h.to_u64(), "texture tile region")?, d.to_u64(), "texture tile region")?
+        if reg_tiles == 0u64 {
+            continue
+        }
+        let level = c.subresource % mips
+        let slice = c.subresource / mips
+        let idx: u64 = 0u64
+        while idx < reg_tiles {
+            let (flag, heap_off, step) = cur.next(ranges, reg_tiles - idx)?
+            if flag == TILE_RANGE_FLAG_SKIP {
+                idx += step
+                continue
+            }
+            if idx == 0u64 && step == reg_tiles && flag != TILE_RANGE_FLAG_REUSE_SINGLE_TILE {
+                if flag == TILE_RANGE_FLAG_NULL {
+                    ops.push(port_metal4.SparseTextureUpdateOp {
+                        mode: port_metal4.SPARSE_MAPPING_UNMAP
+                        level, slice, x: c.x, y: c.y, z: c.z, w, h, d, _pad: 0u32, heap_offset: 0u64
+                    })
+                } else {
+                    let .Some(ht) = heap_tiles_opt else {
+                        fail .InvalidArg { message: "UpdateTileMappings map range requires a tile heap" }
+                    }
+                    let hend = checked_add_u64(heap_off, step, "heap tile range")?
+                    if hend > ht {
+                        fail .OutOfBounds { message: "heap tile range [$heap_off, $hend) exceeds heap tile count $ht" }
+                    }
+                    ops.push(port_metal4.SparseTextureUpdateOp {
+                        mode: port_metal4.SPARSE_MAPPING_MAP
+                        level, slice, x: c.x, y: c.y, z: c.z, w, h, d, _pad: 0u32, heap_offset: heap_off
+                    })
+                }
+            } else {
+                for k in 0u64..step {
+                    let lin = idx + k
+                    let lx = (lin % w.to_u64()).to_u32()
+                    let ly = ((lin / w.to_u64()) % h.to_u64()).to_u32()
+                    let lz = (lin / (w.to_u64() * h.to_u64())).to_u32()
+                    if flag == TILE_RANGE_FLAG_NULL {
+                        ops.push(port_metal4.SparseTextureUpdateOp {
+                            mode: port_metal4.SPARSE_MAPPING_UNMAP
+                            level, slice, x: c.x + lx, y: c.y + ly, z: c.z + lz, w: 1u32, h: 1u32, d: 1u32, _pad: 0u32, heap_offset: 0u64
+                        })
+                    } else {
+                        let .Some(ht) = heap_tiles_opt else {
+                            fail .InvalidArg { message: "UpdateTileMappings map range requires a tile heap" }
+                        }
+                        let ho = if flag == TILE_RANGE_FLAG_REUSE_SINGLE_TILE { heap_off } else { heap_off + k }
+                        if ho >= ht {
+                            fail .OutOfBounds { message: "heap tile $ho >= heap tile count $ht" }
+                        }
+                        ops.push(port_metal4.SparseTextureUpdateOp {
+                            mode: port_metal4.SPARSE_MAPPING_MAP
+                            level, slice, x: c.x + lx, y: c.y + ly, z: c.z + lz, w: 1u32, h: 1u32, d: 1u32, _pad: 0u32, heap_offset: ho
+                        })
+                    }
+                }
+            }
+            idx += step
+        }
+    }
+    move ops
+}
+
+priv fn submit_sparse_buffer_runs(
+    q: port_metal4.CommandQueue,
+    buf: port_metal4.Buffer,
+    heap: port_metal4.Heap,
+    ops: [port_metal4.SparseBufferUpdateOp],
+) needs { port_metal4.Metal4Ffi } fails { CmdError } {
+    let i: u64 = 0u64
+    while i < ops.len() {
+        let mode = ops[i].mode
+        let j = i + 1u64
+        while j < ops.len() && ops[j].mode == mode {
+            j += 1u64
+        }
+        let h = if mode == port_metal4.SPARSE_MAPPING_UNMAP { port_metal4.Heap.null() } else { heap }
+        try { q.update_buffer_mappings(buf, h, ops[i..j])? } catch { e => fail err_from_metal(e) }
+        i = j
+    }
+}
+
+priv fn submit_sparse_texture_runs(
+    q: port_metal4.CommandQueue,
+    tex: port_metal4.Texture,
+    heap: port_metal4.Heap,
+    ops: [port_metal4.SparseTextureUpdateOp],
+) needs { port_metal4.Metal4Ffi } fails { CmdError } {
+    let i: u64 = 0u64
+    while i < ops.len() {
+        let mode = ops[i].mode
+        let j = i + 1u64
+        while j < ops.len() && ops[j].mode == mode {
+            j += 1u64
+        }
+        let h = if mode == port_metal4.SPARSE_MAPPING_UNMAP { port_metal4.Heap.null() } else { heap }
+        try { q.update_texture_mappings(tex, h, ops[i..j])? } catch { e => fail err_from_metal(e) }
+        i = j
+    }
+}
+
+/// `ID3D12CommandQueue::UpdateTileMappings`.
+///
+/// Validates every region and range before invoking Metal 4's
+/// `update{Buffer,Texture}Mappings`. For reserved buffers, updates the shared
+/// 64 KiB tile-residency bitmap sideband strictly after Metal succeeds.
+pub fn CmdRuntime.update_tile_mappings(
+    mut rt: CmdRuntime,
+    dev: d3d12_resources.D3d12Device,
+    queue_id: QueueId,
+    resource_id: d3d12_resources.ResourceId,
+    regions: [TileCoordinate],
+    region_sizes: [TileRegionSize],
+    heap_id: Option<d3d12_resources.HeapId>,
+    ranges: [TileRangeMapping],
+) needs { port_metal4.Metal4Ffi, port_guest_mem.GuestMemSys } fails { CmdError } {
+    let _ = rt.ensure_device(dev)?
+    if regions.len() != region_sizes.len() {
+        fail .InvalidArg { message: "UpdateTileMappings regions (${regions.len()}) and region_sizes (${region_sizes.len()}) length mismatch" }
+    }
+    let is_res = try { dev.is_reserved_resource(resource_id)? } catch { e => fail CmdError.from_resource(e) }
+    if !is_res {
+        fail .InvalidArg { message: "UpdateTileMappings target resource is not a reserved resource" }
+    }
+    let heap_info = resolve_tile_heap(dev, heap_id)?
+    let heap_mtl = match heap_info { .Some((h, _)) => h, .None => port_metal4.Heap.null() }
+    let heap_tiles_opt: Option<u64> = match heap_info { .Some((_, t)) => .Some(t), .None => .None }
+
+    if regions.is_empty() {
+        try { dev.commit_residency()? } catch { e => fail CmdError.from_resource(e) }
+        return
+    }
+
+    let (buf_opt, tex_opt, mips, arr) = try {
+        let r = dev.get_resource(resource_id)?
+        (r.mtl_buffer(), r.mtl_texture(), r.desc().resolved_mip_levels(), r.desc().array_size())
+    } catch {
+        e => fail CmdError.from_resource(e)
+    }
+
+    let q_mtl = rt.queues.get_view(queue_id.index(), queue_id.generation(), "QueueId")?.mtl
+    try { dev.commit_residency()? } catch { e => fail CmdError.from_resource(e) }
+
+    if buf_opt is .Some(mtl_buf) {
+        let total_tiles = try { dev.reserved_buffer_tile_count(resource_id)?.to_u64() } catch {
+            e => fail CmdError.from_resource(e)
+        }
+        let (ops, bitmap) = plan_buffer_tile_ops(total_tiles, heap_tiles_opt, regions, region_sizes, ranges)?
+        if ops.is_empty() {
+            return
+        }
+        submit_sparse_buffer_runs(q_mtl, mtl_buf, heap_mtl, ops.view_of())?
+        try { dev.update_reserved_buffer_bitmap(resource_id, bitmap.view_of())? } catch {
+            e => fail CmdError.from_resource(e)
+        }
+        return
+    }
+    let .Some(mtl_tex) = tex_opt else {
+        fail .InvalidCall { message: "reserved resource has no backing Metal buffer or texture" }
+    }
+    let ops = plan_texture_tile_ops(mips, arr, heap_tiles_opt, regions, region_sizes, ranges)?
+    if !ops.is_empty() {
+        submit_sparse_texture_runs(q_mtl, mtl_tex, heap_mtl, ops.view_of())?
+    }
+}

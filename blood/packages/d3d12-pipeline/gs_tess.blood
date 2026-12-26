@@ -17,6 +17,9 @@ pub const GS_PAYLOAD_BYTES: u32 = 6u32 * 512u32 + 16u32
 /// Threads per object threadgroup used by the optional strip-cut prefix-scan prepare pass.
 pub const GS_ASSEMBLY_THREADS: u32 = 64u32
 
+/// Threads per compute threadgroup used by the non-repeating pre-GS VS pre-pass.
+pub const GS_PREPASS_THREADS: u32 = dxil_stages.GEOMETRY_PREPASS_THREADS
+
 /// Canonical Metal host-visible entry names for emulated GS object and mesh stages.
 pub const GS_OBJECT_ENTRY: str = native_dxbc.GEOMETRY_OBJECT_ENTRY
 pub const GS_MESH_ENTRY: str = native_dxbc.GEOMETRY_MESH_ENTRY
@@ -43,6 +46,7 @@ pub struct GsDrawInfo {
     pub max_output_vertices: u32
     pub output_topology: u32
     pub instance_count: u32
+    pub has_vs_prepass: bool = false
 }
 
 /// Compact `Copy` snapshot of `TessellationEmulation` draw parameters (28 B).
@@ -67,6 +71,7 @@ pub struct GeometryEmulation {
     pub instance_count: u32
     pub vertex_fetch: VertexFetch
     pub gs_reflection: Option<shader_types.ShaderReflection> = .None
+    pub vs_prepass_pso: Option<port_metal4.ComputePipeline> = .None
 }
 
 /// Retained Metal 4 shader handles and ABI metadata for an emulated VS+HS+DS[+GS] pipeline (non-`Copy`).
@@ -102,12 +107,19 @@ pub fn GeometryEmulation.clone_retained(e: GeometryEmulation) -> GeometryEmulati
         instance_count: e.instance_count
         vertex_fetch: e.vertex_fetch.clone()
         gs_reflection: e.gs_reflection.clone()
+        vs_prepass_pso: match e.vs_prepass_pso {
+            .Some(p) => .Some(p.retain())
+            .None => .None
+        }
     }
 }
 
-/// Release the retained Metal `MTLLibrary` owned by `e`.
+/// Release the retained Metal `MTLLibrary` (and optional pre-GS VS pre-pass PSO) owned by `e`.
 pub fn GeometryEmulation.close(move e: GeometryEmulation) needs { port_metal4.Metal4Ffi } {
     port_metal4.release(e.gs_library.handle())
+    if e.vs_prepass_pso is .Some(p) {
+        port_metal4.release(p.handle())
+    }
 }
 
 /// Clone `e`, retaining its owned Metal `MTLLibrary` handles.
@@ -159,9 +171,20 @@ pub fn GraphicsPipeline.gs_draw_info(p: GraphicsPipeline) -> Option<GsDrawInfo> 
             max_output_vertices: e.max_output_vertices
             output_topology: e.output_topology
             instance_count: e.instance_count
+            has_vs_prepass: e.vs_prepass_pso.is_some()
         })
         .None => .None
     }
+}
+
+/// Return the non-repeating pre-GS VS compute pre-pass PSO (or `null` when absent).
+pub fn GraphicsPipeline.gs_prepass_pso(p: GraphicsPipeline) -> port_metal4.ComputePipeline {
+    if p.gs_emu is .Some(e) {
+        if e.vs_prepass_pso is .Some(cp) {
+            return cp
+        }
+    }
+    port_metal4.ComputePipeline.null()
 }
 
 /// Return the compact `TessDrawInfo` for `p` when `p` uses tessellation emulation.
@@ -1117,7 +1140,7 @@ priv fn compile_emulated_geometry_graphics(
     gs_connect_signatures(vs_out.view_of(), gs_in.view_of(), .Geometry)?
     gs_check_raster_ps_link(gs_out.view_of(), desc.ps, true)?
 
-    let (vs_msl, vs_tag, vs_info) = lower_emulated_vs_stage(vs_kind, GS_OBJECT_ENTRY, false, desc)?
+    let (vs_msl, vs_tag, vs_info, uses_prepass) = lower_emulated_vs_stage_with_prepass(vs_kind, GS_OBJECT_ENTRY, false, desc)?
     let gs_emit = lower_emulated_gs_stage(gs_kind, gs_c, GS_MESH_ENTRY, false, desc)?
     if !gs_input_matches_topo_type(gs_emit.input_primitive, desc.topology_type) {
         fail .InvalidArgument {
@@ -1127,18 +1150,42 @@ priv fn compile_emulated_geometry_graphics(
 
     let lbl = non_empty_label(desc.label, "d3d12-gs")
     let math_mode = effective_native_math_mode(desc.compile_opts.dxbc_profile, desc.compile_opts.math_mode)
+    let vs_cache_tag = if uses_prepass { "$vs_tag-prepass" } else { vs_tag.clone() }
     let vs_lib = compile_emulated_msl_stage(
-        dev, compiler, stage_cache, cache_opts, vs_msl, GS_OBJECT_ENTRY, vs_tag, math_mode, desc.compile_opts, "$lbl-vs-obj", mut stats,
+        dev, compiler, stage_cache, cache_opts, vs_msl, GS_OBJECT_ENTRY, vs_cache_tag, math_mode, desc.compile_opts, "$lbl-vs-obj", mut stats,
     )?
+    let vs_prepass_pso: Option<port_metal4.ComputePipeline> = if uses_prepass {
+        let pre_fd = match (try make_lib_fn_desc(vs_lib, dxil_stages.GEOMETRY_VS_PREPASS_ENTRY)) {
+            .Ok(fd) => fd
+            .Err(e) => { port_metal4.release(vs_lib.handle()); fail e }
+        }
+        defer port_metal4.release(pre_fd.handle())
+        let cpopts = port_metal4.ComputePipelineOpts.defaults()
+        let cp = match (try port_metal4.ComputePipeline.new_v4(
+            compiler, [], port_metal4.PipelineSerializer.null(), pre_fd,
+            port_metal4.StaticLinkingDescriptor.null(), cpopts, "$lbl-vs-prepass",
+        )) {
+            .Ok(p) => p
+            .Err(e) => { port_metal4.release(vs_lib.handle()); fail err_from_metal(e) }
+        }
+        .Some(cp)
+    } else {
+        .None
+    }
     let gs_lib = match (try compile_emulated_msl_stage(
         dev, compiler, stage_cache, cache_opts, gs_emit.msl, GS_MESH_ENTRY, gs_emit.producer_tag, math_mode, desc.compile_opts, "$lbl-gs-mesh", mut stats,
     )) {
         .Ok(l) => l
-        .Err(e) => { port_metal4.release(vs_lib.handle()); fail e }
+        .Err(e) => {
+            if vs_prepass_pso is .Some(cp) { port_metal4.release(cp.handle()) }
+            port_metal4.release(vs_lib.handle())
+            fail e
+        }
     }
     let ps_stage = match (try compile_emulated_ps_opt_cached(dev, compiler, stage_cache, cache_opts, desc, vg, mut stats)) {
         .Ok(s) => move s
         .Err(e) => {
+            if vs_prepass_pso is .Some(cp) { port_metal4.release(cp.handle()) }
             port_metal4.release(vs_lib.handle())
             port_metal4.release(gs_lib.handle())
             fail e
@@ -1147,6 +1194,7 @@ priv fn compile_emulated_geometry_graphics(
     let obj_fd = match (try make_lib_fn_desc(vs_lib, GS_OBJECT_ENTRY)) {
         .Ok(fd) => fd
         .Err(e) => {
+            if vs_prepass_pso is .Some(cp) { port_metal4.release(cp.handle()) }
             port_metal4.release(vs_lib.handle())
             port_metal4.release(gs_lib.handle())
             if ps_stage is .Some(ps) { port_metal4.release(ps.lib.handle()) }
@@ -1157,6 +1205,7 @@ priv fn compile_emulated_geometry_graphics(
     let mesh_fd = match (try make_lib_fn_desc(gs_lib, GS_MESH_ENTRY)) {
         .Ok(fd) => fd
         .Err(e) => {
+            if vs_prepass_pso is .Some(cp) { port_metal4.release(cp.handle()) }
             port_metal4.release(vs_lib.handle())
             port_metal4.release(gs_lib.handle())
             if ps_stage is .Some(ps) { port_metal4.release(ps.lib.handle()) }
@@ -1170,6 +1219,7 @@ priv fn compile_emulated_geometry_graphics(
         )) {
             .Ok(fd) => fd
             .Err(e) => {
+                if vs_prepass_pso is .Some(cp) { port_metal4.release(cp.handle()) }
                 port_metal4.release(vs_lib.handle())
                 port_metal4.release(gs_lib.handle())
                 port_metal4.release(ps.lib.handle())
@@ -1190,6 +1240,7 @@ priv fn compile_emulated_geometry_graphics(
     ) {
         .Ok(pair) => pair
         .Err(e) => {
+            if vs_prepass_pso is .Some(cp) { port_metal4.release(cp.handle()) }
             port_metal4.release(vs_lib.handle())
             port_metal4.release(gs_lib.handle())
             if ps_stage is .Some(ps) { port_metal4.release(ps.lib.handle()) }
@@ -1200,6 +1251,7 @@ priv fn compile_emulated_geometry_graphics(
         .Ok(s) => s
         .Err(e) => {
             port_metal4.release(pso.handle())
+            if vs_prepass_pso is .Some(cp) { port_metal4.release(cp.handle()) }
             port_metal4.release(vs_lib.handle())
             port_metal4.release(gs_lib.handle())
             if ps_stage is .Some(ps) { port_metal4.release(ps.lib.handle()) }
@@ -1251,6 +1303,7 @@ priv fn compile_emulated_geometry_graphics(
             instance_count: gs_emit.instances
             vertex_fetch: move fetch
             gs_reflection: .Some(move gs_refl)
+            vs_prepass_pso
         })
         tess_emu: .None
     }

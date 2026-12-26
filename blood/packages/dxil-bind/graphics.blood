@@ -879,15 +879,19 @@ pub fn shader_uses_opcode(shader: dxil_parse.Shader, opcode: u32) -> bool {
     false
 }
 
-/// Return `true` iff `shader` is a graphics shader executing implicit-derivative ops.
+/// Return `true` iff `shader` executes implicit-derivative or quad-derivative ops.
 pub fn shader_uses_derivatives(shader: dxil_parse.Shader) -> bool {
-    if shader.graphics.is_none() || shader.geometry.is_some() {
+    if shader.geometry.is_some() || shader.tessellation.is_some() {
         return false
     }
+    let is_gfx = shader.graphics.is_some()
     for b in shader.blocks {
         for inst in b.code {
             if inst.op is .Dx { opcode, callee: _ } {
-                if opcode == 60u32 || opcode == 61u32 || opcode == 64u32 || opcode == 81u32 || (opcode >= 83u32 && opcode <= 86u32) {
+                if opcode >= 83u32 && opcode <= 86u32 {
+                    return true
+                }
+                if is_gfx && (opcode == 60u32 || opcode == 61u32 || opcode == 64u32 || opcode == 81u32) {
                     return true
                 }
             }
@@ -947,6 +951,28 @@ pub fn check_emu_vs_repeatable(shader: dxil_parse.Shader) fails { BindError } {
     }
 }
 
+/// Validate a pre-GS vertex shader lowered to the non-repeating once-per-unique-vertex
+/// compute pre-pass (`pf_geometry_vs_prepass_v1`). Unlike the repeating `[[object]]`
+/// wrapper, each unique `(vertex_id, instance_id)` executes strictly once, so UAV
+/// reads/writes, atomics, and inline `RayQuery` are sound; barriers and wave/quad
+/// ops stay rejected because D3D vertex shaders forbid group rendezvous and partial
+/// dispatch tails cannot supply full-wave grouping.
+pub fn check_emu_vs_prepass_allowed(shader: dxil_parse.Shader) fails { BindError } {
+    for b in shader.blocks {
+        for inst in b.code {
+            let .Dx { opcode, callee: _ } = inst.op else { continue }
+            if opcode == 80u32 || (opcode >= 244u32 && opcode <= 246u32) {
+                fail BindError.Unsupported("barrier in a pre-GS vertex pre-pass stage")
+                    .at(inst.loc.to_string())
+            }
+            if dxil_wave.is_wave_opcode(opcode) {
+                fail BindError.Unsupported("wave or quad in a pre-GS vertex pre-pass stage")
+                    .at(inst.loc.to_string())
+            }
+        }
+    }
+}
+
 /// Build `shader_types.StageInfo` (`Vertex`, `Fragment`, `LinkedFragment`, or
 /// `StandaloneFragment`) for `g`, reusing `shader_types.reflection`.
 pub fn graphics_stage_info(
@@ -956,8 +982,10 @@ pub fn graphics_stage_info(
     opts: shader_types.CompileOptions,
 ) -> shader_types.StageInfo fails { BindError } {
     let emu_vs = g.vertex && opts.geometry_tessellation_emulation
+    let prepass_vs = emu_vs && opts.pre_gs_vertex_prepass
     let wave_mesh_vs = g.vertex && opts.vertex_wave_mesh
     if (opts.geometry_tessellation_emulation && !emu_vs)
+        || (opts.pre_gs_vertex_prepass && (!prepass_vs || opts.input_topology == .Some(.Patch)))
         || (opts.vertex_wave_mesh && (!wave_mesh_vs || emu_vs || opts.native_ordered_routing))
         || (opts.input_topology.is_some() && !emu_vs && !wave_mesh_vs)
         || (opts.stage_in_mode != .MetalVertexFetch && !emu_vs && !wave_mesh_vs)
@@ -969,7 +997,11 @@ pub fn graphics_stage_info(
     }
     if g.vertex {
         if emu_vs {
-            check_emu_vs_repeatable(shader)?
+            if prepass_vs {
+                check_emu_vs_prepass_allowed(shader)?
+            } else {
+                check_emu_vs_repeatable(shader)?
+            }
             return .Vertex {
                 instance_id_index: -1i32
                 vertex_id_index: -1i32

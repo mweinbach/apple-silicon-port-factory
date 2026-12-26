@@ -604,6 +604,7 @@ priv fn validate_buffer_texture_view_args(
 
 priv struct ResourceDestroyHandles {
     backing_handle: port_metal4.MtlHandle
+    sideband_handle: port_metal4.MtlHandle = port_metal4.MtlHandle.null()
     explicit_resident: bool
     base_tex_id: u64
     pooled_slots: Vec<PoolSlot>
@@ -644,6 +645,10 @@ pub struct Resource {
     priv pooled_views: Map<TextureViewKey, PooledView>
     priv pooled_buf_views: Map<BufferViewKey, PooledView>
     priv clear_value: Option<d3d12_types.ClearValue>
+    priv is_reserved: bool = false
+    priv tile_count: u32 = 0u32
+    priv residency_sideband: Option<port_metal4.Buffer> = .None
+    priv residency_sideband_va: u64 = 0u64
 }
 
 priv fn placed_texture_needs_explicit_residency(desc: d3d12_types.ResourceDesc, extra_usage: u32) -> bool {
@@ -926,8 +931,13 @@ fn Resource.clone_handles_for_destroy(r: Resource) -> ResourceDestroyHandles nee
         view_tex_ids.push(cbv_vals[i].gpu_resource_id())
         view_handles.push(cbv_vals[i].handle())
     }
+    let sideband_handle = match r.residency_sideband {
+        .Some(sb) => sb.handle()
+        .None => port_metal4.MtlHandle.null()
+    }
     ResourceDestroyHandles {
         backing_handle: r.allocation_handle()
+        sideband_handle
         explicit_resident: r.explicit_resident
         base_tex_id: r.base_texture_resource_id()
         pooled_slots
@@ -959,6 +969,7 @@ pub fn Resource.mtl_storage_mode(r: Resource) -> u32 { r.mtl_storage_mode }
 pub fn Resource.mtl_usage(r: Resource) -> u32 { r.mtl_usage }
 pub fn Resource.allocated_bytes(r: Resource) -> u64 { r.allocated_bytes }
 pub fn Resource.is_placed(r: Resource) -> bool { r.placed_heap_id.is_some() }
+pub fn Resource.is_reserved(r: Resource) -> bool { r.is_reserved }
 pub fn Resource.placed_heap(r: Resource) -> Option<HeapId> { r.placed_heap_id }
 pub fn Resource.placed_offset(r: Resource) -> u64 { r.placed_offset }
 pub fn Resource.may_alias_placed(r: Resource) -> bool { r.may_alias_placed }

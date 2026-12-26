@@ -1345,6 +1345,7 @@ test "compile options nvapi provenance and vertex_wave_mesh wire and cache key" 
     let base = CompileOptions.default()
     assert base.nvapi_ext_slot == .Unknown
     assert !base.vertex_wave_mesh
+    assert !base.pre_gs_vertex_prepass
 
     let none_reg = CompileOptions.default()
     none_reg.nvapi_ext_slot = .NoneRegistered
@@ -1353,8 +1354,14 @@ test "compile options nvapi provenance and vertex_wave_mesh wire and cache key" 
     let vwm = CompileOptions.default()
     vwm.nvapi_ext_slot = .NoneRegistered
     vwm.vertex_wave_mesh = true
+    let pre = CompileOptions.default()
+    pre.geometry_tessellation_emulation = true
+    pre.pre_gs_vertex_prepass = true
+    let pre_both = CompileOptions.default()
+    pre_both.nvapi_ext_slot = .NoneRegistered
+    pre_both.pre_gs_vertex_prepass = true
 
-    for opt in [base.clone(), none_reg.clone(), reg.clone(), vwm.clone()] {
+    for opt in [base.clone(), none_reg.clone(), reg.clone(), vwm.clone(), pre.clone(), pre_both.clone()] {
         let buf = std.bytes.Bytes.new()
         put_compile_options(mut buf, opt)
         let r = port_bytes.Reader.new(buf.view_of())
@@ -1368,9 +1375,13 @@ test "compile options nvapi provenance and vertex_wave_mesh wire and cache key" 
     let k_none = compile_cache_key(z, z, z, "", none_reg, false, "")
     let k_reg = compile_cache_key(z, z, z, "", reg, false, "")
     let k_vwm = compile_cache_key(z, z, z, "", vwm, false, "")
+    let k_pre = compile_cache_key(z, z, z, "", pre, false, "")
+    let k_pre_both = compile_cache_key(z, z, z, "", pre_both, false, "")
     assert k_base != k_none
     assert k_none != k_reg
     assert k_none != k_vwm
+    assert k_base != k_pre
+    assert k_none != k_pre_both
 
     // Malformed provenance tag fails decode cleanly.
     let bad = std.bytes.Bytes.new()

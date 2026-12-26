@@ -173,6 +173,46 @@ pub fn lanes_extract_load(
     }
 }
 
+/// Lower extraction of field 0 (vector payload) or field 1 (residency status,
+/// AND-combined across all split 4-word `ResRet` chunks) from `rawBufferVectorLoad`.
+pub fn lanes_extract_load_with_import(
+    lanes: VectorLanes,
+    mut r: Import,
+    inst: Inst,
+    mut out: Vec<Inst>,
+) fails { DxilParseError } {
+    if inst.op is .Extract(0) {
+        lanes_extract_load(lanes, inst, mut out)?
+        return
+    }
+    if !(inst.op is .Extract(1)) {
+        fail .Unsupported("vector buffer aggregate use")
+    }
+    let .Some(replies) = lanes.dx_loads.get_view(inst.args[0]) else {
+        fail .Invalid("missing lowered vector load replies")
+    }
+    let .Some(dst) = inst.result else {
+        fail .Invalid("void vector residency extraction")
+    }
+    if replies.is_empty() {
+        fail .Invalid("empty lowered vector load replies")
+    }
+    if replies.len() == 1u64 {
+        out.push(Inst { loc: inst.loc, result: .Some(dst), op: .Extract(4u32), args: [replies[0]] })
+        return
+    }
+    let u32_ty = r.intern(.Plain(UINT))?
+    let acc = r.push(u32_ty, .Result)?
+    out.push(Inst { loc: inst.loc, result: .Some(acc), op: .Extract(4u32), args: [replies[0]] })
+    for k in 1u64..replies.len() {
+        let sk = r.push(u32_ty, .Result)?
+        out.push(Inst { loc: inst.loc, result: .Some(sk), op: .Extract(4u32), args: [replies[k]] })
+        let next = if k + 1u64 == replies.len() { dst } else { r.push(u32_ty, .Result)? }
+        out.push(Inst { loc: inst.loc, result: .Some(next), op: .Binary { code: 10u32, flags: 0u32 }, args: [acc, sk] })
+        acc = next
+    }
+}
+
 /// Advance the constant byte offset of a wide raw/structured buffer address
 /// (`[handle, index, element_offset]`) by `bytes` and reduce `alignment` accordingly.
 pub fn dx_buffer_advance(

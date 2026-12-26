@@ -342,6 +342,57 @@ priv fn lower_emulated_vs_stage(
     }
 }
 
+priv fn lower_emulated_vs_stage_with_prepass(
+    src_kind: EmulatedStageBytes,
+    entry_req: str,
+    for_tess: bool,
+    desc: GraphicsPipelineDesc,
+) -> (str, str, shader_types.StageInfo, bool) needs { port_metal4.Metal4Ffi } fails { PipelineError } {
+    if for_tess {
+        let (msl, tag, info) = lower_emulated_vs_stage(src_kind, entry_req, true, desc)?
+        return (move msl, move tag, move info, false)
+    }
+    let first = try lower_emulated_vs_stage(src_kind, entry_req, false, desc)
+    match first {
+        .Ok((msl, tag, info)) => (move msl, move tag, move info, false)
+        .Err(err) => {
+            let needs_prepass = match err {
+                .NotImplemented { message } => message.contains("geometry pre-raster stage")
+                .Unsupported { message } => message.contains("geometry pre-raster stage")
+                _ => false
+            }
+            if !needs_prepass {
+                fail err
+            }
+            let .Dxil(bytes) = src_kind else { fail err }
+            let opts = shader_types.CompileOptions.default()
+            opts.geometry_tessellation_emulation = true
+            opts.pre_gs_vertex_prepass = true
+            opts.stage_in_mode = .SeparateFunction
+            opts.input_topology = .Some(d3d12_types.input_topology(desc.topology_type))
+            opts.metal_function_name = .Some(dxil_stages.GEOMETRY_VS_PREPASS_ENTRY)
+            let target = resolve_dxil_target(desc.compile_opts.lang_version)
+            let rtz_pack = desc.compile_opts.round_to_zero && port_metal4.supports_rtz_fp_conversion()
+            let trans = match (try lower_dxil_stage(
+                bytes.view_of(), .Vertex, desc.root_signature, opts, desc.compile_opts.dxbc_profile, target, rtz_pack, false,
+            )) {
+                .Ok(t) => move t
+                .Err(.Unsupported { message }) => fail .NotImplemented {
+                    message: "SM 6.x DXIL pre-GS vertex pre-pass lowering unsupported: $message"
+                }
+                .Err(e) => fail e
+            }
+            let entry = if !trans.entry_name.is_empty() { trans.entry_name.clone() } else { trans.reflection.function_name.clone() }
+            if entry != dxil_stages.GEOMETRY_VS_PREPASS_ENTRY {
+                fail .NotImplemented {
+                    message: "DXIL pre-GS vertex pre-pass entry \"$entry\" does not match \"${dxil_stages.GEOMETRY_VS_PREPASS_ENTRY}\""
+                }
+            }
+            (trans.msl.clone(), "native-dxil", trans.reflection.info.clone(), true)
+        }
+    }
+}
+
 priv struct LoweredEmulatedGs {
     msl: str
     producer_tag: str

@@ -188,6 +188,8 @@ priv struct EmitState {
     pub ray_paq_writeback: str = ""
     /// True when emitting an opt-in emulated `[[mesh]]` vertex-pulling raster VS.
     pub emulated_vs_mesh: bool = false
+    /// SSA result IDs of `.Resource(_)` ops whose lane 4 (residency status) is extracted.
+    pub residency_values: Set<u64> = Set.new()
 }
 
 priv fn emit_state_new(native_half: bool) -> EmitState {
@@ -474,8 +476,8 @@ priv fn validate_stage_and_features(
                 .Extract(idx) => {
                     if !inst.args.is_empty() {
                         let st = shader_ty(shader, inst.args[0])?
-                        if st is .Resource(_) && idx >= 4u32 {
-                            fail EmitError.Unsupported("tiled/sparse residency status (lane $idx)").at(inst.loc.to_string())
+                        if st is .Resource(_) && idx > 4u32 {
+                            fail EmitError.Invalid("resource extract index $idx out of range").at(inst.loc.to_string())
                         }
                         if st == .Mask && idx >= 4u32 {
                             fail EmitError.Invalid("wave mask extract index $idx out of range").at(inst.loc.to_string())
@@ -484,9 +486,6 @@ priv fn validate_stage_and_features(
                 }
                 .Dx { opcode: 58, callee: _ } => {
                     fail EmitError.Unsupported("cbufferLoad (opcode 58)").at(inst.loc.to_string())
-                }
-                .Dx { opcode: 71, callee: _ } => {
-                    fail EmitError.Unsupported("tiled/sparse residency (checkAccessFullyMapped)").at(inst.loc.to_string())
                 }
                 .Dx { opcode: 87 | 88 | 89, callee: _ } => {
                     fail EmitError.Unsupported("eval interpolation intrinsic (opcode 87..=89)").at(inst.loc.to_string())
@@ -547,8 +546,8 @@ priv fn check_depth_sampling(shader: dxil_parse.Shader, plan: dxil_bind.BindingP
     }
     for b in shader.blocks {
         for inst in b.code {
-            let is_extract0 = inst.op is .Extract(0)
-            if !is_extract0 {
+            let is_extract0_or_res = inst.op is .Extract(0) || inst.op is .Extract(4)
+            if !is_extract0_or_res {
                 for aid in inst.args {
                     if aid < scalar_depth.len() && scalar_depth[aid] {
                         fail EmitError.Unsupported("only the red component of a depth fetch is available")
@@ -596,6 +595,42 @@ priv fn emit_common_body(
     emit_common_body_in_scope(mut out, shader, plan, hints, cfg, mut st, exit_stmt, const_scope, true)?
 }
 
+priv fn collect_residency_values(shader: dxil_parse.Shader) -> Set<u64> fails { EmitError } {
+    let want: Set<u64> = Set.new()
+    for blk in shader.blocks {
+        for inst in blk.code {
+            if inst.op is .Extract(4u32) && inst.args.len() == 1u64 {
+                let src = inst.args[0]
+                if shader_ty(shader, src)? is .Resource(_) {
+                    if !(shader_value(shader, src)?.data is .Result) {
+                        fail EmitError.Unsupported("residency status from non-instruction resource value").at(inst.loc.to_string())
+                    }
+                    let _ = want.insert(src)
+                }
+            }
+        }
+    }
+    if want.is_empty() { return want }
+    let verified: Set<u64> = Set.new()
+    for blk in shader.blocks {
+        for inst in blk.code {
+            if inst.result is .Some(rid) && want.contains(rid) {
+                match inst.op {
+                    .Phi(_) | .Select => fail EmitError.Unsupported("residency status across phi or select").at(inst.loc.to_string())
+                    .Dx { opcode, callee: _ } if (opcode >= 60u32 && opcode <= 66u32) || opcode == 68u32 || opcode == 73u32 || opcode == 74u32 || opcode == 139u32 || opcode == 223u32 => {
+                        let _ = verified.insert(rid)
+                    }
+                    _ => fail EmitError.Unsupported("residency status from unsupported producer").at(inst.loc.to_string())
+                }
+            }
+        }
+    }
+    if verified.len() != want.len() {
+        fail EmitError.Unsupported("residency status from missing producer")
+    }
+    want
+}
+
 priv fn emit_common_body_in_scope(
     mut out: std.bytes.Bytes,
     shader: dxil_parse.Shader,
@@ -607,6 +642,7 @@ priv fn emit_common_body_in_scope(
     const_scope: str,
     emit_decls: bool,
 ) -> ControlFlow fails { EmitError } {
+    st.residency_values = collect_residency_values(shader)?
     if emit_decls {
         emit_local_declarations(mut out, plan, hints, st, const_scope)
     }
@@ -678,6 +714,9 @@ priv fn emit_common_body_in_scope(
                         out.push_str("  $mty v$id = {}; // unobserved phi\n")
                     } else {
                         out.push_str("  $mty v$id;\n")
+                    }
+                    if st.residency_values.contains(id) {
+                        out.push_str("  uint v${id}_res = 0u;\n")
                     }
                 }
             }
@@ -918,6 +957,10 @@ priv fn emit_dx_op(
         emit_geometry_intrinsic(mut out, shader, inst, op, st)?
         return
     }
+    if op >= 83u32 && op <= 86u32 && shader.graphics.is_none() {
+        emit_quad_derivative_inst(mut out, shader, plan.stage, inst, op, mut st)?
+        return
+    }
     if op == 4u32 || op == 5u32 || op == 82u32 || op == 83u32 || op == 84u32
         || op == 85u32 || op == 86u32 || op == 90u32 || op == 91u32 || op == 108u32
         || op == 138u32 || op == 256u32 || op == 257u32
@@ -941,7 +984,15 @@ priv fn emit_dx_op(
         fail .Unsupported("SM 6.8 node record barrier (opcode 246)")
     }
     if op == 71u32 {
-        fail .Unsupported("tiled/sparse residency (checkAccessFullyMapped)")
+        if inst.args.len() != 1u64 {
+            fail .Invalid("checkAccessFullyMapped expects 1 operand")
+        }
+        let s = value_str(shader, inst.args[0])?
+        let expr = try { dxil_wave.lower_check_access_fully_mapped(s)? } catch {
+            e => fail emit_err_from_wave(e)
+        }
+        emit_assign(mut out, inst, expr)?
+        return
     }
     if op == 59u32 || op == 68u32 || op == 69u32 || op == 139u32 || op == 140u32 {
         if inst.args.len() < 2u64 { fail .Invalid("short buffer intrinsic (opcode $op)") }
@@ -1244,6 +1295,7 @@ pub fn translate_unoptimized(
     opts.ignore_embedded_root_signature = false
     opts.nvapi_ext_slot = cfg.nvapi_ext_slot
     opts.vertex_wave_mesh = cfg.vertex_wave_mesh
+    opts.pre_gs_vertex_prepass = cfg.pre_gs_vertex_prepass
     opts.input_topology = cfg.input_topology
     if stage == .Fragment {
         opts.sample_mask = cfg.sample_mask

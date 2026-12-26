@@ -134,6 +134,9 @@ priv fn emit_gradient_site(
     let .Dx { opcode, callee: _ } = inst.op else {
         fail .Invalid("gradient site is not a DXIL intrinsic")
     }
+    if st.residency_values.contains(rid) {
+        fail .Unsupported("residency query inside divergent or indexed pixel gradient site")
+    }
     let indices: Vec<u64> = []
     if (opcode == 60u32 || opcode == 61u32 || opcode == 64u32) && inst.args.len() >= 2u64 {
         for hi in 0u64..2u64 {
@@ -225,4 +228,59 @@ priv fn emit_gradient_site(
         push_indented(mut out, bytes_to_str(move inner)?, 1u64)
     }
     out.push_str("}\n")
+}
+
+/// Emit a SM 6.6+ CS/AS/MS derivative intrinsic (`83..=86`: `ddx_coarse`,
+/// `ddy_coarse`, `ddx_fine`, `ddy_fine`) via `quad_shuffle_xor` (and
+/// `quad_broadcast_first` for coarse), respecting `dxil_wave.compute_quad_layout`.
+priv fn emit_quad_derivative_inst(
+    mut out: std.bytes.Bytes,
+    shader: dxil_parse.Shader,
+    stage: shader_types.ShaderStage,
+    inst: dxil_parse.Inst,
+    op: u32,
+    mut st: EmitState,
+) fails { EmitError } {
+    if stage != .Compute && stage != .Mesh && stage != .Amplification {
+        fail .Unsupported("quad derivatives (opcode $op) require CS, AS, or MS outside pixel stage")
+    }
+    let sm_minor: u8 = match shader.wave.profile {
+        .Some(prof) => prof.minor
+        .None => 6u8
+    }
+    if sm_minor < 6u8 {
+        fail .Unsupported("compute/mesh/amplification derivatives require SM 6.6")
+    }
+    let threads = if shader.mesh is .Some(ms) { ms.threads } else { shader.threads }
+    let usage = dxil_wave.ComputeWaveUsage { has_wave: false, has_quad: true, has_non_quad_non_count: false }
+    try {
+        dxil_wave.check_compute_quad_layout(stage, sm_minor, threads, usage)?
+    } catch {
+        e => fail emit_err_from_wave(e)
+    }
+    if inst.args.len() != 1u64 {
+        fail .Invalid("derivative intrinsic expects 1 operand")
+    }
+    let layout = dxil_wave.compute_quad_layout(stage, sm_minor, threads, usage)
+    let lane_expr: str = if layout.uses_native {
+        st.wave_flags.needs_quad_lane_index = true
+        dxil_wave.MSL_QUAD_LANE_PARAM
+    } else {
+        st.wave_flags.needs_lane_index = true
+        "(${dxil_wave.MSL_LANE_INDEX_PARAM} & 3u)"
+    }
+    let .Some(id) = inst.result else {
+        fail .Invalid("derivative intrinsic missing result")
+    }
+    let x = value_for(shader, inst.args[0], st.native_half)?
+    let mty = msl_type_for(shader_ty(shader, inst.args[0])?, st.native_half)?
+    let mask_bit: str = if op == 83u32 || op == 85u32 { "1u" } else { "2u" }
+    out.push_str("  {\n    const $mty pf_dv = $x;\n")
+    out.push_str("    const $mty pf_dp = quad_shuffle_xor(pf_dv, $mask_bit);\n")
+    out.push_str("    const $mty pf_df = (($lane_expr & $mask_bit) != 0u) ? (pf_dv - pf_dp) : (pf_dp - pf_dv);\n")
+    if op == 83u32 || op == 84u32 {
+        out.push_str("    v$id = quad_broadcast_first(pf_df);\n  }\n")
+    } else {
+        out.push_str("    v$id = pf_df;\n  }\n")
+    }
 }

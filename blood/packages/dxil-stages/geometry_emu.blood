@@ -5,9 +5,13 @@
 namespace dxil_stages
 
 pub const GEOMETRY_OBJECT_ENTRY: str = "pf_geometry_object_v3"
+pub const GEOMETRY_VS_PREPASS_ENTRY: str = "pf_geometry_vs_prepass_v1"
 pub const GEOMETRY_MESH_ENTRY: str = "pf_geometry_mesh"
 pub const TESSELLATION_GEOMETRY_ENTRY: str = "pf_tess_geometry_v3"
 pub const GEOMETRY_REGISTER_PAYLOAD_BYTES: u32 = 3088u32
+pub const GEOMETRY_PREPASS_THREADS: u32 = 64u32
+pub const GEOMETRY_PREPASS_INFO_BYTES: u64 = 48u64
+pub const GEOMETRY_PREPASS_READ_INFO_BYTES: u64 = 24u64
 
 pub const GS_VERTEX_FETCH_FN_MSL: str = r#"#ifndef PF_VERTEX_INPUTS_DEFINED
 #define PF_VERTEX_INPUTS_DEFINED
@@ -197,6 +201,112 @@ pub fn emit_emulated_gs_object_wrapper(entry_name: str) -> str fails { StageErro
     out.push_str("        if (indexed) id = pf_gs_index(info, ulong(draw[2]) + id);\n")
     out.push_str("        PFRegisters v = pf_run_vertex(root, pf_resources, pf_samplers, ia, id, group.y, baseVertex, firstInstance);\n")
     out.push_str("        for (uint r = 0; r < 32; ++r) payload.vertices[i].row[r] = v.row[r];\n")
+    out.push_str("    }\n")
+    out.push_str("    payload.primitiveID = primitiveID;\n")
+    out.push_str("    grid.set_threadgroups_per_grid(uint3(info.gsInstances, 1, 1));\n")
+    out.push_str("}\n")
+    bytes_to_str(move out)?
+}
+
+pub const GS_PREPASS_ABI_MSL: str = r#"struct PFVsPrepassInfo {
+    device PFRegisters* out;
+    const device uchar* indices;
+    const device uint* seen;
+    uint vertexCount;
+    uint minVertex;
+    uint instanceCount;
+    uint baseVertex;
+    uint firstInstance;
+    uint flags;
+};
+static_assert(sizeof(PFVsPrepassInfo) == 48, "pre-GS VS prepass info ABI");
+struct PFPrepassReadInfo {
+    const device PFRegisters* vertices;
+    uint minVertex;
+    uint vertexCount;
+    uint instanceCount;
+    uint _pad;
+};
+static_assert(sizeof(PFPrepassReadInfo) == 24, "pre-GS VS prepass read ABI");
+"#
+
+/// Emit the non-repeating once-per-unique-vertex compute pre-pass kernel
+/// (`pf_geometry_vs_prepass_v1`) invoking `pf_run_vertex` and storing packed
+/// `PFRegisters` into `info.out[inst * info.vertexCount + v]`.
+pub fn emit_emulated_gs_vs_prepass_kernel(entry_name: str) -> str fails { StageError } {
+    validate_msl_ident(entry_name, "geometry VS prepass entry")?
+    let out = std.bytes.Bytes.new()
+    out.push_str(GS_PREPASS_ABI_MSL)
+    out.push_str("[[kernel, max_total_threads_per_threadgroup($GEOMETRY_PREPASS_THREADS), host_name(\"$entry_name\")]]\n")
+    out.push_str("void pf_vs_prepass_main(uint2 gid [[thread_position_in_grid]],\n")
+    out.push_str("                        constant ulong* pf_resources [[buffer(0)]], constant ulong* pf_samplers [[buffer(1)]],\n")
+    out.push_str("                        constant uint* root [[buffer(2)]],\n")
+    out.push_str("                        constant PFVsPrepassInfo& info [[buffer(5)]],\n")
+    out.push_str("                        constant PFVertexInputs& ia [[buffer(6)]]) {\n")
+    out.push_str("    uint v = gid.x;\n")
+    out.push_str("    uint inst = gid.y;\n")
+    out.push_str("    if (v >= info.vertexCount || inst >= info.instanceCount || info.out == nullptr) return;\n")
+    out.push_str("    if ((info.flags & 1u) != 0u) {\n")
+    out.push_str("        if (info.seen == nullptr || (info.seen[v >> 5] & (1u << (v & 31u))) == 0u) return;\n")
+    out.push_str("    }\n")
+    out.push_str("    uint svVertexID = info.minVertex + v;\n")
+    out.push_str("    PFRegisters regs = pf_run_vertex(root, pf_resources, pf_samplers, ia, svVertexID, inst, info.baseVertex, info.firstInstance);\n")
+    out.push_str("    info.out[ulong(inst) * ulong(info.vertexCount) + ulong(v)] = regs;\n")
+    out.push_str("}\n")
+    bytes_to_str(move out)?
+}
+
+/// Emit the `[[object]]` assembly wrapper (`pf_geometry_object_v3`) that reads
+/// pre-evaluated `PFRegisters` from the transient pre-pass buffer bound at
+/// `[[buffer(7)]]` instead of re-invoking `pf_run_vertex` per primitive corner.
+pub fn emit_emulated_gs_prepass_object_wrapper(entry_name: str) -> str fails { StageError } {
+    validate_msl_ident(entry_name, "geometry prepass object entry")?
+    let out = std.bytes.Bytes.new()
+    out.push_str(GS_PAYLOAD_REGISTER_MSL)
+    out.push_str(GS_OBJECT_HELPERS_MSL)
+    out.push_str("[[object, max_total_threads_per_threadgroup(64), host_name(\"$entry_name\")]]\n")
+    out.push_str("void pf_object_main(object_data PFGeometryPayload& payload [[payload]],\n")
+    out.push_str("                    mesh_grid_properties grid, uint3 group [[threadgroup_position_in_grid]],\n")
+    out.push_str("                    uint laneID [[thread_index_in_threadgroup]],\n")
+    out.push_str("                    constant uint* draw [[buffer(4)]],\n")
+    out.push_str("                    constant PFDrawInfo& info [[buffer(5)]],\n")
+    out.push_str("                    constant PFPrepassReadInfo& pre [[buffer(7)]]) {\n")
+    out.push_str("    threadgroup uint bits[64];\n")
+    out.push_str("    bool adjacentStrip = info.topology == 8;\n")
+    out.push_str("    bool strip = info.topology == 2 || info.topology == 4 || info.topology == 7;\n")
+    out.push_str("    uint step = adjacentStrip ? 2u : strip ? 1u : uint(info.vertices);\n")
+    out.push_str("    if (info.prepare) {\n")
+    out.push_str("        if (draw[1]) pf_gs_assemble(info, draw[0], draw[2], step, laneID, bits);\n")
+    out.push_str("        if (laneID == 0u) grid.set_threadgroups_per_grid(uint3(0));\n")
+    out.push_str("        return;\n")
+    out.push_str("    }\n")
+    out.push_str("    bool indexed = info.indexType != 0;\n")
+    out.push_str("    uint primitiveID = group.x;\n")
+    out.push_str("    uint start = group.x * step;\n")
+    out.push_str("    uint localID = group.x;\n")
+    out.push_str("    bool complete = info.tiles != nullptr\n")
+    out.push_str("        ? pf_gs_restart(info, draw[0], draw[2], step, group.x, start, localID, primitiveID)\n")
+    out.push_str("        : group.x < pf_gs_count(draw[0], info.vertices, step);\n")
+    out.push_str("    if (!complete) {\n")
+    out.push_str("        grid.set_threadgroups_per_grid(uint3(0));\n")
+    out.push_str("        return;\n")
+    out.push_str("    }\n")
+    out.push_str("    bool next = adjacentStrip && draw[0] - start >= 8u;\n")
+    out.push_str("    if (next && info.cut != 0u) {\n")
+    out.push_str("        ulong ahead = ulong(draw[2]) + start + 6u;\n")
+    out.push_str("        next = pf_gs_index(info, ahead) != info.cut && pf_gs_index(info, ahead + 1u) != info.cut;\n")
+    out.push_str("    }\n")
+    out.push_str("    for (uint i = 0; i < info.vertices; ++i) {\n")
+    out.push_str("        uint lane = info.topology == 4 && (localID & 1u) && i != 0u ? 3u - i : i;\n")
+    out.push_str("        uint id = adjacentStrip ? pf_gs_adjacent(start, localID, next, lane) : start + lane;\n")
+    out.push_str("        if (indexed) id = pf_gs_index(info, ulong(draw[2]) + id);\n")
+    out.push_str("        uint local = id - pre.minVertex;\n")
+    out.push_str("        if (pre.vertices != nullptr && id >= pre.minVertex && local < pre.vertexCount && group.y < pre.instanceCount) {\n")
+    out.push_str("            const device PFRegisters& v = pre.vertices[ulong(group.y) * ulong(pre.vertexCount) + ulong(local)];\n")
+    out.push_str("            for (uint r = 0; r < 32; ++r) payload.vertices[i].row[r] = v.row[r];\n")
+    out.push_str("        } else {\n")
+    out.push_str("            for (uint r = 0; r < 32; ++r) payload.vertices[i].row[r] = uint4(0u);\n")
+    out.push_str("        }\n")
     out.push_str("    }\n")
     out.push_str("    payload.primitiveID = primitiveID;\n")
     out.push_str("    grid.set_threadgroups_per_grid(uint3(info.gsInstances, 1, 1));\n")

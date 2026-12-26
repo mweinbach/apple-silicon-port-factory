@@ -369,6 +369,29 @@ priv fn fmt_gather_coord(
     "pf_gather_coord(float2($u, $v), float2(t.tex.get_width(), t.tex.get_height()), $off)"
 }
 
+priv fn emit_tex_result_assign(
+    mut out: std.bytes.Bytes,
+    id: u64,
+    field: str,
+    cast_ty: Option<str>,
+    call_expr: str,
+    want_res: bool,
+) {
+    if want_res {
+        out.push_str("      auto pf_sr = $call_expr;\n")
+        if cast_ty is .Some(ct) {
+            out.push_str("      v$id$field = as_type<$ct>(pf_sr.value());\n")
+        } else {
+            out.push_str("      v$id$field = pf_sr.value();\n")
+        }
+        out.push_str("      v${id}_res = pf_sr.resident() ? 1u : 0u;\n")
+    } else if cast_ty is .Some(ct) {
+        out.push_str("      v$id$field = as_type<$ct>($call_expr);\n")
+    } else {
+        out.push_str("      v$id$field = $call_expr;\n")
+    }
+}
+
 priv fn emit_sample_call(
     mut out: std.bytes.Bytes,
     shader: dxil_parse.Shader,
@@ -378,6 +401,7 @@ priv fn emit_sample_call(
     op: u32,
     r: dxil_bind.ResourceAccess,
     sh: TexShape,
+    want_res: bool,
     mut st: EmitState,
 ) fails { EmitError } {
     let a = inst.args
@@ -397,7 +421,9 @@ priv fn emit_sample_call(
     let method: str = if compare {
         let ref_val = value_str(shader, a[9])?
         extra.push(", $ref_val")
-        "sample_compare"
+        if want_res { "sparse_sample_compare" } else { "sample_compare" }
+    } else if want_res {
+        "sparse_sample"
     } else {
         "sample"
     }
@@ -422,7 +448,7 @@ priv fn emit_sample_call(
             out.push_str("      uint pf_min_bits = uint(t.meta);\n")
             out.push_str("      if (pf_min_bits != 0u) pf_lod = pf_max(pf_lod, as_type<float>(pf_min_bits));\n")
         }
-        out.push_str("      v$id$field = t.tex.$method(smp.state, $spatial$extra, level(pf_lod)$suffix);\n")
+        emit_tex_result_assign(mut out, id, field, .None, "t.tex.$method(smp.state, $spatial$extra, level(pf_lod)$suffix)", want_res)
     } else if op == 63u32 {
         let dx_parts: Vec<str> = Vec.with_capacity(sh.axes)
         let dy_parts: Vec<str> = Vec.with_capacity(sh.axes)
@@ -433,13 +459,14 @@ priv fn emit_sample_call(
         let dx = tex_spatial(sh, "float", join_comma(dx_parts), "0.0f")
         let dy = tex_spatial(sh, "float", join_comma(dy_parts), "0.0f")
         let grad = "${tex_gradient_name(sh)}($dx, $dy)"
-        if a.len() >= 16u64 && !shader.undef(a[15]) {
+        let clamp_arg: str = if a.len() >= 16u64 && !shader.undef(a[15]) {
             let m = value_str(shader, a[15])?
             st.flags.need_min_max = true
-            out.push_str("      v$id$field = t.tex.$method(smp.state, $spatial$extra, $grad, min_lod_clamp(pf_max($m, as_type<float>(uint(t.meta))))$suffix);\n")
+            "min_lod_clamp(pf_max($m, as_type<float>(uint(t.meta))))"
         } else {
-            out.push_str("      v$id$field = t.tex.$method(smp.state, $spatial$extra, $grad, min_lod_clamp(as_type<float>(uint(t.meta)))$suffix);\n")
+            "min_lod_clamp(as_type<float>(uint(t.meta)))"
         }
+        emit_tex_result_assign(mut out, id, field, .None, "t.tex.$method(smp.state, $spatial$extra, $grad, $clamp_arg$suffix)", want_res)
     } else {
         // Implicit: 60 (sample), 61 (sampleBias), 64 (sampleCmp).
         out.push_str("      float pf_bias = as_type<float>(uint(smp.meta));\n")
@@ -449,17 +476,17 @@ priv fn emit_sample_call(
             "pf_bias"
         }
         if compare {
-            out.push_str("      v$id$field = t.tex.$method(smp.state, $spatial$extra, bias($b_expr)$suffix);\n")
+            emit_tex_result_assign(mut out, id, field, .None, "t.tex.$method(smp.state, $spatial$extra, bias($b_expr)$suffix)", want_res)
         } else {
             let last = a.len() - 1u64
-            let has_clamp = !shader.undef(a[last])
-            if has_clamp {
+            let clamp_arg: str = if !shader.undef(a[last]) {
                 let m = value_str(shader, a[last])?
                 st.flags.need_min_max = true
-                out.push_str("      v$id$field = t.tex.$method(smp.state, $spatial$extra, bias($b_expr), min_lod_clamp(pf_max($m, as_type<float>(uint(t.meta))))$suffix);\n")
+                "min_lod_clamp(pf_max($m, as_type<float>(uint(t.meta))))"
             } else {
-                out.push_str("      v$id$field = t.tex.$method(smp.state, $spatial$extra, bias($b_expr), min_lod_clamp(as_type<float>(uint(t.meta)))$suffix);\n")
+                "min_lod_clamp(as_type<float>(uint(t.meta)))"
             }
+            emit_tex_result_assign(mut out, id, field, .None, "t.tex.$method(smp.state, $spatial$extra, bias($b_expr), $clamp_arg$suffix)", want_res)
         }
     }
 }
@@ -481,7 +508,11 @@ priv fn emit_texture_op(
     if r.atomic64 && op != 72u32 {
         fail .Unsupported("64-bit atomic texture only supports non-fetching UMin/UMax and GetDimensions")
     }
+    let want_res = inst.result is .Some(rid) && st.residency_values.contains(rid)
     if r.atomic && (op == 66u32 || op == 67u32) {
+        if want_res {
+            fail .Unsupported("residency query on atomic texture load")
+        }
         emit_atomic_texture_load_store(mut out, shader, inst, r, is_local, st, op)?
         return
     }
@@ -547,8 +578,11 @@ priv fn emit_texture_op(
     }
     out.push_str("    if (!is_null_texture(t.tex)) {\n")
 
+    if want_res && (sh.axes < 2u64 || sh.ms || (op == 66u32 && r.comparison)) {
+        fail .Unsupported("tiled/sparse residency unsupported for ${std.text.show(r.kind)} (opcode $op)")
+    }
     if op == 60u32 || op == 61u32 || op == 62u32 || op == 63u32 || op == 64u32 || op == 65u32 {
-        emit_sample_call(mut out, shader, plan, cfg, inst, op, r, sh, mut st)?
+        emit_sample_call(mut out, shader, plan, cfg, inst, op, r, sh, want_res, mut st)?
     } else if op == 66u32 {
         let .Some(id) = inst.result else { fail .Invalid("textureLoad missing result") }
         let offsets: Vec<i32> = if srv {
@@ -558,10 +592,11 @@ priv fn emit_texture_op(
         }
         let coords = fmt_texel_coords(sh, shader, a[2..5], offsets)?
         let mip: str = if srv { ", ${value_str(shader, a[1])?}" } else { "" }
+        let rm = if want_res { "sparse_read" } else { "read" }
         if r.comparison {
-            out.push_str("      v$id.x = t.tex.read($coords$mip);\n")
+            emit_tex_result_assign(mut out, id, ".x", .None, "t.tex.$rm($coords$mip)", want_res)
         } else {
-            out.push_str("      v$id = as_type<$vec_ty>(t.tex.read($coords$mip));\n")
+            emit_tex_result_assign(mut out, id, "", .Some(vec_ty), "t.tex.$rm($coords$mip)", want_res)
         }
     } else if op == 67u32 {
         let empty_off: Vec<i32> = []
@@ -649,11 +684,12 @@ priv fn emit_texture_op(
             }
         }
         let ch_idx = shader_uint(shader, a[8])?
+        let gm = if want_res { "sparse_gather" } else { "gather" }
         if r.comparison {
             if ch_idx != 0u32 {
                 fail .Unsupported("comparison depth view only supports red-channel gather")
             }
-            out.push_str("      v$id = as_type<$vec_ty>(t.tex.gather($smp_slot.state, $args));\n")
+            emit_tex_result_assign(mut out, id, "", .Some(vec_ty), "t.tex.$gm($smp_slot.state, $args)", want_res)
         } else {
             let ch: str = match ch_idx {
                 0 => "x"
@@ -662,7 +698,7 @@ priv fn emit_texture_op(
                 3 => "w"
                 _ => fail .Invalid("gather channel out of range")
             }
-            out.push_str("      v$id = as_type<$vec_ty>(t.tex.gather($smp_slot.state, $args, component::$ch));\n")
+            emit_tex_result_assign(mut out, id, "", .Some(vec_ty), "t.tex.$gm($smp_slot.state, $args, component::$ch)", want_res)
         }
     } else if op == 223u32 {
         let .Some(id) = inst.result else { fail .Invalid("textureGatherRaw missing result") }
@@ -693,9 +729,13 @@ priv fn emit_texture_op(
                 "$gc, int2(0)"
             }
         }
+        let gm = if want_res { "sparse_gather" } else { "gather" }
         // `t.tex` is bound as `texture2d[_array]<uint>` backed by an R8/R16/R32Uint raw-bit view.
-        out.push_str("      v$id = t.tex.gather($smp_slot.state, $args, component::x);\n")
+        emit_tex_result_assign(mut out, id, "", .None, "t.tex.$gm($smp_slot.state, $args, component::x)", want_res)
     } else if op == 74u32 {
+        if want_res {
+            fail .Unsupported("residency query on textureGatherCmp")
+        }
         let .Some(id) = inst.result else { fail .Invalid("textureGatherCmp missing result") }
         if a.len() < 10u64 {
             fail .Invalid("textureGatherCmp expects 10 operands")

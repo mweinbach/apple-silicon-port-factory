@@ -9,6 +9,8 @@ namespace dxil_emit
 @derive(Copy, Eq)
 priv struct HelperFlags {
     pub need_buf_rw: bool
+    pub need_buf_rw_a2: bool = false
+    pub need_residency: bool = false
     pub need_pos_f32: bool
     pub need_pos_f32x4: bool
     pub need_min_max: bool
@@ -107,6 +109,64 @@ priv const BUF_RW_MSL: str = r#"template<typename P> inline uint pf_load(P p, ul
 }
 inline void pf_store(device uint* p, ulong size, ulong offset, uint bits) {
     if (p != nullptr && offset <= size && (size - offset) >= 4ul) p[offset >> 2] = bits;
+}
+"#
+
+priv const BUF_RW_A2_MSL: str = r#"inline uint pf_load_u32_a2(constant uint* p, ulong size, ulong offset) {
+    if (p == nullptr || offset > size || (size - offset) < 4ul || (offset & 1ul) != 0ul) return 0u;
+    constant ushort* h = reinterpret_cast<constant ushort*>(p);
+    ulong i = offset >> 1;
+    return uint(h[i]) | (uint(h[i + 1ul]) << 16);
+}
+inline uint pf_load_u32_a2(const device uint* p, ulong size, ulong offset) {
+    if (p == nullptr || offset > size || (size - offset) < 4ul || (offset & 1ul) != 0ul) return 0u;
+    const device ushort* h = reinterpret_cast<const device ushort*>(p);
+    ulong i = offset >> 1;
+    return uint(h[i]) | (uint(h[i + 1ul]) << 16);
+}
+inline void pf_store_u32_a2(device uint* p, ulong size, ulong offset, uint bits) {
+    if (p == nullptr || offset > size || (size - offset) < 4ul || (offset & 1ul) != 0ul) return;
+    device ushort* h = reinterpret_cast<device ushort*>(p);
+    ulong i = offset >> 1;
+    h[i] = ushort(bits & 0xffffu);
+    h[i + 1ul] = ushort(bits >> 16);
+}
+"#
+
+// 64 KiB tile-residency bitmap sideband ABI (matches `d3d12_resources` / `dxil_bind`).
+// Bit 61 = explicit `all_resident` (committed/placed non-reserved buffers only).
+// Bit 62 = `residency_sideband` (reserved buffers; `view` points to `PFResidencySideband`).
+// Untagged or conflicting descriptors fail closed (`false`).
+priv const RESIDENCY_MSL: str = r#"struct PFResidencySideband { ulong baseVa; uint tileCount; uint _pad; };
+static_assert(sizeof(PFResidencySideband) == 16, "residency sideband ABI");
+template<typename P> inline bool pf_residency_check(P data, ulong view, ulong meta, ulong offset, ulong len) {
+    // Extract bits 61..=62 via the high 32-bit word to avoid an Apple AGX
+    // GlobalISel crash (`unable to legalize s31`) on combined i64 top-bit masks.
+    uint rb = (uint(meta >> 32) >> 29) & 3u;
+    if (rb == 1u) return true;
+    if (rb != 2u || view == 0ul || data == nullptr || (view & 7ul) != 0ul) return false;
+    if (len == 0ul) return true;
+    ulong va = ulong(data);
+    const device PFResidencySideband* sb = reinterpret_cast<const device PFResidencySideband*>(view);
+    if (va < sb->baseVa) return false;
+    ulong rel = va - sb->baseVa;
+    if (offset > (~0ul - rel)) return false;
+    ulong start = rel + offset;
+    if (len - 1ul > (~0ul - start)) return false;
+    ulong end = start + (len - 1ul);
+    ulong t0 = start >> 16;
+    ulong t1 = end >> 16;
+    if (t1 >= ulong(sb->tileCount)) return false;
+    uint u0 = uint(t0);
+    uint u1 = uint(t1);
+    const device uint* words = reinterpret_cast<const device uint*>(sb + 1);
+    uint t = u0;
+    for (;;) {
+        if ((words[t >> 5] & (1u << (t & 31u))) == 0u) return false;
+        if (t == u1) break;
+        ++t;
+    }
+    return true;
 }
 "#
 
@@ -483,6 +543,12 @@ priv fn emit_preamble(
     if flags.need_buf_rw {
         out.push_str(BUF_RW_MSL)
     }
+    if flags.need_buf_rw_a2 {
+        out.push_str(BUF_RW_A2_MSL)
+    }
+    if flags.need_residency {
+        out.push_str(RESIDENCY_MSL)
+    }
     if flags.need_pos_f32 {
         out.push_str(dxil_stages.POS_F32_MSL)
     }
@@ -559,7 +625,7 @@ priv fn emit_preamble(
         out.push_str(GATHER_CMP_MSL)
     }
     if flags.need_typed_buffer {
-        emit_typed_buffer_preamble(mut out)
+        emit_typed_buffer_preamble(mut out, flags.need_residency)
     }
     if flags.need_ray_trace {
         out.push_str(dxil_ray.ray_trace_preamble())

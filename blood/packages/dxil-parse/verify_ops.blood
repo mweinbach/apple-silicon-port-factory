@@ -550,43 +550,7 @@ priv fn atomic_verify(
     ty: Ty,
 ) fails { DxilParseError } {
     if ty == ULONG {
-        if opcode != 78u32 {
-            fail .Unsupported("64-bit UAV atomicCompareExchange")
-        }
-        let a = inst.args
-        check_signature(ir, name, ty, a, "atomicBinOp.i64", ULONG, [.Handle, UINT, UINT, UINT, UINT, ULONG])?
-        let n = require_handle(plan, a[0], "unresolved atomic handle")?
-        let r = plan.access[n]
-        if r.class != .Uav {
-            fail .Invalid("interlocked operation requires a UAV")
-        }
-        if r.is_heap || !r.atomic64 || r.kind.texture_component().is_none() {
-            fail .Unsupported("64-bit UAV atomic requires non-heap atomic64-tagged typed texture")
-        }
-        let aop = AtomicOp.from_dxil(ir.uint(a[1])?)?
-        if aop != .UMin && aop != .UMax {
-            fail .Unsupported("64-bit typed texture atomic only supports UMin/UMax")
-        }
-        let count = atomic_texture_check(r.kind, aop)?
-        let .Some(rid) = inst.result else {
-            fail .Invalid("missing atomic instruction result")
-        }
-        if value_has_any_use(ir, rid) {
-            fail .Unsupported("fetching 64-bit typed texture atomic is unsupported on Metal")
-        }
-        let coords: [u64; 3] = [a[2], a[3], a[4]]
-        for k in 0u64..count {
-            ir.defined(coords[k])?
-        }
-        for k in count..3u64 {
-            if !ir.undef(coords[k]) {
-                fail .Invalid("unused atomic coordinates must be undef")
-            }
-        }
-        ir.defined(a[5])?
-        plan.access[n].read = true
-        plan.access[n].write = true
-        plan.access[n].atomic = true
+        atomic64_verify(ir, mut plan, inst, opcode, name, ty)?
         return
     }
     let a = inst.args

@@ -40,6 +40,18 @@ priv fn check_emu_vs_repeatable_plan(
     }
 }
 
+priv fn check_emu_vs_prepass_plan(
+    shader: dxil_parse.Shader,
+    plan: dxil_bind.BindingPlan,
+) fails { EmitError } {
+    if plan.memory.group_sync {
+        fail .Unsupported("group synchronization in a pre-GS vertex pre-pass stage")
+    }
+    try { dxil_bind.check_emu_vs_prepass_allowed(shader)? } catch {
+        e => fail EmitError.from_bind(e)
+    }
+}
+
 priv fn emit_emulated_vertex_stage(
     mut out: std.bytes.Bytes,
     shader: dxil_parse.Shader,
@@ -50,7 +62,18 @@ priv fn emit_emulated_vertex_stage(
     mut st: EmitState,
     entry_name: str,
 ) fails { EmitError } {
-    check_emu_vs_repeatable_plan(shader, plan)?
+    let is_tess = cfg.input_topology == .Some(.Patch)
+        || plan.config.input_topology == .Some(.Patch)
+        || entry_name == dxil_stages.TESS_VERTEX_ENTRY
+    let is_prepass = cfg.pre_gs_vertex_prepass || plan.config.pre_gs_vertex_prepass
+    if is_prepass && is_tess {
+        fail .Unsupported("pre_gs_vertex_prepass is only supported for pre-GS (non-patch) vertex shaders")
+    }
+    if is_prepass {
+        check_emu_vs_prepass_plan(shader, plan)?
+    } else {
+        check_emu_vs_repeatable_plan(shader, plan)?
+    }
     st.emulated_vs = true
     let lut_scope = "v_$entry_name"
     emit_constant_declarations(mut out, shader, plan, lut_scope)?
@@ -67,13 +90,26 @@ priv fn emit_emulated_vertex_stage(
     out.push_bytes(body_buf.view_of())
     out.push_str("}\n")
 
-    let is_tess = cfg.input_topology == .Some(.Patch)
-        || plan.config.input_topology == .Some(.Patch)
-        || entry_name == dxil_stages.TESS_VERTEX_ENTRY
     if is_tess {
         out.push_str("\nextern \"C\" [[visible]] PFRegisters $entry_name(constant uint* root, constant ulong* pf_resources, constant ulong* pf_samplers, constant PFVertexInputs& ia, uint vertexID, uint instanceID, uint base, uint first) {\n")
         out.push_str("  return pf_run_vertex(root, pf_resources, pf_samplers, ia, vertexID, instanceID, base, first);\n")
         out.push_str("}\n")
+    } else if is_prepass {
+        let kern_name = if entry_name == dxil_stages.GEOMETRY_OBJECT_ENTRY {
+            dxil_stages.GEOMETRY_VS_PREPASS_ENTRY
+        } else {
+            entry_name.clone()
+        }
+        let kern = try { dxil_stages.emit_emulated_gs_vs_prepass_kernel(kern_name)? } catch {
+            e => fail emit_err_from_stage(e)
+        }
+        let obj = try { dxil_stages.emit_emulated_gs_prepass_object_wrapper(dxil_stages.GEOMETRY_OBJECT_ENTRY)? } catch {
+            e => fail emit_err_from_stage(e)
+        }
+        out.push_str("\n")
+        out.push_str(kern)
+        out.push_str("\n")
+        out.push_str(obj)
     } else {
         let wrap = try { dxil_stages.emit_emulated_gs_object_wrapper(entry_name)? } catch {
             e => fail emit_err_from_stage(e)

@@ -1110,6 +1110,9 @@ priv fn check_convergence_impl(
                 .Dx { opcode, callee: _ } if pixel && is_implicit_derivative(opcode) => {
                     derivs.push((b, n))
                 }
+                .Dx { opcode, callee: _ } if !pixel && ir.graphics.is_none() && ir.tessellation.is_none() && opcode >= 83u32 && opcode <= 86u32 => {
+                    derivs.push((b, n))
+                }
                 _ => {}
             }
         }
@@ -1182,6 +1185,13 @@ priv fn check_convergence_impl(
             let .Some(rid) = inst.result else { continue }
             let .Dx { opcode, callee: _ } = inst.op else { continue }
             let masked = variation.blocks[b]
+            if !pixel {
+                if masked {
+                    fail OptError.Unsupported("potentially divergent derivative in compute/mesh/amplification shader")
+                        .at(inst.loc.to_string())
+                }
+                continue
+            }
             let indexed = false
             let unmarked_index = false
             if (opcode == 60u32 || opcode == 61u32 || opcode == 64u32) && inst.args.len() >= 2u64 {

@@ -818,10 +818,10 @@ pub fn lower_texture_store(req: TextureStoreRequest) -> str fails { WaveError } 
     }
 }
 
-/// Lower `dx.op.checkAccessFullyMapped` (71). Always fails honestly with
-/// `WaveError.Unsupported` rather than fabricating sparse residency feedback.
-pub fn lower_check_access_fully_mapped(_status_expr: str) -> str fails { WaveError } {
-    fail .Unsupported(
-        "checkAccessFullyMapped (dx.op $OP_CHECK_ACCESS_FULLY_MAPPED) requires sparse/tiled residency feedback which is not supported",
-    )
+/// Lower `dx.op.checkAccessFullyMapped` (71) against the runtime residency
+/// status word emitted by hardware `sparse_*` texture ops or the 64 KiB
+/// tile-residency bitmap sideband (`1u` = fully mapped, `0u` = unmapped).
+pub fn lower_check_access_fully_mapped(status_expr: str) -> str fails { WaveError } {
+    require_expr(status_expr, "residency status")?
+    "(($status_expr) != 0u)"
 }

@@ -5,6 +5,7 @@ priv const FRAG_OPTIONS_V1: u32 = 0x3130_5350u32    // b"PS01" LE
 priv const FRAG_OPTIONS_V2: u32 = 0x3230_5350u32    // b"PS02" LE
 priv const NVAPI_EXT_SLOT_V1: u32 = 0x3130_564Eu32  // b"NV01" LE
 priv const VS_WAVE_MESH_V1: u32 = 0x3130_5756u32    // b"VW01" LE
+priv const PRE_GS_PREPASS_V1: u32 = 0x3130_5047u32  // b"GP01" LE
 
 pub const BINDING_TAG_SM13_V1: u8 = 13
 pub const BINDING_TAG_OPENGL_V1: u8 = 14
@@ -574,6 +575,7 @@ pub fn put_compile_options(mut w: std.bytes.Bytes, o: CompileOptions) {
         }
     }
     if o.vertex_wave_mesh { port_bytes.append_u32_le(mut w, VS_WAVE_MESH_V1) }
+    if o.pre_gs_vertex_prepass { port_bytes.append_u32_le(mut w, PRE_GS_PREPASS_V1) }
     if o.native_ordered_routing {
         port_bytes.append_u32_le(mut w, ORDERED_ROUTING_V1)
     }
@@ -629,6 +631,8 @@ pub fn get_compile_options(mut r: port_bytes.Reader) -> CompileOptions fails { S
     } else { .Unknown }
     let vertex_wave_mesh = first == VS_WAVE_MESH_V1
     if vertex_wave_mesh { first = wire_u32(mut r)? }
+    let pre_gs_vertex_prepass = first == PRE_GS_PREPASS_V1
+    if pre_gs_vertex_prepass { first = wire_u32(mut r)? }
     let native_ordered_routing = first == ORDERED_ROUTING_V1
     if native_ordered_routing {
         first = wire_u32(mut r)?
@@ -701,6 +705,7 @@ pub fn get_compile_options(mut r: port_bytes.Reader) -> CompileOptions fails { S
         framebuffer_fetch_space,
         nvapi_ext_slot,
         vertex_wave_mesh,
+        pre_gs_vertex_prepass,
     }
 }
 
@@ -743,61 +748,7 @@ pub fn get_vulkan_stage_options(mut r: port_bytes.Reader) -> VulkanStageOptions 
     opts
 }
 
-pub fn put_shader_error(mut w: std.bytes.Bytes, e: ShaderError) {
-    match e {
-        .Load { message } => {
-            w.push_byte(0u8)
-            put_str(mut w, message)
-        }
-        .InvalidInput { message } => {
-            w.push_byte(1u8)
-            put_str(mut w, message)
-        }
-        .Convert { code, message } => {
-            w.push_byte(2u8)
-            port_bytes.append_u32_le(mut w, code.to_raw())
-            put_str(mut w, message)
-        }
-        .StageMismatch { expected, actual } => {
-            w.push_byte(3u8)
-            port_bytes.append_u32_le(mut w, expected.to_raw())
-            port_bytes.append_u32_le(mut w, actual.to_raw())
-        }
-        .Io { message } => {
-            w.push_byte(4u8)
-            put_str(mut w, message)
-        }
-        .Helper { message } => {
-            w.push_byte(5u8)
-            put_str(mut w, message)
-        }
-        .Metal { message } => {
-            w.push_byte(6u8)
-            put_str(mut w, message)
-        }
-        .Unsupported { message } => {
-            w.push_byte(7u8)
-            put_str(mut w, message)
-        }
-    }
-}
 
-pub fn get_shader_error(mut r: port_bytes.Reader) -> ShaderError fails { ShaderError } {
-    match wire_u8(mut r)? {
-        0 => .Load { message: wire_string(mut r)? }
-        1 => .InvalidInput { message: wire_string(mut r)? }
-        2 => .Convert { code: ErrorCode.from_raw(wire_u32(mut r)?), message: wire_string(mut r)? }
-        3 => .StageMismatch {
-            expected: ShaderStage.from_raw(wire_u32(mut r)?),
-            actual: ShaderStage.from_raw(wire_u32(mut r)?),
-        }
-        4 => .Io { message: wire_string(mut r)? }
-        5 => .Helper { message: wire_string(mut r)? }
-        6 => .Metal { message: wire_string(mut r)? }
-        7 => .Unsupported { message: wire_string(mut r)? }
-        _ => fail wire_bad("error tag")
-    }
-}
 
 // ---- OpenGL & SM1-3 metadata wire codecs ----
 

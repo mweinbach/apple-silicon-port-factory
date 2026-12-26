@@ -1,0 +1,349 @@
+// SPDX-License-Identifier: MIT OR Apache-2.0
+/// Reserved (tiled / placement-sparse) resources, 64 KiB tile-pool heaps, and
+/// the real 64 KiB tile-residency bitmap sideband buffer ABI.
+///
+/// Reserved buffers NEVER carry `BUFFER_META_ALL_RESIDENT` (bit 61). Instead
+/// they carry `BUFFER_META_RESIDENCY_SIDEBAND` (bit 62) and store the 64-bit
+/// GPU VA of their shared `PFResidencySideband` buffer (`{ u64 baseVa; u32
+/// tileCount; u32 _pad; u32 words[ceil(tileCount / 32)]; }`) inside
+/// `DescriptorTableEntry.texture_view_id`. Sub-range views share the single
+/// per-resource sideband buffer via `va - baseVa`.
+namespace d3d12_resources
+
+/// D3D12 / Metal 4 placement-sparse tile size in bytes (64 KiB).
+pub const TILE_SIZE_BYTES: u64 = 65536u64
+
+/// `DescriptorTableEntry.metadata` bit 61: committed/placed buffer where every
+/// in-bounds byte is unconditionally backed and resident.
+pub const BUFFER_META_ALL_RESIDENT: u64 = 1u64 << 61u64
+
+/// `DescriptorTableEntry.metadata` bit 62: reserved buffer whose
+/// `texture_view_id` field holds the 8-byte-aligned GPU VA of its
+/// `PFResidencySideband` 64 KiB tile-residency bitmap.
+pub const BUFFER_META_RESIDENCY_SIDEBAND: u64 = 1u64 << 62u64
+
+/// Mask of both buffer residency metadata bits (`61..=62`).
+pub const BUFFER_META_RESIDENCY_MASK: u64 = 3u64 << 61u64
+
+priv const RESIDENCY_SIDEBAND_HEADER_BYTES: u64 = 16u64
+
+/// Return `true` iff `e` carries strictly `BUFFER_META_ALL_RESIDENT` (bit 61).
+pub fn is_all_resident_buffer_entry(e: dxbc_core.DescriptorTableEntry) -> bool {
+    (e.metadata & BUFFER_META_RESIDENCY_MASK) == BUFFER_META_ALL_RESIDENT
+}
+
+/// Return `true` iff `e` carries strictly `BUFFER_META_RESIDENCY_SIDEBAND` (bit 62).
+pub fn is_residency_sideband_buffer_entry(e: dxbc_core.DescriptorTableEntry) -> bool {
+    (e.metadata & BUFFER_META_RESIDENCY_MASK) == BUFFER_META_RESIDENCY_SIDEBAND
+}
+
+priv fn Heap.new_tile_pool(
+    dev: port_metal4.Device,
+    desc: d3d12_types.HeapDesc,
+    label: str,
+) -> Heap needs { port_metal4.Metal4Ffi } fails { D3d12Error } {
+    let (alignment, rounded_size) = validate_heap_desc(desc)?
+    if desc.properties.cpu_access() != .None {
+        fail .InvalidArg { message: "tile-pool heap must use non-CPU-accessible (Private / DEFAULT) storage" }
+    }
+    let opts = port_metal4.RESOURCE_STORAGE_PRIVATE | port_metal4.RESOURCE_HAZARD_UNTRACKED
+    // Metal 4 `MTL4CommandQueue.update{Buffer,Texture}Mappings` requires an
+    // `MTLHeapTypePlacement` heap with `maxCompatiblePlacementSparsePageSize`.
+    let hd = port_metal4.HeapDesc {
+        size: rounded_size
+        heap_type: port_metal4.HEAP_TYPE_PLACEMENT
+        resource_options: opts
+        max_sparse_page_size: port_metal4.SPARSE_PAGE_SIZE_64
+        _pad: 0u32
+    }
+    let mtl = try { port_metal4.Heap.new(dev, hd, label)? } catch {
+        e => fail err_from_metal_alloc(e)
+    }
+    let actual_size = std.num.max(mtl.size(), rounded_size)
+    let actual_opts = port_metal4.resource_options(mtl.handle())
+    let actual_sm = port_metal4.resource_storage_mode(mtl.handle())
+    let norm_desc = desc
+    norm_desc.alignment = alignment
+    norm_desc.size_in_bytes = rounded_size
+    Heap {
+        mtl
+        desc: norm_desc
+        resource_options: if actual_opts != 0 || opts == 0 { actual_opts } else { opts }
+        storage_mode: actual_sm
+        alignment
+        requested_size: rounded_size
+        alloc_bytes: actual_size
+        placed_count: 0
+        spans: []
+        is_tile_pool: true
+    }
+}
+
+priv fn zero_fill_shared_buffer(
+    buf: port_metal4.Buffer,
+    total_bytes: u64,
+) needs { port_metal4.Metal4Ffi } fails { D3d12Error } {
+    let zeros: [u8; 4096] = [0u8; 4096]
+    let off: u64 = 0u64
+    while off < total_bytes {
+        let chunk = std.num.min(4096u64, total_bytes - off)
+        try { buf.write(off, zeros[0u64..chunk])? } catch { e => fail err_from_metal(e) }
+        off += chunk
+    }
+}
+
+priv fn Resource.new_reserved(
+    dev: port_metal4.Device,
+    desc: d3d12_types.ResourceDesc,
+    initial_state: u32,
+    clear_value: Option<d3d12_types.ClearValue>,
+    label: str,
+) -> Resource needs { port_metal4.Metal4Ffi } fails { D3d12Error } {
+    let pool = port_metal4.pool_push()
+    defer port_metal4.pool_pop(pool)
+
+    let norm = desc
+    let sparse_opts = port_metal4.RESOURCE_STORAGE_PRIVATE | port_metal4.RESOURCE_HAZARD_UNTRACKED
+    if desc.is_buffer() {
+        validate_buffer_desc(desc)?
+        let aligned = align_up_u64(desc.width, TILE_SIZE_BYTES, "reserved buffer width")?
+        if aligned > dev.max_buffer_length() {
+            fail .InvalidArg { message: "reserved buffer aligned width $aligned exceeds device maxBufferLength" }
+        }
+        let tiles = aligned / TILE_SIZE_BYTES
+        if tiles == 0u64 || tiles > std.u32.MAX.to_u64() {
+            fail .InvalidArg { message: "reserved buffer tile count $tiles out of range" }
+        }
+        let tile_count = tiles.to_u32()
+        let buf = try {
+            port_metal4.Buffer.new_sparse(dev, aligned, sparse_opts, port_metal4.SPARSE_PAGE_SIZE_64, label)?
+        } catch {
+            e => fail err_from_metal_alloc(e)
+        }
+        let word_count = (tiles + 31u64) / 32u64
+        let raw_sb = match (try checked_add_u64(RESIDENCY_SIDEBAND_HEADER_BYTES, word_count * 4u64, "residency sideband size")) {
+            .Ok(v) => v
+            .Err(e) => { port_metal4.release(buf.handle()); fail e }
+        }
+        let sb_bytes = match (try align_up_u64(raw_sb, 16u64, "residency sideband size")) {
+            .Ok(v) => v
+            .Err(e) => { port_metal4.release(buf.handle()); fail e }
+        }
+        let sb_opts = port_metal4.RESOURCE_STORAGE_SHARED | port_metal4.RESOURCE_HAZARD_UNTRACKED
+        let sb = match (try port_metal4.Buffer.new(dev, sb_bytes, sb_opts, "$label-residency")) {
+            .Ok(b) => b
+            .Err(e) => { port_metal4.release(buf.handle()); fail err_from_metal_alloc(e) }
+        }
+        let init_res = try {
+            zero_fill_shared_buffer(sb, sb_bytes)?
+            let hdr: [u8; 16] = [0u8; 16]
+            std.bytes.store_u64_le_slice(mut hdr, 0u64, buf.gpu_address())
+            std.bytes.store_u32_le_slice(mut hdr, 8u64, tile_count)
+            std.bytes.store_u32_le_slice(mut hdr, 12u64, 0u32)
+            try { sb.write(0u64, hdr)? } catch { e => fail err_from_metal(e) }
+        }
+        if init_res is .Err(e) {
+            port_metal4.release(sb.handle())
+            port_metal4.release(buf.handle())
+            fail e
+        }
+        let sb_va = sb.gpu_address()
+        if sb_va == 0u64 || (sb_va & 7u64) != 0u64 {
+            port_metal4.release(sb.handle())
+            port_metal4.release(buf.handle())
+            fail .InvalidCall { message: "residency sideband buffer returned unaligned or zero GPU address" }
+        }
+        norm.mip_levels = 1u16
+        norm.sample_count = 1
+        norm.layout = TEXTURE_LAYOUT_ROW_MAJOR
+        return Resource {
+            desc: norm
+            heap_props: heap_props_default()
+            backing: .Buffer(buf)
+            gpu_va: buf.gpu_address()
+            cpu_ptr: 0
+            mtl_format: 0
+            mtl_texture_type: 0
+            mtl_storage_mode: port_metal4.STORAGE_MODE_PRIVATE
+            mtl_usage: 0
+            mtl_buffer_len: buf.length()
+            allocated_bytes: 0
+            committed_bytes: 0
+            explicit_resident: true
+            placed_heap_id: .None
+            placed_heap_raw: 0
+            placed_uid: 0
+            placed_offset: 0
+            placed_size: 0
+            may_alias_placed: false
+            states: SubresourceStateTracker.new(1, initial_state)
+            map_counts: []
+            cached_views: Map.new()
+            cached_buf_views: Map.new()
+            pooled_views: Map.new()
+            pooled_buf_views: Map.new()
+            clear_value
+            is_reserved: true
+            tile_count
+            residency_sideband: .Some(sb)
+            residency_sideband_va: sb_va
+        }
+    }
+
+    if desc.dimension == d3d12_types.DIM_TEXTURE1D {
+        fail .Unsupported { message: "reserved 1D textures are not supported on Metal" }
+    }
+    if desc.sample_count > 1u32 {
+        fail .Unsupported { message: "reserved multisample textures are not supported" }
+    }
+    let (td, fmt) = build_texture_descriptor(dev, desc, port_metal4.STORAGE_MODE_PRIVATE, 0)?
+    let tex = try {
+        port_metal4.Texture.new_sparse(dev, td, sparse_opts, port_metal4.SPARSE_PAGE_SIZE_64, label)?
+    } catch {
+        e => fail err_from_metal_alloc(e)
+    }
+    norm.mip_levels = td.mipmap_level_count.to_u16()
+    let sub_count = try { norm.checked_subresource_count()? } catch {
+        e => {
+            port_metal4.release(tex.handle())
+            fail err_from_type(e)
+        }
+    }
+    Resource {
+        desc: norm
+        heap_props: heap_props_default()
+        backing: .Texture(tex)
+        gpu_va: 0
+        cpu_ptr: 0
+        mtl_format: fmt
+        mtl_texture_type: td.texture_type
+        mtl_storage_mode: port_metal4.STORAGE_MODE_PRIVATE
+        mtl_usage: td.usage
+        mtl_buffer_len: 0
+        allocated_bytes: 0
+        committed_bytes: 0
+        explicit_resident: true
+        placed_heap_id: .None
+        placed_heap_raw: 0
+        placed_uid: 0
+        placed_offset: 0
+        placed_size: 0
+        may_alias_placed: false
+        states: SubresourceStateTracker.new(sub_count, initial_state)
+        map_counts: []
+        cached_views: Map.new()
+        cached_buf_views: Map.new()
+        pooled_views: Map.new()
+        pooled_buf_views: Map.new()
+        clear_value
+        is_reserved: true
+        tile_count: 0u32
+        residency_sideband: .None
+        residency_sideband_va: 0u64
+    }
+}
+
+/// Allocate a private placement-sparse-compatible 64 KiB tile-pool `MTLHeap`
+/// suitable for `UpdateTileMappings` against reserved resources.
+pub fn D3d12Device.create_tile_heap(
+    mut dev: D3d12Device,
+    desc: d3d12_types.HeapDesc,
+    label: str,
+) -> HeapId needs { port_metal4.Metal4Ffi, port_guest_mem.GuestMemSys } fails { D3d12Error } {
+    let mtl = dev.mtl_device()?
+    let heap = Heap.new_tile_pool(mtl, desc, label)?
+    dev.finish_insert_heap(move heap)?
+}
+
+/// `CreateReservedResource`: create a placement-sparse 64 KiB tiled buffer or
+/// 2D/2DArray/3D texture. Reserved buffers start with all tiles unmapped (`0`)
+/// in both Metal's sparse page table and the shared `PFResidencySideband`.
+pub fn D3d12Device.create_reserved_resource(
+    mut dev: D3d12Device,
+    desc: d3d12_types.ResourceDesc,
+    initial_state: u32,
+    clear_value: Option<d3d12_types.ClearValue>,
+    label: str,
+) -> ResourceId needs { port_metal4.Metal4Ffi, port_guest_mem.GuestMemSys } fails { D3d12Error } {
+    let mtl = dev.mtl_device()?
+    let res = Resource.new_reserved(mtl, desc, initial_state, clear_value, label)?
+    dev.finish_insert_resource(move res)?
+}
+
+/// Return `true` iff `id` was created via `create_reserved_resource`.
+pub fn D3d12Device.is_reserved_resource(dev: D3d12Device, id: ResourceId) -> bool fails { D3d12Error } {
+    dev.get_resource(id)?.is_reserved
+}
+
+/// Return the 64 KiB tile count of a reserved buffer (`0` for textures/non-reserved).
+pub fn D3d12Device.reserved_buffer_tile_count(dev: D3d12Device, id: ResourceId) -> u32 fails { D3d12Error } {
+    dev.get_resource(id)?.tile_count
+}
+
+/// Return the GPU virtual address of a reserved buffer's `PFResidencySideband` (`0` otherwise).
+pub fn D3d12Device.reserved_buffer_sideband_va(dev: D3d12Device, id: ResourceId) -> u64 fails { D3d12Error } {
+    dev.get_resource(id)?.residency_sideband_va
+}
+
+/// Read the current residency bit for `tile_index` directly from a reserved
+/// buffer's `PFResidencySideband` bitmap.
+pub fn D3d12Device.reserved_buffer_tile_resident(
+    dev: D3d12Device,
+    id: ResourceId,
+    tile_index: u32,
+) -> bool needs { port_metal4.Metal4Ffi } fails { D3d12Error } {
+    let r = dev.get_resource(id)?
+    if !r.is_reserved {
+        fail .InvalidArg { message: "resource is not a reserved buffer" }
+    }
+    let .Some(sb) = r.residency_sideband else {
+        fail .InvalidArg { message: "reserved resource has no buffer residency sideband" }
+    }
+    if tile_index >= r.tile_count {
+        fail .OutOfBounds { message: "tile index $tile_index >= ${r.tile_count}" }
+    }
+    let word_off = RESIDENCY_SIDEBAND_HEADER_BYTES + (tile_index.to_u64() >> 5u64) * 4u64
+    let raw: [u8; 4] = [0u8; 4]
+    try { sb.read(word_off, mut raw)? } catch { e => fail err_from_metal(e) }
+    let word = std.bytes.load_u32_le(raw, 0u64)
+    (word & (1u32 << (tile_index & 31u32))) != 0u32
+}
+
+/// Atomically-validated update of `(tile_index, mapped)` bits inside a reserved
+/// buffer's `PFResidencySideband` bitmap. Call only after Metal's
+/// `update_buffer_mappings` succeeds.
+pub fn D3d12Device.update_reserved_buffer_bitmap(
+    dev: D3d12Device,
+    id: ResourceId,
+    updates: [(u32, bool)],
+) needs { port_metal4.Metal4Ffi } fails { D3d12Error } {
+    if updates.is_empty() {
+        return
+    }
+    let r = dev.get_resource(id)?
+    if !r.is_reserved {
+        fail .InvalidArg { message: "resource is not a reserved buffer" }
+    }
+    let .Some(sb) = r.residency_sideband else {
+        fail .InvalidArg { message: "reserved resource has no buffer residency sideband" }
+    }
+    for i in 0u64..updates.len() {
+        let (tile, _) = updates[i]
+        if tile >= r.tile_count {
+            fail .OutOfBounds { message: "tile index $tile >= ${r.tile_count}" }
+        }
+    }
+    for i in 0u64..updates.len() {
+        let (tile, mapped) = updates[i]
+        let word_off = RESIDENCY_SIDEBAND_HEADER_BYTES + (tile.to_u64() >> 5u64) * 4u64
+        let raw: [u8; 4] = [0u8; 4]
+        try { sb.read(word_off, mut raw)? } catch { e => fail err_from_metal(e) }
+        let word = std.bytes.load_u32_le(raw, 0u64)
+        let bit = 1u32 << (tile & 31u32)
+        let next = if mapped { word | bit } else { word & (std.u32.MAX ^ bit) }
+        if next != word {
+            std.bytes.store_u32_le_slice(mut raw, 0u64, next)
+            try { sb.write(word_off, raw)? } catch { e => fail err_from_metal(e) }
+        }
+    }
+}

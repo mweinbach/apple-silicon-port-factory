@@ -1,0 +1,511 @@
+// SPDX-License-Identifier: MIT OR Apache-2.0
+/// Live Metal 4 GPU tests for Wave 25 DXIL Wave C:
+/// - C1: non-repeating pre-GS VS compute pre-pass (`HeapWrite.dxil` +
+///   `HeapAdjacent.dxil` + `Readback.dxil`, plus unique-vertex deduplication).
+/// - C2: real reserved-resource 64 KiB tile-residency bitmap sideband &
+///   `UpdateTileMappings` executing `typed_residency.dxil` end-to-end.
+namespace d3d12_cmdlist
+
+priv fn wc_read_fixture(rel: str) -> Vec<u8> needs { std.sys.Fs } fails { CmdError } {
+    try { std.sys.Fs.read(rel)? } catch { e => fail .Failed { message: std.text.show(e) } }
+}
+
+priv fn wc_mk_range_space(
+    rt: dxbc_core.DescriptorRangeType,
+    base: u32,
+    space: u32,
+    count: u32,
+    off: u32,
+) -> dxbc_core.DescriptorRange {
+    dxbc_core.DescriptorRange {
+        range_type: rt
+        num_descriptors: count
+        base_shader_register: base
+        register_space: space
+        flags: 0u32
+        offset_in_descriptors_from_table_start: off
+    }
+}
+
+priv fn wc_run_residency(
+    mut rt: CmdRuntime,
+    mut dev: d3d12_resources.D3d12Device,
+    psos: d3d12_pipeline.PipelineStore,
+    q: QueueId,
+    alloc: AllocatorId,
+    cmd: CmdListId,
+    heap_id: d3d12_resources.DescHeapId,
+    rs_id: d3d12_pipeline.RootSigId,
+    cpso: d3d12_pipeline.ComputePsoId,
+    src_gpu: d3d12_resources.GpuDescriptorHandle,
+    rep_gpu: d3d12_resources.GpuDescriptorHandle,
+    rep_id: d3d12_resources.ResourceId,
+    rb_id: d3d12_resources.ResourceId,
+    first: u32,
+) -> u32 needs { port_metal4.Metal4Ffi, port_guest_mem.GuestMemSys } fails { CmdError } {
+    rt.reset_command_allocator(dev, alloc)?
+    rt.reset_command_list(dev, cmd, alloc, .None)?
+    rt.set_descriptor_heaps(dev, cmd, [heap_id])?
+    rt.set_compute_root_signature(psos, cmd, rs_id)?
+    rt.set_pipeline_state_compute(cmd, cpso)?
+    rt.set_compute_root_32bit_constant(cmd, 0u32, first, 0u32)?
+    rt.set_compute_root_descriptor_table(cmd, 1u32, src_gpu)?
+    rt.set_compute_root_descriptor_table(cmd, 2u32, rep_gpu)?
+    rt.dispatch(dev, psos, cmd, 1u32, 1u32, 1u32)?
+    rt.resource_barrier(mut dev, cmd, [
+        ResourceBarrier.transition_all(rep_id, d3d12_resources.STATE_UNORDERED_ACCESS, d3d12_resources.STATE_COPY_SOURCE),
+    ])?
+    rt.copy_buffer_region(dev, cmd, rb_id, 0u64, rep_id, 0u64, 4u64)?
+    rt.resource_barrier(mut dev, cmd, [
+        ResourceBarrier.transition_all(rep_id, d3d12_resources.STATE_COPY_SOURCE, d3d12_resources.STATE_UNORDERED_ACCESS),
+    ])?
+    rt.close_command_list(dev, cmd)?
+    rt.execute_command_lists(mut dev, q, [cmd])?
+    rt.queue_wait_idle(dev, q)?
+    let out = read_u32_vec(dev, rb_id, 1u64)?
+    out[0]
+}
+
+test "live gpu c2 typed_residency with reserved buffer sideband and UpdateTileMappings" {
+    provide { port_metal4.Metal4Ffi, port_guest_mem.GuestMemSys, std.sys.SystemFs } {
+        let pool = port_metal4.pool_push()
+        defer port_metal4.pool_pop(pool)
+        let (dev, psos, rt) = open_test_context()?
+        defer {
+            rt.destroy()
+            psos.destroy()
+            dev.destroy()
+        }
+
+        let dxil = wc_read_fixture("../crates/dxil-metal/src/native_dxil/fixtures/typed_residency.dxil")?
+        let rs_desc = dxbc_core.RootSignatureDesc {
+            version: .V1_1
+            flags: 0u32
+            parameters: [
+                dxbc_core.RootParameter {
+                    visibility: d3d12_pipeline.VISIBILITY_ALL
+                    kind: .Constants { shader_register: 0u32, register_space: 0u32, num_32bit_values: 1u32 }
+                },
+                dxbc_core.RootParameter {
+                    visibility: d3d12_pipeline.VISIBILITY_ALL
+                    kind: .DescriptorTable([wc_mk_range_space(.Srv, 3u32, 1u32, 1u32, 0u32)])
+                },
+                dxbc_core.RootParameter {
+                    visibility: d3d12_pipeline.VISIBILITY_ALL
+                    kind: .DescriptorTable([wc_mk_range_space(.Uav, 1u32, 0u32, 1u32, 0u32)])
+                },
+            ]
+            static_samplers: []
+        }
+        let rs_id = try { psos.create_root_signature(rs_desc)? } catch { e => fail CmdError.from_pipeline(e) }
+        let cpso = try {
+            psos.create_compute_pso(d3d12_pipeline.ComputePipelineDesc {
+                shader: .Dxil { bytes: dxil }
+                root_signature: .Some(rs_desc)
+                label: "wc-typed-residency"
+            })?
+        } catch { e => { std.r#test.fail_msg("create_compute_pso: ${e.message()}"); return } }
+
+        let two_tiles = 2u64 * d3d12_resources.TILE_SIZE_BYTES
+        let (comm_id, _) = make_default_buf(mut dev, two_tiles, 0u32, d3d12_resources.STATE_COPY_DEST, "wc-comm-src")?
+        let res_id = try {
+            dev.create_reserved_resource(
+                d3d12_resources.buffer_desc(two_tiles, d3d12_types.RESOURCE_FLAG_NONE),
+                d3d12_resources.STATE_COMMON, .None, "wc-res-src",
+            )?
+        } catch { e => fail CmdError.from_resource(e) }
+        let tile_heap = try {
+            dev.create_tile_heap(d3d12_types.HeapDesc {
+                size_in_bytes: two_tiles
+                properties: d3d12_resources.heap_props_default()
+                alignment: 0u64
+                flags: d3d12_resources.HEAP_FLAG_NONE
+            }, "wc-tile-heap")?
+        } catch { e => fail CmdError.from_resource(e) }
+        let ord_heap = try {
+            dev.create_heap(d3d12_types.HeapDesc {
+                size_in_bytes: d3d12_resources.TILE_SIZE_BYTES
+                properties: d3d12_resources.heap_props_default()
+                alignment: 0u64
+                flags: d3d12_resources.HEAP_FLAG_NONE
+            }, "wc-ord-heap")?
+        } catch { e => fail CmdError.from_resource(e) }
+
+        let (up_comm, _) = make_upload_buf(mut dev, u32s_to_bytes([0x1122_3344u32, 0u32, 0u32, 0u32]).view_of(), "wc-up-c")?
+        let (up_t0, _) = make_upload_buf(mut dev, u32s_to_bytes([0xCAFE_0001u32, 0u32, 0u32, 0u32]).view_of(), "wc-up-t0")?
+        let (up_t1, _) = make_upload_buf(mut dev, u32s_to_bytes([0x7788_99AAu32, 0u32, 0u32, 0u32]).view_of(), "wc-up-t1")?
+        let (rep_id, _) = make_default_buf(mut dev, 16u64, d3d12_types.RESOURCE_FLAG_ALLOW_UNORDERED_ACCESS, d3d12_resources.STATE_UNORDERED_ACCESS, "wc-rep")?
+        let rb_id = make_readback_buf(mut dev, 16u64, "wc-rb")?
+
+        let heap_id = try {
+            dev.create_descriptor_heap(d3d12_types.DescriptorHeapDesc {
+                heap_type: d3d12_resources.DESC_HEAP_TYPE_CBV_SRV_UAV
+                num_descriptors: 4u32
+                flags: d3d12_resources.DESC_HEAP_FLAG_SHADER_VISIBLE
+            }, "wc-dh")?
+        } catch { e => fail CmdError.from_resource(e) }
+        let (c0, g0, c1, g1, c2, g2) = try {
+            let h = dev.get_desc_heap(heap_id)?
+            (h.cpu_handle(0u32)?, h.gpu_handle(0u32)?, h.cpu_handle(1u32)?, h.gpu_handle(1u32)?, h.cpu_handle(2u32)?, h.gpu_handle(2u32)?)
+        } catch { e => fail CmdError.from_resource(e) }
+        let srv_d = d3d12_resources.SrvDesc {
+            format: 3u32 // R32G32B32A32_UINT
+            view_dimension: d3d12_resources.SRV_DIM_BUFFER
+            first_element: 0u64
+            num_elements: 8192u32
+        }
+        let uav_d = d3d12_resources.UavDesc {
+            format: 39u32
+            view_dimension: d3d12_resources.UAV_DIM_BUFFER
+            first_element: 0u64
+            num_elements: 4u32
+            flags: d3d12_resources.BUFFER_UAV_FLAG_RAW
+        }
+        try {
+            dev.create_srv(.Some(comm_id), .Some(srv_d), c0)?
+            dev.create_srv(.Some(res_id), .Some(srv_d), c1)?
+            dev.create_uav(.Some(rep_id), .None, .Some(uav_d), c2)?
+            let ec = dev.read_descriptor_entry(c0)?
+            let er = dev.read_descriptor_entry(c1)?
+            assert d3d12_resources.is_all_resident_buffer_entry(ec)
+            assert d3d12_resources.is_residency_sideband_buffer_entry(er)
+            assert !d3d12_resources.is_all_resident_buffer_entry(er)
+        } catch { e => fail CmdError.from_resource(e) }
+
+        let q = rt.create_command_queue(dev, d3d12_types.CommandQueueDesc { list_type: CMD_LIST_TYPE_DIRECT }, "wc-dq")?
+        let alloc = rt.create_command_allocator(dev, .Direct)?
+        let cmd = rt.create_command_list(dev, .Direct, alloc, .None)?
+
+        // Seed committed buffer and transition to shader resource.
+        rt.copy_buffer_region(dev, cmd, comm_id, 0u64, up_comm, 0u64, 16u64)?
+        rt.resource_barrier(mut dev, cmd, [
+            ResourceBarrier.transition_all(comm_id, d3d12_resources.STATE_COPY_DEST, d3d12_resources.STATE_NON_PIXEL_SHADER_RESOURCE),
+        ])?
+        rt.close_command_list(dev, cmd)?
+        rt.execute_command_lists(mut dev, q, [cmd])?
+        rt.queue_wait_idle(dev, q)?
+
+        // (a) Committed buffer carries all_resident -> returns written value.
+        assert wc_run_residency(mut rt, mut dev, psos, q, alloc, cmd, heap_id, rs_id, cpso, g0, g2, rep_id, rb_id, 0u32)? == 0x1122_3344u32
+
+        // (b) Reserved buffer starts completely unmapped -> returns 123u fallback.
+        assert wc_run_residency(mut rt, mut dev, psos, q, alloc, cmd, heap_id, rs_id, cpso, g1, g2, rep_id, rb_id, 0u32)? == 123u32
+        assert wc_run_residency(mut rt, mut dev, psos, q, alloc, cmd, heap_id, rs_id, cpso, g1, g2, rep_id, rb_id, 4096u32)? == 123u32
+
+        // Reject ordinary non-tile heap and non-reserved resource honestly.
+        let reg0 = [TileCoordinate { x: 0u32 }]
+        let sz1 = [TileRegionSize { num_tiles: 1u32 }]
+        let map0 = [TileRangeMapping { flag: TILE_RANGE_FLAG_NONE, heap_tile_offset: 0u32, tile_count: 1u32 }]
+        assert (try rt.update_tile_mappings(dev, q, res_id, reg0, sz1, .Some(ord_heap), map0)) is .Err(.InvalidArg { .. })
+        assert (try rt.update_tile_mappings(dev, q, comm_id, reg0, sz1, .Some(tile_heap), map0)) is .Err(.InvalidArg { .. })
+
+        // (c) Map tile 0 -> heap tile 0; tile 1 stays unmapped.
+        try { rt.update_tile_mappings(dev, q, res_id, reg0, sz1, .Some(tile_heap), map0)? } catch {
+            e => { std.r#test.fail_msg("update_tile_mappings(map0): ${e.message()}"); return }
+        }
+        let (r0, r1) = try {
+            (dev.reserved_buffer_tile_resident(res_id, 0u32)?, dev.reserved_buffer_tile_resident(res_id, 1u32)?)
+        } catch { e => fail CmdError.from_resource(e) }
+        assert r0 && !r1
+        // Upload data into mapped tile 0 and verify tile 0 returns value while tile 1 returns 123u.
+        rt.reset_command_allocator(dev, alloc)?
+        rt.reset_command_list(dev, cmd, alloc, .None)?
+        rt.resource_barrier(mut dev, cmd, [
+            ResourceBarrier.transition_all(res_id, d3d12_resources.STATE_COMMON, d3d12_resources.STATE_COPY_DEST),
+        ])?
+        rt.copy_buffer_region(dev, cmd, res_id, 0u64, up_t0, 0u64, 16u64)?
+        rt.resource_barrier(mut dev, cmd, [
+            ResourceBarrier.transition_all(res_id, d3d12_resources.STATE_COPY_DEST, d3d12_resources.STATE_NON_PIXEL_SHADER_RESOURCE),
+        ])?
+        rt.close_command_list(dev, cmd)?
+        rt.execute_command_lists(mut dev, q, [cmd])?
+        rt.queue_wait_idle(dev, q)?
+        assert wc_run_residency(mut rt, mut dev, psos, q, alloc, cmd, heap_id, rs_id, cpso, g1, g2, rep_id, rb_id, 0u32)? == 0xCAFE_0001u32
+        assert wc_run_residency(mut rt, mut dev, psos, q, alloc, cmd, heap_id, rs_id, cpso, g1, g2, rep_id, rb_id, 4096u32)? == 123u32
+
+        // (d) Unmap tile 0 (NULL, no heap); SKIP leaves tile 1 unmapped.
+        let unmap0 = [TileRangeMapping { flag: TILE_RANGE_FLAG_NULL, tile_count: 1u32 }]
+        rt.update_tile_mappings(dev, q, res_id, reg0, sz1, .None, unmap0)?
+        rt.update_tile_mappings(dev, q, res_id, [TileCoordinate { x: 1u32 }], sz1, .None, [TileRangeMapping { flag: TILE_RANGE_FLAG_SKIP, tile_count: 1u32 }])?
+        let r0_after = try { dev.reserved_buffer_tile_resident(res_id, 0u32)? } catch { e => fail CmdError.from_resource(e) }
+        assert !r0_after
+        assert wc_run_residency(mut rt, mut dev, psos, q, alloc, cmd, heap_id, rs_id, cpso, g1, g2, rep_id, rb_id, 0u32)? == 123u32
+
+        // (e) REUSE_SINGLE_TILE maps both tiles to heap tile 1.
+        let reuse = [TileRangeMapping { flag: TILE_RANGE_FLAG_REUSE_SINGLE_TILE, heap_tile_offset: 1u32, tile_count: 2u32 }]
+        rt.update_tile_mappings(dev, q, res_id, reg0, [TileRegionSize { num_tiles: 2u32 }], .Some(tile_heap), reuse)?
+        rt.reset_command_allocator(dev, alloc)?
+        rt.reset_command_list(dev, cmd, alloc, .None)?
+        rt.resource_barrier(mut dev, cmd, [
+            ResourceBarrier.transition_all(res_id, d3d12_resources.STATE_NON_PIXEL_SHADER_RESOURCE, d3d12_resources.STATE_COPY_DEST),
+        ])?
+        rt.copy_buffer_region(dev, cmd, res_id, 0u64, up_t1, 0u64, 16u64)?
+        rt.resource_barrier(mut dev, cmd, [
+            ResourceBarrier.transition_all(res_id, d3d12_resources.STATE_COPY_DEST, d3d12_resources.STATE_NON_PIXEL_SHADER_RESOURCE),
+        ])?
+        rt.close_command_list(dev, cmd)?
+        rt.execute_command_lists(mut dev, q, [cmd])?
+        rt.queue_wait_idle(dev, q)?
+        assert wc_run_residency(mut rt, mut dev, psos, q, alloc, cmd, heap_id, rs_id, cpso, g1, g2, rep_id, rb_id, 0u32)? == 0x7788_99AAu32
+        assert wc_run_residency(mut rt, mut dev, psos, q, alloc, cmd, heap_id, rs_id, cpso, g1, g2, rep_id, rb_id, 4096u32)? == 0x7788_99AAu32
+
+        // (f) Reserved 2D texture tile map + unmap via UpdateTileMappings.
+        let res_tex = try {
+            dev.create_reserved_resource(
+                d3d12_resources.texture_2d_desc(28u32, 256u32, 256u32, 1u16, 1u16, 1u32, 0u32),
+                d3d12_resources.STATE_COMMON, .None, "wc-res-tex",
+            )?
+        } catch { e => fail CmdError.from_resource(e) }
+        let tbox = [TileRegionSize { use_box: true, width: 1u32, height: 1u16, depth: 1u16 }]
+        rt.update_tile_mappings(dev, q, res_tex, reg0, tbox, .Some(tile_heap), map0)?
+        rt.update_tile_mappings(dev, q, res_tex, reg0, tbox, .None, unmap0)?
+    }
+}
+
+test "live gpu c1 HeapWrite pre-GS VS pre-pass runs once per unique vertex with holes skipped" {
+    provide { port_metal4.Metal4Ffi, port_guest_mem.GuestMemSys, std.sys.SystemFs } {
+        let pool = port_metal4.pool_push()
+        defer port_metal4.pool_pop(pool)
+        let (dev, psos, rt) = open_test_context()?
+        defer {
+            rt.destroy()
+            psos.destroy()
+            dev.destroy()
+        }
+
+        let gs_dir = "../crates/dxil-metal/tests/fixtures/geometry"
+        let vs_b = wc_read_fixture("$gs_dir/HeapWrite.dxil")?
+        let gs_b = wc_read_fixture("$gs_dir/HeapAdjacent.dxil")?
+        let ps_b = wc_read_fixture("$gs_dir/Readback.dxil")?
+
+        let rs_desc = dxbc_core.RootSignatureDesc {
+            version: .V1_1
+            flags: dxbc_core.RS_CBV_SRV_UAV_HEAP_DIRECTLY_INDEXED | dxbc_core.RS_SAMPLER_HEAP_DIRECTLY_INDEXED
+            parameters: [
+                dxbc_core.RootParameter {
+                    visibility: d3d12_pipeline.VISIBILITY_ALL
+                    kind: .DescriptorTable([mk_desc_range(.Srv, 0u32, 1u32, 0u32)])
+                },
+            ]
+            static_samplers: []
+        }
+        let rs_id = try { psos.create_root_signature(rs_desc)? } catch { e => fail CmdError.from_pipeline(e) }
+        let gpso = try {
+            psos.create_graphics_pso(d3d12_pipeline.GraphicsPipelineDesc {
+                vs: .Dxil { bytes: vs_b }
+                gs: .Some(.Dxil { bytes: gs_b })
+                ps: .Some(.Dxil { bytes: ps_b })
+                root_signature: .Some(rs_desc)
+                rasterizer_override: .Some(d3d12_pipeline.RasterState { cull_mode: port_metal4.CULL_NONE })
+                rtv_formats: [28u32]
+                topology_type: d3d12_types.TOPO_TYPE_TRIANGLE
+                label: "wc-heapwrite-pso"
+            })?
+        } catch { e => fail CmdError.from_pipeline(e) }
+        let has_pre = psos.with_graphics_pso(gpso) { p => !p.gs_prepass_pso().is_null() } ?? false
+        assert has_pre
+
+        // Direct heap slot 0 = RWStructuredBuffer<uint> (16 u32s), slot 1 = 1x1 float4 tex (7,0,0,1), slot 2 = t0 [42].
+        let (out_uav, _) = make_default_buf(mut dev, 64u64, d3d12_types.RESOURCE_FLAG_ALLOW_UNORDERED_ACCESS, d3d12_resources.STATE_COPY_DEST, "wc-hw-uav")?
+        let seed: Vec<u32> = []
+        for _ in 0u64..16u64 { seed.push(0xDEAD_BEEFu32) }
+        let (seed_up, _) = make_upload_buf(mut dev, u32s_to_bytes(seed.view_of()).view_of(), "wc-hw-seed")?
+        let (vals_id, _) = make_default_buf(mut dev, 16u64, 0u32, d3d12_resources.STATE_COPY_DEST, "wc-hw-vals")?
+        let (vals_up, _) = make_upload_buf(mut dev, u32s_to_bytes([42u32, 0u32, 0u32, 0u32]).view_of(), "wc-hw-vup")?
+        let tex_desc = d3d12_resources.texture_2d_desc(2u32, 1u32, 1u32, 1u16, 1u16, 1u32, 0u32) // R32G32B32A32_FLOAT
+        let tex_id = try {
+            dev.create_committed_resource(d3d12_resources.heap_props_default(), 0u32, tex_desc, d3d12_resources.STATE_COPY_DEST, .None, "wc-hw-tex")?
+        } catch { e => fail CmdError.from_resource(e) }
+        let (tex_layouts, tex_bytes) = try { d3d12_resources.get_copyable_footprints(tex_desc, 0u32, 1u32, 0u64)? } catch {
+            e => fail CmdError.from_resource(e)
+        }
+        let tex_raw = zero_bytes(tex_bytes)
+        let _ = std.slice.copy_bytes(mut tex_raw.items.slice_mut(0u64, 16u64), f32s_to_bytes([7.0f32, 0.0f32, 0.0f32, 1.0f32]).view_of())
+        let (tex_up, _) = make_upload_buf(mut dev, tex_raw.view_of(), "wc-hw-tup")?
+
+        let rt_desc = d3d12_resources.texture_2d_desc(28u32, 16u32, 16u32, 1u16, 1u16, 1u32, d3d12_types.RESOURCE_FLAG_ALLOW_RENDER_TARGET)
+        let rt_id = try {
+            dev.create_committed_resource(d3d12_resources.heap_props_default(), 0u32, rt_desc, d3d12_resources.STATE_RENDER_TARGET, .None, "wc-hw-rt")?
+        } catch { e => fail CmdError.from_resource(e) }
+        let (rt_layouts, rt_bytes) = try { d3d12_resources.get_copyable_footprints(rt_desc, 0u32, 1u32, 0u64)? } catch {
+            e => fail CmdError.from_resource(e)
+        }
+        let rt_rb = make_readback_buf(mut dev, rt_bytes, "wc-hw-rtrb")?
+        let uav_rb = make_readback_buf(mut dev, 64u64, "wc-hw-uavrb")?
+
+        let dh = try {
+            dev.create_descriptor_heap(d3d12_types.DescriptorHeapDesc {
+                heap_type: d3d12_resources.DESC_HEAP_TYPE_CBV_SRV_UAV, num_descriptors: 4u32,
+                flags: d3d12_resources.DESC_HEAP_FLAG_SHADER_VISIBLE,
+            }, "wc-hw-dh")?
+        } catch { e => fail CmdError.from_resource(e) }
+        let sh = try {
+            dev.create_descriptor_heap(d3d12_types.DescriptorHeapDesc {
+                heap_type: d3d12_resources.DESC_HEAP_TYPE_SAMPLER, num_descriptors: 1u32,
+                flags: d3d12_resources.DESC_HEAP_FLAG_SHADER_VISIBLE,
+            }, "wc-hw-sh")?
+        } catch { e => fail CmdError.from_resource(e) }
+        let rtv_h = try {
+            dev.create_descriptor_heap(d3d12_types.DescriptorHeapDesc {
+                heap_type: d3d12_resources.DESC_HEAP_TYPE_RTV, num_descriptors: 1u32,
+            }, "wc-hw-rtvh")?
+        } catch { e => fail CmdError.from_resource(e) }
+
+        let (c0, c1, c2, g2, sc0, rtv_c) = try {
+            let h = dev.get_desc_heap(dh)?
+            let s = dev.get_desc_heap(sh)?
+            let r = dev.get_desc_heap(rtv_h)?
+            (h.cpu_handle(0u32)?, h.cpu_handle(1u32)?, h.cpu_handle(2u32)?, h.gpu_handle(2u32)?, s.cpu_handle(0u32)?, r.cpu_handle(0u32)?)
+        } catch { e => fail CmdError.from_resource(e) }
+        try {
+            dev.create_uav(.Some(out_uav), .None, .Some(d3d12_resources.UavDesc {
+                view_dimension: d3d12_resources.UAV_DIM_BUFFER, first_element: 0u64, num_elements: 16u32, structure_byte_stride: 4u32,
+            }), c0)?
+            dev.create_srv(.Some(tex_id), .None, c1)?
+            dev.create_srv(.Some(vals_id), .Some(d3d12_resources.SrvDesc {
+                view_dimension: d3d12_resources.SRV_DIM_BUFFER, first_element: 0u64, num_elements: 4u32, structure_byte_stride: 4u32,
+            }), c2)?
+            dev.create_sampler(d3d12_resources.SamplerDesc.linear_clamp(), sc0)?
+            dev.create_rtv(.Some(rt_id), .None, rtv_c)?
+        } catch { e => fail CmdError.from_resource(e) }
+
+        // 2 triangleadj primitives sharing vertices {1, 2, 3, 5}, leaving holes at 0, 4, 6..15.
+        let indices: [u16; 12] = [1u16, 2u16, 3u16, 2u16, 5u16, 1u16, 3u16, 5u16, 1u16, 5u16, 2u16, 3u16]
+        let (_, ib_va) = make_upload_buf(mut dev, u16s_to_bytes(indices).view_of(), "wc-hw-ib")?
+
+        let q = rt.create_command_queue(dev, d3d12_types.CommandQueueDesc { list_type: CMD_LIST_TYPE_DIRECT }, "wc-hw-q")?
+        let alloc = rt.create_command_allocator(dev, .Direct)?
+        let cmd = rt.create_command_list(dev, .Direct, alloc, .None)?
+
+        rt.copy_buffer_region(dev, cmd, out_uav, 0u64, seed_up, 0u64, 64u64)?
+        rt.copy_buffer_region(dev, cmd, vals_id, 0u64, vals_up, 0u64, 16u64)?
+        rt.copy_texture_region(
+            dev, cmd,
+            TextureCopyLocation.subresource(tex_id, 0u32), 0u32, 0u32, 0u32,
+            TextureCopyLocation.footprint(tex_up, tex_layouts[0].footprint), .None,
+        )?
+        rt.resource_barrier(mut dev, cmd, [
+            ResourceBarrier.transition_all(out_uav, d3d12_resources.STATE_COPY_DEST, d3d12_resources.STATE_UNORDERED_ACCESS),
+            ResourceBarrier.transition_all(vals_id, d3d12_resources.STATE_COPY_DEST, d3d12_resources.STATE_PIXEL_SHADER_RESOURCE),
+            ResourceBarrier.transition_all(tex_id, d3d12_resources.STATE_COPY_DEST, d3d12_resources.STATE_NON_PIXEL_SHADER_RESOURCE),
+        ])?
+        rt.clear_render_target_view(dev, cmd, rtv_c, [0.0f32, 0.0f32, 0.0f32, 1.0f32], [])?
+        rt.om_set_render_targets(dev, cmd, [rtv_c], .None)?
+        rt.set_descriptor_heaps(dev, cmd, [dh, sh])?
+        rt.set_graphics_root_signature(psos, cmd, rs_id)?
+        rt.set_pipeline_state_graphics(cmd, gpso)?
+        rt.set_graphics_root_descriptor_table(cmd, 0u32, g2)?
+        rt.ia_set_primitive_topology(cmd, d3d12_types.TOPO_TRIANGLELIST_ADJ)?
+        rt.ia_set_index_buffer(cmd, .Some(IndexBufferView { buffer_location: ib_va, size_in_bytes: 24u32, format: 57u32 }))?
+        rt.rs_set_viewports(cmd, [d3d12_types.Viewport { x: 0.0f32, y: 0.0f32, w: 16.0f32, h: 16.0f32, min_depth: 0.0f32, max_depth: 1.0f32 }])?
+        rt.rs_set_scissor_rects(cmd, [d3d12_types.Rect { left: 0, top: 0, right: 16, bottom: 16 }])?
+        rt.draw_indexed_instanced(dev, psos, cmd, 12u32, 1u32, 0u32, 0i32, 0u32)?
+
+        rt.resource_barrier(mut dev, cmd, [
+            ResourceBarrier.transition_all(out_uav, d3d12_resources.STATE_UNORDERED_ACCESS, d3d12_resources.STATE_COPY_SOURCE),
+            ResourceBarrier.transition_all(rt_id, d3d12_resources.STATE_RENDER_TARGET, d3d12_resources.STATE_COPY_SOURCE),
+        ])?
+        rt.copy_buffer_region(dev, cmd, uav_rb, 0u64, out_uav, 0u64, 64u64)?
+        rt.copy_texture_region(
+            dev, cmd,
+            TextureCopyLocation.footprint(rt_rb, rt_layouts[0].footprint), 0u32, 0u32, 0u32,
+            TextureCopyLocation.subresource(rt_id, 0u32), .None,
+        )?
+        rt.close_command_list(dev, cmd)?
+        rt.execute_command_lists(mut dev, q, [cmd])?
+        rt.queue_wait_idle(dev, q)?
+
+        let got = read_u32_vec(dev, uav_rb, 16u64)?
+        assert got[0] == 0xDEAD_BEEFu32
+        assert got[1] == 1u32
+        assert got[2] == 2u32
+        assert got[3] == 3u32
+        assert got[4] == 0xDEAD_BEEFu32
+        assert got[5] == 5u32
+        assert got[6] == 0xDEAD_BEEFu32
+
+        let px = zero_bytes(rt_bytes)
+        try { dev.read_buffer(rt_rb, 0u64, mut px)? } catch { e => fail CmdError.from_resource(e) }
+        // Prim 1 [3,5,1,5,2,3]: even=3+1+2=6, odd=5+5+3=13, b=7+1=8, a=42.
+        assert pixel_at(px.view_of(), rt_layouts[0].footprint.row_pitch, 8u32, 8u32) == (6u8, 13u8, 8u8, 42u8)
+
+        // Also confirm `run_gs_vs_prepass` executes an atomic-increment kernel strictly
+        // once per unique index on heavily duplicated indices `[1, 1, 3, 1, 5, 3]` (0, 2, 4 stay 0).
+        let cnt_msl = """
+#include <metal_stdlib>
+using namespace metal;
+struct PFRegisters { uint4 row[32]; };
+struct PFVsPrepassInfo {
+    device PFRegisters* out;
+    const device uchar* indices;
+    const device uint* seen;
+    uint vertexCount;
+    uint minVertex;
+    uint instanceCount;
+    uint baseVertex;
+    uint firstInstance;
+    uint flags;
+};
+struct Root { device atomic_uint* counts; };
+[[kernel, max_total_threads_per_threadgroup(64)]]
+void cnt_prepass(uint2 gid [[thread_position_in_grid]], constant Root& r [[buffer(2)]], constant PFVsPrepassInfo& info [[buffer(5)]]) {
+    uint v = gid.x;
+    if (v >= info.vertexCount || gid.y >= info.instanceCount) return;
+    if ((info.flags & 1u) != 0u && (info.seen == nullptr || (info.seen[v >> 5] & (1u << (v & 31u))) == 0u)) return;
+    uint sv = info.minVertex + v;
+    atomic_fetch_add_explicit(r.counts + sv, 1u, memory_order_relaxed);
+    info.out[ulong(gid.y) * ulong(info.vertexCount) + ulong(v)].row[0] = uint4(sv, 0u, 0u, 1u);
+}
+"""
+        let cnt_rs_desc = dxbc_core.RootSignatureDesc {
+            version: .V1_1
+            flags: 0u32
+            parameters: [dxbc_core.RootParameter {
+                visibility: d3d12_pipeline.VISIBILITY_ALL
+                kind: .Descriptor(.Uav, dxbc_core.RootDescriptor { shader_register: 0u32, register_space: 0u32, flags: 0u32 })
+            }]
+            static_samplers: []
+        }
+        let cnt_rs = try { psos.create_root_signature(cnt_rs_desc)? } catch { e => fail CmdError.from_pipeline(e) }
+        let cnt_pso_id = try {
+            psos.create_compute_pso(d3d12_pipeline.ComputePipelineDesc {
+                shader: .Msl { source: cnt_msl, entry: "cnt_prepass" }
+                root_signature: .Some(cnt_rs_desc)
+                threadgroup_size: .Some([64u32, 1u32, 1u32])
+                label: "wc-cnt-prepass"
+            })?
+        } catch { e => fail CmdError.from_pipeline(e) }
+        let cnt_mtl = psos.with_compute_pso(cnt_pso_id) { p => p.pso } ?? port_metal4.ComputePipeline.null()
+        assert !cnt_mtl.is_null()
+        let (cnt_buf, cnt_va) = make_default_buf(mut dev, 32u64, d3d12_types.RESOURCE_FLAG_ALLOW_UNORDERED_ACCESS, d3d12_resources.STATE_COPY_DEST, "wc-cnt-buf")?
+        let (cnt_zero, _) = make_upload_buf(mut dev, zero_bytes(32u64).view_of(), "wc-cnt-zero")?
+        let cnt_rb = make_readback_buf(mut dev, 32u64, "wc-cnt-rb")?
+        let dup_idx: [u16; 6] = [1u16, 1u16, 3u16, 1u16, 5u16, 3u16]
+        let (_, dup_va) = make_upload_buf(mut dev, u16s_to_bytes(dup_idx).view_of(), "wc-dup-ib")?
+        let dp = pack_draw_params_bytes(true, 6u32, 1u32, 0u32, 0i32, 0u32)
+
+        rt.reset_command_allocator(dev, alloc)?
+        rt.reset_command_list(dev, cmd, alloc, .None)?
+        rt.copy_buffer_region(dev, cmd, cnt_buf, 0u64, cnt_zero, 0u64, 32u64)?
+        rt.resource_barrier(mut dev, cmd, [
+            ResourceBarrier.transition_all(cnt_buf, d3d12_resources.STATE_COPY_DEST, d3d12_resources.STATE_UNORDERED_ACCESS),
+        ])?
+        rt.set_graphics_root_signature(psos, cmd, cnt_rs)?
+        rt.set_graphics_root_uav(cmd, 0u32, cnt_va)?
+        let cidx = rt.cmdlists.resolve_index(cmd.index(), cmd.generation(), "CmdListId")?
+        let vbs_va = alloc_cmd_upload(mut rt.scratch, mut rt.cmdlists.slots[cidx].value, zero_bytes(16u64).view_of(), 16u64)?
+        let pre_res = try run_gs_vs_prepass(
+            mut rt.scratch, dev, mut rt.cmdlists.slots[cidx].value, cnt_mtl, .Some((1u16, dup_va, 12u32)), 0u32, 6u32, 1u32, dp, vbs_va,
+        )
+        assert pre_res? is .Some(_)
+        rt.resource_barrier(mut dev, cmd, [
+            ResourceBarrier.transition_all(cnt_buf, d3d12_resources.STATE_UNORDERED_ACCESS, d3d12_resources.STATE_COPY_SOURCE),
+        ])?
+        rt.copy_buffer_region(dev, cmd, cnt_rb, 0u64, cnt_buf, 0u64, 32u64)?
+        rt.close_command_list(dev, cmd)?
+        rt.execute_command_lists(mut dev, q, [cmd])?
+        rt.queue_wait_idle(dev, q)?
+        let counts = read_u32_vec(dev, cnt_rb, 8u64)?
+        assert counts == [0u32, 1u32, 0u32, 1u32, 0u32, 1u32, 0u32, 0u32]
+    }
+}

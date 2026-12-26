@@ -1527,10 +1527,20 @@ test "dxil unported stages return unsupported and corrupt containers fail cleanl
         })?
         ext_other.close()
 
-        // Genuinely unsupported compute fixtures (typed buffer residency,
-        // unlabeled NVAPI-sized counter UAV, and divergent group sync) remain `Unsupported`.
+        // Typed buffer residency now lowers and compiles cleanly on Metal 4.
+        let tr_bytes = read_dxil_fixture("../crates/dxil-metal/src/native_dxil/fixtures/typed_residency.dxil")?
+        let tr_pso = try {
+            ComputePipeline.create(dev, comp, ComputePipelineDesc {
+                shader: .Dxil { bytes: tr_bytes }
+            })?
+        } catch {
+            e => { std.r#test.fail_msg("typed_residency failed: ${e.message()}"); return }
+        }
+        tr_pso.close()
+
+        // Genuinely unsupported compute fixtures (unlabeled NVAPI-sized counter
+        // UAV and divergent group sync) remain `Unsupported`.
         let unsupported_fixtures = [
-            "../crates/dxil-metal/src/native_dxil/fixtures/typed_residency.dxil"
             "../crates/dxil-metal/src/native_dxil/fixtures/extension_sized.dxil"
             "../crates/dxil-metal/src/native_dxil/fixtures/split_sync.dxil"
         ]

@@ -1,0 +1,466 @@
+// SPDX-License-Identifier: MIT OR Apache-2.0
+/// Synthesized IR + live Metal 4.0 compilation tests for Wave 25 DXIL Wave C:
+/// - C1: non-repeating pre-GS VS compute pre-pass (`pre_gs_vertex_prepass`,
+///   CompileOptions hash/wire compatibility, patch rejection).
+/// - C2: `CheckAccessFullyMapped` (op 71) + `Extract(4)` sparse texture &
+///   buffer residency + `native_vector.dxil::Residency` + honest rejections.
+/// - C3: CS/AS/MS quad-layout derivatives (ops 83..=86), non-fetching 64-bit
+///   `UMin`/`UMax` UAV atomics on `device atomic_ulong*` (and honest rejection
+///   of unsupported `i64` forms), and 2-byte aligned `rawBufferLoad`/`Store`.
+namespace native_dxil
+
+priv fn wc_prof(kind: dxbc_core.ProgramKind, minor: u8) -> dxil_parse.WaveContext {
+    dxil_parse.WaveContext {
+        profile: .Some(dxbc_core.ProgramInfo { kind, major: 6u8, minor, dxil_version: 0x100u32 | minor.to_u32() })
+        size: .None
+        declared: false
+    }
+}
+
+priv fn wc_res(
+    class: dxbc_core.DescriptorRangeType,
+    id: u32,
+    reg: u32,
+    kind: dxil_parse.ResourceKind,
+    cmp: bool,
+    coh: bool,
+    name: str,
+) -> dxil_parse.Resource {
+    dxil_parse.Resource {
+        class, id, space: 0u32, register: reg, upper: .Some(reg), kind,
+        comparison_sampler: cmp, raster_ordered: false, globally_coherent: coh,
+        counter: false, name: name.clone(), atomic64: false,
+    }
+}
+
+priv fn wc_push_emit(
+    mut sources: Vec<(str, str)>,
+    lbl: str,
+    sh: dxil_parse.Shader,
+    rs: Option<dxbc_core.RootSignatureDesc>,
+    opts: shader_types.CompileOptions,
+) needs { std.r#test.Asserts } {
+    match (try wc_bind_and_emit(sh, rs, opts)) {
+        .Ok(msl) => sources.push((lbl.clone(), move msl))
+        .Err(e) => std.r#test.fail_msg("$lbl failed: ${e.message()}")
+    }
+}
+
+priv fn wc_bind_and_emit(
+    sh: dxil_parse.Shader,
+    rs: Option<dxbc_core.RootSignatureDesc>,
+    opts: shader_types.CompileOptions,
+) -> str fails { Error } {
+    let plan = try { dxil_bind.plan_shader(sh, rs, opts)? } catch { e => fail Error.from_bind(e) }
+    let opt = try { dxil_opt.optimize_default(sh, plan, rs, plan.config)? } catch { e => fail Error.from_opt(e) }
+    let em = try { dxil_emit.emit_shader(opt.shader, opt.plan, opt.hints, opt.plan.config)? } catch {
+        e => fail Error.from_emit(e)
+    }
+    em.msl
+}
+
+priv fn wc_make_cs_deriv(minor: u8, threads: [u32; 3], op: u32, divergent: bool) -> dxil_parse.Shader {
+    let sh = dxil_parse.Shader.new()
+    sh.entry = "Main"
+    sh.threads = threads
+    sh.wave = wc_prof(.Compute, minor)
+    let f_tid = w25_val(mut sh, .Other, .Function("dx.op.threadId.i32"))
+    let f_drv = w25_val(mut sh, .Other, .Function("dx.op.unary.f32"))
+    let u0 = w25_val(mut sh, dxil_parse.UINT, .Zero)
+    let u2 = w25_val(mut sh, dxil_parse.UINT, .Bits(2u64))
+    let tid = w25_val(mut sh, dxil_parse.UINT, .Result)
+    let flt = w25_val(mut sh, dxil_parse.FLOAT, .Result)
+    let drv = w25_val(mut sh, dxil_parse.FLOAT, .Result)
+    if divergent {
+        let cond = w25_val(mut sh, dxil_parse.BOOL, .Result)
+        sh.blocks = [
+            dxil_parse.Block {
+                code: [
+                    w25_inst(0, .Some(tid), .Dx { opcode: 93u32, callee: f_tid }, [u0]),
+                    w25_inst(1, .Some(flt), .Cast(5u32), [tid]),
+                    w25_inst(2, .Some(cond), .Compare { predicate: 34u32, flags: 0u32 }, [tid, u2]),
+                ]
+                exit: .Branch { cond, yes: 1u64, no: 2u64 }
+            },
+            dxil_parse.Block {
+                code: [w25_inst(0, .Some(drv), .Dx { opcode: op, callee: f_drv }, [flt])]
+                exit: .Jump(2u64)
+            },
+            dxil_parse.Block { code: [], exit: .Return },
+        ]
+    } else {
+        sh.blocks = [dxil_parse.Block {
+            code: [
+                w25_inst(0, .Some(tid), .Dx { opcode: 93u32, callee: f_tid }, [u0]),
+                w25_inst(1, .Some(flt), .Cast(5u32), [tid]),
+                w25_inst(2, .Some(drv), .Dx { opcode: op, callee: f_drv }, [flt]),
+            ]
+            exit: .Return
+        }]
+    }
+    sh
+}
+
+priv fn wc_make_cs_atomic64(
+    kind: dxil_parse.ResourceKind,
+    dx_op: u32,
+    atomic_op: u32,
+    fetching: bool,
+    extra_flags: u64,
+    offset: u32,
+) -> dxil_parse.Shader {
+    let sh = dxil_parse.Shader.new()
+    sh.entry = "Main"
+    sh.threads = [1u32, 1u32, 1u32]
+    sh.wave = wc_prof(.Compute, 6u8)
+    sh.shader_flags = extra_flags
+    sh.resources.push(wc_res(.Uav, 0u32, 0u32, kind, false, false, "u0"))
+    let f_ch = w25_val(mut sh, .Other, .Function("dx.op.createHandle"))
+    let b1 = w25_val(mut sh, dxil_parse.BYTE, .Bits(1u64))
+    let u0 = w25_val(mut sh, dxil_parse.UINT, .Zero)
+    let uoff = w25_val(mut sh, dxil_parse.UINT, .Bits(offset.to_u64()))
+    let uu = w25_val(mut sh, dxil_parse.UINT, .Undef)
+    let bf = w25_val(mut sh, dxil_parse.BOOL, .Zero)
+    let h = w25_val(mut sh, .Handle, .Result)
+    let val = w25_val(mut sh, dxil_parse.ULONG, .Bits(7u64))
+    let res = w25_val(mut sh, dxil_parse.ULONG, .Result)
+    let code: Vec<dxil_parse.Inst> = [
+        w25_inst(0, .Some(h), .Dx { opcode: 57u32, callee: f_ch }, [b1, u0, u0, bf]),
+    ]
+    let (c0, c1): (u64, u64) = match kind {
+        .Structured { .. } => (u0, uoff)
+        _ => (uoff, uu)
+    }
+    if dx_op == 78u32 {
+        let f_at = w25_val(mut sh, .Other, .Function("dx.op.atomicBinOp.i64"))
+        let uop = w25_val(mut sh, dxil_parse.UINT, .Bits(atomic_op.to_u64()))
+        code.push(w25_inst(1, .Some(res), .Dx { opcode: 78u32, callee: f_at }, [h, uop, c0, c1, uu, val]))
+    } else {
+        let f_cas = w25_val(mut sh, .Other, .Function("dx.op.atomicCompareExchange.i64"))
+        let cmp = w25_val(mut sh, dxil_parse.ULONG, .Zero)
+        code.push(w25_inst(1, .Some(res), .Dx { opcode: 79u32, callee: f_cas }, [h, c0, c1, uu, cmp, val]))
+    }
+    if fetching {
+        let use_v = w25_val(mut sh, dxil_parse.ULONG, .Result)
+        let _ = use_v
+        code.push(w25_inst(2, .Some(use_v), .Binary { code: 0u32, flags: 0u32 }, [res, val]))
+    }
+    sh.blocks = [dxil_parse.Block { code, exit: .Return }]
+    sh
+}
+
+priv fn wc_make_cs_raw_align(align: u32, coh: bool, residency: bool) -> dxil_parse.Shader {
+    let sh = dxil_parse.Shader.new()
+    sh.entry = "Main"
+    sh.threads = [1u32, 1u32, 1u32]
+    sh.wave = wc_prof(.Compute, 6u8)
+    sh.resources.push(wc_res(.Srv, 0u32, 0u32, .Raw, false, false, "t0"))
+    sh.resources.push(wc_res(.Uav, 0u32, 0u32, .Raw, false, coh, "u0"))
+    let f_ch = w25_val(mut sh, .Other, .Function("dx.op.createHandle"))
+    let f_ld = w25_val(mut sh, .Other, .Function("dx.op.rawBufferLoad.i32"))
+    let f_st = w25_val(mut sh, .Other, .Function("dx.op.rawBufferStore.i32"))
+    let b0 = w25_val(mut sh, dxil_parse.BYTE, .Zero)
+    let b1 = w25_val(mut sh, dxil_parse.BYTE, .Bits(1u64))
+    let u0 = w25_val(mut sh, dxil_parse.UINT, .Zero)
+    let u2 = w25_val(mut sh, dxil_parse.UINT, .Bits(2u64))
+    let ua = w25_val(mut sh, dxil_parse.UINT, .Bits(align.to_u64()))
+    let uu = w25_val(mut sh, dxil_parse.UINT, .Undef)
+    let bf = w25_val(mut sh, dxil_parse.BOOL, .Zero)
+    let hs = w25_val(mut sh, .Handle, .Result)
+    let hu = w25_val(mut sh, .Handle, .Result)
+    let rr = w25_val(mut sh, .Resource(.U32), .Result)
+    let v0 = w25_val(mut sh, dxil_parse.UINT, .Result)
+    let code: Vec<dxil_parse.Inst> = [
+        w25_inst(0, .Some(hs), .Dx { opcode: 57u32, callee: f_ch }, [b0, u0, u0, bf]),
+        w25_inst(1, .Some(hu), .Dx { opcode: 57u32, callee: f_ch }, [b1, u0, u0, bf]),
+        w25_inst(2, .Some(rr), .Dx { opcode: 139u32, callee: f_ld }, [hs, u2, uu, b1, ua]),
+        w25_inst(3, .Some(v0), .Extract(0u32), [rr]),
+        w25_inst(4, .None, .Dx { opcode: 140u32, callee: f_st }, [hu, u2, uu, v0, uu, uu, uu, b1, ua]),
+    ]
+    if residency {
+        let f_chk = w25_val(mut sh, .Other, .Function("dx.op.checkAccessFullyMapped.i32"))
+        let st = w25_val(mut sh, dxil_parse.UINT, .Result)
+        let ok = w25_val(mut sh, dxil_parse.BOOL, .Result)
+        let _ = ok
+        code.push(w25_inst(5, .Some(st), .Extract(4u32), [rr]))
+        code.push(w25_inst(6, .Some(ok), .Dx { opcode: 71u32, callee: f_chk }, [st]))
+    }
+    sh.blocks = [dxil_parse.Block { code, exit: .Return }]
+    sh
+}
+
+priv fn wc_make_cs_tex_residency(kind: dxil_parse.ResourceKind, op: u32) -> dxil_parse.Shader {
+    let sh = dxil_parse.Shader.new()
+    sh.entry = "Main"
+    sh.threads = [1u32, 1u32, 1u32]
+    sh.wave = wc_prof(.Compute, 6u8)
+    sh.shader_flags = 1u64 << 13u64
+    let is_cmp = op == 65u32 || op == 74u32
+    sh.resources.push(wc_res(.Srv, 0u32, 0u32, kind, false, false, "t0"))
+    sh.resources.push(wc_res(.Sampler, 0u32, 0u32, .Sampler, is_cmp, false, "s0"))
+    let f_ch = w25_val(mut sh, .Other, .Function("dx.op.createHandle"))
+    let b0 = w25_val(mut sh, dxil_parse.BYTE, .Zero)
+    let b3 = w25_val(mut sh, dxil_parse.BYTE, .Bits(3u64))
+    let u0 = w25_val(mut sh, dxil_parse.UINT, .Zero)
+    let uu = w25_val(mut sh, dxil_parse.UINT, .Undef)
+    let f0 = w25_val(mut sh, dxil_parse.FLOAT, .Zero)
+    let fu = w25_val(mut sh, dxil_parse.FLOAT, .Undef)
+    let bf = w25_val(mut sh, dxil_parse.BOOL, .Zero)
+    let ht = w25_val(mut sh, .Handle, .Result)
+    let hs = w25_val(mut sh, .Handle, .Result)
+    let rr = w25_val(mut sh, .Resource(.F32), .Result)
+    let st = w25_val(mut sh, dxil_parse.UINT, .Result)
+    let ok = w25_val(mut sh, dxil_parse.BOOL, .Result)
+    let _ = ok
+    let f_chk = w25_val(mut sh, .Other, .Function("dx.op.checkAccessFullyMapped.i32"))
+    let code: Vec<dxil_parse.Inst> = [
+        w25_inst(0, .Some(ht), .Dx { opcode: 57u32, callee: f_ch }, [b0, u0, u0, bf]),
+        w25_inst(1, .Some(hs), .Dx { opcode: 57u32, callee: f_ch }, [b3, u0, u0, bf]),
+    ]
+    let (c0, c1, c2, c3): (u64, u64, u64, u64) = match kind {
+        .Texture1d { .. } => (f0, fu, fu, fu)
+        .Texture2d { .. } => (f0, f0, fu, fu)
+        .Texture2dArray { .. } | .Texture3d { .. } | .TextureCube { .. } => (f0, f0, f0, fu)
+        .TextureCubeArray { .. } => (f0, f0, f0, f0)
+        _ => (f0, f0, fu, fu)
+    }
+    if op == 62u32 {
+        let f_op = w25_val(mut sh, .Other, .Function("dx.op.sampleLevel.f32"))
+        code.push(w25_inst(2, .Some(rr), .Dx { opcode: 62u32, callee: f_op }, [ht, hs, c0, c1, c2, c3, uu, uu, uu, f0]))
+    } else if op == 65u32 {
+        let f_op = w25_val(mut sh, .Other, .Function("dx.op.sampleCmpLevelZero.f32"))
+        code.push(w25_inst(2, .Some(rr), .Dx { opcode: 65u32, callee: f_op }, [ht, hs, c0, c1, c2, c3, uu, uu, uu, f0]))
+    } else if op == 66u32 {
+        let f_op = w25_val(mut sh, .Other, .Function("dx.op.textureLoad.f32"))
+        let (x, y, z): (u64, u64, u64) = match kind {
+            .Texture1d { .. } => (u0, uu, uu)
+            .Texture2d { .. } | .Texture2dMs { .. } => (u0, u0, uu)
+            _ => (u0, u0, u0)
+        }
+        code.push(w25_inst(2, .Some(rr), .Dx { opcode: 66u32, callee: f_op }, [ht, u0, x, y, z, uu, uu, uu]))
+    } else if op == 73u32 {
+        let f_op = w25_val(mut sh, .Other, .Function("dx.op.textureGather.f32"))
+        code.push(w25_inst(2, .Some(rr), .Dx { opcode: 73u32, callee: f_op }, [ht, hs, c0, c1, c2, c3, uu, uu, u0]))
+    } else {
+        let f_op = w25_val(mut sh, .Other, .Function("dx.op.textureGatherCmp.f32"))
+        code.push(w25_inst(2, .Some(rr), .Dx { opcode: 74u32, callee: f_op }, [ht, hs, c0, c1, c2, c3, uu, uu, u0, f0]))
+    }
+    code.push(w25_inst(3, .Some(st), .Extract(4u32), [rr]))
+    code.push(w25_inst(4, .Some(ok), .Dx { opcode: 71u32, callee: f_chk }, [st]))
+    sh.blocks = [dxil_parse.Block { code, exit: .Return }]
+    sh
+}
+
+test "w25 wave c CompileOptions hash wire C1 C2 C3 and live Metal 4 compilation" {
+    provide { std.sys.SystemFs, std.sys.SystemProcess, std.sys.SystemEnv } {
+        // CompileOptions default-preserving hash distinction for `pre_gs_vertex_prepass`.
+        let d0 = shader_types.CompileOptions.default()
+        let d1 = shader_types.CompileOptions.default()
+        d1.pre_gs_vertex_prepass = true
+        let kh0 = shader_types.KeyHasher.new("test")
+        d0.hash_into(mut kh0)
+        let kh1 = shader_types.KeyHasher.new("test")
+        d1.hash_into(mut kh1)
+        assert kh0.finish() != kh1.finish()
+
+        let sources: Vec<(str, str)> = []
+
+        // C1: patch topology rejects pre_gs_vertex_prepass.
+        let hw = std.sys.Fs.read("../crates/dxil-metal/tests/fixtures/geometry/HeapWrite.dxil")?
+        let hw_patch = CompileRequest.strict(hw.clone())
+        hw_patch.options.geometry_tessellation_emulation = true
+        hw_patch.options.pre_gs_vertex_prepass = true
+        hw_patch.options.input_topology = .Some(.Patch)
+        assert (try translate(hw_patch)) is .Err(.Unsupported(_))
+        let hw_pre = CompileRequest.strict(hw)
+        hw_pre.options.geometry_tessellation_emulation = true
+        hw_pre.options.pre_gs_vertex_prepass = true
+        sources.push(("c1_heapwrite", translate(hw_pre)?.msl))
+
+        // C2: native_vector.dxil::Residency compiles; Wide remains rejected.
+        let vec69 = std.sys.Fs.read("../crates/d3d12-metal/tests/fixtures/native_vector.dxil")?
+        sources.push(("c2_vec_residency", translate_library_exports(vec69, ["Residency"], .None, .None, 64u32, 32u32)?.msl))
+        assert (try translate_library_exports(vec69, ["Wide"], .None, .None, 64u32, 32u32)) is .Err(.Unsupported(_))
+
+        // C2: sparse texture & buffer residency positive + negative controls.
+        let def_opts = shader_types.CompileOptions.default()
+        let tex_rs = dxbc_core.RootSignatureDesc {
+            version: .V1_1, flags: 0u32, static_samplers: [],
+            parameters: [
+                dxbc_core.RootParameter {
+                    visibility: 0u32
+                    kind: .DescriptorTable([dxbc_core.DescriptorRange {
+                        range_type: .Srv, num_descriptors: 1u32, base_shader_register: 0u32,
+                        register_space: 0u32, flags: 0u32, offset_in_descriptors_from_table_start: 0u32,
+                    }])
+                },
+                dxbc_core.RootParameter {
+                    visibility: 0u32
+                    kind: .DescriptorTable([dxbc_core.DescriptorRange {
+                        range_type: .Sampler, num_descriptors: 1u32, base_shader_register: 0u32,
+                        register_space: 0u32, flags: 0u32, offset_in_descriptors_from_table_start: 0u32,
+                    }])
+                },
+            ]
+        }
+        let tex_cases: Vec<(str, dxil_parse.ResourceKind, u32)> = [
+            ("c2_sample_2d", .Texture2d { component: 9u32 }, 62u32),
+            ("c2_sample_2da", .Texture2dArray { component: 9u32 }, 62u32),
+            ("c2_sample_3d", .Texture3d { component: 9u32 }, 62u32),
+            ("c2_sample_cube", .TextureCube { component: 9u32 }, 62u32),
+            ("c2_sample_cubearr", .TextureCubeArray { component: 9u32 }, 62u32),
+            ("c2_load_2d", .Texture2d { component: 9u32 }, 66u32),
+            ("c2_gather_2d", .Texture2d { component: 9u32 }, 73u32),
+            ("c2_cmp_2d", .Texture2d { component: 9u32 }, 65u32),
+        ]
+        for tc in tex_cases {
+            let (lbl, k, op) = tc
+            wc_push_emit(mut sources, lbl.clone(), wc_make_cs_tex_residency(k, op), .Some(tex_rs.clone()), def_opts)
+        }
+        assert (try wc_bind_and_emit(wc_make_cs_tex_residency(.Texture1d { component: 9u32 }, 66u32), .Some(tex_rs.clone()), def_opts)) is .Err(.Unsupported(_))
+        assert (try wc_bind_and_emit(wc_make_cs_tex_residency(.Texture2dMs { component: 9u32 }, 66u32), .Some(tex_rs.clone()), def_opts)) is .Err(.Unsupported(_))
+        assert (try wc_bind_and_emit(wc_make_cs_tex_residency(.Texture2d { component: 9u32 }, 74u32), .Some(tex_rs), def_opts)) is .Err(.Unsupported(_))
+
+        let buf_table_rs = dxbc_core.RootSignatureDesc {
+            version: .V1_1, flags: 0u32, static_samplers: [],
+            parameters: [dxbc_core.RootParameter {
+                visibility: 0u32
+                kind: .DescriptorTable([
+                    dxbc_core.DescriptorRange {
+                        range_type: .Srv, num_descriptors: 1u32, base_shader_register: 0u32,
+                        register_space: 0u32, flags: 0u32, offset_in_descriptors_from_table_start: 0u32,
+                    },
+                    dxbc_core.DescriptorRange {
+                        range_type: .Uav, num_descriptors: 1u32, base_shader_register: 0u32,
+                        register_space: 0u32, flags: 0u32, offset_in_descriptors_from_table_start: 1u32,
+                    },
+                ])
+            }]
+        }
+        let buf_root_rs = dxbc_core.RootSignatureDesc {
+            version: .V1_1, flags: 0u32, static_samplers: [],
+            parameters: [
+                dxbc_core.RootParameter { visibility: 0u32, kind: .Descriptor(.Srv, dxbc_core.RootDescriptor { shader_register: 0u32, register_space: 0u32, flags: 0u32 }) },
+                dxbc_core.RootParameter { visibility: 0u32, kind: .Descriptor(.Uav, dxbc_core.RootDescriptor { shader_register: 0u32, register_space: 0u32, flags: 0u32 }) },
+            ]
+        }
+        wc_push_emit(mut sources, "c2_raw_res", wc_make_cs_raw_align(4u32, false, true), .Some(buf_table_rs.clone()), def_opts)
+        assert (try wc_bind_and_emit(wc_make_cs_raw_align(4u32, false, true), .Some(buf_root_rs), def_opts)) is .Err(.Unsupported(_))
+
+        // C3: CS quad derivatives (ops 83..=86) + negative controls.
+        for op in 83u32..=86u32 {
+            wc_push_emit(mut sources, "c3_deriv_2d_$op", wc_make_cs_deriv(6u8, [8u32, 4u32, 1u32], op, false), .None, def_opts)
+        }
+        wc_push_emit(mut sources, "c3_deriv_1d_85", wc_make_cs_deriv(6u8, [8u32, 1u32, 1u32], 85u32, false), .None, def_opts)
+        assert (try wc_bind_and_emit(wc_make_cs_deriv(6u8, [6u32, 1u32, 1u32], 83u32, false), .None, def_opts)) is .Err(.Unsupported(_))
+        assert (try wc_bind_and_emit(wc_make_cs_deriv(6u8, [3u32, 2u32, 1u32], 83u32, false), .None, def_opts)) is .Err(.Unsupported(_))
+        assert (try wc_bind_and_emit(wc_make_cs_deriv(5u8, [8u32, 4u32, 1u32], 83u32, false), .None, def_opts)) is .Err(.Unsupported(_))
+        assert (try wc_bind_and_emit(wc_make_cs_deriv(6u8, [8u32, 4u32, 1u32], 83u32, true), .None, def_opts)) is .Err(.Unsupported(_))
+
+        // C3: AS & MS quad derivatives.
+        let as_sh = dxil_parse.Shader.new()
+        as_sh.entry = "ASMain"
+        as_sh.threads = [8u32, 1u32, 1u32]
+        as_sh.wave = wc_prof(.Amplification, 6u8)
+        as_sh.shader_flags = 1u64 << 29u64
+        as_sh.mesh = .Some(dxil_parse.MeshInterface {
+            is_amplification: true, threads: [8u32, 1u32, 1u32], payload_bytes: 4u32,
+            max_vertices: 0u32, max_primitives: 0u32, topology: 0u32, vertex_words: 0u32,
+            primitive_words: 0u32, vertices: [], primitives: [],
+        })
+        let af_d = w25_val(mut as_sh, .Other, .Function("dx.op.unary.f32"))
+        let af_dm = w25_val(mut as_sh, .Other, .Function("dx.op.dispatchMesh.struct.P"))
+        let af0 = w25_val(mut as_sh, dxil_parse.FLOAT, .Zero)
+        let au1 = w25_val(mut as_sh, dxil_parse.UINT, .Bits(1u64))
+        let ap = w25_val(mut as_sh, .Pointer { space: dxil_parse.ADDR_SPACE_PRIVATE, scalar: .None }, .Result)
+        let ar = w25_val(mut as_sh, dxil_parse.FLOAT, .Result)
+        let _ = ar
+        as_sh.blocks = [dxil_parse.Block {
+            code: [
+                w25_inst(0, .Some(ap), .Memory(.Alloca { words: 1u32 }), []),
+                w25_inst(1, .Some(ar), .Dx { opcode: 85u32, callee: af_d }, [af0]),
+                w25_inst(2, .None, .Dx { opcode: 173u32, callee: af_dm }, [au1, au1, au1, ap]),
+            ]
+            exit: .Return
+        }]
+        wc_push_emit(mut sources, "c3_as_deriv", as_sh, .None, def_opts)
+
+        // C3: MS quad derivative (full-wave `[8, 4, 1]`, `DERIV_MESH_AMP_SHADER_FLAG`).
+        let ms_sh = dxil_parse.Shader.new()
+        ms_sh.entry = "MSMain"
+        ms_sh.threads = [8u32, 4u32, 1u32]
+        ms_sh.wave = wc_prof(.Mesh, 6u8)
+        ms_sh.shader_flags = 1u64 << 29u64
+        ms_sh.mesh = .Some(dxil_parse.MeshInterface {
+            is_amplification: false, threads: [8u32, 4u32, 1u32], payload_bytes: 0u32,
+            max_vertices: 3u32, max_primitives: 1u32, topology: 2u32, vertex_words: 4u32,
+            primitive_words: 0u32, primitives: [],
+            vertices: [dxil_parse.MeshOutputField {
+                row: dxil_parse.SignatureRow {
+                    id: 0u32, row: 1u32, name: "SV_Position", index: 0u32, component: 9u32,
+                    kind: 1u32, interpolation: 0u32, width: 4u32, register: 0u32,
+                    column: 0u32, stream: 0u32, dynamic_mask: 0u32,
+                }
+                offset: 0u32, attribute: "position", system: 1u32, semantic: .Position, mask: 15u32,
+            }],
+        })
+        let mf_d = w25_val(mut ms_sh, .Other, .Function("dx.op.unary.f32"))
+        let mf_sc = w25_val(mut ms_sh, .Other, .Function("dx.op.setMeshOutputCounts"))
+        let mf0 = w25_val(mut ms_sh, dxil_parse.FLOAT, .Zero)
+        let mu0 = w25_val(mut ms_sh, dxil_parse.UINT, .Zero)
+        let mr = w25_val(mut ms_sh, dxil_parse.FLOAT, .Result)
+        let _ = mr
+        ms_sh.blocks = [dxil_parse.Block {
+            code: [
+                w25_inst(0, .Some(mr), .Dx { opcode: 86u32, callee: mf_d }, [mf0]),
+                w25_inst(1, .None, .Dx { opcode: 168u32, callee: mf_sc }, [mu0, mu0]),
+            ]
+            exit: .Return
+        }]
+        wc_push_emit(mut sources, "c3_ms_deriv", ms_sh, .None, def_opts)
+
+        // C3: 64-bit UAV atomics — only non-fetching UMin/UMax on Raw/Structured pass.
+        wc_push_emit(mut sources, "c3_a64_raw_umin", wc_make_cs_atomic64(.Raw, 78u32, 6u32, false, 1u64 << 26u64, 0u32), .Some(buf_table_rs.clone()), def_opts)
+        wc_push_emit(mut sources, "c3_a64_struct_umax", wc_make_cs_atomic64(.Structured { stride: 16u32 }, 78u32, 7u32, false, 1u64 << 26u64, 8u32), .Some(buf_table_rs.clone()), def_opts)
+        assert (try wc_bind_and_emit(wc_make_cs_atomic64(.Raw, 79u32, 0u32, false, 1u64 << 26u64, 0u32), .Some(buf_table_rs.clone()), def_opts)) is .Err(.Unsupported(_))
+        assert (try wc_bind_and_emit(wc_make_cs_atomic64(.Raw, 78u32, 6u32, true, 1u64 << 26u64, 0u32), .Some(buf_table_rs.clone()), def_opts)) is .Err(.Unsupported(_))
+        assert (try wc_bind_and_emit(wc_make_cs_atomic64(.Raw, 78u32, 0u32, false, 1u64 << 26u64, 0u32), .Some(buf_table_rs.clone()), def_opts)) is .Err(.Unsupported(_))
+        assert (try wc_bind_and_emit(wc_make_cs_atomic64(.Raw, 78u32, 4u32, false, 1u64 << 26u64, 0u32), .Some(buf_table_rs.clone()), def_opts)) is .Err(.Unsupported(_))
+        let empty_tgsm = dxil_parse.Shader.new()
+        empty_tgsm.entry = "Main"
+        empty_tgsm.threads = [1u32, 1u32, 1u32]
+        empty_tgsm.wave = wc_prof(.Compute, 6u8)
+        empty_tgsm.shader_flags = 1u64 << 27u64
+        empty_tgsm.blocks = [dxil_parse.Block { code: [], exit: .Return }]
+        assert (try wc_bind_and_emit(empty_tgsm, .None, def_opts)) is .Err(.Unsupported(_))
+        let empty_heap = dxil_parse.Shader.new()
+        empty_heap.entry = "Main"
+        empty_heap.threads = [1u32, 1u32, 1u32]
+        empty_heap.wave = wc_prof(.Compute, 6u8)
+        empty_heap.shader_flags = 1u64 << 32u64
+        empty_heap.blocks = [dxil_parse.Block { code: [], exit: .Return }]
+        assert (try wc_bind_and_emit(empty_heap, .None, def_opts)) is .Err(.Unsupported(_))
+
+        // C3: 2-byte aligned rawBufferLoad/Store + negative controls.
+        wc_push_emit(mut sources, "c3_raw_align2", wc_make_cs_raw_align(2u32, false, false), .Some(buf_table_rs.clone()), def_opts)
+        assert (try wc_bind_and_emit(wc_make_cs_raw_align(1u32, false, false), .Some(buf_table_rs.clone()), def_opts)) is .Err(.Unsupported(_))
+        assert (try wc_bind_and_emit(wc_make_cs_raw_align(2u32, true, false), .Some(buf_table_rs), def_opts)) is .Err(.Unsupported(_))
+
+        // Live Metal 4.0 compilation of every positive synthesized MSL output.
+        let require_metal = std.sys.Env.var_non_empty("DXIL_REQUIRE_METAL") is .Some(v) && v != "0"
+        let .Some(metal_bin) = find_metal_compiler() else {
+            if require_metal { std.r#test.fail_msg("DXIL_REQUIRE_METAL=1 but metal compiler missing") }
+            return
+        }
+        std.r#test.with_temp_dir("native-dxil-w25c-") { dir =>
+            let src_path = std.path.join(dir, "w25c.metal")
+            for pair in sources {
+                let (lbl, msl) = pair
+                let (ok_m, err_m) = compile_msl_on_metal(metal_bin, src_path, msl)?
+                if !ok_m {
+                    std.r#test.fail_msg("metal4.0 compile failed for $lbl: $err_m")
+                }
+            }
+        }?
+    }
+}

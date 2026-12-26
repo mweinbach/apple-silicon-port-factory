@@ -756,6 +756,12 @@ pub fn D3d12Device.destroy(mut dev: D3d12Device) needs { port_metal4.Metal4Ffi, 
             }
             port_metal4.release(r.backing_handle)
         }
+        if !r.sideband_handle.is_null() {
+            if core_opt is .Some(c) {
+                c.remove_resident(r.sideband_handle)
+            }
+            port_metal4.release(r.sideband_handle)
+        }
     }
     dev.live_cbuf_bytes = 0
     dev.live_ctex_bytes = 0
@@ -1162,21 +1168,13 @@ pub fn D3d12Device.get_heap(dev: D3d12Device, id: HeapId) -> view Heap from { de
     dev.heaps.get_view(id.index, id.generation, "HeapId")?
 }
 
-/// `CreateHeap`: allocate a placement `MTLHeap` and register it for residency.
-pub fn D3d12Device.create_heap(
+fn D3d12Device.finish_insert_heap(
     mut dev: D3d12Device,
-    desc: d3d12_types.HeapDesc,
-    label: str,
+    move heap: Heap,
 ) -> HeapId needs { port_metal4.Metal4Ffi, port_guest_mem.GuestMemSys } fails { D3d12Error } {
-    let (mtl, unified) = {
-        let c = dev.require_core()?
-        (c.dev, c.unified_memory)
-    }
-    let heap = Heap.new(mtl, desc, unified, label)?
     let handle = heap.mtl.handle()
     let alloc_bytes = heap.alloc_bytes
-    let inserted = try dev.heaps.insert(move heap)
-    match inserted {
+    match (try dev.heaps.insert(move heap)) {
         .Ok((idx, gen)) => {
             dev.live_heap_bytes = std.u64.saturating_add(dev.live_heap_bytes, alloc_bytes)
             if dev.core is .Some(c) {
@@ -1189,6 +1187,20 @@ pub fn D3d12Device.create_heap(
             fail e
         }
     }
+}
+
+/// `CreateHeap`: allocate a placement `MTLHeap` and register it for residency.
+pub fn D3d12Device.create_heap(
+    mut dev: D3d12Device,
+    desc: d3d12_types.HeapDesc,
+    label: str,
+) -> HeapId needs { port_metal4.Metal4Ffi, port_guest_mem.GuestMemSys } fails { D3d12Error } {
+    let (mtl, unified) = {
+        let c = dev.require_core()?
+        (c.dev, c.unified_memory)
+    }
+    let heap = Heap.new(mtl, desc, unified, label)?
+    dev.finish_insert_heap(move heap)?
 }
 
 /// Destroy `HeapId`. If placed resources are still live on this heap, `id` becomes
@@ -1392,13 +1404,17 @@ priv fn D3d12Device.mark_placed_aliases(mut dev: D3d12Device, heap_id: HeapId, u
     }
 }
 
-priv fn D3d12Device.finish_insert_resource(mut dev: D3d12Device, move res: Resource) -> ResourceId needs { port_metal4.Metal4Ffi, port_guest_mem.GuestMemSys } fails { D3d12Error } {
+fn D3d12Device.finish_insert_resource(mut dev: D3d12Device, move res: Resource) -> ResourceId needs { port_metal4.Metal4Ffi, port_guest_mem.GuestMemSys } fails { D3d12Error } {
     let is_buf = res.desc.is_buffer()
     let gpu_va = res.gpu_va
     let width = res.desc.width
     let cbytes = res.committed_bytes
     let explicit_res = res.explicit_resident
     let alloc = res.allocation_handle()
+    let sb_handle = match res.residency_sideband {
+        .Some(sb) => sb.handle()
+        .None => port_metal4.MtlHandle.null()
+    }
     let base_tex_id = res.base_texture_resource_id()
     let inserted = try dev.resources.insert(move res)
     match inserted {
@@ -1411,15 +1427,21 @@ priv fn D3d12Device.finish_insert_resource(mut dev: D3d12Device, move res: Resou
                 dev.live_ctex_bytes = std.u64.saturating_add(dev.live_ctex_bytes, cbytes)
                 dev.register_tex_id(base_tex_id, rid)
             }
-            if explicit_res && !alloc.is_null() {
-                if dev.core is .Some(c) {
+            if dev.core is .Some(c) {
+                if explicit_res && !alloc.is_null() {
                     c.add_resident(alloc)
+                }
+                if !sb_handle.is_null() {
+                    c.add_resident(sb_handle)
                 }
             }
             rid
         }
         .Err(e) => {
             port_metal4.release(alloc)
+            if !sb_handle.is_null() {
+                port_metal4.release(sb_handle)
+            }
             fail e
         }
     }
@@ -1456,6 +1478,12 @@ priv fn D3d12Device.release_resource_slot(mut dev: D3d12Device, id: ResourceId) 
             }
         }
         port_metal4.release(cleanup.backing_handle)
+    }
+    if !cleanup.sideband_handle.is_null() {
+        if dev.core is .Some(c) {
+            c.remove_resident(cleanup.sideband_handle)
+        }
+        port_metal4.release(cleanup.sideband_handle)
     }
     if r.placed_heap_id is .Some(hid) {
         if dev.heaps.take(hid.index, hid.generation) is .Some(h) {
