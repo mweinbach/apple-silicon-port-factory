@@ -41,6 +41,7 @@ priv fn emit_index(i: RegIndex) -> str {
 priv fn emit_selected(a: Operand) -> str {
     let v: str = match a.reg {
         .Local(.IndexedTemp(slot, i)) => "pf_xload(x$slot, pf_x${slot}_len, ${emit_index(i)})"
+        .Local(.IndexedVertex(idx, reg)) => "pf_xload(v$reg, pf_gs_verts, ${emit_index(idx)})"
         .Local(local) => local_name(local)
         .Literal(lit) => emit_literal(lit)
         .Constant(space, slot, i) => {
@@ -249,6 +250,42 @@ priv fn emit_body_in(
             "[[maybe_unused]] inline uint4 pf_xload(thread const uint4 *x, uint n, uint i) { return i < n ? x[i] : uint4(0u); }\n",
         )
     }
+    let any_indexed_vertex = false
+    let any_sw_gather = false
+    for step in code {
+        match step.op {
+            .Alu { args, arg_count, .. } => {
+                for ai in 0u8..arg_count {
+                    if args[ai.to_u64()].reg is .Local(.IndexedVertex(_, _)) {
+                        any_indexed_vertex = true
+                    }
+                }
+            }
+            .Memory(m) => {
+                if mem_action_has_indexed_vertex(m.action) { any_indexed_vertex = true }
+                if m.action is .Sample { mode, .. } {
+                    if mode is .Gather { software_offset: true, .. } | .GatherCompare { software_offset: true, .. } {
+                        any_sw_gather = true
+                    }
+                }
+            }
+            .If(c) | .Jump { cond: .Some(c), .. } => {
+                if c.src.reg is .Local(.IndexedVertex(_, _)) { any_indexed_vertex = true }
+            }
+            .Switch(v) => {
+                if v.reg is .Local(.IndexedVertex(_, _)) { any_indexed_vertex = true }
+            }
+            _ => {}
+        }
+    }
+    if any_indexed_vertex && !any_xtemp {
+        prelude.push(
+            "[[maybe_unused]] inline uint4 pf_xload(thread const uint4 *x, uint n, uint i) { return i < n ? x[i] : uint4(0u); }\n",
+        )
+    }
+    if any_sw_gather {
+        prelude.push(GATHER_COORD_MSL)
+    }
     if !p.immediate.is_empty() {
         prelude.push("constant uint4 pf_icb[] = {\n")
         for v in p.immediate {
@@ -281,6 +318,9 @@ priv fn emit_body_in(
             let ty = if g.atomic { "atomic_uint" } else { "uint" }
             msl.push("  threadgroup $ty g${id}[${g.bytes / 4u32}];\n")
         }
+    }
+    if any_indexed_vertex {
+        msl.push("  const uint pf_gs_verts = ${p.geometry.info.input_vertices}u;\n")
     }
     let lkeys: Vec<Local> = []
     locals.for_each { local, _ => lkeys.push(local) }
@@ -358,7 +398,7 @@ priv fn emit_body_in(
                         if b.resource is .RawBuffer | .StructuredBuffer { .. } | .TypedBuffer(_) {
                             has_uav_buf = true
                         }
-                        if b.resource is .Texture2D(_) | .Texture2DArray(_) | .TextureCube(_) | .TypedBuffer(_) {
+                        if resource_is_texture(b.resource) || (b.resource is .TypedBuffer(_)) {
                             has_uav_tex = true
                         }
                     }

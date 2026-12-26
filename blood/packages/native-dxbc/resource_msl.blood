@@ -4,6 +4,53 @@ namespace native_dxbc
 // occupy the second word for textures and the first for samplers. Inspect
 // the raw ID before loading an opaque Metal handle from the same bytes.
 
+priv const GATHER_COORD_MSL: str = r#"inline float2 pf_gather_coord(float2 uv, float2 size, uint2 raw) {
+    float2 periods = rint(uv * 0.5f);
+    float2 local = uv - 2.0f * periods;
+    float2 cell = floor(local * size);
+    float2 d = fma(local, size, -(cell + 0.498046875f));
+    float2 edge = cell + select(float2(0.0f), float2(1.0f), d >= 0.0f);
+    edge = select(float2(1.0f), edge, isfinite(uv));
+    periods = clamp(select(periods, float2(0.0f), isnan(uv)), -18.0f, 18.0f);
+    int2 offset = int2((raw & 63u) ^ 32u) - 32;
+    return (2.0f * periods * size + edge + float2(offset)) / size;
+}
+"#
+
+priv fn typed_buffer_word_guard(scalar: Scalar) -> str {
+    let signed = scalar == .Int
+    let fmt: dxbc_core.SwTypedFormat = if signed { .R32Sint } else { .R32Uint }
+    let native = dxbc_core.buffer_metadata_word_uav(0u64, signed)
+    let software = dxbc_core.buffer_metadata_sw(0u64, fmt, dxbc_core.DEFAULT_SWIZZLE)
+    let keep = ~(dxbc_core.TEX_VIEW_MASK.to_u32())
+    let nat_hi = (native >> 32u64).to_u32()
+    let sw_hi = (software >> 32u64).to_u32()
+    "((uint(meta >> 32) & ${fmt_hex_padded(keep.to_u64(), 8)}u) == ${nat_hi}u || uint(meta >> 32) == ${sw_hi}u)"
+}
+
+priv fn atomic_uint_body(op: AtomicOp, elem: str, has_result: bool) -> str {
+    let save = if has_result { " result = uint4(pf_old);" } else { "" }
+    match op {
+        .CmpStore => "{ uint pf_old = expected.x; bool pf_ok; do { pf_ok = atomic_compare_exchange_weak_explicit(&$elem, &pf_old, value.x, memory_order_relaxed, memory_order_relaxed); } while (!pf_ok && pf_old == expected.x);$save }"
+        .IMin | .IMax => {
+            let f = if op == .IMin { "min" } else { "max" }
+            "{ uint pf_old = atomic_load_explicit(&$elem, memory_order_relaxed); uint pf_next; do { pf_next = as_type<uint>($f(as_type<int>(pf_old), as_type<int>(value.x))); } while (!atomic_compare_exchange_weak_explicit(&$elem, &pf_old, pf_next, memory_order_relaxed, memory_order_relaxed));$save }"
+        }
+        .Exch => "{ uint pf_old = atomic_exchange_explicit(&$elem, value.x, memory_order_relaxed); (void)pf_old;$save }"
+        _ => {
+            let f = match op {
+                .And => "and"
+                .Or => "or"
+                .Xor => "xor"
+                .Add => "add"
+                .UMin => "min"
+                _ => "max"
+            }
+            "{ uint pf_old = atomic_fetch_${f}_explicit(&$elem, value.x, memory_order_relaxed); (void)pf_old;$save }"
+        }
+    }
+}
+
 @derive(Copy, Eq)
 priv struct EmitConfig {
     pub compat: bool
@@ -35,7 +82,7 @@ priv fn emit_resource_declarations(
         if b.counter {
             any_counter = true
         }
-        if b.atomic {
+        if b.atomic && !resource_is_texture(b.resource) {
             stage_atomic = true
         }
     }
@@ -62,6 +109,11 @@ priv fn emit_resource_declarations(
             _ => 0u32
         }
         let buf_atomic = stage_atomic && (b.resource is .RawBuffer | .StructuredBuffer { .. })
+        let coh_qual = if b.globally_coherent && (b.resource is .RawBuffer | .StructuredBuffer { .. }) {
+            "coherent(device) "
+        } else {
+            ""
+        }
         match b.location {
             .Constants { offset, words } => {
                 let limit = if words < cb_words { words } else { cb_words }
@@ -70,13 +122,13 @@ priv fn emit_resource_declarations(
             }
             .RootDescriptor { offset } => {
                 let ptr_ty = if buf_atomic {
-                    "device atomic_uint"
+                    "${coh_qual}device atomic_uint"
                 } else if cfg.compat_fast && cb_words != 0u32 {
                     "constant uint4"
                 } else if cfg.compat_fast && !b.write {
                     "const device uint"
                 } else {
-                    "device uint"
+                    "${coh_qual}device uint"
                 }
                 init.push("  auto ${n}_data = *reinterpret_cast<$ptr_ty *constant *>(root + ${offset / 4u32});\n")
                 // D3D root descriptors do not carry a length. A raw/structured
@@ -108,9 +160,9 @@ priv fn emit_resource_declarations(
         match b.resource {
             .RawBuffer | .StructuredBuffer { .. } | .ConstantBuffer { .. } => {
                 if buf_atomic && cfg.compat_fast {
-                    init.push("  auto ${n}_data = reinterpret_cast<device atomic_uint *>($n->data);\n")
+                    init.push("  auto ${n}_data = reinterpret_cast<${coh_qual}device atomic_uint *>($n->data);\n")
                 } else if buf_atomic {
-                    init.push("  auto ${n}_data = $n ? reinterpret_cast<device atomic_uint *>($n->data) : nullptr;\n")
+                    init.push("  auto ${n}_data = $n ? reinterpret_cast<${coh_qual}device atomic_uint *>($n->data) : nullptr;\n")
                 } else if cfg.compat_fast && cb_words != 0u32 {
                     init.push(
                         "  auto ${n}_data = reinterpret_cast<constant uint4 *>(reinterpret_cast<constant PFReadEntry *>($n)->data);\n",
@@ -118,9 +170,9 @@ priv fn emit_resource_declarations(
                 } else if cfg.compat_fast && !b.write {
                     init.push("  auto ${n}_data = reinterpret_cast<const device uint *>($n->data);\n")
                 } else if cfg.compat_fast {
-                    init.push("  auto ${n}_data = reinterpret_cast<device uint *>($n->data);\n")
+                    init.push("  auto ${n}_data = reinterpret_cast<${coh_qual}device uint *>($n->data);\n")
                 } else {
-                    init.push("  auto ${n}_data = $n ? reinterpret_cast<device uint *>($n->data) : nullptr;\n")
+                    init.push("  auto ${n}_data = $n ? reinterpret_cast<${coh_qual}device uint *>($n->data) : nullptr;\n")
                 }
                 if cb_words != 0u32 {
                     init.push("  const uint ${n}_words = $n ? min(${cb_words}u, uint($n->meta) / 4u) : 0u;\n")
@@ -135,15 +187,27 @@ priv fn emit_resource_declarations(
                 init.push("  auto ${n}_view = reinterpret_cast<$space PFSampler *>($n);\n")
                 init.push("  const bool ${n}_valid = $n && *reinterpret_cast<$space ulong *>($n) != 0ul;\n")
             }
-            .TypedBuffer(t) | .Texture2D(t) | .Texture2DArray(t) | .TextureCube(t) => {
+            .TypedBuffer(t)
+            | .Texture1D(t)
+            | .Texture2D(t)
+            | .Texture2DArray(t)
+            | .Texture2DMS(t)
+            | .Texture3D(t)
+            | .TextureCube(t)
+            | .TextureCubeArray(t) => {
+                // Match d3d12-resources / DXIL ABI: store D3D 1D resources as height-1 2D textures.
                 let (ty, base) = match b.resource {
                     .TypedBuffer(_) => ("texture_buffer", "read")
-                    .Texture2D(_) if b.comparison => ("depth2d", "sample")
+                    .Texture1D(_) | .Texture2D(_) if b.comparison => ("depth2d", "sample")
                     .Texture2DArray(_) if b.comparison => ("depth2d_array", "sample")
                     .TextureCube(_) if b.comparison => ("depthcube", "sample")
-                    .Texture2D(_) => ("texture2d", "sample")
+                    .TextureCubeArray(_) if b.comparison => ("depthcube_array", "sample")
+                    .Texture1D(_) | .Texture2D(_) => ("texture2d", "sample")
                     .Texture2DArray(_) => ("texture2d_array", "sample")
-                    _ => ("texturecube", "sample")
+                    .Texture2DMS(_) => ("texture2d_ms", "read")
+                    .Texture3D(_) => ("texture3d", "sample")
+                    .TextureCube(_) => ("texturecube", "sample")
+                    _ => ("texturecube_array", "sample")
                 }
                 let access = if b.read && b.write {
                     "read_write"
@@ -154,7 +218,8 @@ priv fn emit_resource_declarations(
                 } else {
                     base
                 }
-                types.push("struct PF_$n { ulong unused; $ty<${scalar_msl(t)}, access::$access> tex; ulong meta; };\n")
+                let coh = if b.globally_coherent { ", memory_coherence_device" } else { "" }
+                types.push("struct PF_$n { ulong unused; $ty<${scalar_msl(t)}, access::$access$coh> tex; ulong meta; };\n")
                 types.push("static_assert(sizeof(PF_$n) == 24, \"descriptor stride\");\n")
                 init.push("  auto ${n}_view = reinterpret_cast<$space PF_$n *>($n);\n")
             }
@@ -182,18 +247,25 @@ priv fn emit_memory_op(
     }
     // A texture fence orders this thread's store before a subsequent load
     // of the same read_write view.
-    let (fence, comparison) = match m.target {
+    let (fence, comparison, atomic, coherent) = match m.target {
         .Binding(k) => match p.resources.get_view(k) {
-            .Some(d) => (d.read && d.write, d.comparison)
-            .None => (false, false)
+            .Some(d) => (d.read && d.write, d.comparison, d.atomic, d.globally_coherent)
+            .None => (false, false, false, false)
         }
-        .Shared(_) => (false, false)
+        .Shared(_) => (false, false, false, false)
     }
+    let is_frag = p.stage == .Fragment
     match m.resource {
         .RawBuffer | .StructuredBuffer { .. } => emit_buffer_op(p, bindings, m, mut s, cfg)?
-        .TypedBuffer(t) => emit_typed_op(m, mut s, scalar_msl(t), fence, cfg)
-        .Texture2D(t) | .Texture2DArray(t) | .TextureCube(t) => {
-            emit_texture_op(m, mut s, scalar_msl(t), fence, comparison, cfg)
+        .TypedBuffer(t) => emit_typed_op(m, mut s, t, fence, atomic, coherent, is_frag, cfg)
+        .Texture1D(t)
+        | .Texture2D(t)
+        | .Texture2DArray(t)
+        | .Texture2DMS(t)
+        | .Texture3D(t)
+        | .TextureCube(t)
+        | .TextureCubeArray(t) => {
+            emit_texture_op(m, mut s, t, fence, comparison, atomic, is_frag, cfg)?
         }
         _ => {}
     }
@@ -246,7 +318,7 @@ priv fn emit_buffer_op(
         return
     }
     let stage_atomic = for b in bindings {
-        if b.atomic { break true }
+        if b.atomic && !resource_is_texture(b.resource) { break true }
     } else {
         false
     }
@@ -328,26 +400,7 @@ priv fn emit_buffer_op(
             .Store { .. } if atomic => "atomic_store_explicit(&$elem, value.$ch, memory_order_relaxed)"
             .Store { .. } => "$elem = value.$ch"
             .Atomic { op, .. } => {
-                let save = if m.result.is_some() { " result = uint4(pf_old);" } else { "" }
-                let body: str = match op {
-                    .CmpStore => "{ uint pf_old = expected.x; bool pf_ok; do { pf_ok = atomic_compare_exchange_weak_explicit(&$elem, &pf_old, value.x, memory_order_relaxed, memory_order_relaxed); } while (!pf_ok && pf_old == expected.x);$save }"
-                    .IMin | .IMax => {
-                        let f = if op == .IMin { "min" } else { "max" }
-                        "{ uint pf_old = atomic_load_explicit(&$elem, memory_order_relaxed); uint pf_next; do { pf_next = as_type<uint>($f(as_type<int>(pf_old), as_type<int>(value.x))); } while (!atomic_compare_exchange_weak_explicit(&$elem, &pf_old, pf_next, memory_order_relaxed, memory_order_relaxed));$save }"
-                    }
-                    .Exch => "{ uint pf_old = atomic_exchange_explicit(&$elem, value.x, memory_order_relaxed); (void)pf_old;$save }"
-                    _ => {
-                        let f = match op {
-                            .And => "and"
-                            .Or => "or"
-                            .Xor => "xor"
-                            .Add => "add"
-                            .UMin => "min"
-                            _ => "max"
-                        }
-                        "{ uint pf_old = atomic_fetch_${f}_explicit(&$elem, value.x, memory_order_relaxed); (void)pf_old;$save }"
-                    }
-                }
+                let body = atomic_uint_body(op, elem, m.result.is_some())
                 if is_binding && p.stage == .Fragment {
                     "if (!simd_is_helper_thread()) $body"
                 } else {
@@ -369,12 +422,46 @@ priv fn emit_buffer_op(
     }
 }
 
-priv fn emit_typed_op(m: MemoryOp, mut s: str, ty: str, fence: bool, cfg: EmitConfig) {
+priv fn emit_typed_op(
+    m: MemoryOp,
+    mut s: str,
+    scalar: Scalar,
+    fence: bool,
+    atomic: bool,
+    coherent: bool,
+    is_frag: bool,
+    cfg: EmitConfig,
+) {
+    let ty = scalar_msl(scalar)
     let n = mem_binding_name(m)
     match m.action {
         .Load { coord, .. } => s.push("const uint index = ${emit_bits(coord, false)}.x;\n")
         .Store { coord, .. } => s.push("const uint index = ${emit_bits(coord, false)}.x;\n")
+        .Atomic { coord, .. } => s.push("const uint index = ${emit_bits(coord, false)}.x;\n")
         _ => {}
+    }
+    if atomic && !(m.action is .BufferSize) {
+        let guard = typed_buffer_word_guard(scalar)
+        let hguard = if is_frag && (m.action is .Atomic { .. }) { "!simd_is_helper_thread() && " } else { "" }
+        let coh = if coherent { "coherent(device) " } else { "" }
+        if m.action is .Load { .. } {
+            s.push("result = uint4(0u, 0u, 0u, 1u);\n")
+        }
+        s.push("if (${hguard}$n && $n->data) {\n  const ulong meta = $n->meta;\n  if ($guard && ulong(index) * 4ul + 4ul <= ulong(uint(meta))) {\n    ${coh}device atomic_uint *pf_buf = reinterpret_cast<${coh}device atomic_uint *>($n->data);\n")
+        match m.action {
+            .Atomic { op, .. } => {
+                s.push("    ${atomic_uint_body(op, "pf_buf[index]", m.result.is_some())}\n")
+            }
+            .Load { .. } => {
+                s.push("    result = uint4(atomic_load_explicit(&pf_buf[index], memory_order_relaxed), 0u, 0u, 1u);\n")
+            }
+            .Store { .. } => {
+                s.push("    atomic_store_explicit(&pf_buf[index], value.x, memory_order_relaxed);\n")
+            }
+            _ => {}
+        }
+        s.push("  }\n}\n")
+        return
     }
     if cfg.compat_fast {
         s.push("const ulong meta = $n->meta;\nconst uint fmt = pf_format(meta);\nif (__builtin_expect(fmt == 0u, 1)) {\n  auto tex = ${n}_view->tex;\n  const uint first = uint(meta >> 32) & 255u;\n")
@@ -426,30 +513,104 @@ priv fn emit_typed_op(m: MemoryOp, mut s: str, ty: str, fence: bool, cfg: EmitCo
     s.push("  }\n}\n")
 }
 
+priv fn emit_texture_atomic(
+    m: MemoryOp,
+    mut s: str,
+    scalar: Scalar,
+    is_1d: bool,
+    is_3d: bool,
+    array: bool,
+    is_frag: bool,
+    op: AtomicOp,
+    coord: Operand,
+) {
+    s.push("  const uint4 addr = ${emit_bits(coord, false)};\n")
+    let (args, bound) = if is_1d {
+        ("uint2(addr.x, 0u)", "addr.x < tex.get_width()")
+    } else if is_3d {
+        ("addr.xyz", "addr.x < tex.get_width() && addr.y < tex.get_height() && addr.z < tex.get_depth()")
+    } else if array {
+        ("addr.xy, addr.z", "addr.x < tex.get_width() && addr.y < tex.get_height() && addr.z < tex.get_array_size()")
+    } else {
+        ("addr.xy", "addr.x < tex.get_width() && addr.y < tex.get_height()")
+    }
+    let hguard = if is_frag { "!simd_is_helper_thread() && " } else { "" }
+    let ty = scalar_msl(scalar)
+    s.push("  if (${hguard}$bound) {\n")
+    s.push("    const ${ty}4 pf_desired(as_type<$ty>(value.x), 0, 0, 1);\n")
+    let mismatch_minmax = ((op == .IMin || op == .IMax) && scalar == .Uint)
+        || ((op == .UMin || op == .UMax) && scalar == .Int)
+    if op == .CmpStore {
+        s.push("    ${ty}4 pf_old(as_type<$ty>(expected.x), 0, 0, 1);\n")
+        s.push("    bool pf_ok;\n")
+        s.push("    do { pf_ok = tex.atomic_compare_exchange_weak($args, &pf_old, pf_desired); } while (!pf_ok && as_type<uint>(pf_old.x) == expected.x);\n")
+        if m.result.is_some() { s.push("    result = uint4(as_type<uint>(pf_old.x));\n") }
+    } else if mismatch_minmax {
+        let f = if op == .IMin || op == .UMin { "min" } else { "max" }
+        let cmp_ty = if op == .IMin || op == .IMax { "int" } else { "uint" }
+        s.push("    ${ty}4 pf_old = tex.atomic_load($args);\n")
+        s.push("    ${ty}4 pf_next;\n")
+        s.push("    do { pf_next = ${ty}4(as_type<$ty>($f(as_type<$cmp_ty>(pf_old.x), as_type<$cmp_ty>(value.x))), 0, 0, 1); } while (!tex.atomic_compare_exchange_weak($args, &pf_old, pf_next));\n")
+        if m.result.is_some() { s.push("    result = uint4(as_type<uint>(pf_old.x));\n") }
+    } else {
+        let call: str = match op {
+            .Exch => "tex.atomic_exchange($args, pf_desired)"
+            .And => "tex.atomic_fetch_and($args, pf_desired)"
+            .Or => "tex.atomic_fetch_or($args, pf_desired)"
+            .Xor => "tex.atomic_fetch_xor($args, pf_desired)"
+            .Add => "tex.atomic_fetch_add($args, pf_desired)"
+            .IMin | .UMin => "tex.atomic_fetch_min($args, pf_desired)"
+            _ => "tex.atomic_fetch_max($args, pf_desired)"
+        }
+        if m.result.is_some() {
+            s.push("    result = uint4(as_type<uint>($call.x));\n")
+        } else {
+            s.push("    $call;\n")
+        }
+    }
+    s.push("  }\n")
+}
+
 priv fn emit_texture_op(
     m: MemoryOp,
     mut s: str,
-    ty: str,
+    scalar: Scalar,
     fence: bool,
     comparison: bool,
+    atomic: bool,
+    is_frag: bool,
     cfg: EmitConfig,
-) {
+) fails { DxbcLowerError } {
+    let ty = scalar_msl(scalar)
     let n = mem_binding_name(m)
-    let array = m.resource is .Texture2DArray(_)
-    let cube = m.resource is .TextureCube(_)
+    let is_1d = m.resource is .Texture1D(_)
+    let is_ms = m.resource is .Texture2DMS(_)
+    let is_3d = m.resource is .Texture3D(_)
+    let array = m.resource is .Texture2DArray(_) | .TextureCubeArray(_)
+    let cube = resource_is_cube(m.resource)
     let ox = m.offset[0]
     let oy = m.offset[1]
+    let oz = m.offset[2]
     let offset = "int2($ox, $oy)"
     if cfg.compat_fast {
         s.push("auto tex = ${n}_view->tex;\n")
     } else {
         s.push("if ($n && $n->id != 0ul) {\n  auto tex = ${n}_view->tex;\n")
     }
-    let zero_slice = if array || cube { ", 0u" } else { "" }
     let out_of_bounds = if comparison {
         "float4(0.0f)"
+    } else if atomic {
+        "${ty}4(0, 0, 0, 1)"
+    } else if is_3d {
+        "tex.read(uint3(tex.get_width(),0u,0u), 0u)"
+    } else if cube && array {
+        "tex.read(uint2(tex.get_width(),0u), 0u, 0u, 0u)"
+    } else if is_ms {
+        "tex.read(uint2(tex.get_width(),0u), 0u)"
+    } else if array || cube {
+        "tex.read(uint2(tex.get_width(),0u), 0u, 0u)"
     } else {
-        "tex.read(uint2(tex.get_width(),0u)$zero_slice, 0u)"
+        "tex.read(uint2(tex.get_width(),0u), 0u)"
     }
     // The legacy descriptor has no base-mip field. The native binding
     // contract requires the clamp in the view's mip number space.
@@ -459,40 +620,88 @@ priv fn emit_texture_op(
         "max(as_type<float>(uint($n->meta)), 0.0f)"
     }
     match m.action {
+        .Atomic { op, coord, .. } => {
+            emit_texture_atomic(m, mut s, scalar, is_1d, is_3d, array, is_frag, op, coord)
+        }
+        .LoadMs { coord, sample } => {
+            s.push("  const uint4 addr = ${emit_bits(coord, false)};\n  const uint2 xy = addr.xy + uint2($offset);\n  const uint pf_s = ${emit_bits(sample, false)}.x;\n")
+            if cfg.compat_fast {
+                s.push("  result = as_type<uint4>(tex.read(xy, pf_s));\n")
+            } else {
+                s.push("  if (xy.x < tex.get_width() && xy.y < tex.get_height() && pf_s < tex.get_num_samples()) {\n")
+                s.push("    result = as_type<uint4>(tex.read(xy, pf_s));\n")
+                s.push("  } else {\n    result = as_type<uint4>($out_of_bounds);\n  }\n")
+            }
+        }
+        .SampleInfo { uint_ret } => {
+            let cnt = if is_ms { "tex.get_num_samples()" } else { "1u" }
+            if uint_ret {
+                s.push("  result = uint4($cnt, 0u, 0u, 0u);\n")
+            } else {
+                s.push("  result = as_type<uint4>(float4(float($cnt), 0.0f, 0.0f, 0.0f));\n")
+            }
+        }
         .Load { coord, .. } | .Store { coord, .. } => {
             let is_store = m.action is .Store { .. }
             let srv = match m.target {
                 .Binding(k) => k.class == .Srv
                 .Shared(_) => false
             }
-            s.push("  const uint4 addr = ${emit_bits(coord, false)};\n  const uint2 xy = addr.xy + uint2($offset);\n")
+            if is_1d {
+                s.push("  const uint4 addr = ${emit_bits(coord, false)};\n  const uint2 xy = uint2(addr.x + uint($ox), 0u);\n")
+            } else if is_3d {
+                s.push("  const uint4 addr = ${emit_bits(coord, false)};\n  const uint3 xyz = addr.xyz + uint3($ox, $oy, $oz);\n")
+            } else {
+                s.push("  const uint4 addr = ${emit_bits(coord, false)};\n  const uint2 xy = addr.xy + uint2($offset);\n")
+            }
+            let pos = if is_3d { "xyz" } else { "xy" }
             let mip = if srv { "addr.w" } else { "0u" }
             let slice = if array { ", addr.z" } else { "" }
             if cfg.compat_fast {
-                if is_store {
-                    s.push("  tex.write(as_type<${ty}4>(value), xy$slice);\n")
+                if is_store && atomic {
+                    s.push("  tex.atomic_store(${ty}4(as_type<$ty>(value.x), 0, 0, 1), $pos$slice);\n")
+                } else if is_store {
+                    s.push("  tex.write(as_type<${ty}4>(value), $pos$slice);\n")
                     if fence {
                         s.push("  tex.fence();\n")
                     }
+                } else if atomic {
+                    s.push("  result = uint4(as_type<uint>(tex.atomic_load($pos$slice).x), 0u, 0u, 1u);\n")
+                } else if comparison {
+                    s.push("  result = as_type<uint4>(float4(tex.read($pos$slice, $mip), 0.0f, 0.0f, 1.0f));\n")
                 } else {
-                    s.push("  result = as_type<uint4>(tex.read(xy$slice, $mip));\n")
+                    s.push("  result = as_type<uint4>(tex.read($pos$slice, $mip));\n")
                 }
             } else {
-                let check = if array { " && addr.z < tex.get_array_size()" } else { "" }
+                let check = if is_3d {
+                    " && xyz.z < tex.get_depth($mip)"
+                } else if array {
+                    " && addr.z < tex.get_array_size()"
+                } else {
+                    ""
+                }
                 let mip_check = if srv {
                     s.push("  const float min_lod = $clamp;\n")
                     "addr.w < tex.get_num_mip_levels() && min_lod <= float(tex.get_num_mip_levels()-1u) && floor(min_lod) <= float(addr.w) && "
                 } else {
                     ""
                 }
-                s.push("  if (${mip_check}xy.x < tex.get_width($mip) && xy.y < tex.get_height($mip)$check) {\n")
-                if is_store {
-                    s.push("    tex.write(as_type<${ty}4>(value), xy$slice);\n")
+                s.push("  if (${mip_check}$pos.x < tex.get_width($mip) && $pos.y < tex.get_height($mip)$check) {\n")
+                if is_store && atomic {
+                    s.push("    tex.atomic_store(${ty}4(as_type<$ty>(value.x), 0, 0, 1), $pos$slice);\n")
+                } else if is_store {
+                    s.push("    tex.write(as_type<${ty}4>(value), $pos$slice);\n")
                     if fence {
                         s.push("    tex.fence();\n")
                     }
+                } else if atomic {
+                    s.push("    result = uint4(as_type<uint>(tex.atomic_load($pos$slice).x), 0u, 0u, 1u);\n")
+                    s.push("  } else {\n    result = as_type<uint4>($out_of_bounds);\n")
+                } else if comparison {
+                    s.push("    result = as_type<uint4>(float4(tex.read($pos$slice, $mip), 0.0f, 0.0f, 1.0f));\n")
+                    s.push("  } else {\n    result = as_type<uint4>($out_of_bounds);\n")
                 } else {
-                    s.push("    result = as_type<uint4>(tex.read(xy$slice, $mip));\n")
+                    s.push("    result = as_type<uint4>(tex.read($pos$slice, $mip));\n")
                     s.push("  } else {\n    result = as_type<uint4>($out_of_bounds);\n")
                 }
                 s.push("  }\n")
@@ -505,14 +714,26 @@ priv fn emit_texture_op(
             } else {
                 s.push("  if (${sam}_valid) {\n    auto state = ${sam}_view->state;\n    const float4 uv = ${emit_float(coord)};\n")
             }
-            let uv = if array {
+            let uv = if cube && array {
+                "uv.xyz, min(pf_ftou(rint(uv)).w, tex.get_array_size() - 1u)"
+            } else if array {
                 "uv.xy, min(pf_ftou(rint(uv)).z, tex.get_array_size() - 1u)"
-            } else if cube {
+            } else if cube || is_3d {
                 "uv.xyz"
+            } else if is_1d {
+                "float2(uv.x, 0.5f)"
             } else {
                 "uv.xy"
             }
-            let texel_offset = if cube { "" } else { ", $offset" }
+            let texel_offset = if cube {
+                ""
+            } else if is_3d {
+                ", int3($ox, $oy, $oz)"
+            } else if is_1d {
+                ", int2($ox, 0)"
+            } else {
+                ", $offset"
+            }
             let bias = if cfg.zero_bias_min_lod {
                 "0.0f"
             } else {
@@ -538,31 +759,48 @@ priv fn emit_texture_op(
                     }
                     "float4(tex.sample_compare(state, $uv, $r, $lod$texel_offset))"
                 }
-                .GatherCompare { reference, offset: programmable } => {
+                .GatherCompare { reference, offset: programmable, software_offset } => {
                     let r = "${emit_float(reference)}.x"
-                    let off = match programmable {
-                        .Some(v) => ", (int2((${emit_bits(v, false)}.xy & 63u) ^ 32u) - 32)"
-                        .None => texel_offset.clone()
+                    if software_offset && (programmable is .Some(v)) {
+                        let lyr = if array { ", min(pf_ftou(rint(uv)).z, tex.get_array_size() - 1u)" } else { "" }
+                        let gc = "pf_gather_coord(uv.xy, float2(tex.get_width(), tex.get_height()), ${emit_bits(v, false)}.xy)$lyr"
+                        "tex.gather_compare(state, $gc, $r, int2(0))"
+                    } else {
+                        let off = match programmable {
+                            .Some(v) => ", (int2((${emit_bits(v, false)}.xy & 63u) ^ 32u) - 32)"
+                            .None => texel_offset.clone()
+                        }
+                        "tex.gather_compare(state, $uv, $r$off)"
                     }
-                    "tex.gather_compare(state, $uv, $r$off)"
                 }
-                .Gather { channel, offset: programmable } => {
-                    // D3D sign extends the low six bits. Analysis proved both
-                    // components fit the narrower Metal range on every path.
-                    let off = match programmable {
-                        .Some(v) => ", (int2((${emit_bits(v, false)}.xy & 63u) ^ 32u) - 32)"
-                        .None => texel_offset.clone()
+                .Gather { channel, offset: programmable, software_offset } => {
+                    if comparison && channel != 0u8 {
+                        fail .Unsupported("comparison depth view only supports red-channel gather")
                     }
-                    "tex.gather(state, $uv$off, component::${lane_str(channel)})"
+                    let comp_arg = if comparison { "" } else { ", component::${lane_str(channel)}" }
+                    if software_offset && (programmable is .Some(v)) {
+                        let lyr = if array { ", min(pf_ftou(rint(uv)).z, tex.get_array_size() - 1u)" } else { "" }
+                        let gc = "pf_gather_coord(uv.xy, float2(tex.get_width(), tex.get_height()), ${emit_bits(v, false)}.xy)$lyr"
+                        "tex.gather(state, $gc, int2(0)$comp_arg)"
+                    } else {
+                        // D3D sign extends the low six bits. Analysis proved both
+                        // components fit the narrower Metal range on every path.
+                        let off = match programmable {
+                            .Some(v) => ", (int2((${emit_bits(v, false)}.xy & 63u) ^ 32u) - 32)"
+                            .None => texel_offset.clone()
+                        }
+                        "tex.gather(state, $uv$off$comp_arg)"
+                    }
                 }
                 .Level(lod_op) => {
-                    if cfg.zero_bias_min_lod {
+                    let raw = if cfg.zero_bias_min_lod {
                         "tex.sample(state, $uv, level(${emit_float(lod_op)}.x)$texel_offset)"
                     } else {
                         // D3D11 sections 7.18 and 22.4.18 apply sampler bias
                         // even when the instruction supplies an explicit LOD.
                         "tex.sample(state, $uv, level(max(${emit_float(lod_op)}.x + $bias, min_lod))$texel_offset)"
                     }
+                    if comparison { "float4($raw, 0.0f, 0.0f, 1.0f)" } else { raw }
                 }
                 .Implicit | .Bias(_) | .Grad { .. } => {
                     let lod: str = match mode {
@@ -571,43 +809,85 @@ priv fn emit_texture_op(
                         .Bias(v) if cfg.zero_bias_min_lod => "bias(${emit_float(v)}.x)"
                         .Bias(v) => "bias($bias + ${emit_float(v)}.x)"
                         .Grad { dx, dy } => {
-                            let (grad, sw) = if cube { ("gradientcube", "xyz") } else { ("gradient2d", "xy") }
-                            if cfg.zero_bias_min_lod {
-                                "$grad(${emit_float(dx)}.$sw, ${emit_float(dy)}.$sw)"
+                            if is_1d {
+                                let gx = "float2(${emit_float(dx)}.x, 0.0f)"
+                                let gy = "float2(${emit_float(dy)}.x, 0.0f)"
+                                if cfg.zero_bias_min_lod {
+                                    "gradient2d($gx, $gy)"
+                                } else {
+                                    "gradient2d($gx * exp2($bias), $gy * exp2($bias))"
+                                }
                             } else {
-                                "$grad(${emit_float(dx)}.$sw * exp2($bias), ${emit_float(dy)}.$sw * exp2($bias))"
+                                let (grad, sw) = if cube {
+                                    ("gradientcube", "xyz")
+                                } else if is_3d {
+                                    ("gradient3d", "xyz")
+                                } else {
+                                    ("gradient2d", "xy")
+                                }
+                                if cfg.zero_bias_min_lod {
+                                    "$grad(${emit_float(dx)}.$sw, ${emit_float(dy)}.$sw)"
+                                } else {
+                                    "$grad(${emit_float(dx)}.$sw * exp2($bias), ${emit_float(dy)}.$sw * exp2($bias))"
+                                }
                             }
                         }
                         _ => "bias(0.0f)"
                     }
-                    if cfg.zero_bias_min_lod {
+                    let raw = if cfg.zero_bias_min_lod {
                         "tex.sample(state, $uv, $lod$texel_offset)"
                     } else {
                         "tex.sample(state, $uv, $lod, min_lod_clamp(min_lod)$texel_offset)"
                     }
+                    if comparison { "float4($raw, 0.0f, 0.0f, 1.0f)" } else { raw }
                 }
             }
             if cfg.compat_fast {
                 s.push("    result = as_type<uint4>($call);\n")
             } else {
                 let is_ordinary = !(mode is .Gather { .. } | .Compare { .. } | .GatherCompare { .. })
-                if !cfg.compat && is_ordinary {
-                    emit_half_sample(mut s, n, sam, mode, cube, array, offset)
+                if !cfg.compat && is_ordinary && !comparison {
+                    emit_half_sample(mut s, n, sam, mode, m.resource, m.offset)
                 }
                 s.push("    if (min_lod <= float(tex.get_num_mip_levels()-1u)$extra) result = as_type<uint4>($call);\n")
                 s.push("    else result = as_type<uint4>($missing);\n  }\n")
             }
         }
         .TextureSize { mip, mode } => {
-            let count = if array { "tex.get_array_size()" } else { "0u" }
-            s.push("  const uint mip = ${emit_bits(mip, false)}.x;\n  result.w = tex.get_num_mip_levels();\n  result.z = $count;\n")
-            s.push("  if (mip < result.w) result.xy = uint2(tex.get_width(mip), tex.get_height(mip));\n")
-            if mode != 2u32 {
-                s.push("  float4 sizes = float4(result);\n")
-                if mode == 1u32 {
-                    s.push("  sizes.xy = 1.0f / sizes.xy;\n")
+            if is_ms {
+                s.push("  result = uint4(tex.get_width(), tex.get_height(), 0u, tex.get_num_samples());\n")
+                if mode != 2u32 {
+                    s.push("  float4 sizes = float4(result);\n")
+                    if mode == 1u32 { s.push("  sizes.xy = 1.0f / sizes.xy;\n") }
+                    s.push("  result = as_type<uint4>(sizes);\n")
                 }
-                s.push("  result = as_type<uint4>(sizes);\n")
+            } else if is_1d {
+                s.push("  const uint mip = ${emit_bits(mip, false)}.x;\n  result.w = tex.get_num_mip_levels();\n  result.z = 0u;\n")
+                s.push("  if (mip < result.w) result.x = tex.get_width(mip);\n")
+                if mode != 2u32 {
+                    s.push("  float4 sizes = float4(result);\n")
+                    if mode == 1u32 { s.push("  sizes.x = 1.0f / sizes.x;\n") }
+                    s.push("  result = as_type<uint4>(sizes);\n")
+                }
+            } else if is_3d {
+                s.push("  const uint mip = ${emit_bits(mip, false)}.x;\n  result.w = tex.get_num_mip_levels();\n")
+                s.push("  if (mip < result.w) result.xyz = uint3(tex.get_width(mip), tex.get_height(mip), tex.get_depth(mip));\n")
+                if mode != 2u32 {
+                    s.push("  float4 sizes = float4(result);\n")
+                    if mode == 1u32 { s.push("  sizes.xyz = 1.0f / sizes.xyz;\n") }
+                    s.push("  result = as_type<uint4>(sizes);\n")
+                }
+            } else {
+                let count = if array { "tex.get_array_size()" } else { "0u" }
+                s.push("  const uint mip = ${emit_bits(mip, false)}.x;\n  result.w = tex.get_num_mip_levels();\n  result.z = $count;\n")
+                s.push("  if (mip < result.w) result.xy = uint2(tex.get_width(mip), tex.get_height(mip));\n")
+                if mode != 2u32 {
+                    s.push("  float4 sizes = float4(result);\n")
+                    if mode == 1u32 {
+                        s.push("  sizes.xy = 1.0f / sizes.xy;\n")
+                    }
+                    s.push("  result = as_type<uint4>(sizes);\n")
+                }
             }
         }
         _ => {}

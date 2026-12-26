@@ -1,0 +1,250 @@
+// SPDX-License-Identifier: MIT OR Apache-2.0
+/// Wave 25 unit tests for `native_dxbc`: comparison sampler mode, typed
+/// dimensions (1D/2DMS/3D/CubeArray), `ldms`/`sampleinfo`, typed/texture
+/// atomics, mixed comparison+ordinary texture access, `globallycoherent`,
+/// `dcl_globalFlags` `0x10000`, `FLAG_PRECISE` on memory ops, GS relative `v#`,
+/// VS `SV_RenderTargetArrayIndex0`, and software-offset `gather4_po`/`gather4_po_c`.
+namespace native_dxbc
+
+priv fn dcl_uav_typed_words(dim: u32, ret_word: u32, reg: u32, extra_flags: u32) -> [u32; 4] {
+    [0x0400_009cu32 | (dim << 11) | extra_flags, 0x0011_e000u32, reg, ret_word]
+}
+
+priv fn make_cs_body(body: [u32]) -> Vec<u8> fails { dxbc_core.DxbcError } {
+    let w: Vec<u32> = []
+    push_words(mut w, body)
+    w.push(0x0100_003eu32)
+    make_shader(0x50050u32, [], [], w)?
+}
+
+test "dcl_sampler comparison mode 0x800 and mixed comparison texture access" {
+    let b: Vec<u32> = []
+    // dcl_sampler s0, mode_comparison (0x800); dcl_sampler s1, mode_default
+    push_inst(mut b, 90u32 | 0x800u32, [0x0010_6000u32, 0u32])
+    push_inst(mut b, 90u32, [0x0010_6000u32, 1u32])
+    push_words(mut b, dcl_tex_words(3u32, 0x5555u32, 0u32))
+    push_inst(mut b, 157u32, [0x0011_e000u32, 0u32])
+    push_inst(mut b, 104u32, [2u32])
+    push_inst(mut b, 155u32, [1u32, 1u32, 1u32])
+    // sample_c_lz r0.x, l(0.5, 0.5, 0, 0), t0.xxxx, s0, l(0.25)
+    push_inst(mut b, 71u32, [0x0010_0012u32, 0u32, 0x0000_4002u32, 0x3f00_0000u32, 0x3f00_0000u32, 0u32, 0u32, 0x0010_7006u32, 0u32, 0x0010_6000u32, 0u32, 0x0000_4001u32, 0x3e80_0000u32])
+    // sample_l r0.y, l(0.5, 0.5, 0, 0), t0.xxxx, s1, l(0.0)
+    push_inst(mut b, 72u32, [0x0010_0022u32, 0u32, 0x0000_4002u32, 0x3f00_0000u32, 0x3f00_0000u32, 0u32, 0u32, 0x0010_7006u32, 0u32, 0x0010_6000u32, 1u32, 0x0000_4001u32, 0u32])
+    // ld r0.z, l(0, 0, 0, 0), t0.xxxx
+    push_inst(mut b, 45u32, [0x0010_0042u32, 0u32, 0x0000_4002u32, 0u32, 0u32, 0u32, 0u32, 0x0010_7006u32, 0u32])
+    // gather4 r1.xyzw, l(0.5, 0.5, 0, 0), t0.xyzw, s1.x
+    push_inst(mut b, 109u32, [0x0010_00f2u32, 1u32, 0x0000_4002u32, 0x3f00_0000u32, 0x3f00_0000u32, 0u32, 0u32, 0x0010_7e46u32, 0u32, 0x0010_600au32, 1u32])
+    push_inst(mut b, 166u32, [0x0011_e0f2u32, 0u32, 0x0000_4001u32, 0u32, 0x0010_0e46u32, 0u32])
+    let t = run_strict(make_cs_body(b)?, .None)?
+    assert t.msl.contains("depth2d<float, access::sample>")
+    assert t.msl.contains("tex.sample_compare(")
+    assert t.msl.contains("float4(tex.sample(")
+    assert t.msl.contains("float4(tex.read(")
+    assert t.msl.contains("tex.gather(state, uv.xy, int2(0, 0))")
+    assert !t.msl.contains("pf_packed_filter(")
+    let saw_s0 = false
+    let saw_s1 = false
+    for r in t.bindings {
+        if r.class == .Sampler && r.register == 0u32 { saw_s0 = r.comparison }
+        if r.class == .Sampler && r.register == 1u32 { saw_s1 = !r.comparison }
+    }
+    assert saw_s0 && saw_s1
+
+    // gather4 channel .y on a comparison depth texture is rejected honestly.
+    let bg: Vec<u32> = []
+    push_words(mut bg, b)
+    push_inst(mut bg, 109u32, [0x0010_00f2u32, 1u32, 0x0000_4002u32, 0x3f00_0000u32, 0x3f00_0000u32, 0u32, 0u32, 0x0010_7e46u32, 0u32, 0x0010_601au32, 1u32])
+    let .Err(eg) = run_strict(make_cs_body(bg)?, .None) else { assert false; return }
+    assert eg.is_unsupported() && eg.message().contains("red-channel gather")
+
+    // mode_comparison sampler used with ordinary sample is rejected.
+    let bm: Vec<u32> = []
+    push_inst(mut bm, 90u32 | 0x800u32, [0x0010_6000u32, 0u32])
+    push_words(mut bm, dcl_tex_words(3u32, 0x5555u32, 0u32))
+    push_inst(mut bm, 104u32, [1u32])
+    push_inst(mut bm, 155u32, [1u32, 1u32, 1u32])
+    push_inst(mut bm, 72u32, [0x0010_00f2u32, 0u32, 0x0000_4002u32, 0u32, 0u32, 0u32, 0u32, 0x0010_7e46u32, 0u32, 0x0010_6000u32, 0u32, 0x0000_4001u32, 0u32])
+    let .Err(em) = run_strict(make_cs_body(bm)?, .None) else { assert false; return }
+    assert em.is_unsupported() && em.message().contains("sampler")
+
+    // mode_mono (0x1000) stays rejected.
+    let mono: Vec<u32> = []
+    push_inst(mut mono, 90u32 | 0x1000u32, [0x0010_6000u32, 0u32])
+    push_inst(mut mono, 155u32, [1u32, 1u32, 1u32])
+    let .Err(emono) = run_strict(make_cs_body(mono)?, .None) else { assert false; return }
+    assert emono.is_unsupported() && emono.message().contains("0x1000")
+}
+
+test "typed texture dimensions 1D, 2DMS, 3D, CubeArray and ldms/sampleinfo" {
+    let b: Vec<u32> = []
+    push_inst(mut b, 90u32, [0x0010_6000u32, 0u32])
+    push_inst(mut b, 90u32 | 0x800u32, [0x0010_6000u32, 1u32])
+    // t0: Texture1D<float>, t1: Texture2DMS<float, 4>, t2: Texture3D<float>, t3: TextureCubeArray<float>
+    push_words(mut b, dcl_tex_words(2u32, 0x5555u32, 0u32))
+    push_words(mut b, [0x0400_0058u32 | (4u32 << 11) | (4u32 << 16), 0x0010_7000u32, 1u32, 0x5555u32])
+    push_words(mut b, dcl_tex_words(5u32, 0x5555u32, 2u32))
+    push_words(mut b, dcl_tex_words(10u32, 0x5555u32, 3u32))
+    // u0: RWTexture3D<float>, u1: RWTexture1D<uint>
+    push_words(mut b, dcl_uav_typed_words(5u32, 0x5555u32, 0u32, 0u32))
+    push_words(mut b, dcl_uav_typed_words(2u32, 0x4444u32, 1u32, 0u32))
+    push_inst(mut b, 104u32, [2u32])
+    push_inst(mut b, 155u32, [1u32, 1u32, 1u32])
+    // sample_l on 1D, 3D (with 3D offset), CubeArray
+    push_inst(mut b, 72u32, [0x0010_00f2u32, 0u32, 0x0000_4002u32, 0x3f00_0000u32, 0u32, 0u32, 0u32, 0x0010_7e46u32, 0u32, 0x0010_6000u32, 0u32, 0x0000_4001u32, 0u32])
+    // ext offset (1, -1, 2): tag=1 | (1<<9) | (15<<13) | (2<<17) = 0x5e201
+    push_inst(mut b, 0x8000_0000u32 | 72u32, [0x0005_e201u32, 0x0010_00f2u32, 0u32, 0x0000_4002u32, 0u32, 0u32, 0u32, 0u32, 0x0010_7e46u32, 2u32, 0x0010_6000u32, 0u32, 0x0000_4001u32, 0u32])
+    push_inst(mut b, 72u32, [0x0010_00f2u32, 0u32, 0x0000_4002u32, 0u32, 0u32, 0u32, 0u32, 0x0010_7e46u32, 3u32, 0x0010_6000u32, 0u32, 0x0000_4001u32, 0u32])
+    push_inst(mut b, 71u32, [0x0010_0012u32, 0u32, 0x0000_4002u32, 0u32, 0u32, 0u32, 0u32, 0x0010_7006u32, 3u32, 0x0010_6000u32, 1u32, 0x0000_4001u32, 0u32])
+    // ldms r0.xyzw, l(0,0,0,0), t1.xyzw, l(1)
+    push_inst(mut b, 46u32, [0x0010_00f2u32, 0u32, 0x0000_4002u32, 0u32, 0u32, 0u32, 0u32, 0x0010_7e46u32, 1u32, 0x0000_4001u32, 1u32])
+    // sampleinfo_uint r1.x, t1.x; sampleinfo r1.y, t1.x
+    push_inst(mut b, 111u32 | 0x800u32, [0x0010_0012u32, 1u32, 0x0010_700au32, 1u32])
+    push_inst(mut b, 111u32, [0x0010_0022u32, 1u32, 0x0010_700au32, 1u32])
+    // resinfo_uint on 1D, 2DMS, 3D, CubeArray
+    push_inst(mut b, 61u32 | 0x1000u32, [0x0010_00f2u32, 0u32, 0x0000_4001u32, 0u32, 0x0010_7e46u32, 0u32])
+    push_inst(mut b, 61u32 | 0x1000u32, [0x0010_00f2u32, 0u32, 0x0000_4001u32, 0u32, 0x0010_7e46u32, 1u32])
+    push_inst(mut b, 61u32 | 0x1000u32, [0x0010_00f2u32, 0u32, 0x0000_4001u32, 0u32, 0x0010_7e46u32, 2u32])
+    push_inst(mut b, 61u32 | 0x1000u32, [0x0010_00f2u32, 0u32, 0x0000_4001u32, 0u32, 0x0010_7e46u32, 3u32])
+    // store_uav_typed u0 (3D) & u1 (1D)
+    push_inst(mut b, 164u32, [0x0011_e0f2u32, 0u32, 0x0000_4002u32, 0u32, 0u32, 0u32, 0u32, 0x0010_0e46u32, 0u32])
+    push_inst(mut b, 164u32, [0x0011_e0f2u32, 1u32, 0x0000_4002u32, 0u32, 0u32, 0u32, 0u32, 0x0010_0e46u32, 1u32])
+    let t = run_strict(make_cs_body(b)?, .None)?
+    // 1D lowers to height-1 texture2d matching d3d12-resources ABI.
+    assert t.msl.contains("texture2d<float, access::sample> tex;")
+    assert t.msl.contains("float2(uv.x, 0.5f)")
+    assert t.msl.contains("texture2d_ms<float, access::read> tex;")
+    assert t.msl.contains("tex.get_num_samples()")
+    assert t.msl.contains("texture3d<float, access::sample> tex;")
+    assert t.msl.contains("int3(1, -1, 2)")
+    assert t.msl.contains("tex.get_depth(mip)")
+    assert t.msl.contains("depthcube_array<float, access::sample> tex;")
+    assert t.msl.contains("min(pf_ftou(rint(uv)).w, tex.get_array_size() - 1u)")
+    assert t.msl.contains("texture3d<float, access::write> tex;")
+    assert t.msl.contains("texture2d<uint, access::write> tex;")
+
+    // Reject Texture2DMS UAV and TextureCubeArray UAV.
+    for bad_dim in [4u32, 10u32] {
+        let u: Vec<u32> = []
+        push_words(mut u, dcl_uav_typed_words(bad_dim, 0x5555u32, 0u32, 0u32))
+        push_inst(mut u, 155u32, [1u32, 1u32, 1u32])
+        let .Err(e) = run_strict(make_cs_body(u)?, .None) else { assert false; return }
+        assert !e.is_unsupported()
+    }
+    // Reject gather4 on Texture1D and Texture3D.
+    for gdim in [2u32, 5u32] {
+        let g: Vec<u32> = []
+        push_inst(mut g, 90u32, [0x0010_6000u32, 0u32])
+        push_words(mut g, dcl_tex_words(gdim, 0x5555u32, 0u32))
+        push_inst(mut g, 104u32, [1u32])
+        push_inst(mut g, 155u32, [1u32, 1u32, 1u32])
+        push_inst(mut g, 109u32, [0x0010_00f2u32, 0u32, 0x0000_4002u32, 0u32, 0u32, 0u32, 0u32, 0x0010_7e46u32, 0u32, 0x0010_600au32, 0u32])
+        let .Err(e) = run_strict(make_cs_body(g)?, .None) else { assert false; return }
+        assert !e.is_unsupported()
+    }
+}
+
+test "typed buffer and integer texture atomics plus signedness mismatch and float rejection" {
+    let b: Vec<u32> = []
+    push_words(mut b, dcl_uav_typed_words(1u32, 0x4444u32, 0u32, 0u32))
+    push_words(mut b, dcl_uav_typed_words(3u32, 0x4444u32, 1u32, 0u32))
+    push_words(mut b, dcl_uav_typed_words(8u32, 0x3333u32, 2u32, 0u32))
+    push_words(mut b, dcl_uav_typed_words(5u32, 0x4444u32, 3u32, 0x10000u32))
+    push_inst(mut b, 104u32, [1u32])
+    push_inst(mut b, 155u32, [1u32, 1u32, 1u32])
+    // imm_atomic_iadd (0xb4=180) on TypedBuffer<uint> u0
+    push_inst(mut b, 180u32, [0x0010_0012u32, 0u32, 0x0011_e000u32, 0u32, 0x0000_4001u32, 2u32, 0x0000_4001u32, 1u32])
+    // atomic_iadd (0xad=173), atomic_or (0xaa=170), atomic_and (0xa9=169), atomic_umax (0xb0=176)
+    push_inst(mut b, 173u32, [0x0011_e000u32, 1u32, 0x0000_4002u32, 0u32, 0u32, 0u32, 0u32, 0x0000_4001u32, 5u32])
+    push_inst(mut b, 170u32, [0x0011_e000u32, 1u32, 0x0000_4002u32, 0u32, 0u32, 0u32, 0u32, 0x0000_4001u32, 3u32])
+    push_inst(mut b, 169u32, [0x0011_e000u32, 1u32, 0x0000_4002u32, 0u32, 0u32, 0u32, 0u32, 0x0000_4001u32, 7u32])
+    push_inst(mut b, 176u32, [0x0011_e000u32, 1u32, 0x0000_4002u32, 0u32, 0u32, 0u32, 0u32, 0x0000_4001u32, 9u32])
+    // Mismatched signedness: atomic_umax (176) on int Texture2DArray u2 -> CAS loop.
+    push_inst(mut b, 176u32, [0x0011_e000u32, 2u32, 0x0000_4002u32, 0u32, 0u32, 1u32, 0u32, 0x0000_4001u32, 4u32])
+    // atomic_iadd (173) on globallycoherent Texture3D<uint> u3 + ld_uav_typed/store_uav_typed
+    push_inst(mut b, 173u32, [0x0011_e000u32, 3u32, 0x0000_4002u32, 0u32, 0u32, 0u32, 0u32, 0x0000_4001u32, 1u32])
+    push_inst(mut b, 163u32, [0x0010_00f2u32, 0u32, 0x0000_4002u32, 0u32, 0u32, 0u32, 0u32, 0x0011_ee46u32, 3u32])
+    push_inst(mut b, 164u32, [0x0011_e0f2u32, 3u32, 0x0000_4002u32, 0u32, 0u32, 0u32, 0u32, 0x0010_0e46u32, 0u32])
+    let t = run_strict(make_cs_body(b)?, .None)?
+    assert t.msl.contains("atomic_fetch_add_explicit(&pf_buf[index]")
+    assert t.msl.contains("tex.atomic_fetch_add(addr.xy, pf_desired)")
+    assert t.msl.contains("tex.atomic_fetch_or(addr.xy, pf_desired)")
+    assert t.msl.contains("tex.atomic_fetch_and(addr.xy, pf_desired)")
+    assert t.msl.contains("tex.atomic_fetch_max(addr.xy, pf_desired)")
+    assert t.msl.contains("tex.atomic_compare_exchange_weak(addr.xy, addr.z, &pf_old, pf_next)")
+    assert t.msl.contains("texture3d<uint, access::read_write, memory_coherence_device>")
+    assert t.msl.contains("tex.atomic_load(xyz)")
+    assert t.msl.contains("tex.atomic_store(")
+
+    // Reject float/unorm typed/texture atomics.
+    for bad_ret in [0x5555u32, 0x1111u32] {
+        let bf: Vec<u32> = []
+        push_words(mut bf, dcl_uav_typed_words(3u32, bad_ret, 0u32, 0u32))
+        push_inst(mut bf, 155u32, [1u32, 1u32, 1u32])
+        push_inst(mut bf, 173u32, [0x0011_e000u32, 0u32, 0x0000_4002u32, 0u32, 0u32, 0u32, 0u32, 0x0000_4001u32, 1u32])
+        let .Err(ef) = run_strict(make_cs_body(bf)?, .None) else { assert false; return }
+        assert ef.is_unsupported() && ef.message().contains("R32Sint or R32Uint")
+    }
+}
+
+test "global flags 0x10000, precise loads, glc structured UAV, GS relative v#, and VS RTAI" {
+    let b: Vec<u32> = []
+    push_inst(mut b, 106u32 | 0x10800u32, [])
+    // dcl_uav_structured_glc u0, 16
+    push_inst(mut b, 158u32 | 0x10000u32, [0x0011_e000u32, 0u32, 16u32])
+    push_inst(mut b, 104u32, [1u32])
+    push_inst(mut b, 155u32, [1u32, 1u32, 1u32])
+    // ld_structured with FLAG_PRECISE (0x380000 and 0x780000)
+    push_inst(mut b, 167u32 | 0x380000u32, [0x0010_00f2u32, 0u32, 0x0000_4001u32, 0u32, 0x0000_4001u32, 0u32, 0x0011_ee46u32, 0u32])
+    push_inst(mut b, 167u32 | 0x780000u32, [0x0010_00f2u32, 0u32, 0x0000_4001u32, 0u32, 0x0000_4001u32, 0u32, 0x0011_ee46u32, 0u32])
+    // D3D11.1 min16float operand extension (0x4001) + Neg modifier (0x4041) -> 32-bit add.
+    push_inst(mut b, 0u32, [0x8010_00f2u32, 0x4001u32, 0u32, 0x8010_0e46u32, 0x4041u32, 0u32, 0x0010_0e46u32, 0u32])
+    let t = run_strict(make_cs_body(b)?, .None)?
+    assert t.msl.contains("coherent(device) device uint *")
+    assert t.bindings[0].globally_coherent
+
+    // Reserved min-precision values (3, 6) and non-uniform bit (17) remain rejected.
+    for bad_ext in [0x0000_c001u32, 0x0001_8001u32, 0x0002_0001u32] {
+        let be: Vec<u32> = []
+        push_inst(mut be, 104u32, [1u32])
+        push_inst(mut be, 155u32, [1u32, 1u32, 1u32])
+        push_inst(mut be, 54u32, [0x8010_00f2u32, bad_ext, 0u32, 0x0000_4001u32, 0u32])
+        let .Err(ee) = run_strict(make_cs_body(be)?, .None) else { assert false; return }
+        assert ee.is_unsupported() && ee.message().contains("extended operand")
+    }
+
+    // GS relative v[r0.x][0] preserves r0.x across DCE and emits pf_xload.
+    let gb: Vec<u32> = []
+    push_inst(mut gb, 93u32 | (3u32 << 11), []) // triangle (3 verts)
+    push_inst(mut gb, 92u32 | (5u32 << 11), []) // trianglestrip
+    push_inst(mut gb, 94u32, [3u32])
+    push_inst(mut gb, 96u32, [0x0020_10f2u32, 3u32, 0u32, 1u32]) // dcl_input_siv v[3][0], position
+    push_inst(mut gb, 103u32, [0x0010_20f2u32, 0u32, 1u32]) // dcl_output_siv o0, position
+    push_inst(mut gb, 104u32, [1u32])
+    push_inst(mut gb, 54u32, [0x0010_0012u32, 0u32, 0x0000_4001u32, 1u32]) // mov r0.x, l(1)
+    // mov o0.xyzw, v[r0.x][0].xyzw (0x00a0_1e46: dims=2, kind=1, repr0=2 rel, repr1=0 imm)
+    push_inst(mut gb, 54u32, [0x0010_20f2u32, 0u32, 0x00a0_1e46u32, 0x0010_000au32, 0u32, 0u32])
+    push_inst(mut gb, 19u32, [])
+    push_inst(mut gb, 62u32, [])
+    let gs_bytes = make_shader(0x20050u32, [row_clip()], [row_clip()], gb)?
+    let gp = decode_register_program(CompileRequest.new(gs_bytes, .None, shader_types.CompileOptions.default()))?
+    let ge = gp.emit(EmitHooks { on_return: "return;", on_emit: "emit_v();" })?
+    assert ge.prelude.contains("pf_xload")
+    assert ge.body.contains("const uint pf_gs_verts = 3u;")
+    assert ge.body.contains("pf_xload(v0, pf_gs_verts, (0u + r0.x))")
+
+    // Vertex output SV_RenderTargetArrayIndex0 emits [[render_target_array_index]].
+    let vb: Vec<u32> = []
+    push_inst(mut vb, 103u32, [0x0010_20f2u32, 0u32, 1u32])
+    push_inst(mut vb, 102u32, [0x0010_2012u32, 1u32, 4u32])
+    push_inst(mut vb, 54u32, [0x0010_20f2u32, 0u32, 0x0000_4002u32, 0u32, 0u32, 0u32, 0x3f80_0000u32])
+    push_inst(mut vb, 54u32, [0x0010_2012u32, 1u32, 0x0000_4001u32, 2u32])
+    push_inst(mut vb, 62u32, [])
+    let vs_bytes = make_shader(
+        0x10050u32,
+        [],
+        [row_clip(), SigRow { name: "SV_RenderTargetArrayIndex", idx: 0u32, sys: 4u32, ty: 1u32, reg: 1u32, mask: 1u8, rw: 14u8 }],
+        vb,
+    )?
+    let tv = run_strict(vs_bytes, .None)?
+    assert tv.msl.contains("uint o1 [[render_target_array_index]];")
+}

@@ -38,6 +38,7 @@ priv enum Local {
     ConstantValue(u32, u32, u32)
     Input(u32)
     Vertex(u32, u32)
+    IndexedVertex(RegIndex, u32)
     PrimitiveId
     GsInstanceId
     OutputControlPointId
@@ -66,6 +67,7 @@ priv fn local_name(local: Local) -> str {
         }
         .Input(i) => "v$i"
         .Vertex(v, i) => "v${i}[$v]"
+        .IndexedVertex(_, _) => "v_unreachable"
         .PrimitiveId => "uint4(primitiveID)"
         .GsInstanceId => "uint4(gsInstanceID)"
         .OutputControlPointId => "uint4(pointID)"
@@ -216,8 +218,9 @@ priv fn reader_operand(mut r: WordReader, words: [u32]) -> Operand fails { DxbcL
     decode_operand(mut r, words, false)?
 }
 
-priv fn is_relative_allowed(kind: u32, dim: u32, sm51: bool) -> bool {
-    (kind == 2u32 && dim == 0u32)
+priv fn is_relative_allowed(kind: u32, dim: u32, dimensions: u32, sm51: bool) -> bool {
+    (kind == 1u32 && dim == 0u32 && dimensions == 2u32)
+        || (kind == 2u32 && dim == 0u32)
         || (kind == 3u32 && dim == 1u32)
         || (kind == 8u32 && dim == (if sm51 { 2u32 } else { 1u32 }))
         || (kind == 9u32 && dim == 0u32)
@@ -285,7 +288,14 @@ priv fn decode_operand(mut r: WordReader, words: [u32], nested: bool) -> Operand
         .None
     } else {
         let ext = reader_word(mut r, words)?
-        if (ext & (0xC0u32 ^ 0xFFFF_FFFFu32)) != 1u32 {
+        // D3D11.1 minimum-precision bits (14..16) are a lower bound; lowering at
+        // full 32-bit precision is conformant for 0/1/2/4/5 (reject reserved 3/6/7
+        // and bit 17 non-uniform / chained extensions).
+        let min_prec = (ext >> 14) & 7u32
+        if (ext & ((0xC0u32 | 0x1_C000u32) ^ 0xFFFF_FFFFu32)) != 1u32
+            || min_prec == 3u32
+            || min_prec > 5u32
+        {
             fail .Unsupported("extended operand ${fmt_hex_padded(ext.to_u64(), 8)} (modifier, precision or indexing)")
         }
         match (ext >> 6) & 3u32 {
@@ -327,7 +337,7 @@ priv fn decode_operand(mut r: WordReader, words: [u32], nested: bool) -> Operand
         let relative: Option<RelIndex> = if repr == 0u32 {
             .None
         } else {
-            if nested || !is_relative_allowed(kind, i, sm51) {
+            if nested || !is_relative_allowed(kind, i, dimensions, sm51) {
                 fail .Unsupported("relative addressing of register file $kind, index $i")
             }
             let rel = decode_operand(mut r, words, true)?
@@ -350,7 +360,10 @@ priv fn decode_operand(mut r: WordReader, words: [u32], nested: bool) -> Operand
     let slot = indices[0].base
     let reg: Reg = match kind {
         0u32 => .Local(.Temp(slot))
-        1u32 if dimensions == 2u32 => .Local(.Vertex(slot, indices[1].base))
+        1u32 if dimensions == 2u32 => match indices[0].relative {
+            .Some(_) => .Local(.IndexedVertex(indices[0], indices[1].base))
+            .None => .Local(.Vertex(slot, indices[1].base))
+        }
         1u32 => .Local(.Input(slot))
         2u32 => match indices[0].relative {
             .Some(ri) => .Local(.IndexedOutput(indices[0].base, ri.reg, ri.lane))

@@ -14,6 +14,7 @@ priv struct ResourceDecl {
     pub comparison: bool
     pub non_comparison: bool
     pub atomic: bool
+    pub globally_coherent: bool = false
 }
 
 @derive(Copy, Eq, Show)
@@ -112,6 +113,8 @@ priv struct Sm51Range {
     pub resource: Resource
     pub returns: Option<u32>
     pub counter: bool
+    pub comparison: bool = false
+    pub globally_coherent: bool = false
 }
 
 priv struct ProgramIr {
@@ -357,6 +360,7 @@ priv fn resolve_bindings(p: ProgramIr, root: Option<ResolvedRoot>) -> Vec<Bindin
             atomic: d.atomic
             filter_samplers: .None
             space: key.space
+            globally_coherent: d.globally_coherent
         })
     }
     out
@@ -429,9 +433,11 @@ priv fn is_decl_opcode(op: u32) -> bool {
 
 priv fn is_memory_opcode(op: u32) -> bool {
     op == 45u32
+        || op == 46u32
         || op == 61u32
         || (op >= 69u32 && op <= 74u32)
         || op == 109u32
+        || op == 111u32
         || op == 121u32
         || (op >= 126u32 && op <= 128u32)
         || (op >= 163u32 && op <= 189u32)
@@ -1014,8 +1020,8 @@ priv fn program_declare(
         p.indexable_temps.insert(slot, XTempDecl { count, comps })
     } else if op == 106u32 {
         // Conservatively keep instruction order and precision even if
-        // refactoring is permitted. Raw/structured enablement is a cap.
-        check_controls(flags, 0x800u32 | 0x2000u32 | 0x4000u32)?
+        // refactoring or minimum precision is declared.
+        check_controls(flags, 0x800u32 | 0x2000u32 | 0x4000u32 | 0x10000u32)?
         if p.globals {
             fail .Invalid("duplicate dcl_globalFlags")
         }
@@ -1073,7 +1079,7 @@ priv fn decode_resource_decl_body(
     cb_vectors: u32,
     mut r: WordReader,
     words: [u32],
-) -> (Resource, Option<u32>, bool) fails { DxbcLowerError } {
+) -> (Resource, Option<u32>, bool, bool, bool) fails { DxbcLowerError } {
     if op == 89u32 {
         check_controls(flags, 0x800u32)?
         if cb_vectors == 0u32 {
@@ -1082,34 +1088,28 @@ priv fn decode_resource_decl_body(
         if cb_vectors > 4096u32 {
             fail .Invalid("cb has $cb_vectors vectors")
         }
-        (Resource.ConstantBuffer { vectors: cb_vectors }, .None, false)
+        (Resource.ConstantBuffer { vectors: cb_vectors }, .None, false, false, false)
     } else if op == 90u32 {
-        check_controls(flags, 0u32)?
-        (Resource.Sampler, .None, false)
+        check_controls(flags, 0x800u32)?
+        (Resource.Sampler, .None, false, (flags & 0x800u32) != 0u32, false)
     } else if op == 88u32 || op == 156u32 {
-        check_controls(flags, 0xF800u32)?
+        let dim = (flags >> 11) & 0x1Fu32
+        check_controls(flags, typed_decl_allowed_flags(op, dim))?
         let raw = reader_word(mut r, words)?
-        let t = decode_return_scalar(raw)?
-        let dim = flags >> 11
-        let res: Resource = match dim {
-            1u32 => .TypedBuffer(t)
-            3u32 => .Texture2D(t)
-            6u32 if op == 88u32 => .TextureCube(t)
-            6u32 => fail .Invalid("a cube cannot be bound as a UAV")
-            8u32 => .Texture2DArray(t)
-            n => fail .Unsupported("typed resource dimension $n")
-        }
-        (res, .Some(raw), false)
+        let res = decode_typed_resource(op, dim, decode_return_scalar(raw)?)?
+        (res, .Some(raw), false, false, op == 156u32 && (flags & 0x10000u32) != 0u32)
     } else {
         // 157, 158, 161, 162
-        check_controls(flags, if op == 158u32 { 0x0080_0000u32 } else { 0u32 })?
+        let allow_glc = if op == 157u32 || op == 158u32 { 0x10000u32 } else { 0u32 }
+        check_controls(flags, allow_glc | (if op == 158u32 { 0x0080_0000u32 } else { 0u32 }))?
         let counter = op == 158u32 && (flags & 0x0080_0000u32) != 0u32
+        let coherent = (flags & allow_glc) != 0u32
         let res: Resource = if op == 158u32 || op == 162u32 {
             .StructuredBuffer { stride: validate_stride(reader_word(mut r, words)?)? }
         } else {
             .RawBuffer
         }
-        (res, .None, counter)
+        (res, .None, counter, false, coherent)
     }
 }
 
@@ -1132,7 +1132,7 @@ priv fn program_declare_resource(
         }
         let (id, lower, upper) = decode_sm51_decl_operand(mut r, words, file)?
         let cb_vectors = if op == 89u32 { reader_word(mut r, words)? } else { 0u32 }
-        let (resource, returns, counter) = decode_resource_decl_body(op, flags, cb_vectors, mut r, words)?
+        let (resource, returns, counter, comparison, globally_coherent) = decode_resource_decl_body(op, flags, cb_vectors, mut r, words)?
         let space = reader_word(mut r, words)?
         if lower == std.u32.MAX || lower > upper {
             fail .Invalid("invalid SM5.1 resource range [${lower}:${upper}]")
@@ -1153,7 +1153,7 @@ priv fn program_declare_resource(
         if overlap {
             fail .Invalid("overlapping SM5.1 ${class_debug(class)} range [${lower}:${upper}] in space $space")
         }
-        p.sm51_ranges.insert(id_key, Sm51Range { space, lower, upper, resource, returns, counter })
+        p.sm51_ranges.insert(id_key, Sm51Range { space, lower, upper, resource, returns, counter, comparison, globally_coherent })
         return
     }
     let a = reader_operand(mut r, words)?
@@ -1171,18 +1171,19 @@ priv fn program_declare_resource(
         }
         (ResourceKey { class: .Cbv, space: 0u32, register: slot }, idx.base)
     } else if op == 90u32 {
-        check_controls(flags, 0u32)?
+        check_controls(flags, 0x800u32)?
         (operand_handle(a, .Sampler)?, 0u32)
     } else if op == 88u32 || op == 156u32 {
-        check_controls(flags, 0xF800u32)?
+        check_controls(flags, typed_decl_allowed_flags(op, (flags >> 11) & 0x1Fu32))?
         let class: dxbc_core.DescriptorRangeType = if op == 88u32 { .Srv } else { .Uav }
         (operand_handle(a, class)?, 0u32)
     } else {
-        check_controls(flags, if op == 158u32 { 0x0080_0000u32 } else { 0u32 })?
+        let allow_glc = if op == 157u32 || op == 158u32 { 0x10000u32 } else { 0u32 }
+        check_controls(flags, allow_glc | (if op == 158u32 { 0x0080_0000u32 } else { 0u32 }))?
         let class: dxbc_core.DescriptorRangeType = if op <= 158u32 { .Uav } else { .Srv }
         (operand_handle(a, class)?, 0u32)
     }
-    let (resource, returns, counter) = decode_resource_decl_body(op, flags, cb_vectors, mut r, words)?
+    let (resource, returns, counter, comparison, globally_coherent) = decode_resource_decl_body(op, flags, cb_vectors, mut r, words)?
     if p.resources.contains(key) {
         fail .Invalid("duplicate declaration for ${binding_name(key)}")
     }
@@ -1194,9 +1195,10 @@ priv fn program_declare_resource(
             read: false
             write: false
             counter
-            comparison: false
+            comparison
             non_comparison: false
             atomic: false
+            globally_coherent
         },
     )
 }
@@ -1223,9 +1225,10 @@ priv fn program_resolve_sm51(
                 read: false
                 write: false
                 counter: rng.counter
-                comparison: false
+                comparison: rng.comparison
                 non_comparison: false
                 atomic: false
+                globally_coherent: rng.globally_coherent
             },
         )
     }
@@ -1263,6 +1266,11 @@ priv fn program_local(mut p: ProgramIr, raw_local: Local, mask: u8) fails { Dxbc
     let local: Local = match raw_local {
         .Vertex(vi, reg) if p.stage == .Geometry && vi < p.geometry.info.input_vertices => .Input(reg)
         .Vertex(_, _) => fail .Invalid("invalid primitive input ${std.text.show(raw_local)}")
+        .IndexedVertex(idx, reg) if p.stage == .Geometry => {
+            if idx.relative is .Some(ri) { program_index_reg(mut p, ri.reg, ri.lane)? }
+            .Input(reg)
+        }
+        .IndexedVertex(_, _) => fail .Invalid("invalid primitive input ${std.text.show(raw_local)}")
         .Input(_) if p.stage == .Geometry => fail .Invalid("invalid primitive input ${std.text.show(raw_local)}")
         _ => raw_local
     }
@@ -1427,6 +1435,7 @@ priv fn program_access_read(p: ProgramIr, key: ResourceKey) -> ResourceDecl fail
         comparison: d.comparison
         non_comparison: d.non_comparison
         atomic: d.atomic
+        globally_coherent: d.globally_coherent
     }
 }
 

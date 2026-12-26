@@ -1285,7 +1285,7 @@ priv fn lower_image_op(
         if is_subpass && op != spirv_decode.Op.IMAGE_READ {
             fail err_unsupported(op, "SubpassData input attachments only support OpImageRead")
         }
-        let (coord_e, layer_opt): (str, Option<str>) = if is_subpass {
+        let (base_coord_e, layer_opt): (str, Option<str>) = if is_subpass {
             let ce = val_expr(m, ctx, fs, w[4], op)?
             let total_n = vec_count_of(m, val_type_of(m, w[4], op)?)?
             let rel_raw = if total_n == 2u32 { ce.clone() } else { "$ce.xy" }
@@ -1304,8 +1304,15 @@ priv fn lower_image_op(
         let mask = if w.len() > 5 { w[5] } else { 0u32 }
         let pos: u64 = 6
         let lod_opt: Option<str> = .None
+        let off_opt: Option<str> = .None
         let sample_opt: Option<str> = .None
-        let allowed = spirv_decode.ImageOperands.LOD | spirv_decode.ImageOperands.SAMPLE
+        let allowed = if op == spirv_decode.Op.IMAGE_FETCH {
+            spirv_decode.ImageOperands.LOD
+                | spirv_decode.ImageOperands.CONST_OFFSET
+                | spirv_decode.ImageOperands.SAMPLE
+        } else {
+            spirv_decode.ImageOperands.LOD | spirv_decode.ImageOperands.SAMPLE
+        }
         if (mask & ~allowed) != 0u32 {
             fail err_unsupported(op, "unsupported ImageOperands mask $mask in op $op")
         }
@@ -1314,10 +1321,44 @@ priv fn lower_image_op(
             lod_opt = .Some(val_expr(m, ctx, fs, w[pos], op)?)
             pos += 1
         }
+        if (mask & spirv_decode.ImageOperands.CONST_OFFSET) != 0u32 {
+            req_min(w, pos + 1, op)?
+            if dim == spirv_decode.Dim.CUBE || dim == spirv_decode.Dim.BUFFER {
+                fail err_unsupported(op, "ConstOffset is not supported on Cube or Buffer images in op $op")
+            }
+            let off_id = check_id(m.bound, w[pos], op)?
+            if map_get_u64(m.const_idx, off_id).is_none() {
+                fail err_invalid("ConstOffset operand %$off_id must be a constant in op $op")
+            }
+            let off_ty = val_type_of(m, off_id, op)?
+            if int_shape(m, off_ty)?.is_none() {
+                fail err_invalid("ConstOffset operand %$off_id must have integer type in op $op")
+            }
+            let base_n = coord_dim_count(dim)?
+            if vec_count_of(m, off_ty)? != base_n {
+                fail err_invalid("ConstOffset operand %$off_id width mismatch in op $op")
+            }
+            off_opt = .Some(val_expr(m, ctx, fs, off_id, op)?)
+            pos += 1
+        }
         if (mask & spirv_decode.ImageOperands.SAMPLE) != 0u32 {
             req_min(w, pos + 1, op)?
             sample_opt = .Some(val_expr(m, ctx, fs, w[pos], op)?)
             pos += 1
+        }
+        if w.len() > 5 && pos != w.len() {
+            fail err_invalid("unexpected trailing ImageOperands in op $op")
+        }
+        if lod_opt.is_some() && sample_opt.is_some() {
+            fail err_invalid("Lod and Sample ImageOperands cannot be combined in op $op")
+        }
+        let coord_e: str = if off_opt is .Some(off_e) {
+            let base_n = coord_dim_count(dim)?
+            let ity = if base_n == 1u32 { "int" } else { "int$base_n" }
+            let uty = if base_n == 1u32 { "uint" } else { "uint$base_n" }
+            "$uty($ity($base_coord_e) + $ity($off_e))"
+        } else {
+            base_coord_e
         }
         let call = "$img_e.read($coord_e"
         if layer_opt is .Some(l) { call.push(", $l") }

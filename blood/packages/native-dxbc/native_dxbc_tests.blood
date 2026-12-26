@@ -612,11 +612,14 @@ test "cube and array views keep distinct bindings" {
         }
     }
     assert ok_cube && ok_arr
-    // Cube array (dimension 10) is rejected before emission even in Strict mode.
+    // Cube array (dimension 10) lowers cleanly; unsupported Texture1DArray (dimension 7) stays rejected.
     let ca_b = sample_ps(10u32)?
-    let .Err(e_ca) = run_strict(ca_b, .Some(rs)) else { assert false; return }
-    assert e_ca.is_unsupported()
-    assert e_ca.message().contains("dimension 10")
+    let t_ca = translate_with_profile(CompileRequest.new(ca_b, .Some(rs.clone()), shader_types.CompileOptions.default()), .Strict, false)?
+    assert t_ca.msl.contains("texturecube_array<float, access::sample>")
+    let bad_b = sample_ps(7u32)?
+    let .Err(e_bad) = run_strict(bad_b, .Some(rs)) else { assert false; return }
+    assert e_bad.is_unsupported()
+    assert e_bad.message().contains("dimension 7")
 }
 
 test "root padding static order and embedded root signature" {
@@ -1042,9 +1045,9 @@ test "gather4_po offsets require proof for both lanes" {
         gather_cs(0u32, 1u32, load_ins)?,
     ]
     for bytes in bad_cases {
-        let .Err(e) = run_strict(bytes, .Some(rs.clone())) else { assert false; return }
-        assert e.is_unsupported()
-        assert e.message().contains("gather4_po")
+        let t = translate(CompileRequest.new(bytes, .Some(rs.clone()), shader_types.CompileOptions.default()))?
+        assert t.optimizations.proven_gather_offsets == 0
+        assert t.msl.contains("pf_gather_coord(") && t.msl.contains(", int2(0), component::")
     }
 }
 

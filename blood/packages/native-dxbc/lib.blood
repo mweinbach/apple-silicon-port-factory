@@ -31,9 +31,13 @@ pub enum Resource {
     RawBuffer
     StructuredBuffer { stride: u32 }
     TypedBuffer(Scalar)
+    Texture1D(Scalar)
     Texture2D(Scalar)
     Texture2DArray(Scalar)
+    Texture2DMS(Scalar)
+    Texture3D(Scalar)
     TextureCube(Scalar)
+    TextureCubeArray(Scalar)
     Sampler
 }
 
@@ -64,12 +68,14 @@ pub struct Binding {
     pub counter: bool
     /// Sampler or float SRV used for depth comparison sampling/gather.
     pub comparison: bool
-    /// Raw or structured UAV accessed by interlocked atomic instructions.
+    /// Raw, structured, typed buffer, or integer texture UAV accessed by interlocked atomics.
     pub atomic: bool
     /// s0..s15 used for ordinary samples of this float SRV. `.Some(0)`
     /// proves loads, queries or gathers only.
     pub filter_samplers: Option<u16>
     pub space: u32 = 0u32
+    /// Typed UAV declared with `D3D11_SB_GLOBALLY_COHERENT_ACCESS`.
+    pub globally_coherent: bool = false
 }
 
 /// Only `Unsupported` permits a caller to try a compatibility compiler or
@@ -388,7 +394,7 @@ priv fn decode_request(
         .None => embedded
     }
     let bindings = resolve_bindings(prog, effective_root)?
-    prog.optimizations = run_optimize(mut prog)?
+    prog.optimizations = run_optimize(mut prog)
     link_samples(prog, mut bindings)?
     (prog, bindings)
 }

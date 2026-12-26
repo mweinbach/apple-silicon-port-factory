@@ -34,7 +34,12 @@ priv fn binding_is_float_image(b: Binding) -> bool {
         && b.read
         && !b.write
         && !b.comparison
-        && (b.resource is .Texture2D(.Float) | .Texture2DArray(.Float) | .TextureCube(.Float))
+        && (b.resource is .Texture1D(.Float)
+            | .Texture2D(.Float)
+            | .Texture2DArray(.Float)
+            | .Texture3D(.Float)
+            | .TextureCube(.Float)
+            | .TextureCubeArray(.Float))
 }
 
 priv fn binding_reflect(b: Binding) -> shader_types.ResourceLocation {
@@ -59,10 +64,13 @@ priv fn binding_reflect(b: Binding) -> shader_types.ResourceLocation {
     }
 }
 
-priv fn collect_sample_masks(code: [Step], mut masks: Map<ResourceKey, u16>) fails { DxbcLowerError } {
+priv fn collect_sample_masks(prog: ProgramIr, code: [Step], mut masks: Map<ResourceKey, u16>) fails { DxbcLowerError } {
     for step in code {
         if step.op is .Memory(m) {
             if m.target is .Binding(image) {
+                if prog.resources.get_view(image) is .Some(d) && d.comparison {
+                    continue
+                }
                 if m.action is .Sample { sampler, mode, .. } {
                     let is_ordinary = !(mode is .Gather { .. } | .Compare { .. } | .GatherCompare { .. })
                     if is_ordinary {
@@ -92,9 +100,9 @@ priv fn link_samples(prog: ProgramIr, mut rows: Vec<Binding>) fails { DxbcLowerE
         return
     }
     let masks: Map<ResourceKey, u16> = Map.new()
-    collect_sample_masks(prog.code, mut masks)?
+    collect_sample_masks(prog, prog.code, mut masks)?
     for i in 0u64..prog.phases.len() {
-        collect_sample_masks(prog.phases[i].code, mut masks)?
+        collect_sample_masks(prog, prog.phases[i].code, mut masks)?
     }
     for i in 0u64..rows.len() {
         if binding_is_float_image(rows[i]) {

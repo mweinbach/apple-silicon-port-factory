@@ -1,0 +1,196 @@
+// SPDX-License-Identifier: MIT OR Apache-2.0
+/// Wave 25 unit tests for `OpImageFetch` (op 95) `ConstOffset` and
+/// `LOD | ConstOffset` (`mask = 0x0A`) lowering in `spirv_msl`.
+namespace spirv_msl
+
+priv struct FetchSpv {
+    words: Vec<u32>
+}
+
+priv fn FetchSpv.new(version: u32) -> FetchSpv {
+    FetchSpv { words: [spirv_decode.SPIRV_MAGIC_LE, version, 0x0008_0001u32, 1u32, 0u32] }
+}
+
+priv fn FetchSpv.id(mut b: FetchSpv) -> u32 {
+    let next = b.words[3]
+    b.words[3] = next + 1u32
+    next
+}
+
+priv fn FetchSpv.inst(mut b: FetchSpv, op: u32, operands: [u32]) {
+    let wc = (operands.len() + 1).to_u16()
+    b.words.push(spirv_decode.Op.word(wc, op))
+    for i in 0u64..operands.len() { b.words.push(operands[i]) }
+}
+
+priv fn FetchSpv.inst_str(mut b: FetchSpv, op: u32, prefix: [u32], text: str, suffix: [u32]) {
+    let bytes: [u8] = text
+    let str_words = (bytes.len() / 4) + 1
+    let wc = (1 + prefix.len() + str_words + suffix.len()).to_u16()
+    b.words.push(spirv_decode.Op.word(wc, op))
+    for i in 0u64..prefix.len() { b.words.push(prefix[i]) }
+    for wi in 0u64..str_words {
+        let base = wi * 4
+        let b0: u32 = if base < bytes.len() { bytes[base].to_u32() } else { 0u32 }
+        let b1: u32 = if base + 1 < bytes.len() { bytes[base + 1].to_u32() } else { 0u32 }
+        let b2: u32 = if base + 2 < bytes.len() { bytes[base + 2].to_u32() } else { 0u32 }
+        let b3: u32 = if base + 3 < bytes.len() { bytes[base + 3].to_u32() } else { 0u32 }
+        b.words.push(b0 | (b1 << 8) | (b2 << 16) | (b3 << 24))
+    }
+    for i in 0u64..suffix.len() { b.words.push(suffix[i]) }
+}
+
+priv fn FetchSpv.finish(move b: FetchSpv) -> Vec<u32> {
+    b.words
+}
+
+priv fn build_image_fetch_spv(
+    dim: u32,
+    arrayed: bool,
+    ms: bool,
+    coord_comps: u32,
+    off_comps: u32,
+    mask: u32,
+    op: u32,
+) -> Vec<u32> {
+    let b = FetchSpv.new(0x0001_0300u32)
+    let id_void = b.id()
+    let id_fn_ty = b.id()
+    let id_f32 = b.id()
+    let id_i32 = b.id()
+    let id_v4f = b.id()
+    let id_vcoord = if coord_comps == 1u32 { id_i32 } else { b.id() }
+    let id_voff = if off_comps == 1u32 { id_i32 } else { b.id() }
+    let id_img_ty = b.id()
+    let id_pimg = b.id()
+    let id_var_img = b.id()
+    let id_c0 = b.id()
+    let id_c1 = b.id()
+    let id_cm1 = b.id()
+    let id_coord = b.id()
+    let id_off = b.id()
+    let id_main = b.id()
+    let id_entry = b.id()
+    let id_img = b.id()
+    let id_res = b.id()
+
+    b.inst(spirv_decode.Op.CAPABILITY, [spirv_decode.Capability.SHADER])
+    b.inst(spirv_decode.Op.MEMORY_MODEL, [spirv_decode.AddressingModel.LOGICAL, spirv_decode.MemoryModel.GLSL450])
+    b.inst_str(spirv_decode.Op.ENTRY_POINT, [spirv_decode.ExecutionModel.GL_COMPUTE, id_main], "main", [])
+    b.inst(spirv_decode.Op.EXECUTION_MODE, [id_main, spirv_decode.ExecutionMode.LOCAL_SIZE, 1u32, 1u32, 1u32])
+    b.inst(spirv_decode.Op.DECORATE, [id_var_img, spirv_decode.Decoration.DESCRIPTOR_SET, 0u32])
+    b.inst(spirv_decode.Op.DECORATE, [id_var_img, spirv_decode.Decoration.BINDING, 0u32])
+
+    b.inst(spirv_decode.Op.TYPE_VOID, [id_void])
+    b.inst(spirv_decode.Op.TYPE_FUNCTION, [id_fn_ty, id_void])
+    b.inst(spirv_decode.Op.TYPE_FLOAT, [id_f32, 32u32])
+    b.inst(spirv_decode.Op.TYPE_INT, [id_i32, 32u32, 1u32])
+    b.inst(spirv_decode.Op.TYPE_VECTOR, [id_v4f, id_f32, 4u32])
+    if coord_comps > 1u32 {
+        b.inst(spirv_decode.Op.TYPE_VECTOR, [id_vcoord, id_i32, coord_comps])
+    }
+    if off_comps > 1u32 {
+        b.inst(spirv_decode.Op.TYPE_VECTOR, [id_voff, id_i32, off_comps])
+    }
+    b.inst(
+        spirv_decode.Op.TYPE_IMAGE,
+        [id_img_ty, id_f32, dim, 0u32, if arrayed { 1u32 } else { 0u32 }, if ms { 1u32 } else { 0u32 }, 1u32, 0u32],
+    )
+    b.inst(spirv_decode.Op.TYPE_POINTER, [id_pimg, spirv_decode.StorageClass.UNIFORM_CONSTANT, id_img_ty])
+    b.inst(spirv_decode.Op.VARIABLE, [id_pimg, id_var_img, spirv_decode.StorageClass.UNIFORM_CONSTANT])
+
+    b.inst(spirv_decode.Op.CONSTANT, [id_i32, id_c0, 0u32])
+    b.inst(spirv_decode.Op.CONSTANT, [id_i32, id_c1, 1u32])
+    b.inst(spirv_decode.Op.CONSTANT, [id_i32, id_cm1, 0xFFFF_FFFFu32])
+    if coord_comps == 1u32 {
+        b.inst(spirv_decode.Op.CONSTANT, [id_i32, id_coord, 2u32])
+    } else {
+        let cc: Vec<u32> = [id_vcoord, id_coord]
+        for _ in 0u32..coord_comps { cc.push(id_c1) }
+        b.inst(spirv_decode.Op.CONSTANT_COMPOSITE, cc)
+    }
+    if off_comps == 1u32 {
+        b.inst(spirv_decode.Op.CONSTANT, [id_i32, id_off, 0xFFFF_FFFFu32])
+    } else {
+        let oc: Vec<u32> = [id_voff, id_off, id_c1, id_cm1]
+        for _ in 2u32..off_comps { oc.push(id_c0) }
+        b.inst(spirv_decode.Op.CONSTANT_COMPOSITE, oc)
+    }
+
+    b.inst(spirv_decode.Op.FUNCTION, [id_void, id_main, 0u32, id_fn_ty])
+    b.inst(spirv_decode.Op.LABEL, [id_entry])
+    b.inst(spirv_decode.Op.LOAD, [id_img_ty, id_img, id_var_img])
+    let args: Vec<u32> = [id_v4f, id_res, id_img, id_coord, mask]
+    if (mask & spirv_decode.ImageOperands.LOD) != 0u32 {
+        args.push(id_c0)
+    }
+    if (mask & spirv_decode.ImageOperands.CONST_OFFSET) != 0u32 {
+        args.push(id_off)
+    }
+    if (mask & spirv_decode.ImageOperands.SAMPLE) != 0u32 {
+        args.push(id_c0)
+    }
+    b.inst(op, args)
+    b.inst(spirv_decode.Op.RETURN, [])
+    b.inst(spirv_decode.Op.FUNCTION_END, [])
+    b.finish()
+}
+
+test "OpImageFetch lowers LOD|ConstOffset, ConstOffset, and Sample|ConstOffset" {
+    let opts = TranslateOptions.default()
+    let m_lod_off = spirv_decode.ImageOperands.LOD | spirv_decode.ImageOperands.CONST_OFFSET
+    assert m_lod_off == 10u32
+
+    // 2D with mask 10 (LOD | ConstOffset)
+    let w2 = build_image_fetch_spv(spirv_decode.Dim.DIM_2D, false, false, 2u32, 2u32, m_lod_off, spirv_decode.Op.IMAGE_FETCH)
+    let t2 = translate(w2, opts)?
+    assert t2.msl.contains(".read(uint2(int2(") && t2.msl.contains("int2(1, -1)))") && t2.msl.contains(", uint(0))")
+
+    // 2DArray with mask 10 (keeps integer layer as uint, not rint!)
+    let w2a = build_image_fetch_spv(spirv_decode.Dim.DIM_2D, true, false, 3u32, 2u32, m_lod_off, spirv_decode.Op.IMAGE_FETCH)
+    let t2a = translate(w2a, opts)?
+    assert t2a.msl.contains(".read(uint2(int2(") && !t2a.msl.contains("rint(")
+
+    // 3D with mask 10
+    let w3 = build_image_fetch_spv(spirv_decode.Dim.DIM_3D, false, false, 3u32, 3u32, m_lod_off, spirv_decode.Op.IMAGE_FETCH)
+    let t3 = translate(w3, opts)?
+    assert t3.msl.contains(".read(uint3(int3(")
+
+    // 1D with ConstOffset alone (mask 8)
+    let w1 = build_image_fetch_spv(spirv_decode.Dim.DIM_1D, false, false, 1u32, 1u32, spirv_decode.ImageOperands.CONST_OFFSET, spirv_decode.Op.IMAGE_FETCH)
+    let t1 = translate(w1, opts)?
+    assert t1.msl.contains(".read(uint(int(")
+
+    // 2DMS with Sample | ConstOffset
+    let wms = build_image_fetch_spv(
+        spirv_decode.Dim.DIM_2D,
+        false,
+        true,
+        2u32,
+        2u32,
+        spirv_decode.ImageOperands.SAMPLE | spirv_decode.ImageOperands.CONST_OFFSET,
+        spirv_decode.Op.IMAGE_FETCH,
+    )
+    let tms = translate(wms, opts)?
+    assert tms.msl.contains(".read(uint2(int2(")
+
+    // Reject wrong-width ConstOffset, Cube ConstOffset, Buffer ConstOffset, LOD|Sample, and OpImageRead ConstOffset.
+    let bad_w = build_image_fetch_spv(spirv_decode.Dim.DIM_2D, false, false, 2u32, 3u32, m_lod_off, spirv_decode.Op.IMAGE_FETCH)
+    assert (try translate(bad_w, opts)).is_err()
+    let bad_cube = build_image_fetch_spv(spirv_decode.Dim.CUBE, false, false, 3u32, 3u32, m_lod_off, spirv_decode.Op.IMAGE_FETCH)
+    assert (try translate(bad_cube, opts)).is_err()
+    let bad_buf = build_image_fetch_spv(spirv_decode.Dim.BUFFER, false, false, 1u32, 1u32, spirv_decode.ImageOperands.CONST_OFFSET, spirv_decode.Op.IMAGE_FETCH)
+    assert (try translate(bad_buf, opts)).is_err()
+    let bad_read = build_image_fetch_spv(spirv_decode.Dim.DIM_2D, false, false, 2u32, 2u32, spirv_decode.ImageOperands.CONST_OFFSET, spirv_decode.Op.IMAGE_READ)
+    assert (try translate(bad_read, opts)).is_err()
+    let bad_ls = build_image_fetch_spv(
+        spirv_decode.Dim.DIM_2D,
+        false,
+        false,
+        2u32,
+        2u32,
+        spirv_decode.ImageOperands.LOD | spirv_decode.ImageOperands.SAMPLE,
+        spirv_decode.Op.IMAGE_FETCH,
+    )
+    assert (try translate(bad_ls, opts)).is_err()
+}

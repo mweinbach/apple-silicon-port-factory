@@ -171,11 +171,15 @@ priv fn args_has_constant(args: [Operand; 4], arg_count: u8) -> bool {
     false
 }
 
-priv fn run_optimize(mut p: ProgramIr) -> Optimizations fails { DxbcLowerError } {
+priv fn run_optimize_phase(mut phase: HullPhase) -> Optimizations {
+    run_optimize_block(mut phase.code, mut phase.locals)
+}
+
+priv fn run_optimize(mut p: ProgramIr) -> Optimizations {
     if p.stage == .Hull {
         let total = Optimizations.zero()
-        for i in 0u64..p.phases.len() {
-            let s = run_optimize_block(mut p.phases[i].code, mut p.phases[i].locals)?
+        for phase in mut p.phases {
+            let s = run_optimize_phase(mut phase)
             total.folded_instructions += s.folded_instructions
             total.removed_instructions += s.removed_instructions
             total.reused_constant_loads += s.reused_constant_loads
@@ -183,7 +187,7 @@ priv fn run_optimize(mut p: ProgramIr) -> Optimizations fails { DxbcLowerError }
         }
         return total
     }
-    run_optimize_block(mut p.code, mut p.locals)?
+    run_optimize_block(mut p.code, mut p.locals)
 }
 
 priv fn clear_dead_lane(mut dead: Map<u32, u8>, reg: u32, lane: u8) {
@@ -194,7 +198,7 @@ priv fn clear_dead_lane(mut dead: Map<u32, u8>, reg: u32, lane: u8) {
 priv fn run_optimize_block(
     mut code: Vec<Step>,
     mut locals: Map<Local, u8>,
-) -> Optimizations fails { DxbcLowerError } {
+) -> Optimizations {
     let stats = Optimizations.zero()
     let facts: Map<u32, [ValFact; 4]> = Map.new()
     for si in 0u64..code.len() {
@@ -239,26 +243,35 @@ priv fn run_optimize_block(
                 }
             }
             .Memory(m) => {
-                if m.action is .Sample { mode, .. } {
+                if m.action is .Sample { coord, sampler, mode } {
                     let offset_opt: Option<Operand> = match mode {
                         .Gather { offset, .. } => offset
                         .GatherCompare { offset, .. } => offset
                         _ => .None
                     }
                     if offset_opt is .Some(offset) {
-                        for lane in 0u8..2u8 {
-                            let v = facts_read(facts, offset, lane)
-                            if !val_fact_fits_gather(v) {
-                                fail error_at(
-                                    .Unsupported(
-                                        "gather4_po offset lane $lane is not proven in Metal range [-8,7] (${std.text.show(v)})",
-                                    ),
-                                    step_word,
-                                    step_opcode,
-                                )
+                        let proven = val_fact_fits_gather(facts_read(facts, offset, 0u8))
+                            && val_fact_fits_gather(facts_read(facts, offset, 1u8))
+                        if proven {
+                            stats.proven_gather_offsets += 1
+                        } else {
+                            let new_mode: SampleMode = match mode {
+                                .Gather { channel, offset: off, .. } => .Gather { channel, offset: off, software_offset: true }
+                                .GatherCompare { reference, offset: off, .. } => .GatherCompare { reference, offset: off, software_offset: true }
+                                _ => mode
+                            }
+                            code[si] = Step {
+                                word: step_word
+                                opcode: step_opcode
+                                op: .Memory(MemoryOp {
+                                    target: m.target
+                                    resource: m.resource
+                                    offset: m.offset
+                                    result: m.result
+                                    action: .Sample { coord, sampler, mode: new_mode }
+                                })
                             }
                         }
-                        stats.proven_gather_offsets += 1
                     }
                 }
                 if m.result is .Some(mr) {
@@ -330,6 +343,7 @@ priv fn run_optimize_block(
                     }
                 }
                 .Local(.IndexedTemp(_, idx))
+                    | .Local(.IndexedVertex(idx, _))
                     | .Constant(_, _, idx)
                     | .ImmediateBuffer(idx)
                     | .InputControlPoint(idx, _)

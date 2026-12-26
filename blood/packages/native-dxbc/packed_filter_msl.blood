@@ -499,11 +499,20 @@ inline PFCube pf_cube_project(float3 ray) {
 "#
 
 /// Emit `pf_level_color` matching `native_dxil::packed_filter::token_fetch`
-/// for the three legal DXBC sample shapes (`Texture2D`, `Texture2DArray`,
-/// `TextureCube`) with `rgb_plane = None`.
-priv fn emit_token_fetch(mut s: str, cube: bool, array: bool, offset: str, line: bool) {
+/// for the legal sampleable DXBC shapes (`Texture1D`, `Texture2D`,
+/// `Texture2DArray`, `Texture3D`, `TextureCube`, `TextureCubeArray`).
+priv fn emit_token_fetch(mut s: str, res: Resource, off: [i32; 3], line: bool) {
+    let cube = resource_is_cube(res)
+    let array = res is .Texture2DArray(_) | .TextureCubeArray(_)
+    let is_1d = res is .Texture1D(_)
+    let is_3d = res is .Texture3D(_)
+    let ox = off[0]
+    let oy = off[1]
+    let oz = off[2]
+    let offset = "int2($ox, $oy)"
+    let layer_lane = if cube { "w" } else { "z" }
     let layer = if array {
-        ", min(pf_ftou(rint(uv)).z, pf_tex.get_array_size() - 1u)"
+        ", min(pf_ftou(rint(uv)).$layer_lane, pf_tex.get_array_size() - 1u)"
     } else {
         ""
     }
@@ -512,6 +521,22 @@ priv fn emit_token_fetch(mut s: str, cube: bool, array: bool, offset: str, line:
         s.push("          auto pf_level_color = [&](uint m, bool linear, float4) {\n")
         s.push("            auto read_texel = [&](uint2 p, uint f) { return pf_tex.read(p, f$layer, m); };\n")
         s.push("            return pf_cube_spatial(pf_cube.face, pf_cube.uv, int(pf_tex.get_width(m)), linear, read_texel);\n")
+        s.push("          };\n")
+        return
+    }
+    if is_1d {
+        s.push("          auto pf_level_color = [&](uint m, bool linear, float4 border) {\n")
+        s.push("            int3 extent(pf_tex.get_width(m), 1, 1);\n")
+        s.push("            auto read_texel = [&](uint3 p) { return pf_tex.read(uint2(p.x, 0u), m); };\n")
+        s.push("            return pf_packed_spatial(float3(uv.x, 0.5f, 0.5f), extent, int3($ox, 0, 0), 1u, uint(pf_state), linear, border, read_texel);\n")
+        s.push("          };\n")
+        return
+    }
+    if is_3d {
+        s.push("          auto pf_level_color = [&](uint m, bool linear, float4 border) {\n")
+        s.push("            int3 extent(pf_tex.get_width(m), pf_tex.get_height(m), pf_tex.get_depth(m));\n")
+        s.push("            auto read_texel = [&](uint3 p) { return pf_tex.read(p, m); };\n")
+        s.push("            return pf_packed_spatial(uv.xyz, extent, int3($ox, $oy, $oz), 3u, uint(pf_state), linear, border, read_texel);\n")
         s.push("          };\n")
         return
     }
@@ -536,26 +561,32 @@ priv fn emit_half_sample(
     n: str,
     sam: str,
     mode: SampleMode,
-    cube: bool,
-    array: bool,
-    offset: str,
+    res: Resource,
+    off: [i32; 3],
 ) {
+    let cube = resource_is_cube(res)
+    let is_1d = res is .Texture1D(_)
+    let is_3d = res is .Texture3D(_)
     s.push("    uint pf_image = uint($n->meta >> 32);\n")
     s.push("    uint pf_word = uint($sam->meta >> 32);\n")
     s.push("    if (min_lod <= float(tex.get_num_mip_levels()-1u) && pf_word != 0u && pf_image != 0u && (pf_image & 255u) != 26u) {\n")
     s.push("      auto pf_tex = tex; ulong pf_state = ${sam}_view->spatial;\n")
     s.push("      float pf_bias = as_type<float>(uint($sam->meta));\n")
-    let line = !cube && !(mode is .Level(_))
+    let line = !cube && !is_1d && !is_3d && !(mode is .Level(_))
     let requested: str = match mode {
         .Level(lod_op) => "${emit_float(lod_op)}.x + pf_bias"
         _ => {
-            let sw = if cube { "xyz" } else { "xy" }
+            let sw = if is_1d { "x" } else if cube || is_3d { "xyz" } else { "xy" }
             let (dx, dy) = match mode {
                 .Grad { dx: x, dy: y } => ("${emit_float(x)}.$sw", "${emit_float(y)}.$sw")
                 _ => ("dfdx(uv.$sw)", "dfdy(uv.$sw)")
             }
             let base: str = if cube {
                 "pf_cube_lod(uv.xyz, $dx, $dy, float(tex.get_width()))"
+            } else if is_1d {
+                "pf_isotropic_lod(float2($dx, 0.0f) * float2(tex.get_width(), 1.0f), float2($dy, 0.0f) * float2(tex.get_width(), 1.0f))"
+            } else if is_3d {
+                "pf_isotropic_lod($dx * float3(tex.get_width(), tex.get_height(), tex.get_depth()), $dy * float3(tex.get_width(), tex.get_height(), tex.get_depth()))"
             } else {
                 s.push("      auto pf_fp = pf_footprint(pf_read_limits(pf_word), float2(tex.get_width(), tex.get_height()), $dx, $dy);\n")
                 "pf_fp.lod"
@@ -568,6 +599,6 @@ priv fn emit_half_sample(
         }
     }
     s.push("      float pf_requested = $requested;\n")
-    emit_token_fetch(mut s, cube, array, offset, line)
+    emit_token_fetch(mut s, res, off, line)
     s.push("      result = as_type<uint4>(pf_packed_filter(pf_state, pf_word, pf_image, float(tex.get_num_mip_levels()-1u), min_lod, pf_requested, false, 0.0f, pf_level_color, [&]() { return pf_mapped_color(pf_image, 0u); }));\n    } else\n")
 }

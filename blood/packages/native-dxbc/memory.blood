@@ -15,9 +15,9 @@ priv enum SampleMode {
     Level(Operand)
     Grad { dx: Operand, dy: Operand }
     Bias(Operand)
-    Gather { channel: u8, offset: Option<Operand> }
+    Gather { channel: u8, offset: Option<Operand>, software_offset: bool = false }
     Compare { reference: Operand, level_zero: bool }
-    GatherCompare { reference: Operand, offset: Option<Operand> }
+    GatherCompare { reference: Operand, offset: Option<Operand>, software_offset: bool = false }
 }
 
 @derive(Copy, Eq, Show)
@@ -37,9 +37,11 @@ priv enum AtomicOp {
 @derive(Copy, Eq, Show)
 priv enum MemAction {
     Load { coord: Operand, member: Option<Operand> }
+    LoadMs { coord: Operand, sample: Operand }
     Store { coord: Operand, member: Option<Operand>, mask: u8, value: Operand }
     Sample { coord: Operand, sampler: ResourceKey, mode: SampleMode }
     TextureSize { mip: Operand, mode: u32 }
+    SampleInfo { uint_ret: bool }
     BufferSize
     Atomic { op: AtomicOp, coord: Operand, compare: Option<Operand>, value: Operand }
     Counter { increment: bool }
@@ -55,17 +57,48 @@ priv struct MemResult {
 priv struct MemoryOp {
     pub target: MemTarget
     pub resource: Resource
-    pub offset: [i32; 2]
+    pub offset: [i32; 3]
     pub result: Option<MemResult>
     pub action: MemAction
+}
+
+priv fn typed_decl_allowed_flags(op: u32, dim: u32) -> u32 {
+    if op == 88u32 && dim == 4u32 {
+        0x007F_F800u32
+    } else if op == 156u32 {
+        0x0001_F800u32
+    } else {
+        0xF800u32
+    }
+}
+
+priv fn decode_typed_resource(op: u32, dim: u32, t: Scalar) -> Resource fails { DxbcLowerError } {
+    match dim {
+        1u32 => .TypedBuffer(t)
+        2u32 => .Texture1D(t)
+        3u32 => .Texture2D(t)
+        4u32 if op == 88u32 => .Texture2DMS(t)
+        4u32 => fail .Invalid("a multisample texture cannot be bound as a UAV")
+        5u32 => .Texture3D(t)
+        6u32 if op == 88u32 => .TextureCube(t)
+        6u32 => fail .Invalid("a cube cannot be bound as a UAV")
+        8u32 => .Texture2DArray(t)
+        10u32 if op == 88u32 => .TextureCubeArray(t)
+        10u32 => fail .Invalid("a cube array cannot be bound as a UAV")
+        n => fail .Unsupported("typed resource dimension $n")
+    }
 }
 
 priv fn resource_dimension(res: Resource) -> ExtDim {
     match res {
         .TypedBuffer(_) => ExtDim { dim: 1u32, stride: 0u32 }
+        .Texture1D(_) => ExtDim { dim: 2u32, stride: 0u32 }
         .Texture2D(_) => ExtDim { dim: 3u32, stride: 0u32 }
+        .Texture2DMS(_) => ExtDim { dim: 4u32, stride: 0u32 }
+        .Texture3D(_) => ExtDim { dim: 5u32, stride: 0u32 }
         .TextureCube(_) => ExtDim { dim: 6u32, stride: 0u32 }
         .Texture2DArray(_) => ExtDim { dim: 8u32, stride: 0u32 }
+        .TextureCubeArray(_) => ExtDim { dim: 10u32, stride: 0u32 }
         .RawBuffer => ExtDim { dim: 11u32, stride: 0u32 }
         .StructuredBuffer { stride } => ExtDim { dim: 12u32, stride }
         _ => ExtDim { dim: 0u32, stride: 0u32 }
@@ -73,14 +106,52 @@ priv fn resource_dimension(res: Resource) -> ExtDim {
 }
 
 priv fn resource_is_texture(res: Resource) -> bool {
-    res is .Texture2D(_) | .Texture2DArray(_) | .TextureCube(_)
+    res is .Texture1D(_)
+        | .Texture2D(_)
+        | .Texture2DArray(_)
+        | .Texture2DMS(_)
+        | .Texture3D(_)
+        | .TextureCube(_)
+        | .TextureCubeArray(_)
+}
+
+priv fn resource_is_cube(res: Resource) -> bool {
+    res is .TextureCube(_) | .TextureCubeArray(_)
+}
+
+priv fn resource_is_ms(res: Resource) -> bool {
+    res is .Texture2DMS(_)
 }
 
 priv fn resource_coord_mask(res: Resource) -> u8 {
     match res {
-        .Texture2D(_) => 3u8
-        .Texture2DArray(_) | .TextureCube(_) => 7u8
+        .Texture1D(_) => 1u8
+        .Texture2D(_) | .Texture2DMS(_) => 3u8
+        .Texture2DArray(_) | .Texture3D(_) | .TextureCube(_) => 7u8
+        .TextureCubeArray(_) => 15u8
         _ => 1u8
+    }
+}
+
+priv fn memory_allowed_flags(op: u32) -> u32 {
+    if op == 61u32 {
+        0x1800u32 | FLAG_PRECISE
+    } else if op == 111u32 {
+        0x0800u32 | FLAG_PRECISE
+    } else if op == 45u32
+        || op == 46u32
+        || (op >= 69u32 && op <= 74u32)
+        || op == 109u32
+        || op == 121u32
+        || (op >= 126u32 && op <= 128u32)
+        || op == 163u32
+        || op == 165u32
+        || op == 167u32
+        || (op >= 180u32 && op <= 189u32)
+    {
+        FLAG_PRECISE
+    } else {
+        0u32
     }
 }
 
@@ -92,7 +163,7 @@ priv fn decode_memory(
     mut r: WordReader,
     words: [u32],
 ) -> MemoryOp fails { DxbcLowerError } {
-    check_controls(flags, if op == 61u32 { 0x1800u32 } else { 0u32 })?
+    check_controls(flags, memory_allowed_flags(op))?
     if op == 178u32 || op == 179u32 {
         if ext.offset.is_some() || ext.dimension.is_some() || ext.returns.is_some() {
             fail .Invalid("unexpected extension on UAV counter operation")
@@ -129,7 +200,7 @@ priv fn decode_memory(
         return MemoryOp {
             target: .Binding(key)
             resource: decl.resource
-            offset: [0i32, 0i32]
+            offset: [0i32, 0i32, 0i32]
             result: res
             action: .Counter { increment: op == 178u32 }
         }
@@ -156,8 +227,15 @@ priv fn decode_memory(
         let (target, resource) = match handle.reg {
             .Handle(key) if key.class == .Uav => {
                 let decl = program_access_read(p, key)?
-                if !(decl.resource is .RawBuffer | .StructuredBuffer { .. }) {
-                    fail .Unsupported("typed/texture atomics")
+                match decl.resource {
+                    .RawBuffer | .StructuredBuffer { .. } => {}
+                    .TypedBuffer(s) | .Texture1D(s) | .Texture2D(s) | .Texture2DArray(s) | .Texture3D(s) => {
+                        let raw_ok = decl.returns is .Some(0x3333u32) | .Some(0x4444u32)
+                        if !(s is .Int | .Uint) || !raw_ok {
+                            fail .Unsupported("typed/texture atomics require R32Sint or R32Uint")
+                        }
+                    }
+                    _ => fail .Unsupported("typed/texture atomics")
                 }
                 decl.read = true
                 decl.write = true
@@ -191,7 +269,11 @@ priv fn decode_memory(
             177u32 | 189u32 => .UMin
             _ => .Exch
         }
-        let mask: u8 = if resource == .RawBuffer { 1u8 } else { 3u8 }
+        let mask: u8 = if resource is .StructuredBuffer { .. } {
+            3u8
+        } else {
+            resource_coord_mask(resource)
+        }
         let coord = program_source(mut p, mut r, words, mask)?
         let compare: Option<Operand> = if op == 172u32 || op == 185u32 {
             .Some(program_source(mut p, mut r, words, 1u8)?)
@@ -206,7 +288,7 @@ priv fn decode_memory(
         return MemoryOp {
             target
             resource
-            offset: [0i32, 0i32]
+            offset: [0i32, 0i32, 0i32]
             result: res
             action: .Atomic { op: atomic_op, coord, compare, value }
         }
@@ -216,7 +298,8 @@ priv fn decode_memory(
     // For stores the handle is the destination, for loads it follows
     // the address (including the structured member's byte offset).
     let first = program_operand(mut p, mut r, words)?
-    let coord_opt: Option<Operand> = if op == 121u32 {
+    let no_coord = op == 121u32 || op == 111u32
+    let coord_opt: Option<Operand> = if no_coord {
         .None
     } else if write {
         .Some(program_operand(mut p, mut r, words)?)
@@ -233,7 +316,12 @@ priv fn decode_memory(
     } else {
         .None
     }
-    let handle = if write || op == 121u32 { first } else { program_operand(mut p, mut r, words)? }
+    let handle = if write || no_coord { first } else { program_operand(mut p, mut r, words)? }
+    let sample_idx: Option<Operand> = if op == 46u32 {
+        .Some(program_source(mut p, mut r, words, 1u8)?)
+    } else {
+        .None
+    }
     operand_plain(handle)?
     let (target, resource, returns, uav) = match handle.reg {
         .Handle(key) if key.class == .Srv || key.class == .Uav => {
@@ -273,12 +361,16 @@ priv fn decode_memory(
     let ox = off3[0]
     let oy = off3[1]
     let oz = off3[2]
-    let cube = resource is .TextureCube(_)
-    if cube && (ext.offset.is_some() || op == 45u32 || op == 127u32 || op == 128u32) {
+    let cube = resource_is_cube(resource)
+    let is_ms = resource_is_ms(resource)
+    let is_1d = resource is .Texture1D(_)
+    let is_3d = resource is .Texture3D(_)
+    if cube && (ext.offset.is_some() || op == 45u32 || op == 46u32 || op == 127u32 || op == 128u32) {
         fail .Invalid("cube SRVs cannot use ld or texel offsets")
     }
-    let offset_op_ok = op == 45u32 || (op >= 69u32 && op <= 74u32) || op == 109u32 || op == 126u32
-    if ext.offset.is_some() && (!resource_is_texture(resource) || !offset_op_ok || oz != 0i32) {
+    let offset_op_ok = op == 45u32 || op == 46u32 || (op >= 69u32 && op <= 74u32) || op == 109u32 || op == 126u32
+    let bad_axis_off = (oz != 0i32 && !is_3d) || (oy != 0i32 && is_1d)
+    if ext.offset.is_some() && (!resource_is_texture(resource) || !offset_op_ok || bad_axis_off) {
         fail .Unsupported("texel offset Some([$ox, $oy, $oz]) on ${std.text.show(resource)}")
     }
     let result: Option<MemResult> = match dst {
@@ -286,10 +378,22 @@ priv fn decode_memory(
         .None => .None
     }
     let bad_msg = "instruction incompatible with ${std.text.show(target)} (${std.text.show(resource)})"
-    let action: MemAction = if op == 45u32 || op == 163u32 || op == 165u32 || op == 167u32 {
+    let action: MemAction = if op == 46u32 {
+        if uav || !is_ms {
+            fail .Invalid(bad_msg)
+        }
+        if target is .Binding(key) {
+            let decl = program_access_read(p, key)?
+            decl.read = true
+            decl.non_comparison = true
+            p.resources.insert(key, decl)
+        }
+        let coord = program_value(mut p, coord_opt ?? operand_dummy(), 3u8)?
+        .LoadMs { coord, sample: sample_idx ?? operand_dummy() }
+    } else if op == 45u32 || op == 163u32 || op == 165u32 || op == 167u32 {
         let valid = match op {
-            45u32 => !uav && (resource_is_texture(resource) || (resource is .TypedBuffer(_)))
-            163u32 => uav && (resource_is_texture(resource) || (resource is .TypedBuffer(_)))
+            45u32 => !uav && ((resource_is_texture(resource) && !is_ms) || (resource is .TypedBuffer(_)))
+            163u32 => uav && ((resource_is_texture(resource) && !is_ms) || (resource is .TypedBuffer(_)))
             165u32 => resource == .RawBuffer
             _ => resource is .StructuredBuffer { .. }
         }
@@ -299,9 +403,6 @@ priv fn decode_memory(
         if op == 45u32 {
             if target is .Binding(key) {
                 let decl = program_access_read(p, key)?
-                if decl.comparison {
-                    fail .Unsupported("mixing comparison and ordinary access on the same texture")
-                }
                 decl.read = true
                 decl.non_comparison = true
                 p.resources.insert(key, decl)
@@ -329,25 +430,34 @@ priv fn decode_memory(
         let value = program_source(mut p, mut r, words, mask)?
         .Store { coord, member, mask, value }
     } else if (op >= 69u32 && op <= 74u32) || op == 109u32 || (op >= 126u32 && op <= 128u32) {
-        if uav || !resource_is_texture(resource) {
+        if uav || !resource_is_texture(resource) || is_ms {
             fail .Invalid(bad_msg)
         }
-        let is_float_tex = resource is .Texture2D(.Float) | .Texture2DArray(.Float) | .TextureCube(.Float)
+        let is_float_tex = resource is .Texture1D(.Float)
+            | .Texture2D(.Float)
+            | .Texture2DArray(.Float)
+            | .Texture3D(.Float)
+            | .TextureCube(.Float)
+            | .TextureCubeArray(.Float)
         // Non-comparison `gather4` (0x6d) and `gather4_po` (0x7f) accept float, int, and uint
         // textures in D3D11 and lower directly to `texture*::gather` in MSL.
         let is_non_cmp_gather = op == 109u32 || op == 127u32
         if !is_float_tex && !is_non_cmp_gather {
             fail .Unsupported("sampling ${std.text.show(resource)}")
         }
+        let is_gather = op == 109u32 || op >= 126u32
+        if is_gather && (is_1d || is_3d) {
+            fail .Invalid(bad_msg)
+        }
         if (op == 69u32 || op == 70u32 || op == 74u32) && p.stage != .Fragment {
             fail .Unsupported("implicit LOD outside pixel stage")
         }
         let compare = op == 70u32 || op == 71u32 || op == 126u32 || op == 128u32
+        if compare && is_3d {
+            fail .Invalid(bad_msg)
+        }
         if target is .Binding(key) {
             let decl = program_access_read(p, key)?
-            if (compare && decl.non_comparison) || (!compare && decl.comparison) {
-                fail .Unsupported("mixing comparison and ordinary access on the same texture")
-            }
             decl.read = true
             if compare {
                 decl.comparison = true
@@ -379,7 +489,7 @@ priv fn decode_memory(
             }
             72u32 => .Level(program_source(mut p, mut r, words, 1u8)?)
             73u32 => {
-                let gmask: u8 = if cube { 7u8 } else { 3u8 }
+                let gmask: u8 = if is_1d { 1u8 } else if cube || is_3d { 7u8 } else { 3u8 }
                 let dx = program_source(mut p, mut r, words, gmask)?
                 let dy = program_source(mut p, mut r, words, gmask)?
                 .Grad { dx, dy }
@@ -389,27 +499,62 @@ priv fn decode_memory(
                 let .One(channel) = s.select else {
                     fail .Invalid("gather4 requires a sampler channel")
                 }
-                .Gather { channel, offset: programmable }
+                .Gather { channel, offset: programmable, software_offset: false }
             }
             _ => {
                 if !(s.select is .None | .One(0u8)) {
                     fail .Invalid("gather4_c requires default or .x sampler channel")
                 }
-                .GatherCompare { reference: program_source(mut p, mut r, words, 1u8)?, offset: programmable }
+                .GatherCompare { reference: program_source(mut p, mut r, words, 1u8)?, offset: programmable, software_offset: false }
             }
         }
         let coord = program_value(mut p, coord_opt ?? operand_dummy(), resource_coord_mask(resource))?
         .Sample { coord, sampler, mode }
     } else if op == 61u32 {
-        if !resource_is_texture(resource) || (flags >> 11) == 3u32 {
+        if !resource_is_texture(resource) || ((flags >> 11) & 3u32) == 3u32 {
             fail .Invalid(bad_msg)
         }
         let mip = program_value(mut p, coord_opt ?? operand_dummy(), 1u8)?
-        .TextureSize { mip, mode: flags >> 11 }
+        .TextureSize { mip, mode: (flags >> 11) & 3u32 }
+    } else if op == 111u32 && !uav && resource_is_texture(resource) {
+        .SampleInfo { uint_ret: (flags & 0x0800u32) != 0u32 }
     } else if op == 121u32 && !resource_is_texture(resource) && (target is .Binding(_)) {
         .BufferSize
     } else {
         fail .Invalid(bad_msg)
     }
-    MemoryOp { target, resource, offset: [ox, oy], result, action }
+    MemoryOp { target, resource, offset: [ox, oy, oz], result, action }
+}
+
+priv fn op_is_indexed_vertex(a: Operand) -> bool {
+    a.reg is .Local(.IndexedVertex(_, _))
+}
+
+priv fn mem_action_has_indexed_vertex(action: MemAction) -> bool {
+    match action {
+        .Load { coord, member } => op_is_indexed_vertex(coord) || (member is .Some(m) && op_is_indexed_vertex(m))
+        .LoadMs { coord, sample } => op_is_indexed_vertex(coord) || op_is_indexed_vertex(sample)
+        .Store { coord, member, value, .. } => {
+            op_is_indexed_vertex(coord)
+                || op_is_indexed_vertex(value)
+                || (member is .Some(m) && op_is_indexed_vertex(m))
+        }
+        .Sample { coord, mode, .. } => op_is_indexed_vertex(coord) || match mode {
+            .Level(v) | .Bias(v) => op_is_indexed_vertex(v)
+            .Grad { dx, dy } => op_is_indexed_vertex(dx) || op_is_indexed_vertex(dy)
+            .Gather { offset, .. } => offset is .Some(o) && op_is_indexed_vertex(o)
+            .Compare { reference, .. } => op_is_indexed_vertex(reference)
+            .GatherCompare { reference, offset, .. } => {
+                op_is_indexed_vertex(reference) || (offset is .Some(o) && op_is_indexed_vertex(o))
+            }
+            .Implicit => false
+        }
+        .TextureSize { mip, .. } => op_is_indexed_vertex(mip)
+        .Atomic { coord, compare, value, .. } => {
+            op_is_indexed_vertex(coord)
+                || op_is_indexed_vertex(value)
+                || (compare is .Some(c) && op_is_indexed_vertex(c))
+        }
+        .SampleInfo { .. } | .BufferSize | .Counter { .. } => false
+    }
 }
