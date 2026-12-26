@@ -56,6 +56,7 @@ priv struct MockHostState {
     ext_cert_frees: u64
     ext_msg_exists: bool
     ext_store_dup_ok: bool
+    ext_stores: Map<u64, HostStoreInfo>
     sip_load_ok: bool
     file_read_calls: u64
     files_by_path: Map<str, Vec<u8>>
@@ -111,6 +112,7 @@ priv fn mock_host_state_new() -> MockHostState {
         ext_cert_frees: 0u64
         ext_msg_exists: true
         ext_store_dup_ok: true
+        ext_stores: Map.new()
         sip_load_ok: true
         file_read_calls: 0u64
         files_by_path: Map.new()
@@ -483,6 +485,12 @@ priv layer MockHost(
     fn ext_store_close(_store: u64) {
         std.sync.Shared.with_mutex(sh) { mut m => m.ext_store_closes += 1u64 }
     }
+    fn ext_store_query(store: u64) -> HostStoreInfo {
+        std.sync.Shared.with_mutex(sh) { mut m =>
+            m.ext_stores.lookup(store) ?? HostStoreInfo.invalid()
+        }
+    }
+    fn ext_store_enum_certs(_store: u64, _prev_ctx_va: u64) -> u64 { 0u64 }
 }
 
 // ---------------------------------------------------------------------------

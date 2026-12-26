@@ -121,8 +121,58 @@ priv fn new_store_rec(
         is_collection
         is_ntauth: false
         enum_archived
+        is_external: false
     })
     id
+}
+
+priv const EXT_CERT_STORE_TAG_BYTE: u64 = 0x43u64
+
+priv fn is_ext_store_handle(store_h: u64) -> bool {
+    (store_h >> 56u64) == EXT_CERT_STORE_TAG_BYTE
+}
+
+/// Synchronize a sidecar `StoreRec` for an external `win32_crypt32` store
+/// (`0x43`-tagged `HCERTSTORE`). Drops any stale sidecar once the store closes.
+/// Returns `true` iff `store_h` is a currently live external store.
+priv fn ensure_ext_store(
+    mut state: Crypt32BState,
+    store_h: u64,
+) -> bool needs { port_guest_mem.GuestMemSys, Crypt32BHost } {
+    if !is_ext_store_handle(store_h) { return false }
+    let info = Crypt32BHost.ext_store_query(store_h)
+    if !info.valid {
+        if state.stores.remove(store_h) is .Some(st) {
+            st.refcount = 1u64
+            state.stores.insert(store_h, move st)
+            let _ = release_store_internal(mut state, store_h)
+        }
+        return false
+    }
+    if state.stores.remove(store_h) is .Some(st) {
+        st.read_only = info.read_only
+        st.is_collection = info.is_collection
+        st.accepts_links = !info.read_only && !info.is_collection
+        st.is_external = true
+        state.stores.insert(store_h, move st)
+        return true
+    }
+    state.stores.insert(store_h, StoreRec {
+        accepts_links: !info.read_only && !info.is_collection
+        transient_memory: false
+        has_file: false
+        read_only: info.read_only
+        refcount: 1u64
+        certs: []
+        lists: []
+        siblings: []
+        properties: []
+        is_collection: info.is_collection
+        is_ntauth: false
+        enum_archived: false
+        is_external: true
+    })
+    true
 }
 
 priv fn release_cert_shared(mut state: Crypt32BState, shared_id: u64) needs { port_guest_mem.GuestMemSys } {
@@ -691,6 +741,8 @@ pub fn cert_remove_store_from_collection(
     sib_h: u64,
 ) needs { port_guest_mem.GuestMemSys, Crypt32BHost } {
     if coll_h == 0u64 || sib_h == 0u64 { return }
+    let _ = ensure_ext_store(mut state, coll_h)
+    let _ = ensure_ext_store(mut state, sib_h)
     let .Some(coll) = state.stores.remove(coll_h) else {
         set_last_error(E_INVALIDARG_U32)
         return
@@ -759,6 +811,7 @@ pub fn cert_set_store_property(
         has_bytes = true
         bytes = move v
     }
+    let _ = ensure_ext_store(mut state, handle)
     let .Some(st) = state.stores.remove(handle) else {
         return crypt_error(ERROR_INVALID_HANDLE)
     }
@@ -1031,6 +1084,9 @@ priv fn cert_find_in_store_internal(
     param_va: u64,
     prev_va: u64,
 ) -> u64 needs { port_guest_mem.GuestMemSys, Crypt32BHost } {
+    if ensure_ext_store(mut state, store_h) {
+        return ext_store_find_cert(mut state, store_h, match_issuer_of, param_va, prev_va)
+    }
     let .Some((certs, _)) = collect_store_cert_handles(state, store_h) else {
         if prev_va != 0u64 { let _ = release_cert_internal(mut state, prev_va) }
         set_last_error(CRYPT_E_NOT_FOUND)
@@ -1178,6 +1234,7 @@ pub fn cert_add_certificate_link_to_store(
     if out_va != 0u64 && !can_write(out_va, 8u64) {
         return crypt_error(ERROR_INVALID_PARAMETER)
     }
+    let _ = ensure_ext_store(mut state, target_h)
     let .Some(st) = state.stores.get_view(target_h) else {
         return crypt_error(ERROR_INVALID_HANDLE)
     }
@@ -1285,6 +1342,8 @@ pub fn i_cert_update_store(
     target_h: u64,
     source_h: u64,
 ) -> i32 needs { port_guest_mem.GuestMemSys, Crypt32BHost } {
+    let _ = ensure_ext_store(mut state, target_h)
+    let _ = ensure_ext_store(mut state, source_h)
     let .Some(dst) = state.stores.get_view(target_h) else {
         return crypt_error(ERROR_INVALID_HANDLE)
     }

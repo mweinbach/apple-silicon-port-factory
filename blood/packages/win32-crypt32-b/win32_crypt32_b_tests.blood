@@ -839,3 +839,48 @@ test "Crypt32BHost.Unavailable fails closed without fabricating results" {
         assert get_last_error() == TRUST_E_SUBJECT_FORM_UNKNOWN
     }
 }
+
+test "external HCERTSTORE sidecar sync and tagged msasn1 module handle" {
+    provide { port_guest_mem.GuestMemSys } {
+        let (page, plen) = alloc_test_pages(2u64)?
+        defer { let _ = (try port_guest_mem.vm_free(page, plen)).is_ok() }
+        let sh = std.sync.Shared.new_mutex(mock_host_state_new())
+        let sh_host = sh.share()
+        defer std.sync.Shared.release_mutex(move sh)
+        let ext_rw = 0x4300_0000_0000_0001u64
+        let ext_ro = 0x4300_0000_0000_0002u64
+        std.sync.Shared.with_mutex(sh) { mut m =>
+            m.ext_stores.insert(ext_rw, HostStoreInfo { valid: true, read_only: false, is_collection: false })
+            m.ext_stores.insert(ext_ro, HostStoreInfo { valid: true, read_only: true, is_collection: false })
+        }
+        provide { MockHost(move sh_host) } {
+            let st = Crypt32BState.new()
+            defer st.destroy_with_host()
+            let rsp = page + 0x1800u64
+            let blob = page + 0x10u64
+            let pdata = page + 0x40u64
+            let raw_p: [u8; 4] = [0x54u8, 0x00u8, 0x00u8, 0x00u8]
+            wr_blob(blob, pdata, raw_p)
+            // Read-only external store rejects property writes with E_ACCESSDENIED.
+            assert call_by_name(mut st, "CertSetStoreProperty", ext_ro, 0x8001u64, 0u64, 0u64, rsp) == 0u64
+            assert get_last_error() == E_ACCESSDENIED_U32
+            // Read-write external store round-trips store property and drops stale sidecar on close.
+            assert call_by_name(mut st, "CertSetStoreProperty", ext_rw, CERT_FRIENDLY_NAME_PROP_ID.to_u64(), 0u64, blob, rsp) == 1u64
+            let sz_va = page + 0x80u64
+            wr_u32(sz_va, 4u32)
+            assert call_by_name(mut st, "CertGetStoreProperty", ext_rw, CERT_FRIENDLY_NAME_PROP_ID.to_u64(), page + 0x90u64, sz_va, rsp) == 1u64
+            assert rd_u8(page + 0x90u64) == 0x54u8
+            std.sync.Shared.with_mutex(sh) { mut m => let _ = m.ext_stores.remove(ext_rw) }
+            assert call_by_name(mut st, "CertGetStoreProperty", ext_rw, CERT_FRIENDLY_NAME_PROP_ID.to_u64(), page + 0x90u64, sz_va, rsp) == 0u64
+            assert get_last_error() == ERROR_INVALID_HANDLE
+            // Tagged msasn1.dll handle installs, creates encoder/decoder, and uninstalls cleanly.
+            let tagged_mod = 0x3500_0000_0000_0001u64
+            let mid = call_by_name(mut st, "I_CryptInstallAsn1Module", tagged_mod, 0u64, 0u64, 0u64, rsp)
+            assert mid != 0u64
+            assert call_by_name(mut st, "I_CryptGetAsn1Encoder", mid, 0u64, 0u64, 0u64, rsp) != 0u64
+            assert call_by_name(mut st, "I_CryptGetAsn1Decoder", mid, 0u64, 0u64, 0u64, rsp) != 0u64
+            assert call_by_name(mut st, "I_CryptUninstallAsn1Module", mid, 0u64, 0u64, 0u64, rsp) == 1u64
+            assert call_by_name(mut st, "I_CryptGetAsn1Decoder", mid, 0u64, 0u64, 0u64, rsp) == 0u64
+        }
+    }
+}

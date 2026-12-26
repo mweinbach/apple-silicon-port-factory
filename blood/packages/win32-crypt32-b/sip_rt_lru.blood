@@ -618,41 +618,58 @@ pub fn crypt_close_async_handle(
     WIN32_TRUE
 }
 
+priv const MSASN1_HANDLE_TAG_BYTE: u64 = 0x35u64
+
 pub fn i_crypt_install_asn1_module(
     mut state: Crypt32BState,
     module_va: u64,
     flags: u32,
     reserved: u64,
 ) -> u32 needs { port_guest_mem.GuestMemSys, Crypt32BHost } {
-    if flags != 0u32 || reserved != 0u64 || !can_read(module_va, ASN1_MODULE_SIZE) {
+    if flags != 0u32 || reserved != 0u64 || module_va == 0u64 {
         set_last_error(ERROR_INVALID_PARAMETER)
         return 0u32
     }
-    if Crypt32BHost.heap_alloc_size(module_va) != .Some(ASN1_MODULE_SIZE) {
-        set_last_error(ERROR_INVALID_PARAMETER)
-        return 0u32
-    }
-    let c_pdus = rd_u32(module_va + 12u64).to_u64()
-    if c_pdus == 0u64 || c_pdus > 65_536u64 {
-        set_last_error(ERROR_INVALID_PARAMETER)
-        return 0u32
-    }
-    let p_free = rd_u64(module_va + 16u64)
-    let p_size = rd_u64(module_va + 24u64)
-    let p_enc = rd_u64(module_va + 32u64)
-    let p_dec = rd_u64(module_va + 40u64)
-    if !can_read(p_free, c_pdus * 8u64)
-        || !can_read(p_size, c_pdus * 4u64)
-        || !can_read(p_enc, c_pdus * 8u64)
-        || !can_read(p_dec, c_pdus * 8u64)
-    {
-        set_last_error(ERROR_INVALID_PARAMETER)
-        return 0u32
+    let is_host_handle = (module_va >> 56u64) == MSASN1_HANDLE_TAG_BYTE
+    if is_host_handle {
+        // Tagged `msasn1.dll` `ASN1module_t` handle: validate via encoder creation.
+        let probe = Crypt32BHost.msasn1_create_encoder(module_va)
+        if !probe.ok || probe.val == 0u64 {
+            set_last_error(ERROR_INVALID_PARAMETER)
+            return 0u32
+        }
+        Crypt32BHost.msasn1_close_encoder(probe.val)
+    } else {
+        if !can_read(module_va, ASN1_MODULE_SIZE) {
+            set_last_error(ERROR_INVALID_PARAMETER)
+            return 0u32
+        }
+        if Crypt32BHost.heap_alloc_size(module_va) != .Some(ASN1_MODULE_SIZE) {
+            set_last_error(ERROR_INVALID_PARAMETER)
+            return 0u32
+        }
+        let c_pdus = rd_u32(module_va + 12u64).to_u64()
+        if c_pdus == 0u64 || c_pdus > 65_536u64 {
+            set_last_error(ERROR_INVALID_PARAMETER)
+            return 0u32
+        }
+        let p_free = rd_u64(module_va + 16u64)
+        let p_size = rd_u64(module_va + 24u64)
+        let p_enc = rd_u64(module_va + 32u64)
+        let p_dec = rd_u64(module_va + 40u64)
+        if !can_read(p_free, c_pdus * 8u64)
+            || !can_read(p_size, c_pdus * 4u64)
+            || !can_read(p_enc, c_pdus * 8u64)
+            || !can_read(p_dec, c_pdus * 8u64)
+        {
+            set_last_error(ERROR_INVALID_PARAMETER)
+            return 0u32
+        }
     }
     let id = state.next_asn1_id
     state.next_asn1_id = wrap_add_u32(id, 1u32)
     if state.next_asn1_id < ASN1_MODULE_SEED { state.next_asn1_id = ASN1_MODULE_SEED }
-    state.asn1_mods.insert(id, Asn1ModReg { module_va, codecs: [] })
+    state.asn1_mods.insert(id, Asn1ModReg { module_va, is_host_handle, codecs: [] })
     id
 }
 
@@ -681,7 +698,7 @@ pub fn i_crypt_get_asn1_codec(
         set_last_error(ERROR_INVALID_HANDLE)
         return 0u64
     }
-    if Crypt32BHost.heap_alloc_size(reg.module_va) != .Some(ASN1_MODULE_SIZE) {
+    if !reg.is_host_handle && Crypt32BHost.heap_alloc_size(reg.module_va) != .Some(ASN1_MODULE_SIZE) {
         state.asn1_mods.insert(id, move reg)
         set_last_error(ERROR_INVALID_HANDLE)
         return 0u64
@@ -704,8 +721,13 @@ pub fn i_crypt_get_asn1_codec(
             Crypt32BHost.msasn1_create_decoder(mod_va)
         }
         if !created.ok || created.val == 0u64 {
+            let err = if reg.is_host_handle && created.err != 0u32 && created.err != ERROR_NOT_ENOUGH_MEMORY {
+                ERROR_INVALID_HANDLE
+            } else {
+                ERROR_NOT_ENOUGH_MEMORY
+            }
             state.asn1_mods.insert(id, move reg)
-            set_last_error(ERROR_NOT_ENOUGH_MEMORY)
+            set_last_error(err)
             return 0u64
         }
         res = created.val

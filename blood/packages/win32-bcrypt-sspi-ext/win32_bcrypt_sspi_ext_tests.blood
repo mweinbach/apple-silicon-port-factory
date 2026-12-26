@@ -528,9 +528,13 @@ test "bcrypt custom contexts notifications registration and SPI interfaces" {
         let def_w = scratch_wstr(mut sc, "Default")
 
         // Fail-closed under .Unavailable for notify & GetCipherInterface.
+        let ssl_w = scratch_wstr(mut sc, "SSL")
         provide { BcryptSspiExtHost.Unavailable } {
             assert op_bcrypt_register_config_change_notify(mut st, ev_out) == STATUS_NOT_SUPPORTED
             assert op_get_bcrypt_interface(mut st, BCRYPT_CIPHER_INTERFACE, prim_w, aes_w, tbl_out, 0u32, DISPATCH_BASE, DISPATCH_STRIDE) == STATUS_NOT_SUPPORTED
+            assert effective_schannel_suites().is_empty()
+            let s_sz = scratch_alloc(mut sc, 4u64, 4u64)
+            assert op_bcrypt_enum_context_functions(mut st, 1u32, ssl_w, NCRYPT_SCHANNEL_INTERFACE, s_sz, 0u64) == STATUS_NOT_FOUND
         }
 
         let ms = mock_state_new()
@@ -538,6 +542,12 @@ test "bcrypt custom contexts notifications registration and SPI interfaces" {
         ms.spi_enabled = true
         let sh = std.sync.Shared.new_mutex(move ms)
         provide { MockHost(sh.share()) } {
+            // Live host with empty override advertises the 9 real win32_ncrypt_ext TLS suites.
+            let suites = effective_schannel_suites()
+            assert suites.len() == 9u64
+            assert suites[0u64] == "TLS_AES_256_GCM_SHA384"
+            assert suites[1u64] == "TLS_AES_128_GCM_SHA256"
+            assert suites[8u64] == "TLS_ECDHE_RSA_WITH_CHACHA20_POLY1305_SHA256"
             // FIPS fallback key 2.
             let fp = scratch_alloc(mut sc, 1u64, 1u64)
             assert op_bcrypt_get_fips_algorithm_mode(fp) == STATUS_SUCCESS

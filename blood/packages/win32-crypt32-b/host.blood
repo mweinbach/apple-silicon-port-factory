@@ -141,6 +141,18 @@ pub struct HostSipDispatch {
     pub pf_remove: u64 = 0u64
 }
 
+/// Metadata for an external `win32_crypt32` `HCERTSTORE` handle.
+@derive(Copy, Default, Eq, Show)
+pub struct HostStoreInfo {
+    pub valid: bool = false
+    pub read_only: bool = false
+    pub is_collection: bool = false
+}
+
+pub fn HostStoreInfo.invalid() -> HostStoreInfo {
+    HostStoreInfo { valid: false, read_only: false, is_collection: false }
+}
+
 /// Optional host service decoupling `win32_crypt32_b` from external packages
 /// and runtime services. Defaults to `Crypt32BHost.Unavailable` (fail-closed).
 pub service Crypt32BHost default Crypt32BHost.Unavailable {
@@ -221,6 +233,8 @@ pub service Crypt32BHost default Crypt32BHost.Unavailable {
     fn ext_cert_is_read_only(ctx_va: u64) -> bool
     fn ext_store_duplicate(store: u64) -> bool
     fn ext_store_close(store: u64)
+    fn ext_store_query(store: u64) -> HostStoreInfo
+    fn ext_store_enum_certs(store: u64, prev_ctx_va: u64) -> u64
 }
 
 /// Default fail-closed `Crypt32BHost` layer. Never fabricates crypto, keys,
@@ -370,4 +384,6 @@ pub layer Crypt32BHost.Unavailable: Crypt32BHost {
     fn ext_cert_is_read_only(_ctx_va: u64) -> bool { false }
     fn ext_store_duplicate(_store: u64) -> bool { false }
     fn ext_store_close(_store: u64) {}
+    fn ext_store_query(_store: u64) -> HostStoreInfo { HostStoreInfo.invalid() }
+    fn ext_store_enum_certs(_store: u64, _prev_ctx_va: u64) -> u64 { 0u64 }
 }

@@ -919,6 +919,20 @@ test "extended cryptsp hmac streaming dpapi empty and msasn1 options bitstring u
             assert guest_read_u32(out_va) == .Some(PROV_RSA_AES)
             assert crypt_set_prov_param(st, hp, 1u32, 0, 0) == WIN32_FALSE
             assert get_last_error() == NTE_NOT_SUPPORTED
+            // PP_CLIENT_HWND via crypt_set_prov_param_mut (unaligned, NULL owner, negative checks).
+            let hwnd_va = page + 201
+            assert guest_write_u64(hwnd_va, 0u64)
+            assert crypt_set_prov_param_mut(mut st, 0, PP_CLIENT_HWND, hwnd_va, 0) == WIN32_TRUE
+            assert crypt_set_prov_param_mut(mut st, hp, PP_CLIENT_HWND, hwnd_va, 0) == WIN32_TRUE
+            assert crypt_set_prov_param_mut(mut st, 0, PP_CLIENT_HWND, 0, 0) == WIN32_FALSE
+            assert get_last_error() == ERROR_INVALID_PARAMETER
+            assert crypt_set_prov_param_mut(mut st, 0, PP_CLIENT_HWND, hwnd_va, 1u32) == WIN32_FALSE
+            assert get_last_error() == NTE_BAD_FLAGS
+            assert crypt_set_prov_param_mut(mut st, 0xBADu64, PP_CLIENT_HWND, hwnd_va, 0) == WIN32_FALSE
+            assert get_last_error() == ERROR_INVALID_HANDLE
+            assert guest_write_u64(hwnd_va, 0x1234u64)
+            assert crypt_set_prov_param_mut(mut st, 0, PP_CLIENT_HWND, hwnd_va, 0) == WIN32_FALSE
+            assert get_last_error() == ERROR_INVALID_WINDOW_HANDLE
 
             // Multi-alg digest lengths (MD5, SHA-1, SHA-384, SHA-512) and unsupported alg.
             let hh_va = page + 256

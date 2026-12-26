@@ -277,6 +277,27 @@ priv fn profile_size(p: CngProfile) -> u64 {
     total
 }
 
+priv fn effective_schannel_suites() -> Vec<str> needs { BcryptSspiExtHost } {
+    let hosted = BcryptSspiExtHost.schannel_suite_names()
+    if !hosted.is_empty() { return move hosted }
+    // Keep `.Unavailable` fail-closed; on a live host, advertise the exact
+    // ordered suite catalog served by `win32_ncrypt_ext` (`ssl_catalog.blood`).
+    if BcryptSspiExtHost.resolve_bcrypt_export("BCryptOpenAlgorithmProvider").is_none() {
+        return []
+    }
+    [
+        "TLS_AES_256_GCM_SHA384",
+        "TLS_AES_128_GCM_SHA256",
+        "TLS_CHACHA20_POLY1305_SHA256",
+        "TLS_ECDHE_ECDSA_WITH_AES_256_GCM_SHA384",
+        "TLS_ECDHE_ECDSA_WITH_AES_128_GCM_SHA256",
+        "TLS_ECDHE_ECDSA_WITH_CHACHA20_POLY1305_SHA256",
+        "TLS_ECDHE_RSA_WITH_AES_256_GCM_SHA384",
+        "TLS_ECDHE_RSA_WITH_AES_128_GCM_SHA256",
+        "TLS_ECDHE_RSA_WITH_CHACHA20_POLY1305_SHA256",
+    ]
+}
+
 priv fn find_guest_ctx(st: BcryptSspiExtState, name: str) -> Option<u64> {
     for i in 0u64..st.contexts.len() {
         if eq_ascii_ci(st.contexts[i].name, name) { return .Some(i) }
@@ -296,7 +317,7 @@ priv fn lookup_context(
         .Err(e) => return .Err(e)
     }
     if eq_ascii_ci(name, CTX_DEFAULT) { return .Ok(.Default) }
-    if eq_ascii_ci(name, CTX_SSL) && !BcryptSspiExtHost.schannel_suite_names().is_empty() {
+    if eq_ascii_ci(name, CTX_SSL) && !effective_schannel_suites().is_empty() {
         return .Ok(.Ssl)
     }
     if find_guest_ctx(st, name) is .Some(idx) { return .Ok(.Guest(idx)) }
@@ -330,7 +351,7 @@ priv fn ctx_functions(
         .Default => default_ctx_functions(iface)
         .Ssl => {
             if iface == NCRYPT_SCHANNEL_INTERFACE {
-                let suites = BcryptSspiExtHost.schannel_suite_names()
+                let suites = effective_schannel_suites()
                 return if suites.is_empty() { .Err(STATUS_NOT_FOUND) } else { .Ok(move suites) }
             }
             if iface == 0u32 { return .Err(STATUS_INVALID_PARAMETER) }
@@ -449,7 +470,7 @@ pub fn op_bcrypt_enum_contexts(
     let trc = check_local_table(table)
     if trc != STATUS_SUCCESS { return trc }
     let names: Vec<str> = [CTX_DEFAULT.clone()]
-    if !BcryptSspiExtHost.schannel_suite_names().is_empty() {
+    if !effective_schannel_suites().is_empty() {
         names.push(CTX_SSL.clone())
     }
     for i in 0u64..st.contexts.len() {

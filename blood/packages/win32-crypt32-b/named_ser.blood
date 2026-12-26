@@ -654,6 +654,138 @@ pub fn cert_serialize_store_element(
     write_bytes_out(out.view_of(), output_va, size_va)
 }
 
+priv fn release_ext_or_local_cert(
+    mut state: Crypt32BState,
+    ctx_va: u64,
+) needs { port_guest_mem.GuestMemSys, Crypt32BHost } {
+    if ctx_va == 0u64 { return }
+    if !release_cert_internal(mut state, ctx_va) {
+        Crypt32BHost.ext_cert_free(ctx_va)
+    }
+}
+
+priv fn ext_store_find_cert(
+    mut state: Crypt32BState,
+    store_h: u64,
+    match_issuer_of: bool,
+    param_va: u64,
+    prev_va: u64,
+) -> u64 needs { port_guest_mem.GuestMemSys, Crypt32BHost } {
+    if prev_va != 0u64 && state.certs.contains(prev_va) {
+        let _ = release_cert_internal(mut state, prev_va)
+        set_last_error(CRYPT_E_NOT_FOUND)
+        return 0u64
+    }
+    let q_issuer: Vec<u8> = []
+    let q_serial: Vec<u8> = []
+    if param_va == 0u64 {
+        release_ext_or_local_cert(mut state, prev_va)
+        set_last_error(CRYPT_E_NOT_FOUND)
+        return 0u64
+    }
+    if match_issuer_of {
+        if !can_read(param_va, CERT_CONTEXT_SIZE) {
+            release_ext_or_local_cert(mut state, prev_va)
+            set_last_error(CRYPT_E_NOT_FOUND)
+            return 0u64
+        }
+        let qci = rd_u64(param_va + 24u64)
+        if qci == 0u64 || !can_read(qci, CERT_INFO_SIZE) {
+            release_ext_or_local_cert(mut state, prev_va)
+            set_last_error(CRYPT_E_NOT_FOUND)
+            return 0u64
+        }
+        let .Some(ib) = read_guest_blob(qci + 48u64, MAX_BLOB_BYTES) else {
+            release_ext_or_local_cert(mut state, prev_va)
+            set_last_error(CRYPT_E_NOT_FOUND)
+            return 0u64
+        }
+        if ib.is_empty() {
+            release_ext_or_local_cert(mut state, prev_va)
+            set_last_error(CRYPT_E_NOT_FOUND)
+            return 0u64
+        }
+        q_issuer = move ib
+    } else {
+        if !can_read(param_va, CERT_INFO_SIZE) {
+            release_ext_or_local_cert(mut state, prev_va)
+            set_last_error(CRYPT_E_NOT_FOUND)
+            return 0u64
+        }
+        let .Some(ib) = read_guest_blob(param_va + 48u64, MAX_BLOB_BYTES) else {
+            release_ext_or_local_cert(mut state, prev_va)
+            set_last_error(CRYPT_E_NOT_FOUND)
+            return 0u64
+        }
+        let .Some(sb) = read_guest_blob(param_va + 8u64, MAX_BLOB_BYTES) else {
+            release_ext_or_local_cert(mut state, prev_va)
+            set_last_error(CRYPT_E_NOT_FOUND)
+            return 0u64
+        }
+        q_issuer = move ib
+        q_serial = move sb
+    }
+    let cur = prev_va
+    let guard = 0u64
+    while guard < 4096u64 {
+        let next = Crypt32BHost.ext_store_enum_certs(store_h, cur)
+        if next == 0u64 {
+            cur = 0u64
+            break
+        }
+        cur = next
+        guard += 1u64
+        if !can_read(cur, CERT_CONTEXT_SIZE) { continue }
+        let pb = rd_u64(cur + 8u64)
+        let cb = rd_u32(cur + 16u64)
+        if pb == 0u64 || cb == 0u32 { continue }
+        let .Some(der) = read_guest_input(pb, cb, MAX_BLOB_BYTES) else { continue }
+        let .Some(sp) = parse_cert_der(der.view_of()) else { continue }
+        let matched = if match_issuer_of {
+            slice_eq(der_raw(der.view_of(), sp.subject), q_issuer.view_of())
+        } else {
+            let ser_le = reverse_bytes(der_val(der.view_of(), sp.serial))
+            slice_eq(der_raw(der.view_of(), sp.issuer), q_issuer.view_of())
+                && slice_eq(trim_le_unsigned(ser_le.view_of()), trim_le_unsigned(q_serial.view_of()))
+        }
+        if matched { return cur }
+    }
+    if cur != 0u64 { Crypt32BHost.ext_cert_free(cur) }
+    set_last_error(CRYPT_E_NOT_FOUND)
+    0u64
+}
+
+priv fn ext_store_collect_cert_ders(
+    store_h: u64,
+    include_archived: bool,
+) -> Vec<Vec<u8>> needs { port_guest_mem.GuestMemSys, Crypt32BHost } {
+    let out: Vec<Vec<u8>> = []
+    let cur = 0u64
+    let guard = 0u64
+    while guard < 4096u64 {
+        let next = Crypt32BHost.ext_store_enum_certs(store_h, cur)
+        if next == 0u64 {
+            cur = 0u64
+            break
+        }
+        cur = next
+        guard += 1u64
+        if !include_archived && Crypt32BHost.ext_cert_get_prop(cur, CERT_ARCHIVED_PROP_ID).ok {
+            continue
+        }
+        if !can_read(cur, CERT_CONTEXT_SIZE) { continue }
+        let pb = rd_u64(cur + 8u64)
+        let cb = rd_u32(cur + 16u64)
+        if pb != 0u64 && cb != 0u32 {
+            if read_guest_input(pb, cb, MAX_BLOB_BYTES) is .Some(der) {
+                out.push(move der)
+            }
+        }
+    }
+    if cur != 0u64 { Crypt32BHost.ext_cert_free(cur) }
+    move out
+}
+
 pub fn cert_save_store(
     state: Crypt32BState,
     store_h: u64,
@@ -672,6 +804,10 @@ pub fn cert_save_store(
     if !can_write(target_va, CRYPT_DATA_BLOB_SIZE) || !can_read(target_va, CRYPT_DATA_BLOB_SIZE) {
         return crypt_error(ERROR_INVALID_PARAMETER)
     }
+    let is_ext = match state.stores.get_view(store_h) {
+        .Some(s) => s.is_external
+        .None => false
+    }
     let data: Vec<u8> = []
     if format == 1u32 {
         let .Some((certs, arch)) = collect_store_cert_handles(state, store_h) else {
@@ -682,6 +818,13 @@ pub fn cert_save_store(
         }
         let out = std.bytes.Bytes.new()
         out.push_bytes(SERIALIZED_HEADER)
+        if is_ext {
+            let ext_ders = ext_store_collect_cert_ders(store_h, arch)
+            for i in 0u64..ext_ders.len() {
+                let e = ser_push_record(mut out, 32u32, ext_ders[i].view_of())
+                if e != 0u32 { return crypt_error(e) }
+            }
+        }
         for i in 0u64..certs.len() {
             if arch || !cert_prop_contains(state, certs[i], CERT_ARCHIVED_PROP_ID) {
                 let e = ser_append_cert(state, mut out, certs[i], true)
@@ -717,6 +860,12 @@ pub fn cert_save_store(
             return crypt_error(ERROR_INVALID_HANDLE)
         }
         let cert_ders: Vec<Vec<u8>> = []
+        if is_ext {
+            let ext_ders = ext_store_collect_cert_ders(store_h, arch)
+            for i in 0u64..ext_ders.len() {
+                cert_ders.push(clone_bytes(ext_ders[i].view_of()))
+            }
+        }
         for i in 0u64..certs.len() {
             if arch || !cert_prop_contains(state, certs[i], CERT_ARCHIVED_PROP_ID) {
                 let .Some(d) = cert_get_der(state, certs[i]) else { return crypt_error(ERROR_INVALID_HANDLE) }
@@ -813,11 +962,42 @@ pub fn cert_add_serialized_element_to_store(
     if disposition < 1u32 || disposition > 7u32 {
         return crypt_error(E_INVALIDARG_U32)
     }
+    if store_h != 0u64 {
+        let _ = ensure_ext_store(mut state, store_h)
+    }
     if elem.kind == 1u32 {
+        let ext_target = false
         if store_h != 0u64 {
             if disposition > CERT_STORE_ADD_ALWAYS { return crypt_error(ERROR_NOT_SUPPORTED) }
             let .Some(ts) = state.stores.get_view(store_h) else { return crypt_error(ERROR_INVALID_HANDLE) }
             if ts.is_ntauth || ts.is_collection { return crypt_error(ERROR_NOT_SUPPORTED) }
+            if ts.is_external {
+                if ts.read_only { return crypt_error(E_ACCESSDENIED_U32) }
+                ext_target = true
+            }
+        }
+        if ext_target {
+            let cr = Crypt32BHost.ext_cert_create(X509_ASN_ENCODING, elem.der.view_of())
+            if !cr.ok || cr.val == 0u64 {
+                return crypt_error(if cr.err != 0u32 { cr.err } else { ERROR_INVALID_DATA })
+            }
+            for i in 0u64..elem.props.len() {
+                let sr = Crypt32BHost.ext_cert_set_prop(cr.val, elem.props[i].id, false, elem.props[i].data.view_of())
+                if !sr.ok {
+                    Crypt32BHost.ext_cert_free(cr.val)
+                    return crypt_error(sr.err)
+                }
+            }
+            let ar = Crypt32BHost.ext_cert_add_to_store(store_h, cr.val, disposition)
+            Crypt32BHost.ext_cert_free(cr.val)
+            if !ar.ok { return crypt_error(ar.err) }
+            if out_va != 0u64 {
+                wr_u64(out_va, ar.val)
+            } else if ar.val != 0u64 {
+                Crypt32BHost.ext_cert_free(ar.val)
+            }
+            if content_type_va != 0u64 { wr_u32(content_type_va, elem.kind) }
+            return WIN32_TRUE
         }
         let .Some(tmp) = create_cert_context_internal(mut state, elem.der.view_of(), 0u64, 1u64, false) else {
             return crypt_error(ERROR_INVALID_DATA)

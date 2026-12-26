@@ -354,3 +354,115 @@ priv fn wh_v3_cert_copy_store_with_props(
         let _ = wh_call_ext_safe(WH_SLOT_WINTRUST_EXT, "crypt32.dll", "CertAddCertificateContextToStore", aa)
     }
 }
+
+priv fn wh_v3_ext_store_query(
+    store: u64,
+) -> win32_crypt32_b.HostStoreInfo needs { port_guest_mem.GuestMemSys, port_wave_abi.WaveHostSys } {
+    if (store >> 56u64) != 0x43u64 {
+        return win32_crypt32_b.HostStoreInfo.invalid()
+    }
+    let saved = win32_rt_base.tls_get_last_error()
+    defer win32_rt_base.tls_set_last_error(saved)
+    // `CERT_STORE_CTRL_COMMIT` (3) is read-only in `win32_crypt32` and returns
+    // `ERROR_ACCESS_DENIED` on read-only stores, `ERROR_INVALID_HANDLE` if closed.
+    let a: [u64; 4] = [store, 0u64, 3u64, 0u64]
+    let (ok, err) = wh_call_ext_bool(WH_SLOT_CRYPT32_B, "crypt32.dll", "CertControlStore", a, WH_ERR_INVALID_HANDLE)
+    if ok {
+        win32_crypt32_b.HostStoreInfo { valid: true, read_only: false, is_collection: false }
+    } else if err == WH_ERR_ACCESS_DENIED {
+        win32_crypt32_b.HostStoreInfo { valid: true, read_only: true, is_collection: false }
+    } else {
+        win32_crypt32_b.HostStoreInfo.invalid()
+    }
+}
+
+priv fn wh_v3_cert_matches_key_for_chain(
+    cert_ctx: u64,
+    key_spec: u32,
+    acquire_flags: Option<u32>,
+) -> bool needs { port_guest_mem.GuestMemSys, port_wave_abi.WaveHostSys } {
+    if cert_ctx == 0u64 { return false }
+    let saved = win32_rt_base.tls_get_last_error()
+    defer win32_rt_base.tls_set_last_error(saved)
+    let .Some(sc) = wh_scratch_alloc(64u64) else { return false }
+    defer wh_scratch_free(sc)
+    if acquire_flags is .Some(af) {
+        port_guest_mem.GuestMemSys.zero(sc.0, 24u64)
+        let a: [u64; 6] = [cert_ctx, af.to_u64(), 0u64, sc.0, sc.0 + 8u64, sc.0 + 12u64]
+        let ok = (wh_call_ext_safe(WH_SLOT_CRYPT32_CORE, "crypt32.dll", "CryptAcquireCertificatePrivateKey", a) ?? 0u64) != 0u64
+        if !ok { return false }
+        let h = port_guest_mem.GuestMemSys.rd_u64(sc.0)
+        let spec = port_guest_mem.GuestMemSys.rd_u32(sc.0 + 8u64)
+        let free_flag = port_guest_mem.GuestMemSys.rd_u32(sc.0 + 12u64) != 0u32
+        if free_flag && h != 0u64 {
+            if spec == 0xFFFF_FFFFu32 {
+                let fa: [u64; 1] = [h]
+                let _ = wh_call_ext_safe(WH_SLOT_CRYPT32_CORE, "ncrypt.dll", "NCryptFreeObject", fa)
+            } else {
+                let fa: [u64; 2] = [h, 0u64]
+                let _ = wh_call_ext_safe(WH_SLOT_CRYPT32_CORE, "advapi32.dll", "CryptReleaseContext", fa)
+            }
+        }
+        return key_spec == 0u32 || spec == key_spec
+    }
+    // Check `CERT_KEY_PROV_INFO_PROP_ID` (2); Win64 `dwKeySpec` is at +40.
+    port_guest_mem.GuestMemSys.wr_u32(sc.0, 0u32)
+    let q: [u64; 4] = [cert_ctx, 2u64, 0u64, sc.0]
+    let ok0 = (wh_call_ext_safe(WH_SLOT_CRYPT32_CORE, "crypt32.dll", "CertGetCertificateContextProperty", q) ?? 0u64) != 0u64
+    if !ok0 { return false }
+    if key_spec == 0u32 { return true }
+    let need = port_guest_mem.GuestMemSys.rd_u32(sc.0).to_u64()
+    if need < 44u64 || need > 65_536u64 { return false }
+    let .Some(ob) = wh_scratch_alloc(need) else { return false }
+    defer wh_scratch_free(ob)
+    let g: [u64; 4] = [cert_ctx, 2u64, ob.0, sc.0]
+    let ok1 = (wh_call_ext_safe(WH_SLOT_CRYPT32_CORE, "crypt32.dll", "CertGetCertificateContextProperty", g) ?? 0u64) != 0u64
+    ok1 && port_guest_mem.GuestMemSys.rd_u32(ob.0 + 40u64) == key_spec
+}
+
+priv fn wh_v3_store_crl_bytes(
+    crl_store: u64,
+) -> Result<Vec<Vec<u8>>, u32> needs { port_guest_mem.GuestMemSys, port_wave_abi.WaveHostSys } {
+    if crl_store == 0u64 { return .Err(WH_ERR_INVALID_HANDLE) }
+    let saved = win32_rt_base.tls_get_last_error()
+    defer win32_rt_base.tls_set_last_error(saved)
+    let out: Vec<Vec<u8>> = []
+    let total: u64 = 0u64
+    let prev: u64 = 0u64
+    let guard: u64 = 0u64
+    while guard < 1024u64 {
+        win32_rt_base.tls_set_last_error(0u32)
+        let ea: [u64; 2] = [crl_store, prev]
+        let .Some(cur) = wh_call_ext_safe(WH_SLOT_CRYPT32_CORE, "crypt32.dll", "CertEnumCRLsInStore", ea) else {
+            if prev != 0u64 {
+                let fa: [u64; 1] = [prev]
+                let _ = wh_call_ext_safe(WH_SLOT_CRYPT32_CORE, "crypt32.dll", "CertFreeCRLContext", fa)
+            }
+            return .Err(WH_ERR_NOT_SUPPORTED)
+        }
+        if cur == 0u64 {
+            let err = win32_rt_base.tls_get_last_error()
+            if prev == 0u64 && err == WH_ERR_INVALID_HANDLE {
+                return .Err(WH_ERR_INVALID_HANDLE)
+            }
+            prev = 0u64
+            break
+        }
+        prev = cur
+        guard += 1u64
+        let .Ok(pb) = try port_guest_mem.probe_ld64(cur + 8u64) else { continue }
+        let .Ok(cb_u) = try port_guest_mem.probe_ld32(cur + 16u64) else { continue }
+        let n = cb_u.to_u64()
+        if n > 0u64 && n <= 16u64 * 1024u64 * 1024u64 && total + n <= 32u64 * 1024u64 * 1024u64 {
+            if wh_read_safe(pb, n) is .Some(der) {
+                total += n
+                out.push(move der)
+            }
+        }
+    }
+    if prev != 0u64 {
+        let fa: [u64; 1] = [prev]
+        let _ = wh_call_ext_safe(WH_SLOT_CRYPT32_CORE, "crypt32.dll", "CertFreeCRLContext", fa)
+    }
+    .Ok(move out)
+}
