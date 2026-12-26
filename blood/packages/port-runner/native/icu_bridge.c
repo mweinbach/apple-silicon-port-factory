@@ -1346,6 +1346,187 @@ static int32_t dispatch_b(uint32_t subop, const uint64_t a[8], Rd *r, uint64_t *
     }
 }
 
+// ---- Subop 213: MLang console line breaking (W25-1E; leaves 212 untouched) ----
+
+static bool icu_console_space(uint16_t u) {
+    return u == 0x0009u || u == 0x0020u || u == 0x1680u
+        || (u >= 0x2000u && u <= 0x2006u)
+        || (u >= 0x2008u && u <= 0x200Bu)
+        || u == 0x205Fu || u == 0x3000u;
+}
+
+static bool icu_console_hard_break(uint16_t u) {
+    return (u >= 0x000Au && u <= 0x000Du) || u == 0x0085u || u == 0x2028u || u == 0x2029u;
+}
+
+static uint64_t icu_console_width(
+    const uint16_t *cluster,
+    size_t len,
+    int8_t (*f_char_type)(int32_t),
+    int32_t (*f_int_prop)(int32_t, int32_t),
+    int8_t (*f_bin_prop)(int32_t, int32_t)
+) {
+    if (len == 1u && cluster[0] <= 0x007Fu) {
+        return 1u;
+    }
+    bool emoji_style = false;
+    for (size_t i = 0; i < len; i++) {
+        if (cluster[i] == 0xFE0Fu) { emoji_style = true; break; }
+    }
+    uint64_t width = 0u;
+    for (size_t i = 0; i < len; ) {
+        uint32_t cp = 0xFFFDu;
+        uint16_t u0 = cluster[i++];
+        if (u0 >= 0xD800u && u0 <= 0xDBFFu) {
+            if (i < len && cluster[i] >= 0xDC00u && cluster[i] <= 0xDFFFu) {
+                uint16_t u1 = cluster[i++];
+                cp = 0x10000u + (((uint32_t)(u0 - 0xD800u)) << 10) + (uint32_t)(u1 - 0xDC00u);
+            }
+        } else if (u0 < 0xDC00u || u0 > 0xDFFFu) {
+            cp = u0;
+        }
+        int32_t cpi = (int32_t)cp;
+        int8_t ct = f_char_type(cpi);
+        if (ct == 6 || ct == 7 || ct == 16) {
+            continue;
+        }
+        int32_t eaw = f_int_prop(cpi, 0x1004);
+        if (eaw == 3 || eaw == 5 || f_bin_prop(cpi, 58) != 0 || (emoji_style && f_bin_prop(cpi, 57) != 0)) {
+            return 2u;
+        }
+        width = 1u;
+    }
+    return width;
+}
+
+static int32_t icu_break_console_line(uint64_t columns, Rd *r, uint64_t *rep) {
+    const uint8_t *loc_p = NULL;
+    uint32_t loc_len = 0u;
+    uint32_t text_len = 0u;
+    if (!rd_bytes(r, &loc_p, &loc_len) || loc_len > 128u) return ASPF_ICU_INVALID_ARG;
+    for (uint32_t i = 0; i < loc_len; i++) {
+        if (loc_p[i] == 0u) return ASPF_ICU_INVALID_ARG;
+    }
+    if (!rd_u32(r, &text_len) || text_len > 131072u) return ASPF_ICU_INVALID_ARG;
+    size_t text_bytes = (size_t)text_len * 2u;
+    if (text_bytes > r->len - r->off) return ASPF_ICU_INVALID_ARG;
+    const uint8_t *text_p = r->p + r->off;
+
+    void *s_ct = icu_sym("u_charType");
+    void *s_ip = icu_sym("u_getIntPropertyValue");
+    void *s_bp = icu_sym("u_hasBinaryProperty");
+    void *s_open = icu_sym("ubrk_open");
+    void *s_next = icu_sym("ubrk_next");
+    void *s_close = icu_sym("ubrk_close");
+    void *s_isb = icu_sym("ubrk_isBoundary");
+    void *s_prec = icu_sym("ubrk_preceding");
+    if (!s_ct || !s_ip || !s_bp || !s_open || !s_next || !s_close || !s_isb || !s_prec) {
+        return ASPF_ICU_NOT_SUPPORTED;
+    }
+    int8_t (*f_ct)(int32_t) = FN(int8_t(*)(int32_t), s_ct);
+    int32_t (*f_ip)(int32_t, int32_t) = FN(int32_t(*)(int32_t, int32_t), s_ip);
+    int8_t (*f_bp)(int32_t, int32_t) = FN(int8_t(*)(int32_t, int32_t), s_bp);
+    void *(*f_open)(int32_t, const char*, const uint16_t*, int32_t, int32_t*) =
+        FN(void*(*)(int32_t, const char*, const uint16_t*, int32_t, int32_t*), s_open);
+    int32_t (*f_next)(void*) = FN(int32_t(*)(void*), s_next);
+    void (*f_close)(void*) = FN(void(*)(void*), s_close);
+    int8_t (*f_isb)(void*, int32_t) = FN(int8_t(*)(void*, int32_t), s_isb);
+    int32_t (*f_prec)(void*, int32_t) = FN(int32_t(*)(void*, int32_t), s_prec);
+
+    if (text_len == 0u) {
+        rep[0] = 0u; rep[1] = 0u; rep[2] = 1u;
+        return ASPF_ICU_OK;
+    }
+    uint16_t stack_u[256];
+    uint16_t *units = text_len <= 256u ? stack_u : (uint16_t*)malloc(text_bytes);
+    if (!units) return ASPF_ICU_UNAVAILABLE;
+    memcpy(units, text_p, text_bytes);
+
+    size_t hard = (size_t)text_len;
+    for (size_t i = 0; i < (size_t)text_len; i++) {
+        if (icu_console_hard_break(units[i])) { hard = i; break; }
+    }
+    size_t after = hard;
+    if (hard < (size_t)text_len) {
+        after = (units[hard] == 13u && hard + 1u < (size_t)text_len && units[hard + 1u] == 10u)
+            ? hard + 2u : hard + 1u;
+    }
+    if (hard == 0u) {
+        if (units != stack_u) free(units);
+        rep[0] = 0u; rep[1] = (uint64_t)after; rep[2] = 1u;
+        return ASPF_ICU_OK;
+    }
+
+    char loc[129];
+    if (loc_len > 0u) memcpy(loc, loc_p, loc_len);
+    loc[loc_len] = '\0';
+
+    int32_t err = U_ZERO_ERR;
+    void *graphemes = f_open(0, loc, units, (int32_t)hard, &err);
+    if (!graphemes || err > 0) {
+        if (graphemes) f_close(graphemes);
+        if (units != stack_u) free(units);
+        rep[2] = 0u; rep[5] = (uint32_t)err;
+        return ASPF_ICU_OK;
+    }
+    size_t limit = 0u;
+    uint64_t width = 0u;
+    bool failed = false;
+    while (limit < hard) {
+        int32_t nxt = f_next(graphemes);
+        if (nxt <= (int32_t)limit || (size_t)nxt > hard) { failed = true; break; }
+        width += icu_console_width(units + limit, (size_t)nxt - limit, f_ct, f_ip, f_bp);
+        if (width > columns) break;
+        limit = (size_t)nxt;
+    }
+    f_close(graphemes);
+    if (failed) {
+        if (units != stack_u) free(units);
+        rep[2] = 0u;
+        return ASPF_ICU_OK;
+    }
+    if (limit == hard) {
+        if (units != stack_u) free(units);
+        rep[0] = (uint64_t)hard; rep[1] = (uint64_t)after; rep[2] = 1u;
+        return ASPF_ICU_OK;
+    }
+    if (limit == 0u && !icu_console_space(units[0])) {
+        if (units != stack_u) free(units);
+        rep[2] = 0u;
+        return ASPF_ICU_OK;
+    }
+    size_t line = limit;
+    if (limit > 0u && !icu_console_space(units[limit]) && !icu_console_space(units[limit - 1u])) {
+        err = U_ZERO_ERR;
+        void *lines = f_open(2, loc, units, (int32_t)hard, &err);
+        if (!lines || err > 0) {
+            if (lines) f_close(lines);
+            if (units != stack_u) free(units);
+            rep[2] = 0u; rep[5] = (uint32_t)err;
+            return ASPF_ICU_OK;
+        }
+        if (f_isb(lines, (int32_t)limit) == 0) {
+            int32_t boundary = f_prec(lines, (int32_t)limit);
+            if (boundary > 0 && (size_t)boundary <= limit) {
+                line = (size_t)boundary;
+            }
+        }
+        f_close(lines);
+    }
+    while (line > 0u && icu_console_space(units[line - 1u])) {
+        line--;
+    }
+    size_t next_pos = line;
+    while (next_pos < hard && icu_console_space(units[next_pos])) {
+        next_pos++;
+    }
+    if (units != stack_u) free(units);
+    rep[0] = (uint64_t)line;
+    rep[1] = (uint64_t)(next_pos == hard ? after : next_pos);
+    rep[2] = 1u;
+    return ASPF_ICU_OK;
+}
+
 // ---- Top-level entry ----
 
 int32_t aspf_runner_icu_dispatch(
@@ -1409,6 +1590,7 @@ int32_t aspf_runner_icu_dispatch(
         free(buf); return rc;
     }
     case 8: slab_set_owned(a0, (uint8_t)(a1 != 0)); return ASPF_ICU_OK;
+    case 213: return icu_break_console_line(a0, &r, rep_u64);
     default: return ASPF_ICU_NOT_FOUND;
     }
 }

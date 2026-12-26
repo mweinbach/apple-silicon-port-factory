@@ -10,6 +10,14 @@ namespace port_runner
 
 priv const WAVE_CT_MAX_SUBOP: u64 = 79u64
 priv const WAVE_CT_SUBOP_FACE_FILE: u64 = 11u64
+priv const WAVE_CT_SUBOP_DISCOVER_FONT: u64 = 19u64
+priv const WAVE_CT_SUBOP_DW_EXTRACT_RUNS: u64 = 70u64
+priv const WAVE_CT_SUBOP_D3DX_EFFECT26: u64 = 71u64
+priv const WAVE_CT_SUBOP_USP_SSA_INFO: u64 = 79u64
+priv const WAVE_CT_D3DXERR_INVALIDDATA: u64 = 0x8876_0B59u64
+priv const WAVE_CT_MAX_EFFECT_BYTES: u64 = 32u64 * 1024u64 * 1024u64
+priv const WAVE_CT_USP_SSA_GLYPHS: u32 = 0x0000_0080u32
+priv const WAVE_CT_USP_MAX_CHARS: i32 = 65536i32
 
 /// Private FFI surface binding `native/cups_bridge.{h,c}`
 /// (`aspf_runner_cups_dispatch`). Provided directly at
@@ -120,15 +128,396 @@ priv fn wave_ct_sanitize_face_file(h: RunnerHandle, mut buf: Vec<u8>, wn: u64) -
     32u64 + mlen
 }
 
+/// Load an unaligned little-endian `u64` from a byte slice.
+priv fn wave_ct_ld64(s: [u8], off: u64) -> u64 {
+    std.bytes.load_u32_le(s, off).to_u64()
+        | (std.bytes.load_u32_le(s, off + 4u64).to_u64() << 32u64)
+}
+
+/// Dispatch one call directly to `RunnerCoreTextFfi`.
+priv fn wave_ct_call_native(
+    subop: u32,
+    a0: u64,
+    in_data: [u8],
+) -> (i32, [u64; 6]) needs { RunnerCoreTextFfi } {
+    let dummy_in: [u8; 1] = [0u8]
+    let dummy_out: [u8; 1] = [0u8]
+    let rep_u64: [u64; 6] = [0u64; 6]
+    let in_slice: [u8] = if in_data.is_empty() { dummy_in } else { in_data }
+    let rc = RunnerCoreTextFfi.dispatch(
+        subop, a0, 0u64, 0u64, 0u64, 0u64, 0u64, 0u64, 0u64,
+        in_slice, in_data.len().to_u32(), mut dummy_out, 0u32, mut rep_u64,
+    )
+    (rc, rep_u64)
+}
+
+/// `0x0D09:19` (`gdi_discover_session_font` for `W25-3E` `wwin32u`):
+/// - `a0 == 0`: validate UTF-8 `spec` (`1..=4096`), reject leading `\`/`/` or
+///   `|`/`\0`, probe guest VFS (`spec`, `C:\Windows\Fonts\spec`,
+///   `C:\Windows\System32\spec`) and validate SFNT via native `19:1`, then
+///   (for bare names without path separators) probe CoreText available fonts
+///   via native `19:0`. Never discloses host filesystem paths.
+///   Returns `OK`, `r0 = 0|1` (`r1 = 1` VFS, `2` CoreText).
+/// - `a0 == 1`: validate raw SFNT bytes via native `19:1` (`r0 = 0|1`, `r1 = faces`).
+priv fn wave_ct_discover_session_font(
+    ctx: WaveHostCtx,
+    req: port_wave_abi.WaveHostReq,
+    mut rep: port_wave_abi.WaveHostRep,
+    in_data: [u8],
+) -> i32 needs { std.sys.Fs, port_guest_mem.GuestMemSys, RunnerCoreTextFfi } {
+    if req.a0 == 1u64 {
+        if in_data.is_empty() { return port_wave_abi.WAVE_HOST_INVALID_ARG }
+        let (rc, r6) = wave_ct_call_native(19u32, 1u64, in_data)
+        rep.r0 = r6[0]
+        rep.r1 = r6[1]
+        return rc
+    }
+    if req.a0 != 0u64 || in_data.is_empty() || in_data.len() > 4096u64 {
+        return port_wave_abi.WAVE_HOST_INVALID_ARG
+    }
+    let b0 = in_data[0u64]
+    if b0 == 92u8 || b0 == 47u8 {
+        rep.r0 = 0u64
+        return port_wave_abi.WAVE_HOST_OK
+    }
+    for i in 0u64..in_data.len() {
+        let c = in_data[i]
+        if c == 0u8 || c == 124u8 {
+            rep.r0 = 0u64
+            return port_wave_abi.WAVE_HOST_OK
+        }
+    }
+    let .Ok(spec) = try std.text.from_utf8_slice(in_data) else {
+        rep.r0 = 0u64
+        return port_wave_abi.WAVE_HOST_OK
+    }
+    let has_sep = spec.contains("\\") || spec.contains("/") || spec.contains(":")
+    let cands: Vec<str> = [spec.clone()]
+    if !has_sep {
+        cands.push("C:\\Windows\\Fonts\\$spec")
+        cands.push("C:\\Windows\\System32\\$spec")
+    }
+    if make_vfs_snapshot(ctx.h) is .Some(vfs) {
+        for i in 0u64..cands.len() {
+            if (try vfs.resolve_case_insensitive(cands[i])).ok() is .Some(host_p) {
+                if (try std.sys.Fs.read(host_p)).ok() is .Some(bytes) {
+                    if !bytes.is_empty() && bytes.len() <= WAVE_MAX_CRYPTO_IO {
+                        let (rc, r6) = wave_ct_call_native(19u32, 1u64, bytes.view_of())
+                        if rc == port_wave_abi.WAVE_HOST_OK && r6[0] != 0u64 {
+                            rep.r0 = 1u64
+                            rep.r1 = 1u64
+                            return port_wave_abi.WAVE_HOST_OK
+                        }
+                    }
+                }
+            }
+        }
+    }
+    if !has_sep {
+        let (rc, r6) = wave_ct_call_native(19u32, 0u64, in_data)
+        if rc == port_wave_abi.WAVE_HOST_OK && r6[0] != 0u64 {
+            rep.r0 = 1u64
+            rep.r1 = 2u64
+            return port_wave_abi.WAVE_HOST_OK
+        }
+    }
+    rep.r0 = 0u64
+    port_wave_abi.WAVE_HOST_OK
+}
+
+priv fn wave_ct_probe_read(h: RunnerHandle, va: u64, len: u64) -> Option<Vec<u8>> needs {
+    port_guest_mem.GuestMemSys,
+} {
+    if va == 0u64 || len == 0u64 || va > std.u64.MAX - len { return .None }
+    if !runner_subpage_probe(h, va, len, false) { return .None }
+    if !win32_rt_base.direct_probe_span(va, len, false) { return .None }
+    wave_read_host_bytes(va, len)
+}
+
+/// `0x1606:70` (`dwrite_extract_layout_runs`): validate `a0 = text_layout_va`
+/// and probe `IDWriteTextLayout::GetMetrics` (vtable slot 60). Returns an empty
+/// run list (`u32_le 0`) when `lineCount == 0`; returns `WAVE_HOST_NOT_FOUND`
+/// otherwise because `win32-d2d` `IDWriteTextLayout` lives inside
+/// `ExtColdStates.d2d` with no COM text getter and
+/// `DWriteTextRendererHook.Unavailable` (never fabricates glyph runs).
+priv fn wave_ct_dwrite_extract_runs(
+    ctx: WaveHostCtx,
+    req: port_wave_abi.WaveHostReq,
+    mut rep: port_wave_abi.WaveHostRep,
+) -> i32 needs { RunnerHostServices } {
+    let tl = req.a0
+    if tl == 0u64 { return port_wave_abi.WAVE_HOST_INVALID_ARG }
+    let .Some(vb) = wave_ct_probe_read(ctx.h, tl, 8u64) else {
+        return port_wave_abi.WAVE_HOST_NOT_FOUND
+    }
+    let vtbl = wave_ct_ld64(vb.view_of(), 0u64)
+    if vtbl == 0u64 || vtbl > std.u64.MAX - 488u64 { return port_wave_abi.WAVE_HOST_NOT_FOUND }
+    let .Some(sb) = wave_ct_probe_read(ctx.h, vtbl + 60u64 * 8u64, 8u64) else {
+        return port_wave_abi.WAVE_HOST_NOT_FOUND
+    }
+    let gm_va = wave_ct_ld64(sb.view_of(), 0u64)
+    if gm_va == 0u64 { return port_wave_abi.WAVE_HOST_NOT_FOUND }
+    let .Some(page) = acquire_burst_page(ctx.h) else {
+        return port_wave_abi.WAVE_HOST_UNAVAILABLE
+    }
+    defer release_burst_page(ctx.h, page)
+    let zeros: [u8; 36] = [0u8; 36]
+    let _ = (try port_guest_mem.write_from(page.0, zeros)).is_ok()
+    let args: [u64; 2] = [tl, page.0]
+    if t4_call_va_args(ctx, port_wave_abi.WAVE_OP_DISPATCH_DLL_EXPORT, gm_va, args) is .Some(r0) {
+        if u32_lo(r0).cast_signed() >= 0i32 {
+            let line_count = port_guest_mem.GuestMemSys.rd_u32(page.0 + 32u64)
+            if line_count == 0u32 {
+                let empty_runs: [u8; 4] = [0u8; 4]
+                rep.r0 = 0u64
+                return wave_write_host_bytes(req, mut rep, empty_runs)
+            }
+        }
+    }
+    port_wave_abi.WAVE_HOST_NOT_FOUND
+}
+
+priv fn wave_ct_clear_out_ptr(h: RunnerHandle, va: u64) needs { port_guest_mem.GuestMemSys } {
+    if va != 0u64 && runner_subpage_probe(h, va, 8u64, true)
+        && win32_rt_base.direct_probe_span(va, 8u64, true)
+    {
+        let z: [u8; 8] = [0u8; 8]
+        let _ = (try port_guest_mem.write_from(va, z)).is_ok()
+    }
+}
+
+priv fn wave_ct_read_wstr_z(va: u64, max_chars: u64) -> str needs { port_guest_mem.GuestMemSys } {
+    if va == 0u64 { return "" }
+    let units: Vec<u16> = []
+    for i in 0u64..max_chars {
+        let off = i * 2u64
+        if va > std.u64.MAX - off - 2u64 { break }
+        let .Ok(lo) = try port_guest_mem.probe_ld8(va + off) else { break }
+        let .Ok(hi) = try port_guest_mem.probe_ld8(va + off + 1u64) else { break }
+        let u = lo.to_u16() | (hi.to_u16() << 8u16)
+        if u == 0u16 { break }
+        units.push(u)
+    }
+    std.utf16.utf16_to_utf8_lossy(units.view_of())
+}
+
+/// `0x1606:71` (`create_effect_sdk26`): decode 80-byte `EffectCreateRequest`,
+/// load `FileA`/`FileW` via VFS or `ResourceA`/`ResourceW` (`RT_RCDATA`) via
+/// `kernel32.dll`, and forward to `d3dx9_43.dll!D3DXCreateEffect` when
+/// registered (slots `0..=76` match SDK 26; `skip_constants != 0` fails closed
+/// with `WAVE_HOST_NOT_SUPPORTED`).
+priv fn wave_ct_create_effect_sdk26(
+    ctx: WaveHostCtx,
+    mut rep: port_wave_abi.WaveHostRep,
+    in_data: [u8],
+) -> i32 needs { RunnerHostServices } {
+    if in_data.len() < 80u64 { return port_wave_abi.WAVE_HOST_INVALID_ARG }
+    let kind = in_data[0u64]
+    let is_ex = in_data[1u64]
+    let sdk = in_data[2u64]
+    if sdk != 26u8 || kind > 4u8 { return port_wave_abi.WAVE_HOST_INVALID_ARG }
+    let flags = std.bytes.load_u32_le(in_data, 4u64)
+    let device = wave_ct_ld64(in_data, 8u64)
+    let source_ptr = wave_ct_ld64(in_data, 16u64)
+    let source_aux = wave_ct_ld64(in_data, 24u64)
+    let defines = wave_ct_ld64(in_data, 32u64)
+    let include_va = wave_ct_ld64(in_data, 40u64)
+    let skip_constants = wave_ct_ld64(in_data, 48u64)
+    let pool = wave_ct_ld64(in_data, 56u64)
+    let out_effect = wave_ct_ld64(in_data, 64u64)
+    let out_errors = wave_ct_ld64(in_data, 72u64)
+    if device == 0u64 || source_ptr == 0u64 { return port_wave_abi.WAVE_HOST_INVALID_ARG }
+    if is_ex != 0u8 && skip_constants != 0u64 { return port_wave_abi.WAVE_HOST_NOT_SUPPORTED }
+    if wave_resolve_export_va(ctx.h, "d3dx9_43.dll", "D3DXCreateEffect").is_none() {
+        return port_wave_abi.WAVE_HOST_NOT_SUPPORTED
+    }
+    let src_va = source_ptr
+    let src_len = source_aux
+    let owned_va: u64 = 0u64
+    let owned_len: u64 = 0u64
+    defer {
+        if owned_va != 0u64 {
+            let _ = (try port_guest_mem.vm_free(owned_va, owned_len)).is_ok()
+        }
+    }
+    if kind == 1u8 || kind == 2u8 {
+        let win_p = if kind == 2u8 {
+            wave_ct_read_wstr_z(source_ptr, 4096u64)
+        } else {
+            t4_read_cstr_z(source_ptr, 4096u64)
+        }
+        let loaded: Option<Vec<u8>> = if !win_p.is_empty() {
+            if make_vfs_snapshot(ctx.h) is .Some(vfs) {
+                if (try vfs.resolve_case_insensitive(win_p)).ok() is .Some(hp) {
+                    (try std.sys.Fs.read(hp)).ok()
+                } else {
+                    .None
+                }
+            } else {
+                .None
+            }
+        } else {
+            .None
+        }
+        let .Some(bytes) = loaded else {
+            wave_ct_clear_out_ptr(ctx.h, out_effect)
+            wave_ct_clear_out_ptr(ctx.h, out_errors)
+            rep.r0 = WAVE_CT_D3DXERR_INVALIDDATA
+            rep.r1 = 1u64
+            return port_wave_abi.WAVE_HOST_OK
+        }
+        if bytes.is_empty() || bytes.len() > WAVE_CT_MAX_EFFECT_BYTES {
+            wave_ct_clear_out_ptr(ctx.h, out_effect)
+            wave_ct_clear_out_ptr(ctx.h, out_errors)
+            rep.r0 = WAVE_CT_D3DXERR_INVALIDDATA
+            rep.r1 = 1u64
+            return port_wave_abi.WAVE_HOST_OK
+        }
+        let ps = host_page_bytes()
+        let alloc_sz = (bytes.len() + ps - 1u64) & (std.u64.MAX ^ (ps - 1u64))
+        let .Ok(va) = try port_guest_mem.vm_alloc(0u64, alloc_sz, port_guest_mem.PROT_RW, false) else {
+            return port_wave_abi.WAVE_HOST_UNAVAILABLE
+        }
+        if (try port_guest_mem.write_from(va, bytes.view_of())).is_err() {
+            let _ = (try port_guest_mem.vm_free(va, alloc_sz)).is_ok()
+            return port_wave_abi.WAVE_HOST_ACCESS_DENIED
+        }
+        owned_va = va
+        owned_len = alloc_sz
+        src_va = va
+        src_len = bytes.len()
+    } else if kind == 3u8 || kind == 4u8 {
+        let find_sym = if kind == 4u8 { "FindResourceW" } else { "FindResourceA" }
+        let fa: [u64; 3] = [source_aux, source_ptr, 10u64] // RT_RCDATA
+        let hres = t4_call_export(ctx, "kernel32.dll", find_sym, fa) ?? 0u64
+        let sa: [u64; 2] = [source_aux, hres]
+        let rsz = if hres != 0u64 {
+            u32_lo(t4_call_export(ctx, "kernel32.dll", "SizeofResource", sa) ?? 0u64).to_u64()
+        } else {
+            0u64
+        }
+        let hglob = if rsz > 0u64 {
+            t4_call_export(ctx, "kernel32.dll", "LoadResource", sa) ?? 0u64
+        } else {
+            0u64
+        }
+        let la: [u64; 1] = [hglob]
+        let rptr = if hglob != 0u64 {
+            t4_call_export(ctx, "kernel32.dll", "LockResource", la) ?? 0u64
+        } else {
+            0u64
+        }
+        if rptr == 0u64 || rsz == 0u64 || rsz > WAVE_CT_MAX_EFFECT_BYTES {
+            wave_ct_clear_out_ptr(ctx.h, out_effect)
+            wave_ct_clear_out_ptr(ctx.h, out_errors)
+            rep.r0 = WAVE_CT_D3DXERR_INVALIDDATA
+            rep.r1 = 1u64
+            return port_wave_abi.WAVE_HOST_OK
+        }
+        src_va = rptr
+        src_len = rsz
+    }
+    let ca: [u64; 9] = [
+        device, src_va, src_len, defines, include_va, flags.to_u64(), pool, out_effect, out_errors,
+    ]
+    let .Some(hr) = t4_call_export(ctx, "d3dx9_43.dll", "D3DXCreateEffect", ca) else {
+        return port_wave_abi.WAVE_HOST_NOT_SUPPORTED
+    }
+    rep.r0 = u32_lo(hr).to_u64()
+    rep.r1 = 1u64
+    port_wave_abi.WAVE_HOST_OK
+}
+
+/// `0x1606:79` (`usp_ssa_info`): snapshot a `SCRIPT_STRING_ANALYSIS` handle
+/// via `usp10.dll` (`ScriptString_pSize`, `ScriptString_pcOutChars`,
+/// `ScriptStringCPtoX`), matching `win32-media-extra`'s single-run LTR layout.
+priv fn wave_ct_usp_ssa_info(
+    ctx: WaveHostCtx,
+    req: port_wave_abi.WaveHostReq,
+    mut rep: port_wave_abi.WaveHostRep,
+) -> i32 needs { RunnerHostServices } {
+    let ssa = req.a0
+    if ssa == 0u64 { return port_wave_abi.WAVE_HOST_INVALID_ARG }
+    let a1: [u64; 1] = [ssa]
+    if (t4_call_export(ctx, "usp10.dll", "ScriptString_pSize", a1) ?? 0u64) == 0u64 {
+        return port_wave_abi.WAVE_HOST_NOT_FOUND
+    }
+    let pc_va = t4_call_export(ctx, "usp10.dll", "ScriptString_pcOutChars", a1) ?? 0u64
+    if pc_va == 0u64 { return port_wave_abi.WAVE_HOST_NOT_FOUND }
+    let .Some(pcb) = wave_ct_probe_read(ctx.h, pc_va, 4u64) else {
+        return port_wave_abi.WAVE_HOST_NOT_FOUND
+    }
+    let out_chars = std.bytes.load_u32_le(pcb.view_of(), 0u64).cast_signed()
+    if out_chars < 0i32 || out_chars > WAVE_CT_USP_MAX_CHARS {
+        return port_wave_abi.WAVE_HOST_NOT_FOUND
+    }
+    let b = std.bytes.Bytes.with_capacity(64u64 + out_chars.to_u64() * 8u64)
+    b.push_u32_le(WAVE_CT_USP_SSA_GLYPHS)
+    b.push_u32_le(out_chars.cast_unsigned())
+    b.push_u64_le(0u64) // log_attr_va
+    if out_chars == 0i32 {
+        b.push_u32_le(0u32) // num_runs
+        b.push_u32_le(0u32) // num_vis
+    } else {
+        let n = out_chars.to_u64()
+        let .Some(page) = acquire_burst_page(ctx.h) else {
+            return port_wave_abi.WAVE_HOST_UNAVAILABLE
+        }
+        defer release_burst_page(ctx.h, page)
+        let xs: Vec<i32> = Vec.with_capacity(n + 1u64)
+        for i in 0u64..n {
+            port_guest_mem.GuestMemSys.wr_u32(page.0, 0u32)
+            let ca: [u64; 4] = [ssa, i, 0u64, page.0]
+            let .Some(hr) = t4_call_export(ctx, "usp10.dll", "ScriptStringCPtoX", ca) else {
+                return port_wave_abi.WAVE_HOST_NOT_FOUND
+            }
+            if u32_lo(hr).cast_signed() < 0i32 { return port_wave_abi.WAVE_HOST_NOT_FOUND }
+            xs.push(port_guest_mem.GuestMemSys.rd_u32(page.0).cast_signed())
+        }
+        port_guest_mem.GuestMemSys.wr_u32(page.0, 0u32)
+        let ea: [u64; 4] = [ssa, n - 1u64, 1u64, page.0]
+        let .Some(ehr) = t4_call_export(ctx, "usp10.dll", "ScriptStringCPtoX", ea) else {
+            return port_wave_abi.WAVE_HOST_NOT_FOUND
+        }
+        if u32_lo(ehr).cast_signed() < 0i32 { return port_wave_abi.WAVE_HOST_NOT_FOUND }
+        xs.push(port_guest_mem.GuestMemSys.rd_u32(page.0).cast_signed())
+
+        b.push_u32_le(1u32) // num_runs
+        b.push_u32_le(0u32) // char_pos
+        b.push_u16_le(1u16) // analysis_word0 (Latin LTR)
+        b.push_u16_le(0u16) // analysis_state
+        b.push_u32_le(out_chars.cast_unsigned())
+        b.push_u32_le(out_chars.cast_unsigned())
+        for i in 0u64..n { b.push_u16_le(i.to_u16()) }
+        for _ in 0u64..n { b.push_u16_le(0x0010u16) }
+        for i in 0u64..n {
+            let adv = std.i32.wrapping_sub(xs[i + 1u64], xs[i])
+            b.push_u32_le(adv.cast_unsigned())
+        }
+        b.push_u32_le(1u32) // num_vis
+        b.push_u32_le(0u32) // vis_to_log[0]
+    }
+    let out = std.bytes.Bytes.into_vec(move b)
+    wave_write_host_bytes(req, mut rep, out.view_of())
+}
+
 /// Dispatch `WAVE_OP_CORETEXT_FONT_OP` (`0x0D09`) or
 /// `WAVE_OP_GDIPLUS_DWRITE_OP` (`0x1606`).
 priv fn wave_op_coretext_font(
     ctx: WaveHostCtx,
     req: port_wave_abi.WaveHostReq,
     mut rep: port_wave_abi.WaveHostRep,
-) -> i32 needs { port_guest_mem.GuestMemSys, RunnerCoreTextFfi } {
+) -> i32 needs { RunnerHostServices, RunnerCoreTextFfi } {
     if !wave_ct_subop_allowed(req.op, req.subop) {
         return port_wave_abi.WAVE_HOST_NOT_SUPPORTED
+    }
+    if req.op == port_wave_abi.WAVE_OP_GDIPLUS_DWRITE_OP {
+        if req.subop == WAVE_CT_SUBOP_DW_EXTRACT_RUNS {
+            return wave_ct_dwrite_extract_runs(ctx, req, mut rep)
+        }
+        if req.subop == WAVE_CT_SUBOP_USP_SSA_INFO {
+            return wave_ct_usp_ssa_info(ctx, req, mut rep)
+        }
     }
     let in_len = req.in_len.to_u64()
     if in_len > WAVE_MAX_CRYPTO_IO || (in_len > 0u64 && req.in_ptr == 0u64) {
@@ -141,6 +530,12 @@ priv fn wave_op_coretext_font(
         move d
     } else {
         []
+    }
+    if req.op == port_wave_abi.WAVE_OP_CORETEXT_FONT_OP && req.subop == WAVE_CT_SUBOP_DISCOVER_FONT {
+        return wave_ct_discover_session_font(ctx, req, mut rep, in_data.view_of())
+    }
+    if req.op == port_wave_abi.WAVE_OP_GDIPLUS_DWRITE_OP && req.subop == WAVE_CT_SUBOP_D3DX_EFFECT26 {
+        return wave_ct_create_effect_sdk26(ctx, mut rep, in_data.view_of())
     }
     let dummy_in: [u8; 1] = [0u8]
     let out_cap = if req.out_ptr == 0u64 {
@@ -190,8 +585,8 @@ priv fn wave_op_coretext_font(
 }
 
 /// Dispatch `WAVE_OP_CUPS_PRINT_OP` (`0x1902`) to `native/cups_bridge.{h,c}`
-/// (macOS-only `dlopen("/usr/lib/libcups.2.dylib")`; stub returns
-/// `WAVE_HOST_UNAVAILABLE` until `W25-1E` fills `cups_bridge.c`).
+/// (macOS-only `dlopen("/usr/lib/libcups.2.dylib")`; returns
+/// `WAVE_HOST_UNAVAILABLE` on iOS without linking `libcups`).
 priv fn wave_op_cups_print(
     _ctx: WaveHostCtx,
     req: port_wave_abi.WaveHostReq,

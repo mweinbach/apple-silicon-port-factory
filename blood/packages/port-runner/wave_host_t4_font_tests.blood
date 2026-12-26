@@ -1,0 +1,604 @@
+// SPDX-License-Identifier: MIT OR Apache-2.0
+/// Live tests for Wave 25-1E `WaveHost` v2 extensions:
+/// - `0x1902:0` (CUPS printer discovery via `dlopen`)
+/// - `0x1801:0,213` (ICU console layout & line break; leaves `212` at `-3`)
+/// - `0x0D09:19` (`gdi_discover_session_font` VFS + CoreText)
+/// - `0x1606:64` (`gdi_blt_tile`), `65`/`72` (blob caches),
+///   `70`/`71`/`79` (DWrite/D3DX26/USP10 validation),
+///   `73..=77` (GDI+ TIFF/PNG/GIF/JPEG metadata & indexed TIFF),
+///   `78` (ImageIO JPEG encode)
+/// - `0x1203:10` (live from `W25-1F`) and `0x0C04:10` (stub `-38` until `W25-2F`).
+namespace port_runner
+
+priv fn w25_t4_crc32(d: [u8]) -> u32 {
+    let v = 0xFFFF_FFFFu32
+    for i in 0u64..d.len() {
+        v = v ^ d[i].to_u32()
+        for _ in 0u32..8u32 {
+            v = if (v & 1u32) != 0u32 { (v >> 1u32) ^ 0xEDB8_8320u32 } else { v >> 1u32 }
+        }
+    }
+    v ^ 0xFFFF_FFFFu32
+}
+
+priv fn w25_t4_png_chunk(mut b: std.bytes.Bytes, kind: str, pay: [u8]) {
+    let kb = std.bytes.of_str(kind)
+    b.push_u32_be(pay.len().to_u32())
+    let tmp = std.bytes.Bytes.with_capacity(4u64 + pay.len())
+    tmp.push_bytes(kb.view_of())
+    tmp.push_bytes(pay)
+    let tv = std.bytes.Bytes.into_vec(move tmp)
+    b.push_bytes(tv.view_of())
+    b.push_u32_be(w25_t4_crc32(tv.view_of()))
+}
+
+priv fn w25_t4_min_png(with_plte: bool, with_srgb: bool) -> Vec<u8> {
+    let b = std.bytes.Bytes.new()
+    let sig: [u8; 8] = [0x89u8, 80u8, 78u8, 71u8, 13u8, 10u8, 26u8, 10u8]
+    b.push_bytes(sig)
+    let ihdr: [u8; 13] = [
+        0u8, 0u8, 0u8, 1u8, 0u8, 0u8, 0u8, 1u8, 8u8,
+        if with_plte { 3u8 } else { 2u8 }, 0u8, 0u8, 0u8,
+    ]
+    w25_t4_png_chunk(mut b, "IHDR", ihdr)
+    if with_srgb {
+        let sr: [u8; 1] = [0u8]
+        w25_t4_png_chunk(mut b, "sRGB", sr)
+    }
+    if with_plte {
+        let plte: [u8; 6] = [255u8, 0u8, 0u8, 0u8, 255u8, 0u8]
+        w25_t4_png_chunk(mut b, "PLTE", plte)
+    }
+    let idat: [u8; 1] = [0u8]
+    w25_t4_png_chunk(mut b, "IDAT", idat)
+    let empty: [u8; 0] = []
+    w25_t4_png_chunk(mut b, "IEND", empty)
+    std.bytes.Bytes.into_vec(move b)
+}
+
+priv fn w25_t4_has_subslice(hay: [u8], needle: [u8]) -> bool {
+    if needle.is_empty() || needle.len() > hay.len() { return false }
+    let lim = hay.len() - needle.len() + 1u64
+    for i in 0u64..lim {
+        let ok = true
+        for j in 0u64..needle.len() {
+            if hay[i + j] != needle[j] { ok = false; break }
+        }
+        if ok { return true }
+    }
+    false
+}
+
+priv fn w25_t4_has_str(hay: [u8], s: str) -> bool {
+    let nb = std.bytes.of_str(s)
+    w25_t4_has_subslice(hay, nb.view_of())
+}
+
+priv fn w25_t4_push_empty_props(mut b: std.bytes.Bytes) {
+    let z: [u8; 28] = [0u8; 28]
+    b.push_bytes(z)
+}
+
+priv fn w25_t4_push_prop_item(mut b: std.bytes.Bytes, id: u32, kind: u16, edited: bool, data: [u8]) {
+    b.push_u32_le(id)
+    b.push_u16_le(kind)
+    b.push_byte(if edited { 1u8 } else { 0u8 })
+    b.push_byte(0u8)
+    b.push_u32_le(data.len().to_u32())
+    b.push_bytes(data)
+}
+
+priv fn w25_t4_icu_break(loc: str, units: [u16], cols: u64) -> (i32, port_wave_abi.WaveHostRep) needs {
+    port_wave_abi.WaveHostSys,
+    port_guest_mem.GuestMemSys,
+} {
+    let lb = std.bytes.of_str(loc)
+    let b = std.bytes.Bytes.with_capacity(8u64 + lb.len() + units.len() * 2u64)
+    b.push_u32_le(lb.len().to_u32())
+    b.push_bytes(lb.view_of())
+    b.push_u32_le(units.len().to_u32())
+    for i in 0u64..units.len() { b.push_u16_le(units[i]) }
+    let pv = std.bytes.Bytes.into_vec(move b)
+    let eo: [u8; 0] = []
+    w24_ct_call(port_wave_abi.WAVE_OP_ICU_OP, 213u64, cols, 0u64, 0u64, 0u64, 0u64, 0u64, pv.view_of(), mut eo)
+}
+
+priv fn w25_t4_blt_hdr(
+    ty: u32, op: u32, dw: u32, dh: u32,
+    p0x: i32, p0y: i32, p1x: i32, p1y: i32, p2x: i32, p2y: i32,
+    sw: u32, sh: u32, sx: i32, sy: i32, srw: i32, srh: i32,
+    mw: u32, mh: u32, stm: i32, fl: u32, bk: u32, bc: u32, bh: u32, btw: u32, bth: u32, bg: u32,
+) -> std.bytes.Bytes {
+    let b = std.bytes.Bytes.with_capacity(256u64)
+    b.push_u32_le(ty)
+    b.push_u32_le(op)
+    b.push_u32_le(dw)
+    b.push_u32_le(dh)
+    b.push_u32_le(p0x.cast_unsigned())
+    b.push_u32_le(p0y.cast_unsigned())
+    b.push_u32_le(p1x.cast_unsigned())
+    b.push_u32_le(p1y.cast_unsigned())
+    b.push_u32_le(p2x.cast_unsigned())
+    b.push_u32_le(p2y.cast_unsigned())
+    b.push_u32_le(sw)
+    b.push_u32_le(sh)
+    b.push_u32_le(sx.cast_unsigned())
+    b.push_u32_le(sy.cast_unsigned())
+    b.push_u32_le(srw.cast_unsigned())
+    b.push_u32_le(srh.cast_unsigned())
+    // identity source matrix [1,0,0,1,0,0]
+    b.push_u32_le(0x3F80_0000u32)
+    b.push_u32_le(0u32)
+    b.push_u32_le(0u32)
+    b.push_u32_le(0x3F80_0000u32)
+    b.push_u32_le(0u32)
+    b.push_u32_le(0u32)
+    b.push_u32_le(mw)
+    b.push_u32_le(mh)
+    b.push_u32_le(0u32)
+    b.push_u32_le(0u32)
+    b.push_u32_le(stm.cast_unsigned())
+    b.push_u32_le(fl)
+    b.push_u32_le(bk)
+    b.push_u32_le(bc)
+    b.push_u32_le(bh)
+    b.push_u32_le(btw)
+    b.push_u32_le(bth)
+    b.push_u32_le(bg)
+    b.push_u32_le(0u32)
+    b.push_u32_le(0u32)
+    move b
+}
+
+priv fn w25_t4_verify_cups_icu_font() needs {
+    port_wave_abi.WaveHostSys,
+    port_guest_mem.GuestMemSys,
+} {
+    let ei: [u8; 0] = []
+    let eo: [u8; 0] = []
+    let ok = port_wave_abi.WAVE_HOST_OK
+    let inv = port_wave_abi.WAVE_HOST_INVALID_ARG
+    let small = port_wave_abi.WAVE_HOST_BUFFER_TOO_SMALL
+    let nf = port_wave_abi.WAVE_HOST_NOT_FOUND
+    let unsup = port_wave_abi.WAVE_HOST_NOT_SUPPORTED
+
+    // 1. 0x1902 CUPS discovery (macOS live via dlopen; zero libcups link).
+    let op_cups = port_wave_abi.WAVE_OP_CUPS_PRINT_OP
+    assert w24_ct_call(op_cups, 99u64, 0u64, 0u64, 0u64, 0u64, 0u64, 0u64, ei, mut eo).0 == unsup
+    let tiny: [u8; 2] = [0u8; 2]
+    let (rcs, rs) = w24_ct_call(op_cups, 0u64, 0u64, 0u64, 0u64, 0u64, 0u64, 0u64, ei, mut tiny)
+    assert (rcs == small && rs.out_len >= 4u32) || rcs == port_wave_abi.WAVE_HOST_UNAVAILABLE
+    if rcs == small {
+        let cap = rs.out_len.to_u64() + 1024u64
+        let cbuf = Vec.zeroed_u8(cap)
+        let (rc0, r0) = w24_ct_call(op_cups, 0u64, 0u64, 0u64, 0u64, 0u64, 0u64, 0u64, ei, mut cbuf.view_of_mut())
+        assert rc0 == ok && r0.out_len >= 4u32
+        let cnt = std.bytes.load_u32_le(cbuf.view_of(), 0u64).to_u64()
+        assert cnt == r0.r0
+        let pos: u64 = 4u64
+        let end = r0.out_len.to_u64()
+        for _ in 0u64..cnt {
+            assert pos + 13u64 <= end
+            assert cbuf[pos] <= 1u8
+            pos += 1u64
+            for _f in 0u32..3u32 {
+                let fl = std.bytes.load_u32_le(cbuf.view_of(), pos).to_u64()
+                pos += 4u64
+                assert fl <= end - pos
+                pos += fl
+            }
+        }
+        assert pos == end
+    }
+
+    // 2. 0x1203:10 NLS language-group LCIDs (from W25-1F) & 0x0C04:10 stub (-38).
+    let lbuf = Vec.zeroed_u8(4096u64)
+    let (rcl, rl) = w24_ct_call(port_wave_abi.WAVE_OP_LOCALE_INFO, 10u64, 0u64, 0u64, 0u64, 0u64, 0u64, 0u64, ei, mut lbuf.view_of_mut())
+    assert rcl == ok && rl.out_len >= 400u32 && (rl.out_len % 4u32) == 0u32
+    let rc_name = std.bytes.of_str("RICHEDIT")
+    let (rcr, _rr) = w24_ct_call(port_wave_abi.WAVE_OP_USER32_CLASS_OP, 10u64, 0u64, 0u64, 0u64, 0u64, 0u64, 0u64, rc_name.view_of(), mut eo)
+    assert rcr == port_wave_abi.WAVE_HOST_UNAVAILABLE
+
+    // 3. 0x1801:0 (8 symbols), 212 untouched (-3), 213 console line break.
+    let op_icu = port_wave_abi.WAVE_OP_ICU_OP
+    let syms: [str; 8] = [
+        "u_charType", "u_getIntPropertyValue", "u_hasBinaryProperty",
+        "ubrk_open", "ubrk_next", "ubrk_close", "ubrk_isBoundary", "ubrk_preceding",
+    ]
+    for i in 0u64..8u64 {
+        let sb = std.bytes.of_str(syms[i])
+        let (rc, rp) = w24_ct_call(op_icu, 0u64, 0u64, 0u64, 0u64, 0u64, 0u64, 0u64, sb.view_of(), mut eo)
+        assert rc == ok && rp.r0 == 1u64
+    }
+    assert w24_ct_call(op_icu, 212u64, 0u64, 0u64, 0u64, 0u64, 0u64, 0u64, ei, mut eo).0 == nf
+    assert w24_ct_call(op_icu, 213u64, 10u64, 0u64, 0u64, 0u64, 0u64, 0u64, ei, mut eo).0 == inv
+    let nul_loc: [u8; 10] = [2u8, 0u8, 0u8, 0u8, 97u8, 0u8, 0u8, 0u8, 0u8, 0u8]
+    assert w24_ct_call(op_icu, 213u64, 10u64, 0u64, 0u64, 0u64, 0u64, 0u64, nul_loc, mut eo).0 == inv
+    let empty_u: [u16; 0] = []
+    let (re, rpe) = w25_t4_icu_break("en_US", empty_u, 10u64)
+    assert re == ok && rpe.r0 == 0u64 && rpe.r1 == 0u64 && rpe.r2 == 1u64
+    // "hi there" (8 chars) in 5 cols -> "hi" (2, 3)
+    let u_hi: [u16; 8] = [104u16, 105u16, 32u16, 116u16, 104u16, 101u16, 114u16, 101u16]
+    let (rhi, rphi) = w25_t4_icu_break("en_US", u_hi, 5u64)
+    assert rhi == ok && rphi.r2 == 1u64 && rphi.r0 == 2u64 && rphi.r1 == 3u64
+    // CJK: 2 wide chars (4 cols) in 3 cols -> 1 char (1, 1); in 1 col -> no fit (r2=0)
+    let u_cjk: [u16; 2] = [0x4E2Du16, 0x6587u16]
+    let (rc1, rpc1) = w25_t4_icu_break("zh_CN", u_cjk, 3u64)
+    assert rc1 == ok && rpc1.r2 == 1u64 && rpc1.r0 == 1u64 && rpc1.r1 == 1u64
+    let (rc0, rpc0) = w25_t4_icu_break("zh_CN", u_cjk, 1u64)
+    assert rc0 == ok && rpc0.r2 == 0u64
+    // Combining mark: "e\u0301x" = 2 cols in 2 cols -> all 3 UTF-16 units fit
+    let u_comb: [u16; 3] = [101u16, 0x0301u16, 120u16]
+    let (rcm, rpcm) = w25_t4_icu_break("en_US", u_comb, 2u64)
+    assert rcm == ok && rpcm.r2 == 1u64 && rpcm.r0 == 3u64 && rpcm.r1 == 3u64
+    // Emoji surrogate pair U+1F600 (2 UTF-16 units, width 2) in 1 col -> no fit; in 2 cols -> fits
+    let u_emo: [u16; 2] = [0xD83Du16, 0xDE00u16]
+    assert w25_t4_icu_break("en_US", u_emo, 1u64).1.r2 == 0u64
+    let (rem, rpem) = w25_t4_icu_break("en_US", u_emo, 2u64)
+    assert rem == ok && rpem.r2 == 1u64 && rpem.r0 == 2u64 && rpem.r1 == 2u64
+    // Hard break CRLF: "a\r\nb" -> (1, 3)
+    let u_crlf: [u16; 4] = [97u16, 13u16, 10u16, 98u16]
+    let (rcrlf, rpcrlf) = w25_t4_icu_break("en_US", u_crlf, 10u64)
+    assert rcrlf == ok && rpcrlf.r2 == 1u64 && rpcrlf.r0 == 1u64 && rpcrlf.r1 == 3u64
+
+    // 4. 0x0D09:19 gdi_discover_session_font
+    let op_ct = port_wave_abi.WAVE_OP_CORETEXT_FONT_OP
+    assert w24_ct_call(op_ct, 19u64, 0u64, 0u64, 0u64, 0u64, 0u64, 0u64, ei, mut eo).0 == inv
+    assert w24_ct_call(op_ct, 19u64, 1u64, 0u64, 0u64, 0u64, 0u64, 0u64, ei, mut eo).0 == inv
+    let helv = std.bytes.of_str("helvetica")
+    let (rhv, rphv) = w24_ct_call(op_ct, 19u64, 0u64, 0u64, 0u64, 0u64, 0u64, 0u64, helv.view_of(), mut eo)
+    assert rhv == ok && rphv.r0 == 1u64 && rphv.r1 == 2u64
+    assert w24_ct_call(op_ct, 19u64, 2u64, 0u64, 0u64, 0u64, 0u64, 0u64, helv.view_of(), mut eo).0 == inv
+    let nope = std.bytes.of_str("NoSuchFont_W25_1E_XYZ")
+    assert w24_ct_call(op_ct, 19u64, 0u64, 0u64, 0u64, 0u64, 0u64, 0u64, nope.view_of(), mut eo).1.r0 == 0u64
+    let bad_s = std.bytes.of_str("/etc/passwd")
+    assert w24_ct_call(op_ct, 19u64, 0u64, 0u64, 0u64, 0u64, 0u64, 0u64, bad_s.view_of(), mut eo).1.r0 == 0u64
+    let bad_p = std.bytes.of_str("a|b.ttf")
+    assert w24_ct_call(op_ct, 19u64, 0u64, 0u64, 0u64, 0u64, 0u64, 0u64, bad_p.view_of(), mut eo).1.r0 == 0u64
+    assert w24_ct_call(op_ct, 19u64, 1u64, 0u64, 0u64, 0u64, 0u64, 0u64, helv.view_of(), mut eo).1.r0 == 0u64
+}
+
+priv fn w25_t4_verify_blt_and_caches() needs {
+    port_wave_abi.WaveHostSys,
+    port_guest_mem.GuestMemSys,
+} {
+    let op_gp = port_wave_abi.WAVE_OP_GDIPLUS_DWRITE_OP
+    let ei: [u8; 0] = []
+    let eo: [u8; 0] = []
+    let ok = port_wave_abi.WAVE_HOST_OK
+    let inv = port_wave_abi.WAVE_HOST_INVALID_ARG
+    let small = port_wave_abi.WAVE_HOST_BUFFER_TOO_SMALL
+    let nf = port_wave_abi.WAVE_HOST_NOT_FOUND
+    let unsup = port_wave_abi.WAVE_HOST_NOT_SUPPORTED
+
+    assert w24_ct_call(op_gp, 80u64, 0u64, 0u64, 0u64, 0u64, 0u64, 0u64, ei, mut eo).0 == unsup
+    assert w24_ct_call(op_gp, 64u64, 0u64, 0u64, 0u64, 0u64, 0u64, 0u64, ei, mut eo).0 == inv
+
+    // 64: PatBlt PATCOPY solid red (COLORREF 0x000000FF -> ARGB 0xFFFF0000) on 2x2
+    let b = w25_t4_blt_hdr(0u32, 0x00F0_0021u32, 2u32, 2u32, 0, 0, 2, 0, 0, 2,
+        0u32, 0u32, 0, 0, 0, 0, 0u32, 0u32, 3, 1u32, 1u32, 0x0000_00FFu32, 0u32, 0u32, 0u32, 0u32)
+    for _ in 0u32..4u32 { b.push_u32_le(0xFF00_0000u32) }
+    let pv = std.bytes.Bytes.into_vec(move b)
+    let out16: [u8; 16] = [0u8; 16]
+    assert w24_ct_call(op_gp, 64u64, 0u64, 0u64, 0u64, 0u64, 0u64, 0u64, pv.view_of(), mut out16).0 == ok
+    assert std.bytes.load_u32_le(out16, 0u64) == 0xFFFF_0000u32
+    assert std.bytes.load_u32_le(out16, 12u64) == 0xFFFF_0000u32
+
+    // 64: PatBlt null brush -> no-op
+    let bn = w25_t4_blt_hdr(0u32, 0x00F0_0021u32, 1u32, 1u32, 0, 0, 1, 0, 0, 1,
+        0u32, 0u32, 0, 0, 0, 0, 0u32, 0u32, 3, 1u32, 0u32, 0u32, 0u32, 0u32, 0u32, 0u32)
+    bn.push_u32_le(0x1234_5678u32)
+    let pvn = std.bytes.Bytes.into_vec(move bn)
+    let out4: [u8; 4] = [0u8; 4]
+    assert w24_ct_call(op_gp, 64u64, 0u64, 0u64, 0u64, 0u64, 0u64, 0u64, pvn.view_of(), mut out4).0 == ok
+    assert std.bytes.load_u32_le(out4, 0u64) == 0x1234_5678u32
+
+    // 64: MaskBlt (ty=78) fg=SRCCOPY(0xCC), bg=DSTINVERT(0x55) on 2x1
+    let bm = w25_t4_blt_hdr(78u32, 0x55CC_0000u32, 2u32, 1u32, 0, 0, 2, 0, 0, 1,
+        2u32, 1u32, 0, 0, 2, 1, 2u32, 1u32, 3, 0u32, 0u32, 0u32, 0u32, 0u32, 0u32, 0u32)
+    bm.push_u32_le(0x0000_0010u32)
+    bm.push_u32_le(0x0000_0010u32)
+    bm.push_u32_le(0xFFAA_BBCCu32)
+    bm.push_u32_le(0xFF11_2233u32)
+    bm.push_byte(1u8)
+    bm.push_byte(0u8)
+    let pvm = std.bytes.Bytes.into_vec(move bm)
+    let out8: [u8; 8] = [0u8; 8]
+    assert w24_ct_call(op_gp, 64u64, 0u64, 0u64, 0u64, 0u64, 0u64, 0u64, pvm.view_of(), mut out8).0 == ok
+    assert std.bytes.load_u32_le(out8, 0u64) == 0xFFAA_BBCCu32
+    assert std.bytes.load_u32_le(out8, 4u64) == (0x0000_0010u32 ^ 0xFFFF_FFFFu32)
+
+    // 64: PlgBlt (ty=79) identity 1x1 + HALFTONE StretchBlt 1x1->2x2
+    let bp = w25_t4_blt_hdr(79u32, 0u32, 2u32, 2u32, 0, 0, 2, 0, 0, 2,
+        1u32, 1u32, 0, 0, 1, 1, 0u32, 0u32, 4, 0u32, 0u32, 0u32, 0u32, 0u32, 0u32, 0u32)
+    for _ in 0u32..4u32 { bp.push_u32_le(0u32) }
+    bp.push_u32_le(0xFF10_2030u32)
+    let pvp = std.bytes.Bytes.into_vec(move bp)
+    assert w24_ct_call(op_gp, 64u64, 0u64, 0u64, 0u64, 0u64, 0u64, 0u64, pvp.view_of(), mut out16).0 == ok
+    assert std.bytes.load_u32_le(out16, 8u64) == 0xFF10_2030u32
+
+    let bh = w25_t4_blt_hdr(0u32, 0x00CC_0020u32, 2u32, 2u32, 0, 0, 2, 0, 0, 2,
+        1u32, 1u32, 0, 0, 1, 1, 0u32, 0u32, 4, 0u32, 0u32, 0u32, 0u32, 0u32, 0u32, 0u32)
+    for _ in 0u32..4u32 { bh.push_u32_le(0u32) }
+    bh.push_u32_le(0xFF00_FF00u32)
+    let pvh = std.bytes.Bytes.into_vec(move bh)
+    assert w24_ct_call(op_gp, 64u64, 0u64, 0u64, 0u64, 0u64, 0u64, 0u64, pvh.view_of(), mut out16).0 == ok
+    assert (std.bytes.load_u32_le(out16, 0u64) & 0x00FF_FF00u32) == 0x0000_FF00u32
+
+    // 65 & 72: blob caches put/get/small/remove
+    let subs: [u64; 2] = [65u64, 72u64]
+    for si in 0u64..2u64 {
+        let sub = subs[si]
+        assert w24_ct_call(op_gp, sub, 0u64, 0u64, 0u64, 0u64, 0u64, 0u64, ei, mut eo).0 == inv
+        assert w24_ct_call(op_gp, sub, 0u64, 0x9999u64, 0u64, 0u64, 0u64, 0u64, ei, mut eo).0 == nf
+        let blob: [u8; 5] = [1u8, 2u8, 3u8, 4u8, 5u8]
+        assert w24_ct_call(op_gp, sub, 1u64, 0x4242u64, 7u64, 0u64, 0u64, 0u64, blob, mut eo).0 == ok
+        let t2: [u8; 2] = [0u8; 2]
+        let (rs, rps) = w24_ct_call(op_gp, sub, 0u64, 0x4242u64, 0u64, 0u64, 0u64, 0u64, ei, mut t2)
+        assert rs == small && rps.out_len == 5u32 && rps.r0 == 7u64
+        let g5: [u8; 5] = [0u8; 5]
+        let (rg, rpg) = w24_ct_call(op_gp, sub, 0u64, 0x4242u64, 0u64, 0u64, 0u64, 0u64, ei, mut g5)
+        assert rg == ok && rpg.out_len == 5u32 && g5[4] == 5u8
+        assert w24_ct_call(op_gp, sub, 2u64, 0x4242u64, 0u64, 0u64, 0u64, 0u64, ei, mut eo).0 == ok
+        assert w24_ct_call(op_gp, sub, 0u64, 0x4242u64, 0u64, 0u64, 0u64, 0u64, ei, mut eo).0 == nf
+    }
+
+    // 70, 71, 79: validation / honest NOT_FOUND / NOT_SUPPORTED
+    assert w24_ct_call(op_gp, 70u64, 0u64, 0u64, 0u64, 0u64, 0u64, 0u64, ei, mut eo).0 == inv
+    assert w24_ct_call(op_gp, 70u64, 0x1000_0000u64, 0u64, 0u64, 0u64, 0u64, 0u64, ei, mut eo).0 == nf
+    assert w24_ct_call(op_gp, 71u64, 0u64, 0u64, 0u64, 0u64, 0u64, 0u64, ei, mut eo).0 == inv
+    let ebuf = Vec.zeroed_u8(80u64)
+    assert w24_ct_call(op_gp, 71u64, 0u64, 0u64, 0u64, 0u64, 0u64, 0u64, ebuf.view_of(), mut eo).0 == inv
+    ebuf[2u64] = 26u8
+    ebuf[8u64] = 1u8
+    ebuf[16u64] = 1u8
+    ebuf[1u64] = 1u8
+    ebuf[48u64] = 1u8 // skip_constants != 0
+    assert w24_ct_call(op_gp, 71u64, 0u64, 0u64, 0u64, 0u64, 0u64, 0u64, ebuf.view_of(), mut eo).0 == unsup
+    assert w24_ct_call(op_gp, 79u64, 0u64, 0u64, 0u64, 0u64, 0u64, 0u64, ei, mut eo).0 == inv
+    assert w24_ct_call(op_gp, 79u64, 0x1234u64, 0u64, 0u64, 0u64, 0u64, 0u64, ei, mut eo).0 == nf
+}
+
+priv fn w25_t4_verify_props_and_jpeg() needs {
+    port_wave_abi.WaveHostSys,
+    port_guest_mem.GuestMemSys,
+} {
+    let op_gp = port_wave_abi.WAVE_OP_GDIPLUS_DWRITE_OP
+    let eo: [u8; 0] = []
+    let ok = port_wave_abi.WAVE_HOST_OK
+    let inv = port_wave_abi.WAVE_HOST_INVALID_ARG
+    let small = port_wave_abi.WAVE_HOST_BUFFER_TOO_SMALL
+    let buf = Vec.zeroed_u8(16384u64)
+
+    // 74 + 73: indexed TIFF LZW (strip.rs vector: [42] -> [0x80, 0x0a, 0xa0, 0x20])
+    let bt = std.bytes.Bytes.new()
+    bt.push_u32_le(1u32)
+    bt.push_byte(42u8)
+    bt.push_u32_le(1u32)
+    bt.push_u32_le(0xFF12_3456u32)
+    w25_t4_push_empty_props(mut bt)
+    let pvt = std.bytes.Bytes.into_vec(move bt)
+    let dpi96 = std.f64.to_bits(96.0)
+    let (rt, rpt) = w24_ct_call(op_gp, 74u64, 1u64, 1u64, 8u64, 5u64, dpi96, dpi96, pvt.view_of(), mut buf.view_of_mut())
+    assert rt == ok && rpt.ntstatus == 0i32 && rpt.out_len > 12u32
+    assert buf[0u64] == 73u8 && buf[1u64] == 73u8 && buf[2u64] == 42u8
+    assert buf[8u64] == 0x80u8 && buf[9u64] == 0x0Au8 && buf[10u64] == 0xA0u8 && buf[11u64] == 0x20u8
+    let tlen = rpt.out_len.to_u64()
+    assert w24_ct_call(op_gp, 73u64, 1u64, 5u64, 0u64, 0u64, 0u64, 0u64, buf.view_of()[0u64..tlen], mut eo).1.r0 == 0u64
+    assert w24_ct_call(op_gp, 73u64, 1u64, 1u64, 0u64, 0u64, 0u64, 0u64, buf.view_of()[0u64..tlen], mut eo).1.r0 == 1u64
+    assert w24_ct_call(op_gp, 73u64, 2u64, 5u64, 0u64, 0u64, 0u64, 0u64, buf.view_of()[0u64..tlen], mut eo).1.r0 == 1u64
+    // Invalid depth -> GP_INVALID_PARAMETER (2)
+    let (rtb, rptb) = w24_ct_call(op_gp, 74u64, 1u64, 1u64, 2u64, 1u64, dpi96, dpi96, pvt.view_of(), mut buf.view_of_mut())
+    assert rtb == ok && rptb.ntstatus == 2i32
+
+    // PackBits row boundary: [1;6] stride 3 -> [254, 1, 254, 1]
+    let bpb = std.bytes.Bytes.new()
+    bpb.push_u32_le(6u32)
+    for _ in 0u32..6u32 { bpb.push_byte(1u8) }
+    bpb.push_u32_le(2u32)
+    bpb.push_u32_le(0u32)
+    bpb.push_u32_le(0xFFFF_FFFFu32)
+    w25_t4_push_empty_props(mut bpb)
+    let pvpb = std.bytes.Bytes.into_vec(move bpb)
+    let (rpb, rppb) = w24_ct_call(op_gp, 74u64, 3u64, 2u64, 8u64, 32773u64, dpi96, dpi96, pvpb.view_of(), mut buf.view_of_mut())
+    assert rpb == ok && rppb.ntstatus == 0i32
+    assert buf[8u64] == 254u8 && buf[9u64] == 1u8 && buf[10u64] == 254u8 && buf[11u64] == 1u8
+    let pblen = rppb.out_len.to_u64()
+    assert w24_ct_call(op_gp, 73u64, 1u64, 32773u64, 0u64, 0u64, 0u64, 0u64, buf.view_of()[0u64..pblen], mut eo).1.r0 == 0u64
+
+    // 77: PNG postencode with tEXt + tIME + gAMA + hIST (drops conflicting sRGB)
+    let png = w25_t4_min_png(true, true)
+    let bp = std.bytes.Bytes.new()
+    bp.push_u32_le(png.len().to_u32())
+    bp.push_bytes(png.view_of())
+    bp.push_byte(1u8)
+    bp.push_u32_le(2u32)
+    bp.push_u32_le(3u32)
+    bp.push_u32_le(1u32)
+    let z16: [u8; 16] = [0u8; 16]
+    bp.push_bytes(z16)
+    bp.push_u32_le(0u32)
+    bp.push_u32_le(4u32)
+    let title = std.bytes.of_str("Hello")
+    w25_t4_push_prop_item(mut bp, 0x0320u32, 2u16, true, title.view_of())
+    let dt = std.bytes.of_str("2026:12:26 11:22:33")
+    w25_t4_push_prop_item(mut bp, 0x0132u32, 2u16, true, dt.view_of())
+    let gam: [u8; 8] = [1u8, 0u8, 0u8, 0u8, 1u8, 0u8, 0u8, 0u8] // gamma 100000 != 45455 -> drops sRGB
+    w25_t4_push_prop_item(mut bp, 0x0301u32, 5u16, true, gam)
+    let hd: [u8; 4] = [3u8, 0u8, 1u8, 0u8]
+    w25_t4_push_prop_item(mut bp, 0x5113u32, 3u16, true, hd)
+    bp.push_u32_le(0u32)
+    let pvp = std.bytes.Bytes.into_vec(move bp)
+    let (rpng, rppng) = w24_ct_call(op_gp, 77u64, 0u64, 0u64, 0u64, 0u64, 0u64, 0u64, pvp.view_of(), mut buf.view_of_mut())
+    assert rpng == ok && rppng.ntstatus == 0i32
+    let pslice = buf.view_of()[0u64..rppng.out_len.to_u64()]
+    assert w25_t4_has_str(pslice, "tEXt")
+    assert w25_t4_has_str(pslice, "Title")
+    assert w25_t4_has_str(pslice, "tIME")
+    assert w25_t4_has_str(pslice, "gAMA")
+    assert w25_t4_has_str(pslice, "hIST")
+    assert !w25_t4_has_str(pslice, "sRGB")
+
+    // 76: GIF87a -> GIF89a + NETSCAPE2.0 + comment + GCE delay
+    let gif_in: [u8; 26] = [
+        71u8, 73u8, 70u8, 56u8, 55u8, 97u8, // GIF87a
+        1u8, 0u8, 1u8, 0u8, 0u8, 0u8, 0u8,
+        0x2Cu8, 0u8, 0u8, 0u8, 0u8, 1u8, 0u8, 1u8, 0u8, 0u8,
+        2u8, 0u8, 0x3Bu8,
+    ]
+    let bg = std.bytes.Bytes.new()
+    bg.push_u32_le(26u32)
+    bg.push_bytes(gif_in)
+    bg.push_bytes(z16)
+    bg.push_u32_le(0u32)
+    bg.push_u32_le(3u32)
+    let lp2: [u8; 2] = [2u8, 0u8]
+    w25_t4_push_prop_item(mut bg, 0x5101u32, 3u16, true, lp2)
+    let cm = std.bytes.of_str("hi")
+    w25_t4_push_prop_item(mut bg, 0x9286u32, 2u16, true, cm.view_of())
+    let dl: [u8; 4] = [10u8, 0u8, 0u8, 0u8]
+    w25_t4_push_prop_item(mut bg, 0x5100u32, 4u16, true, dl)
+    bg.push_u32_le(0u32)
+    let pvg = std.bytes.Bytes.into_vec(move bg)
+    let (rg, rpg) = w24_ct_call(op_gp, 76u64, 0u64, 0u64, 0u64, 0u64, 0u64, 0u64, pvg.view_of(), mut buf.view_of_mut())
+    assert rg == ok && rpg.ntstatus == 0i32
+    let gslice = buf.view_of()[0u64..rpg.out_len.to_u64()]
+    assert w25_t4_has_str(gslice, "GIF89a")
+    assert w25_t4_has_str(gslice, "NETSCAPE2.0")
+    let gce_m: [u8; 6] = [0x21u8, 0xF9u8, 4u8, 0u8, 10u8, 0u8]
+    assert w25_t4_has_subslice(gslice, gce_m)
+
+    // 78: ImageIO JPEG encode (RGBA8, BGRA8, RGB8, quality, invalid dims)
+    let ei: [u8; 0] = []
+    assert w24_ct_call(op_gp, 78u64, 0u64, 4u64, 0u64, 0u64, 0u64, 0u64, ei, mut eo).0 == inv
+    let rgba = Vec.zeroed_u8(64u64)
+    for i in 0u64..16u64 {
+        rgba[i * 4u64 + 0u64] = (i * 16u64).to_u8()
+        rgba[i * 4u64 + 3u64] = 255u8
+    }
+    let tiny4: [u8; 4] = [0u8; 4]
+    assert w24_ct_call(op_gp, 78u64, 4u64, 4u64, 0u64, 0u64, 0u64, 0u64, rgba.view_of(), mut tiny4).0 == small
+    let q80 = std.f32.to_bits(0.8f32).to_u64()
+    let (rj, rpj) = w24_ct_call(op_gp, 78u64, 4u64, 4u64, q80, 0u64, 0u64, 0u64, rgba.view_of(), mut buf.view_of_mut())
+    assert rj == ok && rpj.out_len > 16u32
+    let jlen = rpj.out_len.to_u64()
+    assert buf[0u64] == 0xFFu8 && buf[1u64] == 0xD8u8
+    assert buf[jlen - 2u64] == 0xFFu8 && buf[jlen - 1u64] == 0xD9u8
+    let jpeg_copy = buf.slice(0u64, jlen)
+
+    // 75: JPEG postencode injects Exif (Root + Exif + GPS) + COM
+    let bj = std.bytes.Bytes.new()
+    bj.push_u32_le(jpeg_copy.len().to_u32())
+    bj.push_bytes(jpeg_copy.view_of())
+    bj.push_u32_le(1u32) // 1 frame
+    bj.push_bytes(z16)
+    bj.push_u32_le(0u32)
+    bj.push_u32_le(4u32)
+    let mk = std.bytes.of_str("ASPF")
+    w25_t4_push_prop_item(mut bj, 0x010Fu32, 2u16, true, mk.view_of()) // Make (Root)
+    let ev: [u8; 4] = [48u8, 50u8, 50u8, 49u8]
+    w25_t4_push_prop_item(mut bj, 0x9000u32, 7u16, true, ev) // ExifVersion (Exif)
+    let gn: [u8; 1] = [78u8] // 'N'
+    w25_t4_push_prop_item(mut bj, 1u32, 2u16, true, gn) // GPSLatitudeRef (GPS)
+    let jc = std.bytes.of_str("note")
+    w25_t4_push_prop_item(mut bj, 0x9286u32, 2u16, true, jc.view_of()) // COM
+    bj.push_u32_le(0u32)
+    let pvj = std.bytes.Bytes.into_vec(move bj)
+    let (rjp, rpjp) = w24_ct_call(op_gp, 75u64, 2u64, 0u64, 0u64, 0u64, 0u64, 0u64, pvj.view_of(), mut buf.view_of_mut())
+    assert rjp == ok && rpjp.ntstatus == 0i32
+    let jps = buf.view_of()[0u64..rpjp.out_len.to_u64()]
+    assert w25_t4_has_str(jps, "Exif")
+    assert w25_t4_has_str(jps, "ASPF")
+    assert w25_t4_has_str(jps, "note")
+    // 75: empty frame count -> GP_INVALID_PARAMETER (2); 78: BGRA8 & RGB8 succeed
+    let z8: [u8; 8] = [0u8; 8]
+    assert w24_ct_call(op_gp, 75u64, 5u64, 0u64, 0u64, 0u64, 0u64, 0u64, z8, mut buf.view_of_mut()).1.ntstatus == 2i32
+    assert w24_ct_call(op_gp, 78u64, 4u64, 4u64, 0u64, 1u64, 0u64, 0u64, rgba.view_of(), mut buf.view_of_mut()).0 == ok
+    let rgb = Vec.zeroed_u8(48u64)
+    assert w24_ct_call(op_gp, 78u64, 4u64, 4u64, 0u64, 2u64, 0u64, 0u64, rgb.view_of(), mut buf.view_of_mut()).0 == ok
+}
+
+test "w25_1e_wave_host_t4_font" {
+    provide {
+        std.sys.SystemFs,
+        std.sys.SystemEnv,
+        std.sys.Clock.Live,
+        std.tasks.PoolTasks,
+        OutputSink.Discard,
+        port_guest_mem.GuestMemSys,
+        port_signals.SignalSyms,
+        x86_jit_exec.JitExecSyms,
+        x86_eh.EhCallbackSyms,
+        port_wave_abi.WaveHostSys,
+        RunnerSyms,
+        WaveShardFfi,
+        win32_ws2.Ws2Sys,
+        win32_bcrypt.BcryptAppleFfi,
+        win32_crypt32.Crypt32AppleFfi,
+        win32_net.NetAppleFfi,
+        win32_steam.SteamBridgeSys,
+        win32_audio.CoreAudioSys,
+        port_zlib.Zlib,
+        port_metal4.Metal4Ffi,
+        win32_window.WindowAppkitFfi,
+        win32_input.InputMacosFfi,
+        bink2_vt.VideoToolbox,
+        win32_d2d.DWriteAppleFfi,
+        shader_tools.DxcDylibSys,
+        win32_vulkan.MoltenVkSys,
+    } {
+        let tmp = std.r#test.TempDir.with_prefix("port-runner-w25-1e-")?
+        defer { let _ = (try std.r#test.TempDir.close(move tmp)).is_ok() }
+        let (h, spawn_ch) = make_test_runner_handle(tmp.path(), 2u32, false, RunLimits.new(.None, .None, 0u64))?
+        defer {
+            close_and_drop_spawn_ch(move spawn_ch)
+            destroy_runner_state(h)
+            close_runner_handle(move h)
+        }
+        let .Ok(crt_heap) = try win32_crt.CrtHeap.new() else { assert false; return }
+        defer crt_heap.destroy()
+        let empty_b = empty_w2_init_bundle()
+        defer destroy_w2_init_bundle(mut empty_b)
+        let .Some(shards) = create_shard_table_from_bundle(mut empty_b) else { assert false; return }
+        defer {
+            destroy_all_shard_table(shards)
+            close_w2_shard_handle(move shards)
+        }
+        let .Ok(scratch) = try port_guest_mem.vm_alloc(0u64, 16384u64, port_guest_mem.PROT_RW, false) else {
+            assert false; return
+        }
+        defer { let _ = (try port_guest_mem.vm_free(scratch, 16384u64)).is_ok() }
+        let tl = new_thread_local_state(0u64, scratch, scratch + 16384u64, false, 0u64)
+        defer close_thread_local_handle(move tl)
+        let ctx_h = wave_host_ctx_create(make_wave_host_ctx(
+            share_runner_handle(h),
+            crt_heap.share(),
+            share_shard_table(shards),
+            empty_ext_sink_vec(),
+            share_thread_local(tl),
+            empty_jit_state_vec(),
+            false,
+        ))
+        assert ctx_h != 0u64
+        defer wave_host_ctx_destroy(ctx_h)
+        port_wave_abi.host_set_cb_cfn(.Some(RunnerSyms.wave_host()))
+        let prev_ctx = port_wave_abi.host_swap_ctx(ctx_h)
+        defer {
+            let _ = port_wave_abi.host_swap_ctx(prev_ctx)
+            port_wave_abi.host_set_cb_cfn(.None)
+        }
+        let was_sig = port_signals.is_installed()
+        let _ = (try port_signals.install_altstack(0u64)).is_ok()
+        if !was_sig {
+            port_signals.install()?
+        }
+        defer {
+            if !was_sig {
+                let _ = (try port_signals.restore()).is_ok()
+            }
+        }
+        w25_t4_verify_cups_icu_font()
+        w25_t4_verify_blt_and_caches()
+        w25_t4_verify_props_and_jpeg()
+    }
+}

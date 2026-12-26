@@ -260,6 +260,7 @@ priv layer WaveGdiplusBHost(
     }
     fn image_info(h: u64) -> Option<win32_gdiplus_b.HostImageInfo> {
         if h == 0u64 { return .None }
+        if gd_w25_mf_render_active(h) { return gd_w25_mf_cache_info(h) }
         let .Some(sc) = gd_scratch_alloc(32u64) else { return .None }
         defer gd_scratch_free(sc)
         let ta: [u64; 2] = [h, sc.addr + 0u64]
@@ -291,6 +292,7 @@ priv layer WaveGdiplusBHost(
         })
     }
     fn image_dispose(h: u64) -> u32 {
+        gd_w25_enc_src_rem(h)
         let a: [u64; 1] = [h]
         let st = gd_lo32(gd_call_dll_other(GPB_SELF_SLOT, GD_GP_DLL, "GdipDisposeImage", a) ?? GD_GP_NOT_IMPL.to_u64())
         if st == 0u32 { return 0u32 }
@@ -359,6 +361,10 @@ priv layer WaveGdiplusBHost(
         gd_gdip_draw_argb_snapshot(GPB_SELF_SLOT, g, wm, w, h, px, d, s, n, sc)
     }
     fn metafile_acquire(h: u64) -> win32_gdiplus_b.HostImageInfo fails { win32_gdiplus_b.GpErr } {
+        if gd_w25_mf_render_active(h) {
+            if gd_w25_mf_cache_info(h) is .Some(info) { return info }
+            fail win32_gdiplus_b.gp_fail(win32_gdiplus_b.GP_INVALID_PARAMETER)
+        }
         let .Some(info) = gd_gdip_mf_info_from_c(sh, h) else { fail win32_gdiplus_b.gp_fail(win32_gdiplus_b.GP_INVALID_PARAMETER) }
         let st = sh.with { tbl =>
             match tbl.try_claim<Vec<win32_gdiplus_c.GdiplusCState>>(SLOT_GDIPLUS_C) {
@@ -378,6 +384,7 @@ priv layer WaveGdiplusBHost(
         info
     }
     fn metafile_release(h: u64) {
+        if gd_w25_mf_render_active(h) { return }
         sh.with { tbl =>
             match tbl.try_claim<Vec<win32_gdiplus_c.GdiplusCState>>(SLOT_GDIPLUS_C) {
                 .Claimed { lease, value } => {
@@ -389,6 +396,13 @@ priv layer WaveGdiplusBHost(
         }
     }
     fn metafile_read_records(h: u64) -> Vec<win32_gdiplus_b.HostMetaRecord> fails { win32_gdiplus_b.GpErr } {
+        if gd_w25_mf_render_active(h) {
+            let .Some(raw) = gd_w25_mf_cache_bits(h) else { fail win32_gdiplus_b.gp_fail(win32_gdiplus_b.GP_INVALID_PARAMETER) }
+            match gd_gdip_emf_split_records(raw.view_of()) {
+                .Ok(recs) => return move recs
+                .Err(e) => fail win32_gdiplus_b.gp_fail(e)
+            }
+        }
         let sh_c = sh.share()
         let bits: Result<Vec<u8>, u32> = provide { WaveGdiplusCHost(move sh_c) } {
             sh.with { tbl =>
@@ -1191,7 +1205,7 @@ priv layer WaveGdiplusBHost(
     fn gdi_gradient_fill(w: u32, h: u32, v: [u32], m: [u32], mode: u32) -> Vec<u32> fails { win32_gdiplus_b.GpErr } {
         match gd_v3_gdi_gradient_fill(w, h, v, m, mode) { .Ok(p) => move p, .Err(e) => fail win32_gdiplus_b.gp_fail(e) }
     }
-    fn gdi_blt_tile(_ty: u32, _op: u32, _dw: u32, _dh: u32, _dp: [u32], _p0: win32_gdiplus_b.GpPoint, _p1: win32_gdiplus_b.GpPoint, _p2: win32_gdiplus_b.GpPoint, _sw: u32, _sh: u32, _sp: [u32], _sr: win32_gdiplus_b.GdiRect, _sm: [f32; 6], _mh: u64, _mo: win32_gdiplus_b.GpPoint, _stm: i32, _hb: bool, _bk: u32, _bc: u32, _bh: u32, _btw: u32, _bth: u32, _btp: [u32], _oq: bool, _bg: u32, _ox: i32, _oy: i32) -> Vec<u32> fails { win32_gdiplus_b.GpErr } { fail win32_gdiplus_b.gp_fail(win32_gdiplus_b.GP_NOT_IMPLEMENTED) }
+    fn gdi_blt_tile(ty: u32, op: u32, dw: u32, dh: u32, dp: [u32], p0: win32_gdiplus_b.GpPoint, p1: win32_gdiplus_b.GpPoint, p2: win32_gdiplus_b.GpPoint, sw: u32, sh_px: u32, sp: [u32], sr: win32_gdiplus_b.GdiRect, sm: [f32; 6], mh: u64, mo: win32_gdiplus_b.GpPoint, stm: i32, hb: bool, bk: u32, bc: u32, bh: u32, btw: u32, bth: u32, btp: [u32], oq: bool, bg: u32, ox: i32, oy: i32) -> Vec<u32> fails { win32_gdiplus_b.GpErr } { match gd_w25_gdi_blt_tile(ty, op, dw, dh, dp, p0, p1, p2, sw, sh_px, sp, sr, sm, mh, mo, stm, hb, bk, bc, bh, btw, bth, btp, oq, bg, ox, oy) { .Ok(v) => move v, .Err(e) => fail win32_gdiplus_b.gp_fail(e) } }
     fn dib_decode_record(info: [u8], bits: [u8], usage: u32, hpal: u64, mono_fg: u32, mono_bg: u32, is_mono: bool, pixel_alpha: bool, opacity: u8, has_key: bool, key: u32) -> win32_gdiplus_b.HostDecodedDib fails { win32_gdiplus_b.GpErr } {
         let sh_c = sh.share()
         let ck: Option<u32> = if has_key { .Some(key) } else { .None }

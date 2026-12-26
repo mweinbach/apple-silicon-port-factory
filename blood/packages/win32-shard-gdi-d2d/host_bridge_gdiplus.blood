@@ -119,7 +119,7 @@ priv layer WaveGdiplusCoreHost(
             raw_format: gd_gdip_read_raw_format_bytes(GPCORE_SELF_SLOT, handle)
             frame_count: 1u32
             palette: win32_gdiplus_core.GpPalette { flags: pal.0, entries: move pal.1, is_scan0_eight: false }
-            props: win32_gdiplus_core.ImagePropsSummary.empty()
+            props: gd_w25_track_snap(sh, handle)
         })
     }
 
@@ -161,6 +161,7 @@ priv layer WaveGdiplusCoreHost(
     }
 
     fn dispose_image(handle: u64) -> u32 {
+        gd_w25_enc_src_rem(handle)
         let a: [u64; 1] = [handle]
         gd_lo32(gd_call_dll_other(GPCORE_SELF_SLOT, GD_GP_DLL, "GdipDisposeImage", a) ?? GD_GP_NOT_IMPL.to_u64())
     }
@@ -211,7 +212,7 @@ priv layer WaveGdiplusCoreHost(
             xres: if xr > 0.0f32 { xr } else { 96.0f32 }
             yres: if yr > 0.0f32 { yr } else { 96.0f32 }
             rgba: move rgba
-            props: win32_gdiplus_core.ImagePropsSummary.empty()
+            props: gd_w25_track_enc(sh, handle, w, h)
         })
     }
 
@@ -433,7 +434,10 @@ priv layer WaveGdiplusCoreHost(
                 }
             }
         }
-        if st == 0u32 { gd_shared_rem(GD_SHK_MF_REC_ID, handle) }
+        if st == 0u32 {
+            gd_shared_rem(GD_SHK_MF_REC_ID, handle)
+            gd_w25_mf_cache_rem(handle)
+        }
         st
     }
 
@@ -818,11 +822,11 @@ priv layer WaveGdiplusCoreHost(
     fn codec_decode_frame0(bytes: [u8]) -> Option<win32_gdiplus_core.HostBgraBitmap> {
         gd_codec_decode_frame0(bytes)
     }
-    fn props_postencode(_cid: u32, _frames: [win32_gdiplus_core.HostEncodingFrame], move _bytes: Vec<u8>) -> win32_gdiplus_core.HostBytesResult { .Err(win32_gdiplus_core.STATUS_NOT_IMPLEMENTED) }
-    fn props_postencode_png(move _bytes: Vec<u8>, _props: win32_gdiplus_core.ImagePropsSummary, _hist: Option<Vec<u32>>) -> win32_gdiplus_core.HostBytesResult { .Err(win32_gdiplus_core.STATUS_NOT_IMPLEMENTED) }
-    fn props_postencode_gif(move _bytes: Vec<u8>, _props: win32_gdiplus_core.ImagePropsSummary) -> win32_gdiplus_core.HostBytesResult { .Err(win32_gdiplus_core.STATUS_NOT_IMPLEMENTED) }
-    fn props_encode_indexed_tiff(_w: u32, _h: u32, _d: u32, move _px: Vec<u8>, _col: [u32], _xr: f64, _yr: f64, _pr: win32_gdiplus_core.ImagePropsSummary, _c: u16) -> win32_gdiplus_core.HostBytesResult { .Err(win32_gdiplus_core.STATUS_NOT_IMPLEMENTED) }
-    fn props_check_tiff_compression(_bytes: [u8], _fc: u64, _exp: u16) -> u32 { win32_gdiplus_core.STATUS_NOT_IMPLEMENTED }
+    fn props_postencode(cid: u32, frames: [win32_gdiplus_core.HostEncodingFrame], move bytes: Vec<u8>) -> win32_gdiplus_core.HostBytesResult { gd_w25_props_postencode(sh, cid, frames, bytes.view_of()) }
+    fn props_postencode_png(move bytes: Vec<u8>, props: win32_gdiplus_core.ImagePropsSummary, hist: Option<Vec<u32>>) -> win32_gdiplus_core.HostBytesResult { gd_w25_props_postencode_png(sh, bytes.view_of(), props, hist) }
+    fn props_postencode_gif(move bytes: Vec<u8>, props: win32_gdiplus_core.ImagePropsSummary) -> win32_gdiplus_core.HostBytesResult { gd_w25_props_postencode_gif(sh, bytes.view_of(), props) }
+    fn props_encode_indexed_tiff(w: u32, h: u32, d: u32, move px: Vec<u8>, col: [u32], xr: f64, yr: f64, pr: win32_gdiplus_core.ImagePropsSummary, c: u16) -> win32_gdiplus_core.HostBytesResult { gd_w25_props_encode_indexed_tiff(sh, w, h, d, px.view_of(), col, xr, yr, pr, c) }
+    fn props_check_tiff_compression(bytes: [u8], fc: u64, exp: u16) -> u32 { gd_w25_props_check_tiff(bytes, fc, exp) }
 }
 
 // ---------------------------------------------------------------------------
@@ -839,7 +843,7 @@ priv layer WaveGdiplusCHost(
     fn is_initialized() -> bool { gd_gdip_is_init(GPC_SELF_SLOT) }
     fn probe_guest(addr: u64, len: u64, write: bool) -> Option<bool> { .Some(gd_probe(addr, len, write)) }
     fn alloc_handle(kind: u32) -> Option<u64> { gd_gdip_alloc_handle(GPC_SELF_SLOT, kind) }
-    fn release_handle(handle: u64) { gd_gdip_release_handle(GPC_SELF_SLOT, handle) }
+    fn release_handle(handle: u64) { gd_w25_mf_cache_rem(handle); gd_gdip_release_handle(GPC_SELF_SLOT, handle) }
     fn report_boundary_nan(api: str, arg_idx: u32, detail: str) {
         gd_log_trace("gdiplus-c NaN: $api arg=$arg_idx $detail")
     }
@@ -1031,6 +1035,8 @@ priv layer WaveGdiplusCHost(
         }
     }
     fn image_dispose(h: u64) {
+        gd_w25_enc_src_rem(h)
+        gd_w25_mf_cache_rem(h)
         let a: [u64; 1] = [h]
         let _ = gd_call_dll_other(GPC_SELF_SLOT, GD_GP_DLL, "GdipDisposeImage", a)
     }
@@ -1048,8 +1054,8 @@ priv layer WaveGdiplusCHost(
         let raw = std.bytes.Bytes.into_vec(move b)
         gd_gdip_lock_write_rect(GPC_SELF_SLOT, h, x.cast_signed(), y.cast_signed(), w, h_px, GD_PF_ARGB32, w.to_u64() * 4u64, raw.view_of()) == 0u32
     }
-    fn image_get_encoded_source(_h: u64) -> Option<win32_gdiplus_c.EncodedImageSource> { .None }
-    fn image_render_metafile(_h: u64, _w: u32, _h_px: u32, _fmt: i32, _cb: u64, _d: u64) -> Result<u64, u32> { .Err(win32_gdiplus_c.GP_NOT_IMPLEMENTED) }
+    fn image_get_encoded_source(h: u64) -> Option<win32_gdiplus_c.EncodedImageSource> { gd_w25_enc_src_get(h) }
+    fn image_render_metafile(h: u64, w: u32, h_px: u32, fmt: i32, cb: u64, d: u64) -> Result<u64, u32> { gd_w25_render_metafile(sh, h, w, h_px, fmt, cb, d) }
     fn image_attr_get_effects(h: u64, at: u32) -> Result<Option<win32_gdiplus_c.ColorAdjustEffects>, u32> { gd_v3_image_attr_get_effects(sh, h, at) }
     fn image_attr_apply_pixels(h: u64, at: u32, px: [u32]) -> Option<Vec<u32>> { gd_v3_image_attr_apply_pixels(sh, h, at, px) }
 
