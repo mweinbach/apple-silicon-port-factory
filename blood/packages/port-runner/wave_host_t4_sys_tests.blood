@@ -1,0 +1,214 @@
+// SPDX-License-Identifier: MIT OR Apache-2.0
+/// Live unit test for `W25-1F` Tier-4 NT kernel state and system handlers
+/// (`wave_host_t4_sys.blood` + `wave_host_t4_sys_b.blood`).
+namespace port_runner
+
+@c_fn("aspf_runner_w25_t4_sys_mock_spawner")
+priv fn w25_t4_sys_mock_spawner(ctx: u64, op: u32, req_ptr: u64, rep_ptr: u64) -> i32 {
+    provide { port_guest_mem.GuestMemSys } {
+        if ctx != 0x251Fu64 || op != port_wave_abi.WAVE_OP_PROCESS_CREATE || req_ptr == 0u64 || rep_ptr == 0u64 {
+            return port_wave_abi.WAVE_HOST_INVALID_ARG
+        }
+        let pid = port_guest_mem.GuestMemSys.rd_u64(req_ptr + 32u64)
+        let r0: u64 = if pid == 4242u64 { 0u64 } else { 0xC000_000Du64 }
+        port_guest_mem.GuestMemSys.wr_u64(rep_ptr, r0)
+        port_wave_abi.WAVE_HOST_OK
+    }
+}
+
+priv shareable extern service W25T4SysTestSyms {
+    @c_symbol("aspf_runner_w25_t4_sys_mock_spawner")
+    fn mock_spawner() -> std.ffi.CFn<fn(u64, u32, u64, u64) -> i32>
+}
+
+priv fn w25_t4_call_bufs(
+    op: u32,
+    subop: u64,
+    a0: u64,
+    a1: u64,
+    a2: u64,
+    a3: u64,
+    in_buf: [u8],
+    out_cap: u64,
+) -> (i32, port_wave_abi.WaveHostRep, Vec<u8>) needs { port_guest_mem.GuestMemSys, port_wave_abi.WaveHostSys } {
+    let req = port_wave_abi.WaveHostReq.for_op(op)
+    req.subop = subop
+    req.a0 = a0
+    req.a1 = a1
+    req.a2 = a2
+    req.a3 = a3
+    let rep = port_wave_abi.WaveHostRep.zero()
+    let out = Vec.zeroed_u8(out_cap)
+    let rc = port_wave_abi.host_call_bufs(mut req, mut rep, in_buf, mut out.view_of_mut())
+    (rc, rep, move out)
+}
+
+test "w25_t4_sys_live_roundtrip" {
+    provide {
+        std.sys.SystemFs,
+        std.sys.SystemEnv,
+        std.sys.Clock.Live,
+        std.tasks.PoolTasks,
+        OutputSink.Discard,
+        port_guest_mem.GuestMemSys,
+        port_signals.SignalSyms,
+        x86_jit_exec.JitExecSyms,
+        x86_eh.EhCallbackSyms,
+        port_wave_abi.WaveHostSys,
+        RunnerSyms,
+        WaveShardFfi,
+        W25T4SysTestSyms,
+        win32_ws2.Ws2Sys,
+        win32_bcrypt.BcryptAppleFfi,
+        win32_crypt32.Crypt32AppleFfi,
+        win32_net.NetAppleFfi,
+        win32_steam.SteamBridgeSys,
+        win32_audio.CoreAudioSys,
+        port_zlib.Zlib,
+        port_metal4.Metal4Ffi,
+        win32_window.WindowAppkitFfi,
+        win32_input.InputMacosFfi,
+        bink2_vt.VideoToolbox,
+        win32_d2d.DWriteAppleFfi,
+        shader_tools.DxcDylibSys,
+        win32_vulkan.MoltenVkSys,
+    } {
+        let tmp = std.r#test.TempDir.with_prefix("port-runner-w25-1f-")?
+        defer { let _ = (try std.r#test.TempDir.close(move tmp)).is_ok() }
+        let (h, spawn_ch) = make_test_runner_handle(tmp.path(), 2u32, false, RunLimits.new(.None, .None, 0u64))?
+        defer {
+            close_and_drop_spawn_ch(move spawn_ch)
+            destroy_runner_state(h)
+            close_runner_handle(move h)
+        }
+        let .Ok(crt_heap) = try win32_crt.CrtHeap.new() else { assert false; return }
+        defer crt_heap.destroy()
+        let empty_b = empty_w2_init_bundle()
+        defer destroy_w2_init_bundle(mut empty_b)
+        let .Some(shards) = create_shard_table_from_bundle(mut empty_b) else { assert false; return }
+        defer {
+            destroy_all_shard_table(shards)
+            close_w2_shard_handle(move shards)
+        }
+        let .Ok(scratch) = try port_guest_mem.vm_alloc(0u64, 16384u64, port_guest_mem.PROT_RW, false) else {
+            assert false; return
+        }
+        defer { let _ = (try port_guest_mem.vm_free(scratch, 16384u64)).is_ok() }
+        let tl = new_thread_local_state(0u64, scratch, scratch + 16384u64, false, 0u64)
+        defer close_thread_local_handle(move tl)
+        let ctx_obj = make_wave_host_ctx(
+            share_runner_handle(h),
+            crt_heap.share(),
+            share_shard_table(shards),
+            empty_ext_sink_vec(),
+            share_thread_local(tl),
+            empty_jit_state_vec(),
+            false,
+        )
+        let ctx_h = wave_host_ctx_create(move ctx_obj)
+        assert ctx_h != 0u64
+        defer wave_host_ctx_destroy(ctx_h)
+        port_wave_abi.host_set_cb_cfn(.Some(RunnerSyms.wave_host()))
+        let prev_ctx = port_wave_abi.host_swap_ctx(ctx_h)
+        let prev_err = win32_rt_base.tls_get_last_error()
+        defer {
+            win32_rt_base.tls_set_last_error(prev_err)
+            let _ = port_wave_abi.host_swap_ctx(prev_ctx)
+            port_wave_abi.host_set_cb_cfn(.None)
+        }
+
+        let ks = port_wave_abi.WAVE_OP_WIN32_KERNEL_STATE
+        let empty: [u8; 0] = []
+
+        // 0x1901:0 stays WAVE_HOST_UNAVAILABLE and preserves LastError.
+        win32_rt_base.tls_set_last_error(0x2468u32)
+        assert wave_test_call_op(ks, 0u64, 0u64, 0u64, 0u64, 0u64).0 == port_wave_abi.WAVE_HOST_UNAVAILABLE
+        assert win32_rt_base.tls_get_last_error() == 0x2468u32
+
+        // 0x1901:1 synth VA + 0x0105:1 is_unregistered_host_text.
+        assert wave_test_call_op(ks, 1u64, 0u64, 0u64, 0u64, 0u64).1.r0 == 1u64
+        assert wave_test_call_op(ks, 1u64, 0x0000_5555_0000_1234u64, 0u64, 0u64, 0u64).0 == port_wave_abi.WAVE_HOST_OK
+        assert wave_test_call_op(port_wave_abi.WAVE_OP_MEM_IS_EXECUTABLE, 1u64, 0x0000_5555_0000_1234u64, 0u64, 0u64, 0u64).1.r0 == 1u64
+        assert wave_test_call_op(port_wave_abi.WAVE_OP_MEM_IS_EXECUTABLE, 1u64, 0u64, 0u64, 0u64, 0u64).1.r0 == 0u64
+
+        // 0x1901:11..=14 per-TID alert signal / take / status / wait.
+        let tid = win32_kernel32.get_current_thread_id()
+        assert wave_test_call_op(ks, 13u64, 0u64, 0u64, 0u64, 0u64).1.r0 == 0u64
+        assert wave_test_call_op(ks, 14u64, 0u64, 0u64, 0u64, 0u64).1.r0 == T4_ST_USER_APC
+        assert wave_test_call_op(ks, 11u64, tid.to_u64(), 0u64, 0u64, 0u64).1.r0 == T4_ST_SUCCESS
+        assert wave_test_call_op(ks, 12u64, 1u64, 1000u64, 0u64, 0u64).1.r0 == T4_ST_ALERTED
+        assert wave_test_call_op(ks, 12u64, 1u64, 0u64, 0u64, 0u64).1.r0 == T4_ST_TIMEOUT
+        assert wave_test_call_op(ks, 11u64, tid.to_u64(), 0u64, 0u64, 0u64).1.r0 == T4_ST_SUCCESS
+        assert wave_test_call_op(ks, 14u64, 0u64, 0u64, 0u64, 0u64).1.r0 == T4_ST_ALERTED
+
+        // 0x1901:40..=41 keyed event create / open / exists / timeout / close.
+        let kname = std.bytes.of_str("W25TestKeyedEvent")
+        let (rc_kc, rep_kc, _) = w25_t4_call_bufs(ks, 40u64, 0x001F_0003u64, 3u64 | (0x40u64 << 32u32), 0u64, 0u64, kname.view_of(), 0u64)
+        assert rc_kc == port_wave_abi.WAVE_HOST_OK && rep_kc.r0 != 0u64 && rep_kc.r1 == T4_ST_SUCCESS
+        let keh = rep_kc.r0
+        let (rc_ko, rep_ko, _) = w25_t4_call_bufs(ks, 40u64, 0x001F_0003u64, 1u64 | (0x40u64 << 32u32), 0u64, 0u64, std.bytes.of_str("w25testkeyedevent").view_of(), 0u64)
+        assert rc_ko == port_wave_abi.WAVE_HOST_OK && rep_ko.r0 == keh && rep_ko.r1 == T4_ST_SUCCESS
+        assert wave_test_call_op(ks, 41u64, keh, 0u64, 4u64, 0u64).1.r0 == 1u64
+        assert wave_test_call_op(ks, 41u64, keh, 0x10u64, 2u64, 1u64).1.r0 == T4_ST_TIMEOUT
+        assert wave_test_call_op(ks, 41u64, keh, 1u64, 2u64, 0u64).1.r0 == T4_ST_INVALID_PARAM
+        assert wave_test_call_op(ks, 41u64, keh, 0u64, 8u64, 0u64).1.r0 == 1u64
+        assert wave_test_call_op(ks, 41u64, keh, 0u64, 4u64, 0u64).1.r0 == 0u64
+
+        // 0x1901:42..=50 KTM, HAL locks, WNF stereo.
+        let ktm_h = wave_test_call_op(ks, 42u64, 1u64, 7u64, 0u64, 0u64).1.r0
+        assert ktm_h >= T4_KTM_HANDLE_FIRST
+        assert wave_test_call_op(ks, 45u64, ktm_h, 0xFFFF_FFFFu64, 0u64, 0u64).1.r0 == 1u64
+        assert wave_test_call_op(ks, 45u64, ktm_h, 1u64, 0u64, 0u64).1.r0 == T4_ST_SUCCESS
+        assert wave_test_call_op(ks, 45u64, ktm_h, 1u64, 0u64, 0u64).1.r0 == T4_ST_TX_ALREADY_ABORTED
+        assert wave_test_call_op(ks, 49u64, 1u64, 7u64, 0u64, 0u64).1.r0 == 0u64
+        assert wave_test_call_op(ks, 47u64, 1u64, 99u64, 0u64, 0u64).1.r1 == 1u64
+        assert wave_test_call_op(ks, 47u64, 1u64, 99u64, 0u64, 0u64).1.r1 == 0u64
+        assert wave_test_call_op(ks, 48u64, 1u64, 99u64, 0u64, 0u64).1.r0 == 1u64
+        assert wave_test_call_op(ks, 50u64, 1u64, 0u64, 0u64, 0u64).1.r0 == 0u64
+        assert wave_test_call_op(ks, 50u64, 0u64, 0u64, 0u64, 0u64).1.r0 == 1u64
+
+        // 0x060A:10 registry bytes, 0x0902:10 probe, 0x0903:20 ideal CPU, 0x0907:24 child probe, 0x090A:10 APC.
+        assert wave_test_call_op(port_wave_abi.WAVE_OP_REG_QUERY_INFO_FLUSH, 10u64, 0u64, 0u64, 0u64, 0u64).1.r0 > 0u64
+        assert wave_test_call_op(port_wave_abi.WAVE_OP_THREAD_SPAWN, 10u64, 0u64, 0u64, 0u64, 0u64).1.r0 == 1u64
+        assert wave_test_call_op(port_wave_abi.WAVE_OP_THREAD_OP, 20u64, 1u64, 3u64, 0u64, 0u64).0 == port_wave_abi.WAVE_HOST_OK
+        assert wave_test_call_op(port_wave_abi.WAVE_OP_THREAD_OP, 20u64, 1u64, 1u64, 0u64, 0u64).1.r0 == 3u64
+        let cp24 = wave_test_call_op(port_wave_abi.WAVE_OP_PROCESS_OP, 24u64, 0x1234u64, 0u64, 0u64, 0u64)
+        assert cp24.0 == port_wave_abi.WAVE_HOST_OK && cp24.1.r0 == 0u64
+        assert wave_test_call_op(port_wave_abi.WAVE_OP_QUEUE_USER_APC, 10u64, 0u64, 0u64, 0u64, 0u64).1.r0 == 0u64
+
+        // 0x0908:20..=21 without spawner callback returns WAVE_HOST_UNAVAILABLE; with mock works.
+        port_wave_abi.proc_spawn_set_cb(0u64, 0u64)
+        defer port_wave_abi.proc_spawn_set_cb(0u64, 0u64)
+        assert wave_test_call_op(port_wave_abi.WAVE_OP_PROCESS_CREATE, 20u64, 0u64, 0u64, 0u64, 0u64).0 == port_wave_abi.WAVE_HOST_UNAVAILABLE
+        port_wave_abi.proc_spawn_set_cb_cfn(.Some(W25T4SysTestSyms.mock_spawner()), 0x251Fu64)
+        assert wave_test_call_op(port_wave_abi.WAVE_OP_PROCESS_CREATE, 20u64, 0x1234u64, 0u64, 0u64, 0u64).1.r0 == T4_ST_INVALID_HANDLE
+        port_wave_abi.proc_spawn_set_cb(0u64, 0u64)
+
+        // 0x1203:10 language group LCIDs (270).
+        let (rc_lg, rep_lg, lg_buf) = w25_t4_call_bufs(port_wave_abi.WAVE_OP_LOCALE_INFO, 10u64, 0u64, 0u64, 0u64, 0u64, empty, 2048u64)
+        assert rc_lg == port_wave_abi.WAVE_HOST_OK && rep_lg.r0 == 270u64 && rep_lg.out_len == 1080u32
+        assert wave_rd_u32_le(lg_buf.view_of(), 0u64) == .Some(0x0403u32)
+
+        // 0x1304:10..=13 sysinfo & CPU set info (2 CPUs -> 64 bytes).
+        assert wave_test_call_op(port_wave_abi.WAVE_OP_SYS_INFO, 11u64, 0u64, 0u64, 0u64, 0u64).1.r0 == 0u64
+        assert wave_test_call_op(port_wave_abi.WAVE_OP_SYS_INFO, 13u64, 0u64, 0u64, 0u64, 0u64).1.r0 == 0u64
+        let cpu_small = wave_test_call_op(port_wave_abi.WAVE_OP_SYS_INFO, 12u64, 0u64, scratch, 32u64, 0u64).1
+        assert cpu_small.r0 == 0u64 && cpu_small.r1 == 64u64
+        let cpu_ok = wave_test_call_op(port_wave_abi.WAVE_OP_SYS_INFO, 12u64, 0u64, scratch, 64u64, 0u64).1
+        assert cpu_ok.r0 == 1u64 && cpu_ok.r1 == 64u64
+        assert port_guest_mem.GuestMemSys.rd_u32(scratch) == 32u32
+        assert port_guest_mem.GuestMemSys.rd_u32(scratch + 8u64) == 0x100u32
+        assert port_guest_mem.GuestMemSys.rd_u32(scratch + 40u64) == 0x101u32
+
+        // 0x1403:16 WoW64 context -> STATUS_INVALID_INFO_CLASS on current thread, INVALID_HANDLE on junk.
+        assert wave_test_call_op(port_wave_abi.WAVE_OP_EH_UNWIND_OP, 16u64, 0xFFFF_FFFF_FFFF_FFFEu64, 0u64, 0u64, 0u64).1.r0 == T4_ST_INVALID_INFO_CLASS
+        assert wave_test_call_op(port_wave_abi.WAVE_OP_EH_UNWIND_OP, 16u64, 0xDEADu64, 0u64, 0u64, 0u64).1.r0 == T4_ST_INVALID_HANDLE
+
+        // 0x1503:31..=33 devnode status & property store (kind 4 container is read-only).
+        assert wave_test_call_op(port_wave_abi.WAVE_OP_SETUPAPI_DEV_OP, 31u64, 0u64, 0u64, 0u64, 0u64).1.r0 == 0u64
+        assert wave_test_call_op(port_wave_abi.WAVE_OP_SETUPAPI_DEV_OP, 33u64, 4u64, 1u64, 2u64 | (7u64 << 32u32), 0u64).1.r0 == T4_E_ACCESSDENIED.to_u64()
+        let guid_and_val = Vec.zeroed_u8(20u64)
+        let (rc_dp, rep_dp, _) = w25_t4_call_bufs(port_wave_abi.WAVE_OP_SETUPAPI_DEV_OP, 33u64, 1u64, 1u64, 2u64 | (7u64 << 32u32), 0u64, guid_and_val.view_of(), 0u64)
+        assert rc_dp == port_wave_abi.WAVE_HOST_OK && rep_dp.r0 == 0u64
+    }
+}

@@ -168,7 +168,7 @@ priv layer WaveWintrustExtHost: win32_wintrust_ext.WintrustExtHost needs {
         wh_rsa_verify_pkcs1(wh_calg_to_shim(alg), modulus, exponent, digest, signature)
     }
     fn verify_cert_signed_by_der(s: [u8], i: [u8]) -> Option<bool> { wh_v3_verify_cert_der(s, i) }
-    fn verify_cmsg_signer_info_signature(_s: u64, _c: [u8]) -> Option<bool> { .None }
+    fn verify_cmsg_signer_info_signature(s: u64, c: [u8]) -> Option<bool> { wh_w25_verify_cmsg_signer(s, c) }
 
     fn reg_open_or_create(root: u64, subkey: str, create: bool) -> win32_wintrust_ext.HostU64 {
         if create {
@@ -460,9 +460,7 @@ priv layer WaveWintrustExtHost: win32_wintrust_ext.WintrustExtHost needs {
         let got = port_guest_mem.GuestMemSys.rd_u32(sc.0)
         if ok { win32_wintrust_ext.HostU32.success(got) } else { win32_wintrust_ext.HostU32.fail_val(err, got) }
     }
-    fn cert_get_eku_oids(_c: u64, _f: u32) -> win32_wintrust_ext.HostEkuResult {
-        win32_wintrust_ext.HostEkuResult.fail(WH_ERR_NOT_SUPPORTED)
-    }
+    fn cert_get_eku_oids(c: u64, f: u32) -> win32_wintrust_ext.HostEkuResult { wh_w25_cert_get_eku_oids(c, f) }
     fn cert_get_chain(
         engine: u64, cert_ctx: u64, has_time: bool, time_ft: u64, extra_store: u64, chain_para_va: u64, flags: u32,
     ) -> u64 {
@@ -567,7 +565,7 @@ priv layer WaveWintrustExtHost: win32_wintrust_ext.WintrustExtHost needs {
             }
         }
     }
-    fn crypt_known_usage_oids() -> Vec<u64> { [] }
+    fn crypt_known_usage_oids() -> Vec<u64> { wh_w25_crypt_known_usage_oids() }
     fn cryptui_dlg_cert_mgr(dialog_va: u64) -> i32 {
         let a: [u64; 1] = [dialog_va]
         wh_i32(wh_call_ext_safe(WH_SLOT_WINTRUST_EXT, "cryptui.dll", "CryptUIDlgCertMgr", a) ?? 0u64)
@@ -632,7 +630,7 @@ priv layer WaveSechostCfgmgrHost(
         let n = std.num.min(port_guest_mem.GuestMemSys.rd_u32(sc.0), 256u32).to_u64()
         .Some(wh_utf16le_lossy(wh_read_raw_vec(sc.0 + 16u64, n * 2u64).view_of()))
     }
-    fn is_multi_session_sku() -> bool { false }
+    fn is_multi_session_sku() -> bool { wh_w25_is_multi_session_sku() }
     fn available_physical_memory() -> u64 { wh_sys_summary().1 }
     fn is_valid_callback(addr: u64) -> bool { wh_is_valid_cb(addr) }
     fn call_guest8(
@@ -642,7 +640,7 @@ priv layer WaveSechostCfgmgrHost(
         let (rc, r0) = wh_call_guest(proc_addr, a)
         if rc == port_wave_abi.WAVE_HOST_OK { r0 } else { fail win32_sechost_cfgmgr_ext.HostErr.of(WH_ERR_NOT_SUPPORTED) }
     }
-    fn submit_device_change_worker() {}
+    fn submit_device_change_worker() { wh_w25_submit_device_change_worker() }
     fn local_alloc(bytes: u64, zero: bool) -> Option<u64> { wh_local_alloc(if zero { 0x40u32 } else { 0u32 }, bytes) }
     fn local_free(ptr: u64) -> bool { wh_local_free(ptr) }
     fn register_cred_free_owner(ptr: u64) { if ptr != 0u64 { wh_v2_sh_set_u64(WH_SHK_CRED_OWNER, ptr, 1u64) } }
@@ -766,18 +764,17 @@ priv layer WaveSechostCfgmgrHost(
         let s = wh_read_utf16z_raw(sc.0, 512u64)
         .Some(win32_rt_base.utf8_to_utf16_units(s))
     }
-    // `0x6A` owns `CM_Get_DevNode_Status` and `CM_Register_Notification`; fail closed.
-    fn cm_get_devnode_status(_d: u32) -> Option<(u32, u32)> { .None }
-    fn cm_register_notification(_f: u64, _c: u64, _cb: u64, _o: u64) -> u32 { WH_CR_CALL_NOT_IMPL }
-    fn dev_lookup_object(_t: u32, _id: str) -> win32_sechost_cfgmgr_ext.DevObjectTarget fails { win32_sechost_cfgmgr_ext.HostErr } {
-        fail win32_sechost_cfgmgr_ext.HostErr.of(WH_E_NOTIMPL_U32)
+    fn cm_get_devnode_status(d: u32) -> Option<(u32, u32)> { wh_w25_cm_get_devnode_status(d) }
+    fn cm_register_notification(f: u64, c: u64, cb: u64, o: u64) -> u32 { wh_w25_cm_register_notification(f, c, cb, o) }
+    fn dev_lookup_object(t: u32, id: str) -> win32_sechost_cfgmgr_ext.DevObjectTarget fails { win32_sechost_cfgmgr_ext.HostErr } {
+        wh_w25_dev_lookup_object(t, id)?
     }
     fn dev_set_object_property(
-        _t: win32_sechost_cfgmgr_ext.DevObjectTarget, _f: [u8; 16], _p: u32, _ty: u32, _d: [u8],
+        t: win32_sechost_cfgmgr_ext.DevObjectTarget, f: [u8; 16], p: u32, ty: u32, d: [u8],
     ) -> u32 {
-        WH_E_NOTIMPL_U32
+        wh_w25_dev_set_object_property(t, f, p, ty, d)
     }
-    fn install_devnode_via_setupapi(_d: u32, _id: [u16], _inf: [u16]) -> u32 { WH_ERR_NOT_SUPPORTED }
+    fn install_devnode_via_setupapi(_d: u32, id: [u16], inf: [u16]) -> u32 { wh_w25_install_devnode(id, inf) }
     fn pow_apply() -> u32 { wh_v3_pow_apply() }
     fn pow_write_index(dc: bool, s: [u8; 16], sg: [u8; 16], st: [u8; 16], v: u32) -> u32 { wh_v3_pow_write_index(dc, s, sg, st, v) }
     fn pow_write_text(s: [u8; 16], n: str, u: [u8]) -> u32 { wh_v3_pow_write_text(s, n, u) }
@@ -804,7 +801,7 @@ priv layer WaveSechostCfgmgrHost(
     fn setup_collect_present_hwids() -> Vec<str> fails { win32_sechost_cfgmgr_ext.HostErr } {
         wh_v2_setup_present_hwids()
     }
-    fn setup_verify_staged_inf(_s: str, _o: str) -> u32 { WH_ERR_NOT_SUPPORTED }
+    fn setup_verify_staged_inf(s: str, _o: str) -> u32 { wh_w25_setup_verify_staged_inf(s) }
     fn setup_display_inf_paths() -> Vec<str> fails { win32_sechost_cfgmgr_ext.HostErr } {
         wh_v2_setup_display_inf_paths()
     }
@@ -913,8 +910,8 @@ priv layer WaveSechostCfgmgrHost(
         let (ok, err) = wh_call_fwd_bool(port_wave_abi.WAVE_OP_SEC_TOKEN_INFO, 1u64, a, WH_ERR_NOT_SUPPORTED)
         if ok { port_guest_mem.GuestMemSys.rd_u32(sc.0) != 0u32 } else { fail win32_sechost_cfgmgr_ext.HostErr.of(wh_win32_to_nt_u32(err)) }
     }
-    fn token_check_capability(_t: u64, _c: [u8]) -> bool fails { win32_sechost_cfgmgr_ext.HostErr } {
-        fail win32_sechost_cfgmgr_ext.HostErr.of(WH_ST_U32_NOT_SUPPORTED)
+    fn token_check_capability(t: u64, c: [u8]) -> bool fails { win32_sechost_cfgmgr_ext.HostErr } {
+        wh_w25_token_check_capability(t, c)?
     }
     fn open_process_token_query() -> u64 fails { win32_sechost_cfgmgr_ext.HostErr } {
         let .Some(sc) = wh_scratch_alloc(8u64) else { fail win32_sechost_cfgmgr_ext.HostErr.of(0xC000_0017u32) }
@@ -1009,11 +1006,11 @@ priv layer WaveSechostCfgmgrHost(
         let a: [u64; 3] = [policy, info_class.to_u64(), out_info]
         wh_call_ext_u32(WH_SLOT_SECHOST_EXT, "advapi32.dll", "LsaQueryInformationPolicy", a, WH_ST_U32_NOT_SUPPORTED)
     }
-    fn advapi_lsa_lookup_names2(_p: u64, _f: u32, _c: u32, _n: Vec<Vec<u8>>) -> win32_sechost_cfgmgr_ext.HostLsaLookupResult {
-        win32_sechost_cfgmgr_ext.HostLsaLookupResult { status: WH_ST_U32_NOT_SUPPORTED, domains_va: 0u64, entries_va: 0u64 }
+    fn advapi_lsa_lookup_names2(p: u64, f: u32, c: u32, n: Vec<Vec<u8>>) -> win32_sechost_cfgmgr_ext.HostLsaLookupResult {
+        wh_w25_lsa_lookup_names2(sh, p, f, c, n)
     }
-    fn advapi_lsa_lookup_sids(_p: u64, _c: u32, _s: Vec<Vec<u8>>) -> win32_sechost_cfgmgr_ext.HostLsaLookupResult {
-        win32_sechost_cfgmgr_ext.HostLsaLookupResult { status: WH_ST_U32_NOT_SUPPORTED, domains_va: 0u64, entries_va: 0u64 }
+    fn advapi_lsa_lookup_sids(p: u64, c: u32, s: Vec<Vec<u8>>) -> win32_sechost_cfgmgr_ext.HostLsaLookupResult {
+        wh_w25_lsa_lookup_sids(sh, p, c, s)
     }
     fn advapi_lsa_free_memory(ptr: u64) {
         let a: [u64; 1] = [ptr]
@@ -1029,7 +1026,7 @@ priv layer WaveSechostCfgmgrHost(
     ) -> i32 {
         wh_v2_advapi_convert_sd_to_string_w(sd, rv, i, o, l)
     }
-    fn advapi_lsa_manage_sid_name_mapping(_o: u32, _i: u64, _ou: u64) -> u32 { WH_ST_U32_NOT_SUPPORTED }
+    fn advapi_lsa_manage_sid_name_mapping(o: u32, i: u64, ou: u64) -> u32 { wh_w25_lsa_manage_sid_name_mapping(o, i, ou) }
 
     fn scm_open_manager(access: u32) -> u64 fails { win32_sechost_cfgmgr_ext.HostErr } {
         let a: [u64; 3] = [0u64, 0u64, access.to_u64()]

@@ -90,10 +90,13 @@ priv fn wh_nd_ns_to_ms(has_timeout: bool, timeout_ns: u64) -> u32 {
     if ms >= 0xFFFF_FFFFu64 { 0xFFFF_FFFEu32 } else { ms.to_u32() }
 }
 
-priv layer WaveNtdllDHost: win32_ntdll_d.NtdllDHost needs {
+priv layer WaveNtdllDHost(
+    move sh: std.sync.Shared<port_wave_abi.ShardPkgTable>,
+): win32_ntdll_d.NtdllDHost needs {
     port_guest_mem.GuestMemSys,
     port_wave_abi.WaveHostSys,
 } {
+    defer port_wave_abi.shared_table_release(move sh)
     fn is_accessible(addr: u64, len: u64, write: bool) -> bool { wh_probe(addr, len, write) }
     fn is_safe_readable(addr: u64, len: u64) -> bool { wh_probe(addr, len, false) }
     fn is_private_rw(addr: u64, len: u64) -> bool {
@@ -101,7 +104,7 @@ priv layer WaveNtdllDHost: win32_ntdll_d.NtdllDHost needs {
         let .Some((_, _, _, state, prot, mtype)) = wh_vm_query_mbi(addr) else { return false }
         state == 0x1000u32 && mtype == 0x20000u32 && ((prot & 0xFFu32) == 0x04u32 || (prot & 0xFFu32) == 0x40u32)
     }
-    fn is_unregistered_host_text(_addr: u64) -> bool { false }
+    fn is_unregistered_host_text(addr: u64) -> bool { wh_w25_is_unregistered_host_text(addr) }
     fn has_guest_dispatcher() -> bool { wh_can_invoke_guest() }
     fn current_thread_id() -> u32 { wh_pid_tid().1 }
     fn thread_id_from_handle(h: u64) -> u32 { wh_thread_tid(WH_SLOT_NTDLL_D, h) }
@@ -127,16 +130,14 @@ priv layer WaveNtdllDHost: win32_ntdll_d.NtdllDHost needs {
     }
     fn vsnwprintf_s(d: u64, r: u64, m: u64, f: [u16], s: [u64]) -> Option<i32> { wh_v3_vsnwprintf_s(d, r, m, f, s) }
 
-    fn handle_exists(h: u64) -> bool { wh_handle_kind(h).is_some() }
-    fn handle_type_name(h: u64) -> Option<str> {
-        if wh_handle_kind(h) is .Some(k) { .Some(wh_handle_kind_name(k)) } else { .None }
-    }
-    fn handle_close(h: u64) -> bool { wh_handle_close(h) }
+    fn handle_exists(h: u64) -> bool { wh_w25_handle_type_name(h).is_some() }
+    fn handle_type_name(h: u64) -> Option<str> { wh_w25_handle_type_name(h) }
+    fn handle_close(h: u64) -> bool { wh_w25_handle_close(h) }
     fn handle_set_flags(h: u64, mask: u32, flags: u32) -> bool {
         let a: [u64; 3] = [h, mask.to_u64(), flags.to_u64()]
         (wh_call_fwd(port_wave_abi.WAVE_OP_HANDLE_QUERY_INFO, 1u64, a) ?? 0u64) != 0u64
     }
-    fn check_base_dir_root(_h: u64, _c: bool) -> i32 { WH_ST_NOT_SUPPORTED }
+    fn check_base_dir_root(h: u64, c: bool) -> i32 { wh_w25_check_base_dir_root(sh, h, c) }
     fn handle_event_access(h: u64, _a: u32) -> u32 {
         match wh_handle_kind(h) {
             .Some(2u64) => 0u32
@@ -181,7 +182,7 @@ priv layer WaveNtdllDHost: win32_ntdll_d.NtdllDHost needs {
             .Err(wh_win32_to_nt(wh_last_err_or(WH_ERR_FILE_NOT_FOUND)))
         }
     }
-    fn handle_query_io_completion_depth(_h: u64) -> win32_ntdll_d.U32Status { .Err(WH_ST_NOT_SUPPORTED) }
+    fn handle_query_io_completion_depth(h: u64) -> win32_ntdll_d.U32Status { wh_w25_iocp_depth(h) }
     fn event_create_temp_auto() -> Option<u64> {
         let a: [u64; 4] = [0u64, 0u64, 0u64, 0u64]
         let h = wh_call_fwd(port_wave_abi.WAVE_OP_EVENT_CREATE_OPEN, 2u64, a) ?? 0u64
@@ -195,9 +196,9 @@ priv layer WaveNtdllDHost: win32_ntdll_d.NtdllDHost needs {
         if wh_u32(r0) == 0u32 { WH_ST_SUCCESS } else { wh_win32_to_nt(wh_last_err_or(WH_ERR_INVALID_HANDLE)) }
     }
 
-    fn alert_validate_tid(_tid: u32) -> i32 { WH_ST_NOT_SUPPORTED }
-    fn alert_signal_tids(_tids: [u32]) -> i32 { WH_ST_NOT_SUPPORTED }
-    fn alert_wait_by_tid(_h: bool, _ns: u64) -> i32 { WH_ST_NOT_SUPPORTED }
+    fn alert_validate_tid(tid: u32) -> i32 { wh_w25_alert_validate_tid(tid) }
+    fn alert_signal_tids(tids: [u32]) -> i32 { wh_w25_alert_signal_tids(tids) }
+    fn alert_wait_by_tid(h: bool, ns: u64) -> i32 { wh_w25_alert_wait_by_tid(h, ns) }
     fn thread_validate_live(h: u64) -> i32 {
         if h == WH_CURRENT_THR || wh_handle_kind(h) == .Some(6u64) {
             WH_ST_SUCCESS
@@ -208,7 +209,7 @@ priv layer WaveNtdllDHost: win32_ntdll_d.NtdllDHost needs {
         }
     }
     fn thread_queue_native_apc(h: u64, has_cb: bool, cb: u64, a0: u64, _b: u64, _c: u64) -> i32 {
-        if !has_cb { return WH_ST_INVALID_PARAMETER }
+        if !has_cb { return wh_w25_thread_alert_handle(h) }
         let a: [u64; 3] = [cb, h, a0]
         let (ok, err) = wh_call_fwd_bool(port_wave_abi.WAVE_OP_QUEUE_USER_APC, 0u64, a, WH_ERR_NOT_SUPPORTED)
         if ok { WH_ST_SUCCESS } else { wh_win32_to_nt(err) }
@@ -223,9 +224,9 @@ priv layer WaveNtdllDHost: win32_ntdll_d.NtdllDHost needs {
         }
         WH_ST_SUCCESS
     }
-    fn thread_take_alert_delivery() -> bool { false }
-    fn reserve_stage_apc(_r: u64, _k: u32, _cb: u64, _a: u64, _b: u64, _c: u64) -> win32_ntdll_d.ApcStageRes {
-        .Err(WH_ST_NOT_SUPPORTED)
+    fn thread_take_alert_delivery() -> bool { wh_w25_thread_take_alert_delivery() }
+    fn reserve_stage_apc(r: u64, k: u32, cb: u64, a: u64, b: u64, c: u64) -> win32_ntdll_d.ApcStageRes {
+        wh_w25_reserve_stage_apc(sh, r, k, cb, a, b, c)
     }
     fn signal_and_wait_single(signal: u64, wait: u64, alertable: bool, has_timeout: bool, timeout_ns: u64) -> i32 {
         let ms = wh_nd_ns_to_ms(has_timeout, timeout_ns)
@@ -241,10 +242,12 @@ priv layer WaveNtdllDHost: win32_ntdll_d.NtdllDHost needs {
         }
     }
 
-    fn keyed_event_acquire(_a: u32, _hn: bool, _n: str, _of: u32, _c: bool) -> win32_ntdll_d.HandleStatus {
-        .Err(WH_ST_NOT_SUPPORTED)
+    fn keyed_event_acquire(a: u32, hn: bool, n: str, of: u32, c: bool) -> win32_ntdll_d.HandleStatus {
+        wh_w25_keyed_event_acquire(a, hn, n, of, c)
     }
-    fn keyed_event_pair(_h: u64, _k: u64, _r: bool, _ht: bool, _ns: u64) -> i32 { WH_ST_NOT_SUPPORTED }
+    fn keyed_event_pair(h: u64, k: u64, r: bool, ht: bool, ns: u64) -> i32 {
+        wh_w25_keyed_event_pair(h, k, r, ht, ns)
+    }
 
     fn global_atom_lookup(units: [u16], add: bool) -> win32_ntdll_d.U16Err { wh_v2_global_atom_lookup(units, add) }
     fn global_atom_delete(atom: u16) -> u16 { wh_v2_global_atom_delete(atom) }
@@ -341,9 +344,9 @@ priv layer WaveNtdllDHost: win32_ntdll_d.NtdllDHost needs {
         let a: [u64; 3] = [fl, base, sc.0]
         (wh_call_fwd(port_wave_abi.WAVE_OP_LOADER_GET_MODULE, 0u64, a) ?? 0u64) != 0u64
     }
-    fn loader_alternate_path(_p: str) -> Option<win32_ntdll_d.AlternatePath> { .None }
-    fn loader_matching_satellite(_s: u64, _a: u64, _l: str) -> bool { false }
-    fn loader_release_pin(_p: u64) {}
+    fn loader_alternate_path(p: str) -> Option<win32_ntdll_d.AlternatePath> { wh_w25_loader_alternate_path(p) }
+    fn loader_matching_satellite(s: u64, a: u64, l: str) -> bool { wh_w25_loader_matching_satellite(s, a, l) }
+    fn loader_release_pin(p: u64) { wh_w25_loader_release_pin(p) }
     fn resource_language_order(_l: u32) -> Option<Vec<u16>> { .Some(wh_v2_ui_languages(WH_SLOT_NTDLL_D)) }
     fn lookup_function_entry_no_callbacks(pc: u64) -> Option<win32_ntdll_d.RuntimeFunctionHit> {
         let .Some(sc) = wh_scratch_alloc(16u64) else { return .None }
@@ -557,7 +560,7 @@ priv layer WaveNtdllDHost: win32_ntdll_d.NtdllDHost needs {
         let a: [u64; 5] = [key, if subtree { 1u64 } else { 0u64 }, filter.to_u64(), event_h, 0u64]
         wh_u32(wh_call_fwd(port_wave_abi.WAVE_OP_REG_QUERY_INFO_FLUSH, 2u64, a) ?? WH_ERR_NOT_SUPPORTED.to_u64())
     }
-    fn ktm_rollback_transaction(_tx: u64, _w: bool) -> i32 { WH_ST_NOT_SUPPORTED }
+    fn ktm_rollback_transaction(tx: u64, w: bool) -> i32 { wh_w25_ktm_rollback_transaction(tx, w) }
 
     fn token_open_process(proc_h: u64, access: u32) -> win32_ntdll_d.HandleErr {
         let .Some(sc) = wh_scratch_alloc(8u64) else { return .Err(WH_ERR_NOT_ENOUGH_MEMORY) }
@@ -673,11 +676,11 @@ priv layer WaveNtdllDHost: win32_ntdll_d.NtdllDHost needs {
         }
     }
 
-    fn proc_child_pid(_h: u64) -> Option<u32> { .None }
-    fn proc_suspend_child(_h: u64) -> i32 { WH_ST_NOT_SUPPORTED }
-    fn proc_resume_child(_h: u64) -> i32 { WH_ST_NOT_SUPPORTED }
+    fn proc_child_pid(h: u64) -> Option<u32> { wh_w25_proc_child_pid(h) }
+    fn proc_suspend_child(h: u64) -> i32 { wh_w25_proc_suspend_resume(h, false) }
+    fn proc_resume_child(h: u64) -> i32 { wh_w25_proc_suspend_resume(h, true) }
     fn proc_resume_current_threads() -> i32 { wh_v3_proc_resume_current_threads() }
-    fn proc_snapshot_live_child_pids() -> Vec<u32> { [] }
+    fn proc_snapshot_live_child_pids() -> Vec<u32> { wh_w25_proc_snapshot_live_child_pids() }
     fn proc_open_current_handle(handle_flags: u32) -> u64 {
         let .Some(sc) = wh_scratch_alloc(8u64) else { return 0u64 }
         defer wh_scratch_free(sc)
@@ -689,7 +692,7 @@ priv layer WaveNtdllDHost: win32_ntdll_d.NtdllDHost needs {
             0u64
         }
     }
-    fn proc_open_child_handle(_p: u32, _f: u32) -> u64 { 0u64 }
+    fn proc_open_child_handle(p: u32, f: u32) -> u64 { wh_w25_proc_open_child_handle(p, f) }
     fn proc_terminate(h: u64, code: u32) -> bool {
         let a: [u64; 2] = [h, code.to_u64()]
         (wh_call_fwd(port_wave_abi.WAVE_OP_PROCESS_OP, 2u64, a) ?? 0u64) != 0u64

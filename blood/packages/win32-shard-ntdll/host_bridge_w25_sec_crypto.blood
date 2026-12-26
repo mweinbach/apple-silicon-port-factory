@@ -1,0 +1,804 @@
+// SPDX-License-Identifier: MIT OR Apache-2.0
+/// Wave 25 (`W25-1F`) bridge helpers for `win32_advapi32_{a,b}`,
+/// `win32_crypt32_{core,b}`, `win32_wintrust_ext`, and `win32_sechost_cfgmgr_ext`
+/// inside `win32_shard_ntdll`.
+namespace win32_shard_ntdll
+
+// ---------------------------------------------------------------------------
+// 5 & 6. `WaveAdvapi32AHost` / `WaveAdvapi32BHost` helpers (`#1494`, `#1502`)
+// ---------------------------------------------------------------------------
+
+priv fn wh_w25_token_open_thread(
+    sh: std.sync.Shared<port_wave_abi.ShardPkgTable>,
+    thread_handle: u64,
+    access: u32,
+) -> u64 needs { port_guest_mem.GuestMemSys, port_wave_abi.WaveHostSys } fails { win32_advapi32_a.HostError } {
+    let tid = wh_thread_tid(WH_SLOT_ADVAPI32_A, thread_handle)
+    if tid == 0u32 { fail .Win32 { code: WH_ERR_INVALID_HANDLE } }
+    let res: Result<u64, u32> = sh.with { tbl =>
+        match tbl.claim<Vec<win32_advapi32_b.Advapi32BState>>(SLOT_ADVAPI32_B, 0u64) {
+            .Claimed { lease, value } => {
+                let out: Result<u64, u32> = if !value.is_empty() {
+                    if value[0].thread_tokens.lookup(tid) is .Some(active) {
+                        if active.anonymous {
+                            .Err(1347u32) // ERROR_CANT_OPEN_ANONYMOUS
+                        } else if win32_advapi32_b.snapshot_token_data(value[0], active.data_id) is .Some(td) {
+                            let eff = if access == 0u32 { active.access } else { win32_advapi32_b.token_access_mask(access) }
+                            let dup = win32_advapi32_b.duplicate_token_object(mut value[0], active, active.token_type, active.imp_level, eff, move td)
+                            .Ok(win32_advapi32_b.insert_token_handle(mut value[0], dup))
+                        } else {
+                            .Err(1008u32)
+                        }
+                    } else {
+                        .Err(1008u32) // ERROR_NO_TOKEN
+                    }
+                } else {
+                    .Err(1008u32)
+                }
+                tbl.release<Vec<win32_advapi32_b.Advapi32BState>>(SLOT_ADVAPI32_B, move lease, move value)
+                out
+            }
+            .Reentrant | .Contended | .Invalid => .Err(1008u32)
+        }
+    }
+    match res {
+        .Ok(h) => h
+        .Err(code) => fail .Win32 { code }
+    }
+}
+
+priv fn wh_w25_token_duplicate_ex(
+    sh: std.sync.Shared<port_wave_abi.ShardPkgTable>,
+    existing: u64,
+    access: u32,
+    imp_level: u32,
+    token_type: u32,
+) -> Option<Result<u64, u32>> needs { port_guest_mem.GuestMemSys, port_wave_abi.WaveHostSys } {
+    let tid = wh_pid_tid().1
+    sh.with { tbl =>
+        match tbl.claim<Vec<win32_advapi32_b.Advapi32BState>>(SLOT_ADVAPI32_B, 0u64) {
+            .Claimed { lease, value } => {
+                let out: Option<Result<u64, u32>> = if !value.is_empty() {
+                    let src_opt: Option<win32_advapi32_b.TokenHandle> = if existing == 0xFFFF_FFFF_FFFF_FFFBu64
+                        || existing == 0xFFFF_FFFF_FFFF_FFFAu64
+                    {
+                        value[0].thread_tokens.lookup(tid)
+                    } else {
+                        value[0].token_handles.lookup(existing)
+                    }
+                    if src_opt is .Some(src) {
+                        if src.anonymous {
+                            .Some(.Err(1347u32))
+                        } else if win32_advapi32_b.snapshot_token_data(value[0], src.data_id) is .Some(td) {
+                            let eff = if access == 0u32 { src.access } else { win32_advapi32_b.token_access_mask(access) }
+                            let dup = win32_advapi32_b.duplicate_token_object(mut value[0], src, token_type, imp_level, eff, move td)
+                            .Some(.Ok(win32_advapi32_b.insert_token_handle(mut value[0], dup)))
+                        } else {
+                            .None
+                        }
+                    } else {
+                        .None
+                    }
+                } else {
+                    .None
+                }
+                tbl.release<Vec<win32_advapi32_b.Advapi32BState>>(SLOT_ADVAPI32_B, move lease, move value)
+                out
+            }
+            .Reentrant | .Contended | .Invalid => .None
+        }
+    }
+}
+
+priv fn wh_w25_token_impersonate_logged_on(
+    sh: std.sync.Shared<port_wave_abi.ShardPkgTable>,
+    token: u64,
+) -> u32 needs { port_guest_mem.GuestMemSys, port_wave_abi.WaveHostSys } {
+    if token == 0u64 { return WH_ERR_INVALID_HANDLE }
+    let tid = wh_pid_tid().1
+    let sib_hit = sh.with { tbl =>
+        match tbl.claim<Vec<win32_advapi32_b.Advapi32BState>>(SLOT_ADVAPI32_B, 0u64) {
+            .Claimed { lease, value } => {
+                let ok = if !value.is_empty() {
+                    if value[0].token_handles.lookup(token) is .Some(th) {
+                        let lvl = if th.token_type == 1u32 { 2u32 } else { th.imp_level }
+                        let imp = win32_advapi32_b.TokenHandle {
+                            token_type: 2u32
+                            imp_level: lvl
+                            access: th.access
+                            token_id: th.token_id
+                            auth_id: th.auth_id
+                            data_id: th.data_id
+                            anonymous: th.anonymous
+                        }
+                        value[0].thread_tokens.insert(tid, imp)
+                        true
+                    } else {
+                        false
+                    }
+                } else {
+                    false
+                }
+                tbl.release<Vec<win32_advapi32_b.Advapi32BState>>(SLOT_ADVAPI32_B, move lease, move value)
+                ok
+            }
+            .Reentrant | .Contended | .Invalid => false
+        }
+    }
+    if sib_hit { return 0u32 }
+    // Validate external `win32-user-gdi-advapi` token handle (avoiding advapi32 self-cycle).
+    let (rc, rep) = wh_call_op(port_wave_abi.WAVE_OP_SEC_TOKEN_INFO, 2u64, 0u16, token, 0u64, 0u64, 0u64)
+    if rc != port_wave_abi.WAVE_HOST_OK || rep.r0 == 0u64 { return WH_ERR_INVALID_HANDLE }
+    let _ = sh.with { tbl =>
+        match tbl.claim<Vec<win32_advapi32_b.Advapi32BState>>(SLOT_ADVAPI32_B, 0u64) {
+            .Claimed { lease, value } => {
+                if value.is_empty() { value.push(win32_advapi32_b.Advapi32BState.new()) }
+                let base = win32_advapi32_b.make_process_token_handle(mut value[0], 0x000F_01FFu32)
+                let imp = win32_advapi32_b.TokenHandle {
+                    token_type: 2u32
+                    imp_level: 2u32
+                    access: base.access
+                    token_id: base.token_id
+                    auth_id: base.auth_id
+                    data_id: base.data_id
+                    anonymous: false
+                }
+                value[0].thread_tokens.insert(tid, imp)
+                tbl.release<Vec<win32_advapi32_b.Advapi32BState>>(SLOT_ADVAPI32_B, move lease, move value)
+            }
+            .Reentrant | .Contended | .Invalid => {}
+        }
+    }
+    0u32
+}
+
+priv fn wh_w25_token_revert_to_self(
+    sh: std.sync.Shared<port_wave_abi.ShardPkgTable>,
+) -> u32 needs { port_guest_mem.GuestMemSys, port_wave_abi.WaveHostSys } {
+    let tid = wh_pid_tid().1
+    let _ = sh.with { tbl =>
+        match tbl.claim<Vec<win32_advapi32_b.Advapi32BState>>(SLOT_ADVAPI32_B, 0u64) {
+            .Claimed { lease, value } => {
+                if !value.is_empty() {
+                    let _ = value[0].thread_tokens.remove(tid)
+                }
+                tbl.release<Vec<win32_advapi32_b.Advapi32BState>>(SLOT_ADVAPI32_B, move lease, move value)
+            }
+            .Reentrant | .Contended | .Invalid => {}
+        }
+    }
+    0u32
+}
+
+priv fn wh_w25_token_restricted_sids(
+    sh: std.sync.Shared<port_wave_abi.ShardPkgTable>,
+    token: u64,
+) -> Vec<Vec<u8>> needs { port_guest_mem.GuestMemSys, port_wave_abi.WaveHostSys } fails { win32_advapi32_a.HostError } {
+    let tid = wh_pid_tid().1
+    let sib: Option<Vec<Vec<u8>>> = sh.with { tbl =>
+        match tbl.claim<Vec<win32_advapi32_b.Advapi32BState>>(SLOT_ADVAPI32_B, 0u64) {
+            .Claimed { lease, value } => {
+                let out: Option<Vec<Vec<u8>>> = if !value.is_empty() {
+                    let th_opt: Option<win32_advapi32_b.TokenHandle> = if token == 0xFFFF_FFFF_FFFF_FFFBu64
+                        || token == 0xFFFF_FFFF_FFFF_FFFAu64
+                    {
+                        value[0].thread_tokens.lookup(tid)
+                    } else {
+                        value[0].token_handles.lookup(token)
+                    }
+                    if th_opt is .Some(th) {
+                        let sids: Vec<Vec<u8>> = []
+                        if value[0].token_datas.get_view(th.data_id) is .Some(td) {
+                            for i in 0u64..td.restricted.len() {
+                                sids.push(wh_copy_slice(td.restricted[i].sid.view_of(), 0u64, td.restricted[i].sid.len()))
+                            }
+                        }
+                        .Some(move sids)
+                    } else {
+                        .None
+                    }
+                } else {
+                    .None
+                }
+                tbl.release<Vec<win32_advapi32_b.Advapi32BState>>(SLOT_ADVAPI32_B, move lease, move value)
+                move out
+            }
+            .Reentrant | .Contended | .Invalid => .None
+        }
+    }
+    if sib is .Some(v) { return move v }
+    let (rc, rep) = wh_call_op(port_wave_abi.WAVE_OP_SEC_TOKEN_INFO, 10u64, 0u16, token, 0u64, 0u64, 0u64)
+    if rc != port_wave_abi.WAVE_HOST_OK { fail .Unavailable }
+    if rep.r0 != 0u64 {
+        []
+    } else {
+        fail .Win32 { code: wh_u32(rep.r1) }
+    }
+}
+
+priv fn wh_w25_wait_etw_event(
+    sh: std.sync.Shared<port_wave_abi.ShardPkgTable>,
+    consumer_h: u64,
+) -> win32_advapi32_a.EtwWaitOutcome needs { port_guest_mem.GuestMemSys, port_wave_abi.WaveHostSys } {
+    // If called while `SLOT_ADVAPI32_A` is held (locked `etw_session.blood` path),
+    // no peer can deliver or close the consumer without blocking on this slot.
+    let locked = sh.with { tbl => tbl.is_owned_by_self(SLOT_ADVAPI32_A) }
+    if locked { return .Unsupported }
+    let count = wh_v2_sh_bump_u64(WH_W25_SHK_ETW_WAIT, consumer_h)
+    if count > 250u64 {
+        wh_shared_remove(WH_W25_SHK_ETW_WAIT, consumer_h)
+        return .Stop
+    }
+    let a: [u64; 1] = [2u64]
+    let _ = wh_call_fwd(port_wave_abi.WAVE_OP_THREAD_OP, 8u64, a)
+    .Ready
+}
+
+priv fn wh_w25_should_forward_low_resources(
+    sh: std.sync.Shared<port_wave_abi.ShardPkgTable>,
+    service_name: str,
+) -> bool needs { port_guest_mem.GuestMemSys, port_wave_abi.WaveHostSys } {
+    provide { WaveSechostCfgmgrHost(sh.share()) } {
+        sh.with { tbl =>
+            match tbl.claim<Vec<win32_sechost_cfgmgr_ext.SechostCfgmgrState>>(SLOT_SECHOST_CFGMGR_EXT, 0u64) {
+                .Claimed { lease, value } => {
+                    let fwd = if value.is_empty() {
+                        true
+                    } else {
+                        win32_sechost_cfgmgr_ext.should_forward_low_resources(mut value[0], service_name)
+                    }
+                    tbl.release<Vec<win32_sechost_cfgmgr_ext.SechostCfgmgrState>>(SLOT_SECHOST_CFGMGR_EXT, move lease, move value)
+                    fwd
+                }
+                .Reentrant | .Contended | .Invalid => false
+            }
+        }
+    }
+}
+
+priv fn wh_w25_load_mui_builtin(
+    guest_path: str,
+    id: u16,
+) -> Option<Result<Vec<u8>, u32>> needs { port_guest_mem.GuestMemSys, port_wave_abi.WaveHostSys } {
+    let enc = win32_rt_base.utf8_to_utf16le_z(guest_path)
+    let .Some(sc) = wh_scratch_alloc(enc.len()) else { return .None }
+    defer wh_scratch_free(sc)
+    if !wh_stage_bytes(sc.0, enc.view_of()) { return .None }
+    let la: [u64; 3] = [sc.0, 0u64, 0x0000_0002u64] // LOAD_LIBRARY_AS_DATAFILE
+    let hmod = wh_call_fwd(port_wave_abi.WAVE_OP_LOADER_LOAD_LIBRARY, 1u64, la) ?? 0u64
+    if hmod == 0u64 { return .None }
+    defer {
+        let fa: [u64; 1] = [hmod]
+        let _ = wh_call_fwd(port_wave_abi.WAVE_OP_LOADER_FREE_LIBRARY, 0u64, fa)
+    }
+    let block_id = (id >> 4u16).to_u64() + 1u64
+    let idx = (id & 0x0Fu16).to_u64()
+    let fra: [u64; 3] = [hmod, block_id, 6u64] // RT_STRING = 6
+    let hres = wh_call_fwd(port_wave_abi.WAVE_OP_LOADER_RESOURCE_OP, 0u64, fra) ?? 0u64
+    if hres == 0u64 { return .None }
+    let sza: [u64; 2] = [hmod, hres]
+    let rsz = wh_u32(wh_call_fwd(port_wave_abi.WAVE_OP_LOADER_RESOURCE_OP, 3u64, sza) ?? 0u64).to_u64()
+    let hglob = wh_call_fwd(port_wave_abi.WAVE_OP_LOADER_RESOURCE_OP, 1u64, sza) ?? 0u64
+    if hglob == 0u64 || rsz < 2u64 || rsz > 65_536u64 { return .None }
+    let lka: [u64; 1] = [hglob]
+    let ptr = wh_call_fwd(port_wave_abi.WAVE_OP_LOADER_RESOURCE_OP, 2u64, lka) ?? 0u64
+    if ptr == 0u64 || !wh_probe(ptr, rsz, false) { return .None }
+    let raw = wh_read_raw_vec(ptr, rsz)
+    let off: u64 = 0u64
+    for i in 0u64..=idx {
+        let .Some(ulen_u16) = wh_w25_rd_u16_le(raw.view_of(), off) else { return .None }
+        let blen = ulen_u16.to_u64() * 2u64
+        off += 2u64
+        if blen > raw.len() || off > raw.len() - blen { return .None }
+        if i == idx {
+            return .Some(.Ok(wh_copy_slice(raw.view_of(), off, off + blen)))
+        }
+        off += blen
+    }
+    .None
+}
+
+priv fn wh_w25_workgroup_name() -> Option<str> needs { port_guest_mem.GuestMemSys, port_wave_abi.WaveHostSys } {
+    if wh_shared_get_str(WH_W25_SHK_WORKGROUP, 0u64) is .Some(s) && !s.is_empty() {
+        return .Some(move s)
+    }
+    let .Some(sc) = wh_scratch_alloc(8u64) else { return .Some("WORKGROUP") }
+    defer wh_scratch_free(sc)
+    let a: [u64; 3] = [0u64, 100u64, sc.0]
+    if wh_call_ext_safe(WH_SLOT_ADVAPI32_B, "netapi32.dll", "NetWkstaGetInfo", a) is .Some(st) && wh_u32(st) == 0u32 {
+        let info_va = port_guest_mem.GuestMemSys.rd_u64(sc.0)
+        if info_va >= WH_MIN_USER_VA {
+            let lg_va = port_guest_mem.GuestMemSys.rd_u64(info_va + 16u64)
+            let nm = if lg_va >= WH_MIN_USER_VA { wh_read_utf16z_raw(lg_va, 256u64) } else { "" }
+            let fa: [u64; 1] = [info_va]
+            let _ = wh_call_ext_safe(WH_SLOT_ADVAPI32_B, "netapi32.dll", "NetApiBufferFree", fa)
+            if !nm.is_empty() { return .Some(move nm) }
+        }
+    }
+    .Some("WORKGROUP")
+}
+
+priv fn wh_w25_reg_notify_security_change(canonical_path: str) needs { port_guest_mem.GuestMemSys, port_wave_abi.WaveHostSys } {
+    let pb = std.bytes.of_str(canonical_path)
+    let _ = wh_call_bufs_auto(port_wave_abi.WAVE_OP_REG_QUERY_INFO_FLUSH, 11u64, 0u16, 0u64, 0u64, 0u64, pb.view_of(), 0u64)
+}
+
+// ---------------------------------------------------------------------------
+// 7, 8 & 9. `WaveCrypt32CoreHost` / `WaveCrypt32BHost` / `WaveWintrustExtHost`
+// ---------------------------------------------------------------------------
+
+priv fn wh_w25_digest_code(d: win32_crypt32_core.DigestAlg) -> u64 {
+    match d {
+        .Md2 => 0u64
+        .Md4 => 1u64
+        .Md5 => 2u64
+        .Sha1 => 3u64
+        .Sha256 => 4u64
+        .Sha384 => 5u64
+        .Sha512 => 6u64
+    }
+}
+
+priv fn wh_w25_provider_key_kind(
+    h: u64,
+    key_spec: u32,
+) -> Result<win32_crypt32_core.PublicKeyKind, u32> needs { port_guest_mem.GuestMemSys, port_wave_abi.WaveHostSys } {
+    let (rc, rep) = wh_call_op(port_wave_abi.WAVE_OP_CERT_STORE_OP, 25u64, 0u16, h, key_spec.to_u64(), 0u64, 0u64)
+    if rc != port_wave_abi.WAVE_HOST_OK { return .Err(WH_ERR_NOT_SUPPORTED) }
+    if rep.r0 != 0u64 {
+        .Ok(if rep.r1 == 0u64 { .Rsa } else { .Ecdsa })
+    } else {
+        .Err(wh_u32(rep.r1))
+    }
+}
+
+priv fn wh_w25_provider_sign_wire(
+    h: u64,
+    key_spec: u32,
+    is_rsa: bool,
+    digest: win32_crypt32_core.DigestAlg,
+    data: [u8],
+) -> Result<Vec<u8>, u32> needs { port_guest_mem.GuestMemSys, port_wave_abi.WaveHostSys } {
+    let a2 = (if is_rsa { 1u64 } else { 0u64 }) | (wh_w25_digest_code(digest) << 8u32)
+    let (rc, rep, raw) = wh_call_bufs_auto(
+        port_wave_abi.WAVE_OP_CERT_STORE_OP, 26u64, 0u16, h, key_spec.to_u64(), a2, data, 1024u64,
+    )
+    if rc != port_wave_abi.WAVE_HOST_OK { return .Err(WH_ERR_NOT_SUPPORTED) }
+    if rep.r0 != 0u64 { .Ok(move raw) } else { .Err(wh_u32(rep.r1)) }
+}
+
+priv fn wh_w25_export_capi_key(h: u64, key_spec: u32) -> Result<Vec<u8>, u32> needs { port_guest_mem.GuestMemSys, port_wave_abi.WaveHostSys } {
+    let empty: [u8; 0] = []
+    let (rc, rep, raw) = wh_call_bufs_auto(
+        port_wave_abi.WAVE_OP_CERT_STORE_OP, 17u64, 0u16, h, key_spec.to_u64(), 0u64, empty, 2048u64,
+    )
+    if rc != port_wave_abi.WAVE_HOST_OK { return .Err(WH_ERR_NOT_SUPPORTED) }
+    if rep.r0 != 0u64 { .Ok(move raw) } else { .Err(wh_u32(rep.r1)) }
+}
+
+priv fn wh_w25_import_capi_key(h: u64, blob: [u8], flags: u32) -> Result<(), u32> needs { port_guest_mem.GuestMemSys, port_wave_abi.WaveHostSys } {
+    let (rc, rep, _) = wh_call_bufs_auto(
+        port_wave_abi.WAVE_OP_CERT_STORE_OP, 18u64, 0u16, h, flags.to_u64(), 0u64, blob, 0u64,
+    )
+    if rc != port_wave_abi.WAVE_HOST_OK { return .Err(WH_ERR_NOT_SUPPORTED) }
+    if rep.r0 == 0u64 { .Ok(()) } else { .Err(wh_u32(rep.r0)) }
+}
+
+priv fn wh_w25_decrypt_cek(cert_ctx: u64, wrapped: [u8]) -> Result<Vec<u8>, u32> needs { port_guest_mem.GuestMemSys, port_wave_abi.WaveHostSys } {
+    let (rc, rep, raw) = wh_call_bufs_auto(
+        port_wave_abi.WAVE_OP_CERT_STORE_OP, 16u64, 0u16, cert_ctx, 0u64, 0u64, wrapped, 512u64,
+    )
+    if rc != port_wave_abi.WAVE_HOST_OK { return .Err(WH_CRYPT_E_NO_DECRYPT_CERT) }
+    if rep.r0 != 0u64 { .Ok(move raw) } else { .Err(wh_u32(rep.r1)) }
+}
+
+priv fn wh_w25_named_store_extra_names(
+    sh: std.sync.Shared<port_wave_abi.ShardPkgTable>,
+    loc: u32,
+) -> Vec<str> needs { port_guest_mem.GuestMemSys, port_wave_abi.WaveHostSys } {
+    let out: Vec<str> = sh.with { tbl =>
+        match tbl.claim<Vec<win32_crypt32_b.Crypt32BState>>(SLOT_CRYPT32_B, 0u64) {
+            .Claimed { lease, value } => {
+                let res = if !value.is_empty() {
+                    win32_crypt32_b.Crypt32BState.named_store_names(value[0], loc)
+                } else {
+                    []
+                }
+                tbl.release<Vec<win32_crypt32_b.Crypt32BState>>(SLOT_CRYPT32_B, move lease, move value)
+                move res
+            }
+            .Reentrant | .Contended | .Invalid => []
+        }
+    }
+    let _ = wh_call_op(port_wave_abi.WAVE_OP_CERT_STORE_OP, 21u64, 0u16, loc.to_u64(), 0u64, 0u64, 0u64)
+    move out
+}
+
+priv fn wh_w25_named_store_enum_physical(
+    system: str,
+    input_va: u64,
+    loc: u32,
+    arg: u64,
+    cb: u64,
+) -> Option<i32> needs { port_guest_mem.GuestMemSys, port_wave_abi.WaveHostSys } {
+    let sb = std.bytes.of_str(system)
+    let (rc, rep, _) = wh_call_bufs_auto(
+        port_wave_abi.WAVE_OP_CERT_STORE_OP, 20u64, 0u16,
+        loc.to_u64() | (if cb != 0u64 { 1u64 << 32u32 } else { 0u64 }), input_va, arg, sb.view_of(), 0u64,
+    )
+    if rc == port_wave_abi.WAVE_HOST_OK && rep.r0 != 0u64 { .Some(wh_i32(rep.r1)) } else { .None }
+}
+
+priv fn wh_w25_oid_encode(c: win32_crypt32_core.OidEncodeCall) -> Option<i32> needs { port_guest_mem.GuestMemSys, port_wave_abi.WaveHostSys } {
+    let (rc, rep) = wh_w25_op_a8(
+        port_wave_abi.WAVE_OP_CERT_STORE_OP, 22u64,
+        c.encoding.to_u64(), c.struct_type, c.struct_info, c.output, c.size_ptr, 0u64, 0u64, 0u64,
+    )
+    if rc == port_wave_abi.WAVE_HOST_OK && rep.r0 != 0u64 { .Some(wh_i32(rep.r1)) } else { .None }
+}
+
+priv fn wh_w25_oid_format(c: win32_crypt32_core.OidFormatCall) -> Option<i32> needs { port_guest_mem.GuestMemSys, port_wave_abi.WaveHostSys } {
+    let b = std.bytes.Bytes.with_capacity(48u64)
+    b.push_u64_le(c.parameters)
+    b.push_u64_le(c.struct_type)
+    b.push_u64_le(c.encoded)
+    b.push_u64_le(c.output)
+    b.push_u64_le(c.size_ptr)
+    b.push_u64_le(0u64)
+    let raw = std.bytes.Bytes.into_vec(move b)
+    let a0 = c.encoding.to_u64() | (c.format_type.to_u64() << 32u32)
+    let a1 = c.flags.to_u64() | (c.encoded_len.to_u64() << 32u32)
+    let (rc, rep, _) = wh_call_bufs_auto(
+        port_wave_abi.WAVE_OP_CERT_STORE_OP, 23u64, 0u16, a0, a1, 0u64, raw.view_of(), 0u64,
+    )
+    if rc == port_wave_abi.WAVE_HOST_OK && rep.r0 != 0u64 { .Some(wh_i32(rep.r1)) } else { .None }
+}
+
+priv fn wh_w25_oid_label_override(group: u32, oid: str) -> Option<str> needs { port_guest_mem.GuestMemSys, port_wave_abi.WaveHostSys } {
+    let ob = std.bytes.of_str(oid)
+    let (rc, rep, raw) = wh_call_bufs_auto(
+        port_wave_abi.WAVE_OP_CERT_STORE_OP, 24u64, 0u16, group.to_u64(), 0u64, 0u64, ob.view_of(), 128u64,
+    )
+    if rc == port_wave_abi.WAVE_HOST_OK && rep.r0 != 0u64 {
+        .Some(std.text.from_utf8_lossy(raw.view_of()))
+    } else {
+        .None
+    }
+}
+
+priv fn wh_w25_lookup_spki_raw_der(struct_va: u64) -> Option<Vec<u8>> needs { port_guest_mem.GuestMemSys, port_wave_abi.WaveHostSys } {
+    let empty: [u8; 0] = []
+    let (rc, rep, raw) = wh_call_bufs_auto(
+        port_wave_abi.WAVE_OP_CERT_STORE_OP, 19u64, 0u16, struct_va, 0u64, 0u64, empty, 512u64,
+    )
+    if rc == port_wave_abi.WAVE_HOST_OK && rep.r0 != 0u64 { .Some(move raw) } else { .None }
+}
+
+priv fn wh_w25_dup_cert_chain(chain_h: u64) -> Option<u64> needs { port_guest_mem.GuestMemSys, port_wave_abi.WaveHostSys } {
+    if chain_h < WH_MIN_USER_VA { return .None }
+    let .Ok(cb) = try port_guest_mem.probe_ld32(chain_h) else { return .None }
+    if cb < 24u32 { return .None }
+    let cur = wh_v2_sh_get_u64(WH_W25_SHK_CHAIN_DUP, chain_h) ?? 0u64
+    wh_v2_sh_set_u64(WH_W25_SHK_CHAIN_DUP, chain_h, std.u64.wrapping_add(cur, 1u64))
+    .Some(chain_h)
+}
+
+priv fn wh_w25_free_cert_chain(chain_h: u64) needs { port_guest_mem.GuestMemSys, port_wave_abi.WaveHostSys } {
+    let cur = wh_v2_sh_get_u64(WH_W25_SHK_CHAIN_DUP, chain_h) ?? 0u64
+    if cur > 0u64 {
+        if cur == 1u64 {
+            wh_shared_remove(WH_W25_SHK_CHAIN_DUP, chain_h)
+        } else {
+            wh_v2_sh_set_u64(WH_W25_SHK_CHAIN_DUP, chain_h, cur - 1u64)
+        }
+        return
+    }
+    let a: [u64; 1] = [chain_h]
+    let _ = wh_call_ext_safe(WH_SLOT_CRYPT32_CORE, "crypt32.dll", "CertFreeCertificateChain", a)
+}
+
+priv fn wh_w25_ncrypt_retain_key(h: u64) -> bool needs { port_guest_mem.GuestMemSys, port_wave_abi.WaveHostSys } {
+    let (rc, rep) = wh_call_op(port_wave_abi.WAVE_OP_BCRYPT_PROVIDER_PROP, 10u64, 0u16, h, 0u64, 0u64, 0u64)
+    rc == port_wave_abi.WAVE_HOST_OK && rep.r0 != 0u64
+}
+
+priv fn wh_w25_ncrypt_release_extra(h: u64) -> bool needs { port_guest_mem.GuestMemSys, port_wave_abi.WaveHostSys } {
+    let (rc, rep) = wh_call_op(port_wave_abi.WAVE_OP_BCRYPT_PROVIDER_PROP, 10u64, 0u16, h, 1u64, 0u64, 0u64)
+    rc == port_wave_abi.WAVE_HOST_OK && rep.r0 != 0u64
+}
+
+priv fn wh_w25_ext_store_duplicate(store: u64) -> bool needs { port_guest_mem.GuestMemSys, port_wave_abi.WaveHostSys } {
+    let (rc, rep) = wh_call_op(port_wave_abi.WAVE_OP_CERT_STORE_OP, 15u64, 0u16, store, 0u64, 0u64, 0u64)
+    rc == port_wave_abi.WAVE_HOST_OK && rep.r0 != 0u64
+}
+
+priv fn wh_w25_ext_store_release_extra(store: u64) -> bool needs { port_guest_mem.GuestMemSys, port_wave_abi.WaveHostSys } {
+    let (rc, rep) = wh_call_op(port_wave_abi.WAVE_OP_CERT_STORE_OP, 15u64, 0u16, store, 1u64, 0u64, 0u64)
+    rc == port_wave_abi.WAVE_HOST_OK && rep.r0 != 0u64
+}
+
+priv fn wh_w25_verify_cmsg_signer(si_va: u64, cert_der: [u8]) -> Option<bool> needs { port_guest_mem.GuestMemSys, port_wave_abi.WaveHostSys } {
+    let (rc, rep, _) = wh_call_bufs_auto(
+        port_wave_abi.WAVE_OP_CERT_CMS_VERIFY, 10u64, 0u16, si_va, 0u64, 0u64, cert_der, 0u64,
+    )
+    if rc == port_wave_abi.WAVE_HOST_OK && rep.r0 != 0u64 { .Some(rep.r1 != 0u64) } else { .None }
+}
+
+priv fn wh_w25_cert_get_eku_oids(ctx: u64, flags: u32) -> win32_wintrust_ext.HostEkuResult needs { port_guest_mem.GuestMemSys, port_wave_abi.WaveHostSys } {
+    let empty: [u8; 0] = []
+    let (rc, rep, raw) = wh_call_bufs_auto(
+        port_wave_abi.WAVE_OP_CERT_STORE_OP, 27u64, 0u16, ctx, flags.to_u64(), 0u64, empty, 512u64,
+    )
+    if rc != port_wave_abi.WAVE_HOST_OK { return win32_wintrust_ext.HostEkuResult.fail(WH_ERR_NOT_SUPPORTED) }
+    if rep.r0 == 0u64 { return win32_wintrust_ext.HostEkuResult.not_found() }
+    if rep.r0 != 1u64 { return win32_wintrust_ext.HostEkuResult.fail(wh_u32(rep.r1)) }
+    let oids: Vec<str> = []
+    let off: u64 = 0u64
+    let guard: u64 = 0u64
+    while off < raw.len() && guard < 256u64 {
+        guard += 1u64
+        let .Some(s) = wh_rd_lp(raw.view_of(), mut off) else { break }
+        oids.push(std.text.from_utf8_lossy(s.view_of()))
+    }
+    win32_wintrust_ext.HostEkuResult.present(move oids)
+}
+
+priv fn wh_w25_crypt_known_usage_oids() -> Vec<u64> needs { port_guest_mem.GuestMemSys, port_wave_abi.WaveHostSys } {
+    let empty: [u8; 0] = []
+    let (rc, _rep, raw) = wh_call_bufs_auto(
+        port_wave_abi.WAVE_OP_CERT_STORE_OP, 28u64, 0u16, 0u64, 0u64, 0u64, empty, 512u64,
+    )
+    if rc != port_wave_abi.WAVE_HOST_OK { return [] }
+    let n = raw.len() / 8u64
+    let out: Vec<u64> = Vec.with_capacity(n)
+    for i in 0u64..n {
+        if wh_rd_u64_le(raw.view_of(), i * 8u64) is .Some(va) { out.push(va) }
+    }
+    move out
+}
+
+// ---------------------------------------------------------------------------
+// 10. `WaveSechostCfgmgrHost` helpers
+// ---------------------------------------------------------------------------
+
+priv fn wh_w25_is_multi_session_sku() -> bool needs { port_guest_mem.GuestMemSys, port_wave_abi.WaveHostSys } {
+    let (rc, rep) = wh_call_op(port_wave_abi.WAVE_OP_SYS_INFO, 13u64, 0u16, 0u64, 0u64, 0u64, 0u64)
+    rc == port_wave_abi.WAVE_HOST_OK && rep.r0 != 0u64
+}
+
+priv fn wh_w25_submit_device_change_worker() needs { port_guest_mem.GuestMemSys, port_wave_abi.WaveHostSys } {
+    let _ = wh_v2_sh_bump_u64(WH_W25_SHK_DEV_WORKER_GEN, 0u64)
+}
+
+priv fn wh_w25_cm_get_devnode_status(devinst: u32) -> Option<(u32, u32)> needs { port_guest_mem.GuestMemSys, port_wave_abi.WaveHostSys } {
+    let (rc, rep) = wh_call_op(port_wave_abi.WAVE_OP_SETUPAPI_DEV_OP, 31u64, 0u16, devinst.to_u64(), 0u64, 0u64, 0u64)
+    if rc == port_wave_abi.WAVE_HOST_OK && rep.r0 != 0u64 {
+        .Some((wh_u32(rep.r1), wh_u32(rep.r2)))
+    } else {
+        .None
+    }
+}
+
+priv fn wh_w25_cm_register_notification(
+    filter_va: u64,
+    ctx: u64,
+    cb: u64,
+    out_va: u64,
+) -> u32 needs { port_guest_mem.GuestMemSys, port_wave_abi.WaveHostSys } {
+    let a: [u64; 4] = [filter_va, ctx, cb, out_va]
+    wh_call_ext_u32(WH_SLOT_SECHOST_EXT, "setupapi.dll", "CM_Register_Notification", a, WH_CR_CALL_NOT_IMPL)
+}
+
+priv fn wh_w25_dev_lookup_object(
+    otype: u32,
+    oid: str,
+) -> win32_sechost_cfgmgr_ext.DevObjectTarget needs { port_guest_mem.GuestMemSys, port_wave_abi.WaveHostSys } fails { win32_sechost_cfgmgr_ext.HostErr } {
+    let ob = std.bytes.of_str(oid)
+    let (rc, rep, _) = wh_call_bufs_auto(
+        port_wave_abi.WAVE_OP_SETUPAPI_DEV_OP, 32u64, 0u16, otype.to_u64(), 0u64, 0u64, ob.view_of(), 0u64,
+    )
+    if rc != port_wave_abi.WAVE_HOST_OK { fail win32_sechost_cfgmgr_ext.HostErr.of(WH_E_NOTIMPL_U32) }
+    if rep.r0 != 0u64 {
+        win32_sechost_cfgmgr_ext.DevObjectTarget { kind: wh_u32(rep.r1), token: rep.r2 }
+    } else {
+        fail win32_sechost_cfgmgr_ext.HostErr.of(wh_u32(rep.r1))
+    }
+}
+
+priv fn wh_w25_dev_set_object_property(
+    target: win32_sechost_cfgmgr_ext.DevObjectTarget,
+    fmtid: [u8; 16],
+    pid: u32,
+    ty: u32,
+    data: [u8],
+) -> u32 needs { port_guest_mem.GuestMemSys, port_wave_abi.WaveHostSys } {
+    let b = std.bytes.Bytes.with_capacity(16u64 + data.len())
+    for i in 0u64..16u64 { b.push_byte(fmtid[i]) }
+    b.push_bytes(data)
+    let raw = std.bytes.Bytes.into_vec(move b)
+    let a2 = pid.to_u64() | (ty.to_u64() << 32u32)
+    let (rc, rep, _) = wh_call_bufs_auto(
+        port_wave_abi.WAVE_OP_SETUPAPI_DEV_OP, 33u64, 0u16, target.kind.to_u64(), target.token, a2, raw.view_of(), 0u64,
+    )
+    if rc == port_wave_abi.WAVE_HOST_OK { wh_u32(rep.r0) } else { WH_E_NOTIMPL_U32 }
+}
+
+priv fn wh_w25_install_devnode(
+    id_units: [u16],
+    inf_units: [u16],
+) -> u32 needs { port_guest_mem.GuestMemSys, port_wave_abi.WaveHostSys } {
+    let id_b = wh_u16_to_le_bytes(id_units)
+    let inf_b = wh_u16_to_le_bytes(inf_units)
+    let .Some(sc) = wh_scratch_alloc(16u64 + id_b.len() + 2u64 + inf_b.len() + 2u64) else {
+        return WH_ERR_NOT_ENOUGH_MEMORY
+    }
+    defer wh_scratch_free(sc)
+    port_guest_mem.GuestMemSys.zero(sc.0, 16u64)
+    let id_va = sc.0 + 16u64
+    let inf_va = id_va + id_b.len() + 2u64
+    if !wh_stage_bytes(id_va, id_b.view_of()) || !wh_stage_bytes(inf_va, inf_b.view_of()) {
+        return WH_ERR_NOACCESS
+    }
+    port_guest_mem.GuestMemSys.wr_u16(id_va + id_b.len(), 0u16)
+    port_guest_mem.GuestMemSys.wr_u16(inf_va + inf_b.len(), 0u16)
+    let a: [u64; 5] = [0u64, id_va, inf_va, 0u64, sc.0]
+    let (ok, err) = wh_call_ext_bool(WH_SLOT_SECHOST_EXT, "newdev.dll", "UpdateDriverForPlugAndPlayDevicesW", a, WH_ERR_NOT_SUPPORTED)
+    if ok { 0u32 } else { err }
+}
+
+priv fn wh_w25_setup_verify_staged_inf(
+    staged_guest_inf: str,
+) -> u32 needs { port_guest_mem.GuestMemSys, port_wave_abi.WaveHostSys } {
+    let enc = win32_rt_base.utf8_to_utf16le_z(staged_guest_inf)
+    let .Some(sc) = wh_scratch_alloc(16u64 + enc.len()) else { return WH_ERR_NOT_ENOUGH_MEMORY }
+    defer wh_scratch_free(sc)
+    port_guest_mem.GuestMemSys.wr_u32(sc.0, 0u32)
+    let p_va = sc.0 + 16u64
+    if !wh_stage_bytes(p_va, enc.view_of()) { return WH_ERR_NOACCESS }
+    let oa: [u64; 4] = [p_va, 0u64, 2u64, sc.0] // INF_STYLE_WIN4 = 2
+    let .Some(hinf) = wh_call_ext_safe(WH_SLOT_SECHOST_EXT, "setupapi.dll", "SetupOpenInfFileW", oa) else {
+        return WH_ERR_NOT_SUPPORTED
+    }
+    if hinf == 0u64 || hinf == WH_INVALID_HANDLE {
+        return wh_last_err_or(WH_ERR_FILE_NOT_FOUND)
+    }
+    let ca: [u64; 1] = [hinf]
+    let _ = wh_call_ext_safe(WH_SLOT_SECHOST_EXT, "setupapi.dll", "SetupCloseInfFile", ca)
+    0u32
+}
+
+priv fn wh_w25_token_check_capability(
+    token: u64,
+    cap_sid: [u8],
+) -> bool needs { port_guest_mem.GuestMemSys, port_wave_abi.WaveHostSys } fails { win32_sechost_cfgmgr_ext.HostErr } {
+    let (rc, rep, _) = wh_call_bufs_auto(
+        port_wave_abi.WAVE_OP_SEC_TOKEN_INFO, 11u64, 0u16, token, 0u64, 0u64, cap_sid, 0u64,
+    )
+    if rc != port_wave_abi.WAVE_HOST_OK { fail win32_sechost_cfgmgr_ext.HostErr.of(WH_ST_U32_NOT_SUPPORTED) }
+    if rep.r0 != 0u64 { rep.r1 != 0u64 } else { fail win32_sechost_cfgmgr_ext.HostErr.of(wh_u32(rep.r1)) }
+}
+
+priv fn wh_w25_lsa_lookup_names2(
+    sh: std.sync.Shared<port_wave_abi.ShardPkgTable>,
+    policy: u64,
+    flags: u32,
+    count: u32,
+    names: Vec<Vec<u8>>,
+) -> win32_sechost_cfgmgr_ext.HostLsaLookupResult needs { port_guest_mem.GuestMemSys, port_wave_abi.WaveHostSys } {
+    let n = names.len()
+    let data_bytes: u64 = 0u64
+    for i in 0u64..n { data_bytes += names[i].len() + 2u64 }
+    let hdr_bytes = 16u64 + n * 16u64
+    let .Some(sc) = wh_scratch_alloc(hdr_bytes + data_bytes) else {
+        return win32_sechost_cfgmgr_ext.HostLsaLookupResult { status: 0xC000_0017u32, domains_va: 0u64, entries_va: 0u64 }
+    }
+    defer wh_scratch_free(sc)
+    let dom_va = sc.0
+    let ent_va = sc.0 + 8u64
+    port_guest_mem.GuestMemSys.wr_u64(dom_va, 0u64)
+    port_guest_mem.GuestMemSys.wr_u64(ent_va, 0u64)
+    let arr_va = sc.0 + 16u64
+    let cur = sc.0 + hdr_bytes
+    for i in 0u64..n {
+        let blen = names[i].len()
+        if blen > 0u64 && !wh_stage_bytes(cur, names[i].view_of()) {
+            return win32_sechost_cfgmgr_ext.HostLsaLookupResult { status: 0xC000_0005u32, domains_va: 0u64, entries_va: 0u64 }
+        }
+        port_guest_mem.GuestMemSys.wr_u16(cur + blen, 0u16)
+        let e = arr_va + i * 16u64
+        port_guest_mem.GuestMemSys.wr_u16(e + 0u64, blen.to_u16())
+        port_guest_mem.GuestMemSys.wr_u16(e + 2u64, (blen + 2u64).to_u16())
+        port_guest_mem.GuestMemSys.wr_u32(e + 4u64, 0u32)
+        port_guest_mem.GuestMemSys.wr_u64(e + 8u64, cur)
+        cur += blen + 2u64
+    }
+    let st_u: u32 = provide { WaveAdvapi32BHost(sh.share()) } {
+        sh.with { tbl =>
+            match tbl.claim<Vec<win32_advapi32_b.Advapi32BState>>(SLOT_ADVAPI32_B, 0u64) {
+                .Claimed { lease, value } => {
+                    if value.is_empty() { value.push(win32_advapi32_b.Advapi32BState.new()) }
+                    let rc = win32_advapi32_b.lsa_lookup_names_2(mut value[0], policy, flags, count, arr_va, dom_va, ent_va)
+                    tbl.release<Vec<win32_advapi32_b.Advapi32BState>>(SLOT_ADVAPI32_B, move lease, move value)
+                    rc.cast_unsigned()
+                }
+                .Reentrant | .Contended | .Invalid => WH_ST_U32_NOT_SUPPORTED
+            }
+        }
+    }
+    win32_sechost_cfgmgr_ext.HostLsaLookupResult {
+        status: st_u
+        domains_va: port_guest_mem.GuestMemSys.rd_u64(dom_va)
+        entries_va: port_guest_mem.GuestMemSys.rd_u64(ent_va)
+    }
+}
+
+priv fn wh_w25_lsa_lookup_sids(
+    sh: std.sync.Shared<port_wave_abi.ShardPkgTable>,
+    policy: u64,
+    count: u32,
+    sids: Vec<Vec<u8>>,
+) -> win32_sechost_cfgmgr_ext.HostLsaLookupResult needs { port_guest_mem.GuestMemSys, port_wave_abi.WaveHostSys } {
+    let n = sids.len()
+    let data_bytes: u64 = 0u64
+    for i in 0u64..n { data_bytes += sids[i].len() + 8u64 }
+    let hdr_bytes = 16u64 + n * 8u64
+    let .Some(sc) = wh_scratch_alloc(hdr_bytes + data_bytes) else {
+        return win32_sechost_cfgmgr_ext.HostLsaLookupResult { status: 0xC000_0017u32, domains_va: 0u64, entries_va: 0u64 }
+    }
+    defer wh_scratch_free(sc)
+    let dom_va = sc.0
+    let ent_va = sc.0 + 8u64
+    port_guest_mem.GuestMemSys.wr_u64(dom_va, 0u64)
+    port_guest_mem.GuestMemSys.wr_u64(ent_va, 0u64)
+    let arr_va = sc.0 + 16u64
+    let cur = sc.0 + hdr_bytes
+    for i in 0u64..n {
+        let blen = sids[i].len()
+        if blen > 0u64 && !wh_stage_bytes(cur, sids[i].view_of()) {
+            return win32_sechost_cfgmgr_ext.HostLsaLookupResult { status: 0xC000_0005u32, domains_va: 0u64, entries_va: 0u64 }
+        }
+        port_guest_mem.GuestMemSys.wr_u64(arr_va + i * 8u64, cur)
+        cur += blen + 8u64
+    }
+    let st_u: u32 = provide { WaveAdvapi32BHost(sh.share()) } {
+        sh.with { tbl =>
+            match tbl.claim<Vec<win32_advapi32_b.Advapi32BState>>(SLOT_ADVAPI32_B, 0u64) {
+                .Claimed { lease, value } => {
+                    if value.is_empty() { value.push(win32_advapi32_b.Advapi32BState.new()) }
+                    let rc = win32_advapi32_b.lsa_lookup_sids(mut value[0], policy, count, arr_va, dom_va, ent_va)
+                    tbl.release<Vec<win32_advapi32_b.Advapi32BState>>(SLOT_ADVAPI32_B, move lease, move value)
+                    rc.cast_unsigned()
+                }
+                .Reentrant | .Contended | .Invalid => WH_ST_U32_NOT_SUPPORTED
+            }
+        }
+    }
+    win32_sechost_cfgmgr_ext.HostLsaLookupResult {
+        status: st_u
+        domains_va: port_guest_mem.GuestMemSys.rd_u64(dom_va)
+        entries_va: port_guest_mem.GuestMemSys.rd_u64(ent_va)
+    }
+}
+
+priv fn wh_w25_lsa_manage_sid_name_mapping(
+    op_type: u32,
+    op_input: u64,
+    op_output: u64,
+) -> u32 needs { port_guest_mem.GuestMemSys, port_wave_abi.WaveHostSys } {
+    if op_output == 0u64 || !wh_probe(op_output, 8u64, true) { return 0xC000_000Du32 }
+    port_guest_mem.GuestMemSys.wr_u64(op_output, 0u64)
+    if op_input == 0u64 || !wh_probe(op_input, 16u64, false) { return 0xC000_000Du32 }
+    if op_type == 1u32 {
+        // LsaSidNameMappingOperation_Add
+        if !wh_probe(op_input, 48u64, false) { return 0xC000_000Du32 }
+        let raw = wh_read_raw_vec(op_input, 48u64)
+        wh_v2_sh_set_bytes(WH_W25_SHK_LSA_SID_MAP, op_input, raw.view_of())
+        0u32
+    } else if op_type == 2u32 {
+        // LsaSidNameMappingOperation_Remove
+        wh_shared_remove(WH_W25_SHK_LSA_SID_MAP, op_input)
+        0u32
+    } else {
+        WH_ST_U32_NOT_SUPPORTED
+    }
+}

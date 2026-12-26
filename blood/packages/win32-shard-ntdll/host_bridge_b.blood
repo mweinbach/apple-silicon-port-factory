@@ -238,7 +238,7 @@ priv layer WaveNtdllCHost(
         }
     }
     fn heap_walk_blocks(handle: u64) -> Vec<win32_ntdll_c.HostHeapBlock> { wh_nc_walk_blocks(handle) }
-    fn heap_zero_check(_handle: u64, _flags: u32) -> Option<bool> { .None }
+    fn heap_zero_check(handle: u64, flags: u32) -> Option<bool> { wh_w25_heap_zero_check(handle, flags) }
 
     fn process_id() -> u32 {
         let p = wh_pid_tid().0
@@ -313,7 +313,7 @@ priv layer WaveNtdllCHost(
     fn set_env_var(name: str, value: Option<str>) -> Option<bool> { wh_env_set(name, value) }
     fn is_valid_callback(addr: u64) -> bool { wh_is_valid_cb(addr) }
     fn is_guest_pe_code(addr: u64) -> bool { wh_is_exec(addr) }
-    fn has_guest_context_runner() -> bool { false }
+    fn has_guest_context_runner() -> bool { wh_w25_has_guest_context_runner() }
     fn callback_generation(addr: u64) -> u64 { wh_v3_callback_generation(addr) }
     fn call_guest8(
         addr: u64, a0: u64, a1: u64, a2: u64, a3: u64, a4: u64, a5: u64, a6: u64, a7: u64,
@@ -348,9 +348,9 @@ priv layer WaveNtdllCHost(
         win32_ntdll_c.HostThreadInfo { handle: h, tid: port_guest_mem.GuestMemSys.rd_u32(sc.0).to_u64() }
     }
     fn spawn_context_thread(
-        _c: [u8], _ab: u64, _sl: u64, _sb: u64, _su: bool,
+        c: [u8], ab: u64, sl: u64, sb: u64, su: bool,
     ) -> win32_ntdll_c.HostThreadInfo fails { win32_ntdll_c.HostError } {
-        fail .Unavailable
+        wh_w25_spawn_context_thread(c, ab, sl, sb, su)?
     }
 
     fn get_ntdll_export_va(name: str) -> u64 { wh_ntdll_pe_export_va(name) }
@@ -372,8 +372,8 @@ priv layer WaveNtdllCHost(
         }
         move out
     }
-    fn query_backtraces(_b: u64) -> u32 { WH_ST_U32_NOT_SUPPORTED }
-    fn snapshot_locks() -> Vec<win32_ntdll_c.HostLockSnapshot> { [] }
+    fn query_backtraces(b: u64) -> u32 { wh_w25_query_backtraces(sh, b) }
+    fn snapshot_locks() -> Vec<win32_ntdll_c.HostLockSnapshot> { wh_w25_snapshot_locks() }
     fn is_valid_actctx(a: u64) -> bool { wh_v2_actctx_is_valid(sh, a) }
     fn get_active_actctx() -> u64 { wh_v2_actctx_get_active(sh) }
     fn release_actctx(a: u64) { wh_v2_actctx_release(sh, a) }
@@ -398,11 +398,11 @@ priv layer WaveNtdllCHost(
         let a: [u64; 3] = [handle, mask.to_u64(), flags.to_u64()]
         let _ = wh_call_fwd(port_wave_abi.WAVE_OP_HANDLE_QUERY_INFO, 1u64, a)
     }
-    fn process_granted_access(_h: u64) -> Option<u32> { .None }
-    fn section_access_rights(_h: u64) -> Option<u32> { .None }
-    fn list_base_named_objects() -> Vec<win32_ntdll_c.HostNamedObject> { [] }
-    fn host_named_object_exists(_n: str, _i: bool) -> Option<str> { .None }
-    fn alert_status() -> u32 { 0x0000_00C0u32 }
+    fn process_granted_access(h: u64) -> Option<u32> { wh_w25_process_granted_access(h) }
+    fn section_access_rights(h: u64) -> Option<u32> { wh_w25_section_access_rights(h) }
+    fn list_base_named_objects() -> Vec<win32_ntdll_c.HostNamedObject> { wh_w25_list_base_named_objects() }
+    fn host_named_object_exists(n: str, i: bool) -> Option<str> { wh_w25_host_named_object_exists(n, i) }
+    fn alert_status() -> u32 { wh_w25_alert_status() }
 
     fn host_iocp_post(h: u64, p: win32_ntdll_c.HostIocpPacket) -> Option<u32> { wh_v2_iocp_post(h, p) }
     fn host_iocp_dequeue(h: u64, m: u32, t: Option<i64>, a: bool) -> win32_ntdll_c.HostIocpDequeue {
@@ -747,8 +747,8 @@ priv layer WaveNtdllCHost(
         let .Some(units) = wh_mb_to_wide(cp, 8u32, bytes) else { return .None }
         if units.len() == 1u64 { .Some(units[0]) } else { .None }
     }
-    fn language_group_lcids() -> Vec<u32> { [] }
-    fn locale_numeric_record(_id: u32) -> Option<Vec<u8>> { .None }
+    fn language_group_lcids() -> Vec<u32> { wh_w25_language_group_lcids() }
+    fn locale_numeric_record(id: u32) -> Option<Vec<u8>> { wh_w25_locale_numeric_record(id) }
     fn locale_info_for(lcid: u32, lctype: u32) -> Option<str> {
         wh_nc_call_w32_str("kernel32.dll", "GetLocaleInfoW", lcid.to_u64(), lctype.to_u64())
     }
@@ -986,7 +986,7 @@ priv layer WaveNtdllCHost(
             .Some(win32_ntdll_c.HostWin32Call { ret: 0i32, err: wh_last_err_or(WH_ERR_INVALID_PARAMETER) })
         }
     }
-    fn notify_port_waiters() {}
+    fn notify_port_waiters() { wh_w25_notify_port_waiters() }
 
     fn now_filetime() -> Option<i64> {
         if wh_now_filetime() is .Some(ft) { .Some(ft.cast_signed()) } else { .None }

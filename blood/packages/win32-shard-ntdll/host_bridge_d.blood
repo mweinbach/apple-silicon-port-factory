@@ -17,10 +17,13 @@ priv fn wh_aa_call_kb_u32(
     if r0 != 0u64 { 0u32 } else { wh_last_err_or(WH_ERR_NOT_SUPPORTED) }
 }
 
-priv layer WaveAdvapi32AHost: win32_advapi32_a.Advapi32AHost needs {
+priv layer WaveAdvapi32AHost(
+    move sh: std.sync.Shared<port_wave_abi.ShardPkgTable>,
+): win32_advapi32_a.Advapi32AHost needs {
     port_guest_mem.GuestMemSys,
     port_wave_abi.WaveHostSys,
 } {
+    defer port_wave_abi.shared_table_release(move sh)
     fn reg_open_key(hkey: u64, sub: str, opts: u32, sam: u32) -> u64 fails { win32_advapi32_a.HostError } {
         match wh_reg_open(hkey, sub, opts, sam) {
             .Ok(h) => h
@@ -114,29 +117,26 @@ priv layer WaveAdvapi32AHost: win32_advapi32_a.Advapi32AHost needs {
         if rep.r0 != 0u64 { 0u32 } else { WH_ERR_INVALID_HANDLE }
     }
     fn token_open_thread(
-        thread_handle: u64, _access: u32, _open_as_self: bool,
+        thread_handle: u64, access: u32, _open_as_self: bool,
     ) -> u64 fails { win32_advapi32_a.HostError } {
-        // Per-thread impersonation tokens are not yet tracked by the host;
-        // validate `thread_handle` directly (avoiding the advapi32 ->
-        // kernelbase -> kernel32 -> advapi32 forwarding cycle) and report
-        // ERROR_NO_TOKEN (1008) when the thread is not impersonating.
-        if wh_thread_tid(WH_SLOT_ADVAPI32_A, thread_handle) == 0u32 {
-            fail .Win32 { code: WH_ERR_INVALID_HANDLE }
-        }
-        fail .Win32 { code: 1008u32 }
+        wh_w25_token_open_thread(sh, thread_handle, access)?
     }
     fn token_duplicate_ex(
-        existing: u64, _access: u32, imp_level: u32, _token_type: u32,
+        existing: u64, access: u32, imp_level: u32, token_type: u32,
     ) -> u64 fails { win32_advapi32_a.HostError } {
+        if wh_w25_token_duplicate_ex(sh, existing, access, imp_level, token_type) is .Some(res) {
+            match res {
+                .Ok(h) => return h
+                .Err(code) => fail .Win32 { code }
+            }
+        }
         // Delegate directly to `win32-user-gdi-advapi`'s `advapi32.dll!DuplicateToken`
         // via `WAVE_OP_SEC_TOKEN_OPEN_DUP` subop 2, breaking the
         // `advapi32-a -> kernelbase.dll!DuplicateTokenEx -> advapi32` self-cycle.
         if existing == 0xFFFF_FFFF_FFFF_FFFBu64 {
-            // CurrentThreadToken pseudo-handle: no per-thread impersonation token is active.
             fail .Win32 { code: 1008u32 }
         }
         let src = if existing == 0xFFFF_FFFF_FFFF_FFFAu64 {
-            // CurrentThreadEffectiveToken resolves to CurrentProcessToken without impersonation.
             0xFFFF_FFFF_FFFF_FFFCu64
         } else {
             existing
@@ -152,18 +152,18 @@ priv layer WaveAdvapi32AHost: win32_advapi32_a.Advapi32AHost needs {
         }
     }
     fn token_impersonate_logged_on(token: u64) -> u32 fails { win32_advapi32_a.HostError } {
-        let a: [u64; 1] = [token]
-        wh_aa_call_kb_u32("ImpersonateLoggedOnUser", a)?
+        wh_w25_token_impersonate_logged_on(sh, token)
     }
     fn token_impersonate_named_pipe(pipe_handle: u64) -> u32 fails { win32_advapi32_a.HostError } {
         let a: [u64; 1] = [pipe_handle]
         wh_aa_call_kb_u32("ImpersonateNamedPipeClient", a)?
     }
     fn token_revert_to_self() -> u32 fails { win32_advapi32_a.HostError } {
-        let empty: [u64; 0] = []
-        wh_aa_call_kb_u32("RevertToSelf", empty)?
+        wh_w25_token_revert_to_self(sh)
     }
-    fn token_restricted_sids(_t: u64) -> Vec<Vec<u8>> fails { win32_advapi32_a.HostError } { fail .Unavailable }
+    fn token_restricted_sids(t: u64) -> Vec<Vec<u8>> fails { win32_advapi32_a.HostError } {
+        wh_w25_token_restricted_sids(sh, t)?
+    }
     fn lookup_account_sid(name: str) -> Option<Vec<u8>> {
         let enc = win32_rt_base.utf8_to_utf16le_z(name)
         let .Some(sc) = wh_scratch_alloc(1024u64 + enc.len()) else { return .None }
@@ -225,7 +225,7 @@ priv layer WaveAdvapi32AHost: win32_advapi32_a.Advapi32AHost needs {
         let a: [u64; 1] = [ms.to_u64()]
         let _ = wh_call_fwd(port_wave_abi.WAVE_OP_THREAD_OP, 8u64, a)
     }
-    fn wait_etw_event(_h: u64) -> win32_advapi32_a.EtwWaitOutcome { .Unsupported }
+    fn wait_etw_event(h: u64) -> win32_advapi32_a.EtwWaitOutcome { wh_w25_wait_etw_event(sh, h) }
 
     fn process_id() -> u32 {
         let p = wh_pid_tid().0
@@ -274,7 +274,7 @@ priv layer WaveAdvapi32AHost: win32_advapi32_a.Advapi32AHost needs {
         if wh_u32(r0) == 0xFFFF_FFFFu32 { .None } else { .Some(wh_read_raw_vec(sc.0, 172u64)) }
     }
     fn ui_languages() -> Vec<u16> { wh_v2_ui_languages(WH_SLOT_ADVAPI32_A) }
-    fn should_forward_low_resources(_s: str) -> bool { false }
+    fn should_forward_low_resources(s: str) -> bool { wh_w25_should_forward_low_resources(sh, s) }
 
     fn vfs_read_file_bounded(guest_path: str, max_bytes: u64) -> Vec<u8> fails { win32_advapi32_a.HostError } {
         match wh_file_read_all_bounded(guest_path, max_bytes) {
@@ -297,7 +297,7 @@ priv layer WaveAdvapi32AHost: win32_advapi32_a.Advapi32AHost needs {
         let attrs = wh_file_attrs_w(guest_path)
         attrs != 0xFFFF_FFFFu32 && (attrs & 0x10u32) == 0u32
     }
-    fn load_mui_builtin(_p: str, _id: u16) -> Option<Result<Vec<u8>, u32>> { .None }
+    fn load_mui_builtin(p: str, id: u16) -> Option<Result<Vec<u8>, u32>> { wh_w25_load_mui_builtin(p, id) }
     fn msi_provide_component_from_descriptor_w(
         desc_va: u64, out_va: u64, len_va: u64,
     ) -> u32 fails { win32_advapi32_a.HostError } {
@@ -363,7 +363,7 @@ priv layer WaveAdvapi32BHost(
     fn computer_name() -> Option<str> { wh_computer_name() }
     fn user_name() -> Option<str> { wh_user_name() }
     fn initial_user_name() -> Option<str> { wh_user_name() }
-    fn workgroup_name() -> Option<str> { .Some("WORKGROUP") }
+    fn workgroup_name() -> Option<str> { wh_w25_workgroup_name() }
     fn now_filetime() -> Option<u64> { wh_now_filetime() }
     fn process_start_filetime() -> Option<u64> {
         let .Some(sc) = wh_scratch_alloc(32u64) else { return .None }
@@ -467,7 +467,7 @@ priv layer WaveAdvapi32BHost(
         wh_ab_list_desc_rec(h, "", 0u32, mut out)
         move out
     }
-    fn reg_notify_security_change(_p: str) {}
+    fn reg_notify_security_change(p: str) { wh_w25_reg_notify_security_change(p) }
     fn service_resolve_handle(h: u64) -> Option<win32_advapi32_b.ServiceMeta> { wh_v2_svc_resolve_handle(sh, h) }
     fn service_exists_by_name(n: str) -> bool { wh_v2_svc_exists_by_name(sh, n) }
     fn kernel_object_meta(handle: u64) -> Option<win32_advapi32_b.KernelObjMeta> {

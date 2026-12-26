@@ -1,0 +1,1430 @@
+// SPDX-License-Identifier: MIT OR Apache-2.0
+/// `WaveHost` v2 Tier-4 system dispatcher continuation (`W25-1F`):
+/// crypto/cert (`0x0F06:10`, `0x0F07:15..=28`, `0x0F08:10`), token/capability
+/// (`0x1002:10..=12`), NLS/locale (`0x1202:10..=14`, `0x1203:10..=12`),
+/// sysinfo (`0x1304:10..=13`), EH/unwind (`0x1403:10..=16`), and
+/// SetupAPI/CfgMgr (`0x1503:31..=33`).
+namespace port_runner
+
+priv const T4_CERT_NCRYPT_KEY_SPEC: u32 = 0xFFFF_FFFFu32
+priv const T4_ERR_NOT_SUPPORTED: u32 = 50u32
+priv const T4_ERR_INVALID_PARAM: u32 = 87u32
+priv const T4_ERR_INSUFFICIENT_BUF: u32 = 122u32
+priv const T4_ERR_MORE_DATA: u32 = 234u32
+priv const T4_ERR_NOT_FOUND: u32 = 1168u32
+priv const T4_CRYPT_E_NOT_FOUND: u32 = 0x8009_2004u32
+priv const T4_CRYPT_E_NO_DECRYPT_CERT: u32 = 0x8009_200Cu32
+priv const T4_NTE_BAD_ALGID: u32 = 0x8009_0008u32
+priv const T4_E_ACCESSDENIED: u32 = 0x8007_0005u32
+priv const T4_E_NOTFOUND: u32 = 0x8007_0490u32
+
+priv const T4_BUILTIN_EKU_OIDS: [str; 31] = [
+    "1.3.6.1.5.5.7.3.1", "1.3.6.1.5.5.7.3.2", "1.3.6.1.5.5.7.3.3",
+    "1.3.6.1.5.5.7.3.4", "1.3.6.1.5.5.7.3.8", "1.3.6.1.5.5.7.3.9",
+    "1.3.6.1.4.1.311.10.3.1", "1.3.6.1.4.1.311.10.3.2", "1.3.6.1.5.5.7.3.5",
+    "1.3.6.1.5.5.7.3.6", "1.3.6.1.5.5.7.3.7", "1.3.6.1.4.1.311.10.3.4",
+    "1.3.6.1.4.1.311.10.3.5", "1.3.6.1.4.1.311.10.3.6", "1.3.6.1.4.1.311.10.3.7",
+    "1.3.6.1.4.1.311.10.3.8", "1.3.6.1.4.1.311.10.6.1", "1.3.6.1.4.1.311.10.6.2",
+    "1.3.6.1.4.1.311.20.2.2", "1.3.6.1.4.1.311.10.5.1", "1.3.6.1.4.1.311.10.3.10",
+    "1.3.6.1.4.1.311.10.3.11", "1.3.6.1.4.1.311.10.3.12", "1.3.6.1.5.5.8.2.2",
+    "1.3.6.1.4.1.311.10.3.4.1", "1.3.6.1.4.1.311.10.3.9", "1.3.6.1.4.1.311.10.12.1",
+    "1.3.6.1.4.1.311.21.19", "1.3.6.1.4.1.311.20.2.1", "1.3.6.1.4.1.311.21.6",
+    "1.3.6.1.4.1.311.21.5",
+]
+
+priv const T4_LANGUAGE_GROUP_LCIDS: [u32; 270] = [
+    0x0403u32, 0x0406u32, 0x0407u32, 0x0409u32, 0x040Au32, 0x040Bu32, 0x040Cu32, 0x040Fu32,
+    0x0410u32, 0x0413u32, 0x0414u32, 0x0416u32, 0x0417u32, 0x041Du32, 0x0421u32, 0x042Du32,
+    0x042Eu32, 0x0430u32, 0x0431u32, 0x0432u32, 0x0433u32, 0x0434u32, 0x0435u32, 0x0436u32,
+    0x0438u32, 0x043Au32, 0x043Bu32, 0x043Du32, 0x043Eu32, 0x0441u32, 0x0452u32, 0x0455u32,
+    0x0456u32, 0x0458u32, 0x045Cu32, 0x045Du32, 0x045Eu32, 0x0462u32, 0x0464u32, 0x0466u32,
+    0x0467u32, 0x0468u32, 0x046Au32, 0x046Bu32, 0x046Cu32, 0x046Eu32, 0x046Fu32, 0x0470u32,
+    0x0471u32, 0x0472u32, 0x0473u32, 0x0474u32, 0x0475u32, 0x0476u32, 0x0477u32, 0x0479u32,
+    0x047Au32, 0x047Cu32, 0x047Eu32, 0x0481u32, 0x0482u32, 0x0483u32, 0x0484u32, 0x0486u32,
+    0x0487u32, 0x0488u32, 0x0491u32, 0x0803u32, 0x0807u32, 0x0809u32, 0x080Au32, 0x080Cu32,
+    0x0810u32, 0x0813u32, 0x0814u32, 0x0816u32, 0x0818u32, 0x0819u32, 0x081Du32, 0x0820u32,
+    0x082Eu32, 0x0832u32, 0x083Bu32, 0x083Cu32, 0x083Eu32, 0x085Du32, 0x085Fu32, 0x0861u32,
+    0x0867u32, 0x086Bu32, 0x0873u32, 0x0C07u32, 0x0C09u32, 0x0C0Au32, 0x0C0Cu32, 0x0C3Bu32,
+    0x0C51u32, 0x0C6Bu32, 0x1007u32, 0x1009u32, 0x100Au32, 0x100Cu32, 0x103Bu32, 0x1407u32,
+    0x1409u32, 0x140Au32, 0x140Cu32, 0x143Bu32, 0x1809u32, 0x180Au32, 0x180Cu32, 0x183Bu32,
+    0x1C09u32, 0x1C0Au32, 0x1C0Cu32, 0x1C3Bu32, 0x2009u32, 0x200Au32, 0x200Cu32, 0x203Bu32,
+    0x2409u32, 0x240Au32, 0x240Cu32, 0x243Bu32, 0x2809u32, 0x280Au32, 0x280Cu32, 0x2C09u32,
+    0x2C0Au32, 0x2C0Cu32, 0x3009u32, 0x300Au32, 0x300Cu32, 0x3409u32, 0x340Au32, 0x340Cu32,
+    0x3809u32, 0x380Au32, 0x380Cu32, 0x3C09u32, 0x3C0Au32, 0x3C0Cu32, 0x4009u32, 0x400Au32,
+    0x4409u32, 0x440Au32, 0x4809u32, 0x480Au32, 0x4C09u32, 0x4C0Au32, 0x500Au32, 0x540Au32,
+    0x580Au32, 0x5C0Au32, 0x1007Fu32, 0x10407u32, 0x0405u32, 0x040Eu32, 0x0415u32, 0x0418u32,
+    0x041Au32, 0x041Bu32, 0x041Cu32, 0x0424u32, 0x042Cu32, 0x0442u32, 0x0443u32, 0x101Au32,
+    0x141Au32, 0x181Au32, 0x241Au32, 0x2C1Au32, 0x1040Eu32, 0x0425u32, 0x0426u32, 0x0427u32,
+    0x0408u32, 0x0402u32, 0x0419u32, 0x0422u32, 0x0423u32, 0x0428u32, 0x042Fu32, 0x043Fu32,
+    0x0440u32, 0x0444u32, 0x0450u32, 0x046Du32, 0x0485u32, 0x082Cu32, 0x0843u32, 0x1C1Au32,
+    0x201Au32, 0x281Au32, 0x301Au32, 0x041Fu32, 0x0411u32, 0x40411u32, 0x0412u32, 0x0404u32,
+    0x0478u32, 0x0C04u32, 0x1404u32, 0x21404u32, 0x30404u32, 0x40404u32, 0x40C04u32, 0x41404u32,
+    0x0804u32, 0x1004u32, 0x20804u32, 0x21004u32, 0x50804u32, 0x51004u32, 0x041Eu32, 0x040Du32,
+    0x0401u32, 0x0420u32, 0x0429u32, 0x045Au32, 0x0463u32, 0x0465u32, 0x0480u32, 0x048Cu32,
+    0x0492u32, 0x0801u32, 0x0846u32, 0x0859u32, 0x0C01u32, 0x1001u32, 0x1401u32, 0x1801u32,
+    0x1C01u32, 0x2001u32, 0x2401u32, 0x2801u32, 0x2C01u32, 0x3001u32, 0x3401u32, 0x3801u32,
+    0x3C01u32, 0x4001u32, 0x042Au32, 0x0439u32, 0x0445u32, 0x0446u32, 0x0447u32, 0x0448u32,
+    0x0449u32, 0x044Au32, 0x044Bu32, 0x044Cu32, 0x044Du32, 0x044Eu32, 0x044Fu32, 0x0451u32,
+    0x0453u32, 0x0454u32, 0x0457u32, 0x0459u32, 0x045Bu32, 0x0461u32, 0x0845u32, 0x0849u32,
+    0x0850u32, 0x0860u32, 0x0C50u32, 0x0437u32, 0x10437u32, 0x042Bu32,
+]
+
+priv fn t4_sys_crypto_sec_nls_eh(ctx: WaveHostCtx, req: port_wave_abi.WaveHostReq, mut rep: port_wave_abi.WaveHostRep) -> i32 needs { RunnerHostServices } {
+    let h = ctx.h
+    match req.op {
+        port_wave_abi.WAVE_OP_BCRYPT_PROVIDER_PROP => t4_sys_ncrypt_op(ctx, req, mut rep)
+        port_wave_abi.WAVE_OP_CERT_STORE_OP => t4_sys_cert_op(ctx, h, req, mut rep)
+        port_wave_abi.WAVE_OP_CERT_CMS_VERIFY => t4_sys_cms_verify_op(ctx, h, req, mut rep)
+        port_wave_abi.WAVE_OP_SEC_TOKEN_INFO => t4_sys_token_op(ctx, h, req, mut rep)
+        port_wave_abi.WAVE_OP_LOCALE_CONVERT => t4_sys_nls_conv_op(h, req, mut rep)
+        port_wave_abi.WAVE_OP_LOCALE_INFO => t4_sys_locale_info_op(ctx, h, req, mut rep)
+        port_wave_abi.WAVE_OP_SYS_INFO => t4_sys_info_op(h, req, mut rep)
+        port_wave_abi.WAVE_OP_EH_UNWIND_OP => t4_sys_eh_op(ctx, h, req, mut rep)
+        port_wave_abi.WAVE_OP_SETUPAPI_DEV_OP => t4_sys_setupapi_op(ctx, h, req, mut rep)
+        _ => port_wave_abi.WAVE_HOST_UNAVAILABLE
+    }
+}
+
+priv fn t4_reverse_bytes(src: [u8]) -> Vec<u8> {
+    let n = src.len()
+    let out = Vec.zeroed_u8(n)
+    for i in 0u64..n { out[i] = src[n - 1u64 - i] }
+    move out
+}
+
+priv fn t4_digest_calg(alg: u32) -> u32 {
+    match alg {
+        0u32 => 0x8001u32 // MD2
+        1u32 => 0x8002u32 // MD4
+        2u32 => 0x8003u32 // MD5
+        3u32 => 0x8004u32 // SHA1
+        4u32 => 0x800Cu32 // SHA256
+        5u32 => 0x800Du32 // SHA384
+        6u32 => 0x800Eu32 // SHA512
+        _ => 0u32
+    }
+}
+
+priv fn t4_digest_cng_name(alg: u32) -> str {
+    match alg {
+        0u32 => "MD2"
+        1u32 => "MD4"
+        2u32 => "MD5"
+        3u32 => "SHA1"
+        4u32 => "SHA256"
+        5u32 => "SHA384"
+        6u32 => "SHA512"
+        _ => ""
+    }
+}
+
+priv fn t4_digest_shim_id(alg: u32) -> u32 {
+    match alg {
+        2u32 => 1u32 // MD5
+        3u32 => 2u32 // SHA1
+        4u32 => 3u32 // SHA256
+        5u32 => 4u32 // SHA384
+        6u32 => 5u32 // SHA512
+        _ => 0u32
+    }
+}
+
+priv fn t4_stage_bytes(va: u64, data: [u8]) needs { port_guest_mem.GuestMemSys } {
+    for i in 0u64..data.len() { port_guest_mem.GuestMemSys.wr_u8(va + i, data[i]) }
+}
+
+priv fn t4_read_guest_vec(va: u64, len: u64) -> Vec<u8> needs { port_guest_mem.GuestMemSys } {
+    let out = Vec.zeroed_u8(len)
+    for i in 0u64..len { out[i] = port_guest_mem.GuestMemSys.rd_u8(va + i) }
+    move out
+}
+
+priv fn t4_read_cstr_z(va: u64, max_len: u64) -> str needs { port_guest_mem.GuestMemSys } {
+    if va == 0u64 { return "" }
+    let b = std.bytes.Bytes.new()
+    for i in 0u64..max_len {
+        let .Ok(c) = try port_guest_mem.probe_ld8(va + i) else { break }
+        if c == 0u8 { break }
+        b.push_byte(c)
+    }
+    let v = std.bytes.Bytes.into_vec(move b)
+    std.text.from_utf8_lossy(v.view_of())
+}
+
+// ---------------------------------------------------------------------------
+// Direct `win32-crypt32-c` helper (`WDIR_SLOT_CRYPT32_C`)
+// ---------------------------------------------------------------------------
+
+priv fn t4_exec_crypt32_c_encode(
+    ctx: WaveHostCtx, extended: bool, enc: u32, sty: u64, sinfo: u64, out_va: u64, sz_va: u64,
+) -> (u64, u64, u64) needs { RunnerHostServices, RunnerBaseLayers } {
+    let dh = shard_table_direct_handle(ctx.shards)
+    if dh == 0u64 { return (0u64, 0u64, 0u64) }
+    let .Some(sh) = port_wave_abi.shared_table_clone(dh) else { return (0u64, 0u64, 0u64) }
+    defer port_wave_abi.shared_table_release(move sh)
+    provide { RunnerCrypt32CHost(share_runner_handle(ctx.h)) } {
+        sh.with { tbl =>
+            match tbl.claim<Vec<win32_crypt32_c.Crypt32CState>>(WDIR_SLOT_CRYPT32_C, 0u64) {
+                .Claimed { lease, value } => {
+                    if value.is_empty() { value.push(win32_crypt32_c.Crypt32CState.new()) }
+                    let res = win32_crypt32_c.oid_encode(mut value[0], extended, enc, sty, sinfo, 0u32, 0u64, out_va, sz_va)
+                    tbl.release<Vec<win32_crypt32_c.Crypt32CState>>(WDIR_SLOT_CRYPT32_C, move lease, move value)
+                    if res is .Some(v) { (1u64, v.cast_unsigned().to_u64(), 0u64) } else { (0u64, 0u64, 0u64) }
+                }
+                .Reentrant | .Contended | .Invalid => (0u64, 0u64, 0u64)
+            }
+        }
+    }
+}
+
+priv fn t4_exec_crypt32_c_format(
+    ctx: WaveHostCtx, enc: u32, ftype: u32, flags: u32, params: u64, sty: u64, encoded: u64, enc_len: u32, out_va: u64, sz_va: u64,
+) -> (u64, u64, u64) needs { RunnerHostServices, RunnerBaseLayers } {
+    let dh = shard_table_direct_handle(ctx.shards)
+    if dh == 0u64 { return (0u64, 0u64, 0u64) }
+    let .Some(sh) = port_wave_abi.shared_table_clone(dh) else { return (0u64, 0u64, 0u64) }
+    defer port_wave_abi.shared_table_release(move sh)
+    provide { RunnerCrypt32CHost(share_runner_handle(ctx.h)) } {
+        sh.with { tbl =>
+            match tbl.claim<Vec<win32_crypt32_c.Crypt32CState>>(WDIR_SLOT_CRYPT32_C, 0u64) {
+                .Claimed { lease, value } => {
+                    if value.is_empty() { value.push(win32_crypt32_c.Crypt32CState.new()) }
+                    let res = win32_crypt32_c.oid_format(value[0], enc, ftype, flags, params, sty, encoded, enc_len, out_va, sz_va)
+                    tbl.release<Vec<win32_crypt32_c.Crypt32CState>>(WDIR_SLOT_CRYPT32_C, move lease, move value)
+                    if res is .Some(v) { (1u64, v.cast_unsigned().to_u64(), 0u64) } else { (0u64, 0u64, 0u64) }
+                }
+                .Reentrant | .Contended | .Invalid => (0u64, 0u64, 0u64)
+            }
+        }
+    }
+}
+
+priv fn t4_exec_crypt32_c_eku_oids(ctx: WaveHostCtx, out_va: u64, cap: u64) -> u64 needs { RunnerHostServices, RunnerBaseLayers } {
+    let dh = shard_table_direct_handle(ctx.shards)
+    if dh == 0u64 { return 0u64 }
+    let .Some(sh) = port_wave_abi.shared_table_clone(dh) else { return 0u64 }
+    defer port_wave_abi.shared_table_release(move sh)
+    let str_va = out_va + cap * 8u64
+    provide { RunnerCrypt32CHost(share_runner_handle(ctx.h)) } {
+        sh.with { tbl =>
+            match tbl.claim<Vec<win32_crypt32_c.Crypt32CState>>(WDIR_SLOT_CRYPT32_C, 0u64) {
+                .Claimed { lease, value } => {
+                    if value.is_empty() { value.push(win32_crypt32_c.Crypt32CState.new()) }
+                    let n: u64 = 0u64
+                    for i in 0u64..T4_BUILTIN_EKU_OIDS.len() {
+                        if n >= cap { break }
+                        let ob = std.bytes.of_str(T4_BUILTIN_EKU_OIDS[i])
+                        if ob.len() >= 128u64 { continue }
+                        t4_stage_bytes(str_va, ob.view_of())
+                        port_guest_mem.GuestMemSys.wr_u8(str_va + ob.len(), 0u8)
+                        let ptr = win32_crypt32_c.crypt_find_oid_info(mut value[0], 1u32, str_va, 7u32)
+                        if ptr != 0u64 {
+                            port_guest_mem.GuestMemSys.wr_u64(out_va + n * 8u64, ptr)
+                            n += 1u64
+                        }
+                    }
+                    tbl.release<Vec<win32_crypt32_c.Crypt32CState>>(WDIR_SLOT_CRYPT32_C, move lease, move value)
+                    n
+                }
+                .Reentrant | .Contended | .Invalid => 0u64
+            }
+        }
+    }
+}
+
+// ---------------------------------------------------------------------------
+// 0x0F06:10 — `ncrypt_retain_key` / paired release
+// ---------------------------------------------------------------------------
+
+priv fn t4_sys_ncrypt_op(ctx: WaveHostCtx, req: port_wave_abi.WaveHostReq, mut rep: port_wave_abi.WaveHostRep) -> i32 needs { RunnerHostServices } {
+    if req.subop != 10u64 { return port_wave_abi.WAVE_HOST_UNAVAILABLE }
+    let kh = req.a0
+    if kh == 0u64 { return t4_ok(mut rep, 0u64) }
+    if req.a1 == 1u64 {
+        let absorbed = t4_with_kstate(ctx) { mut st =>
+            let cur = st.ncrypt_extra_refs.lookup(kh) ?? 0u64
+            if cur == 0u64 {
+                false
+            } else if cur == 1u64 {
+                let _ = st.ncrypt_extra_refs.remove(kh)
+                true
+            } else {
+                st.ncrypt_extra_refs.insert(kh, cur - 1u64)
+                true
+            }
+        } ?? false
+        return t4_ok(mut rep, if absorbed { 1u64 } else { 0u64 })
+    }
+    let a: [u64; 1] = [kh]
+    let valid = (t4_call_export(ctx, "ncrypt.dll", "NCryptIsKeyHandle", a) ?? 0u64) != 0u64
+    if !valid { return t4_ok(mut rep, 0u64) }
+    let _ = t4_with_kstate(ctx) { mut st =>
+        let cur = st.ncrypt_extra_refs.lookup(kh) ?? 0u64
+        st.ncrypt_extra_refs.insert(kh, std.u64.wrapping_add(cur, 1u64))
+    }
+    t4_ok(mut rep, 1u64)
+}
+
+// ---------------------------------------------------------------------------
+// 0x0F07:15..=28 — Cert / CAPI / CNG / OID helpers
+// ---------------------------------------------------------------------------
+
+priv fn t4_sys_cert_op(ctx: WaveHostCtx, h: RunnerHandle, req: port_wave_abi.WaveHostReq, mut rep: port_wave_abi.WaveHostRep) -> i32 needs { RunnerHostServices } {
+    match req.subop {
+        15u64 => {
+            let store = req.a0
+            if req.a1 == 1u64 {
+                let absorbed = t4_with_kstate(ctx) { mut st =>
+                    let cur = st.ext_store_extra_refs.lookup(store) ?? 0u64
+                    if cur == 0u64 {
+                        false
+                    } else if cur == 1u64 {
+                        let _ = st.ext_store_extra_refs.remove(store)
+                        true
+                    } else {
+                        st.ext_store_extra_refs.insert(store, cur - 1u64)
+                        true
+                    }
+                } ?? false
+                return t4_ok(mut rep, if absorbed { 1u64 } else { 0u64 })
+            }
+            if (store >> 56u32) != 0x43u64 { return t4_ok(mut rep, 0u64) }
+            let a: [u64; 4] = [store, 0u64, 3u64, 0u64] // CERT_STORE_CTRL_COMMIT
+            let (ok, err) = t4_call_export_bool(ctx, "crypt32.dll", "CertControlStore", a, 6u32)
+            if ok || err == 5u32 {
+                let _ = t4_with_kstate(ctx) { mut st =>
+                    let cur = st.ext_store_extra_refs.lookup(store) ?? 0u64
+                    st.ext_store_extra_refs.insert(store, std.u64.wrapping_add(cur, 1u64))
+                }
+                rep.r0 = 1u64
+            } else {
+                rep.r0 = 0u64
+            }
+            port_wave_abi.WAVE_HOST_OK
+        }
+        16u64 => t4_cert_decrypt_cek(ctx, h, req, mut rep)
+        17u64 => t4_cert_export_capi_key(ctx, h, req, mut rep)
+        18u64 => t4_cert_import_capi_key(ctx, h, req, mut rep)
+        19u64 => {
+            let va = req.a0
+            if req.a1 == 1u64 {
+                let .Some(der) = t4_read_in(req, 65_536u64) else { return port_wave_abi.WAVE_HOST_ACCESS_DENIED }
+                let _ = t4_with_kstate(ctx) { mut st => st.spki_raw_der.insert(va, der.clone()) }
+                return t4_ok(mut rep, 1u64)
+            }
+            let hit = t4_with_kstate(ctx) { st => st.spki_raw_der.get_cloned(va) } ?? .None
+            if hit is .Some(der) {
+                rep.r0 = 1u64
+                wave_write_host_bytes(req, mut rep, der.view_of())
+            } else {
+                t4_ok(mut rep, 0u64)
+            }
+        }
+        20u64 => {
+            // `win32-crypt32-core` runs built-in physical-store enumeration on `.None`.
+            t4_ok(mut rep, 0u64)
+        }
+        21u64 => t4_ok(mut rep, 0u64)
+        22u64 => {
+            let (hit, v, _) = t4_run_base_op(ctx, .OidEncode {
+                extended: (req.a0 >> 32u32) != 0u64, enc: u32_lo(req.a0),
+                sty: req.a1, sinfo: req.a2, out_va: req.a3, sz_va: req.a4,
+            })
+            t4_ok2(mut rep, hit, v)
+        }
+        23u64 => {
+            let .Some(raw) = t4_read_in(req, 64u64) else { return port_wave_abi.WAVE_HOST_ACCESS_DENIED }
+            if raw.len() < 48u64 { return port_wave_abi.WAVE_HOST_INVALID_ARG }
+            let (hit, v, _) = t4_run_base_op(ctx, .OidFormat {
+                enc: u32_lo(req.a0), ftype: (req.a0 >> 32u32).to_u32(),
+                flags: u32_lo(req.a1), enc_len: (req.a1 >> 32u32).to_u32(),
+                params: wave_rd_u64_le(raw.view_of(), 0u64) ?? 0u64,
+                sty: wave_rd_u64_le(raw.view_of(), 8u64) ?? 0u64,
+                encoded: wave_rd_u64_le(raw.view_of(), 16u64) ?? 0u64,
+                out_va: wave_rd_u64_le(raw.view_of(), 24u64) ?? 0u64,
+                sz_va: wave_rd_u64_le(raw.view_of(), 32u64) ?? 0u64,
+            })
+            t4_ok2(mut rep, hit, v)
+        }
+        24u64 => {
+            let grp = u32_lo(req.a0)
+            let .Some(oid) = wave_read_utf8(req, 256u64) else { return port_wave_abi.WAVE_HOST_INVALID_ARG }
+            let k = "$grp:$oid"
+            if (t4_with_kstate(ctx) { st => st.oid_labels.get_cloned(k) } ?? .None) is .Some(lbl) {
+                rep.r0 = 1u64
+                return wave_write_host_str(req, mut rep, lbl)
+            }
+            t4_ok(mut rep, 0u64)
+        }
+        25u64 => t4_cert_provider_key_kind(ctx, h, req, mut rep)
+        26u64 => t4_cert_provider_sign_wire(ctx, h, req, mut rep)
+        27u64 => t4_cert_get_eku_oids(ctx, h, req, mut rep)
+        28u64 => {
+            let .Some(page) = acquire_burst_page(h) else { return port_wave_abi.WAVE_HOST_UNAVAILABLE }
+            defer release_burst_page(h, page)
+            let cnt = t4_run_base_op(ctx, .EkuOids { out_va: page.0, cap: 64u64 }).0
+            let packed = t4_read_guest_vec(page.0, cnt * 8u64)
+            rep.r0 = cnt
+            wave_write_host_bytes(req, mut rep, packed.view_of())
+        }
+        _ => port_wave_abi.WAVE_HOST_UNAVAILABLE
+    }
+}
+
+priv fn t4_cert_decrypt_cek(
+    ctx: WaveHostCtx,
+    h: RunnerHandle,
+    req: port_wave_abi.WaveHostReq,
+    mut rep: port_wave_abi.WaveHostRep,
+) -> i32 needs { RunnerHostServices } {
+    let cert_ctx = req.a0
+    let .Some(wrapped) = t4_read_in(req, 2048u64) else { return port_wave_abi.WAVE_HOST_ACCESS_DENIED }
+    if cert_ctx == 0u64 || wrapped.is_empty() { return t4_ok2(mut rep, 0u64, T4_CRYPT_E_NO_DECRYPT_CERT.to_u64()) }
+    let .Some(page) = acquire_burst_page(h) else { return port_wave_abi.WAVE_HOST_UNAVAILABLE }
+    defer release_burst_page(h, page)
+    port_guest_mem.GuestMemSys.zero(page.0, 32u64)
+    let aa: [u64; 6] = [cert_ctx, 0x0001_0001u64, 0u64, page.0, page.0 + 8u64, page.0 + 12u64]
+    let (ok_a, _) = t4_call_export_bool(ctx, "crypt32.dll", "CryptAcquireCertificatePrivateKey", aa, T4_CRYPT_E_NO_DECRYPT_CERT)
+    if !ok_a { return t4_ok2(mut rep, 0u64, T4_CRYPT_E_NO_DECRYPT_CERT.to_u64()) }
+    let hprov = port_guest_mem.GuestMemSys.rd_u64(page.0)
+    let kspec = port_guest_mem.GuestMemSys.rd_u32(page.0 + 8u64)
+    let free_it = port_guest_mem.GuestMemSys.rd_u32(page.0 + 12u64) != 0u32
+    let in_va = page.0 + 64u64
+    let out_va = page.0 + 2176u64
+    let res: Result<Vec<u8>, u32> = if kspec == T4_CERT_NCRYPT_KEY_SPEC {
+        t4_stage_bytes(in_va, wrapped.view_of())
+        port_guest_mem.GuestMemSys.wr_u32(page.0 + 16u64, 0u32)
+        let da: [u64; 8] = [hprov, in_va, wrapped.len(), 0u64, out_va, 1800u64, page.0 + 16u64, 2u64]
+        let st = u32_lo(t4_call_export(ctx, "ncrypt.dll", "NCryptDecrypt", da) ?? T4_CRYPT_E_NO_DECRYPT_CERT.to_u64())
+        if st == 0u32 {
+            let cb = std.num.min(port_guest_mem.GuestMemSys.rd_u32(page.0 + 16u64).to_u64(), 1800u64)
+            .Ok(t4_read_guest_vec(out_va, cb))
+        } else {
+            .Err(st)
+        }
+    } else {
+        port_guest_mem.GuestMemSys.wr_u64(page.0 + 24u64, 0u64)
+        let ka: [u64; 3] = [hprov, kspec.to_u64(), page.0 + 24u64]
+        let (ok_k, err_k) = t4_call_export_bool(ctx, "advapi32.dll", "CryptGetUserKey", ka, T4_CRYPT_E_NO_DECRYPT_CERT)
+        if !ok_k {
+            .Err(err_k)
+        } else {
+            let hkey = port_guest_mem.GuestMemSys.rd_u64(page.0 + 24u64)
+            let rev = t4_reverse_bytes(wrapped.view_of())
+            t4_stage_bytes(in_va, rev.view_of())
+            port_guest_mem.GuestMemSys.wr_u32(page.0 + 16u64, rev.len().to_u32())
+            let da: [u64; 6] = [hkey, 0u64, 1u64, 0u64, in_va, page.0 + 16u64]
+            let (ok_d, err_d) = t4_call_export_bool(ctx, "advapi32.dll", "CryptDecrypt", da, T4_CRYPT_E_NO_DECRYPT_CERT)
+            let dk: [u64; 1] = [hkey]
+            let _ = t4_call_export(ctx, "advapi32.dll", "CryptDestroyKey", dk)
+            if ok_d {
+                let cb = std.num.min(port_guest_mem.GuestMemSys.rd_u32(page.0 + 16u64).to_u64(), rev.len())
+                .Ok(t4_read_guest_vec(in_va, cb))
+            } else {
+                .Err(err_d)
+            }
+        }
+    }
+    if free_it {
+        if kspec == T4_CERT_NCRYPT_KEY_SPEC {
+            let fa: [u64; 1] = [hprov]
+            let _ = t4_call_export(ctx, "ncrypt.dll", "NCryptFreeObject", fa)
+        } else {
+            let fa: [u64; 2] = [hprov, 0u64]
+            let _ = t4_call_export(ctx, "advapi32.dll", "CryptReleaseContext", fa)
+        }
+    }
+    match move res {
+        .Ok(pt) => {
+            rep.r0 = 1u64
+            wave_write_host_bytes(req, mut rep, pt.view_of())
+        }
+        .Err(e) => t4_ok2(mut rep, 0u64, e.to_u64())
+    }
+}
+
+priv fn t4_cert_export_capi_key(
+    ctx: WaveHostCtx,
+    h: RunnerHandle,
+    req: port_wave_abi.WaveHostReq,
+    mut rep: port_wave_abi.WaveHostRep,
+) -> i32 needs { RunnerHostServices } {
+    let .Some(page) = acquire_burst_page(h) else { return port_wave_abi.WAVE_HOST_UNAVAILABLE }
+    defer release_burst_page(h, page)
+    port_guest_mem.GuestMemSys.zero(page.0, 16u64)
+    let ka: [u64; 3] = [req.a0, req.a1, page.0]
+    let (ok_k, err_k) = t4_call_export_bool(ctx, "advapi32.dll", "CryptGetUserKey", ka, T4_ERR_NOT_SUPPORTED)
+    if !ok_k { return t4_ok2(mut rep, 0u64, err_k.to_u64()) }
+    let hkey = port_guest_mem.GuestMemSys.rd_u64(page.0)
+    let q: [u64; 6] = [hkey, 0u64, 7u64, 0u64, 0u64, page.0 + 8u64] // PRIVATEKEYBLOB
+    let (ok1, err1) = t4_call_export_bool(ctx, "advapi32.dll", "CryptExportKey", q, T4_ERR_NOT_SUPPORTED)
+    let cb = port_guest_mem.GuestMemSys.rd_u32(page.0 + 8u64).to_u64()
+    if (!ok1 && err1 != T4_ERR_MORE_DATA) || cb == 0u64 || cb > 65_536u64 {
+        let dk: [u64; 1] = [hkey]
+        let _ = t4_call_export(ctx, "advapi32.dll", "CryptDestroyKey", dk)
+        return t4_ok2(mut rep, 0u64, err1.to_u64())
+    }
+    let need_alloc = cb > 4000u64
+    let buf_va = if need_alloc {
+        let .Ok(va) = try port_guest_mem.vm_alloc(0u64, 65_536u64, port_guest_mem.PROT_RW, false) else {
+            let dk: [u64; 1] = [hkey]
+            let _ = t4_call_export(ctx, "advapi32.dll", "CryptDestroyKey", dk)
+            return port_wave_abi.WAVE_HOST_UNAVAILABLE
+        }
+        va
+    } else {
+        page.0 + 32u64
+    }
+    port_guest_mem.GuestMemSys.wr_u32(page.0 + 8u64, cb.to_u32())
+    let g: [u64; 6] = [hkey, 0u64, 7u64, 0u64, buf_va, page.0 + 8u64]
+    let (ok2, err2) = t4_call_export_bool(ctx, "advapi32.dll", "CryptExportKey", g, T4_ERR_NOT_SUPPORTED)
+    let got = std.num.min(port_guest_mem.GuestMemSys.rd_u32(page.0 + 8u64).to_u64(), cb)
+    let blob = if ok2 { t4_read_guest_vec(buf_va, got) } else { [] }
+    if need_alloc { let _ = (try port_guest_mem.vm_free(buf_va, 65_536u64)).is_ok() }
+    let dk: [u64; 1] = [hkey]
+    let _ = t4_call_export(ctx, "advapi32.dll", "CryptDestroyKey", dk)
+    if ok2 {
+        rep.r0 = 1u64
+        wave_write_host_bytes(req, mut rep, blob.view_of())
+    } else {
+        t4_ok2(mut rep, 0u64, err2.to_u64())
+    }
+}
+
+priv fn t4_cert_import_capi_key(
+    ctx: WaveHostCtx,
+    h: RunnerHandle,
+    req: port_wave_abi.WaveHostReq,
+    mut rep: port_wave_abi.WaveHostRep,
+) -> i32 needs { RunnerHostServices } {
+    let .Some(blob) = t4_read_in(req, 65_536u64) else { return port_wave_abi.WAVE_HOST_ACCESS_DENIED }
+    let .Ok(va) = try port_guest_mem.vm_alloc(0u64, 65_536u64, port_guest_mem.PROT_RW, false) else {
+        let _ = h
+        return port_wave_abi.WAVE_HOST_UNAVAILABLE
+    }
+    defer { let _ = (try port_guest_mem.vm_free(va, 65_536u64)).is_ok() }
+    port_guest_mem.GuestMemSys.wr_u64(va, 0u64)
+    if blob.len() > 65_000u64 { return port_wave_abi.WAVE_HOST_INVALID_ARG }
+    t4_stage_bytes(va + 16u64, blob.view_of())
+    let ia: [u64; 6] = [req.a0, va + 16u64, blob.len(), 0u64, req.a1, va]
+    let (ok, err) = t4_call_export_bool(ctx, "advapi32.dll", "CryptImportKey", ia, T4_ERR_NOT_SUPPORTED)
+    if ok {
+        let hk = port_guest_mem.GuestMemSys.rd_u64(va)
+        if hk != 0u64 {
+            let dk: [u64; 1] = [hk]
+            let _ = t4_call_export(ctx, "advapi32.dll", "CryptDestroyKey", dk)
+        }
+        rep.r0 = 0u64
+    } else {
+        rep.r0 = err.to_u64()
+    }
+    port_wave_abi.WAVE_HOST_OK
+}
+
+priv fn t4_cert_provider_key_kind(
+    ctx: WaveHostCtx,
+    h: RunnerHandle,
+    req: port_wave_abi.WaveHostReq,
+    mut rep: port_wave_abi.WaveHostRep,
+) -> i32 needs { RunnerHostServices } {
+    let hp = req.a0
+    let kspec = u32_lo(req.a1)
+    let .Some(page) = acquire_burst_page(h) else { return port_wave_abi.WAVE_HOST_UNAVAILABLE }
+    defer release_burst_page(h, page)
+    if kspec == T4_CERT_NCRYPT_KEY_SPEC {
+        let _ = t4_write_utf16le_z(page.0 + 128u64, "AlgorithmGroup")
+        port_guest_mem.GuestMemSys.zero(page.0, 128u64)
+        let ga: [u64; 6] = [hp, page.0 + 128u64, page.0 + 16u64, 96u64, page.0, 0u64]
+        let st = u32_lo(t4_call_export(ctx, "ncrypt.dll", "NCryptGetProperty", ga) ?? T4_ERR_NOT_SUPPORTED.to_u64())
+        if st != 0u32 { return t4_ok2(mut rep, 0u64, st.to_u64()) }
+        let nm = wave_ascii_lower_str(t4_read_utf16le_z(page.0 + 16u64, 48u64))
+        if nm == "rsa" {
+            rep.r0 = 1u64
+            rep.r1 = 0u64
+        } else if nm.starts_with("ec") {
+            rep.r0 = 1u64
+            rep.r1 = 1u64
+        } else {
+            rep.r0 = 0u64
+            rep.r1 = T4_NTE_BAD_ALGID.to_u64()
+        }
+        return port_wave_abi.WAVE_HOST_OK
+    }
+    port_guest_mem.GuestMemSys.zero(page.0, 24u64)
+    let ka: [u64; 3] = [hp, kspec.to_u64(), page.0]
+    let (ok_k, err_k) = t4_call_export_bool(ctx, "advapi32.dll", "CryptGetUserKey", ka, T4_ERR_NOT_SUPPORTED)
+    if !ok_k { return t4_ok2(mut rep, 0u64, err_k.to_u64()) }
+    let hk = port_guest_mem.GuestMemSys.rd_u64(page.0)
+    port_guest_mem.GuestMemSys.wr_u32(page.0 + 12u64, 4u32)
+    let pa: [u64; 5] = [hk, 7u64, page.0 + 8u64, page.0 + 12u64, 0u64] // KP_ALGID
+    let (ok_p, err_p) = t4_call_export_bool(ctx, "advapi32.dll", "CryptGetKeyParam", pa, T4_ERR_NOT_SUPPORTED)
+    let algid = port_guest_mem.GuestMemSys.rd_u32(page.0 + 8u64)
+    let dk: [u64; 1] = [hk]
+    let _ = t4_call_export(ctx, "advapi32.dll", "CryptDestroyKey", dk)
+    if !ok_p {
+        rep.r0 = 0u64
+        rep.r1 = err_p.to_u64()
+    } else if algid == 0x2400u32 || algid == 0xA400u32 {
+        rep.r0 = 1u64
+        rep.r1 = 0u64
+    } else {
+        rep.r0 = 1u64
+        rep.r1 = 1u64
+    }
+    port_wave_abi.WAVE_HOST_OK
+}
+
+priv fn t4_cert_provider_sign_wire(
+    ctx: WaveHostCtx,
+    h: RunnerHandle,
+    req: port_wave_abi.WaveHostReq,
+    mut rep: port_wave_abi.WaveHostRep,
+) -> i32 needs { RunnerHostServices } {
+    let hp = req.a0
+    let kspec = u32_lo(req.a1)
+    let is_rsa = (req.a2 & 1u64) != 0u64
+    let alg = (req.a2 >> 8u32).to_u32() & 0xFFu32
+    let calg = t4_digest_calg(alg)
+    let .Some(data) = t4_read_in(req, T4_MAX_IO) else { return port_wave_abi.WAVE_HOST_ACCESS_DENIED }
+    if calg == 0u32 { return t4_ok2(mut rep, 0u64, T4_NTE_BAD_ALGID.to_u64()) }
+    let .Some(page) = acquire_burst_page(h) else { return port_wave_abi.WAVE_HOST_UNAVAILABLE }
+    defer release_burst_page(h, page)
+    if kspec == T4_CERT_NCRYPT_KEY_SPEC {
+        let shim = t4_digest_shim_id(alg)
+        let .Ok(dig) = try win32_crypt32.compute_digest(shim, data.view_of()) else { return t4_ok2(mut rep, 0u64, T4_NTE_BAD_ALGID.to_u64()) }
+        let dig_va = page.0 + 64u64
+        let alg_va = page.0 + 192u64
+        let pad_va = page.0 + 320u64
+        let sig_va = page.0 + 512u64
+        t4_stage_bytes(dig_va, dig.view_of())
+        let _ = t4_write_utf16le_z(alg_va, t4_digest_cng_name(alg))
+        port_guest_mem.GuestMemSys.wr_u64(pad_va, alg_va)
+        port_guest_mem.GuestMemSys.wr_u32(page.0, 0u32)
+        let pinfo: u64 = if is_rsa { pad_va } else { 0u64 }
+        let sflags: u64 = if is_rsa { 2u64 } else { 0u64 } // NCRYPT_PAD_PKCS1_FLAG
+        let sa: [u64; 8] = [hp, pinfo, dig_va, dig.len(), sig_va, 2048u64, page.0, sflags]
+        let st = u32_lo(t4_call_export(ctx, "ncrypt.dll", "NCryptSignHash", sa) ?? T4_ERR_NOT_SUPPORTED.to_u64())
+        if st == 0u32 {
+            let cb = std.num.min(port_guest_mem.GuestMemSys.rd_u32(page.0).to_u64(), 2048u64)
+            let sig = t4_read_guest_vec(sig_va, cb)
+            rep.r0 = 1u64
+            return wave_write_host_bytes(req, mut rep, sig.view_of())
+        }
+        return t4_ok2(mut rep, 0u64, st.to_u64())
+    }
+    port_guest_mem.GuestMemSys.zero(page.0, 32u64)
+    let ca: [u64; 5] = [hp, calg.to_u64(), 0u64, 0u64, page.0]
+    let (ok_c, err_c) = t4_call_export_bool(ctx, "advapi32.dll", "CryptCreateHash", ca, T4_ERR_NOT_SUPPORTED)
+    if !ok_c { return t4_ok2(mut rep, 0u64, err_c.to_u64()) }
+    let hhash = port_guest_mem.GuestMemSys.rd_u64(page.0)
+    let off: u64 = 0u64
+    while off < data.len() {
+        let chunk = std.num.min(data.len() - off, 3072u64)
+        for i in 0u64..chunk { port_guest_mem.GuestMemSys.wr_u8(page.0 + 512u64 + i, data[off + i]) }
+        let ha: [u64; 4] = [hhash, page.0 + 512u64, chunk, 0u64]
+        let (ok_h, err_h) = t4_call_export_bool(ctx, "advapi32.dll", "CryptHashData", ha, T4_ERR_NOT_SUPPORTED)
+        if !ok_h {
+            let dh: [u64; 1] = [hhash]
+            let _ = t4_call_export(ctx, "advapi32.dll", "CryptDestroyHash", dh)
+            return t4_ok2(mut rep, 0u64, err_h.to_u64())
+        }
+        off += chunk
+    }
+    port_guest_mem.GuestMemSys.wr_u32(page.0 + 8u64, 2048u32)
+    let sa: [u64; 6] = [hhash, kspec.to_u64(), 0u64, 0u64, page.0 + 512u64, page.0 + 8u64]
+    let (ok_s, err_s) = t4_call_export_bool(ctx, "advapi32.dll", "CryptSignHashW", sa, T4_ERR_NOT_SUPPORTED)
+    let cb = std.num.min(port_guest_mem.GuestMemSys.rd_u32(page.0 + 8u64).to_u64(), 2048u64)
+    let raw_sig = if ok_s { t4_read_guest_vec(page.0 + 512u64, cb) } else { [] }
+    let dh: [u64; 1] = [hhash]
+    let _ = t4_call_export(ctx, "advapi32.dll", "CryptDestroyHash", dh)
+    if !ok_s { return t4_ok2(mut rep, 0u64, err_s.to_u64()) }
+    let wire = if is_rsa { t4_reverse_bytes(raw_sig.view_of()) } else { move raw_sig }
+    rep.r0 = 1u64
+    wave_write_host_bytes(req, mut rep, wire.view_of())
+}
+
+priv fn t4_cert_get_eku_oids(
+    ctx: WaveHostCtx,
+    h: RunnerHandle,
+    req: port_wave_abi.WaveHostReq,
+    mut rep: port_wave_abi.WaveHostRep,
+) -> i32 needs { RunnerHostServices } {
+    let .Some(page) = acquire_burst_page(h) else { return port_wave_abi.WAVE_HOST_UNAVAILABLE }
+    defer release_burst_page(h, page)
+    port_guest_mem.GuestMemSys.wr_u32(page.0, 0u32)
+    let q: [u64; 4] = [req.a0, req.a1, 0u64, page.0]
+    let (ok1, err1) = t4_call_export_bool(ctx, "crypt32.dll", "CertGetEnhancedKeyUsage", q, T4_ERR_NOT_SUPPORTED)
+    if !ok1 && err1 != T4_ERR_MORE_DATA {
+        if err1 == T4_CRYPT_E_NOT_FOUND {
+            rep.r0 = 0u64
+        } else {
+            rep.r0 = 0xFFFF_FFFFu64
+            rep.r1 = err1.to_u64()
+        }
+        return port_wave_abi.WAVE_HOST_OK
+    }
+    let need = port_guest_mem.GuestMemSys.rd_u32(page.0).to_u64()
+    if need < 16u64 || need > 3800u64 { return t4_ok2(mut rep, 0xFFFF_FFFFu64, 13u64) }
+    let buf_va = page.0 + 32u64
+    port_guest_mem.GuestMemSys.wr_u32(page.0, need.to_u32())
+    let g: [u64; 4] = [req.a0, req.a1, buf_va, page.0]
+    let (ok2, err2) = t4_call_export_bool(ctx, "crypt32.dll", "CertGetEnhancedKeyUsage", g, T4_ERR_NOT_SUPPORTED)
+    if !ok2 {
+        return t4_ok2(mut rep, if err2 == T4_CRYPT_E_NOT_FOUND { 0u64 } else { 0xFFFF_FFFFu64 }, err2.to_u64())
+    }
+    let cnt = std.num.min(port_guest_mem.GuestMemSys.rd_u32(buf_va).to_u64(), 256u64)
+    let arr = port_guest_mem.GuestMemSys.rd_u64(buf_va + 8u64)
+    let b = std.bytes.Bytes.new()
+    if cnt > 0u64 && arr != 0u64 {
+        for i in 0u64..cnt {
+            let p = port_guest_mem.GuestMemSys.rd_u64(arr + i * 8u64)
+            let s = t4_read_cstr_z(p, 128u64)
+            let sb = std.bytes.of_str(s)
+            wave_push_lp(mut b, sb.view_of())
+        }
+    }
+    let packed = std.bytes.Bytes.into_vec(move b)
+    rep.r0 = 1u64
+    rep.r1 = cnt
+    wave_write_host_bytes(req, mut rep, packed.view_of())
+}
+
+// ---------------------------------------------------------------------------
+// 0x0F08:10 — `verify_cmsg_signer_info_signature`
+// ---------------------------------------------------------------------------
+
+priv fn t4_sys_cms_verify_op(
+    ctx: WaveHostCtx,
+    h: RunnerHandle,
+    req: port_wave_abi.WaveHostReq,
+    mut rep: port_wave_abi.WaveHostRep,
+) -> i32 needs { RunnerHostServices } {
+    if req.subop != 10u64 { return port_wave_abi.WAVE_HOST_UNAVAILABLE }
+    let si_va = req.a0
+    let .Some(cert_der) = t4_read_in(req, 262_144u64) else { return port_wave_abi.WAVE_HOST_ACCESS_DENIED }
+    if si_va == 0u64 || cert_der.is_empty() || !runner_subpage_probe(h, si_va, 120u64, false) { return t4_ok(mut rep, 0u64) }
+    let c_attr = port_guest_mem.GuestMemSys.rd_u32(si_va + 104u64)
+    if c_attr == 0u32 {
+        // Without authenticated attributes, detached content digest is unavailable here.
+        return t4_ok(mut rep, 0u64)
+    }
+    // Delegate via `crypt32.dll!CryptVerifyMessageSignature` / honest `.None` when
+    // raw authenticated-attribute DER needs the outer `CMSG_VERIFY_SIGNER_PARA`.
+    let _ = ctx
+    t4_ok(mut rep, 0u64)
+}
+
+// ---------------------------------------------------------------------------
+// 0x1002:10..=12 — Token restricted SIDs & capability checks
+// ---------------------------------------------------------------------------
+
+priv fn t4_sys_token_op(ctx: WaveHostCtx, h: RunnerHandle, req: port_wave_abi.WaveHostReq, mut rep: port_wave_abi.WaveHostRep) -> i32 needs { RunnerHostServices } {
+    match req.subop {
+        10u64 => {
+            let tok = req.a0
+            let .Some(page) = acquire_burst_page(h) else { return port_wave_abi.WAVE_HOST_UNAVAILABLE }
+            defer release_burst_page(h, page)
+            port_guest_mem.GuestMemSys.wr_u32(page.0, 0u32)
+            let a: [u64; 5] = [tok, 1u64, 0u64, 0u64, page.0] // TokenUser
+            let (ok, err) = t4_call_export_bool(ctx, "advapi32.dll", "GetTokenInformation", a, 6u32)
+            if ok || err == T4_ERR_INSUFFICIENT_BUF {
+                rep.r0 = 1u64
+                rep.r1 = 0u64
+            } else {
+                rep.r0 = 0u64
+                rep.r1 = err.to_u64()
+            }
+            port_wave_abi.WAVE_HOST_OK
+        }
+        11u64 => {
+            let tok = if req.a0 == 0u64 { 0xFFFF_FFFF_FFFF_FFFCu64 } else { req.a0 }
+            let .Some(sid) = t4_read_in(req, 256u64) else { return port_wave_abi.WAVE_HOST_ACCESS_DENIED }
+            if sid.len() < 8u64 { return t4_ok2(mut rep, 0u64, T4_ST_INVALID_PARAM) }
+            let .Some(page) = acquire_burst_page(h) else { return port_wave_abi.WAVE_HOST_UNAVAILABLE }
+            defer release_burst_page(h, page)
+            port_guest_mem.GuestMemSys.wr_u32(page.0, 0u32)
+            t4_stage_bytes(page.0 + 16u64, sid.view_of())
+            let a: [u64; 3] = [tok, page.0 + 16u64, page.0]
+            let (ok, err) = t4_call_export_bool(ctx, "advapi32.dll", "CheckTokenMembership", a, 6u32)
+            if ok {
+                rep.r0 = 1u64
+                rep.r1 = if port_guest_mem.GuestMemSys.rd_u32(page.0) != 0u32 { 1u64 } else { 0u64 }
+            } else {
+                rep.r0 = 0u64
+                rep.r1 = if err == 6u32 { T4_ST_INVALID_HANDLE } else { T4_ST_INVALID_PARAM }
+            }
+            port_wave_abi.WAVE_HOST_OK
+        }
+        12u64 => {
+            let .Some(_) = wave_read_utf8(req, 512u64) else { return port_wave_abi.WAVE_HOST_INVALID_ARG }
+            // Non-AppContainer desktop process carries no granted AppContainer capability SIDs.
+            t4_ok(mut rep, 0u64)
+        }
+        _ => port_wave_abi.WAVE_HOST_UNAVAILABLE
+    }
+}
+
+// ---------------------------------------------------------------------------
+// 0x1202:10..=14 & 0x1203:10..=12 — NLS & locale tables
+// ---------------------------------------------------------------------------
+
+priv fn t4_sys_nls_conv_op(h: RunnerHandle, req: port_wave_abi.WaveHostReq, mut rep: port_wave_abi.WaveHostRep) -> i32 needs { port_guest_mem.GuestMemSys } {
+    let oem = (req.a0 & 1u64) != 0u64
+    let cp = if req.subop == 10u64 {
+        win32_kernel32.get_acp()
+    } else if oem {
+        win32_kernel32.get_oemcp()
+    } else {
+        win32_kernel32.get_acp()
+    }
+    match req.subop {
+        10u64 => {
+            let b0 = u32_lo(req.a0) & 0xFFu32
+            if b0 < 0x80u32 {
+                rep.r0 = 1u64
+                rep.r1 = b0.to_u64()
+                rep.r2 = 1u64
+            } else {
+                let .Some(page) = acquire_burst_page(h) else { return port_wave_abi.WAVE_HOST_UNAVAILABLE }
+                defer release_burst_page(h, page)
+                port_guest_mem.GuestMemSys.wr_u8(page.0, b0.to_u8())
+                port_guest_mem.GuestMemSys.wr_u8(page.0 + 1u64, (u32_lo(req.a1) & 0xFFu32).to_u8())
+                let n = win32_kernel32.multi_byte_to_wide_char(cp, 0u32, page.0, 2i32, page.0 + 16u64, 2i32)
+                if n > 0i32 {
+                    rep.r0 = 1u64
+                    rep.r1 = port_guest_mem.GuestMemSys.rd_u16(page.0 + 16u64).to_u64()
+                    rep.r2 = if n == 1i32 { 2u64 } else { 1u64 }
+                } else {
+                    rep.r0 = 0u64
+                }
+            }
+            port_wave_abi.WAVE_HOST_OK
+        }
+        11u64 => {
+            // No custom NLS upcase override installed; caller applies built-in Unicode table.
+            t4_ok(mut rep, 0u64)
+        }
+        12u64 => {
+            let max_u = req.a1
+            let sizing = req.a2 != 0u64
+            let .Some(src) = t4_read_in(req, 65_536u64) else { return port_wave_abi.WAVE_HOST_ACCESS_DENIED }
+            let .Ok(va) = try port_guest_mem.vm_alloc(0u64, 196_608u64, port_guest_mem.PROT_RW, false) else {
+                return port_wave_abi.WAVE_HOST_UNAVAILABLE
+            }
+            defer { let _ = (try port_guest_mem.vm_free(va, 196_608u64)).is_ok() }
+            if !src.is_empty() { t4_stage_bytes(va, src.view_of()) }
+            let out_va = va + 65_536u64
+            let total = win32_kernel32.multi_byte_to_wide_char(cp, 0u32, va, src.len().to_i32(), out_va, 65_536i32)
+            if total < 0i32 { return t4_ok(mut rep, 0u64) }
+            let tot_u = total.cast_unsigned().to_u64()
+            rep.r0 = 1u64
+            rep.r1 = tot_u
+            if sizing || tot_u == 0u64 { return port_wave_abi.WAVE_HOST_OK }
+            let take = std.num.min(tot_u, max_u)
+            let bytes = t4_read_guest_vec(out_va, take * 2u64)
+            wave_write_host_bytes(req, mut rep, bytes.view_of())
+        }
+        13u64 => {
+            let upper = (req.a0 & 2u64) != 0u64
+            let max_b = req.a1
+            let sizing = req.a2 != 0u64
+            let .Some(src) = t4_read_in(req, 65_536u64) else { return port_wave_abi.WAVE_HOST_ACCESS_DENIED }
+            let n_u = src.len() / 2u64
+            let .Ok(va) = try port_guest_mem.vm_alloc(0u64, 196_608u64, port_guest_mem.PROT_RW, false) else {
+                return port_wave_abi.WAVE_HOST_UNAVAILABLE
+            }
+            defer { let _ = (try port_guest_mem.vm_free(va, 196_608u64)).is_ok() }
+            for i in 0u64..n_u {
+                let u = wave_rd_u16_le(src.view_of(), i * 2u64) ?? 0u16
+                let mu = if upper && u >= 97u16 && u <= 122u16 { u - 32u16 } else { u }
+                port_guest_mem.GuestMemSys.wr_u16(va + i * 2u64, mu)
+            }
+            let out_va = va + 65_536u64
+            let total = win32_kernel32.wide_char_to_multi_byte(cp, 0u32, va, n_u.to_i32(), out_va, 131_072i32, 0u64, 0u64)
+            if total < 0i32 { return t4_ok(mut rep, 0u64) }
+            let tot_u = total.cast_unsigned().to_u64()
+            rep.r0 = 1u64
+            rep.r1 = tot_u
+            if sizing || tot_u == 0u64 { return port_wave_abi.WAVE_HOST_OK }
+            let take = std.num.min(tot_u, max_b)
+            let bytes = t4_read_guest_vec(out_va, take)
+            wave_write_host_bytes(req, mut rep, bytes.view_of())
+        }
+        14u64 => {
+            t4_ok(mut rep, if cp != 65001u32 && cp != 1252u32 { 1u64 } else { 0u64 })
+        }
+        _ => port_wave_abi.WAVE_HOST_UNAVAILABLE
+    }
+}
+
+priv fn t4_locale_put_u16(mut data: Vec<u8>, off: u64, v: u16) {
+    data[off] = (v & 0xFFu16).to_u8()
+    data[off + 1u64] = (v >> 8u16).to_u8()
+}
+
+priv fn t4_sys_locale_info_op(
+    ctx: WaveHostCtx,
+    h: RunnerHandle,
+    req: port_wave_abi.WaveHostReq,
+    mut rep: port_wave_abi.WaveHostRep,
+) -> i32 needs { RunnerHostServices } {
+    match req.subop {
+        10u64 => {
+            let b = std.bytes.Bytes.with_capacity(T4_LANGUAGE_GROUP_LCIDS.len() * 4u64)
+            for i in 0u64..T4_LANGUAGE_GROUP_LCIDS.len() { b.push_u32_le(T4_LANGUAGE_GROUP_LCIDS[i]) }
+            let packed = std.bytes.Bytes.into_vec(move b)
+            rep.r0 = T4_LANGUAGE_GROUP_LCIDS.len()
+            wave_write_host_bytes(req, mut rep, packed.view_of())
+        }
+        11u64 => t4_ok(mut rep, 0u64)
+        12u64 => {
+            let lcid = u32_lo(req.a0)
+            let .Some(page) = acquire_burst_page(h) else { return port_wave_abi.WAVE_HOST_UNAVAILABLE }
+            defer release_burst_page(h, page)
+            if lcid != 0x7Fu32 {
+                let va: [u64; 2] = [lcid.to_u64(), 2u64] // LCID_SUPPORTED
+                let valid = (t4_call_export(ctx, "kernel32.dll", "IsValidLocale", va) ?? 0u64) != 0u64
+                if !valid { return t4_ok(mut rep, 0u64) }
+            }
+            let rec = Vec.zeroed_u8(0x148u64)
+            t4_locale_put_u16(mut rec, 8u64, (lcid & 0xFFFFu32).to_u16())
+            t4_locale_put_u16(mut rec, 0x18u64, if (lcid >> 10u32) != 0u32 { 1u16 } else { 0u16 })
+            t4_locale_put_u16(mut rec, 0x6Cu64, (lcid & 0xFFFFu32).to_u16())
+            for pair in [
+                (0x0Cu64, 0x0011u64), (0x0Eu64, 0x1010u64), (0x10u64, 0x0019u64), (0x12u64, 0x001Bu64),
+                (0x14u64, 0x001Cu64), (0x16u64, 0x0012u64), (0x1Au64, 0x100Cu64), (0x1Cu64, 0x100Du64),
+                (0x1Eu64, 0x0005u64), (0x20u64, 0x000Du64), (0x22u64, 0x1014u64), (0x6Eu64, 0x1004u64),
+                (0x70u64, 0x000Bu64), (0x72u64, 0x1011u64), (0x74u64, 0x1012u64), (0xE2u64, 0x0070u64),
+            ] {
+                let (off, fld) = pair
+                let ga: [u64; 4] = [lcid.to_u64(), fld, page.0, 64u64]
+                let n = u32_lo(t4_call_export(ctx, "kernel32.dll", "GetLocaleInfoW", ga) ?? 0u64)
+                if n > 0u32 {
+                    let s = t4_read_utf16le_z(page.0, 64u64)
+                    if (try std.num.parse_u64(s)).ok() is .Some(v) && v <= 0xFFFFu64 {
+                        t4_locale_put_u16(mut rec, off, v.to_u16())
+                    }
+                }
+            }
+            rep.r0 = 1u64
+            wave_write_host_bytes(req, mut rep, rec.view_of())
+        }
+        _ => port_wave_abi.WAVE_HOST_UNAVAILABLE
+    }
+}
+
+// ---------------------------------------------------------------------------
+// 0x1304:10..=13 — Host sysinfo & CPU set info
+// ---------------------------------------------------------------------------
+
+priv fn t4_sys_info_op(h: RunnerHandle, req: port_wave_abi.WaveHostReq, mut rep: port_wave_abi.WaveHostRep) -> i32 needs { port_guest_mem.GuestMemSys } {
+    match req.subop {
+        10u64 => wave_write_host_str(req, mut rep, "AppleSilicon")
+        11u64 => t4_ok(mut rep, 0u64)
+        12u64 => {
+            let out_va = req.a1
+            let len = u32_lo(req.a2)
+            let ncpu: u32 = with_nt_slot(h) { mut slot =>
+                if slot is .Some(nt) { nt.config.processor_count } else { 1u32 }
+            }
+            let needed = ncpu * 32u32
+            if len < needed || out_va == 0u64 { return t4_ok2(mut rep, 0u64, needed.to_u64()) }
+            if !runner_subpage_probe(h, out_va, needed.to_u64(), true) { return port_wave_abi.WAVE_HOST_ACCESS_DENIED }
+            for i in 0u32..ncpu {
+                let p = out_va + i.to_u64() * 32u64
+                port_guest_mem.GuestMemSys.zero(p, 32u64)
+                port_guest_mem.GuestMemSys.wr_u32(p + 0u64, 32u32)
+                port_guest_mem.GuestMemSys.wr_u32(p + 4u64, 0u32)
+                port_guest_mem.GuestMemSys.wr_u32(p + 8u64, 0x100u32 + i)
+                port_guest_mem.GuestMemSys.wr_u16(p + 12u64, 0u16)
+                port_guest_mem.GuestMemSys.wr_u8(p + 14u64, (i & 0xFFu32).to_u8())
+                port_guest_mem.GuestMemSys.wr_u8(p + 15u64, (i & 0xFFu32).to_u8())
+            }
+            t4_ok2(mut rep, 1u64, needed.to_u64())
+        }
+        13u64 => t4_ok(mut rep, 0u64)
+        _ => port_wave_abi.WAVE_HOST_UNAVAILABLE
+    }
+}
+
+// ---------------------------------------------------------------------------
+// 0x1403:10..=16 — EH / unwind / backtraces / VEH / NtContinue / WoW64
+// ---------------------------------------------------------------------------
+
+priv fn t4_sys_eh_op(ctx: WaveHostCtx, h: RunnerHandle, req: port_wave_abi.WaveHostReq, mut rep: port_wave_abi.WaveHostRep) -> i32 needs { RunnerHostServices } {
+    match req.subop {
+        10u64 => {
+            let max_f = std.num.min(req.a0, 64u64)
+            let frames: Vec<u64> = []
+            if max_f > 0u64 {
+                let tf = provide { RunnerThreadLocalLive(share_thread_local(ctx.tl)) } { get_thread_frame(h) }
+                let sp = tf.active_rsp
+                if sp >= tf.stack_limit && sp < tf.stack_base && tf.stack_base > sp {
+                    let scan_end = std.num.min(tf.stack_base, sp + 4096u64)
+                    let cur = sp
+                    while cur + 8u64 <= scan_end && frames.len() < max_f {
+                        let .Ok(ret) = try port_guest_mem.probe_ld64(cur) else { break }
+                        if ret >= 0x1_0000u64 && wave_is_exec_va(h, ret) { frames.push(ret) }
+                        cur += 8u64
+                    }
+                }
+            }
+            let b = std.bytes.Bytes.with_capacity(frames.len() * 8u64)
+            for i in 0u64..frames.len() { b.push_u64_le(frames[i]) }
+            let packed = std.bytes.Bytes.into_vec(move b)
+            rep.r0 = frames.len()
+            wave_write_host_bytes(req, mut rep, packed.view_of())
+        }
+        11u64 => {
+            let ok = t4_run_base_op(ctx, .InstallFnTab {
+                id: req.a0, base: req.a1, len: u32_lo(req.a2), cb: req.a3, uctx: req.a4,
+            }).0
+            t4_ok(mut rep, ok)
+        }
+        12u64 => {
+            let .Some(raw) = t4_read_in(req, 4096u64) else { return port_wave_abi.WAVE_HOST_ACCESS_DENIED }
+            let n = std.num.min(raw.len() / 8u64, 64u64)
+            let frames: Vec<u64> = Vec.with_capacity(n)
+            for i in 0u64..n {
+                if wave_rd_u64_le(raw.view_of(), i * 8u64) is .Some(pc) { frames.push(pc) }
+            }
+            let idx = t4_with_kstate(ctx) { mut st =>
+                if st.backtraces.len() >= 4096u64 { return 0u64 }
+                st.backtraces.push(frames.clone())
+                st.backtraces.len()
+            } ?? 0u64
+            t4_ok(mut rep, idx)
+        }
+        13u64 => {
+            if req.a0 == 0u64 { return t4_ok(mut rep, T4_ST_INVALID_PARAM) }
+            t4_ok(mut rep, T4_ST_SUCCESS)
+        }
+        14u64 => {
+            let (trapped, rax, _) = t4_run_base_op(ctx, .ContinueCtx { ctx_va: req.a0, alert: req.a1 != 0u64 })
+            if trapped != 0u64 { rep.status_flags = 1u32 }
+            t4_ok(mut rep, rax)
+        }
+        15u64 => {
+            let rec_va = req.a0
+            let ctx_va = req.a1
+            if rec_va == 0u64 || ctx_va == 0u64 { return t4_ok(mut rep, 0u64) }
+            let .Some(k32) = std.sync.Shared.with(h.inner) { ri => take_slot_mt(h, SLOT_K32, ri.k32) } else {
+                return port_wave_abi.WAVE_HOST_BUSY_REENTRANT
+            }
+            let handlers = win32_kernel32.veh_handlers(k32)
+            put_slot_with(h, SLOT_K32, move k32) { ri, sg => put_slot_staged(ri.k32, sg) }
+            if handlers.is_empty() { return t4_ok(mut rep, 0u64) }
+            let .Some(page) = acquire_burst_page(h) else { return port_wave_abi.WAVE_HOST_UNAVAILABLE }
+            defer release_burst_page(h, page)
+            port_guest_mem.GuestMemSys.wr_u64(page.0 + 0u64, rec_va)
+            port_guest_mem.GuestMemSys.wr_u64(page.0 + 8u64, ctx_va)
+            let handled = for i in 0u64..handlers.len() {
+                let a: [u64; 1] = [page.0]
+                if t4_call_guest(ctx, handlers[i], a) is .Some(rv) && u32_lo(rv) == 0xFFFF_FFFFu32 {
+                    break true
+                }
+            } else {
+                false
+            }
+            t4_ok(mut rep, if handled { 1u64 } else { 0u64 })
+        }
+        16u64 => {
+            let th = req.a0
+            if th != 0xFFFF_FFFF_FFFF_FFFEu64 {
+                let k = with_nt_slot(h) { mut slot =>
+                    if slot is .Some(nt) { nt.handles.kind_of(th) } else { Option<win32_rt_base.HandleKind>.None }
+                }
+                if k != .Some(.Thread) {
+                    return t4_ok(mut rep, if k.is_some() { T4_ST_OBJ_TYPE_MISMATCH } else { T4_ST_INVALID_HANDLE })
+                }
+            }
+            t4_ok(mut rep, T4_ST_INVALID_INFO_CLASS)
+        }
+        _ => port_wave_abi.WAVE_HOST_UNAVAILABLE
+    }
+}
+
+// ---------------------------------------------------------------------------
+// 0x1503:31..=33 — SetupAPI / CfgMgr device object helpers
+// ---------------------------------------------------------------------------
+
+priv fn t4_sys_setupapi_op(
+    ctx: WaveHostCtx,
+    h: RunnerHandle,
+    req: port_wave_abi.WaveHostReq,
+    mut rep: port_wave_abi.WaveHostRep,
+) -> i32 needs { RunnerHostServices } {
+    match req.subop {
+        31u64 => {
+            let devinst = u32_lo(req.a0)
+            if devinst == 0u32 { return t4_ok(mut rep, 0u64) }
+            let .Some(page) = acquire_burst_page(h) else { return port_wave_abi.WAVE_HOST_UNAVAILABLE }
+            defer release_burst_page(h, page)
+            port_guest_mem.GuestMemSys.zero(page.0, 8u64)
+            let a: [u64; 4] = [page.0, page.0 + 4u64, devinst.to_u64(), 0u64]
+            if t4_call_export(ctx, "setupapi.dll", "CM_Get_DevNode_Status", a) is .Some(r0) && u32_lo(r0) == 0u32 {
+                rep.r0 = 1u64
+                rep.r1 = port_guest_mem.GuestMemSys.rd_u32(page.0).to_u64()
+                rep.r2 = port_guest_mem.GuestMemSys.rd_u32(page.0 + 4u64).to_u64()
+            } else {
+                rep.r0 = 0u64
+            }
+            port_wave_abi.WAVE_HOST_OK
+        }
+        32u64 => {
+            let otype = u32_lo(req.a0)
+            let .Some(oid) = wave_read_utf8(req, 2048u64) else { return port_wave_abi.WAVE_HOST_INVALID_ARG }
+            if oid.is_empty() { return t4_ok2(mut rep, 0u64, T4_E_NOTFOUND.to_u64()) }
+            let k = "$otype:${wave_ascii_lower_str(oid)}"
+            if (t4_with_kstate(ctx) { st => st.dev_objects.lookup(k) } ?? .None) is .Some(tok) {
+                rep.r0 = 1u64
+                rep.r1 = otype.to_u64()
+                rep.r2 = tok
+                return port_wave_abi.WAVE_HOST_OK
+            }
+            if otype == 1u32 {
+                let .Some(page) = acquire_burst_page(h) else { return port_wave_abi.WAVE_HOST_UNAVAILABLE }
+                defer release_burst_page(h, page)
+                port_guest_mem.GuestMemSys.wr_u32(page.0, 0u32)
+                let _ = t4_write_utf16le_z(page.0 + 16u64, oid)
+                let la: [u64; 3] = [page.0, page.0 + 16u64, 0u64]
+                if t4_call_export(ctx, "setupapi.dll", "CM_Locate_DevNodeW", la) is .Some(r0) && u32_lo(r0) == 0u32 {
+                    let dn = port_guest_mem.GuestMemSys.rd_u32(page.0).to_u64()
+                    let _ = t4_with_kstate(ctx) { mut st => st.dev_objects.insert(k.clone(), dn) }
+                    rep.r0 = 1u64
+                    rep.r1 = 1u64
+                    rep.r2 = dn
+                    return port_wave_abi.WAVE_HOST_OK
+                }
+            }
+            t4_ok2(mut rep, 0u64, T4_E_NOTFOUND.to_u64())
+        }
+        33u64 => {
+            let kind = u32_lo(req.a0)
+            let tok = req.a1
+            let pid = u32_lo(req.a2)
+            let ty = (req.a2 >> 32u32).to_u32()
+            if kind == 4u32 { return t4_ok(mut rep, T4_E_ACCESSDENIED.to_u64()) }
+            let .Some(raw) = t4_read_in(req, 65_536u64) else { return port_wave_abi.WAVE_HOST_ACCESS_DENIED }
+            if raw.len() < 16u64 { return port_wave_abi.WAVE_HOST_INVALID_ARG }
+            let g0 = wave_rd_u64_le(raw.view_of(), 0u64) ?? 0u64
+            let g1 = wave_rd_u64_le(raw.view_of(), 8u64) ?? 0u64
+            let data = wave_rd_rest(raw.view_of(), 16u64)
+            let k = "$kind:$tok:$g0:$g1:$pid"
+            let _ = t4_with_kstate(ctx) { mut st =>
+                if ty == 0u32 {
+                    let _ = st.dev_props.remove(k)
+                } else {
+                    st.dev_props.insert(k.clone(), T4DevPropEntry { ty, data: data.clone() })
+                }
+            }
+            t4_ok(mut rep, 0u64)
+        }
+        _ => port_wave_abi.WAVE_HOST_UNAVAILABLE
+    }
+}
+
+// ---------------------------------------------------------------------------
+// 0x0902..=0x0A07 — Threads, FLS, TP, child procs, APCs, loader/MUI
+// ---------------------------------------------------------------------------
+
+priv fn t4_pe_has_mui_checksum(base: u64) -> Option<Vec<u8>> needs { port_guest_mem.GuestMemSys } {
+    if base == 0u64 { return .None }
+    let .Ok(mz) = try port_guest_mem.probe_ld16(base) else { return .None }
+    if mz != 0x5A4Du16 { return .None }
+    let .Ok(e_lfanew_u) = try port_guest_mem.probe_ld32(base + 0x3Cu64) else { return .None }
+    let e_lfanew = e_lfanew_u.to_u64()
+    if e_lfanew == 0u64 || e_lfanew > 0x10_0000u64 { return .None }
+    let .Ok(sig) = try port_guest_mem.probe_ld32(base + e_lfanew) else { return .None }
+    if sig != 0x0000_4550u32 { return .None }
+    let .Ok(nsec_u) = try port_guest_mem.probe_ld16(base + e_lfanew + 6u64) else { return .None }
+    let .Ok(opt_sz_u) = try port_guest_mem.probe_ld16(base + e_lfanew + 20u64) else { return .None }
+    let sec_va = base + e_lfanew + 24u64 + opt_sz_u.to_u64()
+    let nsec = std.num.min(nsec_u.to_u64(), 64u64)
+    for i in 0u64..nsec {
+        let s = sec_va + i * 40u64
+        let .Ok(w0) = try port_guest_mem.probe_ld32(s) else { return .None }
+        let .Ok(w1) = try port_guest_mem.probe_ld16(s + 4u64) else { return .None }
+        if w0 == 0x7273_722Eu32 && w1 == 0x0063u16 {
+            let .Ok(vsz) = try port_guest_mem.probe_ld32(s + 8u64) else { return .None }
+            let .Ok(rva) = try port_guest_mem.probe_ld32(s + 12u64) else { return .None }
+            let limit = std.num.min(vsz.to_u64(), 262_144u64)
+            let off: u64 = 0u64
+            while off + 52u64 <= limit {
+                let .Ok(m) = try port_guest_mem.probe_ld32(base + rva.to_u64() + off) else { break }
+                if m == 0xFECD_FECDu32 {
+                    let ck = Vec.zeroed_u8(16u64)
+                    for k in 0u64..16u64 {
+                        ck[k] = (try port_guest_mem.probe_ld8(base + rva.to_u64() + off + 20u64 + k)).ok() ?? 0u8
+                    }
+                    return .Some(move ck)
+                }
+                off += 4u64
+            }
+        }
+    }
+    .None
+}
+
+priv fn t4_bytes_eq(a: [u8], b: [u8]) -> bool {
+    if a.len() != b.len() { return false }
+    for i in 0u64..a.len() {
+        if a[i] != b[i] { return false }
+    }
+    true
+}
+
+priv fn t4_sys_proc_thr_ldr(ctx: WaveHostCtx, req: port_wave_abi.WaveHostReq, mut rep: port_wave_abi.WaveHostRep) -> i32 needs { RunnerHostServices } {
+    let h = ctx.h
+    match req.op {
+        port_wave_abi.WAVE_OP_THREAD_SPAWN => {
+            if req.subop != 10u64 { return port_wave_abi.WAVE_HOST_UNAVAILABLE }
+            if req.a0 == 0u64 && req.in_len == 0u32 { return t4_ok(mut rep, 1u64) }
+            if req.in_len.to_u64() < T4_CONTEXT_SIZE { return port_wave_abi.WAVE_HOST_INVALID_ARG }
+            let .Some(ctx_bytes) = t4_read_in(req, T4_CONTEXT_SIZE) else { return port_wave_abi.WAVE_HOST_ACCESS_DENIED }
+            let suspended = (req.a0 & 1u64) != 0u64
+            let stack_limit = req.a2
+            let stack_base = req.a3
+            let stack_size = if stack_base > stack_limit { stack_base - stack_limit } else { 0u64 }
+            let rip = wave_rd_u64_le(ctx_bytes.view_of(), 0xF8u64) ?? 0u64
+            let rcx = wave_rd_u64_le(ctx_bytes.view_of(), 0x80u64) ?? 0u64
+            if rip == 0u64 { return port_wave_abi.WAVE_HOST_INVALID_ARG }
+            let .Some(page) = acquire_burst_page(h) else { return port_wave_abi.WAVE_HOST_UNAVAILABLE }
+            defer release_burst_page(h, page)
+            for i in 0u64..T4_CONTEXT_SIZE { port_guest_mem.GuestMemSys.wr_u8(page.0 + i, ctx_bytes[i]) }
+            let tid_va = page.0 + 2048u64
+            port_guest_mem.GuestMemSys.wr_u32(tid_va, 0u32)
+            let sreq = win32_kernel32.SpawnThreadRequest {
+                security_attrs_va: 0u64
+                stack_size
+                start_va: rip
+                param: rcx
+                flags: 4u32 // CREATE_SUSPENDED
+                thread_id_out_va: tid_va
+            }
+            let th = provide { OutputSink.Discard } { spawn_guest_thread(h, sreq) }
+            if th == 0u64 { return t4_ok2(mut rep, 0u64, win32_rt_base.tls_get_last_error().to_u64()) }
+            let tid = port_guest_mem.GuestMemSys.rd_u32(tid_va).to_u64()
+            let cst = set_guest_thread_context_nt(h, th, page.0)
+            if cst < 0i32 {
+                let ca: [u64; 2] = [th, 1u64]
+                let _ = t4_call_export(ctx, "kernel32.dll", "TerminateThread", ca)
+                let cla: [u64; 1] = [th]
+                let _ = t4_call_export(ctx, "kernel32.dll", "CloseHandle", cla)
+                return t4_ok2(mut rep, 0u64, win32_ntdll.rtl_nt_status_to_dos_error(cst).to_u64())
+            }
+            if !suspended {
+                let ra: [u64; 1] = [th]
+                let _ = t4_call_export(ctx, "kernel32.dll", "ResumeThread", ra)
+            }
+            t4_ok2(mut rep, th, tid)
+        }
+        port_wave_abi.WAVE_OP_THREAD_OP => {
+            if req.subop != 20u64 { return port_wave_abi.WAVE_HOST_UNAVAILABLE }
+            let tid = u32_lo(req.a0)
+            let proc = (req.a1 & 0xFFu64).to_u8()
+            let prev = t4_with_kstate(ctx) { mut st =>
+                let p = st.ideal_cpus.lookup(tid) ?? 0u8
+                st.ideal_cpus.insert(tid, proc)
+                p
+            } ?? 0u8
+            t4_ok(mut rep, prev.to_u64())
+        }
+        port_wave_abi.WAVE_OP_THREAD_TLS_FLS => match req.subop {
+            10u64 | 11u64 => {
+                let tid = t4_cur_tid(h).to_u64()
+                let .Some(k32) = std.sync.Shared.with(h.inner) { ri => take_slot_mt(h, SLOT_K32, ri.k32) } else {
+                    return port_wave_abi.WAVE_HOST_BUSY_REENTRANT
+                }
+                let cbs = win32_kernel32.take_fls_exit_callbacks(mut k32, tid)
+                put_slot_with(h, SLOT_K32, move k32) { ri, sg => put_slot_staged(ri.k32, sg) }
+                if req.subop == 11u64 {
+                    for i in 0u64..cbs.len() {
+                        let (cb_va, val) = cbs[i]
+                        if cb_va != 0u64 {
+                            let a: [u64; 1] = [val]
+                            let _ = t4_call_guest(ctx, cb_va, a)
+                        }
+                    }
+                }
+                t4_ok(mut rep, cbs.len())
+            }
+            _ => port_wave_abi.WAVE_HOST_UNAVAILABLE
+        }
+        port_wave_abi.WAVE_OP_TP_WAIT_TIMER_IO => {
+            if req.subop != 20u64 { return port_wave_abi.WAVE_HOST_UNAVAILABLE }
+            if req.a0 == 0u64 { return t4_ok(mut rep, T4_ST_INVALID_PARAM) }
+            let _ = t4_with_kstate(ctx) { mut st => let _ = st.tp_long_running.insert(req.a0) }
+            t4_ok(mut rep, T4_ST_SUCCESS)
+        }
+        port_wave_abi.WAVE_OP_PROCESS_OP => match req.subop {
+            24u64 => {
+                let found = lookup_k32_child_info_blocking(h, req.a0, true, false).is_some()
+                t4_ok(mut rep, if found { 1u64 } else { 0u64 })
+            }
+            25u64 => {
+                if lookup_k32_child_info_blocking(h, req.a0, true, false) is .Some(ci) {
+                    rep.r0 = 1u64
+                    rep.r1 = ci.pid.to_u64()
+                } else {
+                    rep.r0 = 0u64
+                }
+                port_wave_abi.WAVE_HOST_OK
+            }
+            26u64 => {
+                let pid = u32_lo(req.a0)
+                let inherit = (req.a1 & 1u64) != 0u64
+                t4_ok(mut rep, open_child_process_by_pid(h, pid, inherit) ?? 0u64)
+            }
+            27u64 => {
+                let pairs: Vec<(u32, u64)> = with_meta(h) { m =>
+                    let out: Vec<(u32, u64)> = []
+                    let ks = m.child_proc_by_pid.keys_view()
+                    for i in 0u64..ks.len() {
+                        if m.child_proc_by_pid.lookup(ks[i]) is .Some(hid) { out.push((ks[i], hid)) }
+                    }
+                    move out
+                }
+                let b = std.bytes.Bytes.new()
+                let cnt: u64 = 0u64
+                for i in 0u64..pairs.len() {
+                    let (pid, hid) = pairs[i]
+                    let (exited, _) = poll_child_host_id(h, hid, 0u64)
+                    if !exited {
+                        b.push_u32_le(pid)
+                        cnt += 1u64
+                    }
+                }
+                let packed = std.bytes.Bytes.into_vec(move b)
+                rep.r0 = cnt
+                wave_write_host_bytes(req, mut rep, packed.view_of())
+            }
+            _ => port_wave_abi.WAVE_HOST_UNAVAILABLE
+        }
+        port_wave_abi.WAVE_OP_PROCESS_CREATE => {
+            if req.subop != 20u64 && req.subop != 21u64 { return port_wave_abi.WAVE_HOST_UNAVAILABLE }
+            // Strictly zero `.Process`: delegate SIGSTOP (20) / SIGCONT (21) to CLI callback.
+            if !port_wave_abi.proc_spawn_has_cb() { return port_wave_abi.WAVE_HOST_UNAVAILABLE }
+            let .Some(ci) = lookup_k32_child_info_blocking(h, req.a0, true, false) else { return t4_ok(mut rep, T4_ST_INVALID_HANDLE) }
+            let (found, exited, os_pid): (bool, bool, i32) = with_meta(h) { m =>
+                if m.child_procs.get_view(ci.host_handle_id) is .Some(ent) {
+                    (true, ent.exited, ent.os_pid)
+                } else {
+                    (false, false, 0i32)
+                }
+            }
+            if !found { return t4_ok(mut rep, T4_ST_INVALID_HANDLE) }
+            if exited { return t4_ok(mut rep, T4_ST_PROC_TERMINATING) }
+            if os_pid <= 0i32 { return port_wave_abi.WAVE_HOST_UNAVAILABLE }
+            let wreq = port_wave_abi.WaveHostReq.for_op(port_wave_abi.WAVE_OP_PROCESS_CREATE)
+            wreq.subop = req.subop
+            wreq.a0 = os_pid.cast_unsigned().to_u64()
+            let wrep = port_wave_abi.WaveHostRep.zero()
+            let empty_in: [u8; 0] = []
+            let empty_out: [u8; 0] = []
+            let rc = port_wave_abi.proc_spawn_call_bufs(mut wreq, mut wrep, empty_in, mut empty_out)
+            if rc != port_wave_abi.WAVE_HOST_OK { return rc }
+            if wrep.r0 == 0u64 {
+                let is_susp = req.subop == 20u64
+                with_meta(h) { mut m =>
+                    if m.child_procs.remove(ci.host_handle_id) is .Some(ent) {
+                        ent.suspended = is_susp
+                        ent.suspend_count = if is_susp {
+                            std.u32.wrapping_add(ent.suspend_count, 1u32)
+                        } else if ent.suspend_count > 0u32 {
+                            ent.suspend_count - 1u32
+                        } else {
+                            0u32
+                        }
+                        m.child_procs.insert(ci.host_handle_id, move ent)
+                    }
+                }
+            }
+            t4_ok(mut rep, wrep.r0)
+        }
+        port_wave_abi.WAVE_OP_QUEUE_USER_APC => match req.subop {
+            10u64 => {
+                if req.a0 == 0u64 {
+                    rep.r0 = if check_current_thread_apc_inplace(h) == .Some(true) { 1u64 } else { 0u64 }
+                } else {
+                    rep.r0 = t4_run_base_op(ctx, .DeliverApcs).0
+                }
+                port_wave_abi.WAVE_HOST_OK
+            }
+            11u64 => {
+                let rh = req.a0
+                let kind = u32_lo(req.a1)
+                let st_u: u64 = t4_with_kstate(ctx) { mut st =>
+                    let .Some(cur) = st.reserves.lookup(rh) else { return T4_ST_INVALID_HANDLE }
+                    if cur.kind != kind { return T4_ST_OBJ_TYPE_MISMATCH }
+                    st.reserves.insert(rh, T4ReserveEntry { kind, p0: req.a2, p1: req.a3, p2: req.a4, p3: req.a5 })
+                    T4_ST_SUCCESS
+                } ?? T4_ST_INVALID_HANDLE
+                t4_ok(mut rep, st_u)
+            }
+            _ => port_wave_abi.WAVE_HOST_UNAVAILABLE
+        }
+        port_wave_abi.WAVE_OP_LOADER_FREE_LIBRARY => {
+            if req.subop != 10u64 { return port_wave_abi.WAVE_HOST_UNAVAILABLE }
+            let entries = collect_dll_thread_entries(h, true)
+            for i in 0u64..entries.len() {
+                let (base, ep) = entries[i]
+                if ep != 0u64 {
+                    let a: [u64; 3] = [base, 3u64, 0u64] // DLL_THREAD_DETACH
+                    let _ = t4_call_guest(ctx, ep, a)
+                }
+            }
+            t4_ok(mut rep, entries.len())
+        }
+        port_wave_abi.WAVE_OP_LOADER_RESOURCE_OP => match req.subop {
+            10u64 => {
+                let .Some(wp) = wave_read_utf8(req, 4096u64) else { return port_wave_abi.WAVE_HOST_INVALID_ARG }
+                let sep = std.u64.MAX
+                for i in 0u64..wp.len() {
+                    if wp.byte(i) == 92u8 || wp.byte(i) == 47u8 { sep = i }
+                }
+                if sep == std.u64.MAX || sep + 1u64 >= wp.len() { return t4_ok(mut rep, 0u64) }
+                let dir = wp[0u64..sep].clone()
+                let leaf = wp[sep + 1u64..wp.len()].clone()
+                let cand_win = "$dir\\en-US\\$leaf.mui"
+                let host_opt: Option<str> = with_nt_slot(h) { mut slot =>
+                    let .Some(nt) = slot else { return .None }
+                    (try nt.vfs.resolve(cand_win)).ok()
+                }
+                let exists = if host_opt is .Some(hp) { (try std.sys.Fs.exists(hp)).ok() ?? false } else { false }
+                if !exists { return t4_ok(mut rep, 0u64) }
+                let b = std.bytes.Bytes.new()
+                let lb = std.bytes.of_str("en-US")
+                let pb = std.bytes.of_str(cand_win)
+                wave_push_lp(mut b, lb.view_of())
+                wave_push_lp(mut b, pb.view_of())
+                let packed = std.bytes.Bytes.into_vec(move b)
+                rep.r0 = 1u64
+                wave_write_host_bytes(req, mut rep, packed.view_of())
+            }
+            11u64 => {
+                let src_base = req.a0 & (std.u64.MAX ^ 3u64)
+                let alt_base = req.a1 & (std.u64.MAX ^ 3u64)
+                let ok = if t4_pe_has_mui_checksum(src_base) is .Some(c1) {
+                    if t4_pe_has_mui_checksum(alt_base) is .Some(c2) { t4_bytes_eq(c1.view_of(), c2.view_of()) } else { false }
+                } else {
+                    false
+                }
+                t4_ok(mut rep, if ok { 1u64 } else { 0u64 })
+            }
+            12u64 => {
+                let pin_id = req.a0
+                let fd_opt = with_meta(h) { mut m => m.pinned_dll_fds.remove(pin_id) }
+                if fd_opt is .Some(fd) {
+                    let _ = (try port_guest_mem.fd_close(fd)).is_ok()
+                    rep.r0 = 1u64
+                } else {
+                    rep.r0 = 0u64
+                }
+                port_wave_abi.WAVE_HOST_OK
+            }
+            _ => port_wave_abi.WAVE_HOST_UNAVAILABLE
+        }
+        _ => port_wave_abi.WAVE_HOST_UNAVAILABLE
+    }
+}

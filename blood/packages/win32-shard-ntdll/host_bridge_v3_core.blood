@@ -407,6 +407,8 @@ priv fn wh_v3_token_mod_id_rc(token: u64) -> u32 needs { port_guest_mem.GuestMem
 
 priv fn wh_v3_trace_classic_header(logger: u64, fields: u64, size: u32) -> u32 needs { port_guest_mem.GuestMemSys, port_wave_abi.WaveHostSys } {
     if fields == 0u64 || size < 48u32 { return WH_ERR_INVALID_PARAMETER }
+    let .Ok(hdr_size) = try port_guest_mem.probe_ld16(fields) else { return WH_ERR_NOACCESS }
+    if hdr_size < 48u16 || size < hdr_size.to_u32() { return WH_ERR_INVALID_PARAMETER }
     let a: [u64; 2] = [logger, fields]
     wh_u32(wh_call_ext_safe(WH_SLOT_NTDLL_CORE, "advapi32.dll", "TraceEvent", a) ?? WH_ERR_NOT_SUPPORTED.to_u64())
 }
@@ -723,7 +725,7 @@ priv fn wh_v3_scm_change_config2_w(
     level: u32,
     info_va: u64,
 ) -> (bool, u32) needs { port_guest_mem.GuestMemSys, port_wave_abi.WaveHostSys } {
-    let ok_u64 = provide { WaveAdvapi32AHost } {
+    let ok_u64 = provide { WaveAdvapi32AHost(sh.share()) } {
         sh.with { tbl =>
             match tbl.claim<Vec<win32_advapi32_a.Advapi32AState>>(SLOT_ADVAPI32_A, 0u64) {
                 .Claimed { lease, value } => {
@@ -754,7 +756,7 @@ priv fn wh_v3_scm_query_config2_w(
     cap: u32,
     needed_va: u64,
 ) -> (bool, u32) needs { port_guest_mem.GuestMemSys, port_wave_abi.WaveHostSys } {
-    let ok_u64 = provide { WaveAdvapi32AHost } {
+    let ok_u64 = provide { WaveAdvapi32AHost(sh.share()) } {
         sh.with { tbl =>
             match tbl.claim<Vec<win32_advapi32_a.Advapi32AState>>(SLOT_ADVAPI32_A, 0u64) {
                 .Claimed { lease, value } => {

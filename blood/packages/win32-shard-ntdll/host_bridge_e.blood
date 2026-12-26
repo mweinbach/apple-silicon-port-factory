@@ -47,10 +47,13 @@ priv fn wh_sys_store_names_reg(
     .Ok(move out)
 }
 
-priv layer WaveCrypt32CoreHost: win32_crypt32_core.Crypt32CoreHost needs {
+priv layer WaveCrypt32CoreHost(
+    move sh: std.sync.Shared<port_wave_abi.ShardPkgTable>,
+): win32_crypt32_core.Crypt32CoreHost needs {
     port_guest_mem.GuestMemSys,
     port_wave_abi.WaveHostSys,
 } {
+    defer port_wave_abi.shared_table_release(move sh)
     fn is_readable(addr: u64, len: u64) -> bool { wh_probe(addr, len, false) }
     fn is_writable(addr: u64, len: u64) -> bool { wh_probe(addr, len, true) }
     fn is_valid_callback(va: u64) -> bool { wh_is_valid_cb(va) }
@@ -120,13 +123,13 @@ priv layer WaveCrypt32CoreHost: win32_crypt32_core.Crypt32CoreHost needs {
     fn verify_signature(req: win32_crypt32_core.VerifySigRequest) -> Result<(), u32> {
         wh_v3_verify_signature(req)
     }
-    fn provider_key_kind(_h: u64, _ks: u32) -> Result<win32_crypt32_core.PublicKeyKind, u32> {
-        .Err(WH_ERR_NOT_SUPPORTED)
+    fn provider_key_kind(h: u64, ks: u32) -> Result<win32_crypt32_core.PublicKeyKind, u32> {
+        wh_w25_provider_key_kind(h, ks)
     }
     fn provider_sign_wire(
-        _h: u64, _ks: u32, _r: bool, _d: win32_crypt32_core.DigestAlg, _data: [u8],
+        h: u64, ks: u32, r: bool, d: win32_crypt32_core.DigestAlg, data: [u8],
     ) -> Result<Vec<u8>, u32> {
-        .Err(WH_ERR_NOT_SUPPORTED)
+        wh_w25_provider_sign_wire(h, ks, r, d, data)
     }
 
     fn acquire_default_rsa_aes_context() -> Result<u64, u32> {
@@ -140,10 +143,10 @@ priv layer WaveCrypt32CoreHost: win32_crypt32_core.Crypt32CoreHost needs {
         let a: [u64; 2] = [h_prov, 0u64]
         let _ = wh_call_ext_safe(WH_SLOT_CRYPT32_CORE, "advapi32.dll", "CryptReleaseContext", a)
     }
-    fn export_capi_private_key_blob(_h: u64, _ks: u32) -> Result<Vec<u8>, u32> { .Err(WH_ERR_NOT_SUPPORTED) }
+    fn export_capi_private_key_blob(h: u64, ks: u32) -> Result<Vec<u8>, u32> { wh_w25_export_capi_key(h, ks) }
     fn validate_capi_rsa_private_blob(b: [u8]) -> bool { wh_v3_validate_capi_rsa_private_blob(b) }
-    fn import_capi_private_key(_h: u64, _b: [u8], _f: u32) -> Result<(), u32> { .Err(WH_ERR_NOT_SUPPORTED) }
-    fn decrypt_cek_with_cert(_c: u64, _w: [u8]) -> Result<Vec<u8>, u32> { .Err(WH_CRYPT_E_NO_DECRYPT_CERT) }
+    fn import_capi_private_key(h: u64, b: [u8], f: u32) -> Result<(), u32> { wh_w25_import_capi_key(h, b, f) }
+    fn decrypt_cek_with_cert(c: u64, w: [u8]) -> Result<Vec<u8>, u32> { wh_w25_decrypt_cek(c, w) }
 
     fn dpapi_protect_memory(data_va: u64, len: u32, flags: u32) -> win32_crypt32_core.HostBool {
         let a: [u64; 3] = [data_va, len.to_u64(), flags.to_u64()]
@@ -178,13 +181,15 @@ priv layer WaveCrypt32CoreHost: win32_crypt32_core.Crypt32CoreHost needs {
     fn system_certificate_store_names(machine: bool) -> Result<Vec<str>, u32> {
         wh_sys_store_names_reg(machine)
     }
-    fn named_store_extra_names(_loc: u32) -> Vec<str> { [] }
-    fn named_store_enumerate_physical(_s: str, _i: u64, _l: u32, _a: u64, _cb: u64) -> Option<i32> { .None }
+    fn named_store_extra_names(loc: u32) -> Vec<str> { wh_w25_named_store_extra_names(sh, loc) }
+    fn named_store_enumerate_physical(s: str, i: u64, l: u32, a: u64, cb: u64) -> Option<i32> {
+        wh_w25_named_store_enum_physical(s, i, l, a, cb)
+    }
 
-    fn oid_encode(_c: win32_crypt32_core.OidEncodeCall) -> Option<i32> { .None }
-    fn oid_format(_c: win32_crypt32_core.OidFormatCall) -> Option<i32> { .None }
-    fn oid_label_override(_g: u32, _o: str) -> Option<str> { .None }
-    fn lookup_spki_raw_der(_v: u64) -> Option<Vec<u8>> { .None }
+    fn oid_encode(c: win32_crypt32_core.OidEncodeCall) -> Option<i32> { wh_w25_oid_encode(c) }
+    fn oid_format(c: win32_crypt32_core.OidFormatCall) -> Option<i32> { wh_w25_oid_format(c) }
+    fn oid_label_override(g: u32, o: str) -> Option<str> { wh_w25_oid_label_override(g, o) }
+    fn lookup_spki_raw_der(v: u64) -> Option<Vec<u8>> { wh_w25_lookup_spki_raw_der(v) }
 
     fn create_cert_context(encoding: u32, encoded: u64, len: u32) -> Result<u64, u32> {
         wh_cc_create_ctx("CertCreateCertificateContext", encoding, encoded, len)
@@ -239,11 +244,8 @@ priv layer WaveCrypt32CoreHost: win32_crypt32_core.Crypt32CoreHost needs {
         let (ok, err) = wh_call_ext_bool(WH_SLOT_CRYPT32_CORE, "crypt32.dll", "CertGetCertificateChain", a, WH_ERR_NOT_SUPPORTED)
         if ok { .Ok(port_guest_mem.GuestMemSys.rd_u64(sc.0)) } else { .Err(err) }
     }
-    fn duplicate_certificate_chain(_c: u64) -> Option<u64> { .None }
-    fn free_certificate_chain(chain_h: u64) {
-        let a: [u64; 1] = [chain_h]
-        let _ = wh_call_ext_safe(WH_SLOT_CRYPT32_CORE, "crypt32.dll", "CertFreeCertificateChain", a)
-    }
+    fn duplicate_certificate_chain(c: u64) -> Option<u64> { wh_w25_dup_cert_chain(c) }
+    fn free_certificate_chain(chain_h: u64) { wh_w25_free_cert_chain(chain_h) }
     fn chain_element_certs_der(c: u64) -> Option<Vec<Vec<u8>>> { wh_v3_chain_element_certs_der(c) }
     fn sign_message_cms(call: win32_crypt32_core.SignMsgCall) -> win32_crypt32_core.HostBool {
         let a: [u64; 7] = [
@@ -440,8 +442,9 @@ priv layer WaveCrypt32BHost: win32_crypt32_b.Crypt32BHost needs {
         let a: [u64; 1] = [handle]
         (wh_call_ext_safe(WH_SLOT_CRYPT32_B, "ncrypt.dll", "NCryptIsKeyHandle", a) ?? 0u64) != 0u64
     }
-    fn ncrypt_retain_key(_handle: u64) -> bool { false }
+    fn ncrypt_retain_key(handle: u64) -> bool { wh_w25_ncrypt_retain_key(handle) }
     fn ncrypt_free_object(handle: u64) -> win32_crypt32_b.HostStatus {
+        if wh_w25_ncrypt_release_extra(handle) { return wh_cb_status(true, 0u32) }
         let a: [u64; 1] = [handle]
         let st = wh_call_ext_u32(WH_SLOT_CRYPT32_B, "ncrypt.dll", "NCryptFreeObject", a, WH_ERR_NOT_SUPPORTED)
         wh_cb_status(st == 0u32, st)
@@ -735,10 +738,9 @@ priv layer WaveCrypt32BHost: win32_crypt32_b.Crypt32BHost needs {
         let (ok, err) = wh_call_ext_bool(WH_SLOT_CRYPT32_B, "crypt32.dll", "CertAddCertificateContextToStore", a, WH_ERR_NOT_SUPPORTED)
         if ok { win32_crypt32_b.HostU64.success(port_guest_mem.GuestMemSys.rd_u64(sc.0)) } else { win32_crypt32_b.HostU64.fail(err) }
     }
-    fn ext_cert_is_read_only(_ctx_va: u64) -> bool { false }
-    // `0x14` owns `CertDuplicateStore`; fail closed instead of self-reentering.
-    fn ext_store_duplicate(_store: u64) -> bool { false }
+    fn ext_store_duplicate(store: u64) -> bool { wh_w25_ext_store_duplicate(store) }
     fn ext_store_close(store: u64) {
+        if wh_w25_ext_store_release_extra(store) { return }
         let a: [u64; 2] = [store, 0u64]
         let _ = wh_call_ext_safe(WH_SLOT_CRYPT32_B, "crypt32.dll", "CertCloseStore", a)
     }
