@@ -735,7 +735,7 @@ pub fn try_dispatch_unlocked(
     a: Win64Args,
 ) -> MscoreeCoreUnlockedResult needs { port_guest_mem.GuestMemSys, MscoreeCoreHost, MscoreeCoreStateLease } {
     if export_id_from_va(DISPATCH_BASE, DISPATCH_STRIDE, va) is .Some(id) {
-        let want = id == 0u32 || id == 3u32 || id == 4u32 || id == 18u32 || id == 22u32 || id == 23u32 || id == 47u32
+        let want = id == 0u32 || id == 3u32 || id == 4u32 || id == 14u32 || id == 15u32 || id == 18u32 || id == 22u32 || id == 23u32 || id == 47u32
         if !want { return .Fallback }
         let .Some(st) = MscoreeCoreStateLease.take() else { return .StateUnavailable }
         let dead = st.destroyed
@@ -759,6 +759,16 @@ pub fn try_dispatch_unlocked(
                     .Some(.Ok(true)) => .Handled(i32_to_rax(S_FALSE))
                     .Some(.Err(hr)) => .Handled(i32_to_rax(hr))
                 }
+            }
+            14u32 => match runtime_bind_unlocked() {
+                .None => .StateUnavailable
+                .Some(.Ok(_)) => .Handled(i32_to_rax(workstation_ee_dll_register_server(a.rcx)))
+                .Some(.Err(hr)) => .Handled(i32_to_rax(hr))
+            }
+            15u32 => match runtime_bind_unlocked() {
+                .None => .StateUnavailable
+                .Some(.Ok(_)) => .Handled(i32_to_rax(workstation_ee_dll_unregister_server(a.rcx)))
+                .Some(.Err(hr)) => .Handled(i32_to_rax(hr))
             }
             18u32 => match optional_runtime_call_unlocked(false, 0u16, "GetCompileInfo") {
                 .Some(v) => .Handled(v)

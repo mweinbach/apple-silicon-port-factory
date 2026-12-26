@@ -367,6 +367,95 @@ priv fn dispatch_body_pdh_perf_ext(
     }
 }
 
+priv linear struct LeaseCtx_pdh_perf_ext {
+    sh: std.sync.Shared<port_wave_abi.ShardPkgTable>
+    meta: std.sync.Shared<LeaseMeta>
+    timeout_ns: u64
+}
+
+priv fn close_lease_ctx_pdh_perf_ext(move ctx: LeaseCtx_pdh_perf_ext) {
+    let LeaseCtx_pdh_perf_ext { sh, meta, timeout_ns: _ } = move ctx
+    let lh = meta.with { m => m.lease_h.swap(0u64, .AcqRel) }
+    if lh != 0u64 {
+        sh.with { tbl =>
+            if std.hot.try_box_into_inner<std.hot.BoxLease<Vec<win32_pdh_perf_ext.PdhPerfExtState>>>(lh) is .Some(lease) {
+                tbl.release<Vec<win32_pdh_perf_ext.PdhPerfExtState>>(SLOT_PDH_PERF_EXT, move lease, [])
+            }
+        }
+    }
+    port_wave_abi.shared_table_release(move sh)
+    std.sync.Shared.release(move meta)
+}
+
+priv layer SlotLease_pdh_perf_ext(
+    move ctx: LeaseCtx_pdh_perf_ext,
+): win32_pdh_perf_ext.PdhPerfExtStateLease needs { port_guest_mem.GuestMemSys } {
+    defer close_lease_ctx_pdh_perf_ext(move ctx)
+
+    fn take() -> Option<win32_pdh_perf_ext.PdhPerfExtState> {
+        if ctx.meta.with({ m => m.lease_h.load(.Acquire) != 0u64 }) {
+            ctx.meta.with { m => m.status.store(LEASE_STATUS_BUSY, .Release) }
+            return .None
+        }
+        ctx.sh.with { tbl =>
+            match tbl.claim<Vec<win32_pdh_perf_ext.PdhPerfExtState>>(SLOT_PDH_PERF_EXT, ctx.timeout_ns) {
+                .Claimed { lease, value } => {
+                    let ready = true
+                    if value.is_empty() {
+                        if (try win32_pdh_perf_ext.PdhPerfExtState.new()) is .Ok(fresh) { value.push(move fresh) } else { ready = false }
+                    }
+                    if !ready {
+                        tbl.release<Vec<win32_pdh_perf_ext.PdhPerfExtState>>(SLOT_PDH_PERF_EXT, move lease, move value)
+                        ctx.meta.with { m => m.status.store(LEASE_STATUS_INIT_FAILED, .Release) }
+                        .None
+                    } else if (try value.pop()) is .Ok(st) {
+                        match std.hot.try_box_new<std.hot.BoxLease<Vec<win32_pdh_perf_ext.PdhPerfExtState>>>(move lease) {
+                            .Ok(lh) => {
+                                ctx.meta.with { m =>
+                                    m.lease_h.store(lh, .Release)
+                                    m.status.store(LEASE_STATUS_OK, .Release)
+                                }
+                                .Some(move st)
+                            }
+                            .Err(ret_lease) => {
+                                value.push(move st)
+                                tbl.release<Vec<win32_pdh_perf_ext.PdhPerfExtState>>(SLOT_PDH_PERF_EXT, move ret_lease, move value)
+                                ctx.meta.with { m => m.status.store(LEASE_STATUS_INVALID, .Release) }
+                                .None
+                            }
+                        }
+                    } else {
+                        tbl.release<Vec<win32_pdh_perf_ext.PdhPerfExtState>>(SLOT_PDH_PERF_EXT, move lease, move value)
+                        ctx.meta.with { m => m.status.store(LEASE_STATUS_INVALID, .Release) }
+                        .None
+                    }
+                }
+                .Reentrant | .Contended => {
+                    ctx.meta.with { m => m.status.store(LEASE_STATUS_BUSY, .Release) }
+                    .None
+                }
+                .Invalid => {
+                    ctx.meta.with { m => m.status.store(LEASE_STATUS_INVALID, .Release) }
+                    .None
+                }
+            }
+        }
+    }
+
+    fn put(move st: win32_pdh_perf_ext.PdhPerfExtState) {
+        let lh = ctx.meta.with { m => m.lease_h.swap(0u64, .AcqRel) }
+        if lh == 0u64 { return }
+        let staged = std.sync.Mutex.new<Vec<win32_pdh_perf_ext.PdhPerfExtState>>([move st])
+        ctx.sh.with { tbl =>
+            if std.hot.try_box_into_inner<std.hot.BoxLease<Vec<win32_pdh_perf_ext.PdhPerfExtState>>>(lh) is .Some(lease) {
+                let v = staged.with { mut s => std.mem.replace(mut s, []) }
+                tbl.release<Vec<win32_pdh_perf_ext.PdhPerfExtState>>(SLOT_PDH_PERF_EXT, move lease, move v)
+            }
+        }
+        let _ = std.sync.Mutex.into_inner(move staged)
+    }
+}
+
 priv fn dispatch_pkg_pdh_perf_ext(
     sh: std.sync.Shared<port_wave_abi.ShardPkgTable>,
     req: port_wave_abi.WaveCallReq,
@@ -374,6 +463,22 @@ priv fn dispatch_pkg_pdh_perf_ext(
     port_guest_mem.GuestMemSys,
     port_wave_abi.WaveHostSys,
 } {
+    let lease_meta = new_lease_meta()
+    let lease_ctx = LeaseCtx_pdh_perf_ext { sh: sh.share(), meta: lease_meta.share(), timeout_ns: 0u64 }
+    let unlocked = provide { SlotLease_pdh_perf_ext(move lease_ctx) } {
+        try_bridge_unlocked_pdh_perf_ext(sh, req)
+    }
+    let lease_st = lease_meta.with { m => m.status.load(.Acquire) }
+    std.sync.Shared.release(move lease_meta)
+    match unlocked {
+        .Replied(reply) => return .Replied(move reply)
+        .StateUnavailable => {
+            if lease_st == LEASE_STATUS_INIT_FAILED { return .Replied(init_fault()) }
+            if lease_st == LEASE_STATUS_INVALID { return .Invalid }
+            return .Busy
+        }
+        .Fallback => {}
+    }
     sh.with { tbl =>
         match tbl.claim<Vec<win32_pdh_perf_ext.PdhPerfExtState>>(SLOT_PDH_PERF_EXT, 0u64) {
             .Claimed { lease, value } => {
@@ -403,6 +508,88 @@ priv fn dispatch_body_t3_diag_wmi_1(
     reply_opt_u64(win32_t3_diag_wmi_1.dispatch_va_with_host(mut st, req.va, a))
 }
 
+priv linear struct LeaseCtx_t3_diag_wmi_1 {
+    sh: std.sync.Shared<port_wave_abi.ShardPkgTable>
+    meta: std.sync.Shared<LeaseMeta>
+    timeout_ns: u64
+}
+
+priv fn close_lease_ctx_t3_diag_wmi_1(move ctx: LeaseCtx_t3_diag_wmi_1) {
+    let LeaseCtx_t3_diag_wmi_1 { sh, meta, timeout_ns: _ } = move ctx
+    let lh = meta.with { m => m.lease_h.swap(0u64, .AcqRel) }
+    if lh != 0u64 {
+        sh.with { tbl =>
+            if std.hot.try_box_into_inner<std.hot.BoxLease<Vec<win32_t3_diag_wmi_1.DiagWmi1State>>>(lh) is .Some(lease) {
+                tbl.release<Vec<win32_t3_diag_wmi_1.DiagWmi1State>>(SLOT_T3_DIAG_WMI_1, move lease, [])
+            }
+        }
+    }
+    port_wave_abi.shared_table_release(move sh)
+    std.sync.Shared.release(move meta)
+}
+
+priv layer SlotLease_t3_diag_wmi_1(
+    move ctx: LeaseCtx_t3_diag_wmi_1,
+): win32_t3_diag_wmi_1.DiagWmi1StateLease needs { port_guest_mem.GuestMemSys } {
+    defer close_lease_ctx_t3_diag_wmi_1(move ctx)
+
+    fn take() -> Option<win32_t3_diag_wmi_1.DiagWmi1State> {
+        if ctx.meta.with({ m => m.lease_h.load(.Acquire) != 0u64 }) {
+            ctx.meta.with { m => m.status.store(LEASE_STATUS_BUSY, .Release) }
+            return .None
+        }
+        ctx.sh.with { tbl =>
+            match tbl.claim<Vec<win32_t3_diag_wmi_1.DiagWmi1State>>(SLOT_T3_DIAG_WMI_1, ctx.timeout_ns) {
+                .Claimed { lease, value } => {
+                    if value.is_empty() { value.push(win32_t3_diag_wmi_1.DiagWmi1State.new()) }
+                    if (try value.pop()) is .Ok(st) {
+                        match std.hot.try_box_new<std.hot.BoxLease<Vec<win32_t3_diag_wmi_1.DiagWmi1State>>>(move lease) {
+                            .Ok(lh) => {
+                                ctx.meta.with { m =>
+                                    m.lease_h.store(lh, .Release)
+                                    m.status.store(LEASE_STATUS_OK, .Release)
+                                }
+                                .Some(move st)
+                            }
+                            .Err(ret_lease) => {
+                                value.push(move st)
+                                tbl.release<Vec<win32_t3_diag_wmi_1.DiagWmi1State>>(SLOT_T3_DIAG_WMI_1, move ret_lease, move value)
+                                ctx.meta.with { m => m.status.store(LEASE_STATUS_INVALID, .Release) }
+                                .None
+                            }
+                        }
+                    } else {
+                        tbl.release<Vec<win32_t3_diag_wmi_1.DiagWmi1State>>(SLOT_T3_DIAG_WMI_1, move lease, move value)
+                        ctx.meta.with { m => m.status.store(LEASE_STATUS_INVALID, .Release) }
+                        .None
+                    }
+                }
+                .Reentrant | .Contended => {
+                    ctx.meta.with { m => m.status.store(LEASE_STATUS_BUSY, .Release) }
+                    .None
+                }
+                .Invalid => {
+                    ctx.meta.with { m => m.status.store(LEASE_STATUS_INVALID, .Release) }
+                    .None
+                }
+            }
+        }
+    }
+
+    fn put(move st: win32_t3_diag_wmi_1.DiagWmi1State) {
+        let lh = ctx.meta.with { m => m.lease_h.swap(0u64, .AcqRel) }
+        if lh == 0u64 { return }
+        let staged = std.sync.Mutex.new<Vec<win32_t3_diag_wmi_1.DiagWmi1State>>([move st])
+        ctx.sh.with { tbl =>
+            if std.hot.try_box_into_inner<std.hot.BoxLease<Vec<win32_t3_diag_wmi_1.DiagWmi1State>>>(lh) is .Some(lease) {
+                let v = staged.with { mut s => std.mem.replace(mut s, []) }
+                tbl.release<Vec<win32_t3_diag_wmi_1.DiagWmi1State>>(SLOT_T3_DIAG_WMI_1, move lease, move v)
+            }
+        }
+        let _ = std.sync.Mutex.into_inner(move staged)
+    }
+}
+
 priv fn dispatch_pkg_t3_diag_wmi_1(
     sh: std.sync.Shared<port_wave_abi.ShardPkgTable>,
     req: port_wave_abi.WaveCallReq,
@@ -410,6 +597,21 @@ priv fn dispatch_pkg_t3_diag_wmi_1(
     port_guest_mem.GuestMemSys,
     port_wave_abi.WaveHostSys,
 } {
+    let lease_meta = new_lease_meta()
+    let lease_ctx = LeaseCtx_t3_diag_wmi_1 { sh: sh.share(), meta: lease_meta.share(), timeout_ns: 0u64 }
+    let unlocked = provide { SlotLease_t3_diag_wmi_1(move lease_ctx) } {
+        try_bridge_unlocked_t3_diag_wmi_1(sh, req)
+    }
+    let lease_st = lease_meta.with { m => m.status.load(.Acquire) }
+    std.sync.Shared.release(move lease_meta)
+    match unlocked {
+        .Replied(reply) => return .Replied(move reply)
+        .StateUnavailable => {
+            if lease_st == LEASE_STATUS_INVALID { return .Invalid }
+            return .Busy
+        }
+        .Fallback => {}
+    }
     sh.with { tbl =>
         match tbl.claim<Vec<win32_t3_diag_wmi_1.DiagWmi1State>>(SLOT_T3_DIAG_WMI_1, 0u64) {
             .Claimed { lease, value } => {

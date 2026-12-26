@@ -1,0 +1,64 @@
+// SPDX-License-Identifier: LGPL-2.1-or-later
+// Ported from crates/win32-rt/src/misc/wer/store58/submit627.rs (Wine 12.0-rc2;
+// Copyright the Wine project authors). See THIRD_PARTY_NOTICES.md and LICENSE-LGPL-2.1.
+
+/// Focused unit tests for `DiagWmi1StateLease` and `try_dispatch_unlocked`.
+namespace win32_t3_diag_wmi_1
+
+priv fn dw1_lt_release(move s: std.sync.Shared<std.sync.Mutex<Vec<DiagWmi1State>>>) {
+    std.sync.Shared.release_mutex(move s)
+}
+
+priv layer TestDiagWmi1Lease(
+    move slot: std.sync.Shared<std.sync.Mutex<Vec<DiagWmi1State>>>,
+): DiagWmi1StateLease {
+    defer dw1_lt_release(move slot)
+
+    fn take() -> Option<DiagWmi1State> {
+        slot.with { m => m.with { mut v => (try v.pop()).ok() } }
+    }
+
+    fn put(move st: DiagWmi1State) {
+        let staged = std.sync.Mutex.new<Vec<DiagWmi1State>>([move st])
+        slot.with { m =>
+            m.with { mut v =>
+                if staged.with({ mut s => (try s.pop()).ok() }) is .Some(item) {
+                    v.push(move item)
+                }
+            }
+        }
+        let _ = std.sync.Mutex.into_inner(move staged)
+    }
+}
+
+test "t3_diag_wmi_1_lease_fallback_unavailable_and_handled" {
+    provide { port_guest_mem.GuestMemSys, DiagWmi1Host.Unavailable } {
+        let slot = std.sync.Shared.new(std.sync.Mutex.new<Vec<DiagWmi1State>>([]))
+        let z = Win64Args.from_host_call(0u64, 0u64, 0u64, 0u64, 0u64)
+        let submit_store_va = DISPATCH_BASE + (WER_BASE_ID + 77u64) * DISPATCH_STRIDE
+        let submit_repl_va = DISPATCH_BASE + WER_REPL_BASE_OFFSET + 3u64 * DISPATCH_STRIDE
+        provide { TestDiagWmi1Lease(slot.share()) } {
+            assert try_dispatch_unlocked(DISPATCH_BASE, z) is .Fallback
+            assert try_dispatch_unlocked(submit_store_va, z) is .StateUnavailable
+            assert try_dispatch_unlocked(submit_repl_va, z) is .StateUnavailable
+        }
+        let st = DiagWmi1State.new()
+        provide { TestDiagWmi1Lease(slot.share()) } {
+            DiagWmi1StateLease.put(move st)
+            assert try_dispatch_unlocked(submit_store_va, z) is .Handled(_)
+            assert try_dispatch_unlocked(submit_repl_va, z) is .Handled(_)
+            let .Some(back) = DiagWmi1StateLease.take() else {
+                assert false
+                return
+            }
+            back.destroy()
+            DiagWmi1StateLease.put(move back)
+            assert try_dispatch_unlocked(submit_store_va, z) is .Fallback
+            assert try_dispatch_unlocked(submit_repl_va, z) is .Fallback
+        }
+        if slot.with({ m => m.with({ mut v => (try v.pop()).ok() }) }) is .Some(rem) {
+            rem.destroy()
+        }
+        std.sync.Shared.release_mutex(move slot)
+    }
+}

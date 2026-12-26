@@ -1,0 +1,66 @@
+// SPDX-License-Identifier: MIT OR Apache-2.0
+// Ported from crates/win32-rt/src/misc/pdh/dialogs.rs.
+
+/// Focused unit tests for `PdhPerfExtStateLease` and `try_dispatch_unlocked`.
+namespace win32_pdh_perf_ext
+
+priv fn pdh_lt_release(move s: std.sync.Shared<std.sync.Mutex<Vec<PdhPerfExtState>>>) {
+    std.sync.Shared.release_mutex(move s)
+}
+
+priv layer TestPdhLease(
+    move slot: std.sync.Shared<std.sync.Mutex<Vec<PdhPerfExtState>>>,
+): PdhPerfExtStateLease {
+    defer pdh_lt_release(move slot)
+
+    fn take() -> Option<PdhPerfExtState> {
+        slot.with { m => m.with { mut v => (try v.pop()).ok() } }
+    }
+
+    fn put(move st: PdhPerfExtState) {
+        let staged = std.sync.Mutex.new<Vec<PdhPerfExtState>>([move st])
+        slot.with { m =>
+            m.with { mut v =>
+                if staged.with({ mut s => (try s.pop()).ok() }) is .Some(item) {
+                    v.push(move item)
+                }
+            }
+        }
+        let _ = std.sync.Mutex.into_inner(move staged)
+    }
+}
+
+test "pdh_perf_ext_lease_fallback_unavailable_and_handled" {
+    provide { port_guest_mem.GuestMemSys, PdhPerfExtHost.Unavailable } {
+        let slot = std.sync.Shared.new(std.sync.Mutex.new<Vec<PdhPerfExtState>>([]))
+        let z = Win64Args.from_host_call(0u64, 0u64, 0u64, 0u64, 0u64)
+        let browse_va = DISPATCH_BASE + 22u64 * DISPATCH_STRIDE
+        let sel_va = DISPATCH_BASE + 130u64 * DISPATCH_STRIDE
+        let dlg_va = INTERNAL_CB_BASE + INTERNAL_CB_DIALOG_PROC.to_u64() * DISPATCH_STRIDE
+        provide { TestPdhLease(slot.share()) } {
+            assert try_dispatch_unlocked(DISPATCH_BASE, z) is .Fallback
+            assert try_dispatch_unlocked(browse_va, z) is .StateUnavailable
+            assert try_dispatch_unlocked(sel_va, z) is .StateUnavailable
+            assert try_dispatch_unlocked(dlg_va, z) is .StateUnavailable
+        }
+        let .Ok(st) = (try PdhPerfExtState.new()) else { assert false; return }
+        provide { TestPdhLease(slot.share()) } {
+            PdhPerfExtStateLease.put(move st)
+            assert try_dispatch_unlocked(browse_va, z) is .Handled(_)
+            assert try_dispatch_unlocked(sel_va, z) is .Handled(_)
+            assert try_dispatch_unlocked(dlg_va, z) is .Handled(0u64)
+            let .Some(back) = PdhPerfExtStateLease.take() else {
+                assert false
+                return
+            }
+            back.destroy()
+            PdhPerfExtStateLease.put(move back)
+            assert try_dispatch_unlocked(browse_va, z) is .Fallback
+            assert try_dispatch_unlocked(dlg_va, z) is .Fallback
+        }
+        if slot.with({ m => m.with({ mut v => (try v.pop()).ok() }) }) is .Some(rem) {
+            rem.destroy()
+        }
+        std.sync.Shared.release_mutex(move slot)
+    }
+}

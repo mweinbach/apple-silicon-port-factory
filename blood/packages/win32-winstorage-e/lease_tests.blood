@@ -38,10 +38,18 @@ test "winstorage_e_lease_fallback_unavailable_and_handled" {
         let nz = Win64Args.from_regs(0x2000u64, 0u64, 0u64, 0u64, 0u64)
         let add_va = COM_VTABLE_BASE + (VT_MRU_LIST_BASE + 4u64) * DISPATCH_STRIDE
         let find_va = COM_VTABLE_BASE + (VT_MRU_LIST_BASE + 6u64) * DISPATCH_STRIDE
+        let rem_va = COM_VTABLE_BASE + (VT_TRANSFER_SRC_BASE + 9u64) * DISPATCH_STRIDE
+        let rel_src_va = COM_VTABLE_BASE + (VT_TRANSFER_SRC_BASE + 2u64) * DISPATCH_STRIDE
+        let rel_dst_va = COM_VTABLE_BASE + (VT_TRANSFER_DST_BASE + 2u64) * DISPATCH_STRIDE
+        let create_tf_va = DISPATCH_BASE + 17u64 * DISPATCH_STRIDE
         provide { TestWseLease(slot.share()) } {
             assert try_dispatch_unlocked(DISPATCH_BASE, z) is .Fallback
             assert try_dispatch_unlocked(add_va, nz) is .StateUnavailable
             assert try_dispatch_unlocked(find_va, nz) is .StateUnavailable
+            assert try_dispatch_unlocked(rem_va, nz) is .StateUnavailable
+            assert try_dispatch_unlocked(rel_src_va, nz) is .StateUnavailable
+            assert try_dispatch_unlocked(rel_dst_va, nz) is .StateUnavailable
+            assert try_dispatch_unlocked(create_tf_va, nz) is .StateUnavailable
             assert try_dispatch_unlocked(add_va, z) is .Handled(_)
         }
         let st = WinStorageEState.new()
@@ -49,6 +57,10 @@ test "winstorage_e_lease_fallback_unavailable_and_handled" {
             WinStorageEStateLease.put(move st)
             assert try_dispatch_unlocked(add_va, nz) is .Handled(_)
             assert try_dispatch_unlocked(find_va, nz) is .Handled(_)
+            assert try_dispatch_unlocked(rem_va, nz) is .Handled(_)
+            assert try_dispatch_unlocked(rel_src_va, nz) is .Handled(0u64)
+            assert try_dispatch_unlocked(rel_dst_va, nz) is .Handled(0u64)
+            assert try_dispatch_unlocked(create_tf_va, z) is .Handled(_)
             let .Some(back) = WinStorageEStateLease.take() else {
                 assert false
                 return
@@ -56,6 +68,8 @@ test "winstorage_e_lease_fallback_unavailable_and_handled" {
             back.destroy()
             WinStorageEStateLease.put(move back)
             assert try_dispatch_unlocked(add_va, nz) is .Fallback
+            assert try_dispatch_unlocked(rem_va, nz) is .Fallback
+            assert try_dispatch_unlocked(create_tf_va, z) is .Fallback
         }
         if slot.with({ m => m.with({ mut v => (try v.pop()).ok() }) }) is .Some(rem) {
             rem.destroy()

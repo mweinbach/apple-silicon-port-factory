@@ -1,0 +1,80 @@
+// SPDX-License-Identifier: LGPL-2.1-or-later
+// Derived from crates/win32-rt/src/misc/msctf/idle439.rs (Wine 12.0-rc2;
+// Copyright the Wine project authors). See THIRD_PARTY_NOTICES.md and LICENSE-LGPL-2.1.
+
+/// Focused unit tests for `MsctfExtStateLease` and `try_dispatch_unlocked`.
+namespace win32_msctf_ext
+
+priv fn msctf_lt_release(move s: std.sync.Shared<std.sync.Mutex<Vec<MsctfExtState>>>) {
+    std.sync.Shared.release_mutex(move s)
+}
+
+priv layer TestMsctfLease(
+    move slot: std.sync.Shared<std.sync.Mutex<Vec<MsctfExtState>>>,
+): MsctfExtStateLease {
+    defer msctf_lt_release(move slot)
+
+    fn take() -> Option<MsctfExtState> {
+        slot.with { m => m.with { mut v => (try v.pop()).ok() } }
+    }
+
+    fn put(move st: MsctfExtState) {
+        let staged = std.sync.Mutex.new<Vec<MsctfExtState>>([move st])
+        slot.with { m =>
+            m.with { mut v =>
+                if staged.with({ mut s => (try s.pop()).ok() }) is .Some(item) {
+                    v.push(move item)
+                }
+            }
+        }
+        let _ = std.sync.Mutex.into_inner(move staged)
+    }
+}
+
+test "msctf_ext_lease_fallback_unavailable_and_handled" {
+    provide { port_guest_mem.GuestMemSys, MsctfExtHost.Unavailable } {
+        let slot = std.sync.Shared.new(std.sync.Mutex.new<Vec<MsctfExtState>>([]))
+        let z = Win64Args.from_regs(0u64, 0u64, 0u64, 0u64, 0u64)
+        let idle_va = DISPATCH_BASE + 4u64 * DISPATCH_STRIDE
+        let act_va = VTHUNK_BASE + VT_TM_ACTIVATE.to_u64() * DISPATCH_STRIDE
+        let deact_va = VTHUNK_BASE + VT_TM_DEACTIVATE.to_u64() * DISPATCH_STRIDE
+        let focus_va = VTHUNK_BASE + VT_TM_SET_FOCUS.to_u64() * DISPATCH_STRIDE
+        provide { TestMsctfLease(slot.share()) } {
+            assert try_dispatch_unlocked(DISPATCH_BASE, z) is .Fallback
+            assert try_dispatch_unlocked(idle_va, z) is .StateUnavailable
+            assert try_dispatch_unlocked(MARSHAL_WNDPROC_VA, z) is .StateUnavailable
+            assert try_dispatch_unlocked(act_va, z) is .StateUnavailable
+            assert try_dispatch_unlocked(deact_va, z) is .StateUnavailable
+            assert try_dispatch_unlocked(focus_va, z) is .StateUnavailable
+            assert activate_text_services_unlocked(0u32) is .None
+            assert deactivate_text_services_unlocked() is .None
+        }
+        let st = MsctfExtState.new()
+        provide { TestMsctfLease(slot.share()) } {
+            MsctfExtStateLease.put(move st)
+            assert try_dispatch_unlocked(idle_va, z) is .Handled(_)
+            assert try_dispatch_unlocked(MARSHAL_WNDPROC_VA, z) is .Handled(0u64)
+            assert try_dispatch_unlocked(act_va, z) is .Handled(_)
+            assert try_dispatch_unlocked(deact_va, z) is .Handled(_)
+            assert try_dispatch_unlocked(focus_va, z) is .Handled(_)
+            assert deactivate_text_services_unlocked() == .Some(E_UNEXPECTED)
+            assert activate_text_services_unlocked(0u32) == .Some(S_OK)
+            assert deactivate_text_services_unlocked() == .Some(S_OK)
+            assert deactivate_text_services_unlocked() == .Some(E_UNEXPECTED)
+            let .Some(back) = MsctfExtStateLease.take() else {
+                assert false
+                return
+            }
+            back.destroy()
+            MsctfExtStateLease.put(move back)
+            assert try_dispatch_unlocked(idle_va, z) is .Fallback
+            assert try_dispatch_unlocked(MARSHAL_WNDPROC_VA, z) is .Fallback
+            assert try_dispatch_unlocked(act_va, z) is .Fallback
+            assert activate_text_services_unlocked(0u32) == .Some(E_OUTOFMEMORY)
+        }
+        if slot.with({ m => m.with({ mut v => (try v.pop()).ok() }) }) is .Some(rem) {
+            rem.destroy()
+        }
+        std.sync.Shared.release_mutex(move slot)
+    }
+}

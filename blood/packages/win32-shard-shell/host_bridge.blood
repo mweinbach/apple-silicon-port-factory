@@ -193,6 +193,27 @@ priv fn bridge_shdocvw_core(
     }
 }
 
+priv fn try_bridge_unlocked_shdocvw_ext(
+    sh: std.sync.Shared<port_wave_abi.ShardPkgTable>,
+    req: port_wave_abi.WaveCallReq,
+) -> UnlockedDispatchOutcome needs {
+    port_guest_mem.GuestMemSys,
+    port_wave_abi.WaveHostSys,
+    win32_shdocvw_ext.ShdocvwExtStateLease,
+} {
+    let a = win32_shdocvw_ext.Win64Args.from_host_call(req.rcx, req.rdx, req.r8, req.r9, req.rsp)
+    let res = provide { WaveShdocvwCoreHost } {
+        provide { WaveShdocvwExtHost(sh.share()) } {
+            win32_shdocvw_ext.try_dispatch_unlocked(req.va, a)
+        }
+    }
+    match res {
+        .Handled(v) => .Replied(port_wave_abi.WaveCallReply.continue_rax(v))
+        .StateUnavailable => .StateUnavailable
+        .Fallback => .Fallback
+    }
+}
+
 priv fn bridge_shdocvw_ext(
     _sh: std.sync.Shared<port_wave_abi.ShardPkgTable>,
     mut st: win32_shdocvw_ext.ShdocvwExtState,

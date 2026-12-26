@@ -34,17 +34,20 @@ test "shcore_ext_lease_dispatch_and_relinquish_phase" {
         let box = std.sync.Shared.new_mutex(Option<ShcoreExtState>.Some(move st))
         let zero = Win64Args.from_host_call(0u64, 0u64, 0u64, 0u64, 0u64)
         let rel_va = DISPATCH_BASE + (COM_VTABLE_BASE_INDEX + 218u64) * DISPATCH_STRIDE
+        let ph_va = DISPATCH_BASE + 72u64 * DISPATCH_STRIDE
         let rel_args = Win64Args.from_host_call(fake_this, 0u64, 0u64, 0u64, 0u64)
         provide { TestShcoreLease(box.share()) } {
             assert try_dispatch_unlocked(DISPATCH_BASE, zero) is .Fallback
             let .Some(held) = ShcoreExtStateLease.take() else { assert false; return }
             assert try_dispatch_unlocked(rel_va, rel_args) is .StateUnavailable
+            assert try_dispatch_unlocked(ph_va, zero) is .StateUnavailable
             ShcoreExtStateLease.put(move held)
             match try_dispatch_unlocked(rel_va, rel_args) {
                 .Handled(v) => assert low_u32(v).cast_signed() == HRESULT_ERROR_INVALID_STATE
                 _ => assert false
             }
             assert try_dispatch_unlocked(DISPATCH_BASE + 71u64 * DISPATCH_STRIDE, zero) is .Handled(_)
+            assert try_dispatch_unlocked(ph_va, zero) is .Handled(_)
             assert try_dispatch_unlocked(DISPATCH_BASE + (COM_VTABLE_BASE_INDEX + 135u64) * DISPATCH_STRIDE, zero) is .Handled(_)
             assert try_dispatch_unlocked(DISPATCH_BASE + (COM_VTABLE_BASE_INDEX + 136u64) * DISPATCH_STRIDE, zero) is .Handled(_)
             assert try_dispatch_unlocked(DISPATCH_BASE + (COM_VTABLE_BASE_INDEX + 159u64) * DISPATCH_STRIDE, zero) is .Handled(_)

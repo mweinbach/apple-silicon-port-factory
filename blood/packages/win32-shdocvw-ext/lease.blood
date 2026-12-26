@@ -1,0 +1,529 @@
+// SPDX-License-Identifier: LGPL-2.1-or-later
+// Derived from crates/win32-rt/src/misc/shdocvw/splash438.rs (LGPL-2.1-or-later).
+// Copyright 2001-2025 the Wine project authors.
+// See THIRD_PARTY_NOTICES.md and LICENSE-LGPL-2.1.
+
+/// Ownership-transfer lease service and unlocked re-entrant dispatchers for
+/// `win32_shdocvw_ext` (slot `0x7D`), releasing `ShdocvwExtState` across
+/// `ISplashScreen::{Show,Dismiss}` and `CIESplashScreen::s_WndProc`
+/// (`CB_SLOT_SPLASH_WNDPROC`, `zero_splash438`).
+namespace win32_shdocvw_ext
+
+/// Ownership-transfer lease over `ShdocvwExtState` (matches
+/// `gen_win32_shards.py` `"lease_service": true` contract).
+pub service ShdocvwExtStateLease {
+    fn take() -> Option<ShdocvwExtState>
+    fn put(move st: ShdocvwExtState)
+}
+
+/// Outcome of `try_dispatch_unlocked`.
+@derive(Copy)
+pub enum ShdocvwExtUnlockedResult {
+    Handled(u64)
+    StateUnavailable
+    Fallback
+}
+
+priv fn shd_gdi_dec_u(id: u64) needs { ShdocvwExtHost, ShdocvwExtStateLease } {
+    if id == 0u64 { return }
+    let drop_g: Option<SplashGdi> = .None
+    if ShdocvwExtStateLease.take() is .Some(st) {
+        if st.splash_gdi.remove(id) is .Some(g) {
+            if g.refs <= 1u32 {
+                drop_g = .Some(g)
+            } else {
+                let next = g
+                next.refs = next.refs - 1u32
+                st.splash_gdi.insert(id, next)
+            }
+        }
+        ShdocvwExtStateLease.put(move st)
+    }
+    if drop_g is .Some(g) { release_splash_gdi_raw(g) }
+}
+
+priv fn shd_finalize_if_dead_u(id: u64) needs {
+    port_guest_mem.GuestMemSys, ShdocvwExtHost, ShdocvwExtStateLease
+} {
+    let gdi_id = 0u64
+    let need_unlock = false
+    if ShdocvwExtStateLease.take() is .Some(st) {
+        if st.splash_data.remove(id) is .Some(sd) {
+            if !sd.com_alive && sd.pins == 0u32 {
+                gdi_id = sd.gdi_id
+                need_unlock = sd.com_module_locked
+                heap_free(mut st, sd.base)
+            } else {
+                st.splash_data.insert(id, sd)
+            }
+        }
+        ShdocvwExtStateLease.put(move st)
+    }
+    shd_gdi_dec_u(gdi_id)
+    if need_unlock { ShdocvwExtHost.unlock_module() }
+}
+
+priv fn shd_unpin_u(id: u64) needs {
+    port_guest_mem.GuestMemSys, ShdocvwExtHost, ShdocvwExtStateLease
+} {
+    let check = false
+    if ShdocvwExtStateLease.take() is .Some(st) {
+        if st.splash_data.remove(id) is .Some(sd) {
+            let next = sd
+            if next.pins > 0u32 { next.pins = next.pins - 1u32 }
+            st.splash_data.insert(id, next)
+            check = true
+        }
+        ShdocvwExtStateLease.put(move st)
+    }
+    if check { shd_finalize_if_dead_u(id) }
+}
+
+priv fn shd_is_live_u(hwnd: u64, token: u64) -> bool needs { ShdocvwExtHost, ShdocvwExtStateLease } {
+    if hwnd == 0u64 || token == 0u64 { return false }
+    let matches = false
+    if ShdocvwExtStateLease.take() is .Some(st) {
+        if st.splash_live.get_cloned(hwnd) is .Some(rec) {
+            matches = rec.token == token
+        }
+        ShdocvwExtStateLease.put(move st)
+    }
+    matches && ShdocvwExtHost.is_window(hwnd)
+}
+
+priv fn shd_fail_unexpected_u(output: OutputSpan) -> i32 needs {
+    port_guest_mem.GuestMemSys, ShdocvwExtHost, ShdocvwExtStateLease
+} {
+    let .Some(st) = ShdocvwExtStateLease.take() else { return E_POINTER }
+    let hr = splash_fail_unexpected(st, output)
+    ShdocvwExtStateLease.put(move st)
+    hr
+}
+
+priv fn shd_handle_create_u(hwnd: u64, lparam: u64) -> u64 needs {
+    port_guest_mem.GuestMemSys, ShdocvwExtHost, ShdocvwExtStateLease
+} {
+    let neg1 = (-1i64).cast_unsigned()
+    if hwnd == 0u64 || lparam == 0u64 { return neg1 }
+    let .Some(raw_tok) = guest_read_bytes(lparam, 8u64) else { return neg1 }
+    let token = read_u64_le_vec(raw_tok, 0u64)
+    if token == 0u64 { return neg1 }
+    let tid = ShdocvwExtHost.current_tid()
+
+    let pending_sid = 0u64
+    let pending_gdi_id = 0u64
+    let gdi = SplashGdi {}
+    let already = false
+    let ok = false
+    if ShdocvwExtStateLease.take() is .Some(st) {
+        if st.splash_live.contains(hwnd) {
+            already = true
+        } else if st.splash_pending.get_cloned(token) is .Some(pending) {
+            if pending.owner_tid == tid {
+                let _ = st.splash_pending.remove(token)
+                st.splash_live.insert(hwnd, SplashWindowRecord {
+                    token
+                    state_id: pending.state_id
+                    attached: true
+                    window_module_locked: true
+                })
+                st.splash_active = .Some(.Active { hwnd, token })
+                pending_sid = pending.state_id
+                pending_gdi_id = pending.gdi_id
+                gdi = st.splash_gdi.get_cloned(pending.gdi_id) ?? SplashGdi {}
+                ok = true
+            }
+        }
+        ShdocvwExtStateLease.put(move st)
+    }
+    if already { return 0u64 }
+    if !ok { return neg1 }
+
+    ShdocvwExtHost.lock_module()
+    let _ = ShdocvwExtHost.set_window_long_ptr_w(hwnd, 0i32, token.cast_signed())
+    let ex_style = ShdocvwExtHost.get_window_long_w(hwnd, GWL_EXSTYLE).cast_unsigned()
+    if (ex_style & WS_EX_LAYOUTRTL) != 0u32 {
+        let _ = ShdocvwExtHost.set_window_long_w(hwnd, GWL_EXSTYLE, (ex_style & (std.u32.MAX ^ WS_EX_LAYOUTRTL)).cast_signed())
+    }
+    let (bm_w, bm_h) = match ShdocvwExtHost.get_object_bytes(gdi.hbmp, 32u64) {
+        .Some(bm) => {
+            if bm.len() == 32u64 { (read_i32_le_vec(bm, 4u64), read_i32_le_vec(bm, 8u64)) }
+            else { (gdi.width, gdi.height) }
+        }
+        .None => (gdi.width, gdi.height)
+    }
+    let style = ShdocvwExtHost.get_window_long_w(hwnd, GWL_STYLE).cast_unsigned()
+    let _ = ShdocvwExtHost.set_window_long_w(hwnd, GWL_STYLE, (style & SPLASH_STRIP_STYLE_MASK).cast_signed())
+    let cx_screen = ShdocvwExtHost.get_system_metrics(SM_CXSCREEN)
+    let cy_screen = ShdocvwExtHost.get_system_metrics(SM_CYSCREEN)
+    let x = sat_sub_i32(cx_screen, bm_w) / 2i32
+    let y = sat_sub_i32(cy_screen, bm_h) / 2i32
+    let _ = ShdocvwExtHost.set_window_pos(hwnd, 0u64, x, y, bm_w, bm_h, 0u32)
+    let _ = ShdocvwExtHost.set_timer(hwnd, SPLASH_TIMER_ID, SPLASH_INITIAL_TIMEOUT_MS)
+    shd_gdi_dec_u(pending_gdi_id)
+    shd_unpin_u(pending_sid)
+    0u64
+}
+
+priv fn shd_handle_ncdestroy_u(hwnd: u64) -> u64 needs { ShdocvwExtHost, ShdocvwExtStateLease } {
+    let destroying = match ShdocvwExtHost.window_snap(hwnd) {
+        .Some(w) => w.destroying
+        .None => false
+    }
+    if !destroying { return 0u64 }
+    let removed = false
+    let need_unlock = false
+    if ShdocvwExtStateLease.take() is .Some(st) {
+        if st.splash_live.remove(hwnd) is .Some(rec) {
+            removed = true
+            need_unlock = rec.window_module_locked
+            clear_active_splash_if_token(mut st, rec.token)
+            if st.splash_data.remove(rec.state_id) is .Some(sd) {
+                let next = sd
+                if next.window_token == rec.token {
+                    next.hwnd = 0u64
+                    next.window_token = 0u64
+                }
+                st.splash_data.insert(rec.state_id, next)
+            }
+        }
+        ShdocvwExtStateLease.put(move st)
+    }
+    if removed {
+        let _ = ShdocvwExtHost.kill_timer(hwnd, SPLASH_TIMER_ID)
+        let _ = ShdocvwExtHost.set_window_long_ptr_w(hwnd, 0i32, 0i64)
+        if need_unlock { ShdocvwExtHost.unlock_module() }
+    }
+    0u64
+}
+
+priv fn shd_is_attached_u(hwnd: u64) -> bool needs { ShdocvwExtHost, ShdocvwExtStateLease } {
+    if hwnd == 0u64 { return false }
+    let slot0 = ShdocvwExtHost.get_window_long_ptr_w(hwnd, 0i32).cast_unsigned()
+    if slot0 == 0u64 { return false }
+    let .Some(st) = ShdocvwExtStateLease.take() else { return false }
+    let ok = match st.splash_live.get_cloned(hwnd) {
+        .Some(rec) => rec.attached && rec.token == slot0
+        .None => false
+    }
+    ShdocvwExtStateLease.put(move st)
+    ok
+}
+
+priv fn shd_splash_wnd_proc_u(hwnd: u64, msg: u32, wp: u64, lp: u64) -> ShdocvwExtUnlockedResult needs {
+    port_guest_mem.GuestMemSys, ShdocvwExtHost, ShdocvwExtStateLease
+} {
+    let .Some(st0) = ShdocvwExtStateLease.take() else { return .StateUnavailable }
+    let dead = st0.destroyed
+    ShdocvwExtStateLease.put(move st0)
+    if dead { return .Fallback }
+    match msg {
+        WM_CREATE => .Handled(shd_handle_create_u(hwnd, lp))
+        WM_ERASEBKGND => {
+            if wp != 0u64 {
+                let gid_opt: Option<(u64, u64)> = .None
+                if ShdocvwExtStateLease.take() is .Some(st) {
+                    if lookup_attached_gdi(mut st, hwnd) is .Some(gid) {
+                        let gdi = st.splash_gdi.get_cloned(gid) ?? SplashGdi {}
+                        gid_opt = .Some((gid, gdi.hdc_mem))
+                    }
+                    ShdocvwExtStateLease.put(move st)
+                }
+                if gid_opt is .Some((gid, hdc_mem)) {
+                    let drawn = match ShdocvwExtHost.get_client_rect(hwnd) {
+                        .Some(rc) => {
+                            if rc.right > 0i32 && rc.bottom > 0i32 {
+                                let _ = ShdocvwExtHost.bit_blt(wp, 0i32, 0i32, rc.right, rc.bottom, hdc_mem, 0i32, 0i32, SRCCOPY)
+                                true
+                            } else {
+                                false
+                            }
+                        }
+                        .None => false
+                    }
+                    shd_gdi_dec_u(gid)
+                    if drawn { return .Handled(1u64) }
+                }
+            }
+            .Handled(ShdocvwExtHost.def_window_proc_w(hwnd, msg, wp, lp))
+        }
+        WM_ACTIVATE => {
+            if wp == WA_INACTIVE && hwnd != 0u64 && shd_is_attached_u(hwnd) {
+                let _ = ShdocvwExtHost.kill_timer(hwnd, SPLASH_TIMER_ID)
+                let _ = ShdocvwExtHost.set_timer(hwnd, SPLASH_TIMER_ID, SPLASH_INACTIVE_TIMEOUT_MS)
+                return .Handled(0u64)
+            }
+            .Handled(ShdocvwExtHost.def_window_proc_w(hwnd, msg, wp, lp))
+        }
+        WM_TIMER => {
+            if wp == SPLASH_TIMER_ID && shd_is_attached_u(hwnd) {
+                let _ = ShdocvwExtHost.kill_timer(hwnd, SPLASH_TIMER_ID)
+                let _ = ShdocvwExtHost.post_message_w(hwnd, WM_CLOSE, 0u64, 0u64)
+                return .Handled(0u64)
+            }
+            .Handled(ShdocvwExtHost.def_window_proc_w(hwnd, msg, wp, lp))
+        }
+        WM_USER => {
+            let detached = false
+            if ShdocvwExtStateLease.take() is .Some(st) {
+                detached = detach_splash_window(mut st, hwnd)
+                ShdocvwExtStateLease.put(move st)
+            }
+            if detached {
+                let _ = ShdocvwExtHost.kill_timer(hwnd, SPLASH_TIMER_ID)
+                let _ = ShdocvwExtHost.show_window(hwnd, SW_HIDE)
+                let _ = ShdocvwExtHost.set_window_long_ptr_w(hwnd, 0i32, 0i64)
+                return .Handled(0u64)
+            }
+            .Handled(ShdocvwExtHost.def_window_proc_w(hwnd, msg, wp, lp))
+        }
+        WM_NCDESTROY => .Handled(shd_handle_ncdestroy_u(hwnd))
+        _ => .Handled(ShdocvwExtHost.def_window_proc_w(hwnd, msg, wp, lp))
+    }
+}
+
+priv fn shd_splash_show_u(
+    this_va: u64,
+    hinstance: u64,
+    i_res_id: u32,
+    i_res_id_256: u32,
+    phwnd_va: u64,
+) -> ShdocvwExtUnlockedResult needs { port_guest_mem.GuestMemSys, ShdocvwExtHost, ShdocvwExtStateLease } {
+    let .Some(st0) = ShdocvwExtStateLease.take() else { return .StateUnavailable }
+    if st0.destroyed {
+        ShdocvwExtStateLease.put(move st0)
+        return .Fallback
+    }
+    let .Some(sid) = splash_pin(mut st0, this_va) else {
+        ShdocvwExtStateLease.put(move st0)
+        return .Handled(i32_to_rax(E_INVALIDARG))
+    }
+    if phwnd_va == 0u64 {
+        ShdocvwExtStateLease.put(move st0)
+        shd_unpin_u(sid)
+        return .Handled(i32_to_rax(E_INVALIDARG))
+    }
+    let .Some(output) = output_span_capture_splash(st0, phwnd_va, 8u64) else {
+        ShdocvwExtStateLease.put(move st0)
+        shd_unpin_u(sid)
+        return .Handled(i32_to_rax(E_POINTER))
+    }
+    let active = active_splash_is_live(mut st0)
+    ShdocvwExtStateLease.put(move st0)
+    if active {
+        shd_unpin_u(sid)
+        return .Handled(i32_to_rax(S_OK))
+    }
+    if hinstance == 0u64
+        || (ShdocvwExtHost.which_platform() == PLATFORM_INTEGRATED && is_shdocvw_module(hinstance))
+        || ShdocvwExtHost.sh_restricted2_w(REST_NOSPLASH, 0u64, 0u32) != 0u32
+    {
+        let hr = shd_fail_unexpected_u(output)
+        shd_unpin_u(sid)
+        return .Handled(i32_to_rax(hr))
+    }
+    let color_res = ShdocvwExtHost.sh_get_cur_color_res()
+    let selected_id = if color_res > 8u32 { i_res_id } else { i_res_id_256 }
+    if selected_id == 0u32 || selected_id > 0xFFFFu32 {
+        let hr = shd_fail_unexpected_u(output)
+        shd_unpin_u(sid)
+        return .Handled(i32_to_rax(hr))
+    }
+    let class_ok = false
+    if ShdocvwExtStateLease.take() is .Some(st) {
+        class_ok = ensure_splash_class(mut st)
+        ShdocvwExtStateLease.put(move st)
+    }
+    if !class_ok {
+        let hr = shd_fail_unexpected_u(output)
+        shd_unpin_u(sid)
+        return .Handled(i32_to_rax(hr))
+    }
+    let gdi_opt: Option<u64> = .None
+    if ShdocvwExtStateLease.take() is .Some(st) {
+        gdi_opt = load_splash_bitmap(mut st, hinstance, selected_id.to_u16())
+        ShdocvwExtStateLease.put(move st)
+    }
+    let .Some(gdi_id) = gdi_opt else {
+        let hr = shd_fail_unexpected_u(output)
+        shd_unpin_u(sid)
+        return .Handled(i32_to_rax(hr))
+    }
+    let owner_tid = ShdocvwExtHost.current_tid()
+    let token = 0u64
+    let prev_gdi = 0u64
+    let race_active = false
+    if ShdocvwExtStateLease.take() is .Some(st) {
+        if st.splash_active.is_some() {
+            race_active = true
+        } else {
+            token = alloc_opaque_token(mut st)
+            st.splash_active = .Some(.Creating(token))
+            if st.splash_data.remove(sid) is .Some(sd) {
+                prev_gdi = sd.gdi_id
+                let next = sd
+                next.gdi_id = splash_gdi_inc(mut st, gdi_id)
+                st.splash_data.insert(sid, next)
+            }
+            let _ = splash_pin_by_id(mut st, sid)
+            st.splash_pending.insert(token, SplashPendingCreate {
+                owner_tid
+                state_id: sid
+                gdi_id: splash_gdi_inc(mut st, gdi_id)
+            })
+        }
+        ShdocvwExtStateLease.put(move st)
+    } else {
+        shd_gdi_dec_u(gdi_id)
+        shd_unpin_u(sid)
+        return .StateUnavailable
+    }
+    if race_active {
+        shd_gdi_dec_u(gdi_id)
+        shd_unpin_u(sid)
+        return .Handled(i32_to_rax(S_OK))
+    }
+    shd_gdi_dec_u(prev_gdi)
+
+    let hwnd = ShdocvwExtHost.create_window_ex_w(CreateWindowArgs {
+        ex_style: WS_EX_TOOLWINDOW
+        class_name: SPLASH_CLASS_NAME
+        title: ""
+        style: WS_CLIPCHILDREN
+        x: CW_USEDEFAULT
+        y: CW_USEDEFAULT
+        width: CW_USEDEFAULT
+        height: CW_USEDEFAULT
+        parent: 0u64
+        menu_or_id: 0u64
+        instance: 0u64
+        param: token
+    })
+
+    let leftover_opt: Option<(u64, u64)> = .None
+    if ShdocvwExtStateLease.take() is .Some(st) {
+        if st.splash_pending.remove(token) is .Some(leftover) {
+            leftover_opt = .Some((leftover.gdi_id, leftover.state_id))
+        }
+        ShdocvwExtStateLease.put(move st)
+    }
+    if leftover_opt is .Some((lg, ls)) {
+        shd_gdi_dec_u(lg)
+        shd_unpin_u(ls)
+    }
+    if hwnd == 0u64 {
+        let rollback_gdi = 0u64
+        if ShdocvwExtStateLease.take() is .Some(st) {
+            clear_active_splash_if_token(mut st, token)
+            if st.splash_data.remove(sid) is .Some(sd) {
+                let next = sd
+                if next.gdi_id == gdi_id {
+                    rollback_gdi = next.gdi_id
+                    next.gdi_id = 0u64
+                }
+                st.splash_data.insert(sid, next)
+            }
+            ShdocvwExtStateLease.put(move st)
+        }
+        shd_gdi_dec_u(rollback_gdi)
+        shd_gdi_dec_u(gdi_id)
+        let hr = shd_fail_unexpected_u(output)
+        shd_unpin_u(sid)
+        return .Handled(i32_to_rax(hr))
+    }
+    shd_gdi_dec_u(gdi_id)
+
+    if shd_is_live_u(hwnd, token) {
+        if ShdocvwExtStateLease.take() is .Some(st) {
+            if st.splash_data.remove(sid) is .Some(sd) {
+                let next = sd
+                next.hwnd = hwnd
+                next.window_token = token
+                st.splash_data.insert(sid, next)
+            }
+            ShdocvwExtStateLease.put(move st)
+        }
+    } else {
+        if ShdocvwExtStateLease.take() is .Some(st) {
+            clear_active_splash_if_token(mut st, token)
+            ShdocvwExtStateLease.put(move st)
+        }
+        let hr = shd_fail_unexpected_u(output)
+        shd_unpin_u(sid)
+        return .Handled(i32_to_rax(hr))
+    }
+
+    let _ = ShdocvwExtHost.show_window(hwnd, SW_SHOWNORMAL)
+    if shd_is_live_u(hwnd, token) {
+        let _ = ShdocvwExtHost.update_window(hwnd)
+    }
+
+    let ok_live = false
+    if ShdocvwExtStateLease.take() is .Some(st) {
+        let same_obj = match splash_header_valid(st, this_va) {
+            .Some(h) => h.id == sid
+            .None => false
+        }
+        ok_live = is_live_splash_window(st, hwnd, token)
+            && same_obj
+            && valid_out_splash(st, output.addr, output.len)
+            && output_span_still_valid(output)
+        if ok_live { wr_u64_raw(output.addr, hwnd) }
+        ShdocvwExtStateLease.put(move st)
+    }
+    if !ok_live {
+        if shd_is_live_u(hwnd, token) { let _ = ShdocvwExtHost.destroy_window(hwnd) }
+        shd_unpin_u(sid)
+        return .Handled(i32_to_rax(E_POINTER))
+    }
+    shd_unpin_u(sid)
+    .Handled(i32_to_rax(S_OK))
+}
+
+priv fn shd_splash_dismiss_u(this_va: u64) -> ShdocvwExtUnlockedResult needs {
+    port_guest_mem.GuestMemSys, ShdocvwExtHost, ShdocvwExtStateLease
+} {
+    let .Some(st0) = ShdocvwExtStateLease.take() else { return .StateUnavailable }
+    if st0.destroyed {
+        ShdocvwExtStateLease.put(move st0)
+        return .Fallback
+    }
+    let .Some(sid) = splash_pin(mut st0, this_va) else {
+        ShdocvwExtStateLease.put(move st0)
+        return .Handled(i32_to_rax(E_INVALIDARG))
+    }
+    let (hwnd, token) = match st0.splash_data.get_cloned(sid) {
+        .Some(sd) => (sd.hwnd, sd.window_token)
+        .None => (0u64, 0u64)
+    }
+    ShdocvwExtStateLease.put(move st0)
+    if hwnd != 0u64 && shd_is_live_u(hwnd, token) {
+        let _ = ShdocvwExtHost.send_message_w(hwnd, WM_USER, 0u64, 0u64)
+        if shd_is_live_u(hwnd, token) {
+            let _ = ShdocvwExtHost.post_message_w(hwnd, WM_CLOSE, 0u64, 0u64)
+        }
+    }
+    shd_unpin_u(sid)
+    .Handled(i32_to_rax(S_OK))
+}
+
+/// Dispatch `ISplashScreen::{Show,Dismiss}` and `CB_SLOT_SPLASH_WNDPROC`
+/// without holding `ShdocvwExtState` across synchronous window-message dispatch.
+pub fn try_dispatch_unlocked(
+    va: u64,
+    a: Win64Args,
+) -> ShdocvwExtUnlockedResult needs { port_guest_mem.GuestMemSys, ShdocvwExtHost, ShdocvwExtStateLease } {
+    if splash_slot_from_va_at(DISPATCH_BASE, DISPATCH_STRIDE, va) is .Some(slot) {
+        if slot == 3u32 {
+            return shd_splash_show_u(a.rcx, a.rdx, low_u32(a.r8), low_u32(a.r9), a.arg(4u64))
+        }
+        if slot == 4u32 {
+            return shd_splash_dismiss_u(a.rcx)
+        }
+        return .Fallback
+    }
+    if internal_cb_slot_from_va_at(DISPATCH_BASE, DISPATCH_STRIDE, va) == .Some(CB_SLOT_SPLASH_WNDPROC) {
+        return shd_splash_wnd_proc_u(a.rcx, a.u32(1u64), a.r8, a.r9)
+    }
+    .Fallback
+}

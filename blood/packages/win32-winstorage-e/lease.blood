@@ -305,14 +305,402 @@ priv fn mru_add_or_find_unlocked(
     .Handled(hresult_to_rax(S_OK))
 }
 
-/// Dispatch `IMruDataList{,2}::{AddData,FindData}` without holding the
-/// `WinStorageEState` slot lease across comparator callbacks.
+priv fn invoke_com_hr_unlocked(
+    obj_va: u64,
+    slot: u64,
+    extra: [u64],
+) -> Result<i32, i32> needs { port_guest_mem.GuestMemSys, WinStorageEHost, WinStorageEStateLease } {
+    let fn_va = match validate_com_method(obj_va, slot) {
+        .Ok(t) => t
+        .Err(hr) => return .Err(hr)
+    }
+    let all: Vec<u64> = Vec.with_capacity(1u64 + extra.len())
+    all.push(obj_va)
+    for v in extra { all.push(v) }
+    match invoke_target_unlocked(fn_va, all.view_of()) {
+        .Some(v) => .Ok(low_u32(v).cast_signed())
+        .None => .Err(E_POINTER)
+    }
+}
+
+priv fn wse_alloc_zero_u(bytes: u64) -> u64 needs { port_guest_mem.GuestMemSys, WinStorageEStateLease } {
+    let .Some(st) = WinStorageEStateLease.take() else { return 0u64 }
+    let p = priv_alloc_zero(mut st, bytes)
+    WinStorageEStateLease.put(move st)
+    p
+}
+
+priv fn wse_free_u(va: u64) needs { port_guest_mem.GuestMemSys, WinStorageEStateLease } {
+    if va == 0u64 { return }
+    if WinStorageEStateLease.take() is .Some(st) {
+        priv_free(mut st, va)
+        WinStorageEStateLease.put(move st)
+    }
+}
+
+priv fn wse_task_extent_u(ptr: u64) -> Option<u64> needs { WinStorageEHost, WinStorageEStateLease } {
+    if ptr == 0u64 { return .None }
+    let .Some(st) = WinStorageEStateLease.take() else { return .None }
+    let local = st.task_ptrs.lookup(ptr)
+    WinStorageEStateLease.put(move st)
+    if local.is_some() { return local }
+    WinStorageEHost.co_task_mem_extent(ptr)
+}
+
+priv fn wse_task_free_u(ptr: u64) needs { port_guest_mem.GuestMemSys, WinStorageEHost, WinStorageEStateLease } {
+    if ptr == 0u64 { return }
+    let handled = false
+    if WinStorageEStateLease.take() is .Some(st) {
+        if st.task_ptrs.remove(ptr).is_some() {
+            priv_free(mut st, ptr)
+            handled = true
+        }
+        WinStorageEStateLease.put(move st)
+    }
+    if !handled {
+        let _ = WinStorageEHost.co_task_mem_free(ptr)
+    }
+}
+
+priv fn transfer_release_folder_ptr_unlocked(ptr: u64) needs {
+    port_guest_mem.GuestMemSys, WinStorageEHost, WinStorageEStateLease
+} {
+    if ptr == 0u64 { return }
+    let .Some(st) = WinStorageEStateLease.take() else { return }
+    let entered = transfer_cb_enter(mut st, TRANSFER_MAX_REL_DEPTH)
+    WinStorageEStateLease.put(move st)
+    if !entered { return }
+    com_release_quiet_unlocked(ptr)
+    if WinStorageEStateLease.take() is .Some(st2) {
+        transfer_cb_leave(mut st2)
+        WinStorageEStateLease.put(move st2)
+    }
+}
+
+priv fn transfer_unpin_unlocked(idx: u64) needs {
+    port_guest_mem.GuestMemSys, WinStorageEHost, WinStorageEStateLease
+} {
+    let .Some(st) = WinStorageEStateLease.take() else { return }
+    if st.destroyed || idx >= st.transfers.len() {
+        WinStorageEStateLease.put(move st)
+        return
+    }
+    st.transfers[idx].pins = sat_sub32(st.transfers[idx].pins, 1u32)
+    let folder = 0u64
+    if st.transfers[idx].retired && st.transfers[idx].pins == 0u32 && st.transfers[idx].alive {
+        st.transfers[idx].alive = false
+        let base = st.transfers[idx].base_va
+        folder = st.transfers[idx].folder_item_va
+        st.transfers[idx].base_va = 0u64
+        st.transfers[idx].folder_item_va = 0u64
+        free_com_header(mut st, base)
+    }
+    WinStorageEStateLease.put(move st)
+    if folder != 0u64 { transfer_release_folder_ptr_unlocked(folder) }
+}
+
+priv fn transfer_release_base_unlocked(base: u64) -> WinStorageEUnlockedResult needs {
+    port_guest_mem.GuestMemSys, WinStorageEHost, WinStorageEStateLease
+} {
+    let .Some(st) = WinStorageEStateLease.take() else { return .StateUnavailable }
+    if st.destroyed {
+        WinStorageEStateLease.put(move st)
+        return .Fallback
+    }
+    let .Some(idx) = st.transfer_by_va.lookup(base) else {
+        WinStorageEStateLease.put(move st)
+        return .Handled(0u64)
+    }
+    if !st.transfers[idx].alive || st.transfers[idx].retired || st.transfers[idx].refs == 0u32 {
+        WinStorageEStateLease.put(move st)
+        return .Handled(0u64)
+    }
+    if st.transfers[idx].refs > 1u32 {
+        st.transfers[idx].refs -= 1u32
+        let rem = st.transfers[idx].refs.to_u64()
+        WinStorageEStateLease.put(move st)
+        return .Handled(rem)
+    }
+    st.transfers[idx].refs = 0u32
+    st.transfers[idx].retired = true
+    let _ = st.transfer_by_va.remove(base)
+    st.transfer_live = sat_sub64(st.transfer_live, 1u64)
+    let folder = 0u64
+    if st.transfers[idx].pins == 0u32 {
+        st.transfers[idx].alive = false
+        folder = st.transfers[idx].folder_item_va
+        st.transfers[idx].base_va = 0u64
+        st.transfers[idx].folder_item_va = 0u64
+        free_com_header(mut st, base)
+    }
+    WinStorageEStateLease.put(move st)
+    if folder != 0u64 { transfer_release_folder_ptr_unlocked(folder) }
+    .Handled(0u64)
+}
+
+priv fn transfer_remove_item_body_unlocked(
+    this: u64,
+    folder_psi: u64,
+    psi_source: u64,
+) -> i32 needs { port_guest_mem.GuestMemSys, WinStorageEHost, WinStorageEStateLease } {
+    let sc = wse_alloc_zero_u(48u64)
+    if sc == 0u64 { return E_OUTOFMEMORY }
+    guest_write_guid_raw(sc, BHID_STORAGE)
+    guest_write_guid_raw(sc + 16u64, IID_ISTORAGE)
+    let bind_args: [u64; 4] = [0u64, sc, sc + 16u64, sc + 32u64]
+    let bind_res = invoke_com_hr_unlocked(folder_psi, 3u64, bind_args)
+    let stg_raw = port_guest_mem.GuestMemSys.rd_u64(sc + 32u64)
+    wse_free_u(sc)
+    let hr_bind = match bind_res {
+        .Ok(h) => h
+        .Err(h) => return h
+    }
+    if hr_bind < 0i32 { return hr_bind }
+    if stg_raw == 0u64 { return E_POINTER }
+    if validate_com_method(stg_raw, 2u64) is .Err(hr) { return hr }
+
+    let sc_name = wse_alloc_zero_u(8u64)
+    if sc_name == 0u64 {
+        transfer_release_folder_ptr_unlocked(stg_raw)
+        return E_OUTOFMEMORY
+    }
+    let dn_args: [u64; 2] = [SIGDN_PARENTRELATIVEPARSING.to_u64(), sc_name]
+    let name_res = invoke_com_hr_unlocked(psi_source, 5u64, dn_args)
+    let name_raw = port_guest_mem.GuestMemSys.rd_u64(sc_name)
+    wse_free_u(sc_name)
+    let hr_name = match name_res {
+        .Ok(h) => h
+        .Err(h) => {
+            transfer_release_folder_ptr_unlocked(stg_raw)
+            return h
+        }
+    }
+    if hr_name < 0i32 {
+        transfer_release_folder_ptr_unlocked(stg_raw)
+        return hr_name
+    }
+    let .Some(bytes) = wse_task_extent_u(name_raw) else {
+        transfer_release_folder_ptr_unlocked(stg_raw)
+        return E_POINTER
+    }
+    if overlaps_com_header(name_raw, bytes, folder_psi)
+        || overlaps_com_header(name_raw, bytes, psi_source)
+        || overlaps_com_header(name_raw, bytes, stg_raw)
+        || overlaps_com_header(name_raw, bytes, this)
+    {
+        transfer_release_folder_ptr_unlocked(stg_raw)
+        return E_POINTER
+    }
+
+    let half = bytes / 2u64
+    let bound = if half < TRANSFER_MAX_ELEM_UNITS { half } else { TRANSFER_MAX_ELEM_UNITS }
+    let units_res = read_wide_units_checked(name_raw, bound)
+    wse_task_free_u(name_raw)
+    let units = match units_res {
+        .Ok(u) => move u
+        .Err(hr) => {
+            transfer_release_folder_ptr_unlocked(stg_raw)
+            return hr
+        }
+    }
+    if units.len() == TRANSFER_MAX_ELEM_UNITS {
+        transfer_release_folder_ptr_unlocked(stg_raw)
+        return HRESULT_FILENAME_EXCED_RANGE
+    }
+    if units.len() >= bound {
+        transfer_release_folder_ptr_unlocked(stg_raw)
+        return E_POINTER
+    }
+
+    let elem_va = 0u64
+    if WinStorageEStateLease.take() is .Some(st) {
+        elem_va = alloc_scratch_wide_z(mut st, units.view_of())
+        WinStorageEStateLease.put(move st)
+    }
+    if elem_va == 0u64 {
+        transfer_release_folder_ptr_unlocked(stg_raw)
+        return E_OUTOFMEMORY
+    }
+    let d_args: [u64; 1] = [elem_va]
+    let d_res = invoke_com_hr_unlocked(stg_raw, 12u64, d_args)
+    wse_free_u(elem_va)
+    let hr_destroy = match d_res {
+        .Ok(h) => h
+        .Err(h) => {
+            transfer_release_folder_ptr_unlocked(stg_raw)
+            return h
+        }
+    }
+    if hr_destroy < 0i32 {
+        transfer_release_folder_ptr_unlocked(stg_raw)
+        return hr_destroy
+    }
+
+    let c_args: [u64; 1] = [0u64]
+    let c_res = invoke_com_hr_unlocked(stg_raw, 9u64, c_args)
+    transfer_release_folder_ptr_unlocked(stg_raw)
+    match c_res {
+        .Ok(h) => h
+        .Err(h) => h
+    }
+}
+
+priv fn transfer_source_remove_item_unlocked(
+    this: u64,
+    psi_source: u64,
+) -> WinStorageEUnlockedResult needs { port_guest_mem.GuestMemSys, WinStorageEHost, WinStorageEStateLease } {
+    let .Some(st) = WinStorageEStateLease.take() else { return .StateUnavailable }
+    if st.destroyed {
+        WinStorageEStateLease.put(move st)
+        return .Fallback
+    }
+    let .Some(idx) = transfer_pin_base(mut st, this) else {
+        WinStorageEStateLease.put(move st)
+        return .Handled(hresult_to_rax(E_POINTER))
+    }
+    if psi_source == 0u64 {
+        WinStorageEStateLease.put(move st)
+        transfer_unpin_unlocked(idx)
+        return .Handled(hresult_to_rax(E_POINTER))
+    }
+    if validate_com_method(psi_source, 5u64) is .Err(hr) {
+        WinStorageEStateLease.put(move st)
+        transfer_unpin_unlocked(idx)
+        return .Handled(hresult_to_rax(hr))
+    }
+    if !transfer_cb_enter(mut st, TRANSFER_MAX_CB_DEPTH) {
+        WinStorageEStateLease.put(move st)
+        transfer_unpin_unlocked(idx)
+        return .Handled(hresult_to_rax(E_FAIL))
+    }
+    let folder_psi = st.transfers[idx].folder_item_va
+    WinStorageEStateLease.put(move st)
+    let hr_res = transfer_remove_item_body_unlocked(this, folder_psi, psi_source)
+    if WinStorageEStateLease.take() is .Some(st2) {
+        transfer_cb_leave(mut st2)
+        WinStorageEStateLease.put(move st2)
+    }
+    transfer_unpin_unlocked(idx)
+    .Handled(hresult_to_rax(hr_res))
+}
+
+priv fn sh_create_transfer_fallback_unlocked(
+    psi: u64,
+    riid_va: u64,
+    ppv_va: u64,
+) -> WinStorageEUnlockedResult needs { port_guest_mem.GuestMemSys, WinStorageEHost, WinStorageEStateLease } {
+    let .Some(st0) = WinStorageEStateLease.take() else { return .StateUnavailable }
+    if st0.destroyed {
+        WinStorageEStateLease.put(move st0)
+        return .Fallback
+    }
+    let requested = read_guid_checked(riid_va)
+    if transfer_prepare_out_disjoint(st0, ppv_va, psi, 0u64) is .Err(hr) {
+        WinStorageEStateLease.put(move st0)
+        return .Handled(hresult_to_rax(hr))
+    }
+    let iid = match requested {
+        .Ok(g) => g
+        .Err(hr) => {
+            WinStorageEStateLease.put(move st0)
+            return .Handled(hresult_to_rax(hr))
+        }
+    }
+    if psi == 0u64 {
+        WinStorageEStateLease.put(move st0)
+        return .Handled(hresult_to_rax(E_INVALIDARG))
+    }
+    if !transfer_cb_enter(mut st0, TRANSFER_MAX_CB_DEPTH) {
+        WinStorageEStateLease.put(move st0)
+        return .Handled(hresult_to_rax(E_FAIL))
+    }
+    WinStorageEStateLease.put(move st0)
+    let add_ref_fn = match validate_com_method(psi, 1u64) {
+        .Ok(t) => t
+        .Err(hr) => {
+            if WinStorageEStateLease.take() is .Some(sl) { transfer_cb_leave(mut sl); WinStorageEStateLease.put(move sl) }
+            return .Handled(hresult_to_rax(hr))
+        }
+    }
+    if validate_com_method(psi, 2u64) is .Err(hr) {
+        if WinStorageEStateLease.take() is .Some(sl) { transfer_cb_leave(mut sl); WinStorageEStateLease.put(move sl) }
+        return .Handled(hresult_to_rax(hr))
+    }
+    if iid != IID_IUNKNOWN && iid != IID_ITRANSFER_SOURCE && iid != IID_ITRANSFER_DESTINATION {
+        if WinStorageEStateLease.take() is .Some(sl) { transfer_cb_leave(mut sl); WinStorageEStateLease.put(move sl) }
+        return .Handled(hresult_to_rax(E_NOINTERFACE))
+    }
+    let ar_args: [u64; 1] = [psi]
+    let ar_ok = match invoke_target_unlocked(add_ref_fn, ar_args) {
+        .Some(v) => low_u32(v) != 0u32
+        .None => false
+    }
+    if !ar_ok {
+        if WinStorageEStateLease.take() is .Some(sl) { transfer_cb_leave(mut sl); WinStorageEStateLease.put(move sl) }
+        return .Handled(hresult_to_rax(E_POINTER))
+    }
+    let .Some(st) = WinStorageEStateLease.take() else { return .StateUnavailable }
+    let fail_hr: Option<i32> = if !writable_guest(st, ppv_va, 8u64) || overlaps_com_header(ppv_va, 8u64, psi) {
+        .Some(E_POINTER)
+    } else if st.transfer_live >= MAX_LIVE_OBJECTS || !ensure_vtables(mut st) {
+        .Some(E_OUTOFMEMORY)
+    } else {
+        .None
+    }
+    if fail_hr is .Some(hr) {
+        WinStorageEStateLease.put(move st)
+        transfer_release_folder_ptr_unlocked(psi)
+        if WinStorageEStateLease.take() is .Some(sl) { transfer_cb_leave(mut sl); WinStorageEStateLease.put(move sl) }
+        return .Handled(hresult_to_rax(hr))
+    }
+    let vt: [u64; 2] = [st.vtables.transfer_src, st.vtables.transfer_dst]
+    let base = alloc_com_header(mut st, vt)
+    if base == 0u64 {
+        WinStorageEStateLease.put(move st)
+        transfer_release_folder_ptr_unlocked(psi)
+        if WinStorageEStateLease.take() is .Some(sl) { transfer_cb_leave(mut sl); WinStorageEStateLease.put(move sl) }
+        return .Handled(hresult_to_rax(E_OUTOFMEMORY))
+    }
+    let idx = st.transfers.len()
+    st.transfers.push(TransferEntry {
+        alive: true
+        retired: false
+        base_va: base
+        refs: 1u32
+        pins: 0u32
+        folder_item_va: psi
+    })
+    st.transfer_by_va.insert(base, idx)
+    st.transfer_live += 1u64
+    let hr = transfer_qi_iid(mut st, base, iid, ppv_va)
+    WinStorageEStateLease.put(move st)
+    let _ = transfer_release_base_unlocked(base)
+    if WinStorageEStateLease.take() is .Some(sl) { transfer_cb_leave(mut sl); WinStorageEStateLease.put(move sl) }
+    .Handled(hresult_to_rax(hr))
+}
+
+/// Dispatch `IMruDataList{,2}::{AddData,FindData}`, `SHCreateTransferFallback`,
+/// and `CTransferFallback` callback-bearing slots without holding the
+/// `WinStorageEState` slot lease across guest callbacks.
 pub fn try_dispatch_unlocked(
     va: u64,
     a: Win64Args,
 ) -> WinStorageEUnlockedResult needs { port_guest_mem.GuestMemSys, WinStorageEHost, WinStorageEStateLease } {
+    if export_id_from_va(DISPATCH_BASE, DISPATCH_STRIDE, va) == .Some(17u32) {
+        return sh_create_transfer_fallback_unlocked(a.rcx, a.rdx, a.r8)
+    }
     if !is_com_vtable_va(va) { return .Fallback }
     let slot = (va - COM_VTABLE_BASE) / DISPATCH_STRIDE
+    if slot == VT_TRANSFER_SRC_BASE + 2u64 {
+        return transfer_release_base_unlocked(a.rcx)
+    }
+    if slot == VT_TRANSFER_SRC_BASE + 9u64 {
+        return transfer_source_remove_item_unlocked(a.rcx, a.rdx)
+    }
+    if slot == VT_TRANSFER_DST_BASE + 2u64 {
+        if a.rcx < 8u64 { return .Handled(0u64) }
+        return transfer_release_base_unlocked(a.rcx - 8u64)
+    }
     if slot == VT_MRU_LIST_BASE + 4u64 {
         return mru_add_or_find_unlocked(true, a.rcx, a.rdx, a.u32(2u64), a.r9)
     }

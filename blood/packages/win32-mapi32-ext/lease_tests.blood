@@ -1,0 +1,70 @@
+// SPDX-License-Identifier: LGPL-2.1-or-later
+// Ported from crates/win32-rt/src/misc/mapi32/threaded.rs (Wine 12.0-rc2;
+// Copyright the Wine project authors). See THIRD_PARTY_NOTICES.md and LICENSE-LGPL-2.1.
+
+/// Focused unit tests for `Mapi32ExtStateLease` and `try_dispatch_unlocked`.
+namespace win32_mapi32_ext
+
+priv fn mapi_lt_release(move s: std.sync.Shared<std.sync.Mutex<Vec<Mapi32ExtState>>>) {
+    std.sync.Shared.release_mutex(move s)
+}
+
+priv layer TestMapiLease(
+    move slot: std.sync.Shared<std.sync.Mutex<Vec<Mapi32ExtState>>>,
+): Mapi32ExtStateLease {
+    defer mapi_lt_release(move slot)
+
+    fn take() -> Option<Mapi32ExtState> {
+        slot.with { m => m.with { mut v => (try v.pop()).ok() } }
+    }
+
+    fn put(move st: Mapi32ExtState) {
+        let staged = std.sync.Mutex.new<Vec<Mapi32ExtState>>([move st])
+        slot.with { m =>
+            m.with { mut v =>
+                if staged.with({ mut s => (try s.pop()).ok() }) is .Some(item) {
+                    v.push(move item)
+                }
+            }
+        }
+        let _ = std.sync.Mutex.into_inner(move staged)
+    }
+}
+
+test "mapi32_ext_lease_fallback_unavailable_and_handled" {
+    provide { port_guest_mem.GuestMemSys, Mapi32ExtHost.Unavailable } {
+        let slot = std.sync.Shared.new(std.sync.Mutex.new<Vec<Mapi32ExtState>>([]))
+        let z = Win64Args.from_regs(0u64, 0u64, 0u64, 0u64, 0u64)
+        let disp_va = DISPATCH_BASE + 23u64 * DISPATCH_STRIDE
+        let sink_va = DISPATCH_BASE + 25u64 * DISPATCH_STRIDE
+        let rel_va = VTABLE_BASE + (VT_ADVISE_WRAP_BASE + 2u64) * DISPATCH_STRIDE
+        provide { TestMapiLease(slot.share()) } {
+            assert try_dispatch_unlocked(DISPATCH_BASE, z) is .Fallback
+            assert try_dispatch_unlocked(disp_va, z) is .StateUnavailable
+            assert try_dispatch_unlocked(sink_va, z) is .StateUnavailable
+            assert try_dispatch_unlocked(rel_va, z) is .StateUnavailable
+            assert try_dispatch_unlocked(WNDPROC_NOTIFY_VA, z) is .StateUnavailable
+        }
+        let .Ok(st) = (try Mapi32ExtState.new()) else { assert false; return }
+        provide { TestMapiLease(slot.share()) } {
+            Mapi32ExtStateLease.put(move st)
+            assert try_dispatch_unlocked(disp_va, z) is .Handled(_)
+            assert try_dispatch_unlocked(sink_va, z) is .Handled(_)
+            assert try_dispatch_unlocked(rel_va, z) is .Handled(_)
+            assert try_dispatch_unlocked(WNDPROC_NOTIFY_VA, z) is .Handled(0u64)
+            let .Some(back) = Mapi32ExtStateLease.take() else {
+                assert false
+                return
+            }
+            back.destroy()
+            Mapi32ExtStateLease.put(move back)
+            assert try_dispatch_unlocked(disp_va, z) is .Fallback
+            assert try_dispatch_unlocked(sink_va, z) is .Fallback
+            assert try_dispatch_unlocked(WNDPROC_NOTIFY_VA, z) is .Fallback
+        }
+        if slot.with({ m => m.with({ mut v => (try v.pop()).ok() }) }) is .Some(rem) {
+            rem.destroy()
+        }
+        std.sync.Shared.release_mutex(move slot)
+    }
+}

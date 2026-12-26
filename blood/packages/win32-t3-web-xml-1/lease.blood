@@ -1,0 +1,550 @@
+// SPDX-License-Identifier: LGPL-2.1-or-later
+// Derived from crates/win32-rt/src/misc/msxml3.rs (`set_document_rowset`;
+// Wine 12.0-rc2; Copyright the Wine project authors).
+// See THIRD_PARTY_NOTICES.md and LICENSE-LGPL-2.1.
+
+/// Ownership-transfer lease service and unlocked re-entrant dispatchers for
+/// `win32_t3_web_xml_1` (slot `0xAA`), releasing `WebXml1State` across
+/// `msxml3.dll` ordinal `#11` (`SetDocumentRowset`) OLE DB callbacks and final
+/// XML document release rowset teardown (`zero_rowset662`).
+namespace win32_t3_web_xml_1
+
+/// Ownership-transfer lease over `WebXml1State` (matches
+/// `gen_win32_shards.py` `"lease_service": true` contract).
+pub service WebXml1StateLease {
+    fn take() -> Option<WebXml1State>
+    fn put(move st: WebXml1State)
+}
+
+/// Outcome of `try_dispatch_unlocked`.
+@derive(Copy)
+pub enum WebXml1UnlockedResult {
+    Handled(u64)
+    StateUnavailable
+    Fallback
+}
+
+priv fn wxml_invoke_fn_u(fn_va: u64, args: [u64]) -> Option<u64> needs {
+    port_guest_mem.GuestMemSys, WebXml1Host, WebXml1StateLease
+} {
+    if fn_va == 0u64 { return .None }
+    let .Some(st) = WebXml1StateLease.take() else { return .None }
+    if st.destroyed {
+        WebXml1StateLease.put(move st)
+        return .None
+    }
+    if com_slot_from_va_at(st.dispatch_base, st.dispatch_stride, fn_va) is .Some(cs) {
+        if cs == 2u32 && args.len() > 0u64 {
+            let this_va = args[0u64]
+            if st.iface_to_obj.lookup(this_va) is .Some(ie) {
+                if st.objs.get_view(ie.base) is .Some(hdr) {
+                    if hdr.refs == 1u32 && hdr.kind >= 24u8 && hdr.kind <= 27u8 {
+                        WebXml1StateLease.put(move st)
+                        return match wxml_shared_release_xml_u(this_va) {
+                            .Handled(v) => .Some(v)
+                            _ => .None
+                        }
+                    }
+                }
+            }
+        }
+        let out = invoke_fn(mut st, fn_va, args)
+        WebXml1StateLease.put(move st)
+        return out
+    }
+    WebXml1StateLease.put(move st)
+    WebXml1Host.call_guest(fn_va, args)
+}
+
+priv fn wxml_watch_capture_u(obj: u64, slots: [u64]) -> Result<WatchedCom, i32> needs {
+    port_guest_mem.GuestMemSys, WebXml1Host, WebXml1StateLease
+} {
+    let .Some(st) = WebXml1StateLease.take() else { return .Err(E_FAIL) }
+    let r = watch_com_capture(st, obj, slots)
+    WebXml1StateLease.put(move st)
+    r
+}
+
+priv fn wxml_watch_target_u(wc: WatchedCom, slot: u64) -> Result<u64, i32> needs {
+    port_guest_mem.GuestMemSys, WebXml1Host, WebXml1StateLease
+} {
+    let .Some(st) = WebXml1StateLease.take() else { return .Err(E_FAIL) }
+    let r = watch_com_target(st, wc, slot)
+    WebXml1StateLease.put(move st)
+    r
+}
+
+priv fn wxml_watch_release_u(wc: WatchedCom) needs {
+    port_guest_mem.GuestMemSys, WebXml1Host, WebXml1StateLease
+} {
+    if wxml_watch_target_u(wc, RS_SLOT_RELEASE) is .Ok(fn_va) {
+        let _ = wxml_invoke_fn_u(fn_va, [wc.raw])
+    }
+}
+
+priv fn wxml_safe_release_fresh_u(ptr: u64) needs {
+    port_guest_mem.GuestMemSys, WebXml1Host, WebXml1StateLease
+} {
+    if ptr == 0u64 { return }
+    if wxml_watch_capture_u(ptr, [RS_SLOT_RELEASE]) is .Ok(wc) {
+        wxml_watch_release_u(wc)
+    }
+}
+
+priv fn wxml_alloc_scratch_u(bytes: u64) -> (u64, bool) needs {
+    port_guest_mem.GuestMemSys, WebXml1Host, WebXml1StateLease
+} {
+    if WebXml1Host.alloc_scratch(bytes) is .Handled(p) { return (p, true) }
+    let .Some(st) = WebXml1StateLease.take() else { return (0u64, false) }
+    let p = state_heap_alloc(mut st, bytes, true)
+    WebXml1StateLease.put(move st)
+    (p, false)
+}
+
+priv fn wxml_free_scratch_u(ptr: u64, from_host: bool) needs {
+    port_guest_mem.GuestMemSys, WebXml1Host, WebXml1StateLease
+} {
+    if ptr == 0u64 { return }
+    if from_host {
+        WebXml1Host.free_scratch(ptr)
+    } else if WebXml1StateLease.take() is .Some(st) {
+        state_heap_free(mut st, ptr)
+        WebXml1StateLease.put(move st)
+    }
+}
+
+priv fn wxml_rs_release_slot_u() needs { WebXml1StateLease } {
+    if WebXml1StateLease.take() is .Some(st) {
+        rowset_release_slot(mut st)
+        WebXml1StateLease.put(move st)
+    }
+}
+
+priv fn wxml_rs_release_accessor_u(accessor: WatchedCom, handle: u64) needs {
+    port_guest_mem.GuestMemSys, WebXml1Host, WebXml1StateLease
+} {
+    if handle == DB_INVALID_HACCESSOR { return }
+    if wxml_watch_target_u(accessor, RS_SLOT_RELEASE_ACCESSOR) is .Ok(fn_va) {
+        let _ = wxml_invoke_fn_u(fn_va, [accessor.raw, handle, 0u64])
+    }
+}
+
+priv fn wxml_rs_query_watched_u(
+    rowset: WatchedCom,
+    iid: Guid,
+    slots: [u64],
+    b0: u64,
+    b1: u64,
+) -> Result<WatchedCom, i32> needs { port_guest_mem.GuestMemSys, WebXml1Host, WebXml1StateLease } {
+    let (scratch, from_host) = wxml_alloc_scratch_u(24u64)
+    if scratch == 0u64 || !accessible_bytes(scratch, 24u64, true) {
+        wxml_free_scratch_u(scratch, from_host)
+        return .Err(E_OUTOFMEMORY)
+    }
+    wr_guid(scratch, iid)
+    let out_va = scratch + 16u64
+    wr_u64(out_va, 0u64)
+    let qi_fn = match wxml_watch_target_u(rowset, RS_SLOT_QI) {
+        .Ok(f) => f
+        .Err(hr) => { wxml_free_scratch_u(scratch, from_host); return .Err(hr) }
+    }
+    let hr = match wxml_invoke_fn_u(qi_fn, [rowset.raw, scratch, out_va]) {
+        .Some(v) => low_u32(v).cast_signed()
+        .None => E_POINTER
+    }
+    if !accessible_bytes(scratch, 24u64, false) {
+        wxml_free_scratch_u(scratch, from_host)
+        return .Err(E_POINTER)
+    }
+    let out = rd_u64(out_va)
+    wxml_free_scratch_u(scratch, from_host)
+    if hr != S_OK {
+        if hr >= 0i32 && out != 0u64 { wxml_safe_release_fresh_u(out) }
+        return .Err(if hr < 0i32 { hr } else { E_NOINTERFACE })
+    }
+    if out == 0u64 { return .Err(E_NOINTERFACE) }
+    let iface = match wxml_watch_capture_u(out, slots) {
+        .Ok(w) => move w
+        .Err(e) => { wxml_safe_release_fresh_u(out); return .Err(e) }
+    }
+    if watch_com_overlaps(iface, b0, b1) {
+        wxml_watch_release_u(iface)
+        return .Err(E_INVALIDARG)
+    }
+    .Ok(move iface)
+}
+
+priv fn wxml_rs_create_accessor_u(
+    accessor: WatchedCom,
+    bindings: u64,
+    count: u64,
+) -> Result<u64, i32> needs { port_guest_mem.GuestMemSys, WebXml1Host, WebXml1StateLease } {
+    let (scratch, from_host) = wxml_alloc_scratch_u(8u64)
+    if scratch == 0u64 || !accessible_bytes(scratch, 8u64, true) {
+        wxml_free_scratch_u(scratch, from_host)
+        return .Err(E_OUTOFMEMORY)
+    }
+    wr_u64(scratch, 0u64)
+    let create_fn = match wxml_watch_target_u(accessor, RS_SLOT_CREATE_ACCESSOR) {
+        .Ok(f) => f
+        .Err(hr) => { wxml_free_scratch_u(scratch, from_host); return .Err(hr) }
+    }
+    let hr = match wxml_invoke_fn_u(
+        create_fn,
+        [accessor.raw, DBACCESSOR_ROWDATA, count, bindings, 0u64, scratch, 0u64],
+    ) {
+        .Some(v) => low_u32(v).cast_signed()
+        .None => E_POINTER
+    }
+    if !accessible_bytes(scratch, 8u64, false) {
+        wxml_free_scratch_u(scratch, from_host)
+        return .Err(E_POINTER)
+    }
+    let handle = rd_u64(scratch)
+    wxml_free_scratch_u(scratch, from_host)
+    if hr != S_OK {
+        if hr >= 0i32 && handle != DB_INVALID_HACCESSOR {
+            wxml_rs_release_accessor_u(accessor, handle)
+        }
+        return .Err(if hr < 0i32 { hr } else { DB_E_ERRORSOCCURRED })
+    }
+    if handle == DB_INVALID_HACCESSOR { return .Err(E_FAIL) }
+    .Ok(handle)
+}
+
+priv fn wxml_rowset_dispose_val_u(rs: ExternalRowset) needs {
+    port_guest_mem.GuestMemSys, WebXml1Host, WebXml1StateLease
+} {
+    if rs.accessor is .Some(acc) {
+        if rs.h_accessor_row != DB_INVALID_HACCESSOR {
+            wxml_rs_release_accessor_u(acc, rs.h_accessor_row)
+        }
+        if rs.h_accessor_key != DB_INVALID_HACCESSOR {
+            wxml_rs_release_accessor_u(acc, rs.h_accessor_key)
+        }
+        wxml_watch_release_u(acc)
+    }
+    if rs.rowset_index is .Some(ri) { wxml_watch_release_u(ri) }
+    if rs.rowset_change is .Some(rc) { wxml_watch_release_u(rc) }
+    wxml_watch_release_u(rs.rowset)
+    wxml_rs_release_slot_u()
+}
+
+priv fn wxml_doc_release_u(doc_id: u32) needs {
+    port_guest_mem.GuestMemSys, WebXml1Host, WebXml1StateLease
+} {
+    let old_rs: Option<ExternalRowset> = .None
+    if WebXml1StateLease.take() is .Some(st) {
+        if st.xml_docs.remove(doc_id) is .Some(d) {
+            if d.ref_count > 1u32 {
+                d.ref_count -= 1u32
+                st.xml_docs.insert(doc_id, move d)
+            } else {
+                budget_free_all(mut st, mut d.budget)
+                if d.rowset_id is .Some(rid) {
+                    old_rs = st.xml_rowsets.remove(rid)
+                }
+            }
+        }
+        WebXml1StateLease.put(move st)
+    }
+    if old_rs is .Some(rs) { wxml_rowset_dispose_val_u(rs) }
+}
+
+priv fn wxml_shared_release_xml_u(this_va: u64) -> WebXml1UnlockedResult needs {
+    port_guest_mem.GuestMemSys, WebXml1Host, WebXml1StateLease
+} {
+    let .Some(st) = WebXml1StateLease.take() else { return .StateUnavailable }
+    if st.destroyed {
+        WebXml1StateLease.put(move st)
+        return .Fallback
+    }
+    let .Some(ie) = st.iface_to_obj.lookup(this_va) else {
+        WebXml1StateLease.put(move st)
+        return .Fallback
+    }
+    let .Some(hdr) = st.objs.remove(ie.base) else {
+        WebXml1StateLease.put(move st)
+        return .Fallback
+    }
+    if hdr.refs > 1u32 || hdr.kind < 24u8 || hdr.kind > 27u8 {
+        st.objs.insert(ie.base, hdr)
+        WebXml1StateLease.put(move st)
+        return .Fallback
+    }
+    let n = hdr.iface_count.to_u64()
+    for i in 0u64..n {
+        let _ = st.iface_to_obj.remove(ie.base + i * 8u64)
+    }
+    bump_live(mut st, hdr.kind, hdr.cf_kind, false)
+    let doc_id_opt: Option<u32> = match hdr.kind {
+        24u8 => match st.xml_nevs.remove(ie.base) { .Some(r) => .Some(r.doc_id), .None => .None }
+        25u8 => match st.xml_nlists.remove(ie.base) { .Some(r) => .Some(r.doc_id), .None => .None }
+        26u8 => match st.xml_nmaps.remove(ie.base) { .Some(r) => .Some(r.doc_id), .None => .None }
+        _ => match st.xml_nodes.remove(ie.base) { .Some(r) => .Some(r.doc_id), .None => .None }
+    }
+    state_heap_free(mut st, ie.base)
+    WebXml1StateLease.put(move st)
+    if doc_id_opt is .Some(did) { wxml_doc_release_u(did) }
+    .Handled(0u64)
+}
+
+priv fn wxml_rowset_acquire_u(rowset_ptr: u64, binding: u64) -> Result<ExternalRowset, i32> needs {
+    port_guest_mem.GuestMemSys, WebXml1Host, WebXml1StateLease
+} {
+    if rowset_ptr == 0u64 || binding == 0u64 { return .Err(E_POINTER) }
+    let .Some(b_end) = checked_add64(binding, BINDING_ARRAY_BYTES) else { return .Err(E_POINTER) }
+    let .Some(st0) = WebXml1StateLease.take() else { return .Err(E_FAIL) }
+    if st0.rowset_attachments >= MAX_ROWSET_ATTACHMENTS {
+        WebXml1StateLease.put(move st0)
+        return .Err(E_OUTOFMEMORY)
+    }
+    st0.rowset_attachments += 1u32
+    WebXml1StateLease.put(move st0)
+
+    if !accessible_bytes(binding, BINDING_ARRAY_BYTES, true) {
+        wxml_rs_release_slot_u()
+        return .Err(E_POINTER)
+    }
+    let rs_watch = match wxml_watch_capture_u(rowset_ptr, [RS_SLOT_QI, RS_SLOT_ADD_REF, RS_SLOT_RELEASE]) {
+        .Ok(w) => move w
+        .Err(hr) => { wxml_rs_release_slot_u(); return .Err(hr) }
+    }
+    if watch_com_overlaps(rs_watch, binding, b_end) {
+        wxml_rs_release_slot_u()
+        return .Err(E_INVALIDARG)
+    }
+    let snap = rd_bytes(binding, BINDING_ARRAY_BYTES)
+    if snap.len() != BINDING_ARRAY_BYTES {
+        wxml_rs_release_slot_u()
+        return .Err(E_POINTER)
+    }
+    let v0 = validate_db_binding(snap.view_of(), 0u64, false)
+    if v0 < 0i32 { wxml_rs_release_slot_u(); return .Err(v0) }
+    let v1 = validate_db_binding(snap.view_of(), DBBINDING_SIZE, true)
+    if v1 < 0i32 { wxml_rs_release_slot_u(); return .Err(v1) }
+
+    let add_fn = match wxml_watch_target_u(rs_watch, RS_SLOT_ADD_REF) {
+        .Ok(f) => f
+        .Err(hr) => { wxml_rs_release_slot_u(); return .Err(hr) }
+    }
+    let _ = wxml_invoke_fn_u(add_fn, [rowset_ptr])
+
+    let r_chg = match wxml_rs_query_watched_u(rs_watch, IID_IROWSET_CHANGE, [RS_SLOT_RELEASE], binding, b_end) {
+        .Ok(w) => move w
+        .Err(hr) => { wxml_watch_release_u(rs_watch); wxml_rs_release_slot_u(); return .Err(hr) }
+    }
+    let r_idx = match wxml_rs_query_watched_u(rs_watch, IID_IROWSET_INDEX, [RS_SLOT_RELEASE], binding, b_end) {
+        .Ok(w) => move w
+        .Err(hr) => {
+            wxml_watch_release_u(r_chg)
+            wxml_watch_release_u(rs_watch)
+            wxml_rs_release_slot_u()
+            return .Err(hr)
+        }
+    }
+    let r_acc = match wxml_rs_query_watched_u(
+        rs_watch,
+        IID_IACCESSOR,
+        [RS_SLOT_RELEASE, RS_SLOT_CREATE_ACCESSOR, RS_SLOT_RELEASE_ACCESSOR],
+        binding,
+        b_end,
+    ) {
+        .Ok(w) => move w
+        .Err(hr) => {
+            wxml_watch_release_u(r_idx)
+            wxml_watch_release_u(r_chg)
+            wxml_watch_release_u(rs_watch)
+            wxml_rs_release_slot_u()
+            return .Err(hr)
+        }
+    }
+
+    let o0 = OFFSET_OB_STATUS
+    let o1 = OFFSET_OB_VALUE
+    let o2 = DBBINDING_SIZE + OFFSET_OB_STATUS
+    let o3 = DBBINDING_SIZE + OFFSET_OB_VALUE
+    if !snapshot_unchanged(binding, snap.view_of())
+        || !accessible_bytes(binding + o0, 8u64, true)
+        || !accessible_bytes(binding + o1, 8u64, true)
+        || !accessible_bytes(binding + o2, 8u64, true)
+        || !accessible_bytes(binding + o3, 8u64, true)
+    {
+        wxml_watch_release_u(r_acc)
+        wxml_watch_release_u(r_idx)
+        wxml_watch_release_u(r_chg)
+        wxml_watch_release_u(rs_watch)
+        wxml_rs_release_slot_u()
+        return .Err(E_POINTER)
+    }
+    wr_u64(binding + o0, KEY_STATUS_OFFSET)
+    wr_u64(binding + o1, KEY_VALUE_OFFSET)
+    wr_u64(binding + o2, PAGE_STATUS_OFFSET)
+    wr_u64(binding + o3, PAGE_VALUE_OFFSET)
+    put_le_u64_vec(mut snap, o0, KEY_STATUS_OFFSET)
+    put_le_u64_vec(mut snap, o1, KEY_VALUE_OFFSET)
+    put_le_u64_vec(mut snap, o2, PAGE_STATUS_OFFSET)
+    put_le_u64_vec(mut snap, o3, PAGE_VALUE_OFFSET)
+
+    let h_row: u64 = 0u64
+    let h_key: u64 = 0u64
+    let err_hr: i32 = S_OK
+    if !snapshot_unchanged(binding, snap.view_of()) {
+        err_hr = E_POINTER
+    } else {
+        match wxml_rs_create_accessor_u(r_acc, binding, 2u64) {
+            .Ok(h) => h_row = h
+            .Err(hr) => err_hr = hr
+        }
+    }
+    if err_hr == S_OK {
+        if !snapshot_unchanged(binding, snap.view_of()) {
+            err_hr = E_POINTER
+        } else {
+            match wxml_rs_create_accessor_u(r_acc, binding, 1u64) {
+                .Ok(h) => h_key = h
+                .Err(hr) => err_hr = hr
+            }
+        }
+    }
+    if err_hr == S_OK && !snapshot_unchanged(binding, snap.view_of()) {
+        err_hr = E_POINTER
+    }
+    if err_hr != S_OK {
+        if h_row != 0u64 { wxml_rs_release_accessor_u(r_acc, h_row) }
+        if h_key != 0u64 { wxml_rs_release_accessor_u(r_acc, h_key) }
+        wxml_watch_release_u(r_acc)
+        wxml_watch_release_u(r_idx)
+        wxml_watch_release_u(r_chg)
+        wxml_watch_release_u(rs_watch)
+        wxml_rs_release_slot_u()
+        return .Err(err_hr)
+    }
+    .Ok(ExternalRowset {
+        rowset: move rs_watch
+        rowset_change: .Some(move r_chg)
+        rowset_index: .Some(move r_idx)
+        accessor: .Some(move r_acc)
+        h_accessor_row: h_row
+        h_accessor_key: h_key
+    })
+}
+
+priv fn wxml_set_document_rowset_u(a: Win64Args) -> WebXml1UnlockedResult needs {
+    port_guest_mem.GuestMemSys, WebXml1Host, WebXml1StateLease
+} {
+    let doc_ptr = a.rcx
+    let rowset_ptr = a.rdx
+    let bindings = a.r8
+    let .Some(st0) = WebXml1StateLease.take() else { return .StateUnavailable }
+    if st0.destroyed {
+        WebXml1StateLease.put(move st0)
+        return .Fallback
+    }
+    let .Some(owner) = xml_extract_live_node(st0, doc_ptr) else {
+        WebXml1StateLease.put(move st0)
+        return .Handled(ret_i32(E_INVALIDARG))
+    }
+    if owner.kind != NODE_DOCUMENT || owner.node_id != 0u64 {
+        WebXml1StateLease.put(move st0)
+        return .Handled(ret_i32(E_INVALIDARG))
+    }
+    let doc_id = owner.doc_id
+    let owner_gen = owner.wrapper_gen
+    let epoch: u64 = match st0.xml_docs.get_view(doc_id) {
+        .Some(d) => d.doc_epoch
+        .None => {
+            WebXml1StateLease.put(move st0)
+            return .Handled(ret_i32(E_INVALIDARG))
+        }
+    }
+    let .Some(next_epoch) = checked_add64(epoch, 1u64) else {
+        WebXml1StateLease.put(move st0)
+        return .Handled(ret_i32(E_FAIL))
+    }
+    xml_doc_add_ref(mut st0, doc_id)
+    WebXml1StateLease.put(move st0)
+
+    let rs = match wxml_rowset_acquire_u(rowset_ptr, bindings) {
+        .Ok(r) => move r
+        .Err(hr) => {
+            wxml_doc_release_u(doc_id)
+            return .Handled(ret_i32(hr))
+        }
+    }
+
+    let drop_rs: Option<ExternalRowset> = .None
+    let commit_hr: i32 = S_OK
+    if WebXml1StateLease.take() is .Some(st) {
+        let cur_epoch: u64 = match st.xml_docs.get_view(doc_id) {
+            .Some(d) => d.doc_epoch
+            .None => 0u64
+        }
+        if cur_epoch != epoch || !xml_wrapper_still_registered(st, doc_ptr, owner_gen) {
+            drop_rs = .Some(move rs)
+            commit_hr = E_FAIL
+        } else {
+            match xml_doc_new(mut st) {
+                .Err(hr) => {
+                    drop_rs = .Some(move rs)
+                    commit_hr = hr
+                }
+                .Ok(fresh) => {
+                    let rid = st.next_rowset_id
+                    st.next_rowset_id += 1u32
+                    if st.xml_docs.remove(doc_id) is .Some(prior) {
+                        if prior.doc_epoch != epoch || !xml_wrapper_still_registered(st, doc_ptr, owner_gen) {
+                            st.xml_docs.insert(doc_id, move prior)
+                            budget_free_all(mut st, mut fresh.budget)
+                            drop_rs = .Some(move rs)
+                            commit_hr = E_FAIL
+                        } else {
+                            fresh.ref_count = prior.ref_count
+                            fresh.doc_epoch = next_epoch
+                            fresh.dom_flags = prior.dom_flags
+                            fresh.async_mode = prior.async_mode
+                            fresh.validate_on_parse = prior.validate_on_parse
+                            fresh.resolve_externals = prior.resolve_externals
+                            fresh.preserve_whitespace = prior.preserve_whitespace
+                            fresh.properties = prior.properties
+                            fresh.selection_namespaces = prior.selection_namespaces
+                            fresh.rowset_id = .Some(rid)
+                            st.xml_rowsets.insert(rid, move rs)
+                            st.xml_docs.insert(doc_id, move fresh)
+                            budget_free_all(mut st, mut prior.budget)
+                            if prior.rowset_id is .Some(old_rid) {
+                                drop_rs = st.xml_rowsets.remove(old_rid)
+                            }
+                        }
+                    } else {
+                        budget_free_all(mut st, mut fresh.budget)
+                        drop_rs = .Some(move rs)
+                        commit_hr = E_FAIL
+                    }
+                }
+            }
+        }
+        WebXml1StateLease.put(move st)
+    } else {
+        drop_rs = .Some(move rs)
+        commit_hr = E_FAIL
+    }
+    if drop_rs is .Some(r) { wxml_rowset_dispose_val_u(r) }
+    wxml_doc_release_u(doc_id)
+    .Handled(ret_i32(commit_hr))
+}
+
+/// Dispatch `msxml3!#11` (`SetDocumentRowset`) and final XML wrapper `Release`
+/// without holding `WebXml1State` across OLE DB callbacks.
+pub fn try_dispatch_unlocked(
+    va: u64,
+    a: Win64Args,
+) -> WebXml1UnlockedResult needs { port_guest_mem.GuestMemSys, WebXml1Host, WebXml1StateLease } {
+    if export_id_from_va(va) == .Some(41u32) {
+        return wxml_set_document_rowset_u(a)
+    }
+    if com_slot_from_va_at(DISPATCH_BASE, DISPATCH_STRIDE, va) == .Some(2u32) {
+        return wxml_shared_release_xml_u(a.rcx)
+    }
+    .Fallback
+}

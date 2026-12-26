@@ -1,0 +1,69 @@
+// SPDX-License-Identifier: LGPL-2.1-or-later
+// Derived from crates/win32-rt/src/misc/shdocvw/splash438.rs (LGPL-2.1-or-later).
+// Copyright 2001-2025 the Wine project authors.
+// See THIRD_PARTY_NOTICES.md and LICENSE-LGPL-2.1.
+
+/// Focused unit tests for `ShdocvwExtStateLease` and `try_dispatch_unlocked`.
+namespace win32_shdocvw_ext
+
+priv fn shd_lt_release(move s: std.sync.Shared<std.sync.Mutex<Vec<ShdocvwExtState>>>) {
+    std.sync.Shared.release_mutex(move s)
+}
+
+priv layer TestShdocvwExtLease(
+    move slot: std.sync.Shared<std.sync.Mutex<Vec<ShdocvwExtState>>>,
+): ShdocvwExtStateLease {
+    defer shd_lt_release(move slot)
+
+    fn take() -> Option<ShdocvwExtState> {
+        slot.with { m => m.with { mut v => (try v.pop()).ok() } }
+    }
+
+    fn put(move st: ShdocvwExtState) {
+        let staged = std.sync.Mutex.new<Vec<ShdocvwExtState>>([move st])
+        slot.with { m =>
+            m.with { mut v =>
+                if staged.with({ mut s => (try s.pop()).ok() }) is .Some(item) {
+                    v.push(move item)
+                }
+            }
+        }
+        let _ = std.sync.Mutex.into_inner(move staged)
+    }
+}
+
+test "shdocvw_ext_lease_fallback_unavailable_and_handled" {
+    provide { port_guest_mem.GuestMemSys, ShdocvwExtHost.Unavailable } {
+        let slot = std.sync.Shared.new(std.sync.Mutex.new<Vec<ShdocvwExtState>>([]))
+        let z = Win64Args.from_host_call(0u64, 0u64, 0u64, 0u64, 0u64)
+        let show_va = DISPATCH_BASE + COM_SPLASH_BASE_OFFSET + 3u64 * DISPATCH_STRIDE
+        let dismiss_va = DISPATCH_BASE + COM_SPLASH_BASE_OFFSET + 4u64 * DISPATCH_STRIDE
+        let wp_va = DISPATCH_BASE + INTERNAL_CB_BASE_OFFSET + CB_SLOT_SPLASH_WNDPROC.to_u64() * DISPATCH_STRIDE
+        provide { TestShdocvwExtLease(slot.share()) } {
+            assert try_dispatch_unlocked(DISPATCH_BASE, z) is .Fallback
+            assert try_dispatch_unlocked(show_va, z) is .StateUnavailable
+            assert try_dispatch_unlocked(dismiss_va, z) is .StateUnavailable
+            assert try_dispatch_unlocked(wp_va, z) is .StateUnavailable
+        }
+        let st = ShdocvwExtState.new()
+        provide { TestShdocvwExtLease(slot.share()) } {
+            ShdocvwExtStateLease.put(move st)
+            assert try_dispatch_unlocked(show_va, z) is .Handled(_)
+            assert try_dispatch_unlocked(dismiss_va, z) is .Handled(_)
+            assert try_dispatch_unlocked(wp_va, z) is .Handled(0u64)
+            let .Some(back) = ShdocvwExtStateLease.take() else {
+                assert false
+                return
+            }
+            back.destroy()
+            ShdocvwExtStateLease.put(move back)
+            assert try_dispatch_unlocked(show_va, z) is .Fallback
+            assert try_dispatch_unlocked(dismiss_va, z) is .Fallback
+            assert try_dispatch_unlocked(wp_va, z) is .Fallback
+        }
+        if slot.with({ m => m.with({ mut v => (try v.pop()).ok() }) }) is .Some(rem) {
+            rem.destroy()
+        }
+        std.sync.Shared.release_mutex(move slot)
+    }
+}

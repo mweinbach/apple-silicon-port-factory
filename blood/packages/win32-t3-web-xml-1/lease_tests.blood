@@ -1,0 +1,60 @@
+// SPDX-License-Identifier: LGPL-2.1-or-later
+// Derived from crates/win32-rt/src/misc/msxml3.rs (Wine 12.0-rc2;
+// Copyright the Wine project authors). See THIRD_PARTY_NOTICES.md and LICENSE-LGPL-2.1.
+
+/// Focused unit tests for `WebXml1StateLease` and `try_dispatch_unlocked`.
+namespace win32_t3_web_xml_1
+
+priv fn wxml_lt_release(move s: std.sync.Shared<std.sync.Mutex<Vec<WebXml1State>>>) {
+    std.sync.Shared.release_mutex(move s)
+}
+
+priv layer TestWebXml1Lease(
+    move slot: std.sync.Shared<std.sync.Mutex<Vec<WebXml1State>>>,
+): WebXml1StateLease {
+    defer wxml_lt_release(move slot)
+
+    fn take() -> Option<WebXml1State> {
+        slot.with { m => m.with { mut v => (try v.pop()).ok() } }
+    }
+
+    fn put(move st: WebXml1State) {
+        let staged = std.sync.Mutex.new<Vec<WebXml1State>>([move st])
+        slot.with { m =>
+            m.with { mut v =>
+                if staged.with({ mut s => (try s.pop()).ok() }) is .Some(item) {
+                    v.push(move item)
+                }
+            }
+        }
+        let _ = std.sync.Mutex.into_inner(move staged)
+    }
+}
+
+test "t3_web_xml_1_lease_fallback_unavailable_and_handled" {
+    provide { port_guest_mem.GuestMemSys, WebXml1Host.Unavailable } {
+        let slot = std.sync.Shared.new(std.sync.Mutex.new<Vec<WebXml1State>>([]))
+        let z = Win64Args.from_host_call(0u64, 0u64, 0u64, 0u64, 0u64)
+        let rs_va = DISPATCH_BASE + 41u64 * DISPATCH_STRIDE
+        provide { TestWebXml1Lease(slot.share()) } {
+            assert try_dispatch_unlocked(DISPATCH_BASE, z) is .Fallback
+            assert try_dispatch_unlocked(rs_va, z) is .StateUnavailable
+        }
+        let .Ok(st) = (try WebXml1State.new()) else { assert false; return }
+        provide { TestWebXml1Lease(slot.share()) } {
+            WebXml1StateLease.put(move st)
+            assert try_dispatch_unlocked(rs_va, z) is .Handled(_)
+            let .Some(back) = WebXml1StateLease.take() else {
+                assert false
+                return
+            }
+            back.destroy()
+            WebXml1StateLease.put(move back)
+            assert try_dispatch_unlocked(rs_va, z) is .Fallback
+        }
+        if slot.with({ m => m.with({ mut v => (try v.pop()).ok() }) }) is .Some(rem) {
+            rem.destroy()
+        }
+        std.sync.Shared.release_mutex(move slot)
+    }
+}

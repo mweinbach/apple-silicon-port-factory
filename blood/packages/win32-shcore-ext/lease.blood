@@ -949,6 +949,376 @@ priv fn shc_create_oplock_unlocked(iid_va: u64, ppv_va: u64) -> ShcoreExtUnlocke
     hr_res
 }
 
+priv fn shc_ph_validate_u(obj: u64, slot: u64) -> Result<u64, i32> needs {
+    port_guest_mem.GuestMemSys, ShcoreExtHost, ShcoreExtStateLease
+} {
+    let .Some(st) = ShcoreExtStateLease.take() else { return .Err(E_FAIL) }
+    let r = ph_validate_method(st, obj, slot)
+    ShcoreExtStateLease.put(move st)
+    r
+}
+
+priv fn shc_ph_guard_u(g: PhComGuard, slot: u64) -> Result<u64, i32> needs {
+    port_guest_mem.GuestMemSys, ShcoreExtHost, ShcoreExtStateLease
+} {
+    let .Some(st) = ShcoreExtStateLease.take() else { return .Err(E_FAIL) }
+    let r = ph_guard_method(st, g, slot)
+    ShcoreExtStateLease.put(move st)
+    r
+}
+
+priv fn shc_ph_capture_u(ptr: u64, slots: [u64]) -> Result<PhComGuard, i32> needs {
+    port_guest_mem.GuestMemSys, ShcoreExtHost, ShcoreExtStateLease
+} {
+    let .Some(st) = ShcoreExtStateLease.take() else { return .Err(E_FAIL) }
+    let r = ph_capture_guard(st, ptr, slots)
+    ShcoreExtStateLease.put(move st)
+    r
+}
+
+priv fn shc_ph_release_guard_u(g: PhComGuard) needs {
+    port_guest_mem.GuestMemSys, ShcoreExtHost, ShcoreExtStateLease
+} {
+    if g.ptr == 0u64 { return }
+    if shc_ph_guard_u(g, 2u64) is .Ok(rel_fn) {
+        let _ = shc_invoke_fn_unlocked(rel_fn, [g.ptr])
+    }
+}
+
+priv fn shc_ph_safe_release_u(obj: u64) needs {
+    port_guest_mem.GuestMemSys, ShcoreExtHost, ShcoreExtStateLease
+} {
+    if obj == 0u64 { return }
+    if shc_ph_validate_u(obj, 2u64) is .Ok(rel_fn) {
+        let _ = shc_invoke_fn_unlocked(rel_fn, [obj])
+    }
+}
+
+priv fn shc_ph_call_hr_u(fn_va: u64, args: [u64]) -> i32 needs {
+    port_guest_mem.GuestMemSys, ShcoreExtHost, ShcoreExtStateLease
+} {
+    match shc_invoke_fn_unlocked(fn_va, args) {
+        .Some(v) => low_u32(v).cast_signed()
+        .None => E_NOTIMPL
+    }
+}
+
+priv fn shc_ph_cleanup_u(
+    chunk_g: PhComGuard,
+    remote_g: PhComGuard,
+    state_g: PhComGuard,
+    mfh_face: u64,
+    mfh_gen: u64,
+    pin_token: u64,
+    stage: u64,
+) needs { port_guest_mem.GuestMemSys, ShcoreExtHost, ShcoreExtStateLease } {
+    shc_ph_release_guard_u(chunk_g)
+    shc_ph_release_guard_u(remote_g)
+    shc_ph_release_guard_u(state_g)
+    if (mfh_face != 0u64 || stage != 0u64) && ShcoreExtStateLease.take() is .Some(st) {
+        if mfh_face != 0u64 { release_managed_file_pinned(mut st, mfh_face, mfh_gen) }
+        if stage != 0u64 {
+            state_heap_free(mut st, stage)
+            if st.active_staged_frames > 0u32 { st.active_staged_frames -= 1u32 }
+        }
+        ShcoreExtStateLease.put(move st)
+    }
+    if pin_token != 0u64 { ShcoreExtHost.close_pinned_file(pin_token) }
+}
+
+priv fn shc_create_placeholder_impl_u(a: Win64Args) -> i32 needs {
+    port_guest_mem.GuestMemSys, ShcoreExtHost, ShcoreExtStateLease
+} {
+    let file_path = a.arg(0u64)
+    let access_mode = a.u32(1u64)
+    let tx_type = a.u32(2u64)
+    let remote_stream = a.arg(3u64)
+    let placeholder_state = a.arg(4u64)
+    let callback = a.arg(5u64)
+    let flags = a.u32(6u64)
+    let riid = a.arg(7u64)
+    let ppv = a.arg(8u64)
+
+    if !accessible_bytes(ppv, 8u64, true) { return E_POINTER }
+    let out_tok = ShcoreExtHost.output_span_token(ppv, 8u64)
+    let req_iid = read_checked_guid(riid)
+    let path_units = read_checked_wide_z(file_path, MAX_PATH_UNITS)
+
+    if access_mode == 1u32 { return E_NOTIMPL }
+    if access_mode != 0u32 { return E_INVALIDARG }
+    if tx_type == 1u32 { return E_NOTIMPL }
+    if tx_type != 0u32 { return E_INVALIDARG }
+    if callback != 0u64 { return E_NOTIMPL }
+    if flags == 1u32 || flags == 2u32 { return E_NOTIMPL }
+    if flags != 0u32 { return E_INVALIDARG }
+    if remote_stream == 0u64 || placeholder_state == 0u64 { return E_POINTER }
+
+    let .Some(st0) = ShcoreExtStateLease.take() else { return E_FAIL }
+    if st0.active_staged_frames >= MAX_STAGED_FRAMES {
+        ShcoreExtStateLease.put(move st0)
+        return E_OUTOFMEMORY
+    }
+    let stage = state_heap_alloc(mut st0, STAGED_FRAME_SIZE, true)
+    if stage == 0u64 {
+        ShcoreExtStateLease.put(move st0)
+        return E_OUTOFMEMORY
+    }
+    st0.active_staged_frames += 1u32
+    ShcoreExtStateLease.put(move st0)
+    let z = ph_empty_guard()
+    if ppv < stage + STAGED_FRAME_SIZE && stage < ppv + 8u64 {
+        shc_ph_cleanup_u(z, z, z, 0u64, 0u64, 0u64, stage)
+        return E_POINTER
+    }
+
+    let sqi_fn = match shc_ph_validate_u(placeholder_state, 0u64) {
+        .Ok(m) => m
+        .Err(h) => { shc_ph_cleanup_u(z, z, z, 0u64, 0u64, 0u64, stage); return h }
+    }
+    wr_guid(stage, IID_IFILE_PLACEHOLDER_STATE_INTERNAL)
+    wr_u64(stage + 48u64, 0u64)
+    let hr_s = shc_ph_call_hr_u(sqi_fn, [placeholder_state, stage, stage + 48u64])
+    if hr_s < 0i32 { shc_ph_cleanup_u(z, z, z, 0u64, 0u64, 0u64, stage); return hr_s }
+    let raw_state = rd_u64(stage + 48u64)
+    if raw_state == 0u64 { shc_ph_cleanup_u(z, z, z, 0u64, 0u64, 0u64, stage); return E_NOINTERFACE }
+    let state_g = match shc_ph_capture_u(raw_state, [0u64, 2u64, 3u64]) {
+        .Ok(g) => g
+        .Err(h) => { shc_ph_cleanup_u(z, z, z, 0u64, 0u64, 0u64, stage); return h }
+    }
+
+    let rqi_fn = match shc_ph_validate_u(remote_stream, 0u64) {
+        .Ok(m) => m
+        .Err(h) => { shc_ph_cleanup_u(z, z, state_g, 0u64, 0u64, 0u64, stage); return h }
+    }
+    wr_guid(stage + 16u64, IID_ISTREAM_WITH_READ_AT_POSITION)
+    wr_u64(stage + 56u64, 0u64)
+    let hr_r = shc_ph_call_hr_u(rqi_fn, [remote_stream, stage + 16u64, stage + 56u64])
+    if hr_r < 0i32 { shc_ph_cleanup_u(z, z, state_g, 0u64, 0u64, 0u64, stage); return hr_r }
+    let raw_remote = rd_u64(stage + 56u64)
+    if raw_remote == 0u64 { shc_ph_cleanup_u(z, z, state_g, 0u64, 0u64, 0u64, stage); return E_NOINTERFACE }
+    let remote_g = match shc_ph_capture_u(raw_remote, [0u64, 2u64, 3u64]) {
+        .Ok(g) => g
+        .Err(h) => { shc_ph_cleanup_u(z, z, state_g, 0u64, 0u64, 0u64, stage); return h }
+    }
+
+    if !accessible_bytes(ppv, 8u64, true) || !ShcoreExtHost.output_span_still_valid(ppv, 8u64, out_tok) {
+        shc_ph_cleanup_u(z, remote_g, state_g, 0u64, 0u64, 0u64, stage)
+        return E_POINTER
+    }
+    wr_u64(ppv, 0u64)
+
+    let .Some(iid) = req_iid else { shc_ph_cleanup_u(z, remote_g, state_g, 0u64, 0u64, 0u64, stage); return E_POINTER }
+    let .Some(units) = path_units else { shc_ph_cleanup_u(z, remote_g, state_g, 0u64, 0u64, 0u64, stage); return E_POINTER }
+    if !is_supported_ras_iid(iid) { shc_ph_cleanup_u(z, remote_g, state_g, 0u64, 0u64, 0u64, stage); return E_NOINTERFACE }
+    let .Some(raw_str) = wunits_to_str_strict(units.view_of()) else {
+        shc_ph_cleanup_u(z, remote_g, state_g, 0u64, 0u64, 0u64, stage)
+        return E_INVALIDARG
+    }
+    if !ph_validate_drive_path_str(raw_str) {
+        shc_ph_cleanup_u(z, remote_g, state_g, 0u64, 0u64, 0u64, stage)
+        return E_INVALIDARG
+    }
+
+    let pinned = try {
+        ShcoreExtHost.open_pinned_local_file(raw_str)?
+    } catch {
+        HrError.Hr(h) => { shc_ph_cleanup_u(z, remote_g, state_g, 0u64, 0u64, 0u64, stage); return h }
+    }
+    let pin_tok = pinned.token
+    let ident = pinned.identity
+    let win_path = move pinned.win_path
+    if ident.len > MAX_PLACEHOLDER_FILE_BYTES {
+        let _ = ShcoreExtHost.close_handle(pinned.guest_handle)
+        shc_ph_cleanup_u(z, remote_g, state_g, 0u64, 0u64, pin_tok, stage)
+        return HRESULT_FILE_TOO_LARGE
+    }
+    let mfh_res: Result<(u64, u64), i32> = match ShcoreExtStateLease.take() {
+        .Some(st) => {
+            let r = alloc_managed_file_with_gen(mut st, pinned.guest_handle)
+            ShcoreExtStateLease.put(move st)
+            r
+        }
+        .None => .Err(E_FAIL)
+    }
+    let mfh = match mfh_res {
+        .Ok(pair) => pair
+        .Err(h) => {
+            let _ = ShcoreExtHost.close_handle(pinned.guest_handle)
+            shc_ph_cleanup_u(z, remote_g, state_g, 0u64, 0u64, pin_tok, stage)
+            return h
+        }
+    }
+
+    let upd_fn = match shc_ph_guard_u(state_g, 3u64) {
+        .Ok(m) => m
+        .Err(h) => { shc_ph_cleanup_u(z, remote_g, state_g, mfh.0, mfh.1, pin_tok, stage); return h }
+    }
+    wr_guid(stage + 32u64, IID_IFILE_CHUNK_MAP)
+    wr_u64(stage + 64u64, 0u64)
+    let hr_u = shc_ph_call_hr_u(upd_fn, [state_g.ptr, mfh.0, stage + 32u64, stage + 64u64])
+    if hr_u < 0i32 { shc_ph_cleanup_u(z, remote_g, state_g, mfh.0, mfh.1, pin_tok, stage); return hr_u }
+    let raw_map = rd_u64(stage + 64u64)
+    if !ShcoreExtHost.verify_pinned_identity(pin_tok, ident, win_path) {
+        shc_ph_safe_release_u(raw_map)
+        shc_ph_cleanup_u(z, remote_g, state_g, mfh.0, mfh.1, pin_tok, stage)
+        return HRESULT_FILE_INVALID
+    }
+    if raw_map == 0u64 { shc_ph_cleanup_u(z, remote_g, state_g, mfh.0, mfh.1, pin_tok, stage); return E_UNEXPECTED }
+    let chunk_g = match shc_ph_capture_u(raw_map, [0u64, 2u64, 3u64, 4u64, 6u64]) {
+        .Ok(g) => g
+        .Err(h) => { shc_ph_cleanup_u(z, remote_g, state_g, mfh.0, mfh.1, pin_tok, stage); return h }
+    }
+
+    let gs_fn = match shc_ph_guard_u(chunk_g, 3u64) {
+        .Ok(m) => m
+        .Err(h) => { shc_ph_cleanup_u(chunk_g, remote_g, state_g, mfh.0, mfh.1, pin_tok, stage); return h }
+    }
+    wr_u64(stage + 72u64, std.u64.MAX)
+    let hr_gs = shc_ph_call_hr_u(gs_fn, [chunk_g.ptr, stage + 72u64])
+    if !ShcoreExtHost.verify_pinned_identity(pin_tok, ident, win_path) {
+        shc_ph_cleanup_u(chunk_g, remote_g, state_g, mfh.0, mfh.1, pin_tok, stage)
+        return if hr_gs < 0i32 { hr_gs } else { HRESULT_FILE_INVALID }
+    }
+    if hr_gs < 0i32 { shc_ph_cleanup_u(chunk_g, remote_g, state_g, mfh.0, mfh.1, pin_tok, stage); return hr_gs }
+    let rep_sz = rd_u64(stage + 72u64)
+    if rep_sz > MAX_PLACEHOLDER_FILE_BYTES || rep_sz != ident.len {
+        shc_ph_cleanup_u(chunk_g, remote_g, state_g, mfh.0, mfh.1, pin_tok, stage)
+        return HRESULT_INVALID_DATA
+    }
+
+    let gc_fn = match shc_ph_guard_u(chunk_g, 4u64) {
+        .Ok(m) => m
+        .Err(h) => { shc_ph_cleanup_u(chunk_g, remote_g, state_g, mfh.0, mfh.1, pin_tok, stage); return h }
+    }
+    wr_u32(stage + 80u64, 0u32)
+    let hr_gc = shc_ph_call_hr_u(gc_fn, [chunk_g.ptr, stage + 80u64])
+    if !ShcoreExtHost.verify_pinned_identity(pin_tok, ident, win_path) {
+        shc_ph_cleanup_u(chunk_g, remote_g, state_g, mfh.0, mfh.1, pin_tok, stage)
+        return if hr_gc < 0i32 { hr_gc } else { HRESULT_FILE_INVALID }
+    }
+    if hr_gc < 0i32 { shc_ph_cleanup_u(chunk_g, remote_g, state_g, mfh.0, mfh.1, pin_tok, stage); return hr_gc }
+    let comp = rd_u32(stage + 80u64)
+    if comp == 0u32 || comp == 1u32 {
+        shc_ph_cleanup_u(chunk_g, remote_g, state_g, mfh.0, mfh.1, pin_tok, stage)
+        return HRESULT_NOT_SUPPORTED
+    }
+    if comp != FILE_COMPLETION_COMPLETE {
+        shc_ph_cleanup_u(chunk_g, remote_g, state_g, mfh.0, mfh.1, pin_tok, stage)
+        return HRESULT_INVALID_DATA
+    }
+
+    let gu_fn = match shc_ph_guard_u(chunk_g, 6u64) {
+        .Ok(m) => m
+        .Err(h) => { shc_ph_cleanup_u(chunk_g, remote_g, state_g, mfh.0, mfh.1, pin_tok, stage); return h }
+    }
+    wr_u64(stage + 88u64, 0u64)
+    wr_u64(stage + 96u64, std.u64.MAX)
+    let hr_gu = shc_ph_call_hr_u(gu_fn, [chunk_g.ptr, 0u64, ident.len, 1u64, stage + 88u64, stage + 96u64])
+    if !ShcoreExtHost.verify_pinned_identity(pin_tok, ident, win_path) {
+        shc_ph_cleanup_u(chunk_g, remote_g, state_g, mfh.0, mfh.1, pin_tok, stage)
+        return if hr_gu < 0i32 { hr_gu } else { HRESULT_FILE_INVALID }
+    }
+    if hr_gu < 0i32 { shc_ph_cleanup_u(chunk_g, remote_g, state_g, mfh.0, mfh.1, pin_tok, stage); return hr_gu }
+    let u_off = rd_u64(stage + 88u64)
+    let u_len = rd_u64(stage + 96u64)
+    if u_len == std.u64.MAX || u_off != 0u64 {
+        shc_ph_cleanup_u(chunk_g, remote_g, state_g, mfh.0, mfh.1, pin_tok, stage)
+        return HRESULT_INVALID_DATA
+    }
+    if u_len != 0u64 {
+        shc_ph_cleanup_u(chunk_g, remote_g, state_g, mfh.0, mfh.1, pin_tok, stage)
+        return HRESULT_NOT_SUPPORTED
+    }
+
+    let ok_guards = shc_ph_guard_u(chunk_g, 2u64).is_ok()
+        && shc_ph_guard_u(remote_g, 2u64).is_ok()
+        && shc_ph_guard_u(state_g, 2u64).is_ok()
+    if !ok_guards {
+        shc_ph_cleanup_u(chunk_g, remote_g, state_g, mfh.0, mfh.1, pin_tok, stage)
+        return E_POINTER
+    }
+
+    let ras: u64 = 0u64
+    let hr_ras: i32 = E_OUTOFMEMORY
+    let pin_owned_by_stream = false
+    if ShcoreExtStateLease.take() is .Some(st) {
+        if ensure_com_vtables(mut st) {
+            let pstm = alloc_com_obj(mut st, st.vtables.pstm)
+            if pstm != 0u64 {
+                pin_owned_by_stream = true
+                st.pinned_streams.insert(pstm, PinnedStreamEntry {
+                    token: pin_tok
+                    identity: ident
+                    win_path_z: str_to_wunits(win_path)
+                    pos: 0u64
+                    refs: 1u32
+                })
+                wr_guid(stage, iid)
+                wr_u64(stage + 48u64, 0u64)
+                hr_ras = create_ras_over_stream_raw(mut st, pstm, 0i32, stage, stage + 48u64)
+                ras = rd_u64(stage + 48u64)
+                let _ = com_release(mut st, pstm)
+            }
+        }
+        ShcoreExtStateLease.put(move st)
+    } else {
+        hr_ras = E_FAIL
+    }
+    if hr_ras < 0i32 || ras == 0u64 {
+        let rem_tok = if pin_owned_by_stream { 0u64 } else { pin_tok }
+        shc_ph_cleanup_u(chunk_g, remote_g, state_g, mfh.0, mfh.1, rem_tok, stage)
+        return if hr_ras < 0i32 { hr_ras } else { E_UNEXPECTED }
+    }
+
+    shc_ph_release_guard_u(chunk_g)
+    shc_ph_release_guard_u(remote_g)
+    shc_ph_release_guard_u(state_g)
+    let intact = false
+    if ShcoreExtStateLease.take() is .Some(st) {
+        intact = managed_file_intact(st, mfh.0, mfh.1)
+        release_managed_file_pinned(mut st, mfh.0, mfh.1)
+        state_heap_free(mut st, stage)
+        if st.active_staged_frames > 0u32 { st.active_staged_frames -= 1u32 }
+        ShcoreExtStateLease.put(move st)
+    }
+    if !intact {
+        shc_com_release_unlocked(ras)
+        return E_POINTER
+    }
+    if !ShcoreExtHost.verify_pinned_identity(pin_tok, ident, win_path) {
+        shc_com_release_unlocked(ras)
+        return HRESULT_FILE_INVALID
+    }
+    if !accessible_bytes(ppv, 8u64, true) || !ShcoreExtHost.output_span_still_valid(ppv, 8u64, out_tok) {
+        shc_com_release_unlocked(ras)
+        return E_POINTER
+    }
+    wr_u64(ppv, ras)
+    S_OK
+}
+
+priv fn shc_create_placeholder_unlocked(a: Win64Args) -> ShcoreExtUnlockedResult needs {
+    port_guest_mem.GuestMemSys, ShcoreExtHost, ShcoreExtStateLease
+} {
+    let .Some(st) = ShcoreExtStateLease.take() else { return .StateUnavailable }
+    if st.destroyed {
+        ShcoreExtStateLease.put(move st)
+        return .Fallback
+    }
+    if st.placeholder_depth >= MAX_PLACEHOLDER_DEPTH {
+        ShcoreExtStateLease.put(move st)
+        return .Handled(ret_i32(E_FAIL))
+    }
+    st.placeholder_depth += 1u32
+    ShcoreExtStateLease.put(move st)
+    let hr = shc_create_placeholder_impl_u(a)
+    if ShcoreExtStateLease.take() is .Some(st2) {
+        if st2.placeholder_depth > 0u32 { st2.placeholder_depth -= 1u32 }
+        ShcoreExtStateLease.put(move st2)
+    }
+    .Handled(ret_i32(hr))
+}
+
 /// Dispatch callback-invoking `win32_shcore_ext` tokens under `ShcoreExtStateLease`.
 pub fn try_dispatch_unlocked(
     va: u64,
@@ -958,6 +1328,7 @@ pub fn try_dispatch_unlocked(
 } {
     if export_id_from_va_at(DISPATCH_BASE, DISPATCH_STRIDE, va) is .Some(id) {
         if id == 71u32 { return ras_copy_async_unlocked(a) }
+        if id == 72u32 { return shc_create_placeholder_unlocked(a) }
         if id == 85u32 { return shc_create_oplock_unlocked(a.arg(0u64), a.arg(1u64)) }
         return .Fallback
     }

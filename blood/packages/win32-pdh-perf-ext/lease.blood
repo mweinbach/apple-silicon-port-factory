@@ -1,0 +1,674 @@
+// SPDX-License-Identifier: MIT OR Apache-2.0
+// Ported from crates/win32-rt/src/misc/pdh/dialogs.rs.
+
+/// Ownership-transfer lease service and unlocked re-entrant dispatchers for
+/// `win32_pdh_perf_ext` (slot `0x89`), releasing `PdhPerfExtState` across
+/// `PdhBrowseCounters{A,W,HA,HW}`, `PdhSelectDataSource{A,W}`,
+/// `PdhVbCreateCounterPathList`, `PdhVbGetOneCounterPath`, and
+/// `INTERNAL_CB_DIALOG_PROC` dialog callbacks (`zero_counters`).
+namespace win32_pdh_perf_ext
+
+/// Ownership-transfer lease over `PdhPerfExtState` (matches
+/// `gen_win32_shards.py` `"lease_service": true` contract).
+pub service PdhPerfExtStateLease {
+    fn take() -> Option<PdhPerfExtState>
+    fn put(move st: PdhPerfExtState)
+}
+
+/// Outcome of `try_dispatch_unlocked`.
+@derive(Copy)
+pub enum PdhPerfExtUnlockedResult {
+    Handled(u64)
+    StateUnavailable
+    Fallback
+}
+
+priv fn pdh_finish_session_u(token: i64, hwnd: u64, status: i32, ok: bool) needs {
+    PdhPerfExtHost, PdhPerfExtStateLease
+} {
+    let should_end = false
+    if PdhPerfExtStateLease.take() is .Some(st) {
+        if find_session_idx(st, token) is .Some(idx) {
+            if !st.dialog_sessions[idx].ended {
+                st.dialog_sessions[idx].ended = true
+                st.dialog_sessions[idx].status = status
+                should_end = true
+            }
+        }
+        PdhPerfExtStateLease.put(move st)
+    }
+    if should_end {
+        PdhPerfExtHost.end_dialog(hwnd, if ok { 1i64 } else { 0i64 })
+    }
+}
+
+priv fn pdh_browse_refresh_items_u(hwnd: u64, src: PdhSource, flags: u32) needs {
+    PdhPerfExtHost, PdhPerfExtStateLease
+} {
+    let .Some(obj) = lb_selected(hwnd, IDC_PDH_OBJECTS) else { return }
+    let m_opt: Option<str> = match PdhPerfExtHost.get_dlg_item_text(hwnd, IDC_PDH_MACHINE, 260u64) {
+        .Some(m) => {
+            let t = trim_ascii(m)
+            if t.is_empty() { .None } else { .Some(t.clone()) }
+        }
+        .None => .None
+    }
+    let items_opt: Option<(Vec<str>, Option<Vec<str>>)> = .None
+    if PdhPerfExtStateLease.take() is .Some(st) {
+        items_opt = (try pdh_items_for_source(st, src, m_opt, obj)).ok()
+        PdhPerfExtStateLease.put(move st)
+    }
+    let .Some((counters, inst_opt)) = items_opt else { return }
+    lb_populate(hwnd, IDC_PDH_COUNTERS, counters.view_of())
+    let insts: Vec<str> = []
+    if inst_opt is .Some(il) {
+        if !il.is_empty() && (flags & FLAG_WILDCARD_INSTANCES) != 0u32 {
+            insts.push("*")
+        }
+        for i in 0u64..il.len() { insts.push(il[i].clone()) }
+    }
+    lb_populate(hwnd, IDC_PDH_INSTANCES, insts.view_of())
+    browse_sync_path(hwnd, flags)
+}
+
+priv fn pdh_handle_browse_msg_u(
+    token: i64,
+    hwnd: u64,
+    msg: u32,
+    wp: u64,
+    cfg_va: u64,
+    wide: bool,
+    flags: u32,
+    src: PdhSource,
+    cb: u64,
+    cb_arg: u64,
+    init_path: Option<str>,
+    delivered_via_cb: bool,
+    move selected_snap: Vec<str>,
+) -> u64 needs { port_guest_mem.GuestMemSys, PdhPerfExtHost, PdhPerfExtStateLease } {
+    let single = (flags & FLAG_SINGLE_COUNTER_PER_DIALOG) != 0u32
+    if msg == WM_INITDIALOG {
+        let machines: Vec<str> = []
+        if PdhPerfExtStateLease.take() is .Some(st) {
+            machines = (try pdh_machines_for_source(st, src)).ok() ?? []
+            PdhPerfExtStateLease.put(move st)
+        }
+        let def_m = if machines.is_empty() {
+            "\\\\${PdhPerfExtHost.computer_name()}"
+        } else {
+            machines[0u64].clone()
+        }
+        PdhPerfExtHost.set_dlg_item_text(hwnd, IDC_PDH_MACHINE, def_m)
+        if (flags & (FLAG_DISABLE_MACHINE_SELECTION | FLAG_LOCAL_COUNTERS_ONLY)) != 0u32 {
+            let ctrl = PdhPerfExtHost.get_dlg_item(hwnd, IDC_PDH_MACHINE)
+            if ctrl != 0u64 { PdhPerfExtHost.enable_window(ctrl, false) }
+        }
+        let objects: Vec<str> = []
+        if PdhPerfExtStateLease.take() is .Some(st) {
+            objects = (try pdh_objects_for_source(st, src, .Some(move def_m))).ok() ?? []
+            PdhPerfExtStateLease.put(move st)
+        }
+        lb_populate(hwnd, IDC_PDH_OBJECTS, objects.view_of())
+        pdh_browse_refresh_items_u(hwnd, src, flags)
+        if init_path is .Some(ip) {
+            if !ip.is_empty() { PdhPerfExtHost.set_dlg_item_text(hwnd, IDC_PDH_PATH, ip) }
+        }
+        return 1u64
+    }
+    if msg != WM_COMMAND { return 0u64 }
+    let id = (wp & 0xFFFFu64).to_u32().cast_signed()
+    let code = ((wp >> 16u64) & 0xFFFFu64).to_u16()
+    if id == IDC_PDH_OBJECTS && code == LBN_SELCHANGE {
+        pdh_browse_refresh_items_u(hwnd, src, flags)
+        return 1u64
+    }
+    if (id == IDC_PDH_COUNTERS || id == IDC_PDH_INSTANCES) && code == LBN_SELCHANGE {
+        browse_sync_path(hwnd, flags)
+        return 1u64
+    }
+    if id == IDCANCEL && code == 0u16 {
+        pdh_finish_session_u(token, hwnd, PDH_DIALOG_CANCELLED, false)
+        return 1u64
+    }
+    if id == IDC_PDH_ADD && code == 0u16 {
+        let .Some(path) = browse_current_valid_path(hwnd, flags) else { return 1u64 }
+        if single {
+            let one: Vec<str> = [move path]
+            let (rc, _) = browse_deliver(cfg_va, wide, true, cb, cb_arg, one.view_of())
+            pdh_finish_session_u(token, hwnd, rc, rc == ERROR_SUCCESS_I32)
+            return 1u64
+        }
+        if cb != 0u64 {
+            let one: Vec<str> = [move path]
+            let (rc, via_cb) = browse_deliver(cfg_va, wide, false, cb, cb_arg, one.view_of())
+            if via_cb {
+                if PdhPerfExtStateLease.take() is .Some(st) {
+                    if find_session_idx(st, token) is .Some(si) {
+                        let upd: Option<BrowseDialogData> = match st.dialog_sessions[si].kind {
+                            .Browse(b) => {
+                                let nb = b.clone()
+                                nb.delivered_via_cb = true
+                                .Some(move nb)
+                            }
+                            _ => .None
+                        }
+                        if upd is .Some(nb) { st.dialog_sessions[si].kind = .Browse(move nb) }
+                    }
+                    PdhPerfExtStateLease.put(move st)
+                }
+            }
+            if rc != ERROR_SUCCESS_I32 { pdh_finish_session_u(token, hwnd, rc, false) }
+        } else {
+            if PdhPerfExtStateLease.take() is .Some(st) {
+                if find_session_idx(st, token) is .Some(si) {
+                    let upd: Option<BrowseDialogData> = match st.dialog_sessions[si].kind {
+                        .Browse(b) => {
+                            let nb = b.clone()
+                            nb.selected.push(move path)
+                            .Some(move nb)
+                        }
+                        _ => .None
+                    }
+                    if upd is .Some(nb) { st.dialog_sessions[si].kind = .Browse(move nb) }
+                }
+                PdhPerfExtStateLease.put(move st)
+            }
+        }
+        return 1u64
+    }
+    if id == IDOK && code == 0u16 {
+        if single {
+            let .Some(path) = browse_current_valid_path(hwnd, flags) else {
+                pdh_finish_session_u(token, hwnd, PDH_NO_DIALOG_DATA, false)
+                return 1u64
+            }
+            let one: Vec<str> = [move path]
+            let (rc, _) = browse_deliver(cfg_va, wide, true, cb, cb_arg, one.view_of())
+            pdh_finish_session_u(token, hwnd, rc, rc == ERROR_SUCCESS_I32)
+            return 1u64
+        }
+        if cb != 0u64 {
+            if !delivered_via_cb {
+                if browse_current_valid_path(hwnd, flags) is .Some(path) {
+                    let one: Vec<str> = [move path]
+                    let (rc, _) = browse_deliver(cfg_va, wide, false, cb, cb_arg, one.view_of())
+                    pdh_finish_session_u(token, hwnd, rc, rc == ERROR_SUCCESS_I32)
+                    return 1u64
+                }
+            }
+            pdh_finish_session_u(token, hwnd, ERROR_SUCCESS_I32, true)
+            return 1u64
+        }
+        let list = move selected_snap
+        if list.is_empty() {
+            if browse_current_valid_path(hwnd, flags) is .Some(path) { list.push(move path) }
+        }
+        if list.is_empty() {
+            pdh_finish_session_u(token, hwnd, PDH_NO_DIALOG_DATA, false)
+            return 1u64
+        }
+        let (rc, _) = browse_deliver(cfg_va, wide, false, 0u64, 0u64, list.view_of())
+        pdh_finish_session_u(token, hwnd, rc, rc == ERROR_SUCCESS_I32)
+        return 1u64
+    }
+    0u64
+}
+
+priv fn pdh_set_select_chosen_u(token: i64, move val: str) needs { PdhPerfExtStateLease } {
+    if PdhPerfExtStateLease.take() is .Some(st) {
+        if find_session_idx(st, token) is .Some(si) {
+            let upd: Option<SelectSourceDialogData> = match st.dialog_sessions[si].kind {
+                .SelectSource(s) => {
+                    let ns = s.clone()
+                    ns.chosen = .Some(move val)
+                    .Some(move ns)
+                }
+                _ => .None
+            }
+            if upd is .Some(ns) { st.dialog_sessions[si].kind = .SelectSource(move ns) }
+        }
+        PdhPerfExtStateLease.put(move st)
+    }
+}
+
+priv fn pdh_handle_select_msg_u(
+    token: i64,
+    hwnd: u64,
+    msg: u32,
+    wp: u64,
+    file_only: bool,
+    initial: Option<str>,
+) -> u64 needs { PdhPerfExtHost, PdhPerfExtStateLease } {
+    if msg == WM_INITDIALOG {
+        let rt = PdhPerfExtHost.get_dlg_item(hwnd, IDC_DS_REALTIME)
+        let lf = PdhPerfExtHost.get_dlg_item(hwnd, IDC_DS_LOGFILE)
+        let has_init = match initial { .Some(s) => !s.is_empty(), .None => false }
+        if file_only {
+            if rt != 0u64 {
+                let _ = PdhPerfExtHost.send_message_w(rt, BM_SETCHECK, 0u64, 0i64)
+                PdhPerfExtHost.enable_window(rt, false)
+            }
+            if lf != 0u64 { let _ = PdhPerfExtHost.send_message_w(lf, BM_SETCHECK, 1u64, 0i64) }
+        } else if has_init {
+            if lf != 0u64 { let _ = PdhPerfExtHost.send_message_w(lf, BM_SETCHECK, 1u64, 0i64) }
+        } else if rt != 0u64 {
+            let _ = PdhPerfExtHost.send_message_w(rt, BM_SETCHECK, 1u64, 0i64)
+        }
+        if initial is .Some(init) { PdhPerfExtHost.set_dlg_item_text(hwnd, IDC_DS_PATH, init) }
+        return 1u64
+    }
+    if msg != WM_COMMAND { return 0u64 }
+    let id = (wp & 0xFFFFu64).to_u32().cast_signed()
+    let code = ((wp >> 16u64) & 0xFFFFu64).to_u16()
+    if code != 0u16 { return 0u64 }
+    if id == IDCANCEL {
+        pdh_finish_session_u(token, hwnd, PDH_DIALOG_CANCELLED, false)
+        return 1u64
+    }
+    if id == IDOK {
+        let rt = PdhPerfExtHost.get_dlg_item(hwnd, IDC_DS_REALTIME)
+        let path = trim_ascii(PdhPerfExtHost.get_dlg_item_text(hwnd, IDC_DS_PATH, MAX_DLG_PATH_CHARS) ?? "").clone()
+        let rt_checked = !file_only
+            && rt != 0u64
+            && PdhPerfExtHost.send_message_w(rt, BM_GETCHECK, 0u64, 0i64) == 1i64
+            && path.is_empty()
+        if rt_checked || (path.is_empty() && !file_only) {
+            pdh_set_select_chosen_u(token, "")
+            pdh_finish_session_u(token, hwnd, ERROR_SUCCESS_I32, true)
+            return 1u64
+        }
+        if path.is_empty() {
+            pdh_finish_session_u(token, hwnd, PDH_NO_DIALOG_DATA, false)
+            return 1u64
+        }
+        match (try pdh_read_log_str(path)) {
+            .Ok(_) => {
+                pdh_set_select_chosen_u(token, move path)
+                pdh_finish_session_u(token, hwnd, ERROR_SUCCESS_I32, true)
+            }
+            .Err(PdhError.Code(e)) => pdh_finish_session_u(token, hwnd, e, false)
+        }
+        return 1u64
+    }
+    0u64
+}
+
+priv fn pdh_dialog_proc_u(hwnd: u64, msg: u32, wp: u64, lp: i64) -> PdhPerfExtUnlockedResult needs {
+    port_guest_mem.GuestMemSys, PdhPerfExtHost, PdhPerfExtStateLease
+} {
+    let .Some(st) = PdhPerfExtStateLease.take() else { return .StateUnavailable }
+    if st.destroyed {
+        PdhPerfExtStateLease.put(move st)
+        return .Fallback
+    }
+    let token: i64 = 0i64
+    if msg == WM_INITDIALOG {
+        if st.dialog_sessions.is_empty() {
+            PdhPerfExtStateLease.put(move st)
+            return .Handled(0u64)
+        }
+        let last = st.dialog_sessions.len() - 1u64
+        if st.dialog_sessions[last].token != lp || st.dialog_sessions[last].hwnd != 0u64 {
+            PdhPerfExtStateLease.put(move st)
+            return .Handled(0u64)
+        }
+        st.dialog_sessions[last].hwnd = hwnd
+        token = lp
+    } else {
+        let i = st.dialog_sessions.len()
+        while i > 0u64 {
+            i -= 1u64
+            if st.dialog_sessions[i].hwnd == hwnd {
+                token = st.dialog_sessions[i].token
+                break
+            }
+        }
+        if token == 0i64 {
+            PdhPerfExtStateLease.put(move st)
+            return .Handled(0u64)
+        }
+    }
+    let .Some(idx) = find_session_idx(st, token) else {
+        PdhPerfExtStateLease.put(move st)
+        return .Handled(0u64)
+    }
+    if msg == WM_CLOSE {
+        PdhPerfExtStateLease.put(move st)
+        pdh_finish_session_u(token, hwnd, PDH_DIALOG_CANCELLED, false)
+        return .Handled(1u64)
+    }
+    match st.dialog_sessions[idx].kind {
+        .Browse(bd) => {
+            let cfg_va = bd.cfg_va
+            let wide = bd.wide
+            let flags = bd.flags
+            let src = bd.source
+            let cb = bd.callback
+            let cb_arg = bd.callback_arg
+            let init_path = bd.init_path.clone()
+            let deliv = bd.delivered_via_cb
+            let sel = bd.selected.clone()
+            PdhPerfExtStateLease.put(move st)
+            .Handled(pdh_handle_browse_msg_u(token, hwnd, msg, wp, cfg_va, wide, flags, src, cb, cb_arg, init_path, deliv, move sel))
+        }
+        .SelectSource(sd) => {
+            let fo = sd.file_only
+            let init = sd.initial.clone()
+            PdhPerfExtStateLease.put(move st)
+            .Handled(pdh_handle_select_msg_u(token, hwnd, msg, wp, fo, init))
+        }
+    }
+}
+
+priv fn pdh_session_ended_u(token: i64) -> bool needs { PdhPerfExtStateLease } {
+    let .Some(st) = PdhPerfExtStateLease.take() else { return true }
+    let ended = match find_session_idx(st, token) {
+        .Some(si) => st.dialog_sessions[si].ended
+        .None => true
+    }
+    PdhPerfExtStateLease.put(move st)
+    ended
+}
+
+priv fn pdh_run_dialog_session_u(
+    owner: u64,
+    template: [u8],
+    move kind: DialogSessionKind,
+) -> (bool, i32, Option<str>) needs { PdhPerfExtHost, PdhPerfExtStateLease } {
+    let .Some(st) = PdhPerfExtStateLease.take() else { return (false, PDH_DIALOG_CANCELLED, .None) }
+    let token = st.next_dialog_token
+    st.next_dialog_token += 1i64
+    if st.next_dialog_token <= 0i64 { st.next_dialog_token = 1i64 }
+    st.dialog_sessions.push(DialogSession {
+        token
+        hwnd: 0u64
+        ended: false
+        status: PDH_DIALOG_CANCELLED
+        kind: move kind
+    })
+    let proc_va = internal_cb_token(st, INTERNAL_CB_DIALOG_PROC)
+    PdhPerfExtStateLease.put(move st)
+
+    let ok = false
+    if PdhPerfExtHost.is_interactive_ui() {
+        ok = match PdhPerfExtHost.dialog_box_indirect(template, owner, proc_va, token) {
+            .Some(v) => v >= 0i64
+            .None => false
+        }
+    } else {
+        let prev = PdhPerfExtHost.get_focus()
+        let hdlg = PdhPerfExtHost.create_dialog_indirect(template, owner, proc_va, token)
+        if hdlg != 0u64 {
+            ok = true
+            if !pdh_session_ended_u(token) && owner != 0u64 && PdhPerfExtHost.window_exists(owner) {
+                let _ = PdhPerfExtHost.send_message_w(owner, WM_ENTERIDLE, 0u64, hdlg.cast_signed())
+            }
+            for _ in 0u64..64u64 {
+                if pdh_session_ended_u(token) || !PdhPerfExtHost.window_exists(hdlg) { break }
+                let .Some(msg) = PdhPerfExtHost.peek_message(hdlg) else { break }
+                if msg.message == WM_QUIT {
+                    PdhPerfExtHost.post_quit_message(low_i32(msg.wparam))
+                    break
+                }
+                if !PdhPerfExtHost.is_dialog_message(hdlg, msg) {
+                    PdhPerfExtHost.dispatch_message(msg)
+                }
+            }
+            if PdhPerfExtHost.window_exists(hdlg) { PdhPerfExtHost.destroy_window(hdlg) }
+            if prev != 0u64 && PdhPerfExtHost.window_exists(prev) { PdhPerfExtHost.set_focus(prev) }
+        }
+    }
+
+    let out_status = PDH_DIALOG_CANCELLED
+    let out_chosen: Option<str> = .None
+    if PdhPerfExtStateLease.take() is .Some(st2) {
+        if find_session_idx(st2, token) is .Some(si) {
+            out_status = st2.dialog_sessions[si].status
+            match st2.dialog_sessions[si].kind {
+                .SelectSource(s) => { out_chosen = s.chosen.clone() }
+                _ => {}
+            }
+            let kept: Vec<DialogSession> = []
+            let n = st2.dialog_sessions.len()
+            for _ in 0u64..n {
+                if (try st2.dialog_sessions.pop()) is .Ok(item) {
+                    if item.token != token { kept.push(move item) }
+                }
+            }
+            let kn = kept.len()
+            for _ in 0u64..kn {
+                if (try kept.pop()) is .Ok(item) { st2.dialog_sessions.push(move item) }
+            }
+        }
+        PdhPerfExtStateLease.put(move st2)
+    }
+    (ok, out_status, move out_chosen)
+}
+
+priv fn pdh_browse_counters_inner_u(cfg_va: u64, wide: bool, by_handle: bool) -> i32 needs {
+    port_guest_mem.GuestMemSys, PdhPerfExtHost, PdhPerfExtStateLease
+} {
+    if !writable(cfg_va, 72u64) { return PDH_INVALID_ARGUMENT }
+    let flags = rd_u32(cfg_va)
+    let owner = rd_u64(cfg_va + 8u64)
+    if owner != 0u64 && !PdhPerfExtHost.is_window(owner) { return PDH_INVALID_ARGUMENT }
+    let src_raw = rd_u64(cfg_va + 16u64)
+    let src_res: Result<PdhSource, i32> = match PdhPerfExtStateLease.take() {
+        .Some(st) => {
+            let r: Result<PdhSource, i32> = if by_handle {
+                match (try pdh_source_lookup(st, src_raw)) {
+                    .Ok(s) => { retain_source(mut st, s); .Ok(s) }
+                    .Err(PdhError.Code(e)) => .Err(e)
+                }
+            } else {
+                match (try pdh_source_from_named_ptr(mut st, src_raw, wide)) {
+                    .Ok(s) => .Ok(s)
+                    .Err(PdhError.Code(e)) => .Err(e)
+                }
+            }
+            PdhPerfExtStateLease.put(move st)
+            r
+        }
+        .None => .Err(PDH_INVALID_ARGUMENT)
+    }
+    let src = match src_res { .Ok(s) => s, .Err(e) => return e }
+    let rc: i32 = if src is .Write(_) || src is .SqlWrite(_) {
+        PDH_INVALID_DATASOURCE
+    } else {
+        let return_buf = rd_u64(cfg_va + 24u64)
+        let return_cch = rd_u32(cfg_va + 32u64)
+        let callback = rd_u64(cfg_va + 40u64)
+        let callback_arg = rd_u64(cfg_va + 48u64)
+        let detail_level = rd_u32(cfg_va + 60u64)
+        let caption_ptr = rd_u64(cfg_va + 64u64)
+        let bad_detail = detail_level != 0u32 && detail_level != 100u32 && detail_level != 200u32 && detail_level != 300u32 && detail_level != 400u32
+        if bad_detail || (callback == 0u64 && (return_buf == 0u64 || return_cch == 0u32)) || (return_buf == 0u64 && return_cch != 0u32) {
+            PDH_INVALID_ARGUMENT
+        } else {
+            let cap_res: Result<str, i32> = if caption_ptr != 0u64 {
+                match (try pdh_read_text_required(caption_ptr, wide)) {
+                    .Ok(s) => .Ok(if s.is_empty() { "Browse Performance Counters" } else { s.clone() })
+                    .Err(PdhError.Code(e)) => .Err(e)
+                }
+            } else {
+                .Ok("Browse Performance Counters")
+            }
+            match cap_res {
+                .Err(e) => e
+                .Ok(caption) => {
+                    let init_path: Option<str> = if (flags & FLAG_INITIALIZE_PATH) != 0u32 && return_buf != 0u64 && return_cch > 0u32 {
+                        dlg_read_bounded_text(return_buf, return_cch.to_u64(), wide)
+                    } else {
+                        .None
+                    }
+                    let tmpl = browse_template(caption)
+                    let (ok, status, _) = pdh_run_dialog_session_u(
+                        owner,
+                        tmpl.view_of(),
+                        .Browse(BrowseDialogData {
+                            cfg_va
+                            wide
+                            flags
+                            source: src
+                            callback
+                            callback_arg
+                            init_path: move init_path
+                            selected: []
+                            delivered_via_cb: false
+                        }),
+                    )
+                    if !ok { PDH_DIALOG_CANCELLED } else { status }
+                }
+            }
+        }
+    }
+    if PdhPerfExtStateLease.take() is .Some(st2) {
+        release_source(mut st2, src)
+        PdhPerfExtStateLease.put(move st2)
+    }
+    rc
+}
+
+priv fn pdh_select_data_source_inner_u(owner: u64, flags: u32, out_buf: u64, buf_len: u64, wide: bool) -> i32 needs {
+    port_guest_mem.GuestMemSys, PdhPerfExtHost, PdhPerfExtStateLease
+} {
+    if (flags & (PDH_FLAGS_FILE_BROWSER_ONLY ^ std.u32.MAX)) != 0u32 || !writable(buf_len, 4u64) {
+        return PDH_INVALID_ARGUMENT
+    }
+    if owner != 0u64 && !PdhPerfExtHost.is_window(owner) { return PDH_INVALID_ARGUMENT }
+    let cap = rd_u32(buf_len)
+    if out_buf == 0u64 && cap != 0u32 { return PDH_INVALID_ARGUMENT }
+    let initial: Option<str> = if out_buf != 0u64 && cap > 0u32 {
+        dlg_read_bounded_text(out_buf, cap.to_u64(), wide)
+    } else {
+        .None
+    }
+    let file_only = (flags & PDH_FLAGS_FILE_BROWSER_ONLY) != 0u32
+    let tmpl = select_source_template(file_only)
+    let (ok, status, chosen_opt) = pdh_run_dialog_session_u(
+        owner,
+        tmpl.view_of(),
+        .SelectSource(SelectSourceDialogData {
+            file_only
+            initial: move initial
+            chosen: .None
+        }),
+    )
+    if !ok { return PDH_DIALOG_CANCELLED }
+    if status != ERROR_SUCCESS_I32 { return status }
+    let .Some(chosen) = chosen_opt else { return PDH_DIALOG_CANCELLED }
+    pdh_write_string_out(chosen, out_buf, buf_len, wide)
+}
+
+priv fn pdh_vb_create_list_inner_u(detail_level: u32, caption_ptr: u64) -> u32 needs {
+    port_guest_mem.GuestMemSys, PdhPerfExtHost, PdhPerfExtStateLease
+} {
+    if detail_level != 0u32 && detail_level != 100u32 && detail_level != 200u32 && detail_level != 300u32 && detail_level != 400u32 {
+        return 0u32
+    }
+    if caption_ptr != 0u64 && (try pdh_read_text_required(caption_ptr, false)).is_err() {
+        return 0u32
+    }
+    let raw_va = 0u64
+    let cfg_va = 0u64
+    if PdhPerfExtStateLease.take() is .Some(st) {
+        raw_va = state_heap_alloc(mut st, 16384u64, true)
+        cfg_va = state_heap_alloc(mut st, 72u64, true)
+        if raw_va == 0u64 || cfg_va == 0u64 {
+            state_heap_free(mut st, raw_va)
+            state_heap_free(mut st, cfg_va)
+            raw_va = 0u64
+            cfg_va = 0u64
+        }
+        PdhPerfExtStateLease.put(move st)
+    }
+    if raw_va == 0u64 || cfg_va == 0u64 { return 0u32 }
+    wr_u64(cfg_va + 24u64, raw_va)
+    wr_u32(cfg_va + 32u64, 16384u32)
+    wr_u32(cfg_va + 60u64, detail_level)
+    wr_u64(cfg_va + 64u64, caption_ptr)
+    let rc = pdh_browse_counters_inner_u(cfg_va, false, false)
+    let list: Vec<str> = []
+    if rc == ERROR_SUCCESS_I32 {
+        let raw = rd_bytes(raw_va, 16384u64)
+        let pos: u64 = 0u64
+        while pos < raw.len() && raw[pos] != 0u8 {
+            let end = pos
+            while end < raw.len() && raw[end] != 0u8 { end += 1u64 }
+            if (try std.text.from_utf8_slice(raw.view_of()[pos..end])) is .Ok(s) && !s.is_empty() {
+                list.push(move s)
+            }
+            pos = end + 1u64
+        }
+    }
+    let count = low_u32(list.len())
+    if PdhPerfExtStateLease.take() is .Some(st2) {
+        state_heap_free(mut st2, cfg_va)
+        state_heap_free(mut st2, raw_va)
+        st2.vb_path_list = move list
+        PdhPerfExtStateLease.put(move st2)
+    }
+    count
+}
+
+priv fn pdh_vb_get_one_inner_u(buf: u64, buf_len: u32, detail_level: u32, caption_ptr: u64) -> u32 needs {
+    port_guest_mem.GuestMemSys, PdhPerfExtHost, PdhPerfExtStateLease
+} {
+    if buf == 0u64 || buf_len == 0u32 || !writable(buf, buf_len.to_u64()) { return 0u32 }
+    if detail_level != 0u32 && detail_level != 100u32 && detail_level != 200u32 && detail_level != 300u32 && detail_level != 400u32 {
+        return 0u32
+    }
+    if caption_ptr != 0u64 && (try pdh_read_text_required(caption_ptr, false)).is_err() {
+        return 0u32
+    }
+    let cfg_va = 0u64
+    if PdhPerfExtStateLease.take() is .Some(st) {
+        cfg_va = state_heap_alloc(mut st, 72u64, true)
+        PdhPerfExtStateLease.put(move st)
+    }
+    if cfg_va == 0u64 { return 0u32 }
+    wr_u32(cfg_va, FLAG_SINGLE_COUNTER_PER_DIALOG)
+    wr_u64(cfg_va + 24u64, buf)
+    wr_u32(cfg_va + 32u64, buf_len)
+    wr_u32(cfg_va + 60u64, detail_level)
+    wr_u64(cfg_va + 64u64, caption_ptr)
+    let rc = pdh_browse_counters_inner_u(cfg_va, false, false)
+    if PdhPerfExtStateLease.take() is .Some(st2) {
+        state_heap_free(mut st2, cfg_va)
+        PdhPerfExtStateLease.put(move st2)
+    }
+    if rc != ERROR_SUCCESS_I32 { return 0u32 }
+    let cap = buf_len.to_u64()
+    let len: u64 = 0u64
+    while len < cap && rd_u8(buf + len) != 0u8 { len += 1u64 }
+    low_u32(len)
+}
+
+/// Dispatch PDH dialog exports and `INTERNAL_CB_DIALOG_PROC` without holding
+/// `PdhPerfExtState` across `DLGPROC` dispatch or guest browse callbacks.
+pub fn try_dispatch_unlocked(
+    va: u64,
+    a: Win64Args,
+) -> PdhPerfExtUnlockedResult needs { port_guest_mem.GuestMemSys, PdhPerfExtHost, PdhPerfExtStateLease } {
+    if internal_cb_slot_from_va_at(DISPATCH_BASE, DISPATCH_STRIDE, va) == .Some(INTERNAL_CB_DIALOG_PROC) {
+        return pdh_dialog_proc_u(a.rcx, low_u32(a.rdx), a.r8, a.r9.cast_signed())
+    }
+    let .Some(id) = export_id_from_va(va) else { return .Fallback }
+    let want = id == 22u32 || id == 23u32 || id == 24u32 || id == 25u32
+        || id == 130u32 || id == 131u32 || id == 148u32 || id == 153u32
+    if !want { return .Fallback }
+    let .Some(st) = PdhPerfExtStateLease.take() else { return .StateUnavailable }
+    let dead = st.destroyed
+    PdhPerfExtStateLease.put(move st)
+    if dead { return .Fallback }
+    match id {
+        22u32 => .Handled(res_i32(pdh_browse_counters_inner_u(a.rcx, false, false)).rax)
+        23u32 => .Handled(res_i32(pdh_browse_counters_inner_u(a.rcx, false, true)).rax)
+        24u32 => .Handled(res_i32(pdh_browse_counters_inner_u(a.rcx, true, true)).rax)
+        25u32 => .Handled(res_i32(pdh_browse_counters_inner_u(a.rcx, true, false)).rax)
+        130u32 => .Handled(res_i32(pdh_select_data_source_inner_u(a.rcx, low_u32(a.rdx), a.r8, a.r9, false)).rax)
+        131u32 => .Handled(res_i32(pdh_select_data_source_inner_u(a.rcx, low_u32(a.rdx), a.r8, a.r9, true)).rax)
+        148u32 => .Handled(res_u32(pdh_vb_create_list_inner_u(low_u32(a.rcx), a.rdx)).rax)
+        _ => .Handled(res_u32(pdh_vb_get_one_inner_u(a.rcx, low_u32(a.rdx), low_u32(a.r8), a.r9)).rax)
+    }
+}

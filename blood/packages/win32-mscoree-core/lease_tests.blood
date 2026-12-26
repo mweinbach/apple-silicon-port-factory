@@ -142,10 +142,14 @@ test "mscoree_core lease dispatch fallback busy clr gate and xml reentrancy" {
         let lref = slot.share()
         provide { TestHost(cfg), LtLease(move lref) } {
             let va_init_ee = DISPATCH_BASE + 4u64 * DISPATCH_STRIDE
+            let va_ee_reg = DISPATCH_BASE + 14u64 * DISPATCH_STRIDE
+            let va_ee_unreg = DISPATCH_BASE + 15u64 * DISPATCH_STRIDE
             let va_other = DISPATCH_BASE + 1u64 * DISPATCH_STRIDE
             assert try_dispatch_unlocked(0xFFFF_4000_0000_0000u64, t_a0()) is .Fallback
             assert try_dispatch_unlocked(va_other, t_a0()) is .Fallback
             assert try_dispatch_unlocked(va_init_ee, t_a1(0u64)) is .StateUnavailable
+            assert try_dispatch_unlocked(va_ee_reg, t_a1(0u64)) is .StateUnavailable
+            assert try_dispatch_unlocked(va_ee_unreg, t_a1(0u64)) is .StateUnavailable
 
             let .Ok(st) = try new() else { assert false; return }
             let b_out = mem + 0x100u64
@@ -164,6 +168,10 @@ test "mscoree_core lease dispatch fallback busy clr gate and xml reentrancy" {
 
             let pref = probe.share()
             provide { LtProbeHost(move pref) } {
+                let r0 = try_dispatch_unlocked(va_ee_reg, t_a1(0u64))
+                assert r0 is .Handled(v) && v == i32_to_rax(E_HANDLE)
+                let r0u = try_dispatch_unlocked(va_ee_unreg, t_a1(0u64))
+                assert r0u is .Handled(v) && v == i32_to_rax(E_HANDLE)
                 let r1 = try_dispatch_unlocked(va_init_ee, t_a1(0u64))
                 assert r1 is .Handled(v) && v == i32_to_rax(S_OK)
                 let r2 = try_dispatch_unlocked(run_va, t_a2(xp, (-1i32).cast_unsigned().to_u64()))
