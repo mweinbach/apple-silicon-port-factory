@@ -1,0 +1,323 @@
+// SPDX-License-Identifier: LGPL-2.1-or-later
+// Ported from crates/win32-rt/src/misc/windows_storage/mru115.rs
+// (CMruLongList_CreateInstance, CLSID_MruLongList IClassFactory; Wine 12 spec).
+// Copyright (C) 1993-2026 the Wine project authors.
+// See THIRD_PARTY_NOTICES.md and LICENSE-LGPL-2.1.
+
+/// Ownership-transfer lease service and unlocked re-entrant dispatchers for
+/// `win32_winstorage_e` (slot `0x76`), allowing `IMruDataList{,2}::{AddData,
+/// FindData}` comparator callbacks (`IMruDataCompare::CompareData` and raw
+/// `MRUDATACOMPAREPROC`) to re-enter `CMruLongList` without `BUSY re-entrant`
+/// collisions (`#44` `zero_mru115`).
+namespace win32_winstorage_e
+
+/// Ownership-transfer lease over `WinStorageEState` (matches
+/// `gen_win32_shards.py` `"lease_service": true` contract).
+pub service WinStorageEStateLease {
+    fn take() -> Option<WinStorageEState>
+    fn put(move st: WinStorageEState)
+}
+
+/// Outcome of `try_dispatch_unlocked`.
+@derive(Copy)
+pub enum WinStorageEUnlockedResult {
+    Handled(u64)
+    StateUnavailable
+    Fallback
+}
+
+priv fn invoke_target_unlocked(
+    fn_va: u64,
+    args: [u64],
+) -> Option<u64> needs { port_guest_mem.GuestMemSys, WinStorageEHost, WinStorageEStateLease } {
+    if is_com_vtable_va(fn_va) {
+        let .Some(state) = WinStorageEStateLease.take() else { return .None }
+        let out = invoke_target(mut state, fn_va, args)
+        WinStorageEStateLease.put(move state)
+        return out
+    }
+    WinStorageEHost.call_guest(fn_va, args)
+}
+
+priv fn com_release_quiet_unlocked(obj_va: u64) needs {
+    port_guest_mem.GuestMemSys, WinStorageEHost, WinStorageEStateLease
+} {
+    if obj_va == 0u64 { return }
+    let .Ok(fn_va) = validate_com_method(obj_va, 2u64) else { return }
+    let _ = invoke_target_unlocked(fn_va, [obj_va])
+}
+
+priv fn mru_unpin_unlocked(idx: u64) needs {
+    port_guest_mem.GuestMemSys, WinStorageEHost, WinStorageEStateLease
+} {
+    let .Some(state) = WinStorageEStateLease.take() else { return }
+    if state.destroyed || idx >= state.mrus.len() {
+        WinStorageEStateLease.put(move state)
+        return
+    }
+    state.mrus[idx].pins = sat_sub32(state.mrus[idx].pins, 1u32)
+    let cmp_to_release = 0u64
+    let hk_to_close = 0u64
+    if state.mrus[idx].alive && state.mrus[idx].retired && state.mrus[idx].pins == 0u32 {
+        mru_save_slots(mut state, idx)
+        state.mrus[idx].alive = false
+        let base = state.mrus[idx].base_va
+        hk_to_close = state.mrus[idx].hkey
+        cmp_to_release = state.mrus[idx].compare_obj
+        state.mrus[idx].base_va = 0u64
+        state.mrus[idx].hkey = 0u64
+        state.mrus[idx].compare_obj = 0u64
+        state.mrus[idx].slots.clear()
+        state.mrus[idx].order.clear()
+        free_com_header(mut state, base)
+    }
+    WinStorageEStateLease.put(move state)
+    if hk_to_close != 0u64 { WinStorageEHost.reg_close_key(hk_to_close) }
+    if cmp_to_release != 0u64 { com_release_quiet_unlocked(cmp_to_release) }
+}
+
+priv fn mru_compare_entries_unlocked(
+    cmp_obj: u64,
+    cmp_fn: u64,
+    flags: u32,
+    search: [u8],
+    stored: [u8],
+) -> Result<bool, i32> needs { port_guest_mem.GuestMemSys, WinStorageEHost, WinStorageEStateLease } {
+    if cmp_obj != 0u64 {
+        let compare_items = match validate_com_method(cmp_obj, 3u64) {
+            .Ok(t) => t
+            .Err(hr) => return .Err(hr)
+        }
+        let .Some(st) = WinStorageEStateLease.take() else { return .Err(E_FAIL) }
+        let p_va = priv_alloc(mut st, search.len())
+        let s_va = priv_alloc(mut st, stored.len())
+        if p_va == 0u64 || s_va == 0u64 {
+            priv_free(mut st, p_va)
+            priv_free(mut st, s_va)
+            WinStorageEStateLease.put(move st)
+            return .Err(E_OUTOFMEMORY)
+        }
+        guest_write_bytes(p_va, search)
+        guest_write_bytes(s_va, stored)
+        WinStorageEStateLease.put(move st)
+        let args: [u64; 5] = [cmp_obj, p_va, search.len(), s_va, stored.len()]
+        let ret = invoke_target_unlocked(compare_items, args)
+        if WinStorageEStateLease.take() is .Some(st2) {
+            priv_free(mut st2, p_va)
+            priv_free(mut st2, s_va)
+            WinStorageEStateLease.put(move st2)
+        }
+        let .Some(v) = ret else { return .Err(E_POINTER) }
+        return .Ok((v & 0xFFFFu64) == 0u64)
+    }
+    if cmp_fn != 0u64 {
+        if stored.len() != search.len() { return .Ok(false) }
+        if validate_function_ptr(cmp_fn) is .Err(hr) { return .Err(hr) }
+        let .Some(st) = WinStorageEStateLease.take() else { return .Err(E_FAIL) }
+        let p_va = priv_alloc(mut st, search.len())
+        let s_va = priv_alloc(mut st, stored.len())
+        if p_va == 0u64 || s_va == 0u64 {
+            priv_free(mut st, p_va)
+            priv_free(mut st, s_va)
+            WinStorageEStateLease.put(move st)
+            return .Err(E_OUTOFMEMORY)
+        }
+        guest_write_bytes(p_va, search)
+        guest_write_bytes(s_va, stored)
+        WinStorageEStateLease.put(move st)
+        let args: [u64; 3] = [p_va, s_va, search.len()]
+        let ret = invoke_target_unlocked(cmp_fn, args)
+        if WinStorageEStateLease.take() is .Some(st2) {
+            priv_free(mut st2, p_va)
+            priv_free(mut st2, s_va)
+            WinStorageEStateLease.put(move st2)
+        }
+        let .Some(v) = ret else { return .Err(E_POINTER) }
+        return .Ok((v & 0xFFFFu64) == 0u64)
+    }
+    let mode = flags & 0xFu32
+    if mode == MRULISTF_USE_ILISEQUAL {
+        let .Some(l1) = validate_pidl_bytes_len(search, search.len()) else { return .Ok(false) }
+        let .Some(l2) = validate_pidl_bytes_len(stored, stored.len()) else { return .Ok(false) }
+        let .Some(st) = WinStorageEStateLease.take() else { return .Err(E_FAIL) }
+        let p1 = priv_alloc(mut st, l1)
+        let p2 = priv_alloc(mut st, l2)
+        if p1 == 0u64 || p2 == 0u64 {
+            priv_free(mut st, p1)
+            priv_free(mut st, p2)
+            WinStorageEStateLease.put(move st)
+            return .Err(E_OUTOFMEMORY)
+        }
+        guest_write_bytes(p1, search[0u64..l1])
+        guest_write_bytes(p2, stored[0u64..l2])
+        WinStorageEStateLease.put(move st)
+        let eq = WinStorageEHost.il_is_equal(p1, p2)
+        if WinStorageEStateLease.take() is .Some(st2) {
+            priv_free(mut st2, p1)
+            priv_free(mut st2, p2)
+            WinStorageEStateLease.put(move st2)
+        }
+        return .Ok(eq)
+    }
+    let .Some(st) = WinStorageEStateLease.take() else { return .Err(E_FAIL) }
+    let res = mru_compare_entries(mut st, 0u64, 0u64, flags, search, stored)
+    WinStorageEStateLease.put(move st)
+    res
+}
+
+priv fn mru_find_data_unlocked(
+    idx: u64,
+    search: [u8],
+) -> Result<Option<u64>, i32> needs { port_guest_mem.GuestMemSys, WinStorageEHost, WinStorageEStateLease } {
+    let .Some(st0) = WinStorageEStateLease.take() else { return .Err(E_FAIL) }
+    if !st0.mrus[idx].initialized {
+        WinStorageEStateLease.put(move st0)
+        return .Err(E_FAIL)
+    }
+    let revision = st0.mrus[idx].revision
+    let olen = st0.mrus[idx].order.len()
+    WinStorageEStateLease.put(move st0)
+    for i in 0u64..olen {
+        let .Some(st) = WinStorageEStateLease.take() else { return .Err(E_FAIL) }
+        if !st.mrus[idx].alive || st.mrus[idx].revision != revision {
+            WinStorageEStateLease.put(move st)
+            return .Err(E_FAIL)
+        }
+        let slot = match mru_get_slot(mut st, idx, i.to_u32().cast_signed()) {
+            .Ok(s) => s
+            .Err(hr) => { WinStorageEStateLease.put(move st); return .Err(hr) }
+        }
+        let stored = match mru_get_slot_data_clone(mut st, idx, slot) {
+            .Ok(d) => d
+            .Err(hr) => { WinStorageEStateLease.put(move st); return .Err(hr) }
+        }
+        let cmp_obj = st.mrus[idx].compare_obj
+        let cmp_fn = st.mrus[idx].compare_fn
+        let flags = st.mrus[idx].flags
+        WinStorageEStateLease.put(move st)
+        if cmp_obj != 0u64 {
+            if validate_com_method(cmp_obj, 1u64) is .Ok(ar) {
+                let _ = invoke_target_unlocked(ar, [cmp_obj])
+            }
+        }
+        let eq_res = mru_compare_entries_unlocked(cmp_obj, cmp_fn, flags, search, stored.view_of())
+        if cmp_obj != 0u64 { com_release_quiet_unlocked(cmp_obj) }
+        let equal = match eq_res {
+            .Ok(b) => b
+            .Err(hr) => return .Err(hr)
+        }
+        let .Some(st2) = WinStorageEStateLease.take() else { return .Err(E_FAIL) }
+        let ok_rev = st2.mrus[idx].alive && st2.mrus[idx].revision == revision
+        WinStorageEStateLease.put(move st2)
+        if !ok_rev { return .Err(E_FAIL) }
+        if equal { return .Ok(.Some(i)) }
+    }
+    .Ok(.None)
+}
+
+priv fn mru_add_or_find_unlocked(
+    is_add: bool,
+    this: u64,
+    data_va: u64,
+    cb_data: u32,
+    out_va: u64,
+) -> WinStorageEUnlockedResult needs { port_guest_mem.GuestMemSys, WinStorageEHost, WinStorageEStateLease } {
+    if this == 0u64 { return .Handled(hresult_to_rax(E_POINTER)) }
+    let .Some(st0) = WinStorageEStateLease.take() else { return .StateUnavailable }
+    if st0.destroyed {
+        WinStorageEStateLease.put(move st0)
+        return .Fallback
+    }
+    if out_va != 0u64 && !writable_guest(st0, out_va, 4u64) {
+        WinStorageEStateLease.put(move st0)
+        return .Handled(hresult_to_rax(E_POINTER))
+    }
+    let data = match mru_read_guest_bytes(data_va, cb_data) {
+        .Ok(b) => move b
+        .Err(hr) => {
+            WinStorageEStateLease.put(move st0)
+            return .Handled(hresult_to_rax(hr))
+        }
+    }
+    let .Some(idx) = mru_pin(mut st0, this) else {
+        WinStorageEStateLease.put(move st0)
+        return .Handled(hresult_to_rax(E_POINTER))
+    }
+    WinStorageEStateLease.put(move st0)
+    let found = match mru_find_data_unlocked(idx, data.view_of()) {
+        .Ok(f) => f
+        .Err(hr) => {
+            mru_unpin_unlocked(idx)
+            return .Handled(hresult_to_rax(hr))
+        }
+    }
+    let .Some(st) = WinStorageEStateLease.take() else { return .StateUnavailable }
+    if !is_add {
+        let .Some(pos) = found else {
+            WinStorageEStateLease.put(move st)
+            mru_unpin_unlocked(idx)
+            return .Handled(hresult_to_rax(E_FAIL))
+        }
+        if out_va != 0u64 && !writable_guest(st, out_va, 4u64) {
+            WinStorageEStateLease.put(move st)
+            mru_unpin_unlocked(idx)
+            return .Handled(hresult_to_rax(E_POINTER))
+        }
+        if out_va != 0u64 { port_guest_mem.GuestMemSys.wr_u32(out_va, pos.to_u32()) }
+        WinStorageEStateLease.put(move st)
+        mru_unpin_unlocked(idx)
+        return .Handled(hresult_to_rax(S_OK))
+    }
+    if out_va != 0u64 && !writable_guest(st, out_va, 4u64) {
+        WinStorageEStateLease.put(move st)
+        mru_unpin_unlocked(idx)
+        return .Handled(hresult_to_rax(E_POINTER))
+    }
+    let end = st.mrus[idx].order.len()
+    let dirty = st.mrus[idx].dirty
+    let target_pos = found ?? end
+    let slot_id = match mru_update_slots(mut st, idx, target_pos) {
+        .Ok(s) => s
+        .Err(hr) => {
+            WinStorageEStateLease.put(move st)
+            mru_unpin_unlocked(idx)
+            return .Handled(hresult_to_rax(hr))
+        }
+    }
+    if found.is_none() {
+        if mru_add_item(mut st, idx, slot_id, data.view_of()) is .Err(hr) {
+            let _ = vec_u32_remove_at(mut st.mrus[idx].order, 0u64)
+            if end == st.mrus[idx].max_slots.to_u64() {
+                st.mrus[idx].order.push(slot_id)
+            } else {
+                st.mrus[idx].slots[slot_id.to_u64()].used = false
+            }
+            st.mrus[idx].dirty = dirty
+            WinStorageEStateLease.put(move st)
+            mru_unpin_unlocked(idx)
+            return .Handled(hresult_to_rax(hr))
+        }
+    }
+    st.mrus[idx].revision = wrap_add64(st.mrus[idx].revision, 1u64)
+    if out_va != 0u64 { port_guest_mem.GuestMemSys.wr_u32(out_va, slot_id) }
+    WinStorageEStateLease.put(move st)
+    mru_unpin_unlocked(idx)
+    .Handled(hresult_to_rax(S_OK))
+}
+
+/// Dispatch `IMruDataList{,2}::{AddData,FindData}` without holding the
+/// `WinStorageEState` slot lease across comparator callbacks.
+pub fn try_dispatch_unlocked(
+    va: u64,
+    a: Win64Args,
+) -> WinStorageEUnlockedResult needs { port_guest_mem.GuestMemSys, WinStorageEHost, WinStorageEStateLease } {
+    if !is_com_vtable_va(va) { return .Fallback }
+    let slot = (va - COM_VTABLE_BASE) / DISPATCH_STRIDE
+    if slot == VT_MRU_LIST_BASE + 4u64 {
+        return mru_add_or_find_unlocked(true, a.rcx, a.rdx, a.u32(2u64), a.r9)
+    }
+    if slot == VT_MRU_LIST_BASE + 6u64 {
+        return mru_add_or_find_unlocked(false, a.rcx, a.rdx, a.u32(2u64), a.r9)
+    }
+    .Fallback
+}

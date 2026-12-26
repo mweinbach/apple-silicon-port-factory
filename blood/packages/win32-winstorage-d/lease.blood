@@ -1,0 +1,439 @@
+// SPDX-License-Identifier: LGPL-2.1-or-later
+// Ported from crates/win32-rt/src/misc/windows_storage/element226.rs, with
+// portions adapted from Wine 11.23 / 12.0-rc2 dlls/windows.storage/.
+// Copyright (C) The Wine project authors.
+// See THIRD_PARTY_NOTICES.md and LICENSE-LGPL-2.1.
+
+/// Ownership-transfer lease service and unlocked re-entrant dispatchers for
+/// `win32_winstorage_d` (slot `0x75`), allowing `CAssocShellElement` /
+/// `CAssocShellVerbElement` `IObjectWithQuerySource::SetSource` and
+/// `IAssociationElement::QueryString` (plus cascading `unpin` releases) to
+/// release the `0x75` slot across guest `IQuerySource` / `AddRef` / `Release`
+/// callbacks (`#41` `zero_element226`).
+namespace win32_winstorage_d
+
+priv const SLOT_ELEM_SET_SOURCE: u64 = VT_ELEM_OWQS_BASE + 3u64
+priv const SLOT_ELEM_QUERY_STRING: u64 = VT_ELEM_ASSOC_BASE + 3u64
+priv const SLOT_VERB_QUERY_STRING: u64 = VT_ELEM_OWQS_BASE + 31u64 + 5u64 + 3u64
+
+/// Ownership-transfer lease over `WinstorageDState` (matches
+/// `gen_win32_shards.py` `"lease_service": true` contract).
+pub service WinstorageDStateLease {
+    fn take() -> Option<WinstorageDState>
+    fn put(move st: WinstorageDState)
+}
+
+/// Outcome of `try_dispatch_unlocked`.
+@derive(Copy)
+pub enum WinstorageDUnlockedResult {
+    Handled(u64)
+    StateUnavailable
+    Fallback
+}
+
+priv fn wd_invoke_fn_unlocked(
+    fn_va: u64,
+    args: [u64],
+) -> Option<u64> needs { port_guest_mem.GuestMemSys, WinstorageDHost, WinstorageDStateLease } {
+    if fn_va == 0u64 { return .None }
+    if is_com_vtable_va(fn_va) {
+        let .Some(st) = WinstorageDStateLease.take() else { return .None }
+        let out = invoke_fn(mut st, fn_va, args)
+        WinstorageDStateLease.put(move st)
+        return out
+    }
+    WinstorageDHost.call_guest(fn_va, args)
+}
+
+priv fn wd_checked_method_unlocked(obj: u64, slot: u64) -> Result<u64, i32> needs {
+    port_guest_mem.GuestMemSys, WinstorageDHost, WinstorageDStateLease
+} {
+    let .Some(st) = WinstorageDStateLease.take() else { return .Err(E_FAIL) }
+    let r = checked_com_method(st, obj, slot)
+    WinstorageDStateLease.put(move st)
+    r
+}
+
+priv fn wd_invoke_com_hr_unlocked(
+    obj: u64,
+    slot: u64,
+    extra: [u64],
+) -> Result<i32, i32> needs { port_guest_mem.GuestMemSys, WinstorageDHost, WinstorageDStateLease } {
+    let target = wd_checked_method_unlocked(obj, slot)?
+    let full: Vec<u64> = Vec.with_capacity(extra.len() + 1u64)
+    full.push(obj)
+    for i in 0u64..extra.len() { full.push(extra[i]) }
+    let .Some(ret) = wd_invoke_fn_unlocked(target, full.view_of()) else { return .Err(E_FAIL) }
+    .Ok((ret & 0xFFFF_FFFFu64).to_u32().cast_signed())
+}
+
+priv fn wd_safe_release_unlocked(ptr: u64) needs {
+    port_guest_mem.GuestMemSys, WinstorageDHost, WinstorageDStateLease
+} {
+    if ptr == 0u64 { return }
+    if wd_checked_method_unlocked(ptr, 2u64) is .Ok(rel) {
+        let a: [u64; 1] = [ptr]
+        let _ = wd_invoke_fn_unlocked(rel, a)
+    }
+}
+
+priv fn elem_release_unlocked(base: u64) needs {
+    port_guest_mem.GuestMemSys, WinstorageDHost, WinstorageDStateLease
+} {
+    let .Some(st) = WinstorageDStateLease.take() else { return }
+    if st.destroyed {
+        WinstorageDStateLease.put(move st)
+        return
+    }
+    let .Some(obj) = st.elements.remove(base) else {
+        WinstorageDStateLease.put(move st)
+        return
+    }
+    if obj.refs == 0u32 {
+        st.elements.insert(base, move obj)
+        WinstorageDStateLease.put(move st)
+        return
+    }
+    obj.refs -= 1u32
+    if obj.refs == 0u32 && obj.pins == 0u32 {
+        let src = obj.source
+        let esrc = obj.ext_source
+        free_com_header(mut st, base)
+        WinstorageDStateLease.put(move st)
+        wd_safe_release_unlocked(src)
+        wd_safe_release_unlocked(esrc)
+        return
+    }
+    st.elements.insert(base, move obj)
+    WinstorageDStateLease.put(move st)
+}
+
+priv fn elem_unpin_unlocked(base: u64) needs {
+    port_guest_mem.GuestMemSys, WinstorageDHost, WinstorageDStateLease
+} {
+    let .Some(st) = WinstorageDStateLease.take() else { return }
+    if st.destroyed {
+        WinstorageDStateLease.put(move st)
+        return
+    }
+    let .Some(obj) = st.elements.remove(base) else {
+        WinstorageDStateLease.put(move st)
+        return
+    }
+    obj.pins = sat_sub32(obj.pins, 1u32)
+    if obj.refs == 0u32 && obj.pins == 0u32 {
+        let src = obj.source
+        let esrc = obj.ext_source
+        free_com_header(mut st, base)
+        WinstorageDStateLease.put(move st)
+        wd_safe_release_unlocked(src)
+        wd_safe_release_unlocked(esrc)
+        return
+    }
+    st.elements.insert(base, move obj)
+    WinstorageDStateLease.put(move st)
+}
+
+priv fn verb_unpin_unlocked(base: u64) needs {
+    port_guest_mem.GuestMemSys, WinstorageDHost, WinstorageDStateLease
+} {
+    let .Some(st) = WinstorageDStateLease.take() else { return }
+    if st.destroyed {
+        WinstorageDStateLease.put(move st)
+        return
+    }
+    let .Some(obj) = st.verbs.remove(base) else {
+        WinstorageDStateLease.put(move st)
+        return
+    }
+    obj.pins = sat_sub32(obj.pins, 1u32)
+    if obj.refs == 0u32 && obj.pins == 0u32 {
+        let src = obj.source
+        let app_del = obj.app_delegate
+        let parent_base = obj.parent_base
+        let owns_parent = obj.owns_parent_ref
+        free_com_header(mut st, base)
+        WinstorageDStateLease.put(move st)
+        wd_safe_release_unlocked(src)
+        if app_del != 0u64 { elem_release_unlocked(app_del) }
+        if owns_parent { elem_release_unlocked(parent_base) }
+        return
+    }
+    st.verbs.insert(base, move obj)
+    WinstorageDStateLease.put(move st)
+}
+
+priv fn qs_query_string_unlocked(
+    src: u64,
+    subkey: Option<str>,
+    value: Option<str>,
+) -> Result<u64, i32> needs { port_guest_mem.GuestMemSys, WinstorageDHost, WinstorageDStateLease } {
+    let .Some(st) = WinstorageDStateLease.take() else { return .Err(E_FAIL) }
+    let sub_va = match alloc_opt_wide_z(mut st, subkey) {
+        .Ok(p) => p
+        .Err(e) => { WinstorageDStateLease.put(move st); return .Err(e) }
+    }
+    let val_va = match alloc_opt_wide_z(mut st, value) {
+        .Ok(p) => p
+        .Err(e) => { priv_free(mut st, sub_va); WinstorageDStateLease.put(move st); return .Err(e) }
+    }
+    let out_va = priv_alloc_zero(mut st, 8u64)
+    if out_va == 0u64 {
+        priv_free(mut st, sub_va)
+        priv_free(mut st, val_va)
+        WinstorageDStateLease.put(move st)
+        return .Err(E_OUTOFMEMORY)
+    }
+    WinstorageDStateLease.put(move st)
+    let hr_res = wd_invoke_com_hr_unlocked(src, 4u64, [sub_va, val_va, out_va])
+    let out = port_guest_mem.GuestMemSys.rd_u64(out_va)
+    if WinstorageDStateLease.take() is .Some(st2) {
+        priv_free(mut st2, sub_va)
+        priv_free(mut st2, val_va)
+        priv_free(mut st2, out_va)
+        WinstorageDStateLease.put(move st2)
+    }
+    let hr = hr_res?
+    if hr < 0i32 { return .Err(hr) }
+    if out == 0u64 { return .Err(HRESULT_FILE_NOT_FOUND) }
+    if elem_read_owned_wide(out) is .Err(vhr) {
+        if vhr != E_POINTER {
+            if WinstorageDStateLease.take() is .Some(st3) {
+                task_free(mut st3, out)
+                WinstorageDStateLease.put(move st3)
+            }
+        }
+        return .Err(vhr)
+    }
+    .Ok(out)
+}
+
+priv fn qs_query_mui_string_unlocked(
+    src: u64,
+    aq: u32,
+    subkey: Option<str>,
+    value: Option<str>,
+) -> Result<u64, i32> needs { port_guest_mem.GuestMemSys, WinstorageDHost, WinstorageDStateLease } {
+    let raw = qs_query_string_unlocked(src, subkey, value)?
+    if (aq & AQF_MUI_BIT) == 0u32 { return .Ok(raw) }
+    let raw_str = match elem_read_owned_wide(raw) {
+        .Ok(s) => s
+        .Err(e) => {
+            if WinstorageDStateLease.take() is .Some(st) {
+                task_free(mut st, raw)
+                WinstorageDStateLease.put(move st)
+            }
+            return .Err(e)
+        }
+    }
+    if WinstorageDStateLease.take() is .Some(st) {
+        task_free(mut st, raw)
+        WinstorageDStateLease.put(move st)
+    }
+    let expanded = WinstorageDHost.sh_load_indirect_string(raw_str)?
+    let .Some(st2) = WinstorageDStateLease.take() else { return .Err(E_OUTOFMEMORY) }
+    let res = alloc_cotask_wide(mut st2, expanded)
+    WinstorageDStateLease.put(move st2)
+    res
+}
+
+priv fn base_query_string_unlocked(
+    src: u64,
+    table_kind: u32,
+    aq: u32,
+    extra: Option<str>,
+) -> Result<u64, i32> needs { port_guest_mem.GuestMemSys, WinstorageDHost, WinstorageDStateLease } {
+    if aq == AQ_DIRECT || aq == AQ_INDIRECT {
+        return match qs_query_mui_string_unlocked(src, aq, .None, opt_str_clone(extra)) {
+            .Ok(s) => .Ok(s)
+            .Err(hr) => {
+                if aq == AQ_DIRECT && is_docobject_or_browse_in_place(opt_str_clone(extra)) {
+                    match qs_query_mui_string_unlocked(src, aq, extra, .None) {
+                        .Ok(s2) => .Ok(s2)
+                        .Err(e2) => .Err(map_not_found_to_no_assoc(e2))
+                    }
+                } else {
+                    .Err(map_not_found_to_no_assoc(hr))
+                }
+            }
+        }
+    }
+    if (aq & AQF_STRING_MASK) != AQF_STRING_MASK { return .Err(HRESULT_NO_ASSOCIATION) }
+    let qkv = match resolve_qkv(table_kind, aq, extra) {
+        .Ok(p) => p
+        .Err(e) => return .Err(map_not_found_to_no_assoc(e))
+    }
+    match qs_query_mui_string_unlocked(src, aq, qkv.subkey, qkv.value) {
+        .Ok(s) => .Ok(s)
+        .Err(e) => .Err(map_not_found_to_no_assoc(e))
+    }
+}
+
+priv fn elem_set_source_unlocked(
+    this: u64,
+    raw_src: u64,
+) -> WinstorageDUnlockedResult needs { port_guest_mem.GuestMemSys, WinstorageDHost, WinstorageDStateLease } {
+    let .Some(st) = WinstorageDStateLease.take() else { return .StateUnavailable }
+    if st.destroyed {
+        WinstorageDStateLease.put(move st)
+        return .Fallback
+    }
+    let .Some(base) = elem_pin_at(mut st, this, 0u64) else {
+        WinstorageDStateLease.put(move st)
+        return .Handled(hr_rax(E_POINTER))
+    }
+    if st.elem_depth >= ELEM_MAX_RECURSION_DEPTH {
+        WinstorageDStateLease.put(move st)
+        elem_unpin_unlocked(base)
+        return .Handled(hr_rax(E_FAIL))
+    }
+    st.elem_depth += 1u32
+    let already = match st.elements.get_view(base) { .Some(o) => o.source != 0u64, .None => true }
+    if already {
+        st.elem_depth = sat_sub32(st.elem_depth, 1u32)
+        WinstorageDStateLease.put(move st)
+        elem_unpin_unlocked(base)
+        return .Handled(hr_rax(E_UNEXPECTED))
+    }
+    if raw_src == 0u64 || overlaps_elem_or_verb(st, raw_src, 1u64) {
+        st.elem_depth = sat_sub32(st.elem_depth, 1u32)
+        WinstorageDStateLease.put(move st)
+        elem_unpin_unlocked(base)
+        return .Handled(hr_rax(E_INVALIDARG))
+    }
+    let addref = match checked_com_method(st, raw_src, 1u64) {
+        .Ok(v) => v
+        .Err(e) => {
+            st.elem_depth = sat_sub32(st.elem_depth, 1u32)
+            WinstorageDStateLease.put(move st)
+            elem_unpin_unlocked(base)
+            return .Handled(hr_rax(e))
+        }
+    }
+    if checked_com_method(st, raw_src, 2u64) is .Err(e) {
+        st.elem_depth = sat_sub32(st.elem_depth, 1u32)
+        WinstorageDStateLease.put(move st)
+        elem_unpin_unlocked(base)
+        return .Handled(hr_rax(e))
+    }
+    WinstorageDStateLease.put(move st)
+    let call_ok = wd_invoke_fn_unlocked(addref, [raw_src]).is_some()
+    let .Some(st2) = WinstorageDStateLease.take() else { return .StateUnavailable }
+    let drop_owned = false
+    let hr: i32 = if !call_ok {
+        E_FAIL
+    } else {
+        match st2.elements.remove(base) {
+            .Some(o) => if o.source != 0u64 {
+                st2.elements.insert(base, move o)
+                drop_owned = true
+                E_UNEXPECTED
+            } else {
+                o.source = raw_src
+                st2.elements.insert(base, move o)
+                S_OK
+            }
+            .None => {
+                drop_owned = true
+                E_POINTER
+            }
+        }
+    }
+    st2.elem_depth = sat_sub32(st2.elem_depth, 1u32)
+    WinstorageDStateLease.put(move st2)
+    if drop_owned { wd_safe_release_unlocked(raw_src) }
+    elem_unpin_unlocked(base)
+    .Handled(hr_rax(hr))
+}
+
+priv fn elem_query_string_unlocked(
+    is_verb: bool,
+    a: Win64Args,
+) -> WinstorageDUnlockedResult needs { port_guest_mem.GuestMemSys, WinstorageDHost, WinstorageDStateLease } {
+    let aq = a.u32(1u64)
+    if aq != AQ_DIRECT && aq != AQ_INDIRECT { return .Fallback }
+    let this = a.rcx
+    let extra_va = a.r8
+    let out = a.r9
+    let .Some(st) = WinstorageDStateLease.take() else { return .StateUnavailable }
+    if st.destroyed {
+        WinstorageDStateLease.put(move st)
+        return .Fallback
+    }
+    if !valid_elem_out(st, out, 8u64) {
+        WinstorageDStateLease.put(move st)
+        return .Handled(hr_rax(E_POINTER))
+    }
+    let extra_res = elem_read_wide_opt(extra_va, MAX_WIDE_INPUT)
+    let _ = guest_zero(out, 8u64)
+    let base: u64 = if is_verb {
+        let .Some(b) = verb_pin_at(mut st, this, 1u64) else {
+            WinstorageDStateLease.put(move st)
+            return .Handled(hr_rax(E_POINTER))
+        }
+        b
+    } else {
+        let .Some(b) = elem_pin_at(mut st, this, 1u64) else {
+            WinstorageDStateLease.put(move st)
+            return .Handled(hr_rax(E_POINTER))
+        }
+        b
+    }
+    let extra = match extra_res {
+        .Ok(e) => move e
+        .Err(hr) => {
+            WinstorageDStateLease.put(move st)
+            if is_verb { verb_unpin_unlocked(base) } else { elem_unpin_unlocked(base) }
+            return .Handled(hr_rax(hr))
+        }
+    }
+    if st.elem_depth >= ELEM_MAX_RECURSION_DEPTH {
+        WinstorageDStateLease.put(move st)
+        if is_verb { verb_unpin_unlocked(base) } else { elem_unpin_unlocked(base) }
+        return .Handled(hr_rax(E_FAIL))
+    }
+    let (src, tbl): (u64, u32) = if is_verb {
+        match st.verbs.get_view(base) {
+            .Some(v) => (v.source, QKV_KIND_VERB)
+            .None => (0u64, QKV_KIND_VERB)
+        }
+    } else {
+        match st.elements.get_view(base) {
+            .Some(o) => (o.source, elem_qkv_kind(st, base))
+            .None => (0u64, QKV_KIND_SHELL)
+        }
+    }
+    st.elem_depth += 1u32
+    WinstorageDStateLease.put(move st)
+    let qres: Result<u64, i32> = if src == 0u64 {
+        .Err(HRESULT_NO_ASSOCIATION)
+    } else {
+        base_query_string_unlocked(src, tbl, aq, extra)
+    }
+    let .Some(st2) = WinstorageDStateLease.take() else { return .StateUnavailable }
+    let hr: i32 = match qres {
+        .Ok(p) => commit_elem_ptr(mut st2, out, p, false, S_OK)
+        .Err(e) => e
+    }
+    st2.elem_depth = sat_sub32(st2.elem_depth, 1u32)
+    WinstorageDStateLease.put(move st2)
+    if is_verb { verb_unpin_unlocked(base) } else { elem_unpin_unlocked(base) }
+    .Handled(hr_rax(hr))
+}
+
+/// Dispatch `IObjectWithQuerySource::SetSource` and `IAssociationElement::QueryString`
+/// (`AQ_DIRECT`/`AQ_INDIRECT`) without holding the `WinstorageDState` slot lease
+/// across guest `IQuerySource` / `AddRef` / `Release` callbacks.
+pub fn try_dispatch_unlocked(
+    va: u64,
+    a: Win64Args,
+) -> WinstorageDUnlockedResult needs { port_guest_mem.GuestMemSys, WinstorageDHost, WinstorageDStateLease } {
+    if !is_com_vtable_va(va) { return .Fallback }
+    let slot = (va - COM_VTABLE_BASE) / DISPATCH_STRIDE
+    match slot {
+        x if x == SLOT_ELEM_SET_SOURCE => elem_set_source_unlocked(a.rcx, a.rdx)
+        x if x == SLOT_ELEM_QUERY_STRING => elem_query_string_unlocked(false, a)
+        x if x == SLOT_VERB_QUERY_STRING => elem_query_string_unlocked(true, a)
+        _ => .Fallback
+    }
+}

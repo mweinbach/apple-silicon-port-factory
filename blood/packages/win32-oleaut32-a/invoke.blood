@@ -524,7 +524,19 @@ priv fn report_exception(mut state: Oleaut32AState, scratch: u64, ex_va: u64, sc
     }
 }
 
-pub fn invoke_typed(
+priv struct PreparedInvoke {
+    scratch: u64
+    offset: u64
+    convention: i32
+    ret_vt: u16
+    formal: u64
+    types: [u16; 11]
+    copy_back_va: [u64; 11]
+    copy_back_vt: [u16; 11]
+    retval_idx: i64
+}
+
+priv fn invoke_typed_prepare(
     mut state: Oleaut32AState,
     desc_va: u64,
     instance_va: u64,
@@ -535,7 +547,7 @@ pub fn invoke_typed(
     arg_error_va: u64,
     lcid: u32,
     iids: [Option<port_bytes.Guid>],
-) -> i32 needs { port_guest_mem.GuestMemSys, Oleaut32AHost } {
+) -> Result<PreparedInvoke, i32> needs { port_guest_mem.GuestMemSys, Oleaut32AHost } {
     if !readable(desc_va, FUNCDESC_SIZE, 1u64)
         || !readable(params_va, 24u64, 1u64)
         || instance_va == 0u64
@@ -543,7 +555,7 @@ pub fn invoke_typed(
         || !optional_writable(exception_va, EXCEPINFO_SIZE)
         || !optional_writable(arg_error_va, 4u64)
     {
-        return E_INVALIDARG
+        return .Err(E_INVALIDARG)
     }
     let kind = rd_u32(desc_va + 24u64)
     let invoke = rd_u32(desc_va + 28u64)
@@ -553,35 +565,35 @@ pub fn invoke_typed(
     let offset = rd_u16(desc_va + 40u64) & 0xFFFCu16
     let func_flags = rd_u16(desc_va + 80u64)
     if (invoke & flags.to_u32()) == 0u32 || ((func_flags & 1u16) != 0u16 && rd_i32(desc_va) >= 0i32) {
-        return DISP_E_MEMBERNOTFOUND
+        return .Err(DISP_E_MEMBERNOTFOUND)
     }
-    if kind > 1u32 || formal_i > 11i16 { return E_NOTIMPL }
-    if formal_i < 0i16 || optional_i > formal_i || (offset % 8u16) != 0u16 { return E_INVALIDARG }
+    if kind > 1u32 || formal_i > 11i16 { return .Err(E_NOTIMPL) }
+    if formal_i < 0i16 || optional_i > formal_i || (offset % 8u16) != 0u16 { return .Err(E_INVALIDARG) }
     let formal = i16_to_u16(formal_i).to_u64()
-    if !iids.is_empty() && iids.len() != formal { return E_INVALIDARG }
+    if !iids.is_empty() && iids.len() != formal { return .Err(E_INVALIDARG) }
     let elements_va = rd_u64(desc_va + 16u64)
     let args_va = rd_u64(params_va)
     let names_va = rd_u64(params_va + 8u64)
     let supplied = rd_u32(params_va + 16u64).to_u64()
     let named = rd_u32(params_va + 20u64).to_u64()
-    if named > supplied { return E_INVALIDARG }
+    if named > supplied { return .Err(E_INVALIDARG) }
     if optional_i < 0i16 {
-        return if named > 0u64 { DISP_E_NONAMEDARGS } else { E_NOTIMPL }
+        return .Err(if named > 0u64 { DISP_E_NONAMEDARGS } else { E_NOTIMPL })
     }
-    if supplied > formal { return DISP_E_BADPARAMCOUNT }
+    if supplied > formal { return .Err(DISP_E_BADPARAMCOUNT) }
     if (formal != 0u64 && !readable(elements_va, ELEMDESC_SIZE, formal))
         || (supplied != 0u64 && !readable(args_va, VARIANT_SIZE, supplied))
         || (named != 0u64 && !readable(names_va, 4u64, named))
     {
-        return E_INVALIDARG
+        return .Err(E_INVALIDARG)
     }
     let put = (invoke & 12u32) != 0u32
     if put && (named == 0u64 || rd_i32(names_va) != DISPID_PROPERTYPUT) {
-        return DISP_E_PARAMNOTFOUND
+        return .Err(DISP_E_PARAMNOTFOUND)
     }
     let ret_vt = match typedesc_to_vt(desc_va + 48u64, true) {
         .Ok(vt) => vt
-        .Err(hr) => return hr
+        .Err(hr) => return .Err(hr)
     }
     let positions: [i64; 11] = [-1i64; 11]
     for i in 0u64..named {
@@ -589,14 +601,14 @@ pub fn invoke_typed(
         let target: u64 = if put && nid == DISPID_PROPERTYPUT {
             formal - 1u64
         } else if nid < 0i32 {
-            return DISP_E_PARAMNOTFOUND
+            return .Err(DISP_E_PARAMNOTFOUND)
         } else {
             nid.cast_unsigned().to_u64()
         }
-        if target >= formal || positions[target] >= 0i64 { return DISP_E_PARAMNOTFOUND }
+        if target >= formal || positions[target] >= 0i64 { return .Err(DISP_E_PARAMNOTFOUND) }
         positions[target] = i.cast_signed()
     }
-    let .Some(scratch) = heap_alloc(mut state, INV_SCRATCH_SIZE, true) else { return E_OUTOFMEMORY }
+    let .Some(scratch) = heap_alloc(mut state, INV_SCRATCH_SIZE, true) else { return .Err(E_OUTOFMEMORY) }
     let copy_back_va: [u64; 11] = [0u64; 11]
     let copy_back_vt: [u16; 11] = [0u16; 11]
     let types: [u16; 11] = [0u16; 11]
@@ -606,14 +618,14 @@ pub fn invoke_typed(
         let eva = elements_va + index * ELEMDESC_SIZE
         let ty = match typedesc_to_vt(eva, false) {
             .Ok(vt) => vt
-            .Err(hr) => { free_invoke_scratch(mut state, scratch); return hr }
+            .Err(hr) => { free_invoke_scratch(mut state, scratch); return .Err(hr) }
         }
         let pflags = rd_u16(eva + 24u64)
         let def_va: u64 = if (pflags & PARAMFLAG_FHASDEFAULT) != 0u16 {
             let d = rd_u64(eva + 16u64)
             if !readable(d, 32u64, 1u64) || rd_u32(d) < 32u32 {
                 free_invoke_scratch(mut state, scratch)
-                return E_INVALIDARG
+                return .Err(E_INVALIDARG)
             }
             d + 8u64
         } else {
@@ -628,7 +640,7 @@ pub fn invoke_typed(
         if (pflags & PARAMFLAG_FLCID) != 0u16 {
             if (ty != VT_I4 && ty != VT_UI4) || positions[index] >= 0i64 {
                 free_invoke_scratch(mut state, scratch)
-                return E_INVALIDARG
+                return .Err(E_INVALIDARG)
             }
             wr_u16(dest_va, ty)
             wr_u32(dest_va + 8u64, lcid)
@@ -637,11 +649,11 @@ pub fn invoke_typed(
         if (pflags & PARAMFLAG_FRETVAL) != 0u16 {
             if index + 1u64 != formal || (ty & VT_BYREF) == 0u16 || retval_idx >= 0i64 {
                 free_invoke_scratch(mut state, scratch)
-                return E_UNEXPECTED
+                return .Err(E_UNEXPECTED)
             }
             if positions[index] >= 0i64 {
                 free_invoke_scratch(mut state, scratch)
-                return DISP_E_BADPARAMCOUNT
+                return .Err(DISP_E_BADPARAMCOUNT)
             }
             if base != VT_VARIANT { wr_u16(temp_va, base) }
             var_set_byref(dest_va, temp_va, base)
@@ -664,7 +676,7 @@ pub fn invoke_typed(
         if missing {
             if (pflags & PARAMFLAG_FOPT) == 0u16 && index < formal - i16_to_u16(optional_i).to_u64() {
                 free_invoke_scratch(mut state, scratch)
-                return DISP_E_BADPARAMCOUNT
+                return .Err(DISP_E_BADPARAMCOUNT)
             }
             if def_va != 0u64 {
                 src_va = def_va
@@ -685,7 +697,7 @@ pub fn invoke_typed(
                 continue
             } else {
                 free_invoke_scratch(mut state, scratch)
-                return DISP_E_PARAMNOTFOUND
+                return .Err(DISP_E_PARAMNOTFOUND)
             }
         }
         let src_vt = rd_u16(src_va)
@@ -709,7 +721,7 @@ pub fn invoke_typed(
         } else if (ty & VT_BYREF) != 0u16 {
             if (src_vt & VT_BYREF) != 0u16 && base != VT_VARIANT {
                 free_invoke_scratch(mut state, scratch)
-                return DISP_E_TYPEMISMATCH
+                return .Err(DISP_E_TYPEMISMATCH)
             }
             let chr = if (pflags & PARAMFLAG_FIN) != 0u16 || (pflags & PARAMFLAG_FOUT) == 0u16 {
                 var_convert(temp_va, src_va, base, lcid)
@@ -720,7 +732,7 @@ pub fn invoke_typed(
             if (pflags & PARAMFLAG_FOUT) != 0u16 && !missing {
                 if (src_vt & VT_BYREF) != 0u16 || !writable(src_va, VARIANT_SIZE, 1u64) {
                     free_invoke_scratch(mut state, scratch)
-                    return E_INVALIDARG
+                    return .Err(E_INVALIDARG)
                 }
                 copy_back_va[index] = src_va
                 copy_back_vt[index] = src_vt
@@ -735,48 +747,62 @@ pub fn invoke_typed(
                 wr_u32(arg_error_va, low_u32(pos_i.cast_unsigned()))
             }
             free_invoke_scratch(mut state, scratch)
-            return hr
+            return .Err(hr)
         }
     }
     if positional > named {
         free_invoke_scratch(mut state, scratch)
-        return DISP_E_BADPARAMCOUNT
+        return .Err(DISP_E_BADPARAMCOUNT)
     }
-    let ret_va = scratch + INV_OFF_RET
-    let call_hr = Oleaut32AHost.disp_call_func(
-        instance_va,
-        offset.to_u64(),
+    .Ok(PreparedInvoke {
+        scratch,
+        offset: offset.to_u64(),
         convention,
         ret_vt,
-        low_u32(formal),
-        scratch + INV_OFF_TYPES,
-        scratch + INV_OFF_PTRS,
-        ret_va,
-    )
+        formal,
+        types,
+        copy_back_va,
+        copy_back_vt,
+        retval_idx,
+    })
+}
+
+priv fn invoke_typed_finish(
+    mut state: Oleaut32AState,
+    prep: PreparedInvoke,
+    call_hr: i32,
+    result_va: u64,
+    exception_va: u64,
+    lcid: u32,
+) -> i32 needs { port_guest_mem.GuestMemSys, Oleaut32AHost } {
+    let scratch = prep.scratch
     if call_hr < 0i32 {
         free_invoke_scratch(mut state, scratch)
         return call_hr
     }
-    for i in 0u64..formal {
+    for i in 0u64..prep.formal {
         let ind_va = scratch + INV_OFF_IND + i * VARIANT_SIZE
-        if types[i] == (VT_BYREF | VT_DECIMAL) {
+        if prep.types[i] == (VT_BYREF | VT_DECIMAL) {
             wr_u16(ind_va, VT_DECIMAL)
         }
-        if copy_back_va[i] != 0u64 {
-            let chr = Oleaut32AHost.variant_change_type_ex(copy_back_va[i], ind_va, lcid, 0u16, copy_back_vt[i])
+        if prep.copy_back_va[i] != 0u64 {
+            let chr = Oleaut32AHost.variant_change_type_ex(
+                prep.copy_back_va[i], ind_va, lcid, 0u16, prep.copy_back_vt[i],
+            )
             if chr < 0i32 {
                 free_invoke_scratch(mut state, scratch)
                 return chr
             }
         }
     }
+    let ret_va = scratch + INV_OFF_RET
     let final_hr: i32 = if rd_u16(ret_va) == VT_ERROR {
         let scode = rd_i32(ret_va + 8u64)
         if scode < 0i32 {
             report_exception(mut state, scratch, exception_va, scode)
             DISP_E_EXCEPTION
-        } else if retval_idx >= 0i64 {
-            var_take_into(scratch + INV_OFF_IND + retval_idx.cast_unsigned() * VARIANT_SIZE, result_va)
+        } else if prep.retval_idx >= 0i64 {
+            var_take_into(scratch + INV_OFF_IND + prep.retval_idx.cast_unsigned() * VARIANT_SIZE, result_va)
         } else {
             S_OK
         }
@@ -785,4 +811,36 @@ pub fn invoke_typed(
     }
     free_invoke_scratch(mut state, scratch)
     final_hr
+}
+
+pub fn invoke_typed(
+    mut state: Oleaut32AState,
+    desc_va: u64,
+    instance_va: u64,
+    flags: u16,
+    params_va: u64,
+    result_va: u64,
+    exception_va: u64,
+    arg_error_va: u64,
+    lcid: u32,
+    iids: [Option<port_bytes.Guid>],
+) -> i32 needs { port_guest_mem.GuestMemSys, Oleaut32AHost } {
+    let prep = match invoke_typed_prepare(
+        mut state, desc_va, instance_va, flags, params_va,
+        result_va, exception_va, arg_error_va, lcid, iids,
+    ) {
+        .Ok(p) => move p
+        .Err(hr) => return hr
+    }
+    let call_hr = Oleaut32AHost.disp_call_func(
+        instance_va,
+        prep.offset,
+        prep.convention,
+        prep.ret_vt,
+        low_u32(prep.formal),
+        prep.scratch + INV_OFF_TYPES,
+        prep.scratch + INV_OFF_PTRS,
+        prep.scratch + INV_OFF_RET,
+    )
+    invoke_typed_finish(mut state, prep, call_hr, result_va, exception_va, lcid)
 }

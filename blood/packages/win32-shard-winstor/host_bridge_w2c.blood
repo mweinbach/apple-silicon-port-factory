@@ -1,0 +1,685 @@
+// SPDX-License-Identifier: MIT OR Apache-2.0
+/// Wave 2C `WaveHost` v2 bridges for `win32_shard_winstor`:
+/// - `WAVE_OP_RUNTIME_GEN` (`0x0006`) callback/span generation queries
+/// - Cached `IMalloc::GetSize` (`co_task_mem_owns` / `co_task_mem_extent`)
+/// - Shared `Global_WindowsStorage_tlsThreadFlags` DWORD (`0x72 <-> 0x76`)
+/// - In-proc class-object lookup/release (`0x0B03` `CoGetClassObject`)
+/// - `GetFileInformationByHandle` (`0x0706` subop 11) inode, profile498, and
+///   pinned `dest411` directory snapshot/slot helpers
+///
+/// Reserved shared-handle `kind` IDs: `0x7410..=0x74FF` (using `0x7410..=0x7413`).
+namespace win32_shard_winstor
+
+priv const WS_KIND_IMALLOC: u64 = 0x7410u64
+priv const WS_KIND_DEST_SLOT: u64 = 0x7411u64
+priv const WS_KIND_REG_CLASS: u64 = 0x7412u64
+priv const WS_KIND_TLS_FLAGS: u64 = 0x7413u64
+
+priv const WS_FLAG_BACKUP_SEMANTICS: u64 = 0x0200_0000u64
+priv const WS_FLAG_OPEN_REPARSE: u64 = 0x0020_0000u64
+priv const WS_MOVEFILE_REPLACE: u32 = 1u32
+priv const WS_MEMCTX_TASK: u64 = 1u64
+priv const WS_CLSCTX_INPROC: u64 = 3u64
+priv const WS_TLS_OUT_OF_INDEXES: u32 = 0xFFFF_FFFFu32
+priv const WS_MAX_EXTRA_BYTES: u64 = 4096u64
+priv const WS_DEST_SNAP_CAP: u64 = 1024u64
+priv const WS_PROFILE_MAX_BYTES: u64 = 1_048_576u64
+priv const WS_EPOCH_100NS: u64 = 116_444_736_000_000_000u64
+priv const WS_TICKS_PER_SEC: u64 = 10_000_000u64
+priv const WS_WSE_ID_GET_THREAD_FLAGS: u64 = 7u64
+priv const WS_WSE_ID_SET_THREAD_FLAGS: u64 = 11u64
+
+// ---------------------------------------------------------------------------
+// Shared-handle record helpers (`0x1701..0x1703`)
+// ---------------------------------------------------------------------------
+
+priv fn ws_sh_reg(kind: u64, key: u64, val: u64, flags: u64, extra: [u8]) -> bool needs {
+    port_guest_mem.GuestMemSys,
+    port_wave_abi.WaveHostSys,
+} {
+    if extra.len() > WS_MAX_EXTRA_BYTES { return false }
+    let req = port_wave_abi.WaveHostReq.for_op(port_wave_abi.WAVE_OP_SHARED_HANDLE_REGISTER)
+    req.a0 = kind
+    req.a1 = key
+    req.a2 = val
+    req.a3 = flags
+    let rep = port_wave_abi.WaveHostRep.zero()
+    let empty: [u8; 0] = []
+    port_wave_abi.host_call_bufs(mut req, mut rep, extra, mut empty) == port_wave_abi.WAVE_HOST_OK
+}
+
+priv fn ws_sh_lookup(kind: u64, key: u64, cap_hint: u64) -> Option<(u64, u64, Vec<u8>)> needs {
+    port_guest_mem.GuestMemSys,
+    port_wave_abi.WaveHostSys,
+} {
+    let cap = std.num.min(cap_hint, WS_MAX_EXTRA_BYTES)
+    for _ in 0u32..2u32 {
+        let out = if cap == 0u64 { Vec.new<u8>() } else { Vec.zeroed_u8(cap) }
+        let req = port_wave_abi.WaveHostReq.for_op(port_wave_abi.WAVE_OP_SHARED_HANDLE_LOOKUP)
+        req.a0 = kind
+        req.a1 = key
+        let rep = port_wave_abi.WaveHostRep.zero()
+        let empty: [u8; 0] = []
+        let rc = port_wave_abi.host_call_bufs(mut req, mut rep, empty, mut out.view_of_mut())
+        if rc == port_wave_abi.WAVE_HOST_OK {
+            let n = std.num.min(rep.out_len.to_u64(), out.len())
+            return .Some((rep.r0, rep.r1, out.slice(0u64, n)))
+        }
+        if rc == port_wave_abi.WAVE_HOST_BUFFER_TOO_SMALL {
+            let need = rep.out_len.to_u64()
+            if need > cap && need <= WS_MAX_EXTRA_BYTES {
+                cap = need
+                continue
+            }
+        }
+        return .None
+    }
+    .None
+}
+
+priv fn ws_sh_remove(kind: u64, key: u64) -> Option<(u64, u64)> needs {
+    port_guest_mem.GuestMemSys,
+    port_wave_abi.WaveHostSys,
+} {
+    let req = port_wave_abi.WaveHostReq.for_op(port_wave_abi.WAVE_OP_SHARED_HANDLE_REMOVE)
+    req.a0 = kind
+    req.a1 = key
+    let rep = port_wave_abi.WaveHostRep.zero()
+    if port_wave_abi.host_call(mut req, mut rep) == port_wave_abi.WAVE_HOST_OK {
+        .Some((rep.r0, rep.r1))
+    } else {
+        .None
+    }
+}
+
+priv fn ws_sh_alloc_token(kind: u64) -> Option<u64> needs {
+    port_guest_mem.GuestMemSys,
+    port_wave_abi.WaveHostSys,
+} {
+    for _ in 0u32..16u32 {
+        let tok = ws_rand_token()
+        if tok != 0u64 && ws_sh_lookup(kind, tok, 0u64).is_none() { return .Some(tok) }
+    }
+    .None
+}
+
+// ---------------------------------------------------------------------------
+// 1. `WAVE_OP_RUNTIME_GEN` (`0x0006`)
+// ---------------------------------------------------------------------------
+
+priv fn ws_runtime_gen(subop: u64, a0: u64, a1: u64) -> Option<(u64, u64)> needs {
+    port_guest_mem.GuestMemSys,
+    port_wave_abi.WaveHostSys,
+} {
+    let req = port_wave_abi.WaveHostReq.for_op(port_wave_abi.WAVE_OP_RUNTIME_GEN)
+    req.subop = subop
+    req.a0 = a0
+    req.a1 = a1
+    let rep = port_wave_abi.WaveHostRep.zero()
+    if port_wave_abi.host_call(mut req, mut rep) == port_wave_abi.WAVE_HOST_OK {
+        .Some((rep.r0, rep.r1))
+    } else {
+        .None
+    }
+}
+
+priv fn ws_callback_gen_opt(fn_va: u64) -> Option<u64> needs {
+    port_guest_mem.GuestMemSys,
+    port_wave_abi.WaveHostSys,
+} {
+    let .Some((valid, gen)) = ws_runtime_gen(2u64, fn_va, 0u64) else { return .None }
+    if valid != 0u64 { .Some(gen) } else { .None }
+}
+
+priv fn ws_callback_gen_u64(fn_va: u64) -> u64 needs {
+    port_guest_mem.GuestMemSys,
+    port_wave_abi.WaveHostSys,
+} {
+    ws_callback_gen_opt(fn_va) ?? 0u64
+}
+
+priv fn ws_span_gen_u64(addr: u64, len: u64) -> u64 needs {
+    port_guest_mem.GuestMemSys,
+    port_wave_abi.WaveHostSys,
+} {
+    let .Some((valid, gen)) = ws_runtime_gen(4u64, addr, len) else { return 0u64 }
+    if valid != 0u64 { gen } else { 0u64 }
+}
+
+// ---------------------------------------------------------------------------
+// 2. Cached `IMalloc::GetSize` (`0x7410`) & shared `tlsThreadFlags` (`0x7413`)
+// ---------------------------------------------------------------------------
+
+priv fn ws_get_imalloc_cached() -> Option<u64> needs {
+    port_guest_mem.GuestMemSys,
+    port_wave_abi.WaveHostSys,
+} {
+    if ws_sh_lookup(WS_KIND_IMALLOC, 0u64, 0u64) is .Some((obj, _, _)) {
+        if obj != 0u64 { return .Some(obj) }
+    }
+    let sc = ws_scratch_alloc(8u64)
+    if sc == 0u64 { return .None }
+    defer ws_scratch_free(sc)
+    ws_wr_u64(sc, 0u64)
+    let (rc, rep) = ws_op_fwd(port_wave_abi.WAVE_OP_CO_APARTMENT_OP, 4u64, [WS_MEMCTX_TASK, sc])
+    if rc != port_wave_abi.WAVE_HOST_OK || ws_i32(rep.r0) < 0i32 { return .None }
+    let obj = ws_rd_u64(sc)
+    if obj == 0u64 { return .None }
+    let empty: [u8; 0] = []
+    let _ = ws_sh_reg(WS_KIND_IMALLOC, 0u64, obj, 0u64, empty)
+    .Some(obj)
+}
+
+priv fn ws_cotask_size(ptr: u64) -> Option<u64> needs {
+    port_guest_mem.GuestMemSys,
+    port_wave_abi.WaveHostSys,
+} {
+    if ptr <= 0xFFFFu64 || ptr >= 0xFFFF_0000_0000_0000u64 { return .None }
+    let saved = ws_get_last_error()
+    defer ws_set_last_error(saved)
+    let obj = ws_get_imalloc_cached()?
+    let sz = ws_call_com_slot(obj, 6u64, [ptr])?
+    if sz == std.u64.MAX { .None } else { .Some(sz) }
+}
+
+priv fn ws_shared_tls_flags_va(create: bool) -> u64 needs {
+    port_guest_mem.GuestMemSys,
+    port_wave_abi.WaveHostSys,
+} {
+    let saved = ws_get_last_error()
+    defer ws_set_last_error(saved)
+    if ws_sh_lookup(WS_KIND_TLS_FLAGS, 0u64, 0u64) is .Some((va, _, _)) {
+        if va != 0u64 { return va }
+    }
+    if !create { return 0u64 }
+    let va = ws_scratch_alloc(8u64)
+    if va == 0u64 { return 0u64 }
+    ws_wr_u32(va, WS_TLS_OUT_OF_INDEXES)
+    ws_wr_u32(va + 4u64, 0u32)
+    let empty: [u8; 0] = []
+    if !ws_sh_reg(WS_KIND_TLS_FLAGS, 0u64, va, 0u64, empty) {
+        ws_scratch_free(va)
+        if ws_sh_lookup(WS_KIND_TLS_FLAGS, 0u64, 0u64) is .Some((existing, _, _)) {
+            return existing
+        }
+        return 0u64
+    }
+    va
+}
+
+priv fn ws_is_wse_thread_flags_va(va: u64) -> bool {
+    let base = win32_winstorage_e.DISPATCH_BASE
+    let stride = win32_winstorage_e.DISPATCH_STRIDE
+    if va < base || stride == 0u64 || ((va - base) % stride) != 0u64 { return false }
+    let id = (va - base) / stride
+    id == WS_WSE_ID_GET_THREAD_FLAGS || id == WS_WSE_ID_SET_THREAD_FLAGS
+}
+
+// ---------------------------------------------------------------------------
+// 3. In-proc class object lookup / release (`0x7412`)
+// ---------------------------------------------------------------------------
+
+priv fn ws_find_reg_class_inproc(
+    d1: u32, d2: u16, d3: u16, d4: [u8; 8],
+) -> Option<win32_winstorage_d.RegisteredClassObj> needs {
+    port_guest_mem.GuestMemSys,
+    port_wave_abi.WaveHostSys,
+} {
+    let saved = ws_get_last_error()
+    defer ws_set_last_error(saved)
+    let sc = ws_scratch_alloc(40u64)
+    if sc == 0u64 { return .None }
+    defer ws_scratch_free(sc)
+    ws_wr_u32(sc, d1)
+    ws_wr_u16(sc + 4u64, d2)
+    ws_wr_u16(sc + 6u64, d3)
+    for i in 0u64..8u64 { ws_wr_u8(sc + 8u64 + i, d4[i]) }
+    // IID_IUnknown
+    ws_wr_u64(sc + 16u64, 1u64)
+    ws_wr_u64(sc + 24u64, 0x4600_0000_0000_00C0u64)
+    ws_wr_u64(sc + 32u64, 0u64)
+    let a: [u64; 5] = [sc, WS_CLSCTX_INPROC, 0u64, sc + 16u64, sc + 32u64]
+    let (rc, rep) = ws_op_fwd(port_wave_abi.WAVE_OP_CO_GET_CLASS_OBJECT, 0u64, a)
+    if rc != port_wave_abi.WAVE_HOST_OK || ws_i32(rep.r0) < 0i32 { return .None }
+    let ptr = ws_rd_u64(sc + 32u64)
+    if ptr == 0u64 { return .None }
+    let .Some(tok) = ws_sh_alloc_token(WS_KIND_REG_CLASS) else {
+        let empty_a: [u64; 0] = []
+        let _ = ws_call_com_slot(ptr, 2u64, empty_a)
+        return .None
+    }
+    let empty_b: [u8; 0] = []
+    if !ws_sh_reg(WS_KIND_REG_CLASS, tok, ptr, 0u64, empty_b) {
+        let empty_a: [u64; 0] = []
+        let _ = ws_call_com_slot(ptr, 2u64, empty_a)
+        return .None
+    }
+    .Some(win32_winstorage_d.RegisteredClassObj { token_id: tok, ptr })
+}
+
+priv fn ws_release_reg_class(token_id: u64) needs {
+    port_guest_mem.GuestMemSys,
+    port_wave_abi.WaveHostSys,
+} {
+    if token_id == 0u64 { return }
+    let saved = ws_get_last_error()
+    defer ws_set_last_error(saved)
+    if ws_sh_remove(WS_KIND_REG_CLASS, token_id) is .Some((ptr, _)) {
+        if ptr != 0u64 {
+            let empty: [u64; 0] = []
+            let _ = ws_call_com_slot(ptr, 2u64, empty)
+        }
+    }
+}
+
+// ---------------------------------------------------------------------------
+// 4. `GetFileInformationByHandle` (`0x0706` subop 11), `profile498`, `dest411`
+// ---------------------------------------------------------------------------
+
+@derive(Copy)
+priv struct WsFileInfo {
+    attrs: u32
+    dev: u64
+    ino: u64
+    nlink: u64
+    ctime: u64
+    mtime: u64
+    size: u64
+}
+
+priv fn ws_file_info_handle(fh: u64) -> Option<WsFileInfo> needs {
+    port_guest_mem.GuestMemSys,
+    port_wave_abi.WaveHostSys,
+} {
+    let sc = ws_scratch_alloc(64u64)
+    if sc == 0u64 { return .None }
+    defer ws_scratch_free(sc)
+    let (rc, rep) = ws_op_fwd(port_wave_abi.WAVE_OP_VFS_SEEK_STAT, 11u64, [fh, sc])
+    if rc != port_wave_abi.WAVE_HOST_OK || ws_u32(rep.r0) == 0u32 { return .None }
+    let attrs = ws_rd_u32(sc)
+    let ct_lo = ws_rd_u32(sc + 4u64).to_u64()
+    let ct_hi = ws_rd_u32(sc + 8u64).to_u64()
+    let mt_lo = ws_rd_u32(sc + 20u64).to_u64()
+    let mt_hi = ws_rd_u32(sc + 24u64).to_u64()
+    let dev = ws_rd_u32(sc + 28u64).to_u64()
+    let sz_hi = ws_rd_u32(sc + 32u64).to_u64()
+    let sz_lo = ws_rd_u32(sc + 36u64).to_u64()
+    let nlink = ws_rd_u32(sc + 40u64).to_u64()
+    let ino_hi = ws_rd_u32(sc + 44u64).to_u64()
+    let ino_lo = ws_rd_u32(sc + 48u64).to_u64()
+    .Some(WsFileInfo {
+        attrs,
+        dev,
+        ino: (ino_hi << 32u32) | ino_lo,
+        nlink: if nlink == 0u64 { 1u64 } else { nlink },
+        ctime: (ct_hi << 32u32) | ct_lo,
+        mtime: (mt_hi << 32u32) | mt_lo,
+        size: (sz_hi << 32u32) | sz_lo,
+    })
+}
+
+priv fn ws_open_info_path(win_path: str, allow_dir: bool) -> Option<WsFileInfo> needs {
+    port_guest_mem.GuestMemSys,
+    port_wave_abi.WaveHostSys,
+} {
+    let flags = WS_FLAG_OPEN_REPARSE | (if allow_dir { WS_FLAG_BACKUP_SEMANTICS } else { WS_ATTR_NORMAL.to_u64() })
+    let .Ok(fh) = ws_create_file(win_path, WS_GENERIC_READ, WS_SHARE_ALL, WS_OPEN_EXISTING, flags) else {
+        return .None
+    }
+    defer { let _ = ws_close_handle(fh) }
+    ws_file_info_handle(fh)
+}
+
+priv fn ws_read_handle_from_zero(fh: u64, max_bytes: u64) -> Option<Vec<u8>> needs {
+    port_guest_mem.GuestMemSys,
+    port_wave_abi.WaveHostSys,
+} {
+    let cap = std.num.min(max_bytes, WS_MAX_IO_BUF)
+    let (src, srep) = ws_op_fwd(port_wave_abi.WAVE_OP_VFS_SEEK_STAT, 0u64, [fh, 0u64, 0u64, 0u64])
+    if src != port_wave_abi.WAVE_HOST_OK || ws_u32(srep.r0) == 0u32 { return .None }
+    let ccap: u64 = 65_536u64
+    let buf = ws_scratch_alloc(ccap + 8u64)
+    if buf == 0u64 { return .None }
+    defer ws_scratch_free(buf)
+    let nrd = buf + ccap
+    let out: Vec<u8> = []
+    loop {
+        if out.len() >= cap {
+            ws_wr_u32(nrd, 0u32)
+            let (prc, prep) = ws_op_fwd(port_wave_abi.WAVE_OP_VFS_READ, 0u64, [fh, buf, 1u64, nrd, 0u64])
+            if prc == port_wave_abi.WAVE_HOST_OK && ws_u32(prep.r0) != 0u32 && ws_rd_u32(nrd) > 0u32 {
+                return .None
+            }
+            break
+        }
+        let step = std.num.min(ccap, cap - out.len())
+        ws_wr_u32(nrd, 0u32)
+        let (rc, rep) = ws_op_fwd(port_wave_abi.WAVE_OP_VFS_READ, 0u64, [fh, buf, step, nrd, 0u64])
+        if rc != port_wave_abi.WAVE_HOST_OK || ws_u32(rep.r0) == 0u32 { return .None }
+        let got = std.num.min(ws_rd_u32(nrd).to_u64(), step)
+        if got == 0u64 { break }
+        let tmp = ws_read_bytes(buf, got)
+        for i in 0u64..tmp.len() { out.push(tmp[i]) }
+    }
+    .Some(move out)
+}
+
+priv fn ws_host_under(host_path: str, base_host: str) -> bool {
+    if base_host.is_empty() { return false }
+    if host_path == base_host { return true }
+    if !host_path.starts_with(base_host) { return false }
+    base_host.ends_with("/") || host_path.byte(base_host.len()) == 47u8
+}
+
+priv fn ws_ft_to_unix(ft: u64) -> (bool, i64, i64) {
+    if ft < WS_EPOCH_100NS { return (false, 0i64, 0i64) }
+    let d = ft - WS_EPOCH_100NS
+    (true, (d / WS_TICKS_PER_SEC).cast_signed(), ((d % WS_TICKS_PER_SEC) * 100u64).cast_signed())
+}
+
+priv fn ws_vfs_file_inode(win_path: str) -> u64 needs {
+    port_guest_mem.GuestMemSys,
+    port_wave_abi.WaveHostSys,
+} {
+    let saved = ws_get_last_error()
+    defer ws_set_last_error(saved)
+    match ws_open_info_path(win_path, true) {
+        .Some(info) => if (info.attrs & WS_ATTR_REPARSE) != 0u32 { 0u64 } else { info.ino }
+        .None => 0u64
+    }
+}
+
+priv fn ws_profile_verify_dir(win_path: str) -> Option<win32_winstorage_d.VerifiedDirInfo> needs {
+    port_guest_mem.GuestMemSys,
+    port_wave_abi.WaveHostSys,
+} {
+    let saved = ws_get_last_error()
+    defer ws_set_last_error(saved)
+    if win_path.is_empty() || ws_vfs_is_protected(win_path) { return .None }
+    let mount_root = ws_drive_root_of(win_path)?
+    let canon_mount_root = ws_vfs_resolve(mount_root)?
+    if ws_verify_no_dir_symlinks(win_path, false) != WS_ERR_SUCCESS { return .None }
+    let host_path = ws_vfs_resolve(win_path)?
+    if !ws_host_under(host_path, canon_mount_root) { return .None }
+    let info = ws_open_info_path(win_path, true)?
+    if (info.attrs & WS_ATTR_DIR) == 0u32 || (info.attrs & WS_ATTR_REPARSE) != 0u32 { return .None }
+    .Some(win32_winstorage_d.VerifiedDirInfo {
+        mount_root,
+        canon_mount_root,
+        host_path,
+        dev: info.dev,
+        ino: info.ino,
+    })
+}
+
+priv fn ws_profile_verify_file_parent(win_path: str, mount_root: str, parent_host: str) -> bool needs {
+    port_guest_mem.GuestMemSys,
+    port_wave_abi.WaveHostSys,
+} {
+    let saved = ws_get_last_error()
+    defer ws_set_last_error(saved)
+    let .Some(parent) = ws_parent_dir_win(win_path) else { return false }
+    if ws_verify_no_dir_symlinks(parent, false) != WS_ERR_SUCCESS { return false }
+    let .Some(ph) = ws_vfs_resolve(parent) else { return false }
+    if ph != parent_host { return false }
+    let .Some(mr) = ws_vfs_resolve(mount_root) else { return false }
+    ws_host_under(ph, mr)
+}
+
+priv struct WsProfilePinReq {
+    win_path: str
+    mount_root: str
+    canon_mount_root: str
+    parent_host: str
+    parent_dev: u64
+    parent_ino: u64
+}
+
+priv fn ws_profile_read_pinned(
+    req: WsProfilePinReq,
+) -> Option<win32_winstorage_d.PinnedSnapshot> needs {
+    port_guest_mem.GuestMemSys,
+    port_wave_abi.WaveHostSys,
+} {
+    let saved = ws_get_last_error()
+    defer ws_set_last_error(saved)
+    if !ws_host_under(req.parent_host, req.canon_mount_root) { return .None }
+    if !ws_profile_verify_file_parent(req.win_path, req.mount_root, req.parent_host) { return .None }
+    let parent = ws_parent_dir_win(req.win_path)?
+    let pinfo = ws_open_info_path(parent, true)?
+    if pinfo.dev != req.parent_dev || pinfo.ino != req.parent_ino { return .None }
+    let .Ok(fh) = ws_create_file(
+        req.win_path,
+        WS_GENERIC_READ,
+        WS_SHARE_ALL,
+        WS_OPEN_EXISTING,
+        WS_ATTR_NORMAL.to_u64() | WS_FLAG_OPEN_REPARSE,
+    ) else { return .None }
+    defer { let _ = ws_close_handle(fh) }
+    let info = ws_file_info_handle(fh)?
+    if (info.attrs & (WS_ATTR_DIR | WS_ATTR_REPARSE)) != 0u32 || info.size > WS_PROFILE_MAX_BYTES {
+        return .None
+    }
+    let bytes = ws_read_handle_from_zero(fh, WS_PROFILE_MAX_BYTES)?
+    let (has_birth, birth_sec, birth_nsec) = ws_ft_to_unix(info.ctime)
+    let (_, mtime_sec, mtime_nsec) = ws_ft_to_unix(info.mtime)
+    .Some(win32_winstorage_d.PinnedSnapshot {
+        bytes: move bytes,
+        modified: info.mtime,
+        child_stamp_lo: info.mtime ^ info.size,
+        child_stamp_hi: info.ino ^ (info.dev << 32u32),
+        dev: info.dev,
+        ino: info.ino,
+        has_birth,
+        birth_sec,
+        birth_nsec,
+        mtime_sec,
+        mtime_nsec,
+    })
+}
+
+priv fn ws_dest_snapshot_dir(
+    win_dir: str,
+    mount_root: str,
+) -> Option<win32_winstorage_f.DestDirSnapshot> needs {
+    port_guest_mem.GuestMemSys,
+    port_wave_abi.WaveHostSys,
+} {
+    let saved = ws_get_last_error()
+    defer ws_set_last_error(saved)
+    let host_dir = ws_vfs_resolve(win_dir)?
+    let under = ws_host_under(host_dir, mount_root)
+    if !under { return .None }
+    if ws_verify_no_dir_symlinks(win_dir, false) != WS_ERR_SUCCESS { return .None }
+    let pinfo = ws_open_info_path(win_dir, true)?
+    let parent_is_dir = (pinfo.attrs & WS_ATTR_DIR) != 0u32 && (pinfo.attrs & WS_ATTR_REPARSE) == 0u32
+    if !parent_is_dir { return .None }
+    let .Ok(raw) = ws_find_files(ws_join_win(win_dir, "*"), WS_DEST_SNAP_CAP + 1u64) else { return .None }
+    let truncated = raw.len() > WS_DEST_SNAP_CAP
+    let limit = std.num.min(raw.len(), WS_DEST_SNAP_CAP)
+    let entries: Vec<win32_winstorage_f.DestEntryInfo> = Vec.with_capacity(limit)
+    for i in 0u64..limit {
+        let leaf = ws_units_to_str(raw[i].0.view_of())
+        let attrs = raw[i].1
+        let child = ws_join_win(win_dir, leaf)
+        let is_reparse = (attrs & WS_ATTR_REPARSE) != 0u32
+        let is_dir = (attrs & WS_ATTR_DIR) != 0u32 && !is_reparse
+        let is_file = (attrs & WS_ATTR_DIR) == 0u32 && !is_reparse
+        let (dev, ino, nlink) = match ws_open_info_path(child, is_dir) {
+            .Some(ci) => (ci.dev, ci.ino, ci.nlink)
+            .None => (0u64, 0u64, 1u64)
+        }
+        let matches = match ws_vfs_resolve(child) {
+            .Some(ch) => ws_host_under(ch, host_dir) && !is_reparse
+            .None => false
+        }
+        entries.push(win32_winstorage_f.DestEntryInfo {
+            leaf,
+            is_dir,
+            is_file,
+            nlink,
+            dev,
+            ino,
+            matches_checked_host: matches,
+        })
+    }
+    .Some(win32_winstorage_f.DestDirSnapshot {
+        host_under_root: true,
+        parent_is_dir: true,
+        parent_dev: pinfo.dev,
+        parent_ino: pinfo.ino,
+        truncated,
+        entries: move entries,
+    })
+}
+
+priv fn ws_dest_open_slot(
+    win_dir: str,
+    leaf: str,
+    expected_dev: u64,
+    expected_ino: u64,
+    parent_dev: u64,
+    parent_ino: u64,
+) -> Option<u64> needs {
+    port_guest_mem.GuestMemSys,
+    port_wave_abi.WaveHostSys,
+} {
+    let saved = ws_get_last_error()
+    defer ws_set_last_error(saved)
+    if leaf.is_empty() || leaf.contains("\\") || leaf.contains("/") { return .None }
+    let pinfo = ws_open_info_path(win_dir, true)?
+    if pinfo.dev != parent_dev || pinfo.ino != parent_ino { return .None }
+    let full = ws_join_win(win_dir, leaf)
+    let .Ok(fh) = ws_create_file(
+        full,
+        WS_GENERIC_READ,
+        WS_SHARE_ALL,
+        WS_OPEN_EXISTING,
+        WS_ATTR_NORMAL.to_u64() | WS_FLAG_OPEN_REPARSE,
+    ) else { return .None }
+    let .Some(info) = ws_file_info_handle(fh) else {
+        let _ = ws_close_handle(fh)
+        return .None
+    }
+    if (info.attrs & (WS_ATTR_DIR | WS_ATTR_REPARSE)) != 0u32
+        || info.dev != expected_dev
+        || info.ino != expected_ino
+    {
+        let _ = ws_close_handle(fh)
+        return .None
+    }
+    let .Some(tok) = ws_sh_alloc_token(WS_KIND_DEST_SLOT) else {
+        let _ = ws_close_handle(fh)
+        return .None
+    }
+    let path_b = std.bytes.of_str(full)
+    let payload = std.bytes.Bytes.with_capacity(16u64 + path_b.len())
+    payload.push_u64_le(info.dev)
+    payload.push_u64_le(info.ino)
+    payload.push_bytes(path_b.view_of())
+    let raw = std.bytes.Bytes.into_vec(move payload)
+    if !ws_sh_reg(WS_KIND_DEST_SLOT, tok, fh, 0u64, raw.view_of()) {
+        let _ = ws_close_handle(fh)
+        return .None
+    }
+    .Some(tok)
+}
+
+priv fn ws_dest_lookup_slot(slot_id: u64) -> Option<(u64, u64, u64, str)> needs {
+    port_guest_mem.GuestMemSys,
+    port_wave_abi.WaveHostSys,
+} {
+    if slot_id == 0u64 { return .None }
+    let (fh, _, raw) = ws_sh_lookup(WS_KIND_DEST_SLOT, slot_id, 512u64)?
+    if raw.len() <= 16u64 { return .None }
+    let dev = std.bytes.load_u64_le(raw.view_of(), 0u64)
+    let ino = std.bytes.load_u64_le(raw.view_of(), 8u64)
+    let pslice = raw.slice(16u64, raw.len())
+    let path = (try std.text.from_utf8_slice(pslice.view_of())).ok()?
+    .Some((fh, dev, ino, move path))
+}
+
+priv fn ws_dest_slot_read_all(slot_id: u64, max_bytes: u64) -> Option<Vec<u8>> needs {
+    port_guest_mem.GuestMemSys,
+    port_wave_abi.WaveHostSys,
+} {
+    let saved = ws_get_last_error()
+    defer ws_set_last_error(saved)
+    let (fh, _, _, _) = ws_dest_lookup_slot(slot_id)?
+    if fh == 0u64 { return .None }
+    ws_read_handle_from_zero(fh, max_bytes)
+}
+
+priv fn ws_dest_slot_remove(slot_id: u64) -> bool needs {
+    port_guest_mem.GuestMemSys,
+    port_wave_abi.WaveHostSys,
+} {
+    let saved = ws_get_last_error()
+    defer ws_set_last_error(saved)
+    let .Some((fh, dev, ino, path)) = ws_dest_lookup_slot(slot_id) else { return false }
+    let _ = ws_sh_remove(WS_KIND_DEST_SLOT, slot_id)
+    let bound = match ws_open_info_path(path, false) {
+        .Some(ci) => (ci.attrs & (WS_ATTR_DIR | WS_ATTR_REPARSE)) == 0u32 && ci.dev == dev && ci.ino == ino
+        .None => false
+    }
+    if fh != 0u64 { let _ = ws_close_handle(fh) }
+    if !bound { return false }
+    ws_delete_file(path) == WS_ERR_SUCCESS
+}
+
+priv fn ws_dest_slot_replace(slot_id: u64, prefix: str, bytes: [u8]) -> bool needs {
+    port_guest_mem.GuestMemSys,
+    port_wave_abi.WaveHostSys,
+} {
+    let saved = ws_get_last_error()
+    defer ws_set_last_error(saved)
+    let .Some((fh, dev, ino, path)) = ws_dest_lookup_slot(slot_id) else { return false }
+    let .Some(parent) = ws_parent_dir_win(path) else { return false }
+    let bound = match ws_open_info_path(path, false) {
+        .Some(ci) => (ci.attrs & (WS_ATTR_DIR | WS_ATTR_REPARSE)) == 0u32 && ci.dev == dev && ci.ino == ino
+        .None => false
+    }
+    if !bound { return false }
+    let .Ok(tmp) = ws_create_temp_file_in(parent, prefix, bytes) else { return false }
+    if fh != 0u64 { let _ = ws_close_handle(fh) }
+    let mv = ws_move_file_ex(tmp, path, WS_MOVEFILE_REPLACE)
+    let _ = ws_sh_remove(WS_KIND_DEST_SLOT, slot_id)
+    if mv != WS_ERR_SUCCESS {
+        let _ = ws_delete_file(tmp)
+        return false
+    }
+    if ws_create_file(
+        path,
+        WS_GENERIC_READ,
+        WS_SHARE_ALL,
+        WS_OPEN_EXISTING,
+        WS_ATTR_NORMAL.to_u64() | WS_FLAG_OPEN_REPARSE,
+    ) is .Ok(nfh) {
+        if ws_file_info_handle(nfh) is .Some(ni) {
+            let pb = std.bytes.of_str(path)
+            let pl = std.bytes.Bytes.with_capacity(16u64 + pb.len())
+            pl.push_u64_le(ni.dev)
+            pl.push_u64_le(ni.ino)
+            pl.push_bytes(pb.view_of())
+            let raw = std.bytes.Bytes.into_vec(move pl)
+            if !ws_sh_reg(WS_KIND_DEST_SLOT, slot_id, nfh, 0u64, raw.view_of()) {
+                let _ = ws_close_handle(nfh)
+            }
+        } else {
+            let _ = ws_close_handle(nfh)
+        }
+    }
+    true
+}
+
+priv fn ws_dest_slot_close(slot_id: u64) needs {
+    port_guest_mem.GuestMemSys,
+    port_wave_abi.WaveHostSys,
+} {
+    if slot_id == 0u64 { return }
+    let saved = ws_get_last_error()
+    defer ws_set_last_error(saved)
+    if ws_sh_remove(WS_KIND_DEST_SLOT, slot_id) is .Some((fh, _)) {
+        if fh != 0u64 { let _ = ws_close_handle(fh) }
+    }
+}

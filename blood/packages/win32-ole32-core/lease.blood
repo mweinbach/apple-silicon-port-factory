@@ -1,0 +1,182 @@
+// SPDX-License-Identifier: MIT OR Apache-2.0
+// Ownership-transfer lease service and unlocked re-entrant dispatchers for
+// `win32_ole32_core` (slot `0x0D`), allowing aggregated FreeThreadedMarshaler
+// (FTM) delegating `IUnknown` calls (`QI`, `AddRef`, `Release`) and FTM
+// `IMarshal` methods to release the `0x0D` slot before calling an outer object
+// or stream (clearing `#8` `zero_factory137` secondary `VT_FTM_UNK_RELEASE`
+// `BUSY`).
+namespace win32_ole32_core
+
+/// Ownership-transfer lease over `Ole32CoreState` (matches
+/// `gen_win32_shards.py` `"lease_service": true` contract).
+pub service Ole32CoreStateLease {
+    fn take() -> Option<Ole32CoreState>
+    fn put(move st: Ole32CoreState)
+}
+
+/// Outcome of `try_dispatch_unlocked`.
+@derive(Copy)
+pub enum Ole32CoreUnlockedResult {
+    Handled(DispatchResult)
+    StateUnavailable
+    Fallback
+}
+
+priv fn com_call_raw_unlocked(
+    obj_va: u64,
+    slot: u64,
+    a1: u64,
+    a2: u64,
+    a3: u64,
+    a4: u64,
+    a5: u64,
+    a6: u64,
+) -> Option<u64> needs { port_guest_mem.GuestMemSys, Ole32CoreHost, Ole32CoreStateLease } {
+    let .Some(target) = com_method_va(obj_va, slot) else { return .None }
+    if is_vthunk_va(target) {
+        let .Some(s) = Ole32CoreStateLease.take() else { return .None }
+        let tid = ((target - VTHUNK_BASE) / DISPATCH_STRIDE).to_u32()
+        let out = dispatch_vthunk_args(
+            mut s, tid, obj_va, a1, a2, a3, a4, a5, a6, 0u64, 0u64, 0u64, 0u64,
+        ).rax
+        Ole32CoreStateLease.put(move s)
+        return .Some(out)
+    }
+    Ole32CoreHost.call_guest(target, obj_va, a1, a2, a3, a4, a5, a6, 0u64)
+}
+
+priv fn ftm_unk_qi_unlocked(
+    this_va: u64,
+    riid_va: u64,
+    ppv_va: u64,
+) -> Ole32CoreUnlockedResult needs { port_guest_mem.GuestMemSys, Ole32CoreHost, Ole32CoreStateLease } {
+    let .Some(s) = Ole32CoreStateLease.take() else { return .StateUnavailable }
+    if s.destroyed {
+        Ole32CoreStateLease.put(move s)
+        return .Fallback
+    }
+    if ppv_va == 0u64 || !mem_writable(ppv_va, 8u64) {
+        Ole32CoreStateLease.put(move s)
+        return .Handled(res_hr(E_POINTER))
+    }
+    let _ = guest_wr_u64(ppv_va, 0u64)
+    let .Some(iid) = guest_read_guid(riid_va) else {
+        Ole32CoreStateLease.put(move s)
+        return .Handled(res_hr(E_INVALIDARG))
+    }
+    let .Some(id) = s.ftm_by_va.lookup(this_va) else {
+        Ole32CoreStateLease.put(move s)
+        return .Handled(res_hr(E_INVALIDARG))
+    }
+    let .Some(rec) = s.ftms.lookup(id) else {
+        Ole32CoreStateLease.put(move s)
+        return .Handled(res_hr(E_INVALIDARG))
+    }
+    if iid == IID_IUNKNOWN {
+        s.ftms.insert(id, FtmRecord {
+            unk_va: rec.unk_va, marshal_va: rec.marshal_va, refs: rec.refs + 1u32, outer_va: rec.outer_va
+        })
+        Ole32CoreStateLease.put(move s)
+        let _ = guest_wr_u64(ppv_va, rec.unk_va)
+        return .Handled(res_hr(S_OK))
+    }
+    if iid == IID_IMARSHAL || iid == IID_IAGILEOBJECT {
+        if rec.outer_va != 0u64 {
+            let outer = rec.outer_va
+            let mva = rec.marshal_va
+            Ole32CoreStateLease.put(move s)
+            let _ = com_call_raw_unlocked(outer, 1u64, 0u64, 0u64, 0u64, 0u64, 0u64, 0u64)
+            let _ = guest_wr_u64(ppv_va, mva)
+            return .Handled(res_hr(S_OK))
+        }
+        s.ftms.insert(id, FtmRecord {
+            unk_va: rec.unk_va, marshal_va: rec.marshal_va, refs: rec.refs + 1u32, outer_va: rec.outer_va
+        })
+        Ole32CoreStateLease.put(move s)
+        let _ = guest_wr_u64(ppv_va, rec.unk_va)
+        return .Handled(res_hr(S_OK))
+    }
+    Ole32CoreStateLease.put(move s)
+    .Handled(res_hr(E_NOINTERFACE))
+}
+
+priv fn ftm_marshal_qi_unlocked(
+    this_va: u64,
+    riid_va: u64,
+    ppv_va: u64,
+) -> Ole32CoreUnlockedResult needs { port_guest_mem.GuestMemSys, Ole32CoreHost, Ole32CoreStateLease } {
+    let .Some(s) = Ole32CoreStateLease.take() else { return .StateUnavailable }
+    if s.destroyed {
+        Ole32CoreStateLease.put(move s)
+        return .Fallback
+    }
+    let .Some(id) = s.ftm_by_va.lookup(this_va) else {
+        Ole32CoreStateLease.put(move s)
+        return .Handled(res_hr(E_INVALIDARG))
+    }
+    let .Some(rec) = s.ftms.lookup(id) else {
+        Ole32CoreStateLease.put(move s)
+        return .Handled(res_hr(E_INVALIDARG))
+    }
+    Ole32CoreStateLease.put(move s)
+    if rec.outer_va != 0u64 {
+        if ppv_va != 0u64 { let _ = guest_wr_u64(ppv_va, 0u64) }
+        let hr = match com_call_raw_unlocked(rec.outer_va, 0u64, riid_va, ppv_va, 0u64, 0u64, 0u64, 0u64) {
+            .Some(v) => low_i32(v)
+            .None => E_NOTIMPL
+        }
+        return .Handled(res_hr(hr))
+    }
+    ftm_unk_qi_unlocked(rec.unk_va, riid_va, ppv_va)
+}
+
+priv fn ftm_marshal_ref_unlocked(
+    this_va: u64,
+    is_release: bool,
+) -> Ole32CoreUnlockedResult needs { port_guest_mem.GuestMemSys, Ole32CoreHost, Ole32CoreStateLease } {
+    let .Some(s) = Ole32CoreStateLease.take() else { return .StateUnavailable }
+    if s.destroyed {
+        Ole32CoreStateLease.put(move s)
+        return .Fallback
+    }
+    let .Some(id) = s.ftm_by_va.lookup(this_va) else {
+        Ole32CoreStateLease.put(move s)
+        return .Handled(res_u32(0u32))
+    }
+    let .Some(rec) = s.ftms.lookup(id) else {
+        Ole32CoreStateLease.put(move s)
+        return .Handled(res_u32(0u32))
+    }
+    if rec.outer_va != 0u64 {
+        let outer = rec.outer_va
+        Ole32CoreStateLease.put(move s)
+        let slot: u64 = if is_release { 2u64 } else { 1u64 }
+        let raw = com_call_raw_unlocked(outer, slot, 0u64, 0u64, 0u64, 0u64, 0u64, 0u64) ?? 0u64
+        return .Handled(res_u32(low_u32(raw)))
+    }
+    let rc = if is_release { ftm_unk_release(mut s, rec.unk_va) } else { ftm_unk_add_ref(mut s, rec.unk_va) }
+    Ole32CoreStateLease.put(move s)
+    .Handled(res_u32(rc))
+}
+
+/// Dispatch re-entrancy-prone `win32_ole32_core` vtable thunks without holding
+/// the `Ole32CoreState` slot lease across external `outer` or stream calls.
+pub fn try_dispatch_unlocked(
+    va: u64,
+    a: Win64Args,
+) -> Ole32CoreUnlockedResult needs { port_guest_mem.GuestMemSys, Ole32CoreHost, Ole32CoreStateLease } {
+    if !is_vthunk_va(va) { return .Fallback }
+    let tid = ((va - VTHUNK_BASE) / DISPATCH_STRIDE).to_u32()
+    match tid {
+        0u32 => ftm_unk_qi_unlocked(a.rcx, a.rdx, a.r8)
+        3u32 => ftm_marshal_qi_unlocked(a.rcx, a.rdx, a.r8)
+        4u32 => ftm_marshal_ref_unlocked(a.rcx, false)
+        5u32 => ftm_marshal_ref_unlocked(a.rcx, true)
+        6u32 => .Handled(res_hr(ftm_get_unmarshal_class(low_u32(a.r9), a.arg(4u64), low_u32(a.arg(5u64)), a.arg(6u64))))
+        7u32 => .Handled(res_hr(ftm_get_marshal_size_max(low_u32(a.r9), a.arg(4u64), low_u32(a.arg(5u64)), a.arg(6u64))))
+        8u32 => .Handled(res_hr(ftm_marshal_interface(a.rdx, a.r8, a.r9, low_u32(a.arg(4u64)), a.arg(5u64), low_u32(a.arg(6u64)))))
+        9u32 => .Handled(res_hr(ftm_unmarshal_interface(a.rdx, a.r8, a.r9)))
+        10u32 => .Handled(res_hr(if a.rdx == 0u64 { E_INVALIDARG } else { Ole32CoreHost.ftm_release(a.rdx) }))
+        _ => .Fallback
+    }
+}

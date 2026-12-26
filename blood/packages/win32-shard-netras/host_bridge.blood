@@ -32,6 +32,108 @@ priv fn bridge_inetcomm_ext(
     }
 }
 
+priv const WB_MAPI_LEASE_OK: u64 = 0u64
+priv const WB_MAPI_LEASE_BUSY: u64 = 1u64
+priv const WB_MAPI_LEASE_INVALID: u64 = 2u64
+priv const WB_MAPI_LEASE_INIT_FAILED: u64 = 3u64
+
+priv struct Mapi32InlineLeaseMeta {
+    lease_h: std.sync.Atomic<u64>
+    status: std.sync.Atomic<u64>
+}
+
+priv linear struct Mapi32InlineLeaseCtx {
+    sh: std.sync.Shared<port_wave_abi.ShardPkgTable>
+    meta: std.sync.Shared<Mapi32InlineLeaseMeta>
+}
+
+priv fn close_mapi32_inline_lease(move ctx: Mapi32InlineLeaseCtx) {
+    let Mapi32InlineLeaseCtx { sh, meta } = move ctx
+    let lh = meta.with { m => m.lease_h.swap(0u64, .AcqRel) }
+    if lh != 0u64 {
+        sh.with { tbl =>
+            if std.hot.try_box_into_inner<std.hot.BoxLease<Vec<win32_mapi32_core.Mapi32CoreState>>>(lh) is .Some(lease) {
+                tbl.release<Vec<win32_mapi32_core.Mapi32CoreState>>(SLOT_MAPI32_CORE, move lease, [])
+            }
+        }
+    }
+    port_wave_abi.shared_table_release(move sh)
+    std.sync.Shared.release(move meta)
+}
+
+priv layer Mapi32InlineLease(
+    move ctx: Mapi32InlineLeaseCtx,
+): win32_mapi32_core.Mapi32CoreStateLease needs { port_guest_mem.GuestMemSys } {
+    defer close_mapi32_inline_lease(move ctx)
+
+    fn take() -> Option<win32_mapi32_core.Mapi32CoreState> {
+        if ctx.meta.with({ m => m.lease_h.load(.Acquire) != 0u64 }) {
+            ctx.meta.with { m => m.status.store(WB_MAPI_LEASE_BUSY, .Release) }
+            return .None
+        }
+        ctx.sh.with { tbl =>
+            match tbl.claim<Vec<win32_mapi32_core.Mapi32CoreState>>(SLOT_MAPI32_CORE, 0u64) {
+                .Claimed { lease, value } => {
+                    let ready = true
+                    if value.is_empty() {
+                        if (try win32_mapi32_core.Mapi32CoreState.new()) is .Ok(fresh) {
+                            value.push(move fresh)
+                        } else {
+                            ready = false
+                        }
+                    }
+                    if !ready {
+                        tbl.release<Vec<win32_mapi32_core.Mapi32CoreState>>(SLOT_MAPI32_CORE, move lease, move value)
+                        ctx.meta.with { m => m.status.store(WB_MAPI_LEASE_INIT_FAILED, .Release) }
+                        .None
+                    } else if (try value.pop()) is .Ok(st) {
+                        match std.hot.try_box_new<std.hot.BoxLease<Vec<win32_mapi32_core.Mapi32CoreState>>>(move lease) {
+                            .Ok(lh) => {
+                                ctx.meta.with { m =>
+                                    m.lease_h.store(lh, .Release)
+                                    m.status.store(WB_MAPI_LEASE_OK, .Release)
+                                }
+                                .Some(move st)
+                            }
+                            .Err(ret_lease) => {
+                                value.push(move st)
+                                tbl.release<Vec<win32_mapi32_core.Mapi32CoreState>>(SLOT_MAPI32_CORE, move ret_lease, move value)
+                                ctx.meta.with { m => m.status.store(WB_MAPI_LEASE_INVALID, .Release) }
+                                .None
+                            }
+                        }
+                    } else {
+                        tbl.release<Vec<win32_mapi32_core.Mapi32CoreState>>(SLOT_MAPI32_CORE, move lease, move value)
+                        ctx.meta.with { m => m.status.store(WB_MAPI_LEASE_INVALID, .Release) }
+                        .None
+                    }
+                }
+                .Reentrant | .Contended => {
+                    ctx.meta.with { m => m.status.store(WB_MAPI_LEASE_BUSY, .Release) }
+                    .None
+                }
+                .Invalid => {
+                    ctx.meta.with { m => m.status.store(WB_MAPI_LEASE_INVALID, .Release) }
+                    .None
+                }
+            }
+        }
+    }
+
+    fn put(move st: win32_mapi32_core.Mapi32CoreState) {
+        let lh = ctx.meta.with { m => m.lease_h.swap(0u64, .AcqRel) }
+        if lh == 0u64 { return }
+        let staged = std.sync.Mutex.new<Vec<win32_mapi32_core.Mapi32CoreState>>([move st])
+        ctx.sh.with { tbl =>
+            if std.hot.try_box_into_inner<std.hot.BoxLease<Vec<win32_mapi32_core.Mapi32CoreState>>>(lh) is .Some(lease) {
+                let v = staged.with { mut s => std.mem.replace(mut s, []) }
+                tbl.release<Vec<win32_mapi32_core.Mapi32CoreState>>(SLOT_MAPI32_CORE, move lease, move v)
+            }
+        }
+        let _ = std.sync.Mutex.into_inner(move staged)
+    }
+}
+
 priv fn try_bridge_unleased_mapi32_core(
     sh: std.sync.Shared<port_wave_abi.ShardPkgTable>,
     req: port_wave_abi.WaveCallReq,
@@ -39,14 +141,37 @@ priv fn try_bridge_unleased_mapi32_core(
     port_guest_mem.GuestMemSys,
     port_wave_abi.WaveHostSys,
 } {
-    // When `SLOT_MAPI32_CORE` (`0x7A`) is already held on this thread (e.g.
-    // `HrAddColumns` -> guest `IMAPITable::QueryColumns` -> `MAPIAllocateBuffer`),
-    // return `MAPI_E_NOT_ENOUGH_MEMORY` (`0x8007_000E`) and zero `*lppBuffer`
-    // instead of returning `BUSY` (`0`, which `SUCCEEDED()` treats as `S_OK`).
     let base = win32_mapi32_core.DISPATCH_BASE
     let stride = win32_mapi32_core.DISPATCH_STRIDE
     if req.va < base || ((req.va - base) % stride) != 0u64 { return .None }
     let id = (req.va - base) / stride
+    let is_unlocked = id == 35u64 || id == 36u64 || id == 59u64 || id == 60u64
+        || id == 69u64 || id == 70u64 || id == 71u64 || id == 72u64
+        || id == 73u64 || id == 76u64 || id == 77u64
+    if is_unlocked {
+        let meta = std.sync.Shared.new(Mapi32InlineLeaseMeta {
+            lease_h: std.sync.Atomic.new(0u64),
+            status: std.sync.Atomic.new(WB_MAPI_LEASE_OK),
+        })
+        let ctx = Mapi32InlineLeaseCtx { sh: sh.share(), meta: meta.share() }
+        let a = win32_mapi32_core.Win64Args.from_host_call(req.rcx, req.rdx, req.r8, req.r9, req.rsp)
+        let out = provide { Mapi32InlineLease(move ctx), WaveMapi32CoreHost(sh.share()) } {
+            win32_mapi32_core.try_dispatch_unlocked(req.va, a)
+        }
+        let lst = meta.with { m => m.status.load(.Acquire) }
+        std.sync.Shared.release(move meta)
+        match out {
+            .Handled(rax) => return .Some(port_wave_abi.WaveCallReply.continue_rax(rax))
+            .StateUnavailable => {
+                if lst == WB_MAPI_LEASE_INIT_FAILED { return .Some(init_fault()) }
+                return .None
+            }
+            .Fallback => return .None
+        }
+    }
+    // Fallback if `SLOT_MAPI32_CORE` (`0x7A`) is still held by a non-leased export
+    // when a callback invokes `MAPIAllocateBuffer*`: return `MAPI_E_NOT_ENOUGH_MEMORY`
+    // (`0x8007_000E`) and zero `*lppBuffer` instead of `BUSY` (`0` == `S_OK`).
     let lpp_buf = if id == 91u64 || id == 92u64 {
         req.rdx
     } else if id == 93u64 || id == 94u64 {

@@ -66,9 +66,17 @@ priv fn bridge_winstorage_e(
     port_guest_mem.GuestMemSys,
     port_wave_abi.WaveHostSys,
 } {
-    provide { WaveWinStorageEHost(sh) } {
+    let tf_va = if ws_is_wse_thread_flags_va(req.va) { ws_shared_tls_flags_va(true) } else { 0u64 }
+    if tf_va != 0u64 && ws_probe(tf_va, 4u64, false) {
+        win32_winstorage_e.set_thread_flags_tls_slot(mut st, ws_rd_u32(tf_va))
+    }
+    let reply = provide { WaveWinStorageEHost(sh) } {
         dispatch_body_winstorage_e(mut st, req)
     }
+    if tf_va != 0u64 && ws_probe(tf_va, 4u64, true) {
+        ws_wr_u32(tf_va, win32_winstorage_e.get_thread_flags_tls_slot(st))
+    }
+    reply
 }
 
 priv fn bridge_winstorage_f(

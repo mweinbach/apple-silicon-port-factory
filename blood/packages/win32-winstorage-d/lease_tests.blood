@@ -1,0 +1,69 @@
+// SPDX-License-Identifier: LGPL-2.1-or-later
+// Ported from crates/win32-rt/src/misc/windows_storage/element226.rs (Wine 12.0-rc2;
+// Copyright the Wine project authors). See THIRD_PARTY_NOTICES.md and LICENSE-LGPL-2.1.
+
+/// Focused unit tests for `WinstorageDStateLease` and `try_dispatch_unlocked`.
+namespace win32_winstorage_d
+
+priv fn lt_release_slot(move s: std.sync.Shared<std.sync.Mutex<Vec<WinstorageDState>>>) {
+    std.sync.Shared.release_mutex(move s)
+}
+
+priv layer TestWsdLease(
+    move slot: std.sync.Shared<std.sync.Mutex<Vec<WinstorageDState>>>,
+): WinstorageDStateLease {
+    defer lt_release_slot(move slot)
+
+    fn take() -> Option<WinstorageDState> {
+        slot.with { m => m.with { mut v => (try v.pop()).ok() } }
+    }
+
+    fn put(move st: WinstorageDState) {
+        let staged = std.sync.Mutex.new<Vec<WinstorageDState>>([move st])
+        slot.with { m =>
+            m.with { mut v =>
+                if staged.with({ mut s => (try s.pop()).ok() }) is .Some(item) {
+                    v.push(move item)
+                }
+            }
+        }
+        let _ = std.sync.Mutex.into_inner(move staged)
+    }
+}
+
+test "winstorage_d_lease_fallback_unavailable_and_handled" {
+    provide { port_guest_mem.GuestMemSys, WinstorageDHost.Unavailable } {
+        let slot = std.sync.Shared.new(std.sync.Mutex.new<Vec<WinstorageDState>>([]))
+        let z = Win64Args.from_regs(0u64, 0u64, 0u64, 0u64, 0u64)
+        let aq_dir = Win64Args.from_regs(0u64, AQ_DIRECT.to_u64(), 0u64, 0u64, 0u64)
+        let aq_other = Win64Args.from_regs(0u64, 0xFFFF_FFFFu64, 0u64, 0u64, 0u64)
+        let set_va = COM_VTABLE_BASE + SLOT_ELEM_SET_SOURCE * DISPATCH_STRIDE
+        let eq_va = COM_VTABLE_BASE + SLOT_ELEM_QUERY_STRING * DISPATCH_STRIDE
+        let vq_va = COM_VTABLE_BASE + SLOT_VERB_QUERY_STRING * DISPATCH_STRIDE
+        provide { TestWsdLease(slot.share()) } {
+            assert try_dispatch_unlocked(DISPATCH_BASE, z) is .Fallback
+            assert try_dispatch_unlocked(eq_va, aq_other) is .Fallback
+            assert try_dispatch_unlocked(set_va, z) is .StateUnavailable
+            assert try_dispatch_unlocked(eq_va, aq_dir) is .StateUnavailable
+            assert try_dispatch_unlocked(vq_va, aq_dir) is .StateUnavailable
+        }
+        let st = WinstorageDState.new()
+        provide { TestWsdLease(slot.share()) } {
+            WinstorageDStateLease.put(move st)
+            assert try_dispatch_unlocked(set_va, z) is .Handled(_)
+            assert try_dispatch_unlocked(eq_va, aq_dir) is .Handled(_)
+            assert try_dispatch_unlocked(vq_va, aq_dir) is .Handled(_)
+            let .Some(back) = WinstorageDStateLease.take() else {
+                assert false
+                return
+            }
+            back.destroy()
+            WinstorageDStateLease.put(move back)
+            assert try_dispatch_unlocked(set_va, z) is .Fallback
+        }
+        if slot.with({ m => m.with({ mut v => (try v.pop()).ok() }) }) is .Some(rem) {
+            rem.destroy()
+        }
+        std.sync.Shared.release_mutex(move slot)
+    }
+}

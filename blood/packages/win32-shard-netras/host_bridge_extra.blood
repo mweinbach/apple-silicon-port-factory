@@ -746,12 +746,22 @@ priv fn wb_create_notify_window(wndproc_va: u64) -> win32_mapi32_ext.HostNotifyW
     if wndproc_va == 0u64 || !wb_is_valid_cb(wndproc_va) {
         return win32_mapi32_ext.HostNotifyWindow { hr: WB_E_INVALIDARG, hwnd: 0u64, wakeup_msg: 0u32 }
     }
-    let .Some(sc) = wb_scratch_alloc(256u64) else {
+    let .Some(sc) = wb_scratch_alloc(384u64) else {
         return win32_mapi32_ext.HostNotifyWindow { hr: WB_E_OUTOFMEMORY, hwnd: 0u64, wakeup_msg: 0u32 }
     }
     defer wb_scratch_free(sc)
+    let zeros: [u8; 80] = [0u8; 80]
+    let _ = (try port_guest_mem.write_from(sc.0, zeros)).is_ok()
     let cls_va = sc.0 + 96u64
-    if wb_stage_wstr(cls_va, 128u64, "MapiNotifyWnd").is_none() {
+    let msg_va = sc.0 + 224u64
+    if wb_stage_wstr(cls_va, 128u64, "MAPI Notification Window").is_none()
+        || wb_stage_wstr(msg_va, 128u64, "MAPI Notify window message").is_none()
+    {
+        return win32_mapi32_ext.HostNotifyWindow { hr: WB_E_FAIL, hwnd: 0u64, wakeup_msg: 0u32 }
+    }
+    let ma: [u64; 1] = [msg_va]
+    let wakeup = wb_u32(wb_call_export("user32.dll", "RegisterWindowMessageW", ma) ?? 0u64)
+    if wakeup == 0u32 {
         return win32_mapi32_ext.HostNotifyWindow { hr: WB_E_FAIL, hwnd: 0u64, wakeup_msg: 0u32 }
     }
     // WNDCLASSEXW (80 bytes on Win64): cbSize=0, lpfnWndProc=8, lpszClassName=64.
@@ -768,7 +778,7 @@ priv fn wb_create_notify_window(wndproc_va: u64) -> win32_mapi32_ext.HostNotifyW
     if cr.r0 == 0u64 {
         return win32_mapi32_ext.HostNotifyWindow { hr: WB_E_FAIL, hwnd: 0u64, wakeup_msg: 0u32 }
     }
-    win32_mapi32_ext.HostNotifyWindow { hr: 0i32, hwnd: cr.r0, wakeup_msg: 0x8000u32 }
+    win32_mapi32_ext.HostNotifyWindow { hr: 0i32, hwnd: cr.r0, wakeup_msg: wakeup }
 }
 
 priv fn wb_broadcast_device_change(drive_index: u32, remove: bool) -> bool needs {

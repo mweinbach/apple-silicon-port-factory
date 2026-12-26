@@ -1,0 +1,200 @@
+// SPDX-License-Identifier: MIT OR Apache-2.0
+// Ownership-transfer lease service and unlocked re-entrant dispatchers for
+// `win32_propsys_core` (slot `0x5D`), allowing `store_qi(IID_IMARSHAL)` and
+// `store_release` to drop the `0x5D` slot before calling
+// `CoCreateFreeThreadedMarshaler` / `IMarshal::QueryInterface` / `Release` on
+// `win32_ole32_core` (`0x0D`), so the FTM's `outer->AddRef()` bounce into
+// `0x5D` succeeds instead of hitting `BUSY`.
+namespace win32_propsys_core
+
+/// Ownership-transfer lease over `PropsysCoreState` (matches
+/// `gen_win32_shards.py` `"lease_service": true` contract).
+pub service PropsysCoreStateLease {
+    fn take() -> Option<PropsysCoreState>
+    fn put(move st: PropsysCoreState)
+}
+
+/// Outcome of `try_dispatch_unlocked`.
+@derive(Copy)
+pub enum PropsysCoreUnlockedResult {
+    Handled(DispatchResult)
+    StateUnavailable
+    Fallback
+}
+
+priv fn com_call_raw_unlocked(
+    obj_va: u64,
+    slot: u64,
+    a1: u64,
+    a2: u64,
+) -> Option<u64> needs { port_guest_mem.GuestMemSys, PropsysCoreHost, PropsysCoreStateLease } {
+    let .Some(target) = com_method_va(obj_va, slot) else { return .None }
+    if is_vthunk_va(target) {
+        let .Some(s) = PropsysCoreStateLease.take() else { return .None }
+        let tid = ((target - VTHUNK_BASE) / DISPATCH_STRIDE).to_u32()
+        let out = dispatch_vthunk_args(mut s, tid, obj_va, a1, a2, 0u64, 0u64, 0u64, 0u64).rax
+        PropsysCoreStateLease.put(move s)
+        return .Some(out)
+    }
+    PropsysCoreHost.call_guest(target, obj_va, a1, a2, 0u64, 0u64, 0u64, 0u64, 0u64)
+}
+
+priv fn com_release_unlocked(obj_va: u64) needs {
+    port_guest_mem.GuestMemSys, PropsysCoreHost, PropsysCoreStateLease
+} {
+    if obj_va != 0u64 {
+        let _ = com_call_raw_unlocked(obj_va, 2u64, 0u64, 0u64)
+    }
+}
+
+priv fn store_qi_unlocked(
+    this_va: u64,
+    riid_va: u64,
+    ppv_va: u64,
+) -> PropsysCoreUnlockedResult needs { port_guest_mem.GuestMemSys, PropsysCoreHost, PropsysCoreStateLease } {
+    let .Some(s) = PropsysCoreStateLease.take() else { return .StateUnavailable }
+    if s.destroyed {
+        PropsysCoreStateLease.put(move s)
+        return .Fallback
+    }
+    if ppv_va == 0u64 {
+        PropsysCoreStateLease.put(move s)
+        return .Handled(res_hr(E_INVALIDARG))
+    }
+    write_null_out(ppv_va)
+    let .Some(iid) = read_guid(riid_va) else {
+        PropsysCoreStateLease.put(move s)
+        return .Handled(res_hr(E_INVALIDARG))
+    }
+    let .Some(id) = store_id_for_va(s, this_va) else {
+        PropsysCoreStateLease.put(move s)
+        return .Handled(res_hr(E_INVALIDARG))
+    }
+    let .Some(rec) = s.stores.remove(id) else {
+        PropsysCoreStateLease.put(move s)
+        return .Handled(res_hr(E_INVALIDARG))
+    }
+    let base = rec.base_va
+    let offset_opt: Option<u64> = if iid == IID_IUNKNOWN || iid == IID_IPROPERTYSTORE || iid == IID_IPROPERTYSTORECACHE {
+        .Some(0u64)
+    } else if iid == IID_INAMEDPROPERTYSTORE {
+        .Some(8u64)
+    } else if iid == IID_IPROPERTYSTORECAPABILITIES {
+        .Some(16u64)
+    } else if iid == IID_IPERSISTSERIALIZEDPROPSTORAGE || iid == IID_IPERSISTSERIALIZEDPROPSTORAGE2 {
+        .Some(24u64)
+    } else if iid == IID_IPERSIST || iid == IID_IPERSISTSTREAM {
+        .Some(32u64)
+    } else if iid == IID_IPROPERTYBAG {
+        .Some(40u64)
+    } else {
+        .None
+    }
+    if offset_opt is .Some(off) {
+        rec.refs += 1u32
+        s.stores.insert(id, move rec)
+        PropsysCoreStateLease.put(move s)
+        let _ = guest_wr_u64(ppv_va, base + off)
+        return .Handled(res_hr(S_OK))
+    }
+    let marshaler = rec.marshaler_va
+    s.stores.insert(id, move rec)
+    PropsysCoreStateLease.put(move s)
+    if iid == IID_IMARSHAL {
+        let m = marshaler
+        if m == 0u64 {
+            let ftm = PropsysCoreHost.co_create_free_threaded_marshaler(base)
+            if ftm.hr < 0i32 { return .Handled(res_hr(ftm.hr)) }
+            if ftm.ptr == 0u64 { return .Handled(res_hr(E_NOINTERFACE)) }
+            let .Some(s2) = PropsysCoreStateLease.take() else {
+                com_release_unlocked(ftm.ptr)
+                return .StateUnavailable
+            }
+            let drop_dup = 0u64
+            if s2.stores.remove(id) is .Some(r2) {
+                if r2.marshaler_va == 0u64 {
+                    r2.marshaler_va = ftm.ptr
+                    m = ftm.ptr
+                } else {
+                    m = r2.marshaler_va
+                    drop_dup = ftm.ptr
+                }
+                s2.stores.insert(id, move r2)
+                PropsysCoreStateLease.put(move s2)
+                if drop_dup != 0u64 { com_release_unlocked(drop_dup) }
+            } else {
+                PropsysCoreStateLease.put(move s2)
+                com_release_unlocked(ftm.ptr)
+                return .Handled(res_hr(E_NOINTERFACE))
+            }
+        }
+        write_null_out(ppv_va)
+        if m == 0u64 || riid_va == 0u64 { return .Handled(res_hr(E_POINTER)) }
+        let hr = match com_call_raw_unlocked(m, 0u64, riid_va, ppv_va) {
+            .Some(v) => low_i32(v)
+            .None => E_NOTIMPL
+        }
+        return .Handled(res_hr(hr))
+    }
+    .Handled(res_hr(E_NOINTERFACE))
+}
+
+priv fn store_release_unlocked(
+    this_va: u64,
+) -> PropsysCoreUnlockedResult needs { port_guest_mem.GuestMemSys, PropsysCoreHost, PropsysCoreStateLease } {
+    let .Some(s) = PropsysCoreStateLease.take() else { return .StateUnavailable }
+    if s.destroyed {
+        PropsysCoreStateLease.put(move s)
+        return .Fallback
+    }
+    let .Some(id) = store_id_for_va(s, this_va) else {
+        PropsysCoreStateLease.put(move s)
+        return .Handled(res_u32(0u32))
+    }
+    let .Some(rec) = s.stores.remove(id) else {
+        PropsysCoreStateLease.put(move s)
+        return .Handled(res_u32(0u32))
+    }
+    if rec.refs > 1u32 {
+        rec.refs -= 1u32
+        let r = rec.refs
+        s.stores.insert(id, move rec)
+        PropsysCoreStateLease.put(move s)
+        return .Handled(res_u32(r))
+    }
+    let base = rec.base_va
+    for off in 0u64..6u64 {
+        let _ = s.store_by_va.remove(base + off * 8u64)
+    }
+    let marshaler = rec.marshaler_va
+    let entries = move rec.entries
+    let named = move rec.named
+    for e in entries { clear_raw_pv(mut s, e.val) }
+    for e in named { clear_raw_pv(mut s, e.val) }
+    PropsysCoreStateLease.put(move s)
+    if marshaler != 0u64 { com_release_unlocked(marshaler) }
+    if PropsysCoreStateLease.take() is .Some(s2) {
+        if !s2.destroyed { free_guest_obj(mut s2, base) }
+        PropsysCoreStateLease.put(move s2)
+    }
+    .Handled(res_u32(0u32))
+}
+
+/// Dispatch `IPropertyStore` (and sibling face) `QueryInterface` and `Release`
+/// thunks without holding the `PropsysCoreState` slot across FTM calls.
+pub fn try_dispatch_unlocked(
+    va: u64,
+    a: Win64Args,
+) -> PropsysCoreUnlockedResult needs { port_guest_mem.GuestMemSys, PropsysCoreHost, PropsysCoreStateLease } {
+    if !is_vthunk_va(va) { return .Fallback }
+    let tid = ((va - VTHUNK_BASE) / DISPATCH_STRIDE).to_u32()
+    match tid {
+        VT_STORE_QI | VT_NAMED_QI | VT_CAPS_QI | VT_PERSIST_QI | VT_PSTM_QI | VT_BAG_QI => {
+            store_qi_unlocked(a.rcx, a.rdx, a.r8)
+        }
+        VT_STORE_RELEASE | VT_NAMED_RELEASE | VT_CAPS_RELEASE | VT_PERSIST_RELEASE | VT_PSTM_RELEASE | VT_BAG_RELEASE => {
+            store_release_unlocked(a.rcx)
+        }
+        _ => .Fallback
+    }
+}

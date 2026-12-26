@@ -1,0 +1,789 @@
+// SPDX-License-Identifier: LGPL-2.1-or-later
+// Derived from crates/win32-rt/src/misc/ole32/ (Wine 12.0-rc2 LGPL-2.1-or-later;
+// Copyright 1995-2026 the Wine project authors).
+// See THIRD_PARTY_NOTICES.md and LICENSE-LGPL-2.1.
+
+/// Ownership-transfer lease service and unlocked re-entrant dispatchers for
+/// `win32_ole32_b` (slot `0x0E`), clearing:
+/// - `#24` `ole_builtin` / `#29` `ole_retire`: `IGlobalInterfaceTable::{Register,Revoke,Get}InterfaceFromGlobal`
+/// - `#25` `ole_callbacks`: `OleCreateDefaultHandler` (`id 31`), `OleCreateEmbeddingHelper` (`id 32`)
+/// - `#27` `ole_handler`: default-handler `IRunnableObject::Run` (`VT_DH_RUN_BASE + 4`)
+/// - `ole_link_ex` L173 (`#1390` note 3): `OleLink` `IDataObject::{DAdvise,DUnadvise,EnumDAdvise}`
+///   (`VT_LK_DATA_BASE + 9..=11`)
+namespace win32_ole32_b
+
+priv const EXPORT_ID_OLE_CREATE_DEFAULT_HANDLER: u32 = 31u32
+priv const EXPORT_ID_OLE_CREATE_EMBEDDING_HELPER: u32 = 32u32
+priv const VSLOT_GIT_REGISTER: u64 = VT_GIT_BASE + 3u64
+priv const VSLOT_GIT_REVOKE: u64 = VT_GIT_BASE + 4u64
+priv const VSLOT_GIT_GET: u64 = VT_GIT_BASE + 5u64
+priv const VSLOT_DH_RUN: u64 = VT_DH_RUN_BASE + 4u64
+priv const VSLOT_LK_DADVISE: u64 = VT_LK_DATA_BASE + 9u64
+priv const VSLOT_LK_DUNADVISE: u64 = VT_LK_DATA_BASE + 10u64
+priv const VSLOT_LK_ENUM_DADVISE: u64 = VT_LK_DATA_BASE + 11u64
+
+/// Ownership-transfer lease over `Ole32BState` (matches
+/// `gen_win32_shards.py` `"lease_service": true` contract).
+pub service Ole32BStateLease {
+    fn take() -> Option<Ole32BState>
+    fn put(move st: Ole32BState)
+}
+
+/// Outcome of `try_dispatch_unlocked`.
+@derive(Copy)
+pub enum Ole32BUnlockedResult {
+    Handled(u64)
+    StateUnavailable
+    Fallback
+}
+
+priv fn o32b_call_fn8_unlocked(
+    fn_va: u64,
+    a0: u64, a1: u64, a2: u64, a3: u64,
+    a4: u64, a5: u64, a6: u64, a7: u64,
+) -> Option<u64> needs { port_guest_mem.GuestMemSys, Ole32BHost, Ole32BStateLease } {
+    if fn_va == 0u64 { return .None }
+    let .Some(st) = Ole32BStateLease.take() else { return .None }
+    if st.call_depth >= MAX_CALL_DEPTH {
+        Ole32BStateLease.put(move st)
+        return .None
+    }
+    if vtable_slot_from_va_at(st.dispatch_base, st.dispatch_stride, fn_va) is .Some(vslot) {
+        st.call_depth += 1u32
+        let res = dispatch_vtable_slot_args(mut st, vslot, a0, a1, a2, a3, a4, a5, a6, a7)
+        st.call_depth -= 1u32
+        Ole32BStateLease.put(move st)
+        return res
+    }
+    st.call_depth += 1u32
+    Ole32BStateLease.put(move st)
+    let res = Ole32BHost.call_guest8(fn_va, a0, a1, a2, a3, a4, a5, a6, a7)
+    if Ole32BStateLease.take() is .Some(st2) {
+        if st2.call_depth > 0u32 { st2.call_depth -= 1u32 }
+        Ole32BStateLease.put(move st2)
+    }
+    res
+}
+
+priv fn o32b_com_call_raw_unlocked(
+    obj_va: u64,
+    slot: u64,
+    a1: u64, a2: u64, a3: u64, a4: u64, a5: u64, a6: u64, a7: u64,
+) -> Result<u64, i32> needs { port_guest_mem.GuestMemSys, Ole32BHost, Ole32BStateLease } {
+    let .Some(st) = Ole32BStateLease.take() else { return .Err(E_FAIL) }
+    let fn_res = com_method_va(st, obj_va, slot)
+    Ole32BStateLease.put(move st)
+    let fn_va = match fn_res { .Ok(v) => v, .Err(hr) => return .Err(hr) }
+    match o32b_call_fn8_unlocked(fn_va, obj_va, a1, a2, a3, a4, a5, a6, a7) {
+        .Some(v) => .Ok(v)
+        .None => .Err(E_NOTIMPL)
+    }
+}
+
+priv fn o32b_com_hr_unlocked(
+    obj: u64,
+    slot: u64,
+    a1: u64, a2: u64, a3: u64, a4: u64, a5: u64,
+) -> i32 needs { port_guest_mem.GuestMemSys, Ole32BHost, Ole32BStateLease } {
+    match o32b_com_call_raw_unlocked(obj, slot, a1, a2, a3, a4, a5, 0u64, 0u64) {
+        .Ok(v) => (v & LOW_U32_MASK).to_u32().cast_signed()
+        .Err(hr) => hr
+    }
+}
+
+priv fn o32b_com_add_ref_unlocked(obj: u64) needs {
+    port_guest_mem.GuestMemSys, Ole32BHost, Ole32BStateLease
+} {
+    if obj != 0u64 {
+        let _ = o32b_com_call_raw_unlocked(obj, 1u64, 0u64, 0u64, 0u64, 0u64, 0u64, 0u64, 0u64)
+    }
+}
+
+priv fn o32b_com_release_unlocked(obj: u64) needs {
+    port_guest_mem.GuestMemSys, Ole32BHost, Ole32BStateLease
+} {
+    if obj != 0u64 {
+        let _ = o32b_com_call_raw_unlocked(obj, 2u64, 0u64, 0u64, 0u64, 0u64, 0u64, 0u64, 0u64)
+    }
+}
+
+priv fn o32b_scratch_alloc_unlocked(bytes: u64) -> Result<u64, i32> needs {
+    port_guest_mem.GuestMemSys, Ole32BStateLease
+} {
+    let .Some(st) = Ole32BStateLease.take() else { return .Err(E_OUTOFMEMORY) }
+    let r = scratch_alloc(mut st, bytes)
+    Ole32BStateLease.put(move st)
+    r
+}
+
+priv fn o32b_scratch_free_unlocked(ptr: u64) needs {
+    port_guest_mem.GuestMemSys, Ole32BStateLease
+} {
+    if ptr == 0u64 { return }
+    if Ole32BStateLease.take() is .Some(st) {
+        heap_free_raw(mut st, ptr)
+        Ole32BStateLease.put(move st)
+    }
+}
+
+priv fn o32b_com_qi_unlocked(obj: u64, iid: port_bytes.Guid) -> Result<u64, i32> needs {
+    port_guest_mem.GuestMemSys, Ole32BHost, Ole32BStateLease
+} {
+    let sc = o32b_scratch_alloc_unlocked(24u64)?
+    let _ = write_guid_checked(sc, iid)
+    guest_wr_u64(sc + 16u64, 0u64)
+    let hr = o32b_com_hr_unlocked(obj, 0u64, sc, sc + 16u64, 0u64, 0u64, 0u64)
+    let out = port_guest_mem.GuestMemSys.rd_u64(sc + 16u64)
+    o32b_scratch_free_unlocked(sc)
+    if hr < 0i32 { return .Err(hr) }
+    if out == 0u64 { return .Err(E_NOINTERFACE) }
+    .Ok(out)
+}
+
+// ---------------------------------------------------------------------------
+// 1. IGlobalInterfaceTable (`#24` `ole_builtin`, `#29` `ole_retire`)
+// ---------------------------------------------------------------------------
+
+priv fn git_clone_stream_unlocked(stm_va: u64) -> Result<u64, i32> needs {
+    port_guest_mem.GuestMemSys, Ole32BHost, Ole32BStateLease
+} {
+    let sc = o32b_scratch_alloc_unlocked(8u64)?
+    guest_wr_u64(sc, 0u64)
+    let hr = o32b_com_hr_unlocked(stm_va, 13u64, sc, 0u64, 0u64, 0u64, 0u64)
+    let out = port_guest_mem.GuestMemSys.rd_u64(sc)
+    o32b_scratch_free_unlocked(sc)
+    if hr < 0i32 { return .Err(hr) }
+    if out == 0u64 { return .Err(E_FAIL) }
+    let _ = o32b_com_hr_unlocked(out, 5u64, 0u64, 0u64, 0u64, 0u64, 0u64)
+    .Ok(out)
+}
+
+priv fn git_register_unlocked(
+    this_va: u64,
+    obj_va: u64,
+    iid_va: u64,
+    cookie_va: u64,
+) -> Ole32BUnlockedResult needs { port_guest_mem.GuestMemSys, Ole32BHost, Ole32BStateLease } {
+    let .Some(st) = Ole32BStateLease.take() else { return .StateUnavailable }
+    if st.destroyed { Ole32BStateLease.put(move st); return .Fallback }
+    if lookup_face(st, this_va, KIND_GIT).is_none() {
+        Ole32BStateLease.put(move st)
+        return .Handled(hr_ret(E_POINTER))
+    }
+    Ole32BStateLease.put(move st)
+    if !writable_ptr(cookie_va, 4u64) { return .Handled(hr_ret(E_POINTER)) }
+    guest_wr_u32(cookie_va, 0u32)
+    if obj_va == 0u64 { return .Handled(hr_ret(E_INVALIDARG)) }
+    let .Some(iid) = read_guid_opt(iid_va) else { return .Handled(hr_ret(E_INVALIDARG)) }
+    let .Some(owner) = Ole32BHost.current_apartment_id() else {
+        return .Handled(hr_ret(CO_E_NOTINITIALIZED))
+    }
+    let ext = Ole32BHost.create_stream_on_hglobal()
+    let stm_va: u64 = if ext.hr >= 0i32 && ext.ptr != 0u64 {
+        ext.ptr
+    } else if ext.hr == E_NOTIMPL && ext.ptr == 0u64 {
+        let .Some(st_s) = Ole32BStateLease.take() else { return .StateUnavailable }
+        let s = make_mem_stream(mut st_s, []) ?? 0u64
+        Ole32BStateLease.put(move st_s)
+        s
+    } else {
+        0u64
+    }
+    if stm_va == 0u64 { return .Handled(hr_ret(E_OUTOFMEMORY)) }
+    let hr = Ole32BHost.co_marshal_interface(stm_va, iid, obj_va, 3u32, 0u64, 1u32)
+    if hr < 0i32 {
+        o32b_com_release_unlocked(stm_va)
+        return .Handled(hr_ret(hr))
+    }
+    let _ = o32b_com_hr_unlocked(stm_va, 5u64, 0u64, 0u64, 0u64, 0u64, 0u64)
+    if !writable_ptr(cookie_va, 4u64) {
+        let _ = Ole32BHost.co_release_marshal_data(stm_va)
+        o32b_com_release_unlocked(stm_va)
+        return .Handled(hr_ret(E_POINTER))
+    }
+    if Ole32BHost.current_apartment_id() != .Some(owner) {
+        let _ = Ole32BHost.co_release_marshal_data(stm_va)
+        o32b_com_release_unlocked(stm_va)
+        return .Handled(hr_ret(CO_E_NOTINITIALIZED))
+    }
+    let .Some(st2) = Ole32BStateLease.take() else {
+        let _ = Ole32BHost.co_release_marshal_data(stm_va)
+        o32b_com_release_unlocked(stm_va)
+        return .StateUnavailable
+    }
+    let cookie = git_alloc_cookie(mut st2)
+    st2.git_entries.insert(cookie, GitEntry { owner, stream_va: stm_va })
+    Ole32BStateLease.put(move st2)
+    guest_wr_u32(cookie_va, cookie)
+    .Handled(hr_ret(S_OK))
+}
+
+priv fn git_revoke_unlocked(
+    this_va: u64,
+    cookie_raw: u64,
+) -> Ole32BUnlockedResult needs { port_guest_mem.GuestMemSys, Ole32BHost, Ole32BStateLease } {
+    let cookie = (cookie_raw & LOW_U32_MASK).to_u32()
+    let .Some(st) = Ole32BStateLease.take() else { return .StateUnavailable }
+    if st.destroyed { Ole32BStateLease.put(move st); return .Fallback }
+    if lookup_face(st, this_va, KIND_GIT).is_none() {
+        Ole32BStateLease.put(move st)
+        return .Handled(hr_ret(E_POINTER))
+    }
+    let .Some(entry) = st.git_entries.lookup(cookie) else {
+        Ole32BStateLease.put(move st)
+        return .Handled(hr_ret(E_INVALIDARG))
+    }
+    Ole32BStateLease.put(move st)
+    let clone_va = match git_clone_stream_unlocked(entry.stream_va) {
+        .Ok(v) => v
+        .Err(hr) => return .Handled(hr_ret(hr))
+    }
+    let hr = Ole32BHost.co_release_marshal_data(clone_va)
+    o32b_com_release_unlocked(clone_va)
+    if hr >= 0i32 || hr == RPC_E_INVALID_OBJREF {
+        let drop_stm = 0u64
+        if Ole32BStateLease.take() is .Some(st2) {
+            if st2.git_entries.lookup(cookie) is .Some(cur) && cur.stream_va == entry.stream_va {
+                let _ = st2.git_entries.remove(cookie)
+                drop_stm = entry.stream_va
+            }
+            Ole32BStateLease.put(move st2)
+        }
+        if drop_stm != 0u64 { o32b_com_release_unlocked(drop_stm) }
+    }
+    .Handled(hr_ret(hr))
+}
+
+priv fn git_get_unlocked(
+    this_va: u64,
+    cookie_raw: u64,
+    iid_va: u64,
+    out_va: u64,
+) -> Ole32BUnlockedResult needs { port_guest_mem.GuestMemSys, Ole32BHost, Ole32BStateLease } {
+    let cookie = (cookie_raw & LOW_U32_MASK).to_u32()
+    let .Some(st) = Ole32BStateLease.take() else { return .StateUnavailable }
+    if st.destroyed { Ole32BStateLease.put(move st); return .Fallback }
+    if lookup_face(st, this_va, KIND_GIT).is_none() {
+        Ole32BStateLease.put(move st)
+        return .Handled(hr_ret(E_POINTER))
+    }
+    if !clear_out_ptr(out_va) { Ole32BStateLease.put(move st); return .Handled(hr_ret(E_POINTER)) }
+    let .Some(iid) = read_guid_opt(iid_va) else {
+        Ole32BStateLease.put(move st)
+        return .Handled(hr_ret(E_INVALIDARG))
+    }
+    let .Some(entry) = st.git_entries.lookup(cookie) else {
+        Ole32BStateLease.put(move st)
+        return .Handled(hr_ret(E_INVALIDARG))
+    }
+    Ole32BStateLease.put(move st)
+    let clone_va = match git_clone_stream_unlocked(entry.stream_va) {
+        .Ok(v) => v
+        .Err(hr) => return .Handled(hr_ret(hr))
+    }
+    let res = Ole32BHost.co_unmarshal_interface(clone_va, iid)
+    o32b_com_release_unlocked(clone_va)
+    if res.hr < 0i32 { return .Handled(hr_ret(res.hr)) }
+    guest_wr_u64(out_va, res.ptr)
+    .Handled(hr_ret(res.hr))
+}
+
+// ---------------------------------------------------------------------------
+// 2. DefaultHandler start & creation (`#25` `ole_callbacks`, `#27` `ole_handler`)
+// ---------------------------------------------------------------------------
+
+priv fn dh_drop_session_unlocked(s: DhSession) needs {
+    port_guest_mem.GuestMemSys, Ole32BHost, Ole32BStateLease
+} {
+    if s.cookie is .Some(ck) {
+        let _ = o32b_com_hr_unlocked(s.object_va, 20u64, ck.to_u64(), 0u64, 0u64, 0u64, 0u64)
+    }
+    o32b_com_release_unlocked(s.object_va)
+    o32b_com_release_unlocked(s.data_va)
+    o32b_com_release_unlocked(s.persist_va)
+}
+
+priv fn dh_release_snap_unlocked(s: DhSession) needs {
+    port_guest_mem.GuestMemSys, Ole32BHost, Ole32BStateLease
+} {
+    o32b_com_release_unlocked(s.object_va)
+    o32b_com_release_unlocked(s.data_va)
+    o32b_com_release_unlocked(s.persist_va)
+}
+
+priv fn dh_cache_call_unlocked(
+    id: u32,
+    iid: port_bytes.Guid,
+    slot: u64,
+    a1: u64, a2: u64, a3: u64, a4: u64,
+) -> i32 needs { port_guest_mem.GuestMemSys, Ole32BHost, Ole32BStateLease } {
+    let cache_va: u64 = if Ole32BStateLease.take() is .Some(st) {
+        let c = match st.handlers.get_view(id) { .Some(h) => h.cache_va, .None => 0u64 }
+        Ole32BStateLease.put(move st)
+        c
+    } else {
+        0u64
+    }
+    if cache_va == 0u64 { return E_UNEXPECTED }
+    let iface = match o32b_com_qi_unlocked(cache_va, iid) { .Ok(v) => v, .Err(hr) => return hr }
+    let hr = o32b_com_hr_unlocked(iface, slot, a1, a2, a3, a4, 0u64)
+    o32b_com_release_unlocked(iface)
+    hr
+}
+
+priv fn dh_current_session_unlocked(id: u32) -> Option<DhSession> needs {
+    port_guest_mem.GuestMemSys, Ole32BHost, Ole32BStateLease
+} {
+    let .Some(st) = Ole32BStateLease.take() else { return .None }
+    let .Some(h) = st.handlers.remove(id) else {
+        Ole32BStateLease.put(move st)
+        return .None
+    }
+    let .Some(s) = h.session else {
+        st.handlers.insert(id, move h)
+        Ole32BStateLease.put(move st)
+        return .None
+    }
+    if !s.closed {
+        st.handlers.insert(id, move h)
+        Ole32BStateLease.put(move st)
+        o32b_com_add_ref_unlocked(s.object_va)
+        o32b_com_add_ref_unlocked(s.data_va)
+        o32b_com_add_ref_unlocked(s.persist_va)
+        return .Some(s)
+    }
+    h.session = .None
+    st.handlers.insert(id, move h)
+    Ole32BStateLease.put(move st)
+    let _ = dh_cache_call_unlocked(id, IID_IOLECACHECONTROL, 4u64, 0u64, 0u64, 0u64, 0u64)
+    dh_drop_session_unlocked(s)
+    .None
+}
+
+priv fn dh_session_closed_unlocked(id: u32, sid: u32) -> bool needs { Ole32BStateLease } {
+    let .Some(st) = Ole32BStateLease.take() else { return true }
+    let closed = dh_session_is_closed(st, id, sid)
+    Ole32BStateLease.put(move st)
+    closed
+}
+
+priv fn dh_connect_unlocked(
+    id: u32,
+    gen: u32,
+    inproc: bool,
+    factory: u64,
+    clsid: port_bytes.Guid,
+    ident: u64,
+    obj_face: u64,
+    site: u64,
+    app_name: [u16],
+    obj_name: [u16],
+    mk_which: u32,
+    mk_va: u64,
+    stg_slot: u64,
+    stg_va: u64,
+    contained: bool,
+    immediate: bool,
+) -> Result<DhSession, i32> needs { port_guest_mem.GuestMemSys, Ole32BHost, Ole32BStateLease } {
+    let srv_va: u64 = if inproc && factory != 0u64 {
+        let sc = o32b_scratch_alloc_unlocked(24u64)?
+        let _ = write_guid_checked(sc, IID_IOLEOBJECT)
+        guest_wr_u64(sc + 16u64, 0u64)
+        let hr = o32b_com_hr_unlocked(factory, 3u64, 0u64, sc, sc + 16u64, 0u64, 0u64)
+        let p = port_guest_mem.GuestMemSys.rd_u64(sc + 16u64)
+        o32b_scratch_free_unlocked(sc)
+        if hr < 0i32 { return .Err(hr) }
+        if p == 0u64 { return .Err(E_UNEXPECTED) }
+        p
+    } else {
+        let ctx = if inproc { CLSCTX_INPROC_SERVER } else { CLSCTX_LOCAL_SERVER }
+        let cr = Ole32BHost.co_create_instance(clsid, 0u64, ctx, IID_IOLEOBJECT)
+        if cr.hr < 0i32 { return .Err(cr.hr) }
+        if cr.ptr == 0u64 { return .Err(E_UNEXPECTED) }
+        cr.ptr
+    }
+    if !readable_ptr(srv_va, 8u64) { return .Err(E_POINTER) }
+    let srv_vtbl = port_guest_mem.GuestMemSys.rd_u64(srv_va)
+    if srv_vtbl == 0u64 || !readable_ptr(srv_vtbl, 24u64) { return .Err(E_POINTER) }
+    if port_guest_mem.GuestMemSys.rd_u64(srv_vtbl + 16u64) == 0u64 { return .Err(E_NOTIMPL) }
+    let rel_ok = if Ole32BStateLease.take() is .Some(st) {
+        let ok = com_method_va(st, srv_va, 2u64).is_ok()
+        Ole32BStateLease.put(move st)
+        ok
+    } else {
+        false
+    }
+    if !rel_ok { return .Err(E_POINTER) }
+    if srv_va == ident || srv_va == obj_face {
+        o32b_com_release_unlocked(srv_va)
+        return .Err(E_UNEXPECTED)
+    }
+    let persist = match o32b_com_qi_unlocked(srv_va, IID_IPERSISTSTORAGE) {
+        .Ok(v) => v, .Err(hr) => { o32b_com_release_unlocked(srv_va); return .Err(hr) }
+    }
+    let data = match o32b_com_qi_unlocked(srv_va, IID_IDATAOBJECT) {
+        .Ok(v) => v, .Err(hr) => { o32b_com_release_unlocked(persist); o32b_com_release_unlocked(srv_va); return .Err(hr) }
+    }
+    let sess = DhSession { gen, object_va: srv_va, data_va: data, persist_va: persist, closed: false, cookie: .None }
+    if immediate { return .Ok(sess) }
+    let .Some(st_sk) = Ole32BStateLease.take() else { dh_drop_session_unlocked(sess); return .Err(E_FAIL) }
+    let sid = alloc_id(mut st_sk)
+    let .Some(sink_va) = alloc_com_faces(mut st_sk, KIND_DH_SINK, sid, [VT_DH_SINK_BASE]) else {
+        Ole32BStateLease.put(move st_sk)
+        dh_drop_session_unlocked(sess)
+        return .Err(E_OUTOFMEMORY)
+    }
+    st_sk.handler_sinks.insert(sid, HandlerSinkObj { va: sink_va, refs: 1u32, handler_id: id, session_gen: gen, closed: false })
+    Ole32BStateLease.put(move st_sk)
+    let sc = match o32b_scratch_alloc_unlocked(4u64) {
+        .Ok(v) => v
+        .Err(hr) => { o32b_com_release_unlocked(sink_va); dh_drop_session_unlocked(sess); return .Err(hr) }
+    }
+    let hr_a = o32b_com_hr_unlocked(srv_va, 19u64, sink_va, sc, 0u64, 0u64, 0u64)
+    let ck = port_guest_mem.GuestMemSys.rd_u32(sc)
+    o32b_scratch_free_unlocked(sc)
+    o32b_com_release_unlocked(sink_va)
+    if hr_a < 0i32 { dh_drop_session_unlocked(sess); return .Err(hr_a) }
+    sess.cookie = .Some(ck)
+    if site != 0u64 {
+        let hr = o32b_com_hr_unlocked(srv_va, 3u64, site, 0u64, 0u64, 0u64, 0u64)
+        if hr < 0i32 { dh_drop_session_unlocked(sess); return .Err(hr) }
+    }
+    if stg_va != 0u64 {
+        let hr = o32b_com_hr_unlocked(persist, stg_slot, stg_va, 0u64, 0u64, 0u64, 0u64)
+        if hr < 0i32 { dh_drop_session_unlocked(sess); return .Err(hr) }
+    }
+    if !app_name.is_empty() {
+        let .Some(st_n) = Ole32BStateLease.take() else { dh_drop_session_unlocked(sess); return .Err(E_FAIL) }
+        let ava = match scratch_wstr_z(mut st_n, app_name) {
+            .Ok(v) => v
+            .Err(hr) => { Ole32BStateLease.put(move st_n); dh_drop_session_unlocked(sess); return .Err(hr) }
+        }
+        let ova: u64 = if obj_name.is_empty() { 0u64 } else {
+            match scratch_wstr_z(mut st_n, obj_name) {
+                .Ok(v) => v
+                .Err(hr) => { heap_free_raw(mut st_n, ava); Ole32BStateLease.put(move st_n); dh_drop_session_unlocked(sess); return .Err(hr) }
+            }
+        }
+        Ole32BStateLease.put(move st_n)
+        let hr = o32b_com_hr_unlocked(srv_va, 5u64, ava, ova, 0u64, 0u64, 0u64)
+        o32b_scratch_free_unlocked(ava)
+        o32b_scratch_free_unlocked(ova)
+        if hr < 0i32 { dh_drop_session_unlocked(sess); return .Err(hr) }
+    }
+    if mk_va != 0u64 {
+        let hr = o32b_com_hr_unlocked(srv_va, 7u64, mk_which.to_u64(), mk_va, 0u64, 0u64, 0u64)
+        if hr < 0i32 { dh_drop_session_unlocked(sess); return .Err(hr) }
+    }
+    if contained {
+        let hr = Ole32BHost.ole_set_contained_object(srv_va, true)
+        if hr < 0i32 { dh_drop_session_unlocked(sess); return .Err(hr) }
+    }
+    if dh_session_closed_unlocked(id, sid) { dh_drop_session_unlocked(sess); return .Err(OLE_E_NOTRUNNING) }
+    let hr_c = dh_cache_call_unlocked(id, IID_IOLECACHECONTROL, 3u64, data, 0u64, 0u64, 0u64)
+    if hr_c < 0i32 { dh_drop_session_unlocked(sess); return .Err(hr_c) }
+    if dh_session_closed_unlocked(id, sid) {
+        let _ = dh_cache_call_unlocked(id, IID_IOLECACHECONTROL, 4u64, 0u64, 0u64, 0u64, 0u64)
+        dh_drop_session_unlocked(sess)
+        return .Err(OLE_E_NOTRUNNING)
+    }
+    .Ok(sess)
+}
+
+priv fn dh_start_unlocked(id: u32, immediate: bool) -> i32 needs {
+    port_guest_mem.GuestMemSys, Ole32BHost, Ole32BStateLease
+} {
+    if dh_current_session_unlocked(id) is .Some(s) {
+        dh_release_snap_unlocked(s)
+        return S_OK
+    }
+    let .Some(st) = Ole32BStateLease.take() else { return E_FAIL }
+    let .Some(h) = st.handlers.remove(id) else {
+        Ole32BStateLease.put(move st)
+        return E_UNEXPECTED
+    }
+    if h.starting || h.session.is_some() {
+        st.handlers.insert(id, move h)
+        Ole32BStateLease.put(move st)
+        return E_UNEXPECTED
+    }
+    h.starting = true
+    let gen = h.next_gen
+    h.next_gen = if gen == 0xFFFF_FFFEu32 { 1u32 } else { gen + 1u32 }
+    let inproc = h.inproc
+    let factory = h.factory_va
+    let clsid = h.clsid
+    let ident = dh_identity(h)
+    let obj_face = h.base_va + 8u64
+    let site = h.config.site_va
+    let app_name = u16_vec_clone(h.config.app_name)
+    let obj_name = u16_vec_clone(h.config.obj_name)
+    let mk_which = h.config.moniker_which
+    let mk_va = h.config.moniker_va
+    let stg_slot = h.config.storage_slot
+    let stg_va = h.config.storage_va
+    let contained = h.config.contained
+    st.handlers.insert(id, move h)
+    Ole32BStateLease.put(move st)
+    o32b_com_add_ref_unlocked(factory)
+    o32b_com_add_ref_unlocked(site)
+    o32b_com_add_ref_unlocked(mk_va)
+    o32b_com_add_ref_unlocked(stg_va)
+    let res = dh_connect_unlocked(
+        id, gen, inproc, factory, clsid, ident, obj_face,
+        site, app_name, obj_name, mk_which, mk_va, stg_slot, stg_va, contained, immediate,
+    )
+    o32b_com_release_unlocked(factory)
+    o32b_com_release_unlocked(site)
+    o32b_com_release_unlocked(mk_va)
+    o32b_com_release_unlocked(stg_va)
+    let .Some(st2) = Ole32BStateLease.take() else {
+        if res is .Ok(s) { dh_drop_session_unlocked(s) }
+        return E_UNEXPECTED
+    }
+    let .Some(h2) = st2.handlers.remove(id) else {
+        Ole32BStateLease.put(move st2)
+        if res is .Ok(s) { dh_drop_session_unlocked(s) }
+        return E_UNEXPECTED
+    }
+    h2.starting = false
+    match res {
+        .Ok(s) => {
+            h2.session = .Some(s)
+            st2.handlers.insert(id, move h2)
+            Ole32BStateLease.put(move st2)
+            S_OK
+        }
+        .Err(hr) => {
+            st2.handlers.insert(id, move h2)
+            Ole32BStateLease.put(move st2)
+            hr
+        }
+    }
+}
+
+priv fn dh_inner_release_unlocked(id: u32) needs {
+    port_guest_mem.GuestMemSys, Ole32BHost, Ole32BStateLease
+} {
+    let .Some(st) = Ole32BStateLease.take() else { return }
+    let _ = dh_inner_release(mut st, id)
+    Ole32BStateLease.put(move st)
+}
+
+priv fn ole_create_embedding_helper_unlocked(
+    clsid_va: u64,
+    outer_va: u64,
+    flags: u32,
+    factory_va: u64,
+    iid_va: u64,
+    out_va: u64,
+) -> Ole32BUnlockedResult needs { port_guest_mem.GuestMemSys, Ole32BHost, Ole32BStateLease } {
+    if !clear_out_ptr(out_va) { return .Handled(hr_ret(E_POINTER)) }
+    let .Some(clsid) = read_guid_opt(clsid_va) else { return .Handled(hr_ret(E_INVALIDARG)) }
+    let .Some(iid) = read_guid_opt(iid_va) else { return .Handled(hr_ret(E_INVALIDARG)) }
+    if outer_va != 0u64 && iid != IID_IUNKNOWN { return .Handled(hr_ret(CLASS_E_NOAGGREGATION)) }
+    if (flags & (DH_INPROC_SERVER | DH_DELAYCREATE) ^ flags) != 0u32 {
+        return .Handled(hr_ret(E_INVALIDARG))
+    }
+    let .Some(st) = Ole32BStateLease.take() else { return .StateUnavailable }
+    if st.destroyed { Ole32BStateLease.put(move st); return .Fallback }
+    if outer_va != 0u64 && (com_method_va(st, outer_va, 0u64).is_err()
+        || com_method_va(st, outer_va, 1u64).is_err()
+        || com_method_va(st, outer_va, 2u64).is_err())
+    {
+        Ole32BStateLease.put(move st)
+        return .Handled(hr_ret(E_INVALIDARG))
+    }
+    if factory_va != 0u64 && (com_method_va(st, factory_va, 1u64).is_err()
+        || com_method_va(st, factory_va, 2u64).is_err()
+        || com_method_va(st, factory_va, 3u64).is_err())
+    {
+        Ole32BStateLease.put(move st)
+        return .Handled(hr_ret(E_INVALIDARG))
+    }
+    let id = alloc_id(mut st)
+    let .Some(base_va) = alloc_com_faces(mut st, KIND_DH, id, [
+        VT_DH_INNER_BASE, VT_DH_OLE_BASE, VT_DH_DATA_BASE, VT_DH_PERSIST_BASE, VT_DH_RUN_BASE,
+    ]) else {
+        Ole32BStateLease.put(move st)
+        return .Handled(hr_ret(E_OUTOFMEMORY))
+    }
+    let ident = if outer_va == 0u64 { base_va } else { outer_va }
+    st.handlers.insert(id, DefaultHandlerObj {
+        base_va, refs: 1u32, outer_va, clsid, inproc: (flags & DH_INPROC_SERVER) != 0u32,
+        factory_va: 0u64, cache_va: 0u64, ole_holder_va: 0u64, data_holder_va: 0u64,
+        config: DhConfig { site_va: 0u64, app_name: [], obj_name: [], moniker_which: 0u32, moniker_va: 0u64, storage_slot: 0u64, storage_va: 0u64, contained: false },
+        session: .None, next_gen: 1u32, starting: false, locks: 0u32,
+    })
+    Ole32BStateLease.put(move st)
+    if factory_va != 0u64 {
+        o32b_com_add_ref_unlocked(factory_va)
+        if Ole32BStateLease.take() is .Some(stf) {
+            if stf.handlers.remove(id) is .Some(hf) {
+                hf.factory_va = factory_va
+                stf.handlers.insert(id, move hf)
+            }
+            Ole32BStateLease.put(move stf)
+        }
+    }
+    let cr = Ole32BHost.create_data_cache(ident, clsid, IID_IUNKNOWN)
+    let hr = cr.hr
+    if hr >= 0i32 {
+        if cr.ptr == 0u64 {
+            hr = E_OUTOFMEMORY
+        } else if Ole32BStateLease.take() is .Some(stc) {
+            if stc.handlers.remove(id) is .Some(h) {
+                h.cache_va = cr.ptr
+                stc.handlers.insert(id, move h)
+                Ole32BStateLease.put(move stc)
+            } else {
+                Ole32BStateLease.put(move stc)
+                o32b_com_release_unlocked(cr.ptr)
+                hr = E_UNEXPECTED
+            }
+        } else {
+            o32b_com_release_unlocked(cr.ptr)
+            hr = E_UNEXPECTED
+        }
+    }
+    if hr >= 0i32 && flags == DH_INPROC_SERVER {
+        hr = dh_start_unlocked(id, true)
+    }
+    if hr >= 0i32 {
+        if Ole32BStateLease.take() is .Some(stq) {
+            hr = dh_inner_qi(mut stq, id, iid_va, out_va)
+            Ole32BStateLease.put(move stq)
+        } else {
+            hr = E_FAIL
+        }
+    }
+    dh_inner_release_unlocked(id)
+    .Handled(hr_ret(hr))
+}
+
+priv fn dh_run_vslot_unlocked(this_va: u64) -> Ole32BUnlockedResult needs {
+    port_guest_mem.GuestMemSys, Ole32BHost, Ole32BStateLease
+} {
+    let .Some(st) = Ole32BStateLease.take() else { return .StateUnavailable }
+    if st.destroyed { Ole32BStateLease.put(move st); return .Fallback }
+    let .Some(face) = lookup_face(st, this_va, KIND_DH) else {
+        Ole32BStateLease.put(move st)
+        return .Handled(hr_ret(E_POINTER))
+    }
+    let id = face.id
+    Ole32BStateLease.put(move st)
+    .Handled(hr_ret(dh_start_unlocked(id, false)))
+}
+
+// ---------------------------------------------------------------------------
+// 3. OleLink `IDataObject::{DAdvise,DUnadvise,EnumDAdvise}` (`ole_link_ex`)
+// ---------------------------------------------------------------------------
+
+priv fn lk_release_id_unlocked(id: u32) needs {
+    port_guest_mem.GuestMemSys, Ole32BHost, Ole32BStateLease
+} {
+    let .Some(st) = Ole32BStateLease.take() else { return }
+    let .Some(lk) = st.links.remove(id) else {
+        Ole32BStateLease.put(move st)
+        return
+    }
+    if lk.refs > 1u32 {
+        lk.refs -= 1u32
+        st.links.insert(id, move lk)
+        Ole32BStateLease.put(move st)
+        return
+    }
+    free_com_faces(mut st, lk.base_va, 5u64)
+    Ole32BStateLease.put(move st)
+    Ole32BHost.set_data_advise_source(lk.data_notices_va, 0u64)
+    if lk.bound is .Some(b) {
+        if b.object_va != 0u64 && b.sub_cookie != 0u32 {
+            let _ = o32b_com_hr_unlocked(b.object_va, 20u64, b.sub_cookie.to_u64(), 0u64, 0u64, 0u64, 0u64)
+        }
+        o32b_com_release_unlocked(b.sub_sink_va)
+        if b.container_lock_va != 0u64 {
+            let _ = o32b_com_hr_unlocked(b.container_lock_va, 5u64, 0u64, 0u64, 0u64, 0u64, 0u64)
+            o32b_com_release_unlocked(b.container_lock_va)
+        }
+        o32b_com_release_unlocked(b.data_va)
+        o32b_com_release_unlocked(b.object_va)
+        o32b_com_release_unlocked(b.identity_va)
+    }
+    if lk.source is .Some(s) {
+        o32b_com_release_unlocked(s.absolute_va)
+        o32b_com_release_unlocked(s.relative_va)
+    }
+    o32b_com_release_unlocked(lk.priming_va)
+    o32b_com_release_unlocked(lk.site_va)
+    for i in 0u64..3u64 { o32b_com_release_unlocked(lk.monikers[i]) }
+    o32b_com_release_unlocked(lk.cache_va)
+    o32b_com_release_unlocked(lk.notices_va)
+    o32b_com_release_unlocked(lk.data_notices_va)
+}
+
+priv fn lk_dadvise_unlocked(
+    fslot: u64,
+    this_va: u64,
+    a1: u64, a2: u64, a3: u64, a4: u64,
+) -> Ole32BUnlockedResult needs { port_guest_mem.GuestMemSys, Ole32BHost, Ole32BStateLease } {
+    let .Some(st) = Ole32BStateLease.take() else { return .StateUnavailable }
+    if st.destroyed { Ole32BStateLease.put(move st); return .Fallback }
+    let .Some(face) = lookup_face(st, this_va, KIND_LINK) else {
+        Ole32BStateLease.put(move st)
+        return .Handled(hr_ret(E_POINTER))
+    }
+    let id = face.id
+    let dn: u64 = match st.links.get_view(id) { .Some(lk) => lk.data_notices_va, .None => 0u64 }
+    if dn == 0u64 {
+        Ole32BStateLease.put(move st)
+        return .Handled(hr_ret(E_FAIL))
+    }
+    let _ = lk_add_ref_id(mut st, id)
+    Ole32BStateLease.put(move st)
+    o32b_com_add_ref_unlocked(dn)
+    let hr = if fslot == 9u64 {
+        o32b_com_hr_unlocked(dn, 3u64, this_va, a1, a2 & LOW_U32_MASK, a3, a4)
+    } else if fslot == 10u64 {
+        o32b_com_hr_unlocked(dn, 4u64, a1 & LOW_U32_MASK, 0u64, 0u64, 0u64, 0u64)
+    } else {
+        o32b_com_hr_unlocked(dn, 5u64, a1, 0u64, 0u64, 0u64, 0u64)
+    }
+    o32b_com_release_unlocked(dn)
+    lk_release_id_unlocked(id)
+    .Handled(hr_ret(hr))
+}
+
+/// Dispatch re-entrancy-prone `win32_ole32_b` exports and COM vtable slots
+/// without holding the `Ole32BState` slot lease across external COM calls.
+pub fn try_dispatch_unlocked(
+    base: u64,
+    stride: u64,
+    va: u64,
+    a: Win64Args,
+) -> Ole32BUnlockedResult needs { port_guest_mem.GuestMemSys, Ole32BHost, Ole32BStateLease } {
+    if export_id_from_va_at(base, stride, va) is .Some(id) {
+        if id == EXPORT_ID_OLE_CREATE_DEFAULT_HANDLER {
+            return ole_create_embedding_helper_unlocked(a.rcx, a.rdx, 0u32, 0u64, a.r8, a.r9)
+        }
+        if id == EXPORT_ID_OLE_CREATE_EMBEDDING_HELPER {
+            return ole_create_embedding_helper_unlocked(
+                a.rcx, a.rdx, a.u32(2u64), a.r9, a.arg(4u64), a.arg(5u64),
+            )
+        }
+        return .Fallback
+    }
+    if vtable_slot_from_va_at(base, stride, va) is .Some(vslot_u32) {
+        let s = vslot_u32.to_u64()
+        return match s {
+            x if x == VSLOT_GIT_REGISTER => git_register_unlocked(a.rcx, a.rdx, a.r8, a.r9)
+            x if x == VSLOT_GIT_REVOKE => git_revoke_unlocked(a.rcx, a.rdx)
+            x if x == VSLOT_GIT_GET => git_get_unlocked(a.rcx, a.rdx, a.r8, a.r9)
+            x if x == VSLOT_DH_RUN => dh_run_vslot_unlocked(a.rcx)
+            x if x == VSLOT_LK_DADVISE => lk_dadvise_unlocked(9u64, a.rcx, a.rdx, a.r8, a.r9, a.arg(4u64))
+            x if x == VSLOT_LK_DUNADVISE => lk_dadvise_unlocked(10u64, a.rcx, a.rdx, 0u64, 0u64, 0u64)
+            x if x == VSLOT_LK_ENUM_DADVISE => lk_dadvise_unlocked(11u64, a.rcx, a.rdx, 0u64, 0u64, 0u64)
+            _ => .Fallback
+        }
+    }
+    .Fallback
+}

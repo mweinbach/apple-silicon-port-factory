@@ -589,6 +589,25 @@ priv fn call_com_slot(
     if !InetcommExtHost.is_valid_com_target(obj, slot) { return E_INVALIDARG }
     let .Some(method) = guest_rd_u64(vtbl + slot.to_u64() * 8u64) else { return E_INVALIDARG }
     if method == 0u64 { return E_INVALIDARG }
+    if is_dispatch_va(method) {
+        if st.com_call_depth >= MAX_COM_CALL_DEPTH { return E_FAIL }
+        st.com_call_depth += 1u32
+        let scratch = 0u64
+        if a3 != 0u64 || a4 != 0u64 {
+            scratch = heap_alloc_raw(mut st, 48u64)
+            if scratch == 0u64 {
+                st.com_call_depth -= 1u32
+                return E_OUTOFMEMORY
+            }
+            let _ = guest_wr_u64(scratch + 0x20u64, a3)
+            let _ = guest_wr_u64(scratch + 0x28u64, a4)
+        }
+        let args = Win64Args { rcx: obj, rdx: a0, r8: a1, r9: a2, rsp: scratch }
+        let rax = dispatch_va_with_host(mut st, method, args) ?? E_INVALIDARG.cast_unsigned().to_u64()
+        if scratch != 0u64 { heap_free_raw(mut st, scratch) }
+        st.com_call_depth -= 1u32
+        return (rax & 0xFFFF_FFFFu64).to_u32().cast_signed()
+    }
     let rax = InetcommExtHost.call_guest8(method, obj, a0, a1, a2, a3, a4, 0u64, 0u64)
     (rax & 0xFFFF_FFFFu64).to_u32().cast_signed()
 }

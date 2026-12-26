@@ -1,0 +1,252 @@
+// SPDX-License-Identifier: LGPL-2.1-or-later
+// Ported from crates/win32-rt/src/misc/windows_storage/status182.rs
+// (windows.storage.dll #537 RVA 0x51e9e0, #112 RVA 0x36d7e0; Wine 12.0-rc2
+// dlls/windows.storage/windows.storage.spec; Copyright the Wine project authors).
+// See THIRD_PARTY_NOTICES.md and LICENSE-LGPL-2.1.
+
+/// Ownership-transfer lease service and unlocked re-entrant dispatchers for
+/// `win32_winstorage_f` (slot `0x77`), allowing `IInfoBarMessage::GetMessageID`
+/// (`status_should_show` -> `IInfoBarManager::IsEnabled`) and `Release` to drop
+/// the `0x77` slot while the entry stays pinned, so re-entrant `AddRef` /
+/// `Release` callbacks succeed instead of hitting `BUSY` (`#45` `zero_status182`).
+namespace win32_winstorage_f
+
+priv const STATUS_MSG_SLOT_BASE: u64 = 25u64
+priv const STATUS_MSG_SLOT_RELEASE: u64 = STATUS_MSG_SLOT_BASE + 2u64
+priv const STATUS_MSG_SLOT_GET_MESSAGE_ID: u64 = STATUS_MSG_SLOT_BASE + 3u64
+
+/// Ownership-transfer lease over `WinStorageFState` (matches
+/// `gen_win32_shards.py` `"lease_service": true` contract).
+pub service WinStorageFStateLease {
+    fn take() -> Option<WinStorageFState>
+    fn put(move st: WinStorageFState)
+}
+
+/// Outcome of `try_dispatch_unlocked`.
+@derive(Copy)
+pub enum WinStorageFUnlockedResult {
+    Handled(u64)
+    StateUnavailable
+    Fallback
+}
+
+priv fn invoke_target_unlocked(
+    fn_va: u64,
+    args: [u64],
+) -> Option<u64> needs { port_guest_mem.GuestMemSys, WinStorageFHost, WinStorageFStateLease } {
+    if is_com_vtable_va(fn_va) {
+        let .Some(state) = WinStorageFStateLease.take() else { return .None }
+        let out = invoke_target(mut state, fn_va, args)
+        WinStorageFStateLease.put(move state)
+        return out
+    }
+    WinStorageFHost.call_guest(fn_va, args)
+}
+
+priv fn com_call_hr_unlocked(
+    obj_va: u64,
+    slot: u64,
+    extra: [u64],
+) -> i32 needs { port_guest_mem.GuestMemSys, WinStorageFHost, WinStorageFStateLease } {
+    let fn_va = match com_method_hr(obj_va, slot) {
+        .Ok(v) => v
+        .Err(hr) => return hr
+    }
+    let full: Vec<u64> = Vec.with_capacity(extra.len() + 1u64)
+    full.push(obj_va)
+    for i in 0u64..extra.len() { full.push(extra[i]) }
+    match invoke_target_unlocked(fn_va, full.view_of()) {
+        .Some(raw) => (raw & 0xFFFF_FFFFu64).to_u32().cast_signed()
+        .None => E_POINTER
+    }
+}
+
+priv fn com_call_release_unlocked(obj_va: u64) needs {
+    port_guest_mem.GuestMemSys, WinStorageFHost, WinStorageFStateLease
+} {
+    if obj_va == 0u64 { return }
+    let empty: [u64; 0] = []
+    let _ = com_call_hr_unlocked(obj_va, 2u64, empty)
+}
+
+priv fn status_unpin_unlocked(this: u64) needs {
+    port_guest_mem.GuestMemSys, WinStorageFHost, WinStorageFStateLease
+} {
+    let .Some(state) = WinStorageFStateLease.take() else { return }
+    if state.destroyed {
+        WinStorageFStateLease.put(move state)
+        return
+    }
+    let .Some(obj) = state.status_providers.remove(this) else {
+        WinStorageFStateLease.put(move state)
+        return
+    }
+    if obj.pinned > 0u32 { obj.pinned -= 1u32 }
+    if obj.retired && obj.pinned == 0u32 {
+        let pct_va = obj.pct_va
+        let hmod = obj.shell32_hmod
+        let owned = obj.shell32_owned
+        free_com_header(mut state, this)
+        WinStorageFStateLease.put(move state)
+        if pct_va != 0u64 { com_call_release_unlocked(pct_va) }
+        if owned && hmod != 0u64 { WinStorageFHost.free_library(hmod) }
+        return
+    }
+    state.status_providers.insert(this, move obj)
+    WinStorageFStateLease.put(move state)
+}
+
+priv fn status_release_unlocked(this: u64) -> WinStorageFUnlockedResult needs {
+    port_guest_mem.GuestMemSys, WinStorageFHost, WinStorageFStateLease
+} {
+    let .Some(state) = WinStorageFStateLease.take() else { return .StateUnavailable }
+    if state.destroyed {
+        WinStorageFStateLease.put(move state)
+        return .Fallback
+    }
+    let .Some(obj) = state.status_providers.remove(this) else {
+        WinStorageFStateLease.put(move state)
+        return .Handled(0u64)
+    }
+    if obj.retired {
+        state.status_providers.insert(this, move obj)
+        WinStorageFStateLease.put(move state)
+        return .Handled(0u64)
+    }
+    if obj.refs > 1u32 {
+        obj.refs -= 1u32
+        let r = obj.refs
+        state.status_providers.insert(this, move obj)
+        WinStorageFStateLease.put(move state)
+        return .Handled(r.to_u64())
+    }
+    obj.refs = 0u32
+    obj.retired = true
+    if obj.pinned == 0u32 {
+        let pct_va = obj.pct_va
+        let hmod = obj.shell32_hmod
+        let owned = obj.shell32_owned
+        free_com_header(mut state, this)
+        WinStorageFStateLease.put(move state)
+        if pct_va != 0u64 { com_call_release_unlocked(pct_va) }
+        if owned && hmod != 0u64 { WinStorageFHost.free_library(hmod) }
+        return .Handled(0u64)
+    }
+    state.status_providers.insert(this, move obj)
+    WinStorageFStateLease.put(move state)
+    .Handled(0u64)
+}
+
+priv fn status_should_show_unlocked(msg_guid: port_bytes.Guid) -> bool needs {
+    port_guest_mem.GuestMemSys, WinStorageFHost, WinStorageFStateLease
+} {
+    let guid_str = format_guid_braced_upper(msg_guid)
+    let mgr_raw = match WinStorageFHost.co_create_instance(
+        CLSID_INFOBAR_MANAGER,
+        CLSCTX_INPROC_SERVER,
+        IID_IINFOBAR_MANAGER,
+    ) {
+        .Ok(p) => p
+        .Err(_) => return true
+    }
+    if mgr_raw == 0u64 || com_method_hr(mgr_raw, 2u64).is_err() { return true }
+    if com_method_hr(mgr_raw, 4u64).is_err() {
+        com_call_release_unlocked(mgr_raw)
+        return true
+    }
+    let wva: u64 = if WinStorageFStateLease.take() is .Some(st) {
+        let p = alloc_priv_wide_str(mut st, guid_str)
+        WinStorageFStateLease.put(move st)
+        p
+    } else {
+        0u64
+    }
+    let hr_en = if wva != 0u64 {
+        com_call_hr_unlocked(mgr_raw, 4u64, [wva])
+    } else {
+        S_OK
+    }
+    if wva != 0u64 {
+        if WinStorageFStateLease.take() is .Some(st2) {
+            priv_free(mut st2, wva)
+            WinStorageFStateLease.put(move st2)
+        }
+    }
+    com_call_release_unlocked(mgr_raw)
+    hr_en == S_OK
+}
+
+priv fn status_get_message_id_unlocked(
+    this: u64,
+    pguid: u64,
+    pflags: u64,
+) -> WinStorageFUnlockedResult needs { port_guest_mem.GuestMemSys, WinStorageFHost, WinStorageFStateLease } {
+    let .Some(state) = WinStorageFStateLease.take() else { return .StateUnavailable }
+    if state.destroyed {
+        WinStorageFStateLease.put(move state)
+        return .Fallback
+    }
+    if !status_pin(mut state, this) {
+        WinStorageFStateLease.put(move state)
+        return .Handled(hr_rax(E_INVALIDARG))
+    }
+    if !writable_range(pguid, GUID_SIZE) || !writable_range(pflags, 4u64) {
+        WinStorageFStateLease.put(move state)
+        status_unpin_unlocked(this)
+        return .Handled(hr_rax(E_POINTER))
+    }
+    if spans_overlap(pguid, GUID_SIZE, pflags, 4u64)
+        || spans_overlap(pguid, GUID_SIZE, this, STATUS_HEADER_BYTES)
+        || spans_overlap(pflags, 4u64, this, STATUS_HEADER_BYTES)
+    {
+        WinStorageFStateLease.put(move state)
+        status_unpin_unlocked(this)
+        return .Handled(hr_rax(E_INVALIDARG))
+    }
+    let (has_guid, msg_guid) = match state.status_providers.get_view(this) {
+        .Some(o) => (o.has_guid, o.msg_guid)
+        .None => {
+            WinStorageFStateLease.put(move state)
+            status_unpin_unlocked(this)
+            return .Handled(hr_rax(E_INVALIDARG))
+        }
+    }
+    WinStorageFStateLease.put(move state)
+    if !has_guid {
+        status_unpin_unlocked(this)
+        return .Handled(hr_rax(E_POINTER))
+    }
+    if !status_should_show_unlocked(msg_guid) {
+        status_unpin_unlocked(this)
+        return .Handled(hr_rax(E_FAIL))
+    }
+    if !writable_range(pguid, GUID_SIZE) || !writable_range(pflags, 4u64) {
+        status_unpin_unlocked(this)
+        return .Handled(hr_rax(E_POINTER))
+    }
+    if spans_overlap(pguid, GUID_SIZE, this, STATUS_HEADER_BYTES)
+        || spans_overlap(pflags, 4u64, this, STATUS_HEADER_BYTES)
+    {
+        status_unpin_unlocked(this)
+        return .Handled(hr_rax(E_INVALIDARG))
+    }
+    guest_write_guid_raw(pguid, msg_guid)
+    port_guest_mem.GuestMemSys.wr_u32(pflags, 0u32)
+    status_unpin_unlocked(this)
+    .Handled(hr_rax(S_OK))
+}
+
+/// Dispatch `IInfoBarMessage::{Release,GetMessageID}` without holding the
+/// `WinStorageFState` slot lease across external COM calls.
+pub fn try_dispatch_unlocked(
+    va: u64,
+    a: Win64Args,
+) -> WinStorageFUnlockedResult needs { port_guest_mem.GuestMemSys, WinStorageFHost, WinStorageFStateLease } {
+    if !is_com_vtable_va(va) { return .Fallback }
+    let slot = (va - COM_VTABLE_BASE) / DISPATCH_STRIDE
+    if slot == STATUS_MSG_SLOT_RELEASE { return status_release_unlocked(a.rcx) }
+    if slot == STATUS_MSG_SLOT_GET_MESSAGE_ID {
+        return status_get_message_id_unlocked(a.rcx, a.rdx, a.r8)
+    }
+    .Fallback
+}

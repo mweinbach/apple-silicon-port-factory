@@ -78,15 +78,9 @@ priv layer WaveWinstorageDHost(
 
     fn is_callable(fn_va: u64) -> bool { ws_is_callable(fn_va) }
 
-    fn span_generation(_addr: u64, _len: u64) -> u64 {
-        // WaveHost v2 does not expose a monotonic VmTable generation counter.
-        0u64
-    }
+    fn span_generation(addr: u64, len: u64) -> u64 { ws_span_gen_u64(addr, len) }
 
-    fn callback_generation(_fn_va: u64) -> u64 {
-        // WaveHost v2 does not expose a monotonic code generation counter.
-        0u64
-    }
+    fn callback_generation(fn_va: u64) -> u64 { ws_callback_gen_u64(fn_va) }
 
     fn heap_alloc_size(ptr: u64) -> Option<u64> { ws_heap_size(ptr) }
 
@@ -149,11 +143,11 @@ priv layer WaveWinstorageDHost(
         .Err(WS_E_NOTIMPL)
     }
 
-    fn find_registered_class_object_inproc(_clsid: win32_winstorage_d.Guid) -> Option<win32_winstorage_d.RegisteredClassObj> {
-        .None
+    fn find_registered_class_object_inproc(clsid: win32_winstorage_d.Guid) -> Option<win32_winstorage_d.RegisteredClassObj> {
+        ws_find_reg_class_inproc(clsid.d1, clsid.d2, clsid.d3, clsid.d4)
     }
 
-    fn release_registered_class_object(_token_id: u64) {}
+    fn release_registered_class_object(token_id: u64) { ws_release_reg_class(token_id) }
 
     // 4. Sibling windows_storage (0x72)
     fn explorer_server_mode() -> bool {
@@ -750,10 +744,7 @@ priv layer WaveWinstorageDHost(
         }
     }
 
-    fn vfs_file_inode(_win_path: str) -> u64 {
-        // WaveHost v2 does not expose POSIX dev/ino metadata.
-        0u64
-    }
+    fn vfs_file_inode(win_path: str) -> u64 { ws_vfs_file_inode(win_path) }
 
     fn vfs_checked_host_info(win_path: str) -> win32_winstorage_d.CheckedHostResult {
         let .Some(hp) = ws_vfs_resolve(win_path) else { return .Invalid }
@@ -797,22 +788,30 @@ priv layer WaveWinstorageDHost(
         base_host.ends_with("/") || host_path.byte(base_host.len()) == 47u8
     }
 
-    fn profile_verify_dir(_win_path: str) -> Option<win32_winstorage_d.VerifiedDirInfo> {
-        // WaveHost v2 does not expose POSIX lstat/dev/ino or realpath mount verification.
-        .None
+    fn profile_verify_dir(win_path: str) -> Option<win32_winstorage_d.VerifiedDirInfo> {
+        ws_profile_verify_dir(win_path)
     }
 
-    fn profile_verify_file_parent(_win_path: str, _mount_root: str, _parent_host: str) -> bool { false }
+    fn profile_verify_file_parent(win_path: str, mount_root: str, parent_host: str) -> bool {
+        ws_profile_verify_file_parent(win_path, mount_root, parent_host)
+    }
 
     fn profile_read_pinned_snapshot(
-        _win_path: str,
-        _mount_root: str,
-        _canon_mount_root: str,
-        _parent_host: str,
-        _parent_dev: u64,
-        _parent_ino: u64,
+        win_path: str,
+        mount_root: str,
+        canon_mount_root: str,
+        parent_host: str,
+        parent_dev: u64,
+        parent_ino: u64,
     ) -> Option<win32_winstorage_d.PinnedSnapshot> {
-        .None
+        ws_profile_read_pinned(WsProfilePinReq {
+            win_path: win_path.clone(),
+            mount_root: mount_root.clone(),
+            canon_mount_root: canon_mount_root.clone(),
+            parent_host: parent_host.clone(),
+            parent_dev,
+            parent_ino,
+        })
     }
 
     fn monotonic_nanos() -> u64 {

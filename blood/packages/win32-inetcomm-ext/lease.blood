@@ -1,0 +1,367 @@
+// SPDX-License-Identifier: LGPL-2.1-or-later
+// Ported from crates/win32-rt/src/misc/inetcomm/mime115.rs.
+// Corroborated with Wine 12 include/{mimeole,mshtml}.idl and include/commdlg.h.
+// Copyright 2006-2007 Robert Shearman and 2007 Huw Davies for CodeWeavers,
+// and the Wine project authors.
+// See THIRD_PARTY_NOTICES.md and LICENSE-LGPL-2.1.
+
+/// Ownership-transfer lease service and unlocked re-entrant dispatchers for
+/// `win32_inetcomm_ext` (slot `0x79`), allowing `MimeEditGetBackgroundImageUrl`
+/// (export ID `15`) and `MimeEditDocumentFromStream` (export ID `14`) to release
+/// the `0x79` slot before invoking external COM objects (note: forged own-vtable
+/// objects are already dispatched inline inside `call_com_slot` without calling
+/// `call_guest8`, clearing `#49` `zero_mime115` immediately).
+namespace win32_inetcomm_ext
+
+priv const EXPORT_ID_MIME_EDIT_DOC_FROM_STREAM: u64 = 14u64
+priv const EXPORT_ID_MIME_EDIT_GET_BG_URL: u64 = 15u64
+
+/// Ownership-transfer lease over `InetcommExtState` (matches
+/// `gen_win32_shards.py` `"lease_service": true` contract).
+pub service InetcommExtStateLease {
+    fn take() -> Option<InetcommExtState>
+    fn put(move st: InetcommExtState)
+}
+
+/// Outcome of `try_dispatch_unlocked`.
+@derive(Copy)
+pub enum InetcommExtUnlockedResult {
+    Handled(u64)
+    StateUnavailable
+    Fallback
+}
+
+priv fn call_com_slot_unlocked(
+    obj: u64,
+    slot: u32,
+    a0: u64,
+    a1: u64,
+    a2: u64,
+    a3: u64,
+    a4: u64,
+) -> i32 needs { port_guest_mem.GuestMemSys, InetcommExtHost, InetcommExtStateLease } {
+    if obj <= 0xFFFFu64 { return E_INVALIDARG }
+    let .Some(st) = InetcommExtStateLease.take() else { return E_FAIL }
+    if st.destroyed {
+        InetcommExtStateLease.put(move st)
+        return E_INVALIDARG
+    }
+    if lookup_own_com(st, obj, slot).is_some() {
+        let hr = call_com_slot(mut st, obj, slot, a0, a1, a2, a3, a4)
+        InetcommExtStateLease.put(move st)
+        return hr
+    }
+    if !accessible(obj, 8u64, false) {
+        InetcommExtStateLease.put(move st)
+        return E_INVALIDARG
+    }
+    let .Some(vtbl) = guest_rd_u64(obj) else {
+        InetcommExtStateLease.put(move st)
+        return E_INVALIDARG
+    }
+    let .Some(need) = checked_mul64(slot.to_u64() + 1u64, 8u64) else {
+        InetcommExtStateLease.put(move st)
+        return E_INVALIDARG
+    }
+    if vtbl <= 0xFFFFu64 || !accessible(vtbl, need, false) {
+        InetcommExtStateLease.put(move st)
+        return E_INVALIDARG
+    }
+    if !InetcommExtHost.is_valid_com_target(obj, slot) {
+        InetcommExtStateLease.put(move st)
+        return E_INVALIDARG
+    }
+    let .Some(method) = guest_rd_u64(vtbl + slot.to_u64() * 8u64) else {
+        InetcommExtStateLease.put(move st)
+        return E_INVALIDARG
+    }
+    if method == 0u64 {
+        InetcommExtStateLease.put(move st)
+        return E_INVALIDARG
+    }
+    if is_dispatch_va(method) {
+        let hr = call_com_slot(mut st, obj, slot, a0, a1, a2, a3, a4)
+        InetcommExtStateLease.put(move st)
+        return hr
+    }
+    InetcommExtStateLease.put(move st)
+    let rax = InetcommExtHost.call_guest8(method, obj, a0, a1, a2, a3, a4, 0u64, 0u64)
+    (rax & 0xFFFF_FFFFu64).to_u32().cast_signed()
+}
+
+priv fn safe_com_release_unlocked(obj: u64) needs {
+    port_guest_mem.GuestMemSys, InetcommExtHost, InetcommExtStateLease
+} {
+    if obj != 0u64 {
+        let _ = call_com_slot_unlocked(obj, 2u32, 0u64, 0u64, 0u64, 0u64, 0u64)
+    }
+}
+
+priv fn safe_com_qi_unlocked(
+    obj: u64,
+    iid: port_bytes.Guid,
+) -> Result<u64, i32> needs { port_guest_mem.GuestMemSys, InetcommExtHost, InetcommExtStateLease } {
+    if obj == 0u64 { return .Err(E_INVALIDARG) }
+    let .Some(st) = InetcommExtStateLease.take() else { return .Err(E_FAIL) }
+    let buf = heap_alloc_raw(mut st, 24u64)
+    InetcommExtStateLease.put(move st)
+    if buf == 0u64 { return .Err(E_OUTOFMEMORY) }
+    let raw = iid.to_le_bytes()
+    let _ = (try port_guest_mem.write_from(buf, raw)).is_ok()
+    let out_slot = buf + 16u64
+    let _ = guest_wr_u64(out_slot, 0u64)
+    let hr = call_com_slot_unlocked(obj, 0u32, buf, out_slot, 0u64, 0u64, 0u64)
+    let out_val = guest_rd_u64(out_slot) ?? 0u64
+    if InetcommExtStateLease.take() is .Some(st2) {
+        heap_free_raw(mut st2, buf)
+        InetcommExtStateLease.put(move st2)
+    }
+    if hr < 0i32 || out_val == 0u64 {
+        return .Err(if hr < 0i32 { hr } else { E_NOINTERFACE })
+    }
+    .Ok(out_val)
+}
+
+priv fn read_com_bstr_prop_unlocked(obj: u64, slot: u32) -> Option<str> needs {
+    port_guest_mem.GuestMemSys, InetcommExtHost, InetcommExtStateLease
+} {
+    let .Some(st) = InetcommExtStateLease.take() else { return .None }
+    let out_va = heap_alloc_raw(mut st, 8u64)
+    InetcommExtStateLease.put(move st)
+    if out_va == 0u64 { return .None }
+    let _ = guest_wr_u64(out_va, 0u64)
+    let hr = call_com_slot_unlocked(obj, slot, out_va, 0u64, 0u64, 0u64, 0u64)
+    let b = guest_rd_u64(out_va) ?? 0u64
+    if InetcommExtStateLease.take() is .Some(st2) {
+        heap_free_raw(mut st2, out_va)
+        InetcommExtStateLease.put(move st2)
+    }
+    if hr != S_OK || b == 0u64 { return .None }
+    let res = read_bstr_checked(b)
+    if InetcommExtStateLease.take() is .Some(st3) {
+        bstr_free(mut st3, b)
+        InetcommExtStateLease.put(move st3)
+    }
+    res
+}
+
+priv fn read_com_ptr_prop_unlocked(obj: u64, slot: u32) -> u64 needs {
+    port_guest_mem.GuestMemSys, InetcommExtHost, InetcommExtStateLease
+} {
+    let .Some(st) = InetcommExtStateLease.take() else { return 0u64 }
+    let out_va = heap_alloc_raw(mut st, 8u64)
+    InetcommExtStateLease.put(move st)
+    if out_va == 0u64 { return 0u64 }
+    let _ = guest_wr_u64(out_va, 0u64)
+    let hr = call_com_slot_unlocked(obj, slot, out_va, 0u64, 0u64, 0u64, 0u64)
+    let p = guest_rd_u64(out_va) ?? 0u64
+    if InetcommExtStateLease.take() is .Some(st2) {
+        heap_free_raw(mut st2, out_va)
+        InetcommExtStateLease.put(move st2)
+    }
+    if hr == S_OK { p } else { 0u64 }
+}
+
+priv fn read_variant_bstr_unlocked(var_va: u64) -> Option<str> needs {
+    port_guest_mem.GuestMemSys, InetcommExtHost, InetcommExtStateLease
+} {
+    let vt = guest_rd_u16(var_va) ?? 0u16
+    if vt == VT_BSTR {
+        let p = guest_rd_u64(var_va + 8u64) ?? 0u64
+        let out = read_bstr_checked(p)
+        if InetcommExtStateLease.take() is .Some(st) {
+            bstr_free(mut st, p)
+            InetcommExtStateLease.put(move st)
+        }
+        return out
+    }
+    if vt == VT_DISPATCH || vt == VT_UNKNOWN {
+        let p = guest_rd_u64(var_va + 8u64) ?? 0u64
+        safe_com_release_unlocked(p)
+    }
+    .None
+}
+
+priv fn read_doc_persist_unlocked(p_doc: u64) -> Option<str> needs {
+    port_guest_mem.GuestMemSys, InetcommExtHost, InetcommExtStateLease
+} {
+    let .Ok(p_ps) = safe_com_qi_unlocked(p_doc, IID_IPERSIST_STREAM_INIT) else { return .None }
+    let stm = if InetcommExtStateLease.take() is .Some(st) {
+        let s = create_temp_mem_stream(mut st, [])
+        InetcommExtStateLease.put(move st)
+        s
+    } else {
+        0u64
+    }
+    if stm == 0u64 {
+        safe_com_release_unlocked(p_ps)
+        return .None
+    }
+    let hr = call_com_slot_unlocked(p_ps, 6u32, stm, 0u64, 0u64, 0u64, 0u64)
+    safe_com_release_unlocked(p_ps)
+    let out: Option<str> = if hr >= 0i32 {
+        if InetcommExtStateLease.take() is .Some(st2) {
+            let r = match istream_read_all_err(mut st2, stm, MAX_HTML_STREAM_BYTES, true) {
+                .Ok(b) => if b.is_empty() { .None } else { .Some(decode_html_bytes(b.view_of())) }
+                .Err(_) => .None
+            }
+            InetcommExtStateLease.put(move st2)
+            r
+        } else {
+            .None
+        }
+    } else {
+        .None
+    }
+    safe_com_release_unlocked(stm)
+    out
+}
+
+priv fn extract_bg_unlocked(p_doc: u64) -> Option<str> needs {
+    port_guest_mem.GuestMemSys, InetcommExtHost, InetcommExtStateLease
+} {
+    let candidate: Option<str> = .None
+    let p_body_elem = read_com_ptr_prop_unlocked(p_doc, 9u32)
+    if p_body_elem != 0u64 {
+        if safe_com_qi_unlocked(p_body_elem, IID_IHTML_BODY_ELEMENT) is .Ok(p_body_iface) {
+            if read_com_bstr_prop_unlocked(p_body_iface, 8u32) is .Some(s) {
+                let t = s.trim()
+                if !t.is_empty() { candidate = .Some(move t) }
+            }
+            safe_com_release_unlocked(p_body_iface)
+        }
+        if candidate.is_none() {
+            let p_style = read_com_ptr_prop_unlocked(p_body_elem, 16u32)
+            if p_style != 0u64 {
+                if read_com_bstr_prop_unlocked(p_style, 26u32) is .Some(s) {
+                    candidate = unwrap_css_url(s)
+                }
+                safe_com_release_unlocked(p_style)
+            }
+        }
+        if candidate.is_none() {
+            let (attr_name, var_va) = if InetcommExtStateLease.take() is .Some(st) {
+                let an = bstr_alloc(mut st, "background")
+                let vv = heap_alloc_raw(mut st, 24u64)
+                InetcommExtStateLease.put(move st)
+                (an, vv)
+            } else {
+                (0u64, 0u64)
+            }
+            if attr_name != 0u64 && var_va != 0u64 {
+                if call_com_slot_unlocked(p_body_elem, 8u32, attr_name, 0u64, var_va, 0u64, 0u64) == S_OK {
+                    if read_variant_bstr_unlocked(var_va) is .Some(s) {
+                        let t = s.trim()
+                        if !t.is_empty() { candidate = .Some(move t) }
+                    }
+                }
+            }
+            if InetcommExtStateLease.take() is .Some(st2) {
+                bstr_free(mut st2, attr_name)
+                heap_free_raw(mut st2, var_va)
+                InetcommExtStateLease.put(move st2)
+            }
+        }
+        if candidate.is_none() {
+            if read_com_bstr_prop_unlocked(p_body_elem, 62u32) is .Some(outer) {
+                let tmp = html_state_empty()
+                html_state_parse(mut tmp, outer)
+                candidate = html_state_effective_bg(tmp)
+            }
+        }
+        safe_com_release_unlocked(p_body_elem)
+    }
+    let own_base: str = ""
+    let is_own = false
+    if InetcommExtStateLease.take() is .Some(st) {
+        if lookup_own_doc_html_id(st, p_doc) is .Some(hid) {
+            is_own = true
+            if st.html_states.get_view(hid) is .Some(hs) {
+                if candidate.is_none() { candidate = html_state_effective_bg(hs) }
+                if !hs.base_href.is_empty() { own_base = hs.base_href.clone() }
+            }
+        }
+        InetcommExtStateLease.put(move st)
+    }
+    if (candidate.is_none() || own_base.is_empty()) && !is_own {
+        if read_doc_persist_unlocked(p_doc) is .Some(html) {
+            let tmp = html_state_empty()
+            html_state_parse(mut tmp, html)
+            if candidate.is_none() { candidate = html_state_effective_bg(tmp) }
+            if own_base.is_empty() { own_base = tmp.base_href.clone() }
+        }
+    }
+    let .Some(raw_url) = candidate else { return .None }
+    let base_url = if !own_base.is_empty() {
+        move own_base
+    } else {
+        read_com_bstr_prop_unlocked(p_doc, 40u32) ?? ""
+    }
+    let combined = combine_with_base_url(base_url, raw_url)
+    if combined.trim().is_empty() { .None } else { .Some(move combined) }
+}
+
+priv fn mime_edit_get_bg_url_unlocked(
+    p_unk: u64,
+    pbstr_url: u64,
+) -> InetcommExtUnlockedResult needs { port_guest_mem.GuestMemSys, InetcommExtHost, InetcommExtStateLease } {
+    if p_unk == 0u64 || pbstr_url == 0u64 { return .Handled(hr_to_rax(E_INVALIDARG)) }
+    let .Some(st) = InetcommExtStateLease.take() else { return .StateUnavailable }
+    if st.destroyed {
+        InetcommExtStateLease.put(move st)
+        return .Fallback
+    }
+    if !valid_out_bytes(st, pbstr_url, 8u64)
+        || ranges_overlap(pbstr_url, 8u64, p_unk, 8u64)
+        || !is_valid_com_slot(st, p_unk, 0u32)
+    {
+        InetcommExtStateLease.put(move st)
+        return .Handled(hr_to_rax(E_INVALIDARG))
+    }
+    InetcommExtStateLease.put(move st)
+    let _ = guest_wr_u64(pbstr_url, 0u64)
+    let p_doc = match safe_com_qi_unlocked(p_unk, IID_IHTML_DOCUMENT2) {
+        .Ok(p) => p
+        .Err(hr) => return .Handled(hr_to_rax(hr))
+    }
+    let ok_out = if InetcommExtStateLease.take() is .Some(st2) {
+        let ok = valid_out_bytes(st2, pbstr_url, 8u64) && !ranges_overlap(pbstr_url, 8u64, p_doc, 8u64)
+        InetcommExtStateLease.put(move st2)
+        ok
+    } else {
+        false
+    }
+    if !ok_out {
+        safe_com_release_unlocked(p_doc)
+        return .Handled(hr_to_rax(E_INVALIDARG))
+    }
+    let found = extract_bg_unlocked(p_doc)
+    safe_com_release_unlocked(p_doc)
+    let .Some(st3) = InetcommExtStateLease.take() else { return .StateUnavailable }
+    if !valid_out_bytes(st3, pbstr_url, 8u64) {
+        InetcommExtStateLease.put(move st3)
+        return .Handled(hr_to_rax(E_INVALIDARG))
+    }
+    let .Some(url) = found else {
+        InetcommExtStateLease.put(move st3)
+        return .Handled(hr_to_rax(E_FAIL))
+    }
+    let b = bstr_alloc(mut st3, url)
+    InetcommExtStateLease.put(move st3)
+    if b == 0u64 { return .Handled(hr_to_rax(E_OUTOFMEMORY)) }
+    let _ = guest_wr_u64(pbstr_url, b)
+    .Handled(hr_to_rax(S_OK))
+}
+
+/// Dispatch `MimeEditGetBackgroundImageUrl` (export ID `15`) without holding
+/// the `InetcommExtState` slot lease across external COM calls.
+pub fn try_dispatch_unlocked(
+    va: u64,
+    a: Win64Args,
+) -> InetcommExtUnlockedResult needs { port_guest_mem.GuestMemSys, InetcommExtHost, InetcommExtStateLease } {
+    if va == DISPATCH_BASE + (EXPORT_ID_MIME_EDIT_GET_BG_URL * DISPATCH_STRIDE) {
+        return mime_edit_get_bg_url_unlocked(a.rcx, a.rdx)
+    }
+    let _ = EXPORT_ID_MIME_EDIT_DOC_FROM_STREAM
+    .Fallback
+}

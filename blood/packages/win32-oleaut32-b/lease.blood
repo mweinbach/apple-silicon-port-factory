@@ -1,0 +1,726 @@
+// SPDX-License-Identifier: LGPL-2.1-or-later
+// Derived from crates/win32-rt/src/misc/olepro32/frame.rs and olepro32.rs
+// (Wine 12.0-rc2 dlls/oleaut32/olepropframe.c, include/ocidl.idl,
+// include/olectl.h).
+// Copyright 1999 Corel Corporation and Sean Langley, 2010 Geoffrey Hausheer
+// and Piotr Caban for CodeWeavers.
+// See THIRD_PARTY_NOTICES.md and LICENSE-LGPL-2.1.
+
+/// Ownership-transfer lease service and unlocked re-entrant dispatchers for
+/// `win32_oleaut32_b` (slot `0x0B`), allowing `OleCreatePropertyFrame{,Indirect}`
+/// and the modal `VT_FRAME_DLGPROC` dialog proc to release the `0x0B` slot across
+/// `IPropertyPage` COM callbacks and `DialogBoxIndirectParamW` so pages can call
+/// back into `IPropertyPageSite::{GetLocaleID,OnStatusChange}` without `BUSY`
+/// (`#26` `ole_frame`).
+namespace win32_oleaut32_b
+
+priv const EXPORT_ID_OLE_CREATE_PROP_FRAME: u32 = 26u32
+priv const EXPORT_ID_OLE_CREATE_PROP_FRAME_INDIRECT: u32 = 27u32
+
+/// Ownership-transfer lease over `Oleaut32BState` (matches
+/// `gen_win32_shards.py` `"lease_service": true` contract).
+pub service Oleaut32BStateLease {
+    fn take() -> Option<Oleaut32BState>
+    fn put(move st: Oleaut32BState)
+}
+
+/// Outcome of `try_dispatch_unlocked`.
+@derive(Copy)
+pub enum Oleaut32BUnlockedResult {
+    Handled(Oleaut32BOutcome)
+    StateUnavailable
+    Fallback
+}
+
+priv fn alloc_scratch_unlocked(bytes: u64) -> Option<u64> needs {
+    port_guest_mem.GuestMemSys, Oleaut32BStateLease
+} {
+    let .Some(state) = Oleaut32BStateLease.take() else { return .None }
+    if state.destroyed {
+        Oleaut32BStateLease.put(move state)
+        return .None
+    }
+    let out = (try state.heap.alloc(0u32, bytes)).ok()
+    Oleaut32BStateLease.put(move state)
+    out
+}
+
+priv fn free_scratch_unlocked(ptr: u64) needs {
+    port_guest_mem.GuestMemSys, Oleaut32BStateLease
+} {
+    if ptr == 0u64 { return }
+    if Oleaut32BStateLease.take() is .Some(state) {
+        free_scratch(mut state, ptr)
+        Oleaut32BStateLease.put(move state)
+    }
+}
+
+priv fn com_call_raw_unlocked(
+    obj_va: u64,
+    slot: u64,
+    extra_args: [u64],
+) -> Option<u64> needs { port_guest_mem.GuestMemSys, Oleaut32BHost, Oleaut32BStateLease } {
+    let .Some(fn_va) = com_method(obj_va, slot) else { return .None }
+    if is_com_vtable_va(fn_va) {
+        let .Some(state) = Oleaut32BStateLease.take() else { return .None }
+        let out = com_call_raw(mut state, obj_va, slot, extra_args)
+        Oleaut32BStateLease.put(move state)
+        return out
+    }
+    let all: Vec<u64> = Vec.with_capacity(1u64 + extra_args.len())
+    all.push(obj_va)
+    for v in extra_args { all.push(v) }
+    Oleaut32BHost.call_guest(fn_va, all.view_of())
+}
+
+priv fn pf_call_unlocked(
+    obj: u64,
+    slot: u64,
+    args: [u64],
+) -> Result<i32, i32> needs { port_guest_mem.GuestMemSys, Oleaut32BHost, Oleaut32BStateLease } {
+    if com_method(obj, slot).is_none() { return .Err(E_NOINTERFACE) }
+    let .Some(r) = com_call_raw_unlocked(obj, slot, args) else { return .Err(E_NOINTERFACE) }
+    let hr = (r & 0xFFFF_FFFFu64).to_u32().cast_signed()
+    if hr < 0i32 { .Err(hr) } else { .Ok(hr) }
+}
+
+priv fn com_release_unlocked(obj_va: u64) needs {
+    port_guest_mem.GuestMemSys, Oleaut32BHost, Oleaut32BStateLease
+} {
+    if obj_va == 0u64 { return }
+    let empty: [u64; 0] = []
+    let _ = com_call_raw_unlocked(obj_va, 2u64, empty)
+}
+
+priv fn com_qi_unlocked(
+    obj_va: u64,
+    iid: Guid,
+) -> (i32, u64) needs { port_guest_mem.GuestMemSys, Oleaut32BHost, Oleaut32BStateLease } {
+    if obj_va == 0u64 { return (E_INVALIDARG, 0u64) }
+    let .Some(scratch) = alloc_scratch_unlocked(24u64) else { return (E_OUTOFMEMORY, 0u64) }
+    let _ = guest_write_guid(scratch, iid)
+    let _ = guest_wr_u64(scratch + 16u64, 0u64)
+    let args: [u64; 2] = [scratch, scratch + 16u64]
+    let hr = match com_call_raw_unlocked(obj_va, 0u64, args) {
+        .Some(r) => (r & 0xFFFF_FFFFu64).to_u32().cast_signed()
+        .None => E_NOTIMPL
+    }
+    let out = guest_rd_u64(scratch + 16u64) ?? 0u64
+    free_scratch_unlocked(scratch)
+    (hr, out)
+}
+
+priv fn pf_site_set_hwnd_unlocked(site: u64, hwnd: u64) needs { Oleaut32BStateLease } {
+    if Oleaut32BStateLease.take() is .Some(state) {
+        pf_site_set_hwnd(mut state, site, hwnd)
+        Oleaut32BStateLease.put(move state)
+    }
+}
+
+priv fn pf_page_hide_unlocked(mut p: PropPageEntry) -> Result<(), i32> needs {
+    port_guest_mem.GuestMemSys, Oleaut32BHost, Oleaut32BStateLease
+} {
+    pf_site_set_hwnd_unlocked(p.site_va, 0u64)
+    if p.active {
+        p.active = false
+        let h = pf_call_unlocked(p.object_va, 8u64, [0u64])
+        let empty: [u64; 0] = []
+        let off = pf_call_unlocked(p.object_va, 5u64, empty)
+        if h is .Err(hr) { return .Err(hr) }
+        if off is .Err(hr) { return .Err(hr) }
+    }
+    .Ok(())
+}
+
+priv fn pf_page_cleanup_unlocked(mut p: PropPageEntry) needs {
+    port_guest_mem.GuestMemSys, Oleaut32BHost, Oleaut32BStateLease
+} {
+    let _ = pf_page_hide_unlocked(mut p).is_ok()
+    if p.bound {
+        let _ = pf_call_unlocked(p.object_va, 7u64, [0u64, 0u64]).is_ok()
+    }
+    if p.sited {
+        let _ = pf_call_unlocked(p.object_va, 3u64, [0u64]).is_ok()
+    }
+    if p.site_va != 0u64 { com_release_unlocked(p.site_va) }
+    if p.object_va != 0u64 { com_release_unlocked(p.object_va) }
+}
+
+priv fn pf_cleanup_pages_unlocked(mut pages: Vec<PropPageEntry>) needs {
+    port_guest_mem.GuestMemSys, Oleaut32BHost, Oleaut32BStateLease
+} {
+    while !pages.is_empty() {
+        if (try pages.pop()) is .Ok(pg) {
+            pf_page_cleanup_unlocked(mut pg)
+        }
+    }
+}
+
+priv fn pf_page_new_unlocked(
+    class_id: Guid,
+    objs_va: u64,
+    n_objs: u64,
+    lcid: u32,
+) -> Result<PropPageEntry, i32> needs { port_guest_mem.GuestMemSys, Oleaut32BHost, Oleaut32BStateLease } {
+    let .Some(gbuf) = alloc_scratch_unlocked(32u64) else { return .Err(E_OUTOFMEMORY) }
+    let _ = guest_write_guid(gbuf, class_id)
+    let _ = guest_write_guid(gbuf + 16u64, IID_IPROPERTY_PAGE)
+    let (chr, raw) = Oleaut32BHost.co_create_instance(gbuf, 0u64, 1u32, gbuf + 16u64)
+    free_scratch_unlocked(gbuf)
+    if chr < 0i32 { return .Err(chr) }
+    if raw == 0u64 || com_method(raw, 2u64).is_none() { return .Err(E_NOINTERFACE) }
+    let site: u64 = if Oleaut32BStateLease.take() is .Some(st) {
+        let s = pf_new_site(mut st, lcid)
+        Oleaut32BStateLease.put(move st)
+        s
+    } else {
+        0u64
+    }
+    if site == 0u64 {
+        com_release_unlocked(raw)
+        return .Err(E_OUTOFMEMORY)
+    }
+    let page = PropPageEntry {
+        object_va: raw, site_va: site, title: Vec.new(),
+        width: 0i32, height: 0i32, sited: false, bound: false, active: false,
+    }
+    if pf_call_unlocked(raw, 3u64, [site]) is .Err(hr) {
+        pf_page_cleanup_unlocked(mut page)
+        return .Err(hr)
+    }
+    page.sited = true
+    let list_va = if n_objs == 0u64 { 0u64 } else { objs_va }
+    if pf_call_unlocked(raw, 7u64, [n_objs, list_va]) is .Err(hr) {
+        pf_page_cleanup_unlocked(mut page)
+        return .Err(hr)
+    }
+    page.bound = n_objs > 0u64
+    let .Some(ibuf) = alloc_scratch_unlocked(48u64) else {
+        pf_page_cleanup_unlocked(mut page)
+        return .Err(E_OUTOFMEMORY)
+    }
+    let _ = guest_zero(ibuf, 48u64)
+    port_guest_mem.GuestMemSys.wr_u32(ibuf, 48u32)
+    let ihr = pf_call_unlocked(raw, 6u64, [ibuf])
+    let p_title = port_guest_mem.GuestMemSys.rd_u64(ibuf + 8u64)
+    let w = port_guest_mem.GuestMemSys.rd_u32(ibuf + 16u64).cast_signed()
+    let h = port_guest_mem.GuestMemSys.rd_u32(ibuf + 20u64).cast_signed()
+    let p_doc = port_guest_mem.GuestMemSys.rd_u64(ibuf + 24u64)
+    let p_help = port_guest_mem.GuestMemSys.rd_u64(ibuf + 32u64)
+    free_scratch_unlocked(ibuf)
+    let err: Option<i32> = if ihr is .Err(hr) {
+        .Some(hr)
+    } else if w < 0i32 || h < 0i32 {
+        .Some(E_INVALIDARG)
+    } else {
+        match pf_label(p_title) {
+            .Ok(t) => {
+                page.title = move t
+                page.width = w
+                page.height = h
+                .None
+            }
+            .Err(hr) => .Some(hr)
+        }
+    }
+    let ptrs: [u64; 3] = [p_title, p_doc, p_help]
+    for i in 0u64..3u64 {
+        let p = ptrs[i]
+        if p == 0u64 { continue }
+        let dup = false
+        for j in 0u64..i { if ptrs[j] == p { dup = true } }
+        if !dup {
+            if Oleaut32BStateLease.take() is .Some(st2) {
+                if task_owns(st2, p) { task_free(mut st2, p) }
+                Oleaut32BStateLease.put(move st2)
+            }
+        }
+    }
+    if err is .Some(hr) {
+        pf_page_cleanup_unlocked(mut page)
+        return .Err(hr)
+    }
+    .Ok(move page)
+}
+
+priv fn pf_frame_hide_selected_unlocked(fid: u64) -> Result<(), i32> needs {
+    port_guest_mem.GuestMemSys, Oleaut32BHost, Oleaut32BStateLease
+} {
+    let .Some(st) = Oleaut32BStateLease.take() else { return .Ok(()) }
+    let .Some(fi) = pf_find_frame_idx_by_id(st, fid) else {
+        Oleaut32BStateLease.put(move st)
+        return .Ok(())
+    }
+    let .Some(sel) = st.frames[fi].selected else {
+        Oleaut32BStateLease.put(move st)
+        return .Ok(())
+    }
+    st.frames[fi].selected = .None
+    if sel >= st.frames[fi].pages.len() {
+        Oleaut32BStateLease.put(move st)
+        return .Ok(())
+    }
+    let site = st.frames[fi].pages[sel].site_va
+    let obj = st.frames[fi].pages[sel].object_va
+    let was_active = st.frames[fi].pages[sel].active
+    st.frames[fi].pages[sel].active = false
+    pf_site_set_hwnd(mut st, site, 0u64)
+    Oleaut32BStateLease.put(move st)
+    if was_active {
+        let h = pf_call_unlocked(obj, 8u64, [0u64])
+        let empty: [u64; 0] = []
+        let off = pf_call_unlocked(obj, 5u64, empty)
+        if h is .Err(hr) { return .Err(hr) }
+        if off is .Err(hr) { return .Err(hr) }
+    }
+    .Ok(())
+}
+
+priv fn pf_frame_select_unlocked(fid: u64, index: u64, initial: i32) -> Result<(), i32> needs {
+    port_guest_mem.GuestMemSys, Oleaut32BHost, Oleaut32BStateLease
+} {
+    let .Some(st0) = Oleaut32BStateLease.take() else { return .Ok(()) }
+    let .Some(fi0) = pf_find_frame_idx_by_id(st0, fid) else {
+        Oleaut32BStateLease.put(move st0)
+        return .Ok(())
+    }
+    if st0.frames[fi0].selected == .Some(index) {
+        Oleaut32BStateLease.put(move st0)
+        return .Ok(())
+    }
+    Oleaut32BStateLease.put(move st0)
+    if pf_frame_hide_selected_unlocked(fid) is .Err(hr) { return .Err(hr) }
+    let .Some(st) = Oleaut32BStateLease.take() else { return .Err(E_INVALIDARG) }
+    let .Some(fi) = pf_find_frame_idx_by_id(st, fid) else {
+        Oleaut32BStateLease.put(move st)
+        return .Err(E_INVALIDARG)
+    }
+    if index >= st.frames[fi].pages.len() {
+        Oleaut32BStateLease.put(move st)
+        return .Err(E_INVALIDARG)
+    }
+    st.frames[fi].selected = .Some(index)
+    let obj = st.frames[fi].pages[index].object_va
+    let site = st.frames[fi].pages[index].site_va
+    let hwnd = st.frames[fi].hwnd
+    let al = st.frames[fi].area_left
+    let at = st.frames[fi].area_top
+    let ar = st.frames[fi].area_right
+    let ab = st.frames[fi].area_bottom
+    pf_site_set_hwnd(mut st, site, hwnd)
+    let .Ok(rbuf) = (try st.heap.alloc(0u32, 16u64)) else {
+        Oleaut32BStateLease.put(move st)
+        return .Err(E_OUTOFMEMORY)
+    }
+    port_guest_mem.GuestMemSys.wr_u32(rbuf, al.cast_unsigned())
+    port_guest_mem.GuestMemSys.wr_u32(rbuf + 4u64, at.cast_unsigned())
+    port_guest_mem.GuestMemSys.wr_u32(rbuf + 8u64, ar.cast_unsigned())
+    port_guest_mem.GuestMemSys.wr_u32(rbuf + 12u64, ab.cast_unsigned())
+    Oleaut32BStateLease.put(move st)
+    let ahr = pf_call_unlocked(obj, 4u64, [hwnd, rbuf, 1u64])
+    free_scratch_unlocked(rbuf)
+    if ahr is .Err(hr) { return .Err(hr) }
+    if Oleaut32BStateLease.take() is .Some(st2) {
+        if pf_find_frame_idx_by_id(st2, fid) is .Some(fi2) {
+            if index < st2.frames[fi2].pages.len() {
+                st2.frames[fi2].pages[index].active = true
+            }
+        }
+        Oleaut32BStateLease.put(move st2)
+    }
+    if pf_call_unlocked(obj, 8u64, [5u64]) is .Err(hr) { return .Err(hr) }
+    if initial != 0i32 {
+        let (qhr, sec) = com_qi_unlocked(obj, IID_IPROPERTY_PAGE2)
+        if qhr != E_NOINTERFACE {
+            if qhr < 0i32 { return .Err(qhr) }
+            if sec == 0u64 || com_method(sec, 2u64).is_none() { return .Err(E_NOINTERFACE) }
+            let ehr = pf_call_unlocked(sec, 14u64, [initial.cast_unsigned().to_u64()])
+            com_release_unlocked(sec)
+            if ehr is .Err(hr) { return .Err(hr) }
+        }
+    }
+    .Ok(())
+}
+
+priv fn pf_frame_command_unlocked(fid: u64, id: u16) -> Result<(), i32> needs {
+    port_guest_mem.GuestMemSys, Oleaut32BHost, Oleaut32BStateLease
+} {
+    let .Some(st0) = Oleaut32BStateLease.take() else { return .Ok(()) }
+    let .Some(fi0) = pf_find_frame_idx_by_id(st0, fid) else {
+        Oleaut32BStateLease.put(move st0)
+        return .Ok(())
+    }
+    let n_pages = st0.frames[fi0].pages.len()
+    Oleaut32BStateLease.put(move st0)
+    if id >= PF_FIRST_PAGE && (id - PF_FIRST_PAGE).to_u64() < n_pages {
+        return pf_frame_select_unlocked(fid, (id - PF_FIRST_PAGE).to_u64(), 0i32)
+    }
+    if id == PF_ID_OK || id == PF_ID_APPLY {
+        for idx in 0u64..n_pages {
+            let .Some(st) = Oleaut32BStateLease.take() else { break }
+            let .Some(fi) = pf_find_frame_idx_by_id(st, fid) else {
+                Oleaut32BStateLease.put(move st)
+                break
+            }
+            if idx >= st.frames[fi].pages.len() {
+                Oleaut32BStateLease.put(move st)
+                break
+            }
+            let obj = st.frames[fi].pages[idx].object_va
+            let site = st.frames[fi].pages[idx].site_va
+            let dirty = pf_site_is_dirty(st, site)
+            Oleaut32BStateLease.put(move st)
+            let need = if dirty {
+                true
+            } else {
+                let empty: [u64; 0] = []
+                match pf_call_unlocked(obj, 10u64, empty) {
+                    .Ok(hr) => hr == S_OK
+                    .Err(hr) => return .Err(hr)
+                }
+            }
+            if need {
+                let empty: [u64; 0] = []
+                match pf_call_unlocked(obj, 11u64, empty) {
+                    .Ok(hr) => if hr != S_OK { return .Err(hr) }
+                    .Err(hr) => return .Err(hr)
+                }
+                if Oleaut32BStateLease.take() is .Some(st2) {
+                    pf_site_clear_dirty(mut st2, site)
+                    Oleaut32BStateLease.put(move st2)
+                }
+            }
+        }
+    }
+    if id == PF_ID_OK || id == PF_ID_CANCEL {
+        let hwnd: u64 = if Oleaut32BStateLease.take() is .Some(st) {
+            let h = match pf_find_frame_idx_by_id(st, fid) {
+                .Some(fi) => st.frames[fi].hwnd
+                .None => 0u64
+            }
+            Oleaut32BStateLease.put(move st)
+            h
+        } else {
+            0u64
+        }
+        if hwnd != 0u64 {
+            let _ = Oleaut32BHost.end_dialog(hwnd, id.to_i64())
+        }
+    }
+    .Ok(())
+}
+
+priv fn dispatch_frame_proc_unlocked(
+    a: Win64Args,
+) -> Oleaut32BUnlockedResult needs { port_guest_mem.GuestMemSys, Oleaut32BHost, Oleaut32BStateLease } {
+    let hwnd = a.rcx
+    let msg = a.u32(1u64)
+    let wp = a.r8
+    let lp = a.r9
+    let .Some(state) = Oleaut32BStateLease.take() else { return .StateUnavailable }
+    if state.destroyed {
+        Oleaut32BStateLease.put(move state)
+        return .Fallback
+    }
+    let found_id: Option<u64> = .None
+    let i = state.frames.len()
+    while i > 0u64 {
+        i -= 1u64
+        if msg == WM_INITDIALOG {
+            if state.frames[i].id == lp && state.frames[i].hwnd == 0u64 {
+                found_id = .Some(state.frames[i].id)
+                break
+            }
+        } else if state.frames[i].hwnd == hwnd {
+            found_id = .Some(state.frames[i].id)
+            break
+        }
+    }
+    let .Some(fid) = found_id else {
+        Oleaut32BStateLease.put(move state)
+        return .Handled(res_u64(0u64))
+    }
+    if msg == WM_DESTROY {
+        if pf_find_frame_idx_by_id(state, fid) is .Some(fi) {
+            state.frames[fi].hwnd = 0u64
+        }
+        Oleaut32BStateLease.put(move state)
+        if pf_frame_hide_selected_unlocked(fid) is .Err(hr) {
+            if Oleaut32BStateLease.take() is .Some(st2) {
+                if pf_find_frame_idx_by_id(st2, fid) is .Some(fi) {
+                    st2.frames[fi].result = hr
+                }
+                Oleaut32BStateLease.put(move st2)
+            }
+        }
+        return .Handled(res_u64(0u64))
+    }
+    if msg != WM_INITDIALOG && msg != WM_COMMAND {
+        Oleaut32BStateLease.put(move state)
+        return .Handled(res_u64(0u64))
+    }
+    let id = (wp & 0xFFFFu64).to_u16()
+    let .Some(fi) = pf_find_frame_idx_by_id(state, fid) else {
+        Oleaut32BStateLease.put(move state)
+        return .Handled(res_u64(0u64))
+    }
+    let n_pages = state.frames[fi].pages.len()
+    if msg == WM_COMMAND {
+        let is_page = id >= PF_FIRST_PAGE && (id - PF_FIRST_PAGE).to_u64() < n_pages
+        if (wp >> 16u64) != 0u64 || (id != PF_ID_OK && id != PF_ID_CANCEL && id != PF_ID_APPLY && !is_page) {
+            Oleaut32BStateLease.put(move state)
+            return .Handled(res_u64(0u64))
+        }
+    }
+    if state.frames[fi].busy {
+        Oleaut32BStateLease.put(move state)
+        if msg == WM_COMMAND {
+            let _ = Oleaut32BHost.post_message_w(hwnd, msg, wp, lp.cast_signed())
+        }
+        return .Handled(res_u64(1u64))
+    }
+    state.frames[fi].busy = true
+    let res: Result<(), i32> = if msg == WM_INITDIALOG {
+        state.frames[fi].hwnd = hwnd
+        let initial = state.frames[fi].initial
+        let al = state.frames[fi].area_left
+        let at = state.frames[fi].area_top
+        let ar = state.frames[fi].area_right
+        let ab = state.frames[fi].area_bottom
+        let .Ok(rbuf) = (try state.heap.alloc(0u32, 16u64)) else {
+            state.frames[fi].busy = false
+            state.frames[fi].result = E_OUTOFMEMORY
+            Oleaut32BStateLease.put(move state)
+            let _ = Oleaut32BHost.end_dialog(hwnd, -1i64)
+            return .Handled(res_u64(1u64))
+        }
+        port_guest_mem.GuestMemSys.wr_u32(rbuf, al.cast_unsigned())
+        port_guest_mem.GuestMemSys.wr_u32(rbuf + 4u64, at.cast_unsigned())
+        port_guest_mem.GuestMemSys.wr_u32(rbuf + 8u64, ar.cast_unsigned())
+        port_guest_mem.GuestMemSys.wr_u32(rbuf + 12u64, ab.cast_unsigned())
+        Oleaut32BStateLease.put(move state)
+        let mapped = Oleaut32BHost.map_dialog_rect(hwnd, rbuf)
+        let ml = port_guest_mem.GuestMemSys.rd_u32(rbuf).cast_signed()
+        let mt = port_guest_mem.GuestMemSys.rd_u32(rbuf + 4u64).cast_signed()
+        let mr = port_guest_mem.GuestMemSys.rd_u32(rbuf + 8u64).cast_signed()
+        let mb = port_guest_mem.GuestMemSys.rd_u32(rbuf + 12u64).cast_signed()
+        free_scratch_unlocked(rbuf)
+        if !mapped {
+            .Err(E_FAIL)
+        } else {
+            if Oleaut32BStateLease.take() is .Some(st2) {
+                if pf_find_frame_idx_by_id(st2, fid) is .Some(fi2) {
+                    st2.frames[fi2].area_left = ml
+                    st2.frames[fi2].area_top = mt
+                    st2.frames[fi2].area_right = mr
+                    st2.frames[fi2].area_bottom = mb
+                }
+                Oleaut32BStateLease.put(move st2)
+            }
+            pf_frame_select_unlocked(fid, 0u64, initial)
+        }
+    } else {
+        Oleaut32BStateLease.put(move state)
+        pf_frame_command_unlocked(fid, id)
+    }
+    let need_end = false
+    if Oleaut32BStateLease.take() is .Some(st3) {
+        if pf_find_frame_idx_by_id(st3, fid) is .Some(fi3) {
+            st3.frames[fi3].busy = false
+            if res is .Err(hr) {
+                st3.frames[fi3].result = hr
+                need_end = true
+            }
+        }
+        Oleaut32BStateLease.put(move st3)
+    }
+    if need_end { let _ = Oleaut32BHost.end_dialog(hwnd, -1i64) }
+    .Handled(res_u64(1u64))
+}
+
+priv fn pf_run_unlocked(
+    owner: u64,
+    px: i32,
+    py: i32,
+    cap_va: u64,
+    c_objects: u32,
+    pp_unk_va: u64,
+    c_pages: u32,
+    p_pages_va: u64,
+    lcid: u32,
+    initial: i32,
+) -> Oleaut32BUnlockedResult needs { port_guest_mem.GuestMemSys, Oleaut32BHost, Oleaut32BStateLease } {
+    if p_pages_va == 0u64 || (c_objects > 0u32 && pp_unk_va == 0u64) {
+        return .Handled(res_i32(E_POINTER))
+    }
+    if c_pages == 0u32 { return .Handled(res_i32(S_OK)) }
+    let count = c_pages.to_u64()
+    if count > PF_MAX_PAGES { return .Handled(res_i32(E_INVALIDARG)) }
+    if !is_accessible(p_pages_va, count * 16u64, false) { return .Handled(res_i32(E_POINTER)) }
+    let n = c_objects.to_u64()
+    if n > 0u64 && !is_accessible(pp_unk_va, n * 8u64, false) {
+        return .Handled(res_i32(E_POINTER))
+    }
+    let caption = match pf_label(cap_va) {
+        .Ok(v) => v
+        .Err(hr) => return .Handled(res_i32(hr))
+    }
+    let ids: Vec<Guid> = Vec.with_capacity(count)
+    for i in 0u64..count {
+        let .Some(g) = guest_read_guid(p_pages_va + i * 16u64) else {
+            return .Handled(res_i32(E_POINTER))
+        }
+        ids.push(g)
+    }
+    let .Some(st0) = Oleaut32BStateLease.take() else { return .StateUnavailable }
+    if st0.destroyed {
+        Oleaut32BStateLease.put(move st0)
+        return .Fallback
+    }
+    let objs_va: u64 = 0u64
+    if n > 0u64 {
+        let .Ok(p) = (try st0.heap.alloc(0u32, n * 8u64)) else {
+            Oleaut32BStateLease.put(move st0)
+            return .Handled(res_i32(E_OUTOFMEMORY))
+        }
+        objs_va = p
+        for i in 0u64..n {
+            let obj = port_guest_mem.GuestMemSys.rd_u64(pp_unk_va + i * 8u64)
+            if obj == 0u64 {
+                free_scratch(mut st0, objs_va)
+                Oleaut32BStateLease.put(move st0)
+                return .Handled(res_i32(E_POINTER))
+            }
+            if com_method(obj, 0u64).is_none() {
+                free_scratch(mut st0, objs_va)
+                Oleaut32BStateLease.put(move st0)
+                return .Handled(res_i32(E_NOINTERFACE))
+            }
+            port_guest_mem.GuestMemSys.wr_u64(objs_va + i * 8u64, obj)
+        }
+    }
+    Oleaut32BStateLease.put(move st0)
+    let pages: Vec<PropPageEntry> = Vec.with_capacity(count)
+    for i in 0u64..count {
+        match pf_page_new_unlocked(ids[i], objs_va, n, lcid) {
+            .Ok(pg) => pages.push(move pg)
+            .Err(hr) => {
+                pf_cleanup_pages_unlocked(mut pages)
+                free_scratch_unlocked(objs_va)
+                return .Handled(res_i32(hr))
+            }
+        }
+    }
+    let (words, al, at, ar, ab) = match pf_build_template(px, py, pages.view_of(), caption.view_of()) {
+        .Ok(v) => v
+        .Err(hr) => {
+            pf_cleanup_pages_unlocked(mut pages)
+            free_scratch_unlocked(objs_va)
+            return .Handled(res_i32(hr))
+        }
+    }
+    let .Some(st1) = Oleaut32BStateLease.take() else {
+        pf_cleanup_pages_unlocked(mut pages)
+        free_scratch_unlocked(objs_va)
+        return .StateUnavailable
+    }
+    let .Ok(tpl_va) = (try st1.heap.alloc(0u32, words.len() * 2u64)) else {
+        Oleaut32BStateLease.put(move st1)
+        pf_cleanup_pages_unlocked(mut pages)
+        free_scratch_unlocked(objs_va)
+        return .Handled(res_i32(E_OUTOFMEMORY))
+    }
+    for i in 0u64..words.len() {
+        port_guest_mem.GuestMemSys.wr_u16(tpl_va + i * 2u64, words[i])
+    }
+    let fid = st1.next_frame_id
+    st1.next_frame_id += 1u64
+    st1.frames.push(PropFrameEntry {
+        id: fid, hwnd: 0u64, pages: move pages, selected: .None,
+        area_left: al, area_top: at, area_right: ar, area_bottom: ab,
+        initial, busy: false, result: S_OK,
+    })
+    Oleaut32BStateLease.put(move st1)
+    let dlg_res = Oleaut32BHost.dialog_box_indirect_param_w(
+        tpl_va, owner, vtable_token(VT_FRAME_DLGPROC), fid.cast_signed(),
+    )
+    free_scratch_unlocked(tpl_va)
+    let hide_res = pf_frame_hide_selected_unlocked(fid)
+    let final_hr = S_OK
+    let drop_pages: Vec<PropPageEntry> = []
+    if Oleaut32BStateLease.take() is .Some(st2) {
+        if pf_find_frame_idx_by_id(st2, fid) is .Some(fi) {
+            let kept: Vec<PropFrameEntry> = Vec.with_capacity(st2.frames.len() - 1u64)
+            let cur = std.mem.take(mut st2.frames)
+            let idx: u64 = 0u64
+            for entry in cur {
+                if idx == fi {
+                    final_hr = entry.result
+                    drop_pages = entry.pages.clone()
+                } else {
+                    kept.push(entry.clone())
+                }
+                idx += 1u64
+            }
+            st2.frames = move kept
+        }
+        Oleaut32BStateLease.put(move st2)
+    }
+    pf_cleanup_pages_unlocked(mut drop_pages)
+    free_scratch_unlocked(objs_va)
+    if hide_res is .Err(hr) { return .Handled(res_i32(hr)) }
+    if final_hr != S_OK { return .Handled(res_i32(final_hr)) }
+    if dlg_res == -1i64 { return .Handled(res_i32(E_FAIL)) }
+    .Handled(res_i32(S_OK))
+}
+
+/// Dispatch `OleCreatePropertyFrame{,Indirect}` and `VT_FRAME_DLGPROC` without
+/// holding the `Oleaut32BState` slot lease across `IPropertyPage` callbacks or
+/// `DialogBoxIndirectParamW`.
+pub fn try_dispatch_unlocked(
+    base: u64,
+    stride: u64,
+    va: u64,
+    a: Win64Args,
+) -> Oleaut32BUnlockedResult needs { port_guest_mem.GuestMemSys, Oleaut32BHost, Oleaut32BStateLease } {
+    if export_id_from_va(base, stride, va) is .Some(id) {
+        if id == EXPORT_ID_OLE_CREATE_PROP_FRAME {
+            return pf_run_unlocked(
+                a.rcx, a.i32(1u64), a.i32(2u64), a.r9, a.u32(4u64),
+                a.arg(5u64), a.u32(6u64), a.arg(7u64), a.u32(8u64), 0i32,
+            )
+        }
+        if id == EXPORT_ID_OLE_CREATE_PROP_FRAME_INDIRECT {
+            let params_va = a.rcx
+            if params_va == 0u64 || !is_accessible(params_va, 4u64, false) {
+                return .Handled(res_i32(E_POINTER))
+            }
+            if port_guest_mem.GuestMemSys.rd_u32(params_va).to_u64() != OCPFIPARAMS_SIZE {
+                return .Handled(res_i32(E_INVALIDARG))
+            }
+            if !is_accessible(params_va, OCPFIPARAMS_SIZE, false) {
+                return .Handled(res_i32(E_POINTER))
+            }
+            return pf_run_unlocked(
+                port_guest_mem.GuestMemSys.rd_u64(params_va + 8u64),
+                port_guest_mem.GuestMemSys.rd_u32(params_va + 16u64).cast_signed(),
+                port_guest_mem.GuestMemSys.rd_u32(params_va + 20u64).cast_signed(),
+                port_guest_mem.GuestMemSys.rd_u64(params_va + 24u64),
+                port_guest_mem.GuestMemSys.rd_u32(params_va + 32u64),
+                port_guest_mem.GuestMemSys.rd_u64(params_va + 40u64),
+                port_guest_mem.GuestMemSys.rd_u32(params_va + 48u64),
+                port_guest_mem.GuestMemSys.rd_u64(params_va + 56u64),
+                port_guest_mem.GuestMemSys.rd_u32(params_va + 64u64),
+                port_guest_mem.GuestMemSys.rd_u32(params_va + 68u64).cast_signed(),
+            )
+        }
+        return .Fallback
+    }
+    if is_com_vtable_va(va) {
+        let slot = (va - COM_VTABLE_BASE) / DISPATCH_STRIDE
+        if slot == VT_FRAME_DLGPROC {
+            return dispatch_frame_proc_unlocked(a)
+        }
+    }
+    .Fallback
+}

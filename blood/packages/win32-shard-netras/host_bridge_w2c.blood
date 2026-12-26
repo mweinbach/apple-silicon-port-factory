@@ -1,0 +1,514 @@
+// SPDX-License-Identifier: MIT OR Apache-2.0
+/// Wave 2C `WaveHost` v2 bridges for `win32_shard_netras`:
+/// - `WAVE_OP_RUNTIME_GEN` (`0x0006`) `same_allocation_generation` & span gen
+/// - Pinned MAPI provider file open/read/unpin (`0xA810`)
+/// - Pinned InetComm local attachment file create/verify/rollback/commit (`0xA811`)
+/// - `BMAPIAddress` output slot watch acquire/commit_pair/release (`0xA812`)
+/// - `Mapi32CoreState` sibling accessors (`alloc_chain_bytes`, `init_count`, `live_session_ids`)
+/// - `resolv_conf_text` (`C:\Windows\System32\drivers\etc\resolv.conf` + `GetNetworkParams` fallback)
+///
+/// Reserved shared-handle `kind` IDs: `0xA810..=0xA8FF` (using `0xA810..=0xA812`).
+namespace win32_shard_netras
+
+priv const WB_KIND_MAPI_PIN: u64 = 0xA810u64
+priv const WB_KIND_INET_PIN: u64 = 0xA811u64
+priv const WB_KIND_MAPI_WATCH: u64 = 0xA812u64
+
+priv const WB_W2C_GENERIC_READ: u32 = 0x8000_0000u32
+priv const WB_W2C_GENERIC_RW: u32 = 0xC000_0000u32
+priv const WB_W2C_SHARE_READ: u32 = 1u32
+priv const WB_W2C_SHARE_ALL: u32 = 7u32
+priv const WB_W2C_CREATE_NEW: u32 = 1u32
+priv const WB_W2C_OPEN_EXISTING: u32 = 3u32
+priv const WB_W2C_ATTR_DIR: u32 = 0x10u32
+priv const WB_W2C_ATTR_NORMAL: u32 = 0x80u32
+priv const WB_W2C_ATTR_REPARSE: u32 = 0x400u32
+priv const WB_W2C_FLAG_OPEN_REPARSE: u32 = 0x0020_0000u32
+priv const WB_W2C_MAX_EXTRA: u64 = 4096u64
+priv const WB_W2C_MAX_PROVIDER_BYTES: u64 = 32u64 * 1024u64 * 1024u64
+
+// ---------------------------------------------------------------------------
+// Shared-handle record helpers with extra byte payload (`0x1701..0x1703`)
+// ---------------------------------------------------------------------------
+
+priv fn wb_w2c_sh_reg(kind: u64, key: u64, val: u64, flags: u64, extra: [u8]) -> bool needs {
+    port_guest_mem.GuestMemSys,
+    port_wave_abi.WaveHostSys,
+} {
+    if extra.len() > WB_W2C_MAX_EXTRA { return false }
+    let a: [u64; 4] = [kind, key, val, flags]
+    wb_op_buf(port_wave_abi.WAVE_OP_SHARED_HANDLE_REGISTER, 0u64, a, extra, 0u64, 0u64).is_some()
+}
+
+priv fn wb_w2c_sh_lookup(kind: u64, key: u64, cap_hint: u64) -> Option<(u64, u64, Vec<u8>)> needs {
+    port_guest_mem.GuestMemSys,
+    port_wave_abi.WaveHostSys,
+} {
+    let saved = wb_last_err()
+    defer win32_rt_base.tls_set_last_error(saved)
+    let a: [u64; 2] = [kind, key]
+    let empty: [u8; 0] = []
+    let (rep, extra) = wb_op_buf(
+        port_wave_abi.WAVE_OP_SHARED_HANDLE_LOOKUP,
+        0u64,
+        a,
+        empty,
+        cap_hint,
+        WB_W2C_MAX_EXTRA,
+    )?
+    .Some((rep.r0, rep.r1, move extra))
+}
+
+priv fn wb_w2c_alloc_tok(kind: u64) -> Option<u64> needs {
+    port_guest_mem.GuestMemSys,
+    port_wave_abi.WaveHostSys,
+} {
+    for _ in 0u32..16u32 {
+        let tok = wb_alloc_luid()?
+        if tok != 0u64 && wb_w2c_sh_lookup(kind, tok, 0u64).is_none() { return .Some(tok) }
+    }
+    .None
+}
+
+// ---------------------------------------------------------------------------
+// 1. `WAVE_OP_RUNTIME_GEN` (`0x0006`)
+// ---------------------------------------------------------------------------
+
+priv fn wb_runtime_gen(subop: u64, a0: u64, a1: u64) -> Option<(u64, u64)> needs {
+    port_guest_mem.GuestMemSys,
+    port_wave_abi.WaveHostSys,
+} {
+    let req = port_wave_abi.WaveHostReq.for_op(port_wave_abi.WAVE_OP_RUNTIME_GEN)
+    req.subop = subop
+    req.a0 = a0
+    req.a1 = a1
+    let rep = port_wave_abi.WaveHostRep.zero()
+    if port_wave_abi.host_call(mut req, mut rep) == port_wave_abi.WAVE_HOST_OK {
+        .Some((rep.r0, rep.r1))
+    } else {
+        .None
+    }
+}
+
+priv fn wb_same_alloc_gen(a: u64, b: u64) -> bool needs {
+    port_guest_mem.GuestMemSys,
+    port_wave_abi.WaveHostSys,
+} {
+    match wb_runtime_gen(5u64, a, b) {
+        .Some((same, _)) => same != 0u64
+        .None => false
+    }
+}
+
+priv fn wb_span_gen(addr: u64, len: u64) -> Option<u64> needs {
+    port_guest_mem.GuestMemSys,
+    port_wave_abi.WaveHostSys,
+} {
+    let (valid, gen) = wb_runtime_gen(4u64, addr, len)?
+    if valid != 0u64 { .Some(gen) } else { .None }
+}
+
+// ---------------------------------------------------------------------------
+// 2. `GetFileInformationByHandle` (`0x0706` subop 11)
+// ---------------------------------------------------------------------------
+
+priv fn wb_file_info_id(fh: u64) -> Option<(u32, u64, u64, u64)> needs {
+    port_guest_mem.GuestMemSys,
+    port_wave_abi.WaveHostSys,
+} {
+    let .Some(sc) = wb_scratch_alloc(64u64) else { return .None }
+    defer wb_scratch_free(sc)
+    let a: [u64; 2] = [fh, sc.0]
+    let r = wb_op(port_wave_abi.WAVE_OP_VFS_SEEK_STAT, 11u64, a)?
+    if wb_u32(r.r0) == 0u32 { return .None }
+    let attrs = port_guest_mem.GuestMemSys.rd_u32(sc.0)
+    let dev = port_guest_mem.GuestMemSys.rd_u32(sc.0 + 28u64).to_u64()
+    let sz_hi = port_guest_mem.GuestMemSys.rd_u32(sc.0 + 32u64).to_u64()
+    let sz_lo = port_guest_mem.GuestMemSys.rd_u32(sc.0 + 36u64).to_u64()
+    let ino_hi = port_guest_mem.GuestMemSys.rd_u32(sc.0 + 44u64).to_u64()
+    let ino_lo = port_guest_mem.GuestMemSys.rd_u32(sc.0 + 48u64).to_u64()
+    .Some((attrs, dev, (ino_hi << 32u32) | ino_lo, (sz_hi << 32u32) | sz_lo))
+}
+
+priv fn wb_path_dev_ino(win_path: str) -> Option<(u32, u64, u64)> needs {
+    port_guest_mem.GuestMemSys,
+    port_wave_abi.WaveHostSys,
+} {
+    let .Ok(fh) = wb_file_open(
+        win_path,
+        WB_W2C_GENERIC_READ,
+        WB_W2C_SHARE_ALL,
+        WB_W2C_OPEN_EXISTING,
+        WB_W2C_ATTR_NORMAL | WB_W2C_FLAG_OPEN_REPARSE,
+    ) else { return .None }
+    defer { let _ = wb_close_handle(fh) }
+    let (attrs, dev, ino, _) = wb_file_info_id(fh)?
+    .Some((attrs, dev, ino))
+}
+
+// ---------------------------------------------------------------------------
+// 3. MAPI provider pinning (`0xA810`)
+// ---------------------------------------------------------------------------
+
+priv fn wb_mapi_pin_provider(
+    win_path: str,
+    max_bytes: u64,
+) -> Option<win32_mapi32_core.PinnedProvider> needs {
+    port_guest_mem.GuestMemSys,
+    port_wave_abi.WaveHostSys,
+} {
+    let saved = wb_last_err()
+    defer win32_rt_base.tls_set_last_error(saved)
+    if win_path.is_empty() { return .None }
+    let pre = wb_file_attrs(win_path)
+    if pre == WB_INVALID_ATTRS || (pre & (WB_W2C_ATTR_DIR | WB_W2C_ATTR_REPARSE)) != 0u32 {
+        return .None
+    }
+    let .Ok(fh) = wb_file_open(
+        win_path,
+        WB_W2C_GENERIC_READ,
+        WB_W2C_SHARE_READ,
+        WB_W2C_OPEN_EXISTING,
+        WB_W2C_ATTR_NORMAL | WB_W2C_FLAG_OPEN_REPARSE,
+    ) else { return .None }
+    let .Some((attrs, dev, ino, sz)) = wb_file_info_id(fh) else {
+        let _ = wb_close_handle(fh)
+        return .None
+    }
+    let cap = if max_bytes == 0u64 { WB_W2C_MAX_PROVIDER_BYTES } else { std.num.min(max_bytes, WB_W2C_MAX_PROVIDER_BYTES) }
+    if (attrs & (WB_W2C_ATTR_DIR | WB_W2C_ATTR_REPARSE)) != 0u32 || sz > cap {
+        let _ = wb_close_handle(fh)
+        return .None
+    }
+    let .Ok(bytes) = wb_file_read_handle(fh, cap) else {
+        let _ = wb_close_handle(fh)
+        return .None
+    }
+    let .Some(tok) = wb_w2c_alloc_tok(WB_KIND_MAPI_PIN) else {
+        let _ = wb_close_handle(fh)
+        return .None
+    }
+    let pl = std.bytes.Bytes.with_capacity(16u64)
+    pl.push_u64_le(dev)
+    pl.push_u64_le(ino)
+    let raw = std.bytes.Bytes.into_vec(move pl)
+    if !wb_w2c_sh_reg(WB_KIND_MAPI_PIN, tok, fh, 0u64, raw.view_of()) {
+        let _ = wb_close_handle(fh)
+        return .None
+    }
+    .Some(win32_mapi32_core.PinnedProvider { token: tok, bytes: move bytes })
+}
+
+priv fn wb_mapi_unpin_provider(token: u64) needs {
+    port_guest_mem.GuestMemSys,
+    port_wave_abi.WaveHostSys,
+} {
+    if token == 0u64 { return }
+    let saved = wb_last_err()
+    defer win32_rt_base.tls_set_last_error(saved)
+    if wb_shared_remove(WB_KIND_MAPI_PIN, token) is .Some((fh, _)) {
+        if fh != 0u64 { let _ = wb_close_handle(fh) }
+    }
+}
+
+priv fn wb_mapi_pin_matches(win_path: str, pin_token: u64) -> bool needs {
+    port_guest_mem.GuestMemSys,
+    port_wave_abi.WaveHostSys,
+} {
+    if pin_token == 0u64 { return true }
+    let .Some((_, _, raw)) = wb_w2c_sh_lookup(WB_KIND_MAPI_PIN, pin_token, 16u64) else { return false }
+    if raw.len() != 16u64 { return false }
+    let dev = std.bytes.load_u64_le(raw.view_of(), 0u64)
+    let ino = std.bytes.load_u64_le(raw.view_of(), 8u64)
+    match wb_path_dev_ino(win_path) {
+        .Some((attrs, cd, ci)) => (attrs & (WB_W2C_ATTR_DIR | WB_W2C_ATTR_REPARSE)) == 0u32 && cd == dev && ci == ino
+        .None => false
+    }
+}
+
+// ---------------------------------------------------------------------------
+// 4. `Mapi32CoreState` sibling accessors (`0x7A`)
+// ---------------------------------------------------------------------------
+
+priv fn wb_mapi_alloc_chain_bytes(
+    sh: std.sync.Shared<port_wave_abi.ShardPkgTable>,
+    root: u64,
+) -> Option<u64> needs { port_guest_mem.GuestMemSys, port_wave_abi.WaveHostSys } {
+    let ptrs_opt: Option<Vec<u64>> = sh.with { tbl =>
+        match tbl.claim<Vec<win32_mapi32_core.Mapi32CoreState>>(SLOT_MAPI32_CORE, 0u64) {
+            .Claimed { lease, value } => {
+                let res = if !value.is_empty() { value[0].alloc_chain_ptrs(root) } else { .None }
+                tbl.release<Vec<win32_mapi32_core.Mapi32CoreState>>(SLOT_MAPI32_CORE, move lease, move value)
+                res
+            }
+            .Reentrant | .Contended | .Invalid => .None
+        }
+    }
+    let ptrs = ptrs_opt?
+    let total: u64 = 0u64
+    for i in 0u64..ptrs.len() {
+        let sz = wb_heap_size(0u64, ptrs[i])?
+        if total > std.u64.MAX - sz { return .None }
+        total += sz
+    }
+    .Some(total)
+}
+
+priv fn wb_mapi_init_count(
+    sh: std.sync.Shared<port_wave_abi.ShardPkgTable>,
+) -> u32 needs { port_guest_mem.GuestMemSys } {
+    sh.with { tbl =>
+        match tbl.claim<Vec<win32_mapi32_core.Mapi32CoreState>>(SLOT_MAPI32_CORE, 0u64) {
+            .Claimed { lease, value } => {
+                let n = if !value.is_empty() { value[0].init_count() } else { 0u32 }
+                tbl.release<Vec<win32_mapi32_core.Mapi32CoreState>>(SLOT_MAPI32_CORE, move lease, move value)
+                n
+            }
+            .Reentrant | .Contended | .Invalid => 0u32
+        }
+    }
+}
+
+priv fn wb_mapi_live_session_ids(
+    sh: std.sync.Shared<port_wave_abi.ShardPkgTable>,
+) -> Vec<u64> needs { port_guest_mem.GuestMemSys } {
+    sh.with { tbl =>
+        match tbl.claim<Vec<win32_mapi32_core.Mapi32CoreState>>(SLOT_MAPI32_CORE, 0u64) {
+            .Claimed { lease, value } => {
+                let out = if !value.is_empty() { value[0].live_session_ids() } else { [] }
+                tbl.release<Vec<win32_mapi32_core.Mapi32CoreState>>(SLOT_MAPI32_CORE, move lease, move value)
+                out
+            }
+            .Reentrant | .Contended | .Invalid => []
+        }
+    }
+}
+
+// ---------------------------------------------------------------------------
+// 5. `BMAPIAddress` output slot watches (`0xA812`)
+// ---------------------------------------------------------------------------
+
+priv fn wb_spans_overlap(a: u64, alen: u64, b: u64, blen: u64) -> bool {
+    if alen == 0u64 || blen == 0u64 { return false }
+    let .Ok(ae) = try std.u64.checked_add(a, alen) else { return true }
+    let .Ok(be) = try std.u64.checked_add(b, blen) else { return true }
+    a < be && b < ae
+}
+
+priv fn wb_output_watch_acquire(addr: u64, len: u64) -> u64 needs {
+    port_guest_mem.GuestMemSys,
+    port_wave_abi.WaveHostSys,
+} {
+    let saved = wb_last_err()
+    defer win32_rt_base.tls_set_last_error(saved)
+    if addr == 0u64 || len == 0u64 || !wb_probe(addr, len, true) { return 0u64 }
+    let .Some(gen) = wb_span_gen(addr, len) else { return 0u64 }
+    let .Some(tok) = wb_w2c_alloc_tok(WB_KIND_MAPI_WATCH) else { return 0u64 }
+    let pl = std.bytes.Bytes.with_capacity(8u64)
+    pl.push_u64_le(gen)
+    let raw = std.bytes.Bytes.into_vec(move pl)
+    if wb_w2c_sh_reg(WB_KIND_MAPI_WATCH, tok, addr, len, raw.view_of()) { tok } else { 0u64 }
+}
+
+priv fn wb_output_watch_take(watch: u64) -> Option<(u64, u64, u64)> needs {
+    port_guest_mem.GuestMemSys,
+    port_wave_abi.WaveHostSys,
+} {
+    if watch == 0u64 { return .None }
+    let rec = wb_w2c_sh_lookup(WB_KIND_MAPI_WATCH, watch, 8u64)
+    let _ = wb_shared_remove(WB_KIND_MAPI_WATCH, watch)
+    let (addr, len, raw) = rec?
+    if raw.len() != 8u64 { return .None }
+    .Some((addr, len, std.bytes.load_u64_le(raw.view_of(), 0u64)))
+}
+
+priv fn wb_output_watch_commit_pair(
+    wi: u64, ia: u64, iv: u64,
+    wc: u64, ca: u64, cv: u32,
+) -> bool needs { port_guest_mem.GuestMemSys, port_wave_abi.WaveHostSys } {
+    let saved = wb_last_err()
+    defer win32_rt_base.tls_set_last_error(saved)
+    if wi == 0u64 || wc == 0u64 || wi == wc {
+        let _ = wb_shared_remove(WB_KIND_MAPI_WATCH, wi)
+        let _ = wb_shared_remove(WB_KIND_MAPI_WATCH, wc)
+        return false
+    }
+    let ri = wb_output_watch_take(wi)
+    let rc = wb_output_watch_take(wc)
+    let .Some((a1, l1, g1)) = ri else { return false }
+    let .Some((a2, l2, g2)) = rc else { return false }
+    if a1 != ia || l1 < 8u64 || a2 != ca || l2 < 4u64 { return false }
+    if wb_spans_overlap(ia, 8u64, ca, 4u64) { return false }
+    if !wb_probe(ia, 8u64, true) || !wb_probe(ca, 4u64, true) { return false }
+    if wb_span_gen(ia, l1) != .Some(g1) || wb_span_gen(ca, l2) != .Some(g2) { return false }
+    port_guest_mem.GuestMemSys.wr_u64(ia, iv)
+    port_guest_mem.GuestMemSys.wr_u32(ca, cv)
+    true
+}
+
+priv fn wb_output_watch_release(watch: u64) needs {
+    port_guest_mem.GuestMemSys,
+    port_wave_abi.WaveHostSys,
+} {
+    if watch == 0u64 { return }
+    let saved = wb_last_err()
+    defer win32_rt_base.tls_set_last_error(saved)
+    let _ = wb_shared_remove(WB_KIND_MAPI_WATCH, watch)
+}
+
+// ---------------------------------------------------------------------------
+// 6. InetComm pinned local file create/verify/rollback/commit (`0xA811`)
+// ---------------------------------------------------------------------------
+
+priv fn wb_inet_create_pinned(
+    win_path: str,
+    data: [u8],
+) -> Result<win32_inetcomm_ext.HostPinnedFile, i32> needs {
+    port_guest_mem.GuestMemSys,
+    port_wave_abi.WaveHostSys,
+} {
+    let saved = wb_last_err()
+    defer win32_rt_base.tls_set_last_error(saved)
+    if win_path.is_empty() { return .Err(WB_E_INVALIDARG) }
+    let empty_a: [u64; 0] = []
+    if wb_op_str(port_wave_abi.WAVE_OP_VFS_RESOLVE_PATH, 0u64, empty_a, win_path, 512u64).is_none() {
+        return .Err(WB_E_ACCESSDENIED)
+    }
+    let pre = wb_file_attrs(win_path)
+    if pre != WB_INVALID_ATTRS && (pre & WB_W2C_ATTR_REPARSE) != 0u32 {
+        return .Err(WB_E_ACCESSDENIED)
+    }
+    let fh = match wb_file_open(
+        win_path,
+        WB_W2C_GENERIC_RW,
+        WB_W2C_SHARE_READ,
+        WB_W2C_CREATE_NEW,
+        WB_W2C_ATTR_NORMAL | WB_W2C_FLAG_OPEN_REPARSE,
+    ) {
+        .Ok(h) => h
+        .Err(e) => return .Err(wb_hr_win32(e))
+    }
+    let .Some((attrs, dev, ino, _)) = wb_file_info_id(fh) else {
+        let _ = wb_close_handle(fh)
+        let _ = wb_file_delete(win_path)
+        return .Err(WB_E_FAIL)
+    }
+    if (attrs & (WB_W2C_ATTR_DIR | WB_W2C_ATTR_REPARSE)) != 0u32 {
+        let _ = wb_close_handle(fh)
+        let _ = wb_file_delete(win_path)
+        return .Err(WB_E_ACCESSDENIED)
+    }
+    let werr = wb_file_write_handle(fh, data)
+    if werr != 0u32 {
+        let _ = wb_close_handle(fh)
+        let _ = wb_file_delete(win_path)
+        return .Err(wb_hr_win32(werr))
+    }
+    let .Some(tok) = wb_w2c_alloc_tok(WB_KIND_INET_PIN) else {
+        let _ = wb_close_handle(fh)
+        let _ = wb_file_delete(win_path)
+        return .Err(WB_E_OUTOFMEMORY)
+    }
+    let pb = std.bytes.of_str(win_path)
+    let pl = std.bytes.Bytes.with_capacity(16u64 + pb.len())
+    pl.push_u64_le(dev)
+    pl.push_u64_le(ino)
+    pl.push_bytes(pb.view_of())
+    let raw = std.bytes.Bytes.into_vec(move pl)
+    if !wb_w2c_sh_reg(WB_KIND_INET_PIN, tok, fh, 0u64, raw.view_of()) {
+        let _ = wb_close_handle(fh)
+        let _ = wb_file_delete(win_path)
+        return .Err(WB_E_OUTOFMEMORY)
+    }
+    .Ok(win32_inetcomm_ext.HostPinnedFile { id: tok })
+}
+
+priv fn wb_inet_lookup_pinned(id: u64) -> Option<(u64, u64, u64, str)> needs {
+    port_guest_mem.GuestMemSys,
+    port_wave_abi.WaveHostSys,
+} {
+    if id == 0u64 { return .None }
+    let (fh, _, raw) = wb_w2c_sh_lookup(WB_KIND_INET_PIN, id, 512u64)?
+    if raw.len() <= 16u64 { return .None }
+    let dev = std.bytes.load_u64_le(raw.view_of(), 0u64)
+    let ino = std.bytes.load_u64_le(raw.view_of(), 8u64)
+    let pslice = raw.slice(16u64, raw.len())
+    let path = (try std.text.from_utf8_slice(pslice.view_of())).ok()?
+    .Some((fh, dev, ino, move path))
+}
+
+priv fn wb_inet_pinned_still_bound(handle: win32_inetcomm_ext.HostPinnedFile) -> bool needs {
+    port_guest_mem.GuestMemSys,
+    port_wave_abi.WaveHostSys,
+} {
+    let saved = wb_last_err()
+    defer win32_rt_base.tls_set_last_error(saved)
+    let .Some((_, dev, ino, path)) = wb_inet_lookup_pinned(handle.id) else { return false }
+    match wb_path_dev_ino(path) {
+        .Some((attrs, cd, ci)) => (attrs & (WB_W2C_ATTR_DIR | WB_W2C_ATTR_REPARSE)) == 0u32 && cd == dev && ci == ino
+        .None => false
+    }
+}
+
+priv fn wb_inet_pinned_rollback(handle: win32_inetcomm_ext.HostPinnedFile) needs {
+    port_guest_mem.GuestMemSys,
+    port_wave_abi.WaveHostSys,
+} {
+    let saved = wb_last_err()
+    defer win32_rt_base.tls_set_last_error(saved)
+    let .Some((fh, dev, ino, path)) = wb_inet_lookup_pinned(handle.id) else { return }
+    let _ = wb_shared_remove(WB_KIND_INET_PIN, handle.id)
+    let bound = match wb_path_dev_ino(path) {
+        .Some((attrs, cd, ci)) => (attrs & (WB_W2C_ATTR_DIR | WB_W2C_ATTR_REPARSE)) == 0u32 && cd == dev && ci == ino
+        .None => false
+    }
+    if fh != 0u64 { let _ = wb_close_handle(fh) }
+    if bound { let _ = wb_file_delete(path) }
+}
+
+priv fn wb_inet_pinned_commit(handle: win32_inetcomm_ext.HostPinnedFile) needs {
+    port_guest_mem.GuestMemSys,
+    port_wave_abi.WaveHostSys,
+} {
+    let saved = wb_last_err()
+    defer win32_rt_base.tls_set_last_error(saved)
+    if handle.id == 0u64 { return }
+    if wb_shared_remove(WB_KIND_INET_PIN, handle.id) is .Some((fh, _)) {
+        if fh != 0u64 { let _ = wb_close_handle(fh) }
+    }
+}
+
+// ---------------------------------------------------------------------------
+// 7. `resolv_conf_text` (`0xA8` `WaveNetRas5Host`)
+// ---------------------------------------------------------------------------
+
+priv fn wb_resolv_conf_text() -> Option<str> needs {
+    port_guest_mem.GuestMemSys,
+    port_wave_abi.WaveHostSys,
+} {
+    let saved = wb_last_err()
+    defer win32_rt_base.tls_set_last_error(saved)
+    if wb_file_read_all("C:\\Windows\\System32\\drivers\\etc\\resolv.conf", 65_536u64) is .Ok(raw) {
+        if (try std.text.from_utf8_slice(raw.view_of())) is .Ok(text) {
+            return .Some(move text)
+        }
+    }
+    let .Some(sc) = wb_scratch_alloc(1040u64) else { return .None }
+    defer wb_scratch_free(sc)
+    port_guest_mem.GuestMemSys.wr_u32(sc.0 + 1024u64, 1024u32)
+    let a: [u64; 2] = [sc.0, sc.0 + 1024u64]
+    let r = wb_peer_call(0xA8u64, "iphlpapi.dll", "GetNetworkParams", a, true)?
+    if wb_u32(r) != 0u32 { return .None }
+    let out = ""
+    let cur = sc.0 + 272u64
+    let guard: u64 = 0u64
+    while cur != 0u64 && guard < 32u64 {
+        guard += 1u64
+        let s = wb_read_cstr_va(cur + 8u64, 16u64)
+        if wb_parse_ipv4(s) is .Some(ip) {
+            out.push("nameserver ${ip[0]}.${ip[1]}.${ip[2]}.${ip[3]}\n")
+        }
+        cur = port_guest_mem.GuestMemSys.rd_u64(cur)
+    }
+    if out.is_empty() { .None } else { .Some(move out) }
+}

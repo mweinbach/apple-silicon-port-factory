@@ -1,0 +1,318 @@
+// SPDX-License-Identifier: LGPL-2.1-or-later
+// Derived from crates/win32-rt/src/misc/oleaut32/{typelib.rs,typeinfo.rs} and
+// Wine 12.0-rc2 dlls/oleaut32/{typelib.c,typelib.h} and include/oaidl.idl.
+// Copyright 1997 Marcus Meissner, 2005 Robert Shearman for CodeWeavers,
+// and the Wine project authors.
+// See THIRD_PARTY_NOTICES.md and LICENSE-LGPL-2.1.
+
+/// Ownership-transfer lease service and unlocked re-entrant dispatchers for
+/// `win32_oleaut32_a` (slot `0x0A`), allowing `ITypeInfo::Invoke` (slot 11) to
+/// release the `0x0A` slot across `DispCallFunc` and delegated `IDispatch::Invoke`
+/// so invoked methods can re-enter `ITypeInfo::CreateInstance` (`gslot 33`)
+/// without `BUSY re-entrant` collisions (`#30` `typelib_active`).
+namespace win32_oleaut32_a
+
+priv const INFO_INVOKE_GSLOT: u64 = VT_INFO_OFF + 11u64
+
+/// Ownership-transfer lease over `Oleaut32AState` (matches
+/// `gen_win32_shards.py` `"lease_service": true` contract).
+pub service Oleaut32AStateLease {
+    fn take() -> Option<Oleaut32AState>
+    fn put(move st: Oleaut32AState)
+}
+
+/// Outcome of `try_dispatch_unlocked`.
+@derive(Copy)
+pub enum Oleaut32AUnlockedResult {
+    Handled(u64)
+    StateUnavailable
+    Fallback
+}
+
+priv fn call_com_raw_unlocked(
+    obj_va: u64,
+    slot: u64,
+    args: [u64],
+) -> Result<u64, i32> needs { port_guest_mem.GuestMemSys, Oleaut32AHost, Oleaut32AStateLease } {
+    if obj_va == 0u64 || args.len() > 8u64 { return .Err(E_INVALIDARG) }
+    let .Some(st) = Oleaut32AStateLease.take() else { return .Err(E_FAIL) }
+    if is_owned_com_valid(st, obj_va).is_some() {
+        let out = call_com_raw(mut st, obj_va, slot, args)
+        Oleaut32AStateLease.put(move st)
+        return out
+    }
+    Oleaut32AStateLease.put(move st)
+    let .Some(target_va) = Oleaut32AHost.validate_com_method(obj_va, slot) else {
+        return .Err(E_NOTIMPL)
+    }
+    let slots: [u64; 9] = [0u64; 9]
+    slots[0] = obj_va
+    for i in 0u64..args.len() { slots[1u64 + i] = args[i] }
+    match Oleaut32AHost.call_guest9(target_va, slots) {
+        .Some(v) => .Ok(v)
+        .None => .Err(E_NOTIMPL)
+    }
+}
+
+priv fn delegate_dispatch_unlocked(
+    instance_va: u64,
+    id: i32,
+    flags: u16,
+    params_va: u64,
+    result_va: u64,
+    exception_va: u64,
+    arg_error_va: u64,
+) -> i32 needs { port_guest_mem.GuestMemSys, Oleaut32AHost, Oleaut32AStateLease } {
+    if instance_va == 0u64 { return E_INVALIDARG }
+    let .Some(st) = Oleaut32AStateLease.take() else { return E_FAIL }
+    let .Some(buf) = heap_alloc(mut st, 40u64, true) else {
+        Oleaut32AStateLease.put(move st)
+        return E_OUTOFMEMORY
+    }
+    let disp_slot = buf + 16u64
+    let iid_zero = buf + 24u64
+    wr_guid(buf, IID_IDISPATCH)
+    let qi = call_com_hr(mut st, instance_va, 0u64, [buf, disp_slot])
+    let disp_va = rd_u64(disp_slot)
+    if qi is .Err(hr) {
+        heap_free(mut st, buf)
+        Oleaut32AStateLease.put(move st)
+        return hr
+    }
+    if disp_va == 0u64 {
+        heap_free(mut st, buf)
+        Oleaut32AStateLease.put(move st)
+        return E_NOINTERFACE
+    }
+    if !validate_com_slot_ok(st, disp_va, 2u64) {
+        heap_free(mut st, buf)
+        Oleaut32AStateLease.put(move st)
+        return E_POINTER
+    }
+    Oleaut32AStateLease.put(move st)
+    let inv = call_com_raw_unlocked(disp_va, 6u64, [
+        id.cast_unsigned().to_u64(),
+        iid_zero,
+        LOCALE_USER_DEFAULT.to_u64(),
+        flags.to_u64(),
+        params_va,
+        result_va,
+        exception_va,
+        arg_error_va,
+    ])
+    let _ = call_com_raw_unlocked(disp_va, 2u64, [])
+    if Oleaut32AStateLease.take() is .Some(st2) {
+        heap_free(mut st2, buf)
+        Oleaut32AStateLease.put(move st2)
+    }
+    match inv {
+        .Ok(v) => low_i32(v)
+        .Err(hr) => hr
+    }
+}
+
+priv fn info_invoke_unlocked(
+    a: Win64Args,
+) -> Oleaut32AUnlockedResult needs { port_guest_mem.GuestMemSys, Oleaut32AHost, Oleaut32AStateLease } {
+    let instance_va = a.rdx
+    let id = a.i32(2u64)
+    let flags = a.u16(3u64)
+    let params_va = a.arg(4u64)
+    let result_va = a.arg(5u64)
+    let exception_va = a.arg(6u64)
+    let arg_error_va = a.arg(7u64)
+    let .Some(state) = Oleaut32AStateLease.take() else { return .StateUnavailable }
+    if state.destroyed {
+        Oleaut32AStateLease.put(move state)
+        return .Fallback
+    }
+    let .Some(target) = is_owned_com_valid(state, a.rcx) else {
+        Oleaut32AStateLease.put(move state)
+        return .Handled(hr_to_rax(E_POINTER))
+    }
+    let (lib_id, index, dual) = match target {
+        .Info { lib_id, index, dual } => (lib_id, index, dual)
+        _ => {
+            Oleaut32AStateLease.put(move state)
+            return .Fallback
+        }
+    }
+    match state.libs.get_view(lib_id) {
+        .Some(lo) => {
+            if (lo.lib.types[index].attr.flags & TYPEFLAG_FRESTRICTED) != 0u16 {
+                Oleaut32AStateLease.put(move state)
+                return .Handled(hr_to_rax(DISP_E_MEMBERNOTFOUND))
+            }
+        }
+        .None => {
+            Oleaut32AStateLease.put(move state)
+            return .Handled(hr_to_rax(E_INVALIDARG))
+        }
+    }
+    if !readable(params_va, 24u64, 1u64) {
+        Oleaut32AStateLease.put(move state)
+        return .Handled(hr_to_rax(E_INVALIDARG))
+    }
+    let count = rd_u32(params_va + 16u64)
+    if rd_u32(params_va + 20u64) > count {
+        Oleaut32AStateLease.put(move state)
+        return .Handled(hr_to_rax(E_INVALIDARG))
+    }
+    let _ = info_add_ref(mut state, lib_id, index, dual)
+    let chain = collect_hierarchy(mut state, TypeEntry { lib_id, index })
+    let found_kind: u32 = 0u32
+    let found_lcid: u32 = 0u32
+    let found_fd_va: u64 = 0u64
+    let found_prep: Option<PreparedInvoke> = .None
+    let early_hr: Option<i32> = .None
+    let is_disp_delegate = false
+    for ci in 0u64..chain.len() {
+        let e = chain[ci]
+        let snap = match state.libs.get_view(e.lib_id) {
+            .Some(lo) => {
+                let ty = lo.lib.types[e.index]
+                if (ty.attr.flags & TYPEFLAG_FRESTRICTED) != 0u16 {
+                    early_hr = .Some(DISP_E_MEMBERNOTFOUND)
+                    break
+                }
+                let matches: Vec<Member> = []
+                for i in 0u64..ty.members.len() {
+                    if ty.members[i].id == id { matches.push(clone_member(ty.members[i])) }
+                }
+                (
+                    ty.attr.kind, ty.attr.lcid, lo.lib.method_pointer_size, move matches,
+                    clone_u8_vec(lo.lib.descriptors), clone_u8_vec(lo.lib.arrays), clone_u8_vec(lo.lib.values),
+                )
+            }
+            .None => continue
+        }
+        let bad_put = false
+        for mi in 0u64..snap.3.len() {
+            let member = clone_member(snap.3[mi])
+            match member.detail {
+                .Function { kind, invoke, params, .. } => {
+                    if (member.flags & 1u16) != 0u16 && member.id >= 0i32 { continue }
+                    if (invoke & flags.to_u32()) == 0u32 {
+                        if (flags & 4u16) != 0u16 && (invoke & 2u32) != 0u32 {
+                            let n: u32 = 0u32
+                            for pi in 0u64..params.len() {
+                                if (params[pi].flags & 8u16) == 0u16 { n += 1u32 }
+                            }
+                            if n == 0u32 || count == n + 1u32 { bad_put = true }
+                        }
+                        continue
+                    }
+                    if kind == 4u32 {
+                        is_disp_delegate = true
+                        found_kind = 1u32
+                        break
+                    }
+                    let (fd_va, pcnt) = match build_func_desc(mut state, snap.4, snap.5, snap.6, member, .None, false, 0u32) {
+                        .Ok(p) => p
+                        .Err(hr) => { early_hr = .Some(hr); break }
+                    }
+                    let iids: Vec<Option<port_bytes.Guid>> = if kind == 0u32 || kind == 1u32 {
+                        match resolve_signature(mut state, e, fd_va, pcnt) {
+                            .Ok(v) => move v
+                            .Err(hr) => { desc_release(mut state, fd_va); early_hr = .Some(hr); break }
+                        }
+                    } else {
+                        []
+                    }
+                    if snap.2 == 4u16 {
+                        let off = rd_u16(fd_va + 40u64)
+                        let .Some(doubled) = mul_u16(off, 2u16) else {
+                            desc_release(mut state, fd_va)
+                            early_hr = .Some(TYPE_E_INVDATAREAD)
+                            break
+                        }
+                        wr_u16(fd_va + 40u64, doubled)
+                    }
+                    match invoke_typed_prepare(
+                        mut state, fd_va, instance_va, flags, params_va,
+                        result_va, exception_va, arg_error_va, snap.1, iids,
+                    ) {
+                        .Ok(prep) => {
+                            found_fd_va = fd_va
+                            found_lcid = snap.1
+                            found_prep = .Some(move prep)
+                            found_kind = 2u32
+                        }
+                        .Err(hr) => {
+                            desc_release(mut state, fd_va)
+                            early_hr = .Some(hr)
+                        }
+                    }
+                    break
+                }
+                .Variable { kind, .. } => {
+                    if snap.0 == TKIND_DISPATCH && kind == 3u32 {
+                        if !allowed_property(flags, member.flags) {
+                            early_hr = .Some(DISP_E_MEMBERNOTFOUND)
+                        } else {
+                            is_disp_delegate = true
+                            found_kind = 1u32
+                        }
+                    } else {
+                        early_hr = .Some(record_invoke_variable(
+                            mut state, e, move member, instance_va, flags, params_va, result_va, arg_error_va,
+                        ))
+                    }
+                    break
+                }
+            }
+        }
+        if early_hr.is_some() || found_kind != 0u32 { break }
+        if bad_put { early_hr = .Some(DISP_E_BADPARAMCOUNT); break }
+    }
+    if early_hr is .Some(hr) {
+        let _ = info_release(mut state, lib_id, index, dual)
+        Oleaut32AStateLease.put(move state)
+        return .Handled(hr_to_rax(hr))
+    }
+    if is_disp_delegate {
+        Oleaut32AStateLease.put(move state)
+        let hr = delegate_dispatch_unlocked(
+            instance_va, id, flags, params_va, result_va, exception_va, arg_error_va,
+        )
+        if Oleaut32AStateLease.take() is .Some(st2) {
+            let _ = info_release(mut st2, lib_id, index, dual)
+            Oleaut32AStateLease.put(move st2)
+        }
+        return .Handled(hr_to_rax(hr))
+    }
+    let .Some(prep) = found_prep else {
+        let _ = info_release(mut state, lib_id, index, dual)
+        Oleaut32AStateLease.put(move state)
+        return .Handled(hr_to_rax(DISP_E_MEMBERNOTFOUND))
+    }
+    Oleaut32AStateLease.put(move state)
+    let call_hr = Oleaut32AHost.disp_call_func(
+        instance_va,
+        prep.offset,
+        prep.convention,
+        prep.ret_vt,
+        low_u32(prep.formal),
+        prep.scratch + INV_OFF_TYPES,
+        prep.scratch + INV_OFF_PTRS,
+        prep.scratch + INV_OFF_RET,
+    )
+    let .Some(st2) = Oleaut32AStateLease.take() else { return .StateUnavailable }
+    let final_hr = invoke_typed_finish(mut st2, prep, call_hr, result_va, exception_va, found_lcid)
+    desc_release(mut st2, found_fd_va)
+    let _ = info_release(mut st2, lib_id, index, dual)
+    Oleaut32AStateLease.put(move st2)
+    .Handled(hr_to_rax(final_hr))
+}
+
+/// Dispatch `ITypeInfo::Invoke` without holding the `Oleaut32AState` slot lease
+/// across `DispCallFunc` or delegated `IDispatch::Invoke`.
+pub fn try_dispatch_unlocked(
+    va: u64,
+    a: Win64Args,
+) -> Oleaut32AUnlockedResult needs { port_guest_mem.GuestMemSys, Oleaut32AHost, Oleaut32AStateLease } {
+    if va == DISPATCH_COM_BASE + (INFO_INVOKE_GSLOT * DISPATCH_STRIDE) {
+        return info_invoke_unlocked(a)
+    }
+    .Fallback
+}

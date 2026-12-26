@@ -1,0 +1,676 @@
+// SPDX-License-Identifier: LGPL-2.1-or-later
+// Ported from crates/win32-rt/src/misc/windows_storage/{date226,files124,
+// filter226}.rs, with portions adapted from Wine 11.23 / 12.0-rc2
+// dlls/windows.storage/. Copyright (c) 1993-2026 the Wine project authors.
+// See THIRD_PARTY_NOTICES.md and LICENSE-LGPL-2.1.
+
+/// Ownership-transfer lease service and unlocked re-entrant dispatchers for
+/// `win32_winstorage_b` (slot `0x73`), clearing:
+/// - `#40` `zero_date226`: `IPersistStream::Save` (`slot 11`)
+/// - `#42` `zero_files124`: `IViewSettings::EndBatchChange` (`slot 191`)
+/// - `#43` `zero_filter226`: `IFilterCondition::Save` (`slot 61`) & `Release` (`slot 57`)
+namespace win32_winstorage_b
+
+priv const SLOT_DATE_PERSIST_SAVE: u64 = 11u64
+priv const SLOT_FLT_RELEASE: u64 = 55u64 + 2u64
+priv const SLOT_FLT_SAVE: u64 = 55u64 + 6u64
+priv const SLOT_VS_END_BATCH_CHANGE: u64 = 136u64 + 14u64 + 41u64
+
+/// Ownership-transfer lease over `WinstorageBState` (matches
+/// `gen_win32_shards.py` `"lease_service": true` contract).
+pub service WinstorageBStateLease {
+    fn take() -> Option<WinstorageBState>
+    fn put(move st: WinstorageBState)
+}
+
+/// Outcome of `try_dispatch_unlocked`.
+@derive(Copy)
+pub enum WinstorageBUnlockedResult {
+    Handled(u64)
+    StateUnavailable
+    Fallback
+}
+
+priv fn wb_priv_alloc_zero_unlocked(bytes: u64) -> u64 needs {
+    port_guest_mem.GuestMemSys, WinstorageBStateLease
+} {
+    let .Some(st) = WinstorageBStateLease.take() else { return 0u64 }
+    let p = priv_alloc_zero(mut st, bytes)
+    WinstorageBStateLease.put(move st)
+    p
+}
+
+priv fn wb_priv_free_unlocked(ptr: u64) needs {
+    port_guest_mem.GuestMemSys, WinstorageBStateLease
+} {
+    if ptr == 0u64 { return }
+    if WinstorageBStateLease.take() is .Some(st) {
+        priv_free(mut st, ptr)
+        WinstorageBStateLease.put(move st)
+    }
+}
+
+priv fn wb_invoke_target_unlocked(
+    fn_va: u64,
+    args: [u64],
+) -> Option<u64> needs { port_guest_mem.GuestMemSys, WinstorageBHost, WinstorageBStateLease } {
+    if is_com_vtable_va(fn_va) || fn_va == SCN_WNDPROC_VA {
+        let .Some(st) = WinstorageBStateLease.take() else { return .None }
+        let out = invoke_target(mut st, fn_va, args)
+        WinstorageBStateLease.put(move st)
+        return out
+    }
+    WinstorageBHost.call_guest(fn_va, args)
+}
+
+priv fn wb_com_call_hr_unlocked(
+    obj_va: u64,
+    slot: u64,
+    extra: [u64],
+) -> i32 needs { port_guest_mem.GuestMemSys, WinstorageBHost, WinstorageBStateLease } {
+    let fn_va = match com_method_hr(obj_va, slot) {
+        .Ok(t) => t
+        .Err(hr) => return hr
+    }
+    let all: Vec<u64> = Vec.with_capacity(1u64 + extra.len())
+    all.push(obj_va)
+    for i in 0u64..extra.len() { all.push(extra[i]) }
+    let .Some(raw) = wb_invoke_target_unlocked(fn_va, all.view_of()) else { return E_NOTIMPL }
+    (raw & 0xFFFF_FFFFu64).to_u32().cast_signed()
+}
+
+priv fn wb_com_release_unlocked(obj_va: u64) needs {
+    port_guest_mem.GuestMemSys, WinstorageBHost, WinstorageBStateLease
+} {
+    if obj_va == 0u64 { return }
+    let empty: [u64; 0] = []
+    let _ = wb_com_call_hr_unlocked(obj_va, 2u64, empty)
+}
+
+// ---------------------------------------------------------------------------
+// 1. DateGroupingDescription `IPersistStream::Save` (`#40` `zero_date226`)
+// ---------------------------------------------------------------------------
+
+priv fn date_stream_write_unlocked(pstm: u64, data: [u8]) -> i32 needs {
+    port_guest_mem.GuestMemSys, WinstorageBHost, WinstorageBStateLease
+} {
+    if com_method_hr(pstm, ISTREAM_SLOT_WRITE) is .Err(hr) { return hr }
+    let len = data.len()
+    let buf = wb_priv_alloc_zero_unlocked(len + 4u64)
+    if buf == 0u64 { return E_OUTOFMEMORY }
+    guest_write_bytes_raw(buf, data)
+    let done_va = buf + len
+    let hr = wb_com_call_hr_unlocked(pstm, ISTREAM_SLOT_WRITE, [buf, len, done_va])
+    let done = port_guest_mem.GuestMemSys.rd_u32(done_va).to_u64()
+    wb_priv_free_unlocked(buf)
+    if hr < 0i32 { return hr }
+    if done != len { E_FAIL } else { hr }
+}
+
+priv fn date_persist_save_unlocked(
+    this: u64,
+    pstm: u64,
+) -> WinstorageBUnlockedResult needs { port_guest_mem.GuestMemSys, WinstorageBHost, WinstorageBStateLease } {
+    let .Some(st) = WinstorageBStateLease.take() else { return .StateUnavailable }
+    if st.destroyed {
+        WinstorageBStateLease.put(move st)
+        return .Fallback
+    }
+    let .Some(base) = date_base_from_persist(this) else {
+        WinstorageBStateLease.put(move st)
+        return .Handled(hr_rax(E_POINTER))
+    }
+    let .Some(snap) = st.date_objs.get_cloned(base) else {
+        WinstorageBStateLease.put(move st)
+        return .Handled(hr_rax(E_POINTER))
+    }
+    if snap.refs == 0u32 || !date_pin(mut st, base) {
+        WinstorageBStateLease.put(move st)
+        return .Handled(hr_rax(E_POINTER))
+    }
+    WinstorageBStateLease.put(move st)
+    let u_buf: [u8; 4] = [
+        (snap.unit & 0xFFu32).to_u8()
+        ((snap.unit >> 8u32) & 0xFFu32).to_u8()
+        ((snap.unit >> 16u32) & 0xFFu32).to_u8()
+        ((snap.unit >> 24u32) & 0xFFu32).to_u8()
+    ]
+    let hr = date_stream_write_unlocked(pstm, u_buf)
+    if hr >= 0i32 {
+        let s_buf: [u8; 8] = [
+            (snap.ft_start & 0xFFu64).to_u8()
+            ((snap.ft_start >> 8u64) & 0xFFu64).to_u8()
+            ((snap.ft_start >> 16u64) & 0xFFu64).to_u8()
+            ((snap.ft_start >> 24u64) & 0xFFu64).to_u8()
+            ((snap.ft_start >> 32u64) & 0xFFu64).to_u8()
+            ((snap.ft_start >> 40u64) & 0xFFu64).to_u8()
+            ((snap.ft_start >> 48u64) & 0xFFu64).to_u8()
+            ((snap.ft_start >> 56u64) & 0xFFu64).to_u8()
+        ]
+        hr = date_stream_write_unlocked(pstm, s_buf)
+    }
+    if hr >= 0i32 {
+        let e_buf: [u8; 8] = [
+            (snap.ft_end & 0xFFu64).to_u8()
+            ((snap.ft_end >> 8u64) & 0xFFu64).to_u8()
+            ((snap.ft_end >> 16u64) & 0xFFu64).to_u8()
+            ((snap.ft_end >> 24u64) & 0xFFu64).to_u8()
+            ((snap.ft_end >> 32u64) & 0xFFu64).to_u8()
+            ((snap.ft_end >> 40u64) & 0xFFu64).to_u8()
+            ((snap.ft_end >> 48u64) & 0xFFu64).to_u8()
+            ((snap.ft_end >> 56u64) & 0xFFu64).to_u8()
+        ]
+        hr = date_stream_write_unlocked(pstm, e_buf)
+    }
+    if WinstorageBStateLease.take() is .Some(st2) {
+        if !st2.destroyed { date_unpin(mut st2, base) }
+        WinstorageBStateLease.put(move st2)
+    }
+    .Handled(hr_rax(hr))
+}
+
+// ---------------------------------------------------------------------------
+// 2. CViewSettings `EndBatchChange` (`#42` `zero_files124`)
+// ---------------------------------------------------------------------------
+
+priv fn vs_release_list_unlocked(list: Vec<u64>) needs {
+    port_guest_mem.GuestMemSys, WinstorageBHost, WinstorageBStateLease
+} {
+    for i in 0u64..list.len() { wb_com_release_unlocked(list[i]) }
+}
+
+priv fn vs_unpin_unlocked(base: u64) needs {
+    port_guest_mem.GuestMemSys, WinstorageBHost, WinstorageBStateLease
+} {
+    let .Some(st) = WinstorageBStateLease.take() else { return }
+    if st.destroyed {
+        WinstorageBStateLease.put(move st)
+        return
+    }
+    let .Some(obj) = st.vs_objs.remove(base) else {
+        WinstorageBStateLease.put(move st)
+        return
+    }
+    if obj.pins > 0u32 { obj.pins -= 1u32 }
+    if obj.pins == 0u32 && obj.refs == 0u32 {
+        let to_rel: Vec<u64> = []
+        for i in 0u64..obj.sinks.len() { to_rel.push(obj.sinks[i].sink_va) }
+        if obj.sort_columns_va != 0u64 { to_rel.push(obj.sort_columns_va) }
+        if obj.psf_va != 0u64 { to_rel.push(obj.psf_va) }
+        if obj.site_va != 0u64 { to_rel.push(obj.site_va) }
+        for i in 0u64..obj.deferred_releases.len() { to_rel.push(obj.deferred_releases[i]) }
+        free_com_header(mut st, base)
+        WinstorageBStateLease.put(move st)
+        vs_release_list_unlocked(to_rel)
+        return
+    }
+    let drained: Vec<u64> = []
+    if obj.pins == 0u32 && obj.deferred_releases.len() > 0u64 {
+        drained = move obj.deferred_releases
+        obj.deferred_releases = []
+    }
+    st.vs_objs.insert(base, move obj)
+    WinstorageBStateLease.put(move st)
+    vs_release_list_unlocked(drained)
+}
+
+priv fn vs_end_batch_change_unlocked(
+    this: u64,
+) -> WinstorageBUnlockedResult needs { port_guest_mem.GuestMemSys, WinstorageBHost, WinstorageBStateLease } {
+    let .Some(base) = vs_base_at(this, 1u64) else { return .Handled(hr_rax(E_POINTER)) }
+    let .Some(st) = WinstorageBStateLease.take() else { return .StateUnavailable }
+    if st.destroyed {
+        WinstorageBStateLease.put(move st)
+        return .Fallback
+    }
+    if !vs_pin(mut st, base) {
+        WinstorageBStateLease.put(move st)
+        return .Handled(hr_rax(E_POINTER))
+    }
+    let pending: u32 = 0u32
+    let sinks: Vec<u64> = []
+    if st.vs_objs.remove(base) is .Some(obj) {
+        if obj.batch_depth > 0u32 {
+            obj.batch_depth -= 1u32
+            if obj.batch_depth == 0u32 {
+                pending = obj.pending_change_flags
+                obj.pending_change_flags = 0u32
+                if pending != 0u32 {
+                    for i in 0u64..obj.sinks.len() { sinks.push(obj.sinks[i].sink_va) }
+                }
+            }
+        }
+        st.vs_objs.insert(base, move obj)
+    }
+    WinstorageBStateLease.put(move st)
+    if pending != 0u32 {
+        for i in 0u64..sinks.len() {
+            let s_va = sinks[i]
+            let sc = wb_priv_alloc_zero_unlocked(24u64)
+            let target_raw = 0u64
+            let hr = E_OUTOFMEMORY
+            if sc != 0u64 {
+                guest_write_guid_raw(sc, IID_IVIEW_SETTINGS_EVENT_SINK)
+                hr = wb_com_call_hr_unlocked(s_va, 0u64, [sc, sc + 16u64])
+                target_raw = port_guest_mem.GuestMemSys.rd_u64(sc + 16u64)
+                wb_priv_free_unlocked(sc)
+            }
+            if hr >= 0i32 && target_raw != 0u64 {
+                if com_method_hr(target_raw, 2u64).is_ok() {
+                    if com_method_hr(target_raw, 3u64).is_ok() {
+                        let _ = wb_com_call_hr_unlocked(target_raw, 3u64, [pending.to_u64()])
+                    }
+                    wb_com_release_unlocked(target_raw)
+                }
+            } else {
+                let _ = wb_com_call_hr_unlocked(s_va, 3u64, [pending.to_u64()])
+            }
+        }
+    }
+    vs_unpin_unlocked(base)
+    .Handled(hr_rax(S_OK))
+}
+
+// ---------------------------------------------------------------------------
+// 3. IFilterCondition `Save` & `Release` (`#43` `zero_filter226`)
+// ---------------------------------------------------------------------------
+
+priv fn flt_work_enter_unlocked(max_depth: u64) -> bool needs { WinstorageBStateLease } {
+    let .Some(st) = WinstorageBStateLease.take() else { return false }
+    let ok = flt_work_enter(mut st, max_depth)
+    WinstorageBStateLease.put(move st)
+    ok
+}
+
+priv fn flt_work_leave_unlocked() needs { WinstorageBStateLease } {
+    if WinstorageBStateLease.take() is .Some(st) {
+        flt_work_leave(mut st)
+        WinstorageBStateLease.put(move st)
+    }
+}
+
+priv fn flt_charge_cb_unlocked() -> Result<(), i32> needs { WinstorageBStateLease } {
+    let .Some(st) = WinstorageBStateLease.take() else { return .Err(E_FAIL) }
+    let r = flt_charge_callback(mut st)
+    WinstorageBStateLease.put(move st)
+    r
+}
+
+priv fn flt_call_slot_unlocked(
+    obj_va: u64,
+    slot: u64,
+    a1: u64,
+    a2: u64,
+    a3: u64,
+) -> i32 needs { port_guest_mem.GuestMemSys, WinstorageBHost, WinstorageBStateLease } {
+    if flt_charge_cb_unlocked() is .Err(hr) { return hr }
+    wb_com_call_hr_unlocked(obj_va, slot, [a1, a2, a3])
+}
+
+priv fn flt_release_com_unlocked(obj_va: u64) needs {
+    port_guest_mem.GuestMemSys, WinstorageBHost, WinstorageBStateLease
+} {
+    if obj_va == 0u64 { return }
+    if !flt_work_enter_unlocked(MAX_RELEASE_DEPTH) { return }
+    wb_com_release_unlocked(obj_va)
+    flt_work_leave_unlocked()
+}
+
+priv fn flt_unpin_unlocked(base: u64) needs {
+    port_guest_mem.GuestMemSys, WinstorageBHost, WinstorageBStateLease
+} {
+    let .Some(st) = WinstorageBStateLease.take() else { return }
+    if st.destroyed {
+        WinstorageBStateLease.put(move st)
+        return
+    }
+    let .Some(obj) = st.filter_objs.remove(base) else {
+        WinstorageBStateLease.put(move st)
+        return
+    }
+    if obj.pins > 0u32 { obj.pins -= 1u32 }
+    if obj.refs == 0u32 && obj.pins == 0u32 {
+        let c = obj.condition_va
+        let subs = move obj.subfilters
+        free_com_header(mut st, base)
+        WinstorageBStateLease.put(move st)
+        for i in 0u64..subs.len() { flt_release_com_unlocked(subs[i]) }
+        if c != 0u64 { flt_release_com_unlocked(c) }
+        return
+    }
+    st.filter_objs.insert(base, move obj)
+    WinstorageBStateLease.put(move st)
+}
+
+priv fn flt_release_unlocked(base: u64) -> WinstorageBUnlockedResult needs {
+    port_guest_mem.GuestMemSys, WinstorageBHost, WinstorageBStateLease
+} {
+    let .Some(st) = WinstorageBStateLease.take() else { return .StateUnavailable }
+    if st.destroyed {
+        WinstorageBStateLease.put(move st)
+        return .Fallback
+    }
+    let .Some(obj) = st.filter_objs.remove(base) else {
+        WinstorageBStateLease.put(move st)
+        return .Handled(0u64)
+    }
+    if obj.refs == 0u32 || obj.retired {
+        st.filter_objs.insert(base, move obj)
+        WinstorageBStateLease.put(move st)
+        return .Handled(0u64)
+    }
+    obj.refs -= 1u32
+    let rem = obj.refs
+    if obj.refs == 0u32 {
+        obj.retired = true
+        if obj.pins == 0u32 {
+            let c = obj.condition_va
+            let subs = move obj.subfilters
+            free_com_header(mut st, base)
+            WinstorageBStateLease.put(move st)
+            for i in 0u64..subs.len() { flt_release_com_unlocked(subs[i]) }
+            if c != 0u64 { flt_release_com_unlocked(c) }
+            return .Handled(0u64)
+        }
+    }
+    st.filter_objs.insert(base, move obj)
+    WinstorageBStateLease.put(move st)
+    .Handled(rem.to_u64())
+}
+
+priv fn flt_qi_checked_unlocked(
+    obj_va: u64,
+    iid: Guid,
+    required_slots: [u64],
+) -> Result<u64, i32> needs { port_guest_mem.GuestMemSys, WinstorageBHost, WinstorageBStateLease } {
+    let scratch = wb_priv_alloc_zero_unlocked(24u64)
+    if scratch == 0u64 { return .Err(E_OUTOFMEMORY) }
+    guest_write_guid_raw(scratch, iid)
+    let hr = flt_call_slot_unlocked(obj_va, 0u64, scratch, scratch + 16u64, 0u64)
+    let out = port_guest_mem.GuestMemSys.rd_u64(scratch + 16u64)
+    wb_priv_free_unlocked(scratch)
+    if hr < 0i32 { return .Err(hr) }
+    if out == 0u64 { return .Err(E_FAIL) }
+    if com_method_hr(out, 2u64) is .Err(e) { return .Err(e) }
+    for i in 0u64..required_slots.len() {
+        if com_method_hr(out, required_slots[i]) is .Err(e) {
+            flt_release_com_unlocked(out)
+            return .Err(e)
+        }
+    }
+    .Ok(out)
+}
+
+priv fn flt_stream_write_unlocked(pstm: u64, data: [u8]) -> Result<(), i32> needs {
+    port_guest_mem.GuestMemSys, WinstorageBHost, WinstorageBStateLease
+} {
+    let len = data.len()
+    if len == 0u64 { return .Ok(()) }
+    let buf_sz = if len < STREAM_READ_CHUNK { len } else { STREAM_READ_CHUNK }
+    let scratch = wb_priv_alloc_zero_unlocked(buf_sz + 4u64)
+    if scratch == 0u64 { return .Err(E_OUTOFMEMORY) }
+    let wr_va = scratch + buf_sz
+    let off: u64 = 0u64
+    while off < len {
+        let rem = len - off
+        let want = if rem < buf_sz { rem } else { buf_sz }
+        for i in 0u64..want { port_guest_mem.GuestMemSys.wr_u8(scratch + i, data[off + i]) }
+        port_guest_mem.GuestMemSys.wr_u32(wr_va, 0u32)
+        let hr = flt_call_slot_unlocked(pstm, 4u64, scratch, want, wr_va)
+        let written = port_guest_mem.GuestMemSys.rd_u32(wr_va).to_u64()
+        if hr < 0i32 { wb_priv_free_unlocked(scratch); return .Err(hr) }
+        if written != want { wb_priv_free_unlocked(scratch); return .Err(E_FAIL) }
+        off += written
+    }
+    wb_priv_free_unlocked(scratch)
+    .Ok(())
+}
+
+priv fn flt_stream_size_unlocked(pstm: u64) -> Result<u64, i32> needs {
+    port_guest_mem.GuestMemSys, WinstorageBHost, WinstorageBStateLease
+} {
+    let stat = wb_priv_alloc_zero_unlocked(80u64)
+    if stat == 0u64 { return .Err(E_OUTOFMEMORY) }
+    let hr = flt_call_slot_unlocked(pstm, 12u64, stat, 1u64, 0u64)
+    let cb = port_guest_mem.GuestMemSys.rd_u64(stat + 16u64)
+    wb_priv_free_unlocked(stat)
+    if hr < 0i32 { return .Err(hr) }
+    if cb > MAX_FILTER_STREAM_BYTES { return .Err(E_OUTOFMEMORY) }
+    .Ok(cb)
+}
+
+priv fn flt_stream_read_all_unlocked(pstm: u64) -> Result<Vec<u8>, i32> needs {
+    port_guest_mem.GuestMemSys, WinstorageBHost, WinstorageBStateLease
+} {
+    let cb = flt_stream_size_unlocked(pstm)?
+    let hr_s = flt_call_slot_unlocked(pstm, 5u64, 0u64, 0u64, 0u64)
+    if hr_s < 0i32 { return .Err(hr_s) }
+    if cb > MAX_FILTER_STREAM_BYTES { return .Err(E_OUTOFMEMORY) }
+    let .Some(st) = WinstorageBStateLease.take() else { return .Err(E_FAIL) }
+    let ch = flt_charge_bytes(mut st, cb)
+    WinstorageBStateLease.put(move st)
+    if ch is .Err(hr) { return .Err(hr) }
+    let out: Vec<u8> = Vec.with_capacity(cb)
+    let buf_sz = if cb < STREAM_READ_CHUNK { cb } else { STREAM_READ_CHUNK }
+    let scratch = wb_priv_alloc_zero_unlocked(buf_sz + 4u64)
+    if scratch == 0u64 { return .Err(E_OUTOFMEMORY) }
+    let got_va = scratch + buf_sz
+    while out.len() < cb {
+        let rem = cb - out.len()
+        let want = if rem < buf_sz { rem } else { buf_sz }
+        port_guest_mem.GuestMemSys.wr_u32(got_va, 0u32)
+        let hr = flt_call_slot_unlocked(pstm, 3u64, scratch, want, got_va)
+        if hr < 0i32 { wb_priv_free_unlocked(scratch); return .Err(hr) }
+        let got = port_guest_mem.GuestMemSys.rd_u32(got_va).to_u64()
+        if got == 0u64 || got > want || (got != want && hr == S_FALSE) {
+            wb_priv_free_unlocked(scratch)
+            return .Err(E_FAIL)
+        }
+        for i in 0u64..got { out.push(port_guest_mem.GuestMemSys.rd_u8(scratch + i)) }
+    }
+    wb_priv_free_unlocked(scratch)
+    .Ok(move out)
+}
+
+priv fn flt_create_mem_stream_unlocked(required_slots: [u64]) -> Result<u64, i32> needs {
+    port_guest_mem.GuestMemSys, WinstorageBHost, WinstorageBStateLease
+} {
+    let raw = match WinstorageBHost.sh_create_mem_stream(0u64, 0u32) {
+        .Ok(0u64) => return .Err(E_OUTOFMEMORY)
+        .Ok(s) => s
+        .Err(hr) => return .Err(hr)
+    }
+    if com_method_hr(raw, 2u64) is .Err(e) { return .Err(e) }
+    for i in 0u64..required_slots.len() {
+        if com_method_hr(raw, required_slots[i]) is .Err(e) {
+            flt_release_com_unlocked(raw)
+            return .Err(e)
+        }
+    }
+    .Ok(raw)
+}
+
+priv fn flt_save_cond_unlocked(pstm: u64, cond_va: u64) -> Result<(), i32> needs {
+    port_guest_mem.GuestMemSys, WinstorageBHost, WinstorageBStateLease
+} {
+    let persist = flt_qi_checked_unlocked(cond_va, IID_IPERSIST_STREAM, [0u64, 1u64, 2u64, 3u64, 6u64])?
+    let g_va = wb_priv_alloc_zero_unlocked(GUID_SIZE)
+    if g_va == 0u64 { flt_release_com_unlocked(persist); return .Err(E_OUTOFMEMORY) }
+    let hr_id = flt_call_slot_unlocked(persist, 3u64, g_va, 0u64, 0u64)
+    let clsid = guest_read_guid_raw(g_va)
+    wb_priv_free_unlocked(g_va)
+    if hr_id < 0i32 { flt_release_com_unlocked(persist); return .Err(hr_id) }
+    if !is_known_condition_clsid(clsid) { flt_release_com_unlocked(persist); return .Err(E_INVALIDARG) }
+    let cb = guid_to_bytes(clsid)
+    if flt_stream_write_unlocked(pstm, cb) is .Err(hr) { flt_release_com_unlocked(persist); return .Err(hr) }
+    let hr_save = flt_call_slot_unlocked(persist, 6u64, pstm, TRUE_VAL.cast_unsigned().to_u64(), 0u64)
+    flt_release_com_unlocked(persist)
+    if hr_save < 0i32 { .Err(hr_save) } else { .Ok(()) }
+}
+
+priv fn flt_save_unlocked(
+    this: u64,
+    pstm: u64,
+    f_clear_dirty: i32,
+) -> WinstorageBUnlockedResult needs { port_guest_mem.GuestMemSys, WinstorageBHost, WinstorageBStateLease } {
+    let .Some(st) = WinstorageBStateLease.take() else { return .StateUnavailable }
+    if st.destroyed {
+        WinstorageBStateLease.put(move st)
+        return .Fallback
+    }
+    if !flt_pin(mut st, this) {
+        WinstorageBStateLease.put(move st)
+        return .Handled(hr_rax(E_POINTER))
+    }
+    if pstm == 0u64 {
+        WinstorageBStateLease.put(move st)
+        flt_unpin_unlocked(this)
+        return .Handled(hr_rax(E_POINTER))
+    }
+    if com_method_hr(pstm, 4u64) is .Err(hr) {
+        WinstorageBStateLease.put(move st)
+        flt_unpin_unlocked(this)
+        return .Handled(hr_rax(hr))
+    }
+    if !flt_work_enter(mut st, MAX_CALLBACK_DEPTH) {
+        WinstorageBStateLease.put(move st)
+        flt_unpin_unlocked(this)
+        return .Handled(hr_rax(E_FAIL))
+    }
+    if !flt_charge_object(mut st) {
+        flt_work_leave(mut st)
+        WinstorageBStateLease.put(move st)
+        flt_unpin_unlocked(this)
+        return .Handled(hr_rax(E_FAIL))
+    }
+    let snap: Result<(Vec<u16>, Option<Vec<u16>>, PropertyKey, u32, u64, Vec<u64>), i32> = match st.filter_objs.get_view(this) {
+        .Some(o) => match o.name {
+            .Some(u) => if o.condition_va == 0u64 {
+                .Err(E_UNEXPECTED)
+            } else {
+                let inf: Option<Vec<u16>> = match o.in_folder { .Some(v) => .Some(v.clone()), .None => .None }
+                .Ok((u.clone(), move inf, o.pkey, o.flags, o.condition_va, o.subfilters.clone()))
+            }
+            .None => .Err(E_UNEXPECTED)
+        }
+        .None => .Err(E_POINTER)
+    }
+    WinstorageBStateLease.put(move st)
+    let (name, in_folder, pkey, flags, cond_va, subs) = match snap {
+        .Ok(v) => move v
+        .Err(hr) => {
+            flt_work_leave_unlocked()
+            flt_unpin_unlocked(this)
+            return .Handled(hr_rax(hr))
+        }
+    }
+    let hr = flt_save_body_unlocked(pstm, f_clear_dirty, name, in_folder, pkey, flags, cond_va, subs)
+    flt_work_leave_unlocked()
+    flt_unpin_unlocked(this)
+    .Handled(hr_rax(hr))
+}
+
+priv fn flt_save_body_unlocked(
+    pstm: u64,
+    f_clear_dirty: i32,
+    name: Vec<u16>,
+    in_folder: Option<Vec<u16>>,
+    pkey: PropertyKey,
+    flags: u32,
+    cond_va: u64,
+    subs: Vec<u64>,
+) -> i32 needs { port_guest_mem.GuestMemSys, WinstorageBHost, WinstorageBStateLease } {
+    let cond_stm = match flt_create_mem_stream_unlocked([0u64, 1u64, 2u64, 3u64, 4u64, 5u64, 12u64]) {
+        .Ok(s) => s
+        .Err(hr) => return hr
+    }
+    if flt_save_cond_unlocked(cond_stm, cond_va) is .Err(hr) {
+        flt_release_com_unlocked(cond_stm)
+        return hr
+    }
+    let cond_bytes = match flt_stream_read_all_unlocked(cond_stm) {
+        .Ok(b) => move b
+        .Err(hr) => { flt_release_com_unlocked(cond_stm); return hr }
+    }
+    flt_release_com_unlocked(cond_stm)
+    let filters_bytes: Option<Vec<u8>> = if subs.len() > 0u64 {
+        let fstm = match flt_create_mem_stream_unlocked([0u64, 1u64, 2u64, 3u64, 4u64, 5u64, 12u64]) {
+            .Ok(s) => s
+            .Err(hr) => return hr
+        }
+        let cnt = subs.len().to_u32()
+        let cnt_b: [u8; 4] = [
+            (cnt & 0xFFu32).to_u8()
+            ((cnt >> 8u32) & 0xFFu32).to_u8()
+            ((cnt >> 16u32) & 0xFFu32).to_u8()
+            ((cnt >> 24u32) & 0xFFu32).to_u8()
+        ]
+        if flt_stream_write_unlocked(fstm, cnt_b) is .Err(hr) {
+            flt_release_com_unlocked(fstm)
+            return hr
+        }
+        for i in 0u64..subs.len() {
+            let sub_p = match flt_qi_checked_unlocked(subs[i], IID_IPERSIST_STREAM, [0u64, 1u64, 2u64, 6u64]) {
+                .Ok(p) => p
+                .Err(hr) => { flt_release_com_unlocked(fstm); return hr }
+            }
+            let charge_ok = if WinstorageBStateLease.take() is .Some(st) {
+                let ok = st.filter_objs.contains(sub_p) || flt_charge_object(mut st)
+                WinstorageBStateLease.put(move st)
+                ok
+            } else {
+                false
+            }
+            if !charge_ok {
+                flt_release_com_unlocked(sub_p)
+                flt_release_com_unlocked(fstm)
+                return E_FAIL
+            }
+            let hr_s = flt_call_slot_unlocked(sub_p, 6u64, fstm, f_clear_dirty.cast_unsigned().to_u64(), 0u64)
+            flt_release_com_unlocked(sub_p)
+            if hr_s < 0i32 { flt_release_com_unlocked(fstm); return hr_s }
+            if flt_stream_size_unlocked(fstm) is .Err(hr) { flt_release_com_unlocked(fstm); return hr }
+        }
+        let fb = match flt_stream_read_all_unlocked(fstm) {
+            .Ok(b) => move b
+            .Err(hr) => { flt_release_com_unlocked(fstm); return hr }
+        }
+        flt_release_com_unlocked(fstm)
+        .Some(move fb)
+    } else {
+        .None
+    }
+    let .Some(st_enc) = WinstorageBStateLease.take() else { return E_FAIL }
+    let pkt_res = encode_filter_property_store(
+        mut st_enc, name.view_of(), in_folder, pkey, flags, cond_bytes.view_of(), filters_bytes,
+    )
+    WinstorageBStateLease.put(move st_enc)
+    let packet = match pkt_res { .Ok(p) => move p, .Err(hr) => return hr }
+    let plen = packet.len().to_u32()
+    let prefix: [u8; 4] = [
+        (plen & 0xFFu32).to_u8()
+        ((plen >> 8u32) & 0xFFu32).to_u8()
+        ((plen >> 16u32) & 0xFFu32).to_u8()
+        ((plen >> 24u32) & 0xFFu32).to_u8()
+    ]
+    if flt_stream_write_unlocked(pstm, prefix) is .Err(hr) { return hr }
+    if flt_stream_write_unlocked(pstm, packet.view_of()) is .Err(hr) { return hr }
+    S_OK
+}
+
+/// Dispatch re-entrancy-prone `win32_winstorage_b` COM slots without holding
+/// the `WinstorageBState` slot lease across guest callbacks.
+pub fn try_dispatch_unlocked(
+    va: u64,
+    a: Win64Args,
+) -> WinstorageBUnlockedResult needs { port_guest_mem.GuestMemSys, WinstorageBHost, WinstorageBStateLease } {
+    if !is_com_vtable_va(va) { return .Fallback }
+    let slot = (va - COM_VTABLE_BASE) / DISPATCH_STRIDE
+    match slot {
+        x if x == SLOT_DATE_PERSIST_SAVE => date_persist_save_unlocked(a.rcx, a.rdx)
+        x if x == SLOT_FLT_RELEASE => flt_release_unlocked(a.rcx)
+        x if x == SLOT_FLT_SAVE => flt_save_unlocked(a.rcx, a.rdx, a.i32(2u64))
+        x if x == SLOT_VS_END_BATCH_CHANGE => vs_end_batch_change_unlocked(a.rcx)
+        _ => .Fallback
+    }
+}

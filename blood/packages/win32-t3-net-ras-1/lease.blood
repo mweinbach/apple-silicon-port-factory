@@ -1,0 +1,166 @@
+// SPDX-License-Identifier: LGPL-2.1-or-later
+// Derived from crates/win32-rt/src/misc/{nddeapi,npptools,nsi,qmgr,srvsvc,traffic,websocket}.rs
+// and crates/win32-rt/src/misc/nsi/*.rs (Wine 11.23 / 12.0-rc2; Copyright 2006 Benjamin Arai
+// (Google), 2007-2008 Google (Roy Shea, Dan Hipschman), 2009 Austin English, 2021 Huw Davies,
+// 2022 Dmitry Timoshkov, 2023 Vijay Kiran Kamuju, and the Wine project authors).
+// See THIRD_PARTY_NOTICES.md and LICENSE-LGPL-2.1.
+
+/// Ownership-transfer lease service and unlocked re-entrant dispatchers for
+/// `win32_t3_net_ras_1` (slot `0xA4`), enabling `NsiRegisterChangeNotification*`
+/// initial callbacks to re-enter `NsiDeregisterChangeNotification*` without
+/// `BUSY re-entrant` collisions (`#48` `zero_change137`).
+namespace win32_t3_net_ras_1
+
+/// Ownership-transfer lease over `Win32T3NetRas1State` (matches
+/// `gen_win32_shards.py` `"lease_service": true` contract).
+pub service Win32T3NetRas1StateLease {
+    fn take() -> Option<Win32T3NetRas1State>
+    fn put(move st: Win32T3NetRas1State)
+}
+
+/// Outcome of `try_dispatch_unlocked`.
+@derive(Copy)
+pub enum NetRas1UnlockedResult {
+    Handled(u64)
+    StateUnavailable
+    Fallback
+}
+
+priv fn nsi_register_unlocked_impl(
+    params_va: u64,
+    mod_h: u32,
+    mod_va: u64,
+    table: u32,
+    callback: u64,
+    init_notif: u8,
+    caller_ctx: u64,
+    comp_scope: u32,
+    comp_id: u32,
+    flags: u32,
+    out_handle_va: u64,
+) -> NetRas1UnlockedResult needs { port_guest_mem.GuestMemSys, NetRas1Host, Win32T3NetRas1StateLease } {
+    if out_handle_va == 0u64 { return .Handled(ret_u32(ERROR_INVALID_PARAMETER)) }
+    if !accessible_bytes(out_handle_va, 8u64, true) { return .Handled(ret_u32(ERROR_NOACCESS)) }
+    if params_va != 0u64 && spans_overlap(out_handle_va, 8u64, params_va, NSI_REG_EX_SIZE) {
+        return .Handled(ret_u32(ERROR_INVALID_PARAMETER))
+    }
+    if mod_va != 0u64 && spans_overlap(out_handle_va, 8u64, mod_va, NPI_MODULE_ID_SIZE) {
+        return .Handled(ret_u32(ERROR_INVALID_PARAMETER))
+    }
+    wr_u64(out_handle_va, 0u64)
+    if callback == 0u64 || flags != 0u32 { return .Handled(ret_u32(ERROR_INVALID_PARAMETER)) }
+    if !NetRas1Host.is_valid_callback(callback) { return .Handled(ret_u32(ERROR_NOACCESS)) }
+    let module = match chg_resolve_module_table(mod_h, mod_va, table) {
+        .Ok(m) => m
+        .Err(e) => return .Handled(ret_u32(e))
+    }
+    let (norm_scope, norm_id) = match normalize_compartment(comp_scope, comp_id) {
+        .Ok(p) => p
+        .Err(e) => return .Handled(ret_u32(e))
+    }
+    let .Some(st) = Win32T3NetRas1StateLease.take() else { return .StateUnavailable }
+    if st.destroyed {
+        Win32T3NetRas1StateLease.put(move st)
+        return .Handled(ret_u32(ERROR_NO_SYSTEM_RESOURCES))
+    }
+    if nsi_sec_check_read(mut st, module, table) is .Err(e) {
+        Win32T3NetRas1StateLease.put(move st)
+        return .Handled(ret_u32(e))
+    }
+    let want_initial = init_notif != 0u8
+    let prev_depth = st.nsi_chg_dispatch_depth
+    if want_initial && prev_depth >= MAX_REENTRY_DEPTH {
+        Win32T3NetRas1StateLease.put(move st)
+        return .Handled(ret_u32(ERROR_NO_SYSTEM_RESOURCES))
+    }
+    if st.nsi_chg_active.len() + st.nsi_chg_deregistering.len() >= MAX_CHANGE_REGISTRATIONS {
+        Win32T3NetRas1StateLease.put(move st)
+        return .Handled(ret_u32(ERROR_NO_SYSTEM_RESOURCES))
+    }
+    let handle = st.nsi_chg_next_handle
+    let .Some(next_h) = checked_add32(handle, HANDLE_STEP) else {
+        Win32T3NetRas1StateLease.put(move st)
+        return .Handled(ret_u32(ERROR_NO_SYSTEM_RESOURCES))
+    }
+    st.nsi_chg_next_handle = next_h
+    let tid = effective_tid()
+    let tids: Vec<u32> = []
+    if want_initial { tids.push(tid) }
+    st.nsi_chg_active.insert(
+        handle,
+        NsiChangeSub {
+            module
+            table
+            callback
+            caller_context: caller_ctx
+            compartment_scope: norm_scope
+            compartment_id: norm_id
+            in_flight: if want_initial { 1u32 } else { 0u32 }
+            invoking_threads: move tids
+        },
+    )
+    wr_u64(out_handle_va, handle.to_u64())
+    if !want_initial {
+        Win32T3NetRas1StateLease.put(move st)
+        return .Handled(ret_u32(ERROR_SUCCESS))
+    }
+    st.nsi_chg_dispatch_depth = prev_depth + 1u32
+    let scratch = if NetRas1Host.is_valid_callback(callback) {
+        state_heap_alloc(mut st, CALLBACK_SCRATCH_BYTES, true)
+    } else {
+        0u64
+    }
+    Win32T3NetRas1StateLease.put(move st)
+
+    if scratch != 0u64 {
+        let key_desc_va = scratch + 80u64
+        let param_desc_va = scratch + 160u64
+        let _ = NetRas1Host.call_guest(
+            callback,
+            [caller_ctx, key_desc_va, param_desc_va, NSI_INITIAL_NOTIFICATION.to_u64()],
+        )
+    }
+    if Win32T3NetRas1StateLease.take() is .Some(st2) {
+        if scratch != 0u64 { state_heap_free(mut st2, scratch) }
+        st2.nsi_chg_dispatch_depth = prev_depth
+        chg_release_in_flight(mut st2, handle, tid)
+        Win32T3NetRas1StateLease.put(move st2)
+    }
+    .Handled(ret_u32(ERROR_SUCCESS))
+}
+
+/// Dispatch `NsiRegisterChangeNotification` (`104`) and
+/// `NsiRegisterChangeNotificationEx` (`105`) unlocked via `Win32T3NetRas1StateLease`.
+pub fn try_dispatch_unlocked(va: u64, a: Win64Args) -> NetRas1UnlockedResult needs {
+    port_guest_mem.GuestMemSys, NetRas1Host, Win32T3NetRas1StateLease
+} {
+    let base = DISPATCH_BASE
+    let stride = DISPATCH_STRIDE
+    if va < base || stride == 0u64 || ((va - base) % stride) != 0u64 { return .Fallback }
+    let id = (va - base) / stride
+    if id == 104u64 {
+        return nsi_register_unlocked_impl(
+            0u64, 0u32, a.rcx, low_u32(a.rdx), a.r8, low_u8(a.r9), a.arg(4u64),
+            NSI_COMPARTMENT_SCOPE_UNSPECIFIED, NSI_COMPARTMENT_ID_UNSPECIFIED, 0u32, a.arg(5u64),
+        )
+    }
+    if id == 105u64 {
+        let params_va = a.rcx
+        if params_va == 0u64 { return .Handled(ret_u32(ERROR_INVALID_PARAMETER)) }
+        if !accessible_bytes(params_va, NSI_REG_EX_SIZE, false) { return .Handled(ret_u32(ERROR_NOACCESS)) }
+        return nsi_register_unlocked_impl(
+            params_va,
+            rd_u32(params_va),
+            rd_u64(params_va + 0x08u64),
+            rd_u32(params_va + 0x10u64),
+            rd_u64(params_va + 0x18u64),
+            rd_u8(params_va + 0x20u64),
+            rd_u64(params_va + 0x28u64),
+            rd_u32(params_va + 0x30u64),
+            rd_u32(params_va + 0x34u64),
+            rd_u32(params_va + 0x38u64),
+            rd_u64(params_va + 0x40u64),
+        )
+    }
+    .Fallback
+}

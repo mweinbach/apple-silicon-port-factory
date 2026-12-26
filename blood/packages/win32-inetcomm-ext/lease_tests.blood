@@ -1,0 +1,74 @@
+// SPDX-License-Identifier: LGPL-2.1-or-later
+// Ported from crates/win32-rt/src/misc/inetcomm/mime115.rs (Wine 12.0-rc2;
+// Copyright the Wine project authors). See THIRD_PARTY_NOTICES.md and LICENSE-LGPL-2.1.
+
+/// Focused unit tests for `InetcommExtStateLease` and `try_dispatch_unlocked`.
+namespace win32_inetcomm_ext
+
+priv fn lt_release_slot(move s: std.sync.Shared<std.sync.Mutex<Vec<InetcommExtState>>>) {
+    std.sync.Shared.release_mutex(move s)
+}
+
+priv layer TestInetcommLease(
+    move slot: std.sync.Shared<std.sync.Mutex<Vec<InetcommExtState>>>,
+): InetcommExtStateLease {
+    defer lt_release_slot(move slot)
+
+    fn take() -> Option<InetcommExtState> {
+        slot.with { m => m.with { mut v => (try v.pop()).ok() } }
+    }
+
+    fn put(move st: InetcommExtState) {
+        let staged = std.sync.Mutex.new<Vec<InetcommExtState>>([move st])
+        slot.with { m =>
+            m.with { mut v =>
+                if staged.with({ mut s => (try s.pop()).ok() }) is .Some(item) {
+                    v.push(move item)
+                }
+            }
+        }
+        let _ = std.sync.Mutex.into_inner(move staged)
+    }
+}
+
+test "inetcomm_ext_lease_fallback_unavailable_and_null_args" {
+    provide { port_guest_mem.GuestMemSys, InetcommExtHost.Unavailable } {
+        let slot = std.sync.Shared.new(std.sync.Mutex.new<Vec<InetcommExtState>>([]))
+        let z = Win64Args.from_regs(0u64, 0u64, 0u64, 0u64, 0u64)
+        let bg_va = DISPATCH_BASE + 15u64 * DISPATCH_STRIDE
+        provide { TestInetcommLease(slot.share()) } {
+            assert try_dispatch_unlocked(DISPATCH_BASE, z) is .Fallback
+            assert try_dispatch_unlocked(bg_va, Win64Args.from_regs(0x20000u64, 0x20010u64, 0u64, 0u64, 0u64)) is .StateUnavailable
+            assert try_dispatch_unlocked(bg_va, z) is .Handled(_)
+        }
+        let st = InetcommExtState.new()
+        let obj = heap_alloc_raw(mut st, 32u64)
+        let vtbl = obj + 16u64
+        let .Some(doc_qi) = vtable_slot_va(6u32, 0u32) else {
+            st.destroy()
+            std.sync.Shared.release_mutex(move slot)
+            assert false
+            return
+        }
+        assert is_dispatch_va(doc_qi)
+        let _ = guest_wr_u64(vtbl, doc_qi)
+        let _ = guest_wr_u64(obj, vtbl)
+        // Forged own-vtable object must be rejected cleanly without trapping or hanging.
+        assert call_com_slot(mut st, obj, 0u32, 0u64, 0u64, 0u64, 0u64, 0u64) == E_INVALIDARG
+        provide { TestInetcommLease(slot.share()) } {
+            InetcommExtStateLease.put(move st)
+            assert try_dispatch_unlocked(bg_va, Win64Args.from_regs(obj, 0x100u64, 0u64, 0u64, 0u64)) is .Handled(_)
+            let .Some(back) = InetcommExtStateLease.take() else {
+                assert false
+                return
+            }
+            back.destroy()
+            InetcommExtStateLease.put(move back)
+            assert try_dispatch_unlocked(bg_va, Win64Args.from_regs(obj, 0x100u64, 0u64, 0u64, 0u64)) is .Fallback
+        }
+        if slot.with({ m => m.with({ mut v => (try v.pop()).ok() }) }) is .Some(rem) {
+            rem.destroy()
+        }
+        std.sync.Shared.release_mutex(move slot)
+    }
+}
