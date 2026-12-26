@@ -248,4 +248,30 @@ int32_t aspf_mvk_capture_and_present(
     uint64_t out_cap,
     int32_t *out_present_rc);
 
+/* Sealed Vulkan package driver verification and pre-dlopen env pinning. */
+int32_t aspf_mvk_symbol_path(
+    uint64_t raw_handle,
+    const uint8_t *sym_bytes,
+    uint64_t sym_len,
+    uint8_t *out_path,
+    uint64_t out_cap,
+    uint64_t *out_len);
+
+/* Returns 0 on success (*out_present 0/1, *out_version), -2 if portSealedUtilitiesMVK1
+ * resolves outside the same loaded dylib image, -1 on invalid handle. */
+int32_t aspf_mvk_query_sealed_utilities_v1(
+    uint64_t raw_handle,
+    uint32_t *out_present,
+    uint32_t *out_version);
+
+int32_t aspf_mvk_setenv(
+    const uint8_t *name_bytes,
+    uint64_t name_len,
+    const uint8_t *val_bytes,
+    uint64_t val_len);
+
+int32_t aspf_mvk_unsetenv(
+    const uint8_t *name_bytes,
+    uint64_t name_len);
+
 #endif /* ASPF_MOLTENVK_BRIDGE_H */

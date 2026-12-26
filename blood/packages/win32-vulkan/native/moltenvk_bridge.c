@@ -11,6 +11,7 @@
 #include "moltenvk_bridge.h"
 
 #include <dlfcn.h>
+#include <limits.h>
 #include <pthread.h>
 #include <stdbool.h>
 #include <stddef.h>
@@ -1279,4 +1280,125 @@ cleanup:
     inline_arena_free(&arena);
     free(infos);
     return rc;
+}
+
+int32_t aspf_mvk_symbol_path(
+    uint64_t raw_handle,
+    const uint8_t *sym_bytes,
+    uint64_t sym_len,
+    uint8_t *out_path,
+    uint64_t out_cap,
+    uint64_t *out_len) {
+    if (out_len != NULL) {
+        *out_len = 0u;
+    }
+    char cname[ASPF_MVK_MAX_SYM];
+    uint32_t idx = 0u;
+    uint32_t gen = 0u;
+    if (out_path == NULL || out_cap == 0u
+        || !decode_handle(raw_handle, &idx, &gen)
+        || !copy_cstr(sym_bytes, sym_len, cname, sizeof(cname))) {
+        return -1;
+    }
+    void *sym = NULL;
+    pthread_mutex_lock(&g_mvk_mu);
+    if (g_mvk_slots[idx].live && g_mvk_slots[idx].generation == gen) {
+        if (strcmp(cname, "vkGetInstanceProcAddr") == 0) {
+            aspf_vk_gipa_t gipa = g_mvk_slots[idx].gipa;
+            memcpy(&sym, &gipa, sizeof(sym));
+        } else {
+            sym = dlsym(g_mvk_slots[idx].dl_handle, cname);
+        }
+    }
+    pthread_mutex_unlock(&g_mvk_mu);
+    if (sym == NULL) {
+        return -1;
+    }
+    Dl_info info;
+    memset(&info, 0, sizeof(info));
+    if (dladdr(sym, &info) == 0 || info.dli_fname == NULL || info.dli_fname[0] == '\0') {
+        return -1;
+    }
+    char resolved[PATH_MAX];
+    const char *src = realpath(info.dli_fname, resolved);
+    if (src == NULL) {
+        return -1;
+    }
+    size_t n = strlen(src);
+    if ((uint64_t)n > out_cap) {
+        return -1;
+    }
+    memcpy(out_path, src, n);
+    if (out_len != NULL) {
+        *out_len = (uint64_t)n;
+    }
+    return 0;
+}
+
+int32_t aspf_mvk_query_sealed_utilities_v1(
+    uint64_t raw_handle,
+    uint32_t *out_present,
+    uint32_t *out_version) {
+    if (out_present != NULL) { *out_present = 0u; }
+    if (out_version != NULL) { *out_version = 0u; }
+    uint32_t idx = 0u;
+    uint32_t gen = 0u;
+    if (!decode_handle(raw_handle, &idx, &gen)) {
+        return -1;
+    }
+    void *sym = NULL;
+    void *gipa_ptr = NULL;
+    bool live = false;
+    pthread_mutex_lock(&g_mvk_mu);
+    if (g_mvk_slots[idx].live && g_mvk_slots[idx].generation == gen) {
+        live = true;
+        aspf_vk_gipa_t gipa = g_mvk_slots[idx].gipa;
+        memcpy(&gipa_ptr, &gipa, sizeof(gipa_ptr));
+        sym = dlsym(g_mvk_slots[idx].dl_handle, "portSealedUtilitiesMVK1");
+    }
+    pthread_mutex_unlock(&g_mvk_mu);
+    if (!live || gipa_ptr == NULL) {
+        return -1;
+    }
+    if (sym == NULL) {
+        return 0;
+    }
+    if (aspf_mvk_same_image((uint64_t)(uintptr_t)sym, (uint64_t)(uintptr_t)gipa_ptr) == 0) {
+        return -2;
+    }
+    typedef uint32_t (*pfn_ver_t)(void);
+    pfn_ver_t f = NULL;
+    memcpy(&f, &sym, sizeof(f));
+    uint32_t ver = f();
+    if (out_present != NULL) { *out_present = 1u; }
+    if (out_version != NULL) { *out_version = ver; }
+    return 0;
+}
+
+int32_t aspf_mvk_setenv(
+    const uint8_t *name_bytes,
+    uint64_t name_len,
+    const uint8_t *val_bytes,
+    uint64_t val_len) {
+    char cname[ASPF_MVK_MAX_SYM];
+    if (!copy_cstr(name_bytes, name_len, cname, sizeof(cname)) || strchr(cname, '=') != NULL) {
+        return -1;
+    }
+    char cval[ASPF_MVK_MAX_PATH];
+    if (val_len == 0u) {
+        cval[0] = '\0';
+    } else if (!copy_cstr(val_bytes, val_len, cval, sizeof(cval))) {
+        return -1;
+    }
+    return setenv(cname, cval, 1) == 0 ? 0 : -1;
+}
+
+int32_t aspf_mvk_unsetenv(
+    const uint8_t *name_bytes,
+    uint64_t name_len) {
+    char cname[ASPF_MVK_MAX_SYM];
+    if (!copy_cstr(name_bytes, name_len, cname, sizeof(cname)) || strchr(cname, '=') != NULL) {
+        return -1;
+    }
+    return unsetenv(cname) == 0 ? 0 : -1;
 }

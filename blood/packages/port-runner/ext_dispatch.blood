@@ -3978,7 +3978,14 @@ priv fn dispatch_ext_vulkan(
         .Init => {
             let vk_env = with_meta(h) { mut m => m.vulkan_env.clone() }
             match (provide { SteamSnapshotEnv(move vk_env) } { (try win32_vulkan.VulkanBridgeState.from_env()) }) {
-                .Ok(s) => move s
+                .Ok(s) => {
+                    if verify_active_vulkan_backend_pinned(s) is .Err(reason) {
+                        s.destroy_with_mvk()
+                        std.sync.Shared.with(ext.inner) { ex_h => release_lazy_uninit(ex_h.vulkan) }
+                        return .Stop(.Fault { exit_code: EXIT_ERROR, reason: move reason })
+                    }
+                    move s
+                }
                 .Err(e) => {
                     std.sync.Shared.with(ext.inner) { ex_h => release_lazy_uninit(ex_h.vulkan) }
                     return .Stop(.Fault { exit_code: EXIT_FAULT, reason: "vulkan backend init failed: ${std.text.show(e)}" })

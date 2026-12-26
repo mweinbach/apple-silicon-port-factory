@@ -1,0 +1,252 @@
+// SPDX-License-Identifier: MIT OR Apache-2.0
+/// Unit tests for sealed Vulkan shader-kit verification, CLI flag validation,
+/// input-path overlap guards, sealed-bundle extra-file rejection, and
+/// `FactoryVulkanStoreFs` `port-vulkan-package-v1` checks.
+namespace port_factory
+
+priv fn vkpt_sha256_str(s: str) -> str {
+    let raw: [u8] = s
+    win32_vulkan.mvk_sha256_hex(raw)
+}
+
+priv fn vkpt_write_exec(path: str, body: str) needs { std.sys.Fs, std.sys.Process, std.r#test.Asserts } fails { std.sys.IoError, CmdError } {
+    write_txt(path, body)?
+    let st = run_tool_status("/bin/chmod", ["0755", path.clone()])?
+    std.r#test.assert_msg(output_exit_code(st) == 0i32, "chmod 0755 failed: ${st.stderr}")
+}
+
+priv fn vkpt_symlink(target: str, link: str) needs { std.sys.Process, std.r#test.Asserts } fails { CmdError } {
+    let st = run_tool_status("/bin/ln", ["-s", target.clone(), link.clone()])?
+    std.r#test.assert_msg(output_exit_code(st) == 0i32, "ln -s failed: ${st.stderr}")
+}
+
+test "parse_shader_kit_sums accepts canonical lines and rejects malformed or duplicate entries" {
+    let h1 = vkpt_sha256_str("factory")
+    let h2 = vkpt_sha256_str("driver")
+    let ok = try parse_shader_kit_sums("$h1  port-factory\n$h2  moltenvk/sealed/libMoltenVK.dylib\n")
+    assert ok is .Ok(m) && m.len() == 2u64
+        && m.get_view("port-factory") == .Some(h1)
+        && m.get_view("moltenvk/sealed/libMoltenVK.dylib") == .Some(h2)
+
+    // Uppercase hex is normalized to lowercase, CRLF tolerated.
+    let upper = "0123456789ABCDEF0123456789ABCDEF0123456789ABCDEF0123456789ABCDEF"
+    let lower = "0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef"
+    let ok_cr = try parse_shader_kit_sums("$upper  port-runner\r\n")
+    assert ok_cr is .Ok(m2) && m2.get_view("port-runner") == .Some(lower)
+
+    let bad_inputs: [str] = [
+        "$h1 port-factory\n",
+        "deadbeef  port-factory\n",
+        "${h1}0  port-factory\n",
+        "$h1  /abs/path\n",
+        "$h1  ./port-factory\n",
+        "$h1  ../port-factory\n",
+        "$h1  a/../b\n",
+        "$h1  a//b\n",
+        "$h1  bad space\n",
+        "$h1  \n",
+        "$h1  port-factory\n$h2  port-factory\n",
+        "$h1  port-factory\n$h2  Port-Factory\n",
+    ]
+    for bad in bad_inputs {
+        let r = try parse_shader_kit_sums(bad)
+        std.r#test.assert_msg(r.is_err(), "expected rejection for: $bad")
+    }
+}
+
+test "shader_kit verifies private copies, rejects tamper, symlink alias, exe and notice mismatch" {
+    provide { std.sys.SystemFs, std.sys.SystemEnv, std.sys.SystemProcess } {
+        let tmp = std.r#test.TempDir.with_prefix("pf_vk_kit_")?
+        let root = tmp.path().clone()
+        defer std.r#test.TempDir.close_quiet(move tmp)
+
+        let kit_dir = std.path.join(root, "kit")
+        let factory_body = "#!/bin/sh\necho factory\n"
+        let runner_body = "#!/bin/sh\necho runner\n"
+        let drv_body = "sealed-driver-bytes"
+        let drv_sha = vkpt_sha256_str(drv_body)
+        let notices_body = "MoltenVK Apache-2.0\n$DRIVER_SHA256_NOTICE_PREFIX$drv_sha\n"
+        let other_body = "unpaired-notice\n"
+
+        let factory_p = std.path.join(kit_dir, "port-factory")
+        let runner_p = std.path.join(kit_dir, "port-runner")
+        let sealed_drv = std.path.join(kit_dir, "moltenvk/sealed/libMoltenVK.dylib")
+        let sealed_not = std.path.join(kit_dir, "moltenvk/sealed/MoltenVK-notices.txt")
+        let other_not = std.path.join(kit_dir, "moltenvk/sealed/other.txt")
+        let extra_tool = std.path.join(kit_dir, "uninventoried-tool")
+
+        vkpt_write_exec(factory_p, factory_body)?
+        vkpt_write_exec(runner_p, runner_body)?
+        write_txt(sealed_drv, drv_body)?
+        write_txt(sealed_not, notices_body)?
+        write_txt(other_not, other_body)?
+        vkpt_write_exec(extra_tool, "#!/bin/sh\n")?
+
+        let sums = std.text.join([
+            "${vkpt_sha256_str(factory_body)}  port-factory",
+            "${vkpt_sha256_str(runner_body)}  port-runner",
+            "$drv_sha  moltenvk/sealed/libMoltenVK.dylib",
+            "${vkpt_sha256_str(notices_body)}  moltenvk/sealed/MoltenVK-notices.txt",
+            "${vkpt_sha256_str(other_body)}  moltenvk/sealed/other.txt",
+        ], "\n")
+        sums.push("\n")
+        write_txt(std.path.join(kit_dir, "SHA256SUMS"), sums)?
+
+        // Mismatched executing port-factory is rejected.
+        let wrong_exe = std.path.join(root, "wrong-factory")
+        vkpt_write_exec(wrong_exe, "#!/bin/sh\necho wrong\n")?
+        assert (try shader_kit_open_with_exe(kit_dir, wrong_exe)).is_err()
+
+        // Valid kit opens with matching executing binary.
+        let kit = shader_kit_open_with_exe(kit_dir, factory_p)?
+        defer remove_tree_best_effort(kit.work)
+
+        // Private verified copy stays distinct from kit root and survives source mutation.
+        let runner_copy = shader_kit_copy_verified(kit, "port-runner", true)?
+        assert runner_copy != runner_p
+        assert std.sys.Fs.read_text(runner_copy)? == runner_body
+
+        // Uninventoried tool rejected.
+        assert (try shader_kit_copy_verified(kit, "uninventoried-tool", true)).is_err()
+
+        // Paired sealed driver + notices accepted and copied privately.
+        let (dc, nc) = shader_kit_prepare_vulkan(kit, sealed_drv, sealed_not)?
+        assert dc != sealed_drv && nc != sealed_not
+        assert std.sys.Fs.read_text(dc)? == drv_body
+        assert std.sys.Fs.read_text(nc)? == notices_body
+
+        // Unpaired notice file inside kit rejected.
+        assert (try shader_kit_prepare_vulkan(kit, sealed_drv, other_not)).is_err()
+
+        // Symlink alias `moltenvk/capture -> sealed` rejected.
+        vkpt_symlink("sealed", std.path.join(kit_dir, "moltenvk/capture"))?
+        assert (try shader_kit_prepare_vulkan(
+            kit,
+            std.path.join(kit_dir, "moltenvk/capture/libMoltenVK.dylib"),
+            std.path.join(kit_dir, "moltenvk/capture/MoltenVK-notices.txt"),
+        )).is_err()
+
+        // Tampering runner or notices is rejected.
+        write_txt(runner_p, "tampered-runner")?
+        assert (try shader_kit_copy_verified(kit, "port-runner", true)).is_err()
+
+        write_txt(sealed_not, "tampered-notice\n$DRIVER_SHA256_NOTICE_PREFIX$drv_sha\n")?
+        assert (try shader_kit_prepare_vulkan(kit, sealed_drv, sealed_not)).is_err()
+
+        // Kit whose notices carry a wrong driver SHA-256 (even if matching SHA256SUMS) is rejected.
+        let bad_kit_dir = std.path.join(root, "bad_kit")
+        let bf = std.path.join(bad_kit_dir, "port-factory")
+        let bd = std.path.join(bad_kit_dir, "moltenvk/sealed/libMoltenVK.dylib")
+        let bn = std.path.join(bad_kit_dir, "moltenvk/sealed/MoltenVK-notices.txt")
+        let bad_not = "MoltenVK\n${DRIVER_SHA256_NOTICE_PREFIX}0000000000000000000000000000000000000000000000000000000000000000\n"
+        vkpt_write_exec(bf, factory_body)?
+        write_txt(bd, drv_body)?
+        write_txt(bn, bad_not)?
+        let bad_sums = std.text.join([
+            "${vkpt_sha256_str(factory_body)}  port-factory",
+            "$drv_sha  moltenvk/sealed/libMoltenVK.dylib",
+            "${vkpt_sha256_str(bad_not)}  moltenvk/sealed/MoltenVK-notices.txt",
+        ], "\n")
+        bad_sums.push("\n")
+        write_txt(std.path.join(bad_kit_dir, "SHA256SUMS"), bad_sums)?
+        let bad_kit = shader_kit_open_with_exe(bad_kit_dir, bf)?
+        defer remove_tree_best_effort(bad_kit.work)
+        assert (try shader_kit_prepare_vulkan(bad_kit, bd, bn)).is_err()
+    }
+}
+
+test "check_vulkan_input_paths and check_sealed_vulkan_extras reject unsafe layouts" {
+    provide { std.sys.SystemFs, std.sys.SystemEnv } {
+        let tmp = std.r#test.TempDir.with_prefix("pf_vk_layout_")?
+        let root = tmp.path().clone()
+        defer std.r#test.TempDir.close_quiet(move tmp)
+
+        let game = std.path.join(root, "game")
+        let cap = std.path.join(root, "capture")
+        let drv = std.path.join(root, "libMoltenVK.dylib")
+        let notf = std.path.join(root, "MoltenVK-notices.txt")
+        let out_app = std.path.join(root, "Out.app")
+        std.sys.Fs.make_dir_all(game)?
+        std.sys.Fs.make_dir_all(cap)?
+        write_txt(drv, "d")?
+        write_txt(notf, "n")?
+
+        assert (try check_vulkan_input_paths(VulkanPkgOptions { capture: .Some(cap.clone()), moltenvk: .Some(drv.clone()), notices: .Some(notf.clone()) }, game, out_app)).is_ok()
+        assert (try check_vulkan_input_paths(VulkanPkgOptions { moltenvk: .Some(drv.clone()), notices: .Some(notf.clone()) }, game, out_app)).is_err()
+        assert (try check_vulkan_input_paths(VulkanPkgOptions { capture: .Some(cap.clone()), moltenvk: .Some(drv.clone()), notices: .Some(notf.clone()) }, game, std.path.join(cap, "Out.app"))).is_err()
+        let inner_cap = std.path.join(game, "cap")
+        std.sys.Fs.make_dir_all(inner_cap)?
+        assert (try check_vulkan_input_paths(VulkanPkgOptions { capture: .Some(inner_cap), moltenvk: .Some(drv), notices: .Some(notf) }, game, out_app)).is_err()
+
+        // Sealed extras check: allows original `.spv` in Game and pinned `Frameworks/libMoltenVK.dylib`.
+        let app = std.path.join(root, "Clean.app")
+        let contents = std.path.join(app, "Contents")
+        let sc = std.path.join(contents, "Resources/ShaderCache")
+        std.sys.Fs.make_dir_all(std.path.join(contents, "Resources/VulkanShaders/Store"))?
+        std.sys.Fs.make_dir_all(sc)?
+        write_txt(std.path.join(contents, "Resources/Game/original.spv"), "spv")?
+        write_txt(std.path.join(contents, "Frameworks/libMoltenVK.dylib"), "drv")?
+        assert check_sealed_vulkan_extras(app, sc).is_ok()
+
+        let forbidden: [str] = [
+            "Resources/foo.request-v1.json",
+            "Resources/foo.linked-v1.json",
+            "Resources/Game/libMoltenVK.dylib",
+            "MacOS/vulkan-store",
+            "MacOS/metal",
+            "MacOS/metallib",
+            "MacOS/dxc",
+            "MacOS/dxil-metald",
+            "Resources/stray.mtl4a",
+            "Resources/stray.aw2s",
+        ]
+        for rel in forbidden {
+            let fp = std.path.join(contents, rel)
+            write_txt(fp, "x")?
+            std.r#test.assert_msg(check_sealed_vulkan_extras(app, sc).is_err(), "expected rejection for $rel")
+            std.sys.Fs.remove(fp)?
+        }
+
+        // `mvk_package_required` returns true when Info.plist pins PortVulkanPackage even if VulkanShaders is deleted.
+        let bare = std.path.join(root, "Bare.app/Contents")
+        std.sys.Fs.make_dir_all(bare)?
+        write_txt(std.path.join(bare, "Info.plist"), "<dict><key>PortVulkanPackage</key><string>abc</string></dict>")?
+        let req = provide { FactoryVulkanStoreFs } { win32_vulkan.mvk_package_required(bare) }
+        assert req == .Ok(true)
+        let ver = provide { FactoryVulkanStoreFs } { win32_vulkan.mvk_package_verify(bare, "guest.exe", .None, .None) }
+        assert ver.is_err()
+    }
+}
+
+test "bundle-app and steam-convert CLI validates sealed Vulkan packaging flags" {
+    let valid = try parse_args([
+        "steam-convert", "guest.exe", "--out", "Out.app",
+        "--sign-identity", "-",
+        "--shader-kit", "kit",
+        "--vulkan-capture", "cap",
+        "--moltenvk", "libMoltenVK.dylib",
+        "--moltenvk-notices", "MoltenVK-notices.txt",
+    ])
+    assert valid is .Ok(p) && p.command is .BundleApp(a)
+        && a.sign_identity == .Some("-")
+        && a.vulkan.shader_kit == .Some("kit")
+        && a.vulkan.capture == .Some("cap")
+        && a.vulkan.moltenvk == .Some("libMoltenVK.dylib")
+        && a.vulkan.notices == .Some("MoltenVK-notices.txt")
+
+    let invalid: [Vec<str>] = [
+        ["steam-convert", "g.exe", "--out", "O.app", "--shader-kit", "kit"],
+        ["steam-convert", "g.exe", "--out", "O.app", "--shader-kit", "kit", "--vulkan-capture", "c", "--moltenvk", "m", "--moltenvk-notices", "n", "--max-fns", "1"],
+        ["steam-convert", "g.exe", "--out", "O.app", "--shader-kit", "kit", "--vulkan-capture", "c", "--moltenvk", "m", "--moltenvk-notices", "n", "--symlink-game"],
+        ["steam-convert", "g.exe", "--out", "O.app", "--moltenvk", "m", "--moltenvk-notices", "n"],
+        ["steam-convert", "g.exe", "--out", "O.app", "--vulkan-capture", "c", "--moltenvk-notices", "n"],
+        ["steam-convert", "g.exe", "--out", "O.app", "--vulkan-capture", "c", "--moltenvk", "m"],
+        ["steam-convert", "g.exe", "--out", "O.app", "--vulkan-capture", "c", "--moltenvk", "m", "--moltenvk-notices", "n", "--no-sign"],
+        ["steam-convert", "g.exe", "--out", "O.app", "--shader-kit", "k1", "--shader-kit", "k2", "--vulkan-capture", "c", "--moltenvk", "m", "--moltenvk-notices", "n"],
+        ["steam-convert", "g.exe", "--out", "O.app", "--sign", "-", "--sign-identity", "-"],
+    ]
+    for argv in invalid {
+        let r = try parse_args(argv.view_of())
+        std.r#test.assert_msg(r.is_err(), "expected CLI rejection")
+    }
+}

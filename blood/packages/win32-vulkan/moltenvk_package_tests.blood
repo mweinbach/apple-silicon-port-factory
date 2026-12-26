@@ -1,0 +1,354 @@
+// SPDX-License-Identifier: MIT OR Apache-2.0
+/// Unit tests for `moltenvk_package.blood`: capture inspection, store/capture
+/// verification, canonical copy, MSL rebuild plan + finalize, canonical
+/// `port-vulkan-package-v1` digest formatting, full tamper rejection across
+/// every pinned bundle artifact, and live MoltenVK helper probes when
+/// `PORT_VULKAN_DYLIB` is configured.
+namespace win32_vulkan
+
+priv fn pkg_mem_ensure_parents(mut dirs: Set<str>, move p: str) {
+    let norm = mem_norm(p)
+    let raw: [u8] = norm
+    for i in 1u64..raw.len() {
+        if raw[i] == '/' {
+            let sub: str = norm[0..i].clone()
+            let _ = dirs.insert(move sub)
+        }
+    }
+    let _ = dirs.insert(norm.clone())
+}
+
+priv layer PkgTestMemStoreFs(
+    state: std.sync.Shared<std.sync.Mutex<MemStoreData>>,
+): VulkanStoreFs {
+    fn is_available() -> bool { true }
+
+    fn make_dir_all(dir: str) fails { VulkanStoreFsError } {
+        if mvk_validate_store_root(dir) is .Err(e) { fail move e }
+        let d = mem_norm(dir)
+        let res: Result<(), VulkanStoreFsError> = std.sync.Shared.with_mutex(state) { mut m =>
+            if m.symlinks.contains(d) || m.files.contains(d) {
+                .Err(.NotADirectory { message: "not a dir: $d" })
+            } else {
+                let dc = d.clone()
+                pkg_mem_ensure_parents(mut m.dirs, move dc)
+                .Ok(())
+            }
+        }
+        res?
+    }
+
+    fn is_dir_nofollow(dir: str) -> bool fails { VulkanStoreFsError } {
+        if mvk_validate_store_root(dir) is .Err(e) { fail move e }
+        let d = mem_norm(dir)
+        std.sync.Shared.with_mutex(state) { m => m.dirs.contains(d) && !m.symlinks.contains(d) }
+    }
+
+    fn exists_nofollow(target: str) -> bool fails { VulkanStoreFsError } {
+        if mvk_validate_store_root(target) is .Err(e) { fail move e }
+        let t = mem_norm(target)
+        std.sync.Shared.with_mutex(state) { m =>
+            m.files.contains(t) || m.dirs.contains(t) || m.symlinks.contains(t)
+        }
+    }
+
+    fn read_file(target: str, max_bytes: u64) -> Vec<u8> fails { VulkanStoreFsError } {
+        if mvk_validate_store_root(target) is .Err(e) { fail move e }
+        let t = mem_norm(target)
+        let res: Result<Vec<u8>, VulkanStoreFsError> = std.sync.Shared.with_mutex(state) { m =>
+            if m.symlinks.contains(t) {
+                .Err(.InvalidPath { message: "symlink rejected" })
+            } else if m.files.get_view(t) is .Some(v) {
+                if v.len() > max_bytes { .Err(.TooLarge { message: "too large" }) }
+                else { .Ok(mem_copy_bytes(v.view_of())) }
+            } else {
+                .Err(.NotFound { message: "not found: $t" })
+            }
+        }
+        res?
+    }
+
+    fn write_file_atomic(target: str, bytes: [u8]) fails { VulkanStoreFsError } {
+        if mvk_validate_store_root(target) is .Err(e) { fail move e }
+        let t = mem_norm(target)
+        let res: Result<(), VulkanStoreFsError> = std.sync.Shared.with_mutex(state) { mut m =>
+            if m.symlinks.contains(t) || m.dirs.contains(t) {
+                .Err(.InvalidPath { message: "non-regular file" })
+            } else {
+                m.files.insert(t.clone(), mem_copy_bytes(bytes))
+                .Ok(())
+            }
+        }
+        res?
+    }
+
+    fn list_dir(dir: str) -> Vec<VulkanStoreDirEntry> fails { VulkanStoreFsError } {
+        if mvk_validate_store_root(dir) is .Err(e) { fail move e }
+        let d = mem_norm(dir)
+        let prefix = "$d/"
+        let res: Result<Vec<VulkanStoreDirEntry>, VulkanStoreFsError> = std.sync.Shared.with_mutex(state) { m =>
+            if !m.dirs.contains(d) || m.symlinks.contains(d) {
+                .Err(.NotADirectory { message: "not a dir" })
+            } else {
+                let out: Vec<VulkanStoreDirEntry> = []
+                let fkeys = m.files.keys_view()
+                for i in 0u64..fkeys.len() {
+                    let k = fkeys[i]
+                    if k.starts_with(prefix) {
+                        let rest: str = k[prefix.len()..k.len()].clone()
+                        if !rest.contains("/") {
+                            out.push(VulkanStoreDirEntry { name: move rest, is_file: true, is_dir: false, is_symlink: false })
+                        }
+                    }
+                }
+                let ditems = m.dirs.items_view()
+                for i in 0u64..ditems.len() {
+                    let k = ditems[i]
+                    if k.starts_with(prefix) {
+                        let rest: str = k[prefix.len()..k.len()].clone()
+                        if !rest.contains("/") && !m.symlinks.contains(k) {
+                            out.push(VulkanStoreDirEntry { name: move rest, is_file: false, is_dir: true, is_symlink: false })
+                        }
+                    }
+                }
+                let sitems = m.symlinks.items_view()
+                for i in 0u64..sitems.len() {
+                    let k = sitems[i]
+                    if k.starts_with(prefix) {
+                        let rest: str = k[prefix.len()..k.len()].clone()
+                        if !rest.contains("/") {
+                            out.push(VulkanStoreDirEntry { name: move rest, is_file: false, is_dir: false, is_symlink: true })
+                        }
+                    }
+                }
+                .Ok(move out)
+            }
+        }
+        res?
+    }
+
+    fn host_os_version() -> Option<(u16, u16)> {
+        std.sync.Shared.with_mutex(state) { m => m.os_ver }
+    }
+}
+
+priv fn pkg_test_write(path: str, data: [u8]) needs { VulkanStoreFs } {
+    if std.path.parent_view(path) is .Some(pv) && !pv.is_empty() {
+        let _ = (try VulkanStoreFs.make_dir_all(pv.to_owned())).ok()
+    }
+    let _ = (try VulkanStoreFs.write_file_atomic(path, data)).ok()
+}
+
+priv fn pkg_test_write_str(path: str, text: str) needs { VulkanStoreFs } {
+    let raw: [u8] = text
+    pkg_test_write(path, raw)
+}
+
+priv fn pkg_test_make_plist(min_os: str, extra: str) -> str {
+    """
+    <?xml version="1.0" encoding="UTF-8"?>
+    <plist version="1.0"><dict>
+        <key>CFBundleExecutable</key><string>Demo</string>
+        <key>LSMinimumSystemVersion</key><string>$min_os</string>
+        $extra
+    </dict></plist>
+    """
+}
+
+test "mvk_package capture inspect, rebuild plan, finalize, verify_capture and copy_canonical" {
+    let mem = mem_store_new(.None)
+    defer std.sync.Shared.release_mutex(move mem)
+    let req = test_sample_compute_req(false, 1u32)
+    let target = shader_types.parse_target("macos-27.0", .None)?
+    let tc = "metal-offline/v1 sdk=macosx target=air64-apple-macosx27.0.0 compiler=test flags=-std=metal4.1 -O2 -mtargetos=macosx27.0 -fno-fast-math -ffp-contract=off"
+
+    provide { PkgTestMemStoreFs(mem) } {
+        let rkey = match mvk_store_record_request("/cap", req) {
+            .Ok(k) => k
+            .Err(e) => { assert false; let _ = e.format(); return }
+        }
+        // Before linking, request shows up as unlinked.
+        let cap0 = match mvk_capture_inspect("/cap") {
+            .Ok(c) => c
+            .Err(e) => { assert false; let _ = e.format(); return }
+        }
+        assert cap0.requests == 1u64 && cap0.batches == 0u64 && cap0.unlinked == [rkey.clone()]
+
+        assert mvk_store_record_linked("/cap", [req]).is_ok()
+        let cap1 = match mvk_capture_inspect("/cap") {
+            .Ok(c) => c
+            .Err(e) => { assert false; let _ = e.format(); return }
+        }
+        assert cap1.requests == 1u64 && cap1.batches == 1u64 && cap1.unlinked.is_empty()
+
+        let plan = match mvk_capture_compile_to_msl("/cap", target, "blood-test", tc) {
+            .Ok(p) => move p
+            .Err(e) => { assert false; let _ = e.format(); return }
+        }
+        assert plan.unique_units.len() == 1u64
+        let mtlb = test_build_minimal_mtlb("main0", 2u8, 27u16, 0u16)
+        let compiled: Vec<(str, Vec<u8>)> = [(plan.unique_units[0].msl_sha256.clone(), mem_copy_bytes(mtlb.view_of()))]
+        let sum = match mvk_finalize_store_build(plan, compiled.view_of(), "/store", "/cap") {
+            .Ok(s) => move s
+            .Err(e) => { assert false; let _ = e.format(); return }
+        }
+        assert sum.groups == 1u64 && sum.stages == 1u64 && sum.abi_uniform
+        assert sum.target == "macos-27.0" && sum.compiler == "blood-test"
+        assert mvk_store_verify_capture("/store", "/cap", .Some("macos-27.0"), .Some("blood-test")).is_ok()
+
+        let copied = match mvk_store_copy_canonical("/store", "/store2", .Some("macos-27.0"), .Some("blood-test")) {
+            .Ok(s) => move s
+            .Err(e) => { assert false; let _ = e.format(); return }
+        }
+        assert copied.id == sum.id
+
+        // Extra file in capture fails inspection and verification.
+        pkg_test_write_str("/cap/stray.txt", "oops")
+        assert mvk_capture_inspect("/cap").is_err()
+        assert mvk_store_verify_capture("/store", "/cap", .Some("macos-27.0"), .Some("blood-test")).is_err()
+    }
+}
+
+test "mvk_package_verify passes clean bundle and rejects every tampered artifact" {
+    let mem = mem_store_new(.None)
+    defer std.sync.Shared.release_mutex(move mem)
+    let req = test_sample_compute_req(true, 1u32)
+    let target = shader_types.parse_target("macos-27.0", .None)?
+    let tc = "metal-offline/v1 sdk=macosx target=air64-apple-macosx27.0.0 compiler=test flags=-std=metal4.1 -O2 -mtargetos=macosx27.0 -fno-fast-math -ffp-contract=off"
+    let mtlb = test_build_minimal_mtlb("main0", 2u8, 27u16, 0u16)
+    let mtlb_sha = mvk_sha256_hex(mtlb.view_of())
+
+    provide { PkgTestMemStoreFs(mem) } {
+        assert mvk_package_required("/empty") == .Ok(false)
+        assert mvk_store_record_request("/cap", req).is_ok()
+        assert mvk_store_record_linked("/cap", [req]).is_ok()
+        let plan = match mvk_capture_compile_to_msl("/cap", target, "blood-test", tc) {
+            .Ok(p) => move p
+            .Err(_) => { assert false; return }
+        }
+        let compiled: Vec<(str, Vec<u8>)> = [(plan.unique_units[0].msl_sha256.clone(), mem_copy_bytes(mtlb.view_of()))]
+        let _ = match mvk_finalize_store_build(plan, compiled.view_of(), "/app/Contents/Resources/VulkanShaders/Store", "/cap") {
+            .Ok(s) => s
+            .Err(_) => { assert false; return }
+        }
+        let _ = (try VulkanStoreFs.make_dir_all("/app/Contents/Resources/ShaderCache")).ok()
+        pkg_test_write_str("/app/Contents/Resources/VulkanShaders/MoltenVK-notices.txt", "MoltenVK Apache-2.0\n")
+        pkg_test_write_str("/app/Contents/Resources/Game/guest.exe", "MZ-guest")
+        pkg_test_write_str("/app/Contents/Resources/game.toml", "exe = \"guest.exe\"\n")
+        pkg_test_write_str("/app/Contents/MacOS/port-runner", "MACH-O-RUNNER")
+        pkg_test_write_str("/app/Contents/Frameworks/libMoltenVK.dylib", "MACH-O-DRIVER")
+
+        let pkg = match mvk_package_for_signing("/app/Contents", "guest.exe", .Some("macos-27.0"), .Some("blood-test")) {
+            .Ok(p) => move p
+            .Err(e) => { assert false; let _ = e.format(); return }
+        }
+        assert !pkg.has_direct3d
+        assert mvk_package_description(pkg).contains("package=${pkg.id} inventory=${pkg.store.id}")
+        let plist = pkg_test_make_plist("27.0.0", mvk_package_plist_entry(pkg.id))
+        pkg_test_write_str("/app/Contents/Info.plist", plist)
+        assert mvk_package_required("/app/Contents") == .Ok(true)
+        assert mvk_package_verify("/app/Contents", "guest.exe", .Some("macos-27.0"), .Some("blood-test")).is_ok()
+
+        // Flip 1 byte in each pinned regular file -> rejected.
+        let lib_path = "/app/Contents/Resources/VulkanShaders/Store/$mtlb_sha.metallib"
+        let pinned: [str] = [
+            "/app/Contents/Resources/VulkanShaders/Store/inventory.json",
+            lib_path,
+            "/app/Contents/MacOS/port-runner",
+            "/app/Contents/Frameworks/libMoltenVK.dylib",
+            "/app/Contents/Resources/Game/guest.exe",
+            "/app/Contents/Resources/game.toml",
+            "/app/Contents/Resources/VulkanShaders/MoltenVK-notices.txt",
+        ]
+        for p in pinned {
+            let orig = match (try VulkanStoreFs.read_file(p, MVK_STORE_MAX_BLOB_BYTES)) {
+                .Ok(b) => move b
+                .Err(_) => { assert false; return }
+            }
+            let bad = mem_copy_bytes(orig.view_of())
+            bad[bad.len() - 1u64] ^= 1u8
+            pkg_test_write(p, bad.view_of())
+            assert mvk_package_verify("/app/Contents", "guest.exe", .Some("macos-27.0"), .Some("blood-test")).is_err()
+            pkg_test_write(p, orig.view_of())
+        }
+
+        // Wrong pin, duplicate pin, wrong LSMinimumSystemVersion.
+        let wrong_entry = mvk_package_plist_entry("0000000000000000000000000000000000000000000000000000000000000000")
+        pkg_test_write_str("/app/Contents/Info.plist", pkg_test_make_plist("27.0.0", wrong_entry))
+        assert mvk_package_verify("/app/Contents", "guest.exe", .None, .None).is_err()
+        pkg_test_write_str("/app/Contents/Info.plist", pkg_test_make_plist("27.0.0", "${mvk_package_plist_entry(pkg.id)}\n$wrong_entry"))
+        assert mvk_package_verify("/app/Contents", "guest.exe", .None, .None).is_err()
+        pkg_test_write_str("/app/Contents/Info.plist", pkg_test_make_plist("26.0.0", mvk_package_plist_entry(pkg.id)))
+        assert mvk_package_verify("/app/Contents", "guest.exe", .None, .None).is_err()
+        pkg_test_write_str("/app/Contents/Info.plist", plist)
+
+        // Empty / NUL notices.
+        pkg_test_write_str("/app/Contents/Resources/VulkanShaders/MoltenVK-notices.txt", "   \n")
+        assert mvk_package_for_signing("/app/Contents", "guest.exe", .None, .None).is_err()
+        pkg_test_write("/app/Contents/Resources/VulkanShaders/MoltenVK-notices.txt", b"ok\x00bad")
+        assert mvk_package_for_signing("/app/Contents", "guest.exe", .None, .None).is_err()
+        pkg_test_write_str("/app/Contents/Resources/VulkanShaders/MoltenVK-notices.txt", "MoltenVK Apache-2.0\n")
+
+        // Orphan file and symlink inside Resources/VulkanShaders.
+        pkg_test_write_str("/app/Contents/Resources/VulkanShaders/orphan.txt", "x")
+        assert mvk_package_verify("/app/Contents", "guest.exe", .None, .None).is_err()
+        std.sync.Shared.with_mutex(mem) { mut m =>
+            let _ = m.files.remove("/app/Contents/Resources/VulkanShaders/orphan.txt")
+            let _ = m.symlinks.insert("/app/Contents/Resources/VulkanShaders/link")
+        }
+        assert mvk_package_verify("/app/Contents", "guest.exe", .None, .None).is_err()
+        std.sync.Shared.with_mutex(mem) { mut m =>
+            let _ = m.symlinks.remove("/app/Contents/Resources/VulkanShaders/link")
+        }
+
+        // Non-empty unsealed ShaderCache rejected.
+        pkg_test_write_str("/app/Contents/Resources/ShaderCache/stray.metallib", "x")
+        assert mvk_package_verify("/app/Contents", "guest.exe", .None, .None).is_err()
+        std.sync.Shared.with_mutex(mem) { mut m =>
+            let _ = m.files.remove("/app/Contents/Resources/ShaderCache/stray.metallib")
+        }
+
+        // Clean again.
+        assert mvk_package_verify("/app/Contents", "guest.exe", .None, .None).is_ok()
+
+        // `-ffast-math` toolchain rejected by `mvk_package_for_signing`.
+        let fm_tc = "metal-offline/v1 sdk=macosx target=air64-apple-macosx27.0.0 compiler=test flags=-std=metal4.1 -mtargetos=macosx27.0 -ffast-math"
+        let fm_plan = match mvk_capture_compile_to_msl("/cap", target, "blood-test", fm_tc) {
+            .Ok(p) => move p
+            .Err(_) => { assert false; return }
+        }
+        let fm_comp: Vec<(str, Vec<u8>)> = [(fm_plan.unique_units[0].msl_sha256.clone(), mem_copy_bytes(mtlb.view_of()))]
+        assert mvk_finalize_store_build(fm_plan, fm_comp.view_of(), "/fm/Contents/Resources/VulkanShaders/Store", "/cap").is_ok()
+        let _ = (try VulkanStoreFs.make_dir_all("/fm/Contents/Resources/ShaderCache")).ok()
+        pkg_test_write_str("/fm/Contents/Resources/VulkanShaders/MoltenVK-notices.txt", "ok\n")
+        pkg_test_write_str("/fm/Contents/Resources/Game/guest.exe", "MZ")
+        pkg_test_write_str("/fm/Contents/Resources/game.toml", "exe = \"guest.exe\"\n")
+        pkg_test_write_str("/fm/Contents/MacOS/port-runner", "R")
+        pkg_test_write_str("/fm/Contents/Frameworks/libMoltenVK.dylib", "D")
+        assert mvk_package_for_signing("/fm/Contents", "guest.exe", .None, .None).is_err()
+    }
+}
+
+test "mvk_compute_package_id and process env helpers" {
+    let id1 = mvk_compute_package_id(MvkPackageDigests {
+        store_id: "s", renderer: "r", driver: "d", primary: "p", manifest: "m", notices: "n", direct3d: ""
+    })
+    let id2 = mvk_sha256_hex(b"port-vulkan-package-v1\ns\nr\nd\np\nm\nn\n\n")
+    assert id1 == id2
+    assert mvk_package_plist_entry(id1) == "<key>PortVulkanPackage</key><string>$id1</string>"
+
+    provide { MoltenVkSys, std.sys.SystemEnv } {
+        assert mvk_set_process_env("PORT_VK_TEST_ENV_HELPER", "42")
+        assert std.sys.Env.var("PORT_VK_TEST_ENV_HELPER") == .Some("42")
+        assert mvk_unset_process_env("PORT_VK_TEST_ENV_HELPER")
+        assert std.sys.Env.var("PORT_VK_TEST_ENV_HELPER").is_none()
+
+        if opt_trimmed_non_empty(std.sys.Env.var("PORT_VULKAN_DYLIB")) is .Some(dylib) {
+            if (try MoltenVkDriver.open_path(dylib)) is .Ok(drv) {
+                defer drv.close()
+                assert drv.symbol_resolved_path("vkGetInstanceProcAddr").is_some()
+                assert drv.query_sealed_utilities_v1().is_ok()
+            }
+        }
+    }
+}

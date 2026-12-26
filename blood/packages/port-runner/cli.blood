@@ -47,6 +47,8 @@ pub struct RunnerConfig {
     pub prewarm_jobs: Option<u64> = .None
     pub verify_pso_cache: bool = false
     pub pso_manifest: Option<str> = .None
+    pub verify_vulkan_package: bool = false
+    pub require_vulkan_package: Option<str> = .None
     pub knobs: bool = false
     pub upscaler: Option<str> = .None
     pub json_out: bool = false
@@ -142,6 +144,8 @@ pub fn format_help() -> str {
           --prewarm-jobs <n>      Concurrency for --prewarm-shaders / --verify-pso-cache (default: 1)
           --verify-pso-cache      Verify --pso-manifest against Tier-2 MTL4Archive in archive-only mode and exit
           --pso-manifest <path>   Path to PSO manifest directory or records.p2m
+          --verify-vulkan-package Verify the macOS app's pinned Vulkan driver and open every Metal entry, then exit
+          --require-vulkan-package <id>  Require matching sealed PortVulkanPackage SHA-256 identity
           --knobs                 Print resolved runtime knobs (respects --manifest/--json)
           --upscaler <mode>       Upscaler policy (temporal|spatial|off)
           --json                  Emit structured JSON output to stdout
@@ -433,10 +437,32 @@ pub fn parse_args(args: [str]) -> CliAction fails { CliError } {
                 cfg.child_depth = .Some(if v > std.u32.MAX.to_u64() { std.u32.MAX } else { v.to_u32() })
                 i += 2u64
             }
+            "--verify-vulkan-package" => {
+                cfg.verify_vulkan_package = true
+                i += 1u64
+            }
+            "--require-vulkan-package" => {
+                let id = next_arg(args, i, "--require-vulkan-package")?
+                if id.is_empty() {
+                    fail CliError { message: "empty value for --require-vulkan-package" }
+                }
+                if cfg.require_vulkan_package.is_some() {
+                    fail CliError { message: "duplicate --require-vulkan-package" }
+                }
+                cfg.require_vulkan_package = .Some(move id)
+                i += 2u64
+            }
             _ => {
                 i += parse_extra_cli_flag(tok, args, i, mut cfg)?
             }
         }
+    }
+    if cfg.verify_vulkan_package && (
+        cfg.ops_report || cfg.no_run || cfg.prewarm_aot || cfg.emit_static_o.is_some()
+        || cfg.prewarm_shaders || cfg.verify_pso_cache || cfg.call_export.is_some()
+        || cfg.list_exports || cfg.knobs
+    ) {
+        fail CliError { message: "run --verify-vulkan-package separately from other preparation or verification" }
     }
     .Run(move cfg)
 }

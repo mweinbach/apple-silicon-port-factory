@@ -621,7 +621,7 @@ priv fn cmd_bundle_verify(
     check_symlinks: bool,
     full_hash: bool,
     run_codesign: bool,
-) -> CliOutput needs { std.sys.Fs, std.sys.Process } {
+) -> CliOutput needs { std.sys.Fs, std.sys.Env, std.sys.Process } {
     let vopts = factory_bundle.VerifyOptions { check_privacy_keys, check_symlinks }
     let json_reports: Vec<factory_json.BundleVerifyReport> = Vec.with_capacity(paths.len())
     let text = std.text.Builder.with_capacity(512)
@@ -689,6 +689,17 @@ priv fn cmd_bundle_verify(
             })
             if !opts.json {
                 text.push_line("  [WARN] codesign: codesign verification skipped (--no-codesign)")
+            }
+        }
+        if port_manifest.is_directory(p) {
+            let vk_checks = verify_vulkan_bundle_checks(p, full_hash && !bundle_failed)
+            for vc in move vk_checks {
+                if vc.status is .Fail { bundle_failed = true }
+                if !opts.json {
+                    let tag = match vc.status { .Pass => "OK", .Warn => "WARN", .Fail => "ERR" }
+                    text.push_line("  [$tag] ${vc.name}: ${vc.detail}")
+                }
+                checks.push(move vc)
             }
         }
         if bundle_failed { failed_count += 1 }

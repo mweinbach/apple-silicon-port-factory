@@ -1,0 +1,1491 @@
+// SPDX-License-Identifier: MIT OR Apache-2.0
+/// Sealed macOS Vulkan shader-kit packaging and verification for `port-factory`
+/// (`--shader-kit`, `--vulkan-store`, `--vulkan-capture`, `--moltenvk`,
+/// `--moltenvk-notices`, `port-vulkan-package-v1`, `bundle-verify` checks).
+///
+/// Mirrors Rust `crates/port-factory/src/steam_library/{shader_kit,vulkan}.rs`,
+/// `bundle_common.rs::check_sealed_extras`, and `verify.rs` Vulkan checks.
+namespace port_factory
+
+priv const FACTORY_VK_MAX_READ_BYTES: u64 = 512u64 * 1024u64 * 1024u64
+priv const DRIVER_SHA256_NOTICE_PREFIX: str = "Driver SHA-256 before application signing "
+
+/// Optional sealed Vulkan packaging CLI arguments on `bundle-app` / `steam-convert`.
+@derive(Eq, Show)
+priv struct VulkanPkgOptions {
+    shader_kit: Option<str> = .None
+    store: Option<str> = .None
+    capture: Option<str> = .None
+    moltenvk: Option<str> = .None
+    notices: Option<str> = .None
+}
+
+priv fn vulkan_pkg_enabled(v: VulkanPkgOptions) -> bool {
+    v.shader_kit.is_some() || v.store.is_some() || v.capture.is_some()
+        || v.moltenvk.is_some() || v.notices.is_some()
+}
+
+// ---------------------------------------------------------------------------
+// `std.sys.Fs`-backed `win32_vulkan.VulkanStoreFs` layer (offline verification)
+// ---------------------------------------------------------------------------
+
+priv fn pf_vk_io_err(e: std.sys.IoError) -> win32_vulkan.VulkanStoreFsError {
+    match e.kind {
+        .NotFound => .NotFound { message: std.text.show(e) }
+        .Exists => .AlreadyExists { message: std.text.show(e) }
+        .NotDir => .NotADirectory { message: std.text.show(e) }
+        _ => .Io { message: std.text.show(e) }
+    }
+}
+
+priv fn pf_vk_check_path(p: str) fails { win32_vulkan.VulkanStoreFsError } {
+    if win32_vulkan.mvk_validate_store_root(p) is .Err(e) {
+        fail move e
+    }
+}
+
+priv layer FactoryVulkanStoreFs: win32_vulkan.VulkanStoreFs needs { std.sys.Fs } {
+    fn is_available() -> bool { true }
+
+    fn make_dir_all(dir: str) fails { win32_vulkan.VulkanStoreFsError } {
+        pf_vk_check_path(dir)?
+        if (try std.sys.Fs.lstat(dir)) is .Ok(st) {
+            if st.kind == .Dir { return }
+            fail .NotADirectory { message: "expected a directory at $dir" }
+        }
+        try { std.sys.Fs.make_dir_all(dir)? } catch { e => fail pf_vk_io_err(e) }
+        let st = try { std.sys.Fs.lstat(dir)? } catch { e => fail pf_vk_io_err(e) }
+        if st.kind != .Dir { fail .NotADirectory { message: "expected a directory at $dir" } }
+    }
+
+    fn is_dir_nofollow(dir: str) -> bool fails { win32_vulkan.VulkanStoreFsError } {
+        pf_vk_check_path(dir)?
+        match (try std.sys.Fs.lstat(dir)) {
+            .Ok(st) => st.kind == .Dir
+            .Err(_) => false
+        }
+    }
+
+    fn exists_nofollow(target: str) -> bool fails { win32_vulkan.VulkanStoreFsError } {
+        pf_vk_check_path(target)?
+        (try std.sys.Fs.lstat(target)).is_ok()
+    }
+
+    fn read_file(target: str, max_bytes: u64) -> Vec<u8> fails { win32_vulkan.VulkanStoreFsError } {
+        pf_vk_check_path(target)?
+        let cap = if max_bytes > FACTORY_VK_MAX_READ_BYTES { FACTORY_VK_MAX_READ_BYTES } else { max_bytes }
+        let bytes = try { std.sys.Fs.read_regular_bounded_nofollow(target, cap)? } catch {
+            e => fail pf_vk_io_err(e)
+        }
+        std.bytes.Bytes.into_vec(move bytes)
+    }
+
+    fn write_file_atomic(target: str, bytes: [u8]) fails { win32_vulkan.VulkanStoreFsError } {
+        pf_vk_check_path(target)?
+        if bytes.len() > win32_vulkan.MVK_STORE_MAX_BLOB_BYTES {
+            fail .TooLarge { message: "Vulkan store object exceeds 64 MiB limit" }
+        }
+        if (try std.sys.Fs.lstat(target)) is .Ok(st) && st.kind != .File {
+            fail .InvalidPath { message: "refusing to overwrite non-regular file $target" }
+        }
+        try { std.sys.Fs.write_atomic(target, bytes)? } catch { e => fail pf_vk_io_err(e) }
+    }
+
+    fn list_dir(dir: str) -> Vec<win32_vulkan.VulkanStoreDirEntry> fails { win32_vulkan.VulkanStoreFsError } {
+        pf_vk_check_path(dir)?
+        let st = try { std.sys.Fs.lstat(dir)? } catch { e => fail pf_vk_io_err(e) }
+        if st.kind != .Dir { fail .NotADirectory { message: "expected a directory at $dir" } }
+        let raw = try { std.sys.Fs.list(dir)? } catch { e => fail pf_vk_io_err(e) }
+        let out: Vec<win32_vulkan.VulkanStoreDirEntry> = Vec.with_capacity(raw.len())
+        for ent in raw {
+            out.push(win32_vulkan.VulkanStoreDirEntry {
+                name: ent.name.clone()
+                is_file: ent.kind == .File
+                is_dir: ent.kind == .Dir
+                is_symlink: ent.kind == .Symlink
+            })
+        }
+        out
+    }
+
+    fn host_os_version() -> Option<(u16, u16)> { .None }
+}
+
+// ---------------------------------------------------------------------------
+// Utility helpers (SHA-256, unique temp dir, clean-env subprocesses)
+// ---------------------------------------------------------------------------
+
+priv fn pf_sha256_file(path: str, max_bytes: u64) -> str needs { std.sys.Fs } fails { CmdError } {
+    let raw = try { std.sys.Fs.read_regular_bounded_nofollow(path, max_bytes)? } catch {
+        e => fail runtime_error("read '$path': ${e.kind}")
+    }
+    win32_vulkan.mvk_sha256_hex(raw.view_of())
+}
+
+priv fn pf_create_unique_temp_dir(parent: str, prefix: str) -> str needs { std.sys.Fs, std.sys.Process } fails { CmdError } {
+    try { std.sys.Fs.make_dir_all(parent)? } catch {
+        e => fail runtime_error("mkdir '$parent': ${e.kind}")
+    }
+    let pid = std.sys.Process.pid()
+    let (_, seed) = std.sys.Fs.temp_seed(prefix)
+    for attempt in 0u64..1024u64 {
+        let cand = std.path.join(parent, "$prefix-$pid-$seed-$attempt")
+        match (try std.sys.Fs.create_dir(cand)) {
+            .Ok(()) => return cand
+            .Err(e) if e.kind is .Exists => {}
+            .Err(e) => fail runtime_error("create temp dir '$cand': ${e.kind}")
+        }
+    }
+    fail runtime_error("exhausted unique temp dir attempts under '$parent'")
+}
+
+priv fn pf_run_with_env(
+    program: str,
+    args: [str],
+    env_pairs: Vec<str>,
+    cwd: Option<str>,
+) -> std.sys.Output needs { std.sys.Process } fails { CmdError } {
+    let cmd = std.sys.command(program)
+    for a in args { std.sys.arg(mut cmd, a) }
+    cmd.env = .Some(env_pairs.clone())
+    if cwd is .Some(d) { cmd.cwd = d.clone() }
+    try { std.sys.Process.run_status(cmd)? } catch {
+        e => fail runtime_error("failed to spawn '$program': ${e.kind}")
+    }
+}
+
+priv fn pf_is_ascii_hex(b: u8) -> bool {
+    (b >= '0' && b <= '9') || (b >= 'a' && b <= 'f') || (b >= 'A' && b <= 'F')
+}
+
+priv fn pf_is_kit_name_char(b: u8) -> bool {
+    (b >= '0' && b <= '9') || (b >= 'a' && b <= 'z') || (b >= 'A' && b <= 'Z')
+        || b == '-' || b == '_' || b == '.'
+}
+
+priv fn pf_split_once(s: str, sep: str) -> Option<(str, str)> {
+    let .Ok(pos) = (try s.find(sep)) else { return .None }
+    .Some((s[0..pos].clone(), s[(pos + sep.len())..s.len()].clone()))
+}
+
+priv fn pf_rfind_str(s: str, sep: str) -> Option<u64> {
+    (try std.text.rfind(s, sep)).ok()
+}
+
+priv fn pf_strip_trailing_slash(p: str) -> str {
+    let cur = p.clone()
+    while cur.len() > 1u64 && cur.byte(cur.len() - 1u64) == '/' {
+        cur = cur[0..(cur.len() - 1u64)].clone()
+    }
+    cur
+}
+
+// ---------------------------------------------------------------------------
+// `ShaderKit` (`SHA256SUMS` verification, private copies, symlink-safe member)
+// ---------------------------------------------------------------------------
+
+priv struct ShaderKit {
+    root: str
+    hashes: Map<str, str>
+    work: str
+}
+
+/// Strictly parse `SHA256SUMS` matching Rust `shader_kit.rs::inventory`.
+priv fn parse_shader_kit_sums(text: str) -> Map<str, str> fails { CmdError } {
+    let hashes: Map<str, str> = Map.new()
+    let seen_lower: Set<str> = Set.new()
+    let lines = text.split("\n")
+    for idx in 0u64..lines.len() {
+        let raw_line = lines[idx]
+        if idx + 1u64 == lines.len() && raw_line.is_empty() { break }
+        let line = if raw_line.ends_with("\r") { raw_line[0..(raw_line.len() - 1u64)].clone() } else { raw_line.clone() }
+        let lno = idx + 1u64
+        let .Some((digest, name)) = pf_split_once(line, "  ") else {
+            fail verify_error("invalid SHA256SUMS line $lno")
+        }
+        let db: [u8] = digest
+        let digest_ok = db.len() == 64u64
+        if digest_ok {
+            for j in 0u64..64u64 {
+                if !pf_is_ascii_hex(db[j]) { digest_ok = false; break }
+            }
+        }
+        let name_ok = !name.is_empty()
+        if name_ok {
+            let parts = name.split("/")
+            for part in parts {
+                if part.is_empty() || part == "." || part == ".." {
+                    name_ok = false
+                    break
+                }
+                let pb: [u8] = part
+                for j in 0u64..pb.len() {
+                    if !pf_is_kit_name_char(pb[j]) { name_ok = false; break }
+                }
+                if !name_ok { break }
+            }
+        }
+        if !digest_ok || !name_ok {
+            fail verify_error("invalid SHA256SUMS line $lno")
+        }
+        if !seen_lower.insert(port_manifest.to_ascii_lower(name)) {
+            fail verify_error("duplicate SHA256SUMS entry for $name")
+        }
+        hashes.insert(move name, port_manifest.to_ascii_lower(digest))
+    }
+    hashes
+}
+
+priv fn pf_kit_regular_file(root: str, name: str) -> str needs { std.sys.Fs } fails { CmdError } {
+    let file = std.path.join(root, name)
+    let st_ok = (try std.sys.Fs.lstat(file)) is .Ok(st) && st.kind == .File
+    let resolved = (try std.sys.Fs.resolve(file)).ok()
+    if !st_ok || resolved != .Some(file.clone()) {
+        fail verify_error("expected a regular shader kit file without symlinks: $file")
+    }
+    file
+}
+
+priv fn shader_kit_verify_file(kit: ShaderKit, name: str, file: str) needs { std.sys.Fs } fails { CmdError } {
+    let .Some(expected) = kit.hashes.get_view(name) else {
+        fail verify_error("missing $name in shader kit SHA256SUMS")
+    }
+    let actual = pf_sha256_file(file, FACTORY_VK_MAX_READ_BYTES)?
+    if actual != expected {
+        fail verify_error("shader kit SHA-256 mismatch for $name ($file)")
+    }
+}
+
+priv fn shader_kit_open_with_exe(dir: str, running_exe: str) -> ShaderKit needs { std.sys.Fs, std.sys.Env, std.sys.Process } fails { CmdError } {
+    let resolved_in = resolve_cli_read_path(dir)
+    let root = try { std.sys.Fs.resolve(resolved_in)? } catch {
+        e => fail usage_error("resolving --shader-kit '$dir': ${e.kind}")
+    }
+    let sums = pf_kit_regular_file(root, "SHA256SUMS")?
+    let sums_raw = try { std.sys.Fs.read_regular_bounded_nofollow(sums, 16u64 * 1024u64 * 1024u64)? } catch {
+        e => fail verify_error("reading SHA256SUMS: ${e.kind}")
+    }
+    let sums_txt = try { std.text.from_utf8_slice(sums_raw.view_of())? } catch {
+        _ => fail verify_error("SHA256SUMS is not valid UTF-8")
+    }
+    let hashes = parse_shader_kit_sums(sums_txt)?
+    let work = pf_create_unique_temp_dir(std.sys.temp_dir(), "port-shader-kit")?
+    let kit = ShaderKit { root: root.clone(), hashes: move hashes, work }
+    let factory = pf_kit_regular_file(kit.root, "port-factory")?
+    let running = try { std.sys.Fs.resolve(running_exe)? } catch {
+        e => {
+            remove_tree_best_effort(kit.work)
+            fail verify_error("the executing port-factory must match --shader-kit: ${e.kind}")
+        }
+    }
+    if (try shader_kit_verify_file(kit, "port-factory", running)) is .Err(_) {
+        remove_tree_best_effort(kit.work)
+        fail verify_error("the executing port-factory must match --shader-kit")
+    }
+    if factory != running {
+        if (try shader_kit_verify_file(kit, "port-factory", factory)) is .Err(e) {
+            remove_tree_best_effort(kit.work)
+            fail move e
+        }
+    }
+    kit
+}
+
+priv fn shader_kit_copy_verified(
+    kit: ShaderKit,
+    name: str,
+    executable: bool,
+) -> str needs { std.sys.Fs, std.sys.Process } fails { CmdError } {
+    let src = pf_kit_regular_file(kit.root, name)?
+    if executable {
+        let st = try { std.sys.Fs.lstat(src)? } catch {
+            e => fail verify_error("stat shader kit $name: ${e.kind}")
+        }
+        if st.mode != 0u16 && (st.mode & 0x0049u16) == 0u16 {
+            fail verify_error("shader kit $name is not executable")
+        }
+    }
+    let dst = std.path.join(kit.work, name)
+    if std.path.parent_view(dst) is .Some(pv) && !pv.is_empty() {
+        try { std.sys.Fs.make_dir_all(pv.to_owned())? } catch {
+            e => fail runtime_error("mkdir shader kit staging: ${e.kind}")
+        }
+    }
+    let _ = run_tool_checked("/bin/cp", [src, dst.clone()], "copy shader kit $name")?
+    shader_kit_verify_file(kit, name, dst)?
+    dst
+}
+
+priv fn shader_kit_member(kit: ShaderKit, file: str) -> Option<str> needs { std.sys.Fs } fails { CmdError } {
+    let abs = std.path.normalize(resolve_cli_read_path(file))
+    let parts = abs.split("/")
+    let cur = ""
+    let inside = false
+    for i in 1u64..parts.len() {
+        cur = "$cur/${parts[i]}"
+        if (try std.sys.Fs.resolve(cur)) is .Ok(resolved) {
+            if resolved == kit.root {
+                let tail: Vec<str> = []
+                for j in (i + 1u64)..parts.len() { tail.push(parts[j].clone()) }
+                return .Some(std.text.join(tail, "/"))
+            }
+            if path_is_same_or_under(kit.root, resolved) {
+                inside = true
+            }
+        }
+    }
+    if inside {
+        fail verify_error("select MoltenVK files directly under --shader-kit")
+    }
+    .None
+}
+
+priv fn shader_kit_prepare_vulkan(
+    kit: ShaderKit,
+    moltenvk: str,
+    notices: str,
+) -> (str, str) needs { std.sys.Fs, std.sys.Process } fails { CmdError } {
+    let drv_mem = shader_kit_member(kit, moltenvk)?
+    let not_mem = shader_kit_member(kit, notices)?
+    if drv_mem.is_none() && not_mem.is_none() {
+        return (moltenvk.clone(), notices.clone())
+    }
+    let matched: Option<(str, str)> = .None
+    for kind in ["capture", "sealed"] {
+        let lib = "moltenvk/$kind/libMoltenVK.dylib"
+        let txt = "moltenvk/$kind/MoltenVK-notices.txt"
+        if drv_mem == .Some(lib.clone()) && not_mem == .Some(txt.clone()) {
+            matched = .Some((move lib, move txt))
+            break
+        }
+    }
+    let .Some((drv_rel, not_rel)) = matched else {
+        fail verify_error("use the driver and notices from the same shader kit MoltenVK build")
+    }
+    let drv_copy = shader_kit_copy_verified(kit, drv_rel, false)?
+    let not_copy = shader_kit_copy_verified(kit, not_rel, false)?
+    let .Some(want_hash) = kit.hashes.get_view(drv_rel) else {
+        fail verify_error("missing $drv_rel in shader kit SHA256SUMS")
+    }
+    let raw = try { std.sys.Fs.read_regular_bounded_nofollow(not_copy, 64u64 * 1024u64 * 1024u64)? } catch {
+        e => fail verify_error("reading shader kit notices: ${e.kind}")
+    }
+    let text = try { std.text.from_utf8_slice(raw.view_of())? } catch {
+        _ => fail verify_error("shader kit notices are not valid UTF-8")
+    }
+    let found_count: u64 = 0u64
+    let found_id: str = ""
+    for line in text.split("\n") {
+        let l = if line.ends_with("\r") { line[0..(line.len() - 1u64)].clone() } else { line.clone() }
+        if l.starts_with(DRIVER_SHA256_NOTICE_PREFIX) {
+            found_count += 1u64
+            found_id = l[DRIVER_SHA256_NOTICE_PREFIX.len()..l.len()].clone()
+        }
+    }
+    if found_count != 1u64 || found_id != want_hash {
+        fail verify_error("shader kit MoltenVK notices must identify the supplied driver")
+    }
+    (move drv_copy, move not_copy)
+}
+
+priv fn shader_kit_manifest_target(
+    source_canon: str,
+    src_is_dir: bool,
+    manifest: port_manifest.manifest.GameManifest,
+) -> (str, str, str) needs { std.sys.Fs } fails { CmdError } {
+    let game: str = if src_is_dir {
+        source_canon.clone()
+    } else {
+        match std.path.parent_view(source_canon) {
+            .Some(pv) if !pv.is_empty() => pv.to_owned()
+            _ => fail usage_error("missing game directory")
+        }
+    }
+    let .Some(rel) = manifest.exe else {
+        fail usage_error("--manifest requires exe")
+    }
+    if rel.contains("\\") || !factory_bundle.is_safe_relative_path(rel) {
+        fail usage_error("--manifest exe must be a game-relative path using /")
+    }
+    let exe = std.path.join(game, rel)
+    let is_file = (try std.sys.Fs.stat(exe)) is .Ok(st) && st.kind == .File
+    let resolved = (try std.sys.Fs.resolve(exe)).ok()
+    let inside = resolved is .Some(r) && path_is_same_or_under(game, r)
+    if !is_file || !inside || (!src_is_dir && resolved != .Some(source_canon.clone())) {
+        fail usage_error("--manifest exe must match the selected PE inside the game directory: $exe")
+    }
+    (move game, move exe, rel.clone())
+}
+
+// ---------------------------------------------------------------------------
+// Input path, driver Mach-O, and sealed-extras checks
+// ---------------------------------------------------------------------------
+
+priv fn check_vulkan_input_paths(v: VulkanPkgOptions, game_dir: str, out_app: str) needs { std.sys.Fs } fails { CmdError } {
+    if v.store.is_none() && v.capture.is_none() { fail usage_error("supply --vulkan-store or --vulkan-capture") }
+    let .Some(moltenvk) = v.moltenvk else { fail usage_error("Vulkan packaging requires --moltenvk FILE") }
+    let .Some(notices) = v.notices else { fail usage_error("Vulkan packaging requires --moltenvk-notices FILE") }
+    let game_canon = try { std.sys.Fs.resolve(resolve_cli_read_path(game_dir))? } catch { e => fail usage_error("resolving game directory: ${e.kind}") }
+    let out_norm = std.path.normalize(resolve_cli_read_path(out_app))
+    let inputs: Vec<str> = [moltenvk.clone(), notices.clone()]
+    if v.store is .Some(s) { inputs.push(s.clone()) }
+    if v.capture is .Some(c) { inputs.push(c.clone()) }
+    for inp in inputs {
+        let resolved = try { std.sys.Fs.resolve(resolve_cli_read_path(inp))? } catch {
+            e => fail usage_error("Vulkan input '$inp': ${e.kind}")
+        }
+        if path_is_same_or_under(game_canon, resolved) {
+            fail usage_error("keep Vulkan packaging inputs outside the copied game directory: $inp")
+        }
+        if path_is_same_or_under(resolved, out_norm) || path_is_same_or_under(out_norm, resolved) {
+            fail usage_error("Vulkan input '$inp' and --out '$out_app' must not overlap")
+        }
+    }
+}
+
+priv fn check_moltenvk_driver_macho(driver_path: str) needs { std.sys.Fs } fails { CmdError } {
+    let bytes = try { std.sys.Fs.read_regular_bounded_nofollow(driver_path, FACTORY_VK_MAX_READ_BYTES)? } catch {
+        e => fail verify_error("read MoltenVK driver '$driver_path': ${e.kind}")
+    }
+    let info = try { factory_bundle.inspect_arm64_image(bytes.view_of())? } catch {
+        e => fail verify_error("invalid arm64 MoltenVK Mach-O: ${e.to_string()}")
+    }
+    if info.id_dylib != .Some("@rpath/libMoltenVK.dylib") {
+        fail verify_error("expected a relocatable arm64 driver with install name @rpath/libMoltenVK.dylib")
+    }
+    for dep in info.dylib_commands {
+        if dep.kind is .Id { continue }
+        let ok_sys = dep.name.starts_with("/usr/lib/") || dep.name.starts_with("/System/Library/")
+        let has_dotdot = for part in dep.name.split("/") {
+            if part == ".." { break true }
+        } else {
+            false
+        }
+        if !ok_sys || has_dotdot {
+            fail verify_error("MoltenVK requires an external dependency: ${dep.name}")
+        }
+    }
+    let macos_bvs: u64 = 0u64
+    let min_ok = false
+    for bv in info.build_versions {
+        if bv.platform == 1u32 {
+            macos_bvs += 1u64
+            let maj = (bv.minos >> 16) & 0xFFFFu32
+            let min = (bv.minos >> 8) & 0xFFu32
+            let pat = bv.minos & 0xFFu32
+            if maj < 27u32 || (maj == 27u32 && min == 0u32 && pat == 0u32) {
+                min_ok = true
+            }
+        }
+    }
+    if macos_bvs != 1u64 || !min_ok {
+        fail verify_error("cannot confirm MoltenVK arm64 deployment for macOS ${win32_vulkan.MVK_DEFAULT_MIN_MACOS}")
+    }
+}
+
+priv fn check_sealed_vulkan_extras(app_root: str, shader_cache: str) -> Result<(), str> needs { std.sys.Fs } {
+    let contents = std.path.join(app_root, "Contents")
+    let vk_root = std.path.join(contents, win32_vulkan.MVK_PACKAGE_ROOT)
+    let has_vk = (try std.sys.Fs.lstat(vk_root)).is_ok()
+    let allowed_driver = std.path.normalize(std.path.join(contents, win32_vulkan.MVK_PACKAGE_DRIVER))
+    let sc_norm = std.path.normalize(shader_cache)
+    let stack: Vec<str> = [app_root.clone()]
+    while !stack.is_empty() {
+        let dir = try { stack.pop()? } catch { NotFound { .. } => break }
+        let entries = match (try std.sys.Fs.list(dir)) {
+            .Ok(es) => move es
+            .Err(e) => return .Err("list '$dir': ${e.kind}")
+        }
+        for ent in entries {
+            let file = std.path.join(dir, ent.name)
+            if std.path.normalize(file) == sc_norm { continue }
+            match factory_doctor.lstat_kind(file) {
+                .Some(.Dir) => { stack.push(move file); continue }
+                _ => {}
+            }
+            let name = port_manifest.to_ascii_lower(ent.name)
+            if has_vk && (
+                name.ends_with(".request-v1.json")
+                || name.ends_with(".linked-v1.json")
+                || (name == "libmoltenvk.dylib" && std.path.normalize(file) != allowed_driver)
+                || name == "vulkan-store" || name == "glslangvalidator"
+                || name == "spirv-cross" || name == "spirv-opt"
+                || name == "metal" || name == "metallib" || name == "dxc"
+            ) {
+                return .Err("unexpected Vulkan packaging input or tool: $file")
+            }
+            if name.ends_with(".mtl4a") || name.ends_with(".aw2s")
+                || name == "dxil-metald"
+                || name == "libmetalirconverter.dylib"
+                || name == "libdxilconv.dylib"
+            {
+                return .Err("unexpected shader or build artifact outside the sealed inventory: $file")
+            }
+        }
+    }
+    .Ok(())
+}
+
+// ---------------------------------------------------------------------------
+// Exact Rust-parity offline Metal toolchain (`metal-offline/v1`)
+// ---------------------------------------------------------------------------
+
+priv struct ExactMetalToolchain {
+    sdk: str
+    metal_bin: str
+    metallib_bin: str
+    flags: Vec<str>
+    identity: str
+}
+
+priv fn pf_metal_compile_flags(target: shader_types.MetalTarget) -> Vec<str> {
+    let flags: Vec<str> = [
+        "-std=${target.msl.std_version}",
+        "-O2",
+        "-Wno-unused-variable",
+        "-mtargetos=${target.os_string("")}",
+        if target.msl.fast_math { "-ffast-math" } else { "-fno-fast-math" },
+        if target.msl.fast_math { "-ffp-contract=fast" } else { "-ffp-contract=off" },
+        "-Werror=date-time",
+    ]
+    if target.msl.rtz_fp_conversion {
+        flags.push("-fmetal-rtz-fp-conversion")
+    }
+    flags
+}
+
+priv fn pf_metal_clean_env(sdk: str) -> Vec<str> needs { std.sys.Env } {
+    let out: Vec<str> = []
+    for pair in std.sys.Env.vars() {
+        let k = pair.0
+        if k == "SDKROOT" || k == "MACOSX_DEPLOYMENT_TARGET" || k == "IPHONEOS_DEPLOYMENT_TARGET"
+            || k == "CPATH" || k == "C_INCLUDE_PATH" || k == "CPLUS_INCLUDE_PATH"
+            || k == "CCC_OVERRIDE_OPTIONS"
+        {
+            continue
+        }
+        out.push("$k=${pair.1}")
+    }
+    out.push("SDKROOT=$sdk")
+    out
+}
+
+priv fn pf_first_line(s: str) -> str {
+    for line in s.split("\n") {
+        let t = line.trim()
+        if !t.is_empty() { return t }
+    }
+    ""
+}
+
+priv fn pf_macho_uuid_hex(bin_path: str) -> str needs { std.sys.Fs } fails { CmdError } {
+    let resolved = try { std.sys.Fs.resolve(bin_path)? } catch {
+        e => fail runtime_error("resolve '$bin_path': ${e.kind}")
+    }
+    let bytes = try { std.sys.Fs.read_regular_bounded_nofollow(resolved, 256u64 * 1024u64 * 1024u64)? } catch {
+        e => fail runtime_error("read '$bin_path': ${e.kind}")
+    }
+    let info = try { factory_bundle.inspect_arm64_image(bytes.view_of())? } catch {
+        e => fail runtime_error("inspect '$bin_path': ${e.to_string()}")
+    }
+    let .Some(uuid) = info.uuid else {
+        fail runtime_error("cannot read Mach-O build UUID at $bin_path")
+    }
+    let out = ""
+    for i in 0u64..16u64 {
+        std.text.push_hex_u64(mut out, uuid[i].to_u64(), 2u64)
+    }
+    out
+}
+
+priv fn resolve_vulkan_metal_toolchain(
+    target: shader_types.MetalTarget,
+) -> ExactMetalToolchain needs { std.sys.Fs, std.sys.Env, std.sys.Process } fails { CmdError } {
+    let sdk_name = target.platform.sdk()
+    let sdk = pf_first_line(run_tool_checked("xcrun", ["--sdk", sdk_name.clone(), "--show-sdk-path"], "xcrun --show-sdk-path")?.stdout)
+    let sdk_ver = pf_first_line(run_tool_checked("xcrun", ["--sdk", sdk_name.clone(), "--show-sdk-version"], "xcrun --show-sdk-version")?.stdout)
+    let sdk_build = pf_first_line(run_tool_checked("xcrun", ["--sdk", sdk_name.clone(), "--show-sdk-build-version"], "xcrun --show-sdk-build-version")?.stdout)
+    let metal_bin = pf_first_line(run_tool_checked("xcrun", ["--sdk", sdk_name.clone(), "--find", "metal"], "xcrun --find metal")?.stdout)
+    let metallib_bin = pf_first_line(run_tool_checked("xcrun", ["--sdk", sdk_name.clone(), "--find", "metallib"], "xcrun --find metallib")?.stdout)
+    let flags = pf_metal_compile_flags(target)
+    let probe_args: Vec<str> = []
+    for f in flags { probe_args.push(f.clone()) }
+    for extra in ["-x", "metal", "-S", "-emit-llvm", "/dev/null", "-o", "-"] {
+        probe_args.push(extra.clone())
+    }
+    let probe_out = pf_run_with_env(metal_bin, probe_args.view_of(), pf_metal_clean_env(sdk), .None)?
+    if output_exit_code(probe_out) != 0i32 {
+        fail runtime_error("metal target probe failed: ${probe_out.stderr.trim()}")
+    }
+    let triple = ""
+    for line in probe_out.stdout.split("\n") {
+        let t = line.trim()
+        if t.starts_with("target triple = \"") && t.ends_with("\"") && t.len() > 18u64 {
+            triple = t[17u64..(t.len() - 1u64)].clone()
+            break
+        }
+    }
+    if triple.is_empty() {
+        fail runtime_error("metal did not report an AIR target triple")
+    }
+    let metal_ver = pf_first_line(run_tool_checked(metal_bin, ["--version"], "metal --version")?.stdout)
+    let metallib_ver = pf_first_line(run_tool_checked(metallib_bin, ["--version"], "metallib --version")?.stdout)
+    let metal_uuid = pf_macho_uuid_hex(metal_bin)?
+    let metallib_uuid = pf_macho_uuid_hex(metallib_bin)?
+    let flags_str = std.text.join(flags, " ")
+    let identity = "metal-offline/v1 sdk=$sdk_name $sdk_ver ($sdk_build) target=$triple compiler=$metal_ver ($metal_uuid) linker=$metallib_ver ($metallib_uuid) flags=$flags_str"
+    ExactMetalToolchain { sdk, metal_bin, metallib_bin, flags, identity }
+}
+
+priv fn compile_msl_to_metallib_exact(
+    tc: ExactMetalToolchain,
+    msl_source: str,
+    work_dir: str,
+    index: u64,
+) -> Vec<u8> needs { std.sys.Fs, std.sys.Env, std.sys.Process } fails { CmdError } {
+    let src_p = std.path.join(work_dir, "s_$index.metal")
+    let air_p = std.path.join(work_dir, "s_$index.air")
+    let lib_p = std.path.join(work_dir, "s_$index.metallib")
+    try { std.sys.write_text(src_p, msl_source)? } catch {
+        e => fail runtime_error("write MSL temp file: ${e.kind}")
+    }
+    let margs: Vec<str> = []
+    for f in tc.flags { margs.push(f.clone()) }
+    for extra in ["-x", "metal", "-c", src_p, "-o", air_p.clone()] {
+        margs.push(extra.clone())
+    }
+    let mout = pf_run_with_env(tc.metal_bin, margs.view_of(), pf_metal_clean_env(tc.sdk), .None)?
+    if output_exit_code(mout) != 0i32 {
+        fail runtime_error("metal compile failed: ${mout.stderr.trim()}")
+    }
+    let lout = pf_run_with_env(tc.metallib_bin, [air_p, "-o", lib_p.clone()], pf_metal_clean_env(tc.sdk), .None)?
+    if output_exit_code(lout) != 0i32 {
+        fail runtime_error("metallib link failed: ${lout.stderr.trim()}")
+    }
+    let raw = try { std.sys.Fs.read_regular_bounded_nofollow(lib_p, win32_vulkan.MVK_STORE_MAX_BLOB_BYTES)? } catch {
+        e => fail runtime_error("read compiled metallib: ${e.kind}")
+    }
+    std.bytes.Bytes.into_vec(move raw)
+}
+
+// ---------------------------------------------------------------------------
+// Native launcher emission (`Contents/MacOS/<exec_ident>`)
+// ---------------------------------------------------------------------------
+
+priv fn pf_c_escape(s: str) -> str {
+    let b = std.bytes.Bytes.with_capacity(s.len() + 4u64)
+    let raw: [u8] = s
+    for i in 0u64..raw.len() {
+        let ch = raw[i]
+        if ch == '\\' { b.push_str("\\\\") }
+        else if ch == '"' { b.push_str("\\\"") }
+        else if ch == '\n' { b.push_str("\\n") }
+        else if ch == '\r' { b.push_str("\\r") }
+        else if ch >= 32u8 && ch < 127u8 { b.push_byte(ch) }
+        else { b.push_byte('\\'); b.push_byte('0' + (ch >> 6)); b.push_byte('0' + ((ch >> 3) & 7u8)); b.push_byte('0' + (ch & 7u8)) }
+    }
+    (try b.to_str()).ok() ?? ""
+}
+
+priv struct VulkanLauncherSpec {
+    macos_dir: str
+    res_dir: str
+    exec_ident: str
+    display_name: str
+    exe_rel: str
+    pkg_id: str
+    scratch: str
+}
+
+priv fn install_vulkan_launcher(spec: VulkanLauncherSpec, kit_opt: Option<ShaderKit>) needs { std.sys.Fs, std.sys.Process } fails { CmdError } {
+    let launcher_dst = std.path.join(spec.macos_dir, spec.exec_ident)
+    if kit_opt is .Some(kit) && kit.hashes.contains("port-game-launcher") {
+        let src = shader_kit_copy_verified(kit, "port-game-launcher", true)?
+        let _ = run_tool_checked("/bin/cp", [src, launcher_dst.clone()], "copy port-game-launcher")?
+        let _ = run_tool_checked("/bin/chmod", ["0755", launcher_dst], "chmod launcher")?
+        let meta = factory_json.JsonObj.with_capacity(14)
+        meta.str("title", spec.display_name)
+        meta.str("store", "custom")
+        meta.str("app_id", port_manifest.to_ascii_lower(spec.exec_ident))
+        meta.str("steam_id", "")
+        meta.str("exe_rel", spec.exe_rel)
+        meta.str("cache_key", port_manifest.to_ascii_lower(spec.exec_ident))
+        meta.u64("image_base", 0u64)
+        meta.u64("size_of_image", 0u64)
+        meta.u64("static_modules", 0u64)
+        meta.u64("aot_count", 0u64)
+        meta.str("aot_dylib", "")
+        meta.str_array("extra_dylibs", [])
+        meta.str("namespace", "")
+        meta.str("compiler", "native")
+        meta.str("profile", "")
+        meta.str("vulkan", spec.pkg_id)
+        let ljson = std.path.join(spec.res_dir, "launcher.json")
+        try { std.sys.write_text(ljson, "${meta.build().to_json()}\n")? } catch { e => fail runtime_error("write launcher.json: ${e.kind}") }
+        let _ = run_tool_checked("/bin/chmod", ["0644", ljson], "chmod launcher.json")?
+        return
+    }
+    let esc_title = pf_c_escape(spec.display_name)
+    let esc_exe = pf_c_escape(spec.exe_rel)
+    let esc_pkg = pf_c_escape(spec.pkg_id)
+    let src_c = std.path.join(spec.scratch, "vk_launcher.c")
+    let c_code = """
+        #define _DARWIN_C_SOURCE 1
+        #include <limits.h>
+        #include <mach-o/dyld.h>
+        #include <stdio.h>
+        #include <stdlib.h>
+        #include <string.h>
+        #include <sys/stat.h>
+        #include <unistd.h>
+        extern char **environ;
+        static int is_reg_file(const char *p) {
+            struct stat st;
+            return lstat(p, &st) == 0 && S_ISREG(st.st_mode);
+        }
+        static void strip_dyld_env(void) {
+            if (!environ) return;
+            size_t cap = 64, n = 0;
+            char **keys = (char **)malloc(cap * sizeof(char *));
+            if (!keys) _exit(1);
+            for (char **e = environ; *e; e++) {
+                if (strncmp(*e, "DYLD_", 5) == 0) {
+                    const char *eq = strchr(*e, '=');
+                    size_t kl = eq ? (size_t)(eq - *e) : strlen(*e);
+                    if (n == cap) { cap *= 2; keys = (char **)realloc(keys, cap * sizeof(char *)); if (!keys) _exit(1); }
+                    char *k = (char *)malloc(kl + 1);
+                    if (!k) _exit(1);
+                    memcpy(k, *e, kl); k[kl] = '\\0';
+                    keys[n++] = k;
+                }
+            }
+            for (size_t i = 0; i < n; i++) { unsetenv(keys[i]); free(keys[i]); }
+            free(keys);
+        }
+        int main(int argc, char **argv) {
+            for (int i = 1; i < argc; i++) {
+                if (strcmp(argv[i], "--aot-info") == 0) {
+                    printf("=== Native ARM64 Game Bundle Launcher: $esc_title ===\\n");
+                    printf("  Original PE Executable : $esc_exe\\n");
+                    printf("  Bundled Shader Helper  : false\\n");
+                    printf("  Bundled Metal IR Conv  : false\\n");
+                    printf("  Bundled MoltenVK (VK)  : true\\n");
+                    printf("  Shader Mode            : precompiled\\n");
+                    printf("  Shader Compiler        : native\\n");
+                    printf("  Vulkan Package         : $esc_pkg\\n");
+                    return 0;
+                }
+            }
+            char raw[PATH_MAX]; uint32_t sz = (uint32_t)sizeof(raw);
+            if (_NSGetExecutablePath(raw, &sz) != 0) _exit(1);
+            char self[PATH_MAX];
+            if (!realpath(raw, self)) _exit(1);
+            char *sl = strrchr(self, '/');
+            if (!sl) _exit(1);
+            *sl = '\\0';
+            char contents[PATH_MAX];
+            if (snprintf(contents, sizeof(contents), "%s/..", self) >= (int)sizeof(contents)) _exit(1);
+            char contents_real[PATH_MAX];
+            if (!realpath(contents, contents_real)) _exit(1);
+            char runner[PATH_MAX], game_dir[PATH_MAX], pe[PATH_MAX], manifest[PATH_MAX], driver[PATH_MAX];
+            if (snprintf(runner, sizeof(runner), "%s/MacOS/port-runner", contents_real) >= (int)sizeof(runner)
+                || snprintf(game_dir, sizeof(game_dir), "%s/Resources/Game", contents_real) >= (int)sizeof(game_dir)
+                || snprintf(pe, sizeof(pe), "%s/$esc_exe", game_dir) >= (int)sizeof(pe)
+                || snprintf(manifest, sizeof(manifest), "%s/Resources/game.toml", contents_real) >= (int)sizeof(manifest)
+                || snprintf(driver, sizeof(driver), "%s/Frameworks/libMoltenVK.dylib", contents_real) >= (int)sizeof(driver)) _exit(1);
+            if (!is_reg_file(runner) || !is_reg_file(manifest) || !is_reg_file(pe)) {
+                fprintf(stderr, "Vulkan package requires its bundled PE, manifest and runner\\n");
+                return 1;
+            }
+            strip_dyld_env();
+            unsetenv("PORT_CHILD_PROCESS");
+            setenv("PORT_VULKAN_BACKEND", "moltenvk", 1);
+            setenv("PORT_VULKAN_DYLIB", driver, 1);
+            setenv("PORT_VULKAN_SHADER_MODE", "cache-only", 1);
+            setenv("PORT_SHADER_BACKEND", "cache-only", 1);
+            setenv("PORT_GAME_DIR", game_dir, 1);
+            setenv("PORT_MANIFEST", manifest, 1);
+            char **nargv = (char **)malloc(((size_t)argc + 8) * sizeof(char *));
+            if (!nargv) _exit(1);
+            int k = 0;
+            nargv[k++] = runner;
+            nargv[k++] = "--require-vulkan-package";
+            nargv[k++] = "$esc_pkg";
+            nargv[k++] = "--game-dir";
+            nargv[k++] = game_dir;
+            nargv[k++] = "--exe";
+            nargv[k++] = "$esc_exe";
+            for (int i = 1; i < argc; i++) nargv[k++] = argv[i];
+            nargv[k] = NULL;
+            execv(runner, nargv);
+            perror("execv port-runner");
+            return 1;
+        }
+        """
+    try { std.sys.write_text(src_c, c_code)? } catch {
+        e => fail runtime_error("write launcher C source: ${e.kind}")
+    }
+    let _ = run_tool_checked(
+        "xcrun",
+        [
+            "clang", "-arch", "arm64", "-mmacosx-version-min=27.0",
+            "-O2", "-std=c11", "-Wall", "-Wextra", "-Werror",
+            src_c, "-o", launcher_dst.clone(),
+        ],
+        "compile Vulkan bundle launcher",
+    )?
+    let _ = run_tool_checked("/bin/chmod", ["0755", launcher_dst], "chmod launcher")?
+}
+
+// ---------------------------------------------------------------------------
+// Sealed Vulkan `bundle-app` / `steam-convert` driver
+// ---------------------------------------------------------------------------
+
+priv fn pf_codesign_target(
+    target: str,
+    sign_id: str,
+    entitlements: Option<str>,
+    is_executable: bool,
+    label: str,
+) needs { std.sys.Process } fails { CmdError } {
+    let args: Vec<str> = ["--force", "--sign", sign_id.clone()]
+    if sign_id != "-" && is_executable {
+        args.push("--options")
+        args.push("runtime")
+    }
+    if entitlements is .Some(ep) {
+        args.push("--entitlements")
+        args.push(ep.clone())
+    }
+    args.push(target.clone())
+    let _ = run_tool_checked("/usr/bin/codesign", args.view_of(), label)?
+}
+
+priv fn pf_insert_plist_entry(plist_xml: str, entry: str) -> str fails { CmdError } {
+    let .Some(pos) = pf_rfind_str(plist_xml, "</dict>") else {
+        fail runtime_error("missing generated plist dictionary")
+    }
+    let head: str = plist_xml[0..pos].clone()
+    let tail: str = plist_xml[pos..plist_xml.len()].clone()
+    "$head    $entry\n$tail"
+}
+
+priv fn cmd_bundle_app_vulkan(
+    opts: GlobalOptions,
+    a: BundleAppArgs,
+) -> CliOutput needs { std.sys.Fs, std.sys.Env, std.sys.Process, port_guest_mem.GuestMemSys } fails { CmdError } {
+    let cmd_label = a.command_name
+    if a.source.is_empty() || factory_doctor.contains_nul(a.source) {
+        fail usage_error("$cmd_label: invalid source path")
+    }
+    if a.out_path.is_empty() || factory_doctor.contains_nul(a.out_path) || !a.out_path.ends_with(".app") {
+        fail usage_error("$cmd_label: --out must be a non-empty path ending in '.app'")
+    }
+    let out_norm = std.path.normalize(a.out_path)
+    if out_norm == "/" || out_norm == "." || out_norm == ".." {
+        fail usage_error("$cmd_label: unsafe --out path '${a.out_path}'")
+    }
+    for seg in out_norm.split("/") {
+        if seg == ".." { fail usage_error("$cmd_label: --out must not contain '..' segments") }
+    }
+    let out_parent_v = match std.path.parent_view(out_norm) {
+        .Some(pv) if !pv.is_empty() => pv.to_owned()
+        _ => "."
+    }
+    let out_parent = resolve_or_norm(resolve_cli_read_path(out_parent_v))
+
+    if !a.min_os.trim().is_empty() && a.min_os.trim() != win32_vulkan.MVK_DEFAULT_MIN_MACOS {
+        fail usage_error("$cmd_label: sealed Vulkan bundles require --min-os ${win32_vulkan.MVK_DEFAULT_MIN_MACOS}")
+    }
+    if a.symlink_game {
+        fail usage_error("$cmd_label: sealed Vulkan bundles cannot use --symlink-game")
+    }
+
+    let kit_opt: Option<ShaderKit> = match a.vulkan.shader_kit {
+        .Some(kdir) => {
+            if (try std.sys.Fs.lstat(out_norm)).is_ok() {
+                fail usage_error("use a new output for --shader-kit: '$out_norm'")
+            }
+            let .Some(exe_raw) = port_guest_mem.current_exe_path() else {
+                fail verify_error("cannot determine executing port-factory path for --shader-kit")
+            }
+            .Some(shader_kit_open_with_exe(kdir, exe_raw)?)
+        }
+        .None => .None
+    }
+    defer {
+        if kit_opt is .Some(k) { remove_tree_best_effort(k.work) }
+    }
+
+    if a.vulkan.store.is_none() && a.vulkan.capture.is_none() {
+        fail usage_error("supply --vulkan-store or --vulkan-capture")
+    }
+    let .Some(raw_moltenvk) = a.vulkan.moltenvk else {
+        fail usage_error("Vulkan packaging requires --moltenvk FILE")
+    }
+    let .Some(raw_notices) = a.vulkan.notices else {
+        fail usage_error("Vulkan packaging requires --moltenvk-notices FILE")
+    }
+
+    let src_resolved = resolve_cli_read_path(a.source)
+    let src_st = match (try std.sys.Fs.stat(src_resolved)) {
+        .Ok(st) => st
+        .Err(_) => fail usage_error("$cmd_label: source not found: '${a.source}'")
+    }
+    let src_is_dir = src_st.kind == .Dir
+    if !src_is_dir && src_st.kind != .File {
+        fail usage_error("$cmd_label: source must be a .exe file or game directory: '${a.source}'")
+    }
+    let src_canon = try { std.sys.Fs.resolve(src_resolved)? } catch { std.sys.IoError { .. } => std.path.normalize(src_resolved) }
+    let manifest = load_optional_game_manifest(cmd_label, a.manifest_path)?
+    let game_root: str = if src_is_dir {
+        src_canon.clone()
+    } else {
+        match std.path.parent_view(src_canon) {
+            .Some(pv) if !pv.is_empty() => pv.to_owned()
+            _ => fail usage_error("$cmd_label: missing parent directory for source PE")
+        }
+    }
+    let exe_rel: str = if kit_opt.is_some() && a.manifest_path.is_some() {
+        let (_, _, rel) = shader_kit_manifest_target(src_canon, src_is_dir, manifest)?
+        move rel
+    } else {
+        match a.exe_name {
+            .Some(e) => e.clone()
+            .None => match manifest.exe {
+                .Some(e) if !e.trim().is_empty() => e.trim()
+                _ => if !src_is_dir {
+                    base_file_name(src_canon)
+                } else {
+                    match discover_primary_exe_in_dir(src_canon) {
+                        .Some(found) => move found
+                        .None => fail usage_error("$cmd_label: no .exe found in '$src_canon'")
+                    }
+                }
+            }
+        }
+    }
+    if exe_rel.contains("\\") || !factory_bundle.is_safe_relative_path(exe_rel) {
+        fail usage_error("$cmd_label: exe must be a game-relative POSIX path: '$exe_rel'")
+    }
+    if src_is_dir && (path_is_same_or_under(src_canon, out_norm) || path_is_same_or_under(out_norm, src_canon)) {
+        fail usage_error("$cmd_label: --out '$out_norm' and source '$src_canon' must not overlap")
+    }
+    check_vulkan_input_paths(a.vulkan, game_root, out_norm)?
+
+    let (eff_moltenvk, eff_notices) = match kit_opt {
+        .Some(kit) => shader_kit_prepare_vulkan(kit, raw_moltenvk, raw_notices)?
+        .None => (resolve_cli_read_path(raw_moltenvk), resolve_cli_read_path(raw_notices))
+    }
+    let runner_bin: str = match kit_opt {
+        .Some(kit) => shader_kit_copy_verified(kit, "port-runner", true)?
+        .None => resolve_runner_binary(a.runner_path)?
+    }
+
+    if (try std.sys.Fs.lstat(out_norm)).is_ok() {
+        if !a.force {
+            fail usage_error("$cmd_label: output bundle already exists: '$out_norm' (remove it or pass --force)")
+        }
+        remove_tree_best_effort(out_norm)
+    }
+
+    let display_name = match a.display_name {
+        .Some(n) => factory_bundle.sanitize_app_name(n)
+        .None => match manifest.name {
+            .Some(n) if !n.trim().is_empty() => factory_bundle.sanitize_app_name(n)
+            _ => factory_bundle.sanitize_app_name(strip_exe_suffix(base_file_name(exe_rel)))
+        }
+    }
+    let exec_ident = make_exec_ident(display_name)
+    if exec_ident == "port-runner" {
+        exec_ident = "GameLauncher"
+    }
+    let bundle_id = match a.bundle_id {
+        .Some(bid) => {
+            if !factory_bundle.is_valid_bundle_id(bid) {
+                fail usage_error("$cmd_label: invalid --bundle-id '$bid'")
+            }
+            bid.clone()
+        }
+        .None => factory_bundle.build_bundle_identifier(manifest.store, manifest.id, display_name)
+    }
+    if manifest.name.is_none() { manifest.name = .Some(display_name.clone()) }
+    if manifest.id.is_none() { manifest.id = .Some(port_manifest.to_ascii_lower(exec_ident)) }
+    manifest.exe = .Some(exe_rel.clone())
+    manifest.aot_dir = .Some("AotCache")
+
+    // Validate deployment target and compiler build id.
+    let target_env = std.sys.Env.var_non_empty("PORT_SHADER_TARGET")
+    let target = try { shader_types.resolve_target(target_env, .None, .None)? } catch {
+        e => fail usage_error("$cmd_label: invalid PORT_SHADER_TARGET: ${e.message()}")
+    }
+    if target.platform != .MacOS || target.min_os_major > 27u16 || (target.min_os_major == 27u16 && target.min_os_minor > 0u16) {
+        fail usage_error("expected a macOS Vulkan target compatible with the app minimum ${win32_vulkan.MVK_DEFAULT_MIN_MACOS}")
+    }
+    let compiler_build = std.sys.Env.var_non_empty("PORT_SHADER_BUILD") ?? win32_vulkan.MVK_STORE_DEFAULT_COMPILER_BUILD
+    let target_name = "${target.platform.as_str()}-${target.min_os_major}.${target.min_os_minor}"
+
+    // Stage into a sibling temp directory so no partial Vulkan package is exposed.
+    let stage_dir = pf_create_unique_temp_dir(out_parent, ".port-stage-vk")?
+    defer remove_tree_best_effort(stage_dir)
+    let payload_dir = std.path.join(stage_dir, "payload")
+    try { std.sys.Fs.make_dir_all(payload_dir)? } catch {
+        e => fail runtime_error("mkdir payload staging: ${e.kind}")
+    }
+
+    // Validate and copy notices.
+    let notices_raw = try { std.sys.Fs.read_regular_bounded_nofollow(eff_notices, 64u64 * 1024u64 * 1024u64)? } catch {
+        e => fail usage_error("reading --moltenvk-notices: ${e.kind}")
+    }
+    let notices_txt = try { std.text.from_utf8_slice(notices_raw.view_of())? } catch {
+        _ => fail usage_error("provide nonempty UTF-8 notices for this driver and its dependencies")
+    }
+    if notices_txt.trim().is_empty() {
+        fail usage_error("provide nonempty UTF-8 notices for this driver and its dependencies")
+    }
+    let nb = notices_raw.view_of()
+    for i in 0u64..nb.len() {
+        if nb[i] == 0u8 { fail usage_error("provide nonempty UTF-8 notices for this driver and its dependencies") }
+    }
+    try { std.sys.write_text(std.path.join(payload_dir, win32_vulkan.MVK_PACKAGE_NOTICES), notices_txt)? } catch {
+        e => fail runtime_error("write staged notices: ${e.kind}")
+    }
+
+    // Build or copy the closed Vulkan store inside `payload_dir/Store`.
+    let staged_store_dir = std.path.join(payload_dir, win32_vulkan.MVK_PACKAGE_STORE)
+    let store_summary = match a.vulkan.store {
+        .Some(src_store_raw) => {
+            let src_store = resolve_cli_read_path(src_store_raw)
+            let copied = match (provide { FactoryVulkanStoreFs } {
+                win32_vulkan.mvk_store_copy_canonical(src_store, staged_store_dir, .Some(target_name.clone()), .Some(compiler_build.clone()))
+            }) {
+                .Ok(s) => move s
+                .Err(e) => fail verify_error("verifying/copying --vulkan-store: ${e.format()}")
+            }
+            if a.vulkan.capture is .Some(cap_raw) {
+                let cap_dir = resolve_cli_read_path(cap_raw)
+                if (provide { FactoryVulkanStoreFs } {
+                    win32_vulkan.mvk_store_verify_capture(staged_store_dir, cap_dir, .Some(target_name.clone()), .Some(compiler_build.clone()))
+                }) is .Err(e) {
+                    fail verify_error("verifying --vulkan-store against --vulkan-capture: ${e.format()}")
+                }
+            }
+            move copied
+        }
+        .None => {
+            let .Some(cap_raw) = a.vulkan.capture else {
+                fail usage_error("supply --vulkan-store or --vulkan-capture")
+            }
+            let cap_dir = resolve_cli_read_path(cap_raw)
+            let tc = resolve_vulkan_metal_toolchain(target)?
+            let plan = match (provide { FactoryVulkanStoreFs } {
+                win32_vulkan.mvk_capture_compile_to_msl(cap_dir, target, compiler_build, tc.identity)
+            }) {
+                .Ok(p) => move p
+                .Err(e) => fail verify_error("building portable Vulkan store: ${e.format()}")
+            }
+            let compile_dir = std.path.join(stage_dir, "msl")
+            try { std.sys.Fs.make_dir_all(compile_dir)? } catch {
+                e => fail runtime_error("mkdir msl scratch: ${e.kind}")
+            }
+            let compiled_libs: Vec<(str, Vec<u8>)> = Vec.with_capacity(plan.unique_units.len())
+            for i in 0u64..plan.unique_units.len() {
+                let unit = plan.unique_units[i]
+                let lib_bytes = compile_msl_to_metallib_exact(tc, unit.msl_source, compile_dir, i)?
+                compiled_libs.push((unit.msl_sha256.clone(), move lib_bytes))
+            }
+            match (provide { FactoryVulkanStoreFs } {
+                win32_vulkan.mvk_finalize_store_build(plan, compiled_libs.view_of(), staged_store_dir, cap_dir)
+            }) {
+                .Ok(s) => move s
+                .Err(e) => fail verify_error("finalizing portable Vulkan store: ${e.format()}")
+            }
+        }
+    }
+
+    // Create `.app` skeleton inside `out_norm` (cleaned up on error).
+    let contents = std.path.join(out_norm, "Contents")
+    let macos_dir = std.path.join(contents, "MacOS")
+    let fw_dir = std.path.join(contents, "Frameworks")
+    let res_dir = std.path.join(contents, "Resources")
+    let game_dst = std.path.join(res_dir, "Game")
+    let aot_dst = std.path.join(res_dir, "AotCache")
+    let shader_dst = std.path.join(res_dir, "ShaderCache")
+    let lic_dst = std.path.join(res_dir, "Licenses")
+    for d in [macos_dir.clone(), fw_dir.clone(), game_dst.clone(), aot_dst.clone(), shader_dst.clone(), lic_dst.clone()] {
+        try { std.sys.Fs.make_dir_all(d)? } catch {
+            e => fail runtime_error("$cmd_label: mkdir '$d' failed: ${e.kind}")
+        }
+    }
+    errdefer remove_tree_best_effort(out_norm)
+
+    // Write PkgInfo, Info.plist (without PortVulkanPackage yet), game.toml, and licenses.
+    let pkg_path = std.path.join(contents, "PkgInfo")
+    let pkg_bytes: Vec<u8> = []
+    for b in factory_bundle.PKG_INFO_BYTES { pkg_bytes.push(b) }
+    try { std.sys.Fs.write(pkg_path, pkg_bytes)? } catch {
+        e => fail runtime_error("$cmd_label: write PkgInfo failed: ${e.kind}")
+    }
+    let plist_cfg = factory_bundle.InfoPlistConfig {
+        platform: .MacOs
+        display_name: display_name.clone()
+        executable: exec_ident.clone()
+        bundle_id: bundle_id.clone()
+        min_os_version: win32_vulkan.MVK_DEFAULT_MIN_MACOS
+    }
+    let plist_xml = try { factory_bundle.render_info_plist(plist_cfg)? } catch { e => fail map_bundle(e) }
+    plist_xml = apply_bundle_game_mode_plist(plist_xml, a.game_mode)?
+    let plist_path = std.path.join(contents, "Info.plist")
+    try { std.sys.write_text(plist_path, plist_xml)? } catch {
+        e => fail runtime_error("$cmd_label: write Info.plist failed: ${e.kind}")
+    }
+    let manifest_dst = std.path.join(res_dir, "game.toml")
+    try { std.sys.write_text(manifest_dst, manifest.to_toml())? } catch {
+        e => fail runtime_error("$cmd_label: write game.toml failed: ${e.kind}")
+    }
+    let _ = run_tool_checked("/bin/chmod", ["0644", pkg_path, plist_path.clone(), manifest_dst.clone()], "chmod bundle metadata")?
+
+    if find_repo_root(opts.repo)? is .Some(repo_root) {
+        for lic_name in ["LICENSE-MIT", "LICENSE-APACHE", "LICENSE-LGPL-2.1", "THIRD_PARTY_NOTICES.md"] {
+            let lic_src = std.path.join(repo_root, lic_name)
+            if port_manifest.is_regular_file(lic_src) {
+                let dst = std.path.join(lic_dst, lic_name)
+                copy_file_cow(lic_src, dst, "copy $lic_name")?
+                let _ = run_tool_checked("/bin/chmod", ["0644", dst], "chmod $lic_name")?
+            }
+        }
+    }
+
+    // Copy pinned MoltenVK dylib & verify relocatable arm64 Mach-O contract.
+    if !port_manifest.is_regular_file(eff_moltenvk) {
+        fail usage_error("--moltenvk requires an explicit dylib file")
+    }
+    let driver_dst = std.path.join(contents, win32_vulkan.MVK_PACKAGE_DRIVER)
+    copy_file_cow(eff_moltenvk, driver_dst, "copy libMoltenVK.dylib")?
+    let _ = run_tool_checked("/bin/chmod", ["0755", driver_dst.clone()], "chmod libMoltenVK.dylib")?
+    check_moltenvk_driver_macho(driver_dst)?
+
+    // Copy runner binary strictly to `Contents/MacOS/port-runner`.
+    let runner_dst = std.path.join(macos_dir, "port-runner")
+    copy_file_cow(runner_bin, runner_dst, "copy port-runner")?
+    let _ = run_tool_checked("/bin/chmod", ["0755", runner_dst.clone()], "chmod port-runner")?
+
+    // Copy game payload.
+    let used_cow = false
+    if !src_is_dir {
+        copy_file_cow(src_canon, std.path.join(game_dst, base_file_name(src_canon)), "copy guest executable")?
+    } else {
+        used_cow = copy_dir_cow(src_canon, game_dst)?
+        let _ = try {
+            factory_bundle.prune_macos_payload_dir(game_dst, factory_bundle.PayloadCopyOptions { skip_installers: true })?
+        } catch {
+            e => fail map_bundle(e)
+        }
+    }
+
+    // Optional offline AOT prewarm BEFORE installing `Resources/VulkanShaders` and signing.
+    let aot_files_count: u64 = 0u64
+    if a.prewarm_aot && !a.static_aot {
+        let aot_scratch = std.path.join(stage_dir, "aot")
+        try { std.sys.Fs.make_dir_all(aot_scratch)? } catch {
+            e => fail runtime_error("mkdir aot scratch: ${e.kind}")
+        }
+        let rargs: Vec<str> = [
+            "--manifest", manifest_dst.clone(),
+            "--game-dir", game_dst.clone(),
+            "--prewarm-aot",
+            "--aot-dir", aot_scratch.clone(),
+            "--aot-max-blocks", "${effective_bundle_aot_max_blocks(a.aot_max_blocks)}",
+        ]
+        let pw = run_tool_status(runner_dst, rargs.view_of())?
+        if output_exit_code(pw) == 0i32 {
+            if (try std.sys.Fs.list(aot_scratch)) is .Ok(ents) {
+                for e in ents {
+                    if e.name.ends_with(".aot") {
+                        let sp = std.path.join(aot_scratch, e.name)
+                        if (try std.sys.Fs.lstat(sp)) is .Ok(st) && st.kind == .File && st.len > 0u64 {
+                            copy_file_cow(sp, std.path.join(aot_dst, e.name), "copy ${e.name}")?
+                            aot_files_count += 1u64
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    // Sign nested Mach-O binaries FIRST so `PortVulkanPackage` binds their final bytes.
+    let sign_id = a.sign_identity.clone() ?? "-"
+    let ent_path = std.path.join(stage_dir, "runner.entitlements")
+    let ent_xml = try {
+        factory_bundle.render_entitlements_plist(factory_bundle.EntitlementsConfig { allow_jit: true })?
+    } catch {
+        e => fail map_bundle(e)
+    }
+    try { std.sys.write_text(ent_path, ent_xml)? } catch {
+        e => fail runtime_error("write entitlements: ${e.kind}")
+    }
+    pf_codesign_target(driver_dst, sign_id, .None, false, "codesign libMoltenVK.dylib")?
+    pf_codesign_target(runner_dst, sign_id, .Some(ent_path), true, "codesign port-runner")?
+
+    // Atomically move `payload/` -> `Contents/Resources/VulkanShaders`, compute
+    // `PortVulkanPackage`, and write it into `Info.plist`.
+    let vk_dst = std.path.join(contents, win32_vulkan.MVK_PACKAGE_ROOT)
+    let _ = run_tool_checked("/bin/mv", [payload_dir, vk_dst], "install Resources/VulkanShaders")?
+    let pkg = match (provide { FactoryVulkanStoreFs } {
+        win32_vulkan.mvk_package_for_signing(contents, exe_rel, .Some(target_name.clone()), .Some(compiler_build.clone()))
+    }) {
+        .Ok(p) => move p
+        .Err(e) => fail verify_error("computing Vulkan package identity: ${e.format()}")
+    }
+    if pkg.store.id != store_summary.id {
+        fail verify_error("Vulkan build changed before signing")
+    }
+    let updated_plist = pf_insert_plist_entry(plist_xml, win32_vulkan.mvk_package_plist_entry(pkg.id))?
+    try { std.sys.write_text(plist_path, updated_plist)? } catch {
+        e => fail runtime_error("write pinned Info.plist: ${e.kind}")
+    }
+    let _ = run_tool_checked("/bin/chmod", ["0644", plist_path], "chmod pinned Info.plist")?
+
+    // Install separate native launcher at `Contents/MacOS/<exec_ident>` so signing
+    // the outer `.app` bundle does not alter the already-hashed `MacOS/port-runner`.
+    let launcher_scratch = std.path.join(stage_dir, "launcher")
+    try { std.sys.Fs.make_dir_all(launcher_scratch)? } catch {
+        e => fail runtime_error("mkdir launcher scratch: ${e.kind}")
+    }
+    install_vulkan_launcher(VulkanLauncherSpec {
+        macos_dir: macos_dir.clone(), res_dir: res_dir.clone(), exec_ident: exec_ident.clone(),
+        display_name: display_name.clone(), exe_rel: exe_rel.clone(), pkg_id: pkg.id.clone(), scratch: launcher_scratch,
+    }, kit_opt)?
+
+    if check_sealed_vulkan_extras(out_norm, shader_dst) is .Err(e) {
+        fail verify_error(e)
+    }
+
+    // Sign outer `.app` bundle ONCE (no `--deep`, preserving nested signatures).
+    pf_codesign_target(out_norm, sign_id, .None, true, "codesign sealed Vulkan bundle")?
+
+    // Verify package pin still matches after outer signing (proves `port-runner` untouched).
+    let post_pkg = match (provide { FactoryVulkanStoreFs } {
+        win32_vulkan.mvk_package_verify(contents, exe_rel, .Some(target_name.clone()), .Some(compiler_build.clone()))
+    }) {
+        .Ok(p) => move p
+        .Err(e) => fail verify_error("post-sign Vulkan package check failed: ${e.format()}")
+    }
+    if post_pkg.id != pkg.id {
+        fail verify_error("Vulkan package identity changed during signing")
+    }
+
+    let verified = false
+    let codesign_verified = false
+    if a.verify {
+        let vrep = factory_bundle.verify_bundle_with_options(
+            out_norm,
+            .MacOs,
+            factory_bundle.VerifyOptions { check_privacy_keys: true, check_symlinks: true },
+        )
+        if !vrep.passed() { fail verify_error(vrep.to_string()) }
+        verified = true
+        if a.codesign_verify {
+            let _ = run_tool_checked("/usr/bin/codesign", ["--verify", "--deep", "--strict", out_norm.clone()], "codesign --verify")?
+            codesign_verified = true
+        }
+    }
+
+    let desc = win32_vulkan.mvk_package_description(pkg)
+    if opts.json {
+        let d = factory_json.JsonObj.with_capacity(16)
+        d.str("app_path", out_norm)
+        d.str("display_name", display_name)
+        d.str("executable", exec_ident)
+        d.str("bundle_id", bundle_id)
+        d.str("exe", exe_rel)
+        d.str("vulkan_package", desc)
+        d.str("package_id", pkg.id)
+        d.str("inventory_id", pkg.store.id)
+        d.u64("aot_files", aot_files_count)
+        d.bool("cow_cloned", used_cow)
+        d.bool("signed", true)
+        d.str("sign_identity", sign_id)
+        d.bool("verified", verified)
+        d.bool("codesign_verified", codesign_verified)
+        return CliOutput.from_envelope(factory_json.JsonEnvelope.ok(cmd_label, d.build()), opts.pretty)
+    }
+    let b = std.text.Builder.with_capacity(512)
+    b.push_line("Bundled sealed Vulkan macOS app: $out_norm")
+    b.push_line("  Display name   : $display_name ($bundle_id)")
+    b.push_line("  Executable     : Contents/MacOS/$exec_ident -> MacOS/port-runner -> Game/$exe_rel")
+    b.push_line("  Vulkan package : $desc")
+    b.push_line("  AOT files      : $aot_files_count")
+    b.push_line("  Signed         : $sign_id")
+    b.push_line("  Verified       : bundle=${if verified { "PASS" } else { "skipped" }} codesign=${if codesign_verified { "PASS" } else { "skipped" }}")
+    CliOutput.ok_text(b.finish())
+}
+
+// ---------------------------------------------------------------------------
+// `bundle-verify` sealed Vulkan checks & launcher preflight
+// ---------------------------------------------------------------------------
+
+priv fn verify_vulkan_launch(
+    launcher_path: str,
+    driver_path: str,
+    pkg: win32_vulkan.MvkPackageSummary,
+) -> Result<str, str> needs { std.sys.Fs, std.sys.Env, std.sys.Process } {
+    if (try check_moltenvk_driver_macho(driver_path)) is .Err(e) {
+        return .Err(e.message)
+    }
+    let home = match (try pf_create_unique_temp_dir(std.sys.temp_dir(), "port-vulkan-verify")) {
+        .Ok(h) => h
+        .Err(e) => return .Err(e.message)
+    }
+    defer remove_tree_best_effort(home)
+    let launcher_canon = match (try std.sys.Fs.resolve(launcher_path)) {
+        .Ok(p) => p
+        .Err(e) => return .Err("resolve launcher: ${e.kind}")
+    }
+    let env_pairs: Vec<str> = [
+        "HOME=$home",
+        "CFFIXED_USER_HOME=$home",
+        "TMPDIR=$home",
+        "PATH=/usr/bin:/bin",
+        "PORT_LOG_DIR=$home/logs",
+        "PORT_HEADLESS=1",
+    ]
+    for key in ["MTL_DEBUG_LAYER", "MTL_SHADER_VALIDATION"] {
+        if std.sys.Env.var_non_empty(key) is .Some(v) {
+            env_pairs.push("$key=$v")
+        }
+    }
+    let out = match (try pf_run_with_env(launcher_canon, ["--verify-vulkan-package"], env_pairs, .Some(home.clone()))) {
+        .Ok(o) => o
+        .Err(e) => return .Err("starting the signed Vulkan launcher: ${e.message}")
+    }
+    let rc = output_exit_code(out)
+    let desc = win32_vulkan.mvk_package_description(pkg)
+    let prefix = "PORT_VK_PACKAGE verified $desc device="
+    let report: Option<str> = for line in out.stdout.split("\n") {
+        let t = line.trim()
+        if t.starts_with(prefix) && t.len() > prefix.len() {
+            break .Some(t)
+        }
+    } else {
+        .None
+    }
+    let .Some(rep) = report else {
+        return .Err("Vulkan launcher preflight failed (exit $rc): ${out.stdout.trim()} ${out.stderr.trim()}")
+    }
+    if rc != 0i32 {
+        return .Err("Vulkan launcher preflight failed (exit $rc): ${out.stdout.trim()} ${out.stderr.trim()}")
+    }
+    .Ok("$rep. Device libraries opened. Guest pipeline links and readbacks require a run")
+}
+
+priv fn verify_vulkan_bundle_checks(
+    app_root: str,
+    run_launch: bool,
+) -> Vec<factory_json.BundleCheck> needs { std.sys.Fs, std.sys.Env, std.sys.Process } {
+    let out: Vec<factory_json.BundleCheck> = []
+    let contents = std.path.join(app_root, "Contents")
+    if !port_manifest.is_directory(contents) { return out }
+    let required = match (provide { FactoryVulkanStoreFs } {
+        win32_vulkan.mvk_package_required(contents)
+    }) {
+        .Ok(r) => r
+        .Err(e) => {
+            out.push(factory_json.BundleCheck { name: "vulkan_store", status: .Fail, detail: e.format() })
+            return out
+        }
+    }
+    if !required { return out }
+
+    let shader_cache = std.path.join(contents, "Resources/ShaderCache")
+    if check_sealed_vulkan_extras(app_root, shader_cache) is .Err(e) {
+        out.push(factory_json.BundleCheck { name: "precompiled_payload", status: .Fail, detail: e })
+    }
+    let shaderd = std.path.join(contents, "MacOS/dxil-metald")
+    if (try std.sys.Fs.lstat(shaderd)).is_ok() {
+        out.push(factory_json.BundleCheck {
+            name: "shader_helper"
+            status: .Fail
+            detail: "unexpected dxil-metald in precompiled app"
+        })
+    } else {
+        out.push(factory_json.BundleCheck {
+            name: "shader_helper"
+            status: .Pass
+            detail: "precompiled app excludes dxil-metald"
+        })
+    }
+
+    let manifest_text = (try factory_doctor.read_text_file(std.path.join(contents, "Resources/game.toml"))).ok() ?? ""
+    let manifest = port_manifest.manifest.GameManifest.parse(manifest_text)
+    let primary = manifest.exe ?? ""
+    let pkg_res = provide { FactoryVulkanStoreFs } {
+        win32_vulkan.mvk_package_verify(contents, primary, .None, .None)
+    }
+    let pkg = match move pkg_res {
+        .Ok(p) => move p
+        .Err(e) => {
+            out.push(factory_json.BundleCheck { name: "vulkan_store", status: .Fail, detail: e.format() })
+            return out
+        }
+    }
+    let runner_path = std.path.join(contents, win32_vulkan.MVK_PACKAGE_RUNNER)
+    let runner_ok = factory_doctor.lstat_kind(runner_path) is .Some(.File)
+    let driver_path = std.path.join(contents, win32_vulkan.MVK_PACKAGE_DRIVER)
+    let driver_ok = (try check_moltenvk_driver_macho(driver_path)).is_ok()
+    let exec_name = read_plist_str(std.path.join(contents, "Info.plist"), "CFBundleExecutable") ?? ""
+    let launcher_path = std.path.join(contents, "MacOS/$exec_name")
+    let launcher_ok = !exec_name.is_empty() && !exec_name.contains("/")
+        && factory_doctor.lstat_kind(launcher_path) is .Some(.File)
+    if !runner_ok || !driver_ok || !launcher_ok {
+        out.push(factory_json.BundleCheck {
+            name: "vulkan_store"
+            status: .Fail
+            detail: "Vulkan package requires its native launcher, renderer, and valid relocatable MoltenVK driver"
+        })
+        return out
+    }
+    out.push(factory_json.BundleCheck {
+        name: "vulkan_store"
+        status: .Pass
+        detail: win32_vulkan.mvk_package_description(pkg)
+    })
+
+    let prior_failed = for c in out {
+        if c.status is .Fail { break true }
+    } else {
+        false
+    }
+    if run_launch && !prior_failed {
+        match verify_vulkan_launch(launcher_path, driver_path, pkg) {
+            .Ok(detail) => out.push(factory_json.BundleCheck { name: "vulkan_startup", status: .Pass, detail })
+            .Err(err) => {
+                out.push(factory_json.BundleCheck { name: "vulkan_startup", status: .Fail, detail: err })
+                return out
+            }
+        }
+        let info_out = match (try pf_run_with_env(launcher_path, ["--aot-info"], [], .None)) {
+            .Ok(o) => o
+            .Err(e) => {
+                out.push(factory_json.BundleCheck { name: "cold_launcher_info", status: .Fail, detail: e.message })
+                return out
+            }
+        }
+        let stdout = info_out.stdout
+        let info_ok = output_exit_code(info_out) == 0i32
+            && !stdout.contains("Bundled Metal IR Conv  : true")
+            && !stdout.contains("Bundled Shader Helper  : true")
+            && stdout.contains("Shader Mode            : precompiled")
+            && stdout.contains("Vulkan Package         : ${pkg.id}")
+        out.push(factory_json.BundleCheck {
+            name: "cold_launcher_info"
+            status: if info_ok { .Pass } else { .Fail }
+            detail: if info_ok {
+                "launcher pins the verified shader inventories"
+            } else {
+                "launcher disagrees with precompiled profile: ${stdout.trim()}"
+            }
+        })
+    }
+    out
+}

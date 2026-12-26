@@ -1,0 +1,1058 @@
+// SPDX-License-Identifier: MIT OR Apache-2.0
+/// Sealed Vulkan shader-store capture inspection, offline rebuild planning,
+/// canonical copy, and `port-vulkan-package-v1` macOS bundle verification
+/// matching Rust `crates/dxil-metal/src/vulkan_store/{capture,build,playback}.rs`,
+/// `crates/dxil-metal/src/vulkan_bundle.rs`, and
+/// `crates/win32-rt/src/misc/vulkan_1.rs::verify_packaged_driver`.
+///
+/// Uses only `VulkanStoreFs` (default `.Unavailable`) and `MoltenVkSys`; keeps
+/// `win32-vulkan` strictly `caps: []` with zero Metal/ObjC imports or globals.
+namespace win32_vulkan
+
+/// Relative bundle subtree root for sealed Vulkan shader assets.
+pub const MVK_PACKAGE_ROOT: str = "Resources/VulkanShaders"
+/// Relative store directory inside `MVK_PACKAGE_ROOT`.
+pub const MVK_PACKAGE_STORE: str = "Store"
+/// Relative MoltenVK third-party notices filename inside `MVK_PACKAGE_ROOT`.
+pub const MVK_PACKAGE_NOTICES: str = "MoltenVK-notices.txt"
+/// Relative pinned MoltenVK dylib path inside `Contents/`.
+pub const MVK_PACKAGE_DRIVER: str = "Frameworks/libMoltenVK.dylib"
+/// Relative pinned runner executable path inside `Contents/`.
+pub const MVK_PACKAGE_RUNNER: str = "MacOS/port-runner"
+/// `Info.plist` key pinning the SHA-256 package identity.
+pub const MVK_PACKAGE_PLIST_KEY: str = "PortVulkanPackage"
+/// Default macOS deployment target required by sealed Vulkan packages.
+pub const MVK_DEFAULT_MIN_MACOS: str = shader_types.DEFAULT_MIN_MACOS
+/// Default compiler build tag written to `inventory.json` when `PORT_SHADER_BUILD` is unset.
+pub const MVK_STORE_DEFAULT_COMPILER_BUILD: str = "blood-vulkan-v1"
+
+priv const MVK_D3D_INDEX_FILE: str = "precompiled.tsv"
+priv const MVK_PACKAGE_PLIST_KEY_TAG: str = "<key>PortVulkanPackage</key>"
+priv const MVK_MIN_OS_PLIST_KEY_TAG: str = "<key>LSMinimumSystemVersion</key>"
+
+/// One compiled stage reference recorded in a verified portable Vulkan store.
+@derive(Eq, Show)
+pub struct MvkStoreStageRef {
+    pub stage: u32
+    pub metal_entry: str
+    pub metallib_sha256: str
+}
+
+/// Verified metadata snapshot of an opened portable Vulkan store (`inventory.json`).
+@derive(Eq, Show)
+pub struct MvkStoreSummary {
+    pub id: str
+    pub target: str
+    pub compiler: str
+    pub toolchain: str
+    pub groups: u64
+    pub stages: u64
+    pub abi: MoltenVkDriverAbi
+    pub abi_uniform: bool
+    pub stage_refs: Vec<MvkStoreStageRef>
+    pub unique_metallibs: Vec<str>
+}
+
+/// Verified metadata snapshot of an opened private Vulkan shader capture.
+@derive(Eq, Show)
+pub struct MvkCaptureSummary {
+    pub requests: u64
+    pub batches: u64
+    pub unlinked: Vec<str>
+}
+
+/// One unique direct MSL translation unit ready for offline `metal` + `metallib`.
+@derive(Eq)
+pub struct MvkPreparedMslUnit {
+    pub msl_sha256: str
+    pub msl_source: str
+}
+
+/// Pure, handle-free offline store build plan produced from a verified capture.
+pub struct MvkPreparedStoreBuild {
+    priv target: shader_types.MetalTarget
+    priv compiler_build: str
+    priv toolchain_id: str
+    priv source_batches: Vec<Vec<str>>
+    priv groups: Vec<MvkPreparedGroup>
+    pub unique_units: Vec<MvkPreparedMslUnit>
+}
+
+priv struct MvkPreparedStage {
+    pub info: MvkDirectInfo
+    pub msl_sha256: str
+}
+
+priv struct MvkPreparedGroup {
+    pub key: str
+    pub request: MvkRecipe
+    pub stages: Vec<MvkPreparedStage>
+}
+
+/// Verified `port-vulkan-package-v1` macOS bundle summary.
+@derive(Eq, Show)
+pub struct MvkPackageSummary {
+    pub id: str
+    pub store: MvkStoreSummary
+    pub has_direct3d: bool
+    pub renderer_sha256: str
+    pub driver_sha256: str
+    pub primary_sha256: str
+}
+
+priv struct MvkOpenedCapture {
+    pub requests: Vec<(str, MvkRecipe)>
+    pub batches: Vec<Vec<str>>
+}
+
+priv fn mvk_clone_recipe(r: MvkRecipe) -> MvkRecipe {
+    let stages: Vec<MvkStageRequestDigest> = Vec.with_capacity(r.stages.len())
+    for i in 0u64..r.stages.len() {
+        let st = r.stages[i]
+        let spec: Vec<(u32, u32)> = Vec.with_capacity(st.specialization.len())
+        for j in 0u64..st.specialization.len() { spec.push(st.specialization[j]) }
+        stages.push(MvkStageRequestDigest {
+            stage: st.stage
+            words: st.words.clone()
+            entry: st.entry.clone()
+            specialization: move spec
+        })
+    }
+    let g_opt: Option<MvkGraphicsState> = match r.graphics {
+        .Some(g) => .Some(mvk_clone_graphics_state(g))
+        .None => .None
+    }
+    MvkRecipe {
+        driver: r.driver
+        stages: move stages
+        sets: mvk_clone_sets(r.sets.view_of())
+        pushes: mvk_clone_pushes(r.pushes.view_of())
+        graphics: move g_opt
+    }
+}
+
+priv fn mvk_join_rel(root: str, rel: str) -> Result<str, MvkShaderFailure> {
+    if mvk_validate_store_root(root) is .Err(e) {
+        return .Err(store_err(e.message()))
+    }
+    let cur = root.clone()
+    let raw: [u8] = rel
+    if raw.is_empty() || raw[0] == '/' || raw[0] == '\\' {
+        return .Err(store_err("expected a relative path"))
+    }
+    let start: u64 = 0u64
+    for i in 0u64..raw.len() {
+        let b = raw[i]
+        if b == '\\' || b == 0u8 {
+            return .Err(store_err("expected a POSIX relative path"))
+        }
+        if b == '/' {
+            let seg: str = rel[start..i].clone()
+            if seg.is_empty() || seg == "." || seg == ".." {
+                return .Err(store_err("invalid relative path segment"))
+            }
+            cur = if cur.ends_with("/") { "$cur$seg" } else { "$cur/$seg" }
+            start = i + 1u64
+        }
+    }
+    let tail: str = rel[start..raw.len()].clone()
+    if tail.is_empty() || tail == "." || tail == ".." {
+        return .Err(store_err("invalid relative path segment"))
+    }
+    .Ok(if cur.ends_with("/") { "$cur$tail" } else { "$cur/$tail" })
+}
+
+priv fn mvk_read_rel_regular(root: str, rel: str) -> Result<Vec<u8>, MvkShaderFailure> needs { VulkanStoreFs } {
+    if mvk_validate_store_root(root) is .Err(e) {
+        return .Err(store_err(e.message()))
+    }
+    let raw: [u8] = rel
+    if raw.is_empty() || raw[0] == '/' || raw[0] == '\\' {
+        return .Err(store_err("$rel: expected a relative path"))
+    }
+    // Check every intermediate directory without following symlinks.
+    let cur = root.clone()
+    let start: u64 = 0u64
+    for i in 0u64..raw.len() {
+        let b = raw[i]
+        if b == '\\' || b == 0u8 {
+            return .Err(store_err("$rel: expected a POSIX relative path"))
+        }
+        if b == '/' {
+            let seg: str = rel[start..i].clone()
+            if seg.is_empty() || seg == "." || seg == ".." {
+                return .Err(store_err("$rel: invalid relative path segment"))
+            }
+            cur = if cur.ends_with("/") { "$cur$seg" } else { "$cur/$seg" }
+            let ok_dir = match (try VulkanStoreFs.is_dir_nofollow(cur)) {
+                .Ok(v) => v
+                .Err(e) => return .Err(store_err("$rel: ${e.message()}"))
+            }
+            if !ok_dir {
+                return .Err(store_err("$rel: non-directory or symlink parent"))
+            }
+            start = i + 1u64
+        }
+    }
+    let tail: str = rel[start..raw.len()].clone()
+    if tail.is_empty() || tail == "." || tail == ".." {
+        return .Err(store_err("$rel: invalid relative path segment"))
+    }
+    let full = if cur.ends_with("/") { "$cur$tail" } else { "$cur/$tail" }
+    // Use a generous 512 MiB cap for signed runner/primary PE hashing (still bounded).
+    let cap: u64 = 512u64 * 1024u64 * 1024u64
+    match (try VulkanStoreFs.read_file(full, cap)) {
+        .Ok(bytes) => .Ok(move bytes)
+        .Err(e) => .Err(store_err("$rel: ${e.message()}"))
+    }
+}
+
+priv fn mvk_read_capture_module_words(root: str, id: str) -> Result<Vec<u32>, MvkShaderFailure> needs { VulkanStoreFs } {
+    let data = match mvk_store_read_blob(root, id, "spv") {
+        .Ok(d) => move d
+        .Err(e) => return .Err(move e)
+    }
+    if (data.len() % 4u64) != 0u64 || data.len() < 20u64 || data.len() > MVK_STORE_MAX_BLOB_BYTES {
+        return .Err(store_err("invalid original SPIR-V framing $id"))
+    }
+    let magic = data[0].to_u32() | (data[1].to_u32() << 8) | (data[2].to_u32() << 16) | (data[3].to_u32() << 24)
+    if magic != spirv_decode.SPIRV_MAGIC_LE {
+        return .Err(store_err("invalid original SPIR-V framing $id"))
+    }
+    let wcnt = data.len() / 4u64
+    let words: Vec<u32> = Vec.with_capacity(wcnt)
+    for i in 0u64..wcnt {
+        let base = i * 4u64
+        let w = data[base].to_u32()
+            | (data[base + 1u64].to_u32() << 8)
+            | (data[base + 2u64].to_u32() << 16)
+            | (data[base + 3u64].to_u32() << 24)
+        words.push(w)
+    }
+    .Ok(move words)
+}
+
+priv fn mvk_parse_recipe_canonical(data: [u8]) -> Result<MvkRecipe, MvkShaderFailure> {
+    let parsed: Result<MvkRecipe, MvkShaderFailure> = try {
+        let root = std.json.Cursor.new(data)
+        vk_parse_recipe(root)?
+    }
+    let rec = match move parsed {
+        .Ok(v) => move v
+        .Err(e) => return .Err(move e)
+    }
+    let re = mvk_encode_recipe_json(rec)
+    if !bytes_eq(re.view_of(), data) {
+        return .Err(store_err("noncanonical Vulkan record"))
+    }
+    .Ok(move rec)
+}
+
+priv fn mvk_parse_linked_canonical(data: [u8]) -> Result<Vec<str>, MvkShaderFailure> {
+    let parsed: Result<Vec<str>, MvkShaderFailure> = try {
+        let root = std.json.Cursor.new(data)
+        let out: Vec<str> = []
+        loop {
+            let nxt = try { root.next_elem()? } catch { e => fail store_err(e.format()) }
+            let .Some(el) = nxt else { break }
+            out.push(vk_jc_str(el)?)
+        }
+        out
+    }
+    let keys = match move parsed {
+        .Ok(v) => move v
+        .Err(e) => return .Err(move e)
+    }
+    let re = mvk_encode_linked_json(keys.view_of())
+    if !bytes_eq(re.view_of(), data) {
+        return .Err(store_err("noncanonical Vulkan record"))
+    }
+    .Ok(move keys)
+}
+
+priv fn mvk_split_once_dot(name: str) -> Option<(str, str)> {
+    let raw: [u8] = name
+    for i in 0u64..raw.len() {
+        if raw[i] == '.' {
+            return .Some((name[0..i].clone(), name[(i + 1u64)..raw.len()].clone()))
+        }
+    }
+    .None
+}
+
+priv fn mvk_capture_open_internal(root: str) -> Result<MvkOpenedCapture, MvkShaderFailure> needs { VulkanStoreFs } {
+    if !VulkanStoreFs.is_available() {
+        return .Err(store_err("filesystem hook unavailable"))
+    }
+    if mvk_validate_store_root(root) is .Err(e) {
+        return .Err(store_err(e.message()))
+    }
+    let is_dir = match (try VulkanStoreFs.is_dir_nofollow(root)) {
+        .Ok(v) => v
+        .Err(e) => return .Err(store_err(e.message()))
+    }
+    if !is_dir {
+        return .Err(store_err("expected a directory at $root"))
+    }
+    let listed = match (try VulkanStoreFs.list_dir(root)) {
+        .Ok(v) => move v
+        .Err(e) => return .Err(store_err(e.message()))
+    }
+    let file_names: Vec<str> = Vec.with_capacity(listed.len())
+    for i in 0u64..listed.len() {
+        let ent = listed[i]
+        if !ent.is_file || ent.is_symlink || ent.is_dir {
+            return .Err(store_err("unexpected non-file ${ent.name}"))
+        }
+        file_names.push(ent.name.clone())
+    }
+    file_names.sort()
+
+    let requests: Vec<(str, MvkRecipe)> = []
+    let req_keys: Set<str> = Set.new()
+    let batches: Vec<Vec<str>> = []
+    let modules: Set<str> = Set.new()
+    for i in 0u64..file_names.len() {
+        let name = file_names[i]
+        let .Some((id, kind)) = mvk_split_once_dot(name) else {
+            return .Err(store_err("unexpected capture file $name"))
+        }
+        if kind == MVK_STORE_REQUEST_EXT {
+            let raw = match mvk_store_read_blob(root, id, MVK_STORE_REQUEST_EXT) {
+                .Ok(d) => move d
+                .Err(e) => return .Err(move e)
+            }
+            let rec = match mvk_parse_recipe_canonical(raw.view_of()) {
+                .Ok(r) => move r
+                .Err(e) => return .Err(move e)
+            }
+            if mvk_check_recipe(id, rec) is .Err(e) { return .Err(move e) }
+            for si in 0u64..rec.stages.len() {
+                let _ = modules.insert(rec.stages[si].words.clone())
+            }
+            let _ = req_keys.insert(id.clone())
+            requests.push((move id, move rec))
+        } else if kind == MVK_STORE_LINKED_EXT {
+            let raw = match mvk_store_read_blob(root, id, MVK_STORE_LINKED_EXT) {
+                .Ok(d) => move d
+                .Err(e) => return .Err(move e)
+            }
+            let batch = match mvk_parse_linked_canonical(raw.view_of()) {
+                .Ok(b) => move b
+                .Err(e) => return .Err(move e)
+            }
+            if batch.is_empty() {
+                return .Err(store_err("empty Vulkan batch record"))
+            }
+            batches.push(move batch)
+        } else if kind == "spv" {
+            // Checked below against the referenced module set and total count.
+        } else {
+            return .Err(store_err("unexpected capture file $name"))
+        }
+    }
+    if requests.is_empty() {
+        return .Err(store_err("empty Vulkan capture"))
+    }
+    for i in 0u64..batches.len() {
+        let b = batches[i]
+        for j in 0u64..b.len() {
+            if !req_keys.contains(b[j]) {
+                return .Err(store_err("batch references missing Vulkan group ${b[j]}"))
+            }
+        }
+    }
+    let mod_items = modules.items_view()
+    for i in 0u64..mod_items.len() {
+        if mvk_read_capture_module_words(root, mod_items[i]) is .Err(e) {
+            return .Err(move e)
+        }
+    }
+    if file_names.len() != modules.len() + requests.len() + batches.len() {
+        return .Err(store_err("orphan file in Vulkan capture"))
+    }
+    requests.sort_by { a, b =>
+        if a.0 < b.0 { .Less } else if a.0 > b.0 { .Greater } else { .Equal }
+    }
+    batches.sort_by { a, b => str_vec_cmp(a.view_of(), b.view_of()) }
+    // Deduplicate sorted batches (matching Rust BTreeSet<Vec<String>>).
+    let dedup: Vec<Vec<str>> = Vec.with_capacity(batches.len())
+    for i in 0u64..batches.len() {
+        if dedup.is_empty() || !(str_vec_cmp(dedup[dedup.len() - 1u64].view_of(), batches[i].view_of()) is .Equal) {
+            dedup.push(batches[i].clone())
+        }
+    }
+    .Ok(MvkOpenedCapture { requests: move requests, batches: move dedup })
+}
+
+priv fn mvk_capture_unlinked_keys(cap: MvkOpenedCapture) -> Vec<str> {
+    let linked: Set<str> = Set.new()
+    for i in 0u64..cap.batches.len() {
+        let b = cap.batches[i]
+        for j in 0u64..b.len() { let _ = linked.insert(b[j].clone()) }
+    }
+    let out: Vec<str> = []
+    for i in 0u64..cap.requests.len() {
+        if !linked.contains(cap.requests[i].0) {
+            out.push(cap.requests[i].0.clone())
+        }
+    }
+    out
+}
+
+/// Strictly open and validate a private Vulkan capture directory.
+pub fn mvk_capture_inspect(root: str) -> Result<MvkCaptureSummary, MvkShaderFailure> needs { VulkanStoreFs } {
+    let cap = match mvk_capture_open_internal(root) {
+        .Ok(c) => move c
+        .Err(e) => return .Err(move e)
+    }
+    let unlinked = mvk_capture_unlinked_keys(cap)
+    .Ok(MvkCaptureSummary {
+        requests: cap.requests.len()
+        batches: cap.batches.len()
+        unlinked: move unlinked
+    })
+}
+
+priv fn mvk_summarize_store(opened: MvkOpenedStore) -> MvkStoreSummary {
+    let inv = opened.index.inventory
+    let stages_total: u64 = 0u64
+    let stage_refs: Vec<MvkStoreStageRef> = []
+    let lib_set: Set<str> = Set.new()
+    let unique_libs: Vec<str> = []
+    let first_abi = if !inv.groups.is_empty() { inv.groups[0].group.request.driver } else { MoltenVkDriverAbi {} }
+    let uniform = true
+    for i in 0u64..inv.groups.len() {
+        let ge = inv.groups[i]
+        if ge.group.request.driver != first_abi { uniform = false }
+        for si in 0u64..ge.group.stages.len() {
+            let art = ge.group.stages[si]
+            stages_total += 1u64
+            stage_refs.push(MvkStoreStageRef {
+                stage: ge.group.request.stages[si].stage
+                metal_entry: art.info.metal_entry.clone()
+                metallib_sha256: art.metallib_sha256.clone()
+            })
+            if lib_set.insert(art.metallib_sha256.clone()) {
+                unique_libs.push(art.metallib_sha256.clone())
+            }
+        }
+    }
+    unique_libs.sort()
+    MvkStoreSummary {
+        id: opened.index.sha256.clone()
+        target: inv.target.clone()
+        compiler: inv.compiler.clone()
+        toolchain: inv.toolchain.clone()
+        groups: inv.groups.len()
+        stages: stages_total
+        abi: first_abi
+        abi_uniform: uniform
+        stage_refs: move stage_refs
+        unique_metallibs: move unique_libs
+    }
+}
+
+/// Strictly open and verify a compiled portable Vulkan store (`inventory.json`).
+pub fn mvk_store_inspect(
+    root: str,
+    target_env: Option<str>,
+    build_env: Option<str>,
+) -> Result<MvkStoreSummary, MvkShaderFailure> needs { VulkanStoreFs } {
+    let opened = match mvk_store_open(root, target_env, build_env) {
+        .Ok(s) => move s
+        .Err(e) => return .Err(move e)
+    }
+    .Ok(mvk_summarize_store(opened))
+}
+
+priv fn mvk_batches_eq(a: [Vec<str>], b: [Vec<str>]) -> bool {
+    if a.len() != b.len() { return false }
+    for i in 0u64..a.len() {
+        if !(str_vec_cmp(a[i].view_of(), b[i].view_of()) is .Equal) { return false }
+    }
+    true
+}
+
+priv fn mvk_opened_store_matches_capture(opened: MvkOpenedStore, cap: MvkOpenedCapture) -> Result<(), MvkShaderFailure> {
+    let inv = opened.index.inventory
+    if !mvk_batches_eq(inv.source_batches.view_of(), cap.batches.view_of())
+        || inv.groups.len() != cap.requests.len()
+    {
+        return .Err(store_err("Vulkan inventory differs from the requested capture"))
+    }
+    for i in 0u64..cap.requests.len() {
+        let key = cap.requests[i].0
+        let .Some(gi) = mvk_store_find_group(inv, key) else {
+            return .Err(store_err("Vulkan inventory differs from the requested capture"))
+        }
+        if inv.groups[gi].group.request != cap.requests[i].1 {
+            return .Err(store_err("Vulkan inventory differs from the requested capture"))
+        }
+    }
+    .Ok(())
+}
+
+/// Verify that `store_root` matches `capture_root` exactly (batches + recipes).
+pub fn mvk_store_verify_capture(
+    store_root: str,
+    capture_root: str,
+    target_env: Option<str>,
+    build_env: Option<str>,
+) -> Result<MvkStoreSummary, MvkShaderFailure> needs { VulkanStoreFs } {
+    let opened = match mvk_store_open(store_root, target_env, build_env) {
+        .Ok(s) => move s
+        .Err(e) => return .Err(move e)
+    }
+    let cap = match mvk_capture_open_internal(capture_root) {
+        .Ok(c) => move c
+        .Err(e) => return .Err(move e)
+    }
+    if mvk_opened_store_matches_capture(opened, cap) is .Err(e) { return .Err(move e) }
+    .Ok(mvk_summarize_store(opened))
+}
+
+/// Copy only `inventory.json` and referenced `<sha256>.metallib` blobs from
+/// `src_root` into `dst_root`, then reopen `dst_root` and require identical `id`.
+pub fn mvk_store_copy_canonical(
+    src_root: str,
+    dst_root: str,
+    target_env: Option<str>,
+    build_env: Option<str>,
+) -> Result<MvkStoreSummary, MvkShaderFailure> needs { VulkanStoreFs } {
+    let src = match mvk_store_open(src_root, target_env, build_env) {
+        .Ok(s) => move s
+        .Err(e) => return .Err(move e)
+    }
+    let summary = mvk_summarize_store(src)
+    if (try VulkanStoreFs.make_dir_all(dst_root)) is .Err(e) {
+        return .Err(store_err(e.message()))
+    }
+    for i in 0u64..summary.unique_metallibs.len() {
+        let leaf = "${summary.unique_metallibs[i]}.metallib"
+        let bytes = match mvk_store_read_blob(src_root, summary.unique_metallibs[i], "metallib") {
+            .Ok(d) => move d
+            .Err(e) => return .Err(move e)
+        }
+        if mvk_store_put_idempotent(dst_root, leaf, bytes.view_of()) is .Err(e) {
+            return .Err(move e)
+        }
+    }
+    let idx_bytes = match mvk_store_read_file(src_root, MVK_STORE_INDEX_FILE) {
+        .Ok(d) => move d
+        .Err(e) => return .Err(move e)
+    }
+    if mvk_store_put_idempotent(dst_root, MVK_STORE_INDEX_FILE, idx_bytes.view_of()) is .Err(e) {
+        return .Err(move e)
+    }
+    let copy = match mvk_store_open(dst_root, target_env, build_env) {
+        .Ok(s) => move s
+        .Err(e) => return .Err(move e)
+    }
+    if copy.index.sha256 != summary.id {
+        return .Err(store_err("Vulkan inventory changed while copying"))
+    }
+    .Ok(mvk_summarize_store(copy))
+}
+
+priv fn mvk_unpack_msl_source_envelope(stage: MvkDirectStage) -> Result<str, MvkShaderFailure> {
+    if stage.words.is_empty() || stage.words[0] != MVK_MSL_SOURCE_MAGIC {
+        return .Err(store_err("expected a direct MSL translation for every Vulkan stage"))
+    }
+    let data = spirv_decode.encode_words_le(stage.words[1u64..stage.words.len()])
+    let nul_opt: Option<u64> = for i in 0u64..data.len() {
+        if data[i] == 0u8 { break .Some(i) }
+    } else {
+        .None
+    }
+    let .Some(nul) = nul_opt else {
+        return .Err(store_err("unterminated direct MSL"))
+    }
+    if nul == 0u64 || data.len() - nul > 4u64 {
+        return .Err(store_err("empty or incorrectly padded direct MSL"))
+    }
+    for i in nul..data.len() {
+        if data[i] != 0u8 {
+            return .Err(store_err("empty or incorrectly padded direct MSL"))
+        }
+    }
+    match (try std.text.from_utf8_slice(data[0u64..nul])) {
+        .Ok(s) => .Ok(move s)
+        .Err(_) => .Err(store_err("non-UTF-8 direct MSL"))
+    }
+}
+
+/// Strictly open `capture_root` (rejecting unlinked requests), lower every
+/// request through `mvk_compile_program`, and return deduplicated MSL units
+/// for the caller to compile offline with Apple's `metal` + `metallib`.
+pub fn mvk_capture_compile_to_msl(
+    capture_root: str,
+    target: shader_types.MetalTarget,
+    compiler_build: str,
+    toolchain_id: str,
+) -> Result<MvkPreparedStoreBuild, MvkShaderFailure> needs { VulkanStoreFs } {
+    if compiler_build.is_empty() || toolchain_id.is_empty() {
+        return .Err(store_err("missing compiler build or Metal toolchain identity"))
+    }
+    if !target.has_portable_profile() || !target.matches_offline_identity(toolchain_id) {
+        return .Err(store_err("expected the standard explicit Metal 4.0 safe math profile"))
+    }
+    let cap = match mvk_capture_open_internal(capture_root) {
+        .Ok(c) => move c
+        .Err(e) => return .Err(move e)
+    }
+    let pending = mvk_capture_unlinked_keys(cap)
+    if !pending.is_empty() {
+        return .Err(store_err("unlinked Vulkan requests: ${std.text.join(pending, ",")}"))
+    }
+    let unique_map: Map<str, str> = Map.new()
+    let groups: Vec<MvkPreparedGroup> = Vec.with_capacity(cap.requests.len())
+    for i in 0u64..cap.requests.len() {
+        let key = cap.requests[i].0
+        let rec = cap.requests[i].1
+        let stages_w: Vec<MvkStageRequestWords> = Vec.with_capacity(rec.stages.len())
+        for si in 0u64..rec.stages.len() {
+            let st = rec.stages[si]
+            let words = match mvk_read_capture_module_words(capture_root, st.words) {
+                .Ok(w) => move w
+                .Err(e) => return .Err(move e)
+            }
+            let spec: Vec<(u32, u32)> = Vec.with_capacity(st.specialization.len())
+            for sj in 0u64..st.specialization.len() { spec.push(st.specialization[sj]) }
+            stages_w.push(MvkStageRequestWords {
+                stage: st.stage
+                words: move words
+                entry: st.entry.clone()
+                specialization: move spec
+            })
+        }
+        let g_opt: Option<MvkGraphicsState> = match rec.graphics {
+            .Some(g) => .Some(mvk_clone_graphics_state(g))
+            .None => .None
+        }
+        let req = MvkProgramRequest {
+            driver: rec.driver
+            stages: move stages_w
+            sets: mvk_clone_sets(rec.sets.view_of())
+            pushes: mvk_clone_pushes(rec.pushes.view_of())
+            graphics: move g_opt
+        }
+        let compiled = match mvk_compile_program(req) {
+            .Ok(v) => move v
+            .Err(e) => return .Err(store_err("Vulkan group $key: ${e.format()}"))
+        }
+        if compiled.len() != rec.stages.len() {
+            return .Err(store_err("Vulkan compiler returned a partial stage group"))
+        }
+        let pstages: Vec<MvkPreparedStage> = Vec.with_capacity(compiled.len())
+        for si in 0u64..compiled.len() {
+            let src = match mvk_unpack_msl_source_envelope(compiled[si]) {
+                .Ok(s) => move s
+                .Err(e) => return .Err(store_err("Vulkan group $key: ${e.format()}"))
+            }
+            let src_bytes: [u8] = src
+            let msl_sha = mvk_sha256_hex(src_bytes)
+            if !unique_map.contains(msl_sha) {
+                unique_map.insert(msl_sha.clone(), move src)
+            }
+            pstages.push(MvkPreparedStage {
+                info: mvk_clone_direct_info(compiled[si].info)
+                msl_sha256: move msl_sha
+            })
+        }
+        groups.push(MvkPreparedGroup {
+            key: key.clone()
+            request: mvk_clone_recipe(rec)
+            stages: move pstages
+        })
+    }
+    let ukeys: Vec<str> = []
+    let kv = unique_map.keys_view()
+    for i in 0u64..kv.len() { ukeys.push(kv[i].clone()) }
+    ukeys.sort()
+    let units: Vec<MvkPreparedMslUnit> = Vec.with_capacity(ukeys.len())
+    for i in 0u64..ukeys.len() {
+        let k = ukeys[i]
+        let .Some(sv) = unique_map.get_view(k) else { continue }
+        units.push(MvkPreparedMslUnit { msl_sha256: k.clone(), msl_source: sv.to_owned() })
+    }
+    .Ok(MvkPreparedStoreBuild {
+        target: target.clone()
+        compiler_build: compiler_build.clone()
+        toolchain_id: toolchain_id.clone()
+        source_batches: move cap.batches
+        groups: move groups
+        unique_units: move units
+    })
+}
+
+/// Write compiled `.metallib` blobs and canonical `inventory.json` into a fresh
+/// `staging_dir`, then reopen and verify against `capture_root`.
+pub fn mvk_finalize_store_build(
+    plan: MvkPreparedStoreBuild,
+    compiled_metallibs: [(str, Vec<u8>)],
+    staging_dir: str,
+    capture_root: str,
+) -> Result<MvkStoreSummary, MvkShaderFailure> needs { VulkanStoreFs } {
+    if (try VulkanStoreFs.make_dir_all(staging_dir)) is .Err(e) {
+        return .Err(store_err(e.message()))
+    }
+    let msl_to_lib: Map<str, str> = Map.new()
+    for i in 0u64..compiled_metallibs.len() {
+        let msl_sha = compiled_metallibs[i].0
+        let lib_bytes = compiled_metallibs[i].1.view_of()
+        let lib_sha = mvk_sha256_hex(lib_bytes)
+        if mvk_store_put_idempotent(staging_dir, "$lib_sha.metallib", lib_bytes) is .Err(e) {
+            return .Err(move e)
+        }
+        msl_to_lib.insert(msl_sha.clone(), move lib_sha)
+    }
+    let groups: Vec<MvkStoreGroupEntry> = Vec.with_capacity(plan.groups.len())
+    for i in 0u64..plan.groups.len() {
+        let pg = plan.groups[i]
+        let arts: Vec<MvkStoreArtifact> = Vec.with_capacity(pg.stages.len())
+        for si in 0u64..pg.stages.len() {
+            let ps = pg.stages[si]
+            let .Some(lib_sha) = msl_to_lib.get_view(ps.msl_sha256) else {
+                return .Err(store_err("missing compiled metallib for MSL ${ps.msl_sha256}"))
+            }
+            arts.push(MvkStoreArtifact {
+                info: mvk_clone_direct_info(ps.info)
+                msl_sha256: ps.msl_sha256.clone()
+                metallib_sha256: lib_sha.to_owned()
+            })
+        }
+        groups.push(MvkStoreGroupEntry {
+            key: pg.key.clone()
+            group: MvkStoreGroup { request: mvk_clone_recipe(pg.request), stages: move arts }
+        })
+    }
+    groups.sort_by { a, b =>
+        if a.key < b.key { .Less } else if a.key > b.key { .Greater } else { .Equal }
+    }
+    let tname = mvk_target_name(plan.target)
+    let inv = MvkStoreInventory {
+        schema: MVK_STORE_SCHEMA
+        compiler: plan.compiler_build.clone()
+        target: tname.clone()
+        toolchain: plan.toolchain_id.clone()
+        source_batches: plan.source_batches.clone()
+        groups: move groups
+    }
+    let inv_sha = mvk_sha256_hex(mvk_encode_inventory_json(inv).view_of())
+    let idx = MvkStoreIndex { sha256: move inv_sha, inventory: move inv }
+    let idx_bytes = mvk_encode_index_json(idx)
+    if mvk_store_put_idempotent(staging_dir, MVK_STORE_INDEX_FILE, idx_bytes.view_of()) is .Err(e) {
+        return .Err(move e)
+    }
+    let opened = match mvk_store_open(staging_dir, .Some(tname), .Some(plan.compiler_build.clone())) {
+        .Ok(s) => move s
+        .Err(e) => return .Err(move e)
+    }
+    let cap = match mvk_capture_open_internal(capture_root) {
+        .Ok(c) => move c
+        .Err(e) => return .Err(move e)
+    }
+    if mvk_opened_store_matches_capture(opened, cap) is .Err(e) { return .Err(move e) }
+    .Ok(mvk_summarize_store(opened))
+}
+
+// ---------------------------------------------------------------------------
+// `port-vulkan-package-v1` macOS bundle identity & verification
+// ---------------------------------------------------------------------------
+
+/// SHA-256 digests bound into the canonical `port-vulkan-package-v1` identity.
+@derive(Eq, Show)
+pub struct MvkPackageDigests {
+    pub store_id: str
+    pub renderer: str
+    pub driver: str
+    pub primary: str
+    pub manifest: str
+    pub notices: str
+    pub direct3d: str
+}
+
+/// Compute the canonical `port-vulkan-package-v1` SHA-256 identity string.
+pub fn mvk_compute_package_id(d: MvkPackageDigests) -> str {
+    let payload = "port-vulkan-package-v1\n${d.store_id}\n${d.renderer}\n${d.driver}\n${d.primary}\n${d.manifest}\n${d.notices}\n${d.direct3d}\n"
+    let raw: [u8] = payload
+    mvk_sha256_hex(raw)
+}
+
+/// Format the exact `Info.plist` entry matching Rust `vulkan_bundle::Package::plist_entry`.
+pub fn mvk_package_plist_entry(id: str) -> str {
+    "$MVK_PACKAGE_PLIST_KEY_TAG<string>$id</string>"
+}
+
+/// Format the exact single-line description matching Rust `vulkan_bundle::Package::description`.
+pub fn mvk_package_description(pkg: MvkPackageSummary) -> str {
+    let a = pkg.store.abi
+    let fy = if a.flip_y { "true" } else { "false" }
+    let ab = if a.argument_buffers { "true" } else { "false" }
+    "package=${pkg.id} inventory=${pkg.store.id} target=${pkg.store.target} groups=${pkg.store.groups} stages=${pkg.store.stages} renderer_sha256=${pkg.renderer_sha256} driver_sha256=${pkg.driver_sha256} pe_sha256=${pkg.primary_sha256} abi=DriverAbi { version: [${a.major}, ${a.minor}, ${a.patch}], metadata_version: ${a.metadata_version}, flip_y: $fy, argument_buffers: $ab }"
+}
+
+priv fn count_substring(haystack: str, needle: str) -> u64 {
+    if needle.is_empty() || needle.len() > haystack.len() { return 0u64 }
+    let count: u64 = 0u64
+    let pos: u64 = 0u64
+    while pos <= haystack.len() - needle.len() {
+        let .Ok(found) = (try haystack.find_from(needle, pos)) else { break }
+        count += 1u64
+        pos = found + needle.len()
+    }
+    count
+}
+
+/// Return `true` iff `contents` requires a sealed Vulkan package (either
+/// `Resources/VulkanShaders` exists/is a symlink or `Info.plist` pins
+/// `PortVulkanPackage`).
+pub fn mvk_package_required(contents: str) -> Result<bool, MvkShaderFailure> needs { VulkanStoreFs } {
+    if !VulkanStoreFs.is_available() {
+        return .Err(store_err("filesystem hook unavailable"))
+    }
+    let root_path = match mvk_join_rel(contents, MVK_PACKAGE_ROOT) {
+        .Ok(p) => p
+        .Err(e) => return .Err(move e)
+    }
+    let root_exists = match (try VulkanStoreFs.exists_nofollow(root_path)) {
+        .Ok(v) => v
+        .Err(e) => return .Err(store_err(e.message()))
+    }
+    if root_exists { return .Ok(true) }
+    let plist_path = match mvk_join_rel(contents, "Info.plist") {
+        .Ok(p) => p
+        .Err(e) => return .Err(move e)
+    }
+    let plist_exists = match (try VulkanStoreFs.exists_nofollow(plist_path)) {
+        .Ok(v) => v
+        .Err(e) => return .Err(store_err(e.message()))
+    }
+    if !plist_exists { return .Ok(false) }
+    let raw = match mvk_read_rel_regular(contents, "Info.plist") {
+        .Ok(d) => move d
+        .Err(e) => return .Err(move e)
+    }
+    let text = std.text.from_utf8_lossy(raw.view_of())
+    .Ok(text.contains(MVK_PACKAGE_PLIST_KEY_TAG))
+}
+
+priv fn mvk_toolchain_has_fast_math(identity: str) -> bool {
+    let .Ok(pos) = (try std.text.rfind(identity, " flags=")) else { return false }
+    let flags: str = identity[(pos + 7u64)..identity.len()].clone()
+    flags.contains("-ffast-math") || flags.contains("-ffp-contract=fast")
+}
+
+/// Compute the `port-vulkan-package-v1` pin for `contents` after nested
+/// `Frameworks/libMoltenVK.dylib` and `MacOS/port-runner` signing.
+pub fn mvk_package_for_signing(
+    contents: str,
+    primary_rel: str,
+    target_env: Option<str>,
+    build_env: Option<str>,
+) -> Result<MvkPackageSummary, MvkShaderFailure> needs { VulkanStoreFs } {
+    let notices = match mvk_read_rel_regular(contents, "$MVK_PACKAGE_ROOT/$MVK_PACKAGE_NOTICES") {
+        .Ok(d) => move d
+        .Err(e) => return .Err(move e)
+    }
+    let notices_txt = match (try std.text.from_utf8_slice(notices.view_of())) {
+        .Ok(s) => move s
+        .Err(_) => return .Err(store_err("expected nonempty UTF-8 MoltenVK notices"))
+    }
+    if notices_txt.trim().is_empty() || str_has_nul(notices_txt) {
+        return .Err(store_err("expected nonempty UTF-8 MoltenVK notices"))
+    }
+    let root_path = match mvk_join_rel(contents, MVK_PACKAGE_ROOT) {
+        .Ok(p) => p
+        .Err(e) => return .Err(move e)
+    }
+    let root_is_dir = match (try VulkanStoreFs.is_dir_nofollow(root_path)) {
+        .Ok(v) => v
+        .Err(e) => return .Err(store_err(e.message()))
+    }
+    if !root_is_dir {
+        return .Err(store_err("expected a directory at $MVK_PACKAGE_ROOT"))
+    }
+    let entries = match (try VulkanStoreFs.list_dir(root_path)) {
+        .Ok(es) => move es
+        .Err(e) => return .Err(store_err(e.message()))
+    }
+    for i in 0u64..entries.len() {
+        let ent = entries[i]
+        if ent.is_symlink || (ent.name != MVK_PACKAGE_STORE && ent.name != MVK_PACKAGE_NOTICES) {
+            return .Err(store_err("unexpected Vulkan resource ${ent.name}"))
+        }
+    }
+    let store_path = match mvk_join_rel(contents, "$MVK_PACKAGE_ROOT/$MVK_PACKAGE_STORE") {
+        .Ok(p) => p
+        .Err(e) => return .Err(move e)
+    }
+    let opened = match mvk_store_open(store_path, target_env, build_env) {
+        .Ok(s) => move s
+        .Err(e) => return .Err(move e)
+    }
+    if mvk_toolchain_has_fast_math(opened.index.inventory.toolchain) {
+        return .Err(store_err("wrong Vulkan offline deployment or Metal profile"))
+    }
+    let min_os = match (try shader_types.parse_os_version(MVK_DEFAULT_MIN_MACOS)) {
+        .Ok(v) => v
+        .Err(e) => return .Err(store_err(e.message()))
+    }
+    if opened.target.platform != .MacOS
+        || opened.target.min_os_major > min_os[0]
+        || (opened.target.min_os_major == min_os[0] && opened.target.min_os_minor > min_os[1])
+    {
+        return .Err(store_err("Vulkan target ${opened.index.inventory.target} is incompatible with this macOS $MVK_DEFAULT_MIN_MACOS app"))
+    }
+    let summary = mvk_summarize_store(opened)
+    if summary.groups == 0u64 {
+        return .Err(store_err("empty Vulkan store"))
+    }
+    if !summary.abi_uniform {
+        return .Err(store_err("Vulkan store requests require different driver configurations"))
+    }
+
+    let cache_path = match mvk_join_rel(contents, "Resources/ShaderCache") {
+        .Ok(p) => p
+        .Err(e) => return .Err(move e)
+    }
+    let cache_is_dir = match (try VulkanStoreFs.is_dir_nofollow(cache_path)) {
+        .Ok(v) => v
+        .Err(e) => return .Err(store_err(e.message()))
+    }
+    if !cache_is_dir {
+        return .Err(store_err("expected an app-local ShaderCache directory"))
+    }
+    let d3d_idx_path = match mvk_join_rel(contents, "Resources/ShaderCache/$MVK_D3D_INDEX_FILE") {
+        .Ok(p) => p
+        .Err(e) => return .Err(move e)
+    }
+    let has_direct3d = match (try VulkanStoreFs.exists_nofollow(d3d_idx_path)) {
+        .Ok(v) => v
+        .Err(e) => return .Err(store_err(e.message()))
+    }
+    let direct3d_hash: str = if has_direct3d {
+        let raw = match mvk_read_rel_regular(contents, "Resources/ShaderCache/$MVK_D3D_INDEX_FILE") {
+            .Ok(d) => move d
+            .Err(e) => return .Err(move e)
+        }
+        mvk_sha256_hex(raw.view_of())
+    } else {
+        let cents = match (try VulkanStoreFs.list_dir(cache_path)) {
+            .Ok(es) => move es
+            .Err(e) => return .Err(store_err(e.message()))
+        }
+        if !cents.is_empty() {
+            return .Err(store_err("unexpected unsealed ShaderCache in Vulkan-only app"))
+        }
+        ""
+    }
+    if primary_rel.is_empty() || primary_rel.contains("\\") {
+        return .Err(store_err("expected a relative primary PE under Resources/Game"))
+    }
+    let primary_bytes = match mvk_read_rel_regular(contents, "Resources/Game/$primary_rel") {
+        .Ok(d) => move d
+        .Err(e) => return .Err(move e)
+    }
+    let renderer_bytes = match mvk_read_rel_regular(contents, MVK_PACKAGE_RUNNER) {
+        .Ok(d) => move d
+        .Err(e) => return .Err(move e)
+    }
+    let driver_bytes = match mvk_read_rel_regular(contents, MVK_PACKAGE_DRIVER) {
+        .Ok(d) => move d
+        .Err(e) => return .Err(move e)
+    }
+    let manifest_bytes = match mvk_read_rel_regular(contents, "Resources/game.toml") {
+        .Ok(d) => move d
+        .Err(e) => return .Err(move e)
+    }
+    let primary_hash = mvk_sha256_hex(primary_bytes.view_of())
+    let renderer_hash = mvk_sha256_hex(renderer_bytes.view_of())
+    let driver_hash = mvk_sha256_hex(driver_bytes.view_of())
+    let manifest_hash = mvk_sha256_hex(manifest_bytes.view_of())
+    let notices_hash = mvk_sha256_hex(notices.view_of())
+    let id = mvk_compute_package_id(MvkPackageDigests {
+        store_id: summary.id.clone()
+        renderer: renderer_hash.clone()
+        driver: driver_hash.clone()
+        primary: primary_hash.clone()
+        manifest: manifest_hash
+        notices: notices_hash
+        direct3d: direct3d_hash
+    })
+    .Ok(MvkPackageSummary {
+        id: move id
+        store: move summary
+        has_direct3d
+        renderer_sha256: move renderer_hash
+        driver_sha256: move driver_hash
+        primary_sha256: move primary_hash
+    })
+}
+
+/// Verify a sealed `port-vulkan-package-v1` macOS bundle against `Info.plist`.
+pub fn mvk_package_verify(
+    contents: str,
+    primary_rel: str,
+    target_env: Option<str>,
+    build_env: Option<str>,
+) -> Result<MvkPackageSummary, MvkShaderFailure> needs { VulkanStoreFs } {
+    let pkg = match mvk_package_for_signing(contents, primary_rel, target_env, build_env) {
+        .Ok(p) => move p
+        .Err(e) => return .Err(move e)
+    }
+    let raw = match mvk_read_rel_regular(contents, "Info.plist") {
+        .Ok(d) => move d
+        .Err(e) => return .Err(move e)
+    }
+    let plist = match (try std.text.from_utf8_slice(raw.view_of())) {
+        .Ok(s) => move s
+        .Err(_) => return .Err(store_err("Info.plist is not valid UTF-8"))
+    }
+    let want_entry = mvk_package_plist_entry(pkg.id)
+    if count_substring(plist, MVK_PACKAGE_PLIST_KEY_TAG) != 1u64 || !plist.contains(want_entry) {
+        return .Err(store_err("Vulkan package pin mismatch in Info.plist. Restore the signed app"))
+    }
+    if count_substring(plist, MVK_MIN_OS_PLIST_KEY_TAG) != 1u64 {
+        return .Err(store_err("unexpected Vulkan app deployment in Info.plist"))
+    }
+    let .Ok(mpos) = (try plist.find(MVK_MIN_OS_PLIST_KEY_TAG)) else {
+        return .Err(store_err("unexpected Vulkan app deployment in Info.plist"))
+    }
+    let rest: str = plist[(mpos + MVK_MIN_OS_PLIST_KEY_TAG.len())..plist.len()].clone()
+    let trimmed = rest.trim()
+    if !trimmed.starts_with("<string>$MVK_DEFAULT_MIN_MACOS</string>") {
+        return .Err(store_err("unexpected Vulkan app deployment in Info.plist"))
+    }
+    .Ok(move pkg)
+}
+
+/// Open `driver_canon_path`, verify via `dladdr` + `realpath` that
+/// `vkGetInstanceProcAddr`, `vkGetDeviceProcAddr`, and `vkSetWorkgroupSizeMVK`
+/// all reside inside `driver_canon_path`, verify `DriverAbi == expected_abi`,
+/// and probe `portSealedUtilitiesMVK1`. Caller must pin `MVK_CONFIG_*` first.
+pub fn mvk_verify_packaged_driver_path(
+    driver_canon_path: str,
+    expected_abi: MoltenVkDriverAbi,
+) -> Result<bool, str> needs { MoltenVkSys } {
+    let drv = match (try MoltenVkDriver.open_path(driver_canon_path)) {
+        .Ok(d) => move d
+        .Err(e) => return .Err("cannot load the pinned MoltenVK driver: ${std.text.show(e)}")
+    }
+    defer drv.close()
+    for sym in ["vkGetInstanceProcAddr", "vkGetDeviceProcAddr", "vkSetWorkgroupSizeMVK"] {
+        match drv.symbol_resolved_path(sym) {
+            .Some(rp) if rp == driver_canon_path => {}
+            _ => return .Err("missing or external packaged MoltenVK function $sym")
+        }
+    }
+    let actual = match (try drv.query_driver_abi()) {
+        .Ok(a) => a
+        .Err(e) => return .Err("cannot query MoltenVK ABI: ${std.text.show(e)}")
+    }
+    if actual != expected_abi {
+        return .Err("MoltenVK ABI mismatch: expected ${std.text.show(expected_abi)}, loaded ${std.text.show(actual)}")
+    }
+    drv.query_sealed_utilities_v1()
+}

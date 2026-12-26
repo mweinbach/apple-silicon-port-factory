@@ -26,7 +26,8 @@ from __future__ import annotations
 import argparse
 from collections import Counter, defaultdict
 from concurrent.futures import ThreadPoolExecutor, as_completed
-from dataclasses import dataclass, field
+import atexit
+from dataclasses import dataclass, field, replace
 import hashlib
 import json
 import math
@@ -437,6 +438,8 @@ class RunnerCaps:
     has_prewarm_shaders: bool = False
     has_verify_pso_cache: bool = False
     has_report_json: bool = False
+    has_verify_vulkan_package: bool = False
+    port_factory: Path | None = None
 
 
 @dataclass
@@ -1817,6 +1820,125 @@ def _require_moltenvk(require_metadata: bool = False) -> tuple[Path | None, str 
     return drv, None
 
 
+_RETAINED_VK_TIMELINE_LOCK = threading.Lock()
+_RETAINED_VK_TIMELINE: dict[str, Path] = {}
+_RETAINED_VK_TIMELINE_ROOT: Path | None = None
+
+
+def _sha256_file(path: Path) -> str:
+    h = hashlib.sha256()
+    with path.open("rb") as fh:
+        for chunk in iter(lambda: fh.read(1 << 20), b""):
+            h.update(chunk)
+    return h.hexdigest()
+
+
+def _resolve_port_factory(caps: RunnerCaps | None) -> Path | None:
+    cands: list[Path] = []
+    if caps is not None and caps.port_factory is not None:
+        cands.append(caps.port_factory)
+    env_pf = _env_file("PORT_FACTORY")
+    if env_pf is not None:
+        cands.append(env_pf)
+    kit = _env_dir("PORT_TEST_VULKAN_KIT")
+    if kit is not None:
+        cands.append(kit / "port-factory")
+    if caps is not None:
+        cands.append(caps.path.parent / "port-factory")
+    for cand in cands:
+        if cand.is_file() and os.access(cand, os.X_OK):
+            return cand.resolve()
+    return None
+
+
+def _find_retained_vk_timeline(base: Path | None, layout: str) -> Path | None:
+    if base is None or not base.is_dir():
+        return None
+    prefix = f"vk-timeline-{layout}-"
+    matches = sorted(
+        p for p in base.iterdir()
+        if p.is_dir() and not p.is_symlink() and p.name.startswith(prefix)
+        and (p / "capture").is_dir() and (p / "vulkan_e2e.exe").is_file()
+    )
+    if len(matches) != 1:
+        return None
+    return matches[0].resolve()
+
+
+def _has_both_retained_vk_timelines() -> bool:
+    base = _env_dir("PORT_TEST_VULKAN_STORE_OUT")
+    return (
+        _find_retained_vk_timeline(base, "discrete") is not None
+        and _find_retained_vk_timeline(base, "arguments") is not None
+    )
+
+
+def _retain_vk_timeline(layout: str, exe_path: Path, capture_dir: Path, rgba: bytes) -> Path:
+    global _RETAINED_VK_TIMELINE_ROOT
+    def _write_into(dst: Path) -> None:
+        if dst.exists():
+            shutil.rmtree(dst)
+        dst.mkdir(parents=True, exist_ok=True)
+        shutil.copytree(capture_dir, dst / "capture")
+        shutil.copy2(exe_path, dst / "vulkan_e2e.exe")
+        rb = dst / "reference/drive_c/drive_c/vulkan-life.rgba"
+        rb.parent.mkdir(parents=True, exist_ok=True)
+        rb.write_bytes(rgba)
+
+    store_out = _env_dir("PORT_TEST_VULKAN_STORE_OUT")
+    if store_out is not None and _find_retained_vk_timeline(store_out, layout) is None:
+        target = store_out / f"vk-timeline-{layout}-{os.getpid()}"
+        _write_into(target)
+        with _RETAINED_VK_TIMELINE_LOCK:
+            _RETAINED_VK_TIMELINE[layout] = target.resolve()
+        return target.resolve()
+
+    with _RETAINED_VK_TIMELINE_LOCK:
+        if _RETAINED_VK_TIMELINE_ROOT is None:
+            _RETAINED_VK_TIMELINE_ROOT = Path(tempfile.mkdtemp(prefix="bgc-vk-tl-retain-")).resolve()
+            atexit.register(lambda d=_RETAINED_VK_TIMELINE_ROOT: shutil.rmtree(d, ignore_errors=True))
+        target = _RETAINED_VK_TIMELINE_ROOT / f"vk-timeline-{layout}-{os.getpid()}"
+        _write_into(target)
+        _RETAINED_VK_TIMELINE[layout] = target.resolve()
+        return target.resolve()
+
+
+def _find_sealed_moltenvk(kit: Path | None = None) -> tuple[Path, Path] | None:
+    def _pair(drv: Path, notices: Path | None) -> tuple[Path, Path] | None:
+        if not drv.is_file() or not _dylib_exports_symbol(drv, "_portSealedUtilitiesMVK1"):
+            return None
+        cand_not = notices if notices is not None else drv.parent / "MoltenVK-notices.txt"
+        if not cand_not.is_file():
+            return None
+        return drv.resolve(), cand_not.resolve()
+
+    if kit is not None:
+        found = _pair(kit / "moltenvk/sealed/libMoltenVK.dylib", kit / "moltenvk/sealed/MoltenVK-notices.txt")
+        if found is not None:
+            return found
+
+    replay_drv = _env_file("PORT_TEST_VULKAN_REPLAY_DYLIB")
+    replay_not = _env_file("PORT_TEST_VULKAN_REPLAY_NOTICES")
+    if replay_drv is not None:
+        found = _pair(replay_drv, replay_not)
+        if found is not None:
+            return found
+
+    drv = _find_moltenvk_dylib()
+    if drv is not None:
+        res = drv.resolve()
+        rel_cands: list[Path] = [res.parent.parent / "sealed/libMoltenVK.dylib"]
+        if len(res.parents) >= 4:
+            rel_root = res.parents[3] / "releases"
+            if rel_root.is_dir():
+                rel_cands.extend(sorted(rel_root.glob("*/bin/moltenvk/sealed/libMoltenVK.dylib"), reverse=True))
+        for cand in rel_cands:
+            found = _pair(cand, replay_not)
+            if found is not None:
+                return found
+    return None
+
+
 def _read_spv_words(path: Path) -> list[str]:
     raw = path.read_bytes()
     if len(raw) % 4 != 0:
@@ -2661,29 +2783,23 @@ def discover_gpu_suite(repo_root: Path, tests_dir: Path) -> list[TestCase]:
                             gpu_meta=(("argument_buffers", argbuf),),
                         )
                     )
-                # `signed_playback` repackages retained `vk-timeline-*` output via
-                # `PORT_TEST_VULKAN_KIT/port-factory steam-convert` and executes the
-                # kit's signed `Timeline.app` rather than `--runner`, so skip honestly.
-                if _env_dir("PORT_TEST_VULKAN_STORE_OUT") is None or _env_dir("PORT_TEST_VULKAN_KIT") is None:
-                    pkg_skip = (
-                        "requires PORT_TEST_VULKAN_STORE_OUT (retained compute_to_present outputs) "
-                        "and PORT_TEST_VULKAN_KIT (matching paired shader kit)"
-                    )
-                else:
-                    pkg_skip = (
-                        "run via cargo test -p port-loader --test vulkan_e2e "
-                        "timeline::package::signed_playback -- --ignored "
-                        "(tests signed Timeline.app built by PORT_TEST_VULKAN_KIT/port-factory, not --runner)"
-                    )
+                has_retained = _has_both_retained_vk_timelines()
                 cases.append(
                     TestCase(
                         suite="gpu",
                         name="signed_playback",
                         full_name="vulkan_e2e::timeline::package::signed_playback",
-                        exe_stem="vulkan_e2e_signed_playback",
+                        exe_stem="vulkan_e2e_timeline" if not has_retained else "vulkan_e2e_signed_playback",
                         build_kind="zig_c",
-                        src_inline="",
-                        compile_skip_reason=pkg_skip,
+                        src_inline="" if has_retained else vk_c,
+                        extra_headers=() if has_retained else tl_hdrs,
+                        libs=() if has_retained else ("user32", "kernel32"),
+                        default_timeout=180.0,
+                        no_default_warnings=not has_retained,
+                        def_lib=None if has_retained else ("vulkan-1.def", vk_def),
+                        extra_kind="vulkan_signed_playback",
+                        compile_skip_reason=None if has_retained else samples_skip,
+                        external_builder=None if has_retained else "vulkan_timeline_programs",
                     )
                 )
 
@@ -3199,6 +3315,7 @@ def probe_runner(runner_path: Path) -> RunnerCaps:
         has_prewarm_shaders="--prewarm-shaders" in tokens,
         has_verify_pso_cache="--verify-pso-cache" in tokens,
         has_report_json="--report-json" in tokens,
+        has_verify_vulkan_package="--verify-vulkan-package" in tokens,
     )
 
 
@@ -4128,7 +4245,7 @@ def _invoke_runner_cli(
     return None, out
 
 
-def _check_gpu_runtime_prereqs(case: TestCase) -> str | None:
+def _check_gpu_runtime_prereqs(case: TestCase, caps: RunnerCaps | None = None) -> str | None:
     kind = case.extra_kind
     if kind in ("d3d12_advanced_exec", "d3d12_advanced_archive"):
         if not _has_xcode_metal():
@@ -4152,6 +4269,33 @@ def _check_gpu_runtime_prereqs(case: TestCase) -> str | None:
     elif kind in ("vulkan_store_volume", "vulkan_store_graphics", "vulkan_timeline"):
         _, reason = _require_moltenvk(require_metadata=True)
         return reason
+    elif kind == "vulkan_signed_playback":
+        if sys.platform != "darwin" or not _has_xcode_metal():
+            return "requires macOS with Xcode Metal tools (xcrun --find metal) and signing tools"
+        kit = _env_dir("PORT_TEST_VULKAN_KIT")
+        if kit is not None:
+            needed = (
+                kit / "SHA256SUMS",
+                kit / "port-factory",
+                kit / "port-runner",
+                kit / "moltenvk/sealed/libMoltenVK.dylib",
+                kit / "moltenvk/sealed/MoltenVK-notices.txt",
+            )
+            missing = [str(p.relative_to(kit)) for p in needed if not p.is_file()]
+            if missing:
+                return f"PORT_TEST_VULKAN_KIT missing: {', '.join(missing)}"
+        else:
+            if _resolve_port_factory(caps) is None:
+                return "requires --port-factory, PORT_FACTORY, or PORT_TEST_VULKAN_KIT for signed_playback"
+            if _find_sealed_moltenvk(None) is None and _env_dir("PORT_TEST_VULKAN_ARCHIVES") is None:
+                return (
+                    "requires PORT_TEST_VULKAN_KIT, PORT_TEST_VULKAN_REPLAY_DYLIB (with MoltenVK-notices.txt), "
+                    "or PORT_TEST_VULKAN_ARCHIVES for sealed MoltenVK"
+                )
+        if not _has_both_retained_vk_timelines():
+            _, reason = _require_moltenvk(require_metadata=True)
+            if reason is not None:
+                return reason
     return None
 
 
@@ -4748,6 +4892,8 @@ def _run_gpu_case_mode(
         )
     if kind == "sm13_precompiled":
         return _run_sm13_precompiled(case, mode, sub_artifacts, caps, repo_root, tmp_dir, timeout)
+    if kind == "vulkan_signed_playback":
+        return _run_vulkan_signed_playback(mode, artifacts, caps, repo_root, tmp_dir, timeout)
 
     # Vulkan MoltenVK-backed multi-phase / gated tests.
     req_meta = kind in ("vulkan_store_volume", "vulkan_store_graphics", "vulkan_timeline")
@@ -5026,6 +5172,8 @@ def _run_gpu_case_mode(
             fail = _invoke_prewarm(caps, repo_root, exe_path, tmp_dir, aot_dir, artifacts, False, timeout)
             if fail is not None:
                 return fail
+        layout = "arguments" if argbuf else "discrete"
+        capture_dir = tmp_dir / "capture"
         ref_rgba: bytes | None = None
         for label, smode in (
             ("reference", "off"),
@@ -5038,9 +5186,8 @@ def _run_gpu_case_mode(
                 **store_env,
                 "MVK_CONFIG_SHADER_CONVERSION_FLIP_VERTEX_Y": "1",
                 "PORT_SHADER_TARGET": "macos-27.0",
+                "PORT_VULKAN_SHADER_STORE": str(capture_dir) if smode == "capture" else None,
             }
-            if smode == "off":
-                tl_env["PORT_VULKAN_SHADER_STORE"] = None
             fail, log, _, _ = _vk_invoke(
                 caps, repo_root, exe_path, artifacts, aot_dir, mode, moltenvk, rdir, timeout, label,
                 shader_mode=smode, argument_buffers=argbuf, extra_env=tl_env,
@@ -5060,9 +5207,472 @@ def _run_gpu_case_mode(
                 ref_rgba = rgba
             elif rgba != ref_rgba:
                 return _ExecFailure("failed", "runtime_error", 0, f"[{label}] vulkan-life.rgba differs from reference", log)
+        if ref_rgba is not None and capture_dir.is_dir():
+            _retain_vk_timeline(layout, exe_path, capture_dir, ref_rgba)
         return None
 
     raise ValueError(f"unknown GPU extra_kind: {kind!r}")
+
+
+_VK_PLAYBACK_FORBIDDEN = (
+    "fail:",
+    "unimplemented",
+    "[mvk-error]",
+    "failed assertion",
+    "gpu address fault",
+    "gpu fault",
+    "validation error",
+    "validation failure",
+    "execution of the command buffer was aborted",
+    "command buffer error",
+    "[mtldebug",
+    "mtlcommandbuffererrordomain",
+    "iogpucommandbuffererror",
+    "port_vk_shader passthrough",
+    "port_vk_shader rejected",
+)
+
+
+def _vk_mvk_counter(log: str, description: str) -> int | None:
+    rows = [ln for ln in log.splitlines() if description in ln and "count: " in ln]
+    if len(rows) != 1:
+        return None
+    try:
+        return int(rows[0].rsplit("count: ", 1)[1].strip())
+    except ValueError:
+        return None
+
+
+def _vk_sandbox_cmd(hidden: list[Path], protected: Path, allowed: list[Path]) -> list[str]:
+    profile = [
+        "(version 1)",
+        "(allow default)",
+        "(deny network*)",
+        '(deny file-read* (regex #"[.](spv|metal|air|glsl|slang|comp|vert|frag)$")',
+        '    (regex #"/(libmetalirconverter|libdxilconv|libdxcompiler|libspirv-cross)[^/]*[.]dylib$"))',
+        '(deny file-write* (subpath (param "STORE")))',
+        "(deny process-exec)",
+    ]
+    cmd = ["/usr/bin/sandbox-exec"]
+    for i, inp in enumerate(hidden):
+        cmd.extend(["-D", f"INPUT{i}={inp.resolve()}"])
+        profile.append(f'(deny file-read* (subpath (param "INPUT{i}")))')
+    for i, exe in enumerate(allowed):
+        cmd.extend(["-D", f"EXE{i}={exe.resolve()}"])
+        profile.append(f'(allow process-exec (literal (param "EXE{i}")))')
+    cmd.extend(["-D", f"STORE={protected.resolve()}", "-p", "\n".join(profile) + "\n"])
+    return cmd
+
+
+def _vk_verify_sandbox(hidden: list[Path], protected: Path, allowed: list[Path], label: str) -> _ExecFailure | None:
+    def _blocked(cmd: list[str], desc: str) -> _ExecFailure | None:
+        rc, out, err, timed_out = _run_cmd(cmd, env={"LC_ALL": "C"}, timeout=15.0)
+        if timed_out or rc == 0 or "Operation not permitted" not in err:
+            return _ExecFailure(
+                "failed", "runtime_error", rc,
+                f"[{label}/sandbox] expected denial for {desc} (rc={rc})",
+                out + err,
+            )
+        return None
+
+    fail = _blocked([*_vk_sandbox_cmd(hidden, protected, allowed), "/usr/bin/xcrun", "--version"], "xcrun")
+    if fail is not None:
+        return fail
+    for d in hidden:
+        sample = next(
+            (p for p in sorted(d.iterdir()) if p.is_file() and not p.is_symlink() and p.suffix != ".spv"),
+            None,
+        )
+        if sample is not None:
+            fail = _blocked(
+                [*_vk_sandbox_cmd(hidden, protected, [Path("/usr/bin/head")]), "/usr/bin/head", "-c", "1", str(sample)],
+                f"read {sample.name}",
+            )
+            if fail is not None:
+                return fail
+    return _blocked(
+        [*_vk_sandbox_cmd(hidden, protected, [Path("/usr/bin/touch")]), "/usr/bin/touch", str(protected / "unexpected-write")],
+        "write inside app bundle",
+    )
+
+
+def _stage_vulkan_shader_kit(
+    caps: RunnerCaps,
+    repo_root: Path,
+    tmp_dir: Path,
+    timeout: float,
+) -> tuple[Path | None, _ExecFailure | None]:
+    explicit = _env_dir("PORT_TEST_VULKAN_KIT")
+    if explicit is not None:
+        return explicit.resolve(), None
+    pf = _resolve_port_factory(caps)
+    if pf is None:
+        return None, _ExecFailure("failed", "runtime_error", None, "missing port-factory binary", "")
+    sealed = _find_sealed_moltenvk(None)
+    if sealed is None:
+        archives = _env_dir("PORT_TEST_VULKAN_ARCHIVES")
+        if archives is None:
+            return None, _ExecFailure("failed", "runtime_error", None, "missing sealed MoltenVK driver and notices", "")
+        built_root = tmp_dir / "built-sealed"
+        built_root.mkdir(parents=True, exist_ok=True)
+        build_sh = repo_root / "crates/dxil-metal/tools/moltenvk/build.sh"
+        notices_py = repo_root / "crates/dxil-metal/tools/moltenvk/notices.py"
+        rc, out, err, timed_out = _run_cmd(
+            ["/bin/bash", str(build_sh), "--sealed", "--archives", str(archives), "--out", str(built_root)],
+            cwd=repo_root, timeout=max(timeout, 600.0),
+        )
+        if timed_out or rc != 0:
+            return None, _ExecFailure("failed", "runtime_error", rc, f"[kit] build.sh --sealed failed (rc={rc})", out + err)
+        drv = built_root / "libMoltenVK.dylib"
+        notf = built_root / "MoltenVK-notices.txt"
+        if not notf.is_file() and notices_py.is_file():
+            rc, out, err, timed_out = _run_cmd(
+                [sys.executable, str(notices_py), "--archives", str(archives), "--driver", str(drv), "--out", str(notf)],
+                cwd=repo_root, timeout=60.0,
+            )
+            if timed_out or rc != 0:
+                return None, _ExecFailure("failed", "runtime_error", rc, f"[kit] notices.py failed (rc={rc})", out + err)
+        sealed = (drv, notf)
+
+    kit = (tmp_dir / "staged-kit").resolve()
+    (kit / "moltenvk/sealed").mkdir(parents=True, exist_ok=True)
+    files = {
+        "port-factory": (pf, 0o755),
+        "port-runner": (caps.path.resolve(), 0o755),
+        "moltenvk/sealed/libMoltenVK.dylib": (sealed[0], 0o644),
+        "moltenvk/sealed/MoltenVK-notices.txt": (sealed[1], 0o644),
+    }
+    sums: list[str] = []
+    for rel in sorted(files):
+        src, fmode = files[rel]
+        dst = kit / rel
+        shutil.copy2(src, dst)
+        os.chmod(dst, fmode)
+        sums.append(f"{_sha256_file(dst)}  {rel}\n")
+    (kit / "SHA256SUMS").write_text("".join(sums), encoding="utf-8")
+    return kit, None
+
+
+def _run_vulkan_signed_playback(
+    mode: str,
+    artifacts: CompiledArtifacts | None,
+    caps: RunnerCaps,
+    repo_root: Path,
+    tmp_dir: Path,
+    timeout: float,
+) -> _ExecFailure | None:
+    if not caps.has_verify_vulkan_package:
+        return _ExecFailure("failed", "runtime_error", None, "runner lacks --verify-vulkan-package", "")
+
+    kit, fail = _stage_vulkan_shader_kit(caps, repo_root, tmp_dir, timeout)
+    if fail is not None or kit is None:
+        return fail
+    factory = kit / "port-factory"
+    driver_dir = kit / "moltenvk/sealed"
+
+    def _run_step(label: str, log_dir: Path, cmd: list[str], *, cwd: Path | None = None, env: dict[str, str] | None = None, step_timeout: float | None = None) -> tuple[_ExecFailure | None, str]:
+        rc, out, err, timed_out = _run_cmd(cmd, cwd=cwd, env=env, timeout=step_timeout or max(timeout, 120.0))
+        combined = out + err
+        (log_dir / f"{label}.log").write_text(combined, encoding="utf-8")
+        if timed_out:
+            return _ExecFailure("timeout", "timeout", None, f"[{label}] timed out", combined), combined
+        if rc != 0:
+            diag = _first_diagnostic_line(combined)
+            return _ExecFailure("failed", "runtime_error", rc, f"[{label}] exit {rc}" + (f": {diag}" if diag else ""), combined), combined
+        return None, combined
+
+    def _ensure_fixture(layout: str) -> tuple[Path | None, _ExecFailure | None]:
+        found = _find_retained_vk_timeline(_env_dir("PORT_TEST_VULKAN_STORE_OUT"), layout)
+        if found is not None:
+            return found, None
+        with _RETAINED_VK_TIMELINE_LOCK:
+            cached = _RETAINED_VK_TIMELINE.get(layout)
+            if cached is not None and (cached / "capture").is_dir() and (cached / "vulkan_e2e.exe").is_file():
+                return cached, None
+        if artifacts is None:
+            return None, _ExecFailure("failed", "runtime_error", None, f"[{layout}] missing retained fixture and compiled timeline PE", "")
+        moltenvk, reason = _require_moltenvk(require_metadata=True)
+        if moltenvk is None:
+            return None, _ExecFailure("failed", "runtime_error", None, reason or "MoltenVK required", "")
+        fdir = tmp_dir / f"gen-{layout}"
+        exe_path = _stage_artifact_exe(artifacts, fdir / "bin")
+        aot_dir = fdir / "aot"
+        cap_dir = fdir / "capture"
+        argbuf = layout == "arguments"
+        ref_rgba: bytes | None = None
+        for phase, smode in (("reference", "off"), ("record", "capture")):
+            rdir = fdir / phase
+            tl_env: dict[str, str | None] = {
+                "PORT_VULKAN_SHADER_STORE": str(cap_dir) if smode == "capture" else None,
+                "MTL_DEBUG_LAYER": "1",
+                "MVK_CONFIG_SHADER_CONVERSION_FLIP_VERTEX_Y": "1",
+                "PORT_SHADER_TARGET": "macos-27.0",
+            }
+            ef, log, _, _ = _vk_invoke(
+                caps, repo_root, exe_path, artifacts, aot_dir, mode, moltenvk, rdir, timeout, f"tl-{layout}-{phase}",
+                shader_mode=smode, argument_buffers=argbuf, extra_env=tl_env,
+                markers=("STORE_BEFORE_SHADERS", "LIFE_FINISHED", "VK_E2E_PASS"),
+                forbidden_markers=(*_METAL_ERROR_MARKERS, "[mvk-error]"),
+            )
+            if ef is not None:
+                ef.reason = f"[{layout}/fixture-{phase}] {ef.reason}"
+                return None, ef
+            rb = rdir / f"drive_c-{mode}-tl-{layout}-{phase}" / "drive_c/vulkan-life.rgba"
+            if not rb.is_file():
+                rb = rdir / f"drive_c-{mode}-tl-{layout}-{phase}" / "vulkan-life.rgba"
+            if not rb.is_file():
+                return None, _ExecFailure("failed", "missing_marker", 0, f"[{layout}/fixture-{phase}] missing vulkan-life.rgba", log)
+            if phase == "reference":
+                ref_rgba = rb.read_bytes()
+        assert ref_rgba is not None
+        return _retain_vk_timeline(layout, exe_path, cap_dir, ref_rgba), None
+
+    root = (tmp_dir / f"vk-signed-timeline-{os.getpid()}").resolve()
+    root.mkdir(parents=True, exist_ok=True)
+    prior: bytes | None = None
+    pkg_timeout = max(timeout, 180.0)
+
+    for layout in ("discrete", "arguments"):
+        fixture, fail = _ensure_fixture(layout)
+        if fail is not None or fixture is None:
+            return fail
+        ref_rb = fixture / "reference/drive_c/drive_c/vulkan-life.rgba"
+        if not ref_rb.is_file():
+            ref_rb = fixture / "reference/vulkan-life.rgba"
+        if not ref_rb.is_file():
+            return _ExecFailure("failed", "missing_marker", None, f"[{layout}] missing reference vulkan-life.rgba in {fixture}", "")
+        expected_rgba = ref_rb.read_bytes()
+
+        wdir = (root / layout).resolve()
+        inp = wdir / "builder"
+        game = inp / "Game"
+        game.mkdir(parents=True, exist_ok=True)
+        pe = game / "guest.exe"
+        shutil.copy2(fixture / "vulkan_e2e.exe", pe)
+        source = fixture / "capture"
+        build = inp / "Timeline.app"
+        app = wdir / "Relocated Timeline.app"
+
+        build_env = dict(os.environ)
+        build_env.pop("PORT_RUNNER", None)
+        build_env.update({
+            "PORT_SHADER_COMPILER": "native",
+            "PORT_SHADER_TARGET": "macos-27.0",
+            "PORT_AOT_DIR": str(inp / "aot"),
+            "PORT_LOG_DIR": str(inp / "logs"),
+            "TRANSLATOR_HOME": str(inp / "drive"),
+        })
+        fail, _ = _run_step(
+            f"{layout}-build", inp,
+            [
+                str(factory), "steam-convert", str(pe),
+                "--out", str(build),
+                "--sign-identity", "-",
+                "--shader-kit", str(kit),
+                "--vulkan-capture", str(source),
+                "--moltenvk", str(driver_dir / "libMoltenVK.dylib"),
+                "--moltenvk-notices", str(driver_dir / "MoltenVK-notices.txt"),
+            ],
+            env=build_env, step_timeout=pkg_timeout,
+        )
+        if fail is not None:
+            return fail
+
+        archive = inp / "Timeline.zip"
+        fail, _ = _run_step(f"{layout}-archive", wdir, ["/usr/bin/ditto", "-c", "-k", "--sequesterRsrc", "--keepParent", str(build), str(archive)])
+        if fail is not None:
+            return fail
+        fail, _ = _run_step(f"{layout}-extract", wdir, ["/usr/bin/ditto", "-x", "-k", str(archive), str(wdir)])
+        if fail is not None:
+            return fail
+        (wdir / "Timeline.app").rename(app)
+
+        fail, _ = _run_step(f"{layout}-codesign-before", wdir, ["/usr/bin/codesign", "--verify", "--deep", "--strict", str(app)])
+        if fail is not None:
+            return fail
+
+        fail, bundle_out = _run_step(f"{layout}-bundle-verify", wdir, [str(factory), "bundle-verify", str(app), "--full", "--json"])
+        if fail is not None:
+            return fail
+        if "sealed_utilities_v1=true" not in bundle_out:
+            return _ExecFailure("failed", "missing_marker", 0, f"[{layout}/bundle-verify] missing sealed_utilities_v1=true", bundle_out)
+
+        contents = app / "Contents"
+        inv_path = contents / "Resources/VulkanShaders/Store/inventory.json"
+        if not inv_path.is_file():
+            return _ExecFailure("failed", "missing_marker", 0, f"[{layout}] missing inventory.json", "")
+        inv_doc = json.loads(inv_path.read_text(encoding="utf-8"))
+        store_id = inv_doc["sha256"]
+        fixture_store = fixture / "store/inventory.json"
+        if fixture_store.is_file():
+            fix_id = json.loads(fixture_store.read_text(encoding="utf-8"))["sha256"]
+            if store_id != fix_id:
+                return _ExecFailure("failed", "runtime_error", 0, f"[{layout}] inventory id {store_id} != fixture {fix_id}", "")
+
+        if layout == "discrete":
+            reimport_store = inp / "reimport-store"
+            shutil.copytree(contents / "Resources/VulkanShaders/Store", reimport_store)
+            reimport_app = inp / "Reimport.app"
+            fail, _ = _run_step(
+                "discrete-reimport", inp,
+                [
+                    str(factory), "steam-convert", str(pe),
+                    "--out", str(reimport_app),
+                    "--sign-identity", "-",
+                    "--shader-kit", str(kit),
+                    "--vulkan-store", str(reimport_store),
+                    "--vulkan-capture", str(source),
+                    "--moltenvk", str(driver_dir / "libMoltenVK.dylib"),
+                    "--moltenvk-notices", str(driver_dir / "MoltenVK-notices.txt"),
+                ],
+                env=build_env, step_timeout=pkg_timeout,
+            )
+            if fail is not None:
+                return fail
+            re_id = json.loads((reimport_app / "Contents/Resources/VulkanShaders/Store/inventory.json").read_text(encoding="utf-8"))["sha256"]
+            if re_id != store_id:
+                return _ExecFailure("failed", "runtime_error", 0, f"[discrete-reimport] inventory id mismatch {re_id} != {store_id}", "")
+
+        rc, exe_out, exe_err, _ = _run_cmd(
+            ["/usr/bin/plutil", "-extract", "CFBundleExecutable", "raw", "-o", "-", str(contents / "Info.plist")],
+            timeout=15.0,
+        )
+        if rc != 0 or not exe_out.strip():
+            return _ExecFailure("failed", "runtime_error", rc, f"[{layout}] plutil CFBundleExecutable failed", exe_out + exe_err)
+        launcher = (contents / "MacOS" / exe_out.strip()).resolve()
+        runner = (contents / "MacOS/port-runner").resolve()
+        bundled = (contents / "Frameworks/libMoltenVK.dylib").resolve()
+        hidden = [fixture, kit, inp]
+        fail = _vk_verify_sandbox(hidden, app, [launcher, runner], layout)
+        if fail is not None:
+            return fail
+
+        def _hostile_env(home: Path) -> dict[str, str]:
+            return {
+                "HOME": str(home),
+                "CFFIXED_USER_HOME": str(home),
+                "TMPDIR": str(home),
+                "TRANSLATOR_HOME": str(home / "drive"),
+                "PATH": str(home / "no-tools"),
+                "PORT_LOG_DIR": str(home / "logs"),
+                "PORT_CHILD_STDIO": "1",
+                "PORT_CHILD_LOG_STDERR": "1",
+                "PORT_HEADLESS": "1",
+                "AW2_NO_ACTIVATE": "1",
+                "RUST_LOG": "warn,vulkan=info,d3d=info",
+                "MTL_DEBUG_LAYER": "1",
+                "MTL_SHADER_VALIDATION": "1",
+                "MTL_SHADER_VALIDATION_REPORT_TO_STDERR": "1",
+                "MTL_SHADER_VALIDATION_ABORT_ON_FAULT": "1",
+                "MVK_CONFIG_LOG_LEVEL": "3",
+                "MVK_CONFIG_PERFORMANCE_TRACKING": "1",
+                "MVK_CONFIG_ACTIVITY_PERFORMANCE_LOGGING_STYLE": "2",
+                "PORT_VULKAN_SHADER_MODE": "capture",
+                "PORT_SHADER_BACKEND": "inprocess",
+                "MVK_CONFIG_SHADER_CONVERSION_FLIP_VERTEX_Y": "0",
+                "PORT_VULKAN_SHADER_STORE": str(home / "wrong-store"),
+                "PORT_VULKAN_DYLIB": str(home / "missing-driver"),
+                "MVK_CONFIG_USE_METAL_ARGUMENT_BUFFERS": "0" if layout == "arguments" else "1",
+            }
+
+        pre_home = (wdir / "preflight").resolve()
+        (pre_home / "logs").mkdir(parents=True, exist_ok=True)
+        fail, pre_out = _run_step(
+            f"{layout}-preflight", wdir,
+            [*_vk_sandbox_cmd(hidden, app, [launcher, runner]), str(launcher), "--verify-vulkan-package", "--json"],
+            cwd=pre_home, env=_hostile_env(pre_home), step_timeout=timeout,
+        )
+        if fail is not None:
+            return fail
+        for field_txt in (
+            '"ok": true',
+            '"sealed_utilities_v1": true',
+            f'"inventory": "{store_id}"',
+            f'"argument_buffers": {"true" if layout == "arguments" else "false"}',
+            f'"driver_sha256": "{_sha256_file(bundled)}"',
+            f'"pe_sha256": "{_sha256_file(pe)}"',
+        ):
+            if field_txt not in pre_out:
+                return _ExecFailure("failed", "missing_marker", 0, f"[{layout}/preflight] missing {field_txt}", pre_out)
+
+        play_home = (wdir / "play").resolve()
+        (play_home / "logs").mkdir(parents=True, exist_ok=True)
+        fail, play_log = _run_step(
+            f"{layout}-play", wdir,
+            [*_vk_sandbox_cmd(hidden, app, [launcher, runner]), str(launcher)],
+            cwd=play_home, env=_hostile_env(play_home), step_timeout=timeout,
+        )
+        if fail is not None:
+            return fail
+        for marker in (
+            f"mode=cache-only sealed_utilities_v1=true driver={bundled}",
+            "STORE_BEFORE_SHADERS",
+            "LIFE_FINISHED",
+            "VK_E2E_PASS",
+            f"PORT_VK_STORE linked inventory={store_id}",
+        ):
+            if marker not in play_log:
+                return _ExecFailure("failed", "missing_marker", 0, f"[{layout}/play] missing {marker!r}", play_log)
+        if "PORT_VK_STORE captured" in play_log:
+            return _ExecFailure("failed", "runtime_error", 0, f"[{layout}/play] unexpected PORT_VK_STORE captured", play_log)
+        lower = play_log.lower()
+        for bad in _VK_PLAYBACK_FORBIDDEN:
+            if bad in lower:
+                return _ExecFailure("failed", "runtime_error", 0, f"[{layout}/play] unexpected {bad!r}", play_log)
+        submitted = [ln for ln in play_log.splitlines() if "PORT_VK_SHADER submitted" in ln]
+        if len(submitted) != 10 or not all(" backend=metallib " in ln and " batch_result=0 " in ln for ln in submitted):
+            return _ExecFailure("failed", "runtime_error", 0, f"[{layout}/play] expected 10 metallib submissions, got {len(submitted)}", play_log)
+        counts = [
+            _vk_mvk_counter(play_log, "Convert SPIR-V to MSL source code"),
+            _vk_mvk_counter(play_log, "Compile MSL into a MTLLibrary"),
+            _vk_mvk_counter(play_log, "Load pre-compiled MSL into a MTLLibrary"),
+            _vk_mvk_counter(play_log, "Compile MTLFunctions into a pipeline"),
+        ]
+        if counts != [0, 0, 11, 8]:
+            return _ExecFailure("failed", "runtime_error", 0, f"[{layout}/play] unexpected MVK counters {counts} (expected [0, 0, 11, 8])", play_log)
+        if _vk_mvk_counter(play_log, "Read MSL from pipeline cache") != 0:
+            return _ExecFailure("failed", "runtime_error", 0, f"[{layout}/play] unexpected pipeline cache import", play_log)
+
+        rb_path = play_home / "drive/drive_c/vulkan-life.rgba"
+        if not rb_path.is_file():
+            rb_path = play_home / "drive/vulkan-life.rgba"
+        if not rb_path.is_file():
+            return _ExecFailure("failed", "missing_marker", 0, f"[{layout}/play] missing vulkan-life.rgba", play_log)
+        got_rgba = rb_path.read_bytes()
+        if got_rgba != expected_rgba:
+            return _ExecFailure("failed", "runtime_error", 0, f"[{layout}/play] vulkan-life.rgba differs from reference", play_log)
+        if prior is not None and prior != got_rgba:
+            return _ExecFailure("failed", "runtime_error", 0, f"[{layout}/play] discrete and arguments readbacks disagree", play_log)
+        prior = got_rgba
+
+        fail, _ = _run_step(f"{layout}-codesign-after", wdir, ["/usr/bin/codesign", "--verify", "--deep", "--strict", str(app)])
+        if fail is not None:
+            return fail
+
+        if layout == "discrete":
+            tampered = (wdir / "Tampered.app").resolve()
+            shutil.copytree(app, tampered, symlinks=True)
+            t_launcher = tampered / "Contents/MacOS" / exe_out.strip()
+            t_libs = sorted((tampered / "Contents/Resources/VulkanShaders/Store").glob("*.metallib"))
+            if not t_libs:
+                return _ExecFailure("failed", "runtime_error", 0, "[tamper] no .metallib found", "")
+            orig_lib = t_libs[0].read_bytes()
+            t_libs[0].write_bytes(orig_lib[:-1] + bytes([orig_lib[-1] ^ 1]))
+            rc_bv, _, _, _ = _run_cmd([str(factory), "bundle-verify", str(tampered), "--full"], timeout=timeout)
+            rc_lv, _, _, _ = _run_cmd([str(t_launcher), "--verify-vulkan-package"], cwd=pre_home, env=_hostile_env(pre_home), timeout=timeout)
+            if rc_bv == 0 or rc_lv == 0:
+                return _ExecFailure("failed", "runtime_error", 0, f"[tamper/metallib] expected non-zero (bundle-verify={rc_bv}, launcher={rc_lv})", "")
+            t_libs[0].write_bytes(orig_lib)
+            orphan = tampered / "Contents/Resources/VulkanShaders/orphan.txt"
+            orphan.write_text("tamper\n", encoding="utf-8")
+            rc_or, _, _, _ = _run_cmd([str(t_launcher), "--verify-vulkan-package"], cwd=pre_home, env=_hostile_env(pre_home), timeout=timeout)
+            if rc_or == 0:
+                return _ExecFailure("failed", "runtime_error", 0, "[tamper/orphan] expected non-zero", "")
+            shutil.rmtree(tampered / "Contents/Resources/VulkanShaders")
+            rc_del, _, _, _ = _run_cmd([str(t_launcher), "--verify-vulkan-package"], cwd=pre_home, env=_hostile_env(pre_home), timeout=timeout)
+            if rc_del == 0:
+                return _ExecFailure("failed", "runtime_error", 0, "[tamper/deleted-dir] expected non-zero", "")
+    return None
 
 
 _GPU_EXTRA_KINDS = frozenset({
@@ -5082,6 +5692,7 @@ _GPU_EXTRA_KINDS = frozenset({
     "vulkan_store_volume",
     "vulkan_store_graphics",
     "vulkan_timeline",
+    "vulkan_signed_playback",
 })
 
 
@@ -5314,7 +5925,7 @@ def _execute_case(
     if case.compile_skip_reason is not None:
         return _skipped(case.compile_skip_reason)
     if not compile_only and case.extra_kind in _GPU_EXTRA_KINDS:
-        rt_skip = _check_gpu_runtime_prereqs(case)
+        rt_skip = _check_gpu_runtime_prereqs(case, caps)
         if rt_skip is not None:
             return _skipped(rt_skip)
 
@@ -5325,6 +5936,8 @@ def _execute_case(
         if case.sub_cases:
             for sub in case.sub_cases:
                 sub_artifacts.append(ensure_compiled(sub, tools, headers, cache_dir, repo_root))
+        elif case.extra_kind == "vulkan_signed_playback" and not case.src_inline:
+            artifacts = None
         else:
             artifacts = ensure_compiled(case, tools, headers, cache_dir, repo_root)
     except SkipTest as exc:
@@ -5535,6 +6148,13 @@ def build_arg_parser() -> argparse.ArgumentParser:
         help="Path to port-runner executable (required unless --list or --compile-only).",
     )
     p.add_argument(
+        "--port-factory",
+        dest="port_factory",
+        type=Path,
+        default=None,
+        help="Path to port-factory executable for sealed Vulkan packaging tests (default: PORT_FACTORY, PORT_TEST_VULKAN_KIT/port-factory, or sibling next to --runner).",
+    )
+    p.add_argument(
         "--suite",
         choices=(*SUITES, "all"),
         default="os",
@@ -5687,6 +6307,12 @@ def main(argv: list[str] | None = None) -> int:
             print(f"error: runner is not executable: {runner_path}", file=sys.stderr)
             return 2
         caps = probe_runner(runner_path)
+        if args.port_factory is not None:
+            pf_path = args.port_factory.expanduser().resolve()
+            if not pf_path.is_file() or not os.access(pf_path, os.X_OK):
+                print(f"error: port-factory binary not found or not executable: {pf_path}", file=sys.stderr)
+                return 2
+            caps = replace(caps, port_factory=pf_path)
         if args.verbose:
             print(
                 f"runner: {caps.path} (blood={caps.is_blood}, "

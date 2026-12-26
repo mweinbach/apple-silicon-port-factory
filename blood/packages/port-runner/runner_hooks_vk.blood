@@ -1,10 +1,14 @@
 // SPDX-License-Identifier: MIT OR Apache-2.0
-/// `std.sys.Fs`-backed `win32_vulkan.VulkanStoreFs` layer for `port-runner`.
+/// `std.sys.Fs`-backed `win32_vulkan.VulkanStoreFs` layer and sealed
+/// `port-vulkan-package-v1` startup activation & `--verify-vulkan-package`
+/// device preflight for `port-runner`.
 ///
 /// Enforces bounded no-follow reads, symlink rejection, atomic writes, and
 /// path-traversal (`..` / NUL) rejection so `win32-vulkan` stays strictly
 /// `caps: []` and zero `port-metal4`/`objc2` types leak into `win32-vulkan`.
 namespace port_runner
+
+priv const RUNNER_VK_MAX_READ_BYTES: u64 = 512u64 * 1024u64 * 1024u64
 
 priv fn map_vk_store_io_err(e: std.sys.IoError) -> win32_vulkan.VulkanStoreFsError {
     match e.kind {
@@ -61,8 +65,8 @@ priv layer RunnerVulkanStoreFs: win32_vulkan.VulkanStoreFs needs { std.sys.Fs, p
 
     fn read_file(target: str, max_bytes: u64) -> Vec<u8> fails { win32_vulkan.VulkanStoreFsError } {
         check_vk_store_path(target)?
-        let cap = if max_bytes > win32_vulkan.MVK_STORE_MAX_BLOB_BYTES {
-            win32_vulkan.MVK_STORE_MAX_BLOB_BYTES
+        let cap = if max_bytes > RUNNER_VK_MAX_READ_BYTES {
+            RUNNER_VK_MAX_READ_BYTES
         } else {
             max_bytes
         }
@@ -115,5 +119,387 @@ priv layer RunnerVulkanStoreFs: win32_vulkan.VulkanStoreFs needs { std.sys.Fs, p
             return .None
         }
         .Some((v.x.to_u16(), v.y.to_u16()))
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Sealed `port-vulkan-package-v1` startup activation & device preflight
+// ---------------------------------------------------------------------------
+
+priv fn vk_pkg_find_env(pairs: [(str, str)], key: str) -> Option<str> {
+    for i in 0u64..pairs.len() {
+        if pairs[i].0 == key {
+            let t = pairs[i].1.trim()
+            if !t.is_empty() { return .Some(t) }
+            return .None
+        }
+    }
+    .None
+}
+
+priv fn vk_pkg_fail(msg: str) -> Option<RunOutput> needs { OutputSink } {
+    emit_stderr_line("error: Vulkan package: $msg")
+    .Some(RunOutput.with_code(EXIT_ERROR, "Vulkan package verification failed"))
+}
+
+priv fn vk_pkg_bundle_contents_for_exe(exe_path: str) -> Option<str> {
+    let dir = path_dirname(exe_path)
+    if dir.is_empty() || path_basename(dir) != "MacOS" { return .None }
+    let contents = path_dirname(dir)
+    if contents.is_empty() || path_basename(contents) != "Contents" { return .None }
+    .Some(move contents)
+}
+
+priv fn vk_pkg_resolve_path(p: str) -> Option<str> needs { std.sys.Fs } {
+    (try std.sys.Fs.resolve(p)).ok()
+}
+
+priv fn vk_pkg_check_routes(
+    cfg: RunnerConfig,
+    env: RunnerEnv,
+    manifest: port_manifest.manifest.GameManifest,
+) -> Result<(), str> {
+    if cfg.no_builtin_overrides {
+        return .Err("Vulkan package requires the builtin Vulkan bridge")
+    }
+    let routing = manifest.routing_table([], env.builtin_overrides)
+    if routing.disable_all_builtin_overrides() {
+        return .Err("Vulkan package requires the builtin Vulkan bridge")
+    }
+    let nm_keys = manifest.native_modules.keys_view()
+    for i in 0u64..nm_keys.len() {
+        let low = port_manifest.to_ascii_lower(nm_keys[i])
+        if low == "vulkan-1.dll" || low == "vulkan_1.dll" || low == "vulkan-1" || low == "vulkan_1" {
+            return .Err("Vulkan package requires the builtin Vulkan bridge")
+        }
+    }
+    for name in ["vulkan-1.dll", "vulkan_1.dll"] {
+        if routing.is_disabled(name) || routing.is_guest_only(name) {
+            return .Err("Vulkan package forbids redirecting $name")
+        }
+        if routing.routes().get_view(name) is .Some(route) {
+            let ok = match route {
+                .Builtin => true
+                _ => false
+            }
+            let target = port_manifest.to_ascii_lower(routing.resolve_target_dll(name))
+            if !ok || (target != "vulkan-1.dll" && target != "vulkan_1.dll") {
+                return .Err("Vulkan package forbids redirecting $name")
+            }
+        }
+    }
+    .Ok(())
+}
+
+priv fn vk_pkg_verify_metal_libraries(
+    store_dir: str,
+    store: win32_vulkan.MvkStoreSummary,
+) -> Result<str, str> needs { std.sys.Fs, port_metal4.Metal4Ffi } {
+    let dev = match (try port_metal4.create_default_device()) {
+        .Ok(d) => d
+        .Err(e) => return .Err("no Metal device: ${std.text.show(e)}")
+    }
+    defer port_metal4.release(dev.handle())
+    let dev_name = dev.name()
+    for i in 0u64..store.stage_refs.len() {
+        let sr = store.stage_refs[i]
+        let file = std.path.join(store_dir, "${sr.metallib_sha256}.metallib")
+        let bytes = match (try std.sys.Fs.read_regular_bounded_nofollow(file, win32_vulkan.MVK_STORE_MAX_BLOB_BYTES)) {
+            .Ok(b) => std.bytes.Bytes.into_vec(move b)
+            .Err(e) => return .Err("read ${sr.metallib_sha256}.metallib: ${std.text.show(e)}")
+        }
+        if win32_vulkan.mvk_sha256_hex(bytes.view_of()) != sr.metallib_sha256 {
+            return .Err("${sr.metallib_sha256}.metallib checksum mismatch")
+        }
+        let lib = match (try port_metal4.Library.from_data(dev, bytes.view_of())) {
+            .Ok(l) => l
+            .Err(e) => return .Err("open ${sr.metallib_sha256}.metallib: ${std.text.show(e)}")
+        }
+        defer port_metal4.release(lib.handle())
+        let func = match (try lib.new_function(sr.metal_entry)) {
+            .Ok(f) => f
+            .Err(_) => return .Err("missing Vulkan Metal entry ${sr.metal_entry}")
+        }
+        defer port_metal4.release(func.handle())
+        let fty = func.function_type()
+        let stage_ok = (sr.stage == 1u32 && fty == port_metal4.FUNCTION_TYPE_VERTEX)
+            || (sr.stage == 16u32 && fty == port_metal4.FUNCTION_TYPE_FRAGMENT)
+            || (sr.stage == 32u32 && fty == port_metal4.FUNCTION_TYPE_KERNEL)
+        if !stage_ok {
+            return .Err("wrong Vulkan Metal stage for ${sr.metal_entry}")
+        }
+    }
+    .Ok(move dev_name)
+}
+
+priv fn vk_pkg_format_verify_json(
+    pkg: win32_vulkan.MvkPackageSummary,
+    sealed_utilities: bool,
+    device_name: str,
+) -> str {
+    let a = pkg.store.abi
+    let mvk_ver = "${a.major}.${a.minor}.${a.patch}"
+    let b = std.bytes.Bytes.with_capacity(512u64)
+    b.push_str("{\n")
+    b.push_str("  \"schema_version\": 1,\n")
+    b.push_str("  \"command\": \"verify-vulkan-package\",\n")
+    b.push_str("  \"ok\": true,\n")
+    b.push_str("  \"exit_code\": 0,\n")
+    b.push_str("  \"data\": {\n")
+    b.push_str("    \"package\": ${std.json.encode<str>(pkg.id)},\n")
+    b.push_str("    \"inventory\": ${std.json.encode<str>(pkg.store.id)},\n")
+    b.push_str("    \"target\": ${std.json.encode<str>(pkg.store.target)},\n")
+    b.push_str("    \"groups\": ${pkg.store.groups},\n")
+    b.push_str("    \"stages\": ${pkg.store.stages},\n")
+    b.push_str("    \"moltenvk_version\": ${std.json.encode<str>(mvk_ver)},\n")
+    b.push_str("    \"metadata_version\": ${a.metadata_version},\n")
+    b.push_str("    \"flip_y\": ${if a.flip_y { "true" } else { "false" }},\n")
+    b.push_str("    \"argument_buffers\": ${if a.argument_buffers { "true" } else { "false" }},\n")
+    b.push_str("    \"has_direct3d\": ${if pkg.has_direct3d { "true" } else { "false" }},\n")
+    b.push_str("    \"renderer_sha256\": ${std.json.encode<str>(pkg.renderer_sha256)},\n")
+    b.push_str("    \"driver_sha256\": ${std.json.encode<str>(pkg.driver_sha256)},\n")
+    b.push_str("    \"pe_sha256\": ${std.json.encode<str>(pkg.primary_sha256)},\n")
+    b.push_str("    \"sealed_utilities_v1\": ${if sealed_utilities { "true" } else { "false" }},\n")
+    b.push_str("    \"device\": ${std.json.encode<str>(device_name)}\n")
+    b.push_str("  }\n")
+    b.push_str("}\n")
+    (try b.to_str()).ok() ?? "{\"ok\": true}\n"
+}
+
+priv fn vk_pkg_detect_required_contents() -> Result<Option<(str, str)>, str> needs { std.sys.Fs, port_guest_mem.GuestMemSys, port_metal4.Metal4Ffi } {
+    let .Some(exe_raw) = port_guest_mem.current_exe_path() else {
+        return .Ok(.None)
+    }
+    let exe_canon_opt = vk_pkg_resolve_path(exe_raw)
+    let cands: Vec<str> = [exe_raw.clone()]
+    if exe_canon_opt is .Some(ec) && ec != exe_raw { cands.push(ec.clone()) }
+    for i in 0u64..cands.len() {
+        if vk_pkg_bundle_contents_for_exe(cands[i]) is .Some(contents) {
+            let req_res = provide { RunnerVulkanStoreFs } {
+                win32_vulkan.mvk_package_required(contents)
+            }
+            match move req_res {
+                .Ok(true) => {
+                    let .Some(ec) = exe_canon_opt else {
+                        return .Err("cannot resolve current executable path")
+                    }
+                    let .Some(cc) = vk_pkg_resolve_path(contents) else {
+                        return .Err("cannot resolve bundle Contents directory")
+                    }
+                    return .Ok(.Some((move ec, move cc)))
+                }
+                .Ok(false) => {}
+                .Err(e) => return .Err(e.format())
+            }
+        }
+    }
+    .Ok(.None)
+}
+
+/// Detect, verify, and pin a sealed `port-vulkan-package-v1` macOS bundle on
+/// runner startup. Returns `.Some(RunOutput)` to terminate early on error or
+/// when `--verify-vulkan-package` succeeds; returns `.None` to proceed.
+priv fn try_activate_vulkan_package(
+    cfg: RunnerConfig,
+    mut env: RunnerEnv,
+    man_opt: Option<port_manifest.manifest.GameManifest>,
+    manifest_path: Option<str>,
+) -> Option<RunOutput> needs { RunnerHostServices } {
+    let detected = match vk_pkg_detect_required_contents() {
+        .Ok(opt) => opt
+        .Err(e) => return vk_pkg_fail(e)
+    }
+    let (exe_canon, contents_canon) = match detected {
+        .Some(pair) => pair
+        .None => {
+            if cfg.require_vulkan_package.is_some() {
+                return vk_pkg_fail("launcher requires a packaged Vulkan store")
+            }
+            if cfg.verify_vulkan_package {
+                emit_stderr_line("error: --verify-vulkan-package requires a packaged Vulkan store")
+                return .Some(RunOutput.with_code(EXIT_ERROR, "missing Vulkan package"))
+            }
+            return .None
+        }
+    }
+    let os_v = port_metal4.os_version()
+    if os_v.x != 0u32 && os_v.x < 27u32 {
+        return vk_pkg_fail("this app requires macOS ${win32_vulkan.MVK_DEFAULT_MIN_MACOS}")
+    }
+    let .Some(manifest) = man_opt else {
+        return vk_pkg_fail("missing packaged game.toml")
+    }
+    let .Some(mp_raw) = manifest_path else {
+        return vk_pkg_fail("missing packaged game.toml")
+    }
+    let .Some(primary) = manifest.exe else {
+        return vk_pkg_fail("missing packaged exe in game.toml")
+    }
+    let expected_runner = std.path.join(contents_canon, win32_vulkan.MVK_PACKAGE_RUNNER)
+    let expected_manifest = std.path.join(contents_canon, "Resources/game.toml")
+    if exe_canon != expected_runner || vk_pkg_resolve_path(mp_raw) != .Some(expected_manifest) {
+        return vk_pkg_fail("Vulkan package requires its own renderer and game.toml")
+    }
+    let target_env = vk_pkg_find_env(env.vulkan_env.view_of(), "PORT_SHADER_TARGET")
+    let build_env = vk_pkg_find_env(env.vulkan_env.view_of(), "PORT_SHADER_BUILD")
+    let pkg = match (provide { RunnerVulkanStoreFs } {
+        win32_vulkan.mvk_package_verify(contents_canon, primary, target_env, build_env)
+    }) {
+        .Ok(p) => move p
+        .Err(e) => return vk_pkg_fail(e.format())
+    }
+    if cfg.require_vulkan_package is .Some(pin) && pin != pkg.id {
+        return vk_pkg_fail("launcher and Vulkan package disagree")
+    }
+    if vk_pkg_check_routes(cfg, env, manifest) is .Err(e) {
+        return vk_pkg_fail(e)
+    }
+    let game_dir_expected = std.path.join(contents_canon, "Resources/Game")
+    let primary_expected = std.path.join(game_dir_expected, primary)
+    if !env.child_process {
+        let req_gd = cfg.game_dir ?? (env.game_dir ?? game_dir_expected.clone())
+        let req_exe = cfg.pe_path ?? std.path.join(req_gd, cfg.exe_name ?? primary.clone())
+        if vk_pkg_resolve_path(req_gd) != .Some(game_dir_expected.clone())
+            || vk_pkg_resolve_path(req_exe) != .Some(primary_expected.clone())
+        {
+            return vk_pkg_fail("Vulkan package requires its bundled game directory and primary PE")
+        }
+        let bundled_aot = std.path.join(contents_canon, "Resources/AotCache")
+        let cur_aot: Option<str> = match cfg.aot_dir {
+            .Some(v) => .Some(v.clone())
+            .None => env.aot_dir.clone()
+        }
+        let needs_redirect = match cur_aot {
+            .None => true
+            .Some(ad) if ad.trim().is_empty() => true
+            .Some(ad) => is_path_same_or_inside(contents_canon, ad)
+        }
+        let writable_aot: str = if !needs_redirect {
+            cur_aot ?? ""
+        } else {
+            let base = match env.home {
+                .Some(hm) if !hm.trim().is_empty() => std.path.join(hm.trim(), "Library/Caches")
+                _ => "/tmp"
+            }
+            std.path.join(base, "port-factory/aot")
+        }
+        if cfg.aot_dir.is_none() {
+            if is_path_same_or_inside(contents_canon, writable_aot) {
+                return vk_pkg_fail("writable AOT directory must stay outside the sealed bundle")
+            }
+            env.aot_dir = .Some(writable_aot.clone())
+            let _ = win32_vulkan.mvk_set_process_env("PORT_AOT_DIR", writable_aot)
+            let _ = win32_vulkan.mvk_set_process_env("AW2_DLL_AOT_DIR", writable_aot)
+        }
+        env.aot_fallback_dir = .Some(bundled_aot.clone())
+        let _ = win32_vulkan.mvk_set_process_env("PORT_AOT_FALLBACK_DIR", bundled_aot)
+    }
+    if cfg.pso_manifest.is_some() {
+        return vk_pkg_fail("a packaged app cannot redirect the pipeline manifest")
+    }
+    if !pkg.has_direct3d && (cfg.prewarm_shaders || cfg.verify_pso_cache) {
+        return vk_pkg_fail("Vulkan-only app has no Direct3D pipeline inventory")
+    }
+
+    let driver_canon = match vk_pkg_resolve_path(std.path.join(contents_canon, win32_vulkan.MVK_PACKAGE_DRIVER)) {
+        .Some(p) => p
+        .None => return vk_pkg_fail("missing packaged MoltenVK driver")
+    }
+    let store_canon = match vk_pkg_resolve_path(std.path.join(contents_canon, "${win32_vulkan.MVK_PACKAGE_ROOT}/${win32_vulkan.MVK_PACKAGE_STORE}")) {
+        .Some(p) => p
+        .None => return vk_pkg_fail("missing packaged Vulkan shader store")
+    }
+    let ab_val = if pkg.store.abi.argument_buffers { "1" } else { "0" }
+    let fy_val = if pkg.store.abi.flip_y { "1" } else { "0" }
+
+    // Pin process environment before dlopen so libMoltenVK.dylib reads the
+    // verified ABI regardless of caller overrides.
+    let _ = win32_vulkan.mvk_set_process_env("PORT_VULKAN_BACKEND", "moltenvk")
+    let _ = win32_vulkan.mvk_set_process_env("PORT_VULKAN_DYLIB", driver_canon)
+    let _ = win32_vulkan.mvk_set_process_env("PORT_VULKAN_SHADER_MODE", "cache-only")
+    let _ = win32_vulkan.mvk_set_process_env("PORT_VULKAN_SHADER_STORE", store_canon)
+    let _ = win32_vulkan.mvk_set_process_env("MVK_CONFIG_USE_METAL_ARGUMENT_BUFFERS", ab_val)
+    let _ = win32_vulkan.mvk_set_process_env("MVK_CONFIG_SHADER_CONVERSION_FLIP_VERTEX_Y", fy_val)
+    let _ = win32_vulkan.mvk_set_process_env("PORT_SHADER_BACKEND", "cache-only")
+    let _ = win32_vulkan.mvk_set_process_env("AW2_SHADER_BACKEND", "cache-only")
+
+    let pinned_vk_env: Vec<(str, str)> = [
+        ("PORT_VULKAN_BACKEND", "moltenvk"),
+        ("PORT_VULKAN_DYLIB", driver_canon.clone()),
+        ("PORT_VULKAN_SHADER_MODE", "cache-only"),
+        ("PORT_VULKAN_SHADER_STORE", store_canon.clone()),
+        ("PORT_SHADER_BACKEND", "cache-only"),
+        ("AW2_SHADER_BACKEND", "cache-only"),
+    ]
+    if target_env is .Some(te) { pinned_vk_env.push(("PORT_SHADER_TARGET", te.clone())) }
+    if build_env is .Some(be) { pinned_vk_env.push(("PORT_SHADER_BUILD", be.clone())) }
+    env.vulkan_env = move pinned_vk_env
+    env.shader_backend = .Some("cache-only")
+    env.shader_backend_legacy = .Some("cache-only")
+    env.bundle_contents = .Some(contents_canon.clone())
+    if !pkg.has_direct3d {
+        env.shader_cache_root = .None
+        env.shader_cache_fallback = .None
+        env.pso_cache_root = .None
+        env.pso_cache_fallback = .None
+        for k in [
+            "PORT_SHADER_CACHE", "AW2_SHADER_CACHE",
+            "PORT_SHADER_MANIFEST", "AW2_SHADER_MANIFEST",
+            "PORT_PSO_MANIFEST", "AW2_PSO_MANIFEST",
+            "PORT_PREWARM_SHADERS", "AW2_PREWARM_SHADERS",
+            "PORT_SHADER_CACHE_FALLBACK",
+        ] {
+            let _ = win32_vulkan.mvk_set_process_env(k, "0")
+        }
+        for k in [
+            "PORT_SHADER_MANIFEST_FALLBACK", "PORT_PSO_MANIFEST_FALLBACK",
+            "PORT_PRECOMPILED_EXPORT_REFLECTION", "PORT_METAL_UTILITY_EXPORT",
+            "PORT_METAL_PIPELINE_EXPORT", "PORT_SHADERD", "AW2_SHADERD",
+            "METAL_IRCONVERTER_DYLIB", "AW2_DXILCONV", "PORT_SHADER_SELECTION",
+        ] {
+            let _ = win32_vulkan.mvk_unset_process_env(k)
+        }
+    }
+
+    let sealed_utilities = match win32_vulkan.mvk_verify_packaged_driver_path(driver_canon, pkg.store.abi) {
+        .Ok(s) => s
+        .Err(e) => return vk_pkg_fail(e)
+    }
+    let sealed_s = if sealed_utilities { "true" } else { "false" }
+    emit_stderr_line("PORT_VK_PACKAGE active package=${pkg.id} mode=cache-only sealed_utilities_v1=$sealed_s driver=$driver_canon")
+
+    if cfg.verify_vulkan_package {
+        let dev_name = match vk_pkg_verify_metal_libraries(store_canon, pkg.store) {
+            .Ok(n) => move n
+            .Err(e) => return vk_pkg_fail(e)
+        }
+        if cfg.json_out {
+            emit_stdout(vk_pkg_format_verify_json(pkg, sealed_utilities, dev_name))
+        } else {
+            let desc = win32_vulkan.mvk_package_description(pkg)
+            emit_stdout("PORT_VK_PACKAGE verified $desc device=$dev_name sealed_utilities_v1=$sealed_s\n")
+        }
+        return .Some(RunOutput.with_code(EXIT_OK, "verify-vulkan-package"))
+    }
+    .None
+}
+
+/// Confirm on lazy Vulkan initialization that `st` resolved
+/// `vkGetInstanceProcAddr` inside the sealed bundle's pinned driver image.
+priv fn verify_active_vulkan_backend_pinned(
+    st: win32_vulkan.VulkanBridgeState,
+) -> Result<(), str> needs { std.sys.Fs, port_guest_mem.GuestMemSys, port_metal4.Metal4Ffi, win32_vulkan.MoltenVkSys } {
+    let .Ok(.Some((_, contents_canon))) = vk_pkg_detect_required_contents() else {
+        return .Ok(())
+    }
+    let .Some(driver_canon) = vk_pkg_resolve_path(std.path.join(contents_canon, win32_vulkan.MVK_PACKAGE_DRIVER)) else {
+        return .Err("missing packaged MoltenVK driver")
+    }
+    if !st.is_moltenvk() {
+        return .Err("Vulkan package forbids non-MoltenVK backend")
+    }
+    match st.moltenvk_symbol_resolved_path("vkGetInstanceProcAddr") {
+        .Some(rp) if rp == driver_canon => .Ok(())
+        _ => .Err("vkGetInstanceProcAddr resolved outside the packaged driver")
     }
 }

@@ -369,6 +369,33 @@ pub shareable extern service MoltenVkSys {
         out_cap: u64,
         mut out_present_rc: i32,
     ) -> i32 = "aspf_mvk_capture_and_present"
+
+    fn symbol_path_raw(
+        raw_handle: u64,
+        @ptr sym_name: [u8],
+        sym_len: u64,
+        @ptr mut out_path: [u8],
+        out_cap: u64,
+        mut out_len: u64,
+    ) -> i32 = "aspf_mvk_symbol_path"
+
+    fn query_sealed_utilities_v1_raw(
+        raw_handle: u64,
+        mut out_present: u32,
+        mut out_version: u32,
+    ) -> i32 = "aspf_mvk_query_sealed_utilities_v1"
+
+    fn setenv_raw(
+        @ptr name: [u8],
+        name_len: u64,
+        @ptr val: [u8],
+        val_len: u64,
+    ) -> i32 = "aspf_mvk_setenv"
+
+    fn unsetenv_raw(
+        @ptr name: [u8],
+        name_len: u64,
+    ) -> i32 = "aspf_mvk_unsetenv"
 }
 
 priv fn ascii_lower_str(s: str) -> str {
@@ -804,6 +831,57 @@ pub fn MoltenVkDriver.set_shader_metadata_v1(
         fail .Unsupported { message: "portSetShaderMetadataMVK1 unavailable or invalid metadata arguments" }
     }
     vk_rc
+}
+
+/// Return the `realpath`-resolved path of the loaded Mach-O image owning `sym`
+/// inside `drv` via `dladdr`, or `.None` if unresolved.
+pub fn MoltenVkDriver.symbol_resolved_path(
+    drv: MoltenVkDriver,
+    sym: str,
+) -> Option<str> needs { MoltenVkSys } {
+    if drv.raw_handle == 0u64 || sym.is_empty() { return .None }
+    let nb = std.bytes.of_str(sym)
+    let buf: [u8; 4096] = [0u8; 4096]
+    let out_len: u64 = 0u64
+    let rc = MoltenVkSys.symbol_path_raw(drv.raw_handle, nb, nb.len(), mut buf, 4096u64, mut out_len)
+    if rc != 0i32 || out_len == 0u64 || out_len > 4096u64 { return .None }
+    (try std.text.from_utf8_slice(buf[0..out_len])).ok()
+}
+
+/// Query optional host-only `portSealedUtilitiesMVK1()` from `drv`, verifying
+/// same-image ownership via `dladdr`. Returns `.Ok(true)` iff exported by the
+/// same image and returning `1`, `.Ok(false)` when absent, or `.Err(reason)`.
+pub fn MoltenVkDriver.query_sealed_utilities_v1(
+    drv: MoltenVkDriver,
+) -> Result<bool, str> needs { MoltenVkSys } {
+    if drv.raw_handle == 0u64 { return .Err("invalid MoltenVK driver handle") }
+    let present: u32 = 0u32
+    let ver: u32 = 0u32
+    let rc = MoltenVkSys.query_sealed_utilities_v1_raw(drv.raw_handle, mut present, mut ver)
+    if rc == -2i32 { return .Err("external MoltenVK command utility provider") }
+    if rc != 0i32 { return .Err("cannot inspect MoltenVK command utility marker") }
+    if present == 0u32 { return .Ok(false) }
+    if ver != 1u32 { return .Err("unknown MoltenVK command utility version") }
+    .Ok(true)
+}
+
+/// Set a POSIX process environment variable before `dlopen`ing MoltenVK.
+pub fn mvk_set_process_env(name: str, value: str) -> bool needs { MoltenVkSys } {
+    if name.is_empty() { return false }
+    let nb = std.bytes.of_str(name)
+    if value.is_empty() {
+        let empty: [u8; 1] = [0u8; 1]
+        return MoltenVkSys.setenv_raw(nb, nb.len(), empty, 0u64) == 0i32
+    }
+    let vb = std.bytes.of_str(value)
+    MoltenVkSys.setenv_raw(nb, nb.len(), vb, vb.len()) == 0i32
+}
+
+/// Unset a POSIX process environment variable before `dlopen`ing MoltenVK.
+pub fn mvk_unset_process_env(name: str) -> bool needs { MoltenVkSys } {
+    if name.is_empty() { return false }
+    let nb = std.bytes.of_str(name)
+    MoltenVkSys.unsetenv_raw(nb, nb.len()) == 0i32
 }
 
 /// Close the opened ICD handle idempotently.
