@@ -115,3 +115,23 @@ priv fn bridge_t3_ad_clus(
         dispatch_body_t3_ad_clus(mut st, req)
     }
 }
+
+priv fn try_bridge_unlocked_wininet_ext(
+    sh: std.sync.Shared<port_wave_abi.ShardPkgTable>,
+    req: port_wave_abi.WaveCallReq,
+) -> UnlockedDispatchOutcome needs {
+    port_guest_mem.GuestMemSys,
+    port_wave_abi.WaveHostSys,
+    win32_wininet_ext.WininetExtStateLease,
+} {
+    let a = win32_wininet_ext.Win64Args.from_host_call(req.rcx, req.rdx, req.r8, req.r9, req.rsp)
+    let sh_owned = sh.share()
+    let res = provide { WaveWininetExtHost(move sh_owned) } {
+        win32_wininet_ext.try_dispatch_unlocked(req.va, a)
+    }
+    match res {
+        .Handled(v) => .Replied(port_wave_abi.WaveCallReply.continue_rax(v))
+        .StateUnavailable => .StateUnavailable
+        .Fallback => .Fallback
+    }
+}

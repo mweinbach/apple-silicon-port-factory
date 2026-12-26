@@ -314,25 +314,7 @@ priv layer WaveMsiCHost(
     }
 
     fn install_do_action(handle: u32, action: str) -> u32 {
-        let ava = wb_stage_u16z(action)
-        if ava == 0u64 { return WB_ERR_NOT_ENOUGH_MEM }
-        defer wb_scratch_free(ava)
-        provide { WaveMsiCoreHost(sh) } {
-            sh.with { tbl =>
-                match tbl.try_claim<Vec<win32_msi_core.MsiCoreState>>(SLOT_MSI_CORE) {
-                    .Claimed { lease, value } => {
-                        let rc = if value.is_empty() {
-                            WB_ERR_INVALID_HANDLE
-                        } else {
-                            win32_msi_core.msi_do_action(mut value[0], handle, ava, true)
-                        }
-                        tbl.release<Vec<win32_msi_core.MsiCoreState>>(SLOT_MSI_CORE, move lease, move value)
-                        rc
-                    }
-                    .Reentrant | .Contended | .Invalid => 1626u32
-                }
-            }
-        }
+        msi_core_do_action_unlocked(sh, handle, action)
     }
 
     fn install_set_target_path(handle: u32, folder: str, path: str) -> u32 {

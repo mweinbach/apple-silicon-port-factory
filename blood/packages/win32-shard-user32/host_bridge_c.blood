@@ -6,6 +6,77 @@ priv fn wb_c_rect(r: WbRect) -> win32_user32_c.Rect {
     win32_user32_c.Rect { left: r.left, top: r.top, right: r.right, bottom: r.bottom }
 }
 
+priv fn wb_c_class_lookup(
+    by_name: bool,
+    atom: u16,
+    name: str,
+) -> win32_user32_c.ClassLookup needs {
+    port_guest_mem.GuestMemSys,
+    port_wave_abi.WaveHostSys,
+} {
+    if by_name && (name.is_empty() || name.len() > 1024u64) {
+        return .NotFound
+    }
+    if !by_name && atom == 0u16 {
+        return .NotFound
+    }
+    let in_vec: Vec<u8> = if by_name { std.bytes.of_str(name) } else { [] }
+    let in_view = in_vec.view_of()
+    let cap: u64 = 256u64
+    for _ in 0u64..3u64 {
+        let buf = Vec.zeroed_u8(cap)
+        let req = port_wave_abi.WaveHostReq.for_op(port_wave_abi.WAVE_OP_USER32_CLASS_OP)
+        req.subop = 8u64
+        req.a0 = if by_name { 1u64 } else { 0u64 }
+        req.a1 = if by_name { 0u64 } else { atom.to_u64() }
+        let rep = port_wave_abi.WaveHostRep.zero()
+        let rc = port_wave_abi.host_call_bufs(mut req, mut rep, in_view, mut buf.view_of_mut())
+        if rc == port_wave_abi.WAVE_HOST_NOT_FOUND {
+            return .NotFound
+        }
+        if rc == port_wave_abi.WAVE_HOST_BUFFER_TOO_SMALL {
+            let need = rep.out_len.to_u64()
+            if need <= cap || need > 4096u64 { return .Unavailable }
+            cap = need
+            continue
+        }
+        if rc != port_wave_abi.WAVE_HOST_OK {
+            return .Unavailable
+        }
+        let n = rep.out_len.to_u64()
+        if n < 64u64 || n > cap { return .Unavailable }
+        let dv = buf.view_of()
+        let out_atom = std.bytes.load_u16_le(dv, 0u64)
+        let flags = std.bytes.load_u16_le(dv, 2u64)
+        let style = std.bytes.load_u32_le(dv, 4u64)
+        let wndproc = std.bytes.load_u64_le(dv, 8u64)
+        let cls_extra = std.bytes.load_u32_le(dv, 16u64).cast_signed()
+        let wnd_extra = std.bytes.load_u32_le(dv, 20u64).cast_signed()
+        let instance = std.bytes.load_u64_le(dv, 24u64)
+        let icon = std.bytes.load_u64_le(dv, 32u64)
+        let cursor = std.bytes.load_u64_le(dv, 40u64)
+        let background = std.bytes.load_u64_le(dv, 48u64)
+        let cname_bytes = buf.slice(64u64, n)
+        let cname = (try std.text.from_utf8(cname_bytes)).ok() ?? ""
+        return .Found(win32_user32_c.ClassRecord {
+            atom: out_atom
+            name: move cname
+            style
+            wndproc
+            cls_extra
+            wnd_extra
+            instance
+            icon
+            cursor
+            background
+            unicode: (flags & 4u16) != 0u16
+            system: (flags & 1u16) != 0u16
+            global: (flags & 2u16) != 0u16
+        })
+    }
+    .Unavailable
+}
+
 priv layer WaveUser32CHost(
     move sh: std.sync.Shared<port_wave_abi.ShardPkgTable>,
 ): win32_user32_c.User32CHost needs {
@@ -35,8 +106,8 @@ priv layer WaveUser32CHost(
     }
 
     // Class registry bridge (4)
-    fn find_class_by_atom(_atom: u16) -> win32_user32_c.ClassLookup { .Unavailable }
-    fn find_class_by_name(_name: str) -> win32_user32_c.ClassLookup { .Unavailable }
+    fn find_class_by_atom(atom: u16) -> win32_user32_c.ClassLookup { wb_c_class_lookup(false, atom, "") }
+    fn find_class_by_name(name: str) -> win32_user32_c.ClassLookup { wb_c_class_lookup(true, 0u16, name) }
     fn unregister_class(is_atom: bool, atom: u16, name: str, inst: u64) -> win32_user32_c.HostStatus {
         if is_atom {
             let .Some(ok) = wb_fwd2(port_wave_abi.WAVE_OP_USER32_CLASS_OP, 4u64, atom.to_u64(), inst) else { return .Unavailable }

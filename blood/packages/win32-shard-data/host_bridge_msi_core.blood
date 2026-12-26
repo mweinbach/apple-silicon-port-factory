@@ -428,24 +428,15 @@ priv layer WaveMsiCoreHost(
         provide { WaveMsiCHost(sh) } { win32_msi_c.evaluate_condition_handle(h_install, expr) }
     }
 
-    fn run_custom_action(_h_install: u32, _action: str) -> u32 {
-        // Same-slot re-entrancy limitation while `SLOT_MSI_CORE` is leased by `dispatch.blood`.
-        1626u32
+    fn run_custom_action(h_install: u32, action: str) -> u32 {
+        if sh.with({ tbl => tbl.is_owned_by_self(SLOT_MSI_CORE) }) { return 1626u32 }
+        msi_c_run_custom_action_unlocked(sh, h_install, action, 1626u32)
     }
 
     fn ui_level() -> u32 { wb_msi_ui_level() ?? 1u32 }
 
     fn ui_show_error(text: str) {
-        let lvl = wb_msi_ui_level() ?? 1u32
-        provide { WaveMsiCHost(sh) } {
-            sh.with { tbl =>
-                if tbl.try_claim<Vec<win32_msi_c.MsiCState>>(SLOT_MSI_C) is .Claimed { lease, value } {
-                    if value.is_empty() { value.push(win32_msi_c.MsiCState.new()) }
-                    win32_msi_c.ui_show_error(mut value[0], lvl, .None, text)
-                    tbl.release<Vec<win32_msi_c.MsiCState>>(SLOT_MSI_C, move lease, move value)
-                }
-            }
-        }
+        msi_c_ui_show_error_unlocked(sh, wb_msi_ui_level() ?? 1u32, .None, text)
     }
 
     // Crypto, trust, PE version/checksum, and codepage conversion

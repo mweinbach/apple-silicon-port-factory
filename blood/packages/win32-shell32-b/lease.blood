@@ -1001,6 +1001,347 @@ priv fn s32b_sh_get_real_idl_unlocked(
     .Handled(i32_to_u64(hr))
 }
 
+priv fn s32b_sh_do_drag_drop_unlocked(
+    data_va: u64, source_va: u64, allowed: u32, effect_va: u64,
+) -> Shell32BUnlockedResult needs { port_guest_mem.GuestMemSys, Shell32BHost, Shell32BStateLease } {
+    let .Some(probe) = Shell32BStateLease.take() else { return .StateUnavailable }
+    if probe.destroyed { Shell32BStateLease.put(move probe); return .Fallback }
+    if source_va != 0u64 {
+        Shell32BStateLease.put(move probe)
+        return .Handled(i32_to_u64(Shell32BHost.do_drag_drop(data_va, source_va, allowed, effect_va)))
+    }
+    let src = new_drop_source(mut probe)
+    Shell32BStateLease.put(move probe)
+    if src == 0u64 { return .Handled(i32_to_u64(E_OUTOFMEMORY)) }
+    let hr = Shell32BHost.do_drag_drop(data_va, src, allowed, effect_va)
+    if Shell32BStateLease.take() is .Some(st2) { let _ = drop_source_release(mut st2, src); Shell32BStateLease.put(move st2) }
+    .Handled(i32_to_u64(hr))
+}
+
+priv fn s32b_com_retain_unlocked(obj_va: u64) -> u64 needs { port_guest_mem.GuestMemSys, Shell32BHost, Shell32BStateLease } {
+    if obj_va == 0u64 { return 0u64 }
+    let empty: [u64; 0] = []
+    let _ = s32b_com_call_raw_unlocked(obj_va, 1u64, empty)
+    obj_va
+}
+
+priv fn s32b_com_qi_guid_unlocked(obj_va: u64, iid: Guid) -> (i32, u64) needs { port_guest_mem.GuestMemSys, Shell32BHost, Shell32BStateLease } {
+    if obj_va == 0u64 { return (E_INVALIDARG, 0u64) }
+    let scratch = s32b_alloc_unlocked(24u64, true)
+    if scratch == 0u64 { return (E_OUTOFMEMORY, 0u64) }
+    let _ = wr_guid(scratch, iid)
+    let args: [u64; 2] = [scratch, scratch + 16u64]
+    let hr = match s32b_com_call_raw_unlocked(obj_va, 0u64, args) { .Some(r) => low_u32(r).cast_signed(), .None => E_NOINTERFACE }
+    let out = rd_u64(scratch + 16u64) ?? 0u64
+    s32b_free_unlocked(scratch)
+    (hr, out)
+}
+
+priv fn s32b_view_restore_unlocked(browser_va: u64) -> Option<ViewSavedState> needs { port_guest_mem.GuestMemSys, Shell32BHost, Shell32BStateLease } {
+    let out_va = s32b_alloc_unlocked(8u64, true)
+    if out_va == 0u64 { return .None }
+    let hr_s = s32b_com_call_slot3_unlocked(browser_va, 12u64, 0u64, out_va, 0u64)
+    let stream = rd_u64(out_va) ?? 0u64
+    s32b_free_unlocked(out_va)
+    if hr_s < 0i32 || stream == 0u64 { return .None }
+    if s32b_com_call_slot3_unlocked(stream, 5u64, 0u64, 0u64, 0u64) < 0i32 { let _ = s32b_com_release_unlocked(stream); return .None }
+    let buf = s32b_alloc_unlocked(24u64, true)
+    if buf == 0u64 { let _ = s32b_com_release_unlocked(stream); return .None }
+    let hr = s32b_com_call_slot3_unlocked(stream, 3u64, buf, VIEW_STATE_BYTES, buf + 20u64)
+    let read = (rd_u32(buf + 20u64) ?? 0u32).to_u64()
+    let (d0, d1, d2, d3, d4) = (rd_u32(buf) ?? 0u32, rd_u32(buf + 4u64) ?? 0u32, rd_u32(buf + 8u64) ?? 0u32, rd_u32(buf + 12u64) ?? 0u32, rd_u32(buf + 16u64) ?? 0u32)
+    s32b_free_unlocked(buf); let _ = s32b_com_release_unlocked(stream)
+    if hr != S_OK || read != VIEW_STATE_BYTES || d0 != VIEW_STATE_MAGIC || d1 != VIEW_STATE_VERSION || (d2 != FVM_LIST && d2 != FVM_DETAILS) { return .None }
+    .Some(ViewSavedState { mode: d2, scroll: d3.to_u64(), header: d4 & FWF_NOCOLUMNHEADER })
+}
+
+priv fn s32b_view_notify_unlocked(id: u32, msg: u32, wp: u64, lp: i64) -> i32 needs { port_guest_mem.GuestMemSys, Shell32BHost, Shell32BStateLease } {
+    let .Some(st) = Shell32BStateLease.take() else { return E_NOTIMPL }
+    let info: Option<(ViewCallbackKind, u64, u64, u64, u64)> = if st.views.get_view(id) is .Some(v) {
+        .Some((v.cb_kind, v.cb_va, v.cb_owner_va, v.folder_va, v.browser_parent))
+    } else { .None }
+    Shell32BStateLease.put(move st)
+    let .Some((kind, cb_va, owner_va, folder_va, parent)) = info else { return E_NOTIMPL }
+    match kind {
+        .Object => s32b_com_call_slot3_unlocked(cb_va, 3u64, msg.to_u64(), wp, lp.cast_unsigned())
+        .Legacy => {
+            let args: [u64; 6] = [owner_va, folder_va, parent, msg.to_u64(), wp, lp.cast_unsigned()]
+            match Shell32BHost.call_guest(cb_va, args) { .Some(r) => low_u32(r).cast_signed(), .None => E_NOTIMPL }
+        }
+        .None => E_NOTIMPL
+    }
+}
+
+priv fn s32b_view_read_u16_and_free(ptr: u64) -> Result<Vec<u16>, i32> needs { port_guest_mem.GuestMemSys, Shell32BHost, Shell32BStateLease } {
+    let res: Result<Vec<u16>, i32> = match checked_units_u16(ptr, 32_768u64) {
+        .Ok(u) => if u.len() == 32_768u64 { .Err(E_INVALIDARG) } else { .Ok(move u) }
+        .Err(_) => .Err(E_INVALIDARG)
+    }
+    s32b_free_cotask_unlocked(ptr)
+    move res
+}
+
+priv fn s32b_view_take_text_unlocked(sr_va: u64, child_va: u64) -> Result<Vec<u16>, i32> needs { port_guest_mem.GuestMemSys, Shell32BHost, Shell32BStateLease } {
+    if (rd_u32(sr_va) ?? 99u32) == 0u32 {
+        let p = rd_u64(sr_va + 8u64) ?? 0u64
+        return if p == 0u64 { .Err(E_FAIL) } else { s32b_view_read_u16_and_free(p) }
+    }
+    let (hr, text_va) = Shell32BHost.str_ret_to_str_w(sr_va, child_va)
+    if hr < 0i32 { return .Err(hr) }
+    if text_va == 0u64 { .Err(E_FAIL) } else { s32b_view_read_u16_and_free(text_va) }
+}
+
+priv fn s32b_view_cell_unlocked(folder2_va: u64, child_va: u64, index: u32) -> Result<(Vec<u16>, i32), i32> needs { port_guest_mem.GuestMemSys, Shell32BHost, Shell32BStateLease } {
+    let det_va = s32b_alloc_unlocked(280u64, true)
+    if det_va == 0u64 { return .Err(E_OUTOFMEMORY) }
+    let hr = s32b_com_call_slot3_unlocked(folder2_va, 18u64, child_va, index.to_u64(), det_va)
+    if hr < 0i32 { s32b_free_unlocked(det_va); return .Err(hr) }
+    let chars = std.num.clamp(rd_i32(det_va + 4u64) ?? 10i32, 5i32, 256i32)
+    let txt = s32b_view_take_text_unlocked(det_va + 8u64, child_va)
+    s32b_free_unlocked(det_va)
+    match txt { .Ok(u) => .Ok((move u, chars * 8i32 + 16i32)), .Err(e) => .Err(e) }
+}
+
+priv fn s32b_view_prepare_row_unlocked(
+    folder_va: u64, details_va: u64, columns: u64, move id_bytes: Vec<u8>, budget_in: u64,
+) -> Result<(ViewRow, u64), i32> needs { port_guest_mem.GuestMemSys, Shell32BHost, Shell32BStateLease } {
+    let cva0 = s32b_alloc_bytes_unlocked(id_bytes.view_of())
+    let sr_va = s32b_alloc_unlocked(272u64, true)
+    if cva0 == 0u64 || sr_va == 0u64 { s32b_free_unlocked(cva0); s32b_free_unlocked(sr_va); return .Err(E_OUTOFMEMORY) }
+    let hr_n = s32b_com_call_slot3_unlocked(folder_va, 11u64, cva0, 1u64, sr_va)
+    let name_res: Result<Vec<u16>, i32> = if hr_n < 0i32 { .Err(hr_n) } else { s32b_view_take_text_unlocked(sr_va, cva0) }
+    s32b_free_unlocked(sr_va); s32b_free_unlocked(cva0)
+    let name = match name_res { .Ok(u) => move u, .Err(e) => return .Err(e) }
+    let .Some(budget) = checked_sub64(budget_in, name.len() * 2u64) else { return .Err(E_OUTOFMEMORY) }
+    let cells: Vec<Vec<u16>> = [move name]
+    if details_va != 0u64 && columns > 1u64 {
+        let cva = s32b_alloc_bytes_unlocked(id_bytes.view_of())
+        if cva == 0u64 { return .Err(E_OUTOFMEMORY) }
+        for index in 1u64..columns {
+            let text: Vec<u16> = match s32b_view_cell_unlocked(details_va, cva, low_u32(index)) {
+                .Ok((t, _)) => move t
+                .Err(e) => { if e == E_OUTOFMEMORY { s32b_free_unlocked(cva); return .Err(E_OUTOFMEMORY) }; Vec.new() }
+            }
+            let .Some(b2) = checked_sub64(budget, text.len() * 2u64 + 24u64) else { s32b_free_unlocked(cva); return .Err(E_OUTOFMEMORY) }
+            budget = b2; cells.push(move text)
+        }
+        s32b_free_unlocked(cva)
+    }
+    .Ok((ViewRow { id: move id_bytes, cells: move cells }, budget))
+}
+
+priv fn s32b_view_listing_unlocked(
+    view_obj_va: u64, folder_va: u64, hwnd: u64, dialog_va: u64, mode: u32, flags: u32,
+) -> Result<ViewListingSnap, i32> needs { port_guest_mem.GuestMemSys, Shell32BHost, Shell32BStateLease } {
+    let details_va: u64 = 0u64
+    if mode == FVM_DETAILS {
+        let (hd, d) = s32b_com_qi_guid_unlocked(folder_va, IID_FOLDER2)
+        if hd < 0i32 || d == 0u64 { return .Err(if hd < 0i32 { hd } else { E_NOINTERFACE }) }
+        details_va = d
+    }
+    let cols: Vec<ViewColumn> = Vec.new()
+    let rows: Vec<ViewRow> = Vec.new()
+    let budget = MAX_SELECTION_BYTES
+    if details_va != 0u64 {
+        for index in 0u32..64u32 {
+            match s32b_view_cell_unlocked(details_va, 0u64, index) {
+                .Ok((heading, width)) => {
+                    let .Some(b1) = checked_sub64(budget, heading.len() * 2u64) else { let _ = s32b_com_release_unlocked(details_va); return .Err(E_OUTOFMEMORY) }
+                    budget = b1; cols.push(ViewColumn { heading: move heading, width })
+                }
+                .Err(hr) => { if index != 0u32 { break }; let _ = s32b_com_release_unlocked(details_va); return .Err(hr) }
+            }
+        }
+    }
+    let res = s32b_view_listing_rows_unlocked(view_obj_va, folder_va, details_va, hwnd, dialog_va, flags, move cols, move rows, budget)
+    if details_va != 0u64 { let _ = s32b_com_release_unlocked(details_va) }
+    move res
+}
+
+priv fn s32b_view_listing_rows_unlocked(
+    view_obj_va: u64, folder_va: u64, details_va: u64, hwnd: u64, dialog_va: u64, flags: u32,
+    move cols: Vec<ViewColumn>, move rows: Vec<ViewRow>, budget_in: u64,
+) -> Result<ViewListingSnap, i32> needs { port_guest_mem.GuestMemSys, Shell32BHost, Shell32BStateLease } {
+    let out_va = s32b_alloc_unlocked(16u64, true)
+    if out_va == 0u64 { return .Err(E_OUTOFMEMORY) }
+    let filter = SHCONTF_NONFOLDERS | (if (flags & FWF_NOSUBFOLDERS) == 0u32 { SHCONTF_FOLDERS } else { 0u32 })
+    let hr_e = s32b_com_call_slot3_unlocked(folder_va, 4u64, hwnd, filter.to_u64(), out_va)
+    let objs = rd_u64(out_va) ?? 0u64
+    if hr_e < 0i32 || objs == 0u64 {
+        s32b_free_unlocked(out_va)
+        return if hr_e < 0i32 { .Err(hr_e) } else if hr_e == S_FALSE { .Ok(ViewListingSnap { columns: move cols, rows: move rows }) } else { .Err(E_NOINTERFACE) }
+    }
+    let (scanned, budget, err_hr): (u64, u64, i32) = (0u64, budget_in, S_OK)
+    loop {
+        let _ = wr_u64(out_va, 0u64); let _ = wr_u32(out_va + 8u64, 0u32)
+        let hr = s32b_com_call_slot3_unlocked(objs, 3u64, 1u64, out_va, out_va + 8u64)
+        let raw = rd_u64(out_va) ?? 0u64; let read = rd_u32(out_va + 8u64) ?? 0u32
+        if hr < 0i32 { err_hr = hr; break }
+        if raw == 0u64 { if !(hr == S_FALSE && read == 0u32) { err_hr = E_FAIL }; break }
+        let id_opt = read_pidl_bytes(raw); s32b_free_cotask_unlocked(raw)
+        let .Some(id_bytes) = id_opt else { err_hr = E_INVALIDARG; break }
+        if read != 1u32 || id_bytes.len() == 2u64 { err_hr = E_FAIL; break }
+        scanned += 1u64
+        if scanned > MAX_SELECTION_ITEMS { err_hr = E_OUTOFMEMORY; break }
+        let .Some(b1) = checked_sub64(budget, id_bytes.len()) else { err_hr = E_OUTOFMEMORY; break }
+        budget = b1
+        if dialog_va != 0u64 {
+            let cva = s32b_alloc_bytes_unlocked(id_bytes.view_of())
+            let inc = if cva != 0u64 { s32b_com_call_slot3_unlocked(dialog_va, 5u64, view_obj_va, cva, 0u64) } else { E_OUTOFMEMORY }
+            s32b_free_unlocked(cva)
+            if inc != S_OK { if hr == S_FALSE { break }; continue }
+        }
+        match s32b_view_prepare_row_unlocked(folder_va, details_va, cols.len(), move id_bytes, budget) {
+            .Ok((row, next_b)) => { budget = next_b; rows.push(move row) }
+            .Err(e) => { err_hr = e; break }
+        }
+        if hr == S_FALSE { break }
+    }
+    let _ = s32b_com_release_unlocked(objs); s32b_free_unlocked(out_va)
+    if err_hr != S_OK { .Err(err_hr) } else { .Ok(ViewListingSnap { columns: move cols, rows: move rows }) }
+}
+
+priv fn s32b_view_alive_unlocked(id: u32, hwnd: u64) -> bool needs { Shell32BStateLease } {
+    let .Some(st) = Shell32BStateLease.take() else { return false }
+    let ok = if st.views.get_view(id) is .Some(v) { v.hwnd == hwnd } else { false }
+    Shell32BStateLease.put(move st)
+    ok
+}
+
+priv fn s32b_view_open_unlocked(
+    id: u32, owner_in: u64, rect: Rect, mode_in: u32, flags_in: u32, policy: u32,
+) -> Result<u64, i32> needs { port_guest_mem.GuestMemSys, Shell32BHost, Shell32BStateLease } {
+    if owner_in == 0u64 { return .Err(E_UNEXPECTED) }
+    let owner = s32b_com_retain_unlocked(owner_in)
+    let p_out = s32b_alloc_unlocked(8u64, true)
+    if p_out == 0u64 { let _ = s32b_com_release_unlocked(owner); return .Err(E_OUTOFMEMORY) }
+    let hp = s32b_com_call_slot3_unlocked(owner, 3u64, p_out, 0u64, 0u64)
+    let parent = rd_u64(p_out) ?? 0u64; s32b_free_unlocked(p_out)
+    let bad_hr: i32 = if hp < 0i32 { hp } else if parent == 0u64 || !Shell32BHost.is_window(parent) { E_UNEXPECTED }
+        else if Shell32BHost.get_window_thread_id(parent) != Shell32BHost.current_thread_id() { RPC_E_WRONG_THREAD } else { S_OK }
+    if bad_hr != S_OK { let _ = s32b_com_release_unlocked(owner); return .Err(bad_hr) }
+    let width = match checked_sub_i32(rect.right, rect.left) { .Some(w) if w >= 0i32 => w, _ => { let _ = s32b_com_release_unlocked(owner); return .Err(E_INVALIDARG) } }
+    let height = match checked_sub_i32(rect.bottom, rect.top) { .Some(h) if h >= 0i32 => h, _ => { let _ = s32b_com_release_unlocked(owner); return .Err(E_INVALIDARG) } }
+    let (hd, dlg) = s32b_com_qi_guid_unlocked(owner, IID_COMM_DLG_BROWSER)
+    let dialog_va = if hd >= 0i32 { dlg } else { 0u64 }
+    let saved: Option<ViewSavedState> = if (flags_in & FWF_NOBROWSERVIEWSTATE) == 0u32 { s32b_view_restore_unlocked(owner) } else { .None }
+    let req = if mode_in == FVM_AUTO { FVM_LIST } else { mode_in }
+    let mode = if (policy & VIEW_FORCE_MODE) == 0u32 { if saved is .Some(sv) { sv.mode } else { req } } else { req }
+    let flags = if (policy & VIEW_FORCE_FLAGS) == 0u32 { if saved is .Some(sv) { (flags_in & (FWF_NOCOLUMNHEADER ^ 0xFFFF_FFFFu32)) | sv.header } else { flags_in } } else { flags_in }
+    let vf_opt: Option<(u64, u64)> = if view_ensure_class() && Shell32BStateLease.take() is .Some(st) {
+        let p = if st.views.get_view(id) is .Some(v) { Option<(u64, u64)>.Some((v.obj_va, v.folder_va)) } else { .None }
+        Shell32BStateLease.put(move st); p
+    } else { .None }
+    let .Some((obj_va, folder_va)) = vf_opt else {
+        if dialog_va != 0u64 { let _ = s32b_com_release_unlocked(dialog_va) }
+        let _ = s32b_com_release_unlocked(owner); return .Err(E_FAIL)
+    }
+    let win_ref = s32b_com_retain_unlocked(obj_va)
+    let hwnd = Shell32BHost.create_window_ex_w(0u32, "SHELLDLL_DefView", "", 0x4001_0000u32, rect.left, rect.top, width, height, parent, 0u64)
+    let bound = if hwnd != 0u64 && Shell32BHost.is_window(hwnd) && Shell32BStateLease.take() is .Some(st) {
+        let lg = alloc_gen(mut st)
+        if st.views.remove(id) is .Some(v) {
+            v.hwnd = hwnd; v.browser_va = owner; v.browser_parent = parent; v.dialog_va = dialog_va
+            v.width = width; v.height = height; v.mode = mode; v.flags = flags
+            view_replace_listing(mut v, Vec.new(), Vec.new(), lg); let _ = st.views.insert(id, move v)
+        }
+        let _ = st.view_windows.insert(hwnd, win_ref); Shell32BStateLease.put(move st); true
+    } else { false }
+    if !bound {
+        if hwnd != 0u64 { let _ = Shell32BHost.destroy_window(hwnd) }
+        let _ = s32b_com_release_unlocked(win_ref)
+        if dialog_va != 0u64 { let _ = s32b_com_release_unlocked(dialog_va) }
+        let _ = s32b_com_release_unlocked(owner); return .Err(E_FAIL)
+    }
+    let _ = s32b_view_notify_unlocked(id, SFVM_WINDOWCREATED, hwnd, 0i64)
+    if !s32b_view_alive_unlocked(id, hwnd) { return .Err(E_UNEXPECTED) }
+    let next = s32b_view_listing_unlocked(obj_va, folder_va, hwnd, dialog_va, mode, flags)
+    if !s32b_view_alive_unlocked(id, hwnd) { return .Err(E_UNEXPECTED) }
+    match next {
+        .Ok(snap) => if Shell32BStateLease.take() is .Some(st) {
+            let lg2 = alloc_gen(mut st)
+            if st.views.remove(id) is .Some(v) {
+                view_replace_listing(mut v, move snap.columns, move snap.rows, lg2)
+                if saved is .Some(sv) { v.scroll = sv.scroll; view_clamp_scroll(mut v) }
+                let _ = st.views.insert(id, move v)
+            }
+            Shell32BStateLease.put(move st)
+        }
+        .Err(hr) => { let _ = Shell32BHost.destroy_window(hwnd); return .Err(hr) }
+    }
+    if (flags & FWF_NOVISIBLE) == 0u32 {
+        let _ = Shell32BHost.show_window(hwnd, 4i32); let _ = Shell32BHost.invalidate_rect(hwnd, true); let _ = Shell32BHost.update_window(hwnd)
+    }
+    if s32b_view_alive_unlocked(id, hwnd) { .Ok(hwnd) } else { .Err(E_UNEXPECTED) }
+}
+
+priv fn s32b_view_create_window3_unlocked(
+    this_va: u64, owner_va: u64, policy: u32, mask: u32, options: u32, mode_in: u32, vid_va: u64, rect_va: u64, out_va: u64,
+) -> Shell32BUnlockedResult needs { port_guest_mem.GuestMemSys, Shell32BHost, Shell32BStateLease } {
+    let .Some(probe) = Shell32BStateLease.take() else { return .StateUnavailable }
+    if probe.destroyed { Shell32BStateLease.put(move probe); return .Fallback }
+    if out_va == 0u64 { Shell32BStateLease.put(move probe); return .Handled(i32_to_u64(E_POINTER)) }
+    wr_null_out(out_va)
+    if owner_va == 0u64 { Shell32BStateLease.put(move probe); return .Handled(i32_to_u64(E_UNEXPECTED)) }
+    if rect_va == 0u64 || (policy & (7u32 ^ 0xFFFF_FFFFu32)) != 0u32 { Shell32BStateLease.put(move probe); return .Handled(i32_to_u64(E_INVALIDARG)) }
+    let .Some(rect) = rd_rect(rect_va) else { Shell32BStateLease.put(move probe); return .Handled(i32_to_u64(E_INVALIDARG)) }
+    let flags = options & mask
+    let mode = if vid_va == 0u64 { mode_in } else {
+        let .Some(req) = rd_guid(vid_va) else { Shell32BStateLease.put(move probe); return .Handled(i32_to_u64(E_INVALIDARG)) }
+        let .Some(m) = view_find_vid(req) else { Shell32BStateLease.put(move probe); return .Handled(i32_to_u64(E_NOTIMPL)) }
+        m
+    }
+    let .Some(id) = view_primary(probe, this_va) else { Shell32BStateLease.put(move probe); return .Handled(i32_to_u64(E_INVALIDARG)) }
+    let .Some(v) = probe.views.remove(id) else { Shell32BStateLease.put(move probe); return .Handled(i32_to_u64(E_INVALIDARG)) }
+    if v.hwnd != 0u64 || v.creating || v.loading { let _ = probe.views.insert(id, move v); Shell32BStateLease.put(move probe); return .Handled(i32_to_u64(E_UNEXPECTED)) }
+    if mode != FVM_AUTO && mode != FVM_LIST && mode != FVM_DETAILS { let _ = probe.views.insert(id, move v); Shell32BStateLease.put(move probe); return .Handled(i32_to_u64(E_NOTIMPL)) }
+    let (before_mode, before_flags) = (v.mode, v.flags)
+    v.creating = true; let _ = probe.views.insert(id, move v); Shell32BStateLease.put(move probe)
+    let res = s32b_view_open_unlocked(id, owner_va, rect, mode, flags, policy)
+    if Shell32BStateLease.take() is .Some(st2) {
+        if st2.views.remove(id) is .Some(v2) {
+            v2.creating = false
+            if res.is_err() { v2.mode = before_mode; v2.flags = before_flags }
+            let _ = st2.views.insert(id, move v2)
+        }
+        Shell32BStateLease.put(move st2)
+    }
+    match res { .Ok(hwnd) => { let _ = wr_u64(out_va, hwnd); .Handled(i32_to_u64(S_OK)) }, .Err(hr) => .Handled(i32_to_u64(hr)) }
+}
+
+priv fn s32b_view_create_window_unlocked(this_va: u64, settings_va: u64, owner_va: u64, rect_va: u64, out_va: u64) -> Shell32BUnlockedResult needs { port_guest_mem.GuestMemSys, Shell32BHost, Shell32BStateLease } {
+    if out_va == 0u64 { return .Handled(i32_to_u64(E_POINTER)) }
+    wr_null_out(out_va)
+    if owner_va == 0u64 { return .Handled(i32_to_u64(E_UNEXPECTED)) }
+    if settings_va == 0u64 || rect_va == 0u64 { return .Handled(i32_to_u64(E_INVALIDARG)) }
+    let (mode, flags) = (rd_u32(settings_va) ?? 0u32, rd_u32(settings_va + 4u64) ?? 0u32)
+    let policy = if mode == FVM_AUTO { VIEW_FORCE_FLAGS } else { VIEW_FORCE_FLAGS | VIEW_FORCE_MODE }
+    s32b_view_create_window3_unlocked(this_va, owner_va, policy, std.u32.MAX, flags, mode, 0u64, rect_va, out_va)
+}
+
+priv fn s32b_view_create_window2_unlocked(this_va: u64, params_va: u64) -> Shell32BUnlockedResult needs { port_guest_mem.GuestMemSys, Shell32BHost, Shell32BStateLease } {
+    if params_va == 0u64 || !readable(params_va, 4u64) || (rd_u32(params_va) ?? 0u32) != 56u32 || !readable(params_va, 56u64) { return .Handled(i32_to_u64(E_INVALIDARG)) }
+    let out_va = params_va + 48u64
+    if !writable(out_va, 8u64) { return .Handled(i32_to_u64(E_POINTER)) }
+    wr_null_out(out_va)
+    let (settings, browser, rect, vid) = (rd_u64(params_va + 16u64) ?? 0u64, rd_u64(params_va + 24u64) ?? 0u64, rd_u64(params_va + 32u64) ?? 0u64, rd_u64(params_va + 40u64) ?? 0u64)
+    if settings == 0u64 || !readable(settings, 8u64) { return .Handled(i32_to_u64(E_INVALIDARG)) }
+    let (mode, flags) = (rd_u32(settings) ?? 0u32, rd_u32(settings + 4u64) ?? 0u32)
+    let policy = if vid == 0u64 && mode == FVM_AUTO { VIEW_FORCE_FLAGS } else { VIEW_FORCE_FLAGS | VIEW_FORCE_MODE }
+    s32b_view_create_window3_unlocked(this_va, browser, policy, std.u32.MAX, flags, mode, vid, rect, out_va)
+}
+
+priv fn s32b_view_destroy_window_unlocked(this_va: u64) -> Shell32BUnlockedResult needs { Shell32BHost, Shell32BStateLease } {
+    let .Some(st) = Shell32BStateLease.take() else { return .StateUnavailable }
+    if st.destroyed { Shell32BStateLease.put(move st); return .Fallback }
+    let hwnd_opt: Option<u64> = match view_primary(st, this_va) { .Some(id) => .Some(if st.views.get_view(id) is .Some(v) { v.hwnd } else { 0u64 }), .None => .None }
+    Shell32BStateLease.put(move st)
+    let .Some(hwnd) = hwnd_opt else { return .Handled(i32_to_u64(E_INVALIDARG)) }
+    if view_check_thread_hwnd(hwnd) is .Err(hr) { return .Handled(i32_to_u64(hr)) }
+    if hwnd == 0u64 { return .Handled(i32_to_u64(E_UNEXPECTED)) }
+    .Handled(i32_to_u64(if Shell32BHost.destroy_window(hwnd) { S_OK } else { E_FAIL }))
+}
+
 /// Dispatch callback-invoking `win32_shell32_b` tokens under `Shell32BStateLease`.
 pub fn try_dispatch_unlocked(
     va: u64,
@@ -1014,6 +1355,7 @@ pub fn try_dispatch_unlocked(
             24u32 => return s32b_sh_bind_impl_unlocked(a.rcx, a.rdx, a.r8, a.r9, a.arg(4u64), false, 0u64)
             25u32 => return s32b_sh_bind_impl_unlocked(0u64, a.rcx, 0u64, a.rdx, a.r8, true, a.r9)
             34u32 => return s32b_sh_co_create_instance_unlocked(a.rcx, a.rdx, a.r8, a.r9, a.arg(4u64))
+            39u32 => return s32b_sh_do_drag_drop_unlocked(a.rdx, a.r8, low_u32(a.r9), a.arg(4u64))
             45u32 => return s32b_sh_get_real_idl_unlocked(a.rcx, a.rdx, a.r8)
             88u32 => {
                 let .Some(probe) = Shell32BStateLease.take() else { return .StateUnavailable }
@@ -1058,11 +1400,14 @@ pub fn try_dispatch_unlocked(
     }
     if is_com_vtable_va(va) {
         let slot = (va - COM_VTABLE_BASE) / DISPATCH_STRIDE
-        if slot == 3u64 {
-            return s32b_factory_create_unlocked(a.rcx, a.rdx, a.r8, a.r9)
-        }
-        if slot == 4u64 {
-            return s32b_factory_lock_unlocked(a.rcx, low_u32(a.rdx).cast_signed())
+        match slot {
+            3u64 => return s32b_factory_create_unlocked(a.rcx, a.rdx, a.r8, a.r9)
+            4u64 => return s32b_factory_lock_unlocked(a.rcx, low_u32(a.rdx).cast_signed())
+            72u64 => return s32b_view_create_window_unlocked(a.rcx, a.r8, a.r9, a.arg(4u64), a.arg(5u64))
+            73u64 => return s32b_view_destroy_window_unlocked(a.rcx)
+            80u64 => return s32b_view_create_window2_unlocked(a.rcx, a.rdx)
+            83u64 => return s32b_view_create_window3_unlocked(a.rcx, a.rdx, low_u32(a.r9), a.arg_u32(4u64), a.arg_u32(5u64), a.arg_u32(6u64), a.arg(7u64), a.arg(8u64), a.arg(9u64))
+            _ => return .Fallback
         }
     }
     .Fallback

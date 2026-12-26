@@ -1147,10 +1147,15 @@ static int32_t dispatch_b(uint32_t subop, const uint64_t a[8], Rd *r, uint64_t *
             if (*sp == ',') sp++;
             pi++;
         }
-        // Temporarily unwrap `args->converter` inside `ucnv_cb*Write*`
+        // Temporarily unwrap `args->converter` inside `ucnv_cb*Write*` (`ua[0]`)
+        // and `UCNV_{FROM,TO}_U_CALLBACK_*` (`ua[1]`).
         bool swapped_cb = false; uint64_t saved_cb_cnv = 0; CnvArgs *cb_args = NULL;
-        if (strncmp(sym, "ucnv_cb", 7) == 0 && ua[0]) {
-            cb_args = (CnvArgs*)(uintptr_t)ua[0];
+        uint64_t cb_args_u = 0;
+        if (strncmp(sym, "ucnv_cb", 7) == 0) cb_args_u = ua[0];
+        else if (strncmp(sym, "UCNV_FROM_U_CALLBACK_", 21) == 0
+                 || strncmp(sym, "UCNV_TO_U_CALLBACK_", 19) == 0) cb_args_u = ua[1];
+        if (cb_args_u) {
+            cb_args = (CnvArgs*)(uintptr_t)cb_args_u;
             uint64_t cur_c = (uint64_t)(uintptr_t)cb_args->converter;
             if (is_slab_bits(cur_c)) {
                 void *rc = slab_get(cur_c, NULL, NULL);

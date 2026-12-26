@@ -2664,15 +2664,23 @@ priv fn dispatch_ext_inline(
                 return reentrant_busy_action(h, "win32-shell-misc")
             }
             let args = win32_shell_misc.Win64Args.from_host_call(rcx, rdx, r8, r9, rsp)
+            let ux_avail = uxtheme_bridge_available()
+            let ux_slot = std.sync.Shared.new_mutex(Option<UxthemeBridgeReq>.None)
             let res = provide {
                 RunnerShellProcessQueryHook(share_runner_handle(h)),
                 RunnerShellSubclassCallback(share_runner_handle(h)),
                 RunnerShellGuestCallHook(share_runner_handle(h)),
                 RunnerShellHostHook(share_runner_handle(h)),
+                RunnerUxthemeBridgeHook(std.sync.Shared.share(ux_slot), ux_avail),
             } {
-                win32_shell_misc.dispatch_shell_misc(mut st, va, args)
+                win32_shell_misc.dispatch_shell_misc_with_uxtheme_hook(mut st, va, args)
             }
+            let ux_req = std.sync.Shared.with_mutex(ux_slot) { mut p => std.mem.take(mut p) }
+            std.sync.Shared.release_mutex(move ux_slot)
             put_lazy_with(h, move st) { ri_h, sg_h => put_lazy_staged(ri_h.ext.shell_misc, sg_h) }
+            if ux_req is .Some(ureq) {
+                return run_uxtheme_bridge_req(h, mut cpu, target, ureq, rsp)
+            }
             finish_opt_u64(h, target, res)
         }
         .Vcomp(va) => {

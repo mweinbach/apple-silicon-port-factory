@@ -1000,19 +1000,7 @@ priv layer WaveMsiBHost(
     }
 
     fn msi_do_action(h_install: u32, action: str) -> u32 {
-        provide { WaveMsiCHost(sh) } {
-            sh.with { tbl =>
-                match tbl.try_claim<Vec<win32_msi_c.MsiCState>>(SLOT_MSI_C) {
-                    .Claimed { lease, value } => {
-                        if value.is_empty() { value.push(win32_msi_c.MsiCState.new()) }
-                        let rc = win32_msi_c.custom_action(mut value[0], h_install, action)
-                        tbl.release<Vec<win32_msi_c.MsiCState>>(SLOT_MSI_C, move lease, move value)
-                        rc
-                    }
-                    .Reentrant | .Contended | .Invalid => WB_ERR_CALL_NOT_IMPL
-                }
-            }
-        }
+        msi_c_run_custom_action_unlocked(sh, h_install, action, WB_ERR_CALL_NOT_IMPL)
     }
 
     fn msi_advertised_features(_db_id: u32, _props: Vec<(str, str)>) -> win32_msi_b.HostPairsResult {

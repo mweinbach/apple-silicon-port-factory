@@ -1,0 +1,72 @@
+// SPDX-License-Identifier: MIT OR Apache-2.0
+/// Deferred `win32_shell_misc.UxthemeBridgeHook` implementation forwarding
+/// `OpenThemeDataForDpi` and ordinal `#17` `OpenThemeFileFromData` into
+/// `win32_uxtheme_ext` (`0x65`, shard `wuser32`) after `ext.shell_misc` is
+/// released, preserving `win32_shell_misc`'s built-in fallback when `wuser32`
+/// is omitted.
+namespace port_runner
+
+/// Matches `win32_uxtheme_ext.INTERNAL_OPEN_THEME_DATA_FOR_DPI_VA`.
+priv const UXTHEME_INTERNAL_OPEN_FOR_DPI_VA: u64 = 0xFFFF_4000_6501_0030u64
+/// Matches `win32_uxtheme_ext.INTERNAL_OPEN_THEME_FILE_FROM_DATA_VA`.
+priv const UXTHEME_INTERNAL_OPEN_FILE_FROM_DATA_VA: u64 = 0xFFFF_4000_6501_0040u64
+
+@derive(Copy, Eq)
+priv enum UxthemeBridgeReq {
+    OpenForDpi { hwnd: u64, class_list_va: u64, dpi: u32 }
+    OpenFileFromData { h_theme: u64, ph_theme_file_va: u64 }
+}
+
+priv fn release_uxtheme_req_slot(move slot: std.sync.Shared<std.sync.Mutex<Option<UxthemeBridgeReq>>>) {
+    std.sync.Shared.release_mutex(move slot)
+}
+
+priv layer RunnerUxthemeBridgeHook(
+    move slot: std.sync.Shared<std.sync.Mutex<Option<UxthemeBridgeReq>>>,
+    available: bool,
+): win32_shell_misc.UxthemeBridgeHook {
+    defer release_uxtheme_req_slot(move slot)
+
+    fn open_theme_data_for_dpi(hwnd: u64, class_list_va: u64, dpi: u32) -> Option<u64> {
+        if !available { return .None }
+        std.sync.Shared.with_mutex(slot) { mut p =>
+            p = .Some(.OpenForDpi { hwnd, class_list_va, dpi })
+        }
+        // Return `.Some(0)` so `win32_shell_misc` does not allocate a fallback handle;
+        // `ext_dispatch.blood` runs the deferred shard call once `ext.shell_misc` is released.
+        .Some(0u64)
+    }
+
+    fn open_theme_file_from_data(h_theme: u64, ph_theme_file_va: u64) -> Option<i32> {
+        if !available { return .None }
+        std.sync.Shared.with_mutex(slot) { mut p =>
+            p = .Some(.OpenFileFromData { h_theme, ph_theme_file_va })
+        }
+        .Some(0i32)
+    }
+}
+
+priv fn uxtheme_bridge_available() -> bool needs { W2Dispatch } {
+    W2Dispatch.call_w2_shard_contains(WSHARD_SID_USER32, UXTHEME_INTERNAL_OPEN_FOR_DPI_VA)
+        && W2Dispatch.call_w2_shard_contains(WSHARD_SID_USER32, UXTHEME_INTERNAL_OPEN_FILE_FROM_DATA_VA)
+}
+
+priv fn run_uxtheme_bridge_req(
+    h: RunnerHandle,
+    mut cpu: x86_cpu.Cpu,
+    target: DispatchTarget,
+    req: UxthemeBridgeReq,
+    rsp: u64,
+) -> DispatchAction needs { RunnerHostServices, RunnerBaseLayers } {
+    let (va, a0, a1, a2) = match req {
+        .OpenForDpi { hwnd, class_list_va, dpi } => (UXTHEME_INTERNAL_OPEN_FOR_DPI_VA, hwnd, class_list_va, dpi.to_u64())
+        .OpenFileFromData { h_theme, ph_theme_file_va } => (UXTHEME_INTERNAL_OPEN_FILE_FROM_DATA_VA, h_theme, ph_theme_file_va, 0u64)
+    }
+    let host_ctx = RunnerThreadLocal.get_wave_ctx()
+    let oc = W2Dispatch.call_w2_shard(
+        WSHARD_SID_USER32, host_ctx, va,
+        a0, a1, a2, 0u64, rsp,
+        0u64, 0u64, 0u64, 0u64, 0u64, 0u64, 0u64, 0u64,
+    )
+    apply_w2_outcome_at(h, mut cpu, target, va, move oc)
+}

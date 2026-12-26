@@ -1,0 +1,57 @@
+// SPDX-License-Identifier: LGPL-2.1-or-later
+// Derived from crates/win32-rt/src/misc/shdocvw/desktop325.rs and
+// Wine 12.0-rc2 dlls/shdocvw/shdocvw.spec.
+// Copyright 2001 John R. Sheets (for CodeWeavers)
+// Copyright 2004 Mike McCormack (for CodeWeavers)
+// See THIRD_PARTY_NOTICES.md and LICENSE-LGPL-2.1.
+// Focused unit tests for `ShdocvwCoreStateLease` and `try_dispatch_unlocked`.
+namespace win32_shdocvw_core
+
+priv fn drop_shd_lease_box(move m: std.sync.Shared<std.sync.Mutex<Option<ShdocvwCoreState>>>) {
+    std.sync.Shared.release_mutex(move m)
+}
+
+priv layer TestShdocvwLease(
+    move slot: std.sync.Shared<std.sync.Mutex<Option<ShdocvwCoreState>>>,
+): ShdocvwCoreStateLease {
+    defer drop_shd_lease_box(move slot)
+    fn take() -> Option<ShdocvwCoreState> {
+        std.sync.Shared.with_mutex(slot) { mut opt => std.mem.take(mut opt) }
+    }
+    fn put(move st: ShdocvwCoreState) {
+        std.sync.Shared.with_mutex(slot) { mut opt =>
+            let _ = std.mem.replace(mut opt, .Some(move st))
+        }
+    }
+}
+
+test "shdocvw_core_lease_dispatch_fallback_busy_and_handled" {
+    provide { port_guest_mem.GuestMemSys, ShdocvwCoreHost.Unavailable } {
+        let st = ShdocvwCoreState.new()
+        let box = std.sync.Shared.new_mutex(Option<ShdocvwCoreState>.Some(move st))
+        let zero = Win64Args.from_host_call(0u64, 0u64, 0u64, 0u64, 0u64)
+        let wnd_va = VTABLE_BASE + VT_DESKTOP_WND_PROC.to_u64() * DISPATCH_STRIDE
+        assert wnd_va == 0xFFFF_4000_7C01_01B0u64
+        provide { TestShdocvwLease(box.share()) } {
+            assert try_dispatch_unlocked(DISPATCH_BASE, zero) == .Fallback
+            assert try_dispatch_unlocked(VTABLE_BASE, zero) == .Fallback
+            let .Some(held) = ShdocvwCoreStateLease.take() else { assert false; return }
+            assert try_dispatch_unlocked(DISPATCH_BASE + 52u64 * DISPATCH_STRIDE, zero) == .StateUnavailable
+            assert try_dispatch_unlocked(DISPATCH_BASE + 53u64 * DISPATCH_STRIDE, zero) == .StateUnavailable
+            assert try_dispatch_unlocked(wnd_va, zero) == .StateUnavailable
+            ShdocvwCoreStateLease.put(move held)
+            assert try_dispatch_unlocked(DISPATCH_BASE + 52u64 * DISPATCH_STRIDE, zero) == .Handled(0u64)
+            assert try_dispatch_unlocked(DISPATCH_BASE + 53u64 * DISPATCH_STRIDE, zero) == .Handled(0u64)
+            assert try_dispatch_unlocked(wnd_va, zero) == .Handled(0u64)
+            let .Some(cur) = ShdocvwCoreStateLease.take() else { assert false; return }
+            cur.destroy()
+            ShdocvwCoreStateLease.put(move cur)
+            assert try_dispatch_unlocked(DISPATCH_BASE + 52u64 * DISPATCH_STRIDE, zero) == .Fallback
+            assert try_dispatch_unlocked(DISPATCH_BASE + 53u64 * DISPATCH_STRIDE, zero) == .Fallback
+            assert try_dispatch_unlocked(wnd_va, zero) == .Fallback
+        }
+        let rem = std.sync.Shared.with_mutex(box) { mut opt => std.mem.take(mut opt) }
+        drop_shd_lease_box(move box)
+        assert rem.is_some()
+    }
+}

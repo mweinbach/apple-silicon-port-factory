@@ -266,8 +266,8 @@ priv fn sq_sync_vfs_entries(
     }
 }
 
-priv fn sq_flush_pending_and_events(
-    mut st: win32_winsqlite3_ext.Winsqlite3ExtState,
+priv fn sq_sync_pending_meta(
+    st: win32_winsqlite3_ext.Winsqlite3ExtState,
     hooks: Vec<(u64, u64)>,
     toks: Vec<(u64, u64, u64)>,
     sync_vfs: bool,
@@ -322,59 +322,123 @@ priv fn sq_flush_pending_and_events(
     if sync_vfs {
         sq_sync_vfs_entries(st)
     }
-    // Drain pending native->Blood events (bounded loop).
-    for _ in 0u32..16u32 {
-        let .Some((rep, data)) = sq_call_out(SQ_OP_POLL_EVENTS, 0u64, 0u64, empty, 2048u64) else { break }
-        let count = rep.r0
-        if count == 0u64 { break }
-        let dv = data.view_of()
-        for ei in 0u64..count {
-            let off = ei * 32u64
-            if off + 32u64 > dv.len() { break }
-            let tag = std.bytes.load_u64_le(dv, off)
-            let ea = std.bytes.load_u64_le(dv, off + 8u64)
-            let eb = std.bytes.load_u64_le(dv, off + 16u64)
-            let ec = std.bytes.load_u64_le(dv, off + 24u64)
-            if tag == SQ_EVT_FILE_PROJ {
-                win32_winsqlite3_ext.vfs_set_file_projection(mut st, ea, eb)
-            } else if tag == SQ_EVT_JOURNAL {
-                let jop = ec >> 56u32
-                let open_g = ec & 0x00FF_FFFF_FFFF_FFFFu64
-                if jop == 0u64 { win32_winsqlite3_ext.vfs_bind_journal(mut st, ea, eb) }
-                else if jop == 1u64 { win32_winsqlite3_ext.vfs_set_journal_open(mut st, ea, open_g) }
-                else { win32_winsqlite3_ext.vfs_unbind_journal(mut st, ea) }
-            } else if tag == SQ_EVT_DESTROY_BRIDGE {
-                win32_winsqlite3_ext.notify_bridge_destroyed(mut st, ea)
-            } else if tag == SQ_EVT_DESTROY_TOK {
-                let unsynced = ec != 0u64
-                match ea {
-                    SQ_META_FUNC => if win32_winsqlite3_ext.remove_guest_func(mut st, eb) is .Some(r) {
-                        if unsynced && r.x_destroy != 0u64 { let ca: [u64; 1] = [r.guest_arg]; let _ = wb_call_guest(r.x_destroy, ca) }
-                    }
-                    SQ_META_COLL => if win32_winsqlite3_ext.remove_guest_collation(mut st, eb) is .Some(r) {
-                        if unsynced && r.x_destroy != 0u64 { let ca: [u64; 1] = [r.guest_arg]; let _ = wb_call_guest(r.x_destroy, ca) }
-                    }
-                    SQ_META_PTR => if win32_winsqlite3_ext.remove_guest_pointer(mut st, eb) is .Some(r) {
-                        if unsynced && r.destructor != 0u64 { let ca: [u64; 1] = [r.pointer]; let _ = wb_call_guest(r.destructor, ca) }
-                    }
-                    SQ_META_AV => if win32_winsqlite3_ext.remove_autovacuum(mut st, eb) is .Some(r) {
-                        if unsynced && r.destroy != 0u64 { let ca: [u64; 1] = [r.argument]; let _ = wb_call_guest(r.destroy, ca) }
-                    }
-                    SQ_META_CD => if win32_winsqlite3_ext.remove_clientdata(mut st, eb) is .Some(r) {
-                        if unsynced && r.destroy != 0u64 { let ca: [u64; 1] = [r.value]; let _ = wb_call_guest(r.destroy, ca) }
-                    }
-                    SQ_META_VTAB => if win32_winsqlite3_ext.remove_vtab_reg(mut st, eb) is .Some(r) {
-                        if unsynced && r.destructor != 0u64 { let ca: [u64; 1] = [r.aux]; let _ = wb_call_guest(r.destructor, ca) }
-                    }
-                    SQ_META_RTREE => if win32_winsqlite3_ext.remove_rtree_reg(mut st, eb) is .Some(r) {
-                        if unsynced && r.destructor != 0u64 { let ca: [u64; 1] = [r.context]; let _ = wb_call_guest(r.destructor, ca) }
-                    }
-                    _ => {}
+}
+
+priv fn sq_apply_events_batch(
+    mut st: win32_winsqlite3_ext.Winsqlite3ExtState,
+    dv: [u8],
+    count: u64,
+) -> Vec<(u64, u64)> needs { port_guest_mem.GuestMemSys } {
+    let dtors: Vec<(u64, u64)> = []
+    for ei in 0u64..count {
+        let off = ei * 32u64
+        if off + 32u64 > dv.len() { break }
+        let tag = std.bytes.load_u64_le(dv, off)
+        let ea = std.bytes.load_u64_le(dv, off + 8u64)
+        let eb = std.bytes.load_u64_le(dv, off + 16u64)
+        let ec = std.bytes.load_u64_le(dv, off + 24u64)
+        if tag == SQ_EVT_FILE_PROJ {
+            win32_winsqlite3_ext.vfs_set_file_projection(mut st, ea, eb)
+        } else if tag == SQ_EVT_JOURNAL {
+            let jop = ec >> 56u32
+            let open_g = ec & 0x00FF_FFFF_FFFF_FFFFu64
+            if jop == 0u64 { win32_winsqlite3_ext.vfs_bind_journal(mut st, ea, eb) }
+            else if jop == 1u64 { win32_winsqlite3_ext.vfs_set_journal_open(mut st, ea, open_g) }
+            else { win32_winsqlite3_ext.vfs_unbind_journal(mut st, ea) }
+        } else if tag == SQ_EVT_DESTROY_BRIDGE {
+            win32_winsqlite3_ext.notify_bridge_destroyed(mut st, ea)
+        } else if tag == SQ_EVT_DESTROY_TOK {
+            let unsynced = ec != 0u64
+            match ea {
+                SQ_META_FUNC => if win32_winsqlite3_ext.remove_guest_func(mut st, eb) is .Some(r) {
+                    if unsynced && r.x_destroy != 0u64 { dtors.push((r.x_destroy, r.guest_arg)) }
                 }
+                SQ_META_COLL => if win32_winsqlite3_ext.remove_guest_collation(mut st, eb) is .Some(r) {
+                    if unsynced && r.x_destroy != 0u64 { dtors.push((r.x_destroy, r.guest_arg)) }
+                }
+                SQ_META_PTR => if win32_winsqlite3_ext.remove_guest_pointer(mut st, eb) is .Some(r) {
+                    if unsynced && r.destructor != 0u64 { dtors.push((r.destructor, r.pointer)) }
+                }
+                SQ_META_AV => if win32_winsqlite3_ext.remove_autovacuum(mut st, eb) is .Some(r) {
+                    if unsynced && r.destroy != 0u64 { dtors.push((r.destroy, r.argument)) }
+                }
+                SQ_META_CD => if win32_winsqlite3_ext.remove_clientdata(mut st, eb) is .Some(r) {
+                    if unsynced && r.destroy != 0u64 { dtors.push((r.destroy, r.value)) }
+                }
+                SQ_META_VTAB => if win32_winsqlite3_ext.remove_vtab_reg(mut st, eb) is .Some(r) {
+                    if unsynced && r.destructor != 0u64 { dtors.push((r.destructor, r.aux)) }
+                }
+                SQ_META_RTREE => if win32_winsqlite3_ext.remove_rtree_reg(mut st, eb) is .Some(r) {
+                    if unsynced && r.destructor != 0u64 { dtors.push((r.destructor, r.context)) }
+                }
+                _ => {}
             }
         }
+    }
+    move dtors
+}
+
+priv fn sq_run_dtors(dtors: Vec<(u64, u64)>) needs {
+    port_guest_mem.GuestMemSys,
+    port_wave_abi.WaveHostSys,
+} {
+    for i in 0u64..dtors.len() {
+        let (fn_va, arg_va) = dtors[i]
+        let ca: [u64; 1] = [arg_va]
+        let _ = wb_call_guest(fn_va, ca)
+    }
+}
+
+priv fn sq_flush_pending_and_events(
+    mut st: win32_winsqlite3_ext.Winsqlite3ExtState,
+    hooks: Vec<(u64, u64)>,
+    toks: Vec<(u64, u64, u64)>,
+    sync_vfs: bool,
+) needs { port_guest_mem.GuestMemSys, port_wave_abi.WaveHostSys } {
+    sq_sync_pending_meta(st, hooks, toks, sync_vfs)
+    let empty: [u8; 0] = []
+    for _ in 0u32..16u32 {
+        let .Some((rep, data)) = sq_call_out(SQ_OP_POLL_EVENTS, 0u64, 0u64, empty, 2048u64) else { break }
+        if rep.r0 == 0u64 { break }
+        let dtors = sq_apply_events_batch(mut st, data.view_of(), rep.r0)
+        sq_run_dtors(dtors)
         if rep.r1 == 0u64 { break }
     }
+}
+
+priv fn sq_drain_events_unlocked() needs {
+    port_guest_mem.GuestMemSys,
+    port_wave_abi.WaveHostSys,
+    win32_winsqlite3_ext.Winsqlite3ExtStateLease,
+} {
+    let empty: [u8; 0] = []
+    for _ in 0u32..16u32 {
+        let .Some((rep, data)) = sq_call_out(SQ_OP_POLL_EVENTS, 0u64, 0u64, empty, 2048u64) else { break }
+        if rep.r0 == 0u64 { break }
+        let .Some(st) = win32_winsqlite3_ext.Winsqlite3ExtStateLease.take() else { break }
+        let dtors = sq_apply_events_batch(mut st, data.view_of(), rep.r0)
+        win32_winsqlite3_ext.Winsqlite3ExtStateLease.put(move st)
+        sq_run_dtors(dtors)
+        if rep.r1 == 0u64 { break }
+    }
+}
+
+priv fn sq_flush_pending_and_events_unlocked(
+    hooks: Vec<(u64, u64)>,
+    toks: Vec<(u64, u64, u64)>,
+    sync_vfs: bool,
+) needs {
+    port_guest_mem.GuestMemSys,
+    port_wave_abi.WaveHostSys,
+    win32_winsqlite3_ext.Winsqlite3ExtStateLease,
+} {
+    if !hooks.is_empty() || !toks.is_empty() || sync_vfs {
+        if win32_winsqlite3_ext.Winsqlite3ExtStateLease.take() is .Some(st) {
+            sq_sync_pending_meta(st, hooks, toks, sync_vfs)
+            win32_winsqlite3_ext.Winsqlite3ExtStateLease.put(move st)
+        }
+    }
+    sq_drain_events_unlocked()
 }
 
 priv fn sq_op0_i32_ord(op: win32_winsqlite3_ext.HostOp0I32) -> u64 {

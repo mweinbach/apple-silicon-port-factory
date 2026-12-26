@@ -97,3 +97,41 @@ priv fn bridge_t3_diag_wmi_3(
         dispatch_body_t3_diag_wmi_3(mut st, req)
     }
 }
+
+priv fn try_bridge_unlocked_setupapi_core(
+    _sh: std.sync.Shared<port_wave_abi.ShardPkgTable>,
+    req: port_wave_abi.WaveCallReq,
+) -> UnlockedDispatchOutcome needs {
+    port_guest_mem.GuestMemSys,
+    port_wave_abi.WaveHostSys,
+    win32_setupapi_core.SetupApiCoreStateLease,
+} {
+    let a = win32_setupapi_core.Win64Args.from_regs(req.rcx, req.rdx, req.r8, req.r9, req.rsp)
+    let res = provide { WaveSetupApiCoreHost } {
+        win32_setupapi_core.try_dispatch_unlocked(req.va, a)
+    }
+    match res {
+        .Handled(v) => .Replied(port_wave_abi.WaveCallReply.continue_rax(v))
+        .StateUnavailable => .StateUnavailable
+        .Fallback => .Fallback
+    }
+}
+
+priv fn try_bridge_unlocked_dbghelp_ext(
+    _sh: std.sync.Shared<port_wave_abi.ShardPkgTable>,
+    req: port_wave_abi.WaveCallReq,
+) -> UnlockedDispatchOutcome needs {
+    port_guest_mem.GuestMemSys,
+    port_wave_abi.WaveHostSys,
+    win32_dbghelp_ext.DbghelpExtStateLease,
+} {
+    let a = win32_dbghelp_ext.Win64Args.from_host_call(req.rcx, req.rdx, req.r8, req.r9, req.rsp)
+    let res = provide { WaveDbghelpExtHost } {
+        win32_dbghelp_ext.try_dispatch_unlocked(req.va, a)
+    }
+    match res {
+        .Handled(v) => .Replied(port_wave_abi.WaveCallReply.continue_rax(v))
+        .StateUnavailable => .StateUnavailable
+        .Fallback => .Fallback
+    }
+}

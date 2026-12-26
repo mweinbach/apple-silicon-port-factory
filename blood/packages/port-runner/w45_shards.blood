@@ -530,8 +530,10 @@ priv fn create_w45_shard_above_arena(
     .Some((second, move c2))
 }
 
+priv const WSHARD_SID_NTDLL: u8 = 1u8
 priv const WSHARD_SID_USER32: u8 = 2u8
 priv const WSHARD_SID_GDI_D2D: u8 = 4u8
+priv const WSHARD_SID_OLE: u8 = 6u8
 priv const WSHARD_SID_WINSTOR: u8 = 8u8
 priv const WSHARD_SID_CODECS: u8 = 10u8
 priv const WSHARD_SID_NETRAS: u8 = 14u8
@@ -553,6 +555,8 @@ priv struct ExtBandSkipFlags {
     skip_mscoree: bool = false
     skip_dbghelp: bool = false
     skip_msi: bool = false
+    skip_propsys: bool = false
+    skip_advapi32_svc2: bool = false
 }
 
 priv fn ext_band_skip_flags_from_mask(mask: u32) -> ExtBandSkipFlags {
@@ -566,6 +570,8 @@ priv fn ext_band_skip_flags_from_mask(mask: u32) -> ExtBandSkipFlags {
         skip_mscoree: (mask & (1u32 << WSHARD_SID_DOTNET.to_u32())) != 0u32
         skip_dbghelp: (mask & (1u32 << WSHARD_SID_DIAG.to_u32())) != 0u32
         skip_msi: (mask & (1u32 << WSHARD_SID_DATA.to_u32())) != 0u32
+        skip_propsys: (mask & (1u32 << WSHARD_SID_OLE.to_u32())) != 0u32
+        skip_advapi32_svc2: (mask & (1u32 << WSHARD_SID_NTDLL.to_u32())) != 0u32
     }
 }
 
@@ -580,6 +586,8 @@ priv fn ext_band_skip_flags_legacy() -> ExtBandSkipFlags {
         skip_mscoree: false
         skip_dbghelp: false
         skip_msi: false
+        skip_propsys: false
+        skip_advapi32_svc2: false
     }
 }
 
@@ -699,6 +707,75 @@ priv fn apply_shard_dll_eat_overrides(
     lists.insert(canon, move exps)
 }
 
+priv const ADVAPI32_SVC2_OVERRIDES: [str; 2] = [
+    "ChangeServiceConfig2W"
+    "QueryServiceConfig2W"
+]
+
+priv fn name_in_list(name: str, names: [str]) -> bool {
+    for i in 0u64..names.len() {
+        if std.text.eq_ignore_ascii_case(name, names[i]) { return true }
+    }
+    false
+}
+
+priv fn apply_shard_dll_named_fn_overrides(
+    mut reg: win32_abi_core.DllRegistry,
+    ce: CachedShardExports,
+    src_dll: str,
+    dst_dll: str,
+    names: [str],
+) {
+    let str_view = ce.strs.view_of()
+    for rec in ce.recs {
+        let .Some(dec) = port_wave_abi.decode_export_rec(rec, str_view) else { continue }
+        if dec.kind != port_wave_abi.WAVE_EXPORT_KIND_FN_PTR { continue }
+        if !std.text.eq_ignore_ascii_case(dec.dll, src_dll) { continue }
+        if dec.name is .Some(nm) && name_in_list(nm, names) {
+            reg.register_export(dst_dll, .Name(nm.clone()), .FnPtr(dec.va))
+        }
+    }
+}
+
+priv fn apply_shard_dll_named_eat_overrides(
+    mut lists: Map<str, Vec<port_builtin_pe.ImageExport>>,
+    ce: CachedShardExports,
+    src_dll: str,
+    dst_dll: str,
+    names: [str],
+) {
+    let canon = port_manifest.dll_map.canonical_dll(dst_dll)
+    let .Some(exps) = lists.remove(canon.clone()) else { return }
+    let by_name: Map<str, u64> = Map.new()
+    let str_view = ce.strs.view_of()
+    for rec in ce.recs {
+        let .Some(dec) = port_wave_abi.decode_export_rec(rec, str_view) else { continue }
+        if dec.kind == port_wave_abi.WAVE_EXPORT_KIND_FN_PTR
+            && std.text.eq_ignore_ascii_case(dec.dll, src_dll)
+        {
+            if dec.name is .Some(nm) && name_in_list(nm, names) {
+                by_name.insert(nm.clone(), dec.va)
+            }
+        }
+    }
+    if !by_name.is_empty() {
+        for ei in 0u64..exps.len() {
+            if exps[ei].name is .Some(nm) {
+                if by_name.lookup(nm) is .Some(new_va) {
+                    let cur = exps[ei].clone()
+                    let owned_nm = nm.clone()
+                    if cur.ordinals.is_empty() {
+                        exps[ei] = port_builtin_pe.ImageExport.code(owned_nm, new_va)
+                    } else {
+                        exps[ei] = port_builtin_pe.ImageExport.code_with_ordinals(.Some(owned_nm), cur.ordinals, new_va)
+                    }
+                }
+            }
+        }
+    }
+    lists.insert(canon, move exps)
+}
+
 priv fn init_and_register_w45(
     pa_range: Option<(u64, u64)>,
     mut reg: win32_abi_core.DllRegistry,
@@ -737,6 +814,14 @@ priv fn init_and_register_w45(
     let data_idx = WSHARD_SID_DATA.to_u64()
     if skip_flags.skip_msi && data_idx < b.shard_exports.len() && !b.shard_exports[data_idx].recs.is_empty() {
         apply_shard_dll_fn_overrides(mut reg, b.shard_exports[data_idx], "msi.dll")
+    }
+    let ole_idx = WSHARD_SID_OLE.to_u64()
+    if skip_flags.skip_propsys && ole_idx < b.shard_exports.len() && !b.shard_exports[ole_idx].recs.is_empty() {
+        apply_shard_dll_fn_overrides(mut reg, b.shard_exports[ole_idx], "propsys.dll")
+    }
+    let ntdll_idx = WSHARD_SID_NTDLL.to_u64()
+    if skip_flags.skip_advapi32_svc2 && ntdll_idx < b.shard_exports.len() && !b.shard_exports[ntdll_idx].recs.is_empty() {
+        apply_shard_dll_named_fn_overrides(mut reg, b.shard_exports[ntdll_idx], "sechost.dll", "advapi32.dll", ADVAPI32_SVC2_OVERRIDES)
     }
     backfill_w45_companion_ordinals(mut reg)
     true
@@ -830,6 +915,14 @@ priv fn append_w45_mapper_exports(
     let data_idx = WSHARD_SID_DATA.to_u64()
     if data_idx < cached.len() && !cached[data_idx].recs.is_empty() {
         apply_shard_dll_eat_overrides(mut lists, cached[data_idx], "msi.dll")
+    }
+    let ole_idx = WSHARD_SID_OLE.to_u64()
+    if ole_idx < cached.len() && !cached[ole_idx].recs.is_empty() {
+        apply_shard_dll_eat_overrides(mut lists, cached[ole_idx], "propsys.dll")
+    }
+    let ntdll_idx = WSHARD_SID_NTDLL.to_u64()
+    if ntdll_idx < cached.len() && !cached[ntdll_idx].recs.is_empty() {
+        apply_shard_dll_named_eat_overrides(mut lists, cached[ntdll_idx], "sechost.dll", "advapi32.dll", ADVAPI32_SVC2_OVERRIDES)
     }
     append_w45_companion_eat_ordinals(mut lists, reg)
 }

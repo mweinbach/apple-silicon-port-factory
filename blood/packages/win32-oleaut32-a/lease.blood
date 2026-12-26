@@ -111,6 +111,20 @@ priv fn delegate_dispatch_unlocked(
     }
 }
 
+priv fn release_invoke_target(
+    mut state: Oleaut32AState,
+    lib_id: u64,
+    index: u64,
+    dual: bool,
+    is_live: bool,
+) needs { port_guest_mem.GuestMemSys, Oleaut32AHost } {
+    if is_live {
+        let _ = lib_release_id(mut state, lib_id)
+    } else {
+        let _ = info_release(mut state, lib_id, index, dual)
+    }
+}
+
 priv fn info_invoke_unlocked(
     a: Win64Args,
 ) -> Oleaut32AUnlockedResult needs { port_guest_mem.GuestMemSys, Oleaut32AHost, Oleaut32AStateLease } {
@@ -130,8 +144,33 @@ priv fn info_invoke_unlocked(
         Oleaut32AStateLease.put(move state)
         return .Handled(hr_to_rax(E_POINTER))
     }
-    let (lib_id, index, dual) = match target {
-        .Info { lib_id, index, dual } => (lib_id, index, dual)
+    let (lib_id, index, dual, is_live) = match target {
+        .Info { lib_id, index, dual } => (lib_id, index, dual, false)
+        .LiveInfo { builder_id, href } => {
+            let (rev_id, _) = match builder_ensure_revision(mut state, builder_id) {
+                .Ok(p) => p
+                .Err(hr) => {
+                    Oleaut32AStateLease.put(move state)
+                    return .Handled(hr_to_rax(hr))
+                }
+            }
+            let idx = match state.libs.get_view(rev_id) {
+                .Some(lo) => match builder_position(lo.lib, .Some(href)) {
+                    .Ok(i) => i
+                    .Err(hr) => {
+                        let _ = lib_release_id(mut state, rev_id)
+                        Oleaut32AStateLease.put(move state)
+                        return .Handled(hr_to_rax(hr))
+                    }
+                }
+                .None => {
+                    let _ = lib_release_id(mut state, rev_id)
+                    Oleaut32AStateLease.put(move state)
+                    return .Handled(hr_to_rax(E_INVALIDARG))
+                }
+            }
+            (rev_id, idx, false, true)
+        }
         _ => {
             Oleaut32AStateLease.put(move state)
             return .Fallback
@@ -140,25 +179,31 @@ priv fn info_invoke_unlocked(
     match state.libs.get_view(lib_id) {
         .Some(lo) => {
             if (lo.lib.types[index].attr.flags & TYPEFLAG_FRESTRICTED) != 0u16 {
+                if is_live { let _ = lib_release_id(mut state, lib_id) }
                 Oleaut32AStateLease.put(move state)
                 return .Handled(hr_to_rax(DISP_E_MEMBERNOTFOUND))
             }
         }
         .None => {
+            if is_live { let _ = lib_release_id(mut state, lib_id) }
             Oleaut32AStateLease.put(move state)
             return .Handled(hr_to_rax(E_INVALIDARG))
         }
     }
     if !readable(params_va, 24u64, 1u64) {
+        if is_live { let _ = lib_release_id(mut state, lib_id) }
         Oleaut32AStateLease.put(move state)
         return .Handled(hr_to_rax(E_INVALIDARG))
     }
     let count = rd_u32(params_va + 16u64)
     if rd_u32(params_va + 20u64) > count {
+        if is_live { let _ = lib_release_id(mut state, lib_id) }
         Oleaut32AStateLease.put(move state)
         return .Handled(hr_to_rax(E_INVALIDARG))
     }
-    let _ = info_add_ref(mut state, lib_id, index, dual)
+    if !is_live {
+        let _ = info_add_ref(mut state, lib_id, index, dual)
+    }
     let chain = collect_hierarchy(mut state, TypeEntry { lib_id, index })
     let found_kind: u32 = 0u32
     let found_lcid: u32 = 0u32
@@ -266,7 +311,7 @@ priv fn info_invoke_unlocked(
         if bad_put { early_hr = .Some(DISP_E_BADPARAMCOUNT); break }
     }
     if early_hr is .Some(hr) {
-        let _ = info_release(mut state, lib_id, index, dual)
+        release_invoke_target(mut state, lib_id, index, dual, is_live)
         Oleaut32AStateLease.put(move state)
         return .Handled(hr_to_rax(hr))
     }
@@ -276,13 +321,13 @@ priv fn info_invoke_unlocked(
             instance_va, id, flags, params_va, result_va, exception_va, arg_error_va,
         )
         if Oleaut32AStateLease.take() is .Some(st2) {
-            let _ = info_release(mut st2, lib_id, index, dual)
+            release_invoke_target(mut st2, lib_id, index, dual, is_live)
             Oleaut32AStateLease.put(move st2)
         }
         return .Handled(hr_to_rax(hr))
     }
     let .Some(prep) = found_prep else {
-        let _ = info_release(mut state, lib_id, index, dual)
+        release_invoke_target(mut state, lib_id, index, dual, is_live)
         Oleaut32AStateLease.put(move state)
         return .Handled(hr_to_rax(DISP_E_MEMBERNOTFOUND))
     }
@@ -300,7 +345,7 @@ priv fn info_invoke_unlocked(
     let .Some(st2) = Oleaut32AStateLease.take() else { return .StateUnavailable }
     let final_hr = invoke_typed_finish(mut st2, prep, call_hr, result_va, exception_va, found_lcid)
     desc_release(mut st2, found_fd_va)
-    let _ = info_release(mut st2, lib_id, index, dual)
+    release_invoke_target(mut st2, lib_id, index, dual, is_live)
     Oleaut32AStateLease.put(move st2)
     .Handled(hr_to_rax(final_hr))
 }

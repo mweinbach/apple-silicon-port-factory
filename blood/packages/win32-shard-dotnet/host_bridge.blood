@@ -154,6 +154,84 @@ priv fn wdn_icu_core_mirror_close(
     }
 }
 
+priv fn wdn_icu_core_route_conv_b_unlocked(
+    sh: std.sync.Shared<port_wave_abi.ShardPkgTable>,
+    id: u32,
+    req: port_wave_abi.WaveCallReq,
+) -> Option<u64> needs { port_guest_mem.GuestMemSys, port_wave_abi.WaveHostSys } {
+    let a0 = req.rcx
+    let a1 = req.rdx
+    let a2 = req.r8
+    let a3 = req.r9
+    let a4 = wdn_icu_core_arg(req, 4u64)
+    let a5 = wdn_icu_core_arg(req, 5u64)
+    let a6 = wdn_icu_core_arg(req, 6u64)
+    let meta = new_lease_meta()
+    let ctx = LeaseCtx_icu_b { sh: sh.share(), meta: meta.share(), timeout_ns: 0u64 }
+    let bh = sh.share()
+    let res: Option<u64> = provide { SlotLease_icu_b(move ctx), WaveIcuBHost(move bh) } {
+        match id {
+            7u32 => win32_icu_b.u_austrcpy_unlocked(a0, a1)
+            8u32 => win32_icu_b.u_austrncpy_unlocked(a0, a1, wdn_i32_lo(a2))
+            138u32 => win32_icu_b.u_uastrcpy_unlocked(a0, a1)
+            139u32 => win32_icu_b.u_uastrncpy_unlocked(a0, a1, wdn_i32_lo(a2))
+            194u32 => win32_icu_b.ucnv_convert_unlocked(a0, a1, a2, wdn_i32_lo(a3), a4, wdn_i32_lo(a5), a6).map { move v => v.cast_unsigned().to_u64() }
+            196u32 => win32_icu_b.ucnv_from_uchars_unlocked(a0, a1, wdn_i32_lo(a2), a3, wdn_i32_lo(a4), a5).map { move v => v.cast_unsigned().to_u64() }
+            208u32 => win32_icu_b.ucnv_to_uchars_unlocked(a0, a1, wdn_i32_lo(a2), a3, wdn_i32_lo(a4), a5).map { move v => v.cast_unsigned().to_u64() }
+            _ => .None
+        }
+    }
+    std.sync.Shared.release(move meta)
+    res
+}
+
+priv fn wdn_icu_core_close_conv_b_unlocked(
+    sh: std.sync.Shared<port_wave_abi.ShardPkgTable>,
+    cnv: u64,
+) -> bool needs { port_guest_mem.GuestMemSys, port_wave_abi.WaveHostSys } {
+    if sh.with({ tbl => tbl.is_owned_by_self(SLOT_ICU_B) }) { return false }
+    let removed = wdn_shared_remove(WDN_KIND_ICU_BASE + win32_icu_core.HK_CONVERTER.to_u64(), cnv).is_some()
+    let meta = new_lease_meta()
+    let ctx = LeaseCtx_icu_b { sh: sh.share(), meta: meta.share(), timeout_ns: 0u64 }
+    let bh = sh.share()
+    provide { SlotLease_icu_b(move ctx), WaveIcuBHost(move bh) } {
+        win32_icu_b.close_converter_unlocked(cnv)
+    }
+    std.sync.Shared.release(move meta)
+    removed || sh.with({ tbl => tbl.is_owned_by_self(SLOT_ICU_CORE) })
+}
+
+priv fn try_bridge_unleased_icu_core(
+    sh: std.sync.Shared<port_wave_abi.ShardPkgTable>,
+    req: port_wave_abi.WaveCallReq,
+) -> Option<port_wave_abi.WaveCallReply> needs {
+    port_guest_mem.GuestMemSys,
+    port_wave_abi.WaveHostSys,
+} {
+    let .Some(id) = win32_icu_core.export_id_from_va(
+        win32_icu_core.DISPATCH_BASE,
+        win32_icu_core.DISPATCH_STRIDE,
+        req.va,
+    ) else { return .None }
+    if wdn_icu_core_is_b_conv(id) {
+        let unlocked_id = id == 7u32 || id == 8u32 || id == 138u32 || id == 139u32
+            || id == 194u32 || id == 196u32 || id == 208u32
+        let rax_opt = if unlocked_id {
+            wdn_icu_core_route_conv_b_unlocked(sh, id, req)
+        } else {
+            wdn_icu_core_route_conv_b(sh, id, req)
+        }
+        if rax_opt is .Some(rax) {
+            return .Some(port_wave_abi.WaveCallReply.continue_rax(rax))
+        }
+        return .None
+    }
+    if id == 192u32 && req.rcx != 0u64 && wdn_icu_core_close_conv_b_unlocked(sh, req.rcx) {
+        return .Some(port_wave_abi.WaveCallReply.continue_rax(0u64))
+    }
+    .None
+}
+
 priv fn bridge_icu_core(
     sh: std.sync.Shared<port_wave_abi.ShardPkgTable>,
     mut st: win32_icu_core.IcuCoreState,
@@ -183,6 +261,26 @@ priv fn bridge_icu_core(
         wdn_icu_core_mirror_close(sh, id, req.rcx)
     }
     reply
+}
+
+priv fn try_bridge_unlocked_icu_b(
+    sh: std.sync.Shared<port_wave_abi.ShardPkgTable>,
+    req: port_wave_abi.WaveCallReq,
+) -> UnlockedDispatchOutcome needs {
+    port_guest_mem.GuestMemSys,
+    port_wave_abi.WaveHostSys,
+    win32_icu_b.IcuBStateLease,
+} {
+    let a = win32_icu_b.Win64Args.from_host_call(req.rcx, req.rdx, req.r8, req.r9, req.rsp)
+    let h = sh.share()
+    let res = provide { WaveIcuBHost(move h) } {
+        win32_icu_b.try_dispatch_unlocked(req.va, a)
+    }
+    match res {
+        .Handled(r) => .Replied(reply_xmm_or_rax(r.rax, r.xmm0, r.returns_xmm0))
+        .StateUnavailable => .StateUnavailable
+        .Fallback => .Fallback
+    }
 }
 
 priv fn bridge_icu_b(
@@ -236,6 +334,26 @@ priv fn bridge_mscorwks_ext(
     let h = sh.share()
     provide { WaveMscorwksExtHost(move h) } {
         dispatch_body_mscorwks_ext(mut st, req)
+    }
+}
+
+priv fn try_bridge_unlocked_mscoree_core(
+    sh: std.sync.Shared<port_wave_abi.ShardPkgTable>,
+    req: port_wave_abi.WaveCallReq,
+) -> UnlockedDispatchOutcome needs {
+    port_guest_mem.GuestMemSys,
+    port_wave_abi.WaveHostSys,
+    win32_mscoree_core.MscoreeCoreStateLease,
+} {
+    let a = win32_mscoree_core.Win64Args.from_host_call(req.rcx, req.rdx, req.r8, req.r9, req.rsp)
+    let h = sh.share()
+    let res = provide { WaveMscoreeCoreHost(move h) } {
+        win32_mscoree_core.try_dispatch_unlocked(req.va, a)
+    }
+    match res {
+        .Handled(v) => .Replied(port_wave_abi.WaveCallReply.continue_rax(v))
+        .StateUnavailable => .StateUnavailable
+        .Fallback => .Fallback
     }
 }
 
