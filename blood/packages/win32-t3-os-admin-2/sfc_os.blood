@@ -126,6 +126,21 @@ priv fn sfc_is_key_protected(key: u64, subkey_va: u64, sam: u32) -> i32 needs {
     sfc_fail(ERROR_FILE_NOT_FOUND)
 }
 
+priv fn sfc_verify_file(file_va: u64, error_va: u64, size: u32) -> i32 needs {
+    port_guest_mem.GuestMemSys, OsAdmin2Host
+} {
+    if file_va == 0u64 || (size != 0u32 && error_va == 0u64) {
+        return sfc_fail(ERROR_INVALID_PARAMETER)
+    }
+    match read_terminated_ansi_str(file_va, SFC_MAX_NAME_UNITS) {
+        .Err(code) => sfc_fail(code)
+        .Ok(name) => {
+            if name.is_empty() { sfc_fail(ERROR_INVALID_NAME) }
+            else { sfc_fail(ERROR_CALL_NOT_IMPLEMENTED) }
+        }
+    }
+}
+
 priv fn sfc_restore_point(spec_va: u64, size: u64, status_va: u64) -> i32 needs {
     port_guest_mem.GuestMemSys, OsAdmin2Host
 } {
@@ -593,6 +608,7 @@ priv fn sfc_os_dispatch(mut state: OsAdmin2State, rel_id: u32, a: Win64Args) -> 
         9u32 | 15u32 | 16u32 => .Some(ERROR_CALL_NOT_IMPLEMENTED.to_u64()) // SfcInitProt / SfpDeleteCatalog / SfpInstallCatalog
         12u32 => .Some(bool_to_rax(sfc_is_file_protected(a.rcx, a.rdx))) // SfcIsFileProtected
         13u32 => .Some(bool_to_rax(sfc_is_key_protected(a.rcx, a.rdx, a.u32(2u64)))) // SfcIsKeyProtected
+        17u32 => .Some(bool_to_rax(sfc_verify_file(a.rcx, a.rdx, a.u32(2u64)))) // SfpVerifyFile
         _ => .None
     }
 }

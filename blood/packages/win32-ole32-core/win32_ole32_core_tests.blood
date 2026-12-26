@@ -930,11 +930,11 @@ test "registry exports bounds sorting uniqueness and zero overlap" {
     assert ABI_VERSION == 1u32
     assert DISPATCH_BASE == 0xFFFF_4000_0D00_0000u64
     assert DISPATCH_STRIDE == 16u64
-    assert EXPORT_COUNT == 81u64
-    assert FORWARD_COUNT == 132u64
-    assert TOTAL_REGISTRY_ENTRIES == 213u64
+    assert EXPORT_COUNT == 82u64
+    assert FORWARD_COUNT == 136u64
+    assert TOTAL_REGISTRY_ENTRIES == 218u64
     assert DATA_EXPORT_COUNT == 0u64
-    assert DISPATCH_END == DISPATCH_BASE + 81u64 * 16u64
+    assert DISPATCH_END == DISPATCH_BASE + 82u64 * 16u64
     assert DISPATCH_END < VTHUNK_BASE
     assert VTHUNK_END <= BAND_LIMIT
 
@@ -957,8 +957,8 @@ test "registry exports bounds sorting uniqueness and zero overlap" {
             assert EXPORT_NAMES[i - 1u64] < nm
         }
     }
-    assert export_name_by_id(81u32).is_none()
-    assert export_token(81u32).is_none()
+    assert export_name_by_id(82u32).is_none()
+    assert export_token(82u32).is_none()
     assert is_vthunk_va(vthunk_va(0u32))
     assert is_vthunk_va(vthunk_va(120u32))
     assert !is_vthunk_va(vthunk_va(121u32))
@@ -972,7 +972,7 @@ test "registry exports bounds sorting uniqueness and zero overlap" {
     reg.register_export("ole32.dll", .Name("OleRun"), .FnPtr(0x1111_2222u64))
     reg.register_export("ole32.dll", .Name("OleSave"), .WineStub { module: "ole32", key: .Name("OleSave"), syscall: false })
     let added = register_exports(mut reg)
-    assert added == 212u64
+    assert added == 217u64
     assert reg.resolve_name("ole32.dll", "OleRun")? == .FnPtr(0x1111_2222u64)
     assert reg.resolve_name("ole32.dll", "OleSave")? == .FnPtr(export_token(export_id_by_name("OleSave") ?? 99u32) ?? 0u64)
 
@@ -986,16 +986,20 @@ test "registry exports bounds sorting uniqueness and zero overlap" {
     assert reg.resolve_name("ole32.dll", "WindowsCreateString")? == .FnPtr(0xCCCCu64)
     assert reg.resolve_name("ole32.dll", "ReadClassStg")? == .FnPtr(0xDDDDu64)
 
-    // Ensure win32-com-shell (27), sibling 0x0E samples, and failing/stub exports are excluded.
-    let excluded: [str; 12] = [
+    // Ensure win32-com-shell (27) and sibling 0x0E samples are excluded.
+    let excluded: [str; 10] = [
         "CoInitialize", "CoInitializeEx", "CoCreateInstance", "CoTaskMemAlloc",
         "CreateStreamOnHGlobal", "PropVariantClear", "ReleaseStgMedium",
         "OleCreateDefaultHandler", "CreateFileMoniker", "ReadOleStg",
-        "CoGetActivationState", "OleInitializeWOW",
     ]
     for sym in excluded {
         assert !reg.contains_direct("ole32.dll", .Name(sym.clone()))
     }
+    assert reg.contains_direct("ole32.dll", .Name("OleInitializeWOW"))
+    assert reg.contains_direct("ole32.dll", .Name("CoGetActivationState"))
+    assert reg.contains_direct("ole32.dll", .Name("CoGetCallState"))
+    assert reg.contains_direct("ole32.dll", .Name("CoInitializeWOW"))
+    assert reg.contains_direct("ole32.dll", .Name("CoRegisterSurrogateEx"))
 }
 
 test "lifecycle idempotent destroy and fail closed unavailable host" {
@@ -1007,6 +1011,8 @@ test "lifecycle idempotent destroy and fail closed unavailable host" {
 
         let bv_id = export_id_by_name("CoBuildVersion") ?? 999u32
         let obv_id = export_id_by_name("OleBuildVersion") ?? 999u32
+        let wow_id = export_id_by_name("OleInitializeWOW") ?? 999u32
+        assert dispatch_va(mut st, export_token(wow_id) ?? 0u64, Win64Args.default()) == .Some(res_hr(-0x7FFF_BFDF))
         let bv = dispatch_va(mut st, export_token(bv_id) ?? 0u64, Win64Args.default())
         let obv = dispatch_va(mut st, export_token(obv_id) ?? 0u64, Win64Args.default())
         let expect_ver = ((23u32 << 16u32) | 824u32).to_u64()

@@ -476,15 +476,15 @@ priv fn str_less(a: str, b: str) -> bool {
 }
 
 test "kernelbase ext catalog counts sorting uniqueness and zero overlap" {
-    assert EXPORT_COUNT == 96u64
+    assert EXPORT_COUNT == 99u64
     assert FORWARD_K32_SAME_COUNT == 532u64
     assert FORWARD_OTHER_COUNT == 391u64
     assert FORWARD_COUNT == 923u64
-    assert TOTAL_REGISTRY_ENTRIES == 1019u64
+    assert TOTAL_REGISTRY_ENTRIES == 1022u64
     assert DATA_EXPORT_COUNT == 0u64
     assert DISPATCH_BASE == 0xFFFF_4000_0300_0000u64
     assert DISPATCH_STRIDE == 16u64
-    assert DISPATCH_END == DISPATCH_BASE + 96u64 * 16u64
+    assert DISPATCH_END == DISPATCH_BASE + 99u64 * 16u64
     assert DISPATCH_END < 0xFFFF_4000_0400_0000u64
     assert FORWARD_KERNEL32_COUNT + FORWARD_SHLWAPI_COUNT + FORWARD_ADVAPI32_COUNT
         + FORWARD_USER32_COUNT + FORWARD_NTDLL_COUNT + FORWARD_PSAPI_COUNT + FORWARD_VERSION_COUNT == 923u64
@@ -504,8 +504,8 @@ test "kernelbase ext catalog counts sorting uniqueness and zero overlap" {
         assert !is_dispatch_va(tok + 1u64)
         assert export_id_from_va(DISPATCH_BASE, DISPATCH_STRIDE, tok) == .Some(i.to_u32())
     }
-    assert export_name_by_id(96u32).is_none()
-    assert export_token(96u32).is_none()
+    assert export_name_by_id(99u32).is_none()
+    assert export_token(99u32).is_none()
     assert !is_dispatch_va(DISPATCH_BASE - 16u64)
     assert !is_dispatch_va(DISPATCH_END)
     assert export_id_from_va(0u64, 16u64, 0u64).is_none()
@@ -538,7 +538,7 @@ test "kernelbase ext catalog counts sorting uniqueness and zero overlap" {
         else if sp.target_dll == "version.dll" { c_ver += 1u64 }
         else { assert false }
     }
-    assert seen.len() == 1019u64
+    assert seen.len() == 1022u64
     assert c_k32 == 534u64 && c_shl == 207u64 && c_adv == 108u64 && c_usr == 24u64
     assert c_nt == 21u64 && c_psa == 17u64 && c_ver == 12u64 && renamed == 22u64
 }
@@ -561,7 +561,7 @@ test "kernelbase ext registration preserves concrete upgrades stubs and destroys
     reg.register_export("custom.dll", .Name("Beep"), .FnPtr(0x7777_0000u64))
 
     let s1 = register_exports(mut reg)
-    assert s1.fn_added == 95u64 && s1.fwd_added == 921u64 && s1.skipped_existing == 3u64
+    assert s1.fn_added == 98u64 && s1.fwd_added == 921u64 && s1.skipped_existing == 3u64
     assert (try reg.resolve_name(KERNELBASE_DLL, "BemCreateReference")) == .Ok(.FnPtr(0x1111_0000u64))
     assert (try reg.resolve_name(KERNELBASE_DLL, "VirtualAlloc2")) == .Ok(.FnPtr(0x2222_0000u64))
     assert (try reg.resolve_name(KERNELBASE_DLL, "Beep")) == .Ok(.FnPtr(0x7777_0000u64))
@@ -574,7 +574,7 @@ test "kernelbase ext registration preserves concrete upgrades stubs and destroys
     assert (try reg.resolve_name(KERNELBASE_DLL, "QuirkIsEnabled3")) == .Ok(.FnPtr(qtok))
 
     let s2 = register_exports(mut reg)
-    assert s2.fn_added == 0u64 && s2.fwd_added == 0u64 && s2.skipped_existing == 1019u64
+    assert s2.fn_added == 0u64 && s2.fwd_added == 0u64 && s2.skipped_existing == 1022u64
 
     provide { port_guest_mem.GuestMemSys } {
         let st = KernelbaseExtState.new()
@@ -903,7 +903,11 @@ test "kernelbase ext security descriptors capability sids and audit hives" {
             assert get_last_err() == ERROR_BAD_DESCRIPTOR_FORMAT
 
             assert call_host(mut st, "AccessCheckByTypeResultList", args0()) == 0u64
+            assert call_host(mut st, "AccessCheckByTypeAndAuditAlarmW", args0()) == 0u64
+            assert call_host(mut st, "AccessCheckByTypeResultListAndAuditAlarmW", args0()) == 0u64
             assert get_last_err() == win32_abi_core.ERROR_INVALID_PARAMETER
+            assert call_host(mut st, "AccessCheckByTypeResultListAndAuditAlarmByHandleW", args0()) == 0u64
+            assert get_last_err() == win32_abi_core.ERROR_NOACCESS
 
             assert call_host(mut st, "RegLoadMUIStringA", args0()) == win32_abi_core.ERROR_CALL_NOT_IMPLEMENTED.to_u64()
             let hfile = buf + 400u64

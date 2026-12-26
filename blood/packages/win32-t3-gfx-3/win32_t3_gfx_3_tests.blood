@@ -67,13 +67,13 @@ test "catalog integrity zero overlap ordinals and registry rules" {
     assert DISPATCH_BAND_END == 0xFFFF_4000_9100_0000u64
     assert DDRAW_EXPORT_COUNT == 19u64
     assert DWMAPI_ORDINAL_ONLY_COUNT == 28u64
-    assert DWMAPI_NAMED_COUNT == 23u64
-    assert DWMAPI_EXPORT_COUNT == 51u64
-    assert EXPORT_COUNT == 70u64
+    assert DWMAPI_NAMED_COUNT == 26u64
+    assert DWMAPI_EXPORT_COUNT == 54u64
+    assert EXPORT_COUNT == 73u64
     assert ORDINAL_COUNT == 35u64
     assert DATA_EXPORT_COUNT == 0u64
     assert FORWARD_COUNT == 0u64
-    assert DISPATCH_END == DISPATCH_BASE + 70u64 * 16u64
+    assert DISPATCH_END == DISPATCH_BASE + 73u64 * 16u64
     assert DISPATCH_END < DISPATCH_BAND_END
     assert all_internal_dispatch_vas().len() == 1u64
     assert all_internal_dispatch_vas()[0] == DSOUND_SUBCLASS_WNDPROC_VA
@@ -117,7 +117,7 @@ test "catalog integrity zero overlap ordinals and registry rules" {
         key: .Name("Fake")
     })
     let s1 = register_exports(mut reg)
-    assert s1.fn_added == 67u64
+    assert s1.fn_added == 70u64
     assert s1.ord_added == 34u64
     assert s1.skipped_existing == 3u64
     assert s1.data_added == 0u64 && s1.fwd_added == 0u64
@@ -157,9 +157,9 @@ test "catalog integrity zero overlap ordinals and registry rules" {
     for n in BASE_DDRAW_EXPORTS { fresh.register_export(DDRAW_DLL, .Name(n.clone()), .FnPtr(0xAAA0u64)) }
     for n in BASE_DWMAPI_EXPORTS { fresh.register_export(DWMAPI_DLL, .Name(n.clone()), .FnPtr(0xBBB0u64)) }
     let s2 = register_exports(mut fresh)
-    assert s2.fn_added == 70u64 && s2.ord_added == 35u64 && s2.skipped_existing == 0u64
+    assert s2.fn_added == 73u64 && s2.ord_added == 35u64 && s2.skipped_existing == 0u64
     let s3 = register_exports(mut fresh)
-    assert s3.fn_added == 0u64 && s3.ord_added == 0u64 && s3.skipped_existing == 70u64
+    assert s3.fn_added == 0u64 && s3.ord_added == 0u64 && s3.skipped_existing == 73u64
 
     assert ordinal_exports().len() == 35u64
     for ord in EXPECTED_ORD_ONLY {
@@ -189,9 +189,9 @@ test "catalog integrity zero overlap ordinals and registry rules" {
         assert rn.target == ro.target
     }
     // Metadata bounds
-    assert export_name_by_id(70u32).is_none()
-    assert export_dll_by_id(70u32).is_none()
-    assert ordinal_for_id(70u32).is_none()
+    assert export_name_by_id(73u32).is_none()
+    assert export_dll_by_id(73u32).is_none()
+    assert ordinal_for_id(73u32).is_none()
     assert ordinal_for_id(0u32).is_none()
     assert export_dll_by_id(0u32) == .Some(DDRAW_DLL)
     assert is_dispatch_va(DISPATCH_BASE)
@@ -219,6 +219,9 @@ test "lifecycle dispatch wrappers and fail-closed host" {
         assert dispatch_by_name(mut st, DWMAPI_DLL, "DwmGetGraphicsStreamTransformHint", t_a2(0u64, buf)) == .Some(t_hr(DWM_E_COMPOSITIONDISABLED))
         assert dispatch_by_name(mut st, DWMAPI_DLL, "DwmGetTransportAttributes", t_a3(buf, buf + 4u64, buf + 8u64)) == .Some(t_hr(E_FAIL))
         assert dispatch_by_ordinal(mut st, DWMAPI_DLL, 136u16, t_a2(buf, 1u64)) == .Some(t_hr(E_OUTOFMEMORY))
+        assert dispatch_by_name(mut st, DWMAPI_DLL, "DwmSetPresentParameters", t_a2(0u64, 0u64)) == .Some(t_hr(E_NOTIMPL))
+        assert dispatch_by_name(mut st, DWMAPI_DLL, "DwmSetDxFrameDuration", t_a2(0u64, 0u64)) == .Some(t_hr(E_NOTIMPL))
+        assert dispatch_by_name(mut st, DWMAPI_DLL, "DwmModifyPreviousDxFrameDuration", t_a3(0u64, 0u64, 0u64)) == .Some(t_hr(E_NOTIMPL))
 
         // dispatch_context / dispatch_host_call / dispatch_token / dispatch_va_at
         let reg_id = export_id_by_name(DDRAW_DLL, "DllRegisterServer") ?? 9999u32

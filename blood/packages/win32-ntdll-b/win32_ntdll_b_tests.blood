@@ -426,9 +426,9 @@ priv fn t_setup_ma(ma_va: u64, vtbl_va: u64, arena_va: u64, fail_at: u32) needs 
 priv fn run_test_1() needs { port_guest_mem.GuestMemSys } {
     assert DISPATCH_BASE == 0xFFFF_4000_1D00_0000u64
     assert DISPATCH_STRIDE == 16u64
-    assert EXPORT_COUNT == 351u64
+    assert EXPORT_COUNT == 357u64
     assert ZW_ALIAS_COUNT == 16u64
-    assert DISPATCH_END == 0xFFFF_4000_1D00_15F0u64
+    assert DISPATCH_END == 0xFFFF_4000_1D00_1650u64
     assert DISPATCH_END <= BAND_END
     assert DATA_EXPORT_COUNT == 0u64
     assert ORDINAL_COUNT == 0u64
@@ -467,8 +467,12 @@ priv fn run_test_1() needs { port_guest_mem.GuestMemSys } {
     assert export_id_by_name("NtTerminateProcess") == .None
     assert export_id_by_name("RtlCopyUnicodeString") == .None
     assert export_id_by_name("LdrRegisterDllNotification") == .None
-    assert export_id_by_name("NtShutdownSystem") == .None
-    assert export_id_by_name("RtlWow64EnableFsRedirectionEx") == .None
+    assert export_id_by_name("NtShutdownSystem").is_some()
+    assert export_id_by_name("NtInitiatePowerAction").is_some()
+    assert export_id_by_name("NtSetIntervalProfile").is_some()
+    assert export_id_by_name("NtSetLdtEntries").is_some()
+    assert export_id_by_name("NtWorkerFactoryWorkerReady").is_some()
+    assert export_id_by_name("RtlWow64EnableFsRedirectionEx").is_some()
     assert export_id_by_name("RtlSetPropertyClassId") == .None
 
     let reg = win32_abi_core.DllRegistry.new()
@@ -484,7 +488,7 @@ priv fn run_test_1() needs { port_guest_mem.GuestMemSys } {
         .WineStub { module: "ntdll.dll", key: .Name("NtSuspendThread"), syscall: true },
     )
     let written = register_exports(mut reg)
-    assert written == 366u64
+    assert written == 372u64
     assert (try reg.resolve_name(NTDLL_DLL, "RtlInitString")) == .Ok(.FnPtr(0xDEAD_BEEFu64))
     let .Some(nt_id) = export_id_by_name("NtSuspendThread") else {
         assert false
@@ -498,7 +502,7 @@ priv fn run_test_1() needs { port_guest_mem.GuestMemSys } {
     assert (try reg.resolve_name(NTDLL_DLL, "ZwSuspendThread")) == .Ok(.FnPtr(nt_va))
 
     let clean = win32_abi_core.DllRegistry.new()
-    assert register_exports(mut clean) == 367u64
+    assert register_exports(mut clean) == 373u64
 
     let st = new()
     assert data_exports(st).is_empty()

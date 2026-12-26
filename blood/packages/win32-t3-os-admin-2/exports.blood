@@ -13,7 +13,7 @@
 /// (`#1..#9` live on `sfc.dll` forwarding to `sfc_os.dll!<name>`).
 namespace win32_t3_os_admin_2
 
-pub const EXPORT_NAMES: [str; 341] = [
+pub const EXPORT_NAMES: [str; 342] = [
     "AddDelBackupEntry" // 0: advpack.dll
     "AddDelBackupEntryA" // 1: advpack.dll
     "AddDelBackupEntryW" // 2: advpack.dll
@@ -355,6 +355,7 @@ pub const EXPORT_NAMES: [str; 341] = [
     "WUAutoUpdateAtShutdown" // 338: wuaueng.dll @5
     "WUCheckForUpdatesAtShutdown" // 339: wuaueng.dll @4
     "WUServiceMain" // 340: wuaueng.dll
+    "SfpVerifyFile" // 341: sfc_os.dll (failing)
 ]
 
 priv fn normalize_slice_dll(dll: str) -> Option<str> {
@@ -380,6 +381,7 @@ priv fn normalize_slice_dll(dll: str) -> Option<str> {
 /// Return the canonical DLL name owning dense `.FnPtr` slot `id` (`0..341`).
 pub fn export_dll_by_id(id: u32) -> Option<str> {
     let idx = id.to_u64()
+    if idx == 341u64 { return .Some(DLL_SFC_OS) }
     if idx < RANGE_HVSI_START { return .Some(DLL_ADVPACK) }
     if idx < RANGE_MSIMSG_START { return .Some(DLL_HVSI) }
     if idx < RANGE_RSTRTMGR_START { return .Some(DLL_MSIMSG) }
@@ -420,6 +422,7 @@ pub fn export_id_by_name(name: str) -> Option<u32> {
 /// Look up the dense `.FnPtr` slot for `(dll, name)` (case-insensitive DLL alias).
 pub fn export_id_by_dll_and_name(dll: str, name: str) -> Option<u32> {
     let .Some(canon) = normalize_slice_dll(dll) else { return .None }
+    if canon == DLL_SFC_OS && name == "SfpVerifyFile" { return .Some(341u32) }
     let (lo, hi) = if canon == DLL_ADVPACK { (0u64, 81u64) }
         else if canon == DLL_HVSI { (81u64, 84u64) }
         else if canon == DLL_MSIMSG { (84u64, 86u64) }

@@ -610,3 +610,252 @@ priv fn op_access_check_by_type_result_list(
     set_last_err(saved_err)
     win32_abi_core.TRUE
 }
+
+priv fn validate_audit_principal_sid(
+    ptr: u64,
+) -> Result<(), u32> needs { KernelbaseExtHost, win32_rt_base.GuestIo } {
+    let hdr = match guest_read_vec(ptr, 8u64) {
+        .Ok(b) => move b
+        .Err(e) => return .Err(e)
+    }
+    if hdr[0] != 1u8 || hdr[1] > 15u8 { return .Err(ERROR_INVALID_SID) }
+    let len = 8u64 + hdr[1].to_u64() * 4u64
+    if !guest_accessible(ptr, len, false) { return .Err(ERROR_INVALID_SID) }
+    .Ok(())
+}
+
+priv fn validate_object_type_tree(
+    list_va: u64,
+    count: u32,
+    allow_empty: bool,
+) -> Result<(), u32> needs { KernelbaseExtHost, win32_rt_base.GuestIo } {
+    if list_va == 0u64 && count == 0u32 {
+        return if allow_empty { .Ok(()) } else { .Err(win32_abi_core.ERROR_INVALID_PARAMETER) }
+    }
+    if list_va == 0u64 || count == 0u32 {
+        return .Err(win32_abi_core.ERROR_INVALID_PARAMETER)
+    }
+    if count > 4096u32 {
+        return .Err(win32_abi_core.ERROR_NOT_SUPPORTED)
+    }
+    let n = count.to_u64()
+    let seen: Set<str> = Set.new()
+    let depth = 0u64
+    for i in 0u64..n {
+        let .Some(off) = checked_mul64(i, 16u64) else { return .Err(win32_abi_core.ERROR_NOACCESS) }
+        let .Some(iva) = checked_add64(list_va, off) else { return .Err(win32_abi_core.ERROR_NOACCESS) }
+        let item = match guest_read_vec(iva, 16u64) {
+            .Ok(b) => move b
+            .Err(e) => return .Err(e)
+        }
+        let lvl = std.bytes.load_u16_le(item.view_of(), 0u64).to_u64()
+        let sbz = std.bytes.load_u16_le(item.view_of(), 2u64)
+        if lvl > 4u64 || lvl > depth || (lvl == 0u64 && i != 0u64) || sbz != 0u16 {
+            return .Err(win32_abi_core.ERROR_INVALID_PARAMETER)
+        }
+        let gp = std.bytes.load_u64_le(item.view_of(), 8u64)
+        if gp == 0u64 { return .Err(win32_abi_core.ERROR_NOACCESS) }
+        let gb = match guest_read_vec(gp, 16u64) {
+            .Ok(b) => move b
+            .Err(e) => return .Err(e)
+        }
+        if !seen.insert(hex_key_16(gb.view_of())) {
+            return .Err(win32_abi_core.ERROR_INVALID_PARAMETER)
+        }
+        depth = lvl + 1u64
+    }
+    .Ok(())
+}
+
+priv fn validate_by_type_impersonation_token(
+    mut st: KernelbaseExtState,
+    explicit: Option<u64>,
+) -> Result<(), u32> needs { port_guest_mem.GuestMemSys, KernelbaseExtHost } {
+    if explicit is .Some(h0) {
+        if h0 == 0u64 { return .Err(win32_abi_core.ERROR_INVALID_HANDLE) }
+    }
+    if KernelbaseExtHost.load_existing_module_addref("advapi32.dll") is .Ok(hmod) {
+        let p_open = KernelbaseExtHost.get_proc_address(hmod, "OpenThreadToken")
+        let p_info = KernelbaseExtHost.get_proc_address(hmod, "GetTokenInformation")
+        if p_open is .Some(fn_open) {
+            if p_info is .Some(fn_info) {
+                let sc = alloc_zeroed(mut st, 32u64)
+                if sc == 0u64 {
+                    KernelbaseExtHost.free_library(hmod)
+                    return .Err(win32_abi_core.ERROR_NOT_ENOUGH_MEMORY)
+                }
+                let saved = get_last_err()
+                let tok: u64 = 0u64
+                let owned = false
+                let bridged = true
+                let out_res: Result<(), u32> = .Ok(())
+                match explicit {
+                    .Some(h) => { tok = h }
+                    .None => {
+                        match KernelbaseExtHost.call_guest5(fn_open, 0xFFFF_FFFF_FFFF_FFFEu64, 8u64, 1u64, sc, 0u64) {
+                            .None => { bridged = false }
+                            .Some(rv) => {
+                                if low_u32(rv) == 0u32 {
+                                    out_res = .Err(ERROR_NO_IMPERSONATION_TOKEN)
+                                } else {
+                                    tok = port_guest_mem.GuestMemSys.rd_u64(sc)
+                                    owned = true
+                                }
+                            }
+                        }
+                    }
+                }
+                if bridged && out_res.is_ok() {
+                    match KernelbaseExtHost.call_guest5(fn_info, tok, 8u64, sc + 8u64, 4u64, sc + 16u64) {
+                        .None => { bridged = false }
+                        .Some(rv) => {
+                            if low_u32(rv) == 0u32 {
+                                out_res = .Err(get_last_err())
+                            } else if port_guest_mem.GuestMemSys.rd_u32(sc + 8u64) != 2u32 {
+                                out_res = .Err(ERROR_NO_IMPERSONATION_TOKEN)
+                            }
+                        }
+                    }
+                }
+                if bridged && out_res.is_ok() {
+                    match KernelbaseExtHost.call_guest5(fn_info, tok, 9u64, sc + 12u64, 4u64, sc + 16u64) {
+                        .None => { bridged = false }
+                        .Some(rv) => {
+                            if low_u32(rv) == 0u32 {
+                                out_res = .Err(get_last_err())
+                            } else if port_guest_mem.GuestMemSys.rd_u32(sc + 12u64) == 0u32 {
+                                out_res = .Err(ERROR_BAD_IMPERSONATION_LEVEL)
+                            }
+                        }
+                    }
+                }
+                if owned && tok != 0u64 { KernelbaseExtHost.nt_close_handle(tok) }
+                set_last_err(saved)
+                free_block(mut st, sc)
+                if bridged {
+                    KernelbaseExtHost.free_library(hmod)
+                    return out_res
+                }
+            }
+        }
+        KernelbaseExtHost.free_library(hmod)
+    }
+    match explicit {
+        .Some(h) => KernelbaseExtHost.resolve_token(h, 8u32)
+        .None => match KernelbaseExtHost.has_impersonation_token() {
+            .Ok(true) => .Err(ERROR_BAD_IMPERSONATION_LEVEL)
+            .Ok(false) => .Ok(())
+            .Err(_) => .Err(ERROR_NO_IMPERSONATION_TOKEN)
+        }
+    }
+}
+
+priv fn check_by_type_audit_alarm(
+    mut st: KernelbaseExtState,
+    subsys: u64,
+    explicit_token: Option<u64>,
+    obj_type: u64,
+    obj_name: u64,
+    sd: u64,
+    principal: u64,
+    desired: u32,
+    audit_type: u32,
+    flags: u32,
+    list_va: u64,
+    count: u32,
+    mapping: u64,
+    granted: u64,
+    status: u64,
+    gen_on_close: u64,
+    result_list: bool,
+) -> Result<(), u32> needs { port_guest_mem.GuestMemSys, KernelbaseExtHost, win32_rt_base.GuestIo } {
+    if audit_type > 1u32 || (flags & 0xFFFF_FFFEu32) != 0u32 {
+        return .Err(win32_abi_core.ERROR_INVALID_PARAMETER)
+    }
+    if granted == 0u64 || status == 0u64 || gen_on_close == 0u64 {
+        return .Err(win32_abi_core.ERROR_INVALID_PARAMETER)
+    }
+    let out_count: u64 = if result_list {
+        if count == 0u32 || list_va == 0u64 {
+            return .Err(win32_abi_core.ERROR_INVALID_PARAMETER)
+        }
+        count.to_u64()
+    } else {
+        1u64
+    }
+    let .Some(out_bytes) = checked_mul64(out_count, 4u64) else {
+        return .Err(win32_abi_core.ERROR_INVALID_PARAMETER)
+    }
+    if !guest_accessible(granted, out_bytes, true)
+        || !guest_accessible(status, out_bytes, true)
+        || !guest_accessible(gen_on_close, 4u64, true)
+    {
+        return .Err(win32_abi_core.ERROR_NOACCESS)
+    }
+    if subsys == 0u64 || obj_type == 0u64 {
+        return .Err(win32_abi_core.ERROR_INVALID_PARAMETER)
+    }
+    if read_guest_name(subsys, true, 32768u64) is .Err(e) { return .Err(e) }
+    if read_guest_name(obj_type, true, 32768u64) is .Err(e) { return .Err(e) }
+    if obj_name != 0u64 {
+        if read_guest_name(obj_name, true, 32768u64) is .Err(e) { return .Err(e) }
+    }
+    if validate_audit_sd(sd) is .Err(e) { return .Err(e) }
+    if principal != 0u64 {
+        if validate_audit_principal_sid(principal) is .Err(e) { return .Err(e) }
+    }
+    if mapping == 0u64 || !guest_accessible(mapping, 16u64, false) {
+        return .Err(win32_abi_core.ERROR_NOACCESS)
+    }
+    if validate_object_type_tree(list_va, count, !result_list) is .Err(e) { return .Err(e) }
+    if (desired & 0xF000_0000u32) != 0u32 {
+        return .Err(ERROR_GENERIC_NOT_MAPPED)
+    }
+    if validate_by_type_impersonation_token(mut st, explicit_token) is .Err(e) { return .Err(e) }
+    if (flags & 1u32) == 0u32 && !KernelbaseExtHost.process_has_privilege(21u32) {
+        return .Err(win32_abi_core.ERROR_PRIVILEGE_NOT_HELD)
+    }
+    .Err(win32_abi_core.ERROR_NOT_SUPPORTED)
+}
+
+priv fn op_access_check_by_type_and_audit_alarm_w(
+    mut st: KernelbaseExtState,
+    a: Win64Args,
+) -> i32 needs { port_guest_mem.GuestMemSys, KernelbaseExtHost, win32_rt_base.GuestIo } {
+    audit_bool(check_by_type_audit_alarm(
+        mut st, a.rcx, .None, a.r8, a.r9, win64_arg(a, 4u64), win64_arg(a, 5u64),
+        low_u32(win64_arg(a, 6u64)), low_u32(win64_arg(a, 7u64)), low_u32(win64_arg(a, 8u64)),
+        win64_arg(a, 9u64), low_u32(win64_arg(a, 10u64)), win64_arg(a, 11u64),
+        win64_arg(a, 13u64), win64_arg(a, 14u64), win64_arg(a, 15u64), false,
+    ))
+}
+
+priv fn op_access_check_by_type_result_list_and_audit_alarm_w(
+    mut st: KernelbaseExtState,
+    a: Win64Args,
+) -> i32 needs { port_guest_mem.GuestMemSys, KernelbaseExtHost, win32_rt_base.GuestIo } {
+    audit_bool(check_by_type_audit_alarm(
+        mut st, a.rcx, .None, a.r8, a.r9, win64_arg(a, 4u64), win64_arg(a, 5u64),
+        low_u32(win64_arg(a, 6u64)), low_u32(win64_arg(a, 7u64)), low_u32(win64_arg(a, 8u64)),
+        win64_arg(a, 9u64), low_u32(win64_arg(a, 10u64)), win64_arg(a, 11u64),
+        win64_arg(a, 13u64), win64_arg(a, 14u64), win64_arg(a, 15u64), true,
+    ))
+}
+
+priv fn op_access_check_by_type_result_list_and_audit_alarm_by_handle_w(
+    mut st: KernelbaseExtState,
+    a: Win64Args,
+) -> i32 needs { port_guest_mem.GuestMemSys, KernelbaseExtHost, win32_rt_base.GuestIo } {
+    if a.rsp == 0u64 { return fail_bool(win32_abi_core.ERROR_NOACCESS) }
+    let .Some(g_va) = checked_add64(a.rsp, 128u64) else { return fail_bool(win32_abi_core.ERROR_NOACCESS) }
+    let gen_on_close = match guest_rd_u64(g_va) {
+        .Ok(v) => v
+        .Err(_) => return fail_bool(win32_abi_core.ERROR_NOACCESS)
+    }
+    audit_bool(check_by_type_audit_alarm(
+        mut st, a.rcx, .Some(a.r8), a.r9, win64_arg(a, 4u64), win64_arg(a, 5u64),
+        win64_arg(a, 6u64), low_u32(win64_arg(a, 7u64)), low_u32(win64_arg(a, 8u64)),
+        low_u32(win64_arg(a, 9u64)), win64_arg(a, 10u64), low_u32(win64_arg(a, 11u64)),
+        win64_arg(a, 12u64), win64_arg(a, 14u64), win64_arg(a, 15u64), gen_on_close, true,
+    ))
+}

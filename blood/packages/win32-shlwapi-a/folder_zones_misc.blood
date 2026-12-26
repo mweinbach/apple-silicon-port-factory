@@ -16,6 +16,8 @@ namespace win32_shlwapi_a
 priv const PUAF_ISFILE: u32 = 2u32
 priv const NO_POLICY: u32 = 0xFFFF_FFFFu32
 priv const POLICIES_KEY: str = r"Software\Microsoft\Windows\CurrentVersion\Policies"
+priv const HRESULT_FILE_NOT_FOUND: i32 = -0x7FF8_FFFE // 0x8007_0002
+priv const HRESULT_ACCESS_DENIED: i32 = -0x7FF8_FFFB  // 0x8007_0005
 
 // ---------------------------------------------------------------------------
 // `IShellFolder_*` (#316, #317, #551)
@@ -303,6 +305,44 @@ pub fn zone_check_path_a(mut st: ShlwapiAState, url: u64, action: u32, flags: u3
 
 pub fn zone_check_path_w(mut st: ShlwapiAState, url: u64, action: u32, flags: u32, site: u64) -> i32 needs { port_guest_mem.GuestMemSys, ShlwapiAHost } {
     zone_check_url_ex_cache_w(mut st, url, 0u64, 0u32, 0u64, 0u32, action, flags | PUAF_ISFILE, site, 0u64)
+}
+
+pub fn sh_register_validate_template(
+    mut st: ShlwapiAState,
+    filename: u64,
+    _mode: i32,
+) -> i32 needs { port_guest_mem.GuestMemSys, ShlwapiAHost } {
+    let .Some(units) = checked_wstr_z(filename, 32768u64) else { return E_INVALIDARG }
+    if units.is_empty() { return E_INVALIDARG }
+    let .Some(path) = wunits_to_str_strict(units.view_of()) else { return E_INVALIDARG }
+    let .Ok(mgr) = get_security_manager(mut st, 0u64) else { return HRESULT_ACCESS_DENIED }
+    if !valid_vtable(mgr, 5u64) {
+        let _ = com_release(mgr)
+        return HRESULT_ACCESS_DENIED
+    }
+    let scratch = state_heap_alloc(mut st, 4u64 + (units.len() + 1u64) * 2u64, false)
+    if scratch == 0u64 {
+        let _ = com_release(mgr)
+        return E_OUTOFMEMORY
+    }
+    port_guest_mem.GuestMemSys.wr_u32(scratch, std.u32.MAX)
+    write_wstr_units_z(scratch + 4u64, units.view_of())
+    let hr = com_call_slot3(mgr, 5u64, scratch + 4u64, scratch, 0u64)
+    let zone = port_guest_mem.GuestMemSys.rd_u32(scratch)
+    state_heap_free(mut st, scratch)
+    let _ = com_release(mgr)
+    if hr != S_OK || zone != 0u32 { return HRESULT_ACCESS_DENIED }
+    let code = ShlwapiAHost.check_host_path(path, false)
+    if code != 0u32 { return (0x8007_0000u32 | (code & 0xFFFFu32)).cast_signed() }
+    let attrs = ShlwapiAHost.get_file_attributes_w(path)
+    if !ShlwapiAHost.is_regular_host_file(path) {
+        let le = get_last_error()
+        if attrs == INVALID_FILE_ATTRIBUTES && (le == 2u32 || le == 3u32) {
+            return HRESULT_FILE_NOT_FOUND
+        }
+        return HRESULT_ACCESS_DENIED
+    }
+    E_NOTIMPL
 }
 
 // ---------------------------------------------------------------------------

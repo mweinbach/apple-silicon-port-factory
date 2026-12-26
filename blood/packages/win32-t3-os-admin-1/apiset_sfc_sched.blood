@@ -505,6 +505,27 @@ priv fn sfc_is_key_protected(key: u64, subkey: u64, sam: u32) -> u64 needs {
     bool_to_rax(fail_bool(ERROR_FILE_NOT_FOUND))
 }
 
+priv fn sfc_verify_file(file: u64, error: u64, size: u32) -> u64 needs {
+    port_guest_mem.GuestMemSys, OsAdmin1Host
+} {
+    if file == 0u64 || (size != 0u32 && error == 0u64) {
+        return bool_to_rax(fail_bool(ERROR_INVALID_PARAMETER))
+    }
+    match read_terminated_checked(file, 1u64, SFC_MAX_NAME_UNITS) {
+        .Err(code) => {
+            let err = if code == ERROR_INSUFFICIENT_BUFFER { ERROR_INVALID_NAME } else { code }
+            bool_to_rax(fail_bool(err))
+        }
+        .Ok(name) => {
+            if name.is_empty() {
+                bool_to_rax(fail_bool(ERROR_INVALID_NAME))
+            } else {
+                bool_to_rax(fail_bool(ERROR_CALL_NOT_IMPLEMENTED))
+            }
+        }
+    }
+}
+
 // ---------------------------------------------------------------------------
 // schedsvc.dll — Windows Task Scheduler Service (`ServiceMain`)
 // ---------------------------------------------------------------------------

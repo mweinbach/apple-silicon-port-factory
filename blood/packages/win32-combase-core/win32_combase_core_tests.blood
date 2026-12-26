@@ -515,27 +515,27 @@ priv layer MockCombaseHost(ctrl: u64): CombaseCoreHost needs { port_guest_mem.Gu
 }
 
 test "exports count forwarders band disjointness and registration" {
-    assert(EXPORT_COUNT == 149u64)
+    assert(EXPORT_COUNT == 154u64)
     assert(FORWARD_COUNT == 18u64)
-    assert(TOTAL_EXPORT_COUNT == 167u64)
+    assert(TOTAL_EXPORT_COUNT == 172u64)
     assert(DATA_EXPORT_COUNT == 0u64)
     assert(DISPATCH_BASE == 0xFFFF_4000_1600_0000u64)
     assert(DISPATCH_STRIDE == 16u64)
-    assert(DISPATCH_END == DISPATCH_BASE + 149u64 * 16u64)
+    assert(DISPATCH_END == DISPATCH_BASE + 154u64 * 16u64)
     assert(DISPATCH_END <= COM_VTABLE_BASE)
     assert(COM_VTABLE_END <= NDR_TABLE_TOKEN_BASE)
     assert(NDR_TABLE_TOKEN_END <= DISPATCH_BAND_END)
 
     let reg = win32_abi_core.DllRegistry.new()
     let stats = register_exports(mut reg)
-    assert(stats.fn_added == 149u64)
+    assert(stats.fn_added == 154u64)
     assert(stats.fwd_added == 18u64)
     assert(stats.skipped_existing == 0u64)
 
     let stats2 = register_exports(mut reg)
     assert(stats2.fn_added == 0u64)
     assert(stats2.fwd_added == 0u64)
-    assert(stats2.skipped_existing == 167u64)
+    assert(stats2.skipped_existing == 172u64)
 
     assert((try register_exports_at(mut reg, 0u64, 16u64)).is_err())
     assert((try register_exports_at(mut reg, DISPATCH_BASE, 0u64)).is_err())
@@ -559,7 +559,7 @@ test "exports count forwarders band disjointness and registration" {
         assert(export_id_from_va(DISPATCH_BASE, DISPATCH_STRIDE, tok) == .Some(id))
         assert(reg.contains_direct(COMBASE_DLL, .Name(name)))
     }
-    assert(export_name_by_id(149u32).is_none())
+    assert(export_name_by_id(154u32).is_none())
     assert(!is_dispatch_va(DISPATCH_END))
     assert(is_dispatch_va(COM_VTABLE_BASE))
     assert(!is_dispatch_va(COM_VTABLE_END))
@@ -573,19 +573,19 @@ test "exports count forwarders band disjointness and registration" {
         assert(reg.contains_direct(COMBASE_DLL, .Name(spec.name)))
     }
 
-    // Disjoint from win32-com-shell (30), 0x17 (46), 0x18 (100), failing (5), stub (7)
-    let excluded: [str; 12] = [
+    // Disjoint from win32-com-shell (30), 0x17 (46), 0x18 (100), stub (7)
+    let excluded: [str; 10] = [
         "CoInitializeEx", "WindowsCreateString", "WindowsGetStringRawBuffer",
         "HBITMAP_UserSize", "CoMarshalInterface", "WdtpInterfacePointer_UserFree64",
         "ObjectStublessClient3", "NdrProxyForwardingFunction3", "RoGetMatchingRestrictedErrorInfo",
-        "CoDecodeProxy", "CoRegisterSurrogateEx", "CleanupOleStateInAllTls"
+        "CleanupOleStateInAllTls"
     ]
-    for i in 0u64..12u64 {
+    for i in 0u64..10u64 {
         assert(!reg.contains_direct(COMBASE_DLL, .Name(excluded[i].clone())))
     }
 }
 
-test "all 149 dispatch ids and idempotent destroy" {
+test "all 154 dispatch ids and idempotent destroy" {
     provide { port_guest_mem.GuestMemSys } {
         let .Ok(st) = (try new()) else {
             assert(false)
@@ -601,9 +601,23 @@ test "all 149 dispatch ids and idempotent destroy" {
             }
             assert(!(out is .Unimplemented))
         }
-        assert(dispatch_by_id(mut st, 149u32, Win64Args {}).is_none())
+        assert(dispatch_by_id(mut st, 154u32, Win64Args {}).is_none())
         assert(dispatch_va(mut st, DISPATCH_BASE, DISPATCH_STRIDE, DISPATCH_END, Win64Args {}).is_none())
         assert(t_call_i32_unavail(mut st, "CoInitializeWOW") == CO_E_NOT_SUPPORTED)
+        assert(t_call_i32_unavail(mut st, "CoDecodeProxy") == E_POINTER)
+        assert(t_call_i32_unavail(mut st, "CoDisconnectContext") == CO_E_NOTINITIALIZED)
+        assert(t_call_i32_unavail(mut st, "CoGetActivationState") == E_POINTER)
+        assert(t_call_i32_unavail(mut st, "CoGetCallState") == E_POINTER)
+        assert(t_call_i32_unavail(mut st, "CoRegisterSurrogateEx") == E_INVALIDARG)
+        let buf = t_alloc(mut st, 32u64)
+        provide { CombaseCoreHost.Unavailable } {
+            assert(t_call_i32(mut st, "CoDecodeProxy", Win64Args.from_regs(99u64, 0u64, buf, 0u64, 0u64)) == E_ACCESSDENIED)
+            assert(t_call_i32(mut st, "CoDecodeProxy", Win64Args.from_regs(1u64, 0u64, buf, 0u64, 0u64)) == RPC_E_INVALID_IPID)
+            assert(t_call_i32(mut st, "CoGetActivationState", Win64Args.from_regs(buf, 0u64, buf + 16u64, 0u64, 0u64)) == E_NOTIMPL)
+            assert(t_call_i32(mut st, "CoGetCallState", Win64Args.from_regs(0u64, buf, 0u64, 0u64, 0u64)) == E_NOTIMPL)
+            assert(t_call_i32(mut st, "CoRegisterSurrogateEx", Win64Args.from_regs(buf, 1u64, 0u64, 0u64, 0u64)) == E_INVALIDARG)
+            assert(t_call_i32(mut st, "CoRegisterSurrogateEx", Win64Args.from_regs(buf, 0u64, 0u64, 0u64, 0u64)) == E_NOTIMPL)
+        }
 
         st.destroy()
         assert(st.is_destroyed())

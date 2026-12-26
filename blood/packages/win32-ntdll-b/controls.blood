@@ -281,3 +281,53 @@ pub fn nt_trace_control(
         other => win32_to_ntstatus(other)
     }
 }
+
+priv const STATUS_INVALID_LDT_DESCRIPTOR: i32 = -1073741542i32 // 0xC000_011A
+
+pub fn nt_shutdown_system(action: u32) -> i32 needs { NtdllBHost } {
+    if action > 2u32 { return STATUS_INVALID_PARAMETER }
+    ctl_unavailable(19u32)
+}
+
+pub fn nt_initiate_power_action(
+    action: u32,
+    min_state: u32,
+    _flags: u32,
+    _asynchronous: u8,
+) -> i32 needs { NtdllBHost } {
+    if action < 2u32 || action > 7u32 || min_state < 1u32 || min_state > 6u32 {
+        return STATUS_INVALID_PARAMETER
+    }
+    ctl_unavailable(19u32)
+}
+
+pub fn nt_set_interval_profile(interval: u32, source: u32) -> i32 needs { NtdllBHost } {
+    if source >= 24u32 || interval == 0u32 { return STATUS_INVALID_PARAMETER }
+    ctl_unavailable(11u32)
+}
+
+pub fn nt_set_ldt_entries(
+    selector1: u32,
+    _low1: u32,
+    _high1: u32,
+    selector2: u32,
+    _low2: u32,
+    _high2: u32,
+) -> i32 {
+    if ((selector1 | selector2) >> 16u32) != 0u32 {
+        return STATUS_INVALID_LDT_DESCRIPTOR
+    }
+    STATUS_NOT_IMPLEMENTED
+}
+
+pub fn nt_worker_factory_worker_ready(handle: u64) -> i32 needs { NtdllBHost } {
+    if handle == CURRENT_PROCESS || handle == CURRENT_THREAD {
+        return STATUS_OBJECT_TYPE_MISMATCH
+    }
+    match NtdllBHost.handle_type_name(handle) {
+        .None => STATUS_INVALID_HANDLE
+        .Some(kind) => {
+            if kind == "TpWorkerFactory" { STATUS_NOT_SUPPORTED } else { STATUS_OBJECT_TYPE_MISMATCH }
+        }
+    }
+}

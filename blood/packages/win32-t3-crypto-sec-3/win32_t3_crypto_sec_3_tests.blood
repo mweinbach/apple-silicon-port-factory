@@ -219,18 +219,18 @@ test "band bounds counts registration preservation and zero overlap" {
     assert DISPATCH_STRIDE == 16u64
     assert EXPORT_COUNT == 465u64
     assert DATA_EXPORT_COUNT == 1u64
-    assert FORWARD_COUNT == 66u64
-    assert TOTAL_TSV_EXPORT_COUNT == 532u64
+    assert FORWARD_COUNT == 70u64
+    assert TOTAL_TSV_EXPORT_COUNT == 536u64
     assert FN_ORDINAL_COUNT == 39u64
-    assert FWD_ORDINAL_COUNT == 20u64
-    assert ORDINAL_EXPORT_COUNT == 59u64
+    assert FWD_ORDINAL_COUNT == 21u64
+    assert ORDINAL_EXPORT_COUNT == 60u64
     assert COM_METHOD_COUNT == 47u64
     assert NEW_BUILTIN_DLL_NAMES.len() == 13u64
     assert SLICE_DLL_NAMES.len() == 15u64
     assert DISPATCH_END < BAND_END
 
-    assert forward_exports().len() == 66u64
-    assert ordinal_exports().len() == 59u64
+    assert forward_exports().len() == 70u64
+    assert ordinal_exports().len() == 60u64
     assert all_internal_dispatch_vas().len() == 47u64
     assert export_name_by_id(0u32) == .Some("DllMain")
     assert export_dll_by_id(0u32) == .Some("acledit.dll")
@@ -268,7 +268,7 @@ test "band bounds counts registration preservation and zero overlap" {
         reg.register_export("msasn1.dll", .Name("ASN1_CreateModule"), .FnPtr(0xFFFF_4000_1100_0010u64))
 
         let written = register_all_exports(mut reg, st)
-        assert written == 589u64 // 591 - 2 preserved direct concrete entries
+        assert written == 594u64 // 596 - 2 preserved direct concrete entries
 
         // Concrete entries preserved.
         let .Ok(r_authz) = (try reg.resolve_detailed("authz.dll", .Name("AuthzAccessCheck"))) else {
@@ -290,13 +290,14 @@ test "band bounds counts registration preservation and zero overlap" {
         }
         assert r_init.target == .FnPtr(DISPATCH_BASE + 389u64 * DISPATCH_STRIDE)
 
-        // Withheld non-impl TSV rows are NOT registered.
-        assert !reg.contains_direct("cryptsp.dll", .Name("CheckSignatureInFile"))
-        assert !reg.contains_direct("cryptsp.dll", .Name("SystemFunction035"))
-        assert !reg.contains_direct("softpub.dll", .Name("DriverFinalPolicy"))
+        // Newly registered failing-TSV forwards and withheld stub rows.
+        assert reg.contains_direct("advapi32.dll", .Name("SystemFunction035"))
+        assert reg.contains_direct("cryptsp.dll", .Name("CheckSignatureInFile"))
+        assert reg.contains_direct("cryptsp.dll", .Name("SystemFunction035"))
+        assert reg.contains_direct("softpub.dll", .Name("DriverFinalPolicy"))
+        assert reg.contains_direct("softpub.dll", .Ordinal(11u16))
         assert !reg.contains_direct("softpub.dll", .Name("AddPersonalTrustDBPages"))
         assert !reg.contains_direct("softpub.dll", .Ordinal(7u16))
-        assert !reg.contains_direct("softpub.dll", .Ordinal(11u16))
 
         // Forwarders chain cleanly when targets are registered.
         reg.register_export("cryptbase.dll", .Name("SystemFunction032"), .FnPtr(0xFFFF_4000_A100_0010u64))
@@ -315,9 +316,9 @@ test "band bounds counts registration preservation and zero overlap" {
         }
         assert r_sp_ord.hops == 1u64 && r_sp_ord.target == .FnPtr(0xFFFF_4000_6A00_0010u64)
 
-        // Fresh empty registry writes exact 591.
+        // Fresh empty registry writes exact 596.
         let fresh = win32_abi_core.DllRegistry.new()
-        assert register_all_exports(mut fresh, st) == 591u64
+        assert register_all_exports(mut fresh, st) == 596u64
 
         // Idempotent double destroy + post-destroy dispatch returns .None.
         st.destroy()

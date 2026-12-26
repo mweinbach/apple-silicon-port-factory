@@ -7,8 +7,8 @@
 /// `DllRegistry` registration for `win32_shlwapi_a` (`shlwapi.dll` part A).
 namespace win32_shlwapi_a
 
-/// Total local `shlwapi.dll` `.FnPtr` export slots (`241` named + `61` ordinal-only).
-pub const EXPORT_COUNT: u64 = 302
+/// Total local `shlwapi.dll` `.FnPtr` export slots (`242` named + `61` ordinal-only).
+pub const EXPORT_COUNT: u64 = 303
 /// Total direct `shlwapi.dll` `.Forward` exports (`211` named + `44` ordinal-only).
 pub const FORWARD_COUNT: u64 = 255
 /// Total `.DataPtr` exports (`0` for `win32_shlwapi_a`).
@@ -22,8 +22,8 @@ pub const ORDINAL_COUNT: u64 = 314
 /// Exclusive upper bound of the local export dispatch token range.
 pub const EXPORT_DISPATCH_END: u64 = DISPATCH_BASE + (EXPORT_COUNT * DISPATCH_STRIDE)
 
-/// Canonical names for local slots `0..302` (`#N` for ordinal-only entries).
-pub const LOCAL_EXPORT_NAMES: [str; 302] = [
+/// Canonical names for local slots `0..303` (`#N` for ordinal-only entries).
+pub const LOCAL_EXPORT_NAMES: [str; 303] = [
     "AssocCreate"
     "AssocGetPerceivedType"
     "AssocIsDangerous"
@@ -326,10 +326,11 @@ pub const LOCAL_EXPORT_NAMES: [str; 302] = [
     "#542" // 299: GetUIVersion
     "#544" // 300: QuerySourceCreateFromKey
     "#551" // 301: IShellFolder_CompareIDs
+    "SHRegisterValidateTemplate" // 302: failing
 ]
 
-/// Fixed PE32+ ordinals for local slots `0..302` (`0` = name-only).
-pub const LOCAL_EXPORT_ORDINALS: [u16; 302] = [
+/// Fixed PE32+ ordinals for local slots `0..303` (`0` = name-only).
+pub const LOCAL_EXPORT_ORDINALS: [u16; 303] = [
     0u16, 0u16, 0u16, 0u16, 0u16, 0u16, 0u16, 0u16, 0u16, 435u16, 436u16, 0u16, 0u16, 0u16, 0u16, 269u16
     270u16, 14u16, 15u16, 0u16, 0u16, 0u16, 0u16, 29u16, 1u16, 2u16, 0u16, 0u16, 0u16, 0u16, 0u16, 0u16
     0u16, 0u16, 0u16, 445u16, 446u16, 3u16, 4u16, 0u16, 0u16, 0u16, 5u16, 6u16, 0u16, 0u16, 0u16, 0u16
@@ -348,7 +349,7 @@ pub const LOCAL_EXPORT_ORDINALS: [u16; 302] = [
     0u16, 35u16, 160u16, 161u16, 195u16, 196u16, 216u16, 218u16, 226u16, 227u16, 228u16, 229u16, 230u16, 231u16, 232u16, 233u16
     234u16, 235u16, 236u16, 266u16, 271u16, 313u16, 316u16, 317u16, 320u16, 321u16, 322u16, 323u16, 324u16, 325u16, 326u16, 327u16
     328u16, 329u16, 330u16, 331u16, 348u16, 349u16, 352u16, 364u16, 365u16, 381u16, 405u16, 406u16, 408u16, 413u16, 439u16, 440u16
-    441u16, 448u16, 461u16, 471u16, 486u16, 491u16, 492u16, 516u16, 517u16, 518u16, 519u16, 542u16, 544u16, 551u16
+    441u16, 448u16, 461u16, 471u16, 486u16, 491u16, 492u16, 516u16, 517u16, 518u16, 519u16, 542u16, 544u16, 551u16, 0u16
 ]
 
 /// Number of named local slots (`0..241`); slots `241..302` are ordinal-only.
@@ -1181,10 +1182,10 @@ pub fn export_name_by_id(id: u32) -> Option<str> {
     .Some(LOCAL_EXPORT_NAMES[idx].clone())
 }
 
-/// True iff local slot `id` (`0..302`) is exported strictly by ordinal (no `.Name`).
+/// True iff local slot `id` (`0..303`) is exported strictly by ordinal (no `.Name`).
 pub fn is_ordinal_only(id: u32) -> bool {
     let idx = id.to_u64()
-    idx >= LOCAL_NAMED_COUNT && idx < EXPORT_COUNT
+    idx >= LOCAL_NAMED_COUNT && idx < 302u64
 }
 
 /// Return the fixed PE32+ ordinal for local slot `id` (`0..302`), if assigned.
@@ -1198,8 +1199,8 @@ pub fn ordinal_for_id(id: u32) -> Option<u16> {
 /// Look up a named local slot `id` (`0..241`) by exact `shlwapi.dll` export name.
 /// Ordinal-only `"#N"` keys are intentionally excluded so they never leak by name.
 pub fn export_id_by_name(name: str) -> Option<u32> {
-    for i in 0u64..LOCAL_NAMED_COUNT {
-        if LOCAL_EXPORT_NAMES[i] == name {
+    for i in 0u64..EXPORT_COUNT {
+        if !is_ordinal_only(i.to_u32()) && LOCAL_EXPORT_NAMES[i] == name {
             return .Some(i.to_u32())
         }
     }
@@ -1309,7 +1310,7 @@ pub fn register_exports_at(
     }
     for i in 0u64..EXPORT_COUNT {
         let va = base + i * stride
-        if i < LOCAL_NAMED_COUNT {
+        if !is_ordinal_only(i.to_u32()) {
             reg.register_export(SHLWAPI_DLL, .Name(LOCAL_EXPORT_NAMES[i].clone()), .FnPtr(va))
         }
         let ord = LOCAL_EXPORT_ORDINALS[i]

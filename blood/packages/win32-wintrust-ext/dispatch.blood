@@ -14,7 +14,7 @@ namespace win32_wintrust_ext
 /// Exact ASCII-sorted names of the `118` `wintrust.dll` exports registered by
 /// this package (all `db/win32_apis.tsv` `impl` rows minus `WinVerifyTrust` and
 /// `WinVerifyTrustEx`, which are concretely registered in `win32_crypt32`).
-pub const EXPORT_NAMES: [str; 118] = [
+pub const EXPORT_NAMES: [str; 119] = [
     "CryptCATAdminAcquireContext"
     "CryptCATAdminAcquireContext2"
     "CryptCATAdminAddCatalog"
@@ -56,6 +56,7 @@ pub const EXPORT_NAMES: [str; 118] = [
     "CryptSIPRemoveSignedDataMsg"
     "CryptSIPVerifyIndirectData"
     "DriverCleanupPolicy"
+    "DriverFinalPolicy"
     "DriverInitializePolicy"
     "FindCertsByIssuer"
     "GenericChainCertificateTrust"
@@ -379,28 +380,29 @@ priv fn dispatch_lo(
         38u32 => .Some(bool_to_rax(op_crypt_sip_remove_signed_data_msg(a)))
         39u32 => .Some(bool_to_rax(op_crypt_sip_verify_indirect_data(a)))
         40u32 => .Some(status_to_rax(op_softpub_cleanup(mut state, a)))
-        41u32 => .Some(status_to_rax(prov_init_special(a.rcx, GUID_DRIVER_ACTION_VERIFY)))
-        42u32 => .Some(status_to_rax(op_find_certs_by_issuer(mut state, a)))
-        43u32 => .Some(status_to_rax(prov_cert_trust_stage(mut state, a.rcx, CERT_CHAIN_POLICY_BASE)))
-        44u32 => .Some(status_to_rax(prov_final_policy_stage(mut state, a.rcx, CERT_CHAIN_POLICY_BASE)))
-        45u32 => .Some(status_to_rax(prov_cert_trust_stage(mut state, a.rcx, CERT_CHAIN_POLICY_SSL)))
-        46u32 => .Some(status_to_rax(prov_final_policy_stage(mut state, a.rcx, CERT_CHAIN_POLICY_SSL)))
-        47u32 => .Some(bool_to_rax(op_is_catalog_file(mut state, a)))
-        48u32 => .Some(bool_to_rax(op_mscat_construct_hash_tag(mut state, a)))
-        49u32 => {
+        41u32 => .Some(status_to_rax(driver_final_policy(a.rcx))) // DriverFinalPolicy
+        42u32 => .Some(status_to_rax(prov_init_special(a.rcx, GUID_DRIVER_ACTION_VERIFY)))
+        43u32 => .Some(status_to_rax(op_find_certs_by_issuer(mut state, a)))
+        44u32 => .Some(status_to_rax(prov_cert_trust_stage(mut state, a.rcx, CERT_CHAIN_POLICY_BASE)))
+        45u32 => .Some(status_to_rax(prov_final_policy_stage(mut state, a.rcx, CERT_CHAIN_POLICY_BASE)))
+        46u32 => .Some(status_to_rax(prov_cert_trust_stage(mut state, a.rcx, CERT_CHAIN_POLICY_SSL)))
+        47u32 => .Some(status_to_rax(prov_final_policy_stage(mut state, a.rcx, CERT_CHAIN_POLICY_SSL)))
+        48u32 => .Some(bool_to_rax(op_is_catalog_file(mut state, a)))
+        49u32 => .Some(bool_to_rax(op_mscat_construct_hash_tag(mut state, a)))
+        50u32 => {
             op_mscat_free_hash_tag(mut state, a)
             .Some(0u64)
         }
-        50u32 => .Some(status_to_rax(op_softpub_cleanup(mut state, a)))
-        51u32 => .Some(status_to_rax(prov_init_special(a.rcx, GUID_OFFICESIGN_ACTION)))
-        52u32 => .Some(bool_to_rax(op_open_personal_trust_db_dialog(mut state, a)))
-        53u32 => .Some(status_to_rax(prov_final_policy_stage(mut state, a.rcx, CERT_CHAIN_POLICY_AUTHENTICODE)))
-        54u32 => .Some(bool_to_rax(op_softpub_check_cert(state, a)))
-        55u32 => .Some(status_to_rax(op_softpub_cleanup(mut state, a)))
-        56u32 => .Some(status_to_rax(op_softpub_initialize(a)))
-        57u32 => .Some(status_to_rax(op_softpub_dll_register_server(mut state)))
-        58u32 => .Some(status_to_rax(op_softpub_dll_unregister_server(mut state)))
-        59u32 => .Some(status_to_rax(op_softpub_dump_structure(a)))
+        51u32 => .Some(status_to_rax(op_softpub_cleanup(mut state, a)))
+        52u32 => .Some(status_to_rax(prov_init_special(a.rcx, GUID_OFFICESIGN_ACTION)))
+        53u32 => .Some(bool_to_rax(op_open_personal_trust_db_dialog(mut state, a)))
+        54u32 => .Some(status_to_rax(prov_final_policy_stage(mut state, a.rcx, CERT_CHAIN_POLICY_AUTHENTICODE)))
+        55u32 => .Some(bool_to_rax(op_softpub_check_cert(state, a)))
+        56u32 => .Some(status_to_rax(op_softpub_cleanup(mut state, a)))
+        57u32 => .Some(status_to_rax(op_softpub_initialize(a)))
+        58u32 => .Some(status_to_rax(op_softpub_dll_register_server(mut state)))
+        59u32 => .Some(status_to_rax(op_softpub_dll_unregister_server(mut state)))
+        60u32 => .Some(status_to_rax(op_softpub_dump_structure(a)))
         _ => .None
     }
 }
@@ -411,67 +413,67 @@ priv fn dispatch_hi(
     a: Win64Args,
 ) -> Option<u64> needs { port_guest_mem.GuestMemSys, WintrustExtHost } {
     match id {
-        60u32 => .Some(bool_to_rax(op_softpub_free_def_usage_call_data(mut state, a)))
-        61u32 => .Some(status_to_rax(op_softpub_initialize(a)))
-        62u32 => .Some(bool_to_rax(op_softpub_load_def_usage_call_data(mut state, a)))
-        63u32 => .Some(status_to_rax(op_softpub_load_message(mut state, a)))
-        64u32 => .Some(status_to_rax(op_softpub_load_signature(mut state, a)))
-        65u32 => .Some(bool_to_rax(op_trust_decode(mut state, a)))
-        66u32 => .Some(op_trust_find_issuer_certificate(a))
-        67u32 => .Some(bool_to_rax(op_trust_free_decode(mut state, a)))
-        68u32 => .Some(bool_to_rax(op_trust_is_certificate_self_signed(a)))
-        69u32 => .Some(bool_to_rax(op_trust_open_stores(a)))
-        70u32 => .Some(status_to_rax(op_wt_helper_cert_check_valid_signature(state, a)))
-        71u32 => .Some(op_wt_helper_cert_find_issuer_certificate(a))
-        72u32 => .Some(bool_to_rax(op_wt_helper_cert_is_self_signed(a)))
-        73u32 => .Some(bool_to_rax(op_wt_helper_check_cert_usage(a)))
-        74u32 => .Some(bool_to_rax(op_wt_helper_get_agency_info(a)))
-        75u32 => .Some(op_wt_helper_get_file_handle(a))
-        76u32 => .Some(op_wt_helper_get_file_name(a))
-        77u32 => .Some(bool_to_rax(op_wt_helper_get_known_usages(mut state, a)))
-        78u32 => .Some(op_wt_helper_get_prov_cert_from_chain(a))
-        79u32 => .Some(op_wt_helper_get_prov_private_data_from_chain(a))
-        80u32 => .Some(op_wt_helper_get_prov_signer_from_chain(a))
-        81u32 => .Some(bool_to_rax(op_wt_helper_is_in_root_store(mut state, a)))
-        82u32 => .Some(bool_to_rax(op_wt_helper_open_known_stores(mut state, a)))
-        83u32 => .Some(op_wt_helper_prov_data_from_state_data(state, a))
-        84u32 => .Some(dispatch_decode_codec(.Member, a))
-        85u32 => .Some(dispatch_encode_codec(.Member, a))
-        86u32 => .Some(dispatch_decode_codec(.NameValue, a))
-        87u32 => .Some(dispatch_encode_codec(.NameValue, a))
-        88u32 => .Some(dispatch_decode_codec(.Financial, a))
-        89u32 => .Some(dispatch_encode_codec(.Financial, a))
-        90u32 => .Some(dispatch_decode_codec(.Indirect, a))
-        91u32 => .Some(dispatch_encode_codec(.Indirect, a))
-        92u32 => .Some(dispatch_decode_codec(.Link, a))
-        93u32 => .Some(dispatch_encode_codec(.Link, a))
-        94u32 => .Some(dispatch_decode_codec(.MinimalCriteria, a))
-        95u32 => .Some(dispatch_encode_codec(.MinimalCriteria, a))
-        96u32 => .Some(dispatch_decode_codec(.PeImage, a))
-        97u32 => .Some(dispatch_encode_codec(.PeImage, a))
-        98u32 => .Some(dispatch_decode_codec(.SigInfo, a))
-        99u32 => .Some(dispatch_encode_codec(.SigInfo, a))
-        100u32 => .Some(dispatch_decode_codec(.Agency, a))
-        101u32 => .Some(dispatch_encode_codec(.Agency, a))
-        102u32 => .Some(dispatch_decode_codec(.Opus, a))
-        103u32 => .Some(dispatch_encode_codec(.Opus, a))
-        104u32 => .Some(dispatch_decode_codec(.Statement, a))
-        105u32 => .Some(dispatch_encode_codec(.Statement, a))
-        106u32 => .Some(bool_to_rax(op_wintrust_add_action_id(a)))
-        107u32 => .Some(bool_to_rax(op_wintrust_add_default_for_usage(a)))
-        108u32 => .Some(status_to_rax(prov_cert_trust_stage(mut state, a.rcx, CERT_CHAIN_POLICY_AUTHENTICODE)))
-        109u32 => .Some(bool_to_rax(op_wintrust_get_default_for_usage(mut state, a)))
-        110u32 => {
+        61u32 => .Some(bool_to_rax(op_softpub_free_def_usage_call_data(mut state, a)))
+        62u32 => .Some(status_to_rax(op_softpub_initialize(a)))
+        63u32 => .Some(bool_to_rax(op_softpub_load_def_usage_call_data(mut state, a)))
+        64u32 => .Some(status_to_rax(op_softpub_load_message(mut state, a)))
+        65u32 => .Some(status_to_rax(op_softpub_load_signature(mut state, a)))
+        66u32 => .Some(bool_to_rax(op_trust_decode(mut state, a)))
+        67u32 => .Some(op_trust_find_issuer_certificate(a))
+        68u32 => .Some(bool_to_rax(op_trust_free_decode(mut state, a)))
+        69u32 => .Some(bool_to_rax(op_trust_is_certificate_self_signed(a)))
+        70u32 => .Some(bool_to_rax(op_trust_open_stores(a)))
+        71u32 => .Some(status_to_rax(op_wt_helper_cert_check_valid_signature(state, a)))
+        72u32 => .Some(op_wt_helper_cert_find_issuer_certificate(a))
+        73u32 => .Some(bool_to_rax(op_wt_helper_cert_is_self_signed(a)))
+        74u32 => .Some(bool_to_rax(op_wt_helper_check_cert_usage(a)))
+        75u32 => .Some(bool_to_rax(op_wt_helper_get_agency_info(a)))
+        76u32 => .Some(op_wt_helper_get_file_handle(a))
+        77u32 => .Some(op_wt_helper_get_file_name(a))
+        78u32 => .Some(bool_to_rax(op_wt_helper_get_known_usages(mut state, a)))
+        79u32 => .Some(op_wt_helper_get_prov_cert_from_chain(a))
+        80u32 => .Some(op_wt_helper_get_prov_private_data_from_chain(a))
+        81u32 => .Some(op_wt_helper_get_prov_signer_from_chain(a))
+        82u32 => .Some(bool_to_rax(op_wt_helper_is_in_root_store(mut state, a)))
+        83u32 => .Some(bool_to_rax(op_wt_helper_open_known_stores(mut state, a)))
+        84u32 => .Some(op_wt_helper_prov_data_from_state_data(state, a))
+        85u32 => .Some(dispatch_decode_codec(.Member, a))
+        86u32 => .Some(dispatch_encode_codec(.Member, a))
+        87u32 => .Some(dispatch_decode_codec(.NameValue, a))
+        88u32 => .Some(dispatch_encode_codec(.NameValue, a))
+        89u32 => .Some(dispatch_decode_codec(.Financial, a))
+        90u32 => .Some(dispatch_encode_codec(.Financial, a))
+        91u32 => .Some(dispatch_decode_codec(.Indirect, a))
+        92u32 => .Some(dispatch_encode_codec(.Indirect, a))
+        93u32 => .Some(dispatch_decode_codec(.Link, a))
+        94u32 => .Some(dispatch_encode_codec(.Link, a))
+        95u32 => .Some(dispatch_decode_codec(.MinimalCriteria, a))
+        96u32 => .Some(dispatch_encode_codec(.MinimalCriteria, a))
+        97u32 => .Some(dispatch_decode_codec(.PeImage, a))
+        98u32 => .Some(dispatch_encode_codec(.PeImage, a))
+        99u32 => .Some(dispatch_decode_codec(.SigInfo, a))
+        100u32 => .Some(dispatch_encode_codec(.SigInfo, a))
+        101u32 => .Some(dispatch_decode_codec(.Agency, a))
+        102u32 => .Some(dispatch_encode_codec(.Agency, a))
+        103u32 => .Some(dispatch_decode_codec(.Opus, a))
+        104u32 => .Some(dispatch_encode_codec(.Opus, a))
+        105u32 => .Some(dispatch_decode_codec(.Statement, a))
+        106u32 => .Some(dispatch_encode_codec(.Statement, a))
+        107u32 => .Some(bool_to_rax(op_wintrust_add_action_id(a)))
+        108u32 => .Some(bool_to_rax(op_wintrust_add_default_for_usage(a)))
+        109u32 => .Some(status_to_rax(prov_cert_trust_stage(mut state, a.rcx, CERT_CHAIN_POLICY_AUTHENTICODE)))
+        110u32 => .Some(bool_to_rax(op_wintrust_get_default_for_usage(mut state, a)))
+        111u32 => {
             op_wintrust_get_reg_policy_flags(a)
             .Some(0u64)
         }
-        111u32 => .Some(bool_to_rax(op_wintrust_load_function_pointers(state, a)))
-        112u32 => .Some(bool_to_rax(op_wintrust_remove_action_id(mut state, a)))
-        113u32 => .Some(bool_to_rax(op_wintrust_set_reg_policy_flags(a)))
-        114u32 => .Some(status_to_rax(reg_sip_server(REG_SIP_CATALOG, true)))
-        115u32 => .Some(status_to_rax(reg_sip_server(REG_SIP_CATALOG, false)))
-        116u32 => .Some(status_to_rax(reg_sip_server(REG_SIP_PE_IMAGE, true)))
-        117u32 => .Some(status_to_rax(reg_sip_server(REG_SIP_PE_IMAGE, false)))
+        112u32 => .Some(bool_to_rax(op_wintrust_load_function_pointers(state, a)))
+        113u32 => .Some(bool_to_rax(op_wintrust_remove_action_id(mut state, a)))
+        114u32 => .Some(bool_to_rax(op_wintrust_set_reg_policy_flags(a)))
+        115u32 => .Some(status_to_rax(reg_sip_server(REG_SIP_CATALOG, true)))
+        116u32 => .Some(status_to_rax(reg_sip_server(REG_SIP_CATALOG, false)))
+        117u32 => .Some(status_to_rax(reg_sip_server(REG_SIP_PE_IMAGE, true)))
+        118u32 => .Some(status_to_rax(reg_sip_server(REG_SIP_PE_IMAGE, false)))
         _ => .None
     }
 }
@@ -484,7 +486,7 @@ pub fn dispatch_by_id_with_host(
     a: Win64Args,
 ) -> Option<u64> needs { port_guest_mem.GuestMemSys, WintrustExtHost } {
     if state.destroyed { return .None }
-    if id < 60u32 {
+    if id < 61u32 {
         dispatch_lo(mut state, id, a)
     } else if id.to_u64() < EXPORT_COUNT {
         dispatch_hi(mut state, id, a)

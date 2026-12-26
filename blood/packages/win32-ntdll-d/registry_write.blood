@@ -721,3 +721,237 @@ pub fn nt_rollback_transaction(
     set_last_error(saved)
     st
 }
+
+priv const STATUS_TRANSACTION_NOT_ACTIVE: i32 = -1072103421 // 0xC0190003
+priv const STATUS_TRANSACTIONAL_OPEN_NOT_ALLOWED: i32 = -1072103361 // 0xC019003F
+priv const SE_BACKUP_PRIVILEGE: u32 = 17u32
+priv const SE_RESTORE_PRIVILEGE: u32 = 18u32
+priv const REG_FILE_READ_DATA: u32 = 0x1u32
+priv const REG_FILE_WRITE_DATA: u32 = 0x2u32
+priv const REG_GENERIC_ALL: u32 = 0x1000_0000u32
+priv const REG_GENERIC_WRITE: u32 = 0x4000_0000u32
+priv const REG_GENERIC_READ: u32 = 0x8000_0000u32
+priv const REG_MAXIMUM_ALLOWED: u32 = 0x0200_0000u32
+
+priv fn reg_require_privilege(privilege: u32) needs { NtdllDHost } fails { NtErr } {
+    match NtdllDHost.token_privilege_check(EFFECTIVE_TOKEN_HANDLE, privilege) {
+        .Ok(true) => {}
+        .Ok(false) => fail .Code(STATUS_PRIVILEGE_NOT_HELD)
+        .Err(code) => fail .Code(ntstatus_from_win32(code))
+    }
+}
+
+priv fn reg_hive_right(privilege: u32) needs { NtdllDHost } fails { NtErr } {
+    reg_require_privilege(privilege)?
+    fail .Code(STATUS_NOT_SUPPORTED)
+}
+
+priv fn reg_transacted_key_inner(
+    out: u64,
+    access: u32,
+    attr: u64,
+    class_va: u64,
+    options: u32,
+    transaction: u64,
+    disposition: u64,
+    create: bool,
+) needs { port_guest_mem.GuestMemSys, NtdllDHost } fails { NtErr } {
+    if out == 0u64 || !guest_writable(out, 8u64) { fail .Code(STATUS_ACCESS_VIOLATION) }
+    if disposition != 0u64 {
+        if !guest_writable(disposition, 4u64) { fail .Code(STATUS_ACCESS_VIOLATION) }
+        if out < saturating_add64(disposition, 4u64) && disposition < saturating_add64(out, 8u64) {
+            fail .Code(STATUS_INVALID_PARAMETER)
+        }
+    }
+    let opt_mask: u32 = if create { 0xFu32 } else { 0xCu32 }
+    if (access & not_u32(0x300u32)) == 0u32
+        || (access & 0x300u32) == 0x300u32
+        || (options & not_u32(opt_mask)) != 0u32
+    {
+        fail .Code(STATUS_INVALID_PARAMETER)
+    }
+    if (access & 0x200u32) != 0u32 { fail .Code(STATUS_NOT_SUPPORTED) }
+    if (access & 0x0100_0000u32) != 0u32 { fail .Code(STATUS_PRIVILEGE_NOT_HELD) }
+    if (access & not_u32(0xF20F_013Fu32)) != 0u32 { fail .Code(STATUS_ACCESS_DENIED) }
+    let name = reg_object_name(attr, false)?
+    let root_h = name.root
+    let loc = reg_key_location(name)?
+    if create && root_h != 0u64 && !loc.sub.is_empty() {
+        reg_require_key(loc.root, 4u32)?
+    }
+    if class_va != 0u64 {
+        let _ = read_unicode_counted(class_va, false)?
+    }
+    if transaction == 0u64 { fail .Code(STATUS_INVALID_HANDLE) }
+    if transaction == CURRENT_PROCESS_HANDLE || transaction == CURRENT_THREAD_HANDLE {
+        fail .Code(STATUS_OBJECT_TYPE_MISMATCH)
+    }
+    match NtdllDHost.handle_type_name(transaction) {
+        .None => fail .Code(reg_error(transaction, 6u32))
+        .Some(kind) => {
+            if kind == "File" || kind == "Event" || kind == "Mutant"
+                || kind == "Semaphore" || kind == "Timer" || kind == "Thread"
+                || kind == "Process" || kind == "Section" || kind == "Key"
+                || kind == "Token"
+            {
+                fail .Code(STATUS_OBJECT_TYPE_MISMATCH)
+            }
+        }
+    }
+    // Note: `NtdllDHost` does not expose `ktmw32!GetTransactionInformation` (7 args)
+    // yet; committed/aborted outcome -> `STATUS_TRANSACTION_NOT_ACTIVE` awaits that hook.
+    let _ = STATUS_TRANSACTION_NOT_ACTIVE
+    if (options & 4u32) != 0u32 {
+        reg_require_privilege(if create { SE_RESTORE_PRIVILEGE } else { SE_BACKUP_PRIVILEGE })?
+    }
+    fail .Code(STATUS_TRANSACTIONAL_OPEN_NOT_ALLOWED)
+}
+
+priv fn reg_finish(res: Result<(), NtErr>) -> i32 {
+    match res {
+        .Ok(_) => STATUS_SUCCESS
+        .Err(NtErr.Code(c)) => c
+    }
+}
+
+pub fn nt_create_key_transacted(
+    out: u64, access: u32, attr: u64, _title: u32, class_va: u64,
+    options: u32, transaction: u64, disposition: u64,
+) -> i32 needs { port_guest_mem.GuestMemSys, NtdllDHost } {
+    reg_finish(try reg_transacted_key_inner(out, access, attr, class_va, options, transaction, disposition, true))
+}
+
+pub fn nt_open_key_transacted_ex(
+    out: u64, access: u32, attr: u64, options: u32, transaction: u64,
+) -> i32 needs { port_guest_mem.GuestMemSys, NtdllDHost } {
+    reg_finish(try reg_transacted_key_inner(out, access, attr, 0u64, options, transaction, 0u64, false))
+}
+
+pub fn nt_open_key_transacted(
+    out: u64, access: u32, attr: u64, transaction: u64,
+) -> i32 needs { port_guest_mem.GuestMemSys, NtdllDHost } {
+    nt_open_key_transacted_ex(out, access, attr, 0u32, transaction)
+}
+
+priv fn reg_file_handle(file: u64, required_access: u32) needs { NtdllDHost } fails { NtErr } {
+    let .Some(info) = NtdllDHost.file_info(file) else {
+        fail .Code(reg_error(file, 6u32))
+    }
+    if required_access != 0u32 {
+        if info.kind != FILE_KIND_DISK { fail .Code(STATUS_INVALID_PARAMETER) }
+        let allowed = if required_access == REG_FILE_WRITE_DATA {
+            REG_FILE_WRITE_DATA | REG_GENERIC_WRITE | REG_GENERIC_ALL | REG_MAXIMUM_ALLOWED
+        } else {
+            REG_FILE_READ_DATA | REG_GENERIC_READ | REG_GENERIC_ALL | REG_MAXIMUM_ALLOWED
+        }
+        if (info.access & allowed) == 0u32 { fail .Code(STATUS_ACCESS_DENIED) }
+    }
+}
+
+priv fn reg_hive_file(attr: u64) needs { port_guest_mem.GuestMemSys, NtdllDHost } fails { NtErr } {
+    let name = reg_object_name(attr, false)?
+    if name.text.is_empty() { fail .Code(STATUS_OBJECT_NAME_INVALID) }
+    if name.root == 0u64 {
+        if !name.text.starts_with("\\") { fail .Code(STATUS_OBJECT_PATH_SYNTAX_BAD) }
+    } else {
+        reg_file_handle(name.root, 0u32)?
+        if name.text.starts_with("\\") { fail .Code(STATUS_OBJECT_NAME_INVALID) }
+    }
+}
+
+priv fn reg_hive_target(attr: u64) needs { port_guest_mem.GuestMemSys, NtdllDHost } fails { NtErr } {
+    let name = reg_object_name(attr, false)?
+    let loc = reg_key_location(name)?
+    if loc.sub.is_empty() { fail .Code(STATUS_INVALID_PARAMETER) }
+}
+
+priv fn reg_load_hive_inner(
+    attr: u64, file: u64, flags: u32, trust: u64, event: u64, access: u32, root: u64, io: u64,
+) needs { port_guest_mem.GuestMemSys, NtdllDHost } fails { NtErr } {
+    let app_hive = (flags & 0x10u32) != 0u32
+    let proc_priv = (flags & 0x20u32) != 0u32
+    if (flags & not_u32(0x3Fu32)) != 0u32
+        || (proc_priv && !app_hive)
+        || (access & 0x300u32) == 0x300u32
+        || (app_hive && root == 0u64)
+    {
+        fail .Code(STATUS_INVALID_PARAMETER)
+    }
+    if root != 0u64 && !guest_writable(root, 8u64) { fail .Code(STATUS_ACCESS_VIOLATION) }
+    if io != 0u64 && !guest_writable(io, 16u64) { fail .Code(STATUS_ACCESS_VIOLATION) }
+    if root != 0u64 && io != 0u64 {
+        if root < saturating_add64(io, 16u64) && io < saturating_add64(root, 8u64) {
+            fail .Code(STATUS_INVALID_PARAMETER)
+        }
+    }
+    reg_hive_target(attr)?
+    reg_hive_file(file)?
+    if trust != 0u64 { reg_require_key(trust, 0u32)? }
+    if event != 0u64 && !NtdllDHost.handle_is_event(event) {
+        fail .Code(reg_error(event, 6u32))
+    }
+    if app_hive {
+        if (access & not_u32(0x300u32)) == 0u32 { fail .Code(STATUS_INVALID_PARAMETER) }
+        if (access & 0x200u32) != 0u32 { fail .Code(STATUS_NOT_SUPPORTED) }
+        if (access & 0x0100_0000u32) != 0u32 { fail .Code(STATUS_PRIVILEGE_NOT_HELD) }
+        if (access & not_u32(0xF20F_013Fu32)) != 0u32 { fail .Code(STATUS_ACCESS_DENIED) }
+        fail .Code(STATUS_NOT_SUPPORTED)
+    }
+    reg_hive_right(SE_RESTORE_PRIVILEGE)?
+}
+
+pub fn nt_load_key_ex(
+    attr: u64, file: u64, flags: u32, trust: u64, event: u64, access: u32, root: u64, io: u64,
+) -> i32 needs { port_guest_mem.GuestMemSys, NtdllDHost } {
+    reg_finish(try reg_load_hive_inner(attr, file, flags, trust, event, access, root, io))
+}
+
+pub fn nt_load_key_2(attr: u64, file: u64, flags: u32) -> i32 needs {
+    port_guest_mem.GuestMemSys, NtdllDHost
+} {
+    nt_load_key_ex(attr, file, flags, 0u64, 0u64, 0u32, 0u64, 0u64)
+}
+
+pub fn nt_load_key(attr: u64, file: u64) -> i32 needs {
+    port_guest_mem.GuestMemSys, NtdllDHost
+} {
+    nt_load_key_2(attr, file, 0u32)
+}
+
+pub fn nt_unload_key(attr: u64) -> i32 needs { port_guest_mem.GuestMemSys, NtdllDHost } {
+    if attr == 0u64 { return STATUS_ACCESS_VIOLATION }
+    reg_finish(try {
+        reg_hive_target(attr)?
+        reg_hive_right(SE_RESTORE_PRIVILEGE)?
+    })
+}
+
+pub fn nt_replace_key(new_file: u64, key: u64, old_file: u64) -> i32 needs {
+    port_guest_mem.GuestMemSys, NtdllDHost
+} {
+    reg_finish(try {
+        reg_require_key(key, 0u32)?
+        reg_hive_file(new_file)?
+        reg_hive_file(old_file)?
+        reg_hive_right(SE_RESTORE_PRIVILEGE)?
+    })
+}
+
+pub fn nt_save_key(key: u64, file: u64) -> i32 needs { port_guest_mem.GuestMemSys, NtdllDHost } {
+    reg_finish(try {
+        reg_require_key(key, 0u32)?
+        reg_file_handle(file, REG_FILE_WRITE_DATA)?
+        reg_hive_right(SE_BACKUP_PRIVILEGE)?
+    })
+}
+
+pub fn nt_restore_key(key: u64, file: u64, flags: u32) -> i32 needs {
+    port_guest_mem.GuestMemSys, NtdllDHost
+} {
+    if (flags & not_u32(0xBu32)) != 0u32 { return STATUS_INVALID_PARAMETER }
+    reg_finish(try {
+        reg_require_key(key, 0u32)?
+        reg_file_handle(file, REG_FILE_READ_DATA)?
+        reg_hive_right(SE_RESTORE_PRIVILEGE)?
+    })
+}
