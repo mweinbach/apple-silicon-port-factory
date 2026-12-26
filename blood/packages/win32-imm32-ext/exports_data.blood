@@ -177,9 +177,20 @@ pub fn export_id_from_va(base: u64, stride: u64, va: u64) -> Option<u32> {
     .Some(idx.to_u32())
 }
 
-/// True iff `va` is a primary export token or `SOFT_KBD_WNDPROC_VA` in slot `0x69`.
+/// Decode an internal core `imm32.dll` bridge VA (`0..CORE_BRIDGE_COUNT`).
+pub fn core_bridge_id_from_va(va: u64) -> Option<u32> {
+    if va < CORE_BRIDGE_BASE || va >= CORE_BRIDGE_END { return .None }
+    let delta = va - CORE_BRIDGE_BASE
+    if (delta % DISPATCH_STRIDE) != 0u64 { return .None }
+    .Some((delta / DISPATCH_STRIDE).to_u32())
+}
+
+/// True iff `va` is a primary export token or internal dispatch token in slot `0x69`.
 pub fn is_dispatch_va(va: u64) -> bool {
-    va == SOFT_KBD_WNDPROC_VA || export_id_from_va(DISPATCH_BASE, DISPATCH_STRIDE, va).is_some()
+    va == SOFT_KBD_WNDPROC_VA
+        || va == IME_WNDPROC_VA
+        || core_bridge_id_from_va(va).is_some()
+        || export_id_from_va(DISPATCH_BASE, DISPATCH_STRIDE, va).is_some()
 }
 
 priv fn has_direct_concrete(reg: win32_abi_core.DllRegistry, name: str) -> bool {

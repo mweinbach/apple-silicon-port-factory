@@ -40,6 +40,14 @@ pub const DISPATCH_END: u64 = DISPATCH_BASE + (EXPORT_COUNT * DISPATCH_STRIDE)
 
 /// Synthetic WndProc token for `SoftKbdT1` / `SoftKbdC1` popup windows.
 pub const SOFT_KBD_WNDPROC_VA: u64 = DISPATCH_BASE + 0x0001_0000u64
+/// Base VA for internal `22`-slot core `imm32.dll` bridge (`win32_dbghelp_imm` `34..=55`).
+pub const CORE_BRIDGE_BASE: u64 = DISPATCH_BASE + 0x0001_0010u64
+/// Number of internal core `imm32.dll` bridge slots.
+pub const CORE_BRIDGE_COUNT: u64 = 22u64
+/// Exclusive upper bound of the internal core `imm32.dll` bridge range.
+pub const CORE_BRIDGE_END: u64 = CORE_BRIDGE_BASE + (CORE_BRIDGE_COUNT * DISPATCH_STRIDE)
+/// Synthetic 4-argument WndProc token for the builtin `"IME"` system class (`ansi = FALSE`).
+pub const IME_WNDPROC_VA: u64 = DISPATCH_BASE + 0x0001_0200u64
 
 /// Win64 stack argument offset at `InterpStop.HostCall` (`[RSP]` = shadow home).
 pub const WIN64_HOST_CALL_STACK_OFFSET: u64 = 0x20u64
@@ -691,6 +699,7 @@ pub struct Imm32ExtState {
     priv next_local: u32
     priv local_imcc: Map<u64, ImccBlock>
     priv local_views: Map<u64, LocalBackingBlock>
+    priv host_view_refs: Map<u64, u32>
     priv contexts: Map<u64, ImeContextRecord>
     priv window_himc: Map<u64, u64>
     priv window_himc_tid: Map<u64, u32>
@@ -730,6 +739,7 @@ pub fn Imm32ExtState.new() -> Imm32ExtState needs { port_guest_mem.GuestMemSys }
         next_local: NEXT_LOCAL_INIT
         local_imcc: Map.new()
         local_views: Map.new()
+        host_view_refs: Map.new()
         contexts: Map.new()
         window_himc: Map.new()
         window_himc_tid: Map.new()
@@ -813,6 +823,7 @@ pub fn Imm32ExtState.destroy(mut st: Imm32ExtState) needs { port_guest_mem.Guest
     st.providers_changing.clear()
     st.local_imcc.clear()
     st.local_views.clear()
+    st.host_view_refs.clear()
     st.imp_profile = .None
     let _ = (try st.heap.destroy()).is_ok()
 }

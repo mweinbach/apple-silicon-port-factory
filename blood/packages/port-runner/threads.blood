@@ -3312,26 +3312,35 @@ priv fn set_thread_sync_done(h: RunnerHandle, handle: u64, status: u8) {
     }
 }
 
-priv fn open_guest_thread(h: RunnerHandle, tid: u32) -> u64 needs { port_guest_mem.GuestMemSys } {
+priv fn open_guest_thread(h: RunnerHandle, tid: u32) -> u64 needs { RunnerHostServices } {
     if tid == win32_kernel32.get_current_thread_id() {
         return win32_kernel32.CURRENT_THREAD_HANDLE
     }
-    let found = with_meta(h) { mut m =>
+    let (found, reg_tid): (u64, u32) = with_meta(h) { mut m =>
         let keys = m.threads.keys()
         let hit: u64 = 0u64
+        let hit_tid: u32 = 0u32
         for th in keys {
             if m.threads.get_cloned(th) is .Some(info) && info.tid == tid && !info.closed {
+                let seq = m.next_thread_seq
+                m.next_thread_seq += 1u64
+                let dup_h = THREAD_HANDLE_TAG | (seq & THREAD_HANDLE_PAYLOAD_MASK)
+                m.thread_aliases.insert(dup_h, th)
                 let ni = info
                 ni.refcount += 1u32
                 m.threads.insert(th, ni)
-                hit = th
+                hit = dup_h
+                hit_tid = info.tid
                 break
             }
         }
-        hit
+        (hit, hit_tid)
     }
     if found == 0u64 {
         win32_rt_base.tls_set_last_error(win32_abi_core.ERROR_INVALID_PARAMETER)
+    } else if std.sync.Shared.with(h.inner, { ri_h => take_slot_mt(h, SLOT_K32, ri_h.k32) }) is .Some(k32) {
+        win32_kernel32.register_thread_handle_tid(mut k32, found, reg_tid)
+        put_slot_with(h, SLOT_K32, move k32) { ri_h, sg_h => put_slot_staged(ri_h.k32, sg_h) }
     }
     found
 }

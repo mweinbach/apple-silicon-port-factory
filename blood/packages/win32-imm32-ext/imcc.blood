@@ -277,6 +277,7 @@ priv fn input_backing_new(
         .Handled { handle, data } => {
             if handle == 0u64 || data == 0u64 { return .None }
             let _ = guest_zero(data, INPUTCONTEXTDX_SIZE)
+            st.host_view_refs.insert(handle, 1u32)
             return .Some(InputBackingHandle { local_handle: handle, data, from_host: true })
         }
         .Failed => return .None
@@ -289,7 +290,12 @@ priv fn input_backing_new(
 }
 
 priv fn input_backing_retain(mut st: Imm32ExtState, b: InputBackingHandle) {
-    if b.from_host { return }
+    if b.from_host {
+        let cur = st.host_view_refs.get_cloned(b.local_handle) ?? 1u32
+        let next = if cur == std.u32.MAX { std.u32.MAX } else { cur + 1u32 }
+        st.host_view_refs.insert(b.local_handle, next)
+        return
+    }
     if st.local_views.remove(b.local_handle) is .Some(entry) {
         let next = if entry.pinned_refs == std.u32.MAX { std.u32.MAX } else { entry.pinned_refs + 1u32 }
         st.local_views.insert(b.local_handle, LocalBackingBlock {
@@ -303,7 +309,12 @@ priv fn input_backing_release(
     b: InputBackingHandle,
 ) needs { port_guest_mem.GuestMemSys, Imm32ExtHost } {
     if b.from_host {
-        Imm32ExtHost.local_view_drop(b.local_handle)
+        let cur = st.host_view_refs.remove(b.local_handle) ?? 1u32
+        if cur > 1u32 {
+            st.host_view_refs.insert(b.local_handle, cur - 1u32)
+        } else {
+            Imm32ExtHost.local_view_drop(b.local_handle)
+        }
         return
     }
     if st.local_views.remove(b.local_handle) is .Some(entry) {

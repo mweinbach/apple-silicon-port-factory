@@ -1075,6 +1075,37 @@ test "imm32 ext driver ops dpi hotkeys sendime imp and soft keyboard" {
             assert dispatch_token_with_host(mut st, SOFT_KBD_WNDPROC_VA, t_args4(sk, WM_IME_CONTROL.to_u64(), 0x18u64, skd)) == .Some(0u64)
             assert dispatch_token_with_host(mut st, SOFT_KBD_WNDPROC_VA, t_args4(sk, WM_NCDESTROY.to_u64(), 0u64, 0u64)) == .Some(0x102u64)
             assert std.sync.Shared.with_mutex(mock) { s => s.deleted_gdi } == 1u32
+
+            // Internal 22-slot core bridge + IME_WNDPROC_VA + conversion/comp-window/description helpers.
+            assert EXPORT_COUNT == 109u64 && TOTAL_EXPORT_COUNT == 111u64
+            assert is_dispatch_va(CORE_BRIDGE_BASE)
+            assert is_dispatch_va(CORE_BRIDGE_BASE + (CORE_BRIDGE_COUNT - 1u64) * DISPATCH_STRIDE)
+            assert !is_dispatch_va(CORE_BRIDGE_END)
+            assert !is_dispatch_va(CORE_BRIDGE_BASE + 1u64)
+            assert is_dispatch_va(IME_WNDPROC_VA)
+            assert core_bridge_id_from_va(CORE_BRIDGE_BASE + 21u64 * DISPATCH_STRIDE) == .Some(21u32)
+            assert core_bridge_id_from_va(CORE_BRIDGE_END) == .None
+
+            let himc = dispatch_token_with_host(mut st, CORE_BRIDGE_BASE + 2u64 * DISPATCH_STRIDE, t_args0()) ?? 0u64
+            assert himc != 0u64
+            assert dispatch_token_with_host(mut st, CORE_BRIDGE_BASE + 9u64 * DISPATCH_STRIDE, t_args3(himc, 0x09u64, 0x04u64)) == .Some(1u64)
+            let conv_va = buf + 0x2400u64
+            let sent_va = buf + 0x2404u64
+            assert dispatch_token_with_host(mut st, CORE_BRIDGE_BASE + 8u64 * DISPATCH_STRIDE, t_args3(himc, conv_va, sent_va)) == .Some(1u64)
+            assert guest_rd_u32(conv_va) == .Some(0x09u32) && guest_rd_u32(sent_va) == .Some(0x04u32)
+            let cf_in = buf + 0x2420u64
+            let cf_out = buf + 0x2440u64
+            let _ = guest_zero(cf_in, COMP_FORM_SIZE)
+            let _ = guest_wr_u32(cf_in, 2u32)
+            let _ = guest_wr_u32(cf_in + 4u64, 77u32)
+            assert dispatch_token_with_host(mut st, CORE_BRIDGE_BASE + 13u64 * DISPATCH_STRIDE, t_args2(himc, cf_out)) == .Some(0u64)
+            assert dispatch_token_with_host(mut st, CORE_BRIDGE_BASE + 12u64 * DISPATCH_STRIDE, t_args2(himc, cf_in)) == .Some(1u64)
+            assert dispatch_token_with_host(mut st, CORE_BRIDGE_BASE + 13u64 * DISPATCH_STRIDE, t_args2(himc, cf_out)) == .Some(1u64)
+            assert guest_rd_u32(cf_out) == .Some(2u32) && guest_rd_u32(cf_out + 4u64) == .Some(77u32)
+            assert dispatch_token_with_host(mut st, CORE_BRIDGE_BASE + 20u64 * DISPATCH_STRIDE, t_args3(0xDEAD_BEEFu64, 0u64, 0u64)) == .Some(0u64)
+            assert dispatch_token_with_host(mut st, CORE_BRIDGE_BASE + 21u64 * DISPATCH_STRIDE, t_args3(0xDEAD_BEEFu64, 0u64, 0u64)) == .Some(0u64)
+            assert dispatch_token_with_host(mut st, CORE_BRIDGE_BASE + 3u64 * DISPATCH_STRIDE, t_args1(himc)) == .Some(1u64)
+            assert dispatch_token_with_host(mut st, IME_WNDPROC_VA, t_args4(hwnd, WM_DESTROY.to_u64(), 0u64, 0u64)).is_some()
         }
     }
 }

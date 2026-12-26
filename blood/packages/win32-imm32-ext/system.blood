@@ -149,14 +149,22 @@ pub fn imm_system_handler(
     lp: i64,
 ) -> i64 needs { port_guest_mem.GuestMemSys, Imm32ExtHost } {
     if wp == IMS_SENDNOTIFICATION {
-        let tid = if lp != 0i64 { std.u32.MAX } else { current_tid_u32() }
+        let cur_tid = current_tid_u32()
+        let tid = if lp != 0i64 { std.u32.MAX } else { cur_tid }
         let handles = context_handles(mut st, tid)
         for h in move handles {
             if read_input_snapshot(st, h, false) is .Some(ic) {
                 let open = ic_rd_i32(ic.view_of(), IC_OFF_OPEN)
                 let hwnd = ic_rd_u64(ic.view_of(), IC_OFF_HWND)
-                if open == WIN32_FALSE && hwnd != 0u64 && Imm32ExtHost.is_window(hwnd) {
-                    Imm32ExtHost.notify_ime_status(hwnd, 0u32)
+                if open == WIN32_FALSE && hwnd != 0u64 {
+                    if Imm32ExtHost.window_info(hwnd) is .Some(wi) && wi.tid == cur_tid && require_imm() {
+                        let saved = get_last_error()
+                        let ctx = window_input_context(mut st, hwnd)
+                        if ctx != 0u64 {
+                            let _ = imm_notify_ime_core(mut st, ctx, NI_COMPOSITIONSTR, CPS_CANCEL, 0u32)
+                        }
+                        set_last_error(saved)
+                    }
                 }
             }
         }

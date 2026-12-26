@@ -578,14 +578,19 @@ priv fn driver_selected(
 }
 
 /// `ImmActivateLayout(hKL)`.
-pub fn imm_activate_layout(hkl: u64) -> i32 needs { Imm32ExtHost } {
+pub fn imm_activate_layout(
+    mut st: Imm32ExtState, hkl: u64,
+) -> i32 needs { port_guest_mem.GuestMemSys, Imm32ExtHost } {
     if hkl == 0u64 { return WIN32_FALSE }
+    let .Some(next) = hkl_key(hkl) else { return WIN32_FALSE }
     let cur = hkl_key(Imm32ExtHost.get_keyboard_layout())
-    if (cur.is_some() && hkl_key(hkl) == cur)
-        || Imm32ExtHost.activate_keyboard_layout(hkl, 0u32) != 0u64
-    {
+    if cur == .Some(next) { return WIN32_TRUE }
+    let prev = cur ?? DEFAULT_LAYOUT
+    if !switch_layout(mut st, prev, next) { return WIN32_FALSE }
+    if Imm32ExtHost.activate_keyboard_layout(hkl, 0u32) != 0u64 {
         WIN32_TRUE
     } else {
+        let _ = switch_layout(mut st, next, prev)
         WIN32_FALSE
     }
 }

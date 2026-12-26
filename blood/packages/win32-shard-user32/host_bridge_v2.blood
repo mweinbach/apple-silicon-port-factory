@@ -975,11 +975,53 @@ priv fn wb_v2_msctf_initialized(sh: std.sync.Shared<port_wave_abi.ShardPkgTable>
     }
 }
 
+priv fn wb_v2_msctf_ensure_initialized(
+    sh: std.sync.Shared<port_wave_abi.ShardPkgTable>,
+) -> bool needs { port_guest_mem.GuestMemSys, port_wave_abi.WaveHostSys } {
+    if wb_v2_msctf_initialized(sh) { return true }
+    if wb_resolve("msctf.dll", "TF_CreateThreadMgr").is_none() { return false }
+    sh.with { tbl =>
+        match tbl.claim<Vec<win32_msctf_ext.MsctfExtState>>(SLOT_MSCTF_EXT, 0u64) {
+            .Claimed { lease, value } => {
+                if value.is_empty() { value.push(win32_msctf_ext.MsctfExtState.new()) }
+                tbl.release<Vec<win32_msctf_ext.MsctfExtState>>(SLOT_MSCTF_EXT, move lease, move value)
+                true
+            }
+            .Invalid | .Reentrant | .Contended => false
+        }
+    }
+}
+
+priv fn wb_v2_user32_b_spi(
+    sh: std.sync.Shared<port_wave_abi.ShardPkgTable>,
+    action: u32,
+    uparam: u32,
+    pv: u64,
+    wide: bool,
+    winini: u32,
+) -> bool needs { port_guest_mem.GuestMemSys, port_wave_abi.WaveHostSys } {
+    let lease_meta = new_lease_meta()
+    let lease_ctx = LeaseCtx_user32_b { sh: sh.share(), meta: lease_meta.share(), timeout_ns: 0u64 }
+    let ok = provide { SlotLease_user32_b(move lease_ctx) } {
+        if win32_user32_b.User32BStateLease.take() is .Some(sb) {
+            let r = provide { WaveUser32BHost(sh.share()) } {
+                win32_user32_b.spi_impl(mut sb, action, uparam, pv, wide, winini, .None)
+            }
+            win32_user32_b.User32BStateLease.put(move sb)
+            r != 0i32
+        } else {
+            false
+        }
+    }
+    std.sync.Shared.release(move lease_meta)
+    ok
+}
+
 priv fn wb_v2_msctf_activate(
     sh: std.sync.Shared<port_wave_abi.ShardPkgTable>,
     flags: u32,
 ) -> win32_imm32_ext.HostI32Result needs { port_guest_mem.GuestMemSys, port_wave_abi.WaveHostSys } {
-    if !wb_v2_msctf_initialized(sh) { return .Unavailable }
+    if !wb_v2_msctf_ensure_initialized(sh) { return .Unavailable }
     let lease_meta = new_lease_meta()
     let lease_ctx = LeaseCtx_msctf_ext { sh: sh.share(), meta: lease_meta.share(), timeout_ns: 0u64 }
     let hr_opt: Option<i32> = provide { WaveMsctfExtHost(sh.share()) } {
@@ -1063,14 +1105,15 @@ priv fn wb_v2_msctf_focus(
     hwnd: u64,
     gained: bool,
 ) needs { port_guest_mem.GuestMemSys, port_wave_abi.WaveHostSys } {
+    if !wb_v2_msctf_initialized(sh) { return }
+    let lease_meta = new_lease_meta()
+    let lease_ctx = LeaseCtx_msctf_ext { sh: sh.share(), meta: lease_meta.share(), timeout_ns: 0u64 }
     provide { WaveMsctfExtHost(sh.share()) } {
-        sh.with { tbl =>
-            if tbl.claim<Vec<win32_msctf_ext.MsctfExtState>>(SLOT_MSCTF_EXT, 0u64) is .Claimed { lease, value } {
-                if !value.is_empty() { win32_msctf_ext.apply_tsf_focus_event(mut value[0u64], hwnd, gained) }
-                tbl.release<Vec<win32_msctf_ext.MsctfExtState>>(SLOT_MSCTF_EXT, move lease, move value)
-            }
+        provide { SlotLease_msctf_ext(move lease_ctx) } {
+            win32_msctf_ext.apply_tsf_focus_event_unlocked(hwnd, gained)
         }
     }
+    std.sync.Shared.release(move lease_meta)
 }
 
 priv fn wb_v2_msctf_to_imm_profile(p: win32_msctf_ext.StoredImeProfile) -> win32_imm32_ext.StoredImeProfile {

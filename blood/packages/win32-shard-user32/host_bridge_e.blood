@@ -740,17 +740,26 @@ priv layer WaveImm32ExtHost(
         }
     }
     fn local_view_new(bytes: u64) -> win32_imm32_ext.HostLocalViewResult {
-        let .Some(handle) = wb_fwd2(port_wave_abi.WAVE_OP_LOCAL_GLOBAL_ALLOC, 0u64, 0x0040u64, bytes) else {
+        let .Some(handle) = wb_fwd2(port_wave_abi.WAVE_OP_LOCAL_GLOBAL_ALLOC, 0u64, 0x0042u64, bytes) else {
             return .Unavailable
         }
         if handle == 0u64 { return .Failed }
-        let data = wb_fwd1(port_wave_abi.WAVE_OP_LOCAL_GLOBAL_LOCK, 0u64, handle) ?? handle
+        let saved = win32_rt_base.tls_get_last_error()
+        let data = wb_fwd1(port_wave_abi.WAVE_OP_LOCAL_GLOBAL_LOCK, 0u64, handle) ?? 0u64
+        if data == 0u64 {
+            let _ = wb_fwd1(port_wave_abi.WAVE_OP_LOCAL_GLOBAL_FREE, 0u64, handle)
+            win32_rt_base.tls_set_last_error(saved)
+            return .Failed
+        }
+        let _ = wb_fwd1(port_wave_abi.WAVE_OP_LOCAL_GLOBAL_LOCK, 1u64, handle)
+        win32_rt_base.tls_set_last_error(saved)
         .Handled { handle, data }
     }
     fn local_view_drop(handle: u64) {
         if handle != 0u64 {
-            let _ = wb_fwd1(port_wave_abi.WAVE_OP_LOCAL_GLOBAL_LOCK, 1u64, handle)
+            let saved = win32_rt_base.tls_get_last_error()
             let _ = wb_fwd1(port_wave_abi.WAVE_OP_LOCAL_GLOBAL_FREE, 0u64, handle)
+            win32_rt_base.tls_set_last_error(saved)
         }
     }
 

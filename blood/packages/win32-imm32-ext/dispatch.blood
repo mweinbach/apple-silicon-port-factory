@@ -53,7 +53,7 @@ priv fn dispatch_band_0(
         20u32 => .Some(i32_to_rax(ctf_imm_set_default_remote_keyboard_layout(a.u32(0u64), a.rdx)))
         21u32 => .Some(i32_to_rax(ctf_imm_tim_activate(mut st, a.rcx)))
         22u32 => .Some(get_keyboard_layout_cp(a.u16(0u64)).to_u64())
-        23u32 => .Some(i32_to_rax(imm_activate_layout(a.rcx)))
+        23u32 => .Some(i32_to_rax(imm_activate_layout(mut st, a.rcx)))
         24u32 => .Some(i32_to_rax(imm_configure_ime_a(mut st, a.rcx, a.rdx, a.u32(2u64), a.r9)))
         25u32 => .Some(i32_to_rax(imm_configure_ime_w(mut st, a.rcx, a.rdx, a.u32(2u64), a.r9)))
         26u32 => .Some(imm_create_imcc(mut st, a.u32(0u64)))
@@ -182,8 +182,40 @@ pub fn dispatch_by_id(
     }
 }
 
-/// Dispatch a synthetic VA relative to `(base, stride)` (or `SOFT_KBD_WNDPROC_VA`)
-/// using the active `Imm32ExtHost`.
+priv fn dispatch_core_bridge(
+    mut st: Imm32ExtState,
+    slot: u32,
+    a: Win64Args,
+) -> Option<u64> needs { port_guest_mem.GuestMemSys, Imm32ExtHost } {
+    match slot {
+        0u32 => .Some(imm_get_context_core(mut st, a.rcx))
+        1u32 => .Some(i32_to_rax(imm_release_context_core(mut st, a.rcx, a.rdx)))
+        2u32 => .Some(imm_create_context_core(mut st))
+        3u32 => .Some(i32_to_rax(imm_destroy_context_core(mut st, a.rcx)))
+        4u32 => .Some(imm_associate_context_core(mut st, a.rcx, a.rdx))
+        5u32 => .Some(i32_to_rax(imm_associate_context_ex_core(mut st, a.rcx, a.rdx, a.u32(2u64))))
+        6u32 => .Some(i32_to_rax(imm_get_open_status_core(st, a.rcx)))
+        7u32 => .Some(i32_to_rax(imm_set_open_status_core(mut st, a.rcx, a.i32(1u64))))
+        8u32 => .Some(i32_to_rax(imm_get_conversion_status_core(st, a.rcx, a.rdx, a.r8)))
+        9u32 => .Some(i32_to_rax(imm_set_conversion_status_core(mut st, a.rcx, a.u32(1u64), a.u32(2u64))))
+        10u32 => .Some(i32_to_rax(comp_get_core(mut st, a.rcx, a.u32(1u64), a.r8, a.u32(3u64), false)))
+        11u32 => .Some(i32_to_rax(comp_get_core(mut st, a.rcx, a.u32(1u64), a.r8, a.u32(3u64), true)))
+        12u32 => .Some(i32_to_rax(imm_set_composition_window_core(mut st, a.rcx, a.rdx)))
+        13u32 => .Some(i32_to_rax(imm_get_composition_window_core(st, a.rcx, a.rdx)))
+        14u32 => .Some(i32_to_rax(imm_set_candidate_window_core(mut st, a.rcx, a.rdx)))
+        15u32 => .Some(i32_to_rax(imm_notify_ime_core(mut st, a.rcx, a.u32(1u64), a.u32(2u64), a.u32(3u64))))
+        16u32 => .Some(default_ime_window_core(mut st, a.rcx))
+        17u32 => .Some(i32_to_rax(imm_disable_ime_core(mut st, a.u32(0u64))))
+        18u32 => .Some(i32_to_rax(imm_disable_text_frame_service_core(mut st, a.u32(0u64))))
+        19u32 => .Some(i32_to_rax(imm_is_ime_core(a.rcx)))
+        20u32 => .Some(imm_get_description_a_core(a.rcx, a.rdx, a.u32(2u64)).to_u64())
+        21u32 => .Some(imm_get_description_w_core(a.rcx, a.rdx, a.u32(2u64)).to_u64())
+        _ => .None
+    }
+}
+
+/// Dispatch a synthetic VA relative to `(base, stride)` (or internal slot `0x69`
+/// tokens) using the active `Imm32ExtHost`.
 pub fn dispatch_va_with_host(
     mut st: Imm32ExtState,
     base: u64,
@@ -194,6 +226,12 @@ pub fn dispatch_va_with_host(
     if st.destroyed { return .None }
     if va == SOFT_KBD_WNDPROC_VA {
         return .Some(i64_to_rax(soft_keyboard_wndproc(mut st, a.rcx, a.u32(1u64), a.r8, a.i64(3u64))))
+    }
+    if va == IME_WNDPROC_VA {
+        return .Some(i64_to_rax(wine_ime_wnd_proc(mut st, a.rcx, a.u32(1u64), a.r8, a.i64(3u64), WIN32_FALSE)))
+    }
+    if core_bridge_id_from_va(va) is .Some(slot) {
+        return dispatch_core_bridge(mut st, slot, a)
     }
     let .Some(id) = export_id_from_va(base, stride, va) else { return .None }
     dispatch_by_id_with_host(mut st, id, a)

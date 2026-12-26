@@ -311,7 +311,7 @@ priv fn uga_w25_on_window_created(
     if hwnd == 0u64 { return }
     let saved = win32_rt_base.tls_get_last_error()
     defer win32_rt_base.tls_set_last_error(saved)
-    let .Some(packed) = w25_call_u32(4u64, 0u64, 0u64, 0u64, 0u64, 0u64) else { return }
+    let .Some(packed) = w25_call_u32(4u64, hwnd, 0u64, 0u64, 0u64, 0u64) else { return }
     let dpi_ctx = packed & 0xFFFF_FFFFu64
     let layout = (packed >> 32u32) & 0xFFFF_FFFFu64
     if dpi_ctx != 0u64 {
@@ -662,8 +662,13 @@ priv fn uga_gdi_pre_dispatch(
     if id == W25_ID_GET_PROCESS_WINDOW_STATION {
         return w25_call_u32(19u64, 0u64, 0u64, 0u64, 0u64, 0u64)
     }
-    if id == win32_user_gdi_advapi.EXPORT_GET_SYSTEM_METRICS && rcx == 23u64 {
-        return w25_call_u32(21u64, 23u64, 0u64, 0u64, 0u64, 0u64)
+    if id == win32_user_gdi_advapi.EXPORT_GET_SYSTEM_METRICS && (rcx == 23u64 || rcx == 82u64) {
+        return w25_call_u32(21u64, rcx, 0u64, 0u64, 0u64, 0u64)
+    }
+    if id == win32_user_gdi_advapi.BOOT_EXPORT_BASE + 34u32 && rcx != 0u64 {
+        if w25_call_u32(23u64, rcx, 0u64, 0u64, 0u64, 0u64) is .Some(rv) && rv != 0u64 {
+            return .Some(rv - 1u64)
+        }
     }
     if (id == win32_user_gdi_advapi.EXPORT_SYSTEM_PARAMETERS_INFO_A || id == win32_user_gdi_advapi.EXPORT_SYSTEM_PARAMETERS_INFO_W)
         && (rcx & 0xFFFF_FFFFu64) == 0x0057u64

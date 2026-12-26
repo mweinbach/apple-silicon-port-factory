@@ -1170,6 +1170,25 @@ pub fn imm_set_open_status_core(
     WIN32_TRUE
 }
 
+/// `ImmGetConversionStatus` helper (not registered here).
+pub fn imm_get_conversion_status_core(
+    st: Imm32ExtState, himc: u64, conv_va: u64, sent_va: u64,
+) -> i32 needs { port_guest_mem.GuestMemSys, Imm32ExtHost } {
+    let .Some(ic) = read_input_snapshot(st, himc, false) else { return WIN32_FALSE }
+    if (conv_va != 0u64 && !is_accessible(conv_va, 4u64, true))
+        || (sent_va != 0u64 && !is_accessible(sent_va, 4u64, true))
+    {
+        return WIN32_FALSE
+    }
+    if conv_va != 0u64 && !guest_wr_u32(conv_va, ic_rd_u32(ic.view_of(), IC_OFF_CONVERSION)) {
+        return WIN32_FALSE
+    }
+    if sent_va != 0u64 && !guest_wr_u32(sent_va, ic_rd_u32(ic.view_of(), IC_OFF_SENTENCE)) {
+        return WIN32_FALSE
+    }
+    WIN32_TRUE
+}
+
 /// `ImmSetConversionStatus` helper (not registered here).
 pub fn imm_set_conversion_status_core(
     mut st: Imm32ExtState, himc: u64, conv: u32, sent: u32,
@@ -1209,6 +1228,20 @@ pub fn imm_set_composition_window_core(
     context_updated(mut st, himc, 0u32, 0x0Cu32)
     send_ime_notify(hwnd, 0x0Bu64, 0i64)
     WIN32_TRUE
+}
+
+/// `ImmGetCompositionWindow` helper (not registered here).
+pub fn imm_get_composition_window_core(
+    st: Imm32ExtState, himc: u64, form_va: u64,
+) -> i32 needs { port_guest_mem.GuestMemSys, Imm32ExtHost } {
+    if !is_accessible_nonnull(form_va, COMP_FORM_SIZE, true) { return WIN32_FALSE }
+    let .Some(ic) = read_input_snapshot(st, himc, false) else { return WIN32_FALSE }
+    if (ic_rd_u32(ic.view_of(), IC_OFF_INIT) & INIT_COMPFORM) == 0u32 { return WIN32_FALSE }
+    if guest_write_slice(form_va, ic.view_range(IC_OFF_COMP_FORM, IC_OFF_COMP_FORM + COMP_FORM_SIZE)) {
+        WIN32_TRUE
+    } else {
+        WIN32_FALSE
+    }
 }
 
 /// `ImmSetCandidateWindow` helper (not registered here).
@@ -1285,4 +1318,18 @@ pub fn imm_is_ime_core(hkl: u64) -> i32 needs { port_guest_mem.GuestMemSys, Imm3
         if !name.is_empty() { return WIN32_TRUE }
     }
     if protected_code_is_ime(hkl) { WIN32_TRUE } else { WIN32_FALSE }
+}
+
+/// `ImmGetDescriptionA` helper (not registered here).
+pub fn imm_get_description_a_core(
+    hkl: u64, buf_va: u64, len: u32,
+) -> u32 needs { port_guest_mem.GuestMemSys, Imm32ExtHost } {
+    layout_query(hkl, "Layout Text", buf_va, len, false)
+}
+
+/// `ImmGetDescriptionW` helper (not registered here).
+pub fn imm_get_description_w_core(
+    hkl: u64, buf_va: u64, len: u32,
+) -> u32 needs { port_guest_mem.GuestMemSys, Imm32ExtHost } {
+    layout_query(hkl, "Layout Text", buf_va, len, true)
 }

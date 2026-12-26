@@ -6063,7 +6063,14 @@ priv layer RunnerLoaderHooks(
                                 .Err(perr) => .Err(perr)
                                 .Ok(.None) => .Err(berr)
                                 .Ok(.Some((data, is_pspc))) => {
-                                    let mapped = map_guest_dll_with_static_hint(h, base_name, win_dir, data.view_of(), dirs.view_of())
+                                    let load_dir: str = if explicit_path {
+                                        let sep = 0u64
+                                        for i in 0u64..module_name.len() {
+                                            if module_name.byte(i) == 92u8 || module_name.byte(i) == 47u8 { sep = i }
+                                        }
+                                        if sep >= 2u64 && module_name.byte(1u64) == 58u8 { module_name[0u64..sep].clone() } else { win_dir.clone() }
+                                    } else { win_dir.clone() }
+                                    let mapped = map_guest_dll_with_static_hint(h, base_name, load_dir, data.view_of(), dirs.view_of())
                                     if mapped.is_ok() && is_pspc { pspc_verified = true }
                                     mapped
                                 }
@@ -6077,7 +6084,14 @@ priv layer RunnerLoaderHooks(
                     .Err(perr) => .Err(perr)
                     .Ok(.None) => .Err("not found")
                     .Ok(.Some((data, is_pspc))) => {
-                        let mapped = map_guest_dll_with_static_hint(h, base_name, win_dir, data.view_of(), dirs.view_of())
+                        let load_dir: str = if explicit_path {
+                            let sep = 0u64
+                            for i in 0u64..module_name.len() {
+                                if module_name.byte(i) == 92u8 || module_name.byte(i) == 47u8 { sep = i }
+                            }
+                            if sep >= 2u64 && module_name.byte(1u64) == 58u8 { module_name[0u64..sep].clone() } else { win_dir.clone() }
+                        } else { win_dir.clone() }
+                        let mapped = map_guest_dll_with_static_hint(h, base_name, load_dir, data.view_of(), dirs.view_of())
                         if mapped.is_ok() && is_pspc { pspc_verified = true }
                         mapped
                     }
@@ -6095,7 +6109,16 @@ priv layer RunnerLoaderHooks(
                 }
                 let had_disk_bytes = bytes_opt.is_some()
                 let mapped: Result<(u64, u32, str, str, bool), str> = match move bytes_opt {
-                    .Some(data) => map_guest_dll_with_static_hint(h, base_name, win_dir, data.view_of(), dirs.view_of())
+                    .Some(data) => {
+                        let load_dir: str = if explicit_path {
+                            let sep = 0u64
+                            for i in 0u64..module_name.len() {
+                                if module_name.byte(i) == 92u8 || module_name.byte(i) == 47u8 { sep = i }
+                            }
+                            if sep >= 2u64 && module_name.byte(1u64) == 58u8 { module_name[0u64..sep].clone() } else { win_dir.clone() }
+                        } else { win_dir.clone() }
+                        map_guest_dll_with_static_hint(h, base_name, load_dir, data.view_of(), dirs.view_of())
+                    }
                     .None => with_mapper(h) { mut slot =>
                         let .Some(m) = std.mem.take(mut slot) else { return .Err("mapper unavailable") }
                         let res: Result<(u64, u32, str, str, bool), str> = match builtin_fallback {
@@ -9016,6 +9039,7 @@ priv fn dispatch_uga_set_focus(
                 let _ = win32_user_gdi_advapi.GuestWndProc.call(new_vp, new_hwnd, win32_user_gdi_advapi.WM_SETFOCUS, prev, 0u64)
             }
         }
+        let _ = w25_call_u32(22u64, prev, new_hwnd, 0u64, 0u64, 0u64)
     }
     .Continue { rax: prev }
 }

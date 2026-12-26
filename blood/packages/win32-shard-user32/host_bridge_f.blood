@@ -18,7 +18,14 @@ priv layer WaveMsctfExtHost(
 
     // Guest memory probing & COM callback invocation (3)
     fn check_guest_range(addr: u64, len: u64, write: bool) -> Option<bool> {
-        .Some(wb_probe(addr, len, write, false))
+        if !wb_probe(addr, len, write, false) { return .Some(false) }
+        if write && len > 0u64 {
+            let saved = win32_rt_base.tls_get_last_error()
+            let hsz_opt = wb_heap_size(addr)
+            win32_rt_base.tls_set_last_error(saved)
+            if hsz_opt is .Some(hsz) && len > hsz { return .Some(false) }
+        }
+        .Some(true)
     }
     fn is_valid_callback(target: u64) -> bool { wb_is_valid_callback(target) }
     fn call_guest(target: u64, a0: u64, a1: u64, a2: u64, a3: u64) -> Option<u64> {
@@ -100,7 +107,10 @@ priv layer WaveMsctfExtHost(
     // Windowing, messaging, keyboard layouts, and TSF awareness (13)
     fn window_info(hwnd: u64) -> Option<win32_msctf_ext.HostWindowInfo> {
         let s = wb_win_snap(hwnd)?
-        let class_atom = wb_lo16(wb_call2(sh, "user32.dll", "GetClassLongPtrW", hwnd, wb_i32(-32i32)) ?? 0u64)
+        let class_atom = match wb_w2f_class_info(sh, hwnd) {
+            .Some(ci) => ci.atom
+            .None => 0u16
+        }
         .Some(win32_msctf_ext.HostWindowInfo {
             tid: s.tid
             generation: s.hwnd
@@ -187,7 +197,9 @@ priv layer WaveMsctfExtHost(
         defer wb_scratch_free(sc)
         wb_zero_mem(sc.0, 60u64)
         if !wb_nz(wb_fwd4(port_wave_abi.WAVE_OP_USER32_METRICS_SPI, 3u64, 0x001Fu64, 60u64, sc.0, 0u64)) {
-            return .None
+            if !wb_v2_user32_b_spi(sh, 0x001Fu32, 60u32, sc.0, false, 0u32) {
+                return .None
+            }
         }
         let out: [u8; 60] = [0u8; 60]
         for i in 0u64..60u64 { out[i] = port_guest_mem.GuestMemSys.rd_u8(sc.0 + i) }

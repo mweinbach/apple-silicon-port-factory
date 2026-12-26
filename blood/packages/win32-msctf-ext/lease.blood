@@ -673,6 +673,54 @@ priv fn msctf_tm_set_focus_u(this_va: u64, pdim_focus: u64) -> MsctfExtUnlockedR
     .Handled(res_hr(S_OK).rax)
 }
 
+/// Apply a TSF focus WinEvent for `(hwnd, focus_received)` without holding
+/// `MsctfExtState` across COM `AddRef`/`Release` or `OnSetFocus` sink callbacks.
+pub fn apply_tsf_focus_event_unlocked(hwnd: u64, focus_received: bool) needs {
+    port_guest_mem.GuestMemSys, MsctfExtHost, MsctfExtStateLease
+} {
+    let .Some(s) = MsctfExtStateLease.take() else { return }
+    if s.destroyed {
+        MsctfExtStateLease.put(move s)
+        return
+    }
+    let .Some(pair) = get_existing_thread_mgr_id(mut s) else {
+        MsctfExtStateLease.put(move s)
+        return
+    }
+    let tm_id = pair.0
+    let .Some(rec) = s.thread_mgrs.remove(tm_id) else {
+        MsctfExtStateLease.put(move s)
+        let _ = msctf_tm_com_release_u(tm_id)
+        return
+    }
+    if rec.activation_count == 0u32 {
+        s.thread_mgrs.insert(tm_id, move rec)
+        MsctfExtStateLease.put(move s)
+        let _ = msctf_tm_com_release_u(tm_id)
+        return
+    }
+    let target = if focus_received && hwnd != 0u64 { rec.hwnd_focus.lookup(hwnd) ?? 0u64 } else { 0u64 }
+    if rec.focus_dm == target {
+        s.thread_mgrs.insert(tm_id, move rec)
+        MsctfExtStateLease.put(move s)
+        let _ = msctf_tm_com_release_u(tm_id)
+        return
+    }
+    let prev = rec.focus_dm
+    rec.focus_dm = target
+    let sink_id = rec.sink_id
+    s.thread_mgrs.insert(tm_id, move rec)
+    if sink_id != 0u32 { sink_table_addref(mut s, sink_id) }
+    MsctfExtStateLease.put(move s)
+    if target != 0u64 {
+        msctf_com_add_ref_u(target)
+        msctf_com_add_ref_u(target)
+    }
+    msctf_notify_focus_sinks_u(sink_id, target, prev)
+    if sink_id != 0u32 { msctf_sink_table_release_u(sink_id) }
+    let _ = msctf_tm_com_release_u(tm_id)
+}
+
 priv fn msctf_marshal_wndproc_u(hwnd: u64, msg: u32, wparam: u64, lparam: u64) -> MsctfExtUnlockedResult needs {
     port_guest_mem.GuestMemSys, MsctfExtHost, MsctfExtStateLease
 } {
