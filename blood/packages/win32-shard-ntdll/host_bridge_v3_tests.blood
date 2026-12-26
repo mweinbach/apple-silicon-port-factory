@@ -1,0 +1,102 @@
+// SPDX-License-Identifier: MIT OR Apache-2.0
+/// Focused unit tests for Wave 2 (`W2-B`) clean-room bridge helpers in
+/// `win32_shard_ntdll` (FIPS 180-4 SHA-1 + LE rolling schedule writeback,
+/// RFC 1320 MD4, RFC 1321 MD5, CAPI `RSA2` private-blob validation, DER OID
+/// encoding, `pow_*` bare GUID formatting, and wide printf specifier rewrite).
+namespace win32_shard_ntdll
+
+test "sha1 md4 md5 single block compression vectors" {
+    // SHA-1("abc") padded big-endian 64-byte block
+    let sblk: [u8; 64] = [0u8; 64]
+    sblk[0u64] = 97u8
+    sblk[1u64] = 98u8
+    sblk[2u64] = 99u8
+    sblk[3u64] = 0x80u8
+    sblk[63u64] = 24u8
+    let siv: [u32; 5] = [0x6745_2301u32, 0xEFCD_AB89u32, 0x98BA_DCFEu32, 0x1032_5476u32, 0xC3D2_E1F0u32]
+    let sout = wh_v3_sha1_compress(siv, sblk)
+    assert(sout.state[0u64] == 0xA999_3E36u32)
+    assert(sout.state[1u64] == 0x4706_816Au32)
+    assert(sout.state[2u64] == 0xBA3E_2571u32)
+    assert(sout.state[3u64] == 0x7850_C26Cu32)
+    assert(sout.state[4u64] == 0x9CD0_D89Du32)
+    // Rolling 16-word schedule writeback in little-endian (`w[0]` and `w[15]`)
+    assert(sout.schedule[0u64] == 0x9Du8 && sout.schedule[1u64] == 0x5Cu8 && sout.schedule[2u64] == 0xD4u8 && sout.schedule[3u64] == 0x7Cu8)
+    assert(sout.schedule[60u64] == 0x79u8 && sout.schedule[61u64] == 0x08u8 && sout.schedule[62u64] == 0x2Eu8 && sout.schedule[63u64] == 0x82u8)
+
+    // MD4/MD5("abc") padded little-endian 64-byte block
+    let mblk: [u8; 64] = [0u8; 64]
+    mblk[0u64] = 97u8
+    mblk[1u64] = 98u8
+    mblk[2u64] = 99u8
+    mblk[3u64] = 0x80u8
+    mblk[56u64] = 24u8
+    let miv: [u32; 4] = [0x6745_2301u32, 0xEFCD_AB89u32, 0x98BA_DCFEu32, 0x1032_5476u32]
+    let md4 = wh_v3_md4_compress(miv, mblk)
+    assert(md4[0u64] == 0x7A01_48A4u32)
+    assert(md4[1u64] == 0x52D8_21AFu32)
+    assert(md4[2u64] == 0xE80A_C15Fu32)
+    assert(md4[3u64] == 0x9D72_A67Au32)
+    let md5 = wh_v3_md5_compress(miv, mblk)
+    assert(md5[0u64] == 0x9850_0190u32)
+    assert(md5[1u64] == 0xB04F_D23Cu32)
+    assert(md5[2u64] == 0x7D3F_96D6u32)
+    assert(md5[3u64] == 0x727F_E128u32)
+}
+
+test "capi rsa2 blob validation der oid encoding pow guid and wide fmt rewrite" {
+    // 1024-bit RSA2 private blob: 20 + 9 * 64 = 596 bytes
+    let blob = Vec.zeroed_u8(596u64)
+    blob[0u64] = 0x07u8
+    blob[1u64] = 0x02u8
+    blob[5u64] = 0xA4u8 // CALG_RSA_KEYX (0x0000_A400)
+    blob[8u64] = 0x52u8 // 'R'
+    blob[9u64] = 0x53u8 // 'S'
+    blob[10u64] = 0x41u8 // 'A'
+    blob[11u64] = 0x32u8 // '2'
+    blob[13u64] = 0x04u8 // bitlen = 1024
+    blob[16u64] = 0x01u8 // pubexp = 65537
+    blob[18u64] = 0x01u8
+    assert(wh_v3_validate_capi_rsa_private_blob(blob.view_of()))
+    blob[16u64] = 0x00u8 // even pubexp rejected
+    assert(!wh_v3_validate_capi_rsa_private_blob(blob.view_of()))
+    blob[16u64] = 0x01u8
+    blob.push(0u8) // wrong length rejected
+    assert(!wh_v3_validate_capi_rsa_private_blob(blob.view_of()))
+
+    // DER OID encoding for 2.5.29.37.0 (anyExtendedKeyUsage) -> [0x55, 0x1D, 0x25, 0x00]
+    let oid_s = std.bytes.of_str("2.5.29.37.0")
+    let .Some(oid_b) = wh_der_encode_oid_str(oid_s.view_of()) else { assert(false); return }
+    assert(oid_b.len() == 4u64 && oid_b[0u64] == 0x55u8 && oid_b[1u64] == 0x1Du8 && oid_b[2u64] == 0x25u8 && oid_b[3u64] == 0x00u8)
+    let bad_oid = std.bytes.of_str("1.40.1")
+    assert(wh_der_encode_oid_str(bad_oid.view_of()).is_none())
+
+    // Balanced scheme GUID formatting
+    let bal: [u8; 16] = [
+        0x22u8, 0x42u8, 0x1Bu8, 0x38u8, 0x94u8, 0xF6u8, 0xF0u8, 0x41u8,
+        0x96u8, 0x85u8, 0xFFu8, 0x5Bu8, 0xB2u8, 0x60u8, 0xDFu8, 0x2Eu8,
+    ]
+    assert(wh_v3_pow_fmt_guid(bal) == "381b4222-f694-41f0-9685-ff5bb260df2e")
+
+    // Wide printf format rewrite: "%s:%S:%c:%C:%ls:%d%%" -> "%ls:%hs:%lc:%hc:%ls:%d%%\0"
+    let wfmt = win32_rt_base.utf8_to_utf16_units("%s:%S:%c:%C:%ls:%d%%")
+    let .Some(rew) = wh_v3_rewrite_wide_fmt(wfmt.view_of()) else { assert(false); return }
+    let expect = "%ls:%hs:%lc:%hc:%ls:%d%%"
+    assert(rew.len() == expect.len() + 1u64 && rew[rew.len() - 1u64] == 0u8)
+    assert(std.text.from_utf8_lossy(rew.view_of()[0u64..expect.len()]) == expect)
+    let wn = win32_rt_base.utf8_to_utf16_units("%n")
+    assert(wh_v3_rewrite_wide_fmt(wn.view_of()).is_none())
+
+    // `_vsnwprintf_s` truncation/NUL plan (`ntdll!_vsnwprintf_s` / `RtlFormatMessage` parity)
+    let .Some(p1) = wh_v3_vsnwprintf_s_plan(4u64, 3u64, 7u64, false) else { assert(false); return }
+    assert(p1.0 == 3u64 && !p1.1 && p1.2 == -1i32)
+    let .Some(p2) = wh_v3_vsnwprintf_s_plan(4u64, 3u64, 3u64, false) else { assert(false); return }
+    assert(p2.0 == 3u64 && !p2.1 && p2.2 == 3i32)
+    let .Some(p3) = wh_v3_vsnwprintf_s_plan(4u64, 4u64, 4u64, false) else { assert(false); return }
+    assert(p3.0 == 0u64 && p3.1 && p3.2 == -1i32)
+    let .Some(p4) = wh_v3_vsnwprintf_s_plan(4u64, 3u64, 3u64, true) else { assert(false); return }
+    assert(p4.0 == 3u64 && !p4.1 && p4.2 == -1i32)
+    assert(wh_v3_vsnwprintf_s_plan(16u64, 15u64, 10u64, true).is_none())
+    let .Some(p5) = wh_v3_vsnwprintf_s_plan(1u64, 0u64, 3u64, false) else { assert(false); return }
+    assert(p5.0 == 0u64 && !p5.1 && p5.2 == -1i32)
+}

@@ -1,0 +1,356 @@
+// SPDX-License-Identifier: MIT OR Apache-2.0
+/// Wave 2 (`W2-B`) clean-room crypto, ASN.1 DER, PKCS#7, and certificate store
+/// `WaveHost` bridge helpers for `win32_crypt32_core`, `win32_crypt32_b`, and
+/// `win32_wintrust_ext`.
+///
+/// Reuses `wh_hash_shim`, `wh_rsa_verify_pkcs1`, `WAVE_OP_CERT_STORE_OP` (`0x0F07`
+/// subop 10 ECDSA verify), `WAVE_OP_CERT_CMS_VERIFY` (`0x0F08` subops 0/2), and
+/// direct `win32_crypt32` exports (zero reverse calls into `0x14` from `0x13`).
+namespace win32_shard_ntdll
+
+priv fn wh_der_read_tlv(buf: [u8], pos: u64) -> Option<(u8, u64, u64, u64)> {
+    if pos + 2u64 > buf.len() { return .None }
+    let tag = buf[pos]
+    let lb = buf[pos + 1u64]
+    let vs = pos + 2u64
+    let vlen: u64 = 0u64
+    if (lb & 0x80u8) == 0u8 {
+        vlen = lb.to_u64()
+    } else {
+        let nb = (lb & 0x7Fu8).to_u64()
+        if nb == 0u64 || nb > 4u64 || vs + nb > buf.len() { return .None }
+        for i in 0u64..nb {
+            vlen = (vlen << 8u32) | buf[vs + i].to_u64()
+        }
+        vs += nb
+    }
+    let .Some(ve) = wh_add64(vs, vlen) else { return .None }
+    if ve > buf.len() { return .None }
+    .Some((tag, vs, ve, ve))
+}
+
+priv fn wh_bytes_eq(a: [u8], b: [u8]) -> bool {
+    if a.len() != b.len() { return false }
+    for i in 0u64..a.len() {
+        if a[i] != b[i] { return false }
+    }
+    true
+}
+
+/// Map a DER OID value (no tag/length) to `(is_rsa, shim_and_c32_hash_alg)`.
+priv fn wh_der_sig_oid_info(oid: [u8]) -> Option<(bool, i32)> {
+    let rsa_prefix: [u8; 8] = [0x2Au8, 0x86u8, 0x48u8, 0x86u8, 0xF7u8, 0x0Du8, 0x01u8, 0x01u8]
+    if oid.len() == 9u64 && wh_bytes_eq(oid[0u64..8u64], rsa_prefix) {
+        return match oid[8u64] {
+            0x04u8 => .Some((true, 1i32)) // md5WithRSAEncryption
+            0x05u8 => .Some((true, 2i32)) // sha1WithRSAEncryption
+            0x0Bu8 => .Some((true, 3i32)) // sha256WithRSAEncryption
+            0x0Cu8 => .Some((true, 4i32)) // sha384WithRSAEncryption
+            0x0Du8 => .Some((true, 5i32)) // sha512WithRSAEncryption
+            _ => .None
+        }
+    }
+    let ecdsa_sha1: [u8; 7] = [0x2Au8, 0x86u8, 0x48u8, 0xCEu8, 0x3Du8, 0x04u8, 0x01u8]
+    if wh_bytes_eq(oid, ecdsa_sha1) { return .Some((false, 2i32)) }
+    let ecdsa_prefix: [u8; 7] = [0x2Au8, 0x86u8, 0x48u8, 0xCEu8, 0x3Du8, 0x04u8, 0x03u8]
+    if oid.len() == 8u64 && wh_bytes_eq(oid[0u64..7u64], ecdsa_prefix) {
+        return match oid[7u64] {
+            0x02u8 => .Some((false, 3i32)) // ecdsa-with-SHA256
+            0x03u8 => .Some((false, 4i32)) // ecdsa-with-SHA384
+            0x04u8 => .Some((false, 5i32)) // ecdsa-with-SHA512
+            _ => .None
+        }
+    }
+    .None
+}
+
+priv fn wh_der_parse_rsa_pub_bits(bits: [u8]) -> Option<(Vec<u8>, Vec<u8>)> {
+    let (stag, svs, sve, _) = wh_der_read_tlv(bits, 0u64)?
+    if stag != 0x30u8 { return .None }
+    let (mtag, mvs, mve, mp) = wh_der_read_tlv(bits, svs)?
+    let (etag, evs, eve, ep) = wh_der_read_tlv(bits, mp)?
+    if mtag != 0x02u8 || etag != 0x02u8 || ep != sve { return .None }
+    let ms = mvs
+    while ms + 1u64 < mve && bits[ms] == 0u8 { ms += 1u64 }
+    let es = evs
+    while es + 1u64 < eve && bits[es] == 0u8 { es += 1u64 }
+    .Some((wh_copy_slice(bits, ms, mve), wh_copy_slice(bits, es, eve)))
+}
+
+priv fn wh_der_extract_cert_spki_rsa(cert_der: [u8]) -> Option<(Vec<u8>, Vec<u8>)> {
+    let (ctag, cvs, cve, _) = wh_der_read_tlv(cert_der, 0u64)?
+    if ctag != 0x30u8 || cve != cert_der.len() { return .None }
+    let (ttag, tvs, tve, _) = wh_der_read_tlv(cert_der, cvs)?
+    if ttag != 0x30u8 { return .None }
+    let cur = tvs
+    let (ftag, _, _, fnext) = wh_der_read_tlv(cert_der, cur)?
+    if ftag == 0xA0u8 { cur = fnext } // optional [0] EXPLICIT version
+    // Skip serial, signature, issuer, validity, subject (5 elements)
+    for _ in 0u64..5u64 {
+        let (_, _, _, nxt) = wh_der_read_tlv(cert_der, cur)?
+        if nxt > tve { return .None }
+        cur = nxt
+    }
+    let (ktag, kvs, kve, _) = wh_der_read_tlv(cert_der, cur)?
+    if ktag != 0x30u8 || kve > tve { return .None }
+    let (_, _, _, anext) = wh_der_read_tlv(cert_der, kvs)? // algorithm
+    let (btag, bvs, bve, _) = wh_der_read_tlv(cert_der, anext)? // subjectPublicKey BIT STRING
+    if btag != 0x03u8 || bve <= bvs + 1u64 || cert_der[bvs] != 0u8 { return .None }
+    wh_der_parse_rsa_pub_bits(cert_der[(bvs + 1u64)..bve])
+}
+
+priv fn wh_v3_verify_signature(
+    req: win32_crypt32_core.VerifySigRequest,
+) -> Result<(), u32> needs { port_guest_mem.GuestMemSys, port_wave_abi.WaveHostSys } {
+    let sig_inner = req.sig_alg_inner.view_of()
+    let .Some((otag, ovs, ove, _)) = wh_der_read_tlv(sig_inner, 0u64) else {
+        return .Err(WH_CRYPT_E_UNKNOWN_ALGO)
+    }
+    if otag != 0x06u8 { return .Err(WH_CRYPT_E_UNKNOWN_ALGO) }
+    let .Some((is_rsa, alg)) = wh_der_sig_oid_info(sig_inner[ovs..ove]) else {
+        return .Err(WH_CRYPT_E_UNKNOWN_ALGO)
+    }
+    if !is_rsa { return .Err(WH_CRYPT_E_UNKNOWN_ALGO) }
+    let .Some((modulus, exponent)) = wh_der_parse_rsa_pub_bits(req.spki_key_bits.view_of()) else {
+        return .Err(WH_ERR_INVALID_DATA)
+    }
+    let .Some(dig) = wh_hash_shim(alg, req.tbs_raw.view_of()) else {
+        return .Err(WH_CRYPT_E_UNKNOWN_ALGO)
+    }
+    match wh_rsa_verify_pkcs1(alg, modulus.view_of(), exponent.view_of(), dig.view_of(), req.signature.view_of()) {
+        .Some(true) => .Ok(())
+        .Some(false) => .Err(WH_NTE_BAD_SIGNATURE)
+        .None => .Err(WH_CRYPT_E_UNKNOWN_ALGO)
+    }
+}
+
+priv fn wh_v3_verify_cert_der(
+    subj_der: [u8],
+    issuer_der: [u8],
+) -> Option<bool> needs { port_guest_mem.GuestMemSys, port_wave_abi.WaveHostSys } {
+    let (stag, svs, sve, _) = wh_der_read_tlv(subj_der, 0u64)?
+    if stag != 0x30u8 || sve != subj_der.len() { return .None }
+    let (ttag, _, _, tnext) = wh_der_read_tlv(subj_der, svs)?
+    if ttag != 0x30u8 { return .None }
+    let tbs_raw = subj_der[svs..tnext]
+    let (atag, avs, ave, anext) = wh_der_read_tlv(subj_der, tnext)?
+    if atag != 0x30u8 || ave > sve { return .None }
+    let (otag, ovs, ove, _) = wh_der_read_tlv(subj_der, avs)?
+    if otag != 0x06u8 || ove > ave { return .None }
+    let (is_rsa, alg) = wh_der_sig_oid_info(subj_der[ovs..ove])?
+    let (btag, bvs, bve, bnext) = wh_der_read_tlv(subj_der, anext)?
+    if btag != 0x03u8 || bve <= bvs + 1u64 || subj_der[bvs] != 0u8 || bnext != sve { return .None }
+    let sig = subj_der[(bvs + 1u64)..bve]
+    let dig = wh_hash_shim(alg, tbs_raw)?
+    if is_rsa {
+        let (modulus, exponent) = wh_der_extract_cert_spki_rsa(issuer_der)?
+        return wh_rsa_verify_pkcs1(alg, modulus.view_of(), exponent.view_of(), dig.view_of(), sig)
+    }
+    let pb = std.bytes.Bytes.with_capacity(8u64 + issuer_der.len() + dig.len() + sig.len())
+    pb.push_u32_le(issuer_der.len().to_u32())
+    pb.push_bytes(issuer_der)
+    pb.push_u32_le(dig.len().to_u32())
+    pb.push_bytes(dig.view_of())
+    pb.push_bytes(sig)
+    let pv = std.bytes.Bytes.into_vec(move pb)
+    let req = port_wave_abi.WaveHostReq.for_op(port_wave_abi.WAVE_OP_CERT_STORE_OP)
+    req.subop = 10u64
+    req.a0 = alg.cast_unsigned().to_u64()
+    let rep = port_wave_abi.WaveHostRep.zero()
+    let empty: [u8; 0] = []
+    if port_wave_abi.host_call_bufs(mut req, mut rep, pv.view_of(), mut empty) == port_wave_abi.WAVE_HOST_OK {
+        .Some(rep.r0 != 0u64)
+    } else {
+        .None
+    }
+}
+
+priv fn wh_v3_validate_capi_rsa_private_blob(blob: [u8]) -> bool {
+    if blob.len() < 20u64 { return false }
+    if blob[0u64] != 0x07u8 || blob[1u64] != 0x02u8 || blob[2u64] != 0u8 || blob[3u64] != 0u8 {
+        return false
+    }
+    let ai_alg = wh_rd_u32_le(blob, 4u64) ?? 0u32
+    if ai_alg != 0x0000_2400u32 && ai_alg != 0x0000_A400u32 { return false }
+    let magic = wh_rd_u32_le(blob, 8u64) ?? 0u32
+    if magic != 0x3241_5352u32 { return false } // "RSA2"
+    let bitlen = (wh_rd_u32_le(blob, 12u64) ?? 0u32).to_u64()
+    let pubexp = wh_rd_u32_le(blob, 16u64) ?? 0u32
+    if bitlen < 512u64 || bitlen > 16384u64 || (bitlen & 15u64) != 0u64 { return false }
+    if pubexp < 3u32 || (pubexp & 1u32) == 0u32 { return false }
+    blob.len() == 20u64 + 9u64 * (bitlen / 16u64)
+}
+
+priv fn wh_der_push_base128(mut b: std.bytes.Bytes, val_in: u64) {
+    let tmp: [u8; 10] = [0u8; 10]
+    let n: u64 = 0u64
+    let v = val_in
+    while true {
+        tmp[n] = (v & 0x7Fu64).to_u8()
+        n += 1u64
+        v >>= 7u32
+        if v == 0u64 || n >= 10u64 { break }
+    }
+    let i = n
+    while i > 0u64 {
+        i -= 1u64
+        let byte = tmp[i] | (if i > 0u64 { 0x80u8 } else { 0u8 })
+        b.push_byte(byte)
+    }
+}
+
+priv fn wh_der_encode_oid_str(s: [u8]) -> Option<Vec<u8>> {
+    if s.is_empty() { return .None }
+    let arcs: Vec<u64> = []
+    let cur: u64 = 0u64
+    let has_dig = false
+    for i in 0u64..s.len() {
+        let c = s[i]
+        if c == 46u8 { // '.'
+            if !has_dig { return .None }
+            arcs.push(cur)
+            cur = 0u64
+            has_dig = false
+        } else if c >= 48u8 && c <= 57u8 {
+            if cur > 0x0FFF_FFFF_FFFF_FFFFu64 { return .None }
+            cur = cur * 10u64 + (c - 48u8).to_u64()
+            has_dig = true
+        } else {
+            return .None
+        }
+    }
+    if !has_dig { return .None }
+    arcs.push(cur)
+    if arcs.len() < 2u64 || arcs[0u64] > 2u64 { return .None }
+    if arcs[0u64] < 2u64 && arcs[1u64] >= 40u64 { return .None }
+    let b = std.bytes.Bytes.new()
+    wh_der_push_base128(mut b, arcs[0u64] * 40u64 + arcs[1u64])
+    for i in 2u64..arcs.len() { wh_der_push_base128(mut b, arcs[i]) }
+    .Some(std.bytes.Bytes.into_vec(move b))
+}
+
+priv fn wh_v3_read_cstr_bounded(va: u64, max_len: u64) -> Option<Vec<u8>> needs { port_guest_mem.GuestMemSys } {
+    if va < WH_MIN_USER_VA { return .None }
+    let out: Vec<u8> = []
+    for i in 0u64..max_len {
+        let .Ok(b) = try port_guest_mem.probe_ld8(va + i) else { return .None }
+        if b == 0u8 { return .Some(move out) }
+        out.push(b)
+    }
+    .None
+}
+
+priv fn wh_v3_cert_eku_property_oids(cert_ctx: u64) -> Option<Vec<Vec<u8>>> needs { port_guest_mem.GuestMemSys, port_wave_abi.WaveHostSys } {
+    if cert_ctx < WH_MIN_USER_VA { return .None }
+    let .Some(sc) = wh_scratch_alloc(16u64) else { return .None }
+    defer wh_scratch_free(sc)
+    port_guest_mem.GuestMemSys.wr_u32(sc.0, 0u32)
+    let q0: [u64; 4] = [cert_ctx, 0x4u64, 0u64, sc.0] // CERT_FIND_PROP_ONLY_ENHKEY_USAGE_FLAG
+    let (ok0, err0) = wh_call_ext_bool(WH_SLOT_CRYPT32_CORE, "crypt32.dll", "CertGetEnhancedKeyUsage", q0, WH_CRYPT_E_NOT_FOUND)
+    if !ok0 && err0 != WH_ERR_MORE_DATA && err0 != WH_ERR_INSUFFICIENT_BUFFER { return .None }
+    let need = port_guest_mem.GuestMemSys.rd_u32(sc.0).to_u64()
+    if need < 16u64 || need > 65536u64 { return .None }
+    let .Some(buf) = wh_scratch_alloc(need) else { return .None }
+    defer wh_scratch_free(buf)
+    port_guest_mem.GuestMemSys.wr_u32(sc.0, need.to_u32())
+    let q1: [u64; 4] = [cert_ctx, 0x4u64, buf.0, sc.0]
+    let (ok1, _) = wh_call_ext_bool(WH_SLOT_CRYPT32_CORE, "crypt32.dll", "CertGetEnhancedKeyUsage", q1, WH_CRYPT_E_NOT_FOUND)
+    if !ok1 { return .None }
+    let cnt = port_guest_mem.GuestMemSys.rd_u32(buf.0).to_u64()
+    let arr_va = port_guest_mem.GuestMemSys.rd_u64(buf.0 + 8u64)
+    if cnt > 256u64 || (cnt > 0u64 && arr_va < WH_MIN_USER_VA) { return .None }
+    let out: Vec<Vec<u8>> = []
+    for i in 0u64..cnt {
+        let .Ok(p) = try port_guest_mem.probe_ld64(arr_va + i * 8u64) else { continue }
+        if wh_v3_read_cstr_bounded(p, 128u64) is .Some(cs) {
+            if wh_der_encode_oid_str(cs.view_of()) is .Some(enc) { out.push(move enc) }
+        }
+    }
+    .Some(move out)
+}
+
+priv fn wh_v3_open_pkcs7_store(
+    encoding: u32,
+    provider: u64,
+    flags: u32,
+    input: u64,
+    len: u32,
+) -> Result<u64, u32> needs { port_guest_mem.GuestMemSys, port_wave_abi.WaveHostSys } {
+    let .Some(der) = wh_read_safe(input, len.to_u64()) else { return .Err(WH_ERR_NOACCESS) }
+    let ireq = port_wave_abi.WaveHostReq.for_op(port_wave_abi.WAVE_OP_CERT_CMS_VERIFY)
+    ireq.subop = 0u64
+    let irep = port_wave_abi.WaveHostRep.zero()
+    let empty: [u8; 0] = []
+    if port_wave_abi.host_call_bufs(mut ireq, mut irep, der.view_of(), mut empty) != port_wave_abi.WAVE_HOST_OK {
+        return .Err(0x8009_100Au32)
+    }
+    let n_certs = std.num.min(irep.r1, 512u64)
+    let oa: [u64; 5] = [2u64, encoding.to_u64(), provider, flags.to_u64(), 0u64] // CERT_STORE_PROV_MEMORY
+    let .Some(store) = wh_call_fwd(port_wave_abi.WAVE_OP_CERT_STORE_OP, 0u64, oa) else {
+        return .Err(WH_ERR_NOT_SUPPORTED)
+    }
+    if store == 0u64 { return .Err(wh_last_err_or(WH_ERR_NOT_ENOUGH_MEMORY)) }
+    let cert_enc = if (encoding & 0xFFFFu32) != 0u32 { encoding & 0xFFFFu32 } else { 1u32 }
+    for i in 0u64..n_certs {
+        let (rc, _rep, cder) = wh_call_bufs_auto(
+            port_wave_abi.WAVE_OP_CERT_CMS_VERIFY, 2u64, 0u16, i, 0u64, 0u64, der.view_of(), 2048u64,
+        )
+        if rc != port_wave_abi.WAVE_HOST_OK || cder.is_empty() { continue }
+        if wh_scratch_alloc(cder.len()) is .Some(sc) {
+            if wh_stage_bytes(sc.0, cder.view_of()) {
+                let aa: [u64; 6] = [store, cert_enc.to_u64(), sc.0, cder.len(), 3u64, 0u64] // CERT_STORE_ADD_REPLACE_EXISTING
+                let _ = wh_call_fwd(port_wave_abi.WAVE_OP_CERT_STORE_OP, 5u64, aa)
+            }
+            wh_scratch_free(sc)
+        }
+    }
+    .Ok(store)
+}
+
+priv fn wh_v3_chain_element_certs_der(chain_h: u64) -> Option<Vec<Vec<u8>>> needs { port_guest_mem.GuestMemSys, port_wave_abi.WaveHostSys } {
+    if chain_h < WH_MIN_USER_VA { return .None }
+    let cb = (try port_guest_mem.probe_ld32(chain_h)).ok()?
+    if cb < 24u32 { return .None }
+    let c_chain = (try port_guest_mem.probe_ld32(chain_h + 12u64)).ok()?.to_u64()
+    let rgp_chain = (try port_guest_mem.probe_ld64(chain_h + 16u64)).ok()?
+    if c_chain == 0u64 || c_chain > 64u64 || rgp_chain < WH_MIN_USER_VA { return .None }
+    let simple = (try port_guest_mem.probe_ld64(rgp_chain)).ok()?
+    if simple < WH_MIN_USER_VA { return .None }
+    let scb = (try port_guest_mem.probe_ld32(simple)).ok()?
+    if scb < 24u32 { return .None }
+    let c_elem = (try port_guest_mem.probe_ld32(simple + 12u64)).ok()?.to_u64()
+    let rgp_elem = (try port_guest_mem.probe_ld64(simple + 16u64)).ok()?
+    if c_elem > 64u64 || (c_elem > 0u64 && rgp_elem < WH_MIN_USER_VA) { return .None }
+    let out: Vec<Vec<u8>> = []
+    for i in 0u64..c_elem {
+        let .Ok(elem) = try port_guest_mem.probe_ld64(rgp_elem + i * 8u64) else { break }
+        if elem < WH_MIN_USER_VA { break }
+        let .Ok(ctx) = try port_guest_mem.probe_ld64(elem + 8u64) else { break }
+        if ctx < WH_MIN_USER_VA { break }
+        let .Ok(pb) = try port_guest_mem.probe_ld64(ctx + 8u64) else { break }
+        let .Ok(clen) = try port_guest_mem.probe_ld32(ctx + 16u64) else { break }
+        let n = clen.to_u64()
+        if pb >= WH_MIN_USER_VA && n > 0u64 && n <= 1_048_576u64 {
+            if wh_read_safe(pb, n) is .Some(der) { out.push(move der) }
+        }
+    }
+    .Some(move out)
+}
+
+priv fn wh_v3_cert_copy_store_with_props(
+    src_store: u64,
+    dst_store: u64,
+) needs { port_guest_mem.GuestMemSys, port_wave_abi.WaveHostSys } {
+    if src_store == 0u64 || dst_store == 0u64 { return }
+    let prev: u64 = 0u64
+    let guard: u64 = 0u64
+    while guard < 1024u64 {
+        let ea: [u64; 2] = [src_store, prev]
+        let cur = wh_call_ext_safe(WH_SLOT_WINTRUST_EXT, "crypt32.dll", "CertEnumCertificatesInStore", ea) ?? 0u64
+        if cur == 0u64 { break }
+        prev = cur
+        guard += 1u64
+        let aa: [u64; 4] = [dst_store, cur, 3u64, 0u64] // CERT_STORE_ADD_REPLACE_EXISTING
+        let _ = wh_call_ext_safe(WH_SLOT_WINTRUST_EXT, "crypt32.dll", "CertAddCertificateContextToStore", aa)
+    }
+}

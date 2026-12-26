@@ -513,29 +513,29 @@ pub fn crypt_create_async_handle(
     WIN32_TRUE
 }
 
-pub fn crypt_set_async_param(
+priv fn crypt_set_async_param_prepare(
     mut state: Crypt32BState,
     handle: u64,
     id_va: u64,
     value: u64,
     free_fn: u64,
-) -> i32 needs { port_guest_mem.GuestMemSys, Crypt32BHost } {
-    if !state.async_bags.contains(handle) { return crypt_error(ERROR_INVALID_HANDLE) }
+) -> Result<Option<(AsyncParam, bool)>, i32> needs { port_guest_mem.GuestMemSys, Crypt32BHost } {
+    if !state.async_bags.contains(handle) { return .Err(crypt_error(ERROR_INVALID_HANDLE)) }
     if free_fn != 0u64 && !Crypt32BHost.is_valid_callback(free_fn) {
-        return crypt_error(ERROR_INVALID_PARAMETER)
+        return .Err(crypt_error(ERROR_INVALID_PARAMETER))
     }
     let (ok_id, is_res, res_id, oid_bytes) = read_async_param_id(id_va)
-    if !ok_id { return crypt_error(ERROR_INVALID_PARAMETER) }
+    if !ok_id { return .Err(crypt_error(ERROR_INVALID_PARAMETER)) }
     let oid_va = if !is_res && free_fn != 0u64 {
         let va = heap_alloc_bytes(mut state, oid_bytes.view_of())
-        if va == 0u64 { return crypt_error(ERROR_NOT_ENOUGH_MEMORY) }
+        if va == 0u64 { return .Err(crypt_error(ERROR_NOT_ENOUGH_MEMORY)) }
         va
     } else {
         0u64
     }
     let .Some(bag) = state.async_bags.remove(handle) else {
         if oid_va != 0u64 { heap_free_ptr(mut state, oid_va) }
-        return crypt_error(ERROR_INVALID_HANDLE)
+        return .Err(crypt_error(ERROR_INVALID_HANDLE))
     }
     let prev: Option<AsyncParam> = .None
     let pos = std.u64.MAX
@@ -554,11 +554,30 @@ pub fn crypt_set_async_param(
         bag.params.push(move entry)
     }
     state.async_bags.insert(handle, move bag)
-    if prev is .Some(old) {
-        let old_val = old.value
-        release_async_param(mut state, old, old_val != value)
+    match prev {
+        .Some(old) => {
+            let old_val = old.value
+            .Ok(.Some((move old, old_val != value)))
+        }
+        .None => .Ok(.None)
     }
-    WIN32_TRUE
+}
+
+pub fn crypt_set_async_param(
+    mut state: Crypt32BState,
+    handle: u64,
+    id_va: u64,
+    value: u64,
+    free_fn: u64,
+) -> i32 needs { port_guest_mem.GuestMemSys, Crypt32BHost } {
+    match crypt_set_async_param_prepare(mut state, handle, id_va, value, free_fn) {
+        .Err(rc) => rc
+        .Ok(.Some((old, invoke))) => {
+            release_async_param(mut state, old, invoke)
+            WIN32_TRUE
+        }
+        .Ok(.None) => WIN32_TRUE
+    }
 }
 
 pub fn crypt_get_async_param(

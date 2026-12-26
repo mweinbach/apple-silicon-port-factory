@@ -1,0 +1,234 @@
+// SPDX-License-Identifier: MIT OR Apache-2.0
+// Unit tests for `NtdllCoreStateLease` and `try_dispatch_unlocked`.
+namespace win32_ntdll_core
+
+priv fn core_release_cell(move cell: std.sync.Shared<std.sync.Mutex<Option<NtdllCoreState>>>) {
+    std.sync.Shared.release_mutex(move cell)
+}
+
+priv layer CoreTestLease(
+    move cell: std.sync.Shared<std.sync.Mutex<Option<NtdllCoreState>>>,
+): NtdllCoreStateLease needs { port_guest_mem.GuestMemSys } {
+    defer core_release_cell(move cell)
+    fn take() -> Option<NtdllCoreState> {
+        std.sync.Shared.with_mutex(cell) { mut slot => std.mem.take(mut slot) }
+    }
+    fn put(move st: NtdllCoreState) {
+        std.sync.Shared.with_mutex(cell) { mut slot => slot = .Some(move st) }
+    }
+}
+
+priv layer CoreLeaseHost: NtdllCoreHost needs { port_guest_mem.GuestMemSys, NtdllCoreStateLease } {
+    fn is_accessible(a: u64, l: u64, _w: bool) -> bool {
+        l == 0u64 || (a >= 0x10000u64 && checked_add64(a, l).is_some())
+    }
+    fn is_valid_guest_callback(addr: u64) -> bool { addr == 0x2000_0001u64 || addr == 0x2000_0002u64 }
+    fn is_guest_code_frame(_pc: u64) -> bool { false }
+    fn protect_output_accessible(_oa: u64, _ol: u64, _ra: u64, _rl: u64, _p: u32) -> bool { false }
+
+    fn has_guest_dispatcher() -> bool { false }
+    fn call_guest4(target: u64, rcx: u64, rdx: u64, _r8: u64, _r9: u64) -> u64 fails { HostError } {
+        if target == 0x2000_0001u64 && rcx == 0x10000u64 && rdx == 0x1000u64 {
+            let .Some(st) = NtdllCoreStateLease.take() else { fail .Unavailable }
+            let removed = rtl_deregister_secure_memory_cache_callback(mut st, target)
+            NtdllCoreStateLease.put(move st)
+            win32_rt_base.tls_set_last_error(999u32)
+            return removed.to_u64()
+        }
+        0u64
+    }
+
+    fn current_pid() -> u32 { 0u32 }
+    fn current_tid() -> u32 { 0u32 }
+    fn num_cpus() -> u32 { 1u32 }
+    fn now_filetime() -> u64 { 0u64 }
+    fn qpc_counter() -> Option<i64> { .None }
+    fn qpc_frequency() -> Option<i64> { .None }
+    fn processor_feature(_f: u32) -> bool { false }
+    fn verify_version_info(_v: u64, _tm: u32, _cm: u64) -> (bool, u32) { (false, 160u32) }
+    fn is_shutting_down() -> bool { false }
+    fn user_default_lcid() -> u32 { 0x0409u32 }
+    fn system_default_lcid() -> u32 { 0x0409u32 }
+    fn user_default_ui_lang() -> u16 { 0x0409u16 }
+    fn idle_processor_cycles() -> Option<Vec<u64>> { .None }
+    fn build_lpi_ex(_rel: u32) -> Option<Vec<u8>> { .None }
+    fn build_cpu_set_info(_p: u64, _o: u64, _l: u32) -> (bool, u32) { (false, 0u32) }
+    fn is_known_handle(_h: u64) -> bool { false }
+    fn is_child_process_handle(_h: u64) -> bool { false }
+    fn is_self_process_handle(h: u64) -> bool { h == win32_abi_core.CURRENT_PROCESS_HANDLE }
+    fn handle_type_is_event(_h: u64) -> bool { false }
+    fn handle_type_is_thread(h: u64) -> bool { h == win32_abi_core.CURRENT_THREAD_HANDLE }
+    fn thread_tid_from_handle(_h: u64) -> Option<u32> { .None }
+    fn compare_objects(_a: u64, _b: u64) -> i32 { STATUS_INVALID_HANDLE }
+    fn close_handle(_h: u64) -> i32 { STATUS_INVALID_HANDLE }
+    fn set_handle_inherit(_h: u64, _i: bool) -> bool { false }
+    fn is_current_guest_worker() -> bool { false }
+    fn exit_current_thread(_c: u32) {}
+    fn open_thread_by_tid(_t: u32, _i: bool) -> Option<u64> { .None }
+    fn create_thread(_s: u64, _st: u64, _p: u64, _su: bool) -> Option<u64> { .None }
+    fn next_thread_handle_out(_c: u64) -> (i32, u64) { (STATUS_NO_MORE_ENTRIES, 0u64) }
+    fn run_user_thread_start(_st: u64, _p: u64) {}
+    fn query_thread_teb_base(_h: u64) -> u64 { 0u64 }
+    fn query_thread_wow64_context(_h: u64, _c: u64, _s: u32) -> i32 { STATUS_NOT_IMPLEMENTED }
+    fn query_process_wow64_peb32(_p: u64) -> (i32, u64) { (STATUS_INVALID_HANDLE, 0u64) }
+    fn wait_debug_event_ms(_h: u64, _a: bool, _ht: bool, _t: i64) -> i32 { STATUS_TIMEOUT }
+    fn wait_multiple_objects(_hs: [u64], _wt: u32, _a: bool, _t: u64) -> i32 { STATUS_NOT_IMPLEMENTED }
+    fn has_pending_apc() -> bool { false }
+    fn run_pending_apcs() {}
+
+    fn check_vm_process(p: u64) -> i32 {
+        if p == win32_abi_core.CURRENT_PROCESS_HANDLE { STATUS_SUCCESS } else { STATUS_INVALID_HANDLE }
+    }
+    fn vm_alloc_extended(_p: u64, _b: u64, _s: u64, _at: u32, _pp: u32, _ep: u64, _ec: u32) -> VmRangeResult { unavailable_vm_range() }
+    fn vm_lock_unlock(_b: u64, _s: u64, _f: u32, _l: bool) -> VmRangeResult { unavailable_vm_range() }
+    fn vm_flush(_b: u64, _s: u64) -> VmRangeResult { unavailable_vm_range() }
+    fn vm_prefetch(_p: u64, _c: u64, _e: u64, _f: u32) -> i32 { STATUS_NOT_IMPLEMENTED }
+    fn vm_reserve_or_commit(_a: u64, _s: u64, _c: bool) -> Option<u64> { .None }
+    fn vm_release(_a: u64) -> bool { false }
+    fn flush_instruction_cache(_p: u64, _b: u64, _l: u64) {}
+    fn flush_process_write_buffers() -> bool { false }
+    fn registered_view_pair(_f: u64, _s: u64) -> (MappedViewInfo, MappedViewInfo) { (empty_view(), empty_view()) }
+    fn mapped_image_identity(_b: u64) -> Option<ViewIdentity> { .None }
+    fn mapped_file_identity(_b: u64) -> Option<ViewIdentity> { .None }
+    fn passive_read_snapshot(_p: u64, _b: u64, _buf: u64, _s: u64, _o: u64) -> Option<i32> { .None }
+    fn passive_query_section(_h: u64, _c: u32, _buf: u64, _l: u64, _o: u64) -> Option<i32> { .None }
+    fn open_named_section(_n: str, _a: u32, _i: bool) -> (i32, u64) { (STATUS_OBJECT_NAME_NOT_FOUND, 0u64) }
+    fn query_section_info(_h: u64) -> Option<SectionInfo> { .None }
+
+    fn resolve_root_dir_path(_h: u64) -> Option<(str, bool)> { .None }
+    fn query_file_attributes(_p: str) -> Result<FileAttrInfo, u32> { .Err(2u32) }
+    fn query_file_stamp(_h: u64) -> Result<FileStamp, i32> { .Err(STATUS_INVALID_HANDLE) }
+    fn iocp_dequeue(_h: u64, _ht: bool, _t: i64) -> IocpPacket {
+        IocpPacket { status: STATUS_INVALID_HANDLE, key: 0u64, apc_context: 0u64, internal_status: 0u64, bytes: 0u64 }
+    }
+    fn device_io_control(_h: u64, _io: u32, _ib: u64, _il: u32, _ob: u64, _ol: u32) -> DevIoResult {
+        DevIoResult { ok: false, win32_err: 6u32, returned: 0u32 }
+    }
+    fn event_reset(_h: u64) -> bool { false }
+    fn event_set(_h: u64) -> bool { false }
+    fn query_object_info(_h: u64) -> Option<ObjectQueryInfo> { .None }
+    fn cancel_io_file(_h: u64, _ht: bool, _t: u64, _c: bool) -> i32 { STATUS_INVALID_HANDLE }
+    fn cancel_sync_io(_t: u32, _ht: bool, _tag: u64) -> bool { false }
+    fn notify_change_directory(_h: u64, _e: u64, _a: u64, _ac: u64, _io: u64, _b: u64, _bs: u32, _f: u32, _w: bool) -> i32 { STATUS_NOT_IMPLEMENTED }
+    fn file_info_for_handle(_h: u64) -> Option<HandleFileInfo> { .None }
+    fn is_protected_file_handle(_h: u64) -> bool { false }
+    fn scatter_gather_io(_h: u64, _r: bool, _s: u64, _l: u32, _p: u64) -> Result<ScatterGatherResult, i32> { .Err(STATUS_NOT_IMPLEMENTED) }
+    fn complete_native_file_io(_h: u64, _e: u64, _io: u64, _c: u64, _st: u32, _tr: u64, _sk: bool) {}
+    fn bind_file_io_callback(_h: u64, _cb: u64, _f: u32) -> i32 { STATUS_NOT_IMPLEMENTED }
+    fn flush_regular_file(_h: u64, _d: bool) -> u32 { 50u32 }
+
+    fn process_heap() -> u64 { 0x0001_0000u64 }
+    fn heap_alloc(_s: u64, _z: bool) -> u64 { 0u64 }
+    fn heap_free(_p: u64) {}
+    fn heap_compact(_h: u64, _f: u32) -> u64 { 0u64 }
+    fn heap_list() -> Vec<u64> { [] }
+    fn heap_lock(_h: u64) -> bool { false }
+    fn heap_unlock(_h: u64) -> bool { false }
+    fn heap_validate(_h: u64, _f: u32, _p: u64) -> bool { false }
+    fn heap_walk(_h: u64, _p: u64) -> HeapWalkResult {
+        HeapWalkResult { status: STATUS_INVALID_HANDLE, block: 0u64, size: 0u64, overhead: 0u8 }
+    }
+    fn heap_compatibility(_h: u64) -> Option<HeapCompatInfo> { .None }
+    fn heap_user_info_get(_h: u64, _f: u32, _p: u64) -> Option<HeapUserInfo> { .None }
+    fn heap_user_value_set(_h: u64, _f: u32, _p: u64, _v: u64) -> bool { false }
+    fn heap_user_flags_set(_h: u64, _f: u32, _p: u64, _c: u32, _s: u32) -> bool { false }
+    fn heap_extend(_h: u64, _f: u32, _b: u64, _s: u64) -> i32 { STATUS_NOT_SUPPORTED }
+    fn heap_protect(_h: u64, _r: bool) {}
+
+    fn tp_pin_pool(_p: u64) -> bool { false }
+    fn tp_pin_cleanup_group(_g: u64) -> bool { false }
+    fn tp_create_pool(_r: u64) -> (u64, u32) { (0u64, 50u32) }
+    fn tp_release_pool(_p: u64) {}
+    fn tp_set_pool_min_threads(_p: u64, _m: u32) -> i32 { 0i32 }
+    fn tp_pool_stack_info(_p: u64, _i: u64, _s: bool) -> i32 { STATUS_NOT_SUPPORTED }
+    fn tp_callback_may_run_long(_i: u64) -> i32 { STATUS_NOT_SUPPORTED }
+    fn tp_create_native_io(_f: u64, _cb: u64, _c: u64, _e: u64) -> (u64, u32) { (0u64, 50u32) }
+    fn tp_release_io(_io: u64) {}
+    fn tp_create_work(_cb: u64, _c: u64, _e: u64) -> (u64, u32) { (0u64, 50u32) }
+    fn tp_release_work(_w: u64) {}
+    fn tp_try_submit_simple(_cb: u64, _c: u64, _e: u64) -> (bool, u32) { (false, 50u32) }
+    fn tp_create_timer(_cb: u64, _c: u64, _e: u64) -> (u64, u32) { (0u64, 50u32) }
+    fn tp_release_timer(_t: u64) {}
+    fn tp_set_timer_ex(_t: u64, _hd: bool, _d: i64, _p: u32, _w: u32) -> i32 { 0i32 }
+    fn tp_create_wait(_cb: u64, _c: u64, _e: u64) -> (u64, u32) { (0u64, 50u32) }
+    fn tp_release_wait(_w: u64) {}
+    fn tp_set_wait(_w: u64, _h: u64, _hd: bool, _d: i64) {}
+    fn tp_create_cleanup_group() -> (u64, u32) { (0u64, 50u32) }
+    fn tp_release_cleanup_group(_g: u64) {}
+
+    fn get_thread_context(_t: u64, _c: u64) -> i32 { STATUS_NOT_IMPLEMENTED }
+    fn set_thread_context(_t: u64, _c: u64) -> i32 { STATUS_NOT_IMPLEMENTED }
+    fn set_unhandled_exception_filter(_h: u64) {}
+    fn add_veh(_f: u32, _h: u64) -> u64 { 0u64 }
+    fn remove_veh(_h: u64) -> u32 { 0u32 }
+    fn add_vch(_f: u32, _h: u64) -> u64 { 0u64 }
+    fn remove_vch(_h: u64) -> u32 { 0u32 }
+    fn dispatch_veh(_r: u64, _c: u64) -> bool { false }
+    fn continue_context(_c: u64, _a: bool) -> i32 { STATUS_NOT_IMPLEMENTED }
+    fn raise_exception_ctx(_r: u64, _c: u64, _fc: bool) -> i32 { STATUS_NOT_IMPLEMENTED }
+    fn raise_export_exception(_n: str, _c: u32, _f: u32, _p: [u64]) {}
+    fn raise_rtl_exception(_r: u64) {}
+    fn raise_rtl_status(_s: u32) {}
+    fn raise_user_exception_code(_c: u32) {}
+    fn chkstk_limit(_rsp: u64) -> Option<u64> { .None }
+    fn install_function_table_callback(_id: u64, _b: u64, _l: u32, _cb: u64, _ctx: u64) -> bool { false }
+    fn resolve_ntdll_export(_n: str) -> Option<u64> { .None }
+
+    fn reg_open_key(_h: u64, _s: str, _sam: u32) -> (u32, u64) { (2u32, 0u64) }
+    fn reg_open_current_user(_sam: u32) -> (u32, u64) { (50u32, 0u64) }
+    fn token_user_sid() -> Option<Vec<u8>> { .None }
+    fn token_modified_id(_t: u64) -> u32 { 6u32 }
+    fn privilege_check(_t: u64, _ps: u64, _g: u64) -> u32 { 50u32 }
+    fn access_check(_d: u64, _t: u64, _des: u32, _m: u64, _p: u64, _l: u64, _g: u64, _dec: u64) -> u32 { 50u32 }
+    fn new_security_object(_c: u64, _d: bool, _t: u64, _gm: u64) -> (i32, u64) { (STATUS_NOT_SUPPORTED, 0u64) }
+    fn trace_classic_header(_l: u64, _f: u64, _s: u32) -> u32 { 6u32 }
+    fn nls_case_unit(_u: u16, _up: bool) -> Option<u16> { .None }
+    fn debug_buffer_lookup_owner(_b: u64) -> Option<u64> { .None }
+    fn debug_buffer_publish_backtraces(_b: u64, _o: u64, _p: u64, _d: [u8]) -> i32 { STATUS_NOT_SUPPORTED }
+
+    fn sha1_compress(_s: [u32; 5], _b: [u8; 64]) -> Option<Sha1BlockOut> { .None }
+    fn md4_compress(_s: [u32; 4], _b: [u8; 64]) -> Option<[u32; 4]> { .None }
+    fn md5_compress(_s: [u32; 4], _b: [u8; 64]) -> Option<[u32; 4]> { .None }
+
+    fn dispatch_external_syscall(_ssn: u32, _r10: u64, _rdx: u64, _r8: u64, _r9: u64, _rsp: u64) -> i32 {
+        STATUS_NOT_IMPLEMENTED
+    }
+
+    fn log_warn(_m: str) {}
+    fn log_error(_m: str) {}
+}
+
+test "ntdll_core lease flush secure memory cache allows reentrant deregister and preserves last error" {
+    provide { port_guest_mem.GuestMemSys } {
+        let empty = std.sync.Shared.new_mutex<Option<NtdllCoreState>>(.None)
+        defer std.sync.Shared.release_mutex(move empty)
+        let flush_va = DISPATCH_BASE + 134u64 * DISPATCH_STRIDE
+        provide { CoreTestLease(empty.share()) } {
+            provide { CoreLeaseHost } {
+                assert(try_dispatch_unlocked(0u64, Win64Args.from_host_call(0u64, 0u64, 0u64, 0u64, 0u64)) == .Fallback)
+                assert(try_dispatch_unlocked(DISPATCH_BASE, Win64Args.from_host_call(0u64, 0u64, 0u64, 0u64, 0u64)) == .Fallback)
+                assert(try_dispatch_unlocked(flush_va, Win64Args.from_host_call(0x10000u64, 0x1000u64, 0u64, 0u64, 0u64)) == .StateUnavailable)
+            }
+        }
+        let st = NtdllCoreState.new()?
+        let cell = std.sync.Shared.new_mutex<Option<NtdllCoreState>>(.Some(move st))
+        defer core_release_cell(move cell)
+        provide { CoreTestLease(cell.share()) } {
+            provide { CoreLeaseHost } {
+                let .Some(s0) = NtdllCoreStateLease.take() else { assert(false); return }
+                assert(rtl_register_secure_memory_cache_callback(mut s0, 0x2000_0001u64) == 0i32)
+                assert(s0.secure_callbacks.len() == 1u64)
+                NtdllCoreStateLease.put(move s0)
+                win32_rt_base.tls_set_last_error(73u32)
+                let r = try_dispatch_unlocked(flush_va, Win64Args.from_host_call(0x10000u64, 0x1000u64, 0u64, 0u64, 0u64))
+                assert(r == .Handled(1u64))
+                assert(win32_rt_base.tls_get_last_error() == 73u32)
+                let .Some(s1) = NtdllCoreStateLease.take() else { assert(false); return }
+                assert(s1.secure_callbacks.is_empty())
+                NtdllCoreStateLease.put(move s1)
+                let eh_va = DISPATCH_BASE + 126u64 * DISPATCH_STRIDE
+                assert(try_dispatch_unlocked(eh_va, Win64Args.from_host_call(0x2000_0002u64, 0u64, 0u64, 0u64, 0u64)) == .Handled(0u64))
+            }
+        }
+    }
+}

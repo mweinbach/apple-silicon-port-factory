@@ -1,0 +1,76 @@
+// SPDX-License-Identifier: LGPL-2.1-or-later
+// Derived from crates/win32-rt/src/ntdll.rs and crates/win32-rt/src/ntdll/*.rs
+// (Wine 12.0-rc2 dlls/ntdll/, Copyright 1993-2026 the Wine project authors;
+// ReactOS sdk/lib/rtl/ and dll/ntdll/; System Informer PHNT).
+
+/// Ownership-transfer lease service and unlocked re-entrant dispatchers for
+/// `win32_ntdll_core` (slot `0x1C`), allowing `RtlFlushSecureMemoryCache`
+/// callbacks to re-enter `RtlDeregisterSecureMemoryCacheCallback` (and
+/// `RtlEnumProcessHeaps` callbacks to re-enter `0x1C`) without `BUSY`.
+namespace win32_ntdll_core
+
+/// Ownership-transfer lease over `NtdllCoreState` (matches `gen_win32_shards.py`
+/// `"lease_service": true` `SlotLease_ntdll_core` contract).
+pub service NtdllCoreStateLease {
+    fn take() -> Option<NtdllCoreState>
+    fn put(move st: NtdllCoreState)
+}
+
+/// Outcome of `try_dispatch_unlocked`.
+@derive(Copy, Eq, Show)
+pub enum NtdllCoreUnlockedResult {
+    Handled(u64)
+    StateUnavailable
+    Fallback
+}
+
+priv fn rtl_flush_secure_memory_cache_unlocked(
+    address: u64,
+    length: u64,
+) -> NtdllCoreUnlockedResult needs {
+    port_guest_mem.GuestMemSys,
+    NtdllCoreHost,
+    NtdllCoreStateLease,
+} {
+    if address == 0u64 || checked_add64(address, length).is_none() {
+        return .Handled(0u64)
+    }
+    let saved = win32_rt_base.tls_get_last_error()
+    let .Some(st) = NtdllCoreStateLease.take() else { return .StateUnavailable }
+    let snap: Vec<u64> = Vec.with_capacity(st.secure_callbacks.len())
+    for i in 0u64..st.secure_callbacks.len() {
+        snap.push(st.secure_callbacks[i].callback)
+    }
+    NtdllCoreStateLease.put(move st)
+    let handled = false
+    for i in 0u64..snap.len() {
+        let cb = snap[i]
+        if NtdllCoreHost.is_valid_guest_callback(cb) {
+            if (try NtdllCoreHost.call_guest4(cb, address, length, 0u64, 0u64)).ok() is .Some(ret) {
+                if low_u8(ret) != 0u8 { handled = true }
+            }
+        }
+    }
+    win32_rt_base.tls_set_last_error(saved)
+    .Handled(if handled { 1u64 } else { 0u64 })
+}
+
+/// Dispatch callback-invoking exports in `win32_ntdll_core` without holding
+/// the `SLOT_NTDLL_CORE` state across guest callbacks.
+pub fn try_dispatch_unlocked(
+    va: u64,
+    a: Win64Args,
+) -> NtdllCoreUnlockedResult needs {
+    port_guest_mem.GuestMemSys,
+    NtdllCoreHost,
+    NtdllCoreStateLease,
+} {
+    let .Some(id) = export_id_from_va(DISPATCH_BASE, DISPATCH_STRIDE, va) else {
+        return .Fallback
+    }
+    match id {
+        126u32 => .Handled(nt_u64(rtl_enum_process_heaps(a.rcx, a.rdx)))
+        134u32 => rtl_flush_secure_memory_cache_unlocked(a.rcx, a.rdx)
+        _ => .Fallback
+    }
+}

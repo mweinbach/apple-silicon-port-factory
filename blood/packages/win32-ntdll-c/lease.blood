@@ -1,0 +1,425 @@
+// SPDX-License-Identifier: LGPL-2.1-or-later
+// Derived from crates/win32-rt/src/ntdll.rs and its slice 0x1E submodules
+// (Wine 12.0-rc2 dlls/ntdll/, Copyright 1993-2026 the Wine project authors;
+// ReactOS sdk/lib/rtl/rxact.c, Copyright 2014 Timo Kreuzer).
+
+/// Ownership-transfer lease service and unlocked re-entrant dispatchers for
+/// `win32_ntdll_c` (slot `0x1E`), allowing `Ntdll{DefWindowProc,DialogWndProc}_{A,W}`
+/// and `NtUserPfn` wrapper thunks to invoke `RtlResetNtUserPfn` (returning
+/// `STATUS_SUCCESS` on the first reset and `STATUS_INVALID_PARAMETER` thereafter)
+/// and `RtlQueryRegistryValues{,Ex}` `QueryRoutine` callbacks to recurse without `BUSY`.
+namespace win32_ntdll_c
+
+/// Ownership-transfer lease over `NtdllCState` (matches `gen_win32_shards.py`
+/// `"lease_service": true` `SlotLease_ntdll_c` contract).
+pub service NtdllCStateLease {
+    fn take() -> Option<NtdllCState>
+    fn put(move st: NtdllCState)
+}
+
+/// Outcome of `try_dispatch_unlocked`.
+@derive(Copy, Eq, Show)
+pub enum NtdllCUnlockedResult {
+    Handled(u64)
+    StateUnavailable
+    Fallback
+}
+
+priv fn ntuser_route_unlocked(
+    wide: bool,
+    index: u32,
+    hwnd: u64,
+    msg: u32,
+    wp: u64,
+    lp: u64,
+) -> NtdllCUnlockedResult needs { NtdllCHost, NtdllCStateLease } {
+    if index.to_u64() >= NTUSER_PROCS || index == 6u32 { return .Handled(0u64) }
+    let .Some(st) = NtdllCStateLease.take() else { return .StateUnavailable }
+    let use_builtin = false
+    let target: u64 = match st.native_user.mode {
+        .Reset => 0u64
+        .Custom => {
+            let p = if wide { st.native_user.wide[index.to_u64()] } else { st.native_user.ansi[index.to_u64()] }
+            if p == 0u64 || ntuser_is_published_va(st, p) { 0u64 } else { p }
+        }
+        .Builtin => {
+            use_builtin = true
+            0u64
+        }
+    }
+    NtdllCStateLease.put(move st)
+    if use_builtin {
+        target = NtdllCHost.builtin_wndproc_target(wide, index)
+    }
+    if target == 0u64 { return .Handled(0u64) }
+    .Handled(NtdllCHost.dispatch_wndproc(target, hwnd, msg, wp, lp))
+}
+
+priv fn qr_map_err_leased(handle: u64, code: u32) -> Option<u32> needs { NtdllCHost, NtdllCStateLease } {
+    let .Some(st) = NtdllCStateLease.take() else { return .None }
+    let rc = map_registry_error(st, handle, code)
+    NtdllCStateLease.put(move st)
+    .Some(rc)
+}
+
+priv fn qr_invoke_cb_unlocked(
+    mut q: QrCtx,
+    cb: u64,
+    output: u64,
+    name_opt: Option<str>,
+    ty: u32,
+    data_opt: Option<[u8]>,
+) -> Option<u32> needs { port_guest_mem.GuestMemSys, NtdllCHost, NtdllCStateLease } {
+    if q.callbacks == 0u64 { return .Some(STATUS_INSUFFICIENT_RESOURCES) }
+    q.callbacks -= 1u64
+    if cb < 0x10000u64 || !NtdllCHost.is_valid_callback(cb) { return .Some(STATUS_INVALID_PARAMETER) }
+    let nm_bytes: Vec<u8> = match name_opt {
+        .Some(nm) => encode_utf16le_z(nm)
+        .None => []
+    }
+    let d_len: u64 = match data_opt {
+        .Some(d) => d.len()
+        .None => 0u64
+    }
+    let nm_va: u64 = 0u64
+    let data_va: u64 = 0u64
+    if !nm_bytes.is_empty() || d_len > 0u64 {
+        let .Some(st) = NtdllCStateLease.take() else { return .None }
+        let oom = false
+        if !nm_bytes.is_empty() {
+            nm_va = heap_alloc_local_only(mut st, nm_bytes.len(), false)
+            if nm_va == 0u64 {
+                oom = true
+            } else {
+                wr_bytes_raw(nm_va, nm_bytes.view_of())
+            }
+        }
+        if !oom && d_len > 0u64 {
+            data_va = heap_alloc_local_only(mut st, d_len, false)
+            if data_va == 0u64 {
+                if nm_va != 0u64 { let _ = try_free_alloc(mut st, nm_va) }
+                oom = true
+            } else if data_opt is .Some(d) {
+                wr_bytes_raw(data_va, d)
+            }
+        }
+        NtdllCStateLease.put(move st)
+        if oom { return .Some(STATUS_NO_MEMORY) }
+    }
+    let raw_opt = NtdllCHost.call_guest8(cb, nm_va, ty.to_u64(), data_va, d_len, q.context, output, 0u64, 0u64)
+    if data_va != 0u64 || nm_va != 0u64 {
+        let .Some(st2) = NtdllCStateLease.take() else { return .None }
+        if data_va != 0u64 { let _ = try_free_alloc(mut st2, data_va) }
+        if nm_va != 0u64 { let _ = try_free_alloc(mut st2, nm_va) }
+        NtdllCStateLease.put(move st2)
+    }
+    let .Some(raw) = raw_opt else { return .Some(STATUS_NOT_SUPPORTED) }
+    let rc = (raw & 0xFFFF_FFFFu64).to_u32()
+    .Some(if rc == STATUS_BUFFER_TOO_SMALL || nt_is_success_or_info(rc) { STATUS_SUCCESS } else { rc })
+}
+
+priv fn qr_report_unlocked(
+    mut q: QrCtx,
+    entry: QrEntry,
+    name: str,
+    ty_in: u32,
+    move data_in: Vec<u8>,
+) -> Option<u32> needs { port_guest_mem.GuestMemSys, NtdllCHost, NtdllCStateLease } {
+    let ty = ty_in
+    let data = move data_in
+    if (entry.flags & QR_TYPECHECK) != 0u32 && (entry.ty >> 24u32) != ty {
+        return .Some(STATUS_OBJECT_TYPE_MISMATCH)
+    }
+    if (entry.flags & QR_DIRECT) == 0u32 && entry.callback == 0u64 { return .Some(STATUS_SUCCESS) }
+    let is_text = ty == REG_SZ || ty == REG_EXPAND_SZ || ty == REG_LINK || ty == REG_MULTI_SZ
+    if is_text && (data.len() & 1u64) != 0u64 { return .Some(STATUS_DATA_OVERRUN) }
+    if ty == REG_MULTI_SZ {
+        while !qr_ends_with_zeros(data.view_of(), 4u64) {
+            data.push(0u8)
+            data.push(0u8)
+        }
+    }
+    if (entry.flags & QR_NOEXPAND) == 0u32 {
+        if ty == REG_EXPAND_SZ {
+            let units = le_bytes_to_u16_vec(data.view_of())
+            let in_len: u64 = 0u64
+            while in_len < units.len() && units[in_len] != 0u16 { in_len += 1u64 }
+            if in_len > QR_MAX_WCHARS { return .Some(STATUS_BUFFER_TOO_SMALL) }
+            let slice_u: Vec<u16> = []
+            for i in 0u64..in_len { slice_u.push(units[i]) }
+            let env_va = q.environment
+            if env_va != 0u64 {
+                if qr_read_strings(env_va, true) is .Err(e) { return .Some(e) }
+            }
+            let .Some(st) = NtdllCStateLease.take() else { return .None }
+            let exp_res = env_expand_units(st, env_va, slice_u.view_of())
+            NtdllCStateLease.put(move st)
+            let expanded = match exp_res {
+                .Ok(u) => move u
+                .Err(e) => return .Some(e)
+            }
+            if expanded.len() + 1u64 > QR_MAX_WCHARS { return .Some(STATUS_BUFFER_TOO_SMALL) }
+            expanded.push(0u16)
+            data = u16_slice_to_le_bytes(expanded.view_of())
+            if !qr_charge(mut q, data.len()) { return .Some(STATUS_INSUFFICIENT_RESOURCES) }
+            ty = REG_SZ
+        } else if ty == REG_MULTI_SZ {
+            if (entry.flags & QR_DIRECT) != 0u32 { return .Some(STATUS_INVALID_PARAMETER) }
+            let off: u64 = 0u64
+            while off + 1u64 < data.len() {
+                let end = off
+                while end + 1u64 < data.len() && !(data[end] == 0u8 && data[end + 1u64] == 0u8) {
+                    end += 2u64
+                }
+                if end == off { break }
+                let part = zero_vec((end - off) + 2u64)
+                vec_copy_at(mut part, 0u64, data.view_of()[off..end])
+                let .Some(rc) = qr_invoke_cb_unlocked(mut q, entry.callback, entry.output, .Some(name.clone()), REG_SZ, .Some(part.view_of())) else {
+                    return .None
+                }
+                if rc != STATUS_SUCCESS { return .Some(rc) }
+                off = end + 2u64
+            }
+            return .Some(STATUS_SUCCESS)
+        }
+    }
+    if (entry.flags & QR_DIRECT) == 0u32 {
+        qr_invoke_cb_unlocked(mut q, entry.callback, entry.output, .Some(name.clone()), ty, .Some(data.view_of()))
+    } else if is_text {
+        if !qr_ends_with_zeros(data.view_of(), 2u64) {
+            data.push(0u8)
+            data.push(0u8)
+        }
+        let .Some(st) = NtdllCStateLease.take() else { return .None }
+        let rc = qr_direct_string(mut st, entry.output, data.view_of())
+        NtdllCStateLease.put(move st)
+        .Some(rc)
+    } else {
+        .Some(qr_direct_binary(entry.output, ty, data.view_of()))
+    }
+}
+
+priv fn rtl_query_registry_values_unlocked(
+    relative: u32,
+    path_va: u64,
+    table_va: u64,
+    context_va: u64,
+    env_va: u64,
+) -> NtdllCUnlockedResult needs { port_guest_mem.GuestMemSys, NtdllCHost, NtdllCStateLease } {
+    if path_va == 0u64 || table_va == 0u64 || (relative & 0x3FFF_FFF8u32) != 0u32 || (relative & 7u32) > 5u32 {
+        return .Handled(ret_u32(STATUS_INVALID_PARAMETER))
+    }
+    let .Some(st0) = NtdllCStateLease.take() else { return .StateUnavailable }
+    let root_res = qr_open_root(st0, relative, path_va)
+    NtdllCStateLease.put(move st0)
+    let (top_h, top_owned): (Option<u64>, bool) = match root_res {
+        .Ok((h, own)) => (.Some(h), own)
+        .Err(STATUS_OBJECT_NAME_NOT_FOUND) => {
+            if (relative & QR_OPTIONAL) != 0u32 { (.None, false) } else { return .Handled(ret_u32(STATUS_OBJECT_NAME_NOT_FOUND)) }
+        }
+        .Err(e) => return .Handled(ret_u32(e))
+    }
+    let q = QrCtx {
+        context: context_va
+        environment: env_va
+        bytes: 16u64 * 1024u64 * 1024u64
+        values: 65536u64
+        callbacks: 65536u64
+    }
+    let child_h: Option<u64> = .None
+    let cur_missing = false
+    let final_status: u32 = STATUS_INVALID_PARAMETER
+    let unavailable = false
+    for i in 0u64..QR_MAX_ENTRIES {
+        let entry = match qr_load_entry(table_va + i * 56u64) {
+            .Ok(.Some(e)) => e
+            .Ok(.None) => { final_status = STATUS_SUCCESS; break }
+            .Err(e) => { final_status = e; break }
+        }
+        if (entry.flags & QR_SUBKEY) != 0u32 {
+            if child_h is .Some(ch) {
+                NtdllCHost.close_handle(ch)
+                child_h = .None
+            }
+            cur_missing = false
+            let .Some(sn) = entry.name else { final_status = STATUS_INVALID_PARAMETER; break }
+            if top_h is .Some(th) {
+                match try NtdllCHost.reg_open_key(th, sn, KEY_QUERY_VALUE) {
+                    .Ok(ch) => child_h = .Some(ch)
+                    .Err(.Win32(2u32)) | .Err(.NtStatus(STATUS_OBJECT_NAME_NOT_FOUND)) => {
+                        if (entry.flags & QR_REQUIRED) == 0u32 {
+                            cur_missing = true
+                        } else {
+                            final_status = STATUS_OBJECT_NAME_NOT_FOUND
+                            break
+                        }
+                    }
+                    .Err(.Unavailable) => { final_status = STATUS_NOT_SUPPORTED; break }
+                    .Err(.NtStatus(rc)) => { final_status = rc; break }
+                    .Err(.Win32(ec)) => {
+                        let .Some(mc) = qr_map_err_leased(th, ec) else { unavailable = true; break }
+                        final_status = mc
+                        break
+                    }
+                }
+            } else if (entry.flags & QR_REQUIRED) == 0u32 {
+                cur_missing = true
+            } else {
+                final_status = STATUS_OBJECT_NAME_NOT_FOUND
+                break
+            }
+        } else if (entry.flags & QR_TOPKEY) != 0u32 {
+            if child_h is .Some(ch) {
+                NtdllCHost.close_handle(ch)
+                child_h = .None
+            }
+            cur_missing = false
+        }
+        let active_key: Option<u64> = if cur_missing {
+            .None
+        } else if child_h.is_some() {
+            child_h
+        } else {
+            top_h
+        }
+        let val_name: Option<str> = if (entry.flags & QR_SUBKEY) != 0u32 {
+            .None
+        } else {
+            match entry.name {
+                .Some(s) => .Some(s.clone())
+                .None => .None
+            }
+        }
+        if val_name.is_none() && (entry.flags & QR_NOVALUE) != 0u32 {
+            let .Some(rc) = qr_invoke_cb_unlocked(mut q, entry.callback, entry.output, .None, REG_NONE, .None) else {
+                unavailable = true
+                break
+            }
+            if rc != STATUS_SUCCESS { final_status = rc; break }
+            continue
+        }
+        if (entry.flags & QR_SUBKEY) != 0u32 && entry.callback == 0u64 { continue }
+        let query_nm: Option<str> = match val_name {
+            .Some(s) => .Some(s.clone())
+            .None => .None
+        }
+        let records: Vec<HostRegValue> = match active_key {
+            .None => []
+            .Some(hk) => match try NtdllCHost.reg_values_snapshot(hk, query_nm, q.values, q.bytes) {
+                .Ok(r) => r
+                .Err(.Win32(2u32)) => {
+                    if val_name.is_some() {
+                        []
+                    } else {
+                        let .Some(mc) = qr_map_err_leased(hk, 2u32) else { unavailable = true; break }
+                        final_status = mc
+                        break
+                    }
+                }
+                .Err(.Unavailable) => { final_status = STATUS_NOT_SUPPORTED; break }
+                .Err(.NtStatus(rc)) => { final_status = rc; break }
+                .Err(.Win32(ec)) => {
+                    let .Some(mc) = qr_map_err_leased(hk, ec) else { unavailable = true; break }
+                    final_status = mc
+                    break
+                }
+            }
+        }
+        if records.is_empty() {
+            if val_name is .Some(nm) {
+                let dty = entry.ty & 0xFFu32
+                if dty == REG_NONE {
+                    if (entry.flags & QR_REQUIRED) != 0u32 { final_status = STATUS_OBJECT_NAME_NOT_FOUND; break }
+                    continue
+                }
+                if entry.default_va == 0u64 { final_status = STATUS_DATA_OVERRUN; break }
+                let is_t = dty == REG_SZ || dty == REG_EXPAND_SZ || dty == REG_LINK || dty == REG_MULTI_SZ
+                let dbytes = if entry.len == 0u64 && is_t {
+                    match qr_read_strings(entry.default_va, dty == REG_MULTI_SZ) {
+                        .Ok(b) => {
+                            if !qr_charge(mut q, b.len()) { final_status = STATUS_INSUFFICIENT_RESOURCES; break }
+                            b
+                        }
+                        .Err(e) => { final_status = e; break }
+                    }
+                } else {
+                    if !qr_charge(mut q, entry.len) { final_status = STATUS_INSUFFICIENT_RESOURCES; break }
+                    let .Some(b) = rd_bytes_checked(entry.default_va, entry.len) else {
+                        final_status = STATUS_ACCESS_VIOLATION
+                        break
+                    }
+                    b
+                }
+                let .Some(rc) = qr_report_unlocked(mut q, entry, nm, dty, move dbytes) else {
+                    unavailable = true
+                    break
+                }
+                if rc != STATUS_SUCCESS { final_status = rc; break }
+            } else if (entry.flags & QR_REQUIRED) != 0u32 {
+                final_status = STATUS_OBJECT_NAME_NOT_FOUND
+                break
+            }
+            continue
+        }
+        q.values -= records.len()
+        let failed = for ri in 0u64..records.len() {
+            let cost = win32_rt_base.utf16_code_unit_len(records[ri].name) * 2u64 + records[ri].data.len()
+            if !qr_charge(mut q, cost) { final_status = STATUS_INSUFFICIENT_RESOURCES; break true }
+            let rname = match val_name {
+                .Some(s) => s.clone()
+                .None => records[ri].name.clone()
+            }
+            let rty = records[ri].ty
+            let rdata = records[ri].data.clone()
+            let .Some(rc) = qr_report_unlocked(mut q, QrEntry {
+                callback: entry.callback
+                flags: entry.flags
+                name: .None
+                output: entry.output
+                ty: entry.ty
+                default_va: entry.default_va
+                len: entry.len
+            }, rname, rty, move rdata) else {
+                unavailable = true
+                break true
+            }
+            if rc != STATUS_SUCCESS { final_status = rc; break true }
+        } else {
+            false
+        }
+        if failed { break }
+    }
+    if child_h is .Some(ch) { NtdllCHost.close_handle(ch) }
+    if top_owned {
+        if top_h is .Some(th) { NtdllCHost.close_handle(th) }
+    }
+    if unavailable { .StateUnavailable } else { .Handled(ret_u32(final_status)) }
+}
+
+/// Dispatch callback-invoking exports and `NtUserPfn` thunks in `win32_ntdll_c`
+/// without holding `SLOT_NTDLL_C` state across guest callbacks.
+pub fn try_dispatch_unlocked(
+    va: u64,
+    a: Win64Args,
+) -> NtdllCUnlockedResult needs { port_guest_mem.GuestMemSys, NtdllCHost, NtdllCStateLease } {
+    if export_id_from_va_at(DISPATCH_BASE, DISPATCH_STRIDE, va) is .Some(id) {
+        return match id {
+            62u32 => ntuser_route_unlocked(false, 4u32, a.rcx, a.u32(1u64), a.r8, a.r9)
+            63u32 => ntuser_route_unlocked(true, 4u32, a.rcx, a.u32(1u64), a.r8, a.r9)
+            64u32 => ntuser_route_unlocked(false, 10u32, a.rcx, a.u32(1u64), a.r8, a.r9)
+            65u32 => ntuser_route_unlocked(true, 10u32, a.rcx, a.u32(1u64), a.r8, a.r9)
+            138u32 | 139u32 => rtl_query_registry_values_unlocked(a.u32(0u64), a.rdx, a.r8, a.r9, a.arg(4u64))
+            _ => .Fallback
+        }
+    }
+    if ntuser_thunk_from_va(DISPATCH_BASE, DISPATCH_STRIDE, va) is .Some(slot) {
+        if slot < 17u32 {
+            return ntuser_route_unlocked(false, slot, a.rcx, a.u32(1u64), a.r8, a.r9)
+        }
+        if slot < 34u32 {
+            return ntuser_route_unlocked(true, slot - 17u32, a.rcx, a.u32(1u64), a.r8, a.r9)
+        }
+        return .Handled(0u64)
+    }
+    .Fallback
+}

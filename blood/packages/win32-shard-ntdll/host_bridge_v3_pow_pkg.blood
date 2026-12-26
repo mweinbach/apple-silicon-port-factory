@@ -1,0 +1,605 @@
+// SPDX-License-Identifier: MIT OR Apache-2.0
+/// Wave 2 (`W2-B`) clean-room `pow_*` (9 methods, `HKLM\SYSTEM\CurrentControlSet\
+/// Control\Power\User\PowerSchemes`) and `pkg_*` (15 methods, verified driver-store
+/// directory-fd VFS over `0x07xx`) `WaveHost` bridge helpers for
+/// `WaveSechostCfgmgrHost` (slot `0x6A`).
+namespace win32_shard_ntdll
+
+priv const WH_POW_SCHEMES: str = "SYSTEM\\CurrentControlSet\\Control\\Power\\User\\PowerSchemes"
+priv const WH_POW_OVERRIDES: str = "SOFTWARE\\Policies\\Microsoft\\Power\\PowerSettings"
+priv const WH_POW_BALANCED: str = "381b4222-f694-41f0-9685-ff5bb260df2e"
+
+priv fn wh_hex_digit_lo(n: u8) -> u8 {
+    if n < 10u8 { 48u8 + n } else { 87u8 + n }
+}
+
+priv fn wh_push_hex_byte(mut b: std.bytes.Bytes, v: u8) {
+    b.push_byte(wh_hex_digit_lo((v >> 4u8) & 0xFu8))
+    b.push_byte(wh_hex_digit_lo(v & 0xFu8))
+}
+
+priv fn wh_v3_pow_fmt_guid(id: [u8; 16]) -> str {
+    let b = std.bytes.Bytes.with_capacity(36u64)
+    wh_push_hex_byte(mut b, id[3u64])
+    wh_push_hex_byte(mut b, id[2u64])
+    wh_push_hex_byte(mut b, id[1u64])
+    wh_push_hex_byte(mut b, id[0u64])
+    b.push_byte(45u8)
+    wh_push_hex_byte(mut b, id[5u64])
+    wh_push_hex_byte(mut b, id[4u64])
+    b.push_byte(45u8)
+    wh_push_hex_byte(mut b, id[7u64])
+    wh_push_hex_byte(mut b, id[6u64])
+    b.push_byte(45u8)
+    wh_push_hex_byte(mut b, id[8u64])
+    wh_push_hex_byte(mut b, id[9u64])
+    b.push_byte(45u8)
+    for i in 10u64..16u64 { wh_push_hex_byte(mut b, id[i]) }
+    let v = std.bytes.Bytes.into_vec(move b)
+    std.text.from_utf8_lossy(v.view_of())
+}
+
+priv fn wh_v3_pow_new_guid() -> Result<[u8; 16], u32> needs { port_guest_mem.GuestMemSys, port_wave_abi.WaveHostSys } {
+    let .Some(rb) = wh_random_bytes(16u64) else { return .Err(WH_ERR_NOT_SUPPORTED) }
+    if rb.len() < 16u64 { return .Err(WH_ERR_NOT_SUPPORTED) }
+    let out: [u8; 16] = [0u8; 16]
+    for i in 0u64..16u64 { out[i] = rb[i] }
+    out[7u64] = (out[7u64] & 0x0Fu8) | 0x40u8
+    out[8u64] = (out[8u64] & 0x3Fu8) | 0x80u8
+    .Ok(out)
+}
+
+priv fn wh_v3_pow_key_exists(sub: str) -> bool needs { port_guest_mem.GuestMemSys, port_wave_abi.WaveHostSys } {
+    match wh_reg_open(WH_HKEY_LOCAL_MACHINE, sub, 0u32, WH_KEY_QUERY_VALUE) {
+        .Ok(h) => { let _ = wh_reg_close(h); true }
+        .Err(_) => false
+    }
+}
+
+priv fn wh_v3_pow_scheme_exists(gstr: str) -> bool needs { port_guest_mem.GuestMemSys, port_wave_abi.WaveHostSys } {
+    if gstr == WH_POW_BALANCED && (wh_v2_sh_get_u64(WH_SHK_POW_DELETED_BAL, 0u64) ?? 0u64) == 0u64 {
+        return true
+    }
+    wh_v3_pow_key_exists("$WH_POW_SCHEMES\\$gstr")
+}
+
+priv fn wh_v3_pow_set_dword(sub: str, name: str, val: u32) -> u32 needs { port_guest_mem.GuestMemSys, port_wave_abi.WaveHostSys } {
+    let (h, _) = match wh_reg_create(WH_HKEY_LOCAL_MACHINE, sub, "", 0u32, WH_KEY_RW) {
+        .Ok(p) => p
+        .Err(e) => return e
+    }
+    defer { let _ = wh_reg_close(h) }
+    let b = std.bytes.Bytes.with_capacity(4u64)
+    b.push_u32_le(val)
+    let v = std.bytes.Bytes.into_vec(move b)
+    wh_reg_set_value(h, name, 4u32, v.view_of())
+}
+
+priv fn wh_v3_pow_apply() -> u32 needs { port_guest_mem.GuestMemSys, port_wave_abi.WaveHostSys } {
+    let _ = wh_v2_sh_bump_u64(WH_SHK_POW_APPLIED_SNAP, 0u64)
+    0u32
+}
+
+priv fn wh_v3_pow_write_index(
+    is_dc: bool,
+    scheme: [u8; 16],
+    subgroup: [u8; 16],
+    setting: [u8; 16],
+    val: u32,
+) -> u32 needs { port_guest_mem.GuestMemSys, port_wave_abi.WaveHostSys } {
+    let sg = wh_v3_pow_fmt_guid(scheme)
+    if !wh_v3_pow_scheme_exists(sg) { return WH_ERR_FILE_NOT_FOUND }
+    let subg = wh_v3_pow_fmt_guid(subgroup)
+    let setg = wh_v3_pow_fmt_guid(setting)
+    let vname = if is_dc { "DCSettingIndex" } else { "ACSettingIndex" }
+    // Check policy override
+    if wh_reg_open(WH_HKEY_LOCAL_MACHINE, "$WH_POW_OVERRIDES\\$setg", 0u32, WH_KEY_QUERY_VALUE) is .Ok(ph) {
+        let has_ov = wh_reg_query_value(ph, vname).is_ok()
+        let _ = wh_reg_close(ph)
+        if has_ov { return WH_ERR_ACCESS_DENIED }
+    }
+    wh_v3_pow_set_dword("$WH_POW_SCHEMES\\$sg\\$subg\\$setg", vname, val)
+}
+
+priv fn wh_v3_pow_write_text(scheme: [u8; 16], name: str, utf16le_z: [u8]) -> u32 needs { port_guest_mem.GuestMemSys, port_wave_abi.WaveHostSys } {
+    let sg = wh_v3_pow_fmt_guid(scheme)
+    if !wh_v3_pow_scheme_exists(sg) { return WH_ERR_FILE_NOT_FOUND }
+    let (h, _) = match wh_reg_create(WH_HKEY_LOCAL_MACHINE, "$WH_POW_SCHEMES\\$sg", "", 0u32, WH_KEY_RW) {
+        .Ok(p) => p
+        .Err(e) => return e
+    }
+    defer { let _ = wh_reg_close(h) }
+    wh_reg_set_value(h, name, 1u32, utf16le_z)
+}
+
+priv fn wh_v3_pow_set_active(scheme: [u8; 16]) -> u32 needs { port_guest_mem.GuestMemSys, port_wave_abi.WaveHostSys } {
+    let sg = wh_v3_pow_fmt_guid(scheme)
+    if !wh_v3_pow_scheme_exists(sg) { return WH_ERR_FILE_NOT_FOUND }
+    let (h, _) = match wh_reg_create(WH_HKEY_LOCAL_MACHINE, WH_POW_SCHEMES, "", 0u32, WH_KEY_RW) {
+        .Ok(p) => p
+        .Err(e) => return e
+    }
+    defer { let _ = wh_reg_close(h) }
+    let enc = win32_rt_base.utf8_to_utf16le_z(sg)
+    wh_reg_set_value(h, "ActivePowerScheme", 1u32, enc.view_of())
+}
+
+priv fn wh_v3_pow_restore_default(scheme: [u8; 16]) -> u32 needs { port_guest_mem.GuestMemSys, port_wave_abi.WaveHostSys } {
+    let sg = wh_v3_pow_fmt_guid(scheme)
+    if sg != WH_POW_BALANCED && !wh_v3_pow_key_exists("$WH_POW_SCHEMES\\$sg") {
+        return WH_ERR_FILE_NOT_FOUND
+    }
+    if sg == WH_POW_BALANCED { wh_shared_remove(WH_SHK_POW_DELETED_BAL, 0u64) }
+    let _ = wh_v2_reg_delete_tree(WH_HKEY_LOCAL_MACHINE, "$WH_POW_SCHEMES\\$sg", 0u32)
+    0u32
+}
+
+priv fn wh_v3_pow_restore_all() -> u32 needs { port_guest_mem.GuestMemSys, port_wave_abi.WaveHostSys } {
+    wh_shared_remove(WH_SHK_POW_DELETED_BAL, 0u64)
+    let _ = wh_v2_reg_delete_tree(WH_HKEY_LOCAL_MACHINE, WH_POW_SCHEMES, 0u32)
+    if wh_reg_create(WH_HKEY_LOCAL_MACHINE, WH_POW_SCHEMES, "", 0u32, WH_KEY_RW) is .Ok((h, _)) {
+        let enc = win32_rt_base.utf8_to_utf16le_z(WH_POW_BALANCED)
+        let _ = wh_reg_set_value(h, "ActivePowerScheme", 1u32, enc.view_of())
+        let _ = wh_reg_close(h)
+    }
+    0u32
+}
+
+priv fn wh_v3_pow_duplicate(
+    src: [u8; 16],
+    has_dst: bool,
+    dst: [u8; 16],
+) -> [u8; 16] needs { port_guest_mem.GuestMemSys, port_wave_abi.WaveHostSys } fails { win32_sechost_cfgmgr_ext.HostErr } {
+    let sg = wh_v3_pow_fmt_guid(src)
+    if !wh_v3_pow_scheme_exists(sg) { fail win32_sechost_cfgmgr_ext.HostErr.of(WH_ERR_FILE_NOT_FOUND) }
+    let target = if has_dst {
+        dst
+    } else {
+        match wh_v3_pow_new_guid() {
+            .Ok(g) => g
+            .Err(e) => fail win32_sechost_cfgmgr_ext.HostErr.of(e)
+        }
+    }
+    let dg = wh_v3_pow_fmt_guid(target)
+    if wh_v3_pow_scheme_exists(dg) { fail win32_sechost_cfgmgr_ext.HostErr.of(WH_ERR_ALREADY_EXISTS) }
+    let (dh, _) = match wh_reg_create(WH_HKEY_LOCAL_MACHINE, "$WH_POW_SCHEMES\\$dg", "", 0u32, WH_KEY_RW) {
+        .Ok(p) => p
+        .Err(e) => fail win32_sechost_cfgmgr_ext.HostErr.of(e)
+    }
+    defer { let _ = wh_reg_close(dh) }
+    if wh_reg_open(WH_HKEY_LOCAL_MACHINE, "$WH_POW_SCHEMES\\$sg", 0u32, WH_KEY_READ) is .Ok(sh) {
+        defer { let _ = wh_reg_close(sh) }
+        let ce = wh_v2_reg_copy_tree(sh, dh, 0u32)
+        if ce != 0u32 { fail win32_sechost_cfgmgr_ext.HostErr.of(ce) }
+    } else if sg == WH_POW_BALANCED {
+        let fn_enc = win32_rt_base.utf8_to_utf16le_z("Balanced")
+        let _ = wh_reg_set_value(dh, "FriendlyName", 1u32, fn_enc.view_of())
+    }
+    target
+}
+
+priv fn wh_v3_pow_delete(scheme: [u8; 16]) -> u32 needs { port_guest_mem.GuestMemSys, port_wave_abi.WaveHostSys } {
+    let sg = wh_v3_pow_fmt_guid(scheme)
+    if !wh_v3_pow_scheme_exists(sg) { return WH_ERR_FILE_NOT_FOUND }
+    // Check active scheme
+    let active: str = WH_POW_BALANCED
+    if wh_reg_open(WH_HKEY_LOCAL_MACHINE, WH_POW_SCHEMES, 0u32, WH_KEY_QUERY_VALUE) is .Ok(ph) {
+        if wh_reg_query_value(ph, "ActivePowerScheme") is .Ok((ty, data)) && ty == 1u32 {
+            let end = data.len() & (std.u64.MAX ^ 1u64)
+            while end >= 2u64 && data[end - 2u64] == 0u8 && data[end - 1u64] == 0u8 { end -= 2u64 }
+            let trimmed = wh_copy_slice(data.view_of(), 0u64, end)
+            let s = wh_ascii_lower(wh_utf16le_lossy(trimmed.view_of()).trim())
+            if !s.is_empty() { active = s }
+        }
+        let _ = wh_reg_close(ph)
+    }
+    if sg == active { return WH_ERR_INVALID_PARAMETER }
+    let _ = wh_v2_reg_delete_tree(WH_HKEY_LOCAL_MACHINE, "$WH_POW_SCHEMES\\$sg", 0u32)
+    if sg == WH_POW_BALANCED { wh_v2_sh_set_u64(WH_SHK_POW_DELETED_BAL, 0u64, 1u64) }
+    0u32
+}
+
+priv fn wh_v3_pow_import(
+    has_dst: bool,
+    dst: [u8; 16],
+    friendly_name: Option<Vec<u8>>,
+    description: Option<Vec<u8>>,
+    settings: Vec<win32_sechost_cfgmgr_ext.PowSettingEntry>,
+) -> [u8; 16] needs { port_guest_mem.GuestMemSys, port_wave_abi.WaveHostSys } fails { win32_sechost_cfgmgr_ext.HostErr } {
+    let target = if has_dst {
+        dst
+    } else {
+        match wh_v3_pow_new_guid() {
+            .Ok(g) => g
+            .Err(e) => fail win32_sechost_cfgmgr_ext.HostErr.of(e)
+        }
+    }
+    let dg = wh_v3_pow_fmt_guid(target)
+    if dg == WH_POW_BALANCED || wh_v3_pow_scheme_exists(dg) {
+        fail win32_sechost_cfgmgr_ext.HostErr.of(WH_ERR_ALREADY_EXISTS)
+    }
+    let (dh, _) = match wh_reg_create(WH_HKEY_LOCAL_MACHINE, "$WH_POW_SCHEMES\\$dg", "", 0u32, WH_KEY_RW) {
+        .Ok(p) => p
+        .Err(e) => fail win32_sechost_cfgmgr_ext.HostErr.of(e)
+    }
+    defer { let _ = wh_reg_close(dh) }
+    if friendly_name is .Some(fn_b) {
+        let e = wh_reg_set_value(dh, "FriendlyName", 1u32, fn_b.view_of())
+        if e != 0u32 { fail win32_sechost_cfgmgr_ext.HostErr.of(e) }
+    }
+    if description is .Some(ds_b) {
+        let e = wh_reg_set_value(dh, "Description", 1u32, ds_b.view_of())
+        if e != 0u32 { fail win32_sechost_cfgmgr_ext.HostErr.of(e) }
+    }
+    for i in 0u64..settings.len() {
+        let ent = settings[i]
+        let p = "$WH_POW_SCHEMES\\$dg\\${wh_v3_pow_fmt_guid(ent.subgroup)}\\${wh_v3_pow_fmt_guid(ent.setting)}"
+        if ent.has_ac {
+            let e = wh_v3_pow_set_dword(p, "ACSettingIndex", ent.ac_value)
+            if e != 0u32 { fail win32_sechost_cfgmgr_ext.HostErr.of(e) }
+        }
+        if ent.has_dc {
+            let e = wh_v3_pow_set_dword(p, "DCSettingIndex", ent.dc_value)
+            if e != 0u32 { fail win32_sechost_cfgmgr_ext.HostErr.of(e) }
+        }
+    }
+    target
+}
+
+// ---------------------------------------------------------------------------
+// `pkg_*` verified directory-fd VFS helpers (`0x07xx` + `WH_SHK_PKG_DIR_*`)
+// ---------------------------------------------------------------------------
+
+priv fn wh_v3_pkg_alloc_fd(guest_path: str) -> u64 needs { port_guest_mem.GuestMemSys, port_wave_abi.WaveHostSys } {
+    let fd = wh_v2_sh_bump_u64(WH_SHK_PKG_DIR_NEXT, 0u64)
+    wh_shared_set_str(WH_SHK_PKG_DIR_PATH, fd, guest_path)
+    fd
+}
+
+priv fn wh_v3_pkg_get_dir(fd: u64) -> str needs { port_guest_mem.GuestMemSys, port_wave_abi.WaveHostSys } fails { win32_sechost_cfgmgr_ext.HostErr } {
+    match wh_shared_get_str(WH_SHK_PKG_DIR_PATH, fd) {
+        .Some(p) if !p.is_empty() => p
+        _ => fail win32_sechost_cfgmgr_ext.HostErr.of(WH_ERR_INVALID_HANDLE)
+    }
+}
+
+priv fn wh_v3_pkg_join(dir: str, name: str) -> str {
+    if dir.ends_with("\\") { "$dir$name" } else { "$dir\\$name" }
+}
+
+priv fn wh_v3_pkg_valid_comp(name: str) -> bool {
+    if name.is_empty() || name == "." || name == ".." { return false }
+    let raw = std.bytes.of_str(name)
+    for b in raw {
+        if b == 0u8 || b == 47u8 || b == 92u8 { return false }
+    }
+    true
+}
+
+priv fn wh_v3_pkg_stat_path(win_path: str) -> Result<(u32, u64, u64, u64), u32> needs { port_guest_mem.GuestMemSys, port_wave_abi.WaveHostSys } {
+    let attrs = wh_file_attrs_w(win_path)
+    if attrs == 0xFFFF_FFFFu32 { return .Err(wh_last_err_or(WH_ERR_FILE_NOT_FOUND)) }
+    // FILE_FLAG_BACKUP_SEMANTICS | FILE_FLAG_OPEN_REPARSE_POINT
+    let h = wh_file_open_w(win_path, 0x0000_0080u32, 7u32, 3u32, 0x0220_0000u32)?
+    defer { let _ = wh_handle_close(h) }
+    let .Some(sc) = wh_scratch_alloc(64u64) else { return .Err(WH_ERR_NOT_ENOUGH_MEMORY) }
+    defer wh_scratch_free(sc)
+    port_guest_mem.GuestMemSys.zero(sc.0, 52u64)
+    let a: [u64; 2] = [h, sc.0]
+    let (ok, err) = wh_call_fwd_bool(port_wave_abi.WAVE_OP_VFS_SEEK_STAT, 11u64, a, WH_ERR_INVALID_HANDLE)
+    if !ok { return .Err(err) }
+    let out_attrs = port_guest_mem.GuestMemSys.rd_u32(sc.0 + 0u64)
+    let dev = port_guest_mem.GuestMemSys.rd_u32(sc.0 + 28u64).to_u64()
+    let sz_hi = port_guest_mem.GuestMemSys.rd_u32(sc.0 + 32u64).to_u64()
+    let sz_lo = port_guest_mem.GuestMemSys.rd_u32(sc.0 + 36u64).to_u64()
+    let ino_hi = port_guest_mem.GuestMemSys.rd_u32(sc.0 + 44u64).to_u64()
+    let ino_lo = port_guest_mem.GuestMemSys.rd_u32(sc.0 + 48u64).to_u64()
+    .Ok((out_attrs, dev, (ino_hi << 32u32) | ino_lo, (sz_hi << 32u32) | sz_lo))
+}
+
+priv fn wh_v3_pkg_check_store_boundaries(inf_root: str, store_root: str) -> u32 needs { port_guest_mem.GuestMemSys, port_wave_abi.WaveHostSys } {
+    let (_, r_dev, _, _) = match wh_v3_pkg_stat_path("C:\\") {
+        .Ok(t) => t
+        .Err(e) => return e
+    }
+    let paths: [str; 2] = [inf_root.clone(), store_root.clone()]
+    for i in 0u64..2u64 {
+        let p = paths[i]
+        if p.is_empty() { continue }
+        match wh_v3_pkg_stat_path(p) {
+            .Ok((attrs, dev, _, _)) => {
+                if (attrs & 0x400u32) != 0u32 { return WH_ERR_ACCESS_DENIED }
+                if r_dev != 0u64 && dev != 0u64 && dev != r_dev { return WH_ERR_ACCESS_DENIED }
+            }
+            .Err(WH_ERR_FILE_NOT_FOUND) | .Err(WH_ERR_PATH_NOT_FOUND) => ()
+            .Err(e) => return e
+        }
+    }
+    0u32
+}
+
+priv fn wh_v3_pkg_is_removable(canonical_c: str) -> bool needs { port_guest_mem.GuestMemSys, port_wave_abi.WaveHostSys } {
+    let root = if canonical_c.len() >= 2u64 {
+        let rb = std.bytes.of_str(canonical_c)
+        let dr = std.text.from_utf8_lossy(rb.view_of()[0u64..2u64])
+        "$dr\\"
+    } else {
+        "C:\\"
+    }
+    let enc = win32_rt_base.utf8_to_utf16le_z(root)
+    let .Some(sc) = wh_scratch_alloc(enc.len()) else { return false }
+    defer wh_scratch_free(sc)
+    if !wh_stage_bytes(sc.0, enc.view_of()) { return false }
+    let a: [u64; 1] = [sc.0]
+    wh_u32(wh_call_ext_safe(WH_SLOT_SECHOST_EXT, "kernel32.dll", "GetDriveTypeW", a) ?? 3u64) == 2u32
+}
+
+priv fn wh_v3_pkg_dos_target(canonical_c: str) -> str needs { port_guest_mem.GuestMemSys, port_wave_abi.WaveHostSys } {
+    let enc = win32_rt_base.utf8_to_utf16le_z("C:")
+    let .Some(sc) = wh_scratch_alloc(1024u64 + enc.len()) else { return canonical_c.clone() }
+    defer wh_scratch_free(sc)
+    if !wh_stage_bytes(sc.0 + 1024u64, enc.view_of()) { return canonical_c.clone() }
+    let a: [u64; 3] = [sc.0 + 1024u64, sc.0, 512u64]
+    let n = wh_call_fwd(port_wave_abi.WAVE_OP_VFS_DEVICE_IO, 1u64, a) ?? 0u64
+    if n == 0u64 { return canonical_c.clone() }
+    let target = wh_read_utf16z_raw(sc.0, 512u64)
+    if target.is_empty() || canonical_c.len() < 2u64 { return canonical_c.clone() }
+    let rb = std.bytes.of_str(canonical_c)
+    let tail = std.text.from_utf8_lossy(rb.view_of()[2u64..rb.len()])
+    "$target$tail"
+}
+
+priv fn wh_v3_pkg_open_vroot() -> win32_sechost_cfgmgr_ext.HostVroot needs { port_guest_mem.GuestMemSys, port_wave_abi.WaveHostSys } fails { win32_sechost_cfgmgr_ext.HostErr } {
+    let (_, dev, _, _) = match wh_v3_pkg_stat_path("C:\\") {
+        .Ok(t) => t
+        .Err(e) => fail win32_sechost_cfgmgr_ext.HostErr.of(e)
+    }
+    let canon = match wh_call_str_out(port_wave_abi.WAVE_OP_VFS_SPECIAL_DIRS, 12u64, 0u64, .None) {
+        (0i32, s) if !s.is_empty() => s
+        _ => "C:\\"
+    }
+    win32_sechost_cfgmgr_ext.HostVroot {
+        canon_root: canon
+        dev
+        root_fd: wh_v3_pkg_alloc_fd("C:\\")
+    }
+}
+
+priv fn wh_v3_pkg_open_mount_c(canonical_c: str) -> win32_sechost_cfgmgr_ext.HostMountOpen needs { port_guest_mem.GuestMemSys, port_wave_abi.WaveHostSys } fails { win32_sechost_cfgmgr_ext.HostErr } {
+    let vroot = wh_v3_pkg_open_vroot()?
+    let norm = canonical_c.replace("/", "\\")
+    let rb = std.bytes.of_str(norm)
+    let tail = if rb.len() >= 2u64 && rb[1u64] == 58u8 {
+        std.text.from_utf8_lossy(rb.view_of()[2u64..rb.len()])
+    } else {
+        norm.clone()
+    }
+    let rel: Vec<str> = []
+    let parts = tail.split("\\")
+    for p in parts {
+        if !p.is_empty() { rel.push(p.clone()) }
+    }
+    let dir_fd = vroot.root_fd
+    win32_sechost_cfgmgr_ext.HostMountOpen { vroot: move vroot, dir_fd, rel_components: move rel }
+}
+
+priv fn wh_v3_pkg_open_child_dir(
+    parent_fd: u64,
+    comp: str,
+    vroot_dev: u64,
+) -> win32_sechost_cfgmgr_ext.HostDirOpen needs { port_guest_mem.GuestMemSys, port_wave_abi.WaveHostSys } fails { win32_sechost_cfgmgr_ext.HostErr } {
+    if !wh_v3_pkg_valid_comp(comp) { fail win32_sechost_cfgmgr_ext.HostErr.of(WH_ERR_INVALID_PARAMETER) }
+    let pdir = wh_v3_pkg_get_dir(parent_fd)?
+    let full = wh_v3_pkg_join(pdir, comp)
+    let (attrs, dev, ino, _) = match wh_v3_pkg_stat_path(full) {
+        .Ok(t) => t
+        .Err(e) => fail win32_sechost_cfgmgr_ext.HostErr.of(e)
+    }
+    if (attrs & 0x400u32) != 0u32 || (attrs & 0x10u32) == 0u32 {
+        fail win32_sechost_cfgmgr_ext.HostErr.of(WH_ERR_ACCESS_DENIED)
+    }
+    if vroot_dev != 0u64 && dev != 0u64 && dev != vroot_dev {
+        fail win32_sechost_cfgmgr_ext.HostErr.of(WH_ERR_ACCESS_DENIED)
+    }
+    win32_sechost_cfgmgr_ext.HostDirOpen {
+        dir_fd: wh_v3_pkg_alloc_fd(full)
+        actual_name: comp.clone()
+        dev
+        ino
+    }
+}
+
+priv fn wh_v3_pkg_ensure_shared_dir(guest_c: str) -> win32_sechost_cfgmgr_ext.HostDirOpen needs { port_guest_mem.GuestMemSys, port_wave_abi.WaveHostSys } fails { win32_sechost_cfgmgr_ext.HostErr } {
+    let norm = guest_c.replace("/", "\\")
+    let rb = std.bytes.of_str(norm)
+    let tail = if rb.len() >= 2u64 && rb[1u64] == 58u8 {
+        std.text.from_utf8_lossy(rb.view_of()[2u64..rb.len()])
+    } else {
+        norm.clone()
+    }
+    let cur = "C:"
+    let last = ""
+    let parts = tail.split("\\")
+    for p in parts {
+        if p.is_empty() { continue }
+        if !wh_v3_pkg_valid_comp(p) { fail win32_sechost_cfgmgr_ext.HostErr.of(WH_ERR_INVALID_PARAMETER) }
+        cur = "$cur\\$p"
+        last = p.clone()
+        let enc = win32_rt_base.utf8_to_utf16le_z(cur)
+        let .Some(sc) = wh_scratch_alloc(enc.len()) else { fail win32_sechost_cfgmgr_ext.HostErr.of(WH_ERR_NOT_ENOUGH_MEMORY) }
+        let staged = wh_stage_bytes(sc.0, enc.view_of())
+        let a: [u64; 2] = [sc.0, 0u64]
+        let (ok, err) = if staged {
+            wh_call_fwd_bool(port_wave_abi.WAVE_OP_VFS_DIR_OP, 0u64, a, WH_ERR_NOT_SUPPORTED)
+        } else {
+            (false, WH_ERR_NOACCESS)
+        }
+        wh_scratch_free(sc)
+        if !ok && err != WH_ERR_ALREADY_EXISTS { fail win32_sechost_cfgmgr_ext.HostErr.of(err) }
+    }
+    let target = if cur == "C:" { "C:\\" } else { cur.clone() }
+    let (attrs, dev, ino, _) = match wh_v3_pkg_stat_path(target) {
+        .Ok(t) => t
+        .Err(e) => fail win32_sechost_cfgmgr_ext.HostErr.of(e)
+    }
+    if (attrs & 0x400u32) != 0u32 || (attrs & 0x10u32) == 0u32 {
+        fail win32_sechost_cfgmgr_ext.HostErr.of(WH_ERR_ACCESS_DENIED)
+    }
+    win32_sechost_cfgmgr_ext.HostDirOpen {
+        dir_fd: wh_v3_pkg_alloc_fd(target)
+        actual_name: last
+        dev
+        ino
+    }
+}
+
+priv fn wh_v3_pkg_create_dir_exclusive(
+    parent_fd: u64,
+    name: str,
+    vroot_dev: u64,
+) -> win32_sechost_cfgmgr_ext.HostDirOpen needs { port_guest_mem.GuestMemSys, port_wave_abi.WaveHostSys } fails { win32_sechost_cfgmgr_ext.HostErr } {
+    if !wh_v3_pkg_valid_comp(name) { fail win32_sechost_cfgmgr_ext.HostErr.of(WH_ERR_INVALID_PARAMETER) }
+    let pdir = wh_v3_pkg_get_dir(parent_fd)?
+    let full = wh_v3_pkg_join(pdir, name)
+    let enc = win32_rt_base.utf8_to_utf16le_z(full)
+    let .Some(sc) = wh_scratch_alloc(enc.len()) else { fail win32_sechost_cfgmgr_ext.HostErr.of(WH_ERR_NOT_ENOUGH_MEMORY) }
+    defer wh_scratch_free(sc)
+    if !wh_stage_bytes(sc.0, enc.view_of()) { fail win32_sechost_cfgmgr_ext.HostErr.of(WH_ERR_NOACCESS) }
+    let a: [u64; 2] = [sc.0, 0u64]
+    let (ok, err) = wh_call_fwd_bool(port_wave_abi.WAVE_OP_VFS_DIR_OP, 0u64, a, WH_ERR_NOT_SUPPORTED)
+    if !ok { fail win32_sechost_cfgmgr_ext.HostErr.of(err) }
+    wh_v3_pkg_open_child_dir(parent_fd, name, vroot_dev)?
+}
+
+priv fn wh_v3_pkg_list_dir(
+    dir_fd: u64,
+    max_entries: u64,
+) -> Vec<str> needs { port_guest_mem.GuestMemSys, port_wave_abi.WaveHostSys } fails { win32_sechost_cfgmgr_ext.HostErr } {
+    let pdir = wh_v3_pkg_get_dir(dir_fd)?
+    let pat = wh_v3_pkg_join(pdir, "*")
+    let items = match wh_file_list_pattern(pat) {
+        .Ok(v) => move v
+        .Err(e) => fail win32_sechost_cfgmgr_ext.HostErr.of(e)
+    }
+    if max_entries > 0u64 && items.len() > max_entries {
+        items.truncate(max_entries)
+    }
+    move items
+}
+
+priv fn wh_v3_pkg_stat_entry(
+    dir_fd: u64,
+    name: str,
+) -> win32_sechost_cfgmgr_ext.HostEntryStat needs { port_guest_mem.GuestMemSys, port_wave_abi.WaveHostSys } fails { win32_sechost_cfgmgr_ext.HostErr } {
+    if !wh_v3_pkg_valid_comp(name) { fail win32_sechost_cfgmgr_ext.HostErr.of(WH_ERR_INVALID_PARAMETER) }
+    let pdir = wh_v3_pkg_get_dir(dir_fd)?
+    let full = wh_v3_pkg_join(pdir, name)
+    let (attrs, dev, ino, size) = match wh_v3_pkg_stat_path(full) {
+        .Ok(t) => t
+        .Err(e) => fail win32_sechost_cfgmgr_ext.HostErr.of(e)
+    }
+    let is_sym = (attrs & 0x400u32) != 0u32
+    let is_dir = !is_sym && (attrs & 0x10u32) != 0u32
+    let is_reg = !is_sym && !is_dir
+    win32_sechost_cfgmgr_ext.HostEntryStat { is_dir, is_reg, is_symlink: is_sym, size, dev, ino }
+}
+
+priv fn wh_v3_pkg_read_file(
+    dir_fd: u64,
+    name: str,
+    max_bytes: u64,
+    vroot_dev: u64,
+) -> win32_sechost_cfgmgr_ext.HostFileRead needs { port_guest_mem.GuestMemSys, port_wave_abi.WaveHostSys } fails { win32_sechost_cfgmgr_ext.HostErr } {
+    if !wh_v3_pkg_valid_comp(name) { fail win32_sechost_cfgmgr_ext.HostErr.of(WH_ERR_INVALID_PARAMETER) }
+    let pdir = wh_v3_pkg_get_dir(dir_fd)?
+    let full = wh_v3_pkg_join(pdir, name)
+    let (attrs, dev, ino, _) = match wh_v3_pkg_stat_path(full) {
+        .Ok(t) => t
+        .Err(e) => fail win32_sechost_cfgmgr_ext.HostErr.of(e)
+    }
+    if (attrs & 0x400u32) != 0u32 || (attrs & 0x10u32) != 0u32 {
+        fail win32_sechost_cfgmgr_ext.HostErr.of(WH_ERR_ACCESS_DENIED)
+    }
+    if vroot_dev != 0u64 && dev != 0u64 && dev != vroot_dev {
+        fail win32_sechost_cfgmgr_ext.HostErr.of(WH_ERR_ACCESS_DENIED)
+    }
+    let data = match wh_file_read_all_bounded(full, max_bytes) {
+        .Ok(v) => move v
+        .Err(e) => fail win32_sechost_cfgmgr_ext.HostErr.of(e)
+    }
+    win32_sechost_cfgmgr_ext.HostFileRead { data: move data, dev, ino, actual_name: name.clone() }
+}
+
+priv fn wh_v3_pkg_write_file_exclusive(
+    dir_fd: u64,
+    name: str,
+    data: [u8],
+    vroot_dev: u64,
+) -> (u64, u64) needs { port_guest_mem.GuestMemSys, port_wave_abi.WaveHostSys } fails { win32_sechost_cfgmgr_ext.HostErr } {
+    if !wh_v3_pkg_valid_comp(name) { fail win32_sechost_cfgmgr_ext.HostErr.of(WH_ERR_INVALID_PARAMETER) }
+    let pdir = wh_v3_pkg_get_dir(dir_fd)?
+    let full = wh_v3_pkg_join(pdir, name)
+    // CREATE_NEW = 1, GENERIC_WRITE = 0x4000_0000
+    let h = match wh_file_open_w(full, 0x4000_0000u32, 0u32, 1u32, 0x80u32) {
+        .Ok(v) => v
+        .Err(e) => fail win32_sechost_cfgmgr_ext.HostErr.of(e)
+    }
+    let off: u64 = 0u64
+    let werr: u32 = 0u32
+    while off < data.len() {
+        let step = std.num.min(data.len() - off, 65536u64)
+        match wh_file_write(h, data[off..(off + step)]) {
+            .Ok(n) => {
+                if n == 0u32 { werr = WH_ERR_ACCESS_DENIED; break }
+                off += n.to_u64()
+            }
+            .Err(e) => { werr = e; break }
+        }
+    }
+    let _ = wh_handle_close(h)
+    if werr != 0u32 { fail win32_sechost_cfgmgr_ext.HostErr.of(werr) }
+    let (_, dev, ino, _) = match wh_v3_pkg_stat_path(full) {
+        .Ok(t) => t
+        .Err(e) => fail win32_sechost_cfgmgr_ext.HostErr.of(e)
+    }
+    if vroot_dev != 0u64 && dev != 0u64 && dev != vroot_dev {
+        fail win32_sechost_cfgmgr_ext.HostErr.of(WH_ERR_ACCESS_DENIED)
+    }
+    (dev, ino)
+}
+
+priv fn wh_v3_pkg_remove_verified(
+    dir_fd: u64,
+    name: str,
+    want_dev: u64,
+    want_ino: u64,
+    vroot_dev: u64,
+    is_dir: bool,
+) -> u32 needs { port_guest_mem.GuestMemSys, port_wave_abi.WaveHostSys } {
+    if !wh_v3_pkg_valid_comp(name) { return WH_ERR_INVALID_PARAMETER }
+    let pdir = match wh_shared_get_str(WH_SHK_PKG_DIR_PATH, dir_fd) {
+        .Some(p) if !p.is_empty() => p
+        _ => return WH_ERR_INVALID_HANDLE
+    }
+    let full = wh_v3_pkg_join(pdir, name)
+    let (attrs, dev, ino, _) = match wh_v3_pkg_stat_path(full) {
+        .Ok(t) => t
+        .Err(e) => return e
+    }
+    if (attrs & 0x400u32) != 0u32 { return WH_ERR_ACCESS_DENIED }
+    if is_dir && (attrs & 0x10u32) == 0u32 { return WH_ERR_ACCESS_DENIED }
+    if !is_dir && (attrs & 0x10u32) != 0u32 { return WH_ERR_ACCESS_DENIED }
+    if (want_dev != 0u64 && dev != want_dev) || (want_ino != 0u64 && ino != want_ino)
+        || (vroot_dev != 0u64 && dev != 0u64 && dev != vroot_dev)
+    {
+        return WH_ERR_ACCESS_DENIED
+    }
+    let enc = win32_rt_base.utf8_to_utf16le_z(full)
+    let .Some(sc) = wh_scratch_alloc(enc.len()) else { return WH_ERR_NOT_ENOUGH_MEMORY }
+    defer wh_scratch_free(sc)
+    if !wh_stage_bytes(sc.0, enc.view_of()) { return WH_ERR_NOACCESS }
+    let subop = if is_dir { 2u64 } else { 4u64 } // RemoveDirectoryW / DeleteFileW
+    let a: [u64; 1] = [sc.0]
+    let (ok, err) = wh_call_fwd_bool(port_wave_abi.WAVE_OP_VFS_DIR_OP, subop, a, if is_dir { WH_ERR_DIR_NOT_EMPTY } else { WH_ERR_ACCESS_DENIED })
+    if ok { 0u32 } else { err }
+}

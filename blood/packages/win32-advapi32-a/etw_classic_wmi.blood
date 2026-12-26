@@ -74,8 +74,7 @@ priv fn classic_enabled_sub(etw: EtwState, key: u64) -> Option<EtwSub> {
     }
 }
 
-/// `RegisterTraceGuidsA` / `RegisterTraceGuidsW`.
-pub fn etw_register_trace_guids(
+priv fn etw_register_trace_guids_prepare(
     mut state: Advapi32AState,
     callback: u64,
     context: u64,
@@ -85,38 +84,38 @@ pub fn etw_register_trace_guids(
     image_va: u64,
     resource_va: u64,
     out_va: u64,
-) -> u32 needs { port_guest_mem.GuestMemSys, Advapi32AHost } {
-    if state.destroyed { return ERR_INVALID_HANDLE }
+) -> Result<Vec<EtwNotif>, u32> needs { port_guest_mem.GuestMemSys, Advapi32AHost } {
+    if state.destroyed { return .Err(ERR_INVALID_HANDLE) }
     if callback == 0u64 || !Advapi32AHost.is_valid_callback(callback)
         || out_va == 0u64 || (count > 0u32 && classes_va == 0u64)
     {
-        return ERR_INVALID_PARAMETER
+        return .Err(ERR_INVALID_PARAMETER)
     }
-    if image_va != 0u64 || resource_va != 0u64 { return ERR_NOT_SUPPORTED }
-    if count.to_u64() > ETW_MAX_PROVIDERS { return ERR_NO_SYSTEM_RESOURCES }
+    if image_va != 0u64 || resource_va != 0u64 { return .Err(ERR_NOT_SUPPORTED) }
+    if count.to_u64() > ETW_MAX_PROVIDERS { return .Err(ERR_NO_SYSTEM_RESOURCES) }
     let bytes = count.to_u64() * 16u64
     let spans: [(u64, u64); 2] = [(out_va, 8u64), (classes_va, bytes)]
-    if !valid_outputs(spans) { return ERR_INVALID_PARAMETER }
+    if !valid_outputs(spans) { return .Err(ERR_INVALID_PARAMETER) }
     let id = match etw_capture(control_va, 16u64) {
         .Ok(b) => Guid { lo: slice_u64_le(b.view_of(), 0u64) ?? 0u64, hi: slice_u64_le(b.view_of(), 8u64) ?? 0u64 }
-        .Err(rc) => return rc
+        .Err(rc) => return .Err(rc)
     }
-    if control_va == 0u64 { return ERR_INVALID_PARAMETER }
+    if control_va == 0u64 { return .Err(ERR_INVALID_PARAMETER) }
     let ids: Vec<Guid> = Vec.with_capacity(count.to_u64())
     for i in 0u64..count.to_u64() {
         let gp = match etw_capture(classes_va + i * 16u64, 8u64) {
             .Ok(b) => slice_u64_le(b.view_of(), 0u64) ?? 0u64
-            .Err(_) => return ERR_INVALID_PARAMETER
+            .Err(_) => return .Err(ERR_INVALID_PARAMETER)
         }
-        if gp == 0u64 { return ERR_INVALID_PARAMETER }
+        if gp == 0u64 { return .Err(ERR_INVALID_PARAMETER) }
         let cg = match etw_capture(gp, 16u64) {
             .Ok(b) => Guid { lo: slice_u64_le(b.view_of(), 0u64) ?? 0u64, hi: slice_u64_le(b.view_of(), 8u64) ?? 0u64 }
-            .Err(_) => return ERR_INVALID_PARAMETER
+            .Err(_) => return .Err(ERR_INVALID_PARAMETER)
         }
         ids.push(cg)
     }
     if state.etw.providers.len() + state.etw.classic.len() >= ETW_MAX_PROVIDERS {
-        return ERR_NO_SYSTEM_RESOURCES
+        return .Err(ERR_NO_SYSTEM_RESOURCES)
     }
     let reg_h = alloc_tagged_handle(mut state, ETW_HANDLE_TAG)
     let class_map: Map<u64, Guid> = Map.new()
@@ -143,7 +142,27 @@ pub fn etw_register_trace_guids(
             }
         }
     }
-    etw_dispatch_notifs(mut state, pending.view_of())
+    .Ok(move pending)
+}
+
+/// `RegisterTraceGuidsA` / `RegisterTraceGuidsW`.
+pub fn etw_register_trace_guids(
+    mut state: Advapi32AState,
+    callback: u64,
+    context: u64,
+    control_va: u64,
+    count: u32,
+    classes_va: u64,
+    image_va: u64,
+    resource_va: u64,
+    out_va: u64,
+) -> u32 needs { port_guest_mem.GuestMemSys, Advapi32AHost } {
+    match etw_register_trace_guids_prepare(
+        mut state, callback, context, control_va, count, classes_va, image_va, resource_va, out_va,
+    ) {
+        .Err(rc) => rc
+        .Ok(pending) => etw_dispatch_notifs(mut state, pending.view_of())
+    }
 }
 
 /// `UnregisterTraceGuids`.

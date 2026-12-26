@@ -432,6 +432,12 @@ priv layer MockHost(multi_session: bool, lsa_scratch: u64, pow_guid: [u8; 16]): 
         _display: Option<str>,
     ) -> u32 { ERROR_SUCCESS }
     fn scm_change_description(_svc: u64, _desc: str) -> u32 { ERROR_SUCCESS }
+    fn scm_change_config2_w(svc: u64, _level: u32, _info_va: u64) -> u32 {
+        if svc == MOCK_SVC_GOOD { ERROR_SUCCESS } else { ERROR_INVALID_HANDLE }
+    }
+    fn scm_query_config2_w(svc: u64, _level: u32, _out_va: u64, _cap: u32, _needed_va: u64) -> u32 {
+        if svc == MOCK_SVC_GOOD { ERROR_SUCCESS } else { ERROR_INVALID_HANDLE }
+    }
     fn scm_query_config(svc: u64) -> HostServiceConfig fails { HostErr } {
         if svc == MOCK_SVC_GOOD {
             return HostServiceConfig {
@@ -576,16 +582,16 @@ test "band constants sorted unique tables and win32-setupapi exclusion" {
         assert(DISPATCH_STRIDE == 16u64)
         assert(DISPATCH_BAND_END == 0xFFFF_4000_6B00_0000u64)
         assert(CFGMGR32_EXPORT_COUNT == 19u64)
-        assert(SECHOST_EXPORT_COUNT == 61u64)
-        assert(EXPORT_COUNT == 80u64)
-        assert(DISPATCH_END == DISPATCH_BASE + 80u64 * 16u64)
+        assert(SECHOST_EXPORT_COUNT == 63u64)
+        assert(EXPORT_COUNT == 82u64)
+        assert(DISPATCH_END == DISPATCH_BASE + 82u64 * 16u64)
         assert(DISPATCH_END <= DISPATCH_BAND_END)
         assert(CFGMGR32_FORWARD_COUNT == 238u64)
-        assert(SECHOST_FORWARD_W12_COUNT == 87u64)
+        assert(SECHOST_FORWARD_W12_COUNT == 85u64)
         assert(SECHOST_FORWARD_SAME_COUNT == 36u64)
         assert(SECHOST_FORWARD_RENAMED_COUNT == 5u64)
-        assert(SECHOST_FORWARD_COUNT == 128u64)
-        assert(FORWARD_COUNT == 366u64)
+        assert(SECHOST_FORWARD_COUNT == 126u64)
+        assert(FORWARD_COUNT == 364u64)
         assert(DATA_EXPORT_COUNT == 0u64)
         assert(FIXED_ORDINAL_COUNT == 0u64)
         assert(!is_dispatch_va(DISPATCH_BASE - 16u64))
@@ -595,13 +601,13 @@ test "band constants sorted unique tables and win32-setupapi exclusion" {
         assert(!is_dispatch_va(DISPATCH_END))
 
         for i in 1u64..19u64 { assert(t_str_lt(CFGMGR32_EXPORT_NAMES[i - 1u64], CFGMGR32_EXPORT_NAMES[i])) }
-        for i in 1u64..61u64 { assert(t_str_lt(SECHOST_EXPORT_NAMES[i - 1u64], SECHOST_EXPORT_NAMES[i])) }
+        for i in 1u64..63u64 { assert(t_str_lt(SECHOST_EXPORT_NAMES[i - 1u64], SECHOST_EXPORT_NAMES[i])) }
         for i in 1u64..238u64 { assert(t_str_lt(CFGMGR32_FORWARDS[i - 1u64], CFGMGR32_FORWARDS[i])) }
-        for i in 1u64..87u64 { assert(t_str_lt(SECHOST_FORWARDS_W12[i - 1u64], SECHOST_FORWARDS_W12[i])) }
+        for i in 1u64..85u64 { assert(t_str_lt(SECHOST_FORWARDS_W12[i - 1u64], SECHOST_FORWARDS_W12[i])) }
         for i in 1u64..36u64 { assert(t_str_lt(SECHOST_FORWARDS_SAME[i - 1u64], SECHOST_FORWARDS_SAME[i])) }
         for i in 1u64..5u64 { assert(t_str_lt(SECHOST_FORWARDS_RENAMED[i - 1u64].0, SECHOST_FORWARDS_RENAMED[i].0)) }
 
-        for i in 0u32..80u32 {
+        for i in 0u32..82u32 {
             assert(ordinal_for_id(i).is_none())
             let .Some(nm) = export_name_by_id(i) else { assert false; break }
             assert(export_id_by_name(nm) == .Some(i))
@@ -609,7 +615,7 @@ test "band constants sorted unique tables and win32-setupapi exclusion" {
             assert(export_id_from_va(va) == .Some(i))
             assert(export_token(i) == .Some(va))
         }
-        assert(export_name_by_id(80u32).is_none())
+        assert(export_name_by_id(82u32).is_none())
         assert(export_dll_by_id(0u32) == .Some(CFGMGR32_DLL))
         assert(export_dll_by_id(19u32) == .Some(SECHOST_DLL))
 
@@ -641,9 +647,9 @@ test "register_exports preserves concrete and preloaded forwards upgrades stubs 
 
         let s1 = register_exports(mut reg)
         assert(s1.cfgmgr_fn_added == 19u64)
-        assert(s1.sechost_fn_added == 61u64)
+        assert(s1.sechost_fn_added == 63u64)
         assert(s1.cfgmgr_fwd_added == 238u64)
-        assert(s1.sechost_fwd_added == 128u64)
+        assert(s1.sechost_fwd_added == 126u64)
         assert(s1.skipped_existing == 0u64)
 
         // advapi32 -> sechost forward closes cleanly on our local .FnPtr (zero cycle).
@@ -663,8 +669,8 @@ test "register_exports preserves concrete and preloaded forwards upgrades stubs 
         let s2 = register_exports(mut reg2)
         assert(s2.skipped_existing == 2u64)
         assert(s2.cfgmgr_fn_added == 18u64)
-        assert(s2.sechost_fn_added == 61u64)
-        assert(s2.sechost_fwd_added == 127u64)
+        assert(s2.sechost_fn_added == 63u64)
+        assert(s2.sechost_fwd_added == 125u64)
         let .Ok(kept) = (try reg2.resolve_detailed(CFGMGR32_DLL, .Name("CM_MapCrToSpErr"))) else { assert false; return }
         assert(kept.target == .FnPtr(0x2222u64))
         let .Ok(upgraded) = (try reg2.resolve_detailed(SECHOST_DLL, .Name("CapabilityCheck"))) else { assert false; return }
@@ -698,6 +704,21 @@ test "cfgmgr pnp power hive and devnode install" {
         // CMP_WaitServicesAvailable fail-closed on Unavailable
         assert(t_call(mut st, "CMP_WaitServicesAvailable", Win64Args.from_regs(0u64, 0u64, 0u64, 0u64, 0u64)) == CR_CALL_NOT_IMPLEMENTED.to_u64())
         assert(t_call(mut st, "CMP_GetServerSideDeviceInstallFlags", Win64Args.from_regs(0u64, 0u64, 0u64, 0u64, 0u64)) == CR_INVALID_POINTER.to_u64())
+
+        // Local Change/QueryServiceConfig2W dispatch fails closed on Unavailable and routes via host when wired.
+        assert(t_call(mut st, "ChangeServiceConfig2W", Win64Args.from_regs(MOCK_SVC_GOOD, 1u64, 0u64, 0u64, rsp)) == 0u64)
+        assert(win32_rt_base.tls_get_last_error() == ERROR_NOT_SUPPORTED)
+        assert(t_call(mut st, "QueryServiceConfig2W", Win64Args.from_regs(MOCK_SVC_GOOD, 1u64, 0u64, 0u64, rsp)) == 0u64)
+        assert(win32_rt_base.tls_get_last_error() == ERROR_NOT_SUPPORTED)
+        let dummy_guid: [u8; 16] = [0u8; 16]
+        provide { MockHost(false, sc, dummy_guid) } {
+            let .Some(cid) = export_id_by_name("ChangeServiceConfig2W") else { assert(false); return }
+            let .Some(qid) = export_id_by_name("QueryServiceConfig2W") else { assert(false); return }
+            assert(dispatch_by_id_with_host(mut st, cid, Win64Args.from_regs(MOCK_SVC_GOOD, 1u64, 0u64, 0u64, rsp)) == .Some(1u64))
+            assert(dispatch_by_id_with_host(mut st, qid, Win64Args.from_regs(MOCK_SVC_GOOD, 1u64, 0u64, 0u64, rsp)) == .Some(1u64))
+            assert(dispatch_by_id_with_host(mut st, qid, Win64Args.from_regs(0xDEADu64, 1u64, 0u64, 0u64, rsp)) == .Some(0u64))
+            assert(win32_rt_base.tls_get_last_error() == ERROR_INVALID_HANDLE)
+        }
 
         // Synthetic REGF hive parse + bad checksum/magic
         let hive = t_build_minimal_pow_hive()

@@ -1,0 +1,92 @@
+// SPDX-License-Identifier: LGPL-2.1-or-later
+// Ported from crates/win32-rt/src/misc/crypt32/{retail50,runtime,signing,sip,store}.rs
+// and store/{bundle,control,ctl,keys,links,lists,named,serialize}.rs (LGPL-2.1-or-later).
+// Copyright 2002 Mike McCormack for CodeWeavers, 2004-2009 Juan Lang,
+// and the Wine project authors.
+
+/// Ownership-transfer lease service and unlocked re-entrant dispatchers for
+/// `win32_crypt32_b` (slot `0x14`), allowing `CryptSetAsyncParam` replacement
+/// and `CryptCloseAsyncHandle` cleanup callbacks to re-enter `CryptGetAsyncParam`
+/// without `BUSY`.
+namespace win32_crypt32_b
+
+/// Ownership-transfer lease over `Crypt32BState` (matches `gen_win32_shards.py`
+/// `"lease_service": true` `SlotLease_crypt32_b` contract).
+pub service Crypt32BStateLease {
+    fn take() -> Option<Crypt32BState>
+    fn put(move st: Crypt32BState)
+}
+
+/// Outcome of `try_dispatch_unlocked`.
+@derive(Copy, Eq, Show)
+pub enum Crypt32BUnlockedResult {
+    Handled(u64)
+    StateUnavailable
+    Fallback
+}
+
+priv fn release_async_param_unlocked(
+    p: AsyncParam,
+    invoke_cb: bool,
+) -> bool needs { port_guest_mem.GuestMemSys, Crypt32BHost, Crypt32BStateLease } {
+    if invoke_cb && p.free_fn != 0u64 && Crypt32BHost.is_valid_callback(p.free_fn) {
+        let id_arg = if p.is_resource { p.res_id.to_u64() } else { p.oid_va }
+        let _ = Crypt32BHost.call_guest(p.free_fn, id_arg, p.value, 0u64, 0u64)
+    }
+    if p.oid_va != 0u64 {
+        let .Some(st) = Crypt32BStateLease.take() else { return false }
+        heap_free_ptr(mut st, p.oid_va)
+        Crypt32BStateLease.put(move st)
+    }
+    true
+}
+
+priv fn crypt_set_async_param_unlocked(
+    handle: u64,
+    id_va: u64,
+    value: u64,
+    free_fn: u64,
+) -> Crypt32BUnlockedResult needs { port_guest_mem.GuestMemSys, Crypt32BHost, Crypt32BStateLease } {
+    let .Some(st) = Crypt32BStateLease.take() else { return .StateUnavailable }
+    let prep = crypt_set_async_param_prepare(mut st, handle, id_va, value, free_fn)
+    Crypt32BStateLease.put(move st)
+    match prep {
+        .Err(rc) => .Handled(bool_to_rax(rc))
+        .Ok(.Some((old, invoke))) => {
+            if !release_async_param_unlocked(old, invoke) { return .StateUnavailable }
+            .Handled(bool_to_rax(WIN32_TRUE))
+        }
+        .Ok(.None) => .Handled(bool_to_rax(WIN32_TRUE))
+    }
+}
+
+priv fn crypt_close_async_handle_unlocked(
+    handle: u64,
+) -> Crypt32BUnlockedResult needs { port_guest_mem.GuestMemSys, Crypt32BHost, Crypt32BStateLease } {
+    let .Some(st) = Crypt32BStateLease.take() else { return .StateUnavailable }
+    let removed = st.async_bags.remove(handle)
+    Crypt32BStateLease.put(move st)
+    let .Some(bag) = removed else {
+        return .Handled(bool_to_rax(crypt_error(ERROR_INVALID_HANDLE)))
+    }
+    while bag.params.try_pop() is .Some(p) {
+        if !release_async_param_unlocked(p, true) { return .StateUnavailable }
+    }
+    .Handled(bool_to_rax(WIN32_TRUE))
+}
+
+/// Dispatch async-param cleanup exports in `win32_crypt32_b` without holding
+/// `SLOT_CRYPT32_B` state across guest cleanup callbacks.
+pub fn try_dispatch_unlocked(
+    va: u64,
+    a: Win64Args,
+) -> Crypt32BUnlockedResult needs { port_guest_mem.GuestMemSys, Crypt32BHost, Crypt32BStateLease } {
+    let .Some(id) = export_id_from_va(DISPATCH_BASE, DISPATCH_STRIDE, va) else {
+        return .Fallback
+    }
+    match id {
+        52u32 => crypt_close_async_handle_unlocked(a.rcx)
+        63u32 => crypt_set_async_param_unlocked(a.rcx, a.rdx, a.r8, a.r9)
+        _ => .Fallback
+    }
+}

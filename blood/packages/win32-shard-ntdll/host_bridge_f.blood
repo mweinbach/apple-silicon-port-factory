@@ -152,7 +152,7 @@ priv layer WaveWintrustExtHost: win32_wintrust_ext.WintrustExtHost needs {
     ) -> Option<bool> {
         wh_rsa_verify_pkcs1(wh_calg_to_shim(alg), modulus, exponent, digest, signature)
     }
-    fn verify_cert_signed_by_der(_s: [u8], _i: [u8]) -> Option<bool> { .None }
+    fn verify_cert_signed_by_der(s: [u8], i: [u8]) -> Option<bool> { wh_v3_verify_cert_der(s, i) }
     fn verify_cmsg_signer_info_signature(_s: u64, _c: [u8]) -> Option<bool> { .None }
 
     fn reg_open_or_create(root: u64, subkey: str, create: bool) -> win32_wintrust_ext.HostU64 {
@@ -370,7 +370,7 @@ priv layer WaveWintrustExtHost: win32_wintrust_ext.WintrustExtHost needs {
         let a: [u64; 6] = [store, encoding.to_u64(), sc.0, der.len(), disp.to_u64(), 0u64]
         (wh_call_ext_safe(WH_SLOT_WINTRUST_EXT, "crypt32.dll", "CertAddEncodedCertificateToStore", a) ?? 0u64) != 0u64
     }
-    fn cert_copy_store_certs_with_props(_s: u64, _d: u64) {}
+    fn cert_copy_store_certs_with_props(s: u64, d: u64) { wh_v3_cert_copy_store_with_props(s, d) }
     fn cert_enum_in_store(store: u64, prev: u64) -> u64 {
         let a: [u64; 2] = [store, prev]
         wh_call_ext_safe(WH_SLOT_WINTRUST_EXT, "crypt32.dll", "CertEnumCertificatesInStore", a) ?? 0u64
@@ -606,7 +606,7 @@ priv layer WaveSechostCfgmgrHost(
     fn submit_device_change_worker() {}
     fn local_alloc(bytes: u64, zero: bool) -> Option<u64> { wh_local_alloc(if zero { 0x40u32 } else { 0u32 }, bytes) }
     fn local_free(ptr: u64) -> bool { wh_local_free(ptr) }
-    fn register_cred_free_owner(_ptr: u64) {}
+    fn register_cred_free_owner(ptr: u64) { if ptr != 0u64 { wh_v2_sh_set_u64(WH_SHK_CRED_OWNER, ptr, 1u64) } }
     fn process_heap_alloc(bytes: u64) -> Option<u64> { wh_heap_alloc(bytes, false) }
     fn process_heap_free(ptr: u64) -> bool { wh_heap_free(ptr) }
 
@@ -709,7 +709,7 @@ priv layer WaveSechostCfgmgrHost(
         win32_sechost_cfgmgr_ext.HostRegValue { reg_type: port_guest_mem.GuestMemSys.rd_u32(sc.0), data: wh_read_raw_vec(ob.0, got) }
     }
 
-    fn cm_local_machine(machine: u64) -> bool { machine == 0u64 }
+    fn cm_local_machine(machine: u64) -> bool { wh_v3_cm_local_machine(machine) }
     fn cm_locate_root_devnode(machine: u64) -> u32 {
         let .Some(sc) = wh_scratch_alloc(8u64) else { return WH_CR_CALL_NOT_IMPL }
         defer wh_scratch_free(sc)
@@ -739,21 +739,21 @@ priv layer WaveSechostCfgmgrHost(
         WH_E_NOTIMPL_U32
     }
     fn install_devnode_via_setupapi(_d: u32, _id: [u16], _inf: [u16]) -> u32 { WH_ERR_NOT_SUPPORTED }
-    fn pow_apply() -> u32 { WH_ERR_NOT_SUPPORTED }
-    fn pow_write_index(_dc: bool, _s: [u8; 16], _sg: [u8; 16], _st: [u8; 16], _v: u32) -> u32 { WH_ERR_NOT_SUPPORTED }
-    fn pow_write_text(_s: [u8; 16], _n: str, _u: [u8]) -> u32 { WH_ERR_NOT_SUPPORTED }
-    fn pow_set_active(_s: [u8; 16]) -> u32 { WH_ERR_NOT_SUPPORTED }
-    fn pow_restore_default(_s: [u8; 16]) -> u32 { WH_ERR_NOT_SUPPORTED }
-    fn pow_restore_all() -> u32 { WH_ERR_NOT_SUPPORTED }
-    fn pow_duplicate(_s: [u8; 16], _hd: bool, _d: [u8; 16]) -> [u8; 16] fails { win32_sechost_cfgmgr_ext.HostErr } {
-        fail win32_sechost_cfgmgr_ext.HostErr.of(WH_ERR_NOT_SUPPORTED)
+    fn pow_apply() -> u32 { wh_v3_pow_apply() }
+    fn pow_write_index(dc: bool, s: [u8; 16], sg: [u8; 16], st: [u8; 16], v: u32) -> u32 { wh_v3_pow_write_index(dc, s, sg, st, v) }
+    fn pow_write_text(s: [u8; 16], n: str, u: [u8]) -> u32 { wh_v3_pow_write_text(s, n, u) }
+    fn pow_set_active(s: [u8; 16]) -> u32 { wh_v3_pow_set_active(s) }
+    fn pow_restore_default(s: [u8; 16]) -> u32 { wh_v3_pow_restore_default(s) }
+    fn pow_restore_all() -> u32 { wh_v3_pow_restore_all() }
+    fn pow_duplicate(s: [u8; 16], hd: bool, d: [u8; 16]) -> [u8; 16] fails { win32_sechost_cfgmgr_ext.HostErr } {
+        wh_v3_pow_duplicate(s, hd, d)?
     }
-    fn pow_delete(_s: [u8; 16]) -> u32 { WH_ERR_NOT_SUPPORTED }
+    fn pow_delete(s: [u8; 16]) -> u32 { wh_v3_pow_delete(s) }
     fn pow_import(
-        _hd: bool, _d: [u8; 16], _fn: Option<Vec<u8>>, _ds: Option<Vec<u8>>,
-        _st: Vec<win32_sechost_cfgmgr_ext.PowSettingEntry>,
+        hd: bool, d: [u8; 16], fn_b: Option<Vec<u8>>, ds: Option<Vec<u8>>,
+        st: Vec<win32_sechost_cfgmgr_ext.PowSettingEntry>,
     ) -> [u8; 16] fails { win32_sechost_cfgmgr_ext.HostErr } {
-        fail win32_sechost_cfgmgr_ext.HostErr.of(WH_ERR_NOT_SUPPORTED)
+        wh_v3_pow_import(hd, d, fn_b, ds, st)?
     }
     fn pow_read_guest_file(win_path: str) -> Vec<u8> fails { win32_sechost_cfgmgr_ext.HostErr } {
         match wh_file_read_all_bounded(win_path, 4u64 * 1024u64 * 1024u64) {
@@ -770,39 +770,43 @@ priv layer WaveSechostCfgmgrHost(
         wh_v2_setup_display_inf_paths()
     }
 
-    fn pkg_check_store_boundaries(_i: str, _s: str) -> u32 { 0u32 }
-    fn pkg_is_removable(_c: str) -> bool { false }
-    fn pkg_dos_target(canonical_c: str) -> str { canonical_c.clone() }
+    fn pkg_check_store_boundaries(i: str, s: str) -> u32 { wh_v3_pkg_check_store_boundaries(i, s) }
+    fn pkg_is_removable(c: str) -> bool { wh_v3_pkg_is_removable(c) }
+    fn pkg_dos_target(canonical_c: str) -> str { wh_v3_pkg_dos_target(canonical_c) }
     fn pkg_open_vroot() -> win32_sechost_cfgmgr_ext.HostVroot fails { win32_sechost_cfgmgr_ext.HostErr } {
-        fail win32_sechost_cfgmgr_ext.HostErr.of(WH_ERR_PATH_NOT_FOUND)
+        wh_v3_pkg_open_vroot()?
     }
-    fn pkg_open_mount_c(_c: str) -> win32_sechost_cfgmgr_ext.HostMountOpen fails { win32_sechost_cfgmgr_ext.HostErr } {
-        fail win32_sechost_cfgmgr_ext.HostErr.of(WH_ERR_PATH_NOT_FOUND)
+    fn pkg_open_mount_c(c: str) -> win32_sechost_cfgmgr_ext.HostMountOpen fails { win32_sechost_cfgmgr_ext.HostErr } {
+        wh_v3_pkg_open_mount_c(c)?
     }
-    fn pkg_open_child_dir(_p: u64, _c: str, _d: u64, _v: str) -> win32_sechost_cfgmgr_ext.HostDirOpen fails { win32_sechost_cfgmgr_ext.HostErr } {
-        fail win32_sechost_cfgmgr_ext.HostErr.of(WH_ERR_FILE_NOT_FOUND)
+    fn pkg_open_child_dir(p: u64, c: str, d: u64, _v: str) -> win32_sechost_cfgmgr_ext.HostDirOpen fails { win32_sechost_cfgmgr_ext.HostErr } {
+        wh_v3_pkg_open_child_dir(p, c, d)?
     }
-    fn pkg_ensure_shared_dir(_g: str) -> win32_sechost_cfgmgr_ext.HostDirOpen fails { win32_sechost_cfgmgr_ext.HostErr } {
-        fail win32_sechost_cfgmgr_ext.HostErr.of(WH_ERR_PATH_NOT_FOUND)
+    fn pkg_ensure_shared_dir(g: str) -> win32_sechost_cfgmgr_ext.HostDirOpen fails { win32_sechost_cfgmgr_ext.HostErr } {
+        wh_v3_pkg_ensure_shared_dir(g)?
     }
-    fn pkg_create_dir_exclusive(_p: u64, _n: str, _d: u64, _v: str) -> win32_sechost_cfgmgr_ext.HostDirOpen fails { win32_sechost_cfgmgr_ext.HostErr } {
-        fail win32_sechost_cfgmgr_ext.HostErr.of(WH_ERR_NOT_SUPPORTED)
+    fn pkg_create_dir_exclusive(p: u64, n: str, d: u64, _v: str) -> win32_sechost_cfgmgr_ext.HostDirOpen fails { win32_sechost_cfgmgr_ext.HostErr } {
+        wh_v3_pkg_create_dir_exclusive(p, n, d)?
     }
-    fn pkg_close_dir(_d: u64) {}
-    fn pkg_list_dir(_d: u64, _m: u64) -> Vec<str> fails { win32_sechost_cfgmgr_ext.HostErr } {
-        fail win32_sechost_cfgmgr_ext.HostErr.of(WH_ERR_NOT_SUPPORTED)
+    fn pkg_close_dir(d: u64) { wh_shared_remove(WH_SHK_PKG_DIR_PATH, d) }
+    fn pkg_list_dir(d: u64, m: u64) -> Vec<str> fails { win32_sechost_cfgmgr_ext.HostErr } {
+        wh_v3_pkg_list_dir(d, m)?
     }
-    fn pkg_stat_entry(_d: u64, _n: str) -> win32_sechost_cfgmgr_ext.HostEntryStat fails { win32_sechost_cfgmgr_ext.HostErr } {
-        fail win32_sechost_cfgmgr_ext.HostErr.of(WH_ERR_FILE_NOT_FOUND)
+    fn pkg_stat_entry(d: u64, n: str) -> win32_sechost_cfgmgr_ext.HostEntryStat fails { win32_sechost_cfgmgr_ext.HostErr } {
+        wh_v3_pkg_stat_entry(d, n)?
     }
-    fn pkg_read_file(_d: u64, _n: str, _m: u64, _dv: u64, _v: str) -> win32_sechost_cfgmgr_ext.HostFileRead fails { win32_sechost_cfgmgr_ext.HostErr } {
-        fail win32_sechost_cfgmgr_ext.HostErr.of(WH_ERR_FILE_NOT_FOUND)
+    fn pkg_read_file(d: u64, n: str, m: u64, dv: u64, _v: str) -> win32_sechost_cfgmgr_ext.HostFileRead fails { win32_sechost_cfgmgr_ext.HostErr } {
+        wh_v3_pkg_read_file(d, n, m, dv)?
     }
-    fn pkg_write_file_exclusive(_d: u64, _n: str, _dt: [u8], _dv: u64, _v: str) -> (u64, u64) fails { win32_sechost_cfgmgr_ext.HostErr } {
-        fail win32_sechost_cfgmgr_ext.HostErr.of(WH_ERR_NOT_SUPPORTED)
+    fn pkg_write_file_exclusive(d: u64, n: str, dt: [u8], dv: u64, _v: str) -> (u64, u64) fails { win32_sechost_cfgmgr_ext.HostErr } {
+        wh_v3_pkg_write_file_exclusive(d, n, dt, dv)?
     }
-    fn pkg_unlink_verified(_d: u64, _n: str, _dv: u64, _i: u64, _vd: u64, _v: str) -> u32 { WH_ERR_NOT_SUPPORTED }
-    fn pkg_rmdir_verified(_d: u64, _n: str, _dv: u64, _i: u64, _vd: u64, _v: str) -> u32 { WH_ERR_NOT_SUPPORTED }
+    fn pkg_unlink_verified(d: u64, n: str, dv: u64, i: u64, vd: u64, _v: str) -> u32 {
+        wh_v3_pkg_remove_verified(d, n, dv, i, vd, false)
+    }
+    fn pkg_rmdir_verified(d: u64, n: str, dv: u64, i: u64, vd: u64, _v: str) -> u32 {
+        wh_v3_pkg_remove_verified(d, n, dv, i, vd, true)
+    }
     fn vfs_create_dir_all(win_path: str) -> u32 {
         let enc = win32_rt_base.utf8_to_utf16le_z(win_path)
         let .Some(sc) = wh_scratch_alloc(enc.len()) else { return WH_ERR_NOT_ENOUGH_MEMORY }
@@ -1088,8 +1092,15 @@ priv layer WaveSechostCfgmgrHost(
         defer wh_scratch_free(sc)
         if !wh_stage_bytes(sc.0 + 16u64, de.view_of()) { return WH_ERR_NOACCESS }
         port_guest_mem.GuestMemSys.wr_u64(sc.0, sc.0 + 16u64)
-        let a: [u64; 3] = [svc, 1u64, sc.0]
-        let (ok, err) = wh_call_ext_bool(WH_SLOT_SECHOST_EXT, "advapi32.dll", "ChangeServiceConfig2W", a, WH_ERR_NOT_SUPPORTED)
+        let (ok, err) = wh_v3_scm_change_config2_w(sh, svc, 1u32, sc.0)
+        if ok { 0u32 } else { err }
+    }
+    fn scm_change_config2_w(svc: u64, level: u32, info_va: u64) -> u32 {
+        let (ok, err) = wh_v3_scm_change_config2_w(sh, svc, level, info_va)
+        if ok { 0u32 } else { err }
+    }
+    fn scm_query_config2_w(svc: u64, level: u32, out_va: u64, cap: u32, needed_va: u64) -> u32 {
+        let (ok, err) = wh_v3_scm_query_config2_w(sh, svc, level, out_va, cap, needed_va)
         if ok { 0u32 } else { err }
     }
     fn scm_query_config(svc: u64) -> win32_sechost_cfgmgr_ext.HostServiceConfig fails { win32_sechost_cfgmgr_ext.HostErr } {
@@ -1101,8 +1112,8 @@ priv layer WaveSechostCfgmgrHost(
         if !ok { fail win32_sechost_cfgmgr_ext.HostErr.of(err) }
         let base = sc.0 + 16u64
         let desc: str = {
-            let da: [u64; 5] = [svc, 1u64, sc.0 + 4128u64, 4000u64, sc.0 + 8u64]
-            if (wh_call_ext_safe(WH_SLOT_SECHOST_EXT, "advapi32.dll", "QueryServiceConfig2W", da) ?? 0u64) != 0u64 {
+            let (dok, _) = wh_v3_scm_query_config2_w(sh, svc, 1u32, sc.0 + 4128u64, 4000u32, sc.0 + 8u64)
+            if dok {
                 wh_sc_read_opt_str_ptr(port_guest_mem.GuestMemSys.rd_u64(sc.0 + 4128u64))
             } else {
                 ""
@@ -1163,8 +1174,11 @@ priv layer WaveSechostCfgmgrHost(
         wh_v2_scm_subscribe_change(sh, h, e, c, ct, o)
     }
     fn scm_unsubscribe_change(s: u64) { wh_v2_scm_unsubscribe_change(sh, s) }
-    fn rpc_bind_local_scm() -> u64 { 0u64 }
-    fn rpc_current_call_handle() -> u64 { 0u64 }
+    fn rpc_bind_local_scm() -> u64 { wh_v3_rpc_bind_local_scm() }
+    fn rpc_current_call_handle() -> u64 {
+        let empty: [u64; 0] = []
+        wh_call_ext_safe(WH_SLOT_SECHOST_EXT, "rpcrt4.dll", "I_RpcGetCurrentCallHandle", empty) ?? 0u64
+    }
     fn rpc_impersonate_client(binding: u64) -> u32 {
         let a: [u64; 1] = [binding]
         wh_call_ext_u32(WH_SLOT_SECHOST_EXT, "rpcrt4.dll", "RpcImpersonateClient", a, WH_ERR_NOT_SUPPORTED)

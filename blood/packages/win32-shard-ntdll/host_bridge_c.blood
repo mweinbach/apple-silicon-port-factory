@@ -108,7 +108,10 @@ priv layer WaveNtdllDHost: win32_ntdll_d.NtdllDHost needs {
     fn now_filetime() -> u64 { wh_now_filetime() ?? 0u64 }
     fn heap_alloc(bytes: u64, zero: bool) -> u64 { wh_heap_alloc(bytes, zero) ?? 0u64 }
     fn heap_free(ptr: u64) -> bool { wh_heap_free(ptr) }
-    fn set_ucrt_errno(_code: i32) {}
+    fn set_ucrt_errno(code: i32) {
+        let a: [u64; 1] = [code.cast_unsigned().to_u64()]
+        let _ = wh_call_ext_safe(WH_SLOT_NTDLL_D, "ucrtbase.dll", "_set_errno", a)
+    }
     fn call_guest3(fn_va: u64, a0: u64, a1: u64, a2: u64) -> Option<u64> {
         let a: [u64; 3] = [a0, a1, a2]
         let (rc, r0) = wh_call_guest(fn_va, a)
@@ -122,7 +125,7 @@ priv layer WaveNtdllDHost: win32_ntdll_d.NtdllDHost needs {
             wh_map_case_unit(unit, true)
         }
     }
-    fn vsnwprintf_s(_d: u64, _r: u64, _m: u64, _f: [u16], _s: [u64]) -> Option<i32> { .None }
+    fn vsnwprintf_s(d: u64, r: u64, m: u64, f: [u16], s: [u64]) -> Option<i32> { wh_v3_vsnwprintf_s(d, r, m, f, s) }
 
     fn handle_exists(h: u64) -> bool { wh_handle_kind(h).is_some() }
     fn handle_type_name(h: u64) -> Option<str> {
@@ -400,7 +403,7 @@ priv layer WaveNtdllDHost: win32_ntdll_d.NtdllDHost needs {
     fn vm_check_process_handle(h: u64) -> i32 {
         if wh_v2_is_self_process(h) { WH_ST_SUCCESS } else { WH_ST_INVALID_HANDLE }
     }
-    fn vm_registered_mapped_view_base(_addr: u64) -> Option<u64> { .None }
+    fn vm_registered_mapped_view_base(addr: u64) -> Option<u64> { wh_v3_vm_mapped_view_base(addr) }
     fn section_file_disk_len(file_h: u64) -> win32_ntdll_d.U64Status {
         let ft = wh_file_type(file_h)
         if ft == 0u32 { return .Err(WH_ST_INVALID_HANDLE) }
@@ -673,7 +676,7 @@ priv layer WaveNtdllDHost: win32_ntdll_d.NtdllDHost needs {
     fn proc_child_pid(_h: u64) -> Option<u32> { .None }
     fn proc_suspend_child(_h: u64) -> i32 { WH_ST_NOT_SUPPORTED }
     fn proc_resume_child(_h: u64) -> i32 { WH_ST_NOT_SUPPORTED }
-    fn proc_resume_current_threads() -> i32 { WH_ST_NOT_SUPPORTED }
+    fn proc_resume_current_threads() -> i32 { wh_v3_proc_resume_current_threads() }
     fn proc_snapshot_live_child_pids() -> Vec<u32> { [] }
     fn proc_open_current_handle(handle_flags: u32) -> u64 {
         let .Some(sc) = wh_scratch_alloc(8u64) else { return 0u64 }

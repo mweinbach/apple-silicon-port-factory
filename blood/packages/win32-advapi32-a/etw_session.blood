@@ -214,33 +214,32 @@ priv fn session_by_name(etw: EtwState, name: str) -> Result<u64, u32> {
     .Err(ERR_WMI_INSTANCE_NOT_FOUND)
 }
 
-/// `ControlTrace{A,W}`, `QueryTrace{A,W}`, `UpdateTrace{A,W}`, `StopTrace{A,W}`, `FlushTrace{A,W}`.
-pub fn etw_control_trace(
+priv fn etw_control_trace_prepare(
     mut state: Advapi32AState,
     handle_in: u64,
     name_va: u64,
     data_va: u64,
     code: u32,
     wide: bool,
-) -> u32 needs { port_guest_mem.GuestMemSys, Advapi32AHost } {
-    if code > 3u32 || (handle_in == 0u64 && name_va == 0u64) { return ERR_INVALID_PARAMETER }
+) -> Result<(u32, Vec<EtwNotif>), u32> needs { port_guest_mem.GuestMemSys } {
+    if code > 3u32 || (handle_in == 0u64 && name_va == 0u64) { return .Err(ERR_INVALID_PARAMETER) }
     let slots = match read_prop_slots(data_va) {
         .Ok(s) => s
-        .Err(rc) => return rc
+        .Err(rc) => return .Err(rc)
     }
     let h = if name_va != 0u64 {
         let nm = match read_etw_logger_name(name_va, wide) {
             .Ok(s) => move s
-            .Err(rc) => return rc
+            .Err(rc) => return .Err(rc)
         }
         match session_by_name(state.etw, nm) {
             .Ok(sh) => sh
-            .Err(rc) => return rc
+            .Err(rc) => return .Err(rc)
         }
     } else {
         handle_in
     }
-    let .Some(mut_s) = state.etw.sessions.remove(h) else { return ERR_WMI_INSTANCE_NOT_FOUND }
+    let .Some(mut_s) = state.etw.sessions.remove(h) else { return .Err(ERR_WMI_INSTANCE_NOT_FOUND) }
     if code == 2u32 {
         let max_v = port_guest_mem.GuestMemSys.rd_u32(data_va + 56u64)
         let mode = port_guest_mem.GuestMemSys.rd_u32(data_va + 64u64)
@@ -248,20 +247,20 @@ pub fn etw_control_trace(
         let wflags = port_guest_mem.GuestMemSys.rd_u32(data_va + 44u64)
         if (wflags & WNODE_FLAG_TRACED_GUID) == 0u32 {
             state.etw.sessions.insert(h, move mut_s)
-            return ERR_INVALID_PARAMETER
+            return .Err(ERR_INVALID_PARAMETER)
         }
         if mode != TRACE_REALTIME || port_guest_mem.GuestMemSys.rd_u32(data_va + 72u64) != 0u32
             || slots.file != 0u64 || (wflags & (0xFFFF_FFFFu32 ^ WNODE_FLAG_TRACED_GUID)) != 0u32
         {
             state.etw.sessions.insert(h, move mut_s)
-            return ERR_NOT_SUPPORTED
+            return .Err(ERR_NOT_SUPPORTED)
         }
         let old_max = mut_s.maximum
         let old_flush = mut_s.flush
         if max_v != 0u32 {
             if max_v < mut_s.minimum || max_v.to_u64() * mut_s.buffer_kb.to_u64() > 8192u64 {
                 state.etw.sessions.insert(h, move mut_s)
-                return ERR_INVALID_PARAMETER
+                return .Err(ERR_INVALID_PARAMETER)
             }
             mut_s.maximum = max_v
         }
@@ -271,10 +270,10 @@ pub fn etw_control_trace(
             mut_s.maximum = old_max
             mut_s.flush = old_flush
             state.etw.sessions.insert(h, move mut_s)
-            return if frc == ERR_MORE_DATA { ERR_BAD_LENGTH } else { frc }
+            return .Err(if frc == ERR_MORE_DATA { ERR_BAD_LENGTH } else { frc })
         }
         state.etw.sessions.insert(h, move mut_s)
-        return ERR_SUCCESS
+        return .Ok((ERR_SUCCESS, Vec.new()))
     }
     let frc = fill_prop_slots(slots, data_va, mut_s, wide)
     if code == 1u32 {
@@ -304,12 +303,29 @@ pub fn etw_control_trace(
                 etw_notif_append(mut notifs, cn.view_of())
             }
         }
-        let nrc = etw_dispatch_notifs(mut state, notifs.view_of())
-        if nrc != 0u32 { return nrc }
-        return frc
+        return .Ok((frc, move notifs))
     }
     state.etw.sessions.insert(h, move mut_s)
-    frc
+    .Ok((frc, Vec.new()))
+}
+
+/// `ControlTrace{A,W}`, `QueryTrace{A,W}`, `UpdateTrace{A,W}`, `StopTrace{A,W}`, `FlushTrace{A,W}`.
+pub fn etw_control_trace(
+    mut state: Advapi32AState,
+    handle_in: u64,
+    name_va: u64,
+    data_va: u64,
+    code: u32,
+    wide: bool,
+) -> u32 needs { port_guest_mem.GuestMemSys, Advapi32AHost } {
+    match etw_control_trace_prepare(mut state, handle_in, name_va, data_va, code, wide) {
+        .Err(rc) => rc
+        .Ok((frc, notifs)) => {
+            if notifs.is_empty() { return frc }
+            let nrc = etw_dispatch_notifs(mut state, notifs.view_of())
+            if nrc != 0u32 { nrc } else { frc }
+        }
+    }
 }
 
 /// `QueryAllTracesA` / `QueryAllTracesW`.
@@ -366,29 +382,29 @@ pub fn etw_trace_set_information(
     ERR_SUCCESS
 }
 
-priv fn etw_configure(
+priv fn etw_configure_prepare(
     mut state: Advapi32AState,
     h: u64,
     provider_va: u64,
     control: u32,
     sub_in: EtwSub,
     source: Guid,
-) -> u32 needs { port_guest_mem.GuestMemSys, Advapi32AHost } {
-    if provider_va == 0u64 || control > 2u32 || h == 0u64 { return ERR_INVALID_PARAMETER }
+) -> Result<Vec<EtwNotif>, u32> needs { port_guest_mem.GuestMemSys } {
+    if provider_va == 0u64 || control > 2u32 || h == 0u64 { return .Err(ERR_INVALID_PARAMETER) }
     if (sub_in.properties & (0xFFFF_FFFFu32 ^ (0x10u32 | 0x200u32 | ETW_PROVIDER_GROUP))) != 0u32 {
-        return ERR_NOT_SUPPORTED
+        return .Err(ERR_NOT_SUPPORTED)
     }
     let id = rd_guid(provider_va) ?? guid_zero()
-    if !state.etw.sessions.contains(h) { return ERR_INVALID_HANDLE }
+    if !state.etw.sessions.contains(h) { return .Err(ERR_INVALID_HANDLE) }
     let sub = sub_in
     if (sub.properties & ETW_PROVIDER_GROUP) != 0u32 {
-        let .Some(mut_s) = state.etw.sessions.remove(h) else { return ERR_INVALID_HANDLE }
+        let .Some(mut_s) = state.etw.sessions.remove(h) else { return .Err(ERR_INVALID_HANDLE) }
         if control == 1u32 {
             if sub.any == 0u64 { sub.any = 0xFFFF_FFFF_FFFF_FFFFu64 }
             mut_s.groups.insert(id, sub)
         } else if !mut_s.groups.contains(id) {
             state.etw.sessions.insert(h, move mut_s)
-            return ERR_NOT_FOUND
+            return .Err(ERR_NOT_FOUND)
         } else if control == 0u32 {
             let _ = mut_s.groups.remove(id)
         }
@@ -409,7 +425,7 @@ priv fn etw_configure(
                 })
             }
         }
-        return etw_dispatch_notifs(mut state, notifs.view_of())
+        return .Ok(move notifs)
     }
     let sub_count = 0u64
     let skeys = state.etw.sessions.keys_view()
@@ -429,24 +445,24 @@ priv fn etw_configure(
         sub.classic_handle = existing_classic_h
         sub.classic_flags = low_u32(sub.any)
     }
-    let .Some(mut_s) = state.etw.sessions.remove(h) else { return ERR_INVALID_HANDLE }
+    let .Some(mut_s) = state.etw.sessions.remove(h) else { return .Err(ERR_INVALID_HANDLE) }
     if control == 0u32 {
         let .Some(prev) = mut_s.enabled.remove(id) else {
             state.etw.sessions.insert(h, move mut_s)
-            return ERR_NOT_FOUND
+            return .Err(ERR_NOT_FOUND)
         }
         sub = prev
     } else if control == 1u32 {
         if !mut_s.enabled.contains(id) && (sub_count >= 8u64 || mut_s.enabled.len() >= ETW_MAX_PROVIDERS) {
             state.etw.sessions.insert(h, move mut_s)
-            return ERR_NO_SYSTEM_RESOURCES
+            return .Err(ERR_NO_SYSTEM_RESOURCES)
         }
         if sub.any == 0u64 { sub.any = 0xFFFF_FFFF_FFFF_FFFFu64 }
         mut_s.enabled.insert(id, sub)
     } else {
         if !mut_s.enabled.contains(id) {
             state.etw.sessions.insert(h, move mut_s)
-            return ERR_NOT_FOUND
+            return .Err(ERR_NOT_FOUND)
         }
     }
     state.etw.sessions.insert(h, move mut_s)
@@ -455,7 +471,48 @@ priv fn etw_configure(
         let cn = etw_collect_classic_notifs(state.etw, id, sub, control == 1u32)
         etw_notif_append(mut notifs, cn.view_of())
     }
-    etw_dispatch_notifs(mut state, notifs.view_of())
+    .Ok(move notifs)
+}
+
+priv fn etw_configure(
+    mut state: Advapi32AState,
+    h: u64,
+    provider_va: u64,
+    control: u32,
+    sub_in: EtwSub,
+    source: Guid,
+) -> u32 needs { port_guest_mem.GuestMemSys, Advapi32AHost } {
+    match etw_configure_prepare(mut state, h, provider_va, control, sub_in, source) {
+        .Err(rc) => rc
+        .Ok(notifs) => etw_dispatch_notifs(mut state, notifs.view_of())
+    }
+}
+
+priv fn etw_enable_trace_ex2_prepare(
+    mut state: Advapi32AState,
+    h: u64,
+    provider_va: u64,
+    control: u32,
+    level: u8,
+    any: u64,
+    all: u64,
+    params_va: u64,
+) -> Result<Vec<EtwNotif>, u32> needs { port_guest_mem.GuestMemSys } {
+    let sub = EtwSub { level, any, all, properties: 0u32, classic_handle: 0u64, classic_flags: 0u32 }
+    let source = guid_zero()
+    if params_va != 0u64 {
+        let ver = port_guest_mem.GuestMemSys.rd_u32(params_va)
+        if ver != 1u32 && ver != 2u32 { return .Err(ERR_INVALID_PARAMETER) }
+        if port_guest_mem.GuestMemSys.rd_u32(params_va + 8u64) != 0u32
+            || port_guest_mem.GuestMemSys.rd_u64(params_va + 32u64) != 0u64
+            || (ver == 2u32 && port_guest_mem.GuestMemSys.rd_u32(params_va + 40u64) != 0u32)
+        {
+            return .Err(ERR_NOT_SUPPORTED)
+        }
+        sub.properties = port_guest_mem.GuestMemSys.rd_u32(params_va + 4u64)
+        source = rd_guid(params_va + 12u64) ?? guid_zero()
+    }
+    etw_configure_prepare(mut state, h, provider_va, control, sub, source)
 }
 
 /// `EnableTraceEx2`.
@@ -469,21 +526,10 @@ pub fn etw_enable_trace_ex2(
     all: u64,
     params_va: u64,
 ) -> u32 needs { port_guest_mem.GuestMemSys, Advapi32AHost } {
-    let sub = EtwSub { level, any, all, properties: 0u32, classic_handle: 0u64, classic_flags: 0u32 }
-    let source = guid_zero()
-    if params_va != 0u64 {
-        let ver = port_guest_mem.GuestMemSys.rd_u32(params_va)
-        if ver != 1u32 && ver != 2u32 { return ERR_INVALID_PARAMETER }
-        if port_guest_mem.GuestMemSys.rd_u32(params_va + 8u64) != 0u32
-            || port_guest_mem.GuestMemSys.rd_u64(params_va + 32u64) != 0u64
-            || (ver == 2u32 && port_guest_mem.GuestMemSys.rd_u32(params_va + 40u64) != 0u32)
-        {
-            return ERR_NOT_SUPPORTED
-        }
-        sub.properties = port_guest_mem.GuestMemSys.rd_u32(params_va + 4u64)
-        source = rd_guid(params_va + 12u64) ?? guid_zero()
+    match etw_enable_trace_ex2_prepare(mut state, h, provider_va, control, level, any, all, params_va) {
+        .Err(rc) => rc
+        .Ok(notifs) => etw_dispatch_notifs(mut state, notifs.view_of())
     }
-    etw_configure(mut state, h, provider_va, control, sub, source)
 }
 
 /// `EnableTraceEx`.

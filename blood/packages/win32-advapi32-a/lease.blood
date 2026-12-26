@@ -1,0 +1,546 @@
+// SPDX-License-Identifier: MIT OR Apache-2.0
+// Derived from crates/win32-rt/src/advapi32.rs and advapi32/guest_io.rs.
+
+/// Ownership-transfer lease service and unlocked re-entrant dispatchers for
+/// `win32_advapi32_a` (slot `0x06`), allowing:
+///   - `RegisterTraceGuids{A,W}`, `EnableTrace*`, and `{Control,Flush,Query,Stop,Update}Trace{A,W}`
+///     callbacks to call `GetTraceLoggerHandle` / `GetTraceEnableFlags` / `GetTraceEnableLevel`
+///     (preserving `etw.active_classic_sub` while released) without `BUSY`.
+///   - `PerfAddCounters`, `PerfCloseQueryHandle`, and `PerfQueryCounterData` callbacks to
+///     re-enter `PerfSet*CounterValue` without `BUSY`.
+///   - `StartServiceCtrlDispatcher{A,W}` `ServiceMain` callbacks (and thread joins) to
+///     re-enter `RegisterServiceCtrlHandler{,Ex}{A,W}` / `SetServiceStatus` without `BUSY`.
+namespace win32_advapi32_a
+
+/// Ownership-transfer lease over `Advapi32AState` (matches `gen_win32_shards.py`
+/// `"lease_service": true` `SlotLease_advapi32_a` contract).
+pub service Advapi32AStateLease {
+    fn take() -> Option<Advapi32AState>
+    fn put(move st: Advapi32AState)
+}
+
+/// Outcome of `try_dispatch_unlocked`.
+@derive(Copy, Eq, Show)
+pub enum Advapi32AUnlockedResult {
+    Handled(u64)
+    StateUnavailable
+    Fallback
+}
+
+priv fn etw_dispatch_notifs_unlocked(
+    notifs: [EtwNotif],
+) -> Option<u32> needs { port_guest_mem.GuestMemSys, Advapi32AHost, Advapi32AStateLease } {
+    if notifs.is_empty() { return .Some(0u32) }
+    let result = 0u32
+    for i in 0u64..notifs.len() {
+        let is_modern = notifs[i].is_modern
+        let handle = notifs[i].handle
+        let source = notifs[i].source
+        let control = notifs[i].control
+        let sub = notifs[i].sub
+        let is_classic_initial = notifs[i].is_classic_initial
+        if is_modern {
+            let .Some(st) = Advapi32AStateLease.take() else { return .None }
+            let cb_opt = st.etw.providers.get_view(handle).map { move p => (p.callback, p.context) }
+            let prepared: Option<(u64, u64, u64)> = if cb_opt is .Some((cb, ctx)) && Advapi32AHost.is_valid_callback(cb) {
+                if st.arena.alloc_block(16u64) is .Some(src_va) {
+                    let _ = wr_guid(src_va, source)
+                    .Some((cb, ctx, src_va))
+                } else {
+                    .None
+                }
+            } else {
+                .None
+            }
+            Advapi32AStateLease.put(move st)
+            if prepared is .Some((cb, ctx, src_va)) {
+                let _ = Advapi32AHost.call_guest(
+                    cb,
+                    src_va,
+                    control.to_u64(),
+                    sub.level.to_u64(),
+                    sub.any,
+                    sub.all,
+                    0u64,
+                    ctx,
+                )
+                let .Some(st2) = Advapi32AStateLease.take() else { return .None }
+                st2.arena.free_block(src_va)
+                Advapi32AStateLease.put(move st2)
+            }
+        } else {
+            let .Some(st) = Advapi32AStateLease.take() else { return .None }
+            let cb_opt = st.etw.classic.get_view(handle).map { move c => (c.callback, c.context) }
+            let prepared: Option<(u64, u64, u64, Option<EtwSub>)> = if cb_opt is .Some((cb, ctx)) && Advapi32AHost.is_valid_callback(cb) {
+                if st.arena.alloc_block(64u64) is .Some(blk) {
+                    let node_va = blk
+                    let sz_va = blk + 56u64
+                    let _ = wr_u32(node_va, 48u32)
+                    let _ = wr_u64(node_va + 8u64, sub.classic_handle)
+                    let _ = wr_u64(node_va + 16u64, host_filetime_now())
+                    let _ = wr_guid(node_va + 24u64, source)
+                    let _ = wr_u32(node_va + 44u64, WNODE_FLAG_TRACED_GUID)
+                    let _ = wr_u32(sz_va, 48u32)
+                    let prev = st.etw.active_classic_sub
+                    st.etw.active_classic_sub = .Some(sub)
+                    .Some((cb, ctx, blk, prev))
+                } else {
+                    .None
+                }
+            } else {
+                .None
+            }
+            Advapi32AStateLease.put(move st)
+            if prepared is .Some((cb, ctx, blk, prev)) {
+                let sz_va = blk + 56u64
+                let rc = low_u32(Advapi32AHost.call_guest(cb, control.to_u64(), ctx, sz_va, blk, 0u64, 0u64, 0u64) ?? 0u64)
+                let .Some(st2) = Advapi32AStateLease.take() else { return .None }
+                st2.etw.active_classic_sub = prev
+                st2.arena.free_block(blk)
+                Advapi32AStateLease.put(move st2)
+                if is_classic_initial { result = rc }
+            }
+        }
+    }
+    .Some(result)
+}
+
+priv fn perf_notify_unlocked(
+    owner_uid: u64,
+    code: u32,
+    sel_opt: Option<PerfSelector>,
+) -> Option<u32> needs { port_guest_mem.GuestMemSys, Advapi32AHost, Advapi32AStateLease } {
+    let .Some(st) = Advapi32AStateLease.take() else { return .None }
+    let .Some(pi) = perf_find_provider_uid(st.perf, owner_uid) else {
+        Advapi32AStateLease.put(move st)
+        return .Some(if code == PERF_ADD_COUNTER { ERR_WMI_GUID_NOT_FOUND } else { ERR_SUCCESS })
+    }
+    let cb = st.perf.providers[pi].ctx.control
+    if cb == 0u64 {
+        Advapi32AStateLease.put(move st)
+        return .Some(ERR_SUCCESS)
+    }
+    let cn = Advapi32AHost.computer_name() ?? ""
+    let m_bytes = win32_rt_base.utf8_to_utf16le_z(cn)
+    let prep: Option<(u64, u64)> = match sel_opt {
+        .Some(sel) => {
+            let n_units: Vec<u16> = match sel.name {
+                .Some(n) => vec_clone_u16(n.view_of())
+                .None => Vec.new()
+            }
+            let n_bytes = wunits_to_le_bytes(n_units.view_of())
+            push_u16_le(mut n_bytes, 0u16)
+            let name_off = 40u64 + m_bytes.len()
+            let size = name_off + n_bytes.len()
+            if st.arena.alloc_block(size) is .Some(blk) {
+                let _ = wr_guid(blk, sel.guid)
+                let _ = wr_u32(blk + 16u64, size.to_u32())
+                let _ = wr_u32(blk + 20u64, sel.counter)
+                let _ = wr_u32(blk + 24u64, sel.instance)
+                let _ = wr_u32(blk + 28u64, 40u32)
+                let _ = wr_u32(blk + 32u64, name_off.to_u32())
+                let _ = wr_bytes(blk + 40u64, m_bytes.view_of())
+                let _ = wr_bytes(blk + name_off, n_bytes.view_of())
+                .Some((blk, size))
+            } else {
+                .None
+            }
+        }
+        .None => {
+            if st.arena.alloc_block(m_bytes.len()) is .Some(blk) {
+                let _ = wr_bytes(blk, m_bytes.view_of())
+                .Some((blk, m_bytes.len()))
+            } else {
+                .None
+            }
+        }
+    }
+    Advapi32AStateLease.put(move st)
+    let .Some((blk, size)) = prep else { return .Some(ERR_OUTOFMEMORY) }
+    let rc = low_u32(Advapi32AHost.call_guest(cb, code.to_u64(), blk, size, 0u64, 0u64, 0u64, 0u64) ?? 0u64)
+    let .Some(st2) = Advapi32AStateLease.take() else { return .None }
+    st2.arena.free_block(blk)
+    Advapi32AStateLease.put(move st2)
+    .Some(rc)
+}
+
+priv fn perf_close_query_handle_unlocked(
+    query_h: u64,
+) -> Advapi32AUnlockedResult needs { port_guest_mem.GuestMemSys, Advapi32AHost, Advapi32AStateLease } {
+    let .Some(st) = Advapi32AStateLease.take() else { return .StateUnavailable }
+    let .Some(qi) = perf_find_query(st.perf, query_h) else {
+        Advapi32AStateLease.put(move st)
+        return .Handled(ERR_INVALID_HANDLE.to_u64())
+    }
+    let old = std.mem.replace(mut st.perf.queries, Vec.new())
+    let rev: Vec<PerfQuery> = Vec.new()
+    let removed_subs: Vec<PerfSub> = Vec.new()
+    let idx = old.len()
+    while true {
+        let .Ok(q) = try old.pop() else { break }
+        idx -= 1u64
+        if idx == qi { removed_subs = move q.subs } else { rev.push(move q) }
+    }
+    let kept: Vec<PerfQuery> = Vec.new()
+    while true {
+        let .Ok(q) = try rev.pop() else { break }
+        kept.push(move q)
+    }
+    st.perf.queries = move kept
+    st.arena.free_block(query_h)
+    Advapi32AStateLease.put(move st)
+    for i in 0u64..removed_subs.len() {
+        if perf_notify_unlocked(removed_subs[i].owner_uid, PERF_REMOVE_COUNTER, .Some(perf_sel_clone(removed_subs[i].selector))).is_none() {
+            return .StateUnavailable
+        }
+    }
+    .Handled(ERR_SUCCESS.to_u64())
+}
+
+priv fn perf_subscribe_one_unlocked(
+    query_h: u64,
+    move sel: PerfSelector,
+) -> Option<u32> needs { port_guest_mem.GuestMemSys, Advapi32AHost, Advapi32AStateLease } {
+    let .Some(st) = Advapi32AStateLease.take() else { return .None }
+    let .Some(qi) = perf_find_query(st.perf, query_h) else {
+        Advapi32AStateLease.put(move st)
+        return .Some(ERR_INVALID_HANDLE)
+    }
+    let owner_uid = match perf_select_provider(st.perf, sel) {
+        .Ok(u) => u
+        .Err(rc) => {
+            Advapi32AStateLease.put(move st)
+            return .Some(rc)
+        }
+    }
+    for i in 0u64..st.perf.queries[qi].subs.len() {
+        if st.perf.queries[qi].subs[i].owner_uid == owner_uid
+            && perf_sel_eq(st.perf.queries[qi].subs[i].selector, sel)
+        {
+            Advapi32AStateLease.put(move st)
+            return .Some(ERR_ALREADY_EXISTS)
+        }
+    }
+    Advapi32AStateLease.put(move st)
+    let .Some(nrc) = perf_notify_unlocked(owner_uid, PERF_ADD_COUNTER, .Some(perf_sel_clone(sel))) else {
+        return .None
+    }
+    if nrc != ERR_SUCCESS { return .Some(nrc) }
+    let .Some(st2) = Advapi32AStateLease.take() else { return .None }
+    if perf_find_provider_uid(st2.perf, owner_uid).is_none() {
+        Advapi32AStateLease.put(move st2)
+        return .Some(ERR_WMI_GUID_NOT_FOUND)
+    }
+    let .Some(qi2) = perf_find_query(st2.perf, query_h) else {
+        Advapi32AStateLease.put(move st2)
+        if perf_notify_unlocked(owner_uid, PERF_REMOVE_COUNTER, .Some(move sel)).is_none() { return .None }
+        return .Some(ERR_INVALID_HANDLE)
+    }
+    st2.perf.queries[qi2].subs.push(PerfSub { owner_uid, selector: move sel })
+    Advapi32AStateLease.put(move st2)
+    .Some(ERR_SUCCESS)
+}
+
+priv fn perf_add_counters_unlocked(
+    query_h: u64,
+    ids_va: u64,
+    size: u32,
+) -> Advapi32AUnlockedResult needs { port_guest_mem.GuestMemSys, Advapi32AHost, Advapi32AStateLease } {
+    let .Some(st) = Advapi32AStateLease.take() else { return .StateUnavailable }
+    let exists = perf_find_query(st.perf, query_h).is_some()
+    Advapi32AStateLease.put(move st)
+    if !exists { return .Handled(ERR_INVALID_HANDLE.to_u64()) }
+    let sz = size.to_u64()
+    if sz < 40u64 || (sz & 7u64) != 0u64 || !guest_accessible(ids_va, sz, true) {
+        return .Handled(ERR_INVALID_PARAMETER.to_u64())
+    }
+    let offsets: Vec<u64> = Vec.new()
+    let sels: Vec<Option<PerfSelector>> = Vec.new()
+    let at = 0u64
+    while at < sz {
+        if sz - at < 40u64 { return .Handled(ERR_INVALID_PARAMETER.to_u64()) }
+        let p = ids_va + at
+        let guid = rd_guid(p) ?? guid_zero()
+        let len = port_guest_mem.GuestMemSys.rd_u32(p + 20u64).to_u64()
+        let counter = port_guest_mem.GuestMemSys.rd_u32(p + 24u64)
+        let instance = port_guest_mem.GuestMemSys.rd_u32(p + 28u64)
+        let index = port_guest_mem.GuestMemSys.rd_u32(p + 32u64)
+        let reserved = port_guest_mem.GuestMemSys.rd_u32(p + 36u64)
+        if len < 40u64 || (len & 7u64) != 0u64 || len > sz - at { return .Handled(ERR_INVALID_PARAMETER.to_u64()) }
+        offsets.push(at)
+        if reserved != 0u32 || index != 0u32 {
+            sels.push(.None)
+        } else if len > 40u64 {
+            match read_wunits_bounded(p + 40u64, (len - 40u64) / 2u64) {
+                .Some(n) => sels.push(.Some(PerfSelector { guid, counter, instance, name: .Some(move n) }))
+                .None => sels.push(.None)
+            }
+        } else {
+            sels.push(.Some(PerfSelector { guid, counter, instance, name: .None }))
+        }
+        at += len
+    }
+    for i in 0u64..offsets.len() {
+        let status: u32 = match sels[i] {
+            .None => ERR_INVALID_PARAMETER
+            .Some(sel) => {
+                let .Some(rc) = perf_subscribe_one_unlocked(query_h, perf_sel_clone(sel)) else {
+                    return .StateUnavailable
+                }
+                rc
+            }
+        }
+        let out = ids_va + offsets[i] + 16u64
+        if !guest_accessible(out, 4u64, true) { return .Handled(ERR_NOACCESS.to_u64()) }
+        let _ = wr_u32(out, status)
+    }
+    .Handled(ERR_SUCCESS.to_u64())
+}
+
+priv fn perf_query_counter_data_unlocked(
+    query_h: u64,
+    data_va: u64,
+    capacity: u32,
+    needed_va: u64,
+) -> Advapi32AUnlockedResult needs { port_guest_mem.GuestMemSys, Advapi32AHost, Advapi32AStateLease } {
+    if !guest_accessible(needed_va, 4u64, true) { return .Handled(ERR_INVALID_PARAMETER.to_u64()) }
+    let .Some(st) = Advapi32AStateLease.take() else { return .StateUnavailable }
+    let .Some(qi) = perf_find_query(st.perf, query_h) else {
+        Advapi32AStateLease.put(move st)
+        return .Handled(ERR_INVALID_HANDLE.to_u64())
+    }
+    let subs: Vec<PerfSub> = Vec.with_capacity(st.perf.queries[qi].subs.len())
+    for i in 0u64..st.perf.queries[qi].subs.len() {
+        subs.push(PerfSub {
+            owner_uid: st.perf.queries[qi].subs[i].owner_uid
+            selector: perf_sel_clone(st.perf.queries[qi].subs[i].selector)
+        })
+    }
+    let owners: Vec<u64> = Vec.new()
+    for pi in 0u64..st.perf.providers.len() {
+        if st.perf.providers[pi].ctx.control == 0u64 { continue }
+        let uid = st.perf.providers[pi].uid
+        let used = false
+        for si in 0u64..subs.len() { if subs[si].owner_uid == uid { used = true } }
+        if used { owners.push(uid) }
+    }
+    Advapi32AStateLease.put(move st)
+    let started = 0u64
+    let fail_rc = 0u32
+    for i in 0u64..owners.len() {
+        let .Some(rc) = perf_notify_unlocked(owners[i], PERF_COLLECT_START, .None) else {
+            return .StateUnavailable
+        }
+        if rc != ERR_SUCCESS {
+            fail_rc = rc
+            break
+        }
+        started += 1u64
+    }
+    let reply: Vec<u8> = Vec.new()
+    if fail_rc == 0u32 {
+        let .Some(st2) = Advapi32AStateLease.take() else { return .StateUnavailable }
+        push_zeros(mut reply, PERF_DATA_HEADER_SIZE)
+        for i in 0u64..subs.len() {
+            let at = reply.len()
+            push_zeros(mut reply, PERF_COUNTER_HEADER_SIZE)
+            match encode_perf_sub_payload(st2.perf, subs[i], mut reply) {
+                .Ok(kind) => vec_set_u32_le(mut reply, at + 4u64, kind)
+                .Err(st_code) => {
+                    reply.truncate(at + PERF_COUNTER_HEADER_SIZE)
+                    vec_set_u32_le(mut reply, at, st_code)
+                }
+            }
+            vec_set_u32_le(mut reply, at + 8u64, (reply.len() - at).to_u32())
+        }
+        Advapi32AStateLease.put(move st2)
+    }
+    let ei = started
+    while ei > 0u64 {
+        ei -= 1u64
+        if perf_notify_unlocked(owners[ei], PERF_COLLECT_END, .None).is_none() {
+            return .StateUnavailable
+        }
+    }
+    if fail_rc != 0u32 { return .Handled(fail_rc.to_u64()) }
+    let total = reply.len()
+    let ticks = host_filetime_now()
+    vec_set_u32_le(mut reply, 0u64, total.to_u32())
+    vec_set_u32_le(mut reply, 4u64, subs.len().to_u32())
+    vec_set_u64_le(mut reply, 8u64, Advapi32AHost.interrupt_time_100ns())
+    vec_set_u64_le(mut reply, 16u64, ticks)
+    vec_set_u64_le(mut reply, 24u64, Advapi32AHost.qpc_frequency())
+    let st_bytes = filetime_to_systemtime_bytes(ticks)
+    for i in 0u64..16u64 { reply[32u64 + i] = st_bytes[i] }
+    if !guest_accessible(needed_va, 4u64, true) { return .Handled(ERR_NOACCESS.to_u64()) }
+    let _ = wr_u32(needed_va, total.to_u32())
+    let limit = if data_va == 0u64 { 0u64 } else { capacity.to_u64() }
+    if total > limit { return .Handled(ERR_NOT_ENOUGH_MEMORY.to_u64()) }
+    if !guest_accessible(data_va, total, true) { return .Handled(ERR_NOACCESS.to_u64()) }
+    let _ = wr_bytes(data_va, reply.view_of())
+    .Handled(ERR_SUCCESS.to_u64())
+}
+
+priv fn svc_start_ctrl_dispatcher_unlocked(
+    table_va: u64,
+    wide: bool,
+) -> Advapi32AUnlockedResult needs { port_guest_mem.GuestMemSys, Advapi32AHost, Advapi32AStateLease } {
+    if table_va == 0u64 { return .Handled(fail_bool(ERR_INVALID_PARAMETER)) }
+    let names: Vec<str> = Vec.new()
+    let procs: Vec<u64> = Vec.new()
+    for i in 0u64..256u64 {
+        let .Some(ent) = checked_add64(table_va, i * 16u64) else { return .Handled(fail_bool(ERR_INVALID_PARAMETER)) }
+        let .Some(np) = rd_u64(ent) else { return .Handled(fail_bool(ERR_INVALID_PARAMETER)) }
+        let .Some(pp) = rd_u64(ent + 8u64) else { return .Handled(fail_bool(ERR_INVALID_PARAMETER)) }
+        if np == 0u64 && pp == 0u64 { break }
+        if pp == 0u64 { return .Handled(fail_bool(ERR_INVALID_DATA)) }
+        names.push(read_opt_str(np, wide, 512u64) ?? "")
+        procs.push(pp)
+    }
+    if names.is_empty() { return .Handled(fail_bool(ERR_INVALID_DATA)) }
+    let .Some(st) = Advapi32AStateLease.take() else { return .StateUnavailable }
+    if st.scm.dispatcher_running {
+        Advapi32AStateLease.put(move st)
+        return .Handled(fail_bool(ERR_SERVICE_ALREADY_RUNNING))
+    }
+    st.scm.dispatcher_running = true
+    let alloc_vas: Vec<u64> = Vec.with_capacity(names.len())
+    let oom = for i in 0u64..names.len() {
+        let name = names[i].clone()
+        let _ = get_or_create_service(mut st.scm, name)
+        let enc = encode_str_z(name, wide)
+        let .Some(str_va) = st.arena.alloc_block(enc.len() + 16u64) else {
+            break true
+        }
+        let text_va = str_va + 16u64
+        let _ = wr_bytes(text_va, enc.view_of())
+        let _ = wr_u64(str_va, text_va)
+        let _ = wr_u64(str_va + 8u64, 0u64)
+        alloc_vas.push(str_va)
+    } else {
+        false
+    }
+    if oom {
+        for j in 0u64..alloc_vas.len() { st.arena.free_block(alloc_vas[j]) }
+        st.scm.dispatcher_running = false
+        Advapi32AStateLease.put(move st)
+        return .Handled(fail_bool(ERR_OUTOFMEMORY))
+    }
+    Advapi32AStateLease.put(move st)
+    let threads: Vec<u64> = Vec.new()
+    let fail_code: u32 = 0u32
+    for i in 0u64..procs.len() {
+        let args: [u64; 2] = [1u64, alloc_vas[i]]
+        match try Advapi32AHost.spawn_guest_thread(procs[i], args) {
+            .Ok(th) => threads.push(th)
+            .Err(e) => {
+                if Advapi32AHost.call_guest(procs[i], 1u64, alloc_vas[i], 0u64, 0u64, 0u64, 0u64, 0u64).is_none() {
+                    fail_code = host_err_code(e, ERR_NOT_SUPPORTED)
+                    break
+                }
+            }
+        }
+    }
+    for i in 0u64..threads.len() {
+        let _ = Advapi32AHost.join_guest_thread(threads[i])
+    }
+    let .Some(st2) = Advapi32AStateLease.take() else { return .StateUnavailable }
+    for i in 0u64..alloc_vas.len() { st2.arena.free_block(alloc_vas[i]) }
+    st2.scm.dispatcher_running = false
+    Advapi32AStateLease.put(move st2)
+    if fail_code != 0u32 { .Handled(fail_bool(fail_code)) } else { .Handled(1u64) }
+}
+
+priv fn etw_finish_notifs_unlocked(
+    move prep: Result<Vec<EtwNotif>, u32>,
+) -> Advapi32AUnlockedResult needs { port_guest_mem.GuestMemSys, Advapi32AHost, Advapi32AStateLease } {
+    match prep {
+        .Err(rc) => .Handled(rc.to_u64())
+        .Ok(notifs) => match etw_dispatch_notifs_unlocked(notifs.view_of()) {
+            .Some(rc) => .Handled(rc.to_u64())
+            .None => .StateUnavailable
+        }
+    }
+}
+
+/// Dispatch callback-invoking ETW, Perflib, and SCM dispatcher exports in
+/// `win32_advapi32_a` without holding `SLOT_ADVAPI32_A` state across guest callbacks.
+pub fn try_dispatch_unlocked(
+    va: u64,
+    a: Win64Args,
+) -> Advapi32AUnlockedResult needs { port_guest_mem.GuestMemSys, Advapi32AHost, Advapi32AStateLease } {
+    let .Some(id) = export_id_from_va(DISPATCH_BASE, DISPATCH_STRIDE, va) else {
+        return .Fallback
+    }
+    match id {
+        17u32 | 18u32 | 46u32 | 47u32 | 111u32 | 112u32 | 166u32 | 167u32 | 177u32 | 178u32 => {
+            let wide = id == 18u32 || id == 47u32 || id == 112u32 || id == 167u32 || id == 178u32
+            let code: u32 = if id == 17u32 || id == 18u32 {
+                low_u32(a.r9)
+            } else if id == 46u32 || id == 47u32 {
+                3u32
+            } else if id == 111u32 || id == 112u32 {
+                0u32
+            } else if id == 166u32 || id == 167u32 {
+                1u32
+            } else {
+                2u32
+            }
+            let .Some(st) = Advapi32AStateLease.take() else { return .StateUnavailable }
+            let prep = etw_control_trace_prepare(mut st, a.rcx, a.rdx, a.r8, code, wide)
+            Advapi32AStateLease.put(move st)
+            match prep {
+                .Err(rc) => .Handled(rc.to_u64())
+                .Ok((frc, notifs)) => {
+                    if notifs.is_empty() { return .Handled(frc.to_u64()) }
+                    match etw_dispatch_notifs_unlocked(notifs.view_of()) {
+                        .Some(nrc) => .Handled((if nrc != 0u32 { nrc } else { frc }).to_u64())
+                        .None => .StateUnavailable
+                    }
+                }
+            }
+        }
+        27u32 => {
+            let level = low_u32(a.r8)
+            if level > 255u32 { return .Handled(ERR_INVALID_PARAMETER.to_u64()) }
+            let enable = low_u32(a.rcx)
+            if enable > 1u32 { return .Handled(ERR_INVALID_PARAMETER.to_u64()) }
+            let sub = EtwSub { level: low_u8(level.to_u64()), any: low_u32(a.rdx).to_u64(), all: 0u64, properties: 0u32, classic_handle: 0u64, classic_flags: 0u32 }
+            let .Some(st) = Advapi32AStateLease.take() else { return .StateUnavailable }
+            let prep = etw_configure_prepare(mut st, a.arg(4u64), a.r9, enable, sub, guid_zero())
+            Advapi32AStateLease.put(move st)
+            etw_finish_notifs_unlocked(move prep)
+        }
+        28u32 => {
+            if a.arg(8u64) != 0u64 { return .Handled(ERR_NOT_SUPPORTED.to_u64()) }
+            let enable = low_u32(a.r9)
+            if enable > 1u32 { return .Handled(ERR_INVALID_PARAMETER.to_u64()) }
+            let source = if a.rdx == 0u64 { guid_zero() } else { rd_guid(a.rdx) ?? guid_zero() }
+            let sub = EtwSub { level: a.arg_u8(4u64), any: a.arg(5u64), all: a.arg(6u64), properties: a.arg_u32(7u64), classic_handle: 0u64, classic_flags: 0u32 }
+            let .Some(st) = Advapi32AStateLease.take() else { return .StateUnavailable }
+            let prep = etw_configure_prepare(mut st, a.r8, a.rcx, enable, sub, source)
+            Advapi32AStateLease.put(move st)
+            etw_finish_notifs_unlocked(move prep)
+        }
+        29u32 => {
+            let .Some(st) = Advapi32AStateLease.take() else { return .StateUnavailable }
+            let prep = etw_enable_trace_ex2_prepare(mut st, a.rcx, a.rdx, low_u32(a.r8), low_u8(a.r9), a.arg(4u64), a.arg(5u64), a.arg(7u64))
+            Advapi32AStateLease.put(move st)
+            etw_finish_notifs_unlocked(move prep)
+        }
+        88u32 => perf_add_counters_unlocked(a.rcx, a.rdx, low_u32(a.r8))
+        89u32 => perf_close_query_handle_unlocked(a.rcx)
+        93u32 => perf_query_counter_data_unlocked(a.rcx, a.rdx, low_u32(a.r8), a.r9)
+        151u32 | 152u32 => {
+            let .Some(st) = Advapi32AStateLease.take() else { return .StateUnavailable }
+            let prep = etw_register_trace_guids_prepare(
+                mut st, a.rcx, a.rdx, a.r8, low_u32(a.r9), a.arg(4u64), a.arg(5u64), a.arg(6u64), a.arg(7u64),
+            )
+            Advapi32AStateLease.put(move st)
+            etw_finish_notifs_unlocked(move prep)
+        }
+        161u32 => svc_start_ctrl_dispatcher_unlocked(a.rcx, false)
+        162u32 => svc_start_ctrl_dispatcher_unlocked(a.rcx, true)
+        _ => .Fallback
+    }
+}

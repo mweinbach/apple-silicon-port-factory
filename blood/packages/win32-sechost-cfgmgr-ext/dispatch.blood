@@ -36,11 +36,12 @@ pub const CFGMGR32_EXPORT_NAMES: [str; 19] = [
 ]
 
 /// Sorted ASCII table of the `61` locally dispatched `sechost.dll` exports (`19..80`).
-pub const SECHOST_EXPORT_NAMES: [str; 61] = [
+pub const SECHOST_EXPORT_NAMES: [str; 63] = [
     "BuildSecurityDescriptorForSharingAccess",
     "BuildSecurityDescriptorForSharingAccessEx",
     "CapabilityCheck",
     "CapabilityCheckForSingleSessionSku",
+    "ChangeServiceConfig2W",
     "ControlServiceExA",
     "ControlServiceExW",
     "ConvertSDToStringSDRootDomainW",
@@ -89,6 +90,7 @@ pub const SECHOST_EXPORT_NAMES: [str; 61] = [
     "LsaLookupSids2",
     "LsaLookupUserAccountType",
     "QueryLocalUserServiceName",
+    "QueryServiceConfig2W",
     "QueryServiceDynamicInformation",
     "QueryTraceProcessingHandle",
     "QueryTransientObjectSecurityDescriptor",
@@ -356,82 +358,84 @@ priv fn dispatch_sechost_19_79(
         20u32 => .Some(ntstatus_to_rax(op_build_sd_for_sharing_access_ex(mut st, a.rcx, a.rdx, a.u32(2u64), a.u32(3u64), a.arg(4u64))))
         21u32 => .Some(ntstatus_to_rax(op_capability_check(a.rcx, a.rdx, a.r8)))
         22u32 => .Some(ntstatus_to_rax(op_capability_check_single_session(a.rcx, a.rdx, a.r8)))
-        23u32 => .Some(i32_to_rax(op_control_service_ex(a.rcx, a.u32(1u64), a.u32(2u64), a.r9, false)))
-        24u32 => .Some(i32_to_rax(op_control_service_ex(a.rcx, a.u32(1u64), a.u32(2u64), a.r9, true)))
-        25u32 => .Some(i32_to_rax(op_convert_sd_to_string_sd_root_domain_w(a.rcx, a.rdx, a.u32(2u64), a.u32(3u64), a.arg(4u64), a.arg(5u64))))
-        26u32 => .Some(i32_to_rax(op_convert_string_sd_to_sd_domain(true, a.rcx, a.rdx, a.r8, false, a.u32(3u64), a.arg(4u64), a.arg(5u64))))
-        27u32 => .Some(i32_to_rax(op_convert_string_sd_to_sd_domain(true, a.rcx, a.rdx, a.r8, true, a.u32(3u64), a.arg(4u64), a.arg(5u64))))
-        28u32 => .Some(i32_to_rax(op_convert_string_sd_to_sd_domain(false, 0u64, a.rcx, a.rdx, true, a.u32(2u64), a.r9, a.arg(4u64))))
-        29u32 => .Some(op_create_service_ex(
+        23u32 => .Some(i32_to_rax(op_change_service_config2_w(a.rcx, a.u32(1u64), a.r8)))
+        24u32 => .Some(i32_to_rax(op_control_service_ex(a.rcx, a.u32(1u64), a.u32(2u64), a.r9, false)))
+        25u32 => .Some(i32_to_rax(op_control_service_ex(a.rcx, a.u32(1u64), a.u32(2u64), a.r9, true)))
+        26u32 => .Some(i32_to_rax(op_convert_sd_to_string_sd_root_domain_w(a.rcx, a.rdx, a.u32(2u64), a.u32(3u64), a.arg(4u64), a.arg(5u64))))
+        27u32 => .Some(i32_to_rax(op_convert_string_sd_to_sd_domain(true, a.rcx, a.rdx, a.r8, false, a.u32(3u64), a.arg(4u64), a.arg(5u64))))
+        28u32 => .Some(i32_to_rax(op_convert_string_sd_to_sd_domain(true, a.rcx, a.rdx, a.r8, true, a.u32(3u64), a.arg(4u64), a.arg(5u64))))
+        29u32 => .Some(i32_to_rax(op_convert_string_sd_to_sd_domain(false, 0u64, a.rcx, a.rdx, true, a.u32(2u64), a.r9, a.arg(4u64))))
+        30u32 => .Some(op_create_service_ex(
             a.rcx, a.rdx, a.r8, a.u32(3u64), a.u32(4u64), a.u32(5u64), a.u32(6u64),
             a.arg(7u64), a.arg(8u64), a.arg(9u64), a.arg(10u64), a.arg(11u64), a.arg(12u64), a.arg(13u64),
         ))
-        30u32 => .Some(ntstatus_to_rax(op_cred_parse_user_name_with_type(a.rcx, a.rdx, a.r8, a.r9)))
-        31u32 => .Some(u32_to_rax(op_credp_convert_credential(mut st, a.u32(0u64), a.u32(1u64), a.r8, a.r9)))
-        32u32 => .Some(u32_to_rax(op_credp_convert_one_credential_size(a.u32(0u64), a.rdx)))
-        33u32 => .Some(u32_to_rax(op_credp_convert_target_info(mut st, a.u32(0u64), a.rdx, a.r8, a.r9)))
-        34u32 => .Some(u32_to_rax(op_enumerate_identity_providers(mut st, a.rcx, a.u32(1u64), a.r8)))
-        35u32 => .Some(u32_to_rax(op_etw_query_realtime_consumer(a.rcx, a.rdx, a.r8)))
-        36u32 => .Some(u32_to_rax(op_event_access_control(mut st, a.rcx, a.u32(1u64), a.r8, a.u32(3u64), low_u8(a.arg(4u64)))))
-        37u32 => .Some(u32_to_rax(op_event_access_query(st, a.rcx, a.rdx, a.r8)))
-        38u32 => .Some(u32_to_rax(op_event_access_remove(mut st, a.rcx)))
-        39u32 => {
+        31u32 => .Some(ntstatus_to_rax(op_cred_parse_user_name_with_type(a.rcx, a.rdx, a.r8, a.r9)))
+        32u32 => .Some(u32_to_rax(op_credp_convert_credential(mut st, a.u32(0u64), a.u32(1u64), a.r8, a.r9)))
+        33u32 => .Some(u32_to_rax(op_credp_convert_one_credential_size(a.u32(0u64), a.rdx)))
+        34u32 => .Some(u32_to_rax(op_credp_convert_target_info(mut st, a.u32(0u64), a.rdx, a.r8, a.r9)))
+        35u32 => .Some(u32_to_rax(op_enumerate_identity_providers(mut st, a.rcx, a.u32(1u64), a.r8)))
+        36u32 => .Some(u32_to_rax(op_etw_query_realtime_consumer(a.rcx, a.rdx, a.r8)))
+        37u32 => .Some(u32_to_rax(op_event_access_control(mut st, a.rcx, a.u32(1u64), a.r8, a.u32(3u64), low_u8(a.arg(4u64)))))
+        38u32 => .Some(u32_to_rax(op_event_access_query(st, a.rcx, a.rdx, a.r8)))
+        39u32 => .Some(u32_to_rax(op_event_access_remove(mut st, a.rcx)))
+        40u32 => {
             op_free_transient_object_sd(mut st, a.rcx)
             .Some(0u64)
         }
-        40u32 => .Some(u32_to_rax(op_get_default_identity_provider(a.rcx)))
-        41u32 => .Some(u32_to_rax(op_get_identity_provider_info_by_guid(a.rcx, a.rdx, a.r8)))
-        42u32 => .Some(u32_to_rax(op_get_identity_provider_info_by_name(a.rcx, a.rdx, a.r8)))
-        43u32 => .Some(u32_to_rax(op_get_service_directory(a.rcx, a.u32(1u64), a.r8, a.u32(3u64), a.arg(4u64))))
-        44u32 => .Some(u32_to_rax(op_get_service_registry_state_key(a.rcx, a.u32(1u64), a.u32(2u64), a.r9)))
-        45u32 => .Some(u32_to_rax(op_i_register_svchost_notification_callback(mut st, a.rcx)))
-        46u32 => .Some(u32_to_rax(op_i_sc_broadcast_service_control_message(mut st, a.u32(0u64), a.u32(1u64), a.u32(2u64), a.r9)))
-        47u32 => .Some(u32_to_rax(op_i_sc_pnp_get_service_name(a.rcx, a.rdx, a.u32(2u64))))
-        48u32 => .Some(u32_to_rax(op_i_sc_query_service_config(mut st, a.rcx, a.u32(1u64), a.r8)))
-        49u32 => .Some(op_i_sc_register_device_notification(mut st, a.rcx, a.rdx, a.r8))
-        50u32 => .Some(u32_to_rax(op_i_sc_register_preshutdown_restart(mut st, a.rcx, a.u32(1u64))))
-        51u32 => .Some(u32_to_rax(op_i_sc_reparse_service_database(a.u32(0u64))))
-        52u32 => .Some(op_i_sc_rpc_bind_a(a.rcx))
-        53u32 => .Some(op_i_sc_rpc_bind_w(a.rcx))
-        54u32 => .Some(u32_to_rax(op_i_sc_send_pnp_message(mut st, a.rcx, a.rdx, a.u32(2u64), a.u32(3u64), a.arg(4u64), a.arg(5u64))))
-        55u32 => .Some(u32_to_rax(op_i_sc_broadcast_service_control_message(mut st, a.u32(0u64), a.u32(1u64), a.u32(2u64), a.r9)))
-        56u32 => .Some(i32_to_rax(op_i_sc_unregister_device_notification(mut st, a.rcx)))
-        57u32 => .Some(u32_to_rax(op_i_sc_validate_pnp_service(mut st, a.rcx, a.rdx, a.i32(2u64), a.r9)))
-        58u32 => .Some(u32_to_rax(op_local_get_condition_for_string(
+        41u32 => .Some(u32_to_rax(op_get_default_identity_provider(a.rcx)))
+        42u32 => .Some(u32_to_rax(op_get_identity_provider_info_by_guid(a.rcx, a.rdx, a.r8)))
+        43u32 => .Some(u32_to_rax(op_get_identity_provider_info_by_name(a.rcx, a.rdx, a.r8)))
+        44u32 => .Some(u32_to_rax(op_get_service_directory(a.rcx, a.u32(1u64), a.r8, a.u32(3u64), a.arg(4u64))))
+        45u32 => .Some(u32_to_rax(op_get_service_registry_state_key(a.rcx, a.u32(1u64), a.u32(2u64), a.r9)))
+        46u32 => .Some(u32_to_rax(op_i_register_svchost_notification_callback(mut st, a.rcx)))
+        47u32 => .Some(u32_to_rax(op_i_sc_broadcast_service_control_message(mut st, a.u32(0u64), a.u32(1u64), a.u32(2u64), a.r9)))
+        48u32 => .Some(u32_to_rax(op_i_sc_pnp_get_service_name(a.rcx, a.rdx, a.u32(2u64))))
+        49u32 => .Some(u32_to_rax(op_i_sc_query_service_config(mut st, a.rcx, a.u32(1u64), a.r8)))
+        50u32 => .Some(op_i_sc_register_device_notification(mut st, a.rcx, a.rdx, a.r8))
+        51u32 => .Some(u32_to_rax(op_i_sc_register_preshutdown_restart(mut st, a.rcx, a.u32(1u64))))
+        52u32 => .Some(u32_to_rax(op_i_sc_reparse_service_database(a.u32(0u64))))
+        53u32 => .Some(op_i_sc_rpc_bind_a(a.rcx))
+        54u32 => .Some(op_i_sc_rpc_bind_w(a.rcx))
+        55u32 => .Some(u32_to_rax(op_i_sc_send_pnp_message(mut st, a.rcx, a.rdx, a.u32(2u64), a.u32(3u64), a.arg(4u64), a.arg(5u64))))
+        56u32 => .Some(u32_to_rax(op_i_sc_broadcast_service_control_message(mut st, a.u32(0u64), a.u32(1u64), a.u32(2u64), a.r9)))
+        57u32 => .Some(i32_to_rax(op_i_sc_unregister_device_notification(mut st, a.rcx)))
+        58u32 => .Some(u32_to_rax(op_i_sc_validate_pnp_service(mut st, a.rcx, a.rdx, a.i32(2u64), a.r9)))
+        59u32 => .Some(u32_to_rax(op_local_get_condition_for_string(
             mut st, a.rcx, a.rdx, a.r8, a.r9, a.arg(4u64), a.arg(5u64), a.arg(6u64), a.arg(7u64), a.arg(8u64),
         )))
-        59u32 => .Some(u32_to_rax(op_local_get_referenced_token_types_for_condition(a.rcx, a.u32(1u64), a.r8)))
-        60u32 => .Some(u32_to_rax(op_local_get_string_for_condition(
+        60u32 => .Some(u32_to_rax(op_local_get_referenced_token_types_for_condition(a.rcx, a.u32(1u64), a.r8)))
+        61u32 => .Some(u32_to_rax(op_local_get_string_for_condition(
             mut st, a.rcx, a.u32(1u64), a.r8, a.r9, a.arg(4u64), a.arg(5u64), a.arg(6u64),
         )))
-        61u32 => .Some(i32_to_rax(op_lookup_account_name_local_a(a.rcx, a.rdx, a.r8, a.r9, a.arg(4u64), a.arg(5u64))))
-        62u32 => .Some(i32_to_rax(op_lookup_account_name_local_w(a.rcx, a.rdx, a.r8, a.r9, a.arg(4u64), a.arg(5u64))))
-        63u32 => .Some(ntstatus_to_rax(op_lsa_ic_lookup_names(
+        62u32 => .Some(i32_to_rax(op_lookup_account_name_local_a(a.rcx, a.rdx, a.r8, a.r9, a.arg(4u64), a.arg(5u64))))
+        63u32 => .Some(i32_to_rax(op_lookup_account_name_local_w(a.rcx, a.rdx, a.r8, a.r9, a.arg(4u64), a.arg(5u64))))
+        64u32 => .Some(ntstatus_to_rax(op_lsa_ic_lookup_names(
             a.rcx, a.u32(1u64), a.u32(2u64), a.r9, a.arg(4u64), a.arg(5u64),
             a.u32(6u64), a.u32(7u64), a.arg(8u64), a.arg(9u64),
         )))
-        64u32 => .Some(ntstatus_to_rax(op_lsa_ic_lookup_sids(
+        65u32 => .Some(ntstatus_to_rax(op_lsa_ic_lookup_sids(
             a.rcx, a.u32(1u64), a.r8, a.r9, a.arg(4u64),
             a.u32(5u64), a.u32(6u64), a.arg(7u64), a.arg(8u64),
         )))
-        65u32 => .Some(ntstatus_to_rax(op_lsa_lookup_get_domain_info(a.rcx, a.u32(1u64), a.r8)))
-        66u32 => .Some(ntstatus_to_rax(op_lsa_lookup_manage_sid_name_mapping(a.u32(0u64), a.rdx, a.r8)))
-        67u32 => .Some(ntstatus_to_rax(op_lsa_lookup_open_local_policy(a.rcx, a.u32(1u64), a.r8)))
-        68u32 => .Some(ntstatus_to_rax(op_lsa_lookup_sids2(a.rcx, a.u32(1u64), a.u32(2u64), a.r9, a.arg(4u64), a.arg(5u64))))
-        69u32 => .Some(ntstatus_to_rax(op_lsa_lookup_user_account_type(a.rcx, a.rdx)))
-        70u32 => .Some(u32_to_rax(op_query_local_user_service_name(a.rcx, a.rdx, a.r8)))
-        71u32 => .Some(i32_to_rax(op_query_service_dynamic_information(mut st, a.rcx, a.u32(1u64), a.r8)))
-        72u32 => .Some(u32_to_rax(op_query_trace_processing_handle(a.rcx, a.u32(1u64), a.r8, a.u32(3u64), a.arg(4u64), a.u32(5u64), a.arg(6u64))))
-        73u32 => .Some(ntstatus_to_rax(op_query_transient_object_sd(mut st, a.u32(0u64), a.rdx, a.r8)))
-        74u32 => .Some(u32_to_rax(op_query_user_service_name(a.rcx, a.rdx, a.u32(2u64), a.r9, a.arg(4u64))))
-        75u32 => .Some(u32_to_rax(op_query_user_service_name_for_context(a.rcx, a.rdx, a.r8, a.r9)))
-        76u32 => {
+        66u32 => .Some(ntstatus_to_rax(op_lsa_lookup_get_domain_info(a.rcx, a.u32(1u64), a.r8)))
+        67u32 => .Some(ntstatus_to_rax(op_lsa_lookup_manage_sid_name_mapping(a.u32(0u64), a.rdx, a.r8)))
+        68u32 => .Some(ntstatus_to_rax(op_lsa_lookup_open_local_policy(a.rcx, a.u32(1u64), a.r8)))
+        69u32 => .Some(ntstatus_to_rax(op_lsa_lookup_sids2(a.rcx, a.u32(1u64), a.u32(2u64), a.r9, a.arg(4u64), a.arg(5u64))))
+        70u32 => .Some(ntstatus_to_rax(op_lsa_lookup_user_account_type(a.rcx, a.rdx)))
+        71u32 => .Some(u32_to_rax(op_query_local_user_service_name(a.rcx, a.rdx, a.r8)))
+        72u32 => .Some(i32_to_rax(op_query_service_config2_w(a.rcx, a.u32(1u64), a.r8, a.u32(3u64), a.arg(4u64))))
+        73u32 => .Some(i32_to_rax(op_query_service_dynamic_information(mut st, a.rcx, a.u32(1u64), a.r8)))
+        74u32 => .Some(u32_to_rax(op_query_trace_processing_handle(a.rcx, a.u32(1u64), a.r8, a.u32(3u64), a.arg(4u64), a.u32(5u64), a.arg(6u64))))
+        75u32 => .Some(ntstatus_to_rax(op_query_transient_object_sd(mut st, a.u32(0u64), a.rdx, a.r8)))
+        76u32 => .Some(u32_to_rax(op_query_user_service_name(a.rcx, a.rdx, a.u32(2u64), a.r9, a.arg(4u64))))
+        77u32 => .Some(u32_to_rax(op_query_user_service_name_for_context(a.rcx, a.rdx, a.r8, a.r9)))
+        78u32 => {
             op_release_identity_provider_enum_context(mut st, a.rcx)
             .Some(0u64)
         }
-        77u32 => .Some(u32_to_rax(op_subscribe_service_change_notifications(a.rcx, a.u32(1u64), a.r8, a.r9, a.arg(4u64))))
-        78u32 => .Some(u32_to_rax(op_trace_query_information(a.rcx, a.u32(1u64), a.r8, a.u32(3u64), a.arg(4u64))))
-        79u32 => {
+        79u32 => .Some(u32_to_rax(op_subscribe_service_change_notifications(a.rcx, a.u32(1u64), a.r8, a.r9, a.arg(4u64))))
+        80u32 => .Some(u32_to_rax(op_trace_query_information(a.rcx, a.u32(1u64), a.r8, a.u32(3u64), a.arg(4u64))))
+        81u32 => {
             op_unsubscribe_service_change_notifications(a.rcx)
             .Some(0u64)
         }

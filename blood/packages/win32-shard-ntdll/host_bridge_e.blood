@@ -117,8 +117,8 @@ priv layer WaveCrypt32CoreHost: win32_crypt32_core.Crypt32CoreHost needs {
         }
     }
 
-    fn verify_signature(_req: win32_crypt32_core.VerifySigRequest) -> Result<(), u32> {
-        .Err(WH_CRYPT_E_UNKNOWN_ALGO)
+    fn verify_signature(req: win32_crypt32_core.VerifySigRequest) -> Result<(), u32> {
+        wh_v3_verify_signature(req)
     }
     fn provider_key_kind(_h: u64, _ks: u32) -> Result<win32_crypt32_core.PublicKeyKind, u32> {
         .Err(WH_ERR_NOT_SUPPORTED)
@@ -141,7 +141,7 @@ priv layer WaveCrypt32CoreHost: win32_crypt32_core.Crypt32CoreHost needs {
         let _ = wh_call_ext_safe(WH_SLOT_CRYPT32_CORE, "advapi32.dll", "CryptReleaseContext", a)
     }
     fn export_capi_private_key_blob(_h: u64, _ks: u32) -> Result<Vec<u8>, u32> { .Err(WH_ERR_NOT_SUPPORTED) }
-    fn validate_capi_rsa_private_blob(_b: [u8]) -> bool { false }
+    fn validate_capi_rsa_private_blob(b: [u8]) -> bool { wh_v3_validate_capi_rsa_private_blob(b) }
     fn import_capi_private_key(_h: u64, _b: [u8], _f: u32) -> Result<(), u32> { .Err(WH_ERR_NOT_SUPPORTED) }
     fn decrypt_cek_with_cert(_c: u64, _w: [u8]) -> Result<Vec<u8>, u32> { .Err(WH_CRYPT_E_NO_DECRYPT_CERT) }
 
@@ -207,12 +207,12 @@ priv layer WaveCrypt32CoreHost: win32_crypt32_core.Crypt32CoreHost needs {
         let a: [u64; 1] = [cert_ctx]
         let _ = wh_call_ext_safe(WH_SLOT_CRYPT32_CORE, "crypt32.dll", "CertFreeCertificateContext", a)
     }
-    fn cert_eku_property_oids(_c: u64) -> Option<Vec<Vec<u8>>> { .None }
+    fn cert_eku_property_oids(c: u64) -> Option<Vec<Vec<u8>>> { wh_v3_cert_eku_property_oids(c) }
     fn cert_matches_key_for_chain(_c: u64, _ks: u32, _af: Option<u32>) -> bool { false }
     fn store_crl_bytes(_s: u64) -> Result<Vec<Vec<u8>>, u32> { .Err(WH_ERR_NOT_SUPPORTED) }
     fn store_certs_der(store_h: u64) -> Vec<Vec<u8>> { wh_cert_enum_der(WH_SLOT_CRYPT32_CORE, store_h) }
-    fn open_pkcs7_store(_e: u32, _p: u64, _f: u32, _i: u64, _l: u32) -> Result<u64, u32> {
-        .Err(WH_ERR_NOT_SUPPORTED)
+    fn open_pkcs7_store(e: u32, p: u64, f: u32, i: u64, l: u32) -> Result<u64, u32> {
+        wh_v3_open_pkcs7_store(e, p, f, i, l)
     }
     fn get_message_signer_count(_encoding: u32, input: u64, len: u32) -> Result<i32, u32> {
         let .Some(der) = wh_read_safe(input, len.to_u64()) else { return .Err(WH_ERR_NOACCESS) }
@@ -242,7 +242,7 @@ priv layer WaveCrypt32CoreHost: win32_crypt32_core.Crypt32CoreHost needs {
         let a: [u64; 1] = [chain_h]
         let _ = wh_call_ext_safe(WH_SLOT_CRYPT32_CORE, "crypt32.dll", "CertFreeCertificateChain", a)
     }
-    fn chain_element_certs_der(_c: u64) -> Option<Vec<Vec<u8>>> { .None }
+    fn chain_element_certs_der(c: u64) -> Option<Vec<Vec<u8>>> { wh_v3_chain_element_certs_der(c) }
     fn sign_message_cms(call: win32_crypt32_core.SignMsgCall) -> win32_crypt32_core.HostBool {
         let a: [u64; 7] = [
             call.sign_para, call.detached.cast_unsigned().to_u64(), call.to_be_signed_count.to_u64(),
@@ -310,7 +310,7 @@ priv layer WaveCrypt32BHost: win32_crypt32_b.Crypt32BHost needs {
 
     fn hash_bytes(alg: u32, data: [u8]) -> Option<Vec<u8>> { wh_hash_shim(wh_calg_to_shim(alg), data) }
     fn random_bytes(len: u32) -> Option<Vec<u8>> { wh_random_bytes(len.to_u64()) }
-    fn verify_cert_signature(_s: [u8], _i: [u8]) -> Option<bool> { .None }
+    fn verify_cert_signature(s: [u8], i: [u8]) -> Option<bool> { wh_v3_verify_cert_der(s, i) }
 
     fn capi_acquire_context(
         has_container: bool, container: str, has_prov_name: bool, prov_name: str, prov_type: u32, flags: u32,

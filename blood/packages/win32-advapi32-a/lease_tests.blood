@@ -1,0 +1,188 @@
+// SPDX-License-Identifier: MIT OR Apache-2.0
+// Unit tests for `Advapi32AStateLease` and `try_dispatch_unlocked`.
+namespace win32_advapi32_a
+
+priv fn aa_release_cell(move cell: std.sync.Shared<std.sync.Mutex<Option<Advapi32AState>>>) {
+    std.sync.Shared.release_mutex(move cell)
+}
+
+priv layer Advapi32ATestLease(
+    move cell: std.sync.Shared<std.sync.Mutex<Option<Advapi32AState>>>,
+): Advapi32AStateLease needs { port_guest_mem.GuestMemSys } {
+    defer aa_release_cell(move cell)
+    fn take() -> Option<Advapi32AState> {
+        std.sync.Shared.with_mutex(cell) { mut slot => std.mem.take(mut slot) }
+    }
+    fn put(move st: Advapi32AState) {
+        std.sync.Shared.with_mutex(cell) { mut slot => slot = .Some(move st) }
+    }
+}
+
+priv layer Advapi32ALeaseHost(scratch: u64): Advapi32AHost needs { port_guest_mem.GuestMemSys, Advapi32AStateLease } {
+    fn reg_open_key(_h: u64, _s: str, _o: u32, _sam: u32) -> u64 fails { HostError } { fail .Unavailable }
+    fn reg_create_key(_h: u64, _s: str, _c: str, _o: u32, _sam: u32, _iv: bool) -> (u64, u32) fails { HostError } { fail .Unavailable }
+    fn reg_close_key(_h: u64) -> u32 fails { HostError } { fail .Unavailable }
+    fn reg_duplicate_for_override(_h: u64) -> u64 fails { HostError } { fail .Unavailable }
+    fn reg_validate_key(_h: u64, _r: u32) -> u32 fails { HostError } { fail .Unavailable }
+    fn reg_query_value(_h: u64, _n: str) -> HostRegValue fails { HostError } { fail .Unavailable }
+    fn reg_set_value(_h: u64, _n: str, _t: u32, _d: [u8]) -> u32 fails { HostError } { fail .Unavailable }
+    fn reg_delete_value(_h: u64, _n: str) -> u32 fails { HostError } { fail .Unavailable }
+    fn reg_delete_key(_h: u64, _s: str, _sam: u32) -> u32 fails { HostError } { fail .Unavailable }
+    fn reg_enum_key(_h: u64, _i: u32) -> HostRegSubkey fails { HostError } { fail .Unavailable }
+    fn reg_enum_value(_h: u64, _i: u32) -> HostRegNamedValue fails { HostError } { fail .Unavailable }
+    fn reg_query_info(_h: u64) -> HostRegKeyInfo fails { HostError } { fail .Unavailable }
+    fn reg_rename_key(_h: u64, _s: Option<str>, _nn: str) -> u32 fails { HostError } { fail .Unavailable }
+    fn reg_note_override(_r: u64) {}
+
+    fn has_privilege(_luid: u32) -> bool fails { HostError } { fail .Unavailable }
+    fn token_check_query(_t: u64) -> u32 fails { HostError } { fail .Unavailable }
+    fn token_open_thread(_th: u64, _a: u32, _s: bool) -> u64 fails { HostError } { fail .Unavailable }
+    fn token_duplicate_ex(_e: u64, _a: u32, _il: u32, _tt: u32) -> u64 fails { HostError } { fail .Unavailable }
+    fn token_impersonate_logged_on(_t: u64) -> u32 fails { HostError } { fail .Unavailable }
+    fn token_impersonate_named_pipe(_p: u64) -> u32 fails { HostError } { fail .Unavailable }
+    fn token_revert_to_self() -> u32 fails { HostError } { fail .Unavailable }
+    fn token_restricted_sids(_t: u64) -> Vec<Vec<u8>> fails { HostError } { fail .Unavailable }
+    fn lookup_account_sid(_n: str) -> Option<Vec<u8>> { .None }
+    fn current_user_sid() -> Option<Vec<u8>> { .None }
+
+    fn is_accessible(_a: u64, _l: u64, _w: bool) -> Option<bool> { .None }
+    fn is_valid_callback(addr: u64) -> bool { addr == 0x5000_0001u64 || addr == 0x5000_0002u64 || addr == 0x5000_0003u64 }
+    fn call_guest(addr: u64, a0: u64, a1: u64, _a2: u64, a3: u64, _a4: u64, _a5: u64, _a6: u64) -> Option<u64> {
+        let .Some(st) = Advapi32AStateLease.take() else { return .None }
+        if addr == 0x5000_0001u64 {
+            let lh = provide { Advapi32AHost.Unavailable } { etw_get_trace_logger_handle(st, a3) }
+            let fl = etw_get_trace_enable_flags(st, lh)
+            let lv = etw_get_trace_enable_level(st, lh)
+            port_guest_mem.GuestMemSys.wr_u64(scratch + 16u64, lh)
+            port_guest_mem.GuestMemSys.wr_u32(scratch + 24u64, fl)
+            port_guest_mem.GuestMemSys.wr_u32(scratch + 28u64, lv.to_u32())
+        } else if addr == 0x5000_0002u64 {
+            let name_va = port_guest_mem.GuestMemSys.rd_u64(a1)
+            let sh = provide { Advapi32AHost.Unavailable } { svc_register_ctrl_handler(mut st, name_va, 0x5000_0003u64, 0u64, false, true) }
+            port_guest_mem.GuestMemSys.wr_u64(scratch + 32u64, sh)
+        } else if addr == 0x5000_0003u64 {
+            if a0 == PERF_COLLECT_START.to_u64() {
+                let prev = port_guest_mem.GuestMemSys.rd_u32(scratch + 40u64)
+                port_guest_mem.GuestMemSys.wr_u32(scratch + 40u64, prev + 1u32)
+            }
+        }
+        Advapi32AStateLease.put(move st)
+        .Some(0u64)
+    }
+    fn queue_apc(_tid: u32, _cb: u64, _arg: u64) -> bool { false }
+    fn spawn_guest_thread(_e: u64, _args: [u64]) -> u64 fails { HostError } { fail .Unavailable }
+    fn join_guest_thread(_h: u64) -> bool { false }
+    fn local_alloc(_sz: u64, _z: bool) -> u64 fails { HostError } { fail .Unavailable }
+    fn local_free(_p: u64) {}
+    fn is_event_handle(_h: u64) -> bool { false }
+    fn is_kernel_handle(_h: u64) -> bool { false }
+    fn set_event(_h: u64) -> bool { false }
+    fn wait_event(_h: u64, _ms: u32) -> u32 fails { HostError } { fail .Unavailable }
+    fn sleep_ms(_ms: u32) {}
+    fn wait_etw_event(_h: u64) -> EtwWaitOutcome { .Unsupported }
+
+    fn process_id() -> u32 { 1000u32 }
+    fn current_thread_id() -> u32 { 1u32 }
+    fn lookup_thread(tid: u32) -> ThreadLookup {
+        if tid == 1u32 { .Running } else { .Missing }
+    }
+    fn computer_name() -> Option<str> { .None }
+    fn user_name() -> Option<str> { .None }
+    fn user_profile_dir() -> Option<str> { .None }
+    fn expand_env(text: str) -> str { text.clone() }
+    fn now_filetime() -> Option<u64> { .None }
+    fn interrupt_time_100ns() -> u64 { 0u64 }
+    fn qpc_frequency() -> u64 { QPC_FREQUENCY_DEFAULT }
+    fn os_version() -> u32 { 0x4A61_000Au32 }
+    fn active_processor_count() -> u32 { 1u32 }
+    fn current_processor_number() -> u32 { 0u32 }
+    fn tz_info_bytes() -> Option<Vec<u8>> { .None }
+    fn ui_languages() -> Vec<u16> { Vec.new() }
+    fn should_forward_low_resources(_s: str) -> bool { false }
+
+    fn vfs_read_file_bounded(_p: str, _m: u64) -> Vec<u8> fails { HostError } { fail .Unavailable }
+    fn vfs_write_file_create_new(_p: str, _d: [u8]) -> u32 fails { HostError } { fail .Unavailable }
+    fn vfs_is_regular_file(_p: str) -> bool fails { HostError } { fail .Unavailable }
+    fn load_mui_builtin(_p: str, _id: u16) -> Option<Result<Vec<u8>, u32>> { .None }
+    fn msi_provide_component_from_descriptor_w(_d: u64, _o: u64, _l: u64) -> u32 fails { HostError } { fail .Unavailable }
+    fn rtl_crypt_memory(_enc: bool, _p: u64, _l: u32) -> u32 fails { HostError } { fail .Unavailable }
+}
+
+test "advapi32_a lease etw classic perflib and StartServiceCtrlDispatcherW reentry" {
+    provide { port_guest_mem.GuestMemSys } {
+        let sc = port_guest_mem.vm_alloc(0u64, 8192u64, port_guest_mem.PROT_RW, false)?
+        defer { let _ = (try port_guest_mem.vm_free(sc, 8192u64)).is_ok() }
+        port_guest_mem.GuestMemSys.zero(sc, 8192u64)
+        let st = Advapi32AState.new()
+        let cell = std.sync.Shared.new_mutex<Option<Advapi32AState>>(.Some(move st))
+        defer {
+            let maybe = std.sync.Shared.with_mutex(cell) { mut slot => std.mem.take(mut slot) }
+            match maybe { .Some(s) => { let ms = move s; ms.destroy() }, .None => () }
+            std.sync.Shared.release_mutex(move cell)
+        }
+        provide { Advapi32ATestLease(cell.share()) } {
+            provide { Advapi32ALeaseHost(sc) } {
+                assert(try_dispatch_unlocked(0u64, Win64Args.from_host_call(0u64, 0u64, 0u64, 0u64, 0u64)) == .Fallback)
+                // 1. ETW classic RegisterTraceGuidsA (id 151) re-enters GetTraceLoggerHandle/Flags/Level
+                let ctrl_guid_va = sc + 64u64
+                port_guest_mem.GuestMemSys.wr_u64(ctrl_guid_va, 0x1122_3344_5566_7788u64)
+                port_guest_mem.GuestMemSys.wr_u64(ctrl_guid_va + 8u64, 0x99AA_BBCC_DDEE_FF00u64)
+                let props_va = sc + 256u64
+                port_guest_mem.GuestMemSys.wr_u32(props_va + 0u64, 256u32) // BufferSize
+                port_guest_mem.GuestMemSys.wr_u32(props_va + 44u64, WNODE_FLAG_TRACED_GUID)
+                port_guest_mem.GuestMemSys.wr_u32(props_va + 64u64, TRACE_REALTIME)
+                port_guest_mem.GuestMemSys.wr_u32(props_va + 116u64, 120u32) // LoggerNameOffset
+                let name_va = sc + 600u64
+                let sname = win32_rt_base.utf8_to_utf16le_z("LeaseSess")
+                for i in 0u64..sname.len() { port_guest_mem.GuestMemSys.wr_u8(name_va + i, sname[i]) }
+                let sess_out = sc + 80u64
+                let .Some(s0) = Advapi32AStateLease.take() else { assert(false); return }
+                assert(etw_start_trace(mut s0, sess_out, name_va, props_va, true) == ERR_SUCCESS)
+                let sh = port_guest_mem.GuestMemSys.rd_u64(sess_out)
+                assert(etw_enable_trace(mut s0, 1u32, 0x55u32, 4u32, ctrl_guid_va, sh) == ERR_SUCCESS)
+                Advapi32AStateLease.put(move s0)
+                let reg_out = sc + 96u64
+                let rsp = sc + 4096u64
+                port_guest_mem.GuestMemSys.wr_u64(rsp + 0x20u64, 0u64)
+                port_guest_mem.GuestMemSys.wr_u64(rsp + 0x28u64, 0u64)
+                port_guest_mem.GuestMemSys.wr_u64(rsp + 0x30u64, 0u64)
+                port_guest_mem.GuestMemSys.wr_u64(rsp + 0x38u64, reg_out)
+                let rva = DISPATCH_BASE + 151u64 * DISPATCH_STRIDE
+                assert(try_dispatch_unlocked(rva, Win64Args.from_host_call(0x5000_0001u64, 0u64, ctrl_guid_va, 0u64, rsp)) == .Handled(0u64))
+                assert(port_guest_mem.GuestMemSys.rd_u64(sc + 16u64) != INVALID_HANDLE_U64)
+                assert(port_guest_mem.GuestMemSys.rd_u32(sc + 24u64) == 0x55u32)
+                assert(port_guest_mem.GuestMemSys.rd_u32(sc + 28u64) == 4u32)
+
+                // 2. StartServiceCtrlDispatcherW (id 162) inline ServiceMain re-enters RegisterServiceCtrlHandlerW
+                let tbl_va = sc + 700u64
+                port_guest_mem.GuestMemSys.wr_u64(tbl_va, name_va)
+                port_guest_mem.GuestMemSys.wr_u64(tbl_va + 8u64, 0x5000_0002u64)
+                let sva = DISPATCH_BASE + 162u64 * DISPATCH_STRIDE
+                assert(try_dispatch_unlocked(sva, Win64Args.from_host_call(tbl_va, 0u64, 0u64, 0u64, rsp)) == .Handled(1u64))
+                assert(port_guest_mem.GuestMemSys.rd_u64(sc + 32u64) != 0u64)
+
+                // 3. PerfQueryCounterData (id 93) releases lease around PERF_COLLECT_START callback
+                let qout = sc + 768u64
+                let .Some(s1) = Advapi32AStateLease.take() else { assert(false); return }
+                assert(perf_open_query_handle(mut s1, 0u64, qout) == ERR_SUCCESS)
+                let qh = port_guest_mem.GuestMemSys.rd_u64(qout)
+                let pguid = Guid { lo: 1u64, hi: 2u64 }
+                s1.perf.providers.push(PerfProvider {
+                    uid: 9u64, handle_va: 0x9000u64,
+                    ctx: PerfProviderCtx { control: 0x5000_0003u64 },
+                    sets: Vec.new(),
+                })
+                s1.perf.queries[0u64].subs.push(PerfSub {
+                    owner_uid: 9u64,
+                    selector: PerfSelector { guid: pguid, counter: 1u32, instance: 0u32, name: .None },
+                })
+                Advapi32AStateLease.put(move s1)
+                let needed_va = sc + 776u64
+                let pva = DISPATCH_BASE + 93u64 * DISPATCH_STRIDE
+                let pr = try_dispatch_unlocked(pva, Win64Args.from_host_call(qh, 0u64, 0u64, needed_va, rsp))
+                assert(pr == .Handled(ERR_NOT_ENOUGH_MEMORY.to_u64()))
+                assert(port_guest_mem.GuestMemSys.rd_u32(sc + 40u64) == 1u32)
+            }
+        }
+    }
+}
