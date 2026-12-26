@@ -1,0 +1,348 @@
+// SPDX-License-Identifier: LGPL-2.1-or-later
+// Derived from crates/win32-rt/src/misc/mscorwks/dfshim381.rs.
+// Upstream Wine 12.0-rc2 dlls/mscorwks/mscorwks.spec and the Wine project authors.
+// See THIRD_PARTY_NOTICES.md and LICENSE-LGPL-2.1.
+
+/// Focused unit tests for `MscorwksCoreStateLease` and `try_dispatch_unlocked`.
+namespace win32_mscorwks_core
+
+priv const WKS_LT_HMOD: u64 = 0x0000_6800_0000u64
+priv const WKS_LT_DEV: u64 = 7u64
+priv const WKS_LT_INO: u64 = 42u64
+priv const WKS_LT_RVA_MGR: u32 = 0x1000u32
+priv const WKS_LT_RVA_STORE: u32 = 0x1001u32
+
+priv struct WksLtProbe {
+    pub load_calls: u64 = 0u64
+    pub load_reentered: u64 = 0u64
+    pub call_calls: u64 = 0u64
+    pub call_reentered: u64 = 0u64
+    pub loaded: bool = false
+    pub last_err: u32 = 0u32
+    pub pe: Vec<u8> = []
+}
+
+priv fn wks_lt_wr16(mut v: Vec<u8>, off: u64, x: u16) {
+    v[off] = (x & 0xFFu16).to_u8()
+    v[off + 1u64] = ((x >> 8u16) & 0xFFu16).to_u8()
+}
+
+priv fn wks_lt_wr32(mut v: Vec<u8>, off: u64, x: u32) {
+    v[off] = (x & 0xFFu32).to_u8()
+    v[off + 1u64] = ((x >> 8u32) & 0xFFu32).to_u8()
+    v[off + 2u64] = ((x >> 16u32) & 0xFFu32).to_u8()
+    v[off + 3u64] = ((x >> 24u32) & 0xFFu32).to_u8()
+}
+
+priv fn wks_lt_wr_str(mut v: Vec<u8>, off: u64, s: str) {
+    for i in 0u64..s.len() {
+        v[off + i] = s.byte(i)
+    }
+    v[off + s.len()] = 0u8
+}
+
+/// Build a minimal valid PE32+ AMD64 DLL exporting `GetUserStateManager`
+/// (`0x1000`) and `GetUserStore` (`0x1001`).
+priv fn wks_lt_build_dfshim_pe() -> Vec<u8> {
+    let v = Vec.zeroed_u8(0x400u64)
+    // DOS header
+    v[0u64] = 0x4Du8
+    v[1u64] = 0x5Au8
+    wks_lt_wr32(mut v, 0x3Cu64, 0x40u32)
+    // PE signature + COFF header at 0x40
+    v[0x40u64] = 0x50u8
+    v[0x41u64] = 0x45u8
+    wks_lt_wr16(mut v, 0x44u64, 0x8664u16)
+    wks_lt_wr16(mut v, 0x46u64, 1u16)
+    wks_lt_wr16(mut v, 0x54u64, 0xF0u16)
+    wks_lt_wr16(mut v, 0x56u64, 0x2022u16)
+    // Optional header (PE32+) at 0x58
+    wks_lt_wr16(mut v, 0x58u64, 0x020Bu16)
+    wks_lt_wr32(mut v, 0x78u64, 0x1000u32)
+    wks_lt_wr32(mut v, 0x7Cu64, 0x200u32)
+    wks_lt_wr32(mut v, 0x90u64, 0x2000u32)
+    wks_lt_wr32(mut v, 0x94u64, 0x200u32)
+    wks_lt_wr32(mut v, 0xC4u64, 16u32)
+    wks_lt_wr32(mut v, 0xC8u64, 0x1010u32)
+    wks_lt_wr32(mut v, 0xCCu64, 0x70u32)
+    // Section header `.text` at 0x148
+    wks_lt_wr_str(mut v, 0x148u64, ".text")
+    wks_lt_wr32(mut v, 0x150u64, 0x200u32)
+    wks_lt_wr32(mut v, 0x154u64, 0x1000u32)
+    wks_lt_wr32(mut v, 0x158u64, 0x200u32)
+    wks_lt_wr32(mut v, 0x15Cu64, 0x200u32)
+    wks_lt_wr32(mut v, 0x16Cu64, 0x6000_0020u32)
+    // Section bytes at 0x200 (RVA 0x1000)
+    v[0x200u64] = 0xC3u8
+    v[0x201u64] = 0xC3u8
+    // IMAGE_EXPORT_DIRECTORY at 0x210 (RVA 0x1010)
+    wks_lt_wr32(mut v, 0x21Cu64, 0x1050u32)
+    wks_lt_wr32(mut v, 0x220u64, 1u32)
+    wks_lt_wr32(mut v, 0x224u64, 2u32)
+    wks_lt_wr32(mut v, 0x228u64, 2u32)
+    wks_lt_wr32(mut v, 0x22Cu64, 0x1038u32)
+    wks_lt_wr32(mut v, 0x230u64, 0x1040u32)
+    wks_lt_wr32(mut v, 0x234u64, 0x1048u32)
+    wks_lt_wr32(mut v, 0x238u64, WKS_LT_RVA_MGR)
+    wks_lt_wr32(mut v, 0x23Cu64, WKS_LT_RVA_STORE)
+    wks_lt_wr32(mut v, 0x240u64, 0x105Cu32)
+    wks_lt_wr32(mut v, 0x244u64, 0x1070u32)
+    wks_lt_wr16(mut v, 0x248u64, 0u16)
+    wks_lt_wr16(mut v, 0x24Au64, 1u16)
+    wks_lt_wr_str(mut v, 0x250u64, "dfshim.dll")
+    wks_lt_wr_str(mut v, 0x25Cu64, "GetUserStateManager")
+    wks_lt_wr_str(mut v, 0x270u64, "GetUserStore")
+    move v
+}
+
+priv fn wks_lt_release_slot(move s: std.sync.Shared<std.sync.Mutex<Vec<MscorwksCoreState>>>) {
+    std.sync.Shared.release_mutex(move s)
+}
+
+priv fn wks_lt_release_probe(move s: std.sync.Shared<std.sync.Mutex<WksLtProbe>>) {
+    std.sync.Shared.release_mutex(move s)
+}
+
+priv layer TestWksLease(
+    move slot: std.sync.Shared<std.sync.Mutex<Vec<MscorwksCoreState>>>,
+): MscorwksCoreStateLease {
+    defer wks_lt_release_slot(move slot)
+
+    fn take() -> Option<MscorwksCoreState> {
+        slot.with { m => m.with { mut v => (try v.pop()).ok() } }
+    }
+
+    fn put(move st: MscorwksCoreState) {
+        let staged = std.sync.Mutex.new<Vec<MscorwksCoreState>>([move st])
+        slot.with { m =>
+            m.with { mut v =>
+                if staged.with({ mut s => (try s.pop()).ok() }) is .Some(item) {
+                    v.push(move item)
+                }
+            }
+        }
+        let _ = std.sync.Mutex.into_inner(move staged)
+    }
+}
+
+priv layer TestWksHost(
+    move probe: std.sync.Shared<std.sync.Mutex<WksLtProbe>>,
+): MscorwksCoreHost needs { port_guest_mem.GuestMemSys, MscorwksCoreStateLease } {
+    defer wks_lt_release_probe(move probe)
+
+    fn is_accessible(addr: u64, len: u64, write: bool) -> bool { probe_guest_span(addr, len, write) }
+    fn shadow_heap_on() -> bool { false }
+    fn set_last_error(code: u32) { probe.with { m => m.with { mut p => p.last_err = code } } }
+    fn last_error() -> u32 { probe.with { m => m.with { p => p.last_err } } }
+    fn alloc_process_heap(_bytes: u64) -> HostPtrResult { .Unavailable }
+    fn free_process_heap(_ptr: u64) -> bool { false }
+    fn co_task_mem_alloc(_bytes: u64) -> HostPtrResult { .Unavailable }
+    fn co_task_mem_free(_ptr: u64) -> bool { false }
+    fn co_task_mem_extent(_ptr: u64) -> Option<u64> { .None }
+
+    fn is_callable(fn_va: u64) -> bool {
+        fn_va == WKS_LT_HMOD + WKS_LT_RVA_MGR.to_u64() || fn_va == WKS_LT_HMOD + WKS_LT_RVA_STORE.to_u64()
+    }
+    fn is_validated_guest_callback(fn_va: u64) -> bool {
+        fn_va == WKS_LT_HMOD + WKS_LT_RVA_MGR.to_u64() || fn_va == WKS_LT_HMOD + WKS_LT_RVA_STORE.to_u64()
+    }
+    fn callback_generation(_fn_va: u64) -> Option<u64> { .Some(1u64) }
+    fn has_guest_dispatcher() -> bool { true }
+    fn call_guest(fn_va: u64, args: [u64]) -> Option<u64> {
+        probe.with { m => m.with { mut p => p.call_calls += 1u64 } }
+        let re_id: u32 = if fn_va == WKS_LT_HMOD + WKS_LT_RVA_MGR.to_u64() { 16u32 } else { 18u32 }
+        let .Some(st) = MscorwksCoreStateLease.take() else { return .Some(hr_to_rax(E_FAIL)) }
+        let a = Win64Args.from_regs(args[0u64], args[1u64], args[2u64], args[3u64], 0u64)
+        let inner = provide { MscorwksCoreHost.Unavailable } {
+            dispatch_by_id_with_host(mut st, re_id, a)
+        }
+        MscorwksCoreStateLease.put(move st)
+        if inner is .Some(v) {
+            probe.with { m => m.with { mut p => p.call_reentered += 1u64 } }
+            return .Some(v)
+        }
+        .Some(hr_to_rax(E_FAIL))
+    }
+
+    fn virtual_alloc_from_app(_a: u64, _s: u64, _t: u32, _p: u32) -> HostPtrResult { .Unavailable }
+    fn virtual_free(_a: u64, _s: u64, _t: u32) -> HostBoolResult { .Unavailable }
+    fn virtual_query(_a: u64, _b: u64, _l: u64) -> HostU64Result { .Unavailable }
+    fn virtual_protect(_a: u64, _s: u64, _np: u32, _op: u64) -> HostBoolResult { .Unavailable }
+    fn get_process_heap() -> HostPtrResult { .Unavailable }
+    fn heap_create(_o: u32, _i: u64, _m: u64) -> HostPtrResult { .Unavailable }
+    fn heap_destroy(_h: u64) -> HostBoolResult { .Unavailable }
+    fn heap_alloc(_h: u64, _f: u32, _b: u64) -> HostPtrResult { .Unavailable }
+    fn heap_free(_h: u64, _f: u32, _m: u64) -> HostBoolResult { .Unavailable }
+    fn heap_validate(_h: u64, _f: u32, _m: u64) -> HostBoolResult { .Unavailable }
+    fn heap_is_live(_h: u64) -> HostBoolResult { .Unavailable }
+    fn get_process_executable_heap() -> HostPtrResult { .Unavailable }
+
+    fn current_thread_id() -> u32 { 1u32 }
+    fn is_thread_a_fiber() -> bool { false }
+    fn runtime_started() -> bool { true }
+    fn tls_alloc_runtime() -> Option<u32> { .None }
+    fn tls_get(_index: u32) -> u64 { 0u64 }
+    fn tls_set(_index: u32, _val: u64) -> bool { false }
+    fn fls_alloc_runtime() -> Option<u32> { .None }
+    fn fls_get(_index: u32) -> u64 { 0u64 }
+    fn fls_set(_index: u32, _val: u64) -> bool { false }
+    fn wait_for_single_object(_h: u64, _ms: u32) -> HostU32Result { .Unavailable }
+    fn sleep_ex(_ms: u32, _alertable: bool) -> HostU32Result { .Unavailable }
+    fn wait_cookie(_cookie: u64, _ms: u32, _alertable: bool) -> HostWaitResult { .Unavailable }
+    fn notify_cookie(_cookie: u64, _count: u32) {}
+    fn random_u8_15() -> Option<[u8; 15]> { .None }
+
+    fn get_env(_name: str) -> Option<str> { .None }
+    fn reg_query_value(_hive: u32, _sub: str, _val: str) -> HostRegQueryResult { .Unavailable }
+    fn reg_enum_subkeys(_hive: u32, _sub: str, _lim: u64) -> HostRegListResult { .Unavailable }
+    fn reg_commit_batch(_ops: [HostRegWriteOp]) -> HostU32Result { .Unavailable }
+    fn reg_apply_com_classes(_o: HostRegAsmOwner, _k: [HostRegKeySpec], _c: HostRegKeySpec, _r: bool) -> HostU32Result { .Unavailable }
+    fn local_app_data() -> HostStrResult { .Unavailable }
+    fn windows_dir() -> Option<str> { .Some("C:\\Windows") }
+    fn system_dir() -> Option<str> { .Some("C:\\Windows\\System32") }
+    fn cwd() -> Option<str> { .Some("C:\\App") }
+
+    fn has_fixed_mount_root(_p: str) -> bool { true }
+    fn resolve_dos_target(_p: str) -> Option<str> { .None }
+    fn read_guest_file(_p: str, _m: u64, _rf: bool) -> HostBytesResult { .Unavailable }
+    fn pin_and_read_file(win_path: str, _m: u64) -> HostPinnedFileResult {
+        if !ascii_eq_ci(win_path, "C:\\App\\dfshim.dll") {
+            return .Err(ERROR_FILE_NOT_FOUND)
+        }
+        let bytes = probe.with { m => m.with { p => p.pe.clone() } }
+        .Ok(HostPinnedFile {
+            resolved_path: "C:\\App\\dfshim.dll"
+            dev: WKS_LT_DEV
+            ino: WKS_LT_INO
+            bytes
+        })
+    }
+    fn path_exists(_p: str) -> HostBoolResult { .Unavailable }
+    fn regular_child_exists(_d: str, _c: str) -> HostBoolResult { .Unavailable }
+    fn lock_sentinel(_d: str, _c: str) -> HostU64Result { .Unavailable }
+    fn verify_and_unlock_sentinel(_t: u64) -> HostU32Result { .Unavailable }
+    fn copy_file_if_missing(_s: str, _d: str) -> bool { false }
+    fn dll_search_config() -> Option<HostDllSearchConfig> { .None }
+    fn has_loader() -> bool { true }
+    fn loader_main_exe() -> Option<u64> { .Some(0x0000_0001_4000_0000u64) }
+    fn loader_module_handle(_n: str) -> Option<u64> { .None }
+    fn loader_module_path(h: u64) -> Option<str> {
+        if h == 0u64 { .Some("C:\\App\\app.exe") }
+        else if h == WKS_LT_HMOD { .Some("C:\\App\\dfshim.dll") }
+        else { .None }
+    }
+    fn loader_module_image_size(h: u64) -> Option<u64> {
+        if h == WKS_LT_HMOD { .Some(0x2000u64) } else { .None }
+    }
+    fn loader_loaded_modules() -> Vec<HostLoadedModule> { [] }
+    fn loader_is_module_live(h: u64) -> bool {
+        h == WKS_LT_HMOD && probe.with { m => m.with { p => p.loaded } }
+    }
+    fn loader_is_builtin(_h: u64) -> bool { false }
+    fn loader_mapped_identity(h: u64) -> Option<(u64, u64)> {
+        if h == WKS_LT_HMOD { .Some((WKS_LT_DEV, WKS_LT_INO)) } else { .None }
+    }
+    fn loader_load_verified_library(_p: str, _b: [u8]) -> HostU64Result {
+        probe.with { m => m.with { mut p => p.load_calls += 1u64 } }
+        if MscorwksCoreStateLease.take() is .Some(st) {
+            MscorwksCoreStateLease.put(move st)
+            probe.with { m => m.with { mut p => p.load_reentered += 1u64 } }
+        }
+        probe.with { m => m.with { mut p => p.loaded = true } }
+        .Handled(WKS_LT_HMOD)
+    }
+    fn loader_free_library(_h: u64) {}
+    fn loader_get_proc_address(h: u64, name: str) -> Option<u64> {
+        if h != WKS_LT_HMOD { return .None }
+        if name == "GetUserStateManager" { .Some(WKS_LT_HMOD + WKS_LT_RVA_MGR.to_u64()) }
+        else if name == "GetUserStore" { .Some(WKS_LT_HMOD + WKS_LT_RVA_STORE.to_u64()) }
+        else { .None }
+    }
+    fn loader_is_guest_pe_code(va: u64) -> bool {
+        va == WKS_LT_HMOD + WKS_LT_RVA_MGR.to_u64() || va == WKS_LT_HMOD + WKS_LT_RVA_STORE.to_u64()
+    }
+    fn loader_module_from_address(va: u64) -> Option<u64> {
+        if va == WKS_LT_HMOD + WKS_LT_RVA_MGR.to_u64() || va == WKS_LT_HMOD + WKS_LT_RVA_STORE.to_u64() {
+            .Some(WKS_LT_HMOD)
+        } else {
+            .None
+        }
+    }
+
+    fn sha1_digest(_data: [u8]) -> Option<[u8; 20]> { .None }
+    fn sha256_digest(_data: [u8]) -> Option<[u8; 32]> { .None }
+    fn registered_subject_cn(_cert: u64) -> HostStrResult { .Unavailable }
+    fn cert_get_chain(_c: u64, _s: u64, _p: u64, _f: u32) -> HostPtrResult { .Unavailable }
+    fn cert_free_chain(_c: u64) {}
+
+    fn metadata_get_dispenser(_clsid: port_bytes.Guid, _riid: port_bytes.Guid) -> HostI32PtrResult { .Unavailable }
+    fn initialize_fusion() -> HostI32Result { .Unavailable }
+    fn create_assembly_name_object(_d: str, _f: u32) -> HostI32PtrResult { .Unavailable }
+    fn get_md_internal_from_public(_p: u64, _r: port_bytes.Guid) -> HostI32PtrResult { .Unavailable }
+    fn create_cms_from_xml(_b: [u8], _r: port_bytes.Guid) -> HostI32PtrResult { .Unavailable }
+    fn parse_store_manifest(_b: [u8]) -> HostManifestResult { .Unavailable }
+    fn load_string_rc(_id: u32) -> Option<str> { .None }
+    fn format_system_message(_c: u32) -> Option<str> { .None }
+    fn create_error_info() -> HostI32PtrResult { .Unavailable }
+    fn set_error_info(_r: u32, _e: u64) -> HostI32Result { .Unavailable }
+    fn legacy_bind() -> HostI32Result { .Unavailable }
+    fn get_cor_runtime_host() -> HostPtrResult { .Unavailable }
+    fn get_clr_runtime_host() -> HostPtrResult { .Unavailable }
+    fn get_shared_perf_contexts() -> HostPtrResult { .Unavailable }
+    fn regasm_run_override(_h: u64, _u: bool) -> HostI32Result { .Unavailable }
+}
+
+test "mscorwks_core_lease_dfshim_reentrancy" {
+    provide { port_guest_mem.GuestMemSys } {
+        let slot = std.sync.Shared.new(std.sync.Mutex.new<Vec<MscorwksCoreState>>([]))
+        let z = Win64Args.from_regs(0u64, 0u64, 0u64, 0u64, 0u64)
+        let mgr_va = DISPATCH_BASE + 15u64 * DISPATCH_STRIDE
+        let store_va = DISPATCH_BASE + 17u64 * DISPATCH_STRIDE
+        let internal_va = DISPATCH_BASE + 18u64 * DISPATCH_STRIDE
+
+        provide { MscorwksCoreHost.Unavailable, TestWksLease(slot.share()) } {
+            assert try_dispatch_unlocked(internal_va, z) is .Fallback
+            assert try_dispatch_unlocked(mgr_va, z) is .StateUnavailable
+            assert try_dispatch_unlocked(store_va, z) is .StateUnavailable
+        }
+
+        let .Ok(st0) = (try MscorwksCoreState.new()) else { assert false; return }
+        let want_nf = hr_to_rax(hresult_from_win32(ERROR_MOD_NOT_FOUND))
+        provide { MscorwksCoreHost.Unavailable, TestWksLease(slot.share()) } {
+            MscorwksCoreStateLease.put(move st0)
+            assert try_dispatch_unlocked(store_va, z) is .Handled(v) && v == want_nf
+        }
+
+        let probe = std.sync.Shared.new(std.sync.Mutex.new(WksLtProbe {
+            pe: wks_lt_build_dfshim_pe()
+        }))
+        let sc = ts_new(2u64)
+        defer ts_free(mut sc)
+        let iid_sm = ts_guid(mut sc, IID_ISTATE_MANAGER)
+        let out_p = ts_alloc(mut sc, 8u64, 8u64)
+        let a_mgr = Win64Args.from_regs(0u64, 0u64, iid_sm, out_p, 0u64)
+        let iid_st = ts_guid(mut sc, IID_ISTORE)
+        let out_p2 = ts_alloc(mut sc, 8u64, 8u64)
+        let a_store = Win64Args.from_regs(0u64, 0u64, iid_st, out_p2, 0u64)
+
+        provide { TestWksLease(slot.share()), TestWksHost(probe.share()) } {
+            assert try_dispatch_unlocked(store_va, a_store) is .Handled(0u64)
+            assert try_dispatch_unlocked(mgr_va, a_mgr) is .Handled(0u64)
+            let (lc, lr, cc, cr) = probe.with { m =>
+                m.with { p => (p.load_calls, p.load_reentered, p.call_calls, p.call_reentered) }
+            }
+            assert lc == 1u64 && lr == 1u64 && cc == 2u64 && cr == 2u64
+
+            let .Some(back) = MscorwksCoreStateLease.take() else { assert false; return }
+            back.destroy()
+            MscorwksCoreStateLease.put(move back)
+            assert try_dispatch_unlocked(mgr_va, a_mgr) is .Fallback
+            assert try_dispatch_unlocked(store_va, a_store) is .Fallback
+        }
+        std.sync.Shared.release_mutex(move probe)
+        if slot.with({ m => m.with({ mut v => (try v.pop()).ok() }) }) is .Some(rem) {
+            rem.destroy()
+        }
+        std.sync.Shared.release_mutex(move slot)
+    }
+}

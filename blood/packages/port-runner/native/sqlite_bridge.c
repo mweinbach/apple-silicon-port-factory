@@ -83,6 +83,9 @@ static int g_sq_inited = 0;
 static SqSym g_syms[SQ_SYM_CAP];
 
 static pthread_mutex_t g_slab_mu = PTHREAD_MUTEX_INITIALIZER;
+static pthread_mutex_t g_dir_mu = PTHREAD_MUTEX_INITIALIZER;
+static char *g_data_dir = NULL;
+static char *g_temp_dir = NULL;
 static SqSlot g_slab[SQ_SLAB_CAP];
 static uint32_t g_slab_next = 1;
 static SqRev g_rev[SQ_REV_CAP];
@@ -896,6 +899,34 @@ static int32_t disp_ext(uint32_t subop, const uint64_t a[8], const uint8_t *ib, 
         void *f = sq_sym("sqlite3_vfs_unregister"); if (!f) return ASPF_SQ_NOT_SUPPORTED;
         int rc = FN(int(*)(void*), f)(vb);
         rep[0] = (uint32_t)rc;
+        return ASPF_SQ_OK;
+    }
+    case 111: { // set_directory(a0=dir_type: 1=data, 2=temp; a1=has_path: 0/1; in=utf8 host path)
+        uint64_t dir_type = a[0];
+        bool has_path = (a[1] != 0u);
+        if (dir_type != 1u && dir_type != 2u) return ASPF_SQ_INVALID_ARG;
+        char *next = NULL;
+        uint32_t stored_len = 0u;
+        if (has_path) {
+            if (il > 65536u || (il > 0u && !ib)) return ASPF_SQ_INVALID_ARG;
+            if (il > 0u && memchr(ib, '\0', (size_t)il) != NULL) return ASPF_SQ_INVALID_ARG;
+            next = (char *)malloc((size_t)il + 1u);
+            if (!next) return ASPF_SQ_UNAVAILABLE;
+            if (il > 0u) memcpy(next, ib, (size_t)il);
+            next[il] = '\0';
+            stored_len = il;
+        }
+        const char *sym_name = (dir_type == 1u) ? "sqlite3_data_directory" : "sqlite3_temp_directory";
+        char **sym_ptr = (char **)sq_sym(sym_name);
+        pthread_mutex_lock(&g_dir_mu);
+        char **slot = (dir_type == 1u) ? &g_data_dir : &g_temp_dir;
+        char *prev = *slot;
+        *slot = next;
+        if (sym_ptr != NULL) *sym_ptr = next;
+        pthread_mutex_unlock(&g_dir_mu);
+        free(prev);
+        rep[0] = (sym_ptr != NULL) ? 1u : 0u;
+        rep[1] = (uint64_t)stored_len;
         return ASPF_SQ_OK;
     }
     default: return ASPF_SQ_NOT_SUPPORTED;

@@ -1527,6 +1527,38 @@ static int32_t icu_break_console_line(uint64_t columns, Rd *r, uint64_t *rep) {
     return ASPF_ICU_OK;
 }
 
+// ---- `0x1801:212` (`ubrk_clone` / `ubrk_safeClone` for `W25-2D`) ----
+
+static int32_t icu_break_clone(uint64_t h, uint64_t *rep) {
+    if (h == 0u) return ASPF_ICU_INVALID_ARG;
+    uint16_t tag = TAG_NONE;
+    void *bi = slab_get(h, &tag, NULL);
+    if (!bi || tag != TAG_BRK) return ASPF_ICU_INVALID_ARG;
+    void *f_clone = icu_sym("ubrk_clone");
+    void *f_safe = f_clone ? NULL : icu_sym("ubrk_safeClone");
+    if (!f_clone && !f_safe) return ASPF_ICU_NOT_SUPPORTED;
+    int32_t err = U_ZERO_ERR;
+    void *cloned = f_clone
+        ? FN(void *(*)(const void *, int32_t *), f_clone)(bi, &err)
+        : FN(void *(*)(const void *, void *, int32_t *, int32_t *), f_safe)(bi, NULL, NULL, &err);
+    rep[5] = (uint32_t)err;
+    if (!cloned || err > 0) {
+        if (cloned) {
+            void *fc = icu_sym("ubrk_close");
+            if (fc) FN(void (*)(void *), fc)(cloned);
+        }
+        return ASPF_ICU_OK;
+    }
+    uint64_t nh = slab_alloc(TAG_BRK, cloned, 1, NULL, NULL, NULL);
+    if (nh == 0u) {
+        void *fc = icu_sym("ubrk_close");
+        if (fc) FN(void (*)(void *), fc)(cloned);
+        return ASPF_ICU_UNAVAILABLE;
+    }
+    rep[0] = nh;
+    return ASPF_ICU_OK;
+}
+
 // ---- Top-level entry ----
 
 int32_t aspf_runner_icu_dispatch(
@@ -1590,6 +1622,7 @@ int32_t aspf_runner_icu_dispatch(
         free(buf); return rc;
     }
     case 8: slab_set_owned(a0, (uint8_t)(a1 != 0)); return ASPF_ICU_OK;
+    case 212: return icu_break_clone(a0, rep_u64);
     case 213: return icu_break_console_line(a0, &r, rep_u64);
     default: return ASPF_ICU_NOT_FOUND;
     }

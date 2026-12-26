@@ -328,8 +328,12 @@ priv layer WaveMscorwksCoreHost(
             .None => .Unavailable
         }
     }
-    fn lock_sentinel(_dir_path: str, _child: str) -> win32_mscorwks_core.HostU64Result { .Unavailable }
-    fn verify_and_unlock_sentinel(_token: u64) -> win32_mscorwks_core.HostU32Result { .Unavailable }
+    fn lock_sentinel(dir_path: str, child: str) -> win32_mscorwks_core.HostU64Result {
+        w25n_lock_sentinel(dir_path, child)
+    }
+    fn verify_and_unlock_sentinel(token: u64) -> win32_mscorwks_core.HostU32Result {
+        w25n_verify_and_unlock_sentinel(token)
+    }
     fn copy_file_if_missing(src_path: str, dst_path: str) -> bool {
         let .Some(sc) = wdn_alloc_scratch(8192u64) else { return false }
         defer wdn_free_scratch(sc)
@@ -412,8 +416,8 @@ priv layer WaveMscorwksCoreHost(
         if wdn_mod_by_addr(hmod) is .Some((base, _, bi)) { base == hmod && bi } else { false }
     }
     fn loader_mapped_identity(hmod: u64) -> Option<(u64, u64)> { wdn_loader_mapped_identity(hmod) }
-    fn loader_load_verified_library(_win_path: str, _bytes: [u8]) -> win32_mscorwks_core.HostU64Result {
-        .Unavailable
+    fn loader_load_verified_library(win_path: str, bytes: [u8]) -> win32_mscorwks_core.HostU64Result {
+        w25n_loader_load_verified_library(win_path, bytes)
     }
     fn loader_free_library(hmod: u64) { wdn_free_library(hmod) }
     fn loader_get_proc_address(hmod: u64, name: str) -> Option<u64> { wdn_get_proc_address(hmod, name) }
@@ -541,9 +545,16 @@ priv layer WaveMscorwksCoreHost(
         wdn_wks_ptr(wdn_export_r0(sh, WDN_BAND_MSCORWKS_CORE, "mscoree.dll", "GetPrivateContextsPerfCounters", empty))
     }
     fn regasm_run_override(hmod: u64, unregister: bool) -> win32_mscorwks_core.HostI32Result {
-        let name = if unregister { "EEDllUnregisterServer" } else { "EEDllRegisterServer" }
-        let a: [u64; 1] = [hmod]
-        wdn_wks_i32(wdn_export_hr(sh, WDN_BAND_MSCORWKS_CORE, "mscoree.dll", name, a))
+        // Call `mscoree`'s workstation helper directly so shim `runtime_bind` is
+        // skipped (`#1515`) without re-entering `SLOT_MSCOREE_CORE`.
+        provide { WaveMscoreeCoreHost(sh.share()) } {
+            let hr = if unregister {
+                win32_mscoree_core.workstation_ee_dll_unregister_server(hmod)
+            } else {
+                win32_mscoree_core.workstation_ee_dll_register_server(hmod)
+            }
+            .Handled(hr)
+        }
     }
 }
 

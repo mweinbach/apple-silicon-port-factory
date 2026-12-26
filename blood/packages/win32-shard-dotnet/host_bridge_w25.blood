@@ -1,0 +1,350 @@
+// SPDX-License-Identifier: MIT OR Apache-2.0
+/// Wave 25 (`W25-2D`) host-bridge helpers for `win32_shard_dotnet`:
+/// - `ubrk_clone_fallback` (`0x1801:212`)
+/// - `rsa_generate_capi_private` (`0x0F05:10`), `rsa_sign_pkcs1` (`0x0F05:11`)
+/// - `acquire_verified_module` (`0x0A03:0` pin + `0x0A03:5` + `wdn_pin_and_read_file`)
+/// - `loader_load_verified_library` (`0x0A01:10`)
+/// - `lock_sentinel` / `verify_and_unlock_sentinel` (`0x0702` + `0x1701..0x1703`)
+///
+/// Reserved `0x1701..0x1703` `kind` ID range for `wdotnet`: `0x2510_0000..=0x2510_00FF`.
+namespace win32_shard_dotnet
+
+priv const WDN_KIND_W25_SENTINEL: u64 = 0x2510_0001u64
+priv const WDN_KIND_W25_SENTINEL_SEQ: u64 = 0x2510_0002u64
+priv const WDN_ICU_OP_UBRK_CLONE: u64 = 212u64
+priv const WDN_GMH_FROM_ADDRESS: u64 = 4u64
+priv const WDN_ERR_FILE_NOT_FOUND: u32 = 2u32
+
+priv fn w25n_ubrk_clone_fallback(handle: u64) -> u64 needs {
+    port_guest_mem.GuestMemSys,
+    port_wave_abi.WaveHostSys,
+} {
+    if handle == 0u64 { return 0u64 }
+    let empty: [u8; 0] = []
+    let .Some(rep) = wicu_call0(WDN_ICU_OP_UBRK_CLONE, handle, 0u64, 0u64, 0u64, 0u64, 0u64, empty) else {
+        return 0u64
+    }
+    if rep.r0 == 0u64 || rep.ntstatus > 0i32 { return 0u64 }
+    let kind = WDN_KIND_ICU_BASE + win32_icu_core.HK_BREAK.to_u64()
+    if !wdn_shared_reg(kind, rep.r0, rep.r0, 1u64) {
+        let _ = wicu_call0(WDN_ICU_OP_CLOSE_HANDLE, win32_icu_core.HK_BREAK.to_u64(), rep.r0, 0u64, 0u64, 0u64, 0u64, empty)
+        return 0u64
+    }
+    rep.r0
+}
+
+priv fn w25n_rsa_generate_capi_private(bits: u32) -> win32_mscoree_clr.HostBytes needs {
+    port_guest_mem.GuestMemSys,
+    port_wave_abi.WaveHostSys,
+} {
+    let b = bits.to_u64()
+    if b < 384u64 || b > 16_384u64 || (b % 16u64) != 0u64 {
+        return .Err(WDN_E_INVALIDARG)
+    }
+    let k = b / 8u64
+    let cap = 20u64 + k * 2u64 + (k / 2u64) * 5u64
+    let out = Vec.zeroed_u8(cap)
+    let req = port_wave_abi.WaveHostReq.for_op(port_wave_abi.WAVE_OP_BCRYPT_ASYM_OP)
+    req.subop = 10u64
+    req.a0 = b
+    let rep = port_wave_abi.WaveHostRep.zero()
+    let empty: [u8; 0] = []
+    let rc = port_wave_abi.host_call_bufs(mut req, mut rep, empty, mut out.view_of_mut())
+    if rc == port_wave_abi.WAVE_HOST_OK && rep.out_len.to_u64() == cap {
+        .Ok(move out)
+    } else if rc == port_wave_abi.WAVE_HOST_INVALID_ARG {
+        .Err(WDN_E_INVALIDARG)
+    } else {
+        .Err(win32_mscoree_clr.CORSEC_E_CRYPTO)
+    }
+}
+
+priv fn w25n_rsa_sign_pkcs1(
+    priv_capi_blob: [u8],
+    alg: win32_mscoree_clr.DigestAlg,
+    digest: [u8],
+) -> win32_mscoree_clr.HostBytes needs {
+    port_guest_mem.GuestMemSys,
+    port_wave_abi.WaveHostSys,
+} {
+    let .Some((alg_id, want_dlen)) = wdn_alg_code(alg) else {
+        return .Err(win32_mscoree_clr.CORSEC_E_CRYPTO)
+    }
+    if digest.len() != want_dlen || priv_capi_blob.len() < 20u64 || priv_capi_blob.len() > 65_536u64 {
+        return .Err(WDN_E_INVALIDARG)
+    }
+    let bitlen = std.bytes.load_u32_le(priv_capi_blob, 12u64).to_u64()
+    if bitlen < 384u64 || bitlen > 16_384u64 || (bitlen % 16u64) != 0u64 {
+        return .Err(WDN_E_INVALIDARG)
+    }
+    let sig_len = bitlen / 8u64
+    let payload = std.bytes.Bytes.with_capacity(8u64 + priv_capi_blob.len() + digest.len())
+    payload.push_u32_le(priv_capi_blob.len().to_u32())
+    payload.push_bytes(priv_capi_blob)
+    payload.push_u32_le(digest.len().to_u32())
+    payload.push_bytes(digest)
+    let out = Vec.zeroed_u8(sig_len)
+    let req = port_wave_abi.WaveHostReq.for_op(port_wave_abi.WAVE_OP_BCRYPT_ASYM_OP)
+    req.subop = 11u64
+    req.a0 = alg_id
+    let rep = port_wave_abi.WaveHostRep.zero()
+    let rc = port_wave_abi.host_call_bufs(mut req, mut rep, payload.view_of(), mut out.view_of_mut())
+    if rc == port_wave_abi.WAVE_HOST_OK && rep.out_len.to_u64() == sig_len {
+        .Ok(move out)
+    } else if rc == port_wave_abi.WAVE_HOST_INVALID_ARG {
+        .Err(WDN_E_INVALIDARG)
+    } else {
+        .Err(win32_mscoree_clr.CORSEC_E_CRYPTO)
+    }
+}
+
+priv fn w25n_mod_real_win_path(hmod: u64) -> Option<str> needs {
+    port_guest_mem.GuestMemSys,
+    port_wave_abi.WaveHostSys,
+} {
+    let cap: u64 = 512u64
+    let empty: [u8; 0] = []
+    for _attempt in 0u64..2u64 {
+        let out = Vec.zeroed_u8(cap)
+        let req = port_wave_abi.WaveHostReq.for_op(port_wave_abi.WAVE_OP_LOADER_LOAD_LIBRARY)
+        req.subop = 10u64
+        req.flags = 1u16
+        req.a0 = hmod
+        let rep = port_wave_abi.WaveHostRep.zero()
+        let rc = port_wave_abi.host_call_bufs(mut req, mut rep, empty, mut out.view_of_mut())
+        if rc == port_wave_abi.WAVE_HOST_OK {
+            let n = rep.out_len.to_u64()
+            if n > 0u64 && n <= out.len() {
+                if (try std.text.from_utf8_slice(out.view_range(0u64, n))) is .Ok(s) && !s.is_empty() {
+                    return .Some(move s)
+                }
+            }
+            break
+        }
+        if rc == port_wave_abi.WAVE_HOST_BUFFER_TOO_SMALL && rep.out_len.to_u64() > cap {
+            cap = rep.out_len.to_u64()
+            continue
+        }
+        break
+    }
+    wdn_mod_path(hmod)
+}
+
+priv fn w25n_path_file_identity(win_path: str) -> Option<(u64, u64)> needs {
+    port_guest_mem.GuestMemSys,
+    port_wave_abi.WaveHostSys,
+} {
+    let .Ok(h) = wdn_file_open(
+        win_path, WDN_GENERIC_READ, WDN_FILE_SHARE_RW_DEL, WDN_OPEN_EXISTING, WDN_FILE_ATTR_NORMAL,
+    ) else { return .None }
+    defer wdn_file_close(h)
+    let .Ok((attrs, dev, ino)) = wdn_file_info_id(h) else { return .None }
+    if (attrs & WDN_FILE_ATTR_DIR) != 0u32 { return .None }
+    .Some((dev, ino))
+}
+
+priv fn w25n_acquire_verified_module(hmod: u64) -> win32_mscoree_core.HostModuleResult needs {
+    port_guest_mem.GuestMemSys,
+    port_wave_abi.WaveHostSys,
+} {
+    if hmod == 0u64 || (hmod & 3u64) != 0u64 {
+        return .Err(win32_mscoree_core.E_HANDLE)
+    }
+    if !wdn_loader_active() {
+        return .Err(win32_mscoree_core.E_HANDLE)
+    }
+    // Pin module refcount via `GetModuleHandleExW(FROM_ADDRESS)` without
+    // `UNCHANGED_REFCOUNT` so the caller's `free_library(hmod)` matches 1:1.
+    let .Some(sc) = wdn_alloc_scratch(8u64) else {
+        return .Err(WDN_E_OUTOFMEMORY)
+    }
+    defer wdn_free_scratch(sc)
+    port_guest_mem.GuestMemSys.wr_u64(sc.0, 0u64)
+    let ga: [u64; 3] = [WDN_GMH_FROM_ADDRESS, hmod, sc.0]
+    let .Some(gr0) = wdn_fwd_r0(port_wave_abi.WAVE_OP_LOADER_GET_MODULE, 0u64, ga) else {
+        return .Unavailable
+    }
+    if gr0 == 0u64 { return .Err(win32_mscoree_core.E_HANDLE) }
+    let pinned_h = port_guest_mem.GuestMemSys.rd_u64(sc.0)
+    if pinned_h != hmod {
+        if pinned_h != 0u64 { wdn_free_library(pinned_h) }
+        return .Err(win32_mscoree_core.E_HANDLE)
+    }
+    let .Some((base, image_size, is_builtin)) = wdn_mod_by_addr(hmod) else {
+        wdn_free_library(hmod)
+        return .Err(win32_mscoree_core.E_HANDLE)
+    }
+    if base != hmod {
+        wdn_free_library(hmod)
+        return .Err(win32_mscoree_core.E_HANDLE)
+    }
+    if is_builtin {
+        wdn_free_library(hmod)
+        return .Err(win32_mscoree_core.COR_E_BADIMAGEFORMAT)
+    }
+    let .Some(win_path) = w25n_mod_real_win_path(hmod) else {
+        wdn_free_library(hmod)
+        return .Err(win32_mscoree_core.E_HANDLE)
+    }
+    let .Some((exp_dev, exp_ino)) = w25n_path_file_identity(win_path) else {
+        wdn_free_library(hmod)
+        return .Err(win32_mscoree_core.COR_E_BADIMAGEFORMAT)
+    }
+    let pinned = match wdn_pin_and_read_file(win_path, win32_mscoree_core.MAX_IMAGE_BYTES) {
+        .Ok(p) => move p
+        .Err(_) => {
+            wdn_free_library(hmod)
+            return .Err(win32_mscoree_core.COR_E_FILELOAD)
+        }
+        .Unavailable => {
+            wdn_free_library(hmod)
+            return .Unavailable
+        }
+    }
+    if pinned.dev != exp_dev || pinned.ino != exp_ino {
+        wdn_free_library(hmod)
+        return .Err(win32_mscoree_core.COR_E_FILELOAD)
+    }
+    if pinned.bytes.is_empty() || pinned.bytes.len() > win32_mscoree_core.MAX_IMAGE_BYTES {
+        wdn_free_library(hmod)
+        return .Err(win32_mscoree_core.COR_E_BADIMAGEFORMAT)
+    }
+    .Ok(win32_mscoree_core.HostVerifiedModule {
+        file_dev: pinned.dev
+        file_ino: pinned.ino
+        image_size
+        file_bytes: move pinned.bytes
+    })
+}
+
+priv fn w25n_loader_load_verified_library(
+    win_path: str,
+    bytes: [u8],
+) -> win32_mscorwks_core.HostU64Result needs {
+    port_guest_mem.GuestMemSys,
+    port_wave_abi.WaveHostSys,
+} {
+    if win_path.is_empty() || bytes.is_empty() || bytes.len() > win32_mscoree_core.MAX_IMAGE_BYTES {
+        return .Unavailable
+    }
+    let pb = std.bytes.of_str(win_path)
+    let payload = std.bytes.Bytes.with_capacity(4u64 + pb.len() + bytes.len())
+    payload.push_u32_le(pb.len().to_u32())
+    payload.push_bytes(pb.view_of())
+    payload.push_bytes(bytes)
+    let req = port_wave_abi.WaveHostReq.for_op(port_wave_abi.WAVE_OP_LOADER_LOAD_LIBRARY)
+    req.subop = 10u64
+    let rep = port_wave_abi.WaveHostRep.zero()
+    let empty: [u8; 0] = []
+    let rc = port_wave_abi.host_call_bufs(mut req, mut rep, payload.view_of(), mut empty)
+    if rc == port_wave_abi.WAVE_HOST_OK && rep.r0 != 0u64 {
+        return .Handled(rep.r0)
+    }
+    if rc == port_wave_abi.WAVE_HOST_OK && rep.r1 != 0u64 {
+        let la: [u64; 1] = [rep.r1]
+        let _ = wdn_fwd_r0(port_wave_abi.WAVE_OP_LAST_ERROR_GET_SET, 1u64, la)
+    }
+    .Unavailable
+}
+
+priv fn w25n_valid_child_leaf(child: str) -> bool {
+    if child.is_empty() || child == "." || child == ".." { return false }
+    for i in 0u64..child.len() {
+        let b = child.byte(i)
+        if b == 0u8 || b == 47u8 || b == 92u8 || b == 58u8 { return false }
+    }
+    true
+}
+
+priv fn w25n_lock_sentinel(dir_path: str, child: str) -> win32_mscorwks_core.HostU64Result needs {
+    port_guest_mem.GuestMemSys,
+    port_wave_abi.WaveHostSys,
+} {
+    if dir_path.is_empty() || !w25n_valid_child_leaf(child) {
+        return .Handled(0u64)
+    }
+    let full = wdn_join_win(dir_path, child)
+    let .Some(attrs) = wdn_file_attrs(full) else { return .Unavailable }
+    if attrs == std.u32.MAX || (attrs & (WDN_FILE_ATTR_DIR | WDN_FILE_ATTR_REPARSE)) != 0u32 {
+        return .Handled(0u64)
+    }
+    let fh = match wdn_file_open(
+        full,
+        WDN_GENERIC_READ,
+        0u32,
+        WDN_OPEN_EXISTING,
+        WDN_FILE_ATTR_NORMAL | WDN_FILE_FLAG_OPEN_REPARSE,
+    ) {
+        .Ok(h) => h
+        .Err(e) => return if e == win32_abi_core.ERROR_NOT_SUPPORTED { .Unavailable } else { .Handled(0u64) }
+    }
+    let (ia, dev, ino) = match wdn_file_info_id(fh) {
+        .Ok(t) => t
+        .Err(_) => { wdn_file_close(fh); return .Handled(0u64) }
+    }
+    if (ia & (WDN_FILE_ATTR_DIR | WDN_FILE_ATTR_REPARSE)) != 0u32 {
+        wdn_file_close(fh)
+        return .Handled(0u64)
+    }
+    let next = if wdn_shared_lookup(WDN_KIND_W25_SENTINEL_SEQ, 1u64) is .Some((v, _)) && v != 0u64 {
+        v
+    } else {
+        1u64
+    }
+    let _ = wdn_shared_reg(WDN_KIND_W25_SENTINEL_SEQ, 1u64, next + 1u64, 0u64)
+    let extra = std.bytes.Bytes.with_capacity(16u64 + full.len())
+    extra.push_u64_le(dev)
+    extra.push_u64_le(ino)
+    extra.push_str(full)
+    if !wdn_shared_reg_extra(WDN_KIND_W25_SENTINEL, next, fh, 0u64, extra.view_of()) {
+        wdn_file_close(fh)
+        return .Handled(0u64)
+    }
+    .Handled(next)
+}
+
+priv fn w25n_verify_and_unlock_sentinel(token: u64) -> win32_mscorwks_core.HostU32Result needs {
+    port_guest_mem.GuestMemSys,
+    port_wave_abi.WaveHostSys,
+} {
+    if token == 0u64 { return .Handled(WDN_ERR_INVALID_HANDLE) }
+    let .Some((fh, _, extra)) = wdn_shared_get_extra(WDN_KIND_W25_SENTINEL, token) else {
+        return .Handled(WDN_ERR_INVALID_HANDLE)
+    }
+    let _ = wdn_shared_remove(WDN_KIND_W25_SENTINEL, token)
+    defer wdn_file_close(fh)
+    let es = extra.view_of()
+    if es.len() < 16u64 { return .Handled(WDN_ERR_INVALID_HANDLE) }
+    let saved_dev = std.bytes.load_u64_le(es, 0u64)
+    let saved_ino = std.bytes.load_u64_le(es, 8u64)
+    let .Ok(full) = (try std.text.from_utf8_slice(es[16u64..es.len()])) else {
+        return .Handled(WDN_ERR_INVALID_HANDLE)
+    }
+    let .Ok((ha, hdev, hino)) = wdn_file_info_id(fh) else {
+        return .Handled(WDN_ERR_FILE_NOT_FOUND)
+    }
+    if (ha & (WDN_FILE_ATTR_DIR | WDN_FILE_ATTR_REPARSE)) != 0u32
+        || hdev != saved_dev || hino != saved_ino
+    {
+        return .Handled(WDN_ERR_FILE_NOT_FOUND)
+    }
+    let .Ok(probe_h) = wdn_file_open(
+        full,
+        WDN_GENERIC_READ,
+        WDN_FILE_SHARE_RW_DEL,
+        WDN_OPEN_EXISTING,
+        WDN_FILE_ATTR_NORMAL | WDN_FILE_FLAG_OPEN_REPARSE,
+    ) else {
+        return .Handled(WDN_ERR_FILE_NOT_FOUND)
+    }
+    defer wdn_file_close(probe_h)
+    let .Ok((pa, pdev, pino)) = wdn_file_info_id(probe_h) else {
+        return .Handled(WDN_ERR_FILE_NOT_FOUND)
+    }
+    if (pa & (WDN_FILE_ATTR_DIR | WDN_FILE_ATTR_REPARSE)) != 0u32
+        || pdev != saved_dev || pino != saved_ino
+    {
+        return .Handled(WDN_ERR_FILE_NOT_FOUND)
+    }
+    .Handled(0u32)
+}

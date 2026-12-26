@@ -1,0 +1,814 @@
+// SPDX-License-Identifier: LGPL-2.1-or-later
+// Ported from crates/win32-rt/src/misc/msi/feature.rs and
+// crates/win32-rt/src/misc/msi/feature/maintenance{,/media}.rs (adapted from
+// Wine 12.0-rc2 dlls/msi/action.c, copyright 2002-2005 Mike McCormack and
+// 2004-2005 Aric Stewart for CodeWeavers).
+// See THIRD_PARTY_NOTICES.md and LICENSE-LGPL-2.1.
+
+/// Wave 25 (`W25-2D`) sibling `MsiCoreState` feature-plan & maintenance bridge
+/// helpers (`msi_advertised_features`, `msi_maintenance_prepare`) for
+/// `win32_shard_data`.
+namespace win32_shard_data
+
+priv const W25M_COND_FALSE: i32 = 0i32
+priv const W25M_COND_TRUE: i32 = 1i32
+priv const W25M_COND_NONE: i32 = 2i32
+priv const W25M_INVALID_ATTRS: u32 = 0xFFFF_FFFFu32
+
+priv struct W25mCondRow {
+    feature: str
+    level: i32
+    expr: str
+}
+
+priv fn w25m_valid_feature_name(name: str) -> bool {
+    let n = name.len()
+    if n == 0u64 || n > 38u64 { return false }
+    for i in 0u64..n {
+        let c = name.byte(i)
+        let alpha = (c >= 65u8 && c <= 90u8) || (c >= 97u8 && c <= 122u8) || c == 95u8
+        let extra = (c >= 48u8 && c <= 57u8) || c == 46u8
+        if !(alpha || (i > 0u64 && extra)) { return false }
+    }
+    true
+}
+
+priv fn w25m_ascii_lower(s: str) -> str {
+    let b = std.bytes.Bytes.with_capacity(s.len())
+    for i in 0u64..s.len() {
+        let c = s.byte(i)
+        b.push_byte(if c >= 65u8 && c <= 90u8 { c + 32u8 } else { c })
+    }
+    (try b.to_str()).ok() ?? s.clone()
+}
+
+priv fn w25m_ascii_upper(s: str) -> str {
+    let b = std.bytes.Bytes.with_capacity(s.len())
+    for i in 0u64..s.len() {
+        let c = s.byte(i)
+        b.push_byte(if c >= 97u8 && c <= 122u8 { c - 32u8 } else { c })
+    }
+    (try b.to_str()).ok() ?? s.clone()
+}
+
+priv fn w25m_prefix_ctrl(ch: u8, s: str) -> str {
+    let b = std.bytes.Bytes.with_capacity(1u64 + s.len())
+    b.push_byte(ch)
+    b.push_str(s)
+    (try b.to_str()).ok() ?? s.clone()
+}
+
+priv fn w25m_is_installed_state(state: i32) -> bool {
+    state == win32_msi_core.INSTALLSTATE_LOCAL || state == win32_msi_core.INSTALLSTATE_SOURCE
+}
+
+priv fn w25m_valid_state_bit(mask: u32, state: i32) -> bool {
+    if state < 0i32 || state >= 32i32 { return false }
+    (mask & (1u32 << state.cast_unsigned())) != 0u32
+}
+
+priv fn w25m_advertised_features(
+    sh: std.sync.Shared<port_wave_abi.ShardPkgTable>,
+    db_id: u32,
+    props: Vec<(str, str)>,
+) -> win32_msi_b.HostPairsResult needs {
+    port_guest_mem.GuestMemSys,
+    port_wave_abi.WaveHostSys,
+} {
+    let snap: Result<(win32_msi_core.FeaturePlan, Vec<W25mCondRow>), u32> = sh.with { tbl =>
+        match tbl.try_claim<Vec<win32_msi_core.MsiCoreState>>(SLOT_MSI_CORE) {
+            .Claimed { lease, value } => {
+                let res: Result<(win32_msi_core.FeaturePlan, Vec<W25mCondRow>), u32> = if value.is_empty() {
+                    .Err(win32_msi_core.ERROR_INVALID_HANDLE)
+                } else {
+                    match value[0].db_pool.get_view(db_id) {
+                        .None => .Err(win32_msi_core.ERROR_INVALID_HANDLE)
+                        .Some(db) => match win32_msi_core.load_feature_plan(db) {
+                            .Err(e) => .Err(e)
+                            .Ok(plan) => {
+                                let conds: Vec<W25mCondRow> = []
+                                let bad = false
+                                if db.find_table_key("Condition") is .Some(ck) {
+                                    if db.tables.get_view(ck) is .Some(ct) {
+                                        for r in 0u64..ct.rows.len() {
+                                            let .Some(fkey) = win32_msi_core.tbl_text(ct, r, "Feature_") else {
+                                                bad = true; break
+                                            }
+                                            let .Some(lvl) = win32_msi_core.tbl_number(ct, r, "Level") else {
+                                                bad = true; break
+                                            }
+                                            if !plan.feature_ids.contains(fkey) || lvl < 0i32 || lvl > 32767i32 {
+                                                bad = true; break
+                                            }
+                                            let expr = win32_msi_core.tbl_text(ct, r, "Condition") ?? ""
+                                            conds.push(W25mCondRow { feature: move fkey, level: lvl, expr: move expr })
+                                        }
+                                    }
+                                }
+                                if bad {
+                                    .Err(win32_msi_core.ERROR_INSTALL_PACKAGE_INVALID)
+                                } else {
+                                    .Ok((move plan, move conds))
+                                }
+                            }
+                        }
+                    }
+                }
+                tbl.release<Vec<win32_msi_core.MsiCoreState>>(SLOT_MSI_CORE, move lease, move value)
+                move res
+            }
+            .Reentrant | .Contended | .Invalid => .Err(win32_msi_core.ERROR_INVALID_HANDLE)
+        }
+    }
+    let (plan, conds) = match move snap {
+        .Ok(v) => v
+        .Err(e) => return .Err(e)
+    }
+    let pmap = msi_pairs_to_map(props)
+    let eval_rc: u32 = provide { WaveMsiCHost(sh) } {
+        let err = 0u32
+        for i in 0u64..conds.len() {
+            let .Some(idx) = plan.feature_ids.lookup(conds[i].feature) else {
+                err = win32_msi_core.ERROR_INSTALL_PACKAGE_INVALID; break
+            }
+            let r = win32_msi_c.evaluate_properties(pmap, conds[i].expr)
+            if r == W25M_COND_TRUE {
+                plan.features[idx].level = conds[i].level
+            } else if r != W25M_COND_FALSE && r != W25M_COND_NONE {
+                err = win32_msi_core.ERROR_INSTALL_PACKAGE_INVALID; break
+            }
+        }
+        err
+    }
+    if eval_rc != 0u32 { return .Err(eval_rc) }
+    let seen: Set<str> = Set.new()
+    let values: Vec<(str, str)> = Vec.with_capacity(plan.features.len())
+    for oi in 0u64..plan.order.len() {
+        let id = plan.order[oi]
+        let f = plan.features[id]
+        if !w25m_valid_feature_name(f.name) || !seen.insert(w25m_ascii_lower(f.name)) {
+            return .Err(win32_msi_core.ERROR_INSTALL_PACKAGE_INVALID)
+        }
+        let parent = match f.parent {
+            .Some(pid) => plan.features[pid].name.clone()
+            .None => ""
+        }
+        if f.level <= 0i32 || !win32_msi_core.feat_can_advertise(f) {
+            parent = w25m_prefix_ctrl(6u8, parent)
+        }
+        values.push((f.name.clone(), move parent))
+    }
+    .Ok(move values)
+}
+
+priv fn w25m_reinstall_mode(mode: u32) -> str {
+    let b = std.bytes.Bytes.new()
+    if (mode & 2u32) != 0u32 { b.push_byte(112u8) } // p
+    if (mode & 4u32) != 0u32 { b.push_byte(111u8) } // o
+    if (mode & 8u32) != 0u32 { b.push_byte(101u8) } // e
+    if (mode & 16u32) != 0u32 { b.push_byte(100u8) } // d
+    if (mode & 32u32) != 0u32 { b.push_byte(99u8) } // c
+    if (mode & 64u32) != 0u32 { b.push_byte(97u8) } // a
+    if (mode & 128u32) != 0u32 { b.push_byte(109u8) } // m
+    if (mode & 256u32) != 0u32 { b.push_byte(117u8) } // u
+    if (mode & 512u32) != 0u32 { b.push_byte(115u8) } // s
+    if (mode & 1024u32) != 0u32 { b.push_byte(118u8) } // v
+    (try b.to_str()).ok() ?? ""
+}
+
+priv fn w25m_linked(
+    plan: win32_msi_core.FeaturePlan,
+    cid: u64,
+    state: i32,
+) -> Result<(u64, i32), u32> {
+    let c = plan.components[cid]
+    if !c.enabled { return .Err(win32_msi_core.ERROR_UNKNOWN_COMPONENT) }
+    let best: Option<(i64, u64, i32)> = .None
+    for fi in 0u64..c.features.len() {
+        let fid = c.features[fi]
+        let f = plan.features[fid]
+        let action = if state == win32_msi_core.INSTALLSTATE_DEFAULT {
+            win32_msi_core.feat_placement(f)
+        } else {
+            state
+        }
+        if f.level <= 0i32 || !w25m_valid_state_bit(win32_msi_core.plan_valid_states(plan, fid), action) {
+            continue
+        }
+        let cost = win32_msi_core.plan_projected_cost(plan, fid, action)?
+        let take = match best {
+            .None => true
+            .Some((bc, bid, ba)) => cost < bc || (cost == bc && (fid < bid || (fid == bid && action < ba)))
+        }
+        if take { best = .Some((cost, fid, action)) }
+    }
+    match best {
+        .Some((_, fid, action)) => .Ok((fid, action))
+        .None => .Err(win32_msi_core.ERROR_UNKNOWN_FEATURE)
+    }
+}
+
+priv fn w25m_select(
+    plan: win32_msi_core.FeaturePlan,
+    kind: u8,
+    name: str,
+    arg: u32,
+) -> Result<Vec<(u64, i32)>, u32> {
+    if kind == 1u8 { // Reinstall
+        let chosen: Vec<(u64, i32)> = []
+        for id in 0u64..plan.features.len() {
+            let f = plan.features[id]
+            if (name == "ALL" || f.name == name) && w25m_is_installed_state(f.state.installed) {
+                chosen.push((id, f.state.installed))
+            }
+        }
+        if chosen.is_empty() { return .Err(win32_msi_core.ERROR_UNKNOWN_FEATURE) }
+        return .Ok(move chosen)
+    }
+    let req_state = arg.cast_signed()
+    let (id, state): (u64, i32) = match kind {
+        0u8 => { // Configure
+            let .Some(fid) = plan.feature_ids.lookup(name) else {
+                return .Err(win32_msi_core.ERROR_UNKNOWN_FEATURE)
+            }
+            let st = if req_state == win32_msi_core.INSTALLSTATE_DEFAULT {
+                win32_msi_core.feat_placement(plan.features[fid])
+            } else {
+                req_state
+            }
+            (fid, st)
+        }
+        2u8 => { // Component
+            let hit: Option<u64> = .None
+            for i in 0u64..plan.components.len() {
+                if plan.components[i].guid is .Some(g) && std.text.eq_ignore_ascii_case(g, name) {
+                    if hit.is_some() { return .Err(win32_msi_core.ERROR_BAD_CONFIGURATION) }
+                    hit = .Some(i)
+                }
+            }
+            let .Some(cid) = hit else { return .Err(win32_msi_core.ERROR_UNKNOWN_COMPONENT) }
+            w25m_linked(plan, cid, req_state)?
+        }
+        3u8 => { // File
+            let .Some(fref) = plan.file_ids.lookup(name) else {
+                return .Err(win32_msi_core.ERROR_UNKNOWN_COMPONENT)
+            }
+            w25m_linked(plan, fref.comp_idx, win32_msi_core.INSTALLSTATE_DEFAULT)?
+        }
+        _ => return .Err(win32_msi_core.ERROR_INVALID_PARAMETER)
+    }
+    let chosen: Vec<(u64, i32)> = [(id, state)]
+    if state != win32_msi_core.INSTALLSTATE_ABSENT {
+        let next = plan.features[id].parent
+        while next is .Some(parent) {
+            let f = plan.features[parent]
+            if !w25m_is_installed_state(f.state.installed) {
+                let action = if state == win32_msi_core.INSTALLSTATE_ADVERTISED
+                    && win32_msi_core.feat_can_advertise(f)
+                {
+                    win32_msi_core.INSTALLSTATE_ADVERTISED
+                } else {
+                    win32_msi_core.feat_placement(f)
+                }
+                chosen.push((parent, action))
+            }
+            next = f.parent
+        }
+    }
+    if kind == 0u8 {
+        let pending: Vec<u64> = []
+        for ci in 0u64..plan.features[id].children.len() { pending.push(plan.features[id].children[ci]) }
+        while !pending.is_empty() {
+            let child = match (try pending.pop()) {
+                .Ok(v) => v
+                .Err(_) => break
+            }
+            let f = plan.features[child]
+            let action = if state == win32_msi_core.INSTALLSTATE_ADVERTISED
+                && !win32_msi_core.feat_can_advertise(f)
+            {
+                win32_msi_core.INSTALLSTATE_ABSENT
+            } else {
+                state
+            }
+            if f.level > 0i32 || action == win32_msi_core.INSTALLSTATE_ABSENT {
+                chosen.push((child, action))
+            }
+            for ci in 0u64..f.children.len() { pending.push(f.children[ci]) }
+        }
+    }
+    .Ok(move chosen)
+}
+
+@derive(Copy, Eq)
+priv struct W25mMediaDisk {
+    disk: u8
+    last: i32
+    patch: bool
+}
+
+priv struct W25mMedia {
+    root: str
+    sequence: Map<str, i32>
+    disks: Vec<W25mMediaDisk>
+}
+
+priv fn w25m_media_load(db: win32_msi_core.MsiDatabase, source: Option<str>) -> Result<W25mMedia, u32> {
+    let .Some(root) = source else { return .Err(win32_msi_core.ERROR_INSTALL_SOURCE_ABSENT) }
+    let sequence: Map<str, i32> = Map.new()
+    if db.find_table_key("File") is .Some(fk) {
+        if db.tables.get_view(fk) is .Some(ft) {
+            for r in 0u64..ft.rows.len() {
+                let .Some(id) = win32_msi_core.tbl_text(ft, r, "File") else {
+                    return .Err(win32_msi_core.ERROR_INSTALL_PACKAGE_INVALID)
+                }
+                let .Some(n) = win32_msi_core.tbl_number(ft, r, "Sequence") else {
+                    return .Err(win32_msi_core.ERROR_INSTALL_PACKAGE_INVALID)
+                }
+                if n <= 0i32 || sequence.contains(id) {
+                    return .Err(win32_msi_core.ERROR_INSTALL_PACKAGE_INVALID)
+                }
+                sequence.insert(move id, n)
+            }
+        }
+    }
+    let raw_disks: Vec<W25mMediaDisk> = []
+    let seen_disk: Set<u8> = Set.new()
+    if db.find_table_key("Media") is .Some(mk) {
+        if db.tables.get_view(mk) is .Some(mt) {
+            for r in 0u64..mt.rows.len() {
+                let patch = win32_msi_core.tbl_text(mt, r, "Source").is_some()
+                let .Some(d_i32) = win32_msi_core.tbl_number(mt, r, "DiskId") else {
+                    return .Err(win32_msi_core.ERROR_INSTALL_PACKAGE_INVALID)
+                }
+                let .Some(last) = win32_msi_core.tbl_number(mt, r, "LastSequence") else {
+                    return .Err(win32_msi_core.ERROR_INSTALL_PACKAGE_INVALID)
+                }
+                if d_i32 < 1i32 || d_i32 > 99i32 || last < 0i32 {
+                    return .Err(win32_msi_core.ERROR_INSTALL_PACKAGE_INVALID)
+                }
+                let d = d_i32.to_u8()
+                if !seen_disk.insert(d) { return .Err(win32_msi_core.ERROR_INSTALL_PACKAGE_INVALID) }
+                raw_disks.push(W25mMediaDisk { disk: d, last, patch })
+            }
+        }
+    }
+    // Sort by DiskId ascending (<= 99 rows).
+    for i in 0u64..raw_disks.len() {
+        let best = i
+        for j in (i + 1u64)..raw_disks.len() {
+            if raw_disks[j].disk < raw_disks[best].disk { best = j }
+        }
+        if best != i {
+            let tmp = raw_disks[i]
+            raw_disks[i] = raw_disks[best]
+            raw_disks[best] = tmp
+        }
+    }
+    let disks: Vec<W25mMediaDisk> = []
+    let prev: i32 = 0i32
+    for i in 0u64..raw_disks.len() {
+        let item = raw_disks[i]
+        if item.last < prev { return .Err(win32_msi_core.ERROR_INSTALL_PACKAGE_INVALID) }
+        if disks.is_empty() || disks[disks.len() - 1u64].last != item.last {
+            disks.push(item)
+        }
+        prev = item.last
+    }
+    .Ok(W25mMedia { root: root.clone(), sequence: move sequence, disks: move disks })
+}
+
+priv fn w25m_fmt_disk2(disk: u8) -> str {
+    let hi = (48u8 + disk / 10u8)
+    let lo = (48u8 + disk % 10u8)
+    let b = std.bytes.Bytes.with_capacity(2u64)
+    b.push_byte(hi)
+    b.push_byte(lo)
+    (try b.to_str()).ok() ?? "00"
+}
+
+priv fn w25m_is_safe_win_path(full: str) -> bool {
+    if full.len() < 3u64 || full.contains("%") { return false }
+    let d = full.byte(0u64)
+    let is_alpha = (d >= 65u8 && d <= 90u8) || (d >= 97u8 && d <= 122u8)
+    if !is_alpha || full.byte(1u64) != 58u8 || full.byte(2u64) != 92u8 { return false }
+    for i in 3u64..full.len() {
+        let c = full.byte(i)
+        if c == 0u8 || c == 47u8 || c == 58u8 { return false }
+    }
+    !full.contains("\\\\") && !full.contains("\\..\\") && !full.ends_with("\\..")
+        && !full.contains("\\.\\") && !full.ends_with("\\.")
+}
+
+priv fn w25m_verify_source_file(full: str, file: win32_msi_core.PackageFile) -> Result<(), u32> needs {
+    port_guest_mem.GuestMemSys,
+    port_wave_abi.WaveHostSys,
+} {
+    let .Ok((attrs, _, _, sz)) = wb_get_file_attrs_ex(full) else {
+        return .Err(win32_msi_core.ERROR_INSTALL_SOURCE_ABSENT)
+    }
+    if (attrs & WB_ATTR_DIR) != 0u32 || file.size < 0i32 || sz != file.size.to_u64() {
+        return .Err(win32_msi_core.ERROR_INSTALL_SOURCE_ABSENT)
+    }
+    if file.checksum {
+        let pva = wb_stage_u16z(full)
+        let ova = wb_scratch_alloc(8u64)
+        defer { wb_scratch_free(pva); wb_scratch_free(ova) }
+        if pva == 0u64 || ova == 0u64 { return .Err(win32_msi_core.ERROR_INSTALL_SOURCE_ABSENT) }
+        wb_wr_u32(ova, 0u32)
+        wb_wr_u32(ova + 4u64, 0u32)
+        let a: [u64; 3] = [pva, ova, ova + 4u64]
+        let rc = wb_u32(wb_peer_call(WB_SLOT_HEX_MSI_B, "imagehlp.dll", "MapFileAndCheckSumW", a, true) ?? 1u64)
+        let expected = wb_rd_u32(ova)
+        let actual = wb_rd_u32(ova + 4u64)
+        if rc != 0u32 || expected == 0u32 || expected != actual {
+            return .Err(win32_msi_core.ERROR_INSTALL_SOURCE_ABSENT)
+        }
+    }
+    match file.rule {
+        .Plain(.None) | .Companion(_) => .Ok(())
+        .Plain(.Some(_)) | .Version { .. } => {
+            // File-hash / version-resource verification for source media requires
+            // reading file metadata outside `MsiCoreState`; fail closed rather
+            // than accepting unverified media.
+            .Err(win32_msi_core.ERROR_INSTALL_SOURCE_ABSENT)
+        }
+    }
+}
+
+priv fn w25m_local_component(
+    c: win32_msi_core.PlanComponent,
+    targets: win32_msi_core.TargetPaths,
+) -> Result<(str, str), u32> needs { port_guest_mem.GuestMemSys, port_wave_abi.WaveHostSys } {
+    if c.assembly || (c.attrs & (4u32 | 0x20u32)) != 0u32
+        || win32_msi_core.comp_install_action(c, win32_msi_core.INSTALLSTATE_LOCAL)
+            != win32_msi_core.INSTALLSTATE_LOCAL
+    {
+        return .Err(win32_msi_core.ERROR_FUNCTION_NOT_CALLED)
+    }
+    let .Some(guid) = c.guid else { return .Err(win32_msi_core.ERROR_BAD_CONFIGURATION) }
+    if !win32_msi_core.is_valid_guid_braced(guid) {
+        return .Err(win32_msi_core.ERROR_BAD_CONFIGURATION)
+    }
+    let .Some(dir_v) = targets.paths.get_view(c.directory) else {
+        return .Err(win32_msi_core.ERROR_DIRECTORY)
+    }
+    let directory: str = "$dir_v"
+    let dattrs = wb_get_file_attrs_w(directory)
+    if dattrs == W25M_INVALID_ATTRS { return .Err(win32_msi_core.ERROR_INSTALL_SOURCE_ABSENT) }
+    if (dattrs & WB_ATTR_DIR) == 0u32 { return .Err(win32_msi_core.ERROR_BAD_CONFIGURATION) }
+    let key: Option<str> = .None
+    for fi in 0u64..c.files.len() {
+        let f = c.files[fi]
+        let filename = "$directory${f.name}"
+        let fattrs = wb_get_file_attrs_w(filename)
+        if fattrs == W25M_INVALID_ATTRS || (fattrs & WB_ATTR_DIR) != 0u32 {
+            return .Err(win32_msi_core.ERROR_INSTALL_SOURCE_ABSENT)
+        }
+        if c.key is .Some(ck) && ck == f.id {
+            key = .Some(move filename)
+        }
+    }
+    let out_key = if c.key.is_some() {
+        match move key {
+            .Some(k) => move k
+            .None => return .Err(win32_msi_core.ERROR_BAD_CONFIGURATION)
+        }
+    } else {
+        move directory
+    }
+    .Ok((guid.clone(), move out_key))
+}
+
+priv fn w25m_detach(
+    c: win32_msi_core.PlanComponent,
+    retained: bool,
+    mut removed: Set<str>,
+    mut sources: Vec<str>,
+) -> Result<(), u32> {
+    if retained || c.state.installed == win32_msi_core.INSTALLSTATE_ABSENT { return .Ok(()) }
+    if c.state.installed != win32_msi_core.INSTALLSTATE_SOURCE || (c.attrs & 0x10u32) != 0u32 {
+        return .Err(win32_msi_core.ERROR_FUNCTION_NOT_CALLED)
+    }
+    let .Some(guid) = c.guid else { return .Err(win32_msi_core.ERROR_BAD_CONFIGURATION) }
+    if !win32_msi_core.is_valid_guid_braced(guid) {
+        return .Err(win32_msi_core.ERROR_BAD_CONFIGURATION)
+    }
+    if removed.insert(w25m_ascii_upper(guid)) {
+        sources.push(guid.clone())
+    }
+    .Ok(())
+}
+
+priv fn w25m_source_component(
+    db: win32_msi_core.MsiDatabase,
+    props: Map<str, str>,
+    media: W25mMedia,
+    c: win32_msi_core.PlanComponent,
+) -> Result<(str, str), u32> needs {
+    port_guest_mem.GuestMemSys,
+    port_wave_abi.WaveHostSys,
+    win32_msi_core.MsiCoreHost,
+} {
+    if c.compressed || c.assembly || (c.attrs & (4u32 | 0x20u32)) != 0u32 {
+        return .Err(win32_msi_core.ERROR_FUNCTION_NOT_CALLED)
+    }
+    let .Some(guid) = c.guid else { return .Err(win32_msi_core.ERROR_BAD_CONFIGURATION) }
+    if !win32_msi_core.is_valid_guid_braced(guid) {
+        return .Err(win32_msi_core.ERROR_BAD_CONFIGURATION)
+    }
+    let .Some(key_id) = c.key else { return .Err(win32_msi_core.ERROR_BAD_CONFIGURATION) }
+    let dir = win32_msi_core.resolve_directory_parts(db, props, c.directory, true)?
+    let out_key: Option<str> = .None
+    for fi in 0u64..c.files.len() {
+        let f = c.files[fi]
+        let .Some(seq) = media.sequence.lookup(f.id) else {
+            return .Err(win32_msi_core.ERROR_INSTALL_PACKAGE_INVALID)
+        }
+        let disk_opt: Option<W25mMediaDisk> = .None
+        for di in 0u64..media.disks.len() {
+            if media.disks[di].last >= seq {
+                disk_opt = .Some(media.disks[di])
+                break
+            }
+        }
+        let .Some(md) = disk_opt else { return .Err(win32_msi_core.ERROR_INSTALL_PACKAGE_INVALID) }
+        if md.patch { return .Err(win32_msi_core.ERROR_INSTALL_SOURCE_ABSENT) }
+        let fname = match f.media_name {
+            .Some(mn) => mn.clone()
+            .None => f.name.clone()
+        }
+        let full = "$dir$fname"
+        if !full.starts_with(media.root) || !w25m_is_safe_win_path(full) {
+            return .Err(win32_msi_core.ERROR_BAD_CONFIGURATION)
+        }
+        let rel = full[media.root.len()..full.len()].clone()
+        w25m_verify_source_file(full, f)?
+        if f.id == key_id {
+            let d2 = w25m_fmt_disk2(md.disk)
+            let val = "$d2\\$rel"
+            if win32_rt_base.utf16_code_unit_len(val) >= 260u64 {
+                return .Err(win32_msi_core.ERROR_BAD_CONFIGURATION)
+            }
+            out_key = .Some(move val)
+        }
+    }
+    match move out_key {
+        .Some(k) => .Ok((guid.clone(), move k))
+        .None => .Err(win32_msi_core.ERROR_BAD_CONFIGURATION)
+    }
+}
+
+priv fn w25m_build_publications(
+    db: win32_msi_core.MsiDatabase,
+    inst: win32_msi_core.MsiInstall,
+    targets: win32_msi_core.TargetPaths,
+    kind: u8,
+    name: str,
+    arg: u32,
+    source: Option<str>,
+    sched_features: bool,
+    sched_components: bool,
+) -> Result<Vec<win32_msi_b.HostPublication>, u32> needs {
+    port_guest_mem.GuestMemSys,
+    port_wave_abi.WaveHostSys,
+    win32_msi_core.MsiCoreHost,
+} {
+    let plan = inst.plan
+    let chosen = w25m_select(plan, kind, name, arg)?
+    if !plan.finalized || !sched_features {
+        return .Err(win32_msi_core.ERROR_FUNCTION_NOT_CALLED)
+    }
+    if kind == 1u8 && (arg & 0x400u32) != 0u32 {
+        return .Err(if source.is_none() {
+            win32_msi_core.ERROR_INSTALL_SOURCE_ABSENT
+        } else {
+            win32_msi_core.ERROR_FUNCTION_NOT_CALLED
+        })
+    }
+    let desired: Vec<i32> = Vec.with_capacity(plan.features.len())
+    for i in 0u64..plan.features.len() { desired.push(plan.features[i].state.installed) }
+    for i in 0u64..chosen.len() { desired[chosen[i].0] = chosen[i].1 }
+    let needs_source = false
+    for ci in 0u64..chosen.len() {
+        let (fid, st) = chosen[ci]
+        let f = plan.features[fid]
+        for ki in 0u64..f.components.len() {
+            let c = plan.components[f.components[ki]]
+            if c.enabled && !c.transitive_removal
+                && win32_msi_core.comp_install_action(c, st) == win32_msi_core.INSTALLSTATE_SOURCE
+            {
+                needs_source = true
+                break
+            }
+        }
+        if needs_source { break }
+    }
+    let media_opt: Option<W25mMedia> = if needs_source {
+        .Some(w25m_media_load(db, source)?)
+    } else {
+        .None
+    }
+    let removed: Set<str> = Set.new()
+    let seen: Set<str> = Set.new()
+    let changes: Vec<win32_msi_b.HostPublication> = []
+    for ci in 0u64..chosen.len() {
+        let (fid, st) = chosen[ci]
+        let f = plan.features[fid]
+        if win32_rt_base.utf16_code_unit_len(f.name) > 38u64
+            || !seen.insert(w25m_ascii_lower(f.name))
+            || (st != win32_msi_core.INSTALLSTATE_ABSENT && f.level <= 0i32)
+            || !w25m_valid_state_bit(win32_msi_core.plan_valid_states(plan, fid), st)
+        {
+            return .Err(win32_msi_core.ERROR_INSTALL_FAILURE)
+        }
+        let parent = match f.parent {
+            .Some(pid) => plan.features[pid].name.clone()
+            .None => ""
+        }
+        let paths: Vec<(str, str)> = []
+        let remove_sources: Vec<str> = []
+        let data: Option<str> = if st == win32_msi_core.INSTALLSTATE_ADVERTISED
+            || st == win32_msi_core.INSTALLSTATE_ABSENT
+        {
+            if !f.components.is_empty() && w25m_is_installed_state(f.state.installed) {
+                for ki in 0u64..f.components.len() {
+                    let c = plan.components[f.components[ki]]
+                    let retained = for oi in 0u64..c.features.len() {
+                        if w25m_is_installed_state(desired[c.features[oi]]) { break true }
+                    } else { false }
+                    w25m_detach(c, retained, mut removed, mut remove_sources)?
+                }
+            }
+            if st == win32_msi_core.INSTALLSTATE_ABSENT {
+                parent = w25m_prefix_ctrl(6u8, parent)
+            }
+            .None
+        } else if st == win32_msi_core.INSTALLSTATE_LOCAL
+            || st == win32_msi_core.INSTALLSTATE_SOURCE
+        {
+            let dbuf = std.bytes.Bytes.new()
+            let has_source = false
+            for ki in 0u64..f.components.len() {
+                let c = plan.components[f.components[ki]]
+                if c.transitive_removal {
+                    w25m_detach(c, false, mut removed, mut remove_sources)?
+                    continue
+                }
+                if !c.enabled { continue }
+                let (guid, cpath) = if win32_msi_core.comp_install_action(c, st)
+                    == win32_msi_core.INSTALLSTATE_SOURCE
+                {
+                    has_source = true
+                    let .Some(md) = media_opt else {
+                        return .Err(win32_msi_core.ERROR_INSTALL_SOURCE_ABSENT)
+                    }
+                    w25m_source_component(db, inst.properties, md, c)?
+                } else {
+                    w25m_local_component(c, targets)?
+                }
+                let .Some(enc) = win32_msi_c.encode_guid_b85(guid) else {
+                    return .Err(win32_msi_core.ERROR_BAD_CONFIGURATION)
+                }
+                dbuf.push_str(enc)
+                paths.push((move guid, move cpath))
+            }
+            if st == win32_msi_core.INSTALLSTATE_SOURCE && !has_source {
+                return .Err(win32_msi_core.ERROR_INSTALL_FAILURE)
+            }
+            if !parent.is_empty() {
+                dbuf.push_byte(2u8)
+                dbuf.push_str(parent)
+            }
+            .Some((try dbuf.to_str()).ok() ?? "")
+        } else {
+            return .Err(win32_msi_core.ERROR_INVALID_PARAMETER)
+        }
+        if !sched_components && (!paths.is_empty() || !remove_sources.is_empty()) {
+            return .Err(win32_msi_core.ERROR_FUNCTION_NOT_CALLED)
+        }
+        changes.push(win32_msi_b.HostPublication {
+            name: f.name.clone()
+            parent: move parent
+            data: move data
+            paths: move paths
+            remove_sources: move remove_sources
+        })
+    }
+    .Ok(move changes)
+}
+
+priv fn w25m_maintenance_prepare(
+    sh: std.sync.Shared<port_wave_abi.ShardPkgTable>,
+    h_install: u32,
+    kind: u8,
+    name: str,
+    arg: u32,
+    source: Option<str>,
+) -> win32_msi_b.HostMaintenanceResult needs {
+    port_guest_mem.GuestMemSys,
+    port_wave_abi.WaveHostSys,
+} {
+    let mode = match kind {
+        1u8 => w25m_reinstall_mode(arg)
+        2u8 | 3u8 => "p"
+        0u8 => "omus"
+        _ => return .Err(win32_msi_core.ERROR_INVALID_PARAMETER)
+    }
+    let req_state = arg.cast_signed()
+    let prop_key = match kind {
+        1u8 => "REINSTALL"
+        3u8 => "FILEADDDEFAULT"
+        2u8 => if req_state == win32_msi_core.INSTALLSTATE_LOCAL {
+            "COMPADDLOCAL"
+        } else if req_state == win32_msi_core.INSTALLSTATE_SOURCE {
+            "COMPADDSOURCE"
+        } else {
+            "COMPADDDEFAULT"
+        }
+        _ => if req_state == win32_msi_core.INSTALLSTATE_LOCAL {
+            "ADDLOCAL"
+        } else if req_state == win32_msi_core.INSTALLSTATE_SOURCE {
+            "ADDSOURCE"
+        } else if req_state == win32_msi_core.INSTALLSTATE_ADVERTISED {
+            "ADVERTISE"
+        } else if req_state == win32_msi_core.INSTALLSTATE_ABSENT {
+            "REMOVE"
+        } else {
+            "ADDDEFAULT"
+        }
+    }
+    let prep_rc: u32 = sh.with { tbl =>
+        match tbl.try_claim<Vec<win32_msi_core.MsiCoreState>>(SLOT_MSI_CORE) {
+            .Claimed { lease, value } => {
+                let rc = if value.is_empty() {
+                    win32_msi_core.ERROR_INVALID_HANDLE
+                } else {
+                    match value[0].installs.values.remove(h_install) {
+                        .None => win32_msi_core.ERROR_INVALID_HANDLE
+                        .Some(inst) => {
+                            inst.properties.insert("REINSTALLMODE", mode.clone())
+                            inst.properties.insert(prop_key.clone(), name.clone())
+                            if source is .Some(sc) {
+                                inst.properties.insert("SourceDir", sc.clone())
+                            }
+                            value[0].installs.values.insert(h_install, move inst)
+                            0u32
+                        }
+                    }
+                }
+                tbl.release<Vec<win32_msi_core.MsiCoreState>>(SLOT_MSI_CORE, move lease, move value)
+                rc
+            }
+            .Reentrant | .Contended | .Invalid => win32_msi_core.ERROR_INVALID_HANDLE
+        }
+    }
+    if prep_rc != 0u32 { return .Err(prep_rc) }
+    let sched = match (provide { WaveMsiBHost(sh) } { win32_msi_b.execution_schedule(h_install, false) }) {
+        .Ok(s) => move s
+        .Err(e) => return .Err(e)
+    }
+    let out: Result<Vec<win32_msi_b.HostPublication>, u32> = provide { WaveMsiCoreHost(sh) } {
+        sh.with { tbl =>
+            match tbl.try_claim<Vec<win32_msi_core.MsiCoreState>>(SLOT_MSI_CORE) {
+                .Claimed { lease, value } => {
+                    let res: Result<Vec<win32_msi_b.HostPublication>, u32> = if value.is_empty() {
+                        .Err(win32_msi_core.ERROR_INVALID_HANDLE)
+                    } else {
+                        match value[0].installs.values.remove(h_install) {
+                            .None => .Err(win32_msi_core.ERROR_INVALID_HANDLE)
+                            .Some(inst) => {
+                                let r: Result<Vec<win32_msi_b.HostPublication>, u32> = match value[0].db_pool.get_view(inst.db_id) {
+                                    .None => .Err(win32_msi_core.ERROR_INVALID_HANDLE)
+                                    .Some(db) => match win32_msi_core.resolve_targets(db, inst, .None, .None) {
+                                        .Err(e) => .Err(e)
+                                        .Ok(targets) => {
+                                            let crc = win32_msi_core.calculate_costs(value[0], mut inst, targets)
+                                            if crc != 0u32 {
+                                                .Err(crc)
+                                            } else {
+                                                w25m_build_publications(
+                                                    db, inst, targets, kind, name, arg, source,
+                                                    sched.features, sched.components,
+                                                )
+                                            }
+                                        }
+                                    }
+                                }
+                                value[0].installs.values.insert(h_install, move inst)
+                                move r
+                            }
+                        }
+                    }
+                    tbl.release<Vec<win32_msi_core.MsiCoreState>>(SLOT_MSI_CORE, move lease, move value)
+                    move res
+                }
+                .Reentrant | .Contended | .Invalid => .Err(win32_msi_core.ERROR_INVALID_HANDLE)
+            }
+        }
+    }
+    match move out {
+        .Ok(v) => .Ok(move v)
+        .Err(e) => .Err(e)
+    }
+}

@@ -1,0 +1,250 @@
+// SPDX-License-Identifier: LGPL-2.1-or-later
+// Derived from crates/win32-rt/src/misc/mscorwks/dfshim381.rs.
+// Upstream Wine 12.0-rc2 dlls/mscorwks/mscorwks.spec and the Wine project authors.
+// See THIRD_PARTY_NOTICES.md and LICENSE-LGPL-2.1.
+
+/// Ownership-transfer lease service and unlocked re-entrant dispatchers for
+/// `win32_mscorwks_core` (slot `0x80`), releasing `MscorwksCoreState` across
+/// ClickOnce `dfshim.dll` loading and forwarding (`GetUserStateManager` /
+/// `GetUserStore`) so guest `dfshim.dll` can re-enter `mscorwks.dll` (e.g.,
+/// `GetUserStoreInternal` / `GetUserStateManagerInternal`) without `BUSY`.
+namespace win32_mscorwks_core
+
+/// Ownership-transfer lease over `MscorwksCoreState` (matches
+/// `gen_win32_shards.py` `"lease_service": true` contract).
+pub service MscorwksCoreStateLease {
+    fn take() -> Option<MscorwksCoreState>
+    fn put(move st: MscorwksCoreState)
+}
+
+/// Outcome of `try_dispatch_unlocked`.
+@derive(Copy)
+pub enum MscorwksCoreUnlockedResult {
+    Handled(u64)
+    StateUnavailable
+    Fallback
+}
+
+@derive(Copy)
+priv enum DfshimAcquireUnlocked {
+    Ok(PinnedDfshim)
+    Err(u32)
+    StateUnavailable
+    Destroyed
+}
+
+priv fn dfshim_commit_unlocked(pinned: PinnedDfshim) -> DfshimAcquireUnlocked needs {
+    MscorwksCoreHost, MscorwksCoreStateLease
+} {
+    let .Some(st) = MscorwksCoreStateLease.take() else {
+        MscorwksCoreHost.loader_free_library(pinned.hmod)
+        return .StateUnavailable
+    }
+    if st.destroyed {
+        MscorwksCoreStateLease.put(move st)
+        MscorwksCoreHost.loader_free_library(pinned.hmod)
+        return .Destroyed
+    }
+    if st.dfshim is .Some(winner) {
+        MscorwksCoreStateLease.put(move st)
+        if winner.hmod != pinned.hmod {
+            MscorwksCoreHost.loader_free_library(pinned.hmod)
+        }
+        return .Ok(winner)
+    }
+    st.dfshim = .Some(pinned)
+    MscorwksCoreStateLease.put(move st)
+    .Ok(pinned)
+}
+
+priv fn acquire_dfshim_unlocked(is_state_mgr: bool) -> DfshimAcquireUnlocked needs {
+    MscorwksCoreHost, MscorwksCoreStateLease
+} {
+    let .Some(st0) = MscorwksCoreStateLease.take() else { return .StateUnavailable }
+    if st0.destroyed {
+        MscorwksCoreStateLease.put(move st0)
+        return .Destroyed
+    }
+    let cached = st0.dfshim
+    MscorwksCoreStateLease.put(move st0)
+
+    if cached is .Some(existing) {
+        if dfshim_is_module_live(existing.hmod) {
+            return .Ok(existing)
+        }
+        let .Some(st1) = MscorwksCoreStateLease.take() else { return .StateUnavailable }
+        if st1.destroyed {
+            MscorwksCoreStateLease.put(move st1)
+            return .Destroyed
+        }
+        let cleared = if st1.dfshim is .Some(cur) {
+            if cur.hmod == existing.hmod {
+                st1.dfshim = .None
+                true
+            } else {
+                false
+            }
+        } else {
+            false
+        }
+        MscorwksCoreStateLease.put(move st1)
+        if cleared && MscorwksCoreHost.has_loader() {
+            MscorwksCoreHost.loader_free_library(existing.hmod)
+        }
+    }
+    if !MscorwksCoreHost.has_loader() {
+        return .Err(ERROR_MOD_NOT_FOUND)
+    }
+
+    // Check already-loaded guest `dfshim.dll`.
+    let candidate: Option<u64> = .None
+    if MscorwksCoreHost.loader_module_handle(DFSHIM_DLL) is .Some(h) {
+        if dfshim_is_module_live(h) {
+            if MscorwksCoreHost.loader_module_path(h) is .Some(p) {
+                if ascii_eq_ci(path_basename(p), DFSHIM_DLL) { candidate = .Some(h) }
+            }
+        }
+    }
+    if candidate.is_none() {
+        let mods = MscorwksCoreHost.loader_loaded_modules()
+        let i = mods.len()
+        while i > 0u64 {
+            i -= 1u64
+            let b = mods[i].base
+            if ascii_eq_ci(path_basename(mods[i].win_path), DFSHIM_DLL) && dfshim_is_module_live(b) {
+                candidate = .Some(b)
+                break
+            }
+        }
+    }
+    if candidate is .Some(hmod) {
+        let .Some((exp_dev, exp_ino)) = MscorwksCoreHost.loader_mapped_identity(hmod) else {
+            return .Err(ERROR_BAD_EXE_FORMAT)
+        }
+        let .Some(win_path) = MscorwksCoreHost.loader_module_path(hmod) else {
+            return .Err(ERROR_MOD_NOT_FOUND)
+        }
+        if is_forbidden_dfshim_path(win_path) { return .Err(ERROR_MOD_NOT_FOUND) }
+        let file = match MscorwksCoreHost.pin_and_read_file(win_path, DFSHIM_MAX_PE_BYTES) {
+            .Ok(f) => move f
+            .Err(code) => return .Err(code)
+            .Unavailable => return .Err(ERROR_MOD_NOT_FOUND)
+        }
+        if file.dev != exp_dev || file.ino != exp_ino { return .Err(ERROR_BAD_EXE_FORMAT) }
+        let .Some(exports) = inspect_dfshim_pe_bytes(file.bytes.view_of()) else {
+            return .Err(ERROR_BAD_EXE_FORMAT)
+        }
+        if dfshim_rva_for(exports, is_state_mgr).is_none() { return .Err(ERROR_PROC_NOT_FOUND) }
+        if !MscorwksCoreHost.has_guest_dispatcher() { return .Err(ERROR_NOT_SUPPORTED) }
+        let pinned_h = match MscorwksCoreHost.loader_load_verified_library(file.resolved_path, file.bytes.view_of()) {
+            .Handled(ph) => ph
+            .Unavailable => return .Err(ERROR_MOD_NOT_FOUND)
+        }
+        if pinned_h != hmod {
+            MscorwksCoreHost.loader_free_library(pinned_h)
+            return .Err(ERROR_BAD_EXE_FORMAT)
+        }
+        return dfshim_commit_unlocked(PinnedDfshim { hmod, exports })
+    }
+
+    // Search guest DLL directories without holding `MscorwksCoreState`.
+    let app_dir: Option<str> = match MscorwksCoreHost.loader_module_path(0u64) {
+        .Some(ep) => path_parent_dir(ep)
+        .None => .None
+    }
+    let dirs = dfshim_search_dirs(app_dir)
+    for i in 0u64..dirs.len() {
+        let cand_path = "${dirs[i]}\\$DFSHIM_DLL"
+        let file = match MscorwksCoreHost.pin_and_read_file(cand_path, DFSHIM_MAX_PE_BYTES) {
+            .Ok(f) => move f
+            .Err(code) => {
+                if code == ERROR_MOD_NOT_FOUND || code == ERROR_FILE_NOT_FOUND || code == ERROR_PATH_NOT_FOUND {
+                    continue
+                }
+                return .Err(code)
+            }
+            .Unavailable => return .Err(ERROR_MOD_NOT_FOUND)
+        }
+        if is_forbidden_dfshim_path(file.resolved_path) { continue }
+        let .Some(exports) = inspect_dfshim_pe_bytes(file.bytes.view_of()) else {
+            return .Err(ERROR_BAD_EXE_FORMAT)
+        }
+        if dfshim_rva_for(exports, is_state_mgr).is_none() { return .Err(ERROR_PROC_NOT_FOUND) }
+        if !MscorwksCoreHost.has_guest_dispatcher() { return .Err(ERROR_NOT_SUPPORTED) }
+        let hmod = match MscorwksCoreHost.loader_load_verified_library(file.resolved_path, file.bytes.view_of()) {
+            .Handled(h) => h
+            .Unavailable => return .Err(ERROR_MOD_NOT_FOUND)
+        }
+        let id_ok = match MscorwksCoreHost.loader_mapped_identity(hmod) {
+            .Some((d, n)) => d == file.dev && n == file.ino
+            .None => false
+        }
+        if !dfshim_is_module_live(hmod) || !id_ok {
+            MscorwksCoreHost.loader_free_library(hmod)
+            return .Err(ERROR_MOD_NOT_FOUND)
+        }
+        return dfshim_commit_unlocked(PinnedDfshim { hmod, exports })
+    }
+    .Err(ERROR_MOD_NOT_FOUND)
+}
+
+priv fn dfshim_fail_unlocked(code: u32) -> MscorwksCoreUnlockedResult needs { MscorwksCoreHost } {
+    MscorwksCoreHost.set_last_error(code)
+    .Handled(hr_to_rax(hresult_from_win32(code)))
+}
+
+priv fn op_dfshim_forward_unlocked(
+    is_state_mgr: bool,
+    dw_flags: u32,
+    h_token: u64,
+    riid: u64,
+    ppv: u64,
+) -> MscorwksCoreUnlockedResult needs {
+    port_guest_mem.GuestMemSys, MscorwksCoreHost, MscorwksCoreStateLease
+} {
+    let pinned = match acquire_dfshim_unlocked(is_state_mgr) {
+        .Ok(p) => p
+        .Err(code) => return dfshim_fail_unlocked(code)
+        .StateUnavailable => return .StateUnavailable
+        .Destroyed => return .Fallback
+    }
+    let .Some(expected_rva) = dfshim_rva_for(pinned.exports, is_state_mgr) else {
+        return dfshim_fail_unlocked(ERROR_PROC_NOT_FOUND)
+    }
+    let .Some(proc_va) = MscorwksCoreHost.loader_get_proc_address(pinned.hmod, dfshim_export_name(is_state_mgr)) else {
+        return dfshim_fail_unlocked(ERROR_PROC_NOT_FOUND)
+    }
+    if !dfshim_is_valid_proc(pinned.hmod, proc_va, expected_rva) {
+        return dfshim_fail_unlocked(ERROR_PROC_NOT_FOUND)
+    }
+    if riid != 0u64 && !readable(riid, GUID_SIZE) {
+        return .Handled(hr_to_rax(E_POINTER))
+    }
+    if ppv != 0u64 {
+        let .Some(st) = MscorwksCoreStateLease.take() else { return .StateUnavailable }
+        if st.destroyed {
+            MscorwksCoreStateLease.put(move st)
+            return .Fallback
+        }
+        let ok = writable_out_ptr(st, ppv)
+        MscorwksCoreStateLease.put(move st)
+        if !ok { return .Handled(hr_to_rax(E_POINTER)) }
+    }
+    let .Some(ret) = MscorwksCoreHost.call_guest(proc_va, [dw_flags.to_u64(), h_token, riid, ppv]) else {
+        return dfshim_fail_unlocked(ERROR_NOT_SUPPORTED)
+    }
+    .Handled(hr_to_rax((ret & 0xFFFF_FFFFu64).to_u32().cast_signed()))
+}
+
+/// Dispatch re-entrant `mscorwks.dll` ClickOnce forwarding exports (`15`
+/// `GetUserStateManager`, `17` `GetUserStore`) without holding
+/// `MscorwksCoreState` across guest DLL init or forwarding calls.
+pub fn try_dispatch_unlocked(va: u64, a: Win64Args) -> MscorwksCoreUnlockedResult needs {
+    port_guest_mem.GuestMemSys, MscorwksCoreHost, MscorwksCoreStateLease
+} {
+    let .Some(id) = export_id_from_va(DISPATCH_BASE, DISPATCH_STRIDE, va) else {
+        return .Fallback
+    }
+    if id != 15u32 && id != 17u32 { return .Fallback }
+    op_dfshim_forward_unlocked(id == 15u32, a.u32(0u64), a.rdx, a.r8, a.r9)
+}

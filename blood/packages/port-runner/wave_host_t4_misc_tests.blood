@@ -1,0 +1,324 @@
+// SPDX-License-Identifier: MIT OR Apache-2.0
+/// Live unit tests for `W25-2D` Tier-4 misc handlers (`wave_host_t4_misc.blood`),
+/// `0x1801:212` (`icu_bridge.c`), and `0x1802:111` (`sqlite_bridge.c`).
+namespace port_runner
+
+priv fn t4m_test_call(
+    op: u32,
+    subop: u64,
+    flags: u16,
+    a0: u64,
+    a1: u64,
+    a2: u64,
+    in_buf: [u8],
+) -> (i32, port_wave_abi.WaveHostRep) needs { port_guest_mem.GuestMemSys, port_wave_abi.WaveHostSys } {
+    let req = port_wave_abi.WaveHostReq.for_op(op)
+    req.subop = subop
+    req.flags = flags
+    req.a0 = a0
+    req.a1 = a1
+    req.a2 = a2
+    let rep = port_wave_abi.WaveHostRep.zero()
+    let empty: [u8; 0] = []
+    let rc = port_wave_abi.host_call_bufs(mut req, mut rep, in_buf, mut empty)
+    (rc, move rep)
+}
+
+priv fn t4m_test_push_lp(mut b: std.bytes.Bytes, s: str) {
+    let raw = std.bytes.of_str(s)
+    b.push_u32_le(raw.len().to_u32())
+    b.push_bytes(raw.view_of())
+}
+
+/// Build a minimal valid uncompressed (`TCOMP_TYPE_NONE`) MS-CAB containing two
+/// files (`a.txt` = `"hi"`, `b.txt` = `"ok!"`).
+priv fn t4m_test_build_cab(name1: str, data1: [u8], name2: str, data2: [u8]) -> Vec<u8> {
+    let n1 = std.bytes.of_str(name1)
+    let n2 = std.bytes.of_str(name2)
+    let cfheader_sz: u32 = 36u32
+    let cffolder_sz: u32 = 8u32
+    let off_files: u32 = cfheader_sz + cffolder_sz
+    let cffile1_sz: u32 = 16u32 + n1.len().to_u32() + 1u32
+    let cffile2_sz: u32 = 16u32 + n2.len().to_u32() + 1u32
+    let off_data: u32 = off_files + cffile1_sz + cffile2_sz
+    let payload_len: u32 = (data1.len() + data2.len()).to_u32()
+    let total_sz: u32 = off_data + 8u32 + payload_len
+
+    let b = std.bytes.Bytes.with_capacity(total_sz.to_u64())
+    // CFHEADER (36 B)
+    b.push_str("MSCF")
+    b.push_u32_le(0u32) // reserved1
+    b.push_u32_le(total_sz) // cbCabinet
+    b.push_u32_le(0u32) // reserved2
+    b.push_u32_le(off_files) // coffFiles
+    b.push_u32_le(0u32) // reserved3
+    b.push_byte(3u8) // versionMinor
+    b.push_byte(1u8) // versionMajor
+    b.push_u16_le(1u16) // cFolders
+    b.push_u16_le(2u16) // cFiles
+    b.push_u16_le(0u16) // flags
+    b.push_u16_le(0u16) // setID
+    b.push_u16_le(0u16) // iCabinet
+    // CFFOLDER (8 B)
+    b.push_u32_le(off_data) // coffCabStart
+    b.push_u16_le(1u16) // cCFData
+    b.push_u16_le(0u16) // typeCompress = NONE
+    // CFFILE 1
+    b.push_u32_le(data1.len().to_u32())
+    b.push_u32_le(0u32) // uoffFolderStart
+    b.push_u16_le(0u16) // iFolder
+    b.push_u16_le(0u16) // date
+    b.push_u16_le(0u16) // time
+    b.push_u16_le(0u16) // attribs
+    b.push_bytes(n1.view_of())
+    b.push_byte(0u8)
+    // CFFILE 2
+    b.push_u32_le(data2.len().to_u32())
+    b.push_u32_le(data1.len().to_u32())
+    b.push_u16_le(0u16)
+    b.push_u16_le(0u16)
+    b.push_u16_le(0u16)
+    b.push_u16_le(0u16)
+    b.push_bytes(n2.view_of())
+    b.push_byte(0u8)
+    // CFDATA (8 B + payload; csum = 0 means unchecked per MS-CAB)
+    b.push_u32_le(0u32)
+    b.push_u16_le(payload_len.to_u16())
+    b.push_u16_le(payload_len.to_u16())
+    b.push_bytes(data1)
+    b.push_bytes(data2)
+    std.bytes.Bytes.into_vec(move b)
+}
+
+test "w25_t4_misc_live_roundtrip" {
+    provide {
+        std.sys.SystemFs,
+        std.sys.SystemEnv,
+        std.sys.Clock.Live,
+        std.tasks.PoolTasks,
+        OutputSink.Discard,
+        port_guest_mem.GuestMemSys,
+        port_signals.SignalSyms,
+        x86_jit_exec.JitExecSyms,
+        x86_eh.EhCallbackSyms,
+        port_wave_abi.WaveHostSys,
+        RunnerSyms,
+        WaveShardFfi,
+        win32_ws2.Ws2Sys,
+        win32_bcrypt.BcryptAppleFfi,
+        win32_crypt32.Crypt32AppleFfi,
+        win32_net.NetAppleFfi,
+        win32_steam.SteamBridgeSys,
+        win32_audio.CoreAudioSys,
+        port_zlib.Zlib,
+        port_metal4.Metal4Ffi,
+        win32_window.WindowAppkitFfi,
+        win32_input.InputMacosFfi,
+        bink2_vt.VideoToolbox,
+        win32_d2d.DWriteAppleFfi,
+        shader_tools.DxcDylibSys,
+        win32_vulkan.MoltenVkSys,
+    } {
+        let tmp = std.r#test.TempDir.with_prefix("port-runner-w25-2d-")?
+        defer { let _ = (try std.r#test.TempDir.close(move tmp)).is_ok() }
+        let (h, spawn_ch) = make_test_runner_handle(tmp.path(), 2u32, false, RunLimits.new(.None, .None, 0u64))?
+        defer {
+            close_and_drop_spawn_ch(move spawn_ch)
+            destroy_runner_state(h)
+            close_runner_handle(move h)
+        }
+        let .Ok(crt_heap) = try win32_crt.CrtHeap.new() else { assert false; return }
+        defer crt_heap.destroy()
+        let empty_b = empty_w2_init_bundle()
+        defer destroy_w2_init_bundle(mut empty_b)
+        let .Some(shards) = create_shard_table_from_bundle(mut empty_b) else { assert false; return }
+        defer {
+            destroy_all_shard_table(shards)
+            close_w2_shard_handle(move shards)
+        }
+        let .Ok(scratch) = try port_guest_mem.vm_alloc(0u64, 16384u64, port_guest_mem.PROT_RW, false) else {
+            assert false; return
+        }
+        defer { let _ = (try port_guest_mem.vm_free(scratch, 16384u64)).is_ok() }
+        let tl = new_thread_local_state(0u64, scratch, scratch + 16384u64, false, 0u64)
+        defer close_thread_local_handle(move tl)
+        let ctx_obj = make_wave_host_ctx(
+            share_runner_handle(h),
+            crt_heap.share(),
+            share_shard_table(shards),
+            empty_ext_sink_vec(),
+            share_thread_local(tl),
+            empty_jit_state_vec(),
+            false,
+        )
+        let ctx_h = wave_host_ctx_create(move ctx_obj)
+        assert ctx_h != 0u64
+        defer wave_host_ctx_destroy(ctx_h)
+        port_wave_abi.host_set_cb_cfn(.Some(RunnerSyms.wave_host()))
+        let prev_ctx = port_wave_abi.host_swap_ctx(ctx_h)
+        let prev_err = win32_rt_base.tls_get_last_error()
+        defer {
+            win32_rt_base.tls_set_last_error(prev_err)
+            let _ = port_wave_abi.host_swap_ctx(prev_ctx)
+            port_wave_abi.host_set_cb_cfn(.None)
+        }
+
+        let ok = port_wave_abi.WAVE_HOST_OK
+        let inv = port_wave_abi.WAVE_HOST_INVALID_ARG
+        let unsup = port_wave_abi.WAVE_HOST_NOT_SUPPORTED
+        let empty: [u8; 0] = []
+
+        // 0x0A05:10 startup_hotkey default 0, set via flags=1, read back.
+        let hk0 = t4m_test_call(port_wave_abi.WAVE_OP_LOADER_MODULE_PATH, 10u64, 0u16, 0u64, 0u64, 0u64, empty)
+        assert hk0.0 == ok && hk0.1.r0 == 0u64
+        let hk1 = t4m_test_call(port_wave_abi.WAVE_OP_LOADER_MODULE_PATH, 10u64, 1u16, 0x0241u64, 0u64, 0u64, empty)
+        assert hk1.0 == ok && hk1.1.r0 == 0x0241u64
+        let hk2 = t4m_test_call(port_wave_abi.WAVE_OP_LOADER_MODULE_PATH, 10u64, 0u16, 0u64, 0u64, 0u64, empty)
+        assert hk2.0 == ok && hk2.1.r0 == 0x0241u64
+
+        // 0x0F05:10..=11 RSA keygen/sign: bad args rejected, valid args honest NOT_SUPPORTED.
+        let rbad = t4m_test_call(port_wave_abi.WAVE_OP_BCRYPT_ASYM_OP, 10u64, 0u16, 128u64, 0u64, 0u64, empty)
+        assert rbad.0 == inv
+        let rok = t4m_test_call(port_wave_abi.WAVE_OP_BCRYPT_ASYM_OP, 10u64, 0u16, 1024u64, 0u64, 0u64, empty)
+        assert rok.0 == unsup
+        let sbad = t4m_test_call(port_wave_abi.WAVE_OP_BCRYPT_ASYM_OP, 11u64, 0u16, 99u64, 0u64, 0u64, empty)
+        assert sbad.0 == inv
+        let fake_blob = Vec.zeroed_u8(596u64)
+        fake_blob[0u64] = 0x07u8
+        fake_blob[1u64] = 0x02u8
+        fake_blob[8u64] = 0x52u8
+        fake_blob[9u64] = 0x53u8
+        fake_blob[10u64] = 0x41u8
+        fake_blob[11u64] = 0x32u8
+        fake_blob[12u64] = 0x00u8
+        fake_blob[13u64] = 0x04u8
+        let spay = std.bytes.Bytes.new()
+        spay.push_u32_le(596u32)
+        spay.push_bytes(fake_blob.view_of())
+        spay.push_u32_le(20u32)
+        let d20 = Vec.zeroed_u8(20u64)
+        spay.push_bytes(d20.view_of())
+        let sok = t4m_test_call(port_wave_abi.WAVE_OP_BCRYPT_ASYM_OP, 11u64, 0u16, 2u64, 0u64, 0u64, spay.view_of())
+        assert sok.0 == unsup
+
+        // 0x1306:10..=14 power/display: honest unknown (0) / unattached (0).
+        for sub in 10u64..=14u64 {
+            let pr = t4m_test_call(port_wave_abi.WAVE_OP_POWER_INI_OP, sub, 0u16, 0u64, 0u64, 0u64, empty)
+            assert pr.0 == ok && pr.1.r0 == 0u64
+        }
+
+        // 0x1502:30..=31 SCM service bits & power handler register/lookup/clear.
+        let sb = t4m_test_call(port_wave_abi.WAVE_OP_SCM_OP, 30u64, 0u16, 0u64, 0u64, 0u64, empty)
+        assert sb.0 == ok && sb.1.r0 == 0u64
+        let p0 = t4m_test_call(port_wave_abi.WAVE_OP_SCM_OP, 31u64, 0u16, 0u64, 0u64, 0u64, empty)
+        assert p0.0 == ok && p0.1.r0 == 0u64 && p0.1.r1 == 87u64
+        let pm = t4m_test_call(port_wave_abi.WAVE_OP_SCM_OP, 31u64, 0u16, 0x100u64, 0u64, 0u64, empty)
+        assert pm.0 == ok && pm.1.r0 == 0u64 && pm.1.r1 == 6u64
+        let preg = t4m_test_call(port_wave_abi.WAVE_OP_SCM_OP, 31u64, 1u16, 0x100u64, 0x14000_1234u64, 0xCAFEu64, empty)
+        assert preg.0 == ok && preg.1.r0 == 1u64
+        let phit = t4m_test_call(port_wave_abi.WAVE_OP_SCM_OP, 31u64, 0u16, 0x100u64, 0u64, 0u64, empty)
+        assert phit.0 == ok && phit.1.r0 == 1u64 && phit.1.r1 == 0x14000_1234u64 && phit.1.r2 == 0xCAFEu64
+        let pclr = t4m_test_call(port_wave_abi.WAVE_OP_SCM_OP, 31u64, 1u16, 0x100u64, 0u64, 0u64, empty)
+        assert pclr.0 == ok
+        let pgone = t4m_test_call(port_wave_abi.WAVE_OP_SCM_OP, 31u64, 0u16, 0x100u64, 0u64, 0u64, empty)
+        assert pgone.0 == ok && pgone.1.r0 == 0u64 && pgone.1.r1 == 6u64
+
+        // 0x0A01:10 loader_load_verified_library: empty/bad args & invalid PE bytes.
+        let le0 = t4m_test_call(port_wave_abi.WAVE_OP_LOADER_LOAD_LIBRARY, 10u64, 0u16, 0u64, 0u64, 0u64, empty)
+        assert le0.0 == inv
+        let lbad = std.bytes.Bytes.new()
+        t4m_test_push_lp(mut lbad, "C:\\nope.dll")
+        lbad.push_str("NOT_A_PE")
+        let lr = t4m_test_call(port_wave_abi.WAVE_OP_LOADER_LOAD_LIBRARY, 10u64, 0u16, 0u64, 0u64, 0u64, lbad.view_of())
+        assert lr.0 == ok && lr.1.r0 == 0u64 && lr.1.r1 == 193u64
+        // 0x0A01:10 flags=1 real mapped Windows path lookup: 0 -> invalid, unknown -> not found.
+        let lp0 = t4m_test_call(port_wave_abi.WAVE_OP_LOADER_LOAD_LIBRARY, 10u64, 1u16, 0u64, 0u64, 0u64, empty)
+        assert lp0.0 == inv
+        let lpm = t4m_test_call(port_wave_abi.WAVE_OP_LOADER_LOAD_LIBRARY, 10u64, 1u16, 0xDEADu64, 0u64, 0u64, empty)
+        assert lpm.0 == port_wave_abi.WAVE_HOST_NOT_FOUND
+
+        // 0x1505:20 extract_cab_files: extract all, subset, missing-member atomic fail, traversal reject.
+        let ce0 = t4m_test_call(port_wave_abi.WAVE_OP_ZLIB_OP, 20u64, 0u16, 0u64, 0u64, 0u64, empty)
+        assert ce0.0 == inv
+        let host_cab = resolve_vfs_guest_path(h, "C:\\w25_test.cab").ok() ?? ""
+        let host_out = resolve_vfs_guest_path(h, "C:\\w25_cab_out").ok() ?? ""
+        let host_out2 = resolve_vfs_guest_path(h, "C:\\w25_cab_out2").ok() ?? ""
+        let host_bad = resolve_vfs_guest_path(h, "C:\\w25_bad.cab").ok() ?? ""
+        assert !host_cab.is_empty() && !host_out.is_empty()
+        if (try std.path.parent(host_cab)) is .Ok(pd) { let _ = (try std.sys.Fs.make_dir_all(pd)).is_ok() }
+        std.sys.Fs.make_dir_all(host_out)?
+        std.sys.Fs.make_dir_all(host_out2)?
+        let d1: [u8; 2] = [104u8, 105u8]
+        let d2: [u8; 3] = [111u8, 107u8, 33u8]
+        let cab_bytes = t4m_test_build_cab("sub\\a.txt", d1, "b.txt", d2)
+        std.sys.Fs.write(host_cab, cab_bytes)?
+        // Selective extract of a.txt by basename
+        let req_sub = std.bytes.Bytes.new()
+        t4m_test_push_lp(mut req_sub, "C:\\w25_test.cab")
+        t4m_test_push_lp(mut req_sub, "C:\\w25_cab_out")
+        req_sub.push_u32_le(1u32)
+        t4m_test_push_lp(mut req_sub, "A.TXT")
+        let cr_sub = t4m_test_call(port_wave_abi.WAVE_OP_ZLIB_OP, 20u64, 0u16, 0u64, 0u64, 0u64, req_sub.view_of())
+        assert cr_sub.0 == ok && cr_sub.1.r0 == 0u64
+        let got_a = std.sys.Fs.read_text(std.path.join(host_out, "sub/a.txt"))?
+        assert got_a == "hi"
+        assert !((try std.sys.Fs.exists(std.path.join(host_out, "b.txt"))).ok() ?? true)
+        // Missing requested member fails atomically without extracting a.txt
+        let req_miss = std.bytes.Bytes.new()
+        t4m_test_push_lp(mut req_miss, "C:\\w25_test.cab")
+        t4m_test_push_lp(mut req_miss, "C:\\w25_cab_out2")
+        req_miss.push_u32_le(2u32)
+        t4m_test_push_lp(mut req_miss, "a.txt")
+        t4m_test_push_lp(mut req_miss, "missing.txt")
+        let cr_miss = t4m_test_call(port_wave_abi.WAVE_OP_ZLIB_OP, 20u64, 0u16, 0u64, 0u64, 0u64, req_miss.view_of())
+        assert cr_miss.0 == ok && cr_miss.1.r0 == 0x8000_4005u64
+        assert !((try std.sys.Fs.exists(std.path.join(host_out2, "sub/a.txt"))).ok() ?? true)
+        // Path traversal cabinet rejected before any write
+        let bad_cab = t4m_test_build_cab("..\\evil.txt", d1, "ok.txt", d2)
+        std.sys.Fs.write(host_bad, bad_cab)?
+        let req_bad = std.bytes.Bytes.new()
+        t4m_test_push_lp(mut req_bad, "C:\\w25_bad.cab")
+        t4m_test_push_lp(mut req_bad, "C:\\w25_cab_out2")
+        req_bad.push_u32_le(0u32)
+        let cr_bad = t4m_test_call(port_wave_abi.WAVE_OP_ZLIB_OP, 20u64, 0u16, 0u64, 0u64, 0u64, req_bad.view_of())
+        assert cr_bad.0 == ok && cr_bad.1.r0 == 0x8000_4005u64
+        assert !((try std.sys.Fs.exists(std.path.join(host_out2, "ok.txt"))).ok() ?? true)
+
+        // 0x1802:111 sqlite set_directory: reject bad type, reject NUL, set & clear temp dir.
+        let sq_bad = t4m_test_call(port_wave_abi.WAVE_OP_SQLITE_OP, 111u64, 0u16, 3u64, 0u64, 0u64, empty)
+        assert sq_bad.0 == inv
+        let sq_nul: [u8; 3] = [97u8, 0u8, 98u8]
+        let sq_bn = t4m_test_call(port_wave_abi.WAVE_OP_SQLITE_OP, 111u64, 0u16, 2u64, 1u64, 0u64, sq_nul)
+        assert sq_bn.0 == inv
+        let tp = std.bytes.of_str(tmp.path())
+        let sq_set = t4m_test_call(port_wave_abi.WAVE_OP_SQLITE_OP, 111u64, 0u16, 2u64, 1u64, 0u64, tp.view_of())
+        assert sq_set.0 == ok && sq_set.1.r1 == tp.len()
+        let sq_clr = t4m_test_call(port_wave_abi.WAVE_OP_SQLITE_OP, 111u64, 0u16, 2u64, 0u64, 0u64, empty)
+        assert sq_clr.0 == ok && sq_clr.1.r1 == 0u64
+
+        // 0x1801:212 ICU ubrk_clone: reject 0 / unknown handle, then clone a live TAG_BRK.
+        let icu_bad0 = t4m_test_call(port_wave_abi.WAVE_OP_ICU_OP, 212u64, 0u16, 0u64, 0u64, 0u64, empty)
+        assert icu_bad0.0 == inv
+        let icu_bad1 = t4m_test_call(port_wave_abi.WAVE_OP_ICU_OP, 212u64, 0u16, 0x0000_5A00_0001_0008u64, 0u64, 0u64, empty)
+        assert icu_bad1.0 == inv
+        let ob = std.bytes.Bytes.new()
+        ob.push_byte(1u8) // has_loc
+        t4m_test_push_lp(mut ob, "en_US")
+        ob.push_byte(1u8) // has_txt
+        ob.push_u32_le(2u32)
+        ob.push_u16_le(65u16)
+        ob.push_u16_le(66u16)
+        let (rco, ro) = t4m_test_call(port_wave_abi.WAVE_OP_ICU_OP, 76u64, 0u16, 0u64, 0u64, 0u64, ob.view_of())
+        assert rco == ok && ro.r0 != 0u64 && ro.ntstatus <= 0i32
+        let brk = ro.r0
+        let (rcc, rc_rep) = t4m_test_call(port_wave_abi.WAVE_OP_ICU_OP, 212u64, 0u16, brk, 0u64, 0u64, empty)
+        assert rcc == ok && rc_rep.r0 != 0u64 && rc_rep.r0 != brk && rc_rep.ntstatus <= 0i32
+        let brk2 = rc_rep.r0
+        let (_, pr2) = t4m_test_call(port_wave_abi.WAVE_OP_ICU_OP, 4u64, 0u16, brk2, 0u64, 0u64, empty)
+        assert pr2.r0 == 1u64 && pr2.r1 == 7u64 && pr2.r2 == 1u64
+        let _ = t4m_test_call(port_wave_abi.WAVE_OP_ICU_OP, 1u64, 0u16, 7u64, brk, 0u64, empty)
+        let _ = t4m_test_call(port_wave_abi.WAVE_OP_ICU_OP, 1u64, 0u16, 7u64, brk2, 0u64, empty)
+        let (_, pr_gone) = t4m_test_call(port_wave_abi.WAVE_OP_ICU_OP, 4u64, 0u16, brk2, 0u64, 0u64, empty)
+        assert pr_gone.r0 == 0u64
+    }
+}

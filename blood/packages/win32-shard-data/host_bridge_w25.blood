@@ -1,0 +1,199 @@
+// SPDX-License-Identifier: MIT OR Apache-2.0
+/// Wave 25 (`W25-2D`) host-bridge helpers for `win32_shard_data`:
+/// - `winsqlite3.set_directory` (`0x1802:111`)
+/// - `IWineMsiRemote` local `ncalrpc` bridge (`0x1704 -> rpcrt4.dll` in `wcombase`)
+///
+/// Reserved `0x1701..0x1703` `kind` ID range for `wdata`: `0x2511_0000..=0x2511_00FF`
+/// (none allocated yet; all MSI/SQLite bridges here are stateless).
+namespace win32_shard_data
+
+priv const WB_SLOT_HEX_MSI_B: u64 = 0x59u64
+priv const WB_RPC_S_SERVER_UNAVAILABLE: u32 = 1722u32
+priv const WB_RPC_X_BAD_STUB_DATA: u32 = 1783u32
+priv const WB_RPC_LOCAL_NDR: u32 = 0x10u32
+priv const WB_RPC_VALID_PROC: u32 = 0x8000u32
+priv const WB_RPC_MAX_REPLY: u64 = 5u64 * 32_768u64 + 64u64
+priv const WB_SQ_OP_SET_DIRECTORY: u64 = 111u64
+priv const WB_SQ_MAX_DIR_BYTES: u64 = 65_536u64
+
+priv fn w25d_read_guest_cstr(va: u64, max_len: u64) -> Option<str> needs {
+    port_guest_mem.GuestMemSys,
+    port_wave_abi.WaveHostSys,
+} {
+    if va == 0u64 { return .None }
+    let out = std.bytes.Bytes.new()
+    let i: u64 = 0u64
+    while i < max_len {
+        if !wb_probe(va + i, 1u64, false) { return .None }
+        let b = wb_rd_u8(va + i)
+        if b == 0u8 {
+            return (try out.to_str()).ok()
+        }
+        out.push_byte(b)
+        i += 1u64
+    }
+    .None
+}
+
+priv fn w25d_sqlite_set_directory(dir_type: u32, path_va: u64) needs {
+    port_guest_mem.GuestMemSys,
+    port_wave_abi.WaveHostSys,
+} {
+    if dir_type != 1u32 && dir_type != 2u32 { return }
+    let empty: [u8; 0] = []
+    if path_va == 0u64 {
+        let _ = sq_call_in(WB_SQ_OP_SET_DIRECTORY, dir_type.to_u64(), 0u64, 0u64, 0u64, 0u64, 0u64, empty)
+        return
+    }
+    let .Some(raw_path) = w25d_read_guest_cstr(path_va, WB_SQ_MAX_DIR_BYTES) else { return }
+    let resolved = if !raw_path.is_empty() && !raw_path.starts_with("/") {
+        wb_vfs_resolve(raw_path) ?? raw_path.clone()
+    } else {
+        raw_path
+    }
+    let bytes = std.bytes.of_str(resolved)
+    let _ = sq_call_in(
+        WB_SQ_OP_SET_DIRECTORY,
+        dir_type.to_u64(),
+        1u64,
+        0u64,
+        0u64,
+        0u64,
+        0u64,
+        bytes.view_of(),
+    )
+}
+
+priv fn w25d_rpc_bind_ncalrpc(endpoint: str) -> Result<u64, u32> needs {
+    port_guest_mem.GuestMemSys,
+    port_wave_abi.WaveHostSys,
+} {
+    if endpoint.is_empty() { return .Err(WB_RPC_S_SERVER_UNAVAILABLE) }
+    let proto_va = wb_stage_u16z("ncalrpc")
+    let ep_va = wb_stage_u16z(endpoint)
+    let ptrs_va = wb_scratch_alloc(16u64)
+    defer {
+        wb_scratch_free(proto_va)
+        wb_scratch_free(ep_va)
+        wb_scratch_free(ptrs_va)
+    }
+    if proto_va == 0u64 || ep_va == 0u64 || ptrs_va == 0u64 {
+        return .Err(WB_ERR_NOT_ENOUGH_MEM)
+    }
+    wb_wr_u64(ptrs_va, 0u64)
+    wb_wr_u64(ptrs_va + 8u64, 0u64)
+    let ca: [u64; 6] = [0u64, proto_va, 0u64, ep_va, 0u64, ptrs_va]
+    let crc = wb_u32(wb_peer_call(WB_SLOT_HEX_MSI_B, "rpcrt4.dll", "RpcStringBindingComposeW", ca, true)
+        ?? WB_RPC_S_SERVER_UNAVAILABLE.to_u64())
+    if crc != 0u32 { return .Err(crc) }
+    let sbind = wb_rd_u64(ptrs_va)
+    let ba: [u64; 2] = [sbind, ptrs_va + 8u64]
+    let brc = wb_u32(wb_peer_call(WB_SLOT_HEX_MSI_B, "rpcrt4.dll", "RpcBindingFromStringBindingW", ba, true)
+        ?? WB_RPC_S_SERVER_UNAVAILABLE.to_u64())
+    let fa: [u64; 1] = [ptrs_va]
+    let _ = wb_peer_call(WB_SLOT_HEX_MSI_B, "rpcrt4.dll", "RpcStringFreeW", fa, true)
+    if brc != 0u32 { return .Err(brc) }
+    let binding = wb_rd_u64(ptrs_va + 8u64)
+    if binding == 0u64 { return .Err(WB_RPC_S_SERVER_UNAVAILABLE) }
+    .Ok(binding)
+}
+
+priv fn w25d_rpc_free_binding(binding: u64) needs {
+    port_guest_mem.GuestMemSys,
+    port_wave_abi.WaveHostSys,
+} {
+    if binding == 0u64 { return }
+    let va = wb_scratch_alloc(8u64)
+    if va == 0u64 { return }
+    defer wb_scratch_free(va)
+    wb_wr_u64(va, binding)
+    let a: [u64; 1] = [va]
+    let _ = wb_peer_call(WB_SLOT_HEX_MSI_B, "rpcrt4.dll", "RpcBindingFree", a, true)
+}
+
+priv fn w25d_rpc_is_server_listening(endpoint: str) -> u32 needs {
+    port_guest_mem.GuestMemSys,
+    port_wave_abi.WaveHostSys,
+} {
+    let binding = match w25d_rpc_bind_ncalrpc(endpoint) {
+        .Ok(b) => b
+        .Err(e) => return e
+    }
+    defer w25d_rpc_free_binding(binding)
+    let a: [u64; 1] = [binding]
+    wb_u32(wb_peer_call(WB_SLOT_HEX_MSI_B, "rpcrt4.dll", "RpcMgmtIsServerListening", a, true)
+        ?? WB_RPC_S_SERVER_UNAVAILABLE.to_u64())
+}
+
+priv fn w25d_rpc_exchange_wine_msi(
+    endpoint: str,
+    proc_num: u32,
+    payload: [u8],
+) -> win32_msi_b.HostBytesResult needs {
+    port_guest_mem.GuestMemSys,
+    port_wave_abi.WaveHostSys,
+} {
+    if payload.len() > WB_RPC_MAX_REPLY { return .Err(WB_RPC_X_BAD_STUB_DATA) }
+    let binding = match w25d_rpc_bind_ncalrpc(endpoint) {
+        .Ok(b) => b
+        .Err(e) => return .Err(e)
+    }
+    defer w25d_rpc_free_binding(binding)
+    // Layout: [0..96) RPC_CLIENT_INTERFACE, [96..176) RPC_MESSAGE (80 B).
+    let iface_va = wb_scratch_alloc(176u64)
+    if iface_va == 0u64 { return .Err(WB_ERR_NOT_ENOUGH_MEM) }
+    defer wb_scratch_free(iface_va)
+    port_guest_mem.GuestMemSys.zero(iface_va, 176u64)
+    wb_wr_u32(iface_va, 96u32)
+    // IWineMsiRemote IID: 56d58b64-8780-4c22-a8bc-8b0b29e4a9f8
+    let iid: [u8; 16] = [
+        0x64u8, 0x8Bu8, 0xD5u8, 0x56u8, 0x80u8, 0x87u8, 0x22u8, 0x4Cu8,
+        0xA8u8, 0xBCu8, 0x8Bu8, 0x0Bu8, 0x29u8, 0xE4u8, 0xA9u8, 0xF8u8,
+    ]
+    // NDR 2.0 transfer syntax: 8a885d04-1ceb-11c9-9fe8-08002b104860
+    let ndr: [u8; 16] = [
+        0x04u8, 0x5Du8, 0x88u8, 0x8Au8, 0xEBu8, 0x1Cu8, 0xC9u8, 0x11u8,
+        0x9Fu8, 0xE8u8, 0x08u8, 0x00u8, 0x2Bu8, 0x10u8, 0x48u8, 0x60u8,
+    ]
+    if (try port_guest_mem.write_from(iface_va + 4u64, iid)).is_err()
+        || (try port_guest_mem.write_from(iface_va + 24u64, ndr)).is_err()
+    {
+        return .Err(WB_RPC_X_BAD_STUB_DATA)
+    }
+    wb_wr_u32(iface_va + 40u64, 2u32)
+    let msg_va = iface_va + 96u64
+    wb_wr_u64(msg_va + 0u64, binding)
+    wb_wr_u32(msg_va + 8u64, WB_RPC_LOCAL_NDR)
+    wb_wr_u32(msg_va + 24u64, payload.len().to_u32())
+    wb_wr_u32(msg_va + 28u64, WB_RPC_VALID_PROC | proc_num)
+    wb_wr_u64(msg_va + 40u64, iface_va)
+    let ma: [u64; 1] = [msg_va]
+    let grc = wb_u32(wb_peer_call(WB_SLOT_HEX_MSI_B, "rpcrt4.dll", "I_RpcGetBuffer", ma, true)
+        ?? WB_RPC_S_SERVER_UNAVAILABLE.to_u64())
+    if grc != 0u32 { return .Err(grc) }
+    defer {
+        let _ = wb_peer_call(WB_SLOT_HEX_MSI_B, "rpcrt4.dll", "I_RpcFreeBuffer", ma, true)
+    }
+    let buf_va = wb_rd_u64(msg_va + 16u64)
+    let buf_len = wb_rd_u32(msg_va + 24u64).to_u64()
+    if buf_va == 0u64 || buf_len < payload.len() { return .Err(WB_RPC_X_BAD_STUB_DATA) }
+    if !payload.is_empty() {
+        if !wb_probe(buf_va, payload.len(), true)
+            || (try port_guest_mem.write_from(buf_va, payload)).is_err()
+        {
+            return .Err(WB_RPC_X_BAD_STUB_DATA)
+        }
+    }
+    let src = wb_u32(wb_peer_call(WB_SLOT_HEX_MSI_B, "rpcrt4.dll", "I_RpcSendReceive", ma, true)
+        ?? WB_RPC_S_SERVER_UNAVAILABLE.to_u64())
+    if src != 0u32 { return .Err(src) }
+    let rep_mode = wb_rd_u32(msg_va + 8u64)
+    let rep_buf = wb_rd_u64(msg_va + 16u64)
+    let rep_len = wb_rd_u32(msg_va + 24u64).to_u64()
+    if rep_mode != WB_RPC_LOCAL_NDR || rep_len < 4u64 || rep_len > WB_RPC_MAX_REPLY
+        || rep_buf == 0u64 || !wb_probe(rep_buf, rep_len, false)
+    {
+        return .Err(WB_RPC_X_BAD_STUB_DATA)
+    }
+    .Ok(wb_read_bytes(rep_buf, rep_len))
+}

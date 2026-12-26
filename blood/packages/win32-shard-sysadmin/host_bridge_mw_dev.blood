@@ -52,7 +52,7 @@ priv layer WaveMiddleware2Host: win32_t3_middleware_2.Middleware2Host needs {
         let a: [u64; 1] = [code.to_u64()]
         let _ = ws_op(port_wave_abi.WAVE_OP_THREAD_OP, 1u64, a)
     }
-    fn default_stack_size() -> u32 { 0x10_0000u32 }
+    fn default_stack_size() -> u32 { w25s_default_stack_size() }
 
     fn create_physx_collection() -> u64 {
         let a: [u64; 0] = []
@@ -709,9 +709,9 @@ priv layer WaveDevStor1Host: win32_t3_dev_stor_1.DevStor1Host needs {
         ws_u32(delta / 1_000_000u64)
     }
 
-    fn hal_lock_acquire(_kind: u8, _key: u64) -> bool { false }
-    fn hal_lock_try_acquire(_kind: u8, _key: u64) -> Option<bool> { .None }
-    fn hal_lock_release(_kind: u8, _key: u64) {}
+    fn hal_lock_acquire(kind: u8, key: u64) -> bool { w25s_hal_lock_acquire(kind, key) }
+    fn hal_lock_try_acquire(kind: u8, key: u64) -> Option<bool> { w25s_hal_lock_try_acquire(kind, key) }
+    fn hal_lock_release(kind: u8, key: u64) { w25s_hal_lock_release(kind, key) }
 
     fn reg_open_key(root: u64, subkey: str, sam: u32) -> Result<u64, u32> { ws_reg_open(root, subkey, sam) }
     fn reg_create_key(root: u64, subkey: str, sam: u32) -> Result<u64, u32> { ws_reg_create(root, subkey, sam) }
@@ -820,9 +820,13 @@ priv layer WaveDevStor1Host: win32_t3_dev_stor_1.DevStor1Host needs {
     }
     fn watch_is_live(watch_id: u64) -> bool { ws_watch_is_live(watch_id) }
     fn watch_release(watch_id: u64) { ws_watch_release(watch_id) }
-    fn etw_register_classic(_control_guid: [u8; 16], _event_guid: [u8; 16]) -> Option<u64> { .None }
-    fn etw_unregister_classic(_provider_id: u64) {}
-    fn etw_current_logger(_provider_id: u64) -> Option<win32_t3_dev_stor_1.EtwLoggerState> { .None }
+    fn etw_register_classic(control_guid: [u8; 16], event_guid: [u8; 16]) -> Option<u64> {
+        w25s_etw_register_classic(control_guid, event_guid)
+    }
+    fn etw_unregister_classic(provider_id: u64) { w25s_etw_unregister_classic(provider_id) }
+    fn etw_current_logger(provider_id: u64) -> Option<win32_t3_dev_stor_1.EtwLoggerState> {
+        w25s_etw_current_logger(provider_id)
+    }
     fn etw_trace_event(logger: u64, header_va: u64) {
         if logger == 0u64 || header_va == 0u64 { return }
         let a: [u64; 2] = [logger, header_va]
@@ -864,10 +868,14 @@ priv layer WaveDevStor2Host: win32_t3_dev_stor_2.DevStor2Host needs {
         ws_call_raw_va(fn_va, args)
     }
 
-    fn ktm_alloc_handle(_kind: u32, _obj_id: u32, _inherit: bool) -> Option<u64> { .None }
-    fn ktm_ensure_cancel_hook() {}
-    fn ktm_notify_waiters() {}
-    fn ktm_wait_object(_kind: u32, _obj_id: u32, _timeout_ms: u32) -> u32 { WS_ERR_NOT_SUPPORTED }
+    fn ktm_alloc_handle(kind: u32, obj_id: u32, inherit: bool) -> Option<u64> {
+        w25s_ktm_alloc_handle(kind, obj_id, inherit)
+    }
+    fn ktm_ensure_cancel_hook() { w25s_ktm_ensure_cancel_hook() }
+    fn ktm_notify_waiters() { w25s_ktm_notify_waiters() }
+    fn ktm_wait_object(kind: u32, obj_id: u32, timeout_ms: u32) -> u32 {
+        w25s_ktm_wait_object(kind, obj_id, timeout_ms)
+    }
     fn reset_event(h_event: u64) -> bool { ws_event_op(1u64, h_event) }
     fn set_event(h_event: u64) -> bool { ws_event_op(0u64, h_event) }
     fn is_valid_iocp(h_port: u64) -> bool { ws_is_valid_iocp(h_port) }
@@ -902,12 +910,14 @@ priv layer WaveDevStor2Host: win32_t3_dev_stor_2.DevStor2Host needs {
     fn power_sleep_enabled() -> bool { ws_power_cap_byte(5u64) }
     fn power_lid_present() -> bool { ws_power_cap_byte(2u64) }
     fn query_battery_samples() -> Option<win32_t3_dev_stor_2.HostBatteryInput> { ws_query_battery_samples() }
-    fn query_power_timeouts() -> win32_t3_dev_stor_2.PowerTimeouts { win32_t3_dev_stor_2.PowerTimeouts.default() }
-    fn query_display_power_on() -> Option<bool> { .None }
-    fn query_low_power_mode() -> Option<bool> { .None }
-    fn ensure_low_power_observer() -> bool { false }
-    fn ensure_power_monitor_started() {}
-    fn resolve_service_power_handler(_service_handle: u64) -> Result<(u64, u64), u32> { .Err(WS_ERR_NOT_SUPPORTED) }
+    fn query_power_timeouts() -> win32_t3_dev_stor_2.PowerTimeouts { w25s_query_power_timeouts() }
+    fn query_display_power_on() -> Option<bool> { w25s_query_power_opt_bool(10u64) }
+    fn query_low_power_mode() -> Option<bool> { w25s_query_power_opt_bool(11u64) }
+    fn ensure_low_power_observer() -> bool { w25s_ensure_low_power_observer() }
+    fn ensure_power_monitor_started() { w25s_ensure_power_monitor_started() }
+    fn resolve_service_power_handler(service_handle: u64) -> Result<(u64, u64), u32> {
+        w25s_resolve_service_power_handler(service_handle)
+    }
     fn send_window_powerbroadcast(hwnd: u64, wparam: u32, lparam_va: u64) -> bool {
         let a: [u64; 4] = [hwnd, 0x0218u64, wparam.to_u64(), lparam_va]
         ws_op(port_wave_abi.WAVE_OP_USER32_MSG_SEND_POST, 0u64, a).is_some()

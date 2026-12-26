@@ -1,0 +1,415 @@
+// SPDX-License-Identifier: MIT OR Apache-2.0
+/// Wave 25 (`W25-2D`) host-bridge helpers for `win32_shard_sysadmin`:
+/// - `default_stack_size` (`0x0A03:4` PE32+ `SizeOfStackReserve` / `0x0507`)
+/// - `etw_{register,unregister}_classic`, `etw_current_logger` (`#1494`, immutable
+///   W^X `PAGE_EXECUTE_READ` Win64 callback thunk + `0x1704 -> advapi32.dll`)
+/// - `hal_lock_{acquire,try_acquire,release}` (`0x1901:47..=48`)
+/// - `ktm_{alloc_handle,ensure_cancel_hook,notify_waiters,wait_object}` (`0x1901:42..=44,49`)
+/// - `query_{power_timeouts,display_power_on,low_power_mode}`,
+///   `ensure_{low_power_observer,power_monitor_started}` (`0x1306:10..=14`)
+/// - `resolve_service_power_handler` (`0x1502:31`)
+/// - `extract_cab_files` (`0x1505:20`)
+///
+/// Reserved `0x1701..0x1703` `kind` ID range for `wsysadmin`: `0x2513_0000..=0x2513_00FF`.
+namespace win32_shard_sysadmin
+
+priv const WS_KIND_W25_ETW_THUNK: u64 = 0x2513_0001u64
+priv const WS_KIND_W25_ETW_CTX: u64 = 0x2513_0002u64
+
+priv const WS_W25_MEM_COMMIT_RESERVE: u64 = 0x3000u64
+priv const WS_W25_MEM_RELEASE: u64 = 0x8000u64
+priv const WS_W25_PAGE_READWRITE: u64 = 0x04u64
+priv const WS_W25_PAGE_EXECUTE_READ: u64 = 0x20u64
+priv const WS_W25_INFINITE: u32 = 0xFFFF_FFFFu32
+priv const WS_W25_DEFAULT_STACK: u32 = 0x10_0000u32
+priv const WS_W25_ETW_CTX_BYTES: u64 = 64u64
+
+// ---------------------------------------------------------------------------
+// `Middleware2Host.default_stack_size`
+// ---------------------------------------------------------------------------
+
+priv fn w25s_default_stack_size() -> u32 needs {
+    port_guest_mem.GuestMemSys,
+    port_wave_abi.WaveHostSys,
+} {
+    let req = port_wave_abi.WaveHostReq.for_op(port_wave_abi.WAVE_OP_LOADER_GET_MODULE)
+    req.subop = 4u64
+    let rep = port_wave_abi.WaveHostRep.zero()
+    let empty_in: [u8; 0] = []
+    let empty_out: [u8; 0] = []
+    if port_wave_abi.host_call_bufs(mut req, mut rep, empty_in, mut empty_out) == port_wave_abi.WAVE_HOST_OK
+        && rep.r0 != 0u64
+    {
+        let base = rep.r0
+        if ws_probe(base, 0x40u64, false) && port_guest_mem.GuestMemSys.rd_u16(base) == 0x5A4Du16 {
+            let lfanew = port_guest_mem.GuestMemSys.rd_u32(base + 0x3Cu64).to_u64()
+            if lfanew >= 0x40u64 && lfanew < 0x1000_0000u64 && ws_probe(base + lfanew, 0x70u64, false) {
+                let pe_sig = port_guest_mem.GuestMemSys.rd_u32(base + lfanew)
+                let magic = port_guest_mem.GuestMemSys.rd_u16(base + lfanew + 24u64)
+                if pe_sig == 0x0000_4550u32 && magic == 0x020Bu16 {
+                    let reserve = port_guest_mem.GuestMemSys.rd_u64(base + lfanew + 24u64 + 72u64)
+                    if reserve >= 0x1000u64 && reserve <= 0xFFFF_FFFFu64 {
+                        return ws_u32(reserve)
+                    }
+                }
+            }
+        }
+    }
+    let a: [u64; 0] = []
+    if ws_op(port_wave_abi.WAVE_OP_GET_STACK_BOUNDS, 0u64, a) is .Some(sr) && sr.r1 > sr.r0 {
+        let span = sr.r1 - sr.r0
+        if span >= 0x1000u64 && span <= 0xFFFF_FFFFu64 { return ws_u32(span) }
+    }
+    WS_W25_DEFAULT_STACK
+}
+
+// ---------------------------------------------------------------------------
+// `DevStor1Host` classic ETW (`#1494`, immutable W^X RX callback thunk)
+// ---------------------------------------------------------------------------
+
+priv fn w25s_ensure_etw_thunk() -> Option<u64> needs {
+    port_guest_mem.GuestMemSys,
+    port_wave_abi.WaveHostSys,
+} {
+    if ws_sh_lookup_bytes(WS_KIND_W25_ETW_THUNK, 1u64) is .Some((va, _, _)) && va != 0u64 {
+        return .Some(va)
+    }
+    let empty_a: [u64; 0] = []
+    let can = ws_op(port_wave_abi.WAVE_OP_CAN_INVOKE_GUEST, 0u64, empty_a)?
+    if can.r0 == 0u64 { return .None }
+    let aa: [u64; 4] = [0u64, 4096u64, WS_W25_MEM_COMMIT_RESERVE, WS_W25_PAGE_READWRITE]
+    let arep = ws_op(port_wave_abi.WAVE_OP_VM_ALLOC, 0u64, aa)?
+    let page = arep.r0
+    if page == 0u64 { return .None }
+    // Win64 `ControlCallback(ecx=code, rdx=ctx, r8=sz, r9=node)` implementing
+    // `EnablePolicy::FirstUntilDisable` (139 B, assembled with clang x86_64).
+    // ctx layout (64 B RW heap):
+    //   +0x00 fn_get_logger  +0x08 fn_get_level  +0x10 fn_get_flags
+    //   +0x18 active (u64)   +0x20 handle (u64)  +0x28 flags (u32)  +0x2C level (u8)
+    let code: [u8; 139] = [
+        0x48u8, 0x85u8, 0xD2u8, 0x74u8, 0x5Cu8, 0x83u8, 0xF9u8, 0x05u8,
+        0x74u8, 0x5Au8, 0x83u8, 0xF9u8, 0x04u8, 0x75u8, 0x52u8, 0x48u8,
+        0x83u8, 0x7Au8, 0x18u8, 0x00u8, 0x75u8, 0x4Bu8, 0x4Du8, 0x85u8,
+        0xC9u8, 0x74u8, 0x46u8, 0x53u8, 0x56u8, 0x57u8, 0x48u8, 0x83u8,
+        0xECu8, 0x20u8, 0x48u8, 0x89u8, 0xD3u8, 0x4Cu8, 0x89u8, 0xC9u8,
+        0xFFu8, 0x13u8, 0x48u8, 0x85u8, 0xC0u8, 0x74u8, 0x2Bu8, 0x48u8,
+        0x83u8, 0xF8u8, 0xFFu8, 0x74u8, 0x25u8, 0x48u8, 0x89u8, 0xC6u8,
+        0x48u8, 0x89u8, 0xF1u8, 0xFFu8, 0x53u8, 0x08u8, 0x0Fu8, 0xB6u8,
+        0xF8u8, 0x48u8, 0x89u8, 0xF1u8, 0xFFu8, 0x53u8, 0x10u8, 0x48u8,
+        0x89u8, 0x73u8, 0x20u8, 0x89u8, 0x43u8, 0x28u8, 0x40u8, 0x88u8,
+        0x7Bu8, 0x2Cu8, 0x48u8, 0xC7u8, 0x43u8, 0x18u8, 0x01u8, 0x00u8,
+        0x00u8, 0x00u8, 0x48u8, 0x83u8, 0xC4u8, 0x20u8, 0x5Fu8, 0x5Eu8,
+        0x5Bu8, 0x31u8, 0xC0u8, 0xC3u8, 0x48u8, 0x83u8, 0x7Au8, 0x18u8,
+        0x00u8, 0x74u8, 0xF6u8, 0x4Du8, 0x85u8, 0xC9u8, 0x74u8, 0x0Au8,
+        0x49u8, 0x8Bu8, 0x41u8, 0x08u8, 0x48u8, 0x3Bu8, 0x42u8, 0x20u8,
+        0x75u8, 0xE7u8, 0x31u8, 0xC0u8, 0x48u8, 0x89u8, 0x42u8, 0x18u8,
+        0x48u8, 0x89u8, 0x42u8, 0x20u8, 0x89u8, 0x42u8, 0x28u8, 0x88u8,
+        0x42u8, 0x2Cu8, 0xC3u8,
+    ]
+    let fa: [u64; 3] = [page, 0u64, WS_W25_MEM_RELEASE]
+    if (try port_guest_mem.write_from(page, code)).is_err() {
+        let _ = ws_op(port_wave_abi.WAVE_OP_VM_FREE, 0u64, fa)
+        return .None
+    }
+    let pa: [u64; 4] = [page, 4096u64, WS_W25_PAGE_EXECUTE_READ, 0u64]
+    let prep = match ws_op(port_wave_abi.WAVE_OP_VM_PROTECT, 0u64, pa) {
+        .Some(r) => move r
+        .None => {
+            let _ = ws_op(port_wave_abi.WAVE_OP_VM_FREE, 0u64, fa)
+            return .None
+        }
+    }
+    if prep.r0 == 0u64 {
+        let _ = ws_op(port_wave_abi.WAVE_OP_VM_FREE, 0u64, fa)
+        return .None
+    }
+    let empty_b: [u8; 0] = []
+    if !ws_sh_reg_bytes(WS_KIND_W25_ETW_THUNK, 1u64, page, 0u64, empty_b) {
+        let _ = ws_op(port_wave_abi.WAVE_OP_VM_FREE, 0u64, fa)
+        return .None
+    }
+    .Some(page)
+}
+
+priv fn w25s_resolve_advapi_mod() -> u64 needs {
+    port_guest_mem.GuestMemSys,
+    port_wave_abi.WaveHostSys,
+} {
+    let raw = std.bytes.of_str("advapi32.dll")
+    let req = port_wave_abi.WaveHostReq.for_op(port_wave_abi.WAVE_OP_LOADER_GET_MODULE)
+    req.subop = 4u64
+    let rep = port_wave_abi.WaveHostRep.zero()
+    let empty: [u8; 0] = []
+    if port_wave_abi.host_call_bufs(mut req, mut rep, raw.view_of(), mut empty) == port_wave_abi.WAVE_HOST_OK
+        && rep.r0 != 0u64
+    {
+        return rep.r0
+    }
+    ws_load_lib_ex("advapi32.dll", 0u32)
+}
+
+priv fn w25s_etw_register_classic(control_guid: [u8; 16], event_guid: [u8; 16]) -> Option<u64> needs {
+    port_guest_mem.GuestMemSys,
+    port_wave_abi.WaveHostSys,
+} {
+    let thunk_va = w25s_ensure_etw_thunk()?
+    let adv = w25s_resolve_advapi_mod()
+    if adv == 0u64 { return .None }
+    let fn_logger = ws_get_proc(adv, "GetTraceLoggerHandle")
+    let fn_level = ws_get_proc(adv, "GetTraceEnableLevel")
+    let fn_flags = ws_get_proc(adv, "GetTraceEnableFlags")
+    if fn_logger == 0u64 || fn_level == 0u64 || fn_flags == 0u64 { return .None }
+    let ctx_va = ws_heap_alloc(0u64, 0x08u32, WS_W25_ETW_CTX_BYTES)?
+    if ctx_va == 0u64 { return .None }
+    port_guest_mem.GuestMemSys.wr_u64(ctx_va + 0x00u64, fn_logger)
+    port_guest_mem.GuestMemSys.wr_u64(ctx_va + 0x08u64, fn_level)
+    port_guest_mem.GuestMemSys.wr_u64(ctx_va + 0x10u64, fn_flags)
+    // Scratch: [0..16) control_guid, [16..32) event_guid, [32..48) TRACE_GUID_REGISTRATION, [48..56) out_reg
+    let sc = match ws_scratch_alloc(64u64) {
+        .Some(v) => v
+        .None => { let _ = ws_heap_free(0u64, 0u32, ctx_va); return .None }
+    }
+    defer ws_scratch_free(sc)
+    port_guest_mem.GuestMemSys.zero(sc.0, 64u64)
+    if (try port_guest_mem.write_from(sc.0 + 0u64, control_guid)).is_err()
+        || (try port_guest_mem.write_from(sc.0 + 16u64, event_guid)).is_err()
+    {
+        let _ = ws_heap_free(0u64, 0u32, ctx_va)
+        return .None
+    }
+    port_guest_mem.GuestMemSys.wr_u64(sc.0 + 32u64, sc.0 + 16u64)
+    let ra: [u64; 8] = [thunk_va, ctx_va, sc.0, 1u64, sc.0 + 32u64, 0u64, 0u64, sc.0 + 48u64]
+    let rc_opt = ws_peer_call(WS_SLOT_HEX_DEV1, "advapi32.dll", "RegisterTraceGuidsW", ra, true)
+    let rc = match rc_opt {
+        .Some(v) => ws_u32(v)
+        .None => { let _ = ws_heap_free(0u64, 0u32, ctx_va); return .None }
+    }
+    let reg_h = port_guest_mem.GuestMemSys.rd_u64(sc.0 + 48u64)
+    if rc != 0u32 || reg_h == 0u64 {
+        let _ = ws_heap_free(0u64, 0u32, ctx_va)
+        return .None
+    }
+    let empty_b: [u8; 0] = []
+    if !ws_sh_reg_bytes(WS_KIND_W25_ETW_CTX, reg_h, ctx_va, 0u64, empty_b) {
+        let ua: [u64; 1] = [reg_h]
+        let _ = ws_peer_call(WS_SLOT_HEX_DEV1, "advapi32.dll", "UnregisterTraceGuids", ua, true)
+        let _ = ws_heap_free(0u64, 0u32, ctx_va)
+        return .None
+    }
+    .Some(reg_h)
+}
+
+priv fn w25s_etw_unregister_classic(provider_id: u64) needs {
+    port_guest_mem.GuestMemSys,
+    port_wave_abi.WaveHostSys,
+} {
+    if provider_id == 0u64 { return }
+    let ua: [u64; 1] = [provider_id]
+    let _ = ws_peer_call(WS_SLOT_HEX_DEV1, "advapi32.dll", "UnregisterTraceGuids", ua, true)
+    if ws_sh_remove(WS_KIND_W25_ETW_CTX, provider_id) is .Some((ctx_va, _)) && ctx_va != 0u64 {
+        if ws_probe(ctx_va, WS_W25_ETW_CTX_BYTES, true) {
+            port_guest_mem.GuestMemSys.wr_u64(ctx_va + 0x18u64, 0u64)
+        }
+        let _ = ws_heap_free(0u64, 0u32, ctx_va)
+    }
+}
+
+priv fn w25s_etw_current_logger(provider_id: u64) -> Option<win32_t3_dev_stor_1.EtwLoggerState> needs {
+    port_guest_mem.GuestMemSys,
+    port_wave_abi.WaveHostSys,
+} {
+    if provider_id == 0u64 { return .None }
+    let (ctx_va, _, _) = ws_sh_lookup_bytes(WS_KIND_W25_ETW_CTX, provider_id)?
+    if ctx_va == 0u64 || !ws_probe(ctx_va, WS_W25_ETW_CTX_BYTES, false) { return .None }
+    let active = port_guest_mem.GuestMemSys.rd_u64(ctx_va + 0x18u64)
+    let handle = port_guest_mem.GuestMemSys.rd_u64(ctx_va + 0x20u64)
+    if active == 0u64 || handle == 0u64 { return .None }
+    let flags = port_guest_mem.GuestMemSys.rd_u32(ctx_va + 0x28u64)
+    let level = port_guest_mem.GuestMemSys.rd_u8(ctx_va + 0x2Cu64)
+    .Some(win32_t3_dev_stor_1.EtwLoggerState { handle, level, flags })
+}
+
+// ---------------------------------------------------------------------------
+// `DevStor1Host` HAL locks (`0x1901:47..=48`)
+// ---------------------------------------------------------------------------
+
+priv fn w25s_hal_lock_acquire(kind: u8, key: u64) -> bool needs {
+    port_guest_mem.GuestMemSys,
+    port_wave_abi.WaveHostSys,
+} {
+    // `SLOT_T3_DEV_STOR_1` is non-leased in `dispatch.blood`, so blocking
+    // indefinitely in `0x1901:46` would deadlock a holder calling
+    // `hal_lock_release`. Use non-blocking `0x1901:47` to record uncontended
+    // locks in the shared host table without risking slot deadlock.
+    let a: [u64; 2] = [kind.to_u64(), key]
+    if ws_op(port_wave_abi.WAVE_OP_WIN32_KERNEL_STATE, 47u64, a) is .Some(r) {
+        r.r0 != 0u64 && r.r1 != 0u64
+    } else {
+        false
+    }
+}
+
+priv fn w25s_hal_lock_try_acquire(kind: u8, key: u64) -> Option<bool> needs {
+    port_guest_mem.GuestMemSys,
+    port_wave_abi.WaveHostSys,
+} {
+    let a: [u64; 2] = [kind.to_u64(), key]
+    let r = ws_op(port_wave_abi.WAVE_OP_WIN32_KERNEL_STATE, 47u64, a)?
+    if r.r0 != 0u64 { .Some(r.r1 != 0u64) } else { .None }
+}
+
+priv fn w25s_hal_lock_release(kind: u8, key: u64) needs {
+    port_guest_mem.GuestMemSys,
+    port_wave_abi.WaveHostSys,
+} {
+    let a: [u64; 2] = [kind.to_u64(), key]
+    let _ = ws_op(port_wave_abi.WAVE_OP_WIN32_KERNEL_STATE, 48u64, a)
+}
+
+// ---------------------------------------------------------------------------
+// `DevStor2Host` KTM (`0x1901:42..=44,49`)
+// ---------------------------------------------------------------------------
+
+priv fn w25s_ktm_alloc_handle(kind: u32, obj_id: u32, inherit: bool) -> Option<u64> needs {
+    port_guest_mem.GuestMemSys,
+    port_wave_abi.WaveHostSys,
+} {
+    let a: [u64; 3] = [kind.to_u64(), obj_id.to_u64(), if inherit { 1u64 } else { 0u64 }]
+    let r = ws_op(port_wave_abi.WAVE_OP_WIN32_KERNEL_STATE, 42u64, a)?
+    if r.r0 != 0u64 { .Some(r.r0) } else { .None }
+}
+
+priv fn w25s_ktm_ensure_cancel_hook() needs {
+    port_guest_mem.GuestMemSys,
+    port_wave_abi.WaveHostSys,
+} {
+    let a: [u64; 0] = []
+    let _ = ws_op(port_wave_abi.WAVE_OP_WIN32_KERNEL_STATE, 43u64, a)
+}
+
+priv fn w25s_ktm_notify_waiters() needs {
+    port_guest_mem.GuestMemSys,
+    port_wave_abi.WaveHostSys,
+} {
+    let a: [u64; 0] = []
+    let _ = ws_op(port_wave_abi.WAVE_OP_WIN32_KERNEL_STATE, 44u64, a)
+}
+
+priv fn w25s_ktm_wait_object(kind: u32, obj_id: u32, timeout_ms: u32) -> u32 needs {
+    port_guest_mem.GuestMemSys,
+    port_wave_abi.WaveHostSys,
+} {
+    // `SLOT_T3_DEV_STOR_2` is non-leased; avoid blocking indefinitely while
+    // holding the slot (probe immediately with timeout 0 to catch already-
+    // rolled-back handles, else report honest `ERROR_NOT_SUPPORTED`).
+    if timeout_ms == WS_W25_INFINITE {
+        let pa: [u64; 3] = [kind.to_u64(), obj_id.to_u64(), 0u64]
+        if ws_op(port_wave_abi.WAVE_OP_WIN32_KERNEL_STATE, 49u64, pa) is .Some(pr) && pr.r0 == 0u64 {
+            return 0u32
+        }
+        return WS_ERR_NOT_SUPPORTED
+    }
+    let a: [u64; 3] = [kind.to_u64(), obj_id.to_u64(), timeout_ms.to_u64()]
+    if ws_op(port_wave_abi.WAVE_OP_WIN32_KERNEL_STATE, 49u64, a) is .Some(r) {
+        ws_u32(r.r0)
+    } else {
+        WS_ERR_NOT_SUPPORTED
+    }
+}
+
+// ---------------------------------------------------------------------------
+// `DevStor2Host` power (`0x1306:10..=14`) & SCM power handler (`0x1502:31`)
+// ---------------------------------------------------------------------------
+
+priv fn w25s_query_power_timeouts() -> win32_t3_dev_stor_2.PowerTimeouts needs {
+    port_guest_mem.GuestMemSys,
+    port_wave_abi.WaveHostSys,
+} {
+    let out = win32_t3_dev_stor_2.PowerTimeouts.default()
+    let a: [u64; 0] = []
+    let .Some(r) = ws_op(port_wave_abi.WAVE_OP_POWER_INI_OP, 12u64, a) else { return out }
+    let mask = r.r0
+    if (mask & 1u64) != 0u64 {
+        out.source = .Some(if (mask & 2u64) != 0u64 { .Dc } else { .Ac })
+    }
+    if (mask & 4u64) != 0u64 { out.dim_seconds = .Some(ws_u32(r.r1)) }
+    if (mask & 8u64) != 0u64 { out.disk_seconds = .Some(ws_u32(r.r2)) }
+    if (mask & 16u64) != 0u64 { out.sleep_seconds = .Some(ws_u32(r.r3)) }
+    out
+}
+
+priv fn w25s_query_power_opt_bool(subop: u64) -> Option<bool> needs {
+    port_guest_mem.GuestMemSys,
+    port_wave_abi.WaveHostSys,
+} {
+    let a: [u64; 0] = []
+    let r = ws_op(port_wave_abi.WAVE_OP_POWER_INI_OP, subop, a)?
+    if r.r0 != 0u64 { .Some(r.r1 != 0u64) } else { .None }
+}
+
+priv fn w25s_ensure_low_power_observer() -> bool needs {
+    port_guest_mem.GuestMemSys,
+    port_wave_abi.WaveHostSys,
+} {
+    let a: [u64; 0] = []
+    if ws_op(port_wave_abi.WAVE_OP_POWER_INI_OP, 13u64, a) is .Some(r) { r.r0 != 0u64 } else { false }
+}
+
+priv fn w25s_ensure_power_monitor_started() needs {
+    port_guest_mem.GuestMemSys,
+    port_wave_abi.WaveHostSys,
+} {
+    let a: [u64; 0] = []
+    let _ = ws_op(port_wave_abi.WAVE_OP_POWER_INI_OP, 14u64, a)
+}
+
+priv fn w25s_resolve_service_power_handler(service_handle: u64) -> Result<(u64, u64), u32> needs {
+    port_guest_mem.GuestMemSys,
+    port_wave_abi.WaveHostSys,
+} {
+    let a: [u64; 1] = [service_handle]
+    let .Some(r) = ws_op(port_wave_abi.WAVE_OP_SCM_OP, 31u64, a) else {
+        return .Err(WS_ERR_NOT_SUPPORTED)
+    }
+    if r.r0 != 0u64 && r.r1 != 0u64 {
+        .Ok((r.r1, r.r2))
+    } else {
+        let code = ws_u32(r.r1)
+        .Err(if code != 0u32 { code } else { WS_ERR_INVALID_HANDLE })
+    }
+}
+
+// ---------------------------------------------------------------------------
+// `OsAdmin2Host.extract_cab_files` (`0x1505:20`)
+// ---------------------------------------------------------------------------
+
+priv fn w25s_push_lp_str(mut b: std.bytes.Bytes, s: str) {
+    let raw = std.bytes.of_str(s)
+    b.push_u32_le(raw.len().to_u32())
+    b.push_bytes(raw.view_of())
+}
+
+priv fn w25s_extract_cab_files(cab_win: str, expand_dir_win: str, files: [str]) -> i32 needs {
+    port_guest_mem.GuestMemSys,
+    port_wave_abi.WaveHostSys,
+} {
+    let payload = std.bytes.Bytes.new()
+    w25s_push_lp_str(mut payload, cab_win)
+    w25s_push_lp_str(mut payload, expand_dir_win)
+    payload.push_u32_le(files.len().to_u32())
+    for i in 0u64..files.len() {
+        w25s_push_lp_str(mut payload, files[i])
+    }
+    let req = port_wave_abi.WaveHostReq.for_op(port_wave_abi.WAVE_OP_ZLIB_OP)
+    req.subop = 20u64
+    let rep = port_wave_abi.WaveHostRep.zero()
+    let empty: [u8; 0] = []
+    let rc = port_wave_abi.host_call_bufs(mut req, mut rep, payload.view_of(), mut empty)
+    if rc == port_wave_abi.WAVE_HOST_OK {
+        ws_i32(rep.r0)
+    } else if rc == port_wave_abi.WAVE_HOST_INVALID_ARG {
+        0x8007_0057u32.cast_signed()
+    } else {
+        WS_E_NOTIMPL
+    }
+}

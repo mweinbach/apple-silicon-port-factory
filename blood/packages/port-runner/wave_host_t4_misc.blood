@@ -1,19 +1,651 @@
 // SPDX-License-Identifier: MIT OR Apache-2.0
-/// `WaveHost` v2 Tier-4 misc loader/crypto/power/SCM/CAB stub dispatcher
-/// (`W25-0` contract; filled by `W25-2D`).
+/// `WaveHost` v2 Tier-4 misc loader/crypto/power/SCM/CAB dispatcher (`W25-2D`).
 ///
-/// Routed opcodes / subop ranges (all disjoint from pre-existing T1..T3 ops):
-/// - `0x0A01` (`10`), `0x0A05` (`10`), `0x0F05` (`10..=11`), `0x1306` (`10..=14`),
-///   `0x1502` (`30..=31`), `0x1505` (`20`).
+/// Routed opcodes / subop ranges (all disjoint from pre-existing T1..T3 ops
+/// and sibling `wave_host_t4_*.blood` backends; verified against
+/// `wave_host_ops.blood`):
+/// - `0x0A01` (`10`): `loader_load_verified_library(in = lp32(path) || pe_bytes)
+///   -> r0 = hmod, r1 = win32_err`
+/// - `0x0A05` (`10`): `startup_hotkey(flags bit 0 = set a0) -> r0 = u32 hotkey`
+///   (for `W25-3A` `wshell.startup_hotkey`)
+/// - `0x0F05` (`10..=11`): `rsa_generate_capi_private` (`a0 = bits`) and
+///   `rsa_sign_pkcs1` (`a0 = alg_id, in = lp32(priv_blob) || lp32(digest)`);
+///   validates inputs strictly and returns honest `WAVE_HOST_NOT_SUPPORTED`
+///   (`-6`) until `win32-bcrypt` exposes Apple `Security.framework`
+///   `SecKeyCreateRandomKey` / `SecKeyCreateSignature` (no unaudited or custom
+///   crypto per `blood/README.md`).
+/// - `0x1306` (`10..=14`): display power (`10`), low-power mode (`11`), power
+///   timeouts (`12`), low-power observer (`13`), power monitor start (`14`);
+///   returns honest unknown / `false` because no `IOKit` / `CGDisplayIsAsleep`
+///   / `NSProcessInfo` C FFI shim is registered in `port-runner/package.blood`
+///   and `port-runner` is strictly `.Process`-free.
+/// - `0x1502` (`30..=31`): `guest_service_bits` (`30`, shares `T4N_KEY_SVC_BITS`)
+///   and `resolve_service_power_handler` (`31`, lookup/register `HandlerEx` +
+///   context under `"w25:misc:scm:pwr:<handle>"`).
+/// - `0x1505` (`20`): `extract_cab_files(in = lp32(cab_win) || lp32(dir_win) ||
+///   u32(count) || count * lp32(name)) -> r0 = HRESULT` via `win32_cabinet`.
 ///
-/// Returns honest `WAVE_HOST_UNAVAILABLE` (`-38`) until `W25-2D` implements
-/// the handlers.
+/// Per-runner metadata lives in `WDIR_SLOT_SHARED_HANDLES` under disjoint
+/// `"w25:misc:*"` keys (reclaimed on runner teardown). Never hold
+/// `WDIR_SLOT_SHARED_HANDLES` while acquiring `SLOT_NT`, `SLOT_K32`, `h.meta`,
+/// or invoking `t4_call_export`.
 namespace port_runner
 
-priv fn wave_op_t4_misc(
-    _ctx: WaveHostCtx,
-    _req: port_wave_abi.WaveHostReq,
-    mut _rep: port_wave_abi.WaveHostRep,
+priv const T4M_MAX_IMAGE_BYTES: u64 = 64u64 * 1024u64 * 1024u64
+priv const T4M_MAX_WIRE_CTRL: u64 = 65_536u64
+priv const T4M_MAX_CAB_FILES: u64 = 4096u64
+priv const T4M_MAX_PATH: u64 = 260u64
+
+priv const T4M_KEY_HOTKEY: str = "w25:misc:startup_hotkey"
+priv const T4M_KEY_PWR_MON: str = "w25:misc:pwr:mon_req"
+priv const T4M_KEY_SCM_BITS: str = "w25:misc:scm:bits"
+
+priv const T4M_ERR_FILE_NOT_FOUND: u32 = 2u32
+priv const T4M_ERR_PATH_NOT_FOUND: u32 = 3u32
+priv const T4M_ERR_ACCESS_DENIED: u32 = 5u32
+priv const T4M_ERR_INVALID_HANDLE: u32 = 6u32
+priv const T4M_ERR_INVALID_PARAM: u32 = 87u32
+priv const T4M_ERR_BAD_EXE_FORMAT: u32 = 193u32
+priv const T4M_ERR_DLL_INIT_FAILED: u32 = 1114u32
+
+priv const T4M_HR_OK: u64 = 0u64
+priv const T4M_HR_FAIL: u64 = 0x8000_4005u64
+priv const T4M_HR_INVALIDARG: u64 = 0x8007_0057u64
+
+priv const T4M_CAPI_PRIV_BLOB: u8 = 0x07u8
+priv const T4M_CAPI_CUR_BLOB_VER: u8 = 0x02u8
+priv const T4M_RSA2_MAGIC: u32 = 0x3241_5352u32
+
+priv fn t4m_hr_win32(code: u32) -> u64 {
+    if code == 0u32 { 0u64 } else { 0x8007_0000u64 | (code & 0xFFFFu32).to_u64() }
+}
+
+priv fn t4m_win_parent_dir(win_path: str) -> Option<str> {
+    let i = win_path.len()
+    while i > 0u64 {
+        i -= 1u64
+        let b = win_path.byte(i)
+        if b == 92u8 || b == 47u8 {
+            if i == 0u64 { return .None }
+            let cut = if i == 2u64 && win_path.byte(1u64) == 58u8 { 3u64 } else { i }
+            return .Some(win_path[0u64..cut].clone())
+        }
+    }
+    .None
+}
+
+priv enum T4mBaseTask {
+    RunInit { cb_rsp: u64, teb: u64 }
+    NotifyLoaded { full_path: str, name: str, base: u64, size: u32 }
+}
+
+priv fn t4m_exec_base_task(ctx: WaveHostCtx, task: T4mBaseTask) -> Option<PendingStop> needs {
+    RunnerHostServices, RunnerBaseLayers,
+} {
+    match task {
+        .RunInit { cb_rsp, teb } => {
+            let cb_cpu = x86_cpu.Cpu.new()
+            cb_cpu.write_gpr(.RSP, cb_rsp)
+            cb_cpu.jx.teb = teb
+            run_pending_init_entries(ctx.h, mut cb_cpu)
+        }
+        .NotifyLoaded { full_path, name, base, size } => {
+            fire_dll_notifications(
+                ctx.h,
+                win32_ntdll.LDR_DLL_NOTIFICATION_REASON_LOADED,
+                full_path,
+                name,
+                base,
+                size,
+            )
+            .None
+        }
+    }
+}
+
+priv fn t4m_run_base_task_jit(ctx: WaveHostCtx, task: T4mBaseTask) -> Option<PendingStop> needs {
+    RunnerHostServices, win32_abi_core.RuntimeClock, win32_kernel32.StdioSink,
+    win32_kernel32.ExternalHandleHook, win32_kernel32.ModuleInfoHooks,
+    win32_crt.CrtAllocator, win32_crt.CrtStdio, win32_ws2.EventSignaler,
+    win32_com_shell.ComRegistry, x86_eh.ChainHooks, RunnerThreadLocal, W2Dispatch, ExtDispatch,
+} {
+    if !ctx.jit.is_empty() {
+        let js = ctx.jit[0].share()
+        let jo = ctx.jit[0].share()
+        provide { x86_jit_exec.JitRunnerLiveTrapped(move js), RunnerJitObsLive(move jo, ctx.aot_only) } {
+            t4m_exec_base_task(ctx, task)
+        }
+    } else {
+        provide { x86_exec.JitRunner.Disabled, RunnerJitObsNone } {
+            t4m_exec_base_task(ctx, task)
+        }
+    }
+}
+
+priv fn t4m_run_base_task(ctx: WaveHostCtx, task: T4mBaseTask) -> Option<PendingStop> needs {
+    RunnerHostServices,
+} {
+    if !ctx.ext_tx.is_empty() {
+        provide {
+            RunnerRuntimeClock, RunnerStdioSink, RunnerCrtStdio,
+            RunnerExternalHandleHook(share_runner_handle(ctx.h)), RunnerModuleInfoHooks(share_runner_handle(ctx.h)),
+            win32_crt.CrtAllocator.SharedHeap(ctx.crt_heap.share()), RunnerEventSignaler(share_runner_handle(ctx.h)),
+            RunnerComRegistry(share_runner_handle(ctx.h)), RunnerChainHooks(share_runner_handle(ctx.h)),
+            RunnerThreadLocalLive(share_thread_local(ctx.tl)), W2DispatchLive(share_shard_table(ctx.shards)),
+            ExtDispatchLive(std.sync.Sink.share(ctx.ext_tx[0])),
+        } { t4m_run_base_task_jit(ctx, task) }
+    } else {
+        provide {
+            RunnerRuntimeClock, RunnerStdioSink, RunnerCrtStdio,
+            RunnerExternalHandleHook(share_runner_handle(ctx.h)), RunnerModuleInfoHooks(share_runner_handle(ctx.h)),
+            win32_crt.CrtAllocator.SharedHeap(ctx.crt_heap.share()), RunnerEventSignaler(share_runner_handle(ctx.h)),
+            RunnerComRegistry(share_runner_handle(ctx.h)), RunnerChainHooks(share_runner_handle(ctx.h)),
+            RunnerThreadLocalLive(share_thread_local(ctx.tl)), W2DispatchLive(share_shard_table(ctx.shards)),
+            ExtDispatchEmpty,
+        } { t4m_run_base_task_jit(ctx, task) }
+    }
+}
+
+priv fn t4m_load_fail(mut rep: port_wave_abi.WaveHostRep, err: u32) -> i32 {
+    rep.win32_err = err
+    t4_ok2(mut rep, 0u64, err.to_u64())
+}
+
+// ---------------------------------------------------------------------------
+// `0x0A01:10` — `loader_load_verified_library`
+// ---------------------------------------------------------------------------
+
+priv fn t4m_load_verified_library(
+    ctx: WaveHostCtx,
+    req: port_wave_abi.WaveHostReq,
+    mut rep: port_wave_abi.WaveHostRep,
 ) -> i32 needs { RunnerHostServices } {
-    port_wave_abi.WAVE_HOST_UNAVAILABLE
+    let h = ctx.h
+    if (req.flags & 1u16) != 0u16 {
+        // Query real mapped Windows path from `loaded_dll_host_paths` for a
+        // guest DLL (workaround for `LoadLibraryW` recording `m.win_dir` in
+        // `LoadedModule.full_path` for paths outside `win_dir`).
+        let hmod = req.a0
+        if hmod == 0u64 { return port_wave_abi.WAVE_HOST_INVALID_ARG }
+        let .Some(hp) = with_meta(h) { m => m.loaded_dll_host_paths.get_cloned(hmod) } else {
+            return port_wave_abi.WAVE_HOST_NOT_FOUND
+        }
+        let wp: Option<str> = with_nt_slot(h) { mut slot =>
+            if slot is .Some(nt) { nt.vfs.host_to_win(hp) } else { .None }
+        }
+        let .Some(win_p) = wp else { return port_wave_abi.WAVE_HOST_NOT_FOUND }
+        return wave_write_host_str(req, mut rep, win_p)
+    }
+    let .Some(raw) = t4_read_in(req, T4M_MAX_IMAGE_BYTES + 8192u64) else {
+        return port_wave_abi.WAVE_HOST_INVALID_ARG
+    }
+    let sl = raw.view_of()
+    let off: u64 = 0u64
+    let .Some(path_bytes) = wave_rd_lp(sl, mut off) else {
+        return port_wave_abi.WAVE_HOST_INVALID_ARG
+    }
+    let .Ok(in_path) = (try std.text.from_utf8_slice(path_bytes.view_of())) else {
+        return port_wave_abi.WAVE_HOST_INVALID_ARG
+    }
+    let pe_bytes = wave_rd_rest(sl, off)
+    if in_path.is_empty() || str_contains_nul(in_path) || pe_bytes.is_empty()
+        || pe_bytes.len() > T4M_MAX_IMAGE_BYTES
+    {
+        return t4m_load_fail(mut rep, T4M_ERR_INVALID_PARAM)
+    }
+    let saved_le = win32_rt_base.tls_get_last_error()
+    defer win32_rt_base.tls_set_last_error(saved_le)
+
+    // Callers may pass a Windows path or a pre-resolved host path from
+    // `pin_and_read_file`; normalize both so `LoadedModule.full_path` is a
+    // Windows path and `loaded_dll_host_paths` retains the host path.
+    let (win_path, host_path_opt): (str, Option<str>) = if in_path.starts_with("/") {
+        let wp: Option<str> = with_nt_slot(h) { mut slot =>
+            if slot is .Some(nt) { nt.vfs.host_to_win(in_path) } else { .None }
+        }
+        match move wp {
+            .Some(w) => (move w, .Some(in_path.clone()))
+            .None => return t4m_load_fail(mut rep, T4M_ERR_PATH_NOT_FOUND)
+        }
+    } else {
+        let hp = resolve_vfs_guest_path(h, in_path).ok()
+        (in_path.clone(), move hp)
+    }
+    let base_name = path_basename(win_path)
+    if !is_safe_dll_basename(base_name) {
+        return t4m_load_fail(mut rep, T4M_ERR_INVALID_PARAM)
+    }
+    let (default_win_dir, dirs, verbose, trace_gpu) = with_meta(h) { mut m =>
+        (m.win_dir.clone(), m.search_dirs.clone(), m.verbose, m.trace_gpu)
+    }
+    let win_dir = t4m_win_parent_dir(win_path) ?? default_win_dir
+    let (prev_mod_count, existing_state): (u64, (u32, u64)) = with_mapper(h) { mut slot =>
+        let .Some(m) = slot else { return (0u64, (0u32, 0u64)) }
+        let mods = m.modules()
+        let cnt = mods.len()
+        let found: (u32, u64) = (0u32, 0u64)
+        for i in 0u64..cnt {
+            if std.text.eq_ignore_ascii_case(mods[i].name, base_name) {
+                if mods[i].is_builtin {
+                    found = (2u32, mods[i].base)
+                } else if std.text.eq_ignore_ascii_case(mods[i].full_path, win_path) {
+                    found = (1u32, mods[i].base)
+                } else {
+                    found = (3u32, mods[i].base)
+                }
+                break
+            }
+        }
+        (cnt, found)
+    }
+    // Reject colliding with a builtin or a distinct-path module of the same name.
+    if existing_state.0 == 2u32 || existing_state.0 == 3u32 {
+        return t4m_load_fail(mut rep, T4M_ERR_ACCESS_DENIED)
+    }
+    let mapped = map_guest_dll_with_static_hint(h, base_name, win_dir, pe_bytes.view_of(), dirs.view_of())
+    let info = match move mapped {
+        .Ok(v) => v
+        .Err(_) => return t4m_load_fail(mut rep, T4M_ERR_BAD_EXE_FORMAT)
+    }
+    let is_new = existing_state.0 == 0u32
+    sync_mapper_artifacts(h)
+    if !info.4 && is_new {
+        if host_path_opt is .Some(hp) {
+            with_meta(h) { mut m => m.loaded_dll_host_paths.insert(info.0, hp.clone()) }
+        }
+        load_aot_for_runner_modules(h, prev_mod_count, verbose || trace_gpu, false)
+        attach_tls_to_all_live_threads(h)
+        let plan_len = with_mapper(h) { mut slot =>
+            if slot is .Some(m) { m.init_plan().len() } else { 0u64 }
+        }
+        let cursor = with_meta(h) { mut m => m.init_cursor }
+        if plan_len > cursor {
+            let tf = provide { RunnerThreadLocalLive(share_thread_local(ctx.tl)) } { get_thread_frame(h) }
+            let depth = with_meta(h) { mut m => m.callback_depth }
+            if depth >= MAX_CALLBACK_DEPTH {
+                return t4m_load_fail(mut rep, T4M_ERR_DLL_INIT_FAILED)
+            }
+            if tf.active_rsp != 0u64 {
+                if callback_entry_rsp(tf.active_rsp, tf.stack_limit, tf.stack_base) is .Some(cb_rsp) {
+                    with_meta(h) { mut m => m.callback_depth += 1u64 }
+                    defer {
+                        with_meta(h) { mut m =>
+                            if m.callback_depth > 0u64 { m.callback_depth -= 1u64 }
+                        }
+                    }
+                    let init_task = T4mBaseTask.RunInit { cb_rsp, teb: tf.teb_va }
+                    if t4m_run_base_task(ctx, init_task) is .Some(ps) {
+                        meta_set_pending_if_none(h, ps)
+                        return t4m_load_fail(mut rep, T4M_ERR_DLL_INIT_FAILED)
+                    }
+                }
+            }
+        }
+        let notify_task = T4mBaseTask.NotifyLoaded {
+            full_path: info.2.clone()
+            name: info.3.clone()
+            base: info.0
+            size: info.1
+        }
+        let _ = t4m_run_base_task(ctx, notify_task)
+    }
+    t4_ok2(mut rep, info.0, 0u64)
+}
+
+// ---------------------------------------------------------------------------
+// `0x0A05:10` — `startup_hotkey` (for `W25-3A` `wshell.startup_hotkey`)
+// ---------------------------------------------------------------------------
+
+priv fn t4m_startup_hotkey(
+    ctx: WaveHostCtx,
+    req: port_wave_abi.WaveHostReq,
+    mut rep: port_wave_abi.WaveHostRep,
+) -> i32 needs { port_guest_mem.GuestMemSys } {
+    if (req.flags & 1u16) != 0u16 {
+        let hk = req.a0 & 0xFFFF_FFFFu64
+        let _ = t4k_with_shared(ctx) { mut tbl =>
+            tbl.entries.insert(T4M_KEY_HOTKEY.clone(), WaveSharedHandleEntry {
+                native_val: hk
+                flags: 0u64
+                extra: []
+            })
+        }
+        return t4_ok(mut rep, hk)
+    }
+    // `win32-kernel32` `GetStartupInfoW` currently leaves `STARTF_USEHOTKEY`
+    // unset; return `0` unless explicitly stored via `flags bit 0`.
+    let hk: u64 = t4k_with_shared<u64>(ctx) { tbl =>
+        if tbl.entries.get_view(T4M_KEY_HOTKEY) is .Some(e) { e.native_val & 0xFFFF_FFFFu64 } else { 0u64 }
+    } ?? 0u64
+    t4_ok(mut rep, hk)
+}
+
+// ---------------------------------------------------------------------------
+// `0x0F05:10..=11` — RSA keygen / PKCS#1 v1.5 signing (strictly honest)
+// ---------------------------------------------------------------------------
+
+priv fn t4m_rsa_alg_digest_len(alg_id: u64) -> Option<u64> {
+    match alg_id {
+        1u64 => .Some(16u64) // MD5
+        2u64 => .Some(20u64) // SHA-1
+        3u64 => .Some(32u64) // SHA-256
+        4u64 => .Some(48u64) // SHA-384
+        5u64 => .Some(64u64) // SHA-512
+        _ => .None
+    }
+}
+
+priv fn t4m_rsa_asym_op(
+    req: port_wave_abi.WaveHostReq,
+    mut rep: port_wave_abi.WaveHostRep,
+) -> i32 needs { RunnerHostServices } {
+    match req.subop {
+        10u64 => { // rsa_generate_capi_private(a0 = bits)
+            let bits = req.a0
+            if bits < 384u64 || bits > 16_384u64 || (bits % 16u64) != 0u64 {
+                return port_wave_abi.WAVE_HOST_INVALID_ARG
+            }
+            // `win32-bcrypt` exposes only `rsa_pub_create`/`rsa_verify`/`rsa_destroy`
+            // (no `SecKeyCreateRandomKey` yet); do not roll custom or unaudited crypto.
+            rep.ntstatus = win32_bcrypt.SHIM_ERR_UNSUPPORTED
+            port_wave_abi.WAVE_HOST_NOT_SUPPORTED
+        }
+        11u64 => { // rsa_sign_pkcs1(a0 = alg_id, in = lp32(priv_blob) || lp32(digest))
+            let .Some(want_dlen) = t4m_rsa_alg_digest_len(req.a0) else {
+                return port_wave_abi.WAVE_HOST_INVALID_ARG
+            }
+            let .Some(raw) = t4_read_in(req, 65_536u64) else {
+                return port_wave_abi.WAVE_HOST_INVALID_ARG
+            }
+            let sl = raw.view_of()
+            let off: u64 = 0u64
+            let .Some(blob) = wave_rd_lp(sl, mut off) else {
+                return port_wave_abi.WAVE_HOST_INVALID_ARG
+            }
+            let .Some(digest) = wave_rd_lp(sl, mut off) else {
+                return port_wave_abi.WAVE_HOST_INVALID_ARG
+            }
+            if off != sl.len() || digest.len() != want_dlen || blob.len() < 20u64 {
+                return port_wave_abi.WAVE_HOST_INVALID_ARG
+            }
+            let bs = blob.view_of()
+            let magic = wave_rd_u32_le(bs, 8u64) ?? 0u32
+            let bitlen = (wave_rd_u32_le(bs, 12u64) ?? 0u32).to_u64()
+            if bs[0u64] != T4M_CAPI_PRIV_BLOB || bs[1u64] != T4M_CAPI_CUR_BLOB_VER
+                || magic != T4M_RSA2_MAGIC || bitlen < 384u64 || bitlen > 16_384u64
+                || (bitlen % 16u64) != 0u64
+            {
+                return port_wave_abi.WAVE_HOST_INVALID_ARG
+            }
+            let k = bitlen / 8u64
+            let half = k / 2u64
+            if bs.len() != 20u64 + k * 2u64 + half * 5u64 {
+                return port_wave_abi.WAVE_HOST_INVALID_ARG
+            }
+            // Awaiting `SecKeyCreateSignature` export in `win32-bcrypt`.
+            rep.ntstatus = win32_bcrypt.SHIM_ERR_UNSUPPORTED
+            port_wave_abi.WAVE_HOST_NOT_SUPPORTED
+        }
+        _ => port_wave_abi.WAVE_HOST_UNAVAILABLE
+    }
+}
+
+// ---------------------------------------------------------------------------
+// `0x1306:10..=14` — Power / display / Low Power Mode (strictly honest)
+// ---------------------------------------------------------------------------
+
+priv fn t4m_power_op(
+    ctx: WaveHostCtx,
+    req: port_wave_abi.WaveHostReq,
+    mut rep: port_wave_abi.WaveHostRep,
+) -> i32 needs { port_guest_mem.GuestMemSys } {
+    // No `IOKit` / `CGDisplayIsAsleep` / `NSProcessInfo` C shim is compiled
+    // into `port-runner/package.blood`, and `port-runner` is strictly
+    // `.Process`-free. Report unknown (`r0 = 0`) / unattached (`r0 = 0`)
+    // rather than fabricating host power telemetry.
+    match req.subop {
+        10u64 | 11u64 | 12u64 | 13u64 => t4_ok(mut rep, 0u64)
+        14u64 => {
+            let _ = t4k_with_shared(ctx) { mut tbl =>
+                tbl.entries.insert(T4M_KEY_PWR_MON.clone(), WaveSharedHandleEntry {
+                    native_val: 1u64
+                    flags: 0u64
+                    extra: []
+                })
+            }
+            t4_ok(mut rep, 0u64)
+        }
+        _ => port_wave_abi.WAVE_HOST_UNAVAILABLE
+    }
+}
+
+// ---------------------------------------------------------------------------
+// `0x1502:30..=31` — SCM `guest_service_bits` & power handler registry
+// ---------------------------------------------------------------------------
+
+priv fn t4m_scm_op(
+    ctx: WaveHostCtx,
+    req: port_wave_abi.WaveHostReq,
+    mut rep: port_wave_abi.WaveHostRep,
+) -> i32 needs { port_guest_mem.GuestMemSys } {
+    match req.subop {
+        30u64 => { // guest_service_bits (read-only mirror of `T4N_KEY_SVC_BITS`)
+            let bits: u64 = t4k_with_shared<u64>(ctx) { tbl =>
+                let b1 = if tbl.entries.get_view(T4N_KEY_SVC_BITS) is .Some(e) {
+                    e.native_val & 0xFFFF_FFFFu64
+                } else {
+                    0u64
+                }
+                let b2 = if tbl.entries.get_view(T4M_KEY_SCM_BITS) is .Some(e) {
+                    e.native_val & 0xFFFF_FFFFu64
+                } else {
+                    0u64
+                }
+                b1 | b2
+            } ?? 0u64
+            t4_ok(mut rep, bits)
+        }
+        31u64 => { // resolve_service_power_handler(a0=status_h; flags bit 0 = set/clear a1=va, a2=ctx)
+            let sh = req.a0
+            let key = "w25:misc:scm:pwr:$sh"
+            if (req.flags & 1u16) != 0u16 {
+                if sh == 0u64 { return port_wave_abi.WAVE_HOST_INVALID_ARG }
+                let va = req.a1
+                let uctx = req.a2
+                let _ = t4k_with_shared(ctx) { mut tbl =>
+                    if va == 0u64 {
+                        let _ = tbl.entries.remove(key.clone())
+                    } else {
+                        tbl.entries.insert(key.clone(), WaveSharedHandleEntry {
+                            native_val: va
+                            flags: uctx
+                            extra: []
+                        })
+                    }
+                }
+                return t4_ok(mut rep, 1u64)
+            }
+            if sh == 0u64 {
+                return t4_ok2(mut rep, 0u64, T4M_ERR_INVALID_PARAM.to_u64())
+            }
+            let found: Option<(u64, u64)> = t4k_with_shared<Option<(u64, u64)>>(ctx) { tbl =>
+                if tbl.entries.get_view(key) is .Some(e) && e.native_val != 0u64 {
+                    .Some((e.native_val, e.flags))
+                } else {
+                    .None
+                }
+            } ?? .None
+            match found {
+                .Some((va, uctx)) => {
+                    rep.r0 = 1u64
+                    rep.r1 = va
+                    rep.r2 = uctx
+                    port_wave_abi.WAVE_HOST_OK
+                }
+                .None => t4_ok2(mut rep, 0u64, T4M_ERR_INVALID_HANDLE.to_u64())
+            }
+        }
+        _ => port_wave_abi.WAVE_HOST_UNAVAILABLE
+    }
+}
+
+// ---------------------------------------------------------------------------
+// `0x1505:20` — `extract_cab_files` via `win32_cabinet.extract_cab_memory`
+// ---------------------------------------------------------------------------
+
+priv fn t4m_normalize_cab_rel(raw: str) -> Option<str> {
+    if raw.is_empty() { return .None }
+    let out = std.bytes.Bytes.with_capacity(raw.len())
+    let seg_start: u64 = 0u64
+    let n = raw.len()
+    for i in 0u64..=n {
+        let is_end = i == n
+        let b = if is_end { 47u8 } else { raw.byte(i) }
+        if !is_end {
+            if b == 0u8 || b == 58u8 { return .None }
+        }
+        if b == 47u8 || b == 92u8 {
+            let slen = i - seg_start
+            if slen == 0u64 { return .None }
+            if slen == 1u64 && raw.byte(seg_start) == 46u8 { return .None }
+            if slen == 2u64 && raw.byte(seg_start) == 46u8 && raw.byte(seg_start + 1u64) == 46u8 {
+                return .None
+            }
+            if !is_end { out.push_byte(47u8) }
+            seg_start = i + 1u64
+        } else {
+            out.push_byte(b)
+        }
+    }
+    (try out.to_str()).ok()
+}
+
+priv fn t4m_cab_matches_req(norm_member: str, req_name: str) -> bool {
+    let .Some(norm_req) = t4m_normalize_cab_rel(req_name) else { return false }
+    if std.text.eq_ignore_ascii_case(norm_member, norm_req) { return true }
+    if !norm_req.contains("/") {
+        let base = path_basename(norm_member)
+        return std.text.eq_ignore_ascii_case(base, norm_req)
+    }
+    false
+}
+
+priv fn t4m_extract_cab_files(
+    h: RunnerHandle,
+    req: port_wave_abi.WaveHostReq,
+    mut rep: port_wave_abi.WaveHostRep,
+) -> i32 needs { RunnerHostServices } {
+    let .Some(raw) = t4_read_in(req, T4M_MAX_WIRE_CTRL) else {
+        return port_wave_abi.WAVE_HOST_INVALID_ARG
+    }
+    let sl = raw.view_of()
+    let off: u64 = 0u64
+    let .Some(cab_b) = wave_rd_lp(sl, mut off) else { return port_wave_abi.WAVE_HOST_INVALID_ARG }
+    let .Some(dir_b) = wave_rd_lp(sl, mut off) else { return port_wave_abi.WAVE_HOST_INVALID_ARG }
+    let .Some(cnt_u32) = wave_rd_u32_le(sl, off) else { return port_wave_abi.WAVE_HOST_INVALID_ARG }
+    off += 4u64
+    let cnt = cnt_u32.to_u64()
+    if cnt > T4M_MAX_CAB_FILES { return port_wave_abi.WAVE_HOST_INVALID_ARG }
+    let .Ok(cab_win) = (try std.text.from_utf8_slice(cab_b.view_of())) else {
+        return port_wave_abi.WAVE_HOST_INVALID_ARG
+    }
+    let .Ok(dir_win) = (try std.text.from_utf8_slice(dir_b.view_of())) else {
+        return port_wave_abi.WAVE_HOST_INVALID_ARG
+    }
+    let wanted: Vec<str> = Vec.with_capacity(cnt)
+    for _i in 0u64..cnt {
+        let .Some(nb) = wave_rd_lp(sl, mut off) else { return port_wave_abi.WAVE_HOST_INVALID_ARG }
+        let .Ok(ns) = (try std.text.from_utf8_slice(nb.view_of())) else {
+            return port_wave_abi.WAVE_HOST_INVALID_ARG
+        }
+        wanted.push(move ns)
+    }
+    if off != sl.len() { return port_wave_abi.WAVE_HOST_INVALID_ARG }
+    if cab_win.is_empty() || dir_win.is_empty() || str_contains_nul(cab_win)
+        || str_contains_nul(dir_win) || dir_win.len() >= T4M_MAX_PATH
+    {
+        return t4_ok(mut rep, T4M_HR_INVALIDARG)
+    }
+    let .Ok(expand_host) = resolve_vfs_guest_path(h, dir_win) else {
+        return t4_ok(mut rep, t4m_hr_win32(T4M_ERR_PATH_NOT_FOUND))
+    }
+    if (try std.sys.Fs.list(expand_host)).is_err() {
+        return t4_ok(mut rep, t4m_hr_win32(T4M_ERR_PATH_NOT_FOUND))
+    }
+    let .Ok(cab_host) = resolve_vfs_guest_path(h, cab_win) else {
+        return t4_ok(mut rep, t4m_hr_win32(T4M_ERR_FILE_NOT_FOUND))
+    }
+    let .Ok(cab_bytes) = (try std.sys.Fs.read(cab_host)) else {
+        return t4_ok(mut rep, t4m_hr_win32(T4M_ERR_FILE_NOT_FOUND))
+    }
+    if cab_bytes.is_empty() || cab_bytes.len() > T4M_MAX_IMAGE_BYTES {
+        return t4_ok(mut rep, T4M_HR_FAIL)
+    }
+    let extracted = match win32_cabinet.extract_cab_memory(cab_bytes.view_of(), T4M_MAX_IMAGE_BYTES) {
+        .Ok(v) => move v
+        .Err(_) => return t4_ok(mut rep, T4M_HR_FAIL)
+    }
+    // Validate every member path before writing anything to disk.
+    let norm_names: Vec<str> = Vec.with_capacity(extracted.len())
+    for i in 0u64..extracted.len() {
+        let .Some(nm) = t4m_normalize_cab_rel(extracted[i].name) else {
+            return t4_ok(mut rep, T4M_HR_FAIL)
+        }
+        norm_names.push(move nm)
+    }
+    let select: Vec<bool> = Vec.with_capacity(extracted.len())
+    for _i in 0u64..extracted.len() { select.push(wanted.is_empty()) }
+    if !wanted.is_empty() {
+        for wi in 0u64..wanted.len() {
+            let matched = false
+            for ei in 0u64..norm_names.len() {
+                if t4m_cab_matches_req(norm_names[ei], wanted[wi]) {
+                    select[ei] = true
+                    matched = true
+                }
+            }
+            if !matched { return t4_ok(mut rep, T4M_HR_FAIL) }
+        }
+    }
+    for i in 0u64..extracted.len() {
+        if !select[i] { continue }
+        let dst = std.path.join(expand_host, norm_names[i])
+        if norm_names[i].contains("/") {
+            if (try std.path.parent(dst)) is .Ok(pdir) {
+                if (try std.sys.Fs.make_dir_all(pdir)).is_err() {
+                    return t4_ok(mut rep, T4M_HR_FAIL)
+                }
+            }
+        }
+        if (try std.sys.Fs.write(dst, extracted[i].data.clone())).is_err() {
+            return t4_ok(mut rep, T4M_HR_FAIL)
+        }
+    }
+    t4_ok(mut rep, T4M_HR_OK)
+}
+
+// ---------------------------------------------------------------------------
+// Top-level Tier-4 misc dispatcher
+// ---------------------------------------------------------------------------
+
+priv fn wave_op_t4_misc(
+    ctx: WaveHostCtx,
+    req: port_wave_abi.WaveHostReq,
+    mut rep: port_wave_abi.WaveHostRep,
+) -> i32 needs { RunnerHostServices } {
+    match req.op {
+        port_wave_abi.WAVE_OP_LOADER_LOAD_LIBRARY if req.subop == 10u64 => {
+            t4m_load_verified_library(ctx, req, mut rep)
+        }
+        port_wave_abi.WAVE_OP_LOADER_MODULE_PATH if req.subop == 10u64 => {
+            t4m_startup_hotkey(ctx, req, mut rep)
+        }
+        port_wave_abi.WAVE_OP_BCRYPT_ASYM_OP => t4m_rsa_asym_op(req, mut rep)
+        port_wave_abi.WAVE_OP_POWER_INI_OP => t4m_power_op(ctx, req, mut rep)
+        port_wave_abi.WAVE_OP_SCM_OP => t4m_scm_op(ctx, req, mut rep)
+        port_wave_abi.WAVE_OP_ZLIB_OP if req.subop == 20u64 => {
+            t4m_extract_cab_files(ctx.h, req, mut rep)
+        }
+        _ => port_wave_abi.WAVE_HOST_UNAVAILABLE
+    }
 }
