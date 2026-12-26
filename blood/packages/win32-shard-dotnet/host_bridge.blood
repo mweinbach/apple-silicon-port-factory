@@ -7,6 +7,153 @@
 /// `WaveMscoreeClrHost`, `WaveDotnetAuxHost`).
 namespace win32_shard_dotnet
 
+priv fn wdn_icu_core_arg(req: port_wave_abi.WaveCallReq, idx: u64) -> u64 needs {
+    port_guest_mem.GuestMemSys,
+} {
+    if idx == 0u64 { return req.rcx }
+    if idx == 1u64 { return req.rdx }
+    if idx == 2u64 { return req.r8 }
+    if idx == 3u64 { return req.r9 }
+    let .Ok(v) = try port_guest_mem.probe_ld64(req.rsp + 0x20u64 + (idx - 4u64) * 8u64) else {
+        return 0u64
+    }
+    v
+}
+
+priv fn wdn_icu_core_is_b_conv(id: u32) -> bool {
+    id == 7u32 || id == 8u32 || id == 138u32 || id == 139u32
+        || id == 194u32 || id == 196u32 || id == 198u32
+        || id == 203u32 || id == 204u32 || id == 208u32
+}
+
+priv fn wdn_icu_core_route_conv_b(
+    sh: std.sync.Shared<port_wave_abi.ShardPkgTable>,
+    id: u32,
+    req: port_wave_abi.WaveCallReq,
+) -> Option<u64> needs { port_guest_mem.GuestMemSys, port_wave_abi.WaveHostSys } {
+    let bh = sh.share()
+    let res: Option<u64> = provide { WaveIcuBHost(move bh) } {
+        sh.with { tbl =>
+            match tbl.claim<Vec<win32_icu_b.IcuBState>>(SLOT_ICU_B, 0u64) {
+                .Claimed { lease, value } => {
+                    if value.is_empty() { value.push(win32_icu_b.IcuBState.new()) }
+                    let a0 = req.rcx
+                    let a1 = req.rdx
+                    let a2 = req.r8
+                    let a3 = req.r9
+                    let a4 = wdn_icu_core_arg(req, 4u64)
+                    let a5 = wdn_icu_core_arg(req, 5u64)
+                    let a6 = wdn_icu_core_arg(req, 6u64)
+                    let rax = match id {
+                        7u32 => win32_icu_b.u_austrcpy_helper(mut value[0], a0, a1)
+                        8u32 => win32_icu_b.u_austrncpy_helper(mut value[0], a0, a1, wdn_i32_lo(a2))
+                        138u32 => win32_icu_b.u_uastrcpy_helper(mut value[0], a0, a1)
+                        139u32 => win32_icu_b.u_uastrncpy_helper(mut value[0], a0, a1, wdn_i32_lo(a2))
+                        194u32 => win32_icu_b.ucnv_convert_helper(mut value[0], a0, a1, a2, wdn_i32_lo(a3), a4, wdn_i32_lo(a5), a6).cast_unsigned().to_u64()
+                        196u32 => win32_icu_b.ucnv_from_uchars_helper(mut value[0], a0, a1, wdn_i32_lo(a2), a3, wdn_i32_lo(a4), a5).cast_unsigned().to_u64()
+                        198u32 => win32_icu_b.ucnv_get_default_name_helper(mut value[0])
+                        203u32 => win32_icu_b.ucnv_open_helper(mut value[0], a0, a1)
+                        204u32 => win32_icu_b.ucnv_open_u_helper(mut value[0], a0, a1)
+                        208u32 => win32_icu_b.ucnv_to_uchars_helper(mut value[0], a0, a1, wdn_i32_lo(a2), a3, wdn_i32_lo(a4), a5).cast_unsigned().to_u64()
+                        _ => 0u64
+                    }
+                    tbl.release<Vec<win32_icu_b.IcuBState>>(SLOT_ICU_B, move lease, move value)
+                    .Some(rax)
+                }
+                .Reentrant | .Contended | .Invalid => .None
+            }
+        }
+    }
+    if (id == 203u32 || id == 204u32) && res is .Some(cnv) && cnv != 0u64 {
+        let _ = wdn_shared_reg(WDN_KIND_ICU_BASE + win32_icu_core.HK_CONVERTER.to_u64(), cnv, cnv, 1u64)
+    }
+    res
+}
+
+priv fn wdn_icu_core_mirror_open(
+    sh: std.sync.Shared<port_wave_abi.ShardPkgTable>,
+    id: u32,
+    st: win32_icu_core.IcuCoreState,
+    owner: u64,
+    guest_h: u64,
+) needs { port_guest_mem.GuestMemSys, port_wave_abi.WaveHostSys } {
+    if guest_h == 0u64 { return }
+    let hk: u32 = match id {
+        171u32 | 184u32 | 239u32 => win32_icu_core.HK_CALENDAR
+        216u32 => win32_icu_core.HK_COLLATOR
+        234u32 | 242u32 => win32_icu_core.HK_DATE
+        378u32 | 387u32 | 240u32 => win32_icu_core.HK_NUMBER
+        251u32 | 252u32 | 322u32 | 323u32 | 398u32 | 399u32 | 400u32 | 404u32 | 431u32 => win32_icu_core.HK_ENUM
+        _ => return
+    }
+    let info = win32_icu_core.lookup_local_handle(st, hk, guest_h)
+    if !info.found || info.native == 0u64 { return }
+    wicu_slab_alias(guest_h, info.native)
+    let bh = sh.share()
+    provide { WaveIcuBHost(move bh) } {
+        sh.with { tbl =>
+            match tbl.claim<Vec<win32_icu_b.IcuBState>>(SLOT_ICU_B, 0u64) {
+                .Claimed { lease, value } => {
+                    if value.is_empty() { value.push(win32_icu_b.IcuBState.new()) }
+                    if id == 239u32 {
+                        let _ = win32_icu_b.borrow_calendar(mut value[0], owner, guest_h)
+                    } else if id == 240u32 {
+                        let _ = win32_icu_b.borrow_number(mut value[0], owner, guest_h)
+                    } else if hk == win32_icu_core.HK_CALENDAR {
+                        let _ = win32_icu_b.register_calendar(mut value[0], guest_h, 0i32)
+                    } else if hk == win32_icu_core.HK_DATE {
+                        let _ = win32_icu_b.register_date(mut value[0], guest_h, 0i32)
+                    } else if hk == win32_icu_core.HK_NUMBER {
+                        let _ = win32_icu_b.register_number(mut value[0], guest_h, 0i32)
+                    } else if hk == win32_icu_core.HK_COLLATOR {
+                        let _ = win32_icu_b.register_collator(mut value[0], guest_h)
+                    } else if hk == win32_icu_core.HK_ENUM {
+                        let _ = win32_icu_b.register_enum(mut value[0], guest_h, 0i32)
+                    }
+                    tbl.release<Vec<win32_icu_b.IcuBState>>(SLOT_ICU_B, move lease, move value)
+                }
+                .Reentrant | .Contended | .Invalid => ()
+            }
+        }
+    }
+}
+
+priv fn wdn_icu_core_mirror_close(
+    sh: std.sync.Shared<port_wave_abi.ShardPkgTable>,
+    id: u32,
+    guest_h: u64,
+) needs { port_guest_mem.GuestMemSys, port_wave_abi.WaveHostSys } {
+    if guest_h == 0u64 { return }
+    if id != 172u32 && id != 209u32 && id != 235u32 && id != 248u32 && id != 379u32 { return }
+    wicu_slab_alias(guest_h, 0u64)
+    let bh = sh.share()
+    provide { WaveIcuBHost(move bh) } {
+        sh.with { tbl =>
+            match tbl.claim<Vec<win32_icu_b.IcuBState>>(SLOT_ICU_B, 0u64) {
+                .Claimed { lease, value } => {
+                    if !value.is_empty() {
+                        if id == 172u32 {
+                            let _ = win32_icu_b.take_calendar(mut value[0], guest_h)
+                        } else if id == 235u32 {
+                            let _ = win32_icu_b.take_date(mut value[0], guest_h)
+                            win32_icu_b.forget_borrowed_calendars(mut value[0], guest_h)
+                            win32_icu_b.forget_borrowed_numbers(mut value[0], guest_h)
+                        } else if id == 379u32 {
+                            let _ = win32_icu_b.take_number(mut value[0], guest_h)
+                        } else if id == 209u32 {
+                            win32_icu_b.close_collator(mut value[0], guest_h)
+                        } else if id == 248u32 {
+                            win32_icu_b.close_enum(mut value[0], guest_h)
+                        }
+                    }
+                    tbl.release<Vec<win32_icu_b.IcuBState>>(SLOT_ICU_B, move lease, move value)
+                }
+                .Reentrant | .Contended | .Invalid => ()
+            }
+        }
+    }
+}
+
 priv fn bridge_icu_core(
     sh: std.sync.Shared<port_wave_abi.ShardPkgTable>,
     mut st: win32_icu_core.IcuCoreState,
@@ -15,10 +162,27 @@ priv fn bridge_icu_core(
     port_guest_mem.GuestMemSys,
     port_wave_abi.WaveHostSys,
 } {
+    let id_opt = win32_icu_core.export_id_from_va(
+        win32_icu_core.DISPATCH_BASE,
+        win32_icu_core.DISPATCH_STRIDE,
+        req.va,
+    )
+    if id_opt is .Some(id) && wdn_icu_core_is_b_conv(id) {
+        if wdn_icu_core_route_conv_b(sh, id, req) is .Some(rax) {
+            return port_wave_abi.WaveCallReply.continue_rax(rax)
+        }
+    }
     let h = sh.share()
-    provide { WaveIcuCoreHost(move h) } {
+    let reply = provide { WaveIcuCoreHost(move h) } {
         dispatch_body_icu_core(mut st, req)
     }
+    if id_opt is .Some(id) {
+        if reply.rax != 0u64 {
+            wdn_icu_core_mirror_open(sh, id, st, req.rcx, reply.rax)
+        }
+        wdn_icu_core_mirror_close(sh, id, req.rcx)
+    }
+    reply
 }
 
 priv fn bridge_icu_b(
@@ -30,9 +194,21 @@ priv fn bridge_icu_b(
     port_wave_abi.WaveHostSys,
 } {
     let h = sh.share()
-    provide { WaveIcuBHost(move h) } {
+    let reply = provide { WaveIcuBHost(move h) } {
         dispatch_body_icu_b(mut st, req)
     }
+    if win32_icu_b.export_id_from_va(
+        win32_icu_b.DISPATCH_BASE,
+        win32_icu_b.DISPATCH_STRIDE,
+        req.va,
+    ) is .Some(id) {
+        if id == 228u32 && reply.rax != 0u64 {
+            wicu_curr_mirror_reg(reply.rax, req.rcx, req.rdx)
+        } else if id == 229u32 && (reply.rax & 0xFFu64) != 0u64 {
+            wicu_curr_mirror_unreg(req.rcx)
+        }
+    }
+    reply
 }
 
 priv fn bridge_mscorwks_core(

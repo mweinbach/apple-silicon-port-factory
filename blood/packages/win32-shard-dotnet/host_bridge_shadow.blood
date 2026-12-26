@@ -1,0 +1,530 @@
+// SPDX-License-Identifier: MIT OR Apache-2.0
+/// Runtime generation (`0x0006`), confined shadow-cache directory (`shadow_dir_*`),
+/// file identity (`pin_and_read_file`, `loader_mapped_identity`), and finite-timeout
+/// EE wait-cookie helpers for `win32_shard_dotnet`.
+namespace win32_shard_dotnet
+
+priv const WDN_FILE_ATTR_REPARSE: u32 = 0x400u32
+priv const WDN_FILE_FLAG_OPEN_REPARSE: u32 = 0x0020_0000u32
+priv const WDN_WAIT_OBJECT_0: u32 = 0u32
+priv const WDN_WAIT_ABANDONED: u32 = 0x80u32
+priv const WDN_WAIT_IO_COMPLETION: u32 = 0xC0u32
+priv const WDN_WAIT_TIMEOUT: u32 = 0x102u32
+priv const WDN_INFINITE: u32 = 0xFFFF_FFFFu32
+priv const WDN_ERR_ACCESS_DENIED: u32 = 5u32
+priv const WDN_ERR_INVALID_HANDLE: u32 = 6u32
+priv const WDN_ERR_DIR_NOT_EMPTY: u32 = 145u32
+priv const WDN_ERR_DIRECTORY: u32 = 267u32
+
+// ---------------------------------------------------------------------------
+// 1. `WAVE_OP_RUNTIME_GEN` (`0x0006`) helpers
+// ---------------------------------------------------------------------------
+
+priv fn wdn_runtime_gen_call(
+    subop: u64,
+    a0: u64,
+    a1: u64,
+) -> Option<(u64, u64)> needs { port_guest_mem.GuestMemSys, port_wave_abi.WaveHostSys } {
+    let req = port_wave_abi.WaveHostReq.for_op(port_wave_abi.WAVE_OP_RUNTIME_GEN)
+    req.subop = subop
+    req.a0 = a0
+    req.a1 = a1
+    let rep = port_wave_abi.WaveHostRep.zero()
+    if port_wave_abi.host_call(mut req, mut rep) == port_wave_abi.WAVE_HOST_OK {
+        .Some((rep.r0, rep.r1))
+    } else {
+        .None
+    }
+}
+
+priv fn wdn_shadow_heap_on() -> bool needs { port_guest_mem.GuestMemSys, port_wave_abi.WaveHostSys } {
+    if wdn_runtime_gen_call(1u64, 0u64, 0u64) is .Some((flags, _)) {
+        (flags & 4u64) != 0u64
+    } else {
+        false
+    }
+}
+
+priv fn wdn_cb_gen_wks(fn_va: u64) -> Option<u64> needs {
+    port_guest_mem.GuestMemSys,
+    port_wave_abi.WaveHostSys,
+} {
+    let .Some((valid, gen)) = wdn_runtime_gen_call(2u64, fn_va, 0u64) else { return .None }
+    if valid != 0u64 { .Some(gen) } else { .None }
+}
+
+priv fn wdn_cb_gen_ee(va: u64) -> win32_mscoree_core.HostCallbackGenResult needs {
+    port_guest_mem.GuestMemSys,
+    port_wave_abi.WaveHostSys,
+} {
+    let .Some((valid, gen)) = wdn_runtime_gen_call(2u64, va, 0u64) else { return .Unavailable }
+    if valid != 0u64 { .Valid(gen) } else { .Invalid }
+}
+
+priv fn wdn_alloc_gen(addr: u64) -> Option<u64> needs {
+    port_guest_mem.GuestMemSys,
+    port_wave_abi.WaveHostSys,
+} {
+    let .Some((valid, gen)) = wdn_runtime_gen_call(3u64, addr, 0u64) else { return .None }
+    if valid != 0u64 { .Some(gen) } else { .None }
+}
+
+// ---------------------------------------------------------------------------
+// 2. File identity (`pin_and_read_file`, `loader_mapped_identity`)
+// ---------------------------------------------------------------------------
+
+priv fn wdn_file_info_id(h: u64) -> Result<(u32, u64, u64), u32> needs {
+    port_guest_mem.GuestMemSys,
+    port_wave_abi.WaveHostSys,
+} {
+    let .Some(sc) = wdn_alloc_scratch(64u64) else { return .Err(win32_abi_core.ERROR_NOT_ENOUGH_MEMORY) }
+    defer wdn_free_scratch(sc)
+    let a: [u64; 2] = [h, sc.0]
+    let rep = port_wave_abi.WaveHostRep.zero()
+    if wdn_fwd(port_wave_abi.WAVE_OP_VFS_SEEK_STAT, 11u64, a, mut rep) != port_wave_abi.WAVE_HOST_OK {
+        return .Err(win32_abi_core.ERROR_NOT_SUPPORTED)
+    }
+    if rep.r0 == 0u64 {
+        return .Err(if rep.win32_err != 0u32 { rep.win32_err } else { WDN_ERR_INVALID_HANDLE })
+    }
+    let attrs = port_guest_mem.GuestMemSys.rd_u32(sc.0)
+    let vol = port_guest_mem.GuestMemSys.rd_u32(sc.0 + 28u64).to_u64()
+    let hi = port_guest_mem.GuestMemSys.rd_u32(sc.0 + 44u64).to_u64()
+    let lo = port_guest_mem.GuestMemSys.rd_u32(sc.0 + 48u64).to_u64()
+    .Ok((attrs, vol, (hi << 32u32) | lo))
+}
+
+priv fn wdn_pin_and_read_file(
+    win_path: str,
+    max_bytes: u64,
+) -> win32_mscorwks_core.HostPinnedFileResult needs {
+    port_guest_mem.GuestMemSys,
+    port_wave_abi.WaveHostSys,
+} {
+    if win_path.is_empty() { return .Err(win32_abi_core.ERROR_INVALID_PARAMETER) }
+    let .Some(pre_attrs) = wdn_file_attrs(win_path) else { return .Unavailable }
+    if pre_attrs == std.u32.MAX { return .Err(win32_abi_core.ERROR_FILE_NOT_FOUND) }
+    if (pre_attrs & (WDN_FILE_ATTR_REPARSE | WDN_FILE_ATTR_DIR)) != 0u32 {
+        return .Err(WDN_ERR_ACCESS_DENIED)
+    }
+    let h = match wdn_file_open(
+        win_path,
+        WDN_GENERIC_READ,
+        WDN_FILE_SHARE_RW_DEL,
+        WDN_OPEN_EXISTING,
+        WDN_FILE_ATTR_NORMAL | WDN_FILE_FLAG_OPEN_REPARSE,
+    ) {
+        .Ok(v) => v
+        .Err(e) => return if e == win32_abi_core.ERROR_NOT_SUPPORTED { .Unavailable } else { .Err(e) }
+    }
+    defer wdn_file_close(h)
+    let (attrs, dev, ino) = match wdn_file_info_id(h) {
+        .Ok(t) => t
+        .Err(e) => return if e == win32_abi_core.ERROR_NOT_SUPPORTED { .Unavailable } else { .Err(e) }
+    }
+    if (attrs & (WDN_FILE_ATTR_REPARSE | WDN_FILE_ATTR_DIR)) != 0u32 {
+        return .Err(WDN_ERR_ACCESS_DENIED)
+    }
+    let sz = match wdn_file_size(h) {
+        .Ok(n) => n
+        .Err(e) => return .Err(e)
+    }
+    if sz > max_bytes { return .Err(win32_abi_core.ERROR_NOT_ENOUGH_MEMORY) }
+    let bytes = if sz == 0u64 {
+        []
+    } else {
+        match wdn_file_read_at_vec(h, 0u64, sz) {
+            .Ok(b) => move b
+            .Err(e) => return .Err(e)
+        }
+    }
+    let resolved_path = wdn_vfs_resolve(win_path) ?? win_path.clone()
+    .Ok(win32_mscorwks_core.HostPinnedFile { resolved_path, dev, ino, bytes: move bytes })
+}
+
+priv fn wdn_loader_mapped_identity(hmod: u64) -> Option<(u64, u64)> needs {
+    port_guest_mem.GuestMemSys,
+    port_wave_abi.WaveHostSys,
+} {
+    if hmod == 0u64 { return .None }
+    let wp = wdn_mod_path(hmod)?
+    let .Ok(h) = wdn_file_open(
+        wp, WDN_GENERIC_READ, WDN_FILE_SHARE_RW_DEL, WDN_OPEN_EXISTING, WDN_FILE_ATTR_NORMAL,
+    ) else { return .None }
+    defer wdn_file_close(h)
+    let .Ok((attrs, dev, ino)) = wdn_file_info_id(h) else { return .None }
+    if (attrs & WDN_FILE_ATTR_DIR) != 0u32 { return .None }
+    .Some((dev, ino))
+}
+
+// ---------------------------------------------------------------------------
+// 3. EE wait/notify cookies (`WDN_KIND_EE_COOKIE = 0x5623`)
+// ---------------------------------------------------------------------------
+
+priv fn wdn_wait_cookie(
+    cookie: u64,
+    timeout_ms: u32,
+    alertable: bool,
+) -> win32_mscorwks_core.HostWaitResult needs {
+    port_guest_mem.GuestMemSys,
+    port_wave_abi.WaveHostSys,
+} {
+    if cookie == 0u64 { return .Failed(win32_abi_core.ERROR_INVALID_PARAMETER) }
+    // Avoid blocking indefinitely while `SLOT_MSCORWKS_CORE` is held.
+    if timeout_ms == WDN_INFINITE { return .Unavailable }
+    let hev = if wdn_shared_lookup(WDN_KIND_EE_COOKIE, cookie) is .Some((existing, _)) {
+        existing
+    } else {
+        let ca: [u64; 4] = [0u64, 0u64, 0u64, 0u64]
+        let .Some(created) = wdn_fwd_r0(port_wave_abi.WAVE_OP_EVENT_CREATE_OPEN, 2u64, ca) else {
+            return .Unavailable
+        }
+        if created == 0u64 { return .Failed(win32_abi_core.ERROR_NOT_ENOUGH_MEMORY) }
+        if !wdn_shared_reg(WDN_KIND_EE_COOKIE, cookie, created, 0u64) {
+            let ha: [u64; 1] = [created]
+            let _ = wdn_fwd_r0(port_wave_abi.WAVE_OP_HANDLE_CLOSE, 0u64, ha)
+            return .Unavailable
+        }
+        created
+    }
+    let wa: [u64; 3] = [hev, timeout_ms.to_u64(), if alertable { 1u64 } else { 0u64 }]
+    let rep = port_wave_abi.WaveHostRep.zero()
+    if wdn_fwd(port_wave_abi.WAVE_OP_HANDLE_WAIT_SINGLE, 0u64, wa, mut rep) != port_wave_abi.WAVE_HOST_OK {
+        return .Unavailable
+    }
+    let code = wdn_u32_lo(rep.r0)
+    if code == WDN_WAIT_OBJECT_0 { .Object(0u32) }
+    else if code == WDN_WAIT_ABANDONED { .Abandoned(0u32) }
+    else if code == WDN_WAIT_IO_COMPLETION { .IoCompletion }
+    else if code == WDN_WAIT_TIMEOUT { .Timeout }
+    else { .Failed(if rep.win32_err != 0u32 { rep.win32_err } else { code }) }
+}
+
+priv fn wdn_notify_cookie(cookie: u64) needs {
+    port_guest_mem.GuestMemSys,
+    port_wave_abi.WaveHostSys,
+} {
+    if cookie == 0u64 { return }
+    if wdn_shared_lookup(WDN_KIND_EE_COOKIE, cookie) is .Some((hev, _)) {
+        if hev != 0u64 {
+            let sa: [u64; 1] = [hev]
+            let _ = wdn_fwd_r0(port_wave_abi.WAVE_OP_EVENT_OP, 0u64, sa)
+        }
+    }
+}
+
+// ---------------------------------------------------------------------------
+// 4. Confined shadow-cache directory helpers (`0x5620..=0x5622`)
+// ---------------------------------------------------------------------------
+
+priv fn wdn_shadow_next_id() -> Option<u64> needs {
+    port_guest_mem.GuestMemSys,
+    port_wave_abi.WaveHostSys,
+} {
+    let cur = match wdn_shared_lookup(WDN_KIND_SHADOW_SEQ, 1u64) {
+        .Some((v, _)) => v
+        .None => 0u64
+    }
+    let next = cur + 1u64
+    if next == 0u64 { return .None }
+    if !wdn_shared_reg(WDN_KIND_SHADOW_SEQ, 1u64, next, 0u64) { return .None }
+    .Some(next)
+}
+
+priv fn wdn_shadow_valid_name(name: str) -> bool {
+    if name.is_empty() || name == "." || name == ".." { return false }
+    for i in 0u64..name.len() {
+        let b = name.byte(i)
+        if b == 0u8 || b == 47u8 || b == 92u8 || b == 58u8 { return false }
+    }
+    true
+}
+
+priv fn wdn_shadow_pack(mount_root: str, win_path: str) -> Vec<u8> {
+    let b = std.bytes.Bytes.with_capacity(mount_root.len() + 1u64 + win_path.len())
+    b.push_str(mount_root)
+    b.push_byte(0u8)
+    b.push_str(win_path)
+    std.bytes.Bytes.into_vec(move b)
+}
+
+priv fn wdn_shadow_unpack(extra: [u8]) -> Option<(str, str)> {
+    let sep_opt: Option<u64> = for i in 0u64..extra.len() {
+        if extra[i] == 0u8 { break .Some(i) }
+    } else {
+        .None
+    }
+    let .Some(sep) = sep_opt else { return .None }
+    let root = (try std.text.from_utf8_slice(extra[0u64..sep])).ok()?
+    let wp = (try std.text.from_utf8_slice(extra[(sep + 1u64)..extra.len()])).ok()?
+    .Some((move root, move wp))
+}
+
+priv fn wdn_shadow_confined(win_path: str, mount_root: str) -> bool needs {
+    port_guest_mem.GuestMemSys,
+    port_wave_abi.WaveHostSys,
+} {
+    if win_path.is_empty() || mount_root.is_empty() { return false }
+    let .Some(host) = wdn_vfs_resolve(win_path) else { return false }
+    let rend = mount_root.len()
+    while rend > 1u64 && mount_root.byte(rend - 1u64) == 47u8 { rend -= 1u64 }
+    let root = mount_root[0u64..rend]
+    if host == root { return true }
+    if !host.starts_with(root) { return false }
+    root == "/" || (host.len() > root.len() && host.byte(root.len()) == 47u8)
+}
+
+priv fn wdn_vfs_delete_or_rmdir(subop: u64, win_path: str) -> u32 needs {
+    port_guest_mem.GuestMemSys,
+    port_wave_abi.WaveHostSys,
+} {
+    let .Some(sc) = wdn_alloc_scratch(8192u64) else { return win32_abi_core.ERROR_NOT_ENOUGH_MEMORY }
+    defer wdn_free_scratch(sc)
+    if wdn_stage_utf16z(sc.0, 8192u64, win_path).is_none() { return WDN_ERR_INVALID_NAME }
+    let a: [u64; 1] = [sc.0]
+    let rep = port_wave_abi.WaveHostRep.zero()
+    if wdn_fwd(port_wave_abi.WAVE_OP_VFS_DIR_OP, subop, a, mut rep) != port_wave_abi.WAVE_HOST_OK {
+        return win32_abi_core.ERROR_NOT_SUPPORTED
+    }
+    if rep.r0 != 0u64 {
+        0u32
+    } else if rep.win32_err != 0u32 {
+        rep.win32_err
+    } else {
+        WDN_ERR_ACCESS_DENIED
+    }
+}
+
+priv fn wdn_shadow_dir_open(
+    guest_path: str,
+    mount_root: str,
+) -> win32_mscorwks_ext.HostHandleResult needs {
+    port_guest_mem.GuestMemSys,
+    port_wave_abi.WaveHostSys,
+} {
+    if !wdn_shadow_confined(guest_path, mount_root) {
+        return win32_mscorwks_ext.HostHandleResult { win32_err: WDN_ERR_ACCESS_DENIED, handle: 0u64 }
+    }
+    let .Some(attrs) = wdn_file_attrs(guest_path) else {
+        return win32_mscorwks_ext.HostHandleResult { win32_err: win32_abi_core.ERROR_NOT_SUPPORTED, handle: 0u64 }
+    }
+    if attrs == std.u32.MAX {
+        return win32_mscorwks_ext.HostHandleResult { win32_err: win32_abi_core.ERROR_PATH_NOT_FOUND, handle: 0u64 }
+    }
+    if (attrs & WDN_FILE_ATTR_REPARSE) != 0u32 {
+        return win32_mscorwks_ext.HostHandleResult { win32_err: WDN_ERR_ACCESS_DENIED, handle: 0u64 }
+    }
+    if (attrs & WDN_FILE_ATTR_DIR) == 0u32 {
+        return win32_mscorwks_ext.HostHandleResult { win32_err: WDN_ERR_DIRECTORY, handle: 0u64 }
+    }
+    let extra = wdn_shadow_pack(mount_root, guest_path)
+    if extra.len() > 4096u64 {
+        return win32_mscorwks_ext.HostHandleResult { win32_err: WDN_ERR_INVALID_NAME, handle: 0u64 }
+    }
+    let .Some(id) = wdn_shadow_next_id() else {
+        return win32_mscorwks_ext.HostHandleResult { win32_err: win32_abi_core.ERROR_NOT_ENOUGH_MEMORY, handle: 0u64 }
+    }
+    if !wdn_shared_reg_extra(WDN_KIND_SHADOW_DIR, id, 1u64, 0u64, extra.view_of()) {
+        return win32_mscorwks_ext.HostHandleResult { win32_err: win32_abi_core.ERROR_NOT_ENOUGH_MEMORY, handle: 0u64 }
+    }
+    win32_mscorwks_ext.HostHandleResult { win32_err: 0u32, handle: id }
+}
+
+priv fn wdn_shadow_dir_child(
+    parent_h: u64,
+    name: str,
+) -> win32_mscorwks_ext.HostHandleResult needs {
+    port_guest_mem.GuestMemSys,
+    port_wave_abi.WaveHostSys,
+} {
+    if !wdn_shadow_valid_name(name) {
+        return win32_mscorwks_ext.HostHandleResult { win32_err: WDN_ERR_INVALID_NAME, handle: 0u64 }
+    }
+    let .Some((_, _, extra)) = wdn_shared_get_extra(WDN_KIND_SHADOW_DIR, parent_h) else {
+        return win32_mscorwks_ext.HostHandleResult { win32_err: WDN_ERR_INVALID_HANDLE, handle: 0u64 }
+    }
+    let .Some((root, dir)) = wdn_shadow_unpack(extra.view_of()) else {
+        return win32_mscorwks_ext.HostHandleResult { win32_err: WDN_ERR_INVALID_HANDLE, handle: 0u64 }
+    }
+    wdn_shadow_dir_open(wdn_join_win(dir, name), root)
+}
+
+priv fn wdn_shadow_dir_entries(
+    dir_h: u64,
+    budget: u64,
+) -> win32_mscorwks_ext.HostEntriesResult needs {
+    port_guest_mem.GuestMemSys,
+    port_wave_abi.WaveHostSys,
+} {
+    let .Some((_, _, extra)) = wdn_shared_get_extra(WDN_KIND_SHADOW_DIR, dir_h) else {
+        return win32_mscorwks_ext.HostEntriesResult { win32_err: WDN_ERR_INVALID_HANDLE, entries: [], remaining_budget: budget }
+    }
+    let .Some((root, dir)) = wdn_shadow_unpack(extra.view_of()) else {
+        return win32_mscorwks_ext.HostEntriesResult { win32_err: WDN_ERR_INVALID_HANDLE, entries: [], remaining_budget: budget }
+    }
+    if !wdn_shadow_confined(dir, root) {
+        return win32_mscorwks_ext.HostEntriesResult { win32_err: WDN_ERR_ACCESS_DENIED, entries: [], remaining_budget: budget }
+    }
+    let all = wdn_find_entries(dir)
+    let rem = budget
+    let out: Vec<str> = []
+    for i in 0u64..all.len() {
+        if rem == 0u64 {
+            return win32_mscorwks_ext.HostEntriesResult { win32_err: WDN_ERR_MORE_DATA, entries: [], remaining_budget: 0u64 }
+        }
+        out.push(all[i].0.clone())
+        rem -= 1u64
+    }
+    win32_mscorwks_ext.HostEntriesResult { win32_err: 0u32, entries: move out, remaining_budget: rem }
+}
+
+priv fn wdn_shadow_dir_pin_child(
+    dir_h: u64,
+    name: str,
+) -> win32_mscorwks_ext.HostHandleResult needs {
+    port_guest_mem.GuestMemSys,
+    port_wave_abi.WaveHostSys,
+} {
+    if !wdn_shadow_valid_name(name) {
+        return win32_mscorwks_ext.HostHandleResult { win32_err: WDN_ERR_INVALID_NAME, handle: 0u64 }
+    }
+    let .Some((_, _, extra)) = wdn_shared_get_extra(WDN_KIND_SHADOW_DIR, dir_h) else {
+        return win32_mscorwks_ext.HostHandleResult { win32_err: WDN_ERR_INVALID_HANDLE, handle: 0u64 }
+    }
+    let .Some((root, dir)) = wdn_shadow_unpack(extra.view_of()) else {
+        return win32_mscorwks_ext.HostHandleResult { win32_err: WDN_ERR_INVALID_HANDLE, handle: 0u64 }
+    }
+    let full = wdn_join_win(dir, name)
+    if !wdn_shadow_confined(full, root) {
+        return win32_mscorwks_ext.HostHandleResult { win32_err: WDN_ERR_ACCESS_DENIED, handle: 0u64 }
+    }
+    let .Some(pre) = wdn_file_attrs(full) else {
+        return win32_mscorwks_ext.HostHandleResult { win32_err: win32_abi_core.ERROR_NOT_SUPPORTED, handle: 0u64 }
+    }
+    if pre == std.u32.MAX {
+        return win32_mscorwks_ext.HostHandleResult { win32_err: win32_abi_core.ERROR_FILE_NOT_FOUND, handle: 0u64 }
+    }
+    if (pre & (WDN_FILE_ATTR_REPARSE | WDN_FILE_ATTR_DIR)) != 0u32 {
+        return win32_mscorwks_ext.HostHandleResult { win32_err: WDN_ERR_ACCESS_DENIED, handle: 0u64 }
+    }
+    let fh = match wdn_file_open(
+        full, WDN_GENERIC_READ, WDN_FILE_SHARE_RW_DEL, WDN_OPEN_EXISTING, WDN_FILE_ATTR_NORMAL | WDN_FILE_FLAG_OPEN_REPARSE,
+    ) {
+        .Ok(h) => h
+        .Err(e) => return win32_mscorwks_ext.HostHandleResult { win32_err: e, handle: 0u64 }
+    }
+    let packed = wdn_shadow_pack(root, full)
+    if packed.len() > 4096u64 {
+        wdn_file_close(fh)
+        return win32_mscorwks_ext.HostHandleResult { win32_err: WDN_ERR_INVALID_NAME, handle: 0u64 }
+    }
+    let .Some(id) = wdn_shadow_next_id() else {
+        wdn_file_close(fh)
+        return win32_mscorwks_ext.HostHandleResult { win32_err: win32_abi_core.ERROR_NOT_ENOUGH_MEMORY, handle: 0u64 }
+    }
+    if !wdn_shared_reg_extra(WDN_KIND_SHADOW_PIN, id, fh, 0u64, packed.view_of()) {
+        wdn_file_close(fh)
+        return win32_mscorwks_ext.HostHandleResult { win32_err: win32_abi_core.ERROR_NOT_ENOUGH_MEMORY, handle: 0u64 }
+    }
+    win32_mscorwks_ext.HostHandleResult { win32_err: 0u32, handle: id }
+}
+
+priv fn wdn_shadow_pin_read_all(
+    pin_h: u64,
+    max_bytes: u64,
+) -> win32_mscorwks_ext.HostBytesResult needs {
+    port_guest_mem.GuestMemSys,
+    port_wave_abi.WaveHostSys,
+} {
+    let .Some((fh, _)) = wdn_shared_lookup(WDN_KIND_SHADOW_PIN, pin_h) else {
+        return win32_mscorwks_ext.HostBytesResult { win32_err: WDN_ERR_INVALID_HANDLE, bytes: [] }
+    }
+    let sz = match wdn_file_size(fh) {
+        .Ok(n) => n
+        .Err(e) => return win32_mscorwks_ext.HostBytesResult { win32_err: e, bytes: [] }
+    }
+    if sz > max_bytes {
+        return win32_mscorwks_ext.HostBytesResult { win32_err: win32_abi_core.ERROR_NOT_ENOUGH_MEMORY, bytes: [] }
+    }
+    match wdn_file_read_at_vec(fh, 0u64, sz) {
+        .Ok(b) => win32_mscorwks_ext.HostBytesResult { win32_err: 0u32, bytes: move b }
+        .Err(e) => win32_mscorwks_ext.HostBytesResult { win32_err: e, bytes: [] }
+    }
+}
+
+priv fn wdn_shadow_pin_take(pin_h: u64) -> Option<(u64, str, str)> needs {
+    port_guest_mem.GuestMemSys,
+    port_wave_abi.WaveHostSys,
+} {
+    let (fh, _, extra) = wdn_shared_get_extra(WDN_KIND_SHADOW_PIN, pin_h)?
+    let _ = wdn_shared_remove(WDN_KIND_SHADOW_PIN, pin_h)
+    let (root, wp) = wdn_shadow_unpack(extra.view_of())?
+    .Some((fh, move root, move wp))
+}
+
+priv fn wdn_shadow_pin_close(pin_h: u64) needs {
+    port_guest_mem.GuestMemSys,
+    port_wave_abi.WaveHostSys,
+} {
+    if wdn_shared_remove(WDN_KIND_SHADOW_PIN, pin_h) is .Some((fh, _)) {
+        wdn_file_close(fh)
+    }
+}
+
+priv fn wdn_shadow_dir_close(dir_h: u64) needs {
+    port_guest_mem.GuestMemSys,
+    port_wave_abi.WaveHostSys,
+} {
+    let _ = wdn_shared_remove(WDN_KIND_SHADOW_DIR, dir_h)
+}
+
+priv fn wdn_shadow_dir_retire_pair(
+    parent_h: u64,
+    child_h: u64,
+    payload_h: u64,
+    metadata_h: u64,
+) -> u32 needs { port_guest_mem.GuestMemSys, port_wave_abi.WaveHostSys } {
+    // Always consume child_dir, payload_pin, and metadata_pin regardless of outcome.
+    let pay = wdn_shadow_pin_take(payload_h)
+    let meta = wdn_shadow_pin_take(metadata_h)
+    let child_info = wdn_shared_get_extra(WDN_KIND_SHADOW_DIR, child_h)
+    let _ = wdn_shared_remove(WDN_KIND_SHADOW_DIR, child_h)
+    if pay is .Some((fh, _, _)) { wdn_file_close(fh) }
+    if meta is .Some((fh, _, _)) { wdn_file_close(fh) }
+    let .Some((_, _, pextra)) = wdn_shared_get_extra(WDN_KIND_SHADOW_DIR, parent_h) else {
+        return WDN_ERR_INVALID_HANDLE
+    }
+    let .Some((proot, _)) = wdn_shadow_unpack(pextra.view_of()) else { return WDN_ERR_INVALID_HANDLE }
+    let .Some((_, _, cextra)) = child_info else { return WDN_ERR_INVALID_HANDLE }
+    let .Some((croot, cdir)) = wdn_shadow_unpack(cextra.view_of()) else { return WDN_ERR_INVALID_HANDLE }
+    if croot != proot || !wdn_shadow_confined(cdir, proot) { return WDN_ERR_ACCESS_DENIED }
+    let first_err: u32 = 0u32
+    if pay is .Some((_, _, pwp)) {
+        if wdn_shadow_confined(pwp, proot) {
+            let e = wdn_vfs_delete_or_rmdir(4u64, pwp)
+            if e != 0u32 && first_err == 0u32 { first_err = e }
+        }
+    }
+    if meta is .Some((_, _, mwp)) {
+        if wdn_shadow_confined(mwp, proot) {
+            let e = wdn_vfs_delete_or_rmdir(4u64, mwp)
+            if e != 0u32 && first_err == 0u32 { first_err = e }
+        }
+    }
+    let re = wdn_vfs_delete_or_rmdir(2u64, cdir)
+    if re != 0u32 && re != WDN_ERR_DIR_NOT_EMPTY && first_err == 0u32 { first_err = re }
+    first_err
+}
+
+priv fn wdn_shadow_dir_prune_empty(dir_h: u64) -> u32 needs {
+    port_guest_mem.GuestMemSys,
+    port_wave_abi.WaveHostSys,
+} {
+    let .Some((_, _, extra)) = wdn_shared_get_extra(WDN_KIND_SHADOW_DIR, dir_h) else {
+        return WDN_ERR_INVALID_HANDLE
+    }
+    let .Some((root, dir)) = wdn_shadow_unpack(extra.view_of()) else { return WDN_ERR_INVALID_HANDLE }
+    if !wdn_shadow_confined(dir, root) { return WDN_ERR_ACCESS_DENIED }
+    if !wdn_find_entries(dir).is_empty() { return WDN_ERR_DIR_NOT_EMPTY }
+    wdn_vfs_delete_or_rmdir(2u64, dir)
+}

@@ -1,0 +1,347 @@
+// SPDX-License-Identifier: MIT OR Apache-2.0
+/// Flat little-endian wire codec, `WAVE_OP_ICU_OP` (`0x1801`) call wrapper with
+/// per-thread spill retry (no double-execution of stateful ICU calls), and
+/// slab-handle control helpers for `win32_shard_dotnet`.
+namespace win32_shard_dotnet
+
+priv const WDN_ICU_U_UNSUPPORTED: i32 = 16i32
+priv const WDN_ICU_OP_HAS_SYMBOL: u64 = 0u64
+priv const WDN_ICU_OP_CLOSE_HANDLE: u64 = 1u64
+priv const WDN_ICU_OP_TAKE_SPILL: u64 = 2u64
+priv const WDN_ICU_OP_SLAB_ALIAS: u64 = 3u64
+priv const WDN_ICU_OP_SLAB_PROBE: u64 = 4u64
+priv const WDN_ICU_OP_USET_FROM_BOUNDS: u64 = 5u64
+priv const WDN_ICU_OP_USET_DUMP: u64 = 6u64
+priv const WDN_ICU_OP_MSG_TO_PATTERN: u64 = 7u64
+priv const WDN_ICU_OP_SLAB_SET_OWNED: u64 = 8u64
+
+// Shared-handle kind reserved for revoked borrowed USet handles (`0x5620..=0x56FF`).
+priv const WDN_KIND_USET_DEAD: u64 = 0x5624u64
+
+priv fn wicu_i32(v: i32) -> u64 { v.cast_unsigned().to_u64() }
+priv fn wicu_u32(v: u32) -> u64 { v.to_u64() }
+priv fn wicu_bool(v: bool) -> u64 { if v { 1u64 } else { 0u64 } }
+
+priv fn wicu_push_str(mut b: std.bytes.Bytes, s: str) {
+    b.push_u32_le(s.len().to_u32())
+    b.push_str(s)
+}
+
+priv fn wicu_push_lp8(mut b: std.bytes.Bytes, data: [u8]) {
+    b.push_u32_le(data.len().to_u32())
+    b.push_bytes(data)
+}
+
+priv fn wicu_push_opt8(mut b: std.bytes.Bytes, has: bool, data: [u8]) {
+    if !has {
+        b.push_byte(0u8)
+        return
+    }
+    b.push_byte(1u8)
+    wicu_push_lp8(mut b, data)
+}
+
+priv fn wicu_push_lp16(mut b: std.bytes.Bytes, data: [u16]) {
+    b.push_u32_le(data.len().to_u32())
+    for i in 0u64..data.len() { b.push_u16_le(data[i]) }
+}
+
+priv fn wicu_push_opt16(mut b: std.bytes.Bytes, has: bool, data: [u16]) {
+    if !has {
+        b.push_byte(0u8)
+        return
+    }
+    b.push_byte(1u8)
+    wicu_push_lp16(mut b, data)
+}
+
+priv fn wicu_push_lp32(mut b: std.bytes.Bytes, data: [i32]) {
+    b.push_u32_le(data.len().to_u32())
+    for i in 0u64..data.len() { b.push_u32_le(data[i].cast_unsigned()) }
+}
+
+priv fn wicu_push_vec8(mut b: std.bytes.Bytes, items: Vec<Vec<u8>>) {
+    b.push_u32_le(items.len().to_u32())
+    for i in 0u64..items.len() { wicu_push_lp8(mut b, items[i].view_of()) }
+}
+
+priv fn wicu_push_vec16(mut b: std.bytes.Bytes, items: Vec<Vec<u16>>) {
+    b.push_u32_le(items.len().to_u32())
+    for i in 0u64..items.len() { wicu_push_lp16(mut b, items[i].view_of()) }
+}
+
+priv fn wicu_push_set(mut b: std.bytes.Bytes, bounds: [i32], strings: Vec<Vec<u16>>) {
+    wicu_push_lp32(mut b, bounds)
+    wicu_push_vec16(mut b, strings)
+}
+
+priv fn wicu_rd_u32(buf: [u8], mut off: u64) -> Option<u32> {
+    if off > buf.len() || buf.len() - off < 4u64 { return .None }
+    let v = std.bytes.load_u32_le(buf, off)
+    off += 4u64
+    .Some(v)
+}
+
+priv fn wicu_rd_lp8(buf: [u8], mut off: u64) -> Option<Vec<u8>> {
+    let n = wicu_rd_u32(buf, mut off)?.to_u64()
+    if n > buf.len() - off { return .None }
+    let out: Vec<u8> = Vec.with_capacity(n)
+    for i in 0u64..n { out.push(buf[off + i]) }
+    off += n
+    .Some(move out)
+}
+
+priv fn wicu_rd_lp16(buf: [u8], mut off: u64) -> Option<Vec<u16>> {
+    let n = wicu_rd_u32(buf, mut off)?.to_u64()
+    if n > (buf.len() - off) / 2u64 { return .None }
+    let out: Vec<u16> = Vec.with_capacity(n)
+    for i in 0u64..n {
+        let lo = buf[off + i * 2u64].to_u16()
+        let hi = buf[off + i * 2u64 + 1u64].to_u16()
+        out.push(lo | (hi << 8u16))
+    }
+    off += n * 2u64
+    .Some(move out)
+}
+
+priv fn wicu_bytes_to_u16s(buf: [u8]) -> Vec<u16> {
+    let n = buf.len() / 2u64
+    let out: Vec<u16> = Vec.with_capacity(n)
+    for i in 0u64..n {
+        let lo = buf[i * 2u64].to_u16()
+        let hi = buf[i * 2u64 + 1u64].to_u16()
+        out.push(lo | (hi << 8u16))
+    }
+    move out
+}
+
+priv fn wicu_bytes_to_i32s(buf: [u8]) -> Vec<i32> {
+    let n = buf.len() / 4u64
+    let out: Vec<i32> = Vec.with_capacity(n)
+    for i in 0u64..n { out.push(std.bytes.load_u32_le(buf, i * 4u64).cast_signed()) }
+    move out
+}
+
+priv fn wicu_rd_set(buf: [u8]) -> (Vec<i32>, Vec<Vec<u16>>) {
+    let bounds: Vec<i32> = []
+    let strings: Vec<Vec<u16>> = []
+    if buf.is_empty() { return (move bounds, move strings) }
+    let off: u64 = 0u64
+    let .Some(nb_u) = wicu_rd_u32(buf, mut off) else { return (move bounds, move strings) }
+    let nb = nb_u.to_u64()
+    if nb > (buf.len() - off) / 4u64 { return (move bounds, move strings) }
+    for _i in 0u64..nb {
+        if wicu_rd_u32(buf, mut off) is .Some(v) { bounds.push(v.cast_signed()) }
+    }
+    let .Some(ns_u) = wicu_rd_u32(buf, mut off) else { return (move bounds, move strings) }
+    for _i in 0u64..ns_u.to_u64() {
+        let .Some(s) = wicu_rd_lp16(buf, mut off) else { break }
+        strings.push(move s)
+    }
+    (move bounds, move strings)
+}
+
+/// Invoke `WAVE_OP_ICU_OP` (`0x1801`) without an output payload buffer.
+priv fn wicu_call0(
+    subop: u64,
+    a0: u64,
+    a1: u64,
+    a2: u64,
+    a3: u64,
+    a4: u64,
+    a5: u64,
+    in_buf: [u8],
+) -> Option<port_wave_abi.WaveHostRep> needs {
+    port_guest_mem.GuestMemSys,
+    port_wave_abi.WaveHostSys,
+} {
+    let req = port_wave_abi.WaveHostReq.for_op(port_wave_abi.WAVE_OP_ICU_OP)
+    req.subop = subop
+    req.a0 = a0
+    req.a1 = a1
+    req.a2 = a2
+    req.a3 = a3
+    req.a4 = a4
+    req.a5 = a5
+    let rep = port_wave_abi.WaveHostRep.zero()
+    let empty: [u8; 0] = []
+    let rc = port_wave_abi.host_call_bufs(mut req, mut rep, in_buf, mut empty)
+    if rc == port_wave_abi.WAVE_HOST_OK { .Some(move rep) } else { .None }
+}
+
+/// Invoke `WAVE_OP_ICU_OP` (`0x1801`) with an output buffer and `TAKE_SPILL`
+/// retry when the encoded reply exceeds `init_cap`.
+priv fn wicu_call(
+    subop: u64,
+    a0: u64,
+    a1: u64,
+    a2: u64,
+    a3: u64,
+    a4: u64,
+    a5: u64,
+    in_buf: [u8],
+    init_cap: u64,
+) -> Option<(port_wave_abi.WaveHostRep, Vec<u8>)> needs {
+    port_guest_mem.GuestMemSys,
+    port_wave_abi.WaveHostSys,
+} {
+    let cap = if init_cap == 0u64 { 128u64 } else { init_cap }
+    let out = Vec.zeroed_u8(cap)
+    let req = port_wave_abi.WaveHostReq.for_op(port_wave_abi.WAVE_OP_ICU_OP)
+    req.subop = subop
+    req.a0 = a0
+    req.a1 = a1
+    req.a2 = a2
+    req.a3 = a3
+    req.a4 = a4
+    req.a5 = a5
+    let rep = port_wave_abi.WaveHostRep.zero()
+    let rc = port_wave_abi.host_call_bufs(mut req, mut rep, in_buf, mut out.view_of_mut())
+    if rc == port_wave_abi.WAVE_HOST_OK {
+        let n = rep.out_len.to_u64()
+        if n <= out.len() { return .Some((move rep, out.slice(0u64, n))) }
+        return .None
+    }
+    if rc != port_wave_abi.WAVE_HOST_BUFFER_TOO_SMALL || rep.out_len == 0u32 || rep.r3 == 0u64 {
+        return .None
+    }
+    let need = rep.out_len.to_u64()
+    let seq = rep.r3
+    let out2 = Vec.zeroed_u8(need)
+    let req2 = port_wave_abi.WaveHostReq.for_op(port_wave_abi.WAVE_OP_ICU_OP)
+    req2.subop = WDN_ICU_OP_TAKE_SPILL
+    req2.a0 = seq
+    let rep2 = port_wave_abi.WaveHostRep.zero()
+    let empty: [u8; 0] = []
+    if port_wave_abi.host_call_bufs(mut req2, mut rep2, empty, mut out2.view_of_mut()) != port_wave_abi.WAVE_HOST_OK {
+        return .None
+    }
+    let n2 = rep2.out_len.to_u64()
+    if n2 <= out2.len() { .Some((move rep2, out2.slice(0u64, n2))) } else { .None }
+}
+
+priv fn wicu_sym_buf(op: str) -> Vec<u8> {
+    let b = std.bytes.Bytes.with_capacity(4u64 + op.len())
+    wicu_push_str(mut b, op)
+    std.bytes.Bytes.into_vec(move b)
+}
+
+priv fn wicu_has_symbol(name: str) -> bool needs {
+    port_guest_mem.GuestMemSys,
+    port_wave_abi.WaveHostSys,
+} {
+    let raw = std.bytes.of_str(name)
+    if wicu_call0(WDN_ICU_OP_HAS_SYMBOL, 0u64, 0u64, 0u64, 0u64, 0u64, 0u64, raw.view_of()) is .Some(rep) {
+        rep.r0 != 0u64
+    } else {
+        false
+    }
+}
+
+priv fn wicu_slab_close(kind: u32, native: u64) needs {
+    port_guest_mem.GuestMemSys,
+    port_wave_abi.WaveHostSys,
+} {
+    if native == 0u64 { return }
+    let empty: [u8; 0] = []
+    let _ = wicu_call0(WDN_ICU_OP_CLOSE_HANDLE, kind.to_u64(), native, 0u64, 0u64, 0u64, 0u64, empty)
+}
+
+priv fn wicu_slab_alias(guest_h: u64, slab_h: u64) needs {
+    port_guest_mem.GuestMemSys,
+    port_wave_abi.WaveHostSys,
+} {
+    if guest_h == 0u64 { return }
+    let empty: [u8; 0] = []
+    let _ = wicu_call0(WDN_ICU_OP_SLAB_ALIAS, guest_h, slab_h, 0u64, 0u64, 0u64, 0u64, empty)
+}
+
+priv fn wicu_slab_set_owned(slab_h: u64, owned: bool) needs {
+    port_guest_mem.GuestMemSys,
+    port_wave_abi.WaveHostSys,
+} {
+    if slab_h == 0u64 { return }
+    let empty: [u8; 0] = []
+    let _ = wicu_call0(WDN_ICU_OP_SLAB_SET_OWNED, slab_h, wicu_bool(owned), 0u64, 0u64, 0u64, 0u64, empty)
+}
+
+priv fn wicu_ver(rep: port_wave_abi.WaveHostRep) -> win32_icu_core.HostVer {
+    let w = rep.r0
+    win32_icu_core.HostVer {
+        available: true
+        status: rep.ntstatus
+        v0: (w & 0xFFu64).to_u8()
+        v1: ((w >> 8u32) & 0xFFu64).to_u8()
+        v2: ((w >> 16u32) & 0xFFu64).to_u8()
+        v3: ((w >> 24u32) & 0xFFu64).to_u8()
+    }
+}
+
+priv fn wicu_bytes_found(
+    res: Option<(port_wave_abi.WaveHostRep, Vec<u8>)>,
+) -> win32_icu_core.HostBytes {
+    let .Some((rep, data)) = res else { return win32_icu_core.HostBytes.unavail() }
+    let found = rep.r0 != 0u64
+    let len = if rep.r1 != 0u64 { wdn_i32_lo(rep.r1) } else if found { data.len().to_i32() } else { 0i32 }
+    win32_icu_core.HostBytes { available: true, found, status: rep.ntstatus, len, data: move data }
+}
+
+priv fn wicu_bytes_fmt(
+    res: Option<(port_wave_abi.WaveHostRep, Vec<u8>)>,
+) -> win32_icu_core.HostBytes {
+    let .Some((rep, data)) = res else { return win32_icu_core.HostBytes.unavail() }
+    win32_icu_core.HostBytes { available: true, found: true, status: rep.ntstatus, len: wdn_i32_lo(rep.r0), data: move data }
+}
+
+priv fn wicu_u16_fmt(
+    res: Option<(port_wave_abi.WaveHostRep, Vec<u8>)>,
+) -> win32_icu_core.HostU16s {
+    let .Some((rep, raw)) = res else { return win32_icu_core.HostU16s.unavail() }
+    let data = wicu_bytes_to_u16s(raw.view_of())
+    win32_icu_core.HostU16s { available: true, found: true, status: rep.ntstatus, len: wdn_i32_lo(rep.r0), data: move data }
+}
+
+priv fn wicu_u16_found(
+    res: Option<(port_wave_abi.WaveHostRep, Vec<u8>)>,
+) -> win32_icu_core.HostU16s {
+    let .Some((rep, raw)) = res else { return win32_icu_core.HostU16s.unavail() }
+    let data = wicu_bytes_to_u16s(raw.view_of())
+    win32_icu_core.HostU16s { available: true, found: rep.r0 != 0u64, status: rep.ntstatus, len: wdn_i32_lo(rep.r1), data: move data }
+}
+
+priv fn wicu_i32_fmt(
+    res: Option<(port_wave_abi.WaveHostRep, Vec<u8>)>,
+) -> win32_icu_core.HostI32s {
+    let .Some((rep, raw)) = res else { return win32_icu_core.HostI32s.unavail() }
+    let data = wicu_bytes_to_i32s(raw.view_of())
+    win32_icu_core.HostI32s { available: true, found: true, status: rep.ntstatus, len: wdn_i32_lo(rep.r0), data: move data }
+}
+
+priv fn wicu_fmt_res(
+    res: Option<(port_wave_abi.WaveHostRep, Vec<u8>)>,
+) -> win32_icu_core.HostFmtResult {
+    let .Some((rep, raw)) = res else { return win32_icu_core.HostFmtResult.unavail() }
+    let data = wicu_bytes_to_u16s(raw.view_of())
+    win32_icu_core.HostFmtResult {
+        available: true
+        status: rep.ntstatus
+        len: wdn_i32_lo(rep.r0)
+        data: move data
+        begin_index: wdn_i32_lo(rep.r1)
+        end_index: wdn_i32_lo(rep.r1 >> 32u32)
+    }
+}
+
+priv fn wicu_set_res(
+    res: Option<(port_wave_abi.WaveHostRep, Vec<u8>)>,
+) -> win32_icu_core.HostSetData {
+    let .Some((rep, raw)) = res else { return win32_icu_core.HostSetData.unavail() }
+    let (bounds, strings) = wicu_rd_set(raw.view_of())
+    win32_icu_core.HostSetData {
+        available: true
+        found: rep.r0 != 0u64
+        status: rep.ntstatus
+        bounds: move bounds
+        strings: move strings
+    }
+}

@@ -1,0 +1,563 @@
+// SPDX-License-Identifier: MIT OR Apache-2.0
+/// `IcuBHost` (`0x57`) native `libicucore` + callback trampoline helpers
+/// (`WAVE_OP_ICU_OP` subops `200..=211`) and cross-slice `0x56 <-> 0x57`
+/// handle-sharing helpers (with `provide` strictly outside `sh.with`).
+namespace win32_shard_dotnet
+
+// ---------------------------------------------------------------------------
+// 1. Cross-slice `IcuCoreHost` (`0x56`) handle helpers
+// ---------------------------------------------------------------------------
+
+priv fn wicu_shared_lookup(
+    sh: std.sync.Shared<port_wave_abi.ShardPkgTable>,
+    kind: u32,
+    guest_handle: u64,
+) -> win32_icu_core.HostSharedHandle needs {
+    port_guest_mem.GuestMemSys,
+    port_wave_abi.WaveHostSys,
+} {
+    if guest_handle == 0u64 { return win32_icu_core.HostSharedHandle {} }
+    let local = sh.with { tbl =>
+        match tbl.claim<Vec<win32_icu_b.IcuBState>>(SLOT_ICU_B, 0u64) {
+            .Claimed { lease, value } => {
+                let res = if value.is_empty() {
+                    win32_icu_core.HostSharedHandle {}
+                } else if kind == win32_icu_core.HK_ENUM && win32_icu_b.has_enum(value[0], guest_handle) {
+                    win32_icu_core.HostSharedHandle { found: true, owned: true, native: guest_handle }
+                } else if kind == win32_icu_core.HK_CALENDAR && win32_icu_b.valid_calendar(value[0], guest_handle) {
+                    win32_icu_core.HostSharedHandle {
+                        found: true
+                        owned: win32_icu_b.owned_calendar(value[0], guest_handle)
+                        native: guest_handle
+                    }
+                } else if kind == win32_icu_core.HK_DATE && win32_icu_b.valid_date(value[0], guest_handle) {
+                    win32_icu_core.HostSharedHandle { found: true, owned: true, native: guest_handle }
+                } else if kind == win32_icu_core.HK_NUMBER && win32_icu_b.valid_number(value[0], guest_handle) {
+                    win32_icu_core.HostSharedHandle {
+                        found: true
+                        owned: win32_icu_b.owned_number(value[0], guest_handle)
+                        native: guest_handle
+                    }
+                } else if kind == win32_icu_core.HK_COLLATOR && win32_icu_b.is_valid_collator(value[0], guest_handle) {
+                    win32_icu_core.HostSharedHandle { found: true, owned: true, native: guest_handle }
+                } else {
+                    win32_icu_core.HostSharedHandle {}
+                }
+                tbl.release<Vec<win32_icu_b.IcuBState>>(SLOT_ICU_B, move lease, move value)
+                res
+            }
+            .Reentrant | .Contended | .Invalid => win32_icu_core.HostSharedHandle {}
+        }
+    }
+    if local.found { return local }
+    if wdn_shared_lookup(WDN_KIND_ICU_BASE + kind.to_u64(), guest_handle) is .Some((native, flags)) {
+        return win32_icu_core.HostSharedHandle { found: true, owned: (flags & 1u64) != 0u64, native }
+    }
+    win32_icu_core.HostSharedHandle {}
+}
+
+priv fn wicu_shared_close(
+    sh: std.sync.Shared<port_wave_abi.ShardPkgTable>,
+    kind: u32,
+    guest_handle: u64,
+) -> bool needs { port_guest_mem.GuestMemSys, port_wave_abi.WaveHostSys } {
+    if guest_handle == 0u64 { return false }
+    let removed = wdn_shared_remove(WDN_KIND_ICU_BASE + kind.to_u64(), guest_handle)
+    let bh = sh.share()
+    if kind == win32_icu_core.HK_BREAK {
+        if removed is .Some((native, flags)) {
+            if (flags & 1u64) != 0u64 && native != 0u64 {
+                wicu_slab_close(win32_icu_core.HK_BREAK, native)
+            }
+            provide { WaveIcuBHost(move bh) } {
+                sh.with { tbl =>
+                    match tbl.claim<Vec<win32_icu_b.IcuBState>>(SLOT_ICU_B, 0u64) {
+                        .Claimed { lease, value } => {
+                            if !value.is_empty() { win32_icu_b.forget_ubrk_pins(mut value[0], guest_handle) }
+                            tbl.release<Vec<win32_icu_b.IcuBState>>(SLOT_ICU_B, move lease, move value)
+                        }
+                        .Reentrant | .Contended | .Invalid => ()
+                    }
+                }
+            }
+            return true
+        }
+        port_wave_abi.shared_table_release(move bh)
+        return false
+    }
+    let closed = provide { WaveIcuBHost(move bh) } {
+        sh.with { tbl =>
+            match tbl.claim<Vec<win32_icu_b.IcuBState>>(SLOT_ICU_B, 0u64) {
+                .Claimed { lease, value } => {
+                    let ok = if value.is_empty() {
+                        false
+                    } else if kind == win32_icu_core.HK_ENUM && win32_icu_b.has_enum(value[0], guest_handle) {
+                        win32_icu_b.close_enum(mut value[0], guest_handle)
+                        true
+                    } else if kind == win32_icu_core.HK_CALENDAR {
+                        win32_icu_b.take_calendar(mut value[0], guest_handle)
+                    } else if kind == win32_icu_core.HK_DATE {
+                        let took = win32_icu_b.take_date(mut value[0], guest_handle)
+                        if took {
+                            win32_icu_b.forget_borrowed_calendars(mut value[0], guest_handle)
+                            win32_icu_b.forget_borrowed_numbers(mut value[0], guest_handle)
+                        }
+                        took
+                    } else if kind == win32_icu_core.HK_NUMBER {
+                        win32_icu_b.take_number(mut value[0], guest_handle)
+                    } else if kind == win32_icu_core.HK_COLLATOR && win32_icu_b.is_valid_collator(value[0], guest_handle) {
+                        win32_icu_b.close_collator(mut value[0], guest_handle)
+                        true
+                    } else if kind == win32_icu_core.HK_CONVERTER {
+                        win32_icu_b.close_converter(mut value[0], guest_handle)
+                        removed.is_some()
+                    } else {
+                        false
+                    }
+                    tbl.release<Vec<win32_icu_b.IcuBState>>(SLOT_ICU_B, move lease, move value)
+                    ok
+                }
+                .Reentrant | .Contended | .Invalid => false
+            }
+        }
+    }
+    if closed && (kind == win32_icu_core.HK_CALENDAR || kind == win32_icu_core.HK_DATE || kind == win32_icu_core.HK_NUMBER) {
+        wicu_slab_close(kind, guest_handle)
+    }
+    closed || removed.is_some()
+}
+
+priv fn wicu_msg_handle_info(
+    sh: std.sync.Shared<port_wave_abi.ShardPkgTable>,
+    handle: u64,
+) -> win32_icu_core.HostMsgHandleInfo needs {
+    port_guest_mem.GuestMemSys,
+    port_wave_abi.WaveHostSys,
+} {
+    let snap_opt: Option<win32_icu_b.MessageSnapshot> = sh.with { tbl =>
+        match tbl.claim<Vec<win32_icu_b.IcuBState>>(SLOT_ICU_B, 0u64) {
+            .Claimed { lease, value } => {
+                let s: Option<win32_icu_b.MessageSnapshot> = if value.is_empty() {
+                    .None
+                } else {
+                    win32_icu_b.message_snapshot(value[0], handle)
+                }
+                tbl.release<Vec<win32_icu_b.IcuBState>>(SLOT_ICU_B, move lease, move value)
+                s
+            }
+            .Reentrant | .Contended | .Invalid => .None
+        }
+    }
+    let .Some(snap) = snap_opt else { return win32_icu_core.HostMsgHandleInfo.not_found() }
+    let has_locale = snap.field_locale_va != 0u64
+    let locale = if has_locale { wdn_read_guest_cstr_bytes(snap.field_locale_va, 256u64) } else { [] }
+    let empty: [u8; 0] = []
+    let pat: Vec<u16> = []
+    let st_err: i32 = 0i32
+    let avail = match wicu_call(WDN_ICU_OP_MSG_TO_PATTERN, handle, 0u64, 0u64, 0u64, 0u64, 0u64, empty, 256u64) {
+        .Some((rep, raw)) => {
+            st_err = rep.ntstatus
+            pat = wicu_bytes_to_u16s(raw.view_of())
+            true
+        }
+        .None => false
+    }
+    win32_icu_core.HostMsgHandleInfo {
+        found: true
+        available: avail
+        native: handle
+        has_zone: snap.has_zone
+        zone: snap.zone
+        has_locale
+        locale: move locale
+        pattern: move pat
+        status: st_err
+    }
+}
+
+// ---------------------------------------------------------------------------
+// 2. `IcuBHost` (`0x57`) native call & callback trampolines (200..=211)
+// ---------------------------------------------------------------------------
+
+priv fn wicub_call(
+    name: str,
+    sig: str,
+    args: [u64; 13],
+    f0: f64,
+    f1: f64,
+) -> win32_icu_b.HostCallResult needs {
+    port_guest_mem.GuestMemSys,
+    port_wave_abi.WaveHostSys,
+} {
+    let b = std.bytes.Bytes.with_capacity(name.len() + sig.len() + 128u64)
+    wicu_push_str(mut b, name)
+    wicu_push_str(mut b, sig)
+    for i in 0u64..13u64 { b.push_u64_le(args[i]) }
+    b.push_u64_le(std.f64.to_bits(f0))
+    b.push_u64_le(std.f64.to_bits(f1))
+    let v = std.bytes.Bytes.into_vec(move b)
+    let .Some(rep) = wicu_call0(200u64, 0u64, 0u64, 0u64, 0u64, 0u64, 0u64, v.view_of()) else {
+        return win32_icu_b.HostCallResult.unavailable()
+    }
+    win32_icu_b.HostCallResult { ok: true, ret: rep.r0, ret_f64_bits: rep.r1 }
+}
+
+priv fn wicub_status(res: Option<port_wave_abi.WaveHostRep>) -> win32_icu_b.HostStatus {
+    match res {
+        .Some(rep) => win32_icu_b.HostStatus.done(rep.ntstatus)
+        .None => win32_icu_b.HostStatus.unavailable()
+    }
+}
+
+priv fn wicub_strcoll_iter(
+    coll: u64,
+    src_va: u64,
+    src_cbs: [u64; 7],
+    dst_va: u64,
+    dst_cbs: [u64; 7],
+    inc: i32,
+) -> win32_icu_b.HostI32 needs { port_guest_mem.GuestMemSys, port_wave_abi.WaveHostSys } {
+    let b = std.bytes.Bytes.with_capacity(112u64)
+    for i in 0u64..7u64 { b.push_u64_le(src_cbs[i]) }
+    for i in 0u64..7u64 { b.push_u64_le(dst_cbs[i]) }
+    let v = std.bytes.Bytes.into_vec(move b)
+    let .Some(rep) = wicu_call0(204u64, coll, src_va, dst_va, wicu_i32(inc), 0u64, 0u64, v.view_of()) else {
+        return win32_icu_b.HostI32.unavailable()
+    }
+    win32_icu_b.HostI32.ok(wdn_i32_lo(rep.r0), rep.ntstatus)
+}
+
+priv fn wicub_next_sort_key_part(
+    coll: u64,
+    src_va: u64,
+    src_cbs: [u64; 7],
+    state_va: u64,
+    dst_va: u64,
+    count: i32,
+    inc: i32,
+) -> win32_icu_b.HostI32 needs { port_guest_mem.GuestMemSys, port_wave_abi.WaveHostSys } {
+    let b = std.bytes.Bytes.with_capacity(56u64)
+    for i in 0u64..7u64 { b.push_u64_le(src_cbs[i]) }
+    let v = std.bytes.Bytes.into_vec(move b)
+    let .Some(rep) = wicu_call0(205u64, coll, src_va, state_va, dst_va, wicu_i32(count), wicu_i32(inc), v.view_of()) else {
+        return win32_icu_b.HostI32.unavailable()
+    }
+    win32_icu_b.HostI32.ok(wdn_i32_lo(rep.r0), rep.ntstatus)
+}
+
+priv fn wicub_utrans_replaceable(
+    inc_mode: bool,
+    trans: u64,
+    rep_va: u64,
+    cbs: [u64; 6],
+    start: i32,
+    lim_va: u64,
+    inc: i32,
+) -> win32_icu_b.HostStatus needs { port_guest_mem.GuestMemSys, port_wave_abi.WaveHostSys } {
+    let b = std.bytes.Bytes.with_capacity(48u64)
+    for i in 0u64..6u64 { b.push_u64_le(cbs[i]) }
+    let v = std.bytes.Bytes.into_vec(move b)
+    wicub_status(wicu_call0(206u64, wicu_bool(inc_mode), trans, rep_va, wicu_i32(start), lim_va, wicu_i32(inc), v.view_of()))
+}
+
+priv fn wicub_ucnv_get_cb(is_from: bool, cnv: u64) -> win32_icu_b.HostCallback needs {
+    port_guest_mem.GuestMemSys,
+    port_wave_abi.WaveHostSys,
+} {
+    let empty: [u8; 0] = []
+    let .Some(rep) = wicu_call0(207u64, wicu_bool(is_from), cnv, 0u64, 0u64, 0u64, 0u64, empty) else {
+        return win32_icu_b.HostCallback.default()
+    }
+    win32_icu_b.HostCallback {
+        available: true
+        is_bridge: (rep.r0 & 1u64) != 0u64
+        is_default: (rep.r0 & 2u64) != 0u64
+        address: rep.r1
+        context: rep.r2
+    }
+}
+
+// ---------------------------------------------------------------------------
+// 3. `IcuBHost` (`0x57`) cross-slice `ubrk` & `uset` helpers
+// ---------------------------------------------------------------------------
+
+priv fn wicub_ubrk_lookup(
+    sh: std.sync.Shared<port_wave_abi.ShardPkgTable>,
+    handle: u64,
+) -> win32_icu_b.HostBreakInfo needs {
+    port_guest_mem.GuestMemSys,
+    port_wave_abi.WaveHostSys,
+} {
+    if handle == 0u64 { return win32_icu_b.HostBreakInfo.default() }
+    let local = sh.with { tbl =>
+        match tbl.claim<Vec<win32_icu_core.IcuCoreState>>(SLOT_ICU_CORE, 0u64) {
+            .Claimed { lease, value } => {
+                let res = if value.is_empty() {
+                    win32_icu_b.HostBreakInfo.default()
+                } else {
+                    let info = win32_icu_core.lookup_local_handle(value[0], win32_icu_core.HK_BREAK, handle)
+                    if info.found {
+                        win32_icu_b.HostBreakInfo { kind: 1u8, native_ptr: info.native, adopted: !info.owned }
+                    } else {
+                        win32_icu_b.HostBreakInfo.default()
+                    }
+                }
+                tbl.release<Vec<win32_icu_core.IcuCoreState>>(SLOT_ICU_CORE, move lease, move value)
+                res
+            }
+            .Reentrant | .Contended | .Invalid => win32_icu_b.HostBreakInfo.default()
+        }
+    }
+    if local.kind != 0u8 { return local }
+    if wdn_shared_lookup(WDN_KIND_ICU_BASE + win32_icu_core.HK_BREAK.to_u64(), handle) is .Some((native, flags)) {
+        return win32_icu_b.HostBreakInfo { kind: 1u8, native_ptr: native, adopted: (flags & 1u64) == 0u64 }
+    }
+    win32_icu_b.HostBreakInfo.default()
+}
+
+priv fn wicub_uset_to_temp_native(
+    sh: std.sync.Shared<port_wave_abi.ShardPkgTable>,
+    handle: u64,
+) -> win32_icu_b.HostU64 needs { port_guest_mem.GuestMemSys, port_wave_abi.WaveHostSys } {
+    if handle == 0u64 || wdn_shared_lookup(WDN_KIND_USET_DEAD, handle).is_some() {
+        return win32_icu_b.HostU64.ok(0u64, 1i32)
+    }
+    let snap_opt: Option<win32_icu_core.USetSnapshot> = sh.with { tbl =>
+        match tbl.claim<Vec<win32_icu_core.IcuCoreState>>(SLOT_ICU_CORE, 0u64) {
+            .Claimed { lease, value } => {
+                let s: Option<win32_icu_core.USetSnapshot> = if value.is_empty() {
+                    .None
+                } else {
+                    win32_icu_core.snapshot_uset_handle(value[0], handle)
+                }
+                tbl.release<Vec<win32_icu_core.IcuCoreState>>(SLOT_ICU_CORE, move lease, move value)
+                s
+            }
+            .Reentrant | .Contended | .Invalid => .None
+        }
+    }
+    let .Some(snap) = snap_opt else { return win32_icu_b.HostU64.ok(0u64, 1i32) }
+    let b = std.bytes.Bytes.new()
+    wicu_push_set(mut b, snap.bounds.view_of(), snap.strings)
+    let v = std.bytes.Bytes.into_vec(move b)
+    let .Some(rep) = wicu_call0(WDN_ICU_OP_USET_FROM_BOUNDS, 0u64, 0u64, 0u64, 0u64, 0u64, 0u64, v.view_of()) else {
+        return win32_icu_b.HostU64.unavailable()
+    }
+    win32_icu_b.HostU64.ok(rep.r0, rep.ntstatus)
+}
+
+priv fn wicub_uset_from_native_replace(
+    sh: std.sync.Shared<port_wave_abi.ShardPkgTable>,
+    handle: u64,
+    native_set: u64,
+) -> win32_icu_b.HostStatus needs { port_guest_mem.GuestMemSys, port_wave_abi.WaveHostSys } {
+    if handle == 0u64 || native_set == 0u64 { return win32_icu_b.HostStatus.done(1i32) }
+    let empty: [u8; 0] = []
+    let .Some((rep, raw)) = wicu_call(WDN_ICU_OP_USET_DUMP, native_set, 0u64, 0u64, 0u64, 0u64, 0u64, empty, 512u64) else {
+        return win32_icu_b.HostStatus.unavailable()
+    }
+    if rep.ntstatus > 0i32 { return win32_icu_b.HostStatus.done(rep.ntstatus) }
+    let (bounds, strings) = wicu_rd_set(raw.view_of())
+    let ca: [u64; 1] = [handle]
+    let _ = wdn_export_r0(sh, WDN_BAND_ICU_B, "icu.dll", "uset_clear", ca)
+    let i: u64 = 0u64
+    while i + 1u64 < bounds.len() {
+        let lo = bounds[i]
+        let hi = bounds[i + 1u64]
+        if lo < hi {
+            let ra: [u64; 3] = [handle, wicu_i32(lo), wicu_i32(hi - 1i32)]
+            let _ = wdn_export_r0(sh, WDN_BAND_ICU_B, "icu.dll", "uset_addRange", ra)
+        }
+        i += 2u64
+    }
+    for j in 0u64..strings.len() {
+        let s = strings[j].view_of()
+        let need = (s.len() + 1u64) * 2u64
+        if wdn_alloc_scratch(need) is .Some(sc) {
+            if wdn_stage_u16z(sc.0, sc.1, s) {
+                let sa: [u64; 3] = [handle, sc.0, s.len()]
+                let _ = wdn_export_r0(sh, WDN_BAND_ICU_B, "icu.dll", "uset_addString", sa)
+            }
+            wdn_free_scratch(sc)
+        }
+    }
+    win32_icu_b.HostStatus.done(0i32)
+}
+
+priv fn wicub_uset_from_native_register(
+    sh: std.sync.Shared<port_wave_abi.ShardPkgTable>,
+    native_set: u64,
+    frozen: bool,
+    borrowed: bool,
+) -> win32_icu_b.HostU64 needs { port_guest_mem.GuestMemSys, port_wave_abi.WaveHostSys } {
+    if native_set == 0u64 { return win32_icu_b.HostU64.ok(0u64, 1i32) }
+    let empty: [u8; 0] = []
+    let .Some((rep, raw)) = wicu_call(WDN_ICU_OP_USET_DUMP, native_set, 0u64, 0u64, 0u64, 0u64, 0u64, empty, 512u64) else {
+        return win32_icu_b.HostU64.unavailable()
+    }
+    if rep.ntstatus > 0i32 { return win32_icu_b.HostU64.ok(0u64, rep.ntstatus) }
+    let (bounds, strings) = wicu_rd_set(raw.view_of())
+    let own = if borrowed {
+        win32_icu_core.USetOwnership.FrozenBorrowed
+    } else if frozen {
+        win32_icu_core.USetOwnership.FrozenOwned
+    } else {
+        win32_icu_core.USetOwnership.MutableOwned
+    }
+    let gh = sh.with { tbl =>
+        match tbl.claim<Vec<win32_icu_core.IcuCoreState>>(SLOT_ICU_CORE, 0u64) {
+            .Claimed { lease, value } => {
+                if value.is_empty() { value.push(win32_icu_core.IcuCoreState.new()) }
+                let b_cp = bounds.clone()
+                let s_cp: Vec<Vec<u16>> = Vec.with_capacity(strings.len())
+                for si in 0u64..strings.len() { s_cp.push(strings[si].clone()) }
+                let h = win32_icu_core.register_uset_snapshot(mut value[0], move b_cp, move s_cp, own)
+                tbl.release<Vec<win32_icu_core.IcuCoreState>>(SLOT_ICU_CORE, move lease, move value)
+                h
+            }
+            .Reentrant | .Contended | .Invalid => 0u64
+        }
+    }
+    if gh == 0u64 {
+        win32_icu_b.HostU64.ok(0u64, 7i32)
+    } else {
+        win32_icu_b.HostU64.ok(gh, 0i32)
+    }
+}
+
+// ---------------------------------------------------------------------------
+// 3. Cross-slice `ucurr_register` mirror (`0x57` -> `0x56`) (`0x5625..=0x5627`)
+// ---------------------------------------------------------------------------
+
+priv fn wicu_ascii_up(b: u8) -> u8 {
+    if b >= 97u8 && b <= 122u8 { b - 32u8 } else { b }
+}
+
+priv fn wicu_curr_base_locale(has_loc: bool, loc: [u8]) -> Option<Vec<u8>> needs {
+    port_guest_mem.GuestMemSys,
+    port_wave_abi.WaveHostSys,
+} {
+    if has_loc {
+        let out: Vec<u8> = Vec.with_capacity(loc.len())
+        for i in 0u64..loc.len() { out.push(loc[i]) }
+        return .Some(move out)
+    }
+    let d = wicu_bytes_found(wicu_sym_out(21u64, "uloc_getDefault", 0u64, 0u64, 0u64, 0u64, 0u64, 128u64))
+    if !d.available || !d.found { return .None }
+    .Some(move d.data)
+}
+
+priv fn wicu_curr_region_pack(loc: [u8]) -> Option<u32> needs {
+    port_guest_mem.GuestMemSys,
+    port_wave_abi.WaveHostSys,
+} {
+    let rg_kw = std.bytes.of_str("rg")
+    let rg = wicu_keyword_get(loc, rg_kw.view_of(), 8i32, 0i32)
+    if rg.available && rg.status <= 0i32 && rg.len == 6i32 && rg.data.len() >= 6u64
+        && wicu_ascii_up(rg.data[2]) == 90u8
+        && wicu_ascii_up(rg.data[3]) == 90u8
+        && wicu_ascii_up(rg.data[4]) == 90u8
+        && wicu_ascii_up(rg.data[5]) == 90u8
+    {
+        let r0 = wicu_ascii_up(rg.data[0]).to_u32()
+        let r1 = wicu_ascii_up(rg.data[1]).to_u32()
+        return .Some(r0 | (r1 << 8u32))
+    }
+    let cc = wicu_cstr_fmt_u8("uloc_getCountry", true, loc, 4i32, 0i32)
+    if !cc.available || cc.status > 0i32 || cc.len < 0i32 || cc.len >= 4i32 { return .None }
+    let n = cc.len.to_u64()
+    let b0: u32 = if n > 0u64 && cc.data.len() > 0u64 { cc.data[0].to_u32() } else { 0u32 }
+    let b1: u32 = if n > 1u64 && cc.data.len() > 1u64 { cc.data[1].to_u32() } else { 0u32 }
+    let b2: u32 = if n > 2u64 && cc.data.len() > 2u64 { cc.data[2].to_u32() } else { 0u32 }
+    .Some(b0 | (b1 << 8u32) | (b2 << 16u32))
+}
+
+priv fn wicu_curr_mirror_reg(key: u64, currency_va: u64, loc_va: u64) needs {
+    port_guest_mem.GuestMemSys,
+    port_wave_abi.WaveHostSys,
+} {
+    let raw: [u8; 6] = [0u8; 6]
+    if !wdn_read_guest_into(currency_va, mut raw) { return }
+    let loc_v = if loc_va != 0u64 {
+        wdn_read_guest_cstr_bytes(loc_va, 256u64)
+    } else {
+        let .Some(d) = wicu_curr_base_locale(false, []) else { return }
+        move d
+    }
+    let .Some(reg) = wicu_curr_region_pack(loc_v.view_of()) else { return }
+    let cpack: u32 = raw[0].to_u32() | (raw[2].to_u32() << 8u32) | (raw[4].to_u32() << 16u32)
+    let packed: u64 = reg.to_u64() | (cpack.to_u64() << 32u32)
+    let (max_seq, active) = match wdn_shared_lookup(WDN_KIND_CURR_SEQ, 1u64) {
+        .Some(v) => v
+        .None => (0u64, 0u64)
+    }
+    let seq = max_seq + 1u64
+    if seq == 0u64 { return }
+    let _ = wdn_shared_remove(WDN_KIND_CURR_REG, seq)
+    let _ = wdn_shared_reg(WDN_KIND_CURR_REG, seq, key, packed)
+    let _ = wdn_shared_remove(WDN_KIND_CURR_KEY, key)
+    let _ = wdn_shared_reg(WDN_KIND_CURR_KEY, key, seq, 0u64)
+    let _ = wdn_shared_remove(WDN_KIND_CURR_SEQ, 1u64)
+    let _ = wdn_shared_reg(WDN_KIND_CURR_SEQ, 1u64, seq, active + 1u64)
+}
+
+priv fn wicu_curr_mirror_unreg(key: u64) needs {
+    port_guest_mem.GuestMemSys,
+    port_wave_abi.WaveHostSys,
+} {
+    let .Some((seq, _)) = wdn_shared_remove(WDN_KIND_CURR_KEY, key) else { return }
+    let _ = wdn_shared_remove(WDN_KIND_CURR_REG, seq)
+    if wdn_shared_lookup(WDN_KIND_CURR_SEQ, 1u64) is .Some((max_seq, active)) {
+        let next_act = if active > 0u64 { active - 1u64 } else { 0u64 }
+        let _ = wdn_shared_remove(WDN_KIND_CURR_SEQ, 1u64)
+        let _ = wdn_shared_reg(WDN_KIND_CURR_SEQ, 1u64, max_seq, next_act)
+    }
+}
+
+priv fn wicu_registered_locale(has_loc: bool, locale: [u8]) -> Option<Vec<u8>> needs {
+    port_guest_mem.GuestMemSys,
+    port_wave_abi.WaveHostSys,
+} {
+    let .Some((max_seq, active)) = wdn_shared_lookup(WDN_KIND_CURR_SEQ, 1u64) else { return .None }
+    if active == 0u64 || max_seq == 0u64 { return .None }
+    let loc_v = wicu_curr_base_locale(has_loc, locale)?
+    let kw_curr = std.bytes.of_str("currency")
+    let cur = wicu_keyword_get(loc_v.view_of(), kw_curr.view_of(), 8i32, 0i32)
+    if !cur.available || (cur.status <= 0i32 && cur.len == 3i32) { return .None }
+    let reg = wicu_curr_region_pack(loc_v.view_of())?
+    let found = false
+    let cpack: u32 = 0u32
+    let i = max_seq
+    while i > 0u64 {
+        if wdn_shared_lookup(WDN_KIND_CURR_REG, i) is .Some((_, packed)) {
+            if (packed & 0xFFFF_FFFFu64).to_u32() == reg {
+                found = true
+                cpack = ((packed >> 32u32) & 0xFFFF_FFFFu64).to_u32()
+                break
+            }
+        }
+        i -= 1u64
+    }
+    if !found { return .None }
+    if !wicu_has_symbol("uloc_getName") || !wicu_has_symbol("uloc_setKeywordValue") { return .None }
+    let nm0 = wicu_cstr_fmt_u8("uloc_getName", true, loc_v.view_of(), 128i32, 0i32)
+    if !nm0.available || (nm0.status > 0i32 && nm0.status != 15i32) || nm0.len < 0i32 { return .None }
+    let cap = nm0.len + 16i32
+    let nm = if nm0.status == 15i32 {
+        wicu_cstr_fmt_u8("uloc_getName", true, loc_v.view_of(), nm0.len + 1i32, 0i32)
+    } else {
+        move nm0
+    }
+    if nm.status > 0i32 || nm.len < 0i32 || nm.len.to_u64() > nm.data.len() { return .None }
+    let base_nm = nm.data.slice(0u64, nm.len.to_u64())
+    let val: [u8; 3] = [
+        (cpack & 0xFFu32).to_u8(),
+        ((cpack >> 8u32) & 0xFFu32).to_u8(),
+        ((cpack >> 16u32) & 0xFFu32).to_u8(),
+    ]
+    let set_r = wicu_keyword_set(kw_curr.view_of(), true, val, base_nm.view_of(), cap, 0i32)
+    if !set_r.available || set_r.status > 0i32 || set_r.len < 0i32 || set_r.len.to_u64() > set_r.data.len() {
+        return .None
+    }
+    .Some(set_r.data.slice(0u64, set_r.len.to_u64()))
+}

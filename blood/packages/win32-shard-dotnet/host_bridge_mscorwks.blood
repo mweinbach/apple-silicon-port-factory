@@ -47,7 +47,7 @@ priv layer WaveMscorwksCoreHost(
     defer port_wave_abi.shared_table_release(move sh)
 
     fn is_accessible(addr: u64, len: u64, write: bool) -> bool { wdn_probe(addr, len, write) }
-    fn shadow_heap_on() -> bool { false }
+    fn shadow_heap_on() -> bool { wdn_shadow_heap_on() }
     fn set_last_error(code: u32) {
         let a: [u64; 1] = [code.to_u64()]
         let _ = wdn_fwd_r0(port_wave_abi.WAVE_OP_LAST_ERROR_GET_SET, 1u64, a)
@@ -70,7 +70,7 @@ priv layer WaveMscorwksCoreHost(
 
     fn is_callable(fn_va: u64) -> bool { wdn_is_callable(fn_va) }
     fn is_validated_guest_callback(fn_va: u64) -> bool { wdn_is_callable(fn_va) }
-    fn callback_generation(_fn_va: u64) -> Option<u64> { .None }
+    fn callback_generation(fn_va: u64) -> Option<u64> { wdn_cb_gen_wks(fn_va) }
     fn has_guest_dispatcher() -> bool {
         let req = port_wave_abi.WaveHostReq.for_op(port_wave_abi.WAVE_OP_CAN_INVOKE_GUEST)
         let rep = port_wave_abi.WaveHostRep.zero()
@@ -193,10 +193,10 @@ priv layer WaveMscorwksCoreHost(
         let a: [u64; 2] = [timeout_ms.to_u64(), if alertable { 1u64 } else { 0u64 }]
         wdn_wks_u32(wdn_fwd_r0(port_wave_abi.WAVE_OP_THREAD_OP, 7u64, a).map { move v => wdn_u32_lo(v) })
     }
-    fn wait_cookie(_cookie: u64, _timeout_ms: u32, _alertable: bool) -> win32_mscorwks_core.HostWaitResult {
-        .Unavailable
+    fn wait_cookie(cookie: u64, timeout_ms: u32, alertable: bool) -> win32_mscorwks_core.HostWaitResult {
+        wdn_wait_cookie(cookie, timeout_ms, alertable)
     }
-    fn notify_cookie(_cookie: u64, _count: u32) {}
+    fn notify_cookie(cookie: u64, _count: u32) { wdn_notify_cookie(cookie) }
     fn random_u8_15() -> Option<[u8; 15]> {
         let .Some(v) = wdn_random_bytes(15u64) else { return .None }
         let out: [u8; 15] = [0u8; 15]
@@ -312,8 +312,8 @@ priv layer WaveMscorwksCoreHost(
             .Err(e) => if e == win32_abi_core.ERROR_NOT_SUPPORTED { .Unavailable } else { .Err(e) }
         }
     }
-    fn pin_and_read_file(_win_path: str, _max_bytes: u64) -> win32_mscorwks_core.HostPinnedFileResult {
-        .Unavailable
+    fn pin_and_read_file(win_path: str, max_bytes: u64) -> win32_mscorwks_core.HostPinnedFileResult {
+        wdn_pin_and_read_file(win_path, max_bytes)
     }
     fn path_exists(win_path: str) -> win32_mscorwks_core.HostBoolResult {
         match wdn_file_attrs(win_path) {
@@ -411,7 +411,7 @@ priv layer WaveMscorwksCoreHost(
     fn loader_is_builtin(hmod: u64) -> bool {
         if wdn_mod_by_addr(hmod) is .Some((base, _, bi)) { base == hmod && bi } else { false }
     }
-    fn loader_mapped_identity(_hmod: u64) -> Option<(u64, u64)> { .None }
+    fn loader_mapped_identity(hmod: u64) -> Option<(u64, u64)> { wdn_loader_mapped_identity(hmod) }
     fn loader_load_verified_library(_win_path: str, _bytes: [u8]) -> win32_mscorwks_core.HostU64Result {
         .Unavailable
     }
@@ -563,7 +563,7 @@ priv layer WaveMscorwksExtHost(
         .Some(wdn_probe(addr, len, write))
     }
     fn heap_block_size(ptr: u64) -> Option<u64> { wdn_heap_size(ptr) }
-    fn allocation_generation(_addr: u64) -> Option<u64> { .None }
+    fn allocation_generation(addr: u64) -> Option<u64> { wdn_alloc_gen(addr) }
     fn is_code_ptr(addr: u64) -> Option<bool> { .Some(wdn_is_callable(addr)) }
     fn call_guest8(
         fn_va: u64,
@@ -696,30 +696,19 @@ priv layer WaveMscorwksExtHost(
         }
     }
 
-    fn shadow_heap_on() -> bool { false }
+    fn shadow_heap_on() -> bool { wdn_shadow_heap_on() }
     fn guest_dos_target(dir: str) -> win32_mscorwks_ext.HostPathLookup { wdn_guest_dos_target(dir) }
     fn fixed_mount_root(base: str) -> win32_mscorwks_ext.HostPathLookup {
         wdn_fixed_mount_root(sh, WDN_BAND_MSCORWKS_EXT, base)
     }
     fn sha1_digest(data: [u8]) -> Option<[u8; 20]> { wdn_sha1(data) }
-    // Confined FixedDirectory fd handles have no WaveHost v2 opcode.
-    fn shadow_dir_open(_p: str, _r: str) -> win32_mscorwks_ext.HostHandleResult {
-        win32_mscorwks_ext.HostHandleResult { win32_err: 120u32, handle: 0u64 }
-    }
-    fn shadow_dir_child(_p: u64, _n: str) -> win32_mscorwks_ext.HostHandleResult {
-        win32_mscorwks_ext.HostHandleResult { win32_err: 120u32, handle: 0u64 }
-    }
-    fn shadow_dir_entries(_d: u64, b: u64) -> win32_mscorwks_ext.HostEntriesResult {
-        win32_mscorwks_ext.HostEntriesResult { win32_err: 120u32, entries: [], remaining_budget: b }
-    }
-    fn shadow_dir_pin_child(_d: u64, _n: str) -> win32_mscorwks_ext.HostHandleResult {
-        win32_mscorwks_ext.HostHandleResult { win32_err: 120u32, handle: 0u64 }
-    }
-    fn shadow_pin_read_all(_p: u64, _m: u64) -> win32_mscorwks_ext.HostBytesResult {
-        win32_mscorwks_ext.HostBytesResult { win32_err: 120u32, bytes: [] }
-    }
-    fn shadow_pin_close(_p: u64) {}
-    fn shadow_dir_retire_pair(_p: u64, _c: u64, _a: u64, _b: u64) -> u32 { 120u32 }
-    fn shadow_dir_prune_empty(_d: u64) -> u32 { 120u32 }
-    fn shadow_dir_close(_d: u64) {}
+    fn shadow_dir_open(p: str, r: str) -> win32_mscorwks_ext.HostHandleResult { wdn_shadow_dir_open(p, r) }
+    fn shadow_dir_child(p: u64, n: str) -> win32_mscorwks_ext.HostHandleResult { wdn_shadow_dir_child(p, n) }
+    fn shadow_dir_entries(d: u64, b: u64) -> win32_mscorwks_ext.HostEntriesResult { wdn_shadow_dir_entries(d, b) }
+    fn shadow_dir_pin_child(d: u64, n: str) -> win32_mscorwks_ext.HostHandleResult { wdn_shadow_dir_pin_child(d, n) }
+    fn shadow_pin_read_all(p: u64, m: u64) -> win32_mscorwks_ext.HostBytesResult { wdn_shadow_pin_read_all(p, m) }
+    fn shadow_pin_close(p: u64) { wdn_shadow_pin_close(p) }
+    fn shadow_dir_retire_pair(p: u64, c: u64, a: u64, b: u64) -> u32 { wdn_shadow_dir_retire_pair(p, c, a, b) }
+    fn shadow_dir_prune_empty(d: u64) -> u32 { wdn_shadow_dir_prune_empty(d) }
+    fn shadow_dir_close(d: u64) { wdn_shadow_dir_close(d) }
 }

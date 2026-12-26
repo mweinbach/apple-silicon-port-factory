@@ -474,6 +474,7 @@ priv fn wave_op_preserves_last_error(op: u32, subop: u64) -> bool {
         | port_wave_abi.WAVE_OP_LOG_TRACE
         | port_wave_abi.WAVE_OP_DEBUG_OUTPUT
         | port_wave_abi.WAVE_OP_IS_DEBUGGER_PRESENT
+        | port_wave_abi.WAVE_OP_RUNTIME_GEN
         | port_wave_abi.WAVE_OP_IS_VALID_CALLBACK
         | port_wave_abi.WAVE_OP_RESOLVE_DLL_EXPORT
         | port_wave_abi.WAVE_OP_ENCODE_DECODE_POINTER
@@ -533,6 +534,7 @@ priv fn wave_host_entry_inner(
     x86_eh.EhCallbackSyms,
     port_wave_abi.WaveHostSys,
     RunnerSyms,
+    RunnerIcuFfi,
     WaveShardFfi,
     win32_ws2.Ws2Sys,
     win32_bcrypt.BcryptAppleFfi,
@@ -579,11 +581,20 @@ priv fn wave_host_entry_inner(
 
     let rep = port_wave_abi.WaveHostRep.zero()
     let out_shards = share_shard_table(ctx.shards)
-    let rc = provide {
-        WaveCaptureOutputSink(std.sync.Mutex.new(move out_shards)),
-        RunnerProcessSpawner.Unavailable,
-    } {
-        dispatch_wave_host_op(ctx, req, mut rep)
+    let rc = if req.op == port_wave_abi.WAVE_OP_ICU_OP {
+        provide {
+            WaveCaptureOutputSink(std.sync.Mutex.new(move out_shards)),
+            RunnerProcessSpawner.Unavailable,
+        } {
+            wave_op_icu(ctx_h, req, mut rep)
+        }
+    } else {
+        provide {
+            WaveCaptureOutputSink(std.sync.Mutex.new(move out_shards)),
+            RunnerProcessSpawner.Unavailable,
+        } {
+            dispatch_wave_host_op(ctx, req, mut rep)
+        }
     }
 
     if preserve_le {
@@ -624,6 +635,7 @@ priv fn runner_wave_host_callback(
         x86_eh.EhCallbackSyms,
         port_wave_abi.WaveHostSys,
         RunnerSyms,
+        RunnerIcuFfi,
         WaveShardFfi,
         win32_ws2.Ws2Sys,
         win32_bcrypt.BcryptAppleFfi,

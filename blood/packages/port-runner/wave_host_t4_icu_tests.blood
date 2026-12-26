@@ -1,0 +1,163 @@
+// SPDX-License-Identifier: MIT OR Apache-2.0
+/// Focused tests for `WAVE_OP_RUNTIME_GEN` (`0x0006`) and `WAVE_OP_ICU_OP`
+/// (`0x1801`, `native/icu_bridge.{h,c}` + Apple `libicucore`).
+namespace port_runner
+
+priv fn w24_icu_verify_ops(scratch: u64) needs {
+    port_wave_abi.WaveHostSys,
+    port_guest_mem.GuestMemSys,
+} {
+    let empty_in: [u8; 0] = []
+    let empty_out: [u8; 0] = []
+    // 0x0006 WAVE_OP_RUNTIME_GEN subops 0..=5 + LastError preservation.
+    let (rc_va, r_va) = wave_test_call_op(port_wave_abi.WAVE_OP_VM_ALLOC, 0u64, 0u64, 65536u64, 0x3000u64, 0x04u64)
+    assert rc_va == port_wave_abi.WAVE_HOST_OK && r_va.r0 != 0u64
+    let vm_page = r_va.r0
+    defer { let _ = wave_test_call_op(port_wave_abi.WAVE_OP_VM_FREE, 0u64, vm_page, 0u64, 0x8000u64, 0u64) }
+    win32_rt_base.tls_set_last_error(0x4242u32)
+    let (rc0, r0) = wave_test_call_op(port_wave_abi.WAVE_OP_RUNTIME_GEN, 0u64, 0u64, 0u64, 0u64, 0u64)
+    assert rc0 == port_wave_abi.WAVE_HOST_OK && r0.r0 == win32_ntdll.code_gen()
+    let (rc1, r1) = wave_test_call_op(port_wave_abi.WAVE_OP_RUNTIME_GEN, 1u64, 0u64, 0u64, 0u64, 0u64)
+    assert rc1 == port_wave_abi.WAVE_HOST_OK && (r1.r0 & 3u64) == 0u64 && r1.r3 == 1u64
+    let (rc2z, r2z) = wave_test_call_op(port_wave_abi.WAVE_OP_RUNTIME_GEN, 2u64, 0u64, 0u64, 0u64, 0u64)
+    assert rc2z == port_wave_abi.WAVE_HOST_OK && r2z.r0 == 0u64
+    let (rc2s, r2s) = wave_test_call_op(port_wave_abi.WAVE_OP_RUNTIME_GEN, 2u64, BAND_KERNEL32_BASE, 0u64, 0u64, 0u64)
+    assert rc2s == port_wave_abi.WAVE_HOST_OK && r2s.r0 == 1u64 && r2s.r1 != 0u64
+    let (rc3, r3) = wave_test_call_op(port_wave_abi.WAVE_OP_RUNTIME_GEN, 3u64, vm_page, 0u64, 0u64, 0u64)
+    assert rc3 == port_wave_abi.WAVE_HOST_OK && r3.r0 == 1u64 && r3.r1 != 0u64
+    let (rc4, r4) = wave_test_call_op(port_wave_abi.WAVE_OP_RUNTIME_GEN, 4u64, vm_page, 64u64, 0u64, 0u64)
+    assert rc4 == port_wave_abi.WAVE_HOST_OK && r4.r0 == 1u64 && r4.r1 != 0u64
+    let (rc5, r5) = wave_test_call_op(port_wave_abi.WAVE_OP_RUNTIME_GEN, 5u64, vm_page, vm_page + 16u64, 0u64, 0u64)
+    assert rc5 == port_wave_abi.WAVE_HOST_OK && r5.r0 == 1u64
+    let _ = scratch
+    assert wave_test_call_op(port_wave_abi.WAVE_OP_RUNTIME_GEN, 99u64, 0u64, 0u64, 0u64, 0u64).0 == port_wave_abi.WAVE_HOST_NOT_SUPPORTED
+    assert win32_rt_base.tls_get_last_error() == 0x4242u32
+
+    // 0x1801 has_symbol (present & absent).
+    let s_ok = std.bytes.of_str("u_getVersion")
+    let (rsh, rh) = wave_test_call_bufs(port_wave_abi.WAVE_OP_ICU_OP, 0u64, 0u16, 0u64, 0u64, 0u64, 0u64, s_ok.view_of(), mut empty_out)
+    assert rsh == port_wave_abi.WAVE_HOST_OK && rh.r0 == 1u64
+    let s_no = std.bytes.of_str("ucol_openAvailableLocales")
+    let (rsm, rm) = wave_test_call_bufs(port_wave_abi.WAVE_OP_ICU_OP, 0u64, 0u16, 0u64, 0u64, 0u64, 0u64, s_no.view_of(), mut empty_out)
+    assert rsm == port_wave_abi.WAVE_HOST_OK && rm.r0 == 0u64
+    let miss_b = std.bytes.Bytes.new()
+    wave_push_lp(mut miss_b, s_no.view_of())
+    let miss_v = std.bytes.Bytes.into_vec(move miss_b)
+    assert wave_test_call_bufs(port_wave_abi.WAVE_OP_ICU_OP, 60u64, 0u16, 0u64, 0u64, 0u64, 0u64, miss_v.view_of(), mut empty_out).0 == port_wave_abi.WAVE_HOST_NOT_SUPPORTED
+
+    // u_getVersion (subop 17).
+    let vb = std.bytes.Bytes.new()
+    wave_push_lp(mut vb, s_ok.view_of())
+    let vv = std.bytes.Bytes.into_vec(move vb)
+    let (rcv, rv) = wave_test_call_bufs(port_wave_abi.WAVE_OP_ICU_OP, 17u64, 0u16, 0u64, 0u64, 0u64, 0u64, vv.view_of(), mut empty_out)
+    assert rcv == port_wave_abi.WAVE_HOST_OK && (rv.r0 & 0xFFu64) >= 60u64
+
+    // u_strToUpper (subop 50) + spill buffer retry via TAKE_SPILL (subop 2).
+    let up_b = std.bytes.Bytes.new()
+    wave_push_lp(mut up_b, std.bytes.of_str("u_strToUpper").view_of())
+    up_b.push_u32_le(2u32)
+    up_b.push_u16_le(97u16)
+    up_b.push_u16_le(98u16)
+    up_b.push_byte(1u8)
+    wave_push_lp(mut up_b, std.bytes.of_str("en_US").view_of())
+    up_b.push_u32_le(0u32)
+    let up_v = std.bytes.Bytes.into_vec(move up_b)
+    let tiny: [u8; 2] = [0u8; 2]
+    let (rcu, ru) = wave_test_call_bufs(port_wave_abi.WAVE_OP_ICU_OP, 50u64, 0u16, 8u64, 0u64, 0u64, 0u64, up_v.view_of(), mut tiny)
+    assert rcu == port_wave_abi.WAVE_HOST_BUFFER_TOO_SMALL && ru.out_len == 6u32 && ru.r3 != 0u64
+    let full: [u8; 8] = [0u8; 8]
+    let (rcs, rs) = wave_test_call_bufs(port_wave_abi.WAVE_OP_ICU_OP, 2u64, 0u16, ru.r3, 0u64, 0u64, 0u64, empty_in, mut full)
+    assert rcs == port_wave_abi.WAVE_HOST_OK && rs.out_len == 6u32 && full[0] == 65u8 && full[2] == 66u8 && full[4] == 0u8
+
+    // Slab open (`ucol_open`), probe, wrong-tag close ignored, valid close, double-close safe.
+    let cb = std.bytes.Bytes.new()
+    wave_push_lp(mut cb, std.bytes.of_str("ucol_open").view_of())
+    cb.push_byte(1u8)
+    wave_push_lp(mut cb, std.bytes.of_str("en_US").view_of())
+    let cv = std.bytes.Bytes.into_vec(move cb)
+    let (rco, ro) = wave_test_call_bufs(port_wave_abi.WAVE_OP_ICU_OP, 63u64, 0u16, 0u64, 0u64, 0u64, 0u64, cv.view_of(), mut empty_out)
+    assert rco == port_wave_abi.WAVE_HOST_OK && ro.r0 != 0u64 && ro.ntstatus <= 0i32
+    let col = ro.r0
+    let (_, rp1) = wave_test_call_op(port_wave_abi.WAVE_OP_ICU_OP, 4u64, col, 0u64, 0u64, 0u64)
+    assert rp1.r0 == 1u64 && rp1.r1 == 5u64 && rp1.r2 == 1u64
+    // Wrong tag (6 = converter) must NOT close a collator (5).
+    assert wave_test_call_op(port_wave_abi.WAVE_OP_ICU_OP, 1u64, 6u64, col, 0u64, 0u64).0 == port_wave_abi.WAVE_HOST_OK
+    assert wave_test_call_op(port_wave_abi.WAVE_OP_ICU_OP, 4u64, col, 0u64, 0u64, 0u64).1.r0 == 1u64
+    // Valid close + double-close.
+    assert wave_test_call_op(port_wave_abi.WAVE_OP_ICU_OP, 1u64, 5u64, col, 0u64, 0u64).0 == port_wave_abi.WAVE_HOST_OK
+    assert wave_test_call_op(port_wave_abi.WAVE_OP_ICU_OP, 4u64, col, 0u64, 0u64, 0u64).1.r0 == 0u64
+    assert wave_test_call_op(port_wave_abi.WAVE_OP_ICU_OP, 1u64, 5u64, col, 0u64, 0u64).0 == port_wave_abi.WAVE_HOST_OK
+}
+
+test "w24_icu_runtime_gen_and_slab" {
+    provide {
+        std.sys.SystemFs,
+        std.sys.SystemEnv,
+        std.sys.Clock.Live,
+        std.tasks.PoolTasks,
+        OutputSink.Discard,
+        port_guest_mem.GuestMemSys,
+        port_signals.SignalSyms,
+        x86_jit_exec.JitExecSyms,
+        x86_eh.EhCallbackSyms,
+        port_wave_abi.WaveHostSys,
+        RunnerSyms,
+        WaveShardFfi,
+        win32_ws2.Ws2Sys,
+        win32_bcrypt.BcryptAppleFfi,
+        win32_crypt32.Crypt32AppleFfi,
+        win32_net.NetAppleFfi,
+        win32_steam.SteamBridgeSys,
+        win32_audio.CoreAudioSys,
+        port_zlib.Zlib,
+        port_metal4.Metal4Ffi,
+        win32_window.WindowAppkitFfi,
+        win32_input.InputMacosFfi,
+        bink2_vt.VideoToolbox,
+        win32_d2d.DWriteAppleFfi,
+        shader_tools.DxcDylibSys,
+        win32_vulkan.MoltenVkSys,
+    } {
+        let tmp = std.r#test.TempDir.with_prefix("port-runner-icu-")?
+        defer { let _ = (try std.r#test.TempDir.close(move tmp)).is_ok() }
+        let (h, spawn_ch) = make_test_runner_handle(tmp.path(), 2u32, false, RunLimits.new(.None, .None, 0u64))?
+        defer {
+            close_and_drop_spawn_ch(move spawn_ch)
+            destroy_runner_state(h)
+            close_runner_handle(move h)
+        }
+        let .Ok(crt_heap) = try win32_crt.CrtHeap.new() else { assert false; return }
+        defer crt_heap.destroy()
+        let empty_b = empty_w2_init_bundle()
+        defer destroy_w2_init_bundle(mut empty_b)
+        let .Some(shards) = create_shard_table_from_bundle(mut empty_b) else { assert false; return }
+        defer {
+            destroy_all_shard_table(shards)
+            close_w2_shard_handle(move shards)
+        }
+        let .Ok(scratch) = try port_guest_mem.vm_alloc(0u64, 16384u64, port_guest_mem.PROT_RW, false) else {
+            assert false; return
+        }
+        defer { let _ = (try port_guest_mem.vm_free(scratch, 16384u64)).is_ok() }
+        let tl = new_thread_local_state(0u64, scratch, scratch + 16384u64, false, 0u64)
+        defer close_thread_local_handle(move tl)
+        let ctx_h = wave_host_ctx_create(make_wave_host_ctx(
+            share_runner_handle(h),
+            crt_heap.share(),
+            share_shard_table(shards),
+            empty_ext_sink_vec(),
+            share_thread_local(tl),
+            empty_jit_state_vec(),
+            false,
+        ))
+        assert ctx_h != 0u64
+        defer wave_host_ctx_destroy(ctx_h)
+        port_wave_abi.host_set_cb_cfn(.Some(RunnerSyms.wave_host()))
+        let prev_ctx = port_wave_abi.host_swap_ctx(ctx_h)
+        defer {
+            let _ = port_wave_abi.host_swap_ctx(prev_ctx)
+            port_wave_abi.host_set_cb_cfn(.None)
+        }
+        w24_icu_verify_ops(scratch)
+    }
+}

@@ -1,0 +1,371 @@
+// SPDX-License-Identifier: MIT OR Apache-2.0
+/// `WaveHost` v2 additive extensions `WAVE_OP_RUNTIME_GEN` (`0x0006`) and
+/// `WAVE_OP_ICU_OP` (`0x1801`, backed by `native/icu_bridge.{h,c}` and Apple's
+/// built-in `/usr/lib/libicucore.A.dylib`).
+///
+/// Zero new TLS or global slots; all guest/host buffer reads and writes are
+/// align-1 safe via `port_guest_mem`.
+namespace port_runner
+
+priv const WAVE_ICU_SYNTH_MIN: u64 = 0xFFFF_0000_0000_0000u64
+priv const WAVE_ICU_SUBOP_B_MIN: u64 = 200u64
+priv const WAVE_ICU_MAX_SUBOP: u64 = 255u64
+priv const WAVE_MEM_FREE: u32 = 0x10000u32
+priv const WAVE_MEM_COMMIT: u32 = 0x1000u32
+priv const WAVE_MEM_PRIVATE: u32 = 0x20000u32
+priv const WAVE_MEM_MAPPED: u32 = 0x40000u32
+priv const WAVE_MEM_IMAGE: u32 = 0x1000000u32
+
+/// Private FFI surface binding `native/icu_bridge.{h,c}` (`aspf_runner_icu_*`).
+/// Provided directly at `@c_fn("aspf_runner_wave_host")` so `RunnerHostServices`
+/// and `runtime.blood` stay untouched.
+priv shareable extern service RunnerIcuFfi {
+    @c_symbol("aspf_runner_icu_guest_cb")
+    fn guest_cb() -> std.ffi.CFn<fn(u64, u64, u32, u64) -> u64>
+    fn push_guest_cb(
+        cb: std.ffi.CFn<fn(u64, u64, u32, u64) -> u64>,
+        ctx_h: u64,
+    ) -> u64 = "aspf_runner_icu_push_guest_cb"
+    fn pop_guest_cb(token: u64) = "aspf_runner_icu_pop_guest_cb"
+    fn dispatch(
+        subop: u32,
+        a0: u64,
+        a1: u64,
+        a2: u64,
+        a3: u64,
+        a4: u64,
+        a5: u64,
+        a6: u64,
+        a7: u64,
+        @ptr in_buf: [u8],
+        in_len: u32,
+        @ptr mut out_buf: [u8],
+        out_cap: u32,
+        @ptr mut rep_u64: [u64],
+    ) -> i32 = "aspf_runner_icu_dispatch"
+}
+
+/// Same-thread callback trampoline invoked by `native/icu_bridge.c` when a
+/// `libicucore` operation fires a guest-registered callback (`ubidi`, `uregex`,
+/// `ucol` `UCharIterator`, `utrans` `UReplaceable`, or `ucnv` action).
+@c_fn("aspf_runner_icu_guest_cb")
+priv fn runner_icu_guest_cb(ctx_h: u64, fn_va: u64, nargs: u32, args_ptr: u64) -> u64 {
+    if ctx_h == 0u64 || fn_va == 0u64 || nargs > 7u32 {
+        return 0u64
+    }
+    let .Some(ctx) = wave_host_ctx_clone(ctx_h) else {
+        return 0u64
+    }
+    let out_shards = share_shard_table(ctx.shards)
+    provide {
+        std.sys.SystemFs,
+        std.sys.Clock.Live,
+        std.tasks.PoolTasks,
+        port_guest_mem.GuestMemSys,
+        port_signals.SignalSyms,
+        x86_jit_exec.JitExecSyms,
+        x86_eh.EhCallbackSyms,
+        port_wave_abi.WaveHostSys,
+        RunnerSyms,
+        WaveShardFfi,
+        WaveCaptureOutputSink(std.sync.Mutex.new(move out_shards)),
+        RunnerProcessSpawner.Unavailable,
+        win32_ws2.Ws2Sys,
+        win32_bcrypt.BcryptAppleFfi,
+        win32_crypt32.Crypt32AppleFfi,
+        win32_net.NetAppleFfi,
+        win32_steam.SteamBridgeSys,
+        win32_audio.CoreAudioSys,
+        port_zlib.Zlib,
+        port_metal4.Metal4Ffi,
+        win32_window.WindowAppkitFfi,
+        win32_input.InputMacosFfi,
+        bink2_vt.VideoToolbox,
+        win32_d2d.DWriteAppleFfi,
+        shader_tools.DxcDylibSys,
+        win32_vulkan.MoltenVkSys,
+    } {
+        defer close_wave_host_ctx(move ctx)
+        let op = if fn_va >= WAVE_ICU_SYNTH_MIN {
+            port_wave_abi.WAVE_OP_DISPATCH_DLL_EXPORT
+        } else {
+            port_wave_abi.WAVE_OP_CALL_GUEST
+        }
+        let req = port_wave_abi.WaveHostReq.for_op(op)
+        req.a0 = fn_va
+        req.nargs = nargs
+        if nargs > 0u32 && args_ptr == 0u64 {
+            return 0u64
+        }
+        let vals: [u64; 7] = [0u64; 7]
+        for i in 0u32..nargs {
+            let .Ok(v) = try port_guest_mem.probe_ld64(args_ptr + i.to_u64() * 8u64) else {
+                return 0u64
+            }
+            vals[i.to_u64()] = v
+        }
+        req.a1 = vals[0]
+        req.a2 = vals[1]
+        req.a3 = vals[2]
+        req.a4 = vals[3]
+        req.a5 = vals[4]
+        req.a6 = vals[5]
+        req.a7 = vals[6]
+        let rep = port_wave_abi.WaveHostRep.zero()
+        let rc = run_with_wave_base_layers(ctx, req, mut rep)
+        if rc == port_wave_abi.WAVE_HOST_OK { rep.r0 } else { 0u64 }
+    }
+}
+
+/// Dispatch `WAVE_OP_ICU_OP` (`0x1801`).
+priv fn wave_op_icu(
+    ctx_h: u64,
+    req: port_wave_abi.WaveHostReq,
+    mut rep: port_wave_abi.WaveHostRep,
+) -> i32 needs { port_guest_mem.GuestMemSys, RunnerIcuFfi } {
+    if req.subop > WAVE_ICU_MAX_SUBOP {
+        return port_wave_abi.WAVE_HOST_NOT_SUPPORTED
+    }
+    let in_len = req.in_len.to_u64()
+    if in_len > WAVE_MAX_CRYPTO_IO {
+        return port_wave_abi.WAVE_HOST_INVALID_ARG
+    }
+    let in_data: Vec<u8> = if in_len > 0u64 {
+        let .Some(d) = wave_read_host_bytes(req.in_ptr, in_len) else {
+            return port_wave_abi.WAVE_HOST_ACCESS_DENIED
+        }
+        move d
+    } else {
+        []
+    }
+    let dummy_in: [u8; 1] = [0u8]
+    let out_cap = if req.out_ptr == 0u64 {
+        0u64
+    } else {
+        std.num.min(req.out_cap.to_u64(), WAVE_MAX_CRYPTO_IO)
+    }
+    let out_buf: Vec<u8> = if out_cap > 0u64 { Vec.zeroed_u8(out_cap) } else { [0u8] }
+    let rep_u64: [u64; 6] = [0u64; 6]
+    let tok = if req.subop >= WAVE_ICU_SUBOP_B_MIN {
+        RunnerIcuFfi.push_guest_cb(RunnerIcuFfi.guest_cb(), ctx_h)
+    } else {
+        0u64
+    }
+    defer {
+        if tok != 0u64 { RunnerIcuFfi.pop_guest_cb(tok) }
+    }
+    let in_slice: [u8] = if in_data.is_empty() { dummy_in } else { in_data.view_of() }
+    let rc = RunnerIcuFfi.dispatch(
+        req.subop.to_u32(),
+        req.a0,
+        req.a1,
+        req.a2,
+        req.a3,
+        req.a4,
+        req.a5,
+        req.a6,
+        req.a7,
+        in_slice,
+        in_len.to_u32(),
+        mut out_buf.view_of_mut(),
+        out_cap.to_u32(),
+        mut rep_u64,
+    )
+    rep.r0 = rep_u64[0]
+    rep.r1 = rep_u64[1]
+    rep.r2 = rep_u64[2]
+    rep.r3 = rep_u64[3]
+    rep.out_len = u32_lo(rep_u64[4])
+    rep.ntstatus = u32_lo(rep_u64[5]).cast_signed()
+    if rc == port_wave_abi.WAVE_HOST_OK && rep.out_len > 0u32 {
+        let wn = rep.out_len.to_u64()
+        if wn > out_cap || (try port_guest_mem.write_from(req.out_ptr, out_buf.view_of()[0u64..wn])).is_err() {
+            return port_wave_abi.WAVE_HOST_ACCESS_DENIED
+        }
+    }
+    rc
+}
+
+// ---------------------------------------------------------------------------
+// `WAVE_OP_RUNTIME_GEN` (`0x0006`) — read-only generation counters & identity
+// ---------------------------------------------------------------------------
+
+@overflow(wrap)
+priv fn wave_gen_mix(acc: u64, v: u64) -> u64 {
+    let x = (acc ^ v ^ 0x9E37_79B9_7F4A_7C15u64) * 0xBF58_476D_1CE4_E5B9u64
+    let y = (x ^ (x >> 30u32)) * 0x94D0_49BB_1331_11EBu64
+    y ^ (y >> 31u32)
+}
+
+priv fn wave_gen_nz(v: u64) -> u64 {
+    if v == 0u64 { 1u64 } else { v }
+}
+
+priv fn wave_gen_is_backed_type(mtype: u32) -> bool {
+    mtype == WAVE_MEM_PRIVATE || mtype == WAVE_MEM_MAPPED || mtype == WAVE_MEM_IMAGE
+}
+
+priv fn wave_gen_query_mbi(
+    h: RunnerHandle,
+    va: u64,
+) -> Option<(u64, u64, u32, u32, u32, u32)> needs { port_guest_mem.GuestMemSys } {
+    if va < WAVE_GUEST_MIN_ADDR || va >= WAVE_ICU_SYNTH_MIN {
+        return .None
+    }
+    let page = acquire_burst_page(h)?
+    defer release_burst_page(h, page)
+    let tmp = page.0
+    let nt = std.sync.Shared.with(h.inner) { ri_h => take_slot_mt(h, SLOT_NT, ri_h.nt) }?
+    let st = win32_ntdll.nt_query_virtual_memory(nt, std.u64.MAX, va, 0u32, tmp, WAVE_HOST_MBI_SIZE, 0u64)
+    put_slot_with(h, SLOT_NT, move nt) { ri_h, sg_h => put_slot_staged(ri_h.nt, sg_h) }
+    if st < 0i32 { return .None }
+    let alloc_base = port_guest_mem.GuestMemSys.rd_u64(tmp + 8u64)
+    let alloc_prot = port_guest_mem.GuestMemSys.rd_u32(tmp + 16u64)
+    let region_sz = port_guest_mem.GuestMemSys.rd_u64(tmp + 24u64)
+    let state = port_guest_mem.GuestMemSys.rd_u32(tmp + 32u64)
+    let prot = port_guest_mem.GuestMemSys.rd_u32(tmp + 36u64)
+    let mtype = port_guest_mem.GuestMemSys.rd_u32(tmp + 40u64)
+    .Some((alloc_base, region_sz, alloc_prot, state, prot, mtype))
+}
+
+priv fn wave_gen_alloc_token(
+    ab: u64,
+    rsz: u64,
+    ap: u32,
+    prot: u32,
+    mtype: u32,
+) -> u64 needs { port_guest_mem.GuestMemSys } {
+    let is_exec = win32_ntdll.is_exec_protect(prot) || win32_ntdll.is_exec_protect(ap)
+    let cgen = if is_exec { win32_ntdll.code_gen() } else { 0u64 }
+    let pm = ap.to_u64() | (mtype.to_u64() << 32u32)
+    wave_gen_nz(wave_gen_mix(wave_gen_mix(wave_gen_mix(wave_gen_mix(6u64, ab), rsz), pm), cgen))
+}
+
+/// Dispatch `WAVE_OP_RUNTIME_GEN` (`0x0006`). Preserves guest `LastError`.
+priv fn wave_op_runtime_gen(
+    ctx: WaveHostCtx,
+    req: port_wave_abi.WaveHostReq,
+    mut rep: port_wave_abi.WaveHostRep,
+) -> i32 needs { port_guest_mem.GuestMemSys } {
+    let h = ctx.h
+    match req.subop {
+        0u64 => {
+            rep.r0 = win32_ntdll.code_gen()
+            let (cinv, tgen, vgen) = std.sync.Shared.with(h.inner) { ri =>
+                (
+                    ri.code_inv_seq.load(.Acquire),
+                    ri.atomics.thunk_gen.load(.Acquire),
+                    ri.atomics.vfs_gen.load(.Acquire),
+                )
+            }
+            rep.r1 = cinv
+            rep.r2 = tgen
+            rep.r3 = vgen
+            port_wave_abi.WAVE_HOST_OK
+        }
+        1u64 => {
+            let (ex, ds) = std.sync.Shared.with(h.inner) { ri =>
+                (
+                    ri.atomics.process_exiting.load(.Acquire),
+                    ri.atomics.destroying.load(.Acquire),
+                )
+            }
+            let flags = (if ex != 0u64 { 1u64 } else { 0u64 }) | (if ds != 0u64 { 2u64 } else { 0u64 })
+            let depth = with_meta(h) { mut m => m.callback_depth }
+            let nt_opt = std.sync.Shared.with(h.inner) { ri_h => take_slot_mt(h, SLOT_NT, ri_h.nt) }
+            let allocs: u64 = if nt_opt is .Some(nt) {
+                let c = nt.vm.allocation_count()
+                put_slot_with(h, SLOT_NT, move nt) { ri_h, sg_h => put_slot_staged(ri_h.nt, sg_h) }
+                c
+            } else {
+                0u64
+            }
+            rep.r0 = flags
+            rep.r1 = depth
+            rep.r2 = allocs
+            rep.r3 = if depth < MAX_CALLBACK_DEPTH { 1u64 } else { 0u64 }
+            port_wave_abi.WAVE_HOST_OK
+        }
+        2u64 => {
+            let va = req.a0
+            if va == 0u64 {
+                return port_wave_abi.WAVE_HOST_OK
+            }
+            if resolve_dispatch_va(va).is_some() {
+                rep.r0 = 1u64
+                rep.r1 = 1u64
+                return port_wave_abi.WAVE_HOST_OK
+            }
+            let thunk_opt = with_meta(h) { mut m => m.thunk_map.get_cloned(va) }
+            if thunk_opt is .Some(tv) {
+                rep.r0 = 1u64
+                rep.r1 = wave_gen_nz(wave_gen_mix(2u64, tv))
+                return port_wave_abi.WAVE_HOST_OK
+            }
+            let in_pe = with_mapper(h) { mut slot =>
+                if slot is .Some(m) { m.is_guest_pe_code(va) } else { false }
+            }
+            let cgen = win32_ntdll.code_gen()
+            if in_pe {
+                rep.r0 = 1u64
+                rep.r1 = match wave_gen_query_mbi(h, va) {
+                    .Some((ab, rsz, _, _, _, _)) => wave_gen_nz(wave_gen_mix(wave_gen_mix(wave_gen_mix(3u64, ab), rsz), cgen))
+                    .None => wave_gen_nz(wave_gen_mix(4u64, cgen))
+                }
+                return port_wave_abi.WAVE_HOST_OK
+            }
+            if wave_gen_query_mbi(h, va) is .Some((ab, rsz, _, st, prot, _)) {
+                if st == WAVE_MEM_COMMIT && win32_ntdll.is_exec_protect(prot) {
+                    rep.r0 = 1u64
+                    rep.r1 = wave_gen_nz(wave_gen_mix(wave_gen_mix(wave_gen_mix(5u64, ab), rsz), cgen))
+                }
+            }
+            port_wave_abi.WAVE_HOST_OK
+        }
+        3u64 => {
+            if wave_gen_query_mbi(h, req.a0) is .Some((ab, rsz, ap, st, prot, mtype)) {
+                if ab != 0u64 && st != WAVE_MEM_FREE && wave_gen_is_backed_type(mtype) {
+                    rep.r0 = 1u64
+                    rep.r1 = wave_gen_alloc_token(ab, rsz, ap, prot, mtype)
+                }
+            }
+            port_wave_abi.WAVE_HOST_OK
+        }
+        4u64 => {
+            if req.a1 == 0u64 { return port_wave_abi.WAVE_HOST_OK }
+            let .Ok(last) = try std.u64.checked_add(req.a0, req.a1 - 1u64) else {
+                return port_wave_abi.WAVE_HOST_OK
+            }
+            if wave_gen_query_mbi(h, req.a0) is .Some((ab1, rsz1, ap1, st1, p1, mt1)) {
+                if ab1 != 0u64 && st1 != WAVE_MEM_FREE && wave_gen_is_backed_type(mt1) {
+                    if wave_gen_query_mbi(h, last) is .Some((ab2, _, ap2, st2, p2, mt2)) {
+                        if ab1 == ab2 && st2 != WAVE_MEM_FREE && mt1 == mt2 {
+                            let is_exec = win32_ntdll.is_exec_protect(p1)
+                                || win32_ntdll.is_exec_protect(ap1)
+                                || win32_ntdll.is_exec_protect(p2)
+                                || win32_ntdll.is_exec_protect(ap2)
+                            let cgen = if is_exec { win32_ntdll.code_gen() } else { 0u64 }
+                            let pm = ap1.to_u64() | (mt1.to_u64() << 32u32)
+                            rep.r0 = 1u64
+                            rep.r1 = wave_gen_nz(wave_gen_mix(wave_gen_mix(wave_gen_mix(wave_gen_mix(7u64, ab1), rsz1), pm), cgen))
+                        }
+                    }
+                }
+            }
+            port_wave_abi.WAVE_HOST_OK
+        }
+        5u64 => {
+            if wave_gen_query_mbi(h, req.a0) is .Some((ab1, rsz1, _, st1, _, mt1)) {
+                if ab1 != 0u64 && st1 != WAVE_MEM_FREE && wave_gen_is_backed_type(mt1) {
+                    if wave_gen_query_mbi(h, req.a1) is .Some((ab2, rsz2, _, st2, _, mt2)) {
+                        if ab1 == ab2 && rsz1 == rsz2 && st2 != WAVE_MEM_FREE && mt1 == mt2 {
+                            rep.r0 = 1u64
+                        }
+                    }
+                }
+            }
+            port_wave_abi.WAVE_HOST_OK
+        }
+        _ => port_wave_abi.WAVE_HOST_NOT_SUPPORTED
+    }
+}

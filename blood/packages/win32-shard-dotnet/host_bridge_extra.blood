@@ -359,25 +359,20 @@ priv fn wdn_registered_subject_cn(
     .Ok(move text)
 }
 
-priv fn wdn_icu_b_default_conv_unavail(
-    mut st: win32_icu_b.IcuBState,
-) -> u64 needs { port_guest_mem.GuestMemSys } {
-    provide { win32_icu_b.IcuBHost.Unavailable } {
-        win32_icu_b.ucnv_get_default_name_helper(mut st)
-    }
-}
-
 priv fn wdn_icu_default_converter_name(
     sh: std.sync.Shared<port_wave_abi.ShardPkgTable>,
 ) -> Option<Vec<u8>> needs { port_guest_mem.GuestMemSys, port_wave_abi.WaveHostSys } {
-    let va = sh.with { tbl =>
-        match tbl.claim<Vec<win32_icu_b.IcuBState>>(SLOT_ICU_B, 0u64) {
-            .Claimed { lease, value } => {
-                let p = if value.is_empty() { 0u64 } else { wdn_icu_b_default_conv_unavail(mut value[0]) }
-                tbl.release<Vec<win32_icu_b.IcuBState>>(SLOT_ICU_B, move lease, move value)
-                p
+    let bh = sh.share()
+    let va = provide { WaveIcuBHost(move bh) } {
+        sh.with { tbl =>
+            match tbl.claim<Vec<win32_icu_b.IcuBState>>(SLOT_ICU_B, 0u64) {
+                .Claimed { lease, value } => {
+                    let p = if value.is_empty() { 0u64 } else { win32_icu_b.ucnv_get_default_name_helper(mut value[0]) }
+                    tbl.release<Vec<win32_icu_b.IcuBState>>(SLOT_ICU_B, move lease, move value)
+                    p
+                }
+                .Reentrant | .Contended | .Invalid => 0u64
             }
-            .Reentrant | .Contended | .Invalid => 0u64
         }
     }
     if va == 0u64 { return .None }
