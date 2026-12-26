@@ -1229,6 +1229,8 @@ pub struct CmdRuntime {
     priv present_cache: PresentBlitCache
     priv rect_clear_cache: RectClearCache
     priv indirect_clamp_cache: IndirectClampCache
+    /// Shared scratch `MTL4CounterHeap` ring for staged timestamp query heaps.
+    priv ts_scratch: TimestampScratchPool
 }
 
 /// Construct an empty `CmdRuntime` with replay-log recording disabled by default.
@@ -1251,6 +1253,7 @@ pub fn CmdRuntime.new_with_replay(record_replay: bool) -> CmdRuntime {
         present_cache: PresentBlitCache.empty()
         rect_clear_cache: RectClearCache.empty()
         indirect_clamp_cache: IndirectClampCache.empty()
+        ts_scratch: TimestampScratchPool.new()
     }
 }
 
@@ -1428,6 +1431,7 @@ pub fn CmdRuntime.destroy(mut rt: CmdRuntime) needs { port_metal4.Metal4Ffi, por
     rt.present_cache.release()
     rt.rect_clear_cache.release()
     rt.indirect_clamp_cache.release()
+    rt.ts_scratch.destroy()
     if !rt.scratch.scratch_residency.is_null() {
         let keys = rt.scratch.scratch_refs.keys_view()
         let to_rm: Vec<port_metal4.MtlHandle> = Vec.with_capacity(keys.len())

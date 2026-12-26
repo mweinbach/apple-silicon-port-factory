@@ -20,10 +20,15 @@ pub fn query_perf_frequency() -> i64 needs { port_guest_mem.GuestMemSys } {
     port_guest_mem.cntfrq().cast_signed()
 }
 
-/// `_Xtime_get_ticks() -> i64`: 100-nanosecond ticks since 1970-01-01T00:00:00Z
-/// plus `state.config.utc_offset_ticks` (honors `RuntimeClock.frozen_filetime()`).
-pub fn xtime_get_ticks(
-    state: MsvcpState,
+/// Return the configured UTC offset in 100-ns ticks so unlocked host wait loops
+/// can advance `xtime` deadlines without holding `MsvcpState`.
+pub fn msvcp_utc_offset_ticks(state: MsvcpState) -> i64 {
+    state.config.utc_offset_ticks
+}
+
+/// `_Xtime_get_ticks() -> i64` given a pre-read `utc_offset_ticks`.
+pub fn xtime_get_ticks_with_offset(
+    utc_offset_ticks: i64,
 ) -> i64 needs { std.sys.Clock, win32_abi_core.RuntimeClock } {
     let base: i64 = match win32_abi_core.RuntimeClock.frozen_filetime() {
         .Some(ft) => {
@@ -48,7 +53,15 @@ pub fn xtime_get_ticks(
             std.i64.div_floor(ts.ns, 100)
         }
     }
-    std.i64.saturating_add(base, state.config.utc_offset_ticks)
+    std.i64.saturating_add(base, utc_offset_ticks)
+}
+
+/// `_Xtime_get_ticks() -> i64`: 100-nanosecond ticks since 1970-01-01T00:00:00Z
+/// plus `state.config.utc_offset_ticks` (honors `RuntimeClock.frozen_filetime()`).
+pub fn xtime_get_ticks(
+    state: MsvcpState,
+) -> i64 needs { std.sys.Clock, win32_abi_core.RuntimeClock } {
+    xtime_get_ticks_with_offset(state.config.utc_offset_ticks)
 }
 
 /// `xtime_get(xt, type) -> int`: populates 16-byte `{ sec: i64, nsec: i32, pad: i32 }`
@@ -888,7 +901,10 @@ priv fn cnd_destroy_internal(
         }
         state.at_thread_exit = move kept
     }
-    state_free(mut state, entry.slot_va)
+    let waiters = (try port_guest_mem.atomic_load_u64(entry.slot_va + CND_SLOT_WAITERS, .Acquire)).ok() ?? 0
+    if waiters == 0 {
+        state_free(mut state, entry.slot_va)
+    }
     if free_guest_block && entry.heap_owned {
         state_free(mut state, cnd_va)
     }
@@ -956,7 +972,9 @@ pub fn cnd_broadcast(
     THRD_SUCCESS
 }
 
-priv fn cnd_try_consume_wake(slot_va: u64, snap_bgen: u64) -> bool needs { port_guest_mem.GuestMemSys } {
+/// Attempt to consume a pending `_Cnd_signal` token or observe a `_Cnd_broadcast`
+/// generation advance on `slot_va` without holding `MsvcpState`.
+pub fn cnd_try_consume_wake(slot_va: u64, snap_bgen: u64) -> bool needs { port_guest_mem.GuestMemSys } {
     let cur_bgen = (try port_guest_mem.atomic_load_u64(slot_va + CND_SLOT_BROADCAST_GEN, .Acquire)).ok() ?? snap_bgen
     if cur_bgen != snap_bgen {
         return true
@@ -995,32 +1013,81 @@ priv fn cnd_wait_slot_ms(
     false
 }
 
+/// Prepared wait handle returned by `cnd_wait_begin` so the host can release
+/// its `MsvcpState` lock while waiting for `_Cnd_signal` / `_Cnd_broadcast`.
+@derive(Copy, Eq, Show)
+pub struct CndWaitPrep {
+    pub slot_va: u64
+    pub snap_bgen: u64
+    pub saved_count: u32
+}
+
+/// Register the calling thread as a waiter on `cnd_va`, snapshot its broadcast
+/// generation, and release all recursion levels of `mtx_va`.
+pub fn cnd_wait_begin(
+    mut state: MsvcpState,
+    cnd_va: u64,
+    mtx_va: u64,
+) -> Option<CndWaitPrep> needs { port_guest_mem.GuestMemSys } {
+    if state.destroyed || cnd_va == 0 || mtx_va == 0 {
+        return .None
+    }
+    let .Some(cnd_entry) = cnd_ensure(mut state, cnd_va) else { return .None }
+    let .Some(mtx_entry) = state.mutexes.get_cloned(mtx_va) else { return .None }
+    let tid = current_tid()
+    if mtx_entry.owner_tid != tid || mtx_entry.count == 0 {
+        return .None
+    }
+    let saved_count = mtx_entry.count
+    let slot_va = cnd_entry.slot_va
+    let snap_bgen = (try port_guest_mem.atomic_load_u64(slot_va + CND_SLOT_BROADCAST_GEN, .Acquire)).ok() ?? 0
+    let _ = (try port_guest_mem.atomic_fetch_add_u64(slot_va + CND_SLOT_WAITERS, 1, .AcqRel)).ok()
+    for _ in 0u64..saved_count.to_u64() {
+        let _ = mtx_unlock(mut state, mtx_va)
+    }
+    .Some(CndWaitPrep { slot_va, snap_bgen, saved_count })
+}
+
+/// Decrement the active waiter count for a slot obtained from `cnd_wait_begin`
+/// or `concrt_cv_wait_begin` without holding `MsvcpState`.
+pub fn cnd_wait_leave(slot_va: u64) needs { port_guest_mem.GuestMemSys } {
+    let _ = (try port_guest_mem.atomic_fetch_sub_u64(slot_va + CND_SLOT_WAITERS, 1, .AcqRel)).ok()
+}
+
+/// Restore recursion depth `saved_count` after re-acquiring `mtx_va` once.
+pub fn cnd_wait_restore_count(
+    mut state: MsvcpState,
+    mtx_va: u64,
+    saved_count: u32,
+) needs { port_guest_mem.GuestMemSys } {
+    if saved_count <= 1 { return }
+    let tid = current_tid()
+    if state.mutexes.get_cloned(mtx_va) is .Some(re) {
+        for _ in 1u64..saved_count.to_u64() {
+            let _ = re.lock.try_acquire_as(tid)
+        }
+        state.mutexes.insert(mtx_va, MtxEntry {
+            mtx_va: re.mtx_va
+            mtx_type: re.mtx_type
+            lock: re.lock
+            count: saved_count
+            owner_tid: tid
+            heap_owned: re.heap_owned
+            concrt_va: re.concrt_va
+        })
+        mirror_mtx_guest(mtx_va, re.mtx_type, current_tid_u32(), saved_count)
+    }
+}
+
 priv fn cnd_wait_internal(
     mut state: MsvcpState,
     cnd_va: u64,
     mtx_va: u64,
     target_hns_opt: Option<i64>,
 ) -> i32 needs { port_guest_mem.GuestMemSys, std.sys.Clock, win32_abi_core.RuntimeClock } {
-    if state.destroyed || cnd_va == 0 || mtx_va == 0 {
-        return THRD_ERROR
-    }
-    let .Some(cnd_entry) = cnd_ensure(mut state, cnd_va) else { return THRD_ERROR }
-    let .Some(mtx_entry) = state.mutexes.get_cloned(mtx_va) else { return THRD_ERROR }
-    let tid = current_tid()
-    if mtx_entry.owner_tid != tid || mtx_entry.count == 0 {
-        return THRD_ERROR
-    }
-    let saved_count = mtx_entry.count
-    let slot_va = cnd_entry.slot_va
-
-    // Register as waiter and snapshot broadcast generation before releasing `mtx`.
-    let snap_bgen = (try port_guest_mem.atomic_load_u64(slot_va + CND_SLOT_BROADCAST_GEN, .Acquire)).ok() ?? 0
-    let _ = (try port_guest_mem.atomic_fetch_add_u64(slot_va + CND_SLOT_WAITERS, 1, .AcqRel)).ok()
-
-    // Release all recursion levels of `mtx`.
-    for _ in 0u64..saved_count.to_u64() {
-        let _ = mtx_unlock(mut state, mtx_va)
-    }
+    let .Some(prep) = cnd_wait_begin(mut state, cnd_va, mtx_va) else { return THRD_ERROR }
+    let slot_va = prep.slot_va
+    let snap_bgen = prep.snap_bgen
 
     let woke = false
     if cnd_try_consume_wake(slot_va, snap_bgen) {
@@ -1057,28 +1124,9 @@ priv fn cnd_wait_internal(
         }
     }
 
-    let _ = (try port_guest_mem.atomic_fetch_sub_u64(slot_va + CND_SLOT_WAITERS, 1, .AcqRel)).ok()
-
-    // Re-acquire `mtx` preserving the exact recursion count saved before waiting.
+    cnd_wait_leave(slot_va)
     let _ = mtx_lock(mut state, mtx_va)
-    if saved_count > 1 {
-        if state.mutexes.get_cloned(mtx_va) is .Some(re) {
-            for _ in 1u64..saved_count.to_u64() {
-                let _ = re.lock.try_acquire_as(tid)
-            }
-            state.mutexes.insert(mtx_va, MtxEntry {
-                mtx_va: re.mtx_va
-                mtx_type: re.mtx_type
-                lock: re.lock
-                count: saved_count
-                owner_tid: tid
-                heap_owned: re.heap_owned
-                concrt_va: re.concrt_va
-            })
-            mirror_mtx_guest(mtx_va, re.mtx_type, current_tid_u32(), saved_count)
-        }
-    }
-
+    cnd_wait_restore_count(mut state, mtx_va, prep.saved_count)
     if woke { THRD_SUCCESS } else { THRD_TIMEDOUT }
 }
 

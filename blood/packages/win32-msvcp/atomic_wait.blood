@@ -86,6 +86,81 @@ priv fn atomic_load_width(addr: u64, size: u64) -> Option<u64> needs { port_gues
     }
 }
 
+/// Outcome of `atomic_wait_direct_begin` so the host can release `MsvcpState`
+/// while waiting for the address value or notify generation to change.
+@derive(Copy, Eq, Show)
+pub enum AtomicWaitBegin {
+    Done(i32)
+    Wait { slot_va: u64, snap_gen: u64, expected: u64 }
+}
+
+/// Poll whether a direct atomic wait prepared by `atomic_wait_direct_begin`
+/// should wake (value changed or notify generation advanced), without `MsvcpState`.
+pub fn atomic_wait_direct_poll(
+    storage: u64,
+    size: u64,
+    expected: u64,
+    slot_va: u64,
+    snap_gen: u64,
+) -> bool needs { port_guest_mem.GuestMemSys } {
+    if atomic_load_width(storage, size) is .Some(cur) && cur != expected {
+        return true
+    }
+    let cur_gen = (try port_guest_mem.atomic_load_u64(slot_va, .Acquire)).ok() ?? snap_gen
+    cur_gen != snap_gen
+}
+
+priv fn prepare_direct_wait(
+    mut state: MsvcpState,
+    storage: u64,
+    expected: u64,
+    size: u64,
+    timeout_ms: u32,
+) -> AtomicWaitBegin needs { port_guest_mem.GuestMemSys } {
+    let .Some(cur0) = atomic_load_width(storage, size) else {
+        win32_rt_base.tls_set_last_error(win32_abi_core.ERROR_INVALID_PARAMETER)
+        return .Done(0)
+    }
+    if cur0 != expected {
+        return .Done(1)
+    }
+    if timeout_ms == 0 {
+        win32_rt_base.tls_set_last_error(win32_abi_core.ERROR_TIMEOUT)
+        return .Done(0)
+    }
+    let .Some(entry) = ensure_direct_waiter(mut state, storage) else {
+        win32_rt_base.tls_set_last_error(win32_abi_core.ERROR_NOT_ENOUGH_MEMORY)
+        return .Done(0)
+    }
+    let slot_va = entry.slot_va
+    let snap_gen = (try port_guest_mem.atomic_load_u64(slot_va, .Acquire)).ok() ?? 0
+    .Wait { slot_va, snap_gen, expected }
+}
+
+/// Validate arguments and prepare a `__std_atomic_wait_direct` wait so the host
+/// can sleep without holding `MsvcpState`.
+pub fn atomic_wait_direct_begin(
+    mut state: MsvcpState,
+    storage: u64,
+    cmp: u64,
+    size: u64,
+    timeout_ms: u32,
+) -> AtomicWaitBegin needs { port_guest_mem.GuestMemSys } {
+    if state.destroyed || storage == 0 || cmp == 0 {
+        win32_rt_base.tls_set_last_error(win32_abi_core.ERROR_INVALID_PARAMETER)
+        return .Done(0)
+    }
+    if size != 1 && size != 2 && size != 4 && size != 8 {
+        win32_rt_base.tls_set_last_error(win32_abi_core.ERROR_INVALID_PARAMETER)
+        return .Done(0)
+    }
+    let .Some(expected) = read_comparand(cmp, size) else {
+        win32_rt_base.tls_set_last_error(win32_abi_core.ERROR_INVALID_PARAMETER)
+        return .Done(0)
+    }
+    prepare_direct_wait(mut state, storage, expected, size, timeout_ms)
+}
+
 priv fn wait_on_direct_value(
     mut state: MsvcpState,
     storage: u64,
@@ -93,34 +168,17 @@ priv fn wait_on_direct_value(
     size: u64,
     timeout_ms: u32,
 ) -> i32 needs { port_guest_mem.GuestMemSys } {
-    let .Some(cur0) = atomic_load_width(storage, size) else {
-        win32_rt_base.tls_set_last_error(win32_abi_core.ERROR_INVALID_PARAMETER)
-        return 0
+    let (slot_va, snap_gen) = match prepare_direct_wait(mut state, storage, expected, size, timeout_ms) {
+        .Done(rc) => return rc
+        .Wait { slot_va, snap_gen, .. } => (slot_va, snap_gen)
     }
-    if cur0 != expected {
-        return 1
-    }
-    if timeout_ms == 0 {
-        win32_rt_base.tls_set_last_error(win32_abi_core.ERROR_TIMEOUT)
-        return 0
-    }
-    let .Some(entry) = ensure_direct_waiter(mut state, storage) else {
-        win32_rt_base.tls_set_last_error(win32_abi_core.ERROR_NOT_ENOUGH_MEMORY)
-        return 0
-    }
-    let slot_va = entry.slot_va
-    let snap_gen = (try port_guest_mem.atomic_load_u64(slot_va, .Acquire)).ok() ?? 0
     let (has_dl, dl, freq) = make_deadline_ms(timeout_ms)
     let spin: u32 = 0
     let flag_opt: Option<std.sync.WaitFlag> = .None
     defer close_wait_flag(mut flag_opt)
     while wait_backoff(has_dl, dl, freq, spin, mut flag_opt) {
         spin = if spin < SPIN_ITERS_BEFORE_SLEEP { spin + 1 } else { spin }
-        if atomic_load_width(storage, size) is .Some(cur) && cur != expected {
-            return 1
-        }
-        let cur_gen = (try port_guest_mem.atomic_load_u64(slot_va, .Acquire)).ok() ?? snap_gen
-        if cur_gen != snap_gen {
+        if atomic_wait_direct_poll(storage, size, expected, slot_va, snap_gen) {
             return 1
         }
     }

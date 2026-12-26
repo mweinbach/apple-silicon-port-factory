@@ -861,25 +861,38 @@ pub fn concrt_rwl_unlock(mut state: MsvcpState, this_va: u64) needs { port_guest
 
 // --- `Concurrency::details::_Condition_variable` ---
 
+/// Register as a waiter on ConCRT `_Condition_variable` `cv_va` and release
+/// `cs_va` so the host can sleep without holding `MsvcpState`.
+pub fn concrt_cv_wait_begin(
+    mut state: MsvcpState,
+    cv_va: u64,
+    cs_va: u64,
+) -> Option<(u64, u64)> needs { port_guest_mem.GuestMemSys } {
+    if state.destroyed || cv_va == 0 || cs_va == 0 { return .None }
+    let .Some(cnd_entry) = cnd_ensure(mut state, cv_va) else { return .None }
+    let .Some(lock_entry) = state.concrt_locks.get_cloned(cs_va) else { return .None }
+    let tid = current_tid()
+    let owner = (try lock_entry.lock.owner_tid()).ok() ?? 0
+    if owner != tid { return .None }
+    let slot_va = cnd_entry.slot_va
+    let snap_bgen = (try port_guest_mem.atomic_load_u64(slot_va + CND_SLOT_BROADCAST_GEN, .Acquire)).ok() ?? 0
+    let _ = (try port_guest_mem.atomic_fetch_add_u64(slot_va + CND_SLOT_WAITERS, 1, .AcqRel)).ok()
+    let _ = (try lock_entry.lock.release_as(tid)).is_ok()
+    .Some((slot_va, snap_bgen))
+}
+
 priv fn concrt_cv_wait_for(
     mut state: MsvcpState,
     cv_va: u64,
     cs_va: u64,
     timeout_ms: u32,
 ) -> bool needs { port_guest_mem.GuestMemSys } {
-    if state.destroyed || cv_va == 0 || cs_va == 0 { return false }
-    let .Some(cnd_entry) = cnd_ensure(mut state, cv_va) else { return false }
-    let .Some(lock_entry) = state.concrt_locks.get_cloned(cs_va) else { return false }
-    let tid = current_tid()
-    let owner = (try lock_entry.lock.owner_tid()).ok() ?? 0
-    if owner != tid { return false }
-    let slot_va = cnd_entry.slot_va
-    let snap_bgen = (try port_guest_mem.atomic_load_u64(slot_va + CND_SLOT_BROADCAST_GEN, .Acquire)).ok() ?? 0
-    let _ = (try port_guest_mem.atomic_fetch_add_u64(slot_va + CND_SLOT_WAITERS, 1, .AcqRel)).ok()
-    let _ = (try lock_entry.lock.release_as(tid)).is_ok()
+    let .Some((slot_va, snap_bgen)) = concrt_cv_wait_begin(mut state, cv_va, cs_va) else { return false }
     let woke = cnd_wait_slot_ms(slot_va, snap_bgen, timeout_ms)
-    let _ = (try port_guest_mem.atomic_fetch_sub_u64(slot_va + CND_SLOT_WAITERS, 1, .AcqRel)).ok()
-    let _ = lock_entry.lock.wait_as(tid, win32_abi_core.INFINITE)
+    cnd_wait_leave(slot_va)
+    if state.concrt_locks.get_cloned(cs_va) is .Some(lock_entry) {
+        let _ = lock_entry.lock.wait_as(current_tid(), win32_abi_core.INFINITE)
+    }
     woke
 }
 

@@ -826,3 +826,97 @@ test "edge cases constexpr mutex getconcrtcs coherence concrt cv blocking locks 
         }
     }
 }
+
+test "split unlocked wait helpers for cnd atomic_wait_direct and concrt cv" {
+    provide {
+        port_guest_mem.GuestMemSys,
+        std.sys.Clock.Fixed,
+        win32_abi_core.RuntimeClock.Fixed(0, .Some(win32_abi_core.EPOCH_DIFF_100NS + 50_000_000)),
+    } {
+        let page = alloc_test_page()
+        defer free_test_page(page)
+        let st_opt = (try MsvcpState.default_new()).ok()
+        assert st_opt.is_some()
+        if move st_opt is .Some(st) {
+            defer st.destroy()
+
+            // Recursive `_Mtx_t` + `_Cnd_wait` split begin/signal/leave/restore.
+            let m_va = page + 64
+            let c_va = page + 192
+            mtx_init_in_situ(mut st, m_va, MTX_RECURSIVE)
+            cnd_init_in_situ(mut st, c_va)
+            assert mtx_lock(mut st, m_va) == THRD_SUCCESS
+            assert mtx_lock(mut st, m_va) == THRD_SUCCESS
+            let .Some(prep) = cnd_wait_begin(mut st, c_va, m_va) else {
+                assert false
+                return
+            }
+            assert prep.saved_count == 2
+            assert mtx_current_owns(st, m_va) == 0
+            assert !cnd_try_consume_wake(prep.slot_va, prep.snap_bgen)
+            assert cnd_signal(mut st, c_va) == THRD_SUCCESS
+            assert cnd_try_consume_wake(prep.slot_va, prep.snap_bgen)
+            assert !cnd_try_consume_wake(prep.slot_va, prep.snap_bgen)
+            cnd_wait_leave(prep.slot_va)
+            assert mtx_trylock(mut st, m_va) == THRD_SUCCESS
+            cnd_wait_restore_count(mut st, m_va, prep.saved_count)
+            assert mtx_unlock(mut st, m_va) == THRD_SUCCESS
+            assert mtx_current_owns(st, m_va) == 1
+            assert mtx_unlock(mut st, m_va) == THRD_SUCCESS
+            assert mtx_current_owns(st, m_va) == 0
+
+            // Broadcast wakes via generation advance.
+            assert mtx_lock(mut st, m_va) == THRD_SUCCESS
+            let .Some(prep2) = cnd_wait_begin(mut st, c_va, m_va) else {
+                assert false
+                return
+            }
+            assert cnd_broadcast(mut st, c_va) == THRD_SUCCESS
+            assert cnd_try_consume_wake(prep2.slot_va, prep2.snap_bgen)
+            cnd_wait_leave(prep2.slot_va)
+            cnd_destroy_in_situ(mut st, c_va)
+            mtx_destroy_in_situ(mut st, m_va)
+
+            // Direct atomic wait split begin/poll/notify and value change.
+            let aw_s = page + 320
+            let aw_c = page + 336
+            port_guest_mem.GuestMemSys.wr_u32(aw_s, 7u32)
+            port_guest_mem.GuestMemSys.wr_u32(aw_c, 7u32)
+            let AtomicWaitBegin.Wait { slot_va, snap_gen, expected } = atomic_wait_direct_begin(mut st, aw_s, aw_c, 4, 100) else {
+                assert false
+                return
+            }
+            assert !atomic_wait_direct_poll(aw_s, 4, expected, slot_va, snap_gen)
+            atomic_notify_one_direct(mut st, aw_s)
+            assert atomic_wait_direct_poll(aw_s, 4, expected, slot_va, snap_gen)
+            let AtomicWaitBegin.Wait { slot_va: s2, snap_gen: g2, expected: e2 } = atomic_wait_direct_begin(mut st, aw_s, aw_c, 4, 100) else {
+                assert false
+                return
+            }
+            port_guest_mem.GuestMemSys.wr_u32(aw_s, 8u32)
+            assert atomic_wait_direct_poll(aw_s, 4, e2, s2, g2)
+            assert atomic_wait_direct_begin(mut st, aw_s, aw_c, 4, 100) == .Done(1)
+
+            // ConCRT `_Condition_variable` split begin/signal/leave/re-acquire.
+            let cs = page + 448
+            let cv = page + 512
+            let _ = dispatch_msvcp(mut st, "??0critical_section@Concurrency@@QEAA@XZ", cs, 0, 0, 0, 0)
+            let _ = dispatch_msvcp(mut st, "??0_Condition_variable@details@Concurrency@@QEAA@XZ", cv, 0, 0, 0, 0)
+            let _ = dispatch_msvcp(mut st, "?lock@critical_section@Concurrency@@QEAAXXZ", cs, 0, 0, 0, 0)
+            let .Some((cslot, cbgen)) = concrt_cv_wait_begin(mut st, cv, cs) else {
+                assert false
+                return
+            }
+            assert !cnd_try_consume_wake(cslot, cbgen)
+            assert cnd_signal(mut st, cv) == THRD_SUCCESS
+            assert cnd_try_consume_wake(cslot, cbgen)
+            cnd_wait_leave(cslot)
+            assert concrt_cs_try_lock(mut st, cs)
+            concrt_cs_unlock(st, cs)
+            let _ = dispatch_msvcp(mut st, "??1_Condition_variable@details@Concurrency@@QEAA@XZ", cv, 0, 0, 0, 0)
+            let _ = dispatch_msvcp(mut st, "??1critical_section@Concurrency@@QEAA@XZ", cs, 0, 0, 0, 0)
+
+            assert xtime_get_ticks_with_offset(msvcp_utc_offset_ticks(st)) == xtime_get_ticks(st)
+        }
+    }
+}

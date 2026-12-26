@@ -1,0 +1,317 @@
+// SPDX-License-Identifier: MIT OR Apache-2.0
+namespace d3d12_cmdlist
+
+priv const TS_SCRATCH_TOTAL_SLICES: u64 = 256
+
+/// Packed slice descriptor returned when leasing a disjoint 64-slot region of
+/// `CmdRuntime`'s shared scratch `MTL4CounterHeap` ring (16 bytes).
+@derive(Copy, Eq)
+struct TimestampScratchSlice {
+    packed_id: u16
+    base_slot: u16
+    heap: port_metal4.CounterHeap
+}
+
+/// Snapshot of `CmdRuntime`'s timestamp scratch counter-heap ring.
+@derive(Copy, Eq, Show)
+pub struct TimestampScratchStats {
+    pub scratch_heaps: u32
+    pub free_slices: u32
+}
+
+/// Runtime-owned shared ring of hardware `MTL4CounterHeap` slices feeding large
+/// (`count > 4096`) or overflow (`>= 16` direct heaps) timestamp query heaps.
+struct TimestampScratchPool {
+    heaps: Vec<port_metal4.CounterHeap>
+    slice_refs: [u32; 256]
+    free_slices: Vec<u16>
+}
+
+fn TimestampScratchPool.new() -> TimestampScratchPool {
+    TimestampScratchPool {
+        heaps: []
+        slice_refs: [0u32; 256]
+        free_slices: []
+    }
+}
+
+priv fn slice_from_packed(packed: u16, heap: port_metal4.CounterHeap) -> TimestampScratchSlice {
+    let si = packed % 64u16
+    TimestampScratchSlice {
+        packed_id: packed
+        base_slot: si * d3d12_resources.TS_SCRATCH_SLICE_LEN.to_u16()
+        heap
+    }
+}
+
+priv fn TimestampScratchPool.acquire_slice(
+    mut p: TimestampScratchPool,
+    mtl: port_metal4.Device,
+) -> Option<TimestampScratchSlice> needs { port_metal4.Metal4Ffi } fails { CmdError } {
+    if (try p.free_slices.pop()) is .Ok(pid) {
+        let hi = (pid / 64u16).to_u64()
+        p.slice_refs[pid.to_u64()] = 1u32
+        return .Some(slice_from_packed(pid, p.heaps[hi]))
+    }
+    if p.heaps.len() >= d3d12_resources.TS_SCRATCH_MAX_HEAPS.to_u64() {
+        return .None
+    }
+    let entry = mtl.counter_heap_entry_size(port_metal4.COUNTER_HEAP_TYPE_TIMESTAMP)
+    if entry != 8u64 {
+        fail .OutOfMemory { message: "timestamp counter heap entries are $entry bytes, expected 8" }
+    }
+    let hi = p.heaps.len().to_u16()
+    let fresh = try {
+        port_metal4.CounterHeap.new(
+            mtl,
+            port_metal4.COUNTER_HEAP_TYPE_TIMESTAMP,
+            d3d12_resources.TS_SCRATCH_HEAP_ENTRIES,
+            "d3d12-ts-scratch-$hi",
+        )?
+    } catch { e => fail err_from_metal_alloc(e) }
+    p.heaps.push(fresh)
+    let base = hi * 64u16
+    for k in 0u16..63u16 {
+        p.free_slices.push(base + (63u16 - k))
+    }
+    p.slice_refs[base.to_u64()] = 1u32
+    .Some(slice_from_packed(base, fresh))
+}
+
+fn TimestampScratchPool.retain_slice(mut p: TimestampScratchPool, packed_id: u16) {
+    let idx = packed_id.to_u64()
+    if idx < TS_SCRATCH_TOTAL_SLICES && p.slice_refs[idx] > 0u32 && p.slice_refs[idx] < std.u32.MAX {
+        p.slice_refs[idx] += 1u32
+    }
+}
+
+fn TimestampScratchPool.release_slice(mut p: TimestampScratchPool, packed_id: u16) {
+    let idx = packed_id.to_u64()
+    if idx < TS_SCRATCH_TOTAL_SLICES && p.slice_refs[idx] > 0u32 {
+        p.slice_refs[idx] -= 1u32
+        if p.slice_refs[idx] == 0u32 {
+            p.free_slices.push(packed_id)
+        }
+    }
+}
+
+fn TimestampScratchPool.destroy(mut p: TimestampScratchPool) needs { port_metal4.Metal4Ffi } {
+    let heaps = std.mem.replace(mut p.heaps, [])
+    for i in 0u64..heaps.len() {
+        if !heaps[i].is_null() {
+            port_metal4.release(heaps[i].handle())
+        }
+    }
+    p.free_slices = []
+    p.slice_refs = [0u32; 256]
+}
+
+/// Return a snapshot of `rt`'s shared timestamp scratch counter-heap ring.
+pub fn CmdRuntime.timestamp_scratch_stats(rt: CmdRuntime) -> TimestampScratchStats {
+    TimestampScratchStats {
+        scratch_heaps: rt.ts_scratch.heaps.len().to_u32()
+        free_slices: rt.ts_scratch.free_slices.len().to_u32()
+    }
+}
+
+/// One staged GPU timestamp waiting to be resolved from this command list's
+/// exclusively-leased scratch `MTL4CounterHeap` slice into a `QueryHeap`'s
+/// GPU-resident backing buffer (`count * 8` bytes).
+@derive(Copy, Eq)
+struct PendingStagedTimestamp {
+    heap: port_metal4.CounterHeap
+    scratch_slot: u32
+    dst_gpu_va: u64
+}
+
+/// Flush all pending staged GPU timestamps from `cl`'s scratch counter-heap
+/// slice into their destination backing buffers via coalesced
+/// `CommandBuffer.resolve_counter_heap` calls.
+fn flush_staged_timestamps_in_place(
+    dev: d3d12_resources.D3d12Device,
+    mut cl: GraphicsCommandList,
+) needs { port_metal4.Metal4Ffi } fails { CmdError } {
+    if cl.enc.pending_staged_ts.is_empty() { return }
+    flush_all_pending_clears(dev, mut cl)?
+    match cl.state.active_encoder {
+        .Render(_) => { cl.enc.enc_written_stages |= STAGE_MASK_RENDER }
+        .Compute(_) => { cl.enc.enc_written_stages |= STAGE_MASK_COMPUTE }
+        .None => {}
+    }
+    end_active_encoder_raw(mut cl.state, mut cl.enc)
+    let pending = std.mem.replace(mut cl.enc.pending_staged_ts, [])
+    let i: u64 = 0u64
+    let n = pending.len()
+    while i < n {
+        let first = pending[i]
+        let first_bits = first.heap.handle().bits()
+        let run: u32 = 1u32
+        while i + run.to_u64() < n {
+            let next = pending[i + run.to_u64()]
+            if next.heap.handle().bits() == first_bits
+                && next.scratch_slot == first.scratch_slot + run
+                && next.dst_gpu_va == first.dst_gpu_va + run.to_u64() * 8u64
+            {
+                run += 1u32
+            } else {
+                break
+            }
+        }
+        let len_bytes = run.to_u64() * 8u64
+        try {
+            cl.cb.resolve_counter_heap(
+                first.heap,
+                first.scratch_slot,
+                run,
+                first.dst_gpu_va,
+                len_bytes,
+                port_metal4.Fence.null(),
+                port_metal4.Fence.null(),
+            )?
+        } catch { e => fail err_from_metal(e) }
+        cl.enc.replay.push(.ResolveCounterHeap {
+            heap: first.heap
+            start: first.scratch_slot
+            count: run
+            dst_va: first.dst_gpu_va
+            dst_len: len_bytes
+        })
+        i += run.to_u64()
+    }
+    cl.enc.pending_barrier.merge(PendingBarrier {
+        after_stages: STAGE_MASK_ALL
+        before_stages: STAGE_MASK_ALL
+        visibility: port_metal4.VISIBILITY_DEVICE
+        needs_render_pass_break: false
+    })
+}
+
+/// Flush all pending staged GPU timestamps on open command list `cmd_id` into
+/// their `QueryHeap` backing buffers (called automatically on `Close` and
+/// before staged `ResolveQueryData`).
+pub fn CmdRuntime.flush_staged_timestamps(
+    mut rt: CmdRuntime,
+    dev: d3d12_resources.D3d12Device,
+    cmd_id: CmdListId,
+) needs { port_metal4.Metal4Ffi } fails { CmdError } {
+    let idx = rt.resolve_cmdlist_index(cmd_id)?
+    let was_open = rt.cmdlists.slots[idx].value.status == .Open
+    let dev_res = try rt.ensure_device(dev)
+    let res = try {
+        require_open(rt.cmdlists.slots[idx].value)?
+        match dev_res { .Ok(_) => {}, .Err(e) => fail e }
+        flush_staged_timestamps_in_place(dev, mut rt.cmdlists.slots[idx].value)?
+    }
+    finish_record_in_place(mut rt.cmdlists.slots[idx].value, was_open, res)?
+}
+
+priv fn alloc_staged_timestamp_slot(
+    dev: d3d12_resources.D3d12Device,
+    mtl: port_metal4.Device,
+    mut pool: TimestampScratchPool,
+    mut cl: GraphicsCommandList,
+) -> (port_metal4.CounterHeap, u32) needs { port_metal4.Metal4Ffi } fails { CmdError } {
+    let need_slice = match cl.enc.ts_scratch_active {
+        .None => true
+        .Some(_) => cl.enc.ts_scratch_cursor >= d3d12_resources.TS_SCRATCH_SLICE_LEN
+    }
+    if need_slice {
+        flush_staged_timestamps_in_place(dev, mut cl)?
+        match pool.acquire_slice(mtl)? {
+            .Some(sl) => {
+                cl.enc.ts_scratch_slices.push(sl.packed_id)
+                retain_aux_once(mut cl, sl.heap.handle())
+                cl.enc.ts_scratch_active = .Some(sl)
+                cl.enc.ts_scratch_cursor = 0u32
+            }
+            .None => {
+                if cl.enc.ts_scratch_active.is_none() {
+                    fail .OutOfMemory {
+                        message: "timestamp scratch pool exhausted (all 256 slices leased by active/in-flight command lists)"
+                    }
+                }
+                let _ = ensure_compute_encoder(dev, mut cl, port_metal4.STAGE_BLIT)?
+                end_active_encoder_raw(mut cl.state, mut cl.enc)
+                cl.enc.ts_scratch_cursor = 0u32
+            }
+        }
+    }
+    let .Some(active) = cl.enc.ts_scratch_active else {
+        fail .Failed { message: "missing active timestamp scratch slice" }
+    }
+    let slot = active.base_slot.to_u32() + cl.enc.ts_scratch_cursor
+    cl.enc.ts_scratch_cursor += 1u32
+    (active.heap, slot)
+}
+
+/// Record a GPU timestamp for a staged `QueryHeap` (backed by
+/// `backing_resource`, 8 bytes per query) into `cmd_id`'s leased scratch
+/// `MTL4CounterHeap` slice and enqueue it for resolve into `backing_resource`.
+pub fn CmdRuntime.write_staged_timestamp(
+    mut rt: CmdRuntime,
+    dev: d3d12_resources.D3d12Device,
+    cmd_id: CmdListId,
+    backing_resource: d3d12_resources.ResourceId,
+    query_index: u32,
+) needs { port_metal4.Metal4Ffi } fails { CmdError } {
+    let idx = rt.resolve_cmdlist_index(cmd_id)?
+    let was_open = rt.cmdlists.slots[idx].value.status == .Open
+    let dev_res = try rt.ensure_device(dev)
+    let res = try {
+        require_open(rt.cmdlists.slots[idx].value)?
+        let mtl = match dev_res { .Ok(m) => m, .Err(e) => fail e }
+        let backing_buf = try {
+            let .Some(b) = dev.get_resource(backing_resource)?.mtl_buffer() else {
+                fail d3d12_resources.D3d12Error.InvalidArg {
+                    message: "staged timestamp backing resource must be a buffer"
+                }
+            }
+            b
+        } catch { e => fail CmdError.from_resource(e) }
+        let dst_off = checked_mul_u64(query_index.to_u64(), 8u64, "staged timestamp offset")?
+        let dst_end = checked_add_u64(dst_off, 8u64, "staged timestamp end")?
+        if dst_end > backing_buf.length() {
+            fail .OutOfBounds { message: "staged timestamp index $query_index exceeds backing buffer" }
+        }
+        let base_va = backing_buf.gpu_address()
+        if base_va == 0u64 {
+            fail .InvalidArg { message: "staged timestamp backing buffer has null GPU address" }
+        }
+        let dst_gpu_va = checked_add_u64(base_va, dst_off, "staged timestamp GPU VA")?
+        let (heap, slot) = alloc_staged_timestamp_slot(dev, mtl, mut rt.ts_scratch, mut rt.cmdlists.slots[idx].value)?
+        retain_aux_once(mut rt.cmdlists.slots[idx].value, backing_buf.handle())
+        match rt.cmdlists.slots[idx].value.state.active_encoder {
+            .Render(re) => {
+                try {
+                    re.write_timestamp(
+                        port_metal4.TIMESTAMP_GRANULARITY_PRECISE,
+                        port_metal4.RENDER_STAGE_FRAGMENT,
+                        heap,
+                        slot,
+                    )?
+                } catch { e => fail err_from_metal(e) }
+                rt.cmdlists.slots[idx].value.enc.enc_written_stages |= STAGE_MASK_RENDER
+                rt.cmdlists.slots[idx].value.enc.replay.push(.WriteTimestamp { target: 2u32, heap, index: slot })
+            }
+            .Compute(ce) => {
+                try {
+                    ce.write_timestamp(port_metal4.TIMESTAMP_GRANULARITY_PRECISE, heap, slot)?
+                } catch { e => fail err_from_metal(e) }
+                rt.cmdlists.slots[idx].value.enc.enc_written_stages |= STAGE_MASK_COMPUTE
+                rt.cmdlists.slots[idx].value.enc.replay.push(.WriteTimestamp { target: 1u32, heap, index: slot })
+            }
+            .None => {
+                try { rt.cmdlists.slots[idx].value.cb.write_timestamp(heap, slot)? } catch {
+                    e => fail err_from_metal(e)
+                }
+                rt.cmdlists.slots[idx].value.enc.replay.push(.WriteTimestamp { target: 0u32, heap, index: slot })
+            }
+        }
+        rt.cmdlists.slots[idx].value.enc.pending_staged_ts.push(PendingStagedTimestamp {
+            heap
+            scratch_slot: slot
+            dst_gpu_va
+        })
+    }
+    finish_record_in_place(mut rt.cmdlists.slots[idx].value, was_open, res)?
+}

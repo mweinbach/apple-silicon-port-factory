@@ -177,12 +177,9 @@ pub fn device_set_residency_priority(
     for i in 0u64..n {
         let .Some(pa) = checked_elem_addr(priorities_va, i, 4) else { return E_INVALIDARG }
         let prio = port_guest_mem.GuestMemSys.rd_u32(pa)
-        if prio != RESIDENCY_PRIORITY_MINIMUM
-            && prio != RESIDENCY_PRIORITY_LOW
-            && prio != RESIDENCY_PRIORITY_NORMAL
-            && prio != RESIDENCY_PRIORITY_HIGH
-            && prio != RESIDENCY_PRIORITY_MAXIMUM
-        {
+        // D3D12 permits intermediate priority values within [MINIMUM, MAXIMUM]
+        // (e.g. `D3D12_RESIDENCY_PRIORITY_NORMAL | 1`), not only the 5 named buckets.
+        if prio < RESIDENCY_PRIORITY_MINIMUM || prio > RESIDENCY_PRIORITY_MAXIMUM {
             return E_INVALIDARG
         }
     }

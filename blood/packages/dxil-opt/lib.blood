@@ -478,10 +478,14 @@ priv fn compile_options_from_config(
         if pp.linked is .Some(linked) {
             let proj = shader_types.FragmentProjection {
                 colors: linked.colors
-                blend_alpha_only: 0u8
+                blend_alpha_only: linked.unspecified_alpha
                 r32_uint: linked.float_bits_to_uint
             }
             opts.native_fragment = .Some(proj)
+            // `linked.colors` retains only shader-written, non-zero-masked RT slots,
+            // so `int_rt_mask` during replanning must match `linked.colors` rather
+            // than the full PSO mask (which may include unwritten integer RTs).
+            opts.int_rt_mask = shader_types.fragment_integer_mask(linked.colors)
         }
     }
     opts
@@ -507,6 +511,7 @@ priv fn replan_shader(
         .Ok(p) => move p
         .Err(e) => fail OptError.from_bind(e)
     }
+    next.config.int_rt_mask = cfg.int_rt_mask
     next.config.function_constants = cfg.function_constants
     // Retain any atomic/serialized storage bases and entry-word initializations proven on `prev_plan`.
     for base in prev_plan.memory.atomics.items_view() {

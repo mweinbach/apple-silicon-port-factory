@@ -307,6 +307,12 @@ priv fn encode_tex_clear_value(
             _ => fail .NotImplemented { message: "ClearUnorderedAccessViewFloat unsupported for format ${fi.name}" }
         }
     }
+    if encode_tex_uint_packed_or_f16(fi, vals) is .Some(enc) {
+        if clear_tex_uint_has_narrow_nan(fi, vals) {
+            fail .NotImplemented { message: "ClearUnorderedAccessViewUint with NaN payload for format ${fi.name} is not implemented" }
+        }
+        return (CLEAR_CLS_FLOAT, enc)
+    }
     match fi.num {
         .Uint => (CLEAR_CLS_UINT, vals)
         .Sint => (CLEAR_CLS_SINT, vals)
@@ -410,26 +416,31 @@ priv fn clear_uav_buffer(
     entry: dxbc_core.DescriptorTableEntry,
     uav_desc_opt: Option<d3d12_resources.UavDesc>,
     vals: [u32; 4],
+    is_float: bool,
     rects: [d3d12_types.Rect],
 ) needs { port_metal4.Metal4Ffi } fails { CmdError } {
-    let (off, byte_len, elem_words): (u64, u64, u32) = match uav_desc_opt {
+    let (off, byte_len, bpe, num_elems, pattern, period): (u64, u64, u64, u64, [u32; 4], u32) = match uav_desc_opt {
         .Some(ud) if ud.view_dimension == d3d12_resources.UAV_DIM_BUFFER => {
             let raw = (ud.flags & d3d12_resources.BUFFER_UAV_FLAG_RAW) != 0u32
-            let (bpe, ew): (u64, u32) = if raw {
-                (4u64, 1u32)
-            } else if ud.structure_byte_stride != 0u32 {
-                (ud.structure_byte_stride.to_u64(), 1u32)
+            let (eb, pat, per): (u64, [u32; 4], u32) = if raw || ud.structure_byte_stride != 0u32 {
+                if is_float {
+                    fail .InvalidArg { message: "ClearUnorderedAccessViewFloat is invalid on raw or structured buffer UAVs" }
+                }
+                let s = if ud.structure_byte_stride != 0u32 { ud.structure_byte_stride.to_u64() } else { 4u64 }
+                (s, [vals[0], vals[0], vals[0], vals[0]], 1u32)
             } else {
-                match ud.format {
-                    41u32 | 42u32 | 43u32 => (4u64, 1u32) // R32_FLOAT/UINT/SINT
-                    16u32 | 17u32 | 18u32 => (8u64, 2u32) // RG32_FLOAT/UINT/SINT
-                    2u32 | 3u32 | 4u32 => (16u64, 4u32)   // RGBA32_FLOAT/UINT/SINT
-                    _ => (std.num.max(d3d12_types.format_info(ud.format).bytes.to_u64(), 4u64), 0u32)
+                match encode_clear_buffer_element(ud.format, vals, is_float) {
+                    .Some((p, per, len)) => (len, p, per)
+                    .None => {
+                        let fi = d3d12_types.format_info(ud.format)
+                        fail .NotImplemented { message: "ClearUnorderedAccessView typed buffer format ${fi.name} is not supported" }
+                    }
                 }
             }
-            let o = checked_mul_u64(ud.first_element, bpe, "UAV clear offset")?
-            let sz = checked_mul_u64(ud.num_elements.to_u64(), bpe, "UAV clear size")?
-            (o, sz, ew)
+            let ne = ud.num_elements.to_u64()
+            let o = checked_mul_u64(ud.first_element, eb, "UAV clear offset")?
+            let sz = checked_mul_u64(ne, eb, "UAV clear size")?
+            (o, sz, eb, ne, pat, per)
         }
         _ => {
             let o = if entry.gpu_va >= base_va && entry.gpu_va < base_va + buf_len {
@@ -439,39 +450,36 @@ priv fn clear_uav_buffer(
             }
             let msz = entry.metadata & dxbc_core.BUF_SIZE_MASK
             let sz = if msz > 0u64 && msz <= buf_len - o { msz } else { buf_len - o }
-            (o, sz, 1u32)
+            (o, sz, 4u64, sz / 4u64, vals, 1u32)
         }
     }
     let _ = checked_range_u64(off, byte_len, buf_len, "ClearUnorderedAccessView buffer range")?
     if byte_len == 0u64 { return }
-    if (off & 3u64) != 0u64 || (byte_len & 3u64) != 0u64 {
-        fail .NotImplemented { message: "ClearUnorderedAccessView requires 4-byte aligned buffer offset and length" }
-    }
-    if elem_words == 0u32 {
-        fail .NotImplemented { message: "ClearUnorderedAccessView buffer format is not supported for non-uniform clears" }
-    }
-    let stride_bytes = elem_words.to_u64() * 4u64
-    if (byte_len % stride_bytes) != 0u64 {
-        fail .NotImplemented { message: "ClearUnorderedAccessView buffer format is not supported for non-uniform clears" }
-    }
-    let total_elems = byte_len / stride_bytes
-    let fill_b = uniform_fill_byte(vals, elem_words)
+    let stride_bytes = period.to_u64() * 4u64
+    let fill_b = uniform_fill_byte(pattern, period)
     let gpu_base = if fill_b.is_some() { 0u64 } else { buf.gpu_address() }
     let dispatched_any = false
     if rects.is_empty() {
+        if (off & 3u64) != 0u64 || (byte_len & 3u64) != 0u64 || (byte_len % stride_bytes) != 0u64 {
+            fail .NotImplemented { message: "ClearUnorderedAccessView requires 4-byte aligned buffer offset and length (${off}+${byte_len})" }
+        }
         dispatched_any = dispatch_clear_buffer_range(
-            mut scratch, mut cache, dev, mut cl, buf, gpu_base, off, total_elems, elem_words, vals, fill_b,
+            mut scratch, mut cache, dev, mut cl, buf, gpu_base, off, byte_len / stride_bytes, period, pattern, fill_b,
         )?
     } else {
         for i in 0u64..rects.len() {
             let r = rects[i]
             if r.right <= r.left || r.bottom <= r.top || r.top > 0 { continue }
-            let e0 = std.num.min(r.left.to_u64(), total_elems)
-            let e1 = std.num.min(r.right.to_u64(), total_elems)
+            let e0 = std.num.min(r.left.to_u64(), num_elems)
+            let e1 = std.num.min(r.right.to_u64(), num_elems)
             if e1 <= e0 { continue }
-            let r_off = checked_add_u64(off, e0 * stride_bytes, "UAV clear rect offset")?
+            let r_off = checked_add_u64(off, e0 * bpe, "UAV clear rect offset")?
+            let r_len = (e1 - e0) * bpe
+            if (r_off & 3u64) != 0u64 || (r_len & 3u64) != 0u64 || (r_len % stride_bytes) != 0u64 {
+                fail .NotImplemented { message: "ClearUnorderedAccessView requires 4-byte aligned buffer rect offset and length (${r_off}+${r_len})" }
+            }
             if dispatch_clear_buffer_range(
-                mut scratch, mut cache, dev, mut cl, buf, gpu_base, r_off, e1 - e0, elem_words, vals, fill_b,
+                mut scratch, mut cache, dev, mut cl, buf, gpu_base, r_off, r_len / stride_bytes, period, pattern, fill_b,
             )? {
                 dispatched_any = true
             }
@@ -731,7 +739,7 @@ priv fn clear_uav_common(
         fail .InvalidArg { message: "ClearUnorderedAccessView resource lacks ALLOW_UNORDERED_ACCESS" }
     }
     if buf_opt is .Some(buf) {
-        clear_uav_buffer(mut scratch, mut cache, dev, mut cl, buf, base_va, rdesc.width, entry, uav_desc_opt, vals, rects)?
+        clear_uav_buffer(mut scratch, mut cache, dev, mut cl, buf, base_va, rdesc.width, entry, uav_desc_opt, vals, is_float, rects)?
         return
     }
     let .Some(tex) = tex_opt else {

@@ -55,9 +55,12 @@ pub const PIPELINE_STATISTICS1_BYTES: u64 = 112
 /// index limit without wrap-around.
 pub const MAX_VISIBILITY_CHUNK_ENTRIES: u32 = 32_768
 
-/// Maximum entries Apple AGX permits in a single `MTL4CounterHeap`.
-/// Larger timestamp heaps are split across contiguous chunks of this size.
-pub const MAX_COUNTER_HEAP_CHUNK_ENTRIES: u32 = 4_096
+/// Maximum entries Apple AGX permits in a single direct `MTL4CounterHeap`.
+/// Larger timestamp heaps (or overflow heaps past the 16-direct-heap cap) use
+/// a GPU-resident backing buffer fed by the device's shared scratch
+/// `MTL4CounterHeap` ring.
+pub const MAX_DIRECT_COUNTER_HEAP_ENTRIES: u32 = d3d12_resources.MAX_DIRECT_COUNTER_HEAP_ENTRIES
+pub const MAX_COUNTER_HEAP_CHUNK_ENTRIES: u32 = MAX_DIRECT_COUNTER_HEAP_ENTRIES
 
 /// Bridge selector names returned in `ExtrasError.UnsupportedBridge`.
 pub const BRIDGE_CMDLIST_VISIBILITY_BUF: str = "d3d12_cmdlist::RenderPass.visibility_result_buf"
@@ -293,6 +296,7 @@ pub fn PipelineStatisticsData1.decode_le(data: [u8], offset: u64) -> PipelineSta
 pub enum QueryBacking {
     VisibilityBuffers
     CounterHeap
+    StagedTimestamp
     UnsupportedBridge
 }
 
@@ -384,8 +388,10 @@ pub struct QueryHeap {
     priv missing_op: Option<str>
     priv vis_chunks: Vec<d3d12_resources.ResourceId>
     priv vis_chunk_lens: Vec<u32>
-    priv counter_heaps: Vec<port_metal4.CounterHeap>
-    priv counter_chunk_lens: Vec<u32>
+    priv counter_heap_direct: port_metal4.CounterHeap
+    priv claimed_direct_ts: bool
+    priv staged_ts_rid: Option<d3d12_resources.ResourceId>
+    priv staged_ts_buf: port_metal4.Buffer
     priv active: Option<ActiveQuery>
     priv norm_lib: port_metal4.Library
     priv norm_pso: port_metal4.ComputePipeline
@@ -405,8 +411,10 @@ pub fn QueryHeap.new_tracker(desc: QueryHeapDesc) -> QueryHeap fails { ExtrasErr
         missing_op: missing
         vis_chunks: []
         vis_chunk_lens: []
-        counter_heaps: []
-        counter_chunk_lens: []
+        counter_heap_direct: port_metal4.CounterHeap.null()
+        claimed_direct_ts: false
+        staged_ts_rid: .None
+        staged_ts_buf: port_metal4.Buffer.null()
         active: .None
         norm_lib: port_metal4.Library.null()
         norm_pso: port_metal4.ComputePipeline.null()
@@ -438,41 +446,78 @@ pub fn QueryHeap.create(
     match desc.heap_type {
         .Timestamp | .CopyQueueTimestamp => {
             let base_lbl = non_empty_label(label, "d3d12-timestamp-query-heap")
-            let n_chunks = counter_heap_chunk_count(desc.count)
-            let heaps: Vec<port_metal4.CounterHeap> = Vec.with_capacity(n_chunks.to_u64())
-            let lens: Vec<u32> = Vec.with_capacity(n_chunks.to_u64())
-            let remaining = desc.count
-            if n_chunks == 1u32 {
-                let ch = try {
-                    port_metal4.CounterHeap.new(mtl, port_metal4.COUNTER_HEAP_TYPE_TIMESTAMP, desc.count, base_lbl)?
-                } catch { e => fail err_from_metal(e) }
-                heaps.push(ch)
-                lens.push(desc.count)
-            } else {
-                for ci in 0u32..n_chunks {
-                    let entries = std.num.min(remaining, MAX_COUNTER_HEAP_CHUNK_ENTRIES)
-                    remaining -= entries
-                    let clbl = "${base_lbl}-chunk-$ci"
-                    match (try port_metal4.CounterHeap.new(mtl, port_metal4.COUNTER_HEAP_TYPE_TIMESTAMP, entries, clbl)) {
-                        .Ok(ch) => {
-                            heaps.push(ch)
-                            lens.push(entries)
-                        }
-                        .Err(e) => {
-                            release_counter_heaps(heaps.view_of())
-                            fail err_from_metal(e)
-                        }
+            let total_bytes = checked_mul_u64(
+                desc.count.to_u64(),
+                TIMESTAMP_RESULT_BYTES,
+                "timestamp query heap byte size",
+            )?
+            if desc.count <= MAX_DIRECT_COUNTER_HEAP_ENTRIES && dev.try_claim_direct_timestamp_heap() {
+                let entry_sz = mtl.counter_heap_entry_size(port_metal4.COUNTER_HEAP_TYPE_TIMESTAMP)
+                if entry_sz != TIMESTAMP_RESULT_BYTES {
+                    dev.release_direct_timestamp_heap()
+                    fail err_from_resource(d3d12_resources.D3d12Error.OutOfMemory {
+                        message: "timestamp counter heap entries are $entry_sz bytes, expected 8"
+                    })
+                }
+                if (try port_metal4.CounterHeap.new(mtl, port_metal4.COUNTER_HEAP_TYPE_TIMESTAMP, desc.count, base_lbl)) is .Ok(ch) {
+                    return QueryHeap {
+                        desc
+                        backing: .CounterHeap
+                        missing_op: .None
+                        vis_chunks: []
+                        vis_chunk_lens: []
+                        counter_heap_direct: ch
+                        claimed_direct_ts: true
+                        staged_ts_rid: .None
+                        staged_ts_buf: port_metal4.Buffer.null()
+                        active: .None
+                        norm_lib: port_metal4.Library.null()
+                        norm_pso: port_metal4.ComputePipeline.null()
+                        norm_table: port_metal4.ArgumentTable.null()
+                        last_destroy_error: .None
+                        destroyed: false
                     }
                 }
+                dev.release_direct_timestamp_heap()
             }
+            // Large (`count > 4096`) or overflow timestamp heap: share the device's
+            // hardware scratch `MTL4CounterHeap` ring and store resolved u64 ticks
+            // in a single resident `StorageModeShared` backing buffer.
+            try { dev.ensure_timestamp_scratch_ready()? } catch { e => fail err_from_resource(e) }
+            let max_buf = mtl.max_buffer_length()
+            if max_buf > 0u64 && total_bytes > max_buf {
+                fail err_from_resource(d3d12_resources.D3d12Error.OutOfMemory {
+                    message: "timestamp query heap ($total_bytes bytes) exceeds device maxBufferLength ($max_buf)"
+                })
+            }
+            let bdesc = d3d12_resources.buffer_desc(total_bytes, d3d12_types.RESOURCE_FLAG_NONE)
+            let rid = try {
+                dev.create_committed_resource(
+                    d3d12_resources.heap_props_readback(),
+                    d3d12_resources.HEAP_FLAG_NONE,
+                    bdesc,
+                    d3d12_resources.STATE_COPY_SOURCE,
+                    .None,
+                    base_lbl,
+                )?
+            } catch { e => fail err_from_resource(e) }
+            let buf = try {
+                let .Some(b) = dev.get_resource(rid)?.mtl_buffer() else {
+                    let _ = (try dev.destroy_resource(rid)).is_ok()
+                    fail d3d12_resources.D3d12Error.Failed { message: "staged timestamp resource is not a buffer" }
+                }
+                b.retain()
+            } catch { e => fail err_from_resource(e) }
             return QueryHeap {
                 desc
-                backing: .CounterHeap
+                backing: .StagedTimestamp
                 missing_op: .None
                 vis_chunks: []
                 vis_chunk_lens: []
-                counter_heaps: heaps
-                counter_chunk_lens: lens
+                counter_heap_direct: port_metal4.CounterHeap.null()
+                claimed_direct_ts: false
+                staged_ts_rid: .Some(rid)
+                staged_ts_buf: buf
                 active: .None
                 norm_lib: port_metal4.Library.null()
                 norm_pso: port_metal4.ComputePipeline.null()
@@ -542,8 +587,10 @@ pub fn QueryHeap.create(
         missing_op: .None
         vis_chunks: chunks
         vis_chunk_lens: chunk_lens
-        counter_heaps: []
-        counter_chunk_lens: []
+        counter_heap_direct: port_metal4.CounterHeap.null()
+        claimed_direct_ts: false
+        staged_ts_rid: .None
+        staged_ts_buf: port_metal4.Buffer.null()
         active: .None
         norm_lib: port_metal4.Library.null()
         norm_pso: port_metal4.ComputePipeline.null()
@@ -587,14 +634,6 @@ priv fn release_vis_chunks(
     first_err
 }
 
-priv fn release_counter_heaps(heaps: [port_metal4.CounterHeap]) needs { port_metal4.Metal4Ffi } {
-    for i in 0u64..heaps.len() {
-        if !heaps[i].is_null() {
-            port_metal4.release(heaps[i].handle())
-        }
-    }
-}
-
 /// Release all GPU resources owned by `h` (idempotent).
 pub fn QueryHeap.destroy(
     mut h: QueryHeap,
@@ -608,11 +647,27 @@ pub fn QueryHeap.destroy(
     let empty_lens: Vec<u32> = []
     h.vis_chunks = empty_ids
     h.vis_chunk_lens = empty_lens
-    release_counter_heaps(h.counter_heaps.view_of())
-    let empty_heaps: Vec<port_metal4.CounterHeap> = []
-    let empty_clens: Vec<u32> = []
-    h.counter_heaps = empty_heaps
-    h.counter_chunk_lens = empty_clens
+    if !h.counter_heap_direct.is_null() {
+        port_metal4.release(h.counter_heap_direct.handle())
+        h.counter_heap_direct = port_metal4.CounterHeap.null()
+    }
+    if h.claimed_direct_ts {
+        h.claimed_direct_ts = false
+        if !dev.is_destroyed() {
+            dev.release_direct_timestamp_heap()
+        }
+    }
+    if std.mem.replace(mut h.staged_ts_rid, .None) is .Some(rid) {
+        if !dev.is_destroyed() {
+            if (try dev.destroy_resource(rid)) is .Err(e) && h.last_destroy_error.is_none() {
+                h.last_destroy_error = .Some(e.message())
+            }
+        }
+    }
+    if !h.staged_ts_buf.is_null() {
+        port_metal4.release(h.staged_ts_buf.handle())
+        h.staged_ts_buf = port_metal4.Buffer.null()
+    }
     if !h.norm_table.is_null() {
         port_metal4.release(h.norm_table.handle())
         h.norm_table = port_metal4.ArgumentTable.null()
@@ -632,14 +687,19 @@ pub fn QueryHeap.count(h: QueryHeap) -> u32 { h.desc.count }
 pub fn QueryHeap.heap_type(h: QueryHeap) -> QueryHeapType { h.desc.heap_type }
 pub fn QueryHeap.backing(h: QueryHeap) -> QueryBacking { h.backing }
 pub fn QueryHeap.is_gpu_backed(h: QueryHeap) -> bool {
-    (h.backing == .VisibilityBuffers || h.backing == .CounterHeap) && !h.destroyed
+    (h.backing == .VisibilityBuffers || h.backing == .CounterHeap || h.backing == .StagedTimestamp) && !h.destroyed
 }
-/// Return the underlying `port_metal4.CounterHeap` for a live single-chunk timestamp heap.
+/// Return `true` iff `h` is a live timestamp heap backed by the device's staged
+/// scratch `MTL4CounterHeap` ring and a GPU-resident backing buffer.
+pub fn QueryHeap.is_staged_timestamp(h: QueryHeap) -> bool {
+    h.backing == .StagedTimestamp && !h.destroyed
+}
+/// Return the underlying `port_metal4.CounterHeap` for a live direct timestamp heap.
 pub fn QueryHeap.counter_heap(h: QueryHeap) -> Option<port_metal4.CounterHeap> {
-    if h.destroyed || h.backing != .CounterHeap || h.counter_heaps.len() != 1u64 || h.counter_heaps[0].is_null() {
+    if h.destroyed || h.backing != .CounterHeap || h.counter_heap_direct.is_null() {
         return .None
     }
-    .Some(h.counter_heaps[0])
+    .Some(h.counter_heap_direct)
 }
 pub fn QueryHeap.is_destroyed(h: QueryHeap) -> bool { h.destroyed }
 pub fn QueryHeap.last_destroy_error(h: QueryHeap) -> Option<str> {
@@ -650,10 +710,11 @@ pub fn QueryHeap.last_destroy_error(h: QueryHeap) -> Option<str> {
 }
 pub fn QueryHeap.active_query(h: QueryHeap) -> Option<ActiveQuery> { h.active }
 pub fn QueryHeap.chunk_count(h: QueryHeap) -> u32 {
-    if h.backing == .CounterHeap {
-        h.counter_heaps.len().to_u32()
-    } else {
-        h.vis_chunks.len().to_u32()
+    if h.destroyed { return 0u32 }
+    match h.backing {
+        .CounterHeap => if h.counter_heap_direct.is_null() { 0u32 } else { 1u32 }
+        .StagedTimestamp => if h.staged_ts_rid.is_some() { 1u32 } else { 0u32 }
+        _ => h.vis_chunks.len().to_u32()
     }
 }
 
@@ -914,18 +975,34 @@ priv fn QueryHeap.require_timestamp_backing(h: QueryHeap) fails { ExtrasError } 
         .PipelineStatistics | .PipelineStatistics1 => fail .UnsupportedBridge(BRIDGE_PIPELINE_STATISTICS)
         .Occlusion => fail .InvalidArg { message: "timestamp operation requires a Timestamp or CopyQueueTimestamp QueryHeap" }
     }
-    if h.backing != .CounterHeap || h.counter_heaps.is_empty() {
+    let ok = match h.backing {
+        .CounterHeap => !h.counter_heap_direct.is_null()
+        .StagedTimestamp => h.staged_ts_rid.is_some() && !h.staged_ts_buf.is_null()
+        _ => false
+    }
+    if !ok {
         fail .InvalidCall { message: "timestamp QueryHeap has no GPU CounterHeap (created with new_tracker)" }
     }
+}
+
+priv fn QueryHeap.direct_timestamp_heap(h: QueryHeap) -> port_metal4.CounterHeap fails { ExtrasError } {
+    if h.backing == .StagedTimestamp {
+        fail .InvalidCall {
+            message: "staged timestamp QueryHeap (count > 4096 or overflow) must be recorded via CmdRuntime (end_live/resolve_live)"
+        }
+    }
+    if h.counter_heap_direct.is_null() {
+        fail .InvalidCall { message: "timestamp QueryHeap has no direct GPU CounterHeap" }
+    }
+    h.counter_heap_direct
 }
 
 priv fn QueryHeap.timestamp_slot(h: QueryHeap, index: u32) -> (port_metal4.CounterHeap, u32) fails { ExtrasError } {
     if index >= h.desc.count {
         fail .OutOfBounds { message: "timestamp index $index >= heap count ${h.desc.count}" }
     }
-    let ci = (index / MAX_COUNTER_HEAP_CHUNK_ENTRIES).to_u64()
-    let local = index % MAX_COUNTER_HEAP_CHUNK_ENTRIES
-    (h.counter_heaps[ci], local)
+    let ch = h.direct_timestamp_heap()?
+    (ch, index)
 }
 
 /// Write a command-buffer-level GPU timestamp into slot `index` via
@@ -1020,23 +1097,12 @@ pub fn QueryHeap.resolve_timestamps_on_command_buffer(
     if base_va == 0u64 {
         fail .InvalidArg { message: "destination buffer has null GPU address" }
     }
-    let end_index = start_index + num_queries
-    let cur = start_index
-    let cur_dst = dst_offset
-    while cur < end_index {
-        let ci = (cur / MAX_COUNTER_HEAP_CHUNK_ENTRIES).to_u64()
-        let local = cur % MAX_COUNTER_HEAP_CHUNK_ENTRIES
-        let seg = std.num.min(end_index - cur, h.counter_chunk_lens[ci] - local)
-        let seg_bytes = seg.to_u64() * TIMESTAMP_RESULT_BYTES
-        let dst_va = checked_add_u64(base_va, cur_dst, "timestamp resolve destination VA")?
-        let wf = if cur == start_index { wait_fence } else { port_metal4.Fence.null() }
-        let uf = if cur + seg == end_index { update_fence } else { port_metal4.Fence.null() }
-        try {
-            cb.resolve_counter_heap(h.counter_heaps[ci], local, seg, dst_va, seg_bytes, wf, uf)?
-        } catch { e => fail err_from_metal(e) }
-        cur += seg
-        cur_dst += seg_bytes
-    }
+    let ch = h.direct_timestamp_heap()?
+    let total_bytes = num_queries.to_u64() * TIMESTAMP_RESULT_BYTES
+    let dst_va = checked_add_u64(base_va, dst_offset, "timestamp resolve destination VA")?
+    try {
+        cb.resolve_counter_heap(ch, start_index, num_queries, dst_va, total_bytes, wait_fence, update_fence)?
+    } catch { e => fail err_from_metal(e) }
 }
 
 /// Resolve timestamp slots on the GPU into a D3D12 buffer `ResourceId`.
@@ -1071,29 +1137,24 @@ pub fn QueryHeap.resolve_range_cpu(
     mut out: [u8],
 ) -> u64 needs { port_metal4.Metal4Ffi } fails { ExtrasError } {
     h.require_timestamp_backing()?
-    let _ = h.validate_resolve(.Timestamp, start_index, num_queries, 0u64, out.len())?
+    let total_bytes = h.validate_resolve(.Timestamp, start_index, num_queries, 0u64, out.len())?
     if num_queries == 0u32 { return 0u64 }
-    let end_index = start_index + num_queries
-    let cur = start_index
-    let written: u64 = 0u64
-    while cur < end_index {
-        let ci = (cur / MAX_COUNTER_HEAP_CHUNK_ENTRIES).to_u64()
-        let local = cur % MAX_COUNTER_HEAP_CHUNK_ENTRIES
-        let seg = std.num.min(end_index - cur, h.counter_chunk_lens[ci] - local)
-        if seg == num_queries {
-            return try { h.counter_heaps[ci].resolve_range_cpu(local, seg, mut out)? } catch { e => fail err_from_metal(e) }
+    if h.backing == .StagedTimestamp {
+        let off = start_index.to_u64() * TIMESTAMP_RESULT_BYTES
+        if out.len() == total_bytes {
+            try { h.staged_ts_buf.read(off, mut out)? } catch { e => fail err_from_metal(e) }
+        } else {
+            let tmp = make_zero_vec(total_bytes)
+            try { h.staged_ts_buf.read(off, mut tmp)? } catch { e => fail err_from_metal(e) }
+            for i in 0u64..total_bytes {
+                out[i] = tmp[i]
+            }
         }
-        let seg_bytes = seg.to_u64() * TIMESTAMP_RESULT_BYTES
-        let tmp = make_zero_vec(seg_bytes)
-        let got = try { h.counter_heaps[ci].resolve_range_cpu(local, seg, mut tmp)? } catch { e => fail err_from_metal(e) }
-        for i in 0u64..got {
-            out[written + i] = tmp[i]
-        }
-        written += got
-        if got < seg_bytes { break }
-        cur += seg
+        return total_bytes
     }
-    written
+    try { h.counter_heap_direct.resolve_range_cpu(start_index, num_queries, mut out)? } catch {
+        e => fail err_from_metal(e)
+    }
 }
 
 /// CPU-read resolved `Timestamp` / `CopyQueueTimestamp` values as `Vec<u64>`
@@ -1129,13 +1190,20 @@ pub fn QueryHeap.invalidate_range(
         fail .OutOfBounds { message: "timestamp invalidate range [$start_index, $end_index) exceeds heap count ${h.desc.count}" }
     }
     if num_queries == 0u32 { return }
-    let cur = start_index
-    while cur < end_index {
-        let ci = (cur / MAX_COUNTER_HEAP_CHUNK_ENTRIES).to_u64()
-        let local = cur % MAX_COUNTER_HEAP_CHUNK_ENTRIES
-        let seg = std.num.min(end_index - cur, h.counter_chunk_lens[ci] - local)
-        try { h.counter_heaps[ci].invalidate_range(local, seg)? } catch { e => fail err_from_metal(e) }
-        cur += seg
+    if h.backing == .StagedTimestamp {
+        let zeros: [u8; 4096] = [0u8; 4096]
+        let cur_off = start_index.to_u64() * TIMESTAMP_RESULT_BYTES
+        let rem = num_queries.to_u64() * TIMESTAMP_RESULT_BYTES
+        while rem > 0u64 {
+            let take = std.num.min(rem, 4096u64)
+            try { h.staged_ts_buf.write(cur_off, zeros[0u64..take])? } catch { e => fail err_from_metal(e) }
+            cur_off += take
+            rem -= take
+        }
+        return
+    }
+    try { h.counter_heap_direct.invalidate_range(start_index, num_queries)? } catch {
+        e => fail err_from_metal(e)
     }
 }
 
@@ -1519,6 +1587,13 @@ pub fn QueryHeap.end_live(
     match query_type {
         .Timestamp => {
             h.require_timestamp_backing()?
+            if h.backing == .StagedTimestamp {
+                let .Some(rid) = h.staged_ts_rid else {
+                    fail .InvalidCall { message: "staged timestamp QueryHeap missing backing buffer" }
+                }
+                try { rt.write_staged_timestamp(dev, cmd_id, rid, index)? } catch { e => fail err_from_cmd(e) }
+                return
+            }
             let (ch, local) = h.timestamp_slot(index)?
             try { rt.write_timestamp(dev, cmd_id, ch, local)? } catch { e => fail err_from_cmd(e) }
             return
@@ -1563,22 +1638,25 @@ pub fn QueryHeap.resolve_live(
         }
         .Timestamp => {
             h.require_timestamp_backing()?
-            let end_index = start_index + num_queries
-            let cur = start_index
-            let cur_dst = aligned_dst_offset
-            while cur < end_index {
-                let ci = (cur / MAX_COUNTER_HEAP_CHUNK_ENTRIES).to_u64()
-                let local = cur % MAX_COUNTER_HEAP_CHUNK_ENTRIES
-                let seg = std.num.min(end_index - cur, h.counter_chunk_lens[ci] - local)
-                let seg_bytes = seg.to_u64() * TIMESTAMP_RESULT_BYTES
+            if num_queries == 0u32 { return }
+            if h.backing == .StagedTimestamp {
+                let .Some(rid) = h.staged_ts_rid else {
+                    fail .InvalidCall { message: "staged timestamp QueryHeap missing backing buffer" }
+                }
+                try { rt.flush_staged_timestamps(dev, cmd_id)? } catch { e => fail err_from_cmd(e) }
+                let src_off = start_index.to_u64() * TIMESTAMP_RESULT_BYTES
+                let bytes = num_queries.to_u64() * TIMESTAMP_RESULT_BYTES
                 try {
-                    rt.resolve_counter_heap(
-                        dev, cmd_id, h.counter_heaps[ci], local, seg, dst_resource, cur_dst, seg_bytes,
-                    )?
+                    rt.copy_buffer_region(dev, cmd_id, dst_resource, aligned_dst_offset, rid, src_off, bytes)?
                 } catch { e => fail err_from_cmd(e) }
-                cur += seg
-                cur_dst += seg_bytes
+                return
             }
+            let total_bytes = num_queries.to_u64() * TIMESTAMP_RESULT_BYTES
+            try {
+                rt.resolve_counter_heap(
+                    dev, cmd_id, h.counter_heap_direct, start_index, num_queries, dst_resource, aligned_dst_offset, total_bytes,
+                )?
+            } catch { e => fail err_from_cmd(e) }
         }
         .BinaryOcclusion => {
             if h.backing != .VisibilityBuffers {

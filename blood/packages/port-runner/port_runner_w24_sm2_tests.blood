@@ -9,6 +9,15 @@
 ///   `_IsCanceling`/`_Cancel`/`_Abort` onto `win32_msvcp`.
 namespace port_runner
 
+/// Minimal `GuestWndProc` returning `TRUE` for `WM_NCCREATE` (`0x0081`) so
+/// unit tests without a mapped guest stack or JIT runner can create windows
+/// after `c330d718f` wired `create_window_ex_with_messages`.
+priv layer W24TestWndProc: win32_user_gdi_advapi.GuestWndProc {
+    fn call(_wndproc_va: u64, _hwnd: u64, msg: u32, _wparam: u64, _lparam: u64) -> u64 {
+        if msg == win32_user_gdi_advapi.WM_NCCREATE { 1u64 } else { 0u64 }
+    }
+}
+
 test "w24_sm2_headless_window_ntclose_msgwait_and_stc" {
     provide {
         std.sys.SystemFs,
@@ -123,7 +132,7 @@ test "w24_sm2_headless_window_ntclose_msgwait_and_stc" {
             let rsp = page + 0x200u64
             // args[4..11] at rsp + 0x20 + k*8: x, y, w, h, parent, menu, inst, param
             for k in 0u64..8u64 { port_guest_mem.GuestMemSys.wr_u64(rsp + 0x20u64 + k * 8u64, 0u64) }
-            let hwnd_zero: u64 = provide { RunnerGuestWndProc(h) } {
+            let hwnd_zero: u64 = provide { W24TestWndProc } {
                 match dispatch_uga_call(h, win32_user_gdi_advapi.EXPORT_CREATE_WINDOW_EX_A, 0u64, cls_va, 0u64, 0x8000_0000u64, rsp) {
                     .Continue { rax } => rax
                     _ => 0u64
@@ -134,7 +143,7 @@ test "w24_sm2_headless_window_ntclose_msgwait_and_stc" {
 
             port_guest_mem.GuestMemSys.wr_u64(rsp + 0x30u64, 0x8000_0000u64)
             port_guest_mem.GuestMemSys.wr_u64(rsp + 0x38u64, 0x8000_0000u64)
-            let hwnd_def: u64 = provide { RunnerGuestWndProc(h) } {
+            let hwnd_def: u64 = provide { W24TestWndProc } {
                 match dispatch_uga_call(h, win32_user_gdi_advapi.EXPORT_CREATE_WINDOW_EX_A, 0u64, cls_va, 0u64, 0x8000_0000u64, rsp) {
                     .Continue { rax } => rax
                     _ => 0u64

@@ -117,6 +117,7 @@ struct InFlightSubmission {
     allocators: Vec<RetainedAllocatorRef>
     scratch_buffers: Vec<port_metal4.Buffer>
     retained_handles: Vec<port_metal4.MtlHandle>
+    ts_slices: Vec<u16>
 }
 
 priv fn InFlightSubmission.empty(ticket: u64) -> InFlightSubmission {
@@ -132,6 +133,7 @@ priv fn InFlightSubmission.empty(ticket: u64) -> InFlightSubmission {
         allocators: []
         scratch_buffers: []
         retained_handles: []
+        ts_slices: []
     }
 }
 
@@ -224,6 +226,9 @@ fn release_submission_handles(
     }
     for i in 0u64..sub.allocators.len() {
         release_one_allocator_ref(mut rt, sub.allocators[i], decrement_allocs)
+    }
+    for i in 0u64..sub.ts_slices.len() {
+        rt.ts_scratch.release_slice(sub.ts_slices[i])
     }
 }
 
@@ -608,6 +613,11 @@ pub fn CmdRuntime.execute_command_lists(
         }
         for j in 0u64..rt.cmdlists.slots[cl_i].value.retained_handles.len() {
             sub.push_handle(port_metal4.retain(rt.cmdlists.slots[cl_i].value.retained_handles[j]))
+        }
+        for j in 0u64..rt.cmdlists.slots[cl_i].value.enc.ts_scratch_slices.len() {
+            let sid = rt.cmdlists.slots[cl_i].value.enc.ts_scratch_slices[j]
+            rt.ts_scratch.retain_slice(sid)
+            sub.ts_slices.push(sid)
         }
         if !was_committed {
             if !rt.cmdlists.slots[cl_i].value.gfx_arg_table.is_null() {

@@ -1,0 +1,362 @@
+// SPDX-License-Identifier: MIT OR Apache-2.0
+/// Format encoding/decoding helpers for `ClearUnorderedAccessView{Uint,Float}`
+/// matching `crates/d3d12-metal/src/metal/clear.rs`.
+///
+/// D3D12 value rules:
+/// - `Uint` clears are bit-precise (the low `n` bits of each value populate an
+///   `n`-bit channel).
+/// - `Float` clears convert (float, UNORM/SNORM with saturation; integer
+///   formats clamp and cast).
+namespace d3d12_cmdlist
+
+/// Convert IEEE-754 `f32` to `f16` (round-to-nearest-away on tie, matching Rust
+/// `crates/d3d12-metal/src/metal/clear.rs::f32_to_f16`).
+priv fn clear_f32_to_f16(f: f32) -> u16 {
+    let b = std.f32.to_bits(f)
+    let sign = (b >> 16) & 0x8000u32
+    let exp = ((b >> 23) & 0xFFu32).to_i32()
+    let man = b & 0x007F_FFFFu32
+    if exp == 0xFFi32 {
+        let q = if man != 0u32 { 0x0200u32 } else { 0u32 }
+        return (sign | 0x7C00u32 | q).to_u16()
+    }
+    let e = exp - 127i32 + 15i32
+    if e >= 0x1Fi32 {
+        return (sign | 0x7C00u32).to_u16()
+    }
+    if e <= 0i32 {
+        if e < -10i32 {
+            return sign.to_u16()
+        }
+        let m = (man | 0x0080_0000u32) >> (1i32 - e).to_u32()
+        return (sign | ((m + 0x1000u32) >> 13)).to_u16()
+    }
+    (sign | ((e.to_u32() << 10) | ((man + 0x1000u32) >> 13))).to_u16()
+}
+
+/// Decode IEEE-754 `f16` bit pattern to its exact `f32` bit pattern.
+priv fn clear_f16_to_f32_bits(h: u32) -> u32 {
+    let sign = (h & 0x8000u32) << 16
+    let e = (h >> 10) & 0x1Fu32
+    let m = h & 0x03FFu32
+    if e == 0u32 {
+        if m == 0u32 { return sign }
+        // 2^-24 = 0x3380_0000
+        return sign | std.f32.to_bits(m.to_f32() * std.f32.from_bits(0x3380_0000u32))
+    }
+    if e == 31u32 {
+        return sign | 0x7F80_0000u32 | (m << 13)
+    }
+    sign | ((e + 112u32) << 23) | (m << 13)
+}
+
+/// Decode unsigned 11-bit float (`R11G11B10_FLOAT` R/G: 5e/6m, bias 15) to `f32` bits.
+priv fn clear_f11_to_f32_bits(x: u32) -> u32 {
+    let e = (x >> 6) & 0x1Fu32
+    let m = x & 0x3Fu32
+    if e == 0u32 {
+        if m == 0u32 { return 0u32 }
+        // 2^-20 = 0x3580_0000
+        return std.f32.to_bits(m.to_f32() * std.f32.from_bits(0x3580_0000u32))
+    }
+    if e == 31u32 {
+        return 0x7F80_0000u32 | (m << 17)
+    }
+    ((e + 112u32) << 23) | (m << 17)
+}
+
+/// Decode unsigned 10-bit float (`R11G11B10_FLOAT` B: 5e/5m, bias 15) to `f32` bits.
+priv fn clear_f10_to_f32_bits(x: u32) -> u32 {
+    let e = (x >> 5) & 0x1Fu32
+    let m = x & 0x1Fu32
+    if e == 0u32 {
+        if m == 0u32 { return 0u32 }
+        // 2^-19 = 0x3600_0000
+        return std.f32.to_bits(m.to_f32() * std.f32.from_bits(0x3600_0000u32))
+    }
+    if e == 31u32 {
+        return 0x7F80_0000u32 | (m << 18)
+    }
+    ((e + 112u32) << 23) | (m << 18)
+}
+
+/// Encode `f32` to unsigned float with 5e/`mbits`m using D3D round-toward-zero.
+priv fn clear_f32_to_ufloat(f: f32, mbits: u32) -> u32 {
+    let b = std.f32.to_bits(f)
+    let exp = ((b >> 23) & 0xFFu32).to_i32()
+    let man = b & 0x007F_FFFFu32
+    if exp == 0xFFi32 && man != 0u32 {
+        return (0x1Fu32 << mbits) | (1u32 << (mbits - 1u32))
+    }
+    if (b >> 31) != 0u32 || f <= 0.0f32 {
+        return 0u32
+    }
+    if exp == 0xFFi32 {
+        return 0x1Fu32 << mbits
+    }
+    let e = exp - 127i32 + 15i32
+    let shift = 23u32 - mbits
+    if e >= 0x1Fi32 {
+        return (0x1Fu32 << mbits) - 1u32
+    }
+    if e <= 0i32 {
+        let total_shift = (1i32 - e).to_u32() + shift
+        if total_shift >= 32u32 { return 0u32 }
+        return (man | 0x0080_0000u32) >> total_shift
+    }
+    (e.to_u32() << mbits) | (man >> shift)
+}
+
+priv fn clear_f32_to_unorm(f: f32, max_u: u32) -> u32 {
+    if !std.f32.is_finite(f) {
+        return if f > 0.0f32 { max_u } else { 0u32 }
+    }
+    let c = std.num.clamp(f, 0.0f32, 1.0f32)
+    let r = std.f32.to_u32_sat(c * max_u.to_f32() + 0.5f32)
+    if r > max_u { max_u } else { r }
+}
+
+priv fn clear_f32_to_snorm(f: f32, bits: u32) -> u32 {
+    let max_pos = ((1u32 << (bits - 1u32)) - 1u32).to_f32()
+    if !std.f32.is_finite(f) {
+        return if f > 0.0f32 {
+            ((1u32 << (bits - 1u32)) - 1u32)
+        } else if f < 0.0f32 {
+            (0i32 - ((1u32 << (bits - 1u32)) - 1u32).to_i32()).to_u32()
+        } else {
+            0u32
+        }
+    }
+    let c = std.num.clamp(f, -1.0f32, 1.0f32) * max_pos
+    let adj = if c >= 0.0f32 { c + 0.5f32 } else { c - 0.5f32 }
+    std.f32.to_i32_sat(adj).to_u32()
+}
+
+/// True when a bit-precise `Uint` clear of a narrow-float texture carries a NaN
+/// payload (`f16` or `R11G11B10_FLOAT`), which a `float4` texture write would
+/// canonicalize instead of preserving bit-for-bit.
+priv fn clear_tex_uint_has_narrow_nan(fi: d3d12_types.FormatInfo, vals: [u32; 4]) -> bool {
+    if fi.dxgi == 26u32 {
+        let r = vals[0] & 0x7FFu32
+        let g = vals[1] & 0x7FFu32
+        let b = vals[2] & 0x3FFu32
+        return ((r & 0x7C0u32) == 0x7C0u32 && (r & 0x3Fu32) != 0u32)
+            || ((g & 0x7C0u32) == 0x7C0u32 && (g & 0x3Fu32) != 0u32)
+            || ((b & 0x3E0u32) == 0x3E0u32 && (b & 0x1Fu32) != 0u32)
+    }
+    if !(fi.num is .Float) || fi.chan_bits != 16u32 {
+        return false
+    }
+    let n = std.num.min(fi.channels.to_u64(), 4u64)
+    for c in 0u64..n {
+        let h = vals[c] & 0xFFFFu32
+        if (h & 0x7C00u32) == 0x7C00u32 && (h & 0x03FFu32) != 0u32 {
+            return true
+        }
+    }
+    false
+}
+
+/// Encode bit-precise `Uint` clear values for packed or `f16` float/norm textures.
+/// Returns `.None` when `fi` is not handled here.
+priv fn encode_tex_uint_packed_or_f16(
+    fi: d3d12_types.FormatInfo,
+    vals: [u32; 4],
+) -> Option<[u32; 4]> {
+    let one_bits = std.f32.to_bits(1.0f32)
+    if fi.dxgi == 26u32 {
+        return .Some([
+            clear_f11_to_f32_bits(vals[0] & 0x7FFu32),
+            clear_f11_to_f32_bits(vals[1] & 0x7FFu32),
+            clear_f10_to_f32_bits(vals[2] & 0x3FFu32),
+            one_bits,
+        ])
+    }
+    if fi.dxgi == 24u32 {
+        return .Some([
+            std.f32.to_bits((vals[0] & 0x3FFu32).to_f32() / 1023.0f32),
+            std.f32.to_bits((vals[1] & 0x3FFu32).to_f32() / 1023.0f32),
+            std.f32.to_bits((vals[2] & 0x3FFu32).to_f32() / 1023.0f32),
+            std.f32.to_bits((vals[3] & 0x3u32).to_f32() / 3.0f32),
+        ])
+    }
+    if fi.dxgi == 85u32 {
+        return .Some([
+            std.f32.to_bits((vals[0] & 0x1Fu32).to_f32() / 31.0f32),
+            std.f32.to_bits((vals[1] & 0x3Fu32).to_f32() / 63.0f32),
+            std.f32.to_bits((vals[2] & 0x1Fu32).to_f32() / 31.0f32),
+            one_bits,
+        ])
+    }
+    if fi.dxgi == 86u32 {
+        return .Some([
+            std.f32.to_bits((vals[0] & 0x1Fu32).to_f32() / 31.0f32),
+            std.f32.to_bits((vals[1] & 0x1Fu32).to_f32() / 31.0f32),
+            std.f32.to_bits((vals[2] & 0x1Fu32).to_f32() / 31.0f32),
+            std.f32.to_bits((vals[3] & 0x1u32).to_f32()),
+        ])
+    }
+    if fi.num is .Float && fi.chan_bits == 16u32 {
+        return .Some([
+            clear_f16_to_f32_bits(vals[0] & 0xFFFFu32),
+            clear_f16_to_f32_bits(vals[1] & 0xFFFFu32),
+            clear_f16_to_f32_bits(vals[2] & 0xFFFFu32),
+            clear_f16_to_f32_bits(vals[3] & 0xFFFFu32),
+        ])
+    }
+    .None
+}
+
+priv fn pack_dword_pattern(elem: [u8; 16], elem_len: u64) -> Option<([u32; 4], u32, u64)> {
+    let pat_len: u64 = match elem_len {
+        1u64 | 2u64 | 4u64 => 4u64
+        8u64 => 8u64
+        12u64 => 12u64
+        16u64 => 16u64
+        _ => return .None
+    }
+    let rep: [u8; 16] = [0u8; 16]
+    for i in 0u64..pat_len {
+        rep[i] = elem[i % elem_len]
+    }
+    let pat: [u32; 4] = [0u32; 4]
+    let period = (pat_len / 4u64).to_u32()
+    for w in 0u64..period.to_u64() {
+        let o = w * 4u64
+        pat[w] = rep[o].to_u32()
+            | (rep[o + 1u64].to_u32() << 8)
+            | (rep[o + 2u64].to_u32() << 16)
+            | (rep[o + 3u64].to_u32() << 24)
+    }
+    .Some((pat, period, elem_len))
+}
+
+priv fn clear_f32_to_uint_clamped(f: f32, max_u: u32) -> u32 {
+    if !std.f32.is_finite(f) {
+        return if f > 0.0f32 { max_u } else { 0u32 }
+    }
+    if f <= 0.0f32 { return 0u32 }
+    let r = std.f32.to_u32_sat(f)
+    if r > max_u { max_u } else { r }
+}
+
+/// Encode one typed-buffer UAV element into a repeating dword pattern
+/// `(pattern_dwords, period_dwords, bytes_per_element)`.
+/// `vals` holds raw `u32` channels when `!is_float`, or `f32::to_bits` when `is_float`.
+priv fn encode_clear_buffer_element(
+    dxgi: u32,
+    vals: [u32; 4],
+    is_float: bool,
+) -> Option<([u32; 4], u32, u64)> {
+    let elem: [u8; 16] = [0u8; 16]
+    if dxgi == 26u32 {
+        let (r, g, b) = if !is_float {
+            (vals[0] & 0x7FFu32, vals[1] & 0x7FFu32, vals[2] & 0x3FFu32)
+        } else {
+            (
+                clear_f32_to_ufloat(std.f32.from_bits(vals[0]), 6u32),
+                clear_f32_to_ufloat(std.f32.from_bits(vals[1]), 6u32),
+                clear_f32_to_ufloat(std.f32.from_bits(vals[2]), 5u32),
+            )
+        }
+        std.bytes.store_u32_le_slice(mut elem, 0u64, r | (g << 11) | (b << 22))
+        return pack_dword_pattern(elem, 4u64)
+    }
+    if dxgi == 24u32 || dxgi == 25u32 {
+        let (r, g, b, a) = if !is_float {
+            (vals[0] & 0x3FFu32, vals[1] & 0x3FFu32, vals[2] & 0x3FFu32, vals[3] & 0x3u32)
+        } else if dxgi == 24u32 {
+            (
+                clear_f32_to_unorm(std.f32.from_bits(vals[0]), 1023u32),
+                clear_f32_to_unorm(std.f32.from_bits(vals[1]), 1023u32),
+                clear_f32_to_unorm(std.f32.from_bits(vals[2]), 1023u32),
+                clear_f32_to_unorm(std.f32.from_bits(vals[3]), 3u32),
+            )
+        } else {
+            (
+                clear_f32_to_uint_clamped(std.f32.from_bits(vals[0]), 1023u32),
+                clear_f32_to_uint_clamped(std.f32.from_bits(vals[1]), 1023u32),
+                clear_f32_to_uint_clamped(std.f32.from_bits(vals[2]), 1023u32),
+                clear_f32_to_uint_clamped(std.f32.from_bits(vals[3]), 3u32),
+            )
+        }
+        std.bytes.store_u32_le_slice(mut elem, 0u64, r | (g << 10) | (b << 20) | (a << 30))
+        return pack_dword_pattern(elem, 4u64)
+    }
+    if dxgi == 85u32 || dxgi == 86u32 {
+        let packed: u16 = if dxgi == 85u32 {
+            let (r, g, b) = if !is_float {
+                (vals[0] & 0x1Fu32, vals[1] & 0x3Fu32, vals[2] & 0x1Fu32)
+            } else {
+                (
+                    clear_f32_to_unorm(std.f32.from_bits(vals[0]), 31u32),
+                    clear_f32_to_unorm(std.f32.from_bits(vals[1]), 63u32),
+                    clear_f32_to_unorm(std.f32.from_bits(vals[2]), 31u32),
+                )
+            }
+            (b | (g << 5) | (r << 11)).to_u16()
+        } else {
+            let (r, g, b, a) = if !is_float {
+                (vals[0] & 0x1Fu32, vals[1] & 0x1Fu32, vals[2] & 0x1Fu32, vals[3] & 0x1u32)
+            } else {
+                (
+                    clear_f32_to_unorm(std.f32.from_bits(vals[0]), 31u32),
+                    clear_f32_to_unorm(std.f32.from_bits(vals[1]), 31u32),
+                    clear_f32_to_unorm(std.f32.from_bits(vals[2]), 31u32),
+                    clear_f32_to_unorm(std.f32.from_bits(vals[3]), 1u32),
+                )
+            }
+            (b | (g << 5) | (r << 10) | (a << 15)).to_u16()
+        }
+        elem[0] = (packed & 0xFFu16).to_u8()
+        elem[1] = (packed >> 8).to_u8()
+        return pack_dword_pattern(elem, 2u64)
+    }
+    let fi = d3d12_types.format_info(dxgi)
+    let n = fi.channels.to_u64()
+    let bits = fi.chan_bits
+    if n == 0u64 || n > 4u64 || !(bits == 8u32 || bits == 16u32 || bits == 32u32) {
+        return .None
+    }
+    let cb = (bits / 8u32).to_u64()
+    if fi.bytes.to_u64() != n * cb {
+        return .None
+    }
+    let max_u: u32 = if bits == 32u32 { std.u32.MAX } else { (1u32 << bits) - 1u32 }
+    for c in 0u64..n {
+        let x: u32 = if !is_float {
+            vals[c]
+        } else {
+            let f = std.f32.from_bits(vals[c])
+            match fi.num {
+                .Float if bits == 32u32 => std.f32.to_bits(f)
+                .Float if bits == 16u32 => clear_f32_to_f16(f).to_u32()
+                .Unorm | .Srgb => clear_f32_to_unorm(f, max_u)
+                .Snorm => clear_f32_to_snorm(f, bits)
+                .Uint => clear_f32_to_uint_clamped(f, max_u)
+                .Sint => {
+                    if !std.f32.is_finite(f) {
+                        if f > 0.0f32 {
+                            ((1u32 << (bits - 1u32)) - 1u32)
+                        } else if f < 0.0f32 {
+                            (1u32 << (bits - 1u32))
+                        } else {
+                            0u32
+                        }
+                    } else {
+                        let lo = if bits == 32u32 { std.i32.MIN } else { 0i32 - (1u32 << (bits - 1u32)).to_i32() }
+                        let hi = ((1u32 << (bits - 1u32)) - 1u32).to_i32()
+                        let iv = std.num.clamp(std.f32.to_i32_sat(f), lo, hi)
+                        iv.to_u32()
+                    }
+                }
+                _ => return .None
+            }
+        }
+        let off = c * cb
+        for bi in 0u64..cb {
+            elem[off + bi] = ((x >> (bi.to_u32() * 8u32)) & 0xFFu32).to_u8()
+        }
+    }
+    pack_dword_pattern(elem, n * cb)
+}

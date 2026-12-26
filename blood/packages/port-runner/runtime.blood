@@ -13269,6 +13269,35 @@ priv fn try_sync_meta_for_timeout_report(
 /// and any ready Tier-2 PSO archive shard without blocking on locks held by
 /// detached worker threads (e.g. inside `MTL4Compiler`), prior to calling
 /// `RunnerFastExit.exit_now(EXIT_TIMEOUT)`.
+priv fn finalize_aot_session_clean_nonblocking(h: RunnerHandle) needs { std.sys.Fs, std.sys.Clock, port_guest_mem.GuestMemSys } {
+    let now_secs = std.sys.Clock.now() / 1_000_000_000u64
+    let dir_opt: Option<str> = std.sync.Shared.with(h.inner) { ri =>
+        match (ri.aot_rt.try_with { mut rt =>
+            if rt.aot_dir is .Some(bg_dir) {
+                if std.mem.take(mut rt.bg) is .Some(bg) {
+                    let _ = (try bg.flush_all(bg_dir, now_secs)).is_ok()
+                    rt.bg = .Some(move bg)
+                }
+            }
+            if rt.session_active {
+                rt.session_active = false
+                match rt.aot_dir {
+                    .Some(d) => d.clone()
+                    .None => ""
+                }
+            } else {
+                ""
+            }
+        }) {
+            .Some(d) if !d.is_empty() => .Some(d)
+            _ => .None
+        }
+    }
+    if dir_opt is .Some(dir) {
+        let _ = (try x86_aot_cache.session_end_clean(dir)).is_ok()
+    }
+}
+
 priv fn emit_timeout_fast_exit_reports(
     handle: RunnerHandle,
     ext: ExtHandle,
@@ -13279,7 +13308,6 @@ priv fn emit_timeout_fast_exit_reports(
     mod_count: u64,
     json_out: bool,
 ) needs { port_guest_mem.GuestMemSys, port_metal4.Metal4Ffi, std.sys.Fs, std.sys.Clock, OutputSink } {
-    finalize_aot_session_clean(handle)
     let steps_used = load_steps_used(handle)
     let host_calls = load_host_calls(handle)
     let (gpu_exec, gpu_pso_ok, gpu_pso_err, gpu_presents) = std.sync.Shared.with(handle.inner) { ri =>
@@ -13314,6 +13342,7 @@ priv fn emit_timeout_fast_exit_reports(
         st_stats,
     )
     emit_gpu_and_call_summary_mode(handle, ext, true)
+    finalize_aot_session_clean_nonblocking(handle)
     shutdown_pso_cache_nonblocking()
 }
 
@@ -14509,8 +14538,15 @@ priv fn run_config_inner(
     }
     let guest_done = std.sync.Shared.new_mutex(false)
     defer std.sync.Shared.release_mutex(move guest_done)
+    let ext_done = std.sync.Shared.new_mutex(false)
+    defer std.sync.Shared.release_mutex(move ext_done)
     let run_res = scope {
             let ext_task = fork {
+                let ed = ext_done.share()
+                defer {
+                    std.sync.Shared.with_mutex(ed) { mut d => d = true }
+                    std.sync.Shared.release_mutex(move ed)
+                }
                 let eh = spawner_h_mu.with { inner => share_runner_handle(inner) }
                 let eext = spawner_ext_mu.with { inner => share_ext_handle(inner) }
                 let ech = spawner_ch_mu.with { inner => inner.share() }
@@ -14581,23 +14617,44 @@ priv fn run_config_inner(
             mark_process_exiting(handle)
             wake_fence_watcher(handle)
             std.sync.Shared.with(handle.inner) { ri => std.sync.Sink.close(ri.spawn_tx) }
-            if env.allow_fast_timeout_exit
-                && cfg.timeout_secs.is_some()
-                && main_res.0 == EXIT_TIMEOUT
-                && main_res.1.starts_with("timeout")
-            {
-                if !wait_spawner_done_bounded(handle, TIMEOUT_JOIN_GRACE_NS) {
+            if env.allow_fast_timeout_exit && cfg.timeout_secs.is_some() {
+                let is_timeout = main_res.0 == EXIT_TIMEOUT && main_res.1.starts_with("timeout")
+                let grace_ns = if is_timeout { TIMEOUT_JOIN_GRACE_NS } else { 2_000_000_000u64 }
+                if !wait_spawner_done_bounded(handle, grace_ns) {
                     if eff_exit_file is .Some(ef) {
-                        write_child_exit_code_file(ef, EXIT_TIMEOUT.to_u32())
+                        let code_u32 = std.sync.Shared.with(handle.inner) { ri =>
+                            ri.meta.try_with { mut m => m.child_exit_code_u32 } ?? .None
+                        } ?? main_res.0.to_u32()
+                        write_child_exit_code_file(ef, code_u32)
                     }
                     emit_timeout_fast_exit_reports(
                         handle, ext_handle, report_json_path, pe_path, main_res.0, main_res.1, mod_count, cfg.json_out,
                     )
-                    RunnerFastExit.exit_now(EXIT_TIMEOUT)
+                    RunnerFastExit.exit_now(main_res.0)
                 }
             }
             std.tasks.Task.join_ok(move spawner_task)
             std.sync.Sink.close(ext_tx)
+            if env.allow_fast_timeout_exit && cfg.timeout_secs.is_some() {
+                let ext_deadline = std.u64.saturating_add(std.sys.Clock.now(), TIMEOUT_JOIN_GRACE_NS)
+                let ext_finished = loop {
+                    if std.sync.Shared.with_mutex(ext_done, { mut d => d }) { break true }
+                    if std.sys.Clock.now() >= ext_deadline { break false }
+                    sleep_brief_ns(2_000_000u64)
+                }
+                if !ext_finished {
+                    if eff_exit_file is .Some(ef) {
+                        let code_u32 = std.sync.Shared.with(handle.inner) { ri =>
+                            ri.meta.try_with { mut m => m.child_exit_code_u32 } ?? .None
+                        } ?? main_res.0.to_u32()
+                        write_child_exit_code_file(ef, code_u32)
+                    }
+                    emit_timeout_fast_exit_reports(
+                        handle, ext_handle, report_json_path, pe_path, main_res.0, main_res.1, mod_count, cfg.json_out,
+                    )
+                    RunnerFastExit.exit_now(main_res.0)
+                }
+            }
             std.tasks.Task.join_ok(move ext_task)
             main_res
     }

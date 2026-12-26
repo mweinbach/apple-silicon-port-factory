@@ -1032,3 +1032,136 @@ test "g1 glue: begin_ext_mesh_render_encoder, snapshot_indirect_bindings, dispat
         }
     }
 }
+
+test "g1 clear_uav f16 packed textures and sub-32bit typed buffers" {
+    // Pure encoder checks for packed 16-bit formats and narrow-float NaN detection.
+    assert encode_clear_buffer_element(85u32, [31u32, 63u32, 0u32, 0u32], false) == .Some(([0xFFE0_FFE0u32, 0u32, 0u32, 0u32], 1u32, 2u64))
+    assert encode_clear_buffer_element(86u32, [31u32, 0u32, 31u32, 1u32], false) == .Some(([0xFC1F_FC1Fu32, 0u32, 0u32, 0u32], 1u32, 2u64))
+    assert encode_clear_buffer_element(25u32, [5u32, 10u32, 20u32, 2u32], false) == .Some(([5u32 | (10u32 << 10) | (20u32 << 20) | (2u32 << 30), 0u32, 0u32, 0u32], 1u32, 4u64))
+    assert clear_tex_uint_has_narrow_nan(d3d12_types.format_info(26u32), [0x7E1u32, 0u32, 0u32, 0u32])
+    assert !clear_tex_uint_has_narrow_nan(d3d12_types.format_info(26u32), [0x7C0u32, 0x7C0u32, 0x3E0u32, 0u32])
+    assert clear_tex_uint_has_narrow_nan(d3d12_types.format_info(10u32), [0x7E01u32, 0u32, 0u32, 0u32])
+    assert !clear_tex_uint_has_narrow_nan(d3d12_types.format_info(10u32), [0x7C00u32, 0xFC00u32, 1u32, 0x8000u32])
+
+    provide { port_metal4.Metal4Ffi, port_guest_mem.GuestMemSys } {
+        let pool = port_metal4.pool_push()
+        defer port_metal4.pool_pop(pool)
+        let (dev, psos, rt) = g1_open()?
+        defer { rt.destroy(); psos.destroy(); dev.destroy() }
+
+        let heap = try {
+            dev.create_descriptor_heap(d3d12_types.DescriptorHeapDesc {
+                heap_type: d3d12_resources.DESC_HEAP_TYPE_CBV_SRV_UAV
+                num_descriptors: 8u32
+                flags: d3d12_resources.DESC_HEAP_FLAG_SHADER_VISIBLE
+            }, "g1-uf16-h")?
+        } catch { e => fail CmdError.from_resource(e) }
+        let uav_flag = d3d12_types.RESOURCE_FLAG_ALLOW_UNORDERED_ACCESS
+        let uav_st = d3d12_resources.STATE_UNORDERED_ACCESS
+
+        let df16 = d3d12_resources.texture_2d_desc(10u32, 2u32, 2u32, 1u16, 1u16, 1u32, uav_flag) // R16G16B16A16_FLOAT
+        let df11 = d3d12_resources.texture_2d_desc(26u32, 2u32, 2u32, 1u16, 1u16, 1u32, uav_flag) // R11G11B10_FLOAT
+        let d10a2 = d3d12_resources.texture_2d_desc(24u32, 2u32, 2u32, 1u16, 1u16, 1u32, uav_flag) // R10G10B10A2_UNORM
+        let tf16 = try { dev.create_committed_resource(d3d12_resources.heap_props_default(), 0u32, df16, uav_st, .None, "g1-tf16")? } catch { e => fail CmdError.from_resource(e) }
+        let tf11 = try { dev.create_committed_resource(d3d12_resources.heap_props_default(), 0u32, df11, uav_st, .None, "g1-tf11")? } catch { e => fail CmdError.from_resource(e) }
+        let t10a2 = try { dev.create_committed_resource(d3d12_resources.heap_props_default(), 0u32, d10a2, uav_st, .None, "g1-t10a2")? } catch { e => fail CmdError.from_resource(e) }
+
+        let (br8, _) = g1_make_default_buf(mut dev, 16u64, uav_flag, uav_st, "g1-br8")?
+        let (br16, _) = g1_make_default_buf(mut dev, 16u64, uav_flag, uav_st, "g1-br16")?
+        let (br16f, _) = g1_make_default_buf(mut dev, 16u64, uav_flag, uav_st, "g1-br16f")?
+        let (bstr, _) = g1_make_default_buf(mut dev, 64u64, uav_flag, uav_st, "g1-bstr")?
+
+        let (c0, g0) = g1_uav_handles(dev, heap, 0u32)?
+        let (c1, g1) = g1_uav_handles(dev, heap, 1u32)?
+        let (c2, g2) = g1_uav_handles(dev, heap, 2u32)?
+        let (c3, g3) = g1_uav_handles(dev, heap, 3u32)?
+        let (c4, g4) = g1_uav_handles(dev, heap, 4u32)?
+        let (c5, g5) = g1_uav_handles(dev, heap, 5u32)?
+        let (c6, g6) = g1_uav_handles(dev, heap, 6u32)?
+        try {
+            dev.create_uav(.Some(tf16), .None, .None, c0)?
+            dev.create_uav(.Some(tf11), .None, .None, c1)?
+            dev.create_uav(.Some(t10a2), .None, .None, c2)?
+            dev.create_uav(.Some(br8), .None, .Some(d3d12_resources.UavDesc { format: 62u32, view_dimension: d3d12_resources.UAV_DIM_BUFFER, num_elements: 16u32 }), c3)?
+            dev.create_uav(.Some(br16), .None, .Some(d3d12_resources.UavDesc { format: 57u32, view_dimension: d3d12_resources.UAV_DIM_BUFFER, num_elements: 8u32 }), c4)?
+            dev.create_uav(.Some(br16f), .None, .Some(d3d12_resources.UavDesc { format: 54u32, view_dimension: d3d12_resources.UAV_DIM_BUFFER, num_elements: 8u32 }), c5)?
+            dev.create_uav(.Some(bstr), .None, .Some(d3d12_resources.UavDesc { format: 0u32, view_dimension: d3d12_resources.UAV_DIM_BUFFER, num_elements: 4u32, structure_byte_stride: 16u32 }), c6)?
+        } catch { e => fail CmdError.from_resource(e) }
+
+        let q = rt.create_command_queue(dev, d3d12_types.CommandQueueDesc { list_type: CMD_LIST_TYPE_COMPUTE }, "g1-uf16-q")?
+        let alloc = rt.create_command_allocator(dev, .Compute)?
+        let cmd = rt.create_command_list(dev, .Compute, alloc, .None)?
+        rt.set_descriptor_heaps(dev, cmd, [heap])?
+
+        // Masking low bits (high bits ignored): f16 [1.5, -2.0, 2^-24, 1.0].
+        rt.clear_uav_uint(dev, cmd, g0, c0, tf16, [0x0001_3E00u32, 0xC000u32, 0x0001u32, 0x3C00u32], [])?
+        // R11G11B10_FLOAT: [1.0 (0x3C0), 2.0 (0x400), 0.5 (0x1C0)].
+        rt.clear_uav_uint(dev, cmd, g1, c1, tf11, [0x3C0u32 | 0x800u32, 0x400u32, 0x1C0u32 | 0x400u32, 99u32], [])?
+        // R10G10B10A2_UNORM: [1023, 0, 512, 3].
+        rt.clear_uav_uint(dev, cmd, g2, c2, t10a2, [0x3FFu32, 0u32, 0x200u32, 0x7u32], [])?
+        // Sub-32-bit typed buffers & structured buffer element-indexed rect.
+        rt.clear_uav_uint(dev, cmd, g3, c3, br8, [0x15Au32, 0u32, 0u32, 0u32], [])?
+        rt.clear_uav_uint(dev, cmd, g4, c4, br16, [0x9_1234u32, 0u32, 0u32, 0u32], [])?
+        rt.clear_uav_float(dev, cmd, g5, c5, br16f, [1.5f32, 0.0f32, 0.0f32, 0.0f32], [])?
+        rt.clear_uav_uint(dev, cmd, g6, c6, bstr, [0x1111_1111u32, 0u32, 0u32, 0u32], [])?
+        rt.clear_uav_uint(dev, cmd, g6, c6, bstr, [0x2222_2222u32, 0u32, 0u32, 0u32], [d3d12_types.Rect { left: 1, top: 0, right: 3, bottom: 1 }])?
+
+        // Float clear of structured buffer is invalid; narrow-float NaN payload stays honest NotImplemented.
+        assert (try rt.clear_uav_float(dev, cmd, g6, c6, bstr, [0.0f32; 4], [])) is .Err(.InvalidArg { .. })
+        assert (try rt.clear_uav_uint(dev, cmd, g1, c1, tf11, [0x7E1u32, 0u32, 0u32, 0u32], [])) is .Err(.NotImplemented { .. })
+        let _ = try rt.close_command_list(dev, cmd)
+
+        // Re-record clean valid clears only (since invalid/unimplemented calls above poisoned `cmd`).
+        rt.reset_command_list(dev, cmd, alloc, .None)?
+        rt.set_descriptor_heaps(dev, cmd, [heap])?
+        rt.clear_uav_uint(dev, cmd, g0, c0, tf16, [0x0001_3E00u32, 0xC000u32, 0x0001u32, 0x3C00u32], [])?
+        rt.clear_uav_uint(dev, cmd, g1, c1, tf11, [0x3C0u32 | 0x800u32, 0x400u32, 0x1C0u32 | 0x400u32, 99u32], [])?
+        rt.clear_uav_uint(dev, cmd, g2, c2, t10a2, [0x3FFu32, 0u32, 0x200u32, 0x7u32], [])?
+        rt.clear_uav_uint(dev, cmd, g3, c3, br8, [0x15Au32, 0u32, 0u32, 0u32], [])?
+        rt.clear_uav_uint(dev, cmd, g4, c4, br16, [0x9_1234u32, 0u32, 0u32, 0u32], [])?
+        rt.clear_uav_float(dev, cmd, g5, c5, br16f, [1.5f32, 0.0f32, 0.0f32, 0.0f32], [])?
+        rt.clear_uav_uint(dev, cmd, g6, c6, bstr, [0x1111_1111u32, 0u32, 0u32, 0u32], [])?
+        rt.clear_uav_uint(dev, cmd, g6, c6, bstr, [0x2222_2222u32, 0u32, 0u32, 0u32], [d3d12_types.Rect { left: 1, top: 0, right: 3, bottom: 1 }])?
+
+        let csrc = d3d12_resources.STATE_COPY_SOURCE
+        rt.transition_all_to(mut dev, cmd, tf16, csrc)?
+        rt.transition_all_to(mut dev, cmd, tf11, csrc)?
+        rt.transition_all_to(mut dev, cmd, t10a2, csrc)?
+        rt.transition_all_to(mut dev, cmd, br8, csrc)?
+        rt.transition_all_to(mut dev, cmd, br16, csrc)?
+        rt.transition_all_to(mut dev, cmd, br16f, csrc)?
+        rt.transition_all_to(mut dev, cmd, bstr, csrc)?
+        let (rbf16, pf16, nf16) = g1_stage_sub_readback(mut rt, mut dev, cmd, tf16, df16, 0u32)?
+        let (rbf11, pf11, nf11) = g1_stage_sub_readback(mut rt, mut dev, cmd, tf11, df11, 0u32)?
+        let (rb10, p10, n10) = g1_stage_sub_readback(mut rt, mut dev, cmd, t10a2, d10a2, 0u32)?
+        let rbb = g1_make_readback_buf(mut dev, 112u64, "g1-uf16-rbb")?
+        rt.copy_buffer_region(dev, cmd, rbb, 0u64, br8, 0u64, 16u64)?
+        rt.copy_buffer_region(dev, cmd, rbb, 16u64, br16, 0u64, 16u64)?
+        rt.copy_buffer_region(dev, cmd, rbb, 32u64, br16f, 0u64, 16u64)?
+        rt.copy_buffer_region(dev, cmd, rbb, 48u64, bstr, 0u64, 64u64)?
+        g1_exec_wait(mut rt, mut dev, q, cmd)?
+
+        let bf16 = g1_read_bytes(dev, rbf16, nf16)?
+        let bf11 = g1_read_bytes(dev, rbf11, nf11)?
+        let b10 = g1_read_bytes(dev, rb10, n10)?
+        for y in 0u64..2u64 {
+            for x in 0u64..2u64 {
+                let o8 = y * pf16.to_u64() + x * 8u64
+                assert std.bytes.load_u32_le(bf16.view_of(), o8) == 0xC000_3E00u32
+                assert std.bytes.load_u32_le(bf16.view_of(), o8 + 4u64) == 0x3C00_0001u32
+                let o4a = y * pf11.to_u64() + x * 4u64
+                assert std.bytes.load_u32_le(bf11.view_of(), o4a) == (0x3C0u32 | (0x400u32 << 11) | (0x1C0u32 << 22))
+                let o4b = y * p10.to_u64() + x * 4u64
+                assert std.bytes.load_u32_le(b10.view_of(), o4b) == (0x3FFu32 | (0x200u32 << 20) | (0x3u32 << 30))
+            }
+        }
+        let bu = g1_read_u32s(dev, rbb, 28u64)?
+        for i in 0u64..4u64 { assert bu[i] == 0x5A5A_5A5Au32 }
+        for i in 4u64..8u64 { assert bu[i] == 0x1234_1234u32 }
+        for i in 8u64..12u64 { assert bu[i] == 0x3E00_3E00u32 }
+        for i in 0u64..16u64 {
+            let exp = if i >= 4u64 && i < 12u64 { 0x2222_2222u32 } else { 0x1111_1111u32 }
+            assert bu[12u64 + i] == exp
+        }
+    }
+}

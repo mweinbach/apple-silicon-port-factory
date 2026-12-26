@@ -270,3 +270,92 @@ test "convergence proves uniform Wave64 collectives and 64-lane group width and 
     }
     assert msg.contains("Wave64 cross-lane wave op")
 }
+
+test "replan_shader matches int_rt_mask and blend_alpha_only to linked.colors" {
+    // Pixel shader declaring only SV_Target0 (float4) with a foldable integer
+    // constant (`1 + 2`) so `simplify` triggers `verify_after_pass -> replan_shader`.
+    // PSO binds unwritten integer RTs at slots 2, 3, 4 (`int_rt_mask = 28 = 0b11100`).
+    let sh = base_pixel(.CenterPerspective)
+    let fn_so = add_fn(mut sh, "dx.op.storeOutput.f32")
+    let c0 = add_u32(mut sh, 0u32)
+    let c1 = add_u32(mut sh, 1u32)
+    let c2 = add_u32(mut sh, 2u32)
+    let b0 = add_u8(mut sh, 0u8)
+    let b1 = add_u8(mut sh, 1u8)
+    let b2 = add_u8(mut sh, 2u8)
+    let b3 = add_u8(mut sh, 3u8)
+    let sum = add_res(mut sh, dxil_parse.UINT)
+    let fval = add_res(mut sh, dxil_parse.FLOAT)
+    sh.blocks.push(dxil_parse.Block {
+        code: [
+            mk_inst(0u64, 0u64, .Some(sum), .Binary { code: 0u32, flags: 0u32 }, [c1, c2])
+            mk_inst(0u64, 1u64, .Some(fval), .Cast(11u32), [sum])
+            mk_inst(0u64, 2u64, .None, .Dx { opcode: 5u32, callee: fn_so }, [c0, c0, b0, fval])
+            mk_inst(0u64, 3u64, .None, .Dx { opcode: 5u32, callee: fn_so }, [c0, c0, b1, fval])
+            mk_inst(0u64, 4u64, .None, .Dx { opcode: 5u32, callee: fn_so }, [c0, c0, b2, fval])
+            mk_inst(0u64, 5u64, .None, .Dx { opcode: 5u32, callee: fn_so }, [c0, c0, b3, fval])
+        ]
+        exit: .Return
+    })
+    let colors: [Option<shader_types.FragmentTarget>; 8] = [.None; 8]
+    colors[0] = .Some(shader_types.FragmentTarget { component: .Float, mask: 15u8, width: 4u8 })
+    colors[2] = .Some(shader_types.FragmentTarget { component: .Uint, mask: 15u8, width: 4u8 })
+    colors[3] = .Some(shader_types.FragmentTarget { component: .Sint, mask: 15u8, width: 4u8 })
+    colors[4] = .Some(shader_types.FragmentTarget { component: .Uint, mask: 1u8, width: 1u8 })
+    let opts = shader_types.CompileOptions.default()
+    opts.native_fragment = .Some(shader_types.FragmentProjection.from_colors(colors))
+    opts.int_rt_mask = 28u8
+    let plan = dxil_bind.plan_shader(sh, .None, opts)?
+    let res = optimize_default(sh, plan, .None, plan.config)?
+    assert res.stats.simplify > 0u64
+    assert res.plan.config.int_rt_mask == 28u8
+    let .Some(pp) = res.plan.pixel_outputs else { assert false; return }
+    let .Some(linked) = pp.linked else { assert false; return }
+    assert linked.colors[0].is_some()
+    assert linked.colors[2].is_none() && linked.colors[3].is_none() && linked.colors[4].is_none()
+
+    // RGB-only SV_Target0 with `blend_alpha_only` + unwritten integer RT2 must preserve
+    // `unspecified_alpha == 1` across `replan_shader` without `MissingFragmentLanes`.
+    let sh3 = base_pixel(.CenterPerspective)
+    let .Some(g3) = sh3.graphics else { assert false; return }
+    let g3_mut = g3
+    g3_mut.outputs[0].width = 3u32
+    g3_mut.outputs[0].mask = 7u32
+    sh3.graphics = .Some(g3_mut)
+    let fn_so3 = add_fn(mut sh3, "dx.op.storeOutput.f32")
+    let c0_3 = add_u32(mut sh3, 0u32)
+    let c1_3 = add_u32(mut sh3, 1u32)
+    let c2_3 = add_u32(mut sh3, 2u32)
+    let b0_3 = add_u8(mut sh3, 0u8)
+    let b1_3 = add_u8(mut sh3, 1u8)
+    let b2_3 = add_u8(mut sh3, 2u8)
+    let sum3 = add_res(mut sh3, dxil_parse.UINT)
+    let fval3 = add_res(mut sh3, dxil_parse.FLOAT)
+    sh3.blocks.push(dxil_parse.Block {
+        code: [
+            mk_inst(0u64, 0u64, .Some(sum3), .Binary { code: 0u32, flags: 0u32 }, [c1_3, c2_3])
+            mk_inst(0u64, 1u64, .Some(fval3), .Cast(11u32), [sum3])
+            mk_inst(0u64, 2u64, .None, .Dx { opcode: 5u32, callee: fn_so3 }, [c0_3, c0_3, b0_3, fval3])
+            mk_inst(0u64, 3u64, .None, .Dx { opcode: 5u32, callee: fn_so3 }, [c0_3, c0_3, b1_3, fval3])
+            mk_inst(0u64, 4u64, .None, .Dx { opcode: 5u32, callee: fn_so3 }, [c0_3, c0_3, b2_3, fval3])
+        ]
+        exit: .Return
+    })
+    let opts3 = shader_types.CompileOptions.default()
+    opts3.native_fragment = .Some(shader_types.FragmentProjection { colors, blend_alpha_only: 1u8, r32_uint: 0u8 })
+    opts3.int_rt_mask = 28u8
+    let plan3 = dxil_bind.plan_shader(sh3, .None, opts3)?
+    let res3 = optimize_default(sh3, plan3, .None, plan3.config)?
+    assert res3.stats.simplify > 0u64
+    let .Some(pp3) = res3.plan.pixel_outputs else { assert false; return }
+    let .Some(linked3) = pp3.linked else { assert false; return }
+    assert linked3.unspecified_alpha == 1u8
+
+    // Initial planning still strictly rejects a genuine `int_rt_mask` mismatch.
+    let bad_opts = shader_types.CompileOptions.default()
+    let float_only: [Option<shader_types.FragmentTarget>; 8] = [.None; 8]
+    float_only[0] = colors[0]
+    bad_opts.native_fragment = .Some(shader_types.FragmentProjection.from_colors(float_only))
+    bad_opts.int_rt_mask = 28u8
+    assert (try dxil_bind.plan_shader(sh, .None, bad_opts)).is_err()
+}

@@ -1,0 +1,76 @@
+// SPDX-License-Identifier: MIT OR Apache-2.0
+namespace d3d12_resources
+
+/// Maximum entries Apple AGX permits in a single direct `MTL4CounterHeap`.
+pub const MAX_DIRECT_COUNTER_HEAP_ENTRIES: u32 = 4_096
+
+/// Entries per shared hardware scratch `MTL4CounterHeap`.
+pub const TS_SCRATCH_HEAP_ENTRIES: u32 = 4_096
+
+/// Exclusively-owned scratch slots leased to a single command list slice.
+pub const TS_SCRATCH_SLICE_LEN: u32 = 64
+
+/// Number of disjoint slices per 4,096-entry scratch `MTL4CounterHeap`.
+pub const TS_SCRATCH_SLICES_PER_HEAP: u32 = 64
+
+/// Maximum shared scratch `MTL4CounterHeap`s allocated on demand per runtime
+/// (`4 * 64 = 256` simultaneous disjoint leases).
+pub const TS_SCRATCH_MAX_HEAPS: u32 = 4
+
+/// Soft cap on simultaneous direct timestamp `MTL4CounterHeap`s per device.
+/// Apple AGX enforces a ~32-heap per-process ceiling, so capping direct heaps
+/// at 16 leaves headroom for the shared scratch ring (up to 4 heaps) and pass
+/// timing heaps.
+pub const MAX_DIRECT_TIMESTAMP_HEAPS: u32 = 16
+
+/// Return the number of currently live direct timestamp `MTL4CounterHeap`s
+/// claimed on `dev`.
+pub fn D3d12Device.live_direct_timestamp_heaps(dev: D3d12Device) -> u32 {
+    dev.live_direct_timestamp_heaps
+}
+
+/// Try to claim one direct timestamp `MTL4CounterHeap` slot below
+/// `MAX_DIRECT_TIMESTAMP_HEAPS`. Returns `false` if capped or destroyed.
+pub fn D3d12Device.try_claim_direct_timestamp_heap(mut dev: D3d12Device) -> bool {
+    if dev.destroyed || dev.live_direct_timestamp_heaps >= MAX_DIRECT_TIMESTAMP_HEAPS {
+        return false
+    }
+    dev.live_direct_timestamp_heaps += 1u32
+    true
+}
+
+/// Release one direct timestamp `MTL4CounterHeap` slot previously claimed via
+/// `try_claim_direct_timestamp_heap`.
+pub fn D3d12Device.release_direct_timestamp_heap(mut dev: D3d12Device) {
+    if dev.live_direct_timestamp_heaps > 0u32 {
+        dev.live_direct_timestamp_heaps -= 1u32
+    }
+}
+
+/// Verify that `dev` can allocate a 4,096-entry 8-byte-per-entry timestamp
+/// `MTL4CounterHeap` for staged timestamp queries. The probe heap is released
+/// immediately so `CmdRuntime` owns the persistent scratch ring without wasting
+/// a hardware slot; transient allocation failures are never cached.
+pub fn D3d12Device.ensure_timestamp_scratch_ready(
+    mut dev: D3d12Device,
+) needs { port_metal4.Metal4Ffi } fails { D3d12Error } {
+    if dev.destroyed {
+        fail .DeviceRemoved { message: "D3d12Device has been destroyed" }
+    }
+    if dev.ts_scratch_verified { return }
+    let mtl = dev.mtl_device()?
+    let entry = mtl.counter_heap_entry_size(port_metal4.COUNTER_HEAP_TYPE_TIMESTAMP)
+    if entry != 8u64 {
+        fail .OutOfMemory { message: "timestamp counter heap entries are $entry bytes, expected 8" }
+    }
+    let probe = try {
+        port_metal4.CounterHeap.new(
+            mtl,
+            port_metal4.COUNTER_HEAP_TYPE_TIMESTAMP,
+            TS_SCRATCH_HEAP_ENTRIES,
+            "d3d12-ts-scratch-probe",
+        )?
+    } catch { e => fail .OutOfMemory { message: std.text.show(e) } }
+    port_metal4.release(probe.handle())
+    dev.ts_scratch_verified = true
+}

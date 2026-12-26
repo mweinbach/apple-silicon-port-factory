@@ -200,6 +200,12 @@ fn release_cmdlist_handles(
     while (try cl.retained_handles.pop()) is .Ok(h) {
         port_metal4.release(h)
     }
+    while (try cl.enc.ts_scratch_slices.pop()) is .Ok(sid) {
+        rt.ts_scratch.release_slice(sid)
+    }
+    cl.enc.ts_scratch_active = .None
+    cl.enc.ts_scratch_cursor = 0u32
+    cl.enc.pending_staged_ts = []
     cl.enc.cur_upload_pos = 0u64
     cl.enc.cur_upload_cap = 0u64
     cl.enc.cur_upload_cpu_ptr = 0u64
@@ -683,6 +689,11 @@ pub fn CmdRuntime.close_command_list(
     }
     if cl.recorded_error.is_none() {
         if (try flush_all_pending_clears(dev, mut cl)) is .Err(e) {
+            record_error(mut cl, e)
+        }
+    }
+    if cl.recorded_error.is_none() {
+        if (try flush_staged_timestamps_in_place(dev, mut cl)) is .Err(e) {
             record_error(mut cl, e)
         }
     }
@@ -4228,12 +4239,14 @@ pub fn CmdRuntime.write_timestamp(
                         index,
                     )?
                 } catch { e => fail err_from_metal(e) }
+                cl.enc.enc_written_stages |= STAGE_MASK_RENDER
                 cl.enc.replay.push(.WriteTimestamp { target: 2u32, heap, index })
             }
             .Compute(ce) => {
                 try {
                     ce.write_timestamp(port_metal4.TIMESTAMP_GRANULARITY_PRECISE, heap, index)?
                 } catch { e => fail err_from_metal(e) }
+                cl.enc.enc_written_stages |= STAGE_MASK_COMPUTE
                 cl.enc.replay.push(.WriteTimestamp { target: 1u32, heap, index })
             }
             .None => {

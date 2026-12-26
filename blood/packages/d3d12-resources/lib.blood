@@ -628,6 +628,8 @@ pub struct D3d12Device {
     priv live_cbuf_bytes: u64
     priv live_ctex_bytes: u64
     priv live_desc_heap_bytes: u64
+    priv live_direct_timestamp_heaps: u32
+    priv ts_scratch_verified: bool
 }
 
 /// Open a fresh, isolated `D3d12Device` backed by `metal_core.device.Device.open_default`.
@@ -678,6 +680,8 @@ pub fn D3d12Device.from_core(move core: metal_core.device.Device, owns_core: boo
         live_cbuf_bytes: 0
         live_ctex_bytes: 0
         live_desc_heap_bytes: 0
+        live_direct_timestamp_heaps: 0u32
+        ts_scratch_verified: false
     }
 }
 
@@ -795,6 +799,8 @@ pub fn D3d12Device.destroy(mut dev: D3d12Device) needs { port_metal4.Metal4Ffi, 
     }
 
     // 8. View pool chunks & lazily created MTL4Compiler.
+    dev.live_direct_timestamp_heaps = 0u32
+    dev.ts_scratch_verified = false
     dev.view_pool.close()
     if std.mem.replace(mut dev.compiler, .None) is .Some(comp) {
         port_metal4.release(comp.handle())

@@ -2459,6 +2459,293 @@ priv fn dispatch_ext_msvcp_mtx_wait(
     }
 }
 
+/// Release `h.ext.msvcp` while waiting in `_Cnd_wait` / `_Cnd_timedwait` so
+/// sibling threads can call `_Cnd_signal`, `_Cnd_broadcast`, or `_Mtx_unlock`
+/// without deadlocking on the state cell, and honor `check_wait_abort`.
+priv fn dispatch_ext_msvcp_cnd_wait(
+    h: RunnerHandle,
+    move init_st: win32_msvcp.MsvcpState,
+    va: u64,
+    rcx: u64,
+    rdx: u64,
+    r8: u64,
+    r9: u64,
+    is_timed: bool,
+) -> DispatchAction needs { RunnerHostServices, RunnerBaseLayers } {
+    let st = move init_st
+    let target_hns: i64 = 0i64
+    if is_timed {
+        let .Some((sec, nsec)) = read_msvcp_xtime(r8) else {
+            put_lazy_with(h, move st) { ri_h, sg_h => put_lazy_staged(ri_h.ext.msvcp, sg_h) }
+            return .Continue { rax: win32_msvcp.THRD_ERROR.cast_unsigned().to_u64() }
+        }
+        target_hns = std.i64.saturating_add(
+            std.i64.saturating_mul(sec, 10_000_000i64),
+            (nsec / 100i32).to_i64(),
+        )
+    }
+    let .Some(prep) = win32_msvcp.cnd_wait_begin(mut st, rcx, rdx) else {
+        put_lazy_with(h, move st) { ri_h, sg_h => put_lazy_staged(ri_h.ext.msvcp, sg_h) }
+        return .Continue { rax: win32_msvcp.THRD_ERROR.cast_unsigned().to_u64() }
+    }
+    let utc_off = win32_msvcp.msvcp_utc_offset_ticks(st)
+    put_lazy_with(h, move st) { ri_h, sg_h => put_lazy_staged(ri_h.ext.msvcp, sg_h) }
+    let abort_fallback = (if is_timed { win32_msvcp.THRD_TIMEDOUT } else { win32_msvcp.THRD_ERROR }).cast_unsigned().to_u64()
+    let woke = false
+    let spins: u32 = 0u32
+    loop {
+        if win32_msvcp.cnd_try_consume_wake(prep.slot_va, prep.snap_bgen) {
+            woke = true
+            break
+        }
+        let sleep_ns: u64 = if is_timed {
+            let now_hns = win32_msvcp.xtime_get_ticks_with_offset(utc_off)
+            if now_hns >= target_hns { break }
+            let rem_hns = std.i64.saturating_sub(target_hns, now_hns).cast_unsigned()
+            let rem_ns = if rem_hns > 2_000u64 { 200_000u64 } else { rem_hns * 100u64 }
+            if rem_ns == 0u64 { 1_000u64 } else { rem_ns }
+        } else {
+            200_000u64
+        }
+        if is_process_exiting(h) {
+            win32_msvcp.cnd_wait_leave(prep.slot_va)
+            return .Continue { rax: abort_fallback }
+        }
+        let abort = check_wait_abort(h)
+        if !(abort is .None) {
+            win32_msvcp.cnd_wait_leave(prep.slot_va)
+            return match wait_abort_result(abort) {
+                .Timeout => .Stop(.Fault { exit_code: EXIT_TIMEOUT, reason: "timeout in _Cnd_wait" })
+                .Exiting => .Continue { rax: abort_fallback }
+                .Done(v) => .Continue { rax: v.to_u64() }
+            }
+        }
+        if spins < 16u32 {
+            let _ = win32_ntdll.nt_yield_execution()
+            spins += 1u32
+        } else {
+            sleep_brief_ns(sleep_ns)
+        }
+    }
+    win32_msvcp.cnd_wait_leave(prep.slot_va)
+    let rspins: u32 = 0u32
+    loop {
+        let rst = match take_or_init_msvcp(h, va, rcx, rdx, r8, r9) {
+            .Ok(s) => move s
+            .Err(act) => return act
+        }
+        let mrc = win32_msvcp.mtx_trylock(mut rst, rdx)
+        if mrc != win32_msvcp.THRD_BUSY {
+            if mrc == win32_msvcp.THRD_SUCCESS {
+                win32_msvcp.cnd_wait_restore_count(mut rst, rdx, prep.saved_count)
+            }
+            put_lazy_with(h, move rst) { ri_h, sg_h => put_lazy_staged(ri_h.ext.msvcp, sg_h) }
+            let out_rc = if woke { win32_msvcp.THRD_SUCCESS } else { win32_msvcp.THRD_TIMEDOUT }
+            return .Continue { rax: out_rc.cast_unsigned().to_u64() }
+        }
+        put_lazy_with(h, move rst) { ri_h, sg_h => put_lazy_staged(ri_h.ext.msvcp, sg_h) }
+        if is_process_exiting(h) {
+            return .Continue { rax: abort_fallback }
+        }
+        let abort = check_wait_abort(h)
+        if !(abort is .None) {
+            return match wait_abort_result(abort) {
+                .Timeout => .Stop(.Fault { exit_code: EXIT_TIMEOUT, reason: "timeout in _Cnd_wait" })
+                .Exiting => .Continue { rax: abort_fallback }
+                .Done(v) => .Continue { rax: v.to_u64() }
+            }
+        }
+        if rspins < 16u32 {
+            let _ = win32_ntdll.nt_yield_execution()
+            rspins += 1u32
+        } else {
+            sleep_brief_ns(200_000u64)
+        }
+    }
+}
+
+/// Release `h.ext.msvcp` while waiting in `__std_atomic_wait_direct`.
+priv fn dispatch_ext_msvcp_atomic_wait(
+    h: RunnerHandle,
+    move init_st: win32_msvcp.MsvcpState,
+    storage: u64,
+    cmp: u64,
+    size: u64,
+    timeout_ms: u32,
+) -> DispatchAction needs { RunnerHostServices, RunnerBaseLayers } {
+    let st = move init_st
+    let prep = win32_msvcp.atomic_wait_direct_begin(mut st, storage, cmp, size, timeout_ms)
+    put_lazy_with(h, move st) { ri_h, sg_h => put_lazy_staged(ri_h.ext.msvcp, sg_h) }
+    let (slot_va, snap_gen, expected) = match prep {
+        .Done(rc) => return .Continue { rax: rc.cast_unsigned().to_u64() }
+        .Wait { slot_va, snap_gen, expected } => (slot_va, snap_gen, expected)
+    }
+    let has_dl = timeout_ms != win32_abi_core.INFINITE
+    let dl_ns = if has_dl {
+        std.u64.saturating_add(std.sys.Clock.now(), std.u64.saturating_mul(timeout_ms.to_u64(), 1_000_000u64))
+    } else {
+        0u64
+    }
+    let spins: u32 = 0u32
+    loop {
+        if win32_msvcp.atomic_wait_direct_poll(storage, size, expected, slot_va, snap_gen) {
+            return .Continue { rax: 1u64 }
+        }
+        let sleep_ns: u64 = if has_dl {
+            let now = std.sys.Clock.now()
+            if now >= dl_ns {
+                win32_rt_base.tls_set_last_error(win32_abi_core.ERROR_TIMEOUT)
+                return .Continue { rax: 0u64 }
+            }
+            let rem = dl_ns - now
+            if rem > 200_000u64 { 200_000u64 } else { rem }
+        } else {
+            200_000u64
+        }
+        if is_process_exiting(h) {
+            win32_rt_base.tls_set_last_error(win32_abi_core.ERROR_TIMEOUT)
+            return .Continue { rax: 0u64 }
+        }
+        let abort = check_wait_abort(h)
+        if !(abort is .None) {
+            return match wait_abort_result(abort) {
+                .Timeout => .Stop(.Fault { exit_code: EXIT_TIMEOUT, reason: "timeout in __std_atomic_wait_direct" })
+                .Exiting => {
+                    win32_rt_base.tls_set_last_error(win32_abi_core.ERROR_TIMEOUT)
+                    .Continue { rax: 0u64 }
+                }
+                .Done(v) => .Continue { rax: v.to_u64() }
+            }
+        }
+        if spins < 16u32 {
+            let _ = win32_ntdll.nt_yield_execution()
+            spins += 1u32
+        } else {
+            sleep_brief_ns(sleep_ns)
+        }
+    }
+}
+
+/// Release `h.ext.msvcp` while waiting in ConCRT `_Condition_variable::wait{,_for}`.
+priv fn dispatch_ext_msvcp_concrt_cv_wait(
+    h: RunnerHandle,
+    move init_st: win32_msvcp.MsvcpState,
+    va: u64,
+    rcx: u64,
+    rdx: u64,
+    r8: u64,
+    r9: u64,
+    is_timed: bool,
+) -> DispatchAction needs { RunnerHostServices, RunnerBaseLayers } {
+    let st = move init_st
+    let prep_opt = win32_msvcp.concrt_cv_wait_begin(mut st, rcx, rdx)
+    put_lazy_with(h, move st) { ri_h, sg_h => put_lazy_staged(ri_h.ext.msvcp, sg_h) }
+    let .Some((slot_va, snap_bgen)) = prep_opt else { return .Continue { rax: 0u64 } }
+    let timeout_ms = if is_timed { (r8 & 0xFFFF_FFFFu64).to_u32() } else { win32_abi_core.INFINITE }
+    let has_dl = timeout_ms != win32_abi_core.INFINITE
+    let dl_ns = if has_dl {
+        std.u64.saturating_add(std.sys.Clock.now(), std.u64.saturating_mul(timeout_ms.to_u64(), 1_000_000u64))
+    } else {
+        0u64
+    }
+    let woke = false
+    let spins: u32 = 0u32
+    loop {
+        if win32_msvcp.cnd_try_consume_wake(slot_va, snap_bgen) {
+            woke = true
+            break
+        }
+        let sleep_ns: u64 = if has_dl {
+            let now = std.sys.Clock.now()
+            if now >= dl_ns { break }
+            let rem = dl_ns - now
+            if rem > 200_000u64 { 200_000u64 } else { rem }
+        } else {
+            200_000u64
+        }
+        if is_process_exiting(h) {
+            win32_msvcp.cnd_wait_leave(slot_va)
+            return .Continue { rax: 0u64 }
+        }
+        let abort = check_wait_abort(h)
+        if !(abort is .None) {
+            win32_msvcp.cnd_wait_leave(slot_va)
+            return match wait_abort_result(abort) {
+                .Timeout => .Stop(.Fault { exit_code: EXIT_TIMEOUT, reason: "timeout in ConCRT _Condition_variable::wait" })
+                .Exiting => .Continue { rax: 0u64 }
+                .Done(v) => .Continue { rax: v.to_u64() }
+            }
+        }
+        if spins < 16u32 {
+            let _ = win32_ntdll.nt_yield_execution()
+            spins += 1u32
+        } else {
+            sleep_brief_ns(sleep_ns)
+        }
+    }
+    win32_msvcp.cnd_wait_leave(slot_va)
+    let rspins: u32 = 0u32
+    loop {
+        let rst = match take_or_init_msvcp(h, va, rcx, rdx, r8, r9) {
+            .Ok(s) => move s
+            .Err(act) => return act
+        }
+        let locked = win32_msvcp.concrt_cs_try_lock(mut rst, rdx)
+        put_lazy_with(h, move rst) { ri_h, sg_h => put_lazy_staged(ri_h.ext.msvcp, sg_h) }
+        if locked {
+            return .Continue { rax: if is_timed && woke { 1u64 } else { 0u64 } }
+        }
+        if is_process_exiting(h) {
+            return .Continue { rax: 0u64 }
+        }
+        let abort = check_wait_abort(h)
+        if !(abort is .None) {
+            return match wait_abort_result(abort) {
+                .Timeout => .Stop(.Fault { exit_code: EXIT_TIMEOUT, reason: "timeout in ConCRT _Condition_variable::wait" })
+                .Exiting => .Continue { rax: 0u64 }
+                .Done(v) => .Continue { rax: v.to_u64() }
+            }
+        }
+        if rspins < 16u32 {
+            let _ = win32_ntdll.nt_yield_execution()
+            rspins += 1u32
+        } else {
+            sleep_brief_ns(200_000u64)
+        }
+    }
+}
+
+/// Release `h.ext.msvcp` while sleeping in `_Thrd_sleep`.
+priv fn dispatch_ext_msvcp_thrd_sleep(
+    h: RunnerHandle,
+    move init_st: win32_msvcp.MsvcpState,
+    xt_va: u64,
+) -> DispatchAction needs { RunnerHostServices, RunnerBaseLayers } {
+    let utc_off = win32_msvcp.msvcp_utc_offset_ticks(init_st)
+    put_lazy_with(h, move init_st) { ri_h, sg_h => put_lazy_staged(ri_h.ext.msvcp, sg_h) }
+    let .Some((sec, nsec)) = read_msvcp_xtime(xt_va) else { return .Continue { rax: 0u64 } }
+    let target_hns = std.i64.saturating_add(
+        std.i64.saturating_mul(sec, 10_000_000i64),
+        (nsec / 100i32).to_i64(),
+    )
+    loop {
+        let now_hns = win32_msvcp.xtime_get_ticks_with_offset(utc_off)
+        if now_hns >= target_hns { return .Continue { rax: 0u64 } }
+        if is_process_exiting(h) { return .Continue { rax: 0u64 } }
+        let abort = check_wait_abort(h)
+        if !(abort is .None) {
+            return match wait_abort_result(abort) {
+                .Timeout => .Stop(.Fault { exit_code: EXIT_TIMEOUT, reason: "timeout in _Thrd_sleep" })
+                .Exiting => .Continue { rax: 0u64 }
+                .Done(v) => .Continue { rax: v.to_u64() }
+            }
+        }
+        let rem_hns = std.i64.saturating_sub(target_hns, now_hns).cast_unsigned()
+        let rem_ns = if rem_hns > 10_000u64 { 1_000_000u64 } else { rem_hns * 100u64 }
+        sleep_brief_ns(if rem_ns == 0u64 { 1_000u64 } else { rem_ns })
+    }
+}
+
 priv fn dispatch_ext_msvcp(
     h: RunnerHandle,
     target: DispatchTarget,
@@ -2511,12 +2798,30 @@ priv fn dispatch_ext_msvcp(
         .Ok(s) => move s
         .Err(act) => return act
     }
-    if exp_id_opt is .Some(mid)
-        && (mid == win32_msvcp.EXP_MTX_LOCK || mid == win32_msvcp.EXP_MTX_TIMEDLOCK)
-    {
-        return dispatch_ext_msvcp_mtx_wait(
-            h, move st, va, rcx, rdx, r8, r9, mid == win32_msvcp.EXP_MTX_TIMEDLOCK,
-        )
+    if exp_id_opt is .Some(mid) {
+        if mid == win32_msvcp.EXP_MTX_LOCK || mid == win32_msvcp.EXP_MTX_TIMEDLOCK {
+            return dispatch_ext_msvcp_mtx_wait(
+                h, move st, va, rcx, rdx, r8, r9, mid == win32_msvcp.EXP_MTX_TIMEDLOCK,
+            )
+        }
+        if mid == win32_msvcp.EXP_CND_WAIT || mid == win32_msvcp.EXP_CND_TIMEDWAIT {
+            return dispatch_ext_msvcp_cnd_wait(
+                h, move st, va, rcx, rdx, r8, r9, mid == win32_msvcp.EXP_CND_TIMEDWAIT,
+            )
+        }
+        if mid == win32_msvcp.EXP_ATOMIC_WAIT_DIRECT {
+            return dispatch_ext_msvcp_atomic_wait(
+                h, move st, rcx, rdx, r8, (r9 & 0xFFFF_FFFFu64).to_u32(),
+            )
+        }
+        if mid == win32_msvcp.EXP_CONCRT_CV_WAIT || mid == win32_msvcp.EXP_CONCRT_CV_WAIT_FOR {
+            return dispatch_ext_msvcp_concrt_cv_wait(
+                h, move st, va, rcx, rdx, r8, r9, mid == win32_msvcp.EXP_CONCRT_CV_WAIT_FOR,
+            )
+        }
+        if mid == win32_msvcp.EXP_THRD_SLEEP {
+            return dispatch_ext_msvcp_thrd_sleep(h, move st, rcx)
+        }
     }
     let frame = port_guest_mem.CallFrame.zero()
     frame.gpr[0] = rcx

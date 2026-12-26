@@ -2117,7 +2117,7 @@ priv fn run_v4_extras_test_body() needs { port_metal4.Metal4Ffi, port_guest_mem.
         so2.destroy()
 }
 
-test "chunked timestamp query heap spans 4096-entry AGX counter heap limit" {
+test "staged timestamp query heap ring exceeds 4096 and AGX 32-heap ceiling" {
     assert counter_heap_chunk_count(0u32) == 0u32
     assert counter_heap_chunk_count(MAX_COUNTER_HEAP_CHUNK_ENTRIES) == 1u32
     assert counter_heap_chunk_count(MAX_COUNTER_HEAP_CHUNK_ENTRIES + 1u32) == 2u32
@@ -2125,43 +2125,90 @@ test "chunked timestamp query heap spans 4096-entry AGX counter heap limit" {
         let pool = port_metal4.pool_push()
         defer port_metal4.pool_pop(pool)
         let dev = try { d3d12_resources.D3d12Device.open()? } catch { e => fail err_from_resource(e) }
-        let total = MAX_COUNTER_HEAP_CHUNK_ENTRIES + 2u32
-        let th = QueryHeap.create(mut dev, QueryHeapDesc { heap_type: .Timestamp, count: total }, "chunked-ts")?
+        let rt = d3d12_cmdlist.CmdRuntime.new()
+        let total = MAX_DIRECT_COUNTER_HEAP_ENTRIES + 2u32
+        let th = QueryHeap.create(mut dev, QueryHeapDesc { heap_type: .Timestamp, count: total }, "staged-ts")?
+        // 262,144 entries = 64 * 4096 (2x Apple AGX's ~32-heap per-process ceiling).
+        let huge_count: u32 = 262_144u32
+        let huge = QueryHeap.create(mut dev, QueryHeapDesc { heap_type: .Timestamp, count: huge_count }, "huge-ts")?
         defer {
             th.destroy(mut dev)
+            huge.destroy(mut dev)
+            rt.destroy()
             dev.destroy()
         }
-        assert th.is_gpu_backed() && th.backing() == .CounterHeap
-        assert th.chunk_count() == 2u32 && th.counter_heap().is_none()
+        assert th.is_gpu_backed() && th.backing() == .StagedTimestamp && th.is_staged_timestamp()
+        assert th.chunk_count() == 1u32 && th.counter_heap().is_none()
+        assert huge.is_gpu_backed() && huge.is_staged_timestamp()
+        assert dev.live_direct_timestamp_heaps() == 0u32
 
-        let mtl = try { dev.mtl_device()? } catch { e => fail err_from_resource(e) }
-        let dst_id = mk_readback_buf(mut dev, 16u64, "chunked-ts-dst")?
-        try { dev.commit_residency()? } catch { e => fail err_from_resource(e) }
-        let q = try { port_metal4.CommandQueue.new(mtl)? } catch { e => fail err_from_metal(e) }
-        defer port_metal4.release(q.handle())
-        try { dev.attach_residency(q)? } catch { e => fail err_from_resource(e) }
-        let alloc = try { port_metal4.CommandAllocator.new(mtl)? } catch { e => fail err_from_metal(e) }
-        defer port_metal4.release(alloc.handle())
-        let cb = try { port_metal4.CommandBuffer.new(mtl)? } catch { e => fail err_from_metal(e) }
-        defer port_metal4.release(cb.handle())
+        let dst_id = mk_readback_buf(mut dev, 16u64, "staged-ts-dst")?
+        let huge_dst = mk_readback_buf(mut dev, 70u64 * 8u64, "huge-ts-dst")?
+        let q = try {
+            rt.create_command_queue(dev, d3d12_types.CommandQueueDesc { list_type: d3d12_cmdlist.CMD_LIST_TYPE_DIRECT }, "staged-dq")?
+        } catch { e => fail err_from_cmd(e) }
+        let alloc = try { rt.create_command_allocator(dev, .Direct)? } catch { e => fail err_from_cmd(e) }
+        let cmd = try { rt.create_command_list(dev, .Direct, alloc, .None)? } catch { e => fail err_from_cmd(e) }
 
-        let s0 = MAX_COUNTER_HEAP_CHUNK_ENTRIES - 1u32
-        let s1 = MAX_COUNTER_HEAP_CHUNK_ENTRIES
-        cb.begin(alloc)
-        th.write_timestamp_on_command_buffer(cb, s0)?
-        th.write_timestamp_on_command_buffer(cb, s1)?
-        assert (try th.write_timestamp_on_command_buffer(cb, total)) is .Err(.OutOfBounds { .. })
-        th.resolve_timestamps_to_resource(dev, cb, s0, 2u32, dst_id, 0u64, port_metal4.Fence.null(), port_metal4.Fence.null())?
-        cb.end()
-        try { q.commit_sync([cb])? } catch { e => fail err_from_metal(e) }
+        let s0 = MAX_DIRECT_COUNTER_HEAP_ENTRIES - 1u32
+        let s1 = MAX_DIRECT_COUNTER_HEAP_ENTRIES
+        th.end_live(mut rt, dev, cmd, .Timestamp, s0)?
+        th.end_live(mut rt, dev, cmd, .Timestamp, s1)?
+        assert (try th.end_live(mut rt, dev, cmd, .Timestamp, total)) is .Err(.OutOfBounds { .. })
+        th.resolve_live(mut rt, dev, cmd, .Timestamp, s0, 2u32, dst_id, 0u64)?
+        // Write 70 timestamps into `huge` (exceeds single 64-slot scratch slice) across high indices.
+        let base_idx = huge_count - 70u32
+        for k in 0u32..70u32 {
+            huge.end_live(mut rt, dev, cmd, .Timestamp, base_idx + k)?
+        }
+        huge.resolve_live(mut rt, dev, cmd, .Timestamp, base_idx, 70u32, huge_dst, 0u64)?
+        try {
+            rt.close_command_list(dev, cmd)?
+            rt.execute_command_lists(mut dev, q, [cmd])?
+            rt.queue_wait_idle(dev, q)?
+            let _ = rt.reap_completed()
+            rt.reset_command_allocator(dev, alloc)?
+        } catch { e => fail err_from_cmd(e) }
 
         let gpu_ts = read_u64s(dev, dst_id, 2u64)?
         assert gpu_ts[0] > 0u64 && gpu_ts[1] >= gpu_ts[0]
         let cpu_ts = th.read_timestamps_u64(s0, 2u32)?
-        assert cpu_ts.len() == 2u64 && cpu_ts[0] > 0u64 && cpu_ts[1] >= cpu_ts[0]
-        // Invalidate from 0: Apple AGX on M3 Ultra treats nonzero invalidateCounterRange locations as 0.
-        th.invalidate_range(0u32, total)?
+        assert cpu_ts.len() == 2u64 && cpu_ts[0] == gpu_ts[0] && cpu_ts[1] == gpu_ts[1]
+        // Staged backing buffer invalidates the exact slot without AGX's nonzero-range quirk.
+        th.invalidate_range(s1, 1u32)?
         let after_inv = th.read_timestamps_u64(s0, 2u32)?
-        assert after_inv[0] == 0u64 && after_inv[1] == 0u64
+        assert after_inv[0] == gpu_ts[0] && after_inv[1] == 0u64
+
+        let huge_ts = read_u64s(dev, huge_dst, 70u64)?
+        assert huge_ts[0] > 0u64 && huge_ts[69] >= huge_ts[0]
+
+        // Overflow past `MAX_DIRECT_TIMESTAMP_HEAPS` (16): heaps 17..18 spill cleanly to staged.
+        let smalls: Vec<QueryHeap> = []
+        for i in 0u32..18u32 {
+            let h = QueryHeap.create(mut dev, QueryHeapDesc { heap_type: .Timestamp, count: 64u32 }, "sm-$i")?
+            if i < d3d12_resources.MAX_DIRECT_TIMESTAMP_HEAPS {
+                assert h.backing() == .CounterHeap && h.counter_heap().is_some()
+            } else {
+                assert h.backing() == .StagedTimestamp && h.counter_heap().is_none()
+            }
+            smalls.push(move h)
+        }
+        assert dev.live_direct_timestamp_heaps() == d3d12_resources.MAX_DIRECT_TIMESTAMP_HEAPS
+        // Freeing one direct heap restores a direct slot for the next small heap.
+        smalls[0].destroy(mut dev)
+        assert dev.live_direct_timestamp_heaps() == d3d12_resources.MAX_DIRECT_TIMESTAMP_HEAPS - 1u32
+        let reused = QueryHeap.create(mut dev, QueryHeapDesc { heap_type: .Timestamp, count: 64u32 }, "sm-reuse")?
+        assert reused.backing() == .CounterHeap
+        reused.destroy(mut dev)
+        for i in 1u64..18u64 {
+            smalls[i].destroy(mut dev)
+        }
+        assert dev.live_direct_timestamp_heaps() == 0u32
+
+        try { rt.destroy_command_list(cmd)? } catch { e => fail err_from_cmd(e) }
+        try { rt.reset_command_allocator(dev, alloc)? } catch { e => fail err_from_cmd(e) }
+        let st_end = rt.timestamp_scratch_stats()
+        assert st_end.scratch_heaps >= 1u32 && st_end.scratch_heaps <= d3d12_resources.TS_SCRATCH_MAX_HEAPS
+        assert st_end.free_slices == st_end.scratch_heaps * d3d12_resources.TS_SCRATCH_SLICES_PER_HEAP
     }
 }
