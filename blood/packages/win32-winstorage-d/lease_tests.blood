@@ -37,12 +37,14 @@ test "winstorage_d_lease_fallback_unavailable_and_handled" {
         let z = Win64Args.from_regs(0u64, 0u64, 0u64, 0u64, 0u64)
         let aq_dir = Win64Args.from_regs(0u64, AQ_DIRECT.to_u64(), 0u64, 0u64, 0u64)
         let aq_other = Win64Args.from_regs(0u64, 0xFFFF_FFFFu64, 0u64, 0u64, 0u64)
+        let cfu_va = DISPATCH_BASE + EXPORT_ID_GET_CACHED_FILE_UPDATE_INFO.to_u64() * DISPATCH_STRIDE
         let set_va = COM_VTABLE_BASE + SLOT_ELEM_SET_SOURCE * DISPATCH_STRIDE
         let eq_va = COM_VTABLE_BASE + SLOT_ELEM_QUERY_STRING * DISPATCH_STRIDE
         let vq_va = COM_VTABLE_BASE + SLOT_VERB_QUERY_STRING * DISPATCH_STRIDE
         provide { TestWsdLease(slot.share()) } {
             assert try_dispatch_unlocked(DISPATCH_BASE, z) is .Fallback
             assert try_dispatch_unlocked(eq_va, aq_other) is .Fallback
+            assert try_dispatch_unlocked(cfu_va, z) is .StateUnavailable
             assert try_dispatch_unlocked(set_va, z) is .StateUnavailable
             assert try_dispatch_unlocked(eq_va, aq_dir) is .StateUnavailable
             assert try_dispatch_unlocked(vq_va, aq_dir) is .StateUnavailable
@@ -50,6 +52,7 @@ test "winstorage_d_lease_fallback_unavailable_and_handled" {
         let st = WinstorageDState.new()
         provide { TestWsdLease(slot.share()) } {
             WinstorageDStateLease.put(move st)
+            assert try_dispatch_unlocked(cfu_va, z) is .Handled(_)
             assert try_dispatch_unlocked(set_va, z) is .Handled(_)
             assert try_dispatch_unlocked(eq_va, aq_dir) is .Handled(_)
             assert try_dispatch_unlocked(vq_va, aq_dir) is .Handled(_)
@@ -59,6 +62,7 @@ test "winstorage_d_lease_fallback_unavailable_and_handled" {
             }
             back.destroy()
             WinstorageDStateLease.put(move back)
+            assert try_dispatch_unlocked(cfu_va, z) is .Fallback
             assert try_dispatch_unlocked(set_va, z) is .Fallback
         }
         if slot.with({ m => m.with({ mut v => (try v.pop()).ok() }) }) is .Some(rem) {

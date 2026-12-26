@@ -1,0 +1,429 @@
+// SPDX-License-Identifier: LGPL-2.1-or-later
+// Ported from crates/win32-rt/src/misc/gdi32/{emf,wmf}.rs, adapted from
+// Wine 12.0-rc2 dlls/gdi32/{enhmetafile,metafile}.c.
+// Copyright 1994 David W. Metcalfe, 1998 Douglas Ridgway,
+// 1999 Huw D M Davies, and the Wine project authors.
+// See THIRD_PARTY_NOTICES.md and LICENSE-LGPL-2.1.
+
+/// Ownership-transfer lease service and unlocked re-entrant dispatchers for
+/// `win32_gdi32_b` (slot `0x05`), releasing `SLOT_GDI32_B` across
+/// `EnumEnhMetaFile` and `EnumMetaFile` guest callbacks so visitors can
+/// re-enter `CancelDC`, `DeleteEnhMetaFile`, `PlayEnhMetaFileRecord`, or
+/// `PlayMetaFileRecord` without `BUSY` (`gdiplus_emf_play`).
+namespace win32_gdi32_b
+
+priv const EXPORT_ID_ENUM_ENH_META_FILE: u64 = 35u64
+priv const EXPORT_ID_ENUM_META_FILE: u64 = 44u64
+
+/// Ownership-transfer lease over `Gdi32BState` (matches
+/// `gen_win32_shards.py` `"lease_service": true` contract).
+pub service Gdi32BStateLease {
+    fn take() -> Option<Gdi32BState>
+    fn put(move st: Gdi32BState)
+}
+
+/// Outcome of `try_dispatch_unlocked`.
+@derive(Copy)
+pub enum Gdi32BUnlockedResult {
+    Handled(u64)
+    StateUnavailable
+    Fallback
+}
+
+priv fn g32b_vm_free_unlocked(va: u64) needs { port_guest_mem.GuestMemSys, Gdi32BStateLease } {
+    if va == 0u64 { return }
+    if Gdi32BStateLease.take() is .Some(s) {
+        guest_vm_free(mut s, va)
+        Gdi32BStateLease.put(move s)
+    }
+}
+
+priv fn g32b_playback_leave_unlocked(hdc: u64) needs { Gdi32BStateLease } {
+    if hdc == 0u64 { return }
+    if Gdi32BStateLease.take() is .Some(s) {
+        playback_leave(mut s, hdc)
+        Gdi32BStateLease.put(move s)
+    }
+}
+
+priv fn enum_enh_meta_file_unlocked(
+    hdc: u64,
+    hmf: u64,
+    cb: u64,
+    data: i64,
+    rect: u64,
+) -> Gdi32BUnlockedResult needs { port_guest_mem.GuestMemSys, Gdi32BHost, Gdi32BStateLease } {
+    let .Some(s0) = Gdi32BStateLease.take() else { return .StateUnavailable }
+    if s0.destroyed {
+        Gdi32BStateLease.put(move s0)
+        return .Fallback
+    }
+    let .Some(bits) = emf_get_bits_clone(s0, hmf) else {
+        Gdi32BStateLease.put(move s0)
+        return .Handled(ret_i32(emf_complete(.Err(ERR_INVALID_HANDLE))))
+    }
+    if s0.emf_frames.len() >= 64u64 {
+        Gdi32BStateLease.put(move s0)
+        return .Handled(ret_i32(emf_complete(.Err(ERR_NOT_ENOUGH_MEMORY))))
+    }
+    if !Gdi32BHost.valid_callback(cb) {
+        Gdi32BStateLease.put(move s0)
+        return .Handled(ret_i32(emf_complete(.Err(ERR_INVALID_PARAMETER))))
+    }
+    if playback_enter(mut s0, hdc) is .Err(e) {
+        Gdi32BStateLease.put(move s0)
+        return .Handled(ret_i32(emf_complete(.Err(e))))
+    }
+    let target: Option<GdiRect> = if hdc != 0u64 {
+        let .Some(rc) = rd_rect(rect) else {
+            playback_leave(mut s0, hdc)
+            Gdi32BStateLease.put(move s0)
+            return .Handled(ret_i32(emf_complete(.Err(ERR_INVALID_PARAMETER))))
+        }
+        .Some(rc)
+    } else {
+        .None
+    }
+    let mapping = match emf_mapping_new(s0, hdc, bits.view_of(), target) {
+        .Ok(m) => m
+        .Err(e) => {
+            playback_leave(mut s0, hdc)
+            Gdi32BStateLease.put(move s0)
+            return .Handled(ret_i32(emf_complete(.Err(e))))
+        }
+    }
+    let count = ((sl_u32_le(bits.view_of(), 56u64) ?? 1u32) & 0xFFFFu32).to_u64()
+    let eff_cnt = if count < 1u64 { 1u64 } else { count }
+    let .Some(tbl) = guest_vm_alloc_zero(mut s0, eff_cnt * 8u64) else {
+        playback_leave(mut s0, hdc)
+        Gdi32BStateLease.put(move s0)
+        return .Handled(ret_i32(emf_complete(.Err(ERR_NOT_ENOUGH_MEMORY))))
+    }
+    let table_va = tbl.va
+    let _ = wr_u64(table_va, hmf)
+    let saved = 0i32
+    if hdc != 0u64 {
+        Gdi32BStateLease.put(move s0)
+        let level = Gdi32BHost.save_dc(hdc)
+        if level <= 0i32 {
+            g32b_vm_free_unlocked(table_va)
+            g32b_playback_leave_unlocked(hdc)
+            return .Handled(ret_i32(emf_complete(.Err(0u32))))
+        }
+        let .Some(s1) = Gdi32BStateLease.take() else {
+            let _ = Gdi32BHost.restore_dc(hdc, level)
+            return .StateUnavailable
+        }
+        if emf_mapping_setup(s1, mapping, hdc) is .Err(e) {
+            guest_vm_free(mut s1, table_va)
+            playback_leave(mut s1, hdc)
+            Gdi32BStateLease.put(move s1)
+            let _ = Gdi32BHost.restore_dc(hdc, level)
+            return .Handled(ret_i32(emf_complete(.Err(e))))
+        }
+        saved = level
+        s1.emf_frames.push(EmfFrame {
+            table: table_va
+            count
+            hdc
+            record_ptr: 0u64
+            record_len: 0u64
+            owned: []
+            mapping
+            saved: []
+        })
+        Gdi32BStateLease.put(move s1)
+    } else {
+        s0.emf_frames.push(EmfFrame {
+            table: table_va
+            count
+            hdc
+            record_ptr: 0u64
+            record_len: 0u64
+            owned: []
+            mapping
+            saved: []
+        })
+        Gdi32BStateLease.put(move s0)
+    }
+
+    let result: Result<(), u32> = .Ok(())
+    let off = 0u64
+    let total = bits.len()
+    while off < total {
+        if total - off < 8u64 {
+            result = .Err(ERR_INVALID_DATA)
+            break
+        }
+        let size = (sl_u32_le(bits.view_of(), off + 4u64) ?? 0u32).to_u64()
+        if size < 8u64 || size > total - off {
+            result = .Err(ERR_INVALID_DATA)
+            break
+        }
+        let .Some(rec) = sl_copy(bits.view_of(), off, size) else {
+            result = .Err(ERR_NOT_ENOUGH_MEMORY)
+            break
+        }
+        if !Gdi32BHost.valid_callback(cb) {
+            result = .Err(ERR_INVALID_PARAMETER)
+            break
+        }
+        let .Some(sb) = Gdi32BStateLease.take() else {
+            result = .Err(ERR_NOT_ENOUGH_MEMORY)
+            break
+        }
+        let .Some(scr) = guest_vm_alloc_zero(mut sb, size) else {
+            Gdi32BStateLease.put(move sb)
+            result = .Err(ERR_NOT_ENOUGH_MEMORY)
+            break
+        }
+        let _ = wr_bytes(scr.va, rec.view_of())
+        if emf_find_frame(sb, table_va, hdc) is .Some(fi) {
+            sb.emf_frames[fi].record_ptr = scr.va
+            sb.emf_frames[fi].record_len = size
+        }
+        Gdi32BStateLease.put(move sb)
+        let rc = (Gdi32BHost.call_guest5(cb, hdc, table_va, scr.va, count, data.cast_unsigned()) & 0xFFFF_FFFFu64).to_u32().cast_signed()
+        let cancelled = false
+        if Gdi32BStateLease.take() is .Some(sa) {
+            if emf_find_frame(sa, table_va, hdc) is .Some(fi) {
+                sa.emf_frames[fi].record_ptr = 0u64
+                sa.emf_frames[fi].record_len = 0u64
+            }
+            guest_vm_free(mut sa, scr.va)
+            cancelled = playback_is_cancelled(sa, hdc)
+            Gdi32BStateLease.put(move sa)
+        }
+        if rc == 0i32 {
+            result = .Err(0u32)
+            break
+        }
+        if cancelled {
+            result = .Err(ERR_OPERATION_ABORTED)
+            break
+        }
+        off += size
+    }
+
+    let last = get_last_error()
+    let has_finished = false
+    let owned: Vec<u64> = []
+    if Gdi32BStateLease.take() is .Some(sf) {
+        if (try sf.emf_frames.pop()) is .Ok(finished) {
+            has_finished = true
+            owned = finished.owned.clone()
+        }
+        guest_vm_free(mut sf, table_va)
+        playback_leave(mut sf, hdc)
+        Gdi32BStateLease.put(move sf)
+    }
+    if has_finished {
+        if saved > 0i32 && !Gdi32BHost.restore_dc(hdc, saved) && result.is_ok() {
+            result = .Err(ERR_INVALID_HANDLE)
+        }
+        for i in 0u64..owned.len() {
+            let _ = Gdi32BHost.delete_object(owned[i])
+        }
+    }
+    set_last_error(last)
+    .Handled(ret_i32(emf_complete(result)))
+}
+
+priv fn enum_meta_file_unlocked(
+    hdc: u64,
+    hmf: u64,
+    cb: u64,
+    data: i64,
+) -> Gdi32BUnlockedResult needs { port_guest_mem.GuestMemSys, Gdi32BHost, Gdi32BStateLease } {
+    let .Some(s0) = Gdi32BStateLease.take() else { return .StateUnavailable }
+    if s0.destroyed {
+        Gdi32BStateLease.put(move s0)
+        return .Fallback
+    }
+    if hdc != 0u64 {
+        let ty = lookup_object_type(s0, hdc)
+        if ty != OBJ_DC && ty != OBJ_MEMDC {
+            Gdi32BStateLease.put(move s0)
+            return .Handled(ret_i32(wmf_complete(.Err(ERR_INVALID_HANDLE))))
+        }
+    }
+    if !Gdi32BHost.valid_callback(cb) {
+        Gdi32BStateLease.put(move s0)
+        return .Handled(ret_i32(wmf_complete(.Err(ERR_INVALID_PARAMETER))))
+    }
+    let .Some(bits) = wmf_get_bits_clone(s0, hmf) else {
+        Gdi32BStateLease.put(move s0)
+        return .Handled(ret_i32(wmf_complete(.Err(ERR_INVALID_HANDLE))))
+    }
+    if s0.wmf_frames.len() >= 64u64 {
+        Gdi32BStateLease.put(move s0)
+        return .Handled(ret_i32(wmf_complete(.Err(ERR_NOT_ENOUGH_MEMORY))))
+    }
+    let count = (match wp_word(bits.view_of(), 5u64) {
+        .Ok(v) => v
+        .Err(e) => {
+            Gdi32BStateLease.put(move s0)
+            return .Handled(ret_i32(wmf_complete(.Err(e))))
+        }
+    }).to_u64()
+    let eff_cnt = if count < 1u64 { 1u64 } else { count }
+    let .Some(tbl_alloc) = guest_vm_alloc_zero(mut s0, eff_cnt * 8u64) else {
+        Gdi32BStateLease.put(move s0)
+        return .Handled(ret_i32(wmf_complete(.Err(ERR_NOT_ENOUGH_MEMORY))))
+    }
+    let table_va = tbl_alloc.va
+    if playback_enter(mut s0, hdc) is .Err(e) {
+        guest_vm_free(mut s0, table_va)
+        Gdi32BStateLease.put(move s0)
+        return .Handled(ret_i32(wmf_complete(.Err(e))))
+    }
+    Gdi32BStateLease.put(move s0)
+
+    let saved_pen = Gdi32BHost.get_current_object(hdc, OBJ_PEN)
+    let saved_brush = Gdi32BHost.get_current_object(hdc, OBJ_BRUSH)
+    let saved_font = Gdi32BHost.get_current_object(hdc, OBJ_FONT)
+    let saved_pal = Gdi32BHost.get_current_object(hdc, OBJ_PAL)
+
+    let .Some(s1) = Gdi32BStateLease.take() else { return .StateUnavailable }
+    s1.wmf_frames.push(WmfFrame {
+        table: table_va
+        hdc
+        count
+        record_ptr: 0u64
+        record_len: 0u64
+        owned: []
+        saves: []
+        next_slot: 0u64
+        enumerating: true
+    })
+    Gdi32BStateLease.put(move s1)
+
+    let result: Result<(), u32> = .Ok(())
+    let off = WMF_HEADER
+    let total_len = bits.len()
+    while true {
+        let cancelled = false
+        if Gdi32BStateLease.take() is .Some(sc) {
+            cancelled = playback_is_cancelled(sc, hdc)
+            Gdi32BStateLease.put(move sc)
+        }
+        if cancelled {
+            result = .Err(ERR_OPERATION_ABORTED)
+            break
+        }
+        if total_len - off < 6u64 {
+            result = .Err(ERR_INVALID_DATA)
+            break
+        }
+        let .Some(words) = sl_u32_le(bits.view_of(), off) else {
+            result = .Err(ERR_INVALID_DATA)
+            break
+        }
+        let .Some(rec_len) = checked_mul64(words.to_u64(), 2u64) else {
+            result = .Err(ERR_INVALID_DATA)
+            break
+        }
+        if rec_len < 6u64 || rec_len > total_len - off {
+            result = .Err(ERR_INVALID_DATA)
+            break
+        }
+        let .Some(op) = sl_u16_le(bits.view_of(), off + 4u64) else {
+            result = .Err(ERR_INVALID_DATA)
+            break
+        }
+        if op == 0u16 {
+            if rec_len != 6u64 || off + rec_len != total_len {
+                result = .Err(ERR_INVALID_DATA)
+            }
+            break
+        }
+        if !Gdi32BHost.valid_callback(cb) {
+            result = .Err(ERR_INVALID_PARAMETER)
+            break
+        }
+        let .Some(rec_copy) = sl_copy(bits.view_of(), off, rec_len) else {
+            result = .Err(ERR_NOT_ENOUGH_MEMORY)
+            break
+        }
+        let .Some(sb) = Gdi32BStateLease.take() else {
+            result = .Err(ERR_NOT_ENOUGH_MEMORY)
+            break
+        }
+        let .Some(scr) = guest_vm_alloc_zero(mut sb, rec_len) else {
+            Gdi32BStateLease.put(move sb)
+            result = .Err(ERR_NOT_ENOUGH_MEMORY)
+            break
+        }
+        let _ = wr_bytes(scr.va, rec_copy.view_of())
+        if wmf_find_frame(sb, table_va) is .Some(fi) {
+            sb.wmf_frames[fi].record_ptr = scr.va
+            sb.wmf_frames[fi].record_len = rec_len
+        }
+        Gdi32BStateLease.put(move sb)
+        let rc = (Gdi32BHost.call_guest5(cb, hdc, table_va, scr.va, count, data.cast_unsigned()) & 0xFFFF_FFFFu64).to_u32().cast_signed()
+        if Gdi32BStateLease.take() is .Some(sa) {
+            if wmf_find_frame(sa, table_va) is .Some(fi) {
+                sa.wmf_frames[fi].record_ptr = 0u64
+                sa.wmf_frames[fi].record_len = 0u64
+            }
+            guest_vm_free(mut sa, scr.va)
+            Gdi32BStateLease.put(move sa)
+        }
+        if rc == 0i32 {
+            result = .Err(0u32)
+            break
+        }
+        off += rec_len
+    }
+
+    let err = get_last_error()
+    let has_frame = false
+    let owned: Vec<u64> = []
+    let saves: Vec<i32> = []
+    if Gdi32BStateLease.take() is .Some(sf) {
+        if (try sf.wmf_frames.pop()) is .Ok(frame) {
+            has_frame = true
+            owned = frame.owned.clone()
+            saves = frame.saves.clone()
+        }
+        playback_leave(mut sf, hdc)
+        guest_vm_free(mut sf, table_va)
+        Gdi32BStateLease.put(move sf)
+    }
+    if has_frame {
+        if !saves.is_empty() {
+            let _ = Gdi32BHost.restore_dc(hdc, saves[0u64])
+        }
+        if saved_pen != 0u64 { let _ = Gdi32BHost.select_object(hdc, saved_pen) }
+        if saved_brush != 0u64 { let _ = Gdi32BHost.select_object(hdc, saved_brush) }
+        if saved_font != 0u64 { let _ = Gdi32BHost.select_object(hdc, saved_font) }
+        if saved_pal != 0u64 {
+            let cur_pal = Gdi32BHost.get_current_object(hdc, OBJ_PAL)
+            if wmf_owned_contains(owned.view_of(), cur_pal) {
+                let _ = Gdi32BHost.gdi_call(hdc, GDI_OP_SELECT_PALETTE, GdiCallArgs { a0: 0i64, u0: saved_pal }, [], [])
+            }
+        }
+        for i in 0u64..owned.len() {
+            let _ = Gdi32BHost.delete_object(owned[i])
+        }
+    }
+    set_last_error(err)
+    .Handled(ret_i32(wmf_complete(result)))
+}
+
+/// Dispatch `EnumEnhMetaFile` and `EnumMetaFile` without holding the
+/// `Gdi32BState` slot lease across guest record-visitor callbacks.
+pub fn try_dispatch_unlocked(
+    va: u64,
+    a: Win64Args,
+) -> Gdi32BUnlockedResult needs { port_guest_mem.GuestMemSys, Gdi32BHost, Gdi32BStateLease } {
+    match export_id_from_va(va) {
+        .Some(id) if id == EXPORT_ID_ENUM_ENH_META_FILE => {
+            enum_enh_meta_file_unlocked(a.rcx, a.rdx, a.r8, a.r9.cast_signed(), a.arg(4u64))
+        }
+        .Some(id) if id == EXPORT_ID_ENUM_META_FILE => {
+            enum_meta_file_unlocked(a.rcx, a.rdx, a.r8, a.r9.cast_signed())
+        }
+        _ => .Fallback
+    }
+}

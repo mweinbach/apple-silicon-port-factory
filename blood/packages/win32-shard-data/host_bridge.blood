@@ -104,10 +104,24 @@ priv fn bridge_winsqlite3_ext(
     port_guest_mem.GuestMemSys,
     port_wave_abi.WaveHostSys,
 } {
+    let id_opt = win32_winsqlite3_ext.export_id_from_va(
+        win32_winsqlite3_ext.DISPATCH_BASE,
+        win32_winsqlite3_ext.DISPATCH_STRIDE,
+        req.va,
+    )
+    let prev_vtab: Option<win32_winsqlite3_ext.VtabInvocation> = .None
+    if id_opt is .Some(id) && sq_is_vtab_scoped_id(id) {
+        if sq_poll_vtab_invocation() is .Some(inv) {
+            prev_vtab = .Some(win32_winsqlite3_ext.vtab_swap_invocation(mut st, move inv))
+        }
+    }
     let vfs_before = st.vfs_count()
     let pending = std.sync.Shared.new(std.sync.Mutex.new(SqPending {}))
     let reply = provide { WaveWinsqlite3Host(pending) } {
         dispatch_body_winsqlite3_ext(mut st, req)
+    }
+    if prev_vtab is .Some(old) {
+        let _ = win32_winsqlite3_ext.vtab_swap_invocation(mut st, move old)
     }
     let (hooks, toks, used) = pending.with { m =>
         m.with { mut p =>
@@ -257,8 +271,23 @@ priv fn try_bridge_unlocked_winsqlite3_ext(
         req.rcx, req.rdx, req.r8, req.r9, req.rsp,
         req.xmm0_lo, req.xmm1_lo, req.xmm2_lo, req.xmm3_lo,
     )
+    let prev_vtab: Option<win32_winsqlite3_ext.VtabInvocation> = .None
+    if id_opt == .Some(91u32) {
+        if sq_poll_vtab_invocation() is .Some(inv) {
+            if win32_winsqlite3_ext.Winsqlite3ExtStateLease.take() is .Some(st) {
+                prev_vtab = .Some(win32_winsqlite3_ext.vtab_swap_invocation(mut st, move inv))
+                win32_winsqlite3_ext.Winsqlite3ExtStateLease.put(move st)
+            }
+        }
+    }
     let res = provide { WaveWinsqlite3Host(pending) } {
         win32_winsqlite3_ext.try_dispatch_unlocked(req.va, a)
+    }
+    if prev_vtab is .Some(old) {
+        if win32_winsqlite3_ext.Winsqlite3ExtStateLease.take() is .Some(st) {
+            let _ = win32_winsqlite3_ext.vtab_swap_invocation(mut st, move old)
+            win32_winsqlite3_ext.Winsqlite3ExtStateLease.put(move st)
+        }
     }
     let (hooks, toks, used) = pending.with { m =>
         m.with { mut p =>

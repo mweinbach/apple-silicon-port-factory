@@ -420,6 +420,73 @@ typedef struct {
     SqVtab *vt;
 } SqVtabCur;
 
+enum {
+    SQ_VT_SCOPE_NONE = 0,
+    SQ_VT_SCOPE_CTOR = 1,
+    SQ_VT_SCOPE_PLAN = 2,
+    SQ_VT_SCOPE_FILTER = 3,
+    SQ_VT_SCOPE_COLUMN = 4,
+    SQ_VT_SCOPE_UPDATE = 5,
+    SQ_VT_SCOPE_OTHER = 6,
+    SQ_VT_SCOPE_MAX = 64
+};
+
+typedef struct {
+    uint64_t kind;
+    uint64_t a;
+    uint64_t b;
+    uint64_t c;
+    const uint64_t *argv;
+    uint32_t argv_len;
+} SqVtabScope;
+
+static _Thread_local SqVtabScope g_vt_stk[SQ_VT_SCOPE_MAX];
+static _Thread_local uint32_t g_vt_depth = 0;
+static _Thread_local uint32_t g_vt_overflow = 0;
+
+static void vt_scope_push(uint64_t kind, uint64_t a, uint64_t b, uint64_t c, const uint64_t *argv, uint32_t argv_len) {
+    if (g_vt_depth < SQ_VT_SCOPE_MAX) {
+        SqVtabScope *sc = &g_vt_stk[g_vt_depth++];
+        sc->kind = kind;
+        sc->a = a;
+        sc->b = b;
+        sc->c = c;
+        sc->argv = argv;
+        sc->argv_len = argv_len;
+    } else {
+        g_vt_overflow++;
+    }
+}
+
+static void vt_scope_pop(void) {
+    if (g_vt_overflow > 0) {
+        g_vt_overflow--;
+    } else if (g_vt_depth > 0) {
+        g_vt_depth--;
+        memset(&g_vt_stk[g_vt_depth], 0, sizeof(g_vt_stk[0]));
+    }
+}
+
+static int32_t handle_get_vtab_scope(uint8_t *ob, uint32_t oc, uint64_t *rep) {
+    if (g_vt_depth == 0) {
+        rep[0] = SQ_VT_SCOPE_NONE;
+        return ASPF_SQ_OK;
+    }
+    const SqVtabScope *sc = &g_vt_stk[g_vt_depth - 1u];
+    rep[0] = sc->kind;
+    rep[1] = sc->a;
+    rep[2] = sc->b;
+    rep[3] = sc->c;
+    if (sc->kind == SQ_VT_SCOPE_FILTER && sc->argv_len > 0 && sc->argv && ob) {
+        uint32_t max_n = oc / 8u;
+        uint32_t n = sc->argv_len < max_n ? sc->argv_len : max_n;
+        if (n > 0) memcpy(ob, sc->argv, (size_t)n * 8u);
+        rep[1] = n;
+        rep[4] = n * 8u;
+    }
+    return ASPF_SQ_OK;
+}
+
 static int sq_vt_ctor(void *db, void *aux, int argc, const char *const *argv, SqNativeVtabHdr **out, char **err, int mi) {
     SqVtabMod *vm = (SqVtabMod *)aux; SqMeta m;
     if (!vm || !meta_take_copy(SQ_META_VTAB, vm->tok, &m, false) || !m.methods[mi]) return 1;
@@ -427,7 +494,9 @@ static int sq_vt_ctor(void *db, void *aux, int argc, const char *const *argv, Sq
     if (!dbh) dbh = vm->db_h;
     uint64_t gvt = 0, gerr = 0;
     uint64_t a[6] = { dbh, m.arg, (uint64_t)(uint32_t)argc, (uint64_t)(uintptr_t)argv, (uint64_t)(uintptr_t)&gvt, (uint64_t)(uintptr_t)&gerr };
+    vt_scope_push(SQ_VT_SCOPE_CTOR, dbh, 0, 0, NULL, 0);
     int rc = (int)(int32_t)sq_call_guest(m.methods[mi], 6u, a);
+    vt_scope_pop();
     if (err && gerr) *err = (char *)(uintptr_t)gerr;
     if (rc != 0 || !gvt) return rc ? rc : 1;
     SqVtab *sv = (SqVtab *)calloc(1, sizeof(SqVtab));
@@ -443,14 +512,22 @@ static int sq_vt_connect(void *d, void *x, int c, const char *const *v, SqNative
 static int sq_vt_best_index(SqNativeVtabHdr *h, void *info) {
     SqVtab *sv = (SqVtab *)h; SqMeta m;
     if (!sv || !meta_take_copy(SQ_META_VTAB, sv->mod->tok, &m, false) || !m.methods[2]) return 1;
-    uint64_t a[2] = { sv->guest_vtab, (uint64_t)(uintptr_t)info };
-    return (int)(int32_t)sq_call_guest(m.methods[2], 2u, a);
+    int32_t nc = 0;
+    if (info) memcpy(&nc, info, 4);
+    uint64_t info_va = (uint64_t)(uintptr_t)info;
+    uint64_t a[2] = { sv->guest_vtab, info_va };
+    vt_scope_push(SQ_VT_SCOPE_PLAN, info_va, info_va, (uint64_t)(uint32_t)nc, NULL, 0);
+    int rc = (int)(int32_t)sq_call_guest(m.methods[2], 2u, a);
+    vt_scope_pop();
+    return rc;
 }
 static int sq_vt_dtor_fn(SqNativeVtabHdr *h, int mi) {
     SqVtab *sv = (SqVtab *)h; SqMeta m; int rc = 0;
     if (sv && meta_take_copy(SQ_META_VTAB, sv->mod->tok, &m, false) && m.methods[mi]) {
         uint64_t a[1] = { sv->guest_vtab };
+        vt_scope_push(SQ_VT_SCOPE_OTHER, 0, 0, 0, NULL, 0);
         rc = (int)(int32_t)sq_call_guest(m.methods[mi], 1u, a);
+        vt_scope_pop();
     }
     free(sv);
     return rc;
@@ -462,7 +539,9 @@ static int sq_vt_open(SqNativeVtabHdr *h, SqNativeCurHdr **out) {
     if (!sv || !meta_take_copy(SQ_META_VTAB, sv->mod->tok, &m, false) || !m.methods[5]) return 1;
     int32_t nr = h->nRef; memcpy((uint8_t *)(uintptr_t)sv->guest_vtab + 8, &nr, 4);
     uint64_t gc = 0; uint64_t a[2] = { sv->guest_vtab, (uint64_t)(uintptr_t)&gc };
+    vt_scope_push(SQ_VT_SCOPE_OTHER, 0, 0, 0, NULL, 0);
     int rc = (int)(int32_t)sq_call_guest(m.methods[5], 2u, a);
+    vt_scope_pop();
     if (rc != 0 || !gc) return rc ? rc : 1;
     SqVtabCur *sc = (SqVtabCur *)calloc(1, sizeof(SqVtabCur));
     if (!sc) return 7;
@@ -475,7 +554,9 @@ static int sq_vt_close(SqNativeCurHdr *c) {
     SqVtabCur *sc = (SqVtabCur *)c; SqMeta m; int rc = 0;
     if (sc && meta_take_copy(SQ_META_VTAB, sc->vt->mod->tok, &m, false) && m.methods[6]) {
         uint64_t a[1] = { sc->guest_cur };
+        vt_scope_push(SQ_VT_SCOPE_OTHER, 0, 0, 0, NULL, 0);
         rc = (int)(int32_t)sq_call_guest(m.methods[6], 1u, a);
+        vt_scope_pop();
     }
     free(sc);
     return rc;
@@ -489,26 +570,38 @@ static int sq_vt_filter(SqNativeCurHdr *c, int inum, const char *istr, int argc,
     uint64_t gargv[128];
     for (int i = 0; i < n; i++) gargv[i] = argv[i] ? slab_alloc(argv[i], STAG_VAL_BORROWED, scope) : 0;
     uint64_t a[5] = { sc->guest_cur, (uint64_t)(uint32_t)inum, (uint64_t)(uintptr_t)istr, (uint64_t)(uint32_t)n, (uint64_t)(uintptr_t)gargv };
+    vt_scope_push(SQ_VT_SCOPE_FILTER, 0, 0, 0, gargv, (uint32_t)n);
     int rc = (int)(int32_t)sq_call_guest(m.methods[7], 5u, a);
+    vt_scope_pop();
     slab_remove_by_owner(scope); slab_free(scope);
     return rc;
 }
 static int sq_vt_next(SqNativeCurHdr *c) {
     SqVtabCur *sc = (SqVtabCur *)c; SqMeta m;
     if (!sc || !meta_take_copy(SQ_META_VTAB, sc->vt->mod->tok, &m, false) || !m.methods[8]) return 1;
-    uint64_t a[1] = { sc->guest_cur }; return (int)(int32_t)sq_call_guest(m.methods[8], 1u, a);
+    uint64_t a[1] = { sc->guest_cur };
+    vt_scope_push(SQ_VT_SCOPE_OTHER, 0, 0, 0, NULL, 0);
+    int rc = (int)(int32_t)sq_call_guest(m.methods[8], 1u, a);
+    vt_scope_pop();
+    return rc;
 }
 static int sq_vt_eof(SqNativeCurHdr *c) {
     SqVtabCur *sc = (SqVtabCur *)c; SqMeta m;
     if (!sc || !meta_take_copy(SQ_META_VTAB, sc->vt->mod->tok, &m, false) || !m.methods[9]) return 1;
-    uint64_t a[1] = { sc->guest_cur }; return (int)(int32_t)sq_call_guest(m.methods[9], 1u, a);
+    uint64_t a[1] = { sc->guest_cur };
+    vt_scope_push(SQ_VT_SCOPE_OTHER, 0, 0, 0, NULL, 0);
+    int rc = (int)(int32_t)sq_call_guest(m.methods[9], 1u, a);
+    vt_scope_pop();
+    return rc;
 }
 static int sq_vt_column(SqNativeCurHdr *c, void *ctx, int col) {
     SqVtabCur *sc = (SqVtabCur *)c; SqMeta m;
     if (!sc || !meta_take_copy(SQ_META_VTAB, sc->vt->mod->tok, &m, false) || !m.methods[10]) return 1;
     uint64_t ch = slab_alloc(ctx, STAG_CTX, 0);
     uint64_t a[3] = { sc->guest_cur, ch, (uint64_t)(uint32_t)col };
+    vt_scope_push(SQ_VT_SCOPE_COLUMN, ch, 0, 0, NULL, 0);
     int rc = (int)(int32_t)sq_call_guest(m.methods[10], 3u, a);
+    vt_scope_pop();
     slab_remove_by_owner(ch); slab_free(ch);
     return rc;
 }
@@ -516,7 +609,25 @@ static int sq_vt_rowid(SqNativeCurHdr *c, int64_t *out) {
     SqVtabCur *sc = (SqVtabCur *)c; SqMeta m;
     if (!sc || !meta_take_copy(SQ_META_VTAB, sc->vt->mod->tok, &m, false) || !m.methods[11]) return 1;
     uint64_t a[2] = { sc->guest_cur, (uint64_t)(uintptr_t)out };
-    return (int)(int32_t)sq_call_guest(m.methods[11], 2u, a);
+    vt_scope_push(SQ_VT_SCOPE_OTHER, 0, 0, 0, NULL, 0);
+    int rc = (int)(int32_t)sq_call_guest(m.methods[11], 2u, a);
+    vt_scope_pop();
+    return rc;
+}
+static int sq_vt_update(SqNativeVtabHdr *h, int argc, void **argv, int64_t *rowid) {
+    SqVtab *sv = (SqVtab *)h; SqMeta m;
+    if (!sv || !meta_take_copy(SQ_META_VTAB, sv->mod->tok, &m, false) || !m.methods[12]) return 1;
+    int32_t nr = h->nRef; memcpy((uint8_t *)(uintptr_t)sv->guest_vtab + 8, &nr, 4);
+    int n = argc < 0 ? 0 : (argc > 127 ? 127 : argc);
+    uint64_t scope = slab_alloc(h, STAG_CTX, 0);
+    uint64_t gargv[128];
+    for (int i = 0; i < n; i++) gargv[i] = argv[i] ? slab_alloc(argv[i], STAG_VAL_BORROWED, scope) : 0;
+    uint64_t a[4] = { sv->guest_vtab, (uint64_t)(uint32_t)n, (uint64_t)(uintptr_t)gargv, (uint64_t)(uintptr_t)rowid };
+    vt_scope_push(SQ_VT_SCOPE_UPDATE, sv->mod->db_h, 0, 0, NULL, 0);
+    int rc = (int)(int32_t)sq_call_guest(m.methods[12], 4u, a);
+    vt_scope_pop();
+    slab_remove_by_owner(scope); slab_free(scope);
+    return rc;
 }
 static void sq_vt_mod_destroy(void *ud) {
     SqVtabMod *vm = (SqVtabMod *)ud;

@@ -314,10 +314,11 @@ priv fn create_dialog_indirect_internal(
 
     let default_cls_va = scratch_str_w(mut state, "#32770")
     let custom_cls_va: u64 = 0u64
+    let is_default_dlg_cls = false
     let cls_va: u64 = match tmpl.class {
-        .DefaultDialog => default_cls_va
+        .DefaultDialog => { is_default_dlg_cls = true; default_cls_va }
         .Atom { ord } => {
-            if ord == ATOM_DIALOG { default_cls_va } else { ord.to_u64() }
+            if ord == ATOM_DIALOG { is_default_dlg_cls = true; default_cls_va } else { ord.to_u64() }
         }
         .Name { units } => {
             custom_cls_va = scratch_wide_z(mut state, units.view_of())
@@ -349,12 +350,19 @@ priv fn create_dialog_indirect_internal(
     let has_unicode_override = false
     let unicode_val = false
     if User32EHost.window_snap(hdlg) is .Some(w) {
-        if w.class_atom == ATOM_DIALOG && w.wndproc == WNDPROC_HANDLE_DEF_DLG_W {
+        let is_dlg_cls = w.class_atom == ATOM_DIALOG || is_default_dlg_cls || w.class_name == "#32770"
+        if is_dlg_cls && w.wndproc == WNDPROC_HANDLE_DEF_DLG_W {
             has_unicode_override = true
             unicode_val = !ansi
             if ansi {
                 let _ = User32EHost.set_dialog_default_proc_ansi(hdlg)
             }
+        } else if is_dlg_cls && w.wndproc == 0u64 {
+            let def_slot: u64 = if ansi { 14u64 } else { 15u64 }
+            let def_va = state.dispatch_base + (def_slot * state.dispatch_stride)
+            let _ = User32EHost.call_sys(.SetWindowLongPtrW, hdlg, ret_i32(GWLP_WNDPROC), def_va, 0u64)
+            has_unicode_override = true
+            unicode_val = !ansi
         }
     }
 

@@ -1034,10 +1034,13 @@ test "contract, registration, ordinals, overlap, and destroy" {
             assert !reg.contains_direct(USER32_DLL, .Name(h.clone()))
             assert export_id_by_name(h).is_none()
         }
-        // Never register on win32u.dll / unicows.dll or duplicate the 17 UGA exports.
+        // Never register on win32u.dll / unicows.dll or duplicate the remaining UGA exports.
+        // `EndDialog` is exported via `REPLACEMENT_END_DIALOG_VA` to override `ext_boot`.
         assert !reg.contains_direct("win32u.dll", .Name("DrawIcon"))
         assert !reg.contains_direct("unicows.dll", .Name("DrawIcon"))
-        let uga_exports: [str; 6] = ["LoadCursorA", "LoadIconA", "DestroyIcon", "DialogBoxParamW", "EndDialog", "GetDlgItem"]
+        assert is_dispatch_va(REPLACEMENT_END_DIALOG_VA)
+        assert reg.resolve_name(USER32_DLL, "EndDialog")? == .FnPtr(REPLACEMENT_END_DIALOG_VA)
+        let uga_exports: [str; 5] = ["LoadCursorA", "LoadIconA", "DestroyIcon", "DialogBoxParamW", "GetDlgItem"]
         for u in uga_exports {
             assert !reg.contains_direct(USER32_DLL, .Name(u.clone()))
         }

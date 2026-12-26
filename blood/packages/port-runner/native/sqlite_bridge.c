@@ -802,6 +802,7 @@ static int32_t disp_ext(uint32_t subop, const uint64_t a[8], const uint8_t *ib, 
         vm->native_mod.m[9] = (void *)(uintptr_t)sq_vt_eof;
         vm->native_mod.m[10] = (void *)(uintptr_t)sq_vt_column;
         vm->native_mod.m[11] = (void *)(uintptr_t)sq_vt_rowid;
+        if (mask & (1u << 12)) vm->native_mod.m[12] = (void *)(uintptr_t)sq_vt_update;
         int rc = FN(int(*)(void*,const char*,const void*,void*,void(*)(void*)), f)(
             db, (const char *)(uintptr_t)a[1], &vm->native_mod, vm, sq_vt_mod_destroy);
         if (rc != 0 && rc == 21) free(vm);
@@ -936,6 +937,7 @@ int32_t aspf_runner_sqlite_dispatch(
     }
     case 3: return handle_sync_meta(a, in_buf, in_len);
     case 4: return handle_poll_events(out_buf, out_cap, rep_u64);
+    case 5: return handle_get_vtab_scope(out_buf, out_cap, rep_u64);
     case 10: { // OP0_I32
         static const char *const k[7] = { "sqlite3_libversion_number","sqlite3_threadsafe","sqlite3_initialize","sqlite3_shutdown","sqlite3_os_init","sqlite3_os_end","sqlite3_keyword_count" };
         if (a0 >= 7u) return ASPF_SQ_INVALID_ARG;

@@ -1,0 +1,970 @@
+// SPDX-License-Identifier: LGPL-2.1-or-later
+// Derived from crates/win32-rt/src/user32/dialog.rs and
+// crates/win32-rt/src/user32/dialog/navigation.rs,
+// adapted from Wine 12.0-rc2 dlls/user32/{dialog,defdlg}.c.
+// Copyright 1993, 1994, 1996 Alexandre Julliard,
+// 1995 Martin von Loewis, and the Wine project authors.
+// See THIRD_PARTY_NOTICES.md and LICENSE-LGPL-2.1.
+
+/// Ownership-transfer lease service and unlocked re-entrant dispatchers for
+/// `win32_user32_e` (slot `0x2A`), releasing `SLOT_USER32_E` across dialog
+/// creation, modal loops, `DefDlgProc{A,W}`, `IsDialogMessage{,A,W}`,
+/// `EndDialog`, and stateless dialog-item messaging so callbacks can re-enter
+/// `MapDialogRect`, `DefDlgProcW`, `EndDialog`, or nested dialogs without `BUSY`.
+namespace win32_user32_e
+
+/// Ownership-transfer lease over `User32EState` (matches
+/// `gen_win32_shards.py` `"lease_service": true` contract).
+pub service User32EStateLease {
+    fn take() -> Option<User32EState>
+    fn put(move st: User32EState)
+}
+
+/// Outcome of `try_dispatch_unlocked`.
+@derive(Copy)
+pub enum User32EUnlockedResult {
+    Handled(u64)
+    StateUnavailable
+    Fallback
+}
+
+priv fn u32e_check_ready() -> i32 needs { User32EStateLease } {
+    let .Some(st) = User32EStateLease.take() else { return -1i32 }
+    let dead = st.destroyed
+    User32EStateLease.put(move st)
+    if dead { 0i32 } else { 1i32 }
+}
+
+priv fn u32e_scratch_alloc(bytes: u64, zero: bool) -> u64 needs {
+    port_guest_mem.GuestMemSys, User32EStateLease
+} {
+    let .Some(st) = User32EStateLease.take() else { return 0u64 }
+    let p = scratch_alloc(mut st, bytes, zero)
+    User32EStateLease.put(move st)
+    p
+}
+
+priv fn u32e_scratch_free(ptr: u64) needs {
+    port_guest_mem.GuestMemSys, User32EStateLease
+} {
+    if ptr == 0u64 { return }
+    if User32EStateLease.take() is .Some(st) {
+        scratch_free(mut st, ptr)
+        User32EStateLease.put(move st)
+    }
+}
+
+priv fn u32e_scratch_str_w(s: str) -> u64 needs {
+    port_guest_mem.GuestMemSys, User32EStateLease
+} {
+    let .Some(st) = User32EStateLease.take() else { return 0u64 }
+    let p = scratch_str_w(mut st, s)
+    User32EStateLease.put(move st)
+    p
+}
+
+priv fn u32e_scratch_wide_z(units: [u16]) -> u64 needs {
+    port_guest_mem.GuestMemSys, User32EStateLease
+} {
+    let .Some(st) = User32EStateLease.take() else { return 0u64 }
+    let p = scratch_wide_z(mut st, units)
+    User32EStateLease.put(move st)
+    p
+}
+
+priv fn u32e_scratch_bytes(data: [u8]) -> u64 needs {
+    port_guest_mem.GuestMemSys, User32EStateLease
+} {
+    let .Some(st) = User32EStateLease.take() else { return 0u64 }
+    let p = scratch_bytes(mut st, data)
+    User32EStateLease.put(move st)
+    p
+}
+
+priv fn u32e_forget_dialog_unlocked(hwnd: u64) needs {
+    port_guest_mem.GuestMemSys, User32EHost, User32EStateLease
+} {
+    let font: u64 = 0u64
+    if User32EStateLease.take() is .Some(st) {
+        aliases_forget(mut st, hwnd)
+        dir_forget(mut st, hwnd)
+        if st.dialogs.remove(hwnd) is .Some(d) {
+            if d.wow_va != 0u64 {
+                scratch_free(mut st, d.wow_va)
+            }
+            font = d.font
+        }
+        User32EStateLease.put(move st)
+    }
+    if font != 0u64 {
+        gdi_delete_object(font)
+    }
+}
+
+priv fn u32e_dialog_is_ended(hwnd: u64) -> bool needs { User32EStateLease } {
+    let .Some(st) = User32EStateLease.take() else { return true }
+    let ended = dialog_is_ended(st, hwnd)
+    User32EStateLease.put(move st)
+    ended
+}
+
+priv fn u32e_dialog_result_val(hwnd: u64) -> i64 needs { User32EStateLease } {
+    let .Some(st) = User32EStateLease.take() else { return 0i64 }
+    let res = dialog_result_val(st, hwnd)
+    User32EStateLease.put(move st)
+    res
+}
+
+priv fn u32e_dialog_font_val(hwnd: u64) -> u64 needs { User32EStateLease } {
+    let .Some(st) = User32EStateLease.take() else { return 0u64 }
+    let f = dialog_font_val(st, hwnd)
+    User32EStateLease.put(move st)
+    f
+}
+
+priv fn u32e_dialog_configured_def_id(hwnd: u64) -> Option<u16> needs { User32EStateLease } {
+    let .Some(st) = User32EStateLease.take() else { return .None }
+    let id = dialog_configured_def_id(st, hwnd)
+    User32EStateLease.put(move st)
+    id
+}
+
+priv fn u32e_valid_dialog_proc(proc_va: u64) -> bool needs { User32EHost, User32EStateLease } {
+    if proc_va == 0u64
+        || proc_va == WNDPROC_HANDLE_DEF_DLG_W
+        || proc_va == WNDPROC_HANDLE_DEF_DLG_A
+    {
+        return false
+    }
+    let .Some(st) = User32EStateLease.take() else { return false }
+    let ours = is_our_def_dlg_token(st, proc_va)
+    User32EStateLease.put(move st)
+    if ours || User32EHost.is_def_dlg_proc_thunk(proc_va) {
+        return false
+    }
+    if User32EHost.is_typed_wndproc(proc_va) {
+        return true
+    }
+    User32EHost.has_guest_dispatcher() && User32EHost.is_validated_wndproc(proc_va)
+}
+
+priv fn u32e_get_dialog_base_units_unlocked() -> u32 needs { User32EHost, User32EStateLease } {
+    let cached: Option<(i32, i32)> = if User32EStateLease.take() is .Some(st) {
+        let u = st.system_base_units
+        User32EStateLease.put(move st)
+        u
+    } else {
+        .None
+    }
+    let base = if cached is .Some(u) {
+        u
+    } else {
+        let u = dialog_font_units(0u64) ?? (8i32, 16i32)
+        if User32EStateLease.take() is .Some(st2) {
+            st2.system_base_units = .Some(u)
+            User32EStateLease.put(move st2)
+        }
+        u
+    }
+    let dpi = sys_dpi().cast_signed()
+    let sx = mul_div_i32(base.0, dpi, 96i32).cast_unsigned() & 0xFFFFu32
+    let sy = mul_div_i32(base.1, dpi, 96i32).cast_unsigned() & 0xFFFFu32
+    sx | (sy << 16u32)
+}
+
+priv fn u32e_nav_default_id_unlocked(dialog: u64) -> i64 needs { User32EHost, User32EStateLease } {
+    let .Some(id) = u32e_dialog_configured_def_id(dialog) else { return 0i64 }
+    let eff = id
+    if eff == 0u16 {
+        let btn = default_control(dialog)
+        if btn == 0u64 { return 0i64 }
+        let .Some(w) = User32EHost.window_snap(btn) else { return 0i64 }
+        eff = to_u16(w.id)
+    }
+    make_long(eff.to_i32(), DC_HASDEFID.to_i32())
+}
+
+priv fn u32e_nav_set_default_id_unlocked(dialog: u64, id: u16) needs {
+    port_guest_mem.GuestMemSys, User32EHost, User32EStateLease
+} {
+    let updated = false
+    if User32EStateLease.take() is .Some(st) {
+        if st.dialogs.remove(dialog) is .Some(entry) {
+            let ent = entry
+            if !ent.ended {
+                ent.def_id = id
+                wow_update_fields(ent.wow_va, ent.ended, ent.result, ent.def_id)
+                updated = true
+            }
+            st.dialogs.insert(dialog, ent)
+        }
+        User32EStateLease.put(move st)
+    }
+    if !updated { return }
+    let next = get_dlg_item_impl(dialog, id.to_i32())
+    let code = push_code(next)
+    if next == 0u64 || code != 0i64 {
+        set_default_style(dialog, next, code)
+    }
+}
+
+priv fn u32e_nav_next_control_unlocked(dialog: u64, wp: u64, lp: i64) needs {
+    port_guest_mem.GuestMemSys, User32EHost, User32EStateLease
+} {
+    let target = if lp != 0i64 {
+        wp
+    } else {
+        let focus = User32EHost.call_sys(.GetFocus, 0u64, 0u64, 0u64, 0u64)
+        let prev = if wp != 0u64 { WIN_TRUE } else { WIN_FALSE }
+        fn_get_next_dlg_tab_item(dialog, focus, prev)
+    }
+    if target == 0u64 || !User32EHost.is_child_of(target, dialog) {
+        return
+    }
+    let code = User32EHost.send_message(true, target, WM_GETDLGCODE, 0u64, 0i64)
+    if (code & DLGC_HASSETSEL) != 0i64 {
+        let _ = User32EHost.send_message(true, target, EM_SETSEL, 0u64, -1i64)
+    }
+    if !User32EHost.is_child_of(target, dialog) {
+        return
+    }
+    let _ = User32EHost.call_sys(.SetFocus, target, 0u64, 0u64, 0u64)
+    if (code & (DLGC_DEFPUSHBUTTON | DLGC_UNDEFPUSHBUTTON)) != 0i64 {
+        set_default_style(dialog, target, code)
+    } else if u32e_dialog_configured_def_id(dialog) is .Some(id) {
+        let btn = get_dlg_item_impl(dialog, id.to_i32())
+        set_default_style(dialog, btn, push_code(btn))
+    }
+}
+
+priv fn u32e_nav_accelerator_unlocked(dialog: u64, msg: Msg, raw_va: u64) -> bool needs {
+    port_guest_mem.GuestMemSys, User32EHost, User32EStateLease
+} {
+    if msg.message == WM_CHAR {
+        let code = User32EHost.send_message(true, msg.hwnd, WM_GETDLGCODE, msg.wparam, raw_va.cast_signed())
+        if (code & (DLGC_WANTCHARS | DLGC_WANTMESSAGE)) != 0i64
+            || (msg.wparam == VK_TAB && (code & DLGC_WANTTAB) != 0i64)
+        {
+            return false
+        }
+    }
+    if msg.wparam > 0xFFFFu64 { return false }
+    let key = wlower(msg.wparam.to_u16())
+
+    let order = Vec.new<u64>()
+    let pending = Vec.new<u64>()
+    let top = User32EHost.window_children(dialog)
+    push_reversed(mut pending, top.view_of())
+    let seen = Set.new<u64>()
+    let _ = seen.insert(dialog)
+    while pending.len() > 0u64 {
+        let .Ok(child) = try pending.pop() else { break }
+        if seen.insert(child) && is_control_visible_enabled(child) {
+            order.push(child)
+            let sub = User32EHost.window_children(child)
+            push_reversed(mut pending, sub.view_of())
+        }
+    }
+    let n = order.len()
+    if n == 0u64 { return false }
+    let start = vec_pos_u64(order.view_of(), msg.hwnd) ?? 0u64
+
+    let text_va = u32e_scratch_alloc(256u64, true)
+    if text_va == 0u64 { return false }
+    let matched = for step in 0u64..n {
+        let control = order[(start + step) % n]
+        let code = User32EHost.send_message(true, control, WM_GETDLGCODE, 0u64, 0i64)
+        if (code & (DLGC_BUTTON | DLGC_STATIC)) == 0i64 { continue }
+        let got = to_i32(User32EHost.call_sys(.GetWindowTextW, control, text_va, 128u64, 0u64))
+        if got <= 0i32 { continue }
+        let cnt = min_u64(got.to_u64(), 128u64)
+        let units = Vec.with_capacity<u16>(cnt)
+        for j in 0u64..cnt {
+            units.push(rd_u16(text_va + (j * 2u64)) ?? 0u16)
+        }
+        let .Some(mk) = find_mnemonic(units.view_of()) else { continue }
+        if mk != key || !User32EHost.is_child_of(control, dialog) || !is_control_visible_enabled(control) {
+            continue
+        }
+        let is_groupbox = if User32EHost.window_snap(control) is .Some(w) {
+            (w.style & BS_TYPEMASK) == BS_GROUPBOX
+        } else {
+            false
+        }
+        if (code & DLGC_STATIC) != 0i64 || is_groupbox {
+            let _ = User32EHost.send_message(true, dialog, WM_NEXTDLGCTL, control, 1i64)
+            let _ = User32EHost.send_message(true, dialog, WM_NEXTDLGCTL, 0u64, 0i64)
+        } else {
+            let _ = User32EHost.send_message(true, control, BM_CLICK, 0u64, 0i64)
+        }
+        break true
+    } else {
+        false
+    }
+    u32e_scratch_free(text_va)
+    matched
+}
+
+priv fn u32e_def_ansi_dlg_proc_unlocked(
+    hwnd: u64,
+    msg: u32,
+    wp: u64,
+    lp: i64,
+) -> i64 needs { port_guest_mem.GuestMemSys, User32EHost, User32EStateLease } {
+    if msg == WM_SETTEXT && lp != 0i64 {
+        let .Some(text) = read_guest_text(lp.cast_unsigned(), true, MAX_CONVERT_UNITS) else {
+            set_last_error(ERR_NOACCESS)
+            return 0i64
+        }
+        let wide_va = u32e_scratch_str_w(text)
+        if wide_va == 0u64 { return 0i64 }
+        let r = User32EHost.def_window_proc(false, hwnd, msg, wp, wide_va.cast_signed())
+        u32e_scratch_free(wide_va)
+        return r
+    }
+    User32EHost.def_window_proc(true, hwnd, msg, wp, lp)
+}
+
+priv fn def_dlg_proc_unlocked(
+    hdlg: u64,
+    msg: u32,
+    wparam: u64,
+    lparam: i64,
+    ansi: bool,
+) -> i64 needs { port_guest_mem.GuestMemSys, User32EHost, User32EStateLease } {
+    if User32EHost.user_api_proc(hdlg, msg, wparam, lparam, !ansi) is .Some(r) {
+        return r
+    }
+    if !User32EHost.window_exists(hdlg) {
+        return 0i64
+    }
+    let dlgproc = raw_dialog_proc(hdlg)
+    let _ = User32EHost.call_sys(.SetWindowLongPtrW, hdlg, ret_i32(DWLP_MSGRESULT), 0u64, 0u64)
+
+    if dlgproc != 0u64 {
+        if !u32e_valid_dialog_proc(dlgproc) || !User32EHost.can_invoke_guest_hooks() {
+            set_last_error(ERR_INVALID_PARAMETER)
+            return 0i64
+        }
+        let handled = User32EHost.dispatch_wndproc(dlgproc, hdlg, msg, wparam, lparam)
+        if handled != 0i64 {
+            if returns_direct_result(msg) {
+                return handled
+            }
+            return User32EHost.call_sys(.GetWindowLongPtrW, hdlg, ret_i32(DWLP_MSGRESULT), 0u64, 0u64).cast_signed()
+        }
+    }
+
+    if msg == WM_GETFONT {
+        return u32e_dialog_font_val(hdlg).cast_signed()
+    }
+    if msg == WM_CLOSE {
+        let cancel = get_dlg_item_impl(hdlg, IDCANCEL)
+        let cancel_disabled = if cancel != 0u64 {
+            if User32EHost.window_snap(cancel) is .Some(w) { !w.enabled } else { false }
+        } else {
+            false
+        }
+        if !cancel_disabled {
+            let wp = ((BN_CLICKED & 0xFFFFu64) << 16u64) | (IDCANCEL.cast_unsigned() & 0xFFFFu32).to_u64()
+            let _ = User32EHost.post_message(hdlg, WM_COMMAND, wp, cancel.cast_signed())
+        }
+        return 0i64
+    }
+    if msg == WM_NCDESTROY {
+        u32e_forget_dialog_unlocked(hdlg)
+        return User32EHost.def_window_proc(false, hdlg, msg, wparam, lparam)
+    }
+    if msg == DM_GETDEFID {
+        return u32e_nav_default_id_unlocked(hdlg)
+    }
+    if msg == DM_SETDEFID {
+        u32e_nav_set_default_id_unlocked(hdlg, to_u16(wparam))
+        return 1i64
+    }
+    if msg == WM_NEXTDLGCTL {
+        u32e_nav_next_control_unlocked(hdlg, wparam, lparam)
+        return 0i64
+    }
+    if msg == WM_SETFOCUS {
+        let ctrl = first_focusable_control(hdlg)
+        if ctrl != 0u64 && ctrl != hdlg {
+            let _ = User32EHost.call_sys(.SetFocus, ctrl, 0u64, 0u64, 0u64)
+        }
+        return 0i64
+    }
+    if ansi {
+        return u32e_def_ansi_dlg_proc_unlocked(hdlg, msg, wparam, lparam)
+    }
+    User32EHost.def_window_proc(false, hdlg, msg, wparam, lparam)
+}
+
+priv fn is_dialog_message_unlocked(
+    hdlg: u64,
+    lp_msg_va: u64,
+    unicode: bool,
+) -> i32 needs { port_guest_mem.GuestMemSys, User32EHost, User32EStateLease } {
+    if !User32EHost.window_exists(hdlg) || lp_msg_va == 0u64 {
+        return WIN_FALSE
+    }
+    if !valid_buffer(lp_msg_va, MSG_SIZE, false) {
+        set_last_error(ERR_NOACCESS)
+        return WIN_FALSE
+    }
+    let .Some(msg) = rd_msg(lp_msg_va) else {
+        set_last_error(ERR_NOACCESS)
+        return WIN_FALSE
+    }
+    if msg.hwnd != hdlg && !User32EHost.is_child_of(msg.hwnd, hdlg) {
+        return WIN_FALSE
+    }
+
+    let is_arrow = msg.wparam >= 0x25u64 && msg.wparam <= 0x28u64
+    if msg.message == WM_KEYDOWN
+        && (msg.wparam == VK_TAB || msg.wparam == VK_RETURN || msg.wparam == VK_ESCAPE || is_arrow)
+    {
+        let target = if msg.hwnd != 0u64 && msg.hwnd != hdlg && User32EHost.window_exists(msg.hwnd) {
+            msg.hwnd
+        } else {
+            let focus = User32EHost.call_sys(.GetFocus, 0u64, 0u64, 0u64, 0u64)
+            if focus != 0u64 && (focus == hdlg || User32EHost.is_child_of(focus, hdlg)) {
+                focus
+            } else {
+                msg.hwnd
+            }
+        }
+        let dlg_code = if target != 0u64 {
+            User32EHost.send_message(true, target, WM_GETDLGCODE, msg.wparam, lp_msg_va.cast_signed())
+        } else {
+            0i64
+        }
+        let wants_all = (dlg_code & (DLGC_WANTMESSAGE | DLGC_WANTALLKEYS)) != 0i64
+        if !wants_all {
+            if msg.wparam == VK_TAB && (dlg_code & DLGC_WANTTAB) == 0i64 {
+                let prev = if User32EHost.shift_down() { WIN_TRUE } else { WIN_FALSE }
+                let focus = User32EHost.call_sys(.GetFocus, 0u64, 0u64, 0u64, 0u64)
+                let next = fn_get_next_dlg_tab_item(hdlg, focus, prev)
+                if next != 0u64 {
+                    let _ = User32EHost.send_message(true, hdlg, WM_NEXTDLGCTL, next, 1i64)
+                }
+                return WIN_TRUE
+            }
+            if is_arrow && (dlg_code & DLGC_WANTARROWS) == 0i64 {
+                let prev = if msg.wparam == 0x25u64 || msg.wparam == 0x26u64 { WIN_TRUE } else { WIN_FALSE }
+                let next = fn_get_next_dlg_group_item(hdlg, target, prev)
+                if next != 0u64
+                    && User32EHost.send_message(true, next, WM_GETDLGCODE, msg.wparam, lp_msg_va.cast_signed())
+                        == (DLGC_BUTTON | DLGC_RADIOBUTTON)
+                {
+                    let _ = User32EHost.call_sys(.SetFocus, next, 0u64, 0u64, 0u64)
+                    let is_auto = if User32EHost.window_snap(next) is .Some(w) {
+                        (w.style & BS_TYPEMASK) == BS_AUTORADIOBUTTON
+                    } else {
+                        false
+                    }
+                    if is_auto && User32EHost.send_message(true, next, BM_GETCHECK, 0u64, 0i64) != 1i64 {
+                        let _ = User32EHost.send_message(true, next, BM_CLICK, 1u64, 0i64)
+                    }
+                } else if next != 0u64 {
+                    let _ = User32EHost.send_message(true, hdlg, WM_NEXTDLGCTL, next, 1i64)
+                }
+                return WIN_TRUE
+            }
+            if msg.wparam == VK_RETURN {
+                let has_focused_push = false
+                if target != 0u64
+                    && target != hdlg
+                    && User32EHost.is_child_of(target, hdlg)
+                    && (dlg_code & (DLGC_DEFPUSHBUTTON | DLGC_UNDEFPUSHBUTTON)) != 0i64
+                {
+                    if User32EHost.window_snap(target) is .Some(w) {
+                        has_focused_push = true
+                        if w.enabled && w.visible {
+                            let wp = ((BN_CLICKED & 0xFFFFu64) << 16u64) | (w.id & 0xFFFFu64)
+                            let _ = User32EHost.send_message(true, hdlg, WM_COMMAND, wp, target.cast_signed())
+                        }
+                    }
+                }
+                if !has_focused_push {
+                    let def = User32EHost.send_message(true, hdlg, DM_GETDEFID, 0u64, 0i64).cast_unsigned()
+                    let def_id = if (def >> 16u64) == DC_HASDEFID {
+                        (def & 0xFFFFu64).to_i32()
+                    } else {
+                        IDOK
+                    }
+                    let ctrl = get_dlg_item_impl(hdlg, def_id)
+                    let disabled = if ctrl != 0u64 {
+                        if User32EHost.window_snap(ctrl) is .Some(w) { !w.enabled } else { false }
+                    } else {
+                        false
+                    }
+                    if !disabled {
+                        let wp = ((BN_CLICKED & 0xFFFFu64) << 16u64) | (def_id.cast_unsigned() & 0xFFFFu32).to_u64()
+                        let _ = User32EHost.send_message(true, hdlg, WM_COMMAND, wp, ctrl.cast_signed())
+                    }
+                }
+                return WIN_TRUE
+            }
+            if msg.wparam == VK_ESCAPE {
+                let ctrl = get_dlg_item_impl(hdlg, IDCANCEL)
+                let disabled = if ctrl != 0u64 {
+                    if User32EHost.window_snap(ctrl) is .Some(w) { !w.enabled } else { false }
+                } else {
+                    false
+                }
+                if !disabled {
+                    let wp = ((BN_CLICKED & 0xFFFFu64) << 16u64) | (IDCANCEL.cast_unsigned() & 0xFFFFu32).to_u64()
+                    let _ = User32EHost.send_message(true, hdlg, WM_COMMAND, wp, ctrl.cast_signed())
+                }
+                return WIN_TRUE
+            }
+        }
+    }
+
+    if (msg.message == WM_CHAR || msg.message == WM_SYSCHAR)
+        && u32e_nav_accelerator_unlocked(hdlg, msg, lp_msg_va)
+    {
+        return WIN_TRUE
+    }
+    let snap_va = u32e_scratch_alloc(MSG_SIZE, false)
+    if snap_va != 0u64 {
+        let _ = wr_msg(snap_va, msg)
+        let _ = User32EHost.call_sys(.TranslateMessage, snap_va, 0u64, 0u64, 0u64)
+        if unicode {
+            let _ = User32EHost.call_sys(.DispatchMessageW, snap_va, 0u64, 0u64, 0u64)
+        } else {
+            let _ = User32EHost.call_sys(.DispatchMessageA, snap_va, 0u64, 0u64, 0u64)
+        }
+        u32e_scratch_free(snap_va)
+    }
+    WIN_TRUE
+}
+
+priv fn create_dialog_indirect_unlocked(
+    hinstance: u64,
+    tmpl_ptr: u64,
+    tmpl_limit: Option<u64>,
+    hwnd_parent: u64,
+    dlg_proc: u64,
+    init_param: i64,
+    modal: bool,
+    ansi: bool,
+) -> u64 needs { port_guest_mem.GuestMemSys, User32EHost, User32EStateLease } {
+    let tmpl_opt: Option<ParsedTemplate> = if User32EStateLease.take() is .Some(st) {
+        let t = parse_dialog_template(mut st, tmpl_ptr, tmpl_limit)
+        User32EStateLease.put(move st)
+        move t
+    } else {
+        .None
+    }
+    let .Some(tmpl) = tmpl_opt else {
+        set_last_error(ERR_INVALID_DATA)
+        return 0u64
+    }
+    if dlg_proc != 0u64 && !u32e_valid_dialog_proc(dlg_proc) {
+        set_last_error(ERR_INVALID_PARAMETER)
+        return 0u64
+    }
+    let want_visible = (tmpl.style & WS_VISIBLE) != 0u32
+    let create_style = tmpl.style & (0xFFFF_FFFFu32 ^ WS_VISIBLE)
+
+    let font: u64 = 0u64
+    if tmpl.font is .Some(lf) {
+        let lf_va = u32e_scratch_bytes(lf.view_of())
+        if lf_va != 0u64 {
+            font = User32EHost.gdi_create_font_indirect_w(lf_va)
+            u32e_scratch_free(lf_va)
+        }
+    }
+    let units_opt: Option<(i32, i32)> = if font != 0u64 { dialog_font_units(font) } else { .None }
+    let x_unit: i32 = 8i32
+    let y_unit: i32 = 16i32
+    if units_opt is .Some(pair) {
+        x_unit = pair.0
+        y_unit = pair.1
+    } else {
+        let packed = u32e_get_dialog_base_units_unlocked()
+        x_unit = (packed & 0xFFFFu32).to_i32()
+        y_unit = (packed >> 16u32).to_i32()
+    }
+
+    let menu: u64 = 0u64
+    if (create_style & WS_CHILD) == 0u32 {
+        if tmpl.menu_ord is .Some(id) {
+            menu = User32EHost.call_sys(.LoadMenuW, hinstance, id.to_u64(), 0u64, 0u64)
+        } else if !tmpl.menu_name.is_empty() {
+            let m_va = u32e_scratch_wide_z(tmpl.menu_name.view_of())
+            if m_va != 0u64 {
+                menu = User32EHost.call_sys(.LoadMenuW, hinstance, m_va, 0u64, 0u64)
+                u32e_scratch_free(m_va)
+            }
+        }
+    }
+
+    let dx = mul_div_i32(tmpl.x.to_i32(), x_unit, 4i32)
+    let dy = mul_div_i32(tmpl.y.to_i32(), y_unit, 8i32)
+    let cw = max_i32(mul_div_i32(tmpl.cx.to_i32(), x_unit, 4i32), 0i32)
+    let ch = max_i32(mul_div_i32(tmpl.cy.to_i32(), y_unit, 8i32), 0i32)
+    let rc = Rect.new(dx, dy, sat_add_i32(dx, cw), sat_add_i32(dy, ch))
+    let rc_va = u32e_scratch_alloc(16u64, true)
+    if rc_va != 0u64 {
+        let _ = wr_rect(rc_va, rc)
+        let has_menu: u64 = if menu != 0u64 { 1u64 } else { 0u64 }
+        let _ = User32EHost.call_sys(.AdjustWindowRectEx, rc_va, create_style.to_u64(), has_menu, tmpl.ex_style.to_u64())
+        if rd_rect(rc_va) is .Some(adj) {
+            rc = adj
+        }
+        u32e_scratch_free(rc_va)
+    }
+
+    let default_cls_va = u32e_scratch_str_w("#32770")
+    let custom_cls_va: u64 = 0u64
+    let is_default_dlg_cls = false
+    let cls_va: u64 = match tmpl.class {
+        .DefaultDialog => {
+            is_default_dlg_cls = true
+            default_cls_va
+        }
+        .Atom { ord } => {
+            if ord == ATOM_DIALOG {
+                is_default_dlg_cls = true
+                default_cls_va
+            } else {
+                ord.to_u64()
+            }
+        }
+        .Name { units } => {
+            custom_cls_va = u32e_scratch_wide_z(units.view_of())
+            custom_cls_va
+        }
+    }
+    let title_va = u32e_scratch_wide_z(tmpl.title.view_of())
+
+    let hdlg = User32EHost.create_window_ex_w(
+        tmpl.ex_style, cls_va, title_va, create_style,
+        rc.left, rc.top, rc.width(), rc.height(),
+        hwnd_parent, menu, hinstance, 0u64,
+    )
+    u32e_scratch_free(custom_cls_va)
+    u32e_scratch_free(title_va)
+    if hdlg == 0u64 {
+        u32e_scratch_free(default_cls_va)
+        if font != 0u64 { gdi_delete_object(font) }
+        if menu != 0u64 && to_i32(User32EHost.call_sys(.IsMenu, menu, 0u64, 0u64, 0u64)) != WIN_FALSE {
+            let _ = User32EHost.call_sys(.DestroyMenu, menu, 0u64, 0u64, 0u64)
+        }
+        return 0u64
+    }
+    if tmpl.help_id != 0u32 {
+        let _ = User32EHost.call_sys(.SetWindowContextHelpId, hdlg, tmpl.help_id.to_u64(), 0u64, 0u64)
+    }
+
+    User32EHost.ensure_dialog_extra(hdlg, DLGWINDOWEXTRA)
+    let has_unicode_override = false
+    let unicode_val = false
+    if User32EHost.window_snap(hdlg) is .Some(w) {
+        let is_dlg_cls = w.class_atom == ATOM_DIALOG || is_default_dlg_cls || w.class_name == "#32770"
+        if is_dlg_cls && w.wndproc == WNDPROC_HANDLE_DEF_DLG_W {
+            has_unicode_override = true
+            unicode_val = !ansi
+            if ansi {
+                let _ = User32EHost.set_dialog_default_proc_ansi(hdlg)
+            }
+        } else if is_dlg_cls && w.wndproc == 0u64 {
+            let def_slot: u64 = if ansi { 14u64 } else { 15u64 }
+            let def_va = DISPATCH_BASE + (def_slot * DISPATCH_STRIDE)
+            let _ = User32EHost.call_sys(.SetWindowLongPtrW, hdlg, ret_i32(GWLP_WNDPROC), def_va, 0u64)
+            has_unicode_override = true
+            unicode_val = !ansi
+        }
+    }
+
+    if User32EStateLease.take() is .Some(st_ins) {
+        st_ins.dialogs.insert(hdlg, DialogEntry {
+            proc_ansi: ansi
+            has_unicode_override
+            unicode_val
+            ended: false
+            result: 0i64
+            def_id: 0u16
+            base_x: x_unit
+            base_y: y_unit
+            font
+            wow_va: 0u64
+        })
+        User32EStateLease.put(move st_ins)
+    } else {
+        u32e_scratch_free(default_cls_va)
+        if font != 0u64 { gdi_delete_object(font) }
+        let _ = User32EHost.call_sys(.DestroyWindow, hdlg, 0u64, 0u64, 0u64)
+        return 0u64
+    }
+
+    if dlg_proc != 0u64 {
+        if ansi {
+            let _ = User32EHost.call_sys(.SetWindowLongPtrA, hdlg, ret_i32(DWLP_DLGPROC), dlg_proc, 0u64)
+        } else {
+            let _ = User32EHost.call_sys(.SetWindowLongPtrW, hdlg, ret_i32(DWLP_DLGPROC), dlg_proc, 0u64)
+        }
+    }
+    if font != 0u64 {
+        let _ = User32EHost.send_message(true, hdlg, WM_SETFONT, font, 0i64)
+    }
+
+    let def_id: u16 = 0u16
+    for i in 0u64..tmpl.items.len() {
+        let .Some(item) = tmpl.items.get_view(i) else { continue }
+        let tmp_cls_va: u64 = 0u64
+        let item_cls_va: u64 = match item.class {
+            .Atom { ord } => {
+                if predefined_control_class_name(ord) is .Some(name) {
+                    if ord == 0x0080u16 && (item.style & BS_TYPEMASK) == BS_DEFPUSHBUTTON && def_id == 0u16 {
+                        def_id = to_u16(item.id.to_u64())
+                    }
+                    tmp_cls_va = u32e_scratch_str_w(name)
+                    tmp_cls_va
+                } else {
+                    ord.to_u64()
+                }
+            }
+            .Name { units } => {
+                let s = utf16_units_to_str_lossy(units.view_of())
+                if eq_ascii_icase(s, "Button") && (item.style & BS_TYPEMASK) == BS_DEFPUSHBUTTON && def_id == 0u16 {
+                    def_id = to_u16(item.id.to_u64())
+                }
+                tmp_cls_va = u32e_scratch_wide_z(units.view_of())
+                tmp_cls_va
+            }
+            .DefaultDialog => default_cls_va
+        }
+        let item_title_va = u32e_scratch_wide_z(item.title.view_of())
+        let ix = mul_div_i32(item.x.to_i32(), x_unit, 4i32)
+        let iy = mul_div_i32(item.y.to_i32(), y_unit, 8i32)
+        let icx = mul_div_i32(item.cx.to_i32(), x_unit, 4i32)
+        let icy = mul_div_i32(item.cy.to_i32(), y_unit, 8i32)
+        let item_help = item.help_id
+        let item_extra = item.extra_ptr
+        let item_id = item.id.to_u64()
+        let item_ex = item.ex_style
+        let item_st = item.style | WS_CHILD
+        let child = User32EHost.create_window_ex_w(
+            item_ex, item_cls_va, item_title_va, item_st,
+            ix, iy, icx, icy, hdlg, item_id, hinstance, item_extra,
+        )
+        u32e_scratch_free(tmp_cls_va)
+        u32e_scratch_free(item_title_va)
+        if !User32EHost.window_exists(hdlg) {
+            u32e_scratch_free(default_cls_va)
+            return 0u64
+        }
+        if child == 0u64 {
+            if (tmpl.style & DS_NOFAILCREATE) == 0u32 {
+                let _ = User32EHost.call_sys(.DestroyWindow, hdlg, 0u64, 0u64, 0u64)
+                u32e_forget_dialog_unlocked(hdlg)
+                set_last_error(ERR_SUCCESS)
+                u32e_scratch_free(default_cls_va)
+                return 0u64
+            }
+        } else {
+            if item_help != 0u32 {
+                let _ = User32EHost.call_sys(.SetWindowContextHelpId, child, item_help.to_u64(), 0u64, 0u64)
+            }
+            if font != 0u64 {
+                let _ = User32EHost.send_message(true, child, WM_SETFONT, font, 0i64)
+            }
+        }
+    }
+    u32e_scratch_free(default_cls_va)
+
+    if def_id != 0u16 {
+        if User32EStateLease.take() is .Some(st_def) {
+            if st_def.dialogs.remove(hdlg) is .Some(entry) {
+                let ent = entry
+                ent.def_id = def_id
+                wow_update_fields(ent.wow_va, ent.ended, ent.result, ent.def_id)
+                st_def.dialogs.insert(hdlg, ent)
+            }
+            User32EStateLease.put(move st_def)
+        }
+    }
+
+    let first_ctrl = first_focusable_control(hdlg)
+    let init_ret = User32EHost.send_message(true, hdlg, WM_INITDIALOG, first_ctrl, init_param)
+    if !User32EHost.window_exists(hdlg) {
+        return 0u64
+    }
+    if !u32e_dialog_is_ended(hdlg) {
+        if init_ret != 0i64 {
+            let target = if first_ctrl != 0u64 && is_control_tab_stop(first_ctrl) {
+                first_ctrl
+            } else {
+                first_focusable_control(hdlg)
+            }
+            if target != 0u64 && User32EHost.window_exists(target) {
+                let _ = User32EHost.call_sys(.SetFocus, target, 0u64, 0u64, 0u64)
+            }
+        }
+        if want_visible || modal {
+            let _ = User32EHost.call_sys(.ShowWindow, hdlg, ret_i32(SW_SHOWNORMAL), 0u64, 0u64)
+        }
+    }
+    hdlg
+}
+
+priv fn run_modal_dialog_unlocked(
+    hinstance: u64,
+    tmpl_ptr: u64,
+    tmpl_limit: Option<u64>,
+    hwnd_parent: u64,
+    dlg_proc: u64,
+    init_param: i64,
+    ansi: bool,
+) -> i64 needs { port_guest_mem.GuestMemSys, User32EHost, User32EStateLease } {
+    let disabled_owner = if hwnd_parent != 0u64 && User32EHost.window_exists(hwnd_parent) {
+        to_i32(User32EHost.call_sys(.EnableWindow, hwnd_parent, 0u64, 0u64, 0u64)) == WIN_FALSE
+    } else {
+        false
+    }
+    let hdlg = create_dialog_indirect_unlocked(
+        hinstance, tmpl_ptr, tmpl_limit, hwnd_parent, dlg_proc, init_param, true, ansi,
+    )
+    if hdlg == 0u64 {
+        if disabled_owner && User32EHost.window_exists(hwnd_parent) {
+            let _ = User32EHost.call_sys(.EnableWindow, hwnd_parent, ret_i32(WIN_TRUE), 0u64, 0u64)
+        }
+        return -1i64
+    }
+    let msg_va = u32e_scratch_alloc(MSG_SIZE, true)
+    if msg_va != 0u64 {
+        while !u32e_dialog_is_ended(hdlg) && User32EHost.window_exists(hdlg) {
+            let r = to_i32(User32EHost.call_sys(.GetMessageW, msg_va, 0u64, 0u64, 0u64))
+            if r <= 0i32 {
+                if r == 0i32 {
+                    let wp = rd_u64(msg_va + 16u64) ?? 0u64
+                    let _ = User32EHost.call_sys(.PostQuitMessage, ret_i32(to_i32(wp)), 0u64, 0u64, 0u64)
+                }
+                break
+            }
+            if u32e_dialog_is_ended(hdlg) || !User32EHost.window_exists(hdlg) {
+                break
+            }
+            if is_dialog_message_unlocked(hdlg, msg_va, true) == WIN_FALSE {
+                let _ = User32EHost.call_sys(.TranslateMessage, msg_va, 0u64, 0u64, 0u64)
+                let _ = User32EHost.call_sys(.DispatchMessageW, msg_va, 0u64, 0u64, 0u64)
+            }
+        }
+        u32e_scratch_free(msg_va)
+    }
+    let result = u32e_dialog_result_val(hdlg)
+    if disabled_owner && User32EHost.window_exists(hwnd_parent) {
+        let _ = User32EHost.call_sys(.EnableWindow, hwnd_parent, ret_i32(WIN_TRUE), 0u64, 0u64)
+    }
+    if User32EHost.window_exists(hdlg) {
+        let _ = User32EHost.call_sys(.DestroyWindow, hdlg, 0u64, 0u64, 0u64)
+    }
+    u32e_forget_dialog_unlocked(hdlg)
+    result
+}
+
+priv fn end_dialog_unlocked(
+    hdlg: u64,
+    n_result: i64,
+) -> User32EUnlockedResult needs { port_guest_mem.GuestMemSys, User32EHost, User32EStateLease } {
+    let ready = u32e_check_ready()
+    if ready < 0i32 { return .StateUnavailable }
+    if ready == 0i32 { return .Fallback }
+    let .Some(w) = User32EHost.window_snap(hdlg) else {
+        set_last_error(ERR_INVALID_WINDOW_HANDLE)
+        return .Handled(ret_i32(WIN_FALSE))
+    }
+    let tid = w.tid
+    let .Some(st) = User32EStateLease.take() else { return .StateUnavailable }
+    if st.destroyed {
+        User32EStateLease.put(move st)
+        return .Fallback
+    }
+    let .Some(entry) = st.dialogs.remove(hdlg) else {
+        User32EStateLease.put(move st)
+        set_last_error(ERR_INVALID_WINDOW_HANDLE)
+        return .Handled(ret_i32(WIN_FALSE))
+    }
+    entry.ended = true
+    entry.result = n_result
+    wow_update_fields(entry.wow_va, entry.ended, entry.result, entry.def_id)
+    st.dialogs.insert(hdlg, move entry)
+    User32EStateLease.put(move st)
+    if User32EHost.window_snap(hdlg) is .Some(w2) {
+        if w2.visible {
+            let _ = User32EHost.call_sys(.ShowWindow, hdlg, ret_i32(SW_HIDE), 0u64, 0u64)
+        }
+    }
+    User32EHost.post_null_to_thread(tid, hdlg)
+    .Handled(ret_i32(WIN_TRUE))
+}
+
+priv fn is_leased_dialog_id(id: u32) -> bool {
+    match id {
+        6u32 | 7u32 | 8u32 | 9u32 | 10u32
+        | 14u32 | 15u32
+        | 17u32 | 18u32 | 19u32 | 20u32
+        | 52u32 | 53u32 | 54u32 => true
+        _ => false
+    }
+}
+
+/// Dispatch dialog lifecycle, modal loops, `DefDlgProc{A,W}`,
+/// `IsDialogMessage{,A,W}`, `EndDialog`, and stateless dialog-item messaging
+/// without holding the `User32EState` slot lease across `User32EHost` callbacks.
+pub fn try_dispatch_unlocked(
+    va: u64,
+    a: Win64Args,
+) -> User32EUnlockedResult needs { port_guest_mem.GuestMemSys, User32EHost, User32EStateLease } {
+    if va == REPLACEMENT_END_DIALOG_VA {
+        return end_dialog_unlocked(a.rcx, a.rdx.cast_signed())
+    }
+    let .Some(id) = export_id_from_va(DISPATCH_BASE, DISPATCH_STRIDE, va) else {
+        return .Fallback
+    }
+    // Stateless dialog-item helpers that may invoke `SendMessage` into guest procs.
+    match id {
+        1u32 => return .Handled(ret_i32(fn_check_dlg_button(a.rcx, a.i32(1u64), a.u32(2u64))))
+        2u32 => return .Handled(ret_i32(fn_check_radio_button(a.rcx, a.i32(1u64), a.i32(2u64), a.i32(3u64))))
+        37u32 => return .Handled(ret_u32(fn_get_dlg_item_text_a(a.rcx, a.i32(1u64), a.r8, a.i32(3u64))))
+        38u32 => return .Handled(ret_u32(fn_get_dlg_item_text_w(a.rcx, a.i32(1u64), a.r8, a.i32(3u64))))
+        55u32 => return .Handled(ret_u32(fn_is_dlg_button_checked(a.rcx, a.i32(1u64))))
+        77u32 => return .Handled(fn_send_dlg_item_message_a(a.rcx, a.i32(1u64), a.u32(2u64), a.r9, a.arg(4u64).cast_signed()).cast_unsigned())
+        78u32 => return .Handled(fn_send_dlg_item_message_w(a.rcx, a.i32(1u64), a.u32(2u64), a.r9, a.arg(4u64).cast_signed()).cast_unsigned())
+        81u32 => return .Handled(ret_i32(fn_set_dlg_item_text_a(a.rcx, a.i32(1u64), a.r8)))
+        _ => {}
+    }
+    if !is_leased_dialog_id(id) { return .Fallback }
+    let ready = u32e_check_ready()
+    if ready < 0i32 { return .StateUnavailable }
+    if ready == 0i32 { return .Fallback }
+    let r: u64 = match id {
+        6u32 => create_dialog_indirect_unlocked(a.rcx, a.rdx, .None, a.r8, a.r9, a.arg(4u64).cast_signed(), false, true)
+        7u32 => create_dialog_indirect_unlocked(a.rcx, a.rdx, .None, a.r8, a.r9, a.arg(4u64).cast_signed(), false, a.u32(5u64) != 0u32)
+        8u32 => create_dialog_indirect_unlocked(a.rcx, a.rdx, .None, a.r8, a.r9, a.arg(4u64).cast_signed(), false, false)
+        9u32 => match find_dialog_resource(false, a.rcx, a.rdx) {
+            .Some(res) => create_dialog_indirect_unlocked(a.rcx, res.0, .Some(res.1), a.r8, a.r9, a.arg(4u64).cast_signed(), false, true)
+            .None => 0u64
+        }
+        10u32 => match find_dialog_resource(true, a.rcx, a.rdx) {
+            .Some(res) => create_dialog_indirect_unlocked(a.rcx, res.0, .Some(res.1), a.r8, a.r9, a.arg(4u64).cast_signed(), false, false)
+            .None => 0u64
+        }
+        14u32 => def_dlg_proc_unlocked(a.rcx, a.u32(1u64), a.r8, a.r9.cast_signed(), true).cast_unsigned()
+        15u32 => def_dlg_proc_unlocked(a.rcx, a.u32(1u64), a.r8, a.r9.cast_signed(), false).cast_unsigned()
+        17u32 => run_modal_dialog_unlocked(a.rcx, a.rdx, .None, a.r8, a.r9, a.arg(4u64).cast_signed(), true).cast_unsigned()
+        18u32 => run_modal_dialog_unlocked(a.rcx, a.rdx, .None, a.r8, a.r9, a.arg(4u64).cast_signed(), a.u32(5u64) != 0u32).cast_unsigned()
+        19u32 => run_modal_dialog_unlocked(a.rcx, a.rdx, .None, a.r8, a.r9, a.arg(4u64).cast_signed(), false).cast_unsigned()
+        20u32 => match find_dialog_resource(false, a.rcx, a.rdx) {
+            .Some(res) => run_modal_dialog_unlocked(a.rcx, res.0, .Some(res.1), a.r8, a.r9, a.arg(4u64).cast_signed(), true).cast_unsigned()
+            .None => (-1i64).cast_unsigned()
+        }
+        52u32 | 53u32 => ret_i32(is_dialog_message_unlocked(a.rcx, a.rdx, false))
+        54u32 => ret_i32(is_dialog_message_unlocked(a.rcx, a.rdx, true))
+        _ => return .Fallback
+    }
+    .Handled(r)
+}

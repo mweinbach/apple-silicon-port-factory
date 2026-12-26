@@ -195,14 +195,16 @@ pub fn export_id_from_va(base: u64, stride: u64, va: u64) -> Option<u32> {
     .Some(idx.to_u32())
 }
 
-/// True iff `va` belongs to `win32_user32_e`'s default export band.
+/// True iff `va` belongs to `win32_user32_e`'s default export band or replacement VAs.
 pub fn is_dispatch_va(va: u64) -> bool {
-    export_id_from_va(DISPATCH_BASE, DISPATCH_STRIDE, va).is_some()
+    va == REPLACEMENT_END_DIALOG_VA || export_id_from_va(DISPATCH_BASE, DISPATCH_STRIDE, va).is_some()
 }
 
-/// Register all `94` `user32.dll` part-E exports at `(DISPATCH_BASE, DISPATCH_STRIDE)`.
+/// Register all `94` `user32.dll` part-E exports at `(DISPATCH_BASE, DISPATCH_STRIDE)`,
+/// plus the `user32.dll!EndDialog` replacement export at `REPLACEMENT_END_DIALOG_VA`.
 pub fn register_exports(mut reg: win32_abi_core.DllRegistry) {
     let _ = (try register_exports_at(mut reg, DISPATCH_BASE, DISPATCH_STRIDE)).is_ok()
+    reg.register_export(USER32_DLL, .Name("EndDialog"), .FnPtr(REPLACEMENT_END_DIALOG_VA))
 }
 
 /// Register all `94` `user32.dll` part-E exports at `(base, stride)`, validating bounds.

@@ -14,6 +14,7 @@
 /// (`#26` `ole_frame`).
 namespace win32_oleaut32_b
 
+priv const EXPORT_ID_DISP_CALL_FUNC: u32 = 7u32
 priv const EXPORT_ID_OLE_CREATE_PROP_FRAME: u32 = 26u32
 priv const EXPORT_ID_OLE_CREATE_PROP_FRAME_INDIRECT: u32 = 27u32
 
@@ -674,9 +675,9 @@ priv fn pf_run_unlocked(
     .Handled(res_i32(S_OK))
 }
 
-/// Dispatch `OleCreatePropertyFrame{,Indirect}` and `VT_FRAME_DLGPROC` without
-/// holding the `Oleaut32BState` slot lease across `IPropertyPage` callbacks or
-/// `DialogBoxIndirectParamW`.
+/// Dispatch `DispCallFunc`, `OleCreatePropertyFrame{,Indirect}`, and
+/// `VT_FRAME_DLGPROC` without holding the `Oleaut32BState` slot lease across
+/// guest vtable calls, `IPropertyPage` callbacks, or `DialogBoxIndirectParamW`.
 pub fn try_dispatch_unlocked(
     base: u64,
     stride: u64,
@@ -684,6 +685,12 @@ pub fn try_dispatch_unlocked(
     a: Win64Args,
 ) -> Oleaut32BUnlockedResult needs { port_guest_mem.GuestMemSys, Oleaut32BHost, Oleaut32BStateLease } {
     if export_id_from_va(base, stride, va) is .Some(id) {
+        if id == EXPORT_ID_DISP_CALL_FUNC {
+            return .Handled(res_i32(disp_call_func(
+                a.rcx, a.rdx, a.i32(2u64), a.u16(3u64), a.u32(4u64),
+                a.arg(5u64), a.arg(6u64), a.arg(7u64),
+            )))
+        }
         if id == EXPORT_ID_OLE_CREATE_PROP_FRAME {
             return pf_run_unlocked(
                 a.rcx, a.i32(1u64), a.i32(2u64), a.r9, a.u32(4u64),

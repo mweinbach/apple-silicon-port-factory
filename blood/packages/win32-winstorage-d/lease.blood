@@ -12,6 +12,7 @@
 /// callbacks (`#41` `zero_element226`).
 namespace win32_winstorage_d
 
+priv const EXPORT_ID_GET_CACHED_FILE_UPDATE_INFO: u32 = 11u32
 priv const SLOT_ELEM_SET_SOURCE: u64 = VT_ELEM_OWQS_BASE + 3u64
 priv const SLOT_ELEM_QUERY_STRING: u64 = VT_ELEM_ASSOC_BASE + 3u64
 priv const SLOT_VERB_QUERY_STRING: u64 = VT_ELEM_OWQS_BASE + 31u64 + 5u64 + 3u64
@@ -421,13 +422,393 @@ priv fn elem_query_string_unlocked(
     .Handled(hr_rax(hr))
 }
 
-/// Dispatch `IObjectWithQuerySource::SetSource` and `IAssociationElement::QueryString`
-/// (`AQ_DIRECT`/`AQ_INDIRECT`) without holding the `WinstorageDState` slot lease
-/// across guest `IQuerySource` / `AddRef` / `Release` callbacks.
+priv fn wd_priv_alloc_unlocked(bytes: u64) -> u64 needs {
+    port_guest_mem.GuestMemSys, WinstorageDStateLease
+} {
+    let .Some(st) = WinstorageDStateLease.take() else { return 0u64 }
+    let p = priv_alloc(mut st, bytes)
+    WinstorageDStateLease.put(move st)
+    p
+}
+
+priv fn wd_priv_alloc_zero_unlocked(bytes: u64) -> u64 needs {
+    port_guest_mem.GuestMemSys, WinstorageDStateLease
+} {
+    let .Some(st) = WinstorageDStateLease.take() else { return 0u64 }
+    let p = priv_alloc_zero(mut st, bytes)
+    WinstorageDStateLease.put(move st)
+    p
+}
+
+priv fn wd_priv_alloc_wide_z_unlocked(text: str) -> u64 needs {
+    port_guest_mem.GuestMemSys, WinstorageDStateLease
+} {
+    let .Some(st) = WinstorageDStateLease.take() else { return 0u64 }
+    let p = priv_alloc_wide_z(mut st, text)
+    WinstorageDStateLease.put(move st)
+    p
+}
+
+priv fn wd_priv_free_unlocked(ptr: u64) needs {
+    port_guest_mem.GuestMemSys, WinstorageDStateLease
+} {
+    if ptr == 0u64 { return }
+    if WinstorageDStateLease.take() is .Some(st) {
+        priv_free(mut st, ptr)
+        WinstorageDStateLease.put(move st)
+    }
+}
+
+priv fn wd_task_free_unlocked(ptr: u64) needs {
+    port_guest_mem.GuestMemSys, WinstorageDHost, WinstorageDStateLease
+} {
+    if ptr == 0u64 { return }
+    let owned = false
+    if WinstorageDStateLease.take() is .Some(st) {
+        if st.task_ptrs.remove(ptr).is_some() {
+            priv_free(mut st, ptr)
+            owned = true
+        }
+        WinstorageDStateLease.put(move st)
+    }
+    if !owned {
+        let _ = WinstorageDHost.co_task_mem_free(ptr)
+    }
+}
+
+priv fn wd_prop_variant_clear_unlocked(pv_va: u64) needs {
+    port_guest_mem.GuestMemSys, WinstorageDHost, WinstorageDStateLease
+} {
+    if pv_va == 0u64 || !readable_range(pv_va, PROPVARIANT_SIZE) { return }
+    if WinstorageDHost.prop_variant_clear(pv_va).is_some() { return }
+    let vt = port_guest_mem.GuestMemSys.rd_u16(pv_va)
+    if vt == VT_LPWSTR || vt == VT_CLSID {
+        let p = port_guest_mem.GuestMemSys.rd_u64(pv_va + 8u64)
+        if p != 0u64 { wd_task_free_unlocked(p) }
+    }
+    if writable_range(pv_va, PROPVARIANT_SIZE) {
+        let _ = guest_zero(pv_va, PROPVARIANT_SIZE)
+    }
+}
+
+priv fn wd_checked_qi_unlocked(obj: u64, iid: Guid) -> Result<u64, i32> needs {
+    port_guest_mem.GuestMemSys, WinstorageDHost, WinstorageDStateLease
+} {
+    let stage = wd_priv_alloc_zero_unlocked(24u64)
+    if stage == 0u64 { return .Err(E_OUTOFMEMORY) }
+    guest_write_guid_raw(stage, iid)
+    let a: [u64; 2] = [stage, stage + 16u64]
+    let hr_res = wd_invoke_com_hr_unlocked(obj, 0u64, a)
+    let out = port_guest_mem.GuestMemSys.rd_u64(stage + 16u64)
+    wd_priv_free_unlocked(stage)
+    let hr = hr_res?
+    if hr < 0i32 { return .Err(hr) }
+    if out == 0u64 { return .Err(E_NOINTERFACE) }
+    .Ok(out)
+}
+
+priv fn cache_release_com_unlocked(ptr: u64) needs {
+    port_guest_mem.GuestMemSys, WinstorageDHost, WinstorageDStateLease
+} {
+    if ptr == 0u64 { return }
+    let .Some(st) = WinstorageDStateLease.take() else { return }
+    if st.cache_depth >= CACHE_MAX_RELEASE_DEPTH {
+        WinstorageDStateLease.put(move st)
+        return
+    }
+    st.cache_depth += 1u32
+    WinstorageDStateLease.put(move st)
+    wd_safe_release_unlocked(ptr)
+    if WinstorageDStateLease.take() is .Some(st2) {
+        st2.cache_depth = sat_sub32(st2.cache_depth, 1u32)
+        WinstorageDStateLease.put(move st2)
+    }
+}
+
+priv fn cache_query_persisted_pidl_unlocked(
+    obj: u64,
+    iid: Guid,
+    null_means_file_not_found: bool,
+) -> Result<Option<u64>, i32> needs { port_guest_mem.GuestMemSys, WinstorageDHost, WinstorageDStateLease } {
+    let persist = match wd_checked_qi_unlocked(obj, iid) {
+        .Ok(p) => p
+        .Err(hr) => {
+            if hr == E_NOINTERFACE { return .Ok(.None) }
+            return .Err(hr)
+        }
+    }
+    let stage = wd_priv_alloc_zero_unlocked(8u64)
+    if stage == 0u64 {
+        cache_release_com_unlocked(persist)
+        return .Err(E_OUTOFMEMORY)
+    }
+    let a: [u64; 1] = [stage]
+    let hr_res = wd_invoke_com_hr_unlocked(persist, 5u64, a)
+    let pidl = port_guest_mem.GuestMemSys.rd_u64(stage)
+    wd_priv_free_unlocked(stage)
+    cache_release_com_unlocked(persist)
+    let hr = match hr_res {
+        .Ok(v) => v
+        .Err(e) => {
+            if pidl != 0u64 { wd_task_free_unlocked(pidl) }
+            return .Err(e)
+        }
+    }
+    if hr < 0i32 {
+        if pidl != 0u64 { wd_task_free_unlocked(pidl) }
+        return .Err(hr)
+    }
+    if pidl == 0u64 && null_means_file_not_found {
+        return .Err(HRESULT_FILE_NOT_FOUND)
+    }
+    .Ok(.Some(pidl))
+}
+
+priv fn cache_get_idlist_from_object_unlocked(
+    psi: u64,
+) -> Result<u64, i32> needs { port_guest_mem.GuestMemSys, WinstorageDHost, WinstorageDStateLease } {
+    if psi == 0u64 { return .Err(E_NOINTERFACE) }
+    let _ = wd_checked_method_unlocked(psi, 0u64)?
+    if cache_query_persisted_pidl_unlocked(psi, IID_IPERSIST_IDLIST, false)? is .Some(p) {
+        return .Ok(p)
+    }
+    if cache_query_persisted_pidl_unlocked(psi, IID_IPERSIST_FOLDER2, true)? is .Some(p) {
+        return .Ok(p)
+    }
+    if wd_checked_qi_unlocked(psi, IID_IFOLDER_VIEW) is .Ok(view) {
+        let stage = wd_priv_alloc_zero_unlocked(24u64)
+        if stage == 0u64 {
+            cache_release_com_unlocked(view)
+            return .Err(E_OUTOFMEMORY)
+        }
+        guest_write_guid_raw(stage, IID_ISHELL_FOLDER)
+        let a: [u64; 2] = [stage, stage + 16u64]
+        let hr_res = wd_invoke_com_hr_unlocked(view, 5u64, a)
+        let folder = port_guest_mem.GuestMemSys.rd_u64(stage + 16u64)
+        wd_priv_free_unlocked(stage)
+        cache_release_com_unlocked(view)
+        let hr = hr_res?
+        if hr < 0i32 { return .Err(hr) }
+        if folder == 0u64 { return .Err(E_NOINTERFACE) }
+        let r1 = cache_query_persisted_pidl_unlocked(folder, IID_IPERSIST_IDLIST, false)
+        match r1 {
+            .Ok(.Some(p)) => {
+                cache_release_com_unlocked(folder)
+                return .Ok(p)
+            }
+            .Err(e) => {
+                cache_release_com_unlocked(folder)
+                return .Err(e)
+            }
+            .Ok(.None) => {}
+        }
+        let r2 = cache_query_persisted_pidl_unlocked(folder, IID_IPERSIST_FOLDER2, true)
+        cache_release_com_unlocked(folder)
+        if r2? is .Some(p) { return .Ok(p) }
+    }
+    .Err(E_NOINTERFACE)
+}
+
+priv fn read_named_hstring_unlocked(
+    named_store: u64,
+    name: str,
+) -> Result<u64, i32> needs { port_guest_mem.GuestMemSys, WinstorageDHost, WinstorageDStateLease } {
+    let name_va = wd_priv_alloc_wide_z_unlocked(name)
+    let pv_va = wd_priv_alloc_zero_unlocked(PROPVARIANT_SIZE)
+    if name_va == 0u64 || pv_va == 0u64 {
+        wd_priv_free_unlocked(name_va)
+        wd_priv_free_unlocked(pv_va)
+        return .Err(E_OUTOFMEMORY)
+    }
+    let a: [u64; 2] = [name_va, pv_va]
+    let hr_res = wd_invoke_com_hr_unlocked(named_store, 3u64, a)
+    wd_priv_free_unlocked(name_va)
+    let hr = match hr_res {
+        .Ok(v) => v
+        .Err(e) => {
+            wd_prop_variant_clear_unlocked(pv_va)
+            wd_priv_free_unlocked(pv_va)
+            return .Err(e)
+        }
+    }
+    let vt = port_guest_mem.GuestMemSys.rd_u16(pv_va)
+    let pwsz = port_guest_mem.GuestMemSys.rd_u64(pv_va + 8u64)
+    if hr < 0i32 || vt != VT_LPWSTR || pwsz == 0u64 {
+        wd_prop_variant_clear_unlocked(pv_va)
+        wd_priv_free_unlocked(pv_va)
+        return .Err(E_FAIL)
+    }
+    let units = match checked_wide_units(pwsz, MAX_HSTRING_UNITS) {
+        .Ok(u) => u
+        .Err(_) => {
+            wd_prop_variant_clear_unlocked(pv_va)
+            wd_priv_free_unlocked(pv_va)
+            return .Err(E_FAIL)
+        }
+    }
+    wd_prop_variant_clear_unlocked(pv_va)
+    wd_priv_free_unlocked(pv_va)
+    if units.is_empty() { return .Err(E_INVALIDARG) }
+    WinstorageDHost.windows_create_string(units.view_of())
+}
+
+priv fn get_cached_file_update_info_inner_unlocked(
+    psi: u64,
+    content_id: u64,
+    app_id: u64,
+) -> i32 needs { port_guest_mem.GuestMemSys, WinstorageDHost, WinstorageDStateLease } {
+    if content_id != 0u64 {
+        if !writable_range(content_id, 8u64) || spans_overlap(content_id, 8u64, psi, 8u64) {
+            return E_POINTER
+        }
+    }
+    if app_id != 0u64 {
+        if !writable_range(app_id, 8u64) || spans_overlap(app_id, 8u64, psi, 8u64) {
+            return E_POINTER
+        }
+    }
+    if content_id != 0u64 && app_id != 0u64 && spans_overlap(content_id, 8u64, app_id, 8u64) {
+        port_guest_mem.GuestMemSys.wr_u64(content_id, 0u64)
+        port_guest_mem.GuestMemSys.wr_u64(app_id, 0u64)
+        return E_INVALIDARG
+    }
+    if content_id != 0u64 { port_guest_mem.GuestMemSys.wr_u64(content_id, 0u64) }
+    if app_id != 0u64 { port_guest_mem.GuestMemSys.wr_u64(app_id, 0u64) }
+
+    let pidl = match cache_get_idlist_from_object_unlocked(psi) {
+        .Ok(p) => p
+        .Err(hr) => return hr
+    }
+    let last_res = snapshot_last_shitemid(pidl)
+    if pidl != 0u64 { wd_task_free_unlocked(pidl) }
+    let last_item = match last_res {
+        .Ok(b) => b
+        .Err(hr) => return hr
+    }
+    let .Some(hp) = find_beef0023_payload(last_item.view_of()) else {
+        return HRESULT_NOT_FOUND
+    }
+    let store_bytes = strip_hidden_id_trailer(hp.bytes.view_of(), hp.first_off)
+
+    let persist = match WinstorageDHost.ps_create_memory_property_store(IID_IPERSIST_SERIALIZED_PROP_STORAGE) {
+        .Ok(p) => p
+        .Err(hr) => return hr
+    }
+    if persist == 0u64 { return E_FAIL }
+
+    let buf_va: u64 = if store_bytes.is_empty() {
+        0u64
+    } else {
+        let p = wd_priv_alloc_unlocked(store_bytes.len())
+        if p == 0u64 {
+            cache_release_com_unlocked(persist)
+            return E_OUTOFMEMORY
+        }
+        guest_write_bytes_raw(p, store_bytes.view_of())
+        p
+    }
+    let set_args: [u64; 2] = [buf_va, store_bytes.len()]
+    let set_res = wd_invoke_com_hr_unlocked(persist, 4u64, set_args)
+    if buf_va != 0u64 { wd_priv_free_unlocked(buf_va) }
+    let set_hr = match set_res {
+        .Ok(v) => v
+        .Err(e) => {
+            cache_release_com_unlocked(persist)
+            return e
+        }
+    }
+    if set_hr < 0i32 {
+        cache_release_com_unlocked(persist)
+        return set_hr
+    }
+
+    let named = match wd_checked_qi_unlocked(persist, IID_INAMED_PROPERTY_STORE) {
+        .Ok(n) => n
+        .Err(hr) => {
+            cache_release_com_unlocked(persist)
+            return hr
+        }
+    }
+    cache_release_com_unlocked(persist)
+
+    let out_content: u64 = 0u64
+    let has_content = false
+    if content_id != 0u64 {
+        match read_named_hstring_unlocked(named, "ContentId") {
+            .Ok(h) => {
+                out_content = h
+                has_content = true
+            }
+            .Err(hr) => {
+                cache_release_com_unlocked(named)
+                return hr
+            }
+        }
+    }
+    let out_app: u64 = 0u64
+    let has_app = false
+    if app_id != 0u64 {
+        match read_named_hstring_unlocked(named, "AppId") {
+            .Ok(h) => {
+                out_app = h
+                has_app = true
+            }
+            .Err(hr) => {
+                if has_content && out_content != 0u64 {
+                    WinstorageDHost.windows_delete_string(out_content)
+                }
+                cache_release_com_unlocked(named)
+                return hr
+            }
+        }
+    }
+    cache_release_com_unlocked(named)
+
+    if (content_id != 0u64 && !writable_range(content_id, 8u64))
+        || (app_id != 0u64 && !writable_range(app_id, 8u64))
+    {
+        if has_content && out_content != 0u64 { WinstorageDHost.windows_delete_string(out_content) }
+        if has_app && out_app != 0u64 { WinstorageDHost.windows_delete_string(out_app) }
+        return E_POINTER
+    }
+    if has_content { port_guest_mem.GuestMemSys.wr_u64(content_id, out_content) }
+    if has_app { port_guest_mem.GuestMemSys.wr_u64(app_id, out_app) }
+    S_OK
+}
+
+priv fn get_cached_file_update_info_unlocked(
+    psi: u64,
+    content_id: u64,
+    app_id: u64,
+) -> WinstorageDUnlockedResult needs { port_guest_mem.GuestMemSys, WinstorageDHost, WinstorageDStateLease } {
+    let .Some(st) = WinstorageDStateLease.take() else { return .StateUnavailable }
+    if st.destroyed {
+        WinstorageDStateLease.put(move st)
+        return .Fallback
+    }
+    if st.cache_depth >= CACHE_MAX_CALLBACK_DEPTH {
+        WinstorageDStateLease.put(move st)
+        return .Handled(hr_rax(E_FAIL))
+    }
+    st.cache_depth += 1u32
+    WinstorageDStateLease.put(move st)
+    let hr = get_cached_file_update_info_inner_unlocked(psi, content_id, app_id)
+    let .Some(st2) = WinstorageDStateLease.take() else { return .StateUnavailable }
+    st2.cache_depth = sat_sub32(st2.cache_depth, 1u32)
+    WinstorageDStateLease.put(move st2)
+    .Handled(hr_rax(hr))
+}
+
+/// Dispatch `GetCachedFileUpdateInformation`, `IObjectWithQuerySource::SetSource`,
+/// and `IAssociationElement::QueryString` (`AQ_DIRECT`/`AQ_INDIRECT`) without
+/// holding the `WinstorageDState` slot lease across guest COM callbacks.
 pub fn try_dispatch_unlocked(
     va: u64,
     a: Win64Args,
 ) -> WinstorageDUnlockedResult needs { port_guest_mem.GuestMemSys, WinstorageDHost, WinstorageDStateLease } {
+    if export_id_from_va(DISPATCH_BASE, DISPATCH_STRIDE, va) == .Some(EXPORT_ID_GET_CACHED_FILE_UPDATE_INFO) {
+        return get_cached_file_update_info_unlocked(a.rcx, a.rdx, a.r8)
+    }
     if !is_com_vtable_va(va) { return .Fallback }
     let slot = (va - COM_VTABLE_BASE) / DISPATCH_STRIDE
     match slot {

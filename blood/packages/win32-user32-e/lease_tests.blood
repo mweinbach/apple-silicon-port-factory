@@ -1,0 +1,76 @@
+// SPDX-License-Identifier: LGPL-2.1-or-later
+// Derived from crates/win32-rt/src/user32/dialog.rs (Wine 12.0-rc2;
+// Copyright the Wine project authors). See THIRD_PARTY_NOTICES.md and LICENSE-LGPL-2.1.
+
+/// Focused unit tests for `User32EStateLease` and `try_dispatch_unlocked`.
+namespace win32_user32_e
+
+priv fn u32e_lt_release_slot(move s: std.sync.Shared<std.sync.Mutex<Vec<User32EState>>>) {
+    std.sync.Shared.release_mutex(move s)
+}
+
+priv layer TestUser32ELease(
+    move slot: std.sync.Shared<std.sync.Mutex<Vec<User32EState>>>,
+): User32EStateLease {
+    defer u32e_lt_release_slot(move slot)
+
+    fn take() -> Option<User32EState> {
+        slot.with { m => m.with { mut v => (try v.pop()).ok() } }
+    }
+
+    fn put(move st: User32EState) {
+        let staged = std.sync.Mutex.new<Vec<User32EState>>([move st])
+        slot.with { m =>
+            m.with { mut v =>
+                if staged.with({ mut s => (try s.pop()).ok() }) is .Some(item) {
+                    v.push(move item)
+                }
+            }
+        }
+        let _ = std.sync.Mutex.into_inner(move staged)
+    }
+}
+
+test "user32_e_lease_fallback_unavailable_and_handled" {
+    provide { port_guest_mem.GuestMemSys, User32EHost.Unavailable } {
+        let slot = std.sync.Shared.new(std.sync.Mutex.new<Vec<User32EState>>([]))
+        let z = Win64Args {}
+        let any_va = DISPATCH_BASE // AnyPopup (0)
+        let def_w = DISPATCH_BASE + (15u64 * DISPATCH_STRIDE)
+        let dlg_w = DISPATCH_BASE + (19u64 * DISPATCH_STRIDE)
+        let is_msg_w = DISPATCH_BASE + (54u64 * DISPATCH_STRIDE)
+        let map_va = DISPATCH_BASE + (68u64 * DISPATCH_STRIDE)
+        let send_w = DISPATCH_BASE + (78u64 * DISPATCH_STRIDE)
+        provide { TestUser32ELease(slot.share()) } {
+            assert try_dispatch_unlocked(any_va, z) is .Fallback
+            assert try_dispatch_unlocked(map_va, z) is .Fallback
+            assert try_dispatch_unlocked(def_w, z) is .StateUnavailable
+            assert try_dispatch_unlocked(dlg_w, z) is .StateUnavailable
+            assert try_dispatch_unlocked(is_msg_w, z) is .StateUnavailable
+            assert try_dispatch_unlocked(REPLACEMENT_END_DIALOG_VA, z) is .StateUnavailable
+            // Stateless SendDlgItemMessageW succeeds even when the slot is unleased.
+            assert try_dispatch_unlocked(send_w, z) is .Handled(0u64)
+        }
+        let st = User32EState.new()
+        provide { TestUser32ELease(slot.share()) } {
+            User32EStateLease.put(move st)
+            assert try_dispatch_unlocked(def_w, z) is .Handled(0u64)
+            assert try_dispatch_unlocked(dlg_w, z) is .Handled(0xFFFF_FFFF_FFFF_FFFFu64)
+            assert try_dispatch_unlocked(is_msg_w, z) is .Handled(0u64)
+            assert try_dispatch_unlocked(REPLACEMENT_END_DIALOG_VA, z) is .Handled(0u64)
+            let .Some(back) = User32EStateLease.take() else {
+                assert false
+                return
+            }
+            back.destroy()
+            User32EStateLease.put(move back)
+            assert try_dispatch_unlocked(dlg_w, z) is .Fallback
+            assert try_dispatch_unlocked(def_w, z) is .Fallback
+            assert try_dispatch_unlocked(REPLACEMENT_END_DIALOG_VA, z) is .Fallback
+        }
+        if slot.with({ m => m.with({ mut v => (try v.pop()).ok() }) }) is .Some(rem) {
+            rem.destroy()
+        }
+        std.sync.Shared.release_mutex(move slot)
+    }
+}

@@ -182,6 +182,28 @@ priv fn try_bridge_unlocked_oleaut32_a(
     }
 }
 
+priv fn try_bridge_unlocked_oleaut32_b(
+    sh: std.sync.Shared<port_wave_abi.ShardPkgTable>,
+    req: port_wave_abi.WaveCallReq,
+) -> UnlockedDispatchOutcome needs {
+    port_guest_mem.GuestMemSys,
+    port_wave_abi.WaveHostSys,
+    win32_oleaut32_b.Oleaut32BStateLease,
+} {
+    let a = win32_oleaut32_b.Win64Args.from_host_call(req.rcx, req.rdx, req.r8, req.r9, req.rsp)
+    let res = provide { WaveOleaut32BHost(sh.share()) } {
+        win32_oleaut32_b.try_dispatch_unlocked(win32_oleaut32_b.DISPATCH_BASE, win32_oleaut32_b.DISPATCH_STRIDE, req.va, a)
+    }
+    match res {
+        .Handled(.Return(v)) => .Replied(port_wave_abi.WaveCallReply.continue_rax(v.to_u64()))
+        .Handled(.Return64(v)) => .Replied(port_wave_abi.WaveCallReply.continue_rax(v))
+        .Handled(.RaiseException { code, fallback_rax: _ }) => .Replied(port_wave_abi.WaveCallReply.raise_exception(code, 0u32, 0u32, 0u64, 0u64, 0u64, 0u64))
+        .Handled(.Unimplemented) => .Replied(port_wave_abi.WaveCallReply.unhandled())
+        .StateUnavailable => .StateUnavailable
+        .Fallback => .Fallback
+    }
+}
+
 priv fn try_bridge_unlocked_propsys_core(
     sh: std.sync.Shared<port_wave_abi.ShardPkgTable>,
     req: port_wave_abi.WaveCallReq,

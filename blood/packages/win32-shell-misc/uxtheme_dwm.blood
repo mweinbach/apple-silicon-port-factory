@@ -204,6 +204,7 @@ pub fn open_theme_data_ex(
 pub service UxthemeBridgeHook default UxthemeBridgeHook.Unavailable {
     fn open_theme_data_for_dpi(hwnd: u64, class_list_va: u64, dpi: u32) -> Option<u64>
     fn open_theme_file_from_data(h_theme: u64, ph_theme_file_va: u64) -> Option<i32>
+    fn close_theme_data(h_theme: u64) -> Option<i32>
 }
 
 /// Default fail-closed `UxthemeBridgeHook` declining delegation so the minimal
@@ -211,6 +212,7 @@ pub service UxthemeBridgeHook default UxthemeBridgeHook.Unavailable {
 pub layer UxthemeBridgeHook.Unavailable: UxthemeBridgeHook {
     fn open_theme_data_for_dpi(_hwnd: u64, _class_list_va: u64, _dpi: u32) -> Option<u64> { .None }
     fn open_theme_file_from_data(_h_theme: u64, _ph_theme_file_va: u64) -> Option<i32> { .None }
+    fn close_theme_data(_h_theme: u64) -> Option<i32> { .None }
 }
 
 /// `OpenThemeDataForDpi(HWND hwnd, LPCWSTR pszClassList, UINT dpi) -> HTHEME`.
@@ -249,6 +251,27 @@ pub fn close_theme_data(mut state: ShellMiscState, h_theme: u64) -> i32 {
         .Ok(_) => S_OK
         .Err(_) => E_HANDLE
     }
+}
+
+/// `CloseThemeData` closing any local handle in `ShellMiscState` first,
+/// otherwise delegating to `UxthemeBridgeHook` (for handles owned by
+/// `win32-uxtheme-ext`) and returning `E_HANDLE` when declined.
+pub fn close_theme_data_with_hook(
+    mut state: ShellMiscState,
+    h_theme: u64,
+) -> i32 needs { UxthemeBridgeHook } {
+    if state.destroyed {
+        return E_HANDLE
+    }
+    if untag_handle(h_theme, THEME_HANDLE_TAG) is .Some(raw) {
+        if (try state.theme_handles.close(raw)).is_ok() {
+            return S_OK
+        }
+    }
+    if UxthemeBridgeHook.close_theme_data(h_theme) is .Some(hr) {
+        return hr
+    }
+    E_HANDLE
 }
 
 /// `OpenThemeFileFromData(HTHEME hTheme, PVOID *phThemeFile) -> HRESULT`

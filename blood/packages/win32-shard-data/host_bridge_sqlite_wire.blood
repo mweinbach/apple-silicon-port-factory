@@ -11,6 +11,7 @@ priv const SQ_OP_PROBE: u64 = 1u64
 priv const SQ_OP_TAKE_SPILL: u64 = 2u64
 priv const SQ_OP_SYNC_META: u64 = 3u64
 priv const SQ_OP_POLL_EVENTS: u64 = 4u64
+priv const SQ_OP_GET_VTAB_SCOPE: u64 = 5u64
 
 priv const SQ_META_HOOK: u64 = 1u64
 priv const SQ_META_FUNC: u64 = 2u64
@@ -420,6 +421,41 @@ priv fn sq_drain_events_unlocked() needs {
         win32_winsqlite3_ext.Winsqlite3ExtStateLease.put(move st)
         sq_run_dtors(dtors)
         if rep.r1 == 0u64 { break }
+    }
+}
+
+priv fn sq_is_vtab_scoped_id(id: u32) -> bool {
+    id == 91u32 || (id >= 267u32 && id <= 275u32)
+}
+
+priv fn sq_poll_vtab_invocation() -> Option<win32_winsqlite3_ext.VtabInvocation> needs {
+    port_guest_mem.GuestMemSys,
+    port_wave_abi.WaveHostSys,
+} {
+    let empty: [u8; 0] = []
+    let (rep, data) = sq_call_out(SQ_OP_GET_VTAB_SCOPE, 0u64, 0u64, empty, 1024u64)?
+    match rep.r0 {
+        1u64 => .Some(.Constructor(rep.r1))
+        2u64 => .Some(.Plan {
+            guest_info: rep.r1
+            native_info: rep.r2
+            n_constraint: (rep.r3 & 0xFFFF_FFFFu64).to_u32().cast_signed()
+        })
+        3u64 => {
+            let n = rep.r1
+            let dv = data.view_of()
+            let argv: Vec<u64> = Vec.with_capacity(n)
+            for i in 0u64..n {
+                let off = i * 8u64
+                if off + 8u64 > dv.len() { break }
+                argv.push(std.bytes.load_u64_le(dv, off))
+            }
+            .Some(.Filter { argv: move argv })
+        }
+        4u64 => .Some(.Column(rep.r1))
+        5u64 => .Some(.Update(rep.r1))
+        6u64 => .Some(.Other)
+        _ => .None
     }
 }
 
