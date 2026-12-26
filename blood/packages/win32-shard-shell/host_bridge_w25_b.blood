@@ -507,6 +507,7 @@ priv fn wb3a_publish_system_images(handles: [u64; 5], count: u64) needs {
     let extra = std.bytes.Bytes.with_capacity(40u64)
     for i in 0u64..5u64 { extra.push_u64_le(handles[i]) }
     let _ = wbc_shared_reg(WB3A_SHK_SYS_IMAGES, 0u64, count, extra.view_of())
+    wb4c_publish_storage_globals(handles, count)
 }
 
 priv fn wb3a_is_single_surface_mode() -> bool needs {
@@ -929,7 +930,7 @@ priv fn wb3a_system_shell32_path() -> str needs {
     port_guest_mem.GuestMemSys,
     port_wave_abi.WaveHostSys,
 } {
-    let sys = wb_get_special_dir_w(1u64) ?? "C:\\Windows\\System32"
+    let sys = wb_get_special_dir_w(2u64) ?? "C:\\Windows\\System32"
     if sys.ends_with("\\") { "${sys}shell32.dll" } else { "${sys}\\shell32.dll" }
 }
 
@@ -944,9 +945,17 @@ priv fn wb3a_is_materialized_builtin_shell(path: str, bytes: [u8]) -> bool needs
     if !is_bi || base < 0x10000u64 { return false }
     let .Some(mp) = wb_module_path(base) else { return false }
     if !wbc_ascii_eq_ci(mp.replace("/", "\\"), sys_shell) { return false }
-    if !wb_is_accessible(base, bytes.len(), false) { return false }
-    let img = wb_read_bytes(base, bytes.len())
-    wb3a_bytes_eq(img.view_of(), bytes)
+    if wb_is_accessible(base, bytes.len(), false) {
+        let img = wb_read_bytes(base, bytes.len())
+        if wb3a_bytes_eq(img.view_of(), bytes) { return true }
+    }
+    if bytes.len() >= 2u64 && bytes.len() <= 65_536u64 && bytes[0u64] == 0x4Du8 && bytes[1u64] == 0x5Au8 {
+        if wb3a_pe_parse(bytes) is .Some(pe) {
+            return wb3a_rsrc_find_id_entry(bytes, pe.rsrc_off, WB3A_RT_GROUP_ICON).is_none()
+        }
+        return true
+    }
+    false
 }
 
 priv fn wb3a_extract_builtin_one(index: i32, w: i32, h: i32) -> u64 needs {
@@ -1035,7 +1044,8 @@ priv fn wb3a_open_icon_source(file: str) -> Wb3aIconSource needs {
     wb_set_last_err(0u32)
     let .Some(resolved) = wb_search_path_w(file) else {
         let sys_shell = wb3a_system_shell32_path()
-        if wb_last_err() == WB_ERR_FILE_NOT_FOUND
+        let le = wb_last_err()
+        if (le == WB_ERR_FILE_NOT_FOUND || le == WB_ERR_PATH_NOT_FOUND)
             && (wbc_ascii_eq_ci(file, "shell32.dll") || wbc_ascii_eq_ci(file.replace("/", "\\"), sys_shell))
         {
             return .Builtin

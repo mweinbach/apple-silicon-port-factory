@@ -1102,3 +1102,143 @@ priv fn wb3a_is_library_file(win_path: str) -> bool needs {
     }
     false
 }
+
+priv const WB4C_GSLOT_SHELL32_C: u64 = 0x1Bu64
+
+priv fn wb4c_storage_global_va(caller_gslot: u64, sym: str) -> u64 needs {
+    port_guest_mem.GuestMemSys,
+    port_wave_abi.WaveHostSys,
+} {
+    let probe: Option<(u64, u64, u64)> = match wbc_peer_probe("windows.storage.dll", sym, 0u16) {
+        .Some(p) => .Some(p)
+        .None => wbc_peer_probe("windows_storage.dll", sym, 0u16)
+    }
+    let .Some((fn_va, kind, slot)) = probe else { return 0u64 }
+    if fn_va == 0u64 || kind != 1u64 || slot == caller_gslot { return 0u64 }
+    let empty: [u64; 0] = []
+    wbc_peer_call_va(caller_gslot, fn_va, empty, true) ?? 0u64
+}
+
+priv fn wb4c_atomic_fetch_add_u32(va: u64) -> Option<u32> needs {
+    port_guest_mem.GuestMemSys,
+    port_wave_abi.WaveHostSys,
+} {
+    let req = port_wave_abi.WaveHostReq.for_op(port_wave_abi.WAVE_OP_MEM_ATOMIC_SLOW)
+    req.subop = 3u64
+    req.flags = 4u16 | (4u16 << 8u16)
+    req.a0 = va
+    req.a1 = 1u64
+    req.a2 = 1u64
+    let rep = port_wave_abi.WaveHostRep.zero()
+    if port_wave_abi.host_call(mut req, mut rep) != port_wave_abi.WAVE_HOST_OK { return .None }
+    .Some(wb_u32(rep.r0))
+}
+
+priv fn wb4c_next_change_id() -> u32 needs {
+    port_guest_mem.GuestMemSys,
+    port_wave_abi.WaveHostSys,
+} {
+    let ctr_va = wb4c_storage_global_va(WBC_GSLOT_SHELL32_B, "Global_WindowsStorage_ulNextID")
+    if ctr_va == 0u64 { return 0u32 }
+    for _ in 0u64..4u64 {
+        let .Some(old) = wb4c_atomic_fetch_add_u32(ctr_va) else { return 0u32 }
+        let next = if old == std.u32.MAX { 0u32 } else { old + 1u32 }
+        if next != 0u32 { return next }
+    }
+    0u32
+}
+
+priv fn wb4c_store_storage_u32(sym: str, val: u32) needs {
+    port_guest_mem.GuestMemSys,
+    port_wave_abi.WaveHostSys,
+} {
+    let va = wb4c_storage_global_va(WB4C_GSLOT_SHELL32_C, sym)
+    if va != 0u64 && wb_is_accessible(va, 4u64, true) {
+        port_guest_mem.GuestMemSys.wr_u32(va, val)
+    }
+}
+
+priv fn wb4c_publish_storage_globals(handles: [u64; 5], count: u64) needs {
+    port_guest_mem.GuestMemSys,
+    port_wave_abi.WaveHostSys,
+} {
+    let saved = wb_last_err()
+    defer wb_set_last_err(saved)
+    let tid = wb_pid_tid().1
+    wb4c_store_storage_u32("Global_WindowsStorage_dwThreadInitializing", tid)
+    wb4c_store_storage_u32("Global_WindowsStorage_fIconCacheIsValid", 0u32)
+    wb4c_store_storage_u32("Global_WindowsStorage_fEndInitialized", 0u32)
+    let lists_va = wb4c_storage_global_va(WB4C_GSLOT_SHELL32_C, "Global_WindowsStorage_Untyped_rgshil")
+    if lists_va != 0u64 && wb_is_accessible(lists_va, 40u64, true) {
+        for i in 0u64..5u64 {
+            port_guest_mem.GuestMemSys.wr_u64(lists_va + i * 8u64, handles[i])
+        }
+    }
+    let nr_va = wb4c_storage_global_va(WB4C_GSLOT_SHELL32_C, "Global_WindowsStorage_afNotRedirected")
+    if nr_va != 0u64 && wb_is_accessible(nr_va, 724u64, true) {
+        for i in 0u64..181u64 {
+            port_guest_mem.GuestMemSys.wr_u32(nr_va + i * 4u64, 0u32)
+        }
+    }
+    wb4c_store_storage_u32("Global_WindowsStorage_iLastSystemColorDepth", 32u32)
+    wb4c_store_storage_u32("Global_WindowsStorage_ccIcon", 0x21u32)
+    let last_icon = if count > 0u64 { (count - 1u64).to_u32() } else { 0u32 }
+    wb4c_store_storage_u32("Global_WindowsStorage_iLastSysIcon", last_icon)
+    let ver_va = wb4c_storage_global_va(WB4C_GSLOT_SHELL32_C, "Global_WindowsStorage_nImageManagerVersion")
+    if ver_va != 0u64 && wb_is_accessible(ver_va, 4u64, true) {
+        let _ = wb4c_atomic_fetch_add_u32(ver_va)
+    }
+    wb4c_store_storage_u32("Global_WindowsStorage_fIconCacheHasBeenSuccessfullyCreated", 1u32)
+    wb4c_store_storage_u32("Global_WindowsStorage_fEndInitialized", 1u32)
+    wb4c_store_storage_u32("Global_WindowsStorage_dwThreadInitializing", std.u32.MAX)
+    wb4c_store_storage_u32("Global_WindowsStorage_fIconCacheIsValid", 1u32)
+}
+
+priv fn wb4c_is_drive_root(path: str) -> bool {
+    if path.len() != 3u64 { return false }
+    let d = wbc_ascii_upper(path.byte(0u64))
+    let sep = path.byte(2u64)
+    d >= 65u8 && d <= 90u8 && path.byte(1u64) == 58u8 && (sep == 92u8 || sep == 47u8)
+}
+
+priv fn wb4c_query_file_sfgao(path: str, attrs_in: u32, flags: u32) -> Option<u32> needs {
+    port_guest_mem.GuestMemSys,
+    port_wave_abi.WaveHostSys,
+} {
+    if path.is_empty() { return .None }
+    let use_attrs = (flags & 0x0010u32) != 0u32
+    if wb4c_is_drive_root(path) {
+        let root = path.replace("/", "\\")
+        let dt = wb_get_drive_type_w(root)
+        if !use_attrs && dt <= 1u32 { return .None }
+        let common: u32 = 0x8000_0000u32 | 0x4000_0000u32 | 0x2000_0000u32
+            | 0x1000_0000u32 | 0x0000_0100u32 | 0x0000_0040u32 | 0x0000_0004u32
+        return .Some(if dt != 5u32 { common | 0x0000_0010u32 } else { common })
+    }
+    let attrs: u32 = if use_attrs {
+        attrs_in
+    } else {
+        let a = wb_get_file_attrs_w(path)
+        if a == std.u32.MAX { return .None }
+        a
+    }
+    let sfgao: u32 = 0x4000_0000u32 | 0x0000_0001u32 | 0x0000_0002u32
+        | 0x0000_0010u32 | 0x0000_0020u32 | 0x0000_0040u32
+    if (attrs & 0x0010u32) != 0u32 {
+        sfgao = sfgao | 0x2000_0000u32 | 0x1000_0000u32
+        if !use_attrs {
+            let (err, entries) = wb_list_dir_entries(path)
+            if err == 0u32 {
+                for i in 0u64..entries.len() {
+                    if (entries[i].1 & 0x0010u32) != 0u32 {
+                        sfgao = sfgao | 0x8000_0000u32
+                        break
+                    }
+                }
+            }
+        }
+    }
+    if (attrs & 0x0001u32) != 0u32 { sfgao = sfgao | 0x0004_0000u32 }
+    if (attrs & 0x0002u32) != 0u32 { sfgao = sfgao | 0x0008_0000u32 }
+    .Some(sfgao)
+}

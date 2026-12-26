@@ -1,0 +1,480 @@
+// SPDX-License-Identifier: MIT OR Apache-2.0
+// Unlocked icon-mapping and `IRunnableTask` helpers for `win32_shell32_c`
+// (`Shell32CStateLease`). Split from `lease.blood` to stay well under 1,500 LOC.
+namespace win32_shell32_c
+
+priv fn s32c_item_icon_request_u(folder_va: u64, pidl_va: u64) -> Result<ItemIconReq, i32> needs {
+    port_guest_mem.GuestMemSys, Shell32CHost, Shell32CStateLease
+} {
+    if s32c_com_read_method_u(folder_va, 10u64).is_none() { return .Err(E_POINTER) }
+    let .Some(bytes) = read_pidl_checked(pidl_va, 0x10_0000u64) else { return .Err(E_INVALIDARG) }
+    let shortcut = false
+    if pidl_last_item_range(bytes) is .Some((st, ln)) {
+        let item = bytes[st..st + ln]
+        if item[2u64] == PT_VALUE || item[2u64] == 0x36u8 {
+            if decode_pidl_item_fs_name(item) is .Some(name) {
+                shortcut = links_is_link(name)
+            }
+        }
+    }
+    for pass in 0u64..2u64 {
+        let wide = pass == 0u64
+        let iid = if wide { IID_IEXTRACT_ICON_W } else { IID_IEXTRACT_ICON_A }
+        let pbuf = s32c_alloc_bytes_u(bytes)
+        let pcopy = s32c_alloc_u(8u64)
+        let piid = s32c_alloc_guid_u(iid)
+        let pout = s32c_alloc_u(8u64)
+        if pbuf == 0u64 || pcopy == 0u64 || piid == 0u64 || pout == 0u64 {
+            s32c_free_u(pbuf)
+            s32c_free_u(pcopy)
+            s32c_free_u(piid)
+            s32c_free_u(pout)
+            return .Err(E_OUTOFMEMORY)
+        }
+        let _ = wr_u64(pcopy, pbuf)
+        let res = s32c_com_call_slot6_u(folder_va, 10u64, 0u64, 1u64, pcopy, piid, 0u64, pout)
+        let raw = rd_u64(pout) ?? 0u64
+        s32c_free_u(pbuf)
+        s32c_free_u(pcopy)
+        s32c_free_u(piid)
+        s32c_free_u(pout)
+        let .Some(rv) = res else { return .Err(E_FAIL) }
+        let hr = low_u32(rv).cast_signed()
+        if hr == E_NOINTERFACE && wide { continue }
+        if hr < 0i32 { return .Err(hr) }
+        if raw == 0u64 || s32c_com_read_method_u(raw, 2u64).is_none() { return .Err(E_NOINTERFACE) }
+        if s32c_com_read_method_u(raw, 3u64).is_none() {
+            s32c_com_release_u(raw)
+            return .Err(E_NOINTERFACE)
+        }
+        return .Ok(ItemIconReq { pidl: move bytes, extractor: raw, wide, shortcut })
+    }
+    .Err(E_NOINTERFACE)
+}
+
+priv fn s32c_hloc_get_u(obj_va: u64, wide: bool, request: u32) -> Result<Option<HandlerLoc>, i32> needs {
+    port_guest_mem.GuestMemSys, Shell32CHost, Shell32CStateLease
+} {
+    if s32c_com_read_method_u(obj_va, 3u64).is_none() { return .Err(E_NOINTERFACE) }
+    let pbuf = s32c_alloc_u(MAX_PATH_CHARS * 2u64)
+    let pidx = s32c_alloc_u(4u64)
+    let pflg = s32c_alloc_u(4u64)
+    if pbuf == 0u64 || pidx == 0u64 || pflg == 0u64 {
+        s32c_free_u(pbuf)
+        s32c_free_u(pidx)
+        s32c_free_u(pflg)
+        return .Err(E_OUTOFMEMORY)
+    }
+    let res = s32c_com_call_slot6_u(obj_va, 3u64, request.to_u64(), pbuf, MAX_PATH_CHARS, pidx, pflg, 0u64)
+    let index = rd_i32(pidx) ?? 0i32
+    let flags = rd_u32(pflg) ?? 0u32
+    let raw: Vec<u16> = Vec.with_capacity(MAX_PATH_CHARS)
+    for i in 0u64..MAX_PATH_CHARS { raw.push(rd_u16(pbuf + i * 2u64) ?? 0u16) }
+    let name_opt: Option<str> = if (flags & GIL_NOTFILENAME) == 0u32 {
+        read_icon_path(pbuf, wide, MAX_PATH_CHARS)
+    } else { .Some("") }
+    s32c_free_u(pbuf)
+    s32c_free_u(pidx)
+    s32c_free_u(pflg)
+    let .Some(rv) = res else { return .Err(E_FAIL) }
+    let hr = low_u32(rv).cast_signed()
+    if hr == S_FALSE { return .Ok(.None) }
+    if hr != S_OK { return .Err(if hr < 0i32 { hr } else { E_FAIL }) }
+    let .Some(name) = name_opt else { return .Err(E_FAIL) }
+    if (flags & GIL_NOTFILENAME) == 0u32 && name.is_empty() { return .Err(E_FAIL) }
+    .Ok(.Some(HandlerLoc { raw: move raw, wide, name: move name, index, flags }))
+}
+
+priv fn s32c_hloc_draw_u(
+    handles: [u64; 5], loc: HandlerLoc, extractor: u64, shortcut: bool, epoch: u64,
+) -> Result<Option<[u64; 5]>, i32> needs {
+    port_guest_mem.GuestMemSys, Shell32CHost, Shell32CStateLease
+} {
+    let .Some(sizes) = images_dimensions(handles) else { return .Err(E_FAIL) }
+    let icons: [u64; 5] = [0u64; 5]
+    let opaque = (loc.flags & GIL_NOTFILENAME) != 0u32
+    let style = icon_style_from_gil(loc.flags)
+    for i in 0u64..ICON_LIST_COUNT {
+        let w = sizes[i].0
+        let h = sizes[i].1
+        let dup: Option<u64> = .None
+        for p in 0u64..i {
+            if sizes[p].0 == w && sizes[p].1 == h {
+                dup = .Some(p)
+                break
+            }
+        }
+        if dup is .Some(p) {
+            let c = Shell32CHost.copy_icon(icons[p])
+            if c == 0u64 { destroy_icon_array(icons); return .Err(E_OUTOFMEMORY) }
+            icons[i] = c
+            continue
+        }
+        if s32c_images_epoch_u() != epoch { destroy_icon_array(icons); return .Err(E_FAIL) }
+        if s32c_com_read_method_u(extractor, 4u64).is_none() { destroy_icon_array(icons); return .Err(E_NOINTERFACE) }
+        let ptok = s32c_alloc_u(MAX_PATH_CHARS * 2u64)
+        let ph = s32c_alloc_u(8u64)
+        if ptok == 0u64 || ph == 0u64 {
+            s32c_free_u(ptok)
+            s32c_free_u(ph)
+            destroy_icon_array(icons)
+            return .Err(E_OUTOFMEMORY)
+        }
+        for k in 0u64..min64(loc.raw.len(), MAX_PATH_CHARS) {
+            let _ = wr_u16(ptok + k * 2u64, loc.raw[k])
+        }
+        let res = s32c_com_call_slot6_u(
+            extractor, 4u64, ptok, loc.index.cast_unsigned().to_u64(), ph, 0u64, w.cast_unsigned().to_u64(), 0u64,
+        )
+        let handle = rd_u64(ph) ?? 0u64
+        s32c_free_u(ptok)
+        s32c_free_u(ph)
+        let .Some(rv) = res else { destroy_icon_array(icons); return .Err(E_FAIL) }
+        let hr = low_u32(rv).cast_signed()
+        if hr == S_FALSE && !opaque && i == 0u64 { destroy_icon_array(icons); return .Ok(.None) }
+        if hr != S_OK { destroy_icon_array(icons); return .Err(if hr < 0i32 { hr } else { E_FAIL }) }
+        let .Some(dims) = Shell32CHost.icon_dimensions(handle, true) else {
+            destroy_icon_array(icons)
+            return .Err(E_FAIL)
+        }
+        let img = handle
+        if dims.0 != w.cast_unsigned() || dims.1 != h.cast_unsigned() {
+            let r = Shell32CHost.copy_icon_resized(img, w, h)
+            Shell32CHost.destroy_icon(img)
+            img = r
+        }
+        let fx = if shortcut { SHGFI_LINKOVERLAY } else { 0u32 }
+        if img == 0u64 || !decorate_icon(mut img, style, fx) {
+            if img != 0u64 { Shell32CHost.destroy_icon(img) }
+            destroy_icon_array(icons)
+            return .Err(E_FAIL)
+        }
+        icons[i] = img
+    }
+    .Ok(.Some(icons))
+}
+
+priv fn s32c_handlers_item_index_u(
+    pidl: [u8], extractor: u64, wide: bool, item_shortcut: bool, request_in: u32,
+) -> Result<i32, i32> needs {
+    port_guest_mem.GuestMemSys, Shell32CHost, Shell32CStateLease
+} {
+    let shortcut = item_shortcut || (request_in & GIL_FORSHORTCUT) != 0u32
+    let request = request_in | (if shortcut { GIL_FORSHORTCUT } else { 0u32 })
+    let epoch = s32c_images_epoch_u()
+    let loc_opt = match s32c_hloc_get_u(extractor, wide, request) {
+        .Ok(v) => move v
+        .Err(hr) => return .Err(hr)
+    }
+    let .Some(handles) = s32c_ensure_system_images_u() else { return .Err(E_OUTOFMEMORY) }
+    let .Some(loc) = loc_opt else {
+        let .Some(st) = Shell32CStateLease.take() else { return .Err(E_FAIL) }
+        let r = images_resolve_file(mut st, SHELL_DLL_PATH, 0i32, icon_style_plain(), shortcut)
+        Shell32CStateLease.put(move st)
+        return match r { .Some(pos) => .Ok(pos), .None => .Err(E_FAIL) }
+    }
+    if hloc_check_indexable(loc.flags) is .Err(hr) { return .Err(hr) }
+    let opaque = (loc.flags & GIL_NOTFILENAME) != 0u32
+    let style = icon_style_from_gil(loc.flags)
+    if !opaque {
+        let .Some(st) = Shell32CStateLease.take() else { return .Err(E_FAIL) }
+        let r: Result<i32, i32> = if item_shortcut || (loc.flags & GIL_PERINSTANCE) != 0u32 {
+            match links_resolve(mut st, handles, loc.name, loc.index, style, shortcut) {
+                .Some((pos, _)) => .Ok(pos)
+                .None => .Err(E_FAIL)
+            }
+        } else {
+            match images_resolve_file(mut st, loc.name, loc.index, style, shortcut) {
+                .Some(pos) => .Ok(pos)
+                .None => .Err(E_FAIL)
+            }
+        }
+        Shell32CStateLease.put(move st)
+        return r
+    }
+    let key = hloc_entry(loc, .Item(clone_bytes(pidl)), shortcut)
+    if s32c_images_epoch_u() != epoch { return .Err(E_FAIL) }
+    let existing: Option<i32> = if Shell32CStateLease.take() is .Some(st) {
+        let f = if images_find_entry(st, key) is .Some((pos, _)) { .Some(pos.to_i32()) } else { .None }
+        Shell32CStateLease.put(move st)
+        f
+    } else { return .Err(E_FAIL) }
+    if existing is .Some(pos) { return .Ok(pos) }
+    let icons = match s32c_hloc_draw_u(handles, loc, extractor, shortcut, epoch) {
+        .Ok(.Some(ic)) => ic
+        .Ok(.None) => return .Err(E_FAIL)
+        .Err(hr) => return .Err(hr)
+    }
+    let .Some(st2) = Shell32CStateLease.take() else {
+        destroy_icon_array(icons)
+        return .Err(E_FAIL)
+    }
+    let idx_opt: Option<i32> = if images_epoch(st2) == epoch {
+        images_append(mut st2, image_entry_clone(key), icons, .None)
+    } else { .None }
+    Shell32CStateLease.put(move st2)
+    destroy_icon_array(icons)
+    match idx_opt { .Some(pos) => .Ok(pos), .None => .Err(E_FAIL) }
+}
+
+priv fn s32c_item_icon_indices_u(
+    pidl: [u8], extractor: u64, wide: bool, shortcut: bool, flags: u32, separate: bool,
+) -> Result<(i32, i32), i32> needs {
+    port_guest_mem.GuestMemSys, Shell32CHost, Shell32CStateLease
+} {
+    if separate {
+        let normal = match s32c_handlers_item_index_u(pidl, extractor, wide, shortcut, flags & (GIL_OPENICON ^ 0xFFFF_FFFFu32)) {
+            .Ok(v) => v
+            .Err(hr) => return .Err(hr)
+        }
+        let open = match s32c_handlers_item_index_u(pidl, extractor, wide, shortcut, flags | GIL_OPENICON) {
+            .Ok(v) => v
+            .Err(hr) => return .Err(hr)
+        }
+        .Ok((normal, open))
+    } else {
+        match s32c_handlers_item_index_u(pidl, extractor, wide, shortcut, flags) {
+            .Ok(v) => .Ok((v, -1i32))
+            .Err(hr) => .Err(hr)
+        }
+    }
+}
+
+priv fn s32c_map_pidl_u(folder_va: u64, pidl_va: u64, large_va: u64) -> i32 needs {
+    port_guest_mem.GuestMemSys, Shell32CHost, Shell32CStateLease
+} {
+    if !optional_icon_out(large_va, 4u64) { return -1i32 }
+    let idx = match s32c_item_icon_request_u(folder_va, pidl_va) {
+        .Ok(req) => {
+            let r = s32c_handlers_item_index_u(req.pidl, req.extractor, req.wide, req.shortcut, 0u32)
+            s32c_com_release_u(req.extractor)
+            r.ok() ?? -1i32
+        }
+        .Err(_) => -1i32
+    }
+    if large_va != 0u64 && icon_accessible(large_va, 1u64, 4u64, true) {
+        let _ = wr_i32(large_va, idx)
+    }
+    idx
+}
+
+priv fn s32c_task_release_u(this: u64) -> u32 needs {
+    port_guest_mem.GuestMemSys, Shell32CHost, Shell32CStateLease
+} {
+    let .Some(st) = Shell32CStateLease.take() else { return 0u32 }
+    let .Some(t) = st.icon_tasks.remove(this) else {
+        Shell32CStateLease.put(move st)
+        return 0u32
+    }
+    if t.refs <= 1u32 {
+        let ext = t.extractor
+        internal_free(mut st, this)
+        Shell32CStateLease.put(move st)
+        s32c_com_release_u(ext)
+        return 0u32
+    }
+    t.refs -= 1u32
+    let r = t.refs
+    st.icon_tasks.insert(this, move t)
+    Shell32CStateLease.put(move st)
+    r
+}
+
+priv fn s32c_task_execute_u(this: u64, resume: bool) -> i32 needs {
+    port_guest_mem.GuestMemSys, Shell32CHost, Shell32CStateLease
+} {
+    if this == 0u64 { return E_POINTER }
+    let tid = Shell32CHost.current_tid()
+    let .Some(st) = Shell32CStateLease.take() else { return E_POINTER }
+    if !st.icon_tasks.contains(this) {
+        Shell32CStateLease.put(move st)
+        return E_POINTER
+    }
+    let _ = task_add_ref(mut st, this)
+    let .Some(t) = st.icon_tasks.remove(this) else {
+        Shell32CStateLease.put(move st)
+        return E_POINTER
+    }
+    if resume && t.phase != TASK_SUSPENDED {
+        st.icon_tasks.insert(this, move t)
+        Shell32CStateLease.put(move st)
+        let _ = s32c_task_release_u(this)
+        return E_FAIL
+    }
+    if t.phase == TASK_FINISHED {
+        st.icon_tasks.insert(this, move t)
+        Shell32CStateLease.put(move st)
+        let _ = s32c_task_release_u(this)
+        return S_OK
+    }
+    if t.phase == TASK_SUSPENDED && !resume {
+        st.icon_tasks.insert(this, move t)
+        Shell32CStateLease.put(move st)
+        let _ = s32c_task_release_u(this)
+        return E_PENDING
+    }
+    if t.worker_tid.is_some() {
+        let hr = if resume { t.phase = TASK_RUNNING; S_OK } else { E_PENDING }
+        st.icon_tasks.insert(this, move t)
+        Shell32CStateLease.put(move st)
+        let _ = s32c_task_release_u(this)
+        return hr
+    }
+    t.worker_tid = .Some(tid)
+    t.phase = TASK_RUNNING
+    let pidl = clone_bytes(t.pidl)
+    let ext = t.extractor
+    let wide = t.wide
+    let shortcut = t.shortcut
+    let flags = t.flags & (GIL_ASYNC ^ 0xFFFF_FFFFu32)
+    let separate = t.separate
+    let cb = t.callback
+    let data = t.data
+    let hint = t.hint
+    st.icon_tasks.insert(this, move t)
+    Shell32CStateLease.put(move st)
+
+    let (normal, open) = s32c_item_icon_indices_u(pidl, ext, wide, shortcut, flags, separate).ok()
+        ?? (-1i32, -1i32)
+
+    let should_notify = false
+    if Shell32CStateLease.take() is .Some(st2) {
+        if st2.icon_tasks.remove(this) is .Some(t2) {
+            if t2.phase == TASK_RUNNING {
+                t2.notifying = true
+                should_notify = true
+            }
+            st2.icon_tasks.insert(this, move t2)
+        }
+        Shell32CStateLease.put(move st2)
+    }
+    if should_notify {
+        if is_fn_callable(cb) {
+            let pva = s32c_alloc_bytes_u(pidl)
+            if pva != 0u64 {
+                let _ = s32c_invoke_fn7_u(
+                    cb, pva, data, hint,
+                    normal.cast_unsigned().to_u64(), open.cast_unsigned().to_u64(), 0u64, 0u64,
+                )
+                s32c_free_u(pva)
+            }
+        }
+        if Shell32CStateLease.take() is .Some(st3) {
+            if st3.icon_tasks.remove(this) is .Some(t3) {
+                t3.notifying = false
+                st3.icon_tasks.insert(this, move t3)
+            }
+            Shell32CStateLease.put(move st3)
+        }
+    }
+    let hr = S_OK
+    if Shell32CStateLease.take() is .Some(st4) {
+        if st4.icon_tasks.remove(this) is .Some(t4) {
+            t4.worker_tid = .None
+            if t4.phase == TASK_SUSPENDED { hr = E_PENDING } else { t4.phase = TASK_FINISHED }
+            st4.icon_tasks.insert(this, move t4)
+        }
+        Shell32CStateLease.put(move st4)
+    }
+    let _ = s32c_task_release_u(this)
+    hr
+}
+
+priv fn s32c_map_idlist_async_u(
+    scheduler_va: u64, folder_va: u64, pidl_va: u64, flags: u32,
+    callback: u64, data: u64, hint: u64, index_va: u64, selected_va: u64,
+) -> i32 needs { port_guest_mem.GuestMemSys, Shell32CHost, Shell32CStateLease } {
+    if !icon_accessible(index_va, 1u64, 4u64, true) || !optional_icon_out(selected_va, 4u64) {
+        return E_POINTER
+    }
+    let allowed = GIL_OPENICON | GIL_FORSHELL | GIL_ASYNC | GIL_DEFAULTICON | GIL_FORSHORTCUT
+    if (flags & (allowed ^ 0xFFFF_FFFFu32)) != 0u32 || ranges_overlap(index_va, 4u64, selected_va, 4u64) {
+        return E_INVALIDARG
+    }
+    let req = match s32c_item_icon_request_u(folder_va, pidl_va) {
+        .Ok(r) => move r
+        .Err(hr) => return hr
+    }
+    let separate = selected_va != 0u64
+    let res = s32c_item_icon_indices_u(req.pidl, req.extractor, req.wide, req.shortcut, flags, separate)
+    let status = S_OK
+    let normal: i32 = 0i32
+    let open: i32 = 0i32
+    match res {
+        .Ok((n, o)) => {
+            s32c_com_release_u(req.extractor)
+            normal = n
+            open = o
+        }
+        .Err(hr) if hr == E_PENDING && (flags & GIL_ASYNC) != 0u32 => {
+            if !is_fn_callable(callback) || s32c_com_read_method_u(scheduler_va, 3u64).is_none() {
+                s32c_com_release_u(req.extractor)
+                return E_INVALIDARG
+            }
+            let tmp_flags = (flags | GIL_DEFAULTICON) & (GIL_ASYNC ^ 0xFFFF_FFFFu32)
+            match s32c_item_icon_indices_u(req.pidl, req.extractor, req.wide, req.shortcut, tmp_flags, separate) {
+                .Ok((n, o)) => { normal = n; open = o }
+                .Err(_) => {
+                    if s32c_ensure_system_images_u().is_none() {
+                        s32c_com_release_u(req.extractor)
+                        return E_OUTOFMEMORY
+                    }
+                    normal = 0i32
+                    open = 0i32
+                }
+            }
+            let .Some(st) = Shell32CStateLease.take() else {
+                s32c_com_release_u(req.extractor)
+                return E_OUTOFMEMORY
+            }
+            if !ensure_vtables(mut st) {
+                Shell32CStateLease.put(move st)
+                s32c_com_release_u(req.extractor)
+                return E_OUTOFMEMORY
+            }
+            let task_va = internal_alloc(mut st, 8u64)
+            let gz_va = alloc_scratch_guid(mut st, GUID_ZERO)
+            if task_va == 0u64 || gz_va == 0u64 {
+                internal_free(mut st, task_va)
+                internal_free(mut st, gz_va)
+                Shell32CStateLease.put(move st)
+                s32c_com_release_u(req.extractor)
+                return E_OUTOFMEMORY
+            }
+            let _ = wr_u64(task_va, st.vtables.runnable_task)
+            st.icon_tasks.insert(
+                task_va,
+                IconTaskObj {
+                    refs: 1u32, pidl: move req.pidl, extractor: req.extractor, wide: req.wide,
+                    shortcut: req.shortcut, flags, separate, callback, data, hint,
+                    phase: TASK_IDLE, worker_tid: .None, notifying: false,
+                },
+            )
+            Shell32CStateLease.put(move st)
+            let add_res = s32c_com_call_slot6_u(
+                scheduler_va, 3u64, task_va, gz_va, std.u64.MAX, 0x1000_0000u64, 0u64, 0u64,
+            )
+            s32c_free_u(gz_va)
+            let completed = if Shell32CStateLease.take() is .Some(st2) {
+                let c = if st2.icon_tasks.get_view(task_va) is .Some(tv) { tv.phase == TASK_FINISHED } else { false }
+                Shell32CStateLease.put(move st2)
+                c
+            } else { false }
+            let refs = s32c_task_release_u(task_va)
+            let st_hr = match add_res { .Some(v) => low_u32(v).cast_signed(), .None => E_FAIL }
+            if st_hr < 0i32 && st_hr != E_PENDING { return st_hr }
+            if st_hr != S_OK || (refs == 0u32 && !completed) { return E_FAIL }
+            status = E_PENDING
+        }
+        .Err(hr) => {
+            s32c_com_release_u(req.extractor)
+            return if hr == E_PENDING { E_FAIL } else { hr }
+        }
+    }
+    if !icon_accessible(index_va, 1u64, 4u64, true) || !optional_icon_out(selected_va, 4u64) {
+        return E_POINTER
+    }
+    let _ = wr_i32(index_va, normal)
+    if separate { let _ = wr_i32(selected_va, open) }
+    status
+}

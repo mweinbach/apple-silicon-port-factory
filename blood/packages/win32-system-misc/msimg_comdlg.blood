@@ -502,7 +502,21 @@ pub fn v_set_ddrawflag() -> i32 needs { port_guest_mem.GuestMemSys } {
 pub const CDERR_OK: u32 = 0x0000u32
 pub const CDERR_STRUCTSIZE: u32 = 0x0001u32
 pub const CDERR_INITIALIZATION: u32 = 0x0002u32
+pub const CDERR_NOHOOK: u32 = 0x000Bu32
+pub const PDERR_RETDEFFAILURE: u32 = 0x1003u32
+pub const FNERR_INVALIDFILENAME: u32 = 0x3002u32
 pub const CDERR_DIALOGFAILURE: u32 = 0xFFFFu32
+
+pub const PD_RETURNDEFAULT: u32 = 0x0400u32
+pub const PD_ENABLEPRINTHOOK: u32 = 0x1000u32
+pub const PD_ENABLESETUPHOOK: u32 = 0x2000u32
+pub const PSD_RETURNDEFAULT: u32 = 0x0400u32
+pub const PSD_ENABLEPAGESETUPHOOK: u32 = 0x2000u32
+pub const PSD_ENABLEPAGEPAINTHOOK: u32 = 0x0004_0000u32
+pub const OFN_ENABLEHOOK: u32 = 0x0020u32
+pub const OFN_EXPLORER: u32 = 0x0008_0000u32
+priv const OFN_SUPPORTED_FLAGS: u32 = 0x023B_BC3Fu32
+priv const OFN_PATH_LIMIT: u64 = 32_768u64
 
 pub const PD_RESULT_CANCEL: u32 = 0u32
 
@@ -542,25 +556,223 @@ priv fn cancel_bool_dialog(
     WIN32_FALSE
 }
 
+priv fn ranges_overlap(a: u64, alen: u64, b: u64, blen: u64) -> bool {
+    if alen == 0u64 || blen == 0u64 { return false }
+    let .Ok(aend) = (try port_bytes.checked_add_u64(a, alen)) else { return true }
+    let .Ok(bend) = (try port_bytes.checked_add_u64(b, blen)) else { return true }
+    a < bend && b < aend
+}
+
+priv fn read_ofn_text(va: u64, wide: bool, limit: u64) -> Option<(str, u64)> needs {
+    port_guest_mem.GuestMemSys
+} {
+    if va == 0u64 || limit == 0u64 { return .None }
+    let lim = if limit < OFN_PATH_LIMIT { limit } else { OFN_PATH_LIMIT }
+    if wide {
+        let raw = std.bytes.Bytes.new()
+        let n: u64 = 0u64
+        while n < lim {
+            let .Ok(addr) = (try port_bytes.checked_add_u64(va, n * 2u64)) else { return .None }
+            let .Some(u) = guest_read_u16(addr) else { return .None }
+            if u == 0u16 {
+                let .Ok(s) = (try win32_rt_base.utf16le_to_utf8(raw.view_of())) else { return .None }
+                return .Some((move s, n + 1u64))
+            }
+            raw.push_u16_le(u)
+            n += 1u64
+        }
+        .None
+    } else {
+        let raw: Vec<u8> = []
+        let n: u64 = 0u64
+        while n < lim {
+            let .Ok(addr) = (try port_bytes.checked_add_u64(va, n)) else { return .None }
+            let .Ok(b) = (try port_guest_mem.rd_u8(addr)) else { return .None }
+            if b == 0u8 {
+                let .Ok(s) = (try std.text.from_utf8(raw)) else { return .None }
+                return .Some((move s, n + 1u64))
+            }
+            raw.push(b)
+            n += 1u64
+        }
+        .None
+    }
+}
+
+priv fn valid_ofn_component(s: str) -> bool {
+    if s.is_empty() || s == "." || s == ".." { return false }
+    for i in 0u64..s.len() {
+        let b = s.byte(i)
+        if b < 0x20u8 || b == '\\' || b == '/' || b == ':' || b == '*' || b == '?' || b == '"' || b == '<' || b == '>' || b == '|' {
+            return false
+        }
+    }
+    true
+}
+
+priv fn validate_ofn_filters(va: u64, wide: bool) -> bool needs { port_guest_mem.GuestMemSys } {
+    if va == 0u64 { return true }
+    let width: u64 = if wide { 2u64 } else { 1u64 }
+    let used: u64 = 0u64
+    while used < OFN_PATH_LIMIT {
+        let .Ok(la) = (try port_bytes.checked_add_u64(va, used * width)) else { return false }
+        let .Some((label, lc)) = read_ofn_text(la, wide, OFN_PATH_LIMIT - used) else { return false }
+        used += lc
+        if label.is_empty() { return true }
+        let .Ok(pa) = (try port_bytes.checked_add_u64(va, used * width)) else { return false }
+        let .Some((pats, pc)) = read_ofn_text(pa, wide, OFN_PATH_LIMIT - used) else { return false }
+        used += pc
+        if pats.is_empty() { return false }
+        let parts = pats.split(";")
+        for i in 0u64..parts.len() {
+            let p = parts[i]
+            if win32_rt_base.utf16_code_unit_len(p) > 256u64 { return false }
+            for j in 0u64..p.len() {
+                let b = p.byte(j)
+                if b == '\\' || b == '/' || b == ':' { return false }
+            }
+        }
+    }
+    false
+}
+
+priv fn validate_open_save_file_name(
+    mut state: SystemMiscState,
+    lpofn_va: u64,
+    wide: bool,
+) -> i32 needs { port_guest_mem.GuestMemSys } {
+    if lpofn_va == 0u64 {
+        state.commdlg_err = CDERR_DIALOGFAILURE
+        return WIN32_FALSE
+    }
+    let .Some(sz) = guest_read_u32(lpofn_va) else {
+        state.commdlg_err = CDERR_INITIALIZATION
+        return WIN32_FALSE
+    }
+    if sz != OPENFILENAME_SIZE_X64 && sz != OPENFILENAME_SIZE_V400_X64 {
+        state.commdlg_err = CDERR_STRUCTSIZE
+        return WIN32_FALSE
+    }
+    let sz64 = sz.to_u64()
+    let .Some(filter_va) = guest_read_u64(lpofn_va + 24u64) else { state.commdlg_err = CDERR_INITIALIZATION; return WIN32_FALSE }
+    let .Some(cust_filter) = guest_read_u64(lpofn_va + 32u64) else { state.commdlg_err = CDERR_INITIALIZATION; return WIN32_FALSE }
+    let .Some(file_va) = guest_read_u64(lpofn_va + 48u64) else { state.commdlg_err = CDERR_INITIALIZATION; return WIN32_FALSE }
+    let .Some(max_file) = guest_read_u32(lpofn_va + 56u64) else { state.commdlg_err = CDERR_INITIALIZATION; return WIN32_FALSE }
+    let .Some(title_va) = guest_read_u64(lpofn_va + 64u64) else { state.commdlg_err = CDERR_INITIALIZATION; return WIN32_FALSE }
+    let .Some(max_title) = guest_read_u32(lpofn_va + 72u64) else { state.commdlg_err = CDERR_INITIALIZATION; return WIN32_FALSE }
+    let .Some(caption_va) = guest_read_u64(lpofn_va + 88u64) else { state.commdlg_err = CDERR_INITIALIZATION; return WIN32_FALSE }
+    let .Some(flags) = guest_read_u32(lpofn_va + 96u64) else { state.commdlg_err = CDERR_INITIALIZATION; return WIN32_FALSE }
+    let .Some(def_ext_va) = guest_read_u64(lpofn_va + 104u64) else { state.commdlg_err = CDERR_INITIALIZATION; return WIN32_FALSE }
+    let .Some(hook_va) = guest_read_u64(lpofn_va + 120u64) else { state.commdlg_err = CDERR_INITIALIZATION; return WIN32_FALSE }
+    let flags_ex: u32 = if sz == OPENFILENAME_SIZE_X64 {
+        let .Some(fx) = guest_read_u32(lpofn_va + 148u64) else { state.commdlg_err = CDERR_INITIALIZATION; return WIN32_FALSE }
+        fx
+    } else { 0u32 }
+    if (flags & OFN_ENABLEHOOK) != 0u32 && hook_va == 0u64 {
+        state.commdlg_err = CDERR_NOHOOK
+        return WIN32_FALSE
+    }
+    if (flags & (OFN_SUPPORTED_FLAGS ^ 0xFFFF_FFFFu32)) != 0u32
+        || (flags_ex & (1u32 ^ 0xFFFF_FFFFu32)) != 0u32
+        || cust_filter != 0u64
+        || ((flags & OFN_EXPLORER) != 0u32 && (flags & OFN_ENABLEHOOK) != 0u32 && hook_va != 0u64)
+    {
+        state.commdlg_err = CDERR_DIALOGFAILURE
+        return WIN32_FALSE
+    }
+    if file_va == 0u64 || max_file == 0u32 || max_file > 0x7FFF_FFFFu32 {
+        state.commdlg_err = CDERR_INITIALIZATION
+        return WIN32_FALSE
+    }
+    let width: u64 = if wide { 2u64 } else { 1u64 }
+    let .Ok(file_bytes) = (try port_bytes.checked_mul_u64(max_file.to_u64(), width)) else {
+        state.commdlg_err = CDERR_INITIALIZATION
+        return WIN32_FALSE
+    }
+    if !checked_va_span(file_va, file_bytes) || ranges_overlap(lpofn_va, sz64, file_va, file_bytes) {
+        state.commdlg_err = CDERR_INITIALIZATION
+        return WIN32_FALSE
+    }
+    if title_va != 0u64 && max_title != 0u32 {
+        if max_title > 0x7FFF_FFFFu32 {
+            state.commdlg_err = CDERR_INITIALIZATION
+            return WIN32_FALSE
+        }
+        let .Ok(title_bytes) = (try port_bytes.checked_mul_u64(max_title.to_u64(), width)) else {
+            state.commdlg_err = CDERR_INITIALIZATION
+            return WIN32_FALSE
+        }
+        if !checked_va_span(title_va, title_bytes)
+            || ranges_overlap(lpofn_va, sz64, title_va, title_bytes)
+            || ranges_overlap(file_va, file_bytes, title_va, title_bytes)
+        {
+            state.commdlg_err = CDERR_INITIALIZATION
+            return WIN32_FALSE
+        }
+    }
+    if read_ofn_text(file_va, wide, max_file.to_u64()).is_none() {
+        state.commdlg_err = FNERR_INVALIDFILENAME
+        return WIN32_FALSE
+    }
+    if caption_va != 0u64 && read_ofn_text(caption_va, wide, OFN_PATH_LIMIT).is_none() {
+        state.commdlg_err = FNERR_INVALIDFILENAME
+        return WIN32_FALSE
+    }
+    if def_ext_va != 0u64 {
+        let .Some((def_ext, _)) = read_ofn_text(def_ext_va, wide, OFN_PATH_LIMIT) else {
+            state.commdlg_err = FNERR_INVALIDFILENAME
+            return WIN32_FALSE
+        }
+        if !def_ext.is_empty() && !valid_ofn_component(def_ext) {
+            state.commdlg_err = FNERR_INVALIDFILENAME
+            return WIN32_FALSE
+        }
+    }
+    if !validate_ofn_filters(filter_va, wide) {
+        state.commdlg_err = FNERR_INVALIDFILENAME
+        return WIN32_FALSE
+    }
+    state.commdlg_err = CDERR_OK
+    WIN32_FALSE
+}
+
 /// `CommDlgExtendedError() -> DWORD`.
 pub fn comm_dlg_extended_error(state: SystemMiscState) -> u32 {
     state.commdlg_err
 }
 
-/// `GetOpenFileName{A,W}(lpofn) -> BOOL`.
+/// `GetOpenFileName{A,W}(lpofn) -> BOOL` with explicit ANSI/Unicode selection.
+pub fn get_open_file_name_aw(
+    mut state: SystemMiscState,
+    lpofn_va: u64,
+    wide: bool,
+) -> i32 needs { port_guest_mem.GuestMemSys } {
+    validate_open_save_file_name(mut state, lpofn_va, wide)
+}
+
+/// `GetSaveFileName{A,W}(lpofn) -> BOOL` with explicit ANSI/Unicode selection.
+pub fn get_save_file_name_aw(
+    mut state: SystemMiscState,
+    lpofn_va: u64,
+    wide: bool,
+) -> i32 needs { port_guest_mem.GuestMemSys } {
+    validate_open_save_file_name(mut state, lpofn_va, wide)
+}
+
+/// `GetOpenFileNameW(lpofn) -> BOOL`.
 pub fn get_open_file_name(
     mut state: SystemMiscState,
     lpofn_va: u64,
 ) -> i32 needs { port_guest_mem.GuestMemSys } {
-    cancel_bool_dialog(mut state, lpofn_va, OPENFILENAME_SIZE_X64, OPENFILENAME_SIZE_V400_X64)
+    validate_open_save_file_name(mut state, lpofn_va, true)
 }
 
-/// `GetSaveFileName{A,W}(lpofn) -> BOOL`.
+/// `GetSaveFileNameW(lpofn) -> BOOL`.
 pub fn get_save_file_name(
     mut state: SystemMiscState,
     lpofn_va: u64,
 ) -> i32 needs { port_guest_mem.GuestMemSys } {
-    cancel_bool_dialog(mut state, lpofn_va, OPENFILENAME_SIZE_X64, OPENFILENAME_SIZE_V400_X64)
+    validate_open_save_file_name(mut state, lpofn_va, true)
 }
 
 /// `ChooseColor{A,W}(lpcc) -> BOOL`.
@@ -584,12 +796,41 @@ pub fn print_dlg(
     mut state: SystemMiscState,
     lppd_va: u64,
 ) -> i32 needs { port_guest_mem.GuestMemSys } {
-    cancel_bool_dialog(mut state, lppd_va, PRINTDLG_SIZE_X64, 0u32)
+    if lppd_va == 0 {
+        state.commdlg_err = CDERR_INITIALIZATION
+        return WIN32_FALSE
+    }
+    let .Some(sz) = guest_read_u32(lppd_va) else {
+        state.commdlg_err = CDERR_STRUCTSIZE
+        return WIN32_FALSE
+    }
+    if sz != PRINTDLG_SIZE_X64 {
+        state.commdlg_err = CDERR_STRUCTSIZE
+        return WIN32_FALSE
+    }
+    let .Some(mode) = guest_read_u64(lppd_va + 16u64) else { state.commdlg_err = CDERR_INITIALIZATION; return WIN32_FALSE }
+    let .Some(names) = guest_read_u64(lppd_va + 24u64) else { state.commdlg_err = CDERR_INITIALIZATION; return WIN32_FALSE }
+    let .Some(flags) = guest_read_u32(lppd_va + 40u64) else { state.commdlg_err = CDERR_INITIALIZATION; return WIN32_FALSE }
+    let .Some(print_hook) = guest_read_u64(lppd_va + 72u64) else { state.commdlg_err = CDERR_INITIALIZATION; return WIN32_FALSE }
+    let .Some(setup_hook) = guest_read_u64(lppd_va + 80u64) else { state.commdlg_err = CDERR_INITIALIZATION; return WIN32_FALSE }
+    if (flags & PD_RETURNDEFAULT) == 0u32
+        && (((flags & PD_ENABLEPRINTHOOK) != 0u32 && print_hook == 0u64)
+            || ((flags & PD_ENABLESETUPHOOK) != 0u32 && setup_hook == 0u64))
+    {
+        state.commdlg_err = CDERR_NOHOOK
+        return WIN32_FALSE
+    }
+    if (flags & PD_RETURNDEFAULT) != 0u32 && (mode != 0u64 || names != 0u64) {
+        state.commdlg_err = PDERR_RETDEFFAILURE
+        return WIN32_FALSE
+    }
+    state.commdlg_err = CDERR_OK
+    WIN32_FALSE
 }
 
 /// `PrintDlgEx{A,W}(lppdex) -> HRESULT`.
-/// Validates `lStructSize == 136` (sets `commdlg_err = CDERR_STRUCTSIZE` and returns
-/// `E_INVALIDARG` on mismatch); otherwise clears `commdlg_err`, writes
+/// Validates `lStructSize == 136`, `PD_RETURNDEFAULT` non-null `hDevMode`/`hDevNames`
+/// (`PDERR_RETDEFFAILURE` + `E_INVALIDARG`); otherwise clears `commdlg_err`, writes
 /// `dwResultAction = PD_RESULT_CANCEL` (`0`), and returns `S_OK` (`0`).
 pub fn print_dlg_ex(
     mut state: SystemMiscState,
@@ -607,6 +848,13 @@ pub fn print_dlg_ex(
         state.commdlg_err = CDERR_STRUCTSIZE
         return E_INVALIDARG
     }
+    let .Some(mode) = guest_read_u64(lppdex_va + 16u64) else { state.commdlg_err = CDERR_INITIALIZATION; return E_INVALIDARG }
+    let .Some(names) = guest_read_u64(lppdex_va + 24u64) else { state.commdlg_err = CDERR_INITIALIZATION; return E_INVALIDARG }
+    let .Some(flags) = guest_read_u32(lppdex_va + 40u64) else { state.commdlg_err = CDERR_INITIALIZATION; return E_INVALIDARG }
+    if (flags & PD_RETURNDEFAULT) != 0u32 && (mode != 0u64 || names != 0u64) {
+        state.commdlg_err = PDERR_RETDEFFAILURE
+        return E_INVALIDARG
+    }
     if !guest_write_u32(lppdex_va + PRINTDLGEX_OFF_RESULT_ACTION, PD_RESULT_CANCEL) {
         state.commdlg_err = CDERR_INITIALIZATION
         return E_INVALIDARG
@@ -620,7 +868,35 @@ pub fn page_setup_dlg(
     mut state: SystemMiscState,
     lppsd_va: u64,
 ) -> i32 needs { port_guest_mem.GuestMemSys } {
-    cancel_bool_dialog(mut state, lppsd_va, PAGESETUPDLG_SIZE_X64, 0u32)
+    if lppsd_va == 0 {
+        state.commdlg_err = CDERR_INITIALIZATION
+        return WIN32_FALSE
+    }
+    let .Some(sz) = guest_read_u32(lppsd_va) else {
+        state.commdlg_err = CDERR_STRUCTSIZE
+        return WIN32_FALSE
+    }
+    if sz != PAGESETUPDLG_SIZE_X64 {
+        state.commdlg_err = CDERR_STRUCTSIZE
+        return WIN32_FALSE
+    }
+    let .Some(mode) = guest_read_u64(lppsd_va + 16u64) else { state.commdlg_err = CDERR_INITIALIZATION; return WIN32_FALSE }
+    let .Some(names) = guest_read_u64(lppsd_va + 24u64) else { state.commdlg_err = CDERR_INITIALIZATION; return WIN32_FALSE }
+    let .Some(flags) = guest_read_u32(lppsd_va + 32u64) else { state.commdlg_err = CDERR_INITIALIZATION; return WIN32_FALSE }
+    let .Some(setup_hook) = guest_read_u64(lppsd_va + 96u64) else { state.commdlg_err = CDERR_INITIALIZATION; return WIN32_FALSE }
+    let .Some(paint_hook) = guest_read_u64(lppsd_va + 104u64) else { state.commdlg_err = CDERR_INITIALIZATION; return WIN32_FALSE }
+    if ((flags & PSD_ENABLEPAGEPAINTHOOK) != 0u32 && paint_hook == 0u64)
+        || ((flags & PSD_ENABLEPAGESETUPHOOK) != 0u32 && setup_hook == 0u64)
+    {
+        state.commdlg_err = CDERR_NOHOOK
+        return WIN32_FALSE
+    }
+    if (flags & PSD_RETURNDEFAULT) != 0u32 && (mode != 0u64 || names != 0u64) {
+        state.commdlg_err = PDERR_RETDEFFAILURE
+        return WIN32_FALSE
+    }
+    state.commdlg_err = CDERR_OK
+    WIN32_FALSE
 }
 
 priv fn is_invalid_filename_byte(b: u8) -> bool {

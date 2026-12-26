@@ -183,7 +183,7 @@ priv layer WaveShell32BHost(
     }
 
     fn reg_get_value_w(root: u64, subkey: str, name: str, flags: u32) -> win32_shell32_b.HostRegValue {
-        let (st, kind, data) = wb_reg_get_value_w(root, .Some(subkey.clone()), .Some(name.clone()), flags)
+        let (st, kind, data) = wb4c_reg_get_value_w(root, .Some(subkey.clone()), .Some(name.clone()), flags)
         if st == 0u32 { .Ok { kind, data: move data } } else { .Err(st) }
     }
     fn reg_query_raw_w(root: u64, subkey: str, name: str, max_bytes: u32) -> win32_shell32_b.HostRegValue {
@@ -363,7 +363,7 @@ priv layer WaveShell32BHost(
         if da != db || da < 65u8 || da > 90u8 { return .Ok(false) }
         .Ok(wb_get_drive_type_w(wbc_drive_letter_str((da - 65u8).to_u64(), true)) == 3u32)
     }
-    fn next_change_id() -> u32 { wbc_next_change_id() }
+    fn next_change_id() -> u32 { wb4c_next_change_id() }
 
     fn is_window(hwnd: u64) -> bool { wb_is_window(hwnd) }
     fn is_window_visible(hwnd: u64) -> bool { wb_exp1("user32.dll", "IsWindowVisible", hwnd, 0u64) != 0u64 }
@@ -480,16 +480,10 @@ priv layer WaveShell32BHost(
         wb_exp_r0("user32.dll", "CreateIconFromResourceEx", a, 0u64)
     }
     fn private_extract_icons_count_w(path: str) -> u32 {
-        let .Some(sc) = wb_alloc_wstr_z(path) else { return std.u32.MAX }
-        defer wb_scratch_free(sc)
-        let a: [u64; 8] = [sc.va, 0u64, 0u64, 0u64, 0u64, 0u64, 0u64, 0u64]
-        wb_u32(wb_exp_r0("user32.dll", "PrivateExtractIconsW", a, 0xFFFF_FFFFu64))
+        wb4c_private_extract_icons_count_w(path)
     }
     fn private_extract_icons_w(path: str, cx: i32, cy: i32, icons_va: u64, ids_va: u64, count: u32) -> u32 {
-        let .Some(sc) = wb_alloc_wstr_z(path) else { return std.u32.MAX }
-        defer wb_scratch_free(sc)
-        let a: [u64; 8] = [sc.va, 0u64, wb_i32_u64(cx), wb_i32_u64(cy), icons_va, ids_va, count.to_u64(), 0u64]
-        wb_u32(wb_exp_r0("user32.dll", "PrivateExtractIconsW", a, 0xFFFF_FFFFu64))
+        wb4c_private_extract_icons_buf_w(path, cx, cy, icons_va, ids_va, count)
     }
     fn get_system_metrics(index: i32) -> i32 {
         let fb: i32 = if index == 11i32 || index == 12i32 { 32i32 } else if index == 15i32 { 19i32 } else { 0i32 }
@@ -681,16 +675,7 @@ priv layer WaveShell32BHost(
         wb_exp_r0("shell32.dll", "SHGetFileInfoW", a, 0u64)
     }
     fn shell_query_file_sfgao(path: str, attrs: u32, flags: u32) -> Option<u32> {
-        let raw = wb_wbytes_z(path)
-        let sfi_sz: u64 = 696u64
-        let .Some(sc) = wb_scratch_alloc(sfi_sz + raw.len()) else { return .None }
-        defer wb_scratch_free(sc)
-        let _ = wb_stage_bytes(sc.va + sfi_sz, raw.view_of())
-        port_guest_mem.GuestMemSys.wr_u32(sc.va + 12u64, flags)
-        let a: [u64; 5] = [sc.va + sfi_sz, attrs.to_u64(), sc.va, sfi_sz, 0x0800u64 | 0x20000u64 | 0x0010u64]
-        if wb_exp_r0("shell32.dll", "SHGetFileInfoW", a, 0u64) != 0u64 {
-            .Some(port_guest_mem.GuestMemSys.rd_u32(sc.va + 12u64))
-        } else { .None }
+        wb4c_query_file_sfgao(path, attrs, flags)
     }
     fn shell_get_folder_path_w(csidl_and_flags: i32) -> win32_shell32_b.HostStrResult {
         let (_, opt) = wb_sh_get_folder_path_w(csidl_and_flags)
@@ -763,7 +748,7 @@ priv layer WaveShell32BHost(
         wb3a_shell_pidl_extractor(sh, abs_pidl, iid)
     }
     fn shell_invalidate_icon_cache() {
-        let a: [u64; 1] = [1u64]
+        let a: [u64; 1] = [0u64]
         let _ = wb_ord("shell32.dll", 660u16, a)
     }
     fn shell_print_help(owner: u64, line_va: u64, wide: bool, show: u32) -> u32 {

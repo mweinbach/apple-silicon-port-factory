@@ -1,0 +1,51 @@
+// SPDX-License-Identifier: MIT OR Apache-2.0
+// Focused unit tests for `Shell32CStateLease` and `try_dispatch_unlocked`.
+namespace win32_shell32_c
+
+priv fn drop_s32c_lease_box(move m: std.sync.Shared<std.sync.Mutex<Option<Shell32CState>>>) {
+    std.sync.Shared.release_mutex(move m)
+}
+
+priv layer TestShell32CLease(
+    move slot: std.sync.Shared<std.sync.Mutex<Option<Shell32CState>>>,
+): Shell32CStateLease {
+    defer drop_s32c_lease_box(move slot)
+    fn take() -> Option<Shell32CState> {
+        std.sync.Shared.with_mutex(slot) { mut opt => std.mem.take(mut opt) }
+    }
+    fn put(move st: Shell32CState) {
+        std.sync.Shared.with_mutex(slot) { mut opt =>
+            let _ = std.mem.replace(mut opt, .Some(move st))
+        }
+    }
+}
+
+test "shell32_c_lease_dispatch_fallback_busy_and_handled" {
+    provide { port_guest_mem.GuestMemSys, Shell32CHost.Unavailable } {
+        let st = Shell32CState.new()
+        let box = std.sync.Shared.new_mutex(Option<Shell32CState>.Some(move st))
+        let zero = Win64Args.from_host_call(0u64, 0u64, 0u64, 0u64, 0u64)
+        provide { TestShell32CLease(box.share()) } {
+            assert try_dispatch_unlocked(DISPATCH_BASE, zero) is .Fallback
+            assert try_dispatch_unlocked(COM_VTABLE_BASE, zero) is .Fallback
+            let .Some(held) = Shell32CStateLease.take() else { assert false; return }
+            assert try_dispatch_unlocked(DISPATCH_BASE + 52u64 * DISPATCH_STRIDE, zero) is .StateUnavailable
+            assert try_dispatch_unlocked(DISPATCH_BASE + 62u64 * DISPATCH_STRIDE, zero) is .StateUnavailable
+            assert try_dispatch_unlocked(COM_VTABLE_BASE + CB_PROPSHEET_RELAY * DISPATCH_STRIDE, zero) is .StateUnavailable
+            assert try_dispatch_unlocked(COM_VTABLE_BASE + 125u64 * DISPATCH_STRIDE, zero) is .StateUnavailable
+            Shell32CStateLease.put(move held)
+
+            let ids: [u64; 13] = [35u64, 37u64, 41u64, 47u64, 51u64, 52u64, 62u64, 67u64, 69u64, 70u64, 89u64, 92u64, 93u64]
+            for i in 0u64..13u64 {
+                assert try_dispatch_unlocked(DISPATCH_BASE + ids[i] * DISPATCH_STRIDE, zero) is .Handled(_)
+            }
+            assert try_dispatch_unlocked(COM_VTABLE_BASE + 124u64 * DISPATCH_STRIDE, zero) is .Handled(_)
+            assert try_dispatch_unlocked(COM_VTABLE_BASE + 125u64 * DISPATCH_STRIDE, zero) is .Handled(_)
+            assert try_dispatch_unlocked(COM_VTABLE_BASE + 128u64 * DISPATCH_STRIDE, zero) is .Handled(_)
+            assert try_dispatch_unlocked(COM_VTABLE_BASE + CB_PROPSHEET_RELAY * DISPATCH_STRIDE, zero) is .Handled(_)
+        }
+        let rem = std.sync.Shared.with_mutex(box) { mut opt => std.mem.take(mut opt) }
+        drop_s32c_lease_box(move box)
+        if rem is .Some(s) { s.destroy() } else { assert false }
+    }
+}

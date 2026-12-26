@@ -332,7 +332,7 @@ priv layer WaveShell32CHost: win32_shell32_c.Shell32CHost needs {
         if st == 0u32 { .Ok(wb_units_to_str(u.view_of())) } else { .Err(st) }
     }
     fn reg_get_value(root: u64, sub: Option<str>, name: Option<str>, rrf_flags: u32) -> Result<(u32, Vec<u8>), u32> {
-        let (st, vt, data) = wb_reg_get_value_w(root, sub, name, rrf_flags)
+        let (st, vt, data) = wb4c_reg_get_value_w(root, sub, name, rrf_flags)
         if st == 0u32 { .Ok((vt, move data)) } else { .Err(st) }
     }
     fn reg_set_key_value(root: u64, sub: str, name: str, reg_type: u32, data: [u8]) -> u32 {
@@ -570,50 +570,12 @@ priv layer WaveShell32CHost: win32_shell32_c.Shell32CHost needs {
     fn private_extract_icons_w(
         file: str, index: i32, cx: i32, cy: i32, want_icons: bool, want_ids: bool, count: u32, flags: u32,
     ) -> (u32, Vec<u64>, Vec<u32>) {
-        let raw = wb_wbytes_z(file)
-        let cnt = std.num.min(count.to_u64(), 1024u64)
-        let o_ic = wb_align8(raw.len())
-        let o_id = wb_align8(o_ic + if want_icons { cnt * 8u64 } else { 0u64 })
-        let .Some(sc) = wb_scratch_alloc(o_id + if want_ids { cnt * 4u64 } else { 0u64 } + 8u64) else {
-            return (0xFFFF_FFFFu32, [], [])
-        }
-        defer wb_scratch_free(sc)
-        let _ = wb_stage_bytes(sc.va, raw.view_of())
-        let ic_va = if want_icons { sc.va + o_ic } else { 0u64 }
-        let id_va = if want_ids { sc.va + o_id } else { 0u64 }
-        let a: [u64; 8] = [sc.va, wb_i32_u64(index), wb_i32_u64(cx), wb_i32_u64(cy), ic_va, id_va, cnt, flags.to_u64()]
-        let r = wb_u32(wb_exp_r0("user32.dll", "PrivateExtractIconsW", a, 0xFFFF_FFFFu64))
-        if r == 0xFFFF_FFFFu32 || (!want_icons && !want_ids) { return (r, [], []) }
-        let got = std.num.min(r.to_u64(), cnt)
-        let ics: Vec<u64> = []
-        let ids: Vec<u32> = []
-        if want_icons { for i in 0u64..got { ics.push(port_guest_mem.GuestMemSys.rd_u64(ic_va + i * 8u64)) } }
-        if want_ids { for i in 0u64..got { ids.push(port_guest_mem.GuestMemSys.rd_u32(id_va + i * 4u64)) } }
-        (r, move ics, move ids)
+        wb4c_private_extract_icons_w(file, index, cx, cy, want_icons, want_ids, count, flags)
     }
     fn private_extract_icon_ex(
         file: str, index: i32, _wide: bool, want_large: bool, want_small: bool, count: u32,
     ) -> (u32, Vec<u64>, Vec<u64>) {
-        let raw = wb_wbytes_z(file)
-        let cnt = std.num.min(count.to_u64(), 1024u64)
-        let o_lg = wb_align8(raw.len())
-        let o_sm = wb_align8(o_lg + if want_large { cnt * 8u64 } else { 0u64 })
-        let .Some(sc) = wb_scratch_alloc(o_sm + if want_small { cnt * 8u64 } else { 0u64 } + 8u64) else {
-            return (0xFFFF_FFFFu32, [], [])
-        }
-        defer wb_scratch_free(sc)
-        let _ = wb_stage_bytes(sc.va, raw.view_of())
-        let lg_va = if want_large { sc.va + o_lg } else { 0u64 }
-        let sm_va = if want_small { sc.va + o_sm } else { 0u64 }
-        let a: [u64; 5] = [sc.va, wb_i32_u64(index), lg_va, sm_va, cnt]
-        let r = wb_u32(wb_exp_r0("user32.dll", "PrivateExtractIconExW", a, 0xFFFF_FFFFu64))
-        if r == 0xFFFF_FFFFu32 || (!want_large && !want_small) { return (r, [], []) }
-        let got = std.num.min(r.to_u64(), cnt)
-        let lgs: Vec<u64> = []
-        let sms: Vec<u64> = []
-        if want_large { for i in 0u64..got { lgs.push(port_guest_mem.GuestMemSys.rd_u64(lg_va + i * 8u64)) } }
-        if want_small { for i in 0u64..got { sms.push(port_guest_mem.GuestMemSys.rd_u64(sm_va + i * 8u64)) } }
-        (r, move lgs, move sms)
+        wb4c_private_extract_icon_ex(file, index, want_large, want_small, count)
     }
     fn file_icon_from_bytes(name: str, bytes: [u8], index: i32, w: i32, h: i32) -> u64 {
         wb3a_file_icon_from_bytes(name, bytes, index, w, h)
@@ -633,11 +595,8 @@ priv layer WaveShell32CHost: win32_shell32_c.Shell32CHost needs {
         let a: [u64; 7] = [0u64, wb_i32_u64(w), wb_i32_u64(h), 1u64, 32u64, sc.va, sc.va + o1]
         wb_exp_r0("user32.dll", "CreateIcon", a, 0u64)
     }
-    fn copy_icon(h: u64) -> u64 { wb_exp1("user32.dll", "CopyIcon", h, 0u64) }
-    fn copy_icon_resized(h: u64, w: i32, h2: i32) -> u64 {
-        let a: [u64; 5] = [h, 1u64, wb_i32_u64(w), wb_i32_u64(h2), 0u64]
-        wb_exp_r0("user32.dll", "CopyImage", a, 0u64)
-    }
+    fn copy_icon(h: u64) -> u64 { wb4c_copy_icon(h) }
+    fn copy_icon_resized(h: u64, w: i32, h2: i32) -> u64 { wb4c_copy_icon_resized(h, w, h2) }
     fn destroy_icon(h: u64) { let _ = wb_exp1("user32.dll", "DestroyIcon", h, 0u64) }
     fn icon_dimensions(h: u64, icon_only: bool) -> Option<(u32, u32)> { wbc_icon_dimensions(h, icon_only) }
     fn icon_frame(h: u64) -> Option<win32_shell32_c.HostIconFrame> { wbc_icon_frame(h) }
@@ -708,4 +667,356 @@ priv layer WaveShell32CHost: win32_shell32_c.Shell32CHost needs {
             _ => false
         }
     }
+}
+
+priv fn wb4c_copy_icon(h: u64) -> u64 needs {
+    port_guest_mem.GuestMemSys,
+    port_wave_abi.WaveHostSys,
+} {
+    if h == 0u64 { return 0u64 }
+    let saved = wb_last_err()
+    let direct = wb_exp1("user32.dll", "CopyIcon", h, 0u64)
+    if direct != 0u64 { return direct }
+    let .Some(sc) = wb_scratch_alloc(32u64) else { return 0u64 }
+    defer wb_scratch_free(sc)
+    if wb_exp2("user32.dll", "GetIconInfo", h, sc.va, 0u64) == 0u64 { return 0u64 }
+    let mask = port_guest_mem.GuestMemSys.rd_u64(sc.va + 16u64)
+    let color = port_guest_mem.GuestMemSys.rd_u64(sc.va + 24u64)
+    let dup = wb_exp1("user32.dll", "CreateIconIndirect", sc.va, 0u64)
+    if mask != 0u64 { let _ = wb_fwd1(port_wave_abi.WAVE_OP_GDI32_OBJECT_OP, 1u64, mask, 0u64) }
+    if color != 0u64 { let _ = wb_fwd1(port_wave_abi.WAVE_OP_GDI32_OBJECT_OP, 1u64, color, 0u64) }
+    if dup != 0u64 { wb_set_last_err(saved) }
+    dup
+}
+
+priv fn wb4c_copy_icon_resized(h: u64, w: i32, h2: i32) -> u64 needs {
+    port_guest_mem.GuestMemSys,
+    port_wave_abi.WaveHostSys,
+} {
+    if h == 0u64 { return 0u64 }
+    if w > 0i32 && h2 > 0i32 {
+        if wbc_icon_dimensions(h, false) is .Some((dw, dh)) {
+            if dw == w.cast_unsigned() && dh == h2.cast_unsigned() {
+                return wb4c_copy_icon(h)
+            }
+        }
+    }
+    let a: [u64; 5] = [h, 1u64, wb_i32_u64(w), wb_i32_u64(h2), 0u64]
+    wb_exp_r0("user32.dll", "CopyImage", a, 0u64)
+}
+
+priv fn wb4c_sm_icon(idx: i32, fb: i32) -> i32 needs {
+    port_guest_mem.GuestMemSys,
+    port_wave_abi.WaveHostSys,
+} {
+    let v = wb_i32(wb_fwd1(port_wave_abi.WAVE_OP_USER32_METRICS_SPI, 0u64, wb_i32_u64(idx), wb_i32_u64(fb)))
+    if v > 0i32 && v <= 1024i32 { v } else { fb }
+}
+
+priv fn wb4c_unpack_icon_dims(cx: i32, cy: i32) -> Option<(u64, [i32; 2], [i32; 2])> needs {
+    port_guest_mem.GuestMemSys,
+    port_wave_abi.WaveHostSys,
+} {
+    let pair = (cx.cast_unsigned() >> 16u32) != 0u32 && (cy.cast_unsigned() >> 16u32) != 0u32
+    let per_group = if pair { 2u64 } else { 1u64 }
+    let ws: [i32; 2] = [0i32; 2]
+    let hs: [i32; 2] = [0i32; 2]
+    for s in 0u64..per_group {
+        let sh = (s * 16u64).to_u32()
+        let w = ((cx.cast_unsigned() >> sh) & 0xFFFFu32).cast_signed()
+        let h = ((cy.cast_unsigned() >> sh) & 0xFFFFu32).cast_signed()
+        if w == 0i32 { w = wb4c_sm_icon(11i32, 32i32) }
+        if h == 0i32 { h = wb4c_sm_icon(12i32, 32i32) }
+        if w < 1i32 || w > 1024i32 || h < 1i32 || h > 1024i32 { return .None }
+        ws[s] = w
+        hs[s] = h
+    }
+    .Some((per_group, ws, hs))
+}
+
+priv fn wb4c_pe_decode_group_id(
+    data: [u8], pe: Wb3aPeInfo, grp_off_data: u32, w: i32, h: i32, want_icon: bool,
+) -> (u64, u32) needs {
+    port_guest_mem.GuestMemSys,
+    port_wave_abi.WaveHostSys,
+} {
+    let .Some((goff, gsz)) = wb3a_rsrc_first_leaf(data, pe, grp_off_data) else { return (0u64, 0xFFFF_FFFFu32) }
+    let grp = data[goff..goff + gsz]
+    if grp.len() < 6u64 || grp[0u64] != 0u8 || grp[1u64] != 0u8 || grp[2u64] != 1u8 || grp[3u64] != 0u8 {
+        return (0u64, 0xFFFF_FFFFu32)
+    }
+    let id = wb3a_lookup_icon_id(grp, w, h)
+    if id == 0u16 { return (0u64, 0xFFFF_FFFFu32) }
+    if !want_icon { return (0u64, id.to_u32()) }
+    let .Some((_, ic_od)) = wb3a_rsrc_find_id_entry(data, pe.rsrc_off, WB3A_RT_ICON) else { return (0u64, 0xFFFF_FFFFu32) }
+    if (ic_od & 0x8000_0000u32) == 0u32 { return (0u64, 0xFFFF_FFFFu32) }
+    let ic_dir = pe.rsrc_off + (ic_od & 0x7FFF_FFFFu32).to_u64()
+    let .Some((_, leaf_od)) = wb3a_rsrc_find_id_entry(data, ic_dir, id.to_u32()) else { return (0u64, 0xFFFF_FFFFu32) }
+    let .Some((ioff, isz)) = wb3a_rsrc_first_leaf(data, pe, leaf_od) else { return (0u64, 0xFFFF_FFFFu32) }
+    let hicon = wb3a_create_icon_res(data[ioff..ioff + isz], w, h)
+    if hicon == 0u64 { (0u64, 0xFFFF_FFFFu32) } else { (hicon, id.to_u32()) }
+}
+
+priv fn wb4c_extract_from_bytes(
+    data: [u8], index: i32, cx: i32, cy: i32, want_icons: bool, want_ids: bool, cnt: u64,
+) -> Option<(u32, Vec<u64>, Vec<u32>)> needs {
+    port_guest_mem.GuestMemSys,
+    port_wave_abi.WaveHostSys,
+} {
+    let is_ico = wb3a_is_ico_bytes(data)
+    if is_ico {
+        if !want_icons && !want_ids { return .Some((1u32, [], [])) }
+        let .Some((per_group, ws, hs)) = wb4c_unpack_icon_dims(cx, cy) else { return .Some((0u32, [], [])) }
+        if cnt == 0u64 || (per_group == 2u64 && (cnt & 1u64) != 0u64) { return .Some((0u32, [], [])) }
+        if index != 0i32 && index != -1i32 { return .Some((0u32, [], [])) }
+        let .Some(grp) = wb3a_ico_build_grpdir(data) else { return .Some((0u32, [], [])) }
+        let ics: Vec<u64> = []
+        let ids: Vec<u32> = []
+        let lim = std.num.min(cnt, per_group)
+        for s in 0u64..lim {
+            let id = wb3a_lookup_icon_id(grp.view_of(), ws[s], hs[s])
+            if id == 0u16 { break }
+            if want_icons {
+                let eo = 6u64 + (id - 1u16).to_u64() * 16u64
+                if eo + 16u64 > data.len() { break }
+                let isz = wbc_rd_u32_le(data, eo + 8u64).to_u64()
+                let ioff = wbc_rd_u32_le(data, eo + 12u64).to_u64()
+                if isz == 0u64 || ioff + isz > data.len() { break }
+                let h = wb3a_create_icon_res(data[ioff..ioff + isz], ws[s], hs[s])
+                if h == 0u64 { break }
+                ics.push(h)
+            }
+            if want_ids { ids.push(id.to_u32()) }
+        }
+        let got = if want_icons { ics.len() } else { ids.len() }
+        return .Some((got.to_u32(), move ics, move ids))
+    }
+    let .Some(pe) = wb3a_pe_parse(data) else { return .None }
+    let .Some((_, g_od)) = wb3a_rsrc_find_id_entry(data, pe.rsrc_off, WB3A_RT_GROUP_ICON) else {
+        return .Some((0u32, [], []))
+    }
+    if (g_od & 0x8000_0000u32) == 0u32 { return .Some((0u32, [], [])) }
+    let l2 = pe.rsrc_off + (g_od & 0x7FFF_FFFFu32).to_u64()
+    let .Some((_, tot)) = wb3a_rsrc_dir_counts(data, l2) else { return .Some((0u32, [], [])) }
+    if !want_icons && !want_ids { return .Some((tot.to_u32(), [], [])) }
+    let .Some((per_group, ws, hs)) = wb4c_unpack_icon_dims(cx, cy) else { return .Some((0u32, [], [])) }
+    if cnt == 0u64 || (per_group == 2u64 && (cnt & 1u64) != 0u64) { return .Some((0u32, [], [])) }
+    let start: u64 = if index >= 0i32 {
+        index.cast_unsigned().to_u64()
+    } else {
+        let mag = 0i64 - index.to_i64()
+        if mag < 1i64 || mag > 0xFFFFi64 { return .Some((0u32, [], [])) }
+        let .Some((idx, _)) = wb3a_rsrc_find_id_entry(data, l2, mag.to_u32()) else {
+            return .Some((0u32, [], []))
+        }
+        idx
+    }
+    if start >= tot { return .Some((0u32, [], [])) }
+    let n = std.num.min(cnt, (tot - start) * per_group)
+    let ics: Vec<u64> = []
+    let ids: Vec<u32> = []
+    let done: u64 = 0u64
+    while done < n {
+        let gidx = start + done / per_group
+        let od = wbc_rd_u32_le(data, l2 + 16u64 + gidx * 8u64 + 4u64)
+        let mh: [u64; 2] = [0u64; 2]
+        let mid: [u32; 2] = [0xFFFF_FFFFu32; 2]
+        let ok = true
+        for s in 0u64..per_group {
+            let (h, id) = wb4c_pe_decode_group_id(data, pe, od, ws[s], hs[s], want_icons)
+            if (want_icons && h == 0u64) || (!want_icons && id == 0xFFFF_FFFFu32) {
+                ok = false
+                break
+            }
+            mh[s] = h
+            mid[s] = id
+        }
+        if !ok {
+            for s in 0u64..per_group {
+                if mh[s] != 0u64 { let _ = wb_exp1("user32.dll", "DestroyIcon", mh[s], 0u64) }
+            }
+            break
+        }
+        for s in 0u64..per_group {
+            if want_icons { ics.push(mh[s]) }
+            if want_ids { ids.push(mid[s]) }
+        }
+        done += per_group
+    }
+    .Some((done.to_u32(), move ics, move ids))
+}
+
+priv fn wb4c_private_extract_icons_w(
+    file: str, index: i32, cx: i32, cy: i32, want_icons: bool, want_ids: bool, count: u32, flags: u32,
+) -> (u32, Vec<u64>, Vec<u32>) needs {
+    port_guest_mem.GuestMemSys,
+    port_wave_abi.WaveHostSys,
+} {
+    let cnt = std.num.min(count.to_u64(), 1024u64)
+    let saved = wb_last_err()
+    match wb3a_open_icon_source(file) {
+        .Builtin => {
+            wb_set_last_err(saved)
+            let o_id = wb_align8(if want_icons { cnt * 8u64 } else { 0u64 })
+            let need = o_id + if want_ids { cnt * 4u64 } else { 0u64 } + 8u64
+            let .Some(sc) = wb_scratch_alloc(need) else { return (0xFFFF_FFFFu32, [], []) }
+            defer wb_scratch_free(sc)
+            let ic_va = if want_icons { sc.va } else { 0u64 }
+            let id_va = if want_ids { sc.va + o_id } else { 0u64 }
+            let r: u32 = provide { WaveShell32CHost } {
+                win32_shell32_c.extract_builtin_icons(index, cx, cy, ic_va, id_va, cnt.to_u32(), flags)
+            }
+            if r == 0xFFFF_FFFFu32 || (!want_icons && !want_ids) { return (r, [], []) }
+            let got = std.num.min(r.to_u64(), cnt)
+            let ics: Vec<u64> = []
+            let ids: Vec<u32> = []
+            if want_icons { for i in 0u64..got { ics.push(port_guest_mem.GuestMemSys.rd_u64(ic_va + i * 8u64)) } }
+            if want_ids { for i in 0u64..got { ids.push(port_guest_mem.GuestMemSys.rd_u32(id_va + i * 4u64)) } }
+            return (r, move ics, move ids)
+        }
+        .Bytes(data) => {
+            wb_set_last_err(saved)
+            if wb4c_extract_from_bytes(data.view_of(), index, cx, cy, want_icons, want_ids, cnt) is .Some(res) {
+                return move res
+            }
+        }
+        .Missing => {
+            wb_set_last_err(saved)
+        }
+    }
+    let raw = wb_wbytes_z(file)
+    let o_ic = wb_align8(raw.len())
+    let o_id = wb_align8(o_ic + if want_icons { cnt * 8u64 } else { 0u64 })
+    let .Some(sc) = wb_scratch_alloc(o_id + if want_ids { cnt * 4u64 } else { 0u64 } + 8u64) else {
+        return (0xFFFF_FFFFu32, [], [])
+    }
+    defer wb_scratch_free(sc)
+    let _ = wb_stage_bytes(sc.va, raw.view_of())
+    let ic_va = if want_icons { sc.va + o_ic } else { 0u64 }
+    let id_va = if want_ids { sc.va + o_id } else { 0u64 }
+    let a: [u64; 8] = [sc.va, wb_i32_u64(index), wb_i32_u64(cx), wb_i32_u64(cy), ic_va, id_va, cnt, flags.to_u64()]
+    let r = wb_u32(wb_exp_r0("user32.dll", "PrivateExtractIconsW", a, 0xFFFF_FFFFu64))
+    if r == 0xFFFF_FFFFu32 || (!want_icons && !want_ids) { return (r, [], []) }
+    let got = std.num.min(r.to_u64(), cnt)
+    let ics: Vec<u64> = []
+    let ids: Vec<u32> = []
+    if want_icons { for i in 0u64..got { ics.push(port_guest_mem.GuestMemSys.rd_u64(ic_va + i * 8u64)) } }
+    if want_ids { for i in 0u64..got { ids.push(port_guest_mem.GuestMemSys.rd_u32(id_va + i * 4u64)) } }
+    (r, move ics, move ids)
+}
+
+priv fn wb4c_private_extract_icons_count_w(path: str) -> u32 needs {
+    port_guest_mem.GuestMemSys,
+    port_wave_abi.WaveHostSys,
+} {
+    wb4c_private_extract_icons_w(path, 0i32, 0i32, 0i32, false, false, 0u32, 0u32).0
+}
+
+priv fn wb4c_private_extract_icons_buf_w(
+    path: str, cx: i32, cy: i32, icons_va: u64, ids_va: u64, count: u32,
+) -> u32 needs {
+    port_guest_mem.GuestMemSys,
+    port_wave_abi.WaveHostSys,
+} {
+    let want_ic = icons_va != 0u64
+    let want_id = ids_va != 0u64
+    let (r, ics, ids) = wb4c_private_extract_icons_w(path, 0i32, cx, cy, want_ic, want_id, count, 0u32)
+    if r == 0xFFFF_FFFFu32 || (!want_ic && !want_id) { return r }
+    if want_ic {
+        for i in 0u64..ics.len() { port_guest_mem.GuestMemSys.wr_u64(icons_va + i * 8u64, ics[i]) }
+    }
+    if want_id {
+        for i in 0u64..ids.len() { port_guest_mem.GuestMemSys.wr_u32(ids_va + i * 4u64, ids[i]) }
+    }
+    r
+}
+
+priv fn wb4c_private_extract_icon_ex(
+    file: str, index: i32, want_large: bool, want_small: bool, count: u32,
+) -> (u32, Vec<u64>, Vec<u64>) needs {
+    port_guest_mem.GuestMemSys,
+    port_wave_abi.WaveHostSys,
+} {
+    let cnt = std.num.min(count.to_u64(), 1024u64)
+    let saved = wb_last_err()
+    let handled_src = match wb3a_open_icon_source(file) {
+        .Builtin => true
+        .Bytes(data) => wb3a_is_ico_bytes(data.view_of()) || wb3a_pe_parse(data.view_of()).is_some()
+        .Missing => false
+    }
+    wb_set_last_err(saved)
+    if handled_src {
+        if index == -1i32 {
+            return (wb4c_private_extract_icons_w(file, 0i32, 0i32, 0i32, false, false, 0u32, 0u32).0, [], [])
+        }
+        if cnt == 0u64 || (!want_large && !want_small) { return (0u32, [], []) }
+        let lgs: Vec<u64> = []
+        let sms: Vec<u64> = []
+        let total: u64 = 0u64
+        if want_large {
+            let lw = wb4c_sm_icon(11i32, 32i32)
+            let lh = wb4c_sm_icon(12i32, 32i32)
+            let (_, li, _) = wb4c_private_extract_icons_w(file, index, lw, lh, true, false, cnt.to_u32(), 0u32)
+            total += li.len()
+            lgs = move li
+        }
+        if want_small {
+            let sw = wb4c_sm_icon(49i32, 16i32)
+            let sh = wb4c_sm_icon(50i32, 16i32)
+            let (_, si, _) = wb4c_private_extract_icons_w(file, index, sw, sh, true, false, cnt.to_u32(), 0u32)
+            total += si.len()
+            sms = move si
+        }
+        return (total.to_u32(), move lgs, move sms)
+    }
+    let raw = wb_wbytes_z(file)
+    let o_lg = wb_align8(raw.len())
+    let o_sm = wb_align8(o_lg + if want_large { cnt * 8u64 } else { 0u64 })
+    let .Some(sc) = wb_scratch_alloc(o_sm + if want_small { cnt * 8u64 } else { 0u64 } + 8u64) else {
+        return (0xFFFF_FFFFu32, [], [])
+    }
+    defer wb_scratch_free(sc)
+    let _ = wb_stage_bytes(sc.va, raw.view_of())
+    let lg_va = if want_large { sc.va + o_lg } else { 0u64 }
+    let sm_va = if want_small { sc.va + o_sm } else { 0u64 }
+    let a: [u64; 5] = [sc.va, wb_i32_u64(index), lg_va, sm_va, cnt]
+    let r = wb_u32(wb_exp_r0("user32.dll", "PrivateExtractIconExW", a, 0xFFFF_FFFFu64))
+    if r == 0xFFFF_FFFFu32 || (!want_large && !want_small) { return (r, [], []) }
+    let got = std.num.min(r.to_u64(), cnt)
+    let lgs: Vec<u64> = []
+    let sms: Vec<u64> = []
+    if want_large { for i in 0u64..got { lgs.push(port_guest_mem.GuestMemSys.rd_u64(lg_va + i * 8u64)) } }
+    if want_small { for i in 0u64..got { sms.push(port_guest_mem.GuestMemSys.rd_u64(sm_va + i * 8u64)) } }
+    (r, move lgs, move sms)
+}
+
+priv fn wb4c_reg_get_value_w(
+    root: u64,
+    subkey: Option<str>,
+    name: Option<str>,
+    flags: u32,
+) -> (u32, u32, Vec<u8>) needs {
+    port_guest_mem.GuestMemSys,
+    port_wave_abi.WaveHostSys,
+} {
+    let rt = flags & 0xFFFFu32
+    let need_expand = rt != 0xFFFFu32 && (flags & 0x1000_0000u32) == 0u32 && (rt & 4u32) != 0u32
+    let eff = if need_expand { flags | 0x1000_0000u32 } else { flags }
+    let (st, vt, data) = wb_reg_get_value_w(root, subkey, name, eff)
+    if st == 0u32 && need_expand && vt == 2u32 && !data.is_empty() {
+        let len = if data.len() >= 2u64
+            && data[data.len() - 2u64] == 0u8
+            && data[data.len() - 1u64] == 0u8
+        {
+            data.len() - 2u64
+        } else {
+            data.len()
+        }
+        if (try win32_rt_base.utf16le_to_utf8(data[0u64..len])) is .Ok(raw_s) {
+            if wb_expand_env(raw_s) is .Some(exp) {
+                return (0u32, 1u32, wb_wbytes_z(exp))
+            }
+        }
+    }
+    (st, vt, move data)
 }

@@ -450,24 +450,65 @@ test "comdlg32 struct size validation cancel and get file title" {
         let dlg_va = base + 1
         assert guest_zero(dlg_va, 256)
 
-        // GetOpenFileNameW: bad size -> CDERR_STRUCTSIZE; valid 152 and 136 -> cancel (0).
+        // GetOpenFileNameW: bad size -> CDERR_STRUCTSIZE; missing file -> CDERR_INITIALIZATION;
+        // missing hook -> CDERR_NOHOOK; unterminated/bad defExt/bad filter -> FNERR_INVALIDFILENAME;
+        // valid 152 and 136 -> cancel (0).
+        let file_va = base + 300
+        assert guest_zero(file_va, 64)
         assert guest_write_u32(dlg_va, 76u32)
         assert get_open_file_name(mut st, dlg_va) == WIN32_FALSE
         assert comm_dlg_extended_error(st) == CDERR_STRUCTSIZE
         assert guest_write_u32(dlg_va, OPENFILENAME_SIZE_X64)
         assert get_open_file_name(mut st, dlg_va) == WIN32_FALSE
+        assert comm_dlg_extended_error(st) == CDERR_INITIALIZATION
+        assert guest_write_u32(dlg_va + 96u64, OFN_ENABLEHOOK)
+        assert get_save_file_name_aw(mut st, dlg_va, false) == WIN32_FALSE
+        assert comm_dlg_extended_error(st) == CDERR_NOHOOK
+        assert guest_write_u32(dlg_va + 96u64, 0u32)
+        assert guest_write_u64(dlg_va + 48u64, file_va)
+        assert guest_write_u32(dlg_va + 56u64, 16u32)
+        assert get_open_file_name(mut st, dlg_va) == WIN32_FALSE
         assert comm_dlg_extended_error(st) == CDERR_OK
+        wr_wstr(file_va, "Existing")
+        assert guest_write_u32(dlg_va + 56u64, 1u32)
+        assert get_open_file_name(mut st, dlg_va) == WIN32_FALSE
+        assert comm_dlg_extended_error(st) == FNERR_INVALIDFILENAME
+        assert guest_write_u32(dlg_va + 56u64, 16u32)
+        let ext_va = base + 380
+        wr_wstr(ext_va, "bad/ext")
+        assert guest_write_u64(dlg_va + 104u64, ext_va)
+        assert get_open_file_name(mut st, dlg_va) == WIN32_FALSE
+        assert comm_dlg_extended_error(st) == FNERR_INVALIDFILENAME
+        assert guest_write_u64(dlg_va + 104u64, 0u64)
+        let flt_va = base + 420
+        assert guest_zero(flt_va, 32)
+        wr_wstr(flt_va, "Bad")
+        assert guest_write_u64(dlg_va + 24u64, flt_va)
+        assert get_open_file_name(mut st, dlg_va) == WIN32_FALSE
+        assert comm_dlg_extended_error(st) == FNERR_INVALIDFILENAME
+        assert guest_write_u64(dlg_va + 24u64, 0u64)
         assert guest_write_u32(dlg_va, OPENFILENAME_SIZE_V400_X64)
         assert get_save_file_name(mut st, dlg_va) == WIN32_FALSE
         assert comm_dlg_extended_error(st) == CDERR_OK
 
-        // ChooseColor, ChooseFont, PrintDlg, PageSetupDlg, PrintDlgEx.
+        // ChooseColor, ChooseFont, PrintDlg (incl. PD_RETURNDEFAULT), PageSetupDlg, PrintDlgEx.
+        assert guest_zero(dlg_va, 256)
         assert guest_write_u32(dlg_va, CHOOSECOLOR_SIZE_X64)
         assert choose_color(mut st, dlg_va) == WIN32_FALSE && comm_dlg_extended_error(st) == CDERR_OK
         assert guest_write_u32(dlg_va, CHOOSEFONT_SIZE_X64)
         assert choose_font(mut st, dlg_va) == WIN32_FALSE && comm_dlg_extended_error(st) == CDERR_OK
         assert guest_write_u32(dlg_va, PRINTDLG_SIZE_X64)
+        assert guest_write_u64(dlg_va + 16u64, 1u64)
+        assert guest_write_u32(dlg_va + 40u64, PD_RETURNDEFAULT)
+        assert print_dlg(mut st, dlg_va) == WIN32_FALSE && comm_dlg_extended_error(st) == PDERR_RETDEFFAILURE
+        assert guest_zero(dlg_va, 256)
+        assert guest_write_u32(dlg_va, PRINTDLG_SIZE_X64)
         assert print_dlg(mut st, dlg_va) == WIN32_FALSE && comm_dlg_extended_error(st) == CDERR_OK
+        assert guest_write_u32(dlg_va, PAGESETUPDLG_SIZE_X64)
+        assert guest_write_u64(dlg_va + 24u64, 1u64)
+        assert guest_write_u32(dlg_va + 32u64, PSD_RETURNDEFAULT)
+        assert page_setup_dlg(mut st, dlg_va) == WIN32_FALSE && comm_dlg_extended_error(st) == PDERR_RETDEFFAILURE
+        assert guest_zero(dlg_va, 256)
         assert guest_write_u32(dlg_va, PAGESETUPDLG_SIZE_X64)
         assert page_setup_dlg(mut st, dlg_va) == WIN32_FALSE && comm_dlg_extended_error(st) == CDERR_OK
 

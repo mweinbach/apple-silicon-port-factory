@@ -1,0 +1,747 @@
+// SPDX-License-Identifier: MIT OR Apache-2.0
+// Ownership-transfer lease service and unlocked re-entrant dispatchers for
+// `win32_shell32_c` (slot `0x1B`), releasing `Shell32CState` across guest COM
+// and callback invocations (overlay providers, PIDL/async icon mapping,
+// property-sheet extension arrays, `FileIconInit`, and `SHUpdateImage`).
+namespace win32_shell32_c
+
+/// Ownership-transfer lease over `Shell32CState` (mirrors `Shell32CoreStateLease`).
+pub service Shell32CStateLease {
+    fn take() -> Option<Shell32CState>
+    fn put(move st: Shell32CState)
+}
+
+/// Outcome of `try_dispatch_unlocked`.
+@derive(Copy)
+pub enum Shell32CUnlockedResult {
+    Handled(u64)
+    StateUnavailable
+    Fallback
+}
+
+priv fn s32c_alloc_u(bytes: u64) -> u64 needs {
+    port_guest_mem.GuestMemSys, Shell32CStateLease
+} {
+    let .Some(st) = Shell32CStateLease.take() else { return 0u64 }
+    let p = internal_alloc(mut st, bytes)
+    Shell32CStateLease.put(move st)
+    p
+}
+
+priv fn s32c_free_u(va: u64) needs {
+    port_guest_mem.GuestMemSys, Shell32CStateLease
+} {
+    if va == 0u64 { return }
+    let .Some(st) = Shell32CStateLease.take() else { return }
+    internal_free(mut st, va)
+    Shell32CStateLease.put(move st)
+}
+
+priv fn s32c_alloc_bytes_u(data: [u8]) -> u64 needs {
+    port_guest_mem.GuestMemSys, Shell32CStateLease
+} {
+    let .Some(st) = Shell32CStateLease.take() else { return 0u64 }
+    let p = alloc_scratch_bytes(mut st, data)
+    Shell32CStateLease.put(move st)
+    p
+}
+
+priv fn s32c_alloc_guid_u(g: [u8; 16]) -> u64 needs {
+    port_guest_mem.GuestMemSys, Shell32CStateLease
+} {
+    let .Some(st) = Shell32CStateLease.take() else { return 0u64 }
+    let p = alloc_scratch_guid(mut st, g)
+    Shell32CStateLease.put(move st)
+    p
+}
+
+priv fn s32c_com_read_method_u(obj_va: u64, slot: u64) -> Option<u64> needs {
+    port_guest_mem.GuestMemSys, Shell32CHost, Shell32CStateLease
+} {
+    if obj_va <= 0xFFFFu64 { return .None }
+    let .Some(st) = Shell32CStateLease.take() else { return .None }
+    let is_ours = is_owned_com_iface(st, obj_va)
+    Shell32CStateLease.put(move st)
+    if !is_ours && !accessible(obj_va, 1u64, 8u64, false) { return .None }
+    let .Some(vtbl) = rd_u64(obj_va) else { return .None }
+    if vtbl <= 0xFFFFu64 { return .None }
+    let .Some(need) = checked_mul64(slot + 1u64, 8u64) else { return .None }
+    if !is_ours && !accessible(vtbl, need, 1u64, false) { return .None }
+    let .Some(fn_va) = rd_u64(vtbl + slot * 8u64) else { return .None }
+    if is_com_vtable_va(fn_va) || is_fn_callable(fn_va) { .Some(fn_va) } else { .None }
+}
+
+priv fn s32c_invoke_fn7_u(
+    fn_va: u64,
+    a0: u64,
+    a1: u64,
+    a2: u64,
+    a3: u64,
+    a4: u64,
+    a5: u64,
+    a6: u64,
+) -> Option<u64> needs { port_guest_mem.GuestMemSys, Shell32CHost, Shell32CStateLease } {
+    if is_com_vtable_va(fn_va) {
+        let slot = (fn_va - COM_VTABLE_BASE) / DISPATCH_STRIDE
+        if slot == 124u64 { return .Some(s32c_task_release_u(a0).to_u64()) }
+        if slot == 125u64 { return .Some(i32_to_u64(s32c_task_execute_u(a0, false))) }
+        if slot == 128u64 { return .Some(i32_to_u64(s32c_task_execute_u(a0, true))) }
+        if slot == CB_PROPSHEET_RELAY { return .Some(i32_to_u64(s32c_propsheet_relay_u(a0, a1))) }
+        let .Some(st) = Shell32CStateLease.take() else { return .None }
+        let r = dispatch_com_vtable_direct(mut st, slot, a0, a1, a2, a3, a4, a5, a6)
+        Shell32CStateLease.put(move st)
+        return .Some(r)
+    }
+    Shell32CHost.call_guest(fn_va, a0, a1, a2, a3, a4, a5, a6)
+}
+
+priv fn s32c_com_call_slot_u(
+    obj_va: u64, slot: u64, a1: u64, a2: u64, a3: u64,
+) -> Option<u64> needs { port_guest_mem.GuestMemSys, Shell32CHost, Shell32CStateLease } {
+    let .Some(fn_va) = s32c_com_read_method_u(obj_va, slot) else { return .None }
+    s32c_invoke_fn7_u(fn_va, obj_va, a1, a2, a3, 0u64, 0u64, 0u64)
+}
+
+priv fn s32c_com_call_slot6_u(
+    obj_va: u64, slot: u64, a1: u64, a2: u64, a3: u64, a4: u64, a5: u64, a6: u64,
+) -> Option<u64> needs { port_guest_mem.GuestMemSys, Shell32CHost, Shell32CStateLease } {
+    let .Some(fn_va) = s32c_com_read_method_u(obj_va, slot) else { return .None }
+    s32c_invoke_fn7_u(fn_va, obj_va, a1, a2, a3, a4, a5, a6)
+}
+
+priv fn s32c_com_add_ref_u(obj_va: u64) -> bool needs {
+    port_guest_mem.GuestMemSys, Shell32CHost, Shell32CStateLease
+} {
+    if s32c_com_read_method_u(obj_va, 2u64).is_none() { return false }
+    let .Some(fn_va) = s32c_com_read_method_u(obj_va, 1u64) else { return false }
+    s32c_invoke_fn7_u(fn_va, obj_va, 0u64, 0u64, 0u64, 0u64, 0u64, 0u64).is_some()
+}
+
+priv fn s32c_com_release_u(obj_va: u64) needs {
+    port_guest_mem.GuestMemSys, Shell32CHost, Shell32CStateLease
+} {
+    if obj_va == 0u64 { return }
+    if s32c_com_read_method_u(obj_va, 2u64) is .Some(fn_va) {
+        let _ = s32c_invoke_fn7_u(fn_va, obj_va, 0u64, 0u64, 0u64, 0u64, 0u64, 0u64)
+    }
+}
+
+priv fn s32c_com_qi_u(obj_va: u64, iid: [u8; 16]) -> Result<u64, i32> needs {
+    port_guest_mem.GuestMemSys, Shell32CHost, Shell32CStateLease
+} {
+    let .Some(qi_fn) = s32c_com_read_method_u(obj_va, 0u64) else { return .Err(E_FAIL) }
+    let iid_va = s32c_alloc_guid_u(iid)
+    let out_va = s32c_alloc_u(8u64)
+    if iid_va == 0u64 || out_va == 0u64 {
+        s32c_free_u(iid_va)
+        s32c_free_u(out_va)
+        return .Err(E_OUTOFMEMORY)
+    }
+    let res = s32c_invoke_fn7_u(qi_fn, obj_va, iid_va, out_va, 0u64, 0u64, 0u64, 0u64)
+    let raw = rd_u64(out_va) ?? 0u64
+    s32c_free_u(iid_va)
+    s32c_free_u(out_va)
+    let .Some(ret) = res else { return .Err(E_FAIL) }
+    let hr = low_u32(ret).cast_signed()
+    if hr < 0i32 { return .Err(hr) }
+    if raw == 0u64 || s32c_com_read_method_u(raw, 2u64).is_none() { return .Err(E_NOINTERFACE) }
+    .Ok(raw)
+}
+
+priv fn s32c_images_epoch_u() -> u64 needs { Shell32CStateLease } {
+    let .Some(st) = Shell32CStateLease.take() else { return 0u64 }
+    let ep = images_epoch(st)
+    Shell32CStateLease.put(move st)
+    ep
+}
+
+priv fn s32c_ensure_system_images_u() -> Option<[u64; 5]> needs {
+    Shell32CHost, Shell32CStateLease
+} {
+    let .Some(st) = Shell32CStateLease.take() else { return .None }
+    if st.destroyed {
+        Shell32CStateLease.put(move st)
+        return .None
+    }
+    let need_build = st.images.is_none()
+    Shell32CStateLease.put(move st)
+    if need_build {
+        let .Some(fresh) = build_fresh_images() else { return .None }
+        let .Some(st2) = Shell32CStateLease.take() else {
+            for j in 0u64..ICON_LIST_COUNT { Shell32CHost.imagelist_destroy(fresh.handles[j]) }
+            return .None
+        }
+        if st2.images.is_none() {
+            st2.images = .Some(move fresh)
+        } else {
+            for j in 0u64..ICON_LIST_COUNT { Shell32CHost.imagelist_destroy(fresh.handles[j]) }
+        }
+        Shell32CStateLease.put(move st2)
+    }
+    let .Some(st3) = Shell32CStateLease.take() else { return .None }
+    let .Some(imgs) = std.mem.take(mut st3.images) else {
+        Shell32CStateLease.put(move st3)
+        return .None
+    }
+    let handles = imgs.handles
+    let need_pub = !imgs.published
+    let count = imgs.entries.len()
+    imgs.published = true
+    st3.images = .Some(move imgs)
+    Shell32CStateLease.put(move st3)
+    if need_pub { Shell32CHost.publish_system_images(handles, count) }
+    .Some(handles)
+}
+
+priv fn s32c_file_icon_init_u(restore_cache: i32) -> i32 needs {
+    port_guest_mem.GuestMemSys, Shell32CHost, Shell32CStateLease
+} {
+    if restore_cache != 0i32 {
+        set_last_error(ERR_NOT_SUPPORTED)
+        return WIN32_FALSE
+    }
+    if s32c_ensure_system_images_u().is_none() { return WIN32_FALSE }
+    let .Some(fresh) = build_fresh_images() else { return WIN32_FALSE }
+    let .Some(st) = Shell32CStateLease.take() else {
+        for j in 0u64..ICON_LIST_COUNT { Shell32CHost.imagelist_destroy(fresh.handles[j]) }
+        return WIN32_FALSE
+    }
+    let .Some(imgs) = std.mem.take(mut st.images) else {
+        Shell32CStateLease.put(move st)
+        for j in 0u64..ICON_LIST_COUNT { Shell32CHost.imagelist_destroy(fresh.handles[j]) }
+        return WIN32_FALSE
+    }
+    if !Shell32CHost.imagelist_swap_contents(imgs.handles, fresh.handles) {
+        st.images = .Some(move imgs)
+        Shell32CStateLease.put(move st)
+        for j in 0u64..ICON_LIST_COUNT { Shell32CHost.imagelist_destroy(fresh.handles[j]) }
+        return WIN32_FALSE
+    }
+    let handles = imgs.handles
+    imgs.entries = move fresh.entries
+    let new_len = imgs.entries.len()
+    imgs.epoch = wrap_add64(imgs.epoch, 1u64)
+    imgs.pending = true
+    let removed = std.mem.take(mut imgs.providers)
+    st.images = .Some(move imgs)
+    Shell32CStateLease.put(move st)
+    for j in 0u64..ICON_LIST_COUNT { Shell32CHost.imagelist_destroy(fresh.handles[j]) }
+    Shell32CHost.publish_system_images(handles, new_len)
+    for p in removed { s32c_com_release_u(p.object) }
+    WIN32_TRUE
+}
+
+priv fn s32c_overlay_location_u(obj_va: u64) -> Option<(str, CacheKey)> needs {
+    port_guest_mem.GuestMemSys, Shell32CHost, Shell32CStateLease
+} {
+    if s32c_com_read_method_u(obj_va, 4u64).is_none() { return .None }
+    let pbuf = s32c_alloc_u(MAX_PATH_CHARS * 2u64)
+    let pidx = s32c_alloc_u(4u64)
+    let pflg = s32c_alloc_u(4u64)
+    if pbuf == 0u64 || pidx == 0u64 || pflg == 0u64 {
+        s32c_free_u(pbuf)
+        s32c_free_u(pidx)
+        s32c_free_u(pflg)
+        return .None
+    }
+    for i in 0u64..MAX_PATH_CHARS { let _ = wr_u16(pbuf + i * 2u64, 0xFFFFu16) }
+    let res = s32c_com_call_slot6_u(obj_va, 4u64, pbuf, MAX_PATH_CHARS, pidx, pflg, 0u64, 0u64)
+    let index = rd_i32(pidx) ?? 0i32
+    let flags = rd_u32(pflg) ?? 0u32
+    let units: Vec<u16> = []
+    let has_nul = for i in 0u64..MAX_PATH_CHARS {
+        let u = rd_u16(pbuf + i * 2u64) ?? 0xFFFFu16
+        if u == 0u16 { break true }
+        units.push(u)
+    } else { false }
+    s32c_free_u(pbuf)
+    s32c_free_u(pidx)
+    s32c_free_u(pflg)
+    let .Some(rv) = res else { return .None }
+    let hr = low_u32(rv).cast_signed()
+    if hr != S_OK || (flags & 1u32) == 0u32 || (flags & (3u32 ^ 0xFFFF_FFFFu32)) != 0u32 || !has_nul { return .None }
+    if (flags & 2u32) == 0u32 { index = 0i32 }
+    let .Some(file) = utf16_units_to_str(units) else { return .None }
+    if file.is_empty() { return .None }
+    let key = cache_key_new(file, index, icon_style_plain(), false)
+    .Some((move file, move key))
+}
+
+priv fn s32c_ensure_overlays_u() needs {
+    port_guest_mem.GuestMemSys, Shell32CHost, Shell32CStateLease
+} {
+    let .Some(st) = Shell32CStateLease.take() else { return }
+    let .Some(imgs) = std.mem.take(mut st.images) else {
+        Shell32CStateLease.put(move st)
+        return
+    }
+    if !imgs.pending || imgs.scanning || overlay_next_slot(imgs.providers) > LAST_OVERLAY_SLOT {
+        if imgs.pending && !imgs.scanning { imgs.pending = false }
+        st.images = .Some(move imgs)
+        Shell32CStateLease.put(move st)
+        return
+    }
+    imgs.pending = false
+    imgs.scanning = true
+    let epoch = imgs.epoch
+    let handles = imgs.handles
+    st.images = .Some(move imgs)
+    Shell32CStateLease.put(move st)
+
+    let classes = overlay_classes()
+    for ci in 0u64..classes.len() {
+        let cls = classes[ci]
+        let stop = false
+        let skip = false
+        if Shell32CStateLease.take() is .Some(stc) {
+            if stc.images is .Some(iv) {
+                if iv.epoch != epoch || overlay_next_slot(iv.providers) > LAST_OVERLAY_SLOT {
+                    stop = true
+                } else {
+                    for pi in 0u64..iv.providers.len() {
+                        if guid_eq(iv.providers[pi].class_id, cls) {
+                            skip = true
+                            break
+                        }
+                    }
+                }
+            } else { stop = true }
+            Shell32CStateLease.put(move stc)
+        } else { stop = true }
+        if stop { break }
+        if skip { continue }
+        let .Ok(raw) = Shell32CHost.sh_co_create_instance(cls, IID_ISHELL_ICON_OVERLAY_IDENTIFIER) else { continue }
+        if raw == 0u64 || s32c_com_read_method_u(raw, 2u64).is_none() { continue }
+        if s32c_com_read_method_u(raw, 3u64).is_none() || s32c_com_read_method_u(raw, 5u64).is_none() {
+            s32c_com_release_u(raw)
+            continue
+        }
+        let .Some((path, key)) = s32c_overlay_location_u(raw) else {
+            s32c_com_release_u(raw)
+            continue
+        }
+        let ppri = s32c_alloc_u(4u64)
+        if ppri == 0u64 {
+            s32c_com_release_u(raw)
+            continue
+        }
+        let _ = wr_i32(ppri, -1i32)
+        let pr_res = s32c_com_call_slot_u(raw, 5u64, ppri, 0u64, 0u64)
+        let pri = rd_i32(ppri) ?? -1i32
+        s32c_free_u(ppri)
+        let pr_ok = match pr_res {
+            .Some(v) => low_u32(v).cast_signed() == S_OK
+            .None => false
+        }
+        if !pr_ok || pri < 0i32 || pri > 100i32 {
+            s32c_com_release_u(raw)
+            continue
+        }
+        let .Some(icons) = images_prepare_file(handles, path, cache_key_clone(key)) else {
+            s32c_com_release_u(raw)
+            continue
+        }
+        let kept = false
+        let epoch_mismatch = false
+        if Shell32CStateLease.take() is .Some(st2) {
+            if std.mem.take(mut st2.images) is .Some(im2) {
+                if im2.epoch != epoch {
+                    epoch_mismatch = true
+                } else {
+                    let existing: Option<(i32, i32)> = .None
+                    for pi in 0u64..im2.providers.len() {
+                        if cache_key_eq(im2.providers[pi].key, key) {
+                            existing = .Some((im2.providers[pi].cell, im2.providers[pi].slot))
+                            break
+                        }
+                    }
+                    let cell_slot: Option<(i32, i32)> = match existing {
+                        .Some(cs) => .Some(cs)
+                        .None => {
+                            let sl = overlay_next_slot(im2.providers)
+                            let elen = im2.entries.len()
+                            let has_dup = false
+                            let hk = ImageEntry.Handler(cache_key_clone(key))
+                            for ei in 0u64..elen {
+                                if image_entry_eq(im2.entries[ei], hk) {
+                                    has_dup = true
+                                    break
+                                }
+                            }
+                            if !has_dup && elen <= 0x7FFF_FFFFu64
+                                && Shell32CHost.imagelist_publish_batch(im2.handles, icons, elen, elen, .Some(sl)) {
+                                im2.entries.push(move hk)
+                                .Some((elen.to_i32(), sl))
+                            } else { .None }
+                        }
+                    }
+                    if cell_slot is .Some((cell, slot)) {
+                        let pid = st2.next_overlay_provider_id
+                        st2.next_overlay_provider_id += 1u64
+                        let prov = OverlayProvider {
+                            id: pid, class_id: cls, object: raw, key: move key, priority: pri, slot, cell,
+                        }
+                        let old_provs = std.mem.take(mut im2.providers)
+                        let rev: Vec<OverlayProvider> = Vec.with_capacity(old_provs.len())
+                        while !old_provs.is_empty() {
+                            let .Ok(op) = (try old_provs.pop()) else { break }
+                            rev.push(move op)
+                        }
+                        let inserted = false
+                        let new_provs: Vec<OverlayProvider> = Vec.with_capacity(rev.len() + 1u64)
+                        while !rev.is_empty() {
+                            let .Ok(op) = (try rev.pop()) else { break }
+                            if !inserted && op.priority > pri {
+                                new_provs.push(OverlayProvider {
+                                    id: prov.id, class_id: prov.class_id, object: prov.object,
+                                    key: cache_key_clone(prov.key), priority: prov.priority,
+                                    slot: prov.slot, cell: prov.cell,
+                                })
+                                inserted = true
+                            }
+                            new_provs.push(move op)
+                        }
+                        if !inserted { new_provs.push(move prov) }
+                        im2.providers = move new_provs
+                        kept = true
+                    }
+                }
+                st2.images = .Some(move im2)
+            }
+            Shell32CStateLease.put(move st2)
+        }
+        destroy_icon_array(icons)
+        if !kept { s32c_com_release_u(raw) }
+        if epoch_mismatch { break }
+    }
+    if Shell32CStateLease.take() is .Some(st3) {
+        if std.mem.take(mut st3.images) is .Some(im3) {
+            im3.scanning = false
+            st3.images = .Some(move im3)
+        }
+        Shell32CStateLease.put(move st3)
+    }
+}
+
+priv fn s32c_get_icon_overlay_index_u(file_va: u64, wide: bool, index: i32) -> Shell32CUnlockedResult needs {
+    port_guest_mem.GuestMemSys, Shell32CHost, Shell32CStateLease
+} {
+    let name_opt: Option<str> = if file_va == 0u64 {
+        .None
+    } else {
+        let .Some(s) = read_icon_path(file_va, wide, MAX_PATH_CHARS) else { return .Handled(i32_to_u64(-1i32)) }
+        .Some(move s)
+    }
+    if s32c_ensure_system_images_u().is_none() { return .Handled(i32_to_u64(-1i32)) }
+    s32c_ensure_overlays_u()
+    let .Some(name) = name_opt else {
+        let r = match overlay_from_id(index) {
+            .Some(ov) => overlay_slot(ov)
+            .None => -1i32
+        }
+        return .Handled(i32_to_u64(r))
+    }
+    let norm = name.replace("/", r"\")
+    if (ascii_eq_ignore_case(name, "shell32.dll") || ascii_eq_ignore_case(norm, SHELL_DLL_PATH))
+        && builtin_icon_index(index) == builtin_icon_index(-30i32) {
+        return .Handled(i32_to_u64(overlay_slot(OVERLAY_LINK)))
+    }
+    let key = cache_key_new(name, index, icon_style_plain(), false)
+    let .Some(st) = Shell32CStateLease.take() else { return .StateUnavailable }
+    let found = -1i32
+    if st.images is .Some(imgs) {
+        for i in 0u64..imgs.providers.len() {
+            if cache_key_eq(imgs.providers[i].key, key) {
+                found = imgs.providers[i].slot
+                break
+            }
+        }
+    }
+    Shell32CStateLease.put(move st)
+    .Handled(i32_to_u64(found))
+}
+
+priv fn s32c_psxa_activate_u(clsid: [u8; 16], root: u64, data: u64) -> Option<u64> needs {
+    port_guest_mem.GuestMemSys, Shell32CHost, Shell32CStateLease
+} {
+    let .Ok(pages) = Shell32CHost.co_create_instance(clsid, CLSCTX_INPROC_SERVER, IID_ISHELL_PROP_SHEET_EXT) else {
+        return .None
+    }
+    if pages == 0u64 || s32c_com_read_method_u(pages, 2u64).is_none() { return .None }
+    let init = match s32c_com_qi_u(pages, IID_ISHELL_EXT_INIT) {
+        .Ok(p) => p
+        .Err(_) => { s32c_com_release_u(pages); return .None }
+    }
+    let hr_res = s32c_com_call_slot_u(init, 3u64, 0u64, data, root)
+    s32c_com_release_u(init)
+    let .Some(ret) = hr_res else { s32c_com_release_u(pages); return .None }
+    if low_u32(ret).cast_signed() < 0i32 { s32c_com_release_u(pages); return .None }
+    .Some(pages)
+}
+
+priv fn s32c_psxa_create_ex_u(root: u64, sub_va: u64, maximum: u32, data: u64) -> u64 needs {
+    port_guest_mem.GuestMemSys, Shell32CHost, Shell32CStateLease
+} {
+    if maximum == 0u32 { return 0u64 }
+    let sub: Option<str> = if sub_va == 0u64 {
+        .None
+    } else {
+        let .Ok(u) = checked_u16_units(sub_va, DEFAULT_MAX_STR_LEN) else { return 0u64 }
+        let .Some(s) = utf16_units_to_str(u) else { return 0u64 }
+        .Some(move s)
+    }
+    let .Ok(base) = Shell32CHost.reg_open_key(root, sub, KEY_ALL_READ) else { return 0u64 }
+    let hkey_res = Shell32CHost.reg_open_key(base, .Some(r"shellex\PropertySheetHandlers"), KEY_ALL_READ)
+    if base != root { Shell32CHost.reg_close_key(base) }
+    let .Ok(hkey) = hkey_res else { return 0u64 }
+    let pages: Vec<u64> = []
+    let idx: u32 = 0u32
+    while true {
+        match Shell32CHost.reg_enum_key(hkey, idx) {
+            .Ok(name) => {
+                if str_utf16_len(name) < 64u64 {
+                    if psxa_handler_class(hkey, name) is .Some(clsid) {
+                        if s32c_psxa_activate_u(clsid, root, data) is .Some(ext) {
+                            pages.push(ext)
+                            if pages.len() == maximum.to_u64() { break }
+                        }
+                    }
+                }
+            }
+            .Err(code) => {
+                if code == ERR_NO_MORE_ITEMS {
+                    break
+                } else if code != ERR_MORE_DATA {
+                    Shell32CHost.reg_close_key(hkey)
+                    for p in pages { s32c_com_release_u(p) }
+                    return 0u64
+                }
+            }
+        }
+        if idx == 0xFFFF_FFFFu32 { break }
+        idx += 1u32
+    }
+    Shell32CHost.reg_close_key(hkey)
+    let .Some(st) = Shell32CStateLease.take() else {
+        for p in pages { s32c_com_release_u(p) }
+        return 0u64
+    }
+    let id = st.psxa_next_id
+    st.psxa_next_id = wrap_add32(st.psxa_next_id, 1u32)
+    if id == 0u32 {
+        Shell32CStateLease.put(move st)
+        for p in pages { s32c_com_release_u(p) }
+        return 0u64
+    }
+    let handle = PSXA_HANDLE_PREFIX | id.to_u64()
+    st.psxa_arrays.insert(handle, PropSheetArray { extensions: move pages, refs: 1u32 })
+    Shell32CStateLease.put(move st)
+    handle
+}
+
+priv fn s32c_psxa_destroy_u(array: u64) needs {
+    port_guest_mem.GuestMemSys, Shell32CHost, Shell32CStateLease
+} {
+    let .Some(st) = Shell32CStateLease.take() else { return }
+    let .Some(arr) = st.psxa_arrays.remove(array) else {
+        Shell32CStateLease.put(move st)
+        return
+    }
+    let next = sat_sub32(arr.refs, 1u32)
+    let exts = move arr.extensions
+    Shell32CStateLease.put(move st)
+    if next == 0u32 {
+        for p in exts { s32c_com_release_u(p) }
+    }
+}
+
+priv fn s32c_propsheet_relay_u(page: u64, token: u64) -> i32 needs {
+    port_guest_mem.GuestMemSys, Shell32CHost, Shell32CStateLease
+} {
+    let .Some(st) = Shell32CStateLease.take() else { return WIN32_FALSE }
+    let .Some(call) = st.psxa_calls.remove(token) else {
+        Shell32CStateLease.put(move st)
+        return WIN32_FALSE
+    }
+    if call.is_replace && call.claimed {
+        st.psxa_calls.insert(token, move call)
+        Shell32CStateLease.put(move st)
+        return WIN32_FALSE
+    }
+    let cb = call.callback
+    let param = call.parameter
+    if call.is_replace { call.claimed = true }
+    st.psxa_calls.insert(token, move call)
+    Shell32CStateLease.put(move st)
+
+    let accepted = match s32c_invoke_fn7_u(cb, page, param, 0u64, 0u64, 0u64, 0u64, 0u64) {
+        .Some(v) => low_u32(v).cast_signed() != WIN32_FALSE
+        .None => false
+    }
+    if Shell32CStateLease.take() is .Some(st2) {
+        if st2.psxa_calls.remove(token) is .Some(c2) {
+            let updated = c2
+            if accepted { updated.accepted = sat_add32(updated.accepted, 1u32) } else { updated.claimed = false }
+            st2.psxa_calls.insert(token, updated)
+        }
+        Shell32CStateLease.put(move st2)
+    }
+    if accepted { WIN32_TRUE } else { WIN32_FALSE }
+}
+
+priv fn s32c_psxa_collect_u(array: u64, replace: Option<u32>, callback: u64, parameter: u64) -> u32 needs {
+    port_guest_mem.GuestMemSys, Shell32CHost, Shell32CStateLease
+} {
+    if callback == 0u64 { return 0u32 }
+    let .Some(st) = Shell32CStateLease.take() else { return 0u32 }
+    let snapshot: Vec<u64> = []
+    if st.psxa_arrays.get_view(array) is .Some(arr) {
+        for i in 0u64..arr.extensions.len() { snapshot.push(arr.extensions[i]) }
+    } else {
+        Shell32CStateLease.put(move st)
+        return 0u32
+    }
+    Shell32CStateLease.put(move st)
+    for p in snapshot { let _ = s32c_com_add_ref_u(p) }
+    let proc_va = vtable_token(CB_PROPSHEET_RELAY)
+    let total: u32 = 0u32
+    for i in 0u64..snapshot.len() {
+        let ext = snapshot[i]
+        let .Some(st2) = Shell32CStateLease.take() else { break }
+        let cid = st2.psxa_next_id
+        st2.psxa_next_id = wrap_add32(st2.psxa_next_id, 1u32)
+        if st2.psxa_next_id == 0u32 { st2.psxa_next_id = 1u32 }
+        let token = PSXA_CALL_PREFIX | cid.to_u64()
+        st2.psxa_calls.insert(token, PropSheetCall {
+            callback, parameter, is_replace: replace.is_some(), claimed: false, accepted: 0u32,
+        })
+        Shell32CStateLease.put(move st2)
+        match replace {
+            .Some(pid) => { let _ = s32c_com_call_slot_u(ext, 4u64, pid.to_u64(), proc_va, token) }
+            .None => { let _ = s32c_com_call_slot_u(ext, 3u64, proc_va, token, 0u64) }
+        }
+        if Shell32CStateLease.take() is .Some(st3) {
+            if st3.psxa_calls.remove(token) is .Some(done_call) {
+                total = sat_add32(total, done_call.accepted)
+            }
+            Shell32CStateLease.put(move st3)
+        }
+    }
+    for p in snapshot { s32c_com_release_u(p) }
+    total
+}
+
+priv fn s32c_printers_add_pages_u(printer_name_va: u64, lpsh: u64) needs {
+    port_guest_mem.GuestMemSys, Shell32CHost, Shell32CStateLease
+} {
+    if printer_name_va == 0u64 || lpsh == 0u64
+        || !Shell32CHost.is_accessible(lpsh, PSH_MIN_SIZE, true) { return }
+    if (rd_u32(lpsh) ?? 0u32).to_u64() < PSH_MIN_SIZE { return }
+    let .Ok(name) = read_text(printer_name_va, true, 1024u64) else { return }
+    if name.trim().is_empty() { return }
+    let .Ok(hkey) = Shell32CHost.reg_open_key(HKEY_CLASSES_ROOT, .Some("Printers"), KEY_ALL_READ) else { return }
+    if hkey == 0u64 { return }
+    let canonical: Option<str> = match Shell32CHost.spooler_snapshot() {
+        .Some(snap) => {
+            let found: Option<str> = .None
+            for i in 0u64..snap.printers.len() {
+                if ascii_eq_ignore_case(snap.printers[i].name, name) {
+                    found = .Some(snap.printers[i].name.clone())
+                    break
+                }
+            }
+            move found
+        }
+        .None => .None
+    }
+    let .Some(cname) = move canonical else { Shell32CHost.reg_close_key(hkey); return }
+    let .Some(pidl) = build_printer_pidl(cname) else { Shell32CHost.reg_close_key(hkey); return }
+    let data_obj = match Shell32CHost.cidl_data_create_from_id_array(pidl) { .Ok(p) => p, .Err(_) => 0u64 }
+    if data_obj != 0u64 {
+        let hpsxa = s32c_psxa_create_ex_u(hkey, 0u64, MAX_PRINTER_PROP_PAGES, data_obj)
+        if hpsxa != 0u64 {
+            let _ = s32c_psxa_collect_u(hpsxa, .None, vtable_token(CB_PRINTER_ADD_PAGE), lpsh)
+            s32c_psxa_destroy_u(hpsxa)
+        }
+        s32c_com_release_u(data_obj)
+    }
+    Shell32CHost.reg_close_key(hkey)
+}
+
+priv fn s32c_sh_update_image_u(name_va: u64, wide: bool, source: i32, flags: u32, index: i32) needs {
+    port_guest_mem.GuestMemSys, Shell32CHost, Shell32CStateLease
+} {
+    let tid = Shell32CHost.current_tid()
+    let .Some(st) = Shell32CStateLease.take() else { return }
+    if !st.in_update_tids.insert(tid) {
+        Shell32CStateLease.put(move st)
+        return
+    }
+    Shell32CStateLease.put(move st)
+    if read_icon_path(name_va, wide, MAX_PATH_CHARS) is .Some(file) {
+        if !file.is_empty() && s32c_ensure_system_images_u().is_some() {
+            let pid = Shell32CHost.current_pid()
+            if build_update_packets(file, source, flags, index, pid) is .Some((simple, extra)) {
+                let refreshed = if Shell32CStateLease.take() is .Some(st2) {
+                    let ok = images_refresh_slot(mut st2, file, source, flags, index).is_some()
+                    Shell32CStateLease.put(move st2)
+                    ok
+                } else { false }
+                if refreshed { Shell32CHost.sh_change_notify(0x8000u32, 0u32, simple, extra) }
+            }
+        }
+    }
+    if Shell32CStateLease.take() is .Some(st3) {
+        let _ = st3.in_update_tids.remove(tid)
+        Shell32CStateLease.put(move st3)
+    }
+}
+
+/// Dispatch callback-invoking `win32_shell32_c` tokens under `Shell32CStateLease`.
+pub fn try_dispatch_unlocked(
+    va: u64,
+    a: Win64Args,
+) -> Shell32CUnlockedResult needs {
+    port_guest_mem.GuestMemSys, Shell32CHost, Shell32CStateLease
+} {
+    if is_com_vtable_va(va) {
+        let slot = (va - COM_VTABLE_BASE) / DISPATCH_STRIDE
+        if slot == 124u64 || slot == 125u64 || slot == 128u64 || slot == CB_PROPSHEET_RELAY {
+            let .Some(probe) = Shell32CStateLease.take() else { return .StateUnavailable }
+            let dead = probe.destroyed
+            Shell32CStateLease.put(move probe)
+            if dead { return .Handled(0u64) }
+            if slot == 124u64 { return .Handled(s32c_task_release_u(a.rcx).to_u64()) }
+            if slot == 125u64 { return .Handled(i32_to_u64(s32c_task_execute_u(a.rcx, false))) }
+            if slot == 128u64 { return .Handled(i32_to_u64(s32c_task_execute_u(a.rcx, true))) }
+            return .Handled(i32_to_u64(s32c_propsheet_relay_u(a.rcx, a.rdx)))
+        }
+        return .Fallback
+    }
+    let .Some(id) = export_id_from_va(DISPATCH_BASE, DISPATCH_STRIDE, va) else { return .Fallback }
+    match id {
+        35u32 | 37u32 | 41u32 | 47u32 | 51u32 | 52u32 | 62u32 | 67u32 | 69u32 | 70u32 | 89u32 | 92u32 | 93u32 => {
+            let .Some(probe) = Shell32CStateLease.take() else { return .StateUnavailable }
+            let dead = probe.destroyed
+            Shell32CStateLease.put(move probe)
+            if dead { return .Fallback }
+        }
+        _ => return .Fallback
+    }
+    match id {
+        35u32 => { s32c_printers_add_pages_u(a.rcx, a.rdx); .Handled(0u64) }
+        37u32 => .Handled(s32c_psxa_collect_u(a.rcx, .None, a.rdx, a.r8).to_u64())
+        41u32 => .Handled(s32c_psxa_create_ex_u(a.rcx, a.rdx, low_u32(a.r8), 0u64))
+        47u32 => { s32c_psxa_destroy_u(a.rcx); .Handled(0u64) }
+        51u32 => s32c_get_icon_overlay_index_u(a.rcx, false, low_u32(a.rdx).cast_signed())
+        52u32 => s32c_get_icon_overlay_index_u(a.rcx, true, low_u32(a.rdx).cast_signed())
+        62u32 => .Handled(i32_to_u64(s32c_map_pidl_u(a.rcx, a.rdx, a.r8)))
+        67u32 => .Handled(s32c_psxa_collect_u(a.rcx, .Some(low_u32(a.rdx)), a.r8, a.r9).to_u64())
+        69u32 => { s32c_sh_update_image_u(a.rcx, false, low_u32(a.rdx).cast_signed(), low_u32(a.r8), low_u32(a.r9).cast_signed()); .Handled(0u64) }
+        70u32 => { s32c_sh_update_image_u(a.rcx, true, low_u32(a.rdx).cast_signed(), low_u32(a.r8), low_u32(a.r9).cast_signed()); .Handled(0u64) }
+        89u32 => .Handled(i32_to_u64(s32c_map_idlist_async_u(a.rcx, a.rdx, a.r8, low_u32(a.r9), a.arg(4u64), a.arg(5u64), a.arg(6u64), a.arg(7u64), a.arg(8u64))))
+        92u32 => .Handled(s32c_psxa_create_ex_u(a.rcx, a.rdx, low_u32(a.r8), a.r9))
+        93u32 => .Handled(i32_to_u64(s32c_file_icon_init_u(low_u32(a.rcx).cast_signed())))
+        _ => .Fallback
+    }
+}
