@@ -156,6 +156,8 @@ pub const ERROR_MORE_DATA: u32 = win32_abi_core.ERROR_MORE_DATA
 pub const ERROR_NO_MORE_ITEMS: u32 = win32_abi_core.ERROR_NO_MORE_ITEMS
 /// Illegal operation attempted on a registry key that has been marked for deletion.
 pub const ERROR_KEY_DELETED: u32 = 1018
+/// Cannot create a stable subkey under a volatile parent key.
+pub const ERROR_CHILD_MUST_BE_VOLATILE: u32 = 1021
 pub const ERROR_NO_UNICODE_TRANSLATION: u32 = win32_abi_core.ERROR_NO_UNICODE_TRANSLATION
 /// The type of the value does not match the `RRF_RT_*` restriction mask.
 pub const ERROR_UNSUPPORTED_TYPE: u32 = 1630
@@ -307,7 +309,12 @@ priv struct OpenKey {
 pub struct RegistryState {
     priv hive: Hive
     priv handles: win32_rt_base.HandleTable<OpenKey>
+    priv predef_overrides: [Option<OpenKey>; 5]
     priv destroyed: bool
+}
+
+priv fn empty_predef_overrides() -> [Option<OpenKey>; 5] {
+    [.None, .None, .None, .None, .None]
 }
 
 /// Create a `RegistryState` populated with the game-agnostic default baseline keys.
@@ -315,6 +322,7 @@ pub fn RegistryState.new() -> RegistryState {
     RegistryState {
         hive: Hive.new()
         handles: win32_rt_base.HandleTable.with_capacity(64)
+        predef_overrides: empty_predef_overrides()
         destroyed: false
     }
 }
@@ -324,6 +332,7 @@ pub fn RegistryState.empty() -> RegistryState {
     RegistryState {
         hive: Hive.empty()
         handles: win32_rt_base.HandleTable.with_capacity(32)
+        predef_overrides: empty_predef_overrides()
         destroyed: false
     }
 }
@@ -333,6 +342,7 @@ pub fn RegistryState.from_hive(move hive: Hive) -> RegistryState {
     RegistryState {
         hive: move hive
         handles: win32_rt_base.HandleTable.with_capacity(64)
+        predef_overrides: empty_predef_overrides()
         destroyed: false
     }
 }
@@ -365,7 +375,38 @@ pub fn RegistryState.destroy(mut state: RegistryState) {
     }
     state.destroyed = true
     state.handles = win32_rt_base.HandleTable.new()
+    state.predef_overrides = empty_predef_overrides()
     state.hive = Hive.empty()
+}
+
+/// Redirect a predefined root `HKEY` (`RegOverridePredefKey`) to `replacement`,
+/// or restore the original mapping when `replacement == 0`.
+pub fn RegistryState.override_predef_key(
+    mut state: RegistryState,
+    root_hkey: u64,
+    replacement: u64,
+) -> u32 {
+    if state.destroyed {
+        return ERROR_INVALID_HANDLE
+    }
+    let .Some(root) = RootKey.from_hkey(root_hkey) else {
+        return ERROR_INVALID_HANDLE
+    }
+    let idx = root_node_id(root).to_u64()
+    if replacement == 0 {
+        state.predef_overrides[idx] = .None
+        return ERROR_SUCCESS
+    }
+    let target = match resolve_hkey(state, replacement) {
+        .Ok(r) => r
+        .Err(code) => return code
+    }
+    state.predef_overrides[idx] = .Some(OpenKey {
+        node: target.node
+        wow32: target.wow32
+        access: KEY_ALL_ACCESS
+    })
+    ERROR_SUCCESS
 }
 
 @derive(Copy, Eq, Show)
@@ -380,6 +421,12 @@ priv fn resolve_hkey(state: RegistryState, hkey: u64) -> Result<ResolvedKey, u32
         return .Err(ERROR_INVALID_HANDLE)
     }
     if RootKey.from_hkey(hkey) is .Some(root) {
+        if state.predef_overrides[root_node_id(root).to_u64()] is .Some(ov) {
+            if !state.hive.is_node_live(ov.node) {
+                return .Err(ERROR_KEY_DELETED)
+            }
+            return .Ok(ResolvedKey { node: ov.node, wow32: ov.wow32, access: KEY_ALL_ACCESS })
+        }
         return .Ok(ResolvedKey { node: state.hive.root_ref(root), wow32: false, access: KEY_ALL_ACCESS })
     }
     let .Some(raw) = decode_hkey(hkey) else {

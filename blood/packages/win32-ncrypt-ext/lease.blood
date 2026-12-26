@@ -227,14 +227,575 @@ priv fn update_unprotect_stream_unlocked(
     .Some(ERROR_SUCCESS)
 }
 
-/// Dispatch `NCryptStreamUpdate` (export ID `38`) using `NcryptExtStateLease`
-/// so callbacks run without holding the `NcryptExtState` slot lease.
+@derive(Copy, Eq)
+priv enum DepthCallOutcome {
+    Done(Option<u64>)
+    DepthExceeded
+    StateUnavailable
+}
+
+priv fn lease_heap_free3(a: u64, b: u64, c: u64) -> bool
+    needs { port_guest_mem.GuestMemSys, NcryptExtStateLease }
+{
+    if a == 0u64 && b == 0u64 && c == 0u64 { return true }
+    let .Some(st) = NcryptExtStateLease.take() else { return false }
+    heap_free(mut st, a)
+    heap_free(mut st, b)
+    heap_free(mut st, c)
+    NcryptExtStateLease.put(move st)
+    true
+}
+
+priv fn call_guest_depth_unlocked(
+    fn_va: u64,
+    args: GuestCallArgs,
+    max_depth: u32,
+) -> DepthCallOutcome needs { NcryptExtHost, NcryptExtStateLease } {
+    let .Some(st) = NcryptExtStateLease.take() else { return .StateUnavailable }
+    if st.callback_depth >= max_depth {
+        NcryptExtStateLease.put(move st)
+        return .DepthExceeded
+    }
+    st.callback_depth += 1u32
+    NcryptExtStateLease.put(move st)
+    let rc = NcryptExtHost.call_guest(fn_va, args)
+    let .Some(st2) = NcryptExtStateLease.take() else { return .StateUnavailable }
+    if st2.callback_depth > 0u32 { st2.callback_depth -= 1u32 }
+    NcryptExtStateLease.put(move st2)
+    .Done(rc)
+}
+
+priv fn finish_close_protector_unlocked(inner: ProtectorInner) -> bool
+    needs { NcryptExtHost, NcryptExtStateLease }
+{
+    let ok = true
+    if inner.provider_handle != 0u64
+        && NcryptExtHost.module_is_valid_proc(inner.hmod, inner.pfn_close)
+    {
+        if call_guest_depth_unlocked(
+            inner.pfn_close,
+            GuestCallArgs { a0: inner.provider_handle },
+            MAX_CALLBACK_DEPTH + 4u32,
+        ) is .StateUnavailable {
+            ok = false
+        }
+    }
+    if inner.hmod != 0u64 {
+        NcryptExtHost.module_release(inner.hmod)
+    }
+    ok
+}
+
+priv fn release_in_flight_unlocked(h_protector: u64) -> bool
+    needs { NcryptExtHost, NcryptExtStateLease }
+{
+    let .Some(st) = NcryptExtStateLease.take() else { return false }
+    if st.protectors.live.remove(h_protector) is .Some(slot) {
+        let s = slot
+        if s.in_flight > 0u64 { s.in_flight -= 1u64 }
+        st.protectors.live.insert(h_protector, s)
+        NcryptExtStateLease.put(move st)
+        return true
+    }
+    let to_close: Option<ProtectorInner> = .None
+    if st.protectors.draining.remove(h_protector) is .Some(drain) {
+        let d = drain
+        if d.in_flight > 0u64 { d.in_flight -= 1u64 }
+        if d.in_flight == 0u64 {
+            to_close = .Some(d.inner)
+        } else {
+            st.protectors.draining.insert(h_protector, d)
+        }
+    }
+    NcryptExtStateLease.put(move st)
+    if to_close is .Some(inner) {
+        return finish_close_protector_unlocked(inner)
+    }
+    true
+}
+
+priv fn close_key_protector_unlocked(h_protector: u64) -> NcryptExtUnlockedResult
+    needs { NcryptExtHost, NcryptExtStateLease }
+{
+    if h_protector == 0u64 { return .Handled(status_to_rax(NTE_INVALID_HANDLE)) }
+    let .Some(st) = NcryptExtStateLease.take() else { return .StateUnavailable }
+    let .Some(slot) = st.protectors.live.remove(h_protector) else {
+        NcryptExtStateLease.put(move st)
+        return .Handled(status_to_rax(NTE_INVALID_HANDLE))
+    }
+    let s = slot
+    if s.handle_refs > 1u64 {
+        s.handle_refs -= 1u64
+        st.protectors.live.insert(h_protector, s)
+        NcryptExtStateLease.put(move st)
+        return .Handled(status_to_rax(ERROR_SUCCESS))
+    }
+    if s.in_flight > 0u64 {
+        st.protectors.draining.insert(
+            h_protector, ProtectorDrainingSlot { inner: s.inner, in_flight: s.in_flight },
+        )
+        NcryptExtStateLease.put(move st)
+        return .Handled(status_to_rax(ERROR_SUCCESS))
+    }
+    NcryptExtStateLease.put(move st)
+    if !finish_close_protector_unlocked(s.inner) { return .StateUnavailable }
+    .Handled(status_to_rax(ERROR_SUCCESS))
+}
+
+priv fn open_key_protector_unlocked(
+    ph_protector: u64,
+    psz_rule: u64,
+    dw_flags: u32,
+) -> NcryptExtUnlockedResult needs { port_guest_mem.GuestMemSys, NcryptExtHost, NcryptExtStateLease } {
+    if ph_protector == 0u64 || !guest_writable(ph_protector, 8u64) {
+        return .Handled(status_to_rax(NTE_INVALID_PARAMETER))
+    }
+    let .Some(rule_units) = read_wide_units_checked(psz_rule, MAX_RULE_CHARS) else {
+        return .Handled(status_to_rax(NTE_INVALID_PARAMETER))
+    }
+    if rule_units.is_empty() { return .Handled(status_to_rax(NTE_INVALID_PARAMETER)) }
+    let rule_raw: Vec<u8> = Vec.with_capacity((rule_units.len() + 1u64) * 2u64)
+    for i in 0u64..rule_units.len() { rule_raw.push_u16_le(rule_units[i]) }
+    let .Ok(_rule_text) = try win32_rt_base.utf16le_to_utf8(rule_raw) else {
+        return .Handled(status_to_rax(NTE_INVALID_PARAMETER))
+    }
+    rule_raw.push_u16_le(0u16)
+    if spans_overlap(ph_protector, 8u64, psz_rule, rule_raw.len()) {
+        return .Handled(status_to_rax(NTE_INVALID_PARAMETER))
+    }
+    if !guest_write_u64_raw(ph_protector, 0u64) {
+        return .Handled(status_to_rax(NTE_INVALID_PARAMETER))
+    }
+    let rule_va: u64 = 0u64
+    let pre_err: i32 = ERROR_SUCCESS
+    let .Some(st) = NcryptExtStateLease.take() else { return .StateUnavailable }
+    if st.callback_depth >= MAX_CALLBACK_DEPTH {
+        pre_err = NTE_INTERNAL_ERROR
+    } else if protector_total_count(st) >= MAX_LIVE_PROTECTORS {
+        pre_err = NTE_NO_MEMORY
+    } else {
+        rule_va = heap_alloc_bytes(mut st, rule_raw)
+        if rule_va == 0u64 { pre_err = NTE_NO_MEMORY }
+    }
+    NcryptExtStateLease.put(move st)
+    if pre_err != ERROR_SUCCESS { return .Handled(status_to_rax(pre_err)) }
+
+    let (p_refs, cb_refs) = match NcryptExtHost.bcrypt_resolve_providers(rule_va, CRYPT_UM, 0u32) {
+        .Ok(p, cb) => (p, cb)
+        .Err(nt) => {
+            if !lease_heap_free3(rule_va, 0u64, 0u64) { return .StateUnavailable }
+            return .Handled(status_to_rax(nt))
+        }
+        .Unavailable => {
+            if !lease_heap_free3(rule_va, 0u64, 0u64) { return .StateUnavailable }
+            return .Handled(status_to_rax(STATUS_NOT_SUPPORTED))
+        }
+    }
+    let first_ref: u64 = 0u64
+    if p_refs != 0u64 && cb_refs >= 16u32 && guest_readable(p_refs, 16u64) {
+        let count = guest_read_u32_raw(p_refs) ?? 0u32
+        let arr_ptr = guest_read_u64_raw(p_refs + 8u64) ?? 0u64
+        if count > 0u32 && arr_ptr != 0u64 {
+            first_ref = guest_read_u64(arr_ptr) ?? 0u64
+        }
+    }
+    if first_ref == 0u64 || !guest_readable(first_ref, 48u64)
+        || (guest_read_u32_raw(first_ref) ?? 0u32) != NCRYPT_KEY_PROTECTION_INTERFACE
+    {
+        if p_refs != 0u64 { NcryptExtHost.bcrypt_free_buffer(p_refs) }
+        if !lease_heap_free3(rule_va, 0u64, 0u64) { return .StateUnavailable }
+        return .Handled(status_to_rax(STATUS_INVALID_HANDLE))
+    }
+    let psz_prov = guest_read_u64_raw(first_ref + 16u64) ?? 0u64
+    let p_um = guest_read_u64_raw(first_ref + 40u64) ?? 0u64
+    let prov_units_opt: Option<Vec<u16>> = if psz_prov != 0u64 { read_wide_units_checked(psz_prov, MAX_RULE_CHARS) } else { .None }
+    let psz_img = if p_um != 0u64 { guest_read_u64(p_um) ?? 0u64 } else { 0u64 }
+    let img_name_opt: Option<str> = if psz_img != 0u64 { read_wide_strict(psz_img, MAX_RULE_CHARS) } else { .None }
+    NcryptExtHost.bcrypt_free_buffer(p_refs)
+
+    let .Some(prov_units) = prov_units_opt else {
+        let _ = lease_heap_free3(rule_va, 0u64, 0u64)
+        return .Handled(status_to_rax(NTE_BAD_PROVIDER))
+    }
+    let .Some(image_name) = img_name_opt else {
+        let _ = lease_heap_free3(rule_va, 0u64, 0u64)
+        return .Handled(status_to_rax(NTE_BAD_PROVIDER))
+    }
+    if prov_units.is_empty() || image_name.is_empty() {
+        let _ = lease_heap_free3(rule_va, 0u64, 0u64)
+        return .Handled(status_to_rax(NTE_BAD_PROVIDER))
+    }
+    if !valid_image_query(image_name) {
+        let _ = lease_heap_free3(rule_va, 0u64, 0u64)
+        return .Handled(status_to_rax(STATUS_DLL_NOT_FOUND))
+    }
+
+    let hmod = match NcryptExtHost.module_pin(image_name) {
+        .Ok(h) => h
+        .Err(e) => {
+            let _ = lease_heap_free3(rule_va, 0u64, 0u64)
+            return .Handled(status_to_rax(e))
+        }
+    }
+    let get_iface_fn = match NcryptExtHost.module_get_interface_proc(hmod, "GetKeyProtectionInterface") {
+        .Ok(fn_va) => fn_va
+        .Err(e) => {
+            NcryptExtHost.module_release(hmod)
+            let _ = lease_heap_free3(rule_va, 0u64, 0u64)
+            return .Handled(status_to_rax(e))
+        }
+    }
+    if !NcryptExtHost.module_is_valid_proc(hmod, get_iface_fn) {
+        NcryptExtHost.module_release(hmod)
+        let _ = lease_heap_free3(rule_va, 0u64, 0u64)
+        return .Handled(status_to_rax(NTE_BAD_PROVIDER))
+    }
+
+    let prov_raw: Vec<u8> = Vec.with_capacity((prov_units.len() + 1u64) * 2u64)
+    for i in 0u64..prov_units.len() { prov_raw.push_u16_le(prov_units[i]) }
+    prov_raw.push_u16_le(0u16)
+    let prov_va: u64 = 0u64
+    let table_slot_va: u64 = 0u64
+    let handle_slot_va: u64 = 0u64
+    let .Some(st_a) = NcryptExtStateLease.take() else {
+        NcryptExtHost.module_release(hmod)
+        return .StateUnavailable
+    }
+    prov_va = heap_alloc_bytes(mut st_a, prov_raw)
+    table_slot_va = heap_alloc_zero(mut st_a, 8u64)
+    handle_slot_va = heap_alloc_zero(mut st_a, 8u64)
+    if prov_va == 0u64 || table_slot_va == 0u64 || handle_slot_va == 0u64 {
+        heap_free(mut st_a, prov_va)
+        heap_free(mut st_a, table_slot_va)
+        heap_free(mut st_a, handle_slot_va)
+        heap_free(mut st_a, rule_va)
+        NcryptExtStateLease.put(move st_a)
+        NcryptExtHost.module_release(hmod)
+        return .Handled(status_to_rax(NTE_NO_MEMORY))
+    }
+    NcryptExtStateLease.put(move st_a)
+
+    let iface_rc = match call_guest_depth_unlocked(
+        get_iface_fn, GuestCallArgs { a0: prov_va, a1: table_slot_va, a2: 0u64 }, MAX_CALLBACK_DEPTH,
+    ) {
+        .Done(v) => v
+        .DepthExceeded => {
+            let _ = lease_heap_free3(prov_va, table_slot_va, handle_slot_va)
+            let _ = lease_heap_free3(rule_va, 0u64, 0u64)
+            NcryptExtHost.module_release(hmod)
+            return .Handled(status_to_rax(NTE_INTERNAL_ERROR))
+        }
+        .StateUnavailable => {
+            NcryptExtHost.module_release(hmod)
+            return .StateUnavailable
+        }
+    }
+    let table_addr = guest_read_u64_raw(table_slot_va) ?? 0u64
+    if !lease_heap_free3(prov_va, table_slot_va, 0u64) {
+        NcryptExtHost.module_release(hmod)
+        return .StateUnavailable
+    }
+    let iface_status = match iface_rc {
+        .Some(v) => low_u32(v).cast_signed()
+        .None => NTE_NOT_SUPPORTED
+    }
+    if iface_status < 0i32 || table_addr == 0u64 || !guest_readable(table_addr, KEY_PROTECTION_TABLE_SIZE) {
+        let _ = lease_heap_free3(handle_slot_va, rule_va, 0u64)
+        NcryptExtHost.module_release(hmod)
+        return .Handled(status_to_rax(if iface_status < 0i32 { iface_status } else { NTE_BAD_PROVIDER }))
+    }
+    let major = guest_read_u16_raw(table_addr) ?? 0u16
+    if major < 1u16 {
+        let _ = lease_heap_free3(handle_slot_va, rule_va, 0u64)
+        NcryptExtHost.module_release(hmod)
+        return .Handled(status_to_rax(STATUS_NOT_SUPPORTED))
+    }
+    let pfn_open = guest_read_u64_raw(table_addr + 8u64) ?? 0u64
+    let pfn_close = guest_read_u64_raw(table_addr + 16u64) ?? 0u64
+    let pfn_protect = guest_read_u64_raw(table_addr + 24u64) ?? 0u64
+    let pfn_unprotect = guest_read_u64_raw(table_addr + 32u64) ?? 0u64
+    if !NcryptExtHost.module_is_valid_proc(hmod, pfn_open)
+        || !NcryptExtHost.module_is_valid_proc(hmod, pfn_close)
+        || !NcryptExtHost.module_is_valid_proc(hmod, pfn_protect)
+        || !NcryptExtHost.module_is_valid_proc(hmod, pfn_unprotect)
+    {
+        let _ = lease_heap_free3(handle_slot_va, rule_va, 0u64)
+        NcryptExtHost.module_release(hmod)
+        return .Handled(status_to_rax(NTE_BAD_PROVIDER))
+    }
+
+    let open_rc = match call_guest_depth_unlocked(
+        pfn_open, GuestCallArgs { a0: handle_slot_va, a1: rule_va, a2: dw_flags.to_u64() }, MAX_CALLBACK_DEPTH,
+    ) {
+        .Done(v) => v
+        .DepthExceeded => {
+            let _ = lease_heap_free3(handle_slot_va, rule_va, 0u64)
+            NcryptExtHost.module_release(hmod)
+            return .Handled(status_to_rax(NTE_INTERNAL_ERROR))
+        }
+        .StateUnavailable => {
+            NcryptExtHost.module_release(hmod)
+            return .StateUnavailable
+        }
+    }
+    let provider_handle = guest_read_u64_raw(handle_slot_va) ?? 0u64
+    if !lease_heap_free3(handle_slot_va, rule_va, 0u64) {
+        NcryptExtHost.module_release(hmod)
+        return .StateUnavailable
+    }
+    let open_status = match open_rc {
+        .Some(v) => low_u32(v).cast_signed()
+        .None => NTE_NOT_SUPPORTED
+    }
+    let inner = ProtectorInner { hmod, provider_handle, pfn_close, pfn_protect, pfn_unprotect }
+    if open_status != ERROR_SUCCESS {
+        let _ = finish_close_protector_unlocked(inner)
+        return .Handled(status_to_rax(open_status))
+    }
+    if !guest_writable(ph_protector, 8u64) {
+        let _ = finish_close_protector_unlocked(inner)
+        return .Handled(status_to_rax(NTE_INVALID_PARAMETER))
+    }
+    let fin_err: i32 = ERROR_SUCCESS
+    let .Some(st_f) = NcryptExtStateLease.take() else {
+        let _ = finish_close_protector_unlocked(inner)
+        return .StateUnavailable
+    }
+    if st_f.destroyed {
+        fin_err = NTE_INVALID_HANDLE
+    } else if protector_total_count(st_f) >= MAX_LIVE_PROTECTORS {
+        fin_err = NTE_NO_MEMORY
+    } else if alloc_protector_handle(mut st_f) is .Some(handle) {
+        if guest_write_u64_raw(ph_protector, handle) {
+            st_f.protectors.live.insert(handle, ProtectorHandleSlot { inner, handle_refs: 1u64, in_flight: 0u64 })
+        } else {
+            fin_err = NTE_INVALID_PARAMETER
+        }
+    } else {
+        fin_err = NTE_NO_MEMORY
+    }
+    NcryptExtStateLease.put(move st_f)
+    if fin_err != ERROR_SUCCESS {
+        let _ = finish_close_protector_unlocked(inner)
+        return .Handled(status_to_rax(fin_err))
+    }
+    .Handled(status_to_rax(ERROR_SUCCESS))
+}
+
+priv fn protect_key_unlocked(
+    h_protector: u64,
+    p_rule: u64,
+    pb_key: u64,
+    cb_key: u32,
+    p_mem_para: u64,
+    h_wnd: u64,
+    pp_protected_key: u64,
+    dw_flags: u32,
+) -> NcryptExtUnlockedResult needs { port_guest_mem.GuestMemSys, NcryptExtHost, NcryptExtStateLease } {
+    let .Some(st0) = NcryptExtStateLease.take() else { return .StateUnavailable }
+    let inner = match acquire_in_flight(mut st0, h_protector) {
+        .Ok(v) => v
+        .Err(e) => {
+            NcryptExtStateLease.put(move st0)
+            return .Handled(status_to_rax(e))
+        }
+    }
+    NcryptExtStateLease.put(move st0)
+    if pp_protected_key == 0u64 || !guest_writable(pp_protected_key, 8u64)
+        || p_rule == 0u64 || !guest_readable(p_rule, 1u64)
+    {
+        if !release_in_flight_unlocked(h_protector) { return .StateUnavailable }
+        return .Handled(status_to_rax(NTE_INVALID_PARAMETER))
+    }
+    if cb_key > 0u32 && (pb_key == 0u64 || !guest_readable(pb_key, cb_key.to_u64())
+        || spans_overlap(pb_key, cb_key.to_u64(), pp_protected_key, 8u64))
+    {
+        if !release_in_flight_unlocked(h_protector) { return .StateUnavailable }
+        return .Handled(status_to_rax(NTE_INVALID_PARAMETER))
+    }
+    if p_mem_para != 0u64 {
+        let bad_ov = spans_overlap(p_mem_para, 24u64, pp_protected_key, 8u64)
+        let vr = if bad_ov { NTE_INVALID_PARAMETER } else { validate_caller_mem_para(p_mem_para) }
+        if vr != ERROR_SUCCESS {
+            if !release_in_flight_unlocked(h_protector) { return .StateUnavailable }
+            return .Handled(status_to_rax(vr))
+        }
+    }
+    let _ = guest_write_u64_raw(pp_protected_key, 0u64)
+    let staged_para: u64 = 0u64
+    let stage_err: i32 = ERROR_SUCCESS
+    let .Some(st1) = NcryptExtStateLease.take() else { return .StateUnavailable }
+    if st1.callback_depth >= MAX_CALLBACK_DEPTH {
+        stage_err = NTE_INTERNAL_ERROR
+    } else if p_mem_para == 0u64 {
+        match stage_default_alloc_para(mut st1) {
+            .Ok(va) => staged_para = va
+            .Err(e) => stage_err = e
+        }
+    }
+    NcryptExtStateLease.put(move st1)
+    if stage_err != ERROR_SUCCESS {
+        if !release_in_flight_unlocked(h_protector) { return .StateUnavailable }
+        return .Handled(status_to_rax(stage_err))
+    }
+    let mem_arg = if p_mem_para == 0u64 { staged_para } else { p_mem_para }
+    if !NcryptExtHost.module_is_valid_proc(inner.hmod, inner.pfn_protect) {
+        let _ = lease_heap_free3(staged_para, 0u64, 0u64)
+        if !release_in_flight_unlocked(h_protector) { return .StateUnavailable }
+        return .Handled(status_to_rax(NTE_BAD_PROVIDER))
+    }
+    let rc_out = call_guest_depth_unlocked(
+        inner.pfn_protect,
+        GuestCallArgs {
+            a0: inner.provider_handle
+            a1: p_rule
+            a2: pb_key
+            a3: cb_key.to_u64()
+            a4: mem_arg
+            a5: h_wnd
+            a6: pp_protected_key
+            a7: dw_flags.to_u64()
+        },
+        MAX_CALLBACK_DEPTH,
+    )
+    let freed = lease_heap_free3(staged_para, 0u64, 0u64)
+    let rel = release_in_flight_unlocked(h_protector)
+    let status = match rc_out {
+        .Done(.Some(v)) => low_u32(v).cast_signed()
+        .Done(.None) => NTE_NOT_SUPPORTED
+        .DepthExceeded => NTE_INTERNAL_ERROR
+        .StateUnavailable => return .StateUnavailable
+    }
+    if !freed || !rel { return .StateUnavailable }
+    if !guest_writable(pp_protected_key, 8u64) { return .Handled(status_to_rax(NTE_INVALID_PARAMETER)) }
+    if status != ERROR_SUCCESS { let _ = guest_write_u64_raw(pp_protected_key, 0u64) }
+    .Handled(status_to_rax(status))
+}
+
+priv fn unprotect_key_unlocked(
+    h_protector: u64,
+    p_protected_key: u64,
+    p_mem_para: u64,
+    h_wnd: u64,
+    ppb_key: u64,
+    pcb_key: u64,
+    dw_flags: u32,
+) -> NcryptExtUnlockedResult needs { port_guest_mem.GuestMemSys, NcryptExtHost, NcryptExtStateLease } {
+    let .Some(st0) = NcryptExtStateLease.take() else { return .StateUnavailable }
+    let inner = match acquire_in_flight(mut st0, h_protector) {
+        .Ok(v) => v
+        .Err(e) => {
+            NcryptExtStateLease.put(move st0)
+            return .Handled(status_to_rax(e))
+        }
+    }
+    NcryptExtStateLease.put(move st0)
+    if ppb_key == 0u64 || pcb_key == 0u64
+        || !guest_writable(ppb_key, 8u64) || !guest_writable(pcb_key, 4u64)
+        || spans_overlap(ppb_key, 8u64, pcb_key, 4u64)
+        || p_protected_key == 0u64 || !guest_readable(p_protected_key, 1u64)
+        || spans_overlap(p_protected_key, 1u64, ppb_key, 8u64)
+        || spans_overlap(p_protected_key, 1u64, pcb_key, 4u64)
+    {
+        if !release_in_flight_unlocked(h_protector) { return .StateUnavailable }
+        return .Handled(status_to_rax(NTE_INVALID_PARAMETER))
+    }
+    if p_mem_para != 0u64 {
+        let bad_ov = spans_overlap(p_mem_para, 24u64, ppb_key, 8u64)
+            || spans_overlap(p_mem_para, 24u64, pcb_key, 4u64)
+        let vr = if bad_ov { NTE_INVALID_PARAMETER } else { validate_caller_mem_para(p_mem_para) }
+        if vr != ERROR_SUCCESS {
+            if !release_in_flight_unlocked(h_protector) { return .StateUnavailable }
+            return .Handled(status_to_rax(vr))
+        }
+    }
+    let _ = guest_write_u64_raw(ppb_key, 0u64)
+    let _ = guest_write_u32_raw(pcb_key, 0u32)
+    let staged_para: u64 = 0u64
+    let stage_err: i32 = ERROR_SUCCESS
+    let .Some(st1) = NcryptExtStateLease.take() else { return .StateUnavailable }
+    if st1.callback_depth >= MAX_CALLBACK_DEPTH {
+        stage_err = NTE_INTERNAL_ERROR
+    } else if p_mem_para == 0u64 {
+        match stage_default_alloc_para(mut st1) {
+            .Ok(va) => staged_para = va
+            .Err(e) => stage_err = e
+        }
+    }
+    NcryptExtStateLease.put(move st1)
+    if stage_err != ERROR_SUCCESS {
+        if !release_in_flight_unlocked(h_protector) { return .StateUnavailable }
+        return .Handled(status_to_rax(stage_err))
+    }
+    let mem_arg = if p_mem_para == 0u64 { staged_para } else { p_mem_para }
+    if !NcryptExtHost.module_is_valid_proc(inner.hmod, inner.pfn_unprotect) {
+        let _ = lease_heap_free3(staged_para, 0u64, 0u64)
+        if !release_in_flight_unlocked(h_protector) { return .StateUnavailable }
+        return .Handled(status_to_rax(NTE_BAD_PROVIDER))
+    }
+    let rc_out = call_guest_depth_unlocked(
+        inner.pfn_unprotect,
+        GuestCallArgs {
+            a0: inner.provider_handle
+            a1: p_protected_key
+            a2: mem_arg
+            a3: h_wnd
+            a4: ppb_key
+            a5: pcb_key
+            a6: dw_flags.to_u64()
+        },
+        MAX_CALLBACK_DEPTH,
+    )
+    let freed = lease_heap_free3(staged_para, 0u64, 0u64)
+    let rel = release_in_flight_unlocked(h_protector)
+    let status = match rc_out {
+        .Done(.Some(v)) => low_u32(v).cast_signed()
+        .Done(.None) => NTE_NOT_SUPPORTED
+        .DepthExceeded => NTE_INTERNAL_ERROR
+        .StateUnavailable => return .StateUnavailable
+    }
+    if !freed || !rel { return .StateUnavailable }
+    let key_valid = guest_writable(ppb_key, 8u64)
+    let len_valid = guest_writable(pcb_key, 4u64)
+    if status != ERROR_SUCCESS || !key_valid || !len_valid {
+        if key_valid { let _ = guest_write_u64_raw(ppb_key, 0u64) }
+        if len_valid { let _ = guest_write_u32_raw(pcb_key, 0u32) }
+        if !key_valid || !len_valid { return .Handled(status_to_rax(NTE_INVALID_PARAMETER)) }
+    }
+    .Handled(status_to_rax(status))
+}
+
+/// Dispatch callback-invoking `ncrypt.dll` exports (`NCryptStreamUpdate` `38`,
+/// plus key-protector router exports `0`, `25`, `27`, `40`) using
+/// `NcryptExtStateLease` so guest callbacks run without holding the
+/// `NcryptExtState` slot lease.
 pub fn try_dispatch_unlocked(
     va: u64,
     a: Win64Args,
 ) -> NcryptExtUnlockedResult needs { port_guest_mem.GuestMemSys, win32_bcrypt.BcryptAppleFfi, NcryptExtHost, NcryptExtStateLease } {
     let .Some(id) = export_id_from_va(DISPATCH_BASE, DISPATCH_STRIDE, va) else {
         return .Fallback
+    }
+    if id == 0u32 {
+        return close_key_protector_unlocked(a.rcx)
+    }
+    if id == 25u32 {
+        return open_key_protector_unlocked(a.rcx, a.rdx, low_u32(a.r8))
+    }
+    if id == 27u32 {
+        let bad = status_to_rax(NTE_INVALID_PARAMETER)
+        let .Some(s4) = sarg(a, 4u64) else { return .Handled(bad) }
+        let .Some(s5) = sarg(a, 5u64) else { return .Handled(bad) }
+        let .Some(s6) = sarg(a, 6u64) else { return .Handled(bad) }
+        let .Some(s7) = sarg(a, 7u64) else { return .Handled(bad) }
+        return protect_key_unlocked(a.rcx, a.rdx, a.r8, low_u32(a.r9), s4, s5, s6, low_u32(s7))
+    }
+    if id == 40u32 {
+        let bad = status_to_rax(NTE_INVALID_PARAMETER)
+        let .Some(s4) = sarg(a, 4u64) else { return .Handled(bad) }
+        let .Some(s5) = sarg(a, 5u64) else { return .Handled(bad) }
+        let .Some(s6) = sarg(a, 6u64) else { return .Handled(bad) }
+        return unprotect_key_unlocked(a.rcx, a.rdx, a.r8, a.r9, s4, s5, low_u32(s6))
     }
     if id != 38u32 {
         return .Fallback

@@ -1072,18 +1072,20 @@ pub fn reg_query_info_key_w(
         .Err(err) => return err.win32_code()
     }
     let class_len = win32_rt_base.utf16_code_unit_len(info.class_name)
+    let class_more_data = false
     if lp_class != 0 {
         let .Some(class_cap) = guest_read_u32(lpcch_class) else {
             return ERROR_INVALID_PARAMETER
         }
         if class_cap.to_u64() < class_len + 1 {
             let _ = guest_write_u32(lpcch_class, class_len.to_u32())
-            return ERROR_MORE_DATA
+            class_more_data = true
+        } else {
+            if write_guest_reg_str(lp_class, class_cap.to_u64(), info.class_name, true) is .Err(code) {
+                return code
+            }
+            let _ = guest_write_u32(lpcch_class, class_len.to_u32())
         }
-        if write_guest_reg_str(lp_class, class_cap.to_u64(), info.class_name, true) is .Err(code) {
-            return code
-        }
-        let _ = guest_write_u32(lpcch_class, class_len.to_u32())
     } else if lpcch_class != 0 {
         let _ = guest_write_u32(lpcch_class, class_len.to_u32())
     }
@@ -1097,5 +1099,5 @@ pub fn reg_query_info_key_w(
     if lpft_last_write_time != 0 {
         let _ = guest_write_u64(lpft_last_write_time, info.last_write_ft)
     }
-    ERROR_SUCCESS
+    if class_more_data { ERROR_MORE_DATA } else { ERROR_SUCCESS }
 }

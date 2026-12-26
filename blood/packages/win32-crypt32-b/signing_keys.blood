@@ -720,9 +720,46 @@ pub fn cert_create_self_sign_certificate(
         }
         .Some(move m)
     }
-    let .Some(cert_va) = create_cert_context_internal(mut state, der.view_of(), 0u64, 1u64, false) else {
+    let ext_res = Crypt32BHost.ext_cert_create(1u32, der.view_of())
+    let cert_va: u64 = if ext_res.ok && ext_res.val != 0u64 {
+        let eva = ext_res.val
+        if state.certs.remove(eva) is .Some(old) {
+            release_provider_id(mut state, old.provider_id)
+            if old.header_va != 0u64 { heap_free_ptr(mut state, old.header_va) }
+            release_cert_shared(mut state, old.shared_id)
+        }
+        let sid = alloc_shared_id(mut state)
+        state.cert_shared.insert(sid, CertShared {
+            refs: 1u64
+            der: clone_bytes(der.view_of())
+            der_va: 0u64
+            info_va: 0u64
+            public_props: []
+        })
+        state.certs.insert(eva, CertRec {
+            shared_id: sid
+            header_va: 0u64
+            store_handle: 0u64
+            refcount: 1u64
+            read_only: false
+            has_peer_verify: false
+            owned_store: 0u64
+            local_props: []
+            key_prov_info: .None
+            provider_id: 0u64
+            has_private_key_pkcs8: false
+        })
+        eva
+    } else if ext_res.err == ERROR_NOT_SUPPORTED {
+        let .Some(lva) = create_cert_context_internal(mut state, der.view_of(), 0u64, 1u64, false) else {
+            release_host_provider_handle(ph, ps)
+            set_last_error(ERROR_INVALID_DATA)
+            return 0u64
+        }
+        lva
+    } else {
         release_host_provider_handle(ph, ps)
-        set_last_error(ERROR_INVALID_DATA)
+        set_last_error(ext_res.err)
         return 0u64
     }
     if meta is .Some(mv) {
@@ -1048,6 +1085,73 @@ priv fn acquire_cert_private_key(
     (false, last_err, 0u64, 0u32, false)
 }
 
+priv fn verify_ext_cert_sidecar_live(
+    mut state: Crypt32BState,
+    cert_va: u64,
+) -> bool needs { port_guest_mem.GuestMemSys, Crypt32BHost } {
+    let sid = 0u64
+    if state.certs.get_view(cert_va) is .Some(c) {
+        if c.header_va != 0u64 { return true }
+        sid = c.shared_id
+    } else {
+        return true
+    }
+    let live_ok = false
+    if can_read(cert_va, 40u64) {
+        let pb = rd_u64(cert_va + 8u64)
+        let cb = rd_u32(cert_va + 16u64)
+        if state.cert_shared.get_view(sid) is .Some(cs) {
+            if pb != 0u64 && cb.to_u64() == cs.der.len() && can_read(pb, cb.to_u64()) {
+                if read_guest_input(pb, cb, MAX_BLOB_BYTES) is .Some(live) {
+                    live_ok = slice_eq(live.view_of(), cs.der.view_of())
+                }
+            }
+        }
+    }
+    if live_ok { return true }
+    if state.certs.remove(cert_va) is .Some(stale) {
+        release_provider_id(mut state, stale.provider_id)
+        release_cert_shared(mut state, stale.shared_id)
+    }
+    false
+}
+
+priv fn gc_dead_ext_cert_sidecars(
+    mut state: Crypt32BState,
+) needs { port_guest_mem.GuestMemSys, Crypt32BHost } {
+    let ext_vas: Vec<u64> = []
+    for k in state.certs.keys_view() {
+        if state.certs.get_view(k) is .Some(c) && c.header_va == 0u64 {
+            ext_vas.push(k)
+        }
+    }
+    for i in 0u64..ext_vas.len() {
+        let _ = verify_ext_cert_sidecar_live(mut state, ext_vas[i])
+    }
+}
+
+priv fn resolve_ext_store_copy_sidecar(
+    state: Crypt32BState,
+    cert_va: u64,
+) -> Option<u64> needs { port_guest_mem.GuestMemSys, Crypt32BHost } {
+    if state.certs.contains(cert_va) || !can_read(cert_va, 40u64) { return .None }
+    if rd_u64(cert_va + 32u64) == 0u64 { return .None }
+    let pb = rd_u64(cert_va + 8u64)
+    let cb = rd_u32(cert_va + 16u64)
+    if pb == 0u64 || cb == 0u32 { return .None }
+    let .Some(der) = read_guest_input(pb, cb, MAX_BLOB_BYTES) else { return .None }
+    for k in state.certs.keys_view() {
+        if state.certs.get_view(k) is .Some(c) {
+            if c.header_va == 0u64 && (c.provider_id != 0u64 || c.key_prov_info.is_some()) {
+                if state.cert_shared.get_view(c.shared_id) is .Some(cs) {
+                    if slice_eq(der.view_of(), cs.der.view_of()) { return .Some(k) }
+                }
+            }
+        }
+    }
+    .None
+}
+
 pub fn crypt_acquire_certificate_private_key(
     mut state: Crypt32BState,
     cert_va: u64,
@@ -1077,7 +1181,11 @@ pub fn crypt_acquire_certificate_private_key(
     {
         return crypt_error(ERROR_INVALID_PARAMETER)
     }
-    let (ok, err, ph, ps, cached) = acquire_cert_private_key(mut state, cert_va, flags, 0u32)
+    if !verify_ext_cert_sidecar_live(mut state, cert_va) {
+        return crypt_error(ERROR_INVALID_HANDLE)
+    }
+    let lookup_va = resolve_ext_store_copy_sidecar(state, cert_va) ?? cert_va
+    let (ok, err, ph, ps, cached) = acquire_cert_private_key(mut state, lookup_va, flags, 0u32)
     if !ok { return crypt_error(err) }
     if (flags & 0x80u32) != 0u32 && ps != CNG_KEY_SPEC {
         let sr = Crypt32BHost.capi_set_prov_param(ph, 1u32, params_va, 0u32)
@@ -1105,7 +1213,11 @@ pub fn crypt_find_certificate_key_prov_info(
         + (if (cng_bits & 0x20000u32) != 0u32 { 1u32 } else { 0u32 })
         + (if (cng_bits & 0x40000u32) != 0u32 { 1u32 } else { 0u32 })
     if (flags & (0xFFFF_FFFFu32 ^ 0x70043u32)) != 0u32 || cng_ones > 1u32 { return crypt_error(NTE_BAD_FLAGS) }
-    let (ok, err, ph, ps, cached) = acquire_cert_private_key(mut state, cert_va, (flags & (0xFFFF_FFFFu32 ^ 3u32)) | 4u32, flags & 3u32)
+    if !verify_ext_cert_sidecar_live(mut state, cert_va) {
+        return crypt_error(ERROR_INVALID_HANDLE)
+    }
+    let lookup_va = resolve_ext_store_copy_sidecar(state, cert_va) ?? cert_va
+    let (ok, err, ph, ps, cached) = acquire_cert_private_key(mut state, lookup_va, (flags & (0xFFFF_FFFFu32 ^ 3u32)) | 4u32, flags & 3u32)
     if ok {
         if !cached { release_host_provider_handle(ph, ps) }
         return WIN32_TRUE

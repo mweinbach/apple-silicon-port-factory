@@ -202,6 +202,12 @@ priv struct ProvEntry {
     refcount: u64
     next_enum_alg: u32
     client_window: u64 = 0
+    keyx_native: u64 = 0
+    keyx_bits: u32 = 0
+    keyx_exportable: bool = false
+    sign_native: u64 = 0
+    sign_bits: u32 = 0
+    sign_exportable: bool = false
 }
 
 priv struct HashEntry {
@@ -227,6 +233,11 @@ priv struct KeyEntry {
     native_handle: u64
     base_iv: Vec<u8>
     cur_iv: Vec<u8>
+    is_rsa: bool = false
+    is_private: bool = false
+    block_bytes: u32 = 16
+    key_spec: u32 = 0
+    raw_key_bytes: u32 = 0
 }
 
 @derive(Copy, Eq)
@@ -368,6 +379,9 @@ pub struct CryptExtraState {
     priv keys: win32_rt_base.HandleTable<KeyEntry>
     priv live_keys: Set<u64>
     priv keysets: Set<str>
+    priv keyset_keys: Map<str, StoredRsaPair>
+    priv retired_rsa: Vec<u64>
+    priv prov_defaults: Map<str, Option<str>>
     priv asn1: win32_rt_base.HandleTable<Asn1Ref>
     priv asn1_mods: win32_rt_base.HandleTable<Asn1ModuleEntry>
     priv asn1_encs: win32_rt_base.HandleTable<Asn1EncoderEntry>
@@ -408,6 +422,9 @@ priv fn new_crypt_extra_state(uses_external_crypt32: bool) -> CryptExtraState {
         keys: win32_rt_base.HandleTable.new()
         live_keys: Set.new()
         keysets: Set.new()
+        keyset_keys: Map.new()
+        retired_rsa: Vec.new()
+        prov_defaults: Map.new()
         asn1: win32_rt_base.HandleTable.new()
         asn1_mods: win32_rt_base.HandleTable.new()
         asn1_encs: win32_rt_base.HandleTable.new()
@@ -643,9 +660,7 @@ pub fn CryptExtraState.destroy(
     for h in key_ids {
         if (try state.keys.close(h)) is .Ok(.Destroyed { value, .. }) {
             let entry = move value
-            if entry.native_handle != 0 {
-                let _ = win32_bcrypt.BcryptAppleFfi.cipher_destroy(entry.native_handle)
-            }
+            destroy_key_native(entry)
             if !entry.base_iv.is_empty() {
                 win32_bcrypt.secure_zero(mut entry.base_iv.view_of_mut())
             }
@@ -656,8 +671,36 @@ pub fn CryptExtraState.destroy(
     }
     state.keys = win32_rt_base.HandleTable.new()
 
+    let prov_ids: Vec<u64> = Vec.new()
+    for h in state.live_provs.items_view() {
+        prov_ids.push(h)
+    }
     state.live_provs = Set.new()
+    for h in prov_ids {
+        if (try state.provs.close(h)) is .Ok(.Destroyed { value, .. }) {
+            if value.keyx_native != 0 {
+                let _ = win32_bcrypt.BcryptAppleFfi.rsa_destroy(value.keyx_native)
+            }
+            if value.sign_native != 0 {
+                let _ = win32_bcrypt.BcryptAppleFfi.rsa_destroy(value.sign_native)
+            }
+        }
+    }
     state.provs = win32_rt_base.HandleTable.new()
+    let ks_keys: Vec<str> = Vec.new()
+    for k in state.keyset_keys.keys_view() { ks_keys.push(k.clone()) }
+    for k in ks_keys {
+        if state.keyset_keys.remove(k) is .Some(pair) {
+            destroy_stored_rsa_pair(pair)
+        }
+    }
+    state.keyset_keys = Map.new()
+    for i in 0u64..state.retired_rsa.len() {
+        let rh = state.retired_rsa[i]
+        if rh != 0u64 { let _ = win32_bcrypt.BcryptAppleFfi.rsa_destroy(rh) }
+    }
+    state.retired_rsa = Vec.new()
+    state.prov_defaults = Map.new()
     state.keysets = Set.new()
     state.live_asn1 = Set.new()
     state.asn1 = win32_rt_base.HandleTable.new()

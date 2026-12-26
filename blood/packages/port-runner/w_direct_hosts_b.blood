@@ -7,6 +7,124 @@ namespace port_runner
 // 3. `RunnerBcryptSspiExtHost` (`win32-bcrypt-sspi-ext`, slot `0x6C`)
 // ---------------------------------------------------------------------------
 
+priv const WDH_STATUS_INVALID_PARAMETER: i32 = -0x3FFF_FFF3i32
+priv const WDH_STATUS_NO_MEMORY: i32 = -0x3FFF_FFE9i32
+
+priv fn wdh_ext_bcrypt(
+    va: u64,
+    rcx: u64,
+    rdx: u64,
+    r8: u64,
+    r9: u64,
+) -> Option<u64> needs { RunnerBaseLayers } {
+    match ExtDispatch.call_ext_cold(.Bcrypt(va), rcx, rdx, r8, r9, 0u64, 0u64, 0u64, 0u64, 0u64, 0u64) {
+        .Continue(rax) => .Some(rax)
+        _ => .None
+    }
+}
+
+priv fn wdh_digest_from_code(code: u32) -> Option<win32_bcrypt_sspi_ext.DigestKind> {
+    match code {
+        1u32 => .Some(.Md5)
+        2u32 => .Some(.Sha1)
+        3u32 => .Some(.Sha256)
+        4u32 => .Some(.Sha384)
+        5u32 => .Some(.Sha512)
+        _ => .None
+    }
+}
+
+priv fn wdh_digest_to_code(d: win32_bcrypt_sspi_ext.DigestKind) -> u64 {
+    match d {
+        .Md5 => 1u64
+        .Sha1 => 2u64
+        .Sha256 => 3u64
+        .Sha384 => 4u64
+        .Sha512 => 5u64
+    }
+}
+
+priv fn wdh_kdf_from_code(code: u8) -> Option<win32_bcrypt_sspi_ext.KdfAlgorithm> {
+    match code {
+        0u8 => .Some(.Capi)
+        1u8 => .Some(.Pbkdf2)
+        2u8 => .Some(.Counter)
+        3u8 => .Some(.Concat)
+        4u8 => .Some(.Tls11)
+        5u8 => .Some(.Tls12)
+        6u8 => .Some(.Hkdf)
+        _ => .None
+    }
+}
+
+priv fn wdh_read_kdf_key(va: u64, cap: u64) -> Option<win32_bcrypt_sspi_ext.HostKdfKey> needs { port_guest_mem.GuestMemSys } {
+    if cap < 8u64 { return .None }
+    let alg = wdh_kdf_from_code(port_guest_mem.GuestMemSys.rd_u8(va))?
+    let dcode = port_guest_mem.GuestMemSys.rd_u8(va + 1u64).to_u32()
+    let digest: Option<win32_bcrypt_sspi_ext.DigestKind> = if dcode == 0u32 {
+        .None
+    } else {
+        .Some(wdh_digest_from_code(dcode)?)
+    }
+    let finalized = port_guest_mem.GuestMemSys.rd_u8(va + 2u64) != 0u8
+    let slen = port_guest_mem.GuestMemSys.rd_u32(va + 4u64).to_u64()
+    if slen > cap - 8u64 { return .None }
+    let secret = Vec.zeroed_u8(slen)
+    if slen > 0u64 {
+        port_guest_mem.GuestMemSys.read_into(va + 8u64, mut secret.view_of_mut(), slen)
+    }
+    .Some(win32_bcrypt_sspi_ext.HostKdfKey {
+        algorithm: alg
+        secret: move secret
+        digest
+        finalized
+    })
+}
+
+priv fn wdh_reg_query_hklm_large(
+    h: RunnerHandle,
+    subkey: str,
+    value_name: str,
+) -> Option<(u32, Vec<u8>)> needs { RunnerHostServices, RunnerBaseLayers } {
+    let .Some(page) = acquire_burst_page(h) else { return .None }
+    defer release_burst_page(h, page)
+    let base = page.0
+    if wave_stage_utf16z(base, 4096u64, subkey).is_none() { return .None }
+    if wave_stage_utf16z(base + 4096u64, 4096u64, value_name).is_none() { return .None }
+    let hkey_va = base + 8192u64
+    let type_va = base + 8200u64
+    let cb_va = base + 8208u64
+    port_guest_mem.GuestMemSys.wr_u64(hkey_va, 0u64)
+    let oa: [u64; 5] = [WDH_HKEY_LOCAL_MACHINE, base, 0u64, WDH_KEY_READ, hkey_va]
+    let .Some(st_o) = wdh_call_u64(h, "advapi32.dll", "RegOpenKeyExW", oa) else { return .None }
+    if u32_lo(st_o) != 0u32 { return .None }
+    let hk = port_guest_mem.GuestMemSys.rd_u64(hkey_va)
+    defer {
+        let ca: [u64; 1] = [hk]
+        let _ = wdh_call_u64(h, "advapi32.dll", "RegCloseKey", ca)
+    }
+    port_guest_mem.GuestMemSys.wr_u32(type_va, 0u32)
+    port_guest_mem.GuestMemSys.wr_u32(cb_va, 0u32)
+    let q0: [u64; 6] = [hk, base + 4096u64, 0u64, type_va, 0u64, cb_va]
+    let .Some(st0) = wdh_call_u64(h, "advapi32.dll", "RegQueryValueExW", q0) else { return .None }
+    let rc0 = u32_lo(st0)
+    if rc0 != 0u32 && rc0 != 234u32 { return .None }
+    let need = port_guest_mem.GuestMemSys.rd_u32(cb_va).to_u64()
+    if need == 0u64 || need > 65_536u64 { return .None }
+    let .Some(sc) = wdh_alloc_scratch(need) else { return .None }
+    defer wdh_free_scratch(sc)
+    port_guest_mem.GuestMemSys.wr_u32(cb_va, need.to_u32())
+    let q1: [u64; 6] = [hk, base + 4096u64, 0u64, type_va, sc.0, cb_va]
+    let .Some(st1) = wdh_call_u64(h, "advapi32.dll", "RegQueryValueExW", q1) else { return .None }
+    if u32_lo(st1) != 0u32 { return .None }
+    let vt = port_guest_mem.GuestMemSys.rd_u32(type_va)
+    let got = port_guest_mem.GuestMemSys.rd_u32(cb_va).to_u64()
+    if got > need { return .None }
+    let out = Vec.zeroed_u8(got)
+    if got > 0u64 { port_guest_mem.GuestMemSys.read_into(sc.0, mut out.view_of_mut(), got) }
+    .Some((vt, move out))
+}
+
 priv layer RunnerBcryptSspiExtHost(
     move h: RunnerHandle,
 ): win32_bcrypt_sspi_ext.BcryptSspiExtHost needs { RunnerHostServices, RunnerBaseLayers } {
@@ -115,8 +233,32 @@ priv layer RunnerBcryptSspiExtHost(
     fn computer_name() -> Option<str> { .Some(wdh_computer_name(h)) }
     fn lsa_policy_change_notify(_class: u32, _event: u64, _register: bool) -> Option<i32> { .None }
 
-    fn extra_algorithms() -> Vec<win32_bcrypt_sspi_ext.CngAlgInfo> { [] }
-    fn schannel_suite_names() -> Vec<str> { [] }
+    fn extra_algorithms() -> Vec<win32_bcrypt_sspi_ext.CngAlgInfo> {
+        [
+            win32_bcrypt_sspi_ext.CngAlgInfo { name: "DES", interface_class: 1u32 },
+            win32_bcrypt_sspi_ext.CngAlgInfo { name: "3DES", interface_class: 1u32 },
+            win32_bcrypt_sspi_ext.CngAlgInfo { name: "3DES_112", interface_class: 1u32 },
+            win32_bcrypt_sspi_ext.CngAlgInfo { name: "RC2", interface_class: 1u32 },
+            win32_bcrypt_sspi_ext.CngAlgInfo { name: "RC4", interface_class: 1u32 },
+            win32_bcrypt_sspi_ext.CngAlgInfo { name: "MD4", interface_class: 2u32 },
+            win32_bcrypt_sspi_ext.CngAlgInfo { name: "ECDH_P256", interface_class: 4u32 },
+            win32_bcrypt_sspi_ext.CngAlgInfo { name: "ECDH_P384", interface_class: 4u32 },
+            win32_bcrypt_sspi_ext.CngAlgInfo { name: "ECDH_P521", interface_class: 4u32 },
+            win32_bcrypt_sspi_ext.CngAlgInfo { name: "RSA_SIGN", interface_class: 5u32 },
+            win32_bcrypt_sspi_ext.CngAlgInfo { name: "ECDSA_P256", interface_class: 5u32 },
+            win32_bcrypt_sspi_ext.CngAlgInfo { name: "ECDSA_P384", interface_class: 5u32 },
+            win32_bcrypt_sspi_ext.CngAlgInfo { name: "ECDSA_P521", interface_class: 5u32 },
+        ]
+    }
+
+    fn schannel_suite_names() -> Vec<str> {
+        // Pure static catalog read (never acquires `WDIR_SLOT_NCRYPT_EXT`).
+        let out: Vec<str> = Vec.with_capacity(win32_ncrypt_ext.SSL_SUITE_COUNT)
+        for i in 0u64..win32_ncrypt_ext.SSL_SUITE_COUNT {
+            out.push(win32_ncrypt_ext.SSL_SUITES[i].name.clone())
+        }
+        move out
+    }
     fn resolve_bcrypt_export(name: str) -> Option<u64> { wave_resolve_export_va(h, "bcrypt.dll", name) }
 
     fn bcrypt_open_algorithm_provider(ph_alg: u64, psz_alg_id: u64, psz_impl: u64, flags: u32) -> i32 {
@@ -127,19 +269,189 @@ priv layer RunnerBcryptSspiExtHost(
         }
     }
 
-    fn bcrypt_classify_alg(_handle: u64) -> win32_bcrypt_sspi_ext.BcryptAlgClass { .Invalid }
-    fn bcrypt_peek_capi_hash(_handle: u64) -> Option<u32> { .None }
-    fn bcrypt_consume_capi_hash(_handle: u64) -> win32_bcrypt_sspi_ext.HostCapiHash { .NotSupported }
-    fn bcrypt_lookup_kdf_key(_handle: u64) -> win32_bcrypt_sspi_ext.HostKdfLookup { .NotFound }
-    fn bcrypt_generate_key_pair(_ac: win32_bcrypt_sspi_ext.BcryptAlgClass, _len: u32, _f: u32) -> win32_bcrypt_sspi_ext.HostKeyPairResult {
-        win32_bcrypt_sspi_ext.HostKeyPairResult { status: WDH_STATUS_NOT_SUPPORTED, handle: 0u64 }
+    fn bcrypt_classify_alg(handle: u64) -> win32_bcrypt_sspi_ext.BcryptAlgClass {
+        let .Some(v) = wdh_ext_bcrypt(win32_bcrypt.INTERNAL_CLASSIFY_ALG, handle, 0u64, 0u64, 0u64) else {
+            return .Invalid
+        }
+        match v {
+            0u64 => .Invalid
+            1u64 => .Symmetric(false)
+            2u64 => .Symmetric(true)
+            3u64 => .Hash
+            4u64 => .Rsa
+            5u64 => .Rng
+            0x10u64 => .Ecdsa(.None)
+            0x11u64 => .Ecdsa(.Some(.P256))
+            0x12u64 => .Ecdsa(.Some(.P384))
+            0x13u64 => .Ecdsa(.Some(.P521))
+            0x20u64 => .Ecdh(.None)
+            0x21u64 => .Ecdh(.Some(.P256))
+            0x22u64 => .Ecdh(.Some(.P384))
+            0x23u64 => .Ecdh(.Some(.P521))
+            0x30u64 => .Derivation(.Capi)
+            0x31u64 => .Derivation(.Pbkdf2)
+            0x32u64 => .Derivation(.Counter)
+            0x33u64 => .Derivation(.Concat)
+            0x34u64 => .Derivation(.Tls11)
+            0x35u64 => .Derivation(.Tls12)
+            0x36u64 => .Derivation(.Hkdf)
+            _ => .Other
+        }
     }
-    fn bcrypt_finalize_key_pair(_handle: u64, _flags: u32) -> i32 { WDH_STATUS_NOT_SUPPORTED }
-    fn bcrypt_sign_hash(_h: u64, _p: win32_bcrypt_sspi_ext.HostSignPadding, _d: [u8], _on: bool, _ol: u32, _f: u32) -> win32_bcrypt_sspi_ext.HostSignResult {
-        .Error(WDH_STATUS_NOT_SUPPORTED)
+
+    fn bcrypt_peek_capi_hash(handle: u64) -> Option<u32> {
+        let v = wdh_ext_bcrypt(win32_bcrypt.INTERNAL_PEEK_CAPI_HASH, handle, 0u64, 0u64, 0u64) ?? 0u64
+        if v == 0u64 { .None } else { .Some(u32_lo(v)) }
     }
-    fn bcrypt_ecdh_agree(_ph: u64, _pubh: u64) -> win32_bcrypt_sspi_ext.HostEcdhResult {
-        .Error(WDH_STATUS_NOT_SUPPORTED)
+
+    fn bcrypt_consume_capi_hash(handle: u64) -> win32_bcrypt_sspi_ext.HostCapiHash {
+        let .Some(page) = acquire_burst_page(h) else { return .NotSupported }
+        defer release_burst_page(h, page)
+        let v = wdh_ext_bcrypt(win32_bcrypt.INTERNAL_CONSUME_CAPI_HASH, handle, page.0, 0u64, 0u64) ?? 1u64
+        if v == 0u64 { return .InvalidHandle }
+        if v != 2u64 { return .NotSupported }
+        let dcode = port_guest_mem.GuestMemSys.rd_u32(page.0)
+        let dlen = port_guest_mem.GuestMemSys.rd_u32(page.0 + 4u64).to_u64()
+        if dlen == 0u64 || dlen > 64u64 { return .NotSupported }
+        let .Some(digest) = wdh_digest_from_code(dcode) else { return .NotSupported }
+        let bytes = Vec.zeroed_u8(dlen)
+        port_guest_mem.GuestMemSys.read_into(page.0 + 8u64, mut bytes.view_of_mut(), dlen)
+        .Ready { digest, bytes: move bytes }
+    }
+
+    fn bcrypt_lookup_kdf_key(handle: u64) -> win32_bcrypt_sspi_ext.HostKdfLookup {
+        let .Some(page) = acquire_burst_page(h) else { return .NotFound }
+        defer release_burst_page(h, page)
+        let pcb_va = page.0
+        let out_va = page.0 + 16u64
+        let cap: u64 = 4096u64
+        port_guest_mem.GuestMemSys.wr_u32(pcb_va, 0u32)
+        let v = wdh_ext_bcrypt(win32_bcrypt.INTERNAL_LOOKUP_KDF_KEY, handle, out_va, cap, pcb_va) ?? 0u64
+        if v == 1u64 { return .NotKdf }
+        if v == 2u64 {
+            return match wdh_read_kdf_key(out_va, cap) {
+                .Some(k) => .Found(move k)
+                .None => .NotFound
+            }
+        }
+        if v != 3u64 { return .NotFound }
+        let need = port_guest_mem.GuestMemSys.rd_u32(pcb_va).to_u64()
+        if need < 8u64 || need > 16_777_216u64 { return .NotFound }
+        let .Some(sc) = wdh_alloc_scratch(need) else { return .NotFound }
+        defer wdh_free_scratch(sc)
+        let v2 = wdh_ext_bcrypt(win32_bcrypt.INTERNAL_LOOKUP_KDF_KEY, handle, sc.0, need, pcb_va) ?? 0u64
+        if v2 != 2u64 { return .NotFound }
+        match wdh_read_kdf_key(sc.0, need) {
+            .Some(k) => .Found(move k)
+            .None => .NotFound
+        }
+    }
+
+    fn bcrypt_generate_key_pair(
+        ac: win32_bcrypt_sspi_ext.BcryptAlgClass,
+        len: u32,
+        flags: u32,
+    ) -> win32_bcrypt_sspi_ext.HostKeyPairResult {
+        let code: u64 = match ac {
+            .Rsa => 4u64
+            .Ecdsa(.None) => 0x10u64
+            .Ecdsa(.Some(.P256)) => 0x11u64
+            .Ecdsa(.Some(.P384)) => 0x12u64
+            .Ecdsa(.Some(.P521)) => 0x13u64
+            .Ecdh(.None) => 0x20u64
+            .Ecdh(.Some(.P256)) => 0x21u64
+            .Ecdh(.Some(.P384)) => 0x22u64
+            .Ecdh(.Some(.P521)) => 0x23u64
+            _ => return win32_bcrypt_sspi_ext.HostKeyPairResult { status: WDH_STATUS_NOT_SUPPORTED, handle: 0u64 }
+        }
+        let .Some(page) = acquire_burst_page(h) else {
+            return win32_bcrypt_sspi_ext.HostKeyPairResult { status: WDH_STATUS_NO_MEMORY, handle: 0u64 }
+        }
+        defer release_burst_page(h, page)
+        port_guest_mem.GuestMemSys.wr_u64(page.0, 0u64)
+        let .Some(v) = wdh_ext_bcrypt(win32_bcrypt.INTERNAL_GEN_KEY_PAIR, code, len.to_u64(), flags.to_u64(), page.0) else {
+            return win32_bcrypt_sspi_ext.HostKeyPairResult { status: WDH_STATUS_NOT_SUPPORTED, handle: 0u64 }
+        }
+        let st = u32_lo(v).cast_signed()
+        let kh = if st == 0i32 { port_guest_mem.GuestMemSys.rd_u64(page.0) } else { 0u64 }
+        win32_bcrypt_sspi_ext.HostKeyPairResult { status: st, handle: kh }
+    }
+
+    fn bcrypt_finalize_key_pair(handle: u64, flags: u32) -> i32 {
+        match wdh_ext_bcrypt(win32_bcrypt.INTERNAL_FINALIZE_KEY_PAIR, handle, flags.to_u64(), 0u64, 0u64) {
+            .Some(v) => u32_lo(v).cast_signed()
+            .None => WDH_STATUS_NOT_SUPPORTED
+        }
+    }
+
+    fn bcrypt_sign_hash(
+        handle: u64,
+        padding: win32_bcrypt_sspi_ext.HostSignPadding,
+        digest: [u8],
+        output_null: bool,
+        output_len: u32,
+        flags: u32,
+    ) -> win32_bcrypt_sspi_ext.HostSignResult {
+        if digest.is_empty() || digest.len() > 256u64 {
+            return .Error(WDH_STATUS_INVALID_PARAMETER)
+        }
+        let (pad_code, salt_len): (u64, u32) = match padding {
+            .None => (0u64, 0u32)
+            .Pkcs1 { digest: d_opt, optional_oid: _ } => {
+                let dc = match d_opt {
+                    .Some(dk) => wdh_digest_to_code(dk)
+                    .None => 0u64
+                }
+                (1u64 | (dc << 8u64), 0u32)
+            }
+            .Pss { digest: dk, salt_len: sl } => (2u64 | (wdh_digest_to_code(dk) << 8u64), sl)
+        }
+        let .Some(page) = acquire_burst_page(h) else { return .Error(WDH_STATUS_NO_MEMORY) }
+        defer release_burst_page(h, page)
+        let req_va = page.0
+        let resp_va = page.0 + 512u64
+        let resp_cap: u32 = 2048u32
+        port_guest_mem.GuestMemSys.wr_u32(req_va, salt_len)
+        port_guest_mem.GuestMemSys.wr_u32(req_va + 4u64, digest.len().to_u32())
+        port_guest_mem.GuestMemSys.wr_u32(req_va + 8u64, if output_null { 1u32 } else { 0u32 })
+        port_guest_mem.GuestMemSys.wr_u32(req_va + 12u64, output_len)
+        port_guest_mem.GuestMemSys.wr_u32(req_va + 16u64, flags)
+        port_guest_mem.GuestMemSys.wr_u32(req_va + 20u64, resp_cap)
+        if (try port_guest_mem.write_from(req_va + 24u64, digest)).is_err() {
+            return .Error(WDH_STATUS_INVALID_PARAMETER)
+        }
+        let .Some(v) = wdh_ext_bcrypt(win32_bcrypt.INTERNAL_SIGN_HASH, handle, pad_code, req_va, resp_va) else {
+            return .Error(WDH_STATUS_NOT_SUPPORTED)
+        }
+        if (v >> 32u64) != 0u64 { return .Error(u32_lo(v).cast_signed()) }
+        if v == 1u64 { return .SizeOnly { needed: port_guest_mem.GuestMemSys.rd_u32(resp_va) } }
+        if v != 0u64 { return .Error(WDH_STATUS_NOT_SUPPORTED) }
+        let got = port_guest_mem.GuestMemSys.rd_u32(resp_va).to_u64()
+        if got == 0u64 || got > 2044u64 { return .Error(WDH_STATUS_NO_MEMORY) }
+        let bytes = Vec.zeroed_u8(got)
+        port_guest_mem.GuestMemSys.read_into(resp_va + 4u64, mut bytes.view_of_mut(), got)
+        .Signed { bytes: move bytes }
+    }
+
+    fn bcrypt_ecdh_agree(ph: u64, pubh: u64) -> win32_bcrypt_sspi_ext.HostEcdhResult {
+        let .Some(page) = acquire_burst_page(h) else { return .Error(WDH_STATUS_NO_MEMORY) }
+        defer release_burst_page(h, page)
+        let .Some(v) = wdh_ext_bcrypt(win32_bcrypt.INTERNAL_ECDH_AGREE, ph, pubh, page.0, 0u64) else {
+            return .Error(WDH_STATUS_NOT_SUPPORTED)
+        }
+        if (v >> 32u64) != 0u64 { return .Error(u32_lo(v).cast_signed()) }
+        if v != 0u64 { return .Error(WDH_STATUS_NOT_SUPPORTED) }
+        let curve: win32_bcrypt_sspi_ext.EccCurve = match port_guest_mem.GuestMemSys.rd_u32(page.0) {
+            1u32 => .P256
+            2u32 => .P384
+            3u32 => .P521
+            _ => return .Error(WDH_STATUS_NOT_SUPPORTED)
+        }
+        let slen = port_guest_mem.GuestMemSys.rd_u32(page.0 + 4u64).to_u64()
+        if slen == 0u64 || slen > 66u64 { return .Error(WDH_STATUS_NOT_SUPPORTED) }
+        let secret = Vec.zeroed_u8(slen)
+        port_guest_mem.GuestMemSys.read_into(page.0 + 8u64, mut secret.view_of_mut(), slen)
+        .Agreed { curve, secret: move secret }
     }
 
     fn sspi_valid_handle(_handle_ptr: u64, _is_cred: bool) -> bool { false }
@@ -288,12 +600,94 @@ priv layer RunnerCryptoSec2Host(
     fn local_free(ptr: u64) -> bool { wdh_local_free(h, ptr) }
 
     fn det_entropy_fill(_len: u64) -> Option<Vec<u8>> { .None }
-    fn md4_hash(_data: [u8]) -> Option<Vec<u8>> { .None }
-    fn des_crypt(_enc: bool, _k: [u8], _iv: [u8], _d: [u8]) -> Option<(Vec<u8>, Vec<u8>)> { .None }
-    fn rc4_apply(_k: [u8], _d: [u8]) -> Option<Vec<u8>> { .None }
-    fn rc4_stream_create(_k: [u8]) -> Option<u64> { .None }
-    fn rc4_stream_apply(_h: u64, _d: [u8]) -> Option<Vec<u8>> { .None }
-    fn rc4_stream_destroy(_h: u64) {}
+    fn md4_hash(data: [u8]) -> Option<Vec<u8>> {
+        if data.len() > WAVE_MAX_CRYPTO_IO { return .None }
+        let dummy: [u8; 1] = [0u8]
+        let hh: u64 = 0u64
+        if win32_bcrypt.BcryptAppleFfi.hash_create(win32_bcrypt.SHIM_HASH_MD4, 0i32, 0i32, dummy, 0u32, mut hh) != win32_bcrypt.SHIM_OK {
+            return .None
+        }
+        defer { let _ = win32_bcrypt.BcryptAppleFfi.hash_destroy(hh) }
+        if !data.is_empty() {
+            if win32_bcrypt.BcryptAppleFfi.hash_update(hh, data, data.len().to_u32()) != win32_bcrypt.SHIM_OK {
+                return .None
+            }
+        }
+        let out = Vec.zeroed_u8(16u64)
+        if win32_bcrypt.BcryptAppleFfi.hash_finish(hh, mut out.view_of_mut(), 16u32) != win32_bcrypt.SHIM_OK {
+            return .None
+        }
+        .Some(move out)
+    }
+
+    fn des_crypt(enc: bool, k: [u8], iv: [u8], d: [u8]) -> Option<(Vec<u8>, Vec<u8>)> {
+        if k.len() != 8u64 || (!iv.is_empty() && iv.len() != 8u64) { return .None }
+        if d.len() > WAVE_MAX_CRYPTO_IO || (d.len() % 8u64) != 0u64 { return .None }
+        if d.is_empty() {
+            let niv: Vec<u8> = Vec.with_capacity(iv.len())
+            for i in 0u64..iv.len() { niv.push(iv[i]) }
+            return .Some(([], move niv))
+        }
+        let mode = if iv.is_empty() { win32_bcrypt.SHIM_MODE_ECB } else { win32_bcrypt.SHIM_MODE_CBC }
+        let ch: u64 = 0u64
+        if win32_bcrypt.BcryptAppleFfi.cipher_create(win32_bcrypt.SHIM_CIPHER_DES, mode, k, 8u32, mut ch) != win32_bcrypt.SHIM_OK {
+            return .None
+        }
+        defer { let _ = win32_bcrypt.BcryptAppleFfi.cipher_destroy(ch) }
+        let iv_buf: [u8; 8] = [0u8; 8]
+        for i in 0u64..iv.len() { iv_buf[i] = iv[i] }
+        let out = Vec.zeroed_u8(d.len())
+        let olen: u32 = 0u32
+        let rc = win32_bcrypt.BcryptAppleFfi.cipher_crypt(
+            ch, if enc { 1i32 } else { 0i32 }, 0i32, 0i32,
+            mut iv_buf, iv.len().to_u32(),
+            d, d.len().to_u32(),
+            mut out.view_of_mut(), d.len().to_u32(),
+            mut olen,
+        )
+        if rc != win32_bcrypt.SHIM_OK || olen.to_u64() != d.len() { return .None }
+        let next_iv: Vec<u8> = Vec.with_capacity(iv.len())
+        for i in 0u64..iv.len() { next_iv.push(iv_buf[i]) }
+        .Some((move out, move next_iv))
+    }
+
+    fn rc4_apply(k: [u8], d: [u8]) -> Option<Vec<u8>> {
+        if k.is_empty() || k.len() > 512u64 || d.len() > WAVE_MAX_CRYPTO_IO { return .None }
+        let rh: u64 = 0u64
+        if win32_bcrypt.BcryptAppleFfi.rc4_create(k, k.len().to_u32(), mut rh) != win32_bcrypt.SHIM_OK {
+            return .None
+        }
+        defer { let _ = win32_bcrypt.BcryptAppleFfi.rc4_destroy(rh) }
+        if d.is_empty() { return .Some([]) }
+        let out = Vec.zeroed_u8(d.len())
+        if win32_bcrypt.BcryptAppleFfi.rc4_update(rh, d, d.len().to_u32(), mut out.view_of_mut()) != win32_bcrypt.SHIM_OK {
+            return .None
+        }
+        .Some(move out)
+    }
+
+    fn rc4_stream_create(k: [u8]) -> Option<u64> {
+        if k.is_empty() || k.len() > 512u64 { return .None }
+        let rh: u64 = 0u64
+        if win32_bcrypt.BcryptAppleFfi.rc4_create(k, k.len().to_u32(), mut rh) != win32_bcrypt.SHIM_OK {
+            return .None
+        }
+        .Some(rh)
+    }
+
+    fn rc4_stream_apply(rh: u64, d: [u8]) -> Option<Vec<u8>> {
+        if rh == 0u64 || d.len() > WAVE_MAX_CRYPTO_IO { return .None }
+        if d.is_empty() { return .Some([]) }
+        let out = Vec.zeroed_u8(d.len())
+        if win32_bcrypt.BcryptAppleFfi.rc4_update(rh, d, d.len().to_u32(), mut out.view_of_mut()) != win32_bcrypt.SHIM_OK {
+            return .None
+        }
+        .Some(move out)
+    }
+
+    fn rc4_stream_destroy(rh: u64) {
+        if rh != 0u64 { let _ = win32_bcrypt.BcryptAppleFfi.rc4_destroy(rh) }
+    }
 
     fn stat_file(win_path: str) -> win32_t3_crypto_sec_2.HostFileStat {
         match w1_k32_file_attrs(h, win_path) {
@@ -388,6 +782,10 @@ priv layer RunnerCryptoSec2Host(
         for vn in value_names {
             match wdh_reg_query_hklm(h, subkey, vn) {
                 .Ok((reg_type, data)) => out.push(.Present { reg_type, data: move data })
+                .Err(234u32) => match wdh_reg_query_hklm_large(h, subkey, vn) {
+                    .Some((reg_type, data)) => out.push(.Present { reg_type, data: move data })
+                    .None => out.push(.Missing)
+                }
                 .Err(_) => out.push(.Missing)
             }
         }

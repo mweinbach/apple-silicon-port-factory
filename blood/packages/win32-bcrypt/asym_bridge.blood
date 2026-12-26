@@ -1,0 +1,1456 @@
+// SPDX-License-Identifier: MIT OR Apache-2.0
+/// Asymmetric keypair (RSA, ECDSA, ECDH), legacy/KDF helpers, PKCS#1 DER
+/// encoding/decoding, and unexported internal runner bridge dispatch for
+/// `win32_bcrypt`. Backed exclusively by Apple `CommonCrypto` and
+/// `Security.framework` via `BcryptAppleFfi`.
+namespace win32_bcrypt
+
+pub const BCRYPT_RSAPRIVATE_MAGIC: u32 = 0x3241_5352
+pub const BCRYPT_RSAFULLPRIVATE_MAGIC: u32 = 0x3341_5352
+
+pub const BCRYPT_ECDH_PUBLIC_P256_MAGIC: u32 = 0x314B_4345
+pub const BCRYPT_ECDH_PRIVATE_P256_MAGIC: u32 = 0x324B_4345
+pub const BCRYPT_ECDH_PUBLIC_P384_MAGIC: u32 = 0x334B_4345
+pub const BCRYPT_ECDH_PRIVATE_P384_MAGIC: u32 = 0x344B_4345
+pub const BCRYPT_ECDH_PUBLIC_P521_MAGIC: u32 = 0x354B_4345
+pub const BCRYPT_ECDH_PRIVATE_P521_MAGIC: u32 = 0x364B_4345
+pub const BCRYPT_ECDSA_PUBLIC_P256_MAGIC: u32 = 0x3153_4345
+pub const BCRYPT_ECDSA_PRIVATE_P256_MAGIC: u32 = 0x3253_4345
+pub const BCRYPT_ECDSA_PUBLIC_P384_MAGIC: u32 = 0x3353_4345
+pub const BCRYPT_ECDSA_PRIVATE_P384_MAGIC: u32 = 0x3453_4345
+pub const BCRYPT_ECDSA_PUBLIC_P521_MAGIC: u32 = 0x3553_4345
+pub const BCRYPT_ECDSA_PRIVATE_P521_MAGIC: u32 = 0x3653_4345
+pub const BCRYPT_ECDH_PUBLIC_GENERIC_MAGIC: u32 = 0x504B_4345
+pub const BCRYPT_ECDH_PRIVATE_GENERIC_MAGIC: u32 = 0x564B_4345
+pub const BCRYPT_ECDSA_PUBLIC_GENERIC_MAGIC: u32 = 0x5053_4345
+pub const BCRYPT_ECDSA_PRIVATE_GENERIC_MAGIC: u32 = 0x5653_4345
+
+pub const BCRYPT_RSAPRIVATE_BLOB: str = "RSAPRIVATEBLOB"
+pub const BCRYPT_RSAFULLPRIVATE_BLOB: str = "RSAFULLPRIVATEBLOB"
+pub const BCRYPT_CAPIPUBLIC_BLOB: str = "CAPIPUBLICBLOB"
+pub const BCRYPT_CAPIPRIVATE_BLOB: str = "CAPIPRIVATEBLOB"
+pub const BCRYPT_ECCPUBLIC_BLOB: str = "ECCPUBLICBLOB"
+pub const BCRYPT_ECCPRIVATE_BLOB: str = "ECCPRIVATEBLOB"
+
+pub const BCRYPT_SUPPORTED_PAD_PKCS1_ENC: u32 = 0x0000_0002
+pub const BCRYPT_SUPPORTED_PAD_OAEP: u32 = 0x0000_0008
+
+/// Unexported internal runner bridge tokens (strictly outside
+/// `DISPATCH_BASE..DISPATCH_END`, never registered in `DllRegistry`).
+pub const INTERNAL_BRIDGE_BASE: u64 = DISPATCH_BASE + 0x0001_0000u64
+pub const INTERNAL_CLASSIFY_ALG: u64 = INTERNAL_BRIDGE_BASE + 0u64 * DISPATCH_STRIDE
+pub const INTERNAL_PEEK_CAPI_HASH: u64 = INTERNAL_BRIDGE_BASE + 1u64 * DISPATCH_STRIDE
+pub const INTERNAL_CONSUME_CAPI_HASH: u64 = INTERNAL_BRIDGE_BASE + 2u64 * DISPATCH_STRIDE
+pub const INTERNAL_LOOKUP_KDF_KEY: u64 = INTERNAL_BRIDGE_BASE + 3u64 * DISPATCH_STRIDE
+pub const INTERNAL_GEN_KEY_PAIR: u64 = INTERNAL_BRIDGE_BASE + 4u64 * DISPATCH_STRIDE
+pub const INTERNAL_FINALIZE_KEY_PAIR: u64 = INTERNAL_BRIDGE_BASE + 5u64 * DISPATCH_STRIDE
+pub const INTERNAL_SIGN_HASH: u64 = INTERNAL_BRIDGE_BASE + 6u64 * DISPATCH_STRIDE
+pub const INTERNAL_ECDH_AGREE: u64 = INTERNAL_BRIDGE_BASE + 7u64 * DISPATCH_STRIDE
+
+@derive(Copy, Eq, Show)
+priv enum SymAlg {
+    Aes
+    Des
+    TripleDes
+    TripleDes112
+    Rc2
+    Rc4
+}
+
+priv fn SymAlg.shim_id(s: SymAlg) -> i32 {
+    match s {
+        .Aes => SHIM_CIPHER_AES
+        .Des => SHIM_CIPHER_DES
+        .TripleDes | .TripleDes112 => SHIM_CIPHER_3DES
+        .Rc2 => SHIM_CIPHER_RC2
+        .Rc4 => SHIM_CIPHER_RC4
+    }
+}
+
+priv fn SymAlg.block_len(s: SymAlg) -> u32 {
+    match s {
+        .Aes => 16u32
+        .Des | .TripleDes | .TripleDes112 | .Rc2 => 8u32
+        .Rc4 => 1u32
+    }
+}
+
+priv fn SymAlg.name(s: SymAlg) -> str {
+    match s {
+        .Aes => "AES"
+        .Des => "DES"
+        .TripleDes => "3DES"
+        .TripleDes112 => "3DES_112"
+        .Rc2 => "RC2"
+        .Rc4 => "RC4"
+    }
+}
+
+priv fn SymAlg.default_mode(s: SymAlg) -> ChainMode {
+    match s {
+        .Rc4 => .Stream
+        _ => .Cbc
+    }
+}
+
+priv fn SymAlg.is_valid_key_len(s: SymAlg, len: u32) -> bool {
+    match s {
+        .Aes => len == 16u32 || len == 24u32 || len == 32u32
+        .Des => len == 8u32
+        .TripleDes => len == 24u32
+        .TripleDes112 => len == 16u32
+        .Rc2 => len >= 1u32 && len <= 128u32
+        .Rc4 => len >= 1u32 && len <= 512u32
+    }
+}
+
+priv fn SymAlg.default_key_bits(s: SymAlg) -> u32 {
+    match s {
+        .Aes => 128u32
+        .Des => 64u32
+        .TripleDes => 192u32
+        .TripleDes112 => 128u32
+        .Rc2 => 128u32
+        .Rc4 => 128u32
+    }
+}
+
+priv fn SymAlg.key_lengths(s: SymAlg) -> (u32, u32, u32) {
+    match s {
+        .Aes => (128u32, 256u32, 64u32)
+        .Des => (64u32, 64u32, 0u32)
+        .TripleDes => (192u32, 192u32, 0u32)
+        .TripleDes112 => (128u32, 128u32, 0u32)
+        .Rc2 => (40u32, 128u32, 8u32)
+        .Rc4 => (8u32, 512u32, 8u32)
+    }
+}
+
+priv fn SymAlg.expand_capi(s: SymAlg) -> bool {
+    match s {
+        .Aes | .TripleDes | .TripleDes112 => true
+        .Des | .Rc2 | .Rc4 => false
+    }
+}
+
+@derive(Copy, Eq, Show)
+priv enum EccCurveKind {
+    P256
+    P384
+    P521
+}
+
+priv fn EccCurveKind.bits(c: EccCurveKind) -> u32 {
+    match c {
+        .P256 => 256u32
+        .P384 => 384u32
+        .P521 => 521u32
+    }
+}
+
+priv fn EccCurveKind.coord_len(c: EccCurveKind) -> u32 {
+    match c {
+        .P256 => 32u32
+        .P384 => 48u32
+        .P521 => 66u32
+    }
+}
+
+priv fn EccCurveKind.name(c: EccCurveKind) -> str {
+    match c {
+        .P256 => "nistP256"
+        .P384 => "nistP384"
+        .P521 => "nistP521"
+    }
+}
+
+priv fn EccCurveKind.code(c: EccCurveKind) -> u8 {
+    match c {
+        .P256 => 1u8
+        .P384 => 2u8
+        .P521 => 3u8
+    }
+}
+
+priv fn ecc_curve_from_bits(bits: u32) -> Option<EccCurveKind> {
+    match bits {
+        256u32 => .Some(.P256)
+        384u32 => .Some(.P384)
+        521u32 => .Some(.P521)
+        _ => .None
+    }
+}
+
+priv fn ecc_curve_from_name(name: str) -> Option<EccCurveKind> {
+    if name == "nistP256" || name == "secP256r1" { .Some(.P256) }
+    else if name == "nistP384" || name == "secP384r1" { .Some(.P384) }
+    else if name == "nistP521" || name == "secP521r1" { .Some(.P521) }
+    else { .None }
+}
+
+@derive(Copy, Eq, Show)
+priv enum KdfAlgKind {
+    Capi
+    Pbkdf2
+    Counter
+    Concat
+    Tls11
+    Tls12
+    Hkdf
+}
+
+priv fn KdfAlgKind.code(k: KdfAlgKind) -> u8 {
+    match k {
+        .Capi => 0u8
+        .Pbkdf2 => 1u8
+        .Counter => 2u8
+        .Concat => 3u8
+        .Tls11 => 4u8
+        .Tls12 => 5u8
+        .Hkdf => 6u8
+    }
+}
+
+priv fn KdfAlgKind.name(k: KdfAlgKind) -> str {
+    match k {
+        .Capi => "CAPI_KDF"
+        .Pbkdf2 => "PBKDF2"
+        .Counter => "SP800_108_CTR_HMAC"
+        .Concat => "SP800_56A_CONCAT"
+        .Tls11 => "TLS1_1_KDF"
+        .Tls12 => "TLS1_2_KDF"
+        .Hkdf => "HKDF"
+    }
+}
+
+@derive(Copy, Eq, Show)
+priv enum AsymKind {
+    Rsa
+    Ecdsa(Option<EccCurveKind>)
+    Ecdh(Option<EccCurveKind>)
+}
+
+@derive(Copy, Eq, Show)
+priv struct AsymKeyEntry {
+    kind: AsymKind
+    key_bits: u32
+    is_private: bool
+    finalized: bool
+    native_handle: u64
+}
+
+priv struct KdfKeyData {
+    alg: KdfAlgKind
+    secret: Vec<u8>
+    digest: Option<HashAlg>
+    finalized: bool
+}
+
+priv fn AsymKeyEntry.alg_name(e: AsymKeyEntry) -> str {
+    match e.kind {
+        .Rsa => "RSA"
+        .Ecdsa(.Some(.P256)) => "ECDSA_P256"
+        .Ecdsa(.Some(.P384)) => "ECDSA_P384"
+        .Ecdsa(.Some(.P521)) => "ECDSA_P521"
+        .Ecdsa(.None) => "ECDSA"
+        .Ecdh(.Some(.P256)) => "ECDH_P256"
+        .Ecdh(.Some(.P384)) => "ECDH_P384"
+        .Ecdh(.Some(.P521)) => "ECDH_P521"
+        .Ecdh(.None) => "ECDH"
+    }
+}
+
+priv fn sym_alg_shim_id(s: SymAlg) -> i32 { s.shim_id() }
+priv fn sym_alg_block_len(s: SymAlg) -> u32 { s.block_len() }
+priv fn sym_alg_name(s: SymAlg) -> str { s.name() }
+priv fn sym_alg_default_mode(s: SymAlg) -> ChainMode { s.default_mode() }
+priv fn sym_alg_is_valid_key_len(s: SymAlg, len: u32) -> bool { s.is_valid_key_len(len) }
+priv fn sym_alg_default_key_bits(s: SymAlg) -> u32 { s.default_key_bits() }
+priv fn sym_alg_key_lengths(s: SymAlg) -> (u32, u32, u32) { s.key_lengths() }
+priv fn ecc_curve_bits(c: EccCurveKind) -> u32 { c.bits() }
+priv fn ecc_curve_name(c: EccCurveKind) -> str { c.name() }
+priv fn kdf_alg_name(k: KdfAlgKind) -> str { k.name() }
+priv fn asym_key_alg_name(e: AsymKeyEntry) -> str { e.alg_name() }
+priv fn asym_key_sig_len(e: AsymKeyEntry) -> u32 { e.sig_len() }
+
+priv fn AsymKeyEntry.sig_len(e: AsymKeyEntry) -> u32 {
+    match e.kind {
+        .Rsa => (e.key_bits + 7u32) / 8u32
+        .Ecdsa(.Some(c)) | .Ecdh(.Some(c)) => 2u32 * c.coord_len()
+        _ => 0u32
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Public PKCS#1 DER helpers (shared with `win32_crypt_extra` & `port_runner`)
+// ---------------------------------------------------------------------------
+
+priv fn der_read_len_raw(data: [u8], pos: u64, end: u64) -> Option<(u64, u64)> {
+    if pos >= end { return .None }
+    let b0 = data[pos].to_u64()
+    if b0 < 0x80u64 {
+        let vs = pos + 1u64
+        if vs + b0 > end { return .None }
+        return .Some((vs, vs + b0))
+    }
+    let n = b0 & 0x7Fu64
+    if n == 0u64 || n > 4u64 || pos + 1u64 + n > end { return .None }
+    let len: u64 = 0u64
+    for i in 0u64..n {
+        len = (len << 8u64) | data[pos + 1u64 + i].to_u64()
+    }
+    let vs = pos + 1u64 + n
+    if vs + len > end { return .None }
+    .Some((vs, vs + len))
+}
+
+priv fn der_read_tlv_raw(data: [u8], pos: u64, end: u64) -> Option<(u8, u64, u64)> {
+    if pos >= end { return .None }
+    let tag = data[pos]
+    let .Some((vs, ve)) = der_read_len_raw(data, pos + 1u64, end) else { return .None }
+    .Some((tag, vs, ve))
+}
+
+priv fn trim_be_uint(b: [u8]) -> Vec<u8> {
+    let s: u64 = 0u64
+    let n = b.len()
+    while s + 1u64 < n && b[s] == 0u8 { s += 1u64 }
+    let out = Vec.with_capacity(n - s)
+    for i in s..n { out.push(b[i]) }
+    out
+}
+
+priv fn fit_be_padded(src: [u8], width: u64) -> Option<Vec<u8>> {
+    let s: u64 = 0u64
+    let n = src.len()
+    while s < n && src[s] == 0u8 { s += 1u64 }
+    let rem = n - s
+    if rem > width { return .None }
+    let out = zero_vec(width)
+    let pad = width - rem
+    for i in 0u64..rem { out[pad + i] = src[s + i] }
+    .Some(move out)
+}
+
+priv fn bit_len_be(b: [u8]) -> u32 {
+    let s: u64 = 0u64
+    let n = b.len()
+    while s < n && b[s] == 0u8 { s += 1u64 }
+    if s == n { return 0u32 }
+    let top = b[s].to_u32()
+    let lead: u32 = 0u32
+    let v = top
+    while v > 0u32 {
+        lead += 1u32
+        v = v >> 1u32
+    }
+    ((n - s - 1u64) * 8u64).to_u32() + lead
+}
+
+/// Encode PKCS#1 DER `RSAPublicKey ::= SEQUENCE { modulus, publicExponent }`.
+pub fn der_encode_pkcs1_rsa_pub(n_be: [u8], e_be: [u8]) -> Vec<u8> {
+    encode_pkcs1_rsa_pub_der(n_be, e_be)
+}
+
+/// Encode PKCS#1 DER `RSAPrivateKey` (`version=0, n, e, d, p, q, dp, dq, qinv`).
+pub fn der_encode_pkcs1_rsa_priv(
+    n: [u8], e: [u8], d: [u8], p: [u8], q: [u8], dp: [u8], dq: [u8], qinv: [u8],
+) -> Vec<u8> {
+    let body = std.bytes.Bytes.with_capacity(n.len() * 5u64 + 64u64)
+    let ver: [u8; 3] = [0x02u8, 0x01u8, 0x00u8]
+    body.push_bytes(ver)
+    push_der_uint(mut body, n)
+    push_der_uint(mut body, e)
+    push_der_uint(mut body, d)
+    push_der_uint(mut body, p)
+    push_der_uint(mut body, q)
+    push_der_uint(mut body, dp)
+    push_der_uint(mut body, dq)
+    push_der_uint(mut body, qinv)
+    let bv = body.view_of()
+    let seq = std.bytes.Bytes.with_capacity(bv.len() + 4u64)
+    seq.push_byte(0x30u8)
+    push_der_len(mut seq, bv.len())
+    seq.push_bytes(bv)
+    std.bytes.Bytes.into_vec(move seq)
+}
+
+/// Decode PKCS#1 DER `RSAPublicKey` into trimmed big-endian `(modulus, exponent)`.
+pub fn der_decode_pkcs1_rsa_pub(der: [u8]) -> Option<(Vec<u8>, Vec<u8>)> {
+    let .Some((t0, vs, ve)) = der_read_tlv_raw(der, 0u64, der.len()) else { return .None }
+    if t0 != 0x30u8 || ve != der.len() { return .None }
+    let .Some((tn, ns, ne)) = der_read_tlv_raw(der, vs, ve) else { return .None }
+    let .Some((te, es, ee)) = der_read_tlv_raw(der, ne, ve) else { return .None }
+    if tn != 0x02u8 || te != 0x02u8 || ee != ve || ns == ne || es == ee { return .None }
+    if (der[ns] & 0x80u8) != 0u8 || (der[es] & 0x80u8) != 0u8 { return .None }
+    .Some((trim_be_uint(der[ns..ne]), trim_be_uint(der[es..ee])))
+}
+
+/// Decode PKCS#1 DER `RSAPrivateKey` into 8 trimmed big-endian integers
+/// `[n, e, d, p, q, dp, dq, qinv]`.
+pub fn der_decode_pkcs1_rsa_priv(der: [u8]) -> Option<Vec<Vec<u8>>> {
+    let .Some((t0, vs, ve)) = der_read_tlv_raw(der, 0u64, der.len()) else { return .None }
+    if t0 != 0x30u8 || ve != der.len() { return .None }
+    let .Some((tv, vvs, vve)) = der_read_tlv_raw(der, vs, ve) else { return .None }
+    if tv != 0x02u8 || vve - vvs != 1u64 || der[vvs] != 0u8 { return .None }
+    let pos = vve
+    let out: Vec<Vec<u8>> = Vec.with_capacity(8u64)
+    for _ in 0u64..8u64 {
+        let .Some((ti, is, ie)) = der_read_tlv_raw(der, pos, ve) else { return .None }
+        if ti != 0x02u8 || is == ie || (der[is] & 0x80u8) != 0u8 { return .None }
+        out.push(trim_be_uint(der[is..ie]))
+        pos = ie
+    }
+    if pos != ve { return .None }
+    .Some(move out)
+}
+
+// ---------------------------------------------------------------------------
+// Direct host-slice crypto helpers (for `port_runner` host bridges)
+// ---------------------------------------------------------------------------
+
+/// One-shot RSA PKCS#1 v1.5 public-key encryption via Apple `Security.framework`.
+pub fn rsa_encrypt_pkcs1_raw(
+    n_be: [u8],
+    e_be: [u8],
+    plain: [u8],
+) -> Option<Vec<u8>> needs { BcryptAppleFfi } {
+    let bits = bit_len_be(n_be)
+    if bits < 512u32 || bits > 16_384u32 { return .None }
+    let der = encode_pkcs1_rsa_pub_der(n_be, e_be)
+    let nh: u64 = 0u64
+    if BcryptAppleFfi.rsa_pub_create(bits, der.view_of(), der.len().to_u32(), mut nh) != SHIM_OK {
+        return .None
+    }
+    defer { let _ = BcryptAppleFfi.rsa_destroy(nh) }
+    let cap = ((bits + 7u32) / 8u32).to_u64()
+    let out = zero_vec(cap)
+    let dummy: [u8; 1] = [0u8]
+    let src: [u8] = if plain.is_empty() { dummy } else { plain }
+    let olen: u32 = 0u32
+    let rc = BcryptAppleFfi.rsa_crypt(nh, 1i32, SHIM_PAD_PKCS1, SHIM_HASH_NONE, src, plain.len().to_u32(), mut out.view_of_mut(), cap.to_u32(), mut olen)
+    if rc != SHIM_OK { return .None }
+    .Some(out.slice(0u64, olen.to_u64()))
+}
+
+/// One-shot legacy 3DES-CBC PKCS#7 encryption via Apple `CommonCrypto`.
+pub fn des3_cbc_encrypt_pkcs7_raw(
+    key: [u8],
+    iv: [u8],
+    plain: [u8],
+) -> Option<Vec<u8>> needs { BcryptAppleFfi } {
+    if (key.len() != 16u64 && key.len() != 24u64) || iv.len() != 8u64 { return .None }
+    let nh: u64 = 0u64
+    if BcryptAppleFfi.cipher_create(SHIM_CIPHER_3DES, SHIM_MODE_CBC, key, key.len().to_u32(), mut nh) != SHIM_OK {
+        return .None
+    }
+    defer { let _ = BcryptAppleFfi.cipher_destroy(nh) }
+    let needed = ((plain.len() / 8u64) + 1u64) * 8u64
+    let out = zero_vec(needed)
+    let iv_work: [u8; 8] = [0u8; 8]
+    for i in 0u64..8u64 { iv_work[i] = iv[i] }
+    let dummy: [u8; 1] = [0u8]
+    let src: [u8] = if plain.is_empty() { dummy } else { plain }
+    let olen: u32 = 0u32
+    let rc = BcryptAppleFfi.cipher_crypt(nh, 1i32, 1i32, 0i32, mut iv_work, 8u32, src, plain.len().to_u32(), mut out.view_of_mut(), needed.to_u32(), mut olen)
+    if rc != SHIM_OK { return .None }
+    .Some(out.slice(0u64, olen.to_u64()))
+}
+
+priv fn slice_eq_u8(a: [u8], b: [u8]) -> bool {
+    if a.len() != b.len() { return false }
+    for i in 0u64..a.len() {
+        if a[i] != b[i] { return false }
+    }
+    true
+}
+
+priv fn hash_slice_raw(ha: HashAlg, data: [u8]) -> Option<Vec<u8>> needs { BcryptAppleFfi } {
+    let dummy: [u8; 1] = [0u8]
+    let hh: u64 = 0u64
+    if BcryptAppleFfi.hash_create(hash_alg_shim_id(ha), 0i32, 0i32, dummy, 0u32, mut hh) != SHIM_OK {
+        return .None
+    }
+    defer { let _ = BcryptAppleFfi.hash_destroy(hh) }
+    if !data.is_empty() && BcryptAppleFfi.hash_update(hh, data, data.len().to_u32()) != SHIM_OK {
+        return .None
+    }
+    let dlen = hash_alg_digest_len(ha)
+    let out = zero_vec(dlen.to_u64())
+    if BcryptAppleFfi.hash_finish(hh, mut out.view_of_mut(), dlen) != SHIM_OK {
+        return .None
+    }
+    .Some(move out)
+}
+
+priv fn hash_oid_to_alg(oid: [u8]) -> Option<HashAlg> {
+    let o_sha1: [u8; 5] = [0x2Bu8, 0x0Eu8, 0x03u8, 0x02u8, 0x1Au8]
+    let o_sha256: [u8; 9] = [0x60u8, 0x86u8, 0x48u8, 0x01u8, 0x65u8, 0x03u8, 0x04u8, 0x02u8, 0x01u8]
+    let o_sha384: [u8; 9] = [0x60u8, 0x86u8, 0x48u8, 0x01u8, 0x65u8, 0x03u8, 0x04u8, 0x02u8, 0x02u8]
+    let o_sha512: [u8; 9] = [0x60u8, 0x86u8, 0x48u8, 0x01u8, 0x65u8, 0x03u8, 0x04u8, 0x02u8, 0x03u8]
+    let o_md5: [u8; 8] = [0x2Au8, 0x86u8, 0x48u8, 0x86u8, 0xF7u8, 0x0Du8, 0x02u8, 0x05u8]
+    if slice_eq_u8(oid, o_sha1) { .Some(.Sha1) }
+    else if slice_eq_u8(oid, o_sha256) { .Some(.Sha256) }
+    else if slice_eq_u8(oid, o_sha384) { .Some(.Sha384) }
+    else if slice_eq_u8(oid, o_sha512) { .Some(.Sha512) }
+    else if slice_eq_u8(oid, o_md5) { .Some(.Md5) }
+    else { .None }
+}
+
+priv fn parse_pss_params(params: [u8]) -> Option<(HashAlg, u32)> {
+    if params.is_empty() { return .Some((.Sha1, 20u32)) }
+    let .Some((ts, ss, se)) = der_read_tlv_raw(params, 0u64, params.len()) else { return .None }
+    if ts != 0x30u8 || se != params.len() { return .None }
+    let hash_alg = HashAlg.Sha1
+    let salt_len: u32 = 20u32
+    let p = ss
+    while p < se {
+        let .Some((t, vs, ve)) = der_read_tlv_raw(params, p, se) else { return .None }
+        if t == 0xA0u8 {
+            let .Some((as_t, as_s, as_e)) = der_read_tlv_raw(params, vs, ve) else { return .None }
+            if as_t != 0x30u8 { return .None }
+            let .Some((ot, os, oe)) = der_read_tlv_raw(params, as_s, as_e) else { return .None }
+            if ot != 0x06u8 { return .None }
+            let .Some(ha) = hash_oid_to_alg(params[os..oe]) else { return .None }
+            hash_alg = ha
+        } else if t == 0xA2u8 {
+            let .Some((it, is, ie)) = der_read_tlv_raw(params, vs, ve) else { return .None }
+            if it != 0x02u8 || ie - is == 0u64 || ie - is > 4u64 { return .None }
+            let v: u32 = 0u32
+            for i in is..ie { v = (v << 8u32) | params[i].to_u32() }
+            salt_len = v
+        }
+        p = ve
+    }
+    .Some((hash_alg, salt_len))
+}
+
+/// Verify an X.509/CMS signature via Apple `Security.framework`.
+/// Returns `1` if valid, `0` if invalid signature, `-1` if unsupported (e.g. Ed25519).
+pub fn verify_x509_sig_raw(
+    spki_alg_inner: [u8],
+    spki_key_bits: [u8],
+    sig_alg_inner: [u8],
+    tbs: [u8],
+    sig: [u8],
+) -> i32 needs { BcryptAppleFfi } {
+    if spki_key_bits.is_empty() || sig.is_empty() { return -1i32 }
+    let .Some((t_k, ks, ke)) = der_read_tlv_raw(spki_alg_inner, 0u64, spki_alg_inner.len()) else { return -1i32 }
+    let .Some((t_s, ss, se)) = der_read_tlv_raw(sig_alg_inner, 0u64, sig_alg_inner.len()) else { return -1i32 }
+    if t_k != 0x06u8 || t_s != 0x06u8 { return -1i32 }
+    let k_oid = spki_alg_inner[ks..ke]
+    let s_oid = sig_alg_inner[ss..se]
+
+    let oid_ec_pub: [u8; 7] = [0x2Au8, 0x86u8, 0x48u8, 0xCEu8, 0x3Du8, 0x02u8, 0x01u8]
+    if slice_eq_u8(k_oid, oid_ec_pub) {
+        let .Some((t_c, cs, ce)) = der_read_tlv_raw(spki_alg_inner, ke, spki_alg_inner.len()) else { return -1i32 }
+        if t_c != 0x06u8 { return -1i32 }
+        let c_oid = spki_alg_inner[cs..ce]
+        let p256: [u8; 8] = [0x2Au8, 0x86u8, 0x48u8, 0xCEu8, 0x3Du8, 0x03u8, 0x01u8, 0x07u8]
+        let p384: [u8; 5] = [0x2Bu8, 0x81u8, 0x04u8, 0x00u8, 0x22u8]
+        let p521: [u8; 5] = [0x2Bu8, 0x81u8, 0x04u8, 0x00u8, 0x23u8]
+        let bits: u32 = if slice_eq_u8(c_oid, p256) { 256u32 }
+            else if slice_eq_u8(c_oid, p384) { 384u32 }
+            else if slice_eq_u8(c_oid, p521) { 521u32 }
+            else { return -1i32 }
+        let e_sha1: [u8; 7] = [0x2Au8, 0x86u8, 0x48u8, 0xCEu8, 0x3Du8, 0x04u8, 0x01u8]
+        let e_sha256: [u8; 8] = [0x2Au8, 0x86u8, 0x48u8, 0xCEu8, 0x3Du8, 0x04u8, 0x03u8, 0x02u8]
+        let e_sha384: [u8; 8] = [0x2Au8, 0x86u8, 0x48u8, 0xCEu8, 0x3Du8, 0x04u8, 0x03u8, 0x03u8]
+        let e_sha512: [u8; 8] = [0x2Au8, 0x86u8, 0x48u8, 0xCEu8, 0x3Du8, 0x04u8, 0x03u8, 0x04u8]
+        let ha: HashAlg = if slice_eq_u8(s_oid, e_sha1) { .Sha1 }
+            else if slice_eq_u8(s_oid, e_sha256) { .Sha256 }
+            else if slice_eq_u8(s_oid, e_sha384) { .Sha384 }
+            else if slice_eq_u8(s_oid, e_sha512) { .Sha512 }
+            else { return -1i32 }
+        let .Some(dig) = hash_slice_raw(ha, tbs) else { return -1i32 }
+        let nh: u64 = 0u64
+        if BcryptAppleFfi.ec_create(bits, 0i32, spki_key_bits, spki_key_bits.len().to_u32(), mut nh) != SHIM_OK {
+            return -1i32
+        }
+        defer { let _ = BcryptAppleFfi.rsa_destroy(nh) }
+        let rc = BcryptAppleFfi.ec_verify(nh, 0i32, dig.view_of(), dig.len().to_u32(), sig, sig.len().to_u32())
+        return if rc == SHIM_OK { 1i32 } else if rc == SHIM_ERR_INVALID_SIGNATURE { 0i32 } else { -1i32 }
+    }
+
+    let oid_rsa_pfx: [u8; 8] = [0x2Au8, 0x86u8, 0x48u8, 0x86u8, 0xF7u8, 0x0Du8, 0x01u8, 0x01u8]
+    if k_oid.len() == 9u64 && slice_eq_u8(k_oid[0u64..8u64], oid_rsa_pfx) && (k_oid[8] == 1u8 || k_oid[8] == 10u8) {
+        let .Some((n_be, _)) = der_decode_pkcs1_rsa_pub(spki_key_bits) else { return -1i32 }
+        let bits = bit_len_be(n_be.view_of())
+        let nh: u64 = 0u64
+        if BcryptAppleFfi.rsa_pub_create(bits, spki_key_bits, spki_key_bits.len().to_u32(), mut nh) != SHIM_OK {
+            return -1i32
+        }
+        defer { let _ = BcryptAppleFfi.rsa_destroy(nh) }
+        if s_oid.len() == 9u64 && slice_eq_u8(s_oid[0u64..8u64], oid_rsa_pfx) && s_oid[8] == 10u8 {
+            let .Some((ha, salt)) = parse_pss_params(sig_alg_inner[se..sig_alg_inner.len()]) else { return -1i32 }
+            let .Some(dig) = hash_slice_raw(ha, tbs) else { return -1i32 }
+            let rc = BcryptAppleFfi.rsa_verify(nh, SHIM_PAD_PSS, hash_alg_shim_id(ha), salt, dig.view_of(), dig.len().to_u32(), sig, sig.len().to_u32())
+            return if rc == SHIM_OK { 1i32 } else if rc == SHIM_ERR_INVALID_SIGNATURE { 0i32 } else { -1i32 }
+        }
+        if s_oid.len() == 9u64 && slice_eq_u8(s_oid[0u64..8u64], oid_rsa_pfx) {
+            let ha: HashAlg = match s_oid[8] {
+                4u8 => .Md5
+                5u8 => .Sha1
+                11u8 => .Sha256
+                12u8 => .Sha384
+                13u8 => .Sha512
+                _ => return -1i32
+            }
+            let .Some(dig) = hash_slice_raw(ha, tbs) else { return -1i32 }
+            let rc = BcryptAppleFfi.rsa_verify(nh, SHIM_PAD_PKCS1, hash_alg_shim_id(ha), 0u32, dig.view_of(), dig.len().to_u32(), sig, sig.len().to_u32())
+            return if rc == SHIM_OK { 1i32 } else if rc == SHIM_ERR_INVALID_SIGNATURE { 0i32 } else { -1i32 }
+        }
+    }
+    -1i32
+}
+
+// ---------------------------------------------------------------------------
+// CNG asymmetric key import / export / crypt / verify
+// ---------------------------------------------------------------------------
+
+priv fn ecc_magic_info(magic: u32) -> Option<(bool, bool, Option<EccCurveKind>)> {
+    // Returns (is_ecdsa, is_private, curve).
+    match magic {
+        BCRYPT_ECDSA_PUBLIC_P256_MAGIC => .Some((true, false, .Some(.P256)))
+        BCRYPT_ECDSA_PRIVATE_P256_MAGIC => .Some((true, true, .Some(.P256)))
+        BCRYPT_ECDSA_PUBLIC_P384_MAGIC => .Some((true, false, .Some(.P384)))
+        BCRYPT_ECDSA_PRIVATE_P384_MAGIC => .Some((true, true, .Some(.P384)))
+        BCRYPT_ECDSA_PUBLIC_P521_MAGIC => .Some((true, false, .Some(.P521)))
+        BCRYPT_ECDSA_PRIVATE_P521_MAGIC => .Some((true, true, .Some(.P521)))
+        BCRYPT_ECDH_PUBLIC_P256_MAGIC => .Some((false, false, .Some(.P256)))
+        BCRYPT_ECDH_PRIVATE_P256_MAGIC => .Some((false, true, .Some(.P256)))
+        BCRYPT_ECDH_PUBLIC_P384_MAGIC => .Some((false, false, .Some(.P384)))
+        BCRYPT_ECDH_PRIVATE_P384_MAGIC => .Some((false, true, .Some(.P384)))
+        BCRYPT_ECDH_PUBLIC_P521_MAGIC => .Some((false, false, .Some(.P521)))
+        BCRYPT_ECDH_PRIVATE_P521_MAGIC => .Some((false, true, .Some(.P521)))
+        BCRYPT_ECDSA_PUBLIC_GENERIC_MAGIC => .Some((true, false, .None))
+        BCRYPT_ECDSA_PRIVATE_GENERIC_MAGIC => .Some((true, true, .None))
+        BCRYPT_ECDH_PUBLIC_GENERIC_MAGIC => .Some((false, false, .None))
+        BCRYPT_ECDH_PRIVATE_GENERIC_MAGIC => .Some((false, true, .None))
+        _ => .None
+    }
+}
+
+priv fn ecc_blob_magic(is_ecdsa: bool, is_private: bool, curve: EccCurveKind) -> u32 {
+    match (is_ecdsa, is_private, curve) {
+        (true, false, .P256) => BCRYPT_ECDSA_PUBLIC_P256_MAGIC
+        (true, true, .P256) => BCRYPT_ECDSA_PRIVATE_P256_MAGIC
+        (true, false, .P384) => BCRYPT_ECDSA_PUBLIC_P384_MAGIC
+        (true, true, .P384) => BCRYPT_ECDSA_PRIVATE_P384_MAGIC
+        (true, false, .P521) => BCRYPT_ECDSA_PUBLIC_P521_MAGIC
+        (true, true, .P521) => BCRYPT_ECDSA_PRIVATE_P521_MAGIC
+        (false, false, .P256) => BCRYPT_ECDH_PUBLIC_P256_MAGIC
+        (false, true, .P256) => BCRYPT_ECDH_PRIVATE_P256_MAGIC
+        (false, false, .P384) => BCRYPT_ECDH_PUBLIC_P384_MAGIC
+        (false, true, .P384) => BCRYPT_ECDH_PRIVATE_P384_MAGIC
+        (false, false, .P521) => BCRYPT_ECDH_PUBLIC_P521_MAGIC
+        (false, true, .P521) => BCRYPT_ECDH_PRIVATE_P521_MAGIC
+    }
+}
+
+priv fn rev_le_be(src: [u8]) -> Vec<u8> {
+    let n = src.len()
+    let out = Vec.with_capacity(n)
+    let i = n
+    while i > 0u64 {
+        i -= 1u64
+        out.push(src[i])
+    }
+    out
+}
+
+priv fn be_to_u32_exp(be: [u8]) -> Option<u32> {
+    let s: u64 = 0u64
+    let n = be.len()
+    while s < n && be[s] == 0u8 { s += 1u64 }
+    if n - s > 4u64 { return .None }
+    let v: u32 = 0u32
+    for i in s..n { v = (v << 8u32) | be[i].to_u32() }
+    .Some(v)
+}
+
+priv fn push_be_as_le_capi(mut out: std.bytes.Bytes, be: [u8], width: u64) -> bool needs { BcryptAppleFfi } {
+    let .Some(pad) = fit_be_padded(be, width) else { return false }
+    let i = width
+    while i > 0u64 {
+        i -= 1u64
+        out.push_byte(pad[i])
+    }
+    secure_zero(mut pad.view_of_mut())
+    true
+}
+
+priv fn asym_import_capi_rsa(
+    mut st: BcryptState,
+    want_priv: bool,
+    ph_key: u64,
+    pb_input: u64,
+    cb_input: u32,
+) -> i32 needs { port_guest_mem.GuestMemSys, BcryptAppleFfi } {
+    if cb_input < 20u32 { return STATUS_INVALID_PARAMETER }
+    let b_type = port_guest_mem.GuestMemSys.rd_u8(pb_input)
+    let b_ver = port_guest_mem.GuestMemSys.rd_u8(pb_input + 1u64)
+    let reserved = port_guest_mem.GuestMemSys.rd_u16(pb_input + 2u64)
+    let magic = port_guest_mem.GuestMemSys.rd_u32(pb_input + 8u64)
+    let bits = port_guest_mem.GuestMemSys.rd_u32(pb_input + 12u64)
+    let pubexp = port_guest_mem.GuestMemSys.rd_u32(pb_input + 16u64)
+    if b_ver != 2u8 || reserved != 0u16 || bits < 512u32 || bits > 16_384u32 || pubexp == 0u32 {
+        return STATUS_INVALID_PARAMETER
+    }
+    let e_be: [u8; 4] = [
+        ((pubexp >> 24u32) & 0xFFu32).to_u8(),
+        ((pubexp >> 16u32) & 0xFFu32).to_u8(),
+        ((pubexp >> 8u32) & 0xFFu32).to_u8(),
+        (pubexp & 0xFFu32).to_u8(),
+    ]
+    let cb_mod = ((bits + 7u32) / 8u32).to_u64()
+    if !want_priv {
+        if b_type != 6u8 || magic != BCRYPT_RSAPUBLIC_MAGIC || 20u64 + cb_mod > cb_input.to_u64() {
+            return STATUS_INVALID_PARAMETER
+        }
+        let n_le = zero_vec(cb_mod)
+        port_guest_mem.GuestMemSys.read_into(pb_input + 20u64, mut n_le.view_of_mut(), cb_mod)
+        let n_be = rev_le_be(n_le.view_of())
+        let der = encode_pkcs1_rsa_pub_der(n_be.view_of(), e_be)
+        let nh: u64 = 0u64
+        let rc = BcryptAppleFfi.rsa_pub_create(bits, der.view_of(), der.len().to_u32(), mut nh)
+        if rc != SHIM_OK { return shim_err_to_status(rc) }
+        let entry = AsymKeyEntry { kind: .Rsa, key_bits: bits, is_private: false, finalized: true, native_handle: nh }
+        let .Some(h) = insert_obj(mut st, .Other, .AsymKey(entry)) else {
+            let _ = BcryptAppleFfi.rsa_destroy(nh)
+            return STATUS_NO_MEMORY
+        }
+        port_guest_mem.GuestMemSys.wr_u64(ph_key, h)
+        return STATUS_SUCCESS
+    }
+    let cb_p = (cb_mod + 1u64) / 2u64
+    let need = 20u64 + 2u64 * cb_mod + 5u64 * cb_p
+    if b_type != 7u8 || magic != BCRYPT_RSAPRIVATE_MAGIC || need > cb_input.to_u64() {
+        return STATUS_INVALID_PARAMETER
+    }
+    let raw = zero_vec(need - 20u64)
+    port_guest_mem.GuestMemSys.read_into(pb_input + 20u64, mut raw.view_of_mut(), need - 20u64)
+    let off: u64 = 0u64
+    let n_be = rev_le_be(raw[off..(off + cb_mod)]); off += cb_mod
+    let p_be = rev_le_be(raw[off..(off + cb_p)]); off += cb_p
+    let q_be = rev_le_be(raw[off..(off + cb_p)]); off += cb_p
+    let dp_be = rev_le_be(raw[off..(off + cb_p)]); off += cb_p
+    let dq_be = rev_le_be(raw[off..(off + cb_p)]); off += cb_p
+    let qi_be = rev_le_be(raw[off..(off + cb_p)]); off += cb_p
+    let d_be = rev_le_be(raw[off..(off + cb_mod)])
+    secure_zero(mut raw.view_of_mut())
+    let der = der_encode_pkcs1_rsa_priv(
+        n_be.view_of(), e_be, d_be.view_of(), p_be.view_of(),
+        q_be.view_of(), dp_be.view_of(), dq_be.view_of(), qi_be.view_of(),
+    )
+    secure_zero(mut p_be.view_of_mut())
+    secure_zero(mut q_be.view_of_mut())
+    secure_zero(mut dp_be.view_of_mut())
+    secure_zero(mut dq_be.view_of_mut())
+    secure_zero(mut qi_be.view_of_mut())
+    secure_zero(mut d_be.view_of_mut())
+    let nh: u64 = 0u64
+    let rc = BcryptAppleFfi.rsa_priv_create(bits, der.view_of(), der.len().to_u32(), mut nh)
+    secure_zero(mut der.view_of_mut())
+    if rc != SHIM_OK { return shim_err_to_status(rc) }
+    let entry = AsymKeyEntry { kind: .Rsa, key_bits: bits, is_private: true, finalized: true, native_handle: nh }
+    let .Some(h) = insert_obj(mut st, .Other, .AsymKey(entry)) else {
+        let _ = BcryptAppleFfi.rsa_destroy(nh)
+        return STATUS_NO_MEMORY
+    }
+    port_guest_mem.GuestMemSys.wr_u64(ph_key, h)
+    STATUS_SUCCESS
+}
+
+priv fn asym_export_capi_rsa(ak: AsymKeyEntry, want_priv: bool) -> Result<Vec<u8>, i32> needs { BcryptAppleFfi } {
+    let cb_mod = ((ak.key_bits + 7u32) / 8u32).to_u64()
+    if !want_priv {
+        let der = match asym_export_native(ak.native_handle, false) {
+            .Ok(d) => move d
+            .Err(e) => return .Err(e)
+        }
+        let .Some((n, e)) = der_decode_pkcs1_rsa_pub(der.view_of()) else { return .Err(STATUS_UNSUCCESSFUL) }
+        let .Some(pubexp) = be_to_u32_exp(e.view_of()) else { return .Err(STATUS_UNSUCCESSFUL) }
+        let out = std.bytes.Bytes.with_capacity(20u64 + cb_mod)
+        out.push_byte(6u8)
+        out.push_byte(2u8)
+        out.push_u16_le(0u16)
+        out.push_u32_le(0x0000_A400u32)
+        out.push_u32_le(BCRYPT_RSAPUBLIC_MAGIC)
+        out.push_u32_le(ak.key_bits)
+        out.push_u32_le(pubexp)
+        if !push_be_as_le_capi(mut out, n.view_of(), cb_mod) { return .Err(STATUS_UNSUCCESSFUL) }
+        return .Ok(std.bytes.Bytes.into_vec(move out))
+    }
+    let der = match asym_export_native(ak.native_handle, true) {
+        .Ok(d) => move d
+        .Err(e) => return .Err(e)
+    }
+    let f_opt = der_decode_pkcs1_rsa_priv(der.view_of())
+    secure_zero(mut der.view_of_mut())
+    let .Some(f) = f_opt else { return .Err(STATUS_UNSUCCESSFUL) }
+    let .Some(pubexp) = be_to_u32_exp(f[1].view_of()) else { return .Err(STATUS_UNSUCCESSFUL) }
+    let cb_p = (cb_mod + 1u64) / 2u64
+    let out = std.bytes.Bytes.with_capacity(20u64 + cb_mod * 2u64 + cb_p * 5u64)
+    out.push_byte(7u8)
+    out.push_byte(2u8)
+    out.push_u16_le(0u16)
+    out.push_u32_le(0x0000_A400u32)
+    out.push_u32_le(BCRYPT_RSAPRIVATE_MAGIC)
+    out.push_u32_le(ak.key_bits)
+    out.push_u32_le(pubexp)
+    let ok = push_be_as_le_capi(mut out, f[0].view_of(), cb_mod)
+        && push_be_as_le_capi(mut out, f[3].view_of(), cb_p)
+        && push_be_as_le_capi(mut out, f[4].view_of(), cb_p)
+        && push_be_as_le_capi(mut out, f[5].view_of(), cb_p)
+        && push_be_as_le_capi(mut out, f[6].view_of(), cb_p)
+        && push_be_as_le_capi(mut out, f[7].view_of(), cb_p)
+        && push_be_as_le_capi(mut out, f[2].view_of(), cb_mod)
+    let v = std.bytes.Bytes.into_vec(move out)
+    if !ok {
+        secure_zero(mut v.view_of_mut())
+        return .Err(STATUS_UNSUCCESSFUL)
+    }
+    .Ok(move v)
+}
+
+priv fn asym_import_key_pair(
+    mut st: BcryptState,
+    alg: AlgEntry,
+    blob_type: str,
+    ph_key: u64,
+    pb_input: u64,
+    cb_input: u32,
+) -> i32 needs { port_guest_mem.GuestMemSys, BcryptAppleFfi } {
+    if cb_input > 65_536u32 || !checked_span(pb_input, cb_input.to_u64()) {
+        return STATUS_INVALID_PARAMETER
+    }
+    if blob_type == BCRYPT_RSAPUBLIC_BLOB || blob_type == "PUBLICBLOB" && (alg.kind is .Rsa | .RsaSign) {
+        if !(alg.kind is .Rsa | .RsaSign) { return STATUS_INVALID_PARAMETER }
+        if cb_input < 24u32 { return STATUS_INVALID_PARAMETER }
+        let magic = port_guest_mem.GuestMemSys.rd_u32(pb_input)
+        let bits = port_guest_mem.GuestMemSys.rd_u32(pb_input + 4u64)
+        let cb_e = port_guest_mem.GuestMemSys.rd_u32(pb_input + 8u64).to_u64()
+        let cb_n = port_guest_mem.GuestMemSys.rd_u32(pb_input + 12u64).to_u64()
+        let cb_p1 = port_guest_mem.GuestMemSys.rd_u32(pb_input + 16u64)
+        let cb_p2 = port_guest_mem.GuestMemSys.rd_u32(pb_input + 20u64)
+        if magic != BCRYPT_RSAPUBLIC_MAGIC || cb_p1 != 0u32 || cb_p2 != 0u32 { return STATUS_INVALID_PARAMETER }
+        if bits < 512u32 || bits > 16_384u32 || cb_e == 0u64 || cb_e > 64u64 || cb_n == 0u64 || cb_n > 2048u64 {
+            return STATUS_INVALID_PARAMETER
+        }
+        if 24u64 + cb_e + cb_n > cb_input.to_u64() { return STATUS_INVALID_PARAMETER }
+        let e_buf = zero_vec(cb_e)
+        let n_buf = zero_vec(cb_n)
+        port_guest_mem.GuestMemSys.read_into(pb_input + 24u64, mut e_buf[0..cb_e], cb_e)
+        port_guest_mem.GuestMemSys.read_into(pb_input + 24u64 + cb_e, mut n_buf[0..cb_n], cb_n)
+        let der = encode_pkcs1_rsa_pub_der(n_buf.view_of(), e_buf.view_of())
+        let nh: u64 = 0u64
+        let rc = BcryptAppleFfi.rsa_pub_create(bits, der.view_of(), der.len().to_u32(), mut nh)
+        if rc != SHIM_OK { return shim_err_to_status(rc) }
+        let entry = AsymKeyEntry { kind: .Rsa, key_bits: bits, is_private: false, finalized: true, native_handle: nh }
+        let .Some(h) = insert_obj(mut st, .Other, .AsymKey(entry)) else {
+            let _ = BcryptAppleFfi.rsa_destroy(nh)
+            return STATUS_NO_MEMORY
+        }
+        port_guest_mem.GuestMemSys.wr_u64(ph_key, h)
+        return STATUS_SUCCESS
+    }
+    if blob_type == BCRYPT_RSAFULLPRIVATE_BLOB {
+        if !(alg.kind is .Rsa | .RsaSign) { return STATUS_INVALID_PARAMETER }
+        if cb_input < 24u32 { return STATUS_INVALID_PARAMETER }
+        let magic = port_guest_mem.GuestMemSys.rd_u32(pb_input)
+        let bits = port_guest_mem.GuestMemSys.rd_u32(pb_input + 4u64)
+        let cb_e = port_guest_mem.GuestMemSys.rd_u32(pb_input + 8u64).to_u64()
+        let cb_n = port_guest_mem.GuestMemSys.rd_u32(pb_input + 12u64).to_u64()
+        let cb_p1 = port_guest_mem.GuestMemSys.rd_u32(pb_input + 16u64).to_u64()
+        let cb_p2 = port_guest_mem.GuestMemSys.rd_u32(pb_input + 20u64).to_u64()
+        if magic != BCRYPT_RSAFULLPRIVATE_MAGIC || cb_e == 0u64 || cb_n == 0u64 || cb_p1 == 0u64 || cb_p2 == 0u64 {
+            return STATUS_INVALID_PARAMETER
+        }
+        let need = 24u64 + cb_e + 2u64 * cb_n + 3u64 * cb_p1 + 2u64 * cb_p2
+        if need > cb_input.to_u64() || bits < 512u32 || bits > 16_384u32 { return STATUS_INVALID_PARAMETER }
+        let raw = zero_vec(need - 24u64)
+        port_guest_mem.GuestMemSys.read_into(pb_input + 24u64, mut raw.view_of_mut(), need - 24u64)
+        let off: u64 = 0u64
+        let e_s = off; off += cb_e
+        let n_s = off; off += cb_n
+        let p_s = off; off += cb_p1
+        let q_s = off; off += cb_p2
+        let dp_s = off; off += cb_p1
+        let dq_s = off; off += cb_p2
+        let qi_s = off; off += cb_p1
+        let d_s = off
+        let der = der_encode_pkcs1_rsa_priv(
+            raw[n_s..(n_s + cb_n)], raw[e_s..(e_s + cb_e)], raw[d_s..(d_s + cb_n)],
+            raw[p_s..(p_s + cb_p1)], raw[q_s..(q_s + cb_p2)], raw[dp_s..(dp_s + cb_p1)],
+            raw[dq_s..(dq_s + cb_p2)], raw[qi_s..(qi_s + cb_p1)],
+        )
+        secure_zero(mut raw.view_of_mut())
+        let nh: u64 = 0u64
+        let rc = BcryptAppleFfi.rsa_priv_create(bits, der.view_of(), der.len().to_u32(), mut nh)
+        secure_zero(mut der.view_of_mut())
+        if rc != SHIM_OK { return shim_err_to_status(rc) }
+        let entry = AsymKeyEntry { kind: .Rsa, key_bits: bits, is_private: true, finalized: true, native_handle: nh }
+        let .Some(h) = insert_obj(mut st, .Other, .AsymKey(entry)) else {
+            let _ = BcryptAppleFfi.rsa_destroy(nh)
+            return STATUS_NO_MEMORY
+        }
+        port_guest_mem.GuestMemSys.wr_u64(ph_key, h)
+        return STATUS_SUCCESS
+    }
+    if blob_type == BCRYPT_CAPIPUBLIC_BLOB || blob_type == BCRYPT_CAPIPRIVATE_BLOB {
+        if !(alg.kind is .Rsa | .RsaSign) { return STATUS_INVALID_PARAMETER }
+        return asym_import_capi_rsa(mut st, blob_type == BCRYPT_CAPIPRIVATE_BLOB, ph_key, pb_input, cb_input)
+    }
+    if blob_type == BCRYPT_ECCPUBLIC_BLOB || blob_type == BCRYPT_ECCPRIVATE_BLOB
+        || blob_type == "PUBLICBLOB" || blob_type == "PRIVATEBLOB"
+    {
+        let (want_ecdsa, alg_curve): (bool, Option<EccCurveKind>) = match alg.kind {
+            .Ecdsa(c) => (true, c)
+            .Ecdh(c) => (false, c)
+            _ => return STATUS_NOT_SUPPORTED
+        }
+        if cb_input < 8u32 { return STATUS_INVALID_PARAMETER }
+        let magic = port_guest_mem.GuestMemSys.rd_u32(pb_input)
+        let cb_key = port_guest_mem.GuestMemSys.rd_u32(pb_input + 4u64)
+        let .Some((is_ecdsa, is_priv, m_curve)) = ecc_magic_info(magic) else { return STATUS_INVALID_PARAMETER }
+        if (blob_type == BCRYPT_ECCPUBLIC_BLOB || blob_type == "PUBLICBLOB") && is_priv {
+            return STATUS_INVALID_PARAMETER
+        }
+        if (blob_type == BCRYPT_ECCPRIVATE_BLOB || blob_type == "PRIVATEBLOB") && !is_priv {
+            return STATUS_INVALID_PARAMETER
+        }
+        if is_ecdsa != want_ecdsa { return STATUS_INVALID_PARAMETER }
+        let curve: EccCurveKind = match (alg_curve, m_curve) {
+            (.Some(a), .Some(b)) => if a == b { a } else { return STATUS_INVALID_PARAMETER }
+            (.Some(a), .None) => a
+            (.None, .Some(b)) => b
+            (.None, .None) => match cb_key {
+                32u32 => EccCurveKind.P256
+                48u32 => EccCurveKind.P384
+                66u32 => EccCurveKind.P521
+                _ => return STATUS_INVALID_PARAMETER
+            }
+        }
+        if cb_key != curve.coord_len() { return STATUS_INVALID_PARAMETER }
+        let mult: u64 = if is_priv { 3u64 } else { 2u64 }
+        let body_len = mult * cb_key.to_u64()
+        if 8u64 + body_len > cb_input.to_u64() { return STATUS_INVALID_PARAMETER }
+        let x963 = zero_vec(1u64 + body_len)
+        x963[0] = 0x04u8
+        port_guest_mem.GuestMemSys.read_into(pb_input + 8u64, mut x963[1u64..(1u64 + body_len)], body_len)
+        let nh: u64 = 0u64
+        let rc = BcryptAppleFfi.ec_create(curve.bits(), if is_priv { 1i32 } else { 0i32 }, x963.view_of(), x963.len().to_u32(), mut nh)
+        secure_zero(mut x963.view_of_mut())
+        if rc != SHIM_OK { return shim_err_to_status(rc) }
+        let ak: AsymKind = if is_ecdsa { .Ecdsa(.Some(curve)) } else { .Ecdh(.Some(curve)) }
+        let entry = AsymKeyEntry { kind: ak, key_bits: curve.bits(), is_private: is_priv, finalized: true, native_handle: nh }
+        let .Some(h) = insert_obj(mut st, .Other, .AsymKey(entry)) else {
+            let _ = BcryptAppleFfi.rsa_destroy(nh)
+            return STATUS_NO_MEMORY
+        }
+        port_guest_mem.GuestMemSys.wr_u64(ph_key, h)
+        return STATUS_SUCCESS
+    }
+    STATUS_NOT_SUPPORTED
+}
+
+priv fn asym_export_native(nh: u64, want_priv: bool) -> Result<Vec<u8>, i32> needs { BcryptAppleFfi } {
+    let dummy: [u8; 1] = [0u8]
+    let need: u32 = 0u32
+    let wp = if want_priv { 1i32 } else { 0i32 }
+    let rc1 = BcryptAppleFfi.rsa_export(nh, wp, mut dummy, 0u32, mut need)
+    if rc1 != SHIM_ERR_BUFFER_TOO_SMALL && rc1 != SHIM_OK {
+        return .Err(shim_err_to_status(rc1))
+    }
+    if need == 0u32 || need > 65_536u32 { return .Err(STATUS_UNSUCCESSFUL) }
+    let buf = zero_vec(need.to_u64())
+    let got: u32 = 0u32
+    let rc2 = BcryptAppleFfi.rsa_export(nh, wp, mut buf.view_of_mut(), need, mut got)
+    if rc2 != SHIM_OK || got != need {
+        secure_zero(mut buf.view_of_mut())
+        return .Err(shim_err_to_status(rc2))
+    }
+    .Ok(move buf)
+}
+
+priv fn asym_export_key(
+    ak: AsymKeyEntry,
+    blob_type: str,
+    pb_output: u64,
+    cb_output: u32,
+    pcb_result: u64,
+) -> i32 needs { port_guest_mem.GuestMemSys, BcryptAppleFfi } {
+    if !ak.finalized || ak.native_handle == 0u64 { return STATUS_INVALID_HANDLE }
+    let want_priv = blob_type == BCRYPT_RSAPRIVATE_BLOB || blob_type == BCRYPT_RSAFULLPRIVATE_BLOB
+        || blob_type == BCRYPT_CAPIPRIVATE_BLOB
+        || blob_type == BCRYPT_ECCPRIVATE_BLOB || blob_type == "PRIVATEBLOB"
+    if want_priv && !ak.is_private { return STATUS_INVALID_PARAMETER }
+    let blob: Vec<u8> = match ak.kind {
+        .Rsa => {
+            if blob_type == BCRYPT_RSAPUBLIC_BLOB || blob_type == "PUBLICBLOB" {
+                let der = match asym_export_native(ak.native_handle, false) {
+                    .Ok(d) => move d
+                    .Err(e) => return e
+                }
+                let .Some((n, e)) = der_decode_pkcs1_rsa_pub(der.view_of()) else { return STATUS_UNSUCCESSFUL }
+                let cb_mod = ((ak.key_bits + 7u32) / 8u32).to_u64()
+                let .Some(n_pad) = fit_be_padded(n.view_of(), cb_mod) else { return STATUS_UNSUCCESSFUL }
+                let out = std.bytes.Bytes.with_capacity(24u64 + e.len() + cb_mod)
+                out.push_u32_le(BCRYPT_RSAPUBLIC_MAGIC)
+                out.push_u32_le(ak.key_bits)
+                out.push_u32_le(e.len().to_u32())
+                out.push_u32_le(cb_mod.to_u32())
+                out.push_u32_le(0u32)
+                out.push_u32_le(0u32)
+                out.push_bytes(e.view_of())
+                out.push_bytes(n_pad.view_of())
+                std.bytes.Bytes.into_vec(move out)
+            } else if blob_type == BCRYPT_RSAPRIVATE_BLOB || blob_type == BCRYPT_RSAFULLPRIVATE_BLOB || blob_type == "PRIVATEBLOB" {
+                let der = match asym_export_native(ak.native_handle, true) {
+                    .Ok(d) => move d
+                    .Err(e) => return e
+                }
+                let fields_opt = der_decode_pkcs1_rsa_priv(der.view_of())
+                secure_zero(mut der.view_of_mut())
+                let .Some(f) = fields_opt else { return STATUS_UNSUCCESSFUL }
+                let cb_mod = ((ak.key_bits + 7u32) / 8u32).to_u64()
+                let cb_p = (cb_mod + 1u64) / 2u64
+                let .Some(n_p) = fit_be_padded(f[0].view_of(), cb_mod) else { return STATUS_UNSUCCESSFUL }
+                let .Some(d_p) = fit_be_padded(f[2].view_of(), cb_mod) else { return STATUS_UNSUCCESSFUL }
+                let .Some(p_p) = fit_be_padded(f[3].view_of(), cb_p) else { return STATUS_UNSUCCESSFUL }
+                let .Some(q_p) = fit_be_padded(f[4].view_of(), cb_p) else { return STATUS_UNSUCCESSFUL }
+                let .Some(dp_p) = fit_be_padded(f[5].view_of(), cb_p) else { return STATUS_UNSUCCESSFUL }
+                let .Some(dq_p) = fit_be_padded(f[6].view_of(), cb_p) else { return STATUS_UNSUCCESSFUL }
+                let .Some(qi_p) = fit_be_padded(f[7].view_of(), cb_p) else { return STATUS_UNSUCCESSFUL }
+                let is_full = blob_type == BCRYPT_RSAFULLPRIVATE_BLOB
+                let out = std.bytes.Bytes.with_capacity(24u64 + f[1].len() + cb_mod * 2u64 + cb_p * 5u64)
+                out.push_u32_le(if is_full { BCRYPT_RSAFULLPRIVATE_MAGIC } else { BCRYPT_RSAPRIVATE_MAGIC })
+                out.push_u32_le(ak.key_bits)
+                out.push_u32_le(f[1].len().to_u32())
+                out.push_u32_le(cb_mod.to_u32())
+                out.push_u32_le(cb_p.to_u32())
+                out.push_u32_le(cb_p.to_u32())
+                out.push_bytes(f[1].view_of())
+                out.push_bytes(n_p.view_of())
+                out.push_bytes(p_p.view_of())
+                out.push_bytes(q_p.view_of())
+                if is_full {
+                    out.push_bytes(dp_p.view_of())
+                    out.push_bytes(dq_p.view_of())
+                    out.push_bytes(qi_p.view_of())
+                    out.push_bytes(d_p.view_of())
+                }
+                std.bytes.Bytes.into_vec(move out)
+            } else if blob_type == BCRYPT_CAPIPUBLIC_BLOB || blob_type == BCRYPT_CAPIPRIVATE_BLOB {
+                match asym_export_capi_rsa(ak, blob_type == BCRYPT_CAPIPRIVATE_BLOB) {
+                    .Ok(v) => move v
+                    .Err(e) => return e
+                }
+            } else {
+                return STATUS_NOT_SUPPORTED
+            }
+        }
+        .Ecdsa(.Some(c)) | .Ecdh(.Some(c)) => {
+            let is_ecdsa = ak.kind is .Ecdsa(_)
+            if blob_type != BCRYPT_ECCPUBLIC_BLOB && blob_type != BCRYPT_ECCPRIVATE_BLOB
+                && blob_type != "PUBLICBLOB" && blob_type != "PRIVATEBLOB"
+            {
+                return STATUS_NOT_SUPPORTED
+            }
+            let raw = match asym_export_native(ak.native_handle, want_priv) {
+                .Ok(r) => move r
+                .Err(e) => return e
+            }
+            let coord = c.coord_len().to_u64()
+            let expect = 1u64 + (if want_priv { 3u64 } else { 2u64 }) * coord
+            if raw.len() != expect || raw[0] != 0x04u8 {
+                secure_zero(mut raw.view_of_mut())
+                return STATUS_UNSUCCESSFUL
+            }
+            let out = std.bytes.Bytes.with_capacity(8u64 + expect - 1u64)
+            out.push_u32_le(ecc_blob_magic(is_ecdsa, want_priv, c))
+            out.push_u32_le(coord.to_u32())
+            out.push_bytes(raw[1u64..expect])
+            secure_zero(mut raw.view_of_mut())
+            std.bytes.Bytes.into_vec(move out)
+        }
+        _ => return STATUS_INVALID_HANDLE
+    }
+    let st = write_prop_bytes(blob.view_of(), pb_output, cb_output, pcb_result)
+    secure_zero(mut blob.view_of_mut())
+    st
+}
+
+priv fn asym_crypt(
+    ak: AsymKeyEntry,
+    is_encrypt: bool,
+    pb_input: u64,
+    cb_input: u32,
+    p_padding_info: u64,
+    pb_output: u64,
+    cb_output: u32,
+    pcb_result: u64,
+    dw_flags: u32,
+) -> i32 needs { port_guest_mem.GuestMemSys, BcryptAppleFfi } {
+    if !(ak.kind is .Rsa) || !ak.finalized || ak.native_handle == 0u64 { return STATUS_NOT_SUPPORTED }
+    if !is_encrypt && !ak.is_private { return STATUS_INVALID_HANDLE }
+    let pad_mode: i32 = 0
+    let hash_id: i32 = SHIM_HASH_NONE
+    if dw_flags == BCRYPT_PAD_NONE {
+        pad_mode = SHIM_PAD_NONE
+    } else if dw_flags == BCRYPT_PAD_PKCS1 {
+        pad_mode = SHIM_PAD_PKCS1
+    } else if dw_flags == BCRYPT_PAD_OAEP {
+        pad_mode = SHIM_PAD_OAEP
+        if p_padding_info != 0u64 {
+            if !checked_span(p_padding_info, 20u64) { return STATUS_INVALID_PARAMETER }
+            let psz = port_guest_mem.GuestMemSys.rd_u64(p_padding_info)
+            let cb_lbl = port_guest_mem.GuestMemSys.rd_u32(p_padding_info + 16u64)
+            if cb_lbl != 0u32 { return STATUS_NOT_SUPPORTED }
+            if psz != 0u64 {
+                let .Some(name) = read_guest_wstr(psz) else { return STATUS_INVALID_PARAMETER }
+                let .Some(.Hash(ha)) = parse_alg_kind(name) else { return STATUS_NOT_SUPPORTED }
+                hash_id = hash_alg_shim_id(ha)
+            }
+        }
+    } else {
+        return STATUS_INVALID_PARAMETER
+    }
+    let mod_len = (ak.key_bits + 7u32) / 8u32
+    if is_encrypt && pb_output == 0u64 {
+        port_guest_mem.GuestMemSys.wr_u32(pcb_result, mod_len)
+        return STATUS_SUCCESS
+    }
+    if cb_input > 4096u32 || !checked_span(pb_input, cb_input.to_u64()) { return STATUS_INVALID_PARAMETER }
+    let in_alloc = if cb_input == 0u32 { 1u64 } else { cb_input.to_u64() }
+    let in_buf = zero_vec(in_alloc)
+    if cb_input > 0u32 {
+        port_guest_mem.GuestMemSys.read_into(pb_input, mut in_buf[0..cb_input.to_u64()], cb_input.to_u64())
+    }
+    let out_buf = zero_vec(mod_len.to_u64())
+    let olen: u32 = 0u32
+    let rc = BcryptAppleFfi.rsa_crypt(
+        ak.native_handle, if is_encrypt { 1i32 } else { 0i32 }, pad_mode, hash_id,
+        in_buf.view_of(), cb_input, mut out_buf.view_of_mut(), mod_len, mut olen,
+    )
+    secure_zero(mut in_buf.view_of_mut())
+    if rc != SHIM_OK {
+        secure_zero(mut out_buf.view_of_mut())
+        return shim_err_to_status(rc)
+    }
+    port_guest_mem.GuestMemSys.wr_u32(pcb_result, olen)
+    if pb_output == 0u64 {
+        secure_zero(mut out_buf.view_of_mut())
+        return STATUS_SUCCESS
+    }
+    if cb_output < olen {
+        secure_zero(mut out_buf.view_of_mut())
+        return STATUS_BUFFER_TOO_SMALL
+    }
+    if olen > 0u32 {
+        if !checked_span(pb_output, olen.to_u64()) {
+            secure_zero(mut out_buf.view_of_mut())
+            return STATUS_INVALID_PARAMETER
+        }
+        port_guest_mem.GuestMemSys.write_from(pb_output, out_buf[0..olen.to_u64()], olen.to_u64())
+    }
+    secure_zero(mut out_buf.view_of_mut())
+    STATUS_SUCCESS
+}
+
+// ---------------------------------------------------------------------------
+// Unexported internal runner bridge (for `RunnerBcryptSspiExtHost`)
+// ---------------------------------------------------------------------------
+
+priv fn hash_alg_to_code(h: HashAlg) -> u8 {
+    match h {
+        .Md5 => 1u8
+        .Sha1 => 2u8
+        .Sha256 => 3u8
+        .Sha384 => 4u8
+        .Sha512 => 5u8
+        .Md4 => 0u8
+    }
+}
+
+priv fn bridge_classify_alg(st: BcryptState, h: u64) -> u64 {
+    let .Some(alg) = resolve_alg(st, h) else { return 0u64 }
+    match alg.kind {
+        .Sym(s) => if s.expand_capi() { 2u64 } else { 1u64 }
+        .Hash(_) => 3u64
+        .Rsa | .RsaSign => 4u64
+        .Rng => 5u64
+        .Ecdsa(.None) => 0x10u64
+        .Ecdsa(.Some(c)) => 0x10u64 + c.code().to_u64()
+        .Ecdh(.None) => 0x20u64
+        .Ecdh(.Some(c)) => 0x20u64 + c.code().to_u64()
+        .Kdf(k) => 0x30u64 + k.code().to_u64()
+    }
+}
+
+priv fn bridge_consume_capi_hash(
+    mut st: BcryptState,
+    h_hash: u64,
+    out_va: u64,
+) -> u64 needs { port_guest_mem.GuestMemSys, BcryptAppleFfi } {
+    if out_va == 0u64 || !checked_span(out_va, 72u64) { return 0u64 }
+    let .Some(entry) = resolve_hash(st, h_hash) else { return 0u64 }
+    if entry.finished { return 0u64 }
+    let code = hash_alg_to_code(entry.alg)
+    if entry.is_hmac || code == 0u8 { return 1u64 }
+    let dlen = hash_alg_digest_len(entry.alg)
+    let buf: [u8; 64] = [0u8; 64]
+    let rc = BcryptAppleFfi.hash_finish(entry.native_handle, mut buf[0..dlen.to_u64()], dlen)
+    if rc != SHIM_OK {
+        BcryptAppleFfi.zero(mut buf[0..64], 64u32)
+        return 0u64
+    }
+    if !entry.reusable {
+        let done = HashEntry { alg: entry.alg, is_hmac: false, reusable: false, finished: true, native_handle: entry.native_handle }
+        let _ = st.handles.get_mut(h_hash) { slot => slot = .Hash(done) }
+    }
+    port_guest_mem.GuestMemSys.wr_u32(out_va, code.to_u32())
+    port_guest_mem.GuestMemSys.wr_u32(out_va + 4u64, dlen)
+    port_guest_mem.GuestMemSys.write_from(out_va + 8u64, buf[0..dlen.to_u64()], dlen.to_u64())
+    BcryptAppleFfi.zero(mut buf[0..64], 64u32)
+    2u64
+}
+
+priv fn bridge_lookup_kdf_key(
+    st: BcryptState,
+    h_key: u64,
+    out_va: u64,
+    out_cap: u32,
+    pcb_va: u64,
+) -> u64 needs { port_guest_mem.GuestMemSys } {
+    let .Some(obj) = resolve_obj(st, h_key) else { return 0u64 }
+    if !(obj is .KdfKey) { return 1u64 }
+    let .Some(kd) = st.kdf_keys.get_view(h_key) else { return 0u64 }
+    let need = 8u64 + kd.secret.len()
+    if pcb_va != 0u64 && checked_span(pcb_va, 4u64) {
+        port_guest_mem.GuestMemSys.wr_u32(pcb_va, need.to_u32())
+    }
+    if out_va == 0u64 || out_cap.to_u64() < need || !checked_span(out_va, need) {
+        return 3u64
+    }
+    port_guest_mem.GuestMemSys.wr_u8(out_va, kd.alg.code())
+    let dcode = match kd.digest {
+        .Some(ha) => hash_alg_to_code(ha)
+        .None => 0u8
+    }
+    port_guest_mem.GuestMemSys.wr_u8(out_va + 1u64, dcode)
+    port_guest_mem.GuestMemSys.wr_u8(out_va + 2u64, if kd.finalized { 1u8 } else { 0u8 })
+    port_guest_mem.GuestMemSys.wr_u8(out_va + 3u64, 0u8)
+    port_guest_mem.GuestMemSys.wr_u32(out_va + 4u64, kd.secret.len().to_u32())
+    if !kd.secret.is_empty() {
+        port_guest_mem.GuestMemSys.write_from(out_va + 8u64, kd.secret.view_of(), kd.secret.len())
+    }
+    2u64
+}
+
+priv fn bridge_gen_key_pair(
+    mut st: BcryptState,
+    alg_code: u64,
+    length: u32,
+    flags: u32,
+    ph_va: u64,
+) -> u64 needs { port_guest_mem.GuestMemSys } {
+    if st.destroyed { return ret_nt(STATUS_UNSUCCESSFUL) }
+    if flags != 0u32 || ph_va == 0u64 || !checked_span(ph_va, 8u64) {
+        return ret_nt(STATUS_INVALID_PARAMETER)
+    }
+    let (kind, bits): (AsymKind, u32) = match alg_code {
+        4u64 => (.Rsa, length)
+        0x10u64 => (.Ecdsa(ecc_curve_from_bits(length)), length)
+        0x11u64 => (.Ecdsa(.Some(.P256)), 256u32)
+        0x12u64 => (.Ecdsa(.Some(.P384)), 384u32)
+        0x13u64 => (.Ecdsa(.Some(.P521)), 521u32)
+        0x20u64 => (.Ecdh(ecc_curve_from_bits(length)), length)
+        0x21u64 => (.Ecdh(.Some(.P256)), 256u32)
+        0x22u64 => (.Ecdh(.Some(.P384)), 384u32)
+        0x23u64 => (.Ecdh(.Some(.P521)), 521u32)
+        _ => return ret_nt(STATUS_NOT_SUPPORTED)
+    }
+    let entry = AsymKeyEntry { kind, key_bits: bits, is_private: true, finalized: false, native_handle: 0u64 }
+    let .Some(h) = insert_obj(mut st, .Other, .AsymKey(entry)) else { return ret_nt(STATUS_NO_MEMORY) }
+    port_guest_mem.GuestMemSys.wr_u64(ph_va, h)
+    ret_nt(STATUS_SUCCESS)
+}
+
+priv fn bridge_finalize_key_pair(
+    mut st: BcryptState,
+    h_key: u64,
+    flags: u32,
+) -> u64 needs { BcryptAppleFfi } {
+    if st.destroyed { return ret_nt(STATUS_UNSUCCESSFUL) }
+    if flags != 0u32 { return ret_nt(STATUS_INVALID_PARAMETER) }
+    let .Some(obj) = st.handles.get(h_key) else { return ret_nt(STATUS_INVALID_HANDLE) }
+    match obj {
+        .AsymKey(ak) => {
+            if ak.finalized { return ret_nt(STATUS_INVALID_HANDLE) }
+            let nh: u64 = 0u64
+            let (final_kind, final_bits, rc): (AsymKind, u32, i32) = match ak.kind {
+                .Rsa => {
+                    let r = BcryptAppleFfi.rsa_generate(ak.key_bits, mut nh)
+                    (.Rsa, ak.key_bits, r)
+                }
+                .Ecdsa(c_opt) => {
+                    let .Some(c) = c_opt else { return ret_nt(STATUS_INVALID_PARAMETER) }
+                    let r = BcryptAppleFfi.ec_generate(c.bits(), mut nh)
+                    (.Ecdsa(.Some(c)), c.bits(), r)
+                }
+                .Ecdh(c_opt) => {
+                    let .Some(c) = c_opt else { return ret_nt(STATUS_INVALID_PARAMETER) }
+                    let r = BcryptAppleFfi.ec_generate(c.bits(), mut nh)
+                    (.Ecdh(.Some(c)), c.bits(), r)
+                }
+            }
+            if rc != SHIM_OK { return ret_nt(shim_err_to_status(rc)) }
+            let upd = AsymKeyEntry { kind: final_kind, key_bits: final_bits, is_private: true, finalized: true, native_handle: nh }
+            let _ = st.handles.get_mut(h_key) { slot => slot = .AsymKey(upd) }
+            ret_nt(STATUS_SUCCESS)
+        }
+        .KdfKey => {
+            let .Some(kd) = st.kdf_keys.remove(h_key) else { return ret_nt(STATUS_INVALID_HANDLE) }
+            let m = move kd
+            if m.alg is .Hkdf && m.digest.is_none() {
+                st.kdf_keys.insert(h_key, move m)
+                return ret_nt(STATUS_INVALID_PARAMETER)
+            }
+            m.finalized = true
+            st.kdf_keys.insert(h_key, move m)
+            ret_nt(STATUS_SUCCESS)
+        }
+        _ => ret_nt(STATUS_INVALID_HANDLE)
+    }
+}
+
+priv fn bridge_sign_hash(
+    st: BcryptState,
+    h_key: u64,
+    pad_code: u64,
+    req_va: u64,
+    resp_va: u64,
+) -> u64 needs { port_guest_mem.GuestMemSys, BcryptAppleFfi } {
+    let err_tag: u64 = 1u64 << 32u64
+    if req_va == 0u64 || resp_va == 0u64 || !checked_span(req_va, 24u64) || !checked_span(resp_va, 4u64) {
+        return err_tag | ret_nt(STATUS_INVALID_PARAMETER)
+    }
+    let .Some(ak) = resolve_asym_key(st, h_key) else { return err_tag | ret_nt(STATUS_INVALID_HANDLE) }
+    if !ak.finalized || !ak.is_private || ak.native_handle == 0u64 {
+        return err_tag | ret_nt(STATUS_INVALID_HANDLE)
+    }
+    let salt_len = port_guest_mem.GuestMemSys.rd_u32(req_va)
+    let dlen = port_guest_mem.GuestMemSys.rd_u32(req_va + 4u64)
+    let out_null = port_guest_mem.GuestMemSys.rd_u32(req_va + 8u64) != 0u32
+    let out_len = port_guest_mem.GuestMemSys.rd_u32(req_va + 12u64)
+    let resp_cap = port_guest_mem.GuestMemSys.rd_u32(req_va + 20u64)
+    if dlen == 0u32 || dlen > 256u32 || !checked_span(req_va + 24u64, dlen.to_u64()) {
+        return err_tag | ret_nt(STATUS_INVALID_PARAMETER)
+    }
+    let need = ak.sig_len()
+    if need == 0u32 { return err_tag | ret_nt(STATUS_NOT_SUPPORTED) }
+    if out_null || out_len < need {
+        port_guest_mem.GuestMemSys.wr_u32(resp_va, need)
+        return 1u64
+    }
+    if resp_cap < 4u32 + need || !checked_span(resp_va + 4u64, need.to_u64()) {
+        return err_tag | ret_nt(STATUS_NO_MEMORY)
+    }
+    let dig = zero_vec(dlen.to_u64())
+    port_guest_mem.GuestMemSys.read_into(req_va + 24u64, mut dig.view_of_mut(), dlen.to_u64())
+    let sig = zero_vec(need.to_u64())
+    let got: u32 = 0u32
+    let rc: i32 = match ak.kind {
+        .Rsa => {
+            // pad_code: bits 0..7 = mode (0=None, 1=Pkcs1, 2=Pss), bits 8..15 = digest (0=None,1=Md5,2=Sha1,3=Sha256,4=Sha384,5=Sha512)
+            let pmode = pad_code & 0xFFu64
+            let dcode = (pad_code >> 8u64) & 0xFFu64
+            let shim_h: i32 = match dcode {
+                0u64 => SHIM_HASH_NONE
+                1u64 => SHIM_HASH_MD5
+                2u64 => SHIM_HASH_SHA1
+                3u64 => SHIM_HASH_SHA256
+                4u64 => SHIM_HASH_SHA384
+                5u64 => SHIM_HASH_SHA512
+                _ => return err_tag | ret_nt(STATUS_NOT_SUPPORTED)
+            }
+            if pmode == 1u64 {
+                BcryptAppleFfi.rsa_sign(ak.native_handle, SHIM_PAD_PKCS1, shim_h, 0u32, dig.view_of(), dlen, mut sig.view_of_mut(), need, mut got)
+            } else if pmode == 2u64 {
+                BcryptAppleFfi.rsa_sign(ak.native_handle, SHIM_PAD_PSS, shim_h, salt_len, dig.view_of(), dlen, mut sig.view_of_mut(), need, mut got)
+            } else {
+                return err_tag | ret_nt(STATUS_INVALID_PARAMETER)
+            }
+        }
+        .Ecdsa(.Some(_)) => {
+            if (pad_code & 0xFFu64) != 0u64 { return err_tag | ret_nt(STATUS_INVALID_PARAMETER) }
+            BcryptAppleFfi.ec_sign(ak.native_handle, 1i32, dig.view_of(), dlen, mut sig.view_of_mut(), need, mut got)
+        }
+        _ => return err_tag | ret_nt(STATUS_NOT_SUPPORTED)
+    }
+    if rc != SHIM_OK { return err_tag | ret_nt(shim_err_to_status(rc)) }
+    port_guest_mem.GuestMemSys.wr_u32(resp_va, got)
+    port_guest_mem.GuestMemSys.write_from(resp_va + 4u64, sig[0..got.to_u64()], got.to_u64())
+    0u64
+}
+
+priv fn bridge_ecdh_agree(
+    st: BcryptState,
+    h_priv: u64,
+    h_pub: u64,
+    out_va: u64,
+) -> u64 needs { port_guest_mem.GuestMemSys, BcryptAppleFfi } {
+    let err_tag: u64 = 1u64 << 32u64
+    if out_va == 0u64 || !checked_span(out_va, 80u64) { return err_tag | ret_nt(STATUS_INVALID_PARAMETER) }
+    let .Some(pk) = resolve_asym_key(st, h_priv) else { return err_tag | ret_nt(STATUS_INVALID_HANDLE) }
+    let .Some(qk) = resolve_asym_key(st, h_pub) else { return err_tag | ret_nt(STATUS_INVALID_HANDLE) }
+    if !pk.finalized || !qk.finalized || !pk.is_private { return err_tag | ret_nt(STATUS_INVALID_HANDLE) }
+    let (.Ecdh(.Some(c1)), .Ecdh(.Some(c2))) = (pk.kind, qk.kind) else {
+        return err_tag | ret_nt(STATUS_INVALID_PARAMETER)
+    }
+    if c1 != c2 { return err_tag | ret_nt(STATUS_INVALID_PARAMETER) }
+    let coord = c1.coord_len()
+    let buf: [u8; 66] = [0u8; 66]
+    let got: u32 = 0u32
+    let rc = BcryptAppleFfi.ecdh_agree(pk.native_handle, qk.native_handle, mut buf[0..coord.to_u64()], coord, mut got)
+    if rc != SHIM_OK {
+        BcryptAppleFfi.zero(mut buf[0..66], 66u32)
+        return err_tag | ret_nt(shim_err_to_status(rc))
+    }
+    port_guest_mem.GuestMemSys.wr_u32(out_va, c1.code().to_u32())
+    port_guest_mem.GuestMemSys.wr_u32(out_va + 4u64, got)
+    port_guest_mem.GuestMemSys.write_from(out_va + 8u64, buf[0..got.to_u64()], got.to_u64())
+    BcryptAppleFfi.zero(mut buf[0..66], 66u32)
+    0u64
+}
+
+priv fn dispatch_internal_bridge(
+    mut st: BcryptState,
+    id: u64,
+    args: Win64Args,
+) -> Option<u64> needs { port_guest_mem.GuestMemSys, BcryptAppleFfi } {
+    if id == INTERNAL_CLASSIFY_ALG {
+        .Some(bridge_classify_alg(st, args.rcx))
+    } else if id == INTERNAL_PEEK_CAPI_HASH {
+        match resolve_hash(st, args.rcx) {
+            .Some(e) => .Some(if e.finished { 0u64 } else { hash_alg_digest_len(e.alg).to_u64() })
+            .None => .Some(0u64)
+        }
+    } else if id == INTERNAL_CONSUME_CAPI_HASH {
+        .Some(bridge_consume_capi_hash(mut st, args.rcx, args.rdx))
+    } else if id == INTERNAL_LOOKUP_KDF_KEY {
+        .Some(bridge_lookup_kdf_key(st, args.rcx, args.rdx, args.arg_u32(2), args.r9))
+    } else if id == INTERNAL_GEN_KEY_PAIR {
+        .Some(bridge_gen_key_pair(mut st, args.rcx, args.arg_u32(1), args.arg_u32(2), args.r9))
+    } else if id == INTERNAL_FINALIZE_KEY_PAIR {
+        .Some(bridge_finalize_key_pair(mut st, args.rcx, args.arg_u32(1)))
+    } else if id == INTERNAL_SIGN_HASH {
+        .Some(bridge_sign_hash(st, args.rcx, args.rdx, args.r8, args.r9))
+    } else if id == INTERNAL_ECDH_AGREE {
+        .Some(bridge_ecdh_agree(st, args.rcx, args.rdx, args.r8))
+    } else {
+        .None
+    }
+}

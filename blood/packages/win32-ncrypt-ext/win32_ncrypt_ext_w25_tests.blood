@@ -1,0 +1,31 @@
+// SPDX-License-Identifier: MIT OR Apache-2.0
+/// Clean-room Wave 25 unit test for `NcryptExtState.retain_key` (`#1533`).
+namespace win32_ncrypt_ext
+
+test "w25 retain key rejects invalid handles and retains live key" {
+    provide { port_guest_mem.GuestMemSys, win32_bcrypt.BcryptAppleFfi, NcryptExtHost.Unavailable } {
+        let base = port_guest_mem.vm_alloc(0u64, 8192u64, port_guest_mem.PROT_RW, false)?
+        defer { let _ = (try port_guest_mem.vm_free(base, 8192u64)).is_ok() }
+        let st = NcryptExtState.new()
+        assert !NcryptExtState.retain_key(mut st, 0u64)
+        assert !NcryptExtState.retain_key(mut st, 0xDEAD_BEEFu64)
+        let ph_prov = base
+        let ph_key = base + 8u64
+        let p_alg = base + 64u64
+        let alg_w = win32_rt_base.utf8_to_utf16le_z("AES")
+        port_guest_mem.GuestMemSys.write_from(p_alg, alg_w.view_of(), alg_w.len())
+        assert ncrypt_open_storage_provider(mut st, ph_prov, 0u64, 0u32) == ERROR_SUCCESS
+        let hp = port_guest_mem.GuestMemSys.rd_u64(ph_prov)
+        assert !NcryptExtState.retain_key(mut st, hp)
+        assert ncrypt_create_persisted_key(mut st, hp, ph_key, p_alg, 0u64, 0u32, 0u32) == ERROR_SUCCESS
+        let hk = port_guest_mem.GuestMemSys.rd_u64(ph_key)
+        assert !NcryptExtState.retain_key(mut st, hk)
+        assert ncrypt_finalize_key(mut st, hk, 0u32) == ERROR_SUCCESS
+        assert NcryptExtState.retain_key(mut st, hk)
+        assert ncrypt_free_object(mut st, hk) == ERROR_SUCCESS
+        // Second free succeeds because retain_key incremented refs.
+        assert ncrypt_free_object(mut st, hk) == ERROR_SUCCESS
+        assert ncrypt_free_object(mut st, hk) == NTE_INVALID_HANDLE
+        assert ncrypt_free_object(mut st, hp) == ERROR_SUCCESS
+    }
+}

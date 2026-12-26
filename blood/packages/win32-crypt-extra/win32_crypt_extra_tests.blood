@@ -128,9 +128,11 @@ test "cryptsp context lifecycle verifycontext rejections and rng entropy" {
         let cont_va = page + 64
         write_wide(cont_va, "MyContainer")
 
-        // Reject CRYPT_VERIFYCONTEXT with non-null container or keyset mutation flags.
-        assert crypt_acquire_context_w(mut st, h_prov_va, cont_va, 0, PROV_RSA_AES, CRYPT_VERIFYCONTEXT) == WIN32_FALSE
-        assert get_last_error() == ERROR_INVALID_PARAMETER
+        // Named container with CRYPT_VERIFYCONTEXT is accepted (ephemeral; matches win32-rt/Windows).
+        assert crypt_acquire_context_w(mut st, h_prov_va, cont_va, 0, PROV_RSA_AES, CRYPT_VERIFYCONTEXT) == WIN32_TRUE
+        let h_named = guest_read_u64(h_prov_va) ?? 0u64
+        assert crypt_release_context(mut st, h_named, 0) == WIN32_TRUE
+        // Keyset creation/deletion flags with CRYPT_VERIFYCONTEXT remain rejected.
         assert crypt_acquire_context_w(mut st, h_prov_va, 0, 0, PROV_RSA_AES, CRYPT_VERIFYCONTEXT | CRYPT_NEWKEYSET) == WIN32_FALSE
         assert get_last_error() == NTE_BAD_FLAGS
         assert crypt_acquire_context_w(mut st, h_prov_va, 0, 0, PROV_RSA_AES, CRYPT_VERIFYCONTEXT | CRYPT_DELETEKEYSET) == WIN32_FALSE
@@ -147,12 +149,10 @@ test "cryptsp context lifecycle verifycontext rejections and rng entropy" {
         assert (h_prov & HANDLE_TAG_MASK) == HCRYPTPROV_TAG
         assert st.live_prov_count() == 1
 
-        // VerifyContext forbids asymmetric keypair generation and user key access.
+        // VerifyContext supports ephemeral RSA keypair generation; unset user key returns NTE_NO_KEY.
         let h_key_va = page + 128
-        assert crypt_gen_key(mut st, h_prov, AT_KEYEXCHANGE, 0, h_key_va) == WIN32_FALSE
-        assert get_last_error() == NTE_PERM
-        assert crypt_get_user_key(st, h_prov, AT_SIGNATURE, h_key_va) == WIN32_FALSE
-        assert get_last_error() == NTE_BAD_KEYSET
+        assert crypt_get_user_key_mut(mut st, h_prov, AT_SIGNATURE, h_key_va) == WIN32_FALSE
+        assert get_last_error() == NTE_NO_KEY
 
         // CryptGenRandom: distinct outputs, nonzero, null/zero checks, +1 unaligned.
         let r1 = page + 257
@@ -204,7 +204,7 @@ test "cryptsp context lifecycle verifycontext rejections and rng entropy" {
         assert get_last_error() == ERROR_MORE_DATA
         assert crypt_get_default_provider_w(PROV_RSA_AES, 0, CRYPT_MACHINE_DEFAULT, name_va, len_va) == WIN32_TRUE
         assert (try win32_rt_base.read_wstr_u16(name_va, 256)).ok() == .Some(MS_ENH_RSA_AES_PROV)
-        assert crypt_enum_providers_a(2u32, 0, 0, pt_va, 0, len_va) == WIN32_FALSE
+        assert crypt_enum_providers_a(6u32, 0, 0, pt_va, 0, len_va) == WIN32_FALSE
         assert get_last_error() == ERROR_NO_MORE_ITEMS
         assert crypt_enum_provider_types_w(0u32, 0, 0, pt_va, 0, len_va) == WIN32_TRUE
         assert guest_read_u32(pt_va) == .Some(PROV_RSA_FULL)
@@ -768,7 +768,7 @@ test "schannel cryptnet credui honest errors cert cracking and dispatch" {
             assert (try reg.resolve_name("cryptnet.dll", "I_CryptNetIsConnected")).is_err()
             assert dispatch_name(mut st, "cryptnet.dll", "CryptFlushTimeValidObject", Win64Args {}) == .Some(1u64)
             assert dispatch_name(mut st, "cryptnet.dll", "I_CryptNetEnumUrlCacheEntry", Win64Args {}) == .Some(0u64)
-            assert get_last_error() == ERROR_NO_MORE_ITEMS
+            assert get_last_error() == ERROR_INVALID_PARAMETER
             assert dispatch_name(mut st, "cryptnet.dll", "CertDllVerifyCTLUsage", Win64Args {}) == .Some(0u64)
             assert get_last_error() == CRYPT_E_NOT_FOUND
             assert dispatch_name(mut st, "cryptnet.dll", "CryptnetWlxLogoffEvent", Win64Args {}) == .Some(0u64)

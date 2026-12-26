@@ -42,6 +42,7 @@ pub const CERT_NAME_STR_SEMICOLON_FLAG: u32 = 0x4000_0000
 // `CryptMsg*` message types and parameter IDs.
 pub const CMSG_DATA: u32 = 1
 pub const CMSG_SIGNED: u32 = 2
+pub const CMSG_HASHED: u32 = 5
 pub const CMSG_TYPE_PARAM: u32 = 1
 pub const CMSG_CONTENT_PARAM: u32 = 2
 pub const CMSG_BARE_CONTENT_PARAM: u32 = 3
@@ -122,6 +123,9 @@ priv struct MsgRecord {
     raw: Vec<u8>
     finalized: bool
     parsed: Option<ParsedCmsMessage>
+    generation: u64 = 1u64
+    detached: bool = false
+    detached_finalized: bool = false
 }
 
 priv struct ChainEngineRecord {
@@ -846,7 +850,7 @@ pub fn crypt_msg_open_to_decode(
         set_last_error(ERROR_NOT_SUPPORTED)
         return 0
     }
-    if dw_msg_type != 0u32 && dw_msg_type != CMSG_DATA && dw_msg_type != CMSG_SIGNED {
+    if dw_msg_type != 0u32 && dw_msg_type != CMSG_DATA && dw_msg_type != CMSG_SIGNED && dw_msg_type != CMSG_HASHED {
         set_last_error(CRYPT_E_INVALID_MSG_TYPE)
         return 0
     }
@@ -856,6 +860,7 @@ pub fn crypt_msg_open_to_decode(
         raw: Vec.new()
         finalized: false
         parsed: .None
+        detached: (dw_flags & 0x4u32) != 0u32
     }
     match (try state.msgs.insert(.Other, move rec)) {
         .Ok(h) => tag_handle(HCRYPTMSG_TAG, h)
@@ -911,11 +916,17 @@ pub fn crypt_msg_update(
     }
     let expected: u32 = 0u32
     let already_final = false
+    let detached_done = false
     let overflow = false
     let combined_opt: Option<Vec<u8>> = state.msgs.get_mut(inner, { mut rec =>
         let res: Option<Vec<u8>> = Option.None
         if rec.finalized {
-            already_final = true
+            if rec.detached && !rec.detached_finalized {
+                let d_ok = append_detached_msg_chunk(mut rec, chunk.view_of(), f_final != 0)
+                if d_ok { detached_done = true } else { overflow = true }
+            } else {
+                already_final = true
+            }
         } else {
             expected = rec.expected_msg_type
             if rec.raw.len() + chunk.len() > C32_MAX_CMS_LEN {
@@ -933,6 +944,9 @@ pub fn crypt_msg_update(
     }) ?? {
         set_last_error(ERROR_INVALID_HANDLE)
         return WIN32_FALSE
+    }
+    if detached_done {
+        return WIN32_TRUE
     }
     if already_final {
         set_last_error(CRYPT_E_MSG_ERROR)
@@ -1097,6 +1111,9 @@ pub fn crypt_msg_get_param(
             }
             let packed = pack_signer_cert_info(msg.signers[idx], pv_data)
             write_blob_two_call(packed.view_of(), pv_data, pcb_data)
+        }
+        CMSG_SIGNER_UNAUTH_ATTR_PARAM | CMSG_ENCODED_SIGNER => {
+            get_msg_param_extra(msg, dw_param_type, dw_index, pv_data, pcb_data)
         }
         _ => {
             set_last_error(ERROR_NOT_SUPPORTED)

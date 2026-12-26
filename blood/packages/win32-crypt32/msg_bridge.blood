@@ -1,0 +1,197 @@
+// SPDX-License-Identifier: MIT OR Apache-2.0
+/// Clean-room MIT/Apache-2.0 synthetic X.509 context fallback (strictly for
+/// `CertCreateCertificateContext` structural parsing — never weakens `SecTrust`
+/// chain validation) and unexported internal runner bridge for `HCRYPTMSG`
+/// snapshot & countersign commit (`RunnerCrypt32CHost`).
+namespace win32_crypt32
+
+/// Unexported internal runner bridge tokens (strictly outside
+/// `DISPATCH_BASE..DISPATCH_END`, never registered in `DllRegistry`).
+pub const INTERNAL_BRIDGE_BASE: u64 = DISPATCH_BASE + 0x0001_0000u64
+pub const INTERNAL_MSG_SNAPSHOT: u64 = INTERNAL_BRIDGE_BASE + 0u64 * DISPATCH_STRIDE
+pub const INTERNAL_MSG_COMMIT_COUNTERSIGN: u64 = INTERNAL_BRIDGE_BASE + 1u64 * DISPATCH_STRIDE
+
+pub const CMSG_SIGNER_UNAUTH_ATTR_PARAM: u32 = 10
+pub const CMSG_ENCODED_SIGNER: u32 = 28
+
+priv const BRIDGE_CRYPT_E_SIGNER_NOT_FOUND: u32 = 0x8009_100Eu32
+
+priv fn append_detached_msg_chunk(mut rec: MsgRecord, chunk: [u8], is_final: bool) -> bool {
+    let .Some(old) = rec.parsed else { return false }
+    if old.content.len() + chunk.len() > C32_MAX_CMS_LEN { return false }
+    let upd = clone_parsed_cms(old)
+    for b in chunk { upd.content.push(b) }
+    rec.parsed = .Some(move upd)
+    if is_final {
+        rec.detached_finalized = true
+        rec.generation += 1u64
+    }
+    true
+}
+
+priv fn get_msg_param_extra(
+    msg: ParsedCmsMessage,
+    dw_param_type: u32,
+    dw_index: u32,
+    pv_data: u64,
+    pcb_data: u64,
+) -> i32 needs { port_guest_mem.GuestMemSys } {
+    let idx = dw_index.to_u64()
+    if idx >= msg.signers.len() {
+        set_last_error(CRYPT_E_NO_SIGNER)
+        return WIN32_FALSE
+    }
+    if dw_param_type == CMSG_SIGNER_UNAUTH_ATTR_PARAM {
+        if msg.signers[idx].unsigned_attrs.is_empty() {
+            set_last_error(CRYPT_E_NOT_FOUND)
+            return WIN32_FALSE
+        }
+        let packed = pack_crypt_attributes(msg.signers[idx].unsigned_attrs.view_of(), pv_data)
+        return write_blob_two_call(packed.view_of(), pv_data, pcb_data)
+    }
+    if msg.signers[idx].raw.is_empty() {
+        set_last_error(CRYPT_E_NOT_FOUND)
+        return WIN32_FALSE
+    }
+    write_blob_two_call(msg.signers[idx].raw.view_of(), pv_data, pcb_data)
+}
+
+/// Structural X.509 fallback used when `SecCertificateCreateWithData` rejects a
+/// synthetic test certificate (e.g. empty `06 00` SPKI OID). Requires the outer
+/// `SEQUENCE` to strictly span `0..der.len()` with `tbsCertificate`,
+/// `signatureAlgorithm`, and `signatureValue` (`BIT STRING`).
+priv fn parse_synthetic_cert_info(der: [u8]) -> Option<CertInfo> {
+    let .Some(outer) = der_read_tlv(der, 0u64, der.len()) else { return .None }
+    if outer.tag != TAG_SEQUENCE || outer.val_end != der.len() { return .None }
+    let .Some(tbs_tlv) = der_read_tlv(der, outer.val_start, outer.val_end) else { return .None }
+    if tbs_tlv.tag != TAG_SEQUENCE { return .None }
+    let .Some(sa_tlv) = der_read_tlv(der, tbs_tlv.val_end, outer.val_end) else { return .None }
+    if sa_tlv.tag != TAG_SEQUENCE { return .None }
+    let .Some(sv_tlv) = der_read_tlv(der, sa_tlv.val_end, outer.val_end) else { return .None }
+    if sv_tlv.tag != TAG_BIT_STRING || sv_tlv.val_end != outer.val_end { return .None }
+    let .Some(parsed) = parse_x509_tbs(der) else { return .None }
+    // Reverse little-endian serial back to big-endian matching `validate_cert_der`.
+    let ser = Vec.with_capacity(parsed.serial_le.len())
+    let i = parsed.serial_le.len()
+    while i > 0u64 {
+        i -= 1u64
+        ser.push(parsed.serial_le[i])
+    }
+    .Some(CertInfo { subject: "", serial: move ser })
+}
+
+priv fn bridge_msg_snapshot(
+    state: Crypt32State,
+    h_msg: u64,
+    out_va: u64,
+    out_cap: u32,
+    pcb_va: u64,
+) -> u64 needs { port_guest_mem.GuestMemSys } {
+    if state.destroyed { return ERROR_INVALID_HANDLE.to_u64() }
+    let .Some(inner) = untag_handle(h_msg, HCRYPTMSG_TAG) else { return ERROR_INVALID_HANDLE.to_u64() }
+    let .Some(rec) = state.msgs.get(inner) else { return ERROR_INVALID_HANDLE.to_u64() }
+    let .Some(msg) = rec.parsed else { return CRYPT_E_MSG_ERROR.to_u64() }
+    let oid_der = der_encode_oid_body(msg.inner_content_type_oid) ?? Vec.new()
+    let buf = std.bytes.Bytes.with_capacity(64u64 + rec.raw.len() * 2u64)
+    buf.push_u64_le(rec.generation)
+    buf.push_u32_le(rec.encoding_type)
+    buf.push_u32_le(msg.msg_type)
+    buf.push_u32_le(msg.bare_content.len().to_u32())
+    buf.push_u32_le(rec.raw.len().to_u32())
+    buf.push_u32_le(msg.content.len().to_u32())
+    buf.push_u32_le(oid_der.len().to_u32())
+    buf.push_u32_le(msg.certs.len().to_u32())
+    buf.push_u32_le(msg.signers.len().to_u32())
+    buf.push_bytes(msg.bare_content.view_of())
+    buf.push_bytes(rec.raw.view_of())
+    buf.push_bytes(msg.content.view_of())
+    buf.push_bytes(oid_der.view_of())
+    for i in 0u64..msg.certs.len() {
+        buf.push_u32_le(msg.certs[i].len().to_u32())
+        buf.push_bytes(msg.certs[i].view_of())
+    }
+    for i in 0u64..msg.signers.len() {
+        buf.push_u32_le(msg.signers[i].raw.len().to_u32())
+        buf.push_bytes(msg.signers[i].raw.view_of())
+    }
+    let need = buf.len()
+    if need > std.u32.MAX.to_u64() { return ERROR_NOT_ENOUGH_MEMORY.to_u64() }
+    if pcb_va != 0u64 && checked_va_span(pcb_va, 4u64) {
+        let _ = guest_write_u32(pcb_va, need.to_u32())
+    }
+    if out_va == 0u64 || out_cap.to_u64() < need {
+        return ERROR_MORE_DATA.to_u64()
+    }
+    if !checked_va_span(out_va, need) || !guest_write_exact(out_va, buf.view_of()) {
+        return ERROR_INVALID_PARAMETER.to_u64()
+    }
+    0u64
+}
+
+priv fn bridge_msg_commit_countersign(
+    mut state: Crypt32State,
+    in_va: u64,
+    in_len: u32,
+) -> u64 needs { port_guest_mem.GuestMemSys } {
+    if state.destroyed { return ERROR_INVALID_HANDLE.to_u64() }
+    let total = in_len.to_u64()
+    if in_va == 0u64 || total < 40u64 || total > C32_MAX_CMS_LEN * 4u64 || !checked_va_span(in_va, total) {
+        return ERROR_INVALID_PARAMETER.to_u64()
+    }
+    let buf = Vec.zeroed_u8(total)
+    if !guest_read_exact(in_va, mut buf.view_of_mut()) { return ERROR_INVALID_PARAMETER.to_u64() }
+    let h_msg = (try port_bytes.read_u64_le(buf.view_of(), 0u64)).ok() ?? 0u64
+    let signer_idx = (try port_bytes.read_u32_le(buf.view_of(), 8u64)).ok() ?? 0u32
+    let exp_gen = (try port_bytes.read_u64_le(buf.view_of(), 16u64)).ok() ?? 0u64
+    let si_len = ((try port_bytes.read_u32_le(buf.view_of(), 24u64)).ok() ?? 0u32).to_u64()
+    let ua_len = ((try port_bytes.read_u32_le(buf.view_of(), 28u64)).ok() ?? 0u32).to_u64()
+    let bare_len = ((try port_bytes.read_u32_le(buf.view_of(), 32u64)).ok() ?? 0u32).to_u64()
+    let raw_len = ((try port_bytes.read_u32_le(buf.view_of(), 36u64)).ok() ?? 0u32).to_u64()
+    if 40u64 + si_len + ua_len + bare_len + raw_len != total {
+        return ERROR_INVALID_PARAMETER.to_u64()
+    }
+    let off = 40u64 + si_len + ua_len
+    let bare_new = der_copy_slice(buf.view_of(), off, off + bare_len)
+    let raw_new = der_copy_slice(buf.view_of(), off + bare_len, total)
+    let .Some(reparsed) = parse_cms_content_info(raw_new.view_of()) else {
+        return CRYPT_E_ASN1_BADTAG.to_u64()
+    }
+    let .Some(inner) = untag_handle(h_msg, HCRYPTMSG_TAG) else { return ERROR_INVALID_HANDLE.to_u64() }
+    let rc: u32 = ERROR_INVALID_HANDLE
+    let _ = state.msgs.get_mut(inner, { mut rec =>
+        if rec.generation != exp_gen || !rec.finalized {
+            rc = CRYPT_E_MSG_ERROR
+        } else if rec.parsed is .Some(old_msg) {
+            if signer_idx.to_u64() >= old_msg.signers.len() {
+                rc = BRIDGE_CRYPT_E_SIGNER_NOT_FOUND
+            } else {
+                rec.raw = clone_u8_slice(raw_new.view_of())
+                let upd = clone_parsed_cms(reparsed)
+                upd.bare_content = clone_u8_slice(bare_new.view_of())
+                if rec.detached && !old_msg.content.is_empty() {
+                    upd.content = old_msg.content.clone()
+                }
+                rec.parsed = .Some(move upd)
+                rec.generation += 1u64
+                rc = 0u32
+            }
+        } else {
+            rc = CRYPT_E_MSG_ERROR
+        }
+    })
+    rc.to_u64()
+}
+
+priv fn dispatch_crypt32_internal_bridge(
+    mut state: Crypt32State,
+    id: u64,
+    args: Win64Args,
+) -> Option<u64> needs { port_guest_mem.GuestMemSys } {
+    if id == INTERNAL_MSG_SNAPSHOT {
+        .Some(bridge_msg_snapshot(state, args.rcx, args.rdx, low_u32(args.r8), args.r9))
+    } else if id == INTERNAL_MSG_COMMIT_COUNTERSIGN {
+        .Some(bridge_msg_commit_countersign(mut state, args.rcx, low_u32(args.rdx)))
+    } else {
+        .None
+    }
+}

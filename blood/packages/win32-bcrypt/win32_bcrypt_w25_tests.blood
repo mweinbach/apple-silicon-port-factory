@@ -1,0 +1,146 @@
+// SPDX-License-Identifier: MIT OR Apache-2.0
+/// Clean-room Wave 25 unit tests for `win32_bcrypt`: MD4, legacy DES/3DES/RC4,
+/// `aes_gcm_{seal,open}_raw`, RSA/ECDSA/ECDH Apple `SecKey` shims, `"KeyLength"`
+/// property on unfinalized RSA keypair, HKDF empty-IKM extract+finalize, and
+/// unexported `INTERNAL_*` bridge VAs.
+namespace win32_bcrypt
+
+priv fn w25_bc_put_w(va: u64, s: str) needs { port_guest_mem.GuestMemSys } {
+    let enc = win32_rt_base.utf8_to_utf16le_z(s)
+    port_guest_mem.GuestMemSys.write_from(va, enc.view_of(), enc.len())
+}
+
+test "w25 md4 aes gcm raw legacy ciphers and rsa ec shim roundtrips" {
+    provide { BcryptAppleFfi } {
+        // Internal bridge VAs stay strictly outside registered dispatch range.
+        assert INTERNAL_BRIDGE_BASE >= DISPATCH_END
+        assert BcryptExport.from_id(INTERNAL_CLASSIFY_ALG).is_none()
+        assert BcryptExport.from_id(INTERNAL_ECDH_AGREE).is_none()
+
+        // RFC 1320 MD4("abc") = a448017aaf21d8525fc10ae87aa6729d.
+        let dummy: [u8; 1] = [0u8]
+        let hh: u64 = 0u64
+        assert BcryptAppleFfi.hash_create(SHIM_HASH_MD4, 0, 0, dummy, 0u32, mut hh) == SHIM_OK
+        let abc: [u8; 3] = [0x61u8, 0x62u8, 0x63u8]
+        assert BcryptAppleFfi.hash_update(hh, abc, 3u32) == SHIM_OK
+        let md4 = Vec.zeroed_u8(16u64)
+        assert BcryptAppleFfi.hash_finish(hh, mut md4.view_of_mut(), 16u32) == SHIM_OK
+        let _ = BcryptAppleFfi.hash_destroy(hh)
+        assert md4[0] == 0xA4u8 && md4[1] == 0x48u8 && md4[15] == 0x9Du8
+
+        // AES-GCM-128 raw round-trip + tamper rejection.
+        let key16: [u8; 16] = [1u8; 16]
+        let nonce12: [u8; 12] = [2u8; 12]
+        let aad: [u8; 4] = [3u8, 4u8, 5u8, 6u8]
+        let .Ok(sealed) = aes_gcm_seal_raw(key16, nonce12, aad, abc) else { assert false; return }
+        assert sealed.len() == 19u64
+        let .Ok(opened) = aes_gcm_open_raw(key16, nonce12, aad, sealed[0..3], sealed[3..19]) else { assert false; return }
+        assert opened.len() == 3u64 && opened[0] == 0x61u8 && opened[2] == 0x63u8
+        sealed[18] = sealed[18] ^ 1u8
+        assert aes_gcm_open_raw(key16, nonce12, aad, sealed[0..3], sealed[3..19]) == .Err(STATUS_AUTH_TAG_MISMATCH)
+
+        // 3DES-CBC PKCS#7 (16-byte EDE2 and 24-byte EDE3) + stateful RC4.
+        let iv8: [u8; 8] = [0x11u8; 8]
+        let .Some(ct3) = des3_cbc_encrypt_pkcs7_raw(key16, iv8, abc) else { assert false; return }
+        assert ct3.len() == 8u64
+        let rh: u64 = 0u64
+        assert BcryptAppleFfi.rc4_create(key16, 16u32, mut rh) == SHIM_OK
+        let rc4_out = Vec.zeroed_u8(3u64)
+        assert BcryptAppleFfi.rc4_update(rh, abc, 3u32, mut rc4_out.view_of_mut()) == SHIM_OK
+        let _ = BcryptAppleFfi.rc4_destroy(rh)
+        assert BcryptAppleFfi.rc4_create(key16, 16u32, mut rh) == SHIM_OK
+        let rc4_rt = Vec.zeroed_u8(3u64)
+        assert BcryptAppleFfi.rc4_update(rh, rc4_out.view_of(), 3u32, mut rc4_rt.view_of_mut()) == SHIM_OK
+        let _ = BcryptAppleFfi.rc4_destroy(rh)
+        assert rc4_rt[0] == 0x61u8 && rc4_rt[1] == 0x62u8 && rc4_rt[2] == 0x63u8
+
+        // ECDSA P-256 sign/verify + ECDH P-256 agreement.
+        let ec_a: u64 = 0u64
+        let ec_b: u64 = 0u64
+        assert BcryptAppleFfi.ec_generate(256u32, mut ec_a) == SHIM_OK
+        assert BcryptAppleFfi.ec_generate(256u32, mut ec_b) == SHIM_OK
+        defer {
+            let _ = BcryptAppleFfi.rsa_destroy(ec_a)
+            let _ = BcryptAppleFfi.rsa_destroy(ec_b)
+        }
+        let dig32: [u8; 32] = [0x42u8; 32]
+        let sig = Vec.zeroed_u8(64u64)
+        let slen: u32 = 0u32
+        assert BcryptAppleFfi.ec_sign(ec_a, 1, dig32, 32u32, mut sig.view_of_mut(), 64u32, mut slen) == SHIM_OK
+        assert slen == 64u32
+        assert BcryptAppleFfi.ec_verify(ec_a, 1, dig32, 32u32, sig.view_of(), 64u32) == SHIM_OK
+        let s1 = Vec.zeroed_u8(32u64)
+        let s2 = Vec.zeroed_u8(32u64)
+        let l1: u32 = 0u32
+        let l2: u32 = 0u32
+        assert BcryptAppleFfi.ecdh_agree(ec_a, ec_b, mut s1.view_of_mut(), 32u32, mut l1) == SHIM_OK
+        assert BcryptAppleFfi.ecdh_agree(ec_b, ec_a, mut s2.view_of_mut(), 32u32, mut l2) == SHIM_OK
+        assert l1 == 32u32 && l2 == 32u32 && BcryptAppleFfi.consttime_eq(s1.view_of(), s2.view_of(), 32u32) == 1
+    }
+}
+
+test "w25 rsa keylength finalize and hkdf empty ikm bridge" {
+    provide { port_guest_mem.GuestMemSys, BcryptAppleFfi } {
+        let base = port_guest_mem.vm_alloc(0u64, 16_384u64, port_guest_mem.PROT_RW, false)?
+        defer { let _ = (try port_guest_mem.vm_free(base, 16_384u64)).is_ok() }
+        let st = BcryptState.new()
+        let ph = base + 0x000
+        let p_prop = base + 0x100
+        let p_val = base + 0x200
+        let p_out = base + 0x300
+        let p_cb = base + 0x400
+
+        // Unfinalized RSA keypair -> set KeyLength = 1024 -> finalize -> sign -> destroy.
+        let r_gen = dispatch_bcrypt_by_id(mut st, INTERNAL_GEN_KEY_PAIR, Win64Args.from_host_call(4u64, 2048u64, 0u64, ph, 0u64))
+        assert r_gen == .Some(0u64)
+        let hk = port_guest_mem.GuestMemSys.rd_u64(ph)
+        w25_bc_put_w(p_prop, "KeyLength")
+        port_guest_mem.GuestMemSys.wr_u32(p_val, 1024u32)
+        assert bcrypt_set_property(mut st, hk, p_prop, p_val, 4u32, 0u32) == STATUS_SUCCESS
+        assert dispatch_bcrypt_by_id(mut st, INTERNAL_FINALIZE_KEY_PAIR, Win64Args.from_host_call(hk, 0u64, 0u64, 0u64, 0u64)) == .Some(0u64)
+
+        // CAPIPRIVATEBLOB / CAPIPUBLICBLOB export -> re-import round-trip.
+        w25_bc_put_w(p_prop, "CAPIPRIVATEBLOB")
+        assert bcrypt_export_key(st, hk, 0u64, p_prop, 0u64, 0u32, p_cb, 0u32) == STATUS_SUCCESS
+        let priv_len = port_guest_mem.GuestMemSys.rd_u32(p_cb)
+        assert priv_len == 596u32
+        let p_blob = base + 0x1000
+        assert bcrypt_export_key(st, hk, 0u64, p_prop, p_blob, priv_len, p_cb, 0u32) == STATUS_SUCCESS
+        assert port_guest_mem.GuestMemSys.rd_u8(p_blob) == 7u8
+        assert port_guest_mem.GuestMemSys.rd_u32(p_blob + 8u64) == BCRYPT_RSAPRIVATE_MAGIC
+        let p_alg = base + 0x500
+        w25_bc_put_w(p_alg, "RSA")
+        assert bcrypt_open_algorithm_provider(mut st, ph, p_alg, 0u64, 0u32) == STATUS_SUCCESS
+        let h_rsa_alg = port_guest_mem.GuestMemSys.rd_u64(ph)
+        assert bcrypt_import_key_pair(mut st, h_rsa_alg, 0u64, p_prop, ph, p_blob, priv_len, 0u32) == STATUS_SUCCESS
+        let hk_imp = port_guest_mem.GuestMemSys.rd_u64(ph)
+        w25_bc_put_w(p_prop, "CAPIPUBLICBLOB")
+        assert bcrypt_export_key(st, hk_imp, 0u64, p_prop, p_blob, 256u32, p_cb, 0u32) == STATUS_SUCCESS
+        let pub_len = port_guest_mem.GuestMemSys.rd_u32(p_cb)
+        assert pub_len == 148u32 && port_guest_mem.GuestMemSys.rd_u8(p_blob) == 6u8
+        assert bcrypt_import_key_pair(mut st, h_rsa_alg, 0u64, p_prop, ph, p_blob, pub_len, 0u32) == STATUS_SUCCESS
+        let hk_pub = port_guest_mem.GuestMemSys.rd_u64(ph)
+        assert bcrypt_destroy_key(mut st, hk_pub) == STATUS_SUCCESS
+        assert bcrypt_destroy_key(mut st, hk_imp) == STATUS_SUCCESS
+        assert bcrypt_close_algorithm_provider(mut st, h_rsa_alg, 0u32) == STATUS_SUCCESS
+
+        assert bcrypt_destroy_key(mut st, hk) == STATUS_SUCCESS
+
+        // HKDF accepts empty (NULL, 0) IKM and exports via INTERNAL_LOOKUP_KDF_KEY.
+        w25_bc_put_w(p_prop, "HKDF")
+        assert bcrypt_open_algorithm_provider(mut st, ph, p_prop, 0u64, 0u32) == STATUS_SUCCESS
+        let h_alg = port_guest_mem.GuestMemSys.rd_u64(ph)
+        assert bcrypt_generate_symmetric_key(mut st, h_alg, ph, 0u64, 0u32, 0u64, 0u32, 0u32) == STATUS_SUCCESS
+        let h_kdf = port_guest_mem.GuestMemSys.rd_u64(ph)
+        w25_bc_put_w(p_prop, "HkdfHashAlgorithm")
+        w25_bc_put_w(p_val, "SHA256")
+        assert bcrypt_set_property(mut st, h_kdf, p_prop, p_val, 14u32, 0u32) == STATUS_SUCCESS
+        w25_bc_put_w(p_prop, "HkdfSaltAndFinalize")
+        assert bcrypt_set_property(mut st, h_kdf, p_prop, p_val, 4u32, 0u32) == STATUS_SUCCESS
+        let lk = dispatch_bcrypt_by_id(mut st, INTERNAL_LOOKUP_KDF_KEY, Win64Args.from_host_call(h_kdf, p_out, 256u64, p_cb, 0u64))
+        assert lk == .Some(2u64)
+        assert port_guest_mem.GuestMemSys.rd_u8(p_out + 2u64) == 1u8
+        assert port_guest_mem.GuestMemSys.rd_u32(p_out + 4u64) == 32u32
+        st.destroy()
+    }
+}

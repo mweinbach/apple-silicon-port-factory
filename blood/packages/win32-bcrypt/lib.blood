@@ -148,6 +148,7 @@ priv const GEN_RANDOM_FLAGS_MASK: u32 = BCRYPT_USE_SYSTEM_PREFERRED_RNG | BCRYPT
 
 @derive(Copy, Eq, Show)
 priv enum HashAlg {
+    Md4
     Md5
     Sha1
     Sha256
@@ -157,6 +158,7 @@ priv enum HashAlg {
 
 priv fn HashAlg.shim_id(a: HashAlg) -> i32 {
     match a {
+        .Md4 => SHIM_HASH_MD4
         .Md5 => SHIM_HASH_MD5
         .Sha1 => SHIM_HASH_SHA1
         .Sha256 => SHIM_HASH_SHA256
@@ -167,7 +169,7 @@ priv fn HashAlg.shim_id(a: HashAlg) -> i32 {
 
 priv fn HashAlg.digest_len(a: HashAlg) -> u32 {
     match a {
-        .Md5 => 16
+        .Md4 | .Md5 => 16
         .Sha1 => 20
         .Sha256 => 32
         .Sha384 => 48
@@ -177,7 +179,7 @@ priv fn HashAlg.digest_len(a: HashAlg) -> u32 {
 
 priv fn HashAlg.block_len(a: HashAlg) -> u32 {
     match a {
-        .Md5 => 64
+        .Md4 | .Md5 => 64
         .Sha1 => 64
         .Sha256 => 64
         .Sha384 => 128
@@ -185,8 +187,12 @@ priv fn HashAlg.block_len(a: HashAlg) -> u32 {
     }
 }
 
+priv fn hash_alg_shim_id(a: HashAlg) -> i32 { a.shim_id() }
+priv fn hash_alg_digest_len(a: HashAlg) -> u32 { a.digest_len() }
+
 priv fn HashAlg.name(a: HashAlg) -> str {
     match a {
+        .Md4 => "MD4"
         .Md5 => BCRYPT_MD5_ALGORITHM
         .Sha1 => BCRYPT_SHA1_ALGORITHM
         .Sha256 => BCRYPT_SHA256_ALGORITHM
@@ -202,6 +208,7 @@ priv enum ChainMode {
     Ctr
     Ccm
     Gcm
+    Stream
 }
 
 priv fn ChainMode.shim_id(m: ChainMode) -> i32 {
@@ -211,6 +218,7 @@ priv fn ChainMode.shim_id(m: ChainMode) -> i32 {
         .Ctr => SHIM_MODE_CTR
         .Ccm => SHIM_MODE_CCM
         .Gcm => SHIM_MODE_GCM
+        .Stream => SHIM_MODE_STREAM
     }
 }
 
@@ -223,7 +231,7 @@ priv fn ChainMode.native_shim_id(m: ChainMode) -> i32 {
 
 priv fn ChainMode.is_supported(m: ChainMode) -> bool {
     match m {
-        .Ecb | .Cbc | .Ctr | .Gcm => true
+        .Ecb | .Cbc | .Ctr | .Gcm | .Stream => true
         .Ccm => false
     }
 }
@@ -235,23 +243,38 @@ priv fn ChainMode.name(m: ChainMode) -> str {
         .Ctr => BCRYPT_CHAIN_MODE_CTR
         .Ccm => BCRYPT_CHAIN_MODE_CCM
         .Gcm => BCRYPT_CHAIN_MODE_GCM
+        .Stream => BCRYPT_CHAIN_MODE_NA
     }
 }
 
 @derive(Copy, Eq, Show)
 priv enum AlgKind {
     Hash(HashAlg)
-    Aes
+    Sym(SymAlg)
     Rsa
+    RsaSign
+    Ecdsa(Option<EccCurveKind>)
+    Ecdh(Option<EccCurveKind>)
     Rng
+    Kdf(KdfAlgKind)
 }
 
 priv fn AlgKind.name(k: AlgKind) -> str {
     match k {
         .Hash(h) => h.name()
-        .Aes => BCRYPT_AES_ALGORITHM
+        .Sym(s) => sym_alg_name(s)
         .Rsa => BCRYPT_RSA_ALGORITHM
+        .RsaSign => "RSA_SIGN"
+        .Ecdsa(.None) => "ECDSA"
+        .Ecdsa(.Some(.P256)) => "ECDSA_P256"
+        .Ecdsa(.Some(.P384)) => "ECDSA_P384"
+        .Ecdsa(.Some(.P521)) => "ECDSA_P521"
+        .Ecdh(.None) => "ECDH"
+        .Ecdh(.Some(.P256)) => "ECDH_P256"
+        .Ecdh(.Some(.P384)) => "ECDH_P384"
+        .Ecdh(.Some(.P521)) => "ECDH_P521"
         .Rng => BCRYPT_RNG_ALGORITHM
+        .Kdf(d) => kdf_alg_name(d)
     }
 }
 
@@ -274,15 +297,9 @@ priv struct HashEntry {
 
 @derive(Copy, Eq, Show)
 priv struct KeyEntry {
+    sym: SymAlg
     mode: ChainMode
     key_bits: u32
-    native_handle: u64
-}
-
-@derive(Copy, Eq, Show)
-priv struct RsaPubKeyEntry {
-    key_bits: u32
-    block_len: u32
     native_handle: u64
 }
 
@@ -291,7 +308,8 @@ priv enum BcryptObj {
     Alg(AlgEntry)
     Hash(HashEntry)
     Key(KeyEntry)
-    RsaPubKey(RsaPubKeyEntry)
+    AsymKey(AsymKeyEntry)
+    KdfKey
 }
 
 /// Owned, instance-scoped CNG runtime state holding generational algorithm,
@@ -302,6 +320,7 @@ priv enum BcryptObj {
 pub struct BcryptState {
     priv handles: win32_rt_base.HandleTable<BcryptObj>
     priv live_handles: Set<u64>
+    priv kdf_keys: Map<u64, KdfKeyData>
     priv destroyed: bool
 }
 
@@ -310,6 +329,7 @@ pub fn BcryptState.new() -> BcryptState {
     BcryptState {
         handles: win32_rt_base.HandleTable.new()
         live_handles: Set.new()
+        kdf_keys: Map.new()
         destroyed: false
     }
 }
@@ -333,9 +353,12 @@ priv fn release_native(obj: BcryptObj) needs { BcryptAppleFfi } {
         .Key(k) => {
             let _ = BcryptAppleFfi.cipher_destroy(k.native_handle)
         }
-        .RsaPubKey(rk) => {
-            let _ = BcryptAppleFfi.rsa_destroy(rk.native_handle)
+        .AsymKey(ak) => {
+            if ak.native_handle != 0 {
+                let _ = BcryptAppleFfi.rsa_destroy(ak.native_handle)
+            }
         }
+        .KdfKey => {}
     }
 }
 
@@ -352,10 +375,15 @@ pub fn BcryptState.destroy(mut st: BcryptState) needs { BcryptAppleFfi } {
     }
     st.live_handles = Set.new()
     for h in open {
+        if st.kdf_keys.remove(h) is .Some(kd) {
+            let m = move kd
+            if !m.secret.is_empty() { secure_zero(mut m.secret.view_of_mut()) }
+        }
         if (try st.handles.close(h)) is .Ok(.Destroyed { value, .. }) {
             release_native(value)
         }
     }
+    st.kdf_keys = Map.new()
 }
 
 // ---------------------------------------------------------------------------
@@ -451,10 +479,10 @@ priv fn resolve_pseudo_alg(handle: u64) -> Option<AlgEntry> {
         BCRYPT_HMAC_SHA256_ALG_HANDLE => .Some(AlgEntry { kind: .Hash(.Sha256), is_hmac: true, reusable: false, mode: .Cbc })
         BCRYPT_HMAC_SHA384_ALG_HANDLE => .Some(AlgEntry { kind: .Hash(.Sha384), is_hmac: true, reusable: false, mode: .Cbc })
         BCRYPT_HMAC_SHA512_ALG_HANDLE => .Some(AlgEntry { kind: .Hash(.Sha512), is_hmac: true, reusable: false, mode: .Cbc })
-        BCRYPT_AES_CBC_ALG_HANDLE => .Some(AlgEntry { kind: .Aes, is_hmac: false, reusable: false, mode: .Cbc })
-        BCRYPT_AES_ECB_ALG_HANDLE => .Some(AlgEntry { kind: .Aes, is_hmac: false, reusable: false, mode: .Ecb })
-        BCRYPT_AES_CCM_ALG_HANDLE => .Some(AlgEntry { kind: .Aes, is_hmac: false, reusable: false, mode: .Ccm })
-        BCRYPT_AES_GCM_ALG_HANDLE => .Some(AlgEntry { kind: .Aes, is_hmac: false, reusable: false, mode: .Gcm })
+        BCRYPT_AES_CBC_ALG_HANDLE => .Some(AlgEntry { kind: .Sym(.Aes), is_hmac: false, reusable: false, mode: .Cbc })
+        BCRYPT_AES_ECB_ALG_HANDLE => .Some(AlgEntry { kind: .Sym(.Aes), is_hmac: false, reusable: false, mode: .Ecb })
+        BCRYPT_AES_CCM_ALG_HANDLE => .Some(AlgEntry { kind: .Sym(.Aes), is_hmac: false, reusable: false, mode: .Ccm })
+        BCRYPT_AES_GCM_ALG_HANDLE => .Some(AlgEntry { kind: .Sym(.Aes), is_hmac: false, reusable: false, mode: .Gcm })
         _ => .None
     }
 }
@@ -483,7 +511,8 @@ priv fn resolve_obj(st: BcryptState, handle: u64) -> Option<BcryptObj> {
         .Some(.Alg(a)) => .Some(.Alg(a))
         .Some(.Hash(h)) => .Some(.Hash(h))
         .Some(.Key(k)) => .Some(.Key(k))
-        .Some(.RsaPubKey(rk)) => .Some(.RsaPubKey(rk))
+        .Some(.AsymKey(ak)) => .Some(.AsymKey(ak))
+        .Some(.KdfKey) => .Some(.KdfKey)
         .None => .None
     }
 }
@@ -508,12 +537,12 @@ priv fn resolve_key(st: BcryptState, handle: u64) -> Option<KeyEntry> {
     }
 }
 
-priv fn resolve_rsa_pub_key(st: BcryptState, handle: u64) -> Option<RsaPubKeyEntry> {
+priv fn resolve_asym_key(st: BcryptState, handle: u64) -> Option<AsymKeyEntry> {
     if st.destroyed {
         return .None
     }
     match st.handles.get(handle) {
-        .Some(.RsaPubKey(entry)) => .Some(entry)
+        .Some(.AsymKey(entry)) => .Some(entry)
         _ => .None
     }
 }
@@ -751,20 +780,38 @@ priv fn create_native_hash(
 
 priv fn parse_alg_kind(name: str) -> Option<AlgKind> {
     match name {
+        "MD4" => .Some(.Hash(.Md4))
         "MD5" => .Some(.Hash(.Md5))
         "SHA1" => .Some(.Hash(.Sha1))
         "SHA256" => .Some(.Hash(.Sha256))
         "SHA384" => .Some(.Hash(.Sha384))
         "SHA512" => .Some(.Hash(.Sha512))
-        "AES" => .Some(.Aes)
+        "AES" => .Some(.Sym(.Aes))
+        "DES" => .Some(.Sym(.Des))
+        "3DES" => .Some(.Sym(.TripleDes))
+        "3DES_112" => .Some(.Sym(.TripleDes112))
+        "RC2" => .Some(.Sym(.Rc2))
+        "RC4" => .Some(.Sym(.Rc4))
         "RSA" => .Some(.Rsa)
+        "RSA_SIGN" => .Some(.RsaSign)
+        "ECDSA" => .Some(.Ecdsa(.None))
+        "ECDSA_P256" => .Some(.Ecdsa(.Some(.P256)))
+        "ECDSA_P384" => .Some(.Ecdsa(.Some(.P384)))
+        "ECDSA_P521" => .Some(.Ecdsa(.Some(.P521)))
+        "ECDH" => .Some(.Ecdh(.None))
+        "ECDH_P256" => .Some(.Ecdh(.Some(.P256)))
+        "ECDH_P384" => .Some(.Ecdh(.Some(.P384)))
+        "ECDH_P521" => .Some(.Ecdh(.Some(.P521)))
         "RNG" => .Some(.Rng)
+        "CAPI_KDF" => .Some(.Kdf(.Capi))
+        "PBKDF2" => .Some(.Kdf(.Pbkdf2))
+        "SP800_108_CTR_HMAC" => .Some(.Kdf(.Counter))
+        "SP800_56A_CONCAT" => .Some(.Kdf(.Concat))
+        "TLS1_1_KDF" => .Some(.Kdf(.Tls11))
+        "TLS1_2_KDF" => .Some(.Kdf(.Tls12))
+        "HKDF" => .Some(.Kdf(.Hkdf))
         _ => .None
     }
-}
-
-priv fn is_valid_aes_key_len(len: u32) -> bool {
-    len == 16 || len == 24 || len == 32
 }
 
 // ---------------------------------------------------------------------------
@@ -807,7 +854,14 @@ pub fn bcrypt_open_algorithm_provider(
     if !(kind is .Hash(_)) && (is_hmac || reusable) {
         return STATUS_NOT_SUPPORTED
     }
-    let entry = AlgEntry { kind, is_hmac, reusable, mode: .Cbc }
+    if (kind is .Hash(.Md4)) && is_hmac {
+        return STATUS_NOT_SUPPORTED
+    }
+    let init_mode = match kind {
+        .Sym(s) => sym_alg_default_mode(s)
+        _ => ChainMode.Cbc
+    }
+    let entry = AlgEntry { kind, is_hmac, reusable, mode: init_mode }
     let .Some(handle) = insert_obj(mut st, .Other, .Alg(entry)) else {
         return STATUS_NO_MEMORY
     }
@@ -859,10 +913,13 @@ pub fn bcrypt_get_property(
             "AlgorithmName" => write_prop_wstr(alg.kind.name(), pb_output, cb_output, pcb_result)
             "PrimitiveType" => {
                 let ptype: u32 = match alg.kind {
-                    .Aes => 1u32
+                    .Sym(_) => 1u32
                     .Hash(_) => 2u32
                     .Rsa => 3u32
+                    .Ecdh(_) => 4u32
+                    .RsaSign | .Ecdsa(_) => 5u32
                     .Rng => 6u32
+                    .Kdf(_) => 7u32
                 }
                 write_prop_u32(ptype, pb_output, cb_output, pcb_result)
             }
@@ -879,35 +936,45 @@ pub fn bcrypt_get_property(
                 _ => STATUS_NOT_SUPPORTED
             }
             "BlockLength" => match alg.kind {
-                .Aes => write_prop_u32(BCRYPT_AES_BLOCK_LENGTH, pb_output, cb_output, pcb_result)
+                .Sym(s) => write_prop_u32(sym_alg_block_len(s), pb_output, cb_output, pcb_result)
                 _ => STATUS_NOT_SUPPORTED
             }
             "KeyLength" | "KeyStrength" => match alg.kind {
-                .Aes => write_prop_u32(128, pb_output, cb_output, pcb_result)
+                .Sym(s) => write_prop_u32(sym_alg_default_key_bits(s), pb_output, cb_output, pcb_result)
+                .Ecdsa(.Some(c)) | .Ecdh(.Some(c)) => write_prop_u32(ecc_curve_bits(c), pb_output, cb_output, pcb_result)
                 _ => STATUS_NOT_SUPPORTED
             }
             "KeyLengths" => match alg.kind {
-                .Aes => write_prop_key_lengths(128, 256, 64, pb_output, cb_output, pcb_result)
-                .Rsa => write_prop_key_lengths(512, 16384, 8, pb_output, cb_output, pcb_result)
+                .Sym(s) => {
+                    let (mn, mx, inc) = sym_alg_key_lengths(s)
+                    write_prop_key_lengths(mn, mx, inc, pb_output, cb_output, pcb_result)
+                }
+                .Rsa | .RsaSign => write_prop_key_lengths(512, 16384, 8, pb_output, cb_output, pcb_result)
+                .Ecdsa(.Some(c)) | .Ecdh(.Some(c)) => write_prop_key_lengths(ecc_curve_bits(c), ecc_curve_bits(c), 0, pb_output, cb_output, pcb_result)
                 _ => STATUS_NOT_SUPPORTED
             }
             "PaddingSchemes" => match alg.kind {
                 .Rsa => write_prop_u32(
+                    BCRYPT_SUPPORTED_PAD_PKCS1_ENC | BCRYPT_SUPPORTED_PAD_PKCS1_SIG
+                        | BCRYPT_SUPPORTED_PAD_OAEP | BCRYPT_SUPPORTED_PAD_PSS,
+                    pb_output, cb_output, pcb_result,
+                )
+                .RsaSign => write_prop_u32(
                     BCRYPT_SUPPORTED_PAD_PKCS1_SIG | BCRYPT_SUPPORTED_PAD_PSS,
                     pb_output, cb_output, pcb_result,
                 )
                 _ => STATUS_NOT_SUPPORTED
             }
             "BlockSizeList" => match alg.kind {
-                .Aes => write_prop_u32(BCRYPT_AES_BLOCK_LENGTH, pb_output, cb_output, pcb_result)
+                .Sym(s) => write_prop_u32(sym_alg_block_len(s), pb_output, cb_output, pcb_result)
                 _ => STATUS_NOT_SUPPORTED
             }
             "ChainingMode" => match alg.kind {
-                .Aes => write_prop_wstr(alg.mode.name(), pb_output, cb_output, pcb_result)
+                .Sym(_) => write_prop_wstr(alg.mode.name(), pb_output, cb_output, pcb_result)
                 _ => STATUS_NOT_SUPPORTED
             }
             "AuthTagLength" => match alg.kind {
-                .Aes => match alg.mode {
+                .Sym(.Aes) => match alg.mode {
                     .Ccm => STATUS_NOT_SUPPORTED
                     _ => write_prop_key_lengths(12, 16, 1, pb_output, cb_output, pcb_result)
                 }
@@ -924,30 +991,54 @@ pub fn bcrypt_get_property(
             _ => STATUS_NOT_SUPPORTED
         }
         .Key(k) => match prop {
-            "AlgorithmName" => write_prop_wstr(BCRYPT_AES_ALGORITHM, pb_output, cb_output, pcb_result)
+            "AlgorithmName" => write_prop_wstr(sym_alg_name(k.sym), pb_output, cb_output, pcb_result)
             "ObjectLength" => write_prop_u32(BCRYPT_OBJECT_SIZE, pb_output, cb_output, pcb_result)
-            "BlockLength" => write_prop_u32(BCRYPT_AES_BLOCK_LENGTH, pb_output, cb_output, pcb_result)
+            "BlockLength" => write_prop_u32(sym_alg_block_len(k.sym), pb_output, cb_output, pcb_result)
             "KeyLength" | "KeyStrength" => write_prop_u32(k.key_bits, pb_output, cb_output, pcb_result)
-            "KeyLengths" => write_prop_key_lengths(128, 256, 64, pb_output, cb_output, pcb_result)
-            "BlockSizeList" => write_prop_u32(BCRYPT_AES_BLOCK_LENGTH, pb_output, cb_output, pcb_result)
+            "KeyLengths" => {
+                let (mn, mx, inc) = sym_alg_key_lengths(k.sym)
+                write_prop_key_lengths(mn, mx, inc, pb_output, cb_output, pcb_result)
+            }
+            "BlockSizeList" => write_prop_u32(sym_alg_block_len(k.sym), pb_output, cb_output, pcb_result)
             "ChainingMode" => write_prop_wstr(k.mode.name(), pb_output, cb_output, pcb_result)
-            "AuthTagLength" => match k.mode {
-                .Ccm => STATUS_NOT_SUPPORTED
-                _ => write_prop_key_lengths(12, 16, 1, pb_output, cb_output, pcb_result)
+            "AuthTagLength" => match (k.sym, k.mode) {
+                (.Aes, .Ccm) => STATUS_NOT_SUPPORTED
+                (.Aes, _) => write_prop_key_lengths(12, 16, 1, pb_output, cb_output, pcb_result)
+                _ => STATUS_NOT_SUPPORTED
             }
             _ => STATUS_NOT_SUPPORTED
         }
-        .RsaPubKey(rk) => match prop {
-            "AlgorithmName" => write_prop_wstr(BCRYPT_RSA_ALGORITHM, pb_output, cb_output, pcb_result)
+        .AsymKey(ak) => match prop {
+            "AlgorithmName" => write_prop_wstr(asym_key_alg_name(ak), pb_output, cb_output, pcb_result)
             "ObjectLength" => write_prop_u32(BCRYPT_OBJECT_SIZE, pb_output, cb_output, pcb_result)
-            "BlockLength" | "SignatureLength" => write_prop_u32(rk.block_len, pb_output, cb_output, pcb_result)
-            "KeyLength" | "KeyStrength" => write_prop_u32(rk.key_bits, pb_output, cb_output, pcb_result)
-            "KeyLengths" => write_prop_key_lengths(512, 16384, 8, pb_output, cb_output, pcb_result)
-            "PaddingSchemes" => write_prop_u32(
-                BCRYPT_SUPPORTED_PAD_PKCS1_SIG | BCRYPT_SUPPORTED_PAD_PSS,
-                pb_output, cb_output, pcb_result,
-            )
+            "BlockLength" | "SignatureLength" => write_prop_u32(asym_key_sig_len(ak), pb_output, cb_output, pcb_result)
+            "KeyLength" | "KeyStrength" => write_prop_u32(ak.key_bits, pb_output, cb_output, pcb_result)
+            "KeyLengths" => match ak.kind {
+                .Rsa => write_prop_key_lengths(512, 16384, 8, pb_output, cb_output, pcb_result)
+                .Ecdsa(.Some(c)) | .Ecdh(.Some(c)) => write_prop_key_lengths(ecc_curve_bits(c), ecc_curve_bits(c), 0, pb_output, cb_output, pcb_result)
+                _ => STATUS_NOT_SUPPORTED
+            }
+            "PaddingSchemes" => match ak.kind {
+                .Rsa => write_prop_u32(
+                    BCRYPT_SUPPORTED_PAD_PKCS1_ENC | BCRYPT_SUPPORTED_PAD_PKCS1_SIG
+                        | BCRYPT_SUPPORTED_PAD_OAEP | BCRYPT_SUPPORTED_PAD_PSS,
+                    pb_output, cb_output, pcb_result,
+                )
+                _ => STATUS_NOT_SUPPORTED
+            }
+            "ECCCurveName" => match ak.kind {
+                .Ecdsa(.Some(c)) | .Ecdh(.Some(c)) => write_prop_wstr(ecc_curve_name(c), pb_output, cb_output, pcb_result)
+                _ => STATUS_NOT_SUPPORTED
+            }
             _ => STATUS_NOT_SUPPORTED
+        }
+        .KdfKey => match st.kdf_keys.get_view(h_object) {
+            .Some(kd) => match prop {
+                "AlgorithmName" => write_prop_wstr(kdf_alg_name(kd.alg), pb_output, cb_output, pcb_result)
+                "KeyLength" | "KeyStrength" => write_prop_u32((kd.secret.len() * 8u64).to_u32(), pb_output, cb_output, pcb_result)
+                _ => STATUS_NOT_SUPPORTED
+            }
+            .None => STATUS_INVALID_HANDLE
         }
     }
 }
@@ -976,6 +1067,123 @@ pub fn bcrypt_set_property(
     let .Some(prop) = read_guest_wstr(psz_property) else {
         return STATUS_INVALID_PARAMETER
     }
+    if prop == "KeyLength" {
+        let .AsymKey(ak) = obj else { return STATUS_NOT_SUPPORTED }
+        if ak.finalized || cb_input != 4u32 || !checked_span(pb_input, 4u64) {
+            return STATUS_INVALID_PARAMETER
+        }
+        let bits = port_guest_mem.GuestMemSys.rd_u32(pb_input)
+        let next_kind: AsymKind = match ak.kind {
+            .Rsa => {
+                if bits < 512u32 || bits > 16_384u32 || (bits % 8u32) != 0u32 {
+                    return STATUS_INVALID_PARAMETER
+                }
+                .Rsa
+            }
+            .Ecdsa(.Some(c)) => {
+                if bits != ecc_curve_bits(c) { return STATUS_INVALID_PARAMETER }
+                .Ecdsa(.Some(c))
+            }
+            .Ecdh(.Some(c)) => {
+                if bits != ecc_curve_bits(c) { return STATUS_INVALID_PARAMETER }
+                .Ecdh(.Some(c))
+            }
+            .Ecdsa(.None) => {
+                let .Some(c) = ecc_curve_from_bits(bits) else { return STATUS_INVALID_PARAMETER }
+                .Ecdsa(.Some(c))
+            }
+            .Ecdh(.None) => {
+                let .Some(c) = ecc_curve_from_bits(bits) else { return STATUS_INVALID_PARAMETER }
+                .Ecdh(.Some(c))
+            }
+        }
+        let upd = AsymKeyEntry { kind: next_kind, key_bits: bits, is_private: ak.is_private, finalized: false, native_handle: 0 }
+        let _ = st.handles.get_mut(h_object) { slot => slot = .AsymKey(upd) }
+        return STATUS_SUCCESS
+    }
+    if prop == "ECCCurveName" {
+        let .AsymKey(ak) = obj else { return STATUS_NOT_SUPPORTED }
+        if ak.finalized { return STATUS_INVALID_PARAMETER }
+        let .Some(cname) = parse_utf16_prop_str(pb_input, cb_input) else { return STATUS_INVALID_PARAMETER }
+        let .Some(curve) = ecc_curve_from_name(cname) else { return STATUS_NOT_SUPPORTED }
+        let next_kind: AsymKind = match ak.kind {
+            .Ecdsa(_) => .Ecdsa(.Some(curve))
+            .Ecdh(_) => .Ecdh(.Some(curve))
+            _ => return STATUS_NOT_SUPPORTED
+        }
+        let upd = AsymKeyEntry { kind: next_kind, key_bits: ecc_curve_bits(curve), is_private: ak.is_private, finalized: false, native_handle: 0 }
+        let _ = st.handles.get_mut(h_object) { slot => slot = .AsymKey(upd) }
+        return STATUS_SUCCESS
+    }
+    if prop == "HkdfHashAlgorithm" || prop == "HkdfSaltAndFinalize" || prop == "HkdfPrkAndFinalize" {
+        if !(obj is .KdfKey) { return STATUS_NOT_SUPPORTED }
+        let .Some(kd) = st.kdf_keys.remove(h_object) else { return STATUS_INVALID_HANDLE }
+        let m = move kd
+        if !(m.alg is .Hkdf) || m.finalized {
+            st.kdf_keys.insert(h_object, move m)
+            return STATUS_INVALID_PARAMETER
+        }
+        if prop == "HkdfHashAlgorithm" {
+            let .Some(aname) = parse_utf16_prop_str(pb_input, cb_input) else {
+                st.kdf_keys.insert(h_object, move m)
+                return STATUS_INVALID_PARAMETER
+            }
+            let .Some(.Hash(ha)) = parse_alg_kind(aname) else {
+                st.kdf_keys.insert(h_object, move m)
+                return STATUS_NOT_SUPPORTED
+            }
+            if ha is .Md4 {
+                st.kdf_keys.insert(h_object, move m)
+                return STATUS_NOT_SUPPORTED
+            }
+            m.digest = .Some(ha)
+            st.kdf_keys.insert(h_object, move m)
+            return STATUS_SUCCESS
+        }
+        let .Some(ha) = m.digest else {
+            st.kdf_keys.insert(h_object, move m)
+            return STATUS_INVALID_PARAMETER
+        }
+        if prop == "HkdfPrkAndFinalize" {
+            m.finalized = true
+            st.kdf_keys.insert(h_object, move m)
+            return STATUS_SUCCESS
+        }
+        // HkdfSaltAndFinalize: PRK = HMAC-ha(salt, ikm)
+        if cb_input > MAX_STAGE_BYTES || !checked_span(pb_input, cb_input.to_u64()) {
+            st.kdf_keys.insert(h_object, move m)
+            return STATUS_INVALID_PARAMETER
+        }
+        let dlen = ha.digest_len()
+        let salt_alloc = if cb_input == 0u32 { dlen.to_u64() } else { cb_input.to_u64() }
+        let salt_buf = zero_vec(salt_alloc)
+        if cb_input > 0u32 {
+            port_guest_mem.GuestMemSys.read_into(pb_input, mut salt_buf[0..cb_input.to_u64()], cb_input.to_u64())
+        }
+        let hh: u64 = 0u64
+        let rc1 = BcryptAppleFfi.hash_create(ha.shim_id(), 1i32, 0i32, salt_buf.view_of(), salt_alloc.to_u32(), mut hh)
+        secure_zero(mut salt_buf.view_of_mut())
+        if rc1 != SHIM_OK {
+            st.kdf_keys.insert(h_object, move m)
+            return shim_err_to_status(rc1)
+        }
+        let ok = if !m.secret.is_empty() {
+            BcryptAppleFfi.hash_update(hh, m.secret.view_of(), m.secret.len().to_u32()) == SHIM_OK
+        } else { true }
+        let prk = zero_vec(dlen.to_u64())
+        if ok && BcryptAppleFfi.hash_finish(hh, mut prk.view_of_mut(), dlen) == SHIM_OK {
+            let _ = BcryptAppleFfi.hash_destroy(hh)
+            if !m.secret.is_empty() { secure_zero(mut m.secret.view_of_mut()) }
+            m.secret = move prk
+            m.finalized = true
+            st.kdf_keys.insert(h_object, move m)
+            return STATUS_SUCCESS
+        }
+        let _ = BcryptAppleFfi.hash_destroy(hh)
+        secure_zero(mut prk.view_of_mut())
+        st.kdf_keys.insert(h_object, move m)
+        return STATUS_UNSUCCESSFUL
+    }
     if prop != BCRYPT_CHAINING_MODE {
         return STATUS_NOT_SUPPORTED
     }
@@ -987,43 +1195,32 @@ pub fn bcrypt_set_property(
         "ChainingModeCBC" => .Cbc
         "ChainingModeCTR" => .Ctr
         "ChainingModeGCM" => .Gcm
-        "ChainingModeCCM" | "ChainingModeCFB" | "ChainingModeN/A" => {
-            return STATUS_NOT_SUPPORTED
-        }
+        "ChainingModeN/A" => .Stream
+        "ChainingModeCCM" | "ChainingModeCFB" => return STATUS_NOT_SUPPORTED
         _ => return STATUS_NOT_SUPPORTED
     }
     match obj {
         .Alg(alg) => {
-            if !(alg.kind is .Aes) {
-                return STATUS_NOT_SUPPORTED
+            let .Sym(s) = alg.kind else { return STATUS_NOT_SUPPORTED }
+            let mode_ok = match (s, new_mode) {
+                (.Aes, .Ecb | .Cbc | .Ctr | .Gcm) => true
+                (.Rc4, .Stream | .Ecb) => true
+                (.Des | .TripleDes | .TripleDes112 | .Rc2, .Ecb | .Cbc) => true
+                _ => false
             }
-            let updated = AlgEntry {
-                kind: alg.kind
-                is_hmac: alg.is_hmac
-                reusable: alg.reusable
-                mode: new_mode
-            }
-            let _ = st.handles.get_mut(h_object) { slot =>
-                slot = .Alg(updated)
-            }
+            if !mode_ok { return STATUS_NOT_SUPPORTED }
+            let updated = AlgEntry { kind: alg.kind, is_hmac: alg.is_hmac, reusable: alg.reusable, mode: new_mode }
+            let _ = st.handles.get_mut(h_object) { slot => slot = .Alg(updated) }
             STATUS_SUCCESS
         }
         .Key(k) => {
             let rc = BcryptAppleFfi.cipher_set_mode(k.native_handle, new_mode.native_shim_id())
-            if rc != SHIM_OK {
-                return shim_err_to_status(rc)
-            }
-            let updated = KeyEntry {
-                mode: new_mode
-                key_bits: k.key_bits
-                native_handle: k.native_handle
-            }
-            let _ = st.handles.get_mut(h_object) { slot =>
-                slot = .Key(updated)
-            }
+            if rc != SHIM_OK { return shim_err_to_status(rc) }
+            let updated = KeyEntry { sym: k.sym, mode: new_mode, key_bits: k.key_bits, native_handle: k.native_handle }
+            let _ = st.handles.get_mut(h_object) { slot => slot = .Key(updated) }
             STATUS_SUCCESS
         }
-        .Hash(_) | .RsaPubKey(_) => STATUS_NOT_SUPPORTED
+        .Hash(_) | .AsymKey(_) | .KdfKey => STATUS_NOT_SUPPORTED
     }
 }
 
@@ -1292,7 +1489,7 @@ pub fn bcrypt_generate_symmetric_key(
     if st.destroyed {
         return STATUS_UNSUCCESSFUL
     }
-    if ph_key == 0 || pb_secret == 0 || !checked_span(ph_key, 8) || dw_flags != 0 {
+    if ph_key == 0 || (pb_secret == 0 && cb_secret != 0) || !checked_span(ph_key, 8) || dw_flags != 0 {
         return STATUS_INVALID_PARAMETER
     }
     let obj_rc = validate_object_buf(pb_key_object, cb_key_object)
@@ -1302,25 +1499,47 @@ pub fn bcrypt_generate_symmetric_key(
     let .Some(alg) = resolve_alg(st, h_algorithm) else {
         return STATUS_INVALID_HANDLE
     }
-    if !(alg.kind is .Aes) {
+    if alg.kind is .Kdf(kdf) {
+        if cb_secret > MAX_STAGE_BYTES || (cb_secret > 0u32 && !checked_span(pb_secret, cb_secret.to_u64())) {
+            return STATUS_INVALID_PARAMETER
+        }
+        let sec = zero_vec(cb_secret.to_u64())
+        if cb_secret > 0u32 {
+            port_guest_mem.GuestMemSys.read_into(pb_secret, mut sec.view_of_mut(), cb_secret.to_u64())
+        }
+        let .Some(handle) = insert_obj(mut st, .Other, .KdfKey) else {
+            secure_zero(mut sec.view_of_mut())
+            return STATUS_NO_MEMORY
+        }
+        st.kdf_keys.insert(handle, KdfKeyData {
+            alg: kdf
+            secret: move sec
+            digest: .None
+            finalized: !(kdf is .Hkdf)
+        })
+        port_guest_mem.GuestMemSys.wr_u64(ph_key, handle)
+        return STATUS_SUCCESS
+    }
+    let .Sym(sym) = alg.kind else {
         return STATUS_NOT_SUPPORTED
     }
     if !alg.mode.is_supported() {
         return STATUS_NOT_SUPPORTED
     }
-    if !is_valid_aes_key_len(cb_secret) || !checked_span(pb_secret, cb_secret.to_u64()) {
+    if pb_secret == 0 || !sym_alg_is_valid_key_len(sym, cb_secret) || !checked_span(pb_secret, cb_secret.to_u64()) {
         return STATUS_INVALID_PARAMETER
     }
-    let key_buf: [u8; 32] = [0u8; 32]
     let n = cb_secret.to_u64()
+    let key_buf = zero_vec(n)
     port_guest_mem.GuestMemSys.read_into(pb_secret, mut key_buf[0..n], n)
     let native_h: u64 = 0
-    let rc = BcryptAppleFfi.cipher_create(SHIM_CIPHER_AES, alg.mode.native_shim_id(), key_buf[0..n], cb_secret, mut native_h)
-    BcryptAppleFfi.zero(mut key_buf[0..32], 32)
+    let rc = BcryptAppleFfi.cipher_create(sym_alg_shim_id(sym), alg.mode.native_shim_id(), key_buf[0..n], cb_secret, mut native_h)
+    secure_zero(mut key_buf[0..n])
     if rc != SHIM_OK {
         return shim_err_to_status(rc)
     }
     let entry = KeyEntry {
+        sym
         mode: alg.mode
         key_bits: cb_secret * 8
         native_handle: native_h
@@ -1349,6 +1568,20 @@ pub fn bcrypt_duplicate_key(
     if obj_rc != STATUS_SUCCESS {
         return obj_rc
     }
+    if resolve_asym_key(st, h_key) is .Some(ak) {
+        let new_nh: u64 = 0u64
+        if ak.native_handle != 0u64 {
+            let rc = BcryptAppleFfi.rsa_duplicate(ak.native_handle, mut new_nh)
+            if rc != SHIM_OK { return shim_err_to_status(rc) }
+        }
+        let dup = AsymKeyEntry { kind: ak.kind, key_bits: ak.key_bits, is_private: ak.is_private, finalized: ak.finalized, native_handle: new_nh }
+        let .Some(handle) = insert_obj(mut st, .Other, .AsymKey(dup)) else {
+            if new_nh != 0u64 { let _ = BcryptAppleFfi.rsa_destroy(new_nh) }
+            return STATUS_NO_MEMORY
+        }
+        port_guest_mem.GuestMemSys.wr_u64(ph_new_key, handle)
+        return STATUS_SUCCESS
+    }
     let .Some(src) = resolve_key(st, h_key) else {
         return STATUS_INVALID_HANDLE
     }
@@ -1358,6 +1591,7 @@ pub fn bcrypt_duplicate_key(
         return shim_err_to_status(rc)
     }
     let entry = KeyEntry {
+        sym: src.sym
         mode: src.mode
         key_bits: src.key_bits
         native_handle: new_native
@@ -1390,11 +1624,14 @@ pub fn bcrypt_export_key(
     if h_export_key != 0 {
         return STATUS_NOT_SUPPORTED
     }
-    let .Some(entry) = resolve_key(st, h_key) else {
-        return STATUS_INVALID_HANDLE
-    }
     let .Some(blob_type) = read_guest_wstr(psz_blob_type) else {
         return STATUS_INVALID_PARAMETER
+    }
+    if resolve_asym_key(st, h_key) is .Some(ak) {
+        return asym_export_key(ak, blob_type, pb_output, cb_output, pcb_result)
+    }
+    let .Some(entry) = resolve_key(st, h_key) else {
+        return STATUS_INVALID_HANDLE
     }
     if blob_type != BCRYPT_KEY_DATA_BLOB {
         return STATUS_NOT_SUPPORTED
@@ -1415,7 +1652,7 @@ pub fn bcrypt_export_key(
     if !checked_span(pb_output, needed.to_u64()) {
         return STATUS_INVALID_PARAMETER
     }
-    let blob: [u8; 44] = [0u8; 44]
+    let blob = zero_vec(needed.to_u64())
     let out_len: u32 = 0
     let klen_u64 = key_len.to_u64()
     let rc = BcryptAppleFfi.cipher_export_raw(
@@ -1425,14 +1662,14 @@ pub fn bcrypt_export_key(
         mut out_len,
     )
     if rc != SHIM_OK || out_len != key_len {
-        BcryptAppleFfi.zero(mut blob[0..44], 44)
+        secure_zero(mut blob.view_of_mut())
         return if rc != SHIM_OK { shim_err_to_status(rc) } else { STATUS_UNSUCCESSFUL }
     }
     std.bytes.store_u32_le_slice(mut blob[0..4], 0, BCRYPT_KEY_DATA_BLOB_MAGIC)
     std.bytes.store_u32_le_slice(mut blob[4..8], 0, BCRYPT_KEY_DATA_BLOB_VERSION1)
     std.bytes.store_u32_le_slice(mut blob[8..12], 0, key_len)
     port_guest_mem.GuestMemSys.write_from(pb_output, blob[0..needed.to_u64()], needed.to_u64())
-    BcryptAppleFfi.zero(mut blob[0..44], 44)
+    secure_zero(mut blob.view_of_mut())
     STATUS_SUCCESS
 }
 
@@ -1511,6 +1748,9 @@ priv fn bcrypt_crypt_common(
     if (pb_input == 0 && cb_input != 0) || (pb_iv == 0 && cb_iv != 0) || (pb_output == 0 && cb_output != 0) {
         return STATUS_INVALID_PARAMETER
     }
+    if resolve_asym_key(st, h_key) is .Some(ak) {
+        return asym_crypt(ak, is_encrypt, pb_input, cb_input, p_padding_info, pb_output, cb_output, pcb_result, dw_flags)
+    }
     let .Some(entry) = resolve_key(st, h_key) else {
         return STATUS_INVALID_HANDLE
     }
@@ -1538,15 +1778,17 @@ priv fn bcrypt_crypt_common(
     if (dw_flags & (std.u32.MAX ^ BCRYPT_BLOCK_PADDING)) != 0 {
         return STATUS_INVALID_PARAMETER
     }
-    let pkcs7 = (dw_flags & BCRYPT_BLOCK_PADDING) != 0
+    let is_rc4 = entry.sym is .Rc4
+    let pkcs7 = !is_rc4 && (dw_flags & BCRYPT_BLOCK_PADDING) != 0
     if (entry.mode is .Ctr) && pkcs7 {
         return STATUS_INVALID_PARAMETER
     }
-    let uses_iv = (entry.mode is .Cbc) || (entry.mode is .Ctr)
-    if uses_iv && pb_iv != 0 && cb_iv != BCRYPT_AES_BLOCK_LENGTH {
+    let blk_len = sym_alg_block_len(entry.sym)
+    let uses_iv = !is_rc4 && ((entry.mode is .Cbc) || (entry.mode is .Ctr))
+    if uses_iv && pb_iv != 0 && cb_iv != blk_len {
         return STATUS_INVALID_PARAMETER
     }
-    if uses_iv && pb_iv != 0 && !checked_span(pb_iv, BCRYPT_AES_BLOCK_LENGTH.to_u64()) {
+    if uses_iv && pb_iv != 0 && !checked_span(pb_iv, blk_len.to_u64()) {
         return STATUS_INVALID_PARAMETER
     }
     if cb_input > MAX_STAGE_BYTES {
@@ -1606,9 +1848,9 @@ priv fn bcrypt_crypt_common(
     let iv_buf: [u8; 16] = [0u8; 16]
     let has_iv = uses_iv && pb_iv != 0
     if has_iv {
-        port_guest_mem.GuestMemSys.read_into(pb_iv, mut iv_buf[0..16], 16)
+        port_guest_mem.GuestMemSys.read_into(pb_iv, mut iv_buf[0..blk_len.to_u64()], blk_len.to_u64())
     }
-    let iv_arg_len: u32 = if has_iv { BCRYPT_AES_BLOCK_LENGTH } else { 0 }
+    let iv_arg_len: u32 = if has_iv { blk_len } else { 0 }
     let actual_len: u32 = 0
     let rc = BcryptAppleFfi.cipher_crypt(
         entry.native_handle,
@@ -1643,7 +1885,7 @@ priv fn bcrypt_crypt_common(
         port_guest_mem.GuestMemSys.write_from(pb_output, out_buf[0..actual_len.to_u64()], actual_len.to_u64())
     }
     if has_iv {
-        port_guest_mem.GuestMemSys.write_from(pb_iv, iv_buf[0..16], 16)
+        port_guest_mem.GuestMemSys.write_from(pb_iv, iv_buf[0..blk_len.to_u64()], blk_len.to_u64())
     }
     port_guest_mem.GuestMemSys.wr_u32(pcb_result, actual_len)
     secure_zero(mut in_buf[0..in_alloc])
@@ -1702,9 +1944,19 @@ pub fn bcrypt_destroy_key(
         let _ = BcryptAppleFfi.cipher_destroy(entry.native_handle)
         return STATUS_SUCCESS
     }
-    if resolve_rsa_pub_key(st, h_key) is .Some(rk) {
+    if resolve_asym_key(st, h_key) is .Some(ak) {
         let _ = close_obj(mut st, h_key)
-        let _ = BcryptAppleFfi.rsa_destroy(rk.native_handle)
+        if ak.native_handle != 0 {
+            let _ = BcryptAppleFfi.rsa_destroy(ak.native_handle)
+        }
+        return STATUS_SUCCESS
+    }
+    if resolve_obj(st, h_key) is .Some(.KdfKey) {
+        let _ = close_obj(mut st, h_key)
+        if st.kdf_keys.remove(h_key) is .Some(kd) {
+            let m = move kd
+            if !m.secret.is_empty() { secure_zero(mut m.secret.view_of_mut()) }
+        }
         return STATUS_SUCCESS
     }
     STATUS_INVALID_HANDLE
@@ -1778,63 +2030,16 @@ pub fn bcrypt_import_key_pair(
     if h_import_key != 0 {
         return STATUS_NOT_SUPPORTED
     }
+    if pb_input == 0 && cb_input != 0 {
+        return STATUS_INVALID_PARAMETER
+    }
     let .Some(alg) = resolve_alg(st, h_algorithm) else {
         return STATUS_INVALID_HANDLE
     }
     let .Some(blob_type) = read_guest_wstr(psz_blob_type) else {
         return STATUS_INVALID_PARAMETER
     }
-    if blob_type != BCRYPT_RSAPUBLIC_BLOB {
-        return STATUS_NOT_SUPPORTED
-    }
-    if !(alg.kind is .Rsa) {
-        return STATUS_INVALID_PARAMETER
-    }
-    if cb_input < BCRYPT_RSAKEY_BLOB_HEADER_SIZE || cb_input > 65_536 {
-        return STATUS_INVALID_PARAMETER
-    }
-    if !checked_span(pb_input, cb_input.to_u64()) {
-        return STATUS_INVALID_PARAMETER
-    }
-    let magic = port_guest_mem.GuestMemSys.rd_u32(pb_input)
-    let bit_length = port_guest_mem.GuestMemSys.rd_u32(pb_input + 4)
-    let cb_exp = port_guest_mem.GuestMemSys.rd_u32(pb_input + 8)
-    let cb_mod = port_guest_mem.GuestMemSys.rd_u32(pb_input + 12)
-    let cb_p1 = port_guest_mem.GuestMemSys.rd_u32(pb_input + 16)
-    let cb_p2 = port_guest_mem.GuestMemSys.rd_u32(pb_input + 20)
-    if magic != BCRYPT_RSAPUBLIC_MAGIC || cb_p1 != 0 || cb_p2 != 0 {
-        return STATUS_INVALID_PARAMETER
-    }
-    if bit_length < 512 || bit_length > 16_384 || cb_exp == 0 || cb_exp > 64 || cb_mod == 0 || cb_mod > 2048 {
-        return STATUS_INVALID_PARAMETER
-    }
-    let need = BCRYPT_RSAKEY_BLOB_HEADER_SIZE.to_u64() + cb_exp.to_u64() + cb_mod.to_u64()
-    if need > cb_input.to_u64() {
-        return STATUS_INVALID_PARAMETER
-    }
-    let exp_buf = zero_vec(cb_exp.to_u64())
-    let mod_buf = zero_vec(cb_mod.to_u64())
-    let exp_va = pb_input + BCRYPT_RSAKEY_BLOB_HEADER_SIZE.to_u64()
-    let mod_va = exp_va + cb_exp.to_u64()
-    port_guest_mem.GuestMemSys.read_into(exp_va, mut exp_buf[0..cb_exp.to_u64()], cb_exp.to_u64())
-    port_guest_mem.GuestMemSys.read_into(mod_va, mut mod_buf[0..cb_mod.to_u64()], cb_mod.to_u64())
-    let der = encode_pkcs1_rsa_pub_der(mod_buf.view_of(), exp_buf.view_of())
-    let native_h: u64 = 0
-    let rc = BcryptAppleFfi.rsa_pub_create(bit_length, der.view_of(), der.len().to_u32(), mut native_h)
-    if rc != SHIM_OK {
-        return shim_err_to_status(rc)
-    }
-    let entry = RsaPubKeyEntry {
-        key_bits: bit_length
-        block_len: cb_mod
-        native_handle: native_h
-    }
-    let .Some(handle) = insert_obj(mut st, .Other, .RsaPubKey(entry)) else {
-        let _ = BcryptAppleFfi.rsa_destroy(native_h)
-        return STATUS_NO_MEMORY
-    }
-    port_guest_mem.GuestMemSys.wr_u64(ph_key, handle)
-    STATUS_SUCCESS
+    asym_import_key_pair(mut st, alg, blob_type, ph_key, pb_input, cb_input)
 }
 
 /// `BCryptVerifySignature(hKey, pPaddingInfo, pbHash, cbHash, pbSignature, cbSignature, dwFlags) -> NTSTATUS`.
@@ -1861,7 +2066,7 @@ pub fn bcrypt_verify_signature(
     if !checked_span(pb_hash, cb_hash.to_u64()) || !checked_span(pb_signature, cb_signature.to_u64()) {
         return STATUS_INVALID_PARAMETER
     }
-    let rk = match resolve_rsa_pub_key(st, h_key) {
+    let rk = match resolve_asym_key(st, h_key) {
         .Some(k) => k
         .None => {
             if resolve_key(st, h_key).is_some() {
@@ -1870,6 +2075,18 @@ pub fn bcrypt_verify_signature(
             return STATUS_INVALID_HANDLE
         }
     }
+    if !rk.finalized || rk.native_handle == 0u64 {
+        return STATUS_INVALID_HANDLE
+    }
+    if rk.kind is .Ecdsa(.Some(_)) {
+        if dw_flags != 0u32 || p_padding_info != 0u64 { return STATUS_INVALID_PARAMETER }
+        let hash_buf = zero_vec(cb_hash.to_u64())
+        let sig_buf = zero_vec(cb_signature.to_u64())
+        port_guest_mem.GuestMemSys.read_into(pb_hash, mut hash_buf[0..cb_hash.to_u64()], cb_hash.to_u64())
+        port_guest_mem.GuestMemSys.read_into(pb_signature, mut sig_buf[0..cb_signature.to_u64()], cb_signature.to_u64())
+        return shim_err_to_status(BcryptAppleFfi.ec_verify(rk.native_handle, 1i32, hash_buf.view_of(), cb_hash, sig_buf.view_of(), cb_signature))
+    }
+    if !(rk.kind is .Rsa) { return STATUS_NOT_SUPPORTED }
     let pad_mode: i32 = 0
     let hash_id: i32 = SHIM_HASH_NONE
     let salt_len: u32 = 0
@@ -1977,7 +2194,7 @@ pub fn bcrypt_derive_key_pbkdf2(
     if !alg.is_hmac {
         return STATUS_INVALID_PARAMETER
     }
-    if hash_alg is .Md5 {
+    if hash_alg is .Md4 | .Md5 {
         return STATUS_NOT_SUPPORTED
     }
     if cb_password > MAX_STAGE_BYTES || cb_salt > MAX_STAGE_BYTES || cb_derived_key > MAX_STAGE_BYTES {

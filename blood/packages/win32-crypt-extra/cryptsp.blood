@@ -126,42 +126,14 @@ pub const CRYPT_IMPL_SOFTWARE: u32 = 2
 pub const CRYPT_MACHINE_DEFAULT: u32 = 0x0000_0001
 pub const CRYPT_USER_DEFAULT: u32 = 0x0000_0002
 
-priv const PROV_COUNT: u32 = 2
-
 priv fn map_hash_alg(alg_id: u32) -> Option<(i32, u32)> {
     match alg_id {
+        CALG_MD4 => .Some((win32_bcrypt.SHIM_HASH_MD4, 16u32))
         CALG_MD5 => .Some((win32_bcrypt.SHIM_HASH_MD5, 16u32))
         CALG_SHA1 => .Some((win32_bcrypt.SHIM_HASH_SHA1, 20u32))
         CALG_SHA_256 => .Some((win32_bcrypt.SHIM_HASH_SHA256, 32u32))
         CALG_SHA_384 => .Some((win32_bcrypt.SHIM_HASH_SHA384, 48u32))
         CALG_SHA_512 => .Some((win32_bcrypt.SHIM_HASH_SHA512, 64u32))
-        _ => .None
-    }
-}
-
-priv fn map_aes_alg(alg_id: u32, key_bits_hint: u32) -> Option<(u32, u32)> {
-    match alg_id {
-        CALG_AES_128 => {
-            if key_bits_hint != 0 && key_bits_hint != 128 { return .None }
-            .Some((CALG_AES_128, 128u32))
-        }
-        CALG_AES_192 => {
-            if key_bits_hint != 0 && key_bits_hint != 192 { return .None }
-            .Some((CALG_AES_192, 192u32))
-        }
-        CALG_AES_256 => {
-            if key_bits_hint != 0 && key_bits_hint != 256 { return .None }
-            .Some((CALG_AES_256, 256u32))
-        }
-        CALG_AES => {
-            let bits = if key_bits_hint == 0 { 128u32 } else { key_bits_hint }
-            match bits {
-                128u32 => .Some((CALG_AES_128, 128u32))
-                192u32 => .Some((CALG_AES_192, 192u32))
-                256u32 => .Some((CALG_AES_256, 256u32))
-                _ => .None
-            }
-        }
         _ => .None
     }
 }
@@ -190,17 +162,11 @@ priv fn resolve_key_inner(state: CryptExtraState, h_key: u64) -> Option<u64> {
 
 priv fn prov_info_for_type(prov_type: u32) -> Option<(str, str)> {
     match prov_type {
-        PROV_RSA_FULL => .Some((MS_ENHANCED_PROV, "RSA Full (Signature and Key Exchange)"))
+        PROV_RSA_FULL => .Some((MS_STRONG_PROV, "RSA Full (Signature and Key Exchange)"))
+        PROV_DSS => .Some((MS_DEF_DSS_PROV, "DSS Signature"))
+        PROV_DSS_DH => .Some((MS_ENH_DSS_DH_PROV, "DSS Signature with Diffie-Hellman Key Exchange"))
         PROV_RSA_AES => .Some((MS_ENH_RSA_AES_PROV, "RSA Full and AES"))
         _ => .None
-    }
-}
-
-priv fn prov_name_matches_type(prov_type: u32, name: str) -> bool {
-    match prov_type {
-        PROV_RSA_FULL => name == MS_ENHANCED_PROV || name == MS_DEF_PROV || name == MS_STRONG_PROV
-        PROV_RSA_AES => name == MS_ENH_RSA_AES_PROV || name == "Microsoft Enhanced RSA and AES Cryptographic Provider (Prototype)"
-        _ => false
     }
 }
 
@@ -210,44 +176,6 @@ priv fn keyset_map_key(machine: bool, container: str) -> str {
     out.push_byte(58u8) // ':'
     out.push_str(container)
     (try std.bytes.Bytes.into_str(move out)).ok() ?? container.clone()
-}
-
-priv fn insert_key_from_raw(
-    mut state: CryptExtraState,
-    prov_handle: u64,
-    alg_id: u32,
-    key_bits: u32,
-    exportable: bool,
-    raw_key: [u8],
-) -> Option<u64> needs { win32_bcrypt.BcryptAppleFfi } {
-    let native_h: u64 = 0
-    let rc = win32_bcrypt.BcryptAppleFfi.cipher_create(
-        win32_bcrypt.SHIM_CIPHER_AES,
-        win32_bcrypt.SHIM_MODE_CBC,
-        raw_key,
-        raw_key.len().to_u32(),
-        mut native_h,
-    )
-    if rc != win32_bcrypt.SHIM_OK {
-        return .None
-    }
-    let entry = KeyEntry {
-        prov_handle
-        alg_id
-        key_bits
-        mode: CRYPT_MODE_CBC
-        padding: PKCS5_PADDING
-        exportable
-        native_handle: native_h
-        base_iv: Vec.zeroed_u8(16)
-        cur_iv: Vec.zeroed_u8(16)
-    }
-    let .Ok(inner) = (try state.keys.insert(.Other, move entry)) else {
-        let _ = win32_bcrypt.BcryptAppleFfi.cipher_destroy(native_h)
-        return .None
-    }
-    let _ = state.live_keys.insert(inner)
-    .Some(tag_handle(HCRYPTKEY_TAG, inner))
 }
 
 priv fn hash_oneshot(shim_alg: i32, digest_len: u32, data: [u8], mut out: [u8]) -> bool needs { win32_bcrypt.BcryptAppleFfi } {
@@ -363,38 +291,41 @@ priv fn crypt_acquire_context_impl(
     let del_keyset = (low_flags & CRYPT_DELETEKEYSET) != 0u32
     let machine = (low_flags & CRYPT_MACHINE_KEYSET) != 0u32
 
-    if verify_ctx {
-        // Reject CRYPT_VERIFYCONTEXT bypasses: container must be NULL and
-        // keyset creation/deletion flags are forbidden.
-        if psz_container != 0 {
-            set_last_error(ERROR_INVALID_PARAMETER)
-            return WIN32_FALSE
-        }
-        if new_keyset || del_keyset {
-            set_last_error(NTE_BAD_FLAGS)
-            return WIN32_FALSE
-        }
+    if verify_ctx && (new_keyset || del_keyset) {
+        set_last_error(NTE_BAD_FLAGS)
+        return WIN32_FALSE
     }
     if new_keyset && del_keyset {
         set_last_error(NTE_BAD_FLAGS)
         return WIN32_FALSE
     }
 
-    let .Some((default_name, _)) = prov_info_for_type(dw_prov_type) else {
-        set_last_error(NTE_BAD_PROV_TYPE)
-        return WIN32_FALSE
-    }
-    let provider_name = default_name
-    if psz_provider != 0 {
+    let provider_name = if psz_provider != 0 {
+        if prov_info_for_type(dw_prov_type).is_none() {
+            set_last_error(NTE_BAD_PROV_TYPE)
+            return WIN32_FALSE
+        }
         let .Some(req_name) = read_guest_str(psz_provider, wide, 512) else {
             set_last_error(ERROR_INVALID_PARAMETER)
             return WIN32_FALSE
         }
-        if !prov_name_matches_type(dw_prov_type, req_name) {
-            set_last_error(NTE_PROV_TYPE_NO_MATCH)
-            return WIN32_FALSE
+        if req_name.is_empty() {
+            match acquire_default_provider_in_state(state, dw_prov_type) {
+                .Ok(.Some(n)) => move n
+                .Ok(.None) => { set_last_error(NTE_BAD_PROV_TYPE); return WIN32_FALSE }
+                .Err(e) => { set_last_error(e); return WIN32_FALSE }
+            }
+        } else {
+            // Preserve caller-supplied CSP name (matching `crates/win32-rt/src/advapi32.rs:5987`)
+            // so `CryptGetProvParam(PP_NAME)` reports it honestly to callers like `NCryptTranslateHandle`.
+            move req_name
         }
-        provider_name = move req_name
+    } else {
+        match acquire_default_provider_in_state(state, dw_prov_type) {
+            .Ok(.Some(n)) => move n
+            .Ok(.None) => { set_last_error(NTE_BAD_PROV_TYPE); return WIN32_FALSE }
+            .Err(e) => { set_last_error(e); return WIN32_FALSE }
+        }
     }
 
     let container = if psz_container != 0 {
@@ -415,12 +346,20 @@ priv fn crypt_acquire_context_impl(
                 set_last_error(NTE_BAD_KEYSET)
                 return WIN32_FALSE
             }
+            if state.keyset_keys.remove(ks) is .Some(pair) {
+                if pair.keyx_native != 0u64 { state.retired_rsa.push(pair.keyx_native) }
+                if pair.sign_native != 0u64 { state.retired_rsa.push(pair.sign_native) }
+            }
             return WIN32_TRUE
         }
         if new_keyset {
             if state.keysets.contains_str(ks) {
                 set_last_error(NTE_EXISTS)
                 return WIN32_FALSE
+            }
+            if state.keyset_keys.remove(ks) is .Some(pair) {
+                if pair.keyx_native != 0u64 { state.retired_rsa.push(pair.keyx_native) }
+                if pair.sign_native != 0u64 { state.retired_rsa.push(pair.sign_native) }
             }
             let _ = state.keysets.insert(move ks)
         } else if !container.is_empty() && !state.keysets.contains_str(ks) {
@@ -512,7 +451,7 @@ pub fn crypt_release_context(
     mut state: CryptExtraState,
     h_prov: u64,
     dw_flags: u32,
-) -> i32 needs { port_guest_mem.GuestMemSys } {
+) -> i32 needs { port_guest_mem.GuestMemSys, win32_bcrypt.BcryptAppleFfi } {
     if dw_flags != 0u32 {
         set_last_error(NTE_BAD_FLAGS)
         return WIN32_FALSE
@@ -530,7 +469,14 @@ pub fn crypt_release_context(
     }
     if remaining == 0u64 {
         let _ = state.live_provs.remove(inner)
-        let _ = (try state.provs.close(inner)).is_ok()
+        if (try state.provs.close(inner)) is .Ok(.Destroyed { value, .. }) {
+            if value.keyx_native != 0 {
+                let _ = win32_bcrypt.BcryptAppleFfi.rsa_destroy(value.keyx_native)
+            }
+            if value.sign_native != 0 {
+                let _ = win32_bcrypt.BcryptAppleFfi.rsa_destroy(value.sign_native)
+            }
+        }
     }
     WIN32_TRUE
 }
@@ -579,7 +525,7 @@ pub fn crypt_get_prov_param(
     dw_flags: u32,
 ) -> i32 needs { port_guest_mem.GuestMemSys } {
     let .Some(inner) = resolve_prov_inner(state, h_prov) else {
-        set_last_error(ERROR_INVALID_HANDLE)
+        set_last_error(NTE_BAD_UID)
         return WIN32_FALSE
     }
     if pdw_data_len == 0 || !checked_va_span(pdw_data_len, 4) {
@@ -705,18 +651,21 @@ priv fn crypt_enum_providers_impl(
     pcb_prov_name: u64,
     wide: bool,
 ) -> i32 needs { port_guest_mem.GuestMemSys } {
-    if pdw_reserved != 0 || dw_flags != 0u32 || pdw_prov_type == 0 || pcb_prov_name == 0 {
+    if dw_flags != 0u32 {
+        set_last_error(NTE_BAD_FLAGS)
+        return WIN32_FALSE
+    }
+    if pdw_reserved != 0 || pdw_prov_type == 0 || pcb_prov_name == 0 {
         set_last_error(ERROR_INVALID_PARAMETER)
         return WIN32_FALSE
     }
-    if dw_index >= PROV_COUNT {
+    if dw_index >= CATALOG_PROV_COUNT {
         set_last_error(ERROR_NO_MORE_ITEMS)
         return WIN32_FALSE
     }
-    let (ptype, pname) = if dw_index == 0u32 {
-        (PROV_RSA_FULL, MS_ENHANCED_PROV)
-    } else {
-        (PROV_RSA_AES, MS_ENH_RSA_AES_PROV)
+    let .Some((ptype, pname)) = catalog_provider_at(dw_index) else {
+        set_last_error(ERROR_NO_MORE_ITEMS)
+        return WIN32_FALSE
     }
     let rc = write_str_bytes_two_call(pname, wide, psz_prov_name, pcb_prov_name)
     if rc == WIN32_TRUE && !guest_write_u32(pdw_prov_type, ptype) {
@@ -759,16 +708,19 @@ priv fn crypt_enum_provider_types_impl(
     pcb_type_name: u64,
     wide: bool,
 ) -> i32 needs { port_guest_mem.GuestMemSys } {
-    if pdw_reserved != 0 || dw_flags != 0u32 || pdw_prov_type == 0 || pcb_type_name == 0 {
+    if dw_flags != 0u32 {
+        set_last_error(NTE_BAD_FLAGS)
+        return WIN32_FALSE
+    }
+    if pdw_reserved != 0 || pdw_prov_type == 0 || pcb_type_name == 0 {
         set_last_error(ERROR_INVALID_PARAMETER)
         return WIN32_FALSE
     }
-    if dw_index >= PROV_COUNT {
+    if dw_index >= CATALOG_PROV_TYPE_COUNT {
         set_last_error(ERROR_NO_MORE_ITEMS)
         return WIN32_FALSE
     }
-    let ptype = if dw_index == 0u32 { PROV_RSA_FULL } else { PROV_RSA_AES }
-    let .Some((_, desc)) = prov_info_for_type(ptype) else {
+    let .Some((ptype, desc)) = catalog_prov_type_at(dw_index) else {
         set_last_error(ERROR_NO_MORE_ITEMS)
         return WIN32_FALSE
     }
@@ -1300,20 +1252,20 @@ pub fn crypt_hash_session_key(
         set_last_error(ERROR_INVALID_HANDLE)
         return WIN32_FALSE
     }
-    if !k_entry.exportable {
+    if k_entry.is_rsa || !k_entry.exportable {
         set_last_error(NTE_BAD_KEY_STATE)
         return WIN32_FALSE
     }
-    let raw: [u8; 32] = [0u8; 32]
+    let raw = Vec.zeroed_u8(512)
     let raw_len: u32 = 0u32
-    let rc = win32_bcrypt.BcryptAppleFfi.cipher_export_raw(k_entry.native_handle, mut raw, 32u32, mut raw_len)
+    let rc = win32_bcrypt.BcryptAppleFfi.cipher_export_raw(k_entry.native_handle, mut raw.view_of_mut(), 512u32, mut raw_len)
     if rc != win32_bcrypt.SHIM_OK {
-        win32_bcrypt.secure_zero(mut raw)
+        win32_bcrypt.secure_zero(mut raw.view_of_mut())
         set_last_error(NTE_BAD_KEY)
         return WIN32_FALSE
     }
     let ok = feed_hash_bytes(state, h_hash, raw[0..raw_len.to_u64()])
-    win32_bcrypt.secure_zero(mut raw)
+    win32_bcrypt.secure_zero(mut raw.view_of_mut())
     if !ok {
         set_last_error(NTE_BAD_HASH_STATE)
         return WIN32_FALSE
@@ -1354,7 +1306,7 @@ pub fn crypt_derive_key(
         set_last_error(NTE_BAD_FLAGS)
         return WIN32_FALSE
     }
-    let .Some((canon_alg, key_bits)) = map_aes_alg(alg_id, key_bits_hint) else {
+    let .Some(spec) = map_sym_alg(alg_id, key_bits_hint) else {
         set_last_error(NTE_BAD_ALGID)
         return WIN32_FALSE
     }
@@ -1394,8 +1346,13 @@ pub fn crypt_derive_key(
         }
     }
 
-    let key_bytes_len = (key_bits / 8).to_u64()
-    let derived: [u8; 32] = [0u8; 32]
+    let key_bytes_len = spec.raw_bytes.to_u64()
+    if key_bytes_len > 128u64 {
+        win32_bcrypt.secure_zero(mut digest.view_of_mut())
+        set_last_error(NTE_BAD_LEN)
+        return WIN32_FALSE
+    }
+    let derived = Vec.zeroed_u8(key_bytes_len)
     if digest_len.to_u64() >= key_bytes_len {
         for i in 0u64..key_bytes_len {
             derived[i] = digest[i]
@@ -1419,6 +1376,7 @@ pub fn crypt_derive_key(
             win32_bcrypt.secure_zero(mut h1.view_of_mut())
             win32_bcrypt.secure_zero(mut h2.view_of_mut())
             win32_bcrypt.secure_zero(mut digest.view_of_mut())
+            win32_bcrypt.secure_zero(mut derived.view_of_mut())
             set_last_error(NTE_BAD_HASH_STATE)
             return WIN32_FALSE
         }
@@ -1431,8 +1389,8 @@ pub fn crypt_derive_key(
     win32_bcrypt.secure_zero(mut digest.view_of_mut())
 
     let exportable = (low_flags & CRYPT_EXPORTABLE) != 0u32
-    let maybe_kh = insert_key_from_raw(mut state, h_prov, canon_alg, key_bits, exportable, derived[0..key_bytes_len])
-    win32_bcrypt.secure_zero(mut derived)
+    let maybe_kh = insert_sym_key_from_raw(mut state, h_prov, spec, exportable, derived.view_of())
+    win32_bcrypt.secure_zero(mut derived.view_of_mut())
     let .Some(kh) = maybe_kh else {
         set_last_error(NTE_NO_MEMORY)
         return WIN32_FALSE
@@ -1461,13 +1419,8 @@ pub fn crypt_gen_key(
         set_last_error(ERROR_INVALID_PARAMETER)
         return WIN32_FALSE
     }
-    let verify_ctx = match state.provs.get(p_inner) {
-        .Some(p) => p.verify_context
-        .None => false
-    }
     if is_asymmetric_alg(alg_id) {
-        set_last_error(if verify_ctx { NTE_PERM } else { NTE_NOT_SUPPORTED })
-        return WIN32_FALSE
+        return capi_gen_rsa_key(mut state, p_inner, h_prov, alg_id, dw_flags, ph_key)
     }
     let key_bits_hint = dw_flags >> 16
     let low_flags = dw_flags & 0xFFFFu32
@@ -1476,20 +1429,20 @@ pub fn crypt_gen_key(
         set_last_error(NTE_BAD_FLAGS)
         return WIN32_FALSE
     }
-    let .Some((canon_alg, key_bits)) = map_aes_alg(alg_id, key_bits_hint) else {
+    let .Some(spec) = map_sym_alg(alg_id, key_bits_hint) else {
         set_last_error(NTE_BAD_ALGID)
         return WIN32_FALSE
     }
-    let key_len = (key_bits / 8).to_u64()
-    let raw: [u8; 32] = [0u8; 32]
-    if win32_bcrypt.BcryptAppleFfi.random(mut raw[0..key_len], key_len.to_u32()) != win32_bcrypt.SHIM_OK {
-        win32_bcrypt.secure_zero(mut raw)
+    let key_len = spec.raw_bytes.to_u64()
+    let raw = Vec.zeroed_u8(key_len)
+    if win32_bcrypt.BcryptAppleFfi.random(mut raw.view_of_mut(), key_len.to_u32()) != win32_bcrypt.SHIM_OK {
+        win32_bcrypt.secure_zero(mut raw.view_of_mut())
         set_last_error(NTE_NO_MEMORY)
         return WIN32_FALSE
     }
     let exportable = (low_flags & CRYPT_EXPORTABLE) != 0u32
-    let maybe_kh = insert_key_from_raw(mut state, h_prov, canon_alg, key_bits, exportable, raw[0..key_len])
-    win32_bcrypt.secure_zero(mut raw)
+    let maybe_kh = insert_sym_key_from_raw(mut state, h_prov, spec, exportable, raw.view_of())
+    win32_bcrypt.secure_zero(mut raw.view_of_mut())
     let .Some(kh) = maybe_kh else {
         set_last_error(NTE_NO_MEMORY)
         return WIN32_FALSE
@@ -1514,7 +1467,7 @@ pub fn crypt_import_key(
     dw_flags: u32,
     ph_key: u64,
 ) -> i32 needs { port_guest_mem.GuestMemSys, win32_bcrypt.BcryptAppleFfi } {
-    if resolve_prov_inner(state, h_prov).is_none() {
+    let .Some(p_inner) = resolve_prov_inner(state, h_prov) else {
         set_last_error(ERROR_INVALID_HANDLE)
         return WIN32_FALSE
     }
@@ -1541,11 +1494,11 @@ pub fn crypt_import_key(
     }
     let b_type = hdr[0].to_u32()
     let b_ver = hdr[1]
-    if b_type == SIMPLEBLOB || b_type == PUBLICKEYBLOB || b_type == PRIVATEKEYBLOB {
+    if b_type == SIMPLEBLOB {
         set_last_error(NTE_NOT_SUPPORTED)
         return WIN32_FALSE
     }
-    if b_type != PLAINTEXTKEYBLOB {
+    if b_type != PLAINTEXTKEYBLOB && b_type != PUBLICKEYBLOB && b_type != PRIVATEKEYBLOB {
         set_last_error(NTE_BAD_TYPE)
         return WIN32_FALSE
     }
@@ -1565,29 +1518,33 @@ pub fn crypt_import_key(
         set_last_error(NTE_BAD_DATA)
         return WIN32_FALSE
     }
+    if b_type == PUBLICKEYBLOB || b_type == PRIVATEKEYBLOB {
+        return capi_import_rsa_key(mut state, p_inner, h_prov, b_type, ai_alg, dw_flags, pb_data, dw_data_len, ph_key)
+    }
     let .Ok(cb_key) = (try port_bytes.read_u32_le(hdr, 8)) else {
         set_last_error(NTE_BAD_DATA)
         return WIN32_FALSE
     }
-    let .Some((canon_alg, key_bits)) = map_aes_alg(ai_alg, 0u32) else {
+    let hint_bits = if ai_alg == CALG_RC2 || ai_alg == CALG_RC4 { cb_key * 8u32 } else { 0u32 }
+    let .Some(spec) = map_sym_alg(ai_alg, hint_bits) else {
         set_last_error(NTE_BAD_ALGID)
         return WIN32_FALSE
     }
-    let expected_len = key_bits / 8
+    let expected_len = spec.raw_bytes
     if cb_key != expected_len || cb_key > dw_data_len - 12u32 {
         set_last_error(NTE_BAD_DATA)
         return WIN32_FALSE
     }
-    let raw: [u8; 32] = [0u8; 32]
     let klen = expected_len.to_u64()
-    if !guest_read_exact(pb_data + 12, mut raw[0..klen]) {
-        win32_bcrypt.secure_zero(mut raw)
+    let raw = Vec.zeroed_u8(klen)
+    if !guest_read_exact(pb_data + 12, mut raw.view_of_mut()) {
+        win32_bcrypt.secure_zero(mut raw.view_of_mut())
         set_last_error(ERROR_NOACCESS)
         return WIN32_FALSE
     }
     let exportable = (dw_flags & CRYPT_EXPORTABLE) != 0u32
-    let maybe_kh = insert_key_from_raw(mut state, h_prov, canon_alg, key_bits, exportable, raw[0..klen])
-    win32_bcrypt.secure_zero(mut raw)
+    let maybe_kh = insert_sym_key_from_raw(mut state, h_prov, spec, exportable, raw.view_of())
+    win32_bcrypt.secure_zero(mut raw.view_of_mut())
     let .Some(kh) = maybe_kh else {
         set_last_error(NTE_NO_MEMORY)
         return WIN32_FALSE
@@ -1622,14 +1579,6 @@ pub fn crypt_export_key(
         set_last_error(ERROR_INVALID_HANDLE)
         return WIN32_FALSE
     }
-    if dw_blob_type == SIMPLEBLOB || dw_blob_type == PUBLICKEYBLOB || dw_blob_type == PRIVATEKEYBLOB {
-        set_last_error(NTE_NOT_SUPPORTED)
-        return WIN32_FALSE
-    }
-    if dw_blob_type != PLAINTEXTKEYBLOB {
-        set_last_error(NTE_BAD_TYPE)
-        return WIN32_FALSE
-    }
     if h_exp_key != 0 {
         set_last_error(NTE_NOT_SUPPORTED)
         return WIN32_FALSE
@@ -1638,11 +1587,26 @@ pub fn crypt_export_key(
         set_last_error(ERROR_INVALID_HANDLE)
         return WIN32_FALSE
     }
+    if entry.is_rsa {
+        if dw_blob_type == PUBLICKEYBLOB || dw_blob_type == PRIVATEKEYBLOB {
+            return capi_export_rsa_key(entry, dw_blob_type, pb_data, pdw_data_len)
+        }
+        set_last_error(NTE_BAD_TYPE)
+        return WIN32_FALSE
+    }
+    if dw_blob_type == SIMPLEBLOB || dw_blob_type == PUBLICKEYBLOB || dw_blob_type == PRIVATEKEYBLOB {
+        set_last_error(NTE_NOT_SUPPORTED)
+        return WIN32_FALSE
+    }
+    if dw_blob_type != PLAINTEXTKEYBLOB {
+        set_last_error(NTE_BAD_TYPE)
+        return WIN32_FALSE
+    }
     if !entry.exportable {
         set_last_error(NTE_BAD_KEY_STATE)
         return WIN32_FALSE
     }
-    let key_len = entry.key_bits / 8
+    let key_len = if entry.raw_key_bytes != 0u32 { entry.raw_key_bytes } else { entry.key_bits / 8 }
     let needed = 12u32 + key_len
     if pb_data == 0 {
         let _ = guest_write_u32(pdw_data_len, needed)
@@ -1657,12 +1621,19 @@ pub fn crypt_export_key(
         set_last_error(ERROR_MORE_DATA)
         return WIN32_FALSE
     }
-    let blob: [u8; 44] = [0u8; 44]
+    let blob = Vec.zeroed_u8(needed.to_u64())
     blob[0] = PLAINTEXTKEYBLOB.to_u8()
     blob[1] = CUR_BLOB_VERSION
-    std.bytes.store_u16_le_slice(mut blob, 2, 0u16)
-    std.bytes.store_u32_le_slice(mut blob, 4, entry.alg_id)
-    std.bytes.store_u32_le_slice(mut blob, 8, key_len)
+    blob[2] = 0u8
+    blob[3] = 0u8
+    blob[4] = (entry.alg_id & 0xFFu32).to_u8()
+    blob[5] = ((entry.alg_id >> 8u32) & 0xFFu32).to_u8()
+    blob[6] = ((entry.alg_id >> 16u32) & 0xFFu32).to_u8()
+    blob[7] = ((entry.alg_id >> 24u32) & 0xFFu32).to_u8()
+    blob[8] = (key_len & 0xFFu32).to_u8()
+    blob[9] = ((key_len >> 8u32) & 0xFFu32).to_u8()
+    blob[10] = ((key_len >> 16u32) & 0xFFu32).to_u8()
+    blob[11] = ((key_len >> 24u32) & 0xFFu32).to_u8()
     let out_len: u32 = 0u32
     let rc = win32_bcrypt.BcryptAppleFfi.cipher_export_raw(
         entry.native_handle,
@@ -1671,12 +1642,12 @@ pub fn crypt_export_key(
         mut out_len,
     )
     if rc != win32_bcrypt.SHIM_OK || out_len != key_len {
-        win32_bcrypt.secure_zero(mut blob)
+        win32_bcrypt.secure_zero(mut blob.view_of_mut())
         set_last_error(NTE_BAD_KEY)
         return WIN32_FALSE
     }
-    let ok = guest_write_exact(pb_data, blob[0..needed.to_u64()])
-    win32_bcrypt.secure_zero(mut blob)
+    let ok = guest_write_exact(pb_data, blob.view_of())
+    win32_bcrypt.secure_zero(mut blob.view_of_mut())
     if !ok {
         set_last_error(ERROR_NOACCESS)
         return WIN32_FALSE
@@ -1701,13 +1672,18 @@ pub fn crypt_duplicate_key(
         set_last_error(ERROR_INVALID_HANDLE)
         return WIN32_FALSE
     }
-    let (prov_h, alg_id, key_bits, mode, padding, exportable, native_h, base_iv, cur_iv) =
+    let (prov_h, alg_id, key_bits, mode, padding, exportable, native_h, base_iv, cur_iv, is_rsa, is_priv, blk, kspec, rkb) =
         match state.keys.get(inner) {
-            .Some(k) => (k.prov_handle, k.alg_id, k.key_bits, k.mode, k.padding, k.exportable, k.native_handle, k.base_iv.clone(), k.cur_iv.clone())
+            .Some(k) => (k.prov_handle, k.alg_id, k.key_bits, k.mode, k.padding, k.exportable, k.native_handle, k.base_iv.clone(), k.cur_iv.clone(), k.is_rsa, k.is_private, k.block_bytes, k.key_spec, k.raw_key_bytes)
             .None => return WIN32_FALSE
         }
     let dup_native: u64 = 0u64
-    if win32_bcrypt.BcryptAppleFfi.cipher_duplicate(native_h, mut dup_native) != win32_bcrypt.SHIM_OK {
+    let dup_rc = if is_rsa {
+        win32_bcrypt.BcryptAppleFfi.rsa_duplicate(native_h, mut dup_native)
+    } else {
+        win32_bcrypt.BcryptAppleFfi.cipher_duplicate(native_h, mut dup_native)
+    }
+    if dup_rc != win32_bcrypt.SHIM_OK {
         set_last_error(NTE_NO_MEMORY)
         return WIN32_FALSE
     }
@@ -1721,9 +1697,14 @@ pub fn crypt_duplicate_key(
         native_handle: dup_native
         base_iv
         cur_iv
+        is_rsa
+        is_private: is_priv
+        block_bytes: blk
+        key_spec: kspec
+        raw_key_bytes: rkb
     }
     let .Ok(new_inner) = (try state.keys.insert(.Other, move entry)) else {
-        let _ = win32_bcrypt.BcryptAppleFfi.cipher_destroy(dup_native)
+        if is_rsa { let _ = win32_bcrypt.BcryptAppleFfi.rsa_destroy(dup_native) } else { let _ = win32_bcrypt.BcryptAppleFfi.cipher_destroy(dup_native) }
         set_last_error(NTE_NO_MEMORY)
         return WIN32_FALSE
     }
@@ -1731,7 +1712,7 @@ pub fn crypt_duplicate_key(
     if !guest_write_u64(ph_key, tag_handle(HCRYPTKEY_TAG, new_inner)) {
         let _ = state.live_keys.remove(new_inner)
         let _ = (try state.keys.close(new_inner)).is_ok()
-        let _ = win32_bcrypt.BcryptAppleFfi.cipher_destroy(dup_native)
+        if is_rsa { let _ = win32_bcrypt.BcryptAppleFfi.rsa_destroy(dup_native) } else { let _ = win32_bcrypt.BcryptAppleFfi.cipher_destroy(dup_native) }
         set_last_error(ERROR_NOACCESS)
         return WIN32_FALSE
     }
@@ -1750,9 +1731,7 @@ pub fn crypt_destroy_key(
     let _ = state.live_keys.remove(inner)
     if (try state.keys.close(inner)) is .Ok(.Destroyed { value, .. }) {
         let entry = move value
-        if entry.native_handle != 0 {
-            let _ = win32_bcrypt.BcryptAppleFfi.cipher_destroy(entry.native_handle)
-        }
+        destroy_key_native(entry)
         if !entry.base_iv.is_empty() {
             win32_bcrypt.secure_zero(mut entry.base_iv.view_of_mut())
         }
@@ -1812,9 +1791,17 @@ pub fn crypt_set_key_param(
         set_last_error(ERROR_INVALID_PARAMETER)
         return WIN32_FALSE
     }
+    let (k_is_rsa, k_blk) = match state.keys.get(inner) {
+        .Some(k) => (k.is_rsa, k.block_bytes)
+        .None => return WIN32_FALSE
+    }
     match dw_param {
         KP_IV => {
-            let iv = Vec.zeroed_u8(16)
+            if k_is_rsa || k_blk == 0u32 {
+                set_last_error(NTE_BAD_TYPE)
+                return WIN32_FALSE
+            }
+            let iv = Vec.zeroed_u8(k_blk.to_u64())
             if !guest_read_exact(pb_data, mut iv.view_of_mut()) {
                 set_last_error(ERROR_NOACCESS)
                 return WIN32_FALSE
@@ -1886,7 +1873,7 @@ pub fn crypt_get_key_param(
         return WIN32_FALSE
     }
     let .Some(inner) = resolve_key_inner(state, h_key) else {
-        set_last_error(ERROR_INVALID_HANDLE)
+        set_last_error(NTE_BAD_KEY)
         return WIN32_FALSE
     }
     if pdw_data_len == 0 || !checked_va_span(pdw_data_len, 4) {
@@ -1894,15 +1881,22 @@ pub fn crypt_get_key_param(
         return WIN32_FALSE
     }
     let .Some(entry) = state.keys.get(inner) else {
-        set_last_error(ERROR_INVALID_HANDLE)
+        set_last_error(NTE_BAD_KEY)
         return WIN32_FALSE
     }
     match dw_param {
-        KP_IV => write_bytes_two_call(entry.base_iv.view_of(), pb_data, pdw_data_len)
+        KP_IV => {
+            if entry.is_rsa || entry.block_bytes == 0u32 {
+                set_last_error(NTE_BAD_TYPE)
+                WIN32_FALSE
+            } else {
+                write_bytes_two_call(entry.base_iv.view_of(), pb_data, pdw_data_len)
+            }
+        }
         KP_MODE => write_u32_two_call(entry.mode, pb_data, pdw_data_len)
         KP_PADDING => write_u32_two_call(entry.padding, pb_data, pdw_data_len)
         KP_ALGID => write_u32_two_call(entry.alg_id, pb_data, pdw_data_len)
-        KP_BLOCKLEN => write_u32_two_call(128u32, pb_data, pdw_data_len)
+        KP_BLOCKLEN => write_u32_two_call(if entry.is_rsa { entry.key_bits } else { entry.block_bytes * 8u32 }, pb_data, pdw_data_len)
         KP_KEYLEN | KP_EFFECTIVE_KEYLEN => write_u32_two_call(entry.key_bits, pb_data, pdw_data_len)
         KP_PERMISSIONS => {
             let perms = CRYPT_ENCRYPT | CRYPT_DECRYPT | CRYPT_READ | CRYPT_WRITE
@@ -1939,8 +1933,14 @@ pub fn crypt_encrypt(
         set_last_error(ERROR_INVALID_PARAMETER)
         return WIN32_FALSE
     }
+    let .Some(k_entry_enc) = state.keys.get(inner) else { return WIN32_FALSE }
+    if k_entry_enc.is_rsa {
+        return capi_rsa_crypt(k_entry_enc, true, pb_data, pdw_data_len, dw_buf_len)
+    }
+    let blk = k_entry_enc.block_bytes
+    let is_stream = blk == 0u32
     let is_final = final_flag != 0
-    if !is_final && (data_len % 16u32) != 0u32 {
+    if !is_stream && !is_final && (data_len % blk) != 0u32 {
         set_last_error(NTE_BAD_DATA)
         return WIN32_FALSE
     }
@@ -1948,10 +1948,10 @@ pub fn crypt_encrypt(
         set_last_error(NTE_NO_MEMORY)
         return WIN32_FALSE
     }
-    let needed: u32 = if is_final {
-        ((data_len / 16u32) + 1u32) * 16u32
-    } else {
+    let needed: u32 = if is_stream || !is_final {
         data_len
+    } else {
+        ((data_len / blk) + 1u32) * blk
     }
     if pb_data == 0 {
         let _ = guest_write_u32(pdw_data_len, needed)
@@ -1988,15 +1988,16 @@ pub fn crypt_encrypt(
     }
     let out_buf = Vec.zeroed_u8(needed.to_u64())
     let iv_work: [u8; 16] = [0u8; 16]
-    for i in 0u64..16u64 {
+    let iv_n = if !is_stream && iv_vec.len() >= blk.to_u64() { blk.to_u64() } else { 0u64 }
+    for i in 0u64..iv_n {
         iv_work[i] = iv_vec[i]
     }
-    let iv_len_arg: u32 = if mode == CRYPT_MODE_CBC { 16u32 } else { 0u32 }
+    let iv_len_arg: u32 = if !is_stream && mode == CRYPT_MODE_CBC { blk } else { 0u32 }
     let actual: u32 = 0u32
     let rc = win32_bcrypt.BcryptAppleFfi.cipher_crypt(
         native_h,
         1,
-        if is_final { 1 } else { 0 },
+        if is_final && !is_stream { 1 } else { 0 },
         0,
         mut iv_work,
         iv_len_arg,
@@ -2028,7 +2029,7 @@ pub fn crypt_encrypt(
         set_last_error(ERROR_NOACCESS)
         return WIN32_FALSE
     }
-    let next_iv = clone_slice(iv_work)
+    let next_iv = clone_slice(iv_work[0..iv_n])
     win32_bcrypt.secure_zero(mut iv_work)
     let _ = state.keys.get_mut(inner) { slot =>
         if is_final {
@@ -2063,12 +2064,18 @@ pub fn crypt_decrypt(
         set_last_error(ERROR_INVALID_PARAMETER)
         return WIN32_FALSE
     }
+    let .Some(k_entry_dec) = state.keys.get(inner) else { return WIN32_FALSE }
+    if k_entry_dec.is_rsa {
+        return capi_rsa_crypt(k_entry_dec, false, pb_data, pdw_data_len, 0u32)
+    }
+    let blk = k_entry_dec.block_bytes
+    let is_stream = blk == 0u32
     let is_final = final_flag != 0
-    if (data_len % 16u32) != 0u32 {
+    if !is_stream && (data_len % blk) != 0u32 {
         set_last_error(NTE_BAD_DATA)
         return WIN32_FALSE
     }
-    if is_final && data_len == 0u32 {
+    if !is_stream && is_final && data_len == 0u32 {
         set_last_error(NTE_BAD_DATA)
         return WIN32_FALSE
     }
@@ -2099,15 +2106,16 @@ pub fn crypt_decrypt(
     }
     let out_buf = Vec.zeroed_u8(len)
     let iv_work: [u8; 16] = [0u8; 16]
-    for i in 0u64..16u64 {
+    let iv_n = if !is_stream && iv_vec.len() >= blk.to_u64() { blk.to_u64() } else { 0u64 }
+    for i in 0u64..iv_n {
         iv_work[i] = iv_vec[i]
     }
-    let iv_len_arg: u32 = if mode == CRYPT_MODE_CBC { 16u32 } else { 0u32 }
+    let iv_len_arg: u32 = if !is_stream && mode == CRYPT_MODE_CBC { blk } else { 0u32 }
     let actual: u32 = 0u32
     let rc = win32_bcrypt.BcryptAppleFfi.cipher_crypt(
         native_h,
         0,
-        if is_final { 1 } else { 0 },
+        if is_final && !is_stream { 1 } else { 0 },
         0,
         mut iv_work,
         iv_len_arg,
@@ -2138,7 +2146,7 @@ pub fn crypt_decrypt(
         return WIN32_FALSE
     }
     win32_bcrypt.secure_zero(mut out_buf.view_of_mut())
-    let next_iv = clone_slice(iv_work)
+    let next_iv = clone_slice(iv_work[0..iv_n])
     win32_bcrypt.secure_zero(mut iv_work)
     let _ = state.keys.get_mut(inner) { slot =>
         if is_final {

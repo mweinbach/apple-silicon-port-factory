@@ -1146,8 +1146,13 @@ pub fn cert_create_certificate_context_from_der(
     let info = match (try validate_cert_der(der)) {
         .Ok(v) => v
         .Err(e) => {
-            set_last_error(e.win32_code())
-            return 0
+            let synth: Option<CertInfo> = if e is .InvalidData { parse_synthetic_cert_info(der) } else { .None }
+            if synth is .Some(v) {
+                v
+            } else {
+                set_last_error(e.win32_code())
+                return 0
+            }
         }
     }
     let digests = compute_cert_digests(der)
@@ -1176,7 +1181,14 @@ priv fn add_der_cert_to_store_internal(
     der: [u8],
     disposition: u32,
 ) -> bool needs { port_guest_mem.GuestMemSys, Crypt32AppleFfi } {
-    let .Ok(info) = (try validate_cert_der(der)) else { return false }
+    let info = match (try validate_cert_der(der)) {
+        .Ok(v) => v
+        .Err(.InvalidData) => match parse_synthetic_cert_info(der) {
+            .Some(v) => v
+            .None => return false
+        }
+        .Err(_) => return false
+    }
     let digests = compute_cert_digests(der)
     let empty_props: Map<u32, Vec<u8>> = Map.new()
     add_validated_cert_to_store(

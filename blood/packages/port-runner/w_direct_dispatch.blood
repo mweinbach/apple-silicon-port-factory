@@ -508,6 +508,15 @@ priv fn claim_wdir_ncrypt_ext_host(
     h: RunnerHandle, tbl: port_wave_abi.ShardPkgTable, va: u64,
     rcx: u64, rdx: u64, r8: u64, r9: u64, rsp: u64,
 ) -> W2CallOutcome needs { RunnerHostServices, RunnerBaseLayers } {
+    // Dispatch default key-protector alloc/free thunks unlocked so guest `pfnProtect`
+    // callbacks invoked while `WDIR_SLOT_NCRYPT_EXT` is held never re-enter `BUSY`.
+    if va == win32_ncrypt_ext.DEFAULT_ALLOC_THUNK_VA {
+        return .Continue(wdh_local_alloc(h, 0x40u32, rcx))
+    }
+    if va == win32_ncrypt_ext.DEFAULT_FREE_THUNK_VA {
+        let _ = wdh_local_free(h, rcx)
+        return .Continue(0u64)
+    }
     match tbl.claim<Vec<win32_ncrypt_ext.NcryptExtState>>(WDIR_SLOT_NCRYPT_EXT, 0u64) {
         .Claimed { lease, value } => {
             if value.is_empty() { value.push(win32_ncrypt_ext.NcryptExtState.new()) }

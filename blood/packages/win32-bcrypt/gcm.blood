@@ -524,3 +524,130 @@ priv fn bcrypt_gcm_crypt(
     secure_zero(mut out_buf[0..in_len])
     STATUS_SUCCESS
 }
+
+/// One-shot NIST SP 800-38D AES-GCM-128/192/256 authenticated encryption over
+/// host slices (zero guest memory). Returns `ciphertext || tag` (16-byte tag).
+pub fn aes_gcm_seal_raw(
+    key: [u8],
+    nonce: [u8],
+    aad: [u8],
+    plain: [u8],
+) -> Result<Vec<u8>, i32> needs { BcryptAppleFfi } {
+    let klen = key.len()
+    if (klen != 16u64 && klen != 24u64 && klen != 32u64) || nonce.is_empty() {
+        return .Err(STATUS_INVALID_PARAMETER)
+    }
+    let nh: u64 = 0u64
+    let crc = BcryptAppleFfi.cipher_create(SHIM_CIPHER_AES, SHIM_MODE_ECB, key, klen.to_u32(), mut nh)
+    if crc != SHIM_OK { return .Err(shim_err_to_status(crc)) }
+    let zero_blk: [u8; 16] = [0u8; 16]
+    let h_blk: [u8; 16] = [0u8; 16]
+    let j0: [u8; 16] = [0u8; 16]
+    let ctr: [u8; 16] = [0u8; 16]
+    let ej0: [u8; 16] = [0u8; 16]
+    let tag: [u8; 16] = [0u8; 16]
+    defer {
+        let _ = BcryptAppleFfi.cipher_destroy(nh)
+        BcryptAppleFfi.zero(mut h_blk[0..16], 16u32)
+        BcryptAppleFfi.zero(mut j0[0..16], 16u32)
+        BcryptAppleFfi.zero(mut ctr[0..16], 16u32)
+        BcryptAppleFfi.zero(mut ej0[0..16], 16u32)
+        BcryptAppleFfi.zero(mut tag[0..16], 16u32)
+    }
+    let h_rc = gcm_ecb_encrypt(nh, zero_blk[0..16], mut h_blk[0..16])
+    if h_rc != STATUS_SUCCESS { return .Err(h_rc) }
+    let h_hi = gcm_be_u64(h_blk, 0u64)
+    let h_lo = gcm_be_u64(h_blk, 8u64)
+    gcm_compute_j0(h_hi, h_lo, nonce, mut j0[0..16])
+    for i in 0u64..16u64 { ctr[i] = j0[i] }
+    let (y_hi, y_lo) = if !aad.is_empty() {
+        ghash_update(0u64, 0u64, h_hi, h_lo, aad)
+    } else {
+        (0u64, 0u64)
+    }
+    let plen = plain.len()
+    let out = zero_vec(plen + 16u64)
+    let (fy_hi, fy_lo) = match gcm_gctr_and_ghash(nh, true, h_hi, h_lo, mut ctr[0..16], plain, mut out[0..plen], y_hi, y_lo) {
+        .Ok(p) => p
+        .Err(rc) => {
+            secure_zero(mut out.view_of_mut())
+            return .Err(rc)
+        }
+    }
+    let (s_hi, s_lo) = gf128_mul(fy_hi ^ (aad.len() * 8u64), fy_lo ^ (plen * 8u64), h_hi, h_lo)
+    let e_rc = gcm_ecb_encrypt(nh, j0[0..16], mut ej0[0..16])
+    if e_rc != STATUS_SUCCESS {
+        secure_zero(mut out.view_of_mut())
+        return .Err(e_rc)
+    }
+    gcm_put_be_u64(mut tag[0..16], 0u64, s_hi ^ gcm_be_u64(ej0, 0u64))
+    gcm_put_be_u64(mut tag[0..16], 8u64, s_lo ^ gcm_be_u64(ej0, 8u64))
+    for i in 0u64..16u64 { out[plen + i] = tag[i] }
+    .Ok(move out)
+}
+
+/// One-shot NIST SP 800-38D AES-GCM-128/192/256 authenticated decryption over
+/// host slices. Rejects tampered tags with `STATUS_AUTH_TAG_MISMATCH` after
+/// wiping plaintext via `memset_s`.
+pub fn aes_gcm_open_raw(
+    key: [u8],
+    nonce: [u8],
+    aad: [u8],
+    ciphertext: [u8],
+    tag: [u8],
+) -> Result<Vec<u8>, i32> needs { BcryptAppleFfi } {
+    let klen = key.len()
+    if (klen != 16u64 && klen != 24u64 && klen != 32u64) || nonce.is_empty() || tag.len() != 16u64 {
+        return .Err(STATUS_INVALID_PARAMETER)
+    }
+    let nh: u64 = 0u64
+    let crc = BcryptAppleFfi.cipher_create(SHIM_CIPHER_AES, SHIM_MODE_ECB, key, klen.to_u32(), mut nh)
+    if crc != SHIM_OK { return .Err(shim_err_to_status(crc)) }
+    let zero_blk: [u8; 16] = [0u8; 16]
+    let h_blk: [u8; 16] = [0u8; 16]
+    let j0: [u8; 16] = [0u8; 16]
+    let ctr: [u8; 16] = [0u8; 16]
+    let ej0: [u8; 16] = [0u8; 16]
+    let full_tag: [u8; 16] = [0u8; 16]
+    defer {
+        let _ = BcryptAppleFfi.cipher_destroy(nh)
+        BcryptAppleFfi.zero(mut h_blk[0..16], 16u32)
+        BcryptAppleFfi.zero(mut j0[0..16], 16u32)
+        BcryptAppleFfi.zero(mut ctr[0..16], 16u32)
+        BcryptAppleFfi.zero(mut ej0[0..16], 16u32)
+        BcryptAppleFfi.zero(mut full_tag[0..16], 16u32)
+    }
+    let h_rc = gcm_ecb_encrypt(nh, zero_blk[0..16], mut h_blk[0..16])
+    if h_rc != STATUS_SUCCESS { return .Err(h_rc) }
+    let h_hi = gcm_be_u64(h_blk, 0u64)
+    let h_lo = gcm_be_u64(h_blk, 8u64)
+    gcm_compute_j0(h_hi, h_lo, nonce, mut j0[0..16])
+    for i in 0u64..16u64 { ctr[i] = j0[i] }
+    let (y_hi, y_lo) = if !aad.is_empty() {
+        ghash_update(0u64, 0u64, h_hi, h_lo, aad)
+    } else {
+        (0u64, 0u64)
+    }
+    let clen = ciphertext.len()
+    let out = zero_vec(clen)
+    let (fy_hi, fy_lo) = match gcm_gctr_and_ghash(nh, false, h_hi, h_lo, mut ctr[0..16], ciphertext, mut out[0..clen], y_hi, y_lo) {
+        .Ok(p) => p
+        .Err(rc) => {
+            secure_zero(mut out.view_of_mut())
+            return .Err(rc)
+        }
+    }
+    let (s_hi, s_lo) = gf128_mul(fy_hi ^ (aad.len() * 8u64), fy_lo ^ (clen * 8u64), h_hi, h_lo)
+    let e_rc = gcm_ecb_encrypt(nh, j0[0..16], mut ej0[0..16])
+    if e_rc != STATUS_SUCCESS {
+        secure_zero(mut out.view_of_mut())
+        return .Err(e_rc)
+    }
+    gcm_put_be_u64(mut full_tag[0..16], 0u64, s_hi ^ gcm_be_u64(ej0, 0u64))
+    gcm_put_be_u64(mut full_tag[0..16], 8u64, s_lo ^ gcm_be_u64(ej0, 8u64))
+    if !consttime_eq(full_tag[0..16], tag) {
+        secure_zero(mut out.view_of_mut())
+        return .Err(STATUS_AUTH_TAG_MISMATCH)
+    }
+    .Ok(move out)
+}

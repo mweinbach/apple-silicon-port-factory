@@ -1,0 +1,60 @@
+// SPDX-License-Identifier: MIT OR Apache-2.0
+/// Clean-room Wave 25 unit tests for `ERROR_CHILD_MUST_BE_VOLATILE`,
+/// `RegQueryInfoKeyW` `ERROR_MORE_DATA` metadata output + non-zero `FILETIME`,
+/// and `RegistryState.override_predef_key`.
+namespace win32_registry
+
+test "w25 volatile child constraint query info more data and predef override" {
+    provide { port_guest_mem.GuestMemSys } {
+        let (base, len) = dt_alloc()?
+        defer { let _ = (try port_guest_mem.vm_free(base, len)).is_ok() }
+        let state = RegistryState.new()
+        let p_sub = base + 0x000
+        let p_cls = base + 0x100
+        let p_child = base + 0x200
+        let p_hk = base + 0x300
+        let p_hk2 = base + 0x308
+        let p_val = base + 0x400
+        let p_data = base + 0x500
+        let p_cch = base + 0x600
+        let p_cnt = base + 0x608
+        let p_ft = base + 0x610
+        let p_out = base + 0x700
+
+        // Volatile parent rejects non-volatile child with ERROR_CHILD_MUST_BE_VOLATILE (1021).
+        dt_put_w(p_sub, "Software\\W25Vol")
+        dt_put_w(p_cls, "MyClass")
+        assert reg_create_key_ex_w(mut state, HKEY_CURRENT_USER, p_sub, 0, p_cls, 1u32, 0xF003Fu32, 0, p_hk, 0) == ERROR_SUCCESS
+        let hk_vol = port_guest_mem.GuestMemSys.rd_u64(p_hk)
+        dt_put_w(p_child, "PersistChild")
+        assert reg_create_key_ex_w(mut state, hk_vol, p_child, 0, 0, 0u32, 0xF003Fu32, 0, p_hk2, 0) == ERROR_CHILD_MUST_BE_VOLATILE
+        // Volatile child under volatile parent succeeds.
+        assert reg_create_key_ex_w(mut state, hk_vol, p_child, 0, 0, 1u32, 0xF003Fu32, 0, p_hk2, 0) == ERROR_SUCCESS
+
+        // Set a value and query with too-small lpClass buffer: returns ERROR_MORE_DATA and still fills metadata.
+        dt_put_w(p_val, "Marker")
+        port_guest_mem.GuestMemSys.wr_u32(p_data, 0x1234_5678u32)
+        assert reg_set_value_ex_w(mut state, hk_vol, p_val, 0, REG_DWORD, p_data, 4u32) == ERROR_SUCCESS
+        port_guest_mem.GuestMemSys.wr_u32(p_cch, 1u32)
+        port_guest_mem.GuestMemSys.wr_u32(p_cnt, 0u32)
+        port_guest_mem.GuestMemSys.wr_u64(p_ft, 0u64)
+        assert reg_query_info_key_w(state, hk_vol, p_out, p_cch, 0, 0, 0, 0, p_cnt, 0, 0, 0, p_ft) == ERROR_MORE_DATA
+        assert port_guest_mem.GuestMemSys.rd_u32(p_cch) == 7u32
+        assert port_guest_mem.GuestMemSys.rd_u32(p_cnt) == 1u32
+        let ft = port_guest_mem.GuestMemSys.rd_u64(p_ft)
+        assert ft >= INITIAL_KEY_FILETIME
+        assert (ft >> 32u64) != 0u64
+
+        // Predef key override redirects HKEY_LOCAL_MACHINE to hk_vol, then restores cleanly.
+        assert RegistryState.override_predef_key(mut state, HKEY_LOCAL_MACHINE, hk_vol) == ERROR_SUCCESS
+        let p_ty = base + 0x800
+        let p_cb = base + 0x808
+        port_guest_mem.GuestMemSys.wr_u32(p_cb, 4u32)
+        port_guest_mem.GuestMemSys.wr_u32(p_out, 0u32)
+        assert reg_query_value_ex_w(state, HKEY_LOCAL_MACHINE, p_val, 0, p_ty, p_out, p_cb) == ERROR_SUCCESS
+        assert port_guest_mem.GuestMemSys.rd_u32(p_out) == 0x1234_5678u32
+        assert RegistryState.override_predef_key(mut state, HKEY_LOCAL_MACHINE, 0u64) == ERROR_SUCCESS
+        assert reg_query_value_ex_w(state, HKEY_LOCAL_MACHINE, p_val, 0, p_ty, p_out, p_cb) == ERROR_FILE_NOT_FOUND
+        state.destroy()
+    }
+}

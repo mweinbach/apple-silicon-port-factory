@@ -1,0 +1,48 @@
+// SPDX-License-Identifier: MIT OR Apache-2.0
+/// Clean-room Wave 25 unit tests for `win32_crypt32_b` external cert sidecar
+/// liveness (ABA rejection) and store-copy DER sidecar resolution.
+namespace win32_crypt32_b
+
+test "w25 ext cert sidecar liveness aba and store copy resolution" {
+    provide { port_guest_mem.GuestMemSys, Crypt32BHost.Unavailable } {
+        let base = port_guest_mem.vm_alloc(0u64, 16_384u64, port_guest_mem.PROT_RW, false)?
+        defer { let _ = (try port_guest_mem.vm_free(base, 16_384u64)).is_ok() }
+        let state = Crypt32BState.new()
+        let cert_va = base + 0x000
+        let copy_va = base + 0x100
+        let der_va = base + 0x200
+        let der: [u8; 4] = [0x30u8, 0x02u8, 0x05u8, 0x00u8]
+        port_guest_mem.GuestMemSys.write_from(der_va, der, 4u64)
+        port_guest_mem.GuestMemSys.wr_u64(cert_va + 8u64, der_va)
+        port_guest_mem.GuestMemSys.wr_u32(cert_va + 16u64, 4u32)
+        port_guest_mem.GuestMemSys.wr_u64(copy_va + 8u64, der_va)
+        port_guest_mem.GuestMemSys.wr_u32(copy_va + 16u64, 4u32)
+        let sid = alloc_shared_id(mut state)
+        state.cert_shared.insert(sid, CertShared { refs: 1u64, der: [0x30u8, 0x02u8, 0x05u8, 0x00u8], der_va: 0u64, info_va: 0u64, public_props: [] })
+        let pid = insert_retained_provider(mut state, 0x5555u64, 2u32)
+        state.certs.insert(cert_va, CertRec {
+            shared_id: sid
+            header_va: 0u64
+            store_handle: 0u64
+            refcount: 1u64
+            read_only: false
+            has_peer_verify: false
+            owned_store: 0u64
+            local_props: []
+            key_prov_info: .None
+            provider_id: pid
+            has_private_key_pkcs8: false
+        })
+
+        // Live sidecar passes; unstored copy does not match; stored copy matches.
+        assert verify_ext_cert_sidecar_live(mut state, cert_va)
+        assert resolve_ext_store_copy_sidecar(state, copy_va).is_none()
+        port_guest_mem.GuestMemSys.wr_u64(copy_va + 32u64, 0x1234u64)
+        assert resolve_ext_store_copy_sidecar(state, copy_va) == .Some(cert_va)
+
+        // Mutating guest DER triggers ABA eviction on verify_ext_cert_sidecar_live.
+        port_guest_mem.GuestMemSys.wr_u8(der_va + 3u64, 0x01u8)
+        assert !verify_ext_cert_sidecar_live(mut state, cert_va)
+        assert !state.certs.contains(cert_va)
+    }
+}

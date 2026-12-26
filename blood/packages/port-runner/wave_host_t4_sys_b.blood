@@ -668,11 +668,17 @@ priv fn t4_cert_get_eku_oids(
     let buf_va = page.0 + 32u64
     port_guest_mem.GuestMemSys.wr_u32(page.0, need.to_u32())
     let g: [u64; 4] = [req.a0, req.a1, buf_va, page.0]
+    let saved_le = win32_rt_base.tls_get_last_error()
+    defer win32_rt_base.tls_set_last_error(saved_le)
+    win32_rt_base.tls_set_last_error(0u32)
     let (ok2, err2) = t4_call_export_bool(ctx, "crypt32.dll", "CertGetEnhancedKeyUsage", g, T4_ERR_NOT_SUPPORTED)
     if !ok2 {
         return t4_ok2(mut rep, if err2 == T4_CRYPT_E_NOT_FOUND { 0u64 } else { 0xFFFF_FFFFu64 }, err2.to_u64())
     }
     let cnt = std.num.min(port_guest_mem.GuestMemSys.rd_u32(buf_va).to_u64(), 256u64)
+    if cnt == 0u64 && win32_rt_base.tls_get_last_error() == T4_CRYPT_E_NOT_FOUND {
+        return t4_ok(mut rep, 0u64)
+    }
     let arr = port_guest_mem.GuestMemSys.rd_u64(buf_va + 8u64)
     let b = std.bytes.Bytes.new()
     if cnt > 0u64 && arr != 0u64 {

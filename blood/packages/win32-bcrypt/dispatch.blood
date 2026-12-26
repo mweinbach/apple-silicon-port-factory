@@ -563,11 +563,16 @@ pub fn dispatch_bcrypt_by_name(
 }
 
 /// Dispatch by default `register_exports` `FnPtr` token; returns `.None` if unmatched.
+/// Also handles unexported internal runner bridge tokens (`>= INTERNAL_BRIDGE_BASE`,
+/// strictly outside `DISPATCH_BASE..DISPATCH_END` and never registered in `DllRegistry`).
 pub fn dispatch_bcrypt_by_id(
     mut st: BcryptState,
     id: u64,
     args: Win64Args,
 ) -> Option<u64> needs { port_guest_mem.GuestMemSys, BcryptAppleFfi } {
+    if id >= INTERNAL_BRIDGE_BASE {
+        return dispatch_internal_bridge(mut st, id, args)
+    }
     let .Some(exp) = BcryptExport.from_id(id) else { return .None }
     .Some(dispatch_bcrypt(mut st, exp, args))
 }

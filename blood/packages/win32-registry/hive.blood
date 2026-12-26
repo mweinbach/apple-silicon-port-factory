@@ -113,6 +113,11 @@ priv fn make_dead_node(generation: u32) -> KeyNode {
     }
 }
 
+/// Baseline Windows FILETIME (2020-01-01 00:00:00 UTC in 100 ns ticks since
+/// 1601-01-01) used for deterministic non-zero `last_write_ft` timestamps in
+/// this capability-free hive (advanced monotonically on key allocation).
+priv const INITIAL_KEY_FILETIME: u64 = 132_223_104_000_000_000
+
 priv fn make_root_node(root: RootKey) -> KeyNode {
     let display = root.name()
     KeyNode {
@@ -127,7 +132,7 @@ priv fn make_root_node(root: RootKey) -> KeyNode {
         volatile: false
         children: Map.new()
         values: Map.new()
-        last_write_ft: 0
+        last_write_ft: INITIAL_KEY_FILETIME
     }
 }
 
@@ -148,6 +153,8 @@ pub enum HiveError {
     AccessDenied
     /// Both `KEY_WOW64_32KEY` and `KEY_WOW64_64KEY` were set simultaneously.
     InvalidWow64Flags
+    /// Attempted to create a non-volatile subkey beneath a volatile parent key.
+    ChildMustBeVolatile
     /// Arena exhausted its 32-bit node index space.
     OutOfMemory
 }
@@ -162,6 +169,7 @@ pub fn HiveError.win32_code(e: HiveError) -> u32 {
         .NotFound => ERROR_FILE_NOT_FOUND
         .AccessDenied => ERROR_ACCESS_DENIED
         .InvalidWow64Flags => ERROR_INVALID_PARAMETER
+        .ChildMustBeVolatile => ERROR_CHILD_MUST_BE_VOLATILE
         .OutOfMemory => ERROR_NOT_ENOUGH_MEMORY
     }
 }
@@ -217,6 +225,7 @@ pub enum KeyPersistence {
 pub struct Hive {
     priv nodes: Vec<KeyNode>
     priv free_nodes: Vec<u32>
+    priv next_write_ft: u64
 }
 
 /// Create an empty `Hive` containing only the five predefined root keys.
@@ -225,7 +234,7 @@ pub fn Hive.empty() -> Hive {
     for root in ALL_ROOT_KEYS {
         nodes.push(make_root_node(root))
     }
-    Hive { nodes: move nodes, free_nodes: Vec.new() }
+    Hive { nodes: move nodes, free_nodes: Vec.new(), next_write_ft: INITIAL_KEY_FILETIME + 1 }
 }
 
 /// Create a `Hive` seeded with strictly game-agnostic Windows baseline keys.
@@ -491,6 +500,8 @@ priv fn alloc_child_node(
     move class_name: str,
     volatile: bool,
 ) -> u32 fails { HiveError } {
+    let write_ft = hive.next_write_ft
+    hive.next_write_ft = write_ft + 1
     if hive.free_nodes.try_pop() is .Some(reused) {
         let idx = reused.to_u64()
         let prev = try {
@@ -512,7 +523,7 @@ priv fn alloc_child_node(
                 volatile
                 children: Map.new()
                 values: Map.new()
-                last_write_ft: 0
+                last_write_ft: write_ft
             })?
         } catch {
             NotFound => fail .OutOfMemory
@@ -535,7 +546,7 @@ priv fn alloc_child_node(
         volatile
         children: Map.new()
         values: Map.new()
-        last_write_ft: 0
+        last_write_ft: write_ft
     })
     idx.to_u32()
 }
@@ -588,6 +599,13 @@ pub fn Hive.create_subkey(
         if existing is .Some(child_id) {
             cur = child_id
         } else {
+            let parent_volatile = match hive.nodes.get_view(cur.to_u64()) {
+                .Some(entry) => entry.volatile
+                .None => fail .KeyDeleted
+            }
+            if parent_volatile && !volatile {
+                fail .ChildMustBeVolatile
+            }
             let is_leaf = idx + 1 == total
             let cls = if is_leaf { class_name.clone() } else { "" }
             let child_id = alloc_child_node(mut hive, root, cur, move seg, lower.clone(), move cls, volatile)?

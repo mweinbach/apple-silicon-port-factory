@@ -1,0 +1,66 @@
+// SPDX-License-Identifier: MIT OR Apache-2.0
+/// Clean-room Wave 25 unit tests for `win32_crypt_extra`: 6-provider/4-type
+/// catalog, `NTE_BAD_FLAGS`/`NTE_BAD_UID`/`NTE_BAD_KEY` errors, ephemeral RSA
+/// keygen + sign/verify, legacy ciphers, and `CRYPT_DELETEKEYSET` isolation.
+namespace win32_crypt_extra
+
+test "w25 cryptsp catalog error codes rsa sign verify and keyset retirement" {
+    provide { port_guest_mem.GuestMemSys, win32_bcrypt.BcryptAppleFfi } {
+        let base = port_guest_mem.vm_alloc(0u64, 16_384u64, port_guest_mem.PROT_RW, false)?
+        defer { let _ = (try port_guest_mem.vm_free(base, 16_384u64)).is_ok() }
+        let st = CryptExtraState.new()
+        let p_pt = base + 0x000
+        let p_cb = base + 0x008
+        let p_hp = base + 0x010
+        let p_hk = base + 0x018
+        let p_hh = base + 0x020
+        let p_cont = base + 0x100
+        let p_sig = base + 0x200
+        let enc_c = win32_rt_base.utf8_to_utf16le_z("W25Keyset")
+        port_guest_mem.GuestMemSys.write_from(p_cont, enc_c.view_of(), enc_c.len())
+
+        // Provider/type enum counts and NTE_BAD_FLAGS.
+        assert crypt_enum_providers_a(0u32, 0u64, 1u32, p_pt, 0u64, p_cb) == WIN32_FALSE
+        assert get_last_error() == NTE_BAD_FLAGS
+        assert crypt_enum_provider_types_a(0u32, 0u64, 1u32, p_pt, 0u64, p_cb) == WIN32_FALSE
+        assert get_last_error() == NTE_BAD_FLAGS
+        assert crypt_enum_provider_types_a(3u32, 0u64, 0u32, p_pt, 0u64, p_cb) == WIN32_TRUE
+        assert crypt_enum_provider_types_a(4u32, 0u64, 0u32, p_pt, 0u64, p_cb) == WIN32_FALSE
+        assert get_last_error() == ERROR_NO_MORE_ITEMS
+
+        // Invalid handles return NTE_BAD_UID / NTE_BAD_KEY.
+        assert crypt_get_prov_param(mut st, 0xBAD0_C0DEu64, PP_NAME, 0u64, p_cb, 0u32) == WIN32_FALSE
+        assert get_last_error() == NTE_BAD_UID
+        assert crypt_get_key_param(st, 0xBAD0_C0DEu64, KP_ALGID, 0u64, p_cb, 0u32) == WIN32_FALSE
+        assert get_last_error() == NTE_BAD_KEY
+
+        // I_CryptNetEnumUrlCacheEntry param checks.
+        assert i_cryptnet_enum_url_cache_entry_args(1u32, 0u64, 0u64, 0x1000u64) == WIN32_FALSE
+        assert get_last_error() == ERROR_FILE_NOT_FOUND
+
+        // Persistent keyset RSA-1024 gen -> delete -> recreate must not retain old key.
+        assert crypt_acquire_context_w(mut st, p_hp, p_cont, 0u64, PROV_RSA_AES, CRYPT_NEWKEYSET) == WIN32_TRUE
+        let hp = port_guest_mem.GuestMemSys.rd_u64(p_hp)
+        assert crypt_gen_key(mut st, hp, AT_SIGNATURE, 1024u32 << 16u32, p_hk) == WIN32_TRUE
+        let hk = port_guest_mem.GuestMemSys.rd_u64(p_hk)
+        assert crypt_create_hash(mut st, hp, CALG_SHA_256, 0u64, 0u32, p_hh) == WIN32_TRUE
+        let hh = port_guest_mem.GuestMemSys.rd_u64(p_hh)
+        let msg: [u8; 4] = [0x74u8, 0x65u8, 0x73u8, 0x74u8]
+        port_guest_mem.GuestMemSys.write_from(base + 0x400, msg, 4u64)
+        assert crypt_hash_data(st, hh, base + 0x400, 4u32, 0u32) == WIN32_TRUE
+        port_guest_mem.GuestMemSys.wr_u32(p_cb, 256u32)
+        assert capi_sign_hash_mut(mut st, hh, AT_SIGNATURE, 0u32, p_sig, p_cb) == WIN32_TRUE
+        let slen = port_guest_mem.GuestMemSys.rd_u32(p_cb)
+        assert slen == 128u32
+        assert capi_verify_signature_mut(mut st, hh, p_sig, slen, hk, 0u32) == WIN32_TRUE
+        assert crypt_destroy_hash(mut st, hh) == WIN32_TRUE
+        assert crypt_destroy_key(mut st, hk) == WIN32_TRUE
+        assert crypt_release_context(mut st, hp, 0u32) == WIN32_TRUE
+        assert crypt_acquire_context_w(mut st, p_hp, p_cont, 0u64, PROV_RSA_AES, CRYPT_DELETEKEYSET) == WIN32_TRUE
+        assert crypt_acquire_context_w(mut st, p_hp, p_cont, 0u64, PROV_RSA_AES, CRYPT_NEWKEYSET) == WIN32_TRUE
+        let hp2 = port_guest_mem.GuestMemSys.rd_u64(p_hp)
+        assert crypt_get_user_key_mut(mut st, hp2, AT_SIGNATURE, p_hk) == WIN32_FALSE
+        assert get_last_error() == NTE_NO_KEY
+        st.destroy()
+    }
+}
