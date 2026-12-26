@@ -1,0 +1,500 @@
+// SPDX-License-Identifier: LGPL-2.1-or-later
+// Derived from crates/win32-rt/src/misc/coml2.rs and
+// crates/win32-rt/src/misc/coml2/retail.rs (Wine 12.0-rc2 dlls/ole32/storage32.c).
+// Copyright 1999 Francis Beaudet, 2006 Andrey Turkin, 2012 Jacek Caban for
+// CodeWeavers, 2012-2020 Alistair Leslie-Hughes, and the Wine project authors.
+// See THIRD_PARTY_NOTICES.md and LICENSE-LGPL-2.1.
+// Ownership-transfer lease service and unlocked re-entrant dispatcher for
+// `win32_t3_com_atl_1` (slot `0xAC`), releasing `Win32T3ComAtl1State` across
+// external `ILockBytes` callbacks (e.g. `StgCreateDocfileOnILockBytes`,
+// `StgOpenStorageOnILockBytes`, `StgIsStorageILockBytes`, and `LockBytes`-backed
+// `IStorage`/`IStream` flush and final `Release`) so wrapper `ILockBytes`
+// implementations (such as `mapi32.dll!HrIStorageFromStream`) can re-enter
+// `CreateILockBytesOnHGlobal` methods in slot `0xAC` without `BUSY re-entrant`.
+namespace win32_t3_com_atl_1
+
+/// Ownership-transfer lease over `Win32T3ComAtl1State` (mirrors `D3dxStateLease`).
+pub service Win32T3ComAtl1StateLease {
+    fn take() -> Option<Win32T3ComAtl1State>
+    fn put(move st: Win32T3ComAtl1State)
+}
+
+/// Outcome of `try_dispatch_unlocked`.
+@derive(Copy)
+pub enum Win32T3ComAtl1UnlockedResult {
+    Handled(u64)
+    StateUnavailable
+    Fallback
+}
+
+priv fn lease_heap_alloc(bytes: u64, zero: bool) -> Option<u64> needs {
+    port_guest_mem.GuestMemSys, Win32T3ComAtl1StateLease
+} {
+    let .Some(st) = Win32T3ComAtl1StateLease.take() else { return .None }
+    let ptr = state_heap_alloc(mut st, bytes, zero)
+    Win32T3ComAtl1StateLease.put(move st)
+    .Some(ptr)
+}
+
+priv fn lease_heap_free(ptr: u64) needs {
+    port_guest_mem.GuestMemSys, Win32T3ComAtl1StateLease
+} {
+    if ptr == 0u64 { return }
+    let .Some(st) = Win32T3ComAtl1StateLease.take() else { return }
+    state_heap_free(mut st, ptr)
+    Win32T3ComAtl1StateLease.put(move st)
+}
+
+priv fn invoke_fn_unlocked(fn_va: u64, args: [u64]) -> Option<u64> needs {
+    port_guest_mem.GuestMemSys, Win32T3ComAtl1Host, Win32T3ComAtl1StateLease
+} {
+    if fn_va == 0u64 { return .None }
+    let .Some(st) = Win32T3ComAtl1StateLease.take() else { return .None }
+    if is_own_band_va(st, fn_va) {
+        let res = invoke_fn(mut st, fn_va, args)
+        Win32T3ComAtl1StateLease.put(move st)
+        return res
+    }
+    Win32T3ComAtl1StateLease.put(move st)
+    Win32T3ComAtl1Host.call_guest(fn_va, args)
+}
+
+priv fn com_call_raw_unlocked(obj: u64, slot: u64, extra: [u64]) -> Option<u64> needs {
+    port_guest_mem.GuestMemSys, Win32T3ComAtl1Host, Win32T3ComAtl1StateLease
+} {
+    if obj == 0u64 || !readable(obj, 8u64) { return .None }
+    let vtbl = rd_u64(obj)
+    let .Some(need) = checked_mul64(slot + 1u64, 8u64) else { return .None }
+    if vtbl == 0u64 || !readable(vtbl, need) { return .None }
+    let fn_va = rd_u64(vtbl + slot * 8u64)
+    if fn_va == 0u64 { return .None }
+    let full: Vec<u64> = Vec.with_capacity(1u64 + extra.len())
+    full.push(obj)
+    for i in 0u64..extra.len() { full.push(extra[i]) }
+    invoke_fn_unlocked(fn_va, full.view_of())
+}
+
+priv fn com_call_hr_unlocked(obj: u64, slot: u64, extra: [u64]) -> i32 needs {
+    port_guest_mem.GuestMemSys, Win32T3ComAtl1Host, Win32T3ComAtl1StateLease
+} {
+    match com_call_raw_unlocked(obj, slot, extra) {
+        .Some(v) => low_u32(v).cast_signed()
+        .None => E_POINTER
+    }
+}
+
+priv fn com_add_ref_unlocked(obj: u64) needs {
+    port_guest_mem.GuestMemSys, Win32T3ComAtl1Host, Win32T3ComAtl1StateLease
+} {
+    if obj == 0u64 { return }
+    let _ = com_call_raw_unlocked(obj, 1u64, [])
+}
+
+priv fn com_release_unlocked(obj: u64) needs {
+    port_guest_mem.GuestMemSys, Win32T3ComAtl1Host, Win32T3ComAtl1StateLease
+} {
+    if obj == 0u64 { return }
+    let _ = com_call_raw_unlocked(obj, 2u64, [])
+}
+
+priv fn flush_bytes_to_lb_unlocked(lb_va: u64, bytes: [u8]) -> i32 needs {
+    port_guest_mem.GuestMemSys, Win32T3ComAtl1Host, Win32T3ComAtl1StateLease
+} {
+    if lb_va == 0u64 { return STG_E_INVALIDPOINTER }
+    if bytes.len() > std.u32.MAX.to_u64() { return STG_E_MEDIUMFULL }
+    let .Some(tmp) = lease_heap_alloc(bytes.len() + 8u64, false) else { return E_FAIL }
+    if tmp == 0u64 { return STG_E_INSUFFICIENTMEMORY }
+    wr_bytes(tmp, bytes)
+    let written_va = tmp + bytes.len()
+    wr_u32(written_va, 0u32)
+    let hr = match com_call_raw_unlocked(lb_va, 4u64, [0u64, tmp, bytes.len(), written_va]) {
+        .Some(v) => low_u32(v).cast_signed()
+        .None => E_FAIL
+    }
+    let written = rd_u32(written_va).to_u64()
+    lease_heap_free(tmp)
+    if hr < 0i32 { return hr }
+    if written != bytes.len() { return STG_E_WRITEFAULT }
+    let shr = com_call_hr_unlocked(lb_va, 6u64, [bytes.len(), 0u64, 0u64])
+    if shr < 0i32 { return shr }
+    com_call_hr_unlocked(lb_va, 5u64, [0u64, 0u64, 0u64])
+}
+
+priv fn read_all_lb_unlocked(plkbyt: u64) -> Result<Vec<u8>, i32> needs {
+    port_guest_mem.GuestMemSys, Win32T3ComAtl1Host, Win32T3ComAtl1StateLease
+} {
+    if plkbyt == 0u64 { return .Err(STG_E_INVALIDPOINTER) }
+    let .Some(stat_va) = lease_heap_alloc(80u64, true) else { return .Err(E_FAIL) }
+    if stat_va == 0u64 { return .Err(STG_E_INSUFFICIENTMEMORY) }
+    let hr = com_call_hr_unlocked(plkbyt, 9u64, [stat_va, STATFLAG_NONAME.to_u64(), 0u64])
+    let total = rd_u64(stat_va + 16u64)
+    lease_heap_free(stat_va)
+    if hr < 0i32 { return .Err(hr) }
+    if total == 0u64 { return .Ok(Vec.new()) }
+    if total > MAX_PROP_BYTES { return .Err(STG_E_INVALIDHEADER) }
+    let chunk_cap = min_u64(total, 65536u64)
+    let .Some(scratch) = lease_heap_alloc(chunk_cap + 8u64, false) else { return .Err(E_FAIL) }
+    if scratch == 0u64 { return .Err(STG_E_INSUFFICIENTMEMORY) }
+    let out: Vec<u8> = Vec.with_capacity(total)
+    let offset: u64 = 0u64
+    let read_va = scratch + chunk_cap
+    while offset < total {
+        let chunk = min_u64(total - offset, chunk_cap)
+        wr_u32(read_va, 0u32)
+        let rhr = match com_call_raw_unlocked(plkbyt, 3u64, [offset, scratch, chunk, read_va]) {
+            .Some(v) => low_u32(v).cast_signed()
+            .None => E_FAIL
+        }
+        if rhr < 0i32 {
+            lease_heap_free(scratch)
+            return .Err(rhr)
+        }
+        let got = rd_u32(read_va).to_u64()
+        if got == 0u64 { break }
+        let slice = rd_bytes(scratch, got)
+        for i in 0u64..slice.len() { out.push(slice[i]) }
+        offset += got
+    }
+    lease_heap_free(scratch)
+    .Ok(move out)
+}
+
+priv fn cfb_release_root_defer_lb(mut st: Win32T3ComAtl1State, root_id: u64) -> u64 {
+    let .Some(rec) = st.cfb_roots.remove(root_id) else { return 0u64 }
+    let rem = sat_sub_u32(rec.refs, 1u32)
+    if rem > 0u32 {
+        rec.refs = rem
+        st.cfb_roots.insert(root_id, move rec)
+        return 0u64
+    }
+    cfb_free_subtree(mut st, rec.root_node)
+    match rec.backing {
+        .LockBytes(lb) => lb
+        _ => 0u64
+    }
+}
+
+priv fn lookup_obj_root_id(st: Win32T3ComAtl1State, base: u64, kind: u8) -> Option<u64> {
+    if kind == OKIND_COML2_STORAGE {
+        return match st.stg_objs.get_view(base) {
+            .Some(sv) => .Some(sv.root_id)
+            .None => .None
+        }
+    }
+    if kind == OKIND_COML2_STREAM {
+        return match st.stg_streams.get_view(base) {
+            .Some(sv) => .Some(sv.root_id)
+            .None => .None
+        }
+    }
+    if kind == OKIND_COML2_PROPSET_STG {
+        return match st.propset_stgs.get_view(base) {
+            .Some(pv) => .Some(pv.root_id)
+            .None => .None
+        }
+    }
+    .None
+}
+
+priv fn detach_lb_for_root(mut st: Win32T3ComAtl1State, root_id: u64) -> Option<u64> {
+    let .Some(rec) = st.cfb_roots.remove(root_id) else { return .None }
+    match rec.backing {
+        .LockBytes(lb) => {
+            if lb == 0u64 {
+                st.cfb_roots.insert(root_id, move rec)
+                return .None
+            }
+            rec.backing = .Memory
+            rec.refs = sat_add_u32(rec.refs, 1u32)
+            st.cfb_roots.insert(root_id, move rec)
+            .Some(lb)
+        }
+        _ => {
+            st.cfb_roots.insert(root_id, move rec)
+            .None
+        }
+    }
+}
+
+priv fn restore_lb_and_snapshot(
+    mut st: Win32T3ComAtl1State,
+    root_id: u64,
+    lb_va: u64,
+    snapshot: bool,
+) -> Option<Vec<u8>> {
+    let .Some(rec) = st.cfb_roots.remove(root_id) else { return .None }
+    let rnode = rec.root_node
+    rec.backing = .LockBytes(lb_va)
+    st.cfb_roots.insert(root_id, move rec)
+    if snapshot { .Some(serialize_cfb(st, rnode)) } else { .None }
+}
+
+priv fn release_obj_unlocked(base: u64) needs {
+    port_guest_mem.GuestMemSys, Win32T3ComAtl1Host, Win32T3ComAtl1StateLease
+} {
+    let .Some(st) = Win32T3ComAtl1StateLease.take() else { return }
+    let deferred_lb: u64 = 0u64
+    let held_rid: Option<u64> = .None
+    if st.objs.lookup(base) is .Some(hdr) {
+        if hdr.refs == 1u32 {
+            if lookup_obj_root_id(st, base, hdr.kind) is .Some(rid) {
+                if detach_lb_for_root(mut st, rid) is .Some(lb) {
+                    deferred_lb = lb
+                    held_rid = .Some(rid)
+                }
+            }
+        }
+    }
+    let _ = release_obj_by_base(mut st, base)
+    let drop_lb: u64 = 0u64
+    if held_rid is .Some(rid) {
+        let _ = restore_lb_and_snapshot(mut st, rid, deferred_lb, false)
+        drop_lb = cfb_release_root_defer_lb(mut st, rid)
+    }
+    Win32T3ComAtl1StateLease.put(move st)
+    if drop_lb != 0u64 { com_release_unlocked(drop_lb) }
+}
+
+priv fn stg_create_docfile_on_lb_unlocked(a: Win64Args) -> Win32T3ComAtl1UnlockedResult needs {
+    port_guest_mem.GuestMemSys, Win32T3ComAtl1Host, Win32T3ComAtl1StateLease
+} {
+    let plkbyt = a.rcx
+    let mode = a.u32(1u64)
+    let reserved = a.u32(2u64)
+    let ppstg = a.r9
+    if ppstg == 0u64 || plkbyt == 0u64 { return .Handled(i32_to_rax(STG_E_INVALIDPOINTER)) }
+    write_null_out(ppstg)
+    if reserved != 0u32 { return .Handled(i32_to_rax(STG_E_INVALIDPARAMETER)) }
+    let .Some(st0) = Win32T3ComAtl1StateLease.take() else { return .StateUnavailable }
+    let destroyed = st0.destroyed
+    Win32T3ComAtl1StateLease.put(move st0)
+    if destroyed { return .Fallback }
+    com_add_ref_unlocked(plkbyt)
+    let .Some(st) = Win32T3ComAtl1StateLease.take() else { return .StateUnavailable }
+    let rnode = cfb_new_node(mut st)
+    let obj = new_root_storage(mut st, rnode, .Memory, "", mode)
+    if obj == 0u64 {
+        Win32T3ComAtl1StateLease.put(move st)
+        com_release_unlocked(plkbyt)
+        return .Handled(i32_to_rax(E_OUTOFMEMORY))
+    }
+    if lookup_obj_root_id(st, obj, OKIND_COML2_STORAGE) is .Some(rid) {
+        let _ = restore_lb_and_snapshot(mut st, rid, plkbyt, false)
+    }
+    let bytes = serialize_cfb(st, rnode)
+    Win32T3ComAtl1StateLease.put(move st)
+    let hr = flush_bytes_to_lb_unlocked(plkbyt, bytes.view_of())
+    if hr < 0i32 {
+        release_obj_unlocked(obj)
+        return .Handled(i32_to_rax(hr))
+    }
+    wr_u64(ppstg, obj)
+    .Handled(i32_to_rax(S_OK))
+}
+
+priv fn stg_open_storage_on_lb_unlocked(
+    plkbyt: u64,
+    grf_mode: u32,
+    reserved: u32,
+    ppstg_open: u64,
+) -> Win32T3ComAtl1UnlockedResult needs {
+    port_guest_mem.GuestMemSys, Win32T3ComAtl1Host, Win32T3ComAtl1StateLease
+} {
+    if ppstg_open == 0u64 || plkbyt == 0u64 { return .Handled(i32_to_rax(STG_E_INVALIDPOINTER)) }
+    write_null_out(ppstg_open)
+    if reserved != 0u32 { return .Handled(i32_to_rax(STG_E_INVALIDPARAMETER)) }
+    let .Some(st0) = Win32T3ComAtl1StateLease.take() else { return .StateUnavailable }
+    let destroyed = st0.destroyed
+    Win32T3ComAtl1StateLease.put(move st0)
+    if destroyed { return .Fallback }
+    let data = match read_all_lb_unlocked(plkbyt) {
+        .Ok(b) => move b
+        .Err(hr) => return .Handled(i32_to_rax(hr))
+    }
+    let .Some(st) = Win32T3ComAtl1StateLease.take() else { return .StateUnavailable }
+    let rnode = match parse_cfb(mut st, data.view_of()) {
+        .Ok(n) => n
+        .Err(hr) => {
+            Win32T3ComAtl1StateLease.put(move st)
+            return .Handled(i32_to_rax(hr))
+        }
+    }
+    let obj = new_root_storage(mut st, rnode, .Memory, "", grf_mode)
+    if obj == 0u64 {
+        Win32T3ComAtl1StateLease.put(move st)
+        return .Handled(i32_to_rax(E_OUTOFMEMORY))
+    }
+    if lookup_obj_root_id(st, obj, OKIND_COML2_STORAGE) is .Some(rid) {
+        let _ = restore_lb_and_snapshot(mut st, rid, plkbyt, false)
+    }
+    Win32T3ComAtl1StateLease.put(move st)
+    com_add_ref_unlocked(plkbyt)
+    wr_u64(ppstg_open, obj)
+    .Handled(i32_to_rax(S_OK))
+}
+
+priv fn stg_is_storage_lb_unlocked(plkbyt: u64) -> Win32T3ComAtl1UnlockedResult needs {
+    port_guest_mem.GuestMemSys, Win32T3ComAtl1Host, Win32T3ComAtl1StateLease
+} {
+    if plkbyt == 0u64 { return .Handled(i32_to_rax(STG_E_INVALIDPOINTER)) }
+    let .Some(st0) = Win32T3ComAtl1StateLease.take() else { return .StateUnavailable }
+    let destroyed = st0.destroyed
+    Win32T3ComAtl1StateLease.put(move st0)
+    if destroyed { return .Fallback }
+    let .Some(tmp) = lease_heap_alloc(16u64, true) else { return .StateUnavailable }
+    if tmp == 0u64 { return .Handled(i32_to_rax(S_FALSE)) }
+    let _ = com_call_raw_unlocked(plkbyt, 3u64, [0u64, tmp, 8u64, tmp + 8u64])
+    let got = rd_u32(tmp + 8u64)
+    let sig = rd_bytes(tmp, 8u64)
+    lease_heap_free(tmp)
+    if got != 8u32 { return .Handled(i32_to_rax(S_FALSE)) }
+    for i in 0u64..8u64 {
+        if sig[i] != STORAGE_MAGIC[i] { return .Handled(i32_to_rax(S_FALSE)) }
+    }
+    .Handled(i32_to_rax(S_OK))
+}
+
+priv fn shared_release_lb_unlocked(iface_va: u64) -> Win32T3ComAtl1UnlockedResult needs {
+    port_guest_mem.GuestMemSys, Win32T3ComAtl1Host, Win32T3ComAtl1StateLease
+} {
+    let .Some(st) = Win32T3ComAtl1StateLease.take() else { return .StateUnavailable }
+    if st.destroyed {
+        Win32T3ComAtl1StateLease.put(move st)
+        return .Fallback
+    }
+    let .Some(ent) = st.iface_to_obj.lookup(iface_va) else {
+        Win32T3ComAtl1StateLease.put(move st)
+        return .Fallback
+    }
+    let .Some(hdr) = st.objs.lookup(ent.base) else {
+        Win32T3ComAtl1StateLease.put(move st)
+        return .Fallback
+    }
+    if hdr.refs > 1u32 {
+        let next = hdr.refs - 1u32
+        st.objs.insert(ent.base, ObjHeader { kind: hdr.kind, iface_count: hdr.iface_count, refs: next })
+        Win32T3ComAtl1StateLease.put(move st)
+        return .Handled(u32_to_rax(next))
+    }
+    let .Some(rid) = lookup_obj_root_id(st, ent.base, hdr.kind) else {
+        Win32T3ComAtl1StateLease.put(move st)
+        return .Fallback
+    }
+    let .Some(lb) = detach_lb_for_root(mut st, rid) else {
+        Win32T3ComAtl1StateLease.put(move st)
+        return .Fallback
+    }
+    let _ = release_obj_by_base(mut st, ent.base)
+    let _ = restore_lb_and_snapshot(mut st, rid, lb, false)
+    let drop_lb = cfb_release_root_defer_lb(mut st, rid)
+    Win32T3ComAtl1StateLease.put(move st)
+    if drop_lb != 0u64 { com_release_unlocked(drop_lb) }
+    .Handled(0u64)
+}
+
+priv fn run_lb_flushing_slot(mut st: Win32T3ComAtl1State, slot: u32, a: Win64Args) -> i32 needs {
+    port_guest_mem.GuestMemSys, Win32T3ComAtl1Host
+} {
+    match slot {
+        COM_STM_WRITE => coml2_stm_write(mut st, a)
+        COM_STM_SET_SIZE => coml2_stm_set_size(mut st, a)
+        COM_STM_COMMIT => coml2_stm_commit(mut st, a)
+        COM_STG_CREATE_STM => coml2_stg_create_stm(mut st, a)
+        COM_STG_CREATE_STG => coml2_stg_create_stg(mut st, a)
+        COM_STG_COMMIT => coml2_stg_commit(mut st, a)
+        COM_STG_DESTROY_ELEM => coml2_stg_destroy_elem(mut st, a)
+        COM_STG_RENAME_ELEM => coml2_stg_rename_elem(mut st, a)
+        COM_STG_SET_TIMES => coml2_stg_set_times(mut st, a)
+        COM_STG_SET_CLASS => coml2_stg_set_class(mut st, a)
+        COM_STG_SET_STATE_BITS => coml2_stg_set_state_bits(mut st, a)
+        _ => E_FAIL
+    }
+}
+
+priv fn dispatch_lb_flush_slot_unlocked(
+    slot: u32,
+    kind: u8,
+    a: Win64Args,
+) -> Win32T3ComAtl1UnlockedResult needs {
+    port_guest_mem.GuestMemSys, Win32T3ComAtl1Host, Win32T3ComAtl1StateLease
+} {
+    let .Some(st) = Win32T3ComAtl1StateLease.take() else { return .StateUnavailable }
+    if st.destroyed {
+        Win32T3ComAtl1StateLease.put(move st)
+        return .Fallback
+    }
+    let base = resolve_obj_base(st, a.rcx, kind)
+    if base == 0u64 {
+        Win32T3ComAtl1StateLease.put(move st)
+        return .Fallback
+    }
+    let .Some(rid) = lookup_obj_root_id(st, base, kind) else {
+        Win32T3ComAtl1StateLease.put(move st)
+        return .Fallback
+    }
+    let .Some(lb) = detach_lb_for_root(mut st, rid) else {
+        Win32T3ComAtl1StateLease.put(move st)
+        return .Fallback
+    }
+    let hr = run_lb_flushing_slot(mut st, slot, a)
+    let snap = restore_lb_and_snapshot(mut st, rid, lb, hr >= 0i32)
+    let drop_lb: u64 = if hr < 0i32 { cfb_release_root_defer_lb(mut st, rid) } else { 0u64 }
+    Win32T3ComAtl1StateLease.put(move st)
+    if drop_lb != 0u64 { com_release_unlocked(drop_lb) }
+    if hr < 0i32 { return .Handled(i32_to_rax(hr)) }
+    let fhr = match snap {
+        .Some(bytes) => flush_bytes_to_lb_unlocked(lb, bytes.view_of())
+        .None => S_OK
+    }
+    if fhr < 0i32 {
+        if slot == COM_STG_CREATE_STM || slot == COM_STG_CREATE_STG {
+            let pp = a.arg(5u64)
+            if pp != 0u64 {
+                let created = rd_u64(pp)
+                write_null_out(pp)
+                if created != 0u64 { release_obj_unlocked(created) }
+            }
+        } else if slot == COM_STM_WRITE && a.r9 != 0u64 {
+            wr_u32(a.r9, 0u32)
+        }
+    }
+    let .Some(st2) = Win32T3ComAtl1StateLease.take() else { return .StateUnavailable }
+    let final_drop = cfb_release_root_defer_lb(mut st2, rid)
+    Win32T3ComAtl1StateLease.put(move st2)
+    if final_drop != 0u64 { com_release_unlocked(final_drop) }
+    .Handled(i32_to_rax(if fhr < 0i32 { fhr } else { hr }))
+}
+
+/// Dispatch `ILockBytes`-callback-invoking `win32_t3_com_atl_1` tokens using
+/// `Win32T3ComAtl1StateLease` so wrapper `ILockBytes` objects can re-enter slot
+/// `0xAC` (`HGlobalLockBytes`) without tripping `BUSY re-entrant`.
+pub fn try_dispatch_unlocked(
+    va: u64,
+    a: Win64Args,
+) -> Win32T3ComAtl1UnlockedResult needs {
+    port_guest_mem.GuestMemSys, Win32T3ComAtl1Host, Win32T3ComAtl1StateLease
+} {
+    if export_id_from_va(DISPATCH_BASE, DISPATCH_STRIDE, va) is .Some(id) {
+        return match id {
+            184u32 => stg_create_docfile_on_lb_unlocked(a)
+            189u32 => stg_is_storage_lb_unlocked(a.rcx)
+            193u32 => stg_open_storage_on_lb_unlocked(a.rcx, a.u32(2u64), a.u32(4u64), a.arg(5u64))
+            _ => .Fallback
+        }
+    }
+    if com_slot_from_va(DISPATCH_BASE, DISPATCH_STRIDE, va) is .Some(slot) {
+        return match slot {
+            COM_RELEASE => shared_release_lb_unlocked(a.rcx)
+            COM_STM_WRITE | COM_STM_SET_SIZE | COM_STM_COMMIT => {
+                dispatch_lb_flush_slot_unlocked(slot, OKIND_COML2_STREAM, a)
+            }
+            COM_STG_CREATE_STM | COM_STG_CREATE_STG | COM_STG_COMMIT
+            | COM_STG_DESTROY_ELEM | COM_STG_RENAME_ELEM | COM_STG_SET_TIMES
+            | COM_STG_SET_CLASS | COM_STG_SET_STATE_BITS => {
+                dispatch_lb_flush_slot_unlocked(slot, OKIND_COML2_STORAGE, a)
+            }
+            _ => .Fallback
+        }
+    }
+    .Fallback
+}

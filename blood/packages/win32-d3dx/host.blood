@@ -211,10 +211,94 @@ priv layer D3dxIncludeAdapter(
     }
 }
 
+priv fn try_dispatch_tex_unlocked(
+    name: str,
+    a: Win64Args,
+) -> Option<D3dxUnlockedResult> needs { port_guest_mem.GuestMemSys, std.sys.Fs, D3dxHost, D3dxStateLease } {
+    match name {
+        "D3DXValidPatchMesh" => .Some(d3dx_valid_patch_mesh_unlocked(a.rcx, a.rdx, a.r8, a.r9))
+        "D3DXConvertMeshSubsetToStrips" => .Some(d3dx9_convert_subset_to_strips_unlocked(a.rcx, low_u32(a.rdx), low_u32(a.r8), a.r9, a.try_arg(4u64) ?? 0u64, a.try_arg(5u64) ?? 0u64, a.try_arg(6u64) ?? 0u64, false))
+        "D3DXConvertMeshSubsetToSingleStrip" => .Some(d3dx9_convert_subset_to_strips_unlocked(a.rcx, low_u32(a.rdx), low_u32(a.r8), a.r9, a.try_arg(4u64) ?? 0u64, 0u64, 0u64, true))
+        "D3DXSHProjectCubeMap" => .Some(.Handled(DispatchResult.ok_hr(d3dx9_sh_project_cubemap_unlocked(a))))
+        "D3DX10SHProjectCubeMap" => .Some(.Handled(DispatchResult.ok_hr(dxgi_sh_project_cubemap_unlocked(false, 0u64, low_u32(a.rcx), a.rdx, a.r8, a.r9, a.try_arg(4u64) ?? 0u64))))
+        "D3DX11SHProjectCubeMap" => .Some(.Handled(DispatchResult.ok_hr(dxgi_sh_project_cubemap_unlocked(true, a.rcx, low_u32(a.rdx), a.r8, a.r9, a.try_arg(4u64) ?? 0u64, a.try_arg(5u64) ?? 0u64))))
+        "D3DXComputeNormalMap" => .Some(.Handled(DispatchResult.ok_hr(d3dx9_compute_normal_map_unlocked(a))))
+        "D3DX10ComputeNormalMap" => .Some(.Handled(DispatchResult.ok_hr(dxgi_compute_normal_map_unlocked(false, 0u64, a.rcx, low_u32(a.rdx), low_u32(a.r8), std.f32.from_bits(low_u32(a.xmm3)).to_f64(), a.try_arg(4u64) ?? 0u64))))
+        "D3DX11ComputeNormalMap" => .Some(.Handled(DispatchResult.ok_hr(dxgi_compute_normal_map_unlocked(true, a.rcx, a.rdx, low_u32(a.r8), low_u32(a.r9), std.f32.from_bits(low_u32(a.try_arg(4u64) ?? 0u64)).to_f64(), a.try_arg(5u64) ?? 0u64))))
+        "D3DXGetDriverLevel" => .Some(.Handled(DispatchResult.ok_u64(d3dx9_get_driver_level_unlocked(a.rcx))))
+        "D3DXCheckTextureRequirements" => .Some(.Handled(DispatchResult.ok_hr(d3dx9_check_tex_req_unlocked(a))))
+        "D3DXCheckCubeTextureRequirements" => .Some(.Handled(DispatchResult.ok_hr(d3dx9_check_cube_req_unlocked(a))))
+        "D3DXCheckVolumeTextureRequirements" => .Some(.Handled(DispatchResult.ok_hr(d3dx9_check_vol_req_unlocked(a))))
+        "D3DXCreateTexture" => .Some(.Handled(DispatchResult.ok_hr(d3dx9_create_texture_unlocked(a))))
+        "D3DXCreateCubeTexture" => .Some(.Handled(DispatchResult.ok_hr(d3dx9_create_cube_tex_unlocked(a))))
+        "D3DXCreateVolumeTexture" => .Some(.Handled(DispatchResult.ok_hr(d3dx9_create_vol_tex_unlocked(a))))
+        "D3DXSaveSurfaceToFileInMemory" => .Some(d3dx9_save_surface_mem_unlocked(a))
+        "D3DXSaveSurfaceToFileA" => .Some(d3dx9_save_surface_file_unlocked(a, false))
+        "D3DXSaveSurfaceToFileW" => .Some(d3dx9_save_surface_file_unlocked(a, true))
+        "D3DXSaveTextureToFileInMemory" => .Some(d3dx9_save_texture_mem_unlocked(a))
+        "D3DXSaveVolumeToFileInMemory" => .Some(d3dx9_save_volume_mem_unlocked(a))
+        "D3DXLoadSurfaceFromMemory" => .Some(.Handled(DispatchResult.ok_hr(d3dx9_load_surf_mem_unlocked(a))))
+        "D3DXLoadSurfaceFromSurface" => .Some(.Handled(DispatchResult.ok_hr(d3dx9_load_surf_surf_unlocked(a))))
+        "D3DXLoadSurfaceFromFileInMemory" => .Some(.Handled(DispatchResult.ok_hr(d3dx9_load_surf_file_mem_unlocked(a))))
+        "D3DXLoadSurfaceFromFileA" => .Some(d3dx9_load_surf_file_unlocked(a, false))
+        "D3DXLoadSurfaceFromFileW" => .Some(d3dx9_load_surf_file_unlocked(a, true))
+        "D3DXLoadSurfaceFromResourceA" => .Some(.Handled(DispatchResult.ok_hr(d3dx9_load_surf_res_unlocked(a, false))))
+        "D3DXLoadSurfaceFromResourceW" => .Some(.Handled(DispatchResult.ok_hr(d3dx9_load_surf_res_unlocked(a, true))))
+        "D3DXLoadVolumeFromMemory" => .Some(.Handled(DispatchResult.ok_hr(d3dx9_load_vol_mem_unlocked(a))))
+        "D3DXLoadVolumeFromVolume" => .Some(.Handled(DispatchResult.ok_hr(d3dx9_load_vol_vol_unlocked(a))))
+        "D3DXLoadVolumeFromFileInMemory" => .Some(.Handled(DispatchResult.ok_hr(d3dx9_load_vol_file_mem_unlocked(a))))
+        "D3DXLoadVolumeFromFileA" => .Some(d3dx9_load_vol_file_unlocked(a, false))
+        "D3DXLoadVolumeFromFileW" => .Some(d3dx9_load_vol_file_unlocked(a, true))
+        "D3DXLoadVolumeFromResourceA" => .Some(.Handled(DispatchResult.ok_hr(d3dx9_load_vol_res_unlocked(a, false))))
+        "D3DXLoadVolumeFromResourceW" => .Some(.Handled(DispatchResult.ok_hr(d3dx9_load_vol_res_unlocked(a, true))))
+        "D3DXFilterTexture" => .Some(.Handled(DispatchResult.ok_hr(d3dx9_filter_texture_unlocked(a))))
+        "D3DX10FilterTexture" => .Some(.Handled(DispatchResult.ok_hr(dxgi_filter_texture_unlocked(false, 0u64, a.rcx, low_u32(a.rdx), low_u32(a.r8)))))
+        "D3DX11FilterTexture" => .Some(.Handled(DispatchResult.ok_hr(dxgi_filter_texture_unlocked(true, a.rcx, a.rdx, low_u32(a.r8), low_u32(a.r9)))))
+        "D3DX10LoadTextureFromTexture" => .Some(.Handled(DispatchResult.ok_hr(d3dx10_load_tex_from_tex_unlocked(a))))
+        "D3DX10SaveTextureToMemory" => .Some(dxgi_save_tex_mem_unlocked(false, 0u64, a.rcx, low_u32(a.rdx), a.r8, low_u32(a.r9)))
+        "D3DX11SaveTextureToMemory" => .Some(dxgi_save_tex_mem_unlocked(true, a.rcx, a.rdx, low_u32(a.r8), a.r9, low_u32(a.try_arg(4u64) ?? 0u64)))
+        "D3DX10CreateTextureFromMemory" => .Some(dxgi_create_from_mem_unlocked(a, false, false))
+        "D3DX10CreateShaderResourceViewFromMemory" => .Some(dxgi_create_from_mem_unlocked(a, false, true))
+        "D3DX11CreateTextureFromMemory" => .Some(dxgi_create_from_mem_unlocked(a, true, false))
+        "D3DX11CreateShaderResourceViewFromMemory" => .Some(dxgi_create_from_mem_unlocked(a, true, true))
+        "D3DX10CreateTextureFromFileA" => .Some(dxgi_create_from_file_unlocked(a, false, false, false))
+        "D3DX10CreateTextureFromFileW" => .Some(dxgi_create_from_file_unlocked(a, false, false, true))
+        "D3DX10CreateShaderResourceViewFromFileA" => .Some(dxgi_create_from_file_unlocked(a, false, true, false))
+        "D3DX10CreateShaderResourceViewFromFileW" => .Some(dxgi_create_from_file_unlocked(a, false, true, true))
+        "D3DX11CreateTextureFromFileA" => .Some(dxgi_create_from_file_unlocked(a, true, false, false))
+        "D3DX11CreateTextureFromFileW" => .Some(dxgi_create_from_file_unlocked(a, true, false, true))
+        "D3DX11CreateShaderResourceViewFromFileA" => .Some(dxgi_create_from_file_unlocked(a, true, true, false))
+        "D3DX11CreateShaderResourceViewFromFileW" => .Some(dxgi_create_from_file_unlocked(a, true, true, true))
+        "D3DX10CreateTextureFromResourceA" => .Some(dxgi_create_from_res_unlocked(a, false, false, false))
+        "D3DX10CreateTextureFromResourceW" => .Some(dxgi_create_from_res_unlocked(a, false, false, true))
+        "D3DX10CreateShaderResourceViewFromResourceA" => .Some(dxgi_create_from_res_unlocked(a, false, true, false))
+        "D3DX10CreateShaderResourceViewFromResourceW" => .Some(dxgi_create_from_res_unlocked(a, false, true, true))
+        "D3DX11CreateTextureFromResourceA" => .Some(dxgi_create_from_res_unlocked(a, true, false, false))
+        "D3DX11CreateTextureFromResourceW" => .Some(dxgi_create_from_res_unlocked(a, true, false, true))
+        "D3DX11CreateShaderResourceViewFromResourceA" => .Some(dxgi_create_from_res_unlocked(a, true, true, false))
+        "D3DX11CreateShaderResourceViewFromResourceW" => .Some(dxgi_create_from_res_unlocked(a, true, true, true))
+        "D3DX10CreateThreadPump" => .Some(dxgi_create_thread_pump_unlocked(a))
+        "D3DX10CreateAsyncTextureProcessor" => .Some(dxgi_create_async_tex_proc_unlocked(a, false, false))
+        "D3DX10CreateAsyncShaderResourceViewProcessor" => .Some(dxgi_create_async_tex_proc_unlocked(a, false, true))
+        "D3DX11CreateAsyncTextureProcessor" => .Some(dxgi_create_async_tex_proc_unlocked(a, true, false))
+        "D3DX11CreateAsyncShaderResourceViewProcessor" => .Some(dxgi_create_async_tex_proc_unlocked(a, true, true))
+        "D3DXCreateLine" => .Some(d3dx9_create_line_unlocked(a.rcx, a.rdx))
+        "D3DXCreateSprite" => .Some(d3dx9_create_sprite_unlocked(a.rcx, a.rdx))
+        "D3DXCreateRenderToSurface" => .Some(d3dx9_create_render_surf_unlocked(a))
+        "D3DXCreateTextureShader" => .Some(d3dx9_create_tex_shader_unlocked(a.rcx, a.rdx))
+        "D3DXFillTextureTX" => .Some(d3dx9_fill_texture_tx_unlocked(a.rcx, a.rdx))
+        "D3DXCreateEffectCompiler" => .Some(d3dx9_create_effect_compiler_unlocked(a))
+        "D3DXCreateEffect" => .Some(d3dx9_create_effect_unlocked(a))
+        "D3DXCreateFragmentLinker" => .Some(d3dx9_create_frag_linker_unlocked(a.rcx, a.r8))
+        "D3DXCreateFragmentLinkerEx" => .Some(d3dx9_create_frag_linker_unlocked(a.rcx, a.r9))
+        _ => .None
+    }
+}
+
 priv fn try_dispatch_export_unlocked(
     name: str,
     a: Win64Args,
-) -> Option<D3dxUnlockedResult> needs { port_guest_mem.GuestMemSys, D3dxHost, D3dxStateLease } {
+) -> Option<D3dxUnlockedResult> needs { port_guest_mem.GuestMemSys, std.sys.Fs, D3dxHost, D3dxStateLease } {
     match name {
         "D3DXPreprocessShader" => {
             if a.r9 == 0u64 { return .None }
@@ -236,7 +320,7 @@ priv fn try_dispatch_export_unlocked(
         "D3DXIntersect" => .Some(d3dx_intersect_unlocked(a, false)),
         "D3DXIntersectSubset" => .Some(d3dx_intersect_unlocked(a, true)),
         "D3DXCreatePRTCompBuffer" => .Some(d3dx_create_prt_comp_buffer_unlocked(a)),
-        _ => .None
+        _ => try_dispatch_tex_unlocked(name, a)
     }
 }
 
@@ -263,6 +347,13 @@ priv fn try_dispatch_ext_com_unlocked(
         .DataProc => if slot == 0u64 {
             data_proc_process_unlocked_if_include(a.rcx, a.rdx, a.r8)
         } else { .None }
+        .FragLinker => .Some(frag_linker_dispatch_unlocked(slot, a))
+        .ThreadPump => .Some(thread_pump_dispatch_unlocked(slot, a))
+        .Line9 => .Some(line9_dispatch_unlocked(slot, a))
+        .Sprite9 => .Some(sprite9_dispatch_unlocked(slot, a))
+        .RenderSurf => .Some(render_surf_dispatch_unlocked(slot, a))
+        .Effect9 => .Some(effect9_dispatch_unlocked(slot, a))
+        .TexProc => .Some(tex_proc_dispatch_unlocked(slot, a))
         _ => .None
     }
 }
@@ -281,9 +372,18 @@ pub fn dispatch_va_unlocked(
                 return res
             }
         }
-    } else if decode_ext_com_va(base, stride, va) is .Some((kind, slot)) {
-        if try_dispatch_ext_com_unlocked(kind, slot, a) is .Some(res) {
-            return res
+    } else if base != 0u64 && stride != 0u64 && va >= base && ((va - base) % stride) == 0u64 {
+        let idx = (va - base) / stride
+        if idx >= LEGACY_EXPORT_BASE_INDEX && idx < LEGACY_EXPORT_BASE_INDEX + LEGACY_EXPORT_COUNT {
+            let lname = LEGACY_EXPORT_NAMES[idx - LEGACY_EXPORT_BASE_INDEX]
+            if try_dispatch_tex_unlocked(lname, a) is .Some(res) {
+                return res
+            }
+        }
+        if decode_ext_com_va(base, stride, va) is .Some((kind, slot)) {
+            if try_dispatch_ext_com_unlocked(kind, slot, a) is .Some(res) {
+                return res
+            }
         }
     }
     let .Some(st) = D3dxStateLease.take() else { return .StateUnavailable }

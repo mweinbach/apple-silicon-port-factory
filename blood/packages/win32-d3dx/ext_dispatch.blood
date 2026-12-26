@@ -27,7 +27,25 @@ priv const COM_ANIM_CTRL_BASE_INDEX: u64 = 0x340
 priv const ANIM_CTRL_VTABLE_SLOTS: u64 = 42
 priv const COM_PRT_COMP_BASE_INDEX: u64 = 0x370
 priv const PRT_COMP_VTABLE_SLOTS: u64 = 17
-priv const EXT_COM_DISPATCH_END_INDEX: u64 = COM_PRT_COMP_BASE_INDEX + PRT_COMP_VTABLE_SLOTS
+priv const COM_FRAG_LINKER_BASE_INDEX: u64 = 0x390
+priv const FRAG_LINKER_VTABLE_SLOTS: u64 = 4
+priv const COM_THREAD_PUMP_BASE_INDEX: u64 = 0x3A0
+priv const THREAD_PUMP_VTABLE_SLOTS: u64 = 8
+priv const COM_LINE9_BASE_INDEX: u64 = 0x3B0
+priv const LINE9_VTABLE_SLOTS: u64 = 19
+priv const COM_SPRITE9_BASE_INDEX: u64 = 0x3D0
+priv const SPRITE9_VTABLE_SLOTS: u64 = 14
+priv const COM_RENDER_SURF_BASE_INDEX: u64 = 0x3E0
+priv const RENDER_SURF_VTABLE_SLOTS: u64 = 8
+priv const COM_TEX_SHADER_BASE_INDEX: u64 = 0x3F0
+priv const TEX_SHADER_VTABLE_SLOTS: u64 = 25
+priv const COM_EFFECT_COMP_BASE_INDEX: u64 = 0x410
+priv const EFFECT_COMP_VTABLE_SLOTS: u64 = 62
+priv const COM_EFFECT9_BASE_INDEX: u64 = 0x450
+priv const EFFECT9_VTABLE_SLOTS: u64 = 82
+priv const COM_TEX_PROC_BASE_INDEX: u64 = 0x4B0
+priv const TEX_PROC_VTABLE_SLOTS: u64 = 3
+priv const EXT_COM_DISPATCH_END_INDEX: u64 = COM_TEX_PROC_BASE_INDEX + TEX_PROC_VTABLE_SLOTS
 
 priv const VTABLE_OFF_SKIN10: u64 = 0x100
 priv const VTABLE_OFF_KEYANIM: u64 = 0x1C0
@@ -40,6 +58,15 @@ priv const VTABLE_OFF_PRT_BUF: u64 = 0x420
 priv const VTABLE_OFF_SKIN9: u64 = 0x4E0
 priv const VTABLE_OFF_ANIM_CTRL: u64 = 0x5C0
 priv const VTABLE_OFF_PRT_COMP: u64 = 0x720
+priv const VTABLE_OFF_FRAG_LINKER: u64 = 0x7C0
+priv const VTABLE_OFF_THREAD_PUMP: u64 = 0x7E0
+priv const VTABLE_OFF_LINE9: u64 = 0x820
+priv const VTABLE_OFF_SPRITE9: u64 = 0x8C0
+priv const VTABLE_OFF_RENDER_SURF: u64 = 0x930
+priv const VTABLE_OFF_TEX_SHADER: u64 = 0x970
+priv const VTABLE_OFF_EFFECT_COMP: u64 = 0xA40
+priv const VTABLE_OFF_EFFECT9: u64 = 0xC30
+priv const VTABLE_OFF_TEX_PROC: u64 = 0xEC0
 
 priv const KIND_SKIN10: u64 = 3
 priv const KIND_KEYANIM: u64 = 4
@@ -52,6 +79,15 @@ priv const KIND_PRT_BUF: u64 = 10
 priv const KIND_SKIN9: u64 = 11
 priv const KIND_ANIM_CTRL: u64 = 12
 priv const KIND_PRT_COMP: u64 = 13
+priv const KIND_FRAG_LINKER: u64 = 14
+priv const KIND_THREAD_PUMP: u64 = 15
+priv const KIND_LINE9: u64 = 16
+priv const KIND_SPRITE9: u64 = 17
+priv const KIND_RENDER_SURF: u64 = 18
+priv const KIND_TEX_SHADER: u64 = 19
+priv const KIND_EFFECT_COMP: u64 = 20
+priv const KIND_EFFECT9: u64 = 21
+priv const KIND_TEX_PROC: u64 = 22
 
 @derive(Copy, Eq)
 priv enum ExtObjectRef {
@@ -66,6 +102,15 @@ priv enum ExtObjectRef {
     Skin9(u32)
     AnimCtrl(u32)
     PrtCompBuf(u32)
+    FragLinker(u32)
+    ThreadPump(u32)
+    Line9(u32)
+    Sprite9(u32)
+    RenderSurf(u32)
+    TexShader(u32)
+    EffectComp(u32)
+    Effect9(u32)
+    TexProc(u32)
 }
 
 @derive(Copy, Eq)
@@ -81,6 +126,15 @@ priv enum ExtComKind {
     Skin9
     AnimCtrl
     PrtCompBuf
+    FragLinker
+    ThreadPump
+    Line9
+    Sprite9
+    RenderSurf
+    TexShader
+    EffectComp
+    Effect9
+    TexProc
 }
 
 priv struct D3dxExtState {
@@ -95,6 +149,16 @@ priv struct D3dxExtState {
     skin9s: Vec<Option<Skin9Obj>>
     anim_ctrls: Vec<Option<AnimCtrlObj>>
     prt_comps: Vec<Option<PrtCompBufObj>>
+    frag_linkers: Vec<Option<FragLinkerObj>>
+    thread_pumps: Vec<Option<ThreadPumpObj>>
+    line9s: Vec<Option<Line9Obj>>
+    sprite9s: Vec<Option<Sprite9Obj>>
+    render_surfs: Vec<Option<RenderSurfObj>>
+    tex_shaders: Vec<Option<TexShaderObj>>
+    effect_comps: Vec<Option<EffectCompObj>>
+    effect9s: Vec<Option<Effect9Obj>>
+    tex_procs: Vec<Option<TexAsyncProcObj>>
+    effect_pool_vals: Map<str, u32>
     ext_objects: Map<u64, ExtObjectRef>
     target_name_vas: Vec<u64>
 }
@@ -112,6 +176,16 @@ priv fn ext_state_new() -> D3dxExtState {
         skin9s: Vec.new()
         anim_ctrls: Vec.new()
         prt_comps: Vec.new()
+        frag_linkers: Vec.new()
+        thread_pumps: Vec.new()
+        line9s: Vec.new()
+        sprite9s: Vec.new()
+        render_surfs: Vec.new()
+        tex_shaders: Vec.new()
+        effect_comps: Vec.new()
+        effect9s: Vec.new()
+        tex_procs: Vec.new()
+        effect_pool_vals: Map.new()
         ext_objects: Map.new()
         target_name_vas: Vec.new()
     }
@@ -129,6 +203,16 @@ priv fn ext_state_clear(mut ext: D3dxExtState) {
     ext.skin9s.clear()
     ext.anim_ctrls.clear()
     ext.prt_comps.clear()
+    ext.frag_linkers.clear()
+    ext.thread_pumps.clear()
+    ext.line9s.clear()
+    ext.sprite9s.clear()
+    ext.render_surfs.clear()
+    ext.tex_shaders.clear()
+    ext.effect_comps.clear()
+    ext.effect9s.clear()
+    ext.tex_procs.clear()
+    ext.effect_pool_vals.clear()
     ext.ext_objects.clear()
     ext.target_name_vas.clear()
 }
@@ -149,6 +233,15 @@ priv fn populate_ext_vtables(
     write_raw_vtable_entries(vtable_va + VTABLE_OFF_SKIN9, base, stride, COM_SKIN9_BASE_INDEX, SKIN9_VTABLE_SLOTS)?
     write_raw_vtable_entries(vtable_va + VTABLE_OFF_ANIM_CTRL, base, stride, COM_ANIM_CTRL_BASE_INDEX, ANIM_CTRL_VTABLE_SLOTS)?
     write_raw_vtable_entries(vtable_va + VTABLE_OFF_PRT_COMP, base, stride, COM_PRT_COMP_BASE_INDEX, PRT_COMP_VTABLE_SLOTS)?
+    write_raw_vtable_entries(vtable_va + VTABLE_OFF_FRAG_LINKER, base, stride, COM_FRAG_LINKER_BASE_INDEX, FRAG_LINKER_VTABLE_SLOTS)?
+    write_raw_vtable_entries(vtable_va + VTABLE_OFF_THREAD_PUMP, base, stride, COM_THREAD_PUMP_BASE_INDEX, THREAD_PUMP_VTABLE_SLOTS)?
+    write_raw_vtable_entries(vtable_va + VTABLE_OFF_LINE9, base, stride, COM_LINE9_BASE_INDEX, LINE9_VTABLE_SLOTS)?
+    write_raw_vtable_entries(vtable_va + VTABLE_OFF_SPRITE9, base, stride, COM_SPRITE9_BASE_INDEX, SPRITE9_VTABLE_SLOTS)?
+    write_raw_vtable_entries(vtable_va + VTABLE_OFF_RENDER_SURF, base, stride, COM_RENDER_SURF_BASE_INDEX, RENDER_SURF_VTABLE_SLOTS)?
+    write_raw_vtable_entries(vtable_va + VTABLE_OFF_TEX_SHADER, base, stride, COM_TEX_SHADER_BASE_INDEX, TEX_SHADER_VTABLE_SLOTS)?
+    write_raw_vtable_entries(vtable_va + VTABLE_OFF_EFFECT_COMP, base, stride, COM_EFFECT_COMP_BASE_INDEX, EFFECT_COMP_VTABLE_SLOTS)?
+    write_raw_vtable_entries(vtable_va + VTABLE_OFF_EFFECT9, base, stride, COM_EFFECT9_BASE_INDEX, EFFECT9_VTABLE_SLOTS)?
+    write_raw_vtable_entries(vtable_va + VTABLE_OFF_TEX_PROC, base, stride, COM_TEX_PROC_BASE_INDEX, TEX_PROC_VTABLE_SLOTS)?
 }
 
 priv fn decode_ext_com_va(base: u64, stride: u64, va: u64) -> Option<(ExtComKind, u64)> {
@@ -189,6 +282,33 @@ priv fn decode_ext_com_va(base: u64, stride: u64, va: u64) -> Option<(ExtComKind
     if idx >= COM_PRT_COMP_BASE_INDEX && idx < COM_PRT_COMP_BASE_INDEX + PRT_COMP_VTABLE_SLOTS {
         return .Some((.PrtCompBuf, idx - COM_PRT_COMP_BASE_INDEX))
     }
+    if idx >= COM_FRAG_LINKER_BASE_INDEX && idx < COM_FRAG_LINKER_BASE_INDEX + FRAG_LINKER_VTABLE_SLOTS {
+        return .Some((.FragLinker, idx - COM_FRAG_LINKER_BASE_INDEX))
+    }
+    if idx >= COM_THREAD_PUMP_BASE_INDEX && idx < COM_THREAD_PUMP_BASE_INDEX + THREAD_PUMP_VTABLE_SLOTS {
+        return .Some((.ThreadPump, idx - COM_THREAD_PUMP_BASE_INDEX))
+    }
+    if idx >= COM_LINE9_BASE_INDEX && idx < COM_LINE9_BASE_INDEX + LINE9_VTABLE_SLOTS {
+        return .Some((.Line9, idx - COM_LINE9_BASE_INDEX))
+    }
+    if idx >= COM_SPRITE9_BASE_INDEX && idx < COM_SPRITE9_BASE_INDEX + SPRITE9_VTABLE_SLOTS {
+        return .Some((.Sprite9, idx - COM_SPRITE9_BASE_INDEX))
+    }
+    if idx >= COM_RENDER_SURF_BASE_INDEX && idx < COM_RENDER_SURF_BASE_INDEX + RENDER_SURF_VTABLE_SLOTS {
+        return .Some((.RenderSurf, idx - COM_RENDER_SURF_BASE_INDEX))
+    }
+    if idx >= COM_TEX_SHADER_BASE_INDEX && idx < COM_TEX_SHADER_BASE_INDEX + TEX_SHADER_VTABLE_SLOTS {
+        return .Some((.TexShader, idx - COM_TEX_SHADER_BASE_INDEX))
+    }
+    if idx >= COM_EFFECT_COMP_BASE_INDEX && idx < COM_EFFECT_COMP_BASE_INDEX + EFFECT_COMP_VTABLE_SLOTS {
+        return .Some((.EffectComp, idx - COM_EFFECT_COMP_BASE_INDEX))
+    }
+    if idx >= COM_EFFECT9_BASE_INDEX && idx < COM_EFFECT9_BASE_INDEX + EFFECT9_VTABLE_SLOTS {
+        return .Some((.Effect9, idx - COM_EFFECT9_BASE_INDEX))
+    }
+    if idx >= COM_TEX_PROC_BASE_INDEX && idx < COM_TEX_PROC_BASE_INDEX + TEX_PROC_VTABLE_SLOTS {
+        return .Some((.TexProc, idx - COM_TEX_PROC_BASE_INDEX))
+    }
     .None
 }
 
@@ -210,6 +330,11 @@ priv fn dispatch_ext_com_kind(
         .Skin9 => dispatch_skin9_slot(mut state, slot, a)
         .AnimCtrl => dispatch_anim_ctrl_slot(mut state, slot, a)
         .PrtCompBuf => dispatch_prt_comp_slot(mut state, slot, a)
+        .TexShader => dispatch_tex_shader_slot(mut state, slot, a)
+        .EffectComp => dispatch_effect_comp_slot(mut state, slot, a)
+        .FragLinker | .ThreadPump | .Line9 | .Sprite9 | .RenderSurf | .Effect9 | .TexProc => {
+            DispatchResult.ok_hr(E_NOTIMPL)
+        }
     }
 }
 

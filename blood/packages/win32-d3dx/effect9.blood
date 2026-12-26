@@ -1,0 +1,701 @@
+// SPDX-License-Identifier: MIT OR Apache-2.0
+/// Clean-room MIT/Apache-2.0 `ID3DXEffectCompiler` and `ID3DXEffect` runtime
+/// supporting FX9 (`0xFEFF_0901`) compilation, parameter get/set, shared
+/// `ID3DXEffectPool` storage, `CloneEffect`, and pass render-state application.
+namespace win32_d3dx
+
+priv const FX9_MAGIC: u32 = 0xFEFF_0901u32
+priv const FX9_TAG_LOCAL: u32 = 0x4658_394Cu32 // "FX9L"
+
+priv struct Fx9Param {
+    name: str
+    shared: bool
+    is_float: bool
+    bits: u32
+}
+
+priv struct Fx9StateAssign {
+    rs_key: u32
+    var_name: str
+    lit_val: u32
+}
+
+priv struct Fx9Pass {
+    assigns: Vec<Fx9StateAssign>
+}
+
+priv struct Fx9Program {
+    params: Vec<Fx9Param>
+    passes: Vec<Fx9Pass>
+}
+
+priv struct EffectCompObj {
+    header_va: u64
+    refcount: u32
+    prog: Fx9Program
+}
+
+priv struct Effect9Obj {
+    header_va: u64
+    dev_va: u64
+    pool_va: u64
+    refcount: u32
+    in_begin: bool
+    in_pass: bool
+    active_pass: u32
+    prog: Fx9Program
+}
+
+priv fn fx9_clone_program(p: Fx9Program) -> Fx9Program {
+    let params: Vec<Fx9Param> = Vec.with_capacity(p.params.len())
+    for i in 0u64..p.params.len() {
+        let q = p.params[i]
+        params.push(Fx9Param { name: q.name.clone(), shared: q.shared, is_float: q.is_float, bits: q.bits })
+    }
+    let passes: Vec<Fx9Pass> = Vec.with_capacity(p.passes.len())
+    for i in 0u64..p.passes.len() {
+        let ps = p.passes[i]
+        let asg: Vec<Fx9StateAssign> = Vec.with_capacity(ps.assigns.len())
+        for j in 0u64..ps.assigns.len() {
+            let a = ps.assigns[j]
+            asg.push(Fx9StateAssign { rs_key: a.rs_key, var_name: a.var_name.clone(), lit_val: a.lit_val })
+        }
+        passes.push(Fx9Pass { assigns: move asg })
+    }
+    Fx9Program { params: move params, passes: move passes }
+}
+
+priv fn fx9_ascii_lower(s: str) -> str {
+    let b = std.bytes.Bytes.with_capacity(s.len())
+    for i in 0u64..s.len() {
+        let c = s.byte(i)
+        b.push_byte(if c >= 65u8 && c <= 90u8 { c + 32u8 } else { c })
+    }
+    (try b.to_str()).ok() ?? ""
+}
+
+priv fn fx9_rs_key(name: str) -> u32 {
+    match fx9_ascii_lower(name) {
+        "zenable" => 7u32
+        "fillmode" => 8u32
+        "shademode" => 9u32
+        "zwriteenable" => 14u32
+        "alphatestenable" => 15u32
+        "srcblend" => 19u32
+        "destblend" => 20u32
+        "cullmode" => 22u32
+        "zfunc" => 23u32
+        "alpharef" => 24u32
+        "alphafunc" => 25u32
+        "alphablendenable" => 27u32
+        "fogenable" => 28u32
+        "stencilenable" => 52u32
+        "lighting" => 137u32
+        _ => 0u32
+    }
+}
+
+priv fn fx9_is_ident_ch(c: u8) -> bool {
+    (c >= 65u8 && c <= 90u8) || (c >= 97u8 && c <= 122u8) || (c >= 48u8 && c <= 57u8) || c == 95u8
+}
+
+priv fn fx9_replace_word(src: str, word: str, repl: str) -> str {
+    if word.is_empty() || src.len() < word.len() { return src.clone() }
+    let b = std.bytes.Bytes.with_capacity(src.len())
+    let i = 0u64
+    let wl = word.len()
+    while i < src.len() {
+        let ok = i + wl <= src.len()
+        if ok {
+            for k in 0u64..wl {
+                if src.byte(i + k) != word.byte(k) {
+                    ok = false
+                    break
+                }
+            }
+        }
+        let prev_ok = i == 0u64 || !fx9_is_ident_ch(src.byte(i - 1u64))
+        let next_ok = i + wl >= src.len() || !fx9_is_ident_ch(src.byte(i + wl))
+        if ok && prev_ok && next_ok {
+            b.push_str(repl)
+            i += wl
+        } else {
+            b.push_byte(src.byte(i))
+            i += 1u64
+        }
+    }
+    (try b.to_str()).ok() ?? ""
+}
+
+priv fn fx9_preprocess(src: str) -> str {
+    let macros: Vec<(str, str)> = Vec.new()
+    let body = std.bytes.Bytes.with_capacity(src.len())
+    let lines = src.lines()
+    for i in 0u64..lines.len() {
+        let t = lines[i].trim()
+        if t.starts_with("#define ") {
+            let rest = t[8u64..t.len()].trim()
+            let parts = rest.split(" ")
+            if parts.len() >= 2u64 {
+                let nm = parts[0u64].trim()
+                let val_off = parts[0u64].len()
+                let val = if val_off < rest.len() { rest[val_off..rest.len()].trim() } else { "" }
+                if !nm.is_empty() { macros.push((move nm, move val)) }
+            }
+        } else {
+            body.push_str(lines[i])
+            body.push_byte(10u8)
+        }
+    }
+    let out = (try body.to_str()).ok() ?? ""
+    for i in 0u64..macros.len() {
+        out = fx9_replace_word(out, macros[i].0, macros[i].1)
+    }
+    out
+}
+
+priv fn fx9_tokenize(src: str) -> Vec<str> {
+    let out: Vec<str> = Vec.new()
+    let i = 0u64
+    let n = src.len()
+    while i < n {
+        let c = src.byte(i)
+        if c <= 32u8 {
+            i += 1u64
+            continue
+        }
+        if c == 47u8 && i + 1u64 < n && src.byte(i + 1u64) == 47u8 {
+            while i < n && src.byte(i) != 10u8 { i += 1u64 }
+            continue
+        }
+        if fx9_is_ident_ch(c) || c == 46u8 || c == 45u8 {
+            let start = i
+            i += 1u64
+            while i < n && (fx9_is_ident_ch(src.byte(i)) || src.byte(i) == 46u8) { i += 1u64 }
+            out.push(src[start..i].clone())
+            continue
+        }
+        out.push(src[i..i + 1u64].clone())
+        i += 1u64
+    }
+    out
+}
+
+priv fn fx9_parse_num(tok: str, is_float: bool) -> u32 {
+    if is_float {
+        let v = (try std.num.parse_f64(tok)).ok() ?? 0.0
+        return std.f32.to_bits(v.to_f32())
+    }
+    if tok.starts_with("0x") || tok.starts_with("0X") {
+        let v = 0u64
+        for i in 2u64..tok.len() {
+            let c = tok.byte(i)
+            let d = if c >= 48u8 && c <= 57u8 { c - 48u8 }
+                else if c >= 97u8 && c <= 102u8 { c - 87u8 }
+                else if c >= 65u8 && c <= 70u8 { c - 55u8 }
+                else { break }
+            v = (v << 4u64) | d.to_u64()
+        }
+        return v.to_u32()
+    }
+    let iv = (try std.num.parse_i64(tok)).ok() ?? 0i64
+    iv.to_i32().cast_unsigned()
+}
+
+priv fn fx9_parse_source(src: str) -> Fx9Program {
+    let pp = fx9_preprocess(src)
+    let toks = fx9_tokenize(pp)
+    let params: Vec<Fx9Param> = Vec.new()
+    let passes: Vec<Fx9Pass> = Vec.new()
+    let i = 0u64
+    let n = toks.len()
+    while i < n {
+        let t = toks[i]
+        if t == "technique" || t == "technique10" {
+            i += 1u64
+            while i < n && toks[i] != "{" { i += 1u64 }
+            if i < n { i += 1u64 }
+            let depth = 1u32
+            while i < n && depth > 0u32 {
+                if toks[i] == "{" { depth += 1u32; i += 1u64; continue }
+                if toks[i] == "}" { depth -= 1u32; i += 1u64; continue }
+                if toks[i] == "pass" {
+                    i += 1u64
+                    while i < n && toks[i] != "{" { i += 1u64 }
+                    if i < n { i += 1u64 }
+                    let assigns: Vec<Fx9StateAssign> = Vec.new()
+                    while i < n && toks[i] != "}" {
+                        let key_nm = toks[i]
+                        i += 1u64
+                        if i < n && toks[i] == "=" {
+                            i += 1u64
+                            let vname = ""
+                            let lval = 0u32
+                            if i < n && toks[i] == "<" {
+                                i += 1u64
+                                if i < n { vname = toks[i].clone(); i += 1u64 }
+                                while i < n && toks[i] != ">" && toks[i] != ";" { i += 1u64 }
+                                if i < n && toks[i] == ">" { i += 1u64 }
+                            } else if i < n {
+                                lval = fx9_parse_num(toks[i], false)
+                                i += 1u64
+                            }
+                            let rk = fx9_rs_key(key_nm)
+                            if rk != 0u32 { assigns.push(Fx9StateAssign { rs_key: rk, var_name: move vname, lit_val: lval }) }
+                        }
+                        if i < n && toks[i] == ";" { i += 1u64 }
+                    }
+                    if i < n && toks[i] == "}" { i += 1u64 }
+                    passes.push(Fx9Pass { assigns: move assigns })
+                    continue
+                }
+                i += 1u64
+            }
+            continue
+        }
+        let shared = false
+        while i < n && (toks[i] == "shared" || toks[i] == "uniform" || toks[i] == "static" || toks[i] == "const") {
+            if toks[i] == "shared" { shared = true }
+            i += 1u64
+        }
+        if i + 1u64 < n && (toks[i] == "int" || toks[i] == "float" || toks[i] == "dword" || toks[i] == "DWORD" || toks[i] == "bool") {
+            let is_float = toks[i] == "float"
+            let nm = toks[i + 1u64].clone()
+            i += 2u64
+            let bits = 0u32
+            if i < n && toks[i] == "=" {
+                i += 1u64
+                if i < n { bits = fx9_parse_num(toks[i], is_float); i += 1u64 }
+            }
+            while i < n && toks[i] != ";" { i += 1u64 }
+            if i < n && toks[i] == ";" { i += 1u64 }
+            params.push(Fx9Param { name: move nm, shared, is_float, bits })
+            continue
+        }
+        i += 1u64
+    }
+    Fx9Program { params: move params, passes: move passes }
+}
+
+priv fn fx9_encode(prog: Fx9Program) -> Vec<u8> {
+    let b = std.bytes.Bytes.with_capacity(64u64)
+    b.push_u32_le(FX9_MAGIC)
+    b.push_u32_le(0u32)
+    b.push_u32_le(FX9_TAG_LOCAL)
+    b.push_u32_le(prog.params.len().to_u32())
+    b.push_u32_le(prog.passes.len().to_u32())
+    for i in 0u64..prog.params.len() {
+        let p = prog.params[i]
+        b.push_u32_le(p.name.len().to_u32())
+        b.push_str(p.name)
+        b.push_byte(if p.shared { 1u8 } else { 0u8 })
+        b.push_byte(if p.is_float { 1u8 } else { 0u8 })
+        b.push_u32_le(p.bits)
+    }
+    for i in 0u64..prog.passes.len() {
+        let ps = prog.passes[i]
+        b.push_u32_le(ps.assigns.len().to_u32())
+        for j in 0u64..ps.assigns.len() {
+            let a = ps.assigns[j]
+            b.push_u32_le(a.rs_key)
+            b.push_u32_le(a.var_name.len().to_u32())
+            b.push_str(a.var_name)
+            b.push_u32_le(a.lit_val)
+        }
+    }
+    while b.len() < 36u64 { b.push_byte(0u8) }
+    std.bytes.Bytes.into_vec(move b)
+}
+
+priv fn fx9_decode(bytes: [u8]) -> Option<Fx9Program> {
+    if bytes.len() < 20u64 { return .None }
+    if std.bytes.load_u32_le(bytes, 0u64) != FX9_MAGIC || std.bytes.load_u32_le(bytes, 8u64) != FX9_TAG_LOCAL {
+        return .None
+    }
+    let np = std.bytes.load_u32_le(bytes, 12u64).to_u64()
+    let nps = std.bytes.load_u32_le(bytes, 16u64).to_u64()
+    let pos = 20u64
+    let params: Vec<Fx9Param> = Vec.with_capacity(np)
+    for _ in 0u64..np {
+        if pos + 4u64 > bytes.len() { return .None }
+        let nl = std.bytes.load_u32_le(bytes, pos).to_u64()
+        pos += 4u64
+        if pos + nl + 6u64 > bytes.len() { return .None }
+        let nm = (try std.text.from_utf8_slice(bytes[pos..pos + nl])).ok() ?? ""
+        pos += nl
+        let shared = bytes[pos] != 0u8
+        let is_float = bytes[pos + 1u64] != 0u8
+        let bits = std.bytes.load_u32_le(bytes, pos + 2u64)
+        pos += 6u64
+        params.push(Fx9Param { name: move nm, shared, is_float, bits })
+    }
+    let passes: Vec<Fx9Pass> = Vec.with_capacity(nps)
+    for _ in 0u64..nps {
+        if pos + 4u64 > bytes.len() { return .None }
+        let na = std.bytes.load_u32_le(bytes, pos).to_u64()
+        pos += 4u64
+        let assigns: Vec<Fx9StateAssign> = Vec.with_capacity(na)
+        for _ in 0u64..na {
+            if pos + 8u64 > bytes.len() { return .None }
+            let rk = std.bytes.load_u32_le(bytes, pos)
+            let vl = std.bytes.load_u32_le(bytes, pos + 4u64).to_u64()
+            pos += 8u64
+            if pos + vl + 4u64 > bytes.len() { return .None }
+            let vn = (try std.text.from_utf8_slice(bytes[pos..pos + vl])).ok() ?? ""
+            pos += vl
+            let lv = std.bytes.load_u32_le(bytes, pos)
+            pos += 4u64
+            assigns.push(Fx9StateAssign { rs_key: rk, var_name: move vn, lit_val: lv })
+        }
+        passes.push(Fx9Pass { assigns: move assigns })
+    }
+    .Some(Fx9Program { params: move params, passes: move passes })
+}
+
+priv fn fx9_load_program(src_va: u64, src_len: u64) -> Option<Fx9Program> needs { port_guest_mem.GuestMemSys } {
+    let raw = guest_read_vec(src_va, src_len, MAX_SHADER_SRC_BYTES)?
+    if raw.len() >= 4u64 && std.bytes.load_u32_le(raw.view_of(), 0u64) == FX9_MAGIC {
+        return fx9_decode(raw.view_of())
+    }
+    if raw.len() > 0u64 && raw[raw.len() - 1u64] == 0u8 { let _ = (try raw.pop()).is_ok() }
+    let text = (try std.text.from_utf8(raw)).ok()?
+    .Some(fx9_parse_source(text))
+}
+
+priv fn fx9_seed_pool(mut st: D3dxState, pool_va: u64, prog: Fx9Program) {
+    if pool_va == 0u64 { return }
+    for i in 0u64..prog.params.len() {
+        let p = prog.params[i]
+        if p.shared {
+            let key = "$pool_va:${p.name}"
+            if !st.ext.effect_pool_vals.contains(key) {
+                st.ext.effect_pool_vals.insert(move key, p.bits)
+            }
+        }
+    }
+}
+
+priv fn fx9_find_param_idx(prog: Fx9Program, h_va: u64) -> Option<u64> needs { port_guest_mem.GuestMemSys } {
+    if h_va == 0u64 { return .None }
+    let nm = (try win32_rt_base.read_cstr_u8(h_va, 256u64)).ok()?
+    for i in 0u64..prog.params.len() {
+        if prog.params[i].name == nm { return .Some(i) }
+    }
+    .None
+}
+
+priv fn d3dx9_create_effect_compiler_unlocked(a: Win64Args) -> D3dxUnlockedResult needs {
+    port_guest_mem.GuestMemSys, D3dxStateLease
+} {
+    let src_va = a.rcx
+    let src_len = low_u32(a.rdx).to_u64()
+    let pp = a.try_arg(5u64) ?? 0u64
+    let pp_err = a.try_arg(6u64) ?? 0u64
+    if pp_err != 0u64 { let _ = guest_wr_u64(pp_err, 0u64) }
+    if src_va == 0u64 || src_len == 0u64 || pp == 0u64 || !is_valid_guest_span(pp, 8u64) {
+        return .Handled(DispatchResult.ok_hr(D3DERR_INVALIDCALL))
+    }
+    let .Some(prog) = fx9_load_program(src_va, src_len) else {
+        return .Handled(DispatchResult.ok_hr(E_FAIL))
+    }
+    let .Some(st) = D3dxStateLease.take() else { return .StateUnavailable }
+    let vtbl = ext_vtable_va(st, VTABLE_OFF_EFFECT_COMP)
+    let idx = st.ext.effect_comps.len().to_u32()
+    let .Some(hdr) = alloc_raw_com_header(mut st, vtbl, encode_header_tag(KIND_EFFECT_COMP, idx, 1u32)) else {
+        D3dxStateLease.put(move st)
+        return .Handled(DispatchResult.ok_hr(E_OUTOFMEMORY))
+    }
+    st.ext.effect_comps.push(.Some(EffectCompObj { header_va: hdr, refcount: 1u32, prog: move prog }))
+    st.ext.ext_objects.insert(hdr, .EffectComp(idx))
+    D3dxStateLease.put(move st)
+    let _ = guest_wr_u64(pp, hdr)
+    .Handled(DispatchResult.ok_hr(S_OK))
+}
+
+priv fn dispatch_effect_comp_slot(mut st: D3dxState, slot: u64, a: Win64Args) -> DispatchResult needs {
+    port_guest_mem.GuestMemSys
+} {
+    let this_va = a.rcx
+    let .Some(.EffectComp(idx)) = st.ext.ext_objects.lookup(this_va) else { return DispatchResult.ok_u64(0u64) }
+    let .Some(obj) = (try st.ext.effect_comps.replace(idx.to_u64(), .None)).ok() ?? .None else { return DispatchResult.ok_u64(0u64) }
+    if slot == 2u64 {
+        if obj.refcount > 1u32 {
+            obj.refcount -= 1u32
+            let rc = obj.refcount.to_u64()
+            let _ = (try st.ext.effect_comps.replace(idx.to_u64(), .Some(move obj))).is_ok()
+            return DispatchResult.ok_u64(rc)
+        }
+        let _ = st.ext.ext_objects.remove(this_va)
+        poison_and_free_header(mut st, this_va)
+        return DispatchResult.ok_u64(0u64)
+    }
+    let res = match slot {
+        0u64 => {
+            if init_req_out_ptr(a.r8) && guest_read_guid(a.rdx) == .Some(IID_IUnknown) {
+                obj.refcount += 1u32
+                let _ = guest_wr_u64(a.r8, this_va)
+                DispatchResult.ok_hr(S_OK)
+            } else { DispatchResult.ok_hr(E_NOINTERFACE) }
+        }
+        1u64 => {
+            obj.refcount += 1u32
+            DispatchResult.ok_u64(obj.refcount.to_u64())
+        }
+        59u64 => {
+            let pp = a.r8
+            let pp_err = a.r9
+            if pp_err != 0u64 { let _ = guest_wr_u64(pp_err, 0u64) }
+            if pp == 0u64 {
+                DispatchResult.ok_hr(D3DERR_INVALIDCALL)
+            } else {
+                let enc = fx9_encode(obj.prog)
+                DispatchResult.ok_hr(write_bytes_blob(mut st, enc.view_of(), false, pp))
+            }
+        }
+        _ => DispatchResult.ok_hr(E_NOTIMPL)
+    }
+    let _ = (try st.ext.effect_comps.replace(idx.to_u64(), .Some(move obj))).is_ok()
+    res
+}
+
+priv fn alloc_effect9_unlocked(dev: u64, pool: u64, move prog: Fx9Program, pp: u64) -> D3dxUnlockedResult needs {
+    port_guest_mem.GuestMemSys, D3dxHost, D3dxStateLease
+} {
+    let empty: [u64; 0] = []
+    let _ = d3dx_call_com(dev, 1u64, empty)
+    let .Some(st) = D3dxStateLease.take() else { return .StateUnavailable }
+    let vtbl = ext_vtable_va(st, VTABLE_OFF_EFFECT9)
+    let idx = st.ext.effect9s.len().to_u32()
+    let .Some(hdr) = alloc_raw_com_header(mut st, vtbl, encode_header_tag(KIND_EFFECT9, idx, 1u32)) else {
+        D3dxStateLease.put(move st)
+        let _ = d3dx_call_com(dev, 2u64, empty)
+        return .Handled(DispatchResult.ok_hr(E_OUTOFMEMORY))
+    }
+    fx9_seed_pool(mut st, pool, prog)
+    st.ext.effect9s.push(.Some(Effect9Obj {
+        header_va: hdr
+        dev_va: dev
+        pool_va: pool
+        refcount: 1u32
+        in_begin: false
+        in_pass: false
+        active_pass: 0u32
+        prog: move prog
+    }))
+    st.ext.ext_objects.insert(hdr, .Effect9(idx))
+    D3dxStateLease.put(move st)
+    if pool != 0u64 {
+        if d3dx_read_vtable_slot(pool, 1u64) is .Some(fn_va) {
+            let _ = D3dxHost.call_guest(fn_va, [pool])
+        }
+    }
+    let _ = guest_wr_u64(pp, hdr)
+    .Handled(DispatchResult.ok_hr(S_OK))
+}
+
+priv fn d3dx9_create_effect_unlocked(a: Win64Args) -> D3dxUnlockedResult needs {
+    port_guest_mem.GuestMemSys, D3dxHost, D3dxStateLease
+} {
+    let dev = a.rcx
+    let src_va = a.rdx
+    let src_len = low_u32(a.r8).to_u64()
+    let pool = a.try_arg(6u64) ?? 0u64
+    let pp = a.try_arg(7u64) ?? 0u64
+    let pp_err = a.try_arg(8u64) ?? 0u64
+    if pp_err != 0u64 { let _ = guest_wr_u64(pp_err, 0u64) }
+    if dev == 0u64 || src_va == 0u64 || src_len == 0u64 || pp == 0u64 || !is_valid_guest_span(pp, 8u64) {
+        if pp != 0u64 { let _ = guest_wr_u64(pp, 0u64) }
+        return .Handled(DispatchResult.ok_hr(D3DERR_INVALIDCALL))
+    }
+    let .Some(prog) = fx9_load_program(src_va, src_len) else {
+        let _ = guest_wr_u64(pp, 0u64)
+        return .Handled(DispatchResult.ok_hr(E_FAIL))
+    }
+    alloc_effect9_unlocked(dev, pool, move prog, pp)
+}
+
+priv fn fx9_collect_pass_states(st: D3dxState, obj: Effect9Obj, pass_idx: u64) -> Vec<(u32, u32)> {
+    let out: Vec<(u32, u32)> = Vec.new()
+    if pass_idx >= obj.prog.passes.len() { return move out }
+    let ps = obj.prog.passes[pass_idx]
+    for i in 0u64..ps.assigns.len() {
+        let asg = ps.assigns[i]
+        let val = asg.lit_val
+        if !asg.var_name.is_empty() {
+            for j in 0u64..obj.prog.params.len() {
+                let p = obj.prog.params[j]
+                if p.name == asg.var_name {
+                    val = if p.shared && obj.pool_va != 0u64 {
+                        st.ext.effect_pool_vals.lookup("${obj.pool_va}:${p.name}") ?? p.bits
+                    } else { p.bits }
+                    break
+                }
+            }
+        }
+        out.push((asg.rs_key, val))
+    }
+    move out
+}
+
+priv fn effect9_dispatch_unlocked(slot: u64, a: Win64Args) -> D3dxUnlockedResult needs {
+    port_guest_mem.GuestMemSys, D3dxHost, D3dxStateLease
+} {
+    let this_va = a.rcx
+    let .Some(st) = D3dxStateLease.take() else { return .StateUnavailable }
+    let .Some(.Effect9(idx)) = st.ext.ext_objects.lookup(this_va) else {
+        D3dxStateLease.put(move st)
+        return .Handled(DispatchResult.ok_u64(0u64))
+    }
+    let .Some(obj) = (try st.ext.effect9s.replace(idx.to_u64(), .None)).ok() ?? .None else {
+        D3dxStateLease.put(move st)
+        return .Handled(DispatchResult.ok_u64(0u64))
+    }
+    let empty: [u64; 0] = []
+    if slot == 2u64 {
+        if obj.refcount > 1u32 {
+            obj.refcount -= 1u32
+            let rc = obj.refcount.to_u64()
+            let _ = (try st.ext.effect9s.replace(idx.to_u64(), .Some(move obj))).is_ok()
+            D3dxStateLease.put(move st)
+            return .Handled(DispatchResult.ok_u64(rc))
+        }
+        let dev = obj.dev_va
+        let pool = obj.pool_va
+        let _ = st.ext.ext_objects.remove(this_va)
+        poison_and_free_header(mut st, this_va)
+        D3dxStateLease.put(move st)
+        if pool != 0u64 { let _ = d3dx_call_com(pool, 2u64, empty) }
+        let _ = d3dx_call_com(dev, 2u64, empty)
+        return .Handled(DispatchResult.ok_u64(0u64))
+    }
+    if slot == 64u64 {
+        let p_idx = low_u32(a.rdx)
+        if !obj.in_begin || p_idx.to_u64() >= obj.prog.passes.len() {
+            let _ = (try st.ext.effect9s.replace(idx.to_u64(), .Some(move obj))).is_ok()
+            D3dxStateLease.put(move st)
+            return .Handled(DispatchResult.ok_hr(D3DERR_INVALIDCALL))
+        }
+        obj.in_pass = true
+        obj.active_pass = p_idx
+        let dev = obj.dev_va
+        let states = fx9_collect_pass_states(st, obj, p_idx.to_u64())
+        let _ = (try st.ext.effect9s.replace(idx.to_u64(), .Some(move obj))).is_ok()
+        D3dxStateLease.put(move st)
+        for i in 0u64..states.len() {
+            let _ = d3dx_call_com_hr(dev, 57u64, [states[i].0.to_u64(), states[i].1.to_u64()])
+        }
+        return .Handled(DispatchResult.ok_hr(S_OK))
+    }
+    if slot == 65u64 {
+        if !obj.in_pass {
+            let _ = (try st.ext.effect9s.replace(idx.to_u64(), .Some(move obj))).is_ok()
+            D3dxStateLease.put(move st)
+            return .Handled(DispatchResult.ok_hr(S_OK))
+        }
+        let dev = obj.dev_va
+        let states = fx9_collect_pass_states(st, obj, obj.active_pass.to_u64())
+        let _ = (try st.ext.effect9s.replace(idx.to_u64(), .Some(move obj))).is_ok()
+        D3dxStateLease.put(move st)
+        for i in 0u64..states.len() {
+            let _ = d3dx_call_com_hr(dev, 57u64, [states[i].0.to_u64(), states[i].1.to_u64()])
+        }
+        return .Handled(DispatchResult.ok_hr(S_OK))
+    }
+    if slot == 76u64 {
+        let new_dev = a.rdx
+        let pp = a.r8
+        if new_dev == 0u64 || pp == 0u64 {
+            let _ = (try st.ext.effect9s.replace(idx.to_u64(), .Some(move obj))).is_ok()
+            D3dxStateLease.put(move st)
+            return .Handled(DispatchResult.ok_hr(D3DERR_INVALIDCALL))
+        }
+        let cloned = fx9_clone_program(obj.prog)
+        let pool = obj.pool_va
+        let _ = (try st.ext.effect9s.replace(idx.to_u64(), .Some(move obj))).is_ok()
+        D3dxStateLease.put(move st)
+        return alloc_effect9_unlocked(new_dev, pool, move cloned, pp)
+    }
+    let res = match slot {
+        0u64 => {
+            if init_req_out_ptr(a.r8) && guest_read_guid(a.rdx) == .Some(IID_IUnknown) {
+                obj.refcount += 1u32
+                let _ = guest_wr_u64(a.r8, this_va)
+                DispatchResult.ok_hr(S_OK)
+            } else { DispatchResult.ok_hr(E_NOINTERFACE) }
+        }
+        1u64 => {
+            obj.refcount += 1u32
+            DispatchResult.ok_u64(obj.refcount.to_u64())
+        }
+        26u64 => {
+            if fx9_find_param_idx(obj.prog, a.rdx) is .Some(pi) {
+                let bits = low_u32(a.r8)
+                obj.prog.params[pi].bits = bits
+                if obj.prog.params[pi].shared && obj.pool_va != 0u64 {
+                    st.ext.effect_pool_vals.insert("${obj.pool_va}:${obj.prog.params[pi].name}", bits)
+                }
+                DispatchResult.ok_hr(S_OK)
+            } else { DispatchResult.ok_hr(D3DERR_INVALIDCALL) }
+        }
+        30u64 => {
+            if fx9_find_param_idx(obj.prog, a.rdx) is .Some(pi) {
+                let bits = low_u32(a.xmm2)
+                obj.prog.params[pi].bits = bits
+                if obj.prog.params[pi].shared && obj.pool_va != 0u64 {
+                    st.ext.effect_pool_vals.insert("${obj.pool_va}:${obj.prog.params[pi].name}", bits)
+                }
+                DispatchResult.ok_hr(S_OK)
+            } else { DispatchResult.ok_hr(D3DERR_INVALIDCALL) }
+        }
+        31u64 => {
+            if a.r8 == 0u64 || !is_valid_guest_span(a.r8, 4u64) {
+                DispatchResult.ok_hr(D3DERR_INVALIDCALL)
+            } else if fx9_find_param_idx(obj.prog, a.rdx) is .Some(pi) {
+                let p = obj.prog.params[pi]
+                let bits = if p.shared && obj.pool_va != 0u64 {
+                    st.ext.effect_pool_vals.lookup("${obj.pool_va}:${p.name}") ?? p.bits
+                } else { p.bits }
+                port_guest_mem.GuestMemSys.wr_u32(a.r8, bits)
+                DispatchResult.ok_hr(S_OK)
+            } else { DispatchResult.ok_hr(D3DERR_INVALIDCALL) }
+        }
+        63u64 => {
+            if obj.in_begin {
+                DispatchResult.ok_hr(D3DERR_INVALIDCALL)
+            } else {
+                obj.in_begin = true
+                if a.rdx != 0u64 { let _ = d3dx_guest_write_u32_opt(a.rdx, obj.prog.passes.len().to_u32()) }
+                DispatchResult.ok_hr(S_OK)
+            }
+        }
+        66u64 => {
+            if !obj.in_pass { DispatchResult.ok_hr(D3DERR_INVALIDCALL) }
+            else { obj.in_pass = false; DispatchResult.ok_hr(S_OK) }
+        }
+        67u64 => {
+            if !obj.in_begin { DispatchResult.ok_hr(D3DERR_INVALIDCALL) }
+            else { obj.in_begin = false; obj.in_pass = false; DispatchResult.ok_hr(S_OK) }
+        }
+        78u64 => {
+            let pdata = a.r8
+            let boff = low_u32(a.r9).to_u64()
+            let blen = low_u32(a.try_arg(4u64) ?? 0u64).to_u64()
+            if pdata == 0u64 || boff + blen > 4u64 || (boff % 4u64) != 0u64 || (blen % 4u64) != 0u64 {
+                DispatchResult.ok_hr(D3DERR_INVALIDCALL)
+            } else if fx9_find_param_idx(obj.prog, a.rdx) is .Some(pi) {
+                if blen == 4u64 {
+                    let bits = port_guest_mem.GuestMemSys.rd_u32(pdata)
+                    obj.prog.params[pi].bits = bits
+                    if obj.prog.params[pi].shared && obj.pool_va != 0u64 {
+                        st.ext.effect_pool_vals.insert("${obj.pool_va}:${obj.prog.params[pi].name}", bits)
+                    }
+                }
+                DispatchResult.ok_hr(S_OK)
+            } else { DispatchResult.ok_hr(D3DERR_INVALIDCALL) }
+        }
+        _ => DispatchResult.ok_hr(E_NOTIMPL)
+    }
+    let _ = (try st.ext.effect9s.replace(idx.to_u64(), .Some(move obj))).is_ok()
+    D3dxStateLease.put(move st)
+    .Handled(res)
+}

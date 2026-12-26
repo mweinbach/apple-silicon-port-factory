@@ -1,0 +1,907 @@
+// SPDX-License-Identifier: MIT OR Apache-2.0
+/// Clean-room MIT/Apache-2.0 D3DX10/D3DX11 CPU texture filtering, texture copy,
+/// in-memory DDS/BMP/TGA encoding, texture/SRV loading from memory/file/resource,
+/// `ID3DX10ThreadPump`, and async texture/SRV data processors (`d3dx10tex.h`,
+/// `d3dx11tex.h`, `d3dx10core.h`).
+namespace win32_d3dx
+
+priv const D3D10_MAP_READ_U64: u64 = 1u64
+priv const D3D10_MAP_WRITE_U64: u64 = 2u64
+priv const D3D10_MAP_RW_U64: u64 = 3u64
+priv const D3D10_BIND_SRV: u32 = 8u32
+priv const D3D11_MISC_GEN_MIPS: u32 = 1u32
+priv const D3D_D3D10_TEX2D_SL: u64 = 73u64
+priv const D3D_D3D10_SRV_SL: u64 = 75u64
+priv const E_PENDING_HR: i32 = -0x7FFF_FFF6i32
+
+@derive(Copy)
+priv struct DxgiTex2DDesc {
+    w: u32
+    h: u32
+    mips: u32
+    arr: u32
+    fmt: u32
+    usage: u32
+    bind: u32
+    cpu: u32
+    misc: u32
+}
+
+priv fn dxgi_read_tex2d_desc(tex_va: u64, is_d3d11: bool, sc_va: u64) -> Option<DxgiTex2DDesc> needs {
+    port_guest_mem.GuestMemSys, D3dxHost
+} {
+    let slot = if is_d3d11 { D3D11_TEX2D_GET_DESC } else { D3D10_TEX2D_GET_DESC }
+    let _ = d3dx_call_com(tex_va, slot, [sc_va])?
+    .Some(DxgiTex2DDesc {
+        w: d3dx_rd_u32_unchecked(sc_va)
+        h: d3dx_rd_u32_unchecked(sc_va + 4u64)
+        mips: std.num.max(1u32, d3dx_rd_u32_unchecked(sc_va + 8u64))
+        arr: std.num.max(1u32, d3dx_rd_u32_unchecked(sc_va + 12u64))
+        fmt: d3dx_rd_u32_unchecked(sc_va + 16u64)
+        usage: d3dx_rd_u32_unchecked(sc_va + 28u64)
+        bind: d3dx_rd_u32_unchecked(sc_va + 32u64)
+        cpu: d3dx_rd_u32_unchecked(sc_va + 36u64)
+        misc: d3dx_rd_u32_unchecked(sc_va + 40u64)
+    })
+}
+
+priv fn dxgi_get_dim(res_va: u64, sc_va: u64) -> Option<u32> needs { port_guest_mem.GuestMemSys, D3dxHost } {
+    d3dx_wr_u32_unchecked(sc_va, 0u32)
+    let _ = d3dx_call_com(res_va, D3D10_TEX_GET_TYPE, [sc_va])?
+    .Some(d3dx_rd_u32_unchecked(sc_va))
+}
+
+priv fn dxgi_map(is_d3d11: bool, ctx: u64, tex: u64, sub: u64, mode: u64, map_va: u64) -> i32 needs {
+    port_guest_mem.GuestMemSys, D3dxHost
+} {
+    if is_d3d11 {
+        d3dx_call_com_hr(ctx, D3D11_CTX_MAP, [tex, sub, mode, 0u64, map_va]) ?? E_FAIL
+    } else {
+        d3dx_call_com_hr(tex, D3D10_TEX2D_MAP, [sub, mode, 0u64, map_va]) ?? E_FAIL
+    }
+}
+
+priv fn dxgi_unmap(is_d3d11: bool, ctx: u64, tex: u64, sub: u64) needs { port_guest_mem.GuestMemSys, D3dxHost } {
+    if is_d3d11 {
+        let _ = d3dx_call_com(ctx, D3D11_CTX_UNMAP, [tex, sub])
+    } else {
+        let _ = d3dx_call_com(tex, D3D10_TEX2D_UNMAP, [sub])
+    }
+}
+
+priv fn dxgi_read_sub_tight(
+    is_d3d11: bool,
+    ctx: u64,
+    tex: u64,
+    sub: u64,
+    w: u64,
+    h: u64,
+    map_va: u64,
+) -> Result<Vec<u8>, i32> needs { port_guest_mem.GuestMemSys, D3dxHost } {
+    let mhr = dxgi_map(is_d3d11, ctx, tex, sub, D3D10_MAP_READ_U64, map_va)
+    if mhr < 0i32 { return .Err(mhr) }
+    let bits = d3dx_rd_u64_unchecked(map_va)
+    let pitch = d3dx_rd_u32_unchecked(map_va + 8u64).to_u64()
+    let row_b = w * 4u64
+    let ok = pitch >= row_b && bits != 0u64 && is_valid_guest_span(bits, pitch * h)
+    let out = if ok { Vec.zeroed_u8(row_b * h) } else { Vec.new() }
+    if ok {
+        for y in 0u64..h {
+            port_guest_mem.GuestMemSys.read_into(bits + y * pitch, mut out.items.slice_mut(y * row_b, (y + 1u64) * row_b), row_b)
+        }
+    }
+    dxgi_unmap(is_d3d11, ctx, tex, sub)
+    if ok { .Ok(move out) } else { .Err(E_FAIL) }
+}
+
+priv fn dxgi_write_sub_box(
+    is_d3d11: bool,
+    ctx: u64,
+    tex: u64,
+    sub: u64,
+    mw: u64,
+    mh: u64,
+    x0: u64,
+    y0: u64,
+    bw: u64,
+    bh: u64,
+    data: [u8],
+    map_va: u64,
+) -> i32 needs { port_guest_mem.GuestMemSys, D3dxHost } {
+    let mode = if x0 == 0u64 && y0 == 0u64 && bw == mw && bh == mh { D3D10_MAP_WRITE_U64 } else { D3D10_MAP_RW_U64 }
+    let mhr = dxgi_map(is_d3d11, ctx, tex, sub, mode, map_va)
+    if mhr < 0i32 { return mhr }
+    let bits = d3dx_rd_u64_unchecked(map_va)
+    let pitch = d3dx_rd_u32_unchecked(map_va + 8u64).to_u64()
+    let row_b = bw * 4u64
+    let ok = pitch >= mw * 4u64 && bits != 0u64 && is_valid_guest_span(bits, pitch * mh)
+    if ok {
+        for y in 0u64..bh {
+            let dst_row = bits + (y0 + y) * pitch + x0 * 4u64
+            let so = y * row_b
+            port_guest_mem.GuestMemSys.write_from(dst_row, data[so..so + row_b], row_b)
+        }
+    }
+    dxgi_unmap(is_d3d11, ctx, tex, sub)
+    if ok { S_OK } else { E_FAIL }
+}
+
+priv fn d3d11_acquire_ctx(ctx_in: u64, tex: u64, sc_va: u64) -> Option<(u64, u64, bool)> needs {
+    port_guest_mem.GuestMemSys, D3dxHost
+} {
+    if ctx_in != 0u64 { return .Some((ctx_in, 0u64, false)) }
+    d3dx_wr_u64_unchecked(sc_va, 0u64)
+    d3dx_wr_u64_unchecked(sc_va + 8u64, 0u64)
+    let _ = d3dx_call_com(tex, D3D11_CHILD_GET_DEVICE, [sc_va])?
+    let dev = d3dx_rd_u64_unchecked(sc_va)
+    if dev == 0u64 { return .None }
+    let _ = d3dx_call_com(dev, D3D11_DEV_GET_IMM_CTX, [sc_va + 8u64])
+    let ctx = d3dx_rd_u64_unchecked(sc_va + 8u64)
+    if ctx == 0u64 {
+        let empty: [u64; 0] = []
+        let _ = d3dx_call_com(dev, 2u64, empty)
+        return .None
+    }
+    .Some((ctx, dev, true))
+}
+
+priv fn dxgi_filter_texture_unlocked(
+    is_d3d11: bool,
+    ctx_in: u64,
+    tex: u64,
+    src_in: u32,
+    filter: u32,
+) -> i32 needs { port_guest_mem.GuestMemSys, D3dxHost } {
+    if tex == 0u64 || !valid_d3dx_filter(filter) { return E_INVALIDARG }
+    let .Some(sc) = d3dx_scratch_alloc(256u64) else { return E_OUTOFMEMORY }
+    defer d3dx_scratch_free(sc)
+    let .Some(dim) = dxgi_get_dim(tex, sc.0) else { return E_NOTIMPL }
+    if dim != D3D_RESOURCE_DIMENSION_TEXTURE2D { return E_NOTIMPL }
+    let .Some(d) = dxgi_read_tex2d_desc(tex, is_d3d11, sc.0 + 16u64) else { return E_FAIL }
+    let src = if src_in == D3DX_DEFAULT_U32 { 0u32 } else { src_in }
+    if src >= d.mips { return E_INVALIDARG }
+    if src + 1u32 >= d.mips { return S_OK }
+    let is_staging = d.usage == DXGI_USAGE_STAGING && (d.cpu & DXGI_CPU_READ) != 0u32 && (d.cpu & DXGI_CPU_WRITE) != 0u32
+    let empty: [u64; 0] = []
+    if !is_staging {
+        if !is_d3d11 || src != 0u32 || (d.misc & D3D11_MISC_GEN_MIPS) == 0u32 || (d.bind & D3D10_BIND_SRV) == 0u32 {
+            return E_NOTIMPL
+        }
+        let ctx = ctx_in
+        let dev = 0u64
+        let owned_ctx = false
+        if ctx == 0u64 {
+            let .Some((c, dv, ow)) = d3d11_acquire_ctx(0u64, tex, sc.0 + 80u64) else { return E_FAIL }
+            ctx = c
+            dev = dv
+            owned_ctx = ow
+        } else {
+            d3dx_wr_u64_unchecked(sc.0 + 80u64, 0u64)
+            let _ = d3dx_call_com(ctx, D3D11_CHILD_GET_DEVICE, [sc.0 + 80u64])
+            dev = d3dx_rd_u64_unchecked(sc.0 + 80u64)
+        }
+        if dev == 0u64 {
+            if owned_ctx { let _ = d3dx_call_com(ctx, 2u64, empty) }
+            return E_FAIL
+        }
+        let srv_out = sc.0 + 96u64
+        d3dx_wr_u64_unchecked(srv_out, 0u64)
+        let shr = d3dx_call_com_hr(dev, D3D11_DEV_CREATE_SRV, [tex, 0u64, srv_out]) ?? E_FAIL
+        if shr >= 0i32 {
+            let srv = d3dx_rd_u64_unchecked(srv_out)
+            if srv != 0u64 {
+                let _ = d3dx_call_com(ctx, D3D11_CTX_GEN_MIPS, [srv])
+                let _ = d3dx_call_com(srv, 2u64, empty)
+            }
+        }
+        if owned_ctx { let _ = d3dx_call_com(ctx, 2u64, empty) }
+        let _ = d3dx_call_com(dev, 2u64, empty)
+        return shr
+    }
+    let ctx = 0u64
+    let dev = 0u64
+    let owned_ctx = false
+    if is_d3d11 {
+        let .Some((c, dv, ow)) = d3d11_acquire_ctx(ctx_in, tex, sc.0 + 80u64) else { return E_FAIL }
+        ctx = c
+        dev = dv
+        owned_ctx = ow
+    }
+    let map_va = sc.0 + 128u64
+    let f = if filter == D3DX_DEFAULT_U32 { D3DX_FILTER_BOX } else { filter }
+    let hr = S_OK
+    let mips = d.mips.to_u64()
+    for sl in 0u64..d.arr.to_u64() {
+        let cw = std.num.max(1u64, d.w.to_u64() >> src.to_u64())
+        let ch = std.num.max(1u64, d.h.to_u64() >> src.to_u64())
+        let cur = match dxgi_read_sub_tight(is_d3d11, ctx, tex, sl * mips + src.to_u64(), cw, ch, map_va) {
+            .Ok(v) => move v
+            .Err(e) => {
+                hr = e
+                break
+            }
+        }
+        for m in (src.to_u64() + 1u64)..mips {
+            let nw = std.num.max(1u64, d.w.to_u64() >> m)
+            let nh = std.num.max(1u64, d.h.to_u64() >> m)
+            let next = resample_rgba_3d(cur.view_of(), cw, ch, 1u64, nw, nh, 1u64, f)
+            let whr = dxgi_write_sub_box(is_d3d11, ctx, tex, sl * mips + m, nw, nh, 0u64, 0u64, nw, nh, next.view_of(), map_va)
+            if whr < 0i32 {
+                hr = whr
+                break
+            }
+            cur = move next
+            cw = nw
+            ch = nh
+        }
+        if hr < 0i32 { break }
+    }
+    if owned_ctx { let _ = d3dx_call_com(ctx, 2u64, empty) }
+    if dev != 0u64 { let _ = d3dx_call_com(dev, 2u64, empty) }
+    hr
+}
+
+// `D3D10_BOX` is `{ left, top, front, right, bottom, back }` (unlike `D3DBOX`).
+priv fn rd_d3d10_box_opt(va: u64, def_w: u32, def_h: u32, def_d: u32) -> Option<[u32; 6]> needs {
+    port_guest_mem.GuestMemSys
+} {
+    if va == 0u64 { return .Some([0u32, 0u32, def_w, def_h, 0u32, def_d]) }
+    if !is_valid_guest_span(va, 24u64) { return .None }
+    let l = port_guest_mem.GuestMemSys.rd_u32(va)
+    let t = port_guest_mem.GuestMemSys.rd_u32(va + 4u64)
+    let fr = port_guest_mem.GuestMemSys.rd_u32(va + 8u64)
+    let r = port_guest_mem.GuestMemSys.rd_u32(va + 12u64)
+    let b = port_guest_mem.GuestMemSys.rd_u32(va + 16u64)
+    let bk = port_guest_mem.GuestMemSys.rd_u32(va + 20u64)
+    if r <= l || b <= t || bk <= fr { return .None }
+    if def_w > 0u32 && (r > def_w || b > def_h || bk > def_d) { return .None }
+    .Some([l, t, r, b, fr, bk])
+}
+
+priv fn d3dx10_load_tex_from_tex_unlocked(a: Win64Args) -> i32 needs { port_guest_mem.GuestMemSys, D3dxHost } {
+    let src = a.rcx
+    let info_va = a.rdx
+    let dst = a.r8
+    if src == 0u64 || dst == 0u64 { return E_INVALIDARG }
+    let .Some(sc) = d3dx_scratch_alloc(256u64) else { return E_OUTOFMEMORY }
+    defer d3dx_scratch_free(sc)
+    let .Some(sd) = dxgi_read_tex2d_desc(src, false, sc.0) else { return E_NOTIMPL }
+    let .Some(dd) = dxgi_read_tex2d_desc(dst, false, sc.0 + 64u64) else { return E_FAIL }
+    if sd.usage != DXGI_USAGE_STAGING || dd.usage != DXGI_USAGE_STAGING
+        || (sd.cpu & DXGI_CPU_READ) == 0u32 || (dd.cpu & DXGI_CPU_WRITE) == 0u32 {
+        return D3DERR_INVALIDCALL
+    }
+    let sbox_va = 0u64
+    let dbox_va = 0u64
+    let smip = 0u32
+    let dmip = 0u32
+    let num_lvls = D3DX_DEFAULT_U32
+    let sslice = 0u32
+    let dslice = 0u32
+    let num_slices = D3DX_DEFAULT_U32
+    let filter = D3DX_DEFAULT_U32
+    let mip_filter = D3DX_DEFAULT_U32
+    if info_va != 0u64 {
+        if !is_valid_guest_span(info_va, 48u64) { return E_INVALIDARG }
+        sbox_va = port_guest_mem.GuestMemSys.rd_u64(info_va)
+        dbox_va = port_guest_mem.GuestMemSys.rd_u64(info_va + 8u64)
+        smip = port_guest_mem.GuestMemSys.rd_u32(info_va + 16u64)
+        dmip = port_guest_mem.GuestMemSys.rd_u32(info_va + 20u64)
+        num_lvls = port_guest_mem.GuestMemSys.rd_u32(info_va + 24u64)
+        sslice = port_guest_mem.GuestMemSys.rd_u32(info_va + 28u64)
+        dslice = port_guest_mem.GuestMemSys.rd_u32(info_va + 32u64)
+        num_slices = port_guest_mem.GuestMemSys.rd_u32(info_va + 36u64)
+        filter = port_guest_mem.GuestMemSys.rd_u32(info_va + 40u64)
+        mip_filter = port_guest_mem.GuestMemSys.rd_u32(info_va + 44u64)
+    }
+    if smip >= sd.mips || dmip >= dd.mips || sslice >= sd.arr || dslice >= dd.arr { return E_INVALIDARG }
+    let max_sl = std.num.min(sd.arr - sslice, dd.arr - dslice)
+    let slices = if num_slices == D3DX_DEFAULT_U32 { max_sl } else { std.num.min(num_slices, max_sl) }
+    let max_copy = std.num.min(sd.mips - smip, dd.mips - dmip)
+    let copy_m = if num_lvls == D3DX_DEFAULT_U32 { max_copy } else { std.num.min(num_lvls, max_copy) }
+    let map_va = sc.0 + 128u64
+    let f = if filter == D3DX_DEFAULT_U32 { D3DX_FILTER_BOX } else { filter }
+    let mf = if mip_filter == D3DX_DEFAULT_U32 { D3DX_FILTER_BOX } else { mip_filter }
+    for si in 0u64..slices.to_u64() {
+        let last_px: Vec<u8> = Vec.new()
+        let last_w = 0u64
+        let last_h = 0u64
+        for mi in 0u64..copy_m.to_u64() {
+            let sm = smip.to_u64() + mi
+            let dm = dmip.to_u64() + mi
+            let sw = std.num.max(1u64, sd.w.to_u64() >> sm)
+            let sh = std.num.max(1u64, sd.h.to_u64() >> sm)
+            let dw = std.num.max(1u64, dd.w.to_u64() >> dm)
+            let dh = std.num.max(1u64, dd.h.to_u64() >> dm)
+            let .Some(sbx) = rd_d3d10_box_opt(sbox_va, sw.to_u32(), sh.to_u32(), 1u32) else { return E_INVALIDARG }
+            let .Some(dbx) = rd_d3d10_box_opt(dbox_va, dw.to_u32(), dh.to_u32(), 1u32) else { return E_INVALIDARG }
+            let full = match dxgi_read_sub_tight(false, 0u64, src, (sslice.to_u64() + si) * sd.mips.to_u64() + sm, sw, sh, map_va) {
+                .Ok(v) => move v
+                .Err(e) => return e
+            }
+            let bw = (sbx[2u64] - sbx[0u64]).to_u64()
+            let bh = (sbx[3u64] - sbx[1u64]).to_u64()
+            let crop = Vec.zeroed_u8(bw * bh * 4u64)
+            for y in 0u64..bh {
+                let sy = sbx[1u64].to_u64() + y
+                let so = (sy * sw + sbx[0u64].to_u64()) * 4u64
+                let doff = y * bw * 4u64
+                for k in 0u64..(bw * 4u64) { crop[doff + k] = full[so + k] }
+            }
+            let dbw = (dbx[2u64] - dbx[0u64]).to_u64()
+            let dbh = (dbx[3u64] - dbx[1u64]).to_u64()
+            let out = resample_rgba_3d(crop.view_of(), bw, bh, 1u64, dbw, dbh, 1u64, f)
+            let whr = dxgi_write_sub_box(false, 0u64, dst, (dslice.to_u64() + si) * dd.mips.to_u64() + dm, dw, dh, dbx[0u64].to_u64(), dbx[1u64].to_u64(), dbw, dbh, out.view_of(), map_va)
+            if whr < 0i32 { return whr }
+            last_px = move out
+            last_w = dbw
+            last_h = dbh
+        }
+        if num_lvls == D3DX_DEFAULT_U32 && sbox_va == 0u64 && dbox_va == 0u64 && copy_m > 0u32 {
+            let start = dmip.to_u64() + copy_m.to_u64()
+            for dm in start..dd.mips.to_u64() {
+                let nw = std.num.max(1u64, dd.w.to_u64() >> dm)
+                let nh = std.num.max(1u64, dd.h.to_u64() >> dm)
+                let next = resample_rgba_3d(last_px.view_of(), last_w, last_h, 1u64, nw, nh, 1u64, mf)
+                let whr = dxgi_write_sub_box(false, 0u64, dst, (dslice.to_u64() + si) * dd.mips.to_u64() + dm, nw, nh, 0u64, 0u64, nw, nh, next.view_of(), map_va)
+                if whr < 0i32 { return whr }
+                last_px = move next
+                last_w = nw
+                last_h = nh
+            }
+        }
+    }
+    S_OK
+}
+
+priv fn swap_rb_copy(src: [u8]) -> Vec<u8> {
+    let out = Vec.zeroed_u8(src.len())
+    let n = src.len() / 4u64
+    for i in 0u64..n {
+        let o = i * 4u64
+        out[o] = src[o + 2u64]
+        out[o + 1u64] = src[o + 1u64]
+        out[o + 2u64] = src[o]
+        out[o + 3u64] = src[o + 3u64]
+    }
+    move out
+}
+
+priv fn dxgi_save_tex_mem_unlocked(
+    is_d3d11: bool,
+    ctx_in: u64,
+    tex: u64,
+    fmt: u32,
+    pp_buf: u64,
+    flags: u32,
+) -> D3dxUnlockedResult needs { port_guest_mem.GuestMemSys, D3dxHost, D3dxStateLease } {
+    if flags != 0u32 { return .Handled(DispatchResult.ok_hr(E_NOTIMPL)) }
+    if tex == 0u64 || pp_buf == 0u64 || (is_d3d11 && ctx_in == 0u64) {
+        if pp_buf != 0u64 { let _ = guest_wr_u64(pp_buf, 0u64) }
+        return .Handled(DispatchResult.ok_hr(E_INVALIDARG))
+    }
+    let _ = guest_wr_u64(pp_buf, 0u64)
+    let .Some(sc) = d3dx_scratch_alloc(256u64) else { return .Handled(DispatchResult.ok_hr(E_OUTOFMEMORY)) }
+    defer d3dx_scratch_free(sc)
+    let .Some(d) = dxgi_read_tex2d_desc(tex, is_d3d11, sc.0) else {
+        return .Handled(DispatchResult.ok_hr(E_NOTIMPL))
+    }
+    let map_va = sc.0 + 64u64
+    if fmt == D3DXIFF_DDS {
+        let payload = std.bytes.Bytes.new()
+        let mips = d.mips.to_u64()
+        for sl in 0u64..d.arr.to_u64() {
+            for m in 0u64..mips {
+                let mw = std.num.max(1u64, d.w.to_u64() >> m)
+                let mh = std.num.max(1u64, d.h.to_u64() >> m)
+                match dxgi_read_sub_tight(is_d3d11, ctx_in, tex, sl * mips + m, mw, mh, map_va) {
+                    .Ok(v) => payload.push_bytes(v.view_of())
+                    .Err(e) => return .Handled(DispatchResult.ok_hr(e))
+                }
+            }
+        }
+        let raw = std.bytes.Bytes.into_vec(move payload)
+        let enc = encode_dds_dx10(d.w, d.h, 1u32, d.mips, d.arr, d.fmt, D3D_RESOURCE_DIMENSION_TEXTURE2D, d.misc, d.w * 4u32, raw.view_of())
+        return d3dx_put_buffer_unlocked(enc.view_of(), pp_buf)
+    }
+    let top = match dxgi_read_sub_tight(is_d3d11, ctx_in, tex, 0u64, d.w.to_u64(), d.h.to_u64(), map_va) {
+        .Ok(v) => move v
+        .Err(e) => return .Handled(DispatchResult.ok_hr(e))
+    }
+    let bgra = if d.fmt == DXGI_FORMAT_B8G8R8A8_UNORM || d.fmt == DXGI_FORMAT_B8G8R8X8_UNORM {
+        move top
+    } else {
+        swap_rb_copy(top.view_of())
+    }
+    let enc = if fmt == D3DXIFF_BMP {
+        encode_bmp_bgra32(d.w, d.h, bgra.view_of())
+    } else if fmt == D3DXIFF_TGA {
+        encode_tga_bgra32(d.w, d.h, bgra.view_of())
+    } else {
+        return .Handled(DispatchResult.ok_hr(E_NOTIMPL))
+    }
+    d3dx_put_buffer_unlocked(enc.view_of(), pp_buf)
+}
+
+// ---------------------------------------------------------------------------
+// `ID3DX10ThreadPump`, async texture processors, and `Create{Texture,SRV}From*`
+// ---------------------------------------------------------------------------
+
+priv struct ThreadPumpWorkItem {
+    dev_va: u64
+    is_d3d11: bool
+    is_srv: bool
+    req_mips: u32
+    mip_filter: u32
+    info_va: u64
+    pp_out: u64
+    p_hr: u64
+    img: DecodedImage
+}
+
+priv struct ThreadPumpObj {
+    header_va: u64
+    refcount: u32
+    items: Vec<ThreadPumpWorkItem>
+}
+
+priv struct TexAsyncProcObj {
+    header_va: u64
+    dev_va: u64
+    is_d3d11: bool
+    is_srv: bool
+    req_mips: u32
+    mip_filter: u32
+    info_va: u64
+    decoded: Option<DecodedImage>
+}
+
+priv fn dxgi_parse_load_info(va: u64) -> (u32, u32, u64) needs { port_guest_mem.GuestMemSys } {
+    if va == 0u64 || !is_valid_guest_span(va, 56u64) { return (D3DX_DEFAULT_U32, D3DX_DEFAULT_U32, 0u64) }
+    let lvls = port_guest_mem.GuestMemSys.rd_u32(va + 16u64)
+    let mf = port_guest_mem.GuestMemSys.rd_u32(va + 44u64)
+    let info = port_guest_mem.GuestMemSys.rd_u64(va + 48u64)
+    (lvls, mf, info)
+}
+
+priv fn dxgi_upload_decoded(
+    dev: u64,
+    is_d3d11: bool,
+    is_srv: bool,
+    img: DecodedImage,
+    req_mips: u32,
+    mip_filter: u32,
+    info_va: u64,
+    pp_out: u64,
+    p_hr: u64,
+) -> i32 needs { port_guest_mem.GuestMemSys, D3dxHost } {
+    let w = img.width
+    let h = img.height
+    let cap = max_mip_count(w, h, 1u32)
+    let mips = if req_mips == 0u32 || req_mips == D3DX_DEFAULT_U32 || req_mips > cap { cap } else { req_mips }
+    let mf = if mip_filter == D3DX_DEFAULT_U32 { D3DX_FILTER_BOX } else { mip_filter }
+    let mip_bufs: Vec<Vec<u8>> = Vec.with_capacity(mips.to_u64())
+    let cur = swap_rb_copy(img.bgra.view_of())
+    let cw = w.to_u64()
+    let ch = h.to_u64()
+    let total_data = cur.len()
+    mip_bufs.push(move cur)
+    for m in 1u64..mips.to_u64() {
+        let nw = std.num.max(1u64, w.to_u64() >> m)
+        let nh = std.num.max(1u64, h.to_u64() >> m)
+        let next = resample_rgba_3d(mip_bufs[m - 1u64].view_of(), cw, ch, 1u64, nw, nh, 1u64, mf)
+        total_data += next.len()
+        mip_bufs.push(move next)
+        cw = nw
+        ch = nh
+    }
+    let hdr_bytes = 64u64 + mips.to_u64() * 16u64 + 32u64
+    let .Some(sc) = d3dx_scratch_alloc(hdr_bytes + total_data) else {
+        if p_hr != 0u64 { let _ = d3dx_guest_write_u32_opt(p_hr, E_OUTOFMEMORY.cast_unsigned()) }
+        return E_OUTOFMEMORY
+    }
+    defer d3dx_scratch_free(sc)
+    let desc_va = sc.0
+    d3dx_wr_u32_unchecked(desc_va, w)
+    d3dx_wr_u32_unchecked(desc_va + 4u64, h)
+    d3dx_wr_u32_unchecked(desc_va + 8u64, mips)
+    d3dx_wr_u32_unchecked(desc_va + 12u64, 1u32)
+    d3dx_wr_u32_unchecked(desc_va + 16u64, DXGI_FORMAT_R8G8B8A8_UNORM)
+    d3dx_wr_u32_unchecked(desc_va + 20u64, 1u32)
+    d3dx_wr_u32_unchecked(desc_va + 24u64, 0u32)
+    d3dx_wr_u32_unchecked(desc_va + 28u64, 0u32)
+    d3dx_wr_u32_unchecked(desc_va + 32u64, D3D10_BIND_SRV)
+    d3dx_wr_u32_unchecked(desc_va + 36u64, 0u32)
+    d3dx_wr_u32_unchecked(desc_va + 40u64, 0u32)
+    let sdata_va = sc.0 + 64u64
+    let tex_out = sdata_va + mips.to_u64() * 16u64
+    let srv_out = tex_out + 8u64
+    let cur_va = sc.0 + hdr_bytes
+    for m in 0u64..mips.to_u64() {
+        let mw = std.num.max(1u64, w.to_u64() >> m)
+        let mh = std.num.max(1u64, h.to_u64() >> m)
+        let pitch = (mw * 4u64).to_u32()
+        let spitch = (mw * mh * 4u64).to_u32()
+        let len = mip_bufs[m].len()
+        port_guest_mem.GuestMemSys.write_from(cur_va, mip_bufs[m].view_of(), len)
+        let ent = sdata_va + m * 16u64
+        d3dx_wr_u64_unchecked(ent, cur_va)
+        d3dx_wr_u32_unchecked(ent + 8u64, pitch)
+        d3dx_wr_u32_unchecked(ent + 12u64, spitch)
+        cur_va += len
+    }
+    d3dx_wr_u64_unchecked(tex_out, 0u64)
+    let t_slot = if is_d3d11 { D3D11_DEV_CREATE_TEX2D } else { D3D_D3D10_TEX2D_SL }
+    let hr = d3dx_call_com_hr(dev, t_slot, [desc_va, sdata_va, tex_out]) ?? E_FAIL
+    if hr < 0i32 {
+        if pp_out != 0u64 { let _ = guest_wr_u64(pp_out, 0u64) }
+        if p_hr != 0u64 { let _ = d3dx_guest_write_u32_opt(p_hr, hr.cast_unsigned()) }
+        return hr
+    }
+    let tex = d3dx_rd_u64_unchecked(tex_out)
+    if is_srv {
+        d3dx_wr_u64_unchecked(srv_out, 0u64)
+        let s_slot = if is_d3d11 { D3D11_DEV_CREATE_SRV } else { D3D_D3D10_SRV_SL }
+        let shr = d3dx_call_com_hr(dev, s_slot, [tex, 0u64, srv_out]) ?? E_FAIL
+        let empty: [u64; 0] = []
+        let _ = d3dx_call_com(tex, 2u64, empty)
+        if shr < 0i32 {
+            if pp_out != 0u64 { let _ = guest_wr_u64(pp_out, 0u64) }
+            if p_hr != 0u64 { let _ = d3dx_guest_write_u32_opt(p_hr, shr.cast_unsigned()) }
+            return shr
+        }
+        let srv = d3dx_rd_u64_unchecked(srv_out)
+        if pp_out != 0u64 { let _ = guest_wr_u64(pp_out, srv) }
+    } else if pp_out != 0u64 {
+        let _ = guest_wr_u64(pp_out, tex)
+    }
+    if info_va != 0u64 {
+        let pi = decoded_to_parsed(img)
+        let pi2 = ParsedImageInfo {
+            width: pi.width
+            height: pi.height
+            depth: pi.depth
+            array_size: 1u32
+            mip_levels: pi.mip_levels
+            misc_flags: 0u32
+            d3d9_format: pi.d3d9_format
+            dxgi_format: DXGI_FORMAT_R8G8B8A8_UNORM
+            resource_type: pi.resource_type
+            resource_dimension: D3D_RESOURCE_DIMENSION_TEXTURE2D
+            file_format: pi.file_format
+        }
+        let _ = write_d3dx10_image_info(info_va, pi2)
+    }
+    if p_hr != 0u64 { let _ = d3dx_guest_write_u32_opt(p_hr, S_OK.cast_unsigned()) }
+    S_OK
+}
+
+priv fn dxgi_create_from_decoded_unlocked(
+    dev: u64,
+    is_d3d11: bool,
+    is_srv: bool,
+    bytes: [u8],
+    is_dib: bool,
+    load_info_va: u64,
+    pump_va: u64,
+    pp_out: u64,
+    p_hr: u64,
+) -> D3dxUnlockedResult needs { port_guest_mem.GuestMemSys, D3dxHost, D3dxStateLease } {
+    let .Some(img) = decode_image_bytes(bytes, is_dib) else {
+        if p_hr != 0u64 { let _ = d3dx_guest_write_u32_opt(p_hr, E_FAIL.cast_unsigned()) }
+        return .Handled(DispatchResult.ok_hr(E_FAIL))
+    }
+    let (req_mips, mip_filter, info_va) = dxgi_parse_load_info(load_info_va)
+    if pump_va != 0u64 {
+        let .Some(st) = D3dxStateLease.take() else { return .StateUnavailable }
+        let found: Option<u64> = match st.ext.ext_objects.lookup(pump_va) {
+            .Some(.ThreadPump(idx)) => .Some(idx.to_u64())
+            _ => .None
+        }
+        let .Some(pi) = found else {
+            D3dxStateLease.put(move st)
+            return .Handled(DispatchResult.ok_hr(E_INVALIDARG))
+        }
+        let .Some(pobj) = (try st.ext.thread_pumps.replace(pi, .None)).ok() ?? .None else {
+            D3dxStateLease.put(move st)
+            return .Handled(DispatchResult.ok_hr(E_INVALIDARG))
+        }
+        pobj.items.push(ThreadPumpWorkItem {
+            dev_va: dev
+            is_d3d11
+            is_srv
+            req_mips
+            mip_filter
+            info_va
+            pp_out
+            p_hr
+            img: move img
+        })
+        let _ = (try st.ext.thread_pumps.replace(pi, .Some(move pobj))).is_ok()
+        D3dxStateLease.put(move st)
+        let empty: [u64; 0] = []
+        let _ = d3dx_call_com(dev, 1u64, empty)
+        if pp_out != 0u64 { let _ = guest_wr_u64(pp_out, 0u64) }
+        if p_hr != 0u64 { let _ = d3dx_guest_write_u32_opt(p_hr, E_PENDING_HR.cast_unsigned()) }
+        return .Handled(DispatchResult.ok_hr(S_OK))
+    }
+    .Handled(DispatchResult.ok_hr(dxgi_upload_decoded(dev, is_d3d11, is_srv, img, req_mips, mip_filter, info_va, pp_out, p_hr)))
+}
+
+priv fn dxgi_create_from_mem_unlocked(a: Win64Args, is_d3d11: bool, is_srv: bool) -> D3dxUnlockedResult needs {
+    port_guest_mem.GuestMemSys, D3dxHost, D3dxStateLease
+} {
+    let dev = a.rcx
+    let src = a.rdx
+    let len = a.r8
+    let li = a.r9
+    let pump = a.try_arg(4u64) ?? 0u64
+    let pp = a.try_arg(5u64) ?? 0u64
+    let phr = a.try_arg(6u64) ?? 0u64
+    if dev == 0u64 || src == 0u64 || len == 0u64 || pp == 0u64 {
+        return .Handled(DispatchResult.ok_hr(E_INVALIDARG))
+    }
+    let .Some(bytes) = guest_read_vec(src, len, MAX_IMAGE_FILE_HEADER_BYTES) else {
+        if phr != 0u64 { let _ = d3dx_guest_write_u32_opt(phr, E_FAIL.cast_unsigned()) }
+        return .Handled(DispatchResult.ok_hr(E_FAIL))
+    }
+    dxgi_create_from_decoded_unlocked(dev, is_d3d11, is_srv, bytes.view_of(), false, li, pump, pp, phr)
+}
+
+priv fn dxgi_create_from_file_unlocked(a: Win64Args, is_d3d11: bool, is_srv: bool, wide: bool) -> D3dxUnlockedResult needs {
+    port_guest_mem.GuestMemSys, std.sys.Fs, D3dxHost, D3dxStateLease
+} {
+    let dev = a.rcx
+    let path_va = a.rdx
+    let li = a.r8
+    let pump = a.r9
+    let pp = a.try_arg(4u64) ?? 0u64
+    let phr = a.try_arg(5u64) ?? 0u64
+    if dev == 0u64 || path_va == 0u64 || pp == 0u64 {
+        return .Handled(DispatchResult.ok_hr(E_INVALIDARG))
+    }
+    let .Some(wp) = read_guest_path(path_va, wide) else {
+        if phr != 0u64 { let _ = d3dx_guest_write_u32_opt(phr, D3D10_ERROR_FILE_NOT_FOUND.cast_unsigned()) }
+        return .Handled(DispatchResult.ok_hr(D3D10_ERROR_FILE_NOT_FOUND))
+    }
+    let .Some(st) = D3dxStateLease.take() else { return .StateUnavailable }
+    let bytes_opt = read_vfs_image_bytes(st, wp)
+    D3dxStateLease.put(move st)
+    let .Some(bytes) = bytes_opt else {
+        if phr != 0u64 { let _ = d3dx_guest_write_u32_opt(phr, D3D10_ERROR_FILE_NOT_FOUND.cast_unsigned()) }
+        return .Handled(DispatchResult.ok_hr(D3D10_ERROR_FILE_NOT_FOUND))
+    }
+    dxgi_create_from_decoded_unlocked(dev, is_d3d11, is_srv, bytes.view_of(), false, li, pump, pp, phr)
+}
+
+priv fn dxgi_create_from_res_unlocked(a: Win64Args, is_d3d11: bool, is_srv: bool, wide: bool) -> D3dxUnlockedResult needs {
+    port_guest_mem.GuestMemSys, D3dxHost, D3dxStateLease
+} {
+    let dev = a.rcx
+    let hmod = a.rdx
+    let name_va = a.r8
+    let li = a.r9
+    let pump = a.try_arg(4u64) ?? 0u64
+    let pp = a.try_arg(5u64) ?? 0u64
+    let phr = a.try_arg(6u64) ?? 0u64
+    if dev == 0u64 || name_va == 0u64 || pp == 0u64 {
+        return .Handled(DispatchResult.ok_hr(E_INVALIDARG))
+    }
+    let .Some((bytes, is_dib)) = load_d3dx_resource_bytes(hmod, name_va, wide) else {
+        return .Handled(DispatchResult.ok_hr(D3DXERR_INVALIDDATA))
+    }
+    dxgi_create_from_decoded_unlocked(dev, is_d3d11, is_srv, bytes.view_of(), is_dib, li, pump, pp, phr)
+}
+
+priv fn dxgi_create_thread_pump_unlocked(a: Win64Args) -> D3dxUnlockedResult needs {
+    port_guest_mem.GuestMemSys, D3dxStateLease
+} {
+    let pp = a.r8
+    if pp == 0u64 || !is_valid_guest_span(pp, 8u64) { return .Handled(DispatchResult.ok_hr(E_INVALIDARG)) }
+    let .Some(st) = D3dxStateLease.take() else { return .StateUnavailable }
+    let vtbl = ext_vtable_va(st, VTABLE_OFF_THREAD_PUMP)
+    let idx = st.ext.thread_pumps.len().to_u32()
+    let .Some(hdr) = alloc_raw_com_header(mut st, vtbl, encode_header_tag(KIND_THREAD_PUMP, idx, 1u32)) else {
+        D3dxStateLease.put(move st)
+        return .Handled(DispatchResult.ok_hr(E_OUTOFMEMORY))
+    }
+    st.ext.thread_pumps.push(.Some(ThreadPumpObj { header_va: hdr, refcount: 1u32, items: Vec.new() }))
+    st.ext.ext_objects.insert(hdr, .ThreadPump(idx))
+    D3dxStateLease.put(move st)
+    let _ = guest_wr_u64(pp, hdr)
+    .Handled(DispatchResult.ok_hr(S_OK))
+}
+
+priv fn thread_pump_drain_unlocked(this_va: u64, limit: u64, execute: bool) -> D3dxUnlockedResult needs {
+    port_guest_mem.GuestMemSys, D3dxHost, D3dxStateLease
+} {
+    let .Some(st) = D3dxStateLease.take() else { return .StateUnavailable }
+    let .Some(.ThreadPump(idx)) = st.ext.ext_objects.lookup(this_va) else {
+        D3dxStateLease.put(move st)
+        return .Handled(DispatchResult.ok_hr(E_INVALIDARG))
+    }
+    let .Some(pobj) = (try st.ext.thread_pumps.replace(idx.to_u64(), .None)).ok() ?? .None else {
+        D3dxStateLease.put(move st)
+        return .Handled(DispatchResult.ok_hr(E_INVALIDARG))
+    }
+    let taken = std.mem.replace(mut pobj.items, Vec.new())
+    let .Some(batch) = Option<Vec<ThreadPumpWorkItem>>.Some(Vec.new()) else {
+        D3dxStateLease.put(move st)
+        return .Handled(DispatchResult.ok_hr(E_FAIL))
+    }
+    let count = 0u64
+    for item in move taken {
+        if count < limit {
+            batch.push(move item)
+            count += 1u64
+        } else {
+            pobj.items.push(move item)
+        }
+    }
+    let _ = (try st.ext.thread_pumps.replace(idx.to_u64(), .Some(move pobj))).is_ok()
+    D3dxStateLease.put(move st)
+    let empty: [u64; 0] = []
+    for item in move batch {
+        if execute {
+            let _ = dxgi_upload_decoded(item.dev_va, item.is_d3d11, item.is_srv, item.img, item.req_mips, item.mip_filter, item.info_va, item.pp_out, item.p_hr)
+        }
+        let _ = d3dx_call_com(item.dev_va, 2u64, empty)
+    }
+    .Handled(DispatchResult.ok_hr(S_OK))
+}
+
+priv fn thread_pump_dispatch_unlocked(slot: u64, a: Win64Args) -> D3dxUnlockedResult needs {
+    port_guest_mem.GuestMemSys, D3dxHost, D3dxStateLease
+} {
+    let this_va = a.rcx
+    if slot == 5u64 { return thread_pump_drain_unlocked(this_va, std.u64.MAX, true) }
+    if slot == 6u64 { return thread_pump_drain_unlocked(this_va, low_u32(a.rdx).to_u64(), true) }
+    if slot == 7u64 { return thread_pump_drain_unlocked(this_va, std.u64.MAX, false) }
+    let .Some(st) = D3dxStateLease.take() else { return .StateUnavailable }
+    let .Some(.ThreadPump(idx)) = st.ext.ext_objects.lookup(this_va) else {
+        D3dxStateLease.put(move st)
+        return .Handled(DispatchResult.ok_u64(0u64))
+    }
+    let .Some(pobj) = (try st.ext.thread_pumps.replace(idx.to_u64(), .None)).ok() ?? .None else {
+        D3dxStateLease.put(move st)
+        return .Handled(DispatchResult.ok_u64(0u64))
+    }
+    let drop_items: Vec<ThreadPumpWorkItem> = Vec.new()
+    let res = match slot {
+        0u64 => {
+            let hr = if init_req_out_ptr(a.r8) && guest_read_guid(a.rdx) == .Some(IID_IUnknown) {
+                pobj.refcount += 1u32
+                let _ = guest_wr_u64(a.r8, this_va)
+                S_OK
+            } else { E_NOINTERFACE }
+            let _ = (try st.ext.thread_pumps.replace(idx.to_u64(), .Some(move pobj))).is_ok()
+            DispatchResult.ok_hr(hr)
+        }
+        1u64 => {
+            pobj.refcount += 1u32
+            let rc = pobj.refcount.to_u64()
+            let _ = (try st.ext.thread_pumps.replace(idx.to_u64(), .Some(move pobj))).is_ok()
+            DispatchResult.ok_u64(rc)
+        }
+        2u64 => {
+            if pobj.refcount > 1u32 {
+                pobj.refcount -= 1u32
+                let rc = pobj.refcount.to_u64()
+                let _ = (try st.ext.thread_pumps.replace(idx.to_u64(), .Some(move pobj))).is_ok()
+                DispatchResult.ok_u64(rc)
+            } else {
+                drop_items = std.mem.replace(mut pobj.items, Vec.new())
+                let _ = st.ext.ext_objects.remove(this_va)
+                poison_and_free_header(mut st, this_va)
+                DispatchResult.ok_u64(0u64)
+            }
+        }
+        4u64 => {
+            let n = pobj.items.len()
+            let _ = (try st.ext.thread_pumps.replace(idx.to_u64(), .Some(move pobj))).is_ok()
+            DispatchResult.ok_u64(n)
+        }
+        _ => {
+            let _ = (try st.ext.thread_pumps.replace(idx.to_u64(), .Some(move pobj))).is_ok()
+            DispatchResult.ok_hr(E_NOTIMPL)
+        }
+    }
+    D3dxStateLease.put(move st)
+    let empty: [u64; 0] = []
+    for item in move drop_items { let _ = d3dx_call_com(item.dev_va, 2u64, empty) }
+    .Handled(res)
+}
+
+priv fn dxgi_create_async_tex_proc_unlocked(a: Win64Args, is_d3d11: bool, is_srv: bool) -> D3dxUnlockedResult needs {
+    port_guest_mem.GuestMemSys, D3dxHost, D3dxStateLease
+} {
+    let dev = a.rcx
+    let li = a.rdx
+    let pp = a.r8
+    if dev == 0u64 || pp == 0u64 || !is_valid_guest_span(pp, 8u64) {
+        return .Handled(DispatchResult.ok_hr(E_INVALIDARG))
+    }
+    let (req_mips, mip_filter, info_va) = dxgi_parse_load_info(li)
+    let empty: [u64; 0] = []
+    let _ = d3dx_call_com(dev, 1u64, empty)
+    let .Some(st) = D3dxStateLease.take() else { return .StateUnavailable }
+    let vtbl = ext_vtable_va(st, VTABLE_OFF_TEX_PROC)
+    let idx = st.ext.tex_procs.len().to_u32()
+    let .Some(hdr) = alloc_raw_com_header(mut st, vtbl, encode_header_tag(KIND_TEX_PROC, idx, 1u32)) else {
+        D3dxStateLease.put(move st)
+        let _ = d3dx_call_com(dev, 2u64, empty)
+        return .Handled(DispatchResult.ok_hr(E_OUTOFMEMORY))
+    }
+    st.ext.tex_procs.push(.Some(TexAsyncProcObj {
+        header_va: hdr
+        dev_va: dev
+        is_d3d11
+        is_srv
+        req_mips
+        mip_filter
+        info_va
+        decoded: .None
+    }))
+    st.ext.ext_objects.insert(hdr, .TexProc(idx))
+    D3dxStateLease.put(move st)
+    let _ = guest_wr_u64(pp, hdr)
+    .Handled(DispatchResult.ok_hr(S_OK))
+}
+
+priv fn tex_proc_dispatch_unlocked(slot: u64, a: Win64Args) -> D3dxUnlockedResult needs {
+    port_guest_mem.GuestMemSys, D3dxHost, D3dxStateLease
+} {
+    let this_va = a.rcx
+    let .Some(st) = D3dxStateLease.take() else { return .StateUnavailable }
+    let .Some(.TexProc(idx)) = st.ext.ext_objects.lookup(this_va) else {
+        D3dxStateLease.put(move st)
+        return .Handled(DispatchResult.ok_hr(E_INVALIDARG))
+    }
+    let .Some(obj) = (try st.ext.tex_procs.replace(idx.to_u64(), .None)).ok() ?? .None else {
+        D3dxStateLease.put(move st)
+        return .Handled(DispatchResult.ok_hr(E_INVALIDARG))
+    }
+    if slot == 0u64 {
+        let data_va = a.rdx
+        let sz = a.r8
+        let hr = if data_va == 0u64 || sz == 0u64 {
+            E_INVALIDARG
+        } else if guest_read_vec(data_va, sz, MAX_IMAGE_FILE_HEADER_BYTES) is .Some(bytes) {
+            if decode_image_bytes(bytes.view_of(), false) is .Some(img) {
+                obj.decoded = .Some(move img)
+                S_OK
+            } else { E_FAIL }
+        } else { E_FAIL }
+        let _ = (try st.ext.tex_procs.replace(idx.to_u64(), .Some(move obj))).is_ok()
+        D3dxStateLease.put(move st)
+        return .Handled(DispatchResult.ok_hr(hr))
+    }
+    if slot == 1u64 {
+        let pp = a.rdx
+        let dev = obj.dev_va
+        let is_d3d11 = obj.is_d3d11
+        let is_srv = obj.is_srv
+        let req_mips = obj.req_mips
+        let mip_filter = obj.mip_filter
+        let info_va = obj.info_va
+        let dec = std.mem.replace(mut obj.decoded, .None)
+        let _ = (try st.ext.tex_procs.replace(idx.to_u64(), .Some(move obj))).is_ok()
+        D3dxStateLease.put(move st)
+        let .Some(img) = dec else { return .Handled(DispatchResult.ok_hr(E_FAIL)) }
+        if pp == 0u64 { return .Handled(DispatchResult.ok_hr(E_INVALIDARG)) }
+        let hr = dxgi_upload_decoded(dev, is_d3d11, is_srv, img, req_mips, mip_filter, info_va, pp, 0u64)
+        return .Handled(DispatchResult.ok_hr(hr))
+    }
+    if slot == 2u64 {
+        let dev = obj.dev_va
+        let _ = st.ext.ext_objects.remove(this_va)
+        poison_and_free_header(mut st, this_va)
+        D3dxStateLease.put(move st)
+        let empty: [u64; 0] = []
+        let _ = d3dx_call_com(dev, 2u64, empty)
+        return .Handled(DispatchResult.ok_hr(S_OK))
+    }
+    let _ = (try st.ext.tex_procs.replace(idx.to_u64(), .Some(move obj))).is_ok()
+    D3dxStateLease.put(move st)
+    .Handled(DispatchResult.ok_hr(E_NOTIMPL))
+}

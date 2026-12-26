@@ -1,0 +1,371 @@
+// SPDX-License-Identifier: LGPL-2.1-or-later
+// Derived from crates/win32-rt/src/misc/coml2.rs and
+// crates/win32-rt/src/misc/coml2/retail.rs (Wine 12.0-rc2 dlls/ole32/storage32.c).
+// Copyright 1999 Francis Beaudet, 2006 Andrey Turkin, 2012 Jacek Caban for
+// CodeWeavers, 2012-2020 Alistair Leslie-Hughes, and the Wine project authors.
+// See THIRD_PARTY_NOTICES.md and LICENSE-LGPL-2.1.
+// Focused re-entrancy unit tests for `win32_t3_com_atl_1` lease dispatch (`lease.blood`).
+namespace win32_t3_com_atl_1
+
+priv struct Atl1LtSlot {
+    st: Option<Win32T3ComAtl1State>
+}
+
+@derive(Copy)
+priv struct Atl1LtProbe {
+    inner_lb: u64
+    fn_va_base: u64
+    hits: u64
+    reentered: u64
+    blocked: u64
+    last_slot: u64
+}
+
+priv linear struct Atl1LtLeaseState {
+    cell: std.sync.Shared<std.sync.Mutex<Atl1LtSlot>>
+}
+
+priv fn close_atl1_lt_lease(move s: Atl1LtLeaseState) {
+    let Atl1LtLeaseState { cell } = move s
+    std.sync.Shared.release_mutex(move cell)
+}
+
+priv layer Atl1LtLease(
+    move s: Atl1LtLeaseState,
+): Win32T3ComAtl1StateLease {
+    defer close_atl1_lt_lease(move s)
+
+    fn take() -> Option<Win32T3ComAtl1State> {
+        std.sync.Shared.with_mutex(s.cell) { mut slot => std.mem.replace(mut slot.st, .None) }
+    }
+
+    fn put(move st: Win32T3ComAtl1State) {
+        let staged = std.sync.Mutex.new(Option<Win32T3ComAtl1State>.Some(move st))
+        std.sync.Shared.with_mutex(s.cell) { mut slot =>
+            slot.st = staged.with { mut sg => std.mem.take(mut sg) }
+        }
+        let _ = std.sync.Mutex.into_inner(move staged)
+    }
+}
+
+priv layer Atl1LtProbeHost(
+    move probe: std.sync.Shared<std.sync.Mutex<Atl1LtProbe>>,
+): Win32T3ComAtl1Host needs { port_guest_mem.GuestMemSys, Win32T3ComAtl1StateLease } {
+    fn is_accessible(addr: u64, len: u64, write: bool) -> bool {
+        probe_guest_span(addr, len, write)
+    }
+    fn is_valid_com_method(addr: u64) -> bool { std.sync.Shared.with_mutex(probe) { p => p.fn_va_base != 0u64 && addr >= p.fn_va_base && addr < p.fn_va_base + 80u64 } }
+    fn call_guest(fn_va: u64, args: [u64]) -> Option<u64> {
+        let .Some(inner) = std.sync.Shared.with_mutex(probe, { mut p =>
+            p.hits += 1u64
+            if p.fn_va_base == 0u64 || fn_va < p.fn_va_base || fn_va >= p.fn_va_base + 80u64 {
+                Option<(u64, u64)>.None
+            } else {
+                p.last_slot = (fn_va - p.fn_va_base) / 8u64
+                Option<(u64, u64)>.Some((p.inner_lb, p.last_slot))
+            }
+        }) else { return .None }
+        // Re-enter Win32T3ComAtl1StateLease -> dispatch inner HGlobalLockBytes!
+        let inner_lb = inner.0
+        let slot = inner.1
+        let .Some(st) = Win32T3ComAtl1StateLease.take() else {
+            std.sync.Shared.with_mutex(probe) { mut p => p.blocked += 1u64 }
+            return .None
+        }
+        std.sync.Shared.with_mutex(probe) { mut p => p.reentered += 1u64 }
+        let extra: Vec<u64> = []
+        for i in 1u64..args.len() { extra.push(args[i]) }
+        let res = provide { Win32T3ComAtl1Host.Unavailable } {
+            com_call_raw(mut st, inner_lb, slot, extra.view_of())
+        }
+        Win32T3ComAtl1StateLease.put(move st)
+        res
+    }
+    fn raise_exception(_code: u32, _dll: str, _export_name: str) {}
+    fn current_thread_id() -> Option<u32> { .None }
+    fn current_process_handle() -> u64 { win32_abi_core.CURRENT_PROCESS_HANDLE }
+    fn now_filetime() -> u64 { 0u64 }
+
+    fn co_task_mem_alloc(_bytes: u64) -> HostResult<u64> { .Unavailable }
+    fn co_task_mem_free(_ptr: u64) -> bool { false }
+    fn crt_malloc(_bytes: u64) -> HostResult<u64> { .Unavailable }
+    fn crt_realloc(_ptr: u64, _bytes: u64) -> HostResult<u64> { .Unavailable }
+    fn crt_free(_ptr: u64) -> bool { false }
+    fn sys_alloc_string(_wstr_va: u64) -> HostResult<u64> { .Unavailable }
+    fn sys_alloc_string_len(_wstr_va: u64, _len: u32) -> HostResult<u64> { .Unavailable }
+    fn sys_free_string(_bstr_va: u64) -> bool { false }
+    fn global_alloc(_flags: u32, _bytes: u64) -> HostResult<u64> { .Unavailable }
+    fn global_realloc(_h: u64, _bytes: u64, _flags: u32) -> HostResult<u64> { .Unavailable }
+    fn global_free(_h: u64) -> bool { false }
+    fn global_lock(_h: u64) -> HostResult<u64> { .Unavailable }
+    fn global_unlock(_h: u64) -> bool { false }
+    fn global_size(_h: u64) -> HostResult<u64> { .Unavailable }
+
+    fn ole_initialize(_reserved: u64) -> i32 { E_NOTIMPL }
+    fn co_register_class_object(_c: u64, _u: u64, _ctx: u32, _f: u32, _ck: u64) -> i32 { E_NOTIMPL }
+    fn co_revoke_class_object(_cookie: u32) -> i32 { E_NOTIMPL }
+    fn co_create_instance(_c: u64, _o: u64, _ctx: u32, _i: u64, _out: u64) -> i32 { CLASS_E_CLASSNOTAVAILABLE }
+    fn co_create_instance_ex(_c: u64, _o: u64, _ctx: u32, _s: u64, _cmq: u32, _r: u64) -> i32 { CLASS_E_CLASSNOTAVAILABLE }
+    fn create_stream_on_hglobal(_hg: u64, _del: i32, _out: u64) -> i32 { E_NOTIMPL }
+    fn clsid_from_string(_wstr_va: u64, _clsid_va: u64) -> HostResult<i32> { .Unavailable }
+    fn clsid_from_prog_id(_wstr_va: u64, _clsid_va: u64) -> i32 { CO_E_CLASSSTRING }
+    fn set_error_info(_reserved: u32, _perrinfo: u64) -> i32 { E_NOTIMPL }
+    fn load_type_lib(_path_va: u64, _out_va: u64) -> i32 { TYPE_E_CANTLOADLIBRARY }
+    fn register_type_lib(_tlib: u64, _path_va: u64, _help_va: u64) -> i32 { E_NOTIMPL }
+    fn unregister_type_lib(_l: u64, _maj: u16, _min: u16, _lc: u32, _sk: u32) -> i32 { E_NOTIMPL }
+    fn variant_clear(_pv: u64) -> HostResult<i32> { .Unavailable }
+    fn variant_copy(_dst: u64, _src: u64) -> HostResult<i32> { .Unavailable }
+    fn variant_copy_ind(_dst: u64, _src: u64) -> HostResult<i32> { .Unavailable }
+    fn variant_change_type(_dst: u64, _src: u64, _flags: u16, _vt: u16) -> HostResult<i32> { .Unavailable }
+    fn variant_change_type_ex(_dst: u64, _src: u64, _lcid: u32, _flags: u16, _vt: u16) -> HostResult<i32> { .Unavailable }
+    fn prop_variant_clear(_pv: u64) -> HostResult<i32> { .Unavailable }
+    fn prop_variant_copy(_dst: u64, _src: u64) -> HostResult<i32> { .Unavailable }
+    fn prop_variant_change_type(_dst: u64, _src: u64, _flags: u16, _vt: u16) -> i32 { DISP_E_TYPEMISMATCH }
+    fn safe_array_create_vector(_vt: u16, _lbound: i32, _count: u32) -> u64 { 0u64 }
+    fn safe_array_access_data(_psa: u64, _out_va: u64) -> i32 { E_NOTIMPL }
+    fn safe_array_unaccess_data(_psa: u64) -> i32 { E_NOTIMPL }
+    fn safe_array_destroy(_psa: u64) -> i32 { E_NOTIMPL }
+
+    fn stg_open_async_docfile(_pflb: u64, _mode: u32, _flags: u32, _out_va: u64) -> i32 { E_NOTIMPL }
+    fn stg_get_fill_on_lockbytes(_pilb: u64, _out_va: u64) -> i32 { E_NOTIMPL }
+    fn stg_get_fill_on_file(_name_va: u64, _out_va: u64) -> i32 { E_NOTIMPL }
+    fn stg_convert_var_to_prop(_pv: u64, _cp: u16, _pp: u64, _pcb: u64, _pid: u32, _r: u8, _pci: u64) -> u64 { 0u64 }
+    fn stg_convert_prop_to_var(_pp: u64, _cp: u16, _pv: u64, _pma: u64) -> u8 { 0u8 }
+
+    fn get_module_handle_w(_name_va: u64) -> u64 { 0u64 }
+    fn get_module_file_name_w(_hmod: u64, _buf_va: u64, _cap: u32) -> u32 { 0u32 }
+    fn find_resource_w(_hmod: u64, _name_va: u64, _ty_va: u64) -> u64 { 0u64 }
+    fn load_resource(_hmod: u64, _hrsrc: u64) -> u64 { 0u64 }
+    fn lock_resource(_hglob: u64) -> u64 { 0u64 }
+    fn sizeof_resource(_hmod: u64, _hrsrc: u64) -> u32 { 0u32 }
+    fn free_resource(_hglob: u64) -> i32 { 0i32 }
+    fn duplicate_handle(_sp: u64, _sh: u64, _dp: u64, _acc: u32, _inh: i32, _opts: u32) -> Option<u64> { .None }
+    fn close_handle(_h: u64) -> bool { false }
+    fn set_file_pointer_ex(_h: u64, _dist: i64, _method: u32) -> bool { false }
+    fn read_file(_h: u64, _buf_va: u64, _len: u32) -> Option<u32> { .None }
+    fn write_file(_h: u64, _buf_va: u64, _len: u32) -> Option<u32> { .None }
+    fn flush_file_buffers(_h: u64) -> bool { false }
+    fn set_end_of_file(_h: u64) -> bool { false }
+    fn get_file_size_ex(_h: u64) -> Option<i64> { .None }
+    fn get_file_times(_h: u64) -> Option<FileTimes> { .None }
+    fn create_file_read(_name_va: u64) -> u64 { INVALID_HANDLE_VAL }
+    fn vfs_file_exists(_win_path: str) -> bool { false }
+    fn vfs_read_file(_win_path: str) -> VfsReadResult { .Unavailable }
+    fn vfs_write_file(_win_path: str, _data: [u8]) -> VfsResult { .Unavailable }
+    fn get_acp() -> u32 { CP_UTF8_U32 }
+    fn multi_byte_to_wide_char(_cp: u32, _flags: u32, src: [u8]) -> Option<Vec<u16>> {
+        if (try std.text.from_utf8_slice(src)) is .Ok(s) {
+            return .Some(win32_rt_base.utf8_to_utf16_units(s))
+        }
+        let out: Vec<u16> = Vec.with_capacity(src.len())
+        for i in 0u64..src.len() { out.push(src[i].to_u16()) }
+        .Some(move out)
+    }
+    fn wide_char_to_multi_byte(_cp: u32, units: [u16]) -> Option<Vec<u8>> {
+        let out: Vec<u8> = Vec.with_capacity(units.len())
+        for i in 0u64..units.len() {
+            let u = units[i]
+            out.push(if u <= 0x7Fu16 { u.to_u8() } else { 0x3Fu8 })
+        }
+        .Some(move out)
+    }
+
+    fn reg_create_key_w(_parent: u64, _subkey: str) -> Result<u64, u32> { .Err(win32_abi_core.ERROR_ACCESS_DENIED) }
+    fn reg_open_key_read_w(_parent: u64, _subkey: str) -> Result<u64, u32> { .Err(win32_abi_core.ERROR_FILE_NOT_FOUND) }
+    fn reg_close_key(_hkey: u64) -> u32 { 0u32 }
+    fn reg_set_value_w(_hkey: u64, _name: Option<str>, _ty: u32, _data: [u8]) -> u32 { win32_abi_core.ERROR_ACCESS_DENIED }
+    fn reg_delete_key_w(_parent: u64, _subkey: str) -> u32 { win32_abi_core.ERROR_FILE_NOT_FOUND }
+    fn reg_delete_tree_w(_parent: u64, _subkey: str) -> u32 { win32_abi_core.ERROR_FILE_NOT_FOUND }
+
+    fn get_dc(_hwnd: u64) -> u64 { 0u64 }
+    fn release_dc(_hwnd: u64, _hdc: u64) -> i32 { 0i32 }
+    fn get_device_caps(_hdc: u64, index: i32) -> i32 {
+        if index == LOGPIXELSX || index == LOGPIXELSY { 96i32 } else { 0i32 }
+    }
+    fn create_dc_w(_d: u64, _dev: u64, _p: u64, _dm: u64) -> u64 { 0u64 }
+    fn msg_wait_for_multiple_objects(_handle: u64, _wake_mask: u32) -> u32 { win32_abi_core.WAIT_FAILED }
+    fn get_message_w(_msg_va: u64) -> i32 { -1i32 }
+    fn translate_message(_msg_va: u64) -> i32 { 0i32 }
+    fn dispatch_message_w(_msg_va: u64) -> i64 { 0i64 }
+    fn register_class_ex_w(_wc_va: u64) -> u16 { 0u16 }
+    fn register_class_ex_a(_wc_va: u64) -> u16 { 0u16 }
+    fn get_class_info_ex_w(_hinst: u64, _name_va: u64, _wc_va: u64) -> i32 { 0i32 }
+    fn get_class_info_ex_a(_hinst: u64, _name_va: u64, _wc_va: u64) -> i32 { 0i32 }
+    fn unregister_class_w(_name_va: u64, _hinst: u64) -> i32 { 0i32 }
+    fn load_cursor_w(_hinst: u64, _name_va: u64) -> u64 { 0u64 }
+    fn load_cursor_a(_hinst: u64, _name_va: u64) -> u64 { 0u64 }
+    fn register_window_message_w(_name: str) -> u32 { 0u32 }
+    fn get_prop_w(_hwnd: u64, _name: str) -> u64 { 0u64 }
+    fn set_prop_w(_hwnd: u64, _name: str, _val: u64) -> i32 { 0i32 }
+    fn remove_prop_w(_hwnd: u64, _name: str) -> u64 { 0u64 }
+    fn set_window_long_ptr_w(_hwnd: u64, _index: i32, _val: i64) -> i64 { 0i64 }
+    fn def_window_proc_w(_hwnd: u64, _msg: u32, _wp: u64, _lp: i64) -> i64 { 0i64 }
+    fn get_window_text_w(_hwnd: u64) -> str { "" }
+    fn create_dialog_indirect_param_w(_hi: u64, _t: u64, _o: u64, _p: u64, _lp: i64) -> u64 { 0u64 }
+    fn dialog_box_indirect_param_w(_hi: u64, _t: u64, _o: u64, _p: u64, _lp: i64) -> i64 { 0i64 }
+    fn create_popup_menu() -> u64 { 0u64 }
+    fn insert_menu_w(_hmenu: u64, _pos: u32, _flags: u32, _id: u64, _label: str) -> i32 { 0i32 }
+
+    fn odbc_alloc_handle(_ty: i16, _input: u64) -> (i16, u64) { (-1i16, 0u64) }
+    fn odbc_free_handle(_ty: i16, _handle: u64) -> i16 { -1i16 }
+    fn odbc_set_env_attr(_henv: u64, _attr: i32, _val: u64) -> i16 { -1i16 }
+    fn odbc_driver_connect(_hdbc: u64, _conn_str: str) -> i16 { -1i16 }
+    fn odbc_connect(_hdbc: u64, _dsn: str, _user: str, _pass: str) -> i16 { -1i16 }
+    fn odbc_disconnect(_hdbc: u64) -> i16 { -1i16 }
+    fn odbc_exec_direct(_hstmt: u64, _sql: str) -> i16 { -1i16 }
+    fn odbc_row_count(_hstmt: u64) -> i64 { -1i64 }
+    fn odbc_num_result_cols(_hstmt: u64) -> i16 { 0i16 }
+    fn odbc_describe_col(_hstmt: u64, _col: u16) -> Option<str> { .None }
+    fn odbc_fetch(_hstmt: u64) -> i16 { SQL_NO_DATA }
+    fn odbc_get_data_str(_hstmt: u64, _col: u16) -> Option<str> { .None }
+    fn odbc_list_data_sources() -> Vec<(str, str)> { [] }
+
+}
+
+priv fn atl1_lt_dispatch(
+    va: u64,
+    a: Win64Args,
+) -> Option<u64> needs { port_guest_mem.GuestMemSys, Win32T3ComAtl1Host, Win32T3ComAtl1StateLease } {
+    match try_dispatch_unlocked(va, a) {
+        .Handled(v) => .Some(v)
+        .StateUnavailable => .None
+        .Fallback => {
+            let .Some(st) = Win32T3ComAtl1StateLease.take() else { return .None }
+            let r = dispatch_va_with_host(mut st, va, a)
+            Win32T3ComAtl1StateLease.put(move st)
+            r
+        }
+    }
+}
+
+priv fn atl1_lt_call_com(
+    obj: u64,
+    slot: u64,
+    extra: [u64],
+    stack_va: u64,
+) -> Option<u64> needs { port_guest_mem.GuestMemSys, Win32T3ComAtl1Host, Win32T3ComAtl1StateLease } {
+    let vtbl = rd_u64(obj)
+    let fn_va = rd_u64(vtbl + slot * 8u64)
+    let a1 = if extra.len() > 0u64 { extra[0u64] } else { 0u64 }
+    let a2 = if extra.len() > 1u64 { extra[1u64] } else { 0u64 }
+    let a3 = if extra.len() > 2u64 { extra[2u64] } else { 0u64 }
+    if extra.len() > 3u64 {
+        for i in 3u64..extra.len() {
+            wr_u64(stack_va + (i - 3u64) * 8u64, extra[i])
+        }
+    }
+    let a = Win64Args.from_regs(obj, a1, a2, a3, stack_va)
+    atl1_lt_dispatch(fn_va, a)
+}
+
+test "lease re-entrant wrapper ILockBytes docfile lifecycle" {
+    provide { port_guest_mem.GuestMemSys, Win32T3ComAtl1Host.Unavailable } {
+        let .Ok(st) = try Win32T3ComAtl1State.new() else { assert(false); return }
+        let sc = state_heap_alloc(mut st, 4096u64, true)
+        assert(sc != 0u64)
+        // Create inner HGlobalLockBytes inside slot 0xAC.
+        let lb_out = sc
+        let hr_lb = coml2_create_ilockbytes_on_hglobal(mut st, mk_args3(0u64, 1u64, lb_out))
+        assert(hr_lb == S_OK)
+        let inner_lb = rd_u64(lb_out)
+        assert(inner_lb != 0u64)
+
+        // Build synthetic external wrapper ILockBytes at sc + 64 with vtable at sc + 128.
+        let wrap_obj = sc + 64u64
+        let wrap_vtbl = sc + 128u64
+        let fn_base = 0x0000_0001_8000_1000u64
+        wr_u64(wrap_obj, wrap_vtbl)
+        for i in 0u64..10u64 {
+            wr_u64(wrap_vtbl + i * 8u64, fn_base + i * 8u64)
+        }
+
+        let cell = std.sync.Shared.new_mutex(Atl1LtSlot { st: .Some(move st) })
+        let probe = std.sync.Shared.new_mutex(Atl1LtProbe {
+            inner_lb
+            fn_va_base: fn_base
+            hits: 0u64
+            reentered: 0u64
+            blocked: 0u64
+            last_slot: 0u64
+        })
+        let stk = sc + 512u64
+        let stg_out = sc + 256u64
+        let stm_out = sc + 264u64
+        let wname = sc + 300u64
+        // L"Name"
+        wr_u16(wname + 0u64, 78u16)
+        wr_u16(wname + 2u64, 97u16)
+        wr_u16(wname + 4u64, 109u16)
+        wr_u16(wname + 6u64, 101u16)
+        wr_u16(wname + 8u64, 0u16)
+        let wother = sc + 320u64
+        // L"Other"
+        wr_u16(wother + 0u64, 79u16)
+        wr_u16(wother + 2u64, 116u16)
+        wr_u16(wother + 4u64, 104u16)
+        wr_u16(wother + 6u64, 101u16)
+        wr_u16(wother + 8u64, 114u16)
+        wr_u16(wother + 10u64, 0u16)
+        let payload = sc + 384u64
+        wr_bytes(payload, [110u8, 111u8, 116u8, 101u8]) // "note"
+        let written_va = sc + 400u64
+        let read_buf = sc + 416u64
+        let read_va = sc + 432u64
+
+        let rw_create = (STGM_CREATE | STGM_READWRITE | STGM_SHARE_EXCLUSIVE).to_u64()
+        let rw_open = (STGM_READWRITE | STGM_SHARE_EXCLUSIVE).to_u64()
+        let ro_open = STGM_SHARE_EXCLUSIVE.to_u64()
+
+        let va_create = DISPATCH_BASE + 184u64 * DISPATCH_STRIDE
+        let va_is_stg = DISPATCH_BASE + 189u64 * DISPATCH_STRIDE
+        let va_open = DISPATCH_BASE + 193u64 * DISPATCH_STRIDE
+
+        provide {
+            Atl1LtLease(Atl1LtLeaseState { cell: cell.share() }),
+            Atl1LtProbeHost(probe.share()),
+        } {
+            // StgCreateDocfileOnILockBytes
+            assert(atl1_lt_dispatch(va_create, mk_args4(wrap_obj, rw_create, 0u64, stg_out)) == .Some(i32_to_rax(S_OK)))
+            let stg = rd_u64(stg_out)
+            assert(stg != 0u64)
+            // CreateStream + Write + Release(stream) + Commit + RenameElement + Commit + Release(storage)
+            assert(atl1_lt_call_com(stg, 3u64, [wname, rw_create, 0u64, 0u64, stm_out], stk) == .Some(i32_to_rax(S_OK)))
+            let stm = rd_u64(stm_out)
+            assert(stm != 0u64)
+            assert(atl1_lt_call_com(stm, 4u64, [payload, 4u64, written_va], stk) == .Some(i32_to_rax(S_OK)))
+            assert(rd_u32(written_va) == 4u32)
+            assert(atl1_lt_call_com(stm, 2u64, [], stk) == .Some(0u64))
+            assert(atl1_lt_call_com(stg, 9u64, [0u64], stk) == .Some(i32_to_rax(S_OK)))
+            assert(atl1_lt_call_com(stg, 13u64, [wname, wother], stk) == .Some(i32_to_rax(S_OK)))
+            assert(atl1_lt_call_com(stg, 9u64, [0u64], stk) == .Some(i32_to_rax(S_OK)))
+            assert(atl1_lt_call_com(stg, 2u64, [], stk) == .Some(0u64))
+
+            // StgIsStorageILockBytes + StgOpenStorageOnILockBytes
+            assert(atl1_lt_dispatch(va_is_stg, mk_args1(wrap_obj)) == .Some(i32_to_rax(S_OK)))
+            wr_u64(stk, 0u64)
+            wr_u64(stk + 8u64, stg_out)
+            assert(atl1_lt_dispatch(va_open, Win64Args.from_regs(wrap_obj, 0u64, rw_open, 0u64, stk)) == .Some(i32_to_rax(S_OK)))
+            let stg2 = rd_u64(stg_out)
+            assert(stg2 != 0u64)
+            assert(atl1_lt_call_com(stg2, 4u64, [wother, 0u64, ro_open, 0u64, stm_out], stk) == .Some(i32_to_rax(S_OK)))
+            let stm2 = rd_u64(stm_out)
+            assert(atl1_lt_call_com(stg2, 2u64, [], stk) == .Some(0u64))
+            assert(atl1_lt_call_com(stm2, 3u64, [read_buf, 4u64, read_va], stk) == .Some(i32_to_rax(S_OK)))
+            assert(rd_u32(read_va) == 4u32)
+            let got = rd_bytes(read_buf, 4u64)
+            assert(got[0u64] == 110u8 && got[1u64] == 111u8 && got[2u64] == 116u8 && got[3u64] == 101u8)
+            assert(atl1_lt_call_com(stm2, 2u64, [], stk) == .Some(0u64))
+        }
+
+        let snap = std.sync.Shared.with_mutex(probe) { p => p }
+        assert(snap.hits > 0u64)
+        assert(snap.reentered == snap.hits)
+        assert(snap.blocked == 0u64)
+        if std.sync.Shared.with_mutex(cell, { mut s => std.mem.take(mut s.st) }) is .Some(st_end) {
+            state_heap_free(mut st_end, sc)
+            st_end.destroy()
+        }
+        std.sync.Shared.release_mutex(move probe)
+        std.sync.Shared.release_mutex(move cell)
+    }
+}
