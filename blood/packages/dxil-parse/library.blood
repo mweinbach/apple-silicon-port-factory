@@ -257,9 +257,6 @@ priv fn library_entry_meta(
     f: dxbc_core.LibraryFunction,
 ) -> (u64, u64, u64) fails { DxilParseError } {
     md.profile(ir, profile)?
-    if md.contains("dx.dxrPayloadAnnotations") {
-        fail .Unsupported("ray payload access qualifiers")
-    }
     if (f.features & 0x100u64) != 0u64 {
         fail .Unsupported("tiled resources or residency in ray export")
     }
@@ -538,9 +535,170 @@ priv fn lower_library_resources(
     symbols
 }
 
+priv fn paq_stage_shift(kind: dxbc_core.ProgramKind) -> Option<u32> {
+    match kind {
+        .ClosestHit => .Some(4u32)
+        .Miss => .Some(8u32)
+        .AnyHit => .Some(12u32)
+        _ => .None
+    }
+}
+
+/// Parse `!dx.dxrPayloadAnnotations` into `struct_llvm_type_id -> per-field PAQ bitmask`.
+/// Each stage occupies 4 bits (`Caller=0`, `ClosestHit=4`, `Miss=8`, `AnyHit=12`),
+/// with bit 0 = `read` and bit 1 = `write` (reserved bits outside `0x3333` fail).
+priv fn parse_payload_annotations(
+    md: Metadata,
+    ir: Shader,
+    types: [LlvmType],
+    value_types: [u64],
+) -> Map<u64, Vec<u32>> fails { DxilParseError } {
+    let roots = md.named_nodes("dx.dxrPayloadAnnotations")?
+    if roots.is_empty() {
+        fail .Invalid("empty !dx.dxrPayloadAnnotations")
+    }
+    let table: Map<u64, Vec<u32>> = Map.new()
+    for rid in roots {
+        let row = md.node(rid)?
+        if row.is_empty() {
+            fail .Invalid("empty !dx.dxrPayloadAnnotations entry")
+        }
+        let tag = md.uint(ir, row[0])?
+        if tag != 0u32 {
+            fail .Unsupported("payload annotation section tag $tag")
+        }
+        if ((row.len() - 1u64) & 1u64) != 0u64 {
+            fail .Invalid("unpaired !dx.dxrPayloadAnnotations entry")
+        }
+        let k: u64 = 1u64
+        while k < row.len() {
+            let val_id = md.value(row[k])?
+            if val_id >= value_types.len() {
+                fail .Invalid("bad payload annotation value")
+            }
+            let sty_id = value_types[val_id]
+            if sty_id >= types.len() {
+                fail .Invalid("bad payload annotation type")
+            }
+            let .Struct(sname, sfields) = types[sty_id].clone() else {
+                fail .Invalid("payload annotation target is not a struct")
+            }
+            let ann_fields = md.node(row[k + 1u64])?
+            if ann_fields.len() != sfields.len() {
+                fail .Invalid("payload annotation field count mismatch for $sname")
+            }
+            if table.contains(sty_id) {
+                fail .Invalid("duplicate payload annotation for $sname")
+            }
+            let masks: Vec<u32> = Vec.with_capacity(ann_fields.len())
+            for fi in 0u64..ann_fields.len() {
+                if ann_fields[fi] == 0u64 {
+                    fail .Unsupported("null payload field annotation in $sname field $fi")
+                }
+                let props = md.properties(ir, ann_fields[fi])?
+                let .Some(qid) = props.remove(0u32) else {
+                    fail .Unsupported("missing payload field access qualifier in $sname field $fi")
+                }
+                if props.len() > 0u64 {
+                    fail .Unsupported("payload field annotation properties ${fmt_u32_keys(props)} in $sname")
+                }
+                let qbits = md.uint(ir, qid)?
+                if (qbits & (~0x3333u32)) != 0u32 {
+                    fail .Unsupported("reserved payload access qualifier bits ${fmt_hex(qbits.to_u64())} in $sname")
+                }
+                masks.push(qbits)
+            }
+            table.insert(sty_id, move masks)
+            k += 2u64
+        }
+    }
+    table
+}
+
+priv fn build_payload_access_mask(
+    paq_table: Map<u64, Vec<u32>>,
+    types: [LlvmType],
+    value_types: [u64],
+    param_id: u64,
+    total_bytes: u32,
+    shift: u32,
+) -> PayloadAccessMask fails { DxilParseError } {
+    if param_id >= value_types.len() || value_types[param_id] >= types.len() {
+        fail .Invalid("expected private payload pointer")
+    }
+    let .Pointer(elem_ty, 0) = types[value_types[param_id]] else {
+        fail .Invalid("expected private payload pointer")
+    }
+    if elem_ty >= types.len() {
+        fail .Invalid("expected payload struct type")
+    }
+    let .Struct(sname, sfields) = types[elem_ty].clone() else {
+        fail .Invalid("expected payload struct type")
+    }
+    let .Some(field_masks) = paq_table.get_cloned(elem_ty) else {
+        fail .Unsupported("missing payload access annotation for $sname")
+    }
+    if field_masks.len() != sfields.len() {
+        fail .Invalid("payload annotation field count mismatch for $sname")
+    }
+    if total_bytes == 0u32 || (total_bytes % 4u32) != 0u32 {
+        fail .Unsupported("payload size $total_bytes is not a positive 4-byte multiple for PAQ")
+    }
+    let word_count = (total_bytes / 4u32).to_u64()
+    let read_masks: Vec<u32> = Vec.with_capacity(word_count)
+    let write_masks: Vec<u32> = Vec.with_capacity(word_count)
+    for _ in 0u64..word_count {
+        read_masks.push(0u32)
+        write_masks.push(0u32)
+    }
+    let off: u32 = 0u32
+    for fi in 0u64..sfields.len() {
+        let flay = storage_layout_for(types, sfields[fi], false)?
+        if (off % flay.align) != 0u32 {
+            fail .Unsupported("padded payload field in $sname")
+        }
+        let end = try { port_bytes.checked_add_u32(off, flay.bytes)? } catch {
+            _ => fail .Invalid("payload offset overflow")
+        }
+        if end > total_bytes {
+            fail .Invalid("payload annotation size disagrees with struct layout")
+        }
+        let sq = (field_masks[fi] >> shift) & 0x3u32
+        let can_read = (sq & 1u32) != 0u32
+        let can_write = (sq & 2u32) != 0u32
+        if can_read || can_write {
+            for b in off..end {
+                let wi = (b / 4u32).to_u64()
+                let byte_bit = 0xFFu32 << ((b % 4u32) * 8u32)
+                if can_read {
+                    read_masks[wi] |= byte_bit
+                }
+                if can_write {
+                    write_masks[wi] |= byte_bit
+                }
+            }
+        }
+        off = end
+    }
+    if off != total_bytes {
+        fail .Invalid("payload annotation size disagrees with struct layout")
+    }
+    PayloadAccessMask { bytes: total_bytes, read_masks, write_masks }
+}
+
 /// Parse a DXR `lib_6_*` DXBC container (validating `RDAT` v0x10 and decoding
 /// each ray-stage export in its own isolated LLVM value namespace).
 pub fn parse_library_container(dxil_bytes: [u8]) -> DecodedLibrary fails { DxilParseError } {
+    let empty: [str; 0] = []
+    parse_library_container_exports(dxil_bytes, empty)?
+}
+
+/// Parse a DXR `lib_6_*` DXBC container, decoding only `selected` exports (by
+/// mangled or unmangled name), or all exports when `selected` is empty.
+pub fn parse_library_container_exports(
+    dxil_bytes: [u8],
+    selected: [str],
+) -> DecodedLibrary fails { DxilParseError } {
     let container = try { dxbc_core.Container.parse(dxil_bytes)? } catch {
         e => fail .Invalid(e.message())
     }
@@ -557,7 +715,7 @@ pub fn parse_library_container(dxil_bytes: [u8]) -> DecodedLibrary fails { DxilP
     if profile.kind != .Library {
         fail .Invalid("expected library program, got ${profile.profile()}")
     }
-    if profile.major != 6u8 || profile.minor < 3u8 || profile.minor > 8u8 || (profile.dxil_version >> 8) != 1u32 {
+    if profile.major != 6u8 || profile.minor < 3u8 || profile.minor > 9u8 || (profile.dxil_version >> 8) != 1u32 {
         fail .Unsupported("library profile ${profile.profile()} DXIL ${fmt_hex(profile.dxil_version.to_u64())}")
     }
     let bc = try { llvm_bitcode.dxil_part_bitcode(part)? } catch {
@@ -565,12 +723,38 @@ pub fn parse_library_container(dxil_bytes: [u8]) -> DecodedLibrary fails { DxilP
     }
     let module = parse_module(bc)?
     let md = Metadata.parse(module)?
-    if md.contains("dx.dxrPayloadAnnotations") {
-        fail .Unsupported("ray payload access qualifiers")
+    let has_paq = md.contains("dx.dxrPayloadAnnotations")
+    let paq_table: Map<u64, Vec<u32>> = if has_paq {
+        let probe = Import.library(module)?
+        parse_payload_annotations(md, probe.ir, probe.types.view_of(), probe.value_types.view_of())?
+    } else {
+        Map.new()
     }
     let (functions, embedded_root) = parse_rdat_exports(container)?
-    let exports: Vec<LibraryExport> = Vec.with_capacity(functions.len())
-    for f in functions {
+    let chosen: Vec<dxbc_core.LibraryFunction> = if selected.is_empty() {
+        move functions
+    } else {
+        let out: Vec<dxbc_core.LibraryFunction> = Vec.with_capacity(selected.len())
+        for want in selected {
+            let hit: Option<u64> = .None
+            for i in 0u64..functions.len() {
+                let f = functions[i]
+                if f.name == want || f.unmangled_name == want {
+                    if hit.is_some() {
+                        fail .Invalid("ambiguous ray export \"$want\"")
+                    }
+                    hit = .Some(i)
+                }
+            }
+            let .Some(idx) = hit else {
+                fail .Invalid("no ray export \"$want\"")
+            }
+            out.push(functions[idx].clone())
+        }
+        move out
+    }
+    let exports: Vec<LibraryExport> = Vec.with_capacity(chosen.len())
+    for f in chosen {
         let reader = Import.library(module)?
         let (fn_id, root_node, shader_flags) = library_entry_meta(md, reader.ir, profile, f)?
         for k in reader.ir.globals.keys_view() {
@@ -601,6 +785,21 @@ pub fn parse_library_container(dxil_bytes: [u8]) -> DecodedLibrary fails { DxilP
         reader.ir.shader_flags = shader_flags
         reader.ir.wave = WaveContext { profile: .Some(profile), size: .None, declared: (shader_flags & WAVE_SHADER_FLAG) != 0u64 }
         let res = reader.read_function(module, fn_id, expected_sizes.view_of())?
+        let payload_access: Option<PayloadAccessMask> = if has_paq && paq_stage_shift(f.kind) is .Some(shift) {
+            if res.params.is_empty() || res.param_sizes.is_empty() {
+                fail .Invalid("missing payload parameter for ${f.name}")
+            }
+            .Some(build_payload_access_mask(
+                paq_table,
+                res.types.view_of(),
+                res.value_types.view_of(),
+                res.params[0],
+                res.param_sizes[0],
+                shift,
+            )?)
+        } else {
+            .None
+        }
         let ir = res.ir
         ir.precise = precise_locations_for(module, body_idx)
         u64_check_profile(ir, container, shader_flags)?
@@ -619,6 +818,7 @@ pub fn parse_library_container(dxil_bytes: [u8]) -> DecodedLibrary fails { DxilP
             symbols
             profile_minor: profile.minor
             shader_flags
+            payload_access
         })
     }
     DecodedLibrary { profile, embedded_root, exports }

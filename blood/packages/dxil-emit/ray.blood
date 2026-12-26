@@ -167,10 +167,62 @@ priv fn emit_ray_trace_intrinsic(
         || op == dxil_ray.OP_RT_CALL_SHADER
         || op == dxil_ray.OP_RT_IGNORE_HIT
         || op == dxil_ray.OP_RT_ACCEPT_HIT_AND_END_SEARCH
-    if is_stmt {
+    if (op == dxil_ray.OP_RT_IGNORE_HIT || op == dxil_ray.OP_RT_ACCEPT_HIT_AND_END_SEARCH)
+        && !st.ray_paq_writeback.is_empty()
+    {
+        out.push_str("  { ${st.ray_paq_writeback} $lowered }\n")
+    } else if is_stmt {
         out.push_str("  $lowered\n")
     } else {
         emit_assign(mut out, inst, lowered)?
+    }
+}
+
+priv fn emit_paq_mask_copies(
+    mut out: std.bytes.Bytes,
+    dst: str,
+    src: str,
+    masks: [u32],
+    preserve_dst: bool,
+    indent: str,
+) {
+    let i: u64 = 0u64
+    let n = masks.len()
+    while i < n {
+        let m = masks[i]
+        if m == 0u32 {
+            i += 1u64
+            continue
+        }
+        let j = i + 1u64
+        while j < n && masks[j] == m {
+            j += 1u64
+        }
+        if j - i == 1u64 {
+            if m == 0xFFFF_FFFFu32 {
+                out.push_str("$indent$dst[$i] = $src[$i];\n")
+            } else if preserve_dst {
+                let keep = fmt_hex_u32_lit(~m)
+                let take = fmt_hex_u32_lit(m)
+                out.push_str("$indent$dst[$i] = ($dst[$i] & $keep) | ($src[$i] & $take);\n")
+            } else {
+                let take = fmt_hex_u32_lit(m)
+                out.push_str("$indent$dst[$i] = $src[$i] & $take;\n")
+            }
+        } else {
+            out.push_str("${indent}for (uint pf_w = ${i}u; pf_w < ${j}u; ++pf_w) ")
+            if m == 0xFFFF_FFFFu32 {
+                out.push_str("$dst[pf_w] = $src[pf_w];\n")
+            } else if preserve_dst {
+                let keep = fmt_hex_u32_lit(~m)
+                let take = fmt_hex_u32_lit(m)
+                out.push_str("$dst[pf_w] = ($dst[pf_w] & $keep) | ($src[pf_w] & $take);\n")
+            } else {
+                let take = fmt_hex_u32_lit(m)
+                out.push_str("$dst[pf_w] = $src[pf_w] & $take;\n")
+            }
+        }
+        i = j
     }
 }
 
@@ -232,12 +284,42 @@ pub fn emit_ray_exports(
         fn_body.push_str("  [[maybe_unused]] constant ulong* pf_samplers = ctx.global_samplers != nullptr ? ctx.global_samplers : (ctx.sbt != nullptr ? ctx.sbt->global_samplers : nullptr);\n")
         fn_body.push_str("  [[maybe_unused]] const device uint* pf_local_root = reinterpret_cast<const device uint*>(ctx.local_root);\n")
         let default_ret = rp.ray_stage.default_return_stmt()
+        let body_exit_stmt = default_ret.clone()
+        let is_paq_stage = rp.ray_stage == .Miss || rp.ray_stage == .ClosestHit || rp.ray_stage == .AnyHit
         if !rp.params.is_empty() {
             let p0 = rp.params[0]
             let sz0 = if !rp.param_sizes.is_empty() { rp.param_sizes[0] } else { rp.payload_size }
             fn_body.push_str("  if (ctx.payload == nullptr || ctx.payload_bytes < ${sz0}u) $default_ret\n")
-            fn_body.push_str("  thread uint* pf_mem$p0 = reinterpret_cast<thread uint*>(ctx.payload);\n")
-            fn_body.push_str("  [[maybe_unused]] uint v$p0 = 0u;\n")
+            if is_paq_stage && rp.payload_access is .Some(paq) {
+                if paq.bytes != sz0 || sz0 == 0u32 || (sz0 % 4u32) != 0u32 {
+                    fail .Invalid("PAQ mask size ${paq.bytes} disagrees with payload size $sz0")
+                }
+                let words = sz0 / 4u32
+                if paq.read_masks.len() != words.to_u64() || paq.write_masks.len() != words.to_u64() {
+                    fail .Invalid("PAQ mask word count disagrees with payload size $sz0")
+                }
+                fn_body.push_str("  [[maybe_unused]] thread uint* pf_paq_ext = reinterpret_cast<thread uint*>(ctx.payload);\n")
+                fn_body.push_str("  thread uint pf_mem$p0[$words] = {};\n")
+                emit_paq_mask_copies(mut fn_body, "pf_mem$p0", "pf_paq_ext", paq.read_masks.view_of(), false, "  ")
+                fn_body.push_str("  [[maybe_unused]] uint v$p0 = 0u;\n")
+                let any_write = for wm in paq.write_masks {
+                    if wm != 0u32 { break true }
+                } else {
+                    false
+                }
+                if any_write {
+                    let wb_name = sanitize_ray_export_ident("${fn_name}_paq_out", i, mut used_names)
+                    body_out.push_str("static inline void $wb_name(thread uint* dst, const thread uint* src) {\n")
+                    emit_paq_mask_copies(mut body_out, "dst", "src", paq.write_masks.view_of(), true, "  ")
+                    body_out.push_str("}\n")
+                    let wb_stmt = "$wb_name(pf_paq_ext, pf_mem$p0);"
+                    st.ray_paq_writeback = wb_stmt.clone()
+                    body_exit_stmt = "{ $wb_stmt $default_ret }"
+                }
+            } else {
+                fn_body.push_str("  thread uint* pf_mem$p0 = reinterpret_cast<thread uint*>(ctx.payload);\n")
+                fn_body.push_str("  [[maybe_unused]] uint v$p0 = 0u;\n")
+            }
         }
         if rp.params.len() >= 2u64 {
             let p1 = rp.params[1]
@@ -246,7 +328,7 @@ pub fn emit_ray_exports(
             fn_body.push_str("  thread uint* pf_mem$p1 = reinterpret_cast<thread uint*>(ctx.attributes);\n")
             fn_body.push_str("  [[maybe_unused]] uint v$p1 = 0u;\n")
         }
-        let _ = emit_common_body(mut fn_body, exp.ir, plan, empty_hints, cfg, mut st, default_ret, lut_scope)?
+        let _ = emit_common_body(mut fn_body, exp.ir, plan, empty_hints, cfg, mut st, body_exit_stmt, lut_scope)?
         mark_plan_and_double_flags(exp.ir, plan, mut st.flags)
         merge_helper_flags(mut all_flags, st.flags)
         all_wave.merge(st.wave_flags)
@@ -317,8 +399,8 @@ pub fn emit_ray_library(
     plans: [dxil_bind.RayExportPlan],
     cfg: dxil_bind.StageEmitConfig,
 ) -> EmittedLibrary fails { EmitError } {
-    if lib.profile.major != 6u8 || lib.profile.minor < 3u8 || lib.profile.minor > 8u8 {
-        fail .Unsupported("DXR library shader model ${lib.profile.profile()} (supported: lib_6_3..lib_6_8)")
+    if lib.profile.major != 6u8 || lib.profile.minor < 3u8 || lib.profile.minor > 9u8 {
+        fail .Unsupported("DXR library shader model ${lib.profile.profile()} (supported: lib_6_3..lib_6_9)")
     }
     emit_ray_exports(lib.exports.view_of(), plans, cfg)?
 }

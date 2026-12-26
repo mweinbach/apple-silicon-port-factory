@@ -13,7 +13,8 @@
 /// - `StateObject` compilation/linking (`dispatch_rays.lib.dxil`, `add_to_state_object_live`)
 ///   + `DispatchRays` SBT resolution (`UPLOAD` and `DEFAULT` heaps, local root constants,
 ///   any-hit `IgnoreHit`, miss index selection, and execution-time GPU SBT fault detection),
-/// - `procedural.lib.dxil` and `native_ray.dxil` compilation probes, plus `ray_paq.dxil`
+/// - `procedural.lib.dxil`, `native_ray.dxil`, and `ray_paq.dxil` (PAQ) compilation probes, plus
+///   genuine failing library negative control (`native_distance.dxil::Nested` / malformed bytes)
 ///   honest rejection.
 namespace d3d12_extras
 
@@ -285,7 +286,7 @@ test "dxr unit local root signature header helpers associations and paq rejectio
         assert rt_serialized_as_size(48u32)? == 256u64
         assert rt_serialized_as_size(49u32)? == 512u64
 
-        // `ray_paq.dxil` fails lowering honestly with a clear compile error.
+        // `ray_paq.dxil` (SM 6.6 PAQ) now lowers cleanly with masked stage-local payload copy-in/out.
         let paq = dxr_read_fixture("../crates/dxil-metal/tests/fixtures/ray_paq.dxil")?
         let so_paq = create_state_object(StateObjectDesc {
             object_type: STATE_OBJECT_TYPE_RAYTRACING_PIPELINE
@@ -293,12 +294,24 @@ test "dxr unit local root signature header helpers associations and paq rejectio
             shader_config: .Some(ShaderConfigSubobject { max_payload_size_in_bytes: 16u32, max_attribute_size_in_bytes: 8u32 })
             pipeline_config: .Some(PipelineConfigSubobject { max_trace_recursion_depth: 1u32 })
         })?
-        assert !so_paq.has_lowered_program()
-        let .Some(paq_err) = so_paq.compile_error() else {
-            std.r#test.fail_msg("expected compile_error for ray_paq.dxil")
+        assert so_paq.has_lowered_program()
+        assert so_paq.compile_error().is_none()
+
+        // Genuinely unsupported library export (`native_distance.dxil` includes nested `CallShader`
+        // `Nested`) fails lowering honestly with a clear compile error.
+        let nested_lib = dxr_read_fixture("../crates/d3d12-metal/tests/fixtures/native_distance.dxil")?
+        let so_nested = create_state_object(StateObjectDesc {
+            object_type: STATE_OBJECT_TYPE_RAYTRACING_PIPELINE
+            libraries: [DxilLibrarySubobject { bytecode: nested_lib }]
+            shader_config: .Some(ShaderConfigSubobject { max_payload_size_in_bytes: 16u32, max_attribute_size_in_bytes: 8u32 })
+            pipeline_config: .Some(PipelineConfigSubobject { max_trace_recursion_depth: 1u32 })
+        })?
+        assert !so_nested.has_lowered_program()
+        let .Some(nested_err) = so_nested.compile_error() else {
+            std.r#test.fail_msg("expected compile_error for native_distance.dxil (nested CallShader)")
             return
         }
-        assert paq_err.contains("payload access qualifiers")
+        assert nested_err.contains("nested CallShader")
 
         // Global root signature with RS_LOCAL_ROOT_SIGNATURE is rejected during lowering.
         let disp = dxr_read_fixture("../crates/d3d12-metal/tests/fixtures/dispatch_rays.lib.dxil")?

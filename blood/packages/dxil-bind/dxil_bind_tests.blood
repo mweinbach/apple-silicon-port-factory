@@ -1109,3 +1109,121 @@ test "atomic64 typed texture accepts non-fetching UMax and rejects fetching, cmp
     let rs_tl = covering_root_signature(tl, 0u32)?
     assert (try plan_shader(tl, .Some(rs_tl), opts)) is .Err(.Unsupported(_))
 }
+
+test "emu_vs check_repeatable rejects side effects and relaxes stage_in_mode" {
+    provide { std.sys.SystemFs } {
+        let gbase = "../crates/dxil-metal/tests/fixtures/geometry"
+        for name in ["Values.dxil", "Pull.dxil", "HeapValues.dxil"] {
+            let bytes = std.sys.Fs.read("$gbase/$name")?
+            let sh = dxil_parse.parse_container(bytes)?
+            // Default raster mode still rejects VS without SV_Position.
+            let raster_opts = shader_types.CompileOptions.default()
+            let rflags: u32 = if name == "HeapValues.dxil" {
+                dxbc_core.RS_CBV_SRV_UAV_HEAP_DIRECTLY_INDEXED
+            } else {
+                0u32
+            }
+            let rs_opt: Option<dxbc_core.RootSignatureDesc> = if !sh.resources.is_empty() || rflags != 0u32 {
+                .Some(covering_root_signature(sh, rflags)?)
+            } else {
+                .None
+            }
+            assert (try plan_shader(sh, rs_opt, raster_opts))
+                is .Err(.Unsupported(m)) && m == "raster vertex entry needs SV_Position"
+
+            // Emulated pre-GS accepts both MetalVertexFetch and SeparateFunction.
+            let emu_default = shader_types.CompileOptions.default()
+            emu_default.geometry_tessellation_emulation = true
+            let _ = plan_shader(sh, rs_opt, emu_default)?
+
+            let emu_sep = shader_types.CompileOptions.default()
+            emu_sep.geometry_tessellation_emulation = true
+            emu_sep.stage_in_mode = .SeparateFunction
+            let _ = plan_shader(sh, rs_opt, emu_sep)?
+        }
+
+        // HeapWrite.dxil writes a direct-heap UAV and must be rejected in emu_vs.
+        let hw_bytes = std.sys.Fs.read("$gbase/HeapWrite.dxil")?
+        let hw = dxil_parse.parse_container(hw_bytes)?
+        let hw_rs = covering_root_signature(hw, dxbc_core.RS_CBV_SRV_UAV_HEAP_DIRECTLY_INDEXED)?
+        let hw_opts = shader_types.CompileOptions.default()
+        hw_opts.geometry_tessellation_emulation = true
+        assert (try plan_shader(hw, .Some(hw_rs.clone()), hw_opts))
+            is .Err(.Unsupported(m)) && m.contains("UAV in a geometry pre-raster stage")
+        hw_opts.stage_in_mode = .SeparateFunction
+        assert (try plan_shader(hw, .Some(hw_rs), hw_opts))
+            is .Err(.Unsupported(m)) && m.contains("UAV in a geometry pre-raster stage")
+    }
+
+    // Synthetic check_emu_vs_repeatable checks for declared UAV, atomic, barrier, wave, RayQuery.
+    let base_vs = dxil_parse.Shader.new()
+    base_vs.blocks = [dxil_parse.Block.empty()]
+    let l0 = dxil_parse.Location { block: 0u64, instruction: 0u64 }
+    let f_dummy = push_val(mut base_vs, .Other, .Function("dx.op.dummy"))
+    check_emu_vs_repeatable(base_vs)?
+
+    let with_uav = base_vs.clone()
+    with_uav.resources.push(dxil_parse.Resource {
+        class: .Uav, id: 0u32, space: 0u32, register: 0u32, upper: .Some(0u32)
+        kind: .Raw, comparison_sampler: false, raster_ordered: false
+        globally_coherent: false, counter: false, name: "u0"
+    })
+    assert (try check_emu_vs_repeatable(with_uav)) is .Err(.Unsupported(m)) && m.contains("UAV")
+
+    for op in [78u32, 79u32, 80u32, 244u32, 245u32, 246u32, 110u32] {
+        let s = base_vs.clone()
+        s.blocks[0].code.push(dxil_parse.Inst { loc: l0, result: .None, op: .Dx { opcode: op, callee: f_dummy }, args: [] })
+        assert (try check_emu_vs_repeatable(s)) is .Err(.Unsupported(_))
+    }
+
+    let with_rq = base_vs.clone()
+    with_rq.blocks[0].code.push(dxil_parse.Inst { loc: l0, result: .None, op: .Dx { opcode: dxil_ray.OP_ALLOCATE_RAY_QUERY, callee: f_dummy }, args: [] })
+    assert (try check_emu_vs_repeatable(with_rq)) is .Err(.Unsupported(m)) && m.contains("ray query")
+
+    // calculateLOD (op 81) marks texture as sampled, sampler as read, and shader as derivative-using.
+    let ps = dxil_parse.Shader.new()
+    ps.entry = "ps_lod"
+    ps.wave = dxil_parse.WaveContext {
+        profile: .Some(dxbc_core.ProgramInfo { kind: .Pixel, major: 6u8, minor: 0u8, dxil_version: 0x100u32 })
+        size: .None
+        declared: false
+    }
+    ps.graphics = .Some(dxil_parse.GraphicsInterface { vertex: false, early_depth: false, inputs: [], outputs: [] })
+    ps.resources.push(dxil_parse.Resource {
+        class: .Srv, id: 0u32, space: 0u32, register: 0u32, upper: .Some(0u32)
+        kind: .Texture2d { component: 9u32 }, comparison_sampler: false, raster_ordered: false
+        globally_coherent: false, counter: false, name: "t0"
+    })
+    ps.resources.push(dxil_parse.Resource {
+        class: .Sampler, id: 0u32, space: 0u32, register: 0u32, upper: .Some(0u32)
+        kind: .Sampler, comparison_sampler: false, raster_ordered: false
+        globally_coherent: false, counter: false, name: "s0"
+    })
+    let f_ch = push_val(mut ps, .Other, .Function("dx.op.createHandle"))
+    let f_lod = push_val(mut ps, .Other, .Function("dx.op.calculateLOD.f32"))
+    let b0 = push_val(mut ps, dxil_parse.BYTE, .Bits(0u64))
+    let b3 = push_val(mut ps, dxil_parse.BYTE, .Bits(3u64))
+    let u0 = push_val(mut ps, dxil_parse.UINT, .Zero)
+    let bf = push_val(mut ps, dxil_parse.BOOL, .Zero)
+    let bt = push_val(mut ps, dxil_parse.BOOL, .Bits(1u64))
+    let f0 = push_val(mut ps, dxil_parse.FLOAT, .Zero)
+    let fu = push_val(mut ps, dxil_parse.FLOAT, .Undef)
+    let ht = push_val(mut ps, .Handle, .Result)
+    let hs = push_val(mut ps, .Handle, .Result)
+    let rl = push_val(mut ps, dxil_parse.FLOAT, .Result)
+    ps.blocks = [dxil_parse.Block {
+        code: [
+            dxil_parse.Inst { loc: dxil_parse.Location { block: 0u64, instruction: 0u64 }, result: .Some(ht), op: .Dx { opcode: 57u32, callee: f_ch }, args: [b0, u0, u0, bf] }
+            dxil_parse.Inst { loc: dxil_parse.Location { block: 0u64, instruction: 1u64 }, result: .Some(hs), op: .Dx { opcode: 57u32, callee: f_ch }, args: [b3, u0, u0, bf] }
+            dxil_parse.Inst { loc: dxil_parse.Location { block: 0u64, instruction: 2u64 }, result: .Some(rl), op: .Dx { opcode: 81u32, callee: f_lod }, args: [ht, hs, f0, f0, fu, bt] }
+        ]
+        exit: .Return
+    }]
+    let _ = rl
+    let ps_rs = covering_root_signature(ps, 0u32)?
+    let ps_plan = plan_shader(ps, .Some(ps_rs), shader_types.CompileOptions.default())?
+    assert ps_plan.access.len() == 2u64
+    assert ps_plan.access[0].read && ps_plan.access[0].sampled
+    assert ps_plan.access[1].read && ps_plan.access[1].sampler_lod == .Implicit
+    assert shader_uses_derivatives(ps)
+}

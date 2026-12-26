@@ -15,6 +15,31 @@ priv fn mask_start_col_u32(mask: u32) -> u32 {
     0u32
 }
 
+priv fn check_emu_vs_repeatable_plan(
+    shader: dxil_parse.Shader,
+    plan: dxil_bind.BindingPlan,
+) fails { EmitError } {
+    let has_atomic = for a in plan.access {
+        if a.atomic { break true }
+    } else {
+        false
+    }
+    if plan.memory.group_sync || has_atomic {
+        fail .Unsupported("group synchronization or atomic in a geometry pre-raster stage")
+    }
+    for a in plan.access {
+        if a.class == .Uav {
+            fail .Unsupported("UAV in a geometry pre-raster stage")
+        }
+        if a.kind == .AccelerationStructure {
+            fail .Unsupported("inline ray query in a geometry pre-raster stage")
+        }
+    }
+    try { dxil_bind.check_emu_vs_repeatable(shader)? } catch {
+        e => fail EmitError.from_bind(e)
+    }
+}
+
 priv fn emit_emulated_vertex_stage(
     mut out: std.bytes.Bytes,
     shader: dxil_parse.Shader,
@@ -25,6 +50,7 @@ priv fn emit_emulated_vertex_stage(
     mut st: EmitState,
     entry_name: str,
 ) fails { EmitError } {
+    check_emu_vs_repeatable_plan(shader, plan)?
     st.emulated_vs = true
     let lut_scope = "v_$entry_name"
     emit_constant_declarations(mut out, shader, plan, lut_scope)?

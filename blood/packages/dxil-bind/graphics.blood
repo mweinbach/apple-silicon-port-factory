@@ -858,13 +858,64 @@ pub fn shader_uses_derivatives(shader: dxil_parse.Shader) -> bool {
     for b in shader.blocks {
         for inst in b.code {
             if inst.op is .Dx { opcode, callee: _ } {
-                if opcode == 60u32 || opcode == 61u32 || opcode == 64u32 || (opcode >= 83u32 && opcode <= 86u32) {
+                if opcode == 60u32 || opcode == 61u32 || opcode == 64u32 || opcode == 81u32 || (opcode >= 83u32 && opcode <= 86u32) {
                     return true
                 }
             }
         }
     }
     false
+}
+
+/// Reject non-repeatable side effects or SIMD-grouping dependencies in an
+/// emulated pre-raster geometry/tessellation vertex stage (port of Rust
+/// `native_dxil::geometry::check_repeatable`). Pulling can evaluate a shared
+/// strip or leading vertex more than once across adjacent primitives.
+pub fn check_emu_vs_repeatable(shader: dxil_parse.Shader) fails { BindError } {
+    for r in shader.resources {
+        if r.class == .Uav {
+            fail .Unsupported("UAV in a geometry pre-raster stage")
+        }
+        if r.kind == .AccelerationStructure {
+            fail .Unsupported("inline ray query in a geometry pre-raster stage")
+        }
+    }
+    for b in shader.blocks {
+        for inst in b.code {
+            if inst.op is .Memory(.Atomic(_)) {
+                fail BindError.Unsupported("group synchronization or atomic in a geometry pre-raster stage")
+                    .at(inst.loc.to_string())
+            }
+            let .Dx { opcode, callee: _ } = inst.op else { continue }
+            if (opcode >= 78u32 && opcode <= 80u32)
+                || (opcode >= 244u32 && opcode <= 246u32)
+                || dxil_wave.is_wave_opcode(opcode)
+            {
+                fail BindError.Unsupported("atomic, barrier, wave or quad in a geometry pre-raster stage")
+                    .at(inst.loc.to_string())
+            }
+            if opcode == 67u32 || opcode == 69u32 || opcode == 70u32 || opcode == 140u32 {
+                fail BindError.Unsupported("UAV in a geometry pre-raster stage")
+                    .at(inst.loc.to_string())
+            }
+            if opcode == 216u32 && inst.args.len() >= 2u64 {
+                if property_basic_word(shader, inst.args[1]) is .Some(basic) {
+                    if (basic & PROP_UAV_BIT) != 0u32 {
+                        fail BindError.Unsupported("UAV in a geometry pre-raster stage")
+                            .at(inst.loc.to_string())
+                    }
+                    if (basic & 255u32) == 16u32 {
+                        fail BindError.Unsupported("inline ray query in a geometry pre-raster stage")
+                            .at(inst.loc.to_string())
+                    }
+                }
+            }
+            if dxil_ray.is_ray_query_opcode(opcode) {
+                fail BindError.Unsupported("inline ray query in a geometry pre-raster stage")
+                    .at(inst.loc.to_string())
+            }
+        }
+    }
 }
 
 /// Build `shader_types.StageInfo` (`Vertex`, `Fragment`, `LinkedFragment`, or
@@ -875,7 +926,7 @@ pub fn graphics_stage_info(
     pixel_plan: Option<PixelOutputPlan>,
     opts: shader_types.CompileOptions,
 ) -> shader_types.StageInfo fails { BindError } {
-    let emu_vs = g.vertex && opts.geometry_tessellation_emulation && opts.stage_in_mode == .SeparateFunction
+    let emu_vs = g.vertex && opts.geometry_tessellation_emulation
     if (opts.geometry_tessellation_emulation && !emu_vs)
         || (opts.input_topology.is_some() && !emu_vs)
         || (opts.stage_in_mode != .MetalVertexFetch && !emu_vs)
@@ -887,6 +938,7 @@ pub fn graphics_stage_info(
     }
     if g.vertex {
         if emu_vs {
+            check_emu_vs_repeatable(shader)?
             return .Vertex {
                 instance_id_index: -1i32
                 vertex_id_index: -1i32

@@ -479,7 +479,7 @@ priv fn emit_texture_op(
         emit_atomic_texture_load_store(mut out, shader, inst, r, is_local, st, op)?
         return
     }
-    let is_implicit = op == 60u32 || op == 61u32 || op == 64u32
+    let is_implicit = op == 60u32 || op == 61u32 || op == 64u32 || op == 81u32
     if is_implicit {
         let is_ps = if shader.geometry.is_none() && shader.graphics is .Some(g) { !g.vertex } else { false }
         if !is_ps {
@@ -533,6 +533,8 @@ priv fn emit_texture_op(
     if inst.result is .Some(id) {
         if op == 72u32 {
             out.push_str("    v$id = uint4(0u);\n")
+        } else if op == 81u32 {
+            out.push_str("    v$id = 0.0f;\n")
         } else {
             out.push_str("    v$id = $vec_ty(0);\n")
         }
@@ -685,6 +687,43 @@ priv fn emit_texture_op(
         } else {
             out.push_str("      v$id = pf_gather_cmp_2d(t.tex, $smp_slot.state, $gc, $ref_val);\n")
         }
+    } else if op == 81u32 {
+        let .Some(id) = inst.result else { fail .Invalid("calculateLOD missing result") }
+        if a.len() != 6u64 {
+            fail .Invalid("calculateLOD expects 6 operands")
+        }
+        let sidx = lookup_resource_idx(plan, a[1])?
+        let smp_r = plan.access[sidx]
+        if !srv || smp_r.kind != .Sampler || smp_r.comparison {
+            fail .Invalid("calculateLOD requires an SRV and ordinary sampler")
+        }
+        if shader_value(shader, a[5])?.data is .Result {
+            fail .Unsupported("dynamic calculateLOD clamp flag")
+        }
+        let clamped = shader_bits(shader, a[5])? != 0u64
+        let coords: Vec<str> = Vec.with_capacity(sh.axes)
+        for k in 0u64..sh.axes {
+            coords.push(value_str(shader, a[2u64 + k])?)
+        }
+        let smp_slot = table_expr_for(st, smp_r, "PFSampler", is_local_resource(st, sidx))?
+        let ext_kind = try {
+            dxil_wave.ExtResourceKind.from_dxil_parse(r.kind)?
+        } catch {
+            e => fail emit_err_from_wave(e)
+        }
+        let lod_expr = try {
+            dxil_wave.lower_calculate_lod(dxil_wave.CalculateLodRequest {
+                stage: plan.stage
+                kind: ext_kind
+                tex: "t.tex"
+                sampler: "$smp_slot.state"
+                coords
+                clamped
+            })?
+        } catch {
+            e => fail emit_err_from_wave(e)
+        }
+        out.push_str("      v$id = $lod_expr;\n")
     } else {
         fail .Unsupported("texture opcode $op")
     }

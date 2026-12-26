@@ -846,8 +846,8 @@ test "rejects excluded stages, SM 6.7+, ray, wave, 64-bit atomics, ROV, and resi
     assert (try emit_shader(sh69, p69, dxil_bind.OptHints.empty(), default_config()))
         is .Err(.Unsupported(m)) && m.contains("SM 6.0-6.8")
 
-    // Guarded/removed dead DXIL opcodes (58, 81, 87-89, 138) fail closed with Unsupported.
-    let dead_ops: [u32; 6] = [58u32, 81u32, 87u32, 88u32, 89u32, 138u32]
+    // Guarded/removed dead DXIL opcodes (58, 87-89, 138) fail closed with Unsupported.
+    let dead_ops: [u32; 5] = [58u32, 87u32, 88u32, 89u32, 138u32]
     for dop in dead_ops {
         let dsh = make_cs(6u8, [1u32, 1u32, 1u32])
         let dfn = push_val(mut dsh, .Other, .Function("dx.op.dead"))
@@ -1036,7 +1036,7 @@ test "emits fptoi64, fcmp nsz vs nnan, typed buffer atomic, and SM 6.8 barriers"
     assert em.msl.contains("v$r_nnan = (as_type<float>(0x41200000u) != as_type<float>(0x3f800000u));")
     assert em.msl.contains("threadgroup_barrier(")
 
-    // calculateLOD (op 81) rejected on both pixel and compute.
+    // calculateLOD (op 81) lowers clamped/unclamped on pixel and is rejected on compute.
     let ps = dxil_parse.Shader.new()
     ps.entry = "ps_lod"
     ps.wave = dxil_parse.WaveContext { profile: .Some(make_profile(.Pixel, 6u8, 0u8)), size: .None, declared: false }
@@ -1046,10 +1046,15 @@ test "emits fptoi64, fcmp nsz vs nnan, typed buffer atomic, and SM 6.8 barriers"
     let pf0 = push_val(mut ps, dxil_parse.FLOAT, .Zero)
     let pfu = push_val(mut ps, dxil_parse.FLOAT, .Undef)
     let pbt = push_val(mut ps, dxil_parse.BOOL, .Bits(1u64))
-    let pfn = push_val(mut ps, .Other, .Function("dx.op.calculateLOD"))
-    let plod = push_val(mut ps, dxil_parse.FLOAT, .Result)
+    let pbf = push_val(mut ps, dxil_parse.BOOL, .Zero)
+    let pfn = push_val(mut ps, .Other, .Function("dx.op.calculateLOD.f32"))
+    let plod_c = push_val(mut ps, dxil_parse.FLOAT, .Result)
+    let plod_u = push_val(mut ps, dxil_parse.FLOAT, .Result)
     ps.blocks = [dxil_parse.Block {
-        code: [inst_of(0, 0, .Some(plod), .Dx { opcode: 81u32, callee: pfn }, [ph_t, ph_s, pf0, pf0, pfu, pbt])]
+        code: [
+            inst_of(0, 0, .Some(plod_c), .Dx { opcode: 81u32, callee: pfn }, [ph_t, ph_s, pf0, pf0, pfu, pbt])
+            inst_of(0, 1, .Some(plod_u), .Dx { opcode: 81u32, callee: pfn }, [ph_t, ph_s, pf0, pf0, pfu, pbf])
+        ]
         exit: .Return
     }]
     let pt = table_access(.Srv, .Texture2d { component: 9u32 }, 0u32)
@@ -1061,7 +1066,9 @@ test "emits fptoi64, fcmp nsz vs nnan, typed buffer atomic, and SM 6.8 barriers"
     phm.insert(ph_t, 0u64)
     phm.insert(ph_s, 1u64)
     let pplan = make_manual_plan(.Fragment, ps, [pt, psmp], move phm)
-    assert (try emit_shader(ps, pplan, dxil_bind.OptHints.empty(), default_config())) is .Err(.Unsupported(_))
+    let pem = emit_shader(ps, pplan, dxil_bind.OptHints.empty(), default_config())?
+    assert pem.msl.contains("calculate_clamped_lod(")
+    assert pem.msl.contains("calculate_unclamped_lod(")
 
     // calculateLOD rejected on compute.
     let cs_lod = make_cs(6u8, [1u32, 1u32, 1u32])
@@ -1070,7 +1077,7 @@ test "emits fptoi64, fcmp nsz vs nnan, typed buffer atomic, and SM 6.8 barriers"
     let cf0 = push_val(mut cs_lod, dxil_parse.FLOAT, .Zero)
     let cfu = push_val(mut cs_lod, dxil_parse.FLOAT, .Undef)
     let cbt = push_val(mut cs_lod, dxil_parse.BOOL, .Bits(1u64))
-    let cfn = push_val(mut cs_lod, .Other, .Function("dx.op.calculateLOD"))
+    let cfn = push_val(mut cs_lod, .Other, .Function("dx.op.calculateLOD.f32"))
     let clod = push_val(mut cs_lod, dxil_parse.FLOAT, .Result)
     cs_lod.blocks[0] = dxil_parse.Block {
         code: [inst_of(0, 0, .Some(clod), .Dx { opcode: 81u32, callee: cfn }, [ch_t, ch_s, cf0, cf0, cfu, cbt])]

@@ -702,6 +702,20 @@ pub struct HullPair {
     pub patch_constant: Shader
 }
 
+/// Per-word byte-enable masks parsed from `!dx.dxrPayloadAnnotations` for a
+/// DXR `Miss`, `ClosestHit`, or `AnyHit` export's payload parameter.
+///
+/// Each 32-bit entry maps to one 4-byte payload word (`0xFF` copies the byte,
+/// `0x00` omits it). A zero-initialized stage-local copy is populated with
+/// `read_masks` on entry and written back with `write_masks` on exit (including
+/// `IgnoreHit` and `AcceptHitAndEndSearch` in `AnyHit`).
+@derive(Eq, Show)
+pub struct PayloadAccessMask {
+    pub bytes: u32
+    pub read_masks: Vec<u32>
+    pub write_masks: Vec<u32>
+}
+
 /// One decoded ray-tracing library export from `lib_6_*`.
 pub struct LibraryExport {
     pub func: dxbc_core.LibraryFunction
@@ -714,6 +728,8 @@ pub struct LibraryExport {
     pub symbols: Map<u64, u64>
     pub profile_minor: u8
     pub shader_flags: u64
+    /// Masked stage-local copy-in/out contract when `!dx.dxrPayloadAnnotations` is present.
+    pub payload_access: Option<PayloadAccessMask> = .None
 }
 
 /// Decoded DXR `lib_6_*` library container (validated `RDAT` + decoded exports).

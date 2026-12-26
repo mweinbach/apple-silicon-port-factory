@@ -1048,6 +1048,42 @@ priv fn texture_verify(
         plan.access[n].sampled = true
         plan.access[n].comparison = true
         plan.access[sampler].read = true
+    } else if op == 81u32 {
+        let is_ps = if ir.geometry.is_none() && ir.graphics is .Some(g) { !g.vertex } else { false }
+        if !is_ps {
+            fail .Unsupported("calculateLOD requires a pixel shader")
+        }
+        let s = texture_shape(r.kind)?
+        if s.ms {
+            fail .Invalid("calculateLOD cannot target a multisample texture")
+        }
+        check_signature(
+            ir,
+            name,
+            ty,
+            a,
+            "calculateLOD.f32",
+            FLOAT,
+            [h, h, FLOAT, FLOAT, FLOAT, BOOL],
+        )?
+        let sampler = require_handle(plan, a[1], "unresolved calculateLOD sampler")?
+        let smp = plan.access[sampler]
+        if !srv || smp.kind != .Sampler || smp.comparison {
+            fail .Invalid("calculateLOD requires an SRV and ordinary sampler")
+        }
+        for k in 0u64..s.axes {
+            ir.defined(a[2u64 + k])?
+        }
+        for k in s.axes..3u64 {
+            texture_absent(ir, a[2u64 + k])?
+        }
+        ir.defined(a[5])?
+        if ir.value(a[5])?.data is .Result {
+            fail .Unsupported("dynamic calculateLOD clamp flag")
+        }
+        plan.access[n].read = true
+        plan.access[n].sampled = true
+        plan.access[sampler].read = true
     } else {
         fail .Invalid("unknown texture operation")
     }

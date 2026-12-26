@@ -238,5 +238,19 @@ test "decodes and verifies all 392 tracked dxil fixtures" {
             return
         }
         assert mismatch.is_invalid()
+
+        // The sole `tests/fixtures` single-stage `Unsupported` is `ray_paq.dxil` (`lib_6_6`),
+        // which decodes cleanly through `parse_library_container` with PAQ masks populated.
+        let paq_bytes = std.sys.Fs.read("../crates/dxil-metal/tests/fixtures/ray_paq.dxil")?
+        assert (try parse_container(paq_bytes)) is .Err(.Unsupported(m)) && m.contains("Library")
+        let paq_lib = parse_library_container(paq_bytes)?
+        assert paq_lib.exports.len() == 2u64
+        let paq_masked: u64 = 0u64
+        for exp in paq_lib.exports {
+            if exp.payload_access.is_some() {
+                paq_masked += 1u64
+            }
+        }
+        assert paq_masked == 1u64
     }
 }

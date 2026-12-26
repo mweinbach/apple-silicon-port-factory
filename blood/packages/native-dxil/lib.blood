@@ -714,17 +714,16 @@ pub fn translate(req: CompileRequest) -> Translation fails { Error } {
     }
 }
 
-/// Translate a DXR 1.0/1.1 `lib_6_*` container to MSL 4.0 `[[visible]]` /
-/// `[[intersection]]` functions and a `pf_dispatch_rays` entry kernel.
-pub fn translate_library(
+priv fn translate_library_once(
     container: [u8],
+    selected: [str],
     global_rs: Option<dxbc_core.RootSignatureDesc>,
     local_rs: Option<dxbc_core.RootSignatureDesc>,
     max_payload_bytes: u32,
     max_attribute_bytes: u32,
 ) -> LibraryTranslation fails { Error } {
     let lib = try {
-        dxil_parse.parse_library_container(container)?
+        dxil_parse.parse_library_container_exports(container, selected)?
     } catch {
         e => fail Error.from_parse(e)
     }
@@ -765,6 +764,54 @@ pub fn translate_library(
         warnings: emitted.warnings
         producer: .NativeDxil
     }
+}
+
+/// Translate selected (or all, when `selected` is empty) exports of a DXR
+/// `lib_6_3..lib_6_9` container to MSL 4.0 `[[visible]]` / `[[intersection]]`
+/// functions and a `pf_dispatch_rays` entry kernel, retrying once via
+/// `llvm_bitcode.lower_dxil_container` on SM 6.9 / FP64 `Unsupported` errors.
+pub fn translate_library_exports(
+    container: [u8],
+    selected: [str],
+    global_rs: Option<dxbc_core.RootSignatureDesc>,
+    local_rs: Option<dxbc_core.RootSignatureDesc>,
+    max_payload_bytes: u32,
+    max_attribute_bytes: u32,
+) -> LibraryTranslation fails { Error } {
+    match (try translate_library_once(container, selected, global_rs, local_rs, max_payload_bytes, max_attribute_bytes)) {
+        .Ok(t) => move t
+        .Err(.Invalid(msg)) => fail .Invalid(msg)
+        .Err(.Unsupported(msg)) => {
+            if should_lower_dxil_for_error(msg) {
+                if (try llvm_bitcode.lower_dxil_container(container)) is .Ok(.Some(lowered)) {
+                    let t = translate_library_once(
+                        lowered.view_of(),
+                        selected,
+                        global_rs,
+                        local_rs,
+                        max_payload_bytes,
+                        max_attribute_bytes,
+                    )?
+                    t.warnings.push("lowered SM 6.9 / in-register FP64 via llvm_bitcode.lower_dxil_container")
+                    return t
+                }
+            }
+            fail .Unsupported(msg)
+        }
+    }
+}
+
+/// Translate a DXR 1.0/1.1 `lib_6_*` container to MSL 4.0 `[[visible]]` /
+/// `[[intersection]]` functions and a `pf_dispatch_rays` entry kernel.
+pub fn translate_library(
+    container: [u8],
+    global_rs: Option<dxbc_core.RootSignatureDesc>,
+    local_rs: Option<dxbc_core.RootSignatureDesc>,
+    max_payload_bytes: u32,
+    max_attribute_bytes: u32,
+) -> LibraryTranslation fails { Error } {
+    let empty: [str; 0] = []
+    translate_library_exports(container, empty, global_rs, local_rs, max_payload_bytes, max_attribute_bytes)?
 }
 
 /// Translate `container` using an explicit `profile`, `target`, and `opts`

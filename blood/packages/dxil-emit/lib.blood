@@ -184,6 +184,8 @@ priv struct EmitState {
     pub current_block: u64 = 0u64
     /// Compute basic blocks proved strictly group-uniform for Wave64 collectives by `dxil-opt`.
     pub wave64_uniform_blocks: Set<u64> = Set.new()
+    /// Masked PAQ copy-out statement executed before `IgnoreHit` / `AcceptHitAndEndSearch` returns.
+    pub ray_paq_writeback: str = ""
 }
 
 priv fn emit_state_new(native_half: bool) -> EmitState {
@@ -483,9 +485,6 @@ priv fn validate_stage_and_features(
                 }
                 .Dx { opcode: 71, callee: _ } => {
                     fail EmitError.Unsupported("tiled/sparse residency (checkAccessFullyMapped)").at(inst.loc.to_string())
-                }
-                .Dx { opcode: 81, callee: _ } => {
-                    fail EmitError.Unsupported("calculateLOD (opcode 81)").at(inst.loc.to_string())
                 }
                 .Dx { opcode: 87 | 88 | 89, callee: _ } => {
                     fail EmitError.Unsupported("eval interpolation intrinsic (opcode 87..=89)").at(inst.loc.to_string())
@@ -969,7 +968,7 @@ priv fn emit_dx_op(
         return
     }
     if op == 60u32 || op == 61u32 || op == 62u32 || op == 63u32 || op == 64u32
-        || op == 65u32 || op == 66u32 || op == 67u32 || op == 73u32 || op == 74u32
+        || op == 65u32 || op == 66u32 || op == 67u32 || op == 73u32 || op == 74u32 || op == 81u32
     {
         if inst.args.is_empty() { fail .Invalid("short texture intrinsic (opcode $op)") }
         emit_texture_op(mut out, shader, plan, hints, cfg, inst, op, mut st)?

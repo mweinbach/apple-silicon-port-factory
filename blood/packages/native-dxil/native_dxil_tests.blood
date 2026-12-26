@@ -690,6 +690,65 @@ test "sweeps all 392 tracked dxil fixtures end-to-end" {
         assert unsup_cmp_gather == 0u64
         assert unsup_parse_other == 3u64
         assert unsup_unclassified == 0u64
+
+        // Stage-aware 392-fixture tally: route `lib_6_*` (`ray_paq.dxil`) through
+        // `translate_library` and known pre-GS/pre-HS VS (#2-#8) through their real
+        // emulated modes -> 385/392 ok, 7 unsupported (0 invalid).
+        let routed_ok: u64 = 0u64
+        let routed_unsup: u64 = 0u64
+        let routed_inv: u64 = 0u64
+        let routed_emu_uav: u64 = 0u64
+        for path in files {
+            let data = std.sys.Fs.read(path)?
+            let is_lib = if (try dxbc_core.Container.parse(data)) is .Ok(c) {
+                if c.program() is .Some(p) { p.kind == .Library } else { false }
+            } else {
+                false
+            }
+            if is_lib {
+                match (try translate_library(data, .None, .None, 64u32, 32u32)) {
+                    .Ok(lt) => {
+                        assert !lt.msl.is_empty()
+                        routed_ok += 1u64
+                    }
+                    .Err(.Unsupported(_)) => routed_unsup += 1u64
+                    .Err(.Invalid(_)) => routed_inv += 1u64
+                }
+            } else if path.ends_with("/geometry/Values.dxil")
+                || path.ends_with("/geometry/Pull.dxil")
+                || path.ends_with("/geometry/HeapValues.dxil")
+                || path.ends_with("/geometry/HeapWrite.dxil")
+                || path.ends_with("/tessellation/comparison.vs.dxil")
+                || path.ends_with("/tessellation/heaps.vs.dxil")
+                || path.ends_with("/tessellation/layer.vs.dxil")
+            {
+                let req = CompileRequest.strict(data)
+                req.options.geometry_tessellation_emulation = true
+                if path.contains("/tessellation/") {
+                    req.options.input_topology = .Some(.Patch)
+                }
+                match (try translate(req)) {
+                    .Ok(_) => routed_ok += 1u64
+                    .Err(.Unsupported(m)) => {
+                        routed_unsup += 1u64
+                        if m.contains("UAV in a geometry pre-raster stage") {
+                            routed_emu_uav += 1u64
+                        }
+                    }
+                    .Err(.Invalid(_)) => routed_inv += 1u64
+                }
+            } else {
+                match (try translate_strict(data)) {
+                    .Ok(_) => routed_ok += 1u64
+                    .Err(.Unsupported(_)) => routed_unsup += 1u64
+                    .Err(.Invalid(_)) => routed_inv += 1u64
+                }
+            }
+        }
+        assert routed_ok == 385u64
+        assert routed_unsup == 7u64
+        assert routed_inv == 0u64
+        assert routed_emu_uav == 1u64
     }
 }
 

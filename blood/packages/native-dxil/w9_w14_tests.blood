@@ -2,8 +2,9 @@ namespace native_dxil
 
 // Comprehensive W9/W14 verification covering:
 // - AS/MS (`mesh.{as,ms}`, `mesh_direct.ms`, `mesh_wave.{as,ms}`, `mesh_lines.ms`, `guard_stages.ms`)
-// - DXR 1.0/1.1 `lib_6_*` (`dispatch_rays.lib` with local root signature, `procedural.lib`, `native_ray`,
-//   and honest rejection of `ray_paq` for `!dx.dxrPayloadAnnotations`)
+// - DXR 1.0/1.1 `lib_6_3..lib_6_9` (`dispatch_rays.lib` with local root signature, `procedural.lib`,
+//   `native_ray`, `ray_paq` with `!dx.dxrPayloadAnnotations`, `native_texture_69`, `native_vector`,
+//   and `native_distance` per-export selection)
 // - `Texture2dMs` and `Texture2dMsArray` load (`read(coord, sample)`) and `getDimensions`
 // - ROV (`standalone_ordered.ps`, `rov.ps`, `ordered_Words.ps`, `ordered_Heap.ps`, `ordered_routes_both.ps`)
 // - GS adjacency (`Adjacent`, `HeapAdjacent`), multi-stream (`Multiple`), and non-zero `row` indexing
@@ -37,7 +38,7 @@ priv fn make_local_cbv_rs(reg: u32, space: u32, words: u32) -> dxbc_core.RootSig
     }
 }
 
-test "w9 dxr 1.0/1.1 libraries compile cleanly on Metal 4 and reject PAQ honestly" {
+test "w9 dxr 1.0/1.1 and sm6.9 libraries compile cleanly on Metal 4 incl PAQ" {
     provide { std.sys.SystemFs, std.sys.SystemProcess, std.sys.SystemEnv } {
         let require_metal = std.sys.Env.var_non_empty("DXIL_REQUIRE_METAL") is .Some(v) && v != "0"
         let metal_opt = find_metal_compiler()
@@ -46,10 +47,16 @@ test "w9 dxr 1.0/1.1 libraries compile cleanly on Metal 4 and reject PAQ honestl
             return
         }
 
-        // `ray_paq.dxil` uses `!dx.dxrPayloadAnnotations` and must stay honestly rejected.
+        // `ray_paq.dxil` (`lib_6_6` with `!dx.dxrPayloadAnnotations`) compiles cleanly with
+        // masked stage-local payload copy-in/out for `Miss` `Copy`.
         let paq = std.sys.Fs.read("../crates/dxil-metal/tests/fixtures/ray_paq.dxil")?
-        let paq_res = try translate_library(paq, .None, .None, 64u32, 32u32)
-        assert paq_res is .Err(.Unsupported(m)) && m.contains("payload access qualifiers")
+        let paq_t = translate_library(paq, .None, .None, 64u32, 32u32)?
+        assert paq_t.producer == .NativeDxil
+        assert paq_t.entry_names.len() == 2u64
+        assert paq_t.msl.contains("pf_paq_ext")
+        assert paq_t.msl.contains("_paq_out(")
+        assert paq_t.export_stages.contains(.RayGeneration)
+        assert paq_t.export_stages.contains(.Miss)
 
         // `dispatch_rays.lib.dxil` exercises embedded global RS + local RS `RootConstants(2, b0, space1)`.
         let disp = std.sys.Fs.read("../crates/d3d12-metal/tests/fixtures/dispatch_rays.lib.dxil")?
@@ -80,12 +87,44 @@ test "w9 dxr 1.0/1.1 libraries compile cleanly on Metal 4 and reject PAQ honestl
         let nat_t = translate_library(nat_bytes, .None, .None, 64u32, 32u32)?
         assert nat_t.entry_names.len() == 10u64
 
+        // `native_texture_69.dxil` (`lib_6_9`) compiles all exports cleanly.
+        let tex69_bytes = std.sys.Fs.read("../crates/d3d12-metal/tests/fixtures/native_texture_69.dxil")?
+        let tex69_t = translate_library(tex69_bytes, .None, .None, 64u32, 32u32)?
+        assert tex69_t.entry_names.len() == 3u64
+
+        // `native_vector.dxil` (`lib_6_9`): `Distance` compiles; `Residency` & `Wide` stay Unsupported.
+        let vec_bytes = std.sys.Fs.read("../crates/d3d12-metal/tests/fixtures/native_vector.dxil")?
+        let vec_t = translate_library_exports(vec_bytes, ["Distance"], .None, .None, 64u32, 32u32)?
+        assert vec_t.entry_names.len() == 1u64
+        assert (try translate_library_exports(vec_bytes, ["Residency"], .None, .None, 64u32, 32u32))
+            is .Err(.Unsupported(m)) && m.contains("residency")
+        assert (try translate_library_exports(vec_bytes, ["Wide"], .None, .None, 64u32, 32u32))
+            is .Err(.Unsupported(_))
+
+        // `native_distance.dxil` (`lib_6_6`): main exports compile; `Nested` stays Unsupported.
+        let dist_bytes = std.sys.Fs.read("../crates/d3d12-metal/tests/fixtures/native_distance.dxil")?
+        let dist_t = translate_library_exports(
+            dist_bytes,
+            ["Distance", "DistanceHit", "DistanceMiss"],
+            .None,
+            .None,
+            64u32,
+            32u32,
+        )?
+        assert dist_t.entry_names.len() == 3u64
+        assert (try translate_library_exports(dist_bytes, ["Nested"], .None, .None, 64u32, 32u32))
+            is .Err(.Unsupported(m)) && m.contains("nested CallShader")
+
         if metal_opt is .Some(metal_bin) {
             std.r#test.with_temp_dir("native-dxil-dxr-m4-") { dir =>
                 let src = std.path.join(dir, "lib.metal")
+                assert_compiles_metal4(metal_bin, src, "ray_paq.lib", paq_t.msl)?
                 assert_compiles_metal4(metal_bin, src, "dispatch_rays.lib", disp_t.msl)?
                 assert_compiles_metal4(metal_bin, src, "procedural.lib", proc_t.msl)?
                 assert_compiles_metal4(metal_bin, src, "native_ray.lib", nat_t.msl)?
+                assert_compiles_metal4(metal_bin, src, "native_texture_69.lib", tex69_t.msl)?
+                assert_compiles_metal4(metal_bin, src, "native_vector.Distance", vec_t.msl)?
+                assert_compiles_metal4(metal_bin, src, "native_distance.lib", dist_t.msl)?
             }?
         }
     }
@@ -287,5 +326,146 @@ test "w14 pf_spec_flags toggle and fp64 lowering preserve exact binary64" {
         let f_t = translate_strict(fp64)?
         assert !f_t.warnings.is_empty()
         assert f_t.warnings[0].contains("lower_dxil_container")
+    }
+}
+
+test "w25 calculateLOD op 81 and emulated pre-GS/pre-HS VS compile on Metal 4" {
+    provide { std.sys.SystemFs, std.sys.SystemProcess, std.sys.SystemEnv } {
+        let require_metal = std.sys.Env.var_non_empty("DXIL_REQUIRE_METAL") is .Some(v) && v != "0"
+        let metal_opt = find_metal_compiler()
+        if require_metal && metal_opt.is_none() {
+            std.r#test.fail_msg("DXIL_REQUIRE_METAL=1 but xcrun -sdk macosx metal is unavailable")
+            return
+        }
+
+        // End-to-end calculateLOD (op 81) across 1D, 2D, 2DArray, 3D, Cube, clamped & unclamped.
+        let ps = dxil_parse.Shader.new()
+        ps.entry = "ps_calc_lod"
+        ps.wave = dxil_parse.WaveContext {
+            profile: .Some(dxbc_core.ProgramInfo { kind: .Pixel, major: 6u8, minor: 0u8, dxil_version: 0x100u32 })
+            size: .None
+            declared: false
+        }
+        ps.graphics = .Some(dxil_parse.GraphicsInterface {
+            vertex: false
+            early_depth: false
+            inputs: []
+            outputs: [
+                dxil_parse.SignatureField {
+                    id: 0u32, row: 0u32, name: "SV_Target", index: 0u32
+                    semantic: .Target, component: .Float, width: 1u32
+                    interpolation: .Undefined, register: 0u32, mask: 1u32
+                },
+            ]
+        })
+        ps.resources.push(dxil_parse.Resource {
+            class: .Srv, id: 0u32, space: 0u32, register: 0u32, upper: .Some(0u32)
+            kind: .Texture2d { component: 9u32 }, name: "t2", globally_coherent: false
+            counter: false, raster_ordered: false, comparison_sampler: false
+        })
+        ps.resources.push(dxil_parse.Resource {
+            class: .Srv, id: 1u32, space: 0u32, register: 1u32, upper: .Some(1u32)
+            kind: .Texture2dArray { component: 9u32 }, name: "t2a", globally_coherent: false
+            counter: false, raster_ordered: false, comparison_sampler: false
+        })
+        ps.resources.push(dxil_parse.Resource {
+            class: .Srv, id: 2u32, space: 0u32, register: 2u32, upper: .Some(2u32)
+            kind: .TextureCube { component: 9u32 }, name: "tc", globally_coherent: false
+            counter: false, raster_ordered: false, comparison_sampler: false
+        })
+        ps.resources.push(dxil_parse.Resource {
+            class: .Sampler, id: 0u32, space: 0u32, register: 0u32, upper: .Some(0u32)
+            kind: .Sampler, name: "s0", globally_coherent: false
+            counter: false, raster_ordered: false, comparison_sampler: false
+        })
+        let f_ch = rq_push_val(mut ps, .Other, .Function("dx.op.createHandle"))
+        let f_lod = rq_push_val(mut ps, .Other, .Function("dx.op.calculateLOD.f32"))
+        let f_out = rq_push_val(mut ps, .Other, .Function("dx.op.storeOutput.f32"))
+        let b0 = rq_push_val(mut ps, dxil_parse.BYTE, .Bits(0u64))
+        let b3 = rq_push_val(mut ps, dxil_parse.BYTE, .Bits(3u64))
+        let u0 = rq_push_val(mut ps, dxil_parse.UINT, .Zero)
+        let u1 = rq_push_val(mut ps, dxil_parse.UINT, .Bits(1u64))
+        let u2 = rq_push_val(mut ps, dxil_parse.UINT, .Bits(2u64))
+        let bf = rq_push_val(mut ps, dxil_parse.BOOL, .Zero)
+        let bt = rq_push_val(mut ps, dxil_parse.BOOL, .Bits(1u64))
+        let fc = rq_push_val(mut ps, dxil_parse.FLOAT, .Bits(0x3F00_0000u64))
+        let fu = rq_push_val(mut ps, dxil_parse.FLOAT, .Undef)
+        let ht2 = rq_push_val(mut ps, .Handle, .Result)
+        let ht2a = rq_push_val(mut ps, .Handle, .Result)
+        let htc = rq_push_val(mut ps, .Handle, .Result)
+        let hs = rq_push_val(mut ps, .Handle, .Result)
+        let l0 = rq_push_val(mut ps, dxil_parse.FLOAT, .Result)
+        let l1 = rq_push_val(mut ps, dxil_parse.FLOAT, .Result)
+        let l2 = rq_push_val(mut ps, dxil_parse.FLOAT, .Result)
+        let s01 = rq_push_val(mut ps, dxil_parse.FLOAT, .Result)
+        let s012 = rq_push_val(mut ps, dxil_parse.FLOAT, .Result)
+        ps.blocks = [dxil_parse.Block {
+            code: [
+                rq_inst(0, 0, .Some(ht2), 57u32, f_ch, [b0, u0, u0, bf])
+                rq_inst(0, 1, .Some(ht2a), 57u32, f_ch, [b0, u1, u1, bf])
+                rq_inst(0, 2, .Some(htc), 57u32, f_ch, [b0, u2, u2, bf])
+                rq_inst(0, 3, .Some(hs), 57u32, f_ch, [b3, u0, u0, bf])
+                rq_inst(0, 4, .Some(l0), 81u32, f_lod, [ht2, hs, fc, fc, fu, bt])
+                rq_inst(0, 5, .Some(l1), 81u32, f_lod, [ht2a, hs, fc, fc, fu, bf])
+                rq_inst(0, 6, .Some(l2), 81u32, f_lod, [htc, hs, fc, fc, fc, bt])
+                dxil_parse.Inst { loc: dxil_parse.Location { block: 0u64, instruction: 7u64 }, result: .Some(s01), op: .Binary { code: 0u32, flags: 0u32 }, args: [l0, l1] }
+                dxil_parse.Inst { loc: dxil_parse.Location { block: 0u64, instruction: 8u64 }, result: .Some(s012), op: .Binary { code: 0u32, flags: 0u32 }, args: [s01, l2] }
+                rq_inst(0, 9, .None, 5u32, f_out, [u0, u0, b0, s012])
+            ]
+            exit: .Return
+        }]
+        let rs = dxil_bind.covering_root_signature(ps, 0u32)?
+        let opts = shader_types.CompileOptions.default()
+        let plan = dxil_bind.plan_shader(ps, .Some(rs.clone()), opts)?
+        let opt_res = dxil_opt.optimize_default(ps, plan, .Some(rs), plan.config)?
+        let em = dxil_emit.emit_shader(opt_res.shader, opt_res.plan, opt_res.hints, opt_res.plan.config)?
+        assert em.msl.contains("texture2d<float, access::sample>")
+        assert em.msl.contains("calculate_clamped_lod(")
+        assert em.msl.contains("calculate_unclamped_lod(")
+
+        // Pre-GS (`pf_geometry_object_v3`) & pre-HS (`pf_tess_vertex_v2`) VS (#2-#7) pass
+        // with default `stage_in_mode` (relaxed), while `HeapWrite` (#8) is rejected.
+        let emu_cases: Vec<(str, bool, str)> = [
+            ("../crates/dxil-metal/tests/fixtures/geometry/Values.dxil", false, "pf_geometry_object_v3")
+            ("../crates/dxil-metal/tests/fixtures/geometry/Pull.dxil", false, "pf_geometry_object_v3")
+            ("../crates/dxil-metal/tests/fixtures/geometry/HeapValues.dxil", false, "pf_geometry_object_v3")
+            ("../crates/dxil-metal/tests/fixtures/tessellation/comparison.vs.dxil", true, "pf_tess_vertex_v2")
+            ("../crates/dxil-metal/tests/fixtures/tessellation/heaps.vs.dxil", true, "pf_tess_vertex_v2")
+            ("../crates/dxil-metal/tests/fixtures/tessellation/layer.vs.dxil", true, "pf_tess_vertex_v2")
+        ]
+        // Default raster mode still rejects `Pull` and `HeapWrite` (no SV_Position).
+        for neg in [
+            "../crates/dxil-metal/tests/fixtures/geometry/Pull.dxil",
+            "../crates/dxil-metal/tests/fixtures/geometry/HeapWrite.dxil",
+        ] {
+            let nb = std.sys.Fs.read(neg)?
+            assert (try translate_strict(nb)) is .Err(.Unsupported(m)) && m == "raster vertex entry needs SV_Position"
+        }
+        // `HeapWrite` is rejected by `check_repeatable` in emulated `emu_vs` mode too.
+        let hw = std.sys.Fs.read("../crates/dxil-metal/tests/fixtures/geometry/HeapWrite.dxil")?
+        let hw_req = CompileRequest.strict(hw)
+        hw_req.options.geometry_tessellation_emulation = true
+        assert (try translate(hw_req)) is .Err(.Unsupported(m)) && m.contains("UAV in a geometry pre-raster stage")
+
+        std.r#test.with_temp_dir("native-dxil-w25-m4-") { dir =>
+            let src = std.path.join(dir, "w25.metal")
+            if metal_opt is .Some(metal_bin) {
+                assert_compiles_metal4(metal_bin, src, "calculateLOD", em.msl)?
+            }
+            for c in emu_cases {
+                let (fp, is_tess, expected_entry) = c
+                let data = std.sys.Fs.read(fp)?
+                let req = CompileRequest.strict(data)
+                req.options.geometry_tessellation_emulation = true
+                if is_tess {
+                    req.options.input_topology = .Some(.Patch)
+                }
+                let t = translate(req)?
+                assert t.entry_name == expected_entry
+                if metal_opt is .Some(metal_bin) {
+                    assert_compiles_metal4(metal_bin, src, fp, t.msl)?
+                }
+            }
+        }?
     }
 }

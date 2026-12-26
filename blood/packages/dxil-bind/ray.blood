@@ -80,6 +80,8 @@ pub struct RayExportPlan {
     pub loaded_handles: Map<u64, u64>
     pub params: Vec<u64>
     pub param_sizes: Vec<u32>
+    /// Stage-local PAQ copy-in/out masks when `!dx.dxrPayloadAnnotations` is present.
+    pub payload_access: Option<dxil_parse.PayloadAccessMask> = .None
 }
 
 priv fn ray_stage_from_kind(kind: dxbc_core.ProgramKind) -> dxil_ray.RayStageKind fails { BindError } {
@@ -396,6 +398,11 @@ pub fn plan_library_export(
             } else if dxil_ray.is_ray_trace_or_lib_opcode(opcode) {
                 // System values, ignoreHit, acceptHitAndEndSearch, callShader, createHandleForLib.
                 if opcode != dxil_ray.OP_CREATE_HANDLE_FOR_LIB {
+                    if opcode == dxil_ray.OP_RT_CALL_SHADER && ray_stage == .Callable {
+                        fail BindError.Unsupported(
+                            "nested CallShader requires an independent callable depth bound",
+                        ).at(inst.loc.to_string())
+                    }
                     let rop = try { dxil_ray.RayTraceOp.from_opcode(opcode)? } catch {
                         e => fail bind_err_from_ray(e).at(inst.loc.to_string())
                     }
@@ -476,6 +483,7 @@ pub fn plan_library_export(
         loaded_handles
         params: exp.params.clone()
         param_sizes: exp.param_sizes.clone()
+        payload_access: exp.payload_access.clone()
     }
 }
 

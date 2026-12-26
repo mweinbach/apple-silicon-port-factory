@@ -1,0 +1,109 @@
+// SPDX-License-Identifier: MIT OR Apache-2.0
+namespace dxil_emit
+
+// Wave 25 DXIL emission tests covering masked DXR PAQ copy-in/out across
+// `ClosestHit`, `AnyHit` (`IgnoreHit`, `AcceptHitAndEndSearch`, normal return),
+// and the `emit_emulated_vertex_stage` repeatability guard.
+
+test "emits masked PAQ copy-in/out for ClosestHit, AnyHit exits, and guards emu_vs" {
+    // 1. ClosestHit with read-only word 0 and no write access -> no writeback helper emitted.
+    let chit_ir = dxil_parse.Shader.new()
+    chit_ir.entry = "ChitRo"
+    let cp0 = push_val(mut chit_ir, .Pointer { space: 0u32, scalar: .None }, .Address { base: 0u64, bytes: 0u32 })
+    let cp1 = push_val(mut chit_ir, .Pointer { space: 0u32, scalar: .None }, .Address { base: 1u64, bytes: 0u32 })
+    chit_ir.blocks = [dxil_parse.Block.empty()]
+    let chit_exp = dxil_parse.LibraryExport {
+        func: dxbc_core.LibraryFunction {
+            name: "ChitRo", unmangled_name: "ChitRo", kind: .ClosestHit
+            payload_size: 8u32, attribute_size: 8u32, features: 0u64, min_shader_target: 0u32
+        }
+        ir: chit_ir.clone()
+        params: [cp0, cp1]
+        param_sizes: [8u32, 8u32]
+        record_bytes: Map.new()
+        symbols: Map.new()
+        profile_minor: 6u8
+        shader_flags: 0u64
+        payload_access: .Some(dxil_parse.PayloadAccessMask {
+            bytes: 8u32
+            read_masks: [0xFFFF_FFFFu32, 0u32]
+            write_masks: [0u32, 0u32]
+        })
+    }
+    let chit_rp = dxil_bind.plan_library_export(chit_exp, .None, .None, 16u32, 8u32)?
+    let chit_em = emit_ray_exports([chit_exp], [chit_rp], default_config())?
+    assert chit_em.msl.contains("thread uint pf_mem0[2] = {};")
+    assert chit_em.msl.contains("pf_mem0[0] = pf_paq_ext[0];")
+    assert !chit_em.msl.contains("pf_mem0[1] = pf_paq_ext[1];")
+    assert !chit_em.msl.contains("_paq_out(")
+
+    // 2. AnyHit with word 1 partial write mask and IgnoreHit + AcceptHitAndEndSearch + return.
+    let ah_ir = dxil_parse.Shader.new()
+    ah_ir.entry = "AhMask"
+    let ap0 = push_val(mut ah_ir, .Pointer { space: 0u32, scalar: .None }, .Address { base: 0u64, bytes: 0u32 })
+    let ap1 = push_val(mut ah_ir, .Pointer { space: 0u32, scalar: .None }, .Address { base: 1u64, bytes: 0u32 })
+    let f_ign = push_val(mut ah_ir, .Other, .Function("dx.op.ignoreHit"))
+    let f_acc = push_val(mut ah_ir, .Other, .Function("dx.op.acceptHitAndEndSearch"))
+    let c0 = push_val(mut ah_ir, dxil_parse.UINT, .Zero)
+    ah_ir.blocks = [
+        dxil_parse.Block {
+            code: []
+            exit: .Switch {
+                selector: c0
+                default_target: 3u64
+                cases: [
+                    dxil_parse.SwitchCase { value: 1u32, target: 1u64 },
+                    dxil_parse.SwitchCase { value: 2u32, target: 2u64 },
+                ]
+            }
+        }
+        dxil_parse.Block {
+            code: [inst_of(1, 0, .None, .Dx { opcode: dxil_ray.OP_RT_IGNORE_HIT, callee: f_ign }, [])]
+            exit: .Return
+        }
+        dxil_parse.Block {
+            code: [inst_of(2, 0, .None, .Dx { opcode: dxil_ray.OP_RT_ACCEPT_HIT_AND_END_SEARCH, callee: f_acc }, [])]
+            exit: .Return
+        }
+        dxil_parse.Block.empty()
+    ]
+    let ah_exp = dxil_parse.LibraryExport {
+        func: dxbc_core.LibraryFunction {
+            name: "AhMask", unmangled_name: "AhMask", kind: .AnyHit
+            payload_size: 8u32, attribute_size: 8u32, features: 0u64, min_shader_target: 0u32
+        }
+        ir: ah_ir.clone()
+        params: [ap0, ap1]
+        param_sizes: [8u32, 8u32]
+        record_bytes: Map.new()
+        symbols: Map.new()
+        profile_minor: 6u8
+        shader_flags: 0u64
+        payload_access: .Some(dxil_parse.PayloadAccessMask {
+            bytes: 8u32
+            read_masks: [0u32, 0x0000_FFFFu32]
+            write_masks: [0u32, 0x0000_FFFFu32]
+        })
+    }
+    let ah_rp = dxil_bind.plan_library_export(ah_exp, .None, .None, 16u32, 8u32)?
+    let ah_em = emit_ray_exports([ah_exp], [ah_rp], default_config())?
+    assert ah_em.msl.contains("pf_mem0[1] = pf_paq_ext[1] & 0x0000ffffu;")
+    assert ah_em.msl.contains("dst[1] = (dst[1] & 0xffff0000u) | (src[1] & 0x0000ffffu);")
+    assert ah_em.msl.contains("pf_paq_ext, pf_mem0); return PF_ANYHIT_IGNORE; }")
+    assert ah_em.msl.contains("pf_paq_ext, pf_mem0); return PF_ANYHIT_ACCEPT_AND_END; }")
+    assert ah_em.msl.contains("pf_paq_ext, pf_mem0); return PF_ANYHIT_ACCEPT; }")
+
+    // 3. Emulated pre-raster VS rejects a manual plan carrying a UAV even without shader.resources.
+    let evs = dxil_parse.Shader.new()
+    evs.entry = "EmuUav"
+    evs.wave = dxil_parse.WaveContext { profile: .Some(make_profile(.Vertex, 6u8, 6u8)), size: .None, declared: false }
+    evs.graphics = .Some(dxil_parse.GraphicsInterface { vertex: true, early_depth: false, inputs: [], outputs: [] })
+    evs.blocks = [dxil_parse.Block.empty()]
+    let eplan = make_manual_plan(.Vertex, evs, [table_access(.Uav, .Raw, 0u32)], Map.new())
+    eplan.config.geometry_tessellation_emulation = true
+    let ecfg = default_config()
+    ecfg.geometry_tessellation_emulation = true
+    ecfg.function_name = "pf_geometry_object_v3"
+    assert (try emit_shader(evs, eplan, dxil_bind.OptHints.empty(), ecfg))
+        is .Err(.Unsupported(m)) && m.contains("UAV in a geometry pre-raster stage")
+}

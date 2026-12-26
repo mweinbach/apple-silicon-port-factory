@@ -633,7 +633,37 @@ test "parse_rdat_exports, parse_library_container, and import_module_functions" 
         assert fns.len() == 2u64
 
         let paq = std.sys.Fs.read("../crates/dxil-metal/tests/fixtures/ray_paq.dxil")?
-        assert (try parse_library_container(paq)) is .Err(.Unsupported(_))
+        let paq_lib = parse_library_container(paq)?
+        assert paq_lib.profile.major == 6u8 && paq_lib.profile.minor == 6u8
+        assert paq_lib.exports.len() == 2u64
+        let saw_copy = false
+        let saw_launch = false
+        for exp in paq_lib.exports {
+            if exp.func.unmangled_name == "Copy" {
+                saw_copy = true
+                let .Some(pm) = exp.payload_access else {
+                    std.r#test.fail_msg("expected PAQ mask on Miss Copy")
+                    return
+                }
+                assert pm.bytes == 4u32
+                assert pm.read_masks == [0xFFFF_FFFFu32]
+                assert pm.write_masks == [0xFFFF_FFFFu32]
+            } else if exp.func.unmangled_name == "Launch" {
+                saw_launch = true
+                assert exp.payload_access.is_none()
+            }
+        }
+        assert saw_copy && saw_launch
+
+        // Per-export selection + SM 6.9 library admission.
+        let vec69 = std.sys.Fs.read("../crates/d3d12-metal/tests/fixtures/native_vector.dxil")?
+        let vec_dist = parse_library_container_exports(vec69, ["Distance"])?
+        assert vec_dist.profile.minor == 9u8
+        assert vec_dist.exports.len() == 1u64
+        assert vec_dist.exports[0].func.unmangled_name == "Distance"
+        assert (try parse_library_container_exports(vec69, ["Residency"])) is .Err(.Unsupported(_))
+        assert (try parse_library_container_exports(vec69, ["Wide"])) is .Err(.Unsupported(_))
+        assert (try parse_library_container_exports(vec69, ["NoSuchExport"])) is .Err(.Invalid(_))
     }
 }
 
@@ -720,4 +750,60 @@ test "native 16-bit layout, f16 textures, msad, amd ags, and atomic64 resource p
         let mf = parse_container(std.sys.Fs.read("$base/min_float.dxil")?)?
         assert !mf.native_16bit
     }
+}
+
+test "PAQ metadata parsing enforces stage shifts, reserved bits, and unknown tags" {
+    let ir = Shader.new()
+    ir.values.push(Value { ty: UINT, data: .Bits(0u64) })       // %0 = tag 0
+    ir.values.push(Value { ty: UINT, data: .Bits(0x0313u64) })  // %1 = caller RW, chit R, miss RW, ah none
+    ir.values.push(Value { ty: UINT, data: .Bits(0x2103u64) })  // %2 = caller RW, chit none, miss R, ah W
+    ir.values.push(Value { ty: .Other, data: .Undef })          // %3 = struct.P undef
+    ir.values.push(Value { ty: UINT, data: .Bits(1u64) })       // %4 = bad tag 1
+    ir.values.push(Value { ty: UINT, data: .Bits(0x4000u64) })  // %5 = reserved bit
+    ir.values.push(Value { ty: .Pointer { space: 0u32, scalar: .None }, data: .Address { base: 6u64, bytes: 0u32 } }) // %6
+    let types: Vec<LlvmType> = [
+        .Plain(UINT),                 // T0 = i32
+        .Struct("struct.P", [0u64, 0u64]), // T1 = { i32, i32 }
+        .Pointer(1u64, 0u32),         // T2 = %struct.P*
+    ]
+    let vtypes: Vec<u64> = [0u64, 0u64, 0u64, 1u64, 0u64, 0u64, 2u64]
+    let names: Map<str, Vec<u64>> = Map.new()
+    names.insert("dx.dxrPayloadAnnotations", [7u64]) // node 8 (1-based)
+    let md = Metadata {
+        nodes: [
+            StreamRecord { code: MD_VALUE, data: [0u64, 0u64] }, // 1: i32 0
+            StreamRecord { code: MD_VALUE, data: [0u64, 1u64] }, // 2: 0x0313
+            StreamRecord { code: MD_VALUE, data: [0u64, 2u64] }, // 3: 0x2103
+            StreamRecord { code: MD_VALUE, data: [1u64, 3u64] }, // 4: struct.P undef
+            StreamRecord { code: MD_NODE, data: [1u64, 2u64] },  // 5: {0, 0x0313}
+            StreamRecord { code: MD_NODE, data: [1u64, 3u64] },  // 6: {0, 0x2103}
+            StreamRecord { code: MD_NODE, data: [5u64, 6u64] },  // 7: field list
+            StreamRecord { code: MD_NODE, data: [1u64, 4u64, 7u64] }, // 8: {0, undef, fields}
+        ]
+        names
+    }
+    let tbl = parse_payload_annotations(md, ir, types.view_of(), vtypes.view_of())?
+    let chit = build_payload_access_mask(tbl, types.view_of(), vtypes.view_of(), 6u64, 8u32, 4u32)?
+    assert chit.read_masks == [0xFFFF_FFFFu32, 0u32]
+    assert chit.write_masks == [0u32, 0u32]
+    let miss = build_payload_access_mask(tbl, types.view_of(), vtypes.view_of(), 6u64, 8u32, 8u32)?
+    assert miss.read_masks == [0xFFFF_FFFFu32, 0xFFFF_FFFFu32]
+    assert miss.write_masks == [0xFFFF_FFFFu32, 0u32]
+    let ah = build_payload_access_mask(tbl, types.view_of(), vtypes.view_of(), 6u64, 8u32, 12u32)?
+    assert ah.read_masks == [0u32, 0u32]
+    assert ah.write_masks == [0u32, 0xFFFF_FFFFu32]
+
+    // Reserved qualifier bits fail honestly with Unsupported.
+    let bad_res = md.clone()
+    bad_res.nodes[1] = StreamRecord { code: MD_VALUE, data: [0u64, 5u64] }
+    assert (try parse_payload_annotations(bad_res, ir, types.view_of(), vtypes.view_of())) is .Err(.Unsupported(_))
+
+    // Unknown section tag fails honestly with Unsupported.
+    let bad_tag = md.clone()
+    bad_tag.nodes[0] = StreamRecord { code: MD_VALUE, data: [0u64, 4u64] }
+    assert (try parse_payload_annotations(bad_tag, ir, types.view_of(), vtypes.view_of())) is .Err(.Unsupported(_))
+
+    // Missing payload struct entry fails honestly with Unsupported.
+    let empty_tbl: Map<u64, Vec<u32>> = Map.new()
+    assert (try build_payload_access_mask(empty_tbl, types.view_of(), vtypes.view_of(), 6u64, 8u32, 8u32)) is .Err(.Unsupported(_))
 }
