@@ -1,0 +1,339 @@
+// SPDX-License-Identifier: MIT OR Apache-2.0
+/// Live unit tests for `W25-1B` (`WAVE_OP_MF_MEDIA_OP` `0x1603:10..=32` and
+/// `WAVE_OP_DSTORAGE_CODEC_OP` `0x1605:20..=65`, backed by
+/// `native/media_codec_bridge.{h,c}` and `wave_host_t4_media{,_b}.blood`).
+namespace port_runner
+
+priv fn w25_t4m_call_spill(
+    subop: u64,
+    flags: u16,
+    a0: u64,
+    a1: u64,
+    a2: u64,
+    a3: u64,
+    in_buf: [u8],
+    init_cap: u64,
+) -> (i32, port_wave_abi.WaveHostRep, Vec<u8>) needs {
+    port_wave_abi.WaveHostSys,
+    port_guest_mem.GuestMemSys,
+} {
+    let out = Vec.zeroed_u8(if init_cap == 0u64 { 1u64 } else { init_cap })
+    let (rc, rep) = wave_test_call_bufs(
+        port_wave_abi.WAVE_OP_DSTORAGE_CODEC_OP, subop, flags, a0, a1, a2, a3, in_buf, mut out.view_of_mut(),
+    )
+    if rc == port_wave_abi.WAVE_HOST_OK {
+        return (rc, move rep, out.slice(0u64, std.num.min(rep.out_len.to_u64(), out.len())))
+    }
+    if rc == port_wave_abi.WAVE_HOST_BUFFER_TOO_SMALL && rep.r3 != 0u64 {
+        let need = rep.out_len.to_u64()
+        let full = Vec.zeroed_u8(need)
+        let empty: [u8; 0] = []
+        let (src, srep) = wave_test_call_bufs(
+            port_wave_abi.WAVE_OP_DSTORAGE_CODEC_OP, 38u64, 0u16, rep.r3, 0u64, 0u64, 0u64, empty, mut full.view_of_mut(),
+        )
+        assert src == port_wave_abi.WAVE_HOST_OK && srep.out_len.to_u64() == need && srep.r1 == 0u64
+        // Second take of freed spill token must fail cleanly.
+        let (src2, _) = wave_test_call_bufs(
+            port_wave_abi.WAVE_OP_DSTORAGE_CODEC_OP, 38u64, 0u16, rep.r3, 0u64, 0u64, 0u64, empty, mut full.view_of_mut(),
+        )
+        assert src2 == port_wave_abi.WAVE_HOST_NOT_FOUND
+        return (port_wave_abi.WAVE_HOST_OK, move rep, move full)
+    }
+    (rc, move rep, [])
+}
+
+priv fn w25_t4m_apply_wops(mut file: Vec<u8>, raw: [u8]) {
+    let cnt = wave_rd_u32_le(raw, 0u64) ?? 0u32
+    let off: u64 = 4u64
+    for _ in 0u32..cnt {
+        let kind = raw[off]
+        let pos = wave_rd_u64_le(raw, off + 4u64) ?? 0u64
+        let dlen = (wave_rd_u32_le(raw, off + 12u64) ?? 0u32).to_u64()
+        off += 16u64
+        let target = if kind == 1u8 { pos } else { file.len() }
+        while file.len() < target + dlen { file.push(0u8) }
+        for i in 0u64..dlen { file[target + i] = raw[off + i] }
+        off += dlen
+    }
+}
+
+priv fn w25_t4m_verify_all() needs {
+    port_wave_abi.WaveHostSys,
+    port_guest_mem.GuestMemSys,
+} {
+    let empty_in: [u8; 0] = []
+    let empty_out: [u8; 0] = []
+    win32_rt_base.tls_set_last_error(0x5A5Au32)
+
+    // 1. 0x1605:20 H.264 probe (both `a0=1` and `wgfx` `flags=1`), forged-handle safety.
+    let (rp0, rr0) = wave_test_call_op(port_wave_abi.WAVE_OP_DSTORAGE_CODEC_OP, 20u64, 1u64, 0u64, 0u64, 0u64)
+    assert rp0 == port_wave_abi.WAVE_HOST_OK && rr0.r0 == 1u64
+    let (rp1, rr1) = wave_test_call_bufs(port_wave_abi.WAVE_OP_DSTORAGE_CODEC_OP, 20u64, 1u16, 0u64, 0u64, 0u64, 0u64, empty_in, mut empty_out)
+    assert rp1 == port_wave_abi.WAVE_HOST_OK && rr1.r0 == 1u64
+    assert wave_test_call_op(port_wave_abi.WAVE_OP_DSTORAGE_CODEC_OP, 24u64, 0xDEAD_BEEFu64, 0u64, 0u64, 0u64).0 == port_wave_abi.WAVE_HOST_NOT_FOUND
+    assert wave_test_call_op(port_wave_abi.WAVE_OP_DSTORAGE_CODEC_OP, 25u64, 0xDEAD_BEEFu64, 0u64, 0u64, 0u64).0 == port_wave_abi.WAVE_HOST_OK
+
+    // 2. VideoToolbox H.264 encode (64x64 BGRA) -> avcC config -> decode roundtrip (both packed I420 and wgfx raw NV12).
+    let enc_req = port_wave_abi.WaveHostReq.for_op(port_wave_abi.WAVE_OP_DSTORAGE_CODEC_OP)
+    enc_req.subop = 37u64
+    enc_req.a0 = 0u64 // H264
+    enc_req.a1 = 0u64 // BGRA32
+    enc_req.a2 = 64u64
+    enc_req.a3 = 64u64
+    enc_req.a4 = 30u64
+    enc_req.a5 = 1u64
+    enc_req.a6 = 200_000u64
+    let enc_rep = port_wave_abi.WaveHostRep.zero()
+    assert port_wave_abi.host_call(mut enc_req, mut enc_rep) == port_wave_abi.WAVE_HOST_OK
+    assert enc_rep.r0 != 0u64 && enc_rep.r1 == 0u64
+    let eh = enc_rep.r0
+    let bgra = Vec.zeroed_u8(64u64 * 64u64 * 4u64)
+    for i in 0u64..(64u64 * 64u64) {
+        bgra[i * 4u64] = 180u8
+        bgra[i * 4u64 + 1u64] = 100u8
+        bgra[i * 4u64 + 2u64] = 40u8
+        bgra[i * 4u64 + 3u64] = 255u8
+    }
+    let (erc0, erep0, ep0) = w25_t4m_call_spill(26u64, 0u16, eh, 0u64, 0u64, 0u64, bgra.view_of(), 16u64) // force spill!
+    assert erc0 == port_wave_abi.WAVE_HOST_OK && erep0.r1 == 0u64
+    let (frc, frep, ep1) = w25_t4m_call_spill(27u64, 0u16, eh, 0u64, 0u64, 0u64, empty_in, 4096u64)
+    assert frc == port_wave_abi.WAVE_HOST_OK && frep.r1 == 0u64
+    let (crc, crep, avcc) = w25_t4m_call_spill(28u64, 0u16, eh, 0u64, 0u64, 0u64, empty_in, 256u64)
+    assert crc == port_wave_abi.WAVE_HOST_OK && crep.r0 == 1u64 && avcc.len() >= 7u64 && avcc[0] == 1u8
+    // Extract first SPS & PPS from avcC.
+    let sps_len = ((avcc[6].to_u64() << 8u32) | avcc[7].to_u64())
+    let sps = avcc.slice(8u64, 8u64 + sps_len)
+    let pps_off = 8u64 + sps_len + 1u64
+    let pps_len = ((avcc[pps_off].to_u64() << 8u32) | avcc[pps_off + 1u64].to_u64())
+    let pps = avcc.slice(pps_off + 2u64, pps_off + 2u64 + pps_len)
+    // Extract first encoded AVCC access unit from ep0 or ep1.
+    let src_ep: Vec<u8> = if (wave_rd_u32_le(ep0.view_of(), 0u64) ?? 0u32) > 0u32 { move ep0 } else { move ep1 }
+    assert (wave_rd_u32_le(src_ep.view_of(), 0u64) ?? 0u32) >= 1u32
+    let au_len = (wave_rd_u32_le(src_ep.view_of(), 24u64) ?? 0u32).to_u64()
+    let au = src_ep.slice(28u64, 28u64 + au_len)
+    // Discard + close encoder (and double-close).
+    assert wave_test_call_op(port_wave_abi.WAVE_OP_DSTORAGE_CODEC_OP, 36u64, eh, 0u64, 0u64, 0u64).0 == port_wave_abi.WAVE_HOST_OK
+    let (ecrc, ecr) = wave_test_call_op(port_wave_abi.WAVE_OP_DSTORAGE_CODEC_OP, 29u64, eh, 0u64, 0u64, 0u64)
+    assert ecrc == port_wave_abi.WAVE_HOST_OK && ecr.r0 == 1u64
+    assert wave_test_call_op(port_wave_abi.WAVE_OP_DSTORAGE_CODEC_OP, 29u64, eh, 0u64, 0u64, 0u64).1.r0 == 0u64
+
+    // Decode with `lp(sps)||lp(pps)` configure (21) -> packed I420 (22, a1=0x12) + wgfx raw NV12 (22, a1=0, grow retry).
+    let (dorc, dor) = wave_test_call_op(port_wave_abi.WAVE_OP_DSTORAGE_CODEC_OP, 20u64, 0u64, 0u64, 0u64, 0u64)
+    assert dorc == port_wave_abi.WAVE_HOST_OK && dor.r0 != 0u64
+    let dh = dor.r0
+    let cfg = std.bytes.Bytes.new()
+    wave_push_lp(mut cfg, sps.view_of())
+    wave_push_lp(mut cfg, pps.view_of())
+    let (dcrc, dcr) = wave_test_call_bufs(port_wave_abi.WAVE_OP_DSTORAGE_CODEC_OP, 21u64, 0u16, dh, 0u64, 0u64, 0u64, cfg.view_of(), mut empty_out)
+    assert dcrc == port_wave_abi.WAVE_HOST_OK && dcr.r0 == 0u64
+    let (ddrc, ddr, fbytes) = w25_t4m_call_spill(22u64, 0u16, dh, 0x12u64, 123_456u64, 0u64, au.view_of(), 64u64)
+    assert ddrc == port_wave_abi.WAVE_HOST_OK && ddr.r1 == 0u64
+    let (drrc, drr, dbytes) = w25_t4m_call_spill(23u64, 0u16, dh, 0u64, 0u64, 0u64, empty_in, 16384u64)
+    assert drrc == port_wave_abi.WAVE_HOST_OK && drr.r1 == 0u64
+    let fcnt = (wave_rd_u32_le(fbytes.view_of(), 0u64) ?? 0u32) + (wave_rd_u32_le(dbytes.view_of(), 0u64) ?? 0u32)
+    assert fcnt >= 1u32
+    // wgfx raw NV12 decode with tiny initial buffer (verifies pending_nv12 retry without spill).
+    let tiny: [u8; 32] = [0u8; 32]
+    let (nrc1, nr1) = wave_test_call_bufs(port_wave_abi.WAVE_OP_DSTORAGE_CODEC_OP, 22u64, 0u16, dh, 0u64, 0u64, 0u64, au.view_of(), mut tiny)
+    assert nrc1 == port_wave_abi.WAVE_HOST_BUFFER_TOO_SMALL && nr1.out_len == 6144u32 && nr1.r0 == 64u64 && nr1.r1 == 64u64
+    let nv12 = Vec.zeroed_u8(6144u64)
+    let (nrc2, nr2) = wave_test_call_bufs(port_wave_abi.WAVE_OP_DSTORAGE_CODEC_OP, 22u64, 0u16, dh, 0u64, 0u64, 0u64, au.view_of(), mut nv12.view_of_mut())
+    assert nrc2 == port_wave_abi.WAVE_HOST_OK && nr2.out_len == 6144u32 && nr2.ntstatus == 0i32
+    assert wave_test_call_op(port_wave_abi.WAVE_OP_DSTORAGE_CODEC_OP, 24u64, dh, 0u64, 0u64, 0u64).0 == port_wave_abi.WAVE_HOST_OK
+    assert wave_test_call_op(port_wave_abi.WAVE_OP_DSTORAGE_CODEC_OP, 25u64, dh, 0u64, 0u64, 0u64).1.r0 == 1u64
+
+    // 3. MP4 mux (30..=34) -> inspect_mp4 (50) & media_demux_buffer (58, inline + split moov).
+    let tdesc = std.bytes.Bytes.new()
+    tdesc.push_u32_le(1u32)
+    tdesc.push_byte(1u8) // H264
+    tdesc.push_byte(0u8)
+    tdesc.push_byte(0u8)
+    tdesc.push_byte(0u8)
+    tdesc.push_u32_le(64u32)
+    tdesc.push_u32_le(64u32)
+    tdesc.push_u32_le(30u32)
+    tdesc.push_u32_le(1u32)
+    tdesc.push_u32_le(200_000u32)
+    tdesc.push_u32_le(0u32)
+    tdesc.push_u16_le(0u16)
+    tdesc.push_u16_le(0u16)
+    wave_push_lp(mut tdesc, avcc.view_of())
+    let (morc, mor, w0) = w25_t4m_call_spill(30u64, 0u16, 0u64, 7u64, 1u64, 0u64, tdesc.view_of(), 4096u64)
+    assert morc == port_wave_abi.WAVE_HOST_OK && mor.r0 != 0u64 && mor.r1 == 0u64
+    let sh = mor.r0
+    assert wave_test_call_op(port_wave_abi.WAVE_OP_DSTORAGE_CODEC_OP, 31u64, sh, 0u64, 0u64, 0u64).1.r0 == 0u64
+    let mp4: Vec<u8> = []
+    w25_t4m_apply_wops(mut mp4, w0.view_of())
+    let (msrc, msr, w1) = w25_t4m_call_spill(32u64, 0u16, sh, 0u64, 1u64, 0u64, au.view_of(), 4096u64)
+    assert msrc == port_wave_abi.WAVE_HOST_OK && msr.r1 == 0u64
+    w25_t4m_apply_wops(mut mp4, w1.view_of())
+    assert wave_test_call_op(port_wave_abi.WAVE_OP_DSTORAGE_CODEC_OP, 31u64, sh, 0u64, 0u64, 0u64).1.r0 == 1u64
+    let (mfrc, mfr, w2) = w25_t4m_call_spill(33u64, 0u16, sh, 0u64, 0u64, 0u64, empty_in, 4096u64)
+    assert mfrc == port_wave_abi.WAVE_HOST_OK && mfr.r1 == 0u64
+    w25_t4m_apply_wops(mut mp4, w2.view_of())
+    assert wave_test_call_op(port_wave_abi.WAVE_OP_DSTORAGE_CODEC_OP, 34u64, sh, 0u64, 0u64, 0u64).1.r0 == 1u64
+    let (irc, ir, _) = w25_t4m_call_spill(50u64, 0u16, 0u64, 0u64, 0u64, 0u64, mp4.view_of(), 4096u64)
+    assert irc == port_wave_abi.WAVE_HOST_OK && ir.r0 == 1u64 && ir.r1 == 0u64
+    let (xrc, xr, _) = w25_t4m_call_spill(58u64, 0u16, 1u64, mp4.len(), 0u64, 0u64, mp4.view_of(), 8192u64)
+    assert xrc == port_wave_abi.WAVE_HOST_OK && xr.r0 == 1u64 && xr.r1 == 1u64
+    // WebM/MKV honestly declined.
+    assert wave_test_call_bufs(port_wave_abi.WAVE_OP_DSTORAGE_CODEC_OP, 58u64, 0u16, 0u64, mp4.len(), 0u64, 0u64, mp4.view_of(), mut empty_out).0 == port_wave_abi.WAVE_HOST_NOT_SUPPORTED
+    assert wave_test_call_op(port_wave_abi.WAVE_OP_DSTORAGE_CODEC_OP, 57u64, 0u64, 0u64, 0u64, 0u64).1.r0 == 1u64
+
+    // 4. AAC-LC encode (41..=44) -> MediaDecoders AAC decode (54..=56) + codec capability probes (53).
+    assert wave_test_call_op(port_wave_abi.WAVE_OP_DSTORAGE_CODEC_OP, 53u64, 27u64, 0u64, 0u64, 0u64).1.r0 == 1u64 // H264
+    assert wave_test_call_op(port_wave_abi.WAVE_OP_DSTORAGE_CODEC_OP, 53u64, 86017u64, 0u64, 0u64, 0u64).1.r0 == 1u64 // MP3
+    assert wave_test_call_op(port_wave_abi.WAVE_OP_DSTORAGE_CODEC_OP, 53u64, 86018u64, 0u64, 0u64, 0u64).1.r0 == 1u64 // AAC
+    assert wave_test_call_op(port_wave_abi.WAVE_OP_DSTORAGE_CODEC_OP, 53u64, 139u64, 0u64, 0u64, 0u64).1.r0 == 0u64 // VP8
+    assert wave_test_call_op(port_wave_abi.WAVE_OP_DSTORAGE_CODEC_OP, 53u64, 166u64, 0u64, 0u64, 0u64).1.r0 == 0u64 // VP9
+    assert wave_test_call_op(port_wave_abi.WAVE_OP_DSTORAGE_CODEC_OP, 53u64, 86021u64, 0u64, 0u64, 0u64).1.r0 == 0u64 // Vorbis
+    assert wave_test_call_op(port_wave_abi.WAVE_OP_DSTORAGE_CODEC_OP, 53u64, 86024u64, 0u64, 0u64, 0u64).1.r0 == 0u64 // WMAV2
+    assert wave_test_call_op(port_wave_abi.WAVE_OP_DSTORAGE_CODEC_OP, 54u64, 139u64, 0u64, 0u64, 0u64).0 == port_wave_abi.WAVE_HOST_NOT_SUPPORTED
+    let (aorc, aor, asc) = w25_t4m_call_spill(41u64, 0u16, 48000u64, 2u64, 16u64, 0u64, empty_in, 64u64)
+    assert aorc == port_wave_abi.WAVE_HOST_OK && aor.r0 != 0u64 && aor.r2 == 0u64 && asc.len() >= 2u64
+    let ah = aor.r0
+    let pcm = Vec.zeroed_u8(4096u64 * 4u64)
+    let (aerc, aer, apkts) = w25_t4m_call_spill(42u64, 0u16, ah, 1u64, 0u64, 0u64, pcm.view_of(), 8192u64)
+    assert aerc == port_wave_abi.WAVE_HOST_OK && aer.r1 == 0u64 && aer.r0 >= 1u64
+    let (adrc, adr) = wave_test_call_bufs(port_wave_abi.WAVE_OP_DSTORAGE_CODEC_OP, 54u64, 0u16, 86018u64, 1u64, 2u64, 48000u64, asc.view_of(), mut empty_out)
+    assert adrc == port_wave_abi.WAVE_HOST_OK && adr.r0 != 0u64 && adr.r1 == 0u64
+    let adh = adr.r0
+    let aplen = (wave_rd_u32_le(apkts.view_of(), 24u64) ?? 0u32).to_u64()
+    let apkt = apkts.slice(28u64, 28u64 + aplen)
+    let (adpc, adpr, _) = w25_t4m_call_spill(55u64, 0u16, adh, 0u64, 0u64, apkt.len(), apkt.view_of(), 16384u64)
+    assert adpc == port_wave_abi.WAVE_HOST_OK && adpr.r1 == 0u64
+    assert wave_test_call_op(port_wave_abi.WAVE_OP_DSTORAGE_CODEC_OP, 56u64, adh, 0u64, 0u64, 0u64).1.r0 == 1u64
+    assert wave_test_call_op(port_wave_abi.WAVE_OP_DSTORAGE_CODEC_OP, 43u64, ah, 0u64, 0u64, 0u64).0 == port_wave_abi.WAVE_HOST_OK
+    assert wave_test_call_op(port_wave_abi.WAVE_OP_DSTORAGE_CODEC_OP, 44u64, ah, 0u64, 0u64, 0u64).1.r0 == 1u64
+
+    // 5. MP3 decode invalid frame (40), WAV inspect (52), AVI inspect (51).
+    let bad: [u8; 8] = [0u8, 1u8, 2u8, 3u8, 4u8, 5u8, 6u8, 7u8]
+    let (mp3rc, mp3r) = wave_test_call_bufs(port_wave_abi.WAVE_OP_DSTORAGE_CODEC_OP, 40u64, 0u16, 2u64, 44100u64, 1u64, 16u64, bad, mut empty_out)
+    assert mp3rc == port_wave_abi.WAVE_HOST_OK && mp3r.r1 == 0u64
+    let wav = std.bytes.Bytes.new()
+    wav.push_str("RIFF")
+    wav.push_u32_le(40u32)
+    wav.push_str("WAVEfmt ")
+    wav.push_u32_le(16u32)
+    wav.push_u16_le(1u16)
+    wav.push_u16_le(1u16)
+    wav.push_u32_le(8000u32)
+    wav.push_u32_le(16000u32)
+    wav.push_u16_le(2u16)
+    wav.push_u16_le(16u16)
+    wav.push_str("data")
+    wav.push_u32_le(4u32)
+    wav.push_u32_le(0u32)
+    let (wrc, wr, _) = w25_t4m_call_spill(52u64, 0u16, 0u64, 0u64, 0u64, 0u64, wav.view_of(), 256u64)
+    assert wrc == port_wave_abi.WAVE_HOST_OK && wr.r0 == 1u64 && wr.r1 == 0u64
+    let (avrc, avr, _) = w25_t4m_call_spill(51u64, 0u16, 0u64, 0u64, 0u64, 0u64, wav.view_of(), 256u64)
+    assert avrc == port_wave_abi.WAVE_HOST_OK && avr.r1 == 0x8004_4065u64
+
+    // 6. Shader subops (62 preprocess, 63 supports_hlsl_to_msl=0, 64 translate=-5, 65 dxil_strict).
+    assert wave_test_call_op(port_wave_abi.WAVE_OP_DSTORAGE_CODEC_OP, 63u64, 0u64, 0u64, 0u64, 0u64).1.r0 == 0u64
+    let t64_out = Vec.zeroed_u8(256u64)
+    let (t64rc, t64r) = wave_test_call_bufs(port_wave_abi.WAVE_OP_DSTORAGE_CODEC_OP, 64u64, 0u16, 1u64, 0u64, 0u64, 0u64, bad, mut t64_out.view_of_mut())
+    assert t64rc == port_wave_abi.WAVE_HOST_OK && t64r.r0 == 0u64 && t64r.ntstatus == -5i32
+    let pp = std.bytes.Bytes.new()
+    wave_push_lp(mut pp, std.bytes.of_str("int x = VAL;\n").view_of())
+    wave_push_lp(mut pp, std.bytes.of_str("t.hlsl").view_of())
+    pp.push_u32_le(1u32)
+    wave_push_lp(mut pp, std.bytes.of_str("VAL").view_of())
+    wave_push_lp(mut pp, std.bytes.of_str("42").view_of())
+    let pp_out = Vec.zeroed_u8(512u64)
+    let (pprc, ppr) = wave_test_call_bufs(port_wave_abi.WAVE_OP_DSTORAGE_CODEC_OP, 62u64, 0u16, 0u64, 0u64, 0u64, 0u64, pp.view_of(), mut pp_out.view_of_mut())
+    assert pprc == port_wave_abi.WAVE_HOST_OK && ppr.r0 == 1u64 && ppr.ntstatus == 0i32
+    let blen = (wave_rd_u32_le(pp_out.view_of(), 0u64) ?? 0u32).to_u64()
+    let pptxt = (try std.text.from_utf8_slice(pp_out.view_of()[8u64..(8u64 + blen)])).ok() ?? ""
+    assert pptxt.contains("42")
+
+    // 7. 0x1603 MF ops (10 null parent -> INVALID_ARG, 26 platform_version, 28/29 local handlers, 23/31 block/unblock, 25 is_queue_thread, 32 work_queue_exists).
+    assert wave_test_call_op(port_wave_abi.WAVE_OP_MF_MEDIA_OP, 10u64, 0u64, 0u64, 0u64, 0u64).0 == port_wave_abi.WAVE_HOST_INVALID_ARG
+    let (pvrc, pvr) = wave_test_call_op(port_wave_abi.WAVE_OP_MF_MEDIA_OP, 26u64, 0u64, 0u64, 0u64, 0u64)
+    assert pvrc == port_wave_abi.WAVE_HOST_OK && pvr.r0 == 1u64 && pvr.r1 == win32_mf.MF_VERSION.to_u64()
+    let sch = std.bytes.of_str("MYPROTO:")
+    assert wave_test_call_bufs(port_wave_abi.WAVE_OP_MF_MEDIA_OP, 29u64, 0u16, 0x1234_0000u64, 0u64, 0u64, 0u64, sch.view_of(), mut empty_out).1.r0 == 0u64
+    let (slrc, slr) = wave_test_call_bufs(port_wave_abi.WAVE_OP_MF_MEDIA_OP, 29u64, 0u16, 0u64, 1u64, 0u64, 0u64, std.bytes.of_str("myproto:").view_of(), mut empty_out)
+    assert slrc == port_wave_abi.WAVE_HOST_OK && slr.r0 == 0u64 && slr.r1 == 0x1234_0000u64
+    assert wave_test_call_op(port_wave_abi.WAVE_OP_MF_MEDIA_OP, 23u64, 0u64, 0u64, 0u64, 0u64).1.r0 == 0u64
+    assert wave_test_call_op(port_wave_abi.WAVE_OP_MF_MEDIA_OP, 31u64, 0u64, 0u64, 0u64, 0u64).1.r0 == 0u64
+    assert wave_test_call_op(port_wave_abi.WAVE_OP_MF_MEDIA_OP, 31u64, 0u64, 0u64, 0u64, 0u64).1.r0 != 0u64
+    assert wave_test_call_op(port_wave_abi.WAVE_OP_MF_MEDIA_OP, 25u64, 1u64, 0u64, 0u64, 0u64).1.r0 == 0u64
+    assert wave_test_call_op(port_wave_abi.WAVE_OP_MF_MEDIA_OP, 32u64, 1u64, 0u64, 0u64, 0u64).1.r1 == 1u64
+    assert wave_test_call_op(port_wave_abi.WAVE_OP_MF_MEDIA_OP, 32u64, 99999u64, 0u64, 0u64, 0u64).1.r1 == 0u64
+    assert wave_test_call_op(port_wave_abi.WAVE_OP_MF_MEDIA_OP, 22u64, 0u64, 0u64, 0u64, 0u64).1.r0 == 0u64
+    assert win32_rt_base.tls_get_last_error() == 0x5A5Au32
+}
+
+test "w25_t4_media_live_roundtrip" {
+    provide {
+        std.sys.SystemFs,
+        std.sys.SystemEnv,
+        std.sys.Clock.Live,
+        std.tasks.PoolTasks,
+        OutputSink.Discard,
+        port_guest_mem.GuestMemSys,
+        port_signals.SignalSyms,
+        x86_jit_exec.JitExecSyms,
+        x86_eh.EhCallbackSyms,
+        port_wave_abi.WaveHostSys,
+        RunnerSyms,
+        WaveShardFfi,
+        win32_ws2.Ws2Sys,
+        win32_bcrypt.BcryptAppleFfi,
+        win32_crypt32.Crypt32AppleFfi,
+        win32_net.NetAppleFfi,
+        win32_steam.SteamBridgeSys,
+        win32_audio.CoreAudioSys,
+        port_zlib.Zlib,
+        port_metal4.Metal4Ffi,
+        win32_window.WindowAppkitFfi,
+        win32_input.InputMacosFfi,
+        bink2_vt.VideoToolbox,
+        win32_d2d.DWriteAppleFfi,
+        shader_tools.DxcDylibSys,
+        win32_vulkan.MoltenVkSys,
+    } {
+        let tmp = std.r#test.TempDir.with_prefix("port-runner-media-")?
+        defer { let _ = (try std.r#test.TempDir.close(move tmp)).is_ok() }
+        let (h, spawn_ch) = make_test_runner_handle(tmp.path(), 2u32, false, RunLimits.new(.None, .None, 0u64))?
+        defer {
+            close_and_drop_spawn_ch(move spawn_ch)
+            destroy_runner_state(h)
+            close_runner_handle(move h)
+        }
+        let .Ok(crt_heap) = try win32_crt.CrtHeap.new() else { assert false; return }
+        defer crt_heap.destroy()
+        let empty_b = empty_w2_init_bundle()
+        defer destroy_w2_init_bundle(mut empty_b)
+        let .Some(shards) = create_shard_table_from_bundle(mut empty_b) else { assert false; return }
+        defer {
+            destroy_all_shard_table(shards)
+            close_w2_shard_handle(move shards)
+        }
+        let .Ok(scratch) = try port_guest_mem.vm_alloc(0u64, 16384u64, port_guest_mem.PROT_RW, false) else {
+            assert false; return
+        }
+        defer { let _ = (try port_guest_mem.vm_free(scratch, 16384u64)).is_ok() }
+        let tl = new_thread_local_state(0u64, scratch, scratch + 16384u64, false, 0u64)
+        defer close_thread_local_handle(move tl)
+        let ctx_h = wave_host_ctx_create(make_wave_host_ctx(
+            share_runner_handle(h),
+            crt_heap.share(),
+            share_shard_table(shards),
+            empty_ext_sink_vec(),
+            share_thread_local(tl),
+            empty_jit_state_vec(),
+            false,
+        ))
+        assert ctx_h != 0u64
+        defer wave_host_ctx_destroy(ctx_h)
+        port_wave_abi.host_set_cb_cfn(.Some(RunnerSyms.wave_host()))
+        let prev_ctx = port_wave_abi.host_swap_ctx(ctx_h)
+        defer {
+            let _ = port_wave_abi.host_swap_ctx(prev_ctx)
+            port_wave_abi.host_set_cb_cfn(.None)
+        }
+        w25_t4m_verify_all()
+    }
+}

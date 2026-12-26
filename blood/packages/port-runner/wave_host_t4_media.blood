@@ -1,16 +1,14 @@
 // SPDX-License-Identifier: MIT OR Apache-2.0
-/// `WaveHost` v2 Tier-4 Media Foundation and codec stub dispatcher (`W25-0`
-/// contract; filled by `W25-1B`), backed by `native/media_codec_bridge.{h,c}`
-/// (VideoToolbox, CoreVideo, CoreMedia, AudioToolbox, AVFoundation).
+/// `WaveHost` v2 Tier-4 Media Foundation and codec dispatcher (`W25-1B`),
+/// backed by `native/media_codec_bridge.{h,c}` (VideoToolbox, CoreVideo,
+/// CoreMedia, AudioToolbox, CoreFoundation) plus `win32-mf` / `win32-d3dcompiler`
+/// / `shader-tools` / `rtworkq` helpers in `wave_host_t4_media_b.blood`.
 ///
 /// Routed opcodes / subop ranges (all disjoint from pre-existing T1..T3 ops):
-/// - `WAVE_OP_MF_MEDIA_OP` (`0x1603`): subops `10..=32` (`win32-mf` streams,
-///   sinks, RTWorkQ, and local handler registration)
+/// - `WAVE_OP_MF_MEDIA_OP` (`0x1603`): subops `10..=32` (`MF` streams, sinks,
+///   RTWorkQ, and local handler registration)
 /// - `WAVE_OP_DSTORAGE_CODEC_OP` (`0x1605`): subops `20..=65` (H.264/HEVC,
-///   MP3/AAC, demux/decode, and legacy shader compile helpers)
-///
-/// Returns honest `WAVE_HOST_UNAVAILABLE` (`-38`) until `W25-1B` implements
-/// the handlers.
+///   MP4 mux, spill retry, MP3/AAC, demux/decode, and legacy shader helpers)
 namespace port_runner
 
 /// Private FFI surface binding `native/media_codec_bridge.{h,c}`
@@ -61,9 +59,10 @@ priv fn wave_t4_media_call_bridge(
     let out_buf: Vec<u8> = if out_cap > 0u64 { Vec.zeroed_u8(out_cap) } else { [0u8] }
     let rep_u64: [u64; 6] = [0u64; 6]
     let in_slice: [u8] = if in_data.is_empty() { dummy_in } else { in_data.view_of() }
+    let eff_a0 = if req.subop == 20u64 && (req.flags & 1u16) != 0u16 { 1u64 } else { req.a0 }
     let rc = RunnerMediaFfi.dispatch(
         req.subop.to_u32(),
-        req.a0,
+        eff_a0,
         req.a1,
         req.a2,
         req.a3,
@@ -92,13 +91,31 @@ priv fn wave_t4_media_call_bridge(
     rc
 }
 
+priv fn wave_media_is_native_subop(subop: u64) -> bool {
+    (subop >= 20u64 && subop <= 34u64)
+        || (subop >= 36u64 && subop <= 44u64)
+        || (subop >= 50u64 && subop <= 58u64)
+}
+
 priv fn wave_op_t4_media(
-    _ctx: WaveHostCtx,
+    ctx: WaveHostCtx,
     req: port_wave_abi.WaveHostReq,
     mut rep: port_wave_abi.WaveHostRep,
 ) -> i32 needs { RunnerHostServices, RunnerMediaFfi } {
     if req.op == port_wave_abi.WAVE_OP_DSTORAGE_CODEC_OP {
-        return wave_t4_media_call_bridge(req, mut rep)
+        if wave_media_is_native_subop(req.subop) {
+            return wave_t4_media_call_bridge(req, mut rep)
+        }
+        if req.subop == 35u64 {
+            return wave_media_op_compressed_audio_sink(ctx, req, mut rep)
+        }
+        if req.subop >= 60u64 && req.subop <= 65u64 {
+            return wave_media_op_shader(ctx, req, mut rep)
+        }
+        return port_wave_abi.WAVE_HOST_NOT_SUPPORTED
     }
-    port_wave_abi.WAVE_HOST_UNAVAILABLE
+    if req.op == port_wave_abi.WAVE_OP_MF_MEDIA_OP {
+        return wave_media_op_mf(ctx, req, mut rep)
+    }
+    port_wave_abi.WAVE_HOST_NOT_SUPPORTED
 }

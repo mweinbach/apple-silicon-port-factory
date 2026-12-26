@@ -1,0 +1,1353 @@
+// SPDX-License-Identifier: MIT OR Apache-2.0
+/// Wave 25 (`W25-1B`) `WaveHost` v2 bridges for `win32_shard_codecs`
+/// (`36` actionable `A2 + B` methods across slots `0x93..=0x97`).
+///
+/// Reserved shared-handle `kind` IDs (strictly inside `0x250B_0000..=0x250B_00FF`):
+/// - `WC_KIND_ADVISE_TIMER`    (`0x250B_0001`): `cookie -> h_waitable_timer`
+/// - `WC_KIND_MP4_SINK_STREAM` (`0x250B_0002`): `sink_id -> AddRef'd IMFByteStream*`
+/// - `WC_KIND_RTWQ_WAIT`       (`0x250B_0003`): `wait_key -> mf_wait_key` (`flags`: 1=MF, 2=immediate)
+/// - `WC_KIND_RTWQ_PERIODIC`   (`0x250B_0004`): `periodic_key -> mf_periodic_key`
+/// - `WC_KIND_RTWQ_IO_JOIN`    (`0x250B_0005`): `cookie -> iocp_handle` (`flags = generation`)
+namespace win32_shard_codecs
+
+priv const WC_KIND_ADVISE_TIMER: u64 = 0x250B_0001u64
+priv const WC_KIND_MP4_SINK_STREAM: u64 = 0x250B_0002u64
+priv const WC_KIND_RTWQ_WAIT: u64 = 0x250B_0003u64
+priv const WC_KIND_RTWQ_PERIODIC: u64 = 0x250B_0004u64
+priv const WC_KIND_RTWQ_IO_JOIN: u64 = 0x250B_0005u64
+
+priv const WC_SLOT_MF1: u64 = 0x93u64
+priv const WC_SLOT_MF2: u64 = 0x94u64
+priv const WC_SLOT_MF3: u64 = 0x95u64
+priv const WC_SLOT_MF4: u64 = 0x96u64
+
+priv const WC_MAX_MEDIA_IO: u64 = 16u64 * 1024u64 * 1024u64
+priv const WC_MAX_SPILL_TOTAL: u64 = 64u64 * 1024u64 * 1024u64
+priv const WC_TIMER_ALL_ACCESS: u64 = 0x001F_0003u64
+priv const WC_WAIT_OBJECT_0: u32 = 0u32
+priv const WC_WAIT_ABANDONED: u32 = 0x80u32
+priv const WC_WAIT_FAILED: u32 = 0xFFFF_FFFFu32
+priv const WC_E_HANDLE: i32 = -2147024890i32 // 0x80070006
+priv const WC_E_INVALIDARG: i32 = win32_abi_core.E_INVALIDARG
+priv const WC_MF_E_NOT_SEEKABLE: i32 = -1072875823i32 // 0xC00D36D1
+priv const WC_MF_E_UNSUPPORTED_BS: i32 = -1072875836i32 // 0xC00D36C4
+priv const WC_MF_E_INVALID_FORMAT: i32 = -1072875842i32 // 0xC00D36BE
+priv const WC_H264_FLAG_PACKED: u64 = 0x10u64
+
+priv const WC_SUBTYPE_D4: [u8; 8] = [0x80u8, 0x00u8, 0x00u8, 0xAAu8, 0x00u8, 0x38u8, 0x9Bu8, 0x71u8]
+priv const WC_G_MAJOR_TYPE: port_bytes.Guid = port_bytes.Guid { data1: 0x48EB_A18Eu32, data2: 0xF8C9u16, data3: 0x4687u16, data4: [0xBFu8, 0x11u8, 0x0Au8, 0x74u8, 0xC9u8, 0xF9u8, 0x6Au8, 0x8Fu8] }
+priv const WC_G_SUBTYPE: port_bytes.Guid = port_bytes.Guid { data1: 0xF7E3_4C9Au32, data2: 0x42E8u16, data3: 0x4714u16, data4: [0xB7u8, 0x4Bu8, 0xCBu8, 0x29u8, 0xD7u8, 0x2Cu8, 0x35u8, 0xE5u8] }
+priv const WC_G_USER_DATA: port_bytes.Guid = port_bytes.Guid { data1: 0xB6BC_765Fu32, data2: 0x4C3Bu16, data3: 0x40A4u16, data4: [0xBDu8, 0x51u8, 0x25u8, 0x35u8, 0xB6u8, 0x6Fu8, 0xE0u8, 0x9Du8] }
+priv const WC_G_FRAME_SIZE: port_bytes.Guid = port_bytes.Guid { data1: 0x1652_C33Du32, data2: 0xD6B2u16, data3: 0x4012u16, data4: [0xB8u8, 0x34u8, 0x72u8, 0x03u8, 0x08u8, 0x49u8, 0xA3u8, 0x7Du8] }
+priv const WC_G_FRAME_RATE: port_bytes.Guid = port_bytes.Guid { data1: 0xC459_A2E8u32, data2: 0x3D2Cu16, data3: 0x4E44u16, data4: [0xB1u8, 0x32u8, 0xFEu8, 0xE5u8, 0x15u8, 0x6Cu8, 0x7Bu8, 0xB0u8] }
+priv const WC_G_AVG_BITRATE: port_bytes.Guid = port_bytes.Guid { data1: 0x2033_2624u32, data2: 0xFB0Du16, data3: 0x4D9Eu16, data4: [0xBDu8, 0x0Du8, 0xCBu8, 0xF6u8, 0x78u8, 0x6Cu8, 0x10u8, 0x2Eu8] }
+priv const WC_G_SEQ_HDR: port_bytes.Guid = port_bytes.Guid { data1: 0x3C03_6DE7u32, data2: 0x3AD0u16, data3: 0x4C9Eu16, data4: [0x92u8, 0x16u8, 0xEEu8, 0x6Du8, 0x6Au8, 0xC2u8, 0x1Cu8, 0xB3u8] }
+priv const WC_G_AUDIO_CH: port_bytes.Guid = port_bytes.Guid { data1: 0x37E4_8BF5u32, data2: 0x645Eu16, data3: 0x4C5Bu16, data4: [0x89u8, 0xDEu8, 0xADu8, 0xA9u8, 0xE2u8, 0x9Bu8, 0x69u8, 0x6Au8] }
+priv const WC_G_AUDIO_SR: port_bytes.Guid = port_bytes.Guid { data1: 0x5FAE_EAE7u32, data2: 0x0290u16, data3: 0x4C31u16, data4: [0x9Eu8, 0x8Au8, 0xC5u8, 0x34u8, 0xF6u8, 0x8Du8, 0x9Du8, 0xBAu8] }
+priv const WC_G_AUDIO_BITS: port_bytes.Guid = port_bytes.Guid { data1: 0xF2DE_B57Fu32, data2: 0x40FAu16, data3: 0x4764u16, data4: [0xAAu8, 0x33u8, 0xEDu8, 0x4Fu8, 0x2Du8, 0x1Fu8, 0xF6u8, 0x69u8] }
+priv const WC_G_VIDEO_MAJOR: port_bytes.Guid = port_bytes.Guid { data1: 0x7364_6976u32, data2: 0x0000u16, data3: 0x0010u16, data4: WC_SUBTYPE_D4 }
+priv const WC_G_CLEAN_POINT: port_bytes.Guid = port_bytes.Guid { data1: 0x9CDF_01D8u32, data2: 0xA0F0u16, data3: 0x43BAu16, data4: [0xB0u8, 0x77u8, 0xEAu8, 0xA0u8, 0x6Cu8, 0xBDu8, 0x72u8, 0x8Au8] }
+priv const WC_G_DTS: port_bytes.Guid = port_bytes.Guid { data1: 0x73A9_54D4u32, data2: 0x09E2u16, data3: 0x4861u16, data4: [0xBEu8, 0xFCu8, 0x94u8, 0xBDu8, 0x97u8, 0xC0u8, 0x8Eu8, 0x6Eu8] }
+
+// ---------------------------------------------------------------------------
+// Spill-aware `0x1605` / `0x1603` RPC & byte-decoding helpers
+// ---------------------------------------------------------------------------
+
+priv fn wc_m_push_lp(mut b: std.bytes.Bytes, data: [u8]) {
+    b.push_u32_le(data.len().to_u32())
+    b.push_bytes(data)
+}
+
+priv fn wc_m_rd_u16(b: [u8], off: u64) -> Option<u16> {
+    if off > b.len() || b.len() - off < 2u64 { return .None }
+    .Some(std.bytes.load_u16_le(b, off))
+}
+
+priv fn wc_m_rd_u32(b: [u8], off: u64) -> Option<u32> {
+    if off > b.len() || b.len() - off < 4u64 { return .None }
+    .Some(std.bytes.load_u32_le(b, off))
+}
+
+priv fn wc_m_rd_u64(b: [u8], off: u64) -> Option<u64> {
+    if off > b.len() || b.len() - off < 8u64 { return .None }
+    .Some(std.bytes.load_u64_le(b, off))
+}
+
+priv fn wc_m_take_vec(b: [u8], mut off: u64, n: u64) -> Option<Vec<u8>> {
+    if off > b.len() || b.len() - off < n { return .None }
+    let out = Vec.with_capacity<u8>(n)
+    for i in 0u64..n { out.push(b[off + i]) }
+    off += n
+    .Some(move out)
+}
+
+priv fn wc_m_drain_spill(
+    token: u64,
+    total_hint: u64,
+) -> Option<Vec<u8>> needs { port_guest_mem.GuestMemSys, port_wave_abi.WaveHostSys } {
+    if token == 0u64 || total_hint > WC_MAX_SPILL_TOTAL { return .None }
+    let out = Vec.with_capacity<u8>(total_hint)
+    let off: u64 = 0u64
+    let empty_in: [u8; 0] = []
+    while off < total_hint {
+        let step = std.num.min(total_hint - off, WC_MAX_MEDIA_IO)
+        let chunk = Vec.zeroed_u8(step)
+        let req = port_wave_abi.WaveHostReq.for_op(port_wave_abi.WAVE_OP_DSTORAGE_CODEC_OP)
+        req.subop = 38u64
+        req.a0 = token
+        req.a1 = off
+        req.a2 = 0u64
+        let rep = port_wave_abi.WaveHostRep.zero()
+        let rc = wc_call_bufs(mut req, mut rep, empty_in, mut chunk.view_of_mut(), true)
+        if rc != port_wave_abi.WAVE_HOST_OK {
+            let da: [u64; 1] = [token]
+            let _ = wc_op(port_wave_abi.WAVE_OP_DSTORAGE_CODEC_OP, 39u64, da)
+            return .None
+        }
+        let got = std.num.min(rep.out_len.to_u64(), step)
+        for i in 0u64..got { out.push(chunk[i]) }
+        off += got
+        if rep.r1 == 0u64 || got == 0u64 { break }
+    }
+    .Some(move out)
+}
+
+priv fn wc_m_call(
+    op: u32,
+    subop: u64,
+    args: [u64],
+    in_buf: [u8],
+    init_out: u64,
+    mut rep: port_wave_abi.WaveHostRep,
+) -> (i32, Vec<u8>) needs { port_guest_mem.GuestMemSys, port_wave_abi.WaveHostSys } {
+    if in_buf.len() > WC_MAX_MEDIA_IO {
+        return (port_wave_abi.WAVE_HOST_INVALID_ARG, [])
+    }
+    let cap = std.num.min(init_out, WC_MAX_MEDIA_IO)
+    let buf: Vec<u8> = if cap > 0u64 { Vec.zeroed_u8(cap) } else { [] }
+    let req = port_wave_abi.WaveHostReq.for_op(op)
+    req.subop = subop
+    let n = args.len()
+    if n > 0u64 { req.a0 = args[0] }
+    if n > 1u64 { req.a1 = args[1] }
+    if n > 2u64 { req.a2 = args[2] }
+    if n > 3u64 { req.a3 = args[3] }
+    if n > 4u64 { req.a4 = args[4] }
+    if n > 5u64 { req.a5 = args[5] }
+    if n > 6u64 { req.a6 = args[6] }
+    if n > 7u64 { req.a7 = args[7] }
+    let rc = wc_call_bufs(mut req, mut rep, in_buf, mut buf.view_of_mut(), true)
+    if rc == port_wave_abi.WAVE_HOST_OK {
+        let got = std.num.min(rep.out_len.to_u64(), buf.len())
+        return (rc, buf.slice(0u64, got))
+    }
+    if rc == port_wave_abi.WAVE_HOST_BUFFER_TOO_SMALL && op == port_wave_abi.WAVE_OP_DSTORAGE_CODEC_OP && rep.r3 != 0u64 {
+        let need = rep.out_len.to_u64()
+        if wc_m_drain_spill(rep.r3, need) is .Some(full) {
+            return (port_wave_abi.WAVE_HOST_OK, move full)
+        }
+    }
+    (rc, [])
+}
+
+priv fn wc_peer_call_named(
+    caller_slot: u64,
+    service_name: str,
+    args: [u64],
+) -> (i32, port_wave_abi.WaveHostRep) needs { port_guest_mem.GuestMemSys, port_wave_abi.WaveHostSys } {
+    let raw = std.bytes.of_str(service_name)
+    let empty: [u8; 0] = []
+    let req = port_wave_abi.WaveHostReq.for_op(port_wave_abi.WAVE_OP_SHARD_PEER_CALL)
+    req.subop = 6u64
+    req.flags = WC_PEER_FLAG_PRESERVE_LE
+    req.reserved = caller_slot
+    let rep = port_wave_abi.WaveHostRep.zero()
+    wc_fill_call_args(mut req, args, 0u64)
+    let rc = wc_call_bufs(mut req, mut rep, raw.view_of(), mut empty, true)
+    (rc, move rep)
+}
+
+// ---------------------------------------------------------------------------
+// DirectShow `IReferenceClock` advise timer (`0x080B` + `0x1701..0x1703`)
+// ---------------------------------------------------------------------------
+
+priv fn wc_dshow_schedule_advise(
+    cookie: u64,
+    handle: u64,
+    due_time_100ns: i64,
+    period_100ns: i64,
+) -> bool needs { port_guest_mem.GuestMemSys, port_wave_abi.WaveHostSys } {
+    if cookie == 0u64 || handle == 0u64 { return false }
+    let now_100ns: i64 = match wc_mono_ns() {
+        .Some(ns) => (ns / 100u64).cast_signed()
+        .None => 0i64
+    }
+    let rel: i64 = if due_time_100ns > now_100ns { due_time_100ns - now_100ns } else { 0i64 }
+    if rel == 0i64 && period_100ns <= 0i64 {
+        let sa: [u64; 1] = [handle]
+        let (rc, rep) = wc_op(port_wave_abi.WAVE_OP_EVENT_OP, 0u64, sa)
+        return rc == port_wave_abi.WAVE_HOST_OK && rep.r0 != 0u64
+    }
+    let ca: [u64; 4] = [0u64, 0u64, 0u64, WC_TIMER_ALL_ACCESS]
+    let (crc, crep) = wc_op(port_wave_abi.WAVE_OP_TIMER_OP, 0u64, ca)
+    if crc != port_wave_abi.WAVE_HOST_OK || crep.r0 == 0u64 { return false }
+    let h_timer = crep.r0
+    let .Some(sc) = wc_scratch_alloc(16u64) else {
+        let _ = wc_close_handle(h_timer)
+        return false
+    }
+    defer wc_scratch_free(sc)
+    let neg_due: i64 = 0i64 - (if rel > 0i64 { rel } else { 1i64 })
+    port_guest_mem.GuestMemSys.wr_u64(sc.0, neg_due.cast_unsigned())
+    let per_ms: u64 = if period_100ns > 0i64 {
+        std.num.max((period_100ns / 10_000i64).cast_unsigned(), 1u64)
+    } else {
+        0u64
+    }
+    let ta: [u64; 6] = [h_timer, sc.0, std.num.min(per_ms, 0x7FFF_FFFFu64), 0u64, 0u64, 0u64]
+    let (trc, trep) = wc_op(port_wave_abi.WAVE_OP_TIMER_OP, 2u64, ta)
+    if trc != port_wave_abi.WAVE_HOST_OK || trep.r0 == 0u64 {
+        let _ = wc_close_handle(h_timer)
+        return false
+    }
+    wc_shared_reg(WC_KIND_ADVISE_TIMER, cookie, h_timer, handle)
+    true
+}
+
+priv fn wc_dshow_cancel_advise(cookie: u64) needs {
+    port_guest_mem.GuestMemSys, port_wave_abi.WaveHostSys,
+} {
+    if cookie == 0u64 { return }
+    if wc_shared_remove(WC_KIND_ADVISE_TIMER, cookie) is .Some((h_timer, _)) {
+        if h_timer != 0u64 {
+            let ca: [u64; 1] = [h_timer]
+            let _ = wc_op(port_wave_abi.WAVE_OP_TIMER_OP, 3u64, ca)
+            let _ = wc_close_handle(h_timer)
+        }
+    }
+}
+
+// ---------------------------------------------------------------------------
+// H.264 decoder (`0x1605:20..=25`)
+// ---------------------------------------------------------------------------
+
+priv fn wc_h264_unpack_frames(raw: [u8]) -> Vec<win32_t3_mf_codecs_1.HostH264Frame> {
+    let out: Vec<win32_t3_mf_codecs_1.HostH264Frame> = []
+    let .Some(cnt) = wc_m_rd_u32(raw, 0u64) else { return out }
+    let off: u64 = 4u64
+    for _ in 0u32..cnt {
+        let .Some(w) = wc_m_rd_u32(raw, off) else { break }
+        let .Some(h) = wc_m_rd_u32(raw, off + 4u64) else { break }
+        let .Some(fl) = wc_m_rd_u32(raw, off + 8u64) else { break }
+        let .Some(pts_u) = wc_m_rd_u64(raw, off + 12u64) else { break }
+        let .Some(dur_u) = wc_m_rd_u64(raw, off + 20u64) else { break }
+        off += 28u64
+        if (fl & 1u32) != 0u32 { break } // expects I420
+        let .Some(yl) = wc_m_rd_u32(raw, off) else { break }
+        let .Some(ul) = wc_m_rd_u32(raw, off + 4u64) else { break }
+        let .Some(vl) = wc_m_rd_u32(raw, off + 8u64) else { break }
+        off += 12u64
+        let .Some(y) = wc_m_take_vec(raw, mut off, yl.to_u64()) else { break }
+        let .Some(u) = wc_m_take_vec(raw, mut off, ul.to_u64()) else { break }
+        let .Some(v) = wc_m_take_vec(raw, mut off, vl.to_u64()) else { break }
+        out.push(win32_t3_mf_codecs_1.HostH264Frame {
+            width: w
+            height: h
+            y: move y
+            u: move u
+            v: move v
+            timestamp: if (fl & 2u32) != 0u32 { .Some(pts_u.cast_signed()) } else { .None }
+            duration: if (fl & 4u32) != 0u32 { .Some(dur_u.cast_signed()) } else { .None }
+        })
+    }
+    move out
+}
+
+priv fn wc_h264_open() -> Option<u32> needs { port_guest_mem.GuestMemSys, port_wave_abi.WaveHostSys } {
+    let a: [u64; 1] = [0u64]
+    let (rc, rep) = wc_op(port_wave_abi.WAVE_OP_DSTORAGE_CODEC_OP, 20u64, a)
+    if rc == port_wave_abi.WAVE_HOST_OK && rep.r0 != 0u64 { .Some(wc_lo32(rep.r0)) } else { .None }
+}
+
+priv fn wc_h264_configure(
+    handle: u32,
+    sps: [u8],
+    pps: [u8],
+) -> win32_t3_mf_codecs_1.HostI32Result needs { port_guest_mem.GuestMemSys, port_wave_abi.WaveHostSys } {
+    let pay = std.bytes.Bytes.with_capacity(8u64 + sps.len() + pps.len())
+    wc_m_push_lp(mut pay, sps)
+    wc_m_push_lp(mut pay, pps)
+    let a: [u64; 1] = [handle.to_u64()]
+    let rep = port_wave_abi.WaveHostRep.zero()
+    let (rc, _) = wc_m_call(port_wave_abi.WAVE_OP_DSTORAGE_CODEC_OP, 21u64, a, pay.view_of(), 0u64, mut rep)
+    if rc == port_wave_abi.WAVE_HOST_OK { .Handled(wc_hr(rep.r0)) } else { .Unavailable }
+}
+
+priv fn wc_h264_decode(
+    handle: u32,
+    avcc_au: [u8],
+    timestamp: Option<i64>,
+    duration: Option<i64>,
+) -> win32_t3_mf_codecs_1.HostH264DecodeResult needs { port_guest_mem.GuestMemSys, port_wave_abi.WaveHostSys } {
+    let (has_ts, ts_v) = match timestamp { .Some(v) => (true, v.cast_unsigned()), .None => (false, 0u64) }
+    let (has_dur, dur_v) = match duration { .Some(v) => (true, v.cast_unsigned()), .None => (false, 0u64) }
+    let fl = WC_H264_FLAG_PACKED | (if has_ts { 2u64 } else { 0u64 }) | (if has_dur { 4u64 } else { 0u64 })
+    let a: [u64; 4] = [handle.to_u64(), fl, ts_v, dur_v]
+    let rep = port_wave_abi.WaveHostRep.zero()
+    let (rc, raw) = wc_m_call(port_wave_abi.WAVE_OP_DSTORAGE_CODEC_OP, 22u64, a, avcc_au, 65536u64, mut rep)
+    if rc != port_wave_abi.WAVE_HOST_OK { return .Unavailable }
+    let hr = wc_hr(rep.r1)
+    if hr < 0i32 { return .Err(hr) }
+    .Ok(wc_h264_unpack_frames(raw.view_of()))
+}
+
+priv fn wc_h264_drain(
+    handle: u32,
+) -> Vec<win32_t3_mf_codecs_1.HostH264Frame> needs { port_guest_mem.GuestMemSys, port_wave_abi.WaveHostSys } {
+    let a: [u64; 2] = [handle.to_u64(), 0u64]
+    let empty: [u8; 0] = []
+    let rep = port_wave_abi.WaveHostRep.zero()
+    let (rc, raw) = wc_m_call(port_wave_abi.WAVE_OP_DSTORAGE_CODEC_OP, 23u64, a, empty, 65536u64, mut rep)
+    if rc != port_wave_abi.WAVE_HOST_OK { return [] }
+    wc_h264_unpack_frames(raw.view_of())
+}
+
+// ---------------------------------------------------------------------------
+// MP4 sink muxer (`0x1605:30..=34`) & `IMFByteStream` write-op executor
+// ---------------------------------------------------------------------------
+
+priv fn wc_attr_get_u32(slot: u64, obj: u64, key: port_bytes.Guid) -> Option<u32> needs {
+    port_guest_mem.GuestMemSys, port_wave_abi.WaveHostSys,
+} {
+    let .Some(sc) = wc_scratch_alloc(32u64) else { return .None }
+    defer wc_scratch_free(sc)
+    wc_write_guid(sc.0, key)
+    port_guest_mem.GuestMemSys.wr_u32(sc.0 + 16u64, 0u32)
+    let a: [u64; 2] = [sc.0, sc.0 + 16u64]
+    let r = wc_call_com_no_self(slot, obj, 7u32, a, 0u32, 0u64)?
+    if wc_hr(r) >= 0i32 { .Some(port_guest_mem.GuestMemSys.rd_u32(sc.0 + 16u64)) } else { .None }
+}
+
+priv fn wc_attr_get_u64(slot: u64, obj: u64, key: port_bytes.Guid) -> Option<u64> needs {
+    port_guest_mem.GuestMemSys, port_wave_abi.WaveHostSys,
+} {
+    let .Some(sc) = wc_scratch_alloc(32u64) else { return .None }
+    defer wc_scratch_free(sc)
+    wc_write_guid(sc.0, key)
+    port_guest_mem.GuestMemSys.wr_u64(sc.0 + 16u64, 0u64)
+    let a: [u64; 2] = [sc.0, sc.0 + 16u64]
+    let r = wc_call_com_no_self(slot, obj, 8u32, a, 0u32, 0u64)?
+    if wc_hr(r) >= 0i32 { .Some(port_guest_mem.GuestMemSys.rd_u64(sc.0 + 16u64)) } else { .None }
+}
+
+priv fn wc_attr_get_guid(slot: u64, obj: u64, key: port_bytes.Guid) -> Option<port_bytes.Guid> needs {
+    port_guest_mem.GuestMemSys, port_wave_abi.WaveHostSys,
+} {
+    let .Some(sc) = wc_scratch_alloc(32u64) else { return .None }
+    defer wc_scratch_free(sc)
+    wc_write_guid(sc.0, key)
+    let a: [u64; 2] = [sc.0, sc.0 + 16u64]
+    let r = wc_call_com_no_self(slot, obj, 10u32, a, 0u32, 0u64)?
+    if wc_hr(r) >= 0i32 { .Some(wc_read_guid(sc.0 + 16u64)) } else { .None }
+}
+
+priv fn wc_attr_get_blob(slot: u64, obj: u64, key: port_bytes.Guid) -> Option<Vec<u8>> needs {
+    port_guest_mem.GuestMemSys, port_wave_abi.WaveHostSys,
+} {
+    let .Some(sc) = wc_scratch_alloc(32u64) else { return .None }
+    defer wc_scratch_free(sc)
+    wc_write_guid(sc.0, key)
+    port_guest_mem.GuestMemSys.wr_u32(sc.0 + 16u64, 0u32)
+    let a0: [u64; 2] = [sc.0, sc.0 + 16u64]
+    let r0 = wc_call_com_no_self(slot, obj, 14u32, a0, 0u32, 0u64)?
+    if wc_hr(r0) < 0i32 { return .None }
+    let sz = port_guest_mem.GuestMemSys.rd_u32(sc.0 + 16u64).to_u64()
+    if sz == 0u64 || sz > 65536u64 { return .None }
+    let .Some(bsc) = wc_scratch_alloc(sz + 8u64) else { return .None }
+    defer wc_scratch_free(bsc)
+    port_guest_mem.GuestMemSys.wr_u32(bsc.0, 0u32)
+    let a1: [u64; 4] = [sc.0, bsc.0 + 8u64, sz, bsc.0]
+    let r1 = wc_call_com_no_self(slot, obj, 15u32, a1, 0u32, 0u64)?
+    if wc_hr(r1) < 0i32 { return .None }
+    wc_read_bytes(bsc.0 + 8u64, sz)
+}
+
+priv fn wc_attr_set_u32(slot: u64, obj: u64, key: port_bytes.Guid, val: u32) needs {
+    port_guest_mem.GuestMemSys, port_wave_abi.WaveHostSys,
+} {
+    if wc_scratch_alloc(16u64) is .Some(sc) {
+        wc_write_guid(sc.0, key)
+        let a: [u64; 2] = [sc.0, val.to_u64()]
+        let _ = wc_call_com_no_self(slot, obj, 21u32, a, 0u32, 0u64)
+        wc_scratch_free(sc)
+    }
+}
+
+priv fn wc_attr_set_u64(slot: u64, obj: u64, key: port_bytes.Guid, val: u64) needs {
+    port_guest_mem.GuestMemSys, port_wave_abi.WaveHostSys,
+} {
+    if wc_scratch_alloc(16u64) is .Some(sc) {
+        wc_write_guid(sc.0, key)
+        let a: [u64; 2] = [sc.0, val]
+        let _ = wc_call_com_no_self(slot, obj, 22u32, a, 0u32, 0u64)
+        wc_scratch_free(sc)
+    }
+}
+
+priv fn wc_attr_set_guid(slot: u64, obj: u64, key: port_bytes.Guid, val: port_bytes.Guid) needs {
+    port_guest_mem.GuestMemSys, port_wave_abi.WaveHostSys,
+} {
+    if wc_scratch_alloc(32u64) is .Some(sc) {
+        wc_write_guid(sc.0, key)
+        wc_write_guid(sc.0 + 16u64, val)
+        let a: [u64; 2] = [sc.0, sc.0 + 16u64]
+        let _ = wc_call_com_no_self(slot, obj, 24u32, a, 0u32, 0u64)
+        wc_scratch_free(sc)
+    }
+}
+
+priv fn wc_attr_set_blob(slot: u64, obj: u64, key: port_bytes.Guid, data: [u8]) needs {
+    port_guest_mem.GuestMemSys, port_wave_abi.WaveHostSys,
+} {
+    if wc_scratch_alloc(16u64 + data.len()) is .Some(sc) {
+        wc_write_guid(sc.0, key)
+        if !data.is_empty() { let _ = wc_stage_bytes(sc.0 + 16u64, data) }
+        let d_va = if data.is_empty() { 0u64 } else { sc.0 + 16u64 }
+        let a: [u64; 3] = [sc.0, d_va, data.len()]
+        let _ = wc_call_com_no_self(slot, obj, 26u32, a, 0u32, 0u64)
+        wc_scratch_free(sc)
+    }
+}
+
+priv fn wc_bs_write_all(slot: u64, bs_va: u64, data: [u8]) -> i32 needs {
+    port_guest_mem.GuestMemSys, port_wave_abi.WaveHostSys,
+} {
+    if data.is_empty() { return 0i32 }
+    let cap = std.num.min(data.len(), 65536u64)
+    let .Some(sc) = wc_scratch_alloc(16u64 + cap) else { return WC_E_OUTOFMEMORY }
+    defer wc_scratch_free(sc)
+    let cnt_va = sc.0
+    let buf_va = sc.0 + 16u64
+    let off: u64 = 0u64
+    while off < data.len() {
+        let step = std.num.min(data.len() - off, cap)
+        if !wc_stage_bytes(buf_va, data[off..(off + step)]) { return WC_E_FAIL }
+        port_guest_mem.GuestMemSys.wr_u32(cnt_va, 0u32)
+        let a: [u64; 3] = [buf_va, step, cnt_va]
+        let .Some(r) = wc_call_com_no_self(slot, bs_va, 12u32, a, 0u32, 0u64) else { return WC_E_FAIL }
+        let hr = wc_hr(r)
+        if hr < 0i32 { return hr }
+        let wrote = std.num.min(port_guest_mem.GuestMemSys.rd_u32(cnt_va).to_u64(), step)
+        if wrote == 0u64 { return WC_E_FAIL }
+        off += wrote
+    }
+    0i32
+}
+
+priv fn wc_apply_write_ops(slot: u64, bs_va: u64, raw: [u8]) -> i32 needs {
+    port_guest_mem.GuestMemSys, port_wave_abi.WaveHostSys,
+} {
+    let .Some(cnt) = wc_m_rd_u32(raw, 0u64) else { return WC_E_FAIL }
+    let off: u64 = 4u64
+    for _ in 0u32..cnt {
+        if raw.len() - off < 16u64 { return WC_E_FAIL }
+        let kind = raw[off]
+        let seek_off = wc_m_rd_u64(raw, off + 4u64) ?? 0u64
+        let dlen = (wc_m_rd_u32(raw, off + 12u64) ?? 0u32).to_u64()
+        off += 16u64
+        if raw.len() - off < dlen { return WC_E_FAIL }
+        if kind == 1u8 {
+            let sa: [u64; 1] = [seek_off]
+            let .Some(sr) = wc_call_com_no_self(slot, bs_va, 7u32, sa, 0u32, 0u64) else { return WC_E_FAIL }
+            if wc_hr(sr) < 0i32 { return wc_hr(sr) }
+        }
+        let whr = wc_bs_write_all(slot, bs_va, raw[off..(off + dlen)])
+        if whr < 0i32 { return whr }
+        off += dlen
+    }
+    0i32
+}
+
+priv fn wc_mp4_subtype_kind(g: port_bytes.Guid) -> u8 {
+    if g.data2 != 0u16 || g.data3 != 0x0010u16 || g.data4 != WC_SUBTYPE_D4 { return 0u8 }
+    match g.data1 {
+        0x3436_3248u32 => 1u8 // H264
+        0x4356_4548u32 | 0x3536_3248u32 => 2u8 // HEVC / H265
+        0x0000_1610u32 | 0x0000_1600u32 | 0x0000_1601u32 | 0x0000_00FFu32 => 3u8 // AAC
+        0x0000_0055u32 => 4u8 // MP3
+        _ => 0u8
+    }
+}
+
+priv fn wc_mp4_sink_open(
+    stream_va: u64,
+    mode: win32_t3_mf_codecs_1.Mp4Mode,
+    type_vas: [u64],
+) -> win32_t3_mf_codecs_1.HostI32U32Result needs { port_guest_mem.GuestMemSys, port_wave_abi.WaveHostSys } {
+    if stream_va == 0u64 { return .Handled { hr: WC_E_POINTER, value: 0u32 } }
+    if type_vas.is_empty() || type_vas.len() > 2u64 { return .Handled { hr: WC_E_INVALIDARG, value: 0u32 } }
+    let .Some(csc) = wc_scratch_alloc(16u64) else { return .Handled { hr: WC_E_OUTOFMEMORY, value: 0u32 } }
+    defer wc_scratch_free(csc)
+    port_guest_mem.GuestMemSys.wr_u32(csc.0, 0u32)
+    let ca: [u64; 1] = [csc.0]
+    let .Some(cr) = wc_call_com_no_self(WC_SLOT_MF1, stream_va, 3u32, ca, 0u32, 0u64) else {
+        return .Handled { hr: WC_E_FAIL, value: 0u32 }
+    }
+    if wc_hr(cr) < 0i32 { return .Handled { hr: wc_hr(cr), value: 0u32 } }
+    let caps = port_guest_mem.GuestMemSys.rd_u32(csc.0)
+    let pay = std.bytes.Bytes.new()
+    for i in 0u64..type_vas.len() {
+        let mt = type_vas[i]
+        let .Some(sub) = wc_attr_get_guid(WC_SLOT_MF1, mt, WC_G_SUBTYPE) else {
+            return .Handled { hr: WC_MF_E_UNSUPPORTED_BS, value: 0u32 }
+        }
+        let kind = wc_mp4_subtype_kind(sub)
+        if kind == 0u8 { return .Handled { hr: WC_MF_E_UNSUPPORTED_BS, value: 0u32 } }
+        let fs = wc_attr_get_u64(WC_SLOT_MF1, mt, WC_G_FRAME_SIZE) ?? 0u64
+        let fr = wc_attr_get_u64(WC_SLOT_MF1, mt, WC_G_FRAME_RATE) ?? 0u64
+        let br = wc_attr_get_u32(WC_SLOT_MF1, mt, WC_G_AVG_BITRATE) ?? 0u32
+        let sr = wc_attr_get_u32(WC_SLOT_MF1, mt, WC_G_AUDIO_SR) ?? 0u32
+        let ch = (wc_attr_get_u32(WC_SLOT_MF1, mt, WC_G_AUDIO_CH) ?? 0u32).to_u16()
+        let bits = (wc_attr_get_u32(WC_SLOT_MF1, mt, WC_G_AUDIO_BITS) ?? 16u32).to_u16()
+        let cfg: Vec<u8> = if kind == 1u8 || kind == 2u8 {
+            wc_attr_get_blob(WC_SLOT_MF1, mt, WC_G_SEQ_HDR) ?? (wc_attr_get_blob(WC_SLOT_MF1, mt, WC_G_USER_DATA) ?? [])
+        } else if kind == 3u8 {
+            let ud = wc_attr_get_blob(WC_SLOT_MF1, mt, WC_G_USER_DATA) ?? []
+            if ud.len() > 12u64 { ud.slice(12u64, ud.len()) } else { move ud }
+        } else {
+            []
+        }
+        pay.push_u32_le((i + 1u64).to_u32())
+        pay.push_byte(kind)
+        pay.push_byte(0u8)
+        pay.push_byte(0u8)
+        pay.push_byte(0u8)
+        pay.push_u32_le(wc_lo32(fs >> 32u32))
+        pay.push_u32_le(wc_lo32(fs))
+        pay.push_u32_le(wc_lo32(fr >> 32u32))
+        pay.push_u32_le(wc_lo32(fr))
+        pay.push_u32_le(br)
+        pay.push_u32_le(sr)
+        pay.push_u16_le(ch)
+        pay.push_u16_le(bits)
+        wc_m_push_lp(mut pay, cfg.view_of())
+    }
+    let mode_u: u64 = match mode { .File => 0u64, .ThreeGp => 1u64, .Fragmented => 2u64 }
+    let a: [u64; 3] = [mode_u, caps.to_u64(), type_vas.len()]
+    let rep = port_wave_abi.WaveHostRep.zero()
+    let (rc, wops) = wc_m_call(port_wave_abi.WAVE_OP_DSTORAGE_CODEC_OP, 30u64, a, pay.view_of(), 4096u64, mut rep)
+    if rc != port_wave_abi.WAVE_HOST_OK { return .Unavailable }
+    let hr = wc_hr(rep.r1)
+    let sid = wc_lo32(rep.r0)
+    if hr < 0i32 || sid == 0u32 { return .Handled { hr: if hr < 0i32 { hr } else { WC_E_FAIL }, value: 0u32 } }
+    let whr = wc_apply_write_ops(WC_SLOT_MF1, stream_va, wops.view_of())
+    if whr < 0i32 {
+        let da: [u64; 1] = [sid.to_u64()]
+        let _ = wc_op(port_wave_abi.WAVE_OP_DSTORAGE_CODEC_OP, 34u64, da)
+        return .Handled { hr: whr, value: 0u32 }
+    }
+    let empty: [u64; 0] = []
+    let _ = wc_call_com_no_self(WC_SLOT_MF1, stream_va, 1u32, empty, 0u32, 0u64)
+    wc_shared_reg(WC_KIND_MP4_SINK_STREAM, sid.to_u64(), stream_va, 0u64)
+    .Handled { hr: 0i32, value: sid }
+}
+
+priv fn wc_mp4_sink_sample(
+    sink_id: u32,
+    index: u64,
+    sample_va: u64,
+    bytes: [u8],
+) -> win32_t3_mf_codecs_1.HostI32U64Result needs { port_guest_mem.GuestMemSys, port_wave_abi.WaveHostSys } {
+    let .Some((stream_va, _)) = wc_shared_lookup(WC_KIND_MP4_SINK_STREAM, sink_id.to_u64()) else {
+        return .Handled { hr: WC_E_INVALIDARG, value: 0u64 }
+    }
+    let pts: u64 = 0u64
+    let dts: u64 = 0u64
+    let dur: u64 = 0u64
+    let fl: u64 = 1u64
+    if sample_va != 0u64 {
+        if wc_scratch_alloc(16u64) is .Some(sc) {
+            port_guest_mem.GuestMemSys.wr_u64(sc.0, 0u64)
+            let ta: [u64; 1] = [sc.0]
+            if wc_call_com_no_self(WC_SLOT_MF1, sample_va, 35u32, ta, 0u32, 0u64) is .Some(tr) && wc_hr(tr) >= 0i32 {
+                pts = port_guest_mem.GuestMemSys.rd_u64(sc.0)
+            }
+            if wc_call_com_no_self(WC_SLOT_MF1, sample_va, 37u32, ta, 0u32, 0u64) is .Some(dr) && wc_hr(dr) >= 0i32 {
+                dur = port_guest_mem.GuestMemSys.rd_u64(sc.0)
+                fl |= 4u64
+            }
+            wc_scratch_free(sc)
+        }
+        if wc_attr_get_u32(WC_SLOT_MF1, sample_va, WC_G_CLEAN_POINT) is .Some(cp) && cp == 0u32 {
+            fl &= (std.u64.MAX ^ 1u64)
+        }
+        if wc_attr_get_u64(WC_SLOT_MF1, sample_va, WC_G_DTS) is .Some(dv) {
+            dts = dv
+            fl |= 2u64
+        }
+    }
+    let a: [u64; 6] = [sink_id.to_u64(), index, fl, pts, dts, dur]
+    let rep = port_wave_abi.WaveHostRep.zero()
+    let (rc, wops) = wc_m_call(port_wave_abi.WAVE_OP_DSTORAGE_CODEC_OP, 32u64, a, bytes, bytes.len() + 256u64, mut rep)
+    if rc != port_wave_abi.WAVE_HOST_OK { return .Unavailable }
+    let hr = wc_hr(rep.r1)
+    if hr < 0i32 { return .Handled { hr, value: 0u64 } }
+    let whr = wc_apply_write_ops(WC_SLOT_MF1, stream_va, wops.view_of())
+    .Handled { hr: whr, value: if whr < 0i32 { 0u64 } else { rep.r0 } }
+}
+
+priv fn wc_mp4_sink_finalize(
+    sink_id: u32,
+) -> win32_t3_mf_codecs_1.HostI32Result needs { port_guest_mem.GuestMemSys, port_wave_abi.WaveHostSys } {
+    let .Some((stream_va, _)) = wc_shared_lookup(WC_KIND_MP4_SINK_STREAM, sink_id.to_u64()) else {
+        return .Handled(WC_E_INVALIDARG)
+    }
+    let a: [u64; 1] = [sink_id.to_u64()]
+    let empty: [u8; 0] = []
+    let rep = port_wave_abi.WaveHostRep.zero()
+    let (rc, wops) = wc_m_call(port_wave_abi.WAVE_OP_DSTORAGE_CODEC_OP, 33u64, a, empty, 16384u64, mut rep)
+    if rc != port_wave_abi.WAVE_HOST_OK { return .Unavailable }
+    let hr = wc_hr(rep.r1)
+    if hr < 0i32 { return .Handled(hr) }
+    .Handled(wc_apply_write_ops(WC_SLOT_MF1, stream_va, wops.view_of()))
+}
+
+priv fn wc_mp4_sink_close(sink_id: u32) needs {
+    port_guest_mem.GuestMemSys, port_wave_abi.WaveHostSys,
+} {
+    if wc_shared_remove(WC_KIND_MP4_SINK_STREAM, sink_id.to_u64()) is .Some((stream_va, _)) {
+        if stream_va != 0u64 {
+            let empty: [u64; 0] = []
+            let _ = wc_call_com_no_self(WC_SLOT_MF1, stream_va, 2u32, empty, 0u32, 0u64)
+        }
+    }
+    let a: [u64; 1] = [sink_id.to_u64()]
+    let _ = wc_op(port_wave_abi.WAVE_OP_DSTORAGE_CODEC_OP, 34u64, a)
+}
+
+// ---------------------------------------------------------------------------
+// MF streams, indexed sources, MP4/AVI/WAV/MP3 inspection (`0x1603:10..=11`, `0x1605:50..=52`)
+// ---------------------------------------------------------------------------
+
+priv fn wc_mf_create_payload_bs(
+    parent_va: u64,
+    spans: [win32_t3_mf_codecs_1.PayloadSpan],
+) -> win32_t3_mf_codecs_1.HostI32PtrResult needs { port_guest_mem.GuestMemSys, port_wave_abi.WaveHostSys } {
+    if parent_va == 0u64 { return .Handled { hr: WC_E_POINTER, ptr: 0u64 } }
+    let pay = std.bytes.Bytes.with_capacity(spans.len() * 16u64)
+    for i in 0u64..spans.len() {
+        pay.push_u64_le(spans[i].offset)
+        pay.push_u64_le(spans[i].length)
+    }
+    let a: [u64; 2] = [parent_va, 0u64]
+    let rep = port_wave_abi.WaveHostRep.zero()
+    let (rc, _) = wc_m_call(port_wave_abi.WAVE_OP_MF_MEDIA_OP, 10u64, a, pay.view_of(), 0u64, mut rep)
+    if rc == port_wave_abi.WAVE_HOST_OK {
+        .Handled { hr: wc_hr(rep.r0), ptr: rep.r1 }
+    } else if rc == port_wave_abi.WAVE_HOST_INVALID_ARG {
+        .Handled { hr: WC_E_INVALIDARG, ptr: 0u64 }
+    } else {
+        .Unavailable
+    }
+}
+
+priv fn wc_bs_read_entire(slot: u64, stream_va: u64) -> Result<(u64, Vec<u8>), i32> needs {
+    port_guest_mem.GuestMemSys, port_wave_abi.WaveHostSys,
+} {
+    if stream_va == 0u64 { return .Err(WC_E_POINTER) }
+    let .Some(sc) = wc_scratch_alloc(32u64) else { return .Err(WC_E_OUTOFMEMORY) }
+    defer wc_scratch_free(sc)
+    let a0: [u64; 1] = [sc.0]
+    let .Some(r0) = wc_call_com_no_self(slot, stream_va, 3u32, a0, 0u32, 0u64) else { return .Err(WC_E_FAIL) }
+    if wc_hr(r0) < 0i32 { return .Err(wc_hr(r0)) }
+    let caps = port_guest_mem.GuestMemSys.rd_u32(sc.0)
+    if (caps & 4u32) == 0u32 { return .Err(WC_MF_E_NOT_SEEKABLE) }
+    if (caps & 1u32) == 0u32 { return .Err(WC_MF_E_UNSUPPORTED_BS) }
+    let a1: [u64; 1] = [sc.0 + 8u64]
+    let .Some(r1) = wc_call_com_no_self(slot, stream_va, 4u32, a1, 0u32, 0u64) else { return .Err(WC_E_FAIL) }
+    if wc_hr(r1) < 0i32 { return .Err(wc_hr(r1)) }
+    let len = port_guest_mem.GuestMemSys.rd_u64(sc.0 + 8u64)
+    if len > WC_MAX_MEDIA_IO { return .Err(WC_E_OUTOFMEMORY) }
+    let sa: [u64; 1] = [0u64]
+    let .Some(sr) = wc_call_com_no_self(slot, stream_va, 7u32, sa, 0u32, 0u64) else { return .Err(WC_E_FAIL) }
+    if wc_hr(sr) < 0i32 { return .Err(wc_hr(sr)) }
+    let out = Vec.with_capacity<u8>(len)
+    let cap = std.num.min(if len == 0u64 { 1u64 } else { len }, 65536u64)
+    let .Some(bsc) = wc_scratch_alloc(16u64 + cap) else { return .Err(WC_E_OUTOFMEMORY) }
+    defer wc_scratch_free(bsc)
+    let rem = len
+    while rem > 0u64 {
+        let step = std.num.min(rem, cap)
+        port_guest_mem.GuestMemSys.wr_u32(bsc.0, 0u32)
+        let ra: [u64; 3] = [bsc.0 + 16u64, step, bsc.0]
+        let .Some(rr) = wc_call_com_no_self(slot, stream_va, 9u32, ra, 0u32, 0u64) else { return .Err(WC_E_FAIL) }
+        if wc_hr(rr) < 0i32 { return .Err(wc_hr(rr)) }
+        let got = std.num.min(port_guest_mem.GuestMemSys.rd_u32(bsc.0).to_u64(), step)
+        if got == 0u64 { return .Err(WC_MF_E_INVALID_FORMAT) }
+        let .Some(ch) = wc_read_bytes(bsc.0 + 16u64, got) else { return .Err(WC_E_FAIL) }
+        for b in ch { out.push(b) }
+        rem -= got
+    }
+    .Ok((len, move out))
+}
+
+priv fn wc_open_indexed_raw(
+    caller_slot: u64,
+    stream_va: u64,
+    length: u64,
+    payload: [u8],
+) -> Option<(i32, u64)> needs { port_guest_mem.GuestMemSys, port_wave_abi.WaveHostSys } {
+    let a: [u64; 3] = [stream_va, length, caller_slot]
+    let rep = port_wave_abi.WaveHostRep.zero()
+    let (rc, _) = wc_m_call(port_wave_abi.WAVE_OP_MF_MEDIA_OP, 11u64, a, payload, 0u64, mut rep)
+    if rc == port_wave_abi.WAVE_HOST_OK { .Some((wc_hr(rep.r0), rep.r1)) } else { .None }
+}
+
+priv fn wc_mf1_open_indexed(
+    stream_va: u64,
+    mime: str,
+    length: u64,
+    tracks: [win32_t3_mf_codecs_1.AsfIndexedTrack],
+) -> win32_t3_mf_codecs_1.HostI32PtrResult needs { port_guest_mem.GuestMemSys, port_wave_abi.WaveHostSys } {
+    let pay = std.bytes.Bytes.new()
+    let mb = std.bytes.of_str(mime)
+    wc_m_push_lp(mut pay, mb.view_of())
+    pay.push_u32_le(tracks.len().to_u32())
+    for i in 0u64..tracks.len() {
+        pay.push_u32_le(tracks[i].id)
+        pay.push_u64_le(tracks[i].media_type_va)
+        let sc = tracks[i].samples.len()
+        pay.push_u32_le(sc.to_u32())
+        for j in 0u64..sc {
+            let s = tracks[i].samples[j]
+            pay.push_u64_le(s.offset)
+            pay.push_u32_le(s.size)
+            pay.push_byte(if s.clean { 1u8 } else { 0u8 })
+            pay.push_byte(0u8)
+            pay.push_byte(0u8)
+            pay.push_byte(0u8)
+            pay.push_u64_le(s.pts.cast_unsigned())
+            pay.push_u64_le(s.dts.cast_unsigned())
+            pay.push_u64_le(s.duration.cast_unsigned())
+        }
+    }
+    wc_mf1_ptr(wc_open_indexed_raw(WC_SLOT_MF1, stream_va, length, pay.view_of()))
+}
+
+priv fn wc_mf2_open_indexed(
+    stream_va: u64,
+    mime: str,
+    length: u64,
+    streams: [win32_t3_mf_codecs_2.HostIndexedStream],
+) -> win32_t3_mf_codecs_2.HostI32PtrResult needs { port_guest_mem.GuestMemSys, port_wave_abi.WaveHostSys } {
+    let pay = std.bytes.Bytes.new()
+    let mb = std.bytes.of_str(mime)
+    wc_m_push_lp(mut pay, mb.view_of())
+    pay.push_u32_le(streams.len().to_u32())
+    for i in 0u64..streams.len() {
+        pay.push_u32_le(streams[i].id)
+        pay.push_u64_le(streams[i].media_type_va)
+        let sc = streams[i].samples.len()
+        pay.push_u32_le(sc.to_u32())
+        for j in 0u64..sc {
+            let s = streams[i].samples[j]
+            pay.push_u64_le(s.offset)
+            pay.push_u32_le(s.size)
+            pay.push_byte(if s.clean { 1u8 } else { 0u8 })
+            pay.push_byte(0u8)
+            pay.push_byte(0u8)
+            pay.push_byte(0u8)
+            pay.push_u64_le(s.pts.cast_unsigned())
+            pay.push_u64_le(s.dts.cast_unsigned())
+            pay.push_u64_le(s.duration.cast_unsigned())
+        }
+    }
+    wc_mf2_ptr(wc_open_indexed_raw(WC_SLOT_MF2, stream_va, length, pay.view_of()))
+}
+
+priv fn wc_mf1_open_mp4(
+    stream_va: u64,
+) -> win32_t3_mf_codecs_1.HostI32PtrResult needs { port_guest_mem.GuestMemSys, port_wave_abi.WaveHostSys } {
+    let (length, bytes) = match wc_bs_read_entire(WC_SLOT_MF1, stream_va) {
+        .Ok(v) => v
+        .Err(hr) => return .Handled { hr, ptr: 0u64 }
+    }
+    let empty_a: [u64; 0] = []
+    let rep = port_wave_abi.WaveHostRep.zero()
+    let (rc, raw) = wc_m_call(port_wave_abi.WAVE_OP_DSTORAGE_CODEC_OP, 50u64, empty_a, bytes.view_of(), 16384u64, mut rep)
+    if rc != port_wave_abi.WAVE_HOST_OK { return .Unavailable }
+    let hr = wc_hr(rep.r1)
+    if hr < 0i32 { return .Handled { hr, ptr: 0u64 } }
+    let off: u64 = 0u64
+    let .Some(mlen) = wc_m_rd_u32(raw.view_of(), off) else { return .Handled { hr: WC_MF_E_INVALID_FORMAT, ptr: 0u64 } }
+    off += 4u64
+    let .Some(mime_b) = wc_m_take_vec(raw.view_of(), mut off, mlen.to_u64()) else { return .Handled { hr: WC_MF_E_INVALID_FORMAT, ptr: 0u64 } }
+    let .Some(tc) = wc_m_rd_u32(raw.view_of(), off) else { return .Handled { hr: WC_MF_E_INVALID_FORMAT, ptr: 0u64 } }
+    off += 4u64
+    if tc == 0u32 { return .Handled { hr: WC_MF_E_UNSUPPORTED_BS, ptr: 0u64 } }
+    let pay = std.bytes.Bytes.new()
+    wc_m_push_lp(mut pay, mime_b.view_of())
+    pay.push_u32_le(tc)
+    let created_mts: Vec<u64> = []
+    defer {
+        let empty: [u64; 0] = []
+        for i in 0u64..created_mts.len() {
+            let _ = wc_call_com_no_self(WC_SLOT_MF1, created_mts[i], 2u32, empty, 0u32, 0u64)
+        }
+    }
+    for _ in 0u32..tc {
+        if raw.len() - off < 44u64 { return .Handled { hr: WC_MF_E_INVALID_FORMAT, ptr: 0u64 } }
+        let tid = wc_m_rd_u32(raw.view_of(), off) ?? 1u32
+        let kind = raw[off + 4u64]
+        let w = wc_m_rd_u32(raw.view_of(), off + 8u64) ?? 0u32
+        let h = wc_m_rd_u32(raw.view_of(), off + 12u64) ?? 0u32
+        let br = wc_m_rd_u32(raw.view_of(), off + 20u64) ?? 0u32
+        let fn_ = wc_m_rd_u32(raw.view_of(), off + 24u64) ?? 0u32
+        let fd_ = wc_m_rd_u32(raw.view_of(), off + 28u64) ?? 0u32
+        let sr = wc_m_rd_u32(raw.view_of(), off + 32u64) ?? 0u32
+        let ch = wc_m_rd_u16(raw.view_of(), off + 36u64) ?? 2u16
+        let bits = wc_m_rd_u16(raw.view_of(), off + 38u64) ?? 16u16
+        let clen = (wc_m_rd_u32(raw.view_of(), off + 40u64) ?? 0u32).to_u64()
+        off += 44u64
+        let .Some(cfg) = wc_m_take_vec(raw.view_of(), mut off, clen) else { return .Handled { hr: WC_MF_E_INVALID_FORMAT, ptr: 0u64 } }
+        let .Some(sc) = wc_m_rd_u32(raw.view_of(), off) else { return .Handled { hr: WC_MF_E_INVALID_FORMAT, ptr: 0u64 } }
+        off += 4u64
+        let sbytes = sc.to_u64() * 40u64
+        if raw.len() - off < sbytes { return .Handled { hr: WC_MF_E_INVALID_FORMAT, ptr: 0u64 } }
+        let .Some((mhr, mt)) = wc_mf_create_0(port_wave_abi.WAVE_OP_MF_MEDIA_OP, 3u64) else {
+            return .Handled { hr: WC_E_NOTIMPL, ptr: 0u64 }
+        }
+        if mhr < 0i32 || mt == 0u64 { return .Handled { hr: if mhr < 0i32 { mhr } else { WC_E_OUTOFMEMORY }, ptr: 0u64 } }
+        created_mts.push(mt)
+        if kind == 1u8 || kind == 2u8 {
+            let sub = port_bytes.Guid { data1: if kind == 2u8 { 0x4356_4548u32 } else { 0x3436_3248u32 }, data2: 0u16, data3: 0x0010u16, data4: WC_SUBTYPE_D4 }
+            wc_attr_set_guid(WC_SLOT_MF1, mt, WC_G_MAJOR_TYPE, WC_G_VIDEO_MAJOR)
+            wc_attr_set_guid(WC_SLOT_MF1, mt, WC_G_SUBTYPE, sub)
+            wc_attr_set_u64(WC_SLOT_MF1, mt, WC_G_FRAME_SIZE, (w.to_u64() << 32u32) | h.to_u64())
+            if fn_ > 0u32 && fd_ > 0u32 {
+                wc_attr_set_u64(WC_SLOT_MF1, mt, WC_G_FRAME_RATE, (fn_.to_u64() << 32u32) | fd_.to_u64())
+            }
+            if !cfg.is_empty() { wc_attr_set_blob(WC_SLOT_MF1, mt, WC_G_SEQ_HDR, cfg.view_of()) }
+        } else {
+            let wfx = std.bytes.Bytes.with_capacity(18u64 + cfg.len())
+            let tag: u16 = if kind == 4u8 { 0x0055u16 } else if kind == 3u8 { 0x00FFu16 } else { 1u16 }
+            let ba: u16 = if kind == 5u8 { ch * (bits / 8u16) } else { 1u16 }
+            wfx.push_u16_le(tag)
+            wfx.push_u16_le(ch)
+            wfx.push_u32_le(sr)
+            wfx.push_u32_le(if kind == 5u8 { sr * ba.to_u32() } else { br / 8u32 })
+            wfx.push_u16_le(ba)
+            wfx.push_u16_le(bits)
+            wfx.push_u16_le(cfg.len().to_u16())
+            if !cfg.is_empty() { wfx.push_bytes(cfg.view_of()) }
+            let _ = wc_mf_init_wfx(mt, wfx.view_of())
+        }
+        if br > 0u32 { wc_attr_set_u32(WC_SLOT_MF1, mt, WC_G_AVG_BITRATE, br) }
+        pay.push_u32_le(tid)
+        pay.push_u64_le(mt)
+        pay.push_u32_le(sc)
+        pay.push_bytes(raw.view_of()[off..(off + sbytes)])
+        off += sbytes
+    }
+    wc_mf1_ptr(wc_open_indexed_raw(WC_SLOT_MF1, stream_va, length, pay.view_of()))
+}
+
+priv fn wc_mf2_open_audio(
+    stream_va: u64,
+    is_mp3: bool,
+) -> win32_t3_mf_codecs_2.HostI32PtrResult needs { port_guest_mem.GuestMemSys, port_wave_abi.WaveHostSys } {
+    let (length, bytes) = match wc_bs_read_entire(WC_SLOT_MF2, stream_va) {
+        .Ok(v) => v
+        .Err(hr) => return .Handled { hr, ptr: 0u64 }
+    }
+    let a: [u64; 1] = [if is_mp3 { 1u64 } else { 0u64 }]
+    let rep = port_wave_abi.WaveHostRep.zero()
+    let (rc, raw) = wc_m_call(port_wave_abi.WAVE_OP_DSTORAGE_CODEC_OP, 52u64, a, bytes.view_of(), 16384u64, mut rep)
+    if rc != port_wave_abi.WAVE_HOST_OK { return .Unavailable }
+    let hr = wc_hr(rep.r1)
+    if hr < 0i32 { return .Handled { hr, ptr: 0u64 } }
+    if raw.len() < 36u64 { return .Handled { hr: WC_MF_E_INVALID_FORMAT, ptr: 0u64 } }
+    let kind = raw[0]
+    let sr = (wc_m_rd_u32(raw.view_of(), 4u64) ?? 0u32).to_u64()
+    let ba = (wc_m_rd_u32(raw.view_of(), 8u64) ?? 1u32).to_u64()
+    let dstart = wc_m_rd_u64(raw.view_of(), 12u64) ?? 0u64
+    let dsize = wc_m_rd_u64(raw.view_of(), 20u64) ?? 0u64
+    let wlen = (wc_m_rd_u32(raw.view_of(), 28u64) ?? 0u32).to_u64()
+    let off: u64 = 32u64
+    let .Some(wfx) = wc_m_take_vec(raw.view_of(), mut off, wlen) else { return .Handled { hr: WC_MF_E_INVALID_FORMAT, ptr: 0u64 } }
+    let .Some(pcnt) = wc_m_rd_u32(raw.view_of(), off) else { return .Handled { hr: WC_MF_E_INVALID_FORMAT, ptr: 0u64 } }
+    off += 4u64
+    let .Some((mhr, mt)) = wc_mf_create_0(port_wave_abi.WAVE_OP_MF_MEDIA_OP, 3u64) else {
+        return .Handled { hr: WC_E_NOTIMPL, ptr: 0u64 }
+    }
+    if mhr < 0i32 || mt == 0u64 { return .Handled { hr: if mhr < 0i32 { mhr } else { WC_E_OUTOFMEMORY }, ptr: 0u64 } }
+    defer {
+        let empty: [u64; 0] = []
+        let _ = wc_call_com_no_self(WC_SLOT_MF2, mt, 2u32, empty, 0u32, 0u64)
+    }
+    let ihr = wc_mf_init_wfx(mt, wfx.view_of()) ?? WC_E_NOTIMPL
+    if ihr < 0i32 { return .Handled { hr: ihr, ptr: 0u64 } }
+    let mime = if kind == 1u8 { "audio/mpeg" } else { "audio/wav" }
+    let pay = std.bytes.Bytes.new()
+    let mb = std.bytes.of_str(mime)
+    wc_m_push_lp(mut pay, mb.view_of())
+    pay.push_u32_le(1u32) // 1 track
+    pay.push_u32_le(1u32) // track id
+    pay.push_u64_le(mt)
+    if kind == 1u8 {
+        let sbytes = pcnt.to_u64() * 32u64
+        if raw.len() - off < sbytes { return .Handled { hr: WC_MF_E_INVALID_FORMAT, ptr: 0u64 } }
+        pay.push_u32_le(pcnt)
+        for _ in 0u32..pcnt {
+            let po = wc_m_rd_u64(raw.view_of(), off) ?? 0u64
+            let ps = wc_m_rd_u32(raw.view_of(), off + 8u64) ?? 0u32
+            let cl = raw[off + 12u64]
+            let pts = wc_m_rd_u64(raw.view_of(), off + 16u64) ?? 0u64
+            let dur = wc_m_rd_u64(raw.view_of(), off + 24u64) ?? 0u64
+            off += 32u64
+            pay.push_u64_le(po)
+            pay.push_u32_le(ps)
+            pay.push_byte(cl)
+            pay.push_byte(0u8)
+            pay.push_byte(0u8)
+            pay.push_byte(0u8)
+            pay.push_u64_le(pts)
+            pay.push_u64_le(pts)
+            pay.push_u64_le(dur)
+        }
+    } else {
+        let frames = if ba > 0u64 { dsize / ba } else { 0u64 }
+        let chunk = std.num.clamp(sr / 20u64, 1u64, std.num.max(1u64, 1_048_576u64 / std.num.max(1u64, ba)))
+        let cnt = if frames == 0u64 { 0u64 } else { (frames + chunk - 1u64) / chunk }
+        pay.push_u32_le(cnt.to_u32())
+        let f: u64 = 0u64
+        while f < frames {
+            let take = std.num.min(frames - f, chunk)
+            let pts = if sr > 0u64 { (f * 10_000_000u64) / sr } else { 0u64 }
+            let dur = if sr > 0u64 { (take * 10_000_000u64) / sr } else { 0u64 }
+            pay.push_u64_le(dstart + f * ba)
+            pay.push_u32_le((take * ba).to_u32())
+            pay.push_byte(1u8)
+            pay.push_byte(0u8)
+            pay.push_byte(0u8)
+            pay.push_byte(0u8)
+            pay.push_u64_le(pts)
+            pay.push_u64_le(pts)
+            pay.push_u64_le(dur)
+            f += take
+        }
+    }
+    wc_mf2_ptr(wc_open_indexed_raw(WC_SLOT_MF2, stream_va, length, pay.view_of()))
+}
+
+priv fn wc_mf2_inspect_avi(
+    data: [u8],
+) -> win32_t3_mf_codecs_2.HostAviResult needs { port_guest_mem.GuestMemSys, port_wave_abi.WaveHostSys } {
+    let empty_a: [u64; 0] = []
+    let rep = port_wave_abi.WaveHostRep.zero()
+    let (rc, raw) = wc_m_call(port_wave_abi.WAVE_OP_DSTORAGE_CODEC_OP, 51u64, empty_a, data, 16384u64, mut rep)
+    if rc != port_wave_abi.WAVE_HOST_OK { return .Unavailable }
+    let hr = wc_hr(rep.r1)
+    if hr < 0i32 { return .Err(hr) }
+    let .Some(nt) = wc_m_rd_u32(raw.view_of(), 0u64) else { return .Err(WC_E_FAIL) }
+    let off: u64 = 4u64
+    let tracks: Vec<win32_t3_mf_codecs_2.HostAviTrack> = []
+    for _ in 0u32..nt {
+        if raw.len() - off < 32u64 { return .Err(WC_E_FAIL) }
+        let fcc_type = wc_m_rd_u32(raw.view_of(), off) ?? 0u32
+        let fcc_handler = wc_m_rd_u32(raw.view_of(), off + 4u64) ?? 0u32
+        let rate = wc_m_rd_u32(raw.view_of(), off + 8u64) ?? 0u32
+        let scale = wc_m_rd_u32(raw.view_of(), off + 12u64) ?? 0u32
+        let start = wc_m_rd_u32(raw.view_of(), off + 16u64) ?? 0u32
+        let length = wc_m_rd_u32(raw.view_of(), off + 20u64) ?? 0u32
+        let sample_size = wc_m_rd_u32(raw.view_of(), off + 24u64) ?? 0u32
+        let flen = (wc_m_rd_u32(raw.view_of(), off + 28u64) ?? 0u32).to_u64()
+        off += 32u64
+        let .Some(format) = wc_m_take_vec(raw.view_of(), mut off, flen) else { return .Err(WC_E_FAIL) }
+        let .Some(fc) = wc_m_rd_u32(raw.view_of(), off) else { return .Err(WC_E_FAIL) }
+        off += 4u64
+        let frames: Vec<win32_t3_mf_codecs_2.HostAviFrame> = []
+        for _ in 0u32..fc {
+            if raw.len() - off < 17u64 { return .Err(WC_E_FAIL) }
+            let fo = wc_m_rd_u64(raw.view_of(), off) ?? 0u64
+            let fl = wc_m_rd_u64(raw.view_of(), off + 8u64) ?? 0u64
+            let key = raw[off + 16u64] != 0u8
+            off += 17u64
+            frames.push(win32_t3_mf_codecs_2.HostAviFrame { offset: fo, length: fl, key })
+        }
+        tracks.push(win32_t3_mf_codecs_2.HostAviTrack {
+            fcc_type, fcc_handler, rate, scale, start, length, sample_size,
+            format: move format, frames: move frames,
+        })
+    }
+    .Ok(move tracks)
+}
+
+priv fn wc_mf2_create_bs_handler(
+    kind: win32_t3_mf_codecs_2.HandlerKind,
+    riid: port_bytes.Guid,
+) -> win32_t3_mf_codecs_2.HostI32PtrResult needs { port_guest_mem.GuestMemSys, port_wave_abi.WaveHostSys } {
+    let .Some(sc) = wc_scratch_alloc(32u64) else { return .Unavailable }
+    defer wc_scratch_free(sc)
+    wc_write_guid(sc.0, riid)
+    port_guest_mem.GuestMemSys.wr_u64(sc.0 + 16u64, 0u64)
+    let a: [u64; 2] = [sc.0, sc.0 + 16u64]
+    match kind {
+        .Mp3 => {
+            let (rc, rep) = wc_peer_call(WC_SLOT_MF2, "mf.dll", "MFCreateMP3ByteStreamPlugin", a, true)
+            if rc == port_wave_abi.WAVE_HOST_OK {
+                return .Handled { hr: wc_hr(rep.r0), ptr: port_guest_mem.GuestMemSys.rd_u64(sc.0 + 16u64) }
+            }
+            .Unavailable
+        }
+        .Avi | .Wav => {
+            let svc = match kind { .Avi => "wmf:create_avi_handler", _ => "wmf:create_wav_handler" }
+            let (rc, rep) = wc_peer_call_named(WC_SLOT_MF2, svc, a)
+            if rc == port_wave_abi.WAVE_HOST_OK {
+                return .Handled { hr: wc_hr(rep.r0), ptr: port_guest_mem.GuestMemSys.rd_u64(sc.0 + 16u64) }
+            }
+            // Fall through to `mfsrcsnk`'s own `SrcSnkHandlerObj` without recursing into `0x94`.
+            .Unavailable
+        }
+    }
+}
+
+// ---------------------------------------------------------------------------
+// EVR sample lease recycle (`0x1704:6`) & RTWorkQ (`0x1603:20..=22`, `0x080C`, `0x1701..0x1703`)
+// ---------------------------------------------------------------------------
+
+priv fn wc_mf3_recycle_sample_lease(
+    lease_id: u64,
+    sample_va: u64,
+) -> bool needs { port_guest_mem.GuestMemSys, port_wave_abi.WaveHostSys } {
+    if lease_id == 0u64 || sample_va == 0u64 { return false }
+    let a: [u64; 2] = [lease_id, sample_va]
+    let (rc, rep) = wc_peer_call_named(WC_SLOT_MF3, "wmf:recycle_sample_lease", a)
+    rc == port_wave_abi.WAVE_HOST_OK && rep.r0 != 0u64
+}
+
+priv fn wc_rtwq_alloc_serial_target(
+    norm_target: u32,
+) -> Result<u32, i32> needs { port_guest_mem.GuestMemSys, port_wave_abi.WaveHostSys } {
+    let a: [u64; 1] = [norm_target.to_u64()]
+    let (rc, rep) = wc_op(port_wave_abi.WAVE_OP_MF_MEDIA_OP, 20u64, a)
+    if rc != port_wave_abi.WAVE_HOST_OK { return .Err(WC_E_NOTIMPL) }
+    let hr = wc_hr(rep.r0)
+    if hr >= 0i32 { .Ok(wc_lo32(rep.r1)) } else { .Err(hr) }
+}
+
+priv fn wc_rtwq_queue_mmcss(
+    queue_id: u32,
+    result_va: u64,
+    generation: u64,
+) -> i32 needs { port_guest_mem.GuestMemSys, port_wave_abi.WaveHostSys } {
+    let a: [u64; 3] = [queue_id.to_u64(), result_va, generation]
+    let (rc, rep) = wc_op(port_wave_abi.WAVE_OP_MF_MEDIA_OP, 21u64, a)
+    if rc == port_wave_abi.WAVE_HOST_OK { wc_hr(rep.r0) } else { WC_E_NOTIMPL }
+}
+
+priv fn wc_rtwq_retire_sys_queues() needs {
+    port_guest_mem.GuestMemSys, port_wave_abi.WaveHostSys,
+} {
+    let empty: [u64; 0] = []
+    let _ = wc_op(port_wave_abi.WAVE_OP_MF_MEDIA_OP, 22u64, empty)
+}
+
+priv fn wc_rtwq_start_wait(
+    key: u64,
+    events: [u64],
+    priority: i32,
+    result_va: u64,
+    _generation: u64,
+) -> i32 needs { port_guest_mem.GuestMemSys, port_wave_abi.WaveHostSys } {
+    if events.is_empty() || result_va == 0u64 { return WC_E_INVALIDARG }
+    if events.len() == 1u64 {
+        if wc_scratch_alloc(16u64) is .Some(sc) {
+            port_guest_mem.GuestMemSys.wr_u64(sc.0, 0u64)
+            let a: [u64; 4] = [events[0], priority.cast_unsigned().to_u64(), result_va, sc.0]
+            let (rc, rep) = wc_peer_call(WC_SLOT_MF4, "mfplat.dll", "MFPutWaitingWorkItem", a, false)
+            let mf_key = port_guest_mem.GuestMemSys.rd_u64(sc.0)
+            wc_scratch_free(sc)
+            if rc == port_wave_abi.WAVE_HOST_OK && wc_hr(rep.r0) >= 0i32 {
+                wc_shared_reg(WC_KIND_RTWQ_WAIT, key, mf_key, 1u64)
+                return wc_hr(rep.r0)
+            }
+        }
+    }
+    let all_signaled = true
+    for i in 0u64..events.len() {
+        let wa: [u64; 2] = [events[i], 0u64]
+        let (wrc, wrep) = wc_op(port_wave_abi.WAVE_OP_HANDLE_WAIT_SINGLE, 1u64, wa)
+        if wrc != port_wave_abi.WAVE_HOST_OK { return WC_E_NOTIMPL }
+        let st = wc_lo32(wrep.r0)
+        if st == WC_WAIT_FAILED { return WC_E_HANDLE }
+        if st != WC_WAIT_OBJECT_0 && st != WC_WAIT_ABANDONED { all_signaled = false }
+    }
+    if all_signaled {
+        let pa: [u64; 3] = [1u64, priority.cast_unsigned().to_u64(), result_va]
+        let (prc, prep) = wc_peer_call(WC_SLOT_MF4, "mfplat.dll", "MFPutWorkItemEx2", pa, false)
+        if prc == port_wave_abi.WAVE_HOST_OK {
+            let hr = wc_hr(prep.r0)
+            if hr >= 0i32 { wc_shared_reg(WC_KIND_RTWQ_WAIT, key, 0u64, 2u64) }
+            return hr
+        }
+    }
+    WC_E_NOTIMPL
+}
+
+priv fn wc_rtwq_cancel_wait_tracked(key: u64) -> i32 needs {
+    port_guest_mem.GuestMemSys, port_wave_abi.WaveHostSys,
+} {
+    let cancel_key = match wc_shared_remove(WC_KIND_RTWQ_WAIT, key) {
+        .Some((mf_key, fl)) if fl == 1u64 && mf_key != 0u64 => mf_key
+        _ => key
+    }
+    let a: [u64; 1] = [cancel_key]
+    let (rc, rep) = wc_peer_call(WC_SLOT_MF4, "mfplat.dll", "MFCancelWorkItem", a, false)
+    if rc == port_wave_abi.WAVE_HOST_OK { wc_hr(rep.r0) } else { win32_t3_mf_codecs_4.MF_E_NOT_FOUND }
+}
+
+priv fn wc_rtwq_start_periodic(
+    key: u32,
+    callback_va: u64,
+    context_va: u64,
+    _period_ms: u64,
+) -> i32 needs { port_guest_mem.GuestMemSys, port_wave_abi.WaveHostSys } {
+    if callback_va == 0u64 { return WC_E_INVALIDARG }
+    let .Some(sc) = wc_scratch_alloc(16u64) else { return WC_E_OUTOFMEMORY }
+    defer wc_scratch_free(sc)
+    port_guest_mem.GuestMemSys.wr_u32(sc.0, 0u32)
+    let a: [u64; 3] = [callback_va, context_va, sc.0]
+    let (rc, rep) = wc_peer_call(WC_SLOT_MF4, "mfplat.dll", "MFAddPeriodicCallback", a, true)
+    if rc != port_wave_abi.WAVE_HOST_OK { return WC_E_NOTIMPL }
+    let hr = wc_hr(rep.r0)
+    if hr >= 0i32 {
+        let mf_key = port_guest_mem.GuestMemSys.rd_u32(sc.0).to_u64()
+        wc_shared_reg(WC_KIND_RTWQ_PERIODIC, key.to_u64(), mf_key, callback_va)
+    }
+    hr
+}
+
+priv fn wc_rtwq_stop_periodic(key: u32) needs {
+    port_guest_mem.GuestMemSys, port_wave_abi.WaveHostSys,
+} {
+    if wc_shared_remove(WC_KIND_RTWQ_PERIODIC, key.to_u64()) is .Some((mf_key, _)) {
+        if mf_key != 0u64 {
+            let a: [u64; 1] = [mf_key]
+            let _ = wc_peer_call(WC_SLOT_MF4, "mfplat.dll", "MFRemovePeriodicCallback", a, true)
+        }
+    }
+}
+
+priv fn wc_rtwq_bind_io_join(
+    cookie: u64,
+    _queue_id: u32,
+    h_file: u64,
+    generation: u64,
+) -> i32 needs { port_guest_mem.GuestMemSys, port_wave_abi.WaveHostSys } {
+    if h_file == 0u64 || h_file == WC_INVALID_HANDLE { return WC_E_HANDLE }
+    let iocp: u64 = match wc_shared_lookup(WC_KIND_IOCP, generation) {
+        .Some((existing, _)) if existing != 0u64 => existing
+        _ => {
+            let ca: [u64; 4] = [WC_INVALID_HANDLE, 0u64, 0u64, 0u64]
+            let (crc, crep) = wc_op(port_wave_abi.WAVE_OP_IOCP_OP, 0u64, ca)
+            if crc != port_wave_abi.WAVE_HOST_OK || crep.r0 == 0u64 {
+                return wc_hresult_from_win32(wc_err_or(crep.win32_err, WC_ERR_NOT_SUPPORTED))
+            }
+            wc_shared_reg(WC_KIND_IOCP, generation, crep.r0, 0u64)
+            crep.r0
+        }
+    }
+    let ba: [u64; 4] = [h_file, iocp, cookie, 0u64]
+    let (brc, brep) = wc_op(port_wave_abi.WAVE_OP_IOCP_OP, 0u64, ba)
+    if brc != port_wave_abi.WAVE_HOST_OK { return WC_E_NOTIMPL }
+    if brep.r0 == 0u64 {
+        return wc_hresult_from_win32(wc_err_or(brep.win32_err, WC_ERR_INVALID_HANDLE))
+    }
+    wc_shared_reg(WC_KIND_RTWQ_IO_JOIN, cookie, iocp, generation)
+    0i32
+}
+
+priv fn wc_rtwq_unbind_io_join(cookie: u64) needs {
+    port_guest_mem.GuestMemSys, port_wave_abi.WaveHostSys,
+} {
+    let _ = wc_shared_remove(WC_KIND_RTWQ_IO_JOIN, cookie)
+}
+
+// ---------------------------------------------------------------------------
+// MP3 decode (`0x1605:40`) & `MediaDecoders` (`0x1605:53..=58`)
+// ---------------------------------------------------------------------------
+
+priv fn wc_decode_mp3_packet(
+    packet: [u8],
+    channels: u16,
+    sample_rate: u32,
+    format_tag: u16,
+    bits_per_sample: u16,
+) -> Option<Vec<u8>> needs { port_guest_mem.GuestMemSys, port_wave_abi.WaveHostSys } {
+    if packet.is_empty() { return .None }
+    let a: [u64; 4] = [channels.to_u64(), sample_rate.to_u64(), format_tag.to_u64(), bits_per_sample.to_u64()]
+    let rep = port_wave_abi.WaveHostRep.zero()
+    let (rc, pcm) = wc_m_call(port_wave_abi.WAVE_OP_DSTORAGE_CODEC_OP, 40u64, a, packet, 16384u64, mut rep)
+    if rc == port_wave_abi.WAVE_HOST_OK && rep.r1 != 0u64 { .Some(move pcm) } else { .None }
+}
+
+priv fn wc_media_has_decoder(codec_id: i32) -> bool needs {
+    port_guest_mem.GuestMemSys, port_wave_abi.WaveHostSys,
+} {
+    let a: [u64; 1] = [codec_id.cast_unsigned().to_u64()]
+    let (rc, rep) = wc_op(port_wave_abi.WAVE_OP_DSTORAGE_CODEC_OP, 53u64, a)
+    rc == port_wave_abi.WAVE_HOST_OK && rep.r0 != 0u64
+}
+
+priv fn wc_media_decoder_open(
+    codec_id: i32,
+    threads: u32,
+    extradata: [u8],
+    hint_ch: u16,
+    hint_sr: u32,
+) -> Result<u64, str> needs { port_guest_mem.GuestMemSys, port_wave_abi.WaveHostSys } {
+    let a: [u64; 4] = [codec_id.cast_unsigned().to_u64(), threads.to_u64(), hint_ch.to_u64(), hint_sr.to_u64()]
+    let rep = port_wave_abi.WaveHostRep.zero()
+    let (rc, _) = wc_m_call(port_wave_abi.WAVE_OP_DSTORAGE_CODEC_OP, 54u64, a, extradata, 0u64, mut rep)
+    if rc == port_wave_abi.WAVE_HOST_OK && rep.r0 != 0u64 { return .Ok(rep.r0) }
+    if rc == port_wave_abi.WAVE_HOST_NOT_SUPPORTED { return .Err("codec not supported without FFmpeg") }
+    .Err("media decoder open failed")
+}
+
+priv fn wc_media_decode_packet(
+    handle: u64,
+    data: [u8],
+    alpha: [u8],
+    timestamp_ms: u32,
+    is_drain: bool,
+) -> Result<Vec<win32_t3_mf_codecs_4.DecodedMediaFrame>, str> needs {
+    port_guest_mem.GuestMemSys, port_wave_abi.WaveHostSys,
+} {
+    let pay = std.bytes.Bytes.with_capacity(data.len() + alpha.len())
+    pay.push_bytes(data)
+    pay.push_bytes(alpha)
+    let a: [u64; 4] = [handle, timestamp_ms.to_u64(), if is_drain { 1u64 } else { 0u64 }, data.len()]
+    let rep = port_wave_abi.WaveHostRep.zero()
+    let (rc, raw) = wc_m_call(port_wave_abi.WAVE_OP_DSTORAGE_CODEC_OP, 55u64, a, pay.view_of(), 65536u64, mut rep)
+    if rc != port_wave_abi.WAVE_HOST_OK || rep.r1 != 0u64 { return .Err("media decode failed") }
+    let .Some(cnt) = wc_m_rd_u32(raw.view_of(), 0u64) else { return .Err("malformed decode reply") }
+    let off: u64 = 4u64
+    let out: Vec<win32_t3_mf_codecs_4.DecodedMediaFrame> = []
+    for _ in 0u32..cnt {
+        if raw.len() - off < 8u64 { break }
+        let kind = raw[off]
+        let ts = wc_m_rd_u32(raw.view_of(), off + 4u64) ?? timestamp_ms
+        off += 8u64
+        if kind == 0u8 {
+            if raw.len() - off < 24u64 { break }
+            let w = wc_m_rd_u32(raw.view_of(), off) ?? 0u32
+            let h = wc_m_rd_u32(raw.view_of(), off + 4u64) ?? 0u32
+            let yl = wc_m_rd_u32(raw.view_of(), off + 8u64) ?? 0u32
+            let ul = wc_m_rd_u32(raw.view_of(), off + 12u64) ?? 0u32
+            let vl = wc_m_rd_u32(raw.view_of(), off + 16u64) ?? 0u32
+            let al = wc_m_rd_u32(raw.view_of(), off + 20u64) ?? 0u32
+            off += 24u64
+            let .Some(y) = wc_m_take_vec(raw.view_of(), mut off, yl.to_u64()) else { break }
+            let .Some(u) = wc_m_take_vec(raw.view_of(), mut off, ul.to_u64()) else { break }
+            let .Some(v) = wc_m_take_vec(raw.view_of(), mut off, vl.to_u64()) else { break }
+            let .Some(ap) = wc_m_take_vec(raw.view_of(), mut off, al.to_u64()) else { break }
+            let cw = (w + 1u32) / 2u32
+            out.push(.Video(win32_t3_mf_codecs_4.DecodedVideoFrame {
+                width: w, height: h,
+                y_plane: move y, u_plane: move u, v_plane: move v, a_plane: move ap,
+                y_stride: w, u_stride: cw, v_stride: cw, a_stride: if al > 0u32 { w } else { 0u32 },
+                timestamp_ms: ts,
+            }))
+        } else if kind == 1u8 {
+            if raw.len() - off < 12u64 { break }
+            let ch = wc_m_rd_u32(raw.view_of(), off) ?? 0u32
+            let spc = wc_m_rd_u32(raw.view_of(), off + 4u64) ?? 0u32
+            let blen = (wc_m_rd_u32(raw.view_of(), off + 8u64) ?? 0u32).to_u64()
+            off += 12u64
+            if raw.len() - off < blen || (blen % 4u64) != 0u64 { break }
+            let words = Vec.with_capacity<u32>(blen / 4u64)
+            let wi: u64 = 0u64
+            while wi < blen {
+                words.push(wc_m_rd_u32(raw.view_of(), off + wi) ?? 0u32)
+                wi += 4u64
+            }
+            off += blen
+            out.push(.Audio(win32_t3_mf_codecs_4.DecodedAudioFrame {
+                samples_per_channel: spc.cast_signed()
+                channels: ch
+                planar_f32_bits: move words
+                timestamp_ms: ts
+            }))
+        } else {
+            break
+        }
+    }
+    .Ok(move out)
+}
+
+priv fn wc_media_demux_buffer(
+    container_kind: u32,
+    buf: [u8],
+    moov_buf: [u8],
+    moov_offset: u64,
+    has_moov_offset: bool,
+    skip_packets: u64,
+) -> Result<win32_t3_mf_codecs_4.DemuxResult, str> needs {
+    port_guest_mem.GuestMemSys, port_wave_abi.WaveHostSys,
+} {
+    let pay = std.bytes.Bytes.with_capacity(buf.len() + moov_buf.len())
+    pay.push_bytes(buf)
+    pay.push_bytes(moov_buf)
+    let a: [u64; 6] = [
+        container_kind.to_u64(), buf.len(), moov_buf.len(),
+        moov_offset, if has_moov_offset { 1u64 } else { 0u64 }, skip_packets,
+    ]
+    let rep = port_wave_abi.WaveHostRep.zero()
+    let (rc, raw) = wc_m_call(port_wave_abi.WAVE_OP_DSTORAGE_CODEC_OP, 58u64, a, pay.view_of(), 65536u64, mut rep)
+    if rc == port_wave_abi.WAVE_HOST_NOT_SUPPORTED { return .Err("container format unsupported without FFmpeg") }
+    if rc != port_wave_abi.WAVE_HOST_OK || raw.len() < 12u64 { return .Err("media demux failed") }
+    let dur_bits = wc_m_rd_u64(raw.view_of(), 0u64) ?? 0u64
+    let tc = wc_m_rd_u32(raw.view_of(), 8u64) ?? 0u32
+    let off: u64 = 12u64
+    let tracks: Vec<win32_t3_mf_codecs_4.DemuxTrackMeta> = []
+    for _ in 0u32..tc {
+        if raw.len() - off < 44u64 { return .Err("malformed demux track") }
+        let track_id = wc_m_rd_u64(raw.view_of(), off) ?? 0u64
+        let track_type = wc_m_rd_u32(raw.view_of(), off + 8u64) ?? 0u32
+        let width = wc_m_rd_u64(raw.view_of(), off + 12u64) ?? 0u64
+        let height = wc_m_rd_u64(raw.view_of(), off + 20u64) ?? 0u64
+        let bits_per_sample = wc_m_rd_u32(raw.view_of(), off + 28u64) ?? 0u32
+        let channels = wc_m_rd_u32(raw.view_of(), off + 32u64) ?? 0u32
+        let sample_rate_bits = wc_m_rd_u32(raw.view_of(), off + 36u64) ?? 0u32
+        let nlen = (wc_m_rd_u32(raw.view_of(), off + 40u64) ?? 0u32).to_u64()
+        off += 44u64
+        let .Some(nb) = wc_m_take_vec(raw.view_of(), mut off, nlen) else { return .Err("malformed demux name") }
+        let .Some(plen) = wc_m_rd_u32(raw.view_of(), off) else { return .Err("malformed demux priv") }
+        off += 4u64
+        let .Some(pb) = wc_m_take_vec(raw.view_of(), mut off, plen.to_u64()) else { return .Err("malformed demux priv") }
+        let cname = (try std.text.from_utf8(nb)).ok() ?? ""
+        tracks.push(win32_t3_mf_codecs_4.DemuxTrackMeta {
+            track_id, track_type, codec_name: move cname, codec_private: move pb,
+            width, height, bits_per_sample, channels, sample_rate_bits,
+        })
+    }
+    let .Some(pc) = wc_m_rd_u32(raw.view_of(), off) else { return .Err("malformed demux packets") }
+    off += 4u64
+    let packets: Vec<win32_t3_mf_codecs_4.DemuxPacket> = []
+    for _ in 0u32..pc {
+        if raw.len() - off < 20u64 { return .Err("malformed demux packet") }
+        let track_id = wc_m_rd_u64(raw.view_of(), off) ?? 0u64
+        let timestamp_ms_bits = wc_m_rd_u32(raw.view_of(), off + 8u64) ?? 0u32
+        let is_keyframe = raw[off + 12u64]
+        let dlen = (wc_m_rd_u32(raw.view_of(), off + 16u64) ?? 0u32).to_u64()
+        off += 20u64
+        let .Some(db) = wc_m_take_vec(raw.view_of(), mut off, dlen) else { return .Err("malformed demux packet data") }
+        packets.push(win32_t3_mf_codecs_4.DemuxPacket {
+            data: move db, alpha: [], track_id, timestamp_ms_bits, is_keyframe,
+        })
+    }
+    .Ok(win32_t3_mf_codecs_4.DemuxResult {
+        duration_secs_bits: dur_bits, tracks: move tracks, packets: move packets,
+    })
+}

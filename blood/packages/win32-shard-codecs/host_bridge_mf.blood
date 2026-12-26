@@ -153,47 +153,56 @@ priv layer WaveMfCodecs1Host: win32_t3_mf_codecs_1.MfCodecs1Host needs {
         }
     }
 
-    // Internal cross-crate source/sink & native VideoToolbox decoder hooks (no WaveHost op)
     fn mf_create_payload_byte_stream(
-        _parent_va: u64,
-        _spans: [win32_t3_mf_codecs_1.PayloadSpan],
-    ) -> win32_t3_mf_codecs_1.HostI32PtrResult { .Unavailable }
+        parent_va: u64,
+        spans: [win32_t3_mf_codecs_1.PayloadSpan],
+    ) -> win32_t3_mf_codecs_1.HostI32PtrResult { wc_mf_create_payload_bs(parent_va, spans) }
     fn mf_open_indexed_stream(
-        _stream_va: u64,
-        _mime: str,
-        _length: u64,
-        _tracks: [win32_t3_mf_codecs_1.AsfIndexedTrack],
-    ) -> win32_t3_mf_codecs_1.HostI32PtrResult { .Unavailable }
-    fn mf_open_mp4_stream(_stream_va: u64) -> win32_t3_mf_codecs_1.HostI32PtrResult { .Unavailable }
+        stream_va: u64,
+        mime: str,
+        length: u64,
+        tracks: [win32_t3_mf_codecs_1.AsfIndexedTrack],
+    ) -> win32_t3_mf_codecs_1.HostI32PtrResult { wc_mf1_open_indexed(stream_va, mime, length, tracks) }
+    fn mf_open_mp4_stream(stream_va: u64) -> win32_t3_mf_codecs_1.HostI32PtrResult { wc_mf1_open_mp4(stream_va) }
     fn mp4_sink_open(
-        _stream_va: u64,
-        _mode: win32_t3_mf_codecs_1.Mp4Mode,
-        _type_vas: [u64],
-    ) -> win32_t3_mf_codecs_1.HostI32U32Result { .Unavailable }
-    fn mp4_sink_started(_sink_id: u32) -> bool { false }
+        stream_va: u64,
+        mode: win32_t3_mf_codecs_1.Mp4Mode,
+        type_vas: [u64],
+    ) -> win32_t3_mf_codecs_1.HostI32U32Result { wc_mp4_sink_open(stream_va, mode, type_vas) }
+    fn mp4_sink_started(sink_id: u32) -> bool {
+        let a: [u64; 1] = [sink_id.to_u64()]
+        let (rc, rep) = wc_op(port_wave_abi.WAVE_OP_DSTORAGE_CODEC_OP, 31u64, a)
+        rc == port_wave_abi.WAVE_HOST_OK && rep.r0 != 0u64
+    }
     fn mp4_sink_sample(
-        _sink_id: u32,
-        _index: u64,
-        _sample_va: u64,
-        _bytes: [u8],
-    ) -> win32_t3_mf_codecs_1.HostI32U64Result { .Unavailable }
-    fn mp4_sink_finalize(_sink_id: u32) -> win32_t3_mf_codecs_1.HostI32Result { .Unavailable }
-    fn mp4_sink_close(_sink_id: u32) {}
-    fn h264_decoder_open() -> Option<u32> { .None }
+        sink_id: u32,
+        index: u64,
+        sample_va: u64,
+        bytes: [u8],
+    ) -> win32_t3_mf_codecs_1.HostI32U64Result { wc_mp4_sink_sample(sink_id, index, sample_va, bytes) }
+    fn mp4_sink_finalize(sink_id: u32) -> win32_t3_mf_codecs_1.HostI32Result { wc_mp4_sink_finalize(sink_id) }
+    fn mp4_sink_close(sink_id: u32) { wc_mp4_sink_close(sink_id) }
+    fn h264_decoder_open() -> Option<u32> { wc_h264_open() }
     fn h264_decoder_configure(
-        _handle: u32,
-        _sps: [u8],
-        _pps: [u8],
-    ) -> win32_t3_mf_codecs_1.HostI32Result { .Unavailable }
+        handle: u32,
+        sps: [u8],
+        pps: [u8],
+    ) -> win32_t3_mf_codecs_1.HostI32Result { wc_h264_configure(handle, sps, pps) }
     fn h264_decoder_decode_avcc(
-        _handle: u32,
-        _avcc_au: [u8],
-        _timestamp: Option<i64>,
-        _duration: Option<i64>,
-    ) -> win32_t3_mf_codecs_1.HostH264DecodeResult { .Unavailable }
-    fn h264_decoder_drain(_handle: u32) -> Vec<win32_t3_mf_codecs_1.HostH264Frame> { [] }
-    fn h264_decoder_flush(_handle: u32) {}
-    fn h264_decoder_close(_handle: u32) {}
+        handle: u32,
+        avcc_au: [u8],
+        timestamp: Option<i64>,
+        duration: Option<i64>,
+    ) -> win32_t3_mf_codecs_1.HostH264DecodeResult { wc_h264_decode(handle, avcc_au, timestamp, duration) }
+    fn h264_decoder_drain(handle: u32) -> Vec<win32_t3_mf_codecs_1.HostH264Frame> { wc_h264_drain(handle) }
+    fn h264_decoder_flush(handle: u32) {
+        let a: [u64; 1] = [handle.to_u64()]
+        let _ = wc_op(port_wave_abi.WAVE_OP_DSTORAGE_CODEC_OP, 24u64, a)
+    }
+    fn h264_decoder_close(handle: u32) {
+        let a: [u64; 1] = [handle.to_u64()]
+        let _ = wc_op(port_wave_abi.WAVE_OP_DSTORAGE_CODEC_OP, 25u64, a)
+    }
 }
 
 // ---------------------------------------------------------------------------
@@ -291,19 +300,19 @@ priv layer WaveMfCodecs2Host: win32_t3_mf_codecs_2.MfCodecs2Host needs {
         }
     }
     fn create_byte_stream_handler(
-        _kind: win32_t3_mf_codecs_2.HandlerKind,
-        _riid: port_bytes.Guid,
-    ) -> win32_t3_mf_codecs_2.HostI32PtrResult { .Unavailable }
-    fn open_audio_stream(_stream_va: u64, _is_mp3: bool) -> win32_t3_mf_codecs_2.HostI32PtrResult {
-        .Unavailable
+        kind: win32_t3_mf_codecs_2.HandlerKind,
+        riid: port_bytes.Guid,
+    ) -> win32_t3_mf_codecs_2.HostI32PtrResult { wc_mf2_create_bs_handler(kind, riid) }
+    fn open_audio_stream(stream_va: u64, is_mp3: bool) -> win32_t3_mf_codecs_2.HostI32PtrResult {
+        wc_mf2_open_audio(stream_va, is_mp3)
     }
-    fn inspect_avi(_data: [u8]) -> win32_t3_mf_codecs_2.HostAviResult { .Unavailable }
+    fn inspect_avi(data: [u8]) -> win32_t3_mf_codecs_2.HostAviResult { wc_mf2_inspect_avi(data) }
     fn open_indexed_stream(
-        _stream_va: u64,
-        _mime: str,
-        _length: u64,
-        _streams: [win32_t3_mf_codecs_2.HostIndexedStream],
-    ) -> win32_t3_mf_codecs_2.HostI32PtrResult { .Unavailable }
+        stream_va: u64,
+        mime: str,
+        length: u64,
+        streams: [win32_t3_mf_codecs_2.HostIndexedStream],
+    ) -> win32_t3_mf_codecs_2.HostI32PtrResult { wc_mf2_open_indexed(stream_va, mime, length, streams) }
 
     fn fs_is_file(win_path: str) -> win32_t3_mf_codecs_2.HostBoolResult {
         match wc_vfs_get_attrs(win_path) {
@@ -453,7 +462,9 @@ priv layer WaveMfCodecs3Host: win32_t3_mf_codecs_3.MfCodecs3Host needs {
         let (rc, rep) = wc_dispatch_export_no_self(0x95u64, "mfplat.dll", "MFCreateVideoSampleAllocator", a)
         if rc == port_wave_abi.WAVE_HOST_OK { wc_hr(rep.r0) } else { WC_E_NOTIMPL }
     }
-    fn mfplat_recycle_sample_lease(_lease_id: u64, _sample_va: u64) -> bool { false }
+    fn mfplat_recycle_sample_lease(lease_id: u64, sample_va: u64) -> bool {
+        wc_mf3_recycle_sample_lease(lease_id, sample_va)
+    }
     fn mf_get_stride_for_bih(fourcc: u32, width: u32) -> (i32, i32) {
         let .Some(sc) = wc_scratch_alloc(16u64) else { return (WC_E_OUTOFMEMORY, 0i32) }
         defer wc_scratch_free(sc)
@@ -677,7 +688,7 @@ priv layer WaveMfCodecs4Host: win32_t3_mf_codecs_4.MfCodecs4Host needs {
         wc_rtwq_refresh_platform_record(generation, startup_count, mf_sockets)
     }
     fn rtwq_retire_io_port(generation: u64) { wc_rtwq_retire_io_port(generation) }
-    fn rtwq_retire_system_queues() {}
+    fn rtwq_retire_system_queues() { wc_rtwq_retire_sys_queues() }
     fn rtwq_allocate_work_queue(queue_type: u32) -> Result<u32, i32> {
         let .Some(sc) = wc_scratch_alloc(16u64) else { return .Err(WC_E_OUTOFMEMORY) }
         defer wc_scratch_free(sc)
@@ -688,7 +699,7 @@ priv layer WaveMfCodecs4Host: win32_t3_mf_codecs_4.MfCodecs4Host needs {
         let hr = wc_hr(rep.r0)
         if hr >= 0i32 { .Ok(port_guest_mem.GuestMemSys.rd_u32(sc.0)) } else { .Err(hr) }
     }
-    fn rtwq_allocate_serial_target(_norm_target: u32) -> Result<u32, i32> { .Err(WC_E_NOTIMPL) }
+    fn rtwq_allocate_serial_target(norm_target: u32) -> Result<u32, i32> { wc_rtwq_alloc_serial_target(norm_target) }
     fn rtwq_lock_work_queue(queue_id: u32) -> i32 {
         let a: [u64; 1] = [queue_id.to_u64()]
         let (rc, rep) = wc_peer_call(0x96u64, "mfplat.dll", "MFLockWorkQueue", a, false)
@@ -706,17 +717,13 @@ priv layer WaveMfCodecs4Host: win32_t3_mf_codecs_4.MfCodecs4Host needs {
     }
     fn rtwq_validate_wait_target(result_va: u64) -> i32 { wc_rtwq_validate_wait_target(result_va) }
     fn rtwq_start_wait(
-        _key: u64,
-        _events: [u64],
-        _priority: i32,
-        _result_va: u64,
-        _generation: u64,
-    ) -> i32 { WC_E_NOTIMPL }
-    fn rtwq_cancel_wait(key: u64) -> i32 {
-        let a: [u64; 1] = [key]
-        let (rc, rep) = wc_peer_call(0x96u64, "mfplat.dll", "MFCancelWorkItem", a, false)
-        if rc == port_wave_abi.WAVE_HOST_OK { wc_hr(rep.r0) } else { win32_t3_mf_codecs_4.MF_E_NOT_FOUND }
-    }
+        key: u64,
+        events: [u64],
+        priority: i32,
+        result_va: u64,
+        generation: u64,
+    ) -> i32 { wc_rtwq_start_wait(key, events, priority, result_va, generation) }
+    fn rtwq_cancel_wait(key: u64) -> i32 { wc_rtwq_cancel_wait_tracked(key) }
     fn rtwq_schedule_work_item(result_va: u64, timeout_ms: i64) -> Result<u64, i32> {
         let .Some(sc) = wc_scratch_alloc(16u64) else { return .Err(WC_E_OUTOFMEMORY) }
         defer wc_scratch_free(sc)
@@ -732,53 +739,62 @@ priv layer WaveMfCodecs4Host: win32_t3_mf_codecs_4.MfCodecs4Host needs {
         let (rc, rep) = wc_peer_call(0x96u64, "mfplat.dll", "MFCancelWorkItem", a, false)
         if rc == port_wave_abi.WAVE_HOST_OK { wc_hr(rep.r0) } else { win32_t3_mf_codecs_4.MF_E_NOT_FOUND }
     }
-    fn rtwq_start_periodic(_key: u32, _callback_va: u64, _context_va: u64, _period_ms: u64) -> i32 {
-        WC_E_NOTIMPL
+    fn rtwq_start_periodic(key: u32, callback_va: u64, context_va: u64, period_ms: u64) -> i32 {
+        wc_rtwq_start_periodic(key, callback_va, context_va, period_ms)
     }
-    fn rtwq_stop_periodic(_key: u32) {}
-    fn rtwq_queue_mmcss_control(_queue_id: u32, _result_va: u64, _generation: u64) -> i32 {
-        WC_E_NOTIMPL
+    fn rtwq_stop_periodic(key: u32) { wc_rtwq_stop_periodic(key) }
+    fn rtwq_queue_mmcss_control(queue_id: u32, result_va: u64, generation: u64) -> i32 {
+        wc_rtwq_queue_mmcss(queue_id, result_va, generation)
     }
-    fn rtwq_bind_io_join(_cookie: u64, _queue_id: u32, _h_file: u64, _generation: u64) -> i32 {
-        WC_E_NOTIMPL
+    fn rtwq_bind_io_join(cookie: u64, queue_id: u32, h_file: u64, generation: u64) -> i32 {
+        wc_rtwq_bind_io_join(cookie, queue_id, h_file, generation)
     }
-    fn rtwq_unbind_io_join(_cookie: u64) {}
+    fn rtwq_unbind_io_join(cookie: u64) { wc_rtwq_unbind_io_join(cookie) }
 
-    fn media_has_decoder(_codec_id: i32) -> bool { false }
+    fn media_has_decoder(codec_id: i32) -> bool { wc_media_has_decoder(codec_id) }
     fn media_decoder_open(
-        _codec_id: i32,
-        _threads: u32,
-        _extradata: [u8],
-        _hint_ch: u16,
-        _hint_sr: u32,
-    ) -> Result<u64, str> { .Err("media decoder backend unavailable") }
-    fn media_decoder_close(_handle: u64) {}
-    fn media_decode_packet(
-        _handle: u64,
-        _data: [u8],
-        _alpha: [u8],
-        _timestamp_ms: u32,
-        _is_drain: bool,
-    ) -> Result<Vec<win32_t3_mf_codecs_4.DecodedMediaFrame>, str> {
-        .Err("media decoder backend unavailable")
+        codec_id: i32,
+        threads: u32,
+        extradata: [u8],
+        hint_ch: u16,
+        hint_sr: u32,
+    ) -> Result<u64, str> { wc_media_decoder_open(codec_id, threads, extradata, hint_ch, hint_sr) }
+    fn media_decoder_close(handle: u64) {
+        let a: [u64; 1] = [handle]
+        let _ = wc_op(port_wave_abi.WAVE_OP_DSTORAGE_CODEC_OP, 56u64, a)
     }
-    fn media_has_demuxer() -> bool { false }
+    fn media_decode_packet(
+        handle: u64,
+        data: [u8],
+        alpha: [u8],
+        timestamp_ms: u32,
+        is_drain: bool,
+    ) -> Result<Vec<win32_t3_mf_codecs_4.DecodedMediaFrame>, str> {
+        wc_media_decode_packet(handle, data, alpha, timestamp_ms, is_drain)
+    }
+    fn media_has_demuxer() -> bool {
+        let empty: [u64; 0] = []
+        let (rc, rep) = wc_op(port_wave_abi.WAVE_OP_DSTORAGE_CODEC_OP, 57u64, empty)
+        rc == port_wave_abi.WAVE_HOST_OK && rep.r0 != 0u64
+    }
     fn media_demux_buffer(
-        _container_kind: u32,
-        _buf: [u8],
-        _moov_buf: [u8],
-        _moov_offset: u64,
-        _has_moov_offset: bool,
-        _skip_packets: u64,
-    ) -> Result<win32_t3_mf_codecs_4.DemuxResult, str> { .Err("media demuxer backend unavailable") }
+        container_kind: u32,
+        buf: [u8],
+        moov_buf: [u8],
+        moov_offset: u64,
+        has_moov_offset: bool,
+        skip_packets: u64,
+    ) -> Result<win32_t3_mf_codecs_4.DemuxResult, str> {
+        wc_media_demux_buffer(container_kind, buf, moov_buf, moov_offset, has_moov_offset, skip_packets)
+    }
 
     fn decode_mp3_packet(
-        _packet: [u8],
-        _channels: u16,
-        _sample_rate: u32,
-        _format_tag: u16,
-        _bits_per_sample: u16,
-    ) -> Option<Vec<u8>> { .None }
+        packet: [u8],
+        channels: u16,
+        sample_rate: u32,
+        format_tag: u16,
+        bits_per_sample: u16,
+    ) -> Option<Vec<u8>> { wc_decode_mp3_packet(packet, channels, sample_rate, format_tag, bits_per_sample) }
     fn wma_decoder_available() -> bool { false }
     fn wma_decoder_open(
         _format_tag: u16,
