@@ -25,6 +25,16 @@ priv fn crt_reent_sync_invparam(
     }
 }
 
+priv fn crt_reent_sync_locale(
+    h: RunnerHandle,
+    crt: win32_crt.CrtState,
+) needs { port_guest_mem.GuestMemSys } {
+    let os_tid = port_guest_mem.thr_self_id()
+    let cp = win32_crt.crt_lc_codepage_func(crt)
+    let dec = win32_crt.crt_active_numeric_decimal(crt)
+    with_crt_files(h) { mut tbl => tbl.cached_locale.insert(os_tid, (cp, dec)) }
+}
+
 priv fn crt_reent_lookup_invparam(h: RunnerHandle) -> u64 needs { port_guest_mem.GuestMemSys } {
     let os_tid = port_guest_mem.thr_self_id()
     with_meta(h) { mut m =>
@@ -57,6 +67,7 @@ priv fn crt_reent_sync_before_w1(
         }
     }
     crt_reent_sync_invparam(h, crt)
+    crt_reent_sync_locale(h, crt)
 }
 
 priv fn crt_reent_sync_after_dispatch(
@@ -108,6 +119,7 @@ priv fn crt_reent_sync_after_dispatch(
             std.sync.Shared.with(h.inner) { ri_h => ri_h.atomics.crt_error_mode.store(em, .Release) }
         }
         crt_reent_sync_invparam(h, crt)
+        crt_reent_sync_locale(h, crt)
     }
 }
 
@@ -198,6 +210,11 @@ priv fn dispatch_w1_ucrt_io(
     }
     let .Some(crt) = std.sync.Shared.with(h.inner) { ri_h => take_slot_mt(h, SLOT_CRT, ri_h.crt) } else {
         put_lazy_with(h, move st) { ri_h, sg_h => put_lazy_staged(ri_h.ext.w1.ucrt_io, sg_h) }
+        if win32_ucrt_io.export_id_from_va(
+            win32_ucrt_io.DISPATCH_BASE, win32_ucrt_io.DISPATCH_STRIDE, va,
+        ) is .Some(id) && (id == 244u32 || id == 245u32) {
+            return .Continue { rax: w1_reent_mbstrnlen(h, rcx, rdx) }
+        }
         return reentrant_busy_action_va(h, "ucrt-io while CrtState busy", va)
     }
     crt_reent_sync_before_w1(h, mut crt)
@@ -378,6 +395,7 @@ priv fn take_or_init_w1_msvcrt_ext(
                 std.sync.Shared.with(h.inner) { ri_h => release_lazy_uninit(ri_h.ext.w1.msvcrt_ext) }
                 return .Err(.Stop(.Fault { exit_code: EXIT_FAULT, reason: "msvcrt-ext init failed" }))
             }
+            w1_drain_ioinfo_into(h, mut s)
             .Ok(move s)
         }
         .Busy => .Err(reentrant_busy_action_va(h, "win32-msvcrt-ext", va))
@@ -451,6 +469,7 @@ priv layer RunnerMsvcrtExtStateLease(
                     std.sync.Shared.with_mutex(ctx.init_failed) { mut f => f = true }
                     return .None
                 }
+                w1_drain_ioinfo_into(ctx.h, mut s)
                 .Some(move s)
             }
             .Busy => .None
@@ -458,6 +477,7 @@ priv layer RunnerMsvcrtExtStateLease(
     }
 
     fn put(move st: win32_msvcrt_ext.MsvcrtExtState) {
+        w1_drain_ioinfo_into(ctx.h, mut st)
         put_lazy_with(ctx.h, move st) { ri_h, sg_h => put_lazy_staged(ri_h.ext.w1.msvcrt_ext, sg_h) }
     }
 }
@@ -638,6 +658,7 @@ priv fn dispatch_w1_msvcrt_ext(
                 std.sync.Shared.with(h.inner) { ri_h => release_lazy_uninit(ri_h.ext.w1.msvcrt_ext) }
                 return .Stop(.Fault { exit_code: EXIT_FAULT, reason: "msvcrt-ext init failed" })
             }
+            w1_drain_ioinfo_into(h, mut s)
             move s
         }
         .Busy => {
@@ -656,6 +677,64 @@ priv fn dispatch_w1_msvcrt_ext(
                 with_meta(h) { mut m => m.crt_atexit.push(rcx) }
             }
             return .Continue { rax: rcx }
+        }
+        if op == win32_msvcrt_ext.OP_BEGINTHREAD {
+            let is_ex = (flags & 2u32) != 0u32
+            let start = if is_ex { r8 } else { rcx }
+            if start != 0u64 {
+                w1_drain_ioinfo_into(h, mut st)
+                put_lazy_with(h, move st) { ri_h, sg_h => put_lazy_staged(ri_h.ext.w1.msvcrt_ext, sg_h) }
+                let bt_args = win32_crt.Win64Args.from_host_call(rcx, rdx, r8, r9, rsp)
+                let initflag = if is_ex { (bt_args.arg(4u64) & 0xFFFF_FFFFu64).to_u32() } else { 0u32 }
+                let tid_out = if is_ex { bt_args.arg(5u64) } else { 0u64 }
+                let req = win32_kernel32.SpawnThreadRequest {
+                    security_attrs_va: 0u64
+                    stack_size: (rdx & 0xFFFF_FFFFu64)
+                    start_va: start
+                    param: if is_ex { r9 } else { r8 }
+                    flags: initflag & 4u32
+                    thread_id_out_va: tid_out
+                }
+                let th = spawn_guest_thread_full(h, req, true, !is_ex)
+                if th == 0u64 {
+                    set_runner_errno(h, last_win32_errno())
+                    return .Continue { rax: if is_ex { 0u64 } else { std.u64.MAX } }
+                }
+                return .Continue { rax: th }
+            }
+        }
+        if op == win32_msvcrt_ext.OP_CRT_GET_DATE_FMT_EX && flags == 1u32 {
+            w1_drain_ioinfo_into(h, mut st)
+            put_lazy_with(h, move st) { ri_h, sg_h => put_lazy_staged(ri_h.ext.w1.msvcrt_ext, sg_h) }
+            let ta = win32_crt.Win64Args.from_host_call(rcx, rdx, r8, r9, rsp)
+            let rc = win32_kernel32.get_time_format_w(
+                0x0409u32, (rdx & 0xFFFF_FFFFu64).to_u32(), r8, r9,
+                ta.arg(4u64), (ta.arg(5u64) & 0xFFFF_FFFFu64).to_u32().cast_signed(),
+            )
+            return .Continue { rax: rax_i32(rc) }
+        }
+        if op == win32_msvcrt_ext.OP_LEGACY_STAT {
+            w1_drain_ioinfo_into(h, mut st)
+            put_lazy_with(h, move st) { ri_h, sg_h => put_lazy_staged(ri_h.ext.w1.msvcrt_ext, sg_h) }
+            if rcx != 0u64 {
+                if w1_read_guest_cstr_opt(rcx, true) is .Some(ps) {
+                    let is_root = ps.len() == 3u64 && ps.byte(1u64) == 0x3Au8
+                    if ps.len() > 1u64 && !is_root && (ps.ends_with("\\") || ps.ends_with("/")) {
+                        set_runner_errno(h, win32_crt.ENOENT)
+                        return .Continue { rax: rax_i32(-1i32) }
+                    }
+                }
+            }
+            let sa = win32_crt.Win64Args.from_host_call(rcx, rdx, r8, r9, rsp)
+            if try_dispatch_crt_fs_path(h, win32_crt.EXP_WSTAT64, sa) is .Some(rv) {
+                return .Continue { rax: rv }
+            }
+            return .Continue { rax: rax_i32(-1i32) }
+        }
+        if op == win32_msvcrt_ext.OP_VAL_STREAM && (flags >> 1u32) == 6u32 && rcx != 0u64 && is_managed_stream(h, rcx) {
+            w1_drain_ioinfo_into(h, mut st)
+            put_lazy_with(h, move st) { ri_h, sg_h => put_lazy_staged(ri_h.ext.w1.msvcrt_ext, sg_h) }
+            return .Continue { rax: rax_i32(w1_crt_fflush_stream(h, rcx, true)) }
         }
         if msvcrt_ext_managed_stream_crt_id(h, op, flags, rcx, rdx, r8) is .Some(crt_id) {
             put_lazy_with(h, move st) { ri_h, sg_h => put_lazy_staged(ri_h.ext.w1.msvcrt_ext, sg_h) }
@@ -695,6 +774,7 @@ priv fn dispatch_w1_msvcrt_ext(
     if mx_dirty { cpu.set_mxcsr(new_mx) }
     crt_reent_sync_after_dispatch(h, mut crt, true)
     put_slot_with(h, SLOT_CRT, move crt) { ri_h, sg_h => put_slot_staged(ri_h.crt, sg_h) }
+    w1_drain_ioinfo_into(h, mut st)
     put_lazy_with(h, move st) { ri_h, sg_h => put_lazy_staged(ri_h.ext.w1.msvcrt_ext, sg_h) }
     match res {
         .Some(r) => {
@@ -764,4 +844,634 @@ priv fn w1_on_tzset(h: RunnerHandle, mxcsr: u32) needs { RunnerHostServices, Run
         put_slot_with(h, SLOT_CRT, move crt) { ri_h, sg_h => put_slot_staged(ri_h.crt, sg_h) }
     }
     put_lazy_with(h, move st) { ri_h, sg_h => put_lazy_staged(ri_h.ext.w1.ucrt_sys, sg_h) }
+}
+
+priv fn w1_icu_push_bytes(mut b: std.bytes.Bytes, raw: [u8]) {
+    b.push_u32_le(raw.len().to_u32())
+    b.push_bytes(raw)
+}
+
+priv fn w1_icu_push_cstr(mut b: std.bytes.Bytes, s: str) {
+    let raw = std.bytes.of_str(s)
+    w1_icu_push_bytes(mut b, raw.view_of())
+}
+
+priv fn w1_icu_push_u16s(mut b: std.bytes.Bytes, units: [u16]) {
+    b.push_u32_le(units.len().to_u32())
+    for u in units { b.push_u16_le(u) }
+}
+
+priv fn w1_icu_call(
+    subop: u32, a0: u64, a1: u64, in_data: [u8], mut out_buf: [u8],
+) -> (i32, port_wave_abi.WaveHostRep) needs { RunnerSyms, RunnerThreadLocal, port_wave_abi.WaveHostSys, port_guest_mem.GuestMemSys } {
+    let ctx_h = RunnerThreadLocal.get_wave_ctx()
+    if ctx_h == 0u64 { return (-38i32, port_wave_abi.WaveHostRep.zero()) }
+    let saved_le = win32_rt_base.tls_get_last_error()
+    defer win32_rt_base.tls_set_last_error(saved_le)
+    port_wave_abi.host_set_cb_cfn(.Some(RunnerSyms.wave_host()))
+    let prev_ctx = port_wave_abi.host_swap_ctx(ctx_h)
+    defer { let _ = port_wave_abi.host_swap_ctx(prev_ctx) }
+    let req = port_wave_abi.WaveHostReq.for_op(port_wave_abi.WAVE_OP_ICU_OP)
+    req.subop = subop.to_u64()
+    req.a0 = a0
+    req.a1 = a1
+    req.tls3 = saved_le.to_u64()
+    let rep = port_wave_abi.WaveHostRep.zero()
+    let rc = port_wave_abi.host_call_bufs(mut req, mut rep, in_data, mut out_buf)
+    (rc, rep)
+}
+
+priv fn w1_icu_open(sym: str, arg: str) -> Option<u64> needs { RunnerSyms, RunnerThreadLocal, port_wave_abi.WaveHostSys, port_guest_mem.GuestMemSys } {
+    let b = std.bytes.Bytes.new()
+    w1_icu_push_cstr(mut b, sym)
+    b.push_byte(1u8)
+    w1_icu_push_cstr(mut b, arg)
+    let empty: [u8; 0] = []
+    let (rc, rep) = w1_icu_call(63u32, 0u64, 0u64, b.view_of(), mut empty)
+    if rc == 0i32 && rep.ntstatus <= 0i32 && rep.r0 != 0u64 { .Some(rep.r0) } else { .None }
+}
+
+priv fn w1_icu_close(tag: u64, handle: u64) needs { RunnerSyms, RunnerThreadLocal, port_wave_abi.WaveHostSys, port_guest_mem.GuestMemSys } {
+    let empty_in: [u8; 0] = []
+    let empty_out: [u8; 0] = []
+    let _ = w1_icu_call(1u32, tag, handle, empty_in, mut empty_out)
+}
+
+priv fn w1_icu_charset(cp: u32) -> Option<str> {
+    match cp {
+        437u32 => .Some("IBM437")
+        850u32 => .Some("IBM850")
+        932u32 => .Some("windows-932")
+        936u32 => .Some("windows-936")
+        949u32 => .Some("windows-949")
+        950u32 => .Some("windows-950")
+        1250u32 => .Some("windows-1250")
+        1251u32 => .Some("windows-1251")
+        1252u32 => .Some("windows-1252")
+        1253u32 => .Some("windows-1253")
+        1254u32 => .Some("windows-1254")
+        1255u32 => .Some("windows-1255")
+        1256u32 => .Some("windows-1256")
+        1257u32 => .Some("windows-1257")
+        1258u32 => .Some("windows-1258")
+        _ => .None
+    }
+}
+
+priv fn w1_icu_sort_key_utf16(locale: str, units: [u16]) -> Option<Vec<u8>> needs { RunnerSyms, RunnerThreadLocal, port_wave_abi.WaveHostSys, port_guest_mem.GuestMemSys } {
+    if units.is_empty() { return .Some(Vec.new()) }
+    let loc = if locale == "C" || locale == "POSIX" { "root" } else if locale.is_empty() { "en_US" } else { locale.replace("-", "_") }
+    let .Some(col) = w1_icu_open("ucol_open", loc) else { return .None }
+    defer w1_icu_close(5u64, col)
+    let b = std.bytes.Bytes.new()
+    w1_icu_push_cstr(mut b, "ucol_getSortKey")
+    w1_icu_push_u16s(mut b, units)
+    let cap = std.num.min(units.len() * 6u64 + 64u64, 65536u64)
+    let out = Vec.zeroed_u8(cap)
+    let (rc, rep) = w1_icu_call(123u32, col, cap, b.view_of(), mut out.view_of_mut())
+    if rc != 0i32 || rep.r0 == 0u64 { return .None }
+    let need = rep.r0 & 0xFFFF_FFFFu64
+    if need > cap {
+        if need > 1_048_576u64 { return .None }
+        out = Vec.zeroed_u8(need)
+        let (rc2, rep2) = w1_icu_call(123u32, col, need, b.view_of(), mut out.view_of_mut())
+        if rc2 != 0i32 || rep2.out_len.to_u64() < need { return .None }
+    } else if rep.out_len.to_u64() < need {
+        return .None
+    }
+    let keep = if need > 0u64 && out[need - 1u64] == 0u8 { need - 1u64 } else { need }
+    .Some(out.slice(0u64, keep))
+}
+
+priv fn w1_icu_decode_with(cnv: u64, bytes: [u8]) -> Option<u16> needs { RunnerSyms, RunnerThreadLocal, port_wave_abi.WaveHostSys, port_guest_mem.GuestMemSys } {
+    let b = std.bytes.Bytes.new()
+    w1_icu_push_cstr(mut b, "ucnv_toUChars")
+    w1_icu_push_bytes(mut b, bytes)
+    let out: [u8; 8] = [0u8; 8]
+    let (rc, rep) = w1_icu_call(124u32, cnv, 4u64, b.view_of(), mut out)
+    if rc != 0i32 || rep.ntstatus > 0i32 || rep.r0 != 1u64 || rep.out_len < 2u32 { return .None }
+    let wc = out[0].to_u16() | (out[1].to_u16() << 8u16)
+    if wc == 0xFFFDu16 { .None } else { .Some(wc) }
+}
+
+priv fn w1_icu_mb_decode_cp(cp: u32, bytes: [u8]) -> Option<u16> needs { RunnerSyms, RunnerThreadLocal, port_wave_abi.WaveHostSys, port_guest_mem.GuestMemSys } {
+    let .Some(name) = w1_icu_charset(cp) else { return .None }
+    let .Some(cnv) = w1_icu_open("ucnv_open", name) else { return .None }
+    defer w1_icu_close(6u64, cnv)
+    w1_icu_decode_with(cnv, bytes)
+}
+
+priv fn w1_icu_wc_encode_cp(cp: u32, wc: u16) -> Option<Vec<u8>> needs { RunnerSyms, RunnerThreadLocal, port_wave_abi.WaveHostSys, port_guest_mem.GuestMemSys } {
+    let .Some(name) = w1_icu_charset(cp) else { return .None }
+    let .Some(cnv) = w1_icu_open("ucnv_open", name) else { return .None }
+    defer w1_icu_close(6u64, cnv)
+    let b = std.bytes.Bytes.new()
+    w1_icu_push_cstr(mut b, "ucnv_fromUChars")
+    let one: [u16; 1] = [wc]
+    w1_icu_push_u16s(mut b, one)
+    let out: [u8; 8] = [0u8; 8]
+    let (rc, rep) = w1_icu_call(123u32, cnv, 8u64, b.view_of(), mut out)
+    let n = rep.r0 & 0xFFFF_FFFFu64
+    if rc != 0i32 || rep.ntstatus > 0i32 || n == 0u64 || n > 4u64 || rep.out_len.to_u64() < n { return .None }
+    let res: Vec<u8> = Vec.with_capacity(n)
+    for i in 0u64..n { res.push(out[i]) }
+    if w1_icu_decode_with(cnv, res.view_of()) != .Some(wc) { return .None }
+    .Some(move res)
+}
+
+priv fn w1_nls_lcmap_ex(
+    loc_va: u64, flags: u32, src_va: u64, src_len: i32, dst_va: u64, dst_len: i32,
+) -> i32 needs { RunnerSyms, RunnerThreadLocal, port_wave_abi.WaveHostSys, port_guest_mem.GuestMemSys } {
+    if (flags & 0x400u32) == 0u32 {
+        return win32_kernel32.lcmap_string_ex(loc_va, flags, src_va, src_len, dst_va, dst_len)
+    }
+    if src_va == 0u64 || dst_len < 0i32 {
+        win32_rt_base.tls_set_last_error(win32_abi_core.ERROR_INVALID_PARAMETER)
+        return 0i32
+    }
+    let units: Vec<u16> = if src_len < 0i32 {
+        w1_read_utf16z(src_va, 65536u64)
+    } else {
+        let n = src_len.cast_unsigned().to_u64()
+        let v: Vec<u16> = Vec.with_capacity(n)
+        for i in 0u64..n {
+            let .Ok(u) = try port_guest_mem.rd_u16(src_va + i * 2u64) else { break }
+            v.push(u)
+        }
+        move v
+    }
+    let loc = if loc_va != 0u64 { w1_read_guest_cstr_opt(loc_va, true) ?? "en-US" } else { "en-US" }
+    let .Some(key) = w1_icu_sort_key_utf16(loc, units.view_of()) else {
+        win32_rt_base.tls_set_last_error(win32_abi_core.ERROR_INVALID_PARAMETER)
+        return 0i32
+    }
+    let need = key.len() + 1u64
+    if dst_len == 0i32 { return need.to_i32() }
+    if dst_va == 0u64 || dst_len.cast_unsigned().to_u64() < need {
+        win32_rt_base.tls_set_last_error(122u32)
+        return 0i32
+    }
+    for i in 0u64..key.len() { port_guest_mem.GuestMemSys.wr_u8(dst_va + i, key[i]) }
+    port_guest_mem.GuestMemSys.wr_u8(dst_va + key.len(), 0u8)
+    need.to_i32()
+}
+
+priv fn w1_probe_read(addr: u64, mut dst: [u8]) -> bool needs { port_guest_mem.GuestMemSys } {
+    for i in 0u64..dst.len() {
+        let .Ok(a) = try std.u64.checked_add(addr, i) else { return false }
+        let .Ok(b) = try port_guest_mem.probe_ld8(a) else { return false }
+        dst[i] = b
+    }
+    true
+}
+
+priv fn w1_unwind_step(
+    h: RunnerHandle, mut ctx: win32_abi_core.Context,
+) -> bool needs { port_guest_mem.GuestMemSys } {
+    let pc = ctx.rip
+    if pc <= 1u64 { return false }
+    let lpc = pc - 1u64
+    let hit_opt: Option<(u64, pe_image.RuntimeFunction)> = if std.sync.Shared.with(
+        h.inner, { ri_h => take_slot_mt(h, SLOT_NT, ri_h.nt) },
+    ) is .Some(nt) {
+        let f = nt.fn_tables.lookup_with(lpc, { a, mut d => w1_probe_read(a, mut d) }, { _, _ => .None })
+        put_slot_with(h, SLOT_NT, move nt) { ri_h, sg_h => put_slot_staged(ri_h.nt, sg_h) }
+        match f { .Some(hit) => .Some((hit.image_base, hit.entry)), .None => .None }
+    } else { .None }
+    let final_hit: Option<(u64, pe_image.RuntimeFunction)> = match hit_opt {
+        .Some(x) => .Some(x)
+        .None => with_mapper(h) { mut slot =>
+            if slot is .Some(m) {
+                match m.lookup_function_entry(lpc) { .Some(r) => .Some((r.0, r.1)), .None => .None }
+            } else { .None }
+        }
+    }
+    let .Some((base, rf)) = final_hit else { return false }
+    (try x86_eh.virtual_unwind_with(0u32, base, lpc, rf, mut ctx, false, { a, mut d => w1_probe_read(a, mut d) })).is_ok()
+}
+
+priv fn w1_capture_previous_context(
+    h: RunnerHandle, out_ctx_va: u64,
+) -> bool needs { port_guest_mem.GuestMemSys } {
+    let saved = win32_rt_base.tls_get_last_error()
+    defer win32_rt_base.tls_set_last_error(saved)
+    if out_ctx_va == 0u64 || !crt_probe_write_span(out_ctx_va, win32_abi_core.CONTEXT_SIZE) { return false }
+    let cpu_va = win32_rt_base.tls_get_cur_cpu()
+    if cpu_va == 0u64 { return false }
+    let .Ok(cpu) = try x86_exec.read_cpu_raw(cpu_va) else { return false }
+    let ctx = cpu_to_context(cpu)
+    let prev = ctx.clone()
+    if w1_unwind_step(h, mut prev) { ctx = prev }
+    ctx.context_flags = ctx.context_flags | win32_abi_core.CONTEXT_FULL
+    (try x86_eh.write_context_raw(out_ctx_va, ctx)).is_ok()
+}
+
+priv fn w1_capture_stack_back_trace(
+    h: RunnerHandle, skip: u32, count: u32, out_va: u64, hash_va: u64,
+) -> u16 needs { port_guest_mem.GuestMemSys } {
+    let saved = win32_rt_base.tls_get_last_error()
+    defer win32_rt_base.tls_set_last_error(saved)
+    if count == 0u32 || out_va == 0u64 || skip >= 65535u32 {
+        if hash_va != 0u64 && crt_probe_write_span(hash_va, 4u64) { port_guest_mem.GuestMemSys.wr_u32(hash_va, 0u32) }
+        return 0u16
+    }
+    let cpu_va = win32_rt_base.tls_get_cur_cpu()
+    if cpu_va == 0u64 { return 0u16 }
+    let .Ok(cpu) = try x86_exec.read_cpu_raw(cpu_va) else { return 0u16 }
+    let ctx = cpu_to_context(cpu)
+    let max_n = std.num.min(count, 65535u32)
+    let limit = std.num.min(skip.to_u64() + max_n.to_u64(), 1024u64)
+    let written: u32 = 0u32
+    let hash: u32 = 0u32
+    for idx in 0u64..limit {
+        let rip = ctx.rip
+        if rip == 0u64 { break }
+        if idx >= skip.to_u64() {
+            let .Ok(slot) = try std.u64.checked_add(out_va, written.to_u64() * 8u64) else { break }
+            if !crt_probe_write_span(slot, 8u64) { break }
+            port_guest_mem.GuestMemSys.wr_u64(slot, rip)
+            hash = std.u32.wrapping_add(hash, (rip & 0xFFFF_FFFFu64).to_u32())
+            written += 1u32
+            if written >= max_n { break }
+        }
+        let old_rsp = ctx.gpr[win32_abi_core.RSP]
+        if !w1_unwind_step(h, mut ctx) {
+            let buf: [u8; 8] = [0u8; 8]
+            if !w1_probe_read(old_rsp, mut buf) { break }
+            let ret: u64 = 0u64
+            for k in 0u64..8u64 { ret |= buf[k].to_u64() << (k * 8u64).to_u32() }
+            if ret == 0u64 { break }
+            ctx.rip = ret
+            ctx.gpr[win32_abi_core.RSP] = std.u64.wrapping_add(old_rsp, 8u64)
+        }
+        if ctx.rip == rip && ctx.gpr[win32_abi_core.RSP] == old_rsp { break }
+    }
+    if hash_va != 0u64 && crt_probe_write_span(hash_va, 4u64) { port_guest_mem.GuestMemSys.wr_u32(hash_va, hash) }
+    written.to_u16()
+}
+
+priv fn w1_init_ucrt_env(h: RunnerHandle) needs { port_guest_mem.GuestMemSys } {
+    let st = match std.sync.Shared.with(h.inner, { ri_h => take_lazy(ri_h.ext.w1.ucrt_sys) }) {
+        .Ready(s) => move s
+        .Init => {
+            let .Ok(s) = try win32_ucrt_sys.UcrtSysState.new() else {
+                std.sync.Shared.with(h.inner) { ri_h => release_lazy_uninit(ri_h.ext.w1.ucrt_sys) }
+                return
+            }
+            move s
+        }
+        .Busy => return
+    }
+    if std.sync.Shared.with(h.inner, { ri_h => take_slot_mt(h, SLOT_CRT, ri_h.crt) }) is .Some(crt) {
+        win32_ucrt_sys.ensure_env_initialized(mut st, mut crt)
+        st.sync_initial_env(crt)
+        put_slot_with(h, SLOT_CRT, move crt) { ri_h, sg_h => put_slot_staged(ri_h.crt, sg_h) }
+    }
+    put_lazy_with(h, move st) { ri_h, sg_h => put_lazy_staged(ri_h.ext.w1.ucrt_sys, sg_h) }
+}
+
+priv fn w1_os_wide_env_block(h: RunnerHandle) -> Option<Vec<u16>> needs { port_guest_mem.GuestMemSys } {
+    let .Some(k32) = std.sync.Shared.with(h.inner, { ri_h => take_slot_mt(h, SLOT_K32, ri_h.k32) }) else { return .None }
+    let out: Vec<u16> = []
+    for kv in k32.env {
+        for c in kv.0.chars() { out.push(if c <= 0xFFFFu32 { c.to_u16() } else { 0xFFFDu16 }) }
+        out.push(0x3Du16)
+        for c in kv.1.chars() { out.push(if c <= 0xFFFFu32 { c.to_u16() } else { 0xFFFDu16 }) }
+        out.push(0u16)
+    }
+    put_slot_with(h, SLOT_K32, move k32) { ri_h, sg_h => put_slot_staged(ri_h.k32, sg_h) }
+    if out.is_empty() { out.push(0u16) }
+    out.push(0u16)
+    .Some(move out)
+}
+
+priv fn w1_drain_ioinfo_into(
+    h: RunnerHandle, mut st: win32_msvcrt_ext.MsvcrtExtState,
+) needs { port_guest_mem.GuestMemSys } {
+    let items: Vec<(i32, i64, u8, i32)> = with_crt_files(h) { mut tbl =>
+        if tbl.pending_ioinfo.is_empty() { return Vec.new() }
+        std.mem.take(mut tbl.pending_ioinfo)
+    }
+    for it in items { win32_msvcrt_ext.publish_ioinfo(mut st, it.0, it.1, it.2, it.3) }
+}
+
+priv fn w1_publish_ioinfo_fd(
+    h: RunnerHandle, fd: i32, handle: i64, flags: u8, mode: i32,
+) needs { port_guest_mem.GuestMemSys } {
+    if fd < 0i32 || fd >= 2048i32 { return }
+    if std.sync.Shared.with(h.inner, { ri_h => take_lazy_if_ready_once(ri_h.ext.w1.msvcrt_ext) }) is .Some(.Some(s)) {
+        w1_drain_ioinfo_into(h, mut s)
+        win32_msvcrt_ext.publish_ioinfo(mut s, fd, handle, flags, mode)
+        put_lazy_with(h, move s) { ri_h, sg_h => put_lazy_staged(ri_h.ext.w1.msvcrt_ext, sg_h) }
+        return
+    }
+    with_crt_files(h) { mut tbl =>
+        if tbl.pending_ioinfo.len() < 4096u64 { tbl.pending_ioinfo.push((fd, handle, flags, mode)) }
+    }
+}
+
+priv fn w1_flush_pending_ioinfo(h: RunnerHandle) needs { port_guest_mem.GuestMemSys } {
+    let has = with_crt_files(h) { tbl => !tbl.pending_ioinfo.is_empty() }
+    if !has { return }
+    if std.sync.Shared.with(h.inner, { ri_h => take_lazy_if_ready_once(ri_h.ext.w1.msvcrt_ext) }) is .Some(.Some(s)) {
+        w1_drain_ioinfo_into(h, mut s)
+        put_lazy_with(h, move s) { ri_h, sg_h => put_lazy_staged(ri_h.ext.w1.msvcrt_ext, sg_h) }
+    }
+}
+
+priv fn w1_std_redirect_handle(h: RunnerHandle, std_id: u32) -> Option<u64> needs { port_guest_mem.GuestMemSys } {
+    let .Some(k32) = std.sync.Shared.with(h.inner, { ri_h => take_slot_mt(h, SLOT_K32, ri_h.k32) }) else { return .None }
+    let sh = win32_kernel32.get_std_handle(k32, std_id)
+    put_slot_with(h, SLOT_K32, move k32) { ri_h, sg_h => put_slot_staged(ri_h.k32, sg_h) }
+    let def_h = if std_id == win32_kernel32.STD_INPUT_HANDLE { win32_kernel32.DEFAULT_STDIN_HANDLE }
+        else if std_id == win32_kernel32.STD_OUTPUT_HANDLE { win32_kernel32.DEFAULT_STDOUT_HANDLE }
+        else { win32_kernel32.DEFAULT_STDERR_HANDLE }
+    if sh != 0u64 && sh != W32_INVALID_HANDLE && sh != def_h { .Some(sh) } else { .None }
+}
+
+priv fn w1_console_write_bytes(
+    h: RunnerHandle, bytes: [u8],
+) -> Result<u64, i32> needs { RunnerHostServices, RunnerBaseLayers } {
+    let .Some(sh) = w1_std_redirect_handle(h, win32_kernel32.STD_OUTPUT_HANDLE) else {
+        return .Ok(win32_crt.CrtStdio.write(win32_crt.STREAM_STDOUT, bytes))
+    }
+    with_crt_files(h) { mut tbl =>
+        let scratch = ensure_crt_scratch(mut tbl)
+        if scratch == 0u64 { return .Err(win32_crt.ENOMEM) }
+        let off: u64 = 0u64
+        while off < bytes.len() {
+            let chunk = std.num.min(bytes.len() - off, 4096u64)
+            for i in 0u64..chunk { port_guest_mem.GuestMemSys.wr_u8(scratch + CRT_SCRATCH_P1 + i, bytes[off + i]) }
+            let .Some(k32) = std.sync.Shared.with(h.inner, { ri_h => take_slot_mt(h, SLOT_K32, ri_h.k32) }) else { return .Err(win32_crt.EIO) }
+            let .Some(nt) = std.sync.Shared.with(h.inner, { ri_h => take_slot_mt(h, SLOT_NT, ri_h.nt) }) else {
+                put_slot_with(h, SLOT_K32, move k32) { ri_h, sg_h => put_slot_staged(ri_h.k32, sg_h) }
+                return .Err(win32_crt.EIO)
+            }
+            port_guest_mem.GuestMemSys.wr_u32(scratch + CRT_SCRATCH_OUT, 0u32)
+            let ok = win32_kernel32.write_file(mut k32, mut nt, sh, scratch + CRT_SCRATCH_P1, chunk.to_u32(), scratch + CRT_SCRATCH_OUT, 0u64)
+            let err = if ok == 0u32 { last_win32_errno() } else { 0i32 }
+            put_slot_with(h, SLOT_NT, move nt) { ri_h, sg_h => put_slot_staged(ri_h.nt, sg_h) }
+            put_slot_with(h, SLOT_K32, move k32) { ri_h, sg_h => put_slot_staged(ri_h.k32, sg_h) }
+            if ok == 0u32 { return .Err(err) }
+            let w = port_guest_mem.GuestMemSys.rd_u32(scratch + CRT_SCRATCH_OUT).to_u64()
+            if w == 0u64 { break }
+            off += w
+        }
+        .Ok(off)
+    }
+}
+
+priv fn w1_console_write_wide(
+    h: RunnerHandle, units: [u16],
+) -> Result<u64, i32> needs { RunnerHostServices, RunnerBaseLayers } {
+    let s = w1_utf16_to_str_lossy(units)
+    let raw = std.bytes.of_str(s)
+    match w1_console_write_bytes(h, raw.view_of()) {
+        .Ok(_) => .Ok(units.len())
+        .Err(e) => .Err(e)
+    }
+}
+
+priv fn w1_console_read_byte(
+    h: RunnerHandle,
+) -> Result<Option<u8>, i32> needs { RunnerHostServices, RunnerBaseLayers } {
+    let .Some(sh) = w1_std_redirect_handle(h, win32_kernel32.STD_INPUT_HANDLE) else { return .Err(win32_crt.ENOSYS) }
+    with_crt_files(h) { mut tbl =>
+        let scratch = ensure_crt_scratch(mut tbl)
+        if scratch == 0u64 { return .Err(win32_crt.ENOMEM) }
+        let .Some(k32) = std.sync.Shared.with(h.inner, { ri_h => take_slot_mt(h, SLOT_K32, ri_h.k32) }) else { return .Err(win32_crt.EIO) }
+        let .Some(nt) = std.sync.Shared.with(h.inner, { ri_h => take_slot_mt(h, SLOT_NT, ri_h.nt) }) else {
+            put_slot_with(h, SLOT_K32, move k32) { ri_h, sg_h => put_slot_staged(ri_h.k32, sg_h) }
+            return .Err(win32_crt.EIO)
+        }
+        port_guest_mem.GuestMemSys.wr_u32(scratch + CRT_SCRATCH_OUT, 0u32)
+        let ok = win32_kernel32.read_file(mut k32, mut nt, sh, scratch + CRT_SCRATCH_BYTE, 1u32, scratch + CRT_SCRATCH_OUT, 0u64)
+        let werr = if ok == 0u32 { win32_rt_base.tls_get_last_error() } else { 0u32 }
+        let err = if ok == 0u32 { last_win32_errno() } else { 0i32 }
+        put_slot_with(h, SLOT_NT, move nt) { ri_h, sg_h => put_slot_staged(ri_h.nt, sg_h) }
+        put_slot_with(h, SLOT_K32, move k32) { ri_h, sg_h => put_slot_staged(ri_h.k32, sg_h) }
+        if ok == 0u32 { return if werr == 109u32 { .Ok(.None) } else { .Err(err) } }
+        if port_guest_mem.GuestMemSys.rd_u32(scratch + CRT_SCRATCH_OUT) == 0u32 { return .Ok(.None) }
+        .Ok(.Some(port_guest_mem.GuestMemSys.rd_u8(scratch + CRT_SCRATCH_BYTE)))
+    }
+}
+
+priv fn w1_console_pop_narrow_pb(h: RunnerHandle) -> Option<u8> needs { port_guest_mem.GuestMemSys } {
+    let .Some(.Some(st)) = std.sync.Shared.with(h.inner, { ri_h => take_lazy_if_ready_once(ri_h.ext.w1.ucrt_io) }) else { return .None }
+    let popped = win32_ucrt_io.ucrt_conio_pop_narrow(mut st)
+    put_lazy_with(h, move st) { ri_h, sg_h => put_lazy_staged(ri_h.ext.w1.ucrt_io, sg_h) }
+    match popped { .Some(v) => .Some((v & 0xFFi32).to_u8()), .None => .None }
+}
+
+priv fn w1_console_read_raw_byte(
+    h: RunnerHandle, use_pb: bool, echo: bool,
+) -> Result<Option<u8>, i32> needs { RunnerHostServices, RunnerBaseLayers } {
+    if use_pb {
+        if w1_console_pop_narrow_pb(h) is .Some(b) { return .Ok(.Some(b)) }
+    }
+    match w1_console_read_byte(h) {
+        .Ok(.Some(b)) => {
+            if echo { let one: [u8; 1] = [b]; let _ = w1_console_write_bytes(h, one) }
+            .Ok(.Some(b))
+        }
+        other => other
+    }
+}
+
+priv fn w1_console_read_wide_opt(
+    h: RunnerHandle, echo: bool,
+) -> Result<Option<u16>, i32> needs { RunnerHostServices, RunnerBaseLayers } {
+    let b0 = match w1_console_read_raw_byte(h, true, echo) { .Ok(.Some(b)) => b, .Ok(.None) => return .Ok(.None), .Err(e) => return .Err(e) }
+    if b0 < 0x80u8 { return .Ok(.Some(b0.to_u16())) }
+    if (b0 & 0xE0u8) == 0xC0u8 {
+        let b1 = match w1_console_read_raw_byte(h, true, echo) { .Ok(.Some(b)) => b, _ => return .Ok(.Some(0xFFFDu16)) }
+        return .Ok(.Some(((b0 & 0x1Fu8).to_u16() << 6u16) | (b1 & 0x3Fu8).to_u16()))
+    }
+    if (b0 & 0xF0u8) == 0xE0u8 {
+        let b1 = match w1_console_read_raw_byte(h, true, echo) { .Ok(.Some(b)) => b, _ => return .Ok(.Some(0xFFFDu16)) }
+        let b2 = match w1_console_read_raw_byte(h, true, echo) { .Ok(.Some(b)) => b, _ => return .Ok(.Some(0xFFFDu16)) }
+        return .Ok(.Some(((b0 & 0x0Fu8).to_u16() << 12u16) | ((b1 & 0x3Fu8).to_u16() << 6u16) | (b2 & 0x3Fu8).to_u16()))
+    }
+    .Ok(.Some(b0.to_u16()))
+}
+
+priv fn w1_console_read_wide(
+    h: RunnerHandle,
+) -> Result<Option<u16>, i32> needs { RunnerHostServices, RunnerBaseLayers } {
+    w1_console_read_wide_opt(h, false)
+}
+
+priv fn w1_console_kbhit(h: RunnerHandle) -> i32 needs { port_guest_mem.GuestMemSys } {
+    if std.sync.Shared.with(h.inner, { ri_h => take_lazy_if_ready_once(ri_h.ext.w1.ucrt_io) }) is .Some(.Some(st)) {
+        let has = win32_ucrt_io.ucrt_conio_has_pushback(st)
+        put_lazy_with(h, move st) { ri_h, sg_h => put_lazy_staged(ri_h.ext.w1.ucrt_io, sg_h) }
+        if has { return 1i32 }
+    }
+    let .Some(sh) = w1_std_redirect_handle(h, win32_kernel32.STD_INPUT_HANDLE) else { return 0i32 }
+    with_crt_files(h) { mut tbl =>
+        let scratch = ensure_crt_scratch(mut tbl)
+        if scratch == 0u64 { return 0i32 }
+        let .Some(k32) = std.sync.Shared.with(h.inner, { ri_h => take_slot_mt(h, SLOT_K32, ri_h.k32) }) else { return 0i32 }
+        port_guest_mem.GuestMemSys.wr_u32(scratch + CRT_SCRATCH_OUT, 0u32)
+        let ok = win32_kernel32.peek_named_pipe(k32, sh, 0u64, 0u32, 0u64, scratch + CRT_SCRATCH_OUT, 0u64)
+        put_slot_with(h, SLOT_K32, move k32) { ri_h, sg_h => put_slot_staged(ri_h.k32, sg_h) }
+        if ok != 0u32 && port_guest_mem.GuestMemSys.rd_u32(scratch + CRT_SCRATCH_OUT) > 0u32 { 1i32 } else { 0i32 }
+    }
+}
+
+priv fn w1_console_scan_key(
+    h: RunnerHandle, wide: bool,
+) -> i32 needs { RunnerHostServices, RunnerBaseLayers } {
+    if std.sync.Shared.with(h.inner, { ri_h => take_lazy_if_ready_once(ri_h.ext.w1.ucrt_io) }) is .Some(.Some(st)) {
+        let popped: Option<i32> = if wide {
+            match win32_ucrt_io.ucrt_conio_pop_wide(mut st) { .Some(w) => .Some(w.to_i32()), .None => .None }
+        } else { win32_ucrt_io.ucrt_conio_pop_narrow(mut st) }
+        put_lazy_with(h, move st) { ri_h, sg_h => put_lazy_staged(ri_h.ext.w1.ucrt_io, sg_h) }
+        if popped is .Some(v) { return v }
+    }
+    if wide {
+        if w1_console_read_wide_opt(h, true) is .Ok(.Some(w)) { return w.to_i32() }
+    } else if w1_console_read_byte(h) is .Ok(.Some(b)) {
+        let one: [u8; 1] = [b]
+        let _ = w1_console_write_bytes(h, one)
+        return b.to_i32()
+    }
+    -1i32
+}
+
+priv fn w1_console_unscan_key(h: RunnerHandle, wide: bool, ch: i32) needs { port_guest_mem.GuestMemSys } {
+    let st = match std.sync.Shared.with(h.inner, { ri_h => take_lazy(ri_h.ext.w1.ucrt_io) }) {
+        .Ready(s) => move s
+        .Init => {
+            let .Ok(s) = try win32_ucrt_io.UcrtIoState.new() else {
+                std.sync.Shared.with(h.inner) { ri_h => release_lazy_uninit(ri_h.ext.w1.ucrt_io) }
+                return
+            }
+            move s
+        }
+        .Busy => return
+    }
+    if wide { win32_ucrt_io.ucrt_conio_push_front_wide(mut st, (ch & 0xFFFFi32).to_u16()) }
+    else { win32_ucrt_io.ucrt_conio_push_front_narrow(mut st, ch) }
+    put_lazy_with(h, move st) { ri_h, sg_h => put_lazy_staged(ri_h.ext.w1.ucrt_io, sg_h) }
+}
+
+priv fn w1_cached_ctype_cp(h: RunnerHandle) -> u32 needs { port_guest_mem.GuestMemSys } {
+    let os_tid = port_guest_mem.thr_self_id()
+    with_crt_files(h) { tbl => match tbl.cached_locale.lookup(os_tid) { .Some((cp, _)) => cp, .None => 0u32 } }
+}
+
+priv fn w1_cached_decimal(h: RunnerHandle) -> str needs { port_guest_mem.GuestMemSys } {
+    let os_tid = port_guest_mem.thr_self_id()
+    let d = with_crt_files(h) { tbl => match tbl.cached_locale.lookup(os_tid) { .Some((_, b)) => b, .None => 0x2Eu8 } }
+    if d == 0x2Cu8 { "," } else { "." }
+}
+
+priv fn w1_is_dbcs_lead(cp: u32, b: u8) -> bool {
+    if cp == 932u32 { (b >= 0x81u8 && b <= 0x9Fu8) || (b >= 0xE0u8 && b <= 0xFCu8) }
+    else if cp == 936u32 || cp == 949u32 || cp == 950u32 { b >= 0x81u8 && b <= 0xFEu8 }
+    else { false }
+}
+
+priv fn w1_reent_mbstrnlen(
+    h: RunnerHandle, s_va: u64, count: u64,
+) -> u64 needs { RunnerHostServices, RunnerBaseLayers } {
+    if s_va == 0u64 || count > 0x7FFF_FFFFu64 {
+        set_reent_crt_errno(win32_crt.EINVAL)
+        let hp = crt_reent_lookup_invparam(h)
+        if hp != 0u64 { let _ = invoke_guest_callback(h, hp, 0u64, 0u64, 0u64, 0u64) }
+        return std.u64.MAX
+    }
+    let cp = w1_cached_ctype_cp(h)
+    let i: u64 = 0u64
+    let chars: u64 = 0u64
+    while i < count {
+        let b = port_guest_mem.GuestMemSys.rd_u8(s_va + i)
+        if b == 0u8 { break }
+        if cp == 65001u32 && b >= 0x80u8 {
+            let need: u64 = if (b & 0xE0u8) == 0xC0u8 { 2u64 } else if (b & 0xF0u8) == 0xE0u8 { 3u64 } else if (b & 0xF8u8) == 0xF0u8 { 4u64 } else { return std.u64.MAX }
+            if i + need > count { break }
+            i += need
+        } else if w1_is_dbcs_lead(cp, b) {
+            if i + 1u64 >= count { break }
+            if port_guest_mem.GuestMemSys.rd_u8(s_va + i + 1u64) == 0u8 { break }
+            i += 2u64
+        } else { i += 1u64 }
+        chars += 1u64
+    }
+    chars
+}
+
+priv fn w1_enum_system_locales_ex(
+    h: RunnerHandle, cb_va: u64, _flags: u32, param: u64,
+) -> i32 needs { RunnerHostServices, RunnerBaseLayers } {
+    if cb_va == 0u64 {
+        win32_rt_base.tls_set_last_error(win32_abi_core.ERROR_INVALID_PARAMETER)
+        return 0i32
+    }
+    let ps = host_page_bytes()
+    let .Ok(page) = try port_guest_mem.vm_alloc(0u64, ps, port_guest_mem.PROT_RW, false) else { return 0i32 }
+    defer { let _ = try port_guest_mem.vm_free(page, ps) }
+    let tag: [u16; 6] = [0x65u16, 0x6Eu16, 0x2Du16, 0x55u16, 0x53u16, 0u16]
+    for i in 0u64..6u64 { port_guest_mem.GuestMemSys.wr_u16(page + i * 2u64, tag[i]) }
+    let _ = invoke_guest_callback(h, cb_va, page, 0x21u64, param, 0u64)
+    1i32
+}
+
+priv fn w1_msvcrt_spawn_thread(
+    h: RunnerHandle, entry_va: u64, arg_va: u64, stack_size: u32, suspended: bool,
+) -> Result<(u64, u32), u32> needs { RunnerHostServices, OutputSink } {
+    let ps = host_page_bytes()
+    let .Ok(page) = try port_guest_mem.vm_alloc(0u64, ps, port_guest_mem.PROT_RW, false) else { return .Err(8u32) }
+    defer { let _ = try port_guest_mem.vm_free(page, ps) }
+    port_guest_mem.GuestMemSys.wr_u32(page, 0u32)
+    let req = win32_kernel32.SpawnThreadRequest {
+        security_attrs_va: 0u64
+        stack_size: stack_size.to_u64()
+        start_va: entry_va
+        param: arg_va
+        flags: if suspended { 4u32 } else { 0u32 }
+        thread_id_out_va: page
+    }
+    let th = spawn_guest_thread_full(h, req, true, false)
+    if th == 0u64 {
+        let e = win32_rt_base.tls_get_last_error()
+        return .Err(if e != 0u32 { e } else { 8u32 })
+    }
+    .Ok((th, port_guest_mem.GuestMemSys.rd_u32(page)))
+}
+
+priv fn w1_thread_exit_code_opt(h: RunnerHandle, handle: u64) -> Option<u32> {
+    with_meta(h) { mut m =>
+        match resolve_thread_handle(m, handle) {
+            .Some((_, info)) => .Some(if info.exited { info.exit_code } else { STILL_ACTIVE_U32 })
+            .None => .None
+        }
+    }
+}
+
+priv fn w1_crt_locale_lock(h: RunnerHandle) needs { RunnerHostServices } {
+    let tid = port_guest_mem.thr_self_id()
+    loop () {
+        let got = with_meta(h) { mut m =>
+            if m.crt_locale_lock_depth == 0u32 || m.crt_locale_lock_owner == tid {
+                m.crt_locale_lock_owner = tid
+                m.crt_locale_lock_depth += 1u32
+                true
+            } else { false }
+        }
+        if got || is_process_exiting(h) { return }
+        sleep_brief_ns(1_000_000u64)
+        continue()
+    }
+}
+
+priv fn w1_crt_locale_unlock(h: RunnerHandle) needs { port_guest_mem.GuestMemSys } {
+    let tid = port_guest_mem.thr_self_id()
+    with_meta(h) { mut m =>
+        if m.crt_locale_lock_depth > 0u32 && m.crt_locale_lock_owner == tid {
+            m.crt_locale_lock_depth -= 1u32
+            if m.crt_locale_lock_depth == 0u32 { m.crt_locale_lock_owner = 0u64 }
+        }
+    }
 }

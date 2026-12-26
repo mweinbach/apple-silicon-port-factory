@@ -80,6 +80,8 @@ priv struct GuestThreadInfo {
     exit_code: u32
     closed: bool
     sync_done: u8
+    auto_close: bool = false
+    primary_closed: bool = false
 }
 
 /// Stored stack bounds and Win64 `CONTEXT` bytes (`0x4D0` B when `ready`) for a
@@ -1629,11 +1631,24 @@ priv fn run_dll_thread_notify(
     }
 }
 
+priv fn resolve_thread_handle(m: SharedMeta, th: u64) -> Option<(u64, GuestThreadInfo)> {
+    if m.threads.get_cloned(th) is .Some(info) {
+        if info.primary_closed { return .None }
+        return .Some((th, info))
+    }
+    if m.thread_aliases.lookup(th) is .Some(primary) {
+        if m.threads.get_cloned(primary) is .Some(info) {
+            return .Some((primary, info))
+        }
+    }
+    .None
+}
+
 priv fn resolve_wait_handle(h: RunnerHandle, raw_h: u64) -> Option<u64> {
     if is_thread_handle(raw_h) {
         return with_meta(h) { mut m =>
-            match m.threads.get_cloned(raw_h) {
-                .Some(info) => .Some(info.done_event)
+            match resolve_thread_handle(m, raw_h) {
+                .Some((_, info)) => .Some(info.done_event)
                 .None => .None
             }
         }
@@ -3060,6 +3075,15 @@ priv fn spawn_guest_thread_opt_pin(
     req: win32_kernel32.SpawnThreadRequest,
     pin_start_module: bool,
 ) -> u64 needs { RunnerHostServices, OutputSink } {
+    spawn_guest_thread_full(h, req, pin_start_module, false)
+}
+
+priv fn spawn_guest_thread_full(
+    h: RunnerHandle,
+    req: win32_kernel32.SpawnThreadRequest,
+    pin_start_module: bool,
+    auto_close: bool,
+) -> u64 needs { RunnerHostServices, OutputSink } {
     let .Some(k32) = std.sync.Shared.with(h.inner) { ri_h => take_slot_mt(h, SLOT_K32, ri_h.k32) } else {
         if meta_trace_gpu(h) { emit_stderr_line("[thread-fail] SLOT_K32 busy") }
         win32_rt_base.tls_set_last_error(win32_abi_core.ERROR_NOT_ENOUGH_MEMORY)
@@ -3102,6 +3126,7 @@ priv fn spawn_guest_thread_opt_pin(
             exit_code: STILL_ACTIVE_U32
             closed: false
             sync_done: 1u8
+            auto_close
         })
         if suspended {
             m.thread_contexts.insert(th, GuestThreadContextState {
@@ -3315,46 +3340,86 @@ priv fn duplicate_guest_thread_handle(
     h: RunnerHandle,
     th: u64,
     close_source: bool,
-) -> Option<u64> {
-    with_meta(h) { mut m =>
-        match m.threads.get_cloned(th) {
-            .Some(info) => {
-                if info.closed {
-                    return .None
-                }
-                if !close_source {
-                    let ni = info
-                    ni.refcount += 1u32
-                    m.threads.insert(th, ni)
-                }
-                .Some(th)
+) -> Option<u64> needs { RunnerHostServices } {
+    let (res_dup, reg_tid, unreg_src): (Option<u64>, u32, u64) = with_meta(h) { mut m =>
+        let .Some((primary, info)) = resolve_thread_handle(m, th) else {
+            return (.None, 0u32, 0u64)
+        }
+        if info.closed {
+            return (.None, 0u32, 0u64)
+        }
+        let seq = m.next_thread_seq
+        m.next_thread_seq += 1u64
+        let dup_h = THREAD_HANDLE_TAG | (seq & THREAD_HANDLE_PAYLOAD_MASK)
+        m.thread_aliases.insert(dup_h, primary)
+        let ni = info
+        let dropped: u64 = 0u64
+        if close_source {
+            if th == primary {
+                ni.primary_closed = true
+            } else {
+                let _ = m.thread_aliases.remove(th)
             }
-            .None => .None
+            dropped = th
+        } else {
+            ni.refcount += 1u32
+        }
+        m.threads.insert(primary, ni)
+        (.Some(dup_h), info.tid, dropped)
+    }
+    if res_dup is .Some(dup_h) {
+        if std.sync.Shared.with(h.inner, { ri_h => take_slot_mt(h, SLOT_K32, ri_h.k32) }) is .Some(k32) {
+            win32_kernel32.register_thread_handle_tid(mut k32, dup_h, reg_tid)
+            if unreg_src != 0u64 {
+                win32_kernel32.unregister_thread_handle_tid(mut k32, unreg_src)
+            }
+            put_slot_with(h, SLOT_K32, move k32) { ri_h, sg_h => put_slot_staged(ri_h.k32, sg_h) }
         }
     }
+    res_dup
+}
+
+priv fn get_thread_handle_info(h: RunnerHandle, th: u64, out_va: u64) -> u32 needs { port_guest_mem.GuestMemSys } {
+    if out_va == 0u64 {
+        win32_rt_base.tls_set_last_error(win32_abi_core.ERROR_INVALID_PARAMETER)
+        return 0u32
+    }
+    let alive = with_meta(h) { mut m => resolve_thread_handle(m, th).is_some() }
+    if !alive {
+        win32_rt_base.tls_set_last_error(win32_abi_core.ERROR_INVALID_HANDLE)
+        return 0u32
+    }
+    if (try port_guest_mem.wr_u32(out_va, 0u32)).is_err() {
+        win32_rt_base.tls_set_last_error(win32_abi_core.ERROR_NOACCESS)
+        return 0u32
+    }
+    1u32
 }
 
 priv fn close_thread_handle(h: RunnerHandle, th: u64) -> u32 needs { RunnerHostServices } {
     let unreg_k32 = false
     let cleanup_events: Option<(u64, u64)> = .None
     let found = with_meta(h) { mut m =>
-        match m.threads.get_cloned(th) {
-            .Some(info) => {
-                if info.refcount > 1u32 {
-                    let ni = info
-                    ni.refcount -= 1u32
-                    m.threads.insert(th, ni)
-                } else if info.exited {
-                    unreg_k32 = true
-                    cleanup_events = .Some((info.done_event, info.resume_event))
-                    let _ = m.threads.remove(th)
-                    let _ = m.thread_contexts.remove(th)
+        match resolve_thread_handle(m, th) {
+            .Some((primary, info)) => {
+                unreg_k32 = true
+                let ni = info
+                if th == primary {
+                    ni.primary_closed = true
                 } else {
-                    unreg_k32 = true
-                    let ni = info
+                    let _ = m.thread_aliases.remove(th)
+                }
+                if ni.refcount > 1u32 {
+                    ni.refcount -= 1u32
+                    m.threads.insert(primary, ni)
+                } else if ni.exited {
+                    cleanup_events = .Some((ni.done_event, ni.resume_event))
+                    let _ = m.threads.remove(primary)
+                    let _ = m.thread_contexts.remove(primary)
+                } else {
                     ni.refcount = 0u32
                     ni.closed = true
-                    m.threads.insert(th, ni)
+                    m.threads.insert(primary, ni)
                 }
                 true
             }
@@ -3390,8 +3455,8 @@ priv fn get_thread_exit_code(h: RunnerHandle, th: u64, out_va: u64) -> u32 needs
         return 0u32
     }
     let code_opt: Option<u32> = with_meta(h) { mut m =>
-        match m.threads.get_cloned(th) {
-            .Some(info) => .Some(if info.exited { info.exit_code } else { STILL_ACTIVE_U32 })
+        match resolve_thread_handle(m, th) {
+            .Some((_, info)) => .Some(if info.exited { info.exit_code } else { STILL_ACTIVE_U32 })
             .None => .None
         }
     }
@@ -3409,8 +3474,8 @@ priv fn get_thread_exit_code(h: RunnerHandle, th: u64, out_va: u64) -> u32 needs
 priv fn resume_guest_thread(h: RunnerHandle, th: u64) -> u32 needs { RunnerHostServices } {
     let resume_ev: u64 = 0u64
     let prev_opt: Option<u32> = with_meta(h) { mut m =>
-        match m.threads.get_cloned(th) {
-            .Some(info) => {
+        match resolve_thread_handle(m, th) {
+            .Some((primary, info)) => {
                 let prev = info.suspend_count
                 if info.suspend_count > 0u32 {
                     let ni = info
@@ -3418,7 +3483,7 @@ priv fn resume_guest_thread(h: RunnerHandle, th: u64) -> u32 needs { RunnerHostS
                     if ni.suspend_count == 0u32 {
                         resume_ev = ni.resume_event
                     }
-                    m.threads.insert(th, ni)
+                    m.threads.insert(primary, ni)
                 }
                 .Some(prev)
             }
@@ -3441,17 +3506,17 @@ priv fn resume_guest_thread(h: RunnerHandle, th: u64) -> u32 needs { RunnerHostS
 
 priv fn suspend_guest_thread(h: RunnerHandle, th: u64) -> u32 needs { port_guest_mem.GuestMemSys } {
     let (ret, err): (u32, u32) = with_meta(h) { mut m =>
-        match m.threads.get_cloned(th) {
+        match resolve_thread_handle(m, th) {
             .None => (SUSPEND_FAILED_U32, win32_abi_core.ERROR_INVALID_HANDLE)
-            .Some(info) if info.closed => (SUSPEND_FAILED_U32, win32_abi_core.ERROR_INVALID_HANDLE)
-            .Some(info) if info.exited => (SUSPEND_FAILED_U32, win32_abi_core.ERROR_ACCESS_DENIED)
-            .Some(info) if info.suspend_count == 0u32 => (SUSPEND_FAILED_U32, win32_abi_core.ERROR_NOT_SUPPORTED)
-            .Some(info) if info.suspend_count >= MAXIMUM_SUSPEND_COUNT => (SUSPEND_FAILED_U32, ERROR_SIGNAL_REFUSED_U32)
-            .Some(info) => {
+            .Some((_, info)) if info.closed => (SUSPEND_FAILED_U32, win32_abi_core.ERROR_INVALID_HANDLE)
+            .Some((_, info)) if info.exited => (SUSPEND_FAILED_U32, win32_abi_core.ERROR_ACCESS_DENIED)
+            .Some((_, info)) if info.suspend_count == 0u32 => (SUSPEND_FAILED_U32, win32_abi_core.ERROR_NOT_SUPPORTED)
+            .Some((_, info)) if info.suspend_count >= MAXIMUM_SUSPEND_COUNT => (SUSPEND_FAILED_U32, ERROR_SIGNAL_REFUSED_U32)
+            .Some((primary, info)) => {
                 let prev = info.suspend_count
                 let ni = info
                 ni.suspend_count = prev + 1u32
-                m.threads.insert(th, ni)
+                m.threads.insert(primary, ni)
                 (prev, 0u32)
             }
         }
@@ -3564,14 +3629,14 @@ priv fn wait_suspended_thread_context_ready(
     loop {
         // `1` = waiting for worker stack/context init; `<= 0` = terminal NTSTATUS.
         let poll: i32 = with_meta(h) { mut m =>
-            match m.threads.get_cloned(th) {
+            let primary = match resolve_thread_handle(m, th) {
                 .None => return win32_ntdll.STATUS_INVALID_HANDLE
-                .Some(info) if info.closed => return win32_ntdll.STATUS_INVALID_HANDLE
-                .Some(info) if info.exited => return win32_ntdll.STATUS_ACCESS_DENIED
-                .Some(info) if info.suspend_count == 0u32 => return win32_ntdll.STATUS_NOT_SUPPORTED
-                .Some(_) => {}
+                .Some((_, info)) if info.closed => return win32_ntdll.STATUS_INVALID_HANDLE
+                .Some((_, info)) if info.exited => return win32_ntdll.STATUS_ACCESS_DENIED
+                .Some((_, info)) if info.suspend_count == 0u32 => return win32_ntdll.STATUS_NOT_SUPPORTED
+                .Some((p, _)) => p
             }
-            match m.thread_contexts.get_view(th) {
+            match m.thread_contexts.get_view(primary) {
                 .Some(st) if st.ready => 0i32
                 .Some(_) => 1i32
                 .None => win32_ntdll.STATUS_NOT_SUPPORTED
@@ -3614,14 +3679,14 @@ priv fn get_guest_thread_context_nt(
     }
     let req_flags = std.bytes.load_u32_le(buf.view_of(), win32_abi_core.CTX_OFF_CONTEXT_FLAGS)
     let (copy_st, snap): (i32, Vec<u8>) = with_meta(h) { mut m =>
-        match m.threads.get_cloned(th) {
+        let primary = match resolve_thread_handle(m, th) {
             .None => return (win32_ntdll.STATUS_INVALID_HANDLE, [])
-            .Some(info) if info.closed => return (win32_ntdll.STATUS_INVALID_HANDLE, [])
-            .Some(info) if info.exited => return (win32_ntdll.STATUS_ACCESS_DENIED, [])
-            .Some(info) if info.suspend_count == 0u32 => return (win32_ntdll.STATUS_NOT_SUPPORTED, [])
-            .Some(_) => {}
+            .Some((_, info)) if info.closed => return (win32_ntdll.STATUS_INVALID_HANDLE, [])
+            .Some((_, info)) if info.exited => return (win32_ntdll.STATUS_ACCESS_DENIED, [])
+            .Some((_, info)) if info.suspend_count == 0u32 => return (win32_ntdll.STATUS_NOT_SUPPORTED, [])
+            .Some((p, _)) => p
         }
-        let .Some(st) = m.thread_contexts.get_view(th) else {
+        let .Some(st) = m.thread_contexts.get_view(primary) else {
             return (win32_ntdll.STATUS_NOT_SUPPORTED, [])
         }
         if !st.ready || st.ctx_bytes.len() != win32_abi_core.CONTEXT_SIZE {
@@ -3658,18 +3723,18 @@ priv fn set_guest_thread_context_nt(
     }
     let req_flags = std.bytes.load_u32_le(buf.view_of(), win32_abi_core.CTX_OFF_CONTEXT_FLAGS)
     with_meta(h) { mut m =>
-        match m.threads.get_cloned(th) {
+        let primary = match resolve_thread_handle(m, th) {
             .None => return win32_ntdll.STATUS_INVALID_HANDLE
-            .Some(info) if info.closed => return win32_ntdll.STATUS_INVALID_HANDLE
-            .Some(info) if info.exited => return win32_ntdll.STATUS_ACCESS_DENIED
-            .Some(info) if info.suspend_count == 0u32 => return win32_ntdll.STATUS_NOT_SUPPORTED
-            .Some(_) => {}
+            .Some((_, info)) if info.closed => return win32_ntdll.STATUS_INVALID_HANDLE
+            .Some((_, info)) if info.exited => return win32_ntdll.STATUS_ACCESS_DENIED
+            .Some((_, info)) if info.suspend_count == 0u32 => return win32_ntdll.STATUS_NOT_SUPPORTED
+            .Some((p, _)) => p
         }
-        let .Some(st) = m.thread_contexts.remove(th) else {
+        let .Some(st) = m.thread_contexts.remove(primary) else {
             return win32_ntdll.STATUS_NOT_SUPPORTED
         }
         if !st.ready || st.ctx_bytes.len() != win32_abi_core.CONTEXT_SIZE {
-            m.thread_contexts.insert(th, move st)
+            m.thread_contexts.insert(primary, move st)
             return win32_ntdll.STATUS_NOT_SUPPORTED
         }
         let applied = merge_context_bytes_by_flags(mut st.ctx_bytes.view_of_mut(), buf.view_of(), req_flags, true)
@@ -3680,7 +3745,7 @@ priv fn set_guest_thread_context_nt(
                 st.modified = true
             }
         }
-        m.thread_contexts.insert(th, move st)
+        m.thread_contexts.insert(primary, move st)
         0i32
     }
 }
@@ -4132,14 +4197,21 @@ priv fn finish_guest_thread(
         let _ = m.thread_contexts.remove(handle)
         if m.threads.get_cloned(handle) is .Some(info) {
             exited_tid = .Some(info.tid)
-            if info.closed {
+            let ni = info
+            ni.exited = true
+            ni.exit_code = exit_code
+            if ni.auto_close && !ni.primary_closed {
+                ni.primary_closed = true
                 remove_handle_tid = true
-                cleanup_events = .Some((info.done_event, info.resume_event))
+                if ni.refcount > 0u32 {
+                    ni.refcount -= 1u32
+                }
+            }
+            if ni.closed || ni.refcount == 0u32 {
+                remove_handle_tid = true
+                cleanup_events = .Some((ni.done_event, ni.resume_event))
                 let _ = m.threads.remove(handle)
             } else {
-                let ni = info
-                ni.exited = true
-                ni.exit_code = exit_code
                 m.threads.insert(handle, ni)
             }
         }

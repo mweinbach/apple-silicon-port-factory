@@ -1,0 +1,214 @@
+// SPDX-License-Identifier: MIT OR Apache-2.0
+// Legacy pre-UCRT temporary filename and `tmpfile_s` helpers (`msvcrt`,
+// `msvcr80..120`): `\s<pid_base32>.` with bare trailing dot on counter 0,
+// `LEGACY_TMP_MAX = 32767`, `LEGACY_L_TMPNAM = 14`, and legacy process
+// invalid-parameter handler dispatch.
+namespace win32_msvcrt_ext
+
+priv const LEGACY_TMP_MAX: u32 = 32767u32
+priv const LEGACY_L_TMPNAM: u64 = 14u64
+priv const LEGACY_BASE32: str = "0123456789abcdefghijklmnopqrstuv"
+
+priv fn legacy_current_pid() -> u32 needs { port_guest_mem.GuestMemSys } {
+    let teb = win32_rt_base.tls_get_teb()
+    if teb != 0u64 {
+        if checked_add64(teb, win32_abi_core.TEB_CLIENT_ID_PROCESS) is .Some(slot) {
+            if g_rd_u64(slot) is .Some(raw) {
+                let lo = (raw & 0xFFFF_FFFFu64).to_u32()
+                if lo != 0u32 { return lo }
+            }
+        }
+    }
+    1u32
+}
+
+priv fn push_base32(mut out: str, val_in: u32) {
+    let rev: Vec<u8> = Vec.with_capacity(8)
+    let v = val_in
+    while true {
+        rev.push(LEGACY_BASE32.byte((v % 32u32).to_u64()))
+        v /= 32u32
+        if v == 0u32 { break }
+    }
+    let i = rev.len()
+    while i > 0u64 {
+        i -= 1u64
+        std.text.push_scalar(mut out, rev[i].to_u32())
+    }
+}
+
+priv fn legacy_tmpnam_tls_buf(mut st: MsvcrtExtState, wide: bool) -> u64 needs { port_guest_mem.GuestMemSys, MsvcrtExtHost } {
+    let tid = MsvcrtExtHost.current_thread_id().to_u64()
+    let key = (tid << 1u64) | (if wide { 1u64 } else { 0u64 })
+    if st.legacy_tmpnam_bufs.lookup(key) is .Some(va) && va != 0u64 {
+        return va
+    }
+    let bytes: u64 = if wide { LEGACY_L_TMPNAM * 2u64 } else { LEGACY_L_TMPNAM }
+    let va = arena_alloc(mut st, bytes, 4u64)
+    if va != 0u64 {
+        st.legacy_tmpnam_bufs.insert(key, va)
+    }
+    va
+}
+
+priv fn legacy_tmpnam_write(
+    mut st: MsvcrtExtState,
+    mut crt: win32_crt.CrtState,
+    buf_va: u64,
+    cap: u64,
+    wide: bool,
+    secure: bool,
+) -> (Option<win32_crt.CrtCallOutcome>, i32) needs {
+    port_guest_mem.GuestMemSys,
+    MsvcrtExtHost,
+} {
+    let idx: u64 = (if wide { 2u64 } else { 0u64 }) + (if secure { 1u64 } else { 0u64 })
+    let stem = "\\s"
+    push_base32(mut stem, legacy_current_pid())
+    stem.push(".")
+    if stem.len() > cap {
+        if cap != 0u64 { sec_write_zero_unit(buf_va, wide) }
+        let _ = win32_crt.crt_set_errno(mut crt, win32_crt.ERANGE)
+        return (.None, win32_crt.ERANGE)
+    }
+    while true {
+        let cur = st.legacy_tmpnam_counters[idx]
+        if cur >= LEGACY_TMP_MAX {
+            if cap != 0u64 { sec_write_zero_unit(buf_va, wide) }
+            let _ = win32_crt.crt_set_errno(mut crt, win32_crt.EEXIST)
+            return (.None, win32_crt.EEXIST)
+        }
+        st.legacy_tmpnam_counters[idx] = cur + 1u32
+        let cand = stem.clone()
+        if cur != 0u32 {
+            push_base32(mut cand, cur)
+        }
+        if cand.len() + 1u64 > cap {
+            if cap != 0u64 { sec_write_zero_unit(buf_va, wide) }
+            let _ = win32_crt.crt_set_errno(mut crt, win32_crt.ERANGE)
+            return (.None, win32_crt.ERANGE)
+        }
+        if !MsvcrtExtHost.fs_file_exists(cand) {
+            if wide {
+                let _ = g_write_wstr(buf_va, cand)
+            } else {
+                let _ = g_write_cstr(buf_va, cand)
+            }
+            return (.None, 0i32)
+        }
+    }
+    (.None, win32_crt.EEXIST)
+}
+
+priv fn legacy_mktemp_s(
+    mut crt: win32_crt.CrtState,
+    vc: bool,
+    pat_va: u64,
+    size: u64,
+    wide: bool,
+) -> win32_crt.CrtDispatchResult needs {
+    port_guest_mem.GuestMemSys,
+    x86_eh.GuestDispatch,
+    MsvcrtExtHost,
+} {
+    let width: u64 = if wide { 2u64 } else { 1u64 }
+    let max_cap = 0x7FFF_FFFFu64 / width
+    let cap = if size < max_cap { size } else { max_cap }
+    let len: u64 = 0u64
+    if pat_va != 0u64 {
+        let lim = if cap < win32_crt.MAX_STR_SCAN { cap } else { win32_crt.MAX_STR_SCAN }
+        while len < lim {
+            if sec_rd_u(pat_va, len, wide) == 0u16 { break }
+            len += 1u64
+        }
+    }
+    if pat_va == 0u64 || len == cap || len < 6u64 {
+        if pat_va != 0u64 && cap != 0u64 { sec_write_zero_unit(pat_va, wide) }
+        if val_bad(mut crt, vc, win32_crt.EINVAL) is .Some(o) { return res_ok(o) }
+        return res_i32(win32_crt.EINVAL)
+    }
+    let tail = pat_va + (len - 6u64) * width
+    for k in 0u64..6u64 {
+        if sec_rd_u(tail, k, wide) != 0x58u16 {
+            if val_bad(mut crt, vc, win32_crt.EINVAL) is .Some(o) { return res_ok(o) }
+            return res_i32(win32_crt.EINVAL)
+        }
+    }
+    let pid = legacy_current_pid()
+    let i: u64 = 5u64
+    while i >= 1u64 {
+        sec_wr_u(tail, i, wide, (48u32 + (pid % 10u32)).to_u16())
+        pid /= 10u32
+        i -= 1u64
+    }
+    let letter: u16 = 97u16 // 'a'
+    while letter <= 122u16 {
+        sec_wr_u(tail, 0u64, wide, letter)
+        let cand = if wide { g_read_wstr_lossy(pat_va, len) ?? "" } else { g_read_cstr_lossy(pat_va, len) ?? "" }
+        if !MsvcrtExtHost.fs_file_exists(cand) {
+            return res_i32(0i32)
+        }
+        letter += 1u16
+    }
+    sec_write_zero_unit(pat_va, wide)
+    let _ = win32_crt.crt_set_errno(mut crt, win32_crt.EEXIST)
+    res_i32(win32_crt.EEXIST)
+}
+
+/// `flags`: bit0=vc, sub=(flags>>1): 0=tmpnam, 1=tmpnam_s, 2=_wtmpnam,
+/// 3=_wtmpnam_s, 4=_wmktemp_s, 5=tmpfile_s, 6=_mktemp_s.
+priv fn op_legacy_temp(
+    mut st: MsvcrtExtState,
+    mut crt: win32_crt.CrtState,
+    flags: u32,
+    a: win32_crt.Win64Args,
+) -> win32_crt.CrtDispatchResult needs {
+    port_guest_mem.GuestMemSys,
+    x86_eh.GuestDispatch,
+    MsvcrtExtHost,
+} {
+    let vc = (flags & 1u32) != 0u32
+    let sub = flags >> 1u32
+    if sub == 0u32 || sub == 2u32 {
+        let wide = sub == 2u32
+        let dst = if a.rcx == 0u64 { legacy_tmpnam_tls_buf(mut st, wide) } else { a.rcx }
+        if dst == 0u64 {
+            let _ = win32_crt.crt_set_errno(mut crt, win32_crt.ENOMEM)
+            return res_u64(0u64)
+        }
+        let (_, rc) = legacy_tmpnam_write(mut st, mut crt, dst, LEGACY_L_TMPNAM, wide, false)
+        return res_u64(if rc == 0i32 { dst } else { 0u64 })
+    }
+    if sub == 1u32 || sub == 3u32 {
+        let wide = sub == 3u32
+        let buf = a.rcx
+        let size = a.rdx
+        if buf == 0u64 {
+            if val_bad(mut crt, vc, win32_crt.EINVAL) is .Some(o) { return res_ok(o) }
+            return res_i32(win32_crt.EINVAL)
+        }
+        let (out_opt, rc) = legacy_tmpnam_write(mut st, mut crt, buf, size, wide, true)
+        if out_opt is .Some(o) { return res_ok(o) }
+        return res_i32(rc)
+    }
+    if sub == 4u32 || sub == 6u32 {
+        return legacy_mktemp_s(mut crt, vc, a.rcx, a.rdx, sub == 4u32)
+    }
+    // sub == 5: tmpfile_s
+    let pfile = a.rcx
+    if pfile == 0u64 {
+        if val_bad(mut crt, vc, win32_crt.EINVAL) is .Some(o) { return res_ok(o) }
+        return res_i32(win32_crt.EINVAL)
+    }
+    let _ = g_wr_u64(pfile, 0u64)
+    match MsvcrtExtHost.stream_tmpfile() {
+        .Ok(fp) => {
+            let _ = g_wr_u64(pfile, fp)
+            res_i32(0i32)
+        }
+        .Err(err) => {
+            let _ = win32_crt.crt_set_errno(mut crt, err)
+            res_i32(err)
+        }
+    }
+}

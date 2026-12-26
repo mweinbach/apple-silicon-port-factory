@@ -18,6 +18,7 @@ namespace win32_msvcrt_ext
 @derive(Copy)
 priv struct ScanSource {
     from_stream: bool
+    from_console: bool = false
     wide: bool
     buf_va: u64
     buf_limit: u64
@@ -59,7 +60,23 @@ priv fn scan_src_stream(fp_va: u64, wide: bool) -> ScanSource {
     }
 }
 
-priv fn scan_getc(mut src: ScanSource, mut crt: win32_crt.CrtState) -> i32 needs { port_guest_mem.GuestMemSys } {
+priv fn scan_src_console(wide: bool) -> ScanSource {
+    ScanSource {
+        from_stream: false
+        from_console: true
+        wide
+        buf_va: 0u64
+        buf_limit: 0u64
+        pos: 0u64
+        fp_va: 0u64
+        consumed: 0u64
+        has_peek: false
+        peek_ch: -1
+        eof: false
+    }
+}
+
+priv fn scan_getc(mut src: ScanSource, mut crt: win32_crt.CrtState) -> i32 needs { port_guest_mem.GuestMemSys, MsvcrtExtHost } {
     if src.has_peek {
         src.has_peek = false
         if src.peek_ch < 0 {
@@ -69,12 +86,24 @@ priv fn scan_getc(mut src: ScanSource, mut crt: win32_crt.CrtState) -> i32 needs
         src.consumed = src.consumed + 1u64
         return src.peek_ch
     }
+    if src.from_console {
+        let ch = MsvcrtExtHost.console_scan_key(src.wide)
+        if ch < 0 {
+            src.eof = true
+            return -1
+        }
+        src.consumed = src.consumed + 1u64
+        return ch
+    }
     if src.from_stream {
-        let ch: i32 = if src.wide {
-            let wc = win32_crt.crt_fgetwc(mut crt, src.fp_va)
-            if wc == 0xFFFFu16 { -1 } else { wc.to_u32().cast_signed() }
-        } else {
-            win32_crt.crt_fgetc(mut crt, src.fp_va)
+        let ch: i32 = match MsvcrtExtHost.stream_read_char(src.fp_va, src.wide) {
+            .Some(v) => v
+            .None => if src.wide {
+                let wc = win32_crt.crt_fgetwc(mut crt, src.fp_va)
+                if wc == 0xFFFFu16 { -1 } else { wc.to_u32().cast_signed() }
+            } else {
+                win32_crt.crt_fgetc(mut crt, src.fp_va)
+            }
         }
         if ch < 0 {
             src.eof = true
@@ -103,10 +132,17 @@ priv fn scan_getc(mut src: ScanSource, mut crt: win32_crt.CrtState) -> i32 needs
     ch
 }
 
-priv fn scan_ungetc(mut src: ScanSource, mut crt: win32_crt.CrtState, ch: i32) needs { port_guest_mem.GuestMemSys } {
+priv fn scan_ungetc(mut src: ScanSource, mut crt: win32_crt.CrtState, ch: i32) needs { port_guest_mem.GuestMemSys, MsvcrtExtHost } {
     if ch < 0 { return }
     if src.consumed > 0u64 { src.consumed = src.consumed - 1u64 }
+    if src.from_console {
+        MsvcrtExtHost.console_unscan_key(src.wide, ch)
+        return
+    }
     if src.from_stream {
+        if MsvcrtExtHost.stream_unread_char(src.fp_va, src.wide, ch) {
+            return
+        }
         if src.wide {
             let _ = win32_crt.crt_ungetwc(mut crt, (ch & 0xFFFF).cast_unsigned().to_u16(), src.fp_va)
         } else {
@@ -189,7 +225,7 @@ priv fn scan_legacy_run(
     wide: bool,
     secure: bool,
     pre80: bool,
-) -> i32 needs { port_guest_mem.GuestMemSys } {
+) -> i32 needs { port_guest_mem.GuestMemSys, MsvcrtExtHost } {
     let dec_pt = scan_locale_decimal(st, crt, loc_va)
     let flen = fmt.len()
     let fi = 0u64

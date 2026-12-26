@@ -415,7 +415,25 @@ pub fn try_dispatch_unlocked(
     }
     let op = st.fn_slots_cache[idx].op
     let flags = st.fn_slots_cache[idx].flags
+    if op == OP_APP_WINRT_THREAD && flags == 6u32 {
+        let backend_opt: Option<u64> = match find_winrt_worker(st, a.rcx) {
+            .Some(w) => .Some(w.backend_handle)
+            .None => .None
+        }
+        if backend_opt is .None {
+            host_set_last_error(mut st, ERROR_INVALID_HANDLE)
+        }
+        MsvcrtExtStateLease.put(move st)
+        let .Some(backend) = backend_opt else { return .Handled(res_u32(WAIT_FAILED)) }
+        return .Handled(res_u32(MsvcrtExtHost.wait_handle(backend, low_u32(a.rdx))))
+    }
     MsvcrtExtStateLease.put(move st)
+    if op == 143u16 { return .Handled(op_crt_enum_locales_ex(a.rcx, low_u32(a.rdx), a.r8)) }
+    if op == 144u16 && flags == 0u32 { return .Handled(op_crt_get_date_fmt_ex(a)) }
+    if op == 145u16 { return .Handled(op_crt_compare_str_ex(a)) }
+    if op == 146u16 { return .Handled(op_crt_lc_map_str_ex(a)) }
+    if op == 147u16 { return .Handled(op_capture_prev_ctx(a.rcx)) }
+    if op == 148u16 { return .Handled(op_capture_callstack(flags, a.rcx, a.rdx, a.r8)) }
     if op != OP_CANCEL_TOKEN { return .Fallback }
     match flags {
         1u32 => match cancel_dispose_unlocked(a.rcx) {

@@ -82,6 +82,10 @@ priv struct CrtOpenFile {
     append: bool
     refcount: u32
     mode: i32 = win32_crt.CRT_O_BINARY
+    raw_mode: i32 = win32_crt.CRT_O_BINARY
+    is_char_dev: bool = false
+    is_pipe: bool = false
+    text_eof: bool = false
 }
 
 @derive(Copy, Eq, Show)
@@ -89,6 +93,8 @@ priv struct CrtStream {
     fd: i32
     eof: bool
     err: bool
+    dir: u8 = 0u8
+    unbuffered: bool = false
 }
 
 priv struct CrtFileTable {
@@ -98,7 +104,12 @@ priv struct CrtFileTable {
     streams: Map<u64, CrtStream>
     unget_bufs: Map<u64, Vec<u8>>
     unget_w_bufs: Map<u64, Vec<u16>>
+    read_bufs: Map<u64, (Vec<u8>, u64)> = Map.new()
     tmp_streams: Map<u64, str>
+    delete_on_close_streams: Map<u64, str> = Map.new()
+    open_paths: Map<u64, str> = Map.new()
+    pending_ioinfo: Vec<(i32, i64, u8, i32)> = Vec.new()
+    cached_locale: Map<u64, (u32, u8)> = Map.new()
     tmp_seq: u64
     free_iobs: Vec<u64>
     iob_slabs: Vec<(u64, u64)>
@@ -170,6 +181,156 @@ priv fn crt_stream_clear_unget(mut tbl: CrtFileTable, fp: u64) {
     let _ = tbl.unget_w_bufs.remove(fp)
 }
 
+priv fn crt_stream_clear_rbuf(mut tbl: CrtFileTable, fp: u64) {
+    let _ = tbl.read_bufs.remove(fp)
+}
+
+priv fn crt_stream_rbuf_len(tbl: CrtFileTable, fp: u64) -> u64 {
+    match tbl.read_bufs.get_view(fp) {
+        .Some(pair) => if pair.0.len() > pair.1 { pair.0.len() - pair.1 } else { 0u64 }
+        .None => 0u64
+    }
+}
+
+priv fn crt_stream_pop_rbuf(mut tbl: CrtFileTable, fp: u64) -> Option<u8> {
+    let .Some((buf, pos)) = tbl.read_bufs.remove(fp) else { return .None }
+    if pos >= buf.len() { return .None }
+    let b = buf[pos]
+    if pos + 1u64 < buf.len() {
+        tbl.read_bufs.insert(fp, (move buf, pos + 1u64))
+    }
+    .Some(b)
+}
+
+priv fn crt_sync_file_flags(fp: u64, st: CrtStream) needs { port_guest_mem.GuestMemSys } {
+    let cur = port_guest_mem.GuestMemSys.rd_u32(fp + win32_crt.IOB_OFF_FLAG)
+    let next = cur & (std.u32.MAX ^ 0x30u32)
+    if st.eof { next = next | 0x10u32 }
+    if st.err { next = next | 0x20u32 }
+    port_guest_mem.GuestMemSys.wr_u32(fp + win32_crt.IOB_OFF_FLAG, next)
+}
+
+priv fn crt_is_nul_path(path: str) -> bool {
+    let lc = port_manifest.to_ascii_lower(path.trim())
+    lc == "nul" || lc == "\\\\.\\nul" || lc == "\\??\\nul" || lc == "//./nul"
+}
+
+priv fn crt_is_drive_only_path(path: str) -> bool {
+    if path.len() != 2u64 || path.byte(1u64) != ':' { return false }
+    let b = path.byte(0u64)
+    (b >= 'a' && b <= 'z') || (b >= 'A' && b <= 'Z')
+}
+
+priv fn crt_strip_trailing_sep(s: str) -> str {
+    let n = s.len()
+    while n > 1u64 {
+        let last = s.byte(n - 1u64)
+        if last != '\\' && last != '/' { break }
+        if n == 3u64 && s.byte(1u64) == ':' { break }
+        n -= 1u64
+    }
+    if n == s.len() { s } else { s[0u64..n].clone() }
+}
+
+priv fn crt_norm_path_locked(
+    h: RunnerHandle,
+    scratch: u64,
+    path: str,
+) -> str needs { RunnerHostServices, RunnerBaseLayers } {
+    if path.is_empty() || crt_is_nul_path(path) { return "" }
+    if !stage_wstr(scratch + CRT_SCRATCH_P1, path) { return port_manifest.to_ascii_lower(crt_strip_trailing_sep(path)) }
+    let .Some(nt) = std.sync.Shared.with(h.inner) { ri_h => take_slot_mt(h, SLOT_NT, ri_h.nt) } else {
+        return port_manifest.to_ascii_lower(crt_strip_trailing_sep(path))
+    }
+    let max_u = (CRT_SCRATCH_PATH_CAP / 2u64).to_u32()
+    let n = win32_kernel32.get_full_path_name_w(nt, scratch + CRT_SCRATCH_P1, max_u, scratch + CRT_SCRATCH_P2, 0u64)
+    put_slot_with(h, SLOT_NT, move nt) { ri_h, sg_h => put_slot_staged(ri_h.nt, sg_h) }
+    if n == 0u32 || n >= max_u {
+        return port_manifest.to_ascii_lower(crt_strip_trailing_sep(path))
+    }
+    let full = w1_utf16_to_str_lossy(w1_read_utf16z(scratch + CRT_SCRATCH_P2, n.to_u64()).view_of())
+    port_manifest.to_ascii_lower(crt_strip_trailing_sep(full))
+}
+
+priv fn crt_path_is_open_locked(tbl: CrtFileTable, norm: str) -> bool {
+    if norm.is_empty() { return false }
+    for oid in tbl.open_paths.keys_view() {
+        if tbl.open_paths.get_view(oid) is .Some(p) && p == norm {
+            return true
+        }
+    }
+    false
+}
+
+priv fn is_crt_char_handle(h: RunnerHandle, kh: u64) -> bool {
+    if kh == 0u64 || kh == W32_INVALID_HANDLE { return false }
+    with_crt_files(h) { tbl =>
+        for oid in tbl.opens.keys_view() {
+            if tbl.opens.get_view(oid) is .Some(of) && of.k32_handle == kh && of.is_char_dev {
+                return true
+            }
+        }
+        false
+    }
+}
+
+priv fn crt_ioinfo_flags(mode: i32) -> u8 {
+    if mode == win32_crt.CRT_O_BINARY { 0x01u8 } else { 0x81u8 }
+}
+
+priv fn crt_probe_write_span(addr: u64, len: u64) -> bool needs { port_guest_mem.GuestMemSys } {
+    win32_rt_base.direct_probe_span(addr, len, true)
+}
+
+priv fn crt_check_delete_or_rename(
+    h: RunnerHandle,
+    path: str,
+    check_ro: bool,
+) -> Result<(), (i32, u32)> needs { RunnerHostServices, RunnerBaseLayers } {
+    with_crt_files(h) { mut tbl =>
+        let scratch = ensure_crt_scratch(mut tbl)
+        if scratch == 0u64 { return .Ok(()) }
+        let norm = crt_norm_path_locked(h, scratch, path)
+        if crt_path_is_open_locked(tbl, norm) {
+            return .Err((win32_crt.EACCES, 32u32))
+        }
+        if check_ro && stage_wstr(scratch + CRT_SCRATCH_P1, path) {
+            if std.sync.Shared.with(h.inner, { ri_h => take_slot_mt(h, SLOT_NT, ri_h.nt) }) is .Some(nt) {
+                let attrs = win32_kernel32.get_file_attributes_w(nt, scratch + CRT_SCRATCH_P1)
+                put_slot_with(h, SLOT_NT, move nt) { ri_h, sg_h => put_slot_staged(ri_h.nt, sg_h) }
+                if attrs != W32_INVALID_ATTRS && (attrs & W32_ATTR_READONLY) != 0u32 && (attrs & W32_ATTR_DIRECTORY) == 0u32 {
+                    return .Err((win32_crt.EACCES, 5u32))
+                }
+            }
+        }
+        .Ok(())
+    }
+}
+
+priv fn crt_check_rmdir(
+    h: RunnerHandle,
+    path: str,
+) -> Result<(), (i32, u32)> needs { RunnerHostServices, RunnerBaseLayers } {
+    if path.is_empty() { return .Err((win32_crt.ENOENT, 2u32)) }
+    with_crt_files(h) { mut tbl =>
+        let scratch = ensure_crt_scratch(mut tbl)
+        if scratch == 0u64 { return .Ok(()) }
+        let norm = crt_norm_path_locked(h, scratch, path)
+        let .Some(nt) = std.sync.Shared.with(h.inner) { ri_h => take_slot_mt(h, SLOT_NT, ri_h.nt) } else { return .Ok(()) }
+        let max_u = (CRT_SCRATCH_PATH_CAP / 2u64).to_u32()
+        let n = win32_kernel32.get_current_directory_w(nt, max_u, scratch + CRT_SCRATCH_P2)
+        put_slot_with(h, SLOT_NT, move nt) { ri_h, sg_h => put_slot_staged(ri_h.nt, sg_h) }
+        if n > 0u32 && n < max_u {
+            let cwd = w1_utf16_to_str_lossy(w1_read_utf16z(scratch + CRT_SCRATCH_P2, n.to_u64()).view_of())
+            let cwd_norm = port_manifest.to_ascii_lower(crt_strip_trailing_sep(cwd))
+            if !norm.is_empty() && norm == cwd_norm {
+                return .Err((CRT_ENOTEMPTY, 145u32))
+            }
+        }
+        .Ok(())
+    }
+}
+
 /// Unmap all lazily allocated `_iobuf` slabs and scratch pages during runner teardown.
 /// Open `kernel32` file handles are released by `NtdllState.destroy()` immediately after.
 priv fn destroy_crt_files(h: RunnerHandle) needs { port_guest_mem.GuestMemSys } {
@@ -188,7 +349,12 @@ priv fn destroy_crt_files(h: RunnerHandle) needs { port_guest_mem.GuestMemSys } 
         tbl.streams = Map.new()
         tbl.unget_bufs = Map.new()
         tbl.unget_w_bufs = Map.new()
+        tbl.read_bufs = Map.new()
         tbl.tmp_streams = Map.new()
+        tbl.delete_on_close_streams = Map.new()
+        tbl.open_paths = Map.new()
+        tbl.pending_ioinfo = Vec.new()
+        tbl.cached_locale = Map.new()
         tbl.fds = Map.new()
         tbl.opens = Map.new()
     }
@@ -268,7 +434,7 @@ priv fn set_runner_errno_dos(h: RunnerHandle, code: i32, dos: u32) needs { port_
     }
 }
 
-priv fn crt_fd_setmode(h: RunnerHandle, fd: i32, mode: i32) -> Result<i32, i32> {
+priv fn crt_fd_setmode(h: RunnerHandle, fd: i32, mode: i32) -> Result<i32, i32> needs { port_guest_mem.GuestMemSys } {
     let ok_mode = mode == win32_crt.CRT_O_TEXT
         || mode == win32_crt.CRT_O_BINARY
         || mode == win32_crt.CRT_O_WTEXT
@@ -281,21 +447,27 @@ priv fn crt_fd_setmode(h: RunnerHandle, fd: i32, mode: i32) -> Result<i32, i32> 
     } else {
         mode
     }
-    with_crt_files(h) { mut tbl =>
+    let (res, pub_kh): (Result<i32, i32>, Option<u64>) = with_crt_files(h) { mut tbl =>
         if fd <= 2i32 {
             let idx = fd.to_u64()
             let prev = tbl.std_modes[idx]
             tbl.std_modes[idx] = stored
-            return .Ok(prev)
+            return (.Ok(prev), .None)
         }
-        let .Some(oid) = tbl.fds.lookup(fd) else { return .Err(win32_crt.EBADF) }
-        let .Some(of) = tbl.opens.lookup(oid) else { return .Err(win32_crt.EBADF) }
+        let .Some(oid) = tbl.fds.lookup(fd) else { return (.Err(win32_crt.EBADF), .None) }
+        let .Some(of) = tbl.opens.lookup(oid) else { return (.Err(win32_crt.EBADF), .None) }
         let prev = of.mode
         let nof = of
         nof.mode = stored
+        nof.raw_mode = mode
+        if stored == win32_crt.CRT_O_BINARY { nof.text_eof = false }
         tbl.opens.insert(oid, nof)
-        .Ok(prev)
+        (.Ok(prev), .Some(of.k32_handle))
     }
+    if pub_kh is .Some(kh) {
+        w1_publish_ioinfo_fd(h, fd, kh.cast_signed(), crt_ioinfo_flags(stored), mode)
+    }
+    res
 }
 
 priv fn set_runner_errno(h: RunnerHandle, code: i32) needs { port_guest_mem.GuestMemSys } {
@@ -346,6 +518,18 @@ priv fn is_managed_stream(h: RunnerHandle, stream_va: u64) -> bool {
     with_crt_files(h) { mut tbl =>
         tbl.streams.contains(stream_va)
     }
+}
+
+priv fn parse_fopen_mode_flags(mode: str) -> (bool, bool) {
+    let is_bin = false
+    let is_del = false
+    for i in 0u64..mode.len() {
+        let b = mode.byte(i)
+        if b == ',' { break }
+        if b == 'b' { is_bin = true }
+        if b == 'D' { is_del = true }
+    }
+    (is_bin, is_del)
 }
 
 priv fn parse_fopen_mode(mode: str) -> Option<(bool, bool, bool, u32)> {
@@ -403,53 +587,85 @@ priv fn filetime_to_unix(lo: u32, hi: u32) -> i64 {
     if secs < epoch { 0i64 } else { (secs - epoch).cast_signed() }
 }
 
-priv fn write_crt_stat(
-    out_va: u64,
-    layout: StatLayout,
-    attrs: u32,
-    size: u64,
-    atime: i64,
-    mtime: i64,
-    ctime: i64,
-    nlinks: u16,
-) needs { port_guest_mem.GuestMemSys } {
-    let total_sz: u64 = match layout {
+priv fn stat_layout_bytes(layout: StatLayout) -> u64 {
+    match layout {
         .Stat64 => 56u64
         .Stat64i32 | .Stat32i64 => 48u64
     }
-    let _ = (try port_guest_mem.zero(out_va, total_sz)).is_ok()
+}
+
+priv fn crt_buf_wr_u16(mut b: Vec<u8>, off: u64, v: u16) {
+    b[off] = (v & 0xFFu16).to_u8()
+    b[off + 1u64] = ((v >> 8u16) & 0xFFu16).to_u8()
+}
+
+priv fn crt_buf_wr_u32(mut b: Vec<u8>, off: u64, v: u32) {
+    for i in 0u64..4u64 { b[off + i] = ((v >> (i * 8u64).to_u32()) & 0xFFu32).to_u8() }
+}
+
+priv fn crt_buf_wr_u64(mut b: Vec<u8>, off: u64, v: u64) {
+    for i in 0u64..8u64 { b[off + i] = ((v >> (i * 8u64)) & 0xFFu64).to_u8() }
+}
+
+priv fn write_crt_stat_full(
+    h: RunnerHandle,
+    out_va: u64,
+    layout: StatLayout,
+    attrs: u32,
+    size_in: u64,
+    atime_in: i64,
+    mtime_in: i64,
+    ctime_in: i64,
+    nlinks: u16,
+    rdev: u32,
+    is_char: bool,
+    is_pipe: bool,
+) -> bool needs { port_guest_mem.GuestMemSys } {
+    let total_sz = stat_layout_bytes(layout)
+    let buf = Vec.zeroed_u8(total_sz)
     let is_dir = (attrs & W32_ATTR_DIRECTORY) != 0u32
     let is_ro = (attrs & W32_ATTR_READONLY) != 0u32
-    let mode: u16 = if is_dir {
-        0o040777u16
+    let size = if is_dir || is_char || is_pipe { 0u64 } else { size_in }
+    let atime = if is_char || is_pipe { 0i64 } else { atime_in }
+    let mtime = if is_char || is_pipe { 0i64 } else { mtime_in }
+    let ctime = if is_char || is_pipe { 0i64 } else { ctime_in }
+    let mode: u16 = if is_char {
+        0x2000u16
+    } else if is_pipe {
+        0x1000u16
+    } else if is_dir {
+        if is_ro { 0o040555u16 } else { 0o040777u16 }
     } else if is_ro {
         0o100444u16
     } else {
         0o100666u16
     }
     let links: u16 = if nlinks == 0u16 { 1u16 } else { nlinks }
-    port_guest_mem.GuestMemSys.wr_u16(out_va + 6u64, mode)
-    port_guest_mem.GuestMemSys.wr_u16(out_va + 8u64, links)
+    crt_buf_wr_u32(mut buf, 0u64, rdev)
+    crt_buf_wr_u16(mut buf, 6u64, mode)
+    crt_buf_wr_u16(mut buf, 8u64, links)
+    crt_buf_wr_u32(mut buf, 16u64, rdev)
     match layout {
         .Stat64 => {
-            port_guest_mem.GuestMemSys.wr_u64(out_va + 24u64, size)
-            port_guest_mem.GuestMemSys.wr_u64(out_va + 32u64, atime.cast_unsigned())
-            port_guest_mem.GuestMemSys.wr_u64(out_va + 40u64, mtime.cast_unsigned())
-            port_guest_mem.GuestMemSys.wr_u64(out_va + 48u64, ctime.cast_unsigned())
+            crt_buf_wr_u64(mut buf, 24u64, size)
+            crt_buf_wr_u64(mut buf, 32u64, atime.cast_unsigned())
+            crt_buf_wr_u64(mut buf, 40u64, mtime.cast_unsigned())
+            crt_buf_wr_u64(mut buf, 48u64, ctime.cast_unsigned())
         }
         .Stat64i32 => {
-            port_guest_mem.GuestMemSys.wr_u32(out_va + 20u64, (size & 0xFFFF_FFFFu64).to_u32())
-            port_guest_mem.GuestMemSys.wr_u64(out_va + 24u64, atime.cast_unsigned())
-            port_guest_mem.GuestMemSys.wr_u64(out_va + 32u64, mtime.cast_unsigned())
-            port_guest_mem.GuestMemSys.wr_u64(out_va + 40u64, ctime.cast_unsigned())
+            crt_buf_wr_u32(mut buf, 20u64, (size & 0xFFFF_FFFFu64).to_u32())
+            crt_buf_wr_u64(mut buf, 24u64, atime.cast_unsigned())
+            crt_buf_wr_u64(mut buf, 32u64, mtime.cast_unsigned())
+            crt_buf_wr_u64(mut buf, 40u64, ctime.cast_unsigned())
         }
         .Stat32i64 => {
-            port_guest_mem.GuestMemSys.wr_u64(out_va + 24u64, size)
-            port_guest_mem.GuestMemSys.wr_u32(out_va + 32u64, (atime.cast_unsigned() & 0xFFFF_FFFFu64).to_u32())
-            port_guest_mem.GuestMemSys.wr_u32(out_va + 36u64, (mtime.cast_unsigned() & 0xFFFF_FFFFu64).to_u32())
-            port_guest_mem.GuestMemSys.wr_u32(out_va + 40u64, (ctime.cast_unsigned() & 0xFFFF_FFFFu64).to_u32())
+            crt_buf_wr_u64(mut buf, 24u64, size)
+            crt_buf_wr_u32(mut buf, 32u64, (atime.cast_unsigned() & 0xFFFF_FFFFu64).to_u32())
+            crt_buf_wr_u32(mut buf, 36u64, (mtime.cast_unsigned() & 0xFFFF_FFFFu64).to_u32())
+            crt_buf_wr_u32(mut buf, 40u64, (ctime.cast_unsigned() & 0xFFFF_FFFFu64).to_u32())
         }
     }
+    runner_subpage_write(h, out_va, buf.view_of())
 }
 
 priv fn open_fd_internal(
@@ -460,20 +676,54 @@ priv fn open_fd_internal(
     append: bool,
     disp: u32,
 ) -> (i32, i32) needs { RunnerHostServices, RunnerBaseLayers } {
+    open_fd_with_mode(h, path, readable, writable, append, disp, win32_crt.CRT_O_BINARY)
+}
+
+priv fn open_fd_with_mode(
+    h: RunnerHandle,
+    path: str,
+    readable: bool,
+    writable: bool,
+    append: bool,
+    disp: u32,
+    raw_mode: i32,
+) -> (i32, i32) needs { RunnerHostServices, RunnerBaseLayers } {
+    let is_nul = crt_is_nul_path(path)
+    let stored_mode = if raw_mode == win32_crt.CRT_O_U16TEXT || raw_mode == win32_crt.CRT_O_U8TEXT {
+        win32_crt.CRT_O_WTEXT
+    } else if raw_mode == win32_crt.CRT_O_TEXT || raw_mode == win32_crt.CRT_O_WTEXT {
+        raw_mode
+    } else {
+        win32_crt.CRT_O_BINARY
+    }
     let access: u32 = (if readable { W32_GENERIC_READ } else { 0u32 })
         | (if writable { W32_GENERIC_WRITE } else { 0u32 })
-    with_crt_files(h) { mut tbl =>
+    let (fd, err, pub_kh): (i32, i32, u64) = with_crt_files(h) { mut tbl =>
+        if is_nul {
+            let fd = alloc_free_fd(tbl)
+            if fd < 0i32 { return (-1i32, win32_crt.ENOMEM, 0u64) }
+            let oid = tbl.next_open_id
+            tbl.next_open_id += 1u64
+            let kh = 0x3A00_0000_0000_0000u64 | oid
+            tbl.opens.insert(oid, CrtOpenFile {
+                k32_handle: kh, readable, writable, append, refcount: 1u32,
+                mode: stored_mode, raw_mode, is_char_dev: true, is_pipe: false, text_eof: false,
+            })
+            tbl.fds.insert(fd, oid)
+            return (fd, 0i32, kh)
+        }
         let scratch = ensure_crt_scratch(mut tbl)
         if scratch == 0u64 {
-            return (-1i32, win32_crt.ENOMEM)
+            return (-1i32, win32_crt.ENOMEM, 0u64)
         }
+        let norm = crt_norm_path_locked(h, scratch, path)
         if !stage_wstr(scratch + CRT_SCRATCH_P1, path) {
-            return (-1i32, win32_crt.EINVAL)
+            return (-1i32, win32_crt.EINVAL, 0u64)
         }
-        let .Some(k32) = std.sync.Shared.with(h.inner) { ri_h => take_slot_mt(h, SLOT_K32, ri_h.k32) } else { return (-1i32, win32_crt.EIO) }
+        let .Some(k32) = std.sync.Shared.with(h.inner) { ri_h => take_slot_mt(h, SLOT_K32, ri_h.k32) } else { return (-1i32, win32_crt.EIO, 0u64) }
         let .Some(nt) = std.sync.Shared.with(h.inner) { ri_h => take_slot_mt(h, SLOT_NT, ri_h.nt) } else {
             put_slot_with(h, SLOT_K32, move k32) { ri_h, sg_h => put_slot_staged(ri_h.k32, sg_h) }
-            return (-1i32, win32_crt.EIO)
+            return (-1i32, win32_crt.EIO, 0u64)
         }
         let kh = win32_kernel32.create_file_w(
             mut k32,
@@ -493,7 +743,7 @@ priv fn open_fd_internal(
         put_slot_with(h, SLOT_NT, move nt) { ri_h, sg_h => put_slot_staged(ri_h.nt, sg_h) }
         put_slot_with(h, SLOT_K32, move k32) { ri_h, sg_h => put_slot_staged(ri_h.k32, sg_h) }
         if kh == W32_INVALID_HANDLE {
-            return (-1i32, err)
+            return (-1i32, err, 0u64)
         }
         let fd = alloc_free_fd(tbl)
         if fd < 0i32 {
@@ -501,14 +751,24 @@ priv fn open_fd_internal(
                 let _ = win32_kernel32.close_handle(mut nt2, kh)
                 put_slot_with(h, SLOT_NT, move nt2) { ri_h, sg_h => put_slot_staged(ri_h.nt, sg_h) }
             }
-            return (-1i32, win32_crt.ENOMEM)
+            return (-1i32, win32_crt.ENOMEM, 0u64)
         }
         let oid = tbl.next_open_id
         tbl.next_open_id += 1u64
-        tbl.opens.insert(oid, CrtOpenFile { k32_handle: kh, readable, writable, append, refcount: 1u32 })
+        tbl.opens.insert(oid, CrtOpenFile {
+            k32_handle: kh, readable, writable, append, refcount: 1u32,
+            mode: stored_mode, raw_mode, is_char_dev: false, is_pipe: false, text_eof: false,
+        })
+        if !norm.is_empty() {
+            tbl.open_paths.insert(oid, norm)
+        }
         tbl.fds.insert(fd, oid)
-        (fd, 0i32)
+        (fd, 0i32, kh)
     }
+    if fd >= 0i32 {
+        w1_publish_ioinfo_fd(h, fd, pub_kh.cast_signed(), crt_ioinfo_flags(stored_mode), raw_mode)
+    }
+    (fd, err)
 }
 
 priv fn wrap_fd_as_stream(h: RunnerHandle, fd: i32) -> u64 needs { port_guest_mem.GuestMemSys } {
@@ -540,11 +800,25 @@ priv fn close_fd_locked(
     let .Some(of) = tbl.opens.remove(oid) else {
         return (-1i32, win32_crt.EBADF)
     }
+    if fd < 2048i32 && tbl.pending_ioinfo.len() < 4096u64 {
+        tbl.pending_ioinfo.push((fd, -1i64, 0u8, 0i32))
+    }
     if of.refcount > 1u32 {
         let next = of
         next.refcount -= 1u32
         tbl.opens.insert(oid, next)
         return (0i32, 0i32)
+    }
+    let _ = tbl.open_paths.remove(oid)
+    if of.is_char_dev {
+        return (0i32, 0i32)
+    }
+    if of.is_pipe {
+        let .Some(k32) = std.sync.Shared.with(h.inner) { ri_h => take_slot_mt(h, SLOT_K32, ri_h.k32) } else { return (-1i32, win32_crt.EIO) }
+        let ok = win32_kernel32.close_k32_handle(mut k32, of.k32_handle)
+        let err = if ok == 0u32 { last_win32_errno() } else { 0i32 }
+        put_slot_with(h, SLOT_K32, move k32) { ri_h, sg_h => put_slot_staged(ri_h.k32, sg_h) }
+        return if ok == 0u32 { (-1i32, err) } else { (0i32, 0i32) }
     }
     let .Some(nt) = std.sync.Shared.with(h.inner) { ri_h => take_slot_mt(h, SLOT_NT, ri_h.nt) } else { return (-1i32, win32_crt.EIO) }
     let ok = win32_kernel32.close_handle(mut nt, of.k32_handle)
@@ -566,8 +840,10 @@ priv fn fd_read_locked(
     let .Some(oid) = tbl.fds.lookup(fd) else { return (-1i64, win32_crt.EBADF) }
     let .Some(of) = tbl.opens.lookup(oid) else { return (-1i64, win32_crt.EBADF) }
     if !of.readable { return (-1i64, win32_crt.EBADF) }
+    if of.is_char_dev || of.text_eof { return (0i64, 0i32) }
     let scratch = ensure_crt_scratch(mut tbl)
     if scratch == 0u64 { return (-1i64, win32_crt.ENOMEM) }
+    let is_text = of.mode == win32_crt.CRT_O_TEXT
     let .Some(k32) = std.sync.Shared.with(h.inner) { ri_h => take_slot_mt(h, SLOT_K32, ri_h.k32) } else { return (-1i64, win32_crt.EIO) }
     let .Some(nt) = std.sync.Shared.with(h.inner) { ri_h => take_slot_mt(h, SLOT_NT, ri_h.nt) } else {
         put_slot_with(h, SLOT_K32, move k32) { ri_h, sg_h => put_slot_staged(ri_h.k32, sg_h) }
@@ -575,22 +851,82 @@ priv fn fd_read_locked(
     }
     let total: u64 = 0u64
     let err: i32 = 0i32
-    while total < count {
-        let chunk = std.num.min(CRT_MAX_IO_CHUNK, count - total)
-        port_guest_mem.GuestMemSys.wr_u32(scratch + CRT_SCRATCH_OUT, 0u32)
-        let ok = win32_kernel32.read_file(
-            mut k32, mut nt, of.k32_handle, buf_va + total, chunk.to_u32(), scratch + CRT_SCRATCH_OUT, 0u64,
-        )
-        if ok == 0u32 {
-            err = last_win32_errno()
-            break
+    let hit_ctrlz = false
+    if is_text {
+        let raw_cap: u64 = 0x1000u64
+        let raw_va = scratch + CRT_SCRATCH_P2
+        while total < count && !hit_ctrlz {
+            let chunk = std.num.min(raw_cap, count - total)
+            port_guest_mem.GuestMemSys.wr_u32(scratch + CRT_SCRATCH_OUT, 0u32)
+            let ok = win32_kernel32.read_file(
+                mut k32, mut nt, of.k32_handle, raw_va, chunk.to_u32(), scratch + CRT_SCRATCH_OUT, 0u64,
+            )
+            if ok == 0u32 {
+                let raw_e = win32_rt_base.tls_get_last_error()
+                if raw_e != 109u32 { err = win32_err_to_errno(raw_e) }
+                break
+            }
+            let got = port_guest_mem.GuestMemSys.rd_u32(scratch + CRT_SCRATCH_OUT).to_u64()
+            if got == 0u64 { break }
+            let i: u64 = 0u64
+            while i < got && total < count {
+                let b = port_guest_mem.GuestMemSys.rd_u8(raw_va + i)
+                if b == 0x1Au8 {
+                    hit_ctrlz = true
+                    break
+                }
+                if b == 13u8 && i + 1u64 < got && port_guest_mem.GuestMemSys.rd_u8(raw_va + i + 1u64) == 10u8 {
+                    port_guest_mem.GuestMemSys.wr_u8(buf_va + total, 10u8)
+                    total += 1u64
+                    i += 2u64
+                    continue
+                }
+                if b == 13u8 && i + 1u64 == got && !of.is_pipe {
+                    port_guest_mem.GuestMemSys.wr_u32(scratch + CRT_SCRATCH_OUT, 0u32)
+                    let ok2 = win32_kernel32.read_file(
+                        mut k32, mut nt, of.k32_handle, raw_va + got, 1u32, scratch + CRT_SCRATCH_OUT, 0u64,
+                    )
+                    if ok2 != 0u32 && port_guest_mem.GuestMemSys.rd_u32(scratch + CRT_SCRATCH_OUT) == 1u32 {
+                        let nb = port_guest_mem.GuestMemSys.rd_u8(raw_va + got)
+                        if nb == 10u8 {
+                            port_guest_mem.GuestMemSys.wr_u8(buf_va + total, 10u8)
+                            total += 1u64
+                            i += 1u64
+                            continue
+                        }
+                        let _ = win32_kernel32.set_file_pointer_ex(mut k32, mut nt, of.k32_handle, -1i64, scratch + CRT_SCRATCH_OUT, W32_FILE_CURRENT)
+                    }
+                }
+                port_guest_mem.GuestMemSys.wr_u8(buf_va + total, b)
+                total += 1u64
+                i += 1u64
+            }
+            if of.is_pipe || got < chunk { break }
         }
-        let got = port_guest_mem.GuestMemSys.rd_u32(scratch + CRT_SCRATCH_OUT).to_u64()
-        total += got
-        if got < chunk { break }
+    } else {
+        while total < count {
+            let chunk = std.num.min(CRT_MAX_IO_CHUNK, count - total)
+            port_guest_mem.GuestMemSys.wr_u32(scratch + CRT_SCRATCH_OUT, 0u32)
+            let ok = win32_kernel32.read_file(
+                mut k32, mut nt, of.k32_handle, buf_va + total, chunk.to_u32(), scratch + CRT_SCRATCH_OUT, 0u64,
+            )
+            if ok == 0u32 {
+                let raw_e = win32_rt_base.tls_get_last_error()
+                if raw_e != 109u32 { err = win32_err_to_errno(raw_e) }
+                break
+            }
+            let got = port_guest_mem.GuestMemSys.rd_u32(scratch + CRT_SCRATCH_OUT).to_u64()
+            total += got
+            if of.is_pipe || got < chunk { break }
+        }
     }
     put_slot_with(h, SLOT_NT, move nt) { ri_h, sg_h => put_slot_staged(ri_h.nt, sg_h) }
     put_slot_with(h, SLOT_K32, move k32) { ri_h, sg_h => put_slot_staged(ri_h.k32, sg_h) }
+    if hit_ctrlz {
+        let nof = of
+        nof.text_eof = true
+        tbl.opens.insert(oid, nof)
+    }
     if err != 0i32 && total == 0u64 { (-1i64, err) } else { (total.cast_signed(), 0i32) }
 }
 
@@ -621,6 +957,7 @@ priv fn fd_write_locked(
     let .Some(oid) = tbl.fds.lookup(fd) else { return (-1i64, win32_crt.EBADF) }
     let .Some(of) = tbl.opens.lookup(oid) else { return (-1i64, win32_crt.EBADF) }
     if !of.writable { return (-1i64, win32_crt.EBADF) }
+    if of.is_char_dev { return (count.cast_signed(), 0i32) }
     let scratch = ensure_crt_scratch(mut tbl)
     if scratch == 0u64 { return (-1i64, win32_crt.ENOMEM) }
     let .Some(k32) = std.sync.Shared.with(h.inner) { ri_h => take_slot_mt(h, SLOT_K32, ri_h.k32) } else { return (-1i64, win32_crt.EIO) }
@@ -677,6 +1014,11 @@ priv fn fd_seek_locked(
     if ok == 0u32 {
         (-1i64, err)
     } else {
+        if of.text_eof {
+            let nof = of
+            nof.text_eof = false
+            tbl.opens.insert(oid, nof)
+        }
         (port_guest_mem.GuestMemSys.rd_u64(scratch + CRT_SCRATCH_OUT).cast_signed(), 0i32)
     }
 }
@@ -700,11 +1042,7 @@ priv fn fd_size_locked(
     let err = if ok == 0u32 { last_win32_errno() } else { 0i32 }
     put_slot_with(h, SLOT_NT, move nt) { ri_h, sg_h => put_slot_staged(ri_h.nt, sg_h) }
     put_slot_with(h, SLOT_K32, move k32) { ri_h, sg_h => put_slot_staged(ri_h.k32, sg_h) }
-    if ok == 0u32 {
-        (-1i64, err)
-    } else {
-        (port_guest_mem.GuestMemSys.rd_u64(scratch + CRT_SCRATCH_OUT).cast_signed(), 0i32)
-    }
+    if ok == 0u32 { (-1i64, err) } else { (port_guest_mem.GuestMemSys.rd_u64(scratch + CRT_SCRATCH_OUT).cast_signed(), 0i32) }
 }
 
 priv fn stream_write_host_bytes(
@@ -715,6 +1053,7 @@ priv fn stream_write_host_bytes(
     if data.is_empty() { return (true, 0i32) }
     with_crt_files(h) { mut tbl =>
         let .Some(st) = tbl.streams.lookup(stream_va) else { return (false, win32_crt.EBADF) }
+        crt_stream_clear_rbuf(mut tbl, stream_va)
         let scratch = ensure_crt_scratch(mut tbl)
         if scratch == 0u64 { return (false, win32_crt.ENOMEM) }
         let stage = scratch + CRT_SCRATCH_P1
@@ -729,13 +1068,151 @@ priv fn stream_write_host_bytes(
             if n < 0i64 || n.cast_unsigned() != chunk {
                 let ns = st
                 ns.err = true
+                ns.dir = 2u8
                 tbl.streams.insert(stream_va, ns)
+                crt_sync_file_flags(stream_va, ns)
                 return (false, if err != 0i32 { err } else { win32_crt.EIO })
             }
             off += chunk
         }
+        let ns = st
+        ns.dir = 2u8
+        tbl.streams.insert(stream_va, ns)
         (true, 0i32)
     }
+}
+
+priv fn crt_stream_write_wc(
+    h: RunnerHandle,
+    fp: u64,
+    wc: u16,
+) -> (bool, i32) needs { RunnerHostServices, RunnerBaseLayers } {
+    let wide_mode = with_crt_files(h) { tbl =>
+        let .Some(st) = tbl.streams.lookup(fp) else { return false }
+        let .Some(oid) = tbl.fds.lookup(st.fd) else { return false }
+        let .Some(of) = tbl.opens.lookup(oid) else { return false }
+        of.mode == win32_crt.CRT_O_BINARY || of.mode == win32_crt.CRT_O_WTEXT
+    }
+    if wide_mode {
+        let two: [u8; 2] = [(wc & 0xFFu16).to_u8(), ((wc >> 8u16) & 0xFFu16).to_u8()]
+        return stream_write_host_bytes(h, fp, two)
+    }
+    let one: [u8; 1] = [(wc & 0xFFu16).to_u8()]
+    stream_write_host_bytes(h, fp, one)
+}
+
+priv fn crt_stream_read_byte_buffered(
+    h: RunnerHandle,
+    mut tbl: CrtFileTable,
+    fp: u64,
+    st: CrtStream,
+) -> (i32, bool, bool) needs { RunnerHostServices, RunnerBaseLayers } {
+    if crt_stream_pop_unget(mut tbl, fp) is .Some(b) {
+        return (b.to_i32(), false, false)
+    }
+    if crt_stream_pop_rbuf(mut tbl, fp) is .Some(b) {
+        return (b.to_i32(), false, false)
+    }
+    let scratch = ensure_crt_scratch(mut tbl)
+    if scratch == 0u64 { return (-1i32, false, true) }
+    if !st.unbuffered {
+        let stage = scratch + CRT_SCRATCH_P1
+        let (n, _) = fd_read_locked(h, mut tbl, st.fd, stage, 512u64)
+        if n > 0i64 {
+            let nu = n.cast_unsigned()
+            let first = port_guest_mem.GuestMemSys.rd_u8(stage)
+            if nu > 1u64 {
+                let buf = Vec.zeroed_u8(nu - 1u64)
+                let _ = (try port_guest_mem.read_into(stage + 1u64, mut buf.view_of_mut())).is_ok()
+                tbl.read_bufs.insert(fp, (move buf, 0u64))
+            }
+            return (first.to_i32(), false, false)
+        }
+        return if n == 0i64 { (-1i32, true, false) } else { (-1i32, false, true) }
+    }
+    let (n, _) = fd_read_locked(h, mut tbl, st.fd, scratch + CRT_SCRATCH_BYTE, 1u64)
+    if n == 1i64 {
+        return (port_guest_mem.GuestMemSys.rd_u8(scratch + CRT_SCRATCH_BYTE).to_i32(), false, false)
+    }
+    if n == 0i64 { (-1i32, true, false) } else { (-1i32, false, true) }
+}
+
+priv fn w1_crt_fflush_stream(
+    h: RunnerHandle,
+    fp: u64,
+    discard_input: bool,
+) -> i32 needs { RunnerHostServices, RunnerBaseLayers } {
+    if fp == 0u64 {
+        let _ = win32_crt.CrtStdio.flush(win32_crt.STREAM_STDOUT)
+        let _ = win32_crt.CrtStdio.flush(win32_crt.STREAM_STDERR)
+        if discard_input {
+            with_crt_files(h) { mut tbl =>
+                let keys = tbl.streams.keys()
+                for sfp in keys {
+                    crt_stream_clear_unget(mut tbl, sfp)
+                    crt_stream_clear_rbuf(mut tbl, sfp)
+                    if tbl.streams.lookup(sfp) is .Some(st) {
+                        let ns = st
+                        ns.dir = 0u8
+                        tbl.streams.insert(sfp, ns)
+                        let base = port_guest_mem.GuestMemSys.rd_u64(sfp + win32_crt.IOB_OFF_BASE)
+                        port_guest_mem.GuestMemSys.wr_u64(sfp + win32_crt.IOB_OFF_PTR, base)
+                        port_guest_mem.GuestMemSys.wr_u32(sfp + win32_crt.IOB_OFF_CNT, 0u32)
+                        crt_sync_file_flags(sfp, ns)
+                    }
+                }
+            }
+        }
+        return 0i32
+    }
+    with_crt_files(h) { mut tbl =>
+        let .Some(st) = tbl.streams.lookup(fp) else { return -1i32 }
+        crt_stream_clear_unget(mut tbl, fp)
+        if discard_input {
+            crt_stream_clear_rbuf(mut tbl, fp)
+        }
+        let ns = st
+        ns.dir = 0u8
+        tbl.streams.insert(fp, ns)
+        let base = port_guest_mem.GuestMemSys.rd_u64(fp + win32_crt.IOB_OFF_BASE)
+        port_guest_mem.GuestMemSys.wr_u64(fp + win32_crt.IOB_OFF_PTR, base)
+        port_guest_mem.GuestMemSys.wr_u32(fp + win32_crt.IOB_OFF_CNT, 0u32)
+        crt_sync_file_flags(fp, ns)
+        0i32
+    }
+}
+
+priv fn w1_crt_stream_flsbuf(
+    h: RunnerHandle,
+    ch: i32,
+    fp: u64,
+) -> Option<i32> needs { RunnerHostServices, RunnerBaseLayers } {
+    let b = (ch & 0xFFi32).to_u8()
+    let (managed, can_write): (bool, bool) = with_crt_files(h) { mut tbl =>
+        let .Some(st) = tbl.streams.lookup(fp) else { return (false, false) }
+        port_guest_mem.GuestMemSys.wr_u32(fp + win32_crt.IOB_OFF_CNT, 0u32)
+        if st.dir == 1u8 && !st.eof {
+            let ns = st
+            ns.err = true
+            tbl.streams.insert(fp, ns)
+            crt_sync_file_flags(fp, ns)
+            return (true, false)
+        }
+        if st.dir == 1u8 && st.eof {
+            let ns = st
+            ns.eof = false
+            ns.dir = 0u8
+            tbl.streams.insert(fp, ns)
+            crt_sync_file_flags(fp, ns)
+        }
+        (true, true)
+    }
+    if !managed { return .None }
+    if !can_write { return .Some(-1i32) }
+    let one: [u8; 1] = [b]
+    let (ok, _) = stream_write_host_bytes(h, fp, one)
+    port_guest_mem.GuestMemSys.wr_u32(fp + win32_crt.IOB_OFF_CNT, 0u32)
+    .Some(if ok { b.to_i32() } else { -1i32 })
 }
 
 priv fn do_fopen(
@@ -747,14 +1224,28 @@ priv fn do_fopen(
     let .Some(path) = read_guest_path_str(path_va, enc) else { return (0u64, win32_crt.EINVAL) }
     let .Some(mode) = read_guest_path_str(mode_va, enc) else { return (0u64, win32_crt.EINVAL) }
     let .Some((r, w, app, disp)) = parse_fopen_mode(mode) else { return (0u64, win32_crt.EINVAL) }
-    let (fd, err) = open_fd_internal(h, path, r, w, app, disp)
+    let (is_bin, is_del) = parse_fopen_mode_flags(mode)
+    let raw_mode = if is_bin { win32_crt.CRT_O_BINARY } else { win32_crt.CRT_O_TEXT }
+    let (fd, err) = open_fd_with_mode(h, path, r, w, app, disp, raw_mode)
     if fd < 0i32 { return (0u64, err) }
     let fp = wrap_fd_as_stream(h, fd)
     if fp == 0u64 {
         let _ = with_crt_files(h) { mut tbl => close_fd_locked(h, mut tbl, fd) }
         return (0u64, win32_crt.ENOMEM)
     }
+    if is_del {
+        with_crt_files(h) { mut tbl => tbl.delete_on_close_streams.insert(fp, path.clone()) }
+    }
     (fp, 0i32)
+}
+
+priv fn do_open_mode(oflag: i32) -> i32 {
+    if (oflag & win32_crt.CRT_O_BINARY) != 0i32 { win32_crt.CRT_O_BINARY }
+    else if (oflag & win32_crt.CRT_O_U8TEXT) != 0i32 { win32_crt.CRT_O_U8TEXT }
+    else if (oflag & win32_crt.CRT_O_U16TEXT) != 0i32 { win32_crt.CRT_O_U16TEXT }
+    else if (oflag & win32_crt.CRT_O_WTEXT) != 0i32 { win32_crt.CRT_O_WTEXT }
+    else if (oflag & win32_crt.CRT_O_TEXT) != 0i32 { win32_crt.CRT_O_TEXT }
+    else { win32_crt.CRT_O_TEXT }
 }
 
 priv fn do_open(
@@ -765,7 +1256,16 @@ priv fn do_open(
 ) -> (i32, i32) needs { RunnerHostServices, RunnerBaseLayers } {
     let .Some(path) = read_guest_path_str(path_va, enc) else { return (-1i32, win32_crt.EINVAL) }
     let .Some((r, w, app, disp)) = parse_open_flags(oflag) else { return (-1i32, win32_crt.EINVAL) }
-    open_fd_internal(h, path, r, w, app, disp)
+    open_fd_with_mode(h, path, r, w, app, disp, do_open_mode(oflag))
+}
+
+priv fn crt_drive_index(norm: str) -> u32 {
+    if norm.len() >= 2u64 && norm.byte(1u64) == ':' {
+        let b = norm.byte(0u64)
+        if b >= 'a' && b <= 'z' { return (b - 'a').to_u32() }
+        if b >= 'A' && b <= 'Z' { return (b - 'A').to_u32() }
+    }
+    2u32
 }
 
 priv fn do_path_stat(
@@ -774,19 +1274,29 @@ priv fn do_path_stat(
     out_va: u64,
     enc: PathEncoding,
     layout: StatLayout,
-) -> (i32, i32) needs { RunnerHostServices, RunnerBaseLayers } {
-    if out_va == 0u64 { return (-1i32, win32_crt.EINVAL) }
-    let .Some(path) = read_guest_path_str(path_va, enc) else { return (-1i32, win32_crt.EINVAL) }
-    if path.is_empty() { return (-1i32, win32_crt.ENOENT) }
+) -> (i32, i32, bool) needs { RunnerHostServices, RunnerBaseLayers } {
+    if out_va == 0u64 { return (-1i32, win32_crt.EINVAL, true) }
+    let total_sz = stat_layout_bytes(layout)
+    if !runner_subpage_probe(h, out_va, total_sz, true) { return (-1i32, win32_crt.EFAULT, false) }
+    let zbuf = Vec.zeroed_u8(total_sz)
+    if !runner_subpage_write(h, out_va, zbuf.view_of()) { return (-1i32, win32_crt.EFAULT, false) }
+    if path_va == 0u64 { return (-1i32, win32_crt.EINVAL, true) }
+    let .Some(path) = read_guest_path_str(path_va, enc) else { return (-1i32, win32_crt.EINVAL, true) }
+    if path.is_empty() || crt_is_drive_only_path(path) { return (-1i32, win32_crt.ENOENT, false) }
+    if crt_is_nul_path(path) {
+        let _ = write_crt_stat_full(h, out_va, layout, 0u32, 0u64, 0i64, 0i64, 0i64, 1u16, 0xFFFF_FFFFu32, true, false)
+        return (0i32, 0i32, false)
+    }
     with_crt_files(h) { mut tbl =>
         let scratch = ensure_crt_scratch(mut tbl)
-        if scratch == 0u64 { return (-1i32, win32_crt.ENOMEM) }
-        if !stage_wstr(scratch + CRT_SCRATCH_P1, path) { return (-1i32, win32_crt.EINVAL) }
-        let .Some(nt) = std.sync.Shared.with(h.inner) { ri_h => take_slot_mt(h, SLOT_NT, ri_h.nt) } else { return (-1i32, win32_crt.EIO) }
+        if scratch == 0u64 { return (-1i32, win32_crt.ENOMEM, false) }
+        let norm = crt_norm_path_locked(h, scratch, path)
+        if !stage_wstr(scratch + CRT_SCRATCH_P1, path) { return (-1i32, win32_crt.EINVAL, false) }
+        let .Some(nt) = std.sync.Shared.with(h.inner) { ri_h => take_slot_mt(h, SLOT_NT, ri_h.nt) } else { return (-1i32, win32_crt.EIO, false) }
         let ok = win32_kernel32.get_file_attributes_ex_w_cached(mut nt, scratch + CRT_SCRATCH_P1, 0u32, scratch + CRT_SCRATCH_OUT)
         let err = if ok == 0u32 { last_win32_errno() } else { 0i32 }
         put_slot_with(h, SLOT_NT, move nt) { ri_h, sg_h => put_slot_staged(ri_h.nt, sg_h) }
-        if ok == 0u32 { return (-1i32, err) }
+        if ok == 0u32 { return (-1i32, err, false) }
         let b = scratch + CRT_SCRATCH_OUT
         let attrs = port_guest_mem.GuestMemSys.rd_u32(b + 0u64)
         let ctime = filetime_to_unix(port_guest_mem.GuestMemSys.rd_u32(b + 4u64), port_guest_mem.GuestMemSys.rd_u32(b + 8u64))
@@ -794,8 +1304,8 @@ priv fn do_path_stat(
         let mtime = filetime_to_unix(port_guest_mem.GuestMemSys.rd_u32(b + 20u64), port_guest_mem.GuestMemSys.rd_u32(b + 24u64))
         let sz_hi = port_guest_mem.GuestMemSys.rd_u32(b + 28u64).to_u64()
         let sz_lo = port_guest_mem.GuestMemSys.rd_u32(b + 32u64).to_u64()
-        write_crt_stat(out_va, layout, attrs, (sz_hi << 32u64) | sz_lo, atime, mtime, ctime, 1u16)
-        (0i32, 0i32)
+        let _ = write_crt_stat_full(h, out_va, layout, attrs, (sz_hi << 32u64) | sz_lo, atime, mtime, ctime, 1u16, crt_drive_index(norm), false, false)
+        (0i32, 0i32, false)
     }
 }
 
@@ -804,23 +1314,31 @@ priv fn do_fd_stat(
     fd: i32,
     out_va: u64,
     layout: StatLayout,
-) -> (i32, i32) needs { RunnerHostServices, RunnerBaseLayers } {
-    if out_va == 0u64 { return (-1i32, win32_crt.EINVAL) }
+) -> (i32, i32, bool) needs { RunnerHostServices, RunnerBaseLayers } {
+    if out_va == 0u64 { return (-1i32, win32_crt.EINVAL, true) }
+    let total_sz = stat_layout_bytes(layout)
+    if !runner_subpage_probe(h, out_va, total_sz, true) { return (-1i32, win32_crt.EFAULT, false) }
+    let zbuf = Vec.zeroed_u8(total_sz)
+    if !runner_subpage_write(h, out_va, zbuf.view_of()) { return (-1i32, win32_crt.EFAULT, false) }
     with_crt_files(h) { mut tbl =>
-        let .Some(oid) = tbl.fds.lookup(fd) else { return (-1i32, win32_crt.EBADF) }
-        let .Some(of) = tbl.opens.lookup(oid) else { return (-1i32, win32_crt.EBADF) }
+        let .Some(oid) = tbl.fds.lookup(fd) else { return (-1i32, win32_crt.EBADF, fd != -2i32) }
+        let .Some(of) = tbl.opens.lookup(oid) else { return (-1i32, win32_crt.EBADF, fd != -2i32) }
+        if of.is_char_dev || of.is_pipe {
+            let _ = write_crt_stat_full(h, out_va, layout, 0u32, 0u64, 0i64, 0i64, 0i64, 1u16, fd.cast_unsigned(), of.is_char_dev, of.is_pipe)
+            return (0i32, 0i32, false)
+        }
         let scratch = ensure_crt_scratch(mut tbl)
-        if scratch == 0u64 { return (-1i32, win32_crt.ENOMEM) }
-        let .Some(k32) = std.sync.Shared.with(h.inner) { ri_h => take_slot_mt(h, SLOT_K32, ri_h.k32) } else { return (-1i32, win32_crt.EIO) }
+        if scratch == 0u64 { return (-1i32, win32_crt.ENOMEM, false) }
+        let .Some(k32) = std.sync.Shared.with(h.inner) { ri_h => take_slot_mt(h, SLOT_K32, ri_h.k32) } else { return (-1i32, win32_crt.EIO, false) }
         let .Some(nt) = std.sync.Shared.with(h.inner) { ri_h => take_slot_mt(h, SLOT_NT, ri_h.nt) } else {
             put_slot_with(h, SLOT_K32, move k32) { ri_h, sg_h => put_slot_staged(ri_h.k32, sg_h) }
-            return (-1i32, win32_crt.EIO)
+            return (-1i32, win32_crt.EIO, false)
         }
         let ok = win32_kernel32.get_file_information_by_handle(mut k32, nt, of.k32_handle, scratch + CRT_SCRATCH_OUT)
         let err = if ok == 0u32 { last_win32_errno() } else { 0i32 }
         put_slot_with(h, SLOT_NT, move nt) { ri_h, sg_h => put_slot_staged(ri_h.nt, sg_h) }
         put_slot_with(h, SLOT_K32, move k32) { ri_h, sg_h => put_slot_staged(ri_h.k32, sg_h) }
-        if ok == 0u32 { return (-1i32, err) }
+        if ok == 0u32 { return (-1i32, err, false) }
         let b = scratch + CRT_SCRATCH_OUT
         let attrs = port_guest_mem.GuestMemSys.rd_u32(b + 0u64)
         let ctime = filetime_to_unix(port_guest_mem.GuestMemSys.rd_u32(b + 4u64), port_guest_mem.GuestMemSys.rd_u32(b + 8u64))
@@ -829,8 +1347,8 @@ priv fn do_fd_stat(
         let sz_hi = port_guest_mem.GuestMemSys.rd_u32(b + 32u64).to_u64()
         let sz_lo = port_guest_mem.GuestMemSys.rd_u32(b + 36u64).to_u64()
         let nlinks = (port_guest_mem.GuestMemSys.rd_u32(b + 40u64) & 0xFFFFu32).to_u16()
-        write_crt_stat(out_va, layout, attrs, (sz_hi << 32u64) | sz_lo, atime, mtime, ctime, nlinks)
-        (0i32, 0i32)
+        let _ = write_crt_stat_full(h, out_va, layout, attrs, (sz_hi << 32u64) | sz_lo, atime, mtime, ctime, nlinks, 0u32, false, false)
+        (0i32, 0i32, false)
     }
 }
 
@@ -902,9 +1420,11 @@ priv fn try_dispatch_crt_fs(
 
     // Low-level FD operations.
     if id == win32_crt.EXP_CLOSE_FD {
+        let fd = args.i32(0u64)
         let (rc, err) = with_crt_files(h) { mut tbl =>
-            close_fd_locked(h, mut tbl, args.i32(0u64))
+            close_fd_locked(h, mut tbl, fd)
         }
+        w1_flush_pending_ioinfo(h)
         if rc < 0i32 { set_runner_errno(h, err) }
         return .Some(rax_i32(rc))
     }
@@ -974,9 +1494,35 @@ priv fn try_dispatch_crt_fs(
         }
         return .Some(0u64)
     }
+    if id == win32_crt.EXP_SETMODE {
+        match crt_fd_setmode(h, args.i32(0u64), args.i32(1u64)) {
+            .Ok(prev) => return .Some(rax_i32(prev))
+            .Err(e) => {
+                set_runner_errno(h, e)
+                invoke_runner_invalid_param_noinfo(h)
+                return .Some(rax_i32(-1i32))
+            }
+        }
+    }
+    if id == win32_crt.EXP_ISATTY {
+        let fd = args.i32(0u64)
+        if fd < 0i32 { return .None }
+        if fd <= 2i32 { return .Some(1u64) }
+        let is_tty = with_crt_files(h) { tbl =>
+            let .Some(oid) = tbl.fds.lookup(fd) else { return false }
+            let .Some(of) = tbl.opens.lookup(oid) else { return false }
+            of.is_char_dev
+        }
+        return .Some(if is_tty { 1u64 } else { 0u64 })
+    }
     if id == win32_crt.EXP_EOF_FD {
         let fd = args.i32(0u64)
         let (res, err) = with_crt_files(h) { mut tbl =>
+            if tbl.fds.lookup(fd) is .Some(oid) {
+                if tbl.opens.lookup(oid) is .Some(of) && of.text_eof {
+                    return (1i32, 0i32)
+                }
+            }
             let (pos, e1) = fd_seek_locked(h, mut tbl, fd, 0i64, W32_FILE_CURRENT)
             if pos < 0i64 { return (-1i32, e1) }
             let (sz, e2) = fd_size_locked(h, mut tbl, fd)
@@ -988,16 +1534,19 @@ priv fn try_dispatch_crt_fs(
     }
     if id == win32_crt.EXP_DUP {
         let fd = args.i32(0u64)
-        let (nfd, err) = with_crt_files(h) { mut tbl =>
-            let .Some(oid) = tbl.fds.lookup(fd) else { return (-1i32, win32_crt.EBADF) }
-            let .Some(of) = tbl.opens.lookup(oid) else { return (-1i32, win32_crt.EBADF) }
+        let (nfd, err, pub_info): (i32, i32, Option<(u64, i32, i32)>) = with_crt_files(h) { mut tbl =>
+            let .Some(oid) = tbl.fds.lookup(fd) else { return (-1i32, win32_crt.EBADF, .None) }
+            let .Some(of) = tbl.opens.lookup(oid) else { return (-1i32, win32_crt.EBADF, .None) }
             let dst = alloc_free_fd(tbl)
-            if dst < 0i32 { return (-1i32, win32_crt.ENOMEM) }
+            if dst < 0i32 { return (-1i32, win32_crt.ENOMEM, .None) }
             let nof = of
             nof.refcount += 1u32
             tbl.opens.insert(oid, nof)
             tbl.fds.insert(dst, oid)
-            (dst, 0i32)
+            (dst, 0i32, .Some((of.k32_handle, of.mode, of.raw_mode)))
+        }
+        if pub_info is .Some((kh, m, rm)) {
+            w1_publish_ioinfo_fd(h, nfd, kh.cast_signed(), crt_ioinfo_flags(m), rm)
         }
         if nfd < 0i32 { set_runner_errno(h, err) }
         return .Some(rax_i32(nfd))
@@ -1005,21 +1554,26 @@ priv fn try_dispatch_crt_fs(
     if id == win32_crt.EXP_DUP2 {
         let src = args.i32(0u64)
         let dst = args.i32(1u64)
-        let (rc, err) = with_crt_files(h) { mut tbl =>
-            if dst < 0i32 || dst >= CRT_MAX_FD_DUP2 { return (-1i32, win32_crt.EBADF) }
-            let .Some(oid) = tbl.fds.lookup(src) else { return (-1i32, win32_crt.EBADF) }
-            if src == dst { return (0i32, 0i32) }
+        let (rc, err, pub_info): (i32, i32, Option<(u64, i32, i32)>) = with_crt_files(h) { mut tbl =>
+            if dst < 0i32 || dst >= CRT_MAX_FD_DUP2 { return (-1i32, win32_crt.EBADF, .None) }
+            let .Some(oid) = tbl.fds.lookup(src) else { return (-1i32, win32_crt.EBADF, .None) }
+            if src == dst { return (0i32, 0i32, .None) }
             if tbl.fds.contains(dst) {
                 let _ = close_fd_locked(h, mut tbl, dst)
             }
             if dst >= 3i32 {
-                let .Some(of) = tbl.opens.lookup(oid) else { return (-1i32, win32_crt.EBADF) }
+                let .Some(of) = tbl.opens.lookup(oid) else { return (-1i32, win32_crt.EBADF, .None) }
                 let nof = of
                 nof.refcount += 1u32
                 tbl.opens.insert(oid, nof)
                 tbl.fds.insert(dst, oid)
+                return (0i32, 0i32, .Some((of.k32_handle, of.mode, of.raw_mode)))
             }
-            (0i32, 0i32)
+            (0i32, 0i32, .None)
+        }
+        w1_flush_pending_ioinfo(h)
+        if pub_info is .Some((kh, m, rm)) {
+            w1_publish_ioinfo_fd(h, dst, kh.cast_signed(), crt_ioinfo_flags(m), rm)
         }
         if rc < 0i32 { set_runner_errno(h, err) }
         return .Some(rax_i32(rc))
@@ -1045,14 +1599,20 @@ priv fn try_dispatch_crt_fs_path(
         } else {
             .Stat64i32
         }
-        let (rc, err) = do_path_stat(h, args.rcx, args.rdx, enc, layout)
-        if rc < 0i32 { set_runner_errno(h, err) }
+        let (rc, err, inv) = do_path_stat(h, args.rcx, args.rdx, enc, layout)
+        if rc < 0i32 {
+            set_runner_errno_dos(h, err, 0u32)
+            if inv { invoke_runner_invalid_param_noinfo(h) }
+        }
         return .Some(rax_i32(rc))
     }
     if id == win32_crt.EXP_FSTAT64 || id == win32_crt.EXP_FSTAT64I32 {
         let layout: StatLayout = if id == win32_crt.EXP_FSTAT64 { .Stat64 } else { .Stat64i32 }
-        let (rc, err) = do_fd_stat(h, args.i32(0u64), args.rdx, layout)
-        if rc < 0i32 { set_runner_errno(h, err) }
+        let (rc, err, inv) = do_fd_stat(h, args.i32(0u64), args.rdx, layout)
+        if rc < 0i32 {
+            set_runner_errno_dos(h, err, 0u32)
+            if inv { invoke_runner_invalid_param_noinfo(h) }
+        }
         return .Some(rax_i32(rc))
     }
 
@@ -1177,6 +1737,15 @@ priv fn try_dispatch_crt_fs_path(
         return .Some(0u64)
     }
     if id == win32_crt.EXP_WRMDIR {
+        let .Some(path) = read_guest_path_str(args.rcx, .Wide) else {
+            set_runner_errno_dos(h, win32_crt.EINVAL, 0u32)
+            invoke_runner_invalid_param_noinfo(h)
+            return .Some(rax_i32(-1i32))
+        }
+        if crt_check_rmdir(h, path) is .Err((e, dos)) {
+            set_runner_errno_dos(h, e, dos)
+            return .Some(rax_i32(-1i32))
+        }
         let .Some(nt) = std.sync.Shared.with(h.inner) { ri_h => take_slot_mt(h, SLOT_NT, ri_h.nt) } else {
             set_runner_errno(h, win32_crt.EIO)
             return .Some(rax_i32(-1i32))
@@ -1196,17 +1765,22 @@ priv fn try_dispatch_crt_fs_path(
             set_runner_errno(h, win32_crt.EINVAL)
             return .Some(rax_i32(-1i32))
         }
-        let (rc, err) = with_crt_files(h) { mut tbl =>
-            let scratch = ensure_crt_scratch(mut tbl)
-            if scratch == 0u64 { return (-1i32, win32_crt.ENOMEM) }
-            if !stage_wstr(scratch + CRT_SCRATCH_P1, path) { return (-1i32, win32_crt.EINVAL) }
-            let .Some(nt) = std.sync.Shared.with(h.inner) { ri_h => take_slot_mt(h, SLOT_NT, ri_h.nt) } else { return (-1i32, win32_crt.EIO) }
-            let ok = win32_kernel32.delete_file_w_cached(mut nt, scratch + CRT_SCRATCH_P1)
-            let e = if ok == 0u32 { last_win32_errno() } else { 0i32 }
-            put_slot_with(h, SLOT_NT, move nt) { ri_h, sg_h => put_slot_staged(ri_h.nt, sg_h) }
-            if ok == 0u32 { (-1i32, e) } else { (0i32, 0i32) }
+        if crt_check_delete_or_rename(h, path, true) is .Err((e, dos)) {
+            set_runner_errno_dos(h, e, dos)
+            return .Some(rax_i32(-1i32))
         }
-        if rc < 0i32 { set_runner_errno(h, err) }
+        let (rc, err, werr) = with_crt_files(h) { mut tbl =>
+            let scratch = ensure_crt_scratch(mut tbl)
+            if scratch == 0u64 { return (-1i32, win32_crt.ENOMEM, 8u32) }
+            if !stage_wstr(scratch + CRT_SCRATCH_P1, path) { return (-1i32, win32_crt.EINVAL, 87u32) }
+            let .Some(nt) = std.sync.Shared.with(h.inner) { ri_h => take_slot_mt(h, SLOT_NT, ri_h.nt) } else { return (-1i32, win32_crt.EIO, 0u32) }
+            let ok = win32_kernel32.delete_file_w_cached(mut nt, scratch + CRT_SCRATCH_P1)
+            let raw_e = if ok == 0u32 { win32_rt_base.tls_get_last_error() } else { 0u32 }
+            let e = if ok == 0u32 { win32_err_to_errno(raw_e) } else { 0i32 }
+            put_slot_with(h, SLOT_NT, move nt) { ri_h, sg_h => put_slot_staged(ri_h.nt, sg_h) }
+            if ok == 0u32 { (-1i32, e, raw_e) } else { (0i32, 0i32, 0u32) }
+        }
+        if rc < 0i32 { set_runner_errno_dos(h, err, werr) }
         return .Some(rax_i32(rc))
     }
     if id == win32_crt.EXP_WRENAME || id == win32_crt.EXP_RENAME {
@@ -1217,6 +1791,10 @@ priv fn try_dispatch_crt_fs_path(
         }
         let .Some(dst) = read_guest_path_str(args.rdx, enc) else {
             set_runner_errno(h, win32_crt.EINVAL)
+            return .Some(rax_i32(-1i32))
+        }
+        if crt_check_delete_or_rename(h, src, false) is .Err((e, dos)) {
+            set_runner_errno_dos(h, e, dos)
             return .Some(rax_i32(-1i32))
         }
         let (rc, err, werr) = with_crt_files(h) { mut tbl =>
@@ -1301,14 +1879,16 @@ priv fn try_dispatch_crt_fs_stream(
                 ns.eof = false
                 ns.err = false
                 tbl.streams.insert(fp, ns)
+                crt_sync_file_flags(fp, ns)
             }
         }
         return .Some(0u64)
     }
     if id == win32_crt.EXP_FFLUSH {
         let fp = args.rcx
-        if fp == 0u64 || !is_managed_stream(h, fp) { return .None }
-        return .Some(0u64)
+        if fp == 0u64 { return .Some(rax_i32(w1_crt_fflush_stream(h, 0u64, false))) }
+        if !is_managed_stream(h, fp) { return .None }
+        return .Some(rax_i32(w1_crt_fflush_stream(h, fp, false)))
     }
     if id == win32_crt.EXP_SETBUF {
         let fp = args.rcx
@@ -1317,11 +1897,30 @@ priv fn try_dispatch_crt_fs_stream(
         let flag = port_guest_mem.GuestMemSys.rd_u32(fp + win32_crt.IOB_OFF_FLAG)
         if buf == 0u64 {
             port_guest_mem.GuestMemSys.wr_u32(fp + win32_crt.IOB_OFF_FLAG, flag | CRT_IOBUF_IONBF)
+            let cbuf = fp + 0x20u64
+            port_guest_mem.GuestMemSys.wr_u64(fp + win32_crt.IOB_OFF_BASE, cbuf)
+            port_guest_mem.GuestMemSys.wr_u64(fp + win32_crt.IOB_OFF_PTR, cbuf)
+            port_guest_mem.GuestMemSys.wr_u32(fp + CRT_IOB_OFF_BUFSIZ, 2u32)
+            with_crt_files(h) { mut tbl =>
+                crt_stream_clear_rbuf(mut tbl, fp)
+                if tbl.streams.lookup(fp) is .Some(st) {
+                    let ns = st
+                    ns.unbuffered = true
+                    tbl.streams.insert(fp, ns)
+                }
+            }
         } else {
             port_guest_mem.GuestMemSys.wr_u32(fp + win32_crt.IOB_OFF_FLAG, flag & (std.u32.MAX ^ CRT_IOBUF_IONBF))
             port_guest_mem.GuestMemSys.wr_u64(fp + win32_crt.IOB_OFF_BASE, buf)
             port_guest_mem.GuestMemSys.wr_u64(fp + win32_crt.IOB_OFF_PTR, buf)
             port_guest_mem.GuestMemSys.wr_u32(fp + CRT_IOB_OFF_BUFSIZ, 512u32)
+            with_crt_files(h) { mut tbl =>
+                if tbl.streams.lookup(fp) is .Some(st) {
+                    let ns = st
+                    ns.unbuffered = false
+                    tbl.streams.insert(fp, ns)
+                }
+            }
         }
         port_guest_mem.GuestMemSys.wr_u32(fp + win32_crt.IOB_OFF_CNT, 0u32)
         return .Some(0u64)
@@ -1340,6 +1939,18 @@ priv fn try_dispatch_crt_fs_stream(
         let flag = port_guest_mem.GuestMemSys.rd_u32(fp + win32_crt.IOB_OFF_FLAG)
         if mode == 4i32 {
             port_guest_mem.GuestMemSys.wr_u32(fp + win32_crt.IOB_OFF_FLAG, flag | CRT_IOBUF_IONBF)
+            let cbuf = fp + 0x20u64
+            port_guest_mem.GuestMemSys.wr_u64(fp + win32_crt.IOB_OFF_BASE, cbuf)
+            port_guest_mem.GuestMemSys.wr_u64(fp + win32_crt.IOB_OFF_PTR, cbuf)
+            port_guest_mem.GuestMemSys.wr_u32(fp + CRT_IOB_OFF_BUFSIZ, 2u32)
+            with_crt_files(h) { mut tbl =>
+                crt_stream_clear_rbuf(mut tbl, fp)
+                if tbl.streams.lookup(fp) is .Some(st) {
+                    let ns = st
+                    ns.unbuffered = true
+                    tbl.streams.insert(fp, ns)
+                }
+            }
         } else {
             port_guest_mem.GuestMemSys.wr_u32(fp + win32_crt.IOB_OFF_FLAG, flag & (std.u32.MAX ^ CRT_IOBUF_IONBF))
             if buf != 0u64 && size > 0u64 {
@@ -1347,6 +1958,13 @@ priv fn try_dispatch_crt_fs_stream(
                 port_guest_mem.GuestMemSys.wr_u64(fp + win32_crt.IOB_OFF_PTR, buf)
                 let cap32 = if size > 0x7FFF_FFFFu64 { 0x7FFF_FFFFu32 } else { size.to_u32() }
                 port_guest_mem.GuestMemSys.wr_u32(fp + CRT_IOB_OFF_BUFSIZ, cap32)
+            }
+            with_crt_files(h) { mut tbl =>
+                if tbl.streams.lookup(fp) is .Some(st) {
+                    let ns = st
+                    ns.unbuffered = false
+                    tbl.streams.insert(fp, ns)
+                }
             }
         }
         port_guest_mem.GuestMemSys.wr_u32(fp + win32_crt.IOB_OFF_CNT, 0u32)
@@ -1375,8 +1993,20 @@ priv fn try_dispatch_crt_fs_stream(
             while rem > 0u64 {
                 let .Some(b) = crt_stream_pop_unget(mut tbl, fp) else { break }
                 port_guest_mem.GuestMemSys.wr_u8(dst, b)
-                let ns = st
+                let ns = tbl.streams.lookup(fp) ?? st
                 ns.eof = false
+                ns.dir = 1u8
+                tbl.streams.insert(fp, ns)
+                crt_sync_file_flags(fp, ns)
+                got += 1u64
+                dst += 1u64
+                rem -= 1u64
+            }
+            while rem > 0u64 {
+                let .Some(b) = crt_stream_pop_rbuf(mut tbl, fp) else { break }
+                port_guest_mem.GuestMemSys.wr_u8(dst, b)
+                let ns = tbl.streams.lookup(fp) ?? st
+                ns.dir = 1u8
                 tbl.streams.insert(fp, ns)
                 got += 1u64
                 dst += 1u64
@@ -1388,17 +2018,19 @@ priv fn try_dispatch_crt_fs_stream(
                     if tbl.streams.lookup(fp) is .Some(cur) {
                         let ns = cur
                         ns.err = true
+                        ns.dir = 1u8
                         tbl.streams.insert(fp, ns)
+                        crt_sync_file_flags(fp, ns)
                     }
                     return (got / size, e)
                 }
                 got += n.cast_unsigned()
-                if got < total {
-                    if tbl.streams.lookup(fp) is .Some(cur) {
-                        let ns = cur
-                        ns.eof = true
-                        tbl.streams.insert(fp, ns)
-                    }
+                if tbl.streams.lookup(fp) is .Some(cur) {
+                    let ns = cur
+                    ns.dir = 1u8
+                    if got < total { ns.eof = true }
+                    tbl.streams.insert(fp, ns)
+                    crt_sync_file_flags(fp, ns)
                 }
             }
             (got / size, 0i32)
@@ -1419,12 +2051,15 @@ priv fn try_dispatch_crt_fs_stream(
         }
         let (items, err) = with_crt_files(h) { mut tbl =>
             let .Some(st) = tbl.streams.lookup(fp) else { return (0u64, win32_crt.EBADF) }
+            crt_stream_clear_rbuf(mut tbl, fp)
             let (n, e) = fd_write_locked(h, mut tbl, st.fd, ptr, total)
+            let ns = st
+            ns.dir = 2u8
             if n < 0i64 || n.cast_unsigned() < total {
-                let ns = st
                 ns.err = true
-                tbl.streams.insert(fp, ns)
             }
+            tbl.streams.insert(fp, ns)
+            crt_sync_file_flags(fp, ns)
             if n < 0i64 { (0u64, e) } else { (n.cast_unsigned() / size, 0i32) }
         }
         if err != 0i32 { set_runner_errno(h, err) }
@@ -1437,12 +2072,21 @@ priv fn try_dispatch_crt_fs_stream(
         let origin = args.u32(2u64)
         let (rc, err) = with_crt_files(h) { mut tbl =>
             let .Some(st) = tbl.streams.lookup(fp) else { return (-1i32, win32_crt.EBADF) }
-            let (pos, e) = fd_seek_locked(h, mut tbl, st.fd, off, origin)
+            let eff_off = if origin == W32_FILE_CURRENT {
+                off - crt_stream_rbuf_len(tbl, fp).cast_signed() - crt_stream_unget_len(tbl, fp).cast_signed()
+            } else {
+                off
+            }
+            let (pos, e) = fd_seek_locked(h, mut tbl, st.fd, eff_off, origin)
             if pos < 0i64 { return (-1i32, e) }
             crt_stream_clear_unget(mut tbl, fp)
+            crt_stream_clear_rbuf(mut tbl, fp)
             let ns = st
             ns.eof = false
+            ns.dir = 0u8
             tbl.streams.insert(fp, ns)
+            crt_sync_file_flags(fp, ns)
+            port_guest_mem.GuestMemSys.wr_u32(fp + win32_crt.IOB_OFF_CNT, 0u32)
             (0i32, 0i32)
         }
         if rc < 0i32 { set_runner_errno(h, err) }
@@ -1455,10 +2099,14 @@ priv fn try_dispatch_crt_fs_stream(
             if tbl.streams.lookup(fp) is .Some(st) {
                 let _ = fd_seek_locked(h, mut tbl, st.fd, 0i64, W32_FILE_BEGIN)
                 crt_stream_clear_unget(mut tbl, fp)
+                crt_stream_clear_rbuf(mut tbl, fp)
                 let ns = st
                 ns.eof = false
                 ns.err = false
+                ns.dir = 0u8
                 tbl.streams.insert(fp, ns)
+                crt_sync_file_flags(fp, ns)
+                port_guest_mem.GuestMemSys.wr_u32(fp + win32_crt.IOB_OFF_CNT, 0u32)
             }
         }
         return .Some(0u64)
@@ -1470,7 +2118,7 @@ priv fn try_dispatch_crt_fs_stream(
             let .Some(st) = tbl.streams.lookup(fp) else { return (-1i64, win32_crt.EBADF) }
             let (p, e) = fd_seek_locked(h, mut tbl, st.fd, 0i64, W32_FILE_CURRENT)
             if p < 0i64 { return (-1i64, e) }
-            let ug = crt_stream_unget_len(tbl, fp).cast_signed()
+            let ug = (crt_stream_unget_len(tbl, fp) + crt_stream_rbuf_len(tbl, fp)).cast_signed()
             let adj = if p >= ug { p - ug } else { 0i64 }
             (adj, 0i32)
         }
@@ -1492,7 +2140,7 @@ priv fn try_dispatch_crt_fs_stream(
             let .Some(st) = tbl.streams.lookup(fp) else { return (-1i64, win32_crt.EBADF) }
             let (p, e) = fd_seek_locked(h, mut tbl, st.fd, 0i64, W32_FILE_CURRENT)
             if p < 0i64 { return (-1i64, e) }
-            let ug = crt_stream_unget_len(tbl, fp).cast_signed()
+            let ug = (crt_stream_unget_len(tbl, fp) + crt_stream_rbuf_len(tbl, fp)).cast_signed()
             (if p >= ug { p - ug } else { 0i64 }, 0i32)
         }
         if pos < 0i64 {
@@ -1516,9 +2164,12 @@ priv fn try_dispatch_crt_fs_stream(
             let (p, e) = fd_seek_locked(h, mut tbl, st.fd, target, W32_FILE_BEGIN)
             if p < 0i64 { return (-1i32, e) }
             crt_stream_clear_unget(mut tbl, fp)
+            crt_stream_clear_rbuf(mut tbl, fp)
             let ns = st
             ns.eof = false
+            ns.dir = 0u8
             tbl.streams.insert(fp, ns)
+            crt_sync_file_flags(fp, ns)
             (0i32, 0i32)
         }
         if rc < 0i32 { set_runner_errno(h, err) }
@@ -1537,19 +2188,15 @@ priv fn try_dispatch_crt_fs_stream_char(
         if !is_managed_stream(h, fp) { return .None }
         let ch = with_crt_files(h) { mut tbl =>
             let .Some(st) = tbl.streams.lookup(fp) else { return -1i32 }
-            if crt_stream_pop_unget(mut tbl, fp) is .Some(b) {
-                return b.to_i32()
-            }
-            let scratch = ensure_crt_scratch(mut tbl)
-            if scratch == 0u64 { return -1i32 }
-            let (n, _) = fd_read_locked(h, mut tbl, st.fd, scratch + CRT_SCRATCH_BYTE, 1u64)
-            if n == 1i64 {
-                return port_guest_mem.GuestMemSys.rd_u8(scratch + CRT_SCRATCH_BYTE).to_i32()
-            }
+            let (b, is_eof, is_err) = crt_stream_read_byte_buffered(h, mut tbl, fp, st)
             let ns = st
-            if n == 0i64 { ns.eof = true } else { ns.err = true }
+            ns.dir = 1u8
+            if is_eof { ns.eof = true }
+            if is_err { ns.err = true }
             tbl.streams.insert(fp, ns)
-            -1i32
+            crt_sync_file_flags(fp, ns)
+            port_guest_mem.GuestMemSys.wr_u32(fp + win32_crt.IOB_OFF_CNT, 0u32)
+            b
         }
         return .Some(rax_i32(ch))
     }
@@ -1565,6 +2212,7 @@ priv fn try_dispatch_crt_fs_stream_char(
                 let ns = st
                 ns.eof = false
                 tbl.streams.insert(fp, ns)
+                crt_sync_file_flags(fp, ns)
             }
         }
         return .Some(rax_i32(b))
@@ -1575,18 +2223,19 @@ priv fn try_dispatch_crt_fs_stream_char(
         let wc = with_crt_files(h) { mut tbl =>
             let .Some(st) = tbl.streams.lookup(fp) else { return W32_WEOF }
             if crt_stream_pop_unget_w(mut tbl, fp) is .Some(wc) {
+                let ns = st
+                ns.dir = 1u8
+                tbl.streams.insert(fp, ns)
                 return wc.to_u32()
             }
-            let scratch = ensure_crt_scratch(mut tbl)
-            if scratch == 0u64 { return W32_WEOF }
-            let (n, _) = fd_read_locked(h, mut tbl, st.fd, scratch + CRT_SCRATCH_BYTE, 1u64)
-            if n == 1i64 {
-                return port_guest_mem.GuestMemSys.rd_u8(scratch + CRT_SCRATCH_BYTE).to_u32()
-            }
+            let (b, is_eof, is_err) = crt_stream_read_byte_buffered(h, mut tbl, fp, st)
             let ns = st
-            if n == 0i64 { ns.eof = true } else { ns.err = true }
+            ns.dir = 1u8
+            if is_eof { ns.eof = true }
+            if is_err { ns.err = true }
             tbl.streams.insert(fp, ns)
-            W32_WEOF
+            crt_sync_file_flags(fp, ns)
+            if b >= 0i32 { b.cast_unsigned() } else { W32_WEOF }
         }
         return .Some(wc.to_u64())
     }
@@ -1601,11 +2250,12 @@ priv fn try_dispatch_crt_fs_stream_char(
                 let ns = st
                 ns.eof = false
                 tbl.streams.insert(fp, ns)
+                crt_sync_file_flags(fp, ns)
             }
         }
         return .Some(wc.to_u64())
     }
-    if id == win32_crt.EXP_FPUTC || id == win32_crt.EXP_PUTC || id == win32_crt.EXP_FPUTWC {
+    if id == win32_crt.EXP_FPUTC || id == win32_crt.EXP_PUTC {
         let fp = args.rdx
         if !is_managed_stream(h, fp) { return .None }
         let b = (args.rcx & 0xFFu64).to_u8()
@@ -1613,9 +2263,20 @@ priv fn try_dispatch_crt_fs_stream_char(
         let (ok, err) = stream_write_host_bytes(h, fp, one)
         if !ok {
             set_runner_errno(h, err)
-            return .Some(if id == win32_crt.EXP_FPUTWC { W32_WEOF.to_u64() } else { rax_i32(-1i32) })
+            return .Some(rax_i32(-1i32))
         }
         return .Some(b.to_u64())
+    }
+    if id == win32_crt.EXP_FPUTWC {
+        let fp = args.rdx
+        if !is_managed_stream(h, fp) { return .None }
+        let wc = (args.rcx & 0xFFFFu64).to_u16()
+        let (ok, err) = crt_stream_write_wc(h, fp, wc)
+        if !ok {
+            set_runner_errno(h, err)
+            return .Some(W32_WEOF.to_u64())
+        }
+        return .Some(wc.to_u64())
     }
     if id == win32_crt.EXP_FPUTS {
         let s_va = args.rcx
@@ -1651,23 +2312,19 @@ priv fn try_dispatch_crt_fs_stream_char(
             let count: u64 = 0u64
             let cur = st
             while count < max_ch {
-                let ch: i32 = -1i32
-                if crt_stream_pop_unget(mut tbl, fp) is .Some(b) {
-                    ch = b.to_i32()
-                } else {
-                    let (r, _) = fd_read_locked(h, mut tbl, cur.fd, scratch + CRT_SCRATCH_BYTE, 1u64)
-                    if r == 1i64 {
-                        ch = port_guest_mem.GuestMemSys.rd_u8(scratch + CRT_SCRATCH_BYTE).to_i32()
-                    } else {
-                        if r == 0i64 { cur.eof = true } else { cur.err = true }
-                        break
-                    }
+                let (b, is_eof, is_err) = crt_stream_read_byte_buffered(h, mut tbl, fp, cur)
+                cur.dir = 1u8
+                if b < 0i32 {
+                    if is_eof { cur.eof = true }
+                    if is_err { cur.err = true }
+                    break
                 }
-                port_guest_mem.GuestMemSys.wr_u8(buf + count, ch.to_u8())
+                port_guest_mem.GuestMemSys.wr_u8(buf + count, b.to_u8())
                 count += 1u64
-                if ch == 10i32 { break }
+                if b == 10i32 { break }
             }
             tbl.streams.insert(fp, cur)
+            crt_sync_file_flags(fp, cur)
             if count == 0u64 {
                 return false
             }
@@ -1712,7 +2369,7 @@ priv fn try_dispatch_crt_fs_stream_char(
         let fp = args.rdx
         if !is_managed_stream(h, fp) { return .None }
         let .Some(crt) = std.sync.Shared.with(h.inner) { ri_h => take_slot_mt(h, SLOT_CRT, ri_h.crt) } else { return .Some(rax_i32(-1i32)) }
-        let rendered_opt = win32_crt.format_wprintf_bytes(mut crt, args.r8, args.arg(4u64), args.rcx)
+        let rendered_opt = win32_crt.format_wprintf_utf16le(mut crt, args.r8, args.arg(4u64), args.rcx)
         put_slot_with(h, SLOT_CRT, move crt) { ri_h, sg_h => put_slot_staged(ri_h.crt, sg_h) }
         let .Some(rendered) = rendered_opt else { return .Some(rax_i32(-1i32)) }
         let (ok, err) = stream_write_host_bytes(h, fp, rendered.view_of())
@@ -1720,8 +2377,187 @@ priv fn try_dispatch_crt_fs_stream_char(
             set_runner_errno(h, err)
             return .Some(rax_i32(-1i32))
         }
-        return .Some(rax_i32(rendered.len().to_i32()))
+        return .Some(rax_i32((rendered.len() / 2u64).to_i32()))
     }
 
     .None
+}
+
+priv fn w1_fd_open_osfhandle(
+    h: RunnerHandle, osfhandle: u64, flags: i32,
+) -> Result<i32, i32> needs { port_guest_mem.GuestMemSys } {
+    if osfhandle == 0u64 || osfhandle == W32_INVALID_HANDLE { return .Err(win32_crt.EBADF) }
+    let is_char = is_crt_char_handle(h, osfhandle)
+    let is_pipe = if !is_char {
+        if std.sync.Shared.with(h.inner, { ri_h => take_slot_mt(h, SLOT_K32, ri_h.k32) }) is .Some(k32) {
+            let ok = win32_kernel32.peek_named_pipe(k32, osfhandle, 0u64, 0u32, 0u64, 0u64, 0u64) != 0u32
+                || win32_rt_base.tls_get_last_error() == 109u32
+            put_slot_with(h, SLOT_K32, move k32) { ri_h, sg_h => put_slot_staged(ri_h.k32, sg_h) }
+            ok
+        } else { false }
+    } else { false }
+    let acc = flags & 3i32
+    let readable = acc != CRT_O_WRONLY
+    let writable = acc == CRT_O_WRONLY || acc == CRT_O_RDWR
+    let append = (flags & CRT_O_APPEND) != 0i32
+    let mode = if (flags & win32_crt.CRT_O_TEXT) != 0i32 { win32_crt.CRT_O_TEXT } else { win32_crt.CRT_O_BINARY }
+    let fd = with_crt_files(h) { mut tbl =>
+        let f = alloc_free_fd(tbl)
+        if f < 0i32 { return -1i32 }
+        let oid = tbl.next_open_id
+        tbl.next_open_id += 1u64
+        tbl.opens.insert(oid, CrtOpenFile { k32_handle: osfhandle, readable, writable, append, refcount: 1u32, mode, raw_mode: mode, is_char_dev: is_char, is_pipe })
+        tbl.fds.insert(f, oid)
+        f
+    }
+    if fd < 0i32 { return .Err(win32_crt.ENOMEM) }
+    w1_publish_ioinfo_fd(h, fd, osfhandle.cast_signed(), crt_ioinfo_flags(mode), mode)
+    .Ok(fd)
+}
+
+priv fn w1_fd_pipe(
+    h: RunnerHandle, psize: u32, textmode: i32,
+) -> Result<(i32, i32), i32> needs { port_guest_mem.GuestMemSys } {
+    let mode = if (textmode & win32_crt.CRT_O_BINARY) != 0i32 { win32_crt.CRT_O_BINARY } else if (textmode & win32_crt.CRT_O_TEXT) != 0i32 { win32_crt.CRT_O_TEXT } else { win32_crt.CRT_O_BINARY }
+    let (rfd, wfd, rh, wh, err) = with_crt_files(h) { mut tbl =>
+        let scratch = ensure_crt_scratch(mut tbl)
+        if scratch == 0u64 { return (-1i32, -1i32, 0u64, 0u64, win32_crt.ENOMEM) }
+        let .Some(k32) = std.sync.Shared.with(h.inner, { ri_h => take_slot_mt(h, SLOT_K32, ri_h.k32) }) else { return (-1i32, -1i32, 0u64, 0u64, win32_crt.EIO) }
+        let ok = win32_kernel32.create_pipe(mut k32, scratch + CRT_SCRATCH_OUT, scratch + CRT_SCRATCH_OUT + 8u64, 0u64, psize)
+        let e = if ok == 0u32 { last_win32_errno() } else { 0i32 }
+        put_slot_with(h, SLOT_K32, move k32) { ri_h, sg_h => put_slot_staged(ri_h.k32, sg_h) }
+        if ok == 0u32 { return (-1i32, -1i32, 0u64, 0u64, e) }
+        let r_h = port_guest_mem.GuestMemSys.rd_u64(scratch + CRT_SCRATCH_OUT)
+        let w_h = port_guest_mem.GuestMemSys.rd_u64(scratch + CRT_SCRATCH_OUT + 8u64)
+        let f0 = alloc_free_fd(tbl)
+        if f0 < 0i32 { return (-1i32, -1i32, 0u64, 0u64, win32_crt.ENOMEM) }
+        let o0 = tbl.next_open_id
+        tbl.next_open_id += 1u64
+        tbl.opens.insert(o0, CrtOpenFile { k32_handle: r_h, readable: true, writable: false, append: false, refcount: 1u32, mode, raw_mode: mode, is_pipe: true })
+        tbl.fds.insert(f0, o0)
+        let f1 = alloc_free_fd(tbl)
+        if f1 < 0i32 { return (-1i32, -1i32, 0u64, 0u64, win32_crt.ENOMEM) }
+        let o1 = tbl.next_open_id
+        tbl.next_open_id += 1u64
+        tbl.opens.insert(o1, CrtOpenFile { k32_handle: w_h, readable: false, writable: true, append: false, refcount: 1u32, mode, raw_mode: mode, is_pipe: true })
+        tbl.fds.insert(f1, o1)
+        (f0, f1, r_h, w_h, 0i32)
+    }
+    if rfd < 0i32 { return .Err(err) }
+    let fl = crt_ioinfo_flags(mode) | 0x08u8
+    w1_publish_ioinfo_fd(h, rfd, rh.cast_signed(), fl, mode)
+    w1_publish_ioinfo_fd(h, wfd, wh.cast_signed(), fl, mode)
+    .Ok((rfd, wfd))
+}
+
+priv fn w1_crt_tmpfile(h: RunnerHandle) -> Result<u64, i32> needs { RunnerHostServices, RunnerBaseLayers } {
+    let dir = match w1_k32_temp_dir(h) { .Ok(d) => d, .Err(e) => return .Err(e) }
+    let pid = with_meta(h) { mut m => m.guest_pid }
+    let seq = with_crt_files(h) { mut tbl => let s = tbl.tmp_seq; tbl.tmp_seq += 1u64; s }
+    let p = "${dir}tmp_${pid}_${seq}.bin"
+    let (fd, err) = open_fd_internal(h, p, true, true, false, W32_CREATE_ALWAYS)
+    if fd < 0i32 { return .Err(err) }
+    let fp = wrap_fd_as_stream(h, fd)
+    if fp == 0u64 {
+        let _ = with_crt_files(h) { mut tbl => close_fd_locked(h, mut tbl, fd) }
+        let _ = w1_k32_delete_file_str(h, p)
+        return .Err(win32_crt.ENOMEM)
+    }
+    with_crt_files(h) { mut tbl => tbl.tmp_streams.insert(fp, p.clone()) }
+    .Ok(fp)
+}
+
+priv fn w1_crt_isatty(h: RunnerHandle, fd: i32) -> bool {
+    if fd >= 0i32 && fd <= 2i32 { return true }
+    with_crt_files(h) { tbl =>
+        let .Some(oid) = tbl.fds.lookup(fd) else { return false }
+        let .Some(of) = tbl.opens.lookup(oid) else { return false }
+        of.is_char_dev
+    }
+}
+
+priv fn w1_ext_stream_write(
+    h: RunnerHandle, stream_va: u64, bytes: [u8],
+) -> Option<u64> needs { RunnerHostServices, RunnerBaseLayers } {
+    if !is_managed_stream(h, stream_va) { return .None }
+    let (ok, _) = stream_write_host_bytes(h, stream_va, bytes)
+    .Some(if ok { bytes.len() } else { 0u64 })
+}
+
+priv fn w1_ext_stream_read_char(
+    h: RunnerHandle, stream_va: u64, wide: bool,
+) -> Option<i32> needs { RunnerHostServices, RunnerBaseLayers } {
+    if !is_managed_stream(h, stream_va) { return .None }
+    let r = if wide { w1_crt_stream_getwc(h, stream_va) } else { w1_crt_stream_getc(h, stream_va) }
+    match r {
+        .Handled(v) => .Some(if (wide && v == 0xFFFFu64) || (!wide && v == 0xFFFF_FFFFu64) { -1i32 } else { v.to_i32() })
+        .Error(_) => .Some(-1i32)
+        .NotManaged => .None
+    }
+}
+
+priv fn w1_ext_stream_unread_char(
+    h: RunnerHandle, stream_va: u64, wide: bool, ch: i32,
+) -> bool needs { port_guest_mem.GuestMemSys } {
+    if ch < 0i32 || (wide && ch == 0xFFFFi32) { return false }
+    with_crt_files(h) { mut tbl =>
+        let .Some(st) = tbl.streams.lookup(stream_va) else { return false }
+        if wide { crt_stream_push_unget_w(mut tbl, stream_va, (ch & 0xFFFFi32).to_u16()) }
+        else { crt_stream_push_unget(mut tbl, stream_va, (ch & 0xFFi32).to_u8()) }
+        let ns = st
+        ns.eof = false
+        tbl.streams.insert(stream_va, ns)
+        crt_sync_file_flags(stream_va, ns)
+        true
+    }
+}
+
+priv fn w1_sys_stat_fd(
+    h: RunnerHandle, fd: i32,
+) -> Result<win32_ucrt_sys.HostStat, win32_ucrt_sys.HostError> needs { RunnerHostServices, RunnerBaseLayers } {
+    with_crt_files(h) { mut tbl =>
+        let .Some(oid) = tbl.fds.lookup(fd) else { return .Err(.Errno { code: win32_crt.EBADF }) }
+        let .Some(of) = tbl.opens.lookup(oid) else { return .Err(.Errno { code: win32_crt.EBADF }) }
+        if of.is_char_dev { return .Ok(win32_ucrt_sys.HostStat { kind: 1u8, nlink: 1u16 }) }
+        if of.is_pipe { return .Ok(win32_ucrt_sys.HostStat { kind: 2u8, nlink: 1u16 }) }
+        let scratch = ensure_crt_scratch(mut tbl)
+        if scratch == 0u64 { return .Err(.Errno { code: win32_crt.ENOMEM }) }
+        let .Some(k32) = std.sync.Shared.with(h.inner, { ri_h => take_slot_mt(h, SLOT_K32, ri_h.k32) }) else { return .Err(.Errno { code: win32_crt.EIO }) }
+        let .Some(nt) = std.sync.Shared.with(h.inner, { ri_h => take_slot_mt(h, SLOT_NT, ri_h.nt) }) else {
+            put_slot_with(h, SLOT_K32, move k32) { ri_h, sg_h => put_slot_staged(ri_h.k32, sg_h) }
+            return .Err(.Errno { code: win32_crt.EIO })
+        }
+        let b = scratch + CRT_SCRATCH_OUT
+        let ok = win32_kernel32.get_file_information_by_handle(mut k32, nt, of.k32_handle, b)
+        let werr = if ok == 0u32 { win32_rt_base.tls_get_last_error() } else { 0u32 }
+        put_slot_with(h, SLOT_NT, move nt) { ri_h, sg_h => put_slot_staged(ri_h.nt, sg_h) }
+        put_slot_with(h, SLOT_K32, move k32) { ri_h, sg_h => put_slot_staged(ri_h.k32, sg_h) }
+        if ok == 0u32 { return .Err(.Win32 { code: if werr != 0u32 { werr } else { 6u32 } }) }
+        let sz_hi = port_guest_mem.GuestMemSys.rd_u32(b + 32u64).to_u64()
+        let sz_lo = port_guest_mem.GuestMemSys.rd_u32(b + 36u64).to_u64()
+        .Ok(win32_ucrt_sys.HostStat {
+            kind: 0u8
+            attrs: port_guest_mem.GuestMemSys.rd_u32(b)
+            nlink: (port_guest_mem.GuestMemSys.rd_u32(b + 40u64) & 0xFFFFu32).to_u16()
+            size: ((sz_hi << 32u32) | sz_lo).cast_signed()
+            atime_sec: filetime_to_unix(port_guest_mem.GuestMemSys.rd_u32(b + 12u64), port_guest_mem.GuestMemSys.rd_u32(b + 16u64))
+            mtime_sec: filetime_to_unix(port_guest_mem.GuestMemSys.rd_u32(b + 20u64), port_guest_mem.GuestMemSys.rd_u32(b + 24u64))
+            ctime_sec: filetime_to_unix(port_guest_mem.GuestMemSys.rd_u32(b + 4u64), port_guest_mem.GuestMemSys.rd_u32(b + 8u64))
+        })
+    }
+}
+
+priv fn w1_console_getch(
+    h: RunnerHandle,
+) -> Result<i32, win32_ucrt_sys.HostError> needs { RunnerHostServices, RunnerBaseLayers } {
+    if std.sync.Shared.with(h.inner, { ri_h => take_lazy_if_ready_once(ri_h.ext.w1.ucrt_io) }) is .Some(.Some(st)) {
+        let popped = win32_ucrt_io.ucrt_conio_pop_narrow(mut st)
+        put_lazy_with(h, move st) { ri_h, sg_h => put_lazy_staged(ri_h.ext.w1.ucrt_io, sg_h) }
+        if popped is .Some(v) { return .Ok(v & 0xFFi32) }
+    }
+    match w1_console_read_byte(h) {
+        .Ok(.Some(b)) => .Ok(b.to_i32())
+        .Ok(.None) => .Ok(-1i32)
+        .Err(e) => if e == win32_crt.ENOSYS { .Err(.Unsupported) } else { .Err(.Errno { code: e }) }
+    }
 }

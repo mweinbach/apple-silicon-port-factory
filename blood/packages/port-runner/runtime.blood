@@ -1142,6 +1142,9 @@ priv struct SharedMeta {
     reent_tm_slots: Map<u64, u64>
     eh_catch_plans: Map<u64, win32_crt.CxxCatchPlan>
     dxgi_waitables: Map<u64, u64>
+    thread_aliases: Map<u64, u64> = Map.new()
+    crt_locale_lock_owner: u64 = 0u64
+    crt_locale_lock_depth: u32 = 0u32
     boot_ns: u64
     kuser_va: u64
     kuser_is_direct: bool
@@ -6518,6 +6521,9 @@ priv fn dispatch_ntdll_call(
             }
         }
     }
+    if id == win32_ntdll.EXP_RTL_CAPTURE_STACK_BACK_TRACE {
+        return .Continue { rax: w1_capture_stack_back_trace(h, args.u32(0u64), args.u32(1u64), args.r8, args.r9).to_u64() }
+    }
     if id == win32_ntdll.EXP_NT_CLOSE && is_k32_child_tag(args.arg(0u64)) {
         if close_child_handle_runner(h, args.arg(0u64)) is .Some(ok) {
             let st = if ok != 0u32 { CP_ST_SUCCESS } else { CP_ST_INVALID_HANDLE }
@@ -7446,6 +7452,16 @@ priv fn dispatch_kernel32_call_body(
         )
         return .Continue { rax: ok.to_u64() }
     }
+    if id == win32_kernel32.EXP_RTL_CAPTURE_STACK_BACK_TRACE {
+        return .Continue { rax: w1_capture_stack_back_trace(h, args.u32(0u64), args.u32(1u64), args.r8, args.r9).to_u64() }
+    }
+    if id == win32_kernel32.EXP_GET_FILE_TYPE && is_crt_char_handle(h, args.arg(0u64)) {
+        win32_rt_base.tls_set_last_error(0u32)
+        return .Continue { rax: 2u64 }
+    }
+    if id == win32_kernel32.EXP_GET_HANDLE_INFORMATION && is_thread_handle(args.arg(0u64)) {
+        return .Continue { rax: get_thread_handle_info(h, args.arg(0u64), args.arg(1u64)).to_u64() }
+    }
     if id == win32_kernel32.EXP_CLOSE_HANDLE && is_thread_handle(args.arg(0u64)) {
         return .Continue { rax: close_thread_handle(h, args.arg(0u64)).to_u64() }
     }
@@ -8111,6 +8127,14 @@ priv fn dispatch_crt_call_body(
         }
         return .Continue { rax: args.rcx }
     }
+    if id == win32_crt.EXP_LOCK_LOCALES {
+        w1_crt_locale_lock(h)
+        return .Continue { rax: 0u64 }
+    }
+    if id == win32_crt.EXP_UNLOCK_LOCALES {
+        w1_crt_locale_unlock(h)
+        return .Continue { rax: 0u64 }
+    }
     if id == win32_crt.EXP_CEXIT {
         drain_crt_atexit(h)
         return .Continue { rax: 0u64 }
@@ -8173,7 +8197,7 @@ priv fn dispatch_crt_call_body(
             flags: 0u32
             thread_id_out_va: 0u64
         }
-        let th = spawn_guest_thread_opt_pin(h, req, true)
+        let th = spawn_guest_thread_full(h, req, true, true)
         return .Continue { rax: if th == 0u64 { std.u64.MAX } else { th } }
     }
     if id == win32_crt.EXP_MEMMOVE_S {
@@ -9867,6 +9891,9 @@ priv fn dispatch_host_call(
         .Msvcp(va) => dispatch_ext_msvcp_maybe_unlocked(
             h, ext_v, target, va, target_va, rcx, rdx, r8, r9, rsp, mut cpu,
         )
+        .MsvcpLegacy(va) if va == win32_msvcp_legacy.DISPATCH_BASE + 151u64 * win32_msvcp_legacy.DISPATCH_STRIDE => {
+            .Continue { rax: w1_capture_stack_back_trace(h, (rdx & 0xFFFF_FFFFu64).to_u32(), (r8 & 0xFFFF_FFFFu64).to_u32(), rcx, 0u64).to_u64() }
+        }
         other => dispatch_ext_target(h, ext_v, other, target_va, rcx, rdx, r8, r9, rsp, mut cpu)
     }
 
@@ -10807,8 +10834,6 @@ priv fn fast_leaf_crt_index(id: u32) -> Option<u64> {
     if id == win32_crt.EXP_MEMSET { return .Some(37u64) }
     if id == win32_crt.EXP_MEMCMP { return .Some(38u64) }
     if id == win32_crt.EXP_MEMCHR { return .Some(39u64) }
-    if id == win32_crt.EXP_LOCK_LOCALES { return .Some(40u64) }
-    if id == win32_crt.EXP_UNLOCK_LOCALES { return .Some(41u64) }
     if id == win32_crt.EXP_ISNAN { return .Some(42u64) }
     if id == win32_crt.EXP_FMAXF { return .Some(43u64) }
     if id == win32_crt.EXP_FMAX { return .Some(44u64) }
@@ -10873,8 +10898,6 @@ priv fn fast_leaf_crt_id(idx: u64) -> u32 {
         37u64 => win32_crt.EXP_MEMSET
         38u64 => win32_crt.EXP_MEMCMP
         39u64 => win32_crt.EXP_MEMCHR
-        40u64 => win32_crt.EXP_LOCK_LOCALES
-        41u64 => win32_crt.EXP_UNLOCK_LOCALES
         42u64 => win32_crt.EXP_ISNAN
         43u64 => win32_crt.EXP_FMAXF
         44u64 => win32_crt.EXP_FMAX
@@ -11281,10 +11304,6 @@ priv fn try_fast_leaf_crt(
         let a = std.f32.from_bits(cpu.xmm_get(0u8).0.to_u32())
         let b = std.f32.from_bits(cpu.xmm_get(1u8).0.to_u32())
         cpu.xmm_set(0u8, std.f32.atan2(a, b).to_bits().to_u64(), 0u64)
-        cpu.write_gpr(.RAX, 0u64)
-        return true
-    }
-    if id == win32_crt.EXP_LOCK_LOCALES || id == win32_crt.EXP_UNLOCK_LOCALES {
         cpu.write_gpr(.RAX, 0u64)
         return true
     }
@@ -13279,6 +13298,7 @@ priv fn execute_mapped_guest(
     cpu.write_gpr(.RSP, stack_base)
     cpu.jx.teb = teb_va
     init_w1_standard_streams(handle)
+    w1_init_ucrt_env(handle)
 
     // 1. Run `mapper.init_plan()` (TLS callbacks & `DllMain(DLL_PROCESS_ATTACH)`),
     //    then deliver any APCs queued during initialization before entering the image.

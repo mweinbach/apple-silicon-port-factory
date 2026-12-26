@@ -1,0 +1,63 @@
+// SPDX-License-Identifier: MIT OR Apache-2.0
+// Bounded legacy `printf` entry point shared with `win32_msvcrt_ext`.
+namespace win32_ucrt_io
+
+/// Result of `ucrt_format_legacy_bounded`.
+pub enum LegacyPrintfRes {
+    /// Retained leading code units (at most `limit`) plus total logical length.
+    Ok { units: Vec<u32>, total: u64 }
+    /// Invalid format string, argument index, or `%n` while disabled (`EINVAL`).
+    InvalidParam
+    /// Encoding or range conversion error (do not invoke invalid-parameter handler).
+    Conversion
+}
+
+/// Mode flags for `ucrt_format_legacy_bounded`.
+@derive(Copy, Default, Eq, Show)
+pub struct LegacyPrintfMode {
+    pub wide: bool = false
+    pub indexed: bool = false
+    pub secure: bool = false
+    pub pre80: bool = false
+    pub count_output: bool = false
+}
+
+/// Format a narrow or wide legacy `printf` format string (for `msvcrt.dll` or
+/// `msvcr80..120.dll`), retaining at most `limit` output code units while still
+/// tracking the full logical length up to `i32::MAX` (plus 1 for overflow).
+///
+/// Does not invoke UCRT's invalid-parameter handler; the caller dispatches its
+/// own legacy handler when `.InvalidParam` is returned.
+pub fn ucrt_format_legacy_bounded(
+    mut crt: win32_crt.CrtState,
+    fmt_va: u64,
+    mode: LegacyPrintfMode,
+    base_opts: u64,
+    loc_va: u64,
+    va_base: u64,
+    limit: u64,
+) -> LegacyPrintfRes needs { port_guest_mem.GuestMemSys, x86_eh.GuestDispatch, UcrtIoHost } {
+    let opts = base_opts | PRINTF_INT_LEGACY | PRINTF_INT_NO_INVPARAM
+    if !mode.pre80 {
+        opts = opts | PRINTF_INT_NO_C99_LEN
+    }
+    let saved_errno = get_errno(mut crt)
+    set_errno(mut crt, 0i32)
+    match format_ucrt_out_core(
+        mode.count_output, mut crt, fmt_va, mode.wide, opts, loc_va, va_base, mode.indexed, mode.secure, limit,
+    ) {
+        .Some(out) => {
+            set_errno(mut crt, saved_errno)
+            .Ok { units: move out.units, total: out.total }
+        }
+        .None => {
+            let err = get_errno(mut crt)
+            if err == win32_crt.EILSEQ || err == win32_crt.ERANGE {
+                .Conversion
+            } else {
+                set_errno(mut crt, saved_errno)
+                .InvalidParam
+            }
+        }
+    }
+}

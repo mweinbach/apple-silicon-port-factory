@@ -408,15 +408,27 @@ pub fn crt_locale_decimal_point_any(
     .None
 }
 
-priv fn active_locale_spec(state: CrtState) -> LocaleSpec {
+priv fn active_locale_spec(state: CrtState) -> LocaleSpec needs { port_guest_mem.GuestMemSys } {
+    let snap = crt_active_locale_snap(state)
     LocaleSpec {
-        cp: state.active_lc_cp
-        max_char: state.active_lc_max
-        lcid: state.active_lc_lcid
+        cp: snap.ctype_cp
+        max_char: snap.ctype_max
+        lcid: snap.ctype_lcid
     }
 }
 
-priv fn record_active_locale_spec(mut state: CrtState, category: i32, spec: LocaleSpec) {
+priv fn record_active_locale_spec(
+    mut state: CrtState,
+    category: i32,
+    spec: LocaleSpec,
+) needs { port_guest_mem.GuestMemSys } {
+    if crt_is_per_thread_locale(state) {
+        let tid = current_tid_u64()
+        let cur = state.thread_lc.get_cloned(tid) ?? state.global_lc
+        state.thread_lc.insert(tid, crt_apply_locale_snap_cat(cur, category, spec))
+        return
+    }
+    state.global_lc = crt_apply_locale_snap_cat(state.global_lc, category, spec)
     if category == CRT_LC_ALL || category == 2i32 {
         state.active_lc_cp = spec.cp
         state.active_lc_max = spec.max_char

@@ -186,17 +186,19 @@ priv fn w1_k32_delete_file_str(h: RunnerHandle, path: str) -> Result<(), u32> ne
 }
 
 priv fn w1_crt_close_stream(h: RunnerHandle, fp: u64) -> (i32, i32, bool) needs { RunnerHostServices, RunnerBaseLayers } {
-    let (rc, err, managed, tmp_path) = with_crt_files(h) { mut tbl =>
-        let .Some(st) = tbl.streams.remove(fp) else { return (0i32, 0i32, false, "") }
+    let (rc, err, managed, tmp_path, del_path) = with_crt_files(h) { mut tbl =>
+        let .Some(st) = tbl.streams.remove(fp) else { return (0i32, 0i32, false, "", "") }
         crt_stream_clear_unget(mut tbl, fp)
+        crt_stream_clear_rbuf(mut tbl, fp)
         let tp = tbl.tmp_streams.remove(fp) ?? ""
+        let dp = tbl.delete_on_close_streams.remove(fp) ?? ""
         tbl.free_iobs.push(fp)
         let (r, e) = close_fd_locked(h, mut tbl, st.fd)
-        (r, e, true, tp)
+        (r, e, true, tp, dp)
     }
-    if !tmp_path.is_empty() {
-        let _ = w1_k32_delete_file_str(h, tmp_path)
-    }
+    w1_flush_pending_ioinfo(h)
+    if !tmp_path.is_empty() { let _ = w1_k32_delete_file_str(h, tmp_path) }
+    if !del_path.is_empty() { let _ = w1_k32_delete_file_str(h, del_path) }
     (rc, err, managed)
 }
 
@@ -204,36 +206,41 @@ priv fn w1_crt_stream_read(h: RunnerHandle, fp: u64, buf_va: u64, count: u64) ->
     with_crt_files(h) { mut tbl =>
         let .Some(st) = tbl.streams.lookup(fp) else { return .NotManaged }
         let got: u64 = 0u64
-        let dst = buf_va
-        let rem = count
-        while rem > 0u64 {
+        while got < count {
             let .Some(b) = crt_stream_pop_unget(mut tbl, fp) else { break }
-            port_guest_mem.GuestMemSys.wr_u8(dst, b)
-            let ns = st
+            port_guest_mem.GuestMemSys.wr_u8(buf_va + got, b)
+            let ns = tbl.streams.lookup(fp) ?? st
             ns.eof = false
+            ns.dir = 1u8
             tbl.streams.insert(fp, ns)
+            crt_sync_file_flags(fp, ns)
             got += 1u64
-            dst += 1u64
-            rem -= 1u64
         }
+        while got < count {
+            let .Some(b) = crt_stream_pop_rbuf(mut tbl, fp) else { break }
+            port_guest_mem.GuestMemSys.wr_u8(buf_va + got, b)
+            got += 1u64
+        }
+        let rem = count - got
         if rem > 0u64 {
-            let (n, e) = fd_read_locked(h, mut tbl, st.fd, dst, rem)
+            let (n, e) = fd_read_locked(h, mut tbl, st.fd, buf_va + got, rem)
             if n < 0i64 {
                 if tbl.streams.lookup(fp) is .Some(cur) {
                     let ns = cur
                     ns.err = true
+                    ns.dir = 1u8
                     tbl.streams.insert(fp, ns)
+                    crt_sync_file_flags(fp, ns)
                 }
-                if got == 0u64 { return .Error(e) }
-                return .Handled(got)
+                return if got == 0u64 { .Error(e) } else { .Handled(got) }
             }
             got += n.cast_unsigned()
-            if got < count {
-                if tbl.streams.lookup(fp) is .Some(cur) {
-                    let ns = cur
-                    ns.eof = true
-                    tbl.streams.insert(fp, ns)
-                }
+            if tbl.streams.lookup(fp) is .Some(cur) {
+                let ns = cur
+                ns.dir = 1u8
+                if got < count { ns.eof = true }
+                tbl.streams.insert(fp, ns)
+                crt_sync_file_flags(fp, ns)
             }
         }
         .Handled(got)
@@ -243,13 +250,17 @@ priv fn w1_crt_stream_read(h: RunnerHandle, fp: u64, buf_va: u64, count: u64) ->
 priv fn w1_crt_stream_write(h: RunnerHandle, fp: u64, buf_va: u64, count: u64) -> win32_ucrt_io.HostStreamRes needs { RunnerHostServices, RunnerBaseLayers } {
     with_crt_files(h) { mut tbl =>
         let .Some(st) = tbl.streams.lookup(fp) else { return .NotManaged }
+        crt_stream_clear_rbuf(mut tbl, fp)
         let (n, e) = fd_write_locked(h, mut tbl, st.fd, buf_va, count)
+        let ns = st
+        ns.dir = 2u8
         if n < 0i64 {
-            let ns = st
             ns.err = true
             tbl.streams.insert(fp, ns)
+            crt_sync_file_flags(fp, ns)
             return .Error(e)
         }
+        tbl.streams.insert(fp, ns)
         .Handled(n.cast_unsigned())
     }
 }
@@ -257,41 +268,30 @@ priv fn w1_crt_stream_write(h: RunnerHandle, fp: u64, buf_va: u64, count: u64) -
 priv fn w1_crt_stream_getc(h: RunnerHandle, fp: u64) -> win32_ucrt_io.HostStreamRes needs { RunnerHostServices, RunnerBaseLayers } {
     with_crt_files(h) { mut tbl =>
         let .Some(st) = tbl.streams.lookup(fp) else { return .NotManaged }
-        if crt_stream_pop_unget(mut tbl, fp) is .Some(b) {
-            return .Handled(b.to_u64())
-        }
-        let scratch = ensure_crt_scratch(mut tbl)
-        if scratch == 0u64 { return .Error(win32_crt.ENOMEM) }
-        let (n, _) = fd_read_locked(h, mut tbl, st.fd, scratch + CRT_SCRATCH_BYTE, 1u64)
-        if n == 1i64 {
-            return .Handled(port_guest_mem.GuestMemSys.rd_u8(scratch + CRT_SCRATCH_BYTE).to_u64())
-        }
+        let (b, is_eof, is_err) = crt_stream_read_byte_buffered(h, mut tbl, fp, st)
         let ns = st
-        if n == 0i64 { ns.eof = true } else { ns.err = true }
+        ns.dir = 1u8
+        if is_eof { ns.eof = true }
+        if is_err { ns.err = true }
         tbl.streams.insert(fp, ns)
-        .Handled(0xFFFF_FFFFu64)
+        crt_sync_file_flags(fp, ns)
+        port_guest_mem.GuestMemSys.wr_u32(fp + win32_crt.IOB_OFF_CNT, 0u32)
+        .Handled(if b >= 0i32 { b.cast_unsigned().to_u64() } else { 0xFFFF_FFFFu64 })
     }
 }
 
 priv fn w1_crt_stream_getwc(h: RunnerHandle, fp: u64) -> win32_ucrt_io.HostStreamRes needs { RunnerHostServices, RunnerBaseLayers } {
     with_crt_files(h) { mut tbl =>
         let .Some(st) = tbl.streams.lookup(fp) else { return .NotManaged }
-        if crt_stream_pop_unget_w(mut tbl, fp) is .Some(wc) {
-            return .Handled(wc.to_u64())
-        }
-        if crt_stream_pop_unget(mut tbl, fp) is .Some(b) {
-            return .Handled(b.to_u64())
-        }
-        let scratch = ensure_crt_scratch(mut tbl)
-        if scratch == 0u64 { return .Error(win32_crt.ENOMEM) }
-        let (n, _) = fd_read_locked(h, mut tbl, st.fd, scratch + CRT_SCRATCH_BYTE, 1u64)
-        if n == 1i64 {
-            return .Handled(port_guest_mem.GuestMemSys.rd_u8(scratch + CRT_SCRATCH_BYTE).to_u64())
-        }
+        if crt_stream_pop_unget_w(mut tbl, fp) is .Some(wc) { return .Handled(wc.to_u64()) }
+        let (b, is_eof, is_err) = crt_stream_read_byte_buffered(h, mut tbl, fp, st)
         let ns = st
-        if n == 0i64 { ns.eof = true } else { ns.err = true }
+        ns.dir = 1u8
+        if is_eof { ns.eof = true }
+        if is_err { ns.err = true }
         tbl.streams.insert(fp, ns)
-        .Handled(0xFFFFu64)
+        crt_sync_file_flags(fp, ns)
+        .Handled(if b >= 0i32 { b.cast_unsigned().to_u64() } else { 0xFFFFu64 })
     }
 }
 
@@ -299,12 +299,16 @@ priv fn w1_crt_stream_seek64(h: RunnerHandle, fp: u64, offset: i64, origin: i32)
     if origin < 0i32 || origin > 2i32 { return .Error(win32_crt.EINVAL) }
     with_crt_files(h) { mut tbl =>
         let .Some(st) = tbl.streams.lookup(fp) else { return .NotManaged }
-        let (pos, e) = fd_seek_locked(h, mut tbl, st.fd, offset, origin.cast_unsigned())
+        let eff = if origin == 1i32 { offset - (crt_stream_rbuf_len(tbl, fp) + crt_stream_unget_len(tbl, fp)).cast_signed() } else { offset }
+        let (pos, e) = fd_seek_locked(h, mut tbl, st.fd, eff, origin.cast_unsigned())
         if pos < 0i64 { return .Error(e) }
         crt_stream_clear_unget(mut tbl, fp)
+        crt_stream_clear_rbuf(mut tbl, fp)
         let ns = st
         ns.eof = false
+        ns.dir = 0u8
         tbl.streams.insert(fp, ns)
+        crt_sync_file_flags(fp, ns)
         .Handled(0u64)
     }
 }
@@ -314,9 +318,8 @@ priv fn w1_crt_stream_tell64(h: RunnerHandle, fp: u64) -> win32_ucrt_io.HostStre
         let .Some(st) = tbl.streams.lookup(fp) else { return .NotManaged }
         let (p, e) = fd_seek_locked(h, mut tbl, st.fd, 0i64, W32_FILE_CURRENT)
         if p < 0i64 { return .Error(e) }
-        let ug = crt_stream_unget_len(tbl, fp).cast_signed()
-        let adj = if p >= ug { p - ug } else { 0i64 }
-        .Handled(adj.cast_unsigned())
+        let ug = (crt_stream_unget_len(tbl, fp) + crt_stream_rbuf_len(tbl, fp)).cast_signed()
+        .Handled((if p >= ug { p - ug } else { 0i64 }).cast_unsigned())
     }
 }
 
@@ -440,8 +443,7 @@ priv layer RunnerCrtdllHostHook(
 
     fn fputwc(ch: u16, stream_va: u64) -> Option<u32> {
         if is_managed_stream(h, stream_va) {
-            let one: [u8; 1] = [(ch & 0xFFu16).to_u8()]
-            let (ok, _) = stream_write_host_bytes(h, stream_va, one)
+            let (ok, _) = crt_stream_write_wc(h, stream_va, ch)
             return .Some(if ok { ch.to_u32() } else { 0xFFFFu32 })
         }
         let .Some(crt) = std.sync.Shared.with(h.inner) { ri_h => take_slot_mt(h, SLOT_CRT, ri_h.crt) } else { return .None }
@@ -457,15 +459,7 @@ priv layer RunnerCrtdllHostHook(
         .None
     }
 
-    fn flsbuf(ch: i32, stream_va: u64) -> Option<i32> {
-        let b = (ch & 0xFFi32).to_u8()
-        if is_managed_stream(h, stream_va) {
-            let one: [u8; 1] = [b]
-            let (ok, _) = stream_write_host_bytes(h, stream_va, one)
-            return .Some(if ok { b.to_i32() } else { -1i32 })
-        }
-        .None
-    }
+    fn flsbuf(ch: i32, stream_va: u64) -> Option<i32> { w1_crt_stream_flsbuf(h, ch, stream_va) }
 
     fn get_main_args(_argc_out: u64, _argv_out: u64, _envp_out: u64, _expand: i32) -> Option<()> { .None }
 }
@@ -477,12 +471,13 @@ priv layer RunnerUcrtIoHost(
 
     fn fd_open(path: str, oflag: i32, _shflag: i32, _pmode: i32) -> Result<i32, i32> {
         let .Some((r, w, app, disp)) = parse_open_flags(oflag) else { return .Err(win32_crt.EINVAL) }
-        let (fd, err) = open_fd_internal(h, path, r, w, app, disp)
+        let (fd, err) = open_fd_with_mode(h, path, r, w, app, disp, do_open_mode(oflag))
         if fd < 0i32 { .Err(err) } else { .Ok(fd) }
     }
 
     fn fd_close(fd: i32) -> Result<(), i32> {
         let (rc, err) = with_crt_files(h) { mut tbl => close_fd_locked(h, mut tbl, fd) }
+        w1_flush_pending_ioinfo(h)
         if rc < 0i32 { .Err(err) } else { .Ok(()) }
     }
 
@@ -536,51 +531,8 @@ priv layer RunnerUcrtIoHost(
 
     fn fd_locking(_fd: i32, _mode: i32, _bytes: i32) -> Result<(), i32> { .Err(win32_crt.ENOSYS) }
 
-    fn fd_open_osfhandle(osfhandle: u64, flags: i32) -> Result<i32, i32> {
-        if osfhandle == 0u64 || osfhandle == W32_INVALID_HANDLE { return .Err(win32_crt.EBADF) }
-        let acc = flags & 3i32
-        let readable = acc != CRT_O_WRONLY
-        let writable = acc == CRT_O_WRONLY || acc == CRT_O_RDWR
-        let append = (flags & CRT_O_APPEND) != 0i32
-        let (fd, err) = with_crt_files(h) { mut tbl =>
-            let fd = alloc_free_fd(tbl)
-            if fd < 0i32 { return (-1i32, win32_crt.ENOMEM) }
-            let oid = tbl.next_open_id
-            tbl.next_open_id += 1u64
-            tbl.opens.insert(oid, CrtOpenFile { k32_handle: osfhandle, readable, writable, append, refcount: 1u32 })
-            tbl.fds.insert(fd, oid)
-            (fd, 0i32)
-        }
-        if fd < 0i32 { .Err(err) } else { .Ok(fd) }
-    }
-
-    fn fd_pipe(psize: u32, _textmode: i32) -> Result<(i32, i32), i32> {
-        let (rfd, wfd, err) = with_crt_files(h) { mut tbl =>
-            let scratch = ensure_crt_scratch(mut tbl)
-            if scratch == 0u64 { return (-1i32, -1i32, win32_crt.ENOMEM) }
-            let .Some(k32) = std.sync.Shared.with(h.inner) { ri_h => take_slot_mt(h, SLOT_K32, ri_h.k32) } else { return (-1i32, -1i32, win32_crt.EIO) }
-            let ok = win32_kernel32.create_pipe(mut k32, scratch + CRT_SCRATCH_OUT, scratch + CRT_SCRATCH_OUT + 8u64, 0u64, psize)
-            let e = if ok == 0u32 { last_win32_errno() } else { 0i32 }
-            put_slot_with(h, SLOT_K32, move k32) { ri_h, sg_h => put_slot_staged(ri_h.k32, sg_h) }
-            if ok == 0u32 { return (-1i32, -1i32, e) }
-            let rh = port_guest_mem.GuestMemSys.rd_u64(scratch + CRT_SCRATCH_OUT)
-            let wh = port_guest_mem.GuestMemSys.rd_u64(scratch + CRT_SCRATCH_OUT + 8u64)
-            let fd0 = alloc_free_fd(tbl)
-            if fd0 < 0i32 { return (-1i32, -1i32, win32_crt.ENOMEM) }
-            let o0 = tbl.next_open_id
-            tbl.next_open_id += 1u64
-            tbl.opens.insert(o0, CrtOpenFile { k32_handle: rh, readable: true, writable: false, append: false, refcount: 1u32 })
-            tbl.fds.insert(fd0, o0)
-            let fd1 = alloc_free_fd(tbl)
-            if fd1 < 0i32 { return (-1i32, -1i32, win32_crt.ENOMEM) }
-            let o1 = tbl.next_open_id
-            tbl.next_open_id += 1u64
-            tbl.opens.insert(o1, CrtOpenFile { k32_handle: wh, readable: false, writable: true, append: false, refcount: 1u32 })
-            tbl.fds.insert(fd1, o1)
-            (fd0, fd1, 0i32)
-        }
-        if rfd < 0i32 { .Err(err) } else { .Ok((rfd, wfd)) }
-    }
+    fn fd_open_osfhandle(osfhandle: u64, flags: i32) -> Result<i32, i32> { w1_fd_open_osfhandle(h, osfhandle, flags) }
+    fn fd_pipe(psize: u32, textmode: i32) -> Result<(i32, i32), i32> { w1_fd_pipe(h, psize, textmode) }
 
     fn stream_fdopen(fd: i32, _mode: str) -> Result<u64, i32> {
         let fp = wrap_fd_as_stream(h, fd)
@@ -600,32 +552,9 @@ priv layer RunnerUcrtIoHost(
         .Ok(fp)
     }
 
-    fn stream_tmpfile() -> Result<u64, i32> {
-        let dir = match w1_k32_temp_dir(h) {
-            .Ok(d) => d
-            .Err(e) => return .Err(e)
-        }
-        let pid = with_meta(h) { mut m => m.guest_pid }
-        let seq = with_crt_files(h) { mut tbl =>
-            let s = tbl.tmp_seq
-            tbl.tmp_seq += 1u64
-            s
-        }
-        let path = "${dir}tmp_${pid}_${seq}.bin"
-        let (fd, err) = open_fd_internal(h, path, true, true, false, W32_CREATE_ALWAYS)
-        if fd < 0i32 { return .Err(err) }
-        let fp = wrap_fd_as_stream(h, fd)
-        if fp == 0u64 {
-            let _ = with_crt_files(h) { mut tbl => close_fd_locked(h, mut tbl, fd) }
-            let _ = w1_k32_delete_file_str(h, path)
-            return .Err(win32_crt.ENOMEM)
-        }
-        with_crt_files(h) { mut tbl => tbl.tmp_streams.insert(fp, path.clone()) }
-        .Ok(fp)
-    }
-
+    fn stream_tmpfile() -> Result<u64, i32> { w1_crt_tmpfile(h) }
     fn stream_popen(_command: str, _mode: str) -> Result<u64, i32> { .Err(win32_crt.ENOSYS) }
-    fn stream_pclose(_stream_va: u64) -> Result<i32, i32> { .Err(win32_crt.ENOSYS) }
+    fn stream_pclose(_stream_va: u64) -> Result<i32, i32> { .Err(win32_crt.EBADF) }
 
     fn stream_close(stream_va: u64) -> win32_ucrt_io.HostStreamRes {
         let (rc, err, managed) = w1_crt_close_stream(h, stream_va)
@@ -634,7 +563,7 @@ priv layer RunnerUcrtIoHost(
     }
 
     fn stream_flush(stream_va: u64) -> win32_ucrt_io.HostStreamRes {
-        if is_managed_stream(h, stream_va) { .Handled(0u64) } else { .NotManaged }
+        if is_managed_stream(h, stream_va) { .Handled(w1_crt_fflush_stream(h, stream_va, false).cast_unsigned().to_u64()) } else { .NotManaged }
     }
 
     fn stream_clearerr(stream_va: u64) -> win32_ucrt_io.HostStreamRes {
@@ -644,6 +573,7 @@ priv layer RunnerUcrtIoHost(
                 ns.eof = false
                 ns.err = false
                 tbl.streams.insert(stream_va, ns)
+                crt_sync_file_flags(stream_va, ns)
                 true
             } else {
                 false
@@ -676,6 +606,7 @@ priv layer RunnerUcrtIoHost(
             let ns = st
             ns.eof = false
             tbl.streams.insert(stream_va, ns)
+            crt_sync_file_flags(stream_va, ns)
             .Handled(ch.to_u64())
         }
     }
@@ -684,8 +615,7 @@ priv layer RunnerUcrtIoHost(
 
     fn stream_putwc(stream_va: u64, wc: u16) -> win32_ucrt_io.HostStreamRes {
         if !is_managed_stream(h, stream_va) { return .NotManaged }
-        let one: [u8; 1] = [(wc & 0xFFu16).to_u8()]
-        let (ok, err) = stream_write_host_bytes(h, stream_va, one)
+        let (ok, err) = crt_stream_write_wc(h, stream_va, wc)
         if ok { .Handled(wc.to_u64()) } else { .Error(err) }
     }
 
@@ -696,6 +626,7 @@ priv layer RunnerUcrtIoHost(
             let ns = st
             ns.eof = false
             tbl.streams.insert(stream_va, ns)
+            crt_sync_file_flags(stream_va, ns)
             .Handled(wc.to_u64())
         }
     }
@@ -725,10 +656,9 @@ priv layer RunnerUcrtIoHost(
     }
 
     fn stream_flush_all() -> Result<i32, i32> {
-        let _ = win32_crt.CrtStdio.flush(win32_crt.STREAM_STDOUT)
-        let _ = win32_crt.CrtStdio.flush(win32_crt.STREAM_STDERR)
+        let _ = w1_crt_fflush_stream(h, 0u64, true)
         let n = with_crt_files(h) { tbl => tbl.streams.len().to_i32() }
-        .Ok(n + 2i32)
+        .Ok(n + 3i32)
     }
 
     fn can_lower_maxstdio(new_limit: i32) -> bool {
@@ -748,21 +678,15 @@ priv layer RunnerUcrtIoHost(
     fn temp_dir() -> Result<str, i32> { w1_k32_temp_dir(h) }
     fn process_id() -> u32 { with_meta(h) { mut m => m.guest_pid } }
 
-    fn console_write_bytes(bytes: [u8]) -> Result<u64, i32> {
-        .Ok(win32_crt.CrtStdio.write(win32_crt.STREAM_STDOUT, bytes))
-    }
-
-    fn console_write_wide(units: [u16]) -> Result<u64, i32> {
-        let s = w1_utf16_to_str_lossy(units)
-        let _ = win32_crt.CrtStdio.write(win32_crt.STREAM_STDOUT, std.bytes.of_str(s).view_of())
-        .Ok(units.len())
-    }
-
-    fn console_read_byte(_line_mode: bool) -> Result<Option<u8>, i32> { .Err(win32_crt.ENOSYS) }
-    fn console_read_wide(_line_mode: bool) -> Result<Option<u16>, i32> { .Err(win32_crt.ENOSYS) }
-    fn ctype_codepage(_locale_va: u64) -> u32 { 0u32 }
+    fn console_write_bytes(bytes: [u8]) -> Result<u64, i32> { w1_console_write_bytes(h, bytes) }
+    fn console_write_wide(units: [u16]) -> Result<u64, i32> { w1_console_write_wide(h, units) }
+    fn console_read_byte(_line_mode: bool) -> Result<Option<u8>, i32> { w1_console_read_byte(h) }
+    fn console_read_wide(_line_mode: bool) -> Result<Option<u16>, i32> { w1_console_read_wide(h) }
+    fn ctype_codepage(locale_va: u64) -> u32 { if locale_va == 0u64 { w1_cached_ctype_cp(h) } else { 0u32 } }
     fn mbcs_codepage(_locale_va: u64) -> u32 { 0u32 }
-    fn numeric_decimal(_locale_va: u64) -> str { "." }
+    fn numeric_decimal(locale_va: u64) -> str { if locale_va == 0u64 { w1_cached_decimal(h) } else { "." } }
+    fn mb_decode_cp(cp: u32, bytes: [u8]) -> Option<u16> { w1_icu_mb_decode_cp(cp, bytes) }
+    fn wc_encode_cp(cp: u32, wc: u16) -> Option<Vec<u8>> { w1_icu_wc_encode_cp(cp, wc) }
 }
 
 priv fn w1_k32_cwd_str(h: RunnerHandle) -> Result<str, u32> needs { RunnerHostServices, RunnerBaseLayers } {
@@ -964,7 +888,7 @@ priv layer RunnerUcrtSysHost(
         put_slot_with(ctx.h, SLOT_K32, move k32) { ri_h, sg_h => put_slot_staged(ri_h.k32, sg_h) }
     }
 
-    fn os_wide_env_block() -> Option<Vec<u16>> { .None }
+    fn os_wide_env_block() -> Option<Vec<u16>> { w1_os_wide_env_block(ctx.h) }
 
     fn cwd() -> str fails { win32_ucrt_sys.HostError } {
         match w1_k32_cwd_str(ctx.h) {
@@ -999,10 +923,12 @@ priv layer RunnerUcrtSysHost(
     }
 
     fn remove_dir(path: str) fails { win32_ucrt_sys.HostError } {
+        if crt_check_rmdir(ctx.h, path) is .Err((_, c)) { fail .Win32 { code: c } }
         if w1_sys_remove_dir(ctx.h, path) is .Err(c) { fail .Win32 { code: c } }
     }
 
     fn delete_file(path: str) fails { win32_ucrt_sys.HostError } {
+        if crt_check_delete_or_rename(ctx.h, path, true) is .Err((_, c)) { fail .Win32 { code: c } }
         if w1_k32_delete_file_str(ctx.h, path) is .Err(c) { fail .Win32 { code: c } }
     }
 
@@ -1014,13 +940,22 @@ priv layer RunnerUcrtSysHost(
     }
 
     fn stat_path(path: str) -> win32_ucrt_sys.HostStat fails { win32_ucrt_sys.HostError } {
+        if crt_is_nul_path(path) {
+            return win32_ucrt_sys.HostStat { kind: 1u8, attrs: 0u32, nlink: 1u16, size: 0i64, atime_sec: 0i64, mtime_sec: 0i64, ctime_sec: 0i64 }
+        }
+        if crt_is_drive_only_path(path) { fail .Win32 { code: 2u32 } }
         match w1_sys_stat_path(ctx.h, path) {
             .Ok(st) => st
             .Err(c) => fail .Win32 { code: c }
         }
     }
 
-    fn stat_fd(_fd: i32) -> win32_ucrt_sys.HostStat fails { win32_ucrt_sys.HostError } { fail .Unsupported }
+    fn stat_fd(fd: i32) -> win32_ucrt_sys.HostStat fails { win32_ucrt_sys.HostError } {
+        match w1_sys_stat_fd(ctx.h, fd) {
+            .Ok(st) => st
+            .Err(e) => fail e
+        }
+    }
 
     fn find_first(pattern: str) -> (u64, win32_ucrt_sys.HostFindEntry) fails { win32_ucrt_sys.HostError } {
         match w1_sys_find_first(ctx.h, pattern) {
@@ -1141,8 +1076,13 @@ priv layer RunnerUcrtSysHost(
     }
     fn has_command_interpreter() -> bool { false }
     fn system_command(_command: str) -> i32 fails { win32_ucrt_sys.HostError } { fail .Unsupported }
-    fn console_getch() -> i32 fails { win32_ucrt_sys.HostError } { fail .Unsupported }
-    fn console_kbhit() -> i32 { 0i32 }
+    fn console_getch() -> i32 fails { win32_ucrt_sys.HostError } {
+        match w1_console_getch(ctx.h) {
+            .Ok(c) => c
+            .Err(e) => fail e
+        }
+    }
+    fn console_kbhit() -> i32 { w1_console_kbhit(ctx.h) }
     fn heap_expand(_ptr: u64, _new_size: u64) -> u64 fails { win32_ucrt_sys.HostError } { fail .Unsupported }
     fn heap_min() fails { win32_ucrt_sys.HostError } { fail .Unsupported }
     fn heap_walk(_prev_ptr: u64) -> win32_ucrt_sys.HostWalkResult { .Unsupported }
@@ -1153,7 +1093,12 @@ priv layer RunnerUcrtSysHost(
     }
     fn decode_mb_char(_cp: u32, _ch: u32) -> Option<u16> { .None }
     fn compare_locale_utf16(_bcp47: str, _ic: bool, _a: [u16], _b: [u16]) -> i32 fails { win32_ucrt_sys.HostError } { fail .Unsupported }
-    fn sort_key_utf16(_bcp47: str, _units: [u16]) -> Vec<u8> fails { win32_ucrt_sys.HostError } { fail .Unsupported }
+    fn sort_key_utf16(bcp47: str, units: [u16]) -> Vec<u8> fails { win32_ucrt_sys.HostError } {
+        match w1_icu_sort_key_utf16(bcp47, units) {
+            .Some(k) => move k
+            .None => fail .Unsupported
+        }
+    }
     fn flush_all_streams() {
         let _ = win32_crt.CrtStdio.flush(win32_crt.STREAM_STDOUT)
         let _ = win32_crt.CrtStdio.flush(win32_crt.STREAM_STDERR)
@@ -1295,7 +1240,7 @@ priv layer RunnerMsvcrtExtHost(
         with_crt_files(ctx.h) { tbl => if tbl.fds.contains(fd) { 0i32 } else { win32_crt.EBADF } }
     }
     fn fs_setmode(fd: i32, mode: i32) -> Result<i32, i32> { crt_fd_setmode(ctx.h, fd, mode) }
-    fn fs_isatty(fd: i32) -> bool { fd >= 0i32 && fd <= 2i32 }
+    fn fs_isatty(fd: i32) -> bool { w1_crt_isatty(ctx.h, fd) }
     fn fs_access(path_va: u64, wide: bool, mode: i32) -> i32 {
         let .Some(p) = w1_read_guest_cstr_opt(path_va, wide) else { return win32_crt.EINVAL }
         match w1_k32_file_attrs(ctx.h, p) {
@@ -1310,16 +1255,13 @@ priv layer RunnerMsvcrtExtHost(
             .Err(e) => win32_err_to_errno(e)
         }
     }
-    fn fs_pclose(_stream_va: u64) -> Result<i32, i32> { .Err(win32_crt.ENOSYS) }
+    fn fs_pclose(_stream_va: u64) -> Result<i32, i32> { .Err(win32_crt.EBADF) }
     fn fs_file_exists(path: str) -> bool { w1_k32_file_attrs(ctx.h, path).is_ok() }
     fn fs_setmaxstdio(limit: i32) -> Option<i32> {
         if limit < 512i32 || limit > 8192i32 { .None } else { .Some(limit) }
     }
     fn console_read_line(_wide: bool, _max_chars: u64) -> Option<Vec<u8>> { .None }
-    fn console_write(bytes: [u8]) -> Option<bool> {
-        let _ = win32_crt.CrtStdio.write(win32_crt.STREAM_STDOUT, bytes)
-        .Some(true)
-    }
+    fn console_write(bytes: [u8]) -> Option<bool> { .Some(w1_console_write_bytes(ctx.h, bytes).is_ok()) }
     fn stdin_read_line(_max_chars: u64) -> Option<Vec<u8>> { .None }
     fn spawn_process(mode: i32, name: str, argv: [str], has_env: bool, envp: [str], _use_path: bool) -> Result<i64, i32> {
         let cmdline = w1_join_argv(argv)
@@ -1339,30 +1281,42 @@ priv layer RunnerMsvcrtExtHost(
             }
         }
     }
-    // `SLOT_CRT` is held across `RunnerMsvcrtExtHost`; keep `spawn_thread` honest
-    // so newly spawned worker startup cannot contend on `SLOT_CRT`.
-    fn spawn_thread(_entry_va: u64, _arg_va: u64, _stack_size: u32, _suspended: bool) -> Result<(u64, u32), u32> { .Err(win32_msvcrt_ext.ERROR_NOT_SUPPORTED) }
+    fn spawn_thread(entry_va: u64, arg_va: u64, stack_size: u32, suspended: bool) -> Result<(u64, u32), u32> {
+        w1_msvcrt_spawn_thread(ctx.h, entry_va, arg_va, stack_size, suspended)
+    }
     fn close_handle(handle: u64) -> bool {
         if handle == 0u64 { return false }
+        if is_thread_handle(handle) { return close_thread_handle(ctx.h, handle) != 0u32 }
         let .Some(nt) = std.sync.Shared.with(ctx.h.inner) { ri_h => take_slot_mt(ctx.h, SLOT_NT, ri_h.nt) } else { return false }
         let ok = win32_kernel32.close_handle(mut nt, handle) != 0u32
         put_slot_with(ctx.h, SLOT_NT, move nt) { ri_h, sg_h => put_slot_staged(ri_h.nt, sg_h) }
         ok
     }
-    fn wait_handle(_handle: u64, _timeout_ms: u32) -> u32 { win32_msvcrt_ext.WAIT_FAILED }
-    fn thread_exit_code(_handle: u64) -> Option<u32> { .None }
-    fn capture_previous_context(_out_ctx_va: u64) -> bool { false }
-    fn capture_callstack(_out_va: u64, _skip: u32, _count: u32) -> u16 { 0u16 }
+    fn wait_handle(handle: u64, timeout_ms: u32) -> u32 {
+        match wait_single_unlocked(ctx.h, handle, timeout_ms, 0u32) {
+            .Done(rc) => rc
+            _ => win32_msvcrt_ext.WAIT_FAILED
+        }
+    }
+    fn thread_exit_code(handle: u64) -> Option<u32> { w1_thread_exit_code_opt(ctx.h, handle) }
+    fn capture_previous_context(out_ctx_va: u64) -> bool { w1_capture_previous_context(ctx.h, out_ctx_va) }
+    fn capture_callstack(out_va: u64, skip: u32, count: u32) -> u16 { w1_capture_stack_back_trace(ctx.h, skip, count, out_va, 0u64) }
     fn nls_get_string_type_w(info_type: u32, src_va: u64, cch_src: i32, out_va: u64) -> i32 {
         win32_kernel32.get_string_type_w(info_type, src_va, cch_src, out_va).cast_signed()
     }
-    fn nls_lc_map_string_w(_l: u32, _f: u32, _s: u64, _sl: i32, _d: u64, _dl: i32) -> i32 { 0i32 }
-    fn nls_enum_system_locales_ex(_cb: u64, _f: u32, _p: u64) -> i32 { 0i32 }
-    fn nls_get_date_format_ex(_l: u64, _f: u32, _st: u64, _fmt: u64, _o: u64, _cap: i32) -> i32 { 0i32 }
+    fn nls_lc_map_string_w(_l: u32, flags: u32, s: u64, sl: i32, d: u64, dl: i32) -> i32 {
+        w1_nls_lcmap_ex(0u64, flags, s, sl, d, dl)
+    }
+    fn nls_enum_system_locales_ex(cb: u64, f: u32, p: u64) -> i32 { w1_enum_system_locales_ex(ctx.h, cb, f, p) }
+    fn nls_get_date_format_ex(_l: u64, f: u32, st: u64, fmt: u64, o: u64, cap: i32) -> i32 {
+        win32_kernel32.get_date_format_w(0x0409u32, f, st, fmt, o, cap)
+    }
     fn nls_compare_string_ex(locale_va: u64, flags: u32, a_va: u64, al: i32, b_va: u64, bl: i32) -> i32 {
         win32_kernel32.compare_string_ex(locale_va, flags, a_va, al, b_va, bl)
     }
-    fn nls_lc_map_string_ex(_l: u64, _f: u32, _s: u64, _sl: i32, _d: u64, _dl: i32) -> i32 { 0i32 }
+    fn nls_lc_map_string_ex(l: u64, f: u32, s: u64, sl: i32, d: u64, dl: i32) -> i32 {
+        w1_nls_lcmap_ex(l, f, s, sl, d, dl)
+    }
     fn undname(mangled: str, flags: u32) -> Option<str> { .Some(win32_ucrt_sys.demangle_msvc(mangled, flags)) }
     fn random_u32() -> Option<u32> {
         let buf: [u8; 4] = [0u8; 4]
@@ -1430,4 +1384,12 @@ priv layer RunnerMsvcrtExtHost(
         .Some(0i32)
     }
     fn wide_ctype1(_wc: u16) -> Option<u16> { .None }
+    fn stream_write(stream_va: u64, bytes: [u8]) -> Option<u64> { w1_ext_stream_write(ctx.h, stream_va, bytes) }
+    fn stream_read_char(stream_va: u64, wide: bool) -> Option<i32> { w1_ext_stream_read_char(ctx.h, stream_va, wide) }
+    fn stream_unread_char(stream_va: u64, wide: bool, ch: i32) -> bool { w1_ext_stream_unread_char(ctx.h, stream_va, wide, ch) }
+    fn console_scan_key(wide: bool) -> i32 { w1_console_scan_key(ctx.h, wide) }
+    fn console_unscan_key(wide: bool, ch: i32) { w1_console_unscan_key(ctx.h, wide, ch) }
+    fn mb_decode_cp(cp: u32, bytes: [u8]) -> Option<u16> { w1_icu_mb_decode_cp(cp, bytes) }
+    fn wc_encode_cp(cp: u32, wc: u16) -> Option<Vec<u8>> { w1_icu_wc_encode_cp(cp, wc) }
+    fn stream_tmpfile() -> Result<u64, i32> { w1_crt_tmpfile(ctx.h) }
 }

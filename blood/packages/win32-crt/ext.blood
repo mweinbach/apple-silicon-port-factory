@@ -1041,12 +1041,18 @@ pub fn crt_strtod(
         let _ = crt_set_errno(mut state, EINVAL)
         return 0.0
     }
+    let dec = crt_active_numeric_decimal(state)
     let raw: Vec<u8> = []
     let i: u64 = 0
     while i < 1024 {
         let .Some(b) = guest_read_u8(s_va + i) else { break }
         if b == 0u8 { break }
-        raw.push(b)
+        if dec != '.' {
+            if b == '.' { break }
+            raw.push(if b == dec { '.' } else { b })
+        } else {
+            raw.push(b)
+        }
         i += 1
     }
     let (v, used) = parse_f64_prefix(mut state, raw.view_of())

@@ -16,6 +16,9 @@ pub const PRINTF_LEGACY_WIDE_SPECIFIERS: u64 = 4u64
 pub const PRINTF_LEGACY_MSVCRT_COMPAT: u64 = 8u64
 pub const PRINTF_LEGACY_THREE_DIGIT_EXP: u64 = 0x10u64
 pub const PRINTF_STANDARD_ROUNDING: u64 = 0x20u64
+priv const PRINTF_INT_LEGACY: u64 = 1u64 << 60u64
+priv const PRINTF_INT_NO_C99_LEN: u64 = 1u64 << 61u64
+priv const PRINTF_INT_NO_INVPARAM: u64 = 1u64 << 62u64
 
 priv const PRINTF_ARG_MAX: u64 = 100u64
 priv const PRINTF_EXACT_DECIMALS: u64 = 1074u64
@@ -718,7 +721,7 @@ priv fn append_wide_text(
     cp: u32,
     has_prec: bool,
     precision: u64,
-) -> bool needs { port_guest_mem.GuestMemSys } {
+) -> bool needs { port_guest_mem.GuestMemSys, UcrtIoHost } {
     let input = if has_len { length } else { std.u64.MAX }
     let limit = if has_prec { precision } else { std.u64.MAX }
     let pos: u64 = 0u64
@@ -759,7 +762,7 @@ priv fn append_narrow_text(
     cp: u32,
     has_prec: bool,
     precision: u64,
-) -> bool needs { port_guest_mem.GuestMemSys } {
+) -> bool needs { port_guest_mem.GuestMemSys, UcrtIoHost } {
     let limit = if has_prec { precision } else { std.u64.MAX }
     if !out.wide || cp == 0u32 {
         let n: u64 = if has_len {
@@ -832,8 +835,20 @@ priv fn is_known_conv(c: u8) -> bool {
     }
 }
 
+priv fn is_int_verb(c: u32) -> bool {
+    c < 128u32 && match c.to_u8() { 'd' | 'i' | 'o' | 'u' | 'x' | 'X' => true, _ => false }
+}
+
+priv fn pf_invalid(mut crt: win32_crt.CrtState, opts: u64) needs { port_guest_mem.GuestMemSys, x86_eh.GuestDispatch } {
+    if (opts & PRINTF_INT_NO_INVPARAM) != 0u64 {
+        set_errno(mut crt, win32_crt.EINVAL)
+    } else {
+        let _ = invalid_param(mut crt, win32_crt.EINVAL)
+    }
+}
+
 priv fn format_pass(
-    state: UcrtIoState,
+    count_output: bool,
     mut crt: win32_crt.CrtState,
     fmt_va: u64,
     wide: bool,
@@ -846,6 +861,8 @@ priv fn format_pass(
     mut slots: PrintfSlots,
 ) -> bool needs { port_guest_mem.GuestMemSys, x86_eh.GuestDispatch, UcrtIoHost } {
     let seq = win32_crt.PrintfArgs.from_va_list(va_base)
+    let is_legacy = (opts & PRINTF_INT_LEGACY) != 0u64
+    let c99_len = (opts & PRINTF_INT_NO_C99_LEN) == 0u64
     let wide_default = wide && (opts & PRINTF_LEGACY_WIDE_SPECIFIERS) != 0u64
     let i: u64 = 0u64
     while true {
@@ -902,7 +919,7 @@ priv fn format_pass(
                 if !slots_record(mut slots, w_has_idx, w_slot, .Int) { return false }
             } else {
                 if va_base == 0u64 {
-                    let _ = invalid_param(mut crt, win32_crt.EINVAL)
+                    pf_invalid(mut crt, opts)
                     return false
                 }
                 w = if w_has_idx {
@@ -947,7 +964,7 @@ priv fn format_pass(
                     if !slots_record(mut slots, p_has_idx, p_slot, .Int) { return false }
                 } else {
                     if va_base == 0u64 {
-                        let _ = invalid_param(mut crt, win32_crt.EINVAL)
+                        pf_invalid(mut crt, opts)
                         return false
                     }
                     p = if p_has_idx {
@@ -988,7 +1005,7 @@ priv fn format_pass(
             if u > 0x7Fu32 { break }
             match u.to_u8() {
                 'h' => {
-                    if fmt_at(fmt_va, wide, i + 1u64) == 0x68u32 {
+                    if !is_legacy && fmt_at(fmt_va, wide, i + 1u64) == 0x68u32 {
                         size = 1u64
                         i += 1u64
                     } else {
@@ -1006,7 +1023,16 @@ priv fn format_pass(
                     }
                 }
                 'w' => forced_wide = true
-                'L' | 'q' | 'j' | 'z' | 't' => size = 8u64
+                'F' | 'N' | 'L' if is_legacy => {}
+                'L' | 'q' if !is_legacy => size = 8u64
+                'j' if c99_len => size = 8u64
+                'z' | 't' => {
+                    if !is_legacy || (c99_len && is_int_verb(fmt_at(fmt_va, wide, i + 1u64))) {
+                        size = 8u64
+                    } else {
+                        break
+                    }
+                }
                 'I' => {
                     let n1 = fmt_at(fmt_va, wide, i + 1u64)
                     let n2 = fmt_at(fmt_va, wide, i + 2u64)
@@ -1016,11 +1042,13 @@ priv fn format_pass(
                     } else if n1 == 0x33u32 && n2 == 0x32u32 {
                         size = 4u64
                         i += 2u64
-                    } else {
+                    } else if !is_legacy || is_int_verb(n1) {
                         size = 8u64
+                    } else {
+                        break
                     }
                 }
-                'T' => wide_arg = .Some(wide)
+                'T' if !is_legacy => wide_arg = .Some(wide)
                 _ => break
             }
             i += 1u64
@@ -1028,7 +1056,11 @@ priv fn format_pass(
         let conv = fmt_at(fmt_va, wide, i)
         i += 1u64
         let conv8: u8 = if conv < 0x80u32 { conv.to_u8() } else { 0u8 }
-        if forced_wide { wide_arg = .Some(true) }
+        if forced_wide {
+            wide_arg = .Some(true)
+        } else if is_legacy && conv8 == 'Z' && wide_arg.is_none() {
+            wide_arg = .Some(false)
+        }
 
         if checking {
             let ty_opt: Option<PrintfType> = match conv8 {
@@ -1036,7 +1068,7 @@ priv fn format_pass(
                 'c' | 'C' => .Some(.Int)
                 'e' | 'E' | 'f' | 'F' | 'g' | 'G' | 'a' | 'A' => .Some(.Double)
                 'p' => .Some(.Pointer)
-                'n' => if state.printf_count_output { .Some(.Count(size)) } else { .None }
+                'n' => if count_output { .Some(.Count(size)) } else { .None }
                 's' | 'S' | 'Z' => {
                     let def_w = if conv8 == 's' { wide_default } else { !wide_default }
                     .Some(.String { wide: wide_arg ?? def_w, counted: conv8 == 'Z' })
@@ -1057,7 +1089,7 @@ priv fn format_pass(
             continue
         }
         if va_base == 0u64 {
-            let _ = invalid_param(mut crt, win32_crt.EINVAL)
+            pf_invalid(mut crt, opts)
             return false
         }
         let raw = if has_idx { va_read_slot(va_base, arg_idx) } else { seq.next_u64() }
@@ -1175,8 +1207,8 @@ priv fn format_pass(
                 fmt_float(mut out, sp, std.f64.from_bits(raw), conv8, opts, loc)
             }
             'n' => {
-                if !state.printf_count_output || raw == 0u64 {
-                    let _ = invalid_param(mut crt, win32_crt.EINVAL)
+                if !count_output || raw == 0u64 {
+                    pf_invalid(mut crt, opts)
                     return false
                 }
                 let cnt = out.total
@@ -1188,7 +1220,7 @@ priv fn format_pass(
                 }
             }
             _ => {
-                let _ = invalid_param(mut crt, win32_crt.EINVAL)
+                pf_invalid(mut crt, opts)
                 return false
             }
         }
@@ -1197,7 +1229,7 @@ priv fn format_pass(
 }
 
 priv fn validate_format_slots(
-    state: UcrtIoState,
+    count_output: bool,
     mut crt: win32_crt.CrtState,
     fmt_va: u64,
     wide: bool,
@@ -1206,34 +1238,74 @@ priv fn validate_format_slots(
     va_base: u64,
 ) -> bool needs { port_guest_mem.GuestMemSys, x86_eh.GuestDispatch, UcrtIoHost } {
     if fmt_va == 0u64 {
-        let _ = invalid_param(mut crt, win32_crt.EINVAL)
+        pf_invalid(mut crt, opts)
         return false
     }
     let slots = slots_new()
     let sink = pout_new(wide, 0u64)
-    let ok = format_pass(state, mut crt, fmt_va, wide, true, mut sink, opts, 0u64, 0u64, true, mut slots)
+    let ok = format_pass(count_output, mut crt, fmt_va, wide, true, mut sink, opts, 0u64, 0u64, true, mut slots)
     if !ok || slots.overflow {
-        let _ = invalid_param(mut crt, win32_crt.EINVAL)
+        pf_invalid(mut crt, opts)
         return false
     }
     if !allow_indexed {
         if !slots.indexed.is_empty() {
-            let _ = invalid_param(mut crt, win32_crt.EINVAL)
+            pf_invalid(mut crt, opts)
             return false
         }
         return true
     }
     for entry in slots.indexed {
         if entry.is_none() {
-            let _ = invalid_param(mut crt, win32_crt.EINVAL)
+            pf_invalid(mut crt, opts)
             return false
         }
     }
     if va_base == 0u64 && (slots.sequential || !slots.indexed.is_empty()) {
-        let _ = invalid_param(mut crt, win32_crt.EINVAL)
+        pf_invalid(mut crt, opts)
         return false
     }
     true
+}
+
+priv fn format_ucrt_out_core(
+    count_output: bool,
+    mut crt: win32_crt.CrtState,
+    fmt_va: u64,
+    wide: bool,
+    opts: u64,
+    loc: u64,
+    va_base: u64,
+    indexed: bool,
+    secure: bool,
+    limit: u64,
+) -> Option<PrintfOut> needs { port_guest_mem.GuestMemSys, x86_eh.GuestDispatch, UcrtIoHost } {
+    if indexed {
+        if !validate_format_slots(count_output, mut crt, fmt_va, wide, opts, true, va_base) {
+            return .None
+        }
+        let dummy = slots_new()
+        let out = pout_new(wide, limit)
+        if !format_pass(count_output, mut crt, fmt_va, wide, true, mut out, opts, loc, va_base, false, mut dummy) {
+            return .None
+        }
+        return .Some(move out)
+    }
+    if secure {
+        if !validate_format_slots(count_output, mut crt, fmt_va, wide, opts, false, va_base) {
+            return .None
+        }
+    }
+    if fmt_va == 0u64 {
+        pf_invalid(mut crt, opts)
+        return .None
+    }
+    let dummy = slots_new()
+    let out = pout_new(wide, limit)
+    if !format_pass(count_output, mut crt, fmt_va, wide, false, mut out, opts, loc, va_base, false, mut dummy) {
+        return .None
+    }
+    .Some(move out)
 }
 
 priv fn format_ucrt_out(
@@ -1248,32 +1320,7 @@ priv fn format_ucrt_out(
     secure: bool,
     limit: u64,
 ) -> Option<PrintfOut> needs { port_guest_mem.GuestMemSys, x86_eh.GuestDispatch, UcrtIoHost } {
-    if indexed {
-        if !validate_format_slots(state, mut crt, fmt_va, wide, opts, true, va_base) {
-            return .None
-        }
-        let dummy = slots_new()
-        let out = pout_new(wide, limit)
-        if !format_pass(state, mut crt, fmt_va, wide, true, mut out, opts, loc, va_base, false, mut dummy) {
-            return .None
-        }
-        return .Some(move out)
-    }
-    if secure {
-        if !validate_format_slots(state, mut crt, fmt_va, wide, opts, false, va_base) {
-            return .None
-        }
-    }
-    if fmt_va == 0u64 {
-        let _ = invalid_param(mut crt, win32_crt.EINVAL)
-        return .None
-    }
-    let dummy = slots_new()
-    let out = pout_new(wide, limit)
-    if !format_pass(state, mut crt, fmt_va, wide, false, mut out, opts, loc, va_base, false, mut dummy) {
-        return .None
-    }
-    .Some(move out)
+    format_ucrt_out_core(state.printf_count_output, mut crt, fmt_va, wide, opts, loc, va_base, indexed, secure, limit)
 }
 
 priv fn store_counted_units(

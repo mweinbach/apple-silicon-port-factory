@@ -431,8 +431,18 @@ priv layer RunnerMsvcpLocaleHost(
     }
     fn register_vc80_wrapup(fn_va: u64) -> bool {
         if fn_va == 0u64 { return false }
-        with_meta(h) { mut m => m.crt_atexit.push(fn_va) }
-        true
+        let st = match take_w1_legacy_state(h) {
+            .Ok(s) => move s
+            .Err(_) => {
+                with_meta(h) { mut m => m.crt_atexit.push(fn_va) }
+                return true
+            }
+        }
+        let ok = provide { RunnerMsvcpLegacyHost(share_runner_handle(h)) } {
+            win32_msvcp_legacy.leg_atexit_register(mut st, 80u32, fn_va)
+        }
+        put_w1_legacy_state(h, move st)
+        ok
     }
     fn write_stderr(text_va: u64, newline: bool) {
         if w1_read_guest_cstr_opt(text_va, false) is .Some(s) {
@@ -528,7 +538,9 @@ priv layer RunnerMsvcpLegacyHost(
     }
     fn copy_cxx_object(_record_va: u64) -> Option<u64> { .None }
     fn destruct_cxx_object(_record_va: u64) {}
-    fn capture_callstack(_out_va: u64, _skip: u32, _count: u32) -> u64 { 0u64 }
+    fn capture_callstack(out_va: u64, skip: u32, count: u32) -> u64 {
+        w1_capture_stack_back_trace(h, skip, count, out_va, 0u64).to_u64()
+    }
     fn init_critical_section_ex(cs_va: u64, spin_count: u32, flags: u32) -> bool {
         if cs_va == 0u64 { return false }
         let _ = win32_kernel32.initialize_critical_section_ex(cs_va, spin_count, flags)

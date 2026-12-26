@@ -169,6 +169,14 @@ pub service MsvcrtExtHost default MsvcrtExtHost.Unavailable {
     fn set_env(name: str, value: str) -> Option<i32>
     fn unset_env(name: str) -> Option<i32>
     fn wide_ctype1(wc: u16) -> Option<u16>
+    fn stream_write(stream_va: u64, bytes: [u8]) -> Option<u64>
+    fn stream_read_char(stream_va: u64, wide: bool) -> Option<i32>
+    fn stream_unread_char(stream_va: u64, wide: bool, ch: i32) -> bool
+    fn console_scan_key(wide: bool) -> i32
+    fn console_unscan_key(wide: bool, ch: i32)
+    fn mb_decode_cp(cp: u32, bytes: [u8]) -> Option<u16>
+    fn wc_encode_cp(cp: u32, wc: u16) -> Option<Vec<u8>>
+    fn stream_tmpfile() -> Result<u64, i32>
 }
 
 /// Fail-closed default `MsvcrtExtHost` layer when no host OS backend is wired.
@@ -236,6 +244,14 @@ pub layer MsvcrtExtHost.Unavailable: MsvcrtExtHost {
     fn set_env(_n: str, _v: str) -> Option<i32> { .None }
     fn unset_env(_n: str) -> Option<i32> { .None }
     fn wide_ctype1(_wc: u16) -> Option<u16> { .None }
+    fn stream_write(_stream_va: u64, _bytes: [u8]) -> Option<u64> { .None }
+    fn stream_read_char(_stream_va: u64, _wide: bool) -> Option<i32> { .None }
+    fn stream_unread_char(_stream_va: u64, _wide: bool, _ch: i32) -> bool { false }
+    fn console_scan_key(_wide: bool) -> i32 { -1i32 }
+    fn console_unscan_key(_wide: bool, _ch: i32) {}
+    fn mb_decode_cp(_cp: u32, _bytes: [u8]) -> Option<u16> { .None }
+    fn wc_encode_cp(_cp: u32, _wc: u16) -> Option<Vec<u8>> { .None }
+    fn stream_tmpfile() -> Result<u64, i32> { .Err(win32_crt.ENOSYS) }
 }
 
 /// One allocated `PROT_RW` virtual-memory slab owned by `MsvcrtExtState`.
@@ -512,6 +528,8 @@ pub struct MsvcrtExtState {
     priv next_winrt_id: u32
     priv winrt_open: Map<u64, WinRtWorker>
     priv winrt_active: Map<u32, u64>
+    priv legacy_tmpnam_counters: [u32; 4] = [0u32, 0u32, 0u32, 0u32]
+    priv legacy_tmpnam_bufs: Map<u64, u64> = Map.new()
 }
 
 priv const STATIC_PAGE_BYTES: u64 = 16384u64
@@ -726,6 +744,7 @@ pub fn MsvcrtExtState.destroy(mut st: MsvcrtExtState) needs { port_guest_mem.Gue
     st.fn_slots_cache.clear()
     st.ovr_slots_cache.clear()
     st.fls_values.clear()
+    st.legacy_tmpnam_bufs.clear()
     st.per_thread_locale.clear()
     st.local_locale.clear()
     st.ptd_by_tid.clear()

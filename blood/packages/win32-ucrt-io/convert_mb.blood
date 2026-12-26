@@ -23,7 +23,7 @@ priv enum FragRes {
     Invalid
 }
 
-priv fn mb_decode_cp(cp: u32, bytes: [u8]) -> MbDecRes {
+priv fn mb_decode_cp(cp: u32, bytes: [u8]) -> MbDecRes needs { UcrtIoHost } {
     if bytes.is_empty() { return .Incomplete }
     if cp == 0u32 {
         let out: Vec<u16> = Vec.with_capacity(1)
@@ -54,16 +54,29 @@ priv fn mb_decode_cp(cp: u32, bytes: [u8]) -> MbDecRes {
         let .Ok(s) = (try std.text.from_utf8_slice(bytes[0u64..need])) else { return .Invalid }
         return .Complete { units: win32_rt_base.utf8_to_utf16_units(s), used: need }
     }
-    // Single-byte ASCII fallback for non-UTF-8/non-C code pages without NLS tables.
     if bytes[0u64] < 0x80u8 && has_ascii_prefix_cp(cp) {
         let out: Vec<u16> = Vec.with_capacity(1)
         out.push(bytes[0u64].to_u16())
         return .Complete { units: move out, used: 1u64 }
     }
+    if mb_lead_cp(cp, bytes[0u64]) {
+        if bytes.len() < 2u64 { return .Incomplete }
+        if UcrtIoHost.mb_decode_cp(cp, bytes[0u64..2u64]) is .Some(wc) {
+            let out: Vec<u16> = Vec.with_capacity(1)
+            out.push(wc)
+            return .Complete { units: move out, used: 2u64 }
+        }
+        return .Invalid
+    }
+    if UcrtIoHost.mb_decode_cp(cp, bytes[0u64..1u64]) is .Some(wc) {
+        let out: Vec<u16> = Vec.with_capacity(1)
+        out.push(wc)
+        return .Complete { units: move out, used: 1u64 }
+    }
     .Invalid
 }
 
-priv fn wc_encode_cp(cp: u32, c: u16) -> Option<Vec<u8>> {
+priv fn wc_encode_cp(cp: u32, c: u16) -> Option<Vec<u8>> needs { UcrtIoHost } {
     if cp == 0u32 {
         if c < 256u16 {
             let out: Vec<u8> = Vec.with_capacity(1)
@@ -83,10 +96,10 @@ priv fn wc_encode_cp(cp: u32, c: u16) -> Option<Vec<u8>> {
         out.push(c.to_u8())
         return .Some(move out)
     }
-    .None
+    UcrtIoHost.wc_encode_cp(cp, c)
 }
 
-priv fn wc_encode_slice_cp(cp: u32, units: [u16]) -> Option<Vec<u8>> {
+priv fn wc_encode_slice_cp(cp: u32, units: [u16]) -> Option<Vec<u8>> needs { UcrtIoHost } {
     let out: Vec<u8> = Vec.with_capacity(units.len())
     if cp == 0u32 {
         for u in units {
@@ -123,7 +136,7 @@ priv fn wc_encode_slice_cp(cp: u32, units: [u16]) -> Option<Vec<u8>> {
     .Some(move out)
 }
 
-priv fn decode_fragment(cp: u32, s_va: u64, n: u64, st_val: u32) -> FragRes needs { port_guest_mem.GuestMemSys } {
+priv fn decode_fragment(cp: u32, s_va: u64, n: u64, st_val: u32) -> FragRes needs { port_guest_mem.GuestMemSys, UcrtIoHost } {
     let bytes: [u8; 4] = [
         (st_val & 0xFFu32).to_u8(),
         ((st_val >> 8u32) & 0xFFu32).to_u8(),
@@ -363,7 +376,7 @@ priv fn mbsrtowcs_cp(
     n: u64,
     st_va: u64,
     cp: u32,
-) -> (u64, u64) needs { port_guest_mem.GuestMemSys } {
+) -> (u64, u64) needs { port_guest_mem.GuestMemSys, UcrtIoHost } {
     let src_p = src_in
     let done: u64 = 0u64
     let st_val = if st_va == 0u64 { 0u32 } else { rd_u32(st_va) ?? 0u32 }
@@ -415,7 +428,7 @@ priv fn wcsrtombs_cp(
     n: u64,
     st_va: u64,
     cp: u32,
-) -> (u64, u64) needs { port_guest_mem.GuestMemSys } {
+) -> (u64, u64) needs { port_guest_mem.GuestMemSys, UcrtIoHost } {
     let src_p = src_in
     let done: u64 = 0u64
     if st_va != 0u64 && dst_va != 0u64 { let _ = wr_u32(st_va, 0u32) }

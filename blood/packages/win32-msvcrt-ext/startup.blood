@@ -278,12 +278,13 @@ priv fn lookup_env_str(
     name: str,
 ) -> Option<str> needs { port_guest_mem.GuestMemSys, MsvcrtExtHost } {
     if st.env_extra.lookup(name) is .Some(v) { return .Some(v) }
-    if MsvcrtExtHost.get_env(name) is .Some(v) { return .Some(v) }
-    // Scan `crt_p_environ` (`KEY=VAL\0` ASCII entries, case-insensitive).
+    // Scan `crt_p_environ` (`KEY=VAL\0` ASCII entries, case-insensitive) before
+    // falling back to Win32 `k32.env` so Win32-only `SetEnvironmentVariableW`
+    // does not shadow CRT `_wputenv_s` / `_putenv_s` values.
     let raw_name: [u8] = name
     let nlen = raw_name.len()
     let env_arr = g_rd_u64(win32_crt.crt_p_environ(crt)) ?? 0u64
-    if env_arr == 0u64 { return .None }
+    if env_arr == 0u64 { return MsvcrtExtHost.get_env(name) }
     let i = 0u64
     while i < 65536u64 {
         let entry = g_rd_u64(env_arr + i * 8u64) ?? 0u64

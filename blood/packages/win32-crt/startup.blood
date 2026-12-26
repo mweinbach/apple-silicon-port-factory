@@ -278,6 +278,8 @@ pub struct CrtState {
     priv has_active_mbcp: bool
     priv thread_mbcp: Map<u64, i32>
     priv mbcasemap_global_va: u64
+    priv global_lc: CrtLocaleSnap = CrtLocaleSnap {}
+    priv thread_lc: Map<u64, CrtLocaleSnap> = Map.new()
     priv destroyed: bool
 }
 
@@ -781,6 +783,8 @@ pub fn CrtState.destroy(mut s: CrtState) needs { port_guest_mem.GuestMemSys } {
     s.active_mbcp = 0i32
     s.has_active_mbcp = false
     s.mbcasemap_global_va = 0u64
+    s.global_lc = CrtLocaleSnap {}
+    s.thread_lc.clear()
     s.eh_catch_bridges.clear()
     s.eh_owned_exc_objs.clear()
     s.pending_throw_image_bases.clear()
@@ -1322,6 +1326,14 @@ pub fn crt_configthreadlocale(
     let prev = state.tls_thread_locale_modes.get_cloned(tid) ?? state.thread_locale_mode
     if flag == 0 { return prev }
     if flag == CRT_ENABLE_PER_THREAD_LOCALE || flag == CRT_DISABLE_PER_THREAD_LOCALE {
+        if flag == CRT_ENABLE_PER_THREAD_LOCALE && prev != CRT_ENABLE_PER_THREAD_LOCALE {
+            state.thread_lc.insert(tid, state.global_lc)
+            if state.has_active_mbcp && state.thread_mbcp.get_cloned(tid).is_none() {
+                state.thread_mbcp.insert(tid, state.active_mbcp)
+            }
+        } else if flag == CRT_DISABLE_PER_THREAD_LOCALE && prev == CRT_ENABLE_PER_THREAD_LOCALE {
+            let _ = state.thread_lc.remove(tid)
+        }
         state.tls_thread_locale_modes.insert(tid, flag)
         return prev
     }

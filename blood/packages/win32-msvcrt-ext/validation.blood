@@ -166,7 +166,8 @@ priv fn op_val_open(
         let share = low_i32(a.r9)
         let pmode = low_i32(win64_arg(a, 4u64))
         if fd_out != 0u64 { let _ = g_wr_i32(fd_out, -1) }
-        if fd_out == 0u64 || p_va == 0u64 {
+        let bad_pmode = (oflags & 0x100) != 0 && (pmode & (0x7FFF_FFFF ^ 0o600)) != 0
+        if fd_out == 0u64 || p_va == 0u64 || bad_pmode {
             if val_bad(mut crt, vc, win32_crt.EINVAL) is .Some(out) { return res_ok(out) }
             return res_i32(win32_crt.EINVAL)
         }
@@ -341,7 +342,8 @@ priv fn op_val_gets(
     let wide = sub >= 2u32
     let cap = if secure { size_in } else { std.u64.MAX }
     if buf_va == 0u64 || cap == 0u64 || (secure && cap > 0x7FFF_FFFFu64) {
-        if val_bad(mut crt, vc, win32_crt.EINVAL) is .Some(out) { return res_ok(out) }
+        let code = if secure && (buf_va == 0u64 || cap == 0u64) { win32_crt.ERANGE } else { win32_crt.EINVAL }
+        if val_bad(mut crt, vc, code) is .Some(out) { return res_ok(out) }
         return res_u64(0u64)
     }
     let .Some(line) = MsvcrtExtHost.stdin_read_line(if cap > 65536u64 { 65536u64 } else { cap }) else {
@@ -376,6 +378,7 @@ priv fn op_val_fread_s(
     let stream = win64_arg(a, 4u64)
     if size == 0u64 || count == 0u64 { return res_u64(0u64) }
     if dst == 0u64 || stream == 0u64 {
+        if dst != 0u64 && cap > 0u64 && cap <= 0x1000_0000u64 { let _ = g_zero(dst, cap) }
         if val_bad(mut crt, vc, win32_crt.EINVAL) is .Some(out) { return res_ok(out) }
         return res_u64(0u64)
     }
@@ -388,6 +391,21 @@ priv fn op_val_fread_s(
         let _ = g_zero(dst, cap)
         if val_bad(mut crt, vc, win32_crt.ERANGE) is .Some(out) { return res_ok(out) }
         return res_u64(0u64)
+    }
+    if MsvcrtExtHost.stream_read_char(stream, false) is .Some(first) {
+        if first < 0 { return res_u64(0u64) }
+        let _ = g_wr_u8(dst, (first & 0xFF).to_u8())
+        let got: u64 = 1u64
+        while got < total {
+            match MsvcrtExtHost.stream_read_char(stream, false) {
+                .Some(ch) if ch >= 0 => {
+                    let _ = g_wr_u8(dst + got, (ch & 0xFF).to_u8())
+                    got += 1u64
+                }
+                _ => break
+            }
+        }
+        return res_u64(got / size)
     }
     res_u64(win32_crt.crt_fread(mut crt, dst, size, count, stream))
 }
@@ -613,11 +631,6 @@ priv fn op_val_splitpath(
         if fn_va != 0u64 && fn_cap > 0u64 { sec_write_zero_unit(fn_va, wide) }
         if ext_va != 0u64 && ext_cap > 0u64 { sec_write_zero_unit(ext_va, wide) }
         let _ = win32_crt.crt_set_errno(mut crt, win32_crt.ERANGE)
-        if vc {
-            if dispatch_invalid_param(crt, true, 0u64, 0u64, 0u64, 0u32, 0u64) is .Some(out) {
-                return res_ok(out)
-            }
-        }
         return res_i32(win32_crt.ERANGE)
     }
     if secure { res_i32(0) } else { res_void() }
@@ -722,7 +735,7 @@ priv fn op_val_errstr(
     let vc = (flags & 1u32) != 0u32
     let sub = flags >> 1u32
     let wide = sub == 1u32 || sub == 2u32
-    if out_va == 0u64 || size == 0u64 {
+    if out_va == 0u64 || (size == 0u64 && (vc || sub != 2u32)) {
         let _ = win32_crt.crt_set_errno(mut crt, win32_crt.EINVAL)
         if vc || sub != 0u32 {
             if dispatch_invalid_param(crt, vc, 0u64, 0u64, 0u64, 0u32, 0u64) is .Some(out) {
@@ -751,6 +764,17 @@ priv fn op_val_errstr(
         "$msg\n"
     } else {
         "$prefix: $msg\n"
+    }
+    if !vc && sub == 2u32 {
+        let need: u64 = 1u64
+        for c in full.chars() { need += if c > 0xFFFFu32 { 2u64 } else { 1u64 } }
+        if need > size {
+            let _ = win32_crt.crt_set_errno(mut crt, win32_crt.ERANGE)
+            if dispatch_invalid_param(crt, false, 0u64, 0u64, 0u64, 0u32, 0u64) is .Some(out) {
+                return res_ok(out)
+            }
+            return res_i32(win32_crt.ERANGE)
+        }
     }
     write_trunc_str(out_va, size, wide, full)
     res_i32(0)

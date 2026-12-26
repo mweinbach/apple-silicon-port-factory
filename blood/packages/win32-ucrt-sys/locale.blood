@@ -351,8 +351,9 @@ priv fn guest_locale_ctype_cp(loc_va: u64) -> Option<u32> needs { port_guest_mem
     let max_u = (rd_u32(li + 8u64) ?? 0u32).cast_signed()
     let lo = (pctype & 0xFFFF_FFFFu64).to_u32()
     let hi = (pctype >> 32u64).to_u32()
+    let is_valid_cp = hi == 0u32 || hi == 437u32 || (hi >= 850u32 && hi <= 1258u32) || hi == 65001u32
     if pctype >= 0x10000u64 && (pctype & 1u64) == 0u64 && max_u >= 1i32 && max_u <= 4i32
-        && !(lo >= 1u32 && lo <= 1024u32 && hi <= 65001u32)
+        && !(lo >= 1u32 && lo <= 64u32 && is_valid_cp)
     {
         return rd_u32(li + 12u64)
     }
@@ -375,6 +376,8 @@ priv fn active_ctype_cp(state: UcrtSysState, loc_va: u64) -> u32 needs { port_gu
 
 priv fn active_ctype_cp_crt(state: UcrtSysState, crt: win32_crt.CrtState, loc_va: u64) -> u32 needs { port_guest_mem.GuestMemSys } {
     if loc_va != 0u64 { return active_ctype_cp(state, loc_va) }
+    let crt_cp = win32_crt.crt_lc_codepage_func(crt)
+    if crt_cp != 0u32 { return crt_cp }
     if win32_crt.crt_is_per_thread_locale(crt) {
         if state.thread_cats.get_view(current_tid()) is .Some(cats) {
             return if cats[1].is_c { 0u32 } else { cats[1].cp }
@@ -388,6 +391,24 @@ priv fn active_collate(state: UcrtSysState, loc_va: u64) -> (bool, u32, str) nee
         if lookup_snapshot(state, loc_va) is .Some(s) {
             let c = s.cats[0]
             return (c.is_c, c.cp, c.bcp47.clone())
+        }
+        let cp = guest_locale_ctype_cp(loc_va) ?? 0u32
+        let li = rd_u64(loc_va) ?? 0u64
+        let is_ucrt_li = if li >= 0x10000u64 {
+            let pctype = rd_u64(li) ?? 0u64
+            let max_u = (rd_u32(li + 8u64) ?? 0u32).cast_signed()
+            pctype >= 0x10000u64 && (pctype & 1u64) == 0u64 && max_u >= 1i32 && max_u <= 4i32
+        } else { false }
+        let lcid = if !is_ucrt_li && li >= 0x10000u64 { rd_u32(li + 16u64) ?? 0u32 } else { 0u32 }
+        if cp != 0u32 || lcid != 0u32 {
+            let tag = if lcid == 0x0407u32 {
+                "de-DE"
+            } else if cp == 932u32 || lcid == 0x0411u32 {
+                "ja-JP"
+            } else {
+                "en-US"
+            }
+            return (false, cp, tag)
         }
         return (true, 0u32, "")
     }
@@ -656,6 +677,7 @@ pub fn ucrt_wsetlocale(
         } else {
             state.global_cats = clone_cats(cats)
         }
+        win32_crt.crt_set_locale_cat_name(mut crt, cat, raw)
     }
     intern_wide_str(mut state, format_cats_name(cats, cat))
 }

@@ -99,3 +99,78 @@ pub fn crt_bind_thread_errno_slots(
         }
     }
 }
+
+/// Active per-category locale snapshot shared across `win32_crt` and `win32_ucrt_sys`.
+@derive(Copy, Eq)
+priv struct CrtLocaleSnap {
+    ctype_cp: u32 = 0u32
+    ctype_max: i32 = 1i32
+    ctype_lcid: u32 = 0u32
+    collate_cp: u32 = 0u32
+    numeric_dec: u8 = '.'
+}
+
+priv fn crt_active_locale_snap(s: CrtState) -> CrtLocaleSnap needs { port_guest_mem.GuestMemSys } {
+    if s.destroyed { return CrtLocaleSnap {} }
+    if crt_is_per_thread_locale(s) {
+        return s.thread_lc.get_cloned(current_tid_u64()) ?? s.global_lc
+    }
+    s.global_lc
+}
+
+priv fn crt_apply_locale_snap_cat(cur: CrtLocaleSnap, category: i32, spec: LocaleSpec) -> CrtLocaleSnap {
+    let next = cur
+    if category == CRT_LC_ALL || category == 2i32 { // LC_CTYPE
+        next.ctype_cp = spec.cp
+        next.ctype_max = spec.max_char
+        next.ctype_lcid = spec.lcid
+    }
+    if category == CRT_LC_ALL || category == 1i32 { // LC_COLLATE
+        next.collate_cp = spec.cp
+    }
+    if category == CRT_LC_ALL || category == 4i32 { // LC_NUMERIC
+        next.numeric_dec = if spec.lcid == 0x0407u32 { ',' } else { '.' }
+    }
+    next
+}
+
+/// Update `LC_ALL`/`LC_COLLATE`/`LC_CTYPE`/`LC_NUMERIC` in `s` from a parsed
+/// UTF-8 locale tag (called by `win32_ucrt_sys._wsetlocale`).
+pub fn crt_set_locale_cat_name(
+    mut s: CrtState,
+    category: i32,
+    name: str,
+) needs { port_guest_mem.GuestMemSys } {
+    if s.destroyed { return }
+    let raw: [u8] = name
+    if parse_locale_spec(raw) is .Some(spec) {
+        record_active_locale_spec(mut s, category, spec)
+    }
+}
+
+/// Active `LC_CTYPE` codepage for the calling thread (`0` for `"C"`).
+pub fn crt_lc_codepage_func(s: CrtState) -> u32 needs { port_guest_mem.GuestMemSys } {
+    crt_active_locale_snap(s).ctype_cp
+}
+
+/// Active `LC_COLLATE` codepage for the calling thread (`0` for `"C"`).
+pub fn crt_lc_collate_cp_func(s: CrtState) -> u32 needs { port_guest_mem.GuestMemSys } {
+    crt_active_locale_snap(s).collate_cp
+}
+
+/// Active `MB_CUR_MAX` for the calling thread (`1`..`4`).
+pub fn crt_mb_cur_max_func(s: CrtState) -> i32 needs { port_guest_mem.GuestMemSys } {
+    let m = crt_active_locale_snap(s).ctype_max
+    if m <= 0i32 { 1i32 } else { m }
+}
+
+/// Active `LC_NUMERIC` decimal-point byte (`'.'` or `','`).
+pub fn crt_active_numeric_decimal(s: CrtState) -> u8 needs { port_guest_mem.GuestMemSys } {
+    crt_active_locale_snap(s).numeric_dec
+}
+
+/// Active `__pctype_func()` table reflecting the calling thread's `LC_CTYPE` codepage.
+pub fn crt_active_pctype_func(mut s: CrtState) -> u64 needs { port_guest_mem.GuestMemSys } {
+    let cp = crt_lc_codepage_func(s)
+    ensure_cp_pctype(mut s, cp)
+}
