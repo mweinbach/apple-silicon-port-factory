@@ -1,0 +1,417 @@
+// SPDX-License-Identifier: MIT OR Apache-2.0
+/// Wave 25 (`W25-1C`) shared-handle `kind` constants, `0x1903` compositor
+/// subops, runtime-gen, GLU, DPI, DComp, DDraw, and OpenCL bridge helpers for
+/// `win32_shard_gfx`.
+///
+/// Every new shared-handle `kind` ID resides strictly inside `wgfx`'s reserved
+/// range `0x250D_0000..=0x250D_00FF` (registered in `wave_host_t4_state.blood`).
+namespace win32_shard_gfx
+
+// Reserved `0x250D_0000..=0x250D_00FF` shared-handle kinds (named constants only).
+priv const WH_SHK_W25_VISUAL_LEASE: u64 = 0x250D_0001u64
+priv const WH_SHK_W25_DWM_COLORIZATION: u64 = 0x250D_0002u64
+priv const WH_SHK_W25_WINED3D_MUTEX: u64 = 0x250D_0003u64
+priv const WH_SHK_W25_WD_DEV_ADAPTER: u64 = 0x250D_0004u64
+priv const WH_SHK_W25_WD_BLOCK_DEV: u64 = 0x250D_0005u64
+priv const WH_SHK_W25_WD_BATCH: u64 = 0x250D_0006u64
+
+// `WAVE_OP_WIN32_COMPOSITOR_STATE` (`0x1903`) subops consumed by `W25-2F`.
+priv const W25_COMP_GDI_ON_COMPOSED_FRAME: u64 = 0xD0u64
+priv const W25_COMP_WIN32U_CONFIRM_BATCHES: u64 = 0xD1u64
+priv const W25_COMP_IS_TYPED_WNDPROC: u64 = 0xD2u64
+priv const W25_COMP_IS_CONTACT_HIDDEN: u64 = 0xD3u64
+priv const W25_COMP_COMPOSE_WINDOW: u64 = 0xD4u64
+
+// GLU query constants (match `win32-opengl32/glu.blood`).
+priv const W25_GLU_OBJ_MIN: u64 = 0x474C_0000u64
+priv const W25_GLU_TESS_WINDING_RULE: u64 = 100140u64
+priv const W25_GLU_TESS_BOUNDARY_ONLY: u64 = 100141u64
+priv const W25_GLU_TESS_TOLERANCE: u64 = 100142u64
+priv const W25_GLU_F64_SENTINEL: u64 = 0x7FF8_474C_5554_4553u64
+priv const W25_GLU_F32_SENTINEL: u32 = 0x7FC0_DEADu32
+priv const W25_GLU_NURBS_PROBE_PROP: u64 = 0x7F47_4C55u64
+
+priv fn w25_kmt_call(
+    subop: u64,
+    a0: u64,
+    a1: u64,
+    a2: u64,
+    a3: u64,
+) -> (i32, port_wave_abi.WaveHostRep) needs { port_guest_mem.GuestMemSys, port_wave_abi.WaveHostSys } {
+    let req = port_wave_abi.WaveHostReq.for_op(port_wave_abi.WAVE_OP_GPU_KMT_OP)
+    req.subop = subop
+    req.a0 = a0
+    req.a1 = a1
+    req.a2 = a2
+    req.a3 = a3
+    let rep = port_wave_abi.WaveHostRep.zero()
+    let rc = port_wave_abi.host_call(mut req, mut rep)
+    (rc, rep)
+}
+
+priv fn w25_comp_call(
+    subop: u64,
+    a0: u64,
+    a1: u64,
+) -> Option<u64> needs { port_guest_mem.GuestMemSys, port_wave_abi.WaveHostSys } {
+    let req = port_wave_abi.WaveHostReq.for_op(port_wave_abi.WAVE_OP_WIN32_COMPOSITOR_STATE)
+    req.subop = subop
+    req.a0 = a0
+    req.a1 = a1
+    let rep = port_wave_abi.WaveHostRep.zero()
+    if port_wave_abi.host_call(mut req, mut rep) == port_wave_abi.WAVE_HOST_OK {
+        .Some(rep.r0)
+    } else {
+        .None
+    }
+}
+
+priv fn w25_push_lp(mut out: std.bytes.Bytes, data: [u8]) {
+    out.push_u32_le(data.len().to_u32())
+    out.push_bytes(data)
+}
+
+priv fn w25_push_lp_str(mut out: std.bytes.Bytes, s: str) {
+    let b = std.bytes.of_str(s)
+    w25_push_lp(mut out, b.view_of())
+}
+
+// ---------------------------------------------------------------------------
+// 0x0006:3 — Allocation generation & checked write
+// ---------------------------------------------------------------------------
+
+priv fn w25_alloc_gen(
+    addr: u64,
+) -> Option<u64> needs { port_guest_mem.GuestMemSys, port_wave_abi.WaveHostSys } {
+    if addr == 0u64 { return .None }
+    let req = port_wave_abi.WaveHostReq.for_op(port_wave_abi.WAVE_OP_RUNTIME_GEN)
+    req.subop = 3u64
+    req.a0 = addr
+    let rep = port_wave_abi.WaveHostRep.zero()
+    if port_wave_abi.host_call(mut req, mut rep) == port_wave_abi.WAVE_HOST_OK && rep.r0 != 0u64 {
+        .Some(rep.r1)
+    } else {
+        .None
+    }
+}
+
+priv fn w25_write_guest_io_gen(
+    addr: u64,
+    data: [u8],
+    expected_gen: Option<u64>,
+) -> bool needs { port_guest_mem.GuestMemSys, port_wave_abi.WaveHostSys } {
+    if expected_gen is .Some(exp) {
+        if w25_alloc_gen(addr) != .Some(exp) {
+            return false
+        }
+    }
+    wh_write_guest(addr, data)
+}
+
+// ---------------------------------------------------------------------------
+// GLU32 object probes (via `win32-opengl32` `glu32.dll` exports)
+// ---------------------------------------------------------------------------
+
+priv fn w25_glu_tess_query_props(
+    tess: u64,
+) -> Option<win32_t3_gfx_2.GluTessProps> needs { port_guest_mem.GuestMemSys, port_wave_abi.WaveHostSys } {
+    if tess < W25_GLU_OBJ_MIN { return .None }
+    let .Some(va) = wh_resolve_other(GFX2_SELF_SLOT, "glu32.dll", "gluGetTessProperty") else {
+        return .None
+    }
+    let .Some(sc) = wh_scratch_alloc(24u64) else { return .None }
+    defer wh_scratch_free(sc)
+    let saved = wh_last_err()
+    defer wh_set_last_err(saved)
+    port_guest_mem.GuestMemSys.wr_u64(sc.addr + 0u64, W25_GLU_F64_SENTINEL)
+    port_guest_mem.GuestMemSys.wr_u64(sc.addr + 8u64, 0u64)
+    port_guest_mem.GuestMemSys.wr_u64(sc.addr + 16u64, 0u64)
+    let a0: [u64; 3] = [tess, W25_GLU_TESS_WINDING_RULE, sc.addr + 0u64]
+    let _ = wh_call_va(va, a0)?
+    let wr_bits = port_guest_mem.GuestMemSys.rd_u64(sc.addr + 0u64)
+    if wr_bits == W25_GLU_F64_SENTINEL {
+        return .None
+    }
+    let a1: [u64; 3] = [tess, W25_GLU_TESS_BOUNDARY_ONLY, sc.addr + 8u64]
+    let _ = wh_call_va(va, a1)
+    let a2: [u64; 3] = [tess, W25_GLU_TESS_TOLERANCE, sc.addr + 16u64]
+    let _ = wh_call_va(va, a2)
+    let wr = std.f64.from_bits(wr_bits).to_i64()
+    let bo = std.f64.from_bits(port_guest_mem.GuestMemSys.rd_u64(sc.addr + 8u64))
+    let tol = std.f64.from_bits(port_guest_mem.GuestMemSys.rd_u64(sc.addr + 16u64))
+    .Some(win32_t3_gfx_2.GluTessProps {
+        winding_rule: if wr >= 0i64 { lo32(wr.cast_unsigned()) } else { 100130u32 }
+        boundary_only: bo != 0.0
+        tolerance: tol
+        normal: [0.0, 0.0, 0.0]
+    })
+}
+
+priv fn w25_glu_nurbs_exists(
+    nobj: u64,
+) -> bool needs { port_guest_mem.GuestMemSys, port_wave_abi.WaveHostSys } {
+    if nobj < W25_GLU_OBJ_MIN { return false }
+    let .Some(get_va) = wh_resolve_other(GFX2_SELF_SLOT, "glu32.dll", "gluGetNurbsProperty") else {
+        return false
+    }
+    let .Some(set_va) = wh_resolve_other(GFX2_SELF_SLOT, "glu32.dll", "gluNurbsProperty") else {
+        return false
+    }
+    let .Some(sc) = wh_scratch_alloc(8u64) else { return false }
+    defer wh_scratch_free(sc)
+    let saved = wh_last_err()
+    defer wh_set_last_err(saved)
+    // `win32-opengl32` inserts into `nb.props` iff `nobj` is live in `st.glu.nurbs`.
+    let sa: [u64; 3] = [nobj, W25_GLU_NURBS_PROBE_PROP, 0u64]
+    if wh_call_va_xmm(set_va, sa, 4u32, 0u64, 0u64, 0u64, 0u64).is_none() {
+        return false
+    }
+    port_guest_mem.GuestMemSys.wr_u32(sc.addr, W25_GLU_F32_SENTINEL)
+    let ga: [u64; 3] = [nobj, W25_GLU_NURBS_PROBE_PROP, sc.addr]
+    if wh_call_va(get_va, ga).is_none() {
+        return false
+    }
+    port_guest_mem.GuestMemSys.rd_u32(sc.addr) != W25_GLU_F32_SENTINEL
+}
+
+// ---------------------------------------------------------------------------
+// DPI point transform (`win32u.dll!NtUserTransformPoint`)
+// ---------------------------------------------------------------------------
+
+priv fn w25_transform_point(
+    pt: win32_t3_gfx_3.Point,
+    src_ctx: i64,
+    dst_ctx: i64,
+    hmon: u64,
+) -> win32_t3_gfx_3.Point needs { port_guest_mem.GuestMemSys, port_wave_abi.WaveHostSys } {
+    if src_ctx == dst_ctx { return pt }
+    let .Some(sc) = wh_scratch_alloc(8u64) else { return pt }
+    defer wh_scratch_free(sc)
+    let saved = wh_last_err()
+    defer wh_set_last_err(saved)
+    port_guest_mem.GuestMemSys.wr_u32(sc.addr + 0u64, pt.x.cast_unsigned())
+    port_guest_mem.GuestMemSys.wr_u32(sc.addr + 4u64, pt.y.cast_unsigned())
+    let a: [u64; 4] = [sc.addr, src_ctx.cast_unsigned(), dst_ctx.cast_unsigned(), hmon]
+    let ok = match wh_peer_call_other(GFX3_SELF_SLOT, "win32u.dll", "NtUserTransformPoint", a, false) {
+        .Some(r) => lo_i32(r) != 0i32
+        .None => false
+    }
+    if !ok { return pt }
+    win32_t3_gfx_3.Point {
+        x: port_guest_mem.GuestMemSys.rd_u32(sc.addr + 0u64).cast_signed()
+        y: port_guest_mem.GuestMemSys.rd_u32(sc.addr + 4u64).cast_signed()
+    }
+}
+
+// ---------------------------------------------------------------------------
+// DComp (`0x1601:33..=34`) & DDraw (`0x1601:50..=56`)
+// ---------------------------------------------------------------------------
+
+priv fn w25_dcomp_create_shared_visual(
+    device_va: u64,
+    thumb_handle: u64,
+) -> win32_t3_gfx_3.HostSharedVisualResult needs { port_guest_mem.GuestMemSys, port_wave_abi.WaveHostSys } {
+    if device_va == 0u64 { return .Err(win32_abi_core.E_INVALIDARG) }
+    let sc_opt = wh_scratch_alloc(16u64)
+    let hint = match sc_opt {
+        .Some(sc) => sc.addr
+        .None => 0u64
+    }
+    let (rc, rep) = w25_kmt_call(33u64, device_va, thumb_handle, hint, 0u64)
+    if sc_opt is .Some(sc) { wh_scratch_free(sc) }
+    if rc != port_wave_abi.WAVE_HOST_OK {
+        return .Unavailable
+    }
+    let hr = lo_i32(rep.r0)
+    if hr < 0i32 { return .Err(hr) }
+    .Ok { visual_com_va: rep.r1, visual_id: rep.r2 }
+}
+
+priv fn w25_dcomp_shared_visual_placement(
+    visual_id: u64,
+    thumb_handle: u64,
+) -> Option<win32_t3_gfx_3.SharedPlacement> needs { port_guest_mem.GuestMemSys, port_wave_abi.WaveHostSys } {
+    if visual_id == 0u64 { return .None }
+    let rep = port_wave_abi.WaveHostRep.zero()
+    let (rc, buf) = wh_kmt_buf_grow(34u64, visual_id, thumb_handle, 0u16, 40u64, 128u64, mut rep)
+    if rc != port_wave_abi.WAVE_HOST_OK || buf.len() < 36u64 {
+        return .None
+    }
+    let bv = buf.view_of()
+    let flags = std.bytes.load_u32_le(bv, 16u64)
+    .Some(win32_t3_gfx_3.SharedPlacement {
+        hwnd: std.bytes.load_u64_le(bv, 0u64)
+        order: std.bytes.load_u64_le(bv, 8u64)
+        topmost: (flags & 1u32) != 0u32
+        has_clip: (flags & 2u32) != 0u32
+        clip: gfx3_rd_rect_from_bytes(bv, 20u64)
+    })
+}
+
+priv fn w25_ddraw_lookup_live_surface(
+    ptr: u64,
+) -> win32_t3_gfx_3.DdrawLiveSurface needs { port_guest_mem.GuestMemSys, port_wave_abi.WaveHostSys } {
+    if ptr == 0u64 { return .NotRuntime }
+    let sc_opt = wh_scratch_alloc(24u64)
+    let hint = match sc_opt {
+        .Some(sc) => sc.addr
+        .None => 0u64
+    }
+    let (rc, rep) = w25_kmt_call(50u64, ptr, hint, 0u64, 0u64)
+    if sc_opt is .Some(sc) { wh_scratch_free(sc) }
+    if rc != port_wave_abi.WAVE_HOST_OK { return .NotRuntime }
+    match rep.r0 {
+        1u64 => .Live(rep.r1)
+        2u64 => .ForgedOrRetired
+        _ => .NotRuntime
+    }
+}
+
+priv fn w25_ddraw_release_surface_pin(
+    surface_id: u64,
+) needs { port_guest_mem.GuestMemSys, port_wave_abi.WaveHostSys } {
+    if surface_id == 0u64 { return }
+    let _ = w25_kmt_call(51u64, surface_id, 0u64, 0u64, 0u64)
+}
+
+priv fn w25_ddraw_surface_attached(
+    surface_id: u64,
+) -> Vec<u64> needs { port_guest_mem.GuestMemSys, port_wave_abi.WaveHostSys } {
+    if surface_id == 0u64 { return [] }
+    let rep = port_wave_abi.WaveHostRep.zero()
+    let (rc, buf) = wh_kmt_buf_grow(52u64, surface_id, 0u64, 0u16, 64u64, 65536u64, mut rep)
+    if rc != port_wave_abi.WAVE_HOST_OK || buf.len() < 8u64 { return [] }
+    let bv = buf.view_of()
+    let cnt = bv.len() / 8u64
+    let out: Vec<u64> = Vec.with_capacity(cnt)
+    for i in 0u64..cnt {
+        out.push(std.bytes.load_u64_le(bv, i * 8u64))
+    }
+    move out
+}
+
+priv fn w25_ddraw_surface_desc(
+    surface_id: u64,
+) -> Option<win32_t3_gfx_3.DdrawSurfaceDesc> needs { port_guest_mem.GuestMemSys, port_wave_abi.WaveHostSys } {
+    if surface_id == 0u64 { return .None }
+    let sc_opt = wh_scratch_alloc(136u64)
+    let hint = match sc_opt {
+        .Some(sc) => sc.addr
+        .None => 0u64
+    }
+    let rep = port_wave_abi.WaveHostRep.zero()
+    let (rc, buf) = wh_kmt_buf_grow(53u64, surface_id, hint, 0u16, 24u64, 64u64, mut rep)
+    if sc_opt is .Some(sc) { wh_scratch_free(sc) }
+    if rc != port_wave_abi.WAVE_HOST_OK || buf.len() < 24u64 { return .None }
+    let bv = buf.view_of()
+    .Some(win32_t3_gfx_3.DdrawSurfaceDesc {
+        flags: std.bytes.load_u32_le(bv, 0u64)
+        width: std.bytes.load_u32_le(bv, 4u64)
+        height: std.bytes.load_u32_le(bv, 8u64)
+        pitch_or_linear_size: std.bytes.load_u32_le(bv, 12u64).cast_signed()
+        rgb_bit_count: std.bytes.load_u32_le(bv, 16u64)
+        caps: std.bytes.load_u32_le(bv, 20u64)
+    })
+}
+
+priv fn w25_ddraw_surface_pixels(
+    surface_id: u64,
+) -> Option<win32_t3_gfx_3.DdrawSurfacePixels> needs { port_guest_mem.GuestMemSys, port_wave_abi.WaveHostSys } {
+    if surface_id == 0u64 { return .None }
+    let sc_opt = wh_scratch_alloc(136u64)
+    let hint = match sc_opt {
+        .Some(sc) => sc.addr
+        .None => 0u64
+    }
+    let (rc, rep) = w25_kmt_call(54u64, surface_id, hint, 0u64, 0u64)
+    if sc_opt is .Some(sc) { wh_scratch_free(sc) }
+    if rc != port_wave_abi.WAVE_HOST_OK || rep.r0 == 0u64 { return .None }
+    .Some(win32_t3_gfx_3.DdrawSurfacePixels { base_va: rep.r0, byte_len: rep.r1 })
+}
+
+priv fn w25_ddraw_surface_bump_uniqueness(
+    surface_id: u64,
+) needs { port_guest_mem.GuestMemSys, port_wave_abi.WaveHostSys } {
+    if surface_id == 0u64 { return }
+    let _ = w25_kmt_call(55u64, surface_id, 0u64, 0u64, 0u64)
+}
+
+priv fn w25_ddraw_surface_realloc(
+    surface_id: u64,
+    total_bytes: u64,
+    alloc_type: u32,
+    pitch_or_size: i32,
+    height: u32,
+) -> win32_t3_gfx_3.DdrawReallocResult needs { port_guest_mem.GuestMemSys, port_wave_abi.WaveHostSys } {
+    let req = port_wave_abi.WaveHostReq.for_op(port_wave_abi.WAVE_OP_GPU_KMT_OP)
+    req.subop = 56u64
+    req.a0 = surface_id
+    req.a1 = total_bytes
+    req.a2 = alloc_type.to_u64()
+    req.a3 = i32_u64(pitch_or_size)
+    req.a4 = height.to_u64()
+    let rep = port_wave_abi.WaveHostRep.zero()
+    let rc = port_wave_abi.host_call(mut req, mut rep)
+    if rc != port_wave_abi.WAVE_HOST_OK { return .Unavailable }
+    match rep.r0 {
+        0u64 => .Ok
+        1u64 => .OutOfMemory
+        _ => .Unavailable
+    }
+}
+
+// ---------------------------------------------------------------------------
+// OpenCL (`0x1607`) — macOS `dlopen` OpenCL.framework (unavailable on iOS)
+// ---------------------------------------------------------------------------
+
+priv fn w25_cl_native_available() -> bool needs { port_guest_mem.GuestMemSys, port_wave_abi.WaveHostSys } {
+    let req = port_wave_abi.WaveHostReq.for_op(port_wave_abi.WAVE_OP_OPENCL_OP)
+    req.subop = 0u64
+    let rep = port_wave_abi.WaveHostRep.zero()
+    port_wave_abi.host_call(mut req, mut rep) == port_wave_abi.WAVE_HOST_OK && rep.r0 != 0u64
+}
+
+priv fn w25_cl_has_apple_destructor_ext(
+    platform: u64,
+) -> bool needs { port_guest_mem.GuestMemSys, port_wave_abi.WaveHostSys } {
+    let req = port_wave_abi.WaveHostReq.for_op(port_wave_abi.WAVE_OP_OPENCL_OP)
+    req.subop = 1u64
+    req.a0 = platform
+    let rep = port_wave_abi.WaveHostRep.zero()
+    port_wave_abi.host_call(mut req, mut rep) == port_wave_abi.WAVE_HOST_OK && rep.r0 != 0u64
+}
+
+priv fn w25_cl_native_dispatch(
+    name: str,
+    args: win32_vulkan_compute_ext.ClCallArgs,
+) -> Option<u64> needs { port_guest_mem.GuestMemSys, port_wave_abi.WaveHostSys } {
+    let nb = std.bytes.of_str(name)
+    if nb.is_empty() || nb.len() > 64u64 { return .None }
+    let payload = std.bytes.Bytes.with_capacity(48u64 + nb.len())
+    for i in 8u64..14u64 {
+        payload.push_u64_le(args.a[i])
+    }
+    payload.push_bytes(nb.view_of())
+    let req = port_wave_abi.WaveHostReq.for_op(port_wave_abi.WAVE_OP_OPENCL_OP)
+    req.subop = 2u64
+    req.a0 = args.a[0u64]
+    req.a1 = args.a[1u64]
+    req.a2 = args.a[2u64]
+    req.a3 = args.a[3u64]
+    req.a4 = args.a[4u64]
+    req.a5 = args.a[5u64]
+    req.a6 = args.a[6u64]
+    req.a7 = args.a[7u64]
+    let rep = port_wave_abi.WaveHostRep.zero()
+    let empty_out: [u8; 0] = []
+    let rc = port_wave_abi.host_call_bufs(mut req, mut rep, payload.view_of(), mut empty_out)
+    if rc != port_wave_abi.WAVE_HOST_OK {
+        return .None
+    }
+    if rep.r1 == 1u64 && args.a[4u64] != 0u64 {
+        // Synchronous `clBuildProgram` completion callback on the calling Win64 thread.
+        let cba: [u64; 2] = [args.a[0u64], args.a[5u64]]
+        let _ = wh_call_va(args.a[4u64], cba)
+    }
+    .Some(rep.r0)
+}

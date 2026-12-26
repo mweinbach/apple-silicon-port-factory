@@ -1,0 +1,610 @@
+// SPDX-License-Identifier: MIT OR Apache-2.0
+/// Wave 25 (`W25-1C`) WineD3D mutex, sibling `0x7E <-> 0x7F` tracking/batching,
+/// D3D12/DXGI/GDI external-DC, and `0x1605` shader/VideoToolbox bridge helpers
+/// for `win32_shard_gfx`.
+namespace win32_shard_gfx
+
+priv const W25_WD_BATCH_FLAG: u64 = 0x0080_0000_0000_0000u64
+priv const W25_WD_EXP_DEVICE_CREATE: u32 = 84u32
+priv const W25_WD_EXP_DEVICE_DECREF: u32 = 85u32
+priv const W25_WD_EXP_SB_CREATE: u32 = 148u32
+priv const W25_WD_EXP_SB_DECREF: u32 = 149u32
+priv const W25_MAX_SHADER_OUT: u64 = 16u64 * 1024u64 * 1024u64
+
+// ---------------------------------------------------------------------------
+// WineD3D process-wide recursive mutex (`0x0808` / `0x0804` / `0x0809`)
+// ---------------------------------------------------------------------------
+
+priv fn w25_wd_mutex_handle() -> u64 needs { port_guest_mem.GuestMemSys, port_wave_abi.WaveHostSys } {
+    if wh_shared_lookup(WH_SHK_W25_WINED3D_MUTEX, 0u64) is .Some(p) && p.0 != 0u64 {
+        return p.0
+    }
+    let name = "Local\\__aspf_wined3d_mutex"
+    let .Some(sc) = wh_scratch_alloc(128u64) else { return 0u64 }
+    defer wh_scratch_free(sc)
+    if !wh_stage_wstr(sc.addr, sc.size, name) { return 0u64 }
+    let saved = wh_last_err()
+    defer wh_set_last_err(saved)
+    let a: [u64; 3] = [0u64, 0u64, sc.addr]
+    let h = wh_fwd(port_wave_abi.WAVE_OP_MUTEX_CREATE_OPEN, 1u64, a) ?? 0u64
+    if h != 0u64 {
+        let _ = wh_shared_reg(WH_SHK_W25_WINED3D_MUTEX, 0u64, h, 1u64)
+    }
+    h
+}
+
+priv fn w25_wd_mutex_lock() needs { port_guest_mem.GuestMemSys, port_wave_abi.WaveHostSys } {
+    let h = w25_wd_mutex_handle()
+    if h == 0u64 { return }
+    let saved = wh_last_err()
+    defer wh_set_last_err(saved)
+    // `SLOT_WINED3D_EXT` is currently held across `wined3d_mutex_lock` and
+    // `wined3d_mutex_unlock` (no `lease_service` yet). Poll with timeout `0`
+    // so recursive same-thread lock/unlock succeeds without risking a
+    // lock-order deadlock against `SLOT_WINED3D_EXT` on cross-thread contention.
+    let a: [u64; 2] = [h, 0u64]
+    let _ = wh_fwd(port_wave_abi.WAVE_OP_HANDLE_WAIT_SINGLE, 1u64, a)
+}
+
+priv fn w25_wd_mutex_unlock() needs { port_guest_mem.GuestMemSys, port_wave_abi.WaveHostSys } {
+    let .Some(p) = wh_shared_lookup(WH_SHK_W25_WINED3D_MUTEX, 0u64) else { return }
+    if p.0 == 0u64 { return }
+    let saved = wh_last_err()
+    defer wh_set_last_err(saved)
+    let a: [u64; 1] = [p.0]
+    let _ = wh_fwd(port_wave_abi.WAVE_OP_MUTEX_RELEASE, 0u64, a)
+}
+
+// ---------------------------------------------------------------------------
+// Sibling `0x7E` device->adapter & stateblock->device tracking
+// ---------------------------------------------------------------------------
+
+priv fn w25_wd_track_core_call(
+    req: port_wave_abi.WaveCallReq,
+    reply_rax: u64,
+) needs { port_guest_mem.GuestMemSys, port_wave_abi.WaveHostSys } {
+    let .Some(id) = win32_wined3d_core.export_id_from_va(
+        win32_wined3d_core.DISPATCH_BASE,
+        win32_wined3d_core.DISPATCH_STRIDE,
+        req.va,
+    ) else {
+        return
+    }
+    match id {
+        W25_WD_EXP_DEVICE_CREATE => {
+            if lo_i32(reply_rax) == 0i32 && req.rdx != 0u64 {
+                // `dst` is arg 9 at `rsp + 0x20 + 5 * 8`.
+                let dst_slot = req.rsp + 0x48u64
+                if wh_probe(dst_slot, 8u64, false) {
+                    let dst = port_guest_mem.GuestMemSys.rd_u64(dst_slot)
+                    if dst != 0u64 && wh_probe(dst, 8u64, false) {
+                        let dev = port_guest_mem.GuestMemSys.rd_u64(dst)
+                        if dev != 0u64 {
+                            let _ = wh_shared_reg(WH_SHK_W25_WD_DEV_ADAPTER, dev, req.rdx, 1u64)
+                        }
+                    }
+                }
+            }
+        }
+        W25_WD_EXP_DEVICE_DECREF => {
+            if lo32(reply_rax) == 0u32 && req.rcx != 0u64 {
+                wh_shared_remove(WH_SHK_W25_WD_DEV_ADAPTER, req.rcx)
+            }
+        }
+        W25_WD_EXP_SB_CREATE => {
+            if lo_i32(reply_rax) == 0i32 && req.rcx != 0u64 && req.r9 != 0u64 {
+                if wh_probe(req.r9, 8u64, false) {
+                    let blk = port_guest_mem.GuestMemSys.rd_u64(req.r9)
+                    if blk != 0u64 {
+                        let _ = wh_shared_reg(WH_SHK_W25_WD_BLOCK_DEV, blk, req.rcx, 1u64)
+                    }
+                }
+            }
+        }
+        W25_WD_EXP_SB_DECREF => {
+            if lo32(reply_rax) == 0u32 && req.rcx != 0u64 {
+                wh_shared_remove(WH_SHK_W25_WD_BLOCK_DEV, req.rcx)
+            }
+        }
+        _ => {}
+    }
+}
+
+priv fn w25_wd_device_adapter(
+    sh: std.sync.Shared<port_wave_abi.ShardPkgTable>,
+    device: u64,
+) -> u64 needs {
+    port_guest_mem.GuestMemSys,
+    port_wave_abi.WaveHostSys,
+} {
+    if device == 0u64 { return 0u64 }
+    let live = wd_with_core(sh) { mut cst =>
+        win32_wined3d_core.is_object(cst, win32_wined3d_core.OBJ_DEVICE, device)
+    } ?? false
+    if !live { return 0u64 }
+    match wh_shared_lookup(WH_SHK_W25_WD_DEV_ADAPTER, device) {
+        .Some(p) => p.0
+        .None => 0u64
+    }
+}
+
+priv fn w25_wd_block_snapshot(
+    sh: std.sync.Shared<port_wave_abi.ShardPkgTable>,
+    block: u64,
+    device: u64,
+) -> win32_wined3d_ext.HostBlockSnapshot needs {
+    port_guest_mem.GuestMemSys,
+    port_wave_abi.WaveHostSys,
+    win32_wined3d_core.Wined3dCoreHost,
+} {
+    if block == 0u64 || device == 0u64 {
+        return win32_wined3d_ext.HostBlockSnapshot {}
+    }
+    let data_va = wd_with_core(sh) { mut cst =>
+        if !win32_wined3d_core.is_object(cst, win32_wined3d_core.OBJ_DEVICE, device) {
+            return 0u64
+        }
+        let a: [u64; 1] = [block]
+        wd_core_dispatch_name(mut cst, "wined3d_stateblock_get_state", a) ?? 0u64
+    } ?? 0u64
+    if data_va == 0u64 { return win32_wined3d_ext.HostBlockSnapshot {} }
+    if wh_shared_lookup(WH_SHK_W25_WD_BLOCK_DEV, block) is .Some(p) {
+        if p.0 != 0u64 && p.0 != device {
+            return win32_wined3d_ext.HostBlockSnapshot {}
+        }
+    }
+    let snap = win32_wined3d_ext.HostBlockSnapshot {
+        valid: true
+        declaration: port_guest_mem.GuestMemSys.rd_u64(data_va + win32_wined3d_core.BS_DECLARATION)
+    }
+    for i in 0u64..16u64 {
+        let off = data_va + win32_wined3d_core.BS_STREAMS + i * 24u64
+        snap.streams.push(win32_wined3d_ext.HostStream {
+            buffer: port_guest_mem.GuestMemSys.rd_u64(off + 0u64)
+            offset: port_guest_mem.GuestMemSys.rd_u32(off + 8u64)
+            stride: port_guest_mem.GuestMemSys.rd_u32(off + 12u64)
+            frequency: port_guest_mem.GuestMemSys.rd_u32(off + 16u64)
+            flags: port_guest_mem.GuestMemSys.rd_u32(off + 20u64)
+        })
+    }
+    for i in 0u64..210u64 {
+        snap.rs.push(port_guest_mem.GuestMemSys.rd_u32(data_va + win32_wined3d_core.BS_RS + i * 4u64))
+    }
+    let view_base = data_va + win32_wined3d_core.BS_TRANSFORMS + 2u64 * 64u64
+    let proj_base = data_va + win32_wined3d_core.BS_TRANSFORMS + 3u64 * 64u64
+    for i in 0u64..16u64 {
+        snap.view_mat[i] = port_guest_mem.GuestMemSys.rd_u32(view_base + i * 4u64)
+        snap.proj_mat[i] = port_guest_mem.GuestMemSys.rd_u32(proj_base + i * 4u64)
+    }
+    // `lighting_vertices.blood` reads world matrices `0..=3` (`WINED3D_TS_WORLD_MATRIX(i) = 256 + i`).
+    let world_base = data_va + win32_wined3d_core.BS_TRANSFORMS + 256u64 * 64u64
+    for i in 0u64..64u64 {
+        snap.world_mats.push(port_guest_mem.GuestMemSys.rd_u32(world_base + i * 4u64))
+    }
+    for i in 0u64..17u64 {
+        snap.material[i] = port_guest_mem.GuestMemSys.rd_u32(data_va + win32_wined3d_core.BS_MATERIAL + i * 4u64)
+    }
+    let vp = data_va + win32_wined3d_core.BS_VIEWPORT
+    snap.viewport = win32_wined3d_ext.HostViewport {
+        x: port_guest_mem.GuestMemSys.rd_u32(vp + 0u64)
+        y: port_guest_mem.GuestMemSys.rd_u32(vp + 4u64)
+        w: port_guest_mem.GuestMemSys.rd_u32(vp + 8u64)
+        h: port_guest_mem.GuestMemSys.rd_u32(vp + 12u64)
+        min_z: port_guest_mem.GuestMemSys.rd_u32(vp + 16u64)
+        max_z: port_guest_mem.GuestMemSys.rd_u32(vp + 20u64)
+    }
+    move snap
+}
+
+// ---------------------------------------------------------------------------
+// Deferred command-list batch bridging (`0x7E` `record_command_batch` API)
+// ---------------------------------------------------------------------------
+
+priv fn w25_wd_ctx_take_cmds(
+    sh: std.sync.Shared<port_wave_abi.ShardPkgTable>,
+    ctx: u64,
+) -> Option<Vec<u64>> needs {
+    port_guest_mem.GuestMemSys,
+    port_wave_abi.WaveHostSys,
+} {
+    if ctx == 0u64 { return .None }
+    let pair: Option<Option<(u64, u64)>> = wd_with_core(sh) { mut cst =>
+        let .Some(ci) = win32_wined3d_core.ctx_get_info(cst, ctx) else {
+            return Option<(u64, u64)>.None
+        }
+        let .Some(bid) = win32_wined3d_core.record_command_batch(mut cst, ctx) else {
+            return Option<(u64, u64)>.None
+        }
+        Option<(u64, u64)>.Some((ci.device, bid))
+    }
+    let .Some(inner) = pair else { return .None }
+    let (dev, bid) = inner?
+    let _ = wh_shared_reg(WH_SHK_W25_WD_BATCH, bid, dev, 1u64)
+    .Some([W25_WD_BATCH_FLAG | bid])
+}
+
+priv fn w25_wd_ctx_retain_cmd(
+    cmd_id: u64,
+) needs { port_guest_mem.GuestMemSys, port_wave_abi.WaveHostSys } {
+    if (cmd_id & W25_WD_BATCH_FLAG) == 0u64 { return }
+    let bid = cmd_id & (std.u64.MAX ^ W25_WD_BATCH_FLAG)
+    if wh_shared_lookup(WH_SHK_W25_WD_BATCH, bid) is .Some(p) {
+        let refs = if p.1 == std.u64.MAX { std.u64.MAX } else { p.1 + 1u64 }
+        let _ = wh_shared_reg(WH_SHK_W25_WD_BATCH, bid, p.0, refs)
+    }
+}
+
+priv fn w25_wd_ctx_release_cmd(
+    sh: std.sync.Shared<port_wave_abi.ShardPkgTable>,
+    cmd_id: u64,
+) needs {
+    port_guest_mem.GuestMemSys,
+    port_wave_abi.WaveHostSys,
+    win32_wined3d_core.Wined3dCoreHost,
+} {
+    if (cmd_id & W25_WD_BATCH_FLAG) == 0u64 { return }
+    let bid = cmd_id & (std.u64.MAX ^ W25_WD_BATCH_FLAG)
+    let .Some(p) = wh_shared_lookup(WH_SHK_W25_WD_BATCH, bid) else { return }
+    if p.1 > 1u64 {
+        let _ = wh_shared_reg(WH_SHK_W25_WD_BATCH, bid, p.0, p.1 - 1u64)
+        return
+    }
+    wh_shared_remove(WH_SHK_W25_WD_BATCH, bid)
+    let _ = wd_with_core(sh) { mut cst =>
+        win32_wined3d_core.release_command_batch(mut cst, bid)
+        ()
+    }
+}
+
+priv fn w25_wd_ctx_extend_cmds(
+    sh: std.sync.Shared<port_wave_abi.ShardPkgTable>,
+    ctx: u64,
+    cmd_ids: [u64],
+) needs {
+    port_guest_mem.GuestMemSys,
+    port_wave_abi.WaveHostSys,
+    win32_wined3d_core.Wined3dCoreHost,
+} {
+    if ctx == 0u64 { return }
+    for cid in cmd_ids {
+        if (cid & W25_WD_BATCH_FLAG) != 0u64 {
+            let bid = cid & (std.u64.MAX ^ W25_WD_BATCH_FLAG)
+            // `execute_command_batch` clones commands into `ctx` without taking
+            // ownership of `bid`, so drop the ref retained by the caller.
+            let _ = wd_with_core(sh) { mut cst =>
+                let _ = win32_wined3d_core.execute_command_batch(mut cst, ctx, bid)
+                ()
+            }
+            w25_wd_ctx_release_cmd(sh, cid)
+        } else {
+            let _ = wd_with_core(sh) { mut cst =>
+                let _ = win32_wined3d_core.ctx_enqueue_ext_command(mut cst, ctx, cid)
+                ()
+            }
+        }
+    }
+}
+
+priv fn w25_wd_ctx_exec_cmd(
+    sh: std.sync.Shared<port_wave_abi.ShardPkgTable>,
+    cmd_id: u64,
+) -> i32 needs {
+    port_guest_mem.GuestMemSys,
+    port_wave_abi.WaveHostSys,
+    win32_wined3d_core.Wined3dCoreHost,
+} {
+    if (cmd_id & W25_WD_BATCH_FLAG) == 0u64 { return WDE_HR_INVALID }
+    let bid = cmd_id & (std.u64.MAX ^ W25_WD_BATCH_FLAG)
+    let .Some(p) = wh_shared_lookup(WH_SHK_W25_WD_BATCH, bid) else { return WDE_HR_INVALID }
+    let dev = p.0
+    if dev == 0u64 { return WDE_HR_INVALID }
+    let ok = wd_with_core(sh) { mut cst =>
+        let a: [u64; 1] = [dev]
+        let imm = wd_core_dispatch_name(mut cst, "wined3d_device_get_immediate_context", a) ?? 0u64
+        if imm == 0u64 { false } else { win32_wined3d_core.execute_command_batch(mut cst, imm, bid) }
+    } ?? false
+    if ok { 0i32 } else { WDE_HR_INVALID }
+}
+
+// ---------------------------------------------------------------------------
+// Budget (`0x1601:46..=47`), ext DC (`0x0D03:10`), D3D12 (`0x1601:40..=45`)
+// ---------------------------------------------------------------------------
+
+priv fn w25_wd_register_budget(
+    event: u64,
+) -> win32_wined3d_ext.HostBudgetReg needs { port_guest_mem.GuestMemSys, port_wave_abi.WaveHostSys } {
+    let (rc, rep) = w25_kmt_call(46u64, event, 0u64, 0u64, 0u64)
+    if rc != port_wave_abi.WAVE_HOST_OK {
+        return win32_wined3d_ext.HostBudgetReg { hr: WDE_DXGI_UNSUPPORTED, cookie: 0u32 }
+    }
+    win32_wined3d_ext.HostBudgetReg { hr: lo_i32(rep.r0), cookie: lo32(rep.r1) }
+}
+
+priv fn w25_wd_unregister_budget(cookie: u32) needs { port_guest_mem.GuestMemSys, port_wave_abi.WaveHostSys } {
+    if cookie == 0u32 { return }
+    let _ = w25_kmt_call(47u64, cookie.to_u64(), 0u64, 0u64, 0u64)
+}
+
+priv fn w25_wd_create_ext_dc(
+    w: u64,
+    h: u64,
+    row: u64,
+    addr: u64,
+    size: u64,
+) -> win32_wined3d_ext.HostExtDc needs { port_guest_mem.GuestMemSys, port_wave_abi.WaveHostSys } {
+    let req = port_wave_abi.WaveHostReq.for_op(port_wave_abi.WAVE_OP_GDI32_BITMAP_OP)
+    req.subop = 10u64
+    req.a0 = w
+    req.a1 = h
+    req.a2 = row
+    req.a3 = addr
+    req.a4 = size
+    let rep = port_wave_abi.WaveHostRep.zero()
+    if port_wave_abi.host_call(mut req, mut rep) != port_wave_abi.WAVE_HOST_OK {
+        return win32_wined3d_ext.HostExtDc {}
+    }
+    win32_wined3d_ext.HostExtDc {
+        ok: rep.r0 != 0u64 && rep.r1 != 0u64
+        dc: rep.r0
+        bitmap: rep.r1
+    }
+}
+
+priv fn w25_wd_d3d12_check(
+    subop: u64,
+    ptr: u64,
+) -> bool needs { port_guest_mem.GuestMemSys, port_wave_abi.WaveHostSys } {
+    if ptr == 0u64 { return false }
+    let sc_opt = wh_scratch_alloc(24u64)
+    let hint = match sc_opt {
+        .Some(sc) => sc.addr
+        .None => 0u64
+    }
+    let (rc, rep) = w25_kmt_call(subop, ptr, hint, 0u64, 0u64)
+    if sc_opt is .Some(sc) { wh_scratch_free(sc) }
+    rc == port_wave_abi.WAVE_HOST_OK && rep.r0 != 0u64
+}
+
+priv fn w25_wd_d3d12_queue_signal(
+    queue: u64,
+    fence: u64,
+    value: u64,
+) -> i32 needs { port_guest_mem.GuestMemSys, port_wave_abi.WaveHostSys } {
+    if queue == 0u64 || fence == 0u64 { return win32_abi_core.E_INVALIDARG }
+    let sc_opt = wh_scratch_alloc(24u64)
+    let hint = match sc_opt {
+        .Some(sc) => sc.addr
+        .None => 0u64
+    }
+    let (rc, rep) = w25_kmt_call(45u64, queue, fence, value, hint)
+    if sc_opt is .Some(sc) { wh_scratch_free(sc) }
+    if rc == port_wave_abi.WAVE_HOST_OK { lo_i32(rep.r0) } else { WDE_DXGI_UNSUPPORTED }
+}
+
+// ---------------------------------------------------------------------------
+// `0x1605` shader & VideoToolbox codecs (routed to `W25-1B` `t4_media`)
+// ---------------------------------------------------------------------------
+
+priv fn w25_codec_call_buf_grow(
+    subop: u64,
+    flags: u16,
+    a0: u64,
+    a1: u64,
+    in_bytes: [u8],
+    init_cap: u64,
+    mut rep: port_wave_abi.WaveHostRep,
+) -> (i32, Vec<u8>) needs { port_guest_mem.GuestMemSys, port_wave_abi.WaveHostSys } {
+    let cap = std.num.clamp(init_cap, 16u64, W25_MAX_SHADER_OUT)
+    for _ in 0u64..2u64 {
+        let buf = Vec.zeroed_u8(cap)
+        let req = port_wave_abi.WaveHostReq.for_op(port_wave_abi.WAVE_OP_DSTORAGE_CODEC_OP)
+        req.subop = subop
+        req.flags = flags
+        req.a0 = a0
+        req.a1 = a1
+        let rc = port_wave_abi.host_call_bufs(mut req, mut rep, in_bytes, mut buf.view_of_mut())
+        let need = rep.out_len.to_u64()
+        if rc == port_wave_abi.WAVE_HOST_OK {
+            if need <= buf.len() { return (rc, buf.slice(0u64, need)) }
+            return (port_wave_abi.WAVE_HOST_INVALID_ARG, [])
+        }
+        if rc != port_wave_abi.WAVE_HOST_BUFFER_TOO_SMALL || need <= cap || need > W25_MAX_SHADER_OUT {
+            return (rc, [])
+        }
+        cap = need
+    }
+    (port_wave_abi.WAVE_HOST_BUFFER_TOO_SMALL, [])
+}
+
+priv fn w25_codec_unpack_shader_bytes(
+    rep: port_wave_abi.WaveHostRep,
+    raw: [u8],
+    unavail_msg: str,
+) -> win32_wined3d_core.HostShaderBytes {
+    if raw.len() < 8u64 {
+        return win32_wined3d_core.HostShaderBytes.unavail(unavail_msg)
+    }
+    let blen = std.bytes.load_u32_le(raw, 0u64).to_u64()
+    let mlen = std.bytes.load_u32_le(raw, 4u64).to_u64()
+    if 8u64 + blen + mlen > raw.len() {
+        return win32_wined3d_core.HostShaderBytes.unavail(unavail_msg)
+    }
+    let bytes: Vec<u8> = Vec.with_capacity(blen)
+    for i in 0u64..blen { bytes.push(raw[8u64 + i]) }
+    let msg = (try std.text.from_utf8_slice(raw[8u64 + blen..8u64 + blen + mlen])).ok() ?? ""
+    win32_wined3d_core.HostShaderBytes {
+        ok: rep.r0 != 0u64
+        code: rep.ntstatus
+        bytes: move bytes
+        message: move msg
+    }
+}
+
+priv fn w25_codec_d3d_compile2_fx_legacy(
+    source: u64,
+    size: u64,
+    name: u64,
+    defines: u64,
+    include: u64,
+    profile: str,
+    flags: u32,
+    effects: u32,
+) -> win32_wined3d_core.HostBlobResult needs { port_guest_mem.GuestMemSys, port_wave_abi.WaveHostSys } {
+    let pb = std.bytes.of_str(profile)
+    let req = port_wave_abi.WaveHostReq.for_op(port_wave_abi.WAVE_OP_DSTORAGE_CODEC_OP)
+    req.subop = 60u64
+    req.a0 = source
+    req.a1 = size
+    req.a2 = name
+    req.a3 = defines
+    req.a4 = include
+    req.a5 = flags.to_u64()
+    req.a6 = effects.to_u64()
+    let rep = port_wave_abi.WaveHostRep.zero()
+    let empty_out: [u8; 0] = []
+    if port_wave_abi.host_call_bufs(mut req, mut rep, pb.view_of(), mut empty_out) != port_wave_abi.WAVE_HOST_OK {
+        return win32_wined3d_core.HostBlobResult {}
+    }
+    win32_wined3d_core.HostBlobResult {
+        hr: rep.ntstatus
+        has_code: (rep.r0 & 1u64) != 0u64
+        code_blob: rep.r1
+        has_msg: (rep.r0 & 2u64) != 0u64
+        msg_blob: rep.r2
+    }
+}
+
+priv fn w25_codec_supports_hlsl_to_msl() -> bool needs { port_guest_mem.GuestMemSys, port_wave_abi.WaveHostSys } {
+    let req = port_wave_abi.WaveHostReq.for_op(port_wave_abi.WAVE_OP_DSTORAGE_CODEC_OP)
+    req.subop = 63u64
+    let rep = port_wave_abi.WaveHostRep.zero()
+    port_wave_abi.host_call(mut req, mut rep) == port_wave_abi.WAVE_HOST_OK && rep.r0 != 0u64
+}
+
+priv fn w25_codec_hlsl_preprocess(
+    source: [u8],
+    name: str,
+    macros: Vec<win32_wined3d_core.HostMacro>,
+    include_va: u64,
+) -> win32_wined3d_core.HostShaderBytes needs { port_guest_mem.GuestMemSys, port_wave_abi.WaveHostSys } {
+    let msg = "HLSL preprocessor backend is unavailable."
+    let pay = std.bytes.Bytes.new()
+    w25_push_lp(mut pay, source)
+    w25_push_lp_str(mut pay, name)
+    pay.push_u32_le(macros.len().to_u32())
+    for i in 0u64..macros.len() {
+        w25_push_lp_str(mut pay, macros[i].key)
+        w25_push_lp_str(mut pay, macros[i].value)
+    }
+    let rep = port_wave_abi.WaveHostRep.zero()
+    let (rc, raw) = w25_codec_call_buf_grow(62u64, 0u16, include_va, 0u64, pay.view_of(), 4096u64, mut rep)
+    if rc != port_wave_abi.WAVE_HOST_OK { return win32_wined3d_core.HostShaderBytes.unavail(msg) }
+    w25_codec_unpack_shader_bytes(rep, raw.view_of(), msg)
+}
+
+priv fn w25_codec_hlsl_compile(
+    text: [u8],
+    name: str,
+    entry: str,
+    profile: str,
+    flags: u32,
+    effect_flags: u32,
+    backward_compat: bool,
+) -> win32_wined3d_core.HostShaderBytes needs { port_guest_mem.GuestMemSys, port_wave_abi.WaveHostSys } {
+    let msg = "HLSL compiler backend is unavailable."
+    let pay = std.bytes.Bytes.new()
+    w25_push_lp(mut pay, text)
+    w25_push_lp_str(mut pay, name)
+    w25_push_lp_str(mut pay, entry)
+    w25_push_lp_str(mut pay, profile)
+    let rep = port_wave_abi.WaveHostRep.zero()
+    let fl = if backward_compat { 1u16 } else { 0u16 }
+    let (rc, raw) = w25_codec_call_buf_grow(61u64, fl, flags.to_u64(), effect_flags.to_u64(), pay.view_of(), 4096u64, mut rep)
+    if rc != port_wave_abi.WAVE_HOST_OK { return win32_wined3d_core.HostShaderBytes.unavail(msg) }
+    w25_codec_unpack_shader_bytes(rep, raw.view_of(), msg)
+}
+
+priv fn w25_codec_translate_shader(
+    source_type: u32,
+    bytes: [u8],
+) -> win32_wined3d_core.HostShaderBytes needs { port_guest_mem.GuestMemSys, port_wave_abi.WaveHostSys } {
+    let msg = "Shader translator backend is unavailable."
+    let rep = port_wave_abi.WaveHostRep.zero()
+    let (rc, raw) = w25_codec_call_buf_grow(64u64, 0u16, source_type.to_u64(), 0u64, bytes, 4096u64, mut rep)
+    if rc != port_wave_abi.WAVE_HOST_OK { return win32_wined3d_core.HostShaderBytes.unavail(msg) }
+    w25_codec_unpack_shader_bytes(rep, raw.view_of(), msg)
+}
+
+priv fn w25_codec_translate_dxil_strict(
+    bytes: [u8],
+) -> win32_wined3d_ext.HostDxilScan needs { port_guest_mem.GuestMemSys, port_wave_abi.WaveHostSys } {
+    let req = port_wave_abi.WaveHostReq.for_op(port_wave_abi.WAVE_OP_DSTORAGE_CODEC_OP)
+    req.subop = 65u64
+    let rep = port_wave_abi.WaveHostRep.zero()
+    let empty_out: [u8; 0] = []
+    if port_wave_abi.host_call_bufs(mut req, mut rep, bytes, mut empty_out) != port_wave_abi.WAVE_HOST_OK {
+        return win32_wined3d_ext.HostDxilScan {}
+    }
+    win32_wined3d_ext.HostDxilScan {
+        status: rep.ntstatus
+        is_compute: rep.r0 != 0u64
+        group_x: lo32(rep.r1)
+        group_y: lo32(rep.r2)
+        group_z: lo32(rep.r3)
+    }
+}
+
+priv fn w25_codec_vt_h264_available() -> bool needs { port_guest_mem.GuestMemSys, port_wave_abi.WaveHostSys } {
+    let req = port_wave_abi.WaveHostReq.for_op(port_wave_abi.WAVE_OP_DSTORAGE_CODEC_OP)
+    req.subop = 20u64
+    req.flags = 1u16 // probe-only
+    let rep = port_wave_abi.WaveHostRep.zero()
+    port_wave_abi.host_call(mut req, mut rep) == port_wave_abi.WAVE_HOST_OK && rep.r0 != 0u64
+}
+
+priv fn w25_codec_vt_h264_create() -> u64 needs { port_guest_mem.GuestMemSys, port_wave_abi.WaveHostSys } {
+    let req = port_wave_abi.WaveHostReq.for_op(port_wave_abi.WAVE_OP_DSTORAGE_CODEC_OP)
+    req.subop = 20u64
+    let rep = port_wave_abi.WaveHostRep.zero()
+    if port_wave_abi.host_call(mut req, mut rep) == port_wave_abi.WAVE_HOST_OK { rep.r0 } else { 0u64 }
+}
+
+priv fn w25_codec_vt_h264_destroy(codec_id: u64) needs { port_guest_mem.GuestMemSys, port_wave_abi.WaveHostSys } {
+    if codec_id == 0u64 { return }
+    let req = port_wave_abi.WaveHostReq.for_op(port_wave_abi.WAVE_OP_DSTORAGE_CODEC_OP)
+    req.subop = 25u64
+    req.a0 = codec_id
+    let rep = port_wave_abi.WaveHostRep.zero()
+    let _ = port_wave_abi.host_call(mut req, mut rep)
+}
+
+priv fn w25_codec_vt_h264_decode_nv12(
+    codec_id: u64,
+    sps: [u8],
+    pps: [u8],
+    au: [u8],
+) -> win32_wined3d_ext.HostDecodeResult needs { port_guest_mem.GuestMemSys, port_wave_abi.WaveHostSys } {
+    if codec_id == 0u64 { return win32_wined3d_ext.HostDecodeResult {} }
+    if !sps.is_empty() || !pps.is_empty() {
+        let cfg = std.bytes.Bytes.new()
+        w25_push_lp(mut cfg, sps)
+        w25_push_lp(mut cfg, pps)
+        let creq = port_wave_abi.WaveHostReq.for_op(port_wave_abi.WAVE_OP_DSTORAGE_CODEC_OP)
+        creq.subop = 21u64
+        creq.a0 = codec_id
+        let crep = port_wave_abi.WaveHostRep.zero()
+        let empty_out: [u8; 0] = []
+        if port_wave_abi.host_call_bufs(mut creq, mut crep, cfg.view_of(), mut empty_out) != port_wave_abi.WAVE_HOST_OK {
+            return win32_wined3d_ext.HostDecodeResult {}
+        }
+    }
+    let rep = port_wave_abi.WaveHostRep.zero()
+    let (rc, nv12) = w25_codec_call_buf_grow(22u64, 0u16, codec_id, 0u64, au, 65536u64, mut rep)
+    if rc != port_wave_abi.WAVE_HOST_OK { return win32_wined3d_ext.HostDecodeResult {} }
+    win32_wined3d_ext.HostDecodeResult {
+        hr: rep.ntstatus
+        width: lo32(rep.r0)
+        height: lo32(rep.r1)
+        nv12: move nv12
+    }
+}

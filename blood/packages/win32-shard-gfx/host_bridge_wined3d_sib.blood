@@ -312,7 +312,19 @@ priv layer WaveWined3dCoreHost(
             ()
         }
     }
-    fn vk_dispose_foreign(kind: u32, addr: u64) { win32_wined3d_core.Wined3dCoreHost.vk_dispose_foreign(kind, addr) }
+    fn vk_dispose_foreign(kind: u32, addr: u64) {
+        if addr == 0u64 { return }
+        let ext_kind = match kind {
+            win32_wined3d_core.VK_ALLOC_MESSAGES => win32_wined3d_ext.VK_ALLOC_MESSAGES
+            win32_wined3d_core.VK_ALLOC_CODE => win32_wined3d_ext.VK_ALLOC_CODE
+            win32_wined3d_core.VK_ALLOC_SIGNATURE => win32_wined3d_ext.VK_ALLOC_SIGNATURE
+            _ => return
+        }
+        let _ = wd_with_ext(sh) { mut est =>
+            win32_wined3d_ext.vk_dispose(mut est, addr, ext_kind)
+            ()
+        }
+    }
 
     // Delegate non-sibling Win32/shader/Vulkan methods to underlying `WaveWined3dCoreLeaf`.
     fn interrupt_time_100ns() -> u64 { win32_wined3d_core.Wined3dCoreHost.interrupt_time_100ns() }
@@ -370,8 +382,8 @@ priv layer WaveWined3dExtHost(
         let a: [u64; 2] = [a0, a1]
         wh_call_va(fn_va, a)
     }
-    fn mutex_lock() {}
-    fn mutex_unlock() {}
+    fn mutex_lock() { w25_wd_mutex_lock() }
+    fn mutex_unlock() { w25_wd_mutex_unlock() }
 
     // Delegate non-sibling display/Win32/GDI/D3D12/COM methods to `WaveWined3dExtLeaf`.
     fn list_monitors() -> Vec<win32_wined3d_ext.HostMonitor> { win32_wined3d_ext.Wined3dExtHost.list_monitors() }
@@ -395,10 +407,12 @@ priv layer WaveWined3dExtHost(
     fn gdi_set_dib_color_table(d: u64, e: u64, c: u32) { win32_wined3d_ext.Wined3dExtHost.gdi_set_dib_color_table(d, e, c) }
     fn gdi_create_external_surface_dc(w: u64, h: u64, r: u64, a: u64, s: u64) -> win32_wined3d_ext.HostExtDc { win32_wined3d_ext.Wined3dExtHost.gdi_create_external_surface_dc(w, h, r, a, s) }
     fn gdi_destroy_external_surface_dc(d: u64, b: u64) { win32_wined3d_ext.Wined3dExtHost.gdi_destroy_external_surface_dc(d, b) }
-    fn vt_h264_available() -> bool { false }
-    fn vt_h264_create() -> u64 { 0u64 }
-    fn vt_h264_destroy(_id: u64) {}
-    fn vt_h264_decode_nv12(_id: u64, _s: [u8], _p: [u8], _a: [u8]) -> win32_wined3d_ext.HostDecodeResult { win32_wined3d_ext.HostDecodeResult {} }
+    fn vt_h264_available() -> bool { win32_wined3d_ext.Wined3dExtHost.vt_h264_available() }
+    fn vt_h264_create() -> u64 { win32_wined3d_ext.Wined3dExtHost.vt_h264_create() }
+    fn vt_h264_destroy(id: u64) { win32_wined3d_ext.Wined3dExtHost.vt_h264_destroy(id) }
+    fn vt_h264_decode_nv12(id: u64, s: [u8], p: [u8], a: [u8]) -> win32_wined3d_ext.HostDecodeResult {
+        win32_wined3d_ext.Wined3dExtHost.vt_h264_decode_nv12(id, s, p, a)
+    }
 
     fn obj_retain(kind: u32, handle: u64) -> u32 {
         let .Some(ck) = wd_core_obj_kind(kind) else { return 0u32 }
@@ -411,7 +425,7 @@ priv layer WaveWined3dExtHost(
     fn is_device(device: u64) -> bool {
         wd_with_core(sh) { mut cst => win32_wined3d_core.is_object(cst, win32_wined3d_core.OBJ_DEVICE, device) } ?? false
     }
-    fn device_adapter(_device: u64) -> u64 { 0u64 }
+    fn device_adapter(device: u64) -> u64 { w25_wd_device_adapter(sh, device) }
     fn device_root(device: u64) -> u64 {
         wd_with_core(sh) { mut cst =>
             let a: [u64; 1] = [device]
@@ -431,8 +445,8 @@ priv layer WaveWined3dExtHost(
             ()
         }
     }
-    fn block_snapshot(_block: u64, _device: u64) -> win32_wined3d_ext.HostBlockSnapshot {
-        win32_wined3d_ext.HostBlockSnapshot {}
+    fn block_snapshot(block: u64, device: u64) -> win32_wined3d_ext.HostBlockSnapshot {
+        w25_wd_block_snapshot(sh, block, device)
     }
     fn publish_stats(device: u64, stats: win32_wined3d_ext.HostStats) {
         let _ = wd_with_core(sh) { mut cst =>
@@ -537,11 +551,11 @@ priv layer WaveWined3dExtHost(
     fn ctx_enqueue_cmd(ctx: u64, cmd_id: u64) -> i32 {
         wd_with_core(sh) { mut cst => win32_wined3d_core.ctx_enqueue_ext_command(mut cst, ctx, cmd_id) } ?? WDE_HR_INVALID
     }
-    fn ctx_take_cmds(_ctx: u64) -> Option<Vec<u64>> { .None }
-    fn ctx_extend_cmds(_ctx: u64, _cmd_ids: [u64]) {}
-    fn ctx_retain_cmd(_cmd_id: u64) {}
-    fn ctx_release_cmd(_cmd_id: u64) {}
-    fn ctx_exec_cmd(_cmd_id: u64) -> i32 { WDE_HR_INVALID }
+    fn ctx_take_cmds(ctx: u64) -> Option<Vec<u64>> { w25_wd_ctx_take_cmds(sh, ctx) }
+    fn ctx_extend_cmds(ctx: u64, cmd_ids: [u64]) { w25_wd_ctx_extend_cmds(sh, ctx, cmd_ids) }
+    fn ctx_retain_cmd(cmd_id: u64) { w25_wd_ctx_retain_cmd(cmd_id) }
+    fn ctx_release_cmd(cmd_id: u64) { w25_wd_ctx_release_cmd(sh, cmd_id) }
+    fn ctx_exec_cmd(cmd_id: u64) -> i32 { w25_wd_ctx_exec_cmd(sh, cmd_id) }
     fn ctx_pipeline_snapshot(ctx: u64) -> win32_wined3d_ext.HostPipelineSnapshot {
         wd_with_core(sh) { mut cst =>
             let .Some(p) = win32_wined3d_core.ctx_pipeline_clone(mut cst, ctx) else {
@@ -685,22 +699,26 @@ priv layer WaveWined3dExtHost(
     }
     fn vk_dispose_foreign(kind: u32, addr: u64) {
         let _ = wd_with_core(sh) { mut cst =>
-            if kind == 1u32 {
-                let _ = win32_wined3d_core.vk_free_shader_code(mut cst, addr)
-            } else if kind == 2u32 {
+            if kind == win32_wined3d_ext.VK_ALLOC_MESSAGES {
                 let _ = win32_wined3d_core.vk_free_messages(mut cst, addr)
+            } else if kind == win32_wined3d_ext.VK_ALLOC_CODE {
+                let _ = win32_wined3d_core.vk_free_shader_code(mut cst, addr)
             }
             ()
         }
     }
-    fn translate_dxil_strict(_b: [u8]) -> win32_wined3d_ext.HostDxilScan { win32_wined3d_ext.HostDxilScan {} }
+    fn translate_dxil_strict(b: [u8]) -> win32_wined3d_ext.HostDxilScan {
+        win32_wined3d_ext.Wined3dExtHost.translate_dxil_strict(b)
+    }
     fn com_add_ref(p: u64) -> u32 { win32_wined3d_ext.Wined3dExtHost.com_add_ref(p) }
     fn com_release(p: u64) -> u32 { win32_wined3d_ext.Wined3dExtHost.com_release(p) }
     fn d3d12_create_device(l: u32, lo: u64, hi: u64, w: bool) -> win32_wined3d_ext.HostU64 { win32_wined3d_ext.Wined3dExtHost.d3d12_create_device(l, lo, hi, w) }
-    fn d3d12_is_device(_p: u64) -> bool { false }
-    fn d3d12_is_device_removed(_p: u64) -> bool { false }
-    fn d3d12_is_resource(_p: u64) -> bool { false }
-    fn d3d12_is_queue(_p: u64) -> bool { false }
-    fn d3d12_is_fence(_p: u64) -> bool { false }
-    fn d3d12_queue_signal_on_cpu(_q: u64, _f: u64, _v: u64) -> i32 { WDE_DXGI_UNSUPPORTED }
+    fn d3d12_is_device(p: u64) -> bool { win32_wined3d_ext.Wined3dExtHost.d3d12_is_device(p) }
+    fn d3d12_is_device_removed(p: u64) -> bool { win32_wined3d_ext.Wined3dExtHost.d3d12_is_device_removed(p) }
+    fn d3d12_is_resource(p: u64) -> bool { win32_wined3d_ext.Wined3dExtHost.d3d12_is_resource(p) }
+    fn d3d12_is_queue(p: u64) -> bool { win32_wined3d_ext.Wined3dExtHost.d3d12_is_queue(p) }
+    fn d3d12_is_fence(p: u64) -> bool { win32_wined3d_ext.Wined3dExtHost.d3d12_is_fence(p) }
+    fn d3d12_queue_signal_on_cpu(q: u64, f: u64, v: u64) -> i32 {
+        win32_wined3d_ext.Wined3dExtHost.d3d12_queue_signal_on_cpu(q, f, v)
+    }
 }

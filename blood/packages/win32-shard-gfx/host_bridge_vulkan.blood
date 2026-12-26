@@ -298,8 +298,16 @@ priv layer WaveVulkanComputeExtHost: win32_vulkan_compute_ext.VulkanComputeExtHo
         (vk_missing_result(), 0u32, 0u32)
     }
 
-    fn vk_sync_surface_layer(_surface: u64) {}
-    fn vk_remember_swapchain(_device: u64, _swapchain: u64, _info_va: u64) {}
+    fn vk_sync_surface_layer(surface: u64) {
+        if surface != 0u64 {
+            let _ = w25_kmt_call(74u64, surface, 0u64, 0u64, 0u64)
+        }
+    }
+    fn vk_remember_swapchain(device: u64, swapchain: u64, info_va: u64) {
+        if device != 0u64 && swapchain != 0u64 && info_va != 0u64 {
+            let _ = w25_kmt_call(73u64, device, swapchain, info_va, 0u64)
+        }
+    }
     fn vk_private_data_create(device: u64, info_va: u64) -> Option<(i32, u64)> {
         let va = wh_resolve_other(VK_SELF_SLOT, VK_DLL, "vkCreatePrivateDataSlot")?
         let .Some(sc) = wh_scratch_alloc(8u64) else { return .None }
@@ -340,9 +348,11 @@ priv layer WaveVulkanComputeExtHost: win32_vulkan_compute_ext.VulkanComputeExtHo
         .Some(port_guest_mem.GuestMemSys.rd_u64(sc.addr))
     }
 
-    fn cl_native_available() -> bool { false }
-    fn cl_native_dispatch(_name: str, _args: win32_vulkan_compute_ext.ClCallArgs) -> Option<u64> { .None }
-    fn cl_has_apple_destructor_ext(_platform: u64) -> bool { false }
+    fn cl_native_available() -> bool { w25_cl_native_available() }
+    fn cl_native_dispatch(name: str, args: win32_vulkan_compute_ext.ClCallArgs) -> Option<u64> {
+        w25_cl_native_dispatch(name, args)
+    }
+    fn cl_has_apple_destructor_ext(platform: u64) -> bool { w25_cl_has_apple_destructor_ext(platform) }
 
     fn is_callable(va: u64) -> bool {
         wh_is_valid_cb(va)

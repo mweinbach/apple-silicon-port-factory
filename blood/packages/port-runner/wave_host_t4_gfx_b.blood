@@ -1,0 +1,807 @@
+// SPDX-License-Identifier: MIT OR Apache-2.0
+/// `WaveHost` v2 Tier-4 graphics helpers (`W25-1C`): DComp (`0x1601:33..=34`),
+/// D3D12 COM validation & CPU fence signal (`0x1601:40..=45`), DXGI budget
+/// notifications (`0x1601:46..=47`), DDraw live surface pinning (`0x1601:50..=56`),
+/// D3D11 duplication status (`0x1601:60..=63`), and OpenGL/Vulkan hooks
+/// (`0x1601:70, 73..=75`).
+///
+/// Split from `wave_host_t4_gfx.blood` to keep both files well under `1,500`
+/// LOC. Persistent per-runner state lives in `WDIR_SLOT_SHARED_HANDLES` under
+/// disjoint `"w25:gfx:*"` string keys so `ShardTableHandle` teardown frees it
+/// automatically without altering `RunnerInner` or `wave_host.blood`.
+namespace port_runner
+
+priv const T4G_S_OK: i32 = 0i32
+priv const T4G_E_INVALIDARG: i32 = -2147024809i32 // 0x80070057
+priv const T4G_E_HANDLE: i32 = -2147024890i32 // 0x80070006
+priv const T4G_E_OUTOFMEMORY: i32 = -2147024882i32 // 0x8007000E
+priv const T4G_DDERR_SURFACEBUSY: i32 = -2005532237i32
+priv const T4G_DDSD2_SIZE: u32 = 136u32
+priv const T4G_DDSD2_LEN: u64 = 136u64
+
+priv fn t4g_lo_i32(v: u64) -> i32 {
+    u32_lo(v).cast_signed()
+}
+
+priv fn t4g_i32_u64(v: i32) -> u64 {
+    v.cast_unsigned().to_u64()
+}
+
+priv fn t4g_with_shared<R>(
+    ctx: WaveHostCtx,
+    f: (mut WaveSharedHandleTable) -> R,
+) -> Option<R> needs { port_guest_mem.GuestMemSys } {
+    let dh = shard_table_direct_handle(ctx.shards)
+    if dh == 0u64 { return .None }
+    let .Some(sh) = port_wave_abi.shared_table_clone(dh) else { return .None }
+    defer port_wave_abi.shared_table_release(move sh)
+    sh.with { tbl =>
+        match tbl.claim<WaveSharedHandleTable>(WDIR_SLOT_SHARED_HANDLES, 5_000_000_000u64) {
+            .Claimed { lease, value } => {
+                let out = f(mut value)
+                tbl.release<WaveSharedHandleTable>(WDIR_SLOT_SHARED_HANDLES, move lease, move value)
+                .Some(move out)
+            }
+            .Reentrant | .Contended | .Invalid => .None
+        }
+    }
+}
+
+priv fn t4g_next_id(mut tbl: WaveSharedHandleTable, counter_key: str) -> u64 {
+    let cur = match tbl.entries.get_view(counter_key) {
+        .Some(e) => if e.native_val == 0u64 { 1u64 } else { e.native_val }
+        .None => 1u64
+    }
+    let next = if cur == std.u64.MAX { 1u64 } else { cur + 1u64 }
+    tbl.entries.insert(counter_key.clone(), WaveSharedHandleEntry { native_val: next, flags: 0u64, extra: [] })
+    cur
+}
+
+priv fn t4g_rd_u64_le(buf: [u8], off: u64) -> u64 {
+    if off > buf.len() || buf.len() - off < 8u64 { return 0u64 }
+    std.bytes.load_u64_le(buf, off)
+}
+
+priv fn t4g_pack_u64x2(a: u64, b: u64) -> Vec<u8> {
+    let out = std.bytes.Bytes.with_capacity(16u64)
+    out.push_u64_le(a)
+    out.push_u64_le(b)
+    std.bytes.Bytes.into_vec(move out)
+}
+
+priv fn t4g_wr_out(
+    req: port_wave_abi.WaveHostReq,
+    mut rep: port_wave_abi.WaveHostRep,
+    data: [u8],
+) -> i32 needs { port_guest_mem.GuestMemSys } {
+    let n = data.len()
+    if n > std.u32.MAX.to_u64() { return port_wave_abi.WAVE_HOST_INVALID_ARG }
+    rep.out_len = n.to_u32()
+    if n == 0u64 { return port_wave_abi.WAVE_HOST_OK }
+    if req.out_ptr == 0u64 || req.out_cap.to_u64() < n {
+        return port_wave_abi.WAVE_HOST_BUFFER_TOO_SMALL
+    }
+    if (try port_guest_mem.write_from(req.out_ptr, data)).is_err() {
+        return port_wave_abi.WAVE_HOST_ACCESS_DENIED
+    }
+    port_wave_abi.WAVE_HOST_OK
+}
+
+/// Acquire either the caller-supplied scratch VA (`hint >= need` in caller) or
+/// a temporary guest `PROT_RW` page. Returns `(va, owned_len)`.
+priv fn t4g_scratch_acquire(hint: u64, need: u64) -> Option<(u64, u64)> needs { port_guest_mem.GuestMemSys } {
+    if hint != 0u64 {
+        if (try port_guest_mem.rd_u8(hint)).is_ok()
+            && (try port_guest_mem.rd_u8(hint + need - 1u64)).is_ok()
+        {
+            return .Some((hint, 0u64))
+        }
+    }
+    let ps = port_guest_mem.page_size()
+    let page = if ps == 0u64 { 16384u64 } else { ps }
+    let aligned = ((need + page - 1u64) / page) * page
+    let .Ok(va) = try port_guest_mem.vm_alloc(0u64, aligned, port_guest_mem.PROT_RW, false) else {
+        return .None
+    }
+    .Some((va, aligned))
+}
+
+priv fn t4g_scratch_release(va: u64, owned_len: u64) needs { port_guest_mem.GuestMemSys } {
+    if va != 0u64 && owned_len != 0u64 {
+        let _ = (try port_guest_mem.vm_free(va, owned_len)).is_ok()
+    }
+}
+
+/// Invoke a validated builtin Win64 dispatch VA with reconstructed
+/// `RunnerBaseLayers` (`JitRunner.Disabled` — never executes arbitrary guest x86).
+priv fn t4g_call_builtin_va(
+    ctx: WaveHostCtx,
+    target_va: u64,
+    args: [u64],
+    mut rep: port_wave_abi.WaveHostRep,
+) -> i32 needs { RunnerHostServices } {
+    let zero_req = port_wave_abi.WaveHostReq.zero()
+    if !ctx.ext_tx.is_empty() {
+        provide {
+            RunnerRuntimeClock,
+            RunnerStdioSink,
+            RunnerExternalHandleHook(share_runner_handle(ctx.h)),
+            RunnerModuleInfoHooks(share_runner_handle(ctx.h)),
+            win32_crt.CrtAllocator.SharedHeap(ctx.crt_heap.share()),
+            RunnerCrtStdio,
+            RunnerEventSignaler(share_runner_handle(ctx.h)),
+            RunnerComRegistry(share_runner_handle(ctx.h)),
+            RunnerChainHooks(share_runner_handle(ctx.h)),
+            RunnerThreadLocalLive(share_thread_local(ctx.tl)),
+            W2DispatchLive(share_shard_table(ctx.shards)),
+            ExtDispatchLive(std.sync.Sink.share(ctx.ext_tx[0])),
+            x86_exec.JitRunner.Disabled,
+            RunnerJitObsNone,
+        } {
+            wave_call_va(ctx.h, target_va, args, zero_req, mut rep)
+        }
+    } else {
+        provide {
+            RunnerRuntimeClock,
+            RunnerStdioSink,
+            RunnerExternalHandleHook(share_runner_handle(ctx.h)),
+            RunnerModuleInfoHooks(share_runner_handle(ctx.h)),
+            win32_crt.CrtAllocator.SharedHeap(ctx.crt_heap.share()),
+            RunnerCrtStdio,
+            RunnerEventSignaler(share_runner_handle(ctx.h)),
+            RunnerComRegistry(share_runner_handle(ctx.h)),
+            RunnerChainHooks(share_runner_handle(ctx.h)),
+            RunnerThreadLocalLive(share_thread_local(ctx.tl)),
+            W2DispatchLive(share_shard_table(ctx.shards)),
+            ExtDispatchEmpty,
+            x86_exec.JitRunner.Disabled,
+            RunnerJitObsNone,
+        } {
+            wave_call_va(ctx.h, target_va, args, zero_req, mut rep)
+        }
+    }
+}
+
+priv fn t4g_read_vtbl_slot(obj_va: u64, slot: u64) -> Option<u64> needs { port_guest_mem.GuestMemSys } {
+    if obj_va == 0u64 { return .None }
+    let .Ok(vtbl) = try port_guest_mem.rd_u64(obj_va) else { return .None }
+    if vtbl == 0u64 { return .None }
+    let .Ok(off) = try std.u64.checked_mul(slot, 8u64) else { return .None }
+    let .Ok(addr) = try std.u64.checked_add(vtbl, off) else { return .None }
+    let .Ok(fn_va) = try port_guest_mem.rd_u64(addr) else { return .None }
+    if fn_va == 0u64 { .None } else { .Some(fn_va) }
+}
+
+priv fn t4g_wr_guid_parts(
+    dst: u64,
+    d1: u32,
+    d2: u16,
+    d3: u16,
+    d4: [u8; 8],
+) -> bool needs { port_guest_mem.GuestMemSys } {
+    if (try port_guest_mem.wr_u32(dst + 0u64, d1)).is_err() { return false }
+    if (try port_guest_mem.wr_u16(dst + 4u64, d2)).is_err() { return false }
+    if (try port_guest_mem.wr_u16(dst + 6u64, d3)).is_err() { return false }
+    (try port_guest_mem.write_from(dst + 8u64, d4)).is_ok()
+}
+
+priv fn t4g_resolve_ordinal(h: RunnerHandle, dll: str, ord: u16) -> Option<u64> {
+    with_mapper(h) { mut slot =>
+        if slot is .Some(m) {
+            match (try m.registry.resolve(dll, .Ordinal(ord))) {
+                .Ok(.FnPtr(va)) => .Some(va)
+                _ => .None
+            }
+        } else {
+            .None
+        }
+    }
+}
+
+priv fn t4g_close_handle_best_effort(ctx: WaveHostCtx, handle: u64) needs { RunnerHostServices } {
+    if handle == 0u64 || handle == std.u64.MAX { return }
+    let .Some(va) = wave_resolve_export_va(ctx.h, "kernel32.dll", "CloseHandle") else { return }
+    let a: [u64; 1] = [handle]
+    let rep = port_wave_abi.WaveHostRep.zero()
+    let _ = t4g_call_builtin_va(ctx, va, a, mut rep)
+}
+
+// ---------------------------------------------------------------------------
+// 0x1601:33..=34 — DirectComposition shared visual creation & placement
+// ---------------------------------------------------------------------------
+
+priv fn wave_t4g_dcomp_create_shared_visual(
+    ctx: WaveHostCtx,
+    req: port_wave_abi.WaveHostReq,
+    mut rep: port_wave_abi.WaveHostRep,
+) -> i32 needs { RunnerHostServices } {
+    let device_va = req.a0
+    let thumb_handle = req.a1
+    if device_va == 0u64 {
+        rep.ntstatus = T4G_E_INVALIDARG
+        rep.r0 = t4g_i32_u64(T4G_E_INVALIDARG)
+        return port_wave_abi.WAVE_HOST_OK
+    }
+    let .Some(ord_va) = t4g_resolve_ordinal(ctx.h, "dcomp.dll", 1041u16) else {
+        return port_wave_abi.WAVE_HOST_NOT_SUPPORTED
+    }
+    let .Some((sc, sc_len)) = t4g_scratch_acquire(req.a2, 16u64) else {
+        rep.ntstatus = T4G_E_OUTOFMEMORY
+        rep.r0 = t4g_i32_u64(T4G_E_OUTOFMEMORY)
+        return port_wave_abi.WAVE_HOST_OK
+    }
+    defer t4g_scratch_release(sc, sc_len)
+    let _ = (try port_guest_mem.wr_u64(sc + 0u64, 0u64)).is_ok()
+    let _ = (try port_guest_mem.wr_u64(sc + 8u64, std.u64.MAX)).is_ok()
+    let args: [u64; 3] = [device_va, sc + 0u64, sc + 8u64]
+    let crep = port_wave_abi.WaveHostRep.zero()
+    let crc = t4g_call_builtin_va(ctx, ord_va, args, mut crep)
+    if crc != port_wave_abi.WAVE_HOST_OK {
+        return crc
+    }
+    let hr = t4g_lo_i32(crep.r0)
+    if hr < 0i32 {
+        rep.ntstatus = hr
+        rep.r0 = t4g_i32_u64(hr)
+        return port_wave_abi.WAVE_HOST_OK
+    }
+    let vis_va = (try port_guest_mem.rd_u64(sc + 0u64)).ok() ?? 0u64
+    let shared_h = (try port_guest_mem.rd_u64(sc + 8u64)).ok() ?? std.u64.MAX
+    // Close the duplicate kernel handle so it does not leak; `vis_va` stays alive via COM refcount.
+    t4g_close_handle_best_effort(ctx, shared_h)
+    if vis_va == 0u64 {
+        rep.ntstatus = T4G_E_OUTOFMEMORY
+        rep.r0 = t4g_i32_u64(T4G_E_OUTOFMEMORY)
+        return port_wave_abi.WAVE_HOST_OK
+    }
+    let vid_opt = t4g_with_shared(ctx) { mut tbl =>
+        let id = tbl.dcomp_next_id
+        tbl.dcomp_next_id += 1u64
+        tbl.dcomp_visuals.insert(id, WaveDcompVisual { id, parent_id: 0u64, content_id: thumb_handle })
+        tbl.entries.insert("w25:gfx:dcsv:$id", WaveSharedHandleEntry {
+            native_val: vis_va
+            flags: thumb_handle
+            extra: []
+        })
+        id
+    }
+    let .Some(vid) = vid_opt else {
+        return port_wave_abi.WAVE_HOST_UNAVAILABLE
+    }
+    rep.ntstatus = T4G_S_OK
+    rep.r0 = 0u64
+    rep.r1 = vis_va
+    rep.r2 = vid
+    port_wave_abi.WAVE_HOST_OK
+}
+
+priv fn wave_t4g_dcomp_shared_visual_placement(
+    ctx: WaveHostCtx,
+    req: port_wave_abi.WaveHostReq,
+    mut rep: port_wave_abi.WaveHostRep,
+) -> i32 needs { port_guest_mem.GuestMemSys } {
+    let visual_id = req.a0
+    let thumb_handle = req.a1
+    if visual_id == 0u64 { return port_wave_abi.WAVE_HOST_NOT_FOUND }
+    // `win32-t3-gfx-1`'s `committed: Map<u64, DcompPlacement>` is private and not exported
+    // by `dcomp.dll`; return a stored placement when present, otherwise `NOT_FOUND`.
+    let found_opt: Option<Option<Vec<u8>>> = t4g_with_shared(ctx) { mut tbl =>
+        if !tbl.dcomp_visuals.contains(visual_id) {
+            return Option<Vec<u8>>.None
+        }
+        if tbl.entries.get_view("w25:gfx:dcsv:$visual_id") is .Some(sv) {
+            if thumb_handle != 0u64 && sv.flags != 0u64 && sv.flags != thumb_handle {
+                return Option<Vec<u8>>.None
+            }
+        }
+        match tbl.entries.get_view("w25:gfx:dcpl:$visual_id") {
+            .Some(pl) if pl.extra.len() >= 36u64 => Option<Vec<u8>>.Some(pl.extra.clone())
+            _ => Option<Vec<u8>>.None
+        }
+    }
+    let .Some(inner_opt) = move found_opt else {
+        return port_wave_abi.WAVE_HOST_UNAVAILABLE
+    }
+    let .Some(bytes) = move inner_opt else {
+        return port_wave_abi.WAVE_HOST_NOT_FOUND
+    }
+    t4g_wr_out(req, mut rep, bytes.view_of())
+}
+
+// ---------------------------------------------------------------------------
+// 0x1601:40..=45 — D3D12 COM validation, removal check, and CPU fence signal
+// ---------------------------------------------------------------------------
+
+priv fn t4g_d3d12_write_iid(dst: u64, which: u32) -> bool needs { port_guest_mem.GuestMemSys } {
+    match which {
+        0u32 => t4g_wr_guid_parts(dst, 0x1898_19F1u32, 0x1DB6u16, 0x4B57u16, [0xBEu8, 0x54u8, 0x18u8, 0x21u8, 0x33u8, 0x9Bu8, 0x85u8, 0xF7u8]) // ID3D12Device
+        1u32 => t4g_wr_guid_parts(dst, 0x6964_42BEu32, 0xA72Eu16, 0x4059u16, [0xBCu8, 0x79u8, 0x5Bu8, 0x5Cu8, 0x98u8, 0x04u8, 0x0Fu8, 0xADu8]) // ID3D12Resource
+        2u32 => t4g_wr_guid_parts(dst, 0x0EC8_70A6u32, 0x5D7Eu16, 0x4C22u16, [0x8Cu8, 0xFCu8, 0x5Bu8, 0xAAu8, 0xE0u8, 0x76u8, 0x16u8, 0xEDu8]) // ID3D12CommandQueue
+        3u32 => t4g_wr_guid_parts(dst, 0x0A75_3DCFu32, 0xC4D8u16, 0x4B91u16, [0xADu8, 0xF6u8, 0xBEu8, 0x5Au8, 0x60u8, 0xD9u8, 0x5Au8, 0x76u8]) // ID3D12Fence
+        _ => false
+    }
+}
+
+priv fn t4g_d3d12_check_iface(
+    ctx: WaveHostCtx,
+    ptr: u64,
+    which: u32,
+    sc_hint: u64,
+) -> Option<bool> needs { RunnerHostServices } {
+    if ptr == 0u64 { return .Some(false) }
+    let .Some(slot0) = t4g_read_vtbl_slot(ptr, 0u64) else { return .Some(false) }
+    if !win32_d3d12_com.is_d3d12_va(slot0) { return .Some(false) }
+    if ctx.ext_tx.is_empty() { return .None }
+    let .Some((sc, sc_len)) = t4g_scratch_acquire(sc_hint, 24u64) else { return .Some(false) }
+    defer t4g_scratch_release(sc, sc_len)
+    if !t4g_d3d12_write_iid(sc, which) { return .Some(false) }
+    if (try port_guest_mem.wr_u64(sc + 16u64, 0u64)).is_err() { return .Some(false) }
+    let qa: [u64; 3] = [ptr, sc, sc + 16u64]
+    let qrep = port_wave_abi.WaveHostRep.zero()
+    if t4g_call_builtin_va(ctx, slot0, qa, mut qrep) != port_wave_abi.WAVE_HOST_OK {
+        return .Some(false)
+    }
+    if t4g_lo_i32(qrep.r0) < 0i32 { return .Some(false) }
+    let out_ptr = (try port_guest_mem.rd_u64(sc + 16u64)).ok() ?? 0u64
+    if out_ptr == 0u64 { return .Some(false) }
+    if t4g_read_vtbl_slot(out_ptr, 2u64) is .Some(rel_va) && win32_d3d12_com.is_d3d12_va(rel_va) {
+        let ra: [u64; 1] = [out_ptr]
+        let rrep = port_wave_abi.WaveHostRep.zero()
+        let _ = t4g_call_builtin_va(ctx, rel_va, ra, mut rrep)
+    }
+    .Some(true)
+}
+
+priv fn wave_t4g_d3d12_op(
+    ctx: WaveHostCtx,
+    req: port_wave_abi.WaveHostReq,
+    mut rep: port_wave_abi.WaveHostRep,
+) -> i32 needs { RunnerHostServices } {
+    match req.subop {
+        40u64 | 42u64 | 43u64 | 44u64 => {
+            let which: u32 = match req.subop {
+                40u64 => 0u32
+                42u64 => 1u32
+                43u64 => 2u32
+                _ => 3u32
+            }
+            match t4g_d3d12_check_iface(ctx, req.a0, which, req.a1) {
+                .Some(ok) => {
+                    rep.r0 = if ok { 1u64 } else { 0u64 }
+                    port_wave_abi.WAVE_HOST_OK
+                }
+                .None => port_wave_abi.WAVE_HOST_UNAVAILABLE
+            }
+        }
+        41u64 => {
+            match t4g_d3d12_check_iface(ctx, req.a0, 0u32, req.a1) {
+                .Some(true) => {
+                    let .Some(slot37) = t4g_read_vtbl_slot(req.a0, 37u64) else {
+                        rep.r0 = 0u64
+                        return port_wave_abi.WAVE_HOST_OK
+                    }
+                    if !win32_d3d12_com.is_d3d12_va(slot37) {
+                        rep.r0 = 0u64
+                        return port_wave_abi.WAVE_HOST_OK
+                    }
+                    let a: [u64; 1] = [req.a0]
+                    let crep = port_wave_abi.WaveHostRep.zero()
+                    let crc = t4g_call_builtin_va(ctx, slot37, a, mut crep)
+                    if crc != port_wave_abi.WAVE_HOST_OK { return crc }
+                    let hr = t4g_lo_i32(crep.r0)
+                    rep.ntstatus = hr
+                    rep.r0 = if hr != 0i32 { 1u64 } else { 0u64 }
+                    port_wave_abi.WAVE_HOST_OK
+                }
+                .Some(false) => {
+                    rep.r0 = 0u64
+                    port_wave_abi.WAVE_HOST_OK
+                }
+                .None => port_wave_abi.WAVE_HOST_UNAVAILABLE
+            }
+        }
+        45u64 => {
+            let queue = req.a0
+            let fence = req.a1
+            let value = req.a2
+            let sc_hint = req.a3
+            match t4g_d3d12_check_iface(ctx, queue, 2u32, sc_hint) {
+                .Some(true) => {}
+                .Some(false) => {
+                    rep.ntstatus = T4G_E_INVALIDARG
+                    rep.r0 = t4g_i32_u64(T4G_E_INVALIDARG)
+                    return port_wave_abi.WAVE_HOST_OK
+                }
+                .None => return port_wave_abi.WAVE_HOST_UNAVAILABLE
+            }
+            match t4g_d3d12_check_iface(ctx, fence, 3u32, sc_hint) {
+                .Some(true) => {}
+                .Some(false) => {
+                    rep.ntstatus = T4G_E_INVALIDARG
+                    rep.r0 = t4g_i32_u64(T4G_E_INVALIDARG)
+                    return port_wave_abi.WAVE_HOST_OK
+                }
+                .None => return port_wave_abi.WAVE_HOST_UNAVAILABLE
+            }
+            // Match `vkd3d_queue_signal_on_cpu`: invoke `ID3D12Fence::Signal` (vtable slot 10)
+            // directly on the CPU so completion does not stall on GPU work.
+            let .Some(slot10) = t4g_read_vtbl_slot(fence, 10u64) else {
+                rep.ntstatus = T4G_E_INVALIDARG
+                rep.r0 = t4g_i32_u64(T4G_E_INVALIDARG)
+                return port_wave_abi.WAVE_HOST_OK
+            }
+            if !win32_d3d12_com.is_d3d12_va(slot10) {
+                rep.ntstatus = T4G_E_INVALIDARG
+                rep.r0 = t4g_i32_u64(T4G_E_INVALIDARG)
+                return port_wave_abi.WAVE_HOST_OK
+            }
+            let a: [u64; 2] = [fence, value]
+            let crep = port_wave_abi.WaveHostRep.zero()
+            let crc = t4g_call_builtin_va(ctx, slot10, a, mut crep)
+            if crc != port_wave_abi.WAVE_HOST_OK { return crc }
+            let hr = t4g_lo_i32(crep.r0)
+            rep.ntstatus = hr
+            rep.r0 = t4g_i32_u64(hr)
+            port_wave_abi.WAVE_HOST_OK
+        }
+        _ => port_wave_abi.WAVE_HOST_NOT_SUPPORTED
+    }
+}
+
+// ---------------------------------------------------------------------------
+// 0x1601:46..=47 — DXGI video-memory budget notification registration
+// ---------------------------------------------------------------------------
+
+priv fn wave_t4g_budget_op(
+    ctx: WaveHostCtx,
+    req: port_wave_abi.WaveHostReq,
+    mut rep: port_wave_abi.WaveHostRep,
+) -> i32 needs { port_guest_mem.GuestMemSys } {
+    if req.subop == 46u64 {
+        let ev = req.a0
+        if ev == 0u64 || ev == std.u64.MAX {
+            rep.ntstatus = T4G_E_INVALIDARG
+            rep.r0 = t4g_i32_u64(T4G_E_INVALIDARG)
+            return port_wave_abi.WAVE_HOST_OK
+        }
+        let .Some(nt) = std.sync.Shared.with(ctx.h.inner) { ri_h => take_slot_mt(ctx.h, SLOT_NT, ri_h.nt) } else {
+            return port_wave_abi.WAVE_HOST_BUSY_REENTRANT
+        }
+        let is_ev = match nt.handles.kind_of(ev) {
+            .Some(k) => wave_handle_kind_code(k) == 2u64
+            .None => false
+        }
+        put_slot_with(ctx.h, SLOT_NT, move nt) { ri_h, sg_h => put_slot_staged(ri_h.nt, sg_h) }
+        if !is_ev {
+            rep.ntstatus = T4G_E_HANDLE
+            rep.r0 = t4g_i32_u64(T4G_E_HANDLE)
+            return port_wave_abi.WAVE_HOST_OK
+        }
+        let c_opt = t4g_with_shared(ctx) { mut tbl =>
+            let raw = t4g_next_id(mut tbl, "w25:gfx:budget_next")
+            let cookie = u32_lo(raw)
+            let c = if cookie == 0u32 { 1u32 } else { cookie }
+            tbl.entries.insert("w25:gfx:budget:$c", WaveSharedHandleEntry {
+                native_val: ev
+                flags: 1u64
+                extra: []
+            })
+            c
+        }
+        let .Some(cookie) = c_opt else { return port_wave_abi.WAVE_HOST_UNAVAILABLE }
+        rep.ntstatus = T4G_S_OK
+        rep.r0 = 0u64
+        rep.r1 = cookie.to_u64()
+        return port_wave_abi.WAVE_HOST_OK
+    }
+    let cookie = u32_lo(req.a0)
+    if cookie == 0u32 { return port_wave_abi.WAVE_HOST_OK }
+    let removed = t4g_with_shared(ctx) { mut tbl =>
+        tbl.entries.remove("w25:gfx:budget:$cookie").is_some()
+    }
+    match removed {
+        .Some(true) => port_wave_abi.WAVE_HOST_OK
+        .Some(false) => port_wave_abi.WAVE_HOST_NOT_FOUND
+        .None => port_wave_abi.WAVE_HOST_UNAVAILABLE
+    }
+}
+
+// ---------------------------------------------------------------------------
+// 0x1601:50..=56 — DirectDraw live surface pinning & inspection
+// ---------------------------------------------------------------------------
+
+priv fn t4g_ddraw_is_pinned(ctx: WaveHostCtx, sid: u64) -> Option<bool> needs { port_guest_mem.GuestMemSys } {
+    if sid == 0u64 { return .Some(false) }
+    t4g_with_shared(ctx) { mut tbl => tbl.entries.contains("w25:gfx:ddpin:$sid") }
+}
+
+priv fn wave_t4g_ddraw_op(
+    ctx: WaveHostCtx,
+    req: port_wave_abi.WaveHostReq,
+    mut rep: port_wave_abi.WaveHostRep,
+) -> i32 needs { RunnerHostServices } {
+    match req.subop {
+        50u64 => {
+            let ptr = req.a0
+            if ptr == 0u64 {
+                rep.r0 = 0u64 // NotRuntime
+                return port_wave_abi.WAVE_HOST_OK
+            }
+            let .Some(slot0) = t4g_read_vtbl_slot(ptr, 0u64) else {
+                rep.r0 = 0u64
+                return port_wave_abi.WAVE_HOST_OK
+            }
+            if !win32_gdiplus.is_gdiplus_va(slot0) {
+                rep.r0 = 0u64
+                return port_wave_abi.WAVE_HOST_OK
+            }
+            if ctx.ext_tx.is_empty() { return port_wave_abi.WAVE_HOST_UNAVAILABLE }
+            let .Some((sc, sc_len)) = t4g_scratch_acquire(req.a1, 24u64) else {
+                return port_wave_abi.WAVE_HOST_UNAVAILABLE
+            }
+            defer t4g_scratch_release(sc, sc_len)
+            // IID_IDirectDrawSurface7 = {06675A80-3B9B-11D2-B92F-00609797EA5B}
+            let _ = t4g_wr_guid_parts(sc, 0x0667_5A80u32, 0x3B9Bu16, 0x11D2u16, [0xB9u8, 0x2Fu8, 0x00u8, 0x60u8, 0x97u8, 0x97u8, 0xEAu8, 0x5Bu8])
+            let _ = (try port_guest_mem.wr_u64(sc + 16u64, 0u64)).is_ok()
+            let qa: [u64; 3] = [ptr, sc, sc + 16u64]
+            let qrep = port_wave_abi.WaveHostRep.zero()
+            let qrc = t4g_call_builtin_va(ctx, slot0, qa, mut qrep)
+            if qrc != port_wave_abi.WAVE_HOST_OK { return qrc }
+            let out_ptr = (try port_guest_mem.rd_u64(sc + 16u64)).ok() ?? 0u64
+            if t4g_lo_i32(qrep.r0) < 0i32 || out_ptr == 0u64 {
+                rep.r0 = 2u64 // ForgedOrRetired
+                return port_wave_abi.WAVE_HOST_OK
+            }
+            let pinned = t4g_with_shared(ctx) { mut tbl =>
+                let key = "w25:gfx:ddpin:$out_ptr"
+                let prev = match tbl.entries.get_view(key) {
+                    .Some(e) => e.flags
+                    .None => 0u64
+                }
+                tbl.entries.insert(key, WaveSharedHandleEntry {
+                    native_val: out_ptr
+                    flags: prev + 1u64
+                    extra: []
+                })
+                true
+            }
+            if pinned is .Some(true) {
+                rep.r0 = 1u64 // Live
+                rep.r1 = out_ptr
+                port_wave_abi.WAVE_HOST_OK
+            } else {
+                if t4g_read_vtbl_slot(out_ptr, 2u64) is .Some(rv) && win32_gdiplus.is_gdiplus_va(rv) {
+                    let ra: [u64; 1] = [out_ptr]
+                    let rrep = port_wave_abi.WaveHostRep.zero()
+                    let _ = t4g_call_builtin_va(ctx, rv, ra, mut rrep)
+                }
+                port_wave_abi.WAVE_HOST_UNAVAILABLE
+            }
+        }
+        51u64 => {
+            let sid = req.a0
+            if sid == 0u64 { return port_wave_abi.WAVE_HOST_OK }
+            let dec = t4g_with_shared(ctx) { mut tbl =>
+                let key = "w25:gfx:ddpin:$sid"
+                if tbl.entries.remove(key) is .Some(e) {
+                    if e.flags > 1u64 {
+                        tbl.entries.insert(key, WaveSharedHandleEntry {
+                            native_val: e.native_val
+                            flags: e.flags - 1u64
+                            extra: []
+                        })
+                    }
+                    true
+                } else {
+                    false
+                }
+            }
+            if dec is .Some(true) {
+                if t4g_read_vtbl_slot(sid, 2u64) is .Some(rv) && win32_gdiplus.is_gdiplus_va(rv) {
+                    let ra: [u64; 1] = [sid]
+                    let rrep = port_wave_abi.WaveHostRep.zero()
+                    let _ = t4g_call_builtin_va(ctx, rv, ra, mut rrep)
+                }
+            }
+            port_wave_abi.WAVE_HOST_OK
+        }
+        52u64 => {
+            // `win32-gdiplus/gp_ddraw_com.blood` has no attached-surface graph yet.
+            rep.out_len = 0u32
+            port_wave_abi.WAVE_HOST_OK
+        }
+        53u64 => {
+            let sid = req.a0
+            let .Some(true) = t4g_ddraw_is_pinned(ctx, sid) else {
+                return port_wave_abi.WAVE_HOST_NOT_FOUND
+            }
+            let .Some(slot22) = t4g_read_vtbl_slot(sid, 22u64) else {
+                return port_wave_abi.WAVE_HOST_NOT_FOUND
+            }
+            if !win32_gdiplus.is_gdiplus_va(slot22) { return port_wave_abi.WAVE_HOST_NOT_FOUND }
+            let .Some((sc, sc_len)) = t4g_scratch_acquire(req.a1, T4G_DDSD2_LEN) else {
+                return port_wave_abi.WAVE_HOST_UNAVAILABLE
+            }
+            defer t4g_scratch_release(sc, sc_len)
+            let zeros = Vec.zeroed_u8(T4G_DDSD2_LEN)
+            let _ = (try port_guest_mem.write_from(sc, zeros.view_of())).is_ok()
+            let _ = (try port_guest_mem.wr_u32(sc, T4G_DDSD2_SIZE)).is_ok()
+            let a: [u64; 2] = [sid, sc]
+            let crep = port_wave_abi.WaveHostRep.zero()
+            let crc = t4g_call_builtin_va(ctx, slot22, a, mut crep)
+            if crc != port_wave_abi.WAVE_HOST_OK { return crc }
+            if t4g_lo_i32(crep.r0) < 0i32 { return port_wave_abi.WAVE_HOST_NOT_FOUND }
+            let flags = (try port_guest_mem.rd_u32(sc + 4u64)).ok() ?? 0u32
+            let height = (try port_guest_mem.rd_u32(sc + 8u64)).ok() ?? 0u32
+            let width = (try port_guest_mem.rd_u32(sc + 12u64)).ok() ?? 0u32
+            let pitch = (try port_guest_mem.rd_u32(sc + 16u64)).ok() ?? 0u32
+            let bpp = (try port_guest_mem.rd_u32(sc + 92u64)).ok() ?? 0u32
+            let caps = (try port_guest_mem.rd_u32(sc + 112u64)).ok() ?? 0u32
+            let out = std.bytes.Bytes.with_capacity(24u64)
+            out.push_u32_le(flags)
+            out.push_u32_le(width)
+            out.push_u32_le(height)
+            out.push_u32_le(pitch)
+            out.push_u32_le(bpp)
+            out.push_u32_le(caps)
+            t4g_wr_out(req, mut rep, out.view_of())
+        }
+        54u64 => {
+            let sid = req.a0
+            let .Some(true) = t4g_ddraw_is_pinned(ctx, sid) else {
+                return port_wave_abi.WAVE_HOST_NOT_FOUND
+            }
+            let .Some(slot25) = t4g_read_vtbl_slot(sid, 25u64) else {
+                return port_wave_abi.WAVE_HOST_NOT_FOUND
+            }
+            if !win32_gdiplus.is_gdiplus_va(slot25) { return port_wave_abi.WAVE_HOST_NOT_FOUND }
+            let .Some((sc, sc_len)) = t4g_scratch_acquire(req.a1, T4G_DDSD2_LEN) else {
+                return port_wave_abi.WAVE_HOST_UNAVAILABLE
+            }
+            defer t4g_scratch_release(sc, sc_len)
+            let zeros = Vec.zeroed_u8(T4G_DDSD2_LEN)
+            let _ = (try port_guest_mem.write_from(sc, zeros.view_of())).is_ok()
+            let _ = (try port_guest_mem.wr_u32(sc, T4G_DDSD2_SIZE)).is_ok()
+            // Wait: `Lock` has 5 args; pass `(sid, NULL, sc, 0)` (4 args) + rely on stack arg 0,
+            // or pass 5 args via `t4g_call_builtin_va` (which stages arg 4 on Win64 thread stack).
+            let la: [u64; 5] = [sid, 0u64, sc, 0u64, 0u64]
+            let lrep = port_wave_abi.WaveHostRep.zero()
+            let lrc = t4g_call_builtin_va(ctx, slot25, la, mut lrep)
+            if lrc != port_wave_abi.WAVE_HOST_OK { return lrc }
+            let hr = t4g_lo_i32(lrep.r0)
+            if hr == T4G_DDERR_SURFACEBUSY {
+                let cached: Option<Option<(u64, u64)>> = t4g_with_shared(ctx) { mut tbl =>
+                    match tbl.entries.get_view("w25:gfx:ddpix:$sid") {
+                        .Some(e) => Option<(u64, u64)>.Some((e.native_val, e.flags))
+                        .None => Option<(u64, u64)>.None
+                    }
+                }
+                if cached is .Some(pair_opt) {
+                    if pair_opt is .Some((va, blen)) {
+                        rep.r0 = va
+                        rep.r1 = blen
+                        return port_wave_abi.WAVE_HOST_OK
+                    }
+                }
+                return port_wave_abi.WAVE_HOST_NOT_FOUND
+            }
+            if hr < 0i32 { return port_wave_abi.WAVE_HOST_NOT_FOUND }
+            let height = ((try port_guest_mem.rd_u32(sc + 8u64)).ok() ?? 0u32).to_u64()
+            let pitch = ((try port_guest_mem.rd_u32(sc + 16u64)).ok() ?? 0u32).to_u64()
+            let base_va = (try port_guest_mem.rd_u64(sc + 40u64)).ok() ?? 0u64
+            if t4g_read_vtbl_slot(sid, 32u64) is .Some(slot32) && win32_gdiplus.is_gdiplus_va(slot32) {
+                let ua: [u64; 2] = [sid, 0u64]
+                let urep = port_wave_abi.WaveHostRep.zero()
+                let _ = t4g_call_builtin_va(ctx, slot32, ua, mut urep)
+            }
+            let blen = (try std.u64.checked_mul(pitch, height)).ok() ?? 0u64
+            let _ = t4g_with_shared(ctx) { mut tbl =>
+                tbl.entries.insert("w25:gfx:ddpix:$sid", WaveSharedHandleEntry {
+                    native_val: base_va
+                    flags: blen
+                    extra: []
+                })
+                ()
+            }
+            rep.r0 = base_va
+            rep.r1 = blen
+            port_wave_abi.WAVE_HOST_OK
+        }
+        55u64 => {
+            let sid = req.a0
+            let .Some(true) = t4g_ddraw_is_pinned(ctx, sid) else {
+                return port_wave_abi.WAVE_HOST_NOT_FOUND
+            }
+            let next_opt = t4g_with_shared(ctx) { mut tbl =>
+                let key = "w25:gfx:dduniq:$sid"
+                let cur = match tbl.entries.get_view(key) {
+                    .Some(e) => e.native_val
+                    .None => 0u64
+                }
+                let next = if cur == std.u64.MAX { 1u64 } else { cur + 1u64 }
+                tbl.entries.insert(key, WaveSharedHandleEntry { native_val: next, flags: 0u64, extra: [] })
+                next
+            }
+            if next_opt is .Some(n) {
+                rep.r0 = n
+                port_wave_abi.WAVE_HOST_OK
+            } else {
+                port_wave_abi.WAVE_HOST_UNAVAILABLE
+            }
+        }
+        56u64 => {
+            // `win32-gdiplus` does not expose `LateAllocateSurfaceMem` reallocation.
+            port_wave_abi.WAVE_HOST_NOT_SUPPORTED
+        }
+        _ => port_wave_abi.WAVE_HOST_NOT_SUPPORTED
+    }
+}
+
+// ---------------------------------------------------------------------------
+// 0x1601:70, 73..=75 — OpenGL error & Vulkan swapchain/surface hooks
+// ---------------------------------------------------------------------------
+
+priv fn wave_t4g_gl_vk_op(
+    ctx: WaveHostCtx,
+    req: port_wave_abi.WaveHostReq,
+    mut rep: port_wave_abi.WaveHostRep,
+) -> i32 needs { port_guest_mem.GuestMemSys } {
+    match req.subop {
+        70u64 => {
+            // `win32-opengl32` lives in `ExtHandle` and `ctx_set_error` is private.
+            port_wave_abi.WAVE_HOST_NOT_SUPPORTED
+        }
+        73u64 => {
+            let device = req.a0
+            let swapchain = req.a1
+            let info_va = req.a2
+            if device == 0u64 || swapchain == 0u64 || info_va == 0u64 {
+                return port_wave_abi.WAVE_HOST_INVALID_ARG
+            }
+            let .Ok(surface) = try port_guest_mem.rd_u64(info_va + 24u64) else {
+                return port_wave_abi.WAVE_HOST_ACCESS_DENIED
+            }
+            let fmt = (try port_guest_mem.rd_u32(info_va + 36u64)).ok() ?? 0u32
+            let w = (try port_guest_mem.rd_u32(info_va + 44u64)).ok() ?? 0u32
+            let h = (try port_guest_mem.rd_u32(info_va + 48u64)).ok() ?? 0u32
+            let ok = t4g_with_shared(ctx) { mut tbl =>
+                let meta = std.bytes.Bytes.with_capacity(20u64)
+                meta.push_u64_le(surface)
+                meta.push_u32_le(fmt)
+                meta.push_u32_le(w)
+                meta.push_u32_le(h)
+                tbl.entries.insert("w25:gfx:vksc:$swapchain", WaveSharedHandleEntry {
+                    native_val: device
+                    flags: (w.to_u64() << 32u32) | h.to_u64()
+                    extra: std.bytes.Bytes.into_vec(move meta)
+                })
+                true
+            }
+            if ok is .Some(true) {
+                rep.r0 = surface
+                port_wave_abi.WAVE_HOST_OK
+            } else {
+                port_wave_abi.WAVE_HOST_UNAVAILABLE
+            }
+        }
+        74u64 => {
+            let surface = req.a0
+            if surface == 0u64 { return port_wave_abi.WAVE_HOST_INVALID_ARG }
+            // `win32-vulkan`'s surface->HWND mapping is private inside `ExtHandle`.
+            // Note if `surface` itself was registered as a headless layer key; otherwise
+            // report `NOT_SUPPORTED` honestly without faking a resize sync.
+            let known = with_meta(ctx.h) { mut m => m.headless_vulkan_layers.contains(surface) }
+            if known {
+                rep.r0 = 1u64
+                port_wave_abi.WAVE_HOST_OK
+            } else {
+                port_wave_abi.WAVE_HOST_NOT_SUPPORTED
+            }
+        }
+        75u64 => {
+            // `vkd3d-shader` foreign allocations live in-shard across `win32-wined3d-{core,ext}`.
+            port_wave_abi.WAVE_HOST_NOT_SUPPORTED
+        }
+        _ => port_wave_abi.WAVE_HOST_NOT_SUPPORTED
+    }
+}

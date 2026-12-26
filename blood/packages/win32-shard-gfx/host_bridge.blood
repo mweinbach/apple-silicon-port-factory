@@ -27,9 +27,11 @@ priv fn bridge_wined3d_core(
     port_guest_mem.GuestMemSys,
     port_wave_abi.WaveHostSys,
 } {
-    provide { WaveWined3dExtLeaf, WaveWined3dCoreLeaf, WaveWined3dCoreHost(sh.share()) } {
+    let reply = provide { WaveWined3dExtLeaf, WaveWined3dCoreLeaf, WaveWined3dCoreHost(sh.share()) } {
         dispatch_body_wined3d_core(mut st, req)
     }
+    w25_wd_track_core_call(req, reply.rax)
+    reply
 }
 
 priv fn bridge_wined3d_ext(
@@ -97,7 +99,10 @@ priv fn try_bridge_unlocked_wined3d_core(
         win32_wined3d_core.try_dispatch_unlocked(req.va, a)
     }
     match res {
-        .Handled(r) => .Replied(reply_xmm_or_rax(r.rax, r.xmm0, r.returns_xmm0))
+        .Handled(r) => {
+            w25_wd_track_core_call(req, r.rax)
+            .Replied(reply_xmm_or_rax(r.rax, r.xmm0, r.returns_xmm0))
+        }
         .StateUnavailable => .StateUnavailable
         .Fallback => .Fallback
     }

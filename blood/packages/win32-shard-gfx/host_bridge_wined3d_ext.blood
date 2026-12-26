@@ -259,8 +259,8 @@ priv layer WaveWined3dExtLeaf: win32_wined3d_ext.Wined3dExtHost needs {
         wh_call_va(fn_va, a)
     }
 
-    fn mutex_lock() {}
-    fn mutex_unlock() {}
+    fn mutex_lock() { w25_wd_mutex_lock() }
+    fn mutex_unlock() { w25_wd_mutex_unlock() }
 
     fn list_monitors() -> Vec<win32_wined3d_ext.HostMonitor> {
         let km = wh_kmt_monitors()
@@ -318,10 +318,10 @@ priv layer WaveWined3dExtLeaf: win32_wined3d_ext.Wined3dExtHost needs {
         let a: [u64; 4] = [0xFFFFu64, 0x007Eu64, i32_u64(bpp), lp] // HWND_BROADCAST, WM_DISPLAYCHANGE
         let _ = wh_fwd(port_wave_abi.WAVE_OP_USER32_MSG_SEND_POST, 2u64, a)
     }
-    fn register_budget_notification(_event: u64) -> win32_wined3d_ext.HostBudgetReg {
-        win32_wined3d_ext.HostBudgetReg { hr: WDE_DXGI_UNSUPPORTED, cookie: 0u32 }
+    fn register_budget_notification(event: u64) -> win32_wined3d_ext.HostBudgetReg {
+        w25_wd_register_budget(event)
     }
-    fn unregister_budget_notification(_cookie: u32) {}
+    fn unregister_budget_notification(cookie: u32) { w25_wd_unregister_budget(cookie) }
 
     fn win_is_window(hwnd: u64) -> bool {
         if hwnd == 0u64 {
@@ -428,8 +428,8 @@ priv layer WaveWined3dExtLeaf: win32_wined3d_ext.Wined3dExtHost needs {
         let _ = wh_call_dll("gdi32.dll", "SetDIBColorTable", a)
     }
 
-    fn gdi_create_external_surface_dc(_w: u64, _h: u64, _row: u64, _addr: u64, _size: u64) -> win32_wined3d_ext.HostExtDc {
-        win32_wined3d_ext.HostExtDc {}
+    fn gdi_create_external_surface_dc(w: u64, h: u64, row: u64, addr: u64, size: u64) -> win32_wined3d_ext.HostExtDc {
+        w25_wd_create_ext_dc(w, h, row, addr, size)
     }
 
     fn gdi_destroy_external_surface_dc(dc: u64, bitmap: u64) {
@@ -443,11 +443,11 @@ priv layer WaveWined3dExtLeaf: win32_wined3d_ext.Wined3dExtHost needs {
         }
     }
 
-    fn vt_h264_available() -> bool { false }
-    fn vt_h264_create() -> u64 { 0u64 }
-    fn vt_h264_destroy(_codec_id: u64) {}
-    fn vt_h264_decode_nv12(_codec_id: u64, _sps: [u8], _pps: [u8], _au: [u8]) -> win32_wined3d_ext.HostDecodeResult {
-        win32_wined3d_ext.HostDecodeResult {}
+    fn vt_h264_available() -> bool { w25_codec_vt_h264_available() }
+    fn vt_h264_create() -> u64 { w25_codec_vt_h264_create() }
+    fn vt_h264_destroy(codec_id: u64) { w25_codec_vt_h264_destroy(codec_id) }
+    fn vt_h264_decode_nv12(codec_id: u64, sps: [u8], pps: [u8], au: [u8]) -> win32_wined3d_ext.HostDecodeResult {
+        w25_codec_vt_h264_decode_nv12(codec_id, sps, pps, au)
     }
 
     // Fail-closed sibling stubs (wrapped by `WaveWined3dExtHost` at `0x7F` entry).
@@ -493,8 +493,8 @@ priv layer WaveWined3dExtLeaf: win32_wined3d_ext.Wined3dExtHost needs {
     }
     fn vk_dispose_foreign(_kind: u32, _addr: u64) {}
 
-    fn translate_dxil_strict(_bytes: [u8]) -> win32_wined3d_ext.HostDxilScan {
-        win32_wined3d_ext.HostDxilScan {}
+    fn translate_dxil_strict(bytes: [u8]) -> win32_wined3d_ext.HostDxilScan {
+        w25_codec_translate_dxil_strict(bytes)
     }
 
     fn com_add_ref(ptr: u64) -> u32 {
@@ -527,10 +527,12 @@ priv layer WaveWined3dExtLeaf: win32_wined3d_ext.Wined3dExtHost needs {
         }
     }
 
-    fn d3d12_is_device(_ptr: u64) -> bool { false }
-    fn d3d12_is_device_removed(_ptr: u64) -> bool { false }
-    fn d3d12_is_resource(_ptr: u64) -> bool { false }
-    fn d3d12_is_queue(_ptr: u64) -> bool { false }
-    fn d3d12_is_fence(_ptr: u64) -> bool { false }
-    fn d3d12_queue_signal_on_cpu(_queue: u64, _fence: u64, _value: u64) -> i32 { WDE_DXGI_UNSUPPORTED }
+    fn d3d12_is_device(ptr: u64) -> bool { w25_wd_d3d12_check(40u64, ptr) }
+    fn d3d12_is_device_removed(ptr: u64) -> bool { w25_wd_d3d12_check(41u64, ptr) }
+    fn d3d12_is_resource(ptr: u64) -> bool { w25_wd_d3d12_check(42u64, ptr) }
+    fn d3d12_is_queue(ptr: u64) -> bool { w25_wd_d3d12_check(43u64, ptr) }
+    fn d3d12_is_fence(ptr: u64) -> bool { w25_wd_d3d12_check(44u64, ptr) }
+    fn d3d12_queue_signal_on_cpu(queue: u64, fence: u64, value: u64) -> i32 {
+        w25_wd_d3d12_queue_signal(queue, fence, value)
+    }
 }

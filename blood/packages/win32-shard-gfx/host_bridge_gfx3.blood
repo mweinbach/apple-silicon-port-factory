@@ -63,11 +63,12 @@ priv layer WaveWin32T3Gfx3Host: win32_t3_gfx_3.Win32T3Gfx3Host needs {
         wh_heap_size(addr)
     }
 
-    fn allocation_generation(_addr: u64) -> Option<u64> { .None }
+    fn allocation_generation(addr: u64) -> Option<u64> {
+        w25_alloc_gen(addr)
+    }
 
     fn write_guest_io_generation(addr: u64, data: [u8], expected_gen: Option<u64>) -> bool {
-        if expected_gen.is_some() { return false }
-        wh_write_guest(addr, data)
+        w25_write_guest_io_gen(addr, data, expected_gen)
     }
 
     fn local_alloc_zero(bytes: u64) -> u64 {
@@ -141,7 +142,9 @@ priv layer WaveWin32T3Gfx3Host: win32_t3_gfx_3.Win32T3Gfx3Host needs {
         wh_is_valid_cb(addr)
     }
 
-    fn is_typed_wndproc(_addr: u64) -> bool { false }
+    fn is_typed_wndproc(addr: u64) -> bool {
+        (w25_comp_call(W25_COMP_IS_TYPED_WNDPROC, addr, 0u64) ?? 0u64) != 0u64
+    }
 
     fn call_guest8(
         entry: u64, a0: u64, a1: u64, a2: u64, a3: u64,
@@ -151,16 +154,28 @@ priv layer WaveWin32T3Gfx3Host: win32_t3_gfx_3.Win32T3Gfx3Host needs {
         wh_call_va(entry, a)
     }
 
-    fn ddraw_lookup_live_surface(_ptr: u64) -> win32_t3_gfx_3.DdrawLiveSurface { .NotRuntime }
-    fn ddraw_release_surface_pin(_surface_id: u64) {}
-    fn ddraw_surface_attached(_surface_id: u64) -> Vec<u64> { Vec.new() }
-    fn ddraw_surface_desc(_surface_id: u64) -> Option<win32_t3_gfx_3.DdrawSurfaceDesc> { .None }
-    fn ddraw_surface_pixels(_surface_id: u64) -> Option<win32_t3_gfx_3.DdrawSurfacePixels> { .None }
-    fn ddraw_surface_bump_uniqueness(_surface_id: u64) {}
+    fn ddraw_lookup_live_surface(ptr: u64) -> win32_t3_gfx_3.DdrawLiveSurface {
+        w25_ddraw_lookup_live_surface(ptr)
+    }
+    fn ddraw_release_surface_pin(surface_id: u64) {
+        w25_ddraw_release_surface_pin(surface_id)
+    }
+    fn ddraw_surface_attached(surface_id: u64) -> Vec<u64> {
+        w25_ddraw_surface_attached(surface_id)
+    }
+    fn ddraw_surface_desc(surface_id: u64) -> Option<win32_t3_gfx_3.DdrawSurfaceDesc> {
+        w25_ddraw_surface_desc(surface_id)
+    }
+    fn ddraw_surface_pixels(surface_id: u64) -> Option<win32_t3_gfx_3.DdrawSurfacePixels> {
+        w25_ddraw_surface_pixels(surface_id)
+    }
+    fn ddraw_surface_bump_uniqueness(surface_id: u64) {
+        w25_ddraw_surface_bump_uniqueness(surface_id)
+    }
     fn ddraw_surface_realloc(
-        _surface_id: u64, _total_bytes: u64, _alloc_type: u32, _pitch_or_size: i32, _height: u32,
+        surface_id: u64, total_bytes: u64, alloc_type: u32, pitch_or_size: i32, height: u32,
     ) -> win32_t3_gfx_3.DdrawReallocResult {
-        .Unavailable
+        w25_ddraw_surface_realloc(surface_id, total_bytes, alloc_type, pitch_or_size, height)
     }
 
     fn reg_query_dword(root: u64, subkey: str, value_name: str) -> Option<u32> {
@@ -247,8 +262,8 @@ priv layer WaveWin32T3Gfx3Host: win32_t3_gfx_3.Win32T3Gfx3Host needs {
         let _ = wh_fwd(port_wave_abi.WAVE_OP_AUDIO_MMDEV_OP, 3u64, a)
     }
 
-    fn dcomp_create_shared_visual(_device_va: u64, _thumb_handle: u64) -> win32_t3_gfx_3.HostSharedVisualResult {
-        .Unavailable
+    fn dcomp_create_shared_visual(device_va: u64, thumb_handle: u64) -> win32_t3_gfx_3.HostSharedVisualResult {
+        w25_dcomp_create_shared_visual(device_va, thumb_handle)
     }
     fn dcomp_shared_visual_live(visual_id: u64) -> bool {
         if visual_id == 0u64 { return false }
@@ -261,8 +276,8 @@ priv layer WaveWin32T3Gfx3Host: win32_t3_gfx_3.Win32T3Gfx3Host needs {
         let rep = port_wave_abi.WaveHostRep.zero()
         port_wave_abi.host_call(mut req, mut rep) == port_wave_abi.WAVE_HOST_OK
     }
-    fn dcomp_shared_visual_placement(_visual_id: u64, _thumb_handle: u64) -> Option<win32_t3_gfx_3.SharedPlacement> {
-        .None
+    fn dcomp_shared_visual_placement(visual_id: u64, thumb_handle: u64) -> Option<win32_t3_gfx_3.SharedPlacement> {
+        w25_dcomp_shared_visual_placement(visual_id, thumb_handle)
     }
     fn dcomp_release_shared_visual(visual_id: u64, visual_com_va: u64) {
         if visual_id != 0u64 {
@@ -315,9 +330,11 @@ priv layer WaveWin32T3Gfx3Host: win32_t3_gfx_3.Win32T3Gfx3Host needs {
         if trigger_id != 0u64 { wh_shared_remove(WH_SHK_CLOCK_TRIGGER_STATE, trigger_id) }
     }
 
-    fn win32u_is_contact_hidden(_pointer_id: u32) -> bool { false }
-    fn win32u_transform_point(pt: win32_t3_gfx_3.Point, _src_ctx: i64, _dst_ctx: i64, _hmon: u64) -> win32_t3_gfx_3.Point {
-        pt
+    fn win32u_is_contact_hidden(pointer_id: u32) -> bool {
+        (w25_comp_call(W25_COMP_IS_CONTACT_HIDDEN, pointer_id.to_u64(), 0u64) ?? 0u64) != 0u64
+    }
+    fn win32u_transform_point(pt: win32_t3_gfx_3.Point, src_ctx: i64, dst_ctx: i64, hmon: u64) -> win32_t3_gfx_3.Point {
+        w25_transform_point(pt, src_ctx, dst_ctx, hmon)
     }
     fn win32u_set_window_composition_transition(
         hwnd: u64, target: u32, a: u64, b: u64, c: u64, d: u64, e: u64,
@@ -328,9 +345,19 @@ priv layer WaveWin32T3Gfx3Host: win32_t3_gfx_3.Win32T3Gfx3Host needs {
             .None => .Unavailable
         }
     }
-    fn win32u_compose_window(_hwnd: u64, _dest_dc: u64) -> bool { true }
-    fn win32u_visual_lease_active(_lease_id: u64) -> bool { false }
-    fn win32u_visual_lease_release(_lease_id: u64) {}
+    fn win32u_compose_window(hwnd: u64, dest_dc: u64) -> bool {
+        (w25_comp_call(W25_COMP_COMPOSE_WINDOW, hwnd, dest_dc) ?? 1u64) != 0u64
+    }
+    fn win32u_visual_lease_active(lease_id: u64) -> bool {
+        if lease_id == 0u64 { return false }
+        match wh_shared_lookup(WH_SHK_W25_VISUAL_LEASE, lease_id) {
+            .Some(p) => p.0 != 0u64
+            .None => false
+        }
+    }
+    fn win32u_visual_lease_release(lease_id: u64) {
+        if lease_id != 0u64 { wh_shared_remove(WH_SHK_W25_VISUAL_LEASE, lease_id) }
+    }
 
     fn window_info(hwnd: u64) -> Option<win32_t3_gfx_3.WindowInfo> {
         if !gfx3_is_window(hwnd) {
@@ -779,6 +806,8 @@ priv layer WaveWin32T3Gfx3Host: win32_t3_gfx_3.Win32T3Gfx3Host needs {
         if hr < 0i32 { .None } else { .Some(port_guest_mem.GuestMemSys.rd_u32(sc.addr)) }
     }
 
-    fn dwm_notify_cloaked_changed(_hwnd: u64, _cloaked: bool) {}
-    fn dwm_notify_colorization_changed(_argb: u32, _opaque: bool) {}
+    fn dwm_notify_colorization_changed(argb: u32, opaque: bool) {
+        let fl = if opaque { 1u64 } else { 0u64 }
+        let _ = wh_shared_reg(WH_SHK_W25_DWM_COLORIZATION, 0u64, argb.to_u64(), fl)
+    }
 }
