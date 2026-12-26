@@ -1,0 +1,58 @@
+// SPDX-License-Identifier: LGPL-2.1-or-later
+// Derived from crates/win32-rt/src/misc/win32u.rs and submodules.
+// Ported from Wine 11.23 / 12.0-rc2 dlls/win32u/ and include/{ntgdi,ntuser}.h.
+// Copyright 1993, 1994 Alexandre Julliard, 2021 Jacek Caban for CodeWeavers,
+// and the Wine project authors.
+// See THIRD_PARTY_NOTICES.md and LICENSE-LGPL-2.1.
+
+/// Ownership-transfer lease service and unlocked re-entrant dispatcher for
+/// `win32_win32u_core` (slot `0x50`). Runs purely stateless syscall wrappers
+/// (including `NtGdiDeleteObjectApp` and `NtUserSetParent`, plus common window
+/// and GDI delegation entry points) without claiming `Win32uCoreState`, so
+/// re-entrant bounces through `gdi32`/`user32` fallback hooks never trip `BUSY`.
+namespace win32_win32u_core
+
+/// Ownership-transfer lease over `Win32uCoreState` (matches
+/// `gen_win32_shards.py` `"lease_service": true` `SlotLease_win32u_core`).
+pub service Win32uCoreStateLease {
+    fn take() -> Option<Win32uCoreState>
+    fn put(move st: Win32uCoreState)
+}
+
+/// Outcome of `try_dispatch_unlocked`.
+@derive(Copy, Eq, Show)
+pub enum Win32uCoreUnlockedResult {
+    Handled(u64)
+    StateUnavailable
+    Fallback
+}
+
+/// Dispatch stateless `win32u.dll` syscall forwards without holding
+/// `SLOT_WIN32U_CORE`.
+pub fn try_dispatch_unlocked(
+    va: u64,
+    a: Win64Args,
+) -> Win32uCoreUnlockedResult needs {
+    port_guest_mem.GuestMemSys,
+    Win32uCoreHost,
+} {
+    let .Some(id) = export_id_from_va(va) else { return .Fallback }
+    match id {
+        14u64 => .Handled(fn_nt_gdi_create_bitmap(a))
+        17u64 => .Handled(fn_nt_gdi_create_compatible_dc(a))
+        67u64 => .Handled(fn_nt_gdi_delete_client_obj(a))
+        68u64 => .Handled(fn_nt_gdi_delete_object_app(a))
+        101u64 => .Handled(fn_nt_gdi_get_dc_object(a))
+        211u64 => .Handled(ext_nt_user_begin_defer_window_pos(a))
+        245u64 => .Handled(fn_nt_user_destroy_window(a))
+        273u64 => .Handled(fn_nt_user_get_ancestor(a))
+        289u64 => .Handled(fn_nt_user_get_dc(a))
+        399u64 => .Handled(fn_nt_user_release_dc(a))
+        407u64 => .Handled(fn_nt_user_select_palette(a))
+        432u64 => .Handled(fn_nt_user_set_parent(a))
+        457u64 => .Handled(fn_nt_user_set_window_pos(a))
+        466u64 => .Handled(fn_nt_user_show_window(a))
+        476u64 => .Handled(fn_nt_user_track_popup_menu_ex(a))
+        _ => .Fallback
+    }
+}

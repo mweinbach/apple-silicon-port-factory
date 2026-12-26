@@ -1,0 +1,491 @@
+// SPDX-License-Identifier: LGPL-2.1-or-later
+// Derived from crates/win32-rt/src/kernel32/string.rs and string/enumerate.rs.
+// Adapted from Wine 12.0-rc2 dlls/kernel32/locale.c, dlls/kernelbase/locale.c,
+// and tools/make_unicode. Copyright 1995 Martin von Loewis, 1998 David Lee
+// Lambert, 2000 Julio César Gázquez, 2003 Jon Griffiths, 2005 Dmitry Timoshkov,
+// 2000, 2002, 2019 Alexandre Julliard for CodeWeavers.
+// See THIRD_PARTY_NOTICES.md and LICENSE-LGPL-2.1.
+
+/// Ownership-transfer lease service and unlocked re-entrant dispatchers for
+/// `win32_kernel32_c` (slot `0x22`), releasing `Kernel32CState` across NLS
+/// enumeration callbacks so callbacks may re-enter `0x22` (e.g. `GetCPInfoExA`
+/// inside `EnumSystemLanguageGroupsA`) without `BUSY`.
+namespace win32_kernel32_c
+
+/// Ownership-transfer lease over `Kernel32CState` (matches `gen_win32_shards.py`
+/// `"lease_service": true` `SlotLease_kernel32_c` contract).
+pub service Kernel32CStateLease {
+    fn take() -> Option<Kernel32CState>
+    fn put(move st: Kernel32CState)
+}
+
+/// Outcome of `try_dispatch_unlocked`.
+@derive(Copy, Eq, Show)
+pub enum Kernel32CUnlockedResult {
+    Handled(u64)
+    StateUnavailable
+    Fallback
+}
+
+@derive(Copy, Eq)
+priv enum CbTextEnc {
+    Ansi
+    Wide
+}
+
+priv fn alloc_cb_text_leased(
+    s: str,
+    enc: CbTextEnc,
+) -> Option<Option<u64>> needs { port_guest_mem.GuestMemSys, Kernel32CHost, Kernel32CStateLease } {
+    let .Some(st) = Kernel32CStateLease.take() else { return .None }
+    let p = alloc_cb_text(mut st, s, enc == .Wide)
+    Kernel32CStateLease.put(move st)
+    .Some(p)
+}
+
+priv fn alloc_cb_text_cp_leased(
+    s: str,
+    cp_opt: Option<u32>,
+) -> Option<Result<u64, u32>> needs { port_guest_mem.GuestMemSys, Kernel32CHost, Kernel32CStateLease } {
+    let .Some(st) = Kernel32CStateLease.take() else { return .None }
+    let r = alloc_cb_text_cp(mut st, s, cp_opt)
+    Kernel32CStateLease.put(move st)
+    .Some(r)
+}
+
+priv fn free_cb_text_leased(
+    ptr: u64,
+) -> bool needs { port_guest_mem.GuestMemSys, Kernel32CHost, Kernel32CStateLease } {
+    let .Some(st) = Kernel32CStateLease.take() else { return false }
+    let _ = free_raw_heap(mut st, ptr)
+    Kernel32CStateLease.put(move st)
+    true
+}
+
+priv fn check_alive_leased() -> Kernel32CUnlockedResult needs { Kernel32CStateLease } {
+    let .Some(st) = Kernel32CStateLease.take() else { return .StateUnavailable }
+    let dead = st.destroyed
+    Kernel32CStateLease.put(move st)
+    if dead { .Fallback } else { .Handled(1u64) }
+}
+
+priv fn enum_system_locales_unlocked(
+    callback: u64,
+    wanted: u32,
+    enc: CbTextEnc,
+    param_opt: Option<u64>,
+) -> Kernel32CUnlockedResult needs { port_guest_mem.GuestMemSys, Kernel32CHost, Kernel32CStateLease } {
+    let f_windows: u32 = 1u32
+    let f_alternate: u32 = 4u32
+    let f_neutral: u32 = 0x10u32
+    let f_specific: u32 = 0x20u32
+    let .Some(st) = Kernel32CStateLease.take() else { return .StateUnavailable }
+    if st.destroyed {
+        Kernel32CStateLease.put(move st)
+        return .Fallback
+    }
+    if callback == 0u64 {
+        Kernel32CStateLease.put(move st)
+        return .Handled(bool_to_rax(fail_bool(ERROR_INVALID_PARAMETER)))
+    }
+    let items: Vec<(str, u32, u32)> = Vec.new()
+    items.push(("", LOCALE_INVARIANT, f_windows | f_specific))
+    let inv = inventory_all_entries(mut st)
+    for i in 0u64..inv.len() {
+        let e = inv[i]
+        items.push((e.name.clone(), e.id, f_windows | (if e.specific { f_specific } else { f_neutral })))
+    }
+    ensure_alt_sorts_loaded(mut st)
+    for i in 0u64..st.alt_sorts.len() {
+        let a = st.alt_sorts[i]
+        items.push((a.1.clone(), a.0, f_alternate))
+    }
+    Kernel32CStateLease.put(move st)
+    let seen: Set<str> = Set.new()
+    for i in 0u64..items.len() {
+        let (tag, lcid, flags) = items[i]
+        let name = ""
+        let bits: u64 = 0u64
+        let arg: u64 = 0u64
+        if param_opt is .Some(param) {
+            if wanted != 0u32 && (flags & wanted) == 0u32 { continue }
+            name = tag.clone()
+            bits = flags.to_u64()
+            arg = param
+        } else {
+            let filter = if wanted == 0u32 { 2u32 } else { wanted }
+            let mask = if (lcid & 0xF_0000u32) == 0u32 { 3u32 } else { f_alternate }
+            if (filter & mask) == 0u32 || (flags & f_neutral) != 0u32
+                || lcid == 0u32 || lcid == LOCALE_INVARIANT || lcid == 0x1000u32
+                || ld_specific_lcid(lcid) != lcid
+            {
+                continue
+            }
+            name = fmt_u32_hex_pad(lcid, 8u64, false)
+        }
+        if !seen.insert(name.clone()) { continue }
+        let .Some(p_opt) = alloc_cb_text_leased(name, enc) else { return .StateUnavailable }
+        let .Some(ptr) = p_opt else { return .Handled(bool_to_rax(fail_bool(ERROR_NOT_ENOUGH_MEMORY))) }
+        let res = invoke_cb(callback, ptr, bits, arg, 0u64, 0u64)
+        if !free_cb_text_leased(ptr) { return .StateUnavailable }
+        match res {
+            .Ok(true) => {}
+            .Ok(false) => { return .Handled(bool_to_rax(WIN32_TRUE)) }
+            .Err(e) => { return .Handled(bool_to_rax(fail_bool(e))) }
+        }
+    }
+    .Handled(bool_to_rax(WIN32_TRUE))
+}
+
+priv fn enum_system_code_pages_unlocked(
+    callback: u64,
+    flags: u32,
+    enc: CbTextEnc,
+) -> Kernel32CUnlockedResult needs { port_guest_mem.GuestMemSys, Kernel32CHost, Kernel32CStateLease } {
+    if check_alive_leased() is .StateUnavailable { return .StateUnavailable }
+    if callback == 0u64 { return .Handled(bool_to_rax(fail_bool(ERROR_INVALID_PARAMETER))) }
+    if flags > 2u32 { return .Handled(bool_to_rax(fail_bool(ERROR_INVALID_FLAGS))) }
+    let .Some(st) = Kernel32CStateLease.take() else { return .StateUnavailable }
+    if st.destroyed {
+        Kernel32CStateLease.put(move st)
+        return .Fallback
+    }
+    let cps: Vec<u32> = Vec.new()
+    for i in 0u64..CODE_PAGE_COUNT {
+        let cp = CODE_PAGES[i]
+        if codepages_installed(mut st, cp) { cps.push(cp) }
+    }
+    Kernel32CStateLease.put(move st)
+    for i in 0u64..cps.len() {
+        let .Some(p_opt) = alloc_cb_text_leased(fmt_u32_dec(cps[i]), enc) else { return .StateUnavailable }
+        let .Some(ptr) = p_opt else { return .Handled(bool_to_rax(fail_bool(ERROR_NOT_ENOUGH_MEMORY))) }
+        let res = invoke_cb(callback, ptr, 0u64, 0u64, 0u64, 0u64)
+        if !free_cb_text_leased(ptr) { return .StateUnavailable }
+        match res {
+            .Ok(true) => {}
+            .Ok(false) => { break }
+            .Err(e) => { return .Handled(bool_to_rax(fail_bool(e))) }
+        }
+    }
+    .Handled(bool_to_rax(WIN32_TRUE))
+}
+
+priv fn enum_system_language_groups_unlocked(
+    callback: u64,
+    flags_in: u32,
+    param: u64,
+    enc: CbTextEnc,
+) -> Kernel32CUnlockedResult needs { port_guest_mem.GuestMemSys, Kernel32CHost, Kernel32CStateLease } {
+    match check_alive_leased() {
+        .StateUnavailable => return .StateUnavailable
+        .Fallback => return .Fallback
+        .Handled(_) => {}
+    }
+    if callback == 0u64 { return .Handled(bool_to_rax(fail_bool(ERROR_INVALID_PARAMETER))) }
+    let flags: u64 = if flags_in == 0u32 || flags_in == 1u32 { 1u64 }
+        else if flags_in == 2u32 { 2u64 }
+        else { return .Handled(bool_to_rax(fail_bool(ERROR_INVALID_FLAGS))) }
+    for i in 0u64..LANGUAGE_GROUP_COUNT {
+        let grp = (i + 1u64).to_u32()
+        let .Some(pn_opt) = alloc_cb_text_leased(fmt_u32_hex_pad(grp, 1u64, false), enc) else {
+            return .StateUnavailable
+        }
+        let .Some(p_num) = pn_opt else { return .Handled(bool_to_rax(fail_bool(ERROR_NOT_ENOUGH_MEMORY))) }
+        let .Some(pd_opt) = alloc_cb_text_leased(LANGUAGE_GROUP_NAMES[i], enc) else {
+            let _ = free_cb_text_leased(p_num)
+            return .StateUnavailable
+        }
+        let .Some(p_desc) = pd_opt else {
+            let _ = free_cb_text_leased(p_num)
+            return .Handled(bool_to_rax(fail_bool(ERROR_NOT_ENOUGH_MEMORY)))
+        }
+        let res = invoke_cb(callback, grp.to_u64(), p_num, p_desc, flags, param)
+        let f1 = free_cb_text_leased(p_num)
+        let f2 = free_cb_text_leased(p_desc)
+        if !f1 || !f2 { return .StateUnavailable }
+        match res {
+            .Ok(true) => {}
+            .Ok(false) => { break }
+            .Err(e) => { return .Handled(bool_to_rax(fail_bool(e))) }
+        }
+    }
+    .Handled(bool_to_rax(WIN32_TRUE))
+}
+
+priv fn enum_language_group_locales_unlocked(
+    callback: u64,
+    group: u32,
+    flags: u32,
+    param: u64,
+    enc: CbTextEnc,
+) -> Kernel32CUnlockedResult needs { port_guest_mem.GuestMemSys, Kernel32CHost, Kernel32CStateLease } {
+    match check_alive_leased() {
+        .StateUnavailable => return .StateUnavailable
+        .Fallback => return .Fallback
+        .Handled(_) => {}
+    }
+    if callback == 0u64 || group == 0u32 || group.to_u64() > LANGUAGE_GROUP_COUNT {
+        return .Handled(bool_to_rax(fail_bool(ERROR_INVALID_PARAMETER)))
+    }
+    if flags != 0u32 { return .Handled(bool_to_rax(fail_bool(ERROR_INVALID_FLAGS))) }
+    let gi = (group - 1u32).to_u64()
+    let off = LANGUAGE_GROUP_OFF[gi].to_u64()
+    let cnt = LANGUAGE_GROUP_LEN[gi].to_u64()
+    for i in 0u64..cnt {
+        let lcid = LANGUAGE_GROUP_LCIDS[off + i]
+        let .Some(p_opt) = alloc_cb_text_leased(fmt_u32_hex_pad(lcid, 8u64, false), enc) else {
+            return .StateUnavailable
+        }
+        let .Some(ptr) = p_opt else { return .Handled(bool_to_rax(fail_bool(ERROR_NOT_ENOUGH_MEMORY))) }
+        let res = invoke_cb(callback, group.to_u64(), lcid.to_u64(), ptr, param, 0u64)
+        if !free_cb_text_leased(ptr) { return .StateUnavailable }
+        match res {
+            .Ok(true) => {}
+            .Ok(false) => { break }
+            .Err(e) => { return .Handled(bool_to_rax(fail_bool(e))) }
+        }
+    }
+    .Handled(bool_to_rax(WIN32_TRUE))
+}
+
+priv fn enum_ui_languages_unlocked(
+    callback: u64,
+    flags: u32,
+    param: u64,
+    enc: CbTextEnc,
+) -> Kernel32CUnlockedResult needs { port_guest_mem.GuestMemSys, Kernel32CHost, Kernel32CStateLease } {
+    let .Some(st) = Kernel32CStateLease.take() else { return .StateUnavailable }
+    if st.destroyed {
+        Kernel32CStateLease.put(move st)
+        return .Fallback
+    }
+    if callback == 0u64 {
+        Kernel32CStateLease.put(move st)
+        return .Handled(bool_to_rax(fail_bool(ERROR_INVALID_PARAMETER)))
+    }
+    if (flags & bnot32(MUI_LANGUAGE_ID | MUI_LANGUAGE_NAME)) != 0u32 {
+        Kernel32CStateLease.put(move st)
+        return .Handled(bool_to_rax(fail_bool(ERROR_INVALID_FLAGS)))
+    }
+    let use_names = (flags & MUI_LANGUAGE_NAME) != 0u32
+    let inv = inventory_all_entries(mut st)
+    let labels: Vec<str> = Vec.new()
+    for i in 0u64..inv.len() {
+        let e = inv[i]
+        if !e.specific { continue }
+        if use_names {
+            labels.push(e.name.clone())
+        } else if e.id != 0x1000u32 {
+            labels.push(fmt_u32_hex_pad(e.id, 4u64, false))
+        }
+    }
+    Kernel32CStateLease.put(move st)
+    for i in 0u64..labels.len() {
+        let .Some(p_opt) = alloc_cb_text_leased(labels[i].clone(), enc) else { return .StateUnavailable }
+        let .Some(ptr) = p_opt else { return .Handled(bool_to_rax(fail_bool(ERROR_NOT_ENOUGH_MEMORY))) }
+        let res = invoke_cb(callback, ptr, param, 0u64, 0u64, 0u64)
+        if !free_cb_text_leased(ptr) { return .StateUnavailable }
+        match res {
+            .Ok(true) => {}
+            .Ok(false) => { break }
+            .Err(e_c) => { return .Handled(bool_to_rax(fail_bool(e_c))) }
+        }
+    }
+    .Handled(bool_to_rax(WIN32_TRUE))
+}
+
+priv fn enum_formats_unlocked(
+    callback: u64,
+    loc_key: u64,
+    flags: u32,
+    enc: CbTextEnc,
+    kind: u32,
+    param: u64,
+) -> Kernel32CUnlockedResult needs { port_guest_mem.GuestMemSys, Kernel32CHost, Kernel32CStateLease } {
+    let wide = enc == .Wide
+    let by_name = kind == ENUM_FMT_DATE_EX_EX || kind == ENUM_FMT_TIME_EX
+    let .Some(st) = Kernel32CStateLease.take() else { return .StateUnavailable }
+    if st.destroyed {
+        Kernel32CStateLease.put(move st)
+        return .Fallback
+    }
+    if !wide && kind == ENUM_FMT_TIME && (flags & bnot32(LOCALE_USE_CP_ACP)) != 0u32 {
+        Kernel32CStateLease.put(move st)
+        return .Handled(bool_to_rax(fail_bool(ERROR_INVALID_FLAGS)))
+    }
+    if callback == 0u64 {
+        Kernel32CStateLease.put(move st)
+        return .Handled(bool_to_rax(fail_bool(ERROR_INVALID_PARAMETER)))
+    }
+    let loc_opt = if by_name { resolve_locale_name_w(mut st, loc_key) } else { locale_names_specific_by_id(mut st, low_u32(loc_key)) }
+    let .Some(loc) = loc_opt else {
+        Kernel32CStateLease.put(move st)
+        return .Handled(bool_to_rax(fail_bool(ERROR_INVALID_PARAMETER)))
+    }
+    let f = flags & bnot32(LOCALE_USE_CP_ACP)
+    let is_time = kind == ENUM_FMT_TIME || kind == ENUM_FMT_TIME_EX
+    let field: u32 = if is_time {
+        if f == 0u32 { 0x1003u32 }
+        else if f == TIME_NOSECONDS { 0x79u32 }
+        else { Kernel32CStateLease.put(move st); return .Handled(bool_to_rax(fail_bool(ERROR_INVALID_PARAMETER))) }
+    } else if f == 0u32 || f == 1u32 {
+        0x1Fu32
+    } else if f == DATE_LONGDATE {
+        0x20u32
+    } else if f == DATE_YEARMONTH {
+        0x1006u32
+    } else {
+        Kernel32CStateLease.put(move st)
+        return .Handled(bool_to_rax(fail_bool(ERROR_INVALID_PARAMETER)))
+    }
+    let .Some(first) = locale_info_for(mut st, loc.dup(), field) else {
+        Kernel32CStateLease.put(move st)
+        return .Handled(bool_to_rax(fail_bool(ERROR_INVALID_FLAGS)))
+    }
+    let values: Vec<str> = [first]
+    if loc.invariant {
+        if field == 0x1Fu32 {
+            values.push("yyyy-MM-dd")
+        } else if field == 0x79u32 {
+            values.push("hh:mm tt")
+            values.push("H:mm")
+            values.push("h:mm tt")
+        }
+    } else {
+        let skel = if field == 0x1Fu32 { "yMMMd" }
+            else if field == 0x20u32 { "yMMMMd" }
+            else if field == 0x1003u32 { "Hms" }
+            else if field == 0x79u32 { "Hm" }
+            else { "" }
+        if !skel.is_empty() {
+            if best_calendar_pattern(gregorian_icu_id(loc.icu_id), skel) is .Some(alt) {
+                if !alt.is_empty() && alt != values[0u64] { values.push(alt) }
+            }
+        }
+    }
+    let cp_opt: Option<u32> = if wide { .None } else { .Some(locale_ansi_code_page(mut st, loc, flags)) }
+    Kernel32CStateLease.put(move st)
+    let arg2: u64 = if kind == ENUM_FMT_DATE_EX || kind == ENUM_FMT_DATE_EX_EX { 1u64 }
+        else if kind == ENUM_FMT_TIME_EX { param }
+        else { 0u64 }
+    let arg3: u64 = if kind == ENUM_FMT_DATE_EX_EX { param } else { 0u64 }
+    for i in 0u64..values.len() {
+        let .Some(pr) = alloc_cb_text_cp_leased(values[i].clone(), cp_opt) else { return .StateUnavailable }
+        let ptr = match pr {
+            .Ok(p) => p
+            .Err(e) => return .Handled(bool_to_rax(fail_bool(e)))
+        }
+        let res = invoke_cb(callback, ptr, arg2, arg3, 0u64, 0u64)
+        if !free_cb_text_leased(ptr) { return .StateUnavailable }
+        match res {
+            .Ok(true) => {}
+            .Ok(false) => { break }
+            .Err(e) => { return .Handled(bool_to_rax(fail_bool(e))) }
+        }
+    }
+    .Handled(bool_to_rax(WIN32_TRUE))
+}
+
+priv fn enum_calendars_unlocked(
+    callback: u64,
+    loc_key: u64,
+    id_in: u32,
+    ty: u32,
+    enc: CbTextEnc,
+    kind: u32,
+    param: u64,
+) -> Kernel32CUnlockedResult needs { port_guest_mem.GuestMemSys, Kernel32CHost, Kernel32CStateLease } {
+    let wide = enc == .Wide
+    let by_name = kind == ENUM_CAL_EX_EX
+    let .Some(st) = Kernel32CStateLease.take() else { return .StateUnavailable }
+    if st.destroyed {
+        Kernel32CStateLease.put(move st)
+        return .Fallback
+    }
+    if callback == 0u64 {
+        Kernel32CStateLease.put(move st)
+        return .Handled(bool_to_rax(fail_bool(ERROR_INVALID_PARAMETER)))
+    }
+    let loc_opt = if by_name { resolve_locale_name_w(mut st, loc_key) } else { locale_names_specific_by_id(mut st, low_u32(loc_key)) }
+    let .Some(loc) = loc_opt else {
+        Kernel32CStateLease.put(move st)
+        return .Handled(bool_to_rax(fail_bool(ERROR_INVALID_PARAMETER)))
+    }
+    let id = if id_in == 0xFFFF_FFFFu32 { 1u32 } else { id_in }
+    let text = match calendar_info_str(mut st, loc.dup(), id, ty & bnot32(CAL_RETURN_NUMBER)) {
+        .Ok(s) => s
+        .Err(e) => {
+            Kernel32CStateLease.put(move st)
+            return .Handled(bool_to_rax(fail_bool(e)))
+        }
+    }
+    let cp_opt: Option<u32> = if wide { .None } else { .Some(locale_ansi_code_page(mut st, loc, ty)) }
+    let ptr = match alloc_cb_text_cp(mut st, text, cp_opt) {
+        .Ok(p) => p
+        .Err(e) => {
+            Kernel32CStateLease.put(move st)
+            return .Handled(bool_to_rax(fail_bool(e)))
+        }
+    }
+    Kernel32CStateLease.put(move st)
+    let arg2: u64 = if kind == ENUM_CAL_BASIC { 0u64 } else { id.to_u64() }
+    let arg4: u64 = if kind == ENUM_CAL_EX_EX { param } else { 0u64 }
+    let res = invoke_cb(callback, ptr, arg2, 0u64, arg4, 0u64)
+    if !free_cb_text_leased(ptr) { return .StateUnavailable }
+    match res {
+        .Ok(_) => .Handled(bool_to_rax(WIN32_TRUE))
+        .Err(e) => .Handled(bool_to_rax(fail_bool(e)))
+    }
+}
+
+/// Dispatch NLS enumeration callback exports without holding `Kernel32CState`
+/// across guest callbacks.
+pub fn try_dispatch_unlocked(
+    va: u64,
+    a: Win64Args,
+) -> Kernel32CUnlockedResult needs {
+    port_guest_mem.GuestMemSys,
+    Kernel32CHost,
+    Kernel32CStateLease,
+} {
+    let .Some(id) = export_id_from_va(DISPATCH_BASE, DISPATCH_STRIDE, va) else {
+        return .Fallback
+    }
+    match id {
+        9u64 => enum_calendars_unlocked(a.rcx, a.rdx, low_u32(a.r8), low_u32(a.r9), .Ansi, ENUM_CAL_BASIC, 0u64)
+        10u64 => enum_calendars_unlocked(a.rcx, a.rdx, low_u32(a.r8), low_u32(a.r9), .Ansi, ENUM_CAL_EX, 0u64)
+        11u64 => enum_calendars_unlocked(a.rcx, a.rdx, low_u32(a.r8), low_u32(a.arg(4u64)), .Wide, ENUM_CAL_EX_EX, a.arg(5u64))
+        12u64 => enum_calendars_unlocked(a.rcx, a.rdx, low_u32(a.r8), low_u32(a.r9), .Wide, ENUM_CAL_EX, 0u64)
+        13u64 => enum_calendars_unlocked(a.rcx, a.rdx, low_u32(a.r8), low_u32(a.r9), .Wide, ENUM_CAL_BASIC, 0u64)
+        14u64 => enum_formats_unlocked(a.rcx, a.rdx, low_u32(a.r8), .Ansi, ENUM_FMT_DATE, 0u64)
+        15u64 => enum_formats_unlocked(a.rcx, a.rdx, low_u32(a.r8), .Ansi, ENUM_FMT_DATE_EX, 0u64)
+        16u64 => enum_formats_unlocked(a.rcx, a.rdx, low_u32(a.r8), .Wide, ENUM_FMT_DATE_EX_EX, a.r9)
+        17u64 => enum_formats_unlocked(a.rcx, a.rdx, low_u32(a.r8), .Wide, ENUM_FMT_DATE_EX, 0u64)
+        18u64 => enum_formats_unlocked(a.rcx, a.rdx, low_u32(a.r8), .Wide, ENUM_FMT_DATE, 0u64)
+        19u64 => enum_language_group_locales_unlocked(a.rcx, low_u32(a.rdx), low_u32(a.r8), a.r9, .Ansi)
+        20u64 => enum_language_group_locales_unlocked(a.rcx, low_u32(a.rdx), low_u32(a.r8), a.r9, .Wide)
+        21u64 => enum_system_code_pages_unlocked(a.rcx, low_u32(a.rdx), .Ansi)
+        22u64 => enum_system_code_pages_unlocked(a.rcx, low_u32(a.rdx), .Wide)
+        23u64 => match check_alive_leased() {
+            .StateUnavailable => .StateUnavailable
+            .Fallback => .Fallback
+            .Handled(_) => .Handled(bool_to_rax(enum_system_geo_id(low_u32(a.rcx), low_i32(a.rdx), a.r8)))
+        }
+        24u64 => enum_system_language_groups_unlocked(a.rcx, low_u32(a.rdx), a.r8, .Ansi)
+        25u64 => enum_system_language_groups_unlocked(a.rcx, low_u32(a.rdx), a.r8, .Wide)
+        26u64 => enum_system_locales_unlocked(a.rcx, low_u32(a.rdx), .Ansi, .None)
+        27u64 => {
+            if a.r9 != 0u64 {
+                .Handled(bool_to_rax(fail_bool(ERROR_INVALID_PARAMETER)))
+            } else {
+                enum_system_locales_unlocked(a.rcx, low_u32(a.rdx), .Wide, .Some(a.r8))
+            }
+        }
+        28u64 => enum_formats_unlocked(a.rcx, a.rdx, low_u32(a.r8), .Ansi, ENUM_FMT_TIME, 0u64)
+        29u64 => enum_formats_unlocked(a.rcx, a.rdx, low_u32(a.r8), .Wide, ENUM_FMT_TIME_EX, a.r9)
+        30u64 => enum_formats_unlocked(a.rcx, a.rdx, low_u32(a.r8), .Wide, ENUM_FMT_TIME, 0u64)
+        31u64 => enum_ui_languages_unlocked(a.rcx, low_u32(a.rdx), a.r8, .Ansi)
+        32u64 => enum_ui_languages_unlocked(a.rcx, low_u32(a.rdx), a.r8, .Wide)
+        _ => .Fallback
+    }
+}

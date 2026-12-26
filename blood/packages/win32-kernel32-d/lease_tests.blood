@@ -1,0 +1,44 @@
+// SPDX-License-Identifier: LGPL-2.1-or-later
+// Derived from crates/win32-rt/src/kernel32/threads/ums.rs (Wine 12.0-rc2
+// include/winbase.h; Copyright the Wine project authors).
+// See THIRD_PARTY_NOTICES.md and LICENSE-LGPL-2.1.
+/// Focused unit tests for `Kernel32DStateLease` and `try_dispatch_unlocked`.
+namespace win32_kernel32_d
+
+priv fn drop_k32d_lease_box(move m: std.sync.Shared<std.sync.Mutex<Option<Kernel32DState>>>) {
+    std.sync.Shared.release_mutex(move m)
+}
+
+priv layer TestK32dLease(
+    move slot: std.sync.Shared<std.sync.Mutex<Option<Kernel32DState>>>,
+): Kernel32DStateLease {
+    defer drop_k32d_lease_box(move slot)
+    fn take() -> Option<Kernel32DState> {
+        std.sync.Shared.with_mutex(slot) { mut opt => std.mem.take(mut opt) }
+    }
+    fn put(move st: Kernel32DState) {
+        std.sync.Shared.with_mutex(slot) { mut opt =>
+            let _ = std.mem.replace(mut opt, .Some(move st))
+        }
+    }
+}
+
+test "kernel32_d_lease_dispatch_fallback_busy_and_put" {
+    provide { port_guest_mem.GuestMemSys, Kernel32DHost.Unavailable } {
+        let st = Kernel32DState.new()
+        let box = std.sync.Shared.new_mutex(Option<Kernel32DState>.Some(move st))
+        let ums_va = DISPATCH_BASE + 50u64 * DISPATCH_STRIDE
+        let other_va = DISPATCH_BASE
+        let zero = Win64Args.from_host_call(0u64, 0u64, 0u64, 0u64, 0u64)
+        provide { TestK32dLease(box.share()) } {
+            assert try_dispatch_unlocked(other_va, zero) is .Fallback
+            let .Some(held) = Kernel32DStateLease.take() else { assert false; return }
+            assert try_dispatch_unlocked(ums_va, zero) is .StateUnavailable
+            Kernel32DStateLease.put(move held)
+            assert try_dispatch_unlocked(ums_va, zero) == .Handled(0u64)
+        }
+        let rem = std.sync.Shared.with_mutex(box) { mut opt => std.mem.take(mut opt) }
+        drop_k32d_lease_box(move box)
+        if rem is .Some(s) { s.destroy() } else { assert false }
+    }
+}

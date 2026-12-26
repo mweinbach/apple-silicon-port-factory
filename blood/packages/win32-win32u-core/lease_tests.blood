@@ -1,0 +1,19 @@
+// SPDX-License-Identifier: LGPL-2.1-or-later
+// Derived from crates/win32-rt/src/misc/win32u.rs (Wine 12.0-rc2 dlls/win32u/;
+// Copyright 1993, 1994 Alexandre Julliard, 2021 Jacek Caban for CodeWeavers,
+// and the Wine project authors).
+// See THIRD_PARTY_NOTICES.md and LICENSE-LGPL-2.1.
+/// Focused unit tests for `Win32uCoreStateLease` and `try_dispatch_unlocked`.
+namespace win32_win32u_core
+
+test "win32u_core_lease_dispatch_stateless_and_fallback" {
+    provide { port_guest_mem.GuestMemSys, Win32uCoreHost.Unavailable } {
+        let del_va = DISPATCH_BASE + 68u64 * DISPATCH_STRIDE
+        let parent_va = DISPATCH_BASE + 432u64 * DISPATCH_STRIDE
+        let stateful_va = DISPATCH_BASE
+        let zero = Win64Args.from_host_call(0u64, 0u64, 0u64, 0u64, 0u64)
+        assert try_dispatch_unlocked(stateful_va, zero) is .Fallback
+        assert try_dispatch_unlocked(del_va, zero) == .Handled(0u64)
+        assert try_dispatch_unlocked(parent_va, zero) == .Handled(0u64)
+    }
+}

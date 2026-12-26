@@ -1,0 +1,113 @@
+// SPDX-License-Identifier: LGPL-2.1-or-later
+// Derived from crates/win32-rt/src/kernel32/threads/ums.rs.
+// ABI from Wine 12.0-rc2 include/winnt.h and include/winbase.h;
+// Copyright the Wine project authors and Port Factory contributors.
+// See THIRD_PARTY_NOTICES.md and LICENSE-LGPL-2.1.
+
+/// Ownership-transfer lease service and unlocked re-entrant dispatcher for
+/// `win32_kernel32_d` (slot `0x23`), releasing `Kernel32DState` around
+/// `EnterUmsSchedulingMode`'s `SchedulerProc` callback so re-entrant UMS APIs
+/// (`GetCurrentUmsThread`, `DeleteUmsThreadContext`, `DeleteUmsCompletionList`)
+/// execute without `BUSY`.
+namespace win32_kernel32_d
+
+/// Ownership-transfer lease over `Kernel32DState` (matches `gen_win32_shards.py`
+/// `"lease_service": true` `SlotLease_kernel32_d` contract).
+pub service Kernel32DStateLease {
+    fn take() -> Option<Kernel32DState>
+    fn put(move st: Kernel32DState)
+}
+
+/// Outcome of `try_dispatch_unlocked`.
+@derive(Copy, Eq, Show)
+pub enum Kernel32DUnlockedResult {
+    Handled(u64)
+    StateUnavailable
+    Fallback
+}
+
+priv fn enter_ums_scheduling_mode_unlocked(
+    info_va: u64,
+) -> Kernel32DUnlockedResult needs { port_guest_mem.GuestMemSys, Kernel32DHost, Kernel32DStateLease } {
+    if info_va == 0u64 {
+        let .Some(st0) = Kernel32DStateLease.take() else { return .StateUnavailable }
+        let dead = st0.destroyed
+        Kernel32DStateLease.put(move st0)
+        return if dead { .Fallback } else { .Handled(i32_to_rax(fail_bool(win32_abi_core.ERROR_INVALID_PARAMETER))) }
+    }
+    let tid = Kernel32DHost.current_tid()
+    let .Some(st) = Kernel32DStateLease.take() else { return .StateUnavailable }
+    if st.destroyed {
+        Kernel32DStateLease.put(move st)
+        return .Fallback
+    }
+    let existing = st.ums_current.lookup(tid) ?? 0u64
+    if existing != 0u64 {
+        Kernel32DStateLease.put(move st)
+        return .Handled(i32_to_rax(fail_bool(win32_abi_core.ERROR_INVALID_PARAMETER)))
+    }
+    let bytes = match guest_read_vec(info_va, 32u64) {
+        .Ok(b) => move b
+        .Err(e) => {
+            Kernel32DStateLease.put(move st)
+            return .Handled(i32_to_rax(fail_bool(e)))
+        }
+    }
+    let sl = bytes.view_of()
+    let version = slice_rd_u32(sl, 0u64)
+    let list_id = slice_rd_u64(sl, 8u64)
+    let callback = slice_rd_u64(sl, 16u64)
+    let param = slice_rd_u64(sl, 24u64)
+    if version != UMS_VERSION || !valid_guest_callback(callback) {
+        Kernel32DStateLease.put(move st)
+        return .Handled(i32_to_rax(fail_bool(win32_abi_core.ERROR_INVALID_PARAMETER)))
+    }
+    let .Some(comp) = st.ums_lists.remove(list_id) else {
+        Kernel32DStateLease.put(move st)
+        return .Handled(i32_to_rax(fail_bool(win32_abi_core.ERROR_INVALID_PARAMETER)))
+    }
+    comp.active_schedulers += 1u32
+    st.ums_lists.insert(list_id, comp)
+    let id = ums_next_id(mut st)
+    st.ums_contexts.insert(id, UmsContext {
+        user: 0u64
+        teb: win32_rt_base.tls_get_teb()
+        scheduler: true
+    })
+    st.ums_current.insert(tid, id)
+    Kernel32DStateLease.put(move st)
+    // UmsSchedulerStartup (0), activation payload 0, SchedulerParam.
+    let cb_res = Kernel32DHost.call_guest3(callback, 0u64, 0u64, param)
+    let .Some(st2) = Kernel32DStateLease.take() else { return .StateUnavailable }
+    let _ = st2.ums_current.remove(tid)
+    let _ = st2.ums_contexts.remove(id)
+    if st2.ums_lists.remove(list_id) is .Some(c2) {
+        let updated = c2
+        if updated.active_schedulers > 0u32 { updated.active_schedulers -= 1u32 }
+        st2.ums_lists.insert(list_id, updated)
+    }
+    Kernel32DStateLease.put(move st2)
+    if cb_res.is_none() {
+        return .Handled(i32_to_rax(fail_bool(win32_abi_core.ERROR_NOT_SUPPORTED)))
+    }
+    .Handled(i32_to_rax(win32_abi_core.TRUE))
+}
+
+/// Dispatch `EnterUmsSchedulingMode` without holding `Kernel32DState` across
+/// the guest `SchedulerProc` callback.
+pub fn try_dispatch_unlocked(
+    va: u64,
+    a: Win64Args,
+) -> Kernel32DUnlockedResult needs {
+    port_guest_mem.GuestMemSys,
+    Kernel32DHost,
+    Kernel32DStateLease,
+} {
+    let .Some(id) = export_id_from_va(DISPATCH_BASE, DISPATCH_STRIDE, va) else {
+        return .Fallback
+    }
+    match id {
+        50u32 => enter_ums_scheduling_mode_unlocked(a.rcx)
+        _ => .Fallback
+    }
+}

@@ -333,7 +333,7 @@ priv layer WaveKernel32EHost(
     }
 
     fn tp_is_valid_pool(pool: u64) -> bool { wb_v2_tp_valid_pool(pool) }
-    fn tp_is_valid_cleanup_group(_group: u64) -> bool { false }
+    fn tp_is_valid_cleanup_group(group: u64) -> bool { wb_v3_tp_is_valid_cleanup_group(group) }
 
     fn tp_pool_may_run_long(pool: u64) -> i32 {
         let a: [u64; 1] = [pool]
@@ -360,8 +360,12 @@ priv layer WaveKernel32EHost(
 
     fn tp_bind_io(file_handle: u64, tp_io_handle: u64) -> Result<(), u32> { wb_v2_tp_bind_io(file_handle, tp_io_handle) }
     fn tp_unbind_io(file_handle: u64, _tp_io_handle: u64) { wb_v2_tp_unbind_io(file_handle) }
-    fn tp_register_group_io(_group: u64, _tp_io_handle: u64, _ctx: u64, _cancel_cb: u64) {}
-    fn tp_unregister_group_io(_group: u64, _tp_io_handle: u64) -> bool { false }
+    fn tp_register_group_io(group: u64, tp_io_handle: u64, ctx: u64, cancel_cb: u64) {
+        wb_v3_tp_register_group_io(group, tp_io_handle, ctx, cancel_cb)
+    }
+    fn tp_unregister_group_io(group: u64, tp_io_handle: u64) -> bool {
+        wb_v3_tp_unregister_group_io(group, tp_io_handle)
+    }
 
     fn console_std_input_handle() -> Option<u64> {
         let a: [u64; 1] = [0xFFFF_FFF6u64]
@@ -1085,7 +1089,7 @@ priv layer WaveKernel32FHost(
     fn vm_lock(addr: u64, size: u64) -> i32 { wb_v2_vm_lock(addr, size) }
     // Advisory hint: Windows/Rust `PrefetchVirtualMemory` accepts ranges overlapping unmapped/protected holes.
     fn vm_prefetch_range(start: u64, end: u64) -> bool { end >= start }
-    fn vm_discard(_addr: u64, _size: u64) -> u32 { WB_ERR_NOT_SUPPORTED }
+    fn vm_discard(addr: u64, size: u64) -> u32 { wb_v3_vm_discard(addr, size) }
     fn heap_all_handles() -> Vec<u64> fails { win32_kernel32_f.HostWin32Error } {
         match wb_v2_heap_all_handles() {
             .Ok(v) => move v
@@ -1094,8 +1098,8 @@ priv layer WaveKernel32FHost(
     }
     fn heap_lock(h: u64) -> bool { wb_v2_heap_lock(h, false) }
     fn heap_unlock(h: u64) -> bool { wb_v2_heap_lock(h, true) }
-    fn heap_summary(_h: u64) -> win32_kernel32_f.HeapSummaryInfo fails { win32_kernel32_f.HostNtError } {
-        fail win32_kernel32_f.HostNtError { status: WB_STATUS_NOT_SUPPORTED }
+    fn heap_summary(h: u64) -> win32_kernel32_f.HeapSummaryInfo fails { win32_kernel32_f.HostNtError } {
+        wb_v3_heap_summary(h)?
     }
 
     fn global_lock(h: u64) -> u64 fails { win32_kernel32_f.HostWin32Error } {

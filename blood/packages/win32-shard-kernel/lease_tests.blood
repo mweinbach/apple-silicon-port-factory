@@ -1,0 +1,88 @@
+// SPDX-License-Identifier: MIT OR Apache-2.0
+/// Focused unit tests for `win32_shard_kernel` `SlotLease_{kernel32_c,kernel32_d}`
+/// and `host_bridge_v3.blood` helpers.
+namespace win32_shard_kernel
+
+priv fn nested_reacquire_k32c(
+    sh: std.sync.Shared<port_wave_abi.ShardPkgTable>,
+) -> (bool, u64) needs { port_guest_mem.GuestMemSys } {
+    let m = new_lease_meta()
+    let ctx = LeaseCtx_kernel32_c { sh: sh.share(), meta: m.share(), timeout_ns: 0u64 }
+    let ok = provide { SlotLease_kernel32_c(move ctx) } {
+        if win32_kernel32_c.Kernel32CStateLease.take() is .Some(st) {
+            win32_kernel32_c.Kernel32CStateLease.put(move st)
+            true
+        } else {
+            false
+        }
+    }
+    let status = m.with { x => x.status.load(.Acquire) }
+    std.sync.Shared.release(move m)
+    (ok, status)
+}
+
+priv fn nested_reacquire_k32d(
+    sh: std.sync.Shared<port_wave_abi.ShardPkgTable>,
+) -> (bool, u64) needs { port_guest_mem.GuestMemSys } {
+    let m = new_lease_meta()
+    let ctx = LeaseCtx_kernel32_d { sh: sh.share(), meta: m.share(), timeout_ns: 0u64 }
+    let ok = provide { SlotLease_kernel32_d(move ctx) } {
+        if win32_kernel32_d.Kernel32DStateLease.take() is .Some(st) {
+            win32_kernel32_d.Kernel32DStateLease.put(move st)
+            true
+        } else {
+            false
+        }
+    }
+    let status = m.with { x => x.status.load(.Acquire) }
+    std.sync.Shared.release(move m)
+    (ok, status)
+}
+
+test "wkernel_slot_leases_and_v3_helpers" {
+    assert WB_SHK_TP_GROUP_IO >= 0x574B_0010u64 && WB_SHK_TP_GROUP_IO <= 0x574B_00FFu64
+    assert WB_SHK_MOUNT_PTS >= 0x574B_0010u64 && WB_SHK_MOUNT_PTS <= 0x574B_00FFu64
+    assert WB_SHK_TP_GROUP_IO != WB_SHK_MOUNT_PTS
+    assert WB_GSLOT_DIAG_WMI_1 == 0xB0u64
+    assert wb_v3_strip_volume_prefix(r"\\?\C:\foo\bar.txt") == r"\foo\bar.txt"
+    assert wb_v3_strip_volume_prefix(r"C:\abc") == r"\abc"
+    assert wb_v3_norm_mount_nt(r"\??\c:\mnt\sub\") == r"C:\MNT\SUB"
+    assert wb_v3_prot_writable(WB_PAGE_READWRITE)
+    assert wb_v3_prot_writable(WB_PAGE_EXEC_RW)
+    assert !wb_v3_prot_writable(0x02u32)
+    assert !wb_v3_prot_writable(WB_PAGE_READWRITE | WB_PAGE_GUARD_MOD)
+
+    provide { port_guest_mem.GuestMemSys, port_wave_abi.WaveHostSys } {
+        let h = create_impl()
+        assert h != 0u64
+        defer destroy_impl(h)
+        let .Some(sh) = port_wave_abi.shared_table_clone(h) else { assert false; return }
+        defer port_wave_abi.shared_table_release(move sh)
+
+        let mc = new_lease_meta()
+        provide { SlotLease_kernel32_c(LeaseCtx_kernel32_c { sh: sh.share(), meta: mc.share(), timeout_ns: 0u64 }) } {
+            let .Some(st) = win32_kernel32_c.Kernel32CStateLease.take() else { assert false; return }
+            let (ok_h, st_h) = nested_reacquire_k32c(sh)
+            assert !ok_h && st_h == LEASE_STATUS_BUSY
+            win32_kernel32_c.Kernel32CStateLease.put(move st)
+            let (ok_f, st_f) = nested_reacquire_k32c(sh)
+            assert ok_f && st_f == LEASE_STATUS_OK
+        }
+        std.sync.Shared.release(move mc)
+
+        let md = new_lease_meta()
+        provide { SlotLease_kernel32_d(LeaseCtx_kernel32_d { sh: sh.share(), meta: md.share(), timeout_ns: 0u64 }) } {
+            let .Some(st) = win32_kernel32_d.Kernel32DStateLease.take() else { assert false; return }
+            let (ok_h, st_h) = nested_reacquire_k32d(sh)
+            assert !ok_h && st_h == LEASE_STATUS_BUSY
+            win32_kernel32_d.Kernel32DStateLease.put(move st)
+            let (ok_f, st_f) = nested_reacquire_k32d(sh)
+            assert ok_f && st_f == LEASE_STATUS_OK
+        }
+        std.sync.Shared.release(move md)
+
+        assert wb_v3_wer_get_flags(WB_CURRENT_PROCESS).is_none()
+        assert !wb_v3_tp_is_valid_cleanup_group(0u64)
+        assert wb_v3_open_job_object(false, "") is .Err(WB_ERR_INVALID_PARAMETER)
+    }
+}

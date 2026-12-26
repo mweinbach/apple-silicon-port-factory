@@ -1,0 +1,90 @@
+// SPDX-License-Identifier: MIT OR Apache-2.0
+/// Focused unit tests for the 4 activated `SlotLease_*` layers and `0x0006`
+/// `WAVE_OP_RUNTIME_GEN` helpers in `win32_shard_ntdll`.
+namespace win32_shard_ntdll
+
+priv fn nested_reacquire_ntdll_core(
+    sh: std.sync.Shared<port_wave_abi.ShardPkgTable>,
+) -> (bool, u64) needs { port_guest_mem.GuestMemSys } {
+    let m = new_lease_meta()
+    let ctx = LeaseCtx_ntdll_core { sh: sh.share(), meta: m.share(), timeout_ns: 0u64 }
+    let ok = provide { SlotLease_ntdll_core(move ctx) } {
+        if win32_ntdll_core.NtdllCoreStateLease.take() is .Some(st) {
+            win32_ntdll_core.NtdllCoreStateLease.put(move st)
+            true
+        } else {
+            false
+        }
+    }
+    let status = m.with { x => x.status.load(.Acquire) }
+    std.sync.Shared.release(move m)
+    (ok, status)
+}
+
+priv fn nested_reacquire_advapi32_a(
+    sh: std.sync.Shared<port_wave_abi.ShardPkgTable>,
+) -> (bool, u64) needs { port_guest_mem.GuestMemSys } {
+    let m = new_lease_meta()
+    let ctx = LeaseCtx_advapi32_a { sh: sh.share(), meta: m.share(), timeout_ns: 0u64 }
+    let ok = provide { SlotLease_advapi32_a(move ctx) } {
+        if win32_advapi32_a.Advapi32AStateLease.take() is .Some(st) {
+            win32_advapi32_a.Advapi32AStateLease.put(move st)
+            true
+        } else {
+            false
+        }
+    }
+    let status = m.with { x => x.status.load(.Acquire) }
+    std.sync.Shared.release(move m)
+    (ok, status)
+}
+
+test "wntdll_slot_leases_and_runtime_gen_fail_closed" {
+    provide { port_guest_mem.GuestMemSys, port_wave_abi.WaveHostSys } {
+        assert wh_v3_vm_generation(0u64).is_none()
+        assert wh_v3_callback_generation(0u64) == 0u64
+        let h = create_impl()
+        assert h != 0u64
+        defer destroy_impl(h)
+        let .Some(sh) = port_wave_abi.shared_table_clone(h) else { assert false; return }
+        defer port_wave_abi.shared_table_release(move sh)
+
+        let m1 = new_lease_meta()
+        provide { SlotLease_ntdll_core(LeaseCtx_ntdll_core { sh: sh.share(), meta: m1.share(), timeout_ns: 0u64 }) } {
+            let .Some(st) = win32_ntdll_core.NtdllCoreStateLease.take() else { assert false; return }
+            let (ok_h, st_h) = nested_reacquire_ntdll_core(sh)
+            assert !ok_h && st_h == LEASE_STATUS_BUSY
+            win32_ntdll_core.NtdllCoreStateLease.put(move st)
+            let (ok_f, st_f) = nested_reacquire_ntdll_core(sh)
+            assert ok_f && st_f == LEASE_STATUS_OK
+        }
+        std.sync.Shared.release(move m1)
+
+        let m2 = new_lease_meta()
+        provide { SlotLease_advapi32_a(LeaseCtx_advapi32_a { sh: sh.share(), meta: m2.share(), timeout_ns: 0u64 }) } {
+            let .Some(st) = win32_advapi32_a.Advapi32AStateLease.take() else { assert false; return }
+            let (ok_h, st_h) = nested_reacquire_advapi32_a(sh)
+            assert !ok_h && st_h == LEASE_STATUS_BUSY
+            win32_advapi32_a.Advapi32AStateLease.put(move st)
+            let (ok_f, st_f) = nested_reacquire_advapi32_a(sh)
+            assert ok_f && st_f == LEASE_STATUS_OK
+        }
+        std.sync.Shared.release(move m2)
+
+        let m3 = new_lease_meta()
+        provide { SlotLease_ntdll_c(LeaseCtx_ntdll_c { sh: sh.share(), meta: m3.share(), timeout_ns: 0u64 }) } {
+            let .Some(st) = win32_ntdll_c.NtdllCStateLease.take() else { assert false; return }
+            assert win32_ntdll_c.NtdllCStateLease.take().is_none()
+            win32_ntdll_c.NtdllCStateLease.put(move st)
+        }
+        std.sync.Shared.release(move m3)
+
+        let m4 = new_lease_meta()
+        provide { SlotLease_crypt32_b(LeaseCtx_crypt32_b { sh: sh.share(), meta: m4.share(), timeout_ns: 0u64 }) } {
+            let .Some(st) = win32_crypt32_b.Crypt32BStateLease.take() else { assert false; return }
+            assert win32_crypt32_b.Crypt32BStateLease.take().is_none()
+            win32_crypt32_b.Crypt32BStateLease.put(move st)
+        }
+        std.sync.Shared.release(move m4)
+    }
+}

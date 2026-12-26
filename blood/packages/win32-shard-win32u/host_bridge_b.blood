@@ -7,6 +7,23 @@ priv fn wb_arg(args: [u64], idx: u64) -> u64 {
     if idx < args.len() { args[idx] } else { 0u64 }
 }
 
+priv fn wb_set_parent(hwnd: u64, parent: u64) -> Option<u64> needs {
+    port_guest_mem.GuestMemSys,
+    port_wave_abi.WaveHostSys,
+} {
+    // `user32.dll!SetParent` forwards back to `win32u.dll!NtUserSetParent` and
+    // `win32-user-gdi-advapi` has no host parent-mutation export yet, so calling
+    // `user32.dll!SetParent` here would recurse infinitely (previously masked by
+    // `BUSY` on `SLOT_WIN32U_CORE`). Fail honestly without re-entering.
+    let valid_parent = parent == 0u64 || parent == WB_HWND_MESSAGE || wb_is_window(parent)
+    if !wb_is_window(hwnd) || !valid_parent {
+        win32_rt_base.tls_set_last_error(WB_ERR_INVALID_WINDOW_HANDLE)
+    } else {
+        win32_rt_base.tls_set_last_error(WB_ERR_NOT_SUPPORTED)
+    }
+    .Some(0u64)
+}
+
 priv fn wb_call_ext(
     sh: std.sync.Shared<port_wave_abi.ShardPkgTable>,
     dll: win32_win32u_core.ExtDll,
@@ -33,7 +50,7 @@ priv fn wb_call_ext(
             match sym {
                 "set_thread_dpi_context" => wb_call("user32.dll", "SetThreadDpiAwarenessContext", [wb_arg(args, 0u64)])
                 "get_async_keyboard_state" => wb_fwd(port_wave_abi.WAVE_OP_USER32_INPUT_KBD, 1u64, [wb_arg(args, 0u64)])
-                "set_parent" => wb_call("user32.dll", "SetParent", [wb_arg(args, 0u64), wb_arg(args, 1u64)])
+                "set_parent" => wb_set_parent(wb_arg(args, 0u64), wb_arg(args, 1u64))
                 "existing_system_menu" => wb_call("user32.dll", "GetSystemMenu", [wb_arg(args, 0u64), 0u64])
                 "nt_get_scroll_info" => wb_call("user32.dll", "GetScrollInfo", [wb_arg(args, 0u64), wb_arg(args, 1u64), wb_arg(args, 2u64)])
                 "nt_get_process_default_layout" => wb_call("user32.dll", "GetProcessDefaultLayout", [wb_arg(args, 0u64)])

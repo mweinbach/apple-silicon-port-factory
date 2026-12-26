@@ -598,7 +598,15 @@ priv fn copy_image_icon_or_cursor(
     let mono = (flags & LR_MONOCHROME) != 0u32
     let data_opt: Option<IconData> = match state.icons.get_view(original) {
         .Some(v) => .Some(clone_icon_data(v))
-        .None => .None
+        .None => match User32EHost.host_get_icon_info(original) {
+            .Some(info) => {
+                let dec = decode_bitmaps(mut state, info)
+                if info.hbm_mask != 0u64 { gdi_delete_object(info.hbm_mask) }
+                if info.hbm_color != 0u64 { gdi_delete_object(info.hbm_color) }
+                move dec
+            }
+            .None => .None
+        }
     }
     let .Some(data) = data_opt else { return .Err(ERR_INVALID_CURSOR_HANDLE) }
     let dw = if width == 0i32 { data.width } else { width.cast_unsigned() }

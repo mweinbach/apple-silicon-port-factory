@@ -33,6 +33,25 @@ priv fn bridge_kernel32_b(
     }
 }
 
+priv fn try_bridge_unlocked_kernel32_c(
+    sh: std.sync.Shared<port_wave_abi.ShardPkgTable>,
+    req: port_wave_abi.WaveCallReq,
+) -> UnlockedDispatchOutcome needs {
+    port_guest_mem.GuestMemSys,
+    port_wave_abi.WaveHostSys,
+    win32_kernel32_c.Kernel32CStateLease,
+} {
+    let a = win32_kernel32_c.Win64Args.from_host_call(req.rcx, req.rdx, req.r8, req.r9, req.rsp)
+    let res = provide { WaveKernel32CHost(sh.share()) } {
+        win32_kernel32_c.try_dispatch_unlocked(req.va, a)
+    }
+    match res {
+        .Handled(rax) => .Replied(port_wave_abi.WaveCallReply.continue_rax(rax))
+        .StateUnavailable => .StateUnavailable
+        .Fallback => .Fallback
+    }
+}
+
 priv fn bridge_kernel32_c(
     sh: std.sync.Shared<port_wave_abi.ShardPkgTable>,
     mut st: win32_kernel32_c.Kernel32CState,
@@ -43,6 +62,25 @@ priv fn bridge_kernel32_c(
 } {
     provide { WaveKernel32CHost(sh.share()) } {
         dispatch_body_kernel32_c(mut st, req)
+    }
+}
+
+priv fn try_bridge_unlocked_kernel32_d(
+    sh: std.sync.Shared<port_wave_abi.ShardPkgTable>,
+    req: port_wave_abi.WaveCallReq,
+) -> UnlockedDispatchOutcome needs {
+    port_guest_mem.GuestMemSys,
+    port_wave_abi.WaveHostSys,
+    win32_kernel32_d.Kernel32DStateLease,
+} {
+    let a = win32_kernel32_d.Win64Args.from_host_call(req.rcx, req.rdx, req.r8, req.r9, req.rsp)
+    let res = provide { WaveKernel32DHost(sh.share()) } {
+        win32_kernel32_d.try_dispatch_unlocked(req.va, a)
+    }
+    match res {
+        .Handled(rax) => .Replied(port_wave_abi.WaveCallReply.continue_rax(rax))
+        .StateUnavailable => .StateUnavailable
+        .Fallback => .Fallback
     }
 }
 

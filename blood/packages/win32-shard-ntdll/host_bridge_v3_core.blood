@@ -776,3 +776,66 @@ priv fn wh_v3_scm_query_config2_w(
     }
     if ok_u64 != 0u64 { (true, 0u32) } else { (false, wh_last_err_or(WH_ERR_INVALID_HANDLE)) }
 }
+
+// ---------------------------------------------------------------------------
+// `WAVE_OP_RUNTIME_GEN` (`0x0006`) helpers for `WaveNtdllCHost`
+// ---------------------------------------------------------------------------
+
+priv fn wh_v3_runtime_gen(
+    subop: u64,
+    a0: u64,
+    a1: u64,
+) -> Option<(u64, u64)> needs { port_guest_mem.GuestMemSys, port_wave_abi.WaveHostSys } {
+    let req = port_wave_abi.WaveHostReq.for_op(port_wave_abi.WAVE_OP_RUNTIME_GEN)
+    req.subop = subop
+    req.a0 = a0
+    req.a1 = a1
+    let rep = port_wave_abi.WaveHostRep.zero()
+    if port_wave_abi.host_call(mut req, mut rep) == port_wave_abi.WAVE_HOST_OK {
+        .Some((rep.r0, rep.r1))
+    } else {
+        .None
+    }
+}
+
+@overflow(wrap)
+priv fn wh_v3_gen_mix(acc: u64, v: u64) -> u64 {
+    let x = (acc ^ v ^ 0x9E37_79B9_7F4A_7C15u64) * 0xBF58_476D_1CE4_E5B9u64
+    let y = (x ^ (x >> 30u32)) * 0x94D0_49BB_1331_11EBu64
+    y ^ (y >> 31u32)
+}
+
+priv fn wh_v3_vm_generation(
+    base: u64,
+) -> Option<u64> needs { port_guest_mem.GuestMemSys, port_wave_abi.WaveHostSys } {
+    if base == 0u64 { return .None }
+    let .Some((valid, _tok)) = wh_v3_runtime_gen(3u64, base, 0u64) else { return .None }
+    if valid == 0u64 { return .None }
+    // `0x0006` subop 3 hashes the first extent's `RegionSize`, which shrinks when
+    // `RtlCreateQueryDebugBuffer` commits the initial 4 KiB page of a larger
+    // reservation. Walk contiguous extents sharing `alloc_base == base` so the
+    // token stays invariant across partial `vm_commit_region` and `RW -> RO -> RW`.
+    let cur = base
+    let total_sz: u64 = 0u64
+    let mtype: u32 = 0u32
+    let guard: u64 = 0u64
+    while guard < 64u64 {
+        guard += 1u64
+        let .Some((_rb, ab, rsz, state, _prot, mt)) = wh_vm_query_mbi(cur) else { break }
+        if ab != base || state == 0x10000u32 || rsz == 0u64 { break }
+        if guard == 1u64 { mtype = mt }
+        let .Some(next) = wh_add64(cur, rsz) else { break }
+        total_sz += rsz
+        cur = next
+    }
+    if total_sz == 0u64 { return .None }
+    let mixed = wh_v3_gen_mix(wh_v3_gen_mix(wh_v3_gen_mix(6u64, base), total_sz), mtype.to_u64())
+    .Some(if mixed == 0u64 { 1u64 } else { mixed })
+}
+
+priv fn wh_v3_callback_generation(
+    addr: u64,
+) -> u64 needs { port_guest_mem.GuestMemSys, port_wave_abi.WaveHostSys } {
+    let .Some((valid, gen)) = wh_v3_runtime_gen(2u64, addr, 0u64) else { return 0u64 }
+    if valid != 0u64 { gen } else { 0u64 }
+}

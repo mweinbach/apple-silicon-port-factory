@@ -20,6 +20,28 @@ priv fn bridge_gdiplus_core(
     }
 }
 
+priv fn try_bridge_unlocked_gdiplus_b(
+    sh: std.sync.Shared<port_wave_abi.ShardPkgTable>,
+    req: port_wave_abi.WaveCallReq,
+) -> UnlockedDispatchOutcome needs {
+    port_guest_mem.GuestMemSys,
+    port_wave_abi.WaveHostSys,
+    win32_gdiplus_b.GdiplusBStateLease,
+} {
+    let a = win32_gdiplus_b.Win64Args.from_regs_xmm(
+        req.rcx, req.rdx, req.r8, req.r9, req.rsp, req.xmm0_lo, req.xmm1_lo, req.xmm2_lo, req.xmm3_lo,
+    )
+    let sh_b = sh.share()
+    let res = provide { WaveGdiplusBHost(move sh_b) } {
+        win32_gdiplus_b.try_dispatch_unlocked(req.va, a)
+    }
+    match res {
+        .Handled(rax) => .Replied(port_wave_abi.WaveCallReply.continue_rax(rax))
+        .StateUnavailable => .StateUnavailable
+        .Fallback => .Fallback
+    }
+}
+
 priv fn bridge_gdiplus_b(
     sh: std.sync.Shared<port_wave_abi.ShardPkgTable>,
     mut st: win32_gdiplus_b.GdiplusBState,

@@ -1,0 +1,239 @@
+// SPDX-License-Identifier: LGPL-2.1-or-later
+// Ported from crates/win32-rt/src/misc/comctl32.rs and comctl32_v6.rs:
+// Based on Wine 12.0-rc2 dlls/comctl32/commctrl.c (LGPL-2.1-or-later).
+// Copyright 1997 Dimitrie O. Paun, 1998 Juergen Schmied, 1998 Alex Priem,
+// 1998-2000 Eric Kohl, 2000 Marcus Meissner, 2004 Robert Shearman,
+// 2014-2015 Michael Müller, and the Wine project authors.
+
+/// Ownership-transfer lease service and unlocked re-entrant dispatchers for
+/// `win32_comctl32_ext` (slot `0x02`), releasing `Comctl32ExtState` around
+/// subclass `SUBCLASSPROC` / original `WNDPROC` / `DefWindowProcW` calls so
+/// `DefSubclassProc` (and nested `SetWindowSubclass` / `RemoveWindowSubclass`)
+/// re-enter `0x02` without `BUSY`.
+namespace win32_comctl32_ext
+
+/// Ownership-transfer lease over `Comctl32ExtState` (matches
+/// `gen_win32_shards.py` `"lease_service": true` `SlotLease_comctl32_ext`).
+pub service Comctl32ExtStateLease {
+    fn take() -> Option<Comctl32ExtState>
+    fn put(move st: Comctl32ExtState)
+}
+
+/// Outcome of `try_dispatch_unlocked`.
+@derive(Copy, Eq, Show)
+pub enum Comctl32ExtUnlockedResult {
+    Handled(u64)
+    StateUnavailable
+    Fallback
+}
+
+@derive(Copy, Eq)
+priv enum SubclassTarget {
+    Guest
+    DragProc
+    ControlProc
+}
+
+priv fn classify_subclass_node(state: Comctl32ExtState, pfn: u64) -> SubclassTarget {
+    if pfn == internal_cb_va(state, CB_SLOT_DRAG_PROC) {
+        .DragProc
+    } else if pfn == internal_cb_va(state, CB_SLOT_CONTROL_PROC) {
+        .ControlProc
+    } else {
+        .Guest
+    }
+}
+
+priv fn def_subclass_proc_unlocked(
+    hwnd: u64,
+    msg: u32,
+    wp: u64,
+    lp: u64,
+) -> Comctl32ExtUnlockedResult needs {
+    port_guest_mem.GuestMemSys,
+    Comctl32ExtHost,
+    Comctl32ExtStateLease,
+} {
+    if hwnd == 0u64 { return .Handled(0u64) }
+    let .Some(state) = Comctl32ExtStateLease.take() else { return .StateUnavailable }
+    if state.destroyed {
+        Comctl32ExtStateLease.put(move state)
+        return .Handled(0u64)
+    }
+    let found: Option<(u64, u64, u64)> = .None
+    let k = state.subclass_stack.len()
+    while k > 0u64 {
+        let f = state.subclass_stack[k - 1u64]
+        if f.hwnd == hwnd {
+            found = .Some((k - 1u64, f.last_seq, f.orig_wndproc))
+            break
+        }
+        k -= 1u64
+    }
+    let .Some((fidx, saved_seq, orig)) = found else {
+        Comctl32ExtStateLease.put(move state)
+        return .Handled(Comctl32ExtHost.def_window_proc_w(hwnd, msg, wp, lp))
+    }
+    let next_node: Option<SubclassNode> = match state.subclasses.get_view(hwnd) {
+        .Some(hdr) => {
+            let pick: Option<SubclassNode> = .None
+            let m = hdr.nodes.len()
+            while m > 0u64 {
+                let nd = hdr.nodes[m - 1u64]
+                if nd.seq < saved_seq {
+                    pick = .Some(nd)
+                    break
+                }
+                m -= 1u64
+            }
+            pick
+        }
+        .None => .None
+    }
+    let next_seq = match next_node { .Some(nd) => nd.seq, .None => 0u64 }
+    state.subclass_stack[fidx].last_seq = next_seq
+    let res: u64 = match next_node {
+        .Some(nd) => match classify_subclass_node(state, nd.pfn) {
+            .DragProc => {
+                let r = drag_proc(mut state, hwnd, msg, wp, lp, nd.id)
+                if fidx < state.subclass_stack.len() { state.subclass_stack[fidx].last_seq = saved_seq }
+                Comctl32ExtStateLease.put(move state)
+                return .Handled(r)
+            }
+            .ControlProc => {
+                let r = control_proc(mut state, hwnd, msg, wp, lp, nd.id)
+                if fidx < state.subclass_stack.len() { state.subclass_stack[fidx].last_seq = saved_seq }
+                Comctl32ExtStateLease.put(move state)
+                return .Handled(r)
+            }
+            .Guest => {
+                Comctl32ExtStateLease.put(move state)
+                Comctl32ExtHost.call_guest(nd.pfn, hwnd, msg.to_u64(), wp, lp, nd.id, nd.ref_data, 0u64, 0u64) ?? 0u64
+            }
+        }
+        .None => {
+            Comctl32ExtStateLease.put(move state)
+            if orig != 0u64 {
+                Comctl32ExtHost.call_guest(orig, hwnd, msg.to_u64(), wp, lp, 0u64, 0u64, 0u64, 0u64)
+                    ?? Comctl32ExtHost.def_window_proc_w(hwnd, msg, wp, lp)
+            } else {
+                Comctl32ExtHost.def_window_proc_w(hwnd, msg, wp, lp)
+            }
+        }
+    }
+    let .Some(state2) = Comctl32ExtStateLease.take() else { return .StateUnavailable }
+    if fidx < state2.subclass_stack.len() {
+        state2.subclass_stack[fidx].last_seq = saved_seq
+    }
+    Comctl32ExtStateLease.put(move state2)
+    .Handled(res)
+}
+
+priv fn finish_subclass_frame_locked(
+    mut state: Comctl32ExtState,
+    hwnd: u64,
+) -> Option<(u64, u64)> {
+    let .Some(h2) = state.subclasses.remove(hwnd) else { return .None }
+    if h2.active_calls > 0u64 { h2.active_calls -= 1u64 }
+    if try_detach_subclass(mut state, hwnd, move h2) is .Some(o2) {
+        return .Some((internal_cb_va(state, CB_SLOT_SUBCLASS_MASTER), o2))
+    }
+    .None
+}
+
+priv fn dispatch_subclass_message_unlocked(
+    hwnd: u64,
+    msg: u32,
+    wp: u64,
+    lp: u64,
+) -> Comctl32ExtUnlockedResult needs {
+    port_guest_mem.GuestMemSys,
+    Comctl32ExtHost,
+    Comctl32ExtStateLease,
+} {
+    if hwnd == 0u64 { return .Handled(0u64) }
+    let .Some(state) = Comctl32ExtStateLease.take() else { return .StateUnavailable }
+    if state.destroyed {
+        Comctl32ExtStateLease.put(move state)
+        return .Handled(0u64)
+    }
+    let .Some(hdr) = state.subclasses.remove(hwnd) else {
+        Comctl32ExtStateLease.put(move state)
+        return .Handled(Comctl32ExtHost.def_window_proc_w(hwnd, msg, wp, lp))
+    }
+    hdr.active_calls += 1u64
+    let orig = hdr.orig_wndproc
+    let top_opt: Option<SubclassNode> = if hdr.nodes.is_empty() {
+        .None
+    } else {
+        .Some(hdr.nodes[hdr.nodes.len() - 1u64])
+    }
+    state.subclasses.insert(hwnd, move hdr)
+    let res: u64 = 0u64
+    let detach: Option<(u64, u64)> = .None
+    match top_opt {
+        .Some(nd) => {
+            let kind = classify_subclass_node(state, nd.pfn)
+            state.subclass_stack.push(SubclassFrame { hwnd, last_seq: nd.seq, orig_wndproc: orig })
+            match kind {
+                .DragProc => {
+                    res = drag_proc(mut state, hwnd, msg, wp, lp, nd.id)
+                    let _ = state.subclass_stack.try_pop()
+                    detach = finish_subclass_frame_locked(mut state, hwnd)
+                    Comctl32ExtStateLease.put(move state)
+                }
+                .ControlProc => {
+                    res = control_proc(mut state, hwnd, msg, wp, lp, nd.id)
+                    let _ = state.subclass_stack.try_pop()
+                    detach = finish_subclass_frame_locked(mut state, hwnd)
+                    Comctl32ExtStateLease.put(move state)
+                }
+                .Guest => {
+                    Comctl32ExtStateLease.put(move state)
+                    res = Comctl32ExtHost.call_guest(nd.pfn, hwnd, msg.to_u64(), wp, lp, nd.id, nd.ref_data, 0u64, 0u64) ?? 0u64
+                    let .Some(state2) = Comctl32ExtStateLease.take() else { return .StateUnavailable }
+                    let _ = state2.subclass_stack.try_pop()
+                    detach = finish_subclass_frame_locked(mut state2, hwnd)
+                    Comctl32ExtStateLease.put(move state2)
+                }
+            }
+        }
+        .None => {
+            Comctl32ExtStateLease.put(move state)
+            res = Comctl32ExtHost.def_window_proc_w(hwnd, msg, wp, lp)
+            let .Some(state2) = Comctl32ExtStateLease.take() else { return .StateUnavailable }
+            detach = finish_subclass_frame_locked(mut state2, hwnd)
+            Comctl32ExtStateLease.put(move state2)
+        }
+    }
+    if detach is .Some((master, o2)) {
+        if Comctl32ExtHost.get_window_long_ptr_w(hwnd, GWLP_WNDPROC).cast_unsigned() == master {
+            let _ = Comctl32ExtHost.set_window_long_ptr_w(hwnd, GWLP_WNDPROC, o2.cast_signed())
+        }
+    }
+    .Handled(res)
+}
+
+/// Dispatch window subclass callback entry points without holding
+/// `Comctl32ExtState` across guest callbacks.
+pub fn try_dispatch_unlocked(
+    va: u64,
+    a: Win64Args,
+) -> Comctl32ExtUnlockedResult needs {
+    port_guest_mem.GuestMemSys,
+    Comctl32ExtHost,
+    Comctl32ExtStateLease,
+} {
+    if export_id_from_va(DISPATCH_BASE, DISPATCH_STRIDE, va) is .Some(48u32) {
+        return def_subclass_proc_unlocked(a.rcx, low_u32(a.rdx), a.r8, a.r9)
+    }
+    if internal_cb_slot_from_va(DISPATCH_BASE, DISPATCH_STRIDE, va) is .Some(slot) {
+        if slot == CB_SLOT_SUBCLASS_MASTER {
+            return dispatch_subclass_message_unlocked(a.rcx, low_u32(a.rdx), a.r8, a.r9)
+        }
+        if slot == CB_SLOT_COMMON_WNDPROC {
+            return .Handled(Comctl32ExtHost.def_window_proc_w(a.rcx, low_u32(a.rdx), a.r8, a.r9))
+        }
+    }
+    .Fallback
+}

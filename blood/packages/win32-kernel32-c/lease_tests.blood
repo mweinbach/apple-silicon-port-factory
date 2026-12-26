@@ -1,0 +1,47 @@
+// SPDX-License-Identifier: LGPL-2.1-or-later
+// Derived from crates/win32-rt/src/kernel32/string/enumerate.rs (Wine 12.0-rc2
+// dlls/kernel32/locale.c; Copyright the Wine project authors).
+// See THIRD_PARTY_NOTICES.md and LICENSE-LGPL-2.1.
+/// Focused unit tests for `Kernel32CStateLease` and `try_dispatch_unlocked`.
+namespace win32_kernel32_c
+
+priv fn drop_k32c_lease_box(move m: std.sync.Shared<std.sync.Mutex<Option<Kernel32CState>>>) {
+    std.sync.Shared.release_mutex(move m)
+}
+
+priv layer TestK32cLease(
+    move slot: std.sync.Shared<std.sync.Mutex<Option<Kernel32CState>>>,
+): Kernel32CStateLease {
+    defer drop_k32c_lease_box(move slot)
+    fn take() -> Option<Kernel32CState> {
+        std.sync.Shared.with_mutex(slot) { mut opt => std.mem.take(mut opt) }
+    }
+    fn put(move st: Kernel32CState) {
+        std.sync.Shared.with_mutex(slot) { mut opt =>
+            let _ = std.mem.replace(mut opt, .Some(move st))
+        }
+    }
+}
+
+test "kernel32_c_lease_dispatch_fallback_busy_and_put" {
+    provide { port_guest_mem.GuestMemSys, Kernel32CHost.Unavailable } {
+        let st = Kernel32CState.new()
+        let box = std.sync.Shared.new_mutex(Option<Kernel32CState>.Some(move st))
+        let groups_va = DISPATCH_BASE + 24u64 * DISPATCH_STRIDE
+        let cal_va = DISPATCH_BASE + 11u64 * DISPATCH_STRIDE
+        let other_va = DISPATCH_BASE
+        let zero = Win64Args.from_host_call(0u64, 0u64, 0u64, 0u64, 0u64)
+        provide { TestK32cLease(box.share()) } {
+            assert try_dispatch_unlocked(other_va, zero) is .Fallback
+            let .Some(held) = Kernel32CStateLease.take() else { assert false; return }
+            assert try_dispatch_unlocked(groups_va, zero) is .StateUnavailable
+            assert try_dispatch_unlocked(cal_va, zero) is .StateUnavailable
+            Kernel32CStateLease.put(move held)
+            assert try_dispatch_unlocked(groups_va, zero) == .Handled(0u64)
+            assert try_dispatch_unlocked(cal_va, zero) == .Handled(0u64)
+        }
+        let rem = std.sync.Shared.with_mutex(box) { mut opt => std.mem.take(mut opt) }
+        drop_k32c_lease_box(move box)
+        if rem is .Some(s) { s.destroy() } else { assert false }
+    }
+}

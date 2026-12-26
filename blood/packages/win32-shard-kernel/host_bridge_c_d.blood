@@ -920,17 +920,17 @@ priv layer WaveKernel32DHost(
         else { .Failed(wb_last_err_or(WB_ERR_INVALID_HANDLE)) }
     }
 
-    fn open_job_object(_access: u32, _inherit: bool, _name: str) -> win32_kernel32_d.HandleResult {
-        .Err(WB_ERR_FILE_NOT_FOUND)
+    fn open_job_object(_access: u32, inherit: bool, name: str) -> win32_kernel32_d.HandleResult {
+        wb_v3_open_job_object(inherit, name)
     }
     fn is_process_in_job(pid: u32, job: u64) -> Result<bool, u32> { wb_v2_is_process_in_job(pid, job) }
     fn terminate_job_object(job: u64, exit_code: u32) -> Result<bool, u32> { wb_v2_terminate_job(job, exit_code) }
 
     fn toolhelp_next_heap(_snapshot: u64, _first: bool) -> Result<u64, u32> { .Err(WB_ERR_INVALID_HANDLE) }
-    fn is_shadow_heap_on() -> bool { false }
+    fn is_shadow_heap_on() -> bool { wb_v3_is_shadow_heap_on() }
     fn process_heap_handle() -> u64 { wb_process_heap() }
-    fn heap_walk_checked(_heap: u64, _previous: u64) -> win32_kernel32_d.HeapBlockStep {
-        win32_kernel32_d.HeapBlockStep { status: WB_STATUS_INVALID_HANDLE, address: 0u64, size: 0u64 }
+    fn heap_walk_checked(heap: u64, previous: u64) -> win32_kernel32_d.HeapBlockStep {
+        wb_v3_heap_walk_checked(heap, previous)
     }
     fn visit_working_set() -> Result<Vec<win32_kernel32_d.WorkingSetPage>, i32> { wb_v2_visit_working_set() }
     fn trim_guest_private_pages(_target_bytes: u64) -> Result<(), u32> { wb_v2_trim_working_set() }
@@ -947,15 +947,15 @@ priv layer WaveKernel32DHost(
 
     fn has_privilege(luid: u32) -> Result<bool, u32> { wb_has_privilege(luid) }
 
-    // Leave WER overrides `.None` so `Kernel32DState`'s authoritative local WER registry runs.
-    fn wer_get_flags(_process: u64) -> Option<Result<u32, i32>> { .None }
-    fn wer_set_flags(_flags: u32) -> Option<i32> { .None }
-    fn wer_register_file(_path: str, _kind: u32, _flags: u32) -> Option<i32> { .None }
-    fn wer_unregister_file(_path: str) -> Option<i32> { .None }
-    fn wer_register_memory_block(_addr: u64, _size: u32) -> Option<i32> { .None }
-    fn wer_unregister_memory_block(_addr: u64) -> Option<i32> { .None }
-    fn wer_register_exception_module(_dll: str, _ctx: u64) -> Option<i32> { .None }
-    fn wer_unregister_exception_module(_dll: str, _ctx: u64) -> Option<i32> { .None }
+    // Forward WER to `wdiag` slot `0xB0` (`win32_t3_diag_wmi_1`) when loaded; `.None` falls back to `Kernel32DState`.
+    fn wer_get_flags(process: u64) -> Option<Result<u32, i32>> { wb_v3_wer_get_flags(process) }
+    fn wer_set_flags(flags: u32) -> Option<i32> { wb_v3_wer_set_flags(flags) }
+    fn wer_register_file(path: str, kind: u32, flags: u32) -> Option<i32> { wb_v3_wer_call_str("WerRegisterFile", path, [kind.to_u64(), flags.to_u64()]) }
+    fn wer_unregister_file(path: str) -> Option<i32> { wb_v3_wer_call_str("WerUnregisterFile", path, []) }
+    fn wer_register_memory_block(addr: u64, size: u32) -> Option<i32> { wb_v3_wer_register_mem(addr, size) }
+    fn wer_unregister_memory_block(addr: u64) -> Option<i32> { wb_v3_wer_unregister_mem(addr) }
+    fn wer_register_exception_module(dll: str, ctx: u64) -> Option<i32> { wb_v3_wer_call_str("WerRegisterRuntimeExceptionModule", dll, [ctx]) }
+    fn wer_unregister_exception_module(dll: str, ctx: u64) -> Option<i32> { wb_v3_wer_call_str("WerUnregisterRuntimeExceptionModule", dll, [ctx]) }
 
     fn create_process_w(a0: u64, c: u64, pa: u64, ta: u64, inh: i32, f: u32, e: u64, cw: u64, si: u64, pi: u64) -> i32 {
         let a: [u64; 10] = [a0, c, pa, ta, inh.cast_unsigned().to_u64(), f.to_u64(), e, cw, si, pi]
@@ -1114,7 +1114,7 @@ priv layer WaveKernel32DHost(
     fn is_protected_alias_target(dos_path: str) -> Result<bool, u32> {
         .Ok(wb_v2_is_protected_path(dos_path))
     }
-    fn has_configured_mount_under(_upper_prefix: str) -> bool { false }
+    fn has_configured_mount_under(upper_prefix: str) -> bool { wb_v3_has_configured_mount_under(upper_prefix) }
 
     fn check_mount_dir_empty(dos_path: str) -> win32_kernel32_d.MountDirStatus {
         match wb_check_dir_empty(dos_path) {
@@ -1225,7 +1225,7 @@ priv layer WaveKernel32DHost(
     fn open_file_by_id(h: u64, id: u64, ac: u32, sh_mode: u32, inh: bool, fl: u32) -> win32_kernel32_d.OpenFileResult {
         wb_v2_open_file_by_id(h, id, ac, sh_mode, inh, fl)
     }
-    fn find_file_link_names(_win_path: str) -> win32_kernel32_d.LinkListResult { .Err(WB_ERR_NOT_SUPPORTED) }
+    fn find_file_link_names(win_path: str) -> win32_kernel32_d.LinkListResult { wb_v3_find_file_link_names(win_path) }
 
     fn upcase_wide_to_oem(units: [u16]) -> Option<Vec<u8>> {
         let up: Vec<u16> = Vec.with_capacity(units.len())

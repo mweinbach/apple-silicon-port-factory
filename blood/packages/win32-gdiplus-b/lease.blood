@@ -1,0 +1,181 @@
+// SPDX-License-Identifier: LGPL-2.1-or-later
+// Ownership-transfer lease service and unlocked metafile enumeration for
+// `win32_gdiplus_b` (slot `0x31`).
+// Ported from crates/win32-rt/src/misc/gdiplus/enumerate.rs.
+// Adapted from Wine 12.0-rc2 dlls/gdiplus/{metafile,tests/metafile}.c,
+// copyright (C) 2011 Vincent Povirk for CodeWeavers, and
+// dlls/gdiplus/graphics.c, copyright (C) 2007 Google (Evan Stade) and the Wine
+// authors.
+
+/// Ownership-transfer lease service and unlocked re-entrant dispatchers for all
+/// 12 `GdipEnumerateMetafile*` exports in `win32_gdiplus_b` (slot `0x31`),
+/// releasing `GdiplusBState` across the guest enumeration callback so callbacks
+/// may re-enter `GdipPlayMetafileRecord`, `GdipSetRenderingOrigin`, and nested
+/// `GdipEnumerateMetafile*` (which returns `GP_OBJECT_BUSY`) without `BUSY`.
+namespace win32_gdiplus_b
+
+/// Ownership-transfer lease over `GdiplusBState` (matches `gen_win32_shards.py`
+/// `"lease_service": true` `SlotLease_gdiplus_b` contract).
+pub service GdiplusBStateLease {
+    fn take() -> Option<GdiplusBState>
+    fn put(move st: GdiplusBState)
+}
+
+/// Outcome of `try_dispatch_unlocked`.
+@derive(Copy, Eq, Show)
+pub enum GdiplusBUnlockedResult {
+    Handled(u64)
+    StateUnavailable
+    Fallback
+}
+
+priv fn run_enum_unlocked(
+    graphics: u64,
+    handle: u64,
+    dest: EnumDest,
+    source: EnumSource,
+    callback: u64,
+    context: u64,
+    attrs: u64,
+) -> GdiplusBUnlockedResult needs { port_guest_mem.GuestMemSys, GdiplusBHost, GdiplusBStateLease } {
+    if !GdiplusBHost.is_initialized() { return .Handled(GP_GDIPLUS_NOT_INITIALIZED.to_u64()) }
+    if !GdiplusBHost.is_valid_callback(callback) { return .Handled(GP_INVALID_PARAMETER.to_u64()) }
+    let .Some(g) = GdiplusBHost.graphics_get(graphics) else { return .Handled(GP_INVALID_PARAMETER.to_u64()) }
+    let info = GdiplusBHost.metafile_acquire(handle) catch { GpErr { code } => return .Handled(code.to_u64()) }
+    let src = source_to_pixels(source, info.bounds, info.xres, info.yres) catch {
+        GpErr { code } => {
+            GdiplusBHost.metafile_release(handle)
+            return .Handled(code.to_u64())
+        }
+    }
+    if g.dc_locked {
+        GdiplusBHost.metafile_release(handle)
+        return .Handled(GP_OBJECT_BUSY.to_u64())
+    }
+    let xf = graphics_device_transform(g)
+    let dst = dest_to_device(dest, src, xf) catch {
+        GpErr { code } => {
+            GdiplusBHost.metafile_release(handle)
+            return .Handled(code.to_u64())
+        }
+    }
+    if src.width == 0.0f32 || src.height == 0.0f32 {
+        GdiplusBHost.metafile_release(handle)
+        return .Handled(GP_INVALID_PARAMETER.to_u64())
+    }
+    let .Some(st) = GdiplusBStateLease.take() else {
+        GdiplusBHost.metafile_release(handle)
+        return .StateUnavailable
+    }
+    if st.destroyed {
+        GdiplusBStateLease.put(move st)
+        GdiplusBHost.metafile_release(handle)
+        return .Fallback
+    }
+    let begin_rc = playback_begin_session(mut st, graphics, handle, src, dst, attrs, info)
+    GdiplusBStateLease.put(move st)
+    if begin_rc != GP_OK {
+        GdiplusBHost.metafile_release(handle)
+        return .Handled(begin_rc.to_u64())
+    }
+    let status = GP_OK
+    match try GdiplusBHost.metafile_read_records(handle) {
+        .Err(GpErr { code }) => { status = code }
+        .Ok(records) => {
+            for i in 0u64..records.len() {
+                let rec = records[i].clone()
+                match try invoke_enum_callback(callback, context, rec) {
+                    .Ok(keep) => { if !keep { break } }
+                    .Err(GpErr { code }) => { status = code; break }
+                }
+            }
+        }
+    }
+    let .Some(st2) = GdiplusBStateLease.take() else {
+        GdiplusBHost.metafile_release(handle)
+        return .StateUnavailable
+    }
+    playback_end_session(mut st2, handle)
+    GdiplusBStateLease.put(move st2)
+    GdiplusBHost.metafile_release(handle)
+    .Handled(status.to_u64())
+}
+
+@derive(Copy, Eq)
+priv enum CoordKind {
+    Float
+    Int
+}
+
+priv fn rd_dest_pt(va: u64, ck: CoordKind) -> EnumDest needs { port_guest_mem.GuestMemSys, GdiplusBHost } fails { GpErr } {
+    if ck == .Int { .Origin(point_to_f(rd_point(va)?)) } else { .Origin(rd_pointf(va)?) }
+}
+
+priv fn rd_dest_rect(va: u64, ck: CoordKind) -> EnumDest needs { port_guest_mem.GuestMemSys, GdiplusBHost } fails { GpErr } {
+    let r = if ck == .Int { rect_to_f(rd_rect(va)?) } else { rd_rectf(va)? }
+    let cs = rect_corners(r)
+    .Points(cs[0u64], cs[1u64], cs[2u64])
+}
+
+priv fn rd_src_rect(va: u64, unit: u32, ck: CoordKind) -> EnumSource needs { port_guest_mem.GuestMemSys, GdiplusBHost } fails { GpErr } {
+    let sr = if ck == .Int { rect_to_f(rd_rect(va)?) } else { rd_rectf(va)? }
+    .Rect(sr, unit)
+}
+
+priv fn dispatch_enum_id_unlocked(
+    id: u32,
+    a: Win64Args,
+) -> GdiplusBUnlockedResult needs { port_guest_mem.GuestMemSys, GdiplusBHost, GdiplusBStateLease } {
+    if !GdiplusBHost.is_initialized() { return .Handled(GP_GDIPLUS_NOT_INITIALIZED.to_u64()) }
+    let ck: CoordKind = if (id & 1u32) != 0u32 { .Int } else { .Float }
+    let is_int = ck == .Int
+    match id {
+        26u32 | 27u32 => {
+            let d = rd_dest_pt(a.r8, ck) catch { GpErr { code } => return .Handled(code.to_u64()) }
+            run_enum_unlocked(a.rcx, a.rdx, d, .Whole, a.r9, a.arg(4u64), a.arg(5u64))
+        }
+        28u32 | 29u32 => {
+            let d = rd_enum_points(a.r8, a.i32_arg(3u64), is_int) catch { GpErr { code } => return .Handled(code.to_u64()) }
+            run_enum_unlocked(a.rcx, a.rdx, d, .Whole, a.arg(4u64), a.arg(5u64), a.arg(6u64))
+        }
+        30u32 | 31u32 => {
+            let d = rd_dest_rect(a.r8, ck) catch { GpErr { code } => return .Handled(code.to_u64()) }
+            run_enum_unlocked(a.rcx, a.rdx, d, .Whole, a.r9, a.arg(4u64), a.arg(5u64))
+        }
+        32u32 | 33u32 => {
+            let d = rd_dest_pt(a.r8, ck) catch { GpErr { code } => return .Handled(code.to_u64()) }
+            let s = rd_src_rect(a.r9, a.u32_arg(4u64), ck) catch { GpErr { code } => return .Handled(code.to_u64()) }
+            run_enum_unlocked(a.rcx, a.rdx, d, s, a.arg(5u64), a.arg(6u64), a.arg(7u64))
+        }
+        34u32 | 35u32 => {
+            let d = rd_enum_points(a.r8, a.i32_arg(3u64), is_int) catch { GpErr { code } => return .Handled(code.to_u64()) }
+            let s = rd_src_rect(a.arg(4u64), a.u32_arg(5u64), ck) catch { GpErr { code } => return .Handled(code.to_u64()) }
+            run_enum_unlocked(a.rcx, a.rdx, d, s, a.arg(6u64), a.arg(7u64), a.arg(8u64))
+        }
+        36u32 | 37u32 => {
+            let d = rd_dest_rect(a.r8, ck) catch { GpErr { code } => return .Handled(code.to_u64()) }
+            let s = rd_src_rect(a.r9, a.u32_arg(4u64), ck) catch { GpErr { code } => return .Handled(code.to_u64()) }
+            run_enum_unlocked(a.rcx, a.rdx, d, s, a.arg(5u64), a.arg(6u64), a.arg(7u64))
+        }
+        _ => .Fallback
+    }
+}
+
+/// Dispatch all 12 `GdipEnumerateMetafile*` exports without holding
+/// `GdiplusBState` across guest callbacks.
+pub fn try_dispatch_unlocked(
+    va: u64,
+    a: Win64Args,
+) -> GdiplusBUnlockedResult needs {
+    port_guest_mem.GuestMemSys,
+    GdiplusBHost,
+    GdiplusBStateLease,
+} {
+    let .Some(id) = export_id_from_va(DISPATCH_BASE, DISPATCH_STRIDE, va) else {
+        return .Fallback
+    }
+    if id >= 26u32 && id <= 37u32 {
+        return dispatch_enum_id_unlocked(id, a)
+    }
+    .Fallback
+}

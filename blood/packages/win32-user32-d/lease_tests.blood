@@ -1,0 +1,46 @@
+// SPDX-License-Identifier: LGPL-2.1-or-later
+// Derived from crates/win32-rt/src/user32/ (Wine 12.0-rc2 dlls/user32/;
+// Copyright 1993-2026 the Wine project authors and Port Factory contributors).
+// See THIRD_PARTY_NOTICES.md and LICENSE-LGPL-2.1.
+/// Focused unit tests for `User32DStateLease` and `try_dispatch_unlocked`.
+namespace win32_user32_d
+
+priv fn drop_u32d_lease_box(move m: std.sync.Shared<std.sync.Mutex<Option<User32DState>>>) {
+    std.sync.Shared.release_mutex(move m)
+}
+
+priv layer TestU32dLease(
+    move slot: std.sync.Shared<std.sync.Mutex<Option<User32DState>>>,
+): User32DStateLease {
+    defer drop_u32d_lease_box(move slot)
+    fn take() -> Option<User32DState> {
+        std.sync.Shared.with_mutex(slot) { mut opt => std.mem.take(mut opt) }
+    }
+    fn put(move st: User32DState) {
+        std.sync.Shared.with_mutex(slot) { mut opt =>
+            let _ = std.mem.replace(mut opt, .Some(move st))
+        }
+    }
+}
+
+test "user32_d_lease_dispatch_fallback_and_validation" {
+    provide { port_guest_mem.GuestMemSys, User32DHost.Unavailable } {
+        let st = User32DState.new()
+        let box = std.sync.Shared.new_mutex(Option<User32DState>.Some(move st))
+        let touch_va = DISPATCH_BASE + 114u64 * DISPATCH_STRIDE
+        let gesture_va = DISPATCH_BASE + 120u64 * DISPATCH_STRIDE
+        let other_va = DISPATCH_BASE
+        let zero = Win64Args.from_host_call(0u64, 0u64, 0u64, 0u64, 0u64)
+        provide { TestU32dLease(box.share()) } {
+            assert try_dispatch_unlocked(other_va, zero) is .Fallback
+            assert try_dispatch_unlocked(touch_va, zero) == .Handled(0u64)
+            assert try_dispatch_unlocked(gesture_va, zero) == .Handled(0u64)
+            let .Some(held) = User32DStateLease.take() else { assert false; return }
+            assert User32DStateLease.take().is_none()
+            User32DStateLease.put(move held)
+        }
+        let rem = std.sync.Shared.with_mutex(box) { mut opt => std.mem.take(mut opt) }
+        drop_u32d_lease_box(move box)
+        if rem is .Some(s) { s.destroy() } else { assert false }
+    }
+}

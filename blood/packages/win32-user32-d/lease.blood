@@ -1,0 +1,151 @@
+// SPDX-License-Identifier: LGPL-2.1-or-later
+// Derived from crates/win32-rt/src/user32/ (input, monitor, named_more,
+// desktop400, u_scale, window/hit, window/paint) and Wine 12.0-rc2
+// include/winuser.h, dlls/user32/, and dlls/win32u/.
+// Copyright 1993-2026 the Wine project authors and Port Factory contributors.
+// See THIRD_PARTY_NOTICES.md and LICENSE-LGPL-2.1.
+
+/// Ownership-transfer lease service and unlocked re-entrant dispatchers for
+/// `win32_user32_d` (slot `0x29`), releasing `User32DState` around synchronous
+/// `WM_TOUCH` (`#1502` `SendTouchFrame`) and `WM_GESTURE` (`#2506`
+/// `SendGesture`) delivery so window procedures may re-enter `GetTouchInputInfo`,
+/// `GetGestureInfo`, `GetGestureExtraArgs`, `CloseTouchInputHandle`, and
+/// `CloseGestureInfoHandle` without `BUSY`.
+namespace win32_user32_d
+
+/// Ownership-transfer lease over `User32DState` (matches `gen_win32_shards.py`
+/// `"lease_service": true` `SlotLease_user32_d` contract).
+pub service User32DStateLease {
+    fn take() -> Option<User32DState>
+    fn put(move st: User32DState)
+}
+
+/// Outcome of `try_dispatch_unlocked`.
+@derive(Copy, Eq, Show)
+pub enum User32DUnlockedResult {
+    Handled(u64)
+    StateUnavailable
+    Fallback
+}
+
+priv fn insert_and_send_packet_unlocked(
+    hwnd: u64,
+    tid: u32,
+    msg: u32,
+    wp: u64,
+    move pkt: LegacyPacket,
+) -> User32DUnlockedResult needs { port_guest_mem.GuestMemSys, User32DHost, User32DStateLease } {
+    let .Some(state) = User32DStateLease.take() else { return .StateUnavailable }
+    if state.destroyed {
+        User32DStateLease.put(move state)
+        return .Fallback
+    }
+    if state.touch.packets.len() >= MAX_LEGACY_PACKETS {
+        User32DStateLease.put(move state)
+        return .Handled(i32_to_rax(fail_bool(ERR_NO_MORE_USER_HANDLES)))
+    }
+    let h = alloc_packet_handle(mut state.touch)
+    state.touch.packets.insert(h, move pkt)
+    User32DStateLease.put(move state)
+    if User32DHost.send_message_timeout(hwnd, msg, wp, h, 0u32, INFINITE_MS).is_none() {
+        let .Some(state2) = User32DStateLease.take() else { return .StateUnavailable }
+        retract_packet(mut state2, tid, h, msg)
+        User32DStateLease.put(move state2)
+        return .Handled(i32_to_rax(WIN32_FALSE))
+    }
+    .Handled(i32_to_rax(WIN32_TRUE))
+}
+
+priv fn ord_send_touch_frame_unlocked(
+    hwnd: u64,
+    count: u32,
+    inputs_va: u64,
+) -> User32DUnlockedResult needs { port_guest_mem.GuestMemSys, User32DHost, User32DStateLease } {
+    let tid = 0u32
+    match validate_same_thread_window(hwnd) {
+        .Ok((_, t)) => tid = t
+        .Err(code) => return .Handled(i32_to_rax(fail_bool(code)))
+    }
+    let byte_len64 = count.to_u64() * TOUCH_INPUT_SIZE
+    if count == 0u32 || byte_len64 > std.u32.MAX.to_u64() || inputs_va == 0u64 {
+        return .Handled(i32_to_rax(fail_bool(ERR_INVALID_PARAMETER)))
+    }
+    if checked_add64(inputs_va, byte_len64).is_none() || !guest_valid(inputs_va, byte_len64, false) {
+        return .Handled(i32_to_rax(fail_bool(ERR_NOACCESS)))
+    }
+    if count.to_u64() > MAX_TOUCH_FRAME_INPUTS {
+        return .Handled(i32_to_rax(fail_bool(ERR_OUTOFMEMORY)))
+    }
+    let samples: Vec<TouchInputRec> = Vec.with_capacity(count.to_u64())
+    for i in 0u64..count.to_u64() {
+        samples.push(rd_touch_input_rec(inputs_va + (i * TOUCH_INPUT_SIZE)))
+    }
+    insert_and_send_packet_unlocked(
+        hwnd, tid, WM_TOUCH, count.to_u64(),
+        LegacyPacket { hwnd, tid, is_touch: true, touches: move samples, gesture: GestureInfoRec {}, extra: [] },
+    )
+}
+
+priv fn ord_send_gesture_unlocked(
+    hwnd: u64,
+    gesture_info_va: u64,
+    extra_args_va: u64,
+) -> User32DUnlockedResult needs { port_guest_mem.GuestMemSys, User32DHost, User32DStateLease } {
+    let tid = 0u32
+    match validate_same_thread_window(hwnd) {
+        .Ok((_, t)) => tid = t
+        .Err(code) => return .Handled(i32_to_rax(fail_bool(code)))
+    }
+    if gesture_info_va == 0u64 { return .Handled(i32_to_rax(fail_bool(ERR_INVALID_PARAMETER))) }
+    if checked_add64(gesture_info_va, GESTURE_INFO_SIZE).is_none()
+        || !guest_valid(gesture_info_va, GESTURE_INFO_SIZE, false)
+    {
+        return .Handled(i32_to_rax(fail_bool(ERR_NOACCESS)))
+    }
+    let info = rd_gesture_info_rec(gesture_info_va)
+    if info.target != hwnd
+        || info.id == 0u32
+        || info.id > GESTURE_MAX_ID
+        || (info.flags & (GESTURE_ALLOWED_FLAGS ^ 0xFFFF_FFFFu32)) != 0u32
+        || ((info.extra == 0u32) != (extra_args_va == 0u64))
+    {
+        return .Handled(i32_to_rax(fail_bool(ERR_INVALID_PARAMETER)))
+    }
+    if (info.extra.to_u64() + GESTURE_ALLOC_OVERHEAD.to_u64()) > std.u32.MAX.to_u64() {
+        return .Handled(i32_to_rax(fail_bool(ERR_OUTOFMEMORY)))
+    }
+    let extra: Vec<u8> = []
+    if info.extra != 0u32 {
+        let elen = info.extra.to_u64()
+        if checked_add64(extra_args_va, elen).is_none() || !guest_valid(extra_args_va, elen, false) {
+            return .Handled(i32_to_rax(fail_bool(ERR_NOACCESS)))
+        }
+        if elen > MAX_GESTURE_EXTRA_BYTES { return .Handled(i32_to_rax(fail_bool(ERR_OUTOFMEMORY))) }
+        let .Some(buf) = rd_bytes(extra_args_va, elen) else {
+            return .Handled(i32_to_rax(fail_bool(ERR_NOACCESS)))
+        }
+        extra = move buf
+    }
+    insert_and_send_packet_unlocked(
+        hwnd, tid, WM_GESTURE, info.id.to_u64(),
+        LegacyPacket { hwnd, tid, is_touch: false, touches: [], gesture: info, extra: move extra },
+    )
+}
+
+/// Dispatch synchronous touch/gesture delivery exports without holding
+/// `User32DState` across `send_message_timeout`.
+pub fn try_dispatch_unlocked(
+    va: u64,
+    args: Win64Args,
+) -> User32DUnlockedResult needs {
+    port_guest_mem.GuestMemSys,
+    User32DHost,
+    User32DStateLease,
+} {
+    let .Some(id) = export_id_from_va(va) else { return .Fallback }
+    match id {
+        114u64 => ord_send_touch_frame_unlocked(args.rcx, args.u32(1u64), args.r8)
+        120u64 => ord_send_gesture_unlocked(args.rcx, args.rdx, args.r8)
+        _ => .Fallback
+    }
+}
