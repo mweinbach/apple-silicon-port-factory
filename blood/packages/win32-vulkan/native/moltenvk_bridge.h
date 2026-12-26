@@ -1,7 +1,8 @@
 /* SPDX-License-Identifier: MIT OR Apache-2.0
  * Optional POSIX dlopen shim for external Vulkan ICDs
  * (e.g. MoltenVK when PORT_VULKAN_BACKEND=moltenvk or PORT_VULKAN_DYLIB is set).
- * Zero Metal, Cocoa, or Objective-C imports.
+ * Zero Metal or Cocoa imports; Apple libobjc message dispatch is used only to
+ * inspect/restore CAMetalLayer.drawableSize after swapchain recreation.
  */
 #ifndef ASPF_MOLTENVK_BRIDGE_H
 #define ASPF_MOLTENVK_BRIDGE_H
@@ -273,5 +274,17 @@ int32_t aspf_mvk_setenv(
 int32_t aspf_mvk_unsetenv(
     const uint8_t *name_bytes,
     uint64_t name_len);
+
+/* Read/write CAMetalLayer.drawableSize (in pixels) via libobjc message dispatch
+ * on Apple platforms (returns 1 on success, 0 on no-op/unsupported/invalid). */
+int32_t aspf_mvk_get_layer_drawable_size(
+    uint64_t layer_raw,
+    double *out_w,
+    double *out_h);
+
+int32_t aspf_mvk_set_layer_drawable_size(
+    uint64_t layer_raw,
+    double width,
+    double height);
 
 #endif /* ASPF_MOLTENVK_BRIDGE_H */

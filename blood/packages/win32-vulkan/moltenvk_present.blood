@@ -40,6 +40,37 @@ priv fn mvk_record_swapchain_created(
     })
 }
 
+/// Guard against upstream MoltenVK 1.4.0 `MVKSwapchain::initCAMetalLayer`, which
+/// writes `mtlLayer.drawableSize = _imageExtent` before invoking
+/// `oldSwapchain->forceUnpresentedImageCompletion()`, overwriting `drawableSize`
+/// with `(1.0, 1.0)` and leaving it shrunk when unpresented images remain.
+/// Returns `true` iff `drawableSize` was `(1.0, 1.0)` and restored to `imageExtent`.
+priv fn mvk_restore_swapchain_layer_drawable_size(
+    mvk: MoltenVkState,
+    ci_va: u64,
+) -> bool needs { port_guest_mem.GuestMemSys, MoltenVkSys } {
+    if !guest_range_ok(ci_va, 104u64) { return false }
+    let .Ok(old_sc) = try rd_u64_checked(ci_va + 96u64) else { return false }
+    if old_sc == 0u64 { return false }
+    let .Ok(surface) = try rd_u64_checked(ci_va + 24u64) else { return false }
+    let .Ok(width) = try rd_u32_checked(ci_va + 44u64) else { return false }
+    let .Ok(height) = try rd_u32_checked(ci_va + 48u64) else { return false }
+    if width == 0u32 || height == 0u32 || (width == 1u32 && height == 1u32) {
+        return false
+    }
+    let .Some(sm) = mvk.surfaces.lookup(surface) else { return false }
+    if sm.layer == 0u64 || (sm.layer & 7u64) != 0u64 { return false }
+    let cur_w: f64 = 0.0
+    let cur_h: f64 = 0.0
+    if MoltenVkSys.get_layer_drawable_size(sm.layer, mut cur_w, mut cur_h) == 0i32 {
+        return false
+    }
+    if cur_w == 1.0 && cur_h == 1.0 {
+        return MoltenVkSys.set_layer_drawable_size(sm.layer, width.to_f64(), height.to_f64()) != 0i32
+    }
+    false
+}
+
 priv fn mvk_record_swapchain_images(
     mut mvk: MoltenVkState,
     swapchain: u64,

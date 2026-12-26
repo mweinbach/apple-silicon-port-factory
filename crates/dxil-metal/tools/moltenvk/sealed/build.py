@@ -80,7 +80,8 @@ def build(root):
 
     inputs = [
         *sorted((root / "downloads").glob("*.tgz")),
-        HERE.parent / "build.sh", HERE.parent / "metadata-v1.patch", HERE.parent / "sealed-v1.patch",
+        HERE.parent / "build.sh", HERE.parent / "metadata-v1.patch",
+        HERE.parent / "swapchain-race-v1.patch", HERE.parent / "sealed-v1.patch",
         HERE / "emit.mm", HERE / "PFCommandLibrary.h", HERE / "build.py",
     ]
     manifest = {

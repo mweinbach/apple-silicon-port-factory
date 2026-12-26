@@ -21,8 +21,8 @@ def notices(root, sealed):
     src = root / "src"
     external = src / "External"
     yield "Modified MoltenVK 1.4.0 for Apple Silicon Port Factory\n"
-    yield "This build adds direct shader metadata and updates descriptor binding and cache identity.\n"
-    patches = ["metadata-v1.patch"]
+    yield "This build adds direct shader metadata, fixes swapchain recreation drawableSize ordering, and updates descriptor binding and cache identity.\n"
+    patches = ["metadata-v1.patch", "swapchain-race-v1.patch"]
     if sealed:
         patches.append("sealed-v1.patch")
         yield "It embeds offline command and watermark shaders and disables runtime source compilation.\n"

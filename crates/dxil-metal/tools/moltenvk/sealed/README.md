@@ -29,7 +29,8 @@ python3 "$tools/sealed/check.py" "$work/sealed" --reference "$work/reference/lib
 ```
 
 `--sealed` applies [the separate patch](../sealed-v1.patch) after
-[`metadata-v1.patch`](../metadata-v1.patch) to the byte-pinned MoltenVK 1.4.0
+[`metadata-v1.patch`](../metadata-v1.patch) and
+[`swapchain-race-v1.patch`](../swapchain-race-v1.patch) to the byte-pinned MoltenVK 1.4.0
 tree. The build records source and dependency hashes, SDK, Metal and Xcode
 versions, flags, entry names and the library hash in `utilities/manifest.json`.
 Its digest gives this driver a distinct MoltenVK pipeline cache UUID. To check

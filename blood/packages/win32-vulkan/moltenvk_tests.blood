@@ -416,3 +416,94 @@ test "moltenvk capture format bpp and disabled present helper" {
         assert frame2.is_none()
     }
 }
+
+test "moltenvk swapchain guard restores 1x1 clobbered CAMetalLayer drawableSize" {
+    provide { vulkan_resources.GpuSys, port_guest_mem.GuestMemSys, Win32SurfaceHook.Headless, MoltenVkSys } {
+        let (base, len) = alloc_scratch(1u64)
+        assert base != 0u64
+        defer free_scratch(base, len)
+        let g = mvk_bump_new(base, len)
+
+        let owned = match (try vulkan_resources.OwnedMetalLayer.new()) {
+            .Ok(l) => l
+            .Err(_) => {
+                assert false
+                return
+            }
+        }
+        defer owned.destroy()
+        let raw_layer = owned.raw_ptr()
+        assert raw_layer != 0u64
+
+        let surf = 0x1001u64
+        let mvk = MoltenVkState {
+            driver: MoltenVkDriver { raw_handle: 0u64, loaded_path: "synthetic" }
+            caps: MoltenVkInstanceCaps {}
+            global_procs: Map.new()
+            instances: Map.new()
+            physical_owners: Map.new()
+            devices: Map.new()
+            queue_owners: Map.new()
+            queue_families: Map.new()
+            cmd_owners: Map.new()
+            shaders: mvk_shader_state_default_off()
+            surfaces: Map.new()
+            swapchains: Map.new()
+            last_present: .None
+        }
+        mvk.surfaces.insert(surf, MvkSurfaceMeta { instance: 1u64, hwnd: TEST_MVK_HWND, layer: raw_layer })
+
+        let ci = mvk_alloc(mut g, 104u64)
+        port_guest_mem.GuestMemSys.wr_u64(ci + 24u64, surf)
+        port_guest_mem.GuestMemSys.wr_u32(ci + 44u64, 320u32)
+        port_guest_mem.GuestMemSys.wr_u32(ci + 48u64, 200u32)
+
+        // oldSwapchain == 0 -> do not restore even when drawableSize is (1, 1).
+        assert MoltenVkSys.set_layer_drawable_size(raw_layer, 1.0, 1.0) == 1i32
+        port_guest_mem.GuestMemSys.wr_u64(ci + 96u64, 0u64)
+        assert !mvk_restore_swapchain_layer_drawable_size(mvk, ci)
+        let w: f64 = 0.0
+        let h: f64 = 0.0
+        assert MoltenVkSys.get_layer_drawable_size(raw_layer, mut w, mut h) == 1i32
+        assert w == 1.0 && h == 1.0
+
+        // oldSwapchain != 0, imageExtent=(320, 200), drawableSize=(1, 1) -> restore to (320, 200).
+        port_guest_mem.GuestMemSys.wr_u64(ci + 96u64, 0x2001u64)
+        assert mvk_restore_swapchain_layer_drawable_size(mvk, ci)
+        assert MoltenVkSys.get_layer_drawable_size(raw_layer, mut w, mut h) == 1i32
+        assert w == 320.0 && h == 200.0
+
+        // Already non-1x1 (e.g. concurrent resize to 640x480 or matching 320x200) -> leave untouched.
+        assert !mvk_restore_swapchain_layer_drawable_size(mvk, ci)
+        assert MoltenVkSys.set_layer_drawable_size(raw_layer, 640.0, 480.0) == 1i32
+        assert !mvk_restore_swapchain_layer_drawable_size(mvk, ci)
+        assert MoltenVkSys.get_layer_drawable_size(raw_layer, mut w, mut h) == 1i32
+        assert w == 640.0 && h == 480.0
+
+        // Partial 1x200 extent with drawableSize=(1, 1) -> restore (width > 1 || height > 1).
+        assert MoltenVkSys.set_layer_drawable_size(raw_layer, 1.0, 1.0) == 1i32
+        port_guest_mem.GuestMemSys.wr_u32(ci + 44u64, 1u32)
+        port_guest_mem.GuestMemSys.wr_u32(ci + 48u64, 200u32)
+        assert mvk_restore_swapchain_layer_drawable_size(mvk, ci)
+        assert MoltenVkSys.get_layer_drawable_size(raw_layer, mut w, mut h) == 1i32
+        assert w == 1.0 && h == 200.0
+
+        // Requested (1, 1) or zero extent or wrapping ci_va -> no-op.
+        assert MoltenVkSys.set_layer_drawable_size(raw_layer, 1.0, 1.0) == 1i32
+        port_guest_mem.GuestMemSys.wr_u32(ci + 44u64, 1u32)
+        port_guest_mem.GuestMemSys.wr_u32(ci + 48u64, 1u32)
+        assert !mvk_restore_swapchain_layer_drawable_size(mvk, ci)
+        port_guest_mem.GuestMemSys.wr_u32(ci + 44u64, 0u32)
+        port_guest_mem.GuestMemSys.wr_u32(ci + 48u64, 200u32)
+        assert !mvk_restore_swapchain_layer_drawable_size(mvk, ci)
+        assert !mvk_restore_swapchain_layer_drawable_size(mvk, std.u64.MAX - 95u64)
+
+        // Unknown surface, null layer, and unaligned layer pointers are rejected safely.
+        port_guest_mem.GuestMemSys.wr_u32(ci + 44u64, 320u32)
+        port_guest_mem.GuestMemSys.wr_u64(ci + 24u64, 0x9999u64)
+        assert !mvk_restore_swapchain_layer_drawable_size(mvk, ci)
+        assert MoltenVkSys.get_layer_drawable_size(0u64, mut w, mut h) == 0i32
+        assert MoltenVkSys.get_layer_drawable_size(0x1002u64, mut w, mut h) == 0i32
+        assert MoltenVkSys.set_layer_drawable_size(raw_layer, 0.0, 10.0) == 0i32
+    }
+}

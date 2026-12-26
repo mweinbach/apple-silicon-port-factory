@@ -52,6 +52,7 @@ zeux/Volk ab1664d17dbad0d68c07cffe0dd973fd48cfbcfa63b5b004f7b70c335dad9051
 DEPS
 unzip -qo -d External/SPIRV-Tools Templates/spirv-tools/build.zip
 patch -p1 < "$here/metadata-v1.patch"
+patch -p1 < "$here/swapchain-race-v1.patch"
 
 # MoltenVK incorporates this prefix in its pipelineCacheUUID. Give the
 # modified source its own identity even when built inside another checkout.
@@ -65,7 +66,7 @@ if [[ $sealed == yes ]]; then
     python3 "$here/sealed/build.py" "$root"
     revision=$(shasum -a 256 "$root/utilities/manifest.json" | cut -c1-40)
 else
-    revision=$(cat "$root/downloads/MoltenVK.tgz" "$here/metadata-v1.patch" | shasum -a 256 | cut -c1-40)
+    revision=$(cat "$root/downloads/MoltenVK.tgz" "$here/metadata-v1.patch" "$here/swapchain-race-v1.patch" | shasum -a 256 | cut -c1-40)
 fi
 sed -i '' "s/^MVK_GIT_REV=.*/MVK_GIT_REV=$revision/" Scripts/gen_moltenvk_rev_hdr.sh
 args=(-jobs 2 -quiet -configuration Release -destination generic/platform=macOS

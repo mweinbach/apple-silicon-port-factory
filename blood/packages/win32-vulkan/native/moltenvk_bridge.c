@@ -1,7 +1,8 @@
 /* SPDX-License-Identifier: MIT OR Apache-2.0
  * Optional POSIX dlopen shim and ABI forwarder for external Vulkan ICDs
  * (MoltenVK). Disabled by default; native vulkan-metal stays the default.
- * Zero Metal, Cocoa, or Objective-C imports.
+ * Zero Metal or Cocoa imports; Apple libobjc message dispatch is used only to
+ * inspect/restore CAMetalLayer.drawableSize after swapchain recreation.
  */
 #define _POSIX_C_SOURCE 200809L
 #if defined(__APPLE__) && !defined(_DARWIN_C_SOURCE)
@@ -17,6 +18,12 @@
 #include <stddef.h>
 #include <stdlib.h>
 #include <string.h>
+#if defined(__APPLE__)
+#include <CoreGraphics/CGGeometry.h>
+#include <math.h>
+#include <objc/message.h>
+#include <objc/runtime.h>
+#endif
 
 #define ASPF_MVK_MAX_SLOTS 16u
 #define ASPF_MVK_MAX_PATH  4096u
@@ -1401,4 +1408,70 @@ int32_t aspf_mvk_unsetenv(
         return -1;
     }
     return unsetenv(cname) == 0 ? 0 : -1;
+}
+
+#if defined(__APPLE__)
+static id mvk_objc_layer_for_sel(uint64_t layer_raw, SEL sel) {
+    if (layer_raw == 0u || (layer_raw & 7u) != 0u) {
+        return nil;
+    }
+    id layer = (id)(uintptr_t)layer_raw;
+    Class cls = object_getClass(layer);
+    if (cls == Nil || !class_respondsToSelector(cls, sel)) {
+        return nil;
+    }
+    return layer;
+}
+#endif
+
+int32_t aspf_mvk_get_layer_drawable_size(
+    uint64_t layer_raw,
+    double *out_w,
+    double *out_h) {
+    if (out_w != NULL) { *out_w = 0.0; }
+    if (out_h != NULL) { *out_h = 0.0; }
+    if (out_w == NULL || out_h == NULL) {
+        return 0;
+    }
+#if defined(__APPLE__)
+    SEL sel = sel_registerName("drawableSize");
+    id layer = mvk_objc_layer_for_sel(layer_raw, sel);
+    if (layer == nil) {
+        return 0;
+    }
+    CGSize sz = ((CGSize (*)(id, SEL))objc_msgSend)(layer, sel);
+    if (!isfinite(sz.width) || !isfinite(sz.height)) {
+        return 0;
+    }
+    *out_w = (double)sz.width;
+    *out_h = (double)sz.height;
+    return 1;
+#else
+    (void)layer_raw;
+    return 0;
+#endif
+}
+
+int32_t aspf_mvk_set_layer_drawable_size(
+    uint64_t layer_raw,
+    double width,
+    double height) {
+#if defined(__APPLE__)
+    if (!isfinite(width) || !isfinite(height) || width <= 0.0 || height <= 0.0) {
+        return 0;
+    }
+    SEL sel = sel_registerName("setDrawableSize:");
+    id layer = mvk_objc_layer_for_sel(layer_raw, sel);
+    if (layer == nil) {
+        return 0;
+    }
+    CGSize sz = CGSizeMake((CGFloat)width, (CGFloat)height);
+    ((void (*)(id, SEL, CGSize))objc_msgSend)(layer, sel, sz);
+    return 1;
+#else
+    (void)layer_raw;
+    (void)width;
+    (void)height;
+    return 0;
+#endif
 }

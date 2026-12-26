@@ -278,7 +278,7 @@ class Runs:
         def broken(name, file, old, new):
             tools = a.work / (name + "-tools")
             (tools / "sealed").mkdir(parents=True)
-            for item in ("build.sh", "metadata-v1.patch", "sealed-v1.patch", "sealed/build.py",
+            for item in ("build.sh", "metadata-v1.patch", "swapchain-race-v1.patch", "sealed-v1.patch", "sealed/build.py",
                          "sealed/check.py", "sealed/emit.mm", "sealed/PFCommandLibrary.h"):
                 shutil.copy2(HERE.parent / item, tools / item)
             source = tools / "sealed" / file
