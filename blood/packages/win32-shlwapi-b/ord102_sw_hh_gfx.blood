@@ -636,9 +636,11 @@ priv fn fn_sh_convert_graphics_file(
     flags: u32,
 ) -> i32 needs { port_guest_mem.GuestMemSys, ShlwapiBHost } {
     if from_va == 0u64 || to_va == 0u64 { return E_INVALIDARG }
-    let .Some(from_u) = read_wide_z_strict(from_va, 32768u64) else { return E_INVALIDARG }
-    let .Some(to_u) = read_wide_z_strict(to_va, 32768u64) else { return E_INVALIDARG }
-    if from_u.is_empty() || to_u.is_empty() { return E_INVALIDARG }
+    let .Some(from_u) = checked_wide_units(from_va, 32768u64) else { return hr_from_win32(ERR_NOACCESS) }
+    let .Some(to_u) = checked_wide_units(to_va, 32768u64) else { return hr_from_win32(ERR_NOACCESS) }
+    if from_u.is_empty() || to_u.is_empty() || from_u.len() >= 32768u64 || to_u.len() >= 32768u64 {
+        return E_INVALIDARG
+    }
     let from_z = alloc_scratch_w(mut state, from_u.view_of())
     let to_z = alloc_scratch_w(mut state, to_u.view_of())
     let scratch = internal_heap_alloc(mut state, 40u64, true)

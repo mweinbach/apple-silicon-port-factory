@@ -31,6 +31,8 @@ test "shdocvw_core_lease_dispatch_fallback_busy_and_handled" {
         let box = std.sync.Shared.new_mutex(Option<ShdocvwCoreState>.Some(move st))
         let zero = Win64Args.from_host_call(0u64, 0u64, 0u64, 0u64, 0u64)
         let wnd_va = VTABLE_BASE + VT_DESKTOP_WND_PROC.to_u64() * DISPATCH_STRIDE
+        let assoc_va = DISPATCH_BASE + 64u64 * DISPATCH_STRIDE
+        let assoc_dlg_va = VTABLE_BASE + VT_ASSOC_DLG_PROC.to_u64() * DISPATCH_STRIDE
         assert wnd_va == 0xFFFF_4000_7C01_01B0u64
         provide { TestShdocvwLease(box.share()) } {
             assert try_dispatch_unlocked(DISPATCH_BASE, zero) == .Fallback
@@ -39,16 +41,22 @@ test "shdocvw_core_lease_dispatch_fallback_busy_and_handled" {
             assert try_dispatch_unlocked(DISPATCH_BASE + 52u64 * DISPATCH_STRIDE, zero) == .StateUnavailable
             assert try_dispatch_unlocked(DISPATCH_BASE + 53u64 * DISPATCH_STRIDE, zero) == .StateUnavailable
             assert try_dispatch_unlocked(wnd_va, zero) == .StateUnavailable
+            assert try_dispatch_unlocked(assoc_va, zero) == .StateUnavailable
+            assert try_dispatch_unlocked(assoc_dlg_va, zero) == .StateUnavailable
             ShdocvwCoreStateLease.put(move held)
             assert try_dispatch_unlocked(DISPATCH_BASE + 52u64 * DISPATCH_STRIDE, zero) == .Handled(0u64)
             assert try_dispatch_unlocked(DISPATCH_BASE + 53u64 * DISPATCH_STRIDE, zero) == .Handled(0u64)
             assert try_dispatch_unlocked(wnd_va, zero) == .Handled(0u64)
+            assert try_dispatch_unlocked(assoc_va, zero) == .Handled(0u64)
+            assert try_dispatch_unlocked(assoc_dlg_va, zero) == .Handled(0u64)
             let .Some(cur) = ShdocvwCoreStateLease.take() else { assert false; return }
             cur.destroy()
             ShdocvwCoreStateLease.put(move cur)
             assert try_dispatch_unlocked(DISPATCH_BASE + 52u64 * DISPATCH_STRIDE, zero) == .Fallback
             assert try_dispatch_unlocked(DISPATCH_BASE + 53u64 * DISPATCH_STRIDE, zero) == .Fallback
             assert try_dispatch_unlocked(wnd_va, zero) == .Fallback
+            assert try_dispatch_unlocked(assoc_va, zero) == .Fallback
+            assert try_dispatch_unlocked(assoc_dlg_va, zero) == .Fallback
         }
         let rem = std.sync.Shared.with_mutex(box) { mut opt => std.mem.take(mut opt) }
         drop_shd_lease_box(move box)

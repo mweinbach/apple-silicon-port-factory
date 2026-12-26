@@ -513,6 +513,11 @@ pub fn try_dispatch_unlocked(
     va: u64,
     a: Win64Args,
 ) -> ShdocvwExtUnlockedResult needs { port_guest_mem.GuestMemSys, ShdocvwExtHost, ShdocvwExtStateLease } {
+    if export_id_from_va_at(DISPATCH_BASE, DISPATCH_STRIDE, va) is .Some(id) {
+        if id == 34u32 { return shd_reset_web_settings_u(a.rcx, a.rdx) }
+        if id == 37u32 { return shd_safe_open_prompt_u(a.rcx, a.rdx) }
+        return .Fallback
+    }
     if splash_slot_from_va_at(DISPATCH_BASE, DISPATCH_STRIDE, va) is .Some(slot) {
         if slot == 3u32 {
             return shd_splash_show_u(a.rcx, a.rdx, low_u32(a.r8), low_u32(a.r9), a.arg(4u64))
@@ -522,8 +527,16 @@ pub fn try_dispatch_unlocked(
         }
         return .Fallback
     }
-    if internal_cb_slot_from_va_at(DISPATCH_BASE, DISPATCH_STRIDE, va) == .Some(CB_SLOT_SPLASH_WNDPROC) {
-        return shd_splash_wnd_proc_u(a.rcx, a.u32(1u64), a.r8, a.r9)
+    if internal_cb_slot_from_va_at(DISPATCH_BASE, DISPATCH_STRIDE, va) is .Some(cb_slot) {
+        if cb_slot == CB_SLOT_SPLASH_WNDPROC {
+            return shd_splash_wnd_proc_u(a.rcx, a.u32(1u64), a.r8, a.r9)
+        }
+        if cb_slot == CB_SLOT_PACKAGER_DLGPROC {
+            return shd_safe_open_dlg_proc_u(a.rcx, a.u32(1u64), a.r8, a.r9)
+        }
+        if cb_slot == CB_SLOT_RESET_DLGPROC {
+            return shd_reset_dlg_proc_u(a.rcx, a.u32(1u64), a.r8, a.r9)
+        }
     }
     .Fallback
 }

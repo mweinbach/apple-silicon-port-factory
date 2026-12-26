@@ -39,11 +39,19 @@ test "shdocvw_ext_lease_fallback_unavailable_and_handled" {
         let show_va = DISPATCH_BASE + COM_SPLASH_BASE_OFFSET + 3u64 * DISPATCH_STRIDE
         let dismiss_va = DISPATCH_BASE + COM_SPLASH_BASE_OFFSET + 4u64 * DISPATCH_STRIDE
         let wp_va = DISPATCH_BASE + INTERNAL_CB_BASE_OFFSET + CB_SLOT_SPLASH_WNDPROC.to_u64() * DISPATCH_STRIDE
+        let reset_va = DISPATCH_BASE + 34u64 * DISPATCH_STRIDE
+        let pack_va = DISPATCH_BASE + 37u64 * DISPATCH_STRIDE
+        let pack_dlg_va = INTERNAL_CB_BASE + CB_SLOT_PACKAGER_DLGPROC.to_u64() * DISPATCH_STRIDE
+        let reset_dlg_va = INTERNAL_CB_BASE + CB_SLOT_RESET_DLGPROC.to_u64() * DISPATCH_STRIDE
         provide { TestShdocvwExtLease(slot.share()) } {
             assert try_dispatch_unlocked(DISPATCH_BASE, z) is .Fallback
             assert try_dispatch_unlocked(show_va, z) is .StateUnavailable
             assert try_dispatch_unlocked(dismiss_va, z) is .StateUnavailable
             assert try_dispatch_unlocked(wp_va, z) is .StateUnavailable
+            assert try_dispatch_unlocked(reset_va, z) is .StateUnavailable
+            assert try_dispatch_unlocked(pack_va, z) is .Handled(0u64)
+            assert try_dispatch_unlocked(pack_dlg_va, z) is .StateUnavailable
+            assert try_dispatch_unlocked(reset_dlg_va, z) is .StateUnavailable
         }
         let st = ShdocvwExtState.new()
         provide { TestShdocvwExtLease(slot.share()) } {
@@ -51,6 +59,10 @@ test "shdocvw_ext_lease_fallback_unavailable_and_handled" {
             assert try_dispatch_unlocked(show_va, z) is .Handled(_)
             assert try_dispatch_unlocked(dismiss_va, z) is .Handled(_)
             assert try_dispatch_unlocked(wp_va, z) is .Handled(0u64)
+            assert try_dispatch_unlocked(reset_va, z) is .Handled(_)
+            assert try_dispatch_unlocked(pack_va, z) is .Handled(0u64)
+            assert try_dispatch_unlocked(pack_dlg_va, z) is .Handled(0u64)
+            assert try_dispatch_unlocked(reset_dlg_va, z) is .Handled(0u64)
             let .Some(back) = ShdocvwExtStateLease.take() else {
                 assert false
                 return
@@ -60,6 +72,9 @@ test "shdocvw_ext_lease_fallback_unavailable_and_handled" {
             assert try_dispatch_unlocked(show_va, z) is .Fallback
             assert try_dispatch_unlocked(dismiss_va, z) is .Fallback
             assert try_dispatch_unlocked(wp_va, z) is .Fallback
+            assert try_dispatch_unlocked(reset_va, z) is .Fallback
+            assert try_dispatch_unlocked(pack_dlg_va, z) is .Fallback
+            assert try_dispatch_unlocked(reset_dlg_va, z) is .Fallback
         }
         if slot.with({ m => m.with({ mut v => (try v.pop()).ok() }) }) is .Some(rem) {
             rem.destroy()

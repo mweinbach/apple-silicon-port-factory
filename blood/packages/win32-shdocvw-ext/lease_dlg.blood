@@ -1,0 +1,1000 @@
+// SPDX-License-Identifier: LGPL-2.1-or-later
+// Derived from crates/win32-rt/src/misc/shdocvw/{pack439,reset450}.rs and
+// Wine 12.0-rc2 dlls/shdocvw/shdocvw.spec.
+// See THIRD_PARTY_NOTICES.md and LICENSE-LGPL-2.1.
+//
+// Unlocked `ShdocvwExtStateLease` dispatchers for `#229`
+// `SafeOpenPromptForPackager` (export `37`, `CB_SLOT_PACKAGER_DLGPROC`) and
+// `#223` `ResetWebSettings` (export `34`, `CB_SLOT_RESET_DLGPROC`), releasing
+// `SLOT_SHDOCVW_EXT` across modal dialog dispatch and every `ShdocvwExtHost`
+// call so synchronous dialog messages and guest hooks re-enter cleanly.
+namespace win32_shdocvw_ext
+
+// ---------------------------------------------------------------------------
+// `#229` SafeOpenPromptForPackager (`CB_SLOT_PACKAGER_DLGPROC`)
+// ---------------------------------------------------------------------------
+
+priv fn shd_pack_init_ui_u(hdlg: u64, token: u64) -> bool needs {
+    ShdocvwExtHost, ShdocvwExtStateLease
+} {
+    let cancel_btn = ShdocvwExtHost.get_dlg_item(hdlg, IDCANCEL)
+    if cancel_btn != 0u64 { let _ = ShdocvwExtHost.set_focus(cancel_btn) }
+
+    let save_btn = ShdocvwExtHost.get_dlg_item(hdlg, IDC_SAVE)
+    if save_btn != 0u64 {
+        let _ = ShdocvwExtHost.enable_window(save_btn, false)
+        let _ = ShdocvwExtHost.show_window(save_btn, SW_HIDE)
+        if ShdocvwExtHost.get_window_rect(save_btn) is .Some(rc) {
+            let (p0, _) = ShdocvwExtHost.map_window_points_from_screen(
+                hdlg,
+                Point { x: rc.left, y: rc.top },
+                Point { x: rc.right, y: rc.bottom },
+            )
+            let run_btn = ShdocvwExtHost.get_dlg_item(hdlg, IDC_RUN)
+            if run_btn != 0u64 {
+                let _ = ShdocvwExtHost.set_window_pos(run_btn, 0u64, p0.x, p0.y, 0i32, 0i32, SWP_NOSIZE | SWP_NOZORDER)
+            }
+        }
+    }
+
+    let hicon = ShdocvwExtHost.sh_get_file_info_icon("filename", FILE_ATTRIBUTE_NORMAL, SHGFI_ICON | SHGFI_USEFILEATTRIBUTES)
+    if hicon != 0u64 {
+        if ShdocvwExtStateLease.take() is .Some(st) {
+            if find_packager_session_idx(st, token) is .Some(idx) {
+                st.packager_sessions[idx].file_icon = hicon
+            }
+            ShdocvwExtStateLease.put(move st)
+        }
+        let prev = ShdocvwExtHost.send_dlg_item_message_w(hdlg, IDC_FILE_ICON, STM_SETICON, hicon, 0u64)
+        if prev != 0u64 { ShdocvwExtHost.destroy_icon(prev) }
+    }
+
+    let snap: Option<(Vec<u16>, bool, u64, bool, Vec<u16>)> = if ShdocvwExtStateLease.take() is .Some(st) {
+        let r: Option<(Vec<u16>, bool, u64, bool, Vec<u16>)> = match find_packager_session_idx(st, token) {
+            .Some(sidx) => .Some((
+                clone_u16_vec(st.packager_sessions[sidx].exe_units),
+                st.packager_sessions[sidx].is_dangerous,
+                st.packager_sessions[sidx].hmod_xpsp2res,
+                st.packager_sessions[sidx].use_xpsp2res,
+                clone_u16_vec(st.packager_sessions[sidx].base_title_units),
+            ))
+            .None => .None
+        }
+        ShdocvwExtStateLease.put(move st)
+        move r
+    } else {
+        .None
+    }
+    let .Some((exe_units, is_dangerous, hmod, use_xpsp2res, base_title)) = snap else { return false }
+
+    let is_application = false
+    if !exe_units.is_empty() {
+        let off = ShdocvwExtHost.path_find_extension_offset(exe_units.view_of())
+        if off < exe_units.len() && exe_units[off] != 0u16 {
+            let ext: Vec<u16> = []
+            for i in off..exe_units.len() { ext.push(exe_units[i]) }
+            if ShdocvwExtHost.assoc_get_perceived_type(ext.view_of()) is .Ok(pt) && pt == PERCEIVED_TYPE_APPLICATION {
+                is_application = true
+            }
+        }
+    }
+
+    let header_id = IDS_HEADER_OPEN
+    let footer_id = IDS_FOOTER_NONDANGEROUS
+    let warn_icon_id = IDI_INFO_SHIELD
+    let use_title_fmt = false
+    let topic = TOPIC_NON_DANGEROUS
+
+    if is_application {
+        let .Some(run_text) = load_xpsp2res_string(hmod, use_xpsp2res, IDS_BTN_RUN, 0x100u64) else { return false }
+        let run_z = units_to_wide_z(run_text.view_of())
+        if ShdocvwExtHost.set_dlg_item_text_w(hdlg, IDC_RUN, run_z.view_of()) == WIN_FALSE { return false }
+        header_id = IDS_HEADER_RUN
+        footer_id = IDS_FOOTER_APP
+        warn_icon_id = IDI_WARN_SHIELD
+        use_title_fmt = true
+        topic = TOPIC_DANGEROUS
+    } else if is_dangerous {
+        footer_id = IDS_FOOTER_DANGEROUS
+        warn_icon_id = IDI_WARN_SHIELD
+        use_title_fmt = true
+        topic = TOPIC_DANGEROUS
+    }
+    if ShdocvwExtStateLease.take() is .Some(st) {
+        if find_packager_session_idx(st, token) is .Some(idx) {
+            st.packager_sessions[idx].help_topic = topic
+        }
+        ShdocvwExtStateLease.put(move st)
+    }
+
+    let .Some(header_u) = load_xpsp2res_string(hmod, use_xpsp2res, header_id, 0x100u64) else { return false }
+    let header_z = units_to_wide_z(header_u.view_of())
+    if ShdocvwExtHost.set_dlg_item_text_w(hdlg, IDC_HEADER, header_z.view_of()) == WIN_FALSE { return false }
+
+    let .Some(footer_u) = load_xpsp2res_string(hmod, use_xpsp2res, footer_id, 0x100u64) else { return false }
+    let footer_z = units_to_wide_z(footer_u.view_of())
+    if ShdocvwExtHost.set_dlg_item_text_w(hdlg, IDC_FOOTER, footer_z.view_of()) == WIN_FALSE { return false }
+
+    let caption_u = if use_title_fmt {
+        match load_xpsp2res_string(hmod, use_xpsp2res, IDS_TITLE_SECURITY_FMT, 0x100u64) {
+            .Some(fmt_u) => format_single_percent_s(fmt_u.view_of(), base_title.view_of(), TEXT_BUF_CCH)
+            .None => clone_u16_vec(base_title)
+        }
+    } else {
+        clone_u16_vec(base_title)
+    }
+    let caption_z = units_to_wide_z(caption_u.view_of())
+    if ShdocvwExtHost.set_window_text_w(hdlg, caption_z.view_of()) == WIN_FALSE { return false }
+
+    if use_xpsp2res && hmod != 0u64 {
+        let wicon = ShdocvwExtHost.load_icon_w(hmod, warn_icon_id)
+        if wicon != 0u64 {
+            let prev = ShdocvwExtHost.send_dlg_item_message_w(hdlg, IDC_WARN_ICON, STM_SETICON, wicon, 0u64)
+            if prev != 0u64 { ShdocvwExtHost.destroy_icon(prev) }
+        }
+    }
+
+    let header_ctrl = ShdocvwExtHost.get_dlg_item(hdlg, IDC_HEADER)
+    let bold = set_bold_font_on_control(header_ctrl)
+    if bold != 0u64 {
+        if ShdocvwExtStateLease.take() is .Some(st) {
+            if find_packager_session_idx(st, token) is .Some(idx) {
+                st.packager_sessions[idx].bold_font = bold
+            }
+            ShdocvwExtStateLease.put(move st)
+        }
+    }
+    true
+}
+
+priv fn shd_safe_open_dlg_proc_u(
+    hdlg: u64,
+    msg: u32,
+    wp: u64,
+    lp: u64,
+) -> ShdocvwExtUnlockedResult needs {
+    port_guest_mem.GuestMemSys, ShdocvwExtHost, ShdocvwExtStateLease
+} {
+    let tid = ShdocvwExtHost.current_tid()
+    let .Some(st0) = ShdocvwExtStateLease.take() else { return .StateUnavailable }
+    if st0.destroyed {
+        ShdocvwExtStateLease.put(move st0)
+        return .Fallback
+    }
+    let found_tok = 0u64
+    let i = st0.packager_sessions.len()
+    while i > 0u64 {
+        i -= 1u64
+        if msg == WM_INITDIALOG {
+            if st0.packager_sessions[i].tid == tid
+                && st0.packager_sessions[i].token == lp
+                && st0.packager_sessions[i].hwnd == 0u64
+            {
+                found_tok = st0.packager_sessions[i].token
+                break
+            }
+        } else if st0.packager_sessions[i].tid == tid && st0.packager_sessions[i].hwnd == hdlg {
+            found_tok = st0.packager_sessions[i].token
+            break
+        }
+    }
+    ShdocvwExtStateLease.put(move st0)
+    if found_tok == 0u64 { return .Handled(0u64) }
+
+    match msg {
+        WM_INITDIALOG => {
+            if ShdocvwExtStateLease.take() is .Some(st) {
+                if find_packager_session_idx(st, found_tok) is .Some(idx) {
+                    st.packager_sessions[idx].hwnd = hdlg
+                }
+                ShdocvwExtStateLease.put(move st)
+            }
+            let _ = ShdocvwExtHost.set_window_long_ptr_w(hdlg, DWLP_USER, found_tok.cast_signed())
+            ShdocvwExtHost.sh_set_default_dialog_font(hdlg, IDC_NAME)
+            ShdocvwExtHost.sh_set_default_dialog_font(hdlg, IDC_TYPE)
+            ShdocvwExtHost.sh_set_default_dialog_font(hdlg, IDC_FROM)
+            ShdocvwExtHost.sh_set_default_dialog_font(hdlg, IDC_PUBLISHER)
+            ShdocvwExtHost.check_dlg_button(hdlg, IDC_ALWAYS_ASK, BST_CHECKED)
+            let delay = read_activation_delay_ms()
+            let (pflags, cmd_units, has_ext, ext_u, hmod, use_xp): (u32, Vec<u16>, bool, Vec<u16>, u64, bool) =
+                if ShdocvwExtStateLease.take() is .Some(st) {
+                    let r: (u32, Vec<u16>, bool, Vec<u16>, u64, bool) = match find_packager_session_idx(st, found_tok) {
+                        .Some(idx) => {
+                            st.packager_sessions[idx].activate_delay = delay
+                            (
+                                st.packager_sessions[idx].prompt_flags,
+                                clone_u16_vec(st.packager_sessions[idx].cmd_units),
+                                st.packager_sessions[idx].has_ext,
+                                clone_u16_vec(st.packager_sessions[idx].ext_units),
+                                st.packager_sessions[idx].hmod_xpsp2res,
+                                st.packager_sessions[idx].use_xpsp2res,
+                            )
+                        }
+                        .None => (0u32, [], false, [], 0u64, false)
+                    }
+                    ShdocvwExtStateLease.put(move st)
+                    move r
+                } else {
+                    (0u32, [], false, [], 0u64, false)
+                }
+            if pflags != 1u32 {
+                let chk = ShdocvwExtHost.get_dlg_item(hdlg, IDC_ALWAYS_ASK)
+                if chk != 0u64 { hide_resource_and_resize(hdlg, chk, MOVE_AFTER_ALWAYS_ASK) }
+            }
+            if !pack_set_dialog_file_name(hdlg, cmd_units.view_of()) {
+                let _ = ShdocvwExtHost.end_dialog(hdlg, IDCANCEL.to_i64())
+                return .Handled(0u64)
+            }
+            pack_set_dialog_publisher_hidden(hdlg)
+            if !pack_set_dialog_file_type(hdlg, has_ext, ext_u.view_of(), hmod, use_xp) {
+                let _ = ShdocvwExtHost.end_dialog(hdlg, IDCANCEL.to_i64())
+                return .Handled(0u64)
+            }
+            pack_set_dialog_from_hidden(hdlg)
+            if !shd_pack_init_ui_u(hdlg, found_tok) {
+                let _ = ShdocvwExtHost.end_dialog(hdlg, IDCANCEL.to_i64())
+                return .Handled(0u64)
+            }
+            .Handled(0u64)
+        }
+        WM_NCACTIVATE => {
+            let tick = if wp != 0u64 { ShdocvwExtHost.get_tick_count() } else { 0u32 }
+            if ShdocvwExtStateLease.take() is .Some(st) {
+                if find_packager_session_idx(st, found_tok) is .Some(idx) {
+                    st.packager_sessions[idx].activate_tick = tick
+                }
+                ShdocvwExtStateLease.put(move st)
+            }
+            .Handled(0u64)
+        }
+        WM_COMMAND => {
+            let id = (wp & 0xFFFFu64).to_i32()
+            if id == IDCANCEL {
+                let _ = ShdocvwExtHost.end_dialog(hdlg, IDCANCEL.to_i64())
+            } else if id == IDC_RUN || id == IDC_SAVE {
+                let (delay, tick) = if ShdocvwExtStateLease.take() is .Some(st) {
+                    let r = match find_packager_session_idx(st, found_tok) {
+                        .Some(idx) => (st.packager_sessions[idx].activate_delay, st.packager_sessions[idx].activate_tick)
+                        .None => (MIN_ACTIVATE_DELAY_MS, 0u32)
+                    }
+                    ShdocvwExtStateLease.put(move st)
+                    r
+                } else {
+                    (MIN_ACTIVATE_DELAY_MS, 0u32)
+                }
+                if pack_allow_download_command(delay, tick) {
+                    if ShdocvwExtHost.is_dlg_button_checked(hdlg, IDC_ALWAYS_ASK) == 0u32 {
+                        if ShdocvwExtStateLease.take() is .Some(st) {
+                            if find_packager_session_idx(st, found_tok) is .Some(idx) {
+                                st.packager_sessions[idx].prompt_flags = 2u32
+                            }
+                            ShdocvwExtStateLease.put(move st)
+                        }
+                    }
+                    let res = if id == IDC_RUN { IDOK.to_i64() } else { IDC_SAVE_END_RESULT }
+                    let _ = ShdocvwExtHost.end_dialog(hdlg, res)
+                }
+            }
+            .Handled(1u64)
+        }
+        WM_NOTIFY => {
+            if guest_read_bytes(lp, 24u64) is .Some(nmhdr) {
+                let id_from = read_u64_le_vec(nmhdr, 8u64)
+                let code = read_i32_le_vec(nmhdr, 16u64)
+                if (code == NM_CLICK || code == NM_RETURN) && id_from == IDC_FOOTER.to_u64() {
+                    let topic = if ShdocvwExtStateLease.take() is .Some(st) {
+                        let t = match find_packager_session_idx(st, found_tok) {
+                            .Some(idx) => st.packager_sessions[idx].help_topic.clone()
+                            .None => TOPIC_DANGEROUS
+                        }
+                        ShdocvwExtStateLease.put(move st)
+                        t
+                    } else {
+                        TOPIC_DANGEROUS
+                    }
+                    ShdocvwExtHost.sh_html_help_on_demand_w(hdlg, HELP_FILE_DEFAULT, HH_DISPLAY_TOPIC, topic)
+                }
+            }
+            .Handled(1u64)
+        }
+        WM_DESTROY => {
+            ShdocvwExtHost.sh_remove_default_dialog_font(hdlg)
+            let font = 0u64
+            let icon = 0u64
+            if ShdocvwExtStateLease.take() is .Some(st) {
+                if find_packager_session_idx(st, found_tok) is .Some(idx) {
+                    font = st.packager_sessions[idx].bold_font
+                    st.packager_sessions[idx].bold_font = 0u64
+                    icon = st.packager_sessions[idx].file_icon
+                    st.packager_sessions[idx].file_icon = 0u64
+                }
+                ShdocvwExtStateLease.put(move st)
+            }
+            if font != 0u64 { let _ = ShdocvwExtHost.delete_object(font) }
+            if icon != 0u64 { ShdocvwExtHost.destroy_icon(icon) }
+            .Handled(0u64)
+        }
+        WM_NCDESTROY => {
+            if ShdocvwExtStateLease.take() is .Some(st) {
+                if find_packager_session_idx(st, found_tok) is .Some(idx) {
+                    st.packager_sessions[idx].hwnd = 0u64
+                }
+                ShdocvwExtStateLease.put(move st)
+            }
+            .Handled(0u64)
+        }
+        _ => .Handled(0u64)
+    }
+}
+
+priv fn shd_safe_open_prompt_u(hwnd: u64, psz_command_line_va: u64) -> ShdocvwExtUnlockedResult needs {
+    port_guest_mem.GuestMemSys, ShdocvwExtHost, ShdocvwExtStateLease
+} {
+    let tid = ShdocvwExtHost.current_tid()
+    if hwnd != 0u64 {
+        let .Some(w) = ShdocvwExtHost.window_snap(hwnd) else {
+            set_last_error(ERROR_INVALID_WINDOW_HANDLE)
+            return .Handled(i32_to_rax(WIN_FALSE))
+        }
+        if w.tid != tid {
+            set_last_error(ERROR_WINDOW_OF_OTHER_THREAD)
+            return .Handled(i32_to_rax(WIN_FALSE))
+        }
+    }
+    if psz_command_line_va == 0u64 {
+        set_last_error(ERROR_INVALID_PARAMETER)
+        return .Handled(i32_to_rax(WIN_FALSE))
+    }
+    let .Some(cmd_units) = read_wide_bounded(psz_command_line_va, MAX_WIDE_SCAN) else {
+        set_last_error(ERROR_NOACCESS)
+        return .Handled(i32_to_rax(WIN_FALSE))
+    }
+    if cmd_units.is_empty() { return .Handled(i32_to_rax(WIN_FALSE)) }
+
+    if !ShdocvwExtHost.is_interactive_gui() && !ShdocvwExtHost.has_modal_driver() {
+        set_last_error(ERROR_REQUIRES_INTERACTIVE_WINDOWSTATION)
+        return .Handled(i32_to_rax(WIN_FALSE))
+    }
+
+    let raw_exe_len = find_executable_name_len(cmd_units.view_of())
+    let exe_len = if raw_exe_len < MAX_PATH_CCH - 1u64 { raw_exe_len } else { MAX_PATH_CCH - 1u64 }
+    let exe_units: Vec<u16> = Vec.with_capacity(exe_len)
+    for i in 0u64..exe_len { exe_units.push(cmd_units[i]) }
+
+    let has_ext = false
+    let ext_units: Vec<u16> = []
+    let is_dangerous = false
+    if !exe_units.is_empty() {
+        has_ext = true
+        let off = ShdocvwExtHost.path_find_extension_offset(exe_units.view_of())
+        if off < exe_units.len() && exe_units[off] != 0u16 {
+            for i in off..exe_units.len() { ext_units.push(exe_units[i]) }
+            is_dangerous = ShdocvwExtHost.assoc_is_dangerous(ext_units.view_of())
+                || ShdocvwExtHost.assoc_is_dangerous(exe_units.view_of())
+        }
+    }
+
+    let hmod_xpsp2res = try_load_xpsp2res()
+    let use_xpsp2res = hmod_xpsp2res != 0u64
+    if use_xpsp2res {
+        let saved = get_last_error()
+        let has_dlg = ShdocvwExtHost.has_dialog_resource(hmod_xpsp2res, IDD_SAFEOPEN)
+        set_last_error(saved)
+        if !has_dlg {
+            let s2 = get_last_error()
+            ShdocvwExtHost.free_library(hmod_xpsp2res)
+            set_last_error(s2)
+            return .Handled(i32_to_rax(WIN_FALSE))
+        }
+    }
+
+    let base_title_units = load_xpsp2res_string(hmod_xpsp2res, use_xpsp2res, IDS_TITLE_OPEN_FILE, TEXT_BUF_CCH) ?? []
+    let .Some(st) = ShdocvwExtStateLease.take() else {
+        if use_xpsp2res { ShdocvwExtHost.free_library(hmod_xpsp2res) }
+        return .StateUnavailable
+    }
+    if st.destroyed {
+        ShdocvwExtStateLease.put(move st)
+        if use_xpsp2res { ShdocvwExtHost.free_library(hmod_xpsp2res) }
+        return .Fallback
+    }
+    let token = next_seq_id(mut st)
+    st.packager_sessions.push(PackagerDialogSession {
+        token, tid, hwnd: 0u64
+        cmd_units: move cmd_units, exe_units: move exe_units
+        has_ext, ext_units: move ext_units
+        base_title_units: move base_title_units
+        is_dangerous, hmod_xpsp2res, use_xpsp2res
+        prompt_flags: 0u32, activate_tick: 0u32
+        activate_delay: MIN_ACTIVATE_DELAY_MS
+        help_topic: TOPIC_DANGEROUS
+        file_icon: 0u64, bold_font: 0u64
+    })
+    let proc_va = internal_cb_va(st, CB_SLOT_PACKAGER_DLGPROC)
+    ShdocvwExtStateLease.put(move st)
+
+    let dlg_ret = if use_xpsp2res {
+        ShdocvwExtHost.dialog_box_param_w(hmod_xpsp2res, IDD_SAFEOPEN, hwnd, proc_va, token.cast_signed())
+    } else {
+        let tpl = build_safe_open_dialog_template()
+        ShdocvwExtHost.dialog_box_indirect_param_w(tpl.view_of(), hwnd, proc_va, token.cast_signed())
+    }
+
+    let rem_font = 0u64
+    let rem_icon = 0u64
+    if ShdocvwExtStateLease.take() is .Some(st2) {
+        if find_packager_session_idx(st2, token) is .Some(idx) {
+            if (try st2.packager_sessions.remove(idx)) is .Ok(rem) {
+                rem_font = rem.bold_font
+                rem_icon = rem.file_icon
+            }
+        }
+        ShdocvwExtStateLease.put(move st2)
+    }
+    if rem_font != 0u64 { let _ = ShdocvwExtHost.delete_object(rem_font) }
+    if rem_icon != 0u64 { ShdocvwExtHost.destroy_icon(rem_icon) }
+    if use_xpsp2res {
+        let saved = get_last_error()
+        ShdocvwExtHost.free_library(hmod_xpsp2res)
+        set_last_error(saved)
+    }
+    .Handled(i32_to_rax(bool_to_win(dlg_ret == IDOK.to_i64())))
+}
+
+// ---------------------------------------------------------------------------
+// `#223` ResetWebSettings (`CB_SLOT_RESET_DLGPROC`)
+// ---------------------------------------------------------------------------
+
+priv fn shd_reset_clear_tid_u(tid: u32) needs { ShdocvwExtStateLease } {
+    if ShdocvwExtStateLease.take() is .Some(st) {
+        let _ = st.reset_in_dialog.remove(tid)
+        ShdocvwExtStateLease.put(move st)
+    }
+}
+
+priv fn shd_reset_snap_u(token: u64) -> Option<ResetDialogSession> needs { ShdocvwExtStateLease } {
+    let .Some(st) = ShdocvwExtStateLease.take() else { return .None }
+    let out: Option<ResetDialogSession> = match find_reset_session_idx(st, token) {
+        .Some(idx) => .Some(st.reset_sessions[idx])
+        .None => .None
+    }
+    ShdocvwExtStateLease.put(move st)
+    out
+}
+
+priv fn shd_reset_verify_dlg_snap(s: ResetDialogSession, hdlg: u64) -> Option<WindowSnap> needs {
+    ShdocvwExtHost
+} {
+    if hdlg == 0u64 || !s.has_dlg || s.hwnd != hdlg || s.dlg_ref.hwnd != hdlg { return .None }
+    let .Some(live) = ShdocvwExtHost.window_snap(hdlg) else { return .None }
+    if live.identity != s.dlg_ref.identity || live.tid != ShdocvwExtHost.current_tid()
+        || live.destroying || !live.wndproc_is_def_dlg_w
+    {
+        return .None
+    }
+    .Some(move live)
+}
+
+priv fn shd_reset_dlg_visible_u(token: u64, hdlg: u64) -> bool needs {
+    ShdocvwExtHost, ShdocvwExtStateLease
+} {
+    let .Some(s) = shd_reset_snap_u(token) else { return false }
+    match shd_reset_verify_dlg_snap(s, hdlg) {
+        .Some(w) => w.visible
+        .None => false
+    }
+}
+
+priv fn shd_reset_verify_ctrl_snap(
+    s: ResetDialogSession,
+    hdlg: u64,
+    id: i32,
+    is_button: bool,
+    kind: ResetButtonKind,
+    require_native: bool,
+    has_exp: bool,
+    exp: WinIdentityRef,
+) -> Option<u64> needs { ShdocvwExtHost } {
+    if shd_reset_verify_dlg_snap(s, hdlg).is_none() || !has_exp { return .None }
+    let ctrl = ShdocvwExtHost.get_dlg_item(hdlg, id)
+    if ctrl == 0u64 || ctrl != exp.hwnd { return .None }
+    let .Some(live) = ShdocvwExtHost.window_snap(ctrl) else { return .None }
+    let want_cls = if is_button { "Button" } else { "Static" }
+    let proc_ok = if is_button { live.wndproc_is_button } else { live.wndproc_is_static }
+    if live.identity != exp.identity
+        || live.tid != ShdocvwExtHost.current_tid()
+        || !live.is_system_class
+        || !eq_ignore_ascii_case(live.class_name, want_cls)
+        || live.parent != hdlg
+        || live.id != id.to_i64().cast_unsigned()
+        || live.destroying
+        || !proc_ok
+        || !reset_button_style_matches(live.style, kind)
+        || (require_native && !live.native_control)
+    {
+        return .None
+    }
+    .Some(ctrl)
+}
+
+priv fn shd_reset_verify_all_u(token: u64, hdlg: u64) -> bool needs {
+    ShdocvwExtHost, ShdocvwExtStateLease
+} {
+    let .Some(s) = shd_reset_snap_u(token) else { return false }
+    if shd_reset_verify_ctrl_snap(s, hdlg, IDC_RESET_PROMPT_TEXT, false, .NoneKind, false, s.has_prompt, s.prompt_ref).is_none() {
+        return false
+    }
+    if shd_reset_verify_ctrl_snap(s, hdlg, IDC_RESET_HOME_PAGE, true, .CheckBox, s.require_native, s.has_chk, s.chk_ref).is_none() {
+        return false
+    }
+    if shd_reset_verify_ctrl_snap(s, hdlg, IDYES, true, .PushButton, s.require_native, s.has_yes, s.yes_ref).is_none() {
+        return false
+    }
+    shd_reset_verify_ctrl_snap(s, hdlg, IDNO, true, .PushButton, s.require_native, s.has_no, s.no_ref).is_some()
+}
+
+priv fn shd_reset_abort_u(token: u64, hdlg: u64, hr: i32, code: u32) needs {
+    ShdocvwExtHost, ShdocvwExtStateLease
+} {
+    let should_end = false
+    if ShdocvwExtStateLease.take() is .Some(st) {
+        if find_reset_session_idx(st, token) is .Some(idx) {
+            if st.reset_sessions[idx].phase != .Closed {
+                st.reset_sessions[idx].phase = .Closed
+                st.reset_sessions[idx].outcome = .Aborted { hr, code }
+                st.reset_sessions[idx].ended_by_us = false
+                should_end = hdlg != 0u64
+            }
+        }
+        ShdocvwExtStateLease.put(move st)
+    }
+    if should_end { let _ = ShdocvwExtHost.end_dialog(hdlg, -1i64) }
+}
+
+priv fn shd_reset_decline_u(token: u64, hdlg: u64) needs {
+    ShdocvwExtHost, ShdocvwExtStateLease
+} {
+    let should_end = false
+    if ShdocvwExtStateLease.take() is .Some(st) {
+        if find_reset_session_idx(st, token) is .Some(idx) {
+            if st.reset_sessions[idx].phase == .Open {
+                st.reset_sessions[idx].phase = .Closed
+                st.reset_sessions[idx].outcome = .Declined
+                st.reset_sessions[idx].ended_by_us = true
+                should_end = true
+            }
+        }
+        ShdocvwExtStateLease.put(move st)
+    }
+    if should_end { let _ = ShdocvwExtHost.end_dialog(hdlg, 0i64) }
+}
+
+priv fn shd_reset_check_owner_out_u(token: u64) -> Result<(), (i32, u32)> needs {
+    ShdocvwExtHost, ShdocvwExtStateLease
+} {
+    let .Some(s) = shd_reset_snap_u(token) else {
+        return .Err((hresult_from_win32(ERROR_INVALID_DATA), ERROR_INVALID_DATA))
+    }
+    if revalidate_reset_owner(s.owner, s.has_owner, s.owner_ref) is .Err(code) {
+        return .Err((hresult_from_win32(code), code))
+    }
+    if s.output.active && !output_span_still_valid(s.output) {
+        return .Err((E_POINTER, ERROR_NOACCESS))
+    }
+    .Ok(())
+}
+
+priv fn shd_reset_dlg_proc_u(
+    hdlg: u64,
+    msg: u32,
+    wp: u64,
+    lp: u64,
+) -> ShdocvwExtUnlockedResult needs {
+    port_guest_mem.GuestMemSys, ShdocvwExtHost, ShdocvwExtStateLease
+} {
+    let tid = ShdocvwExtHost.current_tid()
+    let .Some(st0) = ShdocvwExtStateLease.take() else { return .StateUnavailable }
+    if st0.destroyed {
+        ShdocvwExtStateLease.put(move st0)
+        return .Fallback
+    }
+    let found_tok = 0u64
+    let i = st0.reset_sessions.len()
+    while i > 0u64 {
+        i -= 1u64
+        if msg == WM_INITDIALOG {
+            if st0.reset_sessions[i].tid == tid
+                && st0.reset_sessions[i].token == lp
+                && st0.reset_sessions[i].hwnd == 0u64
+                && st0.reset_sessions[i].phase == .Init
+            {
+                found_tok = st0.reset_sessions[i].token
+                break
+            }
+        } else if st0.reset_sessions[i].tid == tid && st0.reset_sessions[i].hwnd == hdlg {
+            found_tok = st0.reset_sessions[i].token
+            break
+        }
+    }
+    ShdocvwExtStateLease.put(move st0)
+    if found_tok == 0u64 { return .Handled(0u64) }
+
+    match msg {
+        WM_INITDIALOG => {
+            let dlg_ok: Option<WinIdentityRef> = match ShdocvwExtHost.window_snap(hdlg) {
+                .Some(w) => if w.tid == tid && !w.destroying && w.wndproc_is_def_dlg_w {
+                    .Some(WinIdentityRef { hwnd: w.hwnd, identity: w.identity })
+                } else { .None }
+                .None => .None
+            }
+            let .Some(dref) = dlg_ok else {
+                if ShdocvwExtStateLease.take() is .Some(st) {
+                    if find_reset_session_idx(st, found_tok) is .Some(idx) {
+                        st.reset_sessions[idx].phase = .Closed
+                    }
+                    ShdocvwExtStateLease.put(move st)
+                }
+                return .Handled(0u64)
+            }
+            let req_native = false
+            let owner = 0u64
+            let has_o = false
+            let oref = WinIdentityRef {}
+            if ShdocvwExtStateLease.take() is .Some(st) {
+                if find_reset_session_idx(st, found_tok) is .Some(idx) {
+                    st.reset_sessions[idx].hwnd = hdlg
+                    st.reset_sessions[idx].has_dlg = true
+                    st.reset_sessions[idx].dlg_ref = dref
+                    req_native = st.reset_sessions[idx].require_native
+                    owner = st.reset_sessions[idx].owner
+                    has_o = st.reset_sessions[idx].has_owner
+                    oref = st.reset_sessions[idx].owner_ref
+                }
+                ShdocvwExtStateLease.put(move st)
+            }
+            if revalidate_reset_owner(owner, has_o, oref) is .Err(code) {
+                shd_reset_abort_u(found_tok, hdlg, hresult_from_win32(code), code)
+                return .Handled(0u64)
+            }
+            let pref = match reset_capture_control(hdlg, IDC_RESET_PROMPT_TEXT, false, .NoneKind, false) {
+                .Ok(r) => r
+                .Err(code) => { shd_reset_abort_u(found_tok, hdlg, hresult_from_win32(code), code); return .Handled(0u64) }
+            }
+            let cref = match reset_capture_control(hdlg, IDC_RESET_HOME_PAGE, true, .CheckBox, req_native) {
+                .Ok(r) => r
+                .Err(code) => { shd_reset_abort_u(found_tok, hdlg, hresult_from_win32(code), code); return .Handled(0u64) }
+            }
+            let yref = match reset_capture_control(hdlg, IDYES, true, .PushButton, req_native) {
+                .Ok(r) => r
+                .Err(code) => { shd_reset_abort_u(found_tok, hdlg, hresult_from_win32(code), code); return .Handled(0u64) }
+            }
+            let nref = match reset_capture_control(hdlg, IDNO, true, .PushButton, req_native) {
+                .Ok(r) => r
+                .Err(code) => { shd_reset_abort_u(found_tok, hdlg, hresult_from_win32(code), code); return .Handled(0u64) }
+            }
+            if ShdocvwExtStateLease.take() is .Some(st) {
+                if find_reset_session_idx(st, found_tok) is .Some(idx) {
+                    st.reset_sessions[idx].has_prompt = true
+                    st.reset_sessions[idx].prompt_ref = pref
+                    st.reset_sessions[idx].has_chk = true
+                    st.reset_sessions[idx].chk_ref = cref
+                    st.reset_sessions[idx].has_yes = true
+                    st.reset_sessions[idx].yes_ref = yref
+                    st.reset_sessions[idx].has_no = true
+                    st.reset_sessions[idx].no_ref = nref
+                }
+                ShdocvwExtStateLease.put(move st)
+            }
+            center_window_on_desktop(hdlg)
+            if shd_reset_snap_u(found_tok) is .Some(s1) && s1.phase != .Init { return .Handled(0u64) }
+            ShdocvwExtHost.check_dlg_button(hdlg, IDC_RESET_HOME_PAGE, BST_CHECKED)
+            if shd_reset_snap_u(found_tok) is .Some(s2) && s2.phase != .Init { return .Handled(0u64) }
+            if !shd_reset_verify_all_u(found_tok, hdlg) {
+                shd_reset_abort_u(found_tok, hdlg, hresult_from_win32(ERROR_INVALID_DATA), ERROR_INVALID_DATA)
+                return .Handled(0u64)
+            }
+            if shd_reset_check_owner_out_u(found_tok) is .Err((hr, code)) {
+                shd_reset_abort_u(found_tok, hdlg, hr, code)
+                return .Handled(0u64)
+            }
+            if ShdocvwExtStateLease.take() is .Some(st) {
+                if find_reset_session_idx(st, found_tok) is .Some(idx) {
+                    st.reset_sessions[idx].phase = .Open
+                }
+                ShdocvwExtStateLease.put(move st)
+            }
+            .Handled(1u64)
+        }
+        WM_COMMAND => {
+            let id = (wp & 0xFFFFu64).to_i32()
+            let notify = wp >> 16u64
+            if notify != 0u64 { return .Handled(0u64) }
+            let .Some(s) = shd_reset_snap_u(found_tok) else { return .Handled(0u64) }
+            if s.phase != .Open || !shd_reset_dlg_visible_u(found_tok, hdlg) { return .Handled(0u64) }
+            if id == IDCANCEL {
+                if lp != 0u64 || ShdocvwExtHost.get_dlg_item(hdlg, IDCANCEL) != 0u64 { return .Handled(0u64) }
+                if !shd_reset_verify_all_u(found_tok, hdlg) {
+                    shd_reset_abort_u(found_tok, hdlg, hresult_from_win32(ERROR_INVALID_DATA), ERROR_INVALID_DATA)
+                    return .Handled(1u64)
+                }
+                shd_reset_decline_u(found_tok, hdlg)
+                return .Handled(1u64)
+            }
+            if id == IDNO || id == IDYES {
+                let (has_btn, bref) = if id == IDNO { (s.has_no, s.no_ref) } else { (s.has_yes, s.yes_ref) }
+                let .Some(target) = shd_reset_verify_ctrl_snap(s, hdlg, id, true, .PushButton, s.require_native, has_btn, bref) else {
+                    shd_reset_abort_u(found_tok, hdlg, hresult_from_win32(ERROR_INVALID_DATA), ERROR_INVALID_DATA)
+                    return .Handled(1u64)
+                }
+                if lp != target { return .Handled(0u64) }
+                if !ShdocvwExtHost.is_window_enabled(target) || !ShdocvwExtHost.is_window_visible(target) {
+                    return .Handled(0u64)
+                }
+                if !shd_reset_verify_all_u(found_tok, hdlg) {
+                    shd_reset_abort_u(found_tok, hdlg, hresult_from_win32(ERROR_INVALID_DATA), ERROR_INVALID_DATA)
+                    return .Handled(1u64)
+                }
+                if id == IDNO {
+                    shd_reset_decline_u(found_tok, hdlg)
+                    return .Handled(1u64)
+                }
+                if ShdocvwExtStateLease.take() is .Some(st) {
+                    if find_reset_session_idx(st, found_tok) is .Some(idx) {
+                        st.reset_sessions[idx].phase = .Confirming
+                    }
+                    ShdocvwExtStateLease.put(move st)
+                }
+                if shd_reset_check_owner_out_u(found_tok) is .Err((hr, code)) {
+                    shd_reset_abort_u(found_tok, hdlg, hr, code)
+                    return .Handled(1u64)
+                }
+                let reset_home = ShdocvwExtHost.is_dlg_button_checked(hdlg, IDC_RESET_HOME_PAGE) == BST_CHECKED
+                let still_confirming = match shd_reset_snap_u(found_tok) {
+                    .Some(sc) => sc.phase == .Confirming
+                    .None => false
+                }
+                if !still_confirming || !shd_reset_dlg_visible_u(found_tok, hdlg) || !shd_reset_verify_all_u(found_tok, hdlg) {
+                    shd_reset_abort_u(found_tok, hdlg, hresult_from_win32(ERROR_INVALID_DATA), ERROR_INVALID_DATA)
+                    return .Handled(1u64)
+                }
+                if shd_reset_check_owner_out_u(found_tok) is .Err((hr, code)) {
+                    shd_reset_abort_u(found_tok, hdlg, hr, code)
+                    return .Handled(1u64)
+                }
+                match reset_web_settings_helper(reset_home) {
+                    .Ok(()) => {
+                        let outcome: ResetDlgOutcome = if reset_home { .ResetWithHomePage } else { .ResetWithoutHomePage }
+                        let end_code = if reset_home { 2i64 } else { 1i64 }
+                        if ShdocvwExtStateLease.take() is .Some(st) {
+                            if find_reset_session_idx(st, found_tok) is .Some(idx) {
+                                st.reset_sessions[idx].phase = .Closed
+                                st.reset_sessions[idx].outcome = outcome
+                                st.reset_sessions[idx].ended_by_us = true
+                            }
+                            ShdocvwExtStateLease.put(move st)
+                        }
+                        if !ShdocvwExtHost.assoc_is_ie_default_browser() {
+                            let _ = ShdocvwExtHost.assoc_install_browser_associations()
+                        }
+                        let _ = ShdocvwExtHost.end_dialog(hdlg, end_code)
+                    }
+                    .Err(code) => {
+                        if ShdocvwExtStateLease.take() is .Some(st) {
+                            if find_reset_session_idx(st, found_tok) is .Some(idx) {
+                                st.reset_sessions[idx].phase = .Closed
+                                st.reset_sessions[idx].outcome = .ResetFailed(code)
+                                st.reset_sessions[idx].ended_by_us = true
+                            }
+                            ShdocvwExtStateLease.put(move st)
+                        }
+                        let _ = ShdocvwExtHost.end_dialog(hdlg, -1i64)
+                    }
+                }
+                return .Handled(1u64)
+            }
+            .Handled(0u64)
+        }
+        WM_CLOSE => {
+            if shd_reset_snap_u(found_tok) is .Some(s) && s.phase == .Open
+                && shd_reset_dlg_visible_u(found_tok, hdlg) && shd_reset_verify_all_u(found_tok, hdlg)
+            {
+                shd_reset_decline_u(found_tok, hdlg)
+            }
+            .Handled(1u64)
+        }
+        WM_SHOWWINDOW => {
+            if wp == 0u64 && shd_reset_snap_u(found_tok) is .Some(s) && s.phase != .Closed {
+                shd_reset_abort_u(found_tok, hdlg, hresult_from_win32(ERROR_INVALID_DATA), ERROR_INVALID_DATA)
+            }
+            .Handled(0u64)
+        }
+        WM_WINDOWPOSCHANGING | WM_WINDOWPOSCHANGED => {
+            if lp != 0u64 && shd_reset_snap_u(found_tok) is .Some(s) && s.phase != .Closed
+                && ShdocvwExtHost.is_accessible(lp, WINDOWPOS_SIZE, false)
+            {
+                let flags = rd_u32_raw(lp + WINDOWPOS_FLAGS_OFFSET)
+                if (flags & SWP_HIDEWINDOW) != 0u32 {
+                    shd_reset_abort_u(found_tok, hdlg, hresult_from_win32(ERROR_INVALID_DATA), ERROR_INVALID_DATA)
+                }
+            }
+            .Handled(0u64)
+        }
+        WM_DESTROY => {
+            if ShdocvwExtStateLease.take() is .Some(st) {
+                if find_reset_session_idx(st, found_tok) is .Some(idx) && st.reset_sessions[idx].phase != .Closed {
+                    st.reset_sessions[idx].phase = .Closed
+                }
+                ShdocvwExtStateLease.put(move st)
+            }
+            .Handled(0u64)
+        }
+        WM_NCDESTROY => {
+            if ShdocvwExtStateLease.take() is .Some(st) {
+                if find_reset_session_idx(st, found_tok) is .Some(idx) {
+                    if st.reset_sessions[idx].phase != .Closed { st.reset_sessions[idx].phase = .Closed }
+                    st.reset_sessions[idx].hwnd = 0u64
+                }
+                ShdocvwExtStateLease.put(move st)
+            }
+            .Handled(0u64)
+        }
+        _ => .Handled(0u64)
+    }
+}
+
+priv fn shd_reset_web_settings_u(owner: u64, changed_va: u64) -> ShdocvwExtUnlockedResult needs {
+    port_guest_mem.GuestMemSys, ShdocvwExtHost, ShdocvwExtStateLease
+} {
+    let tid = ShdocvwExtHost.current_tid()
+    let .Some(st0) = ShdocvwExtStateLease.take() else { return .StateUnavailable }
+    if st0.destroyed {
+        ShdocvwExtStateLease.put(move st0)
+        return .Fallback
+    }
+    if st0.reset_in_dialog.get_cloned(tid) ?? false {
+        ShdocvwExtStateLease.put(move st0)
+        set_last_error(ERROR_BUSY)
+        return .Handled(i32_to_rax(hresult_from_win32(ERROR_BUSY)))
+    }
+    st0.reset_in_dialog.insert(tid, true)
+    ShdocvwExtStateLease.put(move st0)
+    defer shd_reset_clear_tid_u(tid)
+
+    let output = if changed_va == 0u64 {
+        OutputSpan {}
+    } else {
+        match output_span_capture(changed_va, 4u64) {
+            .Some(o) => o
+            .None => {
+                set_last_error(ERROR_NOACCESS)
+                return .Handled(i32_to_rax(E_POINTER))
+            }
+        }
+    }
+
+    let (has_owner, owner_ref) = match validate_reset_owner(owner) {
+        .Ok(r) => r
+        .Err(code) => {
+            set_last_error(code)
+            return .Handled(i32_to_rax(hresult_from_win32(code)))
+        }
+    }
+
+    if output.active {
+        if !output_span_still_valid(output) {
+            set_last_error(ERROR_NOACCESS)
+            return .Handled(i32_to_rax(E_POINTER))
+        }
+        wr_u32_raw(changed_va, 0u32)
+    }
+
+    let interactive = ShdocvwExtHost.is_interactive_gui()
+    if !interactive && !ShdocvwExtHost.has_modal_driver() {
+        set_last_error(ERROR_REQUIRES_INTERACTIVE_WINDOWSTATION)
+        return .Handled(i32_to_rax(hresult_from_win32(ERROR_REQUIRES_INTERACTIVE_WINDOWSTATION)))
+    }
+
+    let title = load_shdoclc_string(IDS_RESET_TITLE, "Reset Web Settings")
+    let .Some(st1) = ShdocvwExtStateLease.take() else { return .StateUnavailable }
+    let token = next_seq_id(mut st1)
+    st1.reset_sessions.push(ResetDialogSession {
+        token, tid, hwnd: 0u64
+        has_dlg: false, dlg_ref: WinIdentityRef {}
+        has_prompt: false, prompt_ref: WinIdentityRef {}
+        has_chk: false, chk_ref: WinIdentityRef {}
+        has_yes: false, yes_ref: WinIdentityRef {}
+        has_no: false, no_ref: WinIdentityRef {}
+        require_native: interactive, phase: .Init
+        ended_by_us: false, owner, has_owner, owner_ref
+        output, outcome: .Pending
+    })
+    let proc_va = internal_cb_va(st1, CB_SLOT_RESET_DLGPROC)
+    ShdocvwExtStateLease.put(move st1)
+
+    let tpl = build_reset_web_settings_template(title)
+    let dlg_ret = ShdocvwExtHost.dialog_box_indirect_param_w(tpl.view_of(), owner, proc_va, token.cast_signed())
+
+    let outcome: ResetDlgOutcome = .Pending
+    let ended_by_us = false
+    if ShdocvwExtStateLease.take() is .Some(st2) {
+        if find_reset_session_idx(st2, token) is .Some(idx) {
+            if (try st2.reset_sessions.remove(idx)) is .Ok(rem) {
+                outcome = rem.outcome
+                ended_by_us = rem.ended_by_us
+            }
+        }
+        ShdocvwExtStateLease.put(move st2)
+    }
+
+    let final_hr = if dlg_ret == 0i64 && ended_by_us && outcome == .Declined {
+        S_FALSE
+    } else if ended_by_us
+        && ((dlg_ret == 2i64 && outcome == .ResetWithHomePage)
+            || (dlg_ret == 1i64 && outcome == .ResetWithoutHomePage))
+    {
+        match revalidate_reset_owner(owner, has_owner, owner_ref) {
+            .Err(code) => { set_last_error(code); hresult_from_win32(code) }
+            .Ok(()) => {
+                if dlg_ret == 2i64 && output.active {
+                    if !output_span_still_valid(output) {
+                        set_last_error(ERROR_NOACCESS)
+                        return .Handled(i32_to_rax(E_POINTER))
+                    }
+                    wr_u32_raw(changed_va, 1u32)
+                }
+                if !ShdocvwExtHost.is_interactive_gui() && !ShdocvwExtHost.has_modal_driver() {
+                    set_last_error(ERROR_REQUIRES_INTERACTIVE_WINDOWSTATION)
+                    hresult_from_win32(ERROR_REQUIRES_INTERACTIVE_WINDOWSTATION)
+                } else {
+                    let body = load_shdoclc_string(
+                        IDS_RESET_SUCCESS,
+                        "Internet Explorer has finished resetting your Web settings.",
+                    )
+                    let confirm = ShdocvwExtHost.present_modal_dialog(owner, title, body, MB_OK | MB_ICONINFORMATION)
+                    if confirm != IDOK {
+                        let code = get_last_error()
+                        if code != 0u32 { hresult_from_win32(code) } else { E_FAIL }
+                    } else { S_OK }
+                }
+            }
+        }
+    } else if ended_by_us && outcome is .ResetFailed(code) {
+        match revalidate_reset_owner(owner, has_owner, owner_ref) {
+            .Err(oerr) => { set_last_error(oerr); hresult_from_win32(oerr) }
+            .Ok(()) => {
+                if !ShdocvwExtHost.is_interactive_gui() && !ShdocvwExtHost.has_modal_driver() {
+                    set_last_error(ERROR_REQUIRES_INTERACTIVE_WINDOWSTATION)
+                    hresult_from_win32(ERROR_REQUIRES_INTERACTIVE_WINDOWSTATION)
+                } else {
+                    let body = load_shdoclc_string(
+                        IDS_RESET_FAILURE,
+                        "Internet Explorer could not reset your Web settings.",
+                    )
+                    let confirm = ShdocvwExtHost.present_modal_dialog(owner, title, body, MB_OK | MB_ICONEXCLAMATION)
+                    if confirm != IDOK {
+                        let ec = get_last_error()
+                        if ec != 0u32 { return .Handled(i32_to_rax(hresult_from_win32(ec))) }
+                    }
+                    set_last_error(code)
+                    E_FAIL
+                }
+            }
+        }
+    } else if outcome is .Aborted { hr, code } {
+        if hr == E_POINTER {
+            set_last_error(code)
+            hr
+        } else {
+            match revalidate_reset_owner(owner, has_owner, owner_ref) {
+                .Err(oerr) => { set_last_error(oerr); hresult_from_win32(oerr) }
+                .Ok(()) => { set_last_error(code); hr }
+            }
+        }
+    } else {
+        match revalidate_reset_owner(owner, has_owner, owner_ref) {
+            .Err(code) => { set_last_error(code); hresult_from_win32(code) }
+            .Ok(()) => { set_last_error(ERROR_INVALID_DATA); hresult_from_win32(ERROR_INVALID_DATA) }
+        }
+    }
+    .Handled(i32_to_rax(final_hr))
+}

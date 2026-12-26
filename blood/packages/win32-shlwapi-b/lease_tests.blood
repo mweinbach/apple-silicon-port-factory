@@ -28,14 +28,28 @@ test "shlwapi_b_lease_dispatch_fallback_busy_and_put" {
         let st = ShlwapiBState.new()
         let box = std.sync.Shared.new_mutex(Option<ShlwapiBState>.Some(move st))
         let etw_va = DISPATCH_BASE + 111u64 * DISPATCH_STRIDE
+        let work_va = DISPATCH_BASE + 115u64 * DISPATCH_STRIDE
+        let dlg_va = DISPATCH_BASE + 126u64 * DISPATCH_STRIDE
+        let check_a_va = DISPATCH_BASE + 138u64 * DISPATCH_STRIDE
+        let check_w_va = DISPATCH_BASE + 139u64 * DISPATCH_STRIDE
+        let modal_va = VTABLE_BASE + VT_MODAL_DLG_PROC.to_u64() * DISPATCH_STRIDE
+        let tramp_va = VTABLE_BASE + VT_WORK_MODULE_TRAMPOLINE.to_u64() * DISPATCH_STRIDE
         let other_va = DISPATCH_BASE
         let zero = Win64Args.from_host_call(0u64, 0u64, 0u64, 0u64, 0u64)
         provide { TestShlwapiLease(box.share()) } {
             assert try_dispatch_unlocked(other_va, zero) is .Fallback
             let .Some(held) = ShlwapiBStateLease.take() else { assert false; return }
             assert try_dispatch_unlocked(etw_va, zero) is .StateUnavailable
+            assert try_dispatch_unlocked(tramp_va, zero) is .StateUnavailable
+            assert try_dispatch_unlocked(work_va, zero) is .Handled(0u64)
+            assert try_dispatch_unlocked(dlg_va, zero) is .Handled(_)
+            assert try_dispatch_unlocked(check_a_va, zero) is .Handled(_)
+            assert try_dispatch_unlocked(check_w_va, zero) is .Handled(_)
+            assert try_dispatch_unlocked(modal_va, zero) is .Handled(0u64)
             ShlwapiBStateLease.put(move held)
             assert try_dispatch_unlocked(etw_va, zero) is .Handled(_)
+            assert try_dispatch_unlocked(tramp_va, zero) is .Handled(0u64)
+            assert try_dispatch_unlocked(work_va, zero) is .Handled(0u64)
         }
         let rem = std.sync.Shared.with_mutex(box) { mut opt => std.mem.take(mut opt) }
         drop_lease_box(move box)

@@ -90,8 +90,8 @@ priv layer WaveShcoreExtHost: win32_shcore_ext.ShcoreExtHost needs {
         if st != 0u32 { fail .Code(st) }
         hk
     }
-    fn reg_create_key_w(hkey: u64, subkey: Option<str>, access: u32, _inherit_volatile: bool) -> u64 fails { win32_shcore_ext.Win32Error } {
-        let (st, hk) = wb_reg_create_w(hkey, subkey ?? "", access, 0u32)
+    fn reg_create_key_w(hkey: u64, subkey: Option<str>, access: u32, inherit_volatile: bool) -> u64 fails { win32_shcore_ext.Win32Error } {
+        let (st, hk) = wb_reg_create_inheriting_w(hkey, subkey ?? "", access, inherit_volatile)
         if st != 0u32 { fail .Code(st) }
         hk
     }
@@ -360,6 +360,21 @@ priv layer WaveShcoreExtHost: win32_shcore_ext.ShcoreExtHost needs {
     }
     fn guest_monitors() -> Vec<win32_shcore_ext.MonitorInfo> { wbc_guest_monitors() }
     fn query_primary_dpi_scale_rel() -> win32_shcore_ext.DpiScaleRel fails { win32_shcore_ext.Win32Error } {
+        let saved = wb_last_err()
+        if wb_scratch_alloc(12u64) is .Some(sc) {
+            // Match `user32` `SPI_GETLOGICALDPIOVERRIDESTAT` (`0x00A7`) and CCD bounds when available.
+            let ok = wb_exp4("user32.dll", "SystemParametersInfoW", 0x00A7u64, 12u64, sc.va, 0u64, 0u64) != 0u64
+            let min_rel = port_guest_mem.GuestMemSys.rd_u32(sc.va).cast_signed()
+            let cur_rel = port_guest_mem.GuestMemSys.rd_u32(sc.va + 4u64).cast_signed()
+            let max_rel = port_guest_mem.GuestMemSys.rd_u32(sc.va + 8u64).cast_signed()
+            wb_scratch_free(sc)
+            wb_set_last_err(saved)
+            if ok {
+                return win32_shcore_ext.DpiScaleRel { min_rel, cur_rel, max_rel }
+            }
+        } else {
+            wb_set_last_err(saved)
+        }
         wb3a_query_primary_dpi_scale_rel()?
     }
     fn apply_dpi_override(step: i32, all_monitors: bool) -> u32 { wb3a_apply_dpi_override(step, all_monitors) }

@@ -26,6 +26,10 @@ priv const WB_SHK_SHELL32_CPL_PIN: u64 = 0x1B15u64
 priv const WB_SHK_SHELL32_DRAG_TOKEN: u64 = 0x1B16u64
 /// Shared-handle kind for `shdocvw-ext` registered window-class metadata cache.
 priv const WB_SHK_SHELL_CLASS_CACHE: u64 = 0x1B17u64
+/// Shared-handle kind for fallback alloc-watch entries on stack/untracked spans.
+priv const WB_SHK_ALLOC_WATCH_FB: u64 = 0x1B18u64
+/// High-bit tag distinguishing fallback alloc-watch tokens from `wb3a_capture_alloc_watch`.
+priv const WB_ALLOC_WATCH_FB_BIT: u64 = 0x8000_0000_0000_0000u64
 
 priv const WB_ERR_SHARING_VIOLATION: u32 = 32u32
 priv const WB_ERR_BAD_EXE_FORMAT: u32 = 193u32
@@ -238,13 +242,26 @@ priv fn wb_apphelp_verify_open_exe(
     port_guest_mem.GuestMemSys,
     port_wave_abi.WaveHostSys,
 } {
-    if caller_handle != 0u64 && caller_handle != WB_INVALID_HANDLE_VALUE {
-        if wb_ex_is_regular_disk(caller_handle) {
-            return .Some(win32_apphelp_ext.HostVerifiedHandle { handle: caller_handle, owned: false })
-        }
-        return .None
-    }
+    let saved = wb_last_err()
+    defer wb_set_last_err(saved)
     if canonical_win.is_empty() { return .None }
+    if caller_handle != 0u64 && caller_handle != WB_INVALID_HANDLE_VALUE {
+        if wb_ex_file_type(caller_handle) != 1u32 { return .None }
+        let .Some(cst) = wb_ex_by_handle_stat(caller_handle) else { return .None }
+        if (cst.attrs & 0x10u32) != 0u32 { return .None }
+        // Attribute-only probe (`FILE_READ_ATTRIBUTES` `0x80`) does not conflict with
+        // exclusive caller handles (`dwShareMode == 0`) while confirming `(dev, ino)` identity.
+        let (_, ph) = wb_create_file_w(canonical_win, 0x0000_0080u32, 7u32, 3u32, 0x0000_0080u32)
+        if ph == WB_INVALID_HANDLE_VALUE { return .None }
+        let ptype = wb_ex_file_type(ph)
+        let pst_opt: Option<WbHandleStat> = if ptype == 1u32 { wb_ex_by_handle_stat(ph) } else { .None }
+        wb_close_handle_keep_err(ph)
+        let .Some(pst) = pst_opt else { return .None }
+        if (pst.attrs & 0x10u32) != 0u32 || pst.dev != cst.dev || pst.ino != cst.ino {
+            return .None
+        }
+        return .Some(win32_apphelp_ext.HostVerifiedHandle { handle: caller_handle, owned: false })
+    }
     let (_, h) = wb_create_file_w(canonical_win, 0x8000_0000u32, 7u32, 3u32, 0x80u32)
     if h == WB_INVALID_HANDLE_VALUE { return .None }
     if wb_ex_is_regular_disk(h) {

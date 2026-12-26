@@ -62,8 +62,8 @@ priv layer WaveShlwapiAHost: win32_shlwapi_a.ShlwapiAHost needs {
         if st != 0u32 { fail .Code(st) }
         hk
     }
-    fn reg_create_key_w(hkey: u64, subkey: str, access: u32, _inherit_volatile: bool) -> u64 fails { win32_shlwapi_a.RegError } {
-        let (st, hk) = wb_reg_create_w(hkey, subkey, access, 0u32)
+    fn reg_create_key_w(hkey: u64, subkey: str, access: u32, inherit_volatile: bool) -> u64 fails { win32_shlwapi_a.RegError } {
+        let (st, hk) = wb_reg_create_inheriting_w(hkey, subkey, access, inherit_volatile)
         if st != 0u32 { fail .Code(st) }
         hk
     }
@@ -538,7 +538,11 @@ priv layer WaveShlwapiBHost: win32_shlwapi_b.ShlwapiBHost needs {
                 let st = wb_u32(wb_fwd2(port_wave_abi.WAVE_OP_USER32_WINDOW_QUERY, 4u64, a0, 0xFFFF_FFF0u64, 0u64))
                 wb_bool_u64((st & 0x0800u32) == 0u32)
             }
-            .HasModalDriver | .IsNativeControl | .MarkMsgbox | .SameIconData => 0u64
+            .GetDlgItem => wb4c_get_dlg_item(a0, wb_i32(a1))
+            .DialogBoxParamW => wb_dlg_param_w(a0, a1, a2, a3, a4).cast_unsigned()
+            .HasModalDriver => wb_bool_u64(wb3a_has_modal_driver())
+            .IsNativeControl => wb_bool_u64(wb3a_is_native_control(a0))
+            .MarkMsgbox | .SameIconData => 0u64
             _ => {
                 let fb: u64 = match op {
                     .GetMenuItemCount | .GetMenuDefaultItem | .EnableMenuItem | .CheckMenuItem
@@ -775,8 +779,8 @@ priv layer WaveShlwapiBHost: win32_shlwapi_b.ShlwapiBHost needs {
             }
             .ReleaseSemaphoreOne => wb_fwd3(port_wave_abi.WAVE_OP_SEMAPHORE_OP, 4u64, a0, 1u64, a1, 0u64)
             .HasDialogResource => wb_bool_u64(wb_fwd3(port_wave_abi.WAVE_OP_LOADER_RESOURCE_OP, 2u64, a0, a1, 5u64, 0u64) != 0u64)
-            .SemGetValue => 0x8000_0000_0000_0000u64
-            .SemTryTake => 0xFFFF_FFFF_FFFF_FFFFu64
+            .SemGetValue => wb_sem_get_value(a0)
+            .SemTryTake => wb_sem_try_take(a0)
             .MappingSize => wb3a_mapping_size(a0)
             .IsProtectedFromClose => wb3a_is_protected_from_close(a0)
             .MarkShellSharedMapping => wb3a_mark_shell_shared_mapping(a0)
@@ -822,11 +826,7 @@ priv layer WaveShlwapiBHost: win32_shlwapi_b.ShlwapiBHost needs {
     fn lookup_export_exists(dll: str, name: str) -> bool { wb_resolve(dll, name).is_some() }
 
     fn load_mui_string(dll: str, mui: str, id: u32) -> Option<Vec<u16>> {
-        let h = if !mui.is_empty() { wb_load_library_ex_w(mui, 0x02u32) } else { 0u64 }
-        let h2 = if h != 0u64 { h } else { wb_load_library_ex_w(dll, 0x02u32) }
-        if h2 == 0u64 { return .None }
-        defer { let _ = wb_free_library(h2) }
-        wb_load_string_w(h2, id, 4096u64)
+        wb_load_mui_string(dll, mui, id, 4096u64)
     }
 
     fn qpc() -> Option<(i64, i64)> { wb_qpc() }

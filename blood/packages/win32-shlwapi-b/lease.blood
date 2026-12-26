@@ -123,6 +123,320 @@ priv fn event_trace_handler_unlocked(
     .Handled(0u64)
 }
 
+priv fn shlb_alloc_w_u(units: [u16]) -> u64 needs {
+    port_guest_mem.GuestMemSys, ShlwapiBStateLease
+} {
+    let .Some(st) = ShlwapiBStateLease.take() else { return 0u64 }
+    let va = alloc_scratch_w(mut st, units)
+    ShlwapiBStateLease.put(move st)
+    va
+}
+
+priv fn shlb_alloc_w_str_u(s: str) -> u64 needs {
+    port_guest_mem.GuestMemSys, ShlwapiBStateLease
+} {
+    let .Some(st) = ShlwapiBStateLease.take() else { return 0u64 }
+    let va = alloc_scratch_w_str(mut st, s)
+    ShlwapiBStateLease.put(move st)
+    va
+}
+
+priv fn shlb_queue_user_work_item_u(
+    callback: u64,
+    context: u64,
+    priority: i32,
+    tag: u64,
+    id_va: u64,
+    module_va: u64,
+    flags: u32,
+) -> ShlwapiBUnlockedResult needs {
+    port_guest_mem.GuestMemSys, ShlwapiBHost, ShlwapiBStateLease
+} {
+    if callback == 0u64 || tag != 0u64 || id_va != 0u64 {
+        set_last_error(ERR_INVALID_PARAMETER)
+        return .Handled(ret_i32(WIN_FALSE))
+    }
+    if priority != 0i32 {
+        set_last_error(ERR_NOT_SUPPORTED)
+        return .Handled(ret_i32(WIN_FALSE))
+    }
+    let .Some(wf) = map_pool_flags(flags) else { return .Handled(ret_i32(WIN_FALSE)) }
+    if module_va == 0u64 {
+        let r = to_i32(ShlwapiBHost.call_pool(.QueueUserWorkItem, callback, context, wf.to_u64(), 0u64, 0u64, 0u64))
+        return .Handled(ret_i32(r))
+    }
+    if !ShlwapiBHost.is_valid_callback(callback) {
+        set_last_error(ERR_INVALID_PARAMETER)
+        return .Handled(ret_i32(WIN_FALSE))
+    }
+    if ShlwapiBHost.call_kernel(.HasLoader, 0u64, 0u64, 0u64, 0u64, 0u64, 0u64) == 0u64 {
+        set_last_error(ERR_MOD_NOT_FOUND)
+        return .Handled(ret_i32(WIN_FALSE))
+    }
+    let .Some(mod_bytes) = checked_ansi_bytes(module_va, 32768u64) else {
+        set_last_error(ERR_NOACCESS)
+        return .Handled(ret_i32(WIN_FALSE))
+    }
+    if mod_bytes.is_empty() || mod_bytes.len() >= 32768u64 {
+        set_last_error(ERR_MOD_NOT_FOUND)
+        return .Handled(ret_i32(WIN_FALSE))
+    }
+    set_last_error(ERR_SUCCESS)
+    let hmod = ShlwapiBHost.call_kernel(.LoadLibraryA, module_va, 0u64, 0u64, 0u64, 0u64, 0u64)
+    if hmod == 0u64 {
+        if get_last_error() == ERR_SUCCESS { set_last_error(ERR_MOD_NOT_FOUND) }
+        return .Handled(ret_i32(WIN_FALSE))
+    }
+    let .Some(st) = ShlwapiBStateLease.take() else {
+        let _ = ShlwapiBHost.call_kernel(.FreeLibrary, hmod, 0u64, 0u64, 0u64, 0u64, 0u64)
+        return .StateUnavailable
+    }
+    if st.destroyed {
+        ShlwapiBStateLease.put(move st)
+        let _ = ShlwapiBHost.call_kernel(.FreeLibrary, hmod, 0u64, 0u64, 0u64, 0u64, 0u64)
+        return .Fallback
+    }
+    let tok = st.next_work_module_token
+    st.next_work_module_token = if tok == std.u64.MAX { 1u64 } else { tok + 1u64 }
+    st.work_module_jobs.insert(tok, (callback, context, hmod))
+    let tramp = vtable_token(st, VT_WORK_MODULE_TRAMPOLINE)
+    ShlwapiBStateLease.put(move st)
+
+    let ok = ShlwapiBHost.call_pool(.QueueUserWorkItem, tramp, tok, wf.to_u64(), 0u64, 0u64, 0u64)
+    if to_i32(ok) == WIN_FALSE {
+        let saved = get_last_error()
+        if ShlwapiBStateLease.take() is .Some(st2) {
+            let _ = st2.work_module_jobs.remove(tok)
+            ShlwapiBStateLease.put(move st2)
+        }
+        let _ = ShlwapiBHost.call_kernel(.FreeLibrary, hmod, 0u64, 0u64, 0u64, 0u64, 0u64)
+        set_last_error(saved)
+        return .Handled(ret_i32(WIN_FALSE))
+    }
+    .Handled(ret_i32(WIN_TRUE))
+}
+
+priv fn shlb_work_module_trampoline_u(tok: u64) -> ShlwapiBUnlockedResult needs {
+    port_guest_mem.GuestMemSys, ShlwapiBHost, ShlwapiBStateLease
+} {
+    let .Some(st) = ShlwapiBStateLease.take() else { return .StateUnavailable }
+    let job_opt = st.work_module_jobs.remove(tok)
+    ShlwapiBStateLease.put(move st)
+    let .Some((cb, ctx, hmod)) = job_opt else { return .Handled(0u64) }
+    let ret = ShlwapiBHost.call_guest(cb, ctx, 0u64, 0u64, 0u64, 0u64, 0u64, 0u64, 0u64, 0u64) ?? 0u64
+    let saved = get_last_error()
+    let _ = ShlwapiBHost.call_kernel(.FreeLibrary, hmod, 0u64, 0u64, 0u64, 0u64, 0u64)
+    set_last_error(saved)
+    .Handled(ret & 0xFFFF_FFFFu64)
+}
+
+priv fn mb_is_suppressed_u(id_z: [u16]) -> bool needs {
+    port_guest_mem.GuestMemSys, ShlwapiBHost, ShlwapiBStateLease
+} {
+    let leg_va = shlb_alloc_w_str_u(LEGACY_SUPPRESS_KEY)
+    let mod_va = shlb_alloc_w_str_u(SUPPRESS_KEY)
+    let id_va = shlb_alloc_w_u(id_z)
+    let fallback = ShlwapiBHost.call_reg(.SHRegGetBoolUSValueW, leg_va, id_va, 0u64, 1u64, 0u64, 0u64)
+    let cur = ShlwapiBHost.call_reg(.SHRegGetBoolUSValueW, mod_va, id_va, 0u64, fallback, 0u64, 0u64)
+    shlb_free_unlocked(leg_va)
+    shlb_free_unlocked(mod_va)
+    shlb_free_unlocked(id_va)
+    to_i32(cur) == WIN_FALSE
+}
+
+priv fn mb_set_suppressed_u(id_z: [u16]) needs {
+    port_guest_mem.GuestMemSys, ShlwapiBHost, ShlwapiBStateLease
+} {
+    let mod_va = shlb_alloc_w_str_u(SUPPRESS_KEY)
+    let id_va = shlb_alloc_w_u(id_z)
+    let zero_va = shlb_alloc_unlocked(4u64, true)
+    if mod_va != 0u64 && id_va != 0u64 && zero_va != 0u64 {
+        let _ = ShlwapiBHost.call_reg(.SHSetValueW, HKEY_CURRENT_USER, mod_va, id_va, REG_DWORD.to_u64(), zero_va, 4u64)
+    }
+    shlb_free_unlocked(mod_va)
+    shlb_free_unlocked(id_va)
+    shlb_free_unlocked(zero_va)
+}
+
+priv fn shlb_modal_dlg_proc_u(hwnd: u64, msg: u32, wp: u64, lp: u64) -> ShlwapiBUnlockedResult needs {
+    port_guest_mem.GuestMemSys, ShlwapiBHost, ShlwapiBStateLease
+} {
+    if hwnd == 0u64 || ShlwapiBHost.call_user(.CanInvokeGuestHooks, 0u64, 0u64, 0u64, 0u64, 0u64, 0u64) == 0u64 {
+        return .Handled(0u64)
+    }
+    let .Some(st) = ShlwapiBStateLease.take() else { return .StateUnavailable }
+    let snap: Option<(bool, u64, u64, Vec<u16>)> = match modal_find_idx(st, hwnd, msg, lp) {
+        .Some(idx) => {
+            if msg == WM_INITDIALOG {
+                st.modals[idx].hwnd = hwnd
+            } else if msg == WM_NCDESTROY {
+                st.modals[idx].hwnd = 0u64
+            }
+            .Some((
+                st.modals[idx].is_check,
+                st.modals[idx].callback,
+                st.modals[idx].init,
+                clone_units(st.modals[idx].check_name_z.view_of()),
+            ))
+        }
+        .None => .None
+    }
+    ShlwapiBStateLease.put(move st)
+    let .Some((is_check, cb, init, check_name)) = snap else { return .Handled(0u64) }
+    if !is_check {
+        let lp_eff = if msg == WM_INITDIALOG { init } else { lp }
+        if cb != 0u64 && ShlwapiBHost.has_guest_dispatcher() && ShlwapiBHost.is_validated_wndproc(cb) {
+            let r = ShlwapiBHost.call_guest(cb, init, hwnd, msg.to_u64(), wp, lp_eff, 0u64, 0u64, 0u64, 0u64) ?? 0u64
+            if r != 0u64 { return .Handled(r) }
+        }
+        if msg == WM_INITDIALOG { return .Handled(1u64) }
+        if msg == WM_COMMAND && (wp & 0xFFFFu64) != 9u64 {
+            let id = wp & 0xFFFFu64
+            let btn = ShlwapiBHost.call_user(.GetDlgItem, hwnd, id, 0u64, 0u64, 0u64, 0u64)
+            if btn != 0u64 {
+                let code = ShlwapiBHost.call_user(.SendMessageA, btn, 0x87u64, 0u64, 0u64, 0u64, 0u64)
+                if (code & 0x30u64) != 0u64 {
+                    let _ = ShlwapiBHost.call_user(.EndDialog, hwnd, id, 0u64, 0u64, 0u64, 0u64)
+                    return .Handled(1u64)
+                }
+            }
+        }
+        return .Handled(0u64)
+    }
+    if msg == WM_INITDIALOG {
+        return .Handled(if cb == 0u64 { 1u64 } else { ShlwapiBHost.dispatch_wndproc(cb, hwnd, msg, wp, init) })
+    }
+    if msg == WM_COMMAND {
+        let low = (wp & 0xFFFFu64).to_u16()
+        let norm_id: u64 = if low == 1u16 || low == 6u16 {
+            1u64
+        } else if low == 2u16 || low == 7u16 {
+            2u64
+        } else {
+            return .Handled(if cb == 0u64 { 0u64 } else { ShlwapiBHost.dispatch_wndproc(cb, hwnd, msg, wp, lp) })
+        }
+        let normalized = (wp & 0xFFFF_0000u64) | norm_id
+        if ShlwapiBHost.call_user(.IsDlgButtonChecked, hwnd, IDC_ERR_DONT_SHOW.to_u64(), 0u64, 0u64, 0u64, 0u64) != 0u64 {
+            mb_set_suppressed_u(check_name.view_of())
+        }
+        let handled = if cb == 0u64 { 0u64 } else { ShlwapiBHost.dispatch_wndproc(cb, hwnd, msg, normalized, lp) }
+        if handled == 0u64 {
+            let _ = ShlwapiBHost.call_user(.EndDialog, hwnd, normalized, 0u64, 0u64, 0u64, 0u64)
+        }
+        return .Handled(1u64)
+    }
+    .Handled(if cb == 0u64 { 0u64 } else { ShlwapiBHost.dispatch_wndproc(cb, hwnd, msg, wp, lp) })
+}
+
+priv fn shlb_modal_remove_token_u(token: u64) needs { ShlwapiBStateLease } {
+    let .Some(st) = ShlwapiBStateLease.take() else { return }
+    let kept: Vec<ModalEntry> = []
+    for i in 0u64..st.modals.len() {
+        let m = st.modals.get_view(i)
+        if m is .Some(mv) && mv.token != token {
+            kept.push(ModalEntry {
+                token: mv.token, is_check: mv.is_check
+                check_name_z: clone_units(mv.check_name_z.view_of())
+                callback: mv.callback, init: mv.init, hwnd: mv.hwnd
+            })
+        }
+    }
+    st.modals = move kept
+    ShlwapiBStateLease.put(move st)
+}
+
+priv fn shlb_dialog_box_u(
+    inst: u64, tmpl: u64, owner: u64, callback: u64, ctx: u64,
+) -> ShlwapiBUnlockedResult needs {
+    port_guest_mem.GuestMemSys, ShlwapiBHost, ShlwapiBStateLease
+} {
+    let neg1 = 0xFFFF_FFFF_FFFF_FFFFu64
+    if ShlwapiBHost.call_user(.CanInvokeGuestHooks, 0u64, 0u64, 0u64, 0u64, 0u64, 0u64) == 0u64 {
+        set_last_error(ERR_INVALID_PARAMETER)
+        return .Handled(neg1)
+    }
+    if callback != 0u64 && (!ShlwapiBHost.has_guest_dispatcher() || !ShlwapiBHost.is_validated_wndproc(callback)) {
+        set_last_error(ERR_INVALID_PARAMETER)
+        return .Handled(neg1)
+    }
+    if tmpl > 0xFFFFu64 {
+        let (opt, _) = mb_read_text(tmpl, false, 260u64)
+        if opt.is_none() {
+            set_last_error(ERR_INVALID_PARAMETER)
+            return .Handled(neg1)
+        }
+    }
+    let .Some(st) = ShlwapiBStateLease.take() else { return .StateUnavailable }
+    if st.destroyed { ShlwapiBStateLease.put(move st); return .Fallback }
+    let token = st.modals.len() + 1u64
+    for i in 0u64..st.modals.len() {
+        if st.modals[i].token >= token { token = st.modals[i].token + 1u64 }
+    }
+    st.modals.push(ModalEntry {
+        token, is_check: false, check_name_z: [], callback, init: ctx, hwnd: 0u64,
+    })
+    let thunk = vtable_token(st, VT_MODAL_DLG_PROC)
+    ShlwapiBStateLease.put(move st)
+    let ret = ShlwapiBHost.call_user(.DialogBoxParamA, inst, tmpl, owner, thunk, token, 0u64)
+    shlb_modal_remove_token_u(token)
+    .Handled(ret)
+}
+
+priv fn shlb_message_box_check_ex_u(
+    owner: u64, inst: u64, tmpl: u64, callback: u64, param: u64, fallback: u64, name_ptr: u64, wide: bool,
+) -> ShlwapiBUnlockedResult needs {
+    port_guest_mem.GuestMemSys, ShlwapiBHost, ShlwapiBStateLease
+} {
+    let neg1 = 0xFFFF_FFFF_FFFF_FFFFu64
+    let (id_opt, ierr) = mb_suppression_id(name_ptr, wide)
+    let .Some(id_z) = id_opt else {
+        set_last_error(ierr)
+        return .Handled(neg1)
+    }
+    let .Some(st0) = ShlwapiBStateLease.take() else { return .StateUnavailable }
+    if st0.destroyed { ShlwapiBStateLease.put(move st0); return .Fallback }
+    let thunk = vtable_token(st0, VT_MODAL_DLG_PROC)
+    ShlwapiBStateLease.put(move st0)
+    if mb_is_suppressed_u(id_z.view_of()) { return .Handled(fallback) }
+    if ShlwapiBHost.call_user(.CanInvokeGuestHooks, 0u64, 0u64, 0u64, 0u64, 0u64, 0u64) == 0u64
+        || (callback != 0u64 && (callback == thunk || !ShlwapiBHost.valid_dialog_proc(callback)))
+    {
+        set_last_error(ERR_INVALID_PARAMETER)
+        return .Handled(neg1)
+    }
+    let tmpl_scratch: u64 = 0u64
+    let res_va = tmpl
+    if tmpl > 0xFFFFu64 {
+        let (topt, terr) = mb_read_text(tmpl, wide, 260u64)
+        let .Some(ts) = topt else {
+            set_last_error(terr)
+            return .Handled(neg1)
+        }
+        tmpl_scratch = shlb_alloc_w_str_u(ts)
+        if tmpl_scratch == 0u64 {
+            set_last_error(ERR_NOT_ENOUGH_MEMORY)
+            return .Handled(neg1)
+        }
+        res_va = tmpl_scratch
+    }
+    let .Some(st1) = ShlwapiBStateLease.take() else {
+        shlb_free_unlocked(tmpl_scratch)
+        return .StateUnavailable
+    }
+    let token = st1.modals.len() + 1u64
+    for i in 0u64..st1.modals.len() {
+        if st1.modals[i].token >= token { token = st1.modals[i].token + 1u64 }
+    }
+    st1.modals.push(ModalEntry {
+        token, is_check: true, check_name_z: move id_z, callback, init: param, hwnd: 0u64,
+    })
+    ShlwapiBStateLease.put(move st1)
+    let ret = ShlwapiBHost.call_user(.DialogBoxParamW, inst, res_va, owner, thunk, token, 0u64)
+    shlb_modal_remove_token_u(token)
+    shlb_free_unlocked(tmpl_scratch)
+    .Handled(ret)
+}
+
 /// Dispatch callback-invoking `win32_shlwapi_b` tokens under `ShlwapiBStateLease`.
 pub fn try_dispatch_unlocked(
     va: u64,
@@ -130,11 +444,31 @@ pub fn try_dispatch_unlocked(
 ) -> ShlwapiBUnlockedResult needs {
     port_guest_mem.GuestMemSys, ShlwapiBHost, ShlwapiBStateLease
 } {
-    let .Some(id) = export_id_from_va(DISPATCH_BASE, DISPATCH_STRIDE, va) else {
+    if export_id_from_va(DISPATCH_BASE, DISPATCH_STRIDE, va) is .Some(id) {
+        if id == 111u32 {
+            return event_trace_handler_unlocked(a.u32(0u64), a.rdx)
+        }
+        if id == 115u32 {
+            return shlb_queue_user_work_item_u(a.rcx, a.rdx, a.i32(2u64), a.r9, a.arg(4u64), a.arg(5u64), a.u32(6u64))
+        }
+        if id == 126u32 {
+            return shlb_dialog_box_u(a.rcx, a.rdx, a.r8, a.r9, a.arg(4u64))
+        }
+        if id == 138u32 {
+            return shlb_message_box_check_ex_u(a.rcx, a.rdx, a.r8, a.r9, a.arg(4u64), a.arg(5u64), a.arg(6u64), false)
+        }
+        if id == 139u32 {
+            return shlb_message_box_check_ex_u(a.rcx, a.rdx, a.r8, a.r9, a.arg(4u64), a.arg(5u64), a.arg(6u64), true)
+        }
         return .Fallback
     }
-    if id == 111u32 {
-        return event_trace_handler_unlocked(a.u32(0u64), a.rdx)
+    if vtable_slot_from_va(DISPATCH_BASE, DISPATCH_STRIDE, va) is .Some(slot) {
+        if slot == VT_MODAL_DLG_PROC {
+            return shlb_modal_dlg_proc_u(a.rcx, to_u32(a.rdx), a.r8, a.r9)
+        }
+        if slot == VT_WORK_MODULE_TRAMPOLINE {
+            return shlb_work_module_trampoline_u(a.rcx)
+        }
     }
     .Fallback
 }

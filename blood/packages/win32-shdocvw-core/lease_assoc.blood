@@ -1,0 +1,403 @@
+// SPDX-License-Identifier: LGPL-2.1-or-later
+// Derived from crates/win32-rt/src/misc/shdocvw/assoc450.rs and
+// Wine 12.0-rc2 dlls/shdocvw/shdocvw.spec.
+// See THIRD_PARTY_NOTICES.md and LICENSE-LGPL-2.1.
+//
+// Unlocked `ShdocvwCoreStateLease` dispatchers for `#175`
+// `DetectAndFixAssociations` (export `64`) and `VT_ASSOC_DLG_PROC` (`28`),
+// releasing `SLOT_SHDOCVW_CORE` across `DialogBoxIndirectParamW` and every
+// `ShdocvwCoreHost` call so synchronous dialog messages and guest hooks
+// re-enter cleanly without hitting `BUSY`.
+namespace win32_shdocvw_core
+
+priv fn shd_assoc_clear_tid_u(tid: u32) needs { ShdocvwCoreStateLease } {
+    if ShdocvwCoreStateLease.take() is .Some(st) {
+        let _ = st.in_assoc_threads.remove(tid)
+        ShdocvwCoreStateLease.put(move st)
+    }
+}
+
+priv fn shd_assoc_snap_u(token: u64) -> Option<AssocDialogSession> needs { ShdocvwCoreStateLease } {
+    let .Some(st) = ShdocvwCoreStateLease.take() else { return .None }
+    let out: Option<AssocDialogSession> = match find_assoc_by_token(st, token) {
+        .Some(ix) => .Some(st.assoc_sessions[ix])
+        .None => .None
+    }
+    ShdocvwCoreStateLease.put(move st)
+    out
+}
+
+priv fn shd_assoc_phase_u(token: u64) -> AssocPhase needs { ShdocvwCoreStateLease } {
+    match shd_assoc_snap_u(token) {
+        .Some(s) => s.phase
+        .None => .Closed
+    }
+}
+
+priv fn shd_assoc_fail_u(token: u64, hdlg: u64, code: u32) needs { ShdocvwCoreHost, ShdocvwCoreStateLease } {
+    let should_end = false
+    if ShdocvwCoreStateLease.take() is .Some(st) {
+        if find_assoc_by_token(st, token) is .Some(idx) {
+            if !(st.assoc_sessions[idx].phase is .Closed) {
+                st.assoc_sessions[idx].phase = .Closed
+                st.assoc_sessions[idx].outcome = .Failed(code)
+                st.assoc_sessions[idx].ended_by_us = false
+                should_end = hdlg != 0u64
+            }
+        }
+        ShdocvwCoreStateLease.put(move st)
+    }
+    if should_end { let _ = ShdocvwCoreHost.end_dialog(hdlg, -1i64) }
+}
+
+priv fn shd_assoc_verify_dlg_snap(s: AssocDialogSession, hdlg: u64) -> Option<HostWindowInfo> needs {
+    port_guest_mem.GuestMemSys, ShdocvwCoreHost
+} {
+    if hdlg == 0u64 || s.hwnd != hdlg || s.dlg_id == 0u64 { return .None }
+    let live = ShdocvwCoreHost.inspect_window(hdlg)
+    if !live.exists || live.identity != s.dlg_id || live.tid != current_tid()
+        || live.destroying || !(live.wndproc_kind is .DefDlgW)
+    {
+        return .None
+    }
+    .Some(move live)
+}
+
+priv fn shd_assoc_verify_ctrl_snap(
+    s: AssocDialogSession,
+    hdlg: u64,
+    id: i32,
+    class_name: str,
+    wp_kind: WindowProcKind,
+    btn_kind: u8,
+    require_native: bool,
+    exp_hwnd: u64,
+    exp_id: u64,
+) -> Option<u64> needs { port_guest_mem.GuestMemSys, ShdocvwCoreHost } {
+    if shd_assoc_verify_dlg_snap(s, hdlg).is_none() || exp_hwnd == 0u64 || exp_id == 0u64 {
+        return .None
+    }
+    let ch = ShdocvwCoreHost.get_dlg_item(hdlg, id)
+    if ch != exp_hwnd { return .None }
+    let w = ShdocvwCoreHost.inspect_window(ch)
+    if !w.exists || w.identity != exp_id || w.tid != current_tid() || !w.system_class
+        || !str_eq_ci(w.class_name, class_name) || w.parent != hdlg
+        || w.id != id.cast_unsigned().to_u64() || w.destroying
+        || !wp_kind_matches(w.wndproc_kind, wp_kind) || !btn_style_ok(w.style, btn_kind)
+    {
+        return .None
+    }
+    if require_native && !w.native_control { return .None }
+    .Some(ch)
+}
+
+priv fn shd_assoc_verify_all_u(token: u64, hdlg: u64) -> Option<u64> needs {
+    port_guest_mem.GuestMemSys, ShdocvwCoreHost, ShdocvwCoreStateLease
+} {
+    let s = shd_assoc_snap_u(token)?
+    if shd_assoc_verify_ctrl_snap(s, hdlg, IDC_STATIC_PROMPT, "Static", .Static, 0u8, false, s.prompt_hwnd, s.prompt_id).is_none() {
+        return .None
+    }
+    let .Some(chk) = shd_assoc_verify_ctrl_snap(s, hdlg, IDC_CHECK_ASSOCIATIONS, "Button", .Button, 2u8, s.require_native, s.chk_hwnd, s.chk_id) else {
+        return .None
+    }
+    if shd_assoc_verify_ctrl_snap(s, hdlg, IDYES, "Button", .Button, 1u8, s.require_native, s.yes_hwnd, s.yes_id).is_none() {
+        return .None
+    }
+    if shd_assoc_verify_ctrl_snap(s, hdlg, IDNO, "Button", .Button, 1u8, s.require_native, s.no_hwnd, s.no_id).is_none() {
+        return .None
+    }
+    .Some(chk)
+}
+
+priv fn shd_assoc_dlg_proc_u(
+    hdlg: u64,
+    msg: u32,
+    wp: u64,
+    lp: u64,
+) -> ShdocvwCoreUnlockedResult needs {
+    port_guest_mem.GuestMemSys, ShdocvwCoreHost, ShdocvwCoreStateLease
+} {
+    let .Some(st0) = ShdocvwCoreStateLease.take() else { return .StateUnavailable }
+    if st0.destroyed {
+        ShdocvwCoreStateLease.put(move st0)
+        return .Fallback
+    }
+    let tok_rn: Option<(u64, bool)> = match find_assoc_session_idx(st0, msg, hdlg, lp) {
+        .Some(ix) => .Some((st0.assoc_sessions[ix].token, st0.assoc_sessions[ix].require_native))
+        .None => .None
+    }
+    ShdocvwCoreStateLease.put(move st0)
+    let .Some((token, rn)) = tok_rn else { return .Handled(0u64) }
+
+    match msg {
+        0x0024u32 => {
+            if shd_assoc_snap_u(token) is .Some(s) {
+                if shd_assoc_verify_dlg_snap(s, hdlg).is_some() && lp != 0u64 {
+                    let rc = ShdocvwCoreHost.get_window_rect(hdlg)
+                    if rc.ok && valid_buffer(lp, 40u64, true) {
+                        let w = sat_sub_i32(rc.right, rc.left)
+                        let h = sat_sub_i32(rc.bottom, rc.top)
+                        let _ = wr_u32(lp + 8u64, w.cast_unsigned())
+                        let _ = wr_u32(lp + 12u64, h.cast_unsigned())
+                        let _ = wr_u32(lp + 16u64, rc.left.cast_unsigned())
+                        let _ = wr_u32(lp + 20u64, rc.top.cast_unsigned())
+                        return .Handled(1u64)
+                    }
+                }
+            }
+            .Handled(0u64)
+        }
+        0x0110u32 => {
+            let dw = ShdocvwCoreHost.inspect_window(hdlg)
+            if !dw.exists || dw.identity == 0u64 || dw.tid != current_tid() || dw.destroying || !(dw.wndproc_kind is .DefDlgW) {
+                if ShdocvwCoreStateLease.take() is .Some(st) {
+                    if find_assoc_by_token(st, token) is .Some(ix) {
+                        st.assoc_sessions[ix].phase = .Closed
+                    }
+                    ShdocvwCoreStateLease.put(move st)
+                }
+                return .Handled(0u64)
+            }
+            if ShdocvwCoreStateLease.take() is .Some(st) {
+                if find_assoc_by_token(st, token) is .Some(ix) {
+                    st.assoc_sessions[ix].hwnd = hdlg
+                    st.assoc_sessions[ix].dlg_id = dw.identity
+                }
+                ShdocvwCoreStateLease.put(move st)
+            }
+            let (ep, ph, pi) = capture_assoc_ctrl(hdlg, IDC_STATIC_PROMPT, "Static", .Static, 0u8, false)
+            if ep != ERROR_SUCCESS { shd_assoc_fail_u(token, hdlg, ep); return .Handled(0u64) }
+            let (ec, ch, ci) = capture_assoc_ctrl(hdlg, IDC_CHECK_ASSOCIATIONS, "Button", .Button, 2u8, rn)
+            if ec != ERROR_SUCCESS { shd_assoc_fail_u(token, hdlg, ec); return .Handled(0u64) }
+            let (ey, yh, yi) = capture_assoc_ctrl(hdlg, IDYES, "Button", .Button, 1u8, rn)
+            if ey != ERROR_SUCCESS { shd_assoc_fail_u(token, hdlg, ey); return .Handled(0u64) }
+            let (en, nh, ni) = capture_assoc_ctrl(hdlg, IDNO, "Button", .Button, 1u8, rn)
+            if en != ERROR_SUCCESS { shd_assoc_fail_u(token, hdlg, en); return .Handled(0u64) }
+            if ShdocvwCoreStateLease.take() is .Some(st) {
+                if find_assoc_by_token(st, token) is .Some(ix) {
+                    st.assoc_sessions[ix].prompt_hwnd = ph
+                    st.assoc_sessions[ix].prompt_id = pi
+                    st.assoc_sessions[ix].chk_hwnd = ch
+                    st.assoc_sessions[ix].chk_id = ci
+                    st.assoc_sessions[ix].yes_hwnd = yh
+                    st.assoc_sessions[ix].yes_id = yi
+                    st.assoc_sessions[ix].no_hwnd = nh
+                    st.assoc_sessions[ix].no_id = ni
+                }
+                ShdocvwCoreStateLease.put(move st)
+            }
+            center_window(hdlg, ShdocvwCoreHost.get_desktop_window())
+            if !(shd_assoc_phase_u(token) is .Init) { return .Handled(0u64) }
+            let .Some(chk) = shd_assoc_verify_all_u(token, hdlg) else {
+                shd_assoc_fail_u(token, hdlg, ERROR_INVALID_DATA)
+                return .Handled(0u64)
+            }
+            if ShdocvwCoreHost.is_os(ASSOC_OS_WIN2000ORGREATER) {
+                let showed = ShdocvwCoreHost.sh_reg_get_bool_us_value_w(IE_MAIN_KEY, "ShowedCheckBrowser", false, false) ?? false
+                if !showed {
+                    let _ = ShdocvwCoreHost.send_message_w(chk, BM_SETCHECK, 0u64, 0u64)
+                    if !(shd_assoc_phase_u(token) is .Init) { return .Handled(0u64) }
+                    if shd_assoc_verify_all_u(token, hdlg).is_none() {
+                        shd_assoc_fail_u(token, hdlg, ERROR_INVALID_DATA)
+                        return .Handled(0u64)
+                    }
+                    let yes_w = win32_rt_base.utf8_to_utf16le_z("Yes")
+                    let _ = ShdocvwCoreHost.sh_reg_set_us_value_w(
+                        IE_MAIN_KEY,
+                        "ShowedCheckBrowser",
+                        REG_SZ,
+                        yes_w.view_of(),
+                        SHREGSET_HKCU | SHREGSET_FORCE_HKCU,
+                    )
+                    if ShdocvwCoreStateLease.take() is .Some(st) {
+                        if find_assoc_by_token(st, token) is .Some(ix2) {
+                            st.assoc_sessions[ix2].phase = .Open
+                        }
+                        ShdocvwCoreStateLease.put(move st)
+                    }
+                    return .Handled(1u64)
+                }
+            }
+            let checked: u64 = if is_check_associations_on() { 1u64 } else { 0u64 }
+            let _ = ShdocvwCoreHost.send_message_w(chk, BM_SETCHECK, checked, 0u64)
+            if !(shd_assoc_phase_u(token) is .Init) { return .Handled(0u64) }
+            if shd_assoc_verify_all_u(token, hdlg).is_none() {
+                shd_assoc_fail_u(token, hdlg, ERROR_INVALID_DATA)
+                return .Handled(0u64)
+            }
+            if ShdocvwCoreStateLease.take() is .Some(st) {
+                if find_assoc_by_token(st, token) is .Some(ix3) {
+                    st.assoc_sessions[ix3].phase = .Open
+                }
+                ShdocvwCoreStateLease.put(move st)
+            }
+            .Handled(1u64)
+        }
+        0x0111u32 => {
+            let id = (wp & 0xFFFFu64).to_i32()
+            let notify = wp >> 16u64
+            if notify != 0u64 || (id != IDYES && id != IDNO) { return .Handled(0u64) }
+            let .Some(s) = shd_assoc_snap_u(token) else { return .Handled(0u64) }
+            if !(s.phase is .Open) { return .Handled(0u64) }
+            let dlg_vis = match shd_assoc_verify_dlg_snap(s, hdlg) {
+                .Some(di) => di.visible
+                .None => false
+            }
+            if !dlg_vis { return .Handled(0u64) }
+            let (bh, bi) = if id == IDYES { (s.yes_hwnd, s.yes_id) } else { (s.no_hwnd, s.no_id) }
+            let .Some(target) = shd_assoc_verify_ctrl_snap(s, hdlg, id, "Button", .Button, 1u8, s.require_native, bh, bi) else {
+                shd_assoc_fail_u(token, hdlg, ERROR_INVALID_DATA)
+                return .Handled(1u64)
+            }
+            if lp != target { return .Handled(0u64) }
+            let ti = ShdocvwCoreHost.inspect_window(target)
+            if !ti.enabled || !ti.visible { return .Handled(0u64) }
+            let .Some(chk) = shd_assoc_verify_all_u(token, hdlg) else {
+                shd_assoc_fail_u(token, hdlg, ERROR_INVALID_DATA)
+                return .Handled(1u64)
+            }
+            if ShdocvwCoreStateLease.take() is .Some(st) {
+                if find_assoc_by_token(st, token) is .Some(ixc) {
+                    st.assoc_sessions[ixc].phase = .Confirming
+                }
+                ShdocvwCoreStateLease.put(move st)
+            }
+            let checked = ShdocvwCoreHost.send_message_w(chk, BM_GETCHECK, 0u64, 0u64) != 0i64
+            let still_vis = match shd_assoc_snap_u(token) {
+                .Some(s2) => match shd_assoc_verify_dlg_snap(s2, hdlg) {
+                    .Some(di) => di.visible
+                    .None => false
+                }
+                .None => false
+            }
+            if !(shd_assoc_phase_u(token) is .Confirming) || !still_vis
+                || shd_assoc_verify_all_u(token, hdlg).is_none()
+            {
+                shd_assoc_fail_u(token, hdlg, ERROR_INVALID_DATA)
+                return .Handled(1u64)
+            }
+            if ShdocvwCoreStateLease.take() is .Some(st) {
+                if find_assoc_by_token(st, token) is .Some(ixd) {
+                    st.assoc_sessions[ixd].phase = .Closed
+                    st.assoc_sessions[ixd].outcome = if id == IDYES { .Accepted } else { .Declined }
+                    st.assoc_sessions[ixd].ended_by_us = true
+                }
+                ShdocvwCoreStateLease.put(move st)
+            }
+            set_check_associations(checked)
+            let _ = ShdocvwCoreHost.end_dialog(hdlg, id.to_i64())
+            .Handled(1u64)
+        }
+        0x0018u32 => {
+            if wp == 0u64 && !(shd_assoc_phase_u(token) is .Closed) {
+                shd_assoc_fail_u(token, hdlg, ERROR_INVALID_DATA)
+            }
+            .Handled(0u64)
+        }
+        0x0046u32 | 0x0047u32 => {
+            if lp != 0u64 && !(shd_assoc_phase_u(token) is .Closed) && valid_buffer(lp, WINDOWPOS_SIZE, false) {
+                let flags = rd_u32(lp + 32u64) ?? 0u32
+                if (flags & SWP_HIDEWINDOW) != 0u32 {
+                    shd_assoc_fail_u(token, hdlg, ERROR_INVALID_DATA)
+                }
+            }
+            .Handled(0u64)
+        }
+        0x0002u32 => {
+            if ShdocvwCoreStateLease.take() is .Some(st) {
+                if find_assoc_by_token(st, token) is .Some(ix) {
+                    st.assoc_sessions[ix].phase = .Closed
+                }
+                ShdocvwCoreStateLease.put(move st)
+            }
+            .Handled(0u64)
+        }
+        0x0082u32 => {
+            if ShdocvwCoreStateLease.take() is .Some(st) {
+                if find_assoc_by_token(st, token) is .Some(ix) {
+                    st.assoc_sessions[ix].phase = .Closed
+                    st.assoc_sessions[ix].hwnd = 0u64
+                }
+                ShdocvwCoreStateLease.put(move st)
+            }
+            .Handled(0u64)
+        }
+        _ => .Handled(0u64)
+    }
+}
+
+priv fn shd_detect_and_fix_associations_u() -> ShdocvwCoreUnlockedResult needs {
+    port_guest_mem.GuestMemSys, ShdocvwCoreHost, ShdocvwCoreStateLease
+} {
+    let tid = current_tid()
+    let .Some(st0) = ShdocvwCoreStateLease.take() else { return .StateUnavailable }
+    if st0.destroyed {
+        ShdocvwCoreStateLease.put(move st0)
+        return .Fallback
+    }
+    if st0.in_assoc_threads.contains(tid) {
+        ShdocvwCoreStateLease.put(move st0)
+        set_last_error(ERROR_BUSY)
+        return .Handled(0u64)
+    }
+    let _ = st0.in_assoc_threads.insert(tid)
+    ShdocvwCoreStateLease.put(move st0)
+    defer shd_assoc_clear_tid_u(tid)
+
+    if !is_check_associations_on() { return .Handled(0u64) }
+    if is_ie_default_browser_with_host() { return .Handled(0u64) }
+    let interactive = ShdocvwCoreHost.is_interactive_gui()
+    if !interactive && !ShdocvwCoreHost.has_modal_driver() {
+        set_last_error(ERROR_REQUIRES_INTERACTIVE_WINDOWSTATION)
+        return .Handled(0u64)
+    }
+
+    let .Some(st1) = ShdocvwCoreStateLease.take() else { return .StateUnavailable }
+    let token = st1.next_assoc_token
+    st1.next_assoc_token = wrap_add_u64(token, 1u64)
+    st1.assoc_sessions.push(AssocDialogSession {
+        token, hwnd: 0u64, dlg_id: 0u64
+        prompt_hwnd: 0u64, prompt_id: 0u64
+        chk_hwnd: 0u64, chk_id: 0u64
+        yes_hwnd: 0u64, yes_id: 0u64
+        no_hwnd: 0u64, no_id: 0u64
+        require_native: interactive, phase: .Init
+        ended_by_us: false, outcome: .Pending
+    })
+    let proc_va = vtable_thunk_va(st1, VT_ASSOC_DLG_PROC)
+    ShdocvwCoreStateLease.put(move st1)
+
+    let tmpl = build_association_dialog_template()
+    let dlg_ret = ShdocvwCoreHost.dialog_box_indirect_param_w(tmpl.view_of(), proc_va, token)
+
+    let (ended, outcome): (bool, AssocOutcome) = (false, .Pending)
+    if ShdocvwCoreStateLease.take() is .Some(st2) {
+        if find_assoc_by_token(st2, token) is .Some(ix) {
+            ended = st2.assoc_sessions[ix].ended_by_us
+            outcome = st2.assoc_sessions[ix].outcome
+        }
+        remove_assoc_by_token(mut st2, token)
+        ShdocvwCoreStateLease.put(move st2)
+    }
+    match outcome {
+        .Accepted => {
+            if ended && dlg_ret == IDYES.to_i64() {
+                if ShdocvwCoreStateLease.take() is .Some(st3) {
+                    let _ = install_browser_associations_with_host(mut st3)
+                    ShdocvwCoreStateLease.put(move st3)
+                }
+            } else {
+                set_last_error(ERROR_INVALID_DATA)
+            }
+        }
+        .Declined => {
+            if !(ended && dlg_ret == IDNO.to_i64()) {
+                set_last_error(ERROR_INVALID_DATA)
+            }
+        }
+        .Failed(code) => set_last_error(code)
+        .Pending => set_last_error(ERROR_INVALID_DATA)
+    }
+    .Handled(0u64)
+}
