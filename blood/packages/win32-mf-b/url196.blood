@@ -662,7 +662,10 @@ priv fn urlmon_begin_create_object(mut state: MfBState, a: Win64Args) -> i32 nee
     })
     state.urlmon_job_by_va.insert(job_va, j_idx)
     let phr = MfBHost.mf_put_work_item(MFASYNC_CALLBACK_QUEUE_IO, job_va, 0u64)
-    let _ = dispatch_urlmon_job(mut state, 2u64, Win64Args.from_regs(job_va, 0u64, 0u64, 0u64, 0u64))
+    let drop_j = phr < 0i32 || (j_idx < state.urlmon_jobs.len() && state.urlmon_jobs[j_idx].refs > 1u32)
+    if drop_j {
+        let _ = dispatch_urlmon_job(mut state, 2u64, Win64Args.from_regs(job_va, 0u64, 0u64, 0u64, 0u64))
+    }
     if phr < 0i32 {
         urlmon_revoke_cookie(mut state, cookie_va)
         return phr

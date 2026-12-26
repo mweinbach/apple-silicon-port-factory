@@ -31,6 +31,20 @@ priv fn wmf_d_res(opt: Option<(i32, u64)>) -> Result<u64, i32> {
 // 3. `WaveMfCHost` (`win32-mf-c`, slot `0x35`)
 // ---------------------------------------------------------------------------
 
+priv fn wmf_c_tc_set_profile_attrs(
+    sh: std.sync.Shared<port_wave_abi.ShardPkgTable>,
+    mut st: win32_mf_c.MfCState,
+    provider_va: u64,
+    container_va: u64,
+    video_va: u64,
+    audio_va: u64,
+) -> Option<i32> needs { port_guest_mem.GuestMemSys, port_wave_abi.WaveHostSys } {
+    let ch = sh.share()
+    provide { WaveMfCHost(move ch, true) } {
+        win32_mf_c.transcode_set_profile_attrs(mut st, provider_va, container_va, video_va, audio_va)
+    }
+}
+
 priv fn wmf_b_bm_id(
     sh: std.sync.Shared<port_wave_abi.ShardPkgTable>,
     st: win32_mf_b.MfBState,
@@ -241,8 +255,7 @@ priv layer WaveMfCHost(
         wmf_export_hr(sh, WMF_BAND_MF_C, "mfplat.dll", "MFInvokeCallback", a) ?? WMF_E_NOTIMPL
     }
     fn mf_put_work_item(queue_id: u32, cb_va: u64, state_va: u64) -> i32 {
-        let a: [u64; 3] = [queue_id.to_u64(), cb_va, state_va]
-        wmf_export_hr(sh, WMF_BAND_MF_C, "mfplat.dll", "MFPutWorkItem", a) ?? WMF_E_NOTIMPL
+        wmf_put_work_item_shard(sh, WMF_BAND_MF_C, queue_id, cb_va, state_va)
     }
 
     fn mf_create_source_resolver() -> (i32, u64) {
@@ -254,10 +267,12 @@ priv layer WaveMfCHost(
         wmf_validate_asf_sink_profile(sh, WMF_BAND_MF_C, info_va)
     }
     fn asf_create_configured_sink(stream_va: u64, info_va: u64, streaming: bool) -> (i32, u64) {
-        if streaming || info_va != 0u64 { return (WMF_E_NOTIMPL, 0u64) }
-        let a: [u64; 1] = [stream_va]
-        wmf_export_hr_ptr(sh, WMF_BAND_MF_C, "mfasfsrcsnk.dll", "MFCreateASFMediaSink", a)
-            ?? (WMF_E_NOTIMPL, 0u64)
+        if !streaming && info_va == 0u64 {
+            let a: [u64; 1] = [stream_va]
+            return wmf_export_hr_ptr(sh, WMF_BAND_MF_C, "mfasfsrcsnk.dll", "MFCreateASFMediaSink", a)
+                ?? (WMF_E_NOTIMPL, 0u64)
+        }
+        wmf_asf_create_configured_sink(sh, WMF_BAND_MF_C, stream_va, info_va, streaming)
     }
     fn mp4_create_mpeg4_sink(stream_va: u64, video_va: u64, audio_va: u64) -> (i32, u64) {
         let a: [u64; 3] = [stream_va, video_va, audio_va]
@@ -571,8 +586,7 @@ priv layer WaveMfDHost(
         wmf_export_hr(sh, WMF_BAND_MF_D, "mfplat.dll", "MFInvokeCallback", a) ?? WMF_E_NOTIMPL
     }
     fn mf_put_work_item(queue: u32, cb_va: u64, state_va: u64) -> i32 {
-        let a: [u64; 3] = [queue.to_u64(), cb_va, state_va]
-        wmf_export_hr(sh, WMF_BAND_MF_D, "mfplat.dll", "MFPutWorkItem", a) ?? WMF_E_NOTIMPL
+        wmf_put_work_item_shard(sh, WMF_BAND_MF_D, queue, cb_va, state_va)
     }
     fn mf_enum_ex(
         category: win32_mf_d.Guid,
@@ -610,6 +624,24 @@ priv layer WaveMfDHost(
     fn mf_create_transcode_sink_activate() -> Result<u64, i32> {
         let empty: [u64; 0] = []
         wmf_d_res(wmf_export_hr_ptr(sh, WMF_BAND_MF_D, "mf.dll", "MFCreateTranscodeSinkActivate", empty))
+    }
+    fn mf_transcode_set_profile_attrs(
+        provider_va: u64,
+        container_va: u64,
+        video_va: u64,
+        audio_va: u64,
+    ) -> Option<i32> {
+        sh.with { tbl =>
+            match tbl.claim<Vec<win32_mf_c.MfCState>>(SLOT_MF_C, 0u64) {
+                .Claimed { lease, value } => {
+                    if value.is_empty() { value.push(win32_mf_c.MfCState.new()) }
+                    let res = wmf_c_tc_set_profile_attrs(sh, mut value[0], provider_va, container_va, video_va, audio_va)
+                    tbl.release<Vec<win32_mf_c.MfCState>>(SLOT_MF_C, move lease, move value)
+                    res
+                }
+                .Reentrant | .Contended | .Invalid => .None
+            }
+        }
     }
     fn mf_create_asf_content_info() -> Result<u64, i32> {
         let empty: [u64; 0] = []

@@ -124,19 +124,15 @@ priv layer WaveMfCoreHost(
         wmf_core_hp(wmf_export_hr_ptr(sh, WMF_BAND_MF_CORE, "mfplat.dll", "MFCreateMFByteStreamOnStream", a))
     }
     fn mf_put_work_item(queue_id: u32, callback_va: u64, state_va: u64) -> win32_mf_core.HostI32Result {
-        let a: [u64; 3] = [queue_id.to_u64(), callback_va, state_va]
-        wmf_core_i32(wmf_export_hr(sh, WMF_BAND_MF_CORE, "mfplat.dll", "MFPutWorkItem", a))
+        .Handled(wmf_put_work_item_shard(sh, WMF_BAND_MF_CORE, queue_id, callback_va, state_va))
     }
     fn mf_schedule_work_item(
         callback_va: u64,
         state_va: u64,
         timeout_ms: i64,
     ) -> win32_mf_core.HostI32U64Result {
-        let a: [u64; 3] = [callback_va, state_va, timeout_ms.cast_unsigned()]
-        match wmf_export_hr_ptr(sh, WMF_BAND_MF_CORE, "mfplat.dll", "MFScheduleWorkItem", a) {
-            .Some((hr, value)) => .Handled { hr, value }
-            .None => .Unavailable
-        }
+        let (hr, value) = wmf_schedule_work_item_shard(callback_va, state_va, timeout_ms)
+        .Handled { hr, value }
     }
     fn mf_cancel_work_item(key: u64) -> win32_mf_core.HostI32Result {
         let a: [u64; 1] = [key]
@@ -261,6 +257,18 @@ priv fn wmf_c_collect_sp(
     }
 }
 
+priv fn wmf_c_wrap_sp(
+    sh: std.sync.Shared<port_wave_abi.ShardPkgTable>,
+    mut st: win32_mf_c.MfCState,
+    obj_va: u64,
+    out_va: u64,
+) -> i32 needs { port_guest_mem.GuestMemSys, port_wave_abi.WaveHostSys } {
+    let ch = sh.share()
+    provide { WaveMfCHost(move ch, false) } {
+        win32_mf_c.wrap_single_service_provider(mut st, obj_va, out_va)
+    }
+}
+
 priv layer WaveMfBHost(
     move sh: std.sync.Shared<port_wave_abi.ShardPkgTable>,
     allow_mfc: bool,
@@ -343,8 +351,7 @@ priv layer WaveMfBHost(
         wmf_export_hr(sh, WMF_BAND_MF_B, "mfplat.dll", "MFInvokeCallback", a) ?? win32_mf_b.E_NOTIMPL
     }
     fn mf_put_work_item(queue_id: u32, cb_va: u64, state_va: u64) -> i32 {
-        let a: [u64; 3] = [queue_id.to_u64(), cb_va, state_va]
-        wmf_export_hr(sh, WMF_BAND_MF_B, "mfplat.dll", "MFPutWorkItem", a) ?? win32_mf_b.E_NOTIMPL
+        wmf_put_work_item_shard(sh, WMF_BAND_MF_B, queue_id, cb_va, state_va)
     }
     fn mf_calculate_image_size(subtype: port_bytes.Guid, width: u32, height: u32) -> (i32, u32) {
         let .Some(sc) = wmf_alloc_scratch(32u64) else { return (WMF_E_OUTOFMEMORY, 0u32) }
@@ -443,6 +450,20 @@ priv layer WaveMfBHost(
                 .Claimed { lease, value } => {
                     if value.is_empty() { value.push(win32_mf_c.MfCState.new()) }
                     let hr = wmf_c_collect_sp(sh, mut value[0], pmp_server_va, providers, svc_c, iid_c, out_va)
+                    tbl.release<Vec<win32_mf_c.MfCState>>(SLOT_MF_C, move lease, move value)
+                    hr
+                }
+                .Reentrant | .Contended | .Invalid => win32_mf_b.E_NOTIMPL
+            }
+        }
+    }
+    fn wrap_service_provider_collection(obj_va: u64, out_va: u64) -> i32 {
+        if !allow_mfc { return win32_mf_b.E_NOTIMPL }
+        sh.with { tbl =>
+            match tbl.claim<Vec<win32_mf_c.MfCState>>(SLOT_MF_C, 0u64) {
+                .Claimed { lease, value } => {
+                    if value.is_empty() { value.push(win32_mf_c.MfCState.new()) }
+                    let hr = wmf_c_wrap_sp(sh, mut value[0], obj_va, out_va)
                     tbl.release<Vec<win32_mf_c.MfCState>>(SLOT_MF_C, move lease, move value)
                     hr
                 }

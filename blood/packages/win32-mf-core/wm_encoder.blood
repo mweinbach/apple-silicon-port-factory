@@ -530,6 +530,12 @@ priv fn dispatch_encoder_mft_slot(mut st: MfCoreState, slot: u32, a: Win64Args) 
     if slot == 1u32 { return encoder_add_ref(mut st, a.rcx).to_u64() }
     if slot == 2u32 { return encoder_release(mut st, a.rcx).to_u64() }
     let .Some(e) = lookup_com(st, a.rcx, KIND_ENCODER) else { return hr_to_rax(E_INVALIDARG) }
+    if (slot == 17u32 || slot == 18u32) && a.r8 != 0u64 && writable_guest(st, a.r8, 8u64) {
+        write_null_out(a.r8)
+    }
+    if (slot == 13u32 || slot == 14u32) && a.r9 != 0u64 && writable_guest(st, a.r9, 8u64) {
+        write_null_out(a.r9)
+    }
     let (mft, imt, omt) = if st.encoders.get_view(e.id) is .Some(enc) {
         if enc.is_shutdown { return hr_to_rax(MF_E_SHUTDOWN) }
         (enc.transform_va, enc.input_mt_va, enc.output_mt_va)

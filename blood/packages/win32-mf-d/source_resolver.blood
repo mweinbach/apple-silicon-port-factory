@@ -1,0 +1,298 @@
+// SPDX-License-Identifier: LGPL-2.1-or-later
+// Derived from crates/win32-rt/src/misc/mf/source_resolver.rs (Wine 12.0-rc2
+// dlls/mf/scheme_handler.c, Copyright 2022 Nikolay Sivov for CodeWeavers,
+// LGPL-2.1-or-later). See THIRD_PARTY_NOTICES.md and LICENSE-LGPL-2.1.
+
+/// `IMFSourceResolver` (10 slots) for `mf.dll!MFCreateSourceResolver` (and
+/// `mfplat.dll` forward), routed via internal peer VA `0xFFFF_4000_36F0_0010`
+/// and executed strictly under `MfDStateLease` (`try_dispatch_unlocked`).
+namespace win32_mf_d
+
+priv const PEER_MF_CREATE_FILE: u64 = 0xFFFF_4000_3700_0130u64       // win32-mfplat-core id 19
+priv const PEER_MF_CREATE_PATH_URL: u64 = 0xFFFF_4000_3700_01A0u64   // win32-mfplat-core id 26
+priv const PEER_OPEN_ASF_STREAM: u64 = 0xFFFF_4000_93F0_0040u64
+priv const PEER_OPEN_MP4_STREAM: u64 = 0xFFFF_4000_93F0_0050u64
+priv const PEER_OPEN_AUDIO_STREAM: u64 = 0xFFFF_4000_94F0_0000u64
+priv const PEER_OPEN_AVI_STREAM: u64 = 0xFFFF_4000_94F0_0010u64
+
+priv const SR_RESOLVE_SOURCE: u32 = 1u32
+priv const SR_RESOLVE_STREAM: u32 = 2u32
+priv const SR_IGNORE_EXT: u32 = 0x10u32
+priv const SR_KEEP_ALIVE: u32 = 0x20u32
+priv const SR_WRITE: u32 = 0x20000u32
+priv const SR_OBJ_SOURCE: u32 = 0u32
+priv const SR_OBJ_STREAM: u32 = 1u32
+priv const SR_OBJ_INVALID: u32 = 2u32
+priv const SR_HR_MUTEX_FLAGS: i32 = -1072873808i32  // 0xC00D3EB0
+priv const SR_HR_UNSUP_SCHEME: i32 = -1072875805i32 // 0xC00D36E3
+priv const SR_HR_UNSUP_BS: i32 = -1072875804i32     // 0xC00D36E4
+priv const SR_HR_CANCELLED: i32 = -1072875795i32    // 0xC00D36ED
+
+@derive(Copy)
+priv struct ResolverObj {
+    refs: u32
+}
+
+@derive(Copy)
+priv struct ResolverDone {
+    owner: u64
+    from_stream: bool
+    hr: i32
+    kind: u32
+    obj_va: u64
+}
+
+priv fn sr_is_asf_magic(h: [u8]) -> bool {
+    if h.len() < 16u64 { return false }
+    let m: [u8; 16] = [0x30u8, 0x26u8, 0xB2u8, 0x75u8, 0x8Eu8, 0x66u8, 0xCFu8, 0x11u8, 0xA6u8, 0xD9u8, 0x00u8, 0xAAu8, 0x00u8, 0x62u8, 0xCEu8, 0x6Cu8]
+    for i in 0u64..16u64 { if h[i] != m[i] { return false } }
+    true
+}
+
+priv fn sr_is_mp4_magic(h: [u8]) -> bool {
+    if h.len() < 8u64 { return false }
+    let a = h[4]; let b = h[5]; let c = h[6]; let d = h[7]
+    (a == 0x66u8 && b == 0x74u8 && c == 0x79u8 && d == 0x70u8) // ftyp
+        || (a == 0x73u8 && b == 0x74u8 && c == 0x79u8 && d == 0x70u8) // styp
+        || (a == 0x6Du8 && b == 0x6Fu8 && c == 0x6Fu8 && d == 0x76u8) // moov
+}
+
+priv fn sr_is_riff_fourcc(h: [u8], c0: u8, c1: u8, c2: u8, c3: u8) -> bool {
+    h.len() >= 12u64
+        && h[0] == 0x52u8 && h[1] == 0x49u8 && h[2] == 0x46u8 && h[3] == 0x46u8
+        && h[8] == c0 && h[9] == c1 && h[10] == c2 && h[11] == c3
+}
+
+priv fn sr_call_peer_ptr_u(va: u64, args: [u64], out_sc: u64) -> Result<u64, i32> needs {
+    port_guest_mem.GuestMemSys, MfDHost, MfDStateLease
+} {
+    let _ = guest_wr_u64(out_sc, 0u64)
+    let .Some(rv) = invoke_target_unlocked(va, args) else { return .Err(E_NOTIMPL) }
+    let hr = (rv & 0xFFFF_FFFFu64).to_u32().cast_signed()
+    let out = guest_rd_u64(out_sc) ?? 0u64
+    if hr < 0i32 { .Err(hr) } else if out == 0u64 { .Err(E_FAIL) } else { .Ok(out) }
+}
+
+priv fn sr_open_stream_u(bs_va: u64) -> Result<u64, i32> needs {
+    port_guest_mem.GuestMemSys, MfDHost, MfDStateLease
+} {
+    let sc = mfd_alloc_u(48u64)
+    if sc == 0u64 { return .Err(E_OUTOFMEMORY) }
+    let chr = mfd_com_call_u(bs_va, 3u64, [sc]) // GetCapabilities
+    let caps = guest_rd_u32(sc) ?? 0u32
+    if chr < 0i32 { mfd_free_u(sc); return .Err(chr) }
+    if (caps & 1u32) == 0u32 { mfd_free_u(sc); return .Err(SR_HR_UNSUP_BS) }
+    if (caps & 4u32) == 0u32 { mfd_free_u(sc); return .Err(IDX_HR_NOT_SEEKABLE) }
+    let gpr = mfd_com_call_u(bs_va, 6u64, [sc + 8u64]) // GetCurrentPosition
+    let saved_pos = guest_rd_u64(sc + 8u64) ?? 0u64
+    if gpr < 0i32 { mfd_free_u(sc); return .Err(gpr) }
+    let glr = mfd_com_call_u(bs_va, 4u64, [sc + 16u64]) // GetLength
+    let len = guest_rd_u64(sc + 16u64) ?? 0u64
+    if glr < 0i32 || len < 2u64 { mfd_free_u(sc); return .Err(if glr < 0i32 { glr } else { SR_HR_UNSUP_BS }) }
+    let hdr_len = if len < 16u64 { len } else { 16u64 }
+    let rhr = idx_bs_read_at_u(bs_va, 0u64, sc + 24u64, hdr_len)
+    if rhr < 0i32 { mfd_free_u(sc); return .Err(rhr) }
+    let hdr = guest_read_bytes_raw(sc + 24u64, hdr_len)
+    let hv = hdr.view_of()
+    let out_res: Result<u64, i32> = if sr_is_asf_magic(hv) {
+        sr_call_peer_ptr_u(PEER_OPEN_ASF_STREAM, [bs_va, sc + 40u64], sc + 40u64)
+    } else if sr_is_riff_fourcc(hv, 0x41u8, 0x56u8, 0x49u8, 0x20u8) {
+        sr_call_peer_ptr_u(PEER_OPEN_AVI_STREAM, [bs_va, sc + 40u64], sc + 40u64)
+    } else if sr_is_mp4_magic(hv) {
+        sr_call_peer_ptr_u(PEER_OPEN_MP4_STREAM, [bs_va, sc + 40u64], sc + 40u64)
+    } else if sr_is_riff_fourcc(hv, 0x57u8, 0x41u8, 0x56u8, 0x45u8) {
+        sr_call_peer_ptr_u(PEER_OPEN_AUDIO_STREAM, [bs_va, 0u64, sc + 40u64], sc + 40u64)
+    } else if hv[0] == 0xFFu8 || (hv.len() >= 3u64 && hv[0] == 0x49u8 && hv[1] == 0x44u8 && hv[2] == 0x33u8) {
+        sr_call_peer_ptr_u(PEER_OPEN_AUDIO_STREAM, [bs_va, 1u64, sc + 40u64], sc + 40u64)
+    } else {
+        .Err(SR_HR_UNSUP_BS)
+    }
+    let _ = mfd_com_call_u(bs_va, 7u64, [saved_pos]) // restore caller position
+    mfd_free_u(sc)
+    out_res
+}
+
+priv fn sr_resolve_u(stream_va: u64, url_va: u64, flags: u32) -> Result<(u32, u64), i32> needs {
+    port_guest_mem.GuestMemSys, MfDHost, MfDStateLease
+} {
+    if stream_va == 0u64 && url_va == 0u64 { return .Err(E_POINTER) }
+    if (flags & (SR_IGNORE_EXT | SR_KEEP_ALIVE)) == (SR_IGNORE_EXT | SR_KEEP_ALIVE)
+        || (flags & (SR_RESOLVE_SOURCE | SR_RESOLVE_STREAM)) == (SR_RESOLVE_SOURCE | SR_RESOLVE_STREAM)
+    {
+        return .Err(SR_HR_MUTEX_FLAGS)
+    }
+    if (flags & (SR_RESOLVE_SOURCE | SR_RESOLVE_STREAM)) == 0u32 { return .Err(E_INVALIDARG) }
+    let bs_va: u64 = if stream_va != 0u64 {
+        match mfd_com_qi_u(stream_va, IID_IMFBYTE_STREAM) { .Ok(p) => p, .Err(hr) => return .Err(hr) }
+    } else {
+        let units = match read_terminated_wide_units(url_va, 4096u64, E_INVALIDARG) {
+            .Ok(u) => u
+            .Err(hr) => return .Err(hr)
+        }
+        let name = match decode_utf16_strict(units.view_of()) { .Ok(s) => s, .Err(_) => return .Err(E_INVALIDARG) }
+        if name.is_empty() { return .Err(E_INVALIDARG) }
+        let is_file = name.len() >= 5u64 && ascii_eq_ci(name[0u64..5u64], "file:")
+        let is_drive = name.len() >= 2u64 && name.byte(1u64) == 58u8 && is_ascii_alpha(name.byte(0u64))
+        if !is_drive && !is_file {
+            for i in 0u64..name.len() {
+                let c = name.byte(i)
+                if c == 47u8 || c == 92u8 { break }
+                if c == 58u8 { return .Err(SR_HR_UNSUP_SCHEME) }
+            }
+        }
+        let sc = mfd_alloc_u(16u64)
+        if sc == 0u64 { return .Err(E_OUTOFMEMORY) }
+        let path_va: u64 = url_va
+        let free_path_cotask = false
+        if is_file {
+            match sr_call_peer_ptr_u(PEER_MF_CREATE_PATH_URL, [url_va, sc], sc) {
+                .Ok(p) => { path_va = p; free_path_cotask = true }
+                .Err(hr) => { mfd_free_u(sc); return .Err(hr) }
+            }
+        }
+        let access: u64 = if (flags & SR_WRITE) != 0u32 { 3u64 } else { 1u64 }
+        let f_res = sr_call_peer_ptr_u(PEER_MF_CREATE_FILE, [access, 0u64, 0u64, path_va, sc + 8u64], sc + 8u64)
+        if free_path_cotask { let _ = MfDHost.co_task_mem_free(path_va) }
+        mfd_free_u(sc)
+        match f_res { .Ok(p) => p, .Err(hr) => return .Err(hr) }
+    }
+    if (flags & SR_RESOLVE_STREAM) != 0u32 {
+        return .Ok((SR_OBJ_STREAM, bs_va))
+    }
+    let sres = sr_open_stream_u(bs_va)
+    com_call_release_unlocked(bs_va)
+    match sres { .Ok(src) => .Ok((SR_OBJ_SOURCE, src)), .Err(hr) => .Err(hr) }
+}
+
+priv fn sr_publish(res: Result<(u32, u64), i32>, p_kind: u64, pp_obj: u64) -> i32 needs {
+    port_guest_mem.GuestMemSys
+} {
+    match res {
+        .Ok((k, o)) => { let _ = guest_wr_u32(p_kind, k); let _ = guest_wr_u64(pp_obj, o); S_OK }
+        .Err(hr) => { let _ = guest_wr_u32(p_kind, SR_OBJ_INVALID); let _ = guest_wr_u64(pp_obj, 0u64); hr }
+    }
+}
+
+priv fn resolver_dispatch_u(s: u64, a: Win64Args) -> MfDUnlockedResult needs {
+    port_guest_mem.GuestMemSys, MfDHost, MfDStateLease
+} {
+    let base = a.rcx
+    match s {
+        0u64 => {
+            if a.r8 == 0u64 || a.rdx == 0u64 { return .Handled(hr_rax(E_POINTER)) }
+            let _ = guest_wr_u64(a.r8, 0u64)
+            let .Ok(iid) = read_guest_guid(a.rdx) else { return .Handled(hr_rax(E_POINTER)) }
+            if iid != IID_IUNKNOWN && iid != IID_IMFSOURCE_RESOLVER { return .Handled(hr_rax(E_NOINTERFACE)) }
+            let .Some(st) = MfDStateLease.take() else { return .StateUnavailable }
+            let hr = match st.resolvers.remove(base) {
+                .Some(r) => { let nr = if r.refs < std.u32.MAX { r.refs + 1u32 } else { r.refs }; st.resolvers.insert(base, ResolverObj { refs: nr }); let _ = guest_wr_u64(a.r8, base); S_OK }
+                .None => E_INVALIDARG
+            }
+            MfDStateLease.put(move st)
+            .Handled(hr_rax(hr))
+        }
+        1u64 => {
+            let .Some(st) = MfDStateLease.take() else { return .StateUnavailable }
+            let n: u32 = match st.resolvers.remove(base) {
+                .Some(r) => { let nr = if r.refs < std.u32.MAX { r.refs + 1u32 } else { r.refs }; st.resolvers.insert(base, ResolverObj { refs: nr }); nr }
+                .None => 0u32
+            }
+            MfDStateLease.put(move st)
+            .Handled(n.to_u64())
+        }
+        2u64 => {
+            let .Some(st) = MfDStateLease.take() else { return .StateUnavailable }
+            let n: u32 = match st.resolvers.remove(base) {
+                .Some(r) if r.refs > 1u32 => { let nr = r.refs - 1u32; st.resolvers.insert(base, ResolverObj { refs: nr }); nr }
+                .Some(_) => { free_com_header(mut st, base); 0u32 }
+                .None => 0u32
+            }
+            MfDStateLease.put(move st)
+            .Handled(n.to_u64())
+        }
+        3u64 => { // CreateObjectFromURL(url, flags, props, pObjectType, ppObject)
+            let p_kind = a.arg(4u64)
+            let pp_obj = a.arg(5u64)
+            if p_kind == 0u64 || pp_obj == 0u64 || a.rdx == 0u64 { return .Handled(hr_rax(E_POINTER)) }
+            let _ = guest_wr_u32(p_kind, SR_OBJ_INVALID)
+            let _ = guest_wr_u64(pp_obj, 0u64)
+            .Handled(hr_rax(sr_publish(sr_resolve_u(0u64, a.rdx, a.u32(2u64)), p_kind, pp_obj)))
+        }
+        4u64 => { // CreateObjectFromByteStream(bs, url, flags, props, pObjectType, ppObject)
+            let p_kind = a.arg(5u64)
+            let pp_obj = a.arg(6u64)
+            if p_kind == 0u64 || pp_obj == 0u64 || a.rdx == 0u64 { return .Handled(hr_rax(E_POINTER)) }
+            let _ = guest_wr_u32(p_kind, SR_OBJ_INVALID)
+            let _ = guest_wr_u64(pp_obj, 0u64)
+            .Handled(hr_rax(sr_publish(sr_resolve_u(a.rdx, a.r8, a.u32(3u64)), p_kind, pp_obj)))
+        }
+        5u64 | 7u64 => { // BeginCreateObjectFromURL / BeginCreateObjectFromByteStream
+            let from_stream = s == 7u64
+            let stream_va = if from_stream { a.rdx } else { 0u64 }
+            let url_va = if from_stream { a.r8 } else { a.rdx }
+            let flags = if from_stream { a.u32(3u64) } else { a.u32(2u64) }
+            let p_cookie = if from_stream { a.arg(5u64) } else { a.arg(4u64) }
+            let cb_va = if from_stream { a.arg(6u64) } else { a.arg(5u64) }
+            let st_va = if from_stream { a.arg(7u64) } else { a.arg(6u64) }
+            if p_cookie != 0u64 { let _ = guest_wr_u64(p_cookie, 0u64) }
+            if cb_va == 0u64 || (from_stream && stream_va == 0u64) || (!from_stream && url_va == 0u64) {
+                return .Handled(hr_rax(E_POINTER))
+            }
+            let r = sr_resolve_u(stream_va, url_va, flags)
+            let (hr, kind, obj) = match r {
+                .Ok((k, o)) => (S_OK, k, o)
+                .Err(e) => (e, SR_OBJ_INVALID, 0u64)
+            }
+            let ar = match MfDHost.mf_create_async_result(obj, cb_va, st_va) {
+                .Ok(p) => p
+                .Err(e) => { if obj != 0u64 { com_call_release_unlocked(obj) }; return .Handled(hr_rax(e)) }
+            }
+            if hr < 0i32 { let _ = mfd_com_call_u(ar, 5u64, [hr.cast_unsigned().to_u64()]) }
+            let .Some(st) = MfDStateLease.take() else {
+                com_call_release_unlocked(ar)
+                if obj != 0u64 { com_call_release_unlocked(obj) }
+                return .StateUnavailable
+            }
+            st.resolver_done.insert(ar, ResolverDone { owner: base, from_stream, hr, kind, obj_va: obj })
+            MfDStateLease.put(move st)
+            let ihr = MfDHost.mf_invoke_callback(ar)
+            com_call_release_unlocked(ar)
+            .Handled(hr_rax(if ihr < 0i32 { ihr } else { S_OK }))
+        }
+        6u64 | 8u64 => { // EndCreateObjectFromURL / EndCreateObjectFromByteStream
+            let from_stream = s == 8u64
+            let ar = a.rdx
+            let p_kind = a.r8
+            let pp_obj = a.r9
+            if ar == 0u64 || p_kind == 0u64 || pp_obj == 0u64 { return .Handled(hr_rax(E_POINTER)) }
+            let .Some(st) = MfDStateLease.take() else { return .StateUnavailable }
+            let entry = st.resolver_done.remove(ar)
+            MfDStateLease.put(move st)
+            let .Some(d) = entry else { return .Handled(hr_rax(E_UNEXPECTED)) }
+            if d.owner != base || d.from_stream != from_stream {
+                if MfDStateLease.take() is .Some(st2) { st2.resolver_done.insert(ar, d); MfDStateLease.put(move st2) }
+                return .Handled(hr_rax(E_UNEXPECTED))
+            }
+            let _ = guest_wr_u32(p_kind, d.kind)
+            let _ = guest_wr_u64(pp_obj, d.obj_va)
+            .Handled(hr_rax(d.hr))
+        }
+        9u64 => .Handled(hr_rax(SR_HR_CANCELLED))
+        _ => .Handled(hr_rax(E_NOTIMPL))
+    }
+}
+
+priv fn mf_create_source_resolver_u(out_va: u64) -> MfDUnlockedResult needs {
+    port_guest_mem.GuestMemSys, MfDStateLease
+} {
+    if out_va == 0u64 { return .Handled(hr_rax(E_POINTER)) }
+    let _ = guest_wr_u64(out_va, 0u64)
+    let .Some(st) = MfDStateLease.take() else { return .StateUnavailable }
+    if !ensure_vtables(mut st) { MfDStateLease.put(move st); return .Handled(hr_rax(E_OUTOFMEMORY)) }
+    let base = alloc_com_header(mut st, [st.vtables.resolver])
+    if base == 0u64 { MfDStateLease.put(move st); return .Handled(hr_rax(E_OUTOFMEMORY)) }
+    st.resolvers.insert(base, ResolverObj { refs: 1u32 })
+    let _ = guest_wr_u64(out_va, base)
+    MfDStateLease.put(move st)
+    .Handled(hr_rax(S_OK))
+}

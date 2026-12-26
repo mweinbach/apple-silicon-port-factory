@@ -372,6 +372,43 @@ priv fn wc_call_guest_xmm2(
     if rc == port_wave_abi.WAVE_HOST_OK { .Some(rep.r0) } else { .None }
 }
 
+priv fn wc_call_guest_held(
+    self_slot: u64,
+    fn_va: u64,
+    args: [u64],
+    xmm_mask: u32,
+    x2: u64,
+) -> Option<u64> needs { port_guest_mem.GuestMemSys, port_wave_abi.WaveHostSys } {
+    let hi = fn_va >> 32u32
+    let sl = (fn_va >> 24u32) & 0xFFu64
+    let is_wmf = hi == 0xFFFF_4000u64 && sl >= 0x33u64 && sl <= 0x39u64
+    let is_mf = fn_va >= 0xFFFF_4D46_5000_0000u64 && fn_va < 0xFFFF_4D46_5000_2400u64
+    let pushed = false
+    let prev: u64 = 0u64
+    if (is_wmf || is_mf) && self_slot >= 0x93u64 && self_slot <= 0x96u64 {
+        let hreq = port_wave_abi.WaveHostReq.for_op(port_wave_abi.WAVE_OP_MF_MEDIA_OP)
+        hreq.subop = 19u64
+        hreq.a0 = 1u64
+        hreq.a1 = 1u64 << (8u64 + (self_slot - 0x93u64)).to_u32()
+        let hrep = port_wave_abi.WaveHostRep.zero()
+        if wc_call_raw(mut hreq, mut hrep, true) == port_wave_abi.WAVE_HOST_OK {
+            pushed = true
+            prev = hrep.r0
+        }
+    }
+    defer {
+        if pushed {
+            let rreq = port_wave_abi.WaveHostReq.for_op(port_wave_abi.WAVE_OP_MF_MEDIA_OP)
+            rreq.subop = 19u64
+            rreq.a0 = 2u64
+            rreq.a1 = prev
+            let rrep = port_wave_abi.WaveHostRep.zero()
+            let _ = wc_call_raw(mut rreq, mut rrep, true)
+        }
+    }
+    wc_call_guest_xmm2(fn_va, args, xmm_mask, x2)
+}
+
 priv fn wc_call_guest(
     fn_va: u64,
     args: [u64],

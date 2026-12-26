@@ -214,7 +214,10 @@ priv fn create_owned_async_result(
 ) -> Option<u64> needs { port_guest_mem.GuestMemSys, MfCoreHost } {
     let .Some(id) = alloc_obj_id(mut st) else { return .None }
     let .Some(comp_id) = alloc_progress_id(mut st) else { return .None }
-    let .Some(base) = alloc_com_header(mut st, KIND_ASYNC_RESULT, id, [VT_OWNED_ASYNC_RESULT]) else { return .None }
+    let .Some(base) = alloc_com_header_sized(mut st, KIND_ASYNC_RESULT, id, [VT_OWNED_ASYNC_RESULT], 64u64) else { return .None }
+    for off in 1u64..8u64 { let _ = guest_wr_u64(base + off * 8u64, 0u64) }
+    let _ = guest_wr_u64(base + 0x28u64, callback_va)
+    let _ = guest_wr_u32(base + 0x30u64, status_hr.cast_unsigned())
     if callback_va != 0u64 { com_add_ref(mut st, callback_va) }
     if state_va != 0u64 { com_add_ref(mut st, state_va) }
     if object_va != 0u64 { com_add_ref(mut st, object_va) }
@@ -284,7 +287,9 @@ priv fn dispatch_owned_async_result_slot(mut st: MfCoreState, slot: u32, a: Win6
         }
         5u32 => { // SetStatus
             if st.async_results.remove(e.id) is .Some(r_c) { let r = r_c;
-                r.status_hr = a.i32(1u64)
+                let st_hr = a.i32(1u64)
+                r.status_hr = st_hr
+                let _ = guest_wr_u32(r.base + 0x30u64, st_hr.cast_unsigned())
                 st.async_results.insert(e.id, r)
                 hr_to_rax(S_OK)
             } else { hr_to_rax(E_INVALIDARG) }
@@ -662,6 +667,7 @@ priv fn asf_plugin_begin(
         .Ok(b) => b
         .Err(hr) => return hr
     }
+    if is_own_com_va(st, bs_ref) { return E_INVALIDARG }
     if validate_byte_stream_slots(st, bs_ref) is .Err(hr) {
         com_release(mut st, bs_ref)
         return hr

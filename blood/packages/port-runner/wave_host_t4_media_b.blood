@@ -594,7 +594,12 @@ priv fn wave_media_op_open_indexed(
         rep.r1 = port_guest_mem.GuestMemSys.rd_u64(out_va)
         return port_wave_abi.WAVE_HOST_OK
     }
-    // Honest E_NOTIMPL when `wmf:open_indexed_stream` peer service is not yet registered.
+    let (drc, dr) = wave_media_call_va(ctx, WM_PEER_MF_D_OPEN_INDEXED, pa)
+    if drc == port_wave_abi.WAVE_HOST_OK {
+        rep.r0 = u32_lo(dr.r0).to_u64()
+        rep.r1 = port_guest_mem.GuestMemSys.rd_u64(out_va)
+        return port_wave_abi.WAVE_HOST_OK
+    }
     rep.r0 = WM_HR_E_NOTIMPL
     rep.r1 = 0u64
     port_wave_abi.WAVE_HOST_OK
@@ -716,53 +721,6 @@ priv fn wave_media_probe_u64(h: RunnerHandle, va: u64) -> Option<u64> needs { po
     (try port_guest_mem.probe_ld64(va)).ok()
 }
 
-priv fn wave_media_ensure_thunk(ctx: WaveHostCtx) -> u64 needs { RunnerHostServices } {
-    if wave_media_kv_get(ctx, "async_thunk") is .Some(v) {
-        if v != 0u64 { return v }
-    }
-    // Reloc-free Win64 PTP_SIMPLE_CALLBACK (rcx=inst, rdx=pkt[96B]):
-    // optional Sleep([+0x50]), cb->Invoke(result), optional SetEvent+CloseHandle,
-    // optional cb->Release(), optional result->Release(), HeapFree(heap, 0, pkt).
-    let code: [u8; 99] = [
-        0x53u8, 0x48u8, 0x83u8, 0xECu8, 0x20u8, 0x48u8, 0x89u8, 0xD3u8, 0x48u8, 0x85u8,
-        0xDBu8, 0x74u8, 0x50u8, 0x8Bu8, 0x4Bu8, 0x50u8, 0x85u8, 0xC9u8, 0x74u8, 0x03u8,
-        0xFFu8, 0x53u8, 0x58u8, 0x48u8, 0x8Bu8, 0x0Bu8, 0x48u8, 0x8Bu8, 0x53u8, 0x18u8,
-        0xFFu8, 0x53u8, 0x08u8, 0x48u8, 0x8Bu8, 0x4Bu8, 0x28u8, 0x48u8, 0x85u8, 0xC9u8,
-        0x74u8, 0x0Au8, 0xFFu8, 0x53u8, 0x30u8, 0x48u8, 0x8Bu8, 0x4Bu8, 0x28u8, 0xFFu8,
-        0x53u8, 0x38u8, 0x48u8, 0x8Bu8, 0x0Bu8, 0x48u8, 0x8Bu8, 0x43u8, 0x10u8, 0x48u8,
-        0x85u8, 0xC0u8, 0x74u8, 0x02u8, 0xFFu8, 0xD0u8, 0x48u8, 0x8Bu8, 0x4Bu8, 0x18u8,
-        0x48u8, 0x8Bu8, 0x43u8, 0x20u8, 0x48u8, 0x85u8, 0xC0u8, 0x74u8, 0x02u8, 0xFFu8,
-        0xD0u8, 0x48u8, 0x8Bu8, 0x4Bu8, 0x48u8, 0x31u8, 0xD2u8, 0x49u8, 0x89u8, 0xD8u8,
-        0xFFu8, 0x53u8, 0x40u8, 0x48u8, 0x83u8, 0xC4u8, 0x20u8, 0x5Bu8, 0xC3u8,
-    ]
-    let raw_ps = port_guest_mem.page_size()
-    let ps = if raw_ps < 16384u64 { 16384u64 } else { raw_ps }
-    let aa: [u64; 4] = [0u64, ps, 0x3000u64, 0x04u64]
-    let (arc, ar) = wave_media_call_export(ctx, "kernel32.dll", "VirtualAlloc", aa)
-    let page = ar.r0
-    if arc != port_wave_abi.WAVE_HOST_OK || page == 0u64 { return 0u64 }
-    if (try port_guest_mem.write_from(page, code)).is_err() {
-        let fa: [u64; 3] = [page, 0u64, 0x8000u64]
-        let _ = wave_media_call_export(ctx, "kernel32.dll", "VirtualFree", fa)
-        return 0u64
-    }
-    let .Some(sc) = wave_media_scratch_alloc(16u64) else {
-        let fa: [u64; 3] = [page, 0u64, 0x8000u64]
-        let _ = wave_media_call_export(ctx, "kernel32.dll", "VirtualFree", fa)
-        return 0u64
-    }
-    defer wave_media_scratch_free(sc)
-    let pa: [u64; 4] = [page, ps, 0x20u64, sc.0]
-    let (prc, pr) = wave_media_call_export(ctx, "kernel32.dll", "VirtualProtect", pa)
-    if prc != port_wave_abi.WAVE_HOST_OK || pr.r0 == 0u64 {
-        let fa: [u64; 3] = [page, 0u64, 0x8000u64]
-        let _ = wave_media_call_export(ctx, "kernel32.dll", "VirtualFree", fa)
-        return 0u64
-    }
-    wave_media_kv_set(ctx, "async_thunk", page, 1u64)
-    page
-}
-
 priv fn wave_media_dup_event(
     ctx: WaveHostCtx,
     has_cb: bool,
@@ -801,141 +759,7 @@ priv fn wave_media_dispatch_async(
     result_va: u64,
     delay_ms: u64,
 ) -> (i32, u64) needs { RunnerHostServices } {
-    let saved = win32_rt_base.tls_get_last_error()
-    defer win32_rt_base.tls_set_last_error(saved)
-    let .Some(vtbl) = wave_media_probe_u64(ctx.h, result_va) else {
-        return (port_wave_abi.WAVE_HOST_OK, WM_HR_E_INVALIDARG)
-    }
-    let .Some(cb_va) = wave_media_probe_u64(ctx.h, result_va + 0x28u64) else {
-        return (port_wave_abi.WAVE_HOST_OK, WM_HR_E_INVALIDARG)
-    }
-    let .Some(h_event) = wave_media_probe_u64(ctx.h, result_va + 0x38u64) else {
-        return (port_wave_abi.WAVE_HOST_OK, WM_HR_E_INVALIDARG)
-    }
-    let .Some(fn0) = wave_media_probe_u64(ctx.h, vtbl) else {
-        return (port_wave_abi.WAVE_HOST_OK, WM_HR_E_INVALIDARG)
-    }
-    let .Some(fn1) = wave_media_probe_u64(ctx.h, vtbl + 8u64) else {
-        return (port_wave_abi.WAVE_HOST_OK, WM_HR_E_INVALIDARG)
-    }
-    let .Some(fn2) = wave_media_probe_u64(ctx.h, vtbl + 16u64) else {
-        return (port_wave_abi.WAVE_HOST_OK, WM_HR_E_INVALIDARG)
-    }
-    if fn0 == 0u64 { return (port_wave_abi.WAVE_HOST_OK, WM_HR_E_INVALIDARG) }
-    if (fn0 & W2_PREFIX_MASK) == W2_PREFIX_VAL && w2_slot_of(fn0) == WM_SLOT_MFPLAT_CORE {
-        return (port_wave_abi.WAVE_HOST_NOT_SUPPORTED, WM_HR_E_NOTIMPL)
-    }
-    let is_native_mf = fn0 >= win32_mf.DISPATCH_BASE && fn0 < win32_mf.DISPATCH_END
-    let cb_add: u64 = 0u64
-    let cb_rel: u64 = 0u64
-    let cb_inv: u64 = 0u64
-    if cb_va != 0u64 {
-        let .Some(cvt) = wave_media_probe_u64(ctx.h, cb_va) else {
-            return (port_wave_abi.WAVE_HOST_OK, WM_HR_E_INVALIDARG)
-        }
-        let .Some(ca) = wave_media_probe_u64(ctx.h, cvt + 8u64) else {
-            return (port_wave_abi.WAVE_HOST_OK, WM_HR_E_INVALIDARG)
-        }
-        let .Some(cr) = wave_media_probe_u64(ctx.h, cvt + 16u64) else {
-            return (port_wave_abi.WAVE_HOST_OK, WM_HR_E_INVALIDARG)
-        }
-        let .Some(ci) = wave_media_probe_u64(ctx.h, cvt + 32u64) else {
-            return (port_wave_abi.WAVE_HOST_OK, WM_HR_E_INVALIDARG)
-        }
-        if ci == 0u64 { return (port_wave_abi.WAVE_HOST_OK, WM_HR_E_INVALIDARG) }
-        cb_add = ca
-        cb_rel = cr
-        cb_inv = ci
-    }
-    let dup_ev: u64 = if is_native_mf && cb_va != 0u64 {
-        0u64
-    } else {
-        match wave_media_dup_event(ctx, cb_va != 0u64, h_event) {
-            .Ok(v) => v
-            .Err(hr) => return (port_wave_abi.WAVE_HOST_OK, hr)
-        }
-    }
-    if cb_va == 0u64 {
-        if dup_ev == 0u64 { return (port_wave_abi.WAVE_HOST_OK, WM_HR_E_INVALIDARG) }
-        if delay_ms > 0u64 {
-            wave_media_close_h(ctx, dup_ev)
-            return (port_wave_abi.WAVE_HOST_NOT_SUPPORTED, WM_HR_E_NOTIMPL)
-        }
-        let sa: [u64; 1] = [dup_ev]
-        let _ = wave_media_call_export(ctx, "kernel32.dll", "SetEvent", sa)
-        wave_media_close_h(ctx, dup_ev)
-        return (port_wave_abi.WAVE_HOST_OK, WM_HR_S_OK)
-    }
-    if ctx.ext_tx.is_empty() {
-        wave_media_close_h(ctx, dup_ev)
-        return (port_wave_abi.WAVE_HOST_NOT_SUPPORTED, WM_HR_E_NOTIMPL)
-    }
-    let thunk_va = wave_media_ensure_thunk(ctx)
-    let set_ev_va = wave_resolve_export_va(ctx.h, "kernel32.dll", "SetEvent") ?? 0u64
-    let close_va = wave_resolve_export_va(ctx.h, "kernel32.dll", "CloseHandle") ?? 0u64
-    let hfree_va = wave_resolve_export_va(ctx.h, "kernel32.dll", "HeapFree") ?? 0u64
-    let sleep_va = wave_resolve_export_va(ctx.h, "kernel32.dll", "Sleep") ?? 0u64
-    let empty: [u64; 0] = []
-    let (_, hr_heap) = wave_media_call_export(ctx, "kernel32.dll", "GetProcessHeap", empty)
-    let proc_heap = hr_heap.r0
-    if thunk_va == 0u64 || set_ev_va == 0u64 || close_va == 0u64 || hfree_va == 0u64 || sleep_va == 0u64 || proc_heap == 0u64 {
-        wave_media_close_h(ctx, dup_ev)
-        return (port_wave_abi.WAVE_HOST_OK, WM_HR_E_OUTOFMEMORY)
-    }
-    let ha: [u64; 3] = [proc_heap, 8u64, 96u64]
-    let (hrc, hrp) = wave_media_call_export(ctx, "kernel32.dll", "HeapAlloc", ha)
-    let pkt = hrp.r0
-    if hrc != port_wave_abi.WAVE_HOST_OK || pkt == 0u64 {
-        wave_media_close_h(ctx, dup_ev)
-        return (port_wave_abi.WAVE_HOST_OK, WM_HR_E_OUTOFMEMORY)
-    }
-    let ra: [u64; 1] = [result_va]
-    let (rrc, _) = wave_media_call_va(ctx, fn1, ra)
-    if rrc != port_wave_abi.WAVE_HOST_OK {
-        let fa: [u64; 3] = [proc_heap, 0u64, pkt]
-        let _ = wave_media_call_export(ctx, "kernel32.dll", "HeapFree", fa)
-        wave_media_close_h(ctx, dup_ev)
-        return (if rrc == port_wave_abi.WAVE_HOST_BUSY_REENTRANT { port_wave_abi.WAVE_HOST_NOT_SUPPORTED } else { port_wave_abi.WAVE_HOST_OK }, WM_HR_E_INVALIDARG)
-    }
-    let pkt_cb_rel = cb_rel
-    if cb_add != 0u64 {
-        let ca: [u64; 1] = [cb_va]
-        let (crc, _) = wave_media_call_va(ctx, cb_add, ca)
-        if crc == port_wave_abi.WAVE_HOST_BUSY_REENTRANT && is_native_mf {
-            // Native `win32-mf` `IMFAsyncResult` already retains `cb_va` past `Invoke`.
-            pkt_cb_rel = 0u64
-        } else if crc != port_wave_abi.WAVE_HOST_OK {
-            if fn2 != 0u64 { let _ = wave_media_call_va(ctx, fn2, ra) }
-            let fa: [u64; 3] = [proc_heap, 0u64, pkt]
-            let _ = wave_media_call_export(ctx, "kernel32.dll", "HeapFree", fa)
-            wave_media_close_h(ctx, dup_ev)
-            return (if crc == port_wave_abi.WAVE_HOST_BUSY_REENTRANT { port_wave_abi.WAVE_HOST_NOT_SUPPORTED } else { port_wave_abi.WAVE_HOST_OK }, WM_HR_E_INVALIDARG)
-        }
-    }
-    port_guest_mem.GuestMemSys.wr_u64(pkt + 0x00u64, cb_va)
-    port_guest_mem.GuestMemSys.wr_u64(pkt + 0x08u64, cb_inv)
-    port_guest_mem.GuestMemSys.wr_u64(pkt + 0x10u64, pkt_cb_rel)
-    port_guest_mem.GuestMemSys.wr_u64(pkt + 0x18u64, result_va)
-    port_guest_mem.GuestMemSys.wr_u64(pkt + 0x20u64, fn2)
-    port_guest_mem.GuestMemSys.wr_u64(pkt + 0x28u64, dup_ev)
-    port_guest_mem.GuestMemSys.wr_u64(pkt + 0x30u64, set_ev_va)
-    port_guest_mem.GuestMemSys.wr_u64(pkt + 0x38u64, close_va)
-    port_guest_mem.GuestMemSys.wr_u64(pkt + 0x40u64, hfree_va)
-    port_guest_mem.GuestMemSys.wr_u64(pkt + 0x48u64, proc_heap)
-    port_guest_mem.GuestMemSys.wr_u32(pkt + 0x50u64, u32_lo(delay_ms))
-    port_guest_mem.GuestMemSys.wr_u32(pkt + 0x54u64, 0u32)
-    port_guest_mem.GuestMemSys.wr_u64(pkt + 0x58u64, sleep_va)
-    let ta: [u64; 3] = [thunk_va, pkt, 0u64]
-    let (trc, tr) = wave_media_call_export(ctx, "kernel32.dll", "TrySubmitThreadpoolCallback", ta)
-    if trc == port_wave_abi.WAVE_HOST_OK && tr.r0 != 0u64 {
-        return (port_wave_abi.WAVE_HOST_OK, WM_HR_S_OK)
-    }
-    if pkt_cb_rel != 0u64 { let ca: [u64; 1] = [cb_va]; let _ = wave_media_call_va(ctx, pkt_cb_rel, ca) }
-    if fn2 != 0u64 { let _ = wave_media_call_va(ctx, fn2, ra) }
-    let fa: [u64; 3] = [proc_heap, 0u64, pkt]
-    let _ = wave_media_call_export(ctx, "kernel32.dll", "HeapFree", fa)
-    wave_media_close_h(ctx, dup_ev)
-    (port_wave_abi.WAVE_HOST_OK, WM_HR_E_OUTOFMEMORY)
+    wave_media_dispatch_async_ex(ctx, result_va, 0u32, delay_ms, false, false, true)
 }
 
 priv fn wave_media_op_schedule_ex(
@@ -943,39 +767,7 @@ priv fn wave_media_op_schedule_ex(
     req: port_wave_abi.WaveHostReq,
     mut rep: port_wave_abi.WaveHostRep,
 ) -> i32 needs { RunnerHostServices } {
-    if req.a0 == 0u64 { rep.r0 = WM_HR_E_INVALIDARG; return port_wave_abi.WAVE_HOST_OK }
-    let phr = wave_media_platform_hr(ctx)
-    if phr != WM_HR_S_OK { rep.r0 = phr; return port_wave_abi.WAVE_HOST_OK }
-    let t = req.a1.cast_signed()
-    let delay_ms: u64 = if t <= 0i64 {
-        if t == std.i64.MIN { 0x8000_0000_0000_0000u64 } else { (0i64 - t).cast_unsigned() }
-    } else {
-        let now_ms = win32_ntdll.timestamp_to_filetime(std.sys.Clock.wall()) / 10_000u64
-        if req.a1 > now_ms { req.a1 - now_ms } else { 0u64 }
-    }
-    if delay_ms > 2000u64 {
-        let .Some(cb_va) = wave_media_probe_u64(ctx.h, req.a0 + 0x28u64) else {
-            rep.r0 = WM_HR_E_INVALIDARG; return port_wave_abi.WAVE_HOST_OK
-        }
-        if cb_va == 0u64 { return port_wave_abi.WAVE_HOST_NOT_SUPPORTED }
-        let .Some(sc) = wave_media_scratch_alloc(16u64) else {
-            rep.r0 = WM_HR_E_OUTOFMEMORY; return port_wave_abi.WAVE_HOST_OK
-        }
-        defer wave_media_scratch_free(sc)
-        port_guest_mem.GuestMemSys.wr_u64(sc.0, 0u64)
-        let saved = win32_rt_base.tls_get_last_error()
-        defer win32_rt_base.tls_set_last_error(saved)
-        let a: [u64; 4] = [cb_va, 0u64, req.a1, sc.0]
-        let (rc, r) = wave_media_call_export(ctx, "mfplat.dll", "MFScheduleWorkItem", a)
-        rep.r0 = if rc == port_wave_abi.WAVE_HOST_OK { u32_lo(r.r0).to_u64() } else { WM_HR_E_NOTIMPL }
-        rep.r1 = port_guest_mem.GuestMemSys.rd_u64(sc.0)
-        return port_wave_abi.WAVE_HOST_OK
-    }
-    let (drc, hr) = wave_media_dispatch_async(ctx, req.a0, delay_ms)
-    if drc != port_wave_abi.WAVE_HOST_OK { return drc }
-    rep.r0 = hr
-    if hr == WM_HR_S_OK { rep.r1 = wave_media_kv_next_key(ctx) }
-    port_wave_abi.WAVE_HOST_OK
+    wave_media_op_schedule_ex_v2(ctx, req, mut rep)
 }
 
 priv fn wave_media_op_mf(
@@ -994,7 +786,7 @@ priv fn wave_media_op_mf(
             defer wave_media_scratch_free(sc)
             port_guest_mem.GuestMemSys.wr_u64(sc.0, 0u64)
             let a: [u64; 2] = [req.a0, sc.0]
-            let (rc, r) = wave_media_peer_call_named(ctx, "wcodecs:create_asf_streaming_media_sink", req.a1, a)
+            let (rc, r) = wave_media_call_va(ctx, 0xFFFF_4000_93F0_0010u64, a)
             rep.r0 = if rc == port_wave_abi.WAVE_HOST_OK { u32_lo(r.r0).to_u64() } else { WM_HR_E_NOTIMPL }
             rep.r1 = port_guest_mem.GuestMemSys.rd_u64(sc.0)
             port_wave_abi.WAVE_HOST_OK
@@ -1062,15 +854,16 @@ priv fn wave_media_op_mf(
         }
         24u64 => {
             if req.a0 == 0u64 { rep.r0 = WM_HR_E_POINTER; return port_wave_abi.WAVE_HOST_OK }
-            let (drc, hr) = wave_media_dispatch_async(ctx, req.a0, 0u64)
+            let (drc, hr) = wave_media_dispatch_async_ex(ctx, req.a0, 0u32, 0u64, req.a1 != 0u64, false, true)
             if drc != port_wave_abi.WAVE_HOST_OK { return drc }
             rep.r0 = hr
             port_wave_abi.WAVE_HOST_OK
         }
         25u64 => {
-            let tid = wave_media_self_tid()
+            let teb = win32_rt_base.tls_get_teb()
+            let tk = if teb != 0u64 { teb } else { wave_media_self_tid() }
             let want = u32_lo(req.a0).to_u64()
-            let is_q = match wave_media_kv_get(ctx, "qtid:$tid") {
+            let is_q = match wave_media_kv_get(ctx, "qtid:$tk") {
                 .Some(q) => q != 0u64 && (want == 0u64 || q == want)
                 .None => false
             }
@@ -1079,7 +872,7 @@ priv fn wave_media_op_mf(
         }
         26u64 => {
             rep.r0 = 1u64
-            rep.r1 = win32_mf.MF_VERSION.to_u64()
+            rep.r1 = wave_media_kv_get(ctx, "plat_ver") ?? 0u64
             port_wave_abi.WAVE_HOST_OK
         }
         27u64 => {
@@ -1089,7 +882,7 @@ priv fn wave_media_op_mf(
             let raw_q = u32_lo(req.a0)
             let qid = if (raw_q & 0xFFFF_0000u32) == 0u32 && !wave_media_is_builtin_wq(raw_q) { 1u32 } else { raw_q }
             if !wave_media_wq_exists(ctx, qid) { rep.r0 = WM_HR_MF_E_INVALID_WQ; return port_wave_abi.WAVE_HOST_OK }
-            let (drc, hr) = wave_media_dispatch_async(ctx, req.a2, 0u64)
+            let (drc, hr) = wave_media_dispatch_async_ex(ctx, req.a2, qid, 0u64, false, false, true)
             if drc != port_wave_abi.WAVE_HOST_OK { return drc }
             rep.r0 = hr
             port_wave_abi.WAVE_HOST_OK
@@ -1136,6 +929,11 @@ priv fn wave_media_op_mf(
             rep.r1 = if exists { 1u64 } else { 0u64 }
             port_wave_abi.WAVE_HOST_OK
         }
+        15u64 => wave_media_op_pump_mfplat(ctx, mut rep)
+        16u64 => wave_media_op_put_work_shard(ctx, req, mut rep)
+        17u64 => wave_media_op_sched_work_shard(ctx, req, mut rep)
+        18u64 => wave_media_op_put_wait_shard(ctx, req, mut rep)
+        19u64 => wave_media_op_thread_state(ctx, req, mut rep)
         _ => port_wave_abi.WAVE_HOST_NOT_SUPPORTED
     }
 }
@@ -1170,7 +968,7 @@ priv fn wave_media_op_compressed_audio_sink(
         return port_wave_abi.WAVE_HOST_OK
     }
     let pa: [u64; 4] = [kind, stream_va, mt_va, sc.0]
-    let (prc, pr) = wave_media_peer_call_named(ctx, "wcodecs:create_compressed_audio_sink", req.a3, pa)
+    let (prc, pr) = wave_media_call_va(ctx, 0xFFFF_4000_93F0_0000u64, pa)
     rep.r0 = if prc == port_wave_abi.WAVE_HOST_OK { u32_lo(pr.r0).to_u64() } else { WM_HR_E_NOTIMPL }
     rep.r1 = port_guest_mem.GuestMemSys.rd_u64(sc.0)
     port_wave_abi.WAVE_HOST_OK

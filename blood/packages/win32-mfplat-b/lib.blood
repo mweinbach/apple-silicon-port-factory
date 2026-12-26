@@ -33,7 +33,7 @@ pub const DISPATCH_END: u64 = DISPATCH_BASE + (EXPORT_COUNT * DISPATCH_STRIDE)
 /// Base VA of internal COM vtable dispatch tokens (inside slot `0x38` band).
 pub const COM_VTABLE_BASE: u64 = DISPATCH_BASE + 0x0001_0000u64
 /// Total internal COM vtable dispatch token slots.
-pub const COM_VTABLE_COUNT: u64 = 321u64
+pub const COM_VTABLE_COUNT: u64 = 352u64
 /// Exclusive upper bound of internal COM vtable dispatch tokens.
 pub const COM_VTABLE_END: u64 = COM_VTABLE_BASE + (COM_VTABLE_COUNT * DISPATCH_STRIDE)
 
@@ -72,6 +72,10 @@ priv const VT_RATE_MATCH_BASE: u64 = 282u64    // 5 slots: IMFClockRateMatch
 priv const VT_HOST_TASK_BASE: u64 = 287u64     // 5 slots: IMFAsyncCallback (HostByNameTask)
 priv const VT_SOCKET_BASE: u64 = 292u64        // 21 slots: ISocket (IMFNetChannel)
 priv const VT_LISTENER_BASE: u64 = 313u64      // 8 slots: ISocketListener
+priv const VT_DXGIBUF_MEDIA_BASE: u64 = 321u64 // 8 slots: IMFMediaBuffer (DXGI)
+priv const VT_DXGIBUF_2D_BASE: u64 = 329u64    // 12 slots: IMF2DBuffer2 (DXGI)
+priv const VT_DXGIBUF_DXGI_BASE: u64 = 341u64  // 7 slots: IMFDXGIBuffer
+priv const VT_DXGIBUF_SVC_BASE: u64 = 348u64   // 4 slots: IMFGetService (DXGI)
 
 // ---------------------------------------------------------------------------
 // HRESULT, Win32, Winsock, and Media Foundation constants
@@ -435,6 +439,10 @@ pub service MfplatBHost default MfplatBHost.Unavailable {
         generation: u64,
     ) -> i32
     fn submit_accept_op(op_id: u64, listen_sock: u64, family: u16, generation: u64) -> i32
+    fn plat_vm_alloc_rw(size: u64) -> Option<u64>
+    fn plat_vm_protect(base: u64, size: u64, readonly: bool) -> bool
+    fn plat_vm_free(base: u64, size: u64)
+    fn set_queue_thread(queue_id: u32)
 }
 
 /// Fail-closed default `MfplatBHost` layer when no external host is wired.
@@ -508,6 +516,10 @@ pub layer MfplatBHost.Unavailable: MfplatBHost {
         E_NOTIMPL
     }
     fn submit_accept_op(_op_id: u64, _lsock: u64, _fam: u16, _gen: u64) -> i32 { E_NOTIMPL }
+    fn plat_vm_alloc_rw(_size: u64) -> Option<u64> { .None }
+    fn plat_vm_protect(_base: u64, _size: u64, _readonly: bool) -> bool { false }
+    fn plat_vm_free(_base: u64, _size: u64) {}
+    fn set_queue_thread(_queue_id: u32) {}
 }
 
 // ---------------------------------------------------------------------------
@@ -540,6 +552,10 @@ priv struct ComVtables {
     host_task: u64 = 0u64
     socket: u64 = 0u64
     listener: u64 = 0u64
+    dxgibuf_media: u64 = 0u64
+    dxgibuf_2d: u64 = 0u64
+    dxgibuf_dxgi: u64 = 0u64
+    dxgibuf_svc: u64 = 0u64
 }
 
 // attributes.blood
@@ -922,7 +938,9 @@ pub struct MfplatBState {
     priv local_mfts: Vec<LocalMftEntry>
     priv mem_streams: Map<u64, MemStreamEntry>
     priv surfbufs: Map<u64, SurfaceBufEntry>
+    priv dxgi_bufs: Map<u64, DxgiBufEntry>
     priv allocators: Map<u64, AllocatorEntry>
+    priv manager_refs: Map<u64, u32>
     priv leases: Map<u64, SampleLeaseEntry>
     priv clocks: Map<u64, ClockEntry>
 
@@ -930,6 +948,7 @@ pub struct MfplatBState {
     priv plat_active: Option<PlatformMirror>
     priv plat_retired_gen: u64
     priv plat_tombstones: Vec<u64>
+    priv plat_host_vm: bool
 
     // host115
     priv pending_ios: u64
@@ -973,12 +992,15 @@ pub fn MfplatBState.new() -> MfplatBState needs { port_guest_mem.GuestMemSys } f
         local_mfts: Vec.new()
         mem_streams: Map.new()
         surfbufs: Map.new()
+        dxgi_bufs: Map.new()
         allocators: Map.new()
+        manager_refs: Map.new()
         leases: Map.new()
         clocks: Map.new()
         plat_active: .None
         plat_retired_gen: 0u64
         plat_tombstones: Vec.new()
+        plat_host_vm: false
         pending_ios: 0u64
         pending_io_bytes: 0u64
         host_ops: Map.new()
@@ -1002,13 +1024,15 @@ pub fn MfplatBState.is_destroyed(state: MfplatBState) -> bool {
 pub fn MfplatBState.destroy(mut state: MfplatBState) needs { port_guest_mem.GuestMemSys } {
     if state.destroyed { return }
     state.destroyed = true
-    if state.plat_active is .Some(m) {
-        let _ = (try port_guest_mem.vm_free(m.base_va, PLATFORM_PAGE_CHUNK)).is_ok()
+    if !state.plat_host_vm {
+        if state.plat_active is .Some(m) {
+            let _ = (try port_guest_mem.vm_free(m.base_va, PLATFORM_PAGE_CHUNK)).is_ok()
+        }
+        for va in state.plat_tombstones {
+            let _ = (try port_guest_mem.vm_free(va, PLATFORM_PAGE_CHUNK)).is_ok()
+        }
     }
     state.plat_active = .None
-    for va in state.plat_tombstones {
-        let _ = (try port_guest_mem.vm_free(va, PLATFORM_PAGE_CHUNK)).is_ok()
-    }
     state.plat_tombstones.clear()
     state.task_ptrs.clear()
     state.vtables = ComVtables {}
@@ -1033,6 +1057,7 @@ pub fn MfplatBState.destroy(mut state: MfplatBState) needs { port_guest_mem.Gues
     state.mem_streams.clear()
     state.surfbufs.clear()
     state.allocators.clear()
+    state.manager_refs.clear()
     state.leases.clear()
     state.clocks.clear()
     state.pending_ios = 0u64

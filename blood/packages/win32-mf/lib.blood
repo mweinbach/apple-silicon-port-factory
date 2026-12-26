@@ -1432,6 +1432,16 @@ priv fn read_propvariant(
         let .Some(bytes) = guest_read_bytes(ptr, cnt.to_u64()) else { return .None }
         return .Some(.VtBlob(move bytes))
     }
+    let vt_u32_vec: u16 = VT_VECTOR | VT_UI4
+    if vt == vt_u32_vec {
+        let .Some(cnt) = guest_rd_u32(va + 8) else { return .None }
+        let .Some(ptr) = guest_rd_u64(va + 16) else { return .None }
+        let nbytes = cnt.to_u64() * 4u64
+        if nbytes > MAX_ATTR_BLOB_BYTES { return .None }
+        if cnt > 0u32 && ptr == 0 { return .None }
+        let .Some(bytes) = guest_read_bytes(ptr, nbytes) else { return .None }
+        return .Some(.VecU32(move bytes))
+    }
     .None
 }
 
@@ -1476,6 +1486,23 @@ priv fn write_propvariant(
             write_propvariant_bytes(mut state, va, vt, bytes)
         }
         .VtBlob(bytes) => write_propvariant_bytes(mut state, va, VT_BLOB, bytes)
+        .VecU32(bytes) => {
+            let vt: u16 = VT_VECTOR | VT_UI4
+            let cnt = (bytes.len() / 4u64).to_u32()
+            let ptr: u64 = if bytes.is_empty() { 0u64 } else {
+                let .Some(p) = heap_alloc_bytes(mut state, bytes.len()) else { return E_OUTOFMEMORY }
+                if !guest_write_bytes(p, bytes.view_of()) {
+                    let _ = heap_free_bytes(mut state, p)
+                    return E_POINTER
+                }
+                p
+            }
+            if !guest_wr_u16(va, vt) || !guest_wr_u32(va + 8, cnt) || !guest_wr_u64(va + 16, ptr) {
+                if ptr != 0u64 { let _ = heap_free_bytes(mut state, ptr) }
+                return E_POINTER
+            }
+            S_OK
+        }
         .Unknown(ptr) => {
             maybe_add_ref(mut state, ptr)
             if !guest_wr_u16(va, VT_UNKNOWN) || !guest_wr_u64(va + 8, ptr) {
@@ -2256,7 +2283,11 @@ pub fn mt_is_equal(
         flags |= MF_MEDIATYPE_EQUAL_MAJOR_TYPES
         let sub_a = attr_get_dup(state, a_slot.attr_idx, MF_MT_SUBTYPE)
         let sub_b = attr_get_dup(state, b_slot.attr_idx, MF_MT_SUBTYPE)
-        let sub_eq = if sub_a is .Some(.Guid(sa)) && sub_b is .Some(.Guid(sb)) { sa == sb } else { false }
+        let sub_eq = match (sub_a, sub_b) {
+            (.Some(.Guid(sa)), .Some(.Guid(sb))) => sa == sb
+            (.None, .None) => true
+            _ => false
+        }
         if sub_eq {
             flags |= MF_MEDIATYPE_EQUAL_FORMAT_TYPES
             let sa = state.attr_stores[a_slot.attr_idx.to_u64()]

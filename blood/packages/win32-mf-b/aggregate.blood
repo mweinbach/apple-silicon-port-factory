@@ -166,6 +166,43 @@ priv fn agg_source_finalize_if_dead(mut state: MfBState, idx: u64) needs {
     for p in rels { com_call_release(mut state, p) }
 }
 
+priv fn agg_copy_attrs_into(
+    mut state: MfBState,
+    src_va: u64,
+    dst_va: u64,
+    dst_attr_idx: u64,
+) -> i32 needs { port_guest_mem.GuestMemSys, MfBHost } {
+    let sc = priv_alloc_zero(mut state, 48u64)
+    if sc == 0u64 { return E_OUTOFMEMORY }
+    let chr = com_call1(mut state, src_va, 30u64, sc) // GetCount
+    if chr < 0i32 {
+        priv_free(mut state, sc)
+        return chr
+    }
+    let count = port_guest_mem.GuestMemSys.rd_u32(sc)
+    let key_va = sc + 8u64
+    let pv_va = sc + 24u64
+    let hr = S_OK
+    for i in 0u32..count {
+        port_guest_mem.GuestMemSys.wr_u64(pv_va, 0u64)
+        port_guest_mem.GuestMemSys.wr_u64(pv_va + 8u64, 0u64)
+        port_guest_mem.GuestMemSys.wr_u64(pv_va + 16u64, 0u64)
+        let ghr = com_call3(mut state, src_va, 31u64, i.to_u64(), key_va, pv_va) // GetItemByIndex
+        if ghr < 0i32 {
+            hr = ghr
+            break
+        }
+        let shr = attr_dispatch_slot(mut state, dst_attr_idx, 18u64, Win64Args.from_regs(dst_va, key_va, pv_va, 0u64, 0u64))
+        let _ = MfBHost.prop_variant_clear(pv_va)
+        if shr < 0i32 {
+            hr = shr
+            break
+        }
+    }
+    priv_free(mut state, sc)
+    hr
+}
+
 /// Expose `original_sd_va` under a remapped `stream_id` while sharing its media type handler.
 /// Transfers ownership of `original_sd_va` on success; caller retains on error.
 pub fn expose_stream_descriptor(
@@ -189,7 +226,7 @@ pub fn expose_stream_descriptor(
         original_va: original_sd_va
     })
     state.agg_desc_by_va.insert(va, idx)
-    let chr = com_call1(mut state, original_sd_va, 32u64, va)
+    let chr = agg_copy_attrs_into(mut state, original_sd_va, va, attr_idx)
     if chr < 0i32 {
         // Detach without releasing caller's original_sd_va
         state.agg_descs[idx].original_va = 0u64
@@ -251,17 +288,34 @@ priv fn dispatch_agg_desc(mut state: MfBState, slot: u64, a: Win64Args) -> u64 n
     hresult_to_rax(E_NOTIMPL)
 }
 
+priv fn agg_desc_refs_sum(state: MfBState) -> u64 {
+    let sum = 0u64
+    for i in 0u64..state.agg_descs.len() {
+        if state.agg_descs[i].alive { sum += state.agg_descs[i].refs.to_u64() }
+    }
+    sum
+}
+
 priv fn agg_descriptor_at(mut state: MfBState, pd_va: u64, i: u64) -> Result<(bool, u64), i32> needs {
     port_guest_mem.GuestMemSys, MfBHost
 } {
     let sc = priv_alloc_zero(mut state, 16u64)
     if sc == 0u64 { return .Err(E_OUTOFMEMORY) }
+    let before = agg_desc_refs_sum(state)
     let hr = com_call3(mut state, pd_va, 34u64, i, sc, sc + 8u64)
     let sel = port_guest_mem.GuestMemSys.rd_u32(sc).cast_signed() != 0i32
     let item = port_guest_mem.GuestMemSys.rd_u64(sc + 8u64)
     priv_free(mut state, sc)
     if hr < 0i32 { return .Err(hr) }
-    if item == 0u64 { .Err(E_UNEXPECTED) } else { .Ok((sel, item)) }
+    if item == 0u64 { return .Err(E_UNEXPECTED) }
+    if agg_desc_refs_sum(state) == before {
+        if state.agg_desc_by_va.lookup(item) is .Some(di) {
+            if state.agg_descs[di].alive {
+                state.agg_descs[di].refs = sat_add32(state.agg_descs[di].refs, 1u32)
+            }
+        }
+    }
+    .Ok((sel, item))
 }
 
 priv fn agg_member_flags(mut state: MfBState, src_va: u64) -> Result<u32, i32> needs {
@@ -357,9 +411,14 @@ priv fn agg_drain(mut state: MfBState, idx: u64) needs { port_guest_mem.GuestMem
             let _ = com_call1(mut state, q, 6u64, notice.obj_va)
             com_call_release(mut state, notice.obj_va)
         } else if notice.kind_tag == 1u8 {
+            let s_idx_opt = state.agg_stream_by_va.lookup(notice.obj_va)
+            let before_s = if s_idx_opt is .Some(si) { state.agg_streams[si].refs } else { 0u32 }
             let args: [u64; 4] = [notice.met.to_u64(), ext_sc, 0u64, notice.obj_va]
-            let _ = com_call_raw(mut state, q, 8u64, args)
-            com_call_release(mut state, notice.obj_va)
+            let qhr = com_call_hr(mut state, q, 8u64, args, E_FAIL)
+            let after_s = if s_idx_opt is .Some(si) { state.agg_streams[si].refs } else { 0u32 }
+            if qhr < 0i32 || before_s == 0u32 || after_s > before_s {
+                com_call_release(mut state, notice.obj_va)
+            }
         } else {
             let pv_ptr = if notice.has_time {
                 let _ = guest_zero(ext_sc + 16u64, 24u64)
@@ -388,10 +447,16 @@ priv fn agg_arm_listener(mut state: MfBState, l_idx: u64, o_idx: u64) -> i32 nee
     let m_idx = state.agg_listeners[l_idx].member_idx
     let member_src = state.agg_sources[o_idx].members[m_idx].source_va
     loop {
+        let before_l = state.agg_listeners[l_idx].refs
         let hr = if state.agg_sources[o_idx].shutdown {
             MF_E_SHUTDOWN
         } else {
             com_call2(mut state, member_src, 4u64, l_va, 0u64)
+        }
+        if hr >= 0i32 && !state.agg_sources[o_idx].shutdown && state.agg_listeners[l_idx].alive
+            && state.agg_listeners[l_idx].refs == before_l
+        {
+            state.agg_listeners[l_idx].refs = sat_add32(before_l, 1u32)
         }
         if !state.agg_listeners[l_idx].alive || hr < 0i32 || !state.agg_listeners[l_idx].again {
             if state.agg_listeners[l_idx].alive {
@@ -1225,10 +1290,20 @@ pub fn mf_create_aggregate_source(
 
     let pub_vas: Vec<u64> = []
     for b in streams { pub_vas.push(b.public_va) }
+    let before_pd = agg_desc_refs_sum(state)
     let (phr, master) = MfBHost.mf_create_presentation_descriptor(pub_vas.view_of())
     if phr < 0i32 || master == 0u64 {
         agg_cleanup_partial(mut state, members, streams, 0u64, 0u64)
         return if phr < 0i32 { phr } else { E_UNEXPECTED }
+    }
+    if !pub_vas.is_empty() && agg_desc_refs_sum(state) == before_pd {
+        for pv in pub_vas {
+            if state.agg_desc_by_va.lookup(pv) is .Some(di) {
+                if state.agg_descs[di].alive {
+                    state.agg_descs[di].refs = sat_add32(state.agg_descs[di].refs, 1u32)
+                }
+            }
+        }
     }
     for i in 0u64..streams.len() {
         if streams[i].is_default {

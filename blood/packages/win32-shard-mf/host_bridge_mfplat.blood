@@ -157,12 +157,11 @@ priv layer WaveMfplatCoreHost(
     fn invoke_callback(result_va: u64) -> win32_mfplat_core.HostHrResult {
         wmf_invoke_callback(sh, result_va)
     }
+    fn schedule_async_pump() {
+        wmf_schedule_async_pump()
+    }
     fn put_waiting_work_item(event_handle: u64, priority: i32, result_va: u64) -> Result<u64, i32> {
-        let a: [u64; 3] = [event_handle, wmf_i32_u64(priority), result_va]
-        match wmf_export_hr_ptr(sh, WMF_BAND_MFPLAT_CORE, "mfplat.dll", "MFPutWaitingWorkItem", a) {
-            .Some((hr, key)) => if hr >= 0i32 { .Ok(key) } else { .Err(hr) }
-            .None => .Err(WMF_E_NOTIMPL)
-        }
+        wmf_put_waiting_work_item(sh, event_handle, priority, result_va)
     }
     fn cancel_work_item(key: u64) -> i32 {
         let a: [u64; 1] = [key]
@@ -302,6 +301,32 @@ priv layer WaveMfplatCoreHost(
         let hr = wmf_i32_lo(r0)
         if hr >= 0i32 { .Ok(port_guest_mem.GuestMemSys.rd_u64(sc.0 + 16u64)) } else { .Err(hr) }
     }
+    fn create_mem_stream(initial: [u8]) -> Option<u64> {
+        if initial.is_empty() {
+            let a: [u64; 2] = [0u64, 0u64]
+            let rep = port_wave_abi.WaveHostRep.zero()
+            if wmf_call_export(sh, WMF_BAND_MFPLAT_CORE, "shlwapi.dll", "SHCreateMemStream", a, mut rep) == port_wave_abi.WAVE_HOST_OK
+                && rep.r0 != 0u64
+            {
+                return .Some(rep.r0)
+            }
+            return .None
+        }
+        let n = initial.len()
+        if n > std.u32.MAX.to_u64() { return .None }
+        let .Some(sc) = wmf_alloc_scratch(n) else { return .None }
+        defer wmf_free_scratch(sc)
+        if (try port_guest_mem.write_from(sc.0, initial)).is_err() { return .None }
+        let a: [u64; 2] = [sc.0, n]
+        let rep = port_wave_abi.WaveHostRep.zero()
+        if wmf_call_export(sh, WMF_BAND_MFPLAT_CORE, "shlwapi.dll", "SHCreateMemStream", a, mut rep) == port_wave_abi.WAVE_HOST_OK
+            && rep.r0 != 0u64
+        {
+            .Some(rep.r0)
+        } else {
+            .None
+        }
+    }
     fn variant_change_type(pv_dst_va: u64, pv_src_va: u64, flags: u16, vt_target: u16) -> i32 {
         let a: [u64; 4] = [pv_dst_va, pv_src_va, flags.to_u64(), vt_target.to_u64()]
         match wmf_fwd_r0(port_wave_abi.WAVE_OP_VARIANT_OP, 4u64, a) {
@@ -401,6 +426,45 @@ priv layer WaveMfplatCoreHost(
                 .Reentrant | .Contended | .Invalid => WMF_E_NOTIMPL
             }
         }
+    }
+    fn sd_snapshot_media_types(sd_va: u64) -> Result<Vec<u64>, i32> {
+        sh.with { tbl =>
+            match tbl.claim<Vec<win32_mfplat_b.MfplatBState>>(SLOT_MFPLAT_B, 0u64) {
+                .Claimed { lease, value } => {
+                    let res = if value.is_empty() {
+                        Result.Err(WMF_E_INVALIDARG)
+                    } else {
+                        win32_mfplat_b.sd_snapshot_media_types(value[0], sd_va)
+                    }
+                    tbl.release<Vec<win32_mfplat_b.MfplatBState>>(SLOT_MFPLAT_B, move lease, move value)
+                    res
+                }
+                .Reentrant | .Contended | .Invalid => .Err(WMF_E_NOTIMPL)
+            }
+        }
+    }
+    fn sd_replace_media_types(
+        sd_va: u64,
+        expected: [u64],
+        replacements: [u64],
+    ) -> Result<Vec<u64>, i32> {
+        sh.with { tbl =>
+            match tbl.claim<Vec<win32_mfplat_b.MfplatBState>>(SLOT_MFPLAT_B, 0u64) {
+                .Claimed { lease, value } => {
+                    let res = if value.is_empty() {
+                        Result.Err(WMF_E_INVALIDARG)
+                    } else {
+                        win32_mfplat_b.sd_replace_media_types(mut value[0], sd_va, expected, replacements)
+                    }
+                    tbl.release<Vec<win32_mfplat_b.MfplatBState>>(SLOT_MFPLAT_B, move lease, move value)
+                    res
+                }
+                .Reentrant | .Contended | .Invalid => .Err(WMF_E_NOTIMPL)
+            }
+        }
+    }
+    fn is_native_media_type(mt_va: u64) -> bool {
+        wmf_is_live_native_iface(sh, WMF_BAND_MFPLAT_CORE, mt_va, wmf_iid_media_type())
     }
     fn url_create_from_path(path: [u16]) -> Option<Result<(i32, Vec<u16>), i32>> {
         let in_bytes = (path.len() + 1u64) * 2u64
@@ -562,8 +626,7 @@ priv layer WaveMfplatBHost(
             ?? (WMF_E_NOTIMPL, 0u64)
     }
     fn mf_put_work_item(queue_id: u32, cb_va: u64, state_va: u64) -> i32 {
-        let a: [u64; 3] = [queue_id.to_u64(), cb_va, state_va]
-        wmf_export_hr(sh, WMF_BAND_MFPLAT_B, "mfplat.dll", "MFPutWorkItem", a) ?? WMF_E_NOTIMPL
+        wmf_put_work_item_shard(sh, WMF_BAND_MFPLAT_B, queue_id, cb_va, state_va)
     }
     fn mf_publish_and_invoke_async(
         result_va: u64,
@@ -610,15 +673,22 @@ priv layer WaveMfplatBHost(
     }
     fn ensure_io_port(generation: u64) -> u64 {
         if wmf_shared_lookup(WMF_KIND_IOCP, generation) is .Some((existing, _)) {
-            if existing != 0u64 { return existing }
+            if existing != 0u64 {
+                wmf_ensure_iocp_pump(existing)
+                return existing
+            }
         }
         let a: [u64; 4] = [win32_abi_core.INVALID_HANDLE_VALUE, 0u64, 0u64, 0u64]
         let .Some(h) = wmf_fwd_r0(port_wave_abi.WAVE_OP_IOCP_OP, 0u64, a) else { return 0u64 }
-        if h != 0u64 { let _ = wmf_shared_reg(WMF_KIND_IOCP, generation, h, 0u64) }
+        if h != 0u64 {
+            let _ = wmf_shared_reg(WMF_KIND_IOCP, generation, h, 0u64)
+            wmf_ensure_iocp_pump(h)
+        }
         h
     }
     fn retire_io_port(generation: u64) {
         if wmf_shared_remove(WMF_KIND_IOCP, generation) is .Some((h, _)) {
+            wmf_clear_iocp_pump(h)
             wmf_file_close(h)
         }
     }
@@ -765,6 +835,12 @@ priv layer WaveMfplatBHost(
     fn submit_accept_op(op_id: u64, listen_sock: u64, family: u16, generation: u64) -> i32 {
         wmf_submit_accept_op(op_id, listen_sock, family, generation)
     }
+    fn plat_vm_alloc_rw(size: u64) -> Option<u64> { wmf_plat_vm_alloc_rw(sh, size) }
+    fn plat_vm_protect(base: u64, size: u64, readonly: bool) -> bool {
+        wmf_plat_vm_protect(sh, base, size, readonly)
+    }
+    fn plat_vm_free(base: u64, size: u64) { wmf_plat_vm_free(sh, base, size) }
+    fn set_queue_thread(queue_id: u32) { wmf_set_queue_thread(queue_id) }
 }
 
 // ---------------------------------------------------------------------------

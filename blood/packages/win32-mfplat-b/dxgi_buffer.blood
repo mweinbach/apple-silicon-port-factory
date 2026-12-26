@@ -1,0 +1,790 @@
+// SPDX-License-Identifier: LGPL-2.1-or-later
+// Derived from crates/win32-rt/src/misc/mfplat/dxgi_buffer.rs (Wine 12.0-rc2
+// dlls/mfplat/buffer.c, Copyright 2018 Alistair Leslie-Hughes, LGPL-2.1-or-later).
+// See THIRD_PARTY_NOTICES.md and LICENSE-LGPL-2.1.
+
+/// `MFCreateDXGISurfaceBuffer` (`IMFMediaBuffer` 8 slots at `+0`, `IMF2DBuffer2`
+/// 12 slots at `+8`, `IMFDXGIBuffer` 7 slots at `+16`, `IMFGetService` 4 slots
+/// at `+24`), using `MfplatBStateLease` and a per-buffer `busy` two-phase lock
+/// reservation so re-entrant `IDXGISurface::Map`/`Unmap` and `Copy2DTo` target
+/// callbacks work without holding `MfplatBState`.
+///
+/// Routed via internal peer VA `0xFFFF_4000_38F0_0040` (`try_dispatch_unlocked`).
+namespace win32_mfplat_b
+
+priv const IID_IMFDXGIBUFFER: Guid = Guid {
+    d1: 0xE717_4CFAu32, d2: 0x1C9Eu16, d3: 0x48B1u16
+    d4: [0x88u8, 0x66u8, 0x62u8, 0x62u8, 0x26u8, 0xBFu8, 0xC2u8, 0x58u8]
+}
+priv const IID_IDXGISURFACE: Guid = Guid {
+    d1: 0xCAFC_B56Cu32, d2: 0x6AC3u16, d3: 0x4889u16
+    d4: [0xBFu8, 0x47u8, 0x9Eu8, 0x23u8, 0xBBu8, 0xD2u8, 0x60u8, 0xECu8]
+}
+priv const DXGI_BUF_OFF_2D: u64 = 8u64
+priv const DXGI_BUF_OFF_DXGI: u64 = 16u64
+priv const DXGI_BUF_OFF_SVC: u64 = 24u64
+priv const DXGI_MAP_READ_WRITE: u64 = 3u64
+priv const HR_MF_E_NOT_FOUND_DXGI: i32 = -1072875819i32 // 0xC00D36D5
+priv const HR_ERR_ALREADY_EXISTS: i32 = -0x7FF8_EC6Ei32 // 0x80071392
+
+priv struct DxgiBufEntry {
+    refs: u32
+    busy: bool
+    resource: u64
+    dxgi_surface: u64
+    subresource: u32
+    bottom_up: bool
+    height: u32
+    row_bytes: u32
+    max_len: u32
+    cur_len: u32
+    locked_ptr: u64
+    locked_base: u64
+    locked_pitch: i32
+    mapped_dxgi: bool
+    lock_count: u32
+    fallback_va: u64
+    fallback_len: u32
+    unknowns: Map<Guid, u64>
+}
+
+priv fn dxgi_format_bpp(fmt: u32) -> u32 {
+    if fmt >= 1u32 && fmt <= 4u32 { return 16u32 }
+    if fmt >= 5u32 && fmt <= 8u32 { return 12u32 }
+    if fmt >= 9u32 && fmt <= 18u32 { return 8u32 }
+    if (fmt >= 19u32 && fmt <= 47u32) || fmt == 87u32 || fmt == 88u32 || (fmt >= 90u32 && fmt <= 93u32) {
+        return 4u32
+    }
+    if (fmt >= 48u32 && fmt <= 59u32) || fmt == 85u32 || fmt == 86u32 || fmt == 104u32 || fmt == 107u32 || fmt == 115u32 {
+        return 2u32
+    }
+    if (fmt >= 60u32 && fmt <= 66u32) || fmt == 103u32 || fmt == 108u32 || fmt == 109u32 {
+        return 1u32
+    }
+    4u32
+}
+
+priv fn dxgibuf_base(this_va: u64, off: u64) -> Option<u64> {
+    if this_va > off { .Some(this_va - off) } else { .None }
+}
+
+priv fn dxgibuf_reserve(base: u64) -> Option<i32> needs { MfplatBStateLease } {
+    let .Some(st) = MfplatBStateLease.take() else { return .None }
+    let hr: i32 = match st.dxgi_bufs.remove(base) {
+        .None => E_INVALIDARG
+        .Some(e) => {
+            if e.busy {
+                st.dxgi_bufs.insert(base, move e)
+                MF_E_INVALIDREQUEST
+            } else {
+                e.busy = true
+                st.dxgi_bufs.insert(base, move e)
+                S_OK
+            }
+        }
+    }
+    MfplatBStateLease.put(move st)
+    .Some(hr)
+}
+
+priv fn dxgibuf_unreserve(base: u64) needs { MfplatBStateLease } {
+    if MfplatBStateLease.take() is .Some(st) {
+        if st.dxgi_bufs.remove(base) is .Some(e) {
+            e.busy = false
+            st.dxgi_bufs.insert(base, move e)
+        }
+        MfplatBStateLease.put(move st)
+    }
+}
+
+priv fn dxgibuf_layout(bits: u64, pitch: i32, row_bytes: u32, height: u32, bottom_up: bool) -> Option<(u64, i32, u64, u32)> {
+    if row_bytes == 0u32 || pitch == -2147483647i32 - 1i32 { return .None }
+    let stride = abs_u32(pitch)
+    if stride < row_bytes { return .None }
+    let h = if height == 0u32 { 1u32 } else { height }
+    let .Some(total) = checked_mul32(stride, h) else { return .None }
+    let offset = (total - stride).to_u64()
+    let base: u64 = if pitch < 0i32 {
+        match checked_sub64(bits, offset) { .Some(v) => v, .None => return .None }
+    } else {
+        bits
+    }
+    if base == 0u64 || checked_add64(base, total.to_u64()).is_none() { return .None }
+    if bottom_up && h > 1u32 {
+        .Some((base + offset, wrap_neg32(stride).cast_signed(), base, total))
+    } else {
+        .Some((bits, pitch, base, total))
+    }
+}
+
+priv fn dxgibuf_acquire_lock(base: u64) -> Result<(u64, i32, u64, u32, u32), i32> needs {
+    port_guest_mem.GuestMemSys, MfplatBHost, MfplatBStateLease
+} {
+    let .Some(st) = MfplatBStateLease.take() else { return .Err(E_UNEXPECTED) }
+    let .Some(e) = st.dxgi_bufs.remove(base) else {
+        MfplatBStateLease.put(move st); return .Err(E_INVALIDARG)
+    }
+    if e.lock_count > 0u32 && e.locked_ptr != 0u64 {
+        if e.lock_count == std.u32.MAX {
+            st.dxgi_bufs.insert(base, move e)
+            MfplatBStateLease.put(move st)
+            return .Err(MF_E_INVALIDREQUEST)
+        }
+        e.lock_count += 1u32
+        let res = (e.locked_ptr, e.locked_pitch, e.locked_base, e.max_len, e.cur_len)
+        st.dxgi_bufs.insert(base, move e)
+        MfplatBStateLease.put(move st)
+        return .Ok(res)
+    }
+    let surf = e.dxgi_surface
+    let rb = e.row_bytes
+    let h = e.height
+    let bu = e.bottom_up
+    if surf != 0u64 {
+        st.dxgi_bufs.insert(base, move e)
+        MfplatBStateLease.put(move st)
+        let sc = alloc_scratch_u(16u64)
+        if sc == 0u64 { return .Err(E_OUTOFMEMORY) }
+        let _ = guest_wr_i32(sc, 0i32)
+        let _ = guest_wr_u64(sc + 8u64, 0u64)
+        let hr = com_call_slot3_unlocked(surf, 9u64, sc, DXGI_MAP_READ_WRITE, 0u64)
+        let pitch = guest_rd_i32(sc) ?? 0i32
+        let bits = guest_rd_u64(sc + 8u64) ?? 0u64
+        free_scratch_u(sc)
+        if hr < 0i32 { return .Err(hr) }
+        let .Some((scan0, lp, lbase, total)) = dxgibuf_layout(bits, pitch, rb, h, bu) else {
+            let _ = com_call_slot3_unlocked(surf, 10u64, 0u64, 0u64, 0u64)
+            return .Err(E_INVALIDARG)
+        }
+        let .Some(st2) = MfplatBStateLease.take() else {
+            let _ = com_call_slot3_unlocked(surf, 10u64, 0u64, 0u64, 0u64)
+            return .Err(E_UNEXPECTED)
+        }
+        let .Some(e2) = st2.dxgi_bufs.remove(base) else {
+            MfplatBStateLease.put(move st2)
+            let _ = com_call_slot3_unlocked(surf, 10u64, 0u64, 0u64, 0u64)
+            return .Err(E_INVALIDARG)
+        }
+        e2.mapped_dxgi = true
+        e2.lock_count = 1u32
+        e2.max_len = total
+        if e2.cur_len > total { e2.cur_len = total }
+        e2.locked_ptr = scan0
+        e2.locked_base = lbase
+        e2.locked_pitch = lp
+        let cur = e2.cur_len
+        st2.dxgi_bufs.insert(base, move e2)
+        MfplatBStateLease.put(move st2)
+        return .Ok((scan0, lp, lbase, total, cur))
+    }
+    let hh = if h == 0u32 { 1u32 } else { h }
+    let need_mul = checked_mul32(rb, hh) ?? e.max_len
+    let need = if e.max_len > need_mul { e.max_len } else { need_mul }
+    if e.fallback_len < need {
+        let nf = alloc_scratch(mut st, if need == 0u32 { 1u64 } else { need.to_u64() })
+        if nf == 0u64 {
+            st.dxgi_bufs.insert(base, move e)
+            MfplatBStateLease.put(move st)
+            return .Err(E_OUTOFMEMORY)
+        }
+        port_guest_mem.GuestMemSys.zero(nf, if need == 0u32 { 1u64 } else { need.to_u64() })
+        if e.fallback_va != 0u64 {
+            if e.fallback_len > 0u32 {
+                let _ = copy_image_rows(nf, e.fallback_len.cast_signed(), e.fallback_va, e.fallback_len.cast_signed(), e.fallback_len, 1u32)
+            }
+            free_scratch(mut st, e.fallback_va)
+        }
+        e.fallback_va = nf
+        e.fallback_len = need
+    }
+    let fb = e.fallback_va
+    let stride = if rb == 0u32 { 1u32 } else { rb }
+    let (scan0, lp) = if bu && hh > 1u32 {
+        (fb + ((hh - 1u32) * stride).to_u64(), wrap_neg32(stride).cast_signed())
+    } else {
+        (fb, stride.cast_signed())
+    }
+    e.lock_count = 1u32
+    e.locked_ptr = scan0
+    e.locked_base = fb
+    e.locked_pitch = lp
+    let ml = e.max_len
+    let cl = e.cur_len
+    st.dxgi_bufs.insert(base, move e)
+    MfplatBStateLease.put(move st)
+    .Ok((scan0, lp, fb, ml, cl))
+}
+
+priv fn dxgibuf_release_lock(base: u64) -> i32 needs {
+    port_guest_mem.GuestMemSys, MfplatBHost, MfplatBStateLease
+} {
+    let .Some(st) = MfplatBStateLease.take() else { return E_UNEXPECTED }
+    let .Some(e) = st.dxgi_bufs.remove(base) else {
+        MfplatBStateLease.put(move st); return E_INVALIDARG
+    }
+    if e.lock_count == 0u32 {
+        st.dxgi_bufs.insert(base, move e)
+        MfplatBStateLease.put(move st)
+        return HRESULT_WAS_UNLOCKED
+    }
+    e.lock_count -= 1u32
+    if e.lock_count != 0u32 {
+        st.dxgi_bufs.insert(base, move e)
+        MfplatBStateLease.put(move st)
+        return S_OK
+    }
+    e.locked_ptr = 0u64
+    e.locked_base = 0u64
+    let unmap_surf: u64 = if e.mapped_dxgi {
+        e.mapped_dxgi = false
+        e.dxgi_surface
+    } else { 0u64 }
+    st.dxgi_bufs.insert(base, move e)
+    MfplatBStateLease.put(move st)
+    if unmap_surf != 0u64 { com_call_slot3_unlocked(unmap_surf, 10u64, 0u64, 0u64, 0u64) } else { S_OK }
+}
+
+priv fn dxgibuf_copy_to_2d_dest_unlocked(
+    dest_2d: u64, src_va: u64, stride: i32, active: u32, height: u32
+) -> i32 needs { port_guest_mem.GuestMemSys, MfplatBHost, MfplatBStateLease } {
+    if height == 0u32 { return E_INVALIDARG }
+    let sc = alloc_scratch_u(24u64)
+    if sc == 0u64 { return E_OUTOFMEMORY }
+    let _ = guest_wr_u64(sc, 0u64)
+    let _ = guest_wr_i32(sc + 8u64, 0i32)
+    let _ = guest_wr_u32(sc + 12u64, 0u32)
+    let _ = guest_wr_u64(sc + 16u64, 0u64)
+    let args: [u64; 5] = [LOCK_WRITE.to_u64(), sc, sc + 8u64, sc + 16u64, sc + 12u64]
+    let hr = match com_call_raw_unlocked(dest_2d, 10u64, args) {
+        .Ok(v) => (v & 0xFFFF_FFFFu64).to_u32().cast_signed()
+        .Err(_) => E_NOTIMPL
+    }
+    let first = guest_rd_u64(sc) ?? 0u64
+    let pitch = guest_rd_i32(sc + 8u64) ?? 0i32
+    let length = guest_rd_u32(sc + 12u64) ?? 0u32
+    let start = guest_rd_u64(sc + 16u64) ?? 0u64
+    free_scratch_u(sc)
+    if hr < 0i32 { return hr }
+    let delta = (height - 1u32).to_i64() * pitch.to_i64()
+    let valid = if start != 0u64 && abs_u32(pitch) >= active {
+        match (checked_add_signed64(first, delta), checked_add64(start, length.to_u64())) {
+            (.Some(last), .Some(end_va)) => {
+                min_u64(first, last) >= start
+                    && (match checked_add64(max_u64(first, last), active.to_u64()) {
+                        .Some(n) => n <= end_va
+                        .None => false
+                    })
+            }
+            _ => false
+        }
+    } else { false }
+    let copy_hr = if valid { copy_image_rows(first, pitch, src_va, stride, active, height) } else { E_INVALIDARG }
+    let unlock = com_call_slot3_unlocked(dest_2d, 4u64, 0u64, 0u64, 0u64)
+    if copy_hr < 0i32 { copy_hr } else { unlock }
+}
+
+priv fn dxgibuf_qi(base: u64, riid_va: u64, ppv_va: u64) -> MfplatBUnlockedResult needs {
+    port_guest_mem.GuestMemSys, MfplatBStateLease
+} {
+    if ppv_va == 0u64 { return .Handled(res_i32(E_POINTER)) }
+    write_null_out(ppv_va)
+    let .Some(iid) = guest_read_guid(riid_va) else { return .Handled(res_i32(E_POINTER)) }
+    let off: u64 = if iid == IID_IUNKNOWN || iid == IID_IMFMEDIABUFFER {
+        0u64
+    } else if iid == IID_IMF2DBUFFER || iid == IID_IMF2DBUFFER2 {
+        DXGI_BUF_OFF_2D
+    } else if iid == IID_IMFDXGIBUFFER {
+        DXGI_BUF_OFF_DXGI
+    } else if iid == IID_IMFGETSERVICE {
+        DXGI_BUF_OFF_SVC
+    } else {
+        return .Handled(res_i32(E_NOINTERFACE))
+    }
+    let .Some(st) = MfplatBStateLease.take() else { return .StateUnavailable }
+    let hr: i32 = match st.dxgi_bufs.remove(base) {
+        .None => E_INVALIDARG
+        .Some(e) => {
+            if e.refs < std.u32.MAX { e.refs += 1u32 }
+            st.dxgi_bufs.insert(base, move e)
+            let _ = guest_wr_u64(ppv_va, base + off)
+            S_OK
+        }
+    }
+    MfplatBStateLease.put(move st)
+    .Handled(res_i32(hr))
+}
+
+priv fn dxgibuf_release(base: u64) -> MfplatBUnlockedResult needs {
+    port_guest_mem.GuestMemSys, MfplatBHost, MfplatBStateLease
+} {
+    let .Some(st) = MfplatBStateLease.take() else { return .StateUnavailable }
+    let .Some(e) = st.dxgi_bufs.remove(base) else {
+        MfplatBStateLease.put(move st); return .Handled(res_u32(0u32))
+    }
+    if e.refs > 1u32 {
+        e.refs -= 1u32
+        let r = e.refs
+        st.dxgi_bufs.insert(base, move e)
+        MfplatBStateLease.put(move st)
+        return .Handled(res_u32(r))
+    }
+    if e.fallback_va != 0u64 { free_scratch(mut st, e.fallback_va) }
+    free_scratch(mut st, base)
+    let mapped = e.mapped_dxgi
+    let surf = e.dxgi_surface
+    let res_va = e.resource
+    let unks: Vec<u64> = []
+    let ks = e.unknowns.keys_view()
+    for i in 0u64..ks.len() {
+        if e.unknowns.lookup(ks[i]) is .Some(u) { unks.push(u) }
+    }
+    MfplatBStateLease.put(move st)
+    if mapped && surf != 0u64 { let _ = com_call_slot3_unlocked(surf, 10u64, 0u64, 0u64, 0u64) }
+    for i in 0u64..unks.len() { com_release_unlocked(unks[i]) }
+    if surf != 0u64 { com_release_unlocked(surf) }
+    if res_va != 0u64 { com_release_unlocked(res_va) }
+    .Handled(res_u32(0u32))
+}
+
+priv fn dxgibuf_query_resource(base: u64, iid: Guid, ppv_va: u64, req_unlocked: bool) -> i32 needs {
+    port_guest_mem.GuestMemSys, MfplatBHost, MfplatBStateLease
+} {
+    let .Some(st) = MfplatBStateLease.take() else { return E_UNEXPECTED }
+    let res_va: Result<u64, i32> = match st.dxgi_bufs.get_view(base) {
+        .None => .Err(E_INVALIDARG)
+        .Some(e) => if e.resource == 0u64 {
+            .Err(E_FAIL)
+        } else if req_unlocked && e.dxgi_surface != 0u64 && (e.lock_count != 0u32 || e.busy) {
+            .Err(MF_E_INVALIDREQUEST)
+        } else {
+            .Ok(e.resource)
+        }
+    }
+    MfplatBStateLease.put(move st)
+    let .Ok(rv) = res_va else { return match res_va { .Err(hr) => hr, .Ok(_) => E_FAIL } }
+    match com_qi_unlocked(rv, iid) {
+        .Ok(p) => { let _ = guest_wr_u64(ppv_va, p); S_OK }
+        .Err(hr) => hr
+    }
+}
+
+priv fn dxgibuf_dispatch_unlocked(slot: u64, a: Win64Args) -> MfplatBUnlockedResult needs {
+    port_guest_mem.GuestMemSys, MfplatBHost, MfplatBStateLease
+} {
+    let (face, s, off): (u32, u64, u64) = if slot < VT_DXGIBUF_2D_BASE {
+        (0u32, slot - VT_DXGIBUF_MEDIA_BASE, 0u64)
+    } else if slot < VT_DXGIBUF_DXGI_BASE {
+        (1u32, slot - VT_DXGIBUF_2D_BASE, DXGI_BUF_OFF_2D)
+    } else if slot < VT_DXGIBUF_SVC_BASE {
+        (2u32, slot - VT_DXGIBUF_DXGI_BASE, DXGI_BUF_OFF_DXGI)
+    } else {
+        (3u32, slot - VT_DXGIBUF_SVC_BASE, DXGI_BUF_OFF_SVC)
+    }
+    let .Some(base) = dxgibuf_base(a.rcx, off) else {
+        return .Handled(if s == 1u64 || s == 2u64 { res_u32(0u32) } else { res_i32(E_INVALIDARG) })
+    }
+    if s == 0u64 { return dxgibuf_qi(base, a.rdx, a.r8) }
+    if s == 1u64 {
+        let .Some(st) = MfplatBStateLease.take() else { return .StateUnavailable }
+        let r: u32 = match st.dxgi_bufs.remove(base) {
+            .None => 0u32
+            .Some(e) => {
+                if e.refs < std.u32.MAX { e.refs += 1u32 }
+                let nr = e.refs
+                st.dxgi_bufs.insert(base, move e)
+                nr
+            }
+        }
+        MfplatBStateLease.put(move st)
+        return .Handled(res_u32(r))
+    }
+    if s == 2u64 { return dxgibuf_release(base) }
+    if face == 0u32 { // IMFMediaBuffer
+        return match s {
+            3u64 => { // Lock
+                if a.rdx == 0u64 { return .Handled(res_i32(E_INVALIDARG)) }
+                let .Some(rhr) = dxgibuf_reserve(base) else { return .StateUnavailable }
+                if rhr < 0i32 { return .Handled(res_i32(rhr)) }
+                let lr = dxgibuf_acquire_lock(base)
+                dxgibuf_unreserve(base)
+                match lr {
+                    .Ok((_, _, lbase, ml, cl)) => {
+                        let _ = guest_wr_u64(a.rdx, lbase)
+                        if a.r8 != 0u64 { let _ = guest_wr_u32(a.r8, ml) }
+                        if a.r9 != 0u64 { let _ = guest_wr_u32(a.r9, cl) }
+                        .Handled(res_i32(S_OK))
+                    }
+                    .Err(hr) => .Handled(res_i32(hr))
+                }
+            }
+            4u64 => { // Unlock
+                let .Some(rhr) = dxgibuf_reserve(base) else { return .StateUnavailable }
+                if rhr < 0i32 { return .Handled(res_i32(rhr)) }
+                let hr = dxgibuf_release_lock(base)
+                dxgibuf_unreserve(base)
+                .Handled(res_i32(hr))
+            }
+            5u64 => { // GetCurrentLength
+                if a.rdx == 0u64 { return .Handled(res_i32(E_INVALIDARG)) }
+                let .Some(st) = MfplatBStateLease.take() else { return .StateUnavailable }
+                let hr: i32 = match st.dxgi_bufs.get_view(base) {
+                    .Some(e) => { let _ = guest_wr_u32(a.rdx, e.cur_len); S_OK }
+                    .None => E_INVALIDARG
+                }
+                MfplatBStateLease.put(move st)
+                .Handled(res_i32(hr))
+            }
+            6u64 => { // SetCurrentLength
+                let len = a.u32(1u64)
+                let .Some(st) = MfplatBStateLease.take() else { return .StateUnavailable }
+                let hr: i32 = match st.dxgi_bufs.remove(base) {
+                    .None => E_INVALIDARG
+                    .Some(e) => if e.max_len > 0u32 && len > e.max_len {
+                        st.dxgi_bufs.insert(base, move e); E_INVALIDARG
+                    } else {
+                        e.cur_len = len; st.dxgi_bufs.insert(base, move e); S_OK
+                    }
+                }
+                MfplatBStateLease.put(move st)
+                .Handled(res_i32(hr))
+            }
+            7u64 => { // GetMaxLength
+                if a.rdx == 0u64 { return .Handled(res_i32(E_INVALIDARG)) }
+                let .Some(st) = MfplatBStateLease.take() else { return .StateUnavailable }
+                let hr: i32 = match st.dxgi_bufs.get_view(base) {
+                    .Some(e) => { let _ = guest_wr_u32(a.rdx, e.max_len); S_OK }
+                    .None => E_INVALIDARG
+                }
+                MfplatBStateLease.put(move st)
+                .Handled(res_i32(hr))
+            }
+            _ => .Handled(res_i32(E_NOTIMPL))
+        }
+    }
+    if face == 1u32 { // IMF2DBuffer2
+        return match s {
+            3u64 => { // Lock2D
+                if a.rdx == 0u64 || a.r8 == 0u64 { return .Handled(res_i32(E_POINTER)) }
+                let .Some(rhr) = dxgibuf_reserve(base) else { return .StateUnavailable }
+                if rhr < 0i32 { return .Handled(res_i32(rhr)) }
+                let lr = dxgibuf_acquire_lock(base)
+                dxgibuf_unreserve(base)
+                match lr {
+                    .Ok((s0, lp, _, _, _)) => {
+                        let _ = guest_wr_u64(a.rdx, s0)
+                        let _ = guest_wr_i32(a.r8, lp)
+                        .Handled(res_i32(S_OK))
+                    }
+                    .Err(hr) => .Handled(res_i32(hr))
+                }
+            }
+            4u64 => { // Unlock2D
+                let .Some(rhr) = dxgibuf_reserve(base) else { return .StateUnavailable }
+                if rhr < 0i32 { return .Handled(res_i32(rhr)) }
+                let hr = dxgibuf_release_lock(base)
+                dxgibuf_unreserve(base)
+                .Handled(res_i32(hr))
+            }
+            5u64 => { // GetScanline0AndPitch
+                if a.rdx == 0u64 || a.r8 == 0u64 { return .Handled(res_i32(E_POINTER)) }
+                let .Some(st) = MfplatBStateLease.take() else { return .StateUnavailable }
+                let hr: i32 = match st.dxgi_bufs.get_view(base) {
+                    .None => E_INVALIDARG
+                    .Some(e) => if e.busy { MF_E_INVALIDREQUEST }
+                        else if e.lock_count == 0u32 || e.locked_ptr == 0u64 { HRESULT_WAS_UNLOCKED }
+                        else { let _ = guest_wr_u64(a.rdx, e.locked_ptr); let _ = guest_wr_i32(a.r8, e.locked_pitch); S_OK }
+                }
+                MfplatBStateLease.put(move st)
+                .Handled(res_i32(hr))
+            }
+            6u64 => { // IsContiguousFormat
+                if a.rdx == 0u64 { return .Handled(res_i32(E_POINTER)) }
+                let .Some(st) = MfplatBStateLease.take() else { return .StateUnavailable }
+                let hr: i32 = match st.dxgi_bufs.get_view(base) {
+                    .None => E_INVALIDARG
+                    .Some(e) => { let _ = guest_wr_i32(a.rdx, if !e.bottom_up && e.dxgi_surface == 0u64 { TRUE_BOOL } else { FALSE_BOOL }); S_OK }
+                }
+                MfplatBStateLease.put(move st)
+                .Handled(res_i32(hr))
+            }
+            7u64 => { // GetContiguousLength
+                if a.rdx == 0u64 { return .Handled(res_i32(E_POINTER)) }
+                let .Some(st) = MfplatBStateLease.take() else { return .StateUnavailable }
+                let hr: i32 = match st.dxgi_bufs.get_view(base) {
+                    .None => E_INVALIDARG
+                    .Some(e) => if e.dxgi_surface != 0u64 {
+                        match checked_mul32(e.row_bytes, e.height) {
+                            .Some(pk) => { let _ = guest_wr_u32(a.rdx, pk); S_OK }
+                            .None => E_INVALIDARG
+                        }
+                    } else {
+                        let hh = if e.height == 0u32 { 1u32 } else { e.height }
+                        let pk = checked_mul32(e.row_bytes, hh) ?? e.max_len
+                        let _ = guest_wr_u32(a.rdx, if pk > e.max_len { pk } else { e.max_len })
+                        S_OK
+                    }
+                }
+                MfplatBStateLease.put(move st)
+                .Handled(res_i32(hr))
+            }
+            8u64 | 9u64 => { // ContiguousCopyTo / ContiguousCopyFrom
+                if a.rdx == 0u64 { return .Handled(res_i32(E_POINTER)) }
+                let len = a.u32(2u64)
+                let .Some(rhr) = dxgibuf_reserve(base) else { return .StateUnavailable }
+                if rhr < 0i32 { return .Handled(res_i32(rhr)) }
+                let dims: Result<(u32, u32), i32> = match MfplatBStateLease.take() {
+                    .None => .Err(E_UNEXPECTED)
+                    .Some(st) => {
+                        let r = match st.dxgi_bufs.get_view(base) {
+                            .Some(e) => .Ok((e.row_bytes, if e.height == 0u32 { 1u32 } else { e.height }))
+                            .None => .Err(E_INVALIDARG)
+                        }
+                        MfplatBStateLease.put(move st)
+                        r
+                    }
+                }
+                let hr: i32 = match dims {
+                    .Err(ehr) => ehr
+                    .Ok((rb, hh)) => match checked_mul32(rb, hh) {
+                        .None => E_INVALIDARG
+                        .Some(need) if len < need => E_INVALIDARG
+                        .Some(need) => match dxgibuf_acquire_lock(base) {
+                            .Err(lhr) => lhr
+                            .Ok((s0, lp, _, _, _)) => {
+                                let chr = if s == 8u64 {
+                                    copy_image_rows(a.rdx, rb.cast_signed(), s0, lp, rb, hh)
+                                } else {
+                                    copy_image_rows(s0, lp, a.rdx, rb.cast_signed(), rb, hh)
+                                }
+                                let uhr = dxgibuf_release_lock(base)
+                                let fhr = if chr < 0i32 { chr } else { uhr }
+                                if s == 9u64 && fhr >= 0i32 {
+                                    if MfplatBStateLease.take() is .Some(st2) {
+                                        if st2.dxgi_bufs.remove(base) is .Some(e2) {
+                                            e2.cur_len = need
+                                            st2.dxgi_bufs.insert(base, move e2)
+                                        }
+                                        MfplatBStateLease.put(move st2)
+                                    }
+                                }
+                                fhr
+                            }
+                        }
+                    }
+                }
+                dxgibuf_unreserve(base)
+                .Handled(res_i32(hr))
+            }
+            10u64 => { // Lock2DSize
+                let p_s0 = a.r8
+                let p_pitch = a.r9
+                let p_start = a.arg(4u64)
+                let p_len = a.arg(5u64)
+                if p_s0 == 0u64 || p_pitch == 0u64 || p_start == 0u64 || p_len == 0u64 {
+                    return .Handled(res_i32(E_POINTER))
+                }
+                let .Some(rhr) = dxgibuf_reserve(base) else { return .StateUnavailable }
+                if rhr < 0i32 { return .Handled(res_i32(rhr)) }
+                let lr = dxgibuf_acquire_lock(base)
+                dxgibuf_unreserve(base)
+                match lr {
+                    .Ok((s0, lp, lb, ml, _)) => {
+                        let _ = guest_wr_u64(p_s0, s0)
+                        let _ = guest_wr_i32(p_pitch, lp)
+                        let _ = guest_wr_u64(p_start, lb)
+                        let _ = guest_wr_u32(p_len, ml)
+                        .Handled(res_i32(S_OK))
+                    }
+                    .Err(hr) => .Handled(res_i32(hr))
+                }
+            }
+            11u64 => { // Copy2DTo
+                if a.rdx == 0u64 { return .Handled(res_i32(E_POINTER)) }
+                if a.rdx == a.rcx { return .Handled(res_i32(S_OK)) }
+                let .Some(rhr) = dxgibuf_reserve(base) else { return .StateUnavailable }
+                if rhr < 0i32 { return .Handled(res_i32(rhr)) }
+                let hr: i32 = match dxgibuf_acquire_lock(base) {
+                    .Err(lhr) => lhr
+                    .Ok((s0, lp, _, _, _)) => {
+                        let dims: Result<(u32, u32), i32> = match MfplatBStateLease.take() {
+                            .None => .Err(E_UNEXPECTED)
+                            .Some(st) => {
+                                let r = match st.dxgi_bufs.get_view(base) {
+                                    .Some(e) => .Ok((e.row_bytes, if e.height == 0u32 { 1u32 } else { e.height }))
+                                    .None => .Err(E_INVALIDARG)
+                                }
+                                MfplatBStateLease.put(move st)
+                                r
+                            }
+                        }
+                        let chr = match dims {
+                            .Ok((rb, hh)) => dxgibuf_copy_to_2d_dest_unlocked(a.rdx, s0, lp, rb, hh)
+                            .Err(ehr) => ehr
+                        }
+                        let uhr = dxgibuf_release_lock(base)
+                        if chr < 0i32 { chr } else { uhr }
+                    }
+                }
+                dxgibuf_unreserve(base)
+                .Handled(res_i32(hr))
+            }
+            _ => .Handled(res_i32(E_NOTIMPL))
+        }
+    }
+    if face == 2u32 { // IMFDXGIBuffer
+        return match s {
+            3u64 => { // GetResource
+                if a.r8 == 0u64 { return .Handled(res_i32(E_POINTER)) }
+                write_null_out(a.r8)
+                let .Some(iid) = guest_read_guid(a.rdx) else { return .Handled(res_i32(E_INVALIDARG)) }
+                .Handled(res_i32(dxgibuf_query_resource(base, iid, a.r8, true)))
+            }
+            4u64 => { // GetSubresourceIndex
+                if a.rdx == 0u64 { return .Handled(res_i32(E_POINTER)) }
+                let .Some(st) = MfplatBStateLease.take() else { return .StateUnavailable }
+                let hr: i32 = match st.dxgi_bufs.get_view(base) {
+                    .Some(e) => { let _ = guest_wr_u32(a.rdx, e.subresource); S_OK }
+                    .None => E_INVALIDARG
+                }
+                MfplatBStateLease.put(move st)
+                .Handled(res_i32(hr))
+            }
+            5u64 => { // GetUnknown
+                if a.r9 == 0u64 { return .Handled(res_i32(E_POINTER)) }
+                write_null_out(a.r9)
+                let .Some(k) = guest_read_guid(a.rdx) else { return .Handled(res_i32(E_INVALIDARG)) }
+                let .Some(iid) = guest_read_guid(a.r8) else { return .Handled(res_i32(E_INVALIDARG)) }
+                let .Some(st) = MfplatBStateLease.take() else { return .StateUnavailable }
+                let unk_opt: Option<u64> = match st.dxgi_bufs.get_view(base) {
+                    .Some(e) => e.unknowns.lookup(k)
+                    .None => .None
+                }
+                let has = st.dxgi_bufs.contains(base)
+                MfplatBStateLease.put(move st)
+                if !has { return .Handled(res_i32(E_INVALIDARG)) }
+                let .Some(unk) = unk_opt else { return .Handled(res_i32(HR_MF_E_NOT_FOUND_DXGI)) }
+                let hr = match com_qi_unlocked(unk, iid) {
+                    .Ok(p) => { let _ = guest_wr_u64(a.r9, p); S_OK }
+                    .Err(ehr) => ehr
+                }
+                .Handled(res_i32(hr))
+            }
+            6u64 => { // SetUnknown
+                let .Some(k) = guest_read_guid(a.rdx) else { return .Handled(res_i32(E_INVALIDARG)) }
+                let retained: u64 = if a.r8 != 0u64 { com_retain_unlocked(a.r8) ?? 0u64 } else { 0u64 }
+                let .Some(st) = MfplatBStateLease.take() else {
+                    if retained != 0u64 { com_release_unlocked(retained) }
+                    return .StateUnavailable
+                }
+                let .Some(e) = st.dxgi_bufs.remove(base) else {
+                    MfplatBStateLease.put(move st)
+                    if retained != 0u64 { com_release_unlocked(retained) }
+                    return .Handled(res_i32(E_INVALIDARG))
+                }
+                if e.dxgi_surface != 0u64 && retained != 0u64 && e.unknowns.contains(k) {
+                    st.dxgi_bufs.insert(base, move e)
+                    MfplatBStateLease.put(move st)
+                    com_release_unlocked(retained)
+                    return .Handled(res_i32(HR_ERR_ALREADY_EXISTS))
+                }
+                let old = if retained != 0u64 {
+                    let prev = e.unknowns.remove(k)
+                    e.unknowns.insert(k, retained)
+                    prev
+                } else {
+                    e.unknowns.remove(k)
+                }
+                st.dxgi_bufs.insert(base, move e)
+                MfplatBStateLease.put(move st)
+                if old is .Some(o) { com_release_unlocked(o) }
+                .Handled(res_i32(S_OK))
+            }
+            _ => .Handled(res_i32(E_NOTIMPL))
+        }
+    }
+    // IMFGetService
+    if s == 3u64 {
+        if a.r9 == 0u64 { return .Handled(res_i32(E_POINTER)) }
+        write_null_out(a.r9)
+        let .Some(svc) = guest_read_guid(a.rdx) else { return .Handled(res_i32(E_INVALIDARG)) }
+        let .Some(iid) = guest_read_guid(a.r8) else { return .Handled(res_i32(E_INVALIDARG)) }
+        if svc != MR_BUFFER_SERVICE { return .Handled(res_i32(MF_E_UNSUPPORTED_SERVICE)) }
+        return .Handled(res_i32(dxgibuf_query_resource(base, iid, a.r9, false)))
+    }
+    .Handled(res_i32(E_NOTIMPL))
+}
+
+priv fn mf_create_dxgi_surface_buffer_unlocked(
+    riid_va: u64, surface_va: u64, subresource: u32, bottom_up_i: i32, pp_buffer: u64
+) -> MfplatBUnlockedResult needs { port_guest_mem.GuestMemSys, MfplatBHost, MfplatBStateLease } {
+    if pp_buffer == 0u64 { return .Handled(res_i32(E_POINTER)) }
+    write_null_out(pp_buffer)
+    let .Some(req_iid) = guest_read_guid(riid_va) else { return .Handled(res_i32(E_INVALIDARG)) }
+    if surface_va == 0u64 { return .Handled(res_i32(E_INVALIDARG)) }
+    let queried = match com_qi_unlocked(surface_va, req_iid) {
+        .Ok(p) if p != 0u64 => p
+        .Ok(_) => return .Handled(res_i32(E_NOINTERFACE))
+        .Err(hr) => return .Handled(res_i32(hr))
+    }
+    let dxgi_surf: u64 = match com_qi_unlocked(surface_va, IID_IDXGISURFACE) {
+        .Ok(p) => p
+        .Err(_) => 0u64
+    }
+    let height: u32 = 1u32
+    let row_bytes: u32 = 0u32
+    let max_len: u32 = 0u32
+    if dxgi_surf != 0u64 {
+        let sc = alloc_scratch_u(24u64)
+        if sc == 0u64 {
+            com_release_unlocked(dxgi_surf); com_release_unlocked(queried)
+            return .Handled(res_i32(E_OUTOFMEMORY))
+        }
+        port_guest_mem.GuestMemSys.zero(sc, 24u64)
+        let dhr = com_call_slot3_unlocked(dxgi_surf, 8u64, sc, 0u64, 0u64)
+        let dw = guest_rd_u32(sc) ?? 0u32
+        let dh = guest_rd_u32(sc + 4u64) ?? 0u32
+        let dfmt = guest_rd_u32(sc + 8u64) ?? 0u32
+        free_scratch_u(sc)
+        if dhr < 0i32 {
+            com_release_unlocked(dxgi_surf); com_release_unlocked(queried)
+            return .Handled(res_i32(dhr))
+        }
+        let bpp = dxgi_format_bpp(dfmt)
+        row_bytes = checked_mul32(dw, bpp) ?? std.u32.MAX
+        height = if dh == 0u32 { 1u32 } else { dh }
+        max_len = checked_mul32(row_bytes, height) ?? std.u32.MAX
+    }
+    let .Some(st) = MfplatBStateLease.take() else {
+        if dxgi_surf != 0u64 { com_release_unlocked(dxgi_surf) }
+        com_release_unlocked(queried)
+        return .StateUnavailable
+    }
+    if !ensure_vtables(mut st) {
+        MfplatBStateLease.put(move st)
+        if dxgi_surf != 0u64 { com_release_unlocked(dxgi_surf) }
+        com_release_unlocked(queried)
+        return .Handled(res_i32(E_OUTOFMEMORY))
+    }
+    let base = alloc_scratch(mut st, 32u64)
+    if base == 0u64 {
+        MfplatBStateLease.put(move st)
+        if dxgi_surf != 0u64 { com_release_unlocked(dxgi_surf) }
+        com_release_unlocked(queried)
+        return .Handled(res_i32(E_OUTOFMEMORY))
+    }
+    port_guest_mem.GuestMemSys.wr_u64(base, st.vtables.dxgibuf_media)
+    port_guest_mem.GuestMemSys.wr_u64(base + DXGI_BUF_OFF_2D, st.vtables.dxgibuf_2d)
+    port_guest_mem.GuestMemSys.wr_u64(base + DXGI_BUF_OFF_DXGI, st.vtables.dxgibuf_dxgi)
+    port_guest_mem.GuestMemSys.wr_u64(base + DXGI_BUF_OFF_SVC, st.vtables.dxgibuf_svc)
+    st.dxgi_bufs.insert(base, DxgiBufEntry {
+        refs: 1u32, busy: false, resource: queried, dxgi_surface: dxgi_surf
+        subresource, bottom_up: bottom_up_i != 0i32
+        height, row_bytes, max_len, cur_len: max_len
+        locked_ptr: 0u64, locked_base: 0u64, locked_pitch: row_bytes.cast_signed()
+        mapped_dxgi: false, lock_count: 0u32, fallback_va: 0u64, fallback_len: 0u32
+        unknowns: Map.new()
+    })
+    let _ = guest_wr_u64(pp_buffer, base)
+    MfplatBStateLease.put(move st)
+    .Handled(res_i32(S_OK))
+}

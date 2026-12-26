@@ -1210,6 +1210,19 @@ priv fn dispatch_session_svc(mut state: MfBState, slot: u64, a: Win64Args) -> u6
             port_guest_mem.GuestMemSys.wr_u64(a.r9, 0u64)
             if state.sessions[idx].shutdown { return hresult_to_rax(MF_E_SHUTDOWN) }
             let srv = state.sessions[idx].pmp_server_va
+            if svc == MF_PMP_SERVER_CONTEXT && srv != 0u64 {
+                if state.pmp_by_va.lookup(srv) is .Some(pidx) && state.pmp_servers[pidx].alive {
+                    if iid != IID_IUNKNOWN && iid != IID_IMFPMP_SERVER {
+                        return hresult_to_rax(E_NOINTERFACE)
+                    }
+                    state.pmp_servers[pidx].refs = sat_add32(state.pmp_servers[pidx].refs, 1u32)
+                    let whr = MfBHost.wrap_service_provider_collection(srv, a.r9)
+                    if whr < 0i32 {
+                        state.pmp_servers[pidx].refs = sat_sub32(state.pmp_servers[pidx].refs, 1u32)
+                    }
+                    return hresult_to_rax(whr)
+                }
+            }
             let provs = if state.sessions[idx].has_current {
                 state.sessions[idx].current_topo.providers.clone()
             } else { [] }

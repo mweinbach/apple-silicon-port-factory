@@ -632,11 +632,16 @@ priv fn ensure_vtables(mut state: MfplatBState) -> bool needs { port_guest_mem.G
     let v_ht = alloc_vtable(mut state, VT_HOST_TASK_BASE, 5u64)
     let v_sk = alloc_vtable(mut state, VT_SOCKET_BASE, 21u64)
     let v_ln = alloc_vtable(mut state, VT_LISTENER_BASE, 8u64)
+    let v_dm = alloc_vtable(mut state, VT_DXGIBUF_MEDIA_BASE, 8u64)
+    let v_d2 = alloc_vtable(mut state, VT_DXGIBUF_2D_BASE, 12u64)
+    let v_dx = alloc_vtable(mut state, VT_DXGIBUF_DXGI_BASE, 7u64)
+    let v_ds = alloc_vtable(mut state, VT_DXGIBUF_SVC_BASE, 4u64)
     if v_mm == 0u64 || v_m2 == 0u64 || v_ms == 0u64 || v_lm == 0u64 || v_ls == 0u64
         || v_l2 == 0u64 || v_mh == 0u64 || v_sd == 0u64 || v_pd == 0u64 || v_pc == 0u64
         || v_ac == 0u64 || v_st == 0u64 || v_sm == 0u64 || v_s2 == 0u64 || v_ss == 0u64
         || v_al == 0u64 || v_ax == 0u64 || v_ab == 0u64 || v_ck == 0u64 || v_rm == 0u64
         || v_ht == 0u64 || v_sk == 0u64 || v_ln == 0u64
+        || v_dm == 0u64 || v_d2 == 0u64 || v_dx == 0u64 || v_ds == 0u64
     {
         return false
     }
@@ -650,6 +655,7 @@ priv fn ensure_vtables(mut state: MfplatBState) -> bool needs { port_guest_mem.G
         alloc_classic: v_al, alloc_ex: v_ax, alloc_cb: v_ab
         clock: v_ck, rate_match: v_rm, host_task: v_ht
         socket: v_sk, listener: v_ln
+        dxgibuf_media: v_dm, dxgibuf_2d: v_d2, dxgibuf_dxgi: v_dx, dxgibuf_svc: v_ds
     }
     true
 }
@@ -749,6 +755,18 @@ priv fn check_own_vtable(state: MfplatBState, obj: u64, vtbl: u64, slot: u64) ->
     }
     if vtbl == state.vtables.listener {
         return .Some(if slot < 8u64 && state.listeners.contains(obj) { .Ok(vtable_token(VT_LISTENER_BASE + slot)) } else { .Err(E_POINTER) })
+    }
+    if vtbl == state.vtables.dxgibuf_media {
+        return .Some(if slot < 8u64 && state.dxgi_bufs.contains(obj) { .Ok(vtable_token(VT_DXGIBUF_MEDIA_BASE + slot)) } else { .Err(E_POINTER) })
+    }
+    if vtbl == state.vtables.dxgibuf_2d {
+        return .Some(if slot < 12u64 && obj >= 8u64 && state.dxgi_bufs.contains(obj - 8u64) { .Ok(vtable_token(VT_DXGIBUF_2D_BASE + slot)) } else { .Err(E_POINTER) })
+    }
+    if vtbl == state.vtables.dxgibuf_dxgi {
+        return .Some(if slot < 7u64 && obj >= 16u64 && state.dxgi_bufs.contains(obj - 16u64) { .Ok(vtable_token(VT_DXGIBUF_DXGI_BASE + slot)) } else { .Err(E_POINTER) })
+    }
+    if vtbl == state.vtables.dxgibuf_svc {
+        return .Some(if slot < 4u64 && obj >= 24u64 && state.dxgi_bufs.contains(obj - 24u64) { .Ok(vtable_token(VT_DXGIBUF_SVC_BASE + slot)) } else { .Err(E_POINTER) })
     }
     .None
 }

@@ -156,6 +156,25 @@ priv fn ms_handle_event(
         .Ok(e) => e
         .Err(hr) => return .Err(hr)
     }
+    if ms_process_event(mut state, writer_id, index, event_va) is .Err(hr) {
+        return .Err(hr)
+    }
+    let subscribe_again = match state.ms_writers.get_view(writer_id) {
+        .Some(w) => (w.phase == .Starting || w.phase == .Writing) || (w.phase == .Finishing && w.remaining != 0u64)
+        .None => false
+    }
+    if subscribe_again {
+        return ms_subscribe(mut state, writer_id, index)
+    }
+    .Ok(())
+}
+
+priv fn ms_process_event(
+    mut state: MfreadwriteExtState,
+    writer_id: u32,
+    index: u64,
+    event_va: u64,
+) -> Result<(), i32> needs { port_guest_mem.GuestMemSys, MfreadwriteExtHost } {
     // IMFMediaEvent::GetType (33) and GetStatus (35).
     let kind = match com_get_u32_0(mut state, event_va, 33u64) {
         .Ok(k) => k
@@ -215,13 +234,38 @@ priv fn ms_handle_event(
     } else {
         com_release(mut state, event_va)
     }
+    .Ok(())
+}
 
-    let subscribe_again = match state.ms_writers.get_view(writer_id) {
-        .Some(w) => (w.phase == .Starting || w.phase == .Writing) || (w.phase == .Finishing && w.remaining != 0u64)
-        .None => false
-    }
-    if subscribe_again {
-        return ms_subscribe(mut state, writer_id, index)
+priv fn ms_drain_sync_events(
+    mut state: MfreadwriteExtState,
+    writer_id: u32,
+    count: u64,
+) -> Result<(), i32> needs { port_guest_mem.GuestMemSys, MfreadwriteExtHost } {
+    for i in 0u64..count {
+        let stream_sink = match state.ms_writers.get_view(writer_id) {
+            .Some(w) if w.phase == .Finishing && w.remaining != 0u64 && i < w.streams.len() => w.streams[i].sink
+            _ => continue
+        }
+        let _ = com_add_ref(mut state, stream_sink)
+        for _ in 0u32..64u32 {
+            // IMFMediaEventGenerator::GetEvent(MF_EVENT_FLAG_NO_WAIT, &ev) is slot 3.
+            match com_get_ptr1(mut state, stream_sink, 3u64, 1u64) {
+                .Ok(ev) => {
+                    if ms_process_event(mut state, writer_id, i, ev) is .Err(hr) {
+                        com_release(mut state, stream_sink)
+                        return .Err(hr)
+                    }
+                    let done = match state.ms_writers.get_view(writer_id) {
+                        .Some(w2) => w2.phase != .Finishing || w2.remaining == 0u64
+                        .None => true
+                    }
+                    if done { break }
+                }
+                .Err(_) => break
+            }
+        }
+        com_release(mut state, stream_sink)
     }
     .Ok(())
 }
@@ -512,6 +556,13 @@ priv fn ms_finalize(
     if state.ms_writers.get_view(writer_id) is .Some(w3) {
         if w3.phase == .Finished { return check_hr(w3.status) }
     }
+    if ms_drain_sync_events(mut state, writer_id, count) is .Err(hr) {
+        ms_complete(mut state, writer_id, hr)
+        return .Err(hr)
+    }
+    if state.ms_writers.get_view(writer_id) is .Some(w3b) {
+        if w3b.phase == .Finished { return check_hr(w3b.status) }
+    }
     if MfreadwriteExtHost.wait_finalize(face_va) is .Some(hr) {
         return check_hr(hr)
     }
@@ -525,8 +576,8 @@ priv fn ms_begin_finalize(
     mut state: MfreadwriteExtState,
     writer_id: u32,
 ) -> Result<(), i32> needs { port_guest_mem.GuestMemSys, MfreadwriteExtHost } {
-    let sink_va = match state.ms_writers.get_view(writer_id) {
-        .Some(w) => w.sink
+    let (sink_va, has_callback) = match state.ms_writers.get_view(writer_id) {
+        .Some(w) => (w.sink, w.callback != 0u64)
         .None => return .Err(MF_E_SHUTDOWN)
     }
     let _ = com_add_ref(mut state, sink_va)
@@ -534,6 +585,13 @@ priv fn ms_begin_finalize(
     com_release(mut state, sink_va)
     match qi {
         .Ok(fsink) => {
+            if !has_callback {
+                // Synchronous Finalize while `0x39` is held: call `BeginFinalize(NULL, NULL)`.
+                let hr = com_call2(mut state, fsink, 12u64, 0u64, 0u64)
+                com_release(mut state, fsink)
+                ms_complete(mut state, writer_id, hr)
+                return check_hr(hr)
+            }
             let _ = com_add_ref(mut state, fsink)
             let cb_va = match ms_alloc_listener(mut state, writer_id, true, 0u64, fsink) {
                 .Ok(v) => v

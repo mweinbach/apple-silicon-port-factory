@@ -448,7 +448,13 @@ priv fn dispatch_com(
             }
             let hr = match slot {
                 3u32 => ar_get_state(mut state, args.rcx, args.rdx)
-                4u32 => ar_get_status(state, args.rcx)
+                4u32 => {
+                    if resolve_kind(state, args.rcx, .AsyncResult).is_some() {
+                        (guest_rd_u32(args.rcx + MFASYNCRESULT_OFF_STATUS) ?? ar_get_status(state, args.rcx).cast_unsigned()).cast_signed()
+                    } else {
+                        E_INVALIDARG
+                    }
+                }
                 5u32 => {
                     let st_hr = low_u32(args.rdx).cast_signed()
                     let r = ar_set_status(mut state, args.rcx, st_hr)

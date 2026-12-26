@@ -258,7 +258,7 @@ priv fn release_pool_resources(
     let .Some(p) = pool else { return }
     for s in p.free { com_release(mut state, s) }
     if p.attrs_va != 0u64 { com_release(mut state, p.attrs_va) }
-    if p.manager is .Some(m) { com_release(mut state, m.va) }
+    if p.manager is .Some(m) { mgr_release(mut state, m) }
 }
 
 priv fn release_format_resources(
@@ -295,7 +295,7 @@ priv fn alloc_release(
         release_pool_resources(mut state, move pool)
         release_format_resources(mut state, move fmt)
         if cb != 0u64 { com_release(mut state, cb) }
-        if mgr is .Some(m) { com_release(mut state, m.va) }
+        if mgr is .Some(m) { mgr_release(mut state, m) }
         free_scratch(mut state, base)
         return 0u32
     }
@@ -328,6 +328,28 @@ priv fn alloc_qi(
     S_OK
 }
 
+priv fn mgr_register(mut state: MfplatBState, mgr: DeviceManagerRef) {
+    state.manager_refs.insert(mgr.id, 1u32)
+}
+
+priv fn mgr_retain(mut state: MfplatBState, mgr: DeviceManagerRef) {
+    let cur = state.manager_refs.lookup(mgr.id) ?? 1u32
+    let next = if cur < std.u32.MAX { cur + 1u32 } else { cur }
+    state.manager_refs.insert(mgr.id, next)
+}
+
+priv fn mgr_release(mut state: MfplatBState, mgr: DeviceManagerRef) needs {
+    port_guest_mem.GuestMemSys, MfplatBHost
+} {
+    let cur = state.manager_refs.lookup(mgr.id) ?? 1u32
+    if cur > 1u32 {
+        state.manager_refs.insert(mgr.id, cur - 1u32)
+        return
+    }
+    let _ = state.manager_refs.remove(mgr.id)
+    com_release(mut state, mgr.va)
+}
+
 priv fn same_manager(a: Option<DeviceManagerRef>, b: Option<DeviceManagerRef>) -> bool {
     match (a, b) {
         (.Some(x), .Some(y)) => x.id == y.id
@@ -348,22 +370,22 @@ priv fn alloc_initialize(
     let revision = snap.revision
     let staged_mgr = snap.manager
     if staged_mgr is .Some(m) {
-        if com_add_ref(mut state, m.va).is_err() { return E_POINTER }
+        mgr_retain(mut state, m)
     }
     let frame = match parse_frame_spec(mut state, ty_va, attrs_va, extended, initial) {
         .Ok(f) => f
         .Err(hr) => {
-            if staged_mgr is .Some(m) { com_release(mut state, m.va) }
+            if staged_mgr is .Some(m) { mgr_release(mut state, m) }
             return hr
         }
     }
     let new_fmt: Option<AllocFormat> = if extended {
         let .Some(cur) = state.allocators.get_view(base) else {
-            if staged_mgr is .Some(m) { com_release(mut state, m.va) }
+            if staged_mgr is .Some(m) { mgr_release(mut state, m) }
             return MF_E_SAMPLEALLOCATOR_CANCELED
         }
         if cur.revision != revision {
-            if staged_mgr is .Some(m) { com_release(mut state, m.va) }
+            if staged_mgr is .Some(m) { mgr_release(mut state, m) }
             return MF_E_SAMPLEALLOCATOR_CANCELED
         }
         let prev_media: Option<u64> = match cur.format {
@@ -381,7 +403,7 @@ priv fn alloc_initialize(
             .None => false
         }
         if base_init && prev_media.is_some() && pool_matches {
-            if staged_mgr is .Some(m) { com_release(mut state, m.va) }
+            if staged_mgr is .Some(m) { mgr_release(mut state, m) }
             return S_OK
         }
         let keep_va = prev_media ?? ty_va
@@ -399,7 +421,7 @@ priv fn alloc_initialize(
             .Err(hr) => {
                 if kept_attrs != 0u64 { com_release(mut state, kept_attrs) }
                 release_format_resources(mut state, move new_fmt)
-                com_release(mut state, m.va)
+                mgr_release(mut state, m)
                 return hr
             }
         }
@@ -415,7 +437,7 @@ priv fn alloc_initialize(
                 close_opened_service(mut state, svc)
                 if kept_attrs != 0u64 { com_release(mut state, kept_attrs) }
                 release_format_resources(mut state, move new_fmt)
-                if staged_mgr is .Some(m) { com_release(mut state, m.va) }
+                if staged_mgr is .Some(m) { mgr_release(mut state, m) }
                 return hr
             }
         }
@@ -607,11 +629,12 @@ priv fn alloc_primary_dispatch(
                 if selected is .Some(m) { com_release(mut state, m.va) }
                 return res_i32(E_INVALIDARG)
             }
+            if selected is .Some(m) { mgr_register(mut state, m) }
             let old = e.manager
             e.revision = wrap_add64(e.revision, 1u64)
             e.manager = selected
             state.allocators.insert(base, move e)
-            if old is .Some(m) { com_release(mut state, m.va) }
+            if old is .Some(m) { mgr_release(mut state, m) }
             res_i32(S_OK)
         }
         4u64 => {

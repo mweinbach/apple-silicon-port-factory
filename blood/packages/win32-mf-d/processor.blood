@@ -487,18 +487,32 @@ priv fn proc_set_topology(mut state: MfDState, this: u64, p_topology: u64) -> i3
 priv fn proc_set_topology_inner(mut state: MfDState, base: u64, p_topology: u64) -> i32 needs {
     port_guest_mem.GuestMemSys, MfDHost
 } {
-    if proc_check_alive(mut state, base) is .Err(e) { return e }
+    let (new_gen, retained_topo, retained_qm) = match proc_set_topology_begin(mut state, base, p_topology) {
+        .Ok(v) => v
+        .Err(hr) => return hr
+    }
+    if retained_qm != 0u64 {
+        let _ = com_call_slot4(mut state, retained_qm, 3u64, retained_topo, 0u64, 0u64, 0u64)
+        let _ = com_call_release(mut state, retained_qm)
+    }
+    proc_set_topology_finish(mut state, base, new_gen, retained_topo)
+}
+
+priv fn proc_set_topology_begin(
+    mut state: MfDState, base: u64, p_topology: u64
+) -> Result<(u64, u64, u64), i32> needs { port_guest_mem.GuestMemSys, MfDHost } {
+    if proc_check_alive(mut state, base) is .Err(e) { return .Err(e) }
     let new_topo: Option<ActiveTopology> = if p_topology == 0u64 {
         .None
     } else {
         match proc_snapshot_topology(mut state, p_topology) {
             .Ok(t) => .Some(move t)
-            .Err(hr) => return hr
+            .Err(hr) => return .Err(hr)
         }
     }
     if proc_check_alive(mut state, base).is_err() {
         if new_topo is .Some(t) { proc_release_topology(mut state, t) }
-        return MF_E_SHUTDOWN
+        return .Err(MF_E_SHUTDOWN)
     }
     let new_topo_va = match new_topo {
         .Some(t) => t.topology_va
@@ -506,7 +520,7 @@ priv fn proc_set_topology_inner(mut state: MfDState, base: u64, p_topology: u64)
     }
     let .Some(obj) = state.proc_objs.remove(base) else {
         if new_topo is .Some(t) { proc_release_topology(mut state, t) }
-        return MF_E_SHUTDOWN
+        return .Err(MF_E_SHUTDOWN)
     }
     obj.generation = wrap_add64(obj.generation, 1u64)
     let new_gen = obj.generation
@@ -526,10 +540,12 @@ priv fn proc_set_topology_inner(mut state: MfDState, base: u64, p_topology: u64)
     }
     proc_release_streams(mut state, old_streams.view_of())
     if old_topo is .Some(ot) { proc_release_topology(mut state, ot) }
-    if retained_qm != 0u64 {
-        let _ = com_call_slot4(mut state, retained_qm, 3u64, retained_topo, 0u64, 0u64, 0u64)
-        let _ = com_call_release(mut state, retained_qm)
-    }
+    .Ok((new_gen, retained_topo, retained_qm))
+}
+
+priv fn proc_set_topology_finish(
+    mut state: MfDState, base: u64, new_gen: u64, retained_topo: u64
+) -> i32 needs { port_guest_mem.GuestMemSys, MfDHost } {
     if proc_check_alive(mut state, base).ok() != .Some(new_gen) {
         if retained_topo != 0u64 { let _ = com_call_release(mut state, retained_topo) }
         return if proc_is_retired(state, base) { MF_E_SHUTDOWN } else { S_OK }

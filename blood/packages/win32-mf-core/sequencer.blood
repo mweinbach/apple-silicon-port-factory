@@ -127,14 +127,34 @@ pub struct ExposedSdObj {
     pub original_va: u64
 }
 
+priv fn seq_exposed_sd_refs_sum(st: MfCoreState) -> u64 {
+    let sum = 0u64
+    for k in st.exposed_sds.keys_view() {
+        if st.exposed_sds.get_view(k) is .Some(s) { sum += s.refs.to_u64() }
+    }
+    sum
+}
+
+priv fn seq_exposed_sd_bump(mut st: MfCoreState, va: u64) {
+    if lookup_com(st, va, KIND_EXPOSED_SD) is .Some(e) {
+        if st.exposed_sds.remove(e.id) is .Some(s_c) {
+            let s = s_c
+            s.refs += 1u32
+            st.exposed_sds.insert(e.id, s)
+        }
+    }
+}
+
 priv fn seq_get_pd_desc(mut st: MfCoreState, pd: u64, index: u32) -> Result<(bool, u64), i32> needs { port_guest_mem.GuestMemSys, MfCoreHost } {
     let .Some(sc) = scratch_alloc(mut st, 16u64) else { return .Err(E_OUTOFMEMORY) }
+    let before = seq_exposed_sd_refs_sum(st)
     let hr = com_call_hr(mut st, pd, 34u32, [index.to_u64(), sc, sc + 8u64])
     let sel = (guest_rd_u32(sc) ?? 0u32).cast_signed()
     let sd = guest_rd_u64(sc + 8u64) ?? 0u64
     scratch_free(mut st, sc)
     if hr < 0 { if sd != 0u64 { com_release(mut st, sd) }; return .Err(hr) }
     if sd == 0u64 { return .Err(E_UNEXPECTED) }
+    if seq_exposed_sd_refs_sum(st) == before { seq_exposed_sd_bump(mut st, sd) }
     .Ok((sel != 0i32, sd))
 }
 
@@ -179,7 +199,7 @@ priv fn seq_expose_sd(mut st: MfCoreState, orig_sd: u64, new_id: u32) -> Result<
     }
     com_add_ref(mut st, orig_sd)
     st.exposed_sds.insert(id, ExposedSdObj { base, refs: 1u32, attrs_inner: attrs, stream_id: new_id, original_va: orig_sd })
-    let chr = com_call_hr(mut st, orig_sd, 32u32, [base])
+    let chr = com_call_hr(mut st, orig_sd, 32u32, [attrs])
     if chr < 0 { com_release(mut st, base); return .Err(chr) }
     .Ok(base)
 }
@@ -487,12 +507,16 @@ priv fn seq_build_segment(mut st: MfCoreState, seq_id: u32, seg_id: u32, topolog
     }
     let ptrs: Vec<u64> = []
     for i in 0u64..bindings.len() { ptrs.push(bindings[i].descriptor_va) }
+    let before_pd = seq_exposed_sd_refs_sum(st)
     let master = match unwrap_host_ptr(MfCoreHost.mf_create_presentation_descriptor(ptrs.view_of())) {
         .Ok(m) => m
         .Err(hr) => {
             for i in 0u64..bindings.len() { com_release(mut st, bindings[i].descriptor_va) }
             com_release(mut st, snap); com_release(mut st, topology); return .Err(hr)
         }
+    }
+    if !ptrs.is_empty() && seq_exposed_sd_refs_sum(st) == before_pd {
+        for p in ptrs { seq_exposed_sd_bump(mut st, p) }
     }
     let _ = com_call_hr(mut st, bmaster_va, 32u32, [master])
     for i in 0u64..bindings.len() { let _ = com_call_hr(mut st, master, 35u32, [i]) }
@@ -528,7 +552,8 @@ priv fn seq_subscribe_backend(mut st: MfCoreState, seq_id: u32, bid: u32) -> i32
         st.sequencers.insert(seq_id, move sq)
     }
     let hr = com_call_hr(mut st, src_va, 4u32, [lva, 0u64])
-    com_release(mut st, lva)
+    let drop_l = hr < 0i32 || (if st.seq_listeners.get_view(lid) is .Some(lv) { lv.refs > 1u32 } else { false })
+    if drop_l { com_release(mut st, lva) }
     if hr < 0 {
         if st.sequencers.remove(seq_id) is .Some(sq) {
             let bi = seq_find_backend(sq.backends.view_of(), bid)
@@ -785,8 +810,14 @@ priv fn seq_accept_event(mut st: MfCoreState, seq_id: u32, bid: u32, ev_obj: u64
             .Err(hr) => { com_release(mut st, child); return hr }
         }
         com_release(mut st, child)
+        let before_s = if lookup_com(st, st_va, KIND_SEQ_STREAM) is .Some(se) {
+            if st.seq_streams.get_view(se.id) is .Some(ss) { ss.refs } else { 0u32 }
+        } else { 0u32 }
         let qhr = host_queue_event_unk(mut st, ev_q, if repeated { ME_UPDATED_STREAM } else { ME_NEW_STREAM }, S_OK, st_va)
-        com_release(mut st, st_va)
+        let after_s = if lookup_com(st, st_va, KIND_SEQ_STREAM) is .Some(se) {
+            if st.seq_streams.get_view(se.id) is .Some(ss) { ss.refs } else { 0u32 }
+        } else { 0u32 }
+        if qhr < 0i32 || before_s == 0u32 || after_s > before_s { com_release(mut st, st_va) }
         return qhr
     }
     if (kind == ME_SOURCE_STARTED || kind == ME_SOURCE_SEEKED) && phase == SEQ_PHASE_PLAYING {

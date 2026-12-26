@@ -516,7 +516,10 @@ priv fn sami_src_start(mut state: MfDState, this: u64, p_pd: u64, p_fmt: u64, p_
         if sp == 0u64 { let _ = sami_src_release(mut state, primary, 0u32); return E_OUTOFMEMORY }
         state.sami_streams.insert(sp, SamiStreamHandleObj { refs: 1u32, source_primary: primary, stream_index: idx })
         let qhr = sami_queue_ev_unk(mut state, src_ev, if is_new { ME_NEW_STREAM } else { ME_UPDATED_STREAM }, sp)
-        let _ = sami_stream_release(mut state, sp)
+        let queue_retained = if state.sami_streams.get_view(sp) is .Some(sh) { sh.refs > 1u32 } else { false }
+        if qhr < 0i32 || queue_retained {
+            let _ = sami_stream_release(mut state, sp)
+        }
         if qhr < 0i32 { return qhr }
         let shr = sami_queue_ev_i8(mut state, st_ev, if is_seek { ME_STREAM_SEEKED } else { ME_STREAM_STARTED }, stime)
         if shr < 0i32 { return shr }

@@ -328,13 +328,61 @@ priv fn ev_write_event_variant(
         }
         push_u32_le(mut buf, 1u32) // is_byref = 1
         push_u32_le(mut buf, 1u32) // has_obj = 1
-        let .Some((sb, stm_va)) = create_mem_stream_local(mut state, Vec.new(), false) else {
-            return .Err(E_OUTOFMEMORY)
+        let empty_init: [u8; 0] = []
+        let packet: Vec<u8> = if MfplatCoreHost.create_mem_stream(empty_init) is .Some(stm_va) {
+            let hr = MfplatCoreHost.co_marshal_interface(stm_va, IID_IUNKNOWN, punk, MSHCTX_INPROC, 0u32)
+            if hr < 0i32 {
+                com_release(mut state, stm_va)
+                return .Err(hr)
+            }
+            let st_sc = alloc_scratch(mut state, 80u64)
+            if st_sc == 0u64 {
+                com_release(mut state, stm_va)
+                return .Err(E_OUTOFMEMORY)
+            }
+            let _ = guest_zero(st_sc, 80u64)
+            let shr = call_com2(mut state, stm_va, 12u64, st_sc, 1u64) // IStream::Stat(STATFLAG_NONAME)
+            let sz = guest_rd_u64(st_sc + 16u64) ?? 0u64
+            free_scratch(mut state, st_sc)
+            if shr < 0i32 {
+                com_release(mut state, stm_va)
+                return .Err(shr)
+            }
+            if sz == 0u64 || sz > MAX_EVENT_BYTES {
+                com_release(mut state, stm_va)
+                return .Err(E_UNEXPECTED)
+            }
+            let skhr = call_com3(mut state, stm_va, 5u64, 0u64, 0u64, 0u64) // IStream::Seek(0, STREAM_SEEK_SET)
+            if skhr < 0i32 {
+                com_release(mut state, stm_va)
+                return .Err(skhr)
+            }
+            let r_sc = alloc_scratch(mut state, sz + 8u64)
+            if r_sc == 0u64 {
+                com_release(mut state, stm_va)
+                return .Err(E_OUTOFMEMORY)
+            }
+            let _ = guest_wr_u32(r_sc, 0u32)
+            let rhr = call_com3(mut state, stm_va, 3u64, r_sc + 8u64, sz, r_sc) // IStream::Read
+            let got = (guest_rd_u32(r_sc) ?? 0u32).to_u64()
+            let out_p: Vec<u8> = Vec.with_capacity(got)
+            for i in 0u64..got {
+                out_p.push(port_guest_mem.GuestMemSys.rd_u8(r_sc + 8u64 + i))
+            }
+            free_scratch(mut state, r_sc)
+            com_release(mut state, stm_va)
+            if rhr < 0i32 { return .Err(rhr) }
+            move out_p
+        } else {
+            let .Some((sb, stm_va)) = create_mem_stream_local(mut state, Vec.new(), false) else {
+                return .Err(E_OUTOFMEMORY)
+            }
+            let hr = MfplatCoreHost.co_marshal_interface(stm_va, IID_IUNKNOWN, punk, MSHCTX_INPROC, 0u32)
+            let loc_p = clone_u8_vec(state.mem_streams[sb.to_u64()].data.view_of())
+            com_release(mut state, stm_va)
+            if hr < 0i32 { return .Err(hr) }
+            move loc_p
         }
-        let hr = MfplatCoreHost.co_marshal_interface(stm_va, IID_IUNKNOWN, punk, MSHCTX_INPROC, 0u32)
-        let packet = clone_u8_vec(state.mem_streams[sb.to_u64()].data.view_of())
-        com_release(mut state, stm_va)
-        if hr < 0i32 { return .Err(hr) }
         if packet.is_empty() { return .Err(E_UNEXPECTED) }
         push_u64_le(mut buf, packet.len())
         return ev_write_bytes(mut buf, packet.view_of())
@@ -685,8 +733,13 @@ priv fn ev_read_event_variant(
                 }
                 let pkt = ev_slice_copy(data, pos, cb)
                 pos += cb
-                let .Some((_, stm_va)) = create_mem_stream_local(mut state, move pkt, true) else {
-                    return .Err(E_OUTOFMEMORY)
+                let stm_va: u64 = if MfplatCoreHost.create_mem_stream(pkt.view_of()) is .Some(ext_stm) {
+                    ext_stm
+                } else {
+                    let .Some((_, loc_stm)) = create_mem_stream_local(mut state, move pkt, true) else {
+                        return .Err(E_OUTOFMEMORY)
+                    }
+                    loc_stm
                 }
                 let res = MfplatCoreHost.co_unmarshal_interface(stm_va, IID_IUNKNOWN)
                 com_release(mut state, stm_va)
@@ -863,6 +916,7 @@ pub fn mf_deserialize_event(
         free_scratch(mut state, pv_sc)
         return hr
     }
+    let ext_ev = false
     let ev_va = match MfplatCoreHost.create_external_media_event(met, ext_guid, hr_status, pv_sc) {
         .Handled { hr, ptr } => {
             if hr < 0i32 || ptr == 0u64 {
@@ -870,6 +924,7 @@ pub fn mf_deserialize_event(
                 free_scratch(mut state, pv_sc)
                 return if hr < 0i32 { hr } else { E_FAIL }
             }
+            ext_ev = true
             ptr
         }
         .Unavailable => match create_event_local(mut state, met, ext_guid, hr_status, pv_sc) {
@@ -879,6 +934,12 @@ pub fn mf_deserialize_event(
                 free_scratch(mut state, pv_sc)
                 return hr
             }
+        }
+    }
+    if ext_ev && (guest_rd_u16(pv_sc) ?? 0u16) == VT_UNKNOWN {
+        let pk = guest_rd_u64(pv_sc + 8u64) ?? 0u64
+        if lookup_face(state, pk) is .Some(fe) {
+            let _ = own_add_ref(mut state, fe.obj_id)
         }
     }
     clear_propvariant_local(mut state, pv_sc)
@@ -948,11 +1009,70 @@ pub fn mf_is_feature_enabled(
     if (ver & 0xFFFF_0000u32) >= 0x0002_0000u32 { 1i32 } else { 0i32 }
 }
 
+priv fn is_own_media_type(state: MfplatCoreState, mt_va: u64) -> bool {
+    let .Some(fe) = lookup_face(state, mt_va) else { return false }
+    let oid = fe.obj_id.to_u64()
+    oid < state.objects.len() && state.objects[oid].alive && state.objects[oid].kind == OBJ_MEDIA_TYPE
+}
+
+priv fn wrap_media_type_local(
+    mut state: MfplatCoreState, orig_va: u64, major: Guid, subtype: Guid
+) -> Result<u64, i32> needs { port_guest_mem.GuestMemSys, MfplatCoreHost } {
+    let encoded = match attr_blob_snapshot(mut state, orig_va) {
+        .Ok(blob) => attr_blob_encode(blob)
+        .Err(hr) => return .Err(hr)
+    }
+    let .Some(mt_va) = create_media_type_local(mut state) else { return .Err(E_OUTOFMEMORY) }
+    let .Some(fe) = lookup_face(state, mt_va) else { return .Err(E_UNEXPECTED) }
+    let aidx = state.objects[fe.obj_id.to_u64()].attr_idx
+    attr_set_owned(mut state, aidx, MF_MT_MAJOR_TYPE, .Guid(major))
+    attr_set_owned(mut state, aidx, MF_MT_SUBTYPE, .Guid(subtype))
+    attr_set_owned(mut state, aidx, MF_MT_WRAPPED_TYPE, .Blob(move encoded))
+    .Ok(mt_va)
+}
+
 /// `mfplat.dll!MFStreamDescriptorProtectMediaType(pSD, pguidSubtype)`.
 pub fn mf_stream_descriptor_protect_media_type(
-    state: MfplatCoreState, sd_va: u64, sub_va: u64
+    mut state: MfplatCoreState, sd_va: u64, sub_va: u64
 ) -> i32 needs { port_guest_mem.GuestMemSys, MfplatCoreHost } {
     if sd_va == 0u64 || !can_read(state, sd_va, 8u64) { return E_POINTER }
     let .Some(sub) = checked_read_guid(state, sub_va) else { return E_POINTER }
-    MfplatCoreHost.protect_stream_descriptor(sd_va, MF_MEDIA_TYPE_PROTECTED, sub)
+    let snap = match MfplatCoreHost.sd_snapshot_media_types(sd_va) {
+        .Ok(v) => v
+        .Err(hr) => {
+            if hr == E_NOTIMPL {
+                return MfplatCoreHost.protect_stream_descriptor(sd_va, MF_MEDIA_TYPE_PROTECTED, sub)
+            }
+            return hr
+        }
+    }
+    for mt in snap {
+        if !is_own_media_type(state, mt) && !MfplatCoreHost.is_native_media_type(mt) {
+            return E_INVALIDARG
+        }
+    }
+    for mt in snap { com_add_ref(mut state, mt) }
+    let replacements: Vec<u64> = Vec.with_capacity(snap.len())
+    for mt in snap {
+        match wrap_media_type_local(mut state, mt, MF_MEDIA_TYPE_PROTECTED, sub) {
+            .Ok(wrapped) => replacements.push(wrapped)
+            .Err(hr) => {
+                for r in replacements { com_release(mut state, r) }
+                for s in snap { com_release(mut state, s) }
+                return hr
+            }
+        }
+    }
+    match MfplatCoreHost.sd_replace_media_types(sd_va, snap.view_of(), replacements.view_of()) {
+        .Ok(old) => {
+            for p in old { com_release(mut state, p) }
+            for s in snap { com_release(mut state, s) }
+            S_OK
+        }
+        .Err(hr) => {
+            for r in replacements { com_release(mut state, r) }
+            for s in snap { com_release(mut state, s) }
+            hr
+        }
+    }
 }

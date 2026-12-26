@@ -277,6 +277,36 @@ pub fn mf_create_stream_descriptor(
     S_OK
 }
 
+/// Snapshot the live `IMFMediaType` pointers stored in `sd_va`'s handler without calling out.
+pub fn sd_snapshot_media_types(state: MfplatBState, sd_va: u64) -> Result<Vec<u64>, i32> {
+    let .Some(sd) = state.stream_descs.get_view(sd_va) else { return .Err(E_INVALIDARG) }
+    let .Some(h) = state.mth_objs.get_view(sd.handler_va) else { return .Err(E_INVALIDARG) }
+    .Ok(h.media_types.clone())
+}
+
+/// Atomically replace `sd_va`'s handler media types when they still match `expected`,
+/// returning the displaced pointers for the caller to release without re-entering `0x37`.
+pub fn sd_replace_media_types(
+    mut state: MfplatBState, sd_va: u64, expected: [u64], replacements: [u64]
+) -> Result<Vec<u64>, i32> {
+    let .Some(sd) = state.stream_descs.get_view(sd_va) else { return .Err(E_FAIL) }
+    let handler_va = sd.handler_va
+    let .Some(h2) = state.mth_objs.remove(handler_va) else { return .Err(E_FAIL) }
+    let same = h2.media_types.len() == expected.len() && for i in 0u64..expected.len() {
+        if h2.media_types[i] != expected[i] { break false }
+    } else { true }
+    if !same {
+        state.mth_objs.insert(handler_va, move h2)
+        return .Err(E_FAIL)
+    }
+    let old = move h2.media_types
+    let rep_vec: Vec<u64> = Vec.with_capacity(replacements.len())
+    for r in replacements { rep_vec.push(r) }
+    h2.media_types = move rep_vec
+    state.mth_objs.insert(handler_va, move h2)
+    .Ok(move old)
+}
+
 /// Cross-slice hook for `win32_mfplat_core`'s `MFStreamDescriptorProtectMediaType`.
 pub fn protect_stream_descriptor_media_types(
     mut state: MfplatBState, sd_va: u64, major: Guid, subtype: Guid

@@ -107,7 +107,7 @@ priv fn dispatch_primary_hi(
         80u32 => res_i32(mf_serialize_attributes_to_stream(mut state, a.rcx, a.u32(1u64), a.r8)) // MFSerializeAttributesToStream
         81u32 => res_i32(mf_serialize_event(mut state, a.rcx, a.rdx, a.r8)) // MFSerializeEvent
         82u32 => res_i32(mf_set_sockaddr_any(state, a.u32(0u64), a.rdx)) // MFSetSockaddrAny
-        83u32 => res_i32(mf_stream_descriptor_protect_media_type(state, a.rcx, a.rdx)) // MFStreamDescriptorProtectMediaType
+        83u32 => res_i32(mf_stream_descriptor_protect_media_type(mut state, a.rcx, a.rdx)) // MFStreamDescriptorProtectMediaType
         84u32 => res_i32(mf_unblock_thread()) // MFUnblockThread
         85u32 => res_i32(mf_unjoin_work_queue(mut state, a.u32(0u64), a.rdx)) // MFUnjoinWorkQueue
         86u32 => res_i32(mf_unlock_dxgi_device_manager(mut state)) // MFUnlockDXGIDeviceManager
@@ -144,7 +144,9 @@ priv fn dispatch_com_vtable(
     if slot < VT_SAMPLE_BASE { return dispatch_bs_wrap_vt(mut state, slot - VT_BS_WRAP_BASE, a) }
     if slot < VT_TRACKED_BASE { return dispatch_sample_vt(mut state, slot - VT_SAMPLE_BASE, a) }
     if slot < VT_MEM_STREAM_BASE { return dispatch_tracked_vt(mut state, slot - VT_TRACKED_BASE, a) }
-    dispatch_mem_stream_vt(mut state, slot - VT_MEM_STREAM_BASE, a)
+    if slot < VT_TOPO_BASE { return dispatch_mem_stream_vt(mut state, slot - VT_MEM_STREAM_BASE, a) }
+    if slot < VT_TOPO_NODE_BASE { return dispatch_topo_vt(mut state, slot - VT_TOPO_BASE, a) }
+    dispatch_topo_node_vt(mut state, slot - VT_TOPO_NODE_BASE, a)
 }
 
 /// Dispatch a primary export by dense ID (`0..90`) with active `MfplatCoreHost`.
@@ -178,6 +180,15 @@ pub fn dispatch_va_at_with_host(
     }
     if is_com_vtable_va(va) {
         return .Some(dispatch_com_vtable(mut state, (va - COM_VTABLE_BASE) / DISPATCH_STRIDE, a))
+    }
+    if va == 0xFFFF_4000_37F0_0000u64 {
+        return .Some(.Return64(pump_async_op_detached(mut state)))
+    }
+    if va == 0xFFFF_4000_37F0_0010u64 {
+        return .Some(res_i32(mf_create_topology_peer(mut state, a.rcx)))
+    }
+    if va == 0xFFFF_4000_37F0_0020u64 {
+        return .Some(res_i32(mf_create_topology_node_peer(mut state, a.u32(0u64), a.rdx)))
     }
     .None
 }

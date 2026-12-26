@@ -118,6 +118,15 @@ priv fn wmf_span_gen(
 ) -> u64 needs { port_guest_mem.GuestMemSys, port_wave_abi.WaveHostSys } {
     let saved = win32_rt_base.tls_get_last_error()
     defer win32_rt_base.tls_set_last_error(saved)
+    if addr > 0xFFFFu64 && addr < WMF_SYNTH_MIN && len > 0u64 {
+        let ia: [u64; 3] = [7u64, addr, len]
+        let r7 = port_wave_abi.WaveHostRep.zero()
+        if wmf_fwd(port_wave_abi.WAVE_OP_MF_MEDIA_OP, 19u64, ia, mut r7) == port_wave_abi.WAVE_HOST_OK
+            && r7.r0 != 0u64
+        {
+            return r7.r1
+        }
+    }
     let a: [u64; 2] = [addr, len]
     let rep = port_wave_abi.WaveHostRep.zero()
     let rc = wmf_fwd(port_wave_abi.WAVE_OP_RUNTIME_GEN, 4u64, a, mut rep)
@@ -129,6 +138,15 @@ priv fn wmf_cb_gen(
 ) -> u64 needs { port_guest_mem.GuestMemSys, port_wave_abi.WaveHostSys } {
     let saved = win32_rt_base.tls_get_last_error()
     defer win32_rt_base.tls_set_last_error(saved)
+    if fn_va > 0xFFFFu64 && fn_va < WMF_SYNTH_MIN {
+        let ia: [u64; 2] = [6u64, fn_va]
+        let r6 = port_wave_abi.WaveHostRep.zero()
+        if wmf_fwd(port_wave_abi.WAVE_OP_MF_MEDIA_OP, 19u64, ia, mut r6) == port_wave_abi.WAVE_HOST_OK
+            && r6.r0 != 0u64
+        {
+            return r6.r1
+        }
+    }
     let a: [u64; 1] = [fn_va]
     let rep = port_wave_abi.WaveHostRep.zero()
     let rc = wmf_fwd(port_wave_abi.WAVE_OP_RUNTIME_GEN, 2u64, a, mut rep)
@@ -382,6 +400,35 @@ priv fn wmf_notify_work_ready(
     }
 }
 
+priv fn wmf_dispatch_codecs_va(
+    target_va: u64,
+    args: [u64],
+) -> (i32, port_wave_abi.WaveHostRep) needs { port_guest_mem.GuestMemSys, port_wave_abi.WaveHostSys } {
+    let req = port_wave_abi.WaveHostReq.for_op(port_wave_abi.WAVE_OP_DISPATCH_DLL_EXPORT)
+    req.a0 = target_va
+    wmf_set_call_args_a1(mut req, args)
+    let rep = port_wave_abi.WaveHostRep.zero()
+    let rc = port_wave_abi.host_call(mut req, mut rep)
+    (rc, move rep)
+}
+
+priv fn wmf_asf_create_configured_sink(
+    sh: std.sync.Shared<port_wave_abi.ShardPkgTable>,
+    self_band: u64,
+    stream_va: u64,
+    info_va: u64,
+    streaming: bool,
+) -> (i32, u64) needs { port_guest_mem.GuestMemSys, port_wave_abi.WaveHostSys } {
+    let .Some(sc) = wmf_alloc_scratch(16u64) else { return (WMF_E_OUTOFMEMORY, 0u64) }
+    defer wmf_free_scratch(sc)
+    port_guest_mem.GuestMemSys.wr_u64(sc.0, 0u64)
+    let a: [u64; 5] = [stream_va, info_va, if streaming { 1u64 } else { 0u64 }, sc.0, 0u64]
+    let rep = port_wave_abi.WaveHostRep.zero()
+    let rc = wmf_call_va_xmm(sh, self_band, 0xFFFF_4000_93F0_0030u64, a[0u64..4u64], [0u64; 4], 0u32, mut rep)
+    if rc != port_wave_abi.WAVE_HOST_OK { return (WMF_E_NOTIMPL, 0u64) }
+    (wmf_i32_lo(rep.r0), port_guest_mem.GuestMemSys.rd_u64(sc.0))
+}
+
 priv fn wmf_validate_asf_sink_profile(
     sh: std.sync.Shared<port_wave_abi.ShardPkgTable>,
     self_band: u64,
@@ -389,7 +436,7 @@ priv fn wmf_validate_asf_sink_profile(
 ) -> i32 needs { port_guest_mem.GuestMemSys, port_wave_abi.WaveHostSys } {
     if info_va == 0u64 { return win32_abi_core.E_POINTER }
     let pa: [u64; 1] = [info_va]
-    let (prc, pr) = wmf_peer_call_named(self_band, "wcodecs:validate_asf_sink_profile", pa)
+    let (prc, pr) = wmf_dispatch_codecs_va(0xFFFF_4000_93F0_0020u64, pa)
     if prc == port_wave_abi.WAVE_HOST_OK { return wmf_i32_lo(pr.r0) }
     let .Some(sc) = wmf_alloc_scratch(128u64) else { return WMF_E_OUTOFMEMORY }
     defer wmf_free_scratch(sc)
@@ -480,7 +527,7 @@ priv fn wmf_evr_presenter_record_sample(
     let saved = win32_rt_base.tls_get_last_error()
     defer win32_rt_base.tls_set_last_error(saved)
     let pa: [u64; 3] = [presenter_va, sample_va, mt_va]
-    let _ = wmf_peer_call_named(WMF_BAND_MF_C, "wcodecs:evr_presenter_record_sample", pa)
+    let _ = wmf_dispatch_codecs_va(0xFFFF_4000_95F0_0010u64, pa)
     let (prev_cnt, prev_s): (u64, u64) = match wmf_shared_lookup(WMF_KIND_EVR_PRESENTER_STATS, presenter_va) {
         .Some(v) => v
         .None => (0u64, 0u64)
@@ -609,9 +656,121 @@ priv fn wmf_invoke_callback(
     result_va: u64,
 ) -> win32_mfplat_core.HostHrResult needs { port_guest_mem.GuestMemSys, port_wave_abi.WaveHostSys } {
     if result_va == 0u64 { return .Handled(win32_abi_core.E_POINTER) }
-    if wmf_is_external_own_com(sh, WMF_BAND_MFPLAT_CORE, result_va) { return .Unavailable }
-    let a: [u64; 1] = [result_va]
+    let owned: u64 = if wmf_is_external_own_com(sh, WMF_BAND_MFPLAT_CORE, result_va) { 1u64 } else { 0u64 }
+    let a: [u64; 2] = [result_va, owned]
     wmf_mf_simple_hr(24u64, a)
+}
+
+priv fn wmf_schedule_async_pump() needs { port_guest_mem.GuestMemSys, port_wave_abi.WaveHostSys } {
+    let empty: [u64; 0] = []
+    let _ = wmf_mf_simple_hr(15u64, empty)
+}
+
+priv fn wmf_put_work_item_shard(
+    sh: std.sync.Shared<port_wave_abi.ShardPkgTable>,
+    self_band: u64,
+    queue_id: u32,
+    cb_va: u64,
+    state_va: u64,
+) -> i32 needs { port_guest_mem.GuestMemSys, port_wave_abi.WaveHostSys } {
+    let held_bit: u64 = if self_band >= 0x33u64 && self_band <= 0x39u64 && wmf_band_is_claimed(sh, self_band) {
+        1u64 << (self_band - 0x33u64).to_u32()
+    } else {
+        0u64
+    }
+    let a: [u64; 4] = [queue_id.to_u64(), cb_va, state_va, held_bit]
+    let rep = port_wave_abi.WaveHostRep.zero()
+    let rc = wmf_fwd(port_wave_abi.WAVE_OP_MF_MEDIA_OP, 16u64, a, mut rep)
+    if rc == port_wave_abi.WAVE_HOST_OK { wmf_i32_lo(rep.r0) } else { WMF_E_NOTIMPL }
+}
+
+priv fn wmf_schedule_work_item_shard(
+    cb_va: u64,
+    state_va: u64,
+    timeout_ms: i64,
+) -> (i32, u64) needs { port_guest_mem.GuestMemSys, port_wave_abi.WaveHostSys } {
+    let a: [u64; 3] = [cb_va, state_va, timeout_ms.cast_unsigned()]
+    let rep = port_wave_abi.WaveHostRep.zero()
+    let rc = wmf_fwd(port_wave_abi.WAVE_OP_MF_MEDIA_OP, 17u64, a, mut rep)
+    if rc == port_wave_abi.WAVE_HOST_OK { (wmf_i32_lo(rep.r0), rep.r1) } else { (WMF_E_NOTIMPL, 0u64) }
+}
+
+priv fn wmf_put_waiting_work_item(
+    sh: std.sync.Shared<port_wave_abi.ShardPkgTable>,
+    event_handle: u64,
+    priority: i32,
+    result_va: u64,
+) -> Result<u64, i32> needs { port_guest_mem.GuestMemSys, port_wave_abi.WaveHostSys } {
+    let owned: u64 = if wmf_is_external_own_com(sh, WMF_BAND_MFPLAT_CORE, result_va) { 1u64 } else { 0u64 }
+    let a: [u64; 4] = [event_handle, wmf_i32_u64(priority), result_va, owned]
+    let rep = port_wave_abi.WaveHostRep.zero()
+    let rc = wmf_fwd(port_wave_abi.WAVE_OP_MF_MEDIA_OP, 18u64, a, mut rep)
+    if rc != port_wave_abi.WAVE_HOST_OK { return .Err(WMF_E_NOTIMPL) }
+    let hr = wmf_i32_lo(rep.r0)
+    if hr >= 0i32 { .Ok(rep.r1) } else { .Err(hr) }
+}
+
+priv fn wmf_set_queue_thread(
+    queue_id: u32,
+) needs { port_guest_mem.GuestMemSys, port_wave_abi.WaveHostSys } {
+    let a: [u64; 2] = [0u64, queue_id.to_u64()]
+    let _ = wmf_mf_simple_hr(19u64, a)
+}
+
+priv fn wmf_ensure_iocp_pump(
+    iocp: u64,
+) needs { port_guest_mem.GuestMemSys, port_wave_abi.WaveHostSys } {
+    if iocp == 0u64 { return }
+    let a: [u64; 2] = [3u64, iocp]
+    let _ = wmf_mf_simple_hr(19u64, a)
+}
+
+priv fn wmf_clear_iocp_pump(
+    iocp: u64,
+) needs { port_guest_mem.GuestMemSys, port_wave_abi.WaveHostSys } {
+    if iocp == 0u64 { return }
+    let a: [u64; 2] = [4u64, iocp]
+    let _ = wmf_mf_simple_hr(19u64, a)
+}
+
+priv fn wmf_plat_vm_alloc_rw(
+    _sh: std.sync.Shared<port_wave_abi.ShardPkgTable>,
+    size: u64,
+) -> Option<u64> needs { port_guest_mem.GuestMemSys, port_wave_abi.WaveHostSys } {
+    let saved = win32_rt_base.tls_get_last_error()
+    defer win32_rt_base.tls_set_last_error(saved)
+    let a: [u64; 4] = [0u64, size, 0x3000u64, 0x04u64]
+    let rep = port_wave_abi.WaveHostRep.zero()
+    let rc = wmf_peer_call_rep(WMF_BAND_MFPLAT_B, "kernel32.dll", "VirtualAlloc", a, true, mut rep)
+    if rc == port_wave_abi.WAVE_HOST_OK && rep.r0 != 0u64 { .Some(rep.r0) } else { .None }
+}
+
+priv fn wmf_plat_vm_protect(
+    _sh: std.sync.Shared<port_wave_abi.ShardPkgTable>,
+    base: u64,
+    size: u64,
+    readonly: bool,
+) -> bool needs { port_guest_mem.GuestMemSys, port_wave_abi.WaveHostSys } {
+    let saved = win32_rt_base.tls_get_last_error()
+    defer win32_rt_base.tls_set_last_error(saved)
+    let .Some(sc) = wmf_alloc_scratch(16u64) else { return false }
+    defer wmf_free_scratch(sc)
+    let a: [u64; 4] = [base, size, if readonly { 0x02u64 } else { 0x04u64 }, sc.0]
+    let rep = port_wave_abi.WaveHostRep.zero()
+    let rc = wmf_peer_call_rep(WMF_BAND_MFPLAT_B, "kernel32.dll", "VirtualProtect", a, true, mut rep)
+    rc == port_wave_abi.WAVE_HOST_OK && rep.r0 != 0u64
+}
+
+priv fn wmf_plat_vm_free(
+    _sh: std.sync.Shared<port_wave_abi.ShardPkgTable>,
+    base: u64,
+    _size: u64,
+) needs { port_guest_mem.GuestMemSys, port_wave_abi.WaveHostSys } {
+    let saved = win32_rt_base.tls_get_last_error()
+    defer win32_rt_base.tls_set_last_error(saved)
+    let a: [u64; 3] = [base, 0u64, 0x8000u64]
+    let rep = port_wave_abi.WaveHostRep.zero()
+    let _ = wmf_peer_call_rep(WMF_BAND_MFPLAT_B, "kernel32.dll", "VirtualFree", a, true, mut rep)
 }
 
 priv fn wmf_bind_completion_tap(
@@ -645,6 +804,7 @@ priv fn wmf_bind_completion_tap(
     }
     let meta = (queue_id.to_u64() << 32u32) | (gen & 0xFFFF_FFFFu64)
     let _ = wmf_shared_reg(WMF_KIND_COMPLETION_TAP, tap_id, iocp, meta)
+    wmf_ensure_iocp_pump(iocp)
     .Ok(tap_id)
 }
 
@@ -742,7 +902,7 @@ priv fn wmf_evr_attach_sample_lease(
 ) -> bool needs { port_guest_mem.GuestMemSys, port_wave_abi.WaveHostSys } {
     if sample_va == 0u64 || lease_id == 0u64 { return false }
     let a: [u64; 2] = [sample_va, lease_id]
-    let (rc, rep) = wmf_peer_call_named(WMF_BAND_MFPLAT_B, "wcodecs:evr_attach_sample_lease", a)
+    let (rc, rep) = wmf_dispatch_codecs_va(0xFFFF_4000_95F0_0000u64, a)
     if rc == port_wave_abi.WAVE_HOST_OK && rep.r0 != 0u64 {
         let _ = wmf_shared_reg(WMF_KIND_EVR_SAMPLE_LEASE, sample_va, lease_id, 1u64)
         return true

@@ -168,6 +168,22 @@ pub fn dispatch_va_at_with_host(
     if decode_vtable_va(va) is .Some(target) {
         return .Some(dispatch_com_vtable(mut st, target.iface, target.slot, a))
     }
+    if va == 0xFFFF_4000_94F0_0000u64 {
+        if a.r8 == 0u64 { return .Some(hr_to_rax(E_POINTER)) }
+        let _ = guest_wr_u64(a.r8, 0u64)
+        return .Some(hr_to_rax(match MfCodecs2Host.open_audio_stream(a.rcx, a.rdx != 0u64) {
+            .Handled { hr, ptr } => if hr >= 0i32 && ptr != 0u64 { let _ = guest_wr_u64(a.r8, ptr); S_OK } else if hr < 0i32 { hr } else { E_FAIL }
+            .Unavailable => E_NOTIMPL
+        }))
+    }
+    if va == 0xFFFF_4000_94F0_0010u64 {
+        if a.rdx == 0u64 { return .Some(hr_to_rax(E_POINTER)) }
+        let _ = guest_wr_u64(a.rdx, 0u64)
+        return .Some(hr_to_rax(match open_avi_stream(mut st, a.rcx) {
+            .Ok(p) => { let _ = guest_wr_u64(a.rdx, p); S_OK }
+            .Err(hr) => hr
+        }))
+    }
     .None
 }
 

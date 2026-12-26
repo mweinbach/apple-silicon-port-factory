@@ -275,7 +275,10 @@ priv fn dispatch_block_map(mut state: MfBState, slot: u64, a: Win64Args) -> u64 
             })
             state.get_block_job_by_va.insert(jva, j_idx)
             let hr = MfBHost.mf_put_work_item(MFASYNC_CALLBACK_QUEUE_IO, jva, 0u64)
-            let _ = dispatch_get_block_job(mut state, 2u64, Win64Args.from_regs(jva, 0u64, 0u64, 0u64, 0u64))
+            let drop_j = hr < 0i32 || (j_idx < state.get_block_jobs.len() && state.get_block_jobs[j_idx].refs > 1u32)
+            if drop_j {
+                let _ = dispatch_get_block_job(mut state, 2u64, Win64Args.from_regs(jva, 0u64, 0u64, 0u64, 0u64))
+            }
             hresult_to_rax(hr)
         }
         10u64 => { // EndGetBlock(pResult, ppBuffer)
@@ -370,7 +373,10 @@ priv fn dispatch_block_map(mut state: MfBState, slot: u64, a: Win64Args) -> u64 
             })
             state.flush_job_by_va.insert(jva, j_idx)
             let hr = MfBHost.mf_put_work_item(MFASYNC_CALLBACK_QUEUE_IO, jva, 0u64)
-            let _ = dispatch_flush_job(mut state, 2u64, Win64Args.from_regs(jva, 0u64, 0u64, 0u64, 0u64))
+            let drop_j = hr < 0i32 || (j_idx < state.flush_jobs.len() && state.flush_jobs[j_idx].refs > 1u32)
+            if drop_j {
+                let _ = dispatch_flush_job(mut state, 2u64, Win64Args.from_regs(jva, 0u64, 0u64, 0u64, 0u64))
+            }
             hresult_to_rax(hr)
         }
         12u64 => { // EndFlush(pResult)

@@ -95,14 +95,10 @@ priv fn wmf_is_slot_reentrant<P: std.Storable>(
     }
 }
 
-priv fn wmf_va_is_held(
+priv fn wmf_band_is_claimed(
     sh: std.sync.Shared<port_wave_abi.ShardPkgTable>,
-    self_band: u64,
-    va: u64,
+    b: u64,
 ) -> bool needs { port_guest_mem.GuestMemSys } {
-    if (va & BAND_PREFIX_MASK) != BAND_PREFIX_VAL { return false }
-    let b = slot_of(va)
-    if b == self_band { return true }
     match b {
         0x33u64 => wmf_is_slot_reentrant<Vec<win32_mf_core.MfCoreState>>(sh, SLOT_MF_CORE)
         0x34u64 => wmf_is_slot_reentrant<Vec<win32_mf_b.MfBState>>(sh, SLOT_MF_B)
@@ -113,6 +109,17 @@ priv fn wmf_va_is_held(
         0x39u64 => wmf_is_slot_reentrant<Vec<win32_mfreadwrite_ext.MfreadwriteExtState>>(sh, SLOT_MFREADWRITE_EXT)
         _ => false
     }
+}
+
+priv fn wmf_va_is_held(
+    sh: std.sync.Shared<port_wave_abi.ShardPkgTable>,
+    self_band: u64,
+    va: u64,
+) -> bool needs { port_guest_mem.GuestMemSys } {
+    if (va & BAND_PREFIX_MASK) != BAND_PREFIX_VAL { return false }
+    let b = slot_of(va)
+    if b == self_band { return true }
+    wmf_band_is_claimed(sh, b)
 }
 
 // ---------------------------------------------------------------------------
@@ -423,6 +430,40 @@ priv fn wmf_call_va_xmm(
 ) -> i32 needs { port_guest_mem.GuestMemSys, port_wave_abi.WaveHostSys } {
     if fn_va == 0u64 || args.len() > 64u64 { return port_wave_abi.WAVE_HOST_INVALID_ARG }
     if wmf_va_is_held(sh, self_band, fn_va) { return port_wave_abi.WAVE_HOST_BUSY_REENTRANT }
+    let target_slot = if (fn_va & BAND_PREFIX_MASK) == BAND_PREFIX_VAL { slot_of(fn_va) } else { 0u64 }
+    let is_win32_mf = fn_va >= 0xFFFF_4D46_5000_0000u64 && fn_va < 0xFFFF_4D46_5000_2400u64
+    let is_wcodecs = target_slot >= 0x93u64 && target_slot <= 0x96u64
+    if is_wcodecs {
+        let pa: [u64; 1] = [5u64]
+        let prep = port_wave_abi.WaveHostRep.zero()
+        if wmf_fwd(port_wave_abi.WAVE_OP_MF_MEDIA_OP, 19u64, pa, mut prep) == port_wave_abi.WAVE_HOST_OK {
+            let bit = 1u64 << (8u64 + (target_slot - 0x93u64)).to_u32()
+            if (prep.r0 & bit) != 0u64 { return port_wave_abi.WAVE_HOST_BUSY_REENTRANT }
+        }
+    }
+    let is_sibling_wmf = target_slot >= 0x33u64 && target_slot <= 0x39u64 && target_slot != self_band
+    let is_guest = fn_va < WMF_SYNTH_MIN
+    let pushed_held = false
+    let prev_held: u64 = 0u64
+    if (is_win32_mf || is_wcodecs || is_sibling_wmf || is_guest)
+        && self_band >= 0x33u64 && self_band <= 0x39u64
+        && wmf_band_is_claimed(sh, self_band)
+    {
+        let bit = 1u64 << (self_band - 0x33u64).to_u32()
+        let ha: [u64; 2] = [1u64, bit]
+        let hrep = port_wave_abi.WaveHostRep.zero()
+        if wmf_fwd(port_wave_abi.WAVE_OP_MF_MEDIA_OP, 19u64, ha, mut hrep) == port_wave_abi.WAVE_HOST_OK {
+            pushed_held = true
+            prev_held = hrep.r0
+        }
+    }
+    defer {
+        if pushed_held {
+            let ra: [u64; 2] = [2u64, prev_held]
+            let rrep = port_wave_abi.WaveHostRep.zero()
+            let _ = wmf_fwd(port_wave_abi.WAVE_OP_MF_MEDIA_OP, 19u64, ra, mut rrep)
+        }
+    }
     let op = if fn_va >= WMF_SYNTH_MIN {
         port_wave_abi.WAVE_OP_DISPATCH_DLL_EXPORT
     } else {

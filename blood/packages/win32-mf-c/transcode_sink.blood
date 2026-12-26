@@ -73,25 +73,16 @@ priv fn tc_copy_type(mut state: MfCState, attrs_va: u64) -> Result<u64, i32> nee
     .Ok(ty_va)
 }
 
-priv fn tc_stream_type(
+priv fn tc_stream_type_from_attrs(
     mut state: MfCState,
-    profile_va: u64,
-    slot: u64,
+    attrs_va: u64,
     major: Guid,
 ) -> Result<u64, i32> needs { port_guest_mem.GuestMemSys, MfCHost } {
-    let attrs_va = match tc_profile_store(mut state, profile_va, slot) {
-        .Ok(p) => p
-        .Err(hr) => return .Err(hr)
-    }
     if attrs_va == 0u64 { return .Ok(0u64) }
     let ty_va = match tc_copy_type(mut state, attrs_va) {
         .Ok(p) => p
-        .Err(hr) => {
-            com_call_release(mut state, attrs_va)
-            return .Err(hr)
-        }
+        .Err(hr) => return .Err(hr)
     }
-    com_call_release(mut state, attrs_va)
     match get_attr_guid(mut state, ty_va, MF_MT_MAJOR_TYPE) {
         .Ok(actual) => {
             if actual != major {
@@ -134,29 +125,16 @@ priv fn tc_stream_type(
     .Ok(ty_va)
 }
 
-priv fn tc_read_profile(mut state: MfCState, raw_profile: u64) -> Result<TranscodeProfile, i32> needs {
-    port_guest_mem.GuestMemSys, MfCHost
-} {
-    let (qhr, profile_va) = com_call_qi(mut state, raw_profile, IID_IMF_TRANSCODE_PROFILE)
-    if qhr < 0i32 || profile_va == 0u64 {
-        return .Err(if qhr < 0i32 { qhr } else { E_UNEXPECTED })
-    }
-    let container_va = match tc_profile_store(mut state, profile_va, 8u64) {
-        .Ok(p) => p
-        .Err(hr) => {
-            com_call_release(mut state, profile_va)
-            return .Err(hr)
-        }
-    }
-    if container_va == 0u64 {
-        com_call_release(mut state, profile_va)
-        return .Err(MF_E_TRANSCODE_NO_CONTAINERTYPE)
-    }
+priv fn tc_read_profile_from_stores(
+    mut state: MfCState,
+    container_va: u64,
+    raw_video_va: u64,
+    raw_audio_va: u64,
+) -> Result<TranscodeProfile, i32> needs { port_guest_mem.GuestMemSys, MfCHost } {
+    if container_va == 0u64 { return .Err(MF_E_TRANSCODE_NO_CONTAINERTYPE) }
     let kind = match get_attr_guid(mut state, container_va, MF_TRANSCODE_CONTAINERTYPE) {
         .Ok(g) => g
         .Err(hr) => {
-            com_call_release(mut state, container_va)
-            com_call_release(mut state, profile_va)
             return .Err(if hr == MF_E_ATTRIBUTENOTFOUND {
                 MF_E_TRANSCODE_NO_CONTAINERTYPE
             } else {
@@ -164,29 +142,22 @@ priv fn tc_read_profile(mut state: MfCState, raw_profile: u64) -> Result<Transco
             })
         }
     }
-    com_call_release(mut state, container_va)
     if kind != MF_TRANSCODE_CONTAINER_MPEG4 && kind != MF_TRANSCODE_CONTAINER_3GP
         && kind != MF_TRANSCODE_CONTAINER_MP3
     {
-        com_call_release(mut state, profile_va)
         return .Err(MF_E_TRANSCODE_INVALID_PROFILE)
     }
-    let video_va = match tc_stream_type(mut state, profile_va, 6u64, MF_MEDIA_TYPE_VIDEO) {
+    let video_va = match tc_stream_type_from_attrs(mut state, raw_video_va, MF_MEDIA_TYPE_VIDEO) {
         .Ok(p) => p
-        .Err(hr) => {
-            com_call_release(mut state, profile_va)
-            return .Err(hr)
-        }
+        .Err(hr) => return .Err(hr)
     }
-    let audio_va = match tc_stream_type(mut state, profile_va, 4u64, MF_MEDIA_TYPE_AUDIO) {
+    let audio_va = match tc_stream_type_from_attrs(mut state, raw_audio_va, MF_MEDIA_TYPE_AUDIO) {
         .Ok(p) => p
         .Err(hr) => {
             com_call_release(mut state, video_va)
-            com_call_release(mut state, profile_va)
             return .Err(hr)
         }
     }
-    com_call_release(mut state, profile_va)
     if video_va == 0u64 && audio_va == 0u64 {
         return .Err(MF_E_TRANSCODE_INVALID_PROFILE)
     }
@@ -238,6 +209,38 @@ priv fn tc_read_profile(mut state: MfCState, raw_profile: u64) -> Result<Transco
         }
     }
     .Ok(TranscodeProfile { kind, video_va, audio_va })
+}
+
+priv fn tc_read_profile(mut state: MfCState, raw_profile: u64) -> Result<TranscodeProfile, i32> needs {
+    port_guest_mem.GuestMemSys, MfCHost
+} {
+    let (qhr, profile_va) = com_call_qi(mut state, raw_profile, IID_IMF_TRANSCODE_PROFILE)
+    if qhr < 0i32 || profile_va == 0u64 {
+        return .Err(if qhr < 0i32 { qhr } else { E_UNEXPECTED })
+    }
+    let container_va = match tc_profile_store(mut state, profile_va, 8u64) {
+        .Ok(p) => p
+        .Err(hr) => { com_call_release(mut state, profile_va); return .Err(hr) }
+    }
+    let video_va = match tc_profile_store(mut state, profile_va, 6u64) {
+        .Ok(p) => p
+        .Err(hr) => { com_call_release(mut state, container_va); com_call_release(mut state, profile_va); return .Err(hr) }
+    }
+    let audio_va = match tc_profile_store(mut state, profile_va, 4u64) {
+        .Ok(p) => p
+        .Err(hr) => {
+            com_call_release(mut state, video_va)
+            com_call_release(mut state, container_va)
+            com_call_release(mut state, profile_va)
+            return .Err(hr)
+        }
+    }
+    com_call_release(mut state, profile_va)
+    let res = tc_read_profile_from_stores(mut state, container_va, video_va, audio_va)
+    com_call_release(mut state, audio_va)
+    com_call_release(mut state, video_va)
+    com_call_release(mut state, container_va)
+    res
 }
 
 priv fn tc_create_sink(
@@ -428,16 +431,9 @@ priv fn tc_set_byte_stream(mut state: MfCState, this_va: u64, stream_va: u64) ->
     tc_set_output(mut state, base, .Stream(act_va))
 }
 
-priv fn tc_set_profile(mut state: MfCState, this_va: u64, profile_va: u64) -> i32 needs {
+priv fn tc_install_profile(mut state: MfCState, base: u64, prof: TranscodeProfile) -> i32 needs {
     port_guest_mem.GuestMemSys, MfCHost
 } {
-    let .Some(base) = base_from_iface(this_va, TRANSCODE_PROVIDER_OFF) else { return E_INVALIDARG }
-    if !state.transcode_activations.contains(base) { return E_INVALIDARG }
-    if profile_va == 0u64 { return E_POINTER }
-    let prof = match tc_read_profile(mut state, profile_va) {
-        .Ok(p) => p
-        .Err(hr) => return hr
-    }
     let .Some(entry) = state.transcode_activations.remove(base) else {
         com_call_release(mut state, prof.video_va)
         com_call_release(mut state, prof.audio_va)
@@ -457,6 +453,38 @@ priv fn tc_set_profile(mut state: MfCState, this_va: u64, profile_va: u64) -> i3
     com_call_release(mut state, old_vid)
     com_call_release(mut state, old_aud)
     S_OK
+}
+
+/// Non-exported bridge helper for `MFCreateTranscodeTopology` (`0x36`):
+/// sets a transcode profile from pre-extracted attribute stores without calling
+/// `IMFTranscodeProfile` methods back into the caller's held `0x36` slot.
+pub fn transcode_set_profile_attrs(
+    mut state: MfCState,
+    this_va: u64,
+    container_va: u64,
+    video_va: u64,
+    audio_va: u64,
+) -> Option<i32> needs { port_guest_mem.GuestMemSys, MfCHost } {
+    let .Some(base) = base_from_iface(this_va, TRANSCODE_PROVIDER_OFF) else { return .None }
+    if !state.transcode_activations.contains(base) { return .None }
+    let prof = match tc_read_profile_from_stores(mut state, container_va, video_va, audio_va) {
+        .Ok(p) => p
+        .Err(hr) => return .Some(hr)
+    }
+    .Some(tc_install_profile(mut state, base, prof))
+}
+
+priv fn tc_set_profile(mut state: MfCState, this_va: u64, profile_va: u64) -> i32 needs {
+    port_guest_mem.GuestMemSys, MfCHost
+} {
+    let .Some(base) = base_from_iface(this_va, TRANSCODE_PROVIDER_OFF) else { return E_INVALIDARG }
+    if !state.transcode_activations.contains(base) { return E_INVALIDARG }
+    if profile_va == 0u64 { return E_POINTER }
+    let prof = match tc_read_profile(mut state, profile_va) {
+        .Ok(p) => p
+        .Err(hr) => return hr
+    }
+    tc_install_profile(mut state, base, prof)
 }
 
 priv fn tc_get_info(mut state: MfCState, this_va: u64, out_va: u64) -> i32 needs {

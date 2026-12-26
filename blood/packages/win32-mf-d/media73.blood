@@ -53,15 +53,25 @@ priv fn m73_validate_owned_scalar(
     }
     if vt == VT_BSTR {
         let .Some(start) = checked_sub64(addr, 4u64) else { return E_POINTER }
-        let .Some(size) = heap_block_size(state, start) else { return E_INVALIDARG }
-        if size < 6u64 || size > MAX_PROPVARIANT_BYTES + 6u64 || !readable_range(start, size) {
-            return E_INVALIDARG
+        if heap_block_size(state, start) is .Some(size) {
+            if size < 6u64 || size > MAX_PROPVARIANT_BYTES + 6u64 || !readable_range(start, size) {
+                return E_INVALIDARG
+            }
+            let n = port_guest_mem.GuestMemSys.rd_u32(start).to_u64()
+            if (n % 2u64) != 0u64 || n > size - 6u64 || port_guest_mem.GuestMemSys.rd_u16(addr + n) != 0u16 {
+                return E_INVALIDARG
+            }
+            if spans_overlap(start, size, owner_va, PROPVARIANT_SIZE) { return E_INVALIDARG }
+            return S_OK
         }
+        // `oleaut32` allocates BSTRs from its private `GuestHeap` (not `ntdll` process heap).
+        if !readable_range(start, 6u64) { return E_INVALIDARG }
         let n = port_guest_mem.GuestMemSys.rd_u32(start).to_u64()
-        if (n % 2u64) != 0u64 || n > size - 6u64 || port_guest_mem.GuestMemSys.rd_u16(addr + n) != 0u16 {
+        if (n % 2u64) != 0u64 || n > MAX_PROPVARIANT_BYTES || !readable_range(start, n + 6u64) {
             return E_INVALIDARG
         }
-        if spans_overlap(start, size, owner_va, PROPVARIANT_SIZE) { return E_INVALIDARG }
+        if port_guest_mem.GuestMemSys.rd_u16(addr + n) != 0u16 { return E_INVALIDARG }
+        if spans_overlap(start, n + 6u64, owner_va, PROPVARIANT_SIZE) { return E_INVALIDARG }
         return S_OK
     }
     if vt == VT_LPSTR || vt == VT_LPWSTR || vt == VT_BLOB || vt == VT_CLSID {

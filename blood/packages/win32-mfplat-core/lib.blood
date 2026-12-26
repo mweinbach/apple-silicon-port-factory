@@ -32,7 +32,7 @@ pub const EXPORT_DISPATCH_END: u64 = DISPATCH_BASE + (EXPORT_COUNT * DISPATCH_ST
 /// Base VA of internal COM vtable dispatch tokens (inside slot `0x37` band).
 pub const COM_VTABLE_BASE: u64 = DISPATCH_BASE + 0x0001_0000u64
 /// Total internal COM vtable dispatch token slots (`424 * 8 = 3392 B < 4096 B`).
-pub const COM_VTABLE_COUNT: u64 = 424u64
+pub const COM_VTABLE_COUNT: u64 = 516u64
 /// Exclusive upper bound of internal COM vtable dispatch tokens.
 pub const COM_VTABLE_END: u64 = COM_VTABLE_BASE + (COM_VTABLE_COUNT * DISPATCH_STRIDE)
 /// Exclusive upper bound of all active synthetic dispatch tokens (exports + COM).
@@ -77,6 +77,8 @@ priv const VT_BS_WRAP_BASE: u64 = 326u64        // 33: ByteStreamWrapperView for
 priv const VT_SAMPLE_BASE: u64 = 359u64         // 47: IMFSample (tracked sample)
 priv const VT_TRACKED_BASE: u64 = 406u64        // 4:  IMFTrackedSample
 priv const VT_MEM_STREAM_BASE: u64 = 410u64     // 14: IStream (in-memory helper)
+priv const VT_TOPO_BASE: u64 = 424u64           // 43: IMFTopology
+priv const VT_TOPO_NODE_BASE: u64 = 467u64      // 49: IMFTopologyNode
 
 // Dense COM face kind IDs (`u32`, zero top-byte-tagged `u64` constants).
 priv const FACE_ATTRS: u32 = 1u32
@@ -102,6 +104,8 @@ priv const FACE_BS_WRAP: u32 = 20u32
 priv const FACE_SAMPLE: u32 = 21u32
 priv const FACE_TRACKED: u32 = 22u32
 priv const FACE_MEM_STREAM: u32 = 23u32
+priv const FACE_TOPO: u32 = 24u32
+priv const FACE_TOPO_NODE: u32 = 25u32
 
 // Dense COM owner object kind IDs (`u32`).
 priv const OBJ_ATTRS: u32 = 1u32
@@ -120,8 +124,10 @@ priv const OBJ_BYTE_STREAM: u32 = 13u32
 priv const OBJ_BS_WRAP: u32 = 14u32
 priv const OBJ_TRACKED_SAMPLE: u32 = 15u32
 priv const OBJ_MEM_STREAM: u32 = 16u32
+priv const OBJ_TOPO: u32 = 17u32
+priv const OBJ_TOPO_NODE: u32 = 18u32
 
-priv const COM_HEADER_SIZE: u64 = 16u64
+priv const COM_HEADER_SIZE: u64 = 64u64
 priv const RETIRED_VA_QUARANTINE: u64 = 1024u64
 priv const DEFAULT_PAGE_SIZE: u64 = 4096u64
 priv const GUEST_HEAP_INIT_BYTES: u64 = 256u64 * 1024u64
@@ -356,6 +362,7 @@ pub service MfplatCoreHost default MfplatCoreHost.Unavailable {
     fn put_work_item_ex2(queue_id: u32, priority: i32, result_va: u64) -> HostHrResult
     fn schedule_work_item_ex(result_va: u64, timeout_ms: i64) -> HostHrPtrResult
     fn invoke_callback(result_va: u64) -> HostHrResult
+    fn schedule_async_pump()
     fn put_waiting_work_item(event_handle: u64, priority: i32, result_va: u64) -> Result<u64, i32>
     fn cancel_work_item(key: u64) -> i32
     fn bind_completion_tap(file_handle: u64, queue_id: u32) -> Result<u64, u32>
@@ -401,6 +408,7 @@ pub service MfplatCoreHost default MfplatCoreHost.Unavailable {
     fn co_create_guid() -> Option<Guid>
     fn co_marshal_interface(stream_va: u64, iid: Guid, punk_va: u64, mshctx: u32, mshlflags: u32) -> i32
     fn co_unmarshal_interface(stream_va: u64, iid: Guid) -> Result<u64, i32>
+    fn create_mem_stream(initial: [u8]) -> Option<u64>
     fn variant_change_type(pv_dst_va: u64, pv_src_va: u64, flags: u16, vt_target: u16) -> i32
     fn multi_byte_to_wide(bytes: [u8]) -> Option<Vec<u16>>
     fn is_external_media_event(ptr_va: u64) -> bool
@@ -410,6 +418,9 @@ pub service MfplatCoreHost default MfplatCoreHost.Unavailable {
     fn create_external_tracked_sample() -> HostHrPtrResult
     fn stream_over_ras(unk_va: u64) -> Result<u64, i32>
     fn protect_stream_descriptor(sd_va: u64, major: Guid, subtype: Guid) -> i32
+    fn sd_snapshot_media_types(sd_va: u64) -> Result<Vec<u64>, i32>
+    fn sd_replace_media_types(sd_va: u64, expected: [u64], replacements: [u64]) -> Result<Vec<u64>, i32>
+    fn is_native_media_type(mt_va: u64) -> bool
     fn url_create_from_path(path: [u16]) -> Option<Result<(i32, Vec<u16>), i32>>
     fn path_create_from_url(url: [u16]) -> Option<Result<Vec<u16>, i32>>
     fn register_local_scheme_handler(scheme: str, activate_va: u64) -> HostHrResult
@@ -445,6 +456,7 @@ pub layer MfplatCoreHost.Unavailable: MfplatCoreHost {
     fn put_work_item_ex2(_queue_id: u32, _priority: i32, _result_va: u64) -> HostHrResult { .Unavailable }
     fn schedule_work_item_ex(_result_va: u64, _timeout_ms: i64) -> HostHrPtrResult { .Unavailable }
     fn invoke_callback(_result_va: u64) -> HostHrResult { .Unavailable }
+    fn schedule_async_pump() {}
     fn put_waiting_work_item(_event_handle: u64, _priority: i32, _result_va: u64) -> Result<u64, i32> { .Err(E_NOTIMPL) }
     fn cancel_work_item(_key: u64) -> i32 { MF_E_NOT_FOUND }
     fn bind_completion_tap(_file_handle: u64, _queue_id: u32) -> Result<u64, u32> { .Err(ERROR_NOT_SUPPORTED) }
@@ -487,6 +499,7 @@ pub layer MfplatCoreHost.Unavailable: MfplatCoreHost {
     fn co_create_guid() -> Option<Guid> { .None }
     fn co_marshal_interface(_stream_va: u64, _iid: Guid, _punk_va: u64, _mshctx: u32, _mshlflags: u32) -> i32 { E_NOTIMPL }
     fn co_unmarshal_interface(_stream_va: u64, _iid: Guid) -> Result<u64, i32> { .Err(E_NOTIMPL) }
+    fn create_mem_stream(_initial: [u8]) -> Option<u64> { .None }
     fn variant_change_type(_pv_dst_va: u64, _pv_src_va: u64, _flags: u16, _vt_target: u16) -> i32 { E_NOTIMPL }
     fn multi_byte_to_wide(_bytes: [u8]) -> Option<Vec<u16>> { .None }
     fn is_external_media_event(_ptr_va: u64) -> bool { false }
@@ -496,6 +509,9 @@ pub layer MfplatCoreHost.Unavailable: MfplatCoreHost {
     fn create_external_tracked_sample() -> HostHrPtrResult { .Unavailable }
     fn stream_over_ras(_unk_va: u64) -> Result<u64, i32> { .Err(E_NOTIMPL) }
     fn protect_stream_descriptor(_sd_va: u64, _major: Guid, _subtype: Guid) -> i32 { E_NOTIMPL }
+    fn sd_snapshot_media_types(_sd_va: u64) -> Result<Vec<u64>, i32> { .Err(E_NOTIMPL) }
+    fn sd_replace_media_types(_sd_va: u64, _expected: [u64], _replacements: [u64]) -> Result<Vec<u64>, i32> { .Err(E_NOTIMPL) }
+    fn is_native_media_type(_mt_va: u64) -> bool { false }
     fn url_create_from_path(_path: [u16]) -> Option<Result<(i32, Vec<u16>), i32>> { .None }
     fn path_create_from_url(_url: [u16]) -> Option<Result<Vec<u16>, i32>> { .None }
     fn register_local_scheme_handler(_scheme: str, _activate_va: u64) -> HostHrResult { .Unavailable }
@@ -791,6 +807,9 @@ pub struct MfplatCoreState {
     priv bs_wraps: Vec<BsWrapBody>
     priv tracked_samples: Vec<TrackedSampleBody>
     priv mem_streams: Vec<MemStreamBody>
+    priv next_topo_id: u64
+    priv topologies: Vec<TopoBody>
+    priv topo_nodes: Vec<TopoNodeBody>
     priv async_file_ops: Vec<AsyncFileOp>
     priv pending_ops: Vec<(u32, u32)>  // (1=file_op, 2=mmcss_op, idx)
     priv pending_work_items: Vec<QueuedWorkItem>
@@ -848,6 +867,9 @@ pub fn MfplatCoreState.new() -> MfplatCoreState {
         bs_wraps: Vec.new()
         tracked_samples: Vec.new()
         mem_streams: Vec.new()
+        next_topo_id: 1u64
+        topologies: Vec.new()
+        topo_nodes: Vec.new()
         async_file_ops: Vec.new()
         pending_ops: Vec.new()
         pending_work_items: Vec.new()

@@ -541,6 +541,10 @@ priv fn create_async_result_local(
     let .Some((oid, pva)) = create_com_object(mut state, OBJ_ASYNC_RES, FACE_ASYNC_RES, 0u32, bidx) else {
         return .None
     }
+    let _ = guest_zero(pva + 16u64, 48u64)
+    let _ = guest_wr_u64(pva + 0x28u64, cb_va)
+    let _ = guest_wr_u32(pva + 0x30u64, S_OK.cast_unsigned())
+    let _ = guest_wr_u64(pva + 0x38u64, 0u64)
     .Some((oid, pva))
 }
 
@@ -605,6 +609,18 @@ priv fn qi_common_object(
     }
     if kind == OBJ_EVENT {
         if iid == IID_IUNKNOWN || iid == IID_IMF_ATTRIBUTES || iid == IID_IMF_MEDIA_EVENT {
+            return qi_write(mut state, oid, pva, ppv_va)
+        }
+        return E_NOINTERFACE
+    }
+    if kind == OBJ_TOPO {
+        if iid == IID_IUNKNOWN || iid == IID_IMF_ATTRIBUTES || iid == IID_IMF_TOPOLOGY {
+            return qi_write(mut state, oid, pva, ppv_va)
+        }
+        return E_NOINTERFACE
+    }
+    if kind == OBJ_TOPO_NODE {
+        if iid == IID_IUNKNOWN || iid == IID_IMF_ATTRIBUTES || iid == IID_IMF_TOPOLOGY_NODE {
             return qi_write(mut state, oid, pva, ppv_va)
         }
         return E_NOINTERFACE
@@ -1233,7 +1249,9 @@ priv fn dispatch_async_res_vt(
         }
         4u64 => res_i32(state.async_results[bidx].status)
         5u64 => {
-            state.async_results[bidx].status = a.i32(1u64)
+            let st_hr = a.i32(1u64)
+            state.async_results[bidx].status = st_hr
+            let _ = guest_wr_u32(a.rcx + 0x30u64, st_hr.cast_unsigned())
             res_i32(S_OK)
         }
         6u64 => { // GetObject

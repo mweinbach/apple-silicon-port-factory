@@ -190,6 +190,15 @@ priv fn wmf_cotask_mem_extent(
     ptr: u64,
 ) -> Option<u64> needs { port_guest_mem.GuestMemSys, port_wave_abi.WaveHostSys } {
     if ptr == 0u64 { return .None }
+    if wmf_cotask_mem_imalloc_extent(sh, self_band, ptr) is .Some(sz) { return .Some(sz) }
+    wmf_heap_size(ptr)
+}
+
+priv fn wmf_cotask_mem_imalloc_extent(
+    sh: std.sync.Shared<port_wave_abi.ShardPkgTable>,
+    self_band: u64,
+    ptr: u64,
+) -> Option<u64> needs { port_guest_mem.GuestMemSys, port_wave_abi.WaveHostSys } {
     let sc = wmf_alloc_scratch(16u64)?
     defer wmf_free_scratch(sc)
     port_guest_mem.GuestMemSys.wr_u64(sc.0, 0u64)
@@ -218,28 +227,34 @@ priv fn wmf_wininet_cache_snapshot(url: str, max_bytes: u64) -> win32_mf_d.Cache
     if wmf_stage_utf16z(url_va, sc.1 - 16u64, url).is_none() {
         return .Err(win32_abi_core.ERROR_INVALID_PARAMETER)
     }
+    let saved_le = win32_rt_base.tls_get_last_error()
+    defer win32_rt_base.tls_set_last_error(saved_le)
     port_guest_mem.GuestMemSys.wr_u32(sz_va, 0u32)
+    win32_rt_base.tls_set_last_error(0u32)
     let rep = port_wave_abi.WaveHostRep.zero()
     let qa: [u64; 3] = [url_va, 0u64, sz_va]
-    let rc = wmf_peer_call_rep(WMF_BAND_MF_D, "wininet.dll", "GetUrlCacheEntryInfoW", qa, true, mut rep)
+    let rc = wmf_peer_call_rep(WMF_BAND_MF_D, "wininet.dll", "GetUrlCacheEntryInfoW", qa, false, mut rep)
     if rc != port_wave_abi.WAVE_HOST_OK {
         return .Err(win32_abi_core.ERROR_CALL_NOT_IMPLEMENTED)
     }
-    if rep.r0 == 0u64 && rep.win32_err != WMF_ERR_INSUFF_BUF {
-        return .Err(if rep.win32_err != 0u32 { rep.win32_err } else { win32_abi_core.ERROR_FILE_NOT_FOUND })
+    let err1 = if rep.win32_err != 0u32 { rep.win32_err } else { win32_rt_base.tls_get_last_error() }
+    if rep.r0 == 0u64 && err1 != WMF_ERR_INSUFF_BUF {
+        return .Err(if err1 != 0u32 { err1 } else { win32_abi_core.ERROR_FILE_NOT_FOUND })
     }
     let need = port_guest_mem.GuestMemSys.rd_u32(sz_va).to_u64()
     if need < 32u64 || need > 262_144u64 { return .Err(win32_abi_core.ERROR_FILE_NOT_FOUND) }
     let .Some(bsc) = wmf_alloc_scratch(need) else { return .Err(win32_abi_core.ERROR_NOT_ENOUGH_MEMORY) }
     defer wmf_free_scratch(bsc)
+    win32_rt_base.tls_set_last_error(0u32)
     let fa: [u64; 3] = [url_va, bsc.0, sz_va]
     let rep2 = port_wave_abi.WaveHostRep.zero()
-    if wmf_peer_call_rep(WMF_BAND_MF_D, "wininet.dll", "GetUrlCacheEntryInfoW", fa, true, mut rep2) != port_wave_abi.WAVE_HOST_OK
+    if wmf_peer_call_rep(WMF_BAND_MF_D, "wininet.dll", "GetUrlCacheEntryInfoW", fa, false, mut rep2) != port_wave_abi.WAVE_HOST_OK
         || rep2.r0 == 0u64
     {
-        return .Err(if rep2.win32_err != 0u32 { rep2.win32_err } else { win32_abi_core.ERROR_FILE_NOT_FOUND })
+        let err2 = if rep2.win32_err != 0u32 { rep2.win32_err } else { win32_rt_base.tls_get_last_error() }
+        return .Err(if err2 != 0u32 { err2 } else { win32_abi_core.ERROR_FILE_NOT_FOUND })
     }
-    let lp_va = port_guest_mem.GuestMemSys.rd_u64(bsc.0 + 24u64) // lpszLocalFileName
+    let lp_va = port_guest_mem.GuestMemSys.rd_u64(bsc.0 + 16u64) // lpszLocalFileName
     if lp_va == 0u64 || !wmf_probe(lp_va, 2u64, false) { return .Err(win32_abi_core.ERROR_FILE_NOT_FOUND) }
     let local_path = wmf_read_scratch_utf16z(lp_va, 2048u64)
     if local_path.is_empty() { return .Err(win32_abi_core.ERROR_FILE_NOT_FOUND) }

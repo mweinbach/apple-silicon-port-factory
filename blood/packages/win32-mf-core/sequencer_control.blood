@@ -130,8 +130,15 @@ priv fn dispatch_seq_listener_slot(mut st: MfCoreState, slot: u32, a: Win64Args)
             seq_push_job(mut st, seq_id, SeqJob { is_update: false, backend_id: bid, event_ok: ok, event_va: eva, event_hr: ehr, update_id: 0u32, topology_va: 0u64 })
             let still_live = if st.sequencers.get_view(seq_id) is .Some(sq) { !sq.shutdown } else { false }
             if ok && still_live {
+                let before_l = if st.seq_listeners.get_view(e.id) is .Some(lv) { lv.refs } else { 0u32 }
                 let rhr = com_call_hr(mut st, bsrc, 4u32, [e.base, 0u64])
-                if rhr < 0 {
+                if rhr >= 0 {
+                    if st.seq_listeners.remove(e.id) is .Some(lv_c) {
+                        let lv = lv_c
+                        if lv.refs == before_l { lv.refs += 1u32 }
+                        st.seq_listeners.insert(e.id, lv)
+                    }
+                } else {
                     if st.sequencers.remove(seq_id) is .Some(sq) {
                         let bi = seq_find_backend(sq.backends.view_of(), bid)
                         if bi >= 0i64 { sq.backends[bi.cast_unsigned()].subscribed = false }
@@ -357,7 +364,8 @@ priv fn dispatch_seq_primary_slot(mut st: MfCoreState, slot: u32, a: Win64Args) 
                 com_add_ref(mut st, topo)
                 st.seq_listeners.insert(lid, SeqListenerObj { base: lva, refs: 1u32, seq_id: e.id, is_update: true, backend_id: 0u32, update_id: target_id, topology_va: topo })
                 let whr = unwrap_host_hr(MfCoreHost.mf_put_work_item(MFASYNC_CALLBACK_QUEUE_STANDARD, lva, 0u64))
-                com_release(mut st, lva)
+                let drop_l = whr < 0i32 || (if st.seq_listeners.get_view(lid) is .Some(lv) { lv.refs > 1u32 } else { false })
+                if drop_l { com_release(mut st, lva) }
                 whr
             }
         }
@@ -655,9 +663,20 @@ priv fn dispatch_seq_topo_slot(mut st: MfCoreState, slot: u32, a: Win64Args) -> 
             .Ok(n) => n
             .Err(hr) => { com_release(mut st, res); return hr_to_rax(hr) }
         }
+        let before_sq = if st.sequencers.get_view(e.id) is .Some(sq) { sq.refs } else { 0u32 }
         let h1 = com_attr_set_unknown(mut st, target, MF_TOPONODE_SOURCE, e.base + 8u64)
+        if h1 >= 0 && before_sq > 0u32 {
+            if st.sequencers.remove(e.id) is .Some(sq) {
+                if sq.refs == before_sq { sq.refs += 1u32 }
+                st.sequencers.insert(e.id, move sq)
+            }
+        }
         let h2 = if h1 >= 0 { com_attr_set_unknown(mut st, target, MF_TOPONODE_PRESENTATION_DESCRIPTOR, pd) } else { h1 }
+        let before_sd = seq_exposed_sd_refs_sum(st)
         let h3 = if h2 >= 0 { com_attr_set_unknown(mut st, target, MF_TOPONODE_STREAM_DESCRIPTOR, bindings[i].descriptor_va) } else { h2 }
+        if h3 >= 0 && seq_exposed_sd_refs_sum(st) == before_sd {
+            seq_exposed_sd_bump(mut st, bindings[i].descriptor_va)
+        }
         let h4 = if h3 >= 0 { com_attr_set_u32(mut st, target, MF_TOPONODE_SEQUENCE_ELEMENTID, seg_id) } else { h3 }
         com_release(mut st, target)
         if h4 < 0 { com_release(mut st, res); return hr_to_rax(h4) }

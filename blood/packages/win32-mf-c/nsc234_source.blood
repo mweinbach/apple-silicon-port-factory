@@ -212,6 +212,7 @@ priv fn lpcm_stream_release_va(mut state: MfCState, this_va: u64) -> u32 needs {
         state.lpcm_streams.insert(this_va, st)
         return next
     }
+    port_guest_mem.GuestMemSys.wr_u64(this_va, 0u64)
     priv_free(mut state, this_va)
     let _ = lpcm_source_release_base(mut state, st.source_base)
     0u32
@@ -293,7 +294,14 @@ priv fn lpcm_source_start(mut state: MfCState, a: Win64Args) -> i32 needs {
     state.lpcm_sources.insert(base, move s)
     let st_ev = if first_start { ME_NEW_STREAM } else { ME_UPDATED_STREAM }
     let hr = lpcm_queue_unk(mut state, ev_va, st_ev, GUID_ZERO, S_OK, wrapper)
-    let _ = lpcm_stream_release_va(mut state, wrapper)
+    let queue_retained = if state.lpcm_streams.get_view(wrapper) is .Some(ws) {
+        ws.refs > 1u32
+    } else {
+        true
+    }
+    if hr < 0i32 || queue_retained {
+        let _ = lpcm_stream_release_va(mut state, wrapper)
+    }
     if hr < 0i32 {
         lpcm_set_busy(mut state, base, false)
         return hr

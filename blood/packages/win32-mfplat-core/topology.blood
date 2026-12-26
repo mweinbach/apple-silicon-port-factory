@@ -1,0 +1,754 @@
+// SPDX-License-Identifier: LGPL-2.1-or-later
+// Derived from crates/win32-rt/src/misc/mf/topology.rs (Wine 12.0-rc2 dlls/mf).
+// Copyright 2014 Austin English, 2020 Nikolay Sivov for CodeWeavers, and the
+// Wine project authors. See THIRD_PARTY_NOTICES.md and LICENSE-LGPL-2.1.
+
+/// `IMFTopology` (43 slots: `IMFAttributes` + 10) and `IMFTopologyNode`
+/// (49 slots: `IMFAttributes` + 16) for `mf.dll!MFCreateTopology` and
+/// `mf.dll!MFCreateTopologyNode`, routed from `win32_mf` via internal peer VAs
+/// `0xFFFF_4000_37F0_0010` and `0xFFFF_4000_37F0_0020`.
+namespace win32_mfplat_core
+
+priv const IID_IMF_TOPOLOGY_NODE: Guid = Guid {
+    d1: 0x83CF_873Au32, d2: 0xF6DAu16, d3: 0x4BC8u16
+    d4: [0x82u8, 0x3Fu8, 0xBAu8, 0xCFu8, 0xD5u8, 0x5Du8, 0xC4u8, 0x30u8]
+}
+priv const IID_IMF_TOPOLOGY: Guid = Guid {
+    d1: 0x83CF_873Au32, d2: 0xF6DAu16, d3: 0x4BC8u16
+    d4: [0x82u8, 0x3Fu8, 0xBAu8, 0xCFu8, 0xD5u8, 0x5Du8, 0xC4u8, 0x33u8]
+}
+
+priv const MF_TOPO_OUTPUT_NODE: u32 = 0u32
+priv const MF_TOPO_SOURCESTREAM_NODE: u32 = 1u32
+priv const MF_TOPO_TRANSFORM_NODE: u32 = 2u32
+priv const MF_TOPO_TEE_NODE: u32 = 3u32
+priv const TOPO_MAX_STREAM_INDEX: u64 = 1024u64
+
+@derive(Copy, Eq, Show)
+priv struct TopoEdge {
+    present: bool
+    node_va: u64
+    peer_index: u32
+}
+
+priv fn topo_edge_none() -> TopoEdge {
+    TopoEdge { present: false, node_va: 0u64, peer_index: 0u32 }
+}
+
+priv struct TopoNodeBody {
+    alive: bool
+    node_type: u32
+    topo_id: u64
+    object_va: u64
+    in_prefs: Vec<u64>
+    out_prefs: Vec<u64>
+    inputs: Vec<TopoEdge>
+    outputs: Vec<TopoEdge>
+}
+
+priv struct TopoBody {
+    alive: bool
+    topo_id: u64
+    nodes: Vec<u64>
+}
+
+priv fn alloc_topo_id(mut state: MfplatCoreState) -> u64 {
+    let id = state.next_topo_id
+    state.next_topo_id = if id == std.u64.MAX { 1u64 } else { id + 1u64 }
+    if id == 0u64 { 1u64 } else { id }
+}
+
+priv fn topo_retain_va(mut state: MfplatCoreState, va: u64) needs { port_guest_mem.GuestMemSys, MfplatCoreHost } {
+    if va == 0u64 { return }
+    if lookup_face(state, va) is .Some(fe) {
+        let _ = own_add_ref(mut state, fe.obj_id)
+        return
+    }
+    com_add_ref(mut state, va)
+}
+
+priv fn topo_release_va(mut state: MfplatCoreState, va: u64) needs { port_guest_mem.GuestMemSys, MfplatCoreHost } {
+    if va == 0u64 { return }
+    if lookup_face(state, va) is .Some(fe) {
+        let _ = own_release(mut state, fe.obj_id)
+        return
+    }
+    com_release(mut state, va)
+}
+
+priv fn own_topo_node_bidx(state: MfplatCoreState, va: u64) -> Option<u64> {
+    let .Some(fe) = lookup_face(state, va) else { return .None }
+    if fe.face_kind != FACE_TOPO_NODE { return .None }
+    let bi = state.objects[fe.obj_id.to_u64()].body_idx.to_u64()
+    if bi < state.topo_nodes.len() && state.topo_nodes[bi].alive { .Some(bi) } else { .None }
+}
+
+priv fn topo_node_type_of(mut state: MfplatCoreState, node_va: u64) -> Result<u32, i32> needs {
+    port_guest_mem.GuestMemSys, MfplatCoreHost
+} {
+    if own_topo_node_bidx(state, node_va) is .Some(bi) {
+        return .Ok(state.topo_nodes[bi].node_type)
+    }
+    let sc = alloc_scratch(mut state, 8u64)
+    if sc == 0u64 { return .Err(E_OUTOFMEMORY) }
+    let _ = guest_wr_u32(sc, 0u32)
+    let hr = call_com1(mut state, node_va, 35u64, sc)
+    let nt = guest_rd_u32(sc) ?? 0u32
+    free_scratch(mut state, sc)
+    if hr < 0i32 { .Err(hr) } else { .Ok(nt) }
+}
+
+priv fn topo_node_id_of(mut state: MfplatCoreState, node_va: u64) -> Result<u64, i32> needs {
+    port_guest_mem.GuestMemSys, MfplatCoreHost
+} {
+    if own_topo_node_bidx(state, node_va) is .Some(bi) {
+        return .Ok(state.topo_nodes[bi].topo_id)
+    }
+    let sc = alloc_scratch(mut state, 8u64)
+    if sc == 0u64 { return .Err(E_OUTOFMEMORY) }
+    let _ = guest_wr_u64(sc, 0u64)
+    let hr = call_com1(mut state, node_va, 36u64, sc)
+    let id = guest_rd_u64(sc) ?? 0u64
+    free_scratch(mut state, sc)
+    if hr < 0i32 { .Err(hr) } else { .Ok(id) }
+}
+
+priv fn topo_node_reachable(state: MfplatCoreState, start_va: u64, target_va: u64) -> bool {
+    let stack: Vec<u64> = [start_va]
+    let visited: Set<u64> = Set.new()
+    while !stack.is_empty() {
+        let .Ok(cur) = (try stack.pop()) else { break }
+        if cur == target_va { return true }
+        if visited.contains(cur) { continue }
+        let _ = visited.insert(cur)
+        if own_topo_node_bidx(state, cur) is .Some(bi) {
+            let n = state.topo_nodes[bi].outputs.len()
+            for i in 0u64..n {
+                let e = state.topo_nodes[bi].outputs[i]
+                if e.present && e.node_va != 0u64 { stack.push(e.node_va) }
+            }
+        }
+    }
+    false
+}
+
+priv fn topo_clear_peer_in(mut state: MfplatCoreState, down_va: u64, in_idx: u64, up_va: u64) {
+    if own_topo_node_bidx(state, down_va) is .Some(dbi) {
+        if in_idx < state.topo_nodes[dbi].inputs.len() {
+            let ie = state.topo_nodes[dbi].inputs[in_idx]
+            if ie.present && ie.node_va == up_va {
+                state.topo_nodes[dbi].inputs[in_idx] = topo_edge_none()
+            }
+        }
+    }
+}
+
+priv fn topo_disconnect_all(mut state: MfplatCoreState, node_va: u64) needs {
+    port_guest_mem.GuestMemSys, MfplatCoreHost
+} {
+    let .Some(bi) = own_topo_node_bidx(state, node_va) else { return }
+    let to_rel: Vec<u64> = []
+    let oc = state.topo_nodes[bi].outputs.len()
+    for i in 0u64..oc {
+        let e = state.topo_nodes[bi].outputs[i]
+        if e.present {
+            state.topo_nodes[bi].outputs[i] = topo_edge_none()
+            topo_clear_peer_in(mut state, e.node_va, e.peer_index.to_u64(), node_va)
+            if e.node_va != 0u64 { to_rel.push(e.node_va) }
+        }
+    }
+    let ic = state.topo_nodes[bi].inputs.len()
+    for i in 0u64..ic {
+        let e = state.topo_nodes[bi].inputs[i]
+        if e.present {
+            state.topo_nodes[bi].inputs[i] = topo_edge_none()
+            if own_topo_node_bidx(state, e.node_va) is .Some(ubi) {
+                let oi = e.peer_index.to_u64()
+                if oi < state.topo_nodes[ubi].outputs.len() {
+                    let oe = state.topo_nodes[ubi].outputs[oi]
+                    if oe.present && oe.node_va == node_va {
+                        state.topo_nodes[ubi].outputs[oi] = topo_edge_none()
+                        to_rel.push(node_va)
+                    }
+                }
+            }
+        }
+    }
+    for i in 0u64..to_rel.len() { topo_release_va(mut state, to_rel[i]) }
+}
+
+priv fn topo_node_body_destroy(mut state: MfplatCoreState, bidx: u32) needs {
+    port_guest_mem.GuestMemSys, MfplatCoreHost
+} {
+    let bi = bidx.to_u64()
+    if bi >= state.topo_nodes.len() || !state.topo_nodes[bi].alive { return }
+    state.topo_nodes[bi].alive = false
+    let to_rel: Vec<u64> = []
+    for i in 0u64..state.topo_nodes[bi].outputs.len() {
+        let e = state.topo_nodes[bi].outputs[i]
+        if e.present && e.node_va != 0u64 {
+            if own_topo_node_bidx(state, e.node_va) is .Some(dbi) {
+                let ii = e.peer_index.to_u64()
+                if ii < state.topo_nodes[dbi].inputs.len() {
+                    state.topo_nodes[dbi].inputs[ii] = topo_edge_none()
+                }
+            }
+            to_rel.push(e.node_va)
+        }
+    }
+    state.topo_nodes[bi].outputs.clear()
+    state.topo_nodes[bi].inputs.clear()
+    let obj = state.topo_nodes[bi].object_va
+    state.topo_nodes[bi].object_va = 0u64
+    if obj != 0u64 { to_rel.push(obj) }
+    for i in 0u64..state.topo_nodes[bi].in_prefs.len() {
+        let p = state.topo_nodes[bi].in_prefs[i]
+        if p != 0u64 { to_rel.push(p) }
+    }
+    for i in 0u64..state.topo_nodes[bi].out_prefs.len() {
+        let p = state.topo_nodes[bi].out_prefs[i]
+        if p != 0u64 { to_rel.push(p) }
+    }
+    state.topo_nodes[bi].in_prefs.clear()
+    state.topo_nodes[bi].out_prefs.clear()
+    for i in 0u64..to_rel.len() { topo_release_va(mut state, to_rel[i]) }
+}
+
+priv fn topo_body_destroy(mut state: MfplatCoreState, bidx: u32) needs {
+    port_guest_mem.GuestMemSys, MfplatCoreHost
+} {
+    let bi = bidx.to_u64()
+    if bi >= state.topologies.len() || !state.topologies[bi].alive { return }
+    state.topologies[bi].alive = false
+    let nodes: Vec<u64> = []
+    for i in 0u64..state.topologies[bi].nodes.len() { nodes.push(state.topologies[bi].nodes[i]) }
+    state.topologies[bi].nodes.clear()
+    for i in 0u64..nodes.len() { topo_release_va(mut state, nodes[i]) }
+}
+
+priv fn topo_copy_attrs_from(mut state: MfplatCoreState, dst_va: u64, dst_aidx: u32, src_va: u64) -> i32 needs {
+    port_guest_mem.GuestMemSys, MfplatCoreHost
+} {
+    if lookup_face(state, src_va) is .Some(sfe) {
+        let sk = state.objects[sfe.obj_id.to_u64()].kind
+        if sk == OBJ_ATTRS || sk == OBJ_MEDIA_TYPE || sk == OBJ_EVENT || sk == OBJ_BYTE_STREAM || sk == OBJ_TRACKED_SAMPLE || sk == OBJ_TOPO || sk == OBJ_TOPO_NODE {
+            let saidx = state.objects[sfe.obj_id.to_u64()].attr_idx
+            if saidx == dst_aidx { return S_OK }
+            let n = state.attr_stores[saidx.to_u64()].entries.len()
+            let sk: Vec<Guid> = Vec.with_capacity(n)
+            let sv: Vec<AttrValue> = Vec.with_capacity(n)
+            for i in 0u64..n {
+                sk.push(state.attr_stores[saidx.to_u64()].entries[i].key)
+                let v = attr_val_clone(state.attr_stores[saidx.to_u64()].entries[i].value)
+                if v is .Unknown(p) && p != 0u64 { topo_retain_va(mut state, p) }
+                sv.push(move v)
+            }
+            attr_clear_all(mut state, dst_aidx)
+            for i in 0u64..sk.len() {
+                attr_set_owned(mut state, dst_aidx, sk[i], attr_val_clone(sv[i]))
+            }
+            return S_OK
+        }
+    }
+    call_com1(mut state, src_va, 32u64, dst_va)
+}
+
+priv fn topo_set_pref(mut state: MfplatCoreState, bi: u64, is_out: bool, idx: u64, mt_va: u64) -> i32 needs {
+    port_guest_mem.GuestMemSys, MfplatCoreHost
+} {
+    if idx >= TOPO_MAX_STREAM_INDEX { return E_INVALIDARG }
+    if mt_va != 0u64 { topo_retain_va(mut state, mt_va) }
+    let old: u64 = 0u64
+    if is_out {
+        while state.topo_nodes[bi].out_prefs.len() <= idx { state.topo_nodes[bi].out_prefs.push(0u64) }
+        old = state.topo_nodes[bi].out_prefs[idx]
+        state.topo_nodes[bi].out_prefs[idx] = mt_va
+    } else {
+        while state.topo_nodes[bi].in_prefs.len() <= idx { state.topo_nodes[bi].in_prefs.push(0u64) }
+        old = state.topo_nodes[bi].in_prefs[idx]
+        state.topo_nodes[bi].in_prefs[idx] = mt_va
+    }
+    if old != 0u64 { topo_release_va(mut state, old) }
+    S_OK
+}
+
+priv fn topo_node_connect_output(
+    mut state: MfplatCoreState, up_va: u64, ubi: u64, out_idx: u32, down_va: u64, in_idx: u32
+) -> i32 needs { port_guest_mem.GuestMemSys, MfplatCoreHost } {
+    if down_va == 0u64 { return E_POINTER }
+    if down_va == up_va { return E_INVALIDARG }
+    let oi = out_idx.to_u64()
+    let ii = in_idx.to_u64()
+    if oi >= TOPO_MAX_STREAM_INDEX || ii >= TOPO_MAX_STREAM_INDEX { return E_INVALIDARG }
+    if state.topo_nodes[ubi].node_type == MF_TOPO_OUTPUT_NODE { return MF_E_INVALIDTYPE }
+    let down_type = match topo_node_type_of(mut state, down_va) { .Ok(t) => t, .Err(hr) => return hr }
+    if down_type == MF_TOPO_SOURCESTREAM_NODE { return MF_E_INVALIDTYPE }
+    if topo_node_reachable(state, down_va, up_va) { return E_INVALIDARG }
+    let to_rel: Vec<u64> = []
+    while state.topo_nodes[ubi].outputs.len() <= oi { state.topo_nodes[ubi].outputs.push(topo_edge_none()) }
+    let old_out = state.topo_nodes[ubi].outputs[oi]
+    if old_out.present {
+        state.topo_nodes[ubi].outputs[oi] = topo_edge_none()
+        topo_clear_peer_in(mut state, old_out.node_va, old_out.peer_index.to_u64(), up_va)
+        if old_out.node_va != 0u64 { to_rel.push(old_out.node_va) }
+    }
+    if own_topo_node_bidx(state, down_va) is .Some(dbi) {
+        while state.topo_nodes[dbi].inputs.len() <= ii { state.topo_nodes[dbi].inputs.push(topo_edge_none()) }
+        let old_in = state.topo_nodes[dbi].inputs[ii]
+        if old_in.present {
+            state.topo_nodes[dbi].inputs[ii] = topo_edge_none()
+            if own_topo_node_bidx(state, old_in.node_va) is .Some(oubi) {
+                let ooi = old_in.peer_index.to_u64()
+                if ooi < state.topo_nodes[oubi].outputs.len() {
+                    let oe = state.topo_nodes[oubi].outputs[ooi]
+                    if oe.present && oe.node_va == down_va {
+                        state.topo_nodes[oubi].outputs[ooi] = topo_edge_none()
+                        to_rel.push(down_va)
+                    }
+                }
+            }
+        }
+        state.topo_nodes[dbi].inputs[ii] = TopoEdge { present: true, node_va: up_va, peer_index: out_idx }
+    }
+    topo_retain_va(mut state, down_va)
+    state.topo_nodes[ubi].outputs[oi] = TopoEdge { present: true, node_va: down_va, peer_index: in_idx }
+    for i in 0u64..to_rel.len() { topo_release_va(mut state, to_rel[i]) }
+    S_OK
+}
+
+priv fn topo_node_clone_from(
+    mut state: MfplatCoreState, dst_va: u64, dbi: u64, dst_aidx: u32, src_va: u64
+) -> i32 needs { port_guest_mem.GuestMemSys, MfplatCoreHost } {
+    if src_va == 0u64 { return E_POINTER }
+    if src_va == dst_va { return S_OK }
+    let src_type = match topo_node_type_of(mut state, src_va) { .Ok(t) => t, .Err(hr) => return hr }
+    if src_type != state.topo_nodes[dbi].node_type { return MF_E_INVALIDTYPE }
+    let src_id = match topo_node_id_of(mut state, src_va) { .Ok(v) => v, .Err(hr) => return hr }
+    let chr = topo_copy_attrs_from(mut state, dst_va, dst_aidx, src_va)
+    if chr < 0i32 { return chr }
+    state.topo_nodes[dbi].topo_id = src_id
+    let new_obj: u64 = if own_topo_node_bidx(state, src_va) is .Some(sbi) {
+        let o = state.topo_nodes[sbi].object_va
+        if o != 0u64 { topo_retain_va(mut state, o) }
+        o
+    } else {
+        let sc = alloc_scratch(mut state, 8u64)
+        if sc == 0u64 { return E_OUTOFMEMORY }
+        let _ = guest_wr_u64(sc, 0u64)
+        let ohr = call_com1(mut state, src_va, 34u64, sc)
+        let o = if ohr >= 0i32 { guest_rd_u64(sc) ?? 0u64 } else { 0u64 }
+        free_scratch(mut state, sc)
+        o
+    }
+    let old_obj = state.topo_nodes[dbi].object_va
+    state.topo_nodes[dbi].object_va = new_obj
+    if old_obj != 0u64 { topo_release_va(mut state, old_obj) }
+    if own_topo_node_bidx(state, src_va) is .Some(sbi) {
+        let sin: Vec<u64> = []
+        let sout: Vec<u64> = []
+        for i in 0u64..state.topo_nodes[sbi].in_prefs.len() {
+            let p = state.topo_nodes[sbi].in_prefs[i]
+            if p != 0u64 { topo_retain_va(mut state, p) }
+            sin.push(p)
+        }
+        for i in 0u64..state.topo_nodes[sbi].out_prefs.len() {
+            let p = state.topo_nodes[sbi].out_prefs[i]
+            if p != 0u64 { topo_retain_va(mut state, p) }
+            sout.push(p)
+        }
+        let oin: Vec<u64> = []
+        let oout: Vec<u64> = []
+        for i in 0u64..state.topo_nodes[dbi].in_prefs.len() { oin.push(state.topo_nodes[dbi].in_prefs[i]) }
+        for i in 0u64..state.topo_nodes[dbi].out_prefs.len() { oout.push(state.topo_nodes[dbi].out_prefs[i]) }
+        state.topo_nodes[dbi].in_prefs = move sin
+        state.topo_nodes[dbi].out_prefs = move sout
+        for i in 0u64..oin.len() { if oin[i] != 0u64 { topo_release_va(mut state, oin[i]) } }
+        for i in 0u64..oout.len() { if oout[i] != 0u64 { topo_release_va(mut state, oout[i]) } }
+    }
+    S_OK
+}
+
+priv fn dispatch_topo_node_vt(
+    mut state: MfplatCoreState, slot: u64, a: Win64Args
+) -> MfplatCoreOutcome needs { port_guest_mem.GuestMemSys, MfplatCoreHost } {
+    let .Some(fe) = lookup_face(state, a.rcx) else { return res_i32(E_INVALIDARG) }
+    if fe.face_kind != FACE_TOPO_NODE { return res_i32(E_INVALIDARG) }
+    let oid = fe.obj_id
+    let aidx = state.objects[oid.to_u64()].attr_idx
+    if slot < 33u64 { return dispatch_attr_slot(mut state, oid, aidx, slot, a) }
+    let bi = state.objects[oid.to_u64()].body_idx.to_u64()
+    if bi >= state.topo_nodes.len() || !state.topo_nodes[bi].alive { return res_i32(E_INVALIDARG) }
+    let hr: i32 = match slot {
+        33u64 => { // SetObject
+            if a.rdx != 0u64 { topo_retain_va(mut state, a.rdx) }
+            let old = state.topo_nodes[bi].object_va
+            state.topo_nodes[bi].object_va = a.rdx
+            if old != 0u64 { topo_release_va(mut state, old) }
+            S_OK
+        }
+        34u64 => { // GetObject
+            if !can_write(state, a.rdx, 8u64) { return res_i32(E_POINTER) }
+            let _ = guest_wr_u64(a.rdx, 0u64)
+            let obj = state.topo_nodes[bi].object_va
+            if obj == 0u64 { E_FAIL } else { topo_retain_va(mut state, obj); let _ = guest_wr_u64(a.rdx, obj); S_OK }
+        }
+        35u64 => { // GetNodeType
+            if !can_write(state, a.rdx, 4u64) { E_POINTER } else { let _ = guest_wr_u32(a.rdx, state.topo_nodes[bi].node_type); S_OK }
+        }
+        36u64 => { // GetTopoNodeID
+            if !can_write(state, a.rdx, 8u64) { E_POINTER } else { let _ = guest_wr_u64(a.rdx, state.topo_nodes[bi].topo_id); S_OK }
+        }
+        37u64 => { // SetTopoNodeID
+            state.topo_nodes[bi].topo_id = a.rdx
+            S_OK
+        }
+        38u64 => { // GetInputCount
+            if !can_write(state, a.rdx, 4u64) { E_POINTER } else { let _ = guest_wr_u32(a.rdx, state.topo_nodes[bi].inputs.len().to_u32()); S_OK }
+        }
+        39u64 => { // GetOutputCount
+            if !can_write(state, a.rdx, 4u64) { E_POINTER } else { let _ = guest_wr_u32(a.rdx, state.topo_nodes[bi].outputs.len().to_u32()); S_OK }
+        }
+        40u64 => topo_node_connect_output(mut state, a.rcx, bi, a.u32(1u64), a.r8, a.u32(3u64))
+        41u64 => { // DisconnectOutput
+            let oi = a.u32(1u64).to_u64()
+            if oi >= state.topo_nodes[bi].outputs.len() || !state.topo_nodes[bi].outputs[oi].present {
+                MF_E_NOT_FOUND
+            } else {
+                let e = state.topo_nodes[bi].outputs[oi]
+                state.topo_nodes[bi].outputs[oi] = topo_edge_none()
+                topo_clear_peer_in(mut state, e.node_va, e.peer_index.to_u64(), a.rcx)
+                if e.node_va != 0u64 { topo_release_va(mut state, e.node_va) }
+                S_OK
+            }
+        }
+        42u64 => { // GetInput
+            if !can_write(state, a.r8, 8u64) || !can_write(state, a.r9, 4u64) { return res_i32(E_POINTER) }
+            let _ = guest_wr_u64(a.r8, 0u64)
+            let _ = guest_wr_u32(a.r9, 0u32)
+            let ii = a.u32(1u64).to_u64()
+            if ii >= state.topo_nodes[bi].inputs.len() || !state.topo_nodes[bi].inputs[ii].present {
+                MF_E_NOT_FOUND
+            } else {
+                let e = state.topo_nodes[bi].inputs[ii]
+                if lookup_face(state, e.node_va) is .Some(ufe) {
+                    let _ = own_add_ref(mut state, ufe.obj_id)
+                    let _ = guest_wr_u64(a.r8, e.node_va)
+                    let _ = guest_wr_u32(a.r9, e.peer_index)
+                    S_OK
+                } else { MF_E_NOT_FOUND }
+            }
+        }
+        43u64 => { // GetOutput
+            if !can_write(state, a.r8, 8u64) || !can_write(state, a.r9, 4u64) { return res_i32(E_POINTER) }
+            let _ = guest_wr_u64(a.r8, 0u64)
+            let _ = guest_wr_u32(a.r9, 0u32)
+            let oi = a.u32(1u64).to_u64()
+            if oi >= state.topo_nodes[bi].outputs.len() || !state.topo_nodes[bi].outputs[oi].present {
+                MF_E_NOT_FOUND
+            } else {
+                let e = state.topo_nodes[bi].outputs[oi]
+                topo_retain_va(mut state, e.node_va)
+                let _ = guest_wr_u64(a.r8, e.node_va)
+                let _ = guest_wr_u32(a.r9, e.peer_index)
+                S_OK
+            }
+        }
+        44u64 => topo_set_pref(mut state, bi, true, a.u32(1u64).to_u64(), a.r8)
+        45u64 => { // GetOutputPrefType
+            if !can_write(state, a.r8, 8u64) { return res_i32(E_POINTER) }
+            let _ = guest_wr_u64(a.r8, 0u64)
+            let oi = a.u32(1u64).to_u64()
+            if oi < state.topo_nodes[bi].out_prefs.len() && state.topo_nodes[bi].out_prefs[oi] != 0u64 {
+                let p = state.topo_nodes[bi].out_prefs[oi]
+                topo_retain_va(mut state, p)
+                let _ = guest_wr_u64(a.r8, p)
+                S_OK
+            } else { MF_E_NOT_FOUND }
+        }
+        46u64 => topo_set_pref(mut state, bi, false, a.u32(1u64).to_u64(), a.r8)
+        47u64 => { // GetInputPrefType
+            if !can_write(state, a.r8, 8u64) { return res_i32(E_POINTER) }
+            let _ = guest_wr_u64(a.r8, 0u64)
+            let ii = a.u32(1u64).to_u64()
+            if ii < state.topo_nodes[bi].in_prefs.len() && state.topo_nodes[bi].in_prefs[ii] != 0u64 {
+                let p = state.topo_nodes[bi].in_prefs[ii]
+                topo_retain_va(mut state, p)
+                let _ = guest_wr_u64(a.r8, p)
+                S_OK
+            } else { MF_E_NOT_FOUND }
+        }
+        48u64 => topo_node_clone_from(mut state, a.rcx, bi, aidx, a.rdx)
+        _ => E_NOTIMPL
+    }
+    res_i32(hr)
+}
+
+priv fn topo_add_node_inner(mut state: MfplatCoreState, bi: u64, node_va: u64) -> i32 needs {
+    port_guest_mem.GuestMemSys, MfplatCoreHost
+} {
+    if node_va == 0u64 { return E_POINTER }
+    let new_id = match topo_node_id_of(mut state, node_va) { .Ok(v) => v, .Err(hr) => return hr }
+    let n = state.topologies[bi].nodes.len()
+    if n >= 65535u64 { return E_INVALIDARG }
+    for i in 0u64..n {
+        let cur = state.topologies[bi].nodes[i]
+        if cur == node_va { return E_INVALIDARG }
+        if topo_node_id_of(mut state, cur) == .Ok(new_id) { return E_INVALIDARG }
+    }
+    topo_retain_va(mut state, node_va)
+    state.topologies[bi].nodes.push(node_va)
+    S_OK
+}
+
+priv fn topo_clear_inner(mut state: MfplatCoreState, bi: u64) needs {
+    port_guest_mem.GuestMemSys, MfplatCoreHost
+} {
+    let nodes: Vec<u64> = []
+    for i in 0u64..state.topologies[bi].nodes.len() { nodes.push(state.topologies[bi].nodes[i]) }
+    state.topologies[bi].nodes.clear()
+    for i in 0u64..nodes.len() {
+        topo_disconnect_all(mut state, nodes[i])
+        topo_release_va(mut state, nodes[i])
+    }
+}
+
+priv fn topo_filter_collection(
+    mut state: MfplatCoreState, bi: u64, want_type: u32, pp_coll: u64
+) -> i32 needs { port_guest_mem.GuestMemSys, MfplatCoreHost } {
+    if !can_write(state, pp_coll, 8u64) { return E_POINTER }
+    let _ = guest_wr_u64(pp_coll, 0u64)
+    let entries: Vec<(u32, u64)> = []
+    let n = state.topologies[bi].nodes.len()
+    for i in 0u64..n {
+        let p = state.topologies[bi].nodes[i]
+        if topo_node_type_of(mut state, p) == .Ok(want_type) {
+            topo_retain_va(mut state, p)
+            entries.push((entries.len().to_u32(), p))
+        }
+    }
+    let cnt = entries.len().to_u32()
+    let cbidx = state.collections.len().to_u32()
+    state.collections.push(CollectionBody { alive: true, count: cnt, entries: move entries })
+    let .Some((_, pva)) = create_com_object(mut state, OBJ_COLLECTION, FACE_COLLECTION, 0u32, cbidx) else {
+        state.collections[cbidx.to_u64()].alive = false
+        for i in 0u64..state.collections[cbidx.to_u64()].entries.len() {
+            topo_release_va(mut state, state.collections[cbidx.to_u64()].entries[i].1)
+        }
+        state.collections[cbidx.to_u64()].entries.clear()
+        return E_OUTOFMEMORY
+    }
+    let _ = guest_wr_u64(pp_coll, pva)
+    S_OK
+}
+
+priv fn topo_clone_from_inner(
+    mut state: MfplatCoreState, dst_va: u64, bi: u64, dst_aidx: u32, src_va: u64
+) -> i32 needs { port_guest_mem.GuestMemSys, MfplatCoreHost } {
+    if src_va == 0u64 { return E_POINTER }
+    if src_va == dst_va { return S_OK }
+    topo_clear_inner(mut state, bi)
+    let chr = topo_copy_attrs_from(mut state, dst_va, dst_aidx, src_va)
+    if chr < 0i32 { return chr }
+    let src_nodes: Vec<u64> = []
+    if lookup_face(state, src_va) is .Some(sfe) && sfe.face_kind == FACE_TOPO {
+        let sbi = state.objects[sfe.obj_id.to_u64()].body_idx.to_u64()
+        for i in 0u64..state.topologies[sbi].nodes.len() {
+            let p = state.topologies[sbi].nodes[i]
+            topo_retain_va(mut state, p)
+            src_nodes.push(p)
+        }
+    } else {
+        let sc = alloc_scratch(mut state, 16u64)
+        if sc == 0u64 { return E_OUTOFMEMORY }
+        let _ = guest_wr_u16(sc, 0u16)
+        let hr = call_com1(mut state, src_va, 36u64, sc)
+        let cnt = (guest_rd_u16(sc) ?? 0u16).to_u64()
+        if hr < 0i32 { free_scratch(mut state, sc); return hr }
+        for i in 0u64..cnt {
+            let _ = guest_wr_u64(sc + 8u64, 0u64)
+            if call_com2(mut state, src_va, 37u64, i, sc + 8u64) >= 0i32 {
+                let sn = guest_rd_u64(sc + 8u64) ?? 0u64
+                if sn != 0u64 { src_nodes.push(sn) }
+            }
+        }
+        free_scratch(mut state, sc)
+    }
+    let ptr_map: Map<u64, u64> = Map.new()
+    for i in 0u64..src_nodes.len() {
+        let sn = src_nodes[i]
+        let .Ok(nt) = topo_node_type_of(mut state, sn) else { continue }
+        let .Some(cn) = create_topology_node_local(mut state, nt) else { continue }
+        if own_topo_node_bidx(state, cn) is .Some(cbi) {
+            if lookup_face(state, cn) is .Some(cfe) {
+                let _ = topo_node_clone_from(mut state, cn, cbi, state.objects[cfe.obj_id.to_u64()].attr_idx, sn)
+            }
+        }
+        if topo_add_node_inner(mut state, bi, cn) >= 0i32 {
+            ptr_map.insert(sn, cn)
+        }
+        topo_release_va(mut state, cn)
+    }
+    let sc = alloc_scratch(mut state, 16u64)
+    for i in 0u64..src_nodes.len() {
+        let sn = src_nodes[i]
+        let .Some(cup) = ptr_map.lookup(sn) else { continue }
+        let .Some(cubi) = own_topo_node_bidx(state, cup) else { continue }
+        if own_topo_node_bidx(state, sn) is .Some(sbi) {
+            let oc = state.topo_nodes[sbi].outputs.len()
+            for oi in 0u64..oc {
+                let e = state.topo_nodes[sbi].outputs[oi]
+                if e.present {
+                    if ptr_map.lookup(e.node_va) is .Some(cdn) {
+                        let _ = topo_node_connect_output(mut state, cup, cubi, oi.to_u32(), cdn, e.peer_index)
+                    }
+                }
+            }
+        } else if sc != 0u64 {
+            let _ = guest_wr_u32(sc, 0u32)
+            if call_com1(mut state, sn, 39u64, sc) >= 0i32 {
+                let oc = (guest_rd_u32(sc) ?? 0u32).to_u64()
+                for oi in 0u64..oc {
+                    let _ = guest_wr_u64(sc, 0u64)
+                    let _ = guest_wr_u32(sc + 8u64, 0u32)
+                    if call_com3(mut state, sn, 43u64, oi, sc, sc + 8u64) >= 0i32 {
+                        let dn = guest_rd_u64(sc) ?? 0u64
+                        let ii = guest_rd_u32(sc + 8u64) ?? 0u32
+                        if dn != 0u64 {
+                            if ptr_map.lookup(dn) is .Some(cdn) {
+                                let _ = topo_node_connect_output(mut state, cup, cubi, oi.to_u32(), cdn, ii)
+                            }
+                            topo_release_va(mut state, dn)
+                        }
+                    }
+                }
+            }
+        }
+    }
+    if sc != 0u64 { free_scratch(mut state, sc) }
+    for i in 0u64..src_nodes.len() { topo_release_va(mut state, src_nodes[i]) }
+    S_OK
+}
+
+priv fn dispatch_topo_vt(
+    mut state: MfplatCoreState, slot: u64, a: Win64Args
+) -> MfplatCoreOutcome needs { port_guest_mem.GuestMemSys, MfplatCoreHost } {
+    let .Some(fe) = lookup_face(state, a.rcx) else { return res_i32(E_INVALIDARG) }
+    if fe.face_kind != FACE_TOPO { return res_i32(E_INVALIDARG) }
+    let oid = fe.obj_id
+    let aidx = state.objects[oid.to_u64()].attr_idx
+    if slot < 33u64 { return dispatch_attr_slot(mut state, oid, aidx, slot, a) }
+    let bi = state.objects[oid.to_u64()].body_idx.to_u64()
+    if bi >= state.topologies.len() || !state.topologies[bi].alive { return res_i32(E_INVALIDARG) }
+    let hr: i32 = match slot {
+        33u64 => if !can_write(state, a.rdx, 8u64) { E_POINTER } else { let _ = guest_wr_u64(a.rdx, state.topologies[bi].topo_id); S_OK }
+        34u64 => topo_add_node_inner(mut state, bi, a.rdx)
+        35u64 => { // RemoveNode
+            if a.rdx == 0u64 { E_POINTER } else {
+                let kept: Vec<u64> = []
+                let removed = false
+                for i in 0u64..state.topologies[bi].nodes.len() {
+                    let p = state.topologies[bi].nodes[i]
+                    if !removed && p == a.rdx { removed = true } else { kept.push(p) }
+                }
+                if !removed { E_INVALIDARG } else {
+                    state.topologies[bi].nodes = move kept
+                    topo_disconnect_all(mut state, a.rdx)
+                    topo_release_va(mut state, a.rdx)
+                    S_OK
+                }
+            }
+        }
+        36u64 => { // GetNodeCount (WORD*)
+            if !can_write(state, a.rdx, 2u64) { E_POINTER } else {
+                let cnt = min_u64(state.topologies[bi].nodes.len(), 65535u64).to_u16()
+                let _ = guest_wr_u16(a.rdx, cnt)
+                S_OK
+            }
+        }
+        37u64 => { // GetNode (WORD, IMFTopologyNode**)
+            if !can_write(state, a.r8, 8u64) { return res_i32(E_POINTER) }
+            let _ = guest_wr_u64(a.r8, 0u64)
+            let idx = (a.rdx & 0xFFFFu64)
+            if idx >= state.topologies[bi].nodes.len() { MF_E_INVALIDINDEX } else {
+                let p = state.topologies[bi].nodes[idx]
+                topo_retain_va(mut state, p)
+                let _ = guest_wr_u64(a.r8, p)
+                S_OK
+            }
+        }
+        38u64 => { topo_clear_inner(mut state, bi); S_OK }
+        39u64 => topo_clone_from_inner(mut state, a.rcx, bi, aidx, a.rdx)
+        40u64 => { // GetNodeByID
+            if !can_write(state, a.r8, 8u64) { return res_i32(E_POINTER) }
+            let _ = guest_wr_u64(a.r8, 0u64)
+            let found: u64 = 0u64
+            let n = state.topologies[bi].nodes.len()
+            for i in 0u64..n {
+                let p = state.topologies[bi].nodes[i]
+                if topo_node_id_of(mut state, p) == .Ok(a.rdx) { found = p; break }
+            }
+            if found == 0u64 { MF_E_NOT_FOUND } else {
+                topo_retain_va(mut state, found)
+                let _ = guest_wr_u64(a.r8, found)
+                S_OK
+            }
+        }
+        41u64 => topo_filter_collection(mut state, bi, MF_TOPO_SOURCESTREAM_NODE, a.rdx)
+        42u64 => topo_filter_collection(mut state, bi, MF_TOPO_OUTPUT_NODE, a.rdx)
+        _ => E_NOTIMPL
+    }
+    res_i32(hr)
+}
+
+priv fn create_topology_node_local(mut state: MfplatCoreState, node_type: u32) -> Option<u64> needs {
+    port_guest_mem.GuestMemSys
+} {
+    let aidx = alloc_attr_store(mut state)
+    let bidx = state.topo_nodes.len().to_u32()
+    let tid = alloc_topo_id(mut state)
+    state.topo_nodes.push(TopoNodeBody {
+        alive: true, node_type, topo_id: tid, object_va: 0u64
+        in_prefs: Vec.new(), out_prefs: Vec.new(), inputs: Vec.new(), outputs: Vec.new()
+    })
+    match create_com_object(mut state, OBJ_TOPO_NODE, FACE_TOPO_NODE, aidx, bidx) {
+        .Some((_, pva)) => .Some(pva)
+        .None => {
+            state.topo_nodes[bidx.to_u64()].alive = false
+            .None
+        }
+    }
+}
+
+priv fn mf_create_topology_peer(mut state: MfplatCoreState, pp_topo: u64) -> i32 needs {
+    port_guest_mem.GuestMemSys, MfplatCoreHost
+} {
+    if !can_write(state, pp_topo, 8u64) { return E_POINTER }
+    let _ = guest_wr_u64(pp_topo, 0u64)
+    let aidx = alloc_attr_store(mut state)
+    let bidx = state.topologies.len().to_u32()
+    let tid = alloc_topo_id(mut state)
+    state.topologies.push(TopoBody { alive: true, topo_id: tid, nodes: Vec.new() })
+    match create_com_object(mut state, OBJ_TOPO, FACE_TOPO, aidx, bidx) {
+        .Some((_, pva)) => { let _ = guest_wr_u64(pp_topo, pva); S_OK }
+        .None => {
+            state.topologies[bidx.to_u64()].alive = false
+            E_OUTOFMEMORY
+        }
+    }
+}
+
+priv fn mf_create_topology_node_peer(mut state: MfplatCoreState, node_type: u32, pp_node: u64) -> i32 needs {
+    port_guest_mem.GuestMemSys, MfplatCoreHost
+} {
+    if !can_write(state, pp_node, 8u64) { return E_POINTER }
+    let _ = guest_wr_u64(pp_node, 0u64)
+    if node_type != MF_TOPO_OUTPUT_NODE && node_type != MF_TOPO_SOURCESTREAM_NODE
+        && node_type != MF_TOPO_TRANSFORM_NODE && node_type != MF_TOPO_TEE_NODE
+    {
+        return E_INVALIDARG
+    }
+    match create_topology_node_local(mut state, node_type) {
+        .Some(pva) => { let _ = guest_wr_u64(pp_node, pva); S_OK }
+        .None => E_OUTOFMEMORY
+    }
+}

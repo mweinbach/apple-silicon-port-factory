@@ -207,7 +207,8 @@ priv fn net_begin_create_object(mut state: MfCState, a: Win64Args) -> i32 needs 
         state_va: punk_state_va
     })
     let hr = MfCHost.mf_put_work_item(MFASYNC_CALLBACK_QUEUE_IO, job_hdr, 0u64)
-    let _ = net_work_release(mut state, job_hdr)
+    let drop_j = hr < 0i32 || (if state.net_jobs.get_view(job_hdr) is .Some(jv) { jv.refs > 1u32 } else { false })
+    if drop_j { let _ = net_work_release(mut state, job_hdr) }
     if hr >= 0i32 && cancel_cookie_va != 0u64 {
         let cookie_hdr = alloc_com_header(mut state, [state.vtables.net_cookie])
         if cookie_hdr != 0u64 {

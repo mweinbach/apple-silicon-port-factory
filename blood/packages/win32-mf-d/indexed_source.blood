@@ -1,0 +1,853 @@
+// SPDX-License-Identifier: LGPL-2.1-or-later
+// Derived from crates/win32-rt/src/misc/mf/wave_source.rs and indexed.rs.
+// Source event transitions adapted from Wine 12.0-rc2
+// dlls/winegstreamer/media_source.c (Copyright 2020 Derek Lesho and 2020
+// Zebediah Figura for CodeWeavers, LGPL-2.1-or-later).
+// See THIRD_PARTY_NOTICES.md and LICENSE-LGPL-2.1.
+
+/// Seekable indexed `IMFMediaSource` (13 slots) and `IMFMediaStream` (10 slots)
+/// shared by WAV, MP3, MP4/fMP4, AVI, and ASF byte-stream handlers via
+/// `0x1603:11` (`0xFFFF_4000_36F0_0000`). Dispatched strictly through
+/// `MfDStateLease` (`try_dispatch_unlocked`) so `MfDState` is never held across
+/// `IMFByteStream`, `IMFMediaEventQueue`, or caller re-entrancy.
+namespace win32_mf_d
+
+priv const IDX_ME_SOURCE_STARTED: u32 = 201u32
+priv const IDX_ME_STREAM_STARTED: u32 = 202u32
+priv const IDX_ME_SOURCE_SEEKED: u32 = 203u32
+priv const IDX_ME_STREAM_SEEKED: u32 = 204u32
+priv const IDX_ME_NEW_STREAM: u32 = 205u32
+priv const IDX_ME_UPDATED_STREAM: u32 = 206u32
+priv const IDX_ME_SOURCE_STOPPED: u32 = 207u32
+priv const IDX_ME_STREAM_STOPPED: u32 = 208u32
+priv const IDX_ME_SOURCE_PAUSED: u32 = 209u32
+priv const IDX_ME_STREAM_PAUSED: u32 = 210u32
+priv const IDX_ME_END_OF_PRES: u32 = 211u32
+priv const IDX_ME_END_OF_STREAM: u32 = 212u32
+priv const IDX_ME_MEDIA_SAMPLE: u32 = 213u32
+
+priv const IDX_HR_END_OF_STREAM: i32 = -1072873852i32      // 0xC00D3E84
+priv const IDX_HR_SHUTDOWN: i32 = -1072873851i32           // 0xC00D3E85
+priv const IDX_HR_INVALID_FILE_FMT: i32 = -1072875845i32   // 0xC00D36BB (MF_E_INVALIDFORMAT)
+priv const IDX_HR_INVALID_STREAM: i32 = -1072875853i32     // 0xC00D36B3
+priv const IDX_HR_NO_STREAMS_SEL: i32 = -1072873828i32     // 0xC00D3E9C
+priv const IDX_HR_WRONG_STATE: i32 = -1072875833i32        // 0xC00D36C7 -> MF_E_MEDIA_SOURCE_WRONGSTATE
+priv const IDX_HR_NOT_ACCEPTING: i32 = -1072875849i32      // 0xC00D36B7
+priv const IDX_HR_INVALID_POS: i32 = -1072875840i32        // 0xC00D36C0
+priv const IDX_HR_BAD_TIME_FMT: i32 = -1072873815i32       // 0xC00D3EA9
+priv const IDX_HR_BAD_STATE_TRANS: i32 = -1072875837i32    // 0xC00D36C3
+priv const IDX_HR_NOT_SEEKABLE: i32 = -1072875803i32       // 0xC00D36E5
+priv const IDX_HR_UNSUP_BS: i32 = -1072875804i32           // 0xC00D36E4
+priv const IDX_HR_NO_EVENTS: i32 = -1072873856i32          // 0xC00D3E80
+priv const IDX_HR_INVALID_REQ: i32 = -1072875854i32        // 0xC00D36B2
+
+priv const IDX_GUID_DURATION: Guid = Guid { d1: 0x6C99_0D33u32, d2: 0xBB8Eu16, d3: 0x477Au16, d4: [0x85u8, 0x98u8, 0x0Du8, 0x5Du8, 0x96u8, 0xFCu8, 0xD8u8, 0x8Au8] }
+priv const IDX_GUID_FILE_SIZE: Guid = Guid { d1: 0x6C99_0D34u32, d2: 0xBB8Eu16, d3: 0x477Au16, d4: [0x85u8, 0x98u8, 0x0Du8, 0x5Du8, 0x96u8, 0xFCu8, 0xD8u8, 0x8Au8] }
+priv const IDX_GUID_MIME_TYPE: Guid = Guid { d1: 0x6C99_0D37u32, d2: 0xBB8Eu16, d3: 0x477Au16, d4: [0x85u8, 0x98u8, 0x0Du8, 0x5Du8, 0x96u8, 0xFCu8, 0xD8u8, 0x8Au8] }
+priv const IDX_GUID_CLEAN_PT: Guid = Guid { d1: 0x9CDF_01D8u32, d2: 0xA0F0u16, d3: 0x43BAu16, d4: [0xB0u8, 0x77u8, 0xEAu8, 0xA0u8, 0x6Cu8, 0xBDu8, 0x72u8, 0x8Au8] }
+priv const IDX_GUID_DISCONT: Guid = Guid { d1: 0x9CDF_01D9u32, d2: 0xA0F0u16, d3: 0x43BAu16, d4: [0xB0u8, 0x77u8, 0xEAu8, 0xA0u8, 0x6Cu8, 0xBDu8, 0x72u8, 0x8Au8] }
+priv const IDX_GUID_DTS: Guid = Guid { d1: 0x73A9_54D4u32, d2: 0x09E2u16, d3: 0x4861u16, d4: [0xBEu8, 0xFCu8, 0x94u8, 0xBDu8, 0x97u8, 0xC0u8, 0x8Eu8, 0x6Eu8] }
+priv const IDX_GUID_TOKEN: Guid = Guid { d1: 0x8294_DA66u32, d2: 0xF328u16, d3: 0x4805u16, d4: [0xB5u8, 0x51u8, 0x00u8, 0xDEu8, 0xB4u8, 0xC5u8, 0x7Au8, 0x61u8] }
+priv const IDX_GUID_MT_SR: Guid = Guid { d1: 0x5FAEEAE7u32, d2: 0x0290u16, d3: 0x4C31u16, d4: [0x9Eu8, 0x8Au8, 0xC5u8, 0x34u8, 0xF6u8, 0x8Du8, 0x9Du8, 0xBAu8] }
+priv const IDX_GUID_MT_BA: Guid = Guid { d1: 0x322DE230u32, d2: 0x9EEBu16, d3: 0x43BDu16, d4: [0xABu8, 0x7Au8, 0xFFu8, 0x41u8, 0x22u8, 0x51u8, 0x54u8, 0x1Du8] }
+priv const IDX_TICKS: u64 = 10_000_000u64
+
+@derive(Copy, Eq, Show)
+priv struct IdxSample {
+    offset: u64
+    size: u32
+    clean: bool
+    pts: i64
+    dts: i64
+    duration: i64
+}
+
+priv struct IdxStream {
+    id: u32
+    face_va: u64
+    events_va: u64
+    sd_va: u64
+    samples: Vec<IdxSample>
+    duration: i64
+    pcm_sr: u64
+    pcm_ba: u64
+    cursor: u64
+    sub_offset: u64
+    sub_pts: i64
+    selected: bool
+    announced: bool
+    discontinuity: bool
+    eos: bool
+}
+
+priv struct IdxSourceObj {
+    refs: u32
+    phase: u8 // 0=Stopped, 1=Started, 2=Paused, 3=Shutdown
+    reading: bool
+    bs_va: u64
+    pd_va: u64
+    events_va: u64
+    duration: i64
+    streams: Vec<IdxStream>
+}
+
+@derive(Copy)
+priv struct IdxStreamRef {
+    source_va: u64
+    index: u64
+}
+
+// Unlocked scratch & COM call helpers shared with source_resolver / source_reader.
+priv fn mfd_alloc_u(bytes: u64) -> u64 needs { port_guest_mem.GuestMemSys, MfDStateLease } {
+    let .Some(st) = MfDStateLease.take() else { return 0u64 }
+    let p = priv_alloc_zero(mut st, bytes)
+    MfDStateLease.put(move st)
+    p
+}
+
+priv fn mfd_free_u(ptr: u64) needs { port_guest_mem.GuestMemSys, MfDStateLease } {
+    if ptr == 0u64 { return }
+    if MfDStateLease.take() is .Some(st) {
+        priv_free(mut st, ptr)
+        MfDStateLease.put(move st)
+    }
+}
+
+priv fn mfd_com_call_u(obj_va: u64, slot: u64, extra: [u64]) -> i32 needs {
+    port_guest_mem.GuestMemSys, MfDHost, MfDStateLease
+} {
+    if obj_va == 0u64 { return E_POINTER }
+    let fn_va = match com_method_hr(obj_va, slot) { .Ok(f) => f, .Err(hr) => return hr }
+    let args: Vec<u64> = Vec.with_capacity(1u64 + extra.len())
+    args.push(obj_va)
+    for i in 0u64..extra.len() { args.push(extra[i]) }
+    match invoke_target_unlocked(fn_va, args.view_of()) {
+        .Some(v) => (v & 0xFFFF_FFFFu64).to_u32().cast_signed()
+        .None => E_UNEXPECTED
+    }
+}
+
+priv fn mfd_com_retain_u(obj_va: u64) -> bool needs {
+    port_guest_mem.GuestMemSys, MfDHost, MfDStateLease
+} {
+    if obj_va == 0u64 { return false }
+    let .Ok(f) = com_method_hr(obj_va, 1u64) else { return false }
+    let empty: [u64; 1] = [obj_va]
+    invoke_target_unlocked(f, empty).is_some()
+}
+
+priv fn mfd_com_qi_u(obj_va: u64, iid: Guid) -> Result<u64, i32> needs {
+    port_guest_mem.GuestMemSys, MfDHost, MfDStateLease
+} {
+    let sc = mfd_alloc_u(24u64)
+    if sc == 0u64 { return .Err(E_OUTOFMEMORY) }
+    guest_write_guid_raw(sc, iid)
+    let a: [u64; 2] = [sc, sc + 16u64]
+    let hr = mfd_com_call_u(obj_va, 0u64, a)
+    let out = guest_rd_u64(sc + 16u64) ?? 0u64
+    mfd_free_u(sc)
+    if hr < 0i32 { .Err(hr) } else if out == 0u64 { .Err(E_NOINTERFACE) } else { .Ok(out) }
+}
+
+priv fn mfd_com_out_ptr_u(obj_va: u64, slot: u64) -> Result<u64, i32> needs {
+    port_guest_mem.GuestMemSys, MfDHost, MfDStateLease
+} {
+    let sc = mfd_alloc_u(8u64)
+    if sc == 0u64 { return .Err(E_OUTOFMEMORY) }
+    let a: [u64; 1] = [sc]
+    let hr = mfd_com_call_u(obj_va, slot, a)
+    let out = guest_rd_u64(sc) ?? 0u64
+    mfd_free_u(sc)
+    if hr < 0i32 { .Err(hr) } else if out == 0u64 { .Err(E_UNEXPECTED) } else { .Ok(out) }
+}
+
+priv fn idx_queue_event_param_u(eq_va: u64, met: u32, status: i32, pv_va: u64) -> i32 needs {
+    port_guest_mem.GuestMemSys, MfDHost, MfDStateLease
+} {
+    let sc = mfd_alloc_u(16u64)
+    if sc == 0u64 { return E_OUTOFMEMORY }
+    guest_write_guid_raw(sc, GUID_ZERO)
+    let a: [u64; 4] = [met.to_u64(), sc, status.cast_unsigned().to_u64(), pv_va]
+    let hr = mfd_com_call_u(eq_va, 7u64, a)
+    mfd_free_u(sc)
+    hr
+}
+
+priv fn idx_queue_obj_event_u(eq_va: u64, met: u32, obj_va: u64) -> i32 needs {
+    port_guest_mem.GuestMemSys, MfDHost, MfDStateLease
+} {
+    let sc = mfd_alloc_u(16u64)
+    if sc == 0u64 { return E_OUTOFMEMORY }
+    guest_write_guid_raw(sc, GUID_ZERO)
+    let a: [u64; 4] = [met.to_u64(), sc, 0u64, obj_va]
+    let hr = mfd_com_call_u(eq_va, 8u64, a)
+    mfd_free_u(sc)
+    hr
+}
+
+priv fn idx_queue_time_event_u(eq_va: u64, met: u32, ts: i64) -> i32 needs {
+    port_guest_mem.GuestMemSys, MfDHost, MfDStateLease
+} {
+    let sc = mfd_alloc_u(40u64)
+    if sc == 0u64 { return E_OUTOFMEMORY }
+    guest_write_guid_raw(sc, GUID_ZERO)
+    let _ = guest_wr_u16(sc + 16u64, 20u16) // VT_I8
+    let _ = guest_wr_u64(sc + 24u64, ts.cast_unsigned())
+    let a: [u64; 4] = [met.to_u64(), sc, 0u64, sc + 16u64]
+    let hr = mfd_com_call_u(eq_va, 7u64, a)
+    mfd_free_u(sc)
+    hr
+}
+
+priv fn idx_stream_cur_time(s: IdxStream) -> i64 {
+    if s.sub_offset > 0u64 { return s.sub_pts }
+    if s.cursor < s.samples.len() { s.samples[s.cursor].pts } else { s.duration }
+}
+
+priv fn idx_seek_stream(mut s: IdxStream, target: i64) {
+    s.sub_offset = 0u64
+    s.sub_pts = 0i64
+    if target <= 0i64 { s.cursor = 0u64; return }
+    if target >= s.duration { s.cursor = s.samples.len(); return }
+    let n = s.samples.len()
+    if s.pcm_sr > 0u64 && s.pcm_ba > 0u64 {
+        for i in 0u64..n {
+            let sm = s.samples[i]
+            let end_ts = sm.pts + sm.duration
+            if target < end_ts {
+                s.cursor = i
+                if target > sm.pts {
+                    let dt = (target - sm.pts).cast_unsigned()
+                    let num = dt * s.pcm_sr + (IDX_TICKS - 1u64)
+                    let skip_frames = num / IDX_TICKS
+                    let skip_bytes = skip_frames * s.pcm_ba
+                    if skip_bytes >= sm.size.to_u64() {
+                        s.cursor = i + 1u64
+                    } else if skip_bytes > 0u64 {
+                        s.sub_offset = skip_bytes
+                        s.sub_pts = sm.pts + ((skip_frames * IDX_TICKS) / s.pcm_sr).cast_signed()
+                    }
+                }
+                return
+            }
+        }
+        s.cursor = n
+        return
+    }
+    let chosen: u64 = 0u64
+    for i in 0u64..n {
+        if s.samples[i].pts <= target && s.samples[i].clean { chosen = i }
+    }
+    s.cursor = chosen
+}
+
+priv fn idx_release_u(src_va: u64) -> MfDUnlockedResult needs {
+    port_guest_mem.GuestMemSys, MfDHost, MfDStateLease
+} {
+    let .Some(st) = MfDStateLease.take() else { return .StateUnavailable }
+    let .Some(obj) = st.idx_sources.remove(src_va) else {
+        MfDStateLease.put(move st); return .Handled(0u64)
+    }
+    if obj.refs > 1u32 {
+        obj.refs -= 1u32
+        let r = obj.refs
+        st.idx_sources.insert(src_va, move obj)
+        MfDStateLease.put(move st)
+        return .Handled(r.to_u64())
+    }
+    free_com_header(mut st, src_va)
+    let to_rel: Vec<u64> = []
+    for i in 0u64..obj.streams.len() {
+        let fva = obj.streams[i].face_va
+        let _ = st.idx_streams.remove(fva)
+        free_com_header(mut st, fva)
+        if obj.streams[i].events_va != 0u64 { to_rel.push(obj.streams[i].events_va) }
+        if obj.streams[i].sd_va != 0u64 { to_rel.push(obj.streams[i].sd_va) }
+    }
+    if obj.events_va != 0u64 { to_rel.push(obj.events_va) }
+    if obj.pd_va != 0u64 { to_rel.push(obj.pd_va) }
+    if obj.bs_va != 0u64 { to_rel.push(obj.bs_va) }
+    MfDStateLease.put(move st)
+    for i in 0u64..to_rel.len() { com_call_release_unlocked(to_rel[i]) }
+    .Handled(0u64)
+}
+
+priv fn idx_bs_read_at_u(bs_va: u64, offset: u64, dst_va: u64, total: u64) -> i32 needs {
+    port_guest_mem.GuestMemSys, MfDHost, MfDStateLease
+} {
+    let sc = mfd_alloc_u(16u64)
+    if sc == 0u64 { return E_OUTOFMEMORY }
+    let ga: [u64; 1] = [sc]
+    let saved_ok = mfd_com_call_u(bs_va, 6u64, ga) >= 0i32
+    let saved_pos = guest_rd_u64(sc) ?? 0u64
+    let sa: [u64; 1] = [offset]
+    let hr = mfd_com_call_u(bs_va, 7u64, sa)
+    if hr >= 0i32 {
+        let done: u64 = 0u64
+        while done < total {
+            let _ = guest_wr_u32(sc + 8u64, 0u32)
+            let ra: [u64; 3] = [dst_va + done, total - done, sc + 8u64]
+            let rhr = mfd_com_call_u(bs_va, 9u64, ra)
+            if rhr < 0i32 { hr = rhr; break }
+            let got = (guest_rd_u32(sc + 8u64) ?? 0u32).to_u64()
+            if got == 0u64 || got > total - done { hr = IDX_HR_INVALID_FILE_FMT; break }
+            done += got
+        }
+    }
+    if saved_ok {
+        let rpa: [u64; 1] = [saved_pos]
+        let _ = mfd_com_call_u(bs_va, 7u64, rpa)
+    }
+    mfd_free_u(sc)
+    hr
+}
+
+priv fn idx_build_sample_u(
+    bs_va: u64, file_off: u64, sz: u32, pts: i64, dts: i64, dur: i64, clean: bool, discont: bool, tok_va: u64
+) -> Result<u64, i32> needs { port_guest_mem.GuestMemSys, MfDHost, MfDStateLease } {
+    let buf = match MfDHost.mf_create_memory_buffer(sz) { .Ok(p) => p, .Err(hr) => return .Err(hr) }
+    let sc = mfd_alloc_u(32u64)
+    if sc == 0u64 { com_call_release_unlocked(buf); return .Err(E_OUTOFMEMORY) }
+    let la: [u64; 3] = [sc, 0u64, 0u64]
+    let lhr = mfd_com_call_u(buf, 3u64, la)
+    let data_va = guest_rd_u64(sc) ?? 0u64
+    if lhr < 0i32 || data_va == 0u64 {
+        mfd_free_u(sc); com_call_release_unlocked(buf); return .Err(if lhr < 0i32 { lhr } else { E_FAIL })
+    }
+    let rhr = if sz > 0u32 { idx_bs_read_at_u(bs_va, file_off, data_va, sz.to_u64()) } else { S_OK }
+    let empty: [u64; 0] = []
+    let _ = mfd_com_call_u(buf, 4u64, empty)
+    if rhr < 0i32 { mfd_free_u(sc); com_call_release_unlocked(buf); return .Err(rhr) }
+    let cla: [u64; 1] = [sz.to_u64()]
+    let _ = mfd_com_call_u(buf, 6u64, cla)
+    let smp = match MfDHost.mf_create_sample() {
+        .Ok(p) => p
+        .Err(hr) => { mfd_free_u(sc); com_call_release_unlocked(buf); return .Err(hr) }
+    }
+    let aba: [u64; 1] = [buf]
+    let ahr = mfd_com_call_u(smp, 42u64, aba) // AddBuffer
+    com_call_release_unlocked(buf)
+    if ahr < 0i32 { mfd_free_u(sc); com_call_release_unlocked(smp); return .Err(ahr) }
+    let sta: [u64; 1] = [pts.cast_unsigned()]
+    let _ = mfd_com_call_u(smp, 36u64, sta) // SetSampleTime
+    let sda: [u64; 1] = [dur.cast_unsigned()]
+    let _ = mfd_com_call_u(smp, 38u64, sda) // SetSampleDuration
+    guest_write_guid_raw(sc, IDX_GUID_DTS)
+    let dtsa: [u64; 2] = [sc, dts.cast_unsigned()]
+    let _ = mfd_com_call_u(smp, 22u64, dtsa)
+    guest_write_guid_raw(sc, IDX_GUID_CLEAN_PT)
+    let cpa: [u64; 2] = [sc, if clean { 1u64 } else { 0u64 }]
+    let _ = mfd_com_call_u(smp, 21u64, cpa)
+    if discont {
+        guest_write_guid_raw(sc, IDX_GUID_DISCONT)
+        let dca: [u64; 2] = [sc, 1u64]
+        let _ = mfd_com_call_u(smp, 21u64, dca)
+    }
+    if tok_va != 0u64 {
+        guest_write_guid_raw(sc, IDX_GUID_TOKEN)
+        let tka: [u64; 2] = [sc, tok_va]
+        let _ = mfd_com_call_u(smp, 27u64, tka)
+    }
+    mfd_free_u(sc)
+    .Ok(smp)
+}
+
+priv fn idx_start_u(src_va: u64, pd_va: u64, fmt_va: u64, pos_va: u64) -> i32 needs {
+    port_guest_mem.GuestMemSys, MfDHost, MfDStateLease
+} {
+    if pd_va == 0u64 || pos_va == 0u64 { return E_POINTER }
+    let .Some(st) = MfDStateLease.take() else { return E_UNEXPECTED }
+    let meta: Result<(i64, Vec<u32>), i32> = match st.idx_sources.get_view(src_va) {
+        .None => .Err(E_INVALIDARG)
+        .Some(o) => if o.phase == 3u8 { .Err(IDX_HR_SHUTDOWN) } else {
+            let ids: Vec<u32> = []
+            for i in 0u64..o.streams.len() { ids.push(o.streams[i].id) }
+            .Ok((o.duration, move ids))
+        }
+    }
+    MfDStateLease.put(move st)
+    let (dur, ids) = match move meta { .Ok(v) => v, .Err(hr) => return hr }
+    if fmt_va != 0u64 {
+        if read_guest_guid(fmt_va) is .Ok(fg) && fg != GUID_ZERO { return IDX_HR_BAD_TIME_FMT }
+    }
+    let vt = guest_rd_u16(pos_va) ?? 0xFFFFu16
+    let has_target = false
+    let target_ts: i64 = 0i64
+    if vt == 20u16 {
+        let ts = (guest_rd_u64(pos_va + 8u64) ?? 0u64).cast_signed()
+        if ts < 0i64 || ts > dur { return IDX_HR_INVALID_POS }
+        has_target = true
+        target_ts = ts
+    } else if vt != 0u16 {
+        return IDX_HR_INVALID_POS
+    }
+    let sc = mfd_alloc_u(24u64)
+    if sc == 0u64 { return E_OUTOFMEMORY }
+    let ca: [u64; 1] = [sc]
+    let chr = mfd_com_call_u(pd_va, 33u64, ca)
+    let cnt = (guest_rd_u32(sc) ?? 0u32).to_u64()
+    if chr < 0i32 || cnt != ids.len() { mfd_free_u(sc); return if chr < 0i32 { chr } else { E_INVALIDARG } }
+    let sel_vec: Vec<bool> = []
+    let any_sel = false
+    for i in 0u64..cnt {
+        let _ = guest_wr_u32(sc, 0u32)
+        let _ = guest_wr_u64(sc + 8u64, 0u64)
+        let ga: [u64; 3] = [i, sc, sc + 8u64]
+        let ghr = mfd_com_call_u(pd_va, 34u64, ga)
+        let sd = guest_rd_u64(sc + 8u64) ?? 0u64
+        let fl = guest_rd_u32(sc) ?? 0u32
+        if ghr < 0i32 || sd == 0u64 { mfd_free_u(sc); return if ghr < 0i32 { ghr } else { E_INVALIDARG } }
+        let ia: [u64; 1] = [sc + 16u64]
+        let ihr = mfd_com_call_u(sd, 33u64, ia)
+        let sid = guest_rd_u32(sc + 16u64) ?? 0u32
+        com_call_release_unlocked(sd)
+        if ihr < 0i32 || sid != ids[i] { mfd_free_u(sc); return if ihr < 0i32 { ihr } else { IDX_HR_INVALID_STREAM } }
+        let on = fl != 0u32
+        if on { any_sel = true }
+        sel_vec.push(on)
+    }
+    mfd_free_u(sc)
+    if !any_sel { return IDX_HR_NO_STREAMS_SEL }
+    let .Some(st2) = MfDStateLease.take() else { return E_UNEXPECTED }
+    let .Some(obj) = st2.idx_sources.remove(src_va) else { MfDStateLease.put(move st2); return E_INVALIDARG }
+    if obj.phase == 3u8 { st2.idx_sources.insert(src_va, move obj); MfDStateLease.put(move st2); return IDX_HR_SHUTDOWN }
+    if obj.reading { st2.idx_sources.insert(src_va, move obj); MfDStateLease.put(move st2); return IDX_HR_NOT_ACCEPTING }
+    let starting = obj.phase == 0u8
+    let current: i64 = if has_target {
+        target_ts
+    } else if starting {
+        0i64
+    } else {
+        let best: i64 = std.i64.MAX
+        for i in 0u64..obj.streams.len() {
+            if obj.streams[i].selected && !obj.streams[i].eos {
+                let t = idx_stream_cur_time(obj.streams[i])
+                if t < best { best = t }
+            }
+        }
+        if best == std.i64.MAX || best < 0i64 { 0i64 } else { best }
+    }
+    let updates: Vec<(u64, u64, bool, i64)> = []
+    for i in 0u64..obj.streams.len() {
+        if !sel_vec[i] {
+            obj.streams[i].selected = false
+            continue
+        }
+        if starting || has_target || !obj.streams[i].selected {
+            idx_seek_stream(mut obj.streams[i], current)
+            obj.streams[i].discontinuity = true
+            obj.streams[i].eos = false
+        }
+        let is_new = !obj.streams[i].announced
+        let act = idx_stream_cur_time(obj.streams[i])
+        updates.push((obj.streams[i].face_va, obj.streams[i].events_va, is_new, act))
+        obj.streams[i].selected = true
+        obj.streams[i].announced = true
+    }
+    let seek = !starting && has_target
+    obj.phase = 1u8
+    let src_eq = obj.events_va
+    st2.idx_sources.insert(src_va, move obj)
+    MfDStateLease.put(move st2)
+    for i in 0u64..updates.len() {
+        let (fva, seq, is_new, act) = updates[i]
+        let h1 = idx_queue_obj_event_u(src_eq, if is_new { IDX_ME_NEW_STREAM } else { IDX_ME_UPDATED_STREAM }, fva)
+        if h1 < 0i32 { return h1 }
+        let h2 = idx_queue_time_event_u(seq, if seek { IDX_ME_STREAM_SEEKED } else { IDX_ME_STREAM_STARTED }, act)
+        if h2 < 0i32 { return h2 }
+    }
+    idx_queue_time_event_u(src_eq, if seek { IDX_ME_SOURCE_SEEKED } else { IDX_ME_SOURCE_STARTED }, current)
+}
+
+priv fn idx_change_phase_u(src_va: u64, next_phase: u8, s_ev: u32, p_ev: u32) -> i32 needs {
+    port_guest_mem.GuestMemSys, MfDHost, MfDStateLease
+} {
+    let .Some(st) = MfDStateLease.take() else { return E_UNEXPECTED }
+    let .Some(obj) = st.idx_sources.remove(src_va) else { MfDStateLease.put(move st); return E_INVALIDARG }
+    if obj.phase == 3u8 { st.idx_sources.insert(src_va, move obj); MfDStateLease.put(move st); return IDX_HR_SHUTDOWN }
+    if obj.reading { st.idx_sources.insert(src_va, move obj); MfDStateLease.put(move st); return IDX_HR_NOT_ACCEPTING }
+    if next_phase == 2u8 && obj.phase != 1u8 { st.idx_sources.insert(src_va, move obj); MfDStateLease.put(move st); return IDX_HR_BAD_STATE_TRANS }
+    obj.phase = next_phase
+    let eqs: Vec<u64> = []
+    for i in 0u64..obj.streams.len() {
+        if obj.streams[i].selected && obj.streams[i].announced { eqs.push(obj.streams[i].events_va) }
+    }
+    let src_eq = obj.events_va
+    st.idx_sources.insert(src_va, move obj)
+    MfDStateLease.put(move st)
+    for i in 0u64..eqs.len() {
+        let h = idx_queue_event_param_u(eqs[i], s_ev, 0i32, 0u64)
+        if h < 0i32 { return h }
+    }
+    idx_queue_event_param_u(src_eq, p_ev, 0i32, 0u64)
+}
+
+priv fn idx_request_sample_u(src_va: u64, sidx: u64, tok_va: u64) -> i32 needs {
+    port_guest_mem.GuestMemSys, MfDHost, MfDStateLease
+} {
+    let .Some(st) = MfDStateLease.take() else { return E_UNEXPECTED }
+    let .Some(obj) = st.idx_sources.remove(src_va) else { MfDStateLease.put(move st); return E_INVALIDARG }
+    if obj.phase == 3u8 { st.idx_sources.insert(src_va, move obj); MfDStateLease.put(move st); return IDX_HR_SHUTDOWN }
+    if obj.phase != 1u8 || sidx >= obj.streams.len() || !obj.streams[sidx].selected {
+        st.idx_sources.insert(src_va, move obj); MfDStateLease.put(move st); return IDX_HR_WRONG_STATE
+    }
+    if obj.streams[sidx].eos { st.idx_sources.insert(src_va, move obj); MfDStateLease.put(move st); return IDX_HR_END_OF_STREAM }
+    if obj.reading { st.idx_sources.insert(src_va, move obj); MfDStateLease.put(move st); return IDX_HR_NOT_ACCEPTING }
+    let src_eq = obj.events_va
+    let seq = obj.streams[sidx].events_va
+    if obj.streams[sidx].cursor >= obj.streams[sidx].samples.len() {
+        obj.streams[sidx].eos = true
+        let all_done = for i in 0u64..obj.streams.len() {
+            if obj.streams[i].selected && !obj.streams[i].eos { break false }
+        } else { true }
+        st.idx_sources.insert(src_va, move obj)
+        MfDStateLease.put(move st)
+        let h1 = idx_queue_event_param_u(seq, IDX_ME_END_OF_STREAM, 0i32, 0u64)
+        if h1 < 0i32 || !all_done { return h1 }
+        return idx_queue_event_param_u(src_eq, IDX_ME_END_OF_PRES, 0i32, 0u64)
+    }
+    let cur = obj.streams[sidx].cursor
+    let sm = obj.streams[sidx].samples[cur]
+    let sub_off = obj.streams[sidx].sub_offset
+    let sub_pts = obj.streams[sidx].sub_pts
+    let disc = obj.streams[sidx].discontinuity
+    let bs_va = obj.bs_va
+    obj.reading = true
+    st.idx_sources.insert(src_va, move obj)
+    MfDStateLease.put(move st)
+    let file_off = sm.offset + sub_off
+    let take_sz = sm.size - sub_off.to_u32()
+    let pts = if sub_off > 0u64 { sub_pts } else { sm.pts }
+    let dur = if sub_off > 0u64 { (sm.pts + sm.duration) - sub_pts } else { sm.duration }
+    let dts = if sub_off > 0u64 { sub_pts } else { sm.dts }
+    let sres = idx_build_sample_u(bs_va, file_off, take_sz, pts, dts, dur, sm.clean, disc, tok_va)
+    let .Some(st2) = MfDStateLease.take() else {
+        if sres is .Ok(sv) { com_call_release_unlocked(sv) }
+        return E_UNEXPECTED
+    }
+    let shutdown_now = false
+    if st2.idx_sources.remove(src_va) is .Some(o2) {
+        o2.reading = false
+        if o2.phase == 3u8 {
+            shutdown_now = true
+        } else if sres.is_ok() && sidx < o2.streams.len() {
+            o2.streams[sidx].cursor += 1u64
+            o2.streams[sidx].sub_offset = 0u64
+            o2.streams[sidx].sub_pts = 0i64
+            o2.streams[sidx].discontinuity = false
+        }
+        st2.idx_sources.insert(src_va, move o2)
+    }
+    MfDStateLease.put(move st2)
+    if shutdown_now {
+        if sres is .Ok(sv) { com_call_release_unlocked(sv) }
+        return IDX_HR_SHUTDOWN
+    }
+    match sres {
+        .Ok(sv) => {
+            let hr = idx_queue_obj_event_u(seq, IDX_ME_MEDIA_SAMPLE, sv)
+            com_call_release_unlocked(sv)
+            hr
+        }
+        .Err(hr) => hr
+    }
+}
+
+priv fn idx_dispatch_u(is_stream: bool, s: u64, a: Win64Args) -> MfDUnlockedResult needs {
+    port_guest_mem.GuestMemSys, MfDHost, MfDStateLease
+} {
+    let this_va = a.rcx
+    let .Some(st) = MfDStateLease.take() else { return .StateUnavailable }
+    let info: Option<(u64, u64, u64)> = if is_stream {
+        match st.idx_streams.lookup(this_va) {
+            .Some(sr) => match st.idx_sources.get_view(sr.source_va) {
+                .Some(o) if sr.index < o.streams.len() => .Some((sr.source_va, sr.index, o.streams[sr.index].events_va))
+                _ => .None
+            }
+            .None => .None
+        }
+    } else {
+        match st.idx_sources.get_view(this_va) {
+            .Some(o) => .Some((this_va, 0u64, o.events_va))
+            .None => .None
+        }
+    }
+    MfDStateLease.put(move st)
+    let .Some((src_va, sidx, eq_va)) = info else {
+        return .Handled(if s == 1u64 || s == 2u64 { 0u64 } else { hr_rax(E_INVALIDARG) })
+    }
+    if s == 0u64 { // QI
+        if a.r8 == 0u64 || a.rdx == 0u64 { return .Handled(hr_rax(E_POINTER)) }
+        let _ = guest_wr_u64(a.r8, 0u64)
+        let .Ok(iid) = read_guest_guid(a.rdx) else { return .Handled(hr_rax(E_POINTER)) }
+        let own = if is_stream { IID_IMFMEDIA_STREAM } else { IID_IMFMEDIA_SOURCE }
+        if iid != IID_IUNKNOWN && iid != IID_IMFMEDIA_EVENT_GENERATOR && iid != own {
+            return .Handled(hr_rax(E_NOINTERFACE))
+        }
+        let .Some(st2) = MfDStateLease.take() else { return .StateUnavailable }
+        if st2.idx_sources.remove(src_va) is .Some(o) {
+            if o.refs < std.u32.MAX { o.refs += 1u32 }
+            st2.idx_sources.insert(src_va, move o)
+        }
+        MfDStateLease.put(move st2)
+        let _ = guest_wr_u64(a.r8, this_va)
+        return .Handled(hr_rax(S_OK))
+    }
+    if s == 1u64 { // AddRef
+        let .Some(st2) = MfDStateLease.take() else { return .StateUnavailable }
+        let r: u32 = match st2.idx_sources.remove(src_va) {
+            .Some(o) => { if o.refs < std.u32.MAX { o.refs += 1u32 }; let nr = o.refs; st2.idx_sources.insert(src_va, move o); nr }
+            .None => 0u32
+        }
+        MfDStateLease.put(move st2)
+        return .Handled(r.to_u64())
+    }
+    if s == 2u64 { return idx_release_u(src_va) }
+    if s == 3u64 { return .Handled(hr_rax(mfd_com_call_u(eq_va, 3u64, [a.rdx, a.r8]))) }
+    if s == 4u64 { return .Handled(hr_rax(mfd_com_call_u(eq_va, 4u64, [a.rdx, a.r8]))) }
+    if s == 5u64 { return .Handled(hr_rax(mfd_com_call_u(eq_va, 5u64, [a.rdx, a.r8]))) }
+    if s == 6u64 { return .Handled(hr_rax(mfd_com_call_u(eq_va, 7u64, [a.rdx, a.r8, a.r9, a.arg(4u64)]))) }
+    if !is_stream {
+        return match s {
+            7u64 => { // GetCharacteristics
+                if a.rdx == 0u64 { return .Handled(hr_rax(E_POINTER)) }
+                let .Some(st2) = MfDStateLease.take() else { return .StateUnavailable }
+                let hr = match st2.idx_sources.get_view(src_va) {
+                    .Some(o) if o.phase == 3u8 => IDX_HR_SHUTDOWN
+                    .Some(_) => { let _ = guest_wr_u32(a.rdx, 0x86u32); S_OK }
+                    .None => E_INVALIDARG
+                }
+                MfDStateLease.put(move st2)
+                .Handled(hr_rax(hr))
+            }
+            8u64 => { // CreatePresentationDescriptor
+                if a.rdx == 0u64 { return .Handled(hr_rax(E_POINTER)) }
+                let _ = guest_wr_u64(a.rdx, 0u64)
+                let .Some(st2) = MfDStateLease.take() else { return .StateUnavailable }
+                let pd: Result<u64, i32> = match st2.idx_sources.get_view(src_va) {
+                    .Some(o) if o.phase == 3u8 => .Err(IDX_HR_SHUTDOWN)
+                    .Some(o) => .Ok(o.pd_va)
+                    .None => .Err(E_INVALIDARG)
+                }
+                MfDStateLease.put(move st2)
+                let hr = match pd { .Ok(pv) => mfd_com_call_u(pv, 37u64, [a.rdx]), .Err(e) => e }
+                .Handled(hr_rax(hr))
+            }
+            9u64 => .Handled(hr_rax(idx_start_u(src_va, a.rdx, a.r8, a.r9)))
+            10u64 => .Handled(hr_rax(idx_change_phase_u(src_va, 0u8, IDX_ME_STREAM_STOPPED, IDX_ME_SOURCE_STOPPED)))
+            11u64 => .Handled(hr_rax(idx_change_phase_u(src_va, 2u8, IDX_ME_STREAM_PAUSED, IDX_ME_SOURCE_PAUSED)))
+            12u64 => { // Shutdown
+                let .Some(st2) = MfDStateLease.take() else { return .StateUnavailable }
+                let .Some(o) = st2.idx_sources.remove(src_va) else { MfDStateLease.put(move st2); return .Handled(hr_rax(E_INVALIDARG)) }
+                if o.phase == 3u8 { st2.idx_sources.insert(src_va, move o); MfDStateLease.put(move st2); return .Handled(hr_rax(IDX_HR_SHUTDOWN)) }
+                o.phase = 3u8
+                let eqs: Vec<u64> = [o.events_va]
+                for i in 0u64..o.streams.len() { eqs.push(o.streams[i].events_va) }
+                let bs = o.bs_va
+                st2.idx_sources.insert(src_va, move o)
+                MfDStateLease.put(move st2)
+                let empty: [u64; 0] = []
+                for i in 0u64..eqs.len() { let _ = mfd_com_call_u(eqs[i], 9u64, empty) }
+                let _ = mfd_com_call_u(bs, 17u64, empty)
+                .Handled(hr_rax(S_OK))
+            }
+            _ => .Handled(hr_rax(E_NOTIMPL))
+        }
+    }
+    match s {
+        7u64 => { // GetMediaSource
+            if a.rdx == 0u64 { return .Handled(hr_rax(E_POINTER)) }
+            let _ = guest_wr_u64(a.rdx, 0u64)
+            let .Some(st2) = MfDStateLease.take() else { return .StateUnavailable }
+            let hr = match st2.idx_sources.remove(src_va) {
+                .Some(o) if o.phase == 3u8 => { st2.idx_sources.insert(src_va, move o); IDX_HR_SHUTDOWN }
+                .Some(o) => { if o.refs < std.u32.MAX { o.refs += 1u32 }; st2.idx_sources.insert(src_va, move o); let _ = guest_wr_u64(a.rdx, src_va); S_OK }
+                .None => E_INVALIDARG
+            }
+            MfDStateLease.put(move st2)
+            .Handled(hr_rax(hr))
+        }
+        8u64 => { // GetStreamDescriptor
+            if a.rdx == 0u64 { return .Handled(hr_rax(E_POINTER)) }
+            let _ = guest_wr_u64(a.rdx, 0u64)
+            let .Some(st2) = MfDStateLease.take() else { return .StateUnavailable }
+            let sd_res: Result<u64, i32> = match st2.idx_sources.get_view(src_va) {
+                .Some(o) if o.phase == 3u8 => .Err(IDX_HR_SHUTDOWN)
+                .Some(o) if sidx < o.streams.len() => .Ok(o.streams[sidx].sd_va)
+                _ => .Err(E_INVALIDARG)
+            }
+            MfDStateLease.put(move st2)
+            let hr = match sd_res {
+                .Ok(sd) => { let _ = mfd_com_retain_u(sd); let _ = guest_wr_u64(a.rdx, sd); S_OK }
+                .Err(e) => e
+            }
+            .Handled(hr_rax(hr))
+        }
+        9u64 => .Handled(hr_rax(idx_request_sample_u(src_va, sidx, a.rdx)))
+        _ => .Handled(hr_rax(E_NOTIMPL))
+    }
+}
+
+priv fn open_indexed_stream_u(
+    stream_va: u64, length: u64, buf_va: u64, buf_len: u64, out_va: u64
+) -> MfDUnlockedResult needs { port_guest_mem.GuestMemSys, MfDHost, MfDStateLease } {
+    if out_va == 0u64 { return .Handled(hr_rax(E_POINTER)) }
+    let _ = guest_wr_u64(out_va, 0u64)
+    if stream_va == 0u64 || buf_va == 0u64 || buf_len < 8u64 { return .Handled(hr_rax(E_INVALIDARG)) }
+    let raw = guest_read_bytes_raw(buf_va, buf_len)
+    let b = raw.view_of()
+    let off: u64 = 0u64
+    let mlen = std.bytes.load_u32_le(b, off).to_u64()
+    off += 4u64
+    if mlen > b.len() - off { return .Handled(hr_rax(E_INVALIDARG)) }
+    let mime = (try std.text.from_utf8_slice(b[off..(off + mlen)])).ok() ?? ""
+    off += mlen
+    if b.len() - off < 4u64 { return .Handled(hr_rax(E_INVALIDARG)) }
+    let tc = std.bytes.load_u32_le(b, off).to_u64()
+    off += 4u64
+    if tc == 0u64 || tc > 64u64 { return .Handled(hr_rax(IDX_HR_INVALID_FILE_FMT)) }
+    if !mfd_com_retain_u(stream_va) { return .Handled(hr_rax(E_POINTER)) }
+    let is_wav = ascii_eq_ci(mime, "audio/wav") || ascii_eq_ci(mime, "audio/x-wav")
+    let streams: Vec<IdxStream> = []
+    let sd_vas: Vec<u64> = []
+    let max_dur: i64 = 0i64
+    let sc = mfd_alloc_u(32u64)
+    if sc == 0u64 { com_call_release_unlocked(stream_va); return .Handled(hr_rax(E_OUTOFMEMORY)) }
+    for _ in 0u64..tc {
+        if b.len() - off < 16u64 { break }
+        let tid = std.bytes.load_u32_le(b, off)
+        let mt_va = std.bytes.load_u64_le(b, off + 4u64)
+        let scnt = std.bytes.load_u32_le(b, off + 12u64).to_u64()
+        off += 16u64
+        if mt_va == 0u64 || scnt > (b.len() - off) / 40u64 {
+            mfd_free_u(sc)
+            for k in 0u64..streams.len() { com_call_release_unlocked(streams[k].events_va); com_call_release_unlocked(streams[k].sd_va) }
+            com_call_release_unlocked(stream_va)
+            return .Handled(hr_rax(IDX_HR_INVALID_FILE_FMT))
+        }
+        let samples: Vec<IdxSample> = Vec.with_capacity(scnt)
+        let tdur: i64 = 0i64
+        for _ in 0u64..scnt {
+            let so = std.bytes.load_u64_le(b, off)
+            let ss = std.bytes.load_u32_le(b, off + 8u64)
+            let cl = b[off + 12u64] != 0u8
+            let pts = std.bytes.load_u64_le(b, off + 16u64).cast_signed()
+            let dts = std.bytes.load_u64_le(b, off + 24u64).cast_signed()
+            let dur = std.bytes.load_u64_le(b, off + 32u64).cast_signed()
+            off += 40u64
+            if so > length || ss.to_u64() > length - so {
+                mfd_free_u(sc)
+                for k in 0u64..streams.len() { com_call_release_unlocked(streams[k].events_va); com_call_release_unlocked(streams[k].sd_va) }
+                com_call_release_unlocked(stream_va)
+                return .Handled(hr_rax(IDX_HR_INVALID_FILE_FMT))
+            }
+            let sdur = if dur < 0i64 { 0i64 } else { dur }
+            let end_ts = if pts > 0i64 && sdur > std.i64.MAX - pts { std.i64.MAX } else { pts + sdur }
+            if end_ts > tdur { tdur = end_ts }
+            samples.push(IdxSample { offset: so, size: ss, clean: cl, pts, dts, duration: sdur })
+        }
+        if tdur > max_dur { max_dur = tdur }
+        let pcm_sr: u64 = 0u64
+        let pcm_ba: u64 = 0u64
+        if is_wav {
+            guest_write_guid_raw(sc, IDX_GUID_MT_SR)
+            if mfd_com_call_u(mt_va, 7u64, [sc, sc + 16u64]) >= 0i32 { pcm_sr = (guest_rd_u32(sc + 16u64) ?? 0u32).to_u64() }
+            guest_write_guid_raw(sc, IDX_GUID_MT_BA)
+            if mfd_com_call_u(mt_va, 7u64, [sc, sc + 16u64]) >= 0i32 { pcm_ba = (guest_rd_u32(sc + 16u64) ?? 0u32).to_u64() }
+        }
+        let _ = guest_wr_u64(sc, mt_va)
+        let sd = match MfDHost.mf_create_stream_descriptor(tid, sc, 1u32) {
+            .Ok(p) => p
+            .Err(hr) => {
+                mfd_free_u(sc)
+                for k in 0u64..streams.len() { com_call_release_unlocked(streams[k].events_va); com_call_release_unlocked(streams[k].sd_va) }
+                com_call_release_unlocked(stream_va)
+                return .Handled(hr_rax(hr))
+            }
+        }
+        if mfd_com_out_ptr_u(sd, 34u64) is .Ok(mth) {
+            let _ = mfd_com_call_u(mth, 6u64, [mt_va])
+            com_call_release_unlocked(mth)
+        }
+        let eq = match MfDHost.mf_create_event_queue() {
+            .Ok(p) => p
+            .Err(hr) => {
+                com_call_release_unlocked(sd)
+                mfd_free_u(sc)
+                for k in 0u64..streams.len() { com_call_release_unlocked(streams[k].events_va); com_call_release_unlocked(streams[k].sd_va) }
+                com_call_release_unlocked(stream_va)
+                return .Handled(hr_rax(hr))
+            }
+        }
+        sd_vas.push(sd)
+        streams.push(IdxStream {
+            id: tid, face_va: 0u64, events_va: eq, sd_va: sd, samples: move samples
+            duration: tdur, pcm_sr, pcm_ba, cursor: 0u64, sub_offset: 0u64, sub_pts: 0i64
+            selected: false, announced: false, discontinuity: false, eos: false
+        })
+    }
+    let arr = mfd_alloc_u(sd_vas.len() * 8u64)
+    for i in 0u64..sd_vas.len() { let _ = guest_wr_u64(arr + i * 8u64, sd_vas[i]) }
+    let pd = match MfDHost.mf_create_presentation_descriptor(arr, sd_vas.len().to_u32()) {
+        .Ok(p) => p
+        .Err(hr) => {
+            mfd_free_u(arr); mfd_free_u(sc)
+            for k in 0u64..streams.len() { com_call_release_unlocked(streams[k].events_va); com_call_release_unlocked(streams[k].sd_va) }
+            com_call_release_unlocked(stream_va)
+            return .Handled(hr_rax(hr))
+        }
+    }
+    mfd_free_u(arr)
+    for i in 0u64..sd_vas.len() { let _ = mfd_com_call_u(pd, 35u64, [i]) }
+    guest_write_guid_raw(sc, IDX_GUID_DURATION)
+    let _ = mfd_com_call_u(pd, 22u64, [sc, max_dur.cast_unsigned()])
+    guest_write_guid_raw(sc, IDX_GUID_FILE_SIZE)
+    let _ = mfd_com_call_u(pd, 22u64, [sc, length])
+    if !mime.is_empty() {
+        if MfDStateLease.take() is .Some(stm) {
+            let mw = alloc_priv_wide_str(mut stm, mime)
+            MfDStateLease.put(move stm)
+            if mw is .Ok(mw_va) {
+                guest_write_guid_raw(sc, IDX_GUID_MIME_TYPE)
+                let _ = mfd_com_call_u(pd, 25u64, [sc, mw_va])
+                mfd_free_u(mw_va)
+            }
+        }
+    }
+    mfd_free_u(sc)
+    let src_eq = match MfDHost.mf_create_event_queue() {
+        .Ok(p) => p
+        .Err(hr) => {
+            com_call_release_unlocked(pd)
+            for k in 0u64..streams.len() { com_call_release_unlocked(streams[k].events_va); com_call_release_unlocked(streams[k].sd_va) }
+            com_call_release_unlocked(stream_va)
+            return .Handled(hr_rax(hr))
+        }
+    }
+    let .Some(st) = MfDStateLease.take() else {
+        com_call_release_unlocked(src_eq); com_call_release_unlocked(pd)
+        for k in 0u64..streams.len() { com_call_release_unlocked(streams[k].events_va); com_call_release_unlocked(streams[k].sd_va) }
+        com_call_release_unlocked(stream_va)
+        return .StateUnavailable
+    }
+    if !ensure_vtables(mut st) {
+        MfDStateLease.put(move st)
+        com_call_release_unlocked(src_eq); com_call_release_unlocked(pd)
+        for k in 0u64..streams.len() { com_call_release_unlocked(streams[k].events_va); com_call_release_unlocked(streams[k].sd_va) }
+        com_call_release_unlocked(stream_va)
+        return .Handled(hr_rax(E_OUTOFMEMORY))
+    }
+    let src_va = alloc_com_header(mut st, [st.vtables.idx_source])
+    for i in 0u64..streams.len() {
+        let fva = alloc_com_header(mut st, [st.vtables.idx_stream])
+        streams[i].face_va = fva
+        st.idx_streams.insert(fva, IdxStreamRef { source_va: src_va, index: i })
+    }
+    st.idx_sources.insert(src_va, IdxSourceObj {
+        refs: 1u32, phase: 0u8, reading: false, bs_va: stream_va, pd_va: pd, events_va: src_eq
+        duration: max_dur, streams: move streams
+    })
+    let _ = guest_wr_u64(out_va, src_va)
+    MfDStateLease.put(move st)
+    .Handled(hr_rax(S_OK))
+}

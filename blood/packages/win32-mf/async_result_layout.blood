@@ -75,3 +75,30 @@ priv fn sync_async_result_status(va: u64, status: i32) needs { port_guest_mem.Gu
         let _ = guest_wr_u32(va + MFASYNCRESULT_OFF_STATUS, status.cast_unsigned())
     }
 }
+
+/// Inspect an `IMFAttributes` `.Unknown` entry without mutating refcounts.
+/// Returns `.Some((punk, is_own_mf_handle))` when the attribute holds a non-null `IUnknown*`.
+pub fn attr_peek_unknown(
+    state: MfState,
+    this_va: u64,
+    key_va: u64,
+) -> Option<(u64, bool)> needs { port_guest_mem.GuestMemSys } {
+    if this_va == 0u64 || key_va == 0u64 { return .None }
+    let slot = resolve_attr_slot(state, this_va)?
+    let key = guest_read_guid(key_va)?
+    let val = attr_get_dup(state, slot.attr_idx, key)?
+    let .Unknown(punk) = val else { return .None }
+    if punk == 0u64 { return .None }
+    .Some((punk, resolve_slot(state, punk).is_some()))
+}
+
+/// Return `true` iff `obj_va` is a live `win32_mf`-owned COM object.
+pub fn is_own_com_va(state: MfState, obj_va: u64) -> bool {
+    obj_va != 0u64 && resolve_slot(state, obj_va).is_some()
+}
+
+/// If `obj_va` is a live `win32_mf`-owned COM object, increment its refcount and return `true`.
+pub fn com_try_add_ref_own(mut state: MfState, obj_va: u64) -> bool {
+    if obj_va == 0u64 || resolve_slot(state, obj_va).is_none() { return false }
+    com_add_ref(mut state, obj_va) > 0u32
+}

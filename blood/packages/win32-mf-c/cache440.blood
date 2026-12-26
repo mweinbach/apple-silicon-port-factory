@@ -657,6 +657,10 @@ priv fn cache_dispatch_clamped_pending(
             st_watch: move st_w
         })
         let phr = MfCHost.mf_put_work_item(MFASYNC_CALLBACK_QUEUE_MULTITHREADED, jhdr, 0u64)
+        let keep_for_worker = phr >= 0i32 && match state.cache_jobs.get_view(jhdr) {
+            .Some(jv) => jv.refs <= 2u32
+            .None => false
+        }
         let _ = cache_work_release_va(mut state, jhdr)
         if phr < 0i32 {
             cache_rollback_pending_cursor(mut state, pr.seg_va, pr.seg_id, rev, pr.start)
@@ -671,7 +675,9 @@ priv fn cache_dispatch_clamped_pending(
                 let _ = cache_dispatch_completion(mut state, cb_c, st_c, phr, move comp)
             }
         }
-        let _ = cache_work_release_va(mut state, jhdr)
+        if !keep_for_worker {
+            let _ = cache_work_release_va(mut state, jhdr)
+        }
     }
 }
 
@@ -703,7 +709,8 @@ priv fn cache_enqueue_job(
         st_watch: move st_watch
     })
     let hr = MfCHost.mf_put_work_item(MFASYNC_CALLBACK_QUEUE_MULTITHREADED, jhdr, 0u64)
-    let _ = cache_work_release_va(mut state, jhdr)
+    let drop_j = hr < 0i32 || (if state.cache_jobs.get_view(jhdr) is .Some(jv) { jv.refs > 1u32 } else { false })
+    if drop_j { let _ = cache_work_release_va(mut state, jhdr) }
     hr
 }
 

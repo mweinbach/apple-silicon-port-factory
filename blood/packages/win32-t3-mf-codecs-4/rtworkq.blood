@@ -353,6 +353,7 @@ pub fn rtwq_startup_ex(mut state: MfCodecs4State, enable_mf_sockets: bool) -> i3
     }
     state.rtwq.generation = wrap_add64(state.rtwq.generation, 1u64)
     state.rtwq.private_workqueues = MfCodecs4Host.rtwq_read_queue_assignment()
+    MfCodecs4Host.rtwq_refresh_platform_record(state.rtwq.generation, next, state.rtwq.mf_sockets)
     let listeners: Vec<u64> = []
     for i in 0u64..state.rtwq.platform_events.len() { listeners.push(state.rtwq.platform_events[i]) }
     for i in 0u64..listeners.len() {
@@ -806,12 +807,21 @@ priv fn rtwq_get_work_queue_mmcss_class(state: MfCodecs4State, q: u32, buf_va: u
     S_OK
 }
 
+priv fn rtwq_queue_exists_live(state: MfCodecs4State, q: u32) -> bool needs { MfCodecs4Host } {
+    if rtwq_validate_queue_exists(state, q) { return true }
+    if MfCodecs4Host.rtwq_lock_work_queue(q) >= 0i32 {
+        let _ = MfCodecs4Host.rtwq_unlock_work_queue(q)
+        return true
+    }
+    false
+}
+
 priv fn rtwq_get_work_queue_mmcss_task_id(state: MfCodecs4State, q: u32, out_va: u64) -> i32 needs {
     port_guest_mem.GuestMemSys, MfCodecs4Host
 } {
     if out_va == 0u64 || !writable(out_va, 4u64) { return E_POINTER }
     if !rtwq_is_platform_active(state) { return MF_E_SHUTDOWN }
-    if !rtwq_validate_queue_exists(state, q) { return MF_E_INVALID_WORKQUEUE }
+    if !rtwq_queue_exists_live(state, q) { return MF_E_INVALID_WORKQUEUE }
     let tid = if rtwq_resolve_mmcss(state, q) is .Some(m) { m.task_id } else { 0u32 }
     guest_wr_u32(out_va, tid)
     S_OK
@@ -822,7 +832,7 @@ priv fn rtwq_get_work_queue_mmcss_priority(state: MfCodecs4State, q: u32, out_va
 } {
     if out_va == 0u64 || !writable(out_va, 4u64) { return E_POINTER }
     if !rtwq_is_platform_active(state) { return MF_E_SHUTDOWN }
-    if !rtwq_validate_queue_exists(state, q) { return MF_E_INVALID_WORKQUEUE }
+    if !rtwq_queue_exists_live(state, q) { return MF_E_INVALID_WORKQUEUE }
     let pr = if rtwq_resolve_mmcss(state, q) is .Some(m) { m.priority } else { 0i32 }
     guest_wr_u32(out_va, pr.cast_unsigned())
     S_OK

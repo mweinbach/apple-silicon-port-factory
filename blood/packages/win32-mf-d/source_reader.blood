@@ -1,0 +1,605 @@
+// SPDX-License-Identifier: LGPL-2.1-or-later
+// Derived from crates/win32-rt/src/misc/mf/source_reader.rs (Wine 11.23
+// dlls/mfreadwrite/reader.c, LGPL-2.1-or-later).
+// See THIRD_PARTY_NOTICES.md and LICENSE-LGPL-2.1.
+
+/// Synchronous `IMFSourceReader` (13 slots) for `MFCreateSourceReaderFromURL`,
+/// `MFCreateSourceReaderFromByteStream`, and `MFCreateSourceReaderFromMediaSource`,
+/// routed via internal peer VAs `0xFFFF_4000_36F0_{0020,0030,0040}` and executed
+/// strictly under `MfDStateLease` (`try_dispatch_unlocked`).
+namespace win32_mf_d
+
+priv const IID_IMFSOURCE_READER_LOC: Guid = Guid {
+    d1: 0x70AE_66F2u32, d2: 0xC809u16, d3: 0x4E4Fu16
+    d4: [0x89u8, 0x15u8, 0xBDu8, 0xCBu8, 0x40u8, 0x6Bu8, 0x79u8, 0x93u8]
+}
+priv const SR_GUID_MAJOR_TYPE: Guid = Guid { d1: 0x48EB_A18Eu32, d2: 0xF8C9u16, d3: 0x4687u16, d4: [0xBFu8, 0x11u8, 0x0Au8, 0x74u8, 0xC9u8, 0xF9u8, 0x6Au8, 0x8Fu8] }
+priv const SR_GUID_AUDIO: Guid = Guid { d1: 0x7364_7561u32, d2: 0x0000u16, d3: 0x0010u16, d4: [0x80u8, 0x00u8, 0x00u8, 0xAAu8, 0x00u8, 0x38u8, 0x9Bu8, 0x71u8] }
+priv const SR_GUID_VIDEO: Guid = Guid { d1: 0x7364_6976u32, d2: 0x0000u16, d3: 0x0010u16, d4: [0x80u8, 0x00u8, 0x00u8, 0xAAu8, 0x00u8, 0x38u8, 0x9Bu8, 0x71u8] }
+priv const SR_GUID_DISCONNECT: Guid = Guid { d1: 0x56B6_7165u32, d2: 0x219Eu16, d3: 0x456Du16, d4: [0xA2u8, 0x2Eu8, 0x2Du8, 0x30u8, 0x04u8, 0xC7u8, 0xFEu8, 0x56u8] }
+
+priv const SR_IDX_ALL: u32 = 0xFFFF_FFFEu32
+priv const SR_IDX_FIRST_AUDIO: u32 = 0xFFFF_FFFDu32
+priv const SR_IDX_FIRST_VIDEO: u32 = 0xFFFF_FFFCu32
+priv const SR_IDX_MEDIASOURCE: u32 = 0xFFFF_FFFFu32
+priv const SR_FLAG_EOS: u32 = 2u32
+
+@derive(Copy)
+priv struct ReaderStream {
+    id: u32
+    selected: bool
+    is_audio: bool
+    is_video: bool
+    eos: bool
+    sd_va: u64
+    stream_va: u64
+    cur_mt_va: u64
+}
+
+priv struct ReaderObj {
+    refs: u32
+    started: bool
+    shutdown_source: bool
+    source_va: u64
+    pd_va: u64
+    streams: Vec<ReaderStream>
+}
+
+priv fn reader_resolve_index(streams: [ReaderStream], raw: u32) -> Option<u64> {
+    if raw == SR_IDX_FIRST_AUDIO {
+        for i in 0u64..streams.len() { if streams[i].is_audio { return .Some(i) } }
+        return .None
+    }
+    if raw == SR_IDX_FIRST_VIDEO {
+        for i in 0u64..streams.len() { if streams[i].is_video { return .Some(i) } }
+        return .None
+    }
+    if raw == SR_IDX_ALL {
+        for i in 0u64..streams.len() { if streams[i].selected && !streams[i].eos { return .Some(i) } }
+        for i in 0u64..streams.len() { if streams[i].selected { return .Some(i) } }
+        return .None
+    }
+    let idx = raw.to_u64()
+    if idx < streams.len() { .Some(idx) } else { .None }
+}
+
+priv fn reader_event_unk_u(ev_va: u64) -> Option<u64> needs {
+    port_guest_mem.GuestMemSys, MfDHost, MfDStateLease
+} {
+    let sc = mfd_alloc_u(24u64)
+    if sc == 0u64 { return .None }
+    let hr = mfd_com_call_u(ev_va, 36u64, [sc]) // GetValue
+    let vt = guest_rd_u16(sc) ?? 0u16
+    let unk = guest_rd_u64(sc + 8u64) ?? 0u64
+    mfd_free_u(sc)
+    if hr >= 0i32 && vt == 13u16 && unk != 0u64 { .Some(unk) } else { .None }
+}
+
+priv fn reader_drain_source_events_u(base: u64, src_va: u64, wait_started: bool) -> i32 needs {
+    port_guest_mem.GuestMemSys, MfDHost, MfDStateLease
+} {
+    let sc = mfd_alloc_u(24u64)
+    if sc == 0u64 { return E_OUTOFMEMORY }
+    let saw_started = !wait_started
+    let misses: u32 = 0u32
+    while misses < 64u32 {
+        let _ = guest_wr_u64(sc, 0u64)
+        let hr = mfd_com_call_u(src_va, 3u64, [1u64, sc]) // GetEvent(NO_WAIT)
+        let ev = guest_rd_u64(sc) ?? 0u64
+        if hr == IDX_HR_NO_EVENTS || ev == 0u64 {
+            if saw_started { break }
+            misses += 1u32
+            continue
+        }
+        if hr < 0i32 { mfd_free_u(sc); return hr }
+        misses = 0u32
+        let _ = guest_wr_u32(sc + 8u64, 0u32)
+        let _ = mfd_com_call_u(ev, 33u64, [sc + 8u64]) // GetType
+        let met = guest_rd_u32(sc + 8u64) ?? 0u32
+        if met == IDX_ME_NEW_STREAM || met == IDX_ME_UPDATED_STREAM {
+            if reader_event_unk_u(ev) is .Some(unk) {
+                if mfd_com_qi_u(unk, IID_IMFMEDIA_STREAM) is .Ok(sv) {
+                    if mfd_com_out_ptr_u(sv, 8u64) is .Ok(sd) {
+                        let _ = guest_wr_u32(sc + 16u64, 0u32)
+                        if mfd_com_call_u(sd, 33u64, [sc + 16u64]) >= 0i32 {
+                            let sid = guest_rd_u32(sc + 16u64) ?? 0u32
+                            let old_sv: u64 = 0u64
+                            if MfDStateLease.take() is .Some(st) {
+                                if st.readers.remove(base) is .Some(r) {
+                                    for i in 0u64..r.streams.len() {
+                                        if r.streams[i].id == sid {
+                                            old_sv = r.streams[i].stream_va
+                                            r.streams[i].stream_va = sv
+                                            break
+                                        }
+                                    }
+                                    st.readers.insert(base, move r)
+                                }
+                                MfDStateLease.put(move st)
+                            }
+                            if old_sv != 0u64 { com_call_release_unlocked(old_sv) }
+                        } else { com_call_release_unlocked(sv) }
+                        com_call_release_unlocked(sd)
+                    } else { com_call_release_unlocked(sv) }
+                }
+                com_call_release_unlocked(unk)
+            }
+        } else if met == IDX_ME_SOURCE_STARTED || met == IDX_ME_SOURCE_SEEKED {
+            saw_started = true
+        }
+        com_call_release_unlocked(ev)
+    }
+    mfd_free_u(sc)
+    S_OK
+}
+
+priv fn reader_ensure_started_u(base: u64) -> i32 needs {
+    port_guest_mem.GuestMemSys, MfDHost, MfDStateLease
+} {
+    let .Some(st) = MfDStateLease.take() else { return E_UNEXPECTED }
+    let info: Result<(bool, u64, u64), i32> = match st.readers.get_view(base) {
+        .None => .Err(E_INVALIDARG)
+        .Some(r) => if r.started { .Ok((true, r.source_va, r.pd_va)) } else { .Ok((false, r.source_va, r.pd_va)) }
+    }
+    MfDStateLease.put(move st)
+    let (started, src_va, pd_va) = match info { .Ok(v) => v, .Err(hr) => return hr }
+    if started { return S_OK }
+    let sc = mfd_alloc_u(40u64)
+    if sc == 0u64 { return E_OUTOFMEMORY }
+    guest_write_guid_raw(sc, GUID_ZERO)
+    let hr = mfd_com_call_u(src_va, 9u64, [pd_va, sc, sc + 16u64]) // Start(pd, &GUID_ZERO, &VT_EMPTY)
+    mfd_free_u(sc)
+    if hr < 0i32 { return hr }
+    if MfDStateLease.take() is .Some(st2) {
+        if st2.readers.remove(base) is .Some(r) {
+            r.started = true
+            st2.readers.insert(base, move r)
+        }
+        MfDStateLease.put(move st2)
+    }
+    reader_drain_source_events_u(base, src_va, true)
+}
+
+priv fn reader_read_sample_u(
+    base: u64, raw_idx: u32, _ctrl: u32, p_actual: u64, p_flags: u64, p_ts: u64, pp_sample: u64
+) -> i32 needs { port_guest_mem.GuestMemSys, MfDHost, MfDStateLease } {
+    if p_actual != 0u64 { let _ = guest_wr_u32(p_actual, 0u32) }
+    if p_flags != 0u64 { let _ = guest_wr_u32(p_flags, 0u32) }
+    if p_ts != 0u64 { let _ = guest_wr_u64(p_ts, 0u64) }
+    if pp_sample != 0u64 { let _ = guest_wr_u64(pp_sample, 0u64) }
+    let shr = reader_ensure_started_u(base)
+    if shr < 0i32 { return shr }
+    let .Some(st) = MfDStateLease.take() else { return E_UNEXPECTED }
+    let picked: Result<(u64, bool, bool, u64, u64), i32> = match st.readers.get_view(base) {
+        .None => .Err(E_INVALIDARG)
+        .Some(r) => match reader_resolve_index(r.streams.view_of(), raw_idx) {
+            .None => .Err(IDX_HR_INVALID_STREAM)
+            .Some(idx) => .Ok((idx, r.streams[idx].selected, r.streams[idx].eos, r.streams[idx].stream_va, r.source_va))
+        }
+    }
+    MfDStateLease.put(move st)
+    let (idx, sel, eos, sv0, src_va) = match picked { .Ok(v) => v, .Err(hr) => return hr }
+    if p_actual != 0u64 { let _ = guest_wr_u32(p_actual, idx.to_u32()) }
+    if !sel { return IDX_HR_INVALID_REQ }
+    if eos {
+        if p_flags != 0u64 { let _ = guest_wr_u32(p_flags, SR_FLAG_EOS) }
+        return S_OK
+    }
+    let sv = sv0
+    if sv == 0u64 {
+        let _ = reader_drain_source_events_u(base, src_va, false)
+        if MfDStateLease.take() is .Some(st2) {
+            if st2.readers.get_view(base) is .Some(r) && idx < r.streams.len() { sv = r.streams[idx].stream_va }
+            MfDStateLease.put(move st2)
+        }
+    }
+    if sv == 0u64 { return E_UNEXPECTED }
+    let rhr = mfd_com_call_u(sv, 9u64, [0u64]) // RequestSample(NULL)
+    if rhr == IDX_HR_END_OF_STREAM {
+        if MfDStateLease.take() is .Some(st2) {
+            if st2.readers.remove(base) is .Some(r) { r.streams[idx].eos = true; st2.readers.insert(base, move r) }
+            MfDStateLease.put(move st2)
+        }
+        if p_flags != 0u64 { let _ = guest_wr_u32(p_flags, SR_FLAG_EOS) }
+        return S_OK
+    }
+    if rhr < 0i32 { return rhr }
+    let sc = mfd_alloc_u(24u64)
+    if sc == 0u64 { return E_OUTOFMEMORY }
+    let misses: u32 = 0u32
+    while misses < 256u32 {
+        let _ = guest_wr_u64(sc, 0u64)
+        let ehr = mfd_com_call_u(sv, 3u64, [1u64, sc]) // GetEvent(NO_WAIT)
+        let ev = guest_rd_u64(sc) ?? 0u64
+        if ehr == IDX_HR_NO_EVENTS || ev == 0u64 {
+            misses += 1u32
+            continue
+        }
+        if ehr < 0i32 { mfd_free_u(sc); return ehr }
+        let _ = guest_wr_u32(sc + 8u64, 0u32)
+        let _ = mfd_com_call_u(ev, 33u64, [sc + 8u64])
+        let met = guest_rd_u32(sc + 8u64) ?? 0u32
+        if met == IDX_ME_MEDIA_SAMPLE {
+            let unk_opt = reader_event_unk_u(ev)
+            com_call_release_unlocked(ev)
+            if unk_opt is .Some(unk) {
+                let _ = guest_wr_u64(sc + 16u64, 0u64)
+                let _ = mfd_com_call_u(unk, 35u64, [sc + 16u64]) // GetSampleTime
+                let ts = guest_rd_u64(sc + 16u64) ?? 0u64
+                if p_ts != 0u64 { let _ = guest_wr_u64(p_ts, ts) }
+                if pp_sample != 0u64 { let _ = guest_wr_u64(pp_sample, unk) } else { com_call_release_unlocked(unk) }
+            }
+            mfd_free_u(sc)
+            return S_OK
+        }
+        if met == IDX_ME_END_OF_STREAM {
+            com_call_release_unlocked(ev)
+            if MfDStateLease.take() is .Some(st2) {
+                if st2.readers.remove(base) is .Some(r) { r.streams[idx].eos = true; st2.readers.insert(base, move r) }
+                MfDStateLease.put(move st2)
+            }
+            if p_flags != 0u64 { let _ = guest_wr_u32(p_flags, SR_FLAG_EOS) }
+            mfd_free_u(sc)
+            return S_OK
+        }
+        com_call_release_unlocked(ev)
+    }
+    mfd_free_u(sc)
+    IDX_HR_NO_EVENTS
+}
+
+priv fn reader_release_u(base: u64) -> MfDUnlockedResult needs {
+    port_guest_mem.GuestMemSys, MfDHost, MfDStateLease
+} {
+    let .Some(st) = MfDStateLease.take() else { return .StateUnavailable }
+    let .Some(r) = st.readers.remove(base) else { MfDStateLease.put(move st); return .Handled(0u64) }
+    if r.refs > 1u32 {
+        r.refs -= 1u32
+        let nr = r.refs
+        st.readers.insert(base, move r)
+        MfDStateLease.put(move st)
+        return .Handled(nr.to_u64())
+    }
+    free_com_header(mut st, base)
+    let to_rel: Vec<u64> = []
+    for i in 0u64..r.streams.len() {
+        if r.streams[i].stream_va != 0u64 { to_rel.push(r.streams[i].stream_va) }
+        if r.streams[i].sd_va != 0u64 { to_rel.push(r.streams[i].sd_va) }
+        if r.streams[i].cur_mt_va != 0u64 { to_rel.push(r.streams[i].cur_mt_va) }
+    }
+    if r.pd_va != 0u64 { to_rel.push(r.pd_va) }
+    let src = r.source_va
+    let do_sh = r.shutdown_source
+    MfDStateLease.put(move st)
+    if do_sh && src != 0u64 {
+        let empty: [u64; 0] = []
+        let _ = mfd_com_call_u(src, 12u64, empty)
+    }
+    for i in 0u64..to_rel.len() { com_call_release_unlocked(to_rel[i]) }
+    if src != 0u64 { com_call_release_unlocked(src) }
+    .Handled(0u64)
+}
+
+priv fn reader_dispatch_u(s: u64, a: Win64Args) -> MfDUnlockedResult needs {
+    port_guest_mem.GuestMemSys, MfDHost, MfDStateLease
+} {
+    let base = a.rcx
+    match s {
+        0u64 => {
+            if a.r8 == 0u64 || a.rdx == 0u64 { return .Handled(hr_rax(E_POINTER)) }
+            let _ = guest_wr_u64(a.r8, 0u64)
+            let .Ok(iid) = read_guest_guid(a.rdx) else { return .Handled(hr_rax(E_POINTER)) }
+            if iid != IID_IUNKNOWN && iid != IID_IMFSOURCE_READER_LOC { return .Handled(hr_rax(E_NOINTERFACE)) }
+            let .Some(st) = MfDStateLease.take() else { return .StateUnavailable }
+            let hr = match st.readers.remove(base) {
+                .Some(r) => { if r.refs < std.u32.MAX { r.refs += 1u32 }; st.readers.insert(base, move r); let _ = guest_wr_u64(a.r8, base); S_OK }
+                .None => E_INVALIDARG
+            }
+            MfDStateLease.put(move st)
+            .Handled(hr_rax(hr))
+        }
+        1u64 => {
+            let .Some(st) = MfDStateLease.take() else { return .StateUnavailable }
+            let n: u32 = match st.readers.remove(base) {
+                .Some(r) => { if r.refs < std.u32.MAX { r.refs += 1u32 }; let nr = r.refs; st.readers.insert(base, move r); nr }
+                .None => 0u32
+            }
+            MfDStateLease.put(move st)
+            .Handled(n.to_u64())
+        }
+        2u64 => reader_release_u(base)
+        3u64 => { // GetStreamSelection
+            if a.r8 == 0u64 { return .Handled(hr_rax(E_POINTER)) }
+            let .Some(st) = MfDStateLease.take() else { return .StateUnavailable }
+            let hr = match st.readers.get_view(base) {
+                .None => E_INVALIDARG
+                .Some(r) => match reader_resolve_index(r.streams.view_of(), a.u32(1u64)) {
+                    .Some(i) => { let _ = guest_wr_u32(a.r8, if r.streams[i].selected { 1u32 } else { 0u32 }); S_OK }
+                    .None => IDX_HR_INVALID_STREAM
+                }
+            }
+            MfDStateLease.put(move st)
+            .Handled(hr_rax(hr))
+        }
+        4u64 => { // SetStreamSelection
+            let raw = a.u32(1u64)
+            let on = a.u32(2u64) != 0u32
+            let .Some(st) = MfDStateLease.take() else { return .StateUnavailable }
+            let upd: Result<(u64, Vec<u64>), i32> = match st.readers.remove(base) {
+                .None => .Err(E_INVALIDARG)
+                .Some(r) => if raw == SR_IDX_ALL {
+                    let idxs: Vec<u64> = []
+                    for i in 0u64..r.streams.len() { r.streams[i].selected = on; idxs.push(i) }
+                    let pd = r.pd_va
+                    st.readers.insert(base, move r)
+                    .Ok((pd, move idxs))
+                } else {
+                    match reader_resolve_index(r.streams.view_of(), raw) {
+                        .Some(i) => { r.streams[i].selected = on; let pd = r.pd_va; st.readers.insert(base, move r); .Ok((pd, [i])) }
+                        .None => { st.readers.insert(base, move r); .Err(IDX_HR_INVALID_STREAM) }
+                    }
+                }
+            }
+            MfDStateLease.put(move st)
+            let hr = match move upd {
+                .Err(e) => e
+                .Ok((pd, idxs)) => {
+                    for i in 0u64..idxs.len() {
+                        let _ = mfd_com_call_u(pd, if on { 35u64 } else { 36u64 }, [idxs[i]])
+                    }
+                    S_OK
+                }
+            }
+            .Handled(hr_rax(hr))
+        }
+        5u64 => { // GetNativeMediaType(idx, mt_idx, ppType)
+            if a.r9 == 0u64 { return .Handled(hr_rax(E_POINTER)) }
+            let _ = guest_wr_u64(a.r9, 0u64)
+            let .Some(st) = MfDStateLease.take() else { return .StateUnavailable }
+            let sd_res: Result<u64, i32> = match st.readers.get_view(base) {
+                .None => .Err(E_INVALIDARG)
+                .Some(r) => match reader_resolve_index(r.streams.view_of(), a.u32(1u64)) {
+                    .Some(i) => .Ok(r.streams[i].sd_va)
+                    .None => .Err(IDX_HR_INVALID_STREAM)
+                }
+            }
+            MfDStateLease.put(move st)
+            let hr = match sd_res {
+                .Err(e) => e
+                .Ok(sd) => match mfd_com_out_ptr_u(sd, 34u64) {
+                    .Err(e) => e
+                    .Ok(mth) => {
+                        let r = mfd_com_call_u(mth, 4u64, [a.u32(2u64).to_u64(), a.r9])
+                        com_call_release_unlocked(mth)
+                        r
+                    }
+                }
+            }
+            .Handled(hr_rax(hr))
+        }
+        6u64 => { // GetCurrentMediaType
+            if a.r8 == 0u64 { return .Handled(hr_rax(E_POINTER)) }
+            let _ = guest_wr_u64(a.r8, 0u64)
+            let .Some(st) = MfDStateLease.take() else { return .StateUnavailable }
+            let mt_res: Result<u64, i32> = match st.readers.get_view(base) {
+                .None => .Err(E_INVALIDARG)
+                .Some(r) => match reader_resolve_index(r.streams.view_of(), a.u32(1u64)) {
+                    .Some(i) => .Ok(r.streams[i].cur_mt_va)
+                    .None => .Err(IDX_HR_INVALID_STREAM)
+                }
+            }
+            MfDStateLease.put(move st)
+            let hr = match mt_res {
+                .Err(e) => e
+                .Ok(0u64) => E_UNEXPECTED
+                .Ok(mt) => match MfDHost.mf_create_media_type() {
+                    .Err(e) => e
+                    .Ok(cp) => {
+                        let _ = mfd_com_call_u(mt, 32u64, [cp])
+                        let _ = guest_wr_u64(a.r8, cp)
+                        S_OK
+                    }
+                }
+            }
+            .Handled(hr_rax(hr))
+        }
+        7u64 => { // SetCurrentMediaType(idx, reserved, pMediaType)
+            if a.r9 == 0u64 { return .Handled(hr_rax(E_POINTER)) }
+            let .Some(st) = MfDStateLease.take() else { return .StateUnavailable }
+            let idx_res: Result<u64, i32> = match st.readers.get_view(base) {
+                .None => .Err(E_INVALIDARG)
+                .Some(r) => match reader_resolve_index(r.streams.view_of(), a.u32(1u64)) {
+                    .Some(i) => .Ok(i)
+                    .None => .Err(IDX_HR_INVALID_STREAM)
+                }
+            }
+            MfDStateLease.put(move st)
+            let .Ok(i) = idx_res else { return .Handled(hr_rax(match idx_res { .Err(e) => e, .Ok(_) => E_FAIL })) }
+            let _ = mfd_com_retain_u(a.r9)
+            let old: u64 = 0u64
+            if MfDStateLease.take() is .Some(st2) {
+                if st2.readers.remove(base) is .Some(r) {
+                    old = r.streams[i].cur_mt_va
+                    r.streams[i].cur_mt_va = a.r9
+                    st2.readers.insert(base, move r)
+                }
+                MfDStateLease.put(move st2)
+            }
+            if old != 0u64 { com_call_release_unlocked(old) }
+            .Handled(hr_rax(S_OK))
+        }
+        8u64 => { // SetCurrentPosition(guidTimeFormat, varPosition)
+            if a.rdx == 0u64 || a.r8 == 0u64 { return .Handled(hr_rax(E_POINTER)) }
+            let .Some(st) = MfDStateLease.take() else { return .StateUnavailable }
+            let info: Result<(u64, u64), i32> = match st.readers.remove(base) {
+                .None => .Err(E_INVALIDARG)
+                .Some(r) => {
+                    for rs in mut r.streams { rs.eos = false }
+                    r.started = true
+                    let out = (r.source_va, r.pd_va)
+                    st.readers.insert(base, move r)
+                    .Ok(out)
+                }
+            }
+            MfDStateLease.put(move st)
+            let .Ok((src, pd)) = info else { return .Handled(hr_rax(E_INVALIDARG)) }
+            let hr = mfd_com_call_u(src, 9u64, [pd, a.rdx, a.r8])
+            if hr >= 0i32 { let _ = reader_drain_source_events_u(base, src, true) }
+            .Handled(hr_rax(hr))
+        }
+        9u64 => .Handled(hr_rax(reader_read_sample_u(base, a.u32(1u64), a.u32(2u64), a.r9, a.arg(4u64), a.arg(5u64), a.arg(6u64))))
+        10u64 => { // Flush
+            let .Some(st) = MfDStateLease.take() else { return .StateUnavailable }
+            let hr = match st.readers.remove(base) {
+                .None => E_INVALIDARG
+                .Some(r) => {
+                    for rs in mut r.streams { rs.eos = false }
+                    st.readers.insert(base, move r)
+                    S_OK
+                }
+            }
+            MfDStateLease.put(move st)
+            .Handled(hr_rax(hr))
+        }
+        11u64 => { // GetServiceForStream
+            if a.arg(4u64) == 0u64 { return .Handled(hr_rax(E_POINTER)) }
+            let _ = guest_wr_u64(a.arg(4u64), 0u64)
+            let .Some(st) = MfDStateLease.take() else { return .StateUnavailable }
+            let src = match st.readers.get_view(base) { .Some(r) => r.source_va, .None => 0u64 }
+            MfDStateLease.put(move st)
+            if src == 0u64 { return .Handled(hr_rax(E_INVALIDARG)) }
+            if a.rdx != 0u64 && read_guest_guid(a.rdx) == .Ok(GUID_ZERO) && a.u32(1u64) == SR_IDX_MEDIASOURCE {
+                return .Handled(hr_rax(mfd_com_call_u(src, 0u64, [a.r9, a.arg(4u64)])))
+            }
+            let hr = match mfd_com_qi_u(src, IID_IMFGET_SERVICE) {
+                .Ok(gs) => {
+                    let r = mfd_com_call_u(gs, 3u64, [a.r8, a.r9, a.arg(4u64)])
+                    com_call_release_unlocked(gs)
+                    r
+                }
+                .Err(e) => e
+            }
+            .Handled(hr_rax(hr))
+        }
+        12u64 => { // GetPresentationAttribute(idx, guidKey, pvar)
+            if a.r8 == 0u64 || a.r9 == 0u64 { return .Handled(hr_rax(E_POINTER)) }
+            let raw = a.u32(1u64)
+            let .Some(st) = MfDStateLease.take() else { return .StateUnavailable }
+            let target_res: Result<u64, i32> = match st.readers.get_view(base) {
+                .None => .Err(E_INVALIDARG)
+                .Some(r) => if raw == SR_IDX_MEDIASOURCE { .Ok(r.pd_va) } else {
+                    match reader_resolve_index(r.streams.view_of(), raw) {
+                        .Some(i) => .Ok(r.streams[i].sd_va)
+                        .None => .Err(IDX_HR_INVALID_STREAM)
+                    }
+                }
+            }
+            MfDStateLease.put(move st)
+            let hr = match target_res { .Ok(t) => mfd_com_call_u(t, 3u64, [a.r8, a.r9]), .Err(e) => e }
+            .Handled(hr_rax(hr))
+        }
+        _ => .Handled(hr_rax(E_NOTIMPL))
+    }
+}
+
+priv fn reader_from_source_inner_u(src_va: u64, attrs_va: u64, out_va: u64, owned_src: bool) -> MfDUnlockedResult needs {
+    port_guest_mem.GuestMemSys, MfDHost, MfDStateLease
+} {
+    if out_va == 0u64 {
+        if owned_src { com_call_release_unlocked(src_va) }
+        return .Handled(hr_rax(E_POINTER))
+    }
+    let _ = guest_wr_u64(out_va, 0u64)
+    if src_va == 0u64 { return .Handled(hr_rax(E_INVALIDARG)) }
+    if !owned_src { let _ = mfd_com_retain_u(src_va) }
+    let shutdown_source = true
+    let sc = mfd_alloc_u(32u64)
+    if sc == 0u64 { com_call_release_unlocked(src_va); return .Handled(hr_rax(E_OUTOFMEMORY)) }
+    if attrs_va != 0u64 {
+        guest_write_guid_raw(sc, SR_GUID_DISCONNECT)
+        if mfd_com_call_u(attrs_va, 7u64, [sc, sc + 16u64]) >= 0i32 {
+            shutdown_source = (guest_rd_u32(sc + 16u64) ?? 0u32) == 0u32
+        }
+    }
+    let pd = match mfd_com_out_ptr_u(src_va, 8u64) {
+        .Ok(p) => p
+        .Err(hr) => { mfd_free_u(sc); com_call_release_unlocked(src_va); return .Handled(hr_rax(hr)) }
+    }
+    let _ = guest_wr_u32(sc, 0u32)
+    let chr = mfd_com_call_u(pd, 33u64, [sc])
+    let cnt = (guest_rd_u32(sc) ?? 0u32).to_u64()
+    if chr < 0i32 { mfd_free_u(sc); com_call_release_unlocked(pd); com_call_release_unlocked(src_va); return .Handled(hr_rax(chr)) }
+    let streams: Vec<ReaderStream> = []
+    for i in 0u64..cnt {
+        let _ = guest_wr_u32(sc, 0u32)
+        let _ = guest_wr_u64(sc + 8u64, 0u64)
+        if mfd_com_call_u(pd, 34u64, [i, sc, sc + 8u64]) < 0i32 { continue }
+        let sel = (guest_rd_u32(sc) ?? 0u32) != 0u32
+        let sd = guest_rd_u64(sc + 8u64) ?? 0u64
+        if sd == 0u64 { continue }
+        let _ = guest_wr_u32(sc, 0u32)
+        let _ = mfd_com_call_u(sd, 33u64, [sc])
+        let sid = guest_rd_u32(sc) ?? 0u32
+        let cur_mt: u64 = 0u64
+        let is_audio = false
+        let is_video = false
+        if mfd_com_out_ptr_u(sd, 34u64) is .Ok(mth) {
+            cur_mt = match mfd_com_out_ptr_u(mth, 7u64) {
+                .Ok(m) => m
+                .Err(_) => {
+                    let _ = guest_wr_u64(sc, 0u64)
+                    if mfd_com_call_u(mth, 4u64, [0u64, sc]) >= 0i32 { guest_rd_u64(sc) ?? 0u64 } else { 0u64 }
+                }
+            }
+            if cur_mt != 0u64 {
+                guest_write_guid_raw(sc, SR_GUID_MAJOR_TYPE)
+                if mfd_com_call_u(cur_mt, 10u64, [sc, sc + 16u64]) >= 0i32 {
+                    let mg = guest_read_guid_raw(sc + 16u64)
+                    is_audio = mg == SR_GUID_AUDIO
+                    is_video = mg == SR_GUID_VIDEO
+                }
+            }
+            com_call_release_unlocked(mth)
+        }
+        streams.push(ReaderStream { id: sid, selected: sel, is_audio, is_video, eos: false, sd_va: sd, stream_va: 0u64, cur_mt_va: cur_mt })
+    }
+    mfd_free_u(sc)
+    let .Some(st) = MfDStateLease.take() else {
+        for i in 0u64..streams.len() { com_call_release_unlocked(streams[i].sd_va); if streams[i].cur_mt_va != 0u64 { com_call_release_unlocked(streams[i].cur_mt_va) } }
+        com_call_release_unlocked(pd); com_call_release_unlocked(src_va)
+        return .StateUnavailable
+    }
+    if !ensure_vtables(mut st) {
+        MfDStateLease.put(move st)
+        for i in 0u64..streams.len() { com_call_release_unlocked(streams[i].sd_va); if streams[i].cur_mt_va != 0u64 { com_call_release_unlocked(streams[i].cur_mt_va) } }
+        com_call_release_unlocked(pd); com_call_release_unlocked(src_va)
+        return .Handled(hr_rax(E_OUTOFMEMORY))
+    }
+    let base = alloc_com_header(mut st, [st.vtables.source_reader])
+    st.readers.insert(base, ReaderObj { refs: 1u32, started: false, shutdown_source, source_va: src_va, pd_va: pd, streams: move streams })
+    let _ = guest_wr_u64(out_va, base)
+    MfDStateLease.put(move st)
+    .Handled(hr_rax(S_OK))
+}
+
+priv fn mf_create_source_reader_from_url_u(url_va: u64, attrs_va: u64, out_va: u64) -> MfDUnlockedResult needs {
+    port_guest_mem.GuestMemSys, MfDHost, MfDStateLease
+} {
+    if out_va == 0u64 { return .Handled(hr_rax(E_POINTER)) }
+    let _ = guest_wr_u64(out_va, 0u64)
+    match sr_resolve_u(0u64, url_va, SR_RESOLVE_SOURCE) {
+        .Ok((_, src)) => reader_from_source_inner_u(src, attrs_va, out_va, true)
+        .Err(hr) => .Handled(hr_rax(hr))
+    }
+}
+
+priv fn mf_create_source_reader_from_bs_u(bs_va: u64, attrs_va: u64, out_va: u64) -> MfDUnlockedResult needs {
+    port_guest_mem.GuestMemSys, MfDHost, MfDStateLease
+} {
+    if out_va == 0u64 { return .Handled(hr_rax(E_POINTER)) }
+    let _ = guest_wr_u64(out_va, 0u64)
+    match sr_resolve_u(bs_va, 0u64, SR_RESOLVE_SOURCE) {
+        .Ok((_, src)) => reader_from_source_inner_u(src, attrs_va, out_va, true)
+        .Err(hr) => .Handled(hr_rax(hr))
+    }
+}

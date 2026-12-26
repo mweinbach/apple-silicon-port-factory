@@ -439,13 +439,40 @@ priv fn frame_create_sample_unlocked(
     .Ok(sample_va)
 }
 
+priv fn mgr_retain_u(mgr: DeviceManagerRef) -> bool needs { MfplatBStateLease } {
+    let .Some(st) = MfplatBStateLease.take() else { return false }
+    mgr_retain(mut st, mgr)
+    MfplatBStateLease.put(move st)
+    true
+}
+
+priv fn mgr_release_u(mgr: DeviceManagerRef) needs {
+    port_guest_mem.GuestMemSys, MfplatBHost, MfplatBStateLease
+} {
+    let drop_va: u64 = if MfplatBStateLease.take() is .Some(st) {
+        let cur = st.manager_refs.lookup(mgr.id) ?? 1u32
+        let dv = if cur > 1u32 {
+            st.manager_refs.insert(mgr.id, cur - 1u32)
+            0u64
+        } else {
+            let _ = st.manager_refs.remove(mgr.id)
+            mgr.va
+        }
+        MfplatBStateLease.put(move st)
+        dv
+    } else {
+        mgr.va
+    }
+    if drop_va != 0u64 { com_release_unlocked(drop_va) }
+}
+
 priv fn release_pool_resources_unlocked(move pool: Option<AllocPool>) needs {
     port_guest_mem.GuestMemSys, MfplatBHost, MfplatBStateLease
 } {
     let .Some(p) = pool else { return }
     for s in p.free { com_release_unlocked(s) }
     if p.attrs_va != 0u64 { com_release_unlocked(p.attrs_va) }
-    if p.manager is .Some(m) { com_release_unlocked(m.va) }
+    if p.manager is .Some(m) { mgr_release_u(m) }
 }
 
 priv fn release_format_resources_unlocked(move fmt: Option<AllocFormat>) needs {
@@ -474,7 +501,7 @@ priv fn alloc_release_unlocked(this: u64, offset: u64) -> Option<u32> needs {
         release_pool_resources_unlocked(move pool)
         release_format_resources_unlocked(move fmt)
         if cb != 0u64 { com_release_unlocked(cb) }
-        if mgr is .Some(m) { com_release_unlocked(m.va) }
+        if mgr is .Some(m) { mgr_release_u(m) }
         free_scratch_u(base)
         return .Some(0u32)
     }
@@ -506,18 +533,18 @@ priv fn alloc_initialize_unlocked(
     }
     MfplatBStateLease.put(move st)
     if staged_mgr is .Some(m) {
-        if com_add_ref_unlocked(m.va).is_err() { return .Some(E_POINTER) }
+        if !mgr_retain_u(m) { return .None }
     }
     let frame = match parse_frame_spec_unlocked(ty_va, attrs_va, extended, initial) {
         .Ok(f) => f
         .Err(hr) => {
-            if staged_mgr is .Some(m) { com_release_unlocked(m.va) }
+            if staged_mgr is .Some(m) { mgr_release_u(m) }
             return .Some(hr)
         }
     }
     let new_fmt: Option<AllocFormat> = if extended {
         let .Some(st2) = MfplatBStateLease.take() else {
-            if staged_mgr is .Some(m) { com_release_unlocked(m.va) }
+            if staged_mgr is .Some(m) { mgr_release_u(m) }
             return .None
         }
         let check: Result<Option<u64>, i32> = match st2.allocators.get_view(base) {
@@ -547,7 +574,7 @@ priv fn alloc_initialize_unlocked(
         MfplatBStateLease.put(move st2)
         match check {
             .Err(hr) => {
-                if staged_mgr is .Some(m) { com_release_unlocked(m.va) }
+                if staged_mgr is .Some(m) { mgr_release_u(m) }
                 return .Some(hr)
             }
             .Ok(.Some(keep_va)) => match com_retain_unlocked(keep_va) {
@@ -566,7 +593,7 @@ priv fn alloc_initialize_unlocked(
             .Err(hr) => {
                 if kept_attrs != 0u64 { com_release_unlocked(kept_attrs) }
                 release_format_resources_unlocked(move new_fmt)
-                com_release_unlocked(m.va)
+                mgr_release_u(m)
                 return .Some(hr)
             }
         }
@@ -582,7 +609,7 @@ priv fn alloc_initialize_unlocked(
                 close_opened_service_unlocked(svc)
                 if kept_attrs != 0u64 { com_release_unlocked(kept_attrs) }
                 release_format_resources_unlocked(move new_fmt)
-                if staged_mgr is .Some(m) { com_release_unlocked(m.va) }
+                if staged_mgr is .Some(m) { mgr_release_u(m) }
                 return .Some(hr)
             }
         }
@@ -791,12 +818,13 @@ priv fn alloc_primary_unlocked(s: u64, a: Win64Args) -> MfplatBUnlockedResult ne
                 if selected is .Some(m) { com_release_unlocked(m.va) }
                 return .Handled(res_i32(E_INVALIDARG))
             }
+            if selected is .Some(m) { mgr_register(mut st2, m) }
             let old = e.manager
             e.revision = wrap_add64(e.revision, 1u64)
             e.manager = selected
             st2.allocators.insert(base, move e)
             MfplatBStateLease.put(move st2)
-            if old is .Some(m) { com_release_unlocked(m.va) }
+            if old is .Some(m) { mgr_release_u(m) }
             .Handled(res_i32(S_OK))
         }
         4u64 => {
@@ -883,6 +911,13 @@ pub fn try_dispatch_unlocked(
     va: u64,
     a: Win64Args,
 ) -> MfplatBUnlockedResult needs { port_guest_mem.GuestMemSys, MfplatBHost, MfplatBStateLease } {
+    if va == 0xFFFF_4000_38F0_0050u64 {
+        MfplatBHost.set_queue_thread(a.u32(0u64))
+        return .Handled(.Return(1u32))
+    }
+    if va == 0xFFFF_4000_38F0_0040u64 {
+        return mf_create_dxgi_surface_buffer_unlocked(a.rcx, a.rdx, a.u32(2u64), a.i32(3u64), a.arg(4u64))
+    }
     if export_id_from_va(DISPATCH_BASE, DISPATCH_STRIDE, va) is .Some(id) {
         if id == 8u32 {
             let .Some(st) = MfplatBStateLease.take() else { return .StateUnavailable }
@@ -895,6 +930,13 @@ pub fn try_dispatch_unlocked(
     }
     if !is_com_vtable_va(va) { return .Fallback }
     let slot = (va - COM_VTABLE_BASE) / DISPATCH_STRIDE
+    if slot >= VT_DXGIBUF_MEDIA_BASE && slot < COM_VTABLE_COUNT {
+        let .Some(st) = MfplatBStateLease.take() else { return .StateUnavailable }
+        let dead = st.destroyed
+        MfplatBStateLease.put(move st)
+        if dead { return .Handled(.Unimplemented) }
+        return dxgibuf_dispatch_unlocked(slot, a)
+    }
     let is_classic = slot >= VT_ALLOC_CLASSIC_BASE && slot < VT_ALLOC_EX_BASE
     let is_ex = slot >= VT_ALLOC_EX_BASE && slot < VT_ALLOC_CB_BASE
     let is_cb = slot >= VT_ALLOC_CB_BASE && slot < VT_CLOCK_BASE

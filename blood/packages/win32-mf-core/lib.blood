@@ -527,11 +527,21 @@ priv fn alloc_com_header(
     id: u32,
     views: [u32],
 ) -> Option<u64> needs { port_guest_mem.GuestMemSys } {
+    alloc_com_header_sized(mut st, kind, id, views, 16u64)
+}
+
+priv fn alloc_com_header_sized(
+    mut st: MfCoreState,
+    kind: u32,
+    id: u32,
+    views: [u32],
+    min_size: u64,
+) -> Option<u64> needs { port_guest_mem.GuestMemSys } {
     if st.destroyed || views.len() == 0u64 { return .None }
     if !ensure_vtables(mut st) { return .None }
     let n = views.len()
     let raw_size = n * 8u64
-    let size = if raw_size < 16u64 { 16u64 } else { raw_size }
+    let size = if raw_size < min_size { min_size } else { raw_size }
     let .Ok(base) = (try st.heap.alloc(0u32, size)) else { return .None }
     for i in 0u64..n {
         let iface = views[i].to_u64()

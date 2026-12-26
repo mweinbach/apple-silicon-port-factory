@@ -63,8 +63,14 @@ priv fn platform_matches_readonly(
 }
 
 priv fn platform_publish_readonly(
-    base: u64, image: [u8]
-) -> bool needs { port_guest_mem.GuestMemSys } {
+    base: u64, image: [u8], host_vm: bool
+) -> bool needs { port_guest_mem.GuestMemSys, MfplatBHost } {
+    if host_vm {
+        if !MfplatBHost.plat_vm_protect(base, PLATFORM_PAGE_CHUNK, false) { return false }
+        let wrote = guest_write_slice(base, image)
+        let prot_ok = MfplatBHost.plat_vm_protect(base, PLATFORM_PAGE_CHUNK, true)
+        return wrote && prot_ok
+    }
     if (try port_guest_mem.vm_protect(base, PLATFORM_PAGE_CHUNK, port_guest_mem.PROT_RW)).is_err() {
         return false
     }
@@ -74,19 +80,35 @@ priv fn platform_publish_readonly(
 }
 
 priv fn platform_allocate_page(
-    generation: u64, count: u32, sockets: bool, port: u64
+    mut state: MfplatBState, generation: u64, count: u32, sockets: bool, port: u64
 ) -> Option<PlatformMirror> needs { port_guest_mem.GuestMemSys, MfplatBHost } {
-    let .Ok(base) = (try port_guest_mem.vm_alloc(0u64, PLATFORM_PAGE_CHUNK, port_guest_mem.PROT_RW, false)) else {
-        return .None
+    let host_vm = false
+    let base: u64 = if MfplatBHost.plat_vm_alloc_rw(PLATFORM_PAGE_CHUNK) is .Some(b) {
+        host_vm = true
+        b
+    } else {
+        let .Ok(b) = (try port_guest_mem.vm_alloc(0u64, PLATFORM_PAGE_CHUNK, port_guest_mem.PROT_RW, false)) else {
+            return .None
+        }
+        b
     }
     let _ = guest_zero(base, PLATFORM_PAGE_CHUNK)
     let image = encode_platform_live(base, count, sockets, port)
     let wrote = guest_write_slice(base, image.view_of())
-    let prot_ok = (try port_guest_mem.vm_protect(base, PLATFORM_PAGE_CHUNK, port_guest_mem.PROT_READ)).is_ok()
+    let prot_ok = if host_vm {
+        MfplatBHost.plat_vm_protect(base, PLATFORM_PAGE_CHUNK, true)
+    } else {
+        (try port_guest_mem.vm_protect(base, PLATFORM_PAGE_CHUNK, port_guest_mem.PROT_READ)).is_ok()
+    }
     if !wrote || !prot_ok || !platform_matches_readonly(base, image.view_of()) {
-        let _ = (try port_guest_mem.vm_free(base, PLATFORM_PAGE_CHUNK)).is_ok()
+        if host_vm {
+            MfplatBHost.plat_vm_free(base, PLATFORM_PAGE_CHUNK)
+        } else {
+            let _ = (try port_guest_mem.vm_free(base, PLATFORM_PAGE_CHUNK)).is_ok()
+        }
         return .None
     }
+    state.plat_host_vm = host_vm
     .Some(PlatformMirror {
         generation,
         base_va: base,
@@ -99,10 +121,14 @@ priv fn platform_allocate_page(
 
 priv fn platform_retain_tombstone(
     mut state: MfplatBState, base: u64
-) needs { port_guest_mem.GuestMemSys } {
+) needs { port_guest_mem.GuestMemSys, MfplatBHost } {
     if state.plat_tombstones.len() >= PLATFORM_MAX_TOMBSTONES {
         if (try state.plat_tombstones.remove(0u64)) is .Ok(oldest) {
-            let _ = (try port_guest_mem.vm_free(oldest, PLATFORM_PAGE_CHUNK)).is_ok()
+            if state.plat_host_vm {
+                MfplatBHost.plat_vm_free(oldest, PLATFORM_PAGE_CHUNK)
+            } else {
+                let _ = (try port_guest_mem.vm_free(oldest, PLATFORM_PAGE_CHUNK)).is_ok()
+            }
         }
     }
     state.plat_tombstones.push(base)
@@ -123,7 +149,7 @@ priv fn platform_retire_active(
         state.plat_retired_gen = max_u64(state.plat_retired_gen, active.generation)
         if !active.poisoned && platform_matches_readonly(active.base_va, active.mirror.view_of()) {
             let zeros = encode_platform_zero()
-            let _ = platform_publish_readonly(active.base_va, zeros.view_of())
+            let _ = platform_publish_readonly(active.base_va, zeros.view_of(), state.plat_host_vm)
         }
         platform_retain_tombstone(mut state, active.base_va)
     }
@@ -155,7 +181,7 @@ priv fn platform_update_active(
         }
     }
     if changed {
-        if !platform_publish_readonly(base, image.view_of()) {
+        if !platform_publish_readonly(base, image.view_of(), state.plat_host_vm) {
             active.poisoned = true
             state.plat_active = .Some(move active)
             return 0u64
@@ -189,7 +215,7 @@ pub fn platform_query(
     if state.plat_active.is_some() {
         return platform_update_active(mut state, count, sockets, port)
     }
-    let .Some(fresh) = platform_allocate_page(generation, count, sockets, port) else { return 0u64 }
+    let .Some(fresh) = platform_allocate_page(mut state, generation, count, sockets, port) else { return 0u64 }
     let base = fresh.base_va
     state.plat_active = .Some(move fresh)
     base

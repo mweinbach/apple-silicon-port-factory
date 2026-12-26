@@ -578,6 +578,28 @@ pub fn collect_service_providers(
     S_OK
 }
 
+/// Wrap an already-`QI`'d and retained `IUnknown*` into an `IMFCollection`
+/// without calling `QueryInterface` or `AddRef` back into the caller's shard.
+pub fn wrap_single_service_provider(
+    mut state: MfCState,
+    obj_va: u64,
+    ppv_va: u64,
+) -> i32 needs { port_guest_mem.GuestMemSys, MfCHost } {
+    if !writable_guest_span(state, ppv_va, 8u64) { return E_POINTER }
+    port_guest_mem.GuestMemSys.wr_u64(ppv_va, 0u64)
+    if obj_va == 0u64 { return E_POINTER }
+    if com_method_hr(obj_va, 2u64) is .Err(ehr) { return ehr }
+    let coll_va = match coll_alloc(mut state, [obj_va]) {
+        .Ok(p) => p
+        .Err(ehr) => return ehr
+    }
+    if write_checked_u64(state, ppv_va, coll_va) is .Err(_) {
+        let _ = coll_release(mut state, coll_va)
+        return E_POINTER
+    }
+    S_OK
+}
+
 /// Non-exported bridge helper for `CMediaSession::GetMultipleServiceProviders` (`0x34`).
 pub fn collect_session_service_providers(
     mut state: MfCState,

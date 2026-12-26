@@ -493,7 +493,10 @@ priv fn create_owned_async_result(
     obj_type: u32,
 ) -> Option<u64> needs { port_guest_mem.GuestMemSys, MfCodecs2Host } {
     let .Some(id) = alloc_obj_id(mut st) else { return .None }
-    let .Some(base) = alloc_com_header(mut st, KIND_ASYNC_RESULT, id, [VT_OWNED_ASYNC_RESULT]) else { return .None }
+    let .Some(base) = alloc_com_header_sized(mut st, KIND_ASYNC_RESULT, id, [VT_OWNED_ASYNC_RESULT], 64u64) else { return .None }
+    for off in 1u64..8u64 { let _ = guest_wr_u64(base + off * 8u64, 0u64) }
+    let _ = guest_wr_u64(base + 0x28u64, callback_va)
+    let _ = guest_wr_u32(base + 0x30u64, status_hr.cast_unsigned())
     if owner_va != 0u64 { com_add_ref(mut st, owner_va) }
     if object_va != 0u64 { com_add_ref(mut st, object_va) }
     if callback_va != 0u64 { com_add_ref(mut st, callback_va) }
@@ -560,7 +563,9 @@ pub fn dispatch_owned_async_result_slot(
         4u32 => if st.async_results.get_view(e.id) is .Some(r) { hr_to_rax(r.status_hr) } else { hr_to_rax(E_INVALIDARG) }
         5u32 => {
             let .Some(r) = st.async_results.remove(e.id) else { return hr_to_rax(E_INVALIDARG) }
-            r.status_hr = a.i32(1u64)
+            let st_hr = a.i32(1u64)
+            r.status_hr = st_hr
+            let _ = guest_wr_u32(r.base + 0x30u64, st_hr.cast_unsigned())
             st.async_results.insert(e.id, r)
             hr_to_rax(S_OK)
         }
@@ -787,6 +792,7 @@ pub fn dispatch_wave_sink_slot(mut st: MfCodecs2State, slot: u32, a: Win64Args) 
                 if st.async_results.remove(re.id) is .Some(r0) {
                     let r = r0
                     r.status_hr = fhr
+                    let _ = guest_wr_u32(r.base + 0x30u64, fhr.cast_unsigned())
                     st.async_results.insert(re.id, r)
                 }
             }

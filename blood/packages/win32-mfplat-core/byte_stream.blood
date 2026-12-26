@@ -404,6 +404,7 @@ priv fn bs_queue_file_op(
         let _ = guest_wr_u64(cookie_out_va, ar_va)
     }
     state.pending_ops.push((1u32, op_idx))
+    MfplatCoreHost.schedule_async_pump()
     S_OK
 }
 
@@ -431,8 +432,14 @@ priv fn async_file_op_drop(
 priv fn file_op_run(
     mut state: MfplatCoreState, op_idx: u32
 ) needs { port_guest_mem.GuestMemSys, MfplatCoreHost } {
+    let _ = file_op_run_inner(mut state, op_idx, true)
+}
+
+priv fn file_op_run_inner(
+    mut state: MfplatCoreState, op_idx: u32, invoke_now: bool
+) -> u64 needs { port_guest_mem.GuestMemSys, MfplatCoreHost } {
     let i = op_idx.to_u64()
-    if i >= state.async_file_ops.len() || !state.async_file_ops[i].alive { return }
+    if i >= state.async_file_ops.len() || !state.async_file_ops[i].alive { return 1u64 }
     let res_va = state.async_file_ops[i].result_va
     let phase = state.async_file_ops[i].phase
     let cancelled = if phase == OP_PHASE_QUEUED {
@@ -442,7 +449,7 @@ priv fn file_op_run(
         true
     } else {
         com_release(mut state, res_va)
-        return
+        return 1u64
     }
     let hr: i32 = if cancelled {
         MF_E_OPERATION_CANCELLED
@@ -476,10 +483,34 @@ priv fn file_op_run(
     if lookup_face(state, res_va) is .Some(fe) {
         let ar_bidx = state.objects[fe.obj_id.to_u64()].body_idx.to_u64()
         state.async_results[ar_bidx].status = hr
+        let _ = guest_wr_u32(res_va + 0x30u64, hr.cast_unsigned())
     }
     state.async_file_ops[i].phase = OP_PHASE_READY
-    let _ = mf_invoke_callback(mut state, res_va)
-    com_release(mut state, res_va)
+    if invoke_now {
+        let _ = mf_invoke_callback(mut state, res_va)
+        com_release(mut state, res_va)
+        return 0u64
+    }
+    if res_va == 0u64 { 1u64 } else { res_va }
+}
+
+/// Pop and execute one internal async op without calling `MFInvokeCallback`
+/// while holding slot `0x37`. Returns `0` when idle, `1` if the op had no
+/// callback result, or an owned 64-byte `IMFAsyncResult*` for the worker
+/// thread to invoke and release after leaving slot `0x37`.
+pub fn pump_async_op_detached(
+    mut state: MfplatCoreState
+) -> u64 needs { port_guest_mem.GuestMemSys, MfplatCoreHost } {
+    if state.destroyed || state.pending_ops.is_empty() { return 0u64 }
+    let entry = state.pending_ops[0u64]
+    let _ = try { state.pending_ops.remove(0u64)? } catch { NotFound => entry }
+    if entry.0 == 1u32 {
+        return file_op_run_inner(mut state, entry.1, false)
+    }
+    if entry.0 == 2u32 {
+        return mmcss_op_run_inner(mut state, entry.1, false)
+    }
+    1u64
 }
 
 /// Execute the oldest queued internal async operation (`MFBeginCreateFile`,

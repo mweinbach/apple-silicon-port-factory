@@ -1022,7 +1022,7 @@ priv fn wc_mf3_recycle_sample_lease(
 ) -> bool needs { port_guest_mem.GuestMemSys, port_wave_abi.WaveHostSys } {
     if lease_id == 0u64 || sample_va == 0u64 { return false }
     let a: [u64; 2] = [lease_id, sample_va]
-    let (rc, rep) = wc_peer_call_named(WC_SLOT_MF3, "wmf:recycle_sample_lease", a)
+    let (rc, rep) = wc_dispatch_va(0xFFFF_4000_38F0_0000u64, a, 0u32, 0u64, true)
     rc == port_wave_abi.WAVE_HOST_OK && rep.r0 != 0u64
 }
 
@@ -1062,16 +1062,11 @@ priv fn wc_rtwq_start_wait(
 ) -> i32 needs { port_guest_mem.GuestMemSys, port_wave_abi.WaveHostSys } {
     if events.is_empty() || result_va == 0u64 { return WC_E_INVALIDARG }
     if events.len() == 1u64 {
-        if wc_scratch_alloc(16u64) is .Some(sc) {
-            port_guest_mem.GuestMemSys.wr_u64(sc.0, 0u64)
-            let a: [u64; 4] = [events[0], priority.cast_unsigned().to_u64(), result_va, sc.0]
-            let (rc, rep) = wc_peer_call(WC_SLOT_MF4, "mfplat.dll", "MFPutWaitingWorkItem", a, false)
-            let mf_key = port_guest_mem.GuestMemSys.rd_u64(sc.0)
-            wc_scratch_free(sc)
-            if rc == port_wave_abi.WAVE_HOST_OK && wc_hr(rep.r0) >= 0i32 {
-                wc_shared_reg(WC_KIND_RTWQ_WAIT, key, mf_key, 1u64)
-                return wc_hr(rep.r0)
-            }
+        let a: [u64; 4] = [events[0], priority.cast_unsigned().to_u64(), result_va, 0u64]
+        let (rc, rep) = wc_op(port_wave_abi.WAVE_OP_MF_MEDIA_OP, 18u64, a)
+        if rc == port_wave_abi.WAVE_HOST_OK && wc_hr(rep.r0) >= 0i32 {
+            wc_shared_reg(WC_KIND_RTWQ_WAIT, key, rep.r1, 1u64)
+            return wc_hr(rep.r0)
         }
     }
     let all_signaled = true

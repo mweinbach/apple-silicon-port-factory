@@ -163,6 +163,35 @@ pub fn dispatch_va_at_with_host(
     if decode_vtable_va(va) is .Some(target) {
         return .Some(dispatch_com_vtable(mut st, target.iface, target.slot, args))
     }
+    if va == 0xFFFF_4000_93F0_0000u64 {
+        let kind: AudioSinkKind = if args.rcx == 0u64 { .Ac3 } else { .Adts }
+        return .Some(hr_to_rax(create_compressed_audio_sink(mut st, kind, args.rdx, args.r8, args.r9)))
+    }
+    if va == 0xFFFF_4000_93F0_0010u64 {
+        return .Some(hr_to_rax(create_asf_streaming_media_sink(mut st, args.rcx, args.rdx)))
+    }
+    if va == 0xFFFF_4000_93F0_0020u64 {
+        return .Some(hr_to_rax(validate_asf_sink_profile(mut st, args.rcx)))
+    }
+    if va == 0xFFFF_4000_93F0_0030u64 {
+        return .Some(hr_to_rax(create_configured_asf_sink(mut st, args.rcx, args.rdx, args.r8 != 0u64, args.r9)))
+    }
+    if va == 0xFFFF_4000_93F0_0040u64 {
+        if args.rdx == 0u64 { return .Some(hr_to_rax(E_POINTER)) }
+        let _ = guest_wr_u64(args.rdx, 0u64)
+        return .Some(hr_to_rax(match open_asf_stream(mut st, args.rcx) {
+            .Ok(p) => { let _ = guest_wr_u64(args.rdx, p); S_OK }
+            .Err(hr) => hr
+        }))
+    }
+    if va == 0xFFFF_4000_93F0_0050u64 {
+        if args.rdx == 0u64 { return .Some(hr_to_rax(E_POINTER)) }
+        let _ = guest_wr_u64(args.rdx, 0u64)
+        return .Some(hr_to_rax(match MfCodecs1Host.mf_open_mp4_stream(args.rcx) {
+            .Handled { hr, ptr } => if hr >= 0i32 && ptr != 0u64 { let _ = guest_wr_u64(args.rdx, ptr); S_OK } else if hr < 0i32 { hr } else { E_FAIL }
+            .Unavailable => E_NOTIMPL
+        }))
+    }
     .None
 }
 

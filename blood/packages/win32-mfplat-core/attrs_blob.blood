@@ -430,32 +430,103 @@ priv fn istream_write_exact(
     .Ok(())
 }
 
+priv fn snapshot_stream_attrs(
+    mut state: MfplatCoreState, store_va: u64, include_ref: bool
+) -> Result<Vec<AttrEntry>, i32> needs { port_guest_mem.GuestMemSys, MfplatCoreHost } {
+    if lookup_face(state, store_va) is .Some(fe) {
+        let kind = state.objects[fe.obj_id.to_u64()].kind
+        if kind == OBJ_ATTRS || kind == OBJ_MEDIA_TYPE || kind == OBJ_EVENT || kind == OBJ_BYTE_STREAM || kind == OBJ_TRACKED_SAMPLE {
+            let aidx = state.objects[fe.obj_id.to_u64()].attr_idx.to_u64()
+            let n = state.attr_stores[aidx].entries.len()
+            let out: Vec<AttrEntry> = Vec.new()
+            for i in 0u64..n {
+                let is_unk = state.attr_stores[aidx].entries[i].value is .Unknown(_)
+                if !is_unk || include_ref {
+                    let k = state.attr_stores[aidx].entries[i].key
+                    let v = attr_val_clone(state.attr_stores[aidx].entries[i].value)
+                    if v is .Unknown(p) { if p != 0u64 { com_add_ref(mut state, p) } }
+                    out.push(AttrEntry { key: k, value: move v })
+                }
+            }
+            return .Ok(move out)
+        }
+    }
+    let hr_lock = call_com0(mut state, store_va, 28u64)
+    if hr_lock < 0i32 { return .Err(hr_lock) }
+    let sc = alloc_scratch(mut state, 40u64)
+    if sc == 0u64 {
+        let _ = call_com0(mut state, store_va, 29u64)
+        return .Err(E_OUTOFMEMORY)
+    }
+    let hr_c = call_com1(mut state, store_va, 30u64, sc)
+    if hr_c < 0i32 {
+        free_scratch(mut state, sc)
+        let _ = call_com0(mut state, store_va, 29u64)
+        return .Err(hr_c)
+    }
+    let count = port_guest_mem.GuestMemSys.rd_u32(sc)
+    let out: Vec<AttrEntry> = Vec.new()
+    for i in 0u64..count.to_u64() {
+        let _ = guest_zero(sc, 40u64)
+        let hr_i = call_com3(mut state, store_va, 31u64, i, sc, sc + 16u64)
+        if hr_i < 0i32 {
+            free_scratch(mut state, sc)
+            let _ = call_com0(mut state, store_va, 29u64)
+            release_kept_unks(mut state, out)
+            return .Err(hr_i)
+        }
+        let .Some(key) = checked_read_guid(state, sc) else {
+            clear_propvariant_local(mut state, sc + 16u64)
+            free_scratch(mut state, sc)
+            let _ = call_com0(mut state, store_va, 29u64)
+            release_kept_unks(mut state, out)
+            return .Err(E_POINTER)
+        }
+        let parsed = read_attr_propvariant(state, sc + 16u64, false)
+        if parsed is .Ok(.Some(.Unknown(p))) {
+            if include_ref && p != 0u64 { com_add_ref(mut state, p) }
+        }
+        clear_propvariant_local(mut state, sc + 16u64)
+        match parsed {
+            .Ok(.Some(v)) => {
+                if !(v is .Unknown(_)) || include_ref {
+                    out.push(AttrEntry { key, value: move v })
+                }
+            }
+            .Ok(.None) => {
+                free_scratch(mut state, sc)
+                let _ = call_com0(mut state, store_va, 29u64)
+                release_kept_unks(mut state, out)
+                return .Err(E_INVALIDARG)
+            }
+            .Err(hr) => {
+                free_scratch(mut state, sc)
+                let _ = call_com0(mut state, store_va, 29u64)
+                release_kept_unks(mut state, out)
+                return .Err(hr)
+            }
+        }
+    }
+    free_scratch(mut state, sc)
+    let hr_unlock = call_com0(mut state, store_va, 29u64)
+    if hr_unlock < 0i32 {
+        release_kept_unks(mut state, out)
+        return .Err(hr_unlock)
+    }
+    .Ok(move out)
+}
+
 /// `mfplat.dll!MFSerializeAttributesToStream(pAttr, dwOptions, pStm)`.
 pub fn mf_serialize_attributes_to_stream(
     mut state: MfplatCoreState, store_va: u64, options: u32, stream_va: u64
 ) -> i32 needs { port_guest_mem.GuestMemSys, MfplatCoreHost } {
     if !can_read(state, store_va, 8u64) || !can_read(state, stream_va, 8u64) { return E_POINTER }
     if (options & (std.u32.MAX ^ MF_ATTRIBUTE_SERIALIZE_UNKNOWN_BYREF)) != 0u32 { return E_INVALIDARG }
-    let .Some((tmp_oid, tmp_va)) = create_attributes_local(mut state) else { return E_OUTOFMEMORY }
-    let hr_cp = call_com1(mut state, store_va, 32u64, tmp_va)
-    if hr_cp < 0i32 {
-        let _ = own_release(mut state, tmp_oid)
-        return hr_cp
-    }
-    let tmp_aidx = state.objects[tmp_oid.to_u64()].attr_idx.to_u64()
     let include_ref = (options & MF_ATTRIBUTE_SERIALIZE_UNKNOWN_BYREF) != 0u32
-    let n_raw = state.attr_stores[tmp_aidx].entries.len()
-    let kept: Vec<AttrEntry> = Vec.new()
-    for i in 0u64..n_raw {
-        let is_unk = state.attr_stores[tmp_aidx].entries[i].value is .Unknown(_)
-        if !is_unk || include_ref {
-            let k = state.attr_stores[tmp_aidx].entries[i].key
-            let v = attr_val_clone(state.attr_stores[tmp_aidx].entries[i].value)
-            if v is .Unknown(p) { if p != 0u64 { com_add_ref(mut state, p) } }
-            kept.push(AttrEntry { key: k, value: move v })
-        }
+    let kept = match snapshot_stream_attrs(mut state, store_va, include_ref) {
+        .Ok(v) => move v
+        .Err(hr) => return hr
     }
-    let _ = own_release(mut state, tmp_oid)
     let .Ok(blob) = attr_blob_new(kept.len().to_u32()) else {
         release_kept_unks(mut state, kept)
         return E_OUTOFMEMORY
