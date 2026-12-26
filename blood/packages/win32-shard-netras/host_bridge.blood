@@ -203,14 +203,14 @@ priv fn bridge_t3_net_ras_4(
 }
 
 priv fn bridge_t3_net_ras_5(
-    _sh: std.sync.Shared<port_wave_abi.ShardPkgTable>,
+    sh: std.sync.Shared<port_wave_abi.ShardPkgTable>,
     mut st: win32_t3_net_ras_5.NetRas5State,
     req: port_wave_abi.WaveCallReq,
 ) -> port_wave_abi.WaveCallReply needs {
     port_guest_mem.GuestMemSys,
     port_wave_abi.WaveHostSys,
 } {
-    provide { WaveNetRas5Host } {
+    provide { WaveNetRas5Host(sh.share()) } {
         dispatch_body_t3_net_ras_5(mut st, req)
     }
 }
@@ -245,6 +245,31 @@ priv fn try_bridge_unlocked_t3_net_ras_2(
     let a = win32_t3_net_ras_2.Win64Args.from_host_call(req.rcx, req.rdx, req.r8, req.r9, req.rsp)
     let res = provide { WaveNetRas2Host } {
         win32_t3_net_ras_2.try_dispatch_unlocked(req.va, a)
+    }
+    match res {
+        .Handled(v) => .Replied(port_wave_abi.WaveCallReply.continue_rax(v))
+        .StateUnavailable => .StateUnavailable
+        .Fallback => .Fallback
+    }
+}
+
+priv fn try_bridge_unlocked_t3_net_ras_5(
+    sh: std.sync.Shared<port_wave_abi.ShardPkgTable>,
+    req: port_wave_abi.WaveCallReq,
+) -> UnlockedDispatchOutcome needs {
+    port_guest_mem.GuestMemSys,
+    port_wave_abi.WaveHostSys,
+    win32_t3_net_ras_5.NetRas5StateLease,
+} {
+    if req.va == wb_w25_rtutils_waiter_va() {
+        return .Replied(port_wave_abi.WaveCallReply.continue_rax(wb_w25_rtutils_waiter_loop(sh, req.rcx)))
+    }
+    let a = win32_t3_net_ras_5.Win64Args.from_host_call_xmm(
+        req.rcx, req.rdx, req.r8, req.r9, req.rsp,
+        req.xmm0_lo, req.xmm1_lo, req.xmm2_lo, req.xmm3_lo,
+    )
+    let res = provide { WaveNetRas5Host(sh.share()) } {
+        win32_t3_net_ras_5.try_dispatch_unlocked(req.va, a)
     }
     match res {
         .Handled(v) => .Replied(port_wave_abi.WaveCallReply.continue_rax(v))

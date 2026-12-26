@@ -15,6 +15,7 @@ namespace win32_inetcomm_ext
 
 priv const EXPORT_ID_MIME_EDIT_DOC_FROM_STREAM: u64 = 14u64
 priv const EXPORT_ID_MIME_EDIT_GET_BG_URL: u64 = 15u64
+priv const EXPORT_ID_MIME_EDIT_VIEW_SOURCE: u64 = 17u64
 
 /// Ownership-transfer lease over `InetcommExtState` (matches
 /// `gen_win32_shards.py` `"lease_service": true` contract).
@@ -353,14 +354,287 @@ priv fn mime_edit_get_bg_url_unlocked(
     .Handled(hr_to_rax(S_OK))
 }
 
-/// Dispatch `MimeEditGetBackgroundImageUrl` (export ID `15`) without holding
-/// the `InetcommExtState` slot lease across external COM calls.
+priv fn istream_read_all_err_unlocked(
+    stm: u64,
+    max_bytes: u64,
+    rewind: bool,
+) -> Result<Vec<u8>, i32> needs { port_guest_mem.GuestMemSys, InetcommExtHost, InetcommExtStateLease } {
+    let .Some(st) = InetcommExtStateLease.take() else { return .Err(E_FAIL) }
+    let valid = is_valid_com_slot(st, stm, 3u32)
+    InetcommExtStateLease.put(move st)
+    if !valid { return .Err(E_INVALIDARG) }
+    if rewind {
+        if InetcommExtStateLease.take() is .Some(st_s) {
+            let out_slot = heap_alloc_raw(mut st_s, 8u64)
+            InetcommExtStateLease.put(move st_s)
+            if out_slot != 0u64 {
+                let _ = guest_wr_u64(out_slot, 0u64)
+                let _ = call_com_slot_unlocked(stm, 5u32, 0u64, 0u64, out_slot, 0u64, 0u64)
+                if InetcommExtStateLease.take() is .Some(st_f) {
+                    heap_free_raw(mut st_f, out_slot)
+                    InetcommExtStateLease.put(move st_f)
+                }
+            }
+        }
+    }
+    let out = std.bytes.Bytes.new()
+    let max_len = 4096u64
+    loop {
+        let .Some(st_a) = InetcommExtStateLease.take() else { return .Err(E_FAIL) }
+        let buf = heap_alloc_raw(mut st_a, max_len + 8u64)
+        InetcommExtStateLease.put(move st_a)
+        if buf == 0u64 { return .Err(E_OUTOFMEMORY) }
+        let pcb = buf + max_len
+        let _ = guest_wr_u32(pcb, 0u32)
+        let hr = call_com_slot_unlocked(stm, 3u32, buf, max_len, pcb, 0u64, 0u64)
+        let n = (guest_rd_u32(pcb) ?? 0u32).to_u64()
+        let chunk: Vec<u8> = []
+        if hr >= 0i32 && n > 0u64 && n <= max_len {
+            for _ in 0u64..n { chunk.push(0u8) }
+            let sl = chunk.items.slice_mut(0u64, n)
+            let _ = (try port_guest_mem.read_into(buf, mut sl)).is_ok()
+        }
+        if InetcommExtStateLease.take() is .Some(st_r) {
+            heap_free_raw(mut st_r, buf)
+            InetcommExtStateLease.put(move st_r)
+        }
+        if hr < 0i32 { return .Err(hr) }
+        if n > max_len { return .Err(STG_E_READFAULT) }
+        if n == 0u64 { break }
+        if sat_add_u64(out.len(), n) > max_bytes { return .Err(E_OUTOFMEMORY) }
+        out.push_bytes(chunk.view_of())
+        if hr == S_FALSE { break }
+    }
+    .Ok(std.bytes.Bytes.into_vec(move out))
+}
+
+priv fn close_view_source_dialog_unlocked(hdlg: u64) needs { InetcommExtHost, InetcommExtStateLease } {
+    let .Some(st) = InetcommExtStateLease.take() else { return }
+    let should = false
+    if st.live_view_dialogs.remove(hdlg) is .Some(entry) {
+        if !entry.closing { should = true }
+        st.live_view_dialogs.insert(hdlg, LiveViewDialog { closing: true })
+    }
+    InetcommExtStateLease.put(move st)
+    if should && InetcommExtHost.is_window(hdlg) {
+        InetcommExtHost.destroy_window(hdlg)
+    }
+}
+
+priv fn dispatch_view_source_dlg_proc_unlocked(
+    hdlg: u64,
+    msg: u32,
+    wp: u64,
+    lp: u64,
+) -> InetcommExtUnlockedResult needs { InetcommExtHost, InetcommExtStateLease } {
+    let .Some(st) = InetcommExtStateLease.take() else { return .StateUnavailable }
+    if st.destroyed {
+        InetcommExtStateLease.put(move st)
+        return .Fallback
+    }
+    if hdlg == 0u64 {
+        InetcommExtStateLease.put(move st)
+        return .Handled(0u64)
+    }
+    if msg == WM_INITDIALOG {
+        if st.live_view_dialogs.contains(hdlg) {
+            InetcommExtStateLease.put(move st)
+            return .Handled(0u64)
+        }
+        let .Some(entry) = st.pending_views.remove(lp) else {
+            InetcommExtStateLease.put(move st)
+            return .Handled(0u64)
+        }
+        if entry.has_initialized {
+            st.pending_views.insert(lp, move entry)
+            InetcommExtStateLease.put(move st)
+            return .Handled(0u64)
+        }
+        let text = entry.text
+        st.live_view_dialogs.insert(hdlg, LiveViewDialog { closing: false })
+        InetcommExtStateLease.put(move st)
+        let edit_ok = false
+        let h_edit = InetcommExtHost.get_dlg_item(hdlg, IDC_VIEW_SOURCE_EDIT)
+        if h_edit != 0u64 {
+            let ulen = win32_rt_base.utf16_code_unit_len(text)
+            let floor_lim = if ulen > 0x0010_0000u64 { ulen } else { 0x0010_0000u64 }
+            let lim = if floor_lim < MAX_VIEW_SOURCE_BYTES { floor_lim } else { MAX_VIEW_SOURCE_BYTES }
+            let _ = InetcommExtHost.send_msg_w(h_edit, EM_EXLIMITTEXT, 0u64, lim.cast_signed())
+            let _ = InetcommExtHost.send_msg_w(h_edit, EM_LIMITTEXT, lim, 0i64)
+            let _ = InetcommExtHost.send_msg_set_text_w(h_edit, text)
+            let _ = InetcommExtHost.send_msg_w(h_edit, EM_SETSEL, 0u64, 0i64)
+            edit_ok = true
+        }
+        if InetcommExtStateLease.take() is .Some(st2) {
+            st2.pending_views.insert(lp, PendingViewSource {
+                text: ""
+                initialized_hwnd: hdlg
+                has_initialized: true
+                edit_ok
+            })
+            InetcommExtStateLease.put(move st2)
+        }
+        return .Handled(1u64)
+    }
+    if msg == WM_SIZE {
+        let live = st.live_view_dialogs.contains(hdlg)
+        InetcommExtStateLease.put(move st)
+        if !live || wp == SIZE_MINIMIZED { return .Handled(0u64) }
+        let h_edit = InetcommExtHost.get_dlg_item(hdlg, IDC_VIEW_SOURCE_EDIT)
+        if h_edit != 0u64 {
+            let w = (lp & 0xFFFFu64).to_i32()
+            let h = ((lp >> 16u64) & 0xFFFFu64).to_i32()
+            InetcommExtHost.move_window(h_edit, 0i32, 0i32, w, h, true)
+        }
+        return .Handled(0u64)
+    }
+    if msg == WM_COMMAND {
+        let live = st.live_view_dialogs.contains(hdlg)
+        InetcommExtStateLease.put(move st)
+        if !live { return .Handled(0u64) }
+        let id = (wp & 0xFFFFu64).to_u16()
+        if id == IDCANCEL_ID {
+            close_view_source_dialog_unlocked(hdlg)
+            return .Handled(1u64)
+        }
+        let h_edit = InetcommExtHost.get_dlg_item(hdlg, IDC_VIEW_SOURCE_EDIT)
+        if h_edit != 0u64 {
+            if id == IDM_VIEW_SOURCE_COPY {
+                let _ = InetcommExtHost.send_msg_w(h_edit, WM_COPY, 0u64, 0i64)
+                return .Handled(1u64)
+            }
+            if id == IDM_VIEW_SOURCE_SELECTALL {
+                let _ = InetcommExtHost.send_msg_w(h_edit, EM_SETSEL, 0u64, -1i64)
+                return .Handled(1u64)
+            }
+        }
+        return .Handled(0u64)
+    }
+    if msg == WM_CLOSE {
+        let live = st.live_view_dialogs.contains(hdlg)
+        InetcommExtStateLease.put(move st)
+        if !live { return .Handled(0u64) }
+        close_view_source_dialog_unlocked(hdlg)
+        return .Handled(1u64)
+    }
+    if msg == WM_DESTROY || msg == WM_NCDESTROY {
+        let _ = st.live_view_dialogs.remove(hdlg)
+    }
+    InetcommExtStateLease.put(move st)
+    .Handled(0u64)
+}
+
+priv fn op_mime_edit_view_source_unlocked(
+    hwnd: u64,
+    p_msg: u64,
+) -> InetcommExtUnlockedResult needs { port_guest_mem.GuestMemSys, InetcommExtHost, InetcommExtStateLease } {
+    let .Some(st0) = InetcommExtStateLease.take() else { return .StateUnavailable }
+    let dead = st0.destroyed
+    InetcommExtStateLease.put(move st0)
+    if dead { return .Fallback }
+    if hwnd != 0u64 && !InetcommExtHost.is_window(hwnd) { return .Handled(hr_to_rax(E_INVALIDARG)) }
+    let source_text: str = ""
+    if p_msg != 0u64 {
+        let .Some(st1) = InetcommExtStateLease.take() else { return .StateUnavailable }
+        let ok_msg = is_valid_com_slot(st1, p_msg, 0u32)
+        InetcommExtStateLease.put(move st1)
+        if !ok_msg { return .Handled(hr_to_rax(E_INVALIDARG)) }
+        let p_msg_iface = match safe_com_qi_unlocked(p_msg, IID_IMIME_MESSAGE) {
+            .Ok(p) => p
+            .Err(hr) => return .Handled(hr_to_rax(hr))
+        }
+        let .Some(st2) = InetcommExtStateLease.take() else {
+            safe_com_release_unlocked(p_msg_iface)
+            return .StateUnavailable
+        }
+        let ok_iface = is_valid_com_slot(st2, p_msg_iface, 9u32)
+        let stm_slot = if ok_iface { heap_alloc_raw(mut st2, 8u64) } else { 0u64 }
+        InetcommExtStateLease.put(move st2)
+        if !ok_iface {
+            safe_com_release_unlocked(p_msg_iface)
+            return .Handled(hr_to_rax(E_INVALIDARG))
+        }
+        if stm_slot == 0u64 {
+            safe_com_release_unlocked(p_msg_iface)
+            return .Handled(hr_to_rax(E_OUTOFMEMORY))
+        }
+        let _ = guest_wr_u64(stm_slot, 0u64)
+        let hr = call_com_slot_unlocked(p_msg_iface, 9u32, stm_slot, 0u64, 0u64, 0u64, 0u64)
+        let p_stm = guest_rd_u64(stm_slot) ?? 0u64
+        if InetcommExtStateLease.take() is .Some(st3) {
+            heap_free_raw(mut st3, stm_slot)
+            InetcommExtStateLease.put(move st3)
+        }
+        safe_com_release_unlocked(p_msg_iface)
+        if hr == MIME_E_NOT_FOUND {
+            source_text = ""
+        } else if hr < 0i32 {
+            return .Handled(hr_to_rax(hr))
+        } else if p_stm != 0u64 {
+            let bytes_res = istream_read_all_err_unlocked(p_stm, MAX_VIEW_SOURCE_BYTES, true)
+            safe_com_release_unlocked(p_stm)
+            match bytes_res {
+                .Ok(b) => { source_text = decode_html_bytes(b.view_of()) }
+                .Err(e) => return .Handled(hr_to_rax(e))
+            }
+        }
+        if hwnd != 0u64 && !InetcommExtHost.is_window(hwnd) { return .Handled(hr_to_rax(E_INVALIDARG)) }
+    }
+    if !InetcommExtHost.ensure_richedit20w() { return .Handled(hr_to_rax(MIMEEDIT_E_CANTLOADRICHEDIT)) }
+    let .Some(st4) = InetcommExtStateLease.take() else { return .StateUnavailable }
+    let token = st4.next_view_token
+    st4.next_view_token = wrap_add_u64(st4.next_view_token, 1u64)
+    if st4.next_view_token == 0u64 { st4.next_view_token = 1u64 }
+    st4.pending_views.insert(token, PendingViewSource {
+        text: move source_text
+        initialized_hwnd: 0u64
+        has_initialized: false
+        edit_ok: false
+    })
+    let proc_va = callback_va(st4, CB_SLOT_VIEW_SOURCE_DLGPROC)
+    InetcommExtStateLease.put(move st4)
+    let tmpl = build_view_source_template()
+    let hdlg = InetcommExtHost.create_modeless_dialog(tmpl.view_of(), hwnd, proc_va, token)
+    let .Some(st5) = InetcommExtStateLease.take() else {
+        if hdlg != 0u64 && InetcommExtHost.is_window(hdlg) { InetcommExtHost.destroy_window(hdlg) }
+        return .StateUnavailable
+    }
+    let (init_ok, edit_ok) = match st5.pending_views.remove(token) {
+        .Some(ps) => (ps.has_initialized && ps.initialized_hwnd == hdlg, ps.edit_ok)
+        .None => (false, false)
+    }
+    let is_live = hdlg != 0u64 && st5.live_view_dialogs.contains(hdlg)
+    InetcommExtStateLease.put(move st5)
+    if hdlg == 0u64 || !init_ok || !edit_ok || !InetcommExtHost.is_window(hdlg) || !is_live {
+        if hdlg != 0u64 && InetcommExtHost.is_window(hdlg) { InetcommExtHost.destroy_window(hdlg) }
+        if hdlg != 0u64 {
+            if InetcommExtStateLease.take() is .Some(st6) {
+                let _ = st6.live_view_dialogs.remove(hdlg)
+                InetcommExtStateLease.put(move st6)
+            }
+        }
+        return .Handled(hr_to_rax(if hdlg != 0u64 && !edit_ok { MIMEEDIT_E_CANTLOADRICHEDIT } else { E_OUTOFMEMORY }))
+    }
+    InetcommExtHost.show_window(hdlg, SW_SHOW)
+    .Handled(hr_to_rax(S_OK))
+}
+
+/// Dispatch `MimeEditGetBackgroundImageUrl` (export ID `15`),
+/// `MimeEditViewSource` (export ID `17`), and its modeless dialog procedure
+/// callback without holding the `InetcommExtState` slot lease across external
+/// COM or `user32` calls.
 pub fn try_dispatch_unlocked(
     va: u64,
     a: Win64Args,
 ) -> InetcommExtUnlockedResult needs { port_guest_mem.GuestMemSys, InetcommExtHost, InetcommExtStateLease } {
     if va == DISPATCH_BASE + (EXPORT_ID_MIME_EDIT_GET_BG_URL * DISPATCH_STRIDE) {
         return mime_edit_get_bg_url_unlocked(a.rcx, a.rdx)
+    }
+    if va == DISPATCH_BASE + (EXPORT_ID_MIME_EDIT_VIEW_SOURCE * DISPATCH_STRIDE) {
+        return op_mime_edit_view_source_unlocked(a.rcx, a.rdx)
+    }
+    if vtable_slot_va(IFACE_CALLBACKS, CB_SLOT_VIEW_SOURCE_DLGPROC) is .Some(cb_va) && va == cb_va {
+        return dispatch_view_source_dlg_proc_unlocked(a.rcx, a.u32(1u64), a.r8, a.r9)
     }
     let _ = EXPORT_ID_MIME_EDIT_DOC_FROM_STREAM
     .Fallback

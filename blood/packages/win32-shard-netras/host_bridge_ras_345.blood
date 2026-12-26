@@ -317,6 +317,8 @@ priv layer WaveNetRas4Host: win32_t3_net_ras_4.NetRas4Host needs {
     }
 
     fn read_guest_etc_text(win_path: str) -> Option<str> {
+        let saved = wb_last_err()
+        defer win32_rt_base.tls_set_last_error(saved)
         let raw = wb_file_read_all(win_path, 262_144u64).ok()?
         .Some(std.text.from_utf8_lossy(raw.view_of()))
     }
@@ -363,10 +365,13 @@ priv layer WaveNetRas4Host: win32_t3_net_ras_4.NetRas4Host needs {
 // 9. `WaveNetRas5Host` (`win32-t3-net-ras-5`, slot `0xA8`)
 // ---------------------------------------------------------------------------
 
-priv layer WaveNetRas5Host: win32_t3_net_ras_5.NetRas5Host needs {
+priv layer WaveNetRas5Host(
+    move sh: std.sync.Shared<port_wave_abi.ShardPkgTable>,
+): win32_t3_net_ras_5.NetRas5Host needs {
     port_guest_mem.GuestMemSys,
     port_wave_abi.WaveHostSys,
 } {
+    defer port_wave_abi.shared_table_release(move sh)
     fn heap_alloc(size: u64, zero: bool) -> u64 { wb_heap_alloc(0u64, if zero { 8u32 } else { 0u32 }, size) ?? 0u64 }
     fn heap_free(ptr: u64) { let _ = wb_heap_free(0u64, 0u32, ptr) }
     fn local_alloc(size: u64, zero: bool) -> u64 { wb_local_alloc(if zero { 0x40u32 } else { 0u32 }, size) ?? 0u64 }
@@ -398,10 +403,14 @@ priv layer WaveNetRas5Host: win32_t3_net_ras_5.NetRas5Host needs {
         let .Some(sid) = wb_alloc_luid() else {
             let _ = wb_close_handle(dup); let _ = wb_close_handle(h); return .None
         }
-        if !wb_shared_reg(WB_KIND_SRV_EVENT, sid, dup, 0u64) {
+        // Keep the original named-event handle server-owned and hand the
+        // duplicate to the caller: `win32-kernel32` `CloseHandle` unlinks the
+        // object name when the original handle is closed, whereas closing the
+        // duplicate leaves the named event open until `release_server_event`.
+        if !wb_shared_reg(WB_KIND_SRV_EVENT, sid, h, 0u64) {
             let _ = wb_close_handle(dup); let _ = wb_close_handle(h); return .None
         }
-        .Some(win32_t3_net_ras_5.ServerEventPair { server_id: sid, client_handle: h })
+        .Some(win32_t3_net_ras_5.ServerEventPair { server_id: sid, client_handle: dup })
     }
     fn release_server_event(server_id: u64) {
         if wb_shared_remove(WB_KIND_SRV_EVENT, server_id) is .Some((dup, _)) {
@@ -465,8 +474,8 @@ priv layer WaveNetRas5Host: win32_t3_net_ras_5.NetRas5Host needs {
             .None => 0u64
         }
     }
-    fn is_guest_authenticated() -> bool { wb_default_user_sid().is_some() }
-    fn is_guest_dhcp_admin() -> bool { wb_is_admin() }
+    fn is_guest_authenticated() -> bool { wb_w25_is_guest_authenticated() }
+    fn is_guest_dhcp_admin() -> bool { wb_w25_is_dhcp_admin() }
     fn net_can_write() -> bool { wb_is_admin() }
     fn net_set_workgroup(name: str) -> bool { wb_w25_net_set_workgroup(name) }
     fn net_ds_get_dc_name(server: Option<str>, domain: str) -> u32 {
@@ -505,12 +514,6 @@ priv layer WaveNetRas5Host: win32_t3_net_ras_5.NetRas5Host needs {
         wb_scm_service_run_secs("LanmanWorkstation", WB_SVC_KEY_WKSTA)
     }
     fn scm_register_ctrl_handler(name: str, handler_va: u64, context: u64) -> u64 {
-        // Reject same-slot handlers: `dhcp_service_main` waits on `done_ev` while
-        // holding slot `0xA8`, so dispatching a `0xA8` callback on `ControlService`
-        // would contend on the slot lease and deadlock.
-        if (handler_va & BAND_PREFIX_MASK) == BAND_PREFIX_VAL && slot_of(handler_va) == 0xA8u64 {
-            return 0u64
-        }
         let .Some(sc) = wb_scratch_alloc(name.len() * 2u64 + 16u64) else { return 0u64 }
         defer wb_scratch_free(sc)
         if wb_stage_wstr(sc.0, sc.1, name).is_none() { return 0u64 }
@@ -532,7 +535,10 @@ priv layer WaveNetRas5Host: win32_t3_net_ras_5.NetRas5Host needs {
         let _ = wb_peer_call(0xA8u64, "advapi32.dll", "SetServiceStatus", a, false)
     }
     fn host_adapters() -> Vec<win32_t3_net_ras_5.HostAdapterInfo> {
-        let .Ok(rows) = wb_enum_adapters() else { return [] }
+        let rows = match wb_w25_enum_adapters_mib() {
+            .Ok(r) => move r
+            .Err(_) => match wb_enum_adapters() { .Ok(r) => move r, .Err(_) => return [] }
+        }
         let out: Vec<win32_t3_net_ras_5.HostAdapterInfo> = Vec.with_capacity(rows.len())
         for r in move rows {
             let mtu16 = if r.mtu > 0xFFFFu32 { 0xFFFFu16 } else if r.mtu == 0u32 { 1500u16 } else { r.mtu.to_u16() }
@@ -573,36 +579,21 @@ priv layer WaveNetRas5Host: win32_t3_net_ras_5.NetRas5Host needs {
         wb_mpr_enum_connected(local_filter)
     }
     fn mpr_alias_disk(drive: str, remote: str, user: Option<str>, provider: str) -> u32 {
-        let ulen = if user is .Some(u) { u.len() } else { 0u64 }
-        let need = 64u64 + (drive.len() + remote.len() + ulen + provider.len()) * 2u64 + 64u64
-        let .Some(sc) = wb_scratch_alloc(need) else { return WB_ERR_NOT_ENOUGH_MEMORY }
-        defer wb_scratch_free(sc)
-        let nr = sc.0
-        let cur = sc.0 + 64u64
-        let rem = sc.1 - 64u64
-        let d_va: u64 = 0u64
-        if !drive.is_empty() {
-            let .Some(n) = wb_stage_wstr(cur, rem, drive) else { return WB_ERR_INVALID_PARAMETER }
-            d_va = cur; cur += n; rem -= n
+        sh.with { tbl =>
+            match tbl.claim<Vec<win32_t3_net_ras_2.Win32T3NetRas2State>>(SLOT_T3_NET_RAS_2, 0u64) {
+                .Claimed { lease, value } => {
+                    let rc = if !value.is_empty() {
+                        win32_t3_net_ras_2.mpr_alias_disk(mut value[0], drive, remote, user, provider)
+                    } else {
+                        win32_t3_net_ras_2.WN_NOT_CONNECTED
+                    }
+                    tbl.release<Vec<win32_t3_net_ras_2.Win32T3NetRas2State>>(SLOT_T3_NET_RAS_2, move lease, move value)
+                    rc
+                }
+                .Reentrant | .Contended => 170u32 // ERROR_BUSY
+                .Invalid => WB_ERR_NOT_SUPPORTED
+            }
         }
-        let .Some(rn) = wb_stage_wstr(cur, rem, remote) else { return WB_ERR_INVALID_PARAMETER }
-        let r_va = cur; cur += rn; rem -= rn
-        let u_va: u64 = 0u64
-        if user is .Some(u) && !u.is_empty() {
-            let .Some(n) = wb_stage_wstr(cur, rem, u) else { return WB_ERR_INVALID_PARAMETER }
-            u_va = cur; cur += n; rem -= n
-        }
-        let p_va: u64 = 0u64
-        if !provider.is_empty() {
-            let .Some(n) = wb_stage_wstr(cur, rem, provider) else { return WB_ERR_INVALID_PARAMETER }
-            p_va = cur; cur += n; rem -= n
-        }
-        port_guest_mem.GuestMemSys.wr_u32(nr + 4u64, 1u32) // RESOURCETYPE_DISK
-        port_guest_mem.GuestMemSys.wr_u64(nr + 16u64, d_va)
-        port_guest_mem.GuestMemSys.wr_u64(nr + 24u64, r_va)
-        port_guest_mem.GuestMemSys.wr_u64(nr + 40u64, p_va)
-        let a: [u64; 4] = [nr, 0u64, u_va, 0u64]
-        if wb_op(port_wave_abi.WAVE_OP_NET_WNET_RPC, 4u64, a) is .Some(r) { wb_u32(r.r0) } else { WB_ERR_NOT_SUPPORTED }
     }
     fn mpr_remove_if_remote(key: str, force: u32, expected_remote: Option<str>) -> u32 {
         let .Some(sc) = wb_scratch_alloc(key.len() * 2u64 + 2080u64) else { return WB_ERR_NOT_ENOUGH_MEMORY }

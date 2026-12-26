@@ -187,20 +187,22 @@ priv layer WaveMapi32CoreHost(
 
     fn validate_owner_window(hwnd: u64) -> Result<(), u32> {
         if hwnd == 0u64 { return .Ok(()) }
-        if !wb_is_window(hwnd) { return .Err(WB_ERR_INVALID_WINDOW) }
+        let full = wb_full_window_handle(hwnd)
+        if !wb_is_window(full) { return .Err(WB_ERR_INVALID_WINDOW) }
         let cur = match wb_pid_tid() { .Some((_, t)) => t, .None => 0u32 }
-        let .Some(tid) = wb_window_tid(hwnd) else { return .Err(WB_ERR_INVALID_WINDOW) }
+        let .Some(tid) = wb_window_tid(full) else { return .Err(WB_ERR_INVALID_WINDOW) }
         if cur != 0u32 && tid != cur { return .Err(WB_ERR_INVALID_THREAD_ID) }
         .Ok(())
     }
 
     fn present_modal_dialog(owner: u64, caption: str, body: str, flags: u32) -> i32 {
         if !wb_is_interactive() { return -1i32 }
+        let full_owner = wb_full_window_handle(owner)
         let .Some(sc) = wb_scratch_alloc((caption.len() + body.len()) * 2u64 + 32u64) else { return -1i32 }
         defer wb_scratch_free(sc)
         let .Some(n1) = wb_stage_wstr(sc.0, sc.1, body) else { return -1i32 }
         if wb_stage_wstr(sc.0 + n1, sc.1 - n1, caption).is_none() { return -1i32 }
-        let a: [u64; 4] = [owner, sc.0, sc.0 + n1, flags.to_u64()]
+        let a: [u64; 4] = [full_owner, sc.0, sc.0 + n1, flags.to_u64()]
         if wb_op(port_wave_abi.WAVE_OP_USER32_TIMER_HOOK, 2u64, a) is .Some(r) { wb_i32(r.r0) } else { -1i32 }
     }
 
@@ -1053,11 +1055,12 @@ priv layer WaveMapi32ExtHost(
     fn is_native_interactive() -> bool { wb_is_interactive() }
     fn validate_owner_window(hwnd: u64) -> win32_mapi32_ext.HostOwnerResult {
         if hwnd == 0u64 { return .None }
-        if !wb_is_window(hwnd) { return .Invalid(WB_ERR_INVALID_WINDOW) }
+        let full = wb_full_window_handle(hwnd)
+        if !wb_is_window(full) { return .Invalid(WB_ERR_INVALID_WINDOW) }
         let cur = match wb_pid_tid() { .Some((_, t)) => t, .None => 0u32 }
-        let .Some(tid) = wb_window_tid(hwnd) else { return .Invalid(WB_ERR_INVALID_WINDOW) }
+        let .Some(tid) = wb_window_tid(full) else { return .Invalid(WB_ERR_INVALID_WINDOW) }
         if cur != 0u32 && tid != cur { return .Invalid(WB_ERR_INVALID_THREAD_ID) }
-        .Valid(hwnd)
+        .Valid(full)
     }
     fn output_watch_acquire(addr: u64, len: u64) -> u64 { wb_output_watch_acquire(addr, len) }
     fn output_watch_commit_pair(wi: u64, ia: u64, iv: u64, wc: u64, ca: u64, cv: u32) -> bool {
@@ -1065,7 +1068,16 @@ priv layer WaveMapi32ExtHost(
     }
     fn output_watch_release(watch: u64) { wb_output_watch_release(watch) }
     fn dialog_box_indirect_param_w(template_va: u64, owner: u64, dlgproc_va: u64, lparam: u64) -> i64 {
-        let a: [u64; 5] = [0u64, template_va, owner, dlgproc_va, lparam]
+        // Refuse same-slot (`0x7B`) modal dialog procedures while `BMAPIAddress`
+        // holds slot `0x7B` and `DialogBoxIndirectParamW` lacks `WS_VISIBLE` /
+        // `GetDlgItem` wiring in `win32-user-gdi-advapi/ext_boot.blood` (would
+        // wedge in the modal pump).
+        if (dlgproc_va & BAND_PREFIX_MASK) == BAND_PREFIX_VAL && slot_of(dlgproc_va) == 0x7Bu64 {
+            win32_rt_base.tls_set_last_error(1459u32)
+            return -1i64
+        }
+        let full_owner = wb_full_window_handle(owner)
+        let a: [u64; 5] = [0u64, template_va, full_owner, dlgproc_va, lparam]
         match wb_call_export("user32.dll", "DialogBoxIndirectParamW", a) { .Some(v) => v.cast_signed(), .None => -1i64 }
     }
     fn end_dialog(hwnd: u64, result: i64) {
@@ -1089,13 +1101,15 @@ priv layer WaveMapi32ExtHost(
         if wb_op(port_wave_abi.WAVE_OP_USER32_WINDOW_MUTATE, 7u64, a) is .Some(r) { r.r0 } else { 0u64 }
     }
     fn window_identity(hwnd: u64) -> u64 {
-        if !wb_is_window(hwnd) { return 0u64 }
+        let full = wb_full_window_handle(hwnd)
+        if !wb_is_window(full) { return 0u64 }
         let cur = match wb_pid_tid() { .Some((_, t)) => t, .None => 0u32 }
-        if wb_window_tid(hwnd) is .Some(tid) && (cur == 0u32 || tid == cur) { hwnd } else { 0u64 }
+        if wb_window_tid(full) is .Some(tid) && (cur == 0u32 || tid == cur) { full } else { 0u64 }
     }
     fn window_is_visible_live(hwnd: u64, expected_id: u64) -> bool {
-        if hwnd == 0u64 || hwnd != expected_id || !wb_is_window(hwnd) { return false }
-        let a: [u64; 1] = [hwnd]
+        let full = wb_full_window_handle(hwnd)
+        if full == 0u64 || full != expected_id || !wb_is_window(full) { return false }
+        let a: [u64; 1] = [full]
         (wb_call_export("user32.dll", "IsWindowVisible", a) ?? 0u64) != 0u64
     }
     fn verify_system_listbox(dlg_hwnd: u64, list_hwnd: u64, expected_id: u64) -> u64 {

@@ -1,0 +1,282 @@
+// SPDX-License-Identifier: MIT OR Apache-2.0
+/// Wave 25 (`W5-C + W6-E`) auxiliary `WaveHost` v2 helpers for
+/// `win32_shard_netras` (split out of `host_bridge_w25.blood` to stay well
+/// below 1,500 LOC):
+/// - `wb_w25_sh_create_stream_on_file`: routes `SHCreateStreamOnFileEx` calls
+///   through `shcore.dll!SHCreateStreamOnFileW` (avoiding the off-limits
+///   `win32-shell-misc/shcore.blood:201` `E_NOTIMPL` shadow) while preserving
+///   `CREATE_NEW` (`create && (grf_mode & STGM_CREATE) == 0`) semantics.
+/// - `wb_w25_enum_adapters_mib`: reads `WAVE_OP_NET_MIB_OP` (`0x1109`) subop
+///   `1` (`op_enum_interfaces`, `getifaddrs`) so `dhcpcsvc.dll` sees real OS
+///   interface names such as `"lo0"` instead of `GetAdaptersAddresses` GUIDs.
+///
+/// Any new shared-handle `kind` IDs added here belong strictly inside
+/// `0x250F_0010..=0x250F_007F`.
+namespace win32_shard_netras
+
+priv const WB_W25_STGM_CREATE: u32 = 0x1000u32
+priv const WB_W25_ERR_FILE_EXISTS: u32 = 80u32
+priv const WB_W25_ERR_CANT_OPEN_ANONYMOUS: u32 = 1347u32
+priv const WB_W25_IFF_UP: u32 = 0x1u32
+
+// Reserved `W5-C + W6-E` shared-handle `kind` ID (`0x250F_0010..=0x250F_007F`).
+priv const WB_KIND_W25_RTUTILS_THR: u64 = 0x250F_0010u64
+
+priv fn wb_w25_sh_create_stream_on_file(
+    win_path: str,
+    grf_mode: u32,
+    create: bool,
+) -> Option<(i32, u64)> needs {
+    port_guest_mem.GuestMemSys,
+    port_wave_abi.WaveHostSys,
+} {
+    let eff_mode = grf_mode
+    if create && (grf_mode & WB_W25_STGM_CREATE) == 0u32 {
+        let saved = wb_last_err()
+        let attrs = wb_file_attrs(win_path)
+        win32_rt_base.tls_set_last_error(saved)
+        if attrs != WB_INVALID_ATTRS {
+            return .Some((wb_hr_win32(WB_W25_ERR_FILE_EXISTS), 0u64))
+        }
+        eff_mode = grf_mode | WB_W25_STGM_CREATE
+    }
+    let sc = wb_scratch_alloc(win_path.len() * 2u64 + 32u64)?
+    defer wb_scratch_free(sc)
+    if wb_stage_wstr(sc.0 + 8u64, sc.1 - 8u64, win_path).is_none() { return .None }
+    port_guest_mem.GuestMemSys.wr_u64(sc.0, 0u64)
+    let a: [u64; 3] = [sc.0 + 8u64, eff_mode.to_u64(), sc.0]
+    let hr_u = wb_call_export("shcore.dll", "SHCreateStreamOnFileW", a)?
+    .Some((wb_i32(hr_u), port_guest_mem.GuestMemSys.rd_u64(sc.0)))
+}
+
+priv fn wb_w25_enum_adapters_mib() -> Result<Vec<WbAdapter>, u32> needs {
+    port_guest_mem.GuestMemSys,
+    port_wave_abi.WaveHostSys,
+} {
+    let a: [u64; 0] = []
+    let empty: [u8; 0] = []
+    let (rc, rep, raw) = w25_op_buf_rc(
+        port_wave_abi.WAVE_OP_NET_MIB_OP,
+        1u64,
+        a,
+        empty,
+        16_384u64,
+        WB_W25_MAX_MIB_IO,
+        true,
+    )
+    if rc != port_wave_abi.WAVE_HOST_OK {
+        return .Err(w25_aux_err(rc, rep, WB_ERR_NOT_SUPPORTED))
+    }
+    let sl = raw.view_of()
+    let .Some(cnt_u) = w25_rd_u32(sl, 0u64) else { return .Err(WB_ERR_INVALID_PARAMETER) }
+    let cnt = std.num.min(cnt_u.to_u64(), 1024u64)
+    let out: Vec<WbAdapter> = Vec.with_capacity(cnt)
+    let off: u64 = 4u64
+    for _ in 0u64..cnt {
+        if off > sl.len() || sl.len() - off < 70u64 { return .Err(WB_ERR_INVALID_PARAMETER) }
+        let idx = w25_rd_u32(sl, off + 0u64) ?? 0u32
+        let flags = w25_rd_u32(sl, off + 4u64) ?? 0u32
+        let if_type = w25_rd_u32(sl, off + 8u64) ?? 0u32
+        let mtu = w25_rd_u32(sl, off + 12u64) ?? 0u32
+        let speed = w25_rd_u64(sl, off + 24u64) ?? 0u64
+        let mac_len = std.num.min(sl[off + 32u64].to_u64(), 32u64)
+        let mac: [u8; 32] = [0u8; 32]
+        for k in 0u64..mac_len { mac[k] = sl[off + 36u64 + k] }
+        let nlen = (w25_rd_u16(sl, off + 68u64) ?? 0u16).to_u64()
+        off += 70u64
+        if nlen > sl.len() - off { return .Err(WB_ERR_INVALID_PARAMETER) }
+        let name = std.text.from_utf8_lossy(sl[off..(off + nlen)])
+        off += nlen
+        let .Some(nv4_u) = w25_rd_u16(sl, off) else { return .Err(WB_ERR_INVALID_PARAMETER) }
+        off += 2u64
+        let nv4 = nv4_u.to_u64()
+        let v4: Vec<WbAddrV4> = Vec.with_capacity(std.num.min(nv4, 64u64))
+        for _ in 0u64..nv4 {
+            if sl.len() - off < 12u64 { return .Err(WB_ERR_INVALID_PARAMETER) }
+            let ip: [u8; 4] = [sl[off], sl[off + 1u64], sl[off + 2u64], sl[off + 3u64]]
+            let plen = sl[off + 8u64]
+            if v4.len() < 128u64 { v4.push(WbAddrV4 { addr: ip, prefix: plen }) }
+            off += 12u64
+        }
+        let .Some(nv6_u) = w25_rd_u16(sl, off) else { return .Err(WB_ERR_INVALID_PARAMETER) }
+        off += 2u64
+        let nv6 = nv6_u.to_u64()
+        let v6: Vec<WbAddrV6> = Vec.with_capacity(std.num.min(nv6, 64u64))
+        for _ in 0u64..nv6 {
+            if sl.len() - off < 24u64 { return .Err(WB_ERR_INVALID_PARAMETER) }
+            let ip6: [u8; 16] = [0u8; 16]
+            for k in 0u64..16u64 { ip6[k] = sl[off + k] }
+            let scope = w25_rd_u32(sl, off + 16u64) ?? 0u32
+            let plen = sl[off + 20u64]
+            if v6.len() < 128u64 { v6.push(WbAddrV6 { addr: ip6, scope_id: scope, prefix: plen }) }
+            off += 24u64
+        }
+        let oper: u32 = if (flags & WB_W25_IFF_UP) != 0u32 { 1u32 } else { 2u32 }
+        out.push(WbAdapter {
+            name: move name
+            index: idx
+            flags
+            mac
+            mac_len
+            if_type
+            oper_status: oper
+            mtu
+            speed
+            v4: move v4
+            v6: move v6
+        })
+    }
+    .Ok(move out)
+}
+
+priv fn wb_w25_rtutils_waiter_va() -> u64 {
+    win32_t3_net_ras_5.DISPATCH_BASE
+        + (win32_t3_net_ras_5.CALLBACK_BASE_INDEX + win32_t3_net_ras_5.CB_RTUTILS_WAITER)
+        * win32_t3_net_ras_5.DISPATCH_STRIDE
+}
+
+/// Signal the `rtutils.dll` wait event and lazily spawn the background waiter
+/// thread on `CB_RTUTILS_WAITER` while slot `0xA8` is held by the caller.
+/// The waiter clears `WB_KIND_W25_RTUTILS_THR` while holding slot `0xA8` before
+/// exiting, avoiding any lost-wakeup race.
+priv fn wb_w25_rtutils_notify_and_spawn() needs {
+    port_guest_mem.GuestMemSys,
+    port_wave_abi.WaveHostSys,
+} {
+    let saved = wb_last_err()
+    defer win32_rt_base.tls_set_last_error(saved)
+    let ev: u64 = 0u64
+    if wb_shared_lookup(WB_KIND_W25_RTUTILS_WAIT, 0u64) is .Some((existing, gen)) && existing != 0u64 {
+        ev = existing
+        let _ = wb_event_set(ev)
+        let _ = wb_shared_reg(WB_KIND_W25_RTUTILS_WAIT, 0u64, ev, gen + 1u64)
+    } else {
+        ev = wb_event_create(false, false, .None)
+        if ev == 0u64 { return }
+        if !wb_shared_reg(WB_KIND_W25_RTUTILS_WAIT, 0u64, ev, 1u64) {
+            let _ = wb_close_handle(ev)
+            return
+        }
+        let _ = wb_event_set(ev)
+    }
+    let running = match wb_shared_lookup(WB_KIND_W25_RTUTILS_THR, 0u64) {
+        .Some((flag, _)) => flag != 0u64
+        .None => false
+    }
+    if running { return }
+    if !wb_shared_reg(WB_KIND_W25_RTUTILS_THR, 0u64, 1u64, 0u64) { return }
+    let ta: [u64; 6] = [0u64, 0u64, wb_w25_rtutils_waiter_va(), ev, 0u64, 0u64]
+    let ht = match wb_op(port_wave_abi.WAVE_OP_THREAD_SPAWN, 0u64, ta) {
+        .Some(r) => r.r0
+        .None => 0u64
+    }
+    if ht != 0u64 {
+        let _ = wb_close_handle(ht)
+    } else {
+        let _ = wb_shared_reg(WB_KIND_W25_RTUTILS_THR, 0u64, 0u64, 0u64)
+    }
+}
+
+priv fn wb_w25_rtutils_waiter_loop(
+    sh: std.sync.Shared<port_wave_abi.ShardPkgTable>,
+    ev: u64,
+) -> u64 needs {
+    port_guest_mem.GuestMemSys,
+    port_wave_abi.WaveHostSys,
+    win32_t3_net_ras_5.NetRas5StateLease,
+} {
+    loop {
+        let .Some(st) = win32_t3_net_ras_5.NetRas5StateLease.take() else {
+            let _ = wb_shared_reg(WB_KIND_W25_RTUTILS_THR, 0u64, 0u64, 0u64)
+            return 0u64
+        }
+        if st.destroyed {
+            let _ = wb_shared_reg(WB_KIND_W25_RTUTILS_THR, 0u64, 0u64, 0u64)
+            win32_t3_net_ras_5.NetRas5StateLease.put(move st)
+            return 0u64
+        }
+        let (jobs, wait_ms, keep) = provide { WaveNetRas5Host(sh.share()) } {
+            win32_t3_net_ras_5.rtutils_poll_step(mut st)
+        }
+        if !keep {
+            let _ = wb_shared_reg(WB_KIND_W25_RTUTILS_THR, 0u64, 0u64, 0u64)
+        }
+        win32_t3_net_ras_5.NetRas5StateLease.put(move st)
+        let had_jobs = !jobs.is_empty()
+        for job in move jobs {
+            let qa: [u64; 3] = [job.0, job.1, 0u64]
+            let _ = wb_op(port_wave_abi.WAVE_OP_TP_SUBMIT_WORK, 4u64, qa)
+        }
+        if !keep { return 0u64 }
+        if !had_jobs && ev != 0u64 {
+            let _ = wb_wait_single(ev, wait_ms)
+        }
+    }
+}
+
+priv fn wb_w25_check_token_sid(sid: [u8]) -> bool needs {
+    port_guest_mem.GuestMemSys,
+    port_wave_abi.WaveHostSys,
+} {
+    if sid.len() > 24u64 { return false }
+    let saved = wb_last_err()
+    defer win32_rt_base.tls_set_last_error(saved)
+    let .Some(sc) = wb_scratch_alloc(32u64) else { return false }
+    defer wb_scratch_free(sc)
+    let va = sc.0
+    for i in 0u64..sid.len() {
+        port_guest_mem.GuestMemSys.wr_u8(va + i, sid[i])
+    }
+    port_guest_mem.GuestMemSys.wr_u32(va + 24u64, 0u32)
+    let a: [u64; 3] = [0u64, va, va + 24u64]
+    let .Some(r) = wb_op(port_wave_abi.WAVE_OP_SEC_TOKEN_INFO, 1u64, a) else { return false }
+    r.r0 != 0u64 && port_guest_mem.GuestMemSys.rd_u32(va + 24u64) != 0u32
+}
+
+/// Detect an active anonymous thread impersonation token set via
+/// `ImpersonateAnonymousToken`: `win32-user-gdi-advapi`'s `CheckTokenMembership`
+/// inspects the default process token, whereas `advapi32.dll!OpenThreadToken`
+/// fails with `ERROR_CANT_OPEN_ANONYMOUS` (1347) on an anonymous thread token.
+priv fn wb_w25_is_anonymous_thread() -> bool needs {
+    port_guest_mem.GuestMemSys,
+    port_wave_abi.WaveHostSys,
+} {
+    let saved = wb_last_err()
+    defer win32_rt_base.tls_set_last_error(saved)
+    let .Some(sc) = wb_scratch_alloc(16u64) else { return false }
+    defer wb_scratch_free(sc)
+    port_guest_mem.GuestMemSys.wr_u64(sc.0, 0u64)
+    // GetCurrentThread() = -2, TOKEN_QUERY = 8, OpenAsSelf = TRUE (1).
+    let oa: [u64; 4] = [0xFFFF_FFFF_FFFF_FFFEu64, 8u64, 1u64, sc.0]
+    if wb_call_export("advapi32.dll", "OpenThreadToken", oa) is .Some(ok) {
+        if ok != 0u64 {
+            let ht = port_guest_mem.GuestMemSys.rd_u64(sc.0)
+            if ht != 0u64 { let _ = wb_close_handle(ht) }
+        } else if wb_last_err() == WB_W25_ERR_CANT_OPEN_ANONYMOUS {
+            return true
+        }
+    }
+    false
+}
+
+priv fn wb_w25_is_dhcp_admin() -> bool needs {
+    port_guest_mem.GuestMemSys,
+    port_wave_abi.WaveHostSys,
+} {
+    if wb_w25_is_anonymous_thread() { return false }
+    if wb_is_admin() { return true }
+    // S-1-5-32-556 (BUILTIN\Network Configuration Operators).
+    let sid_netcfg: [u8; 16] = [1u8, 2u8, 0u8, 0u8, 0u8, 0u8, 0u8, 5u8, 32u8, 0u8, 0u8, 0u8, 44u8, 2u8, 0u8, 0u8]
+    wb_w25_check_token_sid(sid_netcfg)
+}
+
+priv fn wb_w25_is_guest_authenticated() -> bool needs {
+    port_guest_mem.GuestMemSys,
+    port_wave_abi.WaveHostSys,
+} {
+    if wb_w25_is_anonymous_thread() { return false }
+    // S-1-5-11 (NT AUTHORITY\Authenticated Users).
+    let sid_auth: [u8; 12] = [1u8, 1u8, 0u8, 0u8, 0u8, 0u8, 0u8, 5u8, 11u8, 0u8, 0u8, 0u8]
+    if wb_w25_check_token_sid(sid_auth) { return true }
+    wb_w25_is_dhcp_admin()
+}

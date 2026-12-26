@@ -108,16 +108,11 @@ priv layer WaveInetCommCoreHost(
     fn sh_create_stream_on_file_ex(
         path: str,
         grf_mode: u32,
-        attrs: u32,
+        _attrs: u32,
         create: bool,
     ) -> win32_inetcomm_core.HostI32PtrResult {
-        let .Some(sc) = wb_scratch_alloc(path.len() * 2u64 + 32u64) else { return .Unavailable }
-        defer wb_scratch_free(sc)
-        if wb_stage_wstr(sc.0 + 8u64, sc.1 - 8u64, path).is_none() { return .Unavailable }
-        port_guest_mem.GuestMemSys.wr_u64(sc.0, 0u64)
-        let a: [u64; 6] = [sc.0 + 8u64, grf_mode.to_u64(), attrs.to_u64(), if create { 1u64 } else { 0u64 }, 0u64, sc.0]
-        match wb_call_export("shcore.dll", "SHCreateStreamOnFileEx", a) {
-            .Some(hr_u) => .Handled { hr: wb_i32(hr_u), ptr: port_guest_mem.GuestMemSys.rd_u64(sc.0) }
+        match wb_w25_sh_create_stream_on_file(path, grf_mode, create) {
+            .Some((hr, ptr)) => .Handled { hr, ptr }
             .None => .Unavailable
         }
     }
@@ -736,30 +731,18 @@ priv layer WaveInetcommExtHost(
         port_guest_mem.GuestMemSys.wr_u32(cch_va, 2048u32)
         let a: [u64; 5] = [p1, p2, out_va, cch_va, 0u64]
         let hr = wb_i32(wb_call_export("shlwapi.dll", "UrlCombineW", a)?)
-        if hr < 0i32 { .None } else { .Some(wb_read_wstr(out_va, port_guest_mem.GuestMemSys.rd_u32(cch_va).to_u64())) }
+        if hr < 0i32 { .None } else { .Some(wb_read_wstr(out_va, std.num.min(port_guest_mem.GuestMemSys.rd_u32(cch_va).to_u64() + 1u64, 2048u64))) }
     }
 
     fn create_file_stream_write(win_path: str) -> Result<u64, i32> {
-        let .Some(sc) = wb_scratch_alloc(win_path.len() * 2u64 + 32u64) else { return .Err(WB_E_OUTOFMEMORY) }
-        defer wb_scratch_free(sc)
-        if wb_stage_wstr(sc.0 + 8u64, sc.1 - 8u64, win_path).is_none() { return .Err(WB_E_INVALIDARG) }
-        port_guest_mem.GuestMemSys.wr_u64(sc.0, 0u64)
         // STGM_WRITE | STGM_CREATE | STGM_SHARE_EXCLUSIVE = 0x1011
-        let a: [u64; 6] = [sc.0 + 8u64, 0x1011u64, 0x80u64, 1u64, 0u64, sc.0]
-        let .Some(hr_u) = wb_call_export("shcore.dll", "SHCreateStreamOnFileEx", a) else { return .Err(WB_E_NOTIMPL) }
-        let hr = wb_i32(hr_u)
-        if hr < 0i32 { .Err(hr) } else { .Ok(port_guest_mem.GuestMemSys.rd_u64(sc.0)) }
+        let .Some((hr, ptr)) = wb_w25_sh_create_stream_on_file(win_path, 0x1011u32, true) else { return .Err(WB_E_NOTIMPL) }
+        if hr < 0i32 { .Err(hr) } else { .Ok(ptr) }
     }
 
     fn create_file_stream_read(win_path: str) -> Result<u64, i32> {
-        let .Some(sc) = wb_scratch_alloc(win_path.len() * 2u64 + 32u64) else { return .Err(WB_E_OUTOFMEMORY) }
-        defer wb_scratch_free(sc)
-        if wb_stage_wstr(sc.0 + 8u64, sc.1 - 8u64, win_path).is_none() { return .Err(WB_E_INVALIDARG) }
-        port_guest_mem.GuestMemSys.wr_u64(sc.0, 0u64)
-        let a: [u64; 6] = [sc.0 + 8u64, 0x20u64, 0x80u64, 0u64, 0u64, sc.0]
-        let .Some(hr_u) = wb_call_export("shcore.dll", "SHCreateStreamOnFileEx", a) else { return .Err(WB_E_NOTIMPL) }
-        let hr = wb_i32(hr_u)
-        if hr < 0i32 { .Err(hr) } else { .Ok(port_guest_mem.GuestMemSys.rd_u64(sc.0)) }
+        let .Some((hr, ptr)) = wb_w25_sh_create_stream_on_file(win_path, 0x20u32, false) else { return .Err(WB_E_NOTIMPL) }
+        if hr < 0i32 { .Err(hr) } else { .Ok(ptr) }
     }
 
     fn is_local_guest_mount_path(win_path: str) -> bool {

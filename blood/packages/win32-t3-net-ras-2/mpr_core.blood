@@ -507,6 +507,50 @@ pub fn mpr_add_connection_impl(
     .Ok((move assigned_local, remote, gen))
 }
 
+/// Bind `drive` (e.g. `"T:"`) to an existing active disk connection matching
+/// `remote` and `user` without rejecting redirector provider names such as
+/// `"Web Client Network"` (matches `crates/win32-rt/src/misc/mpr/uses.rs`).
+pub fn mpr_alias_disk(
+    mut st: Win32T3NetRas2State,
+    drive: str,
+    remote: str,
+    user: Option<str>,
+    provider: str,
+) -> u32 {
+    if !mpr_is_valid_drive(drive) { return WN_BAD_LOCALNAME }
+    let key = mpr_canonical_key(drive)
+    if st.mpr_active.contains(key) { return WN_ALREADY_CONNECTED }
+    if mpr_conflicts_with_profile(st, key, remote) { return WN_DEVICE_ALREADY_REMEMBERED }
+    let want_user = match user {
+        .Some(u) => u.clone()
+        .None => ""
+    }
+    let found: Option<MprConnection> = .None
+    let keys = st.mpr_active.keys_view()
+    for i in 0u64..keys.len() {
+        if st.mpr_active.get_view(keys[i]) is .Some(row) {
+            let row_user = match row.user_name {
+                .Some(u) => u.clone()
+                .None => ""
+            }
+            if row.resource_type == RESOURCETYPE_DISK
+                && ascii_eq_ci(row.remote_name, remote)
+                && ascii_eq_ci(row_user, want_user)
+            {
+                found = .Some(mpr_clone_conn(row))
+                break
+            }
+        }
+    }
+    let .Some(src) = move found else { return WN_NOT_CONNECTED }
+    src.local_name = .Some(key.clone())
+    src.provider = provider.clone()
+    src.use_count = 1u32
+    src.generation = next_mpr_gen(mut st)
+    st.mpr_active.insert(key, move src)
+    WN_SUCCESS
+}
+
 pub fn mpr_cancel_locked(mut st: Win32T3NetRas2State, key: str, flags: u32) -> u32 {
     let removed_active = st.mpr_active.remove(key).is_some()
     let removed_rem = if (flags & CONNECT_UPDATE_PROFILE) != 0u32 {

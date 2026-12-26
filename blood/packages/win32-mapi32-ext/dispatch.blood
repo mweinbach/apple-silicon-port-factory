@@ -20,8 +20,8 @@
 /// arguments and returns only (max 12 args; zero XMM).
 namespace win32_mapi32_ext
 
-/// ASCII-sorted `mapi32.dll` local `.FnPtr` export names (slot IDs `0..54`).
-pub const MAPI32_EXPORT_NAMES: [str; 54] = [
+/// ASCII-sorted `mapi32.dll` local `.FnPtr` export names (slot IDs `0..59`).
+pub const MAPI32_EXPORT_NAMES: [str; 59] = [
     "BMAPIAddress"
     "BMAPIFindNext"
     "BMAPIGetAddress"
@@ -50,11 +50,16 @@ pub const MAPI32_EXPORT_NAMES: [str; 54] = [
     "HrThisThreadAdviseSink"
     "HrThisThreadAdviseSink@8"
     "HrValidateParameters@8"
+    "MAPIAddress"
     "MAPIDeinitIdle@0"
+    "MAPIDetails"
     "MAPIFindNext"
     "MAPIInitIdle@4"
     "MAPIReadMail"
     "MAPISaveMail"
+    "MAPISendDocuments"
+    "MAPISendMail"
+    "MAPISendMailW"
     "MapStorageSCode@4"
     "OpenIMsgOnIStg@44"
     "OpenIMsgSession@12"
@@ -79,16 +84,17 @@ pub const MAPI32_EXPORT_NAMES: [str; 54] = [
 ]
 
 /// Fixed PE32+ ordinals aligned with `MAPI32_EXPORT_NAMES` (`0` = no fixed ordinal).
-pub const MAPI32_EXPORT_ORDINALS: [u16; 54] = [
+pub const MAPI32_EXPORT_ORDINALS: [u16; 59] = [
     225u16, 224u16, 226u16, 223u16, 222u16, 228u16, 221u16, 220u16, 46u16,
     206u16, 55u16, 197u16, 61u16, 54u16, 53u16, 204u16, 191u16, 178u16,
     189u16, 205u16, 127u16, 52u16, 200u16, 0u16, 239u16, 0u16, 42u16,
-    241u16, 50u16, 214u16, 49u16, 213u16, 212u16, 201u16, 198u16, 196u16,
-    165u16, 164u16, 244u16, 202u16, 203u16, 166u16, 199u16, 162u16, 158u16,
-    159u16, 156u16, 157u16, 160u16, 161u16, 163u16, 73u16, 188u16, 187u16,
+    241u16, 217u16, 50u16, 218u16, 214u16, 49u16, 213u16, 212u16, 208u16,
+    211u16, 256u16, 201u16, 198u16, 196u16, 165u16, 164u16, 244u16, 202u16,
+    203u16, 166u16, 199u16, 162u16, 158u16, 159u16, 156u16, 157u16, 160u16,
+    161u16, 163u16, 73u16, 188u16, 187u16,
 ]
 
-/// ASCII-sorted `mapistub.dll` local `.FnPtr` export names (slot IDs `54..56`).
+/// ASCII-sorted `mapistub.dll` local `.FnPtr` export names (slot IDs `59..61`).
 pub const MAPISTUB_EXPORT_NAMES: [str; 2] = [
     "DllCanUnloadNow"
     "DllGetClassObject"
@@ -97,9 +103,10 @@ pub const MAPISTUB_EXPORT_NAMES: [str; 2] = [
 /// Fixed PE32+ ordinals aligned with `MAPISTUB_EXPORT_NAMES`.
 pub const MAPISTUB_EXPORT_ORDINALS: [u16; 2] = [28u16, 27u16]
 
-/// `winemapi.dll` local `.FnPtr` export name (slot ID `56`).
-pub const WINEMAPI_EXPORT_NAMES: [str; 1] = [
+/// ASCII-sorted `winemapi.dll` local `.FnPtr` export names (slot IDs `61..63`).
+pub const WINEMAPI_EXPORT_NAMES: [str; 2] = [
     "MAPIResolveName"
+    "MAPISendMail"
 ]
 
 /// Return the owning lowercase DLL name for local `.FnPtr` slot ID `0..EXPORT_COUNT`.
@@ -357,35 +364,40 @@ pub fn dispatch_by_id_with_host(
         23u32 | 24u32 => .Some(hr_ret(op_hr_dispatch_notifications(mut state, a.u32(0u64))))
         25u32 | 26u32 => .Some(hr_ret(op_hr_this_thread_advise_sink(mut state, a.rcx, a.rdx)))
         27u32 => .Some(hr_ret(op_cpp_validate_parameters(state, a.u32(0u64), a.rdx)))
-        28u32 => { op_mapi_deinit_idle(mut state); .Some(0u64) }
-        29u32 => .Some(op_mapi_find_next(a.rcx, a.rdx, a.r8, a.r9, a.u32(4u64), a.u32(5u64), a.arg(6u64)).to_u64())
-        30u32 => .Some(hr_ret(op_mapi_init_idle(mut state, a.rcx)))
-        31u32 => .Some(op_mapi_read_mail(a.rcx, a.rdx, a.r8, a.u32(3u64), a.u32(4u64), a.arg(5u64)).to_u64())
-        32u32 => .Some(op_mapi_save_mail(a.rcx, a.rdx, a.r8, a.u32(3u64), a.u32(4u64), a.arg(5u64)).to_u64())
-        33u32 => .Some(hr_ret(op_map_storage_scode(a.i32(0u64))))
-        34u32 => .Some(hr_ret(op_open_imsg_on_istg(mut state, a)))
-        35u32 => .Some(hr_ret(op_open_imsg_session(mut state, a.rcx, a.u32(1u64), a.r8)))
-        36u32 => .Some(hr_ret(op_sc_copy_notifications(a.i32(0u64), a.rdx, a.r8, a.r9)))
-        37u32 => .Some(hr_ret(op_sc_count_notifications(a.i32(0u64), a.rdx, a.r8)))
-        38u32 => .Some(hr_ret(op_sc_create_conversation_index(mut state, a.u32(0u64), a.rdx, a.r8, a.r9)))
-        39u32 => .Some(hr_ret(op_sc_mapix_from_cmc(mut state, a.u32(0u64), a.u32(1u64), a.r8, a.r9)))
-        40u32 => .Some(hr_ret(op_sc_mapix_from_smapi(mut state, a.rcx, a.u32(1u64), a.r8, a.r9)))
-        41u32 => .Some(hr_ret(op_sc_reloc_notifications(a.i32(0u64), a.rdx, a.r8, a.r9, a.arg(4u64))))
-        42u32 => .Some(hr_ret(op_set_attrib_imsg_on_istg(mut state, a.rcx, a.rdx, a.r8, a.r9)))
-        43u32 => { op_unkobj_co_free(a.rcx, a.rdx); .Some(0u64) }
-        44u32 => { op_unkobj_free(state, a.rcx, a.rdx); .Some(0u64) }
-        45u32 => { op_unkobj_free_rows(state, a.rcx, a.rdx); .Some(0u64) }
-        46u32 => .Some(hr_ret(op_unkobj_sc_allocate(mut state, a.rcx, a.u32(1u64), a.r8)))
-        47u32 => .Some(hr_ret(op_unkobj_sc_allocate_more(mut state, a.rcx, a.u32(1u64), a.r8, a.r9)))
-        48u32 => .Some(hr_ret(op_unkobj_sc_co_allocate(a.rcx, a.u32(1u64), a.r8)))
-        49u32 => .Some(hr_ret(op_unkobj_sc_co_reallocate(a.rcx, a.u32(1u64), a.r8)))
-        50u32 => .Some(hr_ret(op_unkobj_sc_sz_from_ids_alloc(mut state, a.rcx, a.u32(1u64), a.u32(2u64), a.u32(3u64), a.arg(4u64))))
-        51u32 => .Some(hr_ret(op_wrap_store_entry_id(a.u32(0u64), a.rdx, a.u32(2u64), a.r9, a.arg(4u64), a.arg(5u64))))
-        52u32 => .Some(hr_ret(op_cpp_validate_parameters(state, a.u32(0u64), a.rdx)))
-        53u32 => .Some(hr_ret(op_validate_parameters(state, a.u32(0u64), a.rdx)))
-        54u32 => .Some(hr_ret(op_mapistub_dll_can_unload_now()))
-        55u32 => .Some(hr_ret(op_mapistub_dll_get_class_object(a.rcx, a.rdx, a.r8)))
-        56u32 => .Some(op_winemapi_resolve_name(a.rcx, a.rdx, a.r8, a.u32(3u64), a.u32(4u64), a.arg(5u64)).to_u64())
+        28u32 => .Some(op_mapi_address(a.arg(9u64), a.arg(10u64)).to_u64())
+        29u32 => { op_mapi_deinit_idle(mut state); .Some(0u64) }
+        30u32 => .Some(MAPI_E_NOT_SUPPORTED.to_u64())
+        31u32 => .Some(op_mapi_find_next(a.rcx, a.rdx, a.r8, a.r9, a.u32(4u64), a.u32(5u64), a.arg(6u64)).to_u64())
+        32u32 => .Some(hr_ret(op_mapi_init_idle(mut state, a.rcx)))
+        33u32 => .Some(op_mapi_read_mail(a.rcx, a.rdx, a.r8, a.u32(3u64), a.u32(4u64), a.arg(5u64)).to_u64())
+        34u32 => .Some(op_mapi_save_mail(a.rcx, a.rdx, a.r8, a.u32(3u64), a.u32(4u64), a.arg(5u64)).to_u64())
+        35u32 => .Some(MAPI_E_NOT_SUPPORTED.to_u64())
+        36u32 | 37u32 => .Some(op_mapi_send_mail(a.r8).to_u64())
+        38u32 => .Some(hr_ret(op_map_storage_scode(a.i32(0u64))))
+        39u32 => .Some(hr_ret(op_open_imsg_on_istg(mut state, a)))
+        40u32 => .Some(hr_ret(op_open_imsg_session(mut state, a.rcx, a.u32(1u64), a.r8)))
+        41u32 => .Some(hr_ret(op_sc_copy_notifications(a.i32(0u64), a.rdx, a.r8, a.r9)))
+        42u32 => .Some(hr_ret(op_sc_count_notifications(a.i32(0u64), a.rdx, a.r8)))
+        43u32 => .Some(hr_ret(op_sc_create_conversation_index(mut state, a.u32(0u64), a.rdx, a.r8, a.r9)))
+        44u32 => .Some(hr_ret(op_sc_mapix_from_cmc(mut state, a.u32(0u64), a.u32(1u64), a.r8, a.r9)))
+        45u32 => .Some(hr_ret(op_sc_mapix_from_smapi(mut state, a.rcx, a.u32(1u64), a.r8, a.r9)))
+        46u32 => .Some(hr_ret(op_sc_reloc_notifications(a.i32(0u64), a.rdx, a.r8, a.r9, a.arg(4u64))))
+        47u32 => .Some(hr_ret(op_set_attrib_imsg_on_istg(mut state, a.rcx, a.rdx, a.r8, a.r9)))
+        48u32 => { op_unkobj_co_free(a.rcx, a.rdx); .Some(0u64) }
+        49u32 => { op_unkobj_free(state, a.rcx, a.rdx); .Some(0u64) }
+        50u32 => { op_unkobj_free_rows(state, a.rcx, a.rdx); .Some(0u64) }
+        51u32 => .Some(hr_ret(op_unkobj_sc_allocate(mut state, a.rcx, a.u32(1u64), a.r8)))
+        52u32 => .Some(hr_ret(op_unkobj_sc_allocate_more(mut state, a.rcx, a.u32(1u64), a.r8, a.r9)))
+        53u32 => .Some(hr_ret(op_unkobj_sc_co_allocate(a.rcx, a.u32(1u64), a.r8)))
+        54u32 => .Some(hr_ret(op_unkobj_sc_co_reallocate(a.rcx, a.u32(1u64), a.r8)))
+        55u32 => .Some(hr_ret(op_unkobj_sc_sz_from_ids_alloc(mut state, a.rcx, a.u32(1u64), a.u32(2u64), a.u32(3u64), a.arg(4u64))))
+        56u32 => .Some(hr_ret(op_wrap_store_entry_id(a.u32(0u64), a.rdx, a.u32(2u64), a.r9, a.arg(4u64), a.arg(5u64))))
+        57u32 => .Some(hr_ret(op_cpp_validate_parameters(state, a.u32(0u64), a.rdx)))
+        58u32 => .Some(hr_ret(op_validate_parameters(state, a.u32(0u64), a.rdx)))
+        59u32 => .Some(hr_ret(op_mapistub_dll_can_unload_now()))
+        60u32 => .Some(hr_ret(op_mapistub_dll_get_class_object(a.rcx, a.rdx, a.r8)))
+        61u32 => .Some(op_winemapi_resolve_name(a.rcx, a.rdx, a.r8, a.u32(3u64), a.u32(4u64), a.arg(5u64)).to_u64())
+        62u32 => .Some(op_winemapi_send_mail(a.r8).to_u64())
         _ => .None
     }
 }

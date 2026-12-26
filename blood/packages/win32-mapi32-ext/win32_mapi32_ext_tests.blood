@@ -842,11 +842,11 @@ test "status codes and dispatch band constants match Windows SDK" {
     assert DISPATCH_BASE == 0xFFFF_4000_7B00_0000u64
     assert DISPATCH_BAND_LIMIT == 0xFFFF_4000_7C00_0000u64
     assert DISPATCH_STRIDE == 16u64
-    assert EXPORT_COUNT == 57u64
-    assert FORWARD_COUNT == 248u64
+    assert EXPORT_COUNT == 63u64
+    assert FORWARD_COUNT == 256u64
     assert DATA_EXPORT_COUNT == 0u64
-    assert LOCAL_FIXED_ORDINAL_COUNT == 54u64
-    assert TOTAL_FIXED_ORDINAL_COUNT == 236u64
+    assert LOCAL_FIXED_ORDINAL_COUNT == 59u64
+    assert TOTAL_FIXED_ORDINAL_COUNT == 246u64
     assert EXPORT_DISPATCH_END < VTABLE_BASE
     assert DISPATCH_END == VTABLE_END
     assert DISPATCH_END < DISPATCH_BAND_LIMIT
@@ -898,15 +898,17 @@ test "export tables are strictly sorted and round-trip with VA decoders" {
         assert is_export_va(va) && !is_vtable_va(va) && is_dispatch_va(va)
         if ordinal_for_id(id).is_some() { local_ords += 1u64 }
     }
-    assert local_ords == 54u64
-    assert export_id_by_name("MAPI32.DLL", "WrapStoreEntryID@24") == .Some(51u32)
-    assert export_id_by_name("MAPISTUB.DLL", "DllCanUnloadNow") == .Some(54u32)
-    assert export_id_by_name("WINEMAPI.DLL", "MAPIResolveName") == .Some(56u32)
-    assert export_dll_by_id(57u32).is_none()
-    assert export_name_by_id(57u32).is_none()
-    assert export_va_by_id(57u32).is_none()
-    assert ordinal_for_id(56u32).is_none()
-    assert ordinal_for_id(57u32).is_none()
+    assert local_ords == 59u64
+    assert export_id_by_name("MAPI32.DLL", "WrapStoreEntryID@24") == .Some(56u32)
+    assert export_id_by_name("MAPISTUB.DLL", "DllCanUnloadNow") == .Some(59u32)
+    assert export_id_by_name("WINEMAPI.DLL", "MAPIResolveName") == .Some(61u32)
+    assert export_id_by_name("WINEMAPI.DLL", "MAPISendMail") == .Some(62u32)
+    assert export_dll_by_id(63u32).is_none()
+    assert export_name_by_id(63u32).is_none()
+    assert export_va_by_id(63u32).is_none()
+    assert ordinal_for_id(61u32).is_none()
+    assert ordinal_for_id(62u32).is_none()
+    assert ordinal_for_id(63u32).is_none()
     assert vtable_slot_from_va(WNDPROC_NOTIFY_VA) == .Some(VT_WNDPROC_NOTIFY.to_u32())
     assert vtable_slot_from_va(DLGPROC_ADDRESS_VA) == .Some(VT_DLGPROC_ADDRESS.to_u32())
     assert is_vtable_va(VTABLE_BASE) && is_dispatch_va(VTABLE_BASE) && !is_export_va(VTABLE_BASE)
@@ -920,9 +922,9 @@ test "register_exports handles 57 fn, 248 fwd, 236 ord, ordinal-only #8, and ide
     assert (try register_exports_at(mut reg, std.u64.MAX, 16u64)) is .Err(.AddressOverflow)
 
     let stats = register_exports(mut reg)
-    assert stats.fn_added == 57u64
-    assert stats.fwd_added == 248u64
-    assert stats.ord_added == 236u64
+    assert stats.fn_added == 63u64
+    assert stats.fwd_added == 256u64
+    assert stats.ord_added == 246u64
     assert stats.skipped_existing == 0u64
 
     // Ordinal-only -noname #8: strictly .Ordinal(8), never .Name("#8").
@@ -935,29 +937,31 @@ test "register_exports handles 57 fn, 248 fwd, 236 ord, ordinal-only #8, and ide
 
     // mapistub local FnPtrs and forwards.
     let .Ok(r_can) = try reg.resolve_detailed(DLL_MAPISTUB, .Name("DllCanUnloadNow")) else { assert false; return }
-    assert r_can.hops == 0u64 && r_can.target == .FnPtr(DISPATCH_BASE + 54u64 * 16u64)
+    assert r_can.hops == 0u64 && r_can.target == .FnPtr(DISPATCH_BASE + 59u64 * 16u64)
     let .Ok(r_wrap) = try reg.resolve_detailed(DLL_MAPISTUB, .Ordinal(73u16)) else { assert false; return }
-    assert r_wrap.hops == 1u64 && r_wrap.target == .FnPtr(DISPATCH_BASE + 51u64 * 16u64)
+    assert r_wrap.hops == 1u64 && r_wrap.target == .FnPtr(DISPATCH_BASE + 56u64 * 16u64)
     assert !reg.contains_direct(DLL_MAPISTUB, .Name("HrDispatchNotifications"))
     assert reg.contains_direct(DLL_MAPISTUB, .Name("HrThisThreadAdviseSink"))
 
-    // winemapi local MAPIResolveName and forwarded MAPISaveMail.
+    // winemapi local MAPIResolveName/MAPISendMail and forwarded MAPISaveMail.
     let .Ok(r_wres) = try reg.resolve_detailed(DLL_WINEMAPI, .Name("MAPIResolveName")) else { assert false; return }
-    assert r_wres.hops == 0u64 && r_wres.target == .FnPtr(DISPATCH_BASE + 56u64 * 16u64)
+    assert r_wres.hops == 0u64 && r_wres.target == .FnPtr(DISPATCH_BASE + 61u64 * 16u64)
+    let .Ok(r_wsend) = try reg.resolve_detailed(DLL_WINEMAPI, .Name("MAPISendMail")) else { assert false; return }
+    assert r_wsend.hops == 0u64 && r_wsend.target == .FnPtr(DISPATCH_BASE + 62u64 * 16u64)
     let .Ok(r_wsave) = try reg.resolve_detailed(DLL_WINEMAPI, .Name("MAPISaveMail")) else { assert false; return }
-    assert r_wsave.hops == 1u64 && r_wsave.target == .FnPtr(DISPATCH_BASE + 32u64 * 16u64)
+    assert r_wsave.hops == 1u64 && r_wsave.target == .FnPtr(DISPATCH_BASE + 34u64 * 16u64)
 
-    // Idempotent second call skips all 540 direct keys.
+    // Idempotent second call skips all 564 direct keys.
     let stats2 = register_exports(mut reg)
     assert stats2.fn_added == 0u64 && stats2.fwd_added == 0u64 && stats2.ord_added == 0u64
-    assert stats2.skipped_existing == 540u64
+    assert stats2.skipped_existing == 564u64
 
     // WineStub upgrade and existing FnPtr preservation.
     let reg2 = win32_abi_core.DllRegistry.new()
     reg2.register_export(DLL_MAPI32, .Name("CchOfEncoding@4"), .WineStub { module: DLL_MAPI32.clone(), key: .Name("CchOfEncoding@4"), syscall: false })
     reg2.register_export(DLL_MAPI32, .Name("MapStorageSCode@4"), .FnPtr(0x1234_5678u64))
     let stats3 = register_exports(mut reg2)
-    assert stats3.fn_added == 56u64 && stats3.skipped_existing == 1u64
+    assert stats3.fn_added == 62u64 && stats3.skipped_existing == 1u64
     let .Ok(up) = try reg2.resolve_detailed(DLL_MAPI32, .Name("CchOfEncoding@4")) else { assert false; return }
     assert up.target == .FnPtr(DISPATCH_BASE + 9u64 * 16u64)
     let .Ok(kept) = try reg2.resolve_detailed(DLL_MAPI32, .Name("MapStorageSCode@4")) else { assert false; return }

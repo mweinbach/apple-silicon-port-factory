@@ -128,6 +128,50 @@ priv fn invoke_fn8_unlocked(
     res
 }
 
+priv fn invoke_fn9_unlocked(
+    fn_va: u64,
+    a0: u64, a1: u64, a2: u64, a3: u64,
+    a4: u64, a5: u64, a6: u64, a7: u64, a8: u64,
+) -> Option<u64> needs { port_guest_mem.GuestMemSys, Mapi32CoreHost, Mapi32CoreStateLease } {
+    if fn_va == 0u64 { return .None }
+    let .Some(st) = Mapi32CoreStateLease.take() else { return .None }
+    if st.destroyed || st.call_depth >= MAX_CALL_DEPTH {
+        Mapi32CoreStateLease.put(move st)
+        return .None
+    }
+    let is_own = is_dispatch_va_at(st.dispatch_base, st.dispatch_stride, fn_va)
+    let base = st.dispatch_base
+    let stride = st.dispatch_stride
+    st.call_depth += 1u32
+    let res = if is_own {
+        let stack_va = scratch_alloc(mut st, 40u64)
+        let args = if stack_va != 0u64 {
+            guest_wr_u64(stack_va, a4)
+            guest_wr_u64(stack_va + 8u64, a5)
+            guest_wr_u64(stack_va + 16u64, a6)
+            guest_wr_u64(stack_va + 24u64, a7)
+            guest_wr_u64(stack_va + 32u64, a8)
+            Win64Args { rcx: a0, rdx: a1, r8: a2, r9: a3, stack_args_va: stack_va }
+        } else {
+            Win64Args { rcx: a0, rdx: a1, r8: a2, r9: a3, stack_args_va: 0u64 }
+        }
+        let r = dispatch_va_at_with_host(mut st, base, stride, fn_va, args)
+        if stack_va != 0u64 { scratch_free(mut st, stack_va) }
+        st.call_depth -= 1u32
+        Mapi32CoreStateLease.put(move st)
+        r
+    } else {
+        Mapi32CoreStateLease.put(move st)
+        let r = Mapi32CoreHost.call_guest9(fn_va, a0, a1, a2, a3, a4, a5, a6, a7, a8)
+        if Mapi32CoreStateLease.take() is .Some(st2) {
+            if st2.call_depth > 0u32 { st2.call_depth -= 1u32 }
+            Mapi32CoreStateLease.put(move st2)
+        }
+        r
+    }
+    res
+}
+
 priv fn com_call_slot_unlocked(
     obj: u64,
     slot: u64,
@@ -710,6 +754,336 @@ priv fn hr_istorage_from_stream_unlocked(
     S_OK
 }
 
+priv fn subtree_open_entry_unlocked(
+    mdb: u64,
+    eid: [u8],
+    flags: u32,
+) -> Result<u64, i32> needs { port_guest_mem.GuestMemSys, Mapi32CoreHost, Mapi32CoreStateLease } {
+    let sc = lease_scratch_alloc(16u64 + eid.len())
+    if sc == 0u64 { return .Err(E_OUTOFMEMORY) }
+    let obj_ty_va = sc
+    let folder_va = sc + 8u64
+    let eid_va = if eid.is_empty() { 0u64 } else { sc + 16u64 }
+    guest_wr_u32(obj_ty_va, 0u32)
+    guest_wr_u64(folder_va, 0u64)
+    if eid_va != 0u64 { guest_write_slice(eid_va, eid) }
+    let res = val_call_unlocked(mdb, 17u64, eid.len(), eid_va, 0u64, flags.to_u64(), obj_ty_va, folder_va, 0u64)
+    let folder = guest_rd_u64(folder_va) ?? 0u64
+    lease_scratch_free(sc)
+    if res is .Err(hr) { return .Err(hr) }
+    if folder == 0u64 { return .Err(MAPI_E_NOT_FOUND) }
+    .Ok(folder)
+}
+
+priv fn subtree_get_entry_id_unlocked(
+    folder: u64,
+) -> Result<Vec<u8>, i32> needs { port_guest_mem.GuestMemSys, Mapi32CoreHost, Mapi32CoreStateLease } {
+    let sc = lease_scratch_alloc(24u64)
+    if sc == 0u64 { return .Err(E_OUTOFMEMORY) }
+    guest_wr_u32(sc, 1u32)
+    guest_wr_u32(sc + 4u64, PR_ENTRYID)
+    guest_wr_u32(sc + 8u64, 0u32)
+    guest_wr_u64(sc + 16u64, 0u64)
+    let res = val_call_unlocked(folder, 5u64, sc, 0u64, sc + 8u64, sc + 16u64, 0u64, 0u64, 0u64)
+    let cnt = guest_rd_u32(sc + 8u64)
+    let props_va = guest_rd_u64(sc + 16u64) ?? 0u64
+    lease_scratch_free(sc)
+    if res is .Err(hr) { return .Err(hr) }
+    if props_va == 0u64 || cnt == 0u32 { return .Err(MAPI_E_NOT_FOUND) }
+    let rp = rd_raw_prop(props_va)
+    let out: Result<Vec<u8>, i32> = if rp.tag == PR_ENTRYID && rp_bin_cb(rp) > 0u32
+        && rp_bin_ptr(rp) != 0u64 && readable_ptr(rp_bin_ptr(rp), rp_bin_cb(rp).to_u64()) {
+        .Ok(guest_read_vec(rp_bin_ptr(rp), rp_bin_cb(rp).to_u64()))
+    } else {
+        .Err(MAPI_E_NOT_FOUND)
+    }
+    lease_free_buf(props_va)
+    out
+}
+
+priv fn subtree_create_subfolder_unlocked(
+    parent: u64,
+    ftype: u32,
+    name: str,
+) -> Result<(u64, Vec<u8>), i32> needs { port_guest_mem.GuestMemSys, Mapi32CoreHost, Mapi32CoreStateLease } {
+    let nb = str_to_bytes(name)
+    let sc = lease_scratch_alloc(8u64 + nb.len() + 1u64)
+    if sc == 0u64 { return .Err(E_OUTOFMEMORY) }
+    let name_va = sc + 8u64
+    guest_wr_u64(sc, 0u64)
+    guest_write_slice(name_va, nb)
+    guest_wr_u8(name_va + nb.len(), 0u8)
+    let res = val_call_unlocked(parent, 22u64, ftype.to_u64(), name_va, 0u64, 0u64, OPEN_IF_EXISTS.to_u64(), sc, 0u64)
+    let folder = guest_rd_u64(sc) ?? 0u64
+    lease_scratch_free(sc)
+    if res is .Err(hr) { return .Err(hr) }
+    if folder == 0u64 { return .Err(MAPI_E_CALL_FAILED) }
+    match subtree_get_entry_id_unlocked(folder) {
+        .Ok(eid) => .Ok((folder, move eid))
+        .Err(hr) => {
+            com_release_unlocked(folder)
+            .Err(hr)
+        }
+    }
+}
+
+priv fn hr_validate_ipm_subtree_unlocked(
+    lp_mdb: u64,
+    ul_flags: u32,
+    lpc_values: u64,
+    lpp_values: u64,
+    lpp_err: u64,
+) -> i32 needs { port_guest_mem.GuestMemSys, Mapi32CoreHost, Mapi32CoreStateLease } {
+    if lpp_err != 0u64 {
+        if !writable_ptr(lpp_err, 8u64) { return E_INVALIDARG }
+        write_null_out(lpp_err)
+    }
+    if lpc_values != 0u64 {
+        if !writable_ptr(lpc_values, 4u64) { return E_INVALIDARG }
+        guest_wr_u32(lpc_values, 0u32)
+    }
+    if lpp_values != 0u64 {
+        if !writable_ptr(lpp_values, 8u64) { return E_INVALIDARG }
+        write_null_out(lpp_values)
+    }
+    let known = MAPI_FORCE_CREATE | MAPI_FULL_IPM_TREE | MAPI_UNICODE
+    if lp_mdb == 0u64 || (ul_flags & (0xFFFF_FFFFu32 ^ known)) != 0u32 { return E_INVALIDARG }
+    let force_create = (ul_flags & MAPI_FORCE_CREATE) != 0u32
+    let full_tree = (ul_flags & MAPI_FULL_IPM_TREE) != 0u32
+
+    let sc = lease_scratch_alloc(56u64)
+    if sc == 0u64 { return E_OUTOFMEMORY }
+    guest_wr_u32(sc, 8u32)
+    guest_wr_u32(sc + 4u64, PR_VALID_FOLDER_MASK)
+    for i in 0u64..7u64 { guest_wr_u32(sc + 8u64 + i * 4u64, SUBTREE_TAGS[i]) }
+    let cnt_va = sc + 40u64
+    let props_out = sc + 48u64
+    guest_wr_u32(cnt_va, 0u32)
+    guest_wr_u64(props_out, 0u64)
+    let qres = val_call_unlocked(lp_mdb, 5u64, sc, 0u64, cnt_va, props_out, 0u64, 0u64, 0u64)
+    let got_count = guest_rd_u32(cnt_va).to_u64()
+    let got_props = guest_rd_u64(props_out) ?? 0u64
+    lease_scratch_free(sc)
+    if qres is .Err(hr) { return hr }
+
+    let ex_tags: Vec<u32> = []
+    let ex_eids: Vec<Vec<u8>> = []
+    let valid_mask: u32 = 0u32
+    if got_props != 0u64 && got_count > 0u64 {
+        for i in 0u64..got_count {
+            let p = rd_raw_prop(got_props + i * SPROPVALUE_SIZE)
+            if p.tag == PR_VALID_FOLDER_MASK {
+                valid_mask = rp_u32(p)
+            } else if prop_type(p.tag) == PT_BINARY {
+                let cb = rp_bin_cb(p).to_u64()
+                let lpb = rp_bin_ptr(p)
+                if cb > 0u64 && lpb != 0u64 && readable_ptr(lpb, cb) {
+                    ex_tags.push(p.tag)
+                    ex_eids.push(guest_read_vec(lpb, cb))
+                }
+            }
+        }
+        lease_free_buf(got_props)
+    }
+
+    let root_folder: u64 = 0u64
+    let ipm_folder: u64 = 0u64
+    let new_mask = valid_mask
+    let upd_tags: Vec<u32> = []
+    let upd_eids: Vec<Vec<u8>> = []
+    let res_tags: Vec<u32> = []
+    let res_eids: Vec<Vec<u8>> = []
+    let err_hr: i32 = S_OK
+
+    for i in 0u64..7u64 {
+        if SUBTREE_FULL_ONLY[i] && !full_tree { continue }
+        let stag = SUBTREE_TAGS[i]
+        let smask = SUBTREE_MASKS[i]
+        let opened_folder: u64 = 0u64
+        let opened_eid: Vec<u8> = []
+        for j in 0u64..ex_tags.len() {
+            if ex_tags[j] == stag {
+                if subtree_open_entry_unlocked(lp_mdb, ex_eids[j], 0u32) is .Ok(f) {
+                    opened_folder = f
+                    opened_eid = ex_eids[j].clone()
+                }
+                break
+            }
+        }
+        if opened_folder != 0u64 {
+            new_mask |= smask
+            res_tags.push(stag)
+            res_eids.push(move opened_eid)
+            if stag == PR_IPM_SUBTREE_ENTRYID { ipm_folder = opened_folder } else { com_release_unlocked(opened_folder) }
+            continue
+        }
+        if !force_create {
+            new_mask &= 0xFFFF_FFFFu32 ^ smask
+            continue
+        }
+        let parent: u64 = if SUBTREE_UNDER_IPM[i] {
+            if ipm_folder == 0u64 {
+                err_hr = MAPI_E_NOT_FOUND
+                break
+            }
+            ipm_folder
+        } else {
+            if root_folder == 0u64 {
+                let empty_eid: Vec<u8> = []
+                match subtree_open_entry_unlocked(lp_mdb, empty_eid, MAPI_MODIFY) {
+                    .Ok(f) => { root_folder = f }
+                    .Err(hr) => {
+                        err_hr = hr
+                        break
+                    }
+                }
+            }
+            root_folder
+        }
+        match subtree_create_subfolder_unlocked(parent, SUBTREE_FTYPES[i], SUBTREE_NAMES[i]) {
+            .Ok(pair) => {
+                new_mask |= smask
+                upd_tags.push(stag)
+                upd_eids.push(pair.1.clone())
+                res_tags.push(stag)
+                res_eids.push(move pair.1)
+                if stag == PR_IPM_SUBTREE_ENTRYID { ipm_folder = pair.0 } else { com_release_unlocked(pair.0) }
+            }
+            .Err(hr) => {
+                err_hr = hr
+                break
+            }
+        }
+    }
+    if ipm_folder != 0u64 { com_release_unlocked(ipm_folder) }
+    if root_folder != 0u64 { com_release_unlocked(root_folder) }
+    if err_hr < 0i32 { return err_hr }
+
+    if !upd_tags.is_empty() || new_mask != valid_mask {
+        let total = upd_tags.len() + 1u64
+        let extra: u64 = 0u64
+        for i in 0u64..upd_eids.len() { extra += upd_eids[i].len() }
+        let buf = lease_scratch_alloc(total * SPROPVALUE_SIZE + extra)
+        if buf == 0u64 { return E_OUTOFMEMORY }
+        wr_raw_prop(buf, rp_set_ptr0(raw_prop_zero(PR_VALID_FOLDER_MASK), new_mask.to_u64()))
+        let cur = buf + total * SPROPVALUE_SIZE
+        for i in 0u64..upd_tags.len() {
+            guest_write_slice(cur, upd_eids[i])
+            wr_raw_prop(buf + (i + 1u64) * SPROPVALUE_SIZE, rp_set_bin(raw_prop_zero(upd_tags[i]), low_u32(upd_eids[i].len()), cur))
+            cur += upd_eids[i].len()
+        }
+        let sres = val_call_unlocked(lp_mdb, 8u64, total, buf, 0u64, 0u64, 0u64, 0u64, 0u64)
+        lease_scratch_free(buf)
+        if sres is .Err(hr) { return hr }
+    }
+
+    if lpc_values != 0u64 && lpp_values != 0u64 {
+        let total = res_tags.len() + 1u64
+        let .Some(st) = Mapi32CoreStateLease.take() else { return E_UNEXPECTED }
+        let .Some(root) = mbuf_new_zeroed(mut st, total * SPROPVALUE_SIZE) else {
+            Mapi32CoreStateLease.put(move st)
+            return E_OUTOFMEMORY
+        }
+        wr_raw_prop(root, rp_set_ptr0(raw_prop_zero(PR_VALID_FOLDER_MASK), new_mask.to_u64()))
+        for i in 0u64..res_tags.len() {
+            let .Some(dst) = mbuf_more_bytes(mut st, root, res_eids[i]) else {
+                let _ = mapi_free_buf_inner(mut st, root)
+                Mapi32CoreStateLease.put(move st)
+                return E_OUTOFMEMORY
+            }
+            wr_raw_prop(root + (i + 1u64) * SPROPVALUE_SIZE, rp_set_bin(raw_prop_zero(res_tags[i]), low_u32(res_eids[i].len()), dst))
+        }
+        Mapi32CoreStateLease.put(move st)
+        guest_wr_u32(lpc_values, low_u32(total))
+        guest_wr_u64(lpp_values, root)
+    }
+    S_OK
+}
+
+priv fn omi_release_in_flight_unlocked(hmod: u64) needs { Mapi32CoreHost, Mapi32CoreStateLease } {
+    if Mapi32CoreStateLease.take() is .Some(st) {
+        omi_release_in_flight(mut st, hmod)
+        Mapi32CoreStateLease.put(move st)
+    }
+}
+
+priv fn omi_resolve_proc_unlocked(
+    name: Option<str>,
+    ord: u16,
+) -> Option<(u64, u64)> needs { Mapi32CoreHost, Mapi32CoreStateLease } {
+    let .Some(st) = Mapi32CoreStateLease.take() else { return .None }
+    let res = omi_resolve_proc(mut st, name, ord)
+    Mapi32CoreStateLease.put(move st)
+    res
+}
+
+priv fn omi_forward5_unlocked(
+    name: Option<str>,
+    ord: u16,
+    a0: u64, a1: u64, a2: u64, a3: u64, a4: u64,
+) -> i32 needs { port_guest_mem.GuestMemSys, Mapi32CoreHost, Mapi32CoreStateLease } {
+    let .Some(pair) = omi_resolve_proc_unlocked(name, ord) else { return E_FAIL }
+    let rv = invoke_fn8_unlocked(pair.1, a0, a1, a2, a3, a4, 0u64, 0u64, 0u64)
+    omi_release_in_flight_unlocked(pair.0)
+    match rv { .Some(v) => u32_to_hr(v), .None => E_FAIL }
+}
+
+priv fn hr_get_omi_providers_flags_unlocked(
+    dw_flags: u64,
+    lpdw_flags: u64,
+) -> i32 needs { port_guest_mem.GuestMemSys, Mapi32CoreHost, Mapi32CoreStateLease } {
+    let .Some(pair) = omi_resolve_proc_unlocked(.Some("HrGetOmiProvidersFlags"), 0u16) else { return E_FAIL }
+    if lpdw_flags != 0u64 && !writable_ptr(lpdw_flags, 4u64) {
+        omi_release_in_flight_unlocked(pair.0)
+        return E_INVALIDARG
+    }
+    if !Mapi32CoreHost.is_valid_provider_proc(pair.0, pair.1) {
+        omi_release_in_flight_unlocked(pair.0)
+        return E_FAIL
+    }
+    let rv = invoke_fn8_unlocked(pair.1, dw_flags, lpdw_flags, 0u64, 0u64, 0u64, 0u64, 0u64, 0u64)
+    omi_release_in_flight_unlocked(pair.0)
+    match rv { .Some(v) => u32_to_hr(v), .None => E_FAIL }
+}
+
+priv fn hr_set_omi_providers_flags_invalid_unlocked(
+    dw_flags: u64,
+) -> i32 needs { port_guest_mem.GuestMemSys, Mapi32CoreHost, Mapi32CoreStateLease } {
+    let .Some(pair) = omi_resolve_proc_unlocked(.Some("HrSetOmiProvidersFlagsInvalid"), 0u16) else { return E_FAIL }
+    if !Mapi32CoreHost.is_valid_provider_proc(pair.0, pair.1) {
+        omi_release_in_flight_unlocked(pair.0)
+        return E_FAIL
+    }
+    let rv = invoke_fn8_unlocked(pair.1, dw_flags, 0u64, 0u64, 0u64, 0u64, 0u64, 0u64, 0u64)
+    omi_release_in_flight_unlocked(pair.0)
+    match rv { .Some(v) => u32_to_hr(v), .None => E_FAIL }
+}
+
+priv fn pr_provider_init_unlocked(
+    a: Win64Args,
+) -> i32 needs { port_guest_mem.GuestMemSys, Mapi32CoreHost, Mapi32CoreStateLease } {
+    let .Some(pair) = omi_resolve_proc_unlocked(.Some("PRProviderInit"), 0u16) else { return E_FAIL }
+    let lpul_ver = a.arg(7u64)
+    let lpp_prov = a.arg(8u64)
+    if (lpul_ver != 0u64 && !writable_ptr(lpul_ver, 4u64))
+        || (lpp_prov != 0u64 && !writable_ptr(lpp_prov, 8u64)) {
+        omi_release_in_flight_unlocked(pair.0)
+        return E_INVALIDARG
+    }
+    if !Mapi32CoreHost.is_valid_provider_proc(pair.0, pair.1) {
+        omi_release_in_flight_unlocked(pair.0)
+        return E_FAIL
+    }
+    let rv = invoke_fn9_unlocked(
+        pair.1,
+        a.arg(0u64), a.arg(1u64), a.arg(2u64), a.arg(3u64),
+        a.arg(4u64), a.u32(5u64).to_u64(), a.u32(6u64).to_u64(),
+        lpul_ver, lpp_prov,
+    )
+    omi_release_in_flight_unlocked(pair.0)
+    match rv { .Some(v) => u32_to_hr(v), .None => E_FAIL }
+}
+
 /// Dispatch callback-invoking `mapi32` exports via `Mapi32CoreStateLease`.
 pub fn try_dispatch_unlocked(va: u64, a: Win64Args) -> Mapi32CoreUnlockedResult needs {
     port_guest_mem.GuestMemSys, Mapi32CoreHost, Mapi32CoreStateLease
@@ -719,20 +1093,33 @@ pub fn try_dispatch_unlocked(va: u64, a: Win64Args) -> Mapi32CoreUnlockedResult 
     if va < base || stride == 0u64 || ((va - base) % stride) != 0u64 { return .Fallback }
     let id = (va - base) / stride
     let is_target = id == 35u64 || id == 36u64 || id == 59u64 || id == 60u64
-        || id == 69u64 || id == 70u64 || id == 71u64 || id == 72u64
-        || id == 73u64 || id == 76u64 || id == 77u64
+        || id == 67u64 || id == 68u64 || id == 69u64 || id == 70u64
+        || id == 71u64 || id == 72u64 || id == 73u64 || id == 74u64
+        || id == 75u64 || id == 76u64 || id == 77u64 || id == 79u64
+        || id == 80u64 || id == 83u64 || id == 86u64 || id == 133u64
+        || id == ID_ORDINAL_8.to_u64()
     if !is_target { return .Fallback }
     let .Some(st) = Mapi32CoreStateLease.take() else { return .StateUnavailable }
     let dead = st.destroyed
     Mapi32CoreStateLease.put(move st)
     if dead { return .Fallback }
+    if id == 80u64 {
+        let _ = omi_forward5_unlocked(.Some("InstallFilterHook"), 0u16, a.u32(0u64).to_u64(), 0u64, 0u64, 0u64, 0u64)
+        return .Handled(0u64)
+    }
     let hr = match id {
         35u64 | 36u64 => f_prop_exists_unlocked(a.arg(0u64), a.u32(1u64))
         59u64 => hr_add_columns_ex_unlocked(a.arg(0u64), a.arg(1u64), a.arg(2u64), a.arg(3u64), 0u64)
         60u64 => hr_add_columns_ex_unlocked(a.arg(0u64), a.arg(1u64), a.arg(2u64), a.arg(3u64), a.arg(4u64))
+        67u64 | 68u64 => hr_get_omi_providers_flags_unlocked(a.arg(0u64), a.arg(1u64))
         69u64 | 70u64 => hr_get_one_prop_unlocked(a.arg(0u64), a.u32(1u64), a.arg(2u64))
         71u64 => hr_istorage_from_stream_unlocked(a.arg(0u64), a.arg(1u64), a.u32(2u64), a.arg(3u64))
         72u64 | 73u64 => hr_query_all_rows_unlocked(a.arg(0u64), a.arg(1u64), a.arg(2u64), a.arg(3u64), a.i32(4u64), a.arg(5u64))
+        74u64 | 75u64 => hr_set_omi_providers_flags_invalid_unlocked(a.arg(0u64))
+        79u64 => hr_validate_ipm_subtree_unlocked(a.arg(0u64), a.u32(1u64), a.arg(2u64), a.arg(3u64), a.arg(4u64))
+        83u64 | 86u64 => omi_forward5_unlocked(.Some("LaunchWizard"), 0u16, a.arg(0u64), a.u32(1u64).to_u64(), a.arg(2u64), a.u32(3u64).to_u64(), a.arg(4u64))
+        133u64 => pr_provider_init_unlocked(a)
+        190u64 => omi_forward5_unlocked(.None, 8u16, a.arg(0u64), a.arg(1u64), a.u32(2u64).to_u64(), a.arg(3u64), 0u64)
         _ => hr_set_one_prop_unlocked(a.arg(0u64), a.arg(1u64))
     }
     .Handled(hr_ret(hr))

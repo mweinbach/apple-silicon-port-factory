@@ -750,15 +750,15 @@ priv fn bmapi_address_inner(
     if lpl_info == 0u64 || lpn_recipients == 0u64 || ranges_overlap(lpl_info, 8u64, lpn_recipients, 4u64) {
         return MAPI_E_FAILURE
     }
+    if !span_rw(lpl_info, 8u64) { return MAPI_E_FAILURE }
     let w_info = Mapi32ExtHost.output_watch_acquire(lpl_info, 8u64)
     if w_info == 0u64 { return MAPI_E_INSUFFICIENT_MEMORY }
-    if !span_rw(lpl_info, 8u64) { Mapi32ExtHost.output_watch_release(w_info); return MAPI_E_FAILURE }
-    let w_count = Mapi32ExtHost.output_watch_acquire(lpn_recipients, 4u64)
-    if w_count == 0u64 { Mapi32ExtHost.output_watch_release(w_info); return MAPI_E_INSUFFICIENT_MEMORY }
     if !span_rw(lpn_recipients, 4u64) {
-        Mapi32ExtHost.output_watch_release(w_count); Mapi32ExtHost.output_watch_release(w_info)
+        Mapi32ExtHost.output_watch_release(w_info)
         return MAPI_E_FAILURE
     }
+    let w_count = Mapi32ExtHost.output_watch_acquire(lpn_recipients, 4u64)
+    if w_count == 0u64 { Mapi32ExtHost.output_watch_release(w_info); return MAPI_E_INSUFFICIENT_MEMORY }
 
     let rc = bmapi_address_body(
         mut state, w_info, w_count, lpl_info, session, ui_param,

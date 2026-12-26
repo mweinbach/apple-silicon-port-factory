@@ -300,6 +300,7 @@ priv fn wb_scm_service_run_secs(name: str, key: u64) -> Option<u32> needs {
 priv fn wb_server_stats_query() -> win32_t3_net_ras_3.ServerStatsResult needs {
     port_guest_mem.GuestMemSys, port_wave_abi.WaveHostSys,
 } {
+    if !wb_is_server_operator() { return .AccessDenied }
     let .Some(sc) = wb_scratch_alloc(64u64) else { return .Unavailable }
     defer wb_scratch_free(sc)
     if wb_stage_wstr(sc.0 + 8u64, sc.1 - 8u64, "LanmanServer").is_none() { return .Unavailable }
@@ -571,8 +572,9 @@ priv fn wb_mpr_enum_connected(only_local: Option<str>) -> Vec<win32_t3_net_ras_5
             let rem = wb_read_wstr(port_guest_mem.GuestMemSys.rd_u64(p + 24u64), 1024u64)
             if only_local is .Some(want) && !wb_str_eq_ci(loc, want) { continue }
             let (domain, user) = if !loc.is_empty() { wb_wnet_user_for(loc) } else { wb_wnet_user_for(rem) }
+            let assign: u32 = if ty == 1u32 { 0u32 } else if ty == 2u32 { 1u32 } else { 0xFFFF_FFFFu32 }
             out.push(win32_t3_net_ras_5.MprMapping {
-                local: move loc, remote: move rem, user: move user, domain: move domain, assignment: ty, count: 1u32,
+                local: move loc, remote: move rem, user: move user, domain: move domain, assignment: assign, count: 1u32,
             })
         }
     }
@@ -652,6 +654,21 @@ priv fn wb_probe_local_csp_algs(provider_name: Option<str>) -> Vec<win32_inetcom
     if hprov == 0u64 { return [] }
     defer { let ra: [u64; 2] = [hprov, 0u64]; let _ = wb_peer_call(0x79u64, "advapi32.dll", "CryptReleaseContext", ra, true) }
     let out: Vec<win32_inetcomm_ext.HostCspAlg> = []
+    let sym_ids: [u32; 3] = [0x6603u32, 0x6602u32, 0x6601u32]
+    let sym_bits: [u32; 3] = [168u32, 128u32, 56u32]
+    for i in 0u64..3u64 {
+        port_guest_mem.GuestMemSys.wr_u64(sc.0 + 8u64, 0u64)
+        let ka: [u64; 4] = [hprov, sym_ids[i].to_u64(), 0u64, sc.0 + 8u64]
+        if (wb_peer_call(0x79u64, "advapi32.dll", "CryptGenKey", ka, true) ?? 0u64) != 0u64 {
+            let hk = port_guest_mem.GuestMemSys.rd_u64(sc.0 + 8u64)
+            if hk != 0u64 {
+                let da: [u64; 1] = [hk]
+                let _ = wb_peer_call(0x79u64, "advapi32.dll", "CryptDestroyKey", da, true)
+            }
+            let nm: str = if i == 0u64 { "3DES" } else if i == 1u64 { "RC2" } else { "DES" }
+            out.push(win32_inetcomm_ext.HostCspAlg { name: move nm, bits: sym_bits[i] })
+        }
+    }
     let ids: [u32; 2] = [0x8004u32, 0x8003u32]
     let bits: [u32; 2] = [160u32, 128u32]
     for i in 0u64..2u64 {
@@ -703,7 +720,7 @@ priv fn wb_get_class_name(caller_slot: u64, hwnd: u64) -> Option<str> needs {
     defer wb_scratch_free(sc)
     let a: [u64; 3] = [hwnd, sc.0, 256u64]
     let n = wb_u32(wb_peer_call(caller_slot, "user32.dll", "GetClassNameW", a, true)?)
-    if n == 0u32 { .None } else { .Some(wb_read_wstr(sc.0, std.num.min(n.to_u64(), 255u64))) }
+    if n == 0u32 { .None } else { .Some(wb_read_wstr(sc.0, std.num.min(n.to_u64() + 1u64, 256u64))) }
 }
 
 priv fn wb_is_native_control_class(cls: str) -> bool {
@@ -724,20 +741,48 @@ priv fn wb_queue_alive(tid: u64) -> bool needs {
     port_guest_mem.GuestMemSys, port_wave_abi.WaveHostSys,
 } {
     if tid == 0u64 || tid > 0xFFFF_FFFFu64 { return false }
-    if wb_pid_tid() is .Some((_, cur)) && cur.to_u64() == tid { return true }
+    let (cur_pid, cur_tid) = wb_pid_tid() ?? (0u32, 0u32)
+    if cur_tid != 0u32 && cur_tid.to_u64() == tid { return true }
+    let saved = wb_last_err()
+    defer win32_rt_base.tls_set_last_error(saved)
     let oa: [u64; 3] = [0x0010_0040u64, 0u64, tid] // SYNCHRONIZE | THREAD_QUERY_INFORMATION
-    let .Some(r) = wb_op(port_wave_abi.WAVE_OP_THREAD_OP, 0u64, oa) else { return false }
-    if r.r0 == 0u64 { return false }
-    let ht = r.r0
-    defer { let _ = wb_close_handle(ht) }
-    let .Some(sc) = wb_scratch_alloc(8u64) else { return false }
-    defer wb_scratch_free(sc)
-    let ea: [u64; 2] = [ht, sc.0]
-    if wb_op(port_wave_abi.WAVE_OP_THREAD_OP, 5u64, ea) is .Some(er) && er.r0 != 0u64 {
-        port_guest_mem.GuestMemSys.rd_u32(sc.0) == 259u32 // STILL_ACTIVE
-    } else {
-        false
+    if wb_op(port_wave_abi.WAVE_OP_THREAD_OP, 0u64, oa) is .Some(r) && r.r0 != 0u64 {
+        let ht = r.r0
+        defer { let _ = wb_close_handle(ht) }
+        let .Some(sc) = wb_scratch_alloc(8u64) else { return false }
+        defer wb_scratch_free(sc)
+        let ea: [u64; 2] = [ht, sc.0]
+        return if wb_op(port_wave_abi.WAVE_OP_THREAD_OP, 5u64, ea) is .Some(er) && er.r0 != 0u64 {
+            port_guest_mem.GuestMemSys.rd_u32(sc.0) == 259u32 // STILL_ACTIVE
+        } else {
+            false
+        }
     }
+    // `win32-kernel32` `OpenThread` only tracks `CreateThread` workers, whereas
+    // `port-runner` registers the initial main thread (and unregisters every
+    // exiting thread) in the Toolhelp32 snapshot table.
+    let sa: [u64; 2] = [0x4u64, 0u64] // TH32CS_SNAPTHREAD
+    let .Some(snap) = wb_call_export("kernel32.dll", "CreateToolhelp32Snapshot", sa) else { return false }
+    if snap == 0u64 || snap == WB_INVALID_HANDLE { return false }
+    defer { let _ = wb_close_handle(snap) }
+    let .Some(sc) = wb_scratch_alloc(32u64) else { return false }
+    defer wb_scratch_free(sc)
+    port_guest_mem.GuestMemSys.wr_u32(sc.0, 28u32) // sizeof(THREADENTRY32)
+    let ta: [u64; 2] = [snap, sc.0]
+    let ok = (wb_call_export("kernel32.dll", "Thread32First", ta) ?? 0u64) != 0u64
+    let want_tid = tid.to_u32()
+    let guard: u64 = 0u64
+    while ok && guard < 4096u64 {
+        guard += 1u64
+        let entry_tid = port_guest_mem.GuestMemSys.rd_u32(sc.0 + 8u64)
+        let entry_pid = port_guest_mem.GuestMemSys.rd_u32(sc.0 + 12u64)
+        if entry_tid == want_tid && (cur_pid == 0u32 || entry_pid == cur_pid) {
+            return true
+        }
+        port_guest_mem.GuestMemSys.wr_u32(sc.0, 28u32)
+        ok = (wb_call_export("kernel32.dll", "Thread32Next", ta) ?? 0u64) != 0u64
+    }
+    false
 }
 
 priv fn wb_create_notify_window(wndproc_va: u64) -> win32_mapi32_ext.HostNotifyWindow needs {
@@ -781,22 +826,29 @@ priv fn wb_create_notify_window(wndproc_va: u64) -> win32_mapi32_ext.HostNotifyW
     win32_mapi32_ext.HostNotifyWindow { hr: 0i32, hwnd: cr.r0, wakeup_msg: wakeup }
 }
 
-priv fn wb_broadcast_device_change(drive_index: u32, remove: bool) -> bool needs {
+priv fn wb_broadcast_device_change(drive_index: u32, remove: bool, luid: u64) -> bool needs {
     port_guest_mem.GuestMemSys, port_wave_abi.WaveHostSys,
 } {
     if drive_index >= 26u32 { return false }
-    let .Some(sc) = wb_scratch_alloc(64u64) else { return false }
+    let .Some(sc) = wb_scratch_alloc(96u64) else { return false }
     defer wb_scratch_free(sc)
     let rec_va = sc.0
     let dbv_va = sc.0 + 16u64
+    let info_va = sc.0 + 48u64
     port_guest_mem.GuestMemSys.wr_u32(rec_va, 0x0000_0008u32) // BSM_APPLICATIONS
     port_guest_mem.GuestMemSys.wr_u32(dbv_va + 0u64, 20u32) // dbcv_size
     port_guest_mem.GuestMemSys.wr_u32(dbv_va + 4u64, 2u32) // DBT_DEVTYP_VOLUME
+    port_guest_mem.GuestMemSys.wr_u32(dbv_va + 8u64, 0u32)
     port_guest_mem.GuestMemSys.wr_u32(dbv_va + 12u64, 1u32 << drive_index) // dbcv_unitmask
-    port_guest_mem.GuestMemSys.wr_u16(dbv_va + 16u64, 2u16) // DBTF_NET
+    port_guest_mem.GuestMemSys.wr_u32(dbv_va + 16u64, 2u32) // DBTF_NET
+    port_guest_mem.GuestMemSys.wr_u64(info_va + 0u64, 32u64) // cbSize (BSMINFO)
+    port_guest_mem.GuestMemSys.wr_u64(info_va + 8u64, 0u64)
+    port_guest_mem.GuestMemSys.wr_u64(info_va + 16u64, 0u64)
+    port_guest_mem.GuestMemSys.wr_u64(info_va + 24u64, luid)
     let ev: u64 = if remove { 0x8004u64 } else { 0x8000u64 } // DBT_DEVICEREMOVECOMPLETE / ARRIVAL
-    let ba: [u64; 5] = [0x0000_0010u64, rec_va, 0x0219u64, ev, dbv_va] // BSF_IGNORECURRENTTASK, WM_DEVICECHANGE
-    if wb_peer_call(0xA5u64, "user32.dll", "BroadcastSystemMessageW", ba, false) is .Some(r) {
+    // BSF_NOHANG | BSF_POSTMESSAGE | BSF_FORCEIFHUNG | BSF_NOTIMEOUTIFNOTHUNG | BSF_LUID = 0x468
+    let ba: [u64; 6] = [0x0468u64, rec_va, 0x0219u64, ev, dbv_va, info_va]
+    if wb_peer_call(0xA5u64, "user32.dll", "BroadcastSystemMessageExW", ba, false) is .Some(r) {
         return wb_i32(r) > 0i32
     }
     let sa: [u64; 7] = [0xFFFFu64, 0x0219u64, ev, dbv_va, 0x0002u64, 1000u64, 0u64]

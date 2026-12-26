@@ -1,0 +1,94 @@
+// SPDX-License-Identifier: LGPL-2.1-or-later
+// Unit tests for honest `failing` Simple MAPI exports and forwards added in
+// Wave 25 (`MAPIAddress`, `MAPIDetails`, `MAPISendDocuments`, `MAPISendMail`,
+// `MAPISendMailW` on `mapi32.dll`/`mapistub.dll`, and `winemapi.dll`).
+// Adapted from Wine 11.23/12.0-rc2 dlls/{mapi32,mapistub,winemapi}/
+// (LGPL-2.1-or-later). Copyright 1998 Justin Bradford, 2004 Jon Griffiths,
+// 2009 Owen Rudge for CodeWeavers, and the Wine project authors.
+// See LICENSE-LGPL-2.1 and THIRD_PARTY_NOTICES.md.
+namespace win32_mapi32_ext
+
+test "failing Simple MAPI exports and winemapi MAPISendMail match Rust semantics" {
+    let reg = win32_abi_core.DllRegistry.new()
+    let _ = register_exports(mut reg)
+
+    // `winemapi.dll` forwards MAPIAddress/MAPIDetails/MAPISendDocuments to `mapi32.dll`,
+    // owns `MAPISendMail` locally, and does NOT export `MAPISendMailW` or `MAPIFreeBuffer`.
+    for nm in ["MAPIAddress", "MAPIDetails", "MAPISendDocuments"] {
+        let .Ok(rw) = try reg.resolve_detailed(DLL_WINEMAPI, .Name(nm.clone())) else { assert false; return }
+        let .Ok(rm) = try reg.resolve_detailed(DLL_MAPI32, .Name(nm.clone())) else { assert false; return }
+        assert rw.hops == 1u64 && rw.target == rm.target
+    }
+    let .Ok(r_ws) = try reg.resolve_detailed(DLL_WINEMAPI, .Name("MAPISendMail")) else { assert false; return }
+    let .Ok(r_ms) = try reg.resolve_detailed(DLL_MAPI32, .Name("MAPISendMail")) else { assert false; return }
+    assert r_ws.hops == 0u64 && r_ms.hops == 0u64 && r_ws.target != r_ms.target
+    assert !reg.contains_direct(DLL_WINEMAPI, .Name("MAPISendMailW"))
+    assert !reg.contains_direct(DLL_WINEMAPI, .Name("MAPIFreeBuffer"))
+
+    // `mapi32.dll` and `mapistub.dll` ordinals for the 5 failing Simple MAPI exports.
+    let expected: [(str, u16); 5] = [
+        ("MAPISendDocuments", 208u16)
+        ("MAPISendMail", 211u16)
+        ("MAPIAddress", 217u16)
+        ("MAPIDetails", 218u16)
+        ("MAPISendMailW", 256u16)
+    ]
+    for i in 0u64..5u64 {
+        let (nm, ord) = expected[i]
+        let .Ok(rm_n) = try reg.resolve_detailed(DLL_MAPI32, .Name(nm.clone())) else { assert false; return }
+        let .Ok(rm_o) = try reg.resolve_detailed(DLL_MAPI32, .Ordinal(ord)) else { assert false; return }
+        assert rm_n.target == rm_o.target
+        let .Ok(rs_n) = try reg.resolve_detailed(DLL_MAPISTUB, .Name(nm.clone())) else { assert false; return }
+        let .Ok(rs_o) = try reg.resolve_detailed(DLL_MAPISTUB, .Ordinal(ord)) else { assert false; return }
+        assert rs_n.hops == 1u64 && rs_o.hops == 1u64 && rs_n.target == rm_n.target && rs_o.target == rm_n.target
+    }
+
+    provide { port_guest_mem.GuestMemSys } {
+        let sc = scratch_new(2u64)
+        defer scratch_free(mut sc)
+        let sh = std.sync.Shared.new_mutex(mock_new())
+        defer destroy_mock(move sh)
+        let st = match try new() {
+            .Ok(s) => move s
+            .Err(_) => { assert false; return }
+        }
+
+        let msg_va = scratch_alloc(mut sc, MAPI_MESSAGE_SIZE, 1u64)
+        let cnt_va = scratch_alloc(mut sc, 4u64, 1u64)
+        let ptr_va = scratch_alloc(mut sc, 8u64, 1u64)
+        let stk_va = scratch_alloc(mut sc, 64u64, 8u64)
+        guest_wr_u32(cnt_va, 99u32)
+        guest_wr_u64(ptr_va, 0xDEAD_BEEFu64)
+        guest_wr_u64(stk_va + 40u64, cnt_va) // arg 9
+        guest_wr_u64(stk_va + 48u64, ptr_va) // arg 10
+
+        provide { MockHost(sh.share()) } {
+            defer st.destroy_with_host()
+            let id_addr = export_id_by_name(DLL_MAPI32, "MAPIAddress") ?? 999u32
+            assert dispatch_by_id_with_host(mut st, id_addr, Win64Args { stack_args_va: stk_va }) == .Some(MAPI_E_NOT_SUPPORTED.to_u64())
+            assert guest_rd_u32(cnt_va) == 0u32 && guest_rd_u64(ptr_va) == 0u64
+
+            let id_send = export_id_by_name(DLL_MAPI32, "MAPISendMail") ?? 999u32
+            assert dispatch_by_id_with_host(mut st, id_send, Win64Args { r8: 0u64 }) == .Some(MAPI_E_INVALID_MESSAGE.to_u64())
+            assert dispatch_by_id_with_host(mut st, id_send, Win64Args { r8: msg_va }) == .Some(MAPI_E_NOT_SUPPORTED.to_u64())
+
+            let id_sendw = export_id_by_name(DLL_MAPI32, "MAPISendMailW") ?? 999u32
+            assert dispatch_by_id_with_host(mut st, id_sendw, Win64Args { r8: 0u64 }) == .Some(MAPI_E_INVALID_MESSAGE.to_u64())
+            assert dispatch_by_id_with_host(mut st, id_sendw, Win64Args { r8: msg_va }) == .Some(MAPI_E_NOT_SUPPORTED.to_u64())
+
+            let id_docs = export_id_by_name(DLL_MAPI32, "MAPISendDocuments") ?? 999u32
+            assert dispatch_by_id_with_host(mut st, id_docs, Win64Args {}) == .Some(MAPI_E_NOT_SUPPORTED.to_u64())
+            let id_det = export_id_by_name(DLL_MAPI32, "MAPIDetails") ?? 999u32
+            assert dispatch_by_id_with_host(mut st, id_det, Win64Args {}) == .Some(MAPI_E_NOT_SUPPORTED.to_u64())
+
+            let id_wsend = export_id_by_name(DLL_WINEMAPI, "MAPISendMail") ?? 999u32
+            assert dispatch_by_id_with_host(mut st, id_wsend, Win64Args { r8: 0u64 }) == .Some(MAPI_E_FAILURE.to_u64())
+            assert dispatch_by_id_with_host(mut st, id_wsend, Win64Args { r8: msg_va }) == .Some(MAPI_E_NOT_SUPPORTED.to_u64())
+            guest_wr_u32(msg_va + 64u64, 1u32) // nRecipCount=1, lpRecips=0
+            assert dispatch_by_id_with_host(mut st, id_wsend, Win64Args { r8: msg_va }) == .Some(MAPI_E_FAILURE.to_u64())
+            guest_wr_u32(msg_va + 64u64, 0u32)
+            guest_wr_u32(msg_va + 80u64, 1u32) // nFileCount=1, lpFiles=0
+            assert dispatch_by_id_with_host(mut st, id_wsend, Win64Args { r8: msg_va }) == .Some(MAPI_E_FAILURE.to_u64())
+        }
+    }
+}

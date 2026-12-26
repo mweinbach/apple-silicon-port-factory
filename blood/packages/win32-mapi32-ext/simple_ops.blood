@@ -306,3 +306,43 @@ pub fn op_winemapi_resolve_name(
     guest_wr_u64(result_va, recip_va)
     SUCCESS_SUCCESS
 }
+
+/// Honest `failing` `mapi32.dll!MAPIAddress` (ord 217): matches Rust
+/// `crates/win32-rt/src/misc/mapi32.rs` (zeroes writable outputs, returns
+/// `MAPI_E_NOT_SUPPORTED`).
+pub fn op_mapi_address(
+    new_recips_va: u64,
+    lpp_new_recips_va: u64,
+) -> u32 needs { port_guest_mem.GuestMemSys, Mapi32ExtHost } {
+    if new_recips_va != 0u64 && can_access(new_recips_va, 4u64, true) {
+        guest_wr_u32(new_recips_va, 0u32)
+    }
+    write_null_out(lpp_new_recips_va)
+    MAPI_E_NOT_SUPPORTED
+}
+
+/// Honest `failing` `mapi32.dll!MAPISendMail` (ord 211) and `MAPISendMailW`
+/// (ord 256): returns `MAPI_E_INVALID_MESSAGE` on null message, else
+/// `MAPI_E_NOT_SUPPORTED`.
+pub fn op_mapi_send_mail(message_va: u64) -> u32 {
+    if message_va == 0u64 { MAPI_E_INVALID_MESSAGE } else { MAPI_E_NOT_SUPPORTED }
+}
+
+/// Honest `failing` `winemapi.dll!MAPISendMail`: rejects null/inaccessible
+/// `MapiMessage` (96 bytes on Win64) and malformed recipient/file arrays with
+/// `MAPI_E_FAILURE` before returning `MAPI_E_NOT_SUPPORTED`.
+pub fn op_winemapi_send_mail(
+    message_va: u64,
+) -> u32 needs { port_guest_mem.GuestMemSys, Mapi32ExtHost } {
+    if message_va == 0u64 || !can_access(message_va, MAPI_MESSAGE_SIZE, false) {
+        return MAPI_E_FAILURE
+    }
+    let n_recips = guest_rd_u32(message_va + 64u64)
+    let lp_recips = guest_rd_u64(message_va + 72u64)
+    let n_files = guest_rd_u32(message_va + 80u64)
+    let lp_files = guest_rd_u64(message_va + 88u64)
+    if (n_recips != 0u32 && lp_recips == 0u64) || (n_files != 0u32 && lp_files == 0u64) {
+        return MAPI_E_FAILURE
+    }
+    MAPI_E_NOT_SUPPORTED
+}

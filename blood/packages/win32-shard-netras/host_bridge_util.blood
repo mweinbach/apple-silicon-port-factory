@@ -516,6 +516,16 @@ priv fn wb_wait_single(h: u64, ms: u32) -> u32 needs { port_guest_mem.GuestMemSy
     if wb_op(port_wave_abi.WAVE_OP_HANDLE_WAIT_SINGLE, 1u64, a) is .Some(r) { wb_u32(r.r0) } else { WB_WAIT_FAILED }
 }
 
+priv fn wb_full_window_handle(hwnd: u64) -> u64 needs { port_guest_mem.GuestMemSys, port_wave_abi.WaveHostSys } {
+    if hwnd == 0u64 { return 0u64 }
+    let a: [u64; 1] = [hwnd]
+    if wb_op(port_wave_abi.WAVE_OP_USER32_WINDOW_QUERY, 20u64, a) is .Some(r) && r.r0 != 0u64 {
+        r.r0
+    } else {
+        hwnd
+    }
+}
+
 priv fn wb_is_window(hwnd: u64) -> bool needs { port_guest_mem.GuestMemSys, port_wave_abi.WaveHostSys } {
     if hwnd == 0u64 { return false }
     let a: [u64; 1] = [hwnd]
@@ -566,6 +576,22 @@ priv fn wb_default_user_sid() -> Option<Vec<u8>> needs { port_guest_mem.GuestMem
 priv fn wb_is_admin() -> bool needs { port_guest_mem.GuestMemSys, port_wave_abi.WaveHostSys } {
     let a: [u64; 0] = []
     if wb_op(port_wave_abi.WAVE_OP_SEC_TOKEN_INFO, 3u64, a) is .Some(r) { r.r0 != 0u64 } else { false }
+}
+
+priv fn wb_is_server_operator() -> bool needs { port_guest_mem.GuestMemSys, port_wave_abi.WaveHostSys } {
+    if wb_is_admin() { return true }
+    // S-1-5-32-549 (BUILTIN\Server Operators): rev=1, count=2, auth=5, sub=[32, 549]
+    let .Some(sc) = wb_scratch_alloc(24u64) else { return false }
+    defer wb_scratch_free(sc)
+    let va = sc.0
+    port_guest_mem.GuestMemSys.wr_u8(va + 0u64, 1u8)
+    port_guest_mem.GuestMemSys.wr_u8(va + 1u64, 2u8)
+    port_guest_mem.GuestMemSys.wr_u8(va + 7u64, 5u8)
+    port_guest_mem.GuestMemSys.wr_u32(va + 8u64, 32u32)
+    port_guest_mem.GuestMemSys.wr_u32(va + 12u64, 549u32)
+    let a: [u64; 3] = [0u64, va, va + 16u64]
+    let .Some(r) = wb_op(port_wave_abi.WAVE_OP_SEC_TOKEN_INFO, 1u64, a) else { return false }
+    r.r0 != 0u64 && port_guest_mem.GuestMemSys.rd_u32(va + 16u64) != 0u32
 }
 
 // ---------------------------------------------------------------------------
@@ -858,7 +884,7 @@ priv fn wb_special_dir_w(subop: u64) -> Result<str, u32> needs { port_guest_mem.
     let .Some(r) = wb_op(port_wave_abi.WAVE_OP_VFS_SPECIAL_DIRS, subop, a) else { return .Err(WB_ERR_NOT_SUPPORTED) }
     let n = wb_u32(r.r0)
     if n == 0u32 { return .Err(wb_last_err()) }
-    .Ok(wb_read_wstr(sc.0, n.to_u64()))
+    .Ok(wb_read_wstr(sc.0, std.num.min(n.to_u64() + 1u64, 1024u64)))
 }
 
 // ---------------------------------------------------------------------------
@@ -932,7 +958,7 @@ priv fn wb_format_message(code: u32) -> Option<str> needs { port_guest_mem.Guest
     let a: [u64; 7] = [0x1200u64, 0u64, code.to_u64(), 0u64, sc.0, 1024u64, 0u64]
     let r = wb_op(port_wave_abi.WAVE_OP_LOCALE_FORMAT_MSG, 0u64, a)?
     let n = wb_u32(r.r0)
-    if n == 0u32 { .None } else { .Some(wb_read_wstr(sc.0, n.to_u64())) }
+    if n == 0u32 { .None } else { .Some(wb_read_wstr(sc.0, std.num.min(n.to_u64() + 1u64, 1024u64))) }
 }
 
 priv fn wb_net_buf_alloc(bytes: u64) -> Result<u64, u32> needs { port_guest_mem.GuestMemSys, port_wave_abi.WaveHostSys } {
