@@ -33,6 +33,7 @@ pub const IMONIKER_VTABLE_SLOTS: u32 = 23
 pub const IDXCORE_FACTORY_VTABLE_SLOTS: u32 = 9
 pub const IDXCORE_LIST_VTABLE_SLOTS: u32 = 10
 pub const IDXCORE_ADAPTER_VTABLE_SLOTS: u32 = 13
+pub const IINTERNETSECURITYMANAGER_VTABLE_SLOTS: u32 = 16
 
 /// Synthetic dispatch thunk VA base for `IPropertyStore` (8 slots).
 pub const VTBL_IPROPERTYSTORE_BASE: u64 = DISPATCH_BASE + 0x1000
@@ -44,8 +45,10 @@ pub const VTBL_IDXCORE_FACTORY_BASE: u64 = DISPATCH_BASE + 0x1300
 pub const VTBL_IDXCORE_LIST_BASE: u64 = DISPATCH_BASE + 0x1400
 /// Synthetic dispatch thunk VA base for `IDXCoreAdapter` (13 slots).
 pub const VTBL_IDXCORE_ADAPTER_BASE: u64 = DISPATCH_BASE + 0x1500
+/// Synthetic dispatch thunk VA base for `IInternetSecurityManagerEx2` (16 slots).
+pub const VTBL_IINETSECMGR_BASE: u64 = DISPATCH_BASE + 0x1600
 /// Exclusive upper bound of the default dispatch token range (exports + COM thunks).
-pub const DISPATCH_END: u64 = VTBL_IDXCORE_ADAPTER_BASE + (IDXCORE_ADAPTER_VTABLE_SLOTS.to_u64() * DISPATCH_STRIDE)
+pub const DISPATCH_END: u64 = VTBL_IINETSECMGR_BASE + (IINTERNETSECURITYMANAGER_VTABLE_SLOTS.to_u64() * DISPATCH_STRIDE)
 
 /// Default game-agnostic local account name.
 pub const DEFAULT_USER_NAME: str = "user"
@@ -150,6 +153,7 @@ priv const VTABLE_OFF_IMONIKER: u64 = 0x080 // 23 * 8 = 184 bytes
 priv const VTABLE_OFF_IDXCORE_FACTORY: u64 = 0x180 // 9 * 8 = 72 bytes
 priv const VTABLE_OFF_IDXCORE_LIST: u64 = 0x200 // 10 * 8 = 80 bytes
 priv const VTABLE_OFF_IDXCORE_ADAPTER: u64 = 0x280 // 13 * 8 = 104 bytes
+priv const VTABLE_OFF_IINETSECMGR: u64 = 0x300 // 16 * 8 = 128 bytes
 
 // Guest-visible 32-byte COM object header layout in `PROT_RW` slab pages:
 //   +0x00: lpVtbl   (u64)
@@ -165,6 +169,7 @@ priv const COM_KIND_MONIKER: u32 = 2u32
 priv const COM_KIND_DXCORE_FACTORY: u32 = 3u32
 priv const COM_KIND_DXCORE_LIST: u32 = 4u32
 priv const COM_KIND_DXCORE_ADAPTER: u32 = 5u32
+priv const COM_KIND_INETSECMGR: u32 = 6u32
 priv const RETIRED_VA_QUARANTINE: u64 = 1024
 
 @derive(Copy, Eq)
@@ -234,6 +239,10 @@ pub struct SystemMiscState {
     priv free_prop_stores: Vec<u32>
     priv monikers: Vec<MonikerSlot>
     priv free_monikers: Vec<u32>
+    priv sec_mgrs: Vec<InetSecMgrSlot>
+    priv free_sec_mgrs: Vec<u32>
+    priv sec_sites: Map<u64, InetSecSiteBinding>
+    priv sec_next_site_id: u64
     priv live_com_objects: u32
     priv iuri_urls: Map<u64, str>
     priv dxcore_info: DxCoreAdapterInfo
@@ -275,6 +284,10 @@ pub fn SystemMiscState.with_config(move config: SystemMiscConfig) -> SystemMiscS
         free_prop_stores: Vec.new()
         monikers: Vec.new()
         free_monikers: Vec.new()
+        sec_mgrs: Vec.new()
+        free_sec_mgrs: Vec.new()
+        sec_sites: Map.new()
+        sec_next_site_id: 1u64
         live_com_objects: 0u32
         iuri_urls: Map.new()
         dxcore_info: DxCoreAdapterInfo.default_adapter()
@@ -412,6 +425,10 @@ pub fn SystemMiscState.destroy(mut state: SystemMiscState) needs { port_guest_me
     state.free_prop_stores.clear()
     state.monikers.clear()
     state.free_monikers.clear()
+    state.sec_mgrs.clear()
+    state.free_sec_mgrs.clear()
+    state.sec_sites.clear()
+    state.sec_next_site_id = 1u64
     state.live_com_objects = 0u32
     state.iuri_urls.clear()
     state.dxcore_local_reservation = 0u64
@@ -573,6 +590,7 @@ priv fn ensure_vtable_page(mut state: SystemMiscState) -> bool needs { port_gues
         && populate_vtable(va + VTABLE_OFF_IDXCORE_FACTORY, VTBL_IDXCORE_FACTORY_BASE, IDXCORE_FACTORY_VTABLE_SLOTS)
         && populate_vtable(va + VTABLE_OFF_IDXCORE_LIST, VTBL_IDXCORE_LIST_BASE, IDXCORE_LIST_VTABLE_SLOTS)
         && populate_vtable(va + VTABLE_OFF_IDXCORE_ADAPTER, VTBL_IDXCORE_ADAPTER_BASE, IDXCORE_ADAPTER_VTABLE_SLOTS)
+        && populate_vtable(va + VTABLE_OFF_IINETSECMGR, VTBL_IINETSECMGR_BASE, IINTERNETSECURITYMANAGER_VTABLE_SLOTS)
     if !ok {
         let _ = free_rw_page(va, len)
         return false
@@ -657,6 +675,9 @@ priv fn resolve_com_handle(state: SystemMiscState, this_va: u64, expect_kind: u3
     } else if expect_kind == COM_KIND_DXCORE_ADAPTER {
         if idx >= state.dxcore_adapters.len() { return .None }
         if !state.dxcore_adapters[idx].alive || state.dxcore_adapters[idx].gen != h.gen { return .None }
+    } else if expect_kind == COM_KIND_INETSECMGR {
+        if idx >= state.sec_mgrs.len() { return .None }
+        if !state.sec_mgrs[idx].alive || state.sec_mgrs[idx].gen != h.gen { return .None }
     } else {
         return .None
     }

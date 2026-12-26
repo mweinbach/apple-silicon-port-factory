@@ -223,6 +223,7 @@ pub fn is_dispatch_va(va: u64) -> bool {
         || decode_slot(va, VTBL_IDXCORE_FACTORY_BASE, IDXCORE_FACTORY_VTABLE_SLOTS.to_u64()).is_some()
         || decode_slot(va, VTBL_IDXCORE_LIST_BASE, IDXCORE_LIST_VTABLE_SLOTS.to_u64()).is_some()
         || decode_slot(va, VTBL_IDXCORE_ADAPTER_BASE, IDXCORE_ADAPTER_VTABLE_SLOTS.to_u64()).is_some()
+        || decode_slot(va, VTBL_IINETSECMGR_BASE, IINTERNETSECURITYMANAGER_VTABLE_SLOTS.to_u64()).is_some()
 }
 
 /// Additive registration flags for `register_exports_with_options`.
@@ -522,7 +523,7 @@ priv fn dispatch_export_index(
         78 | 79 => hr_to_rax(url_open_blocking_stream(
             args.rcx, args.rdx, args.r8, low_u32(args.r9), args.arg(4),
         ))
-        80 => hr_to_rax(co_internet_create_security_manager(args.rcx, args.rdx, low_u32(args.r8)))
+        80 => hr_to_rax(co_internet_create_security_manager_on(mut state, args.rcx, args.rdx, low_u32(args.r8)))
         81 => hr_to_rax(obtain_user_agent_string(low_u32(args.rcx), args.rdx, args.r8))
         // wer.dll (82..87)
         82 => hr_to_rax(wer_report_create(args.rcx, low_u32(args.rdx), args.r8, args.r9))
@@ -593,14 +594,13 @@ priv fn dispatch_moniker_slot(
 }
 
 /// Dispatch a synthetic `win32_system_misc` DLL export token or COM vtable thunk
-/// (`IPropertyStore` / `IMoniker`) using the Win64 `HostCall` convention
-/// (`rcx`, `rdx`, `r8`, `r9`, 5th+ stack arg `k` at `[rsp + 0x20 + k * 8]`).
-/// Returns `.None` if `id` does not belong to this package.
-pub fn dispatch_system_misc(
+/// (`IPropertyStore` / `IMoniker` / `IDXCore*` / `IInternetSecurityManagerEx2`)
+/// using the Win64 `HostCall` convention with `UrlmonSecHook` active.
+pub fn dispatch_system_misc_with_hooks(
     mut state: SystemMiscState,
     id: u64,
     args: Win64Args,
-) -> Option<u64> needs { port_guest_mem.GuestMemSys, SurfaceBlitHook } {
+) -> Option<u64> needs { port_guest_mem.GuestMemSys, SurfaceBlitHook, UrlmonSecHook } {
     if id < DISPATCH_BASE || id >= DISPATCH_END {
         return .None
     }
@@ -622,7 +622,24 @@ pub fn dispatch_system_misc(
     if decode_slot(id, VTBL_IDXCORE_ADAPTER_BASE, IDXCORE_ADAPTER_VTABLE_SLOTS.to_u64()) is .Some(slot) {
         return .Some(dispatch_dxcore_adapter_slot(mut state, slot, args))
     }
+    if decode_slot(id, VTBL_IINETSECMGR_BASE, IINTERNETSECURITYMANAGER_VTABLE_SLOTS.to_u64()) is .Some(slot) {
+        return .Some(dispatch_inetsecmgr_slot(mut state, slot, args))
+    }
     .None
+}
+
+/// Dispatch a synthetic `win32_system_misc` DLL export token or COM vtable thunk
+/// (`IPropertyStore` / `IMoniker`) using the Win64 `HostCall` convention
+/// (`rcx`, `rdx`, `r8`, `r9`, 5th+ stack arg `k` at `[rsp + 0x20 + k * 8]`).
+/// Returns `.None` if `id` does not belong to this package.
+pub fn dispatch_system_misc(
+    mut state: SystemMiscState,
+    id: u64,
+    args: Win64Args,
+) -> Option<u64> needs { port_guest_mem.GuestMemSys, SurfaceBlitHook } {
+    provide { UrlmonSecHook.Unavailable } {
+        dispatch_system_misc_with_hooks(mut state, id, args)
+    }
 }
 
 /// Dispatch a DLL export by exact, case-sensitive Win32 symbol name.

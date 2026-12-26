@@ -913,6 +913,32 @@ pub fn dispatch_shell_misc(
     dispatch_shell_misc_va(mut state, DISPATCH_BASE, DISPATCH_STRIDE, token, args)
 }
 
+/// Dispatch a token from the default `DISPATCH_BASE` / `DISPATCH_STRIDE` table
+/// (or an owned COM vtable method token) with `UxthemeBridgeHook` active for
+/// `OpenThemeDataForDpi` and ordinal `#17` `OpenThemeFileFromData`.
+pub fn dispatch_shell_misc_with_uxtheme_hook(
+    mut state: ShellMiscState,
+    token: u64,
+    args: Win64Args,
+) -> Option<u64> needs {
+    port_guest_mem.GuestMemSys,
+    ProcessQueryHook,
+    SubclassCallback,
+    GuestCallHook,
+    ShellHostHook,
+    UxthemeBridgeHook,
+} {
+    if export_id_from_va(DISPATCH_BASE, DISPATCH_STRIDE, token) is .Some(id) {
+        if id == EXP_OPEN_THEME_DATA_FOR_DPI {
+            return .Some(open_theme_data_for_dpi_with_hook(mut state, args.rcx, args.rdx, low_u32(args.r8)))
+        }
+        if id == EXP_OPEN_THEME_FILE_FROM_DATA {
+            return .Some(i32_to_rax(open_theme_file_from_data_with_hook(state, args.rcx, args.rdx)))
+        }
+    }
+    dispatch_shell_misc_va(mut state, DISPATCH_BASE, DISPATCH_STRIDE, token, args)
+}
+
 /// Dispatch an export by `(dll, key)` (supporting both named symbols and
 /// `comctl32` / `uxtheme` ordinals).
 pub fn dispatch_shell_misc_export(

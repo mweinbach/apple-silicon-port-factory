@@ -1390,6 +1390,9 @@ priv layer RecordMonitorsCb(log_va: u64, count_va: u64): GuestWndProc needs { po
 priv layer RecordAnsiCharWndProc(out_va: u64): GuestWndProc needs { port_guest_mem.GuestMemSys } {
     fn call(wndproc_va: u64, hwnd: u64, msg: u32, wparam: u64, lparam: u64) -> u64 {
         if wndproc_va == TEST_WNDPROC_VA {
+            if msg == WM_NCCREATE || msg == WM_CREATE {
+                return def_window_proc_a(hwnd, msg, wparam, lparam)
+            }
             let _ = guest_write_u32(out_va, msg)
             let _ = guest_write_u64(out_va + 8u64, wparam)
             let _ = guest_write_u64(out_va + 16u64, lparam)
@@ -1407,7 +1410,7 @@ priv fn make_test_window(
     title: str,
     w: u64,
     h: u64,
-) -> u64 needs { port_guest_mem.GuestMemSys, GuestWndProc } {
+) -> u64 needs { port_guest_mem.GuestMemSys } {
     let cls_va = page + 0x100u64
     let title_va = page + 0x180u64
     let wc_va = page + 0x200u64
@@ -1426,9 +1429,11 @@ priv fn make_test_window(
     assert write_win64_stack_arg(rsp, 5u64, 0u64)
     assert write_win64_stack_arg(rsp, 6u64, 0u64)
     assert write_win64_stack_arg(rsp, 7u64, 0u64)
-    let .Some(hwnd) = dispatch_export(
-        mut st, DLL_USER32, "CreateWindowExW", Win64Args.from_regs(0u64, cls_va, title_va, 0u64, rsp),
-    ) else {
+    let .Some(hwnd) = provide { TestAddWndProc } {
+        dispatch_export(
+            mut st, DLL_USER32, "CreateWindowExW", Win64Args.from_regs(0u64, cls_va, title_va, 0u64, rsp),
+        )
+    } else {
         assert false
         return 0u64
     }

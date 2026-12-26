@@ -1,0 +1,162 @@
+// SPDX-License-Identifier: MIT OR Apache-2.0
+/// Focused unit tests for clean-room `IInternetSecurityManagerEx2`.
+namespace win32_system_misc
+
+priv layer MockUrlmonSecHook: UrlmonSecHook {
+    fn reg_query_dword(root: u64, subkey: str, value_name: str) -> Result<Option<u32>, u32> {
+        if root == URLMON_HKEY_CURRENT_USER
+            && subkey == "Software\\Microsoft\\Windows\\CurrentVersion\\Internet Settings\\ZoneMap\\Domains\\trusted.invalid"
+            && value_name == "https"
+        {
+            return .Ok(.Some(URLZONE_TRUSTED))
+        }
+        if root == URLMON_HKEY_LOCAL_MACHINE
+            && subkey == "Software\\Microsoft\\Windows\\CurrentVersion\\Internet Settings\\Zones\\3"
+            && value_name == "1A10"
+        {
+            return .Ok(.Some(URLPOLICY_ALLOW))
+        }
+        if root == URLMON_HKEY_CURRENT_USER
+            && subkey == "Software\\Microsoft\\Windows\\CurrentVersion\\Internet Settings\\Zones\\4"
+            && value_name == "1A10"
+        {
+            return .Ok(.Some(URLPOLICY_DISALLOW))
+        }
+        .Ok(.None)
+    }
+    fn reg_key_exists(_root: u64, _subkey: str) -> Result<bool, u32> { .Ok(false) }
+    fn reg_enum_subkeys(root: u64, subkey: str) -> Result<Vec<str>, u32> {
+        if root == URLMON_HKEY_CURRENT_USER
+            && subkey == "Software\\Microsoft\\Windows\\CurrentVersion\\Internet Settings\\ZoneMap\\Domains"
+        {
+            return .Ok(["trusted.invalid"])
+        }
+        .Ok([])
+    }
+    fn get_drive_type(drive_letter: u8) -> u32 {
+        if drive_letter == 'C' { 3u32 } else if drive_letter == 'Z' { 4u32 } else { 0u32 }
+    }
+}
+
+priv fn ism_call(
+    mut st: SystemMiscState,
+    obj: u64,
+    slot: u64,
+    a1: u64,
+    a2: u64,
+    a3: u64,
+    rsp: u64,
+) -> i32 needs { port_guest_mem.GuestMemSys, SurfaceBlitHook, UrlmonSecHook } {
+    let vtbl = guest_read_u64(obj) ?? 0u64
+    let fn_va = guest_read_u64(vtbl + slot * 8u64) ?? 0u64
+    let raw = dispatch_system_misc_with_hooks(mut st, fn_va, Win64Args.from_regs(obj, a1, a2, a3, rsp)) ?? 0u64
+    low_u32(raw).cast_signed()
+}
+
+test "IInternetSecurityManager COM lifecycle, zones, security ID, and policies" {
+    assert is_dispatch_va(VTBL_IINETSECMGR_BASE)
+    assert is_dispatch_va(VTBL_IINETSECMGR_BASE + 15u64 * DISPATCH_STRIDE)
+    assert !is_dispatch_va(VTBL_IINETSECMGR_BASE + 16u64 * DISPATCH_STRIDE)
+    assert vtable_slot_va_inetsecmgr(5u32) == .Some(VTBL_IINETSECMGR_BASE + 5u64 * DISPATCH_STRIDE)
+    assert vtable_slot_va_inetsecmgr(16u32).is_none()
+
+    provide { port_guest_mem.GuestMemSys, SurfaceBlitHook.Unavailable, MockUrlmonSecHook } {
+        let .Ok(page) = try port_guest_mem.vm_alloc(0, 16384, port_guest_mem.PROT_RW, false) else {
+            assert false
+            return
+        }
+        defer { let _ = (try port_guest_mem.vm_free(page, 16384)).is_ok() }
+        let st = SystemMiscState.new()
+        defer st.destroy()
+
+        let out_sm = page + 0x10u64
+        let out_qi = page + 0x18u64
+        let iid_va = page + 0x20u64
+        let zone_va = page + 0x41u64 // unaligned
+        let id_va = page + 0x81u64   // unaligned
+        let len_va = page + 0x180u64
+        let pol_va = page + 0x191u64 // unaligned
+        let rsp_va = page + 0x200u64
+        let url_va = page + 0x300u64
+
+        let .Some(create_va) = export_id_by_name("CoInternetCreateSecurityManager") else {
+            assert false
+            return
+        }
+        assert dispatch_system_misc_with_hooks(mut st, create_va, Win64Args.from_regs(0, 0, 0, 0, 0))
+            == .Some(E_INVALIDARG.cast_unsigned().to_u64())
+        assert dispatch_system_misc_with_hooks(mut st, create_va, Win64Args.from_regs(0, out_sm, 1, 0, 0))
+            == .Some(E_INVALIDARG.cast_unsigned().to_u64())
+        assert dispatch_system_misc_with_hooks(mut st, create_va, Win64Args.from_regs(0, out_sm, 0, 0, 0))
+            == .Some(0u64)
+        let sm = guest_read_u64(out_sm) ?? 0u64
+        assert sm != 0u64 && st.live_com_object_count() == 1u32
+
+        // QI for IInternetSecurityManagerEx2 and unknown IID.
+        assert guest_write_guid(iid_va, IID_IINTERNET_SECURITY_MANAGER_EX2)
+        assert ism_call(mut st, sm, 0, iid_va, out_qi, 0, 0) == S_OK
+        assert guest_read_u64(out_qi) == .Some(sm)
+        assert guest_write_guid(iid_va, IID_IMONIKER)
+        assert ism_call(mut st, sm, 0, iid_va, out_qi, 0, 0) == E_NOINTERFACE
+        assert guest_read_u64(out_qi) == .Some(0u64)
+
+        // Zone classification across file, remote file, about, localhost, intranet, registry domain, internet.
+        let _ = win32_rt_base.write_wstr_u16(url_va, 128, "file:///C:/sample.txt")?
+        assert ism_call(mut st, sm, 5, url_va, zone_va, 0, 0) == S_OK
+        assert guest_read_u32(zone_va) == .Some(URLZONE_LOCAL_MACHINE)
+
+        let _ = win32_rt_base.write_wstr_u16(url_va, 128, "file:///Z:/share.txt")?
+        assert ism_call(mut st, sm, 5, url_va, zone_va, 0, 0) == S_OK
+        assert guest_read_u32(zone_va) == .Some(URLZONE_INTERNET)
+
+        let _ = win32_rt_base.write_wstr_u16(url_va, 128, "about:blank")?
+        assert ism_call(mut st, sm, 5, url_va, zone_va, 0, 0) == S_OK
+        assert guest_read_u32(zone_va) == .Some(URLZONE_LOCAL_MACHINE)
+
+        let _ = win32_rt_base.write_wstr_u16(url_va, 128, "http://localhost/app")?
+        assert ism_call(mut st, sm, 5, url_va, zone_va, 0, 0) == S_OK
+        assert guest_read_u32(zone_va) == .Some(URLZONE_INTRANET)
+
+        let _ = win32_rt_base.write_wstr_u16(url_va, 128, "https://sub.trusted.invalid/")?
+        assert ism_call(mut st, sm, 5, url_va, zone_va, 0, 0) == S_OK
+        assert guest_read_u32(zone_va) == .Some(URLZONE_TRUSTED)
+
+        let _ = win32_rt_base.write_wstr_u16(url_va, 128, "https://Example.invalid:9001/dir?q=1#h")?
+        assert ism_call(mut st, sm, 5, url_va, zone_va, 0, 0) == S_OK
+        assert guest_read_u32(zone_va) == .Some(URLZONE_INTERNET)
+
+        // GetSecurityId preserves caller count on insufficient buffer and packs LE zone suffix.
+        assert guest_write_u32(len_va, 1u32)
+        assert ism_call(mut st, sm, 6, url_va, id_va, len_va, 0) == STRSAFE_E_INSUFFICIENT_BUFFER
+        assert guest_read_u32(len_va) == .Some(1u32)
+        assert guest_write_u32(len_va, 64u32)
+        assert ism_call(mut st, sm, 6, url_va, id_va, len_va, 0) == S_OK
+        assert guest_read_u32(len_va) == .Some(25u32)
+        assert guest_read_u32(id_va + 21u64) == .Some(URLZONE_INTERNET)
+
+        // ProcessUrlAction: hardcoded disallow 0x1401 and HKLM 1A10 allow.
+        assert guest_write_u64(rsp_va + 0x20u64, 4u64)
+        assert ism_call(mut st, sm, 7, url_va, URLACTION_SCRIPT_OVERRIDE_SAFETY.to_u64(), pol_va, rsp_va) == S_FALSE
+        assert guest_read_u32(pol_va) == .Some(URLPOLICY_DISALLOW)
+        assert ism_call(mut st, sm, 7, url_va, 0x1A10u64, pol_va, rsp_va) == S_OK
+        assert guest_read_u32(pol_va) == .Some(URLPOLICY_ALLOW)
+
+        // Unimplemented custom policy & zone mappings return honest errors.
+        assert guest_write_u64(rsp_va + 0x20u64, len_va)
+        assert ism_call(mut st, sm, 8, url_va, iid_va, out_qi, rsp_va) == HRESULT_ERROR_NOT_FOUND
+        assert guest_read_u64(out_qi) == .Some(0u64) && guest_read_u32(len_va) == .Some(0u32)
+        assert ism_call(mut st, sm, 9, URLZONE_INTERNET.to_u64(), url_va, 0, 0) == E_NOTIMPL
+        assert ism_call(mut st, sm, 10, URLZONE_INTERNET.to_u64(), out_qi, 0, 0) == E_NOTIMPL
+
+        // Site snapshot refcount retains binding across swap(0).
+        assert inetsecmgr_swap_site(mut st, sm, 0x5000u64, 0x6000u64) == .Ok(.None)
+        let .Some(snap) = inetsecmgr_acquire_site_snapshot(mut st, sm) else { assert false; return }
+        assert inetsecmgr_swap_site(mut st, sm, 0u64, 0u64) == .Ok(.None)
+        assert inetsecmgr_release_site_snapshot(mut st, snap.binding_id) == .Some(snap)
+
+        // Release both refs.
+        assert ism_call(mut st, sm, 2, 0, 0, 0, 0) == 1i32
+        assert ism_call(mut st, sm, 2, 0, 0, 0, 0) == 0i32
+        assert st.live_com_object_count() == 0u32
+    }
+}

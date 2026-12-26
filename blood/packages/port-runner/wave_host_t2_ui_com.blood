@@ -123,6 +123,91 @@ priv fn wave_op_com(
 // 0x0Cxx — User32 / Windowing / Messages / Input (12 ops)
 // ---------------------------------------------------------------------------
 
+/// `WAVE_OP_USER32_CLASS_OP` (`0x0C04`) subop `8`: look up a registered window
+/// class in `win32-user-gdi-advapi`.
+/// - Input: `a0 == 0` -> atom in low 16 bits of `a1` (non-zero);
+///          `a0 == 1` -> UTF-8 class name (ASCII case-insensitive) in `(in_ptr, in_len)`.
+/// - Output: `WAVE_HOST_NOT_FOUND` when absent; otherwise sets `rep.r0 = 1`,
+///   `rep.r1 = atom`, `rep.r2 = style`, `rep.r3 = wndproc_va`, and writes a
+///   64-byte LE header followed by canonical UTF-8 `name` bytes (no NUL) into
+///   `(out_ptr, out_cap)` (`WAVE_HOST_BUFFER_TOO_SMALL` sets `rep.out_len`):
+///   `+0 u16 atom`, `+2 u16 flags` (`bit0=is_system`, `bit1=CS_GLOBALCLASS`, `bit2=is_unicode`),
+///   `+4 u32 style`, `+8 u64 wndproc_va`, `+16 u32 cb_cls_extra`, `+20 u32 cb_wnd_extra`,
+///   `+24 u64 h_instance`, `+32 u64 h_icon`, `+40 u64 h_cursor`, `+48 u64 hbr_background`,
+///   `+56 u64 window_count`, `+64.. utf8 name`.
+priv fn wave_user32_class_lookup(
+    h: RunnerHandle,
+    req: port_wave_abi.WaveHostReq,
+    mut rep: port_wave_abi.WaveHostRep,
+) -> i32 needs { RunnerHostServices } {
+    let by_name = if req.a0 == 0u64 {
+        false
+    } else if req.a0 == 1u64 {
+        true
+    } else {
+        return port_wave_abi.WAVE_HOST_INVALID_ARG
+    }
+    let query_atom: u16 = 0u16
+    let query_name: str = ""
+    if by_name {
+        let .Some(nm) = wave_read_utf8(req, 1024u64) else {
+            return port_wave_abi.WAVE_HOST_INVALID_ARG
+        }
+        if nm.is_empty() { return port_wave_abi.WAVE_HOST_INVALID_ARG }
+        query_name = move nm
+    } else {
+        query_atom = (req.a1 & 0xFFFFu64).to_u16()
+        if query_atom == 0u16 { return port_wave_abi.WAVE_HOST_INVALID_ARG }
+    }
+    let .Some(uga) = std.sync.Shared.with(h.inner) { ri_h => take_boxed_slot_mt(h, SLOT_UGA, ri_h.uga) } else {
+        return port_wave_abi.WAVE_HOST_BUSY_REENTRANT
+    }
+    let found_atom: Option<u16> = if uga.is_empty() {
+        .None
+    } else if by_name {
+        uga[0].user32.find_class_atom_by_name(query_name)
+    } else {
+        .Some(query_atom)
+    }
+    let snap: Option<(u16, bool, bool, u32, u64, u32, u32, u64, u64, u64, u64, u64, str)> = match found_atom {
+        .Some(a) if !uga.is_empty() => match uga[0].user32.get_class(a) {
+            .Some(c) => .Some((
+                c.atom, c.is_system, c.is_unicode, c.style, c.wndproc_va,
+                c.cb_cls_extra, c.cb_wnd_extra, c.h_instance, c.h_icon,
+                c.h_cursor, c.hbr_background, c.window_count, c.name.clone(),
+            ))
+            .None => .None
+        }
+        _ => .None
+    }
+    put_boxed_slot_with(h, SLOT_UGA, move uga) { ri_h, sg_h => put_boxed_slot_staged(ri_h.uga, sg_h) }
+    let .Some((atom, is_sys, is_uni, style, wndproc, cls_ex, wnd_ex, hinst, hicon, hcur, hbr, wcnt, cname)) = snap else {
+        rep.r0 = 0u64
+        return port_wave_abi.WAVE_HOST_NOT_FOUND
+    }
+    let flags: u16 = (if is_sys { 1u16 } else { 0u16 })
+        | (if (style & win32_user_gdi_advapi.CS_GLOBALCLASS) != 0u32 { 2u16 } else { 0u16 })
+        | (if is_uni { 4u16 } else { 0u16 })
+    let out = std.bytes.Bytes.with_capacity(64u64 + cname.len())
+    out.push_u16_le(atom)
+    out.push_u16_le(flags)
+    out.push_u32_le(style)
+    out.push_u64_le(wndproc)
+    out.push_u32_le(cls_ex)
+    out.push_u32_le(wnd_ex)
+    out.push_u64_le(hinst)
+    out.push_u64_le(hicon)
+    out.push_u64_le(hcur)
+    out.push_u64_le(hbr)
+    out.push_u64_le(wcnt)
+    out.push_str(cname)
+    rep.r0 = 1u64
+    rep.r1 = atom.to_u64()
+    rep.r2 = style.to_u64()
+    rep.r3 = wndproc
+    wave_write_host_bytes(req, mut rep, out.view_of())
+}
+
 priv fn wave_op_user32(
     h: RunnerHandle,
     req: port_wave_abi.WaveHostReq,
@@ -130,8 +215,8 @@ priv fn wave_op_user32(
 ) -> i32 needs { RunnerHostServices, RunnerBaseLayers } {
     match req.op {
         port_wave_abi.WAVE_OP_USER32_WINDOW_LIFECYCLE => match req.subop {
-            0u64 => wave_call_export_op(h, "user32.dll", "CreateWindowExW", req, mut rep)
-            1u64 => wave_call_export_op(h, "user32.dll", "CreateWindowExA", req, mut rep)
+            0u64 => wave_create_window_ex_unlocked(h, true, req, mut rep)
+            1u64 => wave_create_window_ex_unlocked(h, false, req, mut rep)
             2u64 => wave_call_export_op(h, "user32.dll", "DestroyWindow", req, mut rep)
             3u64 => {
                 let .Some(uga) = std.sync.Shared.with(h.inner) { ri_h => take_boxed_slot_mt(h, SLOT_UGA, ri_h.uga) } else {
@@ -194,6 +279,7 @@ priv fn wave_op_user32(
             5u64 => wave_call_export_op(h, "user32.dll", "DefWindowProcW", req, mut rep)
             6u64 => wave_call_export_op(h, "user32.dll", "DefWindowProcA", req, mut rep)
             7u64 => wave_call_export_op(h, "user32.dll", "CallWindowProcW", req, mut rep)
+            8u64 => wave_user32_class_lookup(h, req, mut rep)
             _ => port_wave_abi.WAVE_HOST_INVALID_ARG
         }
         port_wave_abi.WAVE_OP_USER32_MSG_SEND_POST => match req.subop {

@@ -1,0 +1,779 @@
+// SPDX-License-Identifier: MIT OR Apache-2.0
+/// Runner-side additive host hooks and unlocked dispatch bridges:
+/// - `RunnerDcompHostHook`: routes `win32-gdiplus`'s `DCompositionCreateDevice{,2,3}`
+///   to `dcomp.dll` `#1017` (in `wgfx`) and `DCompositionCreateSurfaceHandle` to
+///   `win32u.dll!NtCreateCompositionSurfaceHandle` (in `wwin32u`) with `HRESULT_FROM_NT`.
+/// - `RunnerUrlmonSecHook`: backs `win32-system-misc`'s `IInternetSecurityManager`
+///   registry queries (`HKCU`/`HKLM`) and `GetDriveTypeW` calls.
+/// - `dispatch_system_misc_inetsecmgr`: handles `IInternetSecurityManagerEx2`
+///   vtable slots `0..=15` with `ext.system_misc` released during guest COM calls
+///   so re-entrant `SetSecuritySite` cannot deadlock or trigger `BUSY`.
+/// - `RunnerWaveWndProc` / `wave_create_window_ex_unlocked`: creates windows
+///   from shards (`WAVE_OP_USER32_WINDOW_LIFECYCLE`) and delivers
+///   `WM_NCCREATE`/`WM_CREATE` with `SLOT_UGA` released.
+namespace port_runner
+
+priv const DCOMP_ORD_CREATE_DEVICE2: u16 = 1017u16
+priv const REG_TYPE_DWORD: u32 = 4u32
+priv const REG_ERR_FILE_NOT_FOUND: u32 = 2u32
+priv const REG_ERR_PATH_NOT_FOUND: u32 = 3u32
+priv const REG_ERR_NO_MORE_ITEMS: u32 = 259u32
+priv const INET_OPT_END_BROWSER_SESSION: u32 = 42u32
+priv const WIN32_NET_IDX_SET_OPT_A: u64 = 46u64
+priv const WIN32_NET_IDX_SET_OPT_W: u64 = 47u64
+priv const SYSMISC_IDX_CREATE_SEC_MGR: u64 = 80u64
+
+priv fn wave_resolve_export_ord_va(h: RunnerHandle, dll: str, ord: u16) -> Option<u64> {
+    with_mapper(h) { mut slot =>
+        if slot is .Some(m) {
+            match (try m.registry.resolve(dll, .Ordinal(ord))) {
+                .Ok(.FnPtr(va)) => .Some(va)
+                _ => .None
+            }
+        } else {
+            .None
+        }
+    }
+}
+
+priv fn runner_hr_from_u64(v: u64) -> i32 {
+    u32_lo(v).cast_signed()
+}
+
+priv fn runner_hr_to_u64(hr: i32) -> u64 {
+    hr.cast_unsigned().to_u64()
+}
+
+priv fn try_forward_wininet_end_session(
+    h: RunnerHandle,
+    va: u64,
+    rcx: u64,
+    rdx: u64,
+    r8: u64,
+    r9: u64,
+) -> Option<u64> needs { RunnerHostServices, RunnerBaseLayers } {
+    let va_a = win32_net.DISPATCH_BASE + WIN32_NET_IDX_SET_OPT_A * BAND_STRIDE
+    let va_w = win32_net.DISPATCH_BASE + WIN32_NET_IDX_SET_OPT_W * BAND_STRIDE
+    if (va != va_a && va != va_w)
+        || rcx != 0u64
+        || u32_lo(rdx) != INET_OPT_END_BROWSER_SESSION
+        || r8 != 0u64
+        || u32_lo(r9) != 0u32
+    {
+        return .None
+    }
+    let fwd_args: [u64; 5] = [0u64, INET_OPT_END_BROWSER_SESSION.to_u64(), 0u64, 0u64, 0u64]
+    wdh_call_u64(h, "wininet.dll", "InternetSetOptionExW", fwd_args)
+}
+
+// ---------------------------------------------------------------------------
+// `RunnerDcompHostHook` (`win32-gdiplus` -> `wgfx` / `wwin32u`, unlocked)
+// ---------------------------------------------------------------------------
+
+@derive(Copy, Eq)
+priv enum DcompHostReq {
+    CreateDevice { rendering_device: u64, iid_va: u64, out_device_va: u64 }
+    CreateSurfaceHandle { desired_access: u32, out_handle_va: u64 }
+}
+
+priv fn release_dcomp_req_slot(move slot: std.sync.Shared<std.sync.Mutex<Option<DcompHostReq>>>) {
+    std.sync.Shared.release_mutex(move slot)
+}
+
+priv layer RunnerDcompHostHook(
+    move slot: std.sync.Shared<std.sync.Mutex<Option<DcompHostReq>>>,
+): win32_gdiplus.DcompHostHook {
+    defer release_dcomp_req_slot(move slot)
+
+    fn create_device(version: u32, rendering_device: u64, iid_va: u64, out_device_va: u64) -> Option<i32> {
+        if version < 1u32 || version > 3u32 { return .None }
+        std.sync.Shared.with_mutex(slot) { mut p =>
+            p = .Some(.CreateDevice { rendering_device, iid_va, out_device_va })
+        }
+        .None
+    }
+
+    fn create_surface_handle(desired_access: u32, _security_attrs_va: u64, out_handle_va: u64) -> Option<i32> {
+        std.sync.Shared.with_mutex(slot) { mut p =>
+            p = .Some(.CreateSurfaceHandle { desired_access, out_handle_va })
+        }
+        .None
+    }
+
+    fn attach_mouse_wheel_to_hwnd(_visual: u64, _hwnd: u64, _enable: i32) -> Option<i32> { .None }
+    fn attach_mouse_drag_to_hwnd(_visual: u64, _hwnd: u64, _enable: i32) -> Option<i32> { .None }
+}
+
+priv fn run_dcomp_host_req(
+    h: RunnerHandle,
+    req: DcompHostReq,
+) -> Option<i32> needs { RunnerHostServices, RunnerBaseLayers } {
+    match req {
+        .CreateDevice { rendering_device, iid_va, out_device_va } => {
+            let .Some(fn_va) = wave_resolve_export_ord_va(h, "dcomp.dll", DCOMP_ORD_CREATE_DEVICE2) else {
+                return .None
+            }
+            let args: [u64; 3] = [rendering_device, iid_va, out_device_va]
+            let rep = port_wave_abi.WaveHostRep.zero()
+            if wave_call_va(h, fn_va, args, port_wave_abi.WaveHostReq.zero(), mut rep) != port_wave_abi.WAVE_HOST_OK {
+                return .None
+            }
+            .Some(runner_hr_from_u64(rep.r0))
+        }
+        .CreateSurfaceHandle { desired_access, out_handle_va } => {
+            let .Some(fn_va) = wave_resolve_export_va(h, "win32u.dll", "NtCreateCompositionSurfaceHandle") else {
+                return .None
+            }
+            let args: [u64; 3] = [0u64, desired_access.to_u64(), out_handle_va]
+            let rep = port_wave_abi.WaveHostRep.zero()
+            if wave_call_va(h, fn_va, args, port_wave_abi.WaveHostReq.zero(), mut rep) != port_wave_abi.WAVE_HOST_OK {
+                return .None
+            }
+            let st = runner_hr_from_u64(rep.r0)
+            .Some(if st == 0i32 { win32_abi_core.S_OK } else { win32_abi_core.hresult_from_nt(st) })
+        }
+    }
+}
+
+// ---------------------------------------------------------------------------
+// `RunnerUrlmonSecHook` + `IInternetSecurityManagerEx2` dynamic hook sync
+// ---------------------------------------------------------------------------
+
+priv fn register_inetsecmgr_hook_vas(h: RunnerHandle) needs { port_guest_mem.GuestMemSys } {
+    let base = win32_system_misc.VTBL_IINETSECMGR_BASE
+    let count = win32_system_misc.IINTERNETSECURITYMANAGER_VTABLE_SLOTS.to_u64()
+    let updated: Option<u64> = with_meta(h) { mut m =>
+        let found = false
+        let i = m.hook_vas.len()
+        while i > 0u64 {
+            i -= 1u64
+            if m.hook_vas[i] == base {
+                found = true
+                break
+            }
+        }
+        if found { return .None }
+        for s in 0u64..count {
+            m.hook_vas.push(base + s * BAND_STRIDE)
+        }
+        m.hook_dirty = true
+        .Some(m.hook_vas.len())
+    }
+    if updated is .Some(new_len) {
+        std.sync.Shared.with(h.inner) { ri =>
+            ri.atomics.hooks_len.store(new_len, .Release)
+            ri.atomics.hook_dirty.store(1u32, .Release)
+        }
+    }
+}
+
+priv fn runner_reg_open_ro(h: RunnerHandle, root: u64, subkey: str) -> Result<u64, u32> needs {
+    RunnerHostServices,
+    RunnerBaseLayers,
+} {
+    let .Some(page) = acquire_burst_page(h) else { return .Err(WDH_ERR_NOT_ENOUGH_MEMORY) }
+    defer release_burst_page(h, page)
+    let base = page.0
+    if wave_stage_utf16z(base, 4096u64, subkey).is_none() { return .Err(WDH_ERR_INVALID_PARAMETER) }
+    let hkey_va = base + 4096u64
+    let _ = (try port_guest_mem.wr_u64(hkey_va, 0u64)).is_ok()
+    let args: [u64; 5] = [root, base, 0u64, WDH_KEY_READ, hkey_va]
+    let .Some(st_u) = wdh_call_u64(h, "advapi32.dll", "RegOpenKeyExW", args) else {
+        return .Err(WDH_ERR_NOT_SUPPORTED)
+    }
+    let st = u32_lo(st_u)
+    if st != 0u32 { return .Err(st) }
+    .Ok((try port_guest_mem.rd_u64(hkey_va)).ok() ?? 0u64)
+}
+
+priv fn runner_reg_close(h: RunnerHandle, hk: u64) needs { RunnerHostServices, RunnerBaseLayers } {
+    let args: [u64; 1] = [hk]
+    let _ = wdh_call_u64(h, "advapi32.dll", "RegCloseKey", args)
+}
+
+priv layer RunnerUrlmonSecHook(
+    move h: RunnerHandle,
+): win32_system_misc.UrlmonSecHook needs { RunnerHostServices, RunnerBaseLayers } {
+    defer close_runner_handle(move h)
+
+    fn reg_query_dword(root: u64, subkey: str, value_name: str) -> Result<Option<u32>, u32> {
+        let hk = match runner_reg_open_ro(h, root, subkey) {
+            .Ok(k) => k
+            .Err(c) if c == REG_ERR_FILE_NOT_FOUND || c == REG_ERR_PATH_NOT_FOUND => return .Ok(.None)
+            .Err(c) => return .Err(c)
+        }
+        defer runner_reg_close(h, hk)
+        let .Some(page) = acquire_burst_page(h) else { return .Err(WDH_ERR_NOT_ENOUGH_MEMORY) }
+        defer release_burst_page(h, page)
+        let base = page.0
+        if wave_stage_utf16z(base, 4096u64, value_name).is_none() { return .Err(WDH_ERR_INVALID_PARAMETER) }
+        let ty_va = base + 4096u64
+        let cb_va = base + 4104u64
+        let data_va = base + 4112u64
+        let _ = (try port_guest_mem.wr_u32(ty_va, 0u32)).is_ok()
+        let _ = (try port_guest_mem.wr_u32(cb_va, 4u32)).is_ok()
+        let _ = (try port_guest_mem.wr_u32(data_va, 0u32)).is_ok()
+        let args: [u64; 6] = [hk, base, 0u64, ty_va, data_va, cb_va]
+        let .Some(st_u) = wdh_call_u64(h, "advapi32.dll", "RegQueryValueExW", args) else {
+            return .Err(WDH_ERR_NOT_SUPPORTED)
+        }
+        let st = u32_lo(st_u)
+        if st == REG_ERR_FILE_NOT_FOUND || st == REG_ERR_PATH_NOT_FOUND { return .Ok(.None) }
+        if st != 0u32 { return .Err(st) }
+        let ty = (try port_guest_mem.rd_u32(ty_va)).ok() ?? 0u32
+        let cb = (try port_guest_mem.rd_u32(cb_va)).ok() ?? 0u32
+        if ty != REG_TYPE_DWORD || cb != 4u32 { return .Err(WDH_ERR_INVALID_PARAMETER) }
+        .Ok(.Some((try port_guest_mem.rd_u32(data_va)).ok() ?? 0u32))
+    }
+
+    fn reg_key_exists(root: u64, subkey: str) -> Result<bool, u32> {
+        match runner_reg_open_ro(h, root, subkey) {
+            .Ok(hk) => { runner_reg_close(h, hk); .Ok(true) }
+            .Err(c) if c == REG_ERR_FILE_NOT_FOUND || c == REG_ERR_PATH_NOT_FOUND => .Ok(false)
+            .Err(c) => .Err(c)
+        }
+    }
+
+    fn reg_enum_subkeys(root: u64, subkey: str) -> Result<Vec<str>, u32> {
+        let hk = match runner_reg_open_ro(h, root, subkey) {
+            .Ok(k) => k
+            .Err(c) if c == REG_ERR_FILE_NOT_FOUND || c == REG_ERR_PATH_NOT_FOUND => return .Ok([])
+            .Err(c) => return .Err(c)
+        }
+        defer runner_reg_close(h, hk)
+        let .Some(page) = acquire_burst_page(h) else { return .Err(WDH_ERR_NOT_ENOUGH_MEMORY) }
+        defer release_burst_page(h, page)
+        let name_va = page.0
+        let cch_va = page.0 + 4096u64
+        let out: Vec<str> = []
+        let idx: u32 = 0u32
+        while idx < 1024u32 {
+            let _ = (try port_guest_mem.wr_u32(cch_va, 512u32)).is_ok()
+            let args: [u64; 8] = [hk, idx.to_u64(), name_va, cch_va, 0u64, 0u64, 0u64, 0u64]
+            let .Some(st_u) = wdh_call_u64(h, "advapi32.dll", "RegEnumKeyExW", args) else {
+                return .Err(WDH_ERR_NOT_SUPPORTED)
+            }
+            let st = u32_lo(st_u)
+            if st == REG_ERR_NO_MORE_ITEMS { break }
+            if st != 0u32 { return .Err(st) }
+            let nm = (try win32_rt_base.read_wstr_u16_lossy(name_va, 512u64)).ok() ?? ""
+            out.push(move nm)
+            idx += 1u32
+        }
+        .Ok(move out)
+    }
+
+    fn get_drive_type(drive_letter: u8) -> u32 {
+        let .Some(page) = acquire_burst_page(h) else { return 0u32 }
+        defer release_burst_page(h, page)
+        let b = std.bytes.Bytes.new()
+        b.push_byte(drive_letter)
+        b.push_str(":\\")
+        let root = std.bytes.Bytes.into_str_lossy(move b)
+        if wave_stage_utf16z(page.0, 64u64, root).is_none() { return 0u32 }
+        let args: [u64; 1] = [page.0]
+        match wdh_call_u64(h, "kernel32.dll", "GetDriveTypeW", args) {
+            .Some(v) => u32_lo(v)
+            .None => 0u32
+        }
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Unlocked `IInternetSecurityManagerEx2` COM dispatch (slots 0..=15)
+// ---------------------------------------------------------------------------
+
+priv fn runner_com_vcall(
+    h: RunnerHandle,
+    obj_va: u64,
+    slot: u64,
+    args: [u64],
+) -> Option<u64> needs { RunnerHostServices, RunnerBaseLayers } {
+    if obj_va == 0u64 { return .None }
+    let .Ok(vtbl) = try port_guest_mem.rd_u64(obj_va) else { return .None }
+    if vtbl == 0u64 { return .None }
+    let .Ok(fn_va) = try port_guest_mem.rd_u64(vtbl + slot * 8u64) else { return .None }
+    if fn_va == 0u64 { return .None }
+    let rep = port_wave_abi.WaveHostRep.zero()
+    let rc = wave_call_va(h, fn_va, args, port_wave_abi.WaveHostReq.zero(), mut rep)
+    if rc == port_wave_abi.WAVE_HOST_OK { .Some(rep.r0) } else { .None }
+}
+
+priv fn runner_com_addref(h: RunnerHandle, obj_va: u64) needs { RunnerHostServices, RunnerBaseLayers } {
+    if obj_va != 0u64 {
+        let a: [u64; 1] = [obj_va]
+        let _ = runner_com_vcall(h, obj_va, 1u64, a)
+    }
+}
+
+priv fn runner_com_release(h: RunnerHandle, obj_va: u64) needs { RunnerHostServices, RunnerBaseLayers } {
+    if obj_va != 0u64 {
+        let a: [u64; 1] = [obj_va]
+        let _ = runner_com_vcall(h, obj_va, 2u64, a)
+    }
+}
+
+priv fn runner_com_release_pair(
+    h: RunnerHandle,
+    pair: Option<win32_system_misc.InetSecSitePair>,
+) needs { RunnerHostServices, RunnerBaseLayers } {
+    if pair is .Some(p) {
+        runner_com_release(h, p.custom_va)
+        runner_com_release(h, p.object_va)
+    }
+}
+
+priv fn runner_com_qi_guid(
+    h: RunnerHandle,
+    obj_va: u64,
+    guid: port_bytes.Guid,
+) -> Result<u64, i32> needs { RunnerHostServices, RunnerBaseLayers } {
+    let .Some(page) = acquire_burst_page(h) else { return .Err(win32_abi_core.E_OUTOFMEMORY) }
+    defer release_burst_page(h, page)
+    let iid_va = page.0
+    let out_va = page.0 + 16u64
+    let raw = guid.to_le_bytes()
+    if (try port_guest_mem.write_from(iid_va, raw)).is_err() { return .Err(win32_abi_core.E_FAIL) }
+    let _ = (try port_guest_mem.wr_u64(out_va, 0u64)).is_ok()
+    let a: [u64; 3] = [obj_va, iid_va, out_va]
+    let .Some(rv) = runner_com_vcall(h, obj_va, 0u64, a) else { return .Err(win32_abi_core.E_NOINTERFACE) }
+    let hr = runner_hr_from_u64(rv)
+    if hr < 0i32 { return .Err(hr) }
+    let out = (try port_guest_mem.rd_u64(out_va)).ok() ?? 0u64
+    if out == 0u64 { .Err(win32_abi_core.E_NOINTERFACE) } else { .Ok(out) }
+}
+
+priv fn runner_com_query_sec_service(
+    h: RunnerHandle,
+    sp_va: u64,
+) -> u64 needs { RunnerHostServices, RunnerBaseLayers } {
+    let .Some(page) = acquire_burst_page(h) else { return 0u64 }
+    defer release_burst_page(h, page)
+    let iid_va = page.0
+    let out_va = page.0 + 16u64
+    let raw = win32_system_misc.IID_IINTERNET_SECURITY_MANAGER.to_le_bytes()
+    if (try port_guest_mem.write_from(iid_va, raw)).is_err() { return 0u64 }
+    let _ = (try port_guest_mem.wr_u64(out_va, 0u64)).is_ok()
+    let a: [u64; 4] = [sp_va, iid_va, iid_va, out_va]
+    let .Some(rv) = runner_com_vcall(h, sp_va, 3u64, a) else { return 0u64 }
+    if runner_hr_from_u64(rv) < 0i32 { return 0u64 }
+    (try port_guest_mem.rd_u64(out_va)).ok() ?? 0u64
+}
+
+priv fn runner_read_iuri_display(h: RunnerHandle, uri_va: u64) -> Option<str> needs {
+    RunnerHostServices,
+    RunnerBaseLayers,
+} {
+    let .Some(page) = acquire_burst_page(h) else { return .None }
+    defer release_burst_page(h, page)
+    let mapped_va = page.0
+    let bstr_va = page.0 + 8u64
+    let _ = (try port_guest_mem.wr_u64(mapped_va, 0u64)).is_ok()
+    let sec_args: [u64; 4] = [uri_va, mapped_va, win32_system_misc.PSU_SECURITY_URL_ONLY.to_u64(), 0u64]
+    let target_uri: u64 = uri_va
+    let release_target = false
+    if wdh_call_u64(h, "urlmon.dll", "CoInternetGetSecurityUrlEx", sec_args) is .Some(rv) {
+        if runner_hr_from_u64(rv) >= 0i32 {
+            let m = (try port_guest_mem.rd_u64(mapped_va)).ok() ?? 0u64
+            if m != 0u64 {
+                target_uri = m
+                release_target = true
+            }
+        }
+    }
+    defer { if release_target { runner_com_release(h, target_uri) } }
+    let _ = (try port_guest_mem.wr_u64(bstr_va, 0u64)).is_ok()
+    let ga: [u64; 2] = [target_uri, bstr_va]
+    let .Some(grv) = runner_com_vcall(h, target_uri, 9u64, ga) else { return .None }
+    if runner_hr_from_u64(grv) < 0i32 { return .None }
+    let bstr = (try port_guest_mem.rd_u64(bstr_va)).ok() ?? 0u64
+    if bstr == 0u64 { return .None }
+    defer {
+        let fa: [u64; 1] = [bstr]
+        let _ = wdh_call_u64(h, "oleaut32.dll", "SysFreeString", fa)
+    }
+    (try win32_rt_base.read_wstr_u16(bstr, win32_system_misc.MAX_GUEST_WSTR_UNITS)).ok()
+}
+
+priv fn ism_take_sysmisc(ext: ExtHandle) -> Option<win32_system_misc.SystemMiscState> needs {
+    port_guest_mem.GuestMemSys,
+} {
+    match std.sync.Shared.with(ext.inner, { ex_h => take_lazy(ex_h.system_misc) }) {
+        .Ready(s) => .Some(move s)
+        .Init => .Some(win32_system_misc.SystemMiscState.new())
+        .Busy => .None
+    }
+}
+
+priv fn ism_put_sysmisc(ext: ExtHandle, move st: win32_system_misc.SystemMiscState) {
+    put_ext_lazy_with(ext, move st) { ex_h, sg_h => put_lazy_staged(ex_h.system_misc, sg_h) }
+}
+
+priv fn ism_acquire_site(
+    ext: ExtHandle,
+    this_va: u64,
+) -> Result<(bool, Option<win32_system_misc.InetSecSitePair>), ()> needs {
+    port_guest_mem.GuestMemSys,
+} {
+    let .Some(st) = ism_take_sysmisc(ext) else { return .Err(()) }
+    let live = win32_system_misc.inetsecmgr_is_live(st, this_va)
+    let snap: Option<win32_system_misc.InetSecSitePair> = if live {
+        win32_system_misc.inetsecmgr_acquire_site_snapshot(mut st, this_va)
+    } else {
+        .None
+    }
+    ism_put_sysmisc(ext, move st)
+    .Ok((live, snap))
+}
+
+priv fn ism_release_site(
+    h: RunnerHandle,
+    ext: ExtHandle,
+    snap: Option<win32_system_misc.InetSecSitePair>,
+) needs { RunnerHostServices, RunnerBaseLayers } {
+    let .Some(p) = snap else { return }
+    let dropped: Option<win32_system_misc.InetSecSitePair> = if ism_take_sysmisc(ext) is .Some(st) {
+        let d = win32_system_misc.inetsecmgr_release_site_snapshot(mut st, p.binding_id)
+        ism_put_sysmisc(ext, move st)
+        d
+    } else {
+        .None
+    }
+    runner_com_release_pair(h, dropped)
+}
+
+priv fn ism_delegate_extended(
+    h: RunnerHandle,
+    this_va: u64,
+    custom_va: u64,
+    use_uri: bool,
+    target: u64,
+    action: u32,
+    policy_va: u64,
+    cb_policy: u32,
+    ctx_va: u64,
+    cb_ctx: u32,
+    flags: u32,
+    out_flags_va: u64,
+) -> i32 needs { RunnerHostServices, RunnerBaseLayers } {
+    let (iid, slot): (port_bytes.Guid, u64) = if use_uri {
+        (win32_system_misc.IID_IINTERNET_SECURITY_MANAGER_EX2, 13u64)
+    } else {
+        (win32_system_misc.IID_IINTERNET_SECURITY_MANAGER_EX, 11u64)
+    }
+    let mgr = match runner_com_qi_guid(h, custom_va, iid) {
+        .Ok(m) if m != this_va => m
+        .Ok(m) => { runner_com_release(h, m); return win32_abi_core.E_FAIL }
+        .Err(hr) if hr == win32_abi_core.E_NOINTERFACE => return win32_abi_core.E_NOTIMPL
+        .Err(hr) => return hr
+    }
+    defer runner_com_release(h, mgr)
+    let .Some(page) = acquire_burst_page(h) else { return win32_abi_core.E_OUTOFMEMORY }
+    defer release_burst_page(h, page)
+    let dec_va = page.0
+    let rep_va = page.0 + 4u64
+    let _ = (try port_guest_mem.wr_u32(dec_va, std.u32.MAX)).is_ok()
+    let _ = (try port_guest_mem.wr_u32(rep_va, std.u32.MAX)).is_ok()
+    let call_args: [u64; 10] = [
+        mgr, target, action.to_u64(), dec_va, cb_policy.to_u64(),
+        ctx_va, cb_ctx.to_u64(), flags.to_u64(), 0u64, rep_va,
+    ]
+    let .Some(rv) = runner_com_vcall(h, mgr, slot, call_args) else { return win32_abi_core.E_NOTIMPL }
+    let hr = runner_hr_from_u64(rv)
+    if hr == win32_system_misc.INET_E_DEFAULT_ACTION { return win32_abi_core.E_NOTIMPL }
+    if hr < 0i32 { return hr }
+    let decision = (try port_guest_mem.rd_u32(dec_va)).ok() ?? std.u32.MAX
+    let out_fl = (try port_guest_mem.rd_u32(rep_va)).ok() ?? std.u32.MAX
+    let valid_pair = (hr == win32_abi_core.S_OK && decision == win32_system_misc.URLPOLICY_ALLOW)
+        || (hr == win32_abi_core.S_FALSE && (decision == win32_system_misc.URLPOLICY_QUERY || decision == win32_system_misc.URLPOLICY_DISALLOW))
+    if !valid_pair || out_fl > 1u32 { return win32_abi_core.E_FAIL }
+    let _ = (try port_guest_mem.wr_u32(policy_va, decision)).is_ok()
+    let _ = (try port_guest_mem.wr_u32(out_flags_va, out_fl)).is_ok()
+    hr
+}
+
+priv fn dispatch_system_misc_inetsecmgr(
+    h: RunnerHandle,
+    ext: ExtHandle,
+    slot: u64,
+    rcx: u64,
+    rdx: u64,
+    r8: u64,
+    r9: u64,
+    rsp: u64,
+) -> DispatchAction needs { RunnerHostServices, RunnerBaseLayers } {
+    let args = win32_system_misc.Win64Args.from_regs(rcx, rdx, r8, r9, rsp)
+    if slot == 0u64 || slot == 1u64 || slot == 9u64 || slot == 15u64 {
+        let .Some(st) = ism_take_sysmisc(ext) else { return reentrant_busy_action(h, "win32-system-misc") }
+        let va = win32_system_misc.VTBL_IINETSECMGR_BASE + slot * BAND_STRIDE
+        let res = provide { win32_system_misc.SurfaceBlitHook.Unavailable } {
+            win32_system_misc.dispatch_system_misc(mut st, va, args)
+        }
+        ism_put_sysmisc(ext, move st)
+        return .Continue { rax: res ?? runner_hr_to_u64(win32_abi_core.E_NOTIMPL) }
+    }
+    if slot == 2u64 {
+        let .Some(st) = ism_take_sysmisc(ext) else { return reentrant_busy_action(h, "win32-system-misc") }
+        let (rc, dropped) = win32_system_misc.inetsecmgr_release_detached(mut st, rcx)
+        ism_put_sysmisc(ext, move st)
+        runner_com_release_pair(h, dropped)
+        return .Continue { rax: rc.to_u64() }
+    }
+    if slot == 3u64 {
+        if rdx == rcx { return .Continue { rax: runner_hr_to_u64(win32_abi_core.E_INVALIDARG) } }
+        let custom_va: u64 = 0u64
+        if rdx != 0u64 {
+            runner_com_addref(h, rdx)
+            if runner_com_qi_guid(h, rdx, win32_system_misc.IID_ISERVICE_PROVIDER) is .Ok(sp) {
+                let c = runner_com_query_sec_service(h, sp)
+                runner_com_release(h, sp)
+                if c != 0u64 && c != rcx { custom_va = c } else if c != 0u64 { runner_com_release(h, c) }
+            }
+        }
+        let .Some(st) = ism_take_sysmisc(ext) else {
+            runner_com_release(h, custom_va)
+            runner_com_release(h, rdx)
+            return reentrant_busy_action(h, "win32-system-misc")
+        }
+        let swap_res = win32_system_misc.inetsecmgr_swap_site(mut st, rcx, rdx, custom_va)
+        ism_put_sysmisc(ext, move st)
+        return match swap_res {
+            .Ok(old) => { runner_com_release_pair(h, old); .Continue { rax: 0u64 } }
+            .Err(hr) => {
+                runner_com_release(h, custom_va)
+                runner_com_release(h, rdx)
+                .Continue { rax: runner_hr_to_u64(hr) }
+            }
+        }
+    }
+    if slot == 4u64 {
+        if rdx == 0u64 { return .Continue { rax: runner_hr_to_u64(win32_abi_core.E_INVALIDARG) } }
+        let .Ok((live, snap)) = ism_acquire_site(ext, rcx) else { return reentrant_busy_action(h, "win32-system-misc") }
+        defer ism_release_site(h, ext, snap)
+        if !live { return .Continue { rax: runner_hr_to_u64(win32_abi_core.E_INVALIDARG) } }
+        let obj: u64 = if snap is .Some(p) { p.object_va } else { 0u64 }
+        runner_com_addref(h, obj)
+        let _ = (try port_guest_mem.wr_u64(rdx, obj)).is_ok()
+        return .Continue { rax: 0u64 }
+    }
+    let .Ok((live, snap)) = ism_acquire_site(ext, rcx) else { return reentrant_busy_action(h, "win32-system-misc") }
+    defer ism_release_site(h, ext, snap)
+    if !live { return .Continue { rax: runner_hr_to_u64(win32_abi_core.E_INVALIDARG) } }
+    let custom_va: u64 = if snap is .Some(p) { p.custom_va } else { 0u64 }
+    if slot == 5u64 {
+        if r8 == 0u64 { return .Continue { rax: runner_hr_to_u64(win32_abi_core.E_INVALIDARG) } }
+        if custom_va != 0u64 {
+            let ca: [u64; 4] = [custom_va, rdx, r8, r9]
+            if runner_com_vcall(h, custom_va, 5u64, ca) is .Some(rv) {
+                let hr = runner_hr_from_u64(rv)
+                if hr != win32_system_misc.INET_E_DEFAULT_ACTION { return .Continue { rax: runner_hr_to_u64(hr) } }
+            }
+        }
+        let hr = provide { RunnerUrlmonSecHook(share_runner_handle(h)) } {
+            win32_system_misc.inetsecmgr_map_url_to_zone(rdx, r8)
+        }
+        return .Continue { rax: runner_hr_to_u64(hr) }
+    }
+    if slot == 6u64 {
+        if custom_va != 0u64 {
+            let ca: [u64; 5] = [custom_va, rdx, r8, r9, args.arg(4)]
+            if runner_com_vcall(h, custom_va, 6u64, ca) is .Some(rv) {
+                let hr = runner_hr_from_u64(rv)
+                if hr != win32_system_misc.INET_E_DEFAULT_ACTION { return .Continue { rax: runner_hr_to_u64(hr) } }
+            }
+        }
+        let hr = provide { RunnerUrlmonSecHook(share_runner_handle(h)) } {
+            win32_system_misc.inetsecmgr_get_security_id(rdx, r8, r9)
+        }
+        return .Continue { rax: runner_hr_to_u64(hr) }
+    }
+    if slot == 7u64 {
+        let cb_pol = args.u32(4)
+        if custom_va != 0u64 {
+            let ca: [u64; 9] = [custom_va, rdx, r8, r9, cb_pol.to_u64(), args.arg(5), args.u32(6).to_u64(), args.u32(7).to_u64(), args.u32(8).to_u64()]
+            if runner_com_vcall(h, custom_va, 7u64, ca) is .Some(rv) {
+                let hr = runner_hr_from_u64(rv)
+                if hr != win32_system_misc.INET_E_DEFAULT_ACTION { return .Continue { rax: runner_hr_to_u64(hr) } }
+            }
+        }
+        let hr = provide { RunnerUrlmonSecHook(share_runner_handle(h)) } {
+            win32_system_misc.inetsecmgr_process_url_action(rdx, u32_lo(r8), r9, cb_pol)
+        }
+        return .Continue { rax: runner_hr_to_u64(hr) }
+    }
+    if slot == 8u64 {
+        if custom_va != 0u64 {
+            let ca: [u64; 8] = [custom_va, rdx, r8, r9, args.arg(4), args.arg(5), args.u32(6).to_u64(), args.u32(7).to_u64()]
+            if runner_com_vcall(h, custom_va, 8u64, ca) is .Some(rv) {
+                let hr = runner_hr_from_u64(rv)
+                if hr != win32_system_misc.INET_E_DEFAULT_ACTION { return .Continue { rax: runner_hr_to_u64(hr) } }
+            }
+        }
+        return .Continue { rax: runner_hr_to_u64(win32_system_misc.HRESULT_ERROR_NOT_FOUND) }
+    }
+    if slot == 10u64 {
+        if r8 == 0u64 { return .Continue { rax: runner_hr_to_u64(win32_abi_core.E_POINTER) } }
+        let _ = (try port_guest_mem.wr_u64(r8, 0u64)).is_ok()
+        if custom_va != 0u64 {
+            let ca: [u64; 4] = [custom_va, rdx, r8, r9]
+            if runner_com_vcall(h, custom_va, 10u64, ca) is .Some(rv) {
+                let hr = runner_hr_from_u64(rv)
+                if hr != win32_system_misc.INET_E_DEFAULT_ACTION { return .Continue { rax: runner_hr_to_u64(hr) } }
+            }
+        }
+        return .Continue { rax: runner_hr_to_u64(win32_abi_core.E_NOTIMPL) }
+    }
+    if slot == 11u64 || slot == 13u64 {
+        let use_uri = slot == 13u64
+        let resv = if use_uri { args.arg(8) } else { args.u32(8).to_u64() }
+        let cb_pol = args.u32(4)
+        let ctx = args.arg(5)
+        let cb_ctx = args.u32(6)
+        let fl = args.u32(7)
+        let out_fl = args.arg(9)
+        let v = win32_system_misc.inetsecmgr_validate_extended_action(rdx, r9, cb_pol, ctx, cb_ctx, resv, out_fl)
+        if v != win32_abi_core.S_OK { return .Continue { rax: runner_hr_to_u64(v) } }
+        if custom_va == 0u64 { return .Continue { rax: runner_hr_to_u64(win32_abi_core.E_NOTIMPL) } }
+        let hr = ism_delegate_extended(h, rcx, custom_va, use_uri, rdx, u32_lo(r8), r9, cb_pol, ctx, cb_ctx, fl, out_fl)
+        return .Continue { rax: runner_hr_to_u64(hr) }
+    }
+    if slot == 12u64 {
+        if r8 == 0u64 { return .Continue { rax: runner_hr_to_u64(win32_abi_core.E_INVALIDARG) } }
+        if rdx == 0u64 {
+            let _ = (try port_guest_mem.wr_u32(r8, win32_system_misc.URLZONE_INVALID)).is_ok()
+            return .Continue { rax: runner_hr_to_u64(win32_abi_core.E_INVALIDARG) }
+        }
+        if custom_va != 0u64 {
+            if runner_com_qi_guid(h, custom_va, win32_system_misc.IID_IINTERNET_SECURITY_MANAGER_EX2) is .Ok(v2) {
+                let ca: [u64; 6] = [v2, rdx, r8, r9, args.arg(4), args.arg(5)]
+                let r = runner_com_vcall(h, v2, 12u64, ca)
+                runner_com_release(h, v2)
+                if r is .Some(rv) {
+                    let hr = runner_hr_from_u64(rv)
+                    if hr != win32_system_misc.INET_E_DEFAULT_ACTION { return .Continue { rax: runner_hr_to_u64(hr) } }
+                }
+            }
+        }
+        let .Some(url) = runner_read_iuri_display(h, rdx) else {
+            let _ = (try port_guest_mem.wr_u32(r8, win32_system_misc.URLZONE_INVALID)).is_ok()
+            return .Continue { rax: runner_hr_to_u64(win32_abi_core.E_NOINTERFACE) }
+        }
+        let hr = provide { RunnerUrlmonSecHook(share_runner_handle(h)) } {
+            win32_system_misc.inetsecmgr_map_url_str(url, r8)
+        }
+        return .Continue { rax: runner_hr_to_u64(hr) }
+    }
+    if slot == 14u64 {
+        if rdx == 0u64 || r8 == 0u64 || r9 == 0u64 { return .Continue { rax: runner_hr_to_u64(win32_abi_core.E_INVALIDARG) } }
+        let .Some(url) = runner_read_iuri_display(h, rdx) else {
+            return .Continue { rax: runner_hr_to_u64(win32_abi_core.E_NOINTERFACE) }
+        }
+        let hr = provide { RunnerUrlmonSecHook(share_runner_handle(h)) } {
+            win32_system_misc.inetsecmgr_get_security_id_str(url, r8, r9)
+        }
+        return .Continue { rax: runner_hr_to_u64(hr) }
+    }
+    .Continue { rax: runner_hr_to_u64(win32_abi_core.E_NOTIMPL) }
+}
+
+// ---------------------------------------------------------------------------
+// Unlocked shard `CreateWindowEx{A,W}` (`WM_NCCREATE`/`WM_CREATE` outside `SLOT_UGA`)
+// ---------------------------------------------------------------------------
+
+priv layer RunnerWaveWndProc(
+    move h: RunnerHandle,
+): win32_user_gdi_advapi.GuestWndProc needs { RunnerHostServices, RunnerBaseLayers } {
+    defer close_runner_handle(move h)
+
+    fn call(wndproc_va: u64, hwnd: u64, msg: u32, wparam: u64, lparam: u64) -> u64 {
+        if wndproc_va == 0u64 { return 0u64 }
+        let a: [u64; 4] = [hwnd, msg.to_u64(), wparam, lparam]
+        let rep = port_wave_abi.WaveHostRep.zero()
+        if wave_call_va(h, wndproc_va, a, port_wave_abi.WaveHostReq.zero(), mut rep) == port_wave_abi.WAVE_HOST_OK {
+            rep.r0
+        } else {
+            0u64
+        }
+    }
+}
+
+priv fn wave_create_window_ex_unlocked(
+    h: RunnerHandle,
+    wide: bool,
+    req: port_wave_abi.WaveHostReq,
+    mut rep: port_wave_abi.WaveHostRep,
+) -> i32 needs { RunnerHostServices, RunnerBaseLayers } {
+    let .Some(args) = wave_collect_op_args(req, WAVE_HOST_MAX_CALL_ARGS) else {
+        return port_wave_abi.WAVE_HOST_INVALID_ARG
+    }
+    if args.len() < 12u64 { return port_wave_abi.WAVE_HOST_INVALID_ARG }
+    let cw = win32_user_gdi_advapi.CreateWindowExArgs {
+        ex_style: u32_lo(args[0])
+        class_name: args[1]
+        window_name: args[2]
+        style: u32_lo(args[3])
+        x: u32_lo(args[4]).cast_signed()
+        y: u32_lo(args[5]).cast_signed()
+        width: u32_lo(args[6]).cast_signed()
+        height: u32_lo(args[7]).cast_signed()
+        parent: args[8]
+        menu: args[9]
+        instance: args[10]
+        param: args[11]
+    }
+    let .Some(uga) = std.sync.Shared.with(h.inner) { ri_h => take_boxed_slot_mt(h, SLOT_UGA, ri_h.uga) } else {
+        return port_wave_abi.WAVE_HOST_BUSY_REENTRANT
+    }
+    let hwnd: u64 = if uga.is_empty() {
+        0u64
+    } else if wide {
+        win32_user_gdi_advapi.create_window_ex_w(mut uga[0].user32, cw)
+    } else {
+        win32_user_gdi_advapi.create_window_ex_a(mut uga[0].user32, cw)
+    }
+    let (wndproc_va, cls_is_unicode): (u64, bool) = if hwnd != 0u64 && !uga.is_empty() {
+        match uga[0].user32.get_window(hwnd) {
+            .Some(w) => {
+                let uni = match uga[0].user32.get_class(w.class_atom) {
+                    .Some(c) => c.is_unicode
+                    .None => true
+                }
+                (w.wndproc_va, uni)
+            }
+            .None => (0u64, true)
+        }
+    } else {
+        (0u64, true)
+    }
+    put_boxed_slot_with(h, SLOT_UGA, move uga) { ri_h, sg_h => put_boxed_slot_staged(ri_h.uga, sg_h) }
+    if hwnd == 0u64 {
+        rep.r0 = 0u64
+        return port_wave_abi.WAVE_HOST_OK
+    }
+    if wndproc_va != 0u64 {
+        let enc = win32_user_gdi_advapi.CreateMsgEncoding { call_wide: wide, class_unicode: cls_is_unicode }
+        let keep = provide { RunnerWaveWndProc(share_runner_handle(h)) } {
+            win32_user_gdi_advapi.deliver_window_create_messages(hwnd, wndproc_va, cw, enc)
+        }
+        if !keep {
+            if std.sync.Shared.with(h.inner, { ri_h => take_boxed_slot_mt(h, SLOT_UGA, ri_h.uga) }) is .Some(uga2) {
+                if !uga2.is_empty() {
+                    let da = win32_user_gdi_advapi.Win64Args.from_regs(hwnd, 0u64, 0u64, 0u64, 0u64)
+                    let _ = provide { win32_user_gdi_advapi.GuestWndProc.Zero } {
+                        win32_user_gdi_advapi.dispatch_by_id(mut uga2[0], win32_user_gdi_advapi.EXPORT_DESTROY_WINDOW, da)
+                    }
+                }
+                put_boxed_slot_with(h, SLOT_UGA, move uga2) { ri_h, sg_h => put_boxed_slot_staged(ri_h.uga, sg_h) }
+            }
+            rep.r0 = 0u64
+            return port_wave_abi.WAVE_HOST_OK
+        }
+    }
+    if wide {
+        maybe_create_host_window(h, hwnd, cw.window_name, cw.width, cw.height)
+    } else {
+        maybe_create_host_window_a(h, hwnd, cw.window_name, cw.width, cw.height)
+    }
+    rep.r0 = hwnd
+    port_wave_abi.WAVE_HOST_OK
+}

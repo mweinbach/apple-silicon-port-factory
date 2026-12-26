@@ -196,6 +196,23 @@ pub fn open_theme_data_ex(
     open_theme_data_inner(mut state, hwnd, class_list_va, flags, 0u32)
 }
 
+/// Optional additive delegation hook routing `uxtheme.dll` exports that are
+/// registered here (`OpenThemeDataForDpi` and ordinal-only `#17`
+/// `OpenThemeFileFromData`) to a full visual-style provider such as
+/// `win32-uxtheme-ext` when present. Returning `.None` preserves the minimal
+/// headless fallback.
+pub service UxthemeBridgeHook default UxthemeBridgeHook.Unavailable {
+    fn open_theme_data_for_dpi(hwnd: u64, class_list_va: u64, dpi: u32) -> Option<u64>
+    fn open_theme_file_from_data(h_theme: u64, ph_theme_file_va: u64) -> Option<i32>
+}
+
+/// Default fail-closed `UxthemeBridgeHook` declining delegation so the minimal
+/// profile (`wuser32` omitted) stays unchanged.
+pub layer UxthemeBridgeHook.Unavailable: UxthemeBridgeHook {
+    fn open_theme_data_for_dpi(_hwnd: u64, _class_list_va: u64, _dpi: u32) -> Option<u64> { .None }
+    fn open_theme_file_from_data(_h_theme: u64, _ph_theme_file_va: u64) -> Option<i32> { .None }
+}
+
 /// `OpenThemeDataForDpi(HWND hwnd, LPCWSTR pszClassList, UINT dpi) -> HTHEME`.
 pub fn open_theme_data_for_dpi(
     mut state: ShellMiscState,
@@ -203,6 +220,20 @@ pub fn open_theme_data_for_dpi(
     class_list_va: u64,
     dpi: u32,
 ) -> u64 needs { port_guest_mem.GuestMemSys } {
+    open_theme_data_inner(mut state, hwnd, class_list_va, 0u32, dpi)
+}
+
+/// `OpenThemeDataForDpi` delegating first to `UxthemeBridgeHook`, falling back
+/// to `open_theme_data_for_dpi` when declined.
+pub fn open_theme_data_for_dpi_with_hook(
+    mut state: ShellMiscState,
+    hwnd: u64,
+    class_list_va: u64,
+    dpi: u32,
+) -> u64 needs { port_guest_mem.GuestMemSys, UxthemeBridgeHook } {
+    if UxthemeBridgeHook.open_theme_data_for_dpi(hwnd, class_list_va, dpi) is .Some(h) {
+        return h
+    }
     open_theme_data_inner(mut state, hwnd, class_list_va, 0u32, dpi)
 }
 
@@ -250,6 +281,19 @@ pub fn open_theme_file_from_data(
         return E_HANDLE
     }
     E_NOTIMPL
+}
+
+/// `OpenThemeFileFromData` (`uxtheme.dll` `#17`) delegating first to
+/// `UxthemeBridgeHook`, falling back to `open_theme_file_from_data` when declined.
+pub fn open_theme_file_from_data_with_hook(
+    state: ShellMiscState,
+    h_theme: u64,
+    ph_theme_file_va: u64,
+) -> i32 needs { port_guest_mem.GuestMemSys, UxthemeBridgeHook } {
+    if UxthemeBridgeHook.open_theme_file_from_data(h_theme, ph_theme_file_va) is .Some(hr) {
+        return hr
+    }
+    open_theme_file_from_data(state, h_theme, ph_theme_file_va)
 }
 
 /// `IsCompositionActive() -> BOOL`.

@@ -276,6 +276,20 @@ priv fn wave_op_handles_sync(
                 {
                     rep.r0 = 1u64
                     rep.r1 = 8u64
+                } else if win32_kernel32.is_k32_ext_handle(req.a0) {
+                    let .Some(k32) = std.sync.Shared.with(h.inner) { ri_h => take_slot_mt(h, SLOT_K32, ri_h.k32) } else {
+                        return port_wave_abi.WAVE_HOST_BUSY_REENTRANT
+                    }
+                    let ring_opt = win32_kernel32.iocp_acquire_ring(k32, req.a0)
+                    put_slot_with(h, SLOT_K32, move k32) { ri_h, sg_h => put_slot_staged(ri_h.k32, sg_h) }
+                    if ring_opt is .Some(rv) {
+                        win32_kernel32.iocp_release_ring(rv)
+                        rep.r0 = 1u64
+                        rep.r1 = wave_handle_kind_code(.Other)
+                    } else {
+                        rep.r0 = 0u64
+                        rep.r1 = 0u64
+                    }
                 } else {
                     rep.r0 = 0u64
                     rep.r1 = 0u64

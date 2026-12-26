@@ -1,0 +1,270 @@
+// SPDX-License-Identifier: MIT OR Apache-2.0
+/// Clean-room MIT/Apache-2.0 helpers for window creation lifecycle messages
+/// (`WM_NCCREATE` / `WM_CREATE`), `SetFocus` (`WM_KILLFOCUS` / `WM_SETFOCUS`),
+/// `cbWndExtra` byte storage (`Get/SetWindowLongPtr{A,W}`), and companion
+/// `UgaBootExt` teardown on `DestroyWindow`.
+namespace win32_user_gdi_advapi
+
+pub const WM_SETFOCUS: u32 = 0x0007
+pub const WM_KILLFOCUS: u32 = 0x0008
+pub const ERROR_INVALID_INDEX: u32 = 1413
+pub const CREATESTRUCT_SIZE: u64 = 80
+priv const MAX_FOCUS_DISPATCH_DEPTH: u32 = 16u32
+priv const WND_CREATE_ABORT: u64 = 0xFFFF_FFFF_FFFF_FFFFu64
+
+priv fn stage_utf8_cstr_z(dst: u64, cap: u64, text: str) -> u64 needs { port_guest_mem.GuestMemSys } {
+    let raw = std.bytes.of_str(text)
+    if raw.len() + 1u64 > cap { return 0u64 }
+    if raw.len() > 0u64 && !guest_write_exact(dst, raw.view_of()) { return 0u64 }
+    if (try port_guest_mem.wr_u8(dst + raw.len(), 0u8)).is_err() { return 0u64 }
+    dst
+}
+
+priv fn stage_utf16_wstr_z(dst: u64, cap: u64, text: str) -> u64 needs { port_guest_mem.GuestMemSys } {
+    let raw = win32_rt_base.utf8_to_utf16le_z(text)
+    if raw.len() > cap { return 0u64 }
+    if !guest_write_exact(dst, raw.view_of()) { return 0u64 }
+    dst
+}
+
+/// Caller and registered-class string encodings for `deliver_window_create_messages`.
+@derive(Copy, Default, Eq, Show)
+pub struct CreateMsgEncoding {
+    pub call_wide: bool = true
+    pub class_unicode: bool = true
+}
+
+/// Write a Win64 80-byte `CREATESTRUCT{A,W}` into `cs_va` and send `WM_NCCREATE`
+/// followed by `WM_CREATE` to `wndproc_va` via `GuestWndProc`. Returns `false`
+/// if `WM_NCCREATE` returns `0` or `WM_CREATE` returns `-1` (or staging fails).
+pub fn deliver_window_create_messages(
+    hwnd: u64,
+    wndproc_va: u64,
+    args: CreateWindowExArgs,
+    enc: CreateMsgEncoding,
+) -> bool needs { port_guest_mem.GuestMemSys, GuestWndProc } {
+    if hwnd == 0u64 || wndproc_va == 0u64 {
+        return true
+    }
+    let wide = enc.call_wide
+    let cls_is_unicode = enc.class_unicode
+    let ps = port_guest_mem.page_size()
+    let alloc_len = if ps < 16384u64 { 16384u64 } else { ps }
+    let .Ok(page) = try port_guest_mem.vm_alloc(0u64, alloc_len, port_guest_mem.PROT_RW, false) else {
+        return false
+    }
+    defer { let _ = (try port_guest_mem.vm_free(page, alloc_len)).is_ok() }
+    let cs_va = page
+    let name_ptr = args.window_name
+    let cls_ptr = args.class_name
+    if wide != cls_is_unicode {
+        if args.window_name > 0xFFFFu64 {
+            let txt: str = if wide {
+                (try win32_rt_base.read_wstr_u16_lossy(args.window_name, MAX_WINDOW_TITLE_LEN + 1)).ok() ?? ""
+            } else {
+                read_cp1252_guest(args.window_name, MAX_WINDOW_TITLE_LEN + 1) ?? ""
+            }
+            let staged = if cls_is_unicode {
+                stage_utf16_wstr_z(page + 0x100u64, 8192u64, txt)
+            } else {
+                stage_utf8_cstr_z(page + 0x100u64, 8192u64, txt)
+            }
+            if staged != 0u64 { name_ptr = staged }
+        }
+        if args.class_name > 0xFFFFu64 {
+            let cname: str = if wide {
+                (try win32_rt_base.read_wstr_u16_lossy(args.class_name, MAX_CLASS_NAME_LEN + 1)).ok() ?? ""
+            } else {
+                read_cp1252_guest(args.class_name, MAX_CLASS_NAME_LEN + 1) ?? ""
+            }
+            let staged = if cls_is_unicode {
+                stage_utf16_wstr_z(page + 0x2200u64, 4096u64, cname)
+            } else {
+                stage_utf8_cstr_z(page + 0x2200u64, 4096u64, cname)
+            }
+            if staged != 0u64 { cls_ptr = staged }
+        }
+    }
+    let ok = guest_write_u64(cs_va + 0x00u64, args.param)
+        && guest_write_u64(cs_va + 0x08u64, args.instance)
+        && guest_write_u64(cs_va + 0x10u64, args.menu)
+        && guest_write_u64(cs_va + 0x18u64, args.parent)
+        && guest_write_u32(cs_va + 0x20u64, args.height.cast_unsigned())
+        && guest_write_u32(cs_va + 0x24u64, args.width.cast_unsigned())
+        && guest_write_u32(cs_va + 0x28u64, args.y.cast_unsigned())
+        && guest_write_u32(cs_va + 0x2Cu64, args.x.cast_unsigned())
+        && guest_write_u32(cs_va + 0x30u64, args.style)
+        && guest_write_u64(cs_va + 0x38u64, name_ptr)
+        && guest_write_u64(cs_va + 0x40u64, cls_ptr)
+        && guest_write_u32(cs_va + 0x48u64, args.ex_style)
+        && guest_write_u32(cs_va + 0x4Cu64, 0u32)
+    if !ok { return false }
+    if GuestWndProc.call(wndproc_va, hwnd, WM_NCCREATE, 0u64, cs_va) == 0u64 {
+        return false
+    }
+    if GuestWndProc.call(wndproc_va, hwnd, WM_CREATE, 0u64, cs_va) == WND_CREATE_ABORT {
+        return false
+    }
+    true
+}
+
+/// Create a window and deliver `WM_NCCREATE` and `WM_CREATE` via `GuestWndProc`
+/// when the resolved class `wndproc_va` is non-zero, destroying the window and
+/// returning `0` if `WM_NCCREATE` returns `0` or `WM_CREATE` returns `-1`.
+pub fn create_window_ex_with_messages(
+    mut state: User32State,
+    owner_tid: u64,
+    args: CreateWindowExArgs,
+    wide: bool,
+) -> u64 needs { port_guest_mem.GuestMemSys, GuestWndProc } {
+    let hwnd = create_window_ex_resolved(mut state, owner_tid, args, wide)
+    if hwnd == 0u64 {
+        return 0u64
+    }
+    let (wndproc_va, cls_is_unicode): (u64, bool) = match state.get_window(hwnd) {
+        .Some(w) => {
+            let uni = match state.get_class(w.class_atom) {
+                .Some(c) => c.is_unicode
+                .None => true
+            }
+            (w.wndproc_va, uni)
+        }
+        .None => (0u64, true)
+    }
+    let enc = CreateMsgEncoding { call_wide: wide, class_unicode: cls_is_unicode }
+    if wndproc_va != 0u64 && !deliver_window_create_messages(hwnd, wndproc_va, args, enc) {
+        let _ = destroy_window(mut state, hwnd)
+        return 0u64
+    }
+    hwnd
+}
+
+priv fn window_cb_wnd_extra(state: UserGdiAdvapiState, hwnd: u64) -> u64 {
+    let .Some(w) = state.user32.get_window(hwnd) else { return 0u64 }
+    match state.user32.get_class(w.class_atom) {
+        .Some(c) => c.cb_wnd_extra.to_u64()
+        .None => 0u64
+    }
+}
+
+priv fn read_le_bytes_u64(buf: [u8], off: u64, width: u64) -> u64 {
+    let acc: u64 = 0u64
+    for i in 0u64..width {
+        let b: u64 = if off + i < buf.len() { buf[off + i].to_u64() } else { 0u64 }
+        acc = acc | (b << (i * 8u64))
+    }
+    acc
+}
+
+/// Read `cbWndExtra` bytes at `idx >= 0` (`4` bytes when `is_narrow`, else `8`).
+/// Sets `ERROR_INVALID_INDEX` (`1413`) and returns `0` when out of bounds.
+pub fn get_wnd_extra_value(
+    state: UserGdiAdvapiState,
+    hwnd: u64,
+    idx: i32,
+    is_narrow: bool,
+) -> u64 needs { port_guest_mem.GuestMemSys } {
+    let width: u64 = if is_narrow { 4u64 } else { 8u64 }
+    if idx < 0i32 {
+        set_last_error(ERROR_INVALID_INDEX)
+        return 0u64
+    }
+    let off = idx.to_u64()
+    let cb = window_cb_wnd_extra(state, hwnd)
+    if off > cb || cb - off < width {
+        set_last_error(ERROR_INVALID_INDEX)
+        return 0u64
+    }
+    match state.ext.wnd_extra.get_view(hwnd) {
+        .Some(buf) => read_le_bytes_u64(buf.view_of(), off, width)
+        .None => 0u64
+    }
+}
+
+/// Write `cbWndExtra` bytes at `idx >= 0` (`4` bytes when `is_narrow`, else `8`),
+/// returning the previous value. Sets `ERROR_INVALID_INDEX` (`1413`) and returns
+/// `0` when out of bounds.
+pub fn set_wnd_extra_value(
+    mut state: UserGdiAdvapiState,
+    hwnd: u64,
+    idx: i32,
+    nv: u64,
+    is_narrow: bool,
+) -> u64 needs { port_guest_mem.GuestMemSys } {
+    let width: u64 = if is_narrow { 4u64 } else { 8u64 }
+    if idx < 0i32 {
+        set_last_error(ERROR_INVALID_INDEX)
+        return 0u64
+    }
+    let off = idx.to_u64()
+    let cb = window_cb_wnd_extra(state, hwnd)
+    if off > cb || cb - off < width {
+        set_last_error(ERROR_INVALID_INDEX)
+        return 0u64
+    }
+    let buf: Vec<u8> = match state.ext.wnd_extra.remove(hwnd) {
+        .Some(existing) if existing.len() >= cb => move existing
+        .Some(existing) => {
+            let grown = Vec.zeroed_u8(cb)
+            let gdst = grown.items.slice_mut(0u64, existing.len())
+            for i in 0u64..existing.len() {
+                gdst[i] = existing[i]
+            }
+            move grown
+        }
+        .None => Vec.zeroed_u8(cb)
+    }
+    let prev = read_le_bytes_u64(buf.view_of(), off, width)
+    let dst = buf.items.slice_mut(off, off + width)
+    for i in 0u64..width {
+        dst[i] = ((nv >> (i * 8u64)) & 0xFFu64).to_u8()
+    }
+    state.ext.wnd_extra.insert(hwnd, move buf)
+    prev
+}
+
+/// Update keyboard focus to `new_hwnd`, delivering `WM_KILLFOCUS` to the prior
+/// live window and `WM_SETFOCUS` to `new_hwnd` when their `wndproc_va` is
+/// non-zero (bounded by `MAX_FOCUS_DISPATCH_DEPTH` to avoid runaway recursion).
+pub fn set_focus_with_messages(
+    mut state: UserGdiAdvapiState,
+    new_hwnd: u64,
+) -> u64 needs { port_guest_mem.GuestMemSys, GuestWndProc } {
+    let prev = state.ext.focus_hwnd
+    if prev == new_hwnd {
+        return prev
+    }
+    state.ext.focus_hwnd = new_hwnd
+    if state.ext.focus_depth < MAX_FOCUS_DISPATCH_DEPTH {
+        state.ext.focus_depth += 1u32
+        if prev != 0u64 && state.user32.is_live_window(prev) {
+            let prev_vp = effective_wndproc(state, prev)
+            if prev_vp != 0u64 {
+                let _ = GuestWndProc.call(prev_vp, prev, WM_KILLFOCUS, new_hwnd, 0u64)
+            }
+        }
+        if new_hwnd != 0u64 && state.user32.is_live_window(new_hwnd) {
+            let new_vp = effective_wndproc(state, new_hwnd)
+            if new_vp != 0u64 {
+                let _ = GuestWndProc.call(new_vp, new_hwnd, WM_SETFOCUS, prev, 0u64)
+            }
+        }
+        if state.ext.focus_depth > 0u32 {
+            state.ext.focus_depth -= 1u32
+        }
+    }
+    prev
+}
+
+priv fn destroy_window_with_ext(
+    mut state: UserGdiAdvapiState,
+    hwnd: u64,
+) -> i32 needs { port_guest_mem.GuestMemSys } {
+    let ok = destroy_window(mut state.user32, hwnd)
+    if ok != WIN32_FALSE {
+        if state.ext.capture_hwnd == hwnd { state.ext.capture_hwnd = 0u64 }
+        if state.ext.focus_hwnd == hwnd { state.ext.focus_hwnd = 0u64 }
+        let _ = state.ext.wnd_extra.remove(hwnd)
+    }
+    ok
+}

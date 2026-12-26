@@ -2921,6 +2921,9 @@ priv fn dispatch_ext_core_crypto(
             finish_opt_u64(h, target, res)
         }
         .Net(va) => {
+            if try_forward_wininet_end_session(h, va, rcx, rdx, r8, r9) is .Some(fwd_rax) {
+                return .Continue { rax: fwd_rax }
+            }
             let st = match std.sync.Shared.with(ext.inner, { ex_h => take_lazy(ex_h.net) }) {
                 .Ready(s) => move s
                 .Init => win32_net.NetState.new()
@@ -3040,6 +3043,14 @@ priv fn dispatch_ext_core_sys(
             finish_opt_u64(h, target, res)
         }
         .SystemMisc(va) => {
+            let ism_base = win32_system_misc.VTBL_IINETSECMGR_BASE
+            let ism_count = win32_system_misc.IINTERNETSECURITYMANAGER_VTABLE_SLOTS.to_u64()
+            if va >= ism_base && va < ism_base + ism_count * BAND_STRIDE
+                && ((va - ism_base) % BAND_STRIDE) == 0u64
+            {
+                let slot = (va - ism_base) / BAND_STRIDE
+                return dispatch_system_misc_inetsecmgr(h, ext, slot, rcx, rdx, r8, r9, rsp)
+            }
             let st = match std.sync.Shared.with(ext.inner, { ex_h => take_lazy(ex_h.system_misc) }) {
                 .Ready(s) => move s
                 .Init => {
@@ -3076,10 +3087,18 @@ priv fn dispatch_ext_core_sys(
                 .Busy => return reentrant_busy_action(h, "win32-system-misc")
             }
             let args = win32_system_misc.Win64Args.from_regs(rcx, rdx, r8, r9, rsp)
-            let res = provide { win32_system_misc.SurfaceBlitHook.Unavailable } {
-                win32_system_misc.dispatch_system_misc(mut st, va, args)
+            let res = provide {
+                win32_system_misc.SurfaceBlitHook.Unavailable,
+                RunnerUrlmonSecHook(share_runner_handle(h)),
+            } {
+                win32_system_misc.dispatch_system_misc_with_hooks(mut st, va, args)
             }
             put_ext_lazy_with(ext, move st) { ex_h, sg_h => put_lazy_staged(ex_h.system_misc, sg_h) }
+            if va == win32_system_misc.DISPATCH_BASE + SYSMISC_IDX_CREATE_SEC_MGR * BAND_STRIDE
+                && res == .Some(0u64)
+            {
+                register_inetsecmgr_hook_vas(h)
+            }
             finish_opt_u64(h, target, res)
         }
         .D2d(va) => {
@@ -3209,10 +3228,21 @@ priv fn dispatch_ext_media_input(
             }
             let args = win32_gdiplus.Win64Args.from_regs_xmm(rcx, rdx, r8, r9, rsp, x0, x1, x2, x3)
             let gp_hook_st = RunnerExtHookState { h: share_runner_handle(h), ext: share_ext_handle(ext) }
-            let res = provide { RunnerGdipStreamHook(move gp_hook_st) } {
-                win32_gdiplus.dispatch_gdiplus_with_hooks(mut st, va, args)
+            let dcomp_slot = std.sync.Shared.new_mutex(Option<DcompHostReq>.None)
+            let res = provide {
+                RunnerGdipStreamHook(move gp_hook_st),
+                RunnerDcompHostHook(std.sync.Shared.share(dcomp_slot)),
+            } {
+                win32_gdiplus.dispatch_gdiplus_with_all_hooks(mut st, va, args)
             }
+            let dcomp_req = std.sync.Shared.with_mutex(dcomp_slot) { mut p => std.mem.take(mut p) }
+            std.sync.Shared.release_mutex(move dcomp_slot)
             put_ext_lazy_with(ext, move st) { ex_h, sg_h => put_lazy_staged(ex_h.gdiplus, sg_h) }
+            if dcomp_req is .Some(dreq) {
+                if run_dcomp_host_req(h, dreq) is .Some(hr) {
+                    return .Continue { rax: runner_hr_to_u64(hr) }
+                }
+            }
             match res {
                 .Some(r) => finish_xmm_result(mut cpu, r.rax, r.xmm0, r.returns_xmm0)
                 .None => finish_opt_u64(h, target, .None)

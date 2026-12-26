@@ -122,3 +122,42 @@ test "internal mirror_icon slot stays unexported and mirror_icon handles null/ov
         }
     }
 }
+
+priv layer TestUxthemeBridgeLayer: UxthemeBridgeHook needs { port_guest_mem.GuestMemSys } {
+    fn open_theme_data_for_dpi(_hwnd: u64, _class_list_va: u64, dpi: u32) -> Option<u64> {
+        .Some(0x6500_0000u64 | dpi.to_u64())
+    }
+    fn open_theme_file_from_data(h_theme: u64, ph_theme_file_va: u64) -> Option<i32> {
+        if ph_theme_file_va == 0 { return .Some(E_POINTER) }
+        let _ = guest_write_u64(ph_theme_file_va, h_theme ^ 0xFFu64)
+        .Some(S_OK)
+    }
+}
+
+test "UxthemeBridgeHook delegates OpenThemeDataForDpi and #17 and preserves minimal fallback" {
+    provide {
+        port_guest_mem.GuestMemSys,
+        ProcessQueryHook.ConfigFallback,
+        SubclassCallback.Zero,
+        GuestCallHook.Unavailable,
+        ShellHostHook.Unavailable,
+        UxthemeBridgeHook.Unavailable,
+    } {
+        let (base, len) = alloc_test_region(PAGE_MIN)
+        defer free_test_region(base, len)
+        let st = ShellMiscState.default_state()
+        defer st.destroy()
+        let cls_va = base + 0x10
+        let out_va = base + 0x80
+        let _ = win32_rt_base.write_wstr_u16(cls_va, 16, "Window")?
+        let tok_dpi = export_token(EXP_OPEN_THEME_DATA_FOR_DPI)
+        let tok_file = export_token(EXP_OPEN_THEME_FILE_FROM_DATA)
+        assert dispatch_shell_misc_with_uxtheme_hook(mut st, tok_dpi, Win64Args.from_host_call(0, cls_va, 192, 0, 0)) == .Some(0)
+        assert dispatch_shell_misc_with_uxtheme_hook(mut st, tok_file, Win64Args.from_host_call(0x1234, out_va, 0, 0, 0)) == .Some(i32_to_rax(E_HANDLE))
+        provide { TestUxthemeBridgeLayer } {
+            assert dispatch_shell_misc_with_uxtheme_hook(mut st, tok_dpi, Win64Args.from_host_call(0, cls_va, 192, 0, 0)) == .Some(0x6500_00C0u64)
+            assert dispatch_shell_misc_with_uxtheme_hook(mut st, tok_file, Win64Args.from_host_call(0x6500_00C0u64, out_va, 0, 0, 0)) == .Some(i32_to_rax(S_OK))
+            assert guest_read_u64(out_va) == .Some(0x6500_003Fu64)
+        }
+    }
+}

@@ -326,6 +326,8 @@ pub struct UgaBootExt {
     priv event_sources: Set<u64>
     priv timers: Set<str>
     priv hinstance_ov: Map<u64, u64>
+    priv wnd_extra: Map<u64, Vec<u8>>
+    priv focus_depth: u32
 }
 
 pub fn UgaBootExt.new() -> UgaBootExt {
@@ -374,6 +376,8 @@ pub fn UgaBootExt.new() -> UgaBootExt {
         event_sources: Set.new()
         timers: Set.new()
         hinstance_ov: Map.new()
+        wnd_extra: Map.new()
+        focus_depth: 0u32
     }
 }
 
@@ -483,7 +487,7 @@ priv fn register_class_ex_impl(
             }
         }
     }
-    register_class_with_name(mut state, WndClassW {
+    let atom = register_class_with_name(mut state, WndClassW {
         style
         lpfn_wnd_proc: wndproc
         cb_cls_extra: cls_extra
@@ -495,6 +499,8 @@ priv fn register_class_ex_impl(
         lpsz_menu_name: 0u64
         lpsz_class_name: cls_name_va
     }, move name)
+    if atom != 0u16 && !wide { mark_class_ansi(mut state, atom) }
+    atom
 }
 
 /// Win32 `RegisterClassExA(lpWndClassEx)` — decodes CP-1252 class name and shares
@@ -643,7 +649,7 @@ priv fn dispatch_boot_export(
         "RegisterClassA" => .Some(register_class_a(mut state.user32, args.rcx).to_u64())
         "CreateWindowExA" => {
             let .Some(cw) = read_create_window_args(args) else { return fail_bad_stack_arg() }
-            .Some(create_window_ex_a(mut state.user32, cw))
+            .Some(create_window_ex_with_messages(mut state.user32, current_tid(), cw, false))
         }
         "PeekMessageA" => {
             let .Some(remove_raw) = args.try_arg_u64(4) else { return fail_bad_stack_arg() }
@@ -733,8 +739,11 @@ priv fn dispatch_boot_export(
             }
             let is_narrow = symbol == "GetWindowLongW" || symbol == "GetWindowLongA"
             if is_narrow && idx == -6i32 {
-                set_last_error(1413u32) // ERROR_INVALID_INDEX
+                set_last_error(ERROR_INVALID_INDEX)
                 return .Some(0u64)
+            }
+            if idx >= 0i32 {
+                return .Some(get_wnd_extra_value(state, hwnd, idx, is_narrow))
             }
             let val: u64 = match idx {
                 -4i32 => effective_wndproc(state, hwnd)
@@ -747,13 +756,17 @@ priv fn dispatch_boot_export(
             }
             .Some(if is_narrow { val & 0xFFFF_FFFFu64 } else { val })
         }
-        "SetWindowLongPtrW" | "SetWindowLongW" => {
+        "SetWindowLongPtrW" | "SetWindowLongW" | "SetWindowLongPtrA" | "SetWindowLongA" => {
             let hwnd = args.rcx
             let idx = low_u32(args.rdx).cast_signed()
             let nv = args.r8
             if !state.user32.is_live_window(hwnd) {
                 set_last_error(ERROR_INVALID_WINDOW_HANDLE)
                 return .Some(0u64)
+            }
+            let is_narrow = symbol == "SetWindowLongW" || symbol == "SetWindowLongA"
+            if idx >= 0i32 {
+                return .Some(set_wnd_extra_value(mut state, hwnd, idx, nv, is_narrow))
             }
             let prev: u64 = match idx {
                 -4i32 => { let p = effective_wndproc(state, hwnd); state.ext.wndproc_ov.insert(hwnd, nv); p }
@@ -764,7 +777,7 @@ priv fn dispatch_boot_export(
                 -21i32 => { let p = state.ext.user_data.lookup(hwnd) ?? 0u64; state.ext.user_data.insert(hwnd, nv); p }
                 _ => 0u64
             }
-            .Some(if symbol == "SetWindowLongW" { prev & 0xFFFF_FFFFu64 } else { prev })
+            .Some(if is_narrow { prev & 0xFFFF_FFFFu64 } else { prev })
         }
         "SetWindowTextW" => {
             let hwnd = args.rcx
@@ -854,7 +867,7 @@ priv fn dispatch_boot_export(
             .Some(if ic { 1u64 } else { 0u64 })
         }
         "GetFocus" => .Some(state.ext.focus_hwnd)
-        "SetFocus" => { let p = state.ext.focus_hwnd; state.ext.focus_hwnd = args.rcx; .Some(p) }
+        "SetFocus" => .Some(set_focus_with_messages(mut state, args.rcx))
         "GetForegroundWindow" | "GetActiveWindow" => .Some(state.ext.fg_hwnd)
         "SetForegroundWindow" => { state.ext.fg_hwnd = args.rcx; state.ext.focus_hwnd = args.rcx; .Some(1u64) }
         "SetCapture" => { let p = state.ext.capture_hwnd; state.ext.capture_hwnd = args.rcx; .Some(p) }

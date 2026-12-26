@@ -306,6 +306,7 @@ pub struct WindowClassRecord {
     pub hbr_background: u64
     pub window_count: u64
     pub is_system: bool = false
+    pub is_unicode: bool = true
 }
 
 /// Metadata for one live headless Win32 window.
@@ -424,6 +425,11 @@ pub fn User32State.get_window(state: User32State, hwnd: u64) -> Option<view Wind
 /// Borrow metadata for a registered window class by atom, or `.None`.
 pub fn User32State.get_class(state: User32State, atom: u16) -> Option<view WindowClassRecord> from { state } {
     state.classes_by_atom.get_view(atom)
+}
+
+/// Look up a registered window class atom by ASCII case-insensitive UTF-8 name.
+pub fn User32State.find_class_atom_by_name(state: User32State, name: str) -> Option<u16> {
+    state.atoms_by_lower_name.lookup(ascii_lower(name))
 }
 
 /// Return the number of currently registered window classes.
@@ -781,7 +787,17 @@ priv fn register_class_impl(
             }
         }
     }
-    register_class_with_name(mut state, cls, move name)
+    let atom = register_class_with_name(mut state, cls, move name)
+    if atom != 0u16 && !wide { mark_class_ansi(mut state, atom) }
+    atom
+}
+
+priv fn mark_class_ansi(mut state: User32State, atom: u16) {
+    if state.classes_by_atom.remove(atom) is .Some(rec) {
+        let updated = rec
+        updated.is_unicode = false
+        state.classes_by_atom.insert(atom, move updated)
+    }
 }
 
 /// Win32 `RegisterClassW(lpWndClass)`.

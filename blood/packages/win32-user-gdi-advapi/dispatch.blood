@@ -322,7 +322,7 @@ pub fn dispatch_user32(
         }
         "CreateWindowExW" => {
             let .Some(cw) = read_create_window_args(args) else { return fail_bad_stack_arg() }
-            .Some(create_window_ex_w(mut state, cw))
+            .Some(create_window_ex_with_messages(mut state, current_tid(), cw, true))
         }
         "DestroyWindow" => {
             .Some(i32_to_rax(destroy_window(mut state, args.rcx)))
@@ -536,11 +536,7 @@ pub fn dispatch_by_id_with_all_hooks(
             )))
         }
         if id == EXPORT_DESTROY_WINDOW {
-            let ok = destroy_window(mut state.user32, args.rcx)
-            if ok != WIN32_FALSE && state.ext.capture_hwnd == args.rcx {
-                state.ext.capture_hwnd = 0u64
-            }
-            return .Some(i32_to_rax(ok))
+            return .Some(i32_to_rax(destroy_window_with_ext(mut state, args.rcx)))
         }
         return dispatch_user32(mut state.user32, state.display, entry.symbol, args)
     }
@@ -618,11 +614,7 @@ pub fn dispatch_export_with_all_hooks(
             )))
         }
         if symbol == "DestroyWindow" {
-            let ok = destroy_window(mut state.user32, args.rcx)
-            if ok != WIN32_FALSE && state.ext.capture_hwnd == args.rcx {
-                state.ext.capture_hwnd = 0u64
-            }
-            return .Some(i32_to_rax(ok))
+            return .Some(i32_to_rax(destroy_window_with_ext(mut state, args.rcx)))
         }
         if dispatch_user32(mut state.user32, state.display, symbol, args) is .Some(v) { return .Some(v) }
         return dispatch_boot_export_for_dll(mut state, DLL_USER32, symbol, args)
