@@ -1,0 +1,1225 @@
+// SPDX-License-Identifier: MIT OR Apache-2.0
+/// Wave 25-3D (`wwin32u` C) host-bridge helpers covering compositor, window,
+/// cursor, input, message queue, clipboard, station/desktop, CoreMessaging,
+/// delegation, DWM, DirectComposition, FlipManager, security capability, and
+/// keyed-mutex hooks for `WaveWin32uCHost` and `WaveWin32uDHost`.
+///
+/// Reserved shared-handle `kind` IDs lie strictly inside
+/// `0x2504_0040..=0x2504_007F`. All package-level symbols carry the
+/// `wb3d_` / `WB3D_` prefix so sibling slices (`wb3c_`, `wb3e_`) never collide.
+/// Zero raw hex literals at `0x1701..0x1704` call sites; zero `provide` inside
+/// `sh.with`; zero `port-runner/` edits.
+namespace win32_shard_win32u
+
+// Reserved `W25-3D` shared-handle kind keys (`0x2504_0040..=0x2504_007F`).
+priv const WB3D_SHK_INIT_FONTS: u64 = 0x2504_0041u64
+priv const WB3D_SHK_CLIP_META: u64 = 0x2504_0042u64
+
+priv const WB3D_ERR_NO_DATA: u32 = 232u32
+priv const WB3D_ERR_INVALID_WINDOW: u32 = 1400u32
+priv const WB3D_ERR_INVALID_MONITOR: u32 = 1461u32
+priv const WB3D_ST_OBJECT_NAME_COLLISION: i32 = -0x3FFF_FFCBi32
+priv const WB3D_HR_INVALIDARG: u32 = 0x8007_0057u32
+priv const WB3D_HR_ALREADY_EXISTS: u32 = 0x8007_00B7u32
+priv const WB3D_MAX_CAP_BYTES: u64 = 512u64
+
+// ---------------------------------------------------------------------------
+// Shared `WaveHost` RPC and LE wire helpers
+// ---------------------------------------------------------------------------
+
+priv fn wb3d_pack_u32(lo: u32, hi: u32) -> u64 {
+    lo.to_u64() | (hi.to_u64() << 32u32)
+}
+
+priv fn wb3d_pack_i32(lo: i32, hi: i32) -> u64 {
+    lo.cast_unsigned().to_u64() | (hi.cast_unsigned().to_u64() << 32u32)
+}
+
+priv fn wb3d_bool_u64(v: bool) -> u64 {
+    if v { 1u64 } else { 0u64 }
+}
+
+priv fn wb3d_op_call(
+    op: u32,
+    subop: u64,
+    flags: u16,
+    args: [u64],
+    in_data: [u8],
+    mut rep: port_wave_abi.WaveHostRep,
+) -> i32 needs { port_guest_mem.GuestMemSys, port_wave_abi.WaveHostSys } {
+    let req = port_wave_abi.WaveHostReq.for_op(op)
+    req.subop = subop
+    req.flags = flags
+    let (ok, sc_va, sc_sz) = wb_fill_fwd_args(mut req, args)
+    if !ok { return port_wave_abi.WAVE_HOST_INVALID_ARG }
+    let empty: [u8; 0] = []
+    let rc = port_wave_abi.host_call_bufs(mut req, mut rep, in_data, mut empty)
+    wb_free(sc_va, sc_sz)
+    rc
+}
+
+priv fn wb3d_op_buf(
+    op: u32,
+    subop: u64,
+    flags: u16,
+    args: [u64],
+    in_data: [u8],
+    init_cap: u64,
+    mut rep: port_wave_abi.WaveHostRep,
+) -> (i32, Vec<u8>) needs { port_guest_mem.GuestMemSys, port_wave_abi.WaveHostSys } {
+    let cap = if init_cap == 0u64 { 16u64 } else { std.num.min(init_cap, WB_MAX_IO_BUF) }
+    let last_rc = port_wave_abi.WAVE_HOST_INVALID_ARG
+    for _ in 0u64..2u64 {
+        let buf = Vec.zeroed_u8(cap)
+        let req = port_wave_abi.WaveHostReq.for_op(op)
+        req.subop = subop
+        req.flags = flags
+        let (ok, sc_va, sc_sz) = wb_fill_fwd_args(mut req, args)
+        if !ok { return (port_wave_abi.WAVE_HOST_INVALID_ARG, []) }
+        rep = port_wave_abi.WaveHostRep.zero()
+        let rc = port_wave_abi.host_call_bufs(mut req, mut rep, in_data, mut buf.view_of_mut())
+        wb_free(sc_va, sc_sz)
+        let need = rep.out_len.to_u64()
+        if rc == port_wave_abi.WAVE_HOST_OK {
+            if need <= buf.len() {
+                return (rc, buf.slice(0u64, need))
+            }
+            return (port_wave_abi.WAVE_HOST_INVALID_ARG, [])
+        }
+        last_rc = rc
+        if rc != port_wave_abi.WAVE_HOST_BUFFER_TOO_SMALL
+            || need == 0u64
+            || need > WB_MAX_IO_BUF
+            || need <= cap
+        {
+            return (rc, [])
+        }
+        cap = need
+    }
+    (last_rc, [])
+}
+
+priv fn wb3d_comp_call(
+    subop: u64,
+    flags: u16,
+    args: [u64],
+    in_data: [u8],
+    mut rep: port_wave_abi.WaveHostRep,
+) -> i32 needs { port_guest_mem.GuestMemSys, port_wave_abi.WaveHostSys } {
+    wb3d_op_call(port_wave_abi.WAVE_OP_WIN32_COMPOSITOR_STATE, subop, flags, args, in_data, mut rep)
+}
+
+priv fn wb3d_comp_u64(subop: u64, args: [u64]) -> Option<u64> needs {
+    port_guest_mem.GuestMemSys,
+    port_wave_abi.WaveHostSys,
+} {
+    let rep = port_wave_abi.WaveHostRep.zero()
+    let ei: [u8; 0] = []
+    if wb3d_comp_call(subop, 0u16, args, ei, mut rep) == port_wave_abi.WAVE_HOST_OK {
+        .Some(rep.r0)
+    } else {
+        .None
+    }
+}
+
+priv fn wb3d_comp_buf(
+    subop: u64,
+    flags: u16,
+    args: [u64],
+    in_data: [u8],
+    init_cap: u64,
+    mut rep: port_wave_abi.WaveHostRep,
+) -> (i32, Vec<u8>) needs { port_guest_mem.GuestMemSys, port_wave_abi.WaveHostSys } {
+    wb3d_op_buf(port_wave_abi.WAVE_OP_WIN32_COMPOSITOR_STATE, subop, flags, args, in_data, init_cap, mut rep)
+}
+
+priv fn wb3d_rd_u16_le(b: [u8], off: u64) -> Option<u16> {
+    if off + 2u64 > b.len() { return .None }
+    .Some(b[off].to_u16() | (b[off + 1u64].to_u16() << 8u16))
+}
+
+priv fn wb3d_rd_i32_le(b: [u8], off: u64) -> Option<i32> {
+    .Some(wb_w2f_rd_u32_le(b, off)?.cast_signed())
+}
+
+priv fn wb3d_rd_rect_le(b: [u8], off: u64) -> Option<(i32, i32, i32, i32)> {
+    let l = wb3d_rd_i32_le(b, off)?
+    let t = wb3d_rd_i32_le(b, off + 4u64)?
+    let r = wb3d_rd_i32_le(b, off + 8u64)?
+    let bt = wb3d_rd_i32_le(b, off + 12u64)?
+    .Some((l, t, r, bt))
+}
+
+priv fn wb3d_push_rect(mut b: std.bytes.Bytes, l: i32, t: i32, r: i32, bt: i32) {
+    b.push_u32_le(l.cast_unsigned())
+    b.push_u32_le(t.cast_unsigned())
+    b.push_u32_le(r.cast_unsigned())
+    b.push_u32_le(bt.cast_unsigned())
+}
+
+priv fn wb3d_push_lp_str(mut b: std.bytes.Bytes, s: str) {
+    let raw = std.bytes.of_str(s)
+    b.push_u32_le(raw.len().to_u32())
+    b.push_bytes(raw.view_of())
+}
+
+priv fn wb3d_rd_u64_vec(b: [u8]) -> Vec<u64> {
+    let n = b.len() / 8u64
+    let out: Vec<u64> = Vec.with_capacity(n)
+    for i in 0u64..n {
+        if wb_w2f_rd_u64_le(b, i * 8u64) is .Some(v) { out.push(v) }
+    }
+    move out
+}
+
+priv fn wb3d_encode_icon_origin(o: win32_win32u_c.IconOrigin) -> Vec<u8> {
+    let b = std.bytes.Bytes.new()
+    wb3d_push_lp_str(mut b, o.module)
+    b.push_byte(if o.resource.is_int { 1u8 } else { 0u8 })
+    b.push_u16_le(o.resource.int_id)
+    wb3d_push_lp_str(mut b, o.resource.name)
+    std.bytes.Bytes.into_vec(move b)
+}
+
+priv fn wb3d_decode_icon_origin(b: [u8]) -> Option<win32_win32u_c.IconOrigin> {
+    let pos: u64 = 0u64
+    let module = wb_v3_lp_str(b, mut pos)?
+    if pos + 3u64 > b.len() { return .None }
+    let is_int = b[pos] != 0u8
+    let int_id = wb3d_rd_u16_le(b, pos + 1u64)?
+    pos += 3u64
+    let name = wb_v3_lp_str(b, mut pos)?
+    .Some(win32_win32u_c.IconOrigin {
+        module: move module
+        resource: win32_win32u_c.IconResId { is_int, int_id, name: move name }
+    })
+}
+
+priv fn wb3d_encode_thumb_opts(o: win32_win32u_d.HostThumbnailOptions) -> Vec<u8> {
+    let b = std.bytes.Bytes.with_capacity(37u64)
+    b.push_byte(if o.has_destination { 1u8 } else { 0u8 })
+    wb3d_push_rect(mut b, o.destination.left, o.destination.top, o.destination.right, o.destination.bottom)
+    b.push_byte(if o.has_source { 1u8 } else { 0u8 })
+    wb3d_push_rect(mut b, o.source.left, o.source.top, o.source.right, o.source.bottom)
+    b.push_byte(o.opacity)
+    b.push_byte(if o.visible { 1u8 } else { 0u8 })
+    b.push_byte(if o.client_only { 1u8 } else { 0u8 })
+    std.bytes.Bytes.into_vec(move b)
+}
+
+priv fn wb3d_dwm_hr_to_ntstatus(raw: u64) -> i32 {
+    let u = wb_u32(raw)
+    match u {
+        WB3D_HR_INVALIDARG => WB_ST_INVALID_PARAM
+        WB3D_HR_ALREADY_EXISTS => WB3D_ST_OBJECT_NAME_COLLISION
+        _ => u.cast_signed()
+    }
+}
+
+priv fn wb3d_decode_station_names(b: [u8]) -> Option<Vec<str>> {
+    let cnt = wb_w2f_rd_u32_le(b, 0u64)?.to_u64()
+    let pos: u64 = 4u64
+    let out: Vec<str> = Vec.with_capacity(cnt)
+    for _ in 0u64..cnt {
+        out.push(wb_v3_lp_str(b, mut pos)?)
+    }
+    .Some(move out)
+}
+
+priv fn wb3d_fail_le_i32(err: u32) -> i32 needs { port_guest_mem.GuestMemSys } {
+    win32_rt_base.tls_set_last_error(err)
+    0i32
+}
+
+priv fn wb3d_fail_le_u64(err: u32) -> u64 needs { port_guest_mem.GuestMemSys } {
+    win32_rt_base.tls_set_last_error(err)
+    0u64
+}
+
+// ---------------------------------------------------------------------------
+// Security, capability, job, and keyed mutex
+// ---------------------------------------------------------------------------
+
+priv fn wb3d_job_allows_session_handle(hwnd: u64) -> bool needs {
+    port_guest_mem.GuestMemSys,
+    port_wave_abi.WaveHostSys,
+} {
+    (wb3d_comp_u64(0x6Eu64, [hwnd]) ?? 0u64) != 0u64
+}
+
+priv fn wb3d_capability_check(name: str) -> Result<bool, i32> needs {
+    port_guest_mem.GuestMemSys,
+    port_wave_abi.WaveHostSys,
+} {
+    let raw = std.bytes.of_str(name)
+    if raw.is_empty() || raw.len() > WB3D_MAX_CAP_BYTES {
+        return .Err(WB_ST_INVALID_PARAM)
+    }
+    let saved = win32_rt_base.tls_get_last_error()
+    defer win32_rt_base.tls_set_last_error(saved)
+    let rep = port_wave_abi.WaveHostRep.zero()
+    let ea: [u64; 0] = []
+    let rc = wb3d_op_call(port_wave_abi.WAVE_OP_SEC_TOKEN_INFO, 12u64, 0u16, ea, raw.view_of(), mut rep)
+    if rc != port_wave_abi.WAVE_HOST_OK {
+        return .Err(if rep.ntstatus != 0i32 { rep.ntstatus } else { WB_ST_ACCESS_DENIED })
+    }
+    .Ok(rep.r0 != 0u64)
+}
+
+/// Non-blocking probe against `WAVE_OP_GPU_KMT_OP:66` (`timeout_ms = 0`).
+/// `SLOT_WIN32U_C` is held while `km_acquire_internal` invokes this hook, so
+/// blocking here would deadlock a contending release on `win32-win32u-c`.
+priv fn wb3d_wait_keyed_mutex(_sid: u32, lid: u32, _timeout_100ns: Option<u64>) -> bool needs {
+    port_guest_mem.GuestMemSys,
+    port_wave_abi.WaveHostSys,
+} {
+    if lid == 0u32 { return false }
+    let saved = win32_rt_base.tls_get_last_error()
+    defer win32_rt_base.tls_set_last_error(saved)
+    let rep = port_wave_abi.WaveHostRep.zero()
+    let rc = wb_fwd_rep(port_wave_abi.WAVE_OP_GPU_KMT_OP, 66u64, [lid.to_u64(), 0u64, 0u64], mut rep)
+    rc == port_wave_abi.WAVE_HOST_OK && rep.ntstatus == 0i32
+}
+
+// ---------------------------------------------------------------------------
+// Window, IAM, dialog, and `0x1903:0xAF` state overlay
+// ---------------------------------------------------------------------------
+
+priv fn wb3d_query_win_extra(hwnd: u64) -> Option<(u32, u64, u32, (i32, i32, i32, i32), (i32, i32, i32, i32))> needs {
+    port_guest_mem.GuestMemSys,
+    port_wave_abi.WaveHostSys,
+} {
+    let rep = port_wave_abi.WaveHostRep.zero()
+    let ei: [u8; 0] = []
+    let (rc, out) = wb3d_comp_buf(0xAFu64, 0u16, [hwnd], ei, 96u64, mut rep)
+    if rc != port_wave_abi.WAVE_HOST_OK || rep.r0 == 0u64 || out.len() < 88u64 {
+        return .None
+    }
+    let ob = out.view_of()
+    let fl = wb_w2f_rd_u32_le(ob, 0u64)?
+    let hmon = wb_w2f_rd_u64_le(ob, 8u64)?
+    let ime = wb_w2f_rd_u32_le(ob, 48u64)?
+    let arr = wb3d_rd_rect_le(ob, 56u64)?
+    let norm = wb3d_rd_rect_le(ob, 72u64)?
+    .Some((fl, hmon, ime, arr, norm))
+}
+
+priv fn wb3d_overlay_window_snap(hwnd: u64, mut ws: win32_win32u_c.WindowSnap) needs {
+    port_guest_mem.GuestMemSys,
+    port_wave_abi.WaveHostSys,
+} {
+    let .Some((fl, _hmon, ime, arr, norm)) = wb3d_query_win_extra(hwnd) else { return }
+    if (fl & 4u32) != 0u32 { ws.restore_maximized = true }
+    if (fl & 16u32) != 0u32 {
+        ws.has_arranged = true
+        ws.arranged = win32_win32u_c.Rect { left: arr.0, top: arr.1, right: arr.2, bottom: arr.3 }
+    }
+    if (fl & 32u32) != 0u32 {
+        ws.normal = win32_win32u_c.Rect { left: norm.0, top: norm.1, right: norm.2, bottom: norm.3 }
+    }
+    if ime != 0u32 { ws.app_ime_level = ime }
+}
+
+priv fn wb3d_overlay_window_info(hwnd: u64, mut wi: win32_win32u_d.HostWindowInfo) needs {
+    port_guest_mem.GuestMemSys,
+    port_wave_abi.WaveHostSys,
+} {
+    let .Some((fl, hmon, _ime, arr, norm)) = wb3d_query_win_extra(hwnd) else { return }
+    if (fl & 16u32) != 0u32 {
+        wi.has_arranged = true
+        wi.arranged = win32_win32u_d.Rect { left: arr.0, top: arr.1, right: arr.2, bottom: arr.3 }
+    }
+    if (fl & 32u32) != 0u32 {
+        wi.normal = win32_win32u_d.Rect { left: norm.0, top: norm.1, right: norm.2, bottom: norm.3 }
+    }
+    if (fl & 64u32) != 0u32 { wi.inherited_monitor = hmon }
+}
+
+priv fn wb3d_iam_is_eligible_shell_window(hwnd: u64) -> bool needs {
+    port_guest_mem.GuestMemSys,
+    port_wave_abi.WaveHostSys,
+} {
+    (wb3d_comp_u64(0x98u64, [hwnd]) ?? 0u64) != 0u64
+}
+
+priv fn wb3d_window_thread_is_hung(tid: u32, timeout_ms: u32) -> bool needs {
+    port_guest_mem.GuestMemSys,
+    port_wave_abi.WaveHostSys,
+} {
+    (wb3d_comp_u64(0xB8u64, [tid.to_u64(), timeout_ms.to_u64()]) ?? 0u64) != 0u64
+}
+
+priv fn wb3d_window_hung_from_ghost(hwnd: u64) -> u64 needs {
+    port_guest_mem.GuestMemSys,
+    port_wave_abi.WaveHostSys,
+} {
+    wb3d_comp_u64(0x97u64, [hwnd]) ?? 0u64
+}
+
+priv fn wb3d_window_thread_in_move_size(tid: u32) -> bool needs {
+    port_guest_mem.GuestMemSys,
+    port_wave_abi.WaveHostSys,
+} {
+    (wb3d_comp_u64(0x84u64, [tid.to_u64()]) ?? 0u64) != 0u64
+}
+
+priv fn wb3d_window_queue_arrange_op(tid: u32, op_id: u64) -> bool needs {
+    port_guest_mem.GuestMemSys,
+    port_wave_abi.WaveHostSys,
+} {
+    if tid == 0u32 { return false }
+    (wb3d_comp_u64(0xAAu64, [tid.to_u64(), op_id]) ?? 0u64) != 0u64
+}
+
+priv fn wb3d_window_set_arranged_and_normal(
+    hwnd: u64,
+    has_arranged: bool,
+    a: win32_win32u_c.Rect,
+    set_normal: bool,
+    n: win32_win32u_c.Rect,
+) -> bool needs { port_guest_mem.GuestMemSys, port_wave_abi.WaveHostSys } {
+    if !wb_is_window(hwnd) { return false }
+    let flags: u16 = if set_normal { 0u16 } else { 1u16 }
+    let args: [u64; 6] = [
+        hwnd,
+        wb3d_bool_u64(has_arranged),
+        wb3d_pack_i32(a.left, a.top),
+        wb3d_pack_i32(a.right, a.bottom),
+        wb3d_pack_i32(n.left, n.top),
+        wb3d_pack_i32(n.right, n.bottom),
+    ]
+    let rep = port_wave_abi.WaveHostRep.zero()
+    let ei: [u8; 0] = []
+    if wb3d_comp_call(0x9Fu64, flags, args, ei, mut rep) != port_wave_abi.WAVE_HOST_OK || rep.r0 == 0u64 {
+        return false
+    }
+    if set_normal {
+        let _ = wb_w2f_set_win_norm_rect(hwnd, n.left, n.top, n.right, n.bottom)
+    }
+    true
+}
+
+priv fn wb3d_window_set_show_flags(
+    hwnd: u64,
+    minimized: bool,
+    maximized: bool,
+    restore_maximized: bool,
+    style: u32,
+) -> bool needs { port_guest_mem.GuestMemSys, port_wave_abi.WaveHostSys } {
+    if !wb_is_window(hwnd) { return false }
+    let bits: u64 = (if minimized { 1u64 } else { 0u64 })
+        | (if maximized { 2u64 } else { 0u64 })
+        | (if restore_maximized { 4u64 } else { 0u64 })
+    if (wb3d_comp_u64(0xA3u64, [hwnd, bits, style.to_u64()]) ?? 0u64) == 0u64 {
+        return false
+    }
+    let saved = win32_rt_base.tls_get_last_error()
+    defer win32_rt_base.tls_set_last_error(saved)
+    let _ = wb_fwd(port_wave_abi.WAVE_OP_USER32_WINDOW_MUTATE, 3u64, [hwnd, wb_i32_u64(-16i32), style.to_u64()])
+    true
+}
+
+priv fn wb3d_window_set_app_ime_level(hwnd: u64, level: u32) -> bool needs {
+    port_guest_mem.GuestMemSys,
+    port_wave_abi.WaveHostSys,
+} {
+    if !wb_is_window(hwnd) { return false }
+    (wb3d_comp_u64(0xD5u64, [hwnd, level.to_u64()]) ?? 0u64) != 0u64
+}
+
+priv fn wb3d_window_native_minimize(hwnd: u64, minimize: bool) needs {
+    port_guest_mem.GuestMemSys,
+    port_wave_abi.WaveHostSys,
+} {
+    let _ = wb_fwd(port_wave_abi.WAVE_OP_USER32_WINDOW_MUTATE, 20u64, [hwnd, wb3d_bool_u64(minimize)])
+}
+
+priv fn wb3d_window_set_shell_boost(boost: bool, active_console: bool) -> bool needs {
+    port_guest_mem.GuestMemSys,
+    port_wave_abi.WaveHostSys,
+} {
+    (wb3d_comp_u64(0xABu64, [wb3d_bool_u64(boost), wb3d_bool_u64(active_console)]) ?? 0u64) != 0u64
+}
+
+priv fn wb3d_dialog_proc_alias(hwnd: u64, proc_va: u64, target_ansi: bool, is_dialog: bool) -> u64 needs {
+    port_guest_mem.GuestMemSys,
+    port_wave_abi.WaveHostSys,
+} {
+    wb3d_comp_u64(0x68u64, [hwnd, proc_va, wb3d_bool_u64(target_ansi), wb3d_bool_u64(is_dialog)]) ?? 0u64
+}
+
+priv fn wb3d_window_non_immersive(hwnd: u64) -> bool needs {
+    port_guest_mem.GuestMemSys,
+    port_wave_abi.WaveHostSys,
+} {
+    if hwnd == 0u64 || !wb_is_window(hwnd) { return false }
+    (wb3d_comp_u64(0xA8u64, [hwnd]) ?? 0u64) != 0u64
+}
+
+priv fn wb3d_window_message_only() -> Vec<u64> needs {
+    port_guest_mem.GuestMemSys,
+    port_wave_abi.WaveHostSys,
+} {
+    let rep = port_wave_abi.WaveHostRep.zero()
+    let ea: [u64; 0] = []
+    let ei: [u8; 0] = []
+    let (rc, out) = wb3d_comp_buf(0x9Au64, 0u16, ea, ei, 256u64, mut rep)
+    if rc != port_wave_abi.WAVE_HOST_OK { return [] }
+    wb3d_rd_u64_vec(out.view_of())
+}
+
+priv fn wb3d_window_register_ghost(hwnd_frost: u64, hwnd: u64) -> i32 needs {
+    port_guest_mem.GuestMemSys,
+    port_wave_abi.WaveHostSys,
+} {
+    if !wb_is_window(hwnd_frost) || !wb_is_window(hwnd) {
+        return wb3d_fail_le_i32(WB3D_ERR_INVALID_WINDOW)
+    }
+    if (wb3d_comp_u64(0x95u64, [hwnd_frost, hwnd]) ?? 0u64) != 0u64 { 1i32 } else { 0i32 }
+}
+
+priv fn wb3d_window_set_inherited_monitor(hwnd: u64, hmon: u64) needs {
+    port_guest_mem.GuestMemSys,
+    port_wave_abi.WaveHostSys,
+} {
+    let _ = wb3d_comp_u64(0xA2u64, [hwnd, wb3d_bool_u64(hmon != 0u64), hmon])
+}
+
+priv fn wb3d_window_set_checkpoints(
+    hwnd: u64,
+    set_normal: bool,
+    n: win32_win32u_d.Rect,
+    set_arranged: bool,
+    a: win32_win32u_d.Rect,
+    hmon: u64,
+) needs { port_guest_mem.GuestMemSys, port_wave_abi.WaveHostSys } {
+    let bits: u64 = (if set_normal { 1u64 } else { 0u64 }) | (if set_arranged { 2u64 } else { 0u64 })
+    let b = std.bytes.Bytes.with_capacity(32u64)
+    wb3d_push_rect(mut b, n.left, n.top, n.right, n.bottom)
+    wb3d_push_rect(mut b, a.left, a.top, a.right, a.bottom)
+    let raw = std.bytes.Bytes.into_vec(move b)
+    let rep = port_wave_abi.WaveHostRep.zero()
+    let rc = wb3d_comp_call(0xA0u64, 0u16, [hwnd, bits, hmon], raw.view_of(), mut rep)
+    if rc == port_wave_abi.WAVE_HOST_OK && rep.r0 != 0u64 && set_normal {
+        let _ = wb_w2f_set_win_norm_rect(hwnd, n.left, n.top, n.right, n.bottom)
+    }
+}
+
+priv fn wb3d_window_sizing_session(hwnd: u64) -> win32_win32u_d.HostSizingSession needs {
+    port_guest_mem.GuestMemSys,
+    port_wave_abi.WaveHostSys,
+} {
+    let rep = port_wave_abi.WaveHostRep.zero()
+    let ei: [u8; 0] = []
+    if wb3d_comp_call(0x82u64, 0u16, [hwnd], ei, mut rep) != port_wave_abi.WAVE_HOST_OK {
+        return win32_win32u_d.HostSizingSession.default()
+    }
+    win32_win32u_d.HostSizingSession {
+        active: rep.r0 != 0u64
+        drag_id: rep.r1
+        start_monitor: rep.r2
+        generation: rep.r3
+    }
+}
+
+priv fn wb3d_window_bind_sizing(hwnd: u64, drag_id: u64, start_monitor: u64, generation: u64) needs {
+    port_guest_mem.GuestMemSys,
+    port_wave_abi.WaveHostSys,
+} {
+    let _ = wb3d_comp_u64(0x83u64, [hwnd, drag_id, start_monitor, generation])
+}
+
+priv fn wb3d_window_update_drag_limits(
+    hwnd: u64,
+    drag_id: u64,
+    max_pt: win32_win32u_d.Point,
+    min_pt: win32_win32u_d.Point,
+) -> bool needs { port_guest_mem.GuestMemSys, port_wave_abi.WaveHostSys } {
+    let args: [u64; 4] = [hwnd, drag_id, wb_pack_pt(max_pt.x, max_pt.y), wb_pack_pt(min_pt.x, min_pt.y)]
+    (wb3d_comp_u64(0x85u64, args) ?? 0u64) != 0u64
+}
+
+// ---------------------------------------------------------------------------
+// Cursor / icon
+// ---------------------------------------------------------------------------
+
+priv fn wb3d_cursor_get_frame_info(hcur: u64, step: u32, rate_va: u64, steps_va: u64) -> u64 needs {
+    port_guest_mem.GuestMemSys,
+    port_wave_abi.WaveHostSys,
+} {
+    wb3d_comp_u64(0x09u64, [hcur, step.to_u64(), rate_va, steps_va]) ?? 0u64
+}
+
+priv fn wb3d_cursor_reserve_image() -> u64 needs {
+    port_guest_mem.GuestMemSys,
+    port_wave_abi.WaveHostSys,
+} {
+    wb3d_comp_u64(0x01u64, [0u64]) ?? 0u64
+}
+
+priv fn wb3d_cursor_prepare_image(info: win32_win32u_c.IconInfo, w: u32, h: u32, alpha: u64) -> Option<u64> needs {
+    port_guest_mem.GuestMemSys,
+    port_wave_abi.WaveHostSys,
+} {
+    let args: [u64; 6] = [
+        wb_i32_u64(info.f_icon),
+        wb3d_pack_u32(info.x_hotspot, info.y_hotspot),
+        info.hbm_mask,
+        info.hbm_color,
+        wb3d_pack_u32(w, h),
+        alpha,
+    ]
+    let rep = port_wave_abi.WaveHostRep.zero()
+    let ei: [u8; 0] = []
+    if wb3d_comp_call(0x02u64, 0u16, args, ei, mut rep) == port_wave_abi.WAVE_HOST_OK && rep.r0 != 0u64 {
+        .Some(rep.r1)
+    } else {
+        .None
+    }
+}
+
+priv fn wb3d_cursor_clone_prepared(prepared_id: u64) -> u64 needs {
+    port_guest_mem.GuestMemSys,
+    port_wave_abi.WaveHostSys,
+} {
+    wb3d_comp_u64(0x03u64, [prepared_id]) ?? 0u64
+}
+
+priv fn wb3d_cursor_discard_prepared(prepared_id: u64) needs {
+    port_guest_mem.GuestMemSys,
+    port_wave_abi.WaveHostSys,
+} {
+    let _ = wb3d_comp_u64(0x04u64, [prepared_id])
+}
+
+priv fn wb3d_cursor_install_image_at(
+    handle: u64,
+    prepared_id: u64,
+    shared: bool,
+    origin: Option<win32_win32u_c.IconOrigin>,
+) needs { port_guest_mem.GuestMemSys, port_wave_abi.WaveHostSys } {
+    let payload: Vec<u8> = match origin {
+        .Some(o) => wb3d_encode_icon_origin(o)
+        .None => []
+    }
+    let rep = port_wave_abi.WaveHostRep.zero()
+    let _ = wb3d_comp_call(0x05u64, 0u16, [handle, prepared_id, wb3d_bool_u64(shared)], payload.view_of(), mut rep)
+}
+
+priv fn wb3d_cursor_forget_image(handle: u64) needs {
+    port_guest_mem.GuestMemSys,
+    port_wave_abi.WaveHostSys,
+} {
+    let _ = wb3d_comp_u64(0x06u64, [handle])
+}
+
+priv fn wb3d_cursor_image_origin(handle: u64) -> Option<win32_win32u_c.IconOrigin> needs {
+    port_guest_mem.GuestMemSys,
+    port_wave_abi.WaveHostSys,
+} {
+    let rep = port_wave_abi.WaveHostRep.zero()
+    let ei: [u8; 0] = []
+    let (rc, out) = wb3d_comp_buf(0x07u64, 0u16, [handle], ei, 256u64, mut rep)
+    if rc != port_wave_abi.WAVE_HOST_OK || rep.r0 == 0u64 { return .None }
+    wb3d_decode_icon_origin(out.view_of())
+}
+
+priv fn wb3d_cursor_set_contents(handle: u64, icon_info_va: u64) -> i32 needs {
+    port_guest_mem.GuestMemSys,
+    port_wave_abi.WaveHostSys,
+} {
+    wb_i32(wb3d_comp_u64(0x08u64, [handle, icon_info_va]) ?? 0u64)
+}
+
+// ---------------------------------------------------------------------------
+// IMM, input, message queue, CoreMessaging, and delegation
+// ---------------------------------------------------------------------------
+
+priv fn wb3d_user_trigger_sound_sentry() -> i32 needs {
+    port_guest_mem.GuestMemSys,
+    port_wave_abi.WaveHostSys,
+} {
+    let ea: [u64; 0] = []
+    wb_i32(wb3d_comp_u64(0x57u64, ea) ?? 0u64)
+}
+
+priv fn wb3d_imm_default_input_context() -> u64 needs {
+    port_guest_mem.GuestMemSys,
+    port_wave_abi.WaveHostSys,
+} {
+    let ea: [u64; 0] = []
+    wb3d_comp_u64(0xC8u64, ea) ?? 0u64
+}
+
+priv fn wb3d_input_current_pointer_frame_times(pointer_id: u32) -> Option<win32_win32u_c.PointerFrameTimes> needs {
+    port_guest_mem.GuestMemSys,
+    port_wave_abi.WaveHostSys,
+} {
+    let rep = port_wave_abi.WaveHostRep.zero()
+    let ei: [u8; 0] = []
+    let (rc, out) = wb3d_comp_buf(0xE7u64, 0u16, [pointer_id.to_u64()], ei, 32u64, mut rep)
+    if rc != port_wave_abi.WAVE_HOST_OK || rep.r0 == 0u64 || out.len() < 24u64 {
+        return .None
+    }
+    let ob = out.view_of()
+    .Some(win32_win32u_c.PointerFrameTimes {
+        available_history: wb_u32(rep.r1)
+        input_start_qpc: wb_w2f_rd_u64_le(ob, 0u64)?
+        generate_msg_qpc: wb_w2f_rd_u64_le(ob, 8u64)?
+        app_retrieve_qpc: wb_w2f_rd_u64_le(ob, 16u64)?
+    })
+}
+
+priv fn wb3d_input_init_device_injection(
+    page: u16,
+    ca_usage: u16,
+    usages_va: u64,
+    c_usages: u32,
+    monitor: u64,
+    visual_mode: u32,
+    device_va: u64,
+) -> i32 needs { port_guest_mem.GuestMemSys, port_wave_abi.WaveHostSys } {
+    if page == 0u16
+        || ca_usage == 0u16
+        || c_usages == 0u32
+        || c_usages > 256u32
+        || usages_va == 0u64
+        || device_va == 0u64
+        || visual_mode < 1u32
+        || visual_mode > 3u32
+    {
+        return wb3d_fail_le_i32(WB_ERR_INVALID_PARAMETER)
+    }
+    if visual_mode == 2u32 {
+        return wb3d_fail_le_i32(WB_ERR_NOT_SUPPORTED)
+    }
+    let span = c_usages.to_u64() * 32u64
+    if !wb_probe(usages_va, span, false) || !wb_probe(device_va, 8u64, true) {
+        return wb3d_fail_le_i32(WB_ERR_NOACCESS)
+    }
+    if monitor != 0u64 && wb_mon_dpi(monitor).is_none() {
+        return wb3d_fail_le_i32(WB3D_ERR_INVALID_MONITOR)
+    }
+    if !wb_is_interactive() {
+        return wb3d_fail_le_i32(WB_ERR_ACCESS_DENIED)
+    }
+    let .Some(raw_u) = wb_read_bytes(usages_va, span) else {
+        return wb3d_fail_le_i32(WB_ERR_NOACCESS)
+    }
+    let ub = raw_u.view_of()
+    for i in 0u64..c_usages.to_u64() {
+        let o = i * 32u64
+        let up = wb3d_rd_u16_le(ub, o + 2u64) ?? 0u16
+        let uu = wb3d_rd_u16_le(ub, o + 4u64) ?? 0u16
+        let lmin = wb3d_rd_i32_le(ub, o + 8u64) ?? 1i32
+        let lmax = wb3d_rd_i32_le(ub, o + 12u64) ?? 0i32
+        let pmin = wb3d_rd_i32_le(ub, o + 24u64) ?? 1i32
+        let pmax = wb3d_rd_i32_le(ub, o + 28u64) ?? 0i32
+        if up == 0u16 || uu == 0u16 || lmin > lmax || pmin > pmax {
+            return wb3d_fail_le_i32(WB_ERR_INVALID_PARAMETER)
+        }
+    }
+    let args: [u64; 7] = [
+        page.to_u64(),
+        ca_usage.to_u64(),
+        usages_va,
+        c_usages.to_u64(),
+        monitor,
+        visual_mode.to_u64(),
+        device_va,
+    ]
+    if (wb3d_comp_u64(0xE9u64, args) ?? 0u64) != 0u64 {
+        1i32
+    } else {
+        wb3d_fail_le_i32(WB_ERR_INVALID_PARAMETER)
+    }
+}
+
+priv fn wb3d_input_inject_device_input(device: u64, values_va: u64, count: u32) -> i32 needs {
+    port_guest_mem.GuestMemSys,
+    port_wave_abi.WaveHostSys,
+} {
+    if !wb_is_interactive() { return wb3d_fail_le_i32(WB_ERR_ACCESS_DENIED) }
+    if device == 0u64 { return wb3d_fail_le_i32(WB_ERR_INVALID_HANDLE) }
+    if count == 0u32 || count > 256u32 || values_va == 0u64 {
+        return wb3d_fail_le_i32(WB_ERR_INVALID_PARAMETER)
+    }
+    let span = count.to_u64() * 12u64
+    if !wb_probe(values_va, span, false) { return wb3d_fail_le_i32(WB_ERR_NOACCESS) }
+    if (wb3d_comp_u64(0xEAu64, [device, values_va, count.to_u64()]) ?? 0u64) != 0u64 {
+        1i32
+    } else {
+        wb3d_fail_le_i32(WB_ERR_INVALID_HANDLE)
+    }
+}
+
+priv fn wb3d_input_mark_window_for_raw_mouse(hwnd: u64) -> i32 needs {
+    port_guest_mem.GuestMemSys,
+    port_wave_abi.WaveHostSys,
+} {
+    if hwnd == 0u64 || hwnd == win32_win32u_c.DESKTOP_HWND || !wb_is_window(hwnd) {
+        return WB_ST_INVALID_HANDLE
+    }
+    if (wb3d_comp_u64(0xEBu64, [hwnd]) ?? 0u64) != 0u64 { 0i32 } else { WB_ST_INVALID_HANDLE }
+}
+
+priv fn wb3d_input_shell_register_hotkey(
+    hwnd: u64,
+    id: i32,
+    modifiers: i32,
+    vk: u32,
+    target_hwnd: u64,
+) -> i32 needs { port_guest_mem.GuestMemSys, port_wave_abi.WaveHostSys } {
+    if hwnd != 0u64 && !wb_is_window(hwnd) {
+        return wb3d_fail_le_i32(WB3D_ERR_INVALID_WINDOW)
+    }
+    let args: [u64; 5] = [hwnd, wb_i32_u64(id), wb_i32_u64(modifiers), vk.to_u64(), target_hwnd]
+    if (wb3d_comp_u64(0xEEu64, args) ?? 0u64) != 0u64 { 1i32 } else { 0i32 }
+}
+
+priv fn wb3d_input_enable_modern_kbd_intercept(hwnd: u64, enable: i32) -> i32 needs {
+    port_guest_mem.GuestMemSys,
+    port_wave_abi.WaveHostSys,
+} {
+    if !wb_is_window(hwnd) { return wb3d_fail_le_i32(WB3D_ERR_INVALID_WINDOW) }
+    if (wb3d_comp_u64(0xE8u64, [hwnd, wb3d_bool_u64(enable != 0i32)]) ?? 0u64) != 0u64 { 1i32 } else { 0i32 }
+}
+
+priv fn wb3d_input_promote_pointer(pointer_id: u32, flags: u32) -> i32 needs {
+    port_guest_mem.GuestMemSys,
+    port_wave_abi.WaveHostSys,
+} {
+    if pointer_id < 2u32 || pointer_id > 65535u32 || (flags & 0xFF00_0000u32) != 0u32 {
+        return wb3d_fail_le_i32(WB_ERR_INVALID_PARAMETER)
+    }
+    if (wb3d_comp_u64(0xD9u64, [pointer_id.to_u64(), flags.to_u64()]) ?? 0u64) != 0u64 { 1i32 } else { 0i32 }
+}
+
+priv fn wb3d_input_pointer_proprietary_id(pointer_id: u32, out_va: u64) -> i32 needs {
+    port_guest_mem.GuestMemSys,
+    port_wave_abi.WaveHostSys,
+} {
+    if out_va == 0u64 { return wb3d_fail_le_i32(WB_ERR_INVALID_PARAMETER) }
+    if !wb_probe(out_va, 16u64, true) { return wb3d_fail_le_i32(WB_ERR_NOACCESS) }
+    if pointer_id == 0u32 { return wb3d_fail_le_i32(WB3D_ERR_NO_DATA) }
+    if (wb3d_comp_u64(0xECu64, [pointer_id.to_u64(), out_va]) ?? 0u64) != 0u64 {
+        1i32
+    } else {
+        wb3d_fail_le_i32(WB3D_ERR_NO_DATA)
+    }
+}
+
+priv fn wb3d_input_set_brokered_foreground(hwnd: u64) -> i32 needs {
+    port_guest_mem.GuestMemSys,
+    port_wave_abi.WaveHostSys,
+} {
+    if hwnd == 0u64 || hwnd == win32_win32u_c.DESKTOP_HWND {
+        return wb3d_fail_le_i32(WB3D_ERR_INVALID_WINDOW)
+    }
+    let .Some(s) = wb_window_snap(hwnd) else {
+        return wb3d_fail_le_i32(WB3D_ERR_INVALID_WINDOW)
+    }
+    if s.parent != 0u64 || s.message_only {
+        return wb3d_fail_le_i32(WB3D_ERR_INVALID_WINDOW)
+    }
+    let _ = wb3d_comp_u64(0x99u64, [hwnd])
+    let saved = win32_rt_base.tls_get_last_error()
+    let _ = wb_call("user32.dll", "AllowSetForegroundWindow", [0xFFFF_FFFFu64])
+    let _ = wb_call("user32.dll", "LockSetForegroundWindow", [2u64])
+    win32_rt_base.tls_set_last_error(saved)
+    if wb_i32(wb_fwd(port_wave_abi.WAVE_OP_USER32_WINDOW_MUTATE, 8u64, [hwnd]) ?? 0u64) != 0i32 { 1i32 } else { 0i32 }
+}
+
+priv fn wb3d_input_enable_gdi_scaled_dpi(hwnd: u64, enable: i32) -> i32 needs {
+    port_guest_mem.GuestMemSys,
+    port_wave_abi.WaveHostSys,
+} {
+    if !wb_is_window(hwnd) { return wb3d_fail_le_i32(WB3D_ERR_INVALID_WINDOW) }
+    if (wb3d_comp_u64(0x72u64, [hwnd, wb3d_bool_u64(enable != 0i32)]) ?? 0u64) != 0u64 { 1i32 } else { 0i32 }
+}
+
+priv fn wb3d_input_set_wheel_routing_mode(mode: u32) -> i32 needs {
+    port_guest_mem.GuestMemSys,
+    port_wave_abi.WaveHostSys,
+} {
+    if mode > 2u32 { return wb3d_fail_le_i32(WB_ERR_INVALID_PARAMETER) }
+    if (wb3d_comp_u64(0xEDu64, [mode.to_u64()]) ?? 0u64) != 0u64 { 1i32 } else { 0i32 }
+}
+
+priv fn wb3d_msg_clear_wake_mask() -> i32 needs {
+    port_guest_mem.GuestMemSys,
+    port_wave_abi.WaveHostSys,
+} {
+    // `0x1903:0xBA` returns the previous wake mask (0 when none was set);
+    // Win32 `NtUserClearWakeMask` returns `BOOL` `TRUE` on success.
+    let rep = port_wave_abi.WaveHostRep.zero()
+    let ea: [u64; 0] = []
+    let ei: [u8; 0] = []
+    if wb3d_comp_call(0xBAu64, 0u16, ea, ei, mut rep) == port_wave_abi.WAVE_HOST_OK { 1i32 } else { 0i32 }
+}
+
+priv fn wb3d_msg_get_send_message_receiver(tid: u32) -> u64 needs {
+    port_guest_mem.GuestMemSys,
+    port_wave_abi.WaveHostSys,
+} {
+    if tid == 0u32 { return wb3d_fail_le_u64(WB_ERR_INVALID_PARAMETER) }
+    wb3d_comp_u64(0xBCu64, [tid.to_u64()]) ?? 0u64
+}
+
+priv fn wb3d_msg_get_input_event(wake_mask: u32) -> u64 needs {
+    port_guest_mem.GuestMemSys,
+    port_wave_abi.WaveHostSys,
+} {
+    wb3d_comp_u64(0xBBu64, [wake_mask.to_u64()]) ?? 0u64
+}
+
+priv fn wb3d_msg_set_thread_input_blocked(tid: u32, blocked: i32) -> i32 needs {
+    port_guest_mem.GuestMemSys,
+    port_wave_abi.WaveHostSys,
+} {
+    if tid == 0u32 { return wb3d_fail_le_i32(WB_ERR_INVALID_PARAMETER) }
+    if (wb3d_comp_u64(0xBDu64, [tid.to_u64(), wb3d_bool_u64(blocked != 0i32)]) ?? 0u64) != 0u64 { 1i32 } else { 0i32 }
+}
+
+priv fn wb3d_msg_reset_double_click() -> i32 needs {
+    port_guest_mem.GuestMemSys,
+    port_wave_abi.WaveHostSys,
+} {
+    let ea: [u64; 0] = []
+    if (wb3d_comp_u64(0xF4u64, ea) ?? 0u64) != 0u64 { 1i32 } else { 0i32 }
+}
+
+priv fn wb3d_queue_thread_call(tid: u32, migration_id: u64) -> bool needs {
+    port_guest_mem.GuestMemSys,
+    port_wave_abi.WaveHostSys,
+} {
+    if tid == 0u32 { return false }
+    (wb3d_comp_u64(0xBFu64, [tid.to_u64(), migration_id]) ?? 0u64) != 0u64
+}
+
+priv fn wb3d_wake_delegated_input(tid: u32) needs {
+    port_guest_mem.GuestMemSys,
+    port_wave_abi.WaveHostSys,
+} {
+    let _ = wb3d_comp_u64(0xFEu64, [tid.to_u64()])
+}
+
+priv fn wb3d_coremsg_attach_slot(hwnd: u64, capacity: u32) -> Result<(u32, u64), u32> needs {
+    port_guest_mem.GuestMemSys,
+    port_wave_abi.WaveHostSys,
+} {
+    let rep = port_wave_abi.WaveHostRep.zero()
+    let ei: [u8; 0] = []
+    if wb3d_comp_call(0xB0u64, 0u16, [hwnd, capacity.to_u64()], ei, mut rep) != port_wave_abi.WAVE_HOST_OK {
+        return .Err(WB_ERR_NOT_SUPPORTED)
+    }
+    if rep.r0 != 0u64 {
+        .Ok((wb_u32(rep.r1), rep.r2))
+    } else {
+        .Err(wb_u32(rep.r1))
+    }
+}
+
+priv fn wb3d_pointer_down_frame_id(frame_id: u64, pointer_id: u32) -> u32 needs {
+    port_guest_mem.GuestMemSys,
+    port_wave_abi.WaveHostSys,
+} {
+    wb_u32(wb3d_comp_u64(0xF9u64, [frame_id, pointer_id.to_u64()]) ?? 0u64)
+}
+
+priv fn wb3d_delegate_peek_capture(
+    pointer_id: u16,
+    down_frame_id: u32,
+    has_caller: bool,
+    caller_tid: u32,
+) -> Option<win32_win32u_d.HostCaptureCandidate> needs {
+    port_guest_mem.GuestMemSys,
+    port_wave_abi.WaveHostSys,
+} {
+    let rep = port_wave_abi.WaveHostRep.zero()
+    let ei: [u8; 0] = []
+    let args: [u64; 4] = [pointer_id.to_u64(), down_frame_id.to_u64(), wb3d_bool_u64(has_caller), caller_tid.to_u64()]
+    if wb3d_comp_call(0xDDu64, 0u16, args, ei, mut rep) != port_wave_abi.WAVE_HOST_OK || rep.r0 == 0u64 {
+        return .None
+    }
+    .Some(win32_win32u_d.HostCaptureCandidate {
+        hwnd: rep.r1
+        hwnd_gen: rep.r2
+        owner_tid: wb_u32(rep.r3)
+    })
+}
+
+priv fn wb3d_delegate_commit_capture(owner_tid: u32, pointer_id: u16, down_frame_id: u32) needs {
+    port_guest_mem.GuestMemSys,
+    port_wave_abi.WaveHostSys,
+} {
+    let _ = wb3d_comp_u64(0xDBu64, [owner_tid.to_u64(), pointer_id.to_u64(), down_frame_id.to_u64()])
+}
+
+// ---------------------------------------------------------------------------
+// Clipboard (`0x1903:0x18..=0x1A` + `WB3D_SHK_CLIP_META`)
+// ---------------------------------------------------------------------------
+
+priv fn wb3d_clipboard_global_bytes_static(fmt: u32) -> bool {
+    fmt == 1u32
+        || (fmt >= 4u32 && fmt <= 8u32)
+        || (fmt >= 10u32 && fmt <= 13u32)
+        || (fmt >= 15u32 && fmt <= 17u32)
+        || fmt == 0x81u32
+        || (fmt >= 0xC000u32 && fmt <= 0xFFFFu32)
+}
+
+priv fn wb3d_clipboard_global_bytes_q(fmt: u32) -> bool needs {
+    port_guest_mem.GuestMemSys,
+    port_wave_abi.WaveHostSys,
+} {
+    if fmt == 3u32 || fmt == 0x83u32 { return false }
+    if wb3d_clipboard_global_bytes_static(fmt) { return true }
+    (wb3d_comp_u64(0x19u64, [fmt.to_u64()]) ?? 0u64) != 0u64
+}
+
+priv fn wb3d_clipboard_mirror_set(
+    format: u32,
+    handle: u64,
+    has_wire: bool,
+    wire_bytes: [u8],
+    cached: bool,
+) needs { port_guest_mem.GuestMemSys, port_wave_abi.WaveHostSys } {
+    if format == 0u32 { return }
+    let saved = win32_rt_base.tls_get_last_error()
+    defer win32_rt_base.tls_set_last_error(saved)
+    let ea: [u64; 0] = []
+    let seq = wb_u32(wb_call("user32.dll", "GetClipboardSequenceNumber", ea) ?? 1u64)
+    let is_g = wb3d_clipboard_global_bytes_static(format)
+    let rep = port_wave_abi.WaveHostRep.zero()
+    if has_wire {
+        let flags: u16 = 1u16 | (if is_g { 2u16 } else { 0u16 })
+        let _ = wb3d_comp_call(0x18u64, flags, [format.to_u64(), handle, seq.to_u64()], wire_bytes, mut rep)
+        let _ = wb_shared_reg_le(WB3D_SHK_CLIP_META, format.to_u64(), wb3d_bool_u64(cached), seq.to_u64())
+    } else {
+        wb_shared_remove_le(WB3D_SHK_CLIP_META, format.to_u64())
+        let flags: u16 = if is_g { 2u16 } else { 0u16 }
+        let ei: [u8; 0] = []
+        let _ = wb3d_comp_call(0x18u64, flags, [format.to_u64(), handle, seq.to_u64()], ei, mut rep)
+    }
+}
+
+priv fn wb3d_clipboard_cache_data(format: u32, handle: u64, sequence: u32) -> bool needs {
+    port_guest_mem.GuestMemSys,
+    port_wave_abi.WaveHostSys,
+} {
+    if format == 0u32 || handle == 0u64 { return false }
+    let rep = port_wave_abi.WaveHostRep.zero()
+    let ei: [u8; 0] = []
+    let (rc, wire) = wb3d_comp_buf(0x1Au64, 0u16, [format.to_u64(), 0u64], ei, 512u64, mut rep)
+    if rc != port_wave_abi.WAVE_HOST_OK || rep.r0 == 0u64 { return false }
+    if (rep.r1 & 1u64) == 0u64 || wb_u32(rep.r2) != sequence { return false }
+    let saved = win32_rt_base.tls_get_last_error()
+    defer win32_rt_base.tls_set_last_error(saved)
+    let cur = wb_fwd(port_wave_abi.WAVE_OP_USER32_CLIPBOARD, 3u64, [format.to_u64()]) ?? 0u64
+    let is_g = wb3d_clipboard_global_bytes_static(format)
+    if cur != handle && (!is_g || wb_global_size(handle) == 0u64) {
+        return false
+    }
+    let flags: u16 = 1u16 | (if is_g { 2u16 } else { 0u16 })
+    let wrep = port_wave_abi.WaveHostRep.zero()
+    let wrc = wb3d_comp_call(0x18u64, flags, [format.to_u64(), handle, sequence.to_u64()], wire.view_of(), mut wrep)
+    if wrc != port_wave_abi.WAVE_HOST_OK || wrep.r0 == 0u64 { return false }
+    let _ = wb_shared_reg_le(WB3D_SHK_CLIP_META, format.to_u64(), 1u64, sequence.to_u64())
+    true
+}
+
+priv fn wb3d_clipboard_lookup(format: u32, handle: u64) -> win32_win32u_d.HostClipboardLookup needs {
+    port_guest_mem.GuestMemSys,
+    port_wave_abi.WaveHostSys,
+} {
+    let rep = port_wave_abi.WaveHostRep.zero()
+    let ei: [u8; 0] = []
+    let (rc, bytes) = wb3d_comp_buf(0x1Au64, 0u16, [format.to_u64(), handle], ei, 512u64, mut rep)
+    if rc == port_wave_abi.WAVE_HOST_OK && rep.r0 != 0u64 {
+        let has_wire = (rep.r1 & 1u64) != 0u64
+        let cached = (rep.r1 & 2u64) != 0u64
+        let seq = wb_u32(rep.r2)
+        if has_wire {
+            if wb_shared_lookup_le(WB3D_SHK_CLIP_META, format.to_u64()) is .Some((cb, cs)) {
+                if cs == seq.to_u64() { cached = cb != 0u64 }
+            }
+        }
+        return .Ok(win32_win32u_d.HostClipboardWire {
+            has_wire
+            bytes: move bytes
+            sequence: seq
+            cached
+        })
+    }
+    if handle != 0u64 {
+        let saved = win32_rt_base.tls_get_last_error()
+        defer win32_rt_base.tls_set_last_error(saved)
+        let cur = wb_fwd(port_wave_abi.WAVE_OP_USER32_CLIPBOARD, 3u64, [format.to_u64()]) ?? 0u64
+        if cur == handle {
+            return .Ok(win32_win32u_d.HostClipboardWire {
+                has_wire: false
+                bytes: []
+                sequence: 0u32
+                cached: false
+            })
+        }
+    }
+    .Err(WB_ERR_NOT_FOUND)
+}
+
+// ---------------------------------------------------------------------------
+// Stations, desktops, DWM thumbnails, DComp, FlipManager
+// ---------------------------------------------------------------------------
+
+priv fn wb3d_station_open(
+    name: str,
+    desktop: bool,
+    root: u64,
+    req: win32_win32u_d.StationRequestKind,
+    insensitive: bool,
+    inherit: bool,
+    access: u32,
+) -> u64 needs { port_guest_mem.GuestMemSys, port_wave_abi.WaveHostSys } {
+    let kind: u64 = match req {
+        .Open => 0u64
+        .OpenIf => 1u64
+        .Create => 2u64
+    }
+    let fl: u64 = (if insensitive { 1u64 } else { 0u64 }) | (if inherit { 2u64 } else { 0u64 })
+    let raw = std.bytes.of_str(name)
+    let rep = port_wave_abi.WaveHostRep.zero()
+    let args: [u64; 5] = [wb3d_bool_u64(desktop), root, kind, fl, access.to_u64()]
+    if wb3d_comp_call(0x51u64, 0u16, args, raw.view_of(), mut rep) != port_wave_abi.WAVE_HOST_OK {
+        return wb3d_fail_le_u64(WB_ERR_NOT_SUPPORTED)
+    }
+    let err = wb_u32(rep.r1)
+    if err != 0u32 { win32_rt_base.tls_set_last_error(err) }
+    rep.r0
+}
+
+priv fn wb3d_station_names(station: u64) -> win32_win32u_d.HostStationNames needs {
+    port_guest_mem.GuestMemSys,
+    port_wave_abi.WaveHostSys,
+} {
+    let rep = port_wave_abi.WaveHostRep.zero()
+    let ei: [u8; 0] = []
+    let (rc, out) = wb3d_comp_buf(0x52u64, 0u16, [station], ei, 256u64, mut rep)
+    if rc != port_wave_abi.WAVE_HOST_OK || rep.r0 == 0u64 {
+        let err = wb_u32(rep.r1)
+        return .Err(if err != 0u32 { err } else { WB_ERR_INVALID_HANDLE })
+    }
+    match wb3d_decode_station_names(out.view_of()) {
+        .Some(names) => .Ok(move names)
+        .None => .Err(WB_ERR_INVALID_HANDLE)
+    }
+}
+
+priv fn wb3d_desktop_has_windows(desktop: u64) -> win32_win32u_d.HostDesktopHosting needs {
+    port_guest_mem.GuestMemSys,
+    port_wave_abi.WaveHostSys,
+} {
+    let query_h = if desktop == WB_DEFAULT_DESKTOP || wb_w2f_input_desktop_id() == .Some(desktop) {
+        0u64
+    } else {
+        desktop
+    }
+    let rep = port_wave_abi.WaveHostRep.zero()
+    let ei: [u8; 0] = []
+    if wb3d_comp_call(0x53u64, 0u16, [query_h], ei, mut rep) != port_wave_abi.WAVE_HOST_OK || rep.r0 == 0u64 {
+        let err = wb_u32(rep.r1)
+        return .Err(if err != 0u32 { err } else { WB_ERR_INVALID_HANDLE })
+    }
+    .Ok(rep.r1 != 0u64)
+}
+
+priv fn wb3d_dwm_prune_dead_thumbnails() -> Vec<u64> needs {
+    port_guest_mem.GuestMemSys,
+    port_wave_abi.WaveHostSys,
+} {
+    let rep = port_wave_abi.WaveHostRep.zero()
+    let ea: [u64; 0] = []
+    let ei: [u8; 0] = []
+    let (rc, out) = wb3d_comp_buf(0x30u64, 0u16, ea, ei, 256u64, mut rep)
+    if rc != port_wave_abi.WAVE_HOST_OK { return [] }
+    wb3d_rd_u64_vec(out.view_of())
+}
+
+priv fn wb3d_dwm_preflight_direct_thumbnail(thumb_id: u64) -> i32 needs {
+    port_guest_mem.GuestMemSys,
+    port_wave_abi.WaveHostSys,
+} {
+    let .Some(r) = wb3d_comp_u64(0x2Du64, [thumb_id]) else { return WB_ST_NOT_SUPPORTED }
+    wb3d_dwm_hr_to_ntstatus(r)
+}
+
+priv fn wb3d_dwm_insert_direct_thumbnail(
+    thumb_id: u64,
+    dest_hwnd: u64,
+    src_hwnd: u64,
+    desktop: bool,
+    opts: win32_win32u_d.HostThumbnailOptions,
+    lease_id: u64,
+) -> Result<u64, i32> needs { port_guest_mem.GuestMemSys, port_wave_abi.WaveHostSys } {
+    let raw = wb3d_encode_thumb_opts(opts)
+    let rep = port_wave_abi.WaveHostRep.zero()
+    let args: [u64; 5] = [thumb_id, dest_hwnd, src_hwnd, wb3d_bool_u64(desktop), lease_id]
+    if wb3d_comp_call(0x2Eu64, 0u16, args, raw.view_of(), mut rep) != port_wave_abi.WAVE_HOST_OK {
+        return .Err(WB_ST_NOT_SUPPORTED)
+    }
+    if rep.r0 != 0u64 { .Ok(rep.r1) } else { .Err(wb3d_dwm_hr_to_ntstatus(rep.r1)) }
+}
+
+priv fn wb3d_dwm_rollback_direct_thumbnail(thumb_id: u64, identity: u64) -> bool needs {
+    port_guest_mem.GuestMemSys,
+    port_wave_abi.WaveHostSys,
+} {
+    (wb3d_comp_u64(0x2Fu64, [thumb_id, identity]) ?? 0u64) != 0u64
+}
+
+priv fn wb3d_dwm_request_iconic_for_direct(
+    dest_hwnd: u64,
+    src_hwnd: u64,
+    opts: win32_win32u_d.HostThumbnailOptions,
+) needs { port_guest_mem.GuestMemSys, port_wave_abi.WaveHostSys } {
+    let raw = wb3d_encode_thumb_opts(opts)
+    let rep = port_wave_abi.WaveHostRep.zero()
+    let _ = wb3d_comp_call(0x31u64, 0u16, [dest_hwnd, src_hwnd], raw.view_of(), mut rep)
+}
+
+priv fn wb3d_dcomp_frame_start_time(frame: u64) -> Option<u64> needs {
+    port_guest_mem.GuestMemSys,
+    port_wave_abi.WaveHostSys,
+} {
+    let rep = port_wave_abi.WaveHostRep.zero()
+    let ei: [u8; 0] = []
+    if wb3d_comp_call(0x22u64, 0u16, [frame], ei, mut rep) == port_wave_abi.WAVE_HOST_OK && rep.r0 != 0u64 {
+        .Some(rep.r1)
+    } else {
+        .None
+    }
+}
+
+priv fn wb3d_flip_set_max_backchannel_queue_depth(
+    sh: std.sync.Shared<port_wave_abi.ShardPkgTable>,
+    flip_handle: u64,
+    max_depth: u32,
+) -> i32 needs { port_guest_mem.GuestMemSys, port_wave_abi.WaveHostSys } {
+    if flip_handle == 0u64 { return WB_ST_INVALID_PARAM }
+    let saved = win32_rt_base.tls_get_last_error()
+    defer win32_rt_base.tls_set_last_error(saved)
+    let st = provide { WaveWin32uEHost(sh.share()) } {
+        sh.with { tbl =>
+            match tbl.claim<Vec<win32_win32u_e.Win32uEState>>(SLOT_WIN32U_E, WB_SIB_TIMEOUT_NS) {
+                .Claimed { lease, value } => {
+                    if value.is_empty() { value.push(win32_win32u_e.Win32uEState.new()) }
+                    let r = win32_win32u_e.flip_set_max_backchannel_queue_depth(mut value[0u64], flip_handle, max_depth)
+                    tbl.release<Vec<win32_win32u_e.Win32uEState>>(SLOT_WIN32U_E, move lease, move value)
+                    r
+                }
+                .Invalid | .Reentrant | .Contended => WB_ST_INVALID_HANDLE.cast_unsigned()
+            }
+        }
+    }
+    st.cast_signed()
+}
