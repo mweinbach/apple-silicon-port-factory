@@ -1258,6 +1258,7 @@ priv struct SharedMeta {
     gpu_vendor: Option<win32_dxgi.GpuVendorOverride> = .None
     dxgi_vendor_applied: bool = false
     sysmisc_vendor_applied: bool = false
+    uga_focus_depth: u32 = 0u32
 }
 
 priv struct RunnerFastThunkCfg {
@@ -8175,6 +8176,36 @@ priv fn dispatch_crt_call_body(
         let th = spawn_guest_thread_opt_pin(h, req, true)
         return .Continue { rax: if th == 0u64 { std.u64.MAX } else { th } }
     }
+    if id == win32_crt.EXP_MEMMOVE_S {
+        let dst = args.rcx
+        let dst_sz = args.rdx
+        let src = args.r8
+        let count = args.r9
+        if count == 0u64 {
+            return .Continue { rax: 0u64 }
+        }
+        let err: i32 = if dst == 0u64 || src == 0u64 {
+            win32_crt.EINVAL
+        } else if dst_sz < count || dst > std.u64.MAX - count || src > std.u64.MAX - count {
+            win32_crt.ERANGE
+        } else {
+            port_guest_mem.GuestMemSys.move_bytes(dst, src, count)
+            return .Continue { rax: 0u64 }
+        }
+        if std.sync.Shared.with(h.inner, { ri_h => take_slot_mt(h, SLOT_CRT, ri_h.crt) }) is .Some(crt) {
+            let _ = win32_crt.crt_set_errno(mut crt, err)
+            put_slot_with(h, SLOT_CRT, move crt) { ri_h, sg_h => put_slot_staged(ri_h.crt, sg_h) }
+        } else {
+            set_reent_crt_errno(err)
+        }
+        invoke_runner_invalid_param_noinfo(h)
+        let ps = meta_get_pending(h)
+        if !(ps is .None) {
+            meta_clear_pending(h)
+            return .Stop(move ps)
+        }
+        return .Continue { rax: err.cast_unsigned().to_u64() }
+    }
     if id == win32_crt.EXP_RAND_S {
         if args.rcx == 0u64 {
             set_runner_errno(h, win32_crt.EINVAL)
@@ -8748,6 +8779,207 @@ priv fn dispatch_uga_get_message(
     }
 }
 
+priv fn dispatch_uga_create_window_ex(
+    h: RunnerHandle,
+    wide: bool,
+    rcx: u64,
+    rdx: u64,
+    r8: u64,
+    r9: u64,
+    rsp: u64,
+) -> DispatchAction needs {
+    RunnerHostServices,
+    RunnerBaseLayers,
+    win32_user_gdi_advapi.GuestWndProc,
+} {
+    let id = if wide { win32_user_gdi_advapi.EXPORT_CREATE_WINDOW_EX_W } else { win32_user_gdi_advapi.EXPORT_CREATE_WINDOW_EX_A }
+    let uga_args = make_uga_args(rcx, rdx, r8, r9, rsp)
+    let .Some(x_raw) = uga_args.try_arg_u64(4) else {
+        win32_user_gdi_advapi.set_last_error(win32_user_gdi_advapi.ERROR_INVALID_PARAMETER)
+        return .Continue { rax: 0u64 }
+    }
+    let .Some(y_raw) = uga_args.try_arg_u64(5) else {
+        win32_user_gdi_advapi.set_last_error(win32_user_gdi_advapi.ERROR_INVALID_PARAMETER)
+        return .Continue { rax: 0u64 }
+    }
+    let .Some(w_raw) = uga_args.try_arg_u64(6) else {
+        win32_user_gdi_advapi.set_last_error(win32_user_gdi_advapi.ERROR_INVALID_PARAMETER)
+        return .Continue { rax: 0u64 }
+    }
+    let .Some(h_raw) = uga_args.try_arg_u64(7) else {
+        win32_user_gdi_advapi.set_last_error(win32_user_gdi_advapi.ERROR_INVALID_PARAMETER)
+        return .Continue { rax: 0u64 }
+    }
+    let .Some(parent) = uga_args.try_arg_u64(8) else {
+        win32_user_gdi_advapi.set_last_error(win32_user_gdi_advapi.ERROR_INVALID_PARAMETER)
+        return .Continue { rax: 0u64 }
+    }
+    let .Some(menu) = uga_args.try_arg_u64(9) else {
+        win32_user_gdi_advapi.set_last_error(win32_user_gdi_advapi.ERROR_INVALID_PARAMETER)
+        return .Continue { rax: 0u64 }
+    }
+    let .Some(instance) = uga_args.try_arg_u64(10) else {
+        win32_user_gdi_advapi.set_last_error(win32_user_gdi_advapi.ERROR_INVALID_PARAMETER)
+        return .Continue { rax: 0u64 }
+    }
+    let .Some(param) = uga_args.try_arg_u64(11) else {
+        win32_user_gdi_advapi.set_last_error(win32_user_gdi_advapi.ERROR_INVALID_PARAMETER)
+        return .Continue { rax: 0u64 }
+    }
+    let raw_w = win32_user_gdi_advapi.low_u32(w_raw).cast_signed()
+    let raw_h = win32_user_gdi_advapi.low_u32(h_raw).cast_signed()
+    if wide && (meta_is_verbose(h) || meta_trace_gpu(h)) {
+        let cls_s = if rdx > 0xFFFFu64 { (try win32_rt_base.read_wstr_u16_lossy(rdx, 128u64)).ok() ?? "" } else { "#$rdx" }
+        let ttl_s = if r8 != 0u64 { (try win32_rt_base.read_wstr_u16_lossy(r8, 512u64)).ok() ?? "" } else { "" }
+        emit_stderr_line("[CreateWindowExW] class=\"$cls_s\" title=\"$ttl_s\" size=${raw_w}x${raw_h}")
+    }
+    let cw = win32_user_gdi_advapi.CreateWindowExArgs {
+        ex_style: win32_user_gdi_advapi.low_u32(rcx)
+        class_name: rdx
+        window_name: r8
+        style: win32_user_gdi_advapi.low_u32(r9)
+        x: win32_user_gdi_advapi.low_u32(x_raw).cast_signed()
+        y: win32_user_gdi_advapi.low_u32(y_raw).cast_signed()
+        width: raw_w
+        height: raw_h
+        parent
+        menu
+        instance
+        param
+    }
+    let tid = win32_user_gdi_advapi.current_tid()
+    let .Some(uga) = std.sync.Shared.with(h.inner) { ri_h => take_boxed_slot_mt(h, SLOT_UGA, ri_h.uga) } else {
+        return reentrant_busy_action(h, "user/gdi/advapi #$id")
+    }
+    let hwnd = if wide {
+        win32_user_gdi_advapi.create_window_ex_w_for_tid(mut uga[0].user32, tid, cw)
+    } else {
+        win32_user_gdi_advapi.create_window_ex_a_for_tid(mut uga[0].user32, tid, cw)
+    }
+    let (wndproc_va, cls_is_unicode): (u64, bool) = if hwnd != 0u64 {
+        match uga[0].user32.get_window(hwnd) {
+            .Some(w) => {
+                let uni = match uga[0].user32.get_class(w.class_atom) {
+                    .Some(c) => c.is_unicode
+                    .None => true
+                }
+                (w.wndproc_va, uni)
+            }
+            .None => (0u64, true)
+        }
+    } else {
+        (0u64, true)
+    }
+    put_boxed_slot_with(h, SLOT_UGA, move uga) { ri_h, sg_h => put_boxed_slot_staged(ri_h.uga, sg_h) }
+    if hwnd == 0u64 {
+        return .Continue { rax: 0u64 }
+    }
+    // Deliver `WM_NCCREATE`/`WM_CREATE` with `SLOT_UGA` released so guest
+    // `WndProc` callbacks can freely invoke `Get/SetWindowLongPtr{A,W}` and
+    // other `user32` APIs without hitting `BUSY`.
+    if wndproc_va != 0u64 {
+        let enc = win32_user_gdi_advapi.CreateMsgEncoding { call_wide: wide, class_unicode: cls_is_unicode }
+        if !win32_user_gdi_advapi.deliver_window_create_messages(hwnd, wndproc_va, cw, enc) {
+            if std.sync.Shared.with(h.inner, { ri_h => take_boxed_slot_mt(h, SLOT_UGA, ri_h.uga) }) is .Some(uga_d) {
+                let da = win32_user_gdi_advapi.Win64Args.from_regs(hwnd, 0u64, 0u64, 0u64, 0u64)
+                let _ = provide { RunnerKeyLayoutHook } {
+                    win32_user_gdi_advapi.dispatch_by_id_with_hooks(mut uga_d[0], win32_user_gdi_advapi.EXPORT_DESTROY_WINDOW, da)
+                }
+                put_boxed_slot_with(h, SLOT_UGA, move uga_d) { ri_h, sg_h => put_boxed_slot_staged(ri_h.uga, sg_h) }
+            }
+            return .Continue { rax: 0u64 }
+        }
+    }
+    let created_sz: Option<(u32, u32)> = if std.sync.Shared.with(h.inner, { ri_h => take_boxed_slot_mt(h, SLOT_UGA, ri_h.uga) }) is .Some(uga2) {
+        let sz: Option<(u32, u32)> = if uga2[0].user32.get_window(hwnd) is .Some(wr) {
+            let eff_w = if wr.width <= 0i32 || wr.width == CW_USEDEFAULT_I32 { 1280i32 } else { wr.width }
+            let eff_h = if wr.height <= 0i32 || wr.height == CW_USEDEFAULT_I32 { 720i32 } else { wr.height }
+            let st = uga_effective_window_style(uga2[0], hwnd)
+            let (cw_px, ch_px) = outer_to_client_size(st, eff_w, eff_h)
+            if cw_px > 0u32 && ch_px > 0u32 { .Some((cw_px, ch_px)) } else { .None }
+        } else {
+            .None
+        }
+        put_boxed_slot_with(h, SLOT_UGA, move uga2) { ri_h, sg_h => put_boxed_slot_staged(ri_h.uga, sg_h) }
+        sz
+    } else {
+        .None
+    }
+    let (hw_w, hw_h) = if created_sz is .Some((cw_px, ch_px)) {
+        record_headless_window_size(h, hwnd, cw_px, ch_px)
+        (cw_px.cast_signed(), ch_px.cast_signed())
+    } else {
+        (raw_w, raw_h)
+    }
+    if wide {
+        maybe_create_host_window(h, hwnd, r8, hw_w, hw_h)
+    } else {
+        maybe_create_host_window_a(h, hwnd, r8, hw_w, hw_h)
+    }
+    .Continue { rax: hwnd }
+}
+
+priv fn dispatch_uga_set_focus(
+    h: RunnerHandle,
+    new_hwnd: u64,
+) -> DispatchAction needs {
+    RunnerHostServices,
+    RunnerBaseLayers,
+    win32_user_gdi_advapi.GuestWndProc,
+} {
+    let id = win32_user_gdi_advapi.BOOT_EXPORT_BASE + 18u32
+    let .Some(uga) = std.sync.Shared.with(h.inner) { ri_h => take_boxed_slot_mt(h, SLOT_UGA, ri_h.uga) } else {
+        return reentrant_busy_action(h, "user/gdi/advapi #$id")
+    }
+    let prev = uga[0].ext.focus_hwnd
+    if prev == new_hwnd {
+        put_boxed_slot_with(h, SLOT_UGA, move uga) { ri_h, sg_h => put_boxed_slot_staged(ri_h.uga, sg_h) }
+        return .Continue { rax: prev }
+    }
+    uga[0].ext.focus_hwnd = new_hwnd
+    let prev_vp = if prev != 0u64 && uga[0].user32.is_live_window(prev) {
+        win32_user_gdi_advapi.effective_wndproc(uga[0], prev)
+    } else {
+        0u64
+    }
+    put_boxed_slot_with(h, SLOT_UGA, move uga) { ri_h, sg_h => put_boxed_slot_staged(ri_h.uga, sg_h) }
+    let entered = with_meta(h) { mut m =>
+        if m.uga_focus_depth < 16u32 {
+            m.uga_focus_depth += 1u32
+            true
+        } else {
+            false
+        }
+    }
+    if entered {
+        defer {
+            with_meta(h) { mut m =>
+                if m.uga_focus_depth > 0u32 { m.uga_focus_depth -= 1u32 }
+            }
+        }
+        if prev_vp != 0u64 {
+            let _ = win32_user_gdi_advapi.GuestWndProc.call(prev_vp, prev, win32_user_gdi_advapi.WM_KILLFOCUS, new_hwnd, 0u64)
+        }
+        if new_hwnd != 0u64 {
+            let new_vp: u64 = if std.sync.Shared.with(h.inner, { ri_h => take_boxed_slot_mt(h, SLOT_UGA, ri_h.uga) }) is .Some(uga2) {
+                let vp = if uga2[0].user32.is_live_window(new_hwnd) {
+                    win32_user_gdi_advapi.effective_wndproc(uga2[0], new_hwnd)
+                } else {
+                    0u64
+                }
+                put_boxed_slot_with(h, SLOT_UGA, move uga2) { ri_h, sg_h => put_boxed_slot_staged(ri_h.uga, sg_h) }
+                vp
+            } else {
+                0u64
+            }
+            if new_vp != 0u64 {
+                let _ = win32_user_gdi_advapi.GuestWndProc.call(new_vp, new_hwnd, win32_user_gdi_advapi.WM_SETFOCUS, prev, 0u64)
+            }
+        }
+    }
+    .Continue { rax: prev }
+}
+
 priv fn dispatch_uga_call(
     h: RunnerHandle,
     id: u32,
@@ -8841,6 +9073,14 @@ priv fn dispatch_uga_call(
             if !slot.is_empty() { win32_user_gdi_advapi.effective_wndproc(slot[0], rcx) } else { 0u64 }
         }
         return .Continue { rax: if vp != 0u64 { win32_user_gdi_advapi.GuestWndProc.call(vp, rcx, win32_user_gdi_advapi.low_u32(rdx), r8, r9) } else { 0u64 } }
+    }
+    if id == win32_user_gdi_advapi.EXPORT_CREATE_WINDOW_EX_W || id == win32_user_gdi_advapi.EXPORT_CREATE_WINDOW_EX_A {
+        return dispatch_uga_create_window_ex(
+            h, id == win32_user_gdi_advapi.EXPORT_CREATE_WINDOW_EX_W, rcx, rdx, r8, r9, rsp,
+        )
+    }
+    if id == win32_user_gdi_advapi.BOOT_EXPORT_BASE + 18u32 {
+        return dispatch_uga_set_focus(h, rcx)
     }
     if id == win32_user_gdi_advapi.EXPORT_ENUM_DISPLAY_MONITORS {
         return dispatch_enum_display_monitors(h, rcx, rdx, r8, r9)

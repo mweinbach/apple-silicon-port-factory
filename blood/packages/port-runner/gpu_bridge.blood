@@ -58,6 +58,30 @@ priv fn resolve_d3d12_cmdlist_id(
     }
 }
 
+priv fn resolve_d3d12_resource_dxgi_format_st(
+    st: win32_d3d12_com.D3d12ComState,
+    va: u64,
+) -> u32 needs { port_guest_mem.GuestMemSys } {
+    if va == 0u64 { return 0u32 }
+    let .Some(rid) = st.resource_id(va) else { return 0u32 }
+    let .Some(be) = st.backend.get_view(0) else { return 0u32 }
+    match (try be.dev.get_resource(rid)) {
+        .Ok(r) => r.desc().format
+        .Err(_) => 0u32
+    }
+}
+
+priv fn resolve_d3d12_resource_dxgi_format(
+    ext: ExtHandle,
+    va: u64,
+) -> u32 needs { port_guest_mem.GuestMemSys } {
+    if va == 0u64 { return 0u32 }
+    let .Some(st) = try_take_ready_d3d12_com(ext) else { return 0u32 }
+    let fmt = resolve_d3d12_resource_dxgi_format_st(st, va)
+    put_ext_lazy_with(ext, move st) { ex_h, sg_h => put_lazy_staged(ex_h.d3d12, sg_h) }
+    fmt
+}
+
 priv fn resolve_d3d12_mtl_tex_st(
     st: win32_d3d12_com.D3d12ComState,
     va: u64,
@@ -129,6 +153,76 @@ priv fn insert_upscaler_handle(ext: ExtHandle, sc: d3d12_extras.MetalFxScaler) -
     }
 }
 
+priv fn build_spatial_scaler_desc(
+    d: win32_gpu_vendor.UpscalerCreateDesc,
+    color_fmt: u32,
+    out_fmt: u32,
+) -> d3d12_extras.MetalFxScalerDesc {
+    let is_linear_fmt = d.color_format == 2u32 || d.color_format == 9u32
+        || d.color_format == 10u32 || d.color_format == 26u32
+    let cm: d3d12_resources.ColorProcessingMode = if (d.flags & win32_gpu_vendor.UPSCALER_FLAG_HDR) != 0u32 {
+        .Hdr
+    } else if is_linear_fmt {
+        .Linear
+    } else {
+        .Perceptual
+    }
+    .Spatial(d3d12_resources.SpatialScalerDesc {
+        input_width: d.input_width
+        input_height: d.input_height
+        output_width: d.output_width
+        output_height: d.output_height
+        color_format: color_fmt
+        output_format: out_fmt
+        color_mode: cm
+    })
+}
+
+priv fn build_temporal_scaler_desc(
+    d: win32_gpu_vendor.UpscalerCreateDesc,
+    color_fmt: u32,
+    depth_fmt: u32,
+    motion_fmt: u32,
+    out_fmt: u32,
+) -> d3d12_extras.TemporalScalerDesc {
+    let dyn_res = (d.flags & win32_gpu_vendor.UPSCALER_FLAG_DYNAMIC_RES) != 0u32
+    let max_s: f32 = 1.0f32
+    if dyn_res && d.output_width > 0u32 && d.output_height > 0u32 {
+        let mw = if d.min_input_width > 0u32 && d.min_input_width <= d.input_width {
+            d.min_input_width
+        } else {
+            d.input_width
+        }
+        let mh = if d.min_input_height > 0u32 && d.min_input_height <= d.input_height {
+            d.min_input_height
+        } else {
+            d.input_height
+        }
+        let sx = if mw > 0u32 { d.output_width.to_f32() / mw.to_f32() } else { 1.0f32 }
+        let sy = if mh > 0u32 { d.output_height.to_f32() / mh.to_f32() } else { 1.0f32 }
+        let hi = if sx > sy { sx } else { sy }
+        if std.f32.is_finite(hi) && hi > 1.0f32 {
+            max_s = hi
+        }
+    }
+    d3d12_extras.TemporalScalerDesc {
+        input_width: d.input_width
+        input_height: d.input_height
+        output_width: d.output_width
+        output_height: d.output_height
+        color_format: color_fmt
+        depth_format: depth_fmt
+        motion_format: motion_fmt
+        output_format: out_fmt
+        min_scale: 1.0f32
+        max_scale: max_s
+        auto_exposure: (d.flags & win32_gpu_vendor.UPSCALER_FLAG_AUTO_EXPOSURE) != 0u32
+        dynamic_resolution: dyn_res
+        output_resolution_motion_vectors: (d.flags & win32_gpu_vendor.UPSCALER_FLAG_OUTPUT_RES_MV) != 0u32
+        jittered_motion_vectors: (d.flags & win32_gpu_vendor.UPSCALER_FLAG_JITTERED_MV) != 0u32
+    }
+}
+
 priv fn create_upscaler_with_desc(
     h: RunnerHandle,
     ext: ExtHandle,
@@ -151,62 +245,19 @@ priv fn create_upscaler_with_desc(
     let depth_fmt = dxgi_to_mtl_format(d.depth_format, true)
     let motion_fmt = dxgi_to_mtl_format(d.motion_format, false)
     let out_fmt = dxgi_to_mtl_format(d.output_format, false)
+    let allow_spatial_fallback = mode is .Temporal
     let desc_opt: Option<d3d12_extras.MetalFxScalerDesc> = match mode {
-        .Spatial => {
-            let is_linear_fmt = d.color_format == 2u32 || d.color_format == 10u32 || d.color_format == 26u32
-            let cm: d3d12_resources.ColorProcessingMode = if (d.flags & win32_gpu_vendor.UPSCALER_FLAG_HDR) != 0u32 {
-                .Hdr
-            } else if is_linear_fmt {
-                .Linear
-            } else {
-                .Perceptual
-            }
-            .Some(.Spatial(d3d12_resources.SpatialScalerDesc {
-                input_width: d.input_width
-                input_height: d.input_height
-                output_width: d.output_width
-                output_height: d.output_height
-                color_format: color_fmt
-                output_format: out_fmt
-                color_mode: cm
-            }))
-        }
+        .Spatial => .Some(build_spatial_scaler_desc(d, color_fmt, out_fmt))
         .Temporal => if policy == UPSCALER_MODE_SPATIAL {
-            .None
+            .Some(build_spatial_scaler_desc(d, color_fmt, out_fmt))
         } else {
-            .Some(.Temporal(d3d12_extras.TemporalScalerDesc {
-                input_width: d.input_width
-                input_height: d.input_height
-                output_width: d.output_width
-                output_height: d.output_height
-                color_format: color_fmt
-                depth_format: depth_fmt
-                motion_format: motion_fmt
-                output_format: out_fmt
-                auto_exposure: (d.flags & win32_gpu_vendor.UPSCALER_FLAG_AUTO_EXPOSURE) != 0u32
-                dynamic_resolution: (d.flags & win32_gpu_vendor.UPSCALER_FLAG_DYNAMIC_RES) != 0u32
-                output_resolution_motion_vectors: (d.flags & win32_gpu_vendor.UPSCALER_FLAG_OUTPUT_RES_MV) != 0u32
-                jittered_motion_vectors: (d.flags & win32_gpu_vendor.UPSCALER_FLAG_JITTERED_MV) != 0u32
-            }))
+            .Some(.Temporal(build_temporal_scaler_desc(d, color_fmt, depth_fmt, motion_fmt, out_fmt)))
         }
         .TemporalDenoised => if policy == UPSCALER_MODE_SPATIAL {
             .None
         } else {
             .Some(.TemporalDenoised(d3d12_extras.TemporalDenoisedScalerDesc {
-                base: d3d12_extras.TemporalScalerDesc {
-                    input_width: d.input_width
-                    input_height: d.input_height
-                    output_width: d.output_width
-                    output_height: d.output_height
-                    color_format: color_fmt
-                    depth_format: depth_fmt
-                    motion_format: motion_fmt
-                    output_format: out_fmt
-                    auto_exposure: (d.flags & win32_gpu_vendor.UPSCALER_FLAG_AUTO_EXPOSURE) != 0u32
-                    dynamic_resolution: (d.flags & win32_gpu_vendor.UPSCALER_FLAG_DYNAMIC_RES) != 0u32
-                    output_resolution_motion_vectors: (d.flags & win32_gpu_vendor.UPSCALER_FLAG_OUTPUT_RES_MV) != 0u32
-                    jittered_motion_vectors: (d.flags & win32_gpu_vendor.UPSCALER_FLAG_JITTERED_MV) != 0u32
-                }
+                base: build_temporal_scaler_desc(d, color_fmt, depth_fmt, motion_fmt, out_fmt)
                 diffuse_albedo_format: port_metal4.PIXEL_FORMAT_RGBA16_FLOAT
                 specular_albedo_format: port_metal4.PIXEL_FORMAT_RGBA16_FLOAT
                 normal_format: port_metal4.PIXEL_FORMAT_RGBA16_FLOAT
@@ -217,8 +268,16 @@ priv fn create_upscaler_with_desc(
     }
     let created: Result<d3d12_extras.MetalFxScaler, i32> = match move desc_opt {
         .Some(md) => match win32_d3d12_com.with_backend_mut(mut st.backend, { mut be =>
+            let tried_temporal = md is .Temporal(_)
             match (try d3d12_extras.create_metalfx_scaler(mut be.dev, compiler, md)) {
                 .Ok(sc) => Result.Ok(sc)
+                .Err(_) if allow_spatial_fallback && tried_temporal => {
+                    let sdesc = build_spatial_scaler_desc(d, color_fmt, out_fmt)
+                    match (try d3d12_extras.create_metalfx_scaler(mut be.dev, compiler, sdesc)) {
+                        .Ok(sc) => Result.Ok(sc)
+                        .Err(_) => Result.Err(win32_abi_core.E_FAIL)
+                    }
+                }
                 .Err(_) => Result.Err(win32_abi_core.E_FAIL)
             }
         }) {
@@ -278,7 +337,8 @@ priv fn evaluate_upscaler_handle(
                 resolve_d3d12_mtl_tex_st(st, desc.output_va),
             )
             enc.exposure_tex = resolve_d3d12_mtl_tex_st(st, desc.exposure_va)
-            enc.reactive_mask_tex = resolve_d3d12_mtl_tex_st(st, desc.reactive_va)
+            // Scalers are constructed with `reactive_mask_format = 0` (`reactiveMaskTextureEnabled = NO`).
+            enc.reactive_mask_tex = port_metal4.Texture.null()
             enc.content_width = desc.render_width
             enc.content_height = desc.render_height
             enc.pre_exposure = std.f32.from_bits(desc.pre_exposure_bits)
@@ -306,7 +366,8 @@ priv fn evaluate_upscaler_handle(
                 resolve_d3d12_mtl_tex_st(st, desc.output_va),
             )
             enc.exposure_tex = resolve_d3d12_mtl_tex_st(st, desc.exposure_va)
-            enc.reactive_mask_tex = resolve_d3d12_mtl_tex_st(st, desc.reactive_va)
+            // Scalers are constructed with `reactive_mask_format = 0` (`reactiveMaskTextureEnabled = NO`).
+            enc.reactive_mask_tex = port_metal4.Texture.null()
             enc.pre_exposure = std.f32.from_bits(desc.pre_exposure_bits)
             enc.jitter_offset_x = std.f32.from_bits(desc.jitter_x_bits)
             enc.jitter_offset_y = std.f32.from_bits(desc.jitter_y_bits)
@@ -383,6 +444,10 @@ priv layer RunnerUpscalerBackendHook(
 
     fn generate_reactive_mask(_desc: win32_gpu_vendor.UpscalerReactiveMaskDesc) -> i32 {
         win32_abi_core.E_NOTIMPL
+    }
+
+    fn resource_dxgi_format(resource_va: u64) -> u32 {
+        resolve_d3d12_resource_dxgi_format(ext, resource_va)
     }
 }
 

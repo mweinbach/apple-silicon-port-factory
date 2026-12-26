@@ -537,3 +537,98 @@ test "async_proc native helper spawns polls kills detaches and reaps cleanly" {
         assert depth_err.0 == WIN32_ERR_FILE_NOT_FOUND
     }
 }
+
+priv fn call_cli_proc_subop(subop: u64, pid_arg: u64) -> (i32, port_wave_abi.WaveHostRep) needs {
+    port_wave_abi.WaveHostSys,
+    port_guest_mem.GuestMemSys,
+} {
+    let req = port_wave_abi.WaveHostReq.for_op(port_wave_abi.WAVE_OP_PROCESS_CREATE)
+    req.subop = subop
+    req.a0 = pid_arg
+    let rep = port_wave_abi.WaveHostRep.zero()
+    let empty: [u8; 0] = []
+    let out_buf: [u8; 0] = []
+    let rc = port_wave_abi.proc_spawn_call_bufs(mut req, mut rep, empty, mut out_buf)
+    (rc, rep)
+}
+
+test "async_proc subops 0x14 and 0x15 suspend and resume tracked child only" {
+    provide { CliSyms, CliProcFfi, port_wave_abi.WaveHostSys, port_guest_mem.GuestMemSys, std.sys.Clock.Live } {
+        defer CliProcFfi.reap_detached()
+        port_runner.wave_host_set_process_spawner_cfn(.Some(CliSyms.spawn_process()), 0u64)
+        defer port_runner.wave_host_set_process_spawner_cfn(.None, 0u64)
+
+        // Invalid and untracked PIDs return honest -38 (WAVE_HOST_UNAVAILABLE).
+        assert CliProcFfi.suspend_child(0i32) == -38i32
+        assert CliProcFfi.suspend_child(-1i32) == -38i32
+        assert CliProcFfi.resume_child(1i32) == -38i32
+        assert call_cli_proc_subop(PROC_SUBOP_SUSPEND_CHILD, 0u64).0 == port_wave_abi.WAVE_HOST_UNAVAILABLE
+        assert call_cli_proc_subop(PROC_SUBOP_SUSPEND_CHILD, 1u64).0 == port_wave_abi.WAVE_HOST_UNAVAILABLE
+        assert call_cli_proc_subop(PROC_SUBOP_RESUME_CHILD, 0xFFFF_FFFF_FFFF_FFFFu64).0 == port_wave_abi.WAVE_HOST_UNAVAILABLE
+        assert call_cli_proc_subop(PROC_SUBOP_SUSPEND_CHILD, 0x7FFF_FFFFu64).0 == port_wave_abi.WAVE_HOST_UNAVAILABLE
+
+        // Spawn /bin/sleep 30, verify 64-bit truncation bypass is rejected, then SIGSTOP/SIGCONT/SIGKILL.
+        let exe_s = "/bin/sleep"
+        let argv_s = pack_strv([exe_s.clone(), "30"])
+        let envp_s = pack_strv(["PATH=/usr/bin:/bin"])
+        let eb_s = std.bytes.of_str(exe_s)
+        let empty_cwd: [u8; 0] = []
+        let pid_s: i32 = 0i32
+        assert CliProcFfi.spawn_argv(
+            eb_s.view_of(), eb_s.len().to_u32(),
+            argv_s.view_of(), argv_s.len().to_u32(),
+            envp_s.view_of(), envp_s.len().to_u32(),
+            empty_cwd, 0u32,
+            -1i32, -1i32, -1i32,
+            mut pid_s,
+        ) == 0i32
+        assert pid_s > 0i32
+        defer { let _ = CliProcFfi.kill_child(pid_s) }
+        let pid_u = pid_s.cast_unsigned().to_u64()
+        assert call_cli_proc_subop(PROC_SUBOP_SUSPEND_CHILD, 0x1_0000_0000u64 | pid_u).0 == port_wave_abi.WAVE_HOST_UNAVAILABLE
+        let r_susp = call_cli_proc_subop(PROC_SUBOP_SUSPEND_CHILD, pid_u)
+        assert r_susp.0 == port_wave_abi.WAVE_HOST_OK && r_susp.1.r0 == 0u64
+        // Wait briefly so XNU marks the child CLD_STOPPED before resuming (and verify re-suspend also succeeds).
+        let wf_s = std.sync.WaitFlag.new()
+        let _ = wf_s.wait_timeout(20_000_000u64)
+        wf_s.close()
+        let status_s: i32 = 0i32
+        assert CliProcFfi.poll_child(pid_s, mut status_s) == 0i32
+        assert call_cli_proc_subop(PROC_SUBOP_SUSPEND_CHILD, pid_u).0 == port_wave_abi.WAVE_HOST_OK
+        let r_res = call_cli_proc_subop(PROC_SUBOP_RESUME_CHILD, pid_u)
+        assert r_res.0 == port_wave_abi.WAVE_HOST_OK && r_res.1.r0 == 0u64
+        assert CliProcFfi.poll_child(pid_s, mut status_s) == 0i32
+        assert CliProcFfi.kill_child(pid_s) == 0i32
+        assert call_cli_proc_subop(PROC_SUBOP_SUSPEND_CHILD, pid_u).0 == port_wave_abi.WAVE_HOST_UNAVAILABLE
+        assert call_cli_proc_subop(PROC_SUBOP_RESUME_CHILD, pid_u).0 == port_wave_abi.WAVE_HOST_UNAVAILABLE
+
+        // Exited-but-unreaped child: suspend rejects with -38 without swallowing its exit status.
+        let exe_t = "/usr/bin/true"
+        let argv_t = pack_strv([exe_t.clone()])
+        let eb_t = std.bytes.of_str(exe_t)
+        let pid_t: i32 = 0i32
+        assert CliProcFfi.spawn_argv(
+            eb_t.view_of(), eb_t.len().to_u32(),
+            argv_t.view_of(), argv_t.len().to_u32(),
+            envp_s.view_of(), envp_s.len().to_u32(),
+            empty_cwd, 0u32,
+            -1i32, -1i32, -1i32,
+            mut pid_t,
+        ) == 0i32
+        let dl = std.sys.Clock.now() + 5_000_000_000u64
+        let saw_exited = false
+        while std.sys.Clock.now() < dl {
+            if CliProcFfi.suspend_child(pid_t) == -38i32 {
+                saw_exited = true
+                break
+            }
+            let _ = CliProcFfi.resume_child(pid_t)
+            let wf = std.sync.WaitFlag.new()
+            let _ = wf.wait_timeout(2_000_000u64)
+            wf.close()
+        }
+        assert saw_exited
+        let status_t: i32 = -1i32
+        assert CliProcFfi.poll_child(pid_t, mut status_t) == 1i32 && status_t == 0i32
+    }
+}

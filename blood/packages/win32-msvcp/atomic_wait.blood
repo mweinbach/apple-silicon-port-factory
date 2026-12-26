@@ -247,6 +247,19 @@ pub fn atomic_notify_all_direct(
     bump_direct_notify(mut state, storage, true)
 }
 
+/// Prepare a `__std_execution_wait_on_uchar` wait so the host can sleep without
+/// holding `MsvcpState`.
+pub fn execution_wait_on_uchar_begin(
+    mut state: MsvcpState,
+    addr: u64,
+    val: u8,
+) -> AtomicWaitBegin needs { port_guest_mem.GuestMemSys } {
+    if state.destroyed || addr == 0 {
+        return .Done(0)
+    }
+    prepare_direct_wait(mut state, addr, val.to_u64(), 1, win32_abi_core.INFINITE)
+}
+
 /// `__std_execution_wait_on_uchar(addr, val)`.
 pub fn execution_wait_on_uchar(
     mut state: MsvcpState,
@@ -269,6 +282,76 @@ pub fn execution_wake_by_address_all(
 // Indirect atomic wait / notify
 // ---------------------------------------------------------------------------
 
+/// Validate arguments and register/snapshot the waiter slot for
+/// `__std_atomic_wait_indirect` so the host can release `MsvcpState` across
+/// the guest `are_equal` predicate and wait loop.
+pub fn atomic_wait_indirect_begin(
+    mut state: MsvcpState,
+    storage: u64,
+    comparand: u64,
+    are_equal_fn: u64,
+) -> Option<(u64, u64)> needs { port_guest_mem.GuestMemSys } {
+    if state.destroyed || storage == 0 || comparand == 0 || are_equal_fn == 0 {
+        win32_rt_base.tls_set_last_error(win32_abi_core.ERROR_INVALID_PARAMETER)
+        return .None
+    }
+    let .Some(entry) = ensure_indirect_waiter(mut state, storage) else {
+        win32_rt_base.tls_set_last_error(win32_abi_core.ERROR_NOT_ENOUGH_MEMORY)
+        return .None
+    }
+    let snap_gen = (try port_guest_mem.atomic_load_u64(entry.slot_va, .Acquire)).ok() ?? 0
+    .Some((entry.slot_va, snap_gen))
+}
+
+/// Poll whether an indirect atomic wait slot has been notified since `snap_gen`,
+/// without holding `MsvcpState`.
+pub fn atomic_wait_indirect_poll(
+    slot_va: u64,
+    snap_gen: u64,
+) -> bool needs { port_guest_mem.GuestMemSys } {
+    let cur_gen = (try port_guest_mem.atomic_load_u64(slot_va, .Acquire)).ok() ?? snap_gen
+    cur_gen != snap_gen
+}
+
+/// Invoke `MsvcpCallbackRunner.atomic_are_equal` and check post-callback
+/// notification generation without holding `MsvcpState`.
+/// Returns `.None` when the caller should sleep on `(slot_va, snap_gen)`, or
+/// `.Some(outcome)` when the call completed or errored.
+pub fn atomic_wait_indirect_check(
+    storage: u64,
+    comparand: u64,
+    size: u64,
+    param: u64,
+    are_equal_fn: u64,
+    slot_va: u64,
+    snap_gen: u64,
+    timeout_ms: u32,
+) -> Option<MsvcpOutcome> needs { port_guest_mem.GuestMemSys, MsvcpCallbackRunner } {
+    let eq0 = match (try MsvcpCallbackRunner.atomic_are_equal(are_equal_fn, storage, comparand, size, param)) {
+        .Ok(v) => v
+        .Err(.Unavailable) => {
+            win32_rt_base.tls_set_last_error(win32_abi_core.ERROR_CALL_NOT_IMPLEMENTED)
+            return .Some(.Unsupported { symbol: "__std_atomic_wait_indirect" })
+        }
+        .Err(.NullTarget) => {
+            win32_rt_base.tls_set_last_error(win32_abi_core.ERROR_INVALID_PARAMETER)
+            return .Some(.Return(0))
+        }
+        .Err(.Fault { .. }) => {
+            win32_rt_base.tls_set_last_error(win32_abi_core.ERROR_NOACCESS)
+            return .Some(.Return(0))
+        }
+    }
+    if !eq0 || atomic_wait_indirect_poll(slot_va, snap_gen) {
+        return .Some(.Return(1))
+    }
+    if timeout_ms == 0 {
+        win32_rt_base.tls_set_last_error(win32_abi_core.ERROR_TIMEOUT)
+        return .Some(.Return(0))
+    }
+    .None
+}
+
 /// `__std_atomic_wait_indirect(storage, comparand, size, param, are_equal, timeout_ms)`.
 /// Invokes `MsvcpCallbackRunner.atomic_are_equal`; returns `MsvcpOutcome.Unsupported`
 /// (with `ERROR_CALL_NOT_IMPLEMENTED`) when no callback runner is wired.
@@ -281,41 +364,11 @@ pub fn atomic_wait_indirect(
     are_equal_fn: u64,
     timeout_ms: u32,
 ) -> MsvcpOutcome needs { port_guest_mem.GuestMemSys, MsvcpCallbackRunner } {
-    if state.destroyed || storage == 0 || comparand == 0 || are_equal_fn == 0 {
-        win32_rt_base.tls_set_last_error(win32_abi_core.ERROR_INVALID_PARAMETER)
+    let .Some((slot_va, snap_gen)) = atomic_wait_indirect_begin(mut state, storage, comparand, are_equal_fn) else {
         return .Return(0)
     }
-    let .Some(entry) = ensure_indirect_waiter(mut state, storage) else {
-        win32_rt_base.tls_set_last_error(win32_abi_core.ERROR_NOT_ENOUGH_MEMORY)
-        return .Return(0)
-    }
-    let slot_va = entry.slot_va
-    let snap_gen = (try port_guest_mem.atomic_load_u64(slot_va, .Acquire)).ok() ?? 0
-    let eq0 = match (try MsvcpCallbackRunner.atomic_are_equal(are_equal_fn, storage, comparand, size, param)) {
-        .Ok(v) => v
-        .Err(.Unavailable) => {
-            win32_rt_base.tls_set_last_error(win32_abi_core.ERROR_CALL_NOT_IMPLEMENTED)
-            return .Unsupported { symbol: "__std_atomic_wait_indirect" }
-        }
-        .Err(.NullTarget) => {
-            win32_rt_base.tls_set_last_error(win32_abi_core.ERROR_INVALID_PARAMETER)
-            return .Return(0)
-        }
-        .Err(.Fault { .. }) => {
-            win32_rt_base.tls_set_last_error(win32_abi_core.ERROR_NOACCESS)
-            return .Return(0)
-        }
-    }
-    if !eq0 {
-        return .Return(1)
-    }
-    let post_gen = (try port_guest_mem.atomic_load_u64(slot_va, .Acquire)).ok() ?? snap_gen
-    if post_gen != snap_gen {
-        return .Return(1)
-    }
-    if timeout_ms == 0 {
-        win32_rt_base.tls_set_last_error(win32_abi_core.ERROR_TIMEOUT)
-        return .Return(0)
+    if atomic_wait_indirect_check(storage, comparand, size, param, are_equal_fn, slot_va, snap_gen, timeout_ms) is .Some(done) {
+        return done
     }
     let (has_dl, dl, freq) = make_deadline_ms(timeout_ms)
     let spin: u32 = 0
@@ -323,8 +376,7 @@ pub fn atomic_wait_indirect(
     defer close_wait_flag(mut flag_opt)
     while wait_backoff(has_dl, dl, freq, spin, mut flag_opt) {
         spin = if spin < SPIN_ITERS_BEFORE_SLEEP { spin + 1 } else { spin }
-        let cur_gen = (try port_guest_mem.atomic_load_u64(slot_va, .Acquire)).ok() ?? snap_gen
-        if cur_gen != snap_gen {
+        if atomic_wait_indirect_poll(slot_va, snap_gen) {
             return .Return(1)
         }
     }

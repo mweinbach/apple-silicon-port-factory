@@ -48,7 +48,9 @@ static pthread_mutex_t g_proc_mu = PTHREAD_MUTEX_INITIALIZER;
 static pthread_cond_t g_reaper_cv = PTHREAD_COND_INITIALIZER;
 static pid_t *g_tracked = NULL;
 static size_t g_tracked_len = 0;
+#if ASPF_CLI_MACOS
 static size_t g_tracked_cap = 0;
+#endif
 static aspf_detached_t *g_detached = NULL;
 static size_t g_detached_len = 0;
 static size_t g_detached_cap = 0;
@@ -57,12 +59,14 @@ static int g_reaper_running = 0;
 static int g_reaper_joinable = 0;
 static int g_reaper_stop = 0;
 
+#if ASPF_CLI_MACOS
 static uint32_t rd_u32_le(const uint8_t *p) {
     return (uint32_t)p[0]
         | ((uint32_t)p[1] << 8)
         | ((uint32_t)p[2] << 16)
         | ((uint32_t)p[3] << 24);
 }
+#endif
 
 static char *dup_cstr_checked(const uint8_t *src, uint32_t len, int *err_out) {
     if (len > 0 && src == NULL) {
@@ -89,6 +93,7 @@ static char *dup_cstr_checked(const uint8_t *src, uint32_t len, int *err_out) {
     return out;
 }
 
+#if ASPF_CLI_MACOS
 static void free_strv(char **vec) {
     if (vec == NULL) {
         return;
@@ -171,6 +176,7 @@ static int tracked_add_locked(pid_t pid) {
     g_tracked[g_tracked_len++] = pid;
     return 0;
 }
+#endif
 
 static int tracked_contains_locked(pid_t pid) {
     for (size_t i = 0; i < g_tracked_len; i++) {
@@ -564,6 +570,61 @@ int32_t aspf_cli_poll_child(int32_t pid_in, int32_t *out_status) {
         return 1;
     }
     return 2;
+}
+
+static int32_t signal_tracked_child(int32_t pid_in, int sig) {
+#if ASPF_CLI_MACOS
+    if (pid_in <= 0) {
+        return -38;
+    }
+    pid_t pid = (pid_t)pid_in;
+    pthread_mutex_lock(&g_proc_mu);
+    sweep_detached_locked();
+    if (!tracked_contains_locked(pid)) {
+        pthread_mutex_unlock(&g_proc_mu);
+        return -38;
+    }
+    // Check whether the child already exited without reaping it (preserving
+    // its exit status for `aspf_cli_poll_child`), while keeping `g_proc_mu`
+    // held across `kill` so the PID cannot be reaped and reused in between.
+    // On macOS/XNU, `waitid(..., WEXITED | WNOHANG | WNOWAIT)` can still
+    // report a stopped child with `si_code == CLD_STOPPED`, so only treat
+    // terminal `CLD_{EXITED,KILLED,DUMPED}` states as exited.
+    siginfo_t si;
+    memset(&si, 0, sizeof(si));
+    int wr;
+    do {
+        wr = waitid(P_PID, (id_t)pid, &si, WEXITED | WNOHANG | WNOWAIT);
+    } while (wr < 0 && errno == EINTR);
+    int child_exited = (wr == 0 && si.si_pid == pid &&
+                        (si.si_code == CLD_EXITED ||
+                         si.si_code == CLD_KILLED ||
+                         si.si_code == CLD_DUMPED)) ||
+                       (wr < 0 && errno == ECHILD);
+    if (child_exited) {
+        pthread_mutex_unlock(&g_proc_mu);
+        return -38;
+    }
+    int32_t rc = 0;
+    if (kill(pid, sig) != 0) {
+        int e = errno;
+        rc = (e == ESRCH || e == EINVAL || e == ENOSYS) ? -38 : (int32_t)e;
+    }
+    pthread_mutex_unlock(&g_proc_mu);
+    return rc;
+#else
+    (void)pid_in;
+    (void)sig;
+    return -38;
+#endif
+}
+
+int32_t aspf_cli_suspend_child(int32_t pid_in) {
+    return signal_tracked_child(pid_in, SIGSTOP);
+}
+
+int32_t aspf_cli_resume_child(int32_t pid_in) {
+    return signal_tracked_child(pid_in, SIGCONT);
 }
 
 int32_t aspf_cli_kill_child(int32_t pid_in) {

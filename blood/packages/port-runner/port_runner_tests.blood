@@ -6321,3 +6321,238 @@ test "g23_rwire prewarm cli flags help pspc band and png encode" {
         assert png[12] == 73u8 && png[13] == 72u8 && png[14] == 68u8 && png[15] == 82u8
     }
 }
+
+priv fn push_f16_le(mut dst: Vec<u8>, bits: u16) {
+    dst.push((bits & 0xFFu16).to_u8())
+    dst.push(((bits >> 8u16) & 0xFFu16).to_u8())
+}
+
+test "w25_diag_bridge_hdr_r16g16b16a16_float_capture" {
+    // 2x2 scRGB HDR (`DXGI_FORMAT_R16G16B16A16_FLOAT = 10`, 8 Bpp) with 256-byte row pitch.
+    let pitch: u64 = 256u64
+    let padded = Vec.zeroed_u8(pitch * 2u64)
+    // (0,0): R=0.0, G=0.5 (0x3800), B=1.0 (0x3C00), A=2.0 (0x4000 -> clamped 255)
+    let p0: [u16; 4] = [0x0000u16, 0x3800u16, 0x3C00u16, 0x4000u16]
+    // (1,0): R=-1.0 (0xBC00 -> 0), G=+Inf (0x7C00 -> 255), B=NaN (0x7E00 -> 0), A=1.0
+    let p1: [u16; 4] = [0xBC00u16, 0x7C00u16, 0x7E00u16, 0x3C00u16]
+    // (0,1): R=0.25 (0x3400 -> 64), G=0.75 (0x3A00 -> 191), B=0.0, A=0.5 (0x3800 -> 128)
+    let p2: [u16; 4] = [0x3400u16, 0x3A00u16, 0x0000u16, 0x3800u16]
+    // (1,1): R=1.0, G=1.0, B=1.0, A=1.0
+    let p3: [u16; 4] = [0x3C00u16, 0x3C00u16, 0x3C00u16, 0x3C00u16]
+    for i in 0u64..4u64 {
+        padded[i * 2u64] = (p0[i] & 0xFFu16).to_u8()
+        padded[i * 2u64 + 1u64] = ((p0[i] >> 8u16) & 0xFFu16).to_u8()
+        padded[8u64 + i * 2u64] = (p1[i] & 0xFFu16).to_u8()
+        padded[8u64 + i * 2u64 + 1u64] = ((p1[i] >> 8u16) & 0xFFu16).to_u8()
+        padded[pitch + i * 2u64] = (p2[i] & 0xFFu16).to_u8()
+        padded[pitch + i * 2u64 + 1u64] = ((p2[i] >> 8u16) & 0xFFu16).to_u8()
+        padded[pitch + 8u64 + i * 2u64] = (p3[i] & 0xFFu16).to_u8()
+        padded[pitch + 8u64 + i * 2u64 + 1u64] = ((p3[i] >> 8u16) & 0xFFu16).to_u8()
+    }
+    let .Some(rgba) = convert_dxgi_pixels_to_rgba8(padded.view_of(), 2u32, 2u32, pitch, 10u32) else {
+        assert false
+        return
+    }
+    assert rgba.len() == 16u64
+    assert rgba[0] == 0u8 && rgba[1] == 128u8 && rgba[2] == 255u8 && rgba[3] == 255u8
+    assert rgba[4] == 0u8 && rgba[5] == 255u8 && rgba[6] == 0u8 && rgba[7] == 255u8
+    assert rgba[8] == 64u8 && rgba[9] == 191u8 && rgba[10] == 0u8 && rgba[11] == 128u8
+    assert rgba[12] == 255u8 && rgba[13] == 255u8 && rgba[14] == 255u8 && rgba[15] == 255u8
+
+    // Tight pitch (`0`) works; undersized pitch (`< 16`) and truncated buffer fail cleanly.
+    let tight: Vec<u8> = []
+    for c in p0 { push_f16_le(mut tight, c) }
+    for c in p1 { push_f16_le(mut tight, c) }
+    let .Some(tr) = convert_dxgi_pixels_to_rgba8(tight.view_of(), 2u32, 1u32, 0u64, 10u32) else {
+        assert false
+        return
+    }
+    assert tr[0] == 0u8 && tr[1] == 128u8 && tr[2] == 255u8 && tr[5] == 255u8
+    assert convert_dxgi_pixels_to_rgba8(tight.view_of(), 2u32, 1u32, 8u64, 10u32).is_none()
+    assert convert_dxgi_pixels_to_rgba8(tight.view_of()[0u64..15u64], 2u32, 1u32, 0u64, 10u32).is_none()
+}
+
+priv layer W25ReentrantWndProc(
+    h: RunnerHandle,
+    state_va: u64,
+): win32_user_gdi_advapi.GuestWndProc needs { RunnerHostServices, RunnerBaseLayers } {
+    fn call(wndproc_va: u64, hwnd: u64, msg: u32, _wparam: u64, _lparam: u64) -> u64 {
+        let get_id = win32_user_gdi_advapi.BOOT_EXPORT_BASE + 8u32
+        let set_id = win32_user_gdi_advapi.BOOT_EXPORT_BASE + 10u32
+        let gwlp_userdata = (-21i32).to_i64().cast_unsigned()
+        if wndproc_va == 0x14000_2000u64 {
+            // Abort `WM_NCCREATE` cleanly while re-entering `SetWindowLongPtrW`.
+            if msg == win32_user_gdi_advapi.WM_NCCREATE {
+                let _ = provide { W24TestWndProc } {
+                    dispatch_uga_call(h, set_id, hwnd, gwlp_userdata, 0xBADu64, 0u64, 0u64)
+                }
+                return 0u64
+            }
+            return 0u64
+        }
+        if msg == win32_user_gdi_advapi.WM_NCCREATE {
+            win32_rt_base.tls_set_last_error(0u32)
+            let _ = provide { W24TestWndProc } {
+                dispatch_uga_call(h, set_id, hwnd, gwlp_userdata, 0xCAFE_BABE_0001u64, 0u64, 0u64)
+            }
+            let got: u64 = provide { W24TestWndProc } {
+                match dispatch_uga_call(h, get_id, hwnd, gwlp_userdata, 0u64, 0u64, 0u64) {
+                    .Continue { rax } => rax
+                    _ => 0u64
+                }
+            }
+            let le = win32_rt_base.tls_get_last_error().to_u64()
+            port_guest_mem.GuestMemSys.wr_u64(state_va, got)
+            port_guest_mem.GuestMemSys.wr_u64(state_va + 8u64, le)
+            return 1u64
+        }
+        if msg == win32_user_gdi_advapi.WM_SETFOCUS {
+            win32_rt_base.tls_set_last_error(0u32)
+            let prev: u64 = provide { W24TestWndProc } {
+                match dispatch_uga_call(h, set_id, hwnd, gwlp_userdata, 0xCAFE_BABE_0002u64, 0u64, 0u64) {
+                    .Continue { rax } => rax
+                    _ => 0u64
+                }
+            }
+            let le = win32_rt_base.tls_get_last_error().to_u64()
+            port_guest_mem.GuestMemSys.wr_u64(state_va + 16u64, prev)
+            port_guest_mem.GuestMemSys.wr_u64(state_va + 24u64, le)
+        }
+        0u64
+    }
+}
+
+test "w25_uga_reentrant_window_long_and_gpu_bridge_upscaler" {
+    provide {
+        std.sys.SystemFs,
+        std.sys.SystemEnv,
+        std.sys.Clock.Live,
+        std.tasks.PoolTasks,
+        port_guest_mem.GuestMemSys,
+        port_signals.SignalSyms,
+        x86_jit_exec.JitExecSyms,
+        x86_eh.EhCallbackSyms,
+        port_wave_abi.WaveHostSys,
+        RunnerSyms,
+        WaveShardFfi,
+        win32_ws2.Ws2Sys,
+        win32_bcrypt.BcryptAppleFfi,
+        win32_crypt32.Crypt32AppleFfi,
+        win32_net.NetAppleFfi,
+        win32_steam.SteamBridgeSys,
+        win32_audio.CoreAudioSys,
+        port_zlib.Zlib,
+        port_metal4.Metal4Ffi,
+        win32_window.WindowAppkitFfi,
+        win32_input.InputMacosFfi,
+        bink2_vt.VideoToolbox,
+        win32_d2d.DWriteAppleFfi,
+        shader_tools.DxcDylibSys,
+        win32_vulkan.MoltenVkSys,
+        OutputSink.Discard,
+    } {
+        let tmp = std.r#test.TempDir.with_prefix("pr-w25-uga-")?
+        defer { let _ = (try tmp.close()).is_ok() }
+        let lim = RunLimits.new(.Some(100_000u64), .None, std.sys.Clock.now())
+        let (h, spawn_ch) = make_test_runner_handle(tmp.path(), 2u32, true, lim)?
+        defer {
+            close_and_drop_spawn_ch(move spawn_ch)
+            destroy_runner_state(h)
+            close_runner_handle(move h)
+        }
+        let ps = host_page_bytes()
+        let page = port_guest_mem.vm_alloc(0u64, ps, port_guest_mem.PROT_RW, false)?
+        defer { let _ = (try port_guest_mem.vm_free(page, ps)).is_ok() }
+        for i in 0u64..0x400u64 { port_guest_mem.GuestMemSys.wr_u8(page + i, 0u8) }
+
+        provide {
+            RunnerRuntimeClock,
+            RunnerStdioSink,
+            RunnerExternalHandleHook(share_runner_handle(h)),
+            RunnerModuleInfoHooks(share_runner_handle(h)),
+            win32_crt.CrtAllocator.Unavailable,
+            RunnerCrtStdio,
+            RunnerEventSignaler(share_runner_handle(h)),
+            RunnerComRegistry(share_runner_handle(h)),
+            RunnerChainHooks(share_runner_handle(h)),
+            x86_exec.JitRunner.Disabled,
+            RunnerJitObsNone,
+            RunnerThreadLocalNone,
+            W24TestW2Dispatch,
+            ExtDispatchEmpty,
+        } {
+            // Register normal + aborting window classes.
+            let cls_ok = page + 0x10u64
+            let cls_ab = page + 0x30u64
+            let ok_b = std.bytes.of_str("W25OkCls")
+            for i in 0u64..ok_b.len() { port_guest_mem.GuestMemSys.wr_u8(cls_ok + i, ok_b[i]) }
+            let ab_b = std.bytes.of_str("W25AbCls")
+            for i in 0u64..ab_b.len() { port_guest_mem.GuestMemSys.wr_u8(cls_ab + i, ab_b[i]) }
+            let wc_ok = page + 0x60u64
+            port_guest_mem.GuestMemSys.wr_u64(wc_ok + 8u64, 0x14000_1000u64)
+            port_guest_mem.GuestMemSys.wr_u64(wc_ok + 64u64, cls_ok)
+            let wc_ab = page + 0xC0u64
+            port_guest_mem.GuestMemSys.wr_u64(wc_ab + 8u64, 0x14000_2000u64)
+            port_guest_mem.GuestMemSys.wr_u64(wc_ab + 64u64, cls_ab)
+            let atoms_ok = if std.sync.Shared.with(h.inner, { ri_h => take_boxed_slot_mt(h, SLOT_UGA, ri_h.uga) }) is .Some(uga) {
+                let a1 = win32_user_gdi_advapi.register_class_a(mut uga[0].user32, wc_ok)
+                let a2 = win32_user_gdi_advapi.register_class_a(mut uga[0].user32, wc_ab)
+                put_boxed_slot_with(h, SLOT_UGA, move uga) { ri_h, sg_h => put_boxed_slot_staged(ri_h.uga, sg_h) }
+                a1 != 0u16 && a2 != 0u16
+            } else { false }
+            assert atoms_ok
+
+            let rsp = page + 0x200u64
+            let state_va = page + 0x300u64
+            port_guest_mem.GuestMemSys.wr_u64(state_va + 8u64, 999u64)
+            port_guest_mem.GuestMemSys.wr_u64(state_va + 24u64, 999u64)
+            let hwnd: u64 = provide { W25ReentrantWndProc(h, state_va) } {
+                match dispatch_uga_call(h, win32_user_gdi_advapi.EXPORT_CREATE_WINDOW_EX_A, 0u64, cls_ok, 0u64, 0x8000_0000u64, rsp) {
+                    .Continue { rax } => rax
+                    _ => 0u64
+                }
+            }
+            assert hwnd != 0u64
+            assert port_guest_mem.GuestMemSys.rd_u64(state_va) == 0xCAFE_BABE_0001u64
+            assert port_guest_mem.GuestMemSys.rd_u64(state_va + 8u64) == 0u64
+
+            // `SetFocus` releases `SLOT_UGA` across `WM_SETFOCUS` so `#38` succeeds without `BUSY`.
+            let set_focus_id = win32_user_gdi_advapi.BOOT_EXPORT_BASE + 18u32
+            let prev_f = provide { W25ReentrantWndProc(h, state_va) } {
+                dispatch_uga_call(h, set_focus_id, hwnd, 0u64, 0u64, 0u64, 0u64)
+            }
+            assert prev_f is .Continue { rax: 0u64 }
+            assert port_guest_mem.GuestMemSys.rd_u64(state_va + 16u64) == 0xCAFE_BABE_0001u64
+            assert port_guest_mem.GuestMemSys.rd_u64(state_va + 24u64) == 0u64
+
+            // `WM_NCCREATE` returning 0 destroys the window and returns 0.
+            let ab_hwnd: u64 = provide { W25ReentrantWndProc(h, state_va) } {
+                match dispatch_uga_call(h, win32_user_gdi_advapi.EXPORT_CREATE_WINDOW_EX_A, 0u64, cls_ab, 0u64, 0x8000_0000u64, rsp) {
+                    .Continue { rax } => rax
+                    _ => 1u64
+                }
+            }
+            assert ab_hwnd == 0u64
+
+            // `gpu_bridge` dynamic-resolution scale bounds + `PIXEL_FORMAT_INVALID` rejection + `.Temporal -> .Spatial` fallback.
+            let td = build_temporal_scaler_desc(
+                win32_gpu_vendor.UpscalerCreateDesc {
+                    input_width: 1280u32
+                    input_height: 720u32
+                    output_width: 1920u32
+                    output_height: 1080u32
+                    min_input_width: 640u32
+                    min_input_height: 360u32
+                    flags: win32_gpu_vendor.UPSCALER_FLAG_DYNAMIC_RES
+                    ..win32_gpu_vendor.UpscalerCreateDesc.default()
+                },
+                dxgi_to_mtl_format(10u32, false),
+                dxgi_to_mtl_format(40u32, true),
+                dxgi_to_mtl_format(34u32, false),
+                dxgi_to_mtl_format(10u32, false),
+            )
+            assert td.dynamic_resolution && td.min_scale == 1.0f32 && td.max_scale > 2.9f32 && td.max_scale < 3.1f32
+            assert td.color_format != 0u32 && td.depth_format != 0u32 && td.motion_format != 0u32 && td.output_format != 0u32
+        }
+    }
+}

@@ -95,6 +95,7 @@ priv struct FfxContextBody {
     alive: bool = false
     is_swapchain: bool = false
     backend_temporal: bool = false
+    temporal_failed: bool = false
     first_dispatch: bool = true
     saw_dynamic_res: bool = false
 }
@@ -169,8 +170,13 @@ priv fn ffx_ensure_backend_scaler(
     upscale_w: u32,
     upscale_h: u32,
     dynamic_res: bool,
+    color_va: u64,
+    depth_va: u64,
+    motion_va: u64,
+    output_va: u64,
 ) -> bool needs { UpscalerBackendHook } {
-    if ctx.backend_handle != 0u64 && ctx.backend_temporal == want_temporal {
+    let eff_temporal = want_temporal && !ctx.temporal_failed
+    if ctx.backend_handle != 0u64 && ctx.backend_temporal == eff_temporal {
         return true
     }
     if ctx.backend_handle != 0u64 {
@@ -192,18 +198,40 @@ priv fn ffx_ensure_backend_scaler(
     if (ctx.upscale_flags & FFX_UPSCALE_ENABLE_MOTION_VECTORS_JITTER_CANCELLATION) != 0u32 {
         uflags = uflags | UPSCALER_FLAG_JITTERED_MV
     }
+    let color_fmt = UpscalerBackendHook.resource_dxgi_format(color_va)
+    let depth_fmt = if eff_temporal { UpscalerBackendHook.resource_dxgi_format(depth_va) } else { 0u32 }
+    let motion_fmt = if eff_temporal { UpscalerBackendHook.resource_dxgi_format(motion_va) } else { 0u32 }
+    let out_fmt = UpscalerBackendHook.resource_dxgi_format(output_va)
     let desc = UpscalerCreateDesc {
         input_width: in_w
         input_height: in_h
         output_width: out_w
         output_height: out_h
+        color_format: color_fmt
+        depth_format: depth_fmt
+        motion_format: motion_fmt
+        output_format: out_fmt
         flags: uflags
         min_input_width: if dynamic_res && in_w >= 3u32 { in_w / 3u32 } else { in_w }
         min_input_height: if dynamic_res && in_h >= 3u32 { in_h / 3u32 } else { in_h }
         ..UpscalerCreateDesc.default()
     }
-    let created: Result<u64, i32> = if want_temporal && UpscalerBackendHook.is_available(.Temporal) {
-        UpscalerBackendHook.create_temporal(desc)
+    let used_temporal = false
+    let created: Result<u64, i32> = if eff_temporal && UpscalerBackendHook.is_available(.Temporal) {
+        match UpscalerBackendHook.create_temporal(desc) {
+            .Ok(h) => {
+                used_temporal = true
+                .Ok(h)
+            }
+            .Err(e) => {
+                ctx.temporal_failed = true
+                if UpscalerBackendHook.is_available(.Spatial) {
+                    UpscalerBackendHook.create_spatial(desc)
+                } else {
+                    .Err(e)
+                }
+            }
+        }
     } else if UpscalerBackendHook.is_available(.Spatial) {
         UpscalerBackendHook.create_spatial(desc)
     } else {
@@ -212,7 +240,7 @@ priv fn ffx_ensure_backend_scaler(
     match created {
         .Ok(h) => {
             ctx.backend_handle = h
-            ctx.backend_temporal = want_temporal && UpscalerBackendHook.is_available(.Temporal)
+            ctx.backend_temporal = used_temporal
             true
         }
         .Err(_) => false
@@ -726,7 +754,10 @@ pub fn ffx_dispatch(
                 ctx.saw_dynamic_res = true
             }
             let want_temporal = UpscalerBackendHook.is_available(.Temporal) && depth_in != 0u64 && motion_in != 0u64
-            if !ffx_ensure_backend_scaler(mut ctx, want_temporal, rw, rh, uw, uh, ctx.saw_dynamic_res) {
+            if !ffx_ensure_backend_scaler(
+                mut ctx, want_temporal, rw, rh, uw, uh, ctx.saw_dynamic_res,
+                color_in, depth_in, motion_in, color_out,
+            ) {
                 state.ffx_contexts[idx] = ctx
                 return FFX_API_RETURN_NO_PROVIDER
             }

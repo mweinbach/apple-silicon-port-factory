@@ -532,6 +532,7 @@ priv fn create_w45_shard_above_arena(
 
 priv const WSHARD_SID_NTDLL: u8 = 1u8
 priv const WSHARD_SID_USER32: u8 = 2u8
+priv const WSHARD_SID_WIN32U: u8 = 3u8
 priv const WSHARD_SID_GDI_D2D: u8 = 4u8
 priv const WSHARD_SID_OLE: u8 = 6u8
 priv const WSHARD_SID_WINSTOR: u8 = 8u8
@@ -557,6 +558,7 @@ priv struct ExtBandSkipFlags {
     skip_msi: bool = false
     skip_propsys: bool = false
     skip_advapi32_svc2: bool = false
+    skip_win32u_2521: bool = false
 }
 
 priv fn ext_band_skip_flags_from_mask(mask: u32) -> ExtBandSkipFlags {
@@ -572,6 +574,7 @@ priv fn ext_band_skip_flags_from_mask(mask: u32) -> ExtBandSkipFlags {
         skip_msi: (mask & (1u32 << WSHARD_SID_DATA.to_u32())) != 0u32
         skip_propsys: (mask & (1u32 << WSHARD_SID_OLE.to_u32())) != 0u32
         skip_advapi32_svc2: (mask & (1u32 << WSHARD_SID_NTDLL.to_u32())) != 0u32
+        skip_win32u_2521: (mask & (1u32 << WSHARD_SID_WIN32U.to_u32())) != 0u32
     }
 }
 
@@ -588,6 +591,7 @@ priv fn ext_band_skip_flags_legacy() -> ExtBandSkipFlags {
         skip_msi: false
         skip_propsys: false
         skip_advapi32_svc2: false
+        skip_win32u_2521: false
     }
 }
 
@@ -726,6 +730,10 @@ priv const USER32_END_DIALOG_OVERRIDES: [str; 1] = [
     "EndDialog"
 ]
 
+priv const USER32_UI_CTX_OVERRIDES: [str; 1] = [
+    "GetProcessUIContextInformation"
+]
+
 priv fn name_in_list(name: str, names: [str]) -> bool {
     for i in 0u64..names.len() {
         if std.text.eq_ignore_ascii_case(name, names[i]) { return true }
@@ -839,6 +847,13 @@ priv fn init_and_register_w45(
         apply_shard_dll_named_fn_overrides(mut reg, b.shard_exports[ntdll_idx], "sechost.dll", "advapi32.dll", ADVAPI32_SVC2_OVERRIDES)
         apply_shard_dll_named_fn_overrides(mut reg, b.shard_exports[ntdll_idx], "advapi32.dll", "advapi32.dll", ADVAPI32_ETW_EVENTLOG_OVERRIDES)
     }
+    let w32u_idx = WSHARD_SID_WIN32U.to_u64()
+    if skip_flags.skip_win32u_2521 && w32u_idx < b.shard_exports.len() && !b.shard_exports[w32u_idx].recs.is_empty() {
+        apply_shard_dll_named_fn_overrides(mut reg, b.shard_exports[w32u_idx], "win32u.dll", "user32.dll", USER32_UI_CTX_OVERRIDES)
+        if (try reg.resolve_name("user32.dll", "GetProcessUIContextInformation")) is .Ok(ui_sym) {
+            reg.register_export("user32.dll", .Ordinal(2521u16), move ui_sym)
+        }
+    }
     backfill_w45_companion_ordinals(mut reg)
     true
 }
@@ -941,6 +956,10 @@ priv fn append_w45_mapper_exports(
     if ntdll_idx < cached.len() && !cached[ntdll_idx].recs.is_empty() {
         apply_shard_dll_named_eat_overrides(mut lists, cached[ntdll_idx], "sechost.dll", "advapi32.dll", ADVAPI32_SVC2_OVERRIDES)
         apply_shard_dll_named_eat_overrides(mut lists, cached[ntdll_idx], "advapi32.dll", "advapi32.dll", ADVAPI32_ETW_EVENTLOG_OVERRIDES)
+    }
+    let w32u_idx = WSHARD_SID_WIN32U.to_u64()
+    if w32u_idx < cached.len() && !cached[w32u_idx].recs.is_empty() {
+        apply_shard_dll_named_eat_overrides(mut lists, cached[w32u_idx], "win32u.dll", "user32.dll", USER32_UI_CTX_OVERRIDES)
     }
     append_w45_companion_eat_ordinals(mut lists, reg)
 }

@@ -70,6 +70,7 @@ priv layer MockFullUpscaler: UpscalerBackendHook {
     fn generate_reactive_mask(desc: UpscalerReactiveMaskDesc) -> i32 {
         if desc.cmd_list_va != 0u64 && desc.out_reactive_va != 0u64 { S_OK } else { E_INVALIDARG }
     }
+    fn resource_dxgi_format(_resource_va: u64) -> u32 { 0u32 }
 }
 
 priv layer MockD3dForward: D3dForwardHook needs { port_guest_mem.GuestMemSys } {
@@ -1783,5 +1784,128 @@ test "DirectML executes all 23 core operators, broadcasting, CAST, GEMM, and res
 
         st.destroy()
         free_scratch(base, len)
+    }
+}
+
+priv layer MockFmtFallbackUpscaler(
+    log_va: u64,
+    fail_temporal: bool,
+    fail_spatial: bool,
+): UpscalerBackendHook needs { port_guest_mem.GuestMemSys } {
+    fn is_available(mode: UpscalerMode) -> bool {
+        mode is .Temporal | .Spatial
+    }
+    fn create_spatial(desc: UpscalerCreateDesc) -> Result<u64, i32> {
+        let n = guest_rd_u32(log_va + 4u64) ?? 0u32
+        let _ = guest_wr_u32(log_va + 4u64, n + 1u32)
+        let _ = guest_wr_u32(log_va + 16u64, desc.color_format)
+        let _ = guest_wr_u32(log_va + 20u64, desc.output_format)
+        if fail_spatial || desc.color_format == 0u32 || desc.output_format == 0u32 {
+            .Err(E_FAIL)
+        } else {
+            .Ok(MOCK_HANDLE_SPATIAL)
+        }
+    }
+    fn create_temporal(desc: UpscalerCreateDesc) -> Result<u64, i32> {
+        let n = guest_rd_u32(log_va) ?? 0u32
+        let _ = guest_wr_u32(log_va, n + 1u32)
+        let _ = guest_wr_u32(log_va + 16u64, desc.color_format)
+        let _ = guest_wr_u32(log_va + 20u64, desc.output_format)
+        let _ = guest_wr_u32(log_va + 24u64, desc.depth_format)
+        let _ = guest_wr_u32(log_va + 28u64, desc.motion_format)
+        if fail_temporal || desc.color_format == 0u32 || desc.depth_format == 0u32
+            || desc.motion_format == 0u32 || desc.output_format == 0u32
+        {
+            .Err(E_FAIL)
+        } else {
+            .Ok(MOCK_HANDLE_TEMPORAL)
+        }
+    }
+    fn create_temporal_denoised(_desc: UpscalerCreateDesc) -> Result<u64, i32> { .Err(E_NOTIMPL) }
+    fn create_frame_interp(_desc: UpscalerCreateDesc) -> Result<u64, i32> { .Err(E_NOTIMPL) }
+    fn destroy(_handle: u64) {}
+    fn evaluate(handle: u64, _desc: UpscalerEvalDesc) -> i32 {
+        let _ = guest_wr_u64(log_va + 8u64, handle)
+        S_OK
+    }
+    fn generate_reactive_mask(_desc: UpscalerReactiveMaskDesc) -> i32 { E_NOTIMPL }
+    fn resource_dxgi_format(resource_va: u64) -> u32 {
+        match resource_va {
+            0x2001u64 => 10u32
+            0x2002u64 => 40u32
+            0x2003u64 => 34u32
+            0x2004u64 => 10u32
+            _ => 0u32
+        }
+    }
+}
+
+test "ffx resolves resource dxgi formats and falls back temporal to spatial" {
+    provide { port_guest_mem.GuestMemSys } {
+        let (base, len) = alloc_scratch(2u64)?
+        defer free_scratch(base, len)
+        let _ = guest_zero(base, 0x800u64)
+        let ctx_va = base + 0x00u64
+        let cdesc_va = base + 0x40u64
+        let ddesc_va = base + 0x100u64
+        let log_va = base + 0x400u64
+
+        assert guest_wr_u64(cdesc_va + 0x00u64, FFX_API_CREATE_CONTEXT_DESC_TYPE_UPSCALE)
+        assert guest_wr_u32(cdesc_va + 0x10u64, FFX_UPSCALE_ENABLE_HIGH_DYNAMIC_RANGE)
+        assert guest_wr_u32(cdesc_va + 0x14u64, 1280u32)
+        assert guest_wr_u32(cdesc_va + 0x18u64, 720u32)
+        assert guest_wr_u32(cdesc_va + 0x1Cu64, 1920u32)
+        assert guest_wr_u32(cdesc_va + 0x20u64, 1080u32)
+
+        assert guest_wr_u64(ddesc_va + 0x00u64, FFX_API_DISPATCH_DESC_TYPE_UPSCALE)
+        assert guest_wr_u64(ddesc_va + 0x10u64, 0x1001u64)
+        assert guest_wr_u64(ddesc_va + 0x18u64, 0x2001u64)
+        assert guest_wr_u64(ddesc_va + 0x48u64, 0x2002u64)
+        assert guest_wr_u64(ddesc_va + 0x78u64, 0x2003u64)
+        assert guest_wr_u64(ddesc_va + 0x138u64, 0x2004u64)
+        assert guest_wr_u32(ddesc_va + 0x178u64, 1280u32)
+        assert guest_wr_u32(ddesc_va + 0x17Cu64, 720u32)
+        assert guest_wr_u32(ddesc_va + 0x180u64, 1920u32)
+        assert guest_wr_u32(ddesc_va + 0x184u64, 1080u32)
+
+        // 1. Temporal receives resolved DXGI formats (`10, 40, 34, 10`) and succeeds.
+        let st1 = GpuVendorState.new()
+        provide { MockFmtFallbackUpscaler(log_va, false, false), D3dForwardHook.Unsupported } {
+            assert ffx_create_context_with_hook(mut st1, ctx_va, cdesc_va, 0u64) == FFX_API_RETURN_OK
+            assert ffx_dispatch(mut st1, ctx_va, ddesc_va) == FFX_API_RETURN_OK
+            assert (guest_rd_u32(log_va) ?? 0u32) == 1u32
+            assert (guest_rd_u32(log_va + 4u64) ?? 0u32) == 0u32
+            assert (guest_rd_u64(log_va + 8u64) ?? 0u64) == MOCK_HANDLE_TEMPORAL
+            assert (guest_rd_u32(log_va + 16u64) ?? 0u32) == 10u32
+            assert (guest_rd_u32(log_va + 20u64) ?? 0u32) == 10u32
+            assert (guest_rd_u32(log_va + 24u64) ?? 0u32) == 40u32
+            assert (guest_rd_u32(log_va + 28u64) ?? 0u32) == 34u32
+            assert ffx_destroy_context_with_hook(mut st1, ctx_va, 0u64) == FFX_API_RETURN_OK
+        }
+        st1.destroy()
+
+        // 2. When temporal creation fails, falls back cleanly to spatial and caches it across frames.
+        let _ = guest_zero(log_va, 64u64)
+        let st2 = GpuVendorState.new()
+        provide { MockFmtFallbackUpscaler(log_va, true, false), D3dForwardHook.Unsupported } {
+            assert ffx_create_context_with_hook(mut st2, ctx_va, cdesc_va, 0u64) == FFX_API_RETURN_OK
+            assert ffx_dispatch(mut st2, ctx_va, ddesc_va) == FFX_API_RETURN_OK
+            assert ffx_dispatch(mut st2, ctx_va, ddesc_va) == FFX_API_RETURN_OK
+            assert (guest_rd_u32(log_va) ?? 0u32) == 1u32
+            assert (guest_rd_u32(log_va + 4u64) ?? 0u32) == 1u32
+            assert (guest_rd_u64(log_va + 8u64) ?? 0u64) == MOCK_HANDLE_SPATIAL
+            assert ffx_destroy_context_with_hook(mut st2, ctx_va, 0u64) == FFX_API_RETURN_OK
+        }
+        st2.destroy()
+
+        // 3. When both temporal and spatial fail, returns honest `FFX_API_RETURN_NO_PROVIDER`.
+        let _ = guest_zero(log_va, 64u64)
+        let st3 = GpuVendorState.new()
+        provide { MockFmtFallbackUpscaler(log_va, true, true), D3dForwardHook.Unsupported } {
+            assert ffx_create_context_with_hook(mut st3, ctx_va, cdesc_va, 0u64) == FFX_API_RETURN_OK
+            assert ffx_dispatch(mut st3, ctx_va, ddesc_va) == FFX_API_RETURN_NO_PROVIDER
+            assert ffx_destroy_context_with_hook(mut st3, ctx_va, 0u64) == FFX_API_RETURN_OK
+        }
+        st3.destroy()
     }
 }

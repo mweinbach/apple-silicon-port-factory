@@ -571,7 +571,9 @@ priv fn register_builtin_bands_full_with_skip(
     }
     let ui_ctx_va = BAND_UGA_BASE + win32_user_gdi_advapi.EXPORT_GET_PROCESS_UI_CONTEXT_INFO.to_u64() * BAND_STRIDE
     reg.register_export("user32.dll", .Ordinal(2521u16), .FnPtr(ui_ctx_va))
-    reg.register_export("win32u.dll", .Ordinal(2521u16), .FnPtr(ui_ctx_va))
+    if !skip.skip_win32u_2521 {
+        reg.register_export("win32u.dll", .Ordinal(2521u16), .FnPtr(ui_ctx_va))
+    }
     let ws2_thunks = win32_ws2.register_all_exports_at(mut reg, BAND_WS2_BASE, BAND_STRIDE)
     register_wsock32_forwards(mut reg)
     let fwp_va = BAND_WS2_BASE + WS2_SLOT_COUNT * BAND_STRIDE
@@ -1146,7 +1148,9 @@ priv fn build_builtin_export_lists_with_skip(
             let va = BAND_UGA_BASE + i * BAND_STRIDE
             if id == win32_user_gdi_advapi.EXPORT_GET_PROCESS_UI_CONTEXT_INFO {
                 append_builtin_export(mut lists, entry.dll, port_builtin_pe.ImageExport.code_with_ordinals(.Some(entry.symbol), [2521u16], va))
-                append_builtin_export(mut lists, "win32u.dll", port_builtin_pe.ImageExport.ordinal_code(2521u16, va))
+                if !skip.skip_win32u_2521 {
+                    append_builtin_export(mut lists, "win32u.dll", port_builtin_pe.ImageExport.ordinal_code(2521u16, va))
+                }
             } else {
                 append_builtin_export(mut lists, entry.dll, port_builtin_pe.ImageExport.code(entry.symbol, va))
             }

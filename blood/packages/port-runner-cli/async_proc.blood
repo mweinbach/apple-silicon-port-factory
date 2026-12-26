@@ -9,6 +9,8 @@ priv const PROC_SUBOP_SPAWN_PE_ASYNC: u64 = 0x10u64
 priv const PROC_SUBOP_POLL_CHILD: u64 = 0x11u64
 priv const PROC_SUBOP_KILL_CHILD: u64 = 0x12u64
 priv const PROC_SUBOP_DETACH_CHILD: u64 = 0x13u64
+priv const PROC_SUBOP_SUSPEND_CHILD: u64 = 0x14u64
+priv const PROC_SUBOP_RESUME_CHILD: u64 = 0x15u64
 
 priv const MAX_ASYNC_SPAWN_REQ_BYTES: u64 = 1024u64 << 10
 priv const MAX_CHILD_DEPTH: u32 = 8u32
@@ -48,6 +50,8 @@ priv shareable extern service CliProcFfi {
     ) -> i32 = "aspf_cli_spawn_argv"
     fn poll_child(pid: i32, mut out_status: i32) -> i32 = "aspf_cli_poll_child"
     fn kill_child(pid: i32) -> i32 = "aspf_cli_kill_child"
+    fn suspend_child(pid: i32) -> i32 = "aspf_cli_suspend_child"
+    fn resume_child(pid: i32) -> i32 = "aspf_cli_resume_child"
     fn detach_child(pid: i32, @ptr cleanup_path: [u8], cleanup_len: u32) -> i32 = "aspf_cli_detach_child"
     fn reap_detached() = "aspf_cli_reap_detached"
 }
@@ -522,6 +526,27 @@ priv fn handle_async_process_subop(
                 []
             }
             let _ = CliProcFfi.detach_child(pid, cbytes.view_of(), cbytes.len().to_u32())
+            let rep = port_wave_abi.WaveHostRep.zero()
+            let _ = port_wave_abi.write_host_rep(rep_ptr, rep)
+            port_wave_abi.WAVE_HOST_OK
+        }
+        PROC_SUBOP_SUSPEND_CHILD | PROC_SUBOP_RESUME_CHILD => {
+            if req.a0 == 0u64 || req.a0 > 0x7FFF_FFFFu64 {
+                return fail_spawn_rep(rep_ptr, WIN32_ERR_INVALID_PARAMETER, port_wave_abi.WAVE_HOST_UNAVAILABLE)
+            }
+            let pid = req.a0.to_u32().cast_signed()
+            let err = if req.subop == PROC_SUBOP_SUSPEND_CHILD {
+                CliProcFfi.suspend_child(pid)
+            } else {
+                CliProcFfi.resume_child(pid)
+            }
+            if err != 0i32 {
+                if err < 0i32 {
+                    return fail_spawn_rep(rep_ptr, WIN32_ERR_INVALID_PARAMETER, err)
+                }
+                let (werr, rc) = posix_errno_to_win32(err)
+                return fail_spawn_rep(rep_ptr, werr, rc)
+            }
             let rep = port_wave_abi.WaveHostRep.zero()
             let _ = port_wave_abi.write_host_rep(rep_ptr, rep)
             port_wave_abi.WAVE_HOST_OK

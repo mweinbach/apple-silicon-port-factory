@@ -832,6 +832,8 @@ test "split unlocked wait helpers for cnd atomic_wait_direct and concrt cv" {
         port_guest_mem.GuestMemSys,
         std.sys.Clock.Fixed,
         win32_abi_core.RuntimeClock.Fixed(0, .Some(win32_abi_core.EPOCH_DIFF_100NS + 50_000_000)),
+        MsvcpCallbackRunner.Unavailable,
+        MsvcpHostHooks.Unavailable,
     } {
         let page = alloc_test_page()
         defer free_test_page(page)
@@ -917,6 +919,60 @@ test "split unlocked wait helpers for cnd atomic_wait_direct and concrt cv" {
             let _ = dispatch_msvcp(mut st, "??1critical_section@Concurrency@@QEAA@XZ", cs, 0, 0, 0, 0)
 
             assert xtime_get_ticks_with_offset(msvcp_utc_offset_ticks(st)) == xtime_get_ticks(st)
+
+            // `__std_execution_wait_on_uchar` split begin/poll/notify.
+            let uc_va = page + 640
+            port_guest_mem.GuestMemSys.wr_u8(uc_va, 3u8)
+            assert execution_wait_on_uchar_begin(mut st, 0u64, 0u8) == .Done(0)
+            assert execution_wait_on_uchar_begin(mut st, uc_va, 4u8) == .Done(1)
+            let AtomicWaitBegin.Wait { slot_va: us, snap_gen: ug, expected: ue } = execution_wait_on_uchar_begin(mut st, uc_va, 3u8) else {
+                assert false
+                return
+            }
+            assert !atomic_wait_direct_poll(uc_va, 1, ue, us, ug)
+            execution_wake_by_address_all(mut st, uc_va)
+            assert atomic_wait_direct_poll(uc_va, 1, ue, us, ug)
+
+            // `__std_atomic_wait_indirect` split begin/check/poll/notify.
+            let ind_s = page + 656
+            let ind_c = page + 672
+            assert atomic_wait_indirect_begin(mut st, 0u64, ind_c, 0x1000u64).is_none()
+            assert atomic_wait_indirect_begin(mut st, ind_s, ind_c, 0u64).is_none()
+            let .Some((is_va, ig)) = atomic_wait_indirect_begin(mut st, ind_s, ind_c, 0x1000u64) else {
+                assert false
+                return
+            }
+            assert !atomic_wait_indirect_poll(is_va, ig)
+            atomic_notify_one_indirect(mut st, ind_s)
+            assert atomic_wait_indirect_poll(is_va, ig)
+            let .Some((is_va2, ig2)) = atomic_wait_indirect_begin(mut st, ind_s, ind_c, 0x1000u64) else {
+                assert false
+                return
+            }
+            assert atomic_wait_indirect_check(ind_s, ind_c, 4, 0, 0x1000u64, is_va2, ig2, 10)
+                == .Some(.Unsupported { symbol: "__std_atomic_wait_indirect" })
+
+            // `Concurrency::critical_section::lock` split try_begin (acquire + improper_lock).
+            let cs2 = page + 704
+            let _ = concrt_cs_ctor(mut st, cs2)
+            assert concrt_cs_lock_try_begin(mut st, 0u64) == .Some(.Return(0))
+            assert concrt_cs_lock_try_begin(mut st, cs2) == .Some(.Return(0))
+            assert concrt_cs_lock_try_begin(mut st, cs2) is .Some(.Throw { kind: "Concurrency::improper_lock", .. })
+            let _ = take_pending_exception(mut st)
+            concrt_cs_unlock(st, cs2)
+            concrt_cs_dtor(mut st, cs2)
+
+            // `Concurrency::event::wait` split try_wait (unsignaled/set/reset/dtor).
+            let ev2 = page + 768
+            assert concrt_event_try_wait(mut st, 0u64, true).is_none()
+            assert concrt_event_try_wait(mut st, ev2, false).is_none()
+            assert concrt_event_try_wait(mut st, ev2, true) == .Some(false)
+            let _ = dispatch_msvcp(mut st, "?set@event@Concurrency@@QEAAXXZ", ev2, 0, 0, 0, 0)
+            assert concrt_event_try_wait(mut st, ev2, false) == .Some(true)
+            let _ = dispatch_msvcp(mut st, "?reset@event@Concurrency@@QEAAXXZ", ev2, 0, 0, 0, 0)
+            assert concrt_event_try_wait(mut st, ev2, false) == .Some(false)
+            let _ = dispatch_msvcp(mut st, "??1event@Concurrency@@QEAA@XZ", ev2, 0, 0, 0, 0)
+            assert concrt_event_try_wait(mut st, ev2, false).is_none()
         }
     }
 }

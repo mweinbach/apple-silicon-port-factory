@@ -1345,3 +1345,45 @@ pub fn stdext_mtx_unlock(
         let _ = (try cs.leave()).is_ok()
     }
 }
+
+/// Non-blocking step for `Concurrency::critical_section::lock()` so the host
+/// can release `MsvcpState` while contended by another thread.
+/// Returns `.Some(outcome)` when acquired, invalid/noop, or throwing
+/// `Concurrency::improper_lock` (with `pending_exception` populated); returns
+/// `.None` when held by a different thread and the host should retry later.
+pub fn concrt_cs_lock_try_begin(
+    mut state: MsvcpState,
+    this_va: u64,
+) -> Option<MsvcpOutcome> needs { port_guest_mem.GuestMemSys, MsvcpHostHooks } {
+    let .Some(entry) = concrt_lock_ensure(mut state, this_va, false) else {
+        return .Some(.Return(0))
+    }
+    let tid = current_tid()
+    let owner = (try entry.lock.owner_tid()).ok() ?? 0
+    if owner == tid {
+        return .Some(concrt_lock_acquire_typed(mut state, this_va, false))
+    }
+    match entry.lock.try_acquire_as(tid) {
+        .Object0(_) | .Abandoned(_) => .Some(.Return(0))
+        _ => .None
+    }
+}
+
+/// Non-blocking probe for `Concurrency::event::wait(timeout_ms)` so the host
+/// can release `MsvcpState` between polls (and safely observe destruction).
+/// Returns `.Some(true)` if signaled, `.Some(false)` if unsignaled, or `.None`
+/// if destroyed/invalid/missing (when `create == false`).
+pub fn concrt_event_try_wait(
+    mut state: MsvcpState,
+    this_va: u64,
+    create: bool,
+) -> Option<bool> needs { port_guest_mem.GuestMemSys } {
+    if state.destroyed || this_va == 0 { return .None }
+    let entry_opt = if create {
+        concrt_event_ensure(mut state, this_va)
+    } else {
+        state.concrt_events.get_cloned(this_va)
+    }
+    let .Some(entry) = entry_opt else { return .None }
+    .Some((try entry.ev.is_signaled()).ok() ?? false)
+}
