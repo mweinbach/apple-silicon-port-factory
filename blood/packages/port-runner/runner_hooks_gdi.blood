@@ -1,0 +1,520 @@
+// SPDX-License-Identifier: MIT OR Apache-2.0
+/// Wave 25-D (`W2-D`) pre/post GDI32 dispatch routing around `SLOT_UGA` in
+/// `.UserGdiAdvapi(id)` (`runtime.blood` L9175–9246).
+///
+/// Every call into `wwin32u` (`WSHARD_WIN32U`) and every `wave_call_export`
+/// runs strictly **outside** `SLOT_UGA` and respects `W2D_SHK_GDI_A_LOCKED`
+/// (keyed by per-thread TEB VA) so nested callbacks from `win32-gdi32-a`
+/// never re-enter `SLOT_GDI32_A` (`0` `BUSY`).
+namespace port_runner
+
+priv const W2D_VA_BASE: u64 = 0xFFFF_4000_0401_0000u64
+priv const W2D_VA_SELECT_OBJECT: u64 = W2D_VA_BASE + 16u64
+priv const W2D_VA_GET_OBJECT: u64 = W2D_VA_BASE + 32u64
+priv const W2D_VA_GET_CURRENT_OBJECT: u64 = W2D_VA_BASE + 48u64
+priv const W2D_VA_SYNC_DC_CREATED: u64 = W2D_VA_BASE + 64u64
+priv const W2D_VA_SYNC_DC_SELECTED: u64 = W2D_VA_BASE + 80u64
+priv const W2D_VA_ON_DC_DELETED: u64 = W2D_VA_BASE + 96u64
+priv const W2D_VA_SET_DIBITS_TO_DEVICE: u64 = W2D_VA_BASE + 112u64
+priv const W2D_VA_STRETCH_DIBITS: u64 = W2D_VA_BASE + 128u64
+priv const W2D_VA_PAT_BLT: u64 = W2D_VA_BASE + 144u64
+priv const W2D_VA_BIT_BLT: u64 = W2D_VA_BASE + 160u64
+priv const W2D_VA_CREATE_DIB_SECTION_MAPPED: u64 = W2D_VA_BASE + 176u64
+priv const W2D_VA_GET_DEVICE_CAPS: u64 = W2D_VA_BASE + 192u64
+
+priv const W2D_SHK_UGA_COUNTS: u64 = 0x2504_00C0u64
+priv const W2D_SHK_DIB_VIEW: u64 = 0x2504_00C1u64
+priv const W2D_SHK_RESTORE_SYNC: u64 = 0x2504_00C2u64
+priv const W2D_SHK_GDI_A_LOCKED: u64 = 0x2504_00C4u64
+
+priv const W2D_ID_GET_DC: u32 = win32_user_gdi_advapi.BOOT_EXPORT_BASE + 41u32
+priv const W2D_ID_RELEASE_DC: u32 = win32_user_gdi_advapi.BOOT_EXPORT_BASE + 42u32
+priv const W2D_ID_CREATE_FONT_A: u32 = win32_user_gdi_advapi.BOOT_EXPORT_BASE + 67u32
+priv const W2D_ID_CREATE_FONT_INDIRECT_A: u32 = win32_user_gdi_advapi.BOOT_EXPORT_BASE + 68u32
+priv const W2D_ID_GET_TEXT_EXTENT_32W: u32 = win32_user_gdi_advapi.BOOT_EXPORT_BASE + 69u32
+priv const W2D_ID_CREATE_DIB_SECTION: u32 = win32_user_gdi_advapi.BOOT_EXPORT_BASE + 122u32
+priv const W2D_ID_CREATE_PEN: u32 = win32_user_gdi_advapi.BOOT_EXPORT_BASE + 123u32
+priv const W2D_ID_CREATE_SOLID_BRUSH: u32 = win32_user_gdi_advapi.BOOT_EXPORT_BASE + 124u32
+priv const W2D_ID_SELECT_OBJECT: u32 = win32_user_gdi_advapi.BOOT_EXPORT_BASE + 165u32
+priv const W2D_ID_BIT_BLT: u32 = win32_user_gdi_advapi.BOOT_EXPORT_BASE + 166u32
+priv const W2D_ID_STRETCH_DIBITS: u32 = win32_user_gdi_advapi.BOOT_EXPORT_BASE + 167u32
+priv const W2D_ID_SET_DIBITS_TO_DEVICE: u32 = win32_user_gdi_advapi.BOOT_EXPORT_BASE + 168u32
+priv const W2D_ID_PAT_BLT: u32 = win32_user_gdi_advapi.BOOT_EXPORT_BASE + 169u32
+priv const W2D_ID_CREATE_COMPAT_BITMAP: u32 = win32_user_gdi_advapi.BOOT_EXPORT_BASE + 170u32
+priv const W2D_ID_GET_OBJECT_A: u32 = win32_user_gdi_advapi.BOOT_EXPORT_BASE + 171u32
+priv const W2D_ID_GET_OBJECT_W: u32 = win32_user_gdi_advapi.BOOT_EXPORT_BASE + 172u32
+priv const W2D_ID_GET_CURRENT_OBJECT: u32 = win32_user_gdi_advapi.BOOT_EXPORT_BASE + 173u32
+priv const W2D_ID_CREATE_BITMAP: u32 = win32_user_gdi_advapi.BOOT_EXPORT_BASE + 174u32
+
+priv fn w2d_thread_key() -> u64 needs { port_guest_mem.GuestMemSys } {
+    let t = win32_rt_base.tls_get_teb()
+    if t != 0u64 { t } else { 1u64 }
+}
+
+priv fn w2d_rd_u64_le(b: [u8], off: u64) -> u64 {
+    let acc: u64 = 0u64
+    for i in 0u64..8u64 {
+        acc |= b[off + i].to_u64() << (i.to_u32() * 8u32)
+    }
+    acc
+}
+
+priv fn w2d_call_gdi_a(
+    va: u64,
+    rcx: u64,
+    rdx: u64,
+    r8: u64,
+    r9: u64,
+    rsp: u64,
+) -> Option<u64> needs { RunnerHostServices, RunnerBaseLayers } {
+    if !W2Dispatch.call_w2_shard_contains(WSHARD_WIN32U, va) {
+        return .None
+    }
+    let host_ctx = RunnerThreadLocal.get_wave_ctx()
+    match W2Dispatch.call_w2_shard(
+        WSHARD_WIN32U, host_ctx, va,
+        rcx, rdx, r8, r9, rsp,
+        0u64, 0u64, 0u64, 0u64, 0u64, 0u64, 0u64, 0u64,
+    ) {
+        .Continue(rax) => .Some(rax)
+        _ => .None
+    }
+}
+
+priv fn w2d_shared_set(
+    kind: u64,
+    guest_key: u64,
+    native_val: u64,
+    flags: u64,
+) needs { RunnerHostServices, RunnerBaseLayers } {
+    let .Some(ctx) = wave_host_ctx_clone(RunnerThreadLocal.get_wave_ctx()) else { return }
+    let dh = shard_table_direct_handle(ctx.shards)
+    if dh != 0u64 {
+        if port_wave_abi.shared_table_clone(dh) is .Some(sh) {
+            let key = wave_shared_handle_key(kind, guest_key)
+            sh.with { tbl =>
+                if tbl.claim<WaveSharedHandleTable>(WDIR_SLOT_SHARED_HANDLES, 0u64) is .Claimed { lease, value } {
+                    value.entries.insert(key.clone(), WaveSharedHandleEntry { native_val, flags, extra: [] })
+                    tbl.release<WaveSharedHandleTable>(WDIR_SLOT_SHARED_HANDLES, move lease, move value)
+                }
+            }
+            port_wave_abi.shared_table_release(move sh)
+        }
+    }
+    close_wave_host_ctx(move ctx)
+}
+
+priv fn w2d_shared_exists(kind: u64, guest_key: u64) -> bool needs { RunnerHostServices, RunnerBaseLayers } {
+    let .Some(ctx) = wave_host_ctx_clone(RunnerThreadLocal.get_wave_ctx()) else { return false }
+    let dh = shard_table_direct_handle(ctx.shards)
+    let found = if dh != 0u64 {
+        if port_wave_abi.shared_table_clone(dh) is .Some(sh) {
+            let key = wave_shared_handle_key(kind, guest_key)
+            let ok = sh.with { tbl =>
+                match tbl.claim<WaveSharedHandleTable>(WDIR_SLOT_SHARED_HANDLES, 0u64) {
+                    .Claimed { lease, value } => {
+                        let has = value.entries.contains(key)
+                        tbl.release<WaveSharedHandleTable>(WDIR_SLOT_SHARED_HANDLES, move lease, move value)
+                        has
+                    }
+                    .Reentrant | .Contended | .Invalid => false
+                }
+            }
+            port_wave_abi.shared_table_release(move sh)
+            ok
+        } else { false }
+    } else { false }
+    close_wave_host_ctx(move ctx)
+    found
+}
+
+priv fn w2d_shared_take(
+    kind: u64,
+    guest_key: u64,
+) -> Option<(u64, u64, Vec<u8>)> needs { RunnerHostServices, RunnerBaseLayers } {
+    let .Some(ctx) = wave_host_ctx_clone(RunnerThreadLocal.get_wave_ctx()) else { return .None }
+    let dh = shard_table_direct_handle(ctx.shards)
+    let out: Option<(u64, u64, Vec<u8>)> = if dh != 0u64 {
+        if port_wave_abi.shared_table_clone(dh) is .Some(sh) {
+            let key = wave_shared_handle_key(kind, guest_key)
+            let res: Option<(u64, u64, Vec<u8>)> = sh.with { tbl =>
+                match tbl.claim<WaveSharedHandleTable>(WDIR_SLOT_SHARED_HANDLES, 0u64) {
+                    .Claimed { lease, value } => {
+                        let r: Option<(u64, u64, Vec<u8>)> = if value.entries.remove(key) is .Some(ev) {
+                            .Some((ev.native_val, ev.flags, move ev.extra))
+                        } else { .None }
+                        tbl.release<WaveSharedHandleTable>(WDIR_SLOT_SHARED_HANDLES, move lease, move value)
+                        move r
+                    }
+                    .Reentrant | .Contended | .Invalid => .None
+                }
+            }
+            port_wave_abi.shared_table_release(move sh)
+            move res
+        } else { .None }
+    } else { .None }
+    close_wave_host_ctx(move ctx)
+    move out
+}
+
+priv fn w2d_is_gdi_a_locked() -> bool needs { RunnerHostServices, RunnerBaseLayers } {
+    w2d_shared_exists(W2D_SHK_GDI_A_LOCKED, w2d_thread_key())
+}
+
+priv fn w2d_ensure_uga_surface(h: RunnerHandle, hdc: u64) needs { RunnerHostServices, RunnerBaseLayers } {
+    if !win32_user_gdi_advapi.is_hdc_handle(hdc) { return }
+    let .Some(uga) = std.sync.Shared.with(h.inner) { ri_h => take_boxed_slot_mt(h, SLOT_UGA, ri_h.uga) } else { return }
+    win32_user_gdi_advapi.gdi_ensure_window_dc_surface(mut uga[0], hdc)
+    put_boxed_slot_with(h, SLOT_UGA, move uga) { ri_h, sg_h => put_boxed_slot_staged(ri_h.uga, sg_h) }
+}
+
+priv fn w2d_is_uga_simple_rop(rop: u32, allow_src: bool) -> bool {
+    rop == win32_user_gdi_advapi.PATCOPY
+        || rop == win32_user_gdi_advapi.BLACKNESS
+        || rop == win32_user_gdi_advapi.WHITENESS
+        || rop == win32_user_gdi_advapi.DSTINVERT
+        || (allow_src && rop == win32_user_gdi_advapi.SRCCOPY)
+}
+
+priv fn w2d_needs_shard_blt(
+    h: RunnerHandle,
+    dst: u64,
+    src: u64,
+    has_src: bool,
+    rop: u32,
+) -> bool needs { RunnerHostServices, RunnerBaseLayers } {
+    if !w2d_is_uga_simple_rop(rop, has_src) { return true }
+    if !win32_user_gdi_advapi.is_hdc_handle(dst) { return true }
+    if has_src && src != 0u64 && !win32_user_gdi_advapi.is_hdc_handle(src) { return true }
+    let .Some(uga) = std.sync.Shared.with(h.inner) { ri_h => take_boxed_slot_mt(h, SLOT_UGA, ri_h.uga) } else { return false }
+    let need = if win32_user_gdi_advapi.gdi_selection_handles(uga[0].gdi32, dst) is .Some((dbm, dbr, _, _)) {
+        if !win32_user_gdi_advapi.is_local_gdi_bitmap(uga[0].gdi32, dbm) {
+            true
+        } else if rop == win32_user_gdi_advapi.PATCOPY && !win32_user_gdi_advapi.is_local_gdi_brush(uga[0].gdi32, dbr) {
+            true
+        } else if has_src && src != 0u64 {
+            if win32_user_gdi_advapi.gdi_selection_handles(uga[0].gdi32, src) is .Some((sbm, _, _, _)) {
+                !win32_user_gdi_advapi.is_local_gdi_bitmap(uga[0].gdi32, sbm)
+            } else { false }
+        } else { false }
+    } else { false }
+    put_boxed_slot_with(h, SLOT_UGA, move uga) { ri_h, sg_h => put_boxed_slot_staged(ri_h.uga, sg_h) }
+    need
+}
+
+priv fn w2d_create_dib_section_mapped(
+    h: RunnerHandle,
+    hdc: u64,
+    info_va: u64,
+    usage: u32,
+    out_va: u64,
+    section: u64,
+    offset: u32,
+) -> u64 needs { RunnerHostServices, RunnerBaseLayers } {
+    if out_va != 0u64 {
+        if out_va > std.u64.MAX - 8u64
+            || !runner_subpage_probe(h, out_va, 8u64, true)
+            || !win32_rt_base.direct_probe_span(out_va, 8u64, true)
+        {
+            return 0u64
+        }
+        port_guest_mem.GuestMemSys.wr_u64(out_va, 0u64)
+    }
+    if (offset & 3u32) != 0u32 {
+        win32_rt_base.tls_set_last_error(87u32)
+        return 0u64
+    }
+    let .Ok(scratch) = try port_guest_mem.vm_alloc(0u64, 4096u64, port_guest_mem.PROT_RW, false) else {
+        win32_rt_base.tls_set_last_error(8u32)
+        return 0u64
+    }
+    defer { let _ = (try port_guest_mem.vm_free(scratch, 4096u64)).is_ok() }
+    let params = scratch
+    let sbi = scratch + 64u64
+    port_guest_mem.GuestMemSys.wr_u64(params + 0u64, out_va)
+    port_guest_mem.GuestMemSys.wr_u64(params + 8u64, section)
+    port_guest_mem.GuestMemSys.wr_u64(params + 16u64, offset.to_u64())
+    port_guest_mem.GuestMemSys.wr_u64(params + 24u64, 0u64)
+    port_guest_mem.GuestMemSys.wr_u64(params + 32u64, 0u64)
+    let .Some(length) = w2d_call_gdi_a(W2D_VA_CREATE_DIB_SECTION_MAPPED, hdc, info_va, usage.to_u64(), params, 0u64) else {
+        win32_rt_base.tls_set_last_error(50u32)
+        return 0u64
+    }
+    if length == 0u64 { return 0u64 }
+    let rep_q = port_wave_abi.WaveHostRep.zero()
+    let q_args: [u64; 5] = [section, 0u64, sbi, 24u64, 0u64]
+    let q_rc = wave_call_export(h, "ntdll.dll", "NtQuerySection", q_args, mut rep_q)
+    if q_rc != port_wave_abi.WAVE_HOST_OK || (rep_q.r0 & 0xFFFF_FFFFu64).to_u32().cast_signed() < 0i32 {
+        win32_rt_base.tls_set_last_error(87u32)
+        return 0u64
+    }
+    let sec_size = port_guest_mem.GuestMemSys.rd_u64(sbi + 16u64)
+    if offset.to_u64() > sec_size || length > sec_size - offset.to_u64() {
+        win32_rt_base.tls_set_last_error(87u32)
+        return 0u64
+    }
+    let aligned = (offset & 0xFFFF_0000u32).to_u64()
+    let prefix = offset.to_u64() - aligned
+    let rep_m = port_wave_abi.WaveHostRep.zero()
+    let m_args: [u64; 5] = [section, 2u64, 0u64, aligned, prefix + length]
+    let m_rc = wave_call_export(h, "kernel32.dll", "MapViewOfFile", m_args, mut rep_m)
+    let view = if m_rc == port_wave_abi.WAVE_HOST_OK { rep_m.r0 } else { 0u64 }
+    if view == 0u64 { return 0u64 }
+    port_guest_mem.GuestMemSys.wr_u64(params + 24u64, view)
+    port_guest_mem.GuestMemSys.wr_u64(params + 32u64, prefix)
+    let hbm = w2d_call_gdi_a(W2D_VA_CREATE_DIB_SECTION_MAPPED, hdc, info_va, usage.to_u64(), params, 0u64) ?? 0u64
+    if hbm == 0u64 {
+        let rep_u = port_wave_abi.WaveHostRep.zero()
+        let u_args: [u64; 1] = [view]
+        let _ = wave_call_export(h, "kernel32.dll", "UnmapViewOfFile", u_args, mut rep_u)
+        return 0u64
+    }
+    w2d_shared_set(W2D_SHK_DIB_VIEW, hbm, view, 1u64)
+    hbm
+}
+
+priv fn uga_gdi_tracks_counts(id: u32) -> bool {
+    id == win32_user_gdi_advapi.EXPORT_CREATE_COMPATIBLE_DC
+        || id == win32_user_gdi_advapi.EXPORT_DELETE_DC
+        || id == win32_user_gdi_advapi.EXPORT_DELETE_OBJECT
+        || id == W2D_ID_GET_DC
+        || id == W2D_ID_RELEASE_DC
+        || id == W2D_ID_CREATE_FONT_A
+        || id == W2D_ID_CREATE_FONT_INDIRECT_A
+        || id == W2D_ID_CREATE_DIB_SECTION
+        || id == W2D_ID_CREATE_PEN
+        || id == W2D_ID_CREATE_SOLID_BRUSH
+        || id == W2D_ID_CREATE_COMPAT_BITMAP
+        || id == W2D_ID_CREATE_BITMAP
+}
+
+priv fn uga_gdi_publish_counts(h: RunnerHandle) needs { RunnerHostServices, RunnerBaseLayers } {
+    let .Some(uga) = std.sync.Shared.with(h.inner) { ri_h => take_boxed_slot_mt(h, SLOT_UGA, ri_h.uga) } else { return }
+    let (dcs, bmps, bps, fnts) = win32_user_gdi_advapi.gdi_object_class_counts(uga[0].gdi32)
+    put_boxed_slot_with(h, SLOT_UGA, move uga) { ri_h, sg_h => put_boxed_slot_staged(ri_h.uga, sg_h) }
+    w2d_shared_set(
+        W2D_SHK_UGA_COUNTS, 0u64,
+        (dcs.to_u64() << 32u32) | bmps.to_u64(),
+        (bps.to_u64() << 32u32) | fnts.to_u64(),
+    )
+}
+
+/// Pre-dispatch hook invoked strictly before claiming `SLOT_UGA`.
+/// Returns `.Some(rax)` when handled directly; `.None` to continue into UGA.
+priv fn uga_gdi_pre_dispatch(
+    h: RunnerHandle,
+    id: u32,
+    rcx: u64,
+    rdx: u64,
+    r8: u64,
+    r9: u64,
+    rsp: u64,
+    a: win32_user_gdi_advapi.Win64Args,
+) -> Option<u64> needs { RunnerHostServices, RunnerBaseLayers } {
+    if id == W2D_ID_SELECT_OBJECT {
+        if rdx == 0u64 && rcx != 0u64 {
+            if w2d_shared_take(W2D_SHK_RESTORE_SYNC, rcx) is .Some((_, _, raw)) {
+                if raw.len() == 32u64 {
+                    let rb = raw.view_of()
+                    let bm = w2d_rd_u64_le(rb, 0u64)
+                    let br = w2d_rd_u64_le(rb, 8u64)
+                    let pn = w2d_rd_u64_le(rb, 16u64)
+                    let fn_h = w2d_rd_u64_le(rb, 24u64)
+                    let uga_opt = std.sync.Shared.with(h.inner) { ri_h => take_boxed_slot_mt(h, SLOT_UGA, ri_h.uga) }
+                    if uga_opt is .Some(uga) {
+                        win32_user_gdi_advapi.sync_dc_selection(mut uga[0].gdi32, rcx, bm, br, pn, fn_h)
+                        put_boxed_slot_with(h, SLOT_UGA, move uga) { ri_h, sg_h => put_boxed_slot_staged(ri_h.uga, sg_h) }
+                    }
+                }
+                return .Some(0u64)
+            }
+        }
+        if rcx == 0u64 || rdx == 0u64 { return .Some(0u64) }
+        if w2d_is_gdi_a_locked() { return .None }
+        let is_uga = win32_user_gdi_advapi.is_hdc_handle(rcx)
+        if !is_uga {
+            return .Some(w2d_call_gdi_a(W2D_VA_SELECT_OBJECT, rcx, rdx, 0u64, 0u64, 0u64) ?? 0u64)
+        }
+        let uga_opt = std.sync.Shared.with(h.inner) { ri_h => take_boxed_slot_mt(h, SLOT_UGA, ri_h.uga) }
+        let local_ty = if uga_opt is .Some(uga) {
+            let t = if uga[0].gdi32.is_live_dc(rcx) {
+                win32_user_gdi_advapi.local_selectable_object_type(uga[0].gdi32, rdx)
+            } else { 0xFFFFu32 }
+            put_boxed_slot_with(h, SLOT_UGA, move uga) { ri_h, sg_h => put_boxed_slot_staged(ri_h.uga, sg_h) }
+            t
+        } else { return .None }
+        if local_ty == 0xFFFFu32 { return .Some(0u64) }
+        if local_ty != 0u32 { return .None }
+        let saved_le = win32_rt_base.tls_get_last_error()
+        let ty = query_shard_gdi_object_type(h, rdx)
+        win32_rt_base.tls_set_last_error(saved_le)
+        if ty == 8u32 {
+            return .Some(w2d_call_gdi_a(W2D_VA_SELECT_OBJECT, rcx, rdx, 0u64, 0u64, 0u64) ?? 0u64)
+        }
+        if ty == 1u32 || ty == 2u32 || ty == 6u32 || ty == 7u32 || ty == 11u32 {
+            let a_prev = w2d_call_gdi_a(W2D_VA_SELECT_OBJECT, rcx, rdx, 0u64, 0u64, 0u64) ?? 0u64
+            if a_prev == 0u64 { return .Some(0u64) }
+            let uga_opt2 = std.sync.Shared.with(h.inner) { ri_h => take_boxed_slot_mt(h, SLOT_UGA, ri_h.uga) }
+            let prev = if uga_opt2 is .Some(uga) {
+                let p = win32_user_gdi_advapi.select_object_external(mut uga[0].gdi32, rcx, ty, rdx)
+                put_boxed_slot_with(h, SLOT_UGA, move uga) { ri_h, sg_h => put_boxed_slot_staged(ri_h.uga, sg_h) }
+                p
+            } else { 0u64 }
+            return .Some(prev)
+        }
+        return .Some(0u64)
+    }
+    if id == W2D_ID_GET_TEXT_EXTENT_32W {
+        let rep = port_wave_abi.WaveHostRep.zero()
+        let args: [u64; 7] = [rcx, rdx, r8, 0xFFFF_FFFFu64, 0u64, 0u64, r9]
+        if wave_call_export(h, "gdi32.dll", "GetTextExtentExPointW", args, mut rep) == port_wave_abi.WAVE_HOST_OK {
+            return .Some(rep.r0 & 0xFFFF_FFFFu64)
+        }
+        return .None
+    }
+    if id == W2D_ID_GET_OBJECT_A || id == W2D_ID_GET_OBJECT_W {
+        let wide = id == W2D_ID_GET_OBJECT_W
+        let cb = a.arg_i32(1)
+        let uga_opt = std.sync.Shared.with(h.inner) { ri_h => take_boxed_slot_mt(h, SLOT_UGA, ri_h.uga) }
+        let r_uga = if uga_opt is .Some(uga) {
+            let r = win32_user_gdi_advapi.get_object_gdi_ex(uga[0].gdi32, rcx, cb, r8, wide)
+            put_boxed_slot_with(h, SLOT_UGA, move uga) { ri_h, sg_h => put_boxed_slot_staged(ri_h.uga, sg_h) }
+            r
+        } else { return .None }
+        if r_uga != 0i32 || rcx == 0u64 || w2d_is_gdi_a_locked() {
+            return .Some(r_uga.cast_unsigned().to_u64())
+        }
+        let wf = if wide { 1u64 } else { 0u64 }
+        return .Some(w2d_call_gdi_a(W2D_VA_GET_OBJECT, rcx, rdx, r8, wf, 0u64) ?? 0u64)
+    }
+    if id == W2D_ID_GET_CURRENT_OBJECT {
+        if w2d_is_gdi_a_locked() { return .None }
+        let ty = (rdx & 0xFFFF_FFFFu64).to_u32()
+        if ty == 14u32 {
+            let rep = port_wave_abi.WaveHostRep.zero()
+            let args: [u64; 1] = [rcx]
+            if wave_call_export(h, "gdi32.dll", "GetColorSpace", args, mut rep) == port_wave_abi.WAVE_HOST_OK {
+                return .Some(rep.r0)
+            }
+            return .Some(0u64)
+        }
+        let is_uga = win32_user_gdi_advapi.is_hdc_handle(rcx)
+        if !is_uga || ty == 5u32 {
+            let v = w2d_call_gdi_a(W2D_VA_GET_CURRENT_OBJECT, rcx, rdx, 0u64, 0u64, 0u64) ?? 0u64
+            if v != 0u64 || !is_uga { return .Some(v) }
+        }
+        return .None
+    }
+    if id == win32_user_gdi_advapi.EXPORT_GET_DEVICE_CAPS {
+        if rcx == 0u64 || w2d_is_gdi_a_locked() { return .None }
+        if w2d_call_gdi_a(W2D_VA_GET_DEVICE_CAPS, rcx, rdx, 0u64, 0u64, 0u64) is .Some(v) {
+            if (v >> 32u32) != 0u64 {
+                return .Some(v & 0xFFFF_FFFFu64)
+            }
+        }
+        return .None
+    }
+    if id == W2D_ID_CREATE_DIB_SECTION {
+        let section = a.arg_u64(4)
+        if section == 0u64 || w2d_is_gdi_a_locked() { return .None }
+        let offset = a.arg_u32(5)
+        return .Some(w2d_create_dib_section_mapped(h, rcx, rdx, a.arg_u32(2), r9, section, offset))
+    }
+    if id == W2D_ID_SET_DIBITS_TO_DEVICE {
+        if w2d_is_gdi_a_locked() { return .None }
+        w2d_ensure_uga_surface(h, rcx)
+        return .Some(w2d_call_gdi_a(W2D_VA_SET_DIBITS_TO_DEVICE, rcx, rdx, r8, r9, rsp) ?? 0u64)
+    }
+    if id == W2D_ID_STRETCH_DIBITS {
+        if w2d_is_gdi_a_locked() { return .None }
+        w2d_ensure_uga_surface(h, rcx)
+        return .Some(w2d_call_gdi_a(W2D_VA_STRETCH_DIBITS, rcx, rdx, r8, r9, rsp) ?? 0u64)
+    }
+    if id == W2D_ID_PAT_BLT {
+        if w2d_is_gdi_a_locked() { return .None }
+        let rop = a.arg_u32(5)
+        if !w2d_needs_shard_blt(h, rcx, 0u64, false, rop) { return .None }
+        w2d_ensure_uga_surface(h, rcx)
+        return .Some(w2d_call_gdi_a(W2D_VA_PAT_BLT, rcx, rdx, r8, r9, rsp) ?? 0u64)
+    }
+    if id == W2D_ID_BIT_BLT {
+        if w2d_is_gdi_a_locked() { return .None }
+        let src = a.arg_u64(5)
+        let rop = a.arg_u32(8)
+        if !w2d_needs_shard_blt(h, rcx, src, true, rop) { return .None }
+        w2d_ensure_uga_surface(h, rcx)
+        if src != 0u64 { w2d_ensure_uga_surface(h, src) }
+        return .Some(w2d_call_gdi_a(W2D_VA_BIT_BLT, rcx, rdx, r8, r9, rsp) ?? 0u64)
+    }
+    .None
+}
+
+/// Post-dispatch hook invoked strictly after releasing `SLOT_UGA` and running
+/// any deferred `run_gdi_fallback`.
+priv fn uga_gdi_post_dispatch(
+    h: RunnerHandle,
+    id: u32,
+    rcx: u64,
+    rdx: u64,
+    rax: u64,
+) needs { RunnerHostServices, RunnerBaseLayers } {
+    if id == W2D_ID_CREATE_FONT_INDIRECT_A && rcx == 0u64 && rax != 0u64 && w2d_is_gdi_a_locked() {
+        let uga_opt = std.sync.Shared.with(h.inner) { ri_h => take_boxed_slot_mt(h, SLOT_UGA, ri_h.uga) }
+        if uga_opt is .Some(uga) {
+            win32_user_gdi_advapi.unregister_font_handle(mut uga[0].gdi32, rax)
+            put_boxed_slot_with(h, SLOT_UGA, move uga) { ri_h, sg_h => put_boxed_slot_staged(ri_h.uga, sg_h) }
+        }
+        return
+    }
+    if id == win32_user_gdi_advapi.EXPORT_DELETE_OBJECT && (rax & 0xFFFF_FFFFu64) != 0u64 && rcx != 0u64 {
+        let uga_opt = std.sync.Shared.with(h.inner) { ri_h => take_boxed_slot_mt(h, SLOT_UGA, ri_h.uga) }
+        if uga_opt is .Some(uga) {
+            win32_user_gdi_advapi.unregister_font_handle(mut uga[0].gdi32, rcx)
+            put_boxed_slot_with(h, SLOT_UGA, move uga) { ri_h, sg_h => put_boxed_slot_staged(ri_h.uga, sg_h) }
+        }
+        if rax != 0u64 && uga_gdi_tracks_counts(id) {
+            uga_gdi_publish_counts(h)
+        }
+        if w2d_shared_take(W2D_SHK_DIB_VIEW, rcx) is .Some((view, _, _)) && view != 0u64 {
+            let saved_le = win32_rt_base.tls_get_last_error()
+            let rep = port_wave_abi.WaveHostRep.zero()
+            let args: [u64; 1] = [view]
+            let _ = wave_call_export(h, "kernel32.dll", "UnmapViewOfFile", args, mut rep)
+            win32_rt_base.tls_set_last_error(saved_le)
+        }
+        return
+    }
+    if rax != 0u64 && uga_gdi_tracks_counts(id) {
+        uga_gdi_publish_counts(h)
+    }
+    if rax == 0u64 || w2d_is_gdi_a_locked() { return }
+    if id == win32_user_gdi_advapi.EXPORT_CREATE_COMPATIBLE_DC || id == W2D_ID_GET_DC {
+        let saved_le = win32_rt_base.tls_get_last_error()
+        let _ = w2d_call_gdi_a(W2D_VA_SYNC_DC_CREATED, rax, 0u64, 0u64, 0u64, 0u64)
+        win32_rt_base.tls_set_last_error(saved_le)
+    } else if id == win32_user_gdi_advapi.EXPORT_DELETE_DC && (rax & 0xFFFF_FFFFu64) != 0u64 {
+        if win32_user_gdi_advapi.is_hdc_handle(rcx) {
+            let saved_le = win32_rt_base.tls_get_last_error()
+            let _ = w2d_call_gdi_a(W2D_VA_ON_DC_DELETED, rcx, 0u64, 0u64, 0u64, 0u64)
+            win32_rt_base.tls_set_last_error(saved_le)
+        }
+    } else if id == W2D_ID_RELEASE_DC && (rax & 0xFFFF_FFFFu64) != 0u64 {
+        if win32_user_gdi_advapi.is_hdc_handle(rdx) {
+            let saved_le = win32_rt_base.tls_get_last_error()
+            let _ = w2d_call_gdi_a(W2D_VA_ON_DC_DELETED, rdx, 0u64, 0u64, 0u64, 0u64)
+            win32_rt_base.tls_set_last_error(saved_le)
+        }
+    } else if id == W2D_ID_SELECT_OBJECT {
+        let uga_opt = std.sync.Shared.with(h.inner) { ri_h => take_boxed_slot_mt(h, SLOT_UGA, ri_h.uga) }
+        let local_ty = if uga_opt is .Some(uga) {
+            let t = win32_user_gdi_advapi.local_selectable_object_type(uga[0].gdi32, rdx)
+            put_boxed_slot_with(h, SLOT_UGA, move uga) { ri_h, sg_h => put_boxed_slot_staged(ri_h.uga, sg_h) }
+            t
+        } else { 0u32 }
+        if local_ty != 0u32 {
+            let saved_le = win32_rt_base.tls_get_last_error()
+            let _ = w2d_call_gdi_a(W2D_VA_SYNC_DC_SELECTED, rcx, local_ty.to_u64(), rdx, 0u64, 0u64)
+            win32_rt_base.tls_set_last_error(saved_le)
+        }
+    }
+}

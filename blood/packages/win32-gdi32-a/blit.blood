@@ -179,7 +179,7 @@ pub fn sample_stretch_pixel(
 // `StretchBlt` & `GdiTransparentBlt`
 // ---------------------------------------------------------------------------
 
-priv fn copy_pixels_impl(
+pub fn copy_pixels_impl(
     mut state: Gdi32AState,
     dst_hdc: u64,
     dst_dc: DcState,
@@ -192,6 +192,7 @@ priv fn copy_pixels_impl(
     key: u32,
     brush: BrushData,
     mode: u8,
+    cov: Option<RleCoverage>,
 ) -> i32 needs { port_guest_mem.GuestMemSys, Gdi32AHost } {
     if !bm_valid_pixels(dst_bm, true) || !bm_valid_pixels(src_bm, false)
         || !bm_is_valid_bpp(dst_bm.bpp) || !bm_is_valid_bpp(src_bm.bpp)
@@ -241,7 +242,7 @@ priv fn copy_pixels_impl(
         let col = x0
         while col < x2 {
             let sx = if flip_x { dst_w - 1i64 - col } else { col }
-            if sample_stretch_pixel(src_bm, sx_start, sy_start, src_w, src_h, dst_w, dst_h, sx, sy, stretch_mode, adj, icm_hdc, .None) is .Some(sp) {
+            if sample_stretch_pixel(src_bm, sx_start, sy_start, src_w, src_h, dst_w, dst_h, sx, sy, stretch_mode, adj, icm_hdc, cov) is .Some(sp) {
                 tmp_px.push(rgba_to_u32(sp))
                 tmp_ok.push(1u8)
             } else {
@@ -270,7 +271,7 @@ priv fn copy_pixels_impl(
     WIN32_TRUE
 }
 
-priv fn transfer_impl(
+pub fn transfer_impl(
     mut state: Gdi32AState,
     dst: u64, x_in: i32, y_in: i32, cx_in: i32, cy_in: i32,
     src: u64, x1_in: i32, y1_in: i32, w1_in: i32, h1_in: i32,
@@ -323,7 +324,7 @@ priv fn transfer_impl(
     }
     let ok = copy_pixels_impl(
         mut state, dst, dst_dc, mut dst_lease.bm, x, y, cx, cy,
-        src_snap, x1, y1, w1, h1, rop, has_key, key, brush, mode,
+        src_snap, x1, y1, w1, h1, rop, has_key, key, brush, mode, .None,
     )
     checkin_bitmap(mut state, move dst_lease, ok != WIN32_FALSE)
     ok

@@ -13,7 +13,12 @@
 namespace win32_gdi32_b
 
 priv const EXPORT_ID_ENUM_ENH_META_FILE: u64 = 35u64
+priv const EXPORT_ID_ENUM_ICM_PROFILES_A: u64 = 42u64
+priv const EXPORT_ID_ENUM_ICM_PROFILES_W: u64 = 43u64
 priv const EXPORT_ID_ENUM_META_FILE: u64 = 44u64
+priv const EXPORT_ID_ESCAPE: u64 = 45u64
+priv const EXPORT_ID_START_DOC_A: u64 = 159u64
+priv const EXPORT_ID_START_DOC_W: u64 = 160u64
 
 /// Ownership-transfer lease over `Gdi32BState` (matches
 /// `gen_win32_shards.py` `"lease_service": true` contract).
@@ -411,8 +416,176 @@ priv fn enum_meta_file_unlocked(
     .Handled(ret_i32(wmf_complete(result)))
 }
 
-/// Dispatch `EnumEnhMetaFile` and `EnumMetaFile` without holding the
-/// `Gdi32BState` slot lease across guest record-visitor callbacks.
+priv fn start_doc_unlocked(
+    hdc: u64,
+    info: u64,
+    ansi: bool,
+) -> Gdi32BUnlockedResult needs { port_guest_mem.GuestMemSys, Gdi32BHost, Gdi32BStateLease } {
+    let .Some(s0) = Gdi32BStateLease.take() else { return .StateUnavailable }
+    if s0.destroyed {
+        Gdi32BStateLease.put(move s0)
+        return .Fallback
+    }
+    let title = match read_doc_name(info, ansi) {
+        .Ok(v) => move v
+        .Err(e) => {
+            Gdi32BStateLease.put(move s0)
+            return .Handled(ret_i32(sp_failed(e)))
+        }
+    }
+    if lookup_dc_snapshot(s0, hdc).is_none() {
+        Gdi32BStateLease.put(move s0)
+        return .Handled(ret_i32(sp_failed(ERR_INVALID_HANDLE)))
+    }
+    let pdc = s0.print_dcs.lookup(hdc) ?? PrintDcState {}
+    if pdc.starting || s0.print_jobs.contains(hdc) {
+        Gdi32BStateLease.put(move s0)
+        return .Handled(ret_i32(SP_ERROR))
+    }
+    pdc.starting = true
+    pdc.start_cancelled = false
+    let cb = pdc.abort_proc
+    s0.print_dcs.insert(hdc, pdc)
+    if cb != 0u64 {
+        if !Gdi32BHost.valid_callback(cb) {
+            let p2 = s0.print_dcs.lookup(hdc) ?? PrintDcState {}
+            p2.starting = false
+            s0.print_dcs.insert(hdc, p2)
+            Gdi32BStateLease.put(move s0)
+            return .Handled(ret_i32(sp_failed(ERR_INVALID_PARAMETER)))
+        }
+        Gdi32BStateLease.put(move s0)
+        let rc = (Gdi32BHost.call_guest5(cb, hdc, 0u64, 0u64, 0u64, 0u64) & 0xFFFF_FFFFu64).to_u32().cast_signed()
+        let .Some(s1) = Gdi32BStateLease.take() else { return .StateUnavailable }
+        let p2 = s1.print_dcs.lookup(hdc) ?? PrintDcState {}
+        p2.starting = false
+        if rc == 0i32 {
+            p2.print_aborted = true
+            s1.print_dcs.insert(hdc, p2)
+            Gdi32BStateLease.put(move s1)
+            return .Handled(0u64)
+        }
+        s1.print_dcs.insert(hdc, p2)
+        let job = start_doc_finish(mut s1, hdc, title.view_of())
+        Gdi32BStateLease.put(move s1)
+        return .Handled(ret_i32(job))
+    }
+    let p2 = s0.print_dcs.lookup(hdc) ?? PrintDcState {}
+    p2.starting = false
+    s0.print_dcs.insert(hdc, p2)
+    let job = start_doc_finish(mut s0, hdc, title.view_of())
+    Gdi32BStateLease.put(move s0)
+    .Handled(ret_i32(job))
+}
+
+priv fn escape_start_doc_unlocked(
+    hdc: u64,
+    n: i32,
+    input: u64,
+    doc: u64,
+) -> Gdi32BUnlockedResult needs { port_guest_mem.GuestMemSys, Gdi32BHost, Gdi32BStateLease } {
+    if n < 0i32 || n >= 32768i32 {
+        return .Handled(ret_i32(sp_failed(ERR_INVALID_PARAMETER)))
+    }
+    let w0: u64 = 40u64
+    let w2: u64 = 0u64
+    let w3: u64 = 0u64
+    let w4: u64 = 0u64
+    if doc != 0u64 {
+        if !span_ok(doc, 40u64) { return .Handled(ret_i32(sp_failed(ERR_INVALID_PARAMETER))) }
+        w0 = rd_u64(doc) ?? 0u64
+        w2 = rd_u64(doc + 16u64) ?? 0u64
+        w3 = rd_u64(doc + 24u64) ?? 0u64
+        w4 = rd_u64(doc + 32u64) ?? 0u64
+    }
+    let name_len = if input == 0u64 { 0u64 } else { n.to_u64() }
+    let .Some(s0) = Gdi32BStateLease.take() else { return .StateUnavailable }
+    if s0.destroyed {
+        Gdi32BStateLease.put(move s0)
+        return .Fallback
+    }
+    let .Some(scratch) = guest_vm_alloc_zero(mut s0, 40u64 + name_len + 1u64) else {
+        Gdi32BStateLease.put(move s0)
+        return .Handled(ret_i32(sp_failed(ERR_NOT_ENOUGH_MEMORY)))
+    }
+    let scratch_va = scratch.va
+    let name_va = 0u64
+    if input != 0u64 {
+        let .Some(raw) = rd_bytes(input, name_len) else {
+            guest_vm_free(mut s0, scratch_va)
+            Gdi32BStateLease.put(move s0)
+            return .Handled(ret_i32(sp_failed(ERR_INVALID_PARAMETER)))
+        }
+        name_va = scratch_va + 40u64
+        let _ = wr_bytes(name_va, raw.view_of())
+        let _ = wr_u8(name_va + name_len, 0u8)
+    }
+    let _ = wr_u64(scratch_va, w0)
+    let _ = wr_u64(scratch_va + 8u64, name_va)
+    let _ = wr_u64(scratch_va + 16u64, w2)
+    let _ = wr_u64(scratch_va + 24u64, w3)
+    let _ = wr_u64(scratch_va + 32u64, w4)
+    Gdi32BStateLease.put(move s0)
+    let sd = start_doc_unlocked(hdc, scratch_va, true)
+    g32b_vm_free_unlocked(scratch_va)
+    let job = match sd {
+        .Handled(v) => (v & 0xFFFF_FFFFu64).to_u32().cast_signed()
+        .StateUnavailable => return .StateUnavailable
+        .Fallback => return .Fallback
+    }
+    if job <= 0i32 { return .Handled(ret_i32(job)) }
+    let .Some(s1) = Gdi32BStateLease.take() else { return .StateUnavailable }
+    let rc = gdi_start_page(mut s1, hdc)
+    Gdi32BStateLease.put(move s1)
+    .Handled(ret_i32(rc))
+}
+
+priv fn enum_icm_profiles_unlocked(
+    hdc: u64,
+    callback: u64,
+    param: i64,
+    wide: bool,
+) -> Gdi32BUnlockedResult needs { port_guest_mem.GuestMemSys, Gdi32BHost, Gdi32BStateLease } {
+    if callback == 0u64 { return .Handled(ret_i32(-1i32)) }
+    let .Some(s0) = Gdi32BStateLease.take() else { return .StateUnavailable }
+    if s0.destroyed {
+        Gdi32BStateLease.put(move s0)
+        return .Fallback
+    }
+    let .Some(profile) = profile_for_dc(s0, hdc) else {
+        Gdi32BStateLease.put(move s0)
+        return .Handled(ret_i32(-1i32))
+    }
+    let units = win32_rt_base.utf8_to_utf16_units(profile.path)
+    units.push(0u16)
+    let payload = if wide {
+        utf16_units_to_le_bytes(units.view_of())
+    } else {
+        let .Ok(pair) = cp_encode_from_utf16(0u32, units.view_of()) else {
+            Gdi32BStateLease.put(move s0)
+            return .Handled(ret_i32(-1i32))
+        }
+        move pair.0
+    }
+    if !Gdi32BHost.valid_callback(callback) {
+        Gdi32BStateLease.put(move s0)
+        return .Handled(ret_i32(-1i32))
+    }
+    let .Some(buf) = guest_vm_alloc_zero(mut s0, payload.len()) else {
+        Gdi32BStateLease.put(move s0)
+        return .Handled(ret_i32(-1i32))
+    }
+    let buf_va = buf.va
+    let _ = wr_bytes(buf_va, payload.view_of())
+    Gdi32BStateLease.put(move s0)
+    let rc = (Gdi32BHost.call_guest5(callback, buf_va, param.cast_unsigned(), 0u64, 0u64, 0u64) & 0xFFFF_FFFFu64).to_u32().cast_signed()
+    g32b_vm_free_unlocked(buf_va)
+    .Handled(ret_i32(rc))
+}
+
+/// Dispatch `EnumEnhMetaFile`, `EnumMetaFile`, `StartDocA`/`W`,
+/// `Escape(STARTDOC)`, and `EnumICMProfilesA`/`W` without holding the
+/// `Gdi32BState` slot lease across guest callbacks.
 pub fn try_dispatch_unlocked(
     va: u64,
     a: Win64Args,
@@ -423,6 +596,21 @@ pub fn try_dispatch_unlocked(
         }
         .Some(id) if id == EXPORT_ID_ENUM_META_FILE => {
             enum_meta_file_unlocked(a.rcx, a.rdx, a.r8, a.r9.cast_signed())
+        }
+        .Some(id) if id == EXPORT_ID_START_DOC_A => {
+            start_doc_unlocked(a.rcx, a.rdx, true)
+        }
+        .Some(id) if id == EXPORT_ID_START_DOC_W => {
+            start_doc_unlocked(a.rcx, a.rdx, false)
+        }
+        .Some(id) if id == EXPORT_ID_ESCAPE && (a.rdx & 0xFFFF_FFFFu64) == 10u64 => {
+            escape_start_doc_unlocked(a.rcx, (a.r8 & 0xFFFF_FFFFu64).to_u32().cast_signed(), a.r9, a.arg(4u64))
+        }
+        .Some(id) if id == EXPORT_ID_ENUM_ICM_PROFILES_A => {
+            enum_icm_profiles_unlocked(a.rcx, a.rdx, a.r8.cast_signed(), false)
+        }
+        .Some(id) if id == EXPORT_ID_ENUM_ICM_PROFILES_W => {
+            enum_icm_profiles_unlocked(a.rcx, a.rdx, a.r8.cast_signed(), true)
         }
         _ => .Fallback
     }

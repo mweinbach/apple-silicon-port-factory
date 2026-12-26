@@ -214,7 +214,39 @@ priv fn client_slot_busy(state: Gdi32AState, slot: u64) -> bool {
             return true
         }
     }
+    for k in state.dcs.keys_view() {
+        if (k & 0xFFFFu64) == slot { return true }
+    }
     false
+}
+
+/// Allocate a shared 16-bit client/region/DC slot `(gen << 24) | kind | slot`
+/// (`1 <= gen <= 2`, `1 <= slot <= 65535`). Returns `0` when all slots are full.
+pub fn alloc_client_slot(mut state: Gdi32AState, kind: u32) -> u64 {
+    let start = state.client_slots.cursor
+    let chosen: u32 = 0u32
+    for step in 0u32..CLIENT_SLOTS_MAX {
+        let cand = ((start + step) % CLIENT_SLOTS_MAX) + 1u32
+        if !client_slot_busy(state, cand.to_u64()) {
+            chosen = cand
+            state.client_slots.cursor = cand % CLIENT_SLOTS_MAX
+            break
+        }
+    }
+    if chosen == 0u32 { return 0u64 }
+    let slot = chosen.to_u64()
+    let word = slot >> 6u64
+    let bit = 1u64 << (slot & 63u64)
+    let prev_word = if word < state.client_slots.generations.len() {
+        state.client_slots.generations[word]
+    } else {
+        0u64
+    }
+    let gen: u64 = if (prev_word & bit) != 0u64 { 2u64 } else { 1u64 }
+    if word < state.client_slots.generations.len() {
+        state.client_slots.generations[word] = prev_word ^ bit
+    }
+    (gen << 24u64) | kind.to_u64() | slot
 }
 
 pub fn client_create_object(mut state: Gdi32AState, kind: u32) -> u64 needs { port_guest_mem.GuestMemSys } {
@@ -229,33 +261,11 @@ pub fn client_create_object(mut state: Gdi32AState, kind: u32) -> u64 needs { po
         set_last_error(ERR_INVALID_PARAMETER)
         return 0u64
     }
-    let start = state.client_slots.cursor
-    let chosen: u32 = 0u32
-    for step in 0u32..CLIENT_SLOTS_MAX {
-        let cand = ((start + step) % CLIENT_SLOTS_MAX) + 1u32
-        if !client_slot_busy(state, cand.to_u64()) {
-            chosen = cand
-            state.client_slots.cursor = cand % CLIENT_SLOTS_MAX
-            break
-        }
-    }
-    if chosen == 0u32 {
+    let h = alloc_client_slot(mut state, kind)
+    if h == 0u64 {
         set_last_error(ERR_NOT_ENOUGH_MEMORY)
         return 0u64
     }
-    let slot = chosen.to_u64()
-    let word = slot >> 6u64
-    let bit = 1u64 << (slot & 63u64)
-    let prev_word = if word < state.client_slots.generations.len() {
-        state.client_slots.generations[word]
-    } else {
-        0u64
-    }
-    let gen: u64 = if (prev_word & bit) != 0u64 { 2u64 } else { 1u64 }
-    if word < state.client_slots.generations.len() {
-        state.client_slots.generations[word] = prev_word ^ bit
-    }
-    let h = (gen << 24u64) | kind.to_u64() | slot
     state.client_slots.handles.insert(h, obj_type)
     let _ = GDI32A_CLIENT_TAG
     let _ = NTGDI_OBJ_DC
@@ -270,6 +280,51 @@ pub fn client_delete_object(mut state: Gdi32AState, handle: u64) -> i32 needs { 
         set_last_error(ERR_INVALID_HANDLE)
         WIN32_FALSE
     }
+}
+
+/// `NtGdiGetEntry` `_ENTRY` snapshot supporting lazy `RGNATTR` allocation and
+/// `GreEncodeUserModePointer` obfuscation for live `OBJ_REGION` slots.
+pub fn client_entry_bytes_mut(
+    mut state: Gdi32AState,
+    index: u32,
+    owner_pid: u32,
+) -> Option<Vec<u8>> needs { port_guest_mem.GuestMemSys } {
+    let slot = (index & 0xFFFFu32).to_u64()
+    if slot == 0u64 { return .None }
+    let owner = owner_pid & (3u32 ^ 0xFFFF_FFFFu32)
+    for gen in 1u64..3u64 {
+        let full_index = slot | (gen << 16u64)
+        let h_rgn = (gen << 24u64) | 0x04_0000u64 | slot
+        if move state.regions.remove(h_rgn) is .Some(r) {
+            if r.attr_va == 0u64 {
+                if (try port_guest_mem.vm_alloc(0u64, 4096u64, port_guest_mem.PROT_RW, false)) is .Ok(va) {
+                    let _ = wr_u32(va, 0x10u32) // ATTR_RGN_VALID
+                    let _ = wr_u32(va + 4u64, region_complexity(r.data).cast_unsigned())
+                    let _ = wr_rect(va + 8u64, r.data.extents)
+                    r.attr_va = va
+                    r.attr_len = 4096u64
+                } else {
+                    state.regions.insert(h_rgn, move r)
+                    return .None
+                }
+            }
+            let ptr = r.attr_va
+            state.regions.insert(h_rgn, move r)
+            let cookie = client_init_cookie(mut state)
+            let rot = (cookie & 63u64).to_u32()
+            let x = ptr ^ cookie
+            let enc = if rot == 0u32 { x } else { (x >> rot) | (x << (64u32 - rot)) }
+            let out: Vec<u8> = Vec.with_capacity(24u64)
+            push_u64_le(mut out, 0xFF00_0000_0000_0000u64 | full_index)
+            push_u32_le(mut out, owner)
+            push_u16_le(mut out, ((h_rgn >> 16u64) & 0xFFFFu64).to_u16())
+            out.push(4u8)
+            out.push(0u8)
+            push_u64_le(mut out, enc)
+            return .Some(move out)
+        }
+    }
+    client_entry_bytes(state, index, owner_pid)
 }
 
 /// Hostless 24-byte `NtGdiGetEntry` `_ENTRY` snapshot for `index` (`slot = index & 0xffff`).

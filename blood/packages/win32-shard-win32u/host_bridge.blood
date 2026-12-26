@@ -14,6 +14,15 @@ priv fn bridge_gdi32_a(
     port_guest_mem.GuestMemSys,
     port_wave_abi.WaveHostSys,
 } {
+    let gdc_va = win32_gdi32_a.INTERNAL_DELETE_DC_VA
+        + (win32_gdi32_a.INTERNAL_SLOT_GET_DEVICE_CAPS.to_u64() * win32_gdi32_a.DISPATCH_STRIDE)
+    let tk = wb2d_thread_key()
+    let _ = wb_shared_reg_le(WB2D_SHK_GDI_A_LOCKED, tk, 1u64, 0u64)
+    if req.va == gdc_va {
+        let caps_rax = wb2d_get_device_caps_internal(st, req.rcx, wb_i32(req.rdx))
+        wb_shared_remove_le(WB2D_SHK_GDI_A_LOCKED, tk)
+        return port_wave_abi.WaveCallReply.continue_rax(caps_rax)
+    }
     let snap = wb_v3_capture_gdi_a_snap(st, req.rcx)
     let pending: std.sync.Shared<std.sync.Mutex<Vec<WbPendingTextBlit>>> = std.sync.Shared.new(std.sync.Mutex.new([]))
     let rep = provide { WaveGdi32AHost(sh.share(), move snap, pending.share()) } {
@@ -27,6 +36,8 @@ priv fn bridge_gdi32_a(
     if !blits.is_empty() {
         wb_v3_flush_pending_blits(mut st, blits.view_of())
     }
+    wb2d_on_gdi_a_post(sh, st, req, mut rep)
+    wb_shared_remove_le(WB2D_SHK_GDI_A_LOCKED, tk)
     rep
 }
 
@@ -57,9 +68,11 @@ priv fn bridge_gdi32_b(
     port_guest_mem.GuestMemSys,
     port_wave_abi.WaveHostSys,
 } {
-    provide { WaveGdi32BHost(sh.share()) } {
+    let rep = provide { WaveGdi32BHost(sh.share()) } {
         dispatch_body_gdi32_b(mut st, req)
     }
+    wb2d_on_gdi_b_post(sh, mut st, req, mut rep)
+    rep
 }
 
 priv fn try_bridge_unlocked_win32u_core(

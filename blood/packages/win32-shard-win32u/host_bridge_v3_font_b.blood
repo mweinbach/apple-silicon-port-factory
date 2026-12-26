@@ -164,6 +164,12 @@ priv fn wb_v3_b_dc_resolve_font(
     port_guest_mem.GuestMemSys,
     port_wave_abi.WaveHostSys,
 } {
+    if wb2d_is_uga_dc(hdc) {
+        let u_hf = wb_fwd(port_wave_abi.WAVE_OP_GDI32_OBJECT_OP, 5u64, [hdc, WB_OBJ_FONT.to_u64()]) ?? 0u64
+        if u_hf != 0u64 {
+            if wb_v3_b_font_data(sh, u_hf) is .Some(fe) { return .Some(move fe) }
+        }
+    }
     let hf = sib_gdi_a_cur_obj(sh, hdc, WB_OBJ_FONT)
     if sib_gdi_a_dc_font(sh, hdc) is .Some(fi) {
         let f = move fi
@@ -246,6 +252,21 @@ priv fn wb_v3_b_dc_snapshot(
 } {
     if sib_gdi_a_dc_snapshot(sh, hdc) is .Some(s) {
         let snap = move s
+        if wb2d_is_uga_dc(hdc) {
+            let saved_u = win32_rt_base.tls_get_last_error()
+            let uhf = wb_fwd(port_wave_abi.WAVE_OP_GDI32_OBJECT_OP, 5u64, [hdc, WB_OBJ_FONT.to_u64()]) ?? 0u64
+            let uhbm = wb_fwd(port_wave_abi.WAVE_OP_GDI32_OBJECT_OP, 5u64, [hdc, WB_OBJ_BITMAP.to_u64()]) ?? 0u64
+            let uhp = wb_fwd(port_wave_abi.WAVE_OP_GDI32_OBJECT_OP, 5u64, [hdc, 1u64]) ?? 0u64
+            let uhb = wb_fwd(port_wave_abi.WAVE_OP_GDI32_OBJECT_OP, 5u64, [hdc, 2u64]) ?? 0u64
+            win32_rt_base.tls_set_last_error(saved_u)
+            if uhf != 0u64 { snap.font_handle = uhf }
+            if uhp != 0u64 { snap.pen_handle = uhp }
+            if uhb != 0u64 { snap.brush_handle = uhb }
+            if uhbm != 0u64 && uhbm != snap.bitmap_handle {
+                snap.bitmap_handle = uhbm
+                snap.bitmap_valid_write = false
+            }
+        }
         wb_v3_hydrate_ext_bitmap(mut snap)
         wb_v3_apply_dc_shared_attrs(hdc, mut snap)
         return .Some(move snap)

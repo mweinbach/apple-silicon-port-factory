@@ -785,17 +785,20 @@ priv fn wb_mscms_open_mem(bytes: [u8]) -> u64 needs {
     port_wave_abi.WaveHostSys,
 } {
     let data = wb_stage_bytes(bytes)
-    let prof = wb_alloc(16u64)
+    let prof = wb_alloc(24u64)
     if data.0 == 0u64 || prof == 0u64 {
         wb_free(data.0, data.1)
-        wb_free(prof, 16u64)
+        wb_free(prof, 24u64)
         return 0u64
     }
+    // Win64 `PROFILE`: `dwType` (+0, u32), `pProfileData` (+8, u64), `cbDataSize` (+16, u32).
     port_guest_mem.GuestMemSys.wr_u32(prof, 2u32)
-    port_guest_mem.GuestMemSys.wr_u64(prof + 4u64, data.0)
-    port_guest_mem.GuestMemSys.wr_u32(prof + 12u64, bytes.len().to_u32())
+    port_guest_mem.GuestMemSys.wr_u32(prof + 4u64, 0u32)
+    port_guest_mem.GuestMemSys.wr_u64(prof + 8u64, data.0)
+    port_guest_mem.GuestMemSys.wr_u32(prof + 16u64, bytes.len().to_u32())
+    port_guest_mem.GuestMemSys.wr_u32(prof + 20u64, 0u32)
     let h = wb_call("mscms.dll", "OpenColorProfileW", [prof, 1u64, 1u64, 3u64]) ?? 0u64
-    wb_free(prof, 16u64)
+    wb_free(prof, 24u64)
     wb_free(data.0, data.1)
     h
 }
@@ -805,17 +808,20 @@ priv fn wb_mscms_open_file(win_path: str) -> u64 needs {
     port_wave_abi.WaveHostSys,
 } {
     let ps = wb_stage_wstr(win_path)
-    let prof = wb_alloc(16u64)
+    let prof = wb_alloc(24u64)
     if ps.0 == 0u64 || prof == 0u64 {
         wb_free(ps.0, ps.1)
-        wb_free(prof, 16u64)
+        wb_free(prof, 24u64)
         return 0u64
     }
+    // Win64 `PROFILE`: `dwType` (+0, u32), `pProfileData` (+8, u64), `cbDataSize` (+16, u32).
     port_guest_mem.GuestMemSys.wr_u32(prof, 1u32)
-    port_guest_mem.GuestMemSys.wr_u64(prof + 4u64, ps.0)
-    port_guest_mem.GuestMemSys.wr_u32(prof + 12u64, ps.1.to_u32())
+    port_guest_mem.GuestMemSys.wr_u32(prof + 4u64, 0u32)
+    port_guest_mem.GuestMemSys.wr_u64(prof + 8u64, ps.0)
+    port_guest_mem.GuestMemSys.wr_u32(prof + 16u64, ps.1.to_u32())
+    port_guest_mem.GuestMemSys.wr_u32(prof + 20u64, 0u32)
     let h = wb_call("mscms.dll", "OpenColorProfileW", [prof, 1u64, 1u64, 3u64]) ?? 0u64
-    wb_free(prof, 16u64)
+    wb_free(prof, 24u64)
     wb_free(ps.0, ps.1)
     h
 }

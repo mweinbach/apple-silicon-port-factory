@@ -514,7 +514,7 @@ priv fn sib_gdi_a_client_entry(
         match tbl.claim<Vec<win32_gdi32_a.Gdi32AState>>(SLOT_GDI32_A, WB_SIB_TIMEOUT_NS) {
             .Claimed { lease, value } => {
                 let res: Option<Vec<u8>> = if !value.is_empty() {
-                    win32_gdi32_a.client_entry_bytes(value[0u64], index, pid)
+                    win32_gdi32_a.client_entry_bytes_mut(mut value[0u64], index, pid)
                 } else {
                     .None
                 }
@@ -592,6 +592,9 @@ priv fn wb_call_gdi32_internal(
                     .Invalid | .Reentrant | .Contended => 0i32
                 }
             }
+            if r != 0i32 && (h & 0x00FF_0000u64) == 0x0026_0000u64 {
+                wb2d_delete_wmf_quiet(sh, h)
+            }
             .Some(wb_i32_u64(r))
         }
         "init_cookie" => {
@@ -658,21 +661,32 @@ priv fn wb_call_gdi32_internal(
         }
         "delete_object_local" => {
             let h = wb_arg(args, 0u64)
-            let r = sh.with { tbl =>
+            let (r, deleted_font): (i32, bool) = sh.with { tbl =>
                 match tbl.claim<Vec<win32_gdi32_a.Gdi32AState>>(SLOT_GDI32_A, WB_SIB_TIMEOUT_NS) {
                     .Claimed { lease, value } => {
-                        let v = if !value.is_empty() {
-                            win32_gdi32_a.delete_internal_object_local(mut value[0u64], h)
+                        let res: (i32, bool) = if !value.is_empty() {
+                            let was_font = value[0u64].fonts.contains(h)
+                            let v = win32_gdi32_a.delete_internal_object_local(mut value[0u64], h)
+                            (v, was_font && v != 0i32 && !value[0u64].fonts.contains(h))
                         } else {
-                            0i32
+                            (0i32, false)
                         }
                         tbl.release<Vec<win32_gdi32_a.Gdi32AState>>(SLOT_GDI32_A, move lease, move value)
-                        v
+                        res
                     }
-                    .Invalid | .Reentrant | .Contended => 0i32
+                    .Invalid | .Reentrant | .Contended => (0i32, false)
                 }
             }
-            .Some(wb_i32_u64(r))
+            if deleted_font {
+                wb_v3_font_clear_design(h)
+                sib_gdi_b_on_font_deleted(sh, h)
+            }
+            let out = if r == 0i32 && (h >> 32u32) == 0xA553_4D46u64 {
+                wb2d_delete_server_mf(sh, h)
+            } else {
+                r
+            }
+            .Some(wb_i32_u64(out))
         }
         "create_dibitmap_internal" => {
             let hdc = wb_arg(args, 0u64)
@@ -718,6 +732,8 @@ priv fn wb_call_gdi32_internal(
             .Some(p)
         }
         "create_dib_brush" => wb_call("gdi32.dll", "CreateDIBPatternBrushPt", [wb_arg(args, 0u64), wb_arg(args, 1u64)])
+        "NtGdiGetStats" => .Some(wb2d_nt_gdi_get_stats(sh, args))
+        "set_bitmap_color_space" => .Some(wb2d_set_bitmap_color_space(sh, wb_arg(args, 0u64), wb_arg(args, 1u64)))
         _ => .None
     }
 }

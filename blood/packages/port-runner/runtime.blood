@@ -9174,6 +9174,9 @@ priv fn dispatch_uga_call(
         sync_clipboard_on_open(h)
     }
     let uga_args = make_uga_args(rcx, rdx, r8, r9, rsp)
+    if uga_gdi_pre_dispatch(h, id, rcx, rdx, r8, r9, rsp, uga_args) is .Some(gdi_rax) {
+        return .Continue { rax: gdi_rax }
+    }
     let .Some(uga) = std.sync.Shared.with(h.inner) { ri_h => take_boxed_slot_mt(h, SLOT_UGA, ri_h.uga) } else {
         return reentrant_busy_action(h, "user/gdi/advapi #$id")
     }
@@ -9242,6 +9245,9 @@ priv fn dispatch_uga_call(
         if run_gdi_fallback(h, fb_req) is .Some(fb_rax) {
             res = .Some(fb_rax)
         }
+    }
+    if res is .Some(gdi_v) {
+        uga_gdi_post_dispatch(h, id, rcx, rdx, gdi_v)
     }
     if is_uga_msg_posting_export(id) {
         notify_uga_msg_wake(h)

@@ -1,0 +1,845 @@
+// SPDX-License-Identifier: MIT OR Apache-2.0
+/// Wave 25-D (`W2-D`) GDI32 / `win32u` split-brain helpers for
+/// `win32_shard_win32u`:
+/// - `WB2D_SHK_GDI_A_LOCKED`: per-thread re-entrancy guard while `SLOT_GDI32_A`
+///   is claimed in `bridge_gdi32_a`.
+/// - `WB2D_SHK_RESTORE_SYNC`: 32-byte `(bitmap, brush, pen, font)` payload
+///   flushed back into `win32-user-gdi-advapi` after `RestoreDC` on a `0x44` DC.
+/// - `WB2D_SHK_UGA_COUNTS`: packed `(dcs << 32 | bmps, (brushes+pens) << 32 | fonts)`
+///   read by `NtGdiGetStats`.
+/// - `SaveDC` / `RestoreDC` / `DeleteDC` forwarding to `Gdi32BState` (plus
+///   printer metadata cleanup).
+/// - WMF handle aliasing into `Gdi32AState.client_slots` (`0x260000`) and
+///   bidirectional cleanup with `DeleteMetaFile` / `NtGdiDeleteClientObj`.
+/// - `mscms.dll!OpenColorProfileW` + `GetColorProfileFromHandle` fallback for
+///   `WaveGdi32BHost.icm_load_profile`.
+/// - Printer DC snapshot / `NtGdiMakeInfoDC` / `GetDeviceCaps` hydration.
+/// - `AddFontResourceExW`-backed `wb2d_discover_session_font`.
+///
+/// Every `provide` sits strictly outside `sh.with { ... }`.
+namespace win32_shard_win32u
+
+priv const WB2D_SHK_UGA_COUNTS: u64 = 0x2504_00C0u64
+priv const WB2D_SHK_RESTORE_SYNC: u64 = 0x2504_00C2u64
+priv const WB2D_SHK_GDI_A_LOCKED: u64 = 0x2504_00C4u64
+
+priv const WB2D_GDI_A_ID_GET_OBJECT_TYPE: u32 = 99u32
+priv const WB2D_GDI_A_ID_RESTORE_DC: u32 = 155u32
+priv const WB2D_GDI_A_ID_SAVE_DC: u32 = 157u32
+
+priv const WB2D_GDI_B_ID_CLOSE_METAFILE: u64 = 12u64
+priv const WB2D_GDI_B_ID_COPY_METAFILE_A: u64 = 16u64
+priv const WB2D_GDI_B_ID_COPY_METAFILE_W: u64 = 17u64
+priv const WB2D_GDI_B_ID_DELETE_METAFILE: u64 = 30u64
+priv const WB2D_GDI_B_ID_GET_METAFILE_A: u64 = 114u64
+priv const WB2D_GDI_B_ID_GET_METAFILE_W: u64 = 116u64
+priv const WB2D_GDI_B_ID_SET_METAFILE_BITS_EX: u64 = 155u64
+
+priv const WB2D_ST_SUCCESS: u64 = 0u64
+priv const WB2D_ST_NOT_IMPLEMENTED: u64 = 0xC000_0002u64
+priv const WB2D_ST_ACCESS_VIOLATION: u64 = 0xC000_0005u64
+priv const WB2D_ST_ACCESS_DENIED: u64 = 0xC000_0022u64
+priv const WB2D_ST_BUFFER_TOO_SMALL: u64 = 0xC000_0023u64
+priv const WB2D_FLG_POOL_ENABLE_TAGGING: u32 = 0x0000_0400u32
+
+priv fn wb2d_thread_key() -> u64 needs { port_guest_mem.GuestMemSys } {
+    let t = win32_rt_base.tls_get_teb()
+    if t != 0u64 { t } else { 1u64 }
+}
+
+priv fn wb2d_is_uga_dc(hdc: u64) -> bool {
+    (hdc >> 56u32) == 0x44u64
+}
+
+priv fn wb2d_gdi_a_cur_obj_fresh(
+    sh: std.sync.Shared<port_wave_abi.ShardPkgTable>,
+    hdc: u64,
+    obj_type: u32,
+) -> u64 needs { port_guest_mem.GuestMemSys, port_wave_abi.WaveHostSys } {
+    if wb2d_is_uga_dc(hdc) && obj_type != 5u32 {
+        let u = wb_fwd(port_wave_abi.WAVE_OP_GDI32_OBJECT_OP, 5u64, [hdc, obj_type.to_u64()]) ?? 0u64
+        if u != 0u64 { return u }
+    }
+    let r = sib_gdi_a_cur_obj(sh, hdc, obj_type)
+    if r != 0u64 {
+        r
+    } else {
+        wb_fwd(port_wave_abi.WAVE_OP_GDI32_OBJECT_OP, 5u64, [hdc, obj_type.to_u64()]) ?? 0u64
+    }
+}
+
+priv fn wb2d_font_get_text_extent(
+    hdc: u64,
+    text_va: u64,
+    count: i32,
+    wide: bool,
+    out_size_va: u64,
+) -> i32 needs { port_guest_mem.GuestMemSys, port_wave_abi.WaveHostSys } {
+    let sym = if wide { "GetTextExtentExPointW" } else { "GetTextExtentExPointA" }
+    let .Some(r) = wb_call(
+        "gdi32.dll", sym,
+        [hdc, text_va, wb_i32_u64(count), 0xFFFF_FFFFu64, 0u64, 0u64, out_size_va],
+    ) else { return -1i32 }
+    if wb_i32(r) != 0i32 { 1i32 } else { 0i32 }
+}
+
+priv fn wb2d_mscms_load_profile(p: str) -> Option<Vec<u8>> needs {
+    port_guest_mem.GuestMemSys,
+    port_wave_abi.WaveHostSys,
+} {
+    match wb_vfs_read_file(p, WB_MAX_IO_BUF) {
+        .Ok((bytes, _)) => return .Some(move bytes)
+        .Err(_) => {}
+    }
+    let saved = win32_rt_base.tls_get_last_error()
+    defer win32_rt_base.tls_set_last_error(saved)
+    let hp = wb_mscms_open_file(p)
+    if hp == 0u64 { return .None }
+    defer { let _ = wb_call("mscms.dll", "CloseColorProfile", [hp]) }
+    let sz_va = wb_alloc(8u64)
+    if sz_va == 0u64 { return .None }
+    defer wb_free(sz_va, 8u64)
+    port_guest_mem.GuestMemSys.wr_u32(sz_va, 0u32)
+    let _ = wb_call("mscms.dll", "GetColorProfileFromHandle", [hp, 0u64, sz_va])
+    let need = port_guest_mem.GuestMemSys.rd_u32(sz_va).to_u64()
+    if need == 0u64 || need > WB_MAX_IO_BUF { return .None }
+    let buf = wb_alloc(need)
+    if buf == 0u64 { return .None }
+    defer wb_free(buf, need)
+    let ok = (wb_call("mscms.dll", "GetColorProfileFromHandle", [hp, buf, sz_va]) ?? 0u64) != 0u64
+    if !ok { return .None }
+    wb_read_bytes(buf, need)
+}
+
+priv fn wb2d_delete_server_mf(
+    sh: std.sync.Shared<port_wave_abi.ShardPkgTable>,
+    h: u64,
+) -> i32 needs { port_guest_mem.GuestMemSys } {
+    sh.with { tbl =>
+        match tbl.claim<Vec<win32_gdi32_b.Gdi32BState>>(SLOT_GDI32_B, WB_SIB_TIMEOUT_NS) {
+            .Claimed { lease, value } => {
+                let r = if !value.is_empty() && value[0u64].server_mfs.remove(h).is_some() { 1i32 } else { 0i32 }
+                tbl.release<Vec<win32_gdi32_b.Gdi32BState>>(SLOT_GDI32_B, move lease, move value)
+                r
+            }
+            .Invalid | .Reentrant | .Contended => 0i32
+        }
+    }
+}
+
+priv fn wb2d_delete_wmf_quiet(
+    sh: std.sync.Shared<port_wave_abi.ShardPkgTable>,
+    h: u64,
+) needs { port_guest_mem.GuestMemSys } {
+    sh.with { tbl =>
+        match tbl.claim<Vec<win32_gdi32_b.Gdi32BState>>(SLOT_GDI32_B, WB_SIB_TIMEOUT_NS) {
+            .Claimed { lease, value } => {
+                if !value.is_empty() { let _ = value[0u64].wmfs.remove(h) }
+                tbl.release<Vec<win32_gdi32_b.Gdi32BState>>(SLOT_GDI32_B, move lease, move value)
+            }
+            .Invalid | .Reentrant | .Contended => {}
+        }
+    }
+}
+
+priv fn wb2d_gdi_b_on_dc_saved(
+    sh: std.sync.Shared<port_wave_abi.ShardPkgTable>,
+    hdc: u64,
+) needs { port_guest_mem.GuestMemSys } {
+    sh.with { tbl =>
+        match tbl.claim<Vec<win32_gdi32_b.Gdi32BState>>(SLOT_GDI32_B, WB_SIB_TIMEOUT_NS) {
+            .Claimed { lease, value } => {
+                if value.is_empty() { value.push(win32_gdi32_b.Gdi32BState.new()) }
+                value[0u64].on_dc_saved(hdc)
+                tbl.release<Vec<win32_gdi32_b.Gdi32BState>>(SLOT_GDI32_B, move lease, move value)
+            }
+            .Invalid | .Reentrant | .Contended => {}
+        }
+    }
+}
+
+priv fn wb2d_gdi_b_on_dc_restored(
+    sh: std.sync.Shared<port_wave_abi.ShardPkgTable>,
+    hdc: u64,
+    target_depth: u64,
+) needs { port_guest_mem.GuestMemSys } {
+    sh.with { tbl =>
+        match tbl.claim<Vec<win32_gdi32_b.Gdi32BState>>(SLOT_GDI32_B, WB_SIB_TIMEOUT_NS) {
+            .Claimed { lease, value } => {
+                if !value.is_empty() {
+                    value[0u64].on_dc_restored(hdc, target_depth)
+                }
+                tbl.release<Vec<win32_gdi32_b.Gdi32BState>>(SLOT_GDI32_B, move lease, move value)
+            }
+            .Invalid | .Reentrant | .Contended => {}
+        }
+    }
+}
+
+priv fn wb2d_collect_icm_mappers(st: win32_gdi32_b.IcmDcState, mut out: Vec<u64>) {
+    if st.mapper != 0u64 { out.push(st.mapper) }
+    if st.proof is .Some(pr) {
+        if pr.device_mapper != 0u64 { out.push(pr.device_mapper) }
+        if pr.preview_mapper != 0u64 { out.push(pr.preview_mapper) }
+    }
+}
+
+priv fn wb2d_gdi_b_on_dc_deleted(
+    sh: std.sync.Shared<port_wave_abi.ShardPkgTable>,
+    hdc: u64,
+) needs { port_guest_mem.GuestMemSys, port_wave_abi.WaveHostSys } {
+    let (mappers, job_info): (Vec<u64>, Option<(u64, bool)>) = sh.with { tbl =>
+        match tbl.claim<Vec<win32_gdi32_b.Gdi32BState>>(SLOT_GDI32_B, WB_SIB_TIMEOUT_NS) {
+            .Claimed { lease, value } => {
+                let ms: Vec<u64> = []
+                let ji: Option<(u64, bool)> = .None
+                if !value.is_empty() {
+                    let _ = value[0u64].paths.remove(hdc)
+                    let _ = value[0u64].paths_saved.remove(hdc)
+                    let _ = value[0u64].playing_dcs.remove(hdc)
+                    if value[0u64].dc_icm.remove(hdc) is .Some(st) { wb2d_collect_icm_mappers(st, mut ms) }
+                    if value[0u64].dc_icm_saved.remove(hdc) is .Some(stack) {
+                        for st in stack { wb2d_collect_icm_mappers(st, mut ms) }
+                    }
+                    if value[0u64].print_jobs.remove(hdc) is .Some(job) {
+                        ji = .Some((job.printer_handle, job.live))
+                    }
+                    let _ = value[0u64].print_dcs.remove(hdc)
+                    let _ = value[0u64].meta_dcs.remove(hdc)
+                }
+                tbl.release<Vec<win32_gdi32_b.Gdi32BState>>(SLOT_GDI32_B, move lease, move value)
+                (move ms, ji)
+            }
+            .Invalid | .Reentrant | .Contended => ([], .None)
+        }
+    }
+    for i in 0u64..mappers.len() {
+        wb_v3_icm_release(mappers[i])
+    }
+    if job_info is .Some((ph, live)) && ph != 0u64 {
+        if live { let _ = wb_call("winspool.drv", "EndDocPrinter", [ph]) }
+        let _ = wb_call("winspool.drv", "ClosePrinter", [ph])
+    }
+}
+
+priv fn wb2d_get_device_caps_internal(
+    st: win32_gdi32_a.Gdi32AState,
+    hdc: u64,
+    idx: i32,
+) -> u64 needs { port_guest_mem.GuestMemSys, port_wave_abi.WaveHostSys } {
+    if hdc == 0u64 { return 0u64 }
+    if wb3c_printer_device_caps(hdc, idx) is .Some(v) {
+        return (1u64 << 32u32) | v.cast_unsigned().to_u64()
+    }
+    if !st.destroyed && st.dcs.get_view(hdc) is .Some(dc) && !dc.external_dc {
+        let src = dc.display_source
+        let v = match idx {
+            2i32 => 1i32
+            12i32 => 32i32
+            14i32 => 1i32
+            38i32 => 1i32
+            4i32 | 6i32 | 8i32 | 10i32 | 88i32 | 90i32 | 116i32 => {
+                let dm = wb_kmt_display_metrics(src)
+                match idx {
+                    4i32 => dm.width_mm
+                    6i32 => dm.height_mm
+                    8i32 => dm.width
+                    10i32 => dm.height
+                    88i32 | 90i32 => dm.dpi
+                    _ => dm.refresh_hz
+                }
+            }
+            _ => 0i32
+        }
+        return (1u64 << 32u32) | v.cast_unsigned().to_u64()
+    }
+    0u64
+}
+
+priv fn wb2d_on_gdi_a_post(
+    sh: std.sync.Shared<port_wave_abi.ShardPkgTable>,
+    st: win32_gdi32_a.Gdi32AState,
+    req: port_wave_abi.WaveCallReq,
+    mut rep: port_wave_abi.WaveCallReply,
+) needs { port_guest_mem.GuestMemSys, port_wave_abi.WaveHostSys } {
+    if rep.status != port_wave_abi.WAVE_STATUS_CONTINUE { return }
+    let ok32 = (rep.rax & 0xFFFF_FFFFu64) != 0u64
+    if win32_gdi32_a.export_id_from_va(
+        win32_gdi32_a.DISPATCH_BASE, win32_gdi32_a.DISPATCH_STRIDE, req.va,
+    ) is .Some(id) {
+        if id == WB2D_GDI_A_ID_GET_OBJECT_TYPE && ok32 && wb2d_is_uga_dc(req.rcx) {
+            if wb3c_printer_load(req.rcx).is_some() {
+                rep.rax = 3u64 // OBJ_DC for printer DCs backed by `0x44` handles
+            }
+        } else if id == WB2D_GDI_A_ID_SAVE_DC && ok32 {
+            wb2d_gdi_b_on_dc_saved(sh, req.rcx)
+        } else if id == WB2D_GDI_A_ID_RESTORE_DC && ok32 {
+            let info: Option<(u64, bool, u64, u64, u64, u64)> = if st.dcs.get_view(req.rcx) is .Some(dc) {
+                .Some((dc.saved.len(), dc.external_dc, dc.state.bitmap, dc.state.brush, dc.state.pen, dc.state.font))
+            } else { .None }
+            if info is .Some((depth, is_ext, bm, br, pn, fn_h)) {
+                wb2d_gdi_b_on_dc_restored(sh, req.rcx, depth)
+                if is_ext && wb2d_is_uga_dc(req.rcx) {
+                    let saved_le = win32_rt_base.tls_get_last_error()
+                    let b = std.bytes.Bytes.with_capacity(32u64)
+                    b.push_u64_le(bm)
+                    b.push_u64_le(br)
+                    b.push_u64_le(pn)
+                    b.push_u64_le(fn_h)
+                    let raw = std.bytes.Bytes.into_vec(move b)
+                    if wb_shared_reg_extra_le(WB2D_SHK_RESTORE_SYNC, req.rcx, 1u64, 0u64, raw.view_of()) {
+                        let _ = wb_fwd(port_wave_abi.WAVE_OP_GDI32_OBJECT_OP, 0u64, [req.rcx, 0u64])
+                    }
+                    win32_rt_base.tls_set_last_error(saved_le)
+                }
+            }
+        }
+        return
+    }
+    if win32_gdi32_a.internal_slot_from_va(
+        win32_gdi32_a.DISPATCH_BASE, win32_gdi32_a.DISPATCH_STRIDE, req.va,
+    ) is .Some(slot) {
+        if (slot == win32_gdi32_a.INTERNAL_SLOT_DELETE_DC && ok32)
+            || slot == win32_gdi32_a.INTERNAL_SLOT_ON_DC_DELETED
+        {
+            wb2d_gdi_b_on_dc_deleted(sh, req.rcx)
+            wb3c_forget_dc_pixel_format(req.rcx)
+            wb_shared_remove_le(WB_SHK_GDI_FONT_XFORM, req.rcx)
+        }
+    }
+}
+
+priv fn wb2d_on_gdi_b_post(
+    sh: std.sync.Shared<port_wave_abi.ShardPkgTable>,
+    mut st: win32_gdi32_b.Gdi32BState,
+    req: port_wave_abi.WaveCallReq,
+    mut rep: port_wave_abi.WaveCallReply,
+) needs { port_guest_mem.GuestMemSys, port_wave_abi.WaveHostSys } {
+    if rep.status != port_wave_abi.WAVE_STATUS_CONTINUE { return }
+    let .Some(id) = win32_gdi32_b.export_id_from_va(req.va) else { return }
+    if (id == WB2D_GDI_B_ID_SET_METAFILE_BITS_EX
+        || id == WB2D_GDI_B_ID_COPY_METAFILE_A
+        || id == WB2D_GDI_B_ID_COPY_METAFILE_W
+        || id == WB2D_GDI_B_ID_GET_METAFILE_A
+        || id == WB2D_GDI_B_ID_GET_METAFILE_W
+        || id == WB2D_GDI_B_ID_CLOSE_METAFILE)
+        && rep.rax != 0u64
+        && win32_gdi32_b.has_tag(rep.rax, win32_gdi32_b.HMETAFILE_TAG)
+    {
+        let ch = sh.with { tbl =>
+            match tbl.claim<Vec<win32_gdi32_a.Gdi32AState>>(SLOT_GDI32_A, WB_SIB_TIMEOUT_NS) {
+                .Claimed { lease, value } => {
+                    let v = if sib_gdi_a_ensure_init(mut value) {
+                        win32_gdi32_a.client_create_object(mut value[0u64], 0x26_0000u32)
+                    } else { 0u64 }
+                    tbl.release<Vec<win32_gdi32_a.Gdi32AState>>(SLOT_GDI32_A, move lease, move value)
+                    v
+                }
+                .Invalid | .Reentrant | .Contended => 0u64
+            }
+        }
+        if ch != 0u64 {
+            if st.wmfs.remove(rep.rax) is .Some(bits) {
+                st.wmfs.insert(ch, move bits)
+                rep.rax = ch
+            }
+        }
+    } else if id == WB2D_GDI_B_ID_DELETE_METAFILE && (rep.rax & 0xFFFF_FFFFu64) != 0u64 {
+        let saved_le = win32_rt_base.tls_get_last_error()
+        sh.with { tbl =>
+            match tbl.claim<Vec<win32_gdi32_a.Gdi32AState>>(SLOT_GDI32_A, WB_SIB_TIMEOUT_NS) {
+                .Claimed { lease, value } => {
+                    if !value.is_empty() {
+                        let _ = win32_gdi32_a.client_delete_object(mut value[0u64], req.rcx)
+                    }
+                    tbl.release<Vec<win32_gdi32_a.Gdi32AState>>(SLOT_GDI32_A, move lease, move value)
+                }
+                .Invalid | .Reentrant | .Contended => {}
+            }
+        }
+        win32_rt_base.tls_set_last_error(saved_le)
+    }
+}
+
+priv fn wb2d_printer_dc_snap(
+    sh: std.sync.Shared<port_wave_abi.ShardPkgTable>,
+    hdc: u64,
+    set_err: bool,
+) -> Option<win32_gdi32_b.DcSnapshot> needs {
+    port_guest_mem.GuestMemSys,
+    port_wave_abi.WaveHostSys,
+} {
+    if wb3c_printer_load(hdc).is_some() {
+        let .Some(snap0) = wb_v3_b_dc_snapshot(sh, hdc) else {
+            if set_err { win32_rt_base.tls_set_last_error(WB_ERR_INVALID_HANDLE) }
+            return .None
+        }
+        let snap = move snap0
+        wb3c_on_gdi_b_dc_snapshot(hdc, mut snap)
+        return .Some(move snap)
+    }
+    if sib_gdi_a_dc_snapshot(sh, hdc) is .Some(dc) {
+        if !dc.has_printer {
+            if set_err { win32_rt_base.tls_set_last_error(WB_ERR_INVALID_PARAMETER) }
+            return .None
+        }
+        return .Some(move dc)
+    }
+    if set_err {
+        let ty = wb_uga_obj_type(hdc)
+        let is_dc = ty == 3u32 || ty == 10u32 || ty == 4u32 || ty == 12u32
+        win32_rt_base.tls_set_last_error(if is_dc { WB_ERR_INVALID_PARAMETER } else { WB_ERR_INVALID_HANDLE })
+    }
+    .None
+}
+
+priv fn wb2d_make_info_dc(
+    sh: std.sync.Shared<port_wave_abi.ShardPkgTable>,
+    hdc: u64,
+    is_info: bool,
+) -> i32 needs { port_guest_mem.GuestMemSys, port_wave_abi.WaveHostSys } {
+    if wb3c_printer_load(hdc) is .Some(rec0) {
+        let rec = move rec0
+        // DCs originally created with `CreateIC*` have an empty queue and cannot toggle.
+        if rec.queue.is_empty() || rec.info_dc == is_info {
+            return 0i32
+        }
+        let updated = Wb3cPrinterRec {
+            info_dc: is_info
+            queue: move rec.queue
+            defaults: move rec.defaults
+            current: move rec.current
+        }
+        if !wb3c_printer_store(hdc, updated) { return 0i32 }
+        sh.with { tbl =>
+            match tbl.claim<Vec<win32_gdi32_a.Gdi32AState>>(SLOT_GDI32_A, WB_SIB_TIMEOUT_NS) {
+                .Claimed { lease, value } => {
+                    if !value.is_empty() {
+                        if value[0u64].dcs.remove(hdc) is .Some(dc) {
+                            dc.info_dc = is_info
+                            value[0u64].dcs.insert(hdc, move dc)
+                        }
+                    }
+                    tbl.release<Vec<win32_gdi32_a.Gdi32AState>>(SLOT_GDI32_A, move lease, move value)
+                }
+                .Invalid | .Reentrant | .Contended => {}
+            }
+        }
+        return 1i32
+    }
+    0i32
+}
+
+priv fn wb2d_discover_session_font(spec: str) -> bool needs {
+    port_guest_mem.GuestMemSys,
+    port_wave_abi.WaveHostSys,
+} {
+    if spec.is_empty() || spec.len() > 4096u64 { return false }
+    let saved = win32_rt_base.tls_get_last_error()
+    defer win32_rt_base.tls_set_last_error(saved)
+    let ws = wb_stage_wstr(spec)
+    if ws.0 == 0u64 { return false }
+    defer wb_free(ws.0, ws.1)
+    let cap_va = wb_alloc(8u64)
+    if cap_va == 0u64 { return false }
+    defer wb_free(cap_va, 8u64)
+    port_guest_mem.GuestMemSys.wr_u32(cap_va, 0u32)
+    let already = (wb_call("gdi32.dll", "GetFontResourceInfoW", [ws.0, cap_va, 0u64, 1u64]) ?? 0u64) != 0u64
+        || port_guest_mem.GuestMemSys.rd_u32(cap_va) > 0u32
+    if already { return false }
+    let added = wb_i32(wb_call("gdi32.dll", "AddFontResourceExW", [ws.0, 0u64, 0u64]) ?? 0u64)
+    added > 0i32
+}
+
+priv fn wb2d_nt_gdi_get_stats(
+    sh: std.sync.Shared<port_wave_abi.ShardPkgTable>,
+    args: [u64],
+) -> u64 needs { port_guest_mem.GuestMemSys, port_wave_abi.WaveHostSys } {
+    let saved_le = win32_rt_base.tls_get_last_error()
+    defer win32_rt_base.tls_set_last_error(saved_le)
+    let h_process = wb_arg(args, 0u64)
+    let i_index = wb_i32(wb_arg(args, 1u64))
+    let i_pid_type = wb_u32(wb_arg(args, 2u64))
+    let p_results = wb_arg(args, 3u64)
+    let cj_size = wb_u32(wb_arg(args, 4u64))
+
+    let nt_flags = wb_u32(wb_call("ntdll.dll", "RtlGetNtGlobalFlags", []) ?? 0u64)
+    let status = if (nt_flags & WB2D_FLG_POOL_ENABLE_TAGGING) != 0u32 {
+        WB2D_ST_SUCCESS
+    } else {
+        WB2D_ST_ACCESS_DENIED
+    }
+    if i_index == 0i32 {
+        if cj_size < 0x7Cu32 { status = WB2D_ST_BUFFER_TOO_SMALL }
+    } else if i_index < 1i32 || i_index > 4i32 {
+        status = WB2D_ST_NOT_IMPLEMENTED
+    }
+    if status != WB2D_ST_SUCCESS { return status }
+    if cj_size > 0u32 && !wb_probe(p_results, cj_size.to_u64(), true) {
+        return WB2D_ST_ACCESS_VIOLATION
+    }
+    if i_index != 0i32 { return WB2D_ST_SUCCESS }
+
+    let target_owner = if i_pid_type == 0x8000_0002u32 {
+        wb_u32(h_process) & (3u32 ^ 0xFFFF_FFFFu32)
+    } else {
+        i_pid_type
+    }
+    let current_owner = wb_pid(4u32) & (3u32 ^ 0xFFFF_FFFFu32)
+    let include_all = target_owner == 1u32
+    let include_public = include_all || target_owner == 0u32
+    let include_current = include_all || (current_owner != 0u32 && target_owner == current_owner)
+
+    let deltas: Vec<u32> = Vec.with_capacity(31u64)
+    for _ in 0u64..31u64 { deltas.push(0u32) }
+    if include_public {
+        deltas[5u64] = std.u32.wrapping_add(deltas[5u64], 1u32)
+        deltas[8u64] = std.u32.wrapping_add(deltas[8u64], 1u32)
+        deltas[9u64] = std.u32.wrapping_add(deltas[9u64], 1u32)
+        deltas[10u64] = std.u32.wrapping_add(deltas[10u64], 7u32)
+        deltas[16u64] = std.u32.wrapping_add(deltas[16u64], 11u32)
+    }
+    if include_current {
+        let (a_dc, a_rgn, a_bmp, a_cli, a_pal, a_fnt, a_bp): (u32, u32, u32, u32, u32, u32, u32) = sh.with { tbl =>
+            match tbl.claim<Vec<win32_gdi32_a.Gdi32AState>>(SLOT_GDI32_A, WB_SIB_TIMEOUT_NS) {
+                .Claimed { lease, value } => {
+                    let r = if !value.is_empty() {
+                        let s = value[0u64]
+                        let ndc: u32 = 0u32
+                        for k in s.dcs.keys_view() {
+                            if s.dcs.get_view(k) is .Some(dc) && !dc.external_dc {
+                                ndc = std.u32.wrapping_add(ndc, 1u32)
+                            }
+                        }
+                        (
+                            ndc,
+                            s.regions.len().to_u32(),
+                            s.bitmaps.len().to_u32(),
+                            s.client_slots.handles.len().to_u32(),
+                            s.palettes.len().to_u32(),
+                            s.fonts.len().to_u32(),
+                            std.u32.wrapping_add(s.brushes.len().to_u32(), s.pens.len().to_u32()),
+                        )
+                    } else { (0u32, 0u32, 0u32, 0u32, 0u32, 0u32, 0u32) }
+                    tbl.release<Vec<win32_gdi32_a.Gdi32AState>>(SLOT_GDI32_A, move lease, move value)
+                    r
+                }
+                .Invalid | .Reentrant | .Contended => (0u32, 0u32, 0u32, 0u32, 0u32, 0u32, 0u32)
+            }
+        }
+        let (b_cli, b_cs, b_meta): (u32, u32, u32) = sh.with { tbl =>
+            match tbl.claim<Vec<win32_gdi32_b.Gdi32BState>>(SLOT_GDI32_B, WB_SIB_TIMEOUT_NS) {
+                .Claimed { lease, value } => {
+                    let r = if !value.is_empty() {
+                        let s = value[0u64]
+                        let nwmf: u32 = 0u32
+                        for k in s.wmfs.keys_view() {
+                            if win32_gdi32_b.has_tag(k, win32_gdi32_b.HMETAFILE_TAG) {
+                                nwmf = std.u32.wrapping_add(nwmf, 1u32)
+                            }
+                        }
+                        (
+                            std.u32.wrapping_add(nwmf, s.emfs.len().to_u32()),
+                            s.color_spaces.len().to_u32(),
+                            s.server_mfs.len().to_u32(),
+                        )
+                    } else { (0u32, 0u32, 0u32) }
+                    tbl.release<Vec<win32_gdi32_b.Gdi32BState>>(SLOT_GDI32_B, move lease, move value)
+                    r
+                }
+                .Invalid | .Reentrant | .Contended => (0u32, 0u32, 0u32)
+            }
+        }
+        let (u_dc, u_bmp, u_bp, u_fnt) = if wb_shared_lookup_le(WB2D_SHK_UGA_COUNTS, 0u64) is .Some((nv, fl)) {
+            (wb_u32(nv >> 32u32), wb_u32(nv), wb_u32(fl >> 32u32), wb_u32(fl))
+        } else {
+            (0u32, 0u32, 0u32, 0u32)
+        }
+        deltas[1u64] = std.u32.wrapping_add(deltas[1u64], std.u32.wrapping_add(a_dc, u_dc))
+        deltas[4u64] = std.u32.wrapping_add(deltas[4u64], a_rgn)
+        deltas[5u64] = std.u32.wrapping_add(deltas[5u64], std.u32.wrapping_add(a_bmp, u_bmp))
+        deltas[6u64] = std.u32.wrapping_add(deltas[6u64], std.u32.wrapping_add(a_cli, b_cli))
+        deltas[8u64] = std.u32.wrapping_add(deltas[8u64], a_pal)
+        deltas[9u64] = std.u32.wrapping_add(deltas[9u64], b_cs)
+        deltas[10u64] = std.u32.wrapping_add(deltas[10u64], std.u32.wrapping_add(a_fnt, u_fnt))
+        deltas[16u64] = std.u32.wrapping_add(deltas[16u64], std.u32.wrapping_add(a_bp, u_bp))
+        deltas[21u64] = std.u32.wrapping_add(deltas[21u64], b_meta)
+    }
+    for i in 0u64..31u64 {
+        let d = deltas[i]
+        if d != 0u32 {
+            let va = p_results + i * 4u64
+            let cur = port_guest_mem.GuestMemSys.rd_u32(va)
+            port_guest_mem.GuestMemSys.wr_u32(va, std.u32.wrapping_add(cur, d))
+        }
+    }
+    WB2D_ST_SUCCESS
+}
+
+priv fn wb2d_set_bitmap_color_space(
+    sh: std.sync.Shared<port_wave_abi.ShardPkgTable>,
+    hbm: u64,
+    token: u64,
+) -> u64 needs { port_guest_mem.GuestMemSys } {
+    if hbm == 0u64 || token == 0u64 { return 0u64 }
+    let ok = sh.with { tbl =>
+        match tbl.claim<Vec<win32_gdi32_a.Gdi32AState>>(SLOT_GDI32_A, WB_SIB_TIMEOUT_NS) {
+            .Claimed { lease, value } => {
+                let r = if sib_gdi_a_ensure_init(mut value) {
+                    value[0u64].bitmap_color_spaces.insert(hbm, token)
+                    true
+                } else { false }
+                tbl.release<Vec<win32_gdi32_a.Gdi32AState>>(SLOT_GDI32_A, move lease, move value)
+                r
+            }
+            .Invalid | .Reentrant | .Contended => false
+        }
+    }
+    if ok { 1u64 } else { 0u64 }
+}
+
+priv fn wb2d_bitmap_color_space(
+    sh: std.sync.Shared<port_wave_abi.ShardPkgTable>,
+    hsurf: u64,
+) -> Option<u64> needs { port_guest_mem.GuestMemSys, port_wave_abi.WaveHostSys } {
+    if hsurf == 0u64 { return .None }
+    let tok = sib_gdi_a_bmp_cs(sh, hsurf)?
+    let saved = win32_rt_base.tls_get_last_error()
+    let ty = sib_any_gdi_obj_type(sh, hsurf, true, false)
+    win32_rt_base.tls_set_last_error(saved)
+    if ty != 7u32 {
+        sh.with { tbl =>
+            match tbl.claim<Vec<win32_gdi32_a.Gdi32AState>>(SLOT_GDI32_A, WB_SIB_TIMEOUT_NS) {
+                .Claimed { lease, value } => {
+                    if !value.is_empty() { let _ = value[0u64].bitmap_color_spaces.remove(hsurf) }
+                    tbl.release<Vec<win32_gdi32_a.Gdi32AState>>(SLOT_GDI32_A, move lease, move value)
+                }
+                .Invalid | .Reentrant | .Contended => {}
+            }
+        }
+        return .None
+    }
+    .Some(tok)
+}
+
+priv fn wb2d_font_charset_and_codepage(
+    sh: std.sync.Shared<port_wave_abi.ShardPkgTable>,
+    hdc: u64,
+) -> Option<(u8, u32)> needs { port_guest_mem.GuestMemSys, port_wave_abi.WaveHostSys } {
+    let cs: u8 = if wb_v3_b_dc_resolve_font(sh, hdc) is .Some(f) {
+        f.charset
+    } else if sib_gdi_a_font_face_cs(sh, hdc) is .Some(fc) {
+        fc.1
+    } else {
+        return .None
+    }
+    let saved = win32_rt_base.tls_get_last_error()
+    let csi_va = wb_alloc(32u64)
+    let cp: u32 = if csi_va != 0u64 {
+        let ok = win32_gdi32_b.gdi_translate_charset_info(cs.to_u64(), csi_va, 1u32) != 0i32
+        let v = if ok { port_guest_mem.GuestMemSys.rd_u32(csi_va + 4u64) } else { 0u32 }
+        wb_free(csi_va, 32u64)
+        v
+    } else { 0u32 }
+    win32_rt_base.tls_set_last_error(saved)
+    let eff_cp = if cp != 0u32 {
+        cp
+    } else {
+        wb_u32(wb_fwd(port_wave_abi.WAVE_OP_LOCALE_CODEPAGE, 0u64, []) ?? 1252u64)
+    }
+    .Some((cs, eff_cp))
+}
+
+priv fn wb2d_default_srgb_header() -> Vec<u32> {
+    let h: Vec<u32> = Vec.with_capacity(17u64)
+    h.push(0x5053_4F43u32)
+    h.push(0x0000_0400u32)
+    h.push(588u32)
+    h.push(0x7352_4742u32)
+    h.push(4u32)
+    for _ in 5u64..17u64 { h.push(0u32) }
+    move h
+}
+
+priv fn wb2d_lookup_cs_header(s: win32_gdi32_b.Gdi32BState, hcs: u64) -> Vec<u32> {
+    if hcs != win32_gdi32_b.DEFAULT_COLORSPACE_HANDLE {
+        if s.color_spaces.get_view(hcs) is .Some(cs) && cs.header.len() == 17u64 {
+            return cs.header.clone()
+        }
+    }
+    wb2d_default_srgb_header()
+}
+
+priv fn wb2d_bytes_equal(a: [u8], b: [u8]) -> bool {
+    if a.len() != b.len() { return false }
+    for i in 0u64..a.len() {
+        if a[i] != b[i] { return false }
+    }
+    true
+}
+
+priv fn wb2d_mscms_translate_one(ht: u64, color: u32) -> Option<u32> needs {
+    port_guest_mem.GuestMemSys,
+    port_wave_abi.WaveHostSys,
+} {
+    let buf = wb_alloc(32u64)
+    if buf == 0u64 { return .None }
+    defer wb_free(buf, 32u64)
+    for i in 0u64..4u64 { port_guest_mem.GuestMemSys.wr_u64(buf + i * 8u64, 0u64) }
+    let r = (color & 0xFFu32) * 257u32
+    let g = ((color >> 8u32) & 0xFFu32) * 257u32
+    let b = ((color >> 16u32) & 0xFFu32) * 257u32
+    port_guest_mem.GuestMemSys.wr_u16(buf + 0u64, r.to_u16())
+    port_guest_mem.GuestMemSys.wr_u16(buf + 2u64, g.to_u16())
+    port_guest_mem.GuestMemSys.wr_u16(buf + 4u64, b.to_u16())
+    // COLOR_RGB = 2
+    let ok = (wb_call("mscms.dll", "TranslateColors", [ht, buf, 1u64, 2u64, buf + 16u64, 2u64]) ?? 0u64) != 0u64
+    if !ok { return .None }
+    let or = (port_guest_mem.GuestMemSys.rd_u16(buf + 16u64).to_u32() * 255u32 + 32767u32) / 65535u32
+    let og = (port_guest_mem.GuestMemSys.rd_u16(buf + 18u64).to_u32() * 255u32 + 32767u32) / 65535u32
+    let ob = (port_guest_mem.GuestMemSys.rd_u16(buf + 20u64).to_u32() * 255u32 + 32767u32) / 65535u32
+    .Some((or & 0xFFu32) | ((og & 0xFFu32) << 8u32) | ((ob & 0xFFu32) << 16u32))
+}
+
+priv fn wb2d_mscms_map_lcs_to_prof(hdr17: [u32], prof: [u8], color: u32) -> u32 needs {
+    port_guest_mem.GuestMemSys,
+    port_wave_abi.WaveHostSys,
+} {
+    if hdr17.len() < 17u64 || prof.is_empty() { return color }
+    let hp = wb_mscms_open_mem(prof)
+    if hp == 0u64 { return color }
+    defer { let _ = wb_call("mscms.dll", "CloseColorProfile", [hp]) }
+    let lcs_va = wb_alloc(592u64)
+    if lcs_va == 0u64 { return color }
+    defer wb_free(lcs_va, 592u64)
+    for i in 0u64..74u64 { port_guest_mem.GuestMemSys.wr_u64(lcs_va + i * 8u64, 0u64) }
+    for i in 0u64..17u64 { port_guest_mem.GuestMemSys.wr_u32(lcs_va + i * 4u64, hdr17[i]) }
+    let ht = wb_call("mscms.dll", "CreateColorTransformW", [lcs_va, hp, 0u64, 0u64]) ?? 0u64
+    if ht == 0u64 { return color }
+    defer { let _ = wb_call("mscms.dll", "DeleteColorTransform", [ht]) }
+    wb2d_mscms_translate_one(ht, color) ?? color
+}
+
+priv fn wb2d_mscms_map_prof_to_prof(src_prof: [u8], dst_prof: [u8], color: u32) -> u32 needs {
+    port_guest_mem.GuestMemSys,
+    port_wave_abi.WaveHostSys,
+} {
+    if src_prof.is_empty() || dst_prof.is_empty() || wb2d_bytes_equal(src_prof, dst_prof) {
+        return color
+    }
+    let hs = wb_mscms_open_mem(src_prof)
+    if hs == 0u64 { return color }
+    defer { let _ = wb_call("mscms.dll", "CloseColorProfile", [hs]) }
+    let hd = wb_mscms_open_mem(dst_prof)
+    if hd == 0u64 { return color }
+    defer { let _ = wb_call("mscms.dll", "CloseColorProfile", [hd]) }
+    let ps: [u64; 2] = [hs, hd]
+    let ht = wb_mscms_create_mpt(ps)
+    if ht == 0u64 { return color }
+    defer { let _ = wb_call("mscms.dll", "DeleteColorTransform", [ht]) }
+    wb2d_mscms_translate_one(ht, color) ?? color
+}
+
+priv fn wb2d_icm_translate_color(
+    sh: std.sync.Shared<port_wave_abi.ShardPkgTable>,
+    hdc: u64,
+    color: u32,
+) -> u32 needs { port_guest_mem.GuestMemSys, port_wave_abi.WaveHostSys } {
+    let info: Option<(Vec<u32>, Vec<u8>, Vec<u8>)> = sh.with { tbl =>
+        match tbl.claim<Vec<win32_gdi32_b.Gdi32BState>>(SLOT_GDI32_B, WB_SIB_TIMEOUT_NS) {
+            .Claimed { lease, value } => {
+                let res: Option<(Vec<u32>, Vec<u8>, Vec<u8>)> = if !value.is_empty() {
+                    let s = value[0u64]
+                    if s.dc_icm.get_view(hdc) is .Some(st) && st.mapper != 0u64 {
+                        let dst_prof: Vec<u8> = if st.profile is .Some(p) {
+                            wb3c_copy_slice(p.data.view_of())
+                        } else { [] }
+                        if st.proof is .Some(pr) && pr.active {
+                            let hdr = wb2d_lookup_cs_header(s, pr.space)
+                            let dev_prof: Vec<u8> = if s.dc_icm.get_view(pr.target) is .Some(tst) && tst.profile is .Some(tp) {
+                                wb3c_copy_slice(tp.data.view_of())
+                            } else {
+                                wb3c_copy_slice(dst_prof.view_of())
+                            }
+                            .Some((move hdr, move dev_prof, move dst_prof))
+                        } else {
+                            let hdr = wb2d_lookup_cs_header(s, st.space)
+                            .Some((move hdr, move dst_prof, []))
+                        }
+                    } else { .None }
+                } else { .None }
+                tbl.release<Vec<win32_gdi32_b.Gdi32BState>>(SLOT_GDI32_B, move lease, move value)
+                move res
+            }
+            .Invalid | .Reentrant | .Contended => .None
+        }
+    }
+    let .Some((hdr, dev_prof, dst_prof)) = move info else { return color }
+    let saved = win32_rt_base.tls_get_last_error()
+    defer win32_rt_base.tls_set_last_error(saved)
+    let c1 = wb2d_mscms_map_lcs_to_prof(hdr.view_of(), dev_prof.view_of(), color & 0x00FF_FFFFu32)
+    if !dst_prof.is_empty() {
+        wb2d_mscms_map_prof_to_prof(dev_prof.view_of(), dst_prof.view_of(), c1)
+    } else {
+        c1
+    }
+}
+
+priv fn wb2d_icm_correct_palette(
+    sh: std.sync.Shared<port_wave_abi.ShardPkgTable>,
+    hdc: u64,
+    entries: [u32],
+    first: u32,
+    count: u32,
+) -> Option<Vec<u32>> needs { port_guest_mem.GuestMemSys, port_wave_abi.WaveHostSys } {
+    let f = first.to_u64()
+    let c = count.to_u64()
+    if f > entries.len() || c > entries.len() - f || c > 4096u64 { return .None }
+    let out: Vec<u32> = Vec.with_capacity(c)
+    for i in 0u64..c { out.push(wb2d_icm_translate_color(sh, hdc, entries[f + i])) }
+    .Some(move out)
+}
+
+priv fn wb2d_reg_list_font_values_recursive(hkcu: bool, subkey: str) -> Vec<Vec<u8>> needs {
+    port_guest_mem.GuestMemSys,
+    port_wave_abi.WaveHostSys,
+} {
+    let root = if hkcu { WB_HKEY_CU } else { WB_HKEY_LM }
+    let work: Vec<str> = [subkey.clone()]
+    let out: Vec<Vec<u8>> = []
+    let pos: u64 = 0u64
+    let hk_va = wb_alloc(8u64)
+    let meta = wb_alloc(8u64)
+    let nbuf = wb_alloc(520u64)
+    while pos < work.len() && pos < 64u64 {
+        let cur = work[pos].clone()
+        pos += 1u64
+        let vals = wb_reg_list_font_values(hkcu, cur)
+        for v in vals { out.push(v.clone()) }
+        if hk_va == 0u64 || meta == 0u64 || nbuf == 0u64 || work.len() >= 64u64 { continue }
+        let ks = wb_stage_wstr(cur)
+        if ks.0 == 0u64 { continue }
+        port_guest_mem.GuestMemSys.wr_u64(hk_va, 0u64)
+        let orc = wb_u32(wb_fwd(port_wave_abi.WAVE_OP_REG_OPEN_KEY, 0u64, [root, ks.0, 0u64, WB_KEY_READ, hk_va]) ?? 1u64)
+        wb_free(ks.0, ks.1)
+        let hkey = port_guest_mem.GuestMemSys.rd_u64(hk_va)
+        if orc != 0u32 || hkey == 0u64 { continue }
+        for idx in 0u32..64u32 {
+            if work.len() >= 64u64 { break }
+            port_guest_mem.GuestMemSys.wr_u32(meta, 260u32)
+            let erc = wb_u32(wb_fwd(port_wave_abi.WAVE_OP_REG_ENUM_KEY, 0u64, [
+                hkey, idx.to_u64(), nbuf, meta, 0u64, 0u64, 0u64, 0u64,
+            ]) ?? 259u64)
+            if erc == 259u32 { break }
+            if erc != 0u32 { continue }
+            if wb_read_wstr_lossy(nbuf, 260u64) is .Some(child) && !child.is_empty() {
+                work.push("${cur}\\${child}")
+            }
+        }
+        let _ = wb_fwd(port_wave_abi.WAVE_OP_REG_CLOSE_KEY, 0u64, [hkey])
+    }
+    if hk_va != 0u64 { wb_free(hk_va, 8u64) }
+    if meta != 0u64 { wb_free(meta, 8u64) }
+    if nbuf != 0u64 { wb_free(nbuf, 520u64) }
+    move out
+}

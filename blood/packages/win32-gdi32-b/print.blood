@@ -9,7 +9,7 @@
 
 namespace win32_gdi32_b
 
-priv const SP_ERROR: i32 = -1i32
+pub const SP_ERROR: i32 = -1i32
 pub const EMRI_DEVMODE: u32 = 3u32
 priv const EMRI_METAFILE_DATA: u32 = 12u32
 priv const EMRI_METAFILE_EXT: u32 = 13u32
@@ -38,12 +38,12 @@ pub struct PrintDcState {
     pub start_cancelled: bool = false
 }
 
-priv fn sp_failed(code: u32) -> i32 needs { port_guest_mem.GuestMemSys } {
+pub fn sp_failed(code: u32) -> i32 needs { port_guest_mem.GuestMemSys } {
     set_last_error(code)
     SP_ERROR
 }
 
-priv fn spool_append_words(mut bytes: Vec<u8>, words: [u32]) {
+pub fn spool_append_words(mut bytes: Vec<u8>, words: [u32]) {
     for i in 0u64..words.len() { vec_push_u32_le(mut bytes, words[i]) }
 }
 
@@ -107,7 +107,7 @@ priv fn job_finish_page(mut job: PrintJob, devmode_w: [u8], bytes: [u8]) -> bool
     true
 }
 
-priv fn make_page_recorder(dc: DcSnapshot, use_defaults: bool) -> Option<EmfRecorder> needs { port_guest_mem.GuestMemSys, Gdi32BHost } {
+pub fn make_page_recorder(dc: DcSnapshot, use_defaults: bool) -> Option<EmfRecorder> needs { port_guest_mem.GuestMemSys, Gdi32BHost } {
     let rec = emf_recorder_new(dc.dev_w, dc.dev_h, dc.mm_w, dc.mm_h, 3u32, "", .None, [])
     if use_defaults { return .Some(move rec) }
     let handles = [dc.pen_handle, dc.brush_handle, dc.font_handle]
@@ -160,7 +160,7 @@ priv fn read_docinfo_field(info: u64, size: u64, at: u64, ansi: bool) -> Result<
     .Ok(move units)
 }
 
-priv fn read_doc_name(info: u64, ansi: bool) -> Result<Vec<u16>, u32> needs { port_guest_mem.GuestMemSys, Gdi32BHost } {
+pub fn read_doc_name(info: u64, ansi: bool) -> Result<Vec<u16>, u32> needs { port_guest_mem.GuestMemSys, Gdi32BHost } {
     if info == 0u64 { return .Ok([]) }
     let .Some(sz_u32) = rd_u32(info) else { return .Err(ERR_INVALID_PARAMETER) }
     let size = sz_u32.to_u64()
@@ -215,6 +215,10 @@ priv fn start_doc_impl(mut s: Gdi32BState, hdc: u64, info: u64, ansi: bool) -> i
         p2.starting = false
         s.print_dcs.insert(hdc, p2)
     }
+    start_doc_finish(mut s, hdc, title.view_of())
+}
+
+pub fn start_doc_finish(mut s: Gdi32BState, hdc: u64, title: [u16]) -> i32 needs { port_guest_mem.GuestMemSys, Gdi32BHost } {
     let .Some(dc) = lookup_dc_snapshot(s, hdc) else { return sp_failed(ERR_INVALID_HANDLE) }
     let p_after = s.print_dcs.lookup(hdc) ?? PrintDcState {}
     if p_after.start_cancelled {

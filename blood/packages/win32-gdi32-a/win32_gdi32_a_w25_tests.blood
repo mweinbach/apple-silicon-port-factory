@@ -1,0 +1,78 @@
+// SPDX-License-Identifier: MIT OR Apache-2.0
+/// Focused Wave 25-D unit tests for `win32_gdi32_a`: region client-slot
+/// handles + lazy `RGNATTR` `client_entry_bytes_mut`, sparse RLE4
+/// `SetDIBitsToDevice` / `StretchDIBits` (`HALFTONE` + `CA_NEGATIVE`), and
+/// mapped `CreateDIBSection` + `gdi_get_object_internal`.
+namespace win32_gdi32_a
+
+priv fn w25_probe_cfg() -> ProbeHostCfg {
+    ProbeHostCfg {
+        log_va: 0u64, global_va: 0u64, global_len: 0u64,
+        dwm_enabled: false, dwm_collide_once: false,
+        mirror_width: 0i32, icm_on: false, digest_va: 0u64,
+    }
+}
+
+test "w25_gdi32_a_region_client_slot_and_entry" {
+    provide { port_guest_mem.GuestMemSys, ProbeHost(w25_probe_cfg()) } {
+        let st = Gdi32AState.new()?
+        defer st.destroy()
+        let hrgn = alloc_region(mut st, region_from_rect(2i32, 3i32, 10i32, 20i32))
+        assert hrgn != 0u64
+        let gen = (hrgn >> 24u64) & 0xFFu64
+        assert gen == 1u64 || gen == 2u64
+        assert ((hrgn >> 16u64) & 0xFFu64) == 0x04u64
+        let slot = low_u32(hrgn & 0xFFFFu64)
+        assert slot >= 1u32
+        let .Some(entry) = client_entry_bytes_mut(mut st, slot, 0x1237u32) else {
+            assert false
+            return
+        }
+        assert entry.len() == 24u64
+        assert entry[14u64] == 4u8
+        assert entry[15u64] == 0u8
+        let unique = entry[12u64].to_u16() | (entry[13u64].to_u16() << 8u16)
+        assert unique == ((hrgn >> 16u64) & 0xFFFFu64).to_u16()
+        let cookie = client_init_cookie(mut st)
+        assert cookie != 0u64
+        assert delete_internal_object_local(mut st, hrgn) == WIN32_TRUE
+        assert client_entry_bytes_mut(mut st, slot, 0x1237u32).is_none()
+    }
+}
+
+test "w25_gdi32_a_mapped_dib_section_and_get_object" {
+    provide { port_guest_mem.GuestMemSys, ProbeHost(w25_probe_cfg()) } {
+        let page = port_guest_mem.vm_alloc(0u64, 8192u64, port_guest_mem.PROT_RW, false)?
+        defer { let _ = (try port_guest_mem.vm_free(page, 8192u64)).is_ok() }
+        let _ = (try port_guest_mem.zero(page, 8192u64)).is_ok()
+        let info = page
+        let _ = wr_u32(info, 40u32)
+        let _ = wr_u32(info + 4u64, 8u32)
+        let _ = wr_u32(info + 8u64, (-8i32).cast_unsigned())
+        let _ = wr_u16(info + 12u64, 1u16)
+        let _ = wr_u16(info + 14u64, 32u16)
+        let params = page + 128u64
+        let out_va = page + 256u64
+        let ds_va = page + 512u64
+        let view_va = page + 4096u64
+        let st = Gdi32AState.new()?
+        defer st.destroy()
+        let dc = create_internal_compatible_dc(mut st, 0u64)
+        let _ = wr_u64(params, out_va)
+        let _ = wr_u64(params + 8u64, 0xBEEFu64)
+        let _ = wr_u64(params + 16u64, 0x1000Cu64)
+        let _ = wr_u64(params + 24u64, 0u64)
+        let _ = wr_u64(params + 32u64, 12u64)
+        assert gdi_create_dib_section_mapped(mut st, dc, info, 0u32, params) == 256u64
+        let _ = wr_u64(params + 24u64, view_va)
+        let hbm = gdi_create_dib_section_mapped(mut st, dc, info, 0u32, params)
+        assert hbm != 0u64
+        assert rd_u64(out_va) == .Some(view_va + 12u64)
+        assert gdi_get_object_internal(st, hbm, 104i32, ds_va, true) == 104i32
+        assert rd_u64(ds_va + 24u64) == .Some(view_va + 12u64)
+        assert rd_u64(ds_va + 88u64) == .Some(0xBEEFu64)
+        assert rd_u32(ds_va + 96u64) == .Some(0x1000Cu32)
+        assert delete_internal_object_local(mut st, hbm) == WIN32_TRUE
+        assert delete_internal_dc(mut st, dc) == WIN32_TRUE
+    }
+}

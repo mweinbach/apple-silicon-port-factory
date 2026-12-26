@@ -1,0 +1,342 @@
+// SPDX-License-Identifier: MIT OR Apache-2.0
+/// Wave 25-D internal DIB transfer, mapped `CreateDIBSection`, `PatBlt`,
+/// `BitBlt`, and `GetObject{A,W}` bridges for `win32_gdi32_a`, matching
+/// `crates/win32-rt/src/misc/gdi32/dib.rs` (`SetDIBitsToDevice`,
+/// `StretchDIBits`, `create_section`) and `gdi32.rs` (`GetObject*`).
+namespace win32_gdi32_a
+
+priv const NOMIRRORBITMAP_FLAG: u32 = 0x8000_0000u32
+priv const I32_MIN_I64: i64 = -2_147_483_648i64
+priv const I32_MAX_I64: i64 = 2_147_483_647i64
+
+priv fn checked_i32_from_i64(v: i64) -> Option<i32> {
+    if v < I32_MIN_I64 || v > I32_MAX_I64 { .None } else { .Some(v.to_i32()) }
+}
+
+priv fn dib_source_origin(origin: i32, extent: i32, limit: u64) -> Option<i32> {
+    let adj = if extent < 0i32 { 1i32 } else { 0i32 }
+    let first = checked_add_i32(origin, adj)?
+    let end = first.to_i64() + extent.to_i64()
+    let a = std.num.min(first.to_i64(), end)
+    let b = std.num.max(first.to_i64(), end)
+    if extent != 0i32 && a < limit.to_i64() && b > 0i64 { .Some(first) } else { .None }
+}
+
+/// Internal `SetDIBitsToDevice` supporting uncompressed and sparse RLE4/RLE8
+/// DIBs, palette lookup, ICM, and external/mapped destination bitmaps.
+pub fn gdi_set_dibits_to_device(
+    mut state: Gdi32AState,
+    hdc: u64,
+    x: i32,
+    y: i32,
+    width: u32,
+    height: u32,
+    x_src: i32,
+    y_src: i32,
+    start_in: u32,
+    lines_in: u32,
+    bits_va: u64,
+    info_va: u64,
+    usage: u32,
+) -> i32 needs { port_guest_mem.GuestMemSys, Gdi32AHost } {
+    batch_flush_all(mut state)
+    let .Some(layout) = dib_layout_parse(info_va, usage, std.u64.MAX, true) else {
+        set_last_error(ERR_INVALID_PARAMETER)
+        return 0i32
+    }
+    let start = if layout.is_encoded && lines_in != 0u32 { 0u32 } else { start_in }
+    let lines = if layout.is_encoded && lines_in != 0u32 { low_u32(layout.height) } else { lines_in }
+    if lines == 0u32
+        || lines > 0x7FFF_FFFFu32
+        || start.to_u64() >= layout.height
+        || width == 0u32
+        || height == 0u32
+        || width > 0x7FFF_FFFFu32
+        || height > 0x7FFF_FFFFu32
+    {
+        return 0i32
+    }
+    let rows = if layout.top_down {
+        lines.to_u64()
+    } else {
+        std.num.min(lines.to_u64(), layout.height - start.to_u64())
+    }
+    let sy = start.to_i64() + rows.to_i64() - (y_src.to_i64() + height.to_i64())
+    if sy > 0i64 && !layout.top_down && !layout.is_encoded {
+        if sy.to_u64() >= rows { return 0i32 }
+        rows -= sy.to_u64()
+        sy = 0i64
+    }
+    if !ensure_dc(mut state, hdc) { return 0i32 }
+    let avail = std.num.min(rows, layout.height)
+    let .Some((src_bm, cov)) = decode_dib_source(state, layout, hdc, bits_va, avail, info_va, usage) else {
+        return 0i32
+    }
+    if layout.top_down && sy >= rows.to_i64() {
+        return rows.to_i32()
+    }
+    if x_src.to_i64() + width.to_i64() <= 0i64
+        || x_src.to_i64() >= src_bm.width.to_i64()
+        || sy + height.to_i64() <= 0i64
+        || sy >= src_bm.height.to_i64()
+    {
+        return 0i32
+    }
+    if Gdi32AHost.meta_kind(hdc) != 0u32 {
+        set_last_error(ERR_NOT_SUPPORTED)
+        return 0i32
+    }
+    let .Some(dc) = snapshot_dc_state(state, hdc) else { return 0i32 }
+    let .Some(lease) = checkout_bitmap(mut state, dc.bitmap, true) else { return 0i32 }
+    let p = dc_device_point(dc, GdiPoint { x, y })
+    let brush = resolve_dc_brush(state, dc, dc.brush)
+    let ok = copy_pixels_impl(
+        mut state, hdc, dc, mut lease.bm,
+        p.x, p.y, width.cast_signed(), height.cast_signed(),
+        src_bm, x_src, sy.to_i32(), width.cast_signed(), height.cast_signed(),
+        SRCCOPY, false, 0u32, brush, COPY_MODE_DIB, cov,
+    )
+    checkin_bitmap(mut state, move lease, ok != WIN32_FALSE)
+    if ok == WIN32_FALSE { 0i32 } else { rows.to_i32() }
+}
+
+/// Internal `StretchDIBits` supporting RLE4/RLE8, `HALFTONE` + `ColorAdjustment`,
+/// palette lookup, ICM, and external/mapped destination bitmaps.
+pub fn gdi_stretch_dibits(
+    mut state: Gdi32AState,
+    hdc: u64,
+    x: i32,
+    y: i32,
+    width: i32,
+    height: i32,
+    x_src: i32,
+    y_src: i32,
+    width_src: i32,
+    height_src: i32,
+    bits_va: u64,
+    info_va: u64,
+    usage: u32,
+    rop_in: u32,
+) -> i32 needs { port_guest_mem.GuestMemSys, Gdi32AHost } {
+    batch_flush_all(mut state)
+    let .Some(layout) = dib_layout_parse(info_va, usage, std.u64.MAX, true) else {
+        set_last_error(ERR_INVALID_PARAMETER)
+        return 0i32
+    }
+    if !ensure_dc(mut state, hdc) { return 0i32 }
+    let .Some((src_bm, cov)) = decode_dib_source(state, layout, hdc, bits_va, layout.height, info_va, usage) else {
+        return 0i32
+    }
+    if Gdi32AHost.meta_kind(hdc) != 0u32 {
+        set_last_error(ERR_NOT_SUPPORTED)
+        return 0i32
+    }
+    let .Some(dc) = snapshot_dc_state(state, hdc) else { return 0i32 }
+    let .Some((dx0, dy0, dw0, dh0)) = dc_device_transfer_rop(dc, x, y, width, height, rop_in) else {
+        return 0i32
+    }
+    let rop = rop_in & (NOMIRRORBITMAP_FLAG ^ 0xFFFF_FFFFu32)
+    let native_origin = x_src == 0i32 && y_src == 0i32 && dw0 == width_src && dh0 == height_src
+    let sx = x_src
+    let sy = y_src
+    let sw = width_src
+    let sh = height_src
+    let dx = dx0
+    let dy = dy0
+    let dw = dw0
+    let dh = dh0
+    if rop != SRCCOPY || native_origin {
+        if dw == 1i32 && sw > 1i32 { sw -= 1i32 }
+        if dh == 1i32 && sh > 1i32 { sh -= 1i32 }
+    }
+    if rop != SRCCOPY && dw < 0i32 && dw == sw {
+        let .Some(a) = checked_add_i32(dx, dw) else { return 0i32 }
+        let .Some(b) = checked_add_i32(sx, sw) else { return 0i32 }
+        let .Some(n) = checked_i32_from_i64(-(dw.to_i64())) else { return 0i32 }
+        dx = a
+        sx = b
+        dw = n
+        sw = n
+    }
+    if rop != SRCCOPY && dh < 0i32 && dh == sh {
+        let .Some(a) = checked_add_i32(dy, dh) else { return 0i32 }
+        let .Some(b) = checked_add_i32(sy, sh) else { return 0i32 }
+        let .Some(n) = checked_i32_from_i64(-(dh.to_i64())) else { return 0i32 }
+        dy = a
+        sy = b
+        dh = n
+        sh = n
+    }
+    if !layout.top_down || (rop == SRCCOPY && !native_origin) {
+        let .Some(y_flip) = checked_i32_from_i64(layout.height.to_i64() - sy.to_i64() - sh.to_i64()) else {
+            return 0i32
+        }
+        sy = y_flip
+    }
+    if sy.to_i64() >= layout.height.to_i64() && (sy.to_i64() + sh.to_i64() + 1i64) < layout.height.to_i64() {
+        sy = layout.height.to_i32() - 1i32
+    } else if sy > 0i32 && sy.to_i64() + sh.to_i64() + 1i64 < 0i64 {
+        sy = -1i32 - sh
+    }
+    let .Some(fsx) = dib_source_origin(sx, sw, layout.width) else { return 0i32 }
+    let .Some(fsy) = dib_source_origin(sy, sh, layout.height) else { return 0i32 }
+    let .Some(fdx) = checked_add_i32(dx, if dw < 0i32 { 1i32 } else { 0i32 }) else { return 0i32 }
+    let .Some(fdy) = checked_add_i32(dy, if dh < 0i32 { 1i32 } else { 0i32 }) else { return 0i32 }
+    let .Some(lease) = checkout_bitmap(mut state, dc.bitmap, true) else { return 0i32 }
+    let brush = resolve_dc_brush(state, dc, dc.brush)
+    let eff_cov: Option<RleCoverage> = if native_origin && rop == SRCCOPY { cov } else { .None }
+    let ok = copy_pixels_impl(
+        mut state, hdc, dc, mut lease.bm,
+        fdx, fdy, dw, dh,
+        src_bm, fsx, fsy, sw, sh,
+        rop, false, 0u32, brush, COPY_MODE_STRETCH_DIB, eff_cov,
+    )
+    checkin_bitmap(mut state, move lease, ok != WIN32_FALSE)
+    if ok == WIN32_FALSE {
+        0i32
+    } else if rop != SRCCOPY && layout.top_down {
+        -(layout.height.to_i32())
+    } else {
+        layout.height.to_i32()
+    }
+}
+
+/// Internal `PatBlt` dispatching pattern/destination ROPs via `transfer_impl`.
+pub fn gdi_pat_blt(
+    mut state: Gdi32AState,
+    hdc: u64,
+    x: i32,
+    y: i32,
+    w: i32,
+    h: i32,
+    rop: u32,
+) -> i32 needs { port_guest_mem.GuestMemSys, Gdi32AHost } {
+    if !is_pattern_only_rop(rop) {
+        return WIN32_FALSE
+    }
+    transfer_impl(mut state, hdc, x, y, w, h, 0u64, 0i32, 0i32, 0i32, 0i32, rop, false, 0u32, COPY_MODE_DEVICE)
+}
+
+/// Internal `BitBlt` dispatching via `transfer_impl` (`COPY_MODE_DEVICE`).
+pub fn gdi_bit_blt(
+    mut state: Gdi32AState,
+    dst: u64,
+    x: i32,
+    y: i32,
+    w: i32,
+    h: i32,
+    src: u64,
+    x1: i32,
+    y1: i32,
+    rop: u32,
+) -> i32 needs { port_guest_mem.GuestMemSys, Gdi32AHost } {
+    transfer_impl(mut state, dst, x, y, w, h, src, x1, y1, w, h, rop, false, 0u32, COPY_MODE_DEVICE)
+}
+
+/// Two-phase helper for `CreateDIBSection(..., hSection != 0, offset)`.
+/// `params_va` points to 5 `u64`s: `[out_va, section, offset, view_va, prefix]`.
+/// - When `view_va == 0`: validates `info_va` and palette, returning the required
+///   packed DIB byte length (or `0` with `LastError` set).
+/// - When `view_va != 0`: registers an external `BitmapData` backed by
+///   `view_va + prefix`, writes `*out_va = view_va + prefix`, and returns `HBITMAP`.
+pub fn gdi_create_dib_section_mapped(
+    mut state: Gdi32AState,
+    hdc: u64,
+    info_va: u64,
+    usage: u32,
+    params_va: u64,
+) -> u64 needs { port_guest_mem.GuestMemSys, Gdi32AHost } {
+    if !guest_buffer(params_va, 40u64, false) {
+        set_last_error(ERR_INVALID_PARAMETER)
+        return 0u64
+    }
+    let .Some(out_va) = rd_u64(params_va + 0u64) else { return 0u64 }
+    let .Some(section) = rd_u64(params_va + 8u64) else { return 0u64 }
+    let .Some(offset_u64) = rd_u64(params_va + 16u64) else { return 0u64 }
+    let .Some(view_va) = rd_u64(params_va + 24u64) else { return 0u64 }
+    let .Some(prefix) = rd_u64(params_va + 32u64) else { return 0u64 }
+    if hdc != 0u64 { let _ = ensure_dc(mut state, hdc) }
+    let .Some(layout) = dib_layout_parse(info_va, usage, std.u64.MAX, false) else {
+        set_last_error(ERR_INVALID_PARAMETER)
+        return 0u64
+    }
+    let .Some(colors) = read_color_table(state, hdc, info_va, layout.header, layout.bpp, usage) else {
+        set_last_error(ERR_INVALID_PARAMETER)
+        return 0u64
+    }
+    let .Some(length) = checked_mul64(layout.stride, layout.height) else {
+        set_last_error(ERR_NOT_ENOUGH_MEMORY)
+        return 0u64
+    }
+    if length == 0u64 || length > 0x7FFF_FFFFu64 {
+        set_last_error(ERR_INVALID_PARAMETER)
+        return 0u64
+    }
+    if view_va == 0u64 {
+        return length
+    }
+    let .Some(guest_ptr) = checked_add64(view_va, prefix) else {
+        set_last_error(ERR_INVALID_PARAMETER)
+        return 0u64
+    }
+    if out_va != 0u64 {
+        if !guest_buffer(out_va, 8u64, true) || !wr_u64(out_va, guest_ptr) {
+            return 0u64
+        }
+    }
+    let bm = BitmapData {
+        dim_x: 0i32
+        dim_y: 0i32
+        width: layout.width
+        height: layout.height
+        bpp: layout.bpp
+        planes: 1u16
+        top_down: layout.top_down
+        is_dib: true
+        masks: layout.masks
+        colors: move colors
+        stride: layout.stride
+        byte_len: length
+        external: true
+        guest_ptr
+        owned_bits: []
+        borrowed_hdc: 0u64
+        section_handle: section
+        section_offset: low_u32(offset_u64)
+    }
+    let hbm = alloc_handle(mut state, GDI32A_BITMAP_TAG)
+    state.bitmaps.insert(hbm, move bm)
+    hbm
+}
+
+/// Internal `GetObjectA` / `GetObjectW` for `win32_gdi32_a`-owned objects.
+pub fn gdi_get_object_internal(
+    state: Gdi32AState,
+    h: u64,
+    cb: i32,
+    pv_va: u64,
+    wide: bool,
+) -> i32 needs { port_guest_mem.GuestMemSys, Gdi32AHost } {
+    let query = pv_va == 0u64
+    let .Some(bytes) = get_object_bytes(state, h, cb, query, wide) else {
+        return 0i32
+    }
+    if query {
+        return bytes.len().to_i32()
+    }
+    if cb <= 0i32 {
+        return 0i32
+    }
+    let n = std.num.min(cb.to_u64(), bytes.len())
+    if !state.fonts.contains(h) && cb.to_u64() < bytes.len() {
+        return 0i32
+    }
+    if !guest_buffer(pv_va, n, true) {
+        return 0i32
+    }
+    let bv = bytes.view_of()
+    for i in 0u64..n {
+        if !wr_u8(pv_va + i, bv[i]) { return 0i32 }
+    }
+    n.to_i32()
+}

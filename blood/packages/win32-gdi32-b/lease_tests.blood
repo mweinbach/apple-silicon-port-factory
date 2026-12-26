@@ -62,3 +62,45 @@ test "gdi32_b_lease_fallback_unavailable_and_handled" {
         std.sync.Shared.release_mutex(move slot)
     }
 }
+
+test "gdi32_b_lease_start_doc_escape_and_icm_routing" {
+    provide { port_guest_mem.GuestMemSys, Gdi32BHost.Unavailable } {
+        let slot = std.sync.Shared.new(std.sync.Mutex.new<Vec<Gdi32BState>>([]))
+        let z = Win64Args.from_regs(0u64, 0u64, 0u64, 0u64, 0u64)
+        let sd_a = DISPATCH_BASE + (EXPORT_ID_START_DOC_A * DISPATCH_STRIDE)
+        let sd_w = DISPATCH_BASE + (EXPORT_ID_START_DOC_W * DISPATCH_STRIDE)
+        let esc = DISPATCH_BASE + (EXPORT_ID_ESCAPE * DISPATCH_STRIDE)
+        let icm_a = DISPATCH_BASE + (EXPORT_ID_ENUM_ICM_PROFILES_A * DISPATCH_STRIDE)
+        let icm_w = DISPATCH_BASE + (EXPORT_ID_ENUM_ICM_PROFILES_W * DISPATCH_STRIDE)
+        let esc_other = Win64Args.from_regs(0u64, 8u64, 0u64, 0u64, 0u64)
+        let esc_start = Win64Args.from_regs(0u64, 10u64, 0u64, 0u64, 0u64)
+        let icm_cb = Win64Args.from_regs(0u64, 0x1000u64, 0u64, 0u64, 0u64)
+        provide { TestGdi32BLease(slot.share()) } {
+            assert try_dispatch_unlocked(sd_a, z) is .StateUnavailable
+            assert try_dispatch_unlocked(sd_w, z) is .StateUnavailable
+            assert try_dispatch_unlocked(esc, esc_other) is .Fallback
+            assert try_dispatch_unlocked(esc, esc_start) is .StateUnavailable
+            assert try_dispatch_unlocked(icm_a, icm_cb) is .StateUnavailable
+            assert try_dispatch_unlocked(icm_w, icm_cb) is .StateUnavailable
+        }
+        let st = Gdi32BState.new()
+        provide { TestGdi32BLease(slot.share()) } {
+            Gdi32BStateLease.put(move st)
+            assert try_dispatch_unlocked(sd_w, z) is .Handled(0xFFFF_FFFFu64)
+            assert try_dispatch_unlocked(icm_w, z) is .Handled(0xFFFF_FFFFu64)
+            assert try_dispatch_unlocked(icm_w, icm_cb) is .Handled(0xFFFF_FFFFu64)
+            let .Some(back) = Gdi32BStateLease.take() else {
+                assert false
+                return
+            }
+            back.destroy()
+            Gdi32BStateLease.put(move back)
+            assert try_dispatch_unlocked(sd_a, z) is .Fallback
+            assert try_dispatch_unlocked(icm_a, icm_cb) is .Fallback
+        }
+        if slot.with({ m => m.with({ mut v => (try v.pop()).ok() }) }) is .Some(rem) {
+            rem.destroy()
+        }
+        std.sync.Shared.release_mutex(move slot)
+    }
+}

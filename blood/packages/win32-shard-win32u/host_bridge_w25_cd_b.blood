@@ -23,21 +23,9 @@ priv fn wb3d_printer_dc_snap(
     port_guest_mem.GuestMemSys,
     port_wave_abi.WaveHostSys,
 } {
-    // Use `sib_gdi_a_dc_snapshot` directly so external UGA DCs are never
-    // auto-hydrated into `Gdi32AState.dcs` (printer DCs always live in gdi32-a).
-    if sib_gdi_a_dc_snapshot(sh, hdc) is .Some(dc) {
-        if !dc.has_printer {
-            if set_err { win32_rt_base.tls_set_last_error(WB_ERR_INVALID_PARAMETER) }
-            return .None
-        }
-        return .Some(move dc)
-    }
-    if set_err {
-        let ty = wb_uga_obj_type(hdc)
-        let is_dc = ty == 3u32 || ty == 10u32 || ty == 4u32 || ty == 12u32
-        win32_rt_base.tls_set_last_error(if is_dc { WB_ERR_INVALID_PARAMETER } else { WB_ERR_INVALID_HANDLE })
-    }
-    .None
+    // Delegate to `wb2d_printer_dc_snap` so printer DCs backed by `0x44` UGA
+    // handles hydrate `WB3C_SHK_PRINTER_DC` metadata.
+    wb2d_printer_dc_snap(sh, hdc, set_err)
 }
 
 priv fn wb3d_gdi_do_banding(

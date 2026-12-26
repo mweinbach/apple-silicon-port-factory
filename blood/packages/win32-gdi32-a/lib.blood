@@ -802,7 +802,12 @@ pub fn select_internal_object(
     else if state.pens.contains(obj) { OBJ_PEN }
     else if state.bitmaps.contains(obj) { OBJ_BITMAP }
     else if state.regions.contains(obj) { OBJ_REGION }
-    else { 0u32 }
+    else {
+        let et = Gdi32AHost.external_object_type(obj)
+        if et == 11u32 { OBJ_PEN }
+        else if et == OBJ_FONT || et == OBJ_BRUSH || et == OBJ_PEN || et == OBJ_BITMAP || et == OBJ_REGION { et }
+        else { 0u32 }
+    }
     if kind == 0u32 { return 0u64 }
     if kind == OBJ_REGION {
         return i32_to_u64(ext_select_clip_rgn_impl(mut state, hdc, obj, RGN_COPY))
@@ -817,7 +822,11 @@ pub fn select_internal_object(
         if locked { return 0u64 }
         if !is_stock(obj) && is_bitmap_selected_elsewhere(state, hdc, obj) { return 0u64 }
     }
-    let new_w = if state.bitmaps.get_view(obj) is .Some(bm) { bm.width.to_i32() } else { 1i32 }
+    let new_w = if state.bitmaps.get_view(obj) is .Some(bm) {
+        bm.width.to_i32()
+    } else if kind == OBJ_BITMAP {
+        if Gdi32AHost.external_bitmap_info(obj) is .Some(ebi) { ebi.width.to_i32() } else { 1i32 }
+    } else { 1i32 }
     if move state.dcs.remove(hdc) is .Some(dc) {
         let prev = match kind {
             6u32 => {

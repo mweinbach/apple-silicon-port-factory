@@ -1,0 +1,77 @@
+// SPDX-License-Identifier: MIT OR Apache-2.0
+/// Focused unit tests for Wave 25-D `gdi32_w25.blood` helpers (stock fonts
+/// `10`/`16`/`17`, `DEFAULT_PALETTE`, `DEFAULT_STOCK_BITMAP`, external object
+/// selection sync, and live object-class counts).
+namespace win32_user_gdi_advapi
+
+test "w25_gdi32_stock_fonts_palette_and_bitmap" {
+    provide { port_guest_mem.GuestMemSys } {
+        let va = port_guest_mem.vm_alloc(0u64, 4096u64, port_guest_mem.PROT_RW, false)?
+        defer { let _ = (try port_guest_mem.vm_free(va, 4096u64)).is_ok() }
+        let st = Gdi32State.new()
+        defer st.destroy()
+
+        let oem = HGDIOBJ_STOCK_BASE + 10u64
+        let sys_fixed = HGDIOBJ_STOCK_BASE + 16u64
+        let def_gui = HGDIOBJ_STOCK_BASE + 17u64
+        let pal = HGDIOBJ_STOCK_BASE + 15u64
+        let bmp = HGDIOBJ_STOCK_BASE + 21u64
+
+        assert get_object_gdi_ex(st, sys_fixed, 0i32, 0u64, true) == 92i32
+        assert get_object_gdi_ex(st, sys_fixed, 0i32, 0u64, false) == 60i32
+        assert get_object_gdi(st, sys_fixed, 92i32, va) == 92i32
+        assert port_guest_mem.GuestMemSys.rd_u32(va) == 16u32
+        assert port_guest_mem.GuestMemSys.rd_u32(va + 16u64) == 400u32
+        assert port_guest_mem.GuestMemSys.rd_u8(va + 27u64) == 1u8
+        assert port_guest_mem.GuestMemSys.rd_u16(va + 28u64) == 70u16 // 'F'
+
+        assert get_object_gdi(st, oem, 92i32, va + 128u64) == 92i32
+        assert port_guest_mem.GuestMemSys.rd_u32(va + 128u64) == 12u32
+        assert port_guest_mem.GuestMemSys.rd_u8(va + 128u64 + 27u64) == 1u8
+        assert port_guest_mem.GuestMemSys.rd_u16(va + 128u64 + 28u64) == 84u16 // 'T'
+
+        assert get_object_gdi_ex(st, def_gui, 60i32, va + 256u64, false) == 60i32
+        assert port_guest_mem.GuestMemSys.rd_u8(va + 256u64 + 28u64) == 83u8 // 'S'
+
+        assert get_object_gdi(st, pal, 0i32, 0u64) == 2i32
+        assert get_object_gdi(st, pal, 2i32, va + 384u64) == 2i32
+        assert port_guest_mem.GuestMemSys.rd_u16(va + 384u64) == 20u16
+
+        assert get_object_gdi(st, bmp, 0i32, 0u64) == 32i32
+        assert get_object_gdi(st, bmp, 32i32, va + 512u64) == 32i32
+        assert port_guest_mem.GuestMemSys.rd_u32(va + 512u64 + 4u64) == 1u32
+        assert port_guest_mem.GuestMemSys.rd_u16(va + 512u64 + 18u64) == 1u16
+
+        assert get_object_gdi(st, HGDIOBJ_STOCK_BASE + 9u64, 92i32, va) == 0i32
+    }
+}
+
+test "w25_gdi32_external_selection_and_counts" {
+    provide { port_guest_mem.GuestMemSys } {
+        let st = Gdi32State.new()
+        defer st.destroy()
+        assert gdi_object_class_counts(st) == (0u32, 0u32, 0u32, 0u32)
+        let dc = create_compatible_dc(mut st, 0u64)
+        let bm = create_compatible_bitmap(mut st, dc, 4i32, 4i32)
+        let br = create_solid_brush(mut st, 0x0011_2233u32)
+        let pn = create_pen(mut st, 0u32, 1i32, 0x0044_5566u32)
+        assert gdi_object_class_counts(st) == (1u32, 1u32, 2u32, 0u32)
+
+        let ext_br: u64 = 0xA442_5200_0000_0005u64
+        let prev = select_object_external(mut st, dc, OBJ_BRUSH, ext_br)
+        assert prev == HGDIOBJ_DEFAULT_BRUSH
+        assert get_current_object(st, dc, OBJ_BRUSH) == ext_br
+        assert !is_local_gdi_brush(st, ext_br)
+        assert is_local_gdi_brush(st, br)
+        assert is_local_gdi_bitmap(st, bm)
+
+        sync_dc_selection(mut st, dc, bm, br, pn, HGDIOBJ_STOCK_BASE + 16u64)
+        assert gdi_selection_handles(st, dc) == .Some((bm, br, pn, HGDIOBJ_STOCK_BASE + 16u64))
+
+        assert delete_object(mut st, bm) == 1i32
+        assert delete_object(mut st, br) == 1i32
+        assert delete_object(mut st, pn) == 1i32
+        assert delete_dc(mut st, dc) == 1i32
+        assert gdi_object_class_counts(st) == (0u32, 0u32, 0u32, 0u32)
+    }
+}

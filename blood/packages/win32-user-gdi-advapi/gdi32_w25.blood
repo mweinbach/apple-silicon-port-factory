@@ -1,0 +1,241 @@
+// SPDX-License-Identifier: MIT OR Apache-2.0
+/// Wave 25-D `gdi32` helpers for `win32_user_gdi_advapi`: stock font /
+/// palette / bitmap `GetObject{A,W}`, cross-shard DC selection sync (for
+/// `win32-gdi32-a` objects selected into `0x44` DCs and `RestoreDC`), and
+/// live object-class counts for `NtGdiGetStats`.
+///
+/// Kept separate from `gdi32.blood` so `gdi32.blood` stays `<= 1,500` LOC.
+namespace win32_user_gdi_advapi
+
+priv const STOCK_FIXED_PITCH: u8 = 1u8
+priv const STOCK_VARIABLE_PITCH: u8 = 2u8
+priv const OBJ_EXTPEN_W25: u32 = 11u32
+
+priv fn w25_default_sel() -> DcSelection {
+    DcSelection {
+        bitmap: HGDIOBJ_DEFAULT_BITMAP
+        pen: HGDIOBJ_DEFAULT_PEN
+        brush: HGDIOBJ_DEFAULT_BRUSH
+        font: HGDIOBJ_DEFAULT_FONT
+        hwnd: 0u64
+    }
+}
+
+/// Serialize stock fonts (`10..=14`, `16`, `17`), `DEFAULT_PALETTE` (`15`),
+/// and `DEFAULT_STOCK_BITMAP` (`21`) for `GetObjectA` / `GetObjectW`.
+/// Returns `0` for any other handle.
+pub fn get_object_gdi_stock(
+    h: u64,
+    cb: i32,
+    pv_va: u64,
+    wide: bool,
+) -> i32 needs { port_guest_mem.GuestMemSys } {
+    if h < HGDIOBJ_STOCK_BASE {
+        return 0i32
+    }
+    let idx = h - HGDIOBJ_STOCK_BASE
+    if idx == 15u64 {
+        if pv_va == 0u64 { return 2i32 }
+        if cb < 2i32 || !checked_va_span(pv_va, 2u64) { return 0i32 }
+        let _ = guest_write_u16(pv_va, 20u16)
+        return 2i32
+    }
+    if idx == 21u64 {
+        if pv_va == 0u64 { return 32i32 }
+        if cb < 32i32 || !checked_va_span(pv_va, 32u64) { return 0i32 }
+        let _ = (try port_guest_mem.zero(pv_va, 32u64)).is_ok()
+        let _ = guest_write_u32(pv_va + 4u64, 1u32)  // bmWidth
+        let _ = guest_write_u32(pv_va + 8u64, 1u32)  // bmHeight
+        let _ = guest_write_u32(pv_va + 12u64, 2u32) // bmWidthBytes
+        let _ = guest_write_u16(pv_va + 16u64, 1u16) // bmPlanes
+        let _ = guest_write_u16(pv_va + 18u64, 1u16) // bmBitsPixel
+        return 32i32
+    }
+    let (height, pitch, face): (i32, u8, str) = match idx {
+        10u64 => (12i32, STOCK_FIXED_PITCH, "Terminal")
+        11u64 => (12i32, STOCK_FIXED_PITCH, "Courier")
+        12u64 => (12i32, STOCK_VARIABLE_PITCH, "MS Sans Serif")
+        13u64 | 14u64 => (16i32, STOCK_VARIABLE_PITCH, "System")
+        16u64 => (16i32, STOCK_FIXED_PITCH, "Fixedsys")
+        17u64 => (12i32, STOCK_VARIABLE_PITCH, "Segoe UI")
+        _ => return 0i32
+    }
+    let need: u64 = if wide { 92u64 } else { 60u64 }
+    if pv_va == 0u64 {
+        return need.to_i32()
+    }
+    if cb <= 0i32 {
+        return 0i32
+    }
+    let out_len = std.num.min(cb.to_u64(), need)
+    if !checked_va_span(pv_va, out_len) {
+        return 0i32
+    }
+    let buf: Vec<u8> = Vec.with_capacity(need)
+    for _ in 0u64..need { buf.push(0u8) }
+    let hu = height.cast_unsigned()
+    buf[0u64] = (hu & 0xFFu32).to_u8()
+    buf[1u64] = ((hu >> 8u32) & 0xFFu32).to_u8()
+    buf[2u64] = ((hu >> 16u32) & 0xFFu32).to_u8()
+    buf[3u64] = ((hu >> 24u32) & 0xFFu32).to_u8()
+    // lfWeight = FW_NORMAL (400 = 0x0190) at offset 16.
+    buf[16u64] = 0x90u8
+    buf[17u64] = 0x01u8
+    // lfPitchAndFamily at offset 27.
+    buf[27u64] = pitch
+    let bs = std.bytes.of_str(face)
+    let n = std.num.min(bs.len(), 31u64)
+    if wide {
+        for i in 0u64..n {
+            buf[28u64 + i * 2u64] = bs[i]
+        }
+    } else {
+        for i in 0u64..n {
+            buf[28u64 + i] = bs[i]
+        }
+    }
+    for i in 0u64..out_len {
+        port_guest_mem.GuestMemSys.wr_u8(pv_va + i, buf[i])
+    }
+    out_len.to_i32()
+}
+
+/// Win32 `GetObjectA` / `GetObjectW` with explicit `wide` flag so zero-buffer
+/// size queries on stock fonts return `60` (`LOGFONTA`) vs `92` (`LOGFONTW`).
+pub fn get_object_gdi_ex(
+    state: Gdi32State,
+    h: u64,
+    cb: i32,
+    pv_va: u64,
+    wide: bool,
+) -> i32 needs { port_guest_mem.GuestMemSys } {
+    if h >= HGDIOBJ_STOCK_BASE {
+        let idx = h - HGDIOBJ_STOCK_BASE
+        if (idx >= 10u64 && idx <= 17u64) || idx == 21u64 {
+            return get_object_gdi_stock(h, cb, pv_va, wide)
+        }
+    }
+    get_object_gdi(state, h, cb, pv_va)
+}
+
+/// Select a `win32-gdi32-a`-owned handle (validated externally by `obj_type`)
+/// into a live `0x44` memory/display DC, returning the previous handle.
+pub fn select_object_external(
+    mut state: Gdi32State,
+    hdc: u64,
+    obj_type: u32,
+    h: u64,
+) -> u64 {
+    if !state.is_live_dc(hdc) || h == 0u64 {
+        return 0u64
+    }
+    let sel = state.dc_sel.lookup(hdc) ?? w25_default_sel()
+    let prev = match obj_type {
+        OBJ_BITMAP => {
+            let p = sel.bitmap
+            sel.bitmap = h
+            p
+        }
+        OBJ_BRUSH => {
+            let p = sel.brush
+            sel.brush = h
+            p
+        }
+        OBJ_PEN | OBJ_EXTPEN_W25 => {
+            let p = sel.pen
+            sel.pen = h
+            p
+        }
+        OBJ_FONT => {
+            let p = sel.font
+            sel.font = h
+            p
+        }
+        _ => return 0u64
+    }
+    state.dc_sel.insert(hdc, sel)
+    prev
+}
+
+/// Overwrite non-zero selection slots on a live `0x44` DC after `RestoreDC`.
+pub fn sync_dc_selection(
+    mut state: Gdi32State,
+    hdc: u64,
+    bitmap: u64,
+    brush: u64,
+    pen: u64,
+    font: u64,
+) {
+    if !state.is_live_dc(hdc) {
+        return
+    }
+    let sel = state.dc_sel.lookup(hdc) ?? w25_default_sel()
+    if bitmap != 0u64 { sel.bitmap = bitmap }
+    if brush != 0u64 { sel.brush = brush }
+    if pen != 0u64 { sel.pen = pen }
+    if font != 0u64 { sel.font = font }
+    state.dc_sel.insert(hdc, sel)
+}
+
+/// Return the Win32 `OBJ_*` code if `h` is a local or stock selectable object
+/// owned by `state`, or `0` otherwise.
+pub fn local_selectable_object_type(state: Gdi32State, h: u64) -> u32 {
+    if h == 0u64 { return 0u32 }
+    if h == HGDIOBJ_DEFAULT_BITMAP { return OBJ_BITMAP }
+    if untag_handle(h, HBITMAP_HANDLE_TAG) is .Some(raw) && state.bitmaps.is_live(raw) {
+        return OBJ_BITMAP
+    }
+    if is_stock_pen(h) || (untag_handle(h, HPEN_HANDLE_TAG) is .Some(raw) && state.pens.is_live(raw)) {
+        return OBJ_PEN
+    }
+    if is_stock_brush(h) || (untag_handle(h, HBRUSH_HANDLE_TAG) is .Some(raw) && state.brushes.is_live(raw)) {
+        return OBJ_BRUSH
+    }
+    if is_stock_font(h) || state.fonts.contains(h) {
+        return OBJ_FONT
+    }
+    0u32
+}
+
+/// True iff `h` is the default stock bitmap or a live `HBITMAP` in `state`.
+pub fn is_local_gdi_bitmap(state: Gdi32State, h: u64) -> bool {
+    if h == HGDIOBJ_DEFAULT_BITMAP { return true }
+    untag_handle(h, HBITMAP_HANDLE_TAG) is .Some(raw) && state.bitmaps.is_live(raw)
+}
+
+/// True iff `h` is a stock brush or a live `HBRUSH` in `state`.
+pub fn is_local_gdi_brush(state: Gdi32State, h: u64) -> bool {
+    if is_stock_brush(h) { return true }
+    untag_handle(h, HBRUSH_HANDLE_TAG) is .Some(raw) && state.brushes.is_live(raw)
+}
+
+/// Return `(bitmap, brush, pen, font)` for a live `0x44` DC.
+pub fn gdi_selection_handles(state: Gdi32State, hdc: u64) -> Option<(u64, u64, u64, u64)> {
+    if !state.is_live_dc(hdc) { return .None }
+    let sel = state.dc_sel.lookup(hdc) ?? w25_default_sel()
+    .Some((sel.bitmap, sel.brush, sel.pen, sel.font))
+}
+
+/// Materialize a window DC's lazy backing surface before delegating a blit.
+pub fn gdi_ensure_window_dc_surface(mut state: UserGdiAdvapiState, hdc: u64) {
+    ensure_window_dc_surface(mut state, hdc)
+}
+
+priv fn clamp_u64_u32(v: u64) -> u32 {
+    if v > std.u32.MAX.to_u64() { std.u32.MAX } else { v.to_u32() }
+}
+
+/// Remove a pseudo font handle from `state.fonts` (used for internal
+/// `win32-gdi32-a` `font_alloc_handle` reservations and `DeleteObject`).
+pub fn unregister_font_handle(mut state: Gdi32State, hfont: u64) {
+    let _ = state.fonts.remove(hfont)
+}
+
+/// Return `(dcs, bitmaps, brushes_and_pens, fonts)` live handle counts in `state`.
+pub fn gdi_object_class_counts(state: Gdi32State) -> (u32, u32, u32, u32) {
+    let dcs = clamp_u64_u32(state.dcs.handle_count())
+    let bmps = clamp_u64_u32(state.bitmaps.handle_count())
+    let bps = clamp_u64_u32(state.brushes.handle_count() + state.pens.handle_count())
+    let fnts = clamp_u64_u32(state.fonts.len())
+    (dcs, bmps, bps, fnts)
+}

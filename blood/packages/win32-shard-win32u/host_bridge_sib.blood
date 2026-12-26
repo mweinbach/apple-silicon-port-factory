@@ -285,22 +285,32 @@ priv fn sib_gdi_a_create_rgn(sh: std.sync.Shared<port_wave_abi.ShardPkgTable>, r
     sh.with { tbl =>
         match tbl.claim<Vec<win32_gdi32_a.Gdi32AState>>(SLOT_GDI32_A, WB_SIB_TIMEOUT_NS) {
             .Claimed { lease, value } => {
-                let h = if !value.is_empty() {
+                let h = if sib_gdi_a_ensure_init(mut value) {
                     let out: Vec<win32_gdi32_a.GdiRect> = Vec.with_capacity(rects.len())
-                    let ext = win32_gdi32_a.GdiRect {}
+                    let prev_start: u64 = 0u64
+                    let cur_start: u64 = 0u64
+                    let has_cur = false
+                    let cur_top: i32 = 0i32
                     for i in 0u64..rects.len() {
                         let r = rects[i]
-                        if i == 0u64 {
-                            ext = win32_gdi32_a.GdiRect { left: r.left, top: r.top, right: r.right, bottom: r.bottom }
-                        } else {
-                            if r.left < ext.left { ext.left = r.left }
-                            if r.top < ext.top { ext.top = r.top }
-                            if r.right > ext.right { ext.right = r.right }
-                            if r.bottom > ext.bottom { ext.bottom = r.bottom }
+                        if r.left >= r.right || r.top >= r.bottom { continue }
+                        if !has_cur {
+                            cur_top = r.top
+                            cur_start = out.len()
+                            has_cur = true
+                        } else if r.top != cur_top {
+                            prev_start = win32_gdi32_a.region_coalesce(mut out, prev_start, cur_start)
+                            cur_top = r.top
+                            cur_start = out.len()
                         }
                         out.push(win32_gdi32_a.GdiRect { left: r.left, top: r.top, right: r.right, bottom: r.bottom })
                     }
-                    win32_gdi32_a.alloc_region(mut value[0], win32_gdi32_a.RegionData { rects: move out, extents: ext })
+                    if has_cur {
+                        let _ = win32_gdi32_a.region_coalesce(mut out, prev_start, cur_start)
+                    }
+                    let reg = win32_gdi32_a.RegionData { rects: move out, extents: win32_gdi32_a.GdiRect {} }
+                    win32_gdi32_a.region_recompute_extents(mut reg)
+                    win32_gdi32_a.alloc_region(mut value[0], move reg)
                 } else { 0u64 }
                 tbl.release<Vec<win32_gdi32_a.Gdi32AState>>(SLOT_GDI32_A, move lease, move value)
                 h
@@ -669,8 +679,7 @@ priv fn sib_gdi_b_set_font_enum(sh: std.sync.Shared<port_wave_abi.ShardPkgTable>
         match tbl.claim<Vec<win32_gdi32_b.Gdi32BState>>(SLOT_GDI32_B, WB_SIB_TIMEOUT_NS) {
             .Claimed { lease, value } => {
                 if value.is_empty() { value.push(win32_gdi32_b.Gdi32BState.new()) }
-                let prev = value[0].font_enum_filter
-                value[0].font_enum_filter = ul_type
+                let prev = win32_gdi32_b.gdi_set_font_enumeration(mut value[0], ul_type)
                 tbl.release<Vec<win32_gdi32_b.Gdi32BState>>(SLOT_GDI32_B, move lease, move value)
                 prev
             }
