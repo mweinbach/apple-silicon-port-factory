@@ -3893,6 +3893,9 @@ priv fn run_worker_task(
             if aot_only {
                 w_jit.set_aot_only(true)
             }
+            if aot_enabled && aot_strict_recording_enabled(h) {
+                w_jit.set_record_strict_sites(true)
+            }
             if aot_enabled && !pin_ymm_hi_eff {
                 w_jit.set_aot_table(with_aot_table(h) { mut tbl => tbl.share() })
             }
@@ -3921,13 +3924,15 @@ priv fn run_worker_task(
                         put_jit_engine(h, move eng, move ft_cfg)
                         defer destroy_jit_engine(h)
                         run_worker_body(h, ext, msg, stack_base, teb_va)
+                        let jt_end = record_runner_jit_telemetry(h, w_obs, aot_enabled)
                         if verbose || trace_gpu {
-                            let jt = w_obs.totals()
-                            if jt.jit_insns > 0u64 {
+                            let jt = jt_end
+                            if jt.jit_insns > 0u64 || jt.interp_insns > 0u64 {
                                 let jc = w_obs.cache_stats()
+                                let je = w_obs.ext_stats()
                                 let ah = w_obs.aot_hits()
                                 let tid_hex = win32_abi_core.format_hex_u64(tid.to_u64())
-                                emit_stderr_line("worker jit stats tid=$tid_hex: jit_insns=${jt.jit_insns} interp_insns=${jt.interp_insns} blocks=${jt.blocks_entered} bailouts=${jt.bailouts} cached=${jc.entries} hits=${jc.hits} aot_hits=$ah misses=${jc.misses}")
+                                emit_stderr_line("worker jit stats tid=$tid_hex: jit_insns=${jt.jit_insns} interp_insns=${jt.interp_insns} blocks=${jt.blocks_entered} bailouts=${jt.bailouts} cached=${jc.entries} hits=${jc.hits} aot_hits=$ah misses=${jc.misses} ic_miss=${je.ic_misses} aot_misses=${jt.aot_misses} aot_insns=${jt.aot_insns} runtime_jit_insns=${jt.runtime_jit_insns()}")
                             }
                         }
                         false

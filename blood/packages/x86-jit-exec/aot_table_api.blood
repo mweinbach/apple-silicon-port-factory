@@ -25,6 +25,7 @@ pub fn AotCodeTable.new() -> AotCodeTable {
             fast_thunk_vas: []
             live_count: 0u64
             mod_va_gens: Map.new()
+            mod_ro_ranges: []
             gen: 0u64
             active_tab: empty_probe_tab_buf()
             retired: []
@@ -236,6 +237,7 @@ priv fn aot_reset_all_locked(mut st: AotTableInner) {
     st.fast_thunks = Map.new()
     st.fast_thunk_vas = []
     st.live_count = 0u64
+    st.mod_ro_ranges.clear()
     st.enter_addr_explicit = 0u64
 }
 
@@ -586,6 +588,62 @@ pub fn AotCodeTable.reader_exit(table: AotCodeTable) {
                 return
             }
         }
+    }
+}
+
+/// Record or clear the optional per-module read-only RVA span `[ro_base, ro_end)`
+/// (relative to `mod_base`, covering module guest span `[mod_base, mod_base + mod_size)`)
+/// so hardware-fault PC recovery reproduces AOT RO TSO elision and `ro_bytes` folding.
+/// Passing `mod_size == 0` or `ro_base >= ro_end` clears any entry for `mod_base`.
+pub fn AotCodeTable.set_module_ro_range(
+    table: AotCodeTable,
+    mod_base: u64,
+    mod_size: u64,
+    ro_base: u64,
+    ro_end: u64,
+) {
+    if mod_base == 0u64 {
+        return
+    }
+    let valid = mod_size > 0u64
+        && ro_base < ro_end
+        && mod_base <= std.u64.MAX - ro_end
+    std.sync.Shared.with_mutex(table.inner) { mut st =>
+        let n = st.mod_ro_ranges.len()
+        for i in 0u64..n {
+            if st.mod_ro_ranges[i].mod_base == mod_base {
+                if valid {
+                    st.mod_ro_ranges[i] = AotModRoRange { mod_base, mod_size, ro_base, ro_end }
+                } else {
+                    let last = n - 1u64
+                    if i != last {
+                        st.mod_ro_ranges[i] = st.mod_ro_ranges[last]
+                    }
+                    let _ = (try st.mod_ro_ranges.pop()).is_ok()
+                }
+                return
+            }
+        }
+        if valid {
+            st.mod_ro_ranges.push(AotModRoRange { mod_base, mod_size, ro_base, ro_end })
+        }
+    }
+}
+
+/// Return the absolute guest RO span `(mod_base + ro_base, mod_base + ro_end)` for
+/// the module covering `guest_rip`, or `.None` if no active RO range is registered.
+priv fn aot_find_module_ro_range(table: AotCodeTable, guest_rip: u64) -> Option<(u64, u64)> {
+    if guest_rip == 0u64 {
+        return .None
+    }
+    std.sync.Shared.with_mutex(table.inner) { mut st =>
+        for r in st.mod_ro_ranges {
+            let mod_end = std.u64.saturating_add(r.mod_base, r.mod_size)
+            if guest_rip >= r.mod_base && guest_rip < mod_end && r.ro_base < r.ro_end {
+                return .Some((r.mod_base + r.ro_base, r.mod_base + r.ro_end))
+            }
+        }
+        .None
     }
 }
 

@@ -121,6 +121,11 @@ priv fn is_allowed_host_env_key(key: str) -> bool {
         | "PORT_AOT_SKIP"
         | "PORT_AOT_NO_LINK"
         | "PORT_AOT_LSE2"
+        | "PORT_AOT_STRICT"
+        | "PORT_AOT_OPT"
+        | "PORT_AOT_VERIFY"
+        | "PORT_AOT_PCMAP"
+        | "PORT_AOT_CPU_FEATS"
         | "PORT_JIT"
         | "PORT_JIT_LSE2"
         | "PORT_FAST_THUNKS"
@@ -333,6 +338,16 @@ priv fn handle_spawn_pe_async(
         }
         env_pairs.push((move k, move v))
     }
+    let parent_aot_dir = ""
+    if off < buf.len() {
+        let .Some(ad) = rd_lp_utf8(buf, mut off) else {
+            return fail_spawn_rep(rep_ptr, WIN32_ERR_INVALID_PARAMETER, port_wave_abi.WAVE_HOST_INVALID_ARG)
+        }
+        if has_unsafe_path_bytes(ad) {
+            return fail_spawn_rep(rep_ptr, WIN32_ERR_INVALID_PARAMETER, port_wave_abi.WAVE_HOST_INVALID_ARG)
+        }
+        parent_aot_dir = move ad
+    }
 
     if child_depth > MAX_CHILD_DEPTH {
         return fail_spawn_rep(rep_ptr, WIN32_ERR_TOO_MANY_POSTS, port_wave_abi.WAVE_HOST_ACCESS_DENIED)
@@ -409,6 +424,10 @@ priv fn handle_spawn_pe_async(
     }
     if (mode_flags & MODE_FLAG_AOT) == 0u32 {
         argv.push("--no-aot")
+    }
+    if !parent_aot_dir.is_empty() {
+        argv.push("--aot-dir")
+        argv.push(parent_aot_dir.clone())
     }
     argv.push(if windowed { "--window" } else { "--headless" })
     if (mode_flags & MODE_FLAG_HAS_TIMEOUT) != 0u32 && timeout_secs > 0u32 {

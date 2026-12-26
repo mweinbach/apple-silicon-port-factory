@@ -9,7 +9,9 @@
 namespace x86_exec
 
 /// Cumulative execution counters reported by `JitRunner.run_burst` and retained on
-/// `ExecEngine.last_jit_stats()`.
+/// `ExecEngine.last_jit_stats()`. Kept at 64 bytes (`8 * u64`) so `@derive(Copy)`
+/// fits within `large_copy_struct`; `runtime_jit_insns()` and
+/// `interp_fallback_insns()` are exact derived projections.
 @derive(Copy, Default, Eq, Hash, Show)
 pub struct JitBurstStats {
     pub steps: u64 = 0u64
@@ -17,6 +19,19 @@ pub struct JitBurstStats {
     pub jit_insns: u64 = 0u64
     pub interp_insns: u64 = 0u64
     pub bailouts: u64 = 0u64
+    pub aot_insns: u64 = 0u64
+    pub aot_misses: u64 = 0u64
+    pub host_call_steps: u64 = 0u64
+}
+
+/// Instructions executed in runtime-JIT (non-AOT) compiled blocks.
+pub fn JitBurstStats.runtime_jit_insns(s: JitBurstStats) -> u64 {
+    std.u64.saturating_sub(s.jit_insns, s.aot_insns)
+}
+
+/// Interpreted instructions excluding direct/indirect `HostCall` thunk dispatch steps.
+pub fn JitBurstStats.interp_fallback_insns(s: JitBurstStats) -> u64 {
+    std.u64.saturating_sub(s.interp_insns, s.host_call_steps)
 }
 
 /// Return a zeroed `JitBurstStats`.
@@ -27,6 +42,9 @@ pub fn JitBurstStats.zero() -> JitBurstStats {
         jit_insns: 0u64
         interp_insns: 0u64
         bailouts: 0u64
+        aot_insns: 0u64
+        aot_misses: 0u64
+        host_call_steps: 0u64
     }
 }
 
@@ -36,6 +54,9 @@ priv fn add_jit_stats(mut dst: JitBurstStats, src: JitBurstStats) {
     dst.jit_insns += src.jit_insns
     dst.interp_insns += src.interp_insns
     dst.bailouts += src.bailouts
+    dst.aot_insns += src.aot_insns
+    dst.aot_misses += src.aot_misses
+    dst.host_call_steps += src.host_call_steps
 }
 
 /// Outcome returned by `JitRunner.run_burst`.

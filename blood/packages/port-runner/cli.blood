@@ -129,6 +129,7 @@ pub fn format_help() -> str {
           --static-exe-base <hex> Preferred mapping base address for the main .exe (hex)
           --aot-pcmap             Opt-in .pcmap sidecar emission flag
           --aot-opt               Enable opt-in optimizing region/loop AOT codegen (default off)
+          --no-aot-opt            Disable optimizing region/loop AOT codegen (overrides PORT_AOT_OPT and --emit-static-o default)
           --aot-lse2              Enable LSE2 TSO AOT codegen (default on when host has LSE2+LRCPC2; off for --emit-static-o)
           --no-aot-lse2           Disable LSE2 TSO AOT codegen (overrides PORT_AOT_LSE2 and host default)
           --window                Enable AppKit/CAMetalLayer windowing (default headless)
@@ -169,7 +170,7 @@ pub fn format_help() -> str {
           PORT_JIT                        0/false to force interpreter, 1/true to enable ARM64 JIT
           PORT_AOT                        0=off, 1=load AOT cache, 2=load + background mode
           PORT_AOT_ONLY                   1/true to disable runtime JIT (AOT + interp only)
-          PORT_CHILD_PROCESS              1/true to disable disk AOT reads/writes (keep static AOT)
+          PORT_CHILD_PROCESS              1/true for read-only disk AOT (skips writes/prewarm/session/LRU; keeps reads & static AOT)
           PORT_AOT_DIR / AW2_DLL_AOT_DIR  Primary writable .aot cache directory
           PORT_AOT_FALLBACK_DIR           Read-only fallback .aot cache directory (e.g. .app)
           PORT_AOT_THREADS                Worker threads for parallel AOT prewarm
@@ -180,6 +181,7 @@ pub fn format_help() -> str {
           PORT_AOT_PCMAP                  1/true opt-in .pcmap sidecar flag
           PORT_AOT_OPT                    1/true/yes/on to enable optimizing region/loop AOT codegen
           PORT_AOT_LSE2                   1/0 to enable or disable LSE2 TSO AOT codegen (default on on LSE2+LRCPC2; off for --emit-static-o)
+          PORT_AOT_CPU_FEATS              portable|host (host enables host-supported CRC32|AES|PMULL|SHA1|SHA256 in AOT codegen)
           PORT_JIT_LSE2                   1/0 to enable or disable LSE2 TSO runtime JIT codegen (default on on LSE2+LRCPC2)
           PORT_NUM_CPUS                   Explicit guest logical CPU count (1..=64)
           PORT_CPU_MODE                   Guest CPU topology mode (all|p_cores|cap)
@@ -393,6 +395,10 @@ pub fn parse_args(args: [str]) -> CliAction fails { CliError } {
             }
             "--aot-opt" => {
                 cfg.aot_opt = .Some(true)
+                i += 1u64
+            }
+            "--no-aot-opt" => {
+                cfg.aot_opt = .Some(false)
                 i += 1u64
             }
             "--aot-lse2" => {

@@ -127,6 +127,33 @@ pub struct StubCountEntry {
     pub first_detail: str = ""
 }
 
+/// Single recorded AOT fallback site matching `factory_doctor.report_diff`.
+@derive(Eq, Hash, Show)
+pub struct AotFallbackSite {
+    pub location: str
+    pub kind: str
+    pub mnemonic: str = ""
+    pub count: u64
+}
+
+/// Real observed AOT/JIT execution and fallback breakdown emitted under `aot_fallbacks`.
+@derive(Eq, Show)
+pub struct AotFallbacksReport {
+    pub strict_mode: str = ""
+    pub aot_insns: u64 = 0
+    pub runtime_jit_insns: u64 = 0
+    pub aot_misses: u64 = 0
+    pub host_call_steps: u64 = 0
+    pub interp_fast_steps: u64 = 0
+    pub interp_generic_steps: u64 = 0
+    pub interp_fallback_insns: u64 = 0
+    pub interp_mmx_steps: u64 = 0
+    pub interp_trap_steps: u64 = 0
+    pub soft_fp_steps: u64 = 0
+    pub aot_traps: u64 = 0
+    pub top_sites: Vec<AotFallbackSite> = []
+}
+
 /// Structured single-run boot report (`schema_version = 1`).
 @derive(Eq, Show)
 pub struct BootReport {
@@ -164,6 +191,7 @@ pub struct BootReport {
     pub decoded_interp_blocks: u64 = 0
     pub jit_blocks_compiled: u64 = 0
     pub jit_fallbacks: u64 = 0
+    pub aot_fallbacks: AotFallbacksReport = AotFallbacksReport {}
     pub pso_compiled: u64 = 0
     pub pso_cache_hits: u64 = 0
     pub pso_archive_hits: u64 = 0
@@ -688,15 +716,19 @@ pub fn BootReport.write_json(r: BootReport, mut w: std.json.Writer) {
 
     w.key("aot_fallbacks")
     w.begin_object()
-    w.field_str("strict_mode", "")
-    w.field_u64("aot_insns", 0)
-    w.field_u64("runtime_jit_insns", 0)
+    w.field_str("strict_mode", r.aot_fallbacks.strict_mode)
+    w.field_u64("aot_insns", r.aot_fallbacks.aot_insns)
+    w.field_u64("runtime_jit_insns", r.aot_fallbacks.runtime_jit_insns)
     w.field_u64("runtime_jit_compiles", r.jit_blocks_compiled)
-    w.field_u64("interp_fast_steps", 0)
-    w.field_u64("interp_generic_steps", 0)
-    w.field_u64("interp_mmx_steps", 0)
-    w.field_u64("interp_trap_steps", 0)
-    w.field_u64("soft_fp_steps", 0)
+    w.field_u64("aot_misses", r.aot_fallbacks.aot_misses)
+    w.field_u64("host_call_steps", r.aot_fallbacks.host_call_steps)
+    w.field_u64("interp_fast_steps", r.aot_fallbacks.interp_fast_steps)
+    w.field_u64("interp_generic_steps", r.aot_fallbacks.interp_generic_steps)
+    w.field_u64("interp_fallback_insns", r.aot_fallbacks.interp_fallback_insns)
+    w.field_u64("interp_mmx_steps", r.aot_fallbacks.interp_mmx_steps)
+    w.field_u64("interp_trap_steps", r.aot_fallbacks.interp_trap_steps)
+    w.field_u64("soft_fp_steps", r.aot_fallbacks.soft_fp_steps)
+    w.field_u64("aot_traps", r.aot_fallbacks.aot_traps)
     w.field_u64("total_fallbacks", r.jit_fallbacks)
     w.key("runtime_jit_reasons")
     w.begin_array()
@@ -706,6 +738,15 @@ pub fn BootReport.write_json(r: BootReport, mut w: std.json.Writer) {
     w.end_array()
     w.key("top_sites")
     w.begin_array()
+    for i in 0u64..r.aot_fallbacks.top_sites.len() {
+        let s = r.aot_fallbacks.top_sites[i]
+        w.begin_object()
+        w.field_str("location", s.location)
+        w.field_str("kind", s.kind)
+        w.field_str("mnemonic", s.mnemonic)
+        w.field_u64("count", s.count)
+        w.end_object()
+    }
     w.end_array()
     w.key("top_jit_compiles")
     w.begin_array()

@@ -328,6 +328,9 @@ pub fn compute_codegen_hash_128(jit_opts: x86_jit.JitOptions, version_salt: u64)
     h.word(if ro_plain { 1u64 } else { 0u64 })
     h.word(ro_lo)
     h.word(ro_hi)
+    if jit_opts.cpu_feats != 0u32 {
+        h.word(jit_opts.cpu_feats.to_u64())
+    }
     h.word(version_salt)
     // Match `aot_format.finish_codegen_hash` trailing word order.
     h.word(x86_cpu.CPU_SIZE_BYTES)
@@ -350,11 +353,20 @@ pub fn runner_aot_jit_opts() -> x86_jit.JitOptions {
     x86_jit.JitOptions.new_pinned()
 }
 
+/// Apple-Silicon baseline optional ARM64 CPU features enabled when
+/// `PORT_AOT_CPU_FEATS=host` (and supported by the running host).
+pub const AOT_HOST_BASELINE_CPU_FEATS: u32 = port_guest_mem.CPU_FEAT_CRC32
+    | port_guest_mem.CPU_FEAT_AES
+    | port_guest_mem.CPU_FEAT_PMULL
+    | port_guest_mem.CPU_FEAT_SHA1
+    | port_guest_mem.CPU_FEAT_SHA256
+
 /// Opt-in codegen flags layered on top of `runner_aot_jit_opts()`.
 @derive(Copy, Default, Eq, Show)
 pub struct RunnerAotFlags {
     pub lse2_tso: bool = false
     pub opt_region: bool = false
+    pub cpu_feats: u32 = 0u32
 }
 
 /// Like `runner_aot_jit_opts()`, optionally enabling `lse2_tso` (callers must only pass
@@ -370,6 +382,7 @@ pub fn runner_aot_jit_opts_with_flags(flags: RunnerAotFlags) -> x86_jit.JitOptio
     let opts = x86_jit.JitOptions.new_pinned()
     opts.lse2_tso = flags.lse2_tso
     opts.opt_region = flags.opt_region
+    opts.cpu_feats = flags.cpu_feats
     opts
 }
 
@@ -556,6 +569,7 @@ pub fn encode_jit_knobs(
     if jit_opts.lse2_tso { low |= 1u64 << aot_format.KNOB_BIT_LSE2_TRAP }
     if jit_opts.budget_light { low |= 1u64 << aot_format.KNOB_BIT_BUDGET_LIGHT }
     if jit_opts.opt_region { low |= 1u64 << KNOB_BIT_OPT_REGION }
+    if jit_opts.cpu_feats != 0u32 { low |= 1u64 << aot_format.KNOB_BIT_HOST_FEATURES }
     let h = aot_format.H128.new(JIT_KNOB_DOMAIN)
     h.word(if jit_opts.tso { 1u64 } else { 0u64 })
     h.word(if jit_opts.stack_tso { 1u64 } else { 0u64 })
@@ -572,6 +586,9 @@ pub fn encode_jit_knobs(
     h.word(if ro_plain { 1u64 } else { 0u64 })
     h.word(ro_lo)
     h.word(ro_hi)
+    if jit_opts.cpu_feats != 0u32 {
+        h.word(jit_opts.cpu_feats.to_u64())
+    }
     h.word(jit_opts.max_insns.to_u64())
     h.word(hash_mode_tag(mode))
     h.word(if is_file_layout { 1u64 } else { 0u64 })

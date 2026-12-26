@@ -186,6 +186,7 @@ test "check_vulkan_input_paths and check_sealed_vulkan_extras reject unsafe layo
         std.sys.Fs.make_dir_all(sc)?
         write_txt(std.path.join(contents, "Resources/Game/original.spv"), "spv")?
         write_txt(std.path.join(contents, "Frameworks/libMoltenVK.dylib"), "drv")?
+        write_txt(std.path.join(contents, "Frameworks/libaot_guest.exe.dylib"), "aot")?
         assert check_sealed_vulkan_extras(app, sc).is_ok()
 
         let forbidden: [str] = [
@@ -248,5 +249,56 @@ test "bundle-app and steam-convert CLI validates sealed Vulkan packaging flags" 
     for argv in invalid {
         let r = try parse_args(argv.view_of())
         std.r#test.assert_msg(r.is_err(), "expected CLI rejection")
+    }
+
+    let static_ok = try parse_args([
+        "steam-convert", "guest.exe", "--out", "Out.app",
+        "--sign-identity", "-",
+        "--static-aot",
+        "--vulkan-capture", "cap",
+        "--moltenvk", "libMoltenVK.dylib",
+        "--moltenvk-notices", "MoltenVK-notices.txt",
+    ])
+    assert static_ok is .Ok(sp) && sp.command is .BundleApp(sa) && sa.static_aot
+}
+
+test "sealed Vulkan static AOT plist wiring and flag guards" {
+    provide { std.sys.SystemFs, std.sys.SystemEnv, std.sys.SystemProcess, std.tasks.PoolTasks, port_guest_mem.GuestMemSys } {
+        let base_plist = "<plist><dict><key>LSMinimumSystemVersion</key><string>27.0.0</string></dict></plist>\n"
+        let with_aot = mark_bundle_static_aot_plist(base_plist, 2u64, .Some("0x140000000"))?
+        let pinned = pf_insert_plist_entry(with_aot, win32_vulkan.mvk_package_plist_entry("deadbeef"))?
+        assert pinned.contains("<key>LSMinimumSystemVersion</key>")
+        assert pinned.contains("<key>PortStaticAOTModules</key>")
+        assert pinned.contains("<string>2</string>")
+        assert pinned.contains("<key>PortStaticExeBase</key>")
+        assert pinned.contains("<string>0x140000000</string>")
+        assert pinned.contains("<key>PortVulkanPackage</key>")
+        assert pinned.contains("<string>deadbeef</string>")
+
+        let tmp = std.r#test.TempDir.with_prefix("pf_vk_saot_")?
+        let root = tmp.path().clone()
+        defer std.r#test.TempDir.close_quiet(move tmp)
+        let out_app = std.path.join(root, "Out.app")
+        let parsed = parse_args([
+            "steam-convert", "guest.exe", "--out", out_app.clone(),
+            "--sign-identity", "-",
+            "--static-aot",
+            "--no-prewarm-aot",
+            "--vulkan-capture", "cap",
+            "--moltenvk", "libMoltenVK.dylib",
+            "--moltenvk-notices", "MoltenVK-notices.txt",
+        ])?
+        let .BundleApp(bad_a) = parsed.command else {
+            assert false
+            return
+        }
+        let m = port_manifest.manifest.GameManifest.new()
+        let r_nopw = try stage_vulkan_bundle_aot(bad_a, m, VulkanAotStagePaths {
+            cmd_label: "steam-convert", src_canon: root.clone(), src_is_dir: false, exe_rel: "guest.exe",
+            out_norm: out_app.clone(), manifest_dst: "", game_dst: "", fw_dir: "", aot_dst: "",
+            stage_dir: root.clone(), runner_dst: "", sign_id: "-", plist_xml: base_plist, plist_path: "",
+        })
+        assert r_nopw.is_err()
+        assert (try validate_bundle_aot_dir("steam-convert", root, true, out_app)).is_err()
     }
 }

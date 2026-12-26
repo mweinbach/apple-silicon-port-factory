@@ -1257,6 +1257,172 @@ priv fn tt_check_opt_region_and_static_ft_pc_recovery(
     }
 }
 
+// ---------------------------------------------------------------------------
+// 8. AOT RO-fold + RO `movaps` TSO-elision PC recovery (baseline & `opt_region`)
+// ---------------------------------------------------------------------------
+
+priv fn tt_check_aot_ro_fold_pc_recovery(
+    rsp_top: u64,
+    none_pg: u64,
+    cpu_buf: u64,
+) needs {
+    port_guest_mem.GuestMemSys,
+    port_signals.SignalSyms,
+    JitExecSyms,
+    std.r#test.Asserts,
+} fails {
+    port_guest_mem.MemError,
+    x86_exec.ExecError,
+    x86_jit.JitError,
+} {
+    let ps = port_guest_mem.page_size()
+    let (mod_pg, mod_len) = tt_alloc_pages(2u64)?
+    defer {
+        let _ = try port_guest_mem.vm_free(mod_pg, mod_len)
+    }
+    let ro_va = mod_pg + ps
+    let ro_scalar: u64 = 0x2Au64
+    port_guest_mem.wr_u64(ro_va, ro_scalar)?
+    port_guest_mem.write_from(ro_va + 0x10u64, [
+        1u8, 2u8, 3u8, 4u8, 5u8, 6u8, 7u8, 8u8,
+        9u8, 10u8, 11u8, 12u8, 13u8, 14u8, 15u8, 16u8,
+    ])?
+    let ro_bytes = Vec.zeroed_u8(ps)
+    port_guest_mem.GuestMemSys.read_into(ro_va, mut ro_bytes, ps)
+
+    let aot_arena = x86_exec.JitArena.with_default_size()?
+    defer { let _ = try aot_arena.destroy() }
+    let aot_bank = x86_jit.emit_pinned_stub_bank(mut aot_arena)?
+    let dc = x86_exec.DecodeCache.with_capacity(32u64)
+    let sopts = x86_jit.StubCompileOptions {
+        mode: .Direct
+        guard_indirect_call: true
+        enable_ic: true
+        enable_ras: true
+    }
+
+    let entries: Vec<(u64, AotBlockEntry)> = []
+    let fault_rips: Vec<u64> = []
+    let entry_rips: Vec<u64> = []
+    for is_opt in [false, true] {
+        let p_blk = mod_pg + if is_opt { 0x200u64 } else { 0x100u64 }
+        // mov rax, [rip + disp1] (7); movaps xmm0, [rip + disp2] (7); movups [rdi + 0x60], xmm0 (4); ret (1)
+        let code: Vec<u8> = []
+        tt_push_bytes(mut code, [0x48u8, 0x8Bu8, 0x05u8])
+        tt_push_u32_le(mut code, (ro_va - (p_blk + 7u64)).to_u32())
+        tt_push_bytes(mut code, [0x0Fu8, 0x28u8, 0x05u8])
+        tt_push_u32_le(mut code, ((ro_va + 0x10u64) - (p_blk + 14u64)).to_u32())
+        tt_push_bytes(mut code, [0x0Fu8, 0x11u8, 0x47u8, 0x60u8, 0xC3u8])
+        port_guest_mem.write_from(p_blk, code.view_of())?
+        let fault_rip = p_blk + 14u64
+
+        let insns = x86_jit.decode_guest_block(p_blk, 64u32, 64u32, mut dc)?
+        let opts_ro = x86_jit.JitOptions.new_pinned()
+        opts_ro.opt_region = is_opt
+        opts_ro.ro_base = ro_va
+        opts_ro.ro_end = ro_va + ps
+
+        let opts_plain = x86_jit.JitOptions.new_pinned()
+        opts_plain.opt_region = is_opt
+
+        let (blk, sites, plain_bytes) = if !is_opt {
+            let .Compiled(sb_ro) = x86_jit.compile_block_outcome_with_stubs_and_ro(
+                insns.view_of(), opts_ro, x86_jit.FLAG_ALL, sopts, ro_bytes.view_of(),
+            )? else {
+                assert false
+                return
+            }
+            let .Compiled(sb_pl) = x86_jit.compile_block_outcome_with_stubs(
+                insns.view_of(), opts_plain, x86_jit.FLAG_ALL, sopts,
+            )? else {
+                assert false
+                return
+            }
+            (move sb_ro.block, move sb_ro.stub_sites, sb_pl.block.host_bytes)
+        } else {
+            let reg = x86_jit.build_forward_region(insns.view_of(), [], 0u64, [], x86_jit.FLAG_ALL)
+            let .Compiled(cr_ro) = move x86_jit.compile_region_outcome_with_stats_and_ro(
+                reg, opts_ro, sopts, ro_bytes.view_of(),
+            )? else {
+                assert false
+                return
+            }
+            let reg_pl = x86_jit.build_forward_region(insns.view_of(), [], 0u64, [], x86_jit.FLAG_ALL)
+            let .Compiled(cr_pl) = move x86_jit.compile_region_outcome_with_stats(
+                reg_pl, opts_plain, sopts,
+            )? else {
+                assert false
+                return
+            }
+            (move cr_ro.stub_block.block, move cr_ro.stub_block.stub_sites, cr_pl.stub_block.block.host_bytes)
+        }
+        assert blk.host_bytes != plain_bytes
+        let host = x86_jit.emit_block_with_pinned_stubs(mut blk, sites.view_of(), aot_bank, mut aot_arena)?
+        entries.push((p_blk, AotBlockEntry {
+            host_addr: host,
+            chain_addr: host,
+            insn_count: blk.insn_count,
+            guest_bytes: blk.guest_bytes,
+            is_pinned: true,
+            enter_addr: aot_bank.enter(),
+            host_bytes: blk.host_bytes,
+        }))
+        entry_rips.push(p_blk)
+        fault_rips.push(fault_rip)
+    }
+    port_guest_mem.vm_protect(ro_va, ps, port_guest_mem.PROT_READ)?
+
+    let tbl = AotCodeTable.new()
+    tbl.set_pinned(true)
+    assert tbl.insert_batch(entries.view_of()) == 2u64
+    tbl.set_module_ro_range(mod_pg, mod_len, ps, mod_len)
+
+    let st = tt_mk_state(true, 0u32, false)
+    defer { st.destroy() }
+    st.set_aot_only(true)
+    st.set_record_strict_sites(true)
+    st.set_aot_table(move tbl)
+    let hooks = x86_exec.HookRegistry.new()
+    let sentinel = 0xFFFF_8000_0000_0000u64
+    port_guest_mem.wr_u64(rsp_top, sentinel)?
+
+    let dummy_arena = x86_exec.JitArena.empty()
+    defer { let _ = try dummy_arena.destroy() }
+    for idx in 0u64..2u64 {
+        let p_blk = entry_rips[idx]
+        let fault_rip = fault_rips[idx]
+        let c = x86_cpu.Cpu.new()
+        c.rip = p_blk
+        c.write_gpr(.RSP, rsp_top)
+        c.write_gpr(.RDI, none_pg)
+        let out = tt_resume_burst(st, mut c, sentinel, cpu_buf, mut dc, mut dummy_arena, hooks, true, 64u64)
+        let .MemFault { rip, stats, .. } = out else {
+            assert false
+            return
+        }
+        assert rip == fault_rip
+        assert c.rip == fault_rip
+        assert c.read_gpr(.RAX) == ro_scalar
+        assert stats.aot_insns >= 2u64
+        assert stats.runtime_jit_insns() == 0u64
+        let .Some(hw) = st.take_last_hw_fault() else {
+            assert false
+            return
+        }
+        assert tt_is_mem_sig(hw.sig)
+        assert st.aot_traps() == idx + 1u64
+    }
+    let sites = st.drain_strict_sites()
+    let matched_traps: u64 = 0u64
+    for s in sites {
+        if s.kind == STRICT_EVT_TRAP && s.count == 1u64 && (s.rip == fault_rips[0u64] || s.rip == fault_rips[1u64]) {
+            matched_traps += 1u64
+        }
+    }
+    assert matched_traps == 2u64
+    assert dummy_arena.capacity_bytes() == 0u64
+}
+
 test "trapped JIT/AOT fault recovery, aot-only enter_addr, hook-gen, and FPCR" {
     provide { std.sys.SystemEnv, port_guest_mem.GuestMemSys, port_signals.SignalSyms, JitExecSyms } {
         if !ensure_jit_or_skip() {
@@ -1315,5 +1481,6 @@ test "trapped JIT/AOT fault recovery, aot-only enter_addr, hook-gen, and FPCR" {
         tt_check_aot_only_pinned(code_pg, rsp_top, none_pg)?
         tt_check_hook_gen_and_fpcr(code_pg, rsp_top, none_pg)?
         tt_check_opt_region_and_static_ft_pc_recovery(rsp_top, none_pg, cpu_buf)?
+        tt_check_aot_ro_fold_pc_recovery(rsp_top, none_pg, cpu_buf)?
     }
 }

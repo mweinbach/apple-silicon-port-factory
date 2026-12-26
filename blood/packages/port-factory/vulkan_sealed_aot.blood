@@ -1,0 +1,174 @@
+// SPDX-License-Identifier: MIT OR Apache-2.0
+/// Offline AOT staging helper for sealed Vulkan macOS `.app` bundles
+/// (`vulkan_sealed_pkg.blood`), supporting both disk `.aot` prewarming and
+/// real `--static-aot` (`--emit-static-o` -> `Contents/Frameworks/libaot_*.dylib`
+/// + `PortStaticAOTModules` / `PortStaticExeBase` `Info.plist` keys, signed
+/// before `PortVulkanPackage` pinning and outer bundle signing).
+namespace port_factory
+
+priv struct VulkanAotStagePaths {
+    cmd_label: str
+    src_canon: str
+    src_is_dir: bool
+    exe_rel: str
+    out_norm: str
+    manifest_dst: str
+    game_dst: str
+    fw_dir: str
+    aot_dst: str
+    stage_dir: str
+    runner_dst: str
+    sign_id: str
+    plist_xml: str
+    plist_path: str
+}
+
+priv struct VulkanAotStageResult {
+    aot_files: u64 = 0u64
+    static_dylibs: u64 = 0u64
+    plist_xml: str = ""
+}
+
+priv fn stage_vulkan_bundle_aot(
+    a: BundleAppArgs,
+    manifest: port_manifest.manifest.GameManifest,
+    move p: VulkanAotStagePaths,
+) -> VulkanAotStageResult needs { std.sys.Fs, std.sys.Env, std.sys.Process, std.tasks.Tasks, port_guest_mem.GuestMemSys } fails { CmdError } {
+    let cmd_label = p.cmd_label
+    let src_canon = p.src_canon
+    let src_is_dir = p.src_is_dir
+    let exe_rel = p.exe_rel
+    let out_norm = p.out_norm
+    let manifest_dst = p.manifest_dst
+    let game_dst = p.game_dst
+    let fw_dir = p.fw_dir
+    let aot_dst = p.aot_dst
+    let stage_dir = p.stage_dir
+    let runner_dst = p.runner_dst
+    let sign_id = p.sign_id
+    let plist_xml = p.plist_xml
+    let plist_path = p.plist_path
+    if a.aot_dir is .Some(raw_dir) {
+        let _ = validate_bundle_aot_dir(cmd_label, raw_dir, a.static_aot, out_norm)?
+    }
+    if a.static_aot && !a.prewarm_aot {
+        fail usage_error("$cmd_label: --static-aot cannot be combined with --no-prewarm-aot")
+    }
+    if !a.prewarm_aot && !a.static_aot {
+        return VulkanAotStageResult { plist_xml: plist_xml.clone() }
+    }
+    let aot_scratch = std.path.join(stage_dir, "aot")
+    try { std.sys.Fs.make_dir_all(aot_scratch)? } catch {
+        e => fail runtime_error("mkdir aot scratch: ${e.kind}")
+    }
+    if !a.static_aot {
+        let rargs: Vec<str> = [
+            "--manifest", manifest_dst.clone(),
+            "--game-dir", game_dst.clone(),
+            "--prewarm-aot",
+            "--aot-dir", aot_scratch.clone(),
+            "--aot-max-blocks", "${effective_bundle_aot_max_blocks(a.aot_max_blocks)}",
+        ]
+        let aot_files: u64 = 0u64
+        let pw = run_tool_status(runner_dst, rargs.view_of())?
+        if output_exit_code(pw) == 0i32 {
+            if (try std.sys.Fs.list(aot_scratch)) is .Ok(ents) {
+                for e in ents {
+                    if e.name.ends_with(".aot") {
+                        let sp = std.path.join(aot_scratch, e.name)
+                        if (try std.sys.Fs.lstat(sp)) is .Ok(st) && st.kind == .File && st.len > 0u64 {
+                            copy_file_cow(sp, std.path.join(aot_dst, e.name), "copy ${e.name}")?
+                            aot_files += 1u64
+                        }
+                    }
+                }
+            }
+        }
+        return VulkanAotStageResult { aot_files, plist_xml: plist_xml.clone() }
+    }
+
+    let env_threads = resolve_env_aot_threads()?
+    let resolved_threads = effective_bundle_aot_threads(a.aot_threads, env_threads)
+    let resolved_flags = resolve_bundle_aot_flags(
+        true,
+        a.aot_opt,
+        a.no_aot_opt,
+        a.aot_lse2,
+        a.no_aot_lse2,
+        host_has_lse2_tso(),
+    )
+    let primary_exe_path = if src_is_dir {
+        std.path.join(src_canon, exe_rel.replace("\\", "/"))
+    } else {
+        src_canon.clone()
+    }
+    let resolved_exe_base = resolve_bundle_static_exe_base(true, a.static_exe_base, primary_exe_path)
+    let rargs = build_bundle_prewarm_args(
+        manifest_dst,
+        game_dst,
+        aot_scratch,
+        true,
+        a.aot_max_blocks,
+        resolved_threads,
+        resolved_exe_base,
+        resolved_flags,
+    )
+    let opt_env_override: Option<(str, str)> = if !resolved_flags.opt_region
+        && std.sys.Env.var_non_empty(ENV_AOT_OPT).is_some()
+    {
+        .Some((ENV_AOT_OPT, "0"))
+    } else {
+        .None
+    }
+    let _ = run_tool_checked_with_env_override(runner_dst, rargs.view_of(), opt_env_override, "offline static AOT emit")?
+
+    let resolved_extra_dlls_dir: Option<str> = match a.extra_dlls_dir {
+        .Some(d) if !d.trim().is_empty() => .Some(resolve_or_norm(resolve_cli_read_path(d)))
+        _ => .None
+    }
+    if a.include_all_game_dlls || resolved_extra_dlls_dir.is_some() {
+        let scan_root: Option<str> = if a.include_all_game_dlls { .Some(game_dst.clone()) } else { .None }
+        let _ = emit_extra_static_aot_dlls(
+            cmd_label,
+            scan_root,
+            resolved_extra_dlls_dir,
+            manifest,
+            exe_rel,
+            aot_scratch,
+            a.aot_max_blocks,
+            resolved_threads,
+            resolved_flags,
+        )?
+    }
+
+    let .Ok(entries) = try std.sys.Fs.list(aot_scratch) else {
+        fail runtime_error("$cmd_label: failed to list AOT scratch directory '$aot_scratch'")
+    }
+    let names: Vec<str> = []
+    for e in entries { names.push(e.name.clone()) }
+    names.sort()
+
+    let static_dylibs: u64 = 0u64
+    for fname in names {
+        if !fname.ends_with(".aot.o") { continue }
+        let obj_path = std.path.join(aot_scratch, fname)
+        let .Ok(st) = try std.sys.Fs.lstat(obj_path) else { continue }
+        if st.kind != .File || st.len == 0u64 { continue }
+        let stem = sanitize_dylib_stem(fname)
+        let dylib_name = "libaot_$stem.dylib"
+        let dylib_path = std.path.join(fw_dir, dylib_name)
+        let link_args = build_static_aot_link_args(obj_path, dylib_path, dylib_name)
+        let _ = run_tool_checked("xcrun", link_args.view_of(), "link $dylib_name")?
+        pf_codesign_target(dylib_path, sign_id, .None, true, "codesign $dylib_name")?
+        static_dylibs += 1u64
+    }
+    if static_dylibs == 0u64 {
+        fail runtime_error("$cmd_label: --static-aot emitted zero .aot.o modules")
+    }
+    let updated_plist = mark_bundle_static_aot_plist(plist_xml, static_dylibs, resolved_exe_base)?
+    try { std.sys.write_text(plist_path, updated_plist)? } catch {
+        e => fail runtime_error("$cmd_label: update Info.plist with PortStaticAOTModules failed: ${e.kind}")
+    }
+    let _ = run_tool_checked("/bin/chmod", ["0644", plist_path.clone()], "chmod Info.plist")?
+    VulkanAotStageResult { aot_files: 0u64, static_dylibs, plist_xml: move updated_plist }
+}

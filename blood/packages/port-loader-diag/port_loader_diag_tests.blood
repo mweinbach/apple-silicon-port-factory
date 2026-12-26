@@ -1601,6 +1601,17 @@ test "boot report emits aligned schema and parses via factory_doctor report_diff
     r.aot_blocks_compiled = 25
     r.jit_blocks_compiled = 10
     r.jit_fallbacks = 7
+    r.aot_fallbacks = AotFallbacksReport {
+        strict_mode: "report"
+        aot_insns: 1200
+        runtime_jit_insns: 80
+        aot_misses: 3
+        host_call_steps: 4
+        interp_fast_steps: 15
+        interp_fallback_insns: 19
+        aot_traps: 1
+        top_sites: [AotFallbackSite { location: "app.exe+0x1200", kind: "aot_miss", mnemonic: "", count: 3 }]
+    }
     r.pso_compiled = 12
     r.pso_cache_hits = 88
     r.pso_archive_hits = 37
@@ -1653,6 +1664,17 @@ test "boot report emits aligned schema and parses via factory_doctor report_diff
     assert parsed.graphics_api == "d3d12"
     assert parsed.aot_active
     assert parsed.aot_fallbacks.total_fallbacks == 7
+    assert parsed.aot_fallbacks.strict_mode == "report"
+    assert parsed.aot_fallbacks.aot_insns == 1200
+    assert parsed.aot_fallbacks.runtime_jit_insns == 80
+    assert parsed.aot_fallbacks.runtime_jit_compiles == 10
+    assert parsed.aot_fallbacks.interp_fast_steps == 15
+    assert parsed.aot_fallbacks.top_sites.get_cloned("[aot_miss:] app.exe+0x1200") == .Some(3)
+    assert root.get("aot_fallbacks") is .Some(af_obj)
+        && af_obj.get("aot_misses") is .Some(am) && am.as_u64() == .Some(3)
+        && af_obj.get("host_call_steps") is .Some(hc) && hc.as_u64() == .Some(4)
+        && af_obj.get("interp_fallback_insns") is .Some(ifb) && ifb.as_u64() == .Some(19)
+        && af_obj.get("aot_traps") is .Some(at) && at.as_u64() == .Some(1)
     assert parsed.pso_compiles == 12
     assert parsed.pso_memory_hits == 88
     assert parsed.pso_archive_hits == 37

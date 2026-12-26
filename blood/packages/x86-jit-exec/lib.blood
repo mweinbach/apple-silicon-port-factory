@@ -113,6 +113,25 @@ pub struct JitExtStats {
     pub ic_invalidations: u64 = 0u64
 }
 
+/// Bounded per-site strict fallback event kind reported by `JitExecState.drain_strict_sites`.
+pub const STRICT_EVT_AOT_MISS: u8 = 0u8
+pub const STRICT_EVT_BAILOUT: u8 = 1u8
+pub const STRICT_EVT_TRAP: u8 = 2u8
+priv const MAX_STRICT_SITES: u64 = 4096u64
+
+@derive(Copy, Eq, Hash, Show)
+pub struct StrictSiteSample {
+    pub kind: u8
+    pub rip: u64
+    pub count: u64
+}
+
+@derive(Copy, Eq, Hash)
+priv struct StrictSiteKey {
+    kind: u8
+    rip: u64
+}
+
 @derive(Copy, Eq, Hash, Show)
 priv struct IcSiteRecord {
     site_id: u32
@@ -202,6 +221,10 @@ priv struct JitExecInner {
     has_aot: bool
     aot_only: bool
     aot_hits: u64
+    aot_traps: u64
+    record_strict_sites: bool
+    strict_sites: Map<StrictSiteKey, u64>
+    strict_site_keys: Vec<StrictSiteKey>
     last_aot_gen: u64
     last_aot_len: u64
     has_afp: bool
@@ -343,6 +366,10 @@ priv fn state_with_ic_capacity(
             has_aot: false
             aot_only: false
             aot_hits: 0u64
+            aot_traps: 0u64
+            record_strict_sites: false
+            strict_sites: Map.new()
+            strict_site_keys: []
             last_aot_gen: 0u64
             last_aot_len: 0u64
             has_afp: (cfg.opts.cpu_feats & port_guest_mem.CPU_FEAT_AFP) != 0u32
@@ -836,6 +863,45 @@ pub fn JitExecState.ext_stats(state: JitExecState) -> JitExtStats {
 pub fn JitExecState.totals(state: JitExecState) -> x86_exec.JitBurstStats {
     std.sync.Shared.with_mutex(state.inner) { mut slot =>
         slot.totals
+    }
+}
+
+/// Enable or disable bounded per-site recording of AOT miss, bailout, and trap RIPs.
+pub fn JitExecState.set_record_strict_sites(state: JitExecState, enabled: bool) {
+    std.sync.Shared.with_mutex(state.inner) { mut slot =>
+        slot.record_strict_sites = enabled
+    }
+}
+
+/// Drain and return all recorded `(kind, rip, count)` fallback site samples.
+pub fn JitExecState.drain_strict_sites(state: JitExecState) -> Vec<StrictSiteSample> {
+    std.sync.Shared.with_mutex(state.inner) { mut slot =>
+        if slot.strict_site_keys.is_empty() {
+            return []
+        }
+        let keys = std.mem.take(mut slot.strict_site_keys)
+        let sites = std.mem.replace(mut slot.strict_sites, Map.new())
+        let out: Vec<StrictSiteSample> = Vec.with_capacity(keys.len())
+        for k in keys {
+            if sites.lookup(k) is .Some(c) && c > 0u64 {
+                out.push(StrictSiteSample { kind: k.kind, rip: k.rip, count: c })
+            }
+        }
+        out
+    }
+}
+
+/// Return the cumulative count of synchronous hardware faults caught inside AOT blocks.
+pub fn JitExecState.aot_traps(state: JitExecState) -> u64 {
+    std.sync.Shared.with_mutex(state.inner) { mut slot =>
+        slot.aot_traps
+    }
+}
+
+/// Return cumulative instructions executed inside `FastBlockCache` / `loop_cache`.
+pub fn JitExecState.interp_fast_steps(state: JitExecState) -> u64 {
+    std.sync.Shared.with_mutex(state.inner) { mut slot =>
+        slot.fast_cache.stats().fast_steps + slot.loop_cache.stats().fast_steps
     }
 }
 
@@ -2165,12 +2231,53 @@ priv fn recover_call_rip(
     cur
 }
 
+priv fn record_strict_site_locked(mut slot: JitExecInner, kind: u8, rip: u64) {
+    if !slot.record_strict_sites {
+        return
+    }
+    let key = StrictSiteKey { kind, rip }
+    if slot.strict_sites.lookup(key) is .Some(prev) {
+        slot.strict_sites.insert(key, std.u64.saturating_add(prev, 1u64))
+    } else if slot.strict_site_keys.len() < MAX_STRICT_SITES {
+        slot.strict_sites.insert(key, 1u64)
+        slot.strict_site_keys.push(key)
+    }
+}
+
 priv fn add_totals(mut dst: x86_exec.JitBurstStats, src: x86_exec.JitBurstStats) {
     dst.steps += src.steps
     dst.blocks_entered += src.blocks_entered
     dst.jit_insns += src.jit_insns
     dst.interp_insns += src.interp_insns
     dst.bailouts += src.bailouts
+    dst.aot_insns += src.aot_insns
+    dst.aot_misses += src.aot_misses
+    dst.host_call_steps += src.host_call_steps
+}
+
+priv fn map_outcome_stats(
+    o: x86_exec.JitBurstOutcome,
+    s: x86_exec.JitBurstStats,
+) -> x86_exec.JitBurstOutcome {
+    match o {
+        .Stopped { stop, call_rip, .. } => .Stopped { stop, call_rip, stats: s }
+        .NullRip { .. } => .NullRip { stats: s }
+        .DecodeErr { rip, err, .. } => .DecodeErr { rip, err, stats: s }
+        .MemFault { rip, err, .. } => .MemFault { rip, err, stats: s }
+        .Error { err, .. } => .Error { err, stats: s }
+    }
+}
+
+priv fn add_outcome_host_call_steps(
+    o: x86_exec.JitBurstOutcome,
+    delta: u64,
+) -> x86_exec.JitBurstOutcome {
+    if delta == 0u64 {
+        return o
+    }
+    let s = outcome_stats(o)
+    s.host_call_steps += delta
+    map_outcome_stats(o, s)
 }
 
 priv fn step_interp_detail(
@@ -2634,6 +2741,10 @@ priv fn run_burst_locked(
             if fe.gen == slot.fast_gen && fe.rip == rip {
                 if (fe.flags & FAST_FLAG_BAILOUT) != 0u8 {
                     pending_ic_site = .None
+                    if aot_active {
+                        stats.aot_misses += 1u64
+                        record_strict_site_locked(mut slot, STRICT_EVT_AOT_MISS, rip)
+                    }
                     if slot.aot_only {
                         if run_aot_only_fast_fallback(
                             mut slot, trap_buf, page_sz, cpu_buf_addr, mut cpu, mut cpu_in_buf,
@@ -2691,6 +2802,9 @@ priv fn run_burst_locked(
                     slot.aot_hits += 1u64
                 }
                 found = true
+            } else {
+                stats.aot_misses += 1u64
+                record_strict_site_locked(mut slot, STRICT_EVT_AOT_MISS, rip)
             }
         }
         if !found && slot.aot_only {
@@ -2823,6 +2937,7 @@ priv fn run_burst_locked(
             if n == 0u64 {
                 pending_ic_site = .None
                 stats.bailouts += 1u64
+                record_strict_site_locked(mut slot, STRICT_EVT_BAILOUT, rip)
                 if step_interp_synced(mut slot, trap_buf, page_sz, cpu_buf_addr, mut cpu, mut cpu_in_buf, saved_ic, saved_ctx, saved_table, host_fpcr, host_fpcr_loaded, ctx, mut decode_cache, hooks, mut stats) is .Some(done) {
                     return done
                 }
@@ -2845,7 +2960,12 @@ priv fn run_burst_locked(
             if has_hooks && is_direct_host_call(last_ins, hooks) && !is_last_fast_thunk {
                 if compile_n == 1u64 {
                     pending_ic_site = .None
+                    let before_ii = stats.interp_insns
                     if step_interp_synced(mut slot, trap_buf, page_sz, cpu_buf_addr, mut cpu, mut cpu_in_buf, saved_ic, saved_ctx, saved_table, host_fpcr, host_fpcr_loaded, ctx, mut decode_cache, hooks, mut stats) is .Some(done) {
+                        if done is .Stopped { stop: .HostCall { .. }, .. } {
+                            let d_ii = outcome_stats(done).interp_insns - before_ii
+                            return add_outcome_host_call_steps(done, d_ii)
+                        }
                         return done
                     }
                     continue
@@ -2856,7 +2976,12 @@ priv fn run_burst_locked(
             if has_hooks && is_indirect_call(insns[compile_n - 1u64]) && !can_use_ic {
                 if compile_n == 1u64 {
                     pending_ic_site = .None
+                    let before_ii = stats.interp_insns
                     if step_interp_synced(mut slot, trap_buf, page_sz, cpu_buf_addr, mut cpu, mut cpu_in_buf, saved_ic, saved_ctx, saved_table, host_fpcr, host_fpcr_loaded, ctx, mut decode_cache, hooks, mut stats) is .Some(done) {
+                        if done is .Stopped { stop: .HostCall { .. }, .. } {
+                            let d_ii = outcome_stats(done).interp_insns - before_ii
+                            return add_outcome_host_call_steps(done, d_ii)
+                        }
                         return done
                     }
                     continue
@@ -2910,6 +3035,7 @@ priv fn run_burst_locked(
                     slot.bailout_rips.insert(rip, true)
                     fast_map_store(mut slot, rip, 0u64, 0u64, 0u32, FAST_FLAG_BAILOUT)
                     stats.bailouts += 1u64
+                    record_strict_site_locked(mut slot, STRICT_EVT_BAILOUT, rip)
                     if step_interp_synced(mut slot, trap_buf, page_sz, cpu_buf_addr, mut cpu, mut cpu_in_buf, saved_ic, saved_ctx, saved_table, host_fpcr, host_fpcr_loaded, ctx, mut decode_cache, hooks, mut stats) is .Some(done) {
                         return done
                     }
@@ -3281,10 +3407,10 @@ priv fn run_burst_locked(
             .Fault { sig, fault_addr, esr, pc, is_write, is_lse2_align } => {
                 let max_b = if blk_is_pinned { x86_jit.MAX_PINNED_JIT_BUDGET } else { x86_jit.MAX_JIT_BUDGET }
                 let clamped = if remaining > max_b { max_b } else { remaining }
-                return recover_jit_hw_fault(
+                return recover_jit_hw_fault_ex(
                     mut slot, trap_buf, page_sz, cpu_buf_addr, mut cpu, mut cpu_in_buf,
                     saved_ic, saved_ctx, saved_table, rip, used_enter_va, aot_enter_va, blk_is_pinned,
-                    clamped, eff_opts, use_stubs, aot, hooks, mut decode_cache,
+                    blk_is_aot, clamped, eff_opts, use_stubs, aot, hooks, mut decode_cache,
                     sig, fault_addr, esr, pc, is_write, is_lse2_align, mut stats,
                 )
             }
@@ -3297,6 +3423,9 @@ priv fn run_burst_locked(
         stats.blocks_entered += 1u64
         stats.steps += res.insns_executed
         stats.jit_insns += res.insns_executed
+        if blk_is_aot {
+            stats.aot_insns += res.insns_executed
+        }
 
         if res.reason == .Bailout || res.insns_executed == 0u64 {
             let is_guarded_call_miss = res.reason == .Bailout && missed_ic != 0u64
@@ -3305,6 +3434,7 @@ priv fn run_burst_locked(
                 slot.ic_misses += 1u64
             } else if !is_budget_exhaust {
                 stats.bailouts += 1u64
+                record_strict_site_locked(mut slot, STRICT_EVT_BAILOUT, cpu.rip)
             }
             if cpu.rip == ctx.return_sentinel {
                 if (try flush_cpu_from_buf(cpu_buf_addr, mut cpu, mut cpu_in_buf, saved_ic, saved_ctx, saved_table)) is .Err(e) {
@@ -3320,9 +3450,14 @@ priv fn run_burst_locked(
                 }
                 return .Stopped { stop: .StepLimit, call_rip: 0u64, stats }
             }
+            let before_ii = stats.interp_insns
             if step_interp_synced(mut slot, trap_buf, page_sz, cpu_buf_addr, mut cpu, mut cpu_in_buf, saved_ic, saved_ctx, saved_table, host_fpcr, host_fpcr_loaded, ctx, mut decode_cache, hooks, mut stats) is .Some(done) {
                 if done is .Stopped { stop: .HostCall { target_va, .. }, .. } {
                     maybe_reinsert_static_fast_thunk_locked(mut slot, target_va)
+                    if is_guarded_call_miss {
+                        let d_ii = outcome_stats(done).interp_insns - before_ii
+                        return add_outcome_host_call_steps(done, d_ii)
+                    }
                 }
                 return done
             }

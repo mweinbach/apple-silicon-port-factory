@@ -3896,22 +3896,35 @@ pub fn trace_region_pc(
     stub_opts: StubCompileOptions,
     pc_word_off: u64,
 ) -> Option<RegionPcTrace> {
+    trace_region_pc_with_ro(reg, opts, stub_opts, pc_word_off, [])
+}
+
+/// Like `trace_region_pc`, additionally applying immutable RIP-relative `ro_bytes`
+/// folding (matching `compile_region_outcome_with_stats_and_ro`).
+pub fn trace_region_pc_with_ro(
+    reg: Region,
+    opts: JitOptions,
+    stub_opts: StubCompileOptions,
+    pc_word_off: u64,
+    ro_bytes: [u8],
+) -> Option<RegionPcTrace> {
     if opts.max_insns == 0u32 || opts.max_words == 0u64 || reg.blocks.is_empty() || reg.blocks[0u64].insns.is_empty() {
         return .None
     }
     let eff_stub = if opts.use_stubs { stub_opts } else { StubCompileOptions.default() }
     if !opts.opt_region {
-        return trace_baseline_block_pc_with_words(
+        return trace_baseline_block_pc_with_words_ro(
             reg.blocks[0u64].insns.view_of(),
             opts,
             reg.exit_live_flags,
             eff_stub,
             pc_word_off,
+            ro_bytes,
         )
     }
     let entry_rip = reg.blocks[0u64].insns[0u64].ip
     let log = pc_trace_log_enabled()
-    let cr = match move (try compile_region_outcome_with_trace(reg, opts, eff_stub, mut log)) {
+    let cr = match move (try compile_region_outcome_with_trace_ro(reg, opts, eff_stub, mut log, ro_bytes)) {
         .Ok(.Compiled(c)) => move c
         _ => return .None
     }
@@ -3953,16 +3966,29 @@ pub fn trace_opt_block_pc(
     stub_opts: StubCompileOptions,
     pc_word_off: u64,
 ) -> Option<RegionPcTrace> {
+    trace_opt_block_pc_with_ro(insns, opts, exit_live_flags, stub_opts, pc_word_off, [])
+}
+
+/// Like `trace_opt_block_pc`, additionally applying immutable RIP-relative `ro_bytes`
+/// folding (matching `compile_block_outcome_with_stubs_and_ro`).
+pub fn trace_opt_block_pc_with_ro(
+    insns: [x86_ir.DecodedInsn],
+    opts: JitOptions,
+    exit_live_flags: u8,
+    stub_opts: StubCompileOptions,
+    pc_word_off: u64,
+    ro_bytes: [u8],
+) -> Option<RegionPcTrace> {
     if opts.max_insns == 0u32 || opts.max_words == 0u64 || insns.is_empty() {
         return .None
     }
     let eff_stub = if opts.use_stubs { stub_opts } else { StubCompileOptions.default() }
     if !opts.opt_region {
-        return trace_baseline_block_pc_with_words(insns, opts, exit_live_flags, eff_stub, pc_word_off)
+        return trace_baseline_block_pc_with_words_ro(insns, opts, exit_live_flags, eff_stub, pc_word_off, ro_bytes)
     }
     let entry_rip = insns[0u64].ip
     let log = pc_trace_log_enabled()
-    let sb = match move (try compile_single_block_opt_entry_with_trace(insns, opts, exit_live_flags, eff_stub, mut log)) {
+    let sb = match move (try compile_single_block_opt_entry_with_trace_ro(insns, opts, exit_live_flags, eff_stub, mut log, ro_bytes)) {
         .Ok(.Compiled(s)) => move s
         _ => return .None
     }

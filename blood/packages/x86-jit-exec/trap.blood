@@ -1882,7 +1882,24 @@ priv fn target_entry_live_flags_trapped(
     if safe_len == 0u64 {
         return x86_jit.FLAG_ALL
     }
-    let live = x86_jit.compute_liveness(t_insns.view_of()[0u64..safe_len], opts, x86_jit.FLAG_ALL)
+    let tail_live = if opts.pin_regs && opts.budget_light && safe_len == t_insns.len() {
+        let tail = t_insns[safe_len - 1u64]
+        match tail.flow {
+            .IndirectCall | .Return => 0u8
+            .Call => {
+                let tgt: u64 = if tail.op_count >= 1u8 && (tail.op(0u8).kind == .NearBranch || tail.op(0u8).kind == .Imm) {
+                    tail.op(0u8).imm
+                } else {
+                    0u64
+                }
+                if tgt == 0u64 || (has_hooks && hooks.is_host_target(tgt)) { x86_jit.FLAG_ALL } else { 0u8 }
+            }
+            _ => x86_jit.FLAG_ALL
+        }
+    } else {
+        x86_jit.FLAG_ALL
+    }
+    let live = x86_jit.compute_liveness(t_insns.view_of()[0u64..safe_len], opts, tail_live)
     if live.is_empty() { x86_jit.FLAG_ALL } else { live[0u64] & x86_jit.FLAG_ALL }
 }
 
@@ -1933,6 +1950,10 @@ priv fn compute_exit_live_flags_trapped(
             } else {
                 fall_live | target_entry_live_flags_trapped(trap_buf, page_sz, opts, has_hooks, hooks, last_tgt, mut decode_cache)
             }
+        }
+        .IndirectCall | .Return if opts.budget_light => 0u8
+        .Call if opts.budget_light => {
+            if last_tgt == 0u64 || (has_hooks && hooks.is_host_target(last_tgt)) { x86_jit.FLAG_ALL } else { 0u8 }
         }
         _ => x86_jit.FLAG_ALL
     }
@@ -2110,6 +2131,7 @@ priv fn clone_region_blocks(
 
 priv struct LiveCodeBuf {
     host_addr: u64
+    hot_words: u32 = 0u32
     words: Vec<u32>
     eof: bool
 }
@@ -2178,16 +2200,17 @@ priv fn live_code_matches(
     pc_word_off: u64,
 ) -> bool needs { port_guest_mem.GuestMemSys, ExecTrap } {
     let cap = std.num.min(check_len, TRACE_MAX_VERIFY_WORDS)
-    if !live_code_ensure(mut buf, trap_buf, cap) {
+    let hot_cap = if buf.hot_words != 0u32 { std.num.min(cap, buf.hot_words.to_u64()) } else { cap }
+    if !live_code_ensure(mut buf, trap_buf, hot_cap) {
         return false
     }
-    for i in 0u64..cap {
+    for i in 0u64..hot_cap {
         if !a64_word_compatible(emitted[i], buf.words[i]) {
             return false
         }
     }
     // For blocks larger than `TRACE_MAX_VERIFY_WORDS`, also check the neighbors of `pc_word_off`.
-    if pc_word_off >= cap {
+    if pc_word_off >= hot_cap && (buf.hot_words == 0u32 || pc_word_off < buf.hot_words.to_u64()) {
         if pc_word_off > 0u64 && pc_word_off - 1u64 < emitted.len() {
             let off = (pc_word_off - 1u64) * 4u64
             if buf.host_addr <= std.u64.MAX - off {
@@ -2334,9 +2357,89 @@ priv fn region_shape_hash(reg: x86_jit.Region) -> u64 {
     h
 }
 
+priv const TRACE_MAX_RO_SPAN_BYTES: u64 = 64u64 * 1024u64 * 1024u64
+
+@overflow(wrap)
+priv fn trace_ro_mov_addr(ins: x86_ir.DecodedInsn, ro_lo: u64, ro_hi: u64) -> Option<(u64, u64)> {
+    if ins.mnemonic != .Mov || ins.op_count != 2u8 || ins.is_lock() {
+        return .None
+    }
+    let d = ins.op(0u8)
+    let s = ins.op(1u8)
+    if d.kind != .Reg || s.kind != .Mem || !d.reg.is_gpr() {
+        return .None
+    }
+    let bw = d.reg.bit_width().to_u32()
+    if bw != 32u32 && bw != 64u32 {
+        return .None
+    }
+    let m = s.mem
+    if m.seg == .GS || m.seg == .FS || !m.index.is_none() || (m.base != .RIP && m.base != .EIP) {
+        return .None
+    }
+    let nb = (bw / 8u32).to_u64()
+    let nxt = ins.next_ip()
+    let va = if m.base == .EIP || ins.addr_size_bits == 32u8 {
+        (nxt + m.disp.cast_unsigned()) & 0xFFFF_FFFFu64
+    } else {
+        nxt + m.disp.cast_unsigned()
+    }
+    if va < ro_lo || va > std.u64.MAX - nb || va + nb > ro_hi {
+        return .None
+    }
+    .Some((va, nb))
+}
+
+priv fn trace_read_ro_byte(trap_buf: u64, addr: u64) -> Option<u8> needs { port_guest_mem.GuestMemSys, ExecTrap } {
+    if addr == 0u64 {
+        return .None
+    }
+    let aligned = addr & (std.u64.MAX ^ 7u64)
+    if aligned == 0u64 {
+        return .None
+    }
+    match read_u64_maybe_trapped(trap_buf, aligned, false) {
+        .Ok(v) => .Some(((v >> ((addr & 7u64) * 8u64)) & 0xFFu64).to_u8())
+        _ => .None
+    }
+}
+
+/// Populate `ro_bytes` (sized to `ro_hi - ro_lo`) solely at the 4/8-byte offsets
+/// read by `mov r32/r64, [rip+disp]` instructions in `insns` (matching `x86_jit`
+/// `ro_fold.blood::collect_ro_folds_into`) so recovery avoids copying untouched
+/// megabytes of `.rdata` and never faults on unreadable holes.
+priv fn trace_populate_ro_bytes_for_insns(
+    trap_buf: u64,
+    insns: [x86_ir.DecodedInsn],
+    ro_lo: u64,
+    ro_hi: u64,
+    mut ro_bytes: Vec<u8>,
+) -> bool needs { port_guest_mem.GuestMemSys, ExecTrap } {
+    if ro_lo >= ro_hi || (ro_hi - ro_lo) > TRACE_MAX_RO_SPAN_BYTES {
+        return false
+    }
+    let span = ro_hi - ro_lo
+    for ins in insns {
+        if trace_ro_mov_addr(ins, ro_lo, ro_hi) is .Some((va, nb)) {
+            if ro_bytes.is_empty() {
+                ro_bytes = Vec.zeroed_u8(span)
+            }
+            for bi in 0u64..nb {
+                let .Some(b) = trace_read_ro_byte(trap_buf, va + bi) else {
+                    ro_bytes.clear()
+                    return false
+                }
+                ro_bytes[(va - ro_lo) + bi] = b
+            }
+        }
+    }
+    true
+}
+
 priv fn try_trace_region_variant(
     reg: x86_jit.Region,
     opts: x86_jit.JitOptions,
+    ro_bytes: [u8],
     sopts: x86_jit.StubCompileOptions,
     pc_word_off: u64,
     want_words: u32,
@@ -2351,7 +2454,7 @@ priv fn try_trace_region_variant(
     if !seen_shapes.insert(region_shape_hash(reg)) {
         return false
     }
-    if x86_jit.trace_region_pc(reg, opts, sopts, pc_word_off) is .Some(tr) {
+    if x86_jit.trace_region_pc_with_ro(reg, opts, sopts, pc_word_off, ro_bytes) is .Some(tr) {
         return consider_trace_candidate(
             tr, pc_word_off, want_words, insn_count, is_aot, fault_word, trap_buf, mut live, mut state,
         )
@@ -2366,6 +2469,7 @@ priv fn try_trace_region_pdata_sweeps(
     entry_live: u8,
     pdata_cuts: [u64],
     opts: x86_jit.JitOptions,
+    ro_bytes: [u8],
     sopts: x86_jit.StubCompileOptions,
     pc_word_off: u64,
     want_words: u32,
@@ -2380,7 +2484,7 @@ priv fn try_trace_region_pdata_sweeps(
     for cut in pdata_cuts {
         let reg = x86_jit.build_forward_region(insns, cands, cut, skip_vas, entry_live)
         if try_trace_region_variant(
-            reg, opts, sopts, pc_word_off, want_words, insn_count, is_aot, fault_word, trap_buf,
+            reg, opts, ro_bytes, sopts, pc_word_off, want_words, insn_count, is_aot, fault_word, trap_buf,
             mut seen_shapes, mut live, mut state,
         ) {
             return true
@@ -2396,6 +2500,7 @@ priv fn try_trace_opt_region_for_opts(
     entry_peek_live: u8,
     pdata_cuts: [u64],
     opts: x86_jit.JitOptions,
+    ro_bytes: [u8],
     sopts: x86_jit.StubCompileOptions,
     pc_word_off: u64,
     want_words: u32,
@@ -2410,7 +2515,7 @@ priv fn try_trace_opt_region_for_opts(
     if !cands_peeked.is_empty() {
         // 1. Full candidate set with 1-hop peeked exit-live flags (mirrors `prewarm.blood`).
         if try_trace_region_pdata_sweeps(
-            insns, cands_peeked, skip_vas, entry_peek_live, [0u64], opts, sopts,
+            insns, cands_peeked, skip_vas, entry_peek_live, [0u64], opts, ro_bytes, sopts,
             pc_word_off, want_words, insn_count, is_aot, fault_word, trap_buf,
             mut seen_shapes, mut live, mut state,
         ) {
@@ -2419,7 +2524,19 @@ priv fn try_trace_opt_region_for_opts(
         // 2. Full candidate set with `FLAG_ALL` on every exit (matches manual `Region` / `.pdata` exits).
         let cands_all = clone_region_blocks(cands_peeked, true, true, 0u64)
         if try_trace_region_pdata_sweeps(
-            insns, cands_all.view_of(), skip_vas, x86_jit.FLAG_ALL, [0u64], opts, sopts,
+            insns, cands_all.view_of(), skip_vas, x86_jit.FLAG_ALL, [0u64], opts, ro_bytes, sopts,
+            pc_word_off, want_words, insn_count, is_aot, fault_word, trap_buf,
+            mut seen_shapes, mut live, mut state,
+        ) {
+            return true
+        }
+        // 2b. Full candidate set with dead-at-side-exit `0` flags (matches `refine_region_side_exit_liveness`).
+        let cands_zero = clone_region_blocks(cands_peeked, false, true, 0u64)
+        for elem in mut cands_zero {
+            elem.exit_live_flags = 0u8
+        }
+        if try_trace_region_pdata_sweeps(
+            insns, cands_zero.view_of(), skip_vas, 0u8, [0u64], opts, ro_bytes, sopts,
             pc_word_off, want_words, insn_count, is_aot, fault_word, trap_buf,
             mut seen_shapes, mut live, mut state,
         ) {
@@ -2440,7 +2557,7 @@ priv fn try_trace_opt_region_for_opts(
         if dup {
             continue
         }
-        if x86_jit.trace_opt_block_pc(insns, opts, lv, sopts, pc_word_off) is .Some(tr) {
+        if x86_jit.trace_opt_block_pc_with_ro(insns, opts, lv, sopts, pc_word_off, ro_bytes) is .Some(tr) {
             if consider_trace_candidate(
                 tr, pc_word_off, want_words, insn_count, is_aot, fault_word, trap_buf, mut live, mut state,
             ) {
@@ -2455,14 +2572,25 @@ priv fn try_trace_opt_region_for_opts(
     let cands_all = clone_region_blocks(cands_peeked, true, true, 0u64)
     if pdata_cuts.len() > 1u64 {
         if try_trace_region_pdata_sweeps(
-            insns, cands_peeked, skip_vas, entry_peek_live, pdata_cuts, opts, sopts,
+            insns, cands_peeked, skip_vas, entry_peek_live, pdata_cuts, opts, ro_bytes, sopts,
             pc_word_off, want_words, insn_count, is_aot, fault_word, trap_buf,
             mut seen_shapes, mut live, mut state,
         ) {
             return true
         }
         if try_trace_region_pdata_sweeps(
-            insns, cands_all.view_of(), skip_vas, x86_jit.FLAG_ALL, pdata_cuts, opts, sopts,
+            insns, cands_all.view_of(), skip_vas, x86_jit.FLAG_ALL, pdata_cuts, opts, ro_bytes, sopts,
+            pc_word_off, want_words, insn_count, is_aot, fault_word, trap_buf,
+            mut seen_shapes, mut live, mut state,
+        ) {
+            return true
+        }
+        let cands_zero_p = clone_region_blocks(cands_peeked, false, true, 0u64)
+        for elem in mut cands_zero_p {
+            elem.exit_live_flags = 0u8
+        }
+        if try_trace_region_pdata_sweeps(
+            insns, cands_zero_p.view_of(), skip_vas, 0u8, pdata_cuts, opts, ro_bytes, sopts,
             pc_word_off, want_words, insn_count, is_aot, fault_word, trap_buf,
             mut seen_shapes, mut live, mut state,
         ) {
@@ -2479,7 +2607,7 @@ priv fn try_trace_opt_region_for_opts(
     if has_leaf {
         let no_leaf_peek = clone_region_blocks(cands_peeked, false, false, 0u64)
         if try_trace_region_pdata_sweeps(
-            insns, no_leaf_peek.view_of(), skip_vas, entry_peek_live, pdata_cuts, opts, sopts,
+            insns, no_leaf_peek.view_of(), skip_vas, entry_peek_live, pdata_cuts, opts, ro_bytes, sopts,
             pc_word_off, want_words, insn_count, is_aot, fault_word, trap_buf,
             mut seen_shapes, mut live, mut state,
         ) {
@@ -2487,7 +2615,7 @@ priv fn try_trace_opt_region_for_opts(
         }
         let no_leaf_all = clone_region_blocks(cands_peeked, true, false, 0u64)
         if try_trace_region_pdata_sweeps(
-            insns, no_leaf_all.view_of(), skip_vas, x86_jit.FLAG_ALL, pdata_cuts, opts, sopts,
+            insns, no_leaf_all.view_of(), skip_vas, x86_jit.FLAG_ALL, pdata_cuts, opts, ro_bytes, sopts,
             pc_word_off, want_words, insn_count, is_aot, fault_word, trap_buf,
             mut seen_shapes, mut live, mut state,
         ) {
@@ -2514,7 +2642,21 @@ priv fn try_trace_opt_region_for_opts(
             }
             base_reg.exit_live_flags = base_reg.blocks[0u64].exit_live_flags
             if try_trace_region_variant(
-                base_reg, opts, sopts, pc_word_off, want_words, insn_count, is_aot, fault_word, trap_buf,
+                base_reg, opts, ro_bytes, sopts, pc_word_off, want_words, insn_count, is_aot, fault_word, trap_buf,
+                mut seen_shapes, mut live, mut state,
+            ) {
+                return true
+            }
+            for bi in 0u64..nb {
+                base_reg.blocks[bi].exit_live_flags = if ((mask >> bi) & 1u64) != 0u64 {
+                    0u8
+                } else {
+                    orig_flags[bi]
+                }
+            }
+            base_reg.exit_live_flags = base_reg.blocks[0u64].exit_live_flags
+            if try_trace_region_variant(
+                base_reg, opts, ro_bytes, sopts, pc_word_off, want_words, insn_count, is_aot, fault_word, trap_buf,
                 mut seen_shapes, mut live, mut state,
             ) {
                 return true
@@ -2525,7 +2667,7 @@ priv fn try_trace_opt_region_for_opts(
             let drop_va = base_reg.blocks[bi].entry_rip
             let sub = clone_region_blocks(cands_peeked, false, true, drop_va)
             if try_trace_region_pdata_sweeps(
-                insns, sub.view_of(), skip_vas, entry_peek_live, [0u64], opts, sopts,
+                insns, sub.view_of(), skip_vas, entry_peek_live, [0u64], opts, ro_bytes, sopts,
                 pc_word_off, want_words, insn_count, is_aot, fault_word, trap_buf,
                 mut seen_shapes, mut live, mut state,
             ) {
@@ -2533,7 +2675,7 @@ priv fn try_trace_opt_region_for_opts(
             }
             let sub_all = clone_region_blocks(cands_peeked, true, true, drop_va)
             if try_trace_region_pdata_sweeps(
-                insns, sub_all.view_of(), skip_vas, x86_jit.FLAG_ALL, [0u64], opts, sopts,
+                insns, sub_all.view_of(), skip_vas, x86_jit.FLAG_ALL, [0u64], opts, ro_bytes, sopts,
                 pc_word_off, want_words, insn_count, is_aot, fault_word, trap_buf,
                 mut seen_shapes, mut live, mut state,
             ) {
@@ -2551,10 +2693,13 @@ priv fn trace_matched_block_pc(
     entry_rip: u64,
     host_addr: u64,
     host_bytes: u32,
+    cold_addr: u64,
+    cold_bytes: u32,
     guest_bytes: u32,
     insn_count: u32,
     is_pinned: bool,
     is_aot: bool,
+    ro_range: Option<(u64, u64)>,
     guarded_indirect_call: bool,
     base_opts: x86_jit.JitOptions,
     use_stubs_hint: bool,
@@ -2562,14 +2707,21 @@ priv fn trace_matched_block_pc(
     clean_pc: u64,
     mut decode_cache: x86_exec.DecodeCache,
 ) -> Option<(x86_jit.BlockPcTrace, u32)> needs { port_guest_mem.GuestMemSys, ExecTrap } {
-    if entry_rip == 0u64 || host_addr == 0u64 || clean_pc < host_addr || (clean_pc & 3u64) != 0u64 {
+    if entry_rip == 0u64 || host_addr == 0u64 || (clean_pc & 3u64) != 0u64 {
         return .None
     }
-    let byte_off = clean_pc - host_addr
-    if host_bytes != 0u32 && byte_off >= host_bytes.to_u64() {
+    let in_hot = clean_pc >= host_addr && (host_bytes == 0u32 || (clean_pc - host_addr) < host_bytes.to_u64())
+    let in_cold = !in_hot && cold_addr != 0u64 && cold_bytes != 0u32
+        && clean_pc >= cold_addr && (clean_pc - cold_addr) < cold_bytes.to_u64()
+    if !in_hot && !in_cold {
         return .None
     }
-    let pc_word_off = byte_off / 4u64
+    let hot_words = if cold_bytes != 0u32 && host_bytes != 0u32 { host_bytes / 4u32 } else { 0u32 }
+    let pc_word_off = if in_hot {
+        (clean_pc - host_addr) / 4u64
+    } else {
+        (host_bytes / 4u32).to_u64() + (clean_pc - cold_addr) / 4u64
+    }
     let max_i = if insn_count == 0u32 { slot.cfg.max_block_insns } else { insn_count }
     let max_b = if guest_bytes == 0u32 { slot.cfg.max_block_bytes } else { guest_bytes }
     let .Ok(insns) = move decode_guest_block_trapped(
@@ -2581,9 +2733,9 @@ priv fn trace_matched_block_pc(
         return .None
     }
     let fault_word = read_u32_maybe_trapped(trap_buf, clean_pc)
-    let live = LiveCodeBuf { host_addr, words: [], eof: false }
+    let live = LiveCodeBuf { host_addr, hot_words, words: [], eof: false }
     let state = TraceMatchState { best_score: 0u32, best: .None }
-    let want_words = host_bytes / 4u32
+    let want_words = std.u32.saturating_add(host_bytes, cold_bytes) / 4u32
     let use_stubs = is_pinned || use_stubs_hint || base_opts.use_stubs
     let enable_ic = if is_aot { true } else { slot.ic_capacity > 0u32 }
 
@@ -2655,6 +2807,31 @@ priv fn trace_matched_block_pc(
         push_unique_opts(mut base_list, o_alt)
     }
 
+    let (has_ro, ro_lo, ro_hi): (bool, u64, u64) = match ro_range {
+        .Some((lo, hi)) if is_aot && lo < hi => (true, lo, hi)
+        _ => (false, 0u64, 0u64)
+    }
+    let ro_bytes: Vec<u8> = []
+    let ro_bytes_ok = has_ro
+    if has_ro {
+        ro_bytes_ok = trace_populate_ro_bytes_for_insns(trap_buf, insns.view_of(), ro_lo, ro_hi, mut ro_bytes)
+        let ro_first: Vec<x86_jit.JitOptions> = Vec.with_capacity(base_list.len() * 2u64)
+        for ob in base_list {
+            let oro = ob
+            oro.ro_base = ro_lo
+            oro.ro_end = ro_hi
+            push_unique_opts(mut ro_first, oro)
+        }
+        for ob in base_list {
+            let oplain = ob
+            oplain.ro_base = 0u64
+            oplain.ro_end = 0u64
+            push_unique_opts(mut ro_first, oplain)
+        }
+        base_list = move ro_first
+    }
+    let empty_ro: Vec<u8> = []
+
     let has_hooks = !hooks.is_empty()
     let entry_peek_live = if is_aot && is_pinned {
         compute_exit_live_flags_trapped(
@@ -2698,11 +2875,24 @@ priv fn trace_matched_block_pc(
                     ri -= 1u64
                     pdata_cuts.push(raw_rips[ri])
                 }
+                if has_ro && ro_bytes_ok {
+                    for b in cands_peeked {
+                        if !trace_populate_ro_bytes_for_insns(trap_buf, b.insns.view_of(), ro_lo, ro_hi, mut ro_bytes) {
+                            ro_bytes_ok = false
+                            break
+                        }
+                    }
+                }
                 cands_loaded = true
             }
             for tmpl in base_list {
                 let opts = tmpl
                 opts.opt_region = want_opt
+                let cur_ro = if opts.ro_base < opts.ro_end && ro_bytes_ok {
+                    ro_bytes.view_of()
+                } else {
+                    empty_ro.view_of()
+                }
                 if !want_opt || !is_aot {
                     let live_list: [u8; 3] = if is_aot {
                         [entry_peek_live, x86_jit.FLAG_ALL, 0u8]
@@ -2721,7 +2911,7 @@ priv fn trace_matched_block_pc(
                         if dup {
                             continue
                         }
-                        if x86_jit.trace_opt_block_pc(insns.view_of(), opts, lv, sopts, pc_word_off) is .Some(tr) {
+                        if x86_jit.trace_opt_block_pc_with_ro(insns.view_of(), opts, lv, sopts, pc_word_off, cur_ro) is .Some(tr) {
                             if consider_trace_candidate(
                                 tr, pc_word_off, want_words, insn_count, is_aot, fault_word, trap_buf,
                                 mut live, mut state,
@@ -2732,7 +2922,7 @@ priv fn trace_matched_block_pc(
                     }
                 } else if try_trace_opt_region_for_opts(
                     insns.view_of(), cands_peeked.view_of(), skip_vas.view_of(), entry_peek_live,
-                    pdata_cuts.view_of(), opts, sopts, pc_word_off, want_words, insn_count, true,
+                    pdata_cuts.view_of(), opts, cur_ro, sopts, pc_word_off, want_words, insn_count, true,
                     fault_word, trap_buf, mut live, mut state,
                 ) {
                     return state.best
@@ -2750,7 +2940,6 @@ priv fn trace_matched_block_pc(
 /// `XMM0..15`, live `NZCV` flags, and exact faulting `guest_rip`) after
 /// `call_jit_trapped_with_state` returns `.Faulted`, store `JitHwFault` on
 /// `slot.last_hw_fault`, and return `JitBurstOutcome.MemFault`.
-@overflow(wrap)
 priv fn recover_jit_hw_fault(
     mut slot: JitExecInner,
     trap_buf: u64,
@@ -2765,6 +2954,44 @@ priv fn recover_jit_hw_fault(
     enter_va: u64,
     aot_enter_va: u64,
     blk_is_pinned: bool,
+    clamped_budget: u64,
+    eff_opts: x86_jit.JitOptions,
+    use_stubs: bool,
+    aot: AotCodeTable,
+    hooks: x86_exec.HookRegistry,
+    mut decode_cache: x86_exec.DecodeCache,
+    sig: i32,
+    fault_addr: u64,
+    esr: u32,
+    pc: u64,
+    is_write: bool,
+    is_lse2_align: bool,
+    mut stats: x86_exec.JitBurstStats,
+) -> x86_exec.JitBurstOutcome needs { port_guest_mem.GuestMemSys, ExecTrap } {
+    recover_jit_hw_fault_ex(
+        mut slot, trap_buf, page_sz, cpu_buf_addr, mut cpu, mut cpu_in_buf,
+        saved_ic, saved_ctx, saved_table, entry_rip, enter_va, aot_enter_va,
+        blk_is_pinned, false, clamped_budget, eff_opts, use_stubs, aot, hooks,
+        mut decode_cache, sig, fault_addr, esr, pc, is_write, is_lse2_align, mut stats,
+    )
+}
+
+@overflow(wrap)
+priv fn recover_jit_hw_fault_ex(
+    mut slot: JitExecInner,
+    trap_buf: u64,
+    page_sz: u64,
+    cpu_buf_addr: u64,
+    mut cpu: x86_cpu.Cpu,
+    mut cpu_in_buf: bool,
+    saved_ic: u64,
+    saved_ctx: u64,
+    saved_table: u64,
+    entry_rip: u64,
+    enter_va: u64,
+    aot_enter_va: u64,
+    blk_is_pinned: bool,
+    blk_is_aot: bool,
     clamped_budget: u64,
     eff_opts: x86_jit.JitOptions,
     use_stubs: bool,
@@ -2847,12 +3074,14 @@ priv fn recover_jit_hw_fault(
     } else {
         clean_pc
     }
+    let fault_is_aot = blk_is_aot
     if lookup_pc != 0u64 && slot.cache.find_block_by_host_pc(lookup_pc) is .Some(m) {
         guest_rip = m.entry_rip
         matched_insn_count = m.insn_count
+        fault_is_aot = false
         if trace_matched_block_pc(
-            slot, trap_buf, page_sz, m.entry_rip, m.host_addr, m.host_bytes,
-            m.guest_bytes, m.insn_count, m.is_pinned, false, m.guarded_indirect_call,
+            slot, trap_buf, page_sz, m.entry_rip, m.host_addr, m.host_bytes, 0u64, 0u32,
+            m.guest_bytes, m.insn_count, m.is_pinned, false, .None, m.guarded_indirect_call,
             eff_opts, use_stubs, hooks, lookup_pc, mut decode_cache,
         ) is .Some((tr, bic)) {
             trace_opt = .Some(tr)
@@ -2868,9 +3097,11 @@ priv fn recover_jit_hw_fault(
     } else if lookup_pc != 0u64 && slot.has_aot && aot_find_block_by_host_pc(aot, lookup_pc) is .Some((arip, aent)) {
         guest_rip = arip
         matched_insn_count = aent.insn_count
+        fault_is_aot = true
+        let mod_ro = aot_find_module_ro_range(aot, arip)
         if trace_matched_block_pc(
-            slot, trap_buf, page_sz, arip, aent.host_addr, aent.host_bytes,
-            aent.guest_bytes, aent.insn_count, aent.is_pinned, true, !aent.unguarded_ind_call,
+            slot, trap_buf, page_sz, arip, aent.host_addr, aent.host_bytes, aent.cold_addr, aent.cold_bytes,
+            aent.guest_bytes, aent.insn_count, aent.is_pinned, true, mod_ro, !aent.unguarded_ind_call,
             eff_opts, true, hooks, lookup_pc, mut decode_cache,
         ) is .Some((tr, bic)) {
             trace_opt = .Some(tr)
@@ -2919,6 +3150,13 @@ priv fn recover_jit_hw_fault(
     stats.blocks_entered += 1u64
     stats.steps += executed
     stats.jit_insns += executed
+    if fault_is_aot {
+        stats.aot_insns += executed
+        if slot.has_aot {
+            slot.aot_traps += 1u64
+            record_strict_site_locked(mut slot, STRICT_EVT_TRAP, guest_rip)
+        }
+    }
 
     let _ = (try flush_cpu_from_buf(cpu_buf_addr, mut cpu, mut cpu_in_buf, saved_ic, saved_ctx, saved_table)).is_ok()
     if trace_opt is .Some(tr) {

@@ -47,10 +47,21 @@ from typing import Any
 
 CACHE_SCHEMA_VERSION = "v1"
 DEFAULT_CACHE_DIR = "/tmp/blood-guest-corpus-cache"
+_ACTIVE_CACHE_DIR = Path(DEFAULT_CACHE_DIR)
 DEFAULT_TIMEOUT_SECS = 45.0
 STUBS_TIMEOUT_SECS = 180.0
 SUITES = ("os", "stubs", "abi", "wine", "gpu", "e2e")
-MODES = ("interp", "jit", "aot")
+MODES = ("interp", "jit", "aot", "aot-only", "aot-strict")
+
+
+def _mode_uses_aot(mode: str) -> bool:
+    return mode in ("aot", "aot-only", "aot-strict")
+
+
+def _mode_is_aot_only(mode: str) -> bool:
+    return mode in ("aot-only", "aot-strict")
+
+
 FORBIDDEN_MARKERS = ("FAIL:", "PANIC", "UNIMPLEMENTED", "failed assertion")
 # Environment variables propagated from the host into the otherwise clean
 # runner environment (virtual drives and cache dirs are always overridden).
@@ -66,6 +77,9 @@ PASSTHROUGH_ENV_KEYS = (
     "DYLD_FALLBACK_LIBRARY_PATH",
     "PORT_AOT_OPT",
     "PORT_AOT_LSE2",
+    "PORT_AOT_ONLY",
+    "PORT_AOT_STRICT",
+    "PORT_AOT_CPU_FEATS",
     "PORT_JIT_LSE2",
 )
 
@@ -435,6 +449,8 @@ class RunnerCaps:
     has_aot_dir: bool
     has_headless: bool
     has_removable_mount: bool
+    has_aot_only: bool = False
+    has_aot_max_blocks: bool = False
     has_prewarm_shaders: bool = False
     has_verify_pso_cache: bool = False
     has_report_json: bool = False
@@ -1706,7 +1722,7 @@ def _ensure_naga_helper() -> Path | None:
     if not (manifest.is_file() and src_main.is_file() and cargo):
         return None
     digest = hashlib.sha256(manifest.read_bytes() + src_main.read_bytes()).hexdigest()[:12]
-    cache_bin = Path(DEFAULT_CACHE_DIR) / f"naga-wgsl2spv-{digest}"
+    cache_bin = _ACTIVE_CACHE_DIR / f"naga-wgsl2spv-{digest}"
     if cache_bin.is_file() and os.access(cache_bin, os.X_OK):
         _NAGA_HELPER_CACHE = cache_bin
         return cache_bin
@@ -3296,6 +3312,8 @@ def probe_runner(runner_path: Path) -> RunnerCaps:
             has_aot_dir=True,
             has_headless=False,
             has_removable_mount=False,
+            has_aot_only=True,
+            has_aot_max_blocks=True,
         )
 
     tokens = set(re.findall(r"--[a-z0-9-]+", help_text))
@@ -3312,6 +3330,8 @@ def probe_runner(runner_path: Path) -> RunnerCaps:
         has_aot_dir="--aot-dir" in tokens,
         has_headless="--headless" in tokens,
         has_removable_mount=has_removable,
+        has_aot_only="--aot-only" in tokens,
+        has_aot_max_blocks="--aot-max-blocks" in tokens,
         has_prewarm_shaders="--prewarm-shaders" in tokens,
         has_verify_pso_cache="--verify-pso-cache" in tokens,
         has_report_json="--report-json" in tokens,
@@ -3959,6 +3979,56 @@ class _ExecFailure:
     output: str
 
 
+_COMPANION_PE_SUFFIXES = (".dll", ".drv", ".cpl", ".ime", ".ocx", ".exe")
+
+
+def _is_pe32_plus_image(pe_path: Path) -> bool:
+    if pe_path.is_symlink() or not pe_path.is_file():
+        return False
+    try:
+        with pe_path.open("rb") as fh:
+            dos = fh.read(0x40)
+            if len(dos) < 0x40 or dos[:2] != b"MZ":
+                return False
+            e_lfanew = struct.unpack_from("<I", dos, 0x3C)[0]
+            if e_lfanew > 16 * 1024 * 1024:
+                return False
+            fh.seek(e_lfanew)
+            hdr = fh.read(26)
+            if len(hdr) < 26 or hdr[:4] != b"PE\x00\x00":
+                return False
+            machine = struct.unpack_from("<H", hdr, 4)[0]
+            opt_magic = struct.unpack_from("<H", hdr, 24)[0]
+            return machine == 0x8664 and opt_magic == 0x020B
+    except OSError:
+        return False
+
+
+def _prewarm_single_pe(
+    caps: RunnerCaps,
+    target_pe: Path,
+    aot_dir: Path,
+    env: dict[str, str],
+    timeout: float,
+    log_dir: Path,
+    tag: str,
+) -> tuple[_ExecFailure | None, str, int]:
+    cmd = [str(caps.path), "--pe", str(target_pe), "--prewarm-aot"]
+    if caps.has_aot_dir:
+        cmd.extend(["--aot-dir", str(aot_dir)])
+    if caps.has_aot_max_blocks:
+        cmd.extend(["--aot-max-blocks", "0"])
+    rc, out, err, timed_out = _run_cmd(cmd, cwd=target_pe.parent, env=env, timeout=max(60.0, timeout))
+    combined = _combine_output(log_dir, out, err)
+    if timed_out:
+        return _ExecFailure("timeout", "timeout", None, f"{tag} timed out after {max(60.0, timeout):g}s", combined), combined, -1
+    if rc != 0:
+        diag = _first_diagnostic_line(combined)
+        msg = f"{tag} exited {rc}" + (f": {diag}" if diag else "")
+        return _ExecFailure("failed", "runtime_error", rc, msg, combined), combined, rc
+    return None, combined, rc
+
+
 def _invoke_prewarm(
     caps: RunnerCaps,
     repo_root: Path,
@@ -3979,18 +4049,10 @@ def _invoke_prewarm(
     if is_ime:
         _populate_ime_system32(drive_c, artifacts)
 
-    cmd = [str(caps.path), "--pe", str(exe_path), "--prewarm-aot"]
-    if caps.has_aot_dir:
-        cmd.extend(["--aot-dir", str(aot_dir)])
     env = _clean_runner_env(repo_root, drive_c, aot_dir, log_dir, pso_dir)
-    rc, out, err, timed_out = _run_cmd(cmd, cwd=exe_path.parent, env=env, timeout=max(60.0, timeout))
-    combined = _combine_output(log_dir, out, err)
-    if timed_out:
-        return _ExecFailure("timeout", "timeout", None, f"{tag} timed out after {max(60.0, timeout):g}s", combined)
-    if rc != 0:
-        diag = _first_diagnostic_line(combined)
-        msg = f"{tag} exited {rc}" + (f": {diag}" if diag else "")
-        return _ExecFailure("failed", "runtime_error", rc, msg, combined)
+    fail, combined, rc = _prewarm_single_pe(caps, exe_path, aot_dir, env, timeout, log_dir, tag)
+    if fail is not None:
+        return fail
     has_aot = _has_aot_file(aot_dir)
     if expect_aot and not has_aot:
         return _ExecFailure("failed", "runtime_error", rc, f"{tag} produced no .aot cache file", combined)
@@ -4005,6 +4067,28 @@ def _invoke_prewarm(
                 f"{tag} missing Rust PE32 skip markers",
                 combined,
             )
+    if expect_aot and exe_path.suffix.lower() == ".exe":
+        seen: set[Path] = {exe_path.resolve()}
+        for sdir in (exe_path.parent, drive_c / "Windows/system32"):
+            if not sdir.is_dir():
+                continue
+            for cand in sorted(sdir.iterdir(), key=lambda p: p.name.lower()):
+                if cand.suffix.lower() not in _COMPANION_PE_SUFFIXES:
+                    continue
+                if not _is_pe32_plus_image(cand):
+                    continue
+                resolved = cand.resolve()
+                if resolved in seen:
+                    continue
+                seen.add(resolved)
+                c_log = work_dir / f"logs-{tag}-{cand.name}"
+                c_log.mkdir(parents=True, exist_ok=True)
+                c_env = _clean_runner_env(repo_root, drive_c, aot_dir, c_log, pso_dir)
+                c_fail, _, _ = _prewarm_single_pe(
+                    caps, cand, aot_dir, c_env, timeout, c_log, f"{tag}:{cand.name}"
+                )
+                if c_fail is not None:
+                    return c_fail
     return None
 
 
@@ -4056,6 +4140,7 @@ def _invoke_once(
     mode_env: dict[str, str | None] = {}
     if windowed:
         mode_env.update({"PORT_HEADLESS": "0", "AW2_HEADLESS": "0"})
+    aot_report_path: Path | None = None
     if mode == "interp":
         if caps.has_no_jit:
             cmd.append("--no-jit")
@@ -4063,13 +4148,13 @@ def _invoke_once(
             cmd.append("--interp")
         if caps.has_no_aot:
             cmd.append("--no-aot")
-        mode_env.update({"PORT_JIT": "0", "AW2_JIT": "0", "PORT_AOT": "0", "AW2_DLL_AOT": "0"})
+        mode_env.update({"PORT_AOT_ONLY": "0", "PORT_JIT": "0", "AW2_JIT": "0", "PORT_AOT": "0", "AW2_DLL_AOT": "0"})
     elif mode == "jit":
         if caps.has_jit:
             cmd.append("--jit")
         if caps.has_no_aot:
             cmd.append("--no-aot")
-        mode_env.update({"PORT_JIT": "1", "AW2_JIT": "1", "PORT_AOT": "0", "AW2_DLL_AOT": "0"})
+        mode_env.update({"PORT_AOT_ONLY": "0", "PORT_JIT": "1", "AW2_JIT": "1", "PORT_AOT": "0", "AW2_DLL_AOT": "0"})
     elif mode == "aot":
         if caps.has_jit:
             cmd.append("--jit")
@@ -4077,7 +4162,36 @@ def _invoke_once(
             cmd.append("--aot")
         if caps.has_aot_dir:
             cmd.extend(["--aot-dir", str(aot_dir)])
-        mode_env.update({"PORT_JIT": "1", "AW2_JIT": "1", "PORT_AOT": "1", "AW2_DLL_AOT": "1"})
+        mode_env.update({"PORT_AOT_ONLY": "0", "PORT_JIT": "1", "AW2_JIT": "1", "PORT_AOT": "1", "AW2_DLL_AOT": "1"})
+    elif _mode_is_aot_only(mode):
+        if not caps.has_aot_only:
+            return _ExecFailure("failed", "runtime_error", None, f"{mode} mode requires runner --aot-only support", "")
+        if not caps.has_report_json:
+            return _ExecFailure("failed", "runtime_error", None, f"{mode} mode requires runner --report-json support", "")
+        cmd.append("--aot-only")
+        if caps.has_aot:
+            cmd.append("--aot")
+        if caps.has_aot_dir:
+            cmd.extend(["--aot-dir", str(aot_dir)])
+        mode_env.update({"PORT_AOT_ONLY": "1", "PORT_JIT": "0", "AW2_JIT": "0", "PORT_AOT": "1", "AW2_DLL_AOT": "1"})
+        if mode == "aot-strict":
+            mode_env["PORT_AOT_STRICT"] = "fail"
+        for idx, arg in enumerate(extra_runner_args):
+            if arg == "--report-json" and idx + 1 < len(extra_runner_args):
+                aot_report_path = Path(extra_runner_args[idx + 1])
+                break
+            if arg.startswith("--report-json="):
+                aot_report_path = Path(arg.removeprefix("--report-json="))
+                break
+        if aot_report_path is None:
+            safe_tag = re.sub(r"[^A-Za-z0-9_.-]+", "_", run_tag)
+            aot_report_path = work_dir / f"report-aot-{safe_tag}.json"
+            if aot_report_path.exists():
+                try:
+                    aot_report_path.unlink()
+                except OSError:
+                    pass
+            cmd.extend(["--report-json", str(aot_report_path)])
     else:
         raise ValueError(f"unknown mode: {mode}")
 
@@ -4114,6 +4228,23 @@ def _invoke_once(
             diag = _first_diagnostic_line(combined)
             msg = f"missing marker {marker!r}" + (f" ({diag})" if diag else "")
             return _ExecFailure("failed", "missing_marker", rc, msg, combined)
+    if aot_report_path is not None:
+        if aot_report_path.is_file():
+            try:
+                root = json.loads(aot_report_path.read_text(encoding="utf-8"))
+            except (OSError, json.JSONDecodeError) as exc:
+                return _ExecFailure("failed", "runtime_error", rc, f"invalid {aot_report_path.name}: {exc}", combined)
+            aot_fb = root.get("aot_fallbacks")
+            tiers = root.get("tiers")
+            if not isinstance(aot_fb, dict):
+                return _ExecFailure("failed", "runtime_error", rc, f"{aot_report_path.name} missing 'aot_fallbacks' object", combined)
+            rt_jit = aot_fb.get("runtime_jit_compiles")
+            if rt_jit != 0:
+                return _ExecFailure("failed", "runtime_error", rc, f"{mode}: runtime_jit_compiles={rt_jit} (expected 0)", combined)
+            if isinstance(tiers, dict) and "jit_blocks_compiled" in tiers and tiers.get("jit_blocks_compiled") != 0:
+                return _ExecFailure("failed", "runtime_error", rc, f"{mode}: jit_blocks_compiled={tiers.get('jit_blocks_compiled')} (expected 0)", combined)
+        elif expected_exit_code == 0:
+            return _ExecFailure("failed", "runtime_error", rc, f"{mode}: missing boot report {aot_report_path.name}", combined)
     return None
 
 
@@ -4315,7 +4446,7 @@ def _run_d3d11_guest(
     check_control = bool(meta.get("check_control"))
     exe_path = _stage_artifact_exe(artifacts, work_dir / "bin")
     aot_dir = work_dir / "aot"
-    if mode == "aot":
+    if _mode_uses_aot(mode):
         fail = _invoke_prewarm(caps, repo_root, exe_path, work_dir, aot_dir, artifacts, False, timeout)
         if fail is not None:
             return fail
@@ -4416,7 +4547,7 @@ def _run_d3d10_sm4(
     stream_out = bool(meta.get("stream_out"))
     exe_path = _stage_artifact_exe(artifacts, work_dir / "bin")
     aot_dir = work_dir / "aot"
-    if mode == "aot":
+    if _mode_uses_aot(mode):
         fail = _invoke_prewarm(caps, repo_root, exe_path, work_dir, aot_dir, artifacts, False, timeout)
         if fail is not None:
             return fail
@@ -4520,7 +4651,7 @@ def _run_d3d12_advanced(
 ) -> _ExecFailure | None:
     exe_path = _stage_artifact_exe(artifacts, work_dir / "bin")
     aot_dir = work_dir / "aot"
-    if mode == "aot":
+    if _mode_uses_aot(mode):
         fail = _invoke_prewarm(caps, repo_root, exe_path, work_dir, aot_dir, artifacts, False, timeout)
         if fail is not None:
             return fail
@@ -4662,7 +4793,7 @@ def _run_sm13_precompiled(
         gdir = work_dir / label
         exe_path = _stage_artifact_exe(art, gdir / "bin")
         aot_dir = gdir / "aot"
-        if mode == "aot":
+        if _mode_uses_aot(mode):
             fail = _invoke_prewarm(caps, repo_root, exe_path, gdir, aot_dir, art, False, timeout)
             if fail is not None:
                 fail.reason = f"[{label}] {fail.reason}"
@@ -4865,7 +4996,7 @@ def _run_gpu_case_mode(
         assert artifacts is not None
         exe_path = _stage_artifact_exe(artifacts, tmp_dir / "bin")
         aot_dir = tmp_dir / "aot"
-        if mode == "aot":
+        if _mode_uses_aot(mode):
             fail = _invoke_prewarm(caps, repo_root, exe_path, tmp_dir, aot_dir, artifacts, False, timeout)
             if fail is not None:
                 return fail
@@ -4904,7 +5035,7 @@ def _run_gpu_case_mode(
         assert artifacts is not None
         exe_path = _stage_artifact_exe(artifacts, tmp_dir / "bin")
         aot_dir = tmp_dir / "aot"
-        if mode == "aot":
+        if _mode_uses_aot(mode):
             fail = _invoke_prewarm(caps, repo_root, exe_path, tmp_dir, aot_dir, artifacts, False, timeout)
             if fail is not None:
                 return fail
@@ -4926,7 +5057,7 @@ def _run_gpu_case_mode(
         std_art, probe_art = sub_artifacts[0], sub_artifacts[1]
         exe_path = _stage_artifact_exe(std_art, tmp_dir / "bin-std")
         aot_dir = tmp_dir / "aot-std"
-        if mode == "aot":
+        if _mode_uses_aot(mode):
             fail = _invoke_prewarm(caps, repo_root, exe_path, tmp_dir, aot_dir, std_art, False, timeout)
             if fail is not None:
                 return fail
@@ -4989,7 +5120,7 @@ def _run_gpu_case_mode(
         if not unverified:
             probe_exe = _stage_artifact_exe(probe_art, tmp_dir / "bin-probe")
             probe_aot = tmp_dir / "aot-probe"
-            if mode == "aot":
+            if _mode_uses_aot(mode):
                 fail = _invoke_prewarm(caps, repo_root, probe_exe, tmp_dir / "probe", probe_aot, probe_art, False, timeout)
                 if fail is not None:
                     return fail
@@ -5007,7 +5138,7 @@ def _run_gpu_case_mode(
         assert artifacts is not None
         exe_path = _stage_artifact_exe(artifacts, tmp_dir / "bin")
         aot_dir = tmp_dir / "aot"
-        if mode == "aot":
+        if _mode_uses_aot(mode):
             fail = _invoke_prewarm(caps, repo_root, exe_path, tmp_dir, aot_dir, artifacts, False, timeout)
             if fail is not None:
                 return fail
@@ -5040,7 +5171,7 @@ def _run_gpu_case_mode(
         assert artifacts is not None
         exe_path = _stage_artifact_exe(artifacts, tmp_dir / "bin")
         aot_dir = tmp_dir / "aot"
-        if mode == "aot":
+        if _mode_uses_aot(mode):
             fail = _invoke_prewarm(caps, repo_root, exe_path, tmp_dir, aot_dir, artifacts, False, timeout)
             if fail is not None:
                 return fail
@@ -5103,7 +5234,7 @@ def _run_gpu_case_mode(
             ref_art = sub_artifacts[2]
             start_exe = _stage_artifact_exe(start_art, tmp_dir / "bin-startup")
             start_aot = tmp_dir / "aot-startup"
-            if mode == "aot":
+            if _mode_uses_aot(mode):
                 fail = _invoke_prewarm(caps, repo_root, start_exe, tmp_dir / "startup", start_aot, start_art, False, timeout)
                 if fail is not None:
                     return fail
@@ -5118,7 +5249,7 @@ def _run_gpu_case_mode(
         for label, smode, art in (("reference", "off", ref_art), ("live", "capture", main_art)):
             exe_path = _stage_artifact_exe(art, tmp_dir / f"bin-{label}")
             aot_dir = tmp_dir / f"aot-{label}"
-            if mode == "aot":
+            if _mode_uses_aot(mode):
                 fail = _invoke_prewarm(caps, repo_root, exe_path, tmp_dir / label, aot_dir, art, False, timeout)
                 if fail is not None:
                     return fail
@@ -5136,7 +5267,7 @@ def _run_gpu_case_mode(
         external = bool(dict(case.gpu_meta).get("external"))
         exe_path = _stage_artifact_exe(art, tmp_dir / "bin")
         aot_dir = tmp_dir / "aot"
-        if mode == "aot":
+        if _mode_uses_aot(mode):
             fail = _invoke_prewarm(caps, repo_root, exe_path, tmp_dir, aot_dir, art, False, timeout)
             if fail is not None:
                 return fail
@@ -5168,7 +5299,7 @@ def _run_gpu_case_mode(
         argbuf = bool(dict(case.gpu_meta).get("argument_buffers"))
         exe_path = _stage_artifact_exe(artifacts, tmp_dir / "bin")
         aot_dir = tmp_dir / "aot"
-        if mode == "aot":
+        if _mode_uses_aot(mode):
             fail = _invoke_prewarm(caps, repo_root, exe_path, tmp_dir, aot_dir, artifacts, False, timeout)
             if fail is not None:
                 return fail
@@ -5397,6 +5528,13 @@ def _run_vulkan_signed_playback(
         fdir = tmp_dir / f"gen-{layout}"
         exe_path = _stage_artifact_exe(artifacts, fdir / "bin")
         aot_dir = fdir / "aot"
+        if _mode_uses_aot(mode):
+            pw_fail = _invoke_prewarm(
+                caps, repo_root, exe_path, fdir, aot_dir, artifacts, False, timeout, tag=f"prewarm-{layout}"
+            )
+            if pw_fail is not None:
+                pw_fail.reason = f"[{layout}/fixture-prewarm] {pw_fail.reason}"
+                return None, pw_fail
         cap_dir = fdir / "capture"
         argbuf = layout == "arguments"
         ref_rgba: bytes | None = None
@@ -5548,7 +5686,7 @@ def _run_vulkan_signed_playback(
             return fail
 
         def _hostile_env(home: Path) -> dict[str, str]:
-            return {
+            env = {
                 "HOME": str(home),
                 "CFFIXED_USER_HOME": str(home),
                 "TMPDIR": str(home),
@@ -5574,6 +5712,11 @@ def _run_vulkan_signed_playback(
                 "PORT_VULKAN_DYLIB": str(home / "missing-driver"),
                 "MVK_CONFIG_USE_METAL_ARGUMENT_BUFFERS": "0" if layout == "arguments" else "1",
             }
+            if _mode_is_aot_only(mode):
+                env.update({"PORT_AOT_ONLY": "1", "PORT_JIT": "0", "PORT_AOT": "1"})
+            if mode == "aot-strict":
+                env["PORT_AOT_STRICT"] = "fail"
+            return env
 
         pre_home = (wdir / "preflight").resolve()
         (pre_home / "logs").mkdir(parents=True, exist_ok=True)
@@ -5735,7 +5878,7 @@ def _run_case_mode(
                     if fname != artifacts.exe_name:
                         _link_or_copy(fpath, sub_dir / fname)
                 aot_dir = sub_dir / "aot"
-                if mode == "aot":
+                if _mode_uses_aot(mode):
                     failure = _invoke_prewarm(
                         caps, repo_root, exe_path, sub_dir, aot_dir, artifacts, is_ime, timeout
                     )
@@ -5773,7 +5916,7 @@ def _run_case_mode(
                     (bin_dir / dll_name).write_bytes(pe32)
 
             aot_dir = tmp_dir / "aot"
-            if mode == "aot":
+            if _mode_uses_aot(mode):
                 failure = _invoke_prewarm(
                     caps, repo_root, exe_path, tmp_dir, aot_dir, artifacts, is_ime, timeout
                 )
@@ -6332,8 +6475,10 @@ def main(argv: list[str] | None = None) -> int:
         "core": check_h,
         "wine": check_h + b"\n" + runtime_h,
     }
+    global _ACTIVE_CACHE_DIR
     cache_dir = args.cache_dir.expanduser().resolve()
     cache_dir.mkdir(parents=True, exist_ok=True)
+    _ACTIVE_CACHE_DIR = cache_dir
     host_cpu = detect_host_cpu()
 
     stop_event = threading.Event()

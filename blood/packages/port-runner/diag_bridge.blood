@@ -922,13 +922,11 @@ priv fn finalize_and_write_diag_reports_mode(
     let now = std.sys.Clock.now()
     let boot = std.sync.Shared.with(h.inner) { ri => ri.atomics.boot_ns }
     let elapsed_ms = if now >= boot { (now - boot) / 1_000_000u64 } else { 0u64 }
-    let (sm, sb, sbytes, tb) = if nonblocking {
-        std.sync.Shared.with(h.inner) { ri =>
-            ri.aot_rt.try_with { mut rt => (rt.static_mods, rt.static_blocks, rt.static_bytes, rt.total_blocks) } ?? (0u64, 0u64, 0u64, 0u64)
-        }
-    } else {
-        with_aot_rt(h) { mut rt => (rt.static_mods, rt.static_blocks, rt.static_bytes, rt.total_blocks) }
-    }
+    let aot_snap = snapshot_aot_report_telemetry(h, nonblocking)
+    let sm = aot_snap.static_mods
+    let sb = aot_snap.static_blocks
+    let sbytes = aot_snap.static_bytes
+    let tb = aot_snap.total_blocks
     let (pso_ok, pso_err) = std.sync.Shared.with(h.inner) { ri =>
         (ri.atomics.gpu_pso_ok.load(.Acquire), ri.atomics.gpu_pso_err.load(.Acquire))
     }
@@ -964,6 +962,35 @@ priv fn finalize_and_write_diag_reports_mode(
         rep.static_aot_modules = sm
         rep.static_aot_blocks = sb
         rep.static_aot_bytes = sbytes
+        rep.jit_blocks_compiled = aot_snap.jit_blocks_compiled
+        rep.jit_fallbacks = aot_snap.total_fallbacks
+        let fb_sites: Vec<port_loader_diag.AotFallbackSite> = Vec.with_capacity(aot_snap.top_sites.len())
+        for s in aot_snap.top_sites {
+            let loc = if s.guest_va == 0u64 {
+                "0x0"
+            } else if nonblocking {
+                win32_abi_core.format_hex_u64(s.guest_va)
+            } else {
+                symbolize_addr(h, s.guest_va)
+            }
+            fb_sites.push(port_loader_diag.AotFallbackSite {
+                location: move loc
+                kind: s.reason.as_str()
+                mnemonic: ""
+                count: s.count
+            })
+        }
+        rep.aot_fallbacks = port_loader_diag.AotFallbacksReport {
+            strict_mode: aot_snap.strict_mode
+            aot_insns: aot_snap.aot_insns
+            runtime_jit_insns: aot_snap.runtime_jit_insns
+            aot_misses: aot_snap.aot_misses
+            host_call_steps: aot_snap.host_call_steps
+            interp_fast_steps: aot_snap.interp_fast_steps
+            interp_fallback_insns: aot_snap.interp_fallback_insns
+            aot_traps: aot_snap.aot_traps
+            top_sites: move fb_sites
+        }
         rep.pso_compiled = pso_ok + extra_pso_compiled
         rep.pso_failures = pso_err
         rep.pso_cache_hits = pso_mem_hits

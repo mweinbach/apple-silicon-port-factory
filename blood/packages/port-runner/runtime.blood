@@ -1252,6 +1252,7 @@ priv struct SharedMeta {
     child_depth: u32 = 0u32
     runner_drive_c: str = ""
     runner_game_dir: str = ""
+    runner_aot_dir: str = ""
     runner_has_fail_on_unimpl: bool = false
     child_exit_code_u32: Option<u32> = .None
     gpu_vendor: Option<win32_dxgi.GpuVendorOverride> = .None
@@ -3157,6 +3158,7 @@ priv struct ChildPendingSpawn {
     cwd_win_path: str
     drive_c: str
     game_dir: str
+    aot_dir: str = ""
     win_dir: str
     creation_flags: u32
     child_depth: u32
@@ -3191,6 +3193,7 @@ priv struct ChildSpawnContext {
     search_path: bool
     drive_c: str
     game_dir: str
+    aot_dir: str = ""
     win_dir: str
     cwd_win: str
     parent_exe_win: str
@@ -3288,6 +3291,9 @@ priv fn host_spawn_pe_async(
     for p in spec.env_pairs {
         pack_lp_str(mut b, p.0)
         pack_lp_str(mut b, p.1)
+    }
+    if !spec.aot_dir.is_empty() {
+        pack_lp_str(mut b, spec.aot_dir)
     }
     let packed = std.bytes.Bytes.into_vec(move b)
     let wreq = port_wave_abi.WaveHostReq.for_op(port_wave_abi.WAVE_OP_PROCESS_CREATE)
@@ -4416,13 +4422,15 @@ priv fn snapshot_child_spawn_ctx(
     put_slot_with(h, SLOT_NT, move nt) { ri_h, sg_h => put_slot_staged(ri_h.nt, sg_h) }
     put_slot_with(h, SLOT_K32, move k32) { ri_h, sg_h => put_slot_staged(ri_h.k32, sg_h) }
 
-    let (drive_c, game_dir, win_dir, child_depth, jit_e, aot_o, aot_e, win_m, fail_u, has_fail_u, verb) =
+    let (drive_c, game_dir, parent_aot_dir, win_dir, child_depth, jit_e, aot_o, aot_e, win_m, fail_u, has_fail_u, verb) =
         with_meta(h) { mut m =>
             let dc = if m.runner_drive_c.is_empty() { vfs_drive_c.clone() } else { m.runner_drive_c.clone() }
             let gd = m.runner_game_dir.clone()
+            let ad = m.runner_aot_dir.clone()
             (
                 move dc,
                 move gd,
+                move ad,
                 m.win_dir.clone(),
                 m.child_depth,
                 m.jit_enabled,
@@ -4473,6 +4481,7 @@ priv fn snapshot_child_spawn_ctx(
         search_path
         drive_c: move abs_dc
         game_dir: move abs_gd
+        aot_dir: move parent_aot_dir
         win_dir: move win_dir
         cwd_win: move cwd_win
         parent_exe_win: move parent_exe_win
@@ -4600,6 +4609,7 @@ priv fn execute_child_spawn_req(
         stderr_fd: s_err
         mounts: ctx.extra_mount_specs.clone()
         env_pairs: move env_pairs
+        aot_dir: ctx.aot_dir.clone()
     }
     let suspended = (req.flags & CREATE_SUSPENDED) != 0u32
     if suspended {
@@ -9776,13 +9786,28 @@ priv fn resolve_aot_flags_with_default(
 /// cannot patch `STATIC_AOT_MOD_HAS_LSE2_RELOCS` / repeat `SIGBUS` traps in place.
 /// Defaults `opt_region = true` for `--emit-static-o` (explicit `--no-aot-opt` or
 /// `PORT_AOT_OPT=0` still disables it).
+/// Resolve `PORT_AOT_CPU_FEATS=portable|host` into the ARM64 feature bitmask
+/// passed to `x86_aot_cache.RunnerAotFlags.cpu_feats`. Defaults to `0` (`portable`);
+/// `"host"` enables only the host-supported subset of Apple-Silicon baseline
+/// `CRC32|AES|PMULL|SHA1|SHA256`.
+priv fn resolve_aot_cpu_feats(raw: Option<str>, host_feats: u32) -> u32 {
+    let .Some(s) = raw else { return 0u32 }
+    if port_manifest.to_ascii_lower(s.trim()) == "host" {
+        host_feats & x86_aot_cache.AOT_HOST_BASELINE_CPU_FEATS
+    } else {
+        0u32
+    }
+}
+
 priv fn resolve_aot_flags(
     cfg: RunnerConfig,
     env: RunnerEnv,
 ) -> x86_aot_cache.RunnerAotFlags needs { port_guest_mem.GuestMemSys } {
     let default_lse2 = cfg.emit_static_o.is_none() && host_has_lse2_tso()
     let default_opt = cfg.emit_static_o.is_some()
-    resolve_aot_flags_with_defaults(cfg, env, default_lse2, default_opt)
+    let flags = resolve_aot_flags_with_defaults(cfg, env, default_lse2, default_opt)
+    flags.cpu_feats = resolve_aot_cpu_feats(env.aot_cpu_feats, port_guest_mem.cpu_features())
+    flags
 }
 
 /// Resolve whether runtime JIT enables `lse2_tso`. Defaults to `true` when the
@@ -12928,6 +12953,9 @@ priv fn run_main_guest_body(
             if aot_only {
                 jit_state.set_aot_only(true)
             }
+            if aot_enabled && aot_strict_recording_enabled(handle) {
+                jit_state.set_record_strict_sites(true)
+            }
             if aot_enabled && !pin_ymm_hi_eff {
                 jit_state.set_aot_table(with_aot_table(handle) { mut tbl => tbl.share() })
             }
@@ -12959,16 +12987,13 @@ priv fn run_main_guest_body(
                         put_jit_engine(handle, move eng, move ft_cfg)
                         defer destroy_jit_engine(handle)
                         let run_res = execute_mapped_guest(handle, ext, teb_va, stack_base, entry_va)
-                        let jt_end = jit_obs.totals()
-                        if aot_enabled {
-                            record_aot_strict_bailouts(handle, jt_end.bailouts, entry_va)
-                        }
+                        let jt_end = record_runner_jit_telemetry(handle, jit_obs, aot_enabled)
                         if verbose || meta_trace_gpu(handle) {
                             let jt = jt_end
                             let jc = jit_obs.cache_stats()
                             let je = jit_obs.ext_stats()
                             let ah = jit_obs.aot_hits()
-                            emit_stderr_line("jit stats: jit_insns=${jt.jit_insns} interp_insns=${jt.interp_insns} blocks=${jt.blocks_entered} bailouts=${jt.bailouts} cached=${jc.entries} hits=${jc.hits} aot_hits=$ah misses=${jc.misses} links=${jc.links_patched} ext=${je.ext_blocks_compiled} ic_upd=${je.ic_updates} ic_miss=${je.ic_misses}")
+                            emit_stderr_line("jit stats: jit_insns=${jt.jit_insns} interp_insns=${jt.interp_insns} blocks=${jt.blocks_entered} bailouts=${jt.bailouts} cached=${jc.entries} hits=${jc.hits} aot_hits=$ah misses=${jc.misses} links=${jc.links_patched} ext=${je.ext_blocks_compiled} ic_upd=${je.ic_updates} ic_miss=${je.ic_misses} aot_insns=${jt.aot_insns} runtime_jit_insns=${jt.runtime_jit_insns()} aot_misses=${jt.aot_misses} host_call_steps=${jt.host_call_steps} interp_fb=${jt.interp_fallback_insns()}")
                         }
                         run_res
                     }
@@ -13440,6 +13465,7 @@ priv fn run_config_inner(
         log_verbose(true, "PORT_INTERP_LOOPS=1 recorded")
     }
     let fail_on_unimpl = cfg.fail_on_unimpl_op ?? (env.fail_on_unimpl_op ?? true)
+    let offline_aot_mode = cfg.prewarm_aot || cfg.emit_static_o.is_some()
     let aot_only = cfg.aot_only ?? (env.aot_only ?? false)
     let jit_enabled = cfg.jit ?? (env.jit ?? (!aot_only && x86_exec.jit_available()))
     let env_aot_bool: Option<bool> = match env.aot {
@@ -13449,7 +13475,19 @@ priv fn run_config_inner(
             .None => .None
         }
     }
+    if cfg.jit == .Some(false) && cfg.aot == .Some(true) && cfg.aot_only.is_none() && !offline_aot_mode {
+        aot_only = true
+        emit_stderr_line("warning: [aot] --no-jit with --aot executes via --aot-only (precompiled AOT + interpreter fallback, no runtime JIT)")
+    }
     let aot_enabled = cfg.aot ?? (env_aot_bool ?? (jit_enabled || aot_only || in_bundle))
+    if !jit_enabled && !aot_only && aot_enabled && !offline_aot_mode {
+        aot_enabled = false
+        if env_aot_bool == .Some(true) {
+            emit_stderr_line("warning: [aot] AOT requested with --no-jit and without --aot-only; skipping AOT load (pass --aot-only to run AOT without runtime JIT)")
+        } else {
+            log_verbose(verbose, "[aot] --no-jit without --aot-only: skipping AOT load (interpreter-only)")
+        }
+    }
     let aot_mode: u8 = if !aot_enabled {
         0u8
     } else if cfg.aot != .Some(false) && env.aot_mode == .Some(2u8) {
@@ -13457,8 +13495,8 @@ priv fn run_config_inner(
     } else {
         1u8
     }
-    let aot_disk_enabled = !env.child_process
-    let offline_aot_mode = cfg.prewarm_aot || cfg.emit_static_o.is_some()
+    let aot_disk_read_enabled = true
+    let aot_disk_write_enabled = !env.child_process
     let pin_ymm_hi_active = env.pin_ymm_hi && !aot_only
     if pin_ymm_hi_active && aot_enabled && !offline_aot_mode {
         emit_stderr_line("[aot] PORT_PIN_YMM_HI=1 enabled: bypassing AOT cache (disk/static .aot images are compiled without pin_ymm_hi)")
@@ -13983,9 +14021,20 @@ priv fn run_config_inner(
     }
     search_dirs.push(drive_c.clone())
 
-    let exe_idx = match (try mapper.load_exe(exe_name, exe_win_path, pe_bytes.view_of()) { dep =>
-        read_guest_dll_bytes(search_dirs.view_of(), dep)
-    }) {
+    let pe_is_dll = offline_aot_mode && match (try pe_image.Pe.parse(pe_bytes.view_of())) {
+        .Ok(pe) => (pe.headers.characteristics & pe_image.consts.IMAGE_FILE_DLL) != 0u16
+        .Err(_) => false
+    }
+    let exe_idx_res = if pe_is_dll {
+        try mapper.load_dll(exe_name, exe_win_path, pe_bytes.view_of()) { dep =>
+            read_guest_dll_bytes(search_dirs.view_of(), dep)
+        }
+    } else {
+        try mapper.load_exe(exe_name, exe_win_path, pe_bytes.view_of()) { dep =>
+            read_guest_dll_bytes(search_dirs.view_of(), dep)
+        }
+    }
+    let exe_idx = match exe_idx_res {
         .Ok(idx) => idx
         .Err(e) => {
             let _ = (try mapper.unload_all()).is_ok()
@@ -14023,7 +14072,7 @@ priv fn run_config_inner(
 
     if cfg.prewarm_aot {
         maybe_log_bundled_plugins(game_dir, exe_name, extras, verbose)
-        if !aot_disk_enabled {
+        if !aot_disk_write_enabled {
             let _ = (try mapper.unload_all()).is_ok()
             emit_stderr_line("[aot] skipped --prewarm-aot because PORT_CHILD_PROCESS=1")
             return RunOutput.with_code(EXIT_OK, "prewarm-aot skipped (child process)")
@@ -14192,6 +14241,12 @@ priv fn run_config_inner(
     meta.child_depth = eff_child_depth
     meta.runner_drive_c = (try std.sys.Fs.resolve(drive_c)).ok() ?? drive_c.clone()
     meta.runner_game_dir = (try std.sys.Fs.resolve(game_dir)).ok() ?? game_dir.clone()
+    if cfg.aot_dir is .Some(ad) {
+        let trimmed_ad = ad.trim()
+        if !trimmed_ad.is_empty() {
+            meta.runner_aot_dir = (try std.sys.Fs.resolve(trimmed_ad)).ok() ?? trimmed_ad
+        }
+    }
     meta.runner_has_fail_on_unimpl = cfg.fail_on_unimpl_op.is_some()
     meta.fast_thunks_enabled = resolve_fast_thunks_enabled(env.fast_thunks, verbose)
     meta.guest_pid = guest_pid
@@ -14333,13 +14388,14 @@ priv fn run_config_inner(
         .None => false
     }
     let session_active = false
-    if aot_enabled && aot_mode == 2u8 && aot_disk_enabled && !offline_aot_mode && !cfg.no_run {
+    if aot_enabled && aot_mode == 2u8 && aot_disk_write_enabled && !offline_aot_mode && !cfg.no_run {
         if eff_aot_dir is .Some(dir) {
             match (try x86_aot_cache.session_begin(dir)) {
                 .Ok(.Ok) => session_active = true
                 .Ok(.DisabledAfterStrikes { strikes }) => {
                     emit_stderr_line("warning: [aot] disabling disk AOT for this run after $strikes unclean prior runs")
-                    aot_disk_enabled = false
+                    aot_disk_read_enabled = false
+                    aot_disk_write_enabled = false
                 }
                 .Err(e) => {
                     log_verbose(verbose, "[aot] session_begin failed: ${e.message()}")
@@ -14349,7 +14405,8 @@ priv fn run_config_inner(
     }
     let aot_rt_init = new_aot_runtime(
         aot_enabled,
-        aot_disk_enabled,
+        aot_disk_read_enabled,
+        aot_disk_write_enabled,
         aot_only,
         aot_mode,
         strict_mode,
@@ -14475,6 +14532,8 @@ priv fn run_config_inner(
         aot_lse2: aot_flags.lse2_tso
         aot_opt: aot_flags.opt_region
         pin_ymm_hi: pin_ymm_hi_active
+        aot_cpu_feats: aot_flags.cpu_feats
+        host_cpu_feats: port_guest_mem.cpu_features()
     }
     with_meta(handle) { mut m => m.jit_lse2 = use_lse2 }
     with_aot_rt(handle) { mut rt => rt.load_policy = load_policy }

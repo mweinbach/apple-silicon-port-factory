@@ -873,7 +873,7 @@ priv fn pf_insert_plist_entry(plist_xml: str, entry: str) -> str fails { CmdErro
 priv fn cmd_bundle_app_vulkan(
     opts: GlobalOptions,
     a: BundleAppArgs,
-) -> CliOutput needs { std.sys.Fs, std.sys.Env, std.sys.Process, port_guest_mem.GuestMemSys } fails { CmdError } {
+) -> CliOutput needs { std.sys.Fs, std.sys.Env, std.sys.Process, std.tasks.Tasks, port_guest_mem.GuestMemSys } fails { CmdError } {
     let cmd_label = a.command_name
     if a.source.is_empty() || factory_doctor.contains_nul(a.source) {
         fail usage_error("$cmd_label: invalid source path")
@@ -1183,49 +1183,37 @@ priv fn cmd_bundle_app_vulkan(
         }
     }
 
-    // Optional offline AOT prewarm BEFORE installing `Resources/VulkanShaders` and signing.
-    let aot_files_count: u64 = 0u64
-    if a.prewarm_aot && !a.static_aot {
-        let aot_scratch = std.path.join(stage_dir, "aot")
-        try { std.sys.Fs.make_dir_all(aot_scratch)? } catch {
-            e => fail runtime_error("mkdir aot scratch: ${e.kind}")
-        }
-        let rargs: Vec<str> = [
-            "--manifest", manifest_dst.clone(),
-            "--game-dir", game_dst.clone(),
-            "--prewarm-aot",
-            "--aot-dir", aot_scratch.clone(),
-            "--aot-max-blocks", "${effective_bundle_aot_max_blocks(a.aot_max_blocks)}",
-        ]
-        let pw = run_tool_status(runner_dst, rargs.view_of())?
-        if output_exit_code(pw) == 0i32 {
-            if (try std.sys.Fs.list(aot_scratch)) is .Ok(ents) {
-                for e in ents {
-                    if e.name.ends_with(".aot") {
-                        let sp = std.path.join(aot_scratch, e.name)
-                        if (try std.sys.Fs.lstat(sp)) is .Ok(st) && st.kind == .File && st.len > 0u64 {
-                            copy_file_cow(sp, std.path.join(aot_dst, e.name), "copy ${e.name}")?
-                            aot_files_count += 1u64
-                        }
-                    }
-                }
-            }
-        }
-    }
+    // Optional offline AOT prewarm or static `.aot.o` -> signed `Frameworks/libaot_*.dylib`
+    // BEFORE installing `Resources/VulkanShaders`, signing `port-runner`, and pinning.
+    let sign_id = a.sign_identity.clone() ?? "-"
+    let aot_stage = stage_vulkan_bundle_aot(a, manifest, VulkanAotStagePaths {
+        cmd_label: cmd_label.clone(), src_canon: src_canon.clone(), src_is_dir, exe_rel: exe_rel.clone(),
+        out_norm: out_norm.clone(), manifest_dst: manifest_dst.clone(), game_dst: game_dst.clone(),
+        fw_dir: fw_dir.clone(), aot_dst: aot_dst.clone(), stage_dir: stage_dir.clone(),
+        runner_dst: runner_dst.clone(), sign_id: sign_id.clone(), plist_xml: move plist_xml,
+        plist_path: plist_path.clone(),
+    })?
+    let aot_files_count = aot_stage.aot_files
+    let static_dylib_count = aot_stage.static_dylibs
+    plist_xml = move aot_stage.plist_xml
 
     // Sign nested Mach-O binaries FIRST so `PortVulkanPackage` binds their final bytes.
-    let sign_id = a.sign_identity.clone() ?? "-"
-    let ent_path = std.path.join(stage_dir, "runner.entitlements")
-    let ent_xml = try {
-        factory_bundle.render_entitlements_plist(factory_bundle.EntitlementsConfig { allow_jit: true })?
-    } catch {
-        e => fail map_bundle(e)
-    }
-    try { std.sys.write_text(ent_path, ent_xml)? } catch {
-        e => fail runtime_error("write entitlements: ${e.kind}")
+    let ent_opt: Option<str> = if !a.static_aot {
+        let ep = std.path.join(stage_dir, "runner.entitlements")
+        let ent_xml = try {
+            factory_bundle.render_entitlements_plist(factory_bundle.EntitlementsConfig { allow_jit: true })?
+        } catch {
+            e => fail map_bundle(e)
+        }
+        try { std.sys.write_text(ep, ent_xml)? } catch {
+            e => fail runtime_error("write entitlements: ${e.kind}")
+        }
+        .Some(move ep)
+    } else {
+        .None
     }
     pf_codesign_target(driver_dst, sign_id, .None, false, "codesign libMoltenVK.dylib")?
-    pf_codesign_target(runner_dst, sign_id, .Some(ent_path), true, "codesign port-runner")?
+    pf_codesign_target(runner_dst, sign_id, ent_opt, true, "codesign port-runner")?
 
     // Atomically move `payload/` -> `Contents/Resources/VulkanShaders`, compute
     // `PortVulkanPackage`, and write it into `Info.plist`.
@@ -1303,6 +1291,9 @@ priv fn cmd_bundle_app_vulkan(
         d.str("package_id", pkg.id)
         d.str("inventory_id", pkg.store.id)
         d.u64("aot_files", aot_files_count)
+        d.bool("static_aot", a.static_aot)
+        d.u64("static_aot_dylibs", static_dylib_count)
+        d.bool("allow_jit_entitlement", !a.static_aot)
         d.bool("cow_cloned", used_cow)
         d.bool("signed", true)
         d.str("sign_identity", sign_id)
@@ -1315,7 +1306,7 @@ priv fn cmd_bundle_app_vulkan(
     b.push_line("  Display name   : $display_name ($bundle_id)")
     b.push_line("  Executable     : Contents/MacOS/$exec_ident -> MacOS/port-runner -> Game/$exe_rel")
     b.push_line("  Vulkan package : $desc")
-    b.push_line("  AOT files      : $aot_files_count")
+    b.push_line(if a.static_aot { "  AOT mode       : static ($static_dylib_count libaot_*.dylib, zero allow-jit)" } else { "  AOT files      : $aot_files_count" })
     b.push_line("  Signed         : $sign_id")
     b.push_line("  Verified       : bundle=${if verified { "PASS" } else { "skipped" }} codesign=${if codesign_verified { "PASS" } else { "skipped" }}")
     CliOutput.ok_text(b.finish())

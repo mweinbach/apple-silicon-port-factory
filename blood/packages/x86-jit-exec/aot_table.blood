@@ -79,6 +79,17 @@ priv struct AotStagedClean {
     meta: u64
 }
 
+/// Optional per-module read-only `.rdata` RVA span (`[ro_base, ro_end)`) used
+/// by `trace_matched_block_pc` during cold hardware-fault PC recovery so TSO
+/// elision and `ro_bytes` folding match the compiled AOT image.
+@derive(Copy, Eq)
+priv struct AotModRoRange {
+    mod_base: u64
+    mod_size: u64
+    ro_base: u64
+    ro_end: u64
+}
+
 /// Immutable, pure-Blood (no `GuestMemSys`) range + 2-hash Bloom filter shared
 /// across all `JitExecState` threads via `std.sync.Shared<AotFilter>` so
 /// `FastBlockCache.run_burst_with`'s pure predicate stops immediately when guest
@@ -271,6 +282,7 @@ priv struct AotTableInner {
     fast_thunk_vas: Vec<u64>
     live_count: u64
     mod_va_gens: Map<u64, u64>
+    mod_ro_ranges: Vec<AotModRoRange>
     gen: u64
     active_tab: ProbeTabBuf
     retired: Vec<(u64, u64)>

@@ -1592,7 +1592,7 @@ test "static AOT v7 descriptor validates version, codegen_hash, module_name, pac
     }
 }
 
-test "PORT_CHILD_PROCESS=1 disables disk AOT reads and skips prewarm writes" {
+test "PORT_CHILD_PROCESS=1 keeps read-only disk AOT and skips prewarm writes" {
     provide {
         std.sys.SystemFs,
         std.sys.SystemEnv,
@@ -1642,13 +1642,16 @@ test "PORT_CHILD_PROCESS=1 disables disk AOT reads and skips prewarm writes" {
         let pre = run_args(["--pe", pe_path.clone(), "--prewarm-aot", "--aot-dir", aot_dir.clone()], RunnerEnv {})
         assert pre.exit_code == 0u8
 
+        let before_cnt = std.sys.Fs.list(aot_dir)?.len()
         let child_run = run_args(
             ["--pe", pe_path, "--drive-c", drive_c, "--aot-only", "-v"],
-            RunnerEnv { aot_dir: .Some(aot_dir), child_process: true },
+            RunnerEnv { aot_dir: .Some(aot_dir.clone()), aot_mode: .Some(2u8), child_process: true },
         )
         assert child_run.exit_code == 7u8
-        assert child_run.stderr.contains("disk=0")
-        assert child_run.stderr.contains("aot_hits=0")
+        assert child_run.stderr.contains("disk=1")
+        assert child_run.stderr.contains("aot_hits=1")
+        assert std.sys.Fs.list(aot_dir)?.len() == before_cnt
+        assert !child_run.stderr.contains("aot_hits=0")
     }
 }
 
@@ -2161,7 +2164,7 @@ priv fn make_test_runner_handle(
         .Some(win32_registry.RegistryState.new()),
         .Some(move com_state),
         new_ext_states(.None),
-        new_aot_runtime(false, false, false, 0u8, 0u8, false, false, AotLoadPolicy {}, false, Set.new(), .None, .None, .None),
+        new_aot_runtime(false, false, false, false, 0u8, 0u8, false, false, AotLoadPolicy {}, false, Set.new(), .None, .None, .None),
         .Some(move mapper),
         move meta,
         cpu_count,

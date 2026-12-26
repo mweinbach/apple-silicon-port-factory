@@ -943,10 +943,38 @@ priv fn runner_sys_helper_cb(cpu_ptr: u64, op_id: u64, arg0: u64, _arg1: u64) ->
             let sub = (port_guest_mem.GuestMemSys.rd_u64(cpu_ptr + x86_cpu.OFF_GPR + x86_cpu.GPR_RCX * 8u64) & 0xFFFF_FFFFu64).to_u32()
             let indep = leaf == 0u32 || leaf == 7u32 || leaf == 0xDu32
                 || (leaf >= 0x8000_0000u32 && leaf <= 0x8000_0007u32)
-            if !indep { return 0u64 }
+            let cores: u32 = 1u32
+            if !indep {
+                let teb_va = port_guest_mem.GuestMemSys.rd_u64(cpu_ptr + x86_cpu.OFF_TEB)
+                if teb_va == 0u64 {
+                    teb_va = win32_rt_base.tls_get_teb()
+                }
+                let .Ok(peb_slot) = try port_bytes.checked_add_u64(teb_va, win32_abi_core.TEB_PEB) else {
+                    return 0u64
+                }
+                if teb_va <= 0xFFFFu64 || teb_va >= 0xFFFF_0000_0000_0000u64 {
+                    return 0u64
+                }
+                let peb_va: u64 = 0u64
+                if port_guest_mem.GuestMemSys.probe_ld64(peb_slot, mut peb_va) != 0i32
+                    || peb_va <= 0xFFFFu64
+                    || peb_va >= 0xFFFF_0000_0000_0000u64
+                {
+                    return 0u64
+                }
+                let .Ok(ncpu_slot) = try port_bytes.checked_add_u64(peb_va, win32_abi_core.PEB_NUMBER_OF_PROCESSORS) else {
+                    return 0u64
+                }
+                let raw_cores: u64 = 0u64
+                if port_guest_mem.GuestMemSys.probe_ld32(ncpu_slot, mut raw_cores) != 0i32 || raw_cores == 0u64 {
+                    return 0u64
+                }
+                cores = raw_cores.to_u32()
+            }
             let feats = runner_cpuid_features()
-            let topo = x86_cpu.CpuTopology.with_cores(1u32)
-            let r = x86_cpu.cpuid_leaf(leaf, sub, feats, topo, 0u32)
+            let topo = x86_cpu.CpuTopology.with_cores(cores)
+            let apic_id: u32 = 0u32
+            let r = x86_cpu.cpuid_leaf(leaf, sub, feats, topo, apic_id)
             port_guest_mem.GuestMemSys.wr_u64(cpu_ptr + x86_cpu.OFF_GPR + x86_cpu.GPR_RAX * 8u64, r.eax.to_u64())
             port_guest_mem.GuestMemSys.wr_u64(cpu_ptr + x86_cpu.OFF_GPR + x86_cpu.GPR_RBX * 8u64, r.ebx.to_u64())
             port_guest_mem.GuestMemSys.wr_u64(cpu_ptr + x86_cpu.OFF_GPR + x86_cpu.GPR_RCX * 8u64, r.ecx.to_u64())

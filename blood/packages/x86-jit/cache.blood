@@ -1210,10 +1210,24 @@ priv fn trace_baseline_block_pc_with_words(
     stub_opts: StubCompileOptions,
     pc_word_off: u64,
 ) -> Option<RegionPcTrace> {
+    trace_baseline_block_pc_with_words_ro(insns, opts, exit_live_flags, stub_opts, pc_word_off, [])
+}
+
+/// Like `trace_baseline_block_pc_with_words`, additionally applying immutable
+/// RIP-relative `ro_bytes` folding (matching `compile_block_outcome_impl_ro`).
+priv fn trace_baseline_block_pc_with_words_ro(
+    insns: [x86_ir.DecodedInsn],
+    opts: JitOptions,
+    exit_live_flags: u8,
+    stub_opts: StubCompileOptions,
+    pc_word_off: u64,
+    ro_bytes: [u8],
+) -> Option<RegionPcTrace> {
     if opts.max_insns == 0u32 || opts.max_words == 0u64 || insns.is_empty() {
         return .None
     }
     let eff_stub = if opts.use_stubs { stub_opts } else { StubCompileOptions.default() }
+    let ro_folds = collect_ro_folds_insns(insns, opts, ro_bytes)
     let exit_mask = exit_live_flags & F_ALL
     let slice_len = insns.len()
     let log = pc_trace_log_enabled()
@@ -1234,6 +1248,9 @@ priv fn trace_baseline_block_pc_with_words(
         )
         let em = emitter_new(entry_rip, opts)
         em.stub_opts = eff_stub
+        if !ro_folds.is_empty() {
+            em.ro_folds = ro_folds.clone()
+        }
         if opts.pin_regs {
             emit_pinned_prologue_with_zmm(mut em, uses_xmm, !opts.budget_light || has_backedge, hoist_zmm)
         } else {
