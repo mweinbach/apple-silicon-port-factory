@@ -1,0 +1,334 @@
+// SPDX-License-Identifier: LGPL-2.1-or-later
+// Ported from crates/win32-rt/src/misc/setupapi/{cfgmgr,devices}.rs.
+// Adapted from Wine 12.0-rc2 dlls/{cfgmgr32,setupapi}/ and include/.
+// Copyright (C) 2000 Andreas Mohr, 2005 Mike McCormack, 2010 Maarten
+// Lankhorst for CodeWeavers, 2023 Mohamad Al-Jaf, and 2025 Vibhav Pant.
+// Internal cross-shard dispatch bridge for `win32_setupapi_b` (slot `0x10`),
+// letting `port-runner` forward `SetupDi*` / `CM_*` calls whose `HDEVINFO` or
+// `DEVINST` belongs to `win32-setupapi-b` rather than direct `win32-setupapi`.
+namespace win32_setupapi_b
+
+/// Base VA for private internal `win32_setupapi_b` bridge tokens (disjoint from
+/// exported tokens `0..396` and `PROP_PAGE_CB_VA = DISPATCH_BASE + 0x10000`).
+pub const INTERNAL_W25_BASE: u64 = 0xFFFF_4000_1002_0000u64
+/// Number of private internal bridge tokens (`0..25`).
+pub const INTERNAL_W25_COUNT: u64 = 25u64
+
+priv fn is_internal_w25_va(va: u64) -> bool {
+    if va < INTERNAL_W25_BASE { return false }
+    let off = va - INTERNAL_W25_BASE
+    (off % DISPATCH_STRIDE) == 0u64 && (off / DISPATCH_STRIDE) < INTERNAL_W25_COUNT
+}
+
+priv fn w25_destroy_device_info_list(mut st: SetupApiBState, set_h: u64) -> i32 needs {
+    port_guest_mem.GuestMemSys,
+} {
+    if st.dev_sets.remove(set_h).is_none() {
+        return cm_setup_error(ERROR_INVALID_HANDLE)
+    }
+    let doomed: Vec<u32> = []
+    let ks = st.local_nodes.keys_view()
+    for i in 0u64..ks.len() {
+        let inst = ks[i]
+        if st.local_nodes.get_view(inst) is .Some(n) && n.owner == set_h {
+            doomed.push(inst)
+        }
+    }
+    for i in 0u64..doomed.len() {
+        let _ = st.local_nodes.remove(doomed[i])
+    }
+    set_err(ERROR_SUCCESS)
+    1i32
+}
+
+priv fn w25_enum_device_info(
+    st: SetupApiBState,
+    set_h: u64,
+    index: u32,
+    data_va: u64,
+) -> i32 needs { port_guest_mem.GuestMemSys, SetupApiBHost } {
+    if !accessible(data_va, DEV_DATA_SIZE.to_u64(), true)
+        || (guest_rd_u32(data_va) ?? 0u32) != DEV_DATA_SIZE
+    {
+        return cm_setup_error(ERROR_INVALID_USER_BUFFER)
+    }
+    let .Some(list) = st.dev_sets.get_view(set_h) else {
+        return cm_setup_error(ERROR_INVALID_HANDLE)
+    }
+    let seen: u32 = 0u32
+    for i in 0u64..list.devices.len() {
+        let rec = list.devices[i]
+        if dev_is_guest_removed(st, rec.entry) { continue }
+        if seen == index {
+            let _ = guest_wr_guid(data_va + 4u64, dev_class_guid(st, rec.entry))
+            let _ = guest_wr_u32(data_va + 20u64, dev_inst(rec.entry))
+            let _ = guest_wr_u64(data_va + 24u64, rec.device_cookie)
+            set_err(ERROR_SUCCESS)
+            return 1i32
+        }
+        seen += 1u32
+    }
+    cm_setup_error(ERROR_NO_MORE_ITEMS)
+}
+
+priv fn w25_get_device_instance_id(
+    st: SetupApiBState,
+    set_h: u64,
+    data_va: u64,
+    out_va: u64,
+    cap: u32,
+    req_va: u64,
+    wide: bool,
+) -> i32 needs { port_guest_mem.GuestMemSys, SetupApiBHost } {
+    let e = match dev_lookup_entry(st, set_h, data_va, false) {
+        .Ok(v) => move v
+        .Err(er) => return cm_setup_error(er)
+    }
+    dev_finish(dev_write_text(ascii_upper_str(dev_instance_id(st, e)), out_va, cap, req_va, wide))
+}
+
+priv fn w25_write_prop_setup(
+    ty_va: u64,
+    out_va: u64,
+    cap: u32,
+    req_va: u64,
+    val: Option<PropVal>,
+) -> i32 needs { port_guest_mem.GuestMemSys, SetupApiBHost } {
+    if (ty_va != 0u64 && !accessible(ty_va, 4u64, true))
+        || (req_va != 0u64 && !accessible(req_va, 4u64, true))
+        || (out_va == 0u64 && cap != 0u32)
+        || (out_va != 0u64 && cap != 0u32 && !accessible(out_va, cap.to_u64(), true))
+    {
+        return cm_setup_error(ERROR_INVALID_USER_BUFFER)
+    }
+    let .Some(pv) = val else { return cm_setup_error(ERROR_INVALID_DATA) }
+    if ty_va != 0u64 { let _ = guest_wr_u32(ty_va, pv.ty) }
+    let need = pv.data.len().to_u32()
+    if req_va != 0u64 { let _ = guest_wr_u32(req_va, need) }
+    if cap < need { return cm_setup_error(ERROR_INSUFFICIENT_BUFFER) }
+    if out_va != 0u64 && !pv.data.is_empty() {
+        let _ = guest_write_exact(out_va, pv.data.view_of())
+    }
+    set_err(ERROR_SUCCESS)
+    1i32
+}
+
+priv fn w25_get_device_reg_prop(
+    st: SetupApiBState,
+    set_h: u64,
+    data_va: u64,
+    prop: u32,
+    ty_va: u64,
+    out_va: u64,
+    cap: u32,
+    req_va: u64,
+    ansi: bool,
+) -> i32 needs { port_guest_mem.GuestMemSys, SetupApiBHost } {
+    let e = match dev_lookup_entry(st, set_h, data_va, false) {
+        .Ok(v) => move v
+        .Err(er) => return cm_setup_error(er)
+    }
+    w25_write_prop_setup(ty_va, out_va, cap, req_va, cm_registry_value(st, e, prop, ansi))
+}
+
+priv fn w25_get_device_prop_w(
+    st: SetupApiBState,
+    set_h: u64,
+    data_va: u64,
+    key_va: u64,
+    ty_va: u64,
+    out_va: u64,
+    cap: u32,
+    req_va: u64,
+    flags: u32,
+) -> i32 needs { port_guest_mem.GuestMemSys, SetupApiBHost } {
+    if flags != 0u32 { return cm_setup_error(ERROR_INVALID_FLAGS) }
+    let e = match dev_lookup_entry(st, set_h, data_va, false) {
+        .Ok(v) => move v
+        .Err(er) => return cm_setup_error(er)
+    }
+    let .Some(k) = guest_rd_devpropkey(key_va) else { return cm_setup_error(ERROR_INVALID_PARAMETER) }
+    let val = cm_get_prop_value(st, e, k, false)
+    if val.is_none() { return cm_setup_error(ERROR_NOT_FOUND) }
+    w25_write_prop_setup(ty_va, out_va, cap, req_va, val)
+}
+
+priv fn w25_open_dev_reg_key(
+    st: SetupApiBState,
+    set_h: u64,
+    data_va: u64,
+    scope: u32,
+    profile: u32,
+    key_type: u32,
+    sam: u32,
+) -> u64 needs { port_guest_mem.GuestMemSys, SetupApiBHost } {
+    let e = match dev_lookup_entry(st, set_h, data_va, false) {
+        .Ok(v) => move v
+        .Err(er) => return reg_setup_key_ret(.Err(er))
+    }
+    let sf = if scope == 1u32 {
+        0u32 // DICS_FLAG_GLOBAL
+    } else if scope == 2u32 {
+        CM_REGISTRY_CONFIG
+    } else {
+        return reg_setup_key_ret(.Err(ERROR_INVALID_PARAMETER))
+    }
+    let kf = if key_type == DIREG_DEV {
+        0u32
+    } else if key_type == DIREG_DRV {
+        CM_REGISTRY_SOFTWARE
+    } else {
+        return reg_setup_key_ret(.Err(ERROR_INVALID_PARAMETER))
+    }
+    match reg_open_node(st, e, sam, profile, REG_DISP_OPEN_EXISTING, sf | kf) {
+        .Ok(hk) => reg_setup_key_ret(.Ok(hk))
+        .Err(cr) => reg_setup_key_ret(.Err(reg_setup_status(cr)))
+    }
+}
+
+priv fn w25_enum_device_interfaces(
+    st: SetupApiBState,
+    set_h: u64,
+    data_va: u64,
+    guid_va: u64,
+    index: u32,
+    out_va: u64,
+) -> i32 needs { port_guest_mem.GuestMemSys, SetupApiBHost } {
+    let .Some(want_guid) = guest_rd_guid(guid_va) else { return cm_setup_error(ERROR_INVALID_PARAMETER) }
+    if !accessible(out_va, DEV_DATA_SIZE.to_u64(), true)
+        || (guest_rd_u32(out_va) ?? 0u32) != DEV_DATA_SIZE
+    {
+        return cm_setup_error(ERROR_INVALID_USER_BUFFER)
+    }
+    let .Some(list) = st.dev_sets.get_view(set_h) else { return cm_setup_error(ERROR_INVALID_HANDLE) }
+    let filter_idx: Option<u64> = if data_va != 0u64 {
+        match dev_set_index(st, list, data_va, false) {
+            .Ok(i) => .Some(i)
+            .Err(er) => return cm_setup_error(er)
+        }
+    } else {
+        .None
+    }
+    let defs = InterfaceDefaults { hid: .None, display: .None }
+    let seen: u32 = 0u32
+    for i in 0u64..list.devices.len() {
+        if filter_idx is .Some(fi) && fi != i { continue }
+        let rec = list.devices[i]
+        for j in 0u64..rec.interfaces.len() {
+            let it = rec.interfaces[j]
+            if dev_iface_guid(st, it.entry) != .Some(want_guid) { continue }
+            if seen == index {
+                let _ = guest_wr_guid(out_va + 4u64, want_guid)
+                let _ = guest_wr_u32(out_va + 20u64, dev_iface_flags(st, defs, it.entry))
+                let _ = guest_wr_u64(out_va + 24u64, it.cookie)
+                set_err(ERROR_SUCCESS)
+                return 1i32
+            }
+            seen += 1u32
+        }
+    }
+    cm_setup_error(ERROR_NO_MORE_ITEMS)
+}
+
+priv fn w25_get_device_interface_detail(
+    st: SetupApiBState,
+    set_h: u64,
+    ifd_va: u64,
+    out_va: u64,
+    cap: u32,
+    req_va: u64,
+    dev_va: u64,
+    wide: bool,
+) -> i32 needs { port_guest_mem.GuestMemSys, SetupApiBHost } {
+    let e = match dev_lookup_entry(st, set_h, ifd_va, true) {
+        .Ok(v) => move v
+        .Err(er) => return cm_setup_error(er)
+    }
+    if req_va != 0u64 && !accessible(req_va, 4u64, true) {
+        return cm_setup_error(ERROR_INVALID_USER_BUFFER)
+    }
+    if out_va != 0u64 {
+        if cap < 8u32 || !accessible(out_va, cap.to_u64(), true)
+            || (guest_rd_u32(out_va) ?? 0u32) != 8u32
+        {
+            return cm_setup_error(ERROR_INVALID_USER_BUFFER)
+        }
+    } else if cap != 0u32 {
+        return cm_setup_error(ERROR_INVALID_USER_BUFFER)
+    }
+    let path = dev_iface_path(e) ?? ""
+    let (raw, _) = encode_text_noz(path, wide)
+    if wide { push_u16_le(mut raw, 0u16) } else { raw.push(0u8) }
+    let need = (4u64 + raw.len()).to_u32()
+    if req_va != 0u64 { let _ = guest_wr_u32(req_va, need) }
+    if dev_va != 0u64 {
+        if !accessible(dev_va, DEV_DATA_SIZE.to_u64(), true)
+            || (guest_rd_u32(dev_va) ?? 0u32) != DEV_DATA_SIZE
+        {
+            return cm_setup_error(ERROR_INVALID_USER_BUFFER)
+        }
+        if st.dev_sets.get_view(set_h) is .Some(list) {
+            if dev_set_index(st, list, ifd_va, true) is .Ok(ri) {
+                let rec = list.devices[ri]
+                let _ = guest_wr_guid(dev_va + 4u64, dev_class_guid(st, rec.entry))
+                let _ = guest_wr_u32(dev_va + 20u64, dev_inst(rec.entry))
+                let _ = guest_wr_u64(dev_va + 24u64, rec.device_cookie)
+            }
+        }
+    }
+    if out_va == 0u64 || cap < need { return cm_setup_error(ERROR_INSUFFICIENT_BUFFER) }
+    let _ = guest_write_exact(out_va + 4u64, raw.view_of())
+    set_err(ERROR_SUCCESS)
+    1i32
+}
+
+priv fn w25_cm_get_parent(st: SetupApiBState, out_va: u64, node: u32, flags: u32) -> u32 needs {
+    port_guest_mem.GuestMemSys,
+    SetupApiBHost,
+} {
+    if !accessible(out_va, 4u64, true) { return CR_INVALID_POINTER }
+    if flags != 0u32 { return CR_INVALID_FLAG }
+    if node == ROOT_DEVINST { return CR_NO_SUCH_DEVNODE }
+    if st.local_nodes.contains(node) || node == DISPLAY_DEVINST {
+        let _ = guest_wr_u32(out_va, ROOT_DEVINST)
+        return CR_SUCCESS
+    }
+    CR_NO_SUCH_DEVNODE
+}
+
+priv fn dispatch_internal_w25(
+    mut st: SetupApiBState,
+    va: u64,
+    a: Win64Args,
+) -> Option<u64> needs { port_guest_mem.GuestMemSys, SetupApiBHost } {
+    if !is_internal_w25_va(va) { return .None }
+    let slot = (va - INTERNAL_W25_BASE) / DISPATCH_STRIDE
+    match slot {
+        0u64 => .Some(bool_rax(w25_destroy_device_info_list(mut st, a.rcx)))
+        1u64 => .Some(bool_rax(w25_enum_device_info(st, a.rcx, low_u32(a.rdx), a.r8)))
+        2u64 => .Some(bool_rax(w25_get_device_instance_id(st, a.rcx, a.rdx, a.r8, low_u32(a.r9), win64_arg(a, 4u64), false)))
+        3u64 => .Some(bool_rax(w25_get_device_instance_id(st, a.rcx, a.rdx, a.r8, low_u32(a.r9), win64_arg(a, 4u64), true)))
+        4u64 => .Some(bool_rax(w25_get_device_reg_prop(st, a.rcx, a.rdx, low_u32(a.r8), a.r9, win64_arg(a, 4u64), low_u32(win64_arg(a, 5u64)), win64_arg(a, 6u64), true)))
+        5u64 => .Some(bool_rax(w25_get_device_reg_prop(st, a.rcx, a.rdx, low_u32(a.r8), a.r9, win64_arg(a, 4u64), low_u32(win64_arg(a, 5u64)), win64_arg(a, 6u64), false)))
+        6u64 => .Some(bool_rax(w25_get_device_prop_w(st, a.rcx, a.rdx, a.r8, a.r9, win64_arg(a, 4u64), low_u32(win64_arg(a, 5u64)), win64_arg(a, 6u64), low_u32(win64_arg(a, 7u64)))))
+        7u64 => .Some(w25_open_dev_reg_key(st, a.rcx, a.rdx, low_u32(a.r8), low_u32(a.r9), low_u32(win64_arg(a, 4u64)), low_u32(win64_arg(a, 5u64))))
+        8u64 => .Some(bool_rax(w25_enum_device_interfaces(st, a.rcx, a.rdx, a.r8, low_u32(a.r9), win64_arg(a, 4u64))))
+        9u64 => .Some(bool_rax(w25_get_device_interface_detail(st, a.rcx, a.rdx, a.r8, low_u32(a.r9), win64_arg(a, 4u64), win64_arg(a, 5u64), false)))
+        10u64 => .Some(bool_rax(w25_get_device_interface_detail(st, a.rcx, a.rdx, a.r8, low_u32(a.r9), win64_arg(a, 4u64), win64_arg(a, 5u64), true)))
+        11u64 => .Some(op_cm_locate_devnode(st, a.rcx, a.rdx, low_u32(a.r8), false).to_u64())
+        12u64 => .Some(op_cm_locate_devnode(st, a.rcx, a.rdx, low_u32(a.r8), true).to_u64())
+        13u64 => .Some(op_cm_get_device_id_size(st, a.rcx, low_u32(a.rdx), low_u32(a.r8)).to_u64())
+        14u64 => .Some(op_cm_get_device_id(st, low_u32(a.rcx), a.rdx, low_u32(a.r8), low_u32(a.r9), false).to_u64())
+        15u64 => .Some(op_cm_get_device_id(st, low_u32(a.rcx), a.rdx, low_u32(a.r8), low_u32(a.r9), true).to_u64())
+        16u64 => .Some(op_cm_get_devnode_property(st, low_u32(a.rcx), a.rdx, a.r8, a.r9, win64_arg(a, 4u64), low_u32(win64_arg(a, 5u64))).to_u64())
+        17u64 => .Some(bool_rax(op_setup_di_class_name_from_guid_ex(a.rcx, a.rdx, low_u32(a.r8), a.r9, 0u64, 0u64, false)))
+        18u64 => .Some(bool_rax(op_setup_di_class_name_from_guid_ex(a.rcx, a.rdx, low_u32(a.r8), a.r9, 0u64, 0u64, true)))
+        19u64 => .Some(w25_cm_get_parent(st, a.rcx, low_u32(a.rdx), low_u32(a.r8)).to_u64())
+        20u64 => .Some(op_cm_list_size(st, a.rcx, a.r8, low_u32(a.r9), true, a.rdx, false).to_u64())
+        21u64 => .Some(op_cm_list_size(st, a.rcx, a.r8, low_u32(a.r9), true, a.rdx, true).to_u64())
+        22u64 => .Some(op_cm_list_data(st, a.rdx, a.r8, low_u32(a.r9), low_u32(win64_arg(a, 4u64)), true, a.rcx, false).to_u64())
+        23u64 => .Some(op_cm_list_data(st, a.rdx, a.r8, low_u32(a.r9), low_u32(win64_arg(a, 4u64)), true, a.rcx, true).to_u64())
+        24u64 => .Some(op_dev_async_step(mut st, a.rcx, a.rdx))
+        _ => .None
+    }
+}

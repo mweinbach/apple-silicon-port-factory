@@ -141,6 +141,7 @@ priv fn wd_lookup_devinfo(
 // ---------------------------------------------------------------------------
 
 priv fn wd_setup_query_driver_scope(
+    sh: std.sync.Shared<port_wave_abi.ShardPkgTable>,
     set: u64,
     has_data: bool,
     data_bytes: [u8; 32],
@@ -178,15 +179,35 @@ priv fn wd_setup_query_driver_scope(
     if grc != port_wave_abi.WAVE_HOST_OK {
         fail win32_setupapi_core.HostErr.of(WB_ERR_NOT_SUPPORTED)
     }
+    let flags: u32 = 0u32
+    let flags_ex: u32 = 0u32
+    let parent: u64 = 0u64
+    let file_queue: u64 = 0u64
+    let driver_path = ""
     if grep.r0 == 0u64 {
-        fail win32_setupapi_core.HostErr.of(wb_err_or(grep.win32_err, WB_ERR_INVALID_HANDLE))
+        let err = wb_err_or(grep.win32_err, WB_ERR_INVALID_HANDLE)
+        let is_direct = false
+        if err == WB_ERR_INVALID_HANDLE {
+            if has_data {
+                let ca: [u64; 5] = [set, data_arg, id_va, 260u64, 0u64]
+                let (crc, crep) = wd_peer_call_rep(SLOT_HEX_SETUPAPI_CORE, "setupapi.dll", "SetupDiGetDeviceInstanceIdW", ca, true)
+                is_direct = crc == port_wave_abi.WAVE_HOST_OK && crep.r0 != 0u64
+            } else {
+                let ca: [u64; 2] = [set, guid_va]
+                let (crc, crep) = wd_peer_call_rep(SLOT_HEX_SETUPAPI_CORE, "setupapi.dll", "SetupDiGetDeviceInfoListClass", ca, true)
+                is_direct = crc == port_wave_abi.WAVE_HOST_OK && crep.r0 != 0u64
+            }
+        }
+        if !is_direct {
+            fail win32_setupapi_core.HostErr.of(err)
+        }
+    } else {
+        flags = port_guest_mem.GuestMemSys.rd_u32(params_va + 4u64)
+        flags_ex = port_guest_mem.GuestMemSys.rd_u32(params_va + 8u64)
+        parent = port_guest_mem.GuestMemSys.rd_u64(params_va + 16u64)
+        file_queue = port_guest_mem.GuestMemSys.rd_u64(params_va + 40u64)
+        driver_path = wb_read_wstr(params_va + 60u64, 260u64) ?? ""
     }
-
-    let flags = port_guest_mem.GuestMemSys.rd_u32(params_va + 4u64)
-    let flags_ex = port_guest_mem.GuestMemSys.rd_u32(params_va + 8u64)
-    let parent = port_guest_mem.GuestMemSys.rd_u64(params_va + 16u64)
-    let file_queue = port_guest_mem.GuestMemSys.rd_u64(params_va + 40u64)
-    let driver_path = wb_read_wstr(params_va + 60u64, 260u64) ?? ""
 
     let class_guid: [u8; 16] = [0u8; 16]
     let has_class = false
@@ -217,7 +238,11 @@ priv fn wd_setup_query_driver_scope(
             port_guest_mem.GuestMemSys.zero(id_va, 520u64)
             let ia: [u64; 4] = [devinst.to_u64(), id_va, 260u64, 0u64]
             let (irc, irep) = wd_peer_call_rep(SLOT_HEX_SETUPAPI_CORE, "setupapi.dll", "CM_Get_Device_IDW", ia, true)
-            if irc == port_wave_abi.WAVE_HOST_OK && wb_lo32(irep.r0) == WD_CR_SUCCESS {
+            let got_id = irc == port_wave_abi.WAVE_HOST_OK && wb_lo32(irep.r0) == WD_CR_SUCCESS
+            if !got_id {
+                got_id = wd_w25_cm_get_device_id_b(sh, devinst, id_va, 260u32)
+            }
+            if got_id {
                 let id_s = wb_read_wstr(id_va, 260u64) ?? ""
                 is_guest_device = id_s.len() > 5u64 && std.text.eq_ignore_ascii_case(id_s[0u64..5u64], "ROOT\\")
             }

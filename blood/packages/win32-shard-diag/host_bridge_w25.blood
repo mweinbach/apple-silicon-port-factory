@@ -4,7 +4,8 @@
 /// Reserved `0x1701..0x1703` shared-handle `kind` IDs for `wdiag`
 /// (`0x2512_0000..=0x2512_00FF` ONLY):
 /// - `WD_W25_KIND_FR_VIEW` (`0x2512_0001`): key `base`, value `len`, flags `writable`.
-/// - `WD_W25_KIND_MINI_IMAGELIST` (`0x2512_0002`): key `0`, value `HIMAGELIST`.
+/// - `0x2512_0002`: retired (previously `WD_W25_KIND_MINI_IMAGELIST`; custom mini icons
+///   now register directly in `win32-setupapi-b` starting at index `19`).
 /// - `WD_W25_KIND_INF_SRC` (`0x2512_0003`): key `hinf`, value `id`, flags `style`,
 ///   extra `u32 len + filename + raw INF bytes`.
 /// - `WD_W25_KIND_INF_DIR` (`0x2512_0004`): key `wd_mix_scope_key(hinf, id)`,
@@ -12,18 +13,22 @@
 /// - `WD_W25_KIND_SETUP_ASYNC_CB` (`0x2512_0005`): key `kind`, value `cb_va`.
 /// - `WD_W25_KIND_PLA_THUNK` (`0x2512_0006`): key `1`, value `PAGE_EXECUTE_READ` thunk VA.
 /// - `WD_W25_KIND_PLA_COLLECTOR` (`0x2512_0007`): key `tok`, value `dup_stop`, flags `h_thread`.
+/// - `WD_W25_KIND_CLASS_SEEDED` (`0x2512_0008`): key `1`, sentinel for lazy `Display`/`HIDClass` seeding.
+/// - `WD_W25_KIND_IH_FILE_PATH` (`0x2512_0009`): key `handle`, extra UTF-8 Windows path opened by `imagehlp`.
+/// - `WD_W25_KIND_FR_OWNED` (`0x2512_000A`): key `wd_fr_path_key(lower_path)`, value `file_index`, extra lower UTF-8 path.
 namespace win32_shard_diag
 
 priv const WD_W25_KIND_FR_VIEW: u64 = 0x2512_0001u64
-priv const WD_W25_KIND_MINI_IMAGELIST: u64 = 0x2512_0002u64
 priv const WD_W25_KIND_INF_SRC: u64 = 0x2512_0003u64
 priv const WD_W25_KIND_INF_DIR: u64 = 0x2512_0004u64
 priv const WD_W25_KIND_SETUP_ASYNC_CB: u64 = 0x2512_0005u64
 priv const WD_W25_KIND_PLA_THUNK: u64 = 0x2512_0006u64
 priv const WD_W25_KIND_PLA_COLLECTOR: u64 = 0x2512_0007u64
+priv const WD_W25_KIND_CLASS_SEEDED: u64 = 0x2512_0008u64
+priv const WD_W25_KIND_IH_FILE_PATH: u64 = 0x2512_0009u64
+priv const WD_W25_KIND_FR_OWNED: u64 = 0x2512_000Au64
 
 priv const WD_W25_SLOT_SETUP_CORE: u64 = 0x0Fu64
-priv const WD_W25_ILC_COLOR32_MASK: u64 = 0x21u64
 priv const WD_W25_DEFAULT_CLK_TCK_HZ: i64 = 100i64
 
 // ---------------------------------------------------------------------------
@@ -267,29 +272,550 @@ priv fn wd_w25_stop_pla_collector(collector_id: u64) needs {
 // `WaveSetupApiCoreHost` & `WaveSetupApiBHost`
 // ---------------------------------------------------------------------------
 
-priv fn wd_w25_add_mini_icon(hbm_image: u64, hbm_mask: u64) -> i32 needs {
+priv fn wd_w25_bitmap_dims(hbm: u64) -> Option<(i32, i32)> needs {
     port_guest_mem.GuestMemSys,
     port_wave_abi.WaveHostSys,
 } {
-    if hbm_image == 0u64 { return -1i32 }
-    let himl = match wd_sh_lookup(WD_W25_KIND_MINI_IMAGELIST, 0u64) {
-        .Some((h, _, _)) if h != 0u64 => h
+    if hbm == 0u64 { return .None }
+    let ta: [u64; 1] = [hbm]
+    let .Some(ot) = wd_peer_call(WD_W25_SLOT_SETUP_CORE, "gdi32.dll", "GetObjectType", ta, true) else {
+        return .None
+    }
+    if wb_lo32(ot) != 7u32 { return .None } // OBJ_BITMAP
+    let sc = wb_scratch_alloc(32u64)?
+    defer wb_scratch_free(sc)
+    let zeros = Vec.zeroed_u8(32u64)
+    let _ = wb_stage_bytes(sc.0, zeros.view_of())
+    let ga: [u64; 3] = [hbm, 32u64, sc.0]
+    let .Some(got) = wd_peer_call(WD_W25_SLOT_SETUP_CORE, "gdi32.dll", "GetObjectW", ga, true) else {
+        return .None
+    }
+    if wb_lo32(got).cast_signed() < 20i32 { return .None }
+    let w = port_guest_mem.GuestMemSys.rd_u32(sc.0 + 4u64).cast_signed()
+    let h = port_guest_mem.GuestMemSys.rd_u32(sc.0 + 8u64).cast_signed()
+    if w > 0i32 && h > 0i32 { .Some((w, h)) } else { .None }
+}
+
+priv fn wd_w25_snapshot_mini_bm(
+    src_dc: u64,
+    dst_dc: u64,
+    src_hbm: u64,
+    src_w: i32,
+    src_h: i32,
+    dst_bpp: u64,
+) -> Option<u64> needs { port_guest_mem.GuestMemSys, port_wave_abi.WaveHostSys } {
+    let sa: [u64; 2] = [src_dc, src_hbm]
+    let prev_src = wd_peer_call(WD_W25_SLOT_SETUP_CORE, "gdi32.dll", "SelectObject", sa, true)?
+    if prev_src == 0u64 { return .None }
+    defer {
+        let ra: [u64; 2] = [src_dc, prev_src]
+        let _ = wd_peer_call(WD_W25_SLOT_SETUP_CORE, "gdi32.dll", "SelectObject", ra, true)
+    }
+    let ca: [u64; 5] = [16u64, 16u64, 1u64, dst_bpp, 0u64]
+    let dst_hbm = wd_peer_call(WD_W25_SLOT_SETUP_CORE, "gdi32.dll", "CreateBitmap", ca, true)?
+    if dst_hbm == 0u64 { return .None }
+    let da: [u64; 2] = [dst_dc, dst_hbm]
+    let prev_dst = match wd_peer_call(WD_W25_SLOT_SETUP_CORE, "gdi32.dll", "SelectObject", da, true) {
+        .Some(v) if v != 0u64 => v
         _ => {
-            let ca: [u64; 5] = [16u64, 16u64, WD_W25_ILC_COLOR32_MASK, 8u64, 8u64]
-            let .Some(created) = wd_peer_call(WD_W25_SLOT_SETUP_CORE, "comctl32.dll", "ImageList_Create", ca, true) else {
-                return -1i32
-            }
-            if created == 0u64 { return -1i32 }
-            let empty: [u8; 0] = []
-            let _ = wd_sh_reg(WD_W25_KIND_MINI_IMAGELIST, 0u64, created, 0u64, empty)
-            created
+            let xa: [u64; 1] = [dst_hbm]
+            let _ = wd_peer_call(WD_W25_SLOT_SETUP_CORE, "gdi32.dll", "DeleteObject", xa, true)
+            return .None
         }
     }
-    let aa: [u64; 3] = [himl, hbm_image, hbm_mask]
-    match wd_peer_call(WD_W25_SLOT_SETUP_CORE, "comctl32.dll", "ImageList_Add", aa, true) {
-        .Some(v) => wb_lo32(v).cast_signed()
-        .None => -1i32
+    let ba: [u64; 11] = [
+        dst_dc, 0u64, 0u64, 16u64, 16u64,
+        src_dc, 0u64, 0u64, src_w.to_i64().cast_unsigned(), src_h.to_i64().cast_unsigned(),
+        0x00CC_0020u64, // SRCCOPY
+    ]
+    let ok = match wd_peer_call(WD_W25_SLOT_SETUP_CORE, "gdi32.dll", "StretchBlt", ba, true) {
+        .Some(v) => wb_lo32(v) != 0u32
+        .None => false
     }
+    let rda: [u64; 2] = [dst_dc, prev_dst]
+    let _ = wd_peer_call(WD_W25_SLOT_SETUP_CORE, "gdi32.dll", "SelectObject", rda, true)
+    if !ok {
+        let xa: [u64; 1] = [dst_hbm]
+        let _ = wd_peer_call(WD_W25_SLOT_SETUP_CORE, "gdi32.dll", "DeleteObject", xa, true)
+        return .None
+    }
+    .Some(dst_hbm)
+}
+
+priv fn wd_w25_add_mini_icon(
+    sh: std.sync.Shared<port_wave_abi.ShardPkgTable>,
+    hbm_image: u64,
+    hbm_mask: u64,
+) -> i32 needs {
+    port_guest_mem.GuestMemSys,
+    port_wave_abi.WaveHostSys,
+} {
+    let .Some((img_w, img_h)) = wd_w25_bitmap_dims(hbm_image) else { return -1i32 }
+    let .Some((mask_w, mask_h)) = wd_w25_bitmap_dims(hbm_mask) else { return -1i32 }
+    let dca: [u64; 1] = [0u64]
+    let .Some(src_dc) = wd_peer_call(WD_W25_SLOT_SETUP_CORE, "gdi32.dll", "CreateCompatibleDC", dca, true) else {
+        return -1i32
+    }
+    if src_dc == 0u64 { return -1i32 }
+    defer {
+        let xa: [u64; 1] = [src_dc]
+        let _ = wd_peer_call(WD_W25_SLOT_SETUP_CORE, "gdi32.dll", "DeleteDC", xa, true)
+    }
+    let .Some(dst_dc) = wd_peer_call(WD_W25_SLOT_SETUP_CORE, "gdi32.dll", "CreateCompatibleDC", dca, true) else {
+        return -1i32
+    }
+    if dst_dc == 0u64 { return -1i32 }
+    defer {
+        let xa: [u64; 1] = [dst_dc]
+        let _ = wd_peer_call(WD_W25_SLOT_SETUP_CORE, "gdi32.dll", "DeleteDC", xa, true)
+    }
+    let .Some(color) = wd_w25_snapshot_mini_bm(src_dc, dst_dc, hbm_image, img_w, img_h, 24u64) else {
+        return -1i32
+    }
+    defer {
+        let xa: [u64; 1] = [color]
+        let _ = wd_peer_call(WD_W25_SLOT_SETUP_CORE, "gdi32.dll", "DeleteObject", xa, true)
+    }
+    let .Some(mask) = wd_w25_snapshot_mini_bm(src_dc, dst_dc, hbm_mask, mask_w, mask_h, 1u64) else {
+        return -1i32
+    }
+    defer {
+        let xa: [u64; 1] = [mask]
+        let _ = wd_peer_call(WD_W25_SLOT_SETUP_CORE, "gdi32.dll", "DeleteObject", xa, true)
+    }
+    let .Some(sc) = wb_scratch_alloc(32u64) else { return -1i32 }
+    defer wb_scratch_free(sc)
+    port_guest_mem.GuestMemSys.wr_u32(sc.0, 1u32) // fIcon = TRUE
+    port_guest_mem.GuestMemSys.wr_u32(sc.0 + 4u64, 8u32) // xHotspot
+    port_guest_mem.GuestMemSys.wr_u32(sc.0 + 8u64, 8u32) // yHotspot
+    port_guest_mem.GuestMemSys.wr_u32(sc.0 + 12u64, 0u32)
+    port_guest_mem.GuestMemSys.wr_u64(sc.0 + 16u64, mask)
+    port_guest_mem.GuestMemSys.wr_u64(sc.0 + 24u64, color)
+    let ia: [u64; 1] = [sc.0]
+    let .Some(hicon) = wd_peer_call(WD_W25_SLOT_SETUP_CORE, "user32.dll", "CreateIconIndirect", ia, true) else {
+        return -1i32
+    }
+    if hicon == 0u64 { return -1i32 }
+    let idx = sh.with { tbl =>
+        match tbl.try_claim<Vec<win32_setupapi_b.SetupApiBState>>(SLOT_SETUPAPI_B) {
+            .Claimed { lease, value } => {
+                if value.is_empty() { value.push(win32_setupapi_b.SetupApiBState.new()) }
+                let out = win32_setupapi_b.add_custom_mini_icon(mut value[0], hicon)
+                tbl.release<Vec<win32_setupapi_b.SetupApiBState>>(SLOT_SETUPAPI_B, move lease, move value)
+                out
+            }
+            .Reentrant | .Contended | .Invalid => -1i32
+        }
+    }
+    if idx < 0i32 {
+        let da: [u64; 1] = [hicon]
+        let _ = wd_peer_call(WD_W25_SLOT_SETUP_CORE, "user32.dll", "DestroyIcon", da, true)
+    }
+    idx
+}
+
+priv fn wd_w25_cm_get_device_id_b(
+    sh: std.sync.Shared<port_wave_abi.ShardPkgTable>,
+    devinst: u32,
+    id_va: u64,
+    cap: u32,
+) -> bool needs { port_guest_mem.GuestMemSys, port_wave_abi.WaveHostSys } {
+    provide { WaveSetupApiBHost(sh) } {
+        sh.with { tbl =>
+            match tbl.try_claim<Vec<win32_setupapi_b.SetupApiBState>>(SLOT_SETUPAPI_B) {
+                .Claimed { lease, value } => {
+                    let ok = if value.is_empty() {
+                        false
+                    } else {
+                        win32_setupapi_b.op_cm_get_device_id(value[0], devinst, id_va, cap, 0u32, true) == 0u32
+                    }
+                    tbl.release<Vec<win32_setupapi_b.SetupApiBState>>(SLOT_SETUPAPI_B, move lease, move value)
+                    ok
+                }
+                .Reentrant | .Contended | .Invalid => false
+            }
+        }
+    }
+}
+
+priv fn wd_w25_seed_sz_if_missing(hk: u64, name: Option<str>, val: str) needs {
+    port_guest_mem.GuestMemSys,
+    port_wave_abi.WaveHostSys,
+} {
+    let qname: Option<str> = match name {
+        .Some(s) => .Some(s.clone())
+        .None => .None
+    }
+    if wb_reg_query_w(hk, qname).is_ok() { return }
+    let enc = win32_rt_base.utf8_to_utf16le_z(val)
+    let _ = wb_reg_set_w(hk, name, 1u32, enc.view_of()) // REG_SZ
+}
+
+priv fn wd_w25_maybe_seed_classes(root: u64, subkey: str) needs {
+    port_guest_mem.GuestMemSys,
+    port_wave_abi.WaveHostSys,
+} {
+    let lo = root & 0xFFFF_FFFFu64
+    if lo != 0x8000_0002u64 { return }
+    if !wd_ascii_lower(subkey).starts_with("system\\currentcontrolset\\control\\class") { return }
+    if wd_sh_lookup(WD_W25_KIND_CLASS_SEEDED, 1u64).is_some() { return }
+    let empty: [u8; 0] = []
+    let _ = wd_sh_reg(WD_W25_KIND_CLASS_SEEDED, 1u64, 1u64, 0u64, empty)
+    let disp_sub = "SYSTEM\\CurrentControlSet\\Control\\Class\\{4d36e968-e325-11ce-bfc1-08002be10318}"
+    if wb_reg_create_w(WB_HKEY_LOCAL_MACHINE, disp_sub, 0u32, 0x000F_003Fu32) is .Ok((hk, _)) {
+        wd_w25_seed_sz_if_missing(hk, .Some("Class"), "Display")
+        wd_w25_seed_sz_if_missing(hk, .None, "Display adapters")
+        if wb_reg_query_w(hk, .Some("DevType")).is_err() {
+            let dt: [u8; 4] = [0x23u8, 0u8, 0u8, 0u8] // FILE_DEVICE_VIDEO
+            let _ = wb_reg_set_w(hk, .Some("DevType"), 4u32, dt)
+        }
+        let _ = wb_reg_close(hk)
+    }
+    let hid_sub = "SYSTEM\\CurrentControlSet\\Control\\Class\\{745a17a0-74d3-11d0-b6fe-00a0c90f57da}"
+    if wb_reg_create_w(WB_HKEY_LOCAL_MACHINE, hid_sub, 0u32, 0x000F_003Fu32) is .Ok((hk, _)) {
+        wd_w25_seed_sz_if_missing(hk, .Some("Class"), "HIDClass")
+        wd_w25_seed_sz_if_missing(hk, .None, "Human Interface Devices")
+        let _ = wb_reg_close(hk)
+    }
+}
+
+priv fn wd_w25_publish_machine_report(
+    sh: std.sync.Shared<port_wave_abi.ShardPkgTable>,
+    report_dir: str,
+    report_wer_bytes: [u8],
+) -> bool needs { port_guest_mem.GuestMemSys, port_wave_abi.WaveHostSys } {
+    if report_dir.is_empty() { return false }
+    let .Ok(attrs) = wb_vfs_get_attrs_err(report_dir) else { return false }
+    if (attrs & WB_ATTR_DIR) == 0u32 || (attrs & WB_ATTR_REPARSE) != 0u32 { return false }
+    let full = "$report_dir\\Report.wer"
+    let .Ok(fh) = wb_vfs_open_w(full, WB_GENERIC_READ | WB_GENERIC_WRITE, WB_FILE_SHARE_READ, WB_CREATE_NEW, 0x0020_0000u32) else {
+        return false
+    }
+    let wrote_ok = if !report_wer_bytes.is_empty() {
+        match wb_vfs_write(fh, report_wer_bytes) {
+            .Ok(n) => n.to_u64() == report_wer_bytes.len()
+            .Err(_) => false
+        }
+    } else {
+        true
+    }
+    let _ = wb_vfs_flush(fh)
+    let id_opt: Option<(u32, u64)> = if wrote_ok { wd_file_id_raw(fh) } else { .None }
+    let _ = wb_close_handle(fh)
+    if !wrote_ok {
+        let _ = wb_vfs_dir_op_w(4u64, full, .None, 0u32)
+        return false
+    }
+    if id_opt is .Some((fattrs, stamp)) && (fattrs & (WB_ATTR_DIR | WB_ATTR_REPARSE)) == 0u32 && stamp != 0u64 {
+        let canon = wb_vfs_full_path_w(full).ok() ?? full.clone()
+        let _ = sh.with { tbl =>
+            match tbl.try_claim<Vec<win32_t3_diag_wmi_1.DiagWmi1State>>(SLOT_T3_DIAG_WMI_1) {
+                .Claimed { lease, value } => {
+                    if value.is_empty() { value.push(win32_t3_diag_wmi_1.DiagWmi1State.new()) }
+                    win32_t3_diag_wmi_1.owned_report_publish_entry(mut value[0], canon.clone(), stamp)
+                    tbl.release<Vec<win32_t3_diag_wmi_1.DiagWmi1State>>(SLOT_T3_DIAG_WMI_1, move lease, move value)
+                    true
+                }
+                .Reentrant | .Contended | .Invalid => false
+            }
+        }
+    }
+    true
+}
+
+priv fn wd_w25_norm_win_path(p: str) -> str {
+    wd_ascii_lower(p.replace("/", "\\"))
+}
+
+priv fn wd_w25_path_matches_id(candidate: str, target_norm: str, target_id: u64) -> bool needs {
+    port_guest_mem.GuestMemSys,
+    port_wave_abi.WaveHostSys,
+} {
+    if candidate.is_empty() { return false }
+    if !target_norm.is_empty() {
+        let cn = wd_w25_norm_win_path(candidate)
+        if cn == target_norm { return true }
+        if wb_vfs_full_path_w(candidate) is .Ok(cf) && wd_w25_norm_win_path(cf) == target_norm {
+            return true
+        }
+    }
+    if target_id != 0u64 {
+        if wd_open_ro_noreparse(candidate) is .Ok(mh) {
+            let mid = wd_file_id_raw(mh)
+            let _ = wb_close_handle(mh)
+            if mid is .Some((_, cur)) && cur != 0u64 && cur == target_id {
+                return true
+            }
+        }
+    }
+    false
+}
+
+priv fn wd_w25_is_ih_handle_detached(handle: u64, identity: u64) -> bool needs {
+    port_guest_mem.GuestMemSys,
+    port_wave_abi.WaveHostSys,
+} {
+    let target_norm: str = match wd_sh_lookup(WD_W25_KIND_IH_FILE_PATH, handle) {
+        .Some((_, _, raw)) => {
+            let p = std.text.from_utf8_lossy(raw.view_of())
+            let full = wb_vfs_full_path_w(p).ok() ?? p.clone()
+            wd_w25_norm_win_path(full)
+        }
+        .None => ""
+    }
+    let real_id: u64 = if identity == handle { 0u64 } else { identity }
+    if wb_module_path(0u64) is .Some(mp) {
+        if wd_w25_path_matches_id(mp, target_norm, real_id) { return false }
+    }
+    if wb_enum_modules() is .Some(mods) {
+        for i in 0u64..mods.len() {
+            let m = mods[i]
+            let mp = if m.2.contains("\\") || m.2.contains("/") {
+                m.2.clone()
+            } else {
+                wb_module_path(m.0) ?? ""
+            }
+            if wd_w25_path_matches_id(mp, target_norm, real_id) { return false }
+        }
+    }
+    true
+}
+
+priv fn wd_w25_map_file_ro(handle: u64) -> Result<(u64, u64), u32> needs {
+    port_guest_mem.GuestMemSys,
+    port_wave_abi.WaveHostSys,
+} {
+    let ca: [u64; 6] = [handle, 0u64, 2u64, 0u64, 0u64, 0u64] // PAGE_READONLY
+    let (crc, crep) = wb_op(port_wave_abi.WAVE_OP_SECTION_CREATE_OPEN, 0u64, ca)
+    if crc != port_wave_abi.WAVE_HOST_OK || crep.r0 == 0u64 {
+        return .Err(wb_err_or(crep.win32_err, WB_ERR_NOT_SUPPORTED))
+    }
+    let hsec = crep.r0
+    let ma: [u64; 5] = [hsec, 4u64, 0u64, 0u64, 0u64] // FILE_MAP_READ
+    let (mrc, mrep) = wb_op(port_wave_abi.WAVE_OP_SECTION_MAP_UNMAP, 0u64, ma)
+    if mrc != port_wave_abi.WAVE_HOST_OK || mrep.r0 == 0u64 {
+        let _ = wb_close_handle(hsec)
+        return .Err(wb_err_or(mrep.win32_err, WB_ERR_NOT_SUPPORTED))
+    }
+    .Ok((hsec, mrep.r0))
+}
+
+priv fn wd_w25_unmap_file_ro(section: u64, base: u64) needs {
+    port_guest_mem.GuestMemSys,
+    port_wave_abi.WaveHostSys,
+} {
+    if base != 0u64 {
+        let a: [u64; 1] = [base]
+        let _ = wb_op(port_wave_abi.WAVE_OP_SECTION_MAP_UNMAP, 2u64, a)
+    }
+    if section != 0u64 { let _ = wb_close_handle(section) }
+}
+
+priv fn wd_w25_parse_loopback_url(url: str) -> Option<(u16, str)> {
+    let pfx = "http://127.0.0.1:"
+    if !url.starts_with(pfx) { return .None }
+    let rest = url[pfx.len()..url.len()].clone()
+    let port_end: u64 = 0u64
+    let port_v: u64 = 0u64
+    while port_end < rest.len() {
+        let c = rest.byte(port_end)
+        if c >= 48u8 && c <= 57u8 {
+            port_v = port_v * 10u64 + (c - 48u8).to_u64()
+            if port_v > 65535u64 { return .None }
+            port_end += 1u64
+        } else {
+            break
+        }
+    }
+    if port_end == 0u64 || port_v == 0u64 { return .None }
+    let path_q = if port_end < rest.len() {
+        if rest.byte(port_end) != 47u8 { return .None }
+        rest[port_end..rest.len()].clone()
+    } else {
+        "/"
+    }
+    .Some((port_v.to_u16(), move path_q))
+}
+
+priv fn wd_w25_find_crlfcrlf(b: [u8]) -> Option<u64> {
+    if b.len() < 4u64 { return .None }
+    for i in 0u64..(b.len() - 3u64) {
+        if b[i] == 13u8 && b[i + 1u64] == 10u8 && b[i + 2u64] == 13u8 && b[i + 3u64] == 10u8 {
+            return .Some(i)
+        }
+    }
+    .None
+}
+
+priv fn wd_w25_parse_http_head(head: [u8]) -> Option<(u32, Option<u64>)> {
+    let text = std.text.from_utf8_lossy(head)
+    let lines = text.split("\r\n")
+    if lines.is_empty() { return .None }
+    let parts = lines[0].split(" ")
+    if parts.len() < 2u64 { return .None }
+    let status_opt: Option<u64> = try std.num.parse_u64(parts[1])
+    let .Some(status) = status_opt else { return .None }
+    if status > 999u64 { return .None }
+    let cl: Option<u64> = .None
+    for i in 1u64..lines.len() {
+        let ln = lines[i]
+        if wd_ascii_lower(ln).starts_with("content-length:") {
+            let v = ln[15u64..ln.len()].trim()
+            let n_opt: Option<u64> = try std.num.parse_u64(v)
+            if n_opt is .Some(n) { cl = .Some(n) }
+        }
+    }
+    .Some((status.to_u32(), cl))
+}
+
+priv fn wd_w25_loopback_http(
+    url: str,
+    has_body: bool,
+    body: [u8],
+    cancel_id: u64,
+) -> Option<Result<win32_t3_diag_wmi_1.HttpResponse, u32>> needs {
+    port_guest_mem.GuestMemSys,
+    port_wave_abi.WaveHostSys,
+} {
+    let (port, path_q) = wd_w25_parse_loopback_url(url)?
+    let sc = wb_scratch_alloc(1024u64)?
+    defer wb_scratch_free(sc)
+    let wsa_va = sc.0
+    let sa_va = sc.0 + 416u64
+    let mode_va = sc.0 + 432u64
+    let fds_va = sc.0 + 448u64
+    let efds_va = sc.0 + 464u64
+    let tv_va = sc.0 + 480u64
+    let (wrc, wrep) = wb_dispatch_export("ws2_32.dll", "WSAStartup", [0x0202u64, wsa_va])
+    if wrc != port_wave_abi.WAVE_HOST_OK || wb_lo32(wrep.r0) != 0u32 { return .None }
+    defer {
+        let empty: [u64; 0] = []
+        let _ = wb_dispatch_export("ws2_32.dll", "WSACleanup", empty)
+    }
+    let (src, srep) = wb_dispatch_export("ws2_32.dll", "socket", [2u64, 1u64, 6u64]) // AF_INET, SOCK_STREAM, IPPROTO_TCP
+    if src != port_wave_abi.WAVE_HOST_OK || srep.r0 == WB_INVALID_HANDLE { return .None }
+    let sock = srep.r0
+    defer { let _ = wb_dispatch_export("ws2_32.dll", "closesocket", [sock]) }
+    port_guest_mem.GuestMemSys.wr_u32(mode_va, 1u32)
+    let (irc, irep) = wb_dispatch_export("ws2_32.dll", "ioctlsocket", [sock, 0x8004_667Eu64, mode_va])
+    if irc != port_wave_abi.WAVE_HOST_OK || wb_lo32(irep.r0) != 0u32 { return .None }
+    port_guest_mem.GuestMemSys.zero(sa_va, 16u64)
+    port_guest_mem.GuestMemSys.wr_u16(sa_va, 2u16) // AF_INET
+    port_guest_mem.GuestMemSys.wr_u8(sa_va + 2u64, ((port >> 8u16) & 0xFFu16).to_u8())
+    port_guest_mem.GuestMemSys.wr_u8(sa_va + 3u64, (port & 0xFFu16).to_u8())
+    port_guest_mem.GuestMemSys.wr_u32(sa_va + 4u64, 0x0100_007Fu32) // 127.0.0.1
+    let (crc, crep) = wb_dispatch_export("ws2_32.dll", "connect", [sock, sa_va, 16u64])
+    if crc != port_wave_abi.WAVE_HOST_OK { return .None }
+    if wb_lo32(crep.r0) != 0u32 {
+        let connected = false
+        for _ in 0u64..600u64 {
+            if wd_wmi1_is_cancelled(cancel_id) { return .Some(.Err(WD_ERR_OP_ABORTED)) }
+            port_guest_mem.GuestMemSys.wr_u32(fds_va, 1u32)
+            port_guest_mem.GuestMemSys.wr_u64(fds_va + 8u64, sock)
+            port_guest_mem.GuestMemSys.wr_u32(efds_va, 1u32)
+            port_guest_mem.GuestMemSys.wr_u64(efds_va + 8u64, sock)
+            port_guest_mem.GuestMemSys.wr_u32(tv_va, 0u32)
+            port_guest_mem.GuestMemSys.wr_u32(tv_va + 4u64, 25_000u32)
+            let (lrc, lrep) = wb_dispatch_export("ws2_32.dll", "select", [0u64, 0u64, fds_va, efds_va, tv_va])
+            if lrc != port_wave_abi.WAVE_HOST_OK { return .None }
+            let n = wb_lo32(lrep.r0).cast_signed()
+            if n > 0i32 {
+                if port_guest_mem.GuestMemSys.rd_u32(efds_va) > 0u32 { return .Some(.Err(WB_ERR_GEN_FAILURE)) }
+                if port_guest_mem.GuestMemSys.rd_u32(fds_va) > 0u32 { connected = true; break }
+            } else if n < 0i32 {
+                return .Some(.Err(WB_ERR_GEN_FAILURE))
+            }
+        }
+        if !connected { return .Some(.Err(WB_ERR_GEN_FAILURE)) }
+    }
+    let req_b = std.bytes.Bytes.with_capacity(256u64 + path_q.len() + body.len())
+    req_b.push_str(if has_body { "POST " } else { "GET " })
+    req_b.push_str(path_q)
+    req_b.push_str(" HTTP/1.1\r\nHost: 127.0.0.1:")
+    req_b.push_u64(port.to_u64())
+    req_b.push_str("\r\nConnection: close\r\n")
+    if has_body {
+        req_b.push_str("Content-Type: application/x-www-form-urlencoded\r\nContent-Length: ")
+        req_b.push_u64(body.len())
+        req_b.push_str("\r\n\r\n")
+        if !body.is_empty() { req_b.push_bytes(body) }
+    } else {
+        req_b.push_str("\r\n")
+    }
+    let req_view = req_b.view_of()
+    let io_sc = wb_scratch_alloc(std.num.max(req_view.len(), 4096u64))?
+    defer wb_scratch_free(io_sc)
+    if !wb_stage_bytes(io_sc.0, req_view) { return .Some(.Err(WB_ERR_INVALID_PARAMETER)) }
+    let sent: u64 = 0u64
+    let send_ticks: u64 = 0u64
+    while sent < req_view.len() {
+        if wd_wmi1_is_cancelled(cancel_id) { return .Some(.Err(WD_ERR_OP_ABORTED)) }
+        let (xrc, xrep) = wb_dispatch_export("ws2_32.dll", "send", [sock, io_sc.0 + sent, req_view.len() - sent, 0u64])
+        if xrc != port_wave_abi.WAVE_HOST_OK { return .Some(.Err(WB_ERR_GEN_FAILURE)) }
+        let n = wb_lo32(xrep.r0).cast_signed()
+        if n > 0i32 {
+            sent += n.cast_unsigned().to_u64()
+        } else {
+            if send_ticks >= 400u64 { return .Some(.Err(WB_ERR_GEN_FAILURE)) }
+            send_ticks += 1u64
+            port_guest_mem.GuestMemSys.wr_u32(fds_va, 1u32)
+            port_guest_mem.GuestMemSys.wr_u64(fds_va + 8u64, sock)
+            port_guest_mem.GuestMemSys.wr_u32(tv_va, 0u32)
+            port_guest_mem.GuestMemSys.wr_u32(tv_va + 4u64, 25_000u32)
+            let _ = wb_dispatch_export("ws2_32.dll", "select", [0u64, 0u64, fds_va, 0u64, tv_va])
+        }
+    }
+    let raw = std.bytes.Bytes.new()
+    let head_end: Option<u64> = .None
+    let parsed_status: u32 = 0u32
+    let content_len: Option<u64> = .None
+    let max_total: u64 = 4u64 * 1024u64 * 1024u64 + 65_536u64
+    let ticks: u64 = 0u64
+    while ticks < 600u64 {
+        if wd_wmi1_is_cancelled(cancel_id) { return .Some(.Err(WD_ERR_OP_ABORTED)) }
+        port_guest_mem.GuestMemSys.wr_u32(fds_va, 1u32)
+        port_guest_mem.GuestMemSys.wr_u64(fds_va + 8u64, sock)
+        port_guest_mem.GuestMemSys.wr_u32(efds_va, 1u32)
+        port_guest_mem.GuestMemSys.wr_u64(efds_va + 8u64, sock)
+        port_guest_mem.GuestMemSys.wr_u32(tv_va, 0u32)
+        port_guest_mem.GuestMemSys.wr_u32(tv_va + 4u64, 25_000u32)
+        let (lrc, lrep) = wb_dispatch_export("ws2_32.dll", "select", [0u64, fds_va, 0u64, efds_va, tv_va])
+        if lrc != port_wave_abi.WAVE_HOST_OK { return .Some(.Err(WB_ERR_GEN_FAILURE)) }
+        let sn = wb_lo32(lrep.r0).cast_signed()
+        if sn == 0i32 { ticks += 1u64; continue }
+        if sn < 0i32 { return .Some(.Err(WB_ERR_GEN_FAILURE)) }
+        let (rrc, rrep) = wb_dispatch_export("ws2_32.dll", "recv", [sock, io_sc.0, 4096u64, 0u64])
+        if rrc != port_wave_abi.WAVE_HOST_OK { return .Some(.Err(WB_ERR_GEN_FAILURE)) }
+        let rn = wb_lo32(rrep.r0).cast_signed()
+        if rn == 0i32 { break }
+        if rn < 0i32 {
+            if port_guest_mem.GuestMemSys.rd_u32(efds_va) > 0u32 { break }
+            ticks += 1u64
+            continue
+        }
+        let got = std.num.min(rn.cast_unsigned().to_u64(), 4096u64)
+        if raw.len() + got > max_total { return .Some(.Err(WB_ERR_NOT_ENOUGH_MEMORY)) }
+        if wb_read_bytes(io_sc.0, got) is .Some(chunk) { raw.push_bytes(chunk.view_of()) }
+        if head_end.is_none() {
+            if wd_w25_find_crlfcrlf(raw.view_of()) is .Some(pos) {
+                let .Some((st, cl)) = wd_w25_parse_http_head(raw.view_of()[0u64..pos]) else {
+                    return .Some(.Err(WB_ERR_INVALID_DATA))
+                }
+                head_end = .Some(pos + 4u64)
+                parsed_status = st
+                content_len = cl
+            }
+        }
+        if head_end is .Some(he) && content_len is .Some(cl) && raw.len() >= he + cl { break }
+    }
+    if wd_wmi1_is_cancelled(cancel_id) { return .Some(.Err(WD_ERR_OP_ABORTED)) }
+    let .Some(he) = head_end else { return .Some(.Err(WB_ERR_GEN_FAILURE)) }
+    let all = std.bytes.Bytes.into_vec(move raw)
+    let body_end = match content_len {
+        .Some(cl) => std.num.min(he + cl, all.len())
+        .None => all.len()
+    }
+    .Some(.Ok(win32_t3_diag_wmi_1.HttpResponse { status: parsed_status, body: all.slice(he, body_end) }))
 }
 
 priv fn wd_w25_get_inf_sources(hinf: u64) -> Option<Vec<win32_setupapi_core.HostInfSource>> needs {
@@ -298,11 +824,45 @@ priv fn wd_w25_get_inf_sources(hinf: u64) -> Option<Vec<win32_setupapi_core.Host
 } {
     if hinf == 0u64 { return .None }
     let .Some((id, style_u64, raw)) = wd_sh_lookup(WD_W25_KIND_INF_SRC, hinf) else { return .None }
-    if raw.len() < 4u64 { return .None }
-    let nlen = wd_rd_u32_le(raw.view_of(), 0u64).to_u64()
-    if 4u64 + nlen > raw.len() { return .None }
-    let filename = std.text.from_utf8_lossy(raw.view_of()[4u64..(4u64 + nlen)])
-    let body = raw.slice(4u64 + nlen, raw.len())
+    let sl = raw.view_of()
+    if (style_u64 & 0x8000_0000u64) != 0u64 {
+        // Extended multi-source / path-referenced format:
+        // `[u32 count]([u64 id][u32 style][u32 flen][filename][u32 blen][bytes])*`
+        // (`blen == 0xFFFF_FFFF` requests reading raw bytes from `filename` via VFS).
+        if sl.len() < 4u64 { return .None }
+        let cnt = std.num.min(wd_rd_u32_le(sl, 0u64).to_u64(), 64u64)
+        let off: u64 = 4u64
+        let out: Vec<win32_setupapi_core.HostInfSource> = Vec.with_capacity(cnt)
+        for _ in 0u64..cnt {
+            if off + 16u64 > sl.len() { break }
+            let sid = std.bytes.load_u64_le(sl, off)
+            let sstyle = wd_rd_u32_le(sl, off + 8u64)
+            let flen = wd_rd_u32_le(sl, off + 12u64).to_u64()
+            off += 16u64
+            if flen > sl.len() || off > sl.len() - flen { break }
+            let fname = std.text.from_utf8_lossy(sl[off..(off + flen)])
+            off += flen
+            if off + 4u64 > sl.len() { break }
+            let blen = wd_rd_u32_le(sl, off)
+            off += 4u64
+            let body: Vec<u8> = if blen == 0xFFFF_FFFFu32 {
+                wb_vfs_read_all(fname, 8u64 * 1024u64 * 1024u64).ok() ?? []
+            } else {
+                let bn = blen.to_u64()
+                if bn > sl.len() || off > sl.len() - bn { break }
+                let b = raw.slice(off, off + bn)
+                off += bn
+                move b
+            }
+            out.push(win32_setupapi_core.HostInfSource { id: sid, filename: move fname, style: sstyle, bytes: move body })
+        }
+        return if out.is_empty() { .None } else { .Some(move out) }
+    }
+    if sl.len() < 4u64 { return .None }
+    let nlen = wd_rd_u32_le(sl, 0u64).to_u64()
+    if 4u64 + nlen > sl.len() { return .None }
+    let filename = std.text.from_utf8_lossy(sl[4u64..(4u64 + nlen)])
+    let body = raw.slice(4u64 + nlen, sl.len())
     .Some([win32_setupapi_core.HostInfSource {
         id
         filename: move filename
@@ -340,15 +900,74 @@ priv fn wd_w25_can_spawn_thread() -> bool needs {
     (rep.r0 & 3u64) == 0u64
 }
 
+priv fn wd_w25_ensure_dq_thunk() -> Option<u64> needs {
+    port_guest_mem.GuestMemSys,
+    port_wave_abi.WaveHostSys,
+} {
+    if wd_sh_lookup(WD_W25_KIND_SETUP_ASYNC_CB, 1u64) is .Some((va, _, _)) && va != 0u64 {
+        return .Some(va)
+    }
+    let aa: [u64; 4] = [0u64, 4096u64, WD_MEM_COMMIT_RESERVE, WD_PAGE_READWRITE]
+    let (arc, arep) = wb_op(port_wave_abi.WAVE_OP_VM_ALLOC, 0u64, aa)
+    if arc != port_wave_abi.WAVE_HOST_OK || arep.r0 == 0u64 { return .None }
+    let page = arep.r0
+    // Immutable Win64 x86-64 DevQuery worker thunk: loops calling
+    // `ctx[1](ctx[0], ctx+0x40)` (`op_dev_async_step`); on `1` invokes
+    // `frame.cb(tok, frame.ctx, frame+0x10)` with slot `0x10` released; on `2`
+    // sleeps 10 ms via `ctx[2]`; otherwise frees `ctx` via `ctx[3]`/`ctx[4]`.
+    let code: [u8; 76] = [
+        0x53u8, 0x48u8, 0x83u8, 0xECu8, 0x20u8, 0x48u8, 0x89u8, 0xCBu8,
+        0x48u8, 0x8Bu8, 0x0Bu8, 0x48u8, 0x8Du8, 0x53u8, 0x40u8, 0xFFu8,
+        0x53u8, 0x08u8, 0x83u8, 0xF8u8, 0x01u8, 0x75u8, 0x10u8, 0x48u8,
+        0x8Bu8, 0x0Bu8, 0x48u8, 0x8Bu8, 0x53u8, 0x48u8, 0x4Cu8, 0x8Du8,
+        0x43u8, 0x50u8, 0xFFu8, 0x53u8, 0x40u8, 0xEBu8, 0xE1u8, 0x83u8,
+        0xF8u8, 0x02u8, 0x75u8, 0x0Au8, 0xB9u8, 0x0Au8, 0x00u8, 0x00u8,
+        0x00u8, 0xFFu8, 0x53u8, 0x10u8, 0xEBu8, 0xD2u8, 0xFFu8, 0x53u8,
+        0x18u8, 0x48u8, 0x89u8, 0xC1u8, 0x31u8, 0xD2u8, 0x49u8, 0x89u8,
+        0xD8u8, 0xFFu8, 0x53u8, 0x20u8, 0x31u8, 0xC0u8, 0x48u8, 0x83u8,
+        0xC4u8, 0x20u8, 0x5Bu8, 0xC3u8,
+    ]
+    if !wb_stage_bytes(page, code) {
+        let _ = wb_op(port_wave_abi.WAVE_OP_VM_FREE, 0u64, [page, 0u64, WD_MEM_RELEASE])
+        return .None
+    }
+    let (prc, prep) = wb_op(port_wave_abi.WAVE_OP_VM_PROTECT, 0u64, [page, 4096u64, WD_PAGE_EXECUTE_READ, 0u64])
+    if prc != port_wave_abi.WAVE_HOST_OK || prep.r0 == 0u64 {
+        let _ = wb_op(port_wave_abi.WAVE_OP_VM_FREE, 0u64, [page, 0u64, WD_MEM_RELEASE])
+        return .None
+    }
+    let empty: [u8; 0] = []
+    let _ = wd_sh_reg(WD_W25_KIND_SETUP_ASYNC_CB, 1u64, page, 0u64, empty)
+    .Some(page)
+}
+
 priv fn wd_w25_spawn_async_task(kind: u32, token: u64) -> bool needs {
     port_guest_mem.GuestMemSys,
     port_wave_abi.WaveHostSys,
 } {
     if !wd_w25_can_spawn_thread() { return false }
-    // `win32-setupapi-b` keeps `async_queries` / `sw_sessions` private with no
-    // exported driver entry point; only submit when a real driver thunk is
-    // registered under `WD_W25_KIND_SETUP_ASYNC_CB` (never return `true`
-    // without scheduling work, which would hang callers waiting on completion).
+    if kind == 1u32 {
+        let .Some((va_sleep, k0)) = wb_resolve_export("kernel32.dll", "Sleep") else { return false }
+        let .Some((va_gph, k1)) = wb_resolve_export("kernel32.dll", "GetProcessHeap") else { return false }
+        let .Some((va_hfree, k2)) = wb_resolve_export("kernel32.dll", "HeapFree") else { return false }
+        if k0 != 1u64 || k1 != 1u64 || k2 != 1u64 { return false }
+        let .Some(thunk_va) = wd_w25_ensure_dq_thunk() else { return false }
+        let (hok, ctx_va) = wb_heap_alloc(128u64, true)
+        if !hok || ctx_va == 0u64 { return false }
+        let va_step = win32_setupapi_b.INTERNAL_W25_BASE + 24u64 * win32_setupapi_b.DISPATCH_STRIDE
+        port_guest_mem.GuestMemSys.wr_u64(ctx_va + 0x00u64, token)
+        port_guest_mem.GuestMemSys.wr_u64(ctx_va + 0x08u64, va_step)
+        port_guest_mem.GuestMemSys.wr_u64(ctx_va + 0x10u64, va_sleep)
+        port_guest_mem.GuestMemSys.wr_u64(ctx_va + 0x18u64, va_gph)
+        port_guest_mem.GuestMemSys.wr_u64(ctx_va + 0x20u64, va_hfree)
+        let (trc, trep) = wb_op(port_wave_abi.WAVE_OP_THREAD_SPAWN, 0u64, [0u64, 0u64, thunk_va, ctx_va, 0u64, 0u64])
+        if trc != port_wave_abi.WAVE_HOST_OK || trep.r0 == 0u64 {
+            let _ = wb_heap_free(ctx_va)
+            return false
+        }
+        let _ = wb_close_handle(trep.r0)
+        return true
+    }
     let .Some((cb_va, _, _)) = wd_sh_lookup(WD_W25_KIND_SETUP_ASYNC_CB, kind.to_u64()) else {
         return false
     }

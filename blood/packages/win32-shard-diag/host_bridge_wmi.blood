@@ -337,7 +337,14 @@ priv layer WaveDiagWmi1Host: win32_t3_diag_wmi_1.DiagWmi1Host needs {
     fn validate_token_handle(handle: u64) -> Result<(), u32> {
         let a: [u64; 1] = [handle]
         let (rc, rep) = wb_op(port_wave_abi.WAVE_OP_SEC_TOKEN_INFO, 2u64, a)
-        if rc == port_wave_abi.WAVE_HOST_OK && rep.r0 != 0u64 { .Ok(()) } else { .Err(WB_ERR_INVALID_HANDLE) }
+        if rc == port_wave_abi.WAVE_HOST_OK && rep.r0 != 0u64 { return .Ok(()) }
+        let .Some(sc) = wb_scratch_alloc(16u64) else { return .Err(WB_ERR_INVALID_HANDLE) }
+        defer wb_scratch_free(sc)
+        port_guest_mem.GuestMemSys.wr_u32(sc.0, 0u32)
+        port_guest_mem.GuestMemSys.wr_u32(sc.0 + 4u64, 0u32)
+        let qa: [u64; 5] = [handle, 8u64, sc.0, 4u64, sc.0 + 4u64] // TokenType
+        let (qrc, qrep) = wb_op(port_wave_abi.WAVE_OP_SEC_TOKEN_INFO, 0u64, qa)
+        if qrc == port_wave_abi.WAVE_HOST_OK && qrep.r0 != 0u64 { .Ok(()) } else { .Err(WB_ERR_INVALID_HANDLE) }
     }
     fn duplicate_handle_self(handle: u64) -> Result<u64, u32> {
         let .Some(sc) = wb_scratch_alloc(16u64) else { return .Err(WB_ERR_NOT_ENOUGH_MEMORY) }
@@ -345,10 +352,20 @@ priv layer WaveDiagWmi1Host: win32_t3_diag_wmi_1.DiagWmi1Host needs {
         port_guest_mem.GuestMemSys.wr_u64(sc.0, 0u64)
         let a: [u64; 7] = [WB_INVALID_HANDLE, handle, WB_INVALID_HANDLE, sc.0, 0u64, 0u64, 2u64]
         let (rc, rep) = wb_op(port_wave_abi.WAVE_OP_HANDLE_DUP, 0u64, a)
-        if rc != port_wave_abi.WAVE_HOST_OK || rep.r0 == 0u64 {
-            return .Err(wb_err_or(rep.win32_err, WB_ERR_INVALID_HANDLE))
+        if rc == port_wave_abi.WAVE_HOST_OK && rep.r0 != 0u64 {
+            let dup = port_guest_mem.GuestMemSys.rd_u64(sc.0)
+            if dup != 0u64 { return .Ok(dup) }
         }
-        .Ok(port_guest_mem.GuestMemSys.rd_u64(sc.0))
+        // `DuplicateHandle` in `win32-kernel32` may not duplicate `advapi32` token handles;
+        // retry via `DuplicateToken(handle, SecurityImpersonation=2, &dup)`.
+        port_guest_mem.GuestMemSys.wr_u64(sc.0, 0u64)
+        let ta: [u64; 3] = [handle, 2u64, sc.0]
+        let (trc, trep) = wb_op(port_wave_abi.WAVE_OP_SEC_TOKEN_OPEN_DUP, 2u64, ta)
+        if trc == port_wave_abi.WAVE_HOST_OK && trep.r0 != 0u64 {
+            let dup = port_guest_mem.GuestMemSys.rd_u64(sc.0)
+            if dup != 0u64 { return .Ok(dup) }
+        }
+        .Err(wb_err_or(rep.win32_err, WB_ERR_INVALID_HANDLE))
     }
     fn close_handle(handle: u64) -> bool { wb_close_handle(handle) }
     fn acquire_named_mutex(name: str, _owner_tid: u32) -> Result<u64, u32> {
@@ -362,11 +379,12 @@ priv layer WaveDiagWmi1Host: win32_t3_diag_wmi_1.DiagWmi1Host needs {
         let hm = rep.r0
         if hm == 0u64 { return .Err(wb_err_or(rep.win32_err, WB_ERR_ACCESS_DENIED)) }
         if rep.win32_err == WB_ERR_ALREADY_EXISTS {
-            let wa: [u64; 2] = [hm, 5000u64]
+            let wa: [u64; 2] = [hm, 0u64]
             let (wrc, wrep) = wb_op(port_wave_abi.WAVE_OP_HANDLE_WAIT_SINGLE, 1u64, wa)
-            if wrc != port_wave_abi.WAVE_HOST_OK || wb_lo32(wrep.r0) != 0u32 {
+            let ws = wb_lo32(wrep.r0)
+            if wrc != port_wave_abi.WAVE_HOST_OK || (ws != 0u32 && ws != 0x80u32) {
                 let _ = wb_close_handle(hm)
-                return .Err(WB_ERR_SHARING_VIOLATION)
+                return .Err(WB_ERR_ALREADY_EXISTS)
             }
         }
         .Ok(hm)
@@ -452,6 +470,14 @@ priv layer WaveDiagWmi1Host: win32_t3_diag_wmi_1.DiagWmi1Host needs {
         dlgproc_va: u64,
         init_param: u64,
     ) -> i64 {
+        // Internal `0xB0` modal dialog procs (`WerpPromtUser` / `WerpShowUpsellUI`)
+        // would wedge in `GetMessageW` until `win32-user-gdi-advapi/ext_boot.blood:668`
+        // (`ShowWindow`) emits `WM_WINDOWPOSCHANGED` to `WH_CALLWNDPROC` drivers and
+        // `0xB0` unlocks prompt/upsell entrypoints. Refuse honestly with `1459`.
+        if (dlgproc_va & 0xFFFF_FFFF_FF00_0000u64) == 0xFFFF_4000_B000_0000u64 {
+            win32_rt_base.tls_set_last_error(WB_ERR_REQUIRES_INTERACTIVE)
+            return -1i64
+        }
         if template_bytes.is_empty() { return -1i64 }
         let .Some(sc) = wb_scratch_alloc(template_bytes.len()) else { return -1i64 }
         defer wb_scratch_free(sc)
@@ -466,7 +492,9 @@ priv layer WaveDiagWmi1Host: win32_t3_diag_wmi_1.DiagWmi1Host needs {
 // 6. `WaveDiagWmi2Host` (`win32-t3-diag-wmi-2`, slot `0xB1`)
 // ---------------------------------------------------------------------------
 
-priv layer WaveDiagWmi2Host: win32_t3_diag_wmi_2.DiagWmi2Host needs {
+priv layer WaveDiagWmi2Host(
+    sh: std.sync.Shared<port_wave_abi.ShardPkgTable>,
+): win32_t3_diag_wmi_2.DiagWmi2Host needs {
     port_guest_mem.GuestMemSys,
     port_wave_abi.WaveHostSys,
 } {
@@ -673,10 +701,7 @@ priv layer WaveDiagWmi2Host: win32_t3_diag_wmi_2.DiagWmi2Host needs {
             || wd_wmi2_wer_root_disabled(WB_HKEY_LOCAL_MACHINE, app_name)
     }
     fn wer_publish_machine_report(report_dir: str, report_wer_bytes: [u8]) -> bool {
-        if report_dir.is_empty() { return false }
-        let .Ok(attrs) = wb_vfs_get_attrs_err(report_dir) else { return false }
-        if (attrs & WB_ATTR_DIR) == 0u32 || (attrs & WB_ATTR_REPARSE) != 0u32 { return false }
-        wb_write_file_atomic("$report_dir\\Report.wer", "wer", report_wer_bytes).is_ok()
+        wd_w25_publish_machine_report(sh, report_dir, report_wer_bytes)
     }
     fn load_datafile_message(path: str, msg_id: u32, lang_id: u16) -> Option<str> {
         let enc = win32_rt_base.utf8_to_utf16le_z(path)
@@ -798,7 +823,12 @@ priv layer WaveDiagWmi3Host: win32_t3_diag_wmi_3.DiagWmi3Host needs {
     }
     fn file_open_local(win_path: str, writable: bool) -> Result<u64, u32> {
         let access = if writable { WB_GENERIC_READ | WB_GENERIC_WRITE } else { WB_GENERIC_READ }
-        wb_vfs_open_w(win_path, access, WB_FILE_SHARE_READ, WB_OPEN_EXISTING, WB_ATTR_NORMAL)
+        let h = wb_vfs_open_w(win_path, access, WB_FILE_SHARE_READ, WB_OPEN_EXISTING, WB_ATTR_NORMAL)?
+        let raw = std.bytes.of_str(win_path)
+        if raw.len() <= 4096u64 {
+            let _ = wd_sh_reg(WD_W25_KIND_IH_FILE_PATH, h, 0u64, 0u64, raw.view_of())
+        }
+        .Ok(h)
     }
     fn file_create_symbol_new(root: str, win_path: str, data: [u8]) -> Result<(), u32> {
         let _ = wb_vfs_resolve(root)?
@@ -829,7 +859,7 @@ priv layer WaveDiagWmi3Host: win32_t3_diag_wmi_3.DiagWmi3Host needs {
             is_append: false
             is_overlapped: false
             is_single_link: nlinks <= 1u32
-            is_detached: true
+            is_detached: wd_w25_is_ih_handle_detached(handle, identity)
             is_protected: false
             is_protected_from_close: false
         })
@@ -866,6 +896,8 @@ priv layer WaveDiagWmi3Host: win32_t3_diag_wmi_3.DiagWmi3Host needs {
     fn file_set_write_time(handle: u64, filetime: u64) -> Result<(), u32> {
         wb_vfs_set_file_time(handle, .None, .None, .Some(filetime))
     }
+    fn map_file_view_ro(handle: u64) -> Result<(u64, u64), u32> { wd_w25_map_file_ro(handle) }
+    fn unmap_file_view(section: u64, base: u64) { wd_w25_unmap_file_ro(section, base) }
     fn on_map_view(base: u64, len: u64, writable: bool) { wd_w25_on_map_view(base, len, writable) }
     fn on_unmap_view(base: u64, len: u64) { wd_w25_on_unmap_view(base, len) }
     fn get_builtin_module(dll: str) -> Option<(u64, str)> {
@@ -887,7 +919,10 @@ priv layer WaveDiagWmi3Host: win32_t3_diag_wmi_3.DiagWmi3Host needs {
         if rc != port_wave_abi.WAVE_HOST_OK || rep.r0 == 0u64 { return .Err(WB_ERR_PROC_NOT_FOUND) }
         .Ok(rep.r0)
     }
-    fn close_handle(handle: u64) { let _ = wb_close_handle(handle) }
+    fn close_handle(handle: u64) {
+        let _ = wd_sh_remove(WD_W25_KIND_IH_FILE_PATH, handle)
+        let _ = wb_close_handle(handle)
+    }
 
     fn get_system_time() -> Option<[u16; 8]> {
         let .Some(sc) = wb_scratch_alloc(32u64) else { return .None }

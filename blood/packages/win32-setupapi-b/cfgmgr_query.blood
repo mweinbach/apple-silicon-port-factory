@@ -56,11 +56,17 @@ priv struct DevQueryAlloc {
 priv struct AsyncQuery {
     closing: bool
     done: bool
+    worker_alive: bool
     updates: bool
     asynchronous: bool
+    sent_enum: bool
+    sent_closed: bool
     callback: u64
     pinned_mod: u64
     context: u64
+    slab_va: u64
+    slab_count: u32
+    next_idx: u32
 }
 
 @derive(Copy, Eq, Hash, Show)
@@ -703,23 +709,17 @@ priv fn dq_eval_rows(st: SetupApiBState, q: DqQuery, entries: [DqSubject]) -> Re
 
 priv fn dq_align8(n: u64) -> u64 { (n + 7u64) & not64(7u64) }
 
-priv fn dq_publish_rows(
+priv fn dq_alloc_slab(
     mut st: SetupApiBState,
     rows: [DqRow],
     is_props: bool,
-    count_va: u64,
-    out_ptr_va: u64,
-) -> u32 needs { port_guest_mem.GuestMemSys } {
+) -> Result<(u64, u32), u32> needs { port_guest_mem.GuestMemSys } {
     if is_props {
         if rows.is_empty() || rows[0u64].fields.is_empty() {
-            let _ = guest_wr_u32(count_va, 0u32)
-            let _ = guest_wr_u64(out_ptr_va, 0u64)
-            return S_OK_U32
+            return .Ok((0u64, 0u32))
         }
     } else if rows.is_empty() {
-        let _ = guest_wr_u32(count_va, 0u32)
-        let _ = guest_wr_u64(out_ptr_va, 0u64)
-        return S_OK_U32
+        return .Ok((0u64, 0u32))
     }
     // Single-slab layout: [DEV_OBJECT*N (if !is_props)] [DEVPROPERTY*] [UTF-16LE IDs] [8B-aligned payloads]
     let obj_bytes: u64 = if is_props { 0u64 } else { rows.len() * DQ_OBJ_SIZE }
@@ -741,9 +741,9 @@ priv fn dq_publish_rows(
     }
     let prop_bytes = total_props * DQ_PROP_SIZE
     let total = obj_bytes + prop_bytes + id_bytes + pay_bytes
-    if total > DQ_MAX_RESULT_BYTES { return E_OUTOFMEMORY_U32 }
+    if total > DQ_MAX_RESULT_BYTES { return .Err(E_OUTOFMEMORY_U32) }
     let (base, mapped) = st_vm_alloc(mut st, total)
-    if base == 0u64 { return E_OUTOFMEMORY_U32 }
+    if base == 0u64 { return .Err(E_OUTOFMEMORY_U32) }
     let slab = vec_zeroed(total)
     let prop_cursor = obj_bytes
     let id_cursor = obj_bytes + prop_bytes
@@ -785,10 +785,24 @@ priv fn dq_publish_rows(
     }
     if !guest_write_exact(base, slab.view_of()) {
         st_vm_free(mut st, base)
-        return E_OUTOFMEMORY_U32
+        return .Err(E_OUTOFMEMORY_U32)
     }
     let out_count: u32 = if is_props { rows[0u64].fields.len().to_u32() } else { rows.len().to_u32() }
     st.devquery_allocs.insert(base, DevQueryAlloc { is_props, count: out_count, vm_size: mapped })
+    .Ok((base, out_count))
+}
+
+priv fn dq_publish_rows(
+    mut st: SetupApiBState,
+    rows: [DqRow],
+    is_props: bool,
+    count_va: u64,
+    out_ptr_va: u64,
+) -> u32 needs { port_guest_mem.GuestMemSys } {
+    let (base, out_count) = match dq_alloc_slab(mut st, rows, is_props) {
+        .Ok(p) => p
+        .Err(hr) => return hr
+    }
     let _ = guest_wr_u32(count_va, out_count)
     let _ = guest_wr_u64(out_ptr_va, base)
     S_OK_U32
@@ -968,11 +982,15 @@ pub fn op_dev_create_object_query(
     let _ = guest_wr_u64(handle_va, 0u64)
     if callback == 0u64 { return E_INVALIDARG_U32 }
     let q_flags = flags & not32(DQ_FLAG_UPDATE | DQ_FLAG_ASYNC_CLOSE)
-    if dq_read_query(kind, q_flags, nkeys, keys_va, nfilters, filters_va, nparams, params_va) is .Err(hr) {
-        return hr
+    let query = match dq_read_query(kind, q_flags, nkeys, keys_va, nfilters, filters_va, nparams, params_va) {
+        .Ok(v) => move v
+        .Err(hr) => return hr
     }
     if dq_check_provider(kind) is .Err(hr) { return hr }
-    if dq_read_scope(scope_mode, scope_va) is .Err(hr) { return hr }
+    let scope_opt = match dq_read_scope(scope_mode, scope_va) {
+        .Ok(v) => move v
+        .Err(hr) => return hr
+    }
     let .Some(pinned_mod) = SetupApiBHost.retain_callback_module(callback) else {
         return E_INVALIDARG_U32
     }
@@ -984,33 +1002,145 @@ pub fn op_dev_create_object_query(
         }
         let _ = SetupApiBHost.reg_close_key(hk)
     }
-    let tok = st_next_cookie(mut st)
-    if !SetupApiBHost.spawn_async_task(1u32, tok) {
-        SetupApiBHost.release_callback_module(pinned_mod)
-        return E_OUTOFMEMORY_U32
+    let inv = match dq_inventory(st, kind) {
+        .Ok(v) => move v
+        .Err(hr) => {
+            SetupApiBHost.release_callback_module(pinned_mod)
+            return hr
+        }
     }
+    let filtered: Vec<DqSubject> = match scope_opt {
+        .None => move inv
+        .Some(ids) => {
+            let out: Vec<DqSubject> = []
+            for s in move inv {
+                if dq_subject_id(st, s) is .Ok(id) && ids.contains(ascii_lower_str(id)) {
+                    out.push(move s)
+                }
+            }
+            move out
+        }
+    }
+    let rows = match dq_eval_rows(st, query, filtered.view_of()) {
+        .Ok(v) => move v
+        .Err(hr) => {
+            SetupApiBHost.release_callback_module(pinned_mod)
+            return hr
+        }
+    }
+    let (slab_va, slab_count) = match dq_alloc_slab(mut st, rows.view_of(), false) {
+        .Ok(p) => p
+        .Err(hr) => {
+            SetupApiBHost.release_callback_module(pinned_mod)
+            return hr
+        }
+    }
+    let tok = st_next_cookie(mut st)
+    // Publish handle and entry before spawning the worker so `h == *out` holds
+    // on the first callback and `claim(..., 0)` serializes until return.
+    let _ = guest_wr_u64(handle_va, tok)
     st.async_queries.insert(tok, AsyncQuery {
         closing: false
         done: false
+        worker_alive: true
         updates: (flags & DQ_FLAG_UPDATE) != 0u32
         asynchronous: (flags & DQ_FLAG_ASYNC_CLOSE) != 0u32
+        sent_enum: false
+        sent_closed: false
         callback
         pinned_mod
         context
+        slab_va
+        slab_count
+        next_idx: 0u32
     })
-    let _ = guest_wr_u64(handle_va, tok)
+    if !SetupApiBHost.spawn_async_task(1u32, tok) {
+        let _ = st.async_queries.remove(tok)
+        if slab_va != 0u64 { dq_release_alloc(mut st, false, slab_count, slab_va) }
+        SetupApiBHost.release_callback_module(pinned_mod)
+        let _ = guest_wr_u64(handle_va, 0u64)
+        return E_OUTOFMEMORY_U32
+    }
     S_OK_U32
 }
 
-pub fn op_dev_close_object_query(mut st: SetupApiBState, handle: u64) needs { SetupApiBHost } {
-    let .Some(q) = st.async_queries.remove(handle) else { return }
-    let _ = q.closing
-    let _ = q.done
-    let _ = q.updates
-    let _ = q.asynchronous
-    let _ = q.callback
-    let _ = q.context
-    if q.pinned_mod != 0u64 {
-        SetupApiBHost.release_callback_module(q.pinned_mod)
+priv fn dq_free_async_query(mut st: SetupApiBState, q: AsyncQuery) needs {
+    port_guest_mem.GuestMemSys,
+    SetupApiBHost,
+} {
+    if q.slab_va != 0u64 { dq_release_alloc(mut st, false, q.slab_count, q.slab_va) }
+    if q.pinned_mod != 0u64 { SetupApiBHost.release_callback_module(q.pinned_mod) }
+}
+
+priv fn dq_write_state_frame(frame_va: u64, q: AsyncQuery, state_val: u32) needs {
+    port_guest_mem.GuestMemSys,
+} {
+    guest_zero(frame_va, 64u64)
+    let _ = guest_wr_u64(frame_va, q.callback)
+    let _ = guest_wr_u64(frame_va + 8u64, q.context)
+    let _ = guest_wr_u32(frame_va + 16u64, 0u32) // DevQueryResultStateChange
+    let _ = guest_wr_u32(frame_va + 24u64, state_val)
+}
+
+/// Advance one async DevQuery worker step outside guest callback execution.
+/// Returns `1` (invoke `callback(tok, ctx, frame+16)`), `2` (sleep & retry),
+/// or `0` (query complete; worker exits and frees its context).
+priv fn op_dev_async_step(mut st: SetupApiBState, tok: u64, frame_va: u64) -> u64 needs {
+    port_guest_mem.GuestMemSys,
+    SetupApiBHost,
+} {
+    if frame_va == 0u64 || !accessible(frame_va, 64u64, true) { return 0u64 }
+    let .Some(q) = st.async_queries.lookup(tok) else { return 0u64 }
+    if q.closing {
+        if q.asynchronous && !q.sent_closed {
+            dq_write_state_frame(frame_va, q, 3u32) // DevQueryStateClosed
+            q.sent_closed = true
+            st.async_queries.insert(tok, q)
+            return 1u64
+        }
+        let _ = st.async_queries.remove(tok)
+        dq_free_async_query(mut st, q)
+        return 0u64
+    }
+    if q.next_idx < q.slab_count && q.slab_va != 0u64 {
+        let src = q.slab_va + q.next_idx.to_u64() * DQ_OBJ_SIZE
+        guest_zero(frame_va, 64u64)
+        let _ = guest_wr_u64(frame_va, q.callback)
+        let _ = guest_wr_u64(frame_va + 8u64, q.context)
+        let _ = guest_wr_u32(frame_va + 16u64, 1u32) // DevQueryResultAdd
+        for wi in 0u64..8u64 {
+            let v = guest_rd_u32(src + wi * 4u64) ?? 0u32
+            let _ = guest_wr_u32(frame_va + 24u64 + wi * 4u64, v)
+        }
+        q.next_idx += 1u32
+        st.async_queries.insert(tok, q)
+        return 1u64
+    }
+    if !q.sent_enum {
+        dq_write_state_frame(frame_va, q, 1u32) // DevQueryStateEnumCompleted
+        q.sent_enum = true
+        st.async_queries.insert(tok, q)
+        return 1u64
+    }
+    if q.updates || q.asynchronous {
+        return 2u64
+    }
+    q.done = true
+    q.worker_alive = false
+    st.async_queries.insert(tok, q)
+    0u64
+}
+
+pub fn op_dev_close_object_query(mut st: SetupApiBState, handle: u64) needs {
+    port_guest_mem.GuestMemSys,
+    SetupApiBHost,
+} {
+    let .Some(q) = st.async_queries.lookup(handle) else { return }
+    if q.worker_alive {
+        q.closing = true
+        st.async_queries.insert(handle, q)
+    } else {
+        let _ = st.async_queries.remove(handle)
+        dq_free_async_query(mut st, q)
     }
 }

@@ -212,7 +212,7 @@ priv fn wd_setup_cm_set_reg_prop(
         if !wb_stage_bytes(sc.0, data.view_of()) { fail win32_setupapi_core.HostErr.of(WB_ERR_INVALID_PARAMETER) }
         sc.0
     }
-    let a: [u64; 6] = [devinst.to_u64(), prop_id.to_u64(), WD_REG_MULTI_SZ.to_u64(), buf_va, data.len(), 0u64]
+    let a: [u64; 5] = [devinst.to_u64(), prop_id.to_u64(), buf_va, data.len(), 0u64]
     let (rc, rep) = wd_peer_call_rep(SLOT_HEX_SETUPAPI_CORE, "setupapi.dll", "CM_Set_DevNode_Registry_PropertyW", a, true)
     if rc != port_wave_abi.WAVE_HOST_OK { fail win32_setupapi_core.HostErr.of(WB_ERR_NOT_SUPPORTED) }
     if wb_lo32(rep.r0) != 0u32 { fail win32_setupapi_core.HostErr.of(wb_cr_to_win32(wb_lo32(rep.r0))) }
@@ -277,23 +277,20 @@ priv fn wd_setup_b_inf_rows(
     section: str,
 ) -> Option<Vec<win32_setupapi_b.InfRow>> needs { port_guest_mem.GuestMemSys, port_wave_abi.WaveHostSys } {
     if hinf == 0u64 || hinf == WB_INVALID_HANDLE || section.is_empty() { return .None }
-    let core_res: Option<Vec<win32_setupapi_b.InfRow>> = provide { WaveSetupApiCoreHost } {
+    let core_res: Option<Vec<win32_setupapi_b.InfRow>> = provide { WaveSetupApiCoreHost(sh) } {
         sh.with { tbl =>
             match tbl.try_claim<Vec<win32_setupapi_core.SetupApiCoreState>>(SLOT_SETUPAPI_CORE) {
                 .Claimed { lease, value } => {
-                    let out: Option<Vec<win32_setupapi_b.InfRow>> = if value.is_empty() {
-                        .None
-                    } else {
-                        match win32_setupapi_core.inf_collect_rows(mut value[0], hinf, section) {
-                            .Ok(rows) => {
-                                let mapped: Vec<win32_setupapi_b.InfRow> = Vec.with_capacity(rows.len())
-                                for r in move rows {
-                                    mapped.push(win32_setupapi_b.InfRow { key: move r.key, fields: move r.fields })
-                                }
-                                .Some(move mapped)
+                    if value.is_empty() { value.push(win32_setupapi_core.SetupApiCoreState.new()) }
+                    let out: Option<Vec<win32_setupapi_b.InfRow>> = match win32_setupapi_core.inf_collect_rows(mut value[0], hinf, section) {
+                        .Ok(rows) => {
+                            let mapped: Vec<win32_setupapi_b.InfRow> = Vec.with_capacity(rows.len())
+                            for r in move rows {
+                                mapped.push(win32_setupapi_b.InfRow { key: move r.key, fields: move r.fields })
                             }
-                            .Err(_) => .None
+                            .Some(move mapped)
                         }
+                        .Err(_) => .None
                     }
                     tbl.release<Vec<win32_setupapi_core.SetupApiCoreState>>(SLOT_SETUPAPI_CORE, move lease, move value)
                     move out
@@ -306,7 +303,10 @@ priv fn wd_setup_b_inf_rows(
     .None
 }
 
-priv fn wd_setup_b_inf_validate_win4(win_path: str) -> bool needs {
+priv fn wd_setup_b_inf_validate_win4(
+    sh: std.sync.Shared<port_wave_abi.ShardPkgTable>,
+    win_path: str,
+) -> bool needs {
     port_guest_mem.GuestMemSys,
     port_wave_abi.WaveHostSys,
 } {
@@ -315,7 +315,7 @@ priv fn wd_setup_b_inf_validate_win4(win_path: str) -> bool needs {
         return false
     }
     let udirs: Map<u32, str> = Map.new()
-    let sig_opt = provide { WaveSetupApiCoreHost } {
+    let sig_opt = provide { WaveSetupApiCoreHost(sh) } {
         win32_setupapi_core.inf_doc_value(doc, udirs, "Version", "Signature")
     }
     let .Some(sig) = sig_opt else { return false }

@@ -789,10 +789,51 @@ priv layer WaveDevStor1Host: win32_t3_dev_stor_1.DevStor1Host needs {
     }
     fn path_file_exists(win_path: str) -> bool { ws_file_attrs(win_path) != WS_INVALID_ATTRS }
     fn load_library_exact(win_path: str) -> Result<u64, u32> {
+        let want = win_path.replace("/", "\\")
         let hmod = ws_load_lib_ex(win_path, 0u32)
-        if hmod == 0u64 { return .Err(ws_last_err_or(WS_ERR_MOD_NOT_FOUND)) }
+        if hmod == 0u64 {
+            let err = ws_last_err_or(WS_ERR_MOD_NOT_FOUND)
+            if err == WS_ERR_MOD_NOT_FOUND {
+                let attrs = ws_file_attrs(win_path)
+                if attrs != WS_INVALID_ATTRS && (attrs & 0x10u32) == 0u32 {
+                    if ws_file_open(win_path, 0x8000_0000u32, 7u32, 3u32) is .Ok(fh) {
+                        let data_res = ws_file_read_handle(fh, 16u64 * 1024u64 * 1024u64)
+                        let _ = ws_close_handle(fh)
+                        if data_res is .Ok(pe_bytes) {
+                            let pb = std.bytes.Bytes.with_capacity(4u64 + win_path.len() + pe_bytes.len())
+                            pb.push_u32_le(win_path.len().to_u32())
+                            pb.push_str(win_path)
+                            pb.push_bytes(pe_bytes.view_of())
+                            let a0: [u64; 0] = []
+                            if ws_op_buf(port_wave_abi.WAVE_OP_LOADER_LOAD_LIBRARY, 10u64, a0, pb.view_of(), 0u64, 0u64) is .Some((rep, _)) {
+                                if rep.r0 != 0u64 {
+                                    return .Ok(rep.r0)
+                                }
+                                let verr = ws_u32(rep.r1)
+                                return .Err(if verr != 0u32 { verr } else { err })
+                            }
+                        }
+                    }
+                }
+            }
+            return .Err(err)
+        }
         if ws_module_path(hmod) is .Some(actual) {
-            if std.text.eq_ignore_ascii_case(actual.replace("/", "\\"), win_path.replace("/", "\\")) {
+            if std.text.eq_ignore_ascii_case(actual.replace("/", "\\"), want) {
+                return .Ok(hmod)
+            }
+        }
+        let qreq = port_wave_abi.WaveHostReq.for_op(port_wave_abi.WAVE_OP_LOADER_LOAD_LIBRARY)
+        qreq.subop = 10u64
+        qreq.flags = 1u16
+        qreq.a0 = hmod
+        let qrep = port_wave_abi.WaveHostRep.zero()
+        let empty: [u8; 0] = []
+        let qout = Vec.zeroed_u8(1024u64)
+        if port_wave_abi.host_call_bufs(mut qreq, mut qrep, empty, mut qout.view_of_mut()) == port_wave_abi.WAVE_HOST_OK {
+            let got = std.num.min(qrep.out_len.to_u64(), qout.len())
+            let real_p = std.text.from_utf8_lossy(qout.view_of()[0u64..got])
+            if std.text.eq_ignore_ascii_case(real_p.replace("/", "\\"), want) {
                 return .Ok(hmod)
             }
         }

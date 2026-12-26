@@ -384,6 +384,23 @@ priv layer WavePdhPerfExtHost: win32_pdh_perf_ext.PdhPerfExtHost needs {
 
     fn now_filetime_utc() -> u64 { wb_utc_filetime() ?? 0u64 }
     fn now_filetime_local() -> u64 {
+        if wb_scratch_alloc(32u64) is .Some(sc) {
+            let st_va = sc.0
+            let ft_va = sc.0 + 16u64
+            port_guest_mem.GuestMemSys.zero(sc.0, 32u64)
+            let la: [u64; 1] = [st_va]
+            let (lrc, _) = wb_dispatch_export("kernel32.dll", "GetLocalTime", la)
+            if lrc == port_wave_abi.WAVE_HOST_OK {
+                let ca: [u64; 2] = [st_va, ft_va]
+                let (crc, crep) = wb_op(port_wave_abi.WAVE_OP_CLOCK_SYSTEM_TIMES, 6u64, ca)
+                if crc == port_wave_abi.WAVE_HOST_OK && crep.r0 != 0u64 {
+                    let ft = port_guest_mem.GuestMemSys.rd_u64(ft_va)
+                    wb_scratch_free(sc)
+                    return ft
+                }
+            }
+            wb_scratch_free(sc)
+        }
         let .Some(utc) = wb_utc_filetime() else { return 0u64 }
         wb_apply_bias(utc, wb_tz_bias_mins())
     }
@@ -526,6 +543,8 @@ priv layer WavePdhPerfExtHost: win32_pdh_perf_ext.PdhPerfExtHost needs {
         }
         let h = match wb_vfs_open_w(guest_path, WB_GENERIC_READ | WB_GENERIC_WRITE, WB_FILE_SHARE_READ, disp, WB_ATTR_NORMAL) {
             .Ok(v) => v
+            .Err(80u32 | 183u32) => fail .Code(win32_pdh_perf_ext.PDH_FILE_ALREADY_EXISTS)
+            .Err(2u32 | 3u32) => fail .Code(win32_pdh_perf_ext.PDH_FILE_NOT_FOUND)
             .Err(_) => fail .Code(win32_pdh_perf_ext.PDH_ACCESS_DENIED)
         }
         let existing_len = wb_vfs_file_size(h).ok() ?? 0u64
@@ -691,12 +710,16 @@ priv layer WavePdhPerfExtHost: win32_pdh_perf_ext.PdhPerfExtHost needs {
         if rc == port_wave_abi.WAVE_HOST_OK { rep.r0 } else { 0u64 }
     }
     fn set_dlg_item_text(hwnd: u64, id: i32, text: str) {
+        let da: [u64; 2] = [hwnd, id.to_i64().cast_unsigned()]
+        let (drc, drep) = wb_op(port_wave_abi.WAVE_OP_USER32_WINDOW_QUERY, 13u64, da)
+        let ctrl = if drc == port_wave_abi.WAVE_HOST_OK { drep.r0 } else { 0u64 }
+        if ctrl == 0u64 { return }
         let enc = win32_rt_base.utf8_to_utf16le_z(text)
         let .Some(sc) = wb_scratch_alloc(enc.len()) else { return }
         defer wb_scratch_free(sc)
         if !wb_stage_bytes(sc.0, enc.view_of()) { return }
-        let a: [u64; 3] = [hwnd, id.to_i64().cast_unsigned(), sc.0]
-        let _ = wb_op(port_wave_abi.WAVE_OP_USER32_WINDOW_MUTATE, 13u64, a)
+        let a: [u64; 4] = [ctrl, 0x000Cu64, 0u64, sc.0] // WM_SETTEXT
+        let _ = wb_op(port_wave_abi.WAVE_OP_USER32_MSG_SEND_POST, 0u64, a)
     }
     fn get_dlg_item_text(hwnd: u64, id: i32, limit: u64) -> Option<str> {
         let da: [u64; 2] = [hwnd, id.to_i64().cast_unsigned()]

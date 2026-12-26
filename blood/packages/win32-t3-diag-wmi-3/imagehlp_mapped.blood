@@ -29,6 +29,7 @@ priv struct IhView {
     handle: u64
     name_va: u64
     path: str
+    section_handle: u64
     base: u64
     map_len: u64
     size: u32
@@ -243,38 +244,54 @@ priv fn ih_view_open(mut state: DiagWmi3State, path: str, writable: bool) -> Res
         .None
     }
     let map_len = align_up_4096(info.size)
-    let .Ok(base) = (try port_guest_mem.vm_alloc(0u64, map_len, port_guest_mem.PROT_RW, false)) else {
-        DiagWmi3Host.close_handle(handle)
-        return .Err(ERROR_NOT_ENOUGH_MEMORY)
-    }
-    let copy_ok = match snapshot {
-        .Some(s) => guest_write_bytes(base, s.bytes.view_of())
-        .None => match ih_pread_exact(handle, 0u64, info.size) {
-            .Some(b) => guest_write_bytes(base, b.view_of())
-            .None => false
+    let section_handle: u64 = 0u64
+    let base: u64 = if !writable && info.size > 0u64 {
+        match DiagWmi3Host.map_file_view_ro(handle) {
+            .Ok((hsec, va)) => { section_handle = hsec; va }
+            .Err(_) => 0u64
         }
+    } else {
+        0u64
     }
-    if !copy_ok {
-        if (try port_guest_mem.vm_free(base, map_len)) is .Err(_) {}
-        DiagWmi3Host.close_handle(handle)
-        return .Err(ERROR_READ_FAULT)
-    }
-    if !writable {
-        if (try port_guest_mem.vm_protect(base, map_len, port_guest_mem.PROT_READ)) is .Err(_) {
-            if (try port_guest_mem.vm_free(base, map_len)) is .Err(_) {}
+    if base == 0u64 {
+        let .Ok(alloc_base) = (try port_guest_mem.vm_alloc(0u64, map_len, port_guest_mem.PROT_RW, false)) else {
             DiagWmi3Host.close_handle(handle)
             return .Err(ERROR_NOT_ENOUGH_MEMORY)
         }
+        let copy_ok = match snapshot {
+            .Some(s) => guest_write_bytes(alloc_base, s.bytes.view_of())
+            .None => match ih_pread_exact(handle, 0u64, info.size) {
+                .Some(b) => guest_write_bytes(alloc_base, b.view_of())
+                .None => false
+            }
+        }
+        if !copy_ok {
+            if (try port_guest_mem.vm_free(alloc_base, map_len)) is .Err(_) {}
+            DiagWmi3Host.close_handle(handle)
+            return .Err(ERROR_READ_FAULT)
+        }
+        if !writable {
+            if (try port_guest_mem.vm_protect(alloc_base, map_len, port_guest_mem.PROT_READ)) is .Err(_) {
+                if (try port_guest_mem.vm_free(alloc_base, map_len)) is .Err(_) {}
+                DiagWmi3Host.close_handle(handle)
+                return .Err(ERROR_NOT_ENOUGH_MEMORY)
+            }
+        }
+        base = alloc_base
     }
     let name_va = alloc_guest_cstr(mut state, path)
     if name_va == 0u64 {
-        if (try port_guest_mem.vm_free(base, map_len)) is .Err(_) {}
+        if section_handle != 0u64 {
+            DiagWmi3Host.unmap_file_view(section_handle, base)
+        } else {
+            if (try port_guest_mem.vm_free(base, map_len)) is .Err(_) {}
+        }
         DiagWmi3Host.close_handle(handle)
         return .Err(ERROR_NOT_ENOUGH_MEMORY)
     }
     DiagWmi3Host.on_map_view(base, info.size, writable)
     .Ok(IhView {
-        handle, name_va, path: path.clone(), base, map_len, size, header, writable, snapshot, owned_record: false,
+        handle, name_va, path: path.clone(), section_handle, base, map_len, size, header, writable, snapshot, owned_record: false,
     })
 }
 
@@ -282,7 +299,11 @@ priv fn ih_view_drop(mut state: DiagWmi3State, v: IhView) needs {
     port_guest_mem.GuestMemSys, DiagWmi3Host
 } {
     DiagWmi3Host.on_unmap_view(v.base, v.size.to_u64())
-    if (try port_guest_mem.vm_free(v.base, v.map_len)) is .Err(_) {}
+    if v.section_handle != 0u64 {
+        DiagWmi3Host.unmap_file_view(v.section_handle, v.base)
+    } else {
+        if (try port_guest_mem.vm_free(v.base, v.map_len)) is .Err(_) {}
+    }
     priv_free(mut state, v.name_va)
     if v.handle != 0u64 && DiagWmi3Host.file_is_valid_handle(v.handle) {
         DiagWmi3Host.close_handle(v.handle)
@@ -562,7 +583,11 @@ priv fn imagehlp_destroy_views(mut state: DiagWmi3State) needs {
         let k = keys[i]
         if state.imagehlp.views.remove(k) is .Some(v) {
             DiagWmi3Host.on_unmap_view(v.base, v.size.to_u64())
-            if (try port_guest_mem.vm_free(v.base, v.map_len)) is .Err(_) {}
+            if v.section_handle != 0u64 {
+                DiagWmi3Host.unmap_file_view(v.section_handle, v.base)
+            } else {
+                if (try port_guest_mem.vm_free(v.base, v.map_len)) is .Err(_) {}
+            }
             if v.handle != 0u64 && DiagWmi3Host.file_is_valid_handle(v.handle) {
                 DiagWmi3Host.close_handle(v.handle)
             }

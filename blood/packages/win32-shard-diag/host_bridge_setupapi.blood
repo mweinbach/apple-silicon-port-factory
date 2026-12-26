@@ -23,15 +23,30 @@ priv fn wb_spool_dir(
 // 1. `WaveSetupApiCoreHost` (`win32-setupapi-core`, slot `0x0F`)
 // ---------------------------------------------------------------------------
 
-priv layer WaveSetupApiCoreHost: win32_setupapi_core.SetupApiCoreHost needs {
+priv layer WaveSetupApiCoreHost(
+    sh: std.sync.Shared<port_wave_abi.ShardPkgTable>,
+): win32_setupapi_core.SetupApiCoreHost needs {
     port_guest_mem.GuestMemSys,
     port_wave_abi.WaveHostSys,
 } {
     fn check_memory(addr: u64, len: u64, write: bool) -> bool { wb_probe(addr, len, write) }
     fn is_user_admin() -> bool { wb_is_admin() }
     fn non_interactive_mode() -> bool {
-        let (ok, interactive) = wb_is_interactive()
-        ok && !interactive
+        let fast: Option<bool> = sh.with { tbl =>
+            match tbl.try_claim<Vec<win32_setupapi_b.SetupApiBState>>(SLOT_SETUPAPI_B) {
+                .Claimed { lease, value } => {
+                    let v = !value.is_empty() && win32_setupapi_b.op_setup_get_non_interactive_mode(value[0]) != 0i32
+                    tbl.release<Vec<win32_setupapi_b.SetupApiBState>>(SLOT_SETUPAPI_B, move lease, move value)
+                    .Some(v)
+                }
+                .Reentrant | .Invalid => .Some(false)
+                .Contended => .None
+            }
+        }
+        if fast is .Some(v) { return v }
+        let empty: [u64; 0] = []
+        let (rc, rep) = wd_peer_call_rep(SLOT_HEX_SETUPAPI_CORE, "setupapi.dll", "SetupGetNonInteractiveMode", empty, true)
+        rc == port_wave_abi.WAVE_HOST_OK && rep.r0 != 0u64
     }
     fn get_env(name: str) -> Option<str> { wb_get_env(name) }
     fn expand_env(text: str) -> Option<str> { wb_expand_env(text) }
@@ -73,7 +88,18 @@ priv layer WaveSetupApiCoreHost: win32_setupapi_core.SetupApiCoreHost needs {
     fn validate_owner_window(hwnd: u64) -> u32 {
         if hwnd == 0u64 { return 0u32 }
         let (ok, live) = wb_is_window(hwnd)
-        if ok && live { 0u32 } else { WB_ERR_INVALID_WINDOW }
+        if !ok || !live { return WB_ERR_INVALID_WINDOW }
+        let a: [u64; 2] = [hwnd, 0u64]
+        let (rc, rep) = wb_op(port_wave_abi.WAVE_OP_USER32_WINDOW_QUERY, 2u64, a)
+        if rc == port_wave_abi.WAVE_HOST_OK {
+            let wtid = wb_lo32(rep.r0)
+            if wtid != 0u32 {
+                if wb_pid_tid() is .Some((_, cur_tid)) && wtid != cur_tid {
+                    return 1408u32 // ERROR_WINDOW_OF_OTHER_THREAD
+                }
+            }
+        }
+        0u32
     }
     fn prompt_oem_disk(
         _flags: u32,
@@ -88,7 +114,7 @@ priv layer WaveSetupApiCoreHost: win32_setupapi_core.SetupApiCoreHost needs {
     ) -> bool fails { win32_setupapi_core.HostErr } {
         fail win32_setupapi_core.HostErr.of(WB_ERR_REQUIRES_INTERACTIVE)
     }
-    fn add_mini_icon(hbm_image: u64, hbm_mask: u64) -> i32 { wd_w25_add_mini_icon(hbm_image, hbm_mask) }
+    fn add_mini_icon(hbm_image: u64, hbm_mask: u64) -> i32 { wd_w25_add_mini_icon(sh, hbm_image, hbm_mask) }
 
     fn path_absolute(guest: str) -> str {
         if wb_vfs_full_path_w(guest) is .Ok(p) { return move p }
@@ -112,6 +138,24 @@ priv layer WaveSetupApiCoreHost: win32_setupapi_core.SetupApiCoreHost needs {
         }
         let is_dir = (attrs & WB_ATTR_DIR) != 0u32
         let (sec, nsec) = wb_ft_to_unix(mtime)
+        let dev: u64 = 0u64
+        let ino: u64 = 0u64
+        if !is_dir && !is_sym {
+            if wb_vfs_open_w(guest, 0u32, WB_FILE_SHARE_ALL, WB_OPEN_EXISTING, WB_ATTR_NORMAL) is .Ok(fh) {
+                if wb_scratch_alloc(64u64) is .Some(sc) {
+                    let fa: [u64; 2] = [fh, sc.0]
+                    let (frc, frep) = wb_op(port_wave_abi.WAVE_OP_VFS_SEEK_STAT, 11u64, fa)
+                    if frc == port_wave_abi.WAVE_HOST_OK && frep.r0 != 0u64 {
+                        dev = port_guest_mem.GuestMemSys.rd_u32(sc.0 + 28u64).to_u64()
+                        let hi = port_guest_mem.GuestMemSys.rd_u32(sc.0 + 44u64).to_u64()
+                        let lo = port_guest_mem.GuestMemSys.rd_u32(sc.0 + 48u64).to_u64()
+                        ino = (hi << 32u64) | lo
+                    }
+                    wb_scratch_free(sc)
+                }
+                let _ = wb_close_handle(fh)
+            }
+        }
         win32_setupapi_core.HostFileStat {
             is_file: !is_dir
             is_dir
@@ -119,8 +163,8 @@ priv layer WaveSetupApiCoreHost: win32_setupapi_core.SetupApiCoreHost needs {
             attrs
             size
             modified_ft: mtime
-            dev: 0u64
-            ino: 0u64
+            dev
+            ino
             mtime_sec: sec
             mtime_nsec: nsec
         }
@@ -453,7 +497,7 @@ priv layer WaveSetupApiCoreHost: win32_setupapi_core.SetupApiCoreHost needs {
         has_data: bool,
         data_bytes: [u8; 32],
     ) -> win32_setupapi_core.DriverScopeInfo fails { win32_setupapi_core.HostErr } {
-        wd_setup_query_driver_scope(set, has_data, data_bytes)?
+        wd_setup_query_driver_scope(sh, set, has_data, data_bytes)?
     }
     fn update_driver_scope_params(
         set: u64,
@@ -561,7 +605,7 @@ priv layer WaveSetupApiCoreHost: win32_setupapi_core.SetupApiCoreHost needs {
         let (rc, rep) = wb_dispatch_export_no_self(SLOT_HEX_SETUPAPI_CORE, "setupapi.dll", "CM_Get_DevNode_Registry_PropertyW", a)
         if rc != port_wave_abi.WAVE_HOST_OK { fail win32_setupapi_core.HostErr.of(WB_ERR_NOT_SUPPORTED) }
         let cr = wb_lo32(rep.r0)
-        if cr != 0u32 { fail win32_setupapi_core.HostErr.of(wb_cr_to_win32(cr)) }
+        if cr != 0u32 { fail win32_setupapi_core.HostErr.of(wd_cr_to_win32(cr)) }
         let got = std.num.min(port_guest_mem.GuestMemSys.rd_u32(len_va).to_u64(), 2048u64)
         win32_setupapi_core.HostRegValue {
             reg_type: port_guest_mem.GuestMemSys.rd_u32(ty_va)
@@ -639,12 +683,14 @@ priv layer WaveSetupApiBHost(
     }
 
     fn reg_open_key(root: u64, subkey: str, access: u32) -> (u32, u64) {
+        wd_w25_maybe_seed_classes(root, subkey)
         match wb_reg_open_w(root, subkey, access) {
             .Ok(h) => (0u32, h)
             .Err(e) => (e, 0u64)
         }
     }
     fn reg_create_key(root: u64, subkey: str, access: u32) -> (u32, u64, u32) {
+        wd_w25_maybe_seed_classes(root, subkey)
         match wb_reg_create_w(root, subkey, 0u32, access) {
             .Ok((h, disp)) => (0u32, h, disp)
             .Err(e) => (e, 0u64, 0u32)
@@ -652,7 +698,8 @@ priv layer WaveSetupApiBHost(
     }
     fn reg_close_key(hkey: u64) -> u32 { wb_reg_close(hkey) }
     fn reg_query_value(hkey: u64, name: str) -> (u32, u32, Vec<u8>) {
-        match wb_reg_query_w(hkey, .Some(name.clone())) {
+        let key_opt: Option<str> = if name.is_empty() { .None } else { .Some(name.clone()) }
+        match wb_reg_query_w(hkey, key_opt) {
             .Ok((ty, data)) => (0u32, ty, move data)
             .Err(e) => (e, 0u32, [])
         }
@@ -665,6 +712,7 @@ priv layer WaveSetupApiBHost(
         wb_reg_delete_key_w(root, subkey, recursive)
     }
     fn reg_enum_subkeys(root: u64, subkey: str) -> Vec<str> {
+        wd_w25_maybe_seed_classes(root, subkey)
         let .Ok(hk) = wb_reg_open_w(root, subkey, WB_KEY_READ) else { return [] }
         defer { let _ = wb_reg_close(hk) }
         let out: Vec<str> = []
@@ -841,7 +889,7 @@ priv layer WaveSetupApiBHost(
     fn inf_get_section_rows(hinf: u64, section: str) -> Option<Vec<win32_setupapi_b.InfRow>> {
         wd_setup_b_inf_rows(sh, hinf, section)
     }
-    fn inf_validate_win4(win_path: str) -> bool { wd_setup_b_inf_validate_win4(win_path) }
+    fn inf_validate_win4(win_path: str) -> bool { wd_setup_b_inf_validate_win4(sh, win_path) }
     fn get_file_version_info(win_path: str) -> Option<(u64, u16)> {
         let (ver, _, lang) = wb_file_version(win_path)?
         .Some((ver, lang))

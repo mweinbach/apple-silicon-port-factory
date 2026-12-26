@@ -46,10 +46,20 @@ pub struct InfSection {
 }
 
 /// Parsed INF document (including any appended INF files).
+/// Raw source metadata captured when opening or appending an `.inf` file so
+/// `win32-setupapi-core` can parse the same `HINF` across the direct/shard boundary.
+pub struct InfRawSource {
+    pub id: u64
+    pub filename: str
+    pub style: u32
+    pub bytes: Vec<u8>
+}
+
 pub struct InfFile {
     pub sections: Vec<InfSection>
     pub strings: Map<str, str>
     pub base_dir_win: str
+    pub sources: Vec<InfRawSource>
 }
 
 /// Create an empty `InfFile`.
@@ -58,6 +68,7 @@ pub fn InfFile.new() -> InfFile {
         sections: Vec.new()
         strings: Map.new()
         base_dir_win: ""
+        sources: Vec.new()
     }
 }
 
@@ -714,6 +725,14 @@ priv fn setup_open_inf_file_impl(
         }
     }
     inf.base_dir_win = win_parent_dir(norm_win)
+    let src_id = state.next_inf_source_id
+    state.next_inf_source_id += 1u64
+    inf.sources.push(InfRawSource {
+        id: src_id
+        filename: norm_win.clone()
+        style: inf_style
+        bytes: move raw_bytes
+    })
     if inf_class is .Some(expected) {
         let cls_err = check_inf_class(inf, expected)
         if cls_err != ERROR_SUCCESS {
@@ -824,8 +843,9 @@ priv fn setup_open_append_inf_file_impl(
 
     // Read and decode all files before mutating the open INF so failures stay clean.
     let decoded_texts: Vec<str> = Vec.with_capacity(files_to_append.len())
+    let raw_entries: Vec<(str, Vec<u8>)> = Vec.with_capacity(files_to_append.len())
     for fname in files_to_append.view_of() {
-        let (raw_bytes, _) = match read_inf_via_vfs(vfs, fname, base_dir) {
+        let (raw_bytes, norm_win) = match read_inf_via_vfs(vfs, fname, base_dir) {
             .Ok(r) => r
             .Err(code) => {
                 set_last_error(code)
@@ -846,13 +866,27 @@ priv fn setup_open_append_inf_file_impl(
             return WIN32_FALSE
         }
         decoded_texts.push(move text)
+        raw_entries.push((move norm_win, move raw_bytes))
     }
 
+    let first_id = state.next_inf_source_id
+    state.next_inf_source_id += raw_entries.len()
     let parse_res: Option<InfParseError> = state.inf_handles.get_mut(raw, |mut inf| {
+        let base_style = if !inf.sources.is_empty() { inf.sources[0].style } else { 0u32 }
         for text in decoded_texts.view_of() {
             if (try parse_inf_text_into(mut inf, text)) is .Err(pe) {
                 return pe
             }
+        }
+        for i in 0u64..raw_entries.len() {
+            let nm = raw_entries[i].0.clone()
+            let bs = raw_entries[i].1.slice(0u64, raw_entries[i].1.len())
+            inf.sources.push(InfRawSource {
+                id: first_id + i
+                filename: move nm
+                style: base_style
+                bytes: move bs
+            })
         }
         InfParseError { error_code: ERROR_SUCCESS, line: 0u32 }
     })

@@ -50,6 +50,7 @@ pub struct InfDoc {
 /// One open `HINF` handle stored inside `SetupApiCoreState`.
 pub struct InfHandleEntry {
     pub alive: bool
+    pub from_host: bool
     pub handle: u64
     pub files: Vec<InfDoc>
 }
@@ -607,7 +608,7 @@ pub fn insert_inf_doc(mut state: SetupApiCoreState, move doc: InfDoc) -> u64 {
     let files: Vec<InfDoc> = Vec.with_capacity(1u64)
     files.push(move doc)
     let slot = state.inf_handles.len()
-    state.inf_handles.push(InfHandleEntry { alive: true, handle: h, files })
+    state.inf_handles.push(InfHandleEntry { alive: true, from_host: false, handle: h, files })
     state.inf_index.insert(h, slot)
     h
 }
@@ -631,7 +632,7 @@ pub fn SetupApiCoreState.register_inf_bytes(
         let files: Vec<InfDoc> = Vec.with_capacity(1u64)
         files.push(move doc)
         let slot = state.inf_handles.len()
-        state.inf_handles.push(InfHandleEntry { alive: true, handle: hinf, files })
+        state.inf_handles.push(InfHandleEntry { alive: true, from_host: false, handle: hinf, files })
         state.inf_index.insert(hinf, slot)
     }
     .Ok(())
@@ -654,6 +655,38 @@ pub fn ensure_inf_slot(
 ) -> Result<u64, u32> needs { SetupApiCoreHost } {
     if hinf == 0u64 || hinf == INVALID_HANDLE_VALUE { return .Err(ERROR_INVALID_HANDLE) }
     if state.inf_index.lookup(hinf) is .Some(slot) && state.inf_handles[slot].alive {
+        if !state.inf_handles[slot].from_host {
+            return .Ok(slot)
+        }
+        let .Some(sources) = SetupApiCoreHost.get_inf_sources(hinf) else {
+            state.inf_handles[slot].alive = false
+            let _ = state.inf_index.remove(hinf)
+            return .Err(ERROR_INVALID_HANDLE)
+        }
+        if sources.len() == 0u64 {
+            state.inf_handles[slot].alive = false
+            let _ = state.inf_index.remove(hinf)
+            return .Err(ERROR_INVALID_HANDLE)
+        }
+        let same = sources.len() == state.inf_handles[slot].files.len()
+        if same {
+            for i in 0u64..sources.len() {
+                if sources[i].id != state.inf_handles[slot].files[i].id {
+                    same = false
+                    break
+                }
+            }
+        }
+        if same { return .Ok(slot) }
+        let docs: Vec<InfDoc> = Vec.with_capacity(sources.len())
+        for i in 0u64..sources.len() {
+            let src = sources[i]
+            match parse_inf_doc(src.id, src.filename, src.bytes.view_of(), .None, src.style) {
+                .Ok(d) => docs.push(d)
+                .Err(e) => return .Err(e.0)
+            }
+        }
+        state.inf_handles[slot].files = docs
         return .Ok(slot)
     }
     let .Some(sources) = SetupApiCoreHost.get_inf_sources(hinf) else {
@@ -669,7 +702,7 @@ pub fn ensure_inf_slot(
         }
     }
     let slot = state.inf_handles.len()
-    state.inf_handles.push(InfHandleEntry { alive: true, handle: hinf, files: docs })
+    state.inf_handles.push(InfHandleEntry { alive: true, from_host: true, handle: hinf, files: docs })
     state.inf_index.insert(hinf, slot)
     .Ok(slot)
 }

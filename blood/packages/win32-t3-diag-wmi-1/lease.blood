@@ -374,14 +374,138 @@ priv fn dw1_wer_report_submit_u(
     .Handled(hr_ret(S_OK))
 }
 
-/// Dispatch `WerpSubmitReportFromStore` (export `81`) and `WerReportSubmit`
-/// (replacement slot `3`) without holding `DiagWmi1State` across guest callbacks.
+priv fn dw1_werp_cancel_response_download_u(
+    handle: u64,
+) -> DiagWmi1UnlockedResult needs { DiagWmi1Host, DiagWmi1StateLease } {
+    let .Some(st) = DiagWmi1StateLease.take() else { return .StateUnavailable }
+    let dead = st.destroyed
+    let hr = if dead { S_OK } else { werp_cancel_response_download(st, handle) }
+    DiagWmi1StateLease.put(move st)
+    if dead { return .Fallback }
+    .Handled(hr_ret(hr))
+}
+
+priv fn dw1_resp_received_u(handle: u64, cid: u64) -> bool needs { DiagWmi1Host, DiagWmi1StateLease } {
+    let .Some(st) = DiagWmi1StateLease.take() else { return false }
+    let ok = resp_received(st, handle, cid)
+    DiagWmi1StateLease.put(move st)
+    ok
+}
+
+priv fn dw1_resp_fetch_body_u(
+    handle: u64,
+    url_va: u64,
+    output: u64,
+    post: bool,
+    cid: u64,
+) -> i32 needs { port_guest_mem.GuestMemSys, DiagWmi1Host, DiagWmi1StateLease } {
+    if url_va == 0u64 { return E_NOTIMPL }
+    let .Some(u) = read_wide_units_z(url_va, 2049u64) else { return E_INVALIDARG }
+    let .Some(url) = units_to_str_strict(u.view_of()) else { return E_INVALIDARG }
+    if url.is_empty() { return E_INVALIDARG }
+    if !url.starts_with("http://127.0.0.1:") { return E_NOTIMPL }
+    if !post && !resp_allow_http() { return E_INVALIDARG }
+    let has_file = output != INVALID_HANDLE_VALUE
+    if has_file {
+        if DiagWmi1Host.validate_response_file(output) is .Err(code) {
+            return resp_from_error(code)
+        }
+    }
+    let body: Vec<u8> = if post {
+        match resp_fresh_body() {
+            .Ok(b) => move b
+            .Err(e) => return e
+        }
+    } else { [] }
+    let resp = match DiagWmi1Host.local_http_request(url, post, body.view_of(), cid) {
+        .Ok(r) => move r
+        .Err(code) => {
+            if !dw1_resp_received_u(handle, cid) { return E_ABORT }
+            return resp_from_error(code)
+        }
+    }
+    if !dw1_resp_received_u(handle, cid) { return E_ABORT }
+    if resp.status == 200u32 {
+        if has_file {
+            let written = match DiagWmi1Host.write_response_file(output, resp.body.view_of()) {
+                .Ok(w) => w
+                .Err(code) => return resp_from_error(code)
+            }
+            if written.to_u64() != resp.body.len() { return resp_from_error(ERROR_DISK_FULL) }
+        }
+        return S_OK
+    }
+    if resp.status == 404u32 || resp.status == 500u32 { return E_BUSY }
+    E_FAIL
+}
+
+priv fn dw1_resp_fetch_u(
+    handle: u64,
+    url_va: u64,
+    output: u64,
+    post: bool,
+) -> DiagWmi1UnlockedResult needs { port_guest_mem.GuestMemSys, DiagWmi1Host, DiagWmi1StateLease } {
+    let .Some(st0) = DiagWmi1StateLease.take() else { return .StateUnavailable }
+    if st0.destroyed {
+        DiagWmi1StateLease.put(move st0)
+        return .Fallback
+    }
+    if output == 0u64 || (!post && url_va == 0u64) {
+        DiagWmi1StateLease.put(move st0)
+        return .Handled(hr_ret(E_INVALIDARG))
+    }
+    let .Some(ri) = find_report_slot(st0, handle) else {
+        DiagWmi1StateLease.put(move st0)
+        return .Handled(hr_ret(E_INVALIDARG))
+    }
+    if st0.reports[ri].report.download_cancel_id != 0u64 {
+        DiagWmi1StateLease.put(move st0)
+        return .Handled(hr_ret(E_BUSY))
+    }
+    if post && st0.reports[ri].report.store_loaded {
+        DiagWmi1StateLease.put(move st0)
+        return .Handled(hr_ret(E_NOTIMPL))
+    }
+    let cid = st0.next_download_cancel_id
+    st0.next_download_cancel_id = wrap_add64(cid, 1u64)
+    if st0.next_download_cancel_id == 0u64 { st0.next_download_cancel_id = 1u64 }
+    st0.reports[ri].report.download_cancel_id = cid
+    DiagWmi1StateLease.put(move st0)
+
+    let hr = dw1_resp_fetch_body_u(handle, url_va, output, post, cid)
+
+    if DiagWmi1StateLease.take() is .Some(st_end) {
+        if find_report_slot(st_end, handle) is .Some(ri_end) {
+            if st_end.reports[ri_end].report.download_cancel_id == cid {
+                st_end.reports[ri_end].report.download_cancel_id = 0u64
+            }
+        }
+        DiagWmi1StateLease.put(move st_end)
+    }
+    .Handled(hr_ret(hr))
+}
+
+/// Dispatch `WerpSubmitReportFromStore` (export `81`), `WerReportSubmit`
+/// (replacement slot `3`), and `Werp{Cancel,Download}Response*` without holding
+/// `DiagWmi1State` across guest callbacks or loopback HTTP I/O.
 pub fn try_dispatch_unlocked(
     va: u64,
     a: Win64Args,
 ) -> DiagWmi1UnlockedResult needs { port_guest_mem.GuestMemSys, DiagWmi1Host, DiagWmi1StateLease } {
-    if export_id_from_va(DISPATCH_BASE, DISPATCH_STRIDE, va) == .Some((WER_BASE_ID + 77u64).to_u32()) {
-        return dw1_werp_submit_from_store_u(a.rcx, a.rdx, a.r8, a.r9, a.arg(4u64), low_u32(a.arg(5u64)), a.arg(6u64))
+    if export_id_from_va(DISPATCH_BASE, DISPATCH_STRIDE, va) is .Some(id) {
+        let base = WER_BASE_ID.to_u32()
+        if id == base + 27u32 {
+            return dw1_werp_cancel_response_download_u(a.rcx)
+        }
+        if id == base + 32u32 {
+            return dw1_resp_fetch_u(a.rcx, a.r8, a.rdx, true)
+        }
+        if id == base + 33u32 {
+            return dw1_resp_fetch_u(a.rcx, a.rdx, a.r8, false)
+        }
+        if id == base + 77u32 {
+            return dw1_werp_submit_from_store_u(a.rcx, a.rdx, a.r8, a.r9, a.arg(4u64), low_u32(a.arg(5u64)), a.arg(6u64))
+        }
     }
     if wer_repl_slot_from_va(DISPATCH_BASE, DISPATCH_STRIDE, va) == .Some(3u32) {
         return dw1_wer_report_submit_u(a.rcx, low_u32(a.rdx), low_u32(a.r8), a.r9)

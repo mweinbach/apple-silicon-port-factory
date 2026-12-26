@@ -9,8 +9,6 @@ priv const WD_SLOT_HEX_WMI_1: u64 = 0xB0u64
 priv const WD_SLOT_HEX_WMI_2: u64 = 0xB1u64
 priv const WD_SLOT_HEX_WMI_3: u64 = 0xB2u64
 
-priv const WD_PEER_FLAG_PRESERVE_LE: u16 = 8u16
-priv const WD_REG_MULTI_SZ: u32 = 7u32
 priv const WD_HKEY_CURRENT_USER: u64 = 0xFFFF_FFFF_8000_0001u64
 priv const WD_CONTEXT_SIZE: u64 = 1232u64
 priv const WD_ERR_OP_ABORTED: u32 = 995u32
@@ -50,8 +48,11 @@ priv fn wd_peer_call_rep(
     key.push_byte(0u8)
     key.push_str(sym)
     let req = port_wave_abi.WaveHostReq.for_op(port_wave_abi.WAVE_OP_SHARD_PEER_CALL)
-    req.subop = if preserve_le { 3u64 } else { 2u64 }
-    req.flags = if preserve_le { WD_PEER_FLAG_PRESERVE_LE } else { 0u16 }
+    // Always invoke subop 2 with flags 0 so `wave_host_entry_inner` populates
+    // `rep.win32_err` from the peer's `LastError`; `wb_call_bufs(..., preserve_le)`
+    // handles saving, clearing, and restoring the caller's `TLS_SLOT_LAST_ERROR`.
+    req.subop = 2u64
+    req.flags = 0u16
     req.reserved = caller_slot
     let rep = port_wave_abi.WaveHostRep.zero()
     let empty: [u8; 0] = []
@@ -675,8 +676,15 @@ priv fn wd_setup_take_ownership(path: str) needs {
     if !wb_stage_bytes(p_va, enc.view_of()) { fail win32_setupapi_core.HostErr.of(WB_ERR_INVALID_PARAMETER) }
     let ga: [u64; 5] = [tok, 4u64, own_va, 512u64, need_va] // TokenOwner
     let (grc, grep) = wb_op(port_wave_abi.WAVE_OP_SEC_TOKEN_INFO, 0u64, ga)
-    if grc != port_wave_abi.WAVE_HOST_OK || grep.r0 == 0u64 {
-        fail win32_setupapi_core.HostErr.of(wb_err_or(grep.win32_err, WB_ERR_ACCESS_DENIED))
+    let got_owner = grc == port_wave_abi.WAVE_HOST_OK && grep.r0 != 0u64
+    if !got_owner {
+        // Fallback to `TokenUser` (1) when `TokenOwner` (4) is unimplemented;
+        // both start with `PSID` at offset 0.
+        let ua: [u64; 5] = [tok, 1u64, own_va, 512u64, need_va]
+        let (urc, urep) = wb_op(port_wave_abi.WAVE_OP_SEC_TOKEN_INFO, 0u64, ua)
+        if urc != port_wave_abi.WAVE_HOST_OK || urep.r0 == 0u64 {
+            fail win32_setupapi_core.HostErr.of(wb_err_or(grep.win32_err, WB_ERR_ACCESS_DENIED))
+        }
     }
     let owner_sid = port_guest_mem.GuestMemSys.rd_u64(own_va)
     let ia: [u64; 2] = [sd_va, 1u64]

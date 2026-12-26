@@ -443,7 +443,9 @@ pub fn export_id_from_va(base: u64, stride: u64, va: u64) -> Option<u32> {
 
 /// True iff `va` is a default dispatch token or `PROP_PAGE_CB_VA`.
 pub fn is_dispatch_va(va: u64) -> bool {
-    va == PROP_PAGE_CB_VA || export_id_from_va(DISPATCH_BASE, DISPATCH_STRIDE, va).is_some()
+    va == PROP_PAGE_CB_VA
+        || is_internal_w25_va(va)
+        || export_id_from_va(DISPATCH_BASE, DISPATCH_STRIDE, va).is_some()
 }
 
 priv fn has_direct_non_stub(reg: win32_abi_core.DllRegistry, name: str) -> bool {
@@ -729,10 +731,10 @@ priv fn dispatch_200_299(
         201u32 => .Some(if cm_local_machine(st, win64_arg(a, 6u64)) { (op_cm_set_device_interface_property(st, a.rcx, a.rdx, low_u32(a.r8), a.r9, low_u32(win64_arg(a, 4u64)), low_u32(win64_arg(a, 5u64)))).to_u64() } else { CR_CALL_NOT_IMPLEMENTED.to_u64() })
         202u32 => .Some((op_cm_set_hw_prof(low_u32(a.rcx), low_u32(a.rdx))).to_u64())
         203u32 => .Some(if cm_local_machine(st, a.r8) { (op_cm_set_hw_prof(low_u32(a.rcx), low_u32(a.rdx))).to_u64() } else { CR_CALL_NOT_IMPLEMENTED.to_u64() })
-        204u32 => .Some((op_cm_set_hw_prof_flags(st, a.rcx, low_u32(a.rdx), low_u32(a.r8), low_u32(a.r9), false)).to_u64())
-        205u32 => .Some((op_cm_set_hw_prof_flags(st, a.rcx, low_u32(a.rdx), low_u32(a.r8), low_u32(a.r9), true)).to_u64())
-        206u32 => .Some(if cm_local_machine(st, win64_arg(a, 4u64)) { (op_cm_set_hw_prof_flags(st, a.rcx, low_u32(a.rdx), low_u32(a.r8), low_u32(a.r9), false)).to_u64() } else { CR_CALL_NOT_IMPLEMENTED.to_u64() })
-        207u32 => .Some(if cm_local_machine(st, win64_arg(a, 4u64)) { (op_cm_set_hw_prof_flags(st, a.rcx, low_u32(a.rdx), low_u32(a.r8), low_u32(a.r9), true)).to_u64() } else { CR_CALL_NOT_IMPLEMENTED.to_u64() })
+        204u32 => .Some((op_cm_set_hw_prof_flags(st, a.rcx, low_u32(a.r8), low_u32(a.rdx), low_u32(a.r9), false)).to_u64())
+        205u32 => .Some((op_cm_set_hw_prof_flags(st, a.rcx, low_u32(a.r8), low_u32(a.rdx), low_u32(a.r9), true)).to_u64())
+        206u32 => .Some(if cm_local_machine(st, win64_arg(a, 4u64)) { (op_cm_set_hw_prof_flags(st, a.rcx, low_u32(a.r8), low_u32(a.rdx), low_u32(a.r9), false)).to_u64() } else { CR_CALL_NOT_IMPLEMENTED.to_u64() })
+        207u32 => .Some(if cm_local_machine(st, win64_arg(a, 4u64)) { (op_cm_set_hw_prof_flags(st, a.rcx, low_u32(a.r8), low_u32(a.rdx), low_u32(a.r9), true)).to_u64() } else { CR_CALL_NOT_IMPLEMENTED.to_u64() })
         208u32 => .Some((op_cm_setup_devnode(st, low_u32(a.rcx), low_u32(a.rdx))).to_u64())
         209u32 => .Some(if cm_local_machine(st, a.r8) { (op_cm_setup_devnode(st, low_u32(a.rcx), low_u32(a.rdx))).to_u64() } else { CR_CALL_NOT_IMPLEMENTED.to_u64() })
         210u32 => .Some((op_cm_test_range_available(st, a.rcx, a.rdx, a.r8, low_u32(a.r9))).to_u64())
@@ -1000,6 +1002,9 @@ pub fn dispatch_va_with_host(
     if st.destroyed { return .None }
     if va == PROP_PAGE_CB_VA {
         return .Some(bool_rax(dispatch_prop_page_cb(mut st, a.rcx, a.rdx)))
+    }
+    if dispatch_internal_w25(mut st, va, a) is .Some(rax) {
+        return .Some(rax)
     }
     let .Some(id) = export_id_from_va(base, stride, va) else { return .None }
     dispatch_by_id_with_host(mut st, id, a)

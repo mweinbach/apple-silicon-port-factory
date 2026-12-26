@@ -1,0 +1,331 @@
+// SPDX-License-Identifier: MIT OR Apache-2.0
+/// Wave 25 pre/post `setupapi.dll` / `cfgmgr32.dll` dispatch bridge around
+/// direct `win32-setupapi` (`ext.setupapi`) in `ext_dispatch.blood`.
+///
+/// Mirrors `SetupOpenInfFile*` / `SetupOpenAppendInfFile*` / `SetupCloseInfFile`
+/// handles into `WDIR_SLOT_SHARED_HANDLES` (`WD_W25_KIND_INF_SRC`) and forwards
+/// `HDEVINFO` / `DEVINST` / `CM_Locate_DevNode*` calls not owned by direct
+/// `win32-setupapi` to `win32-setupapi-b` internal tokens in `WSHARD_DIAG`.
+/// Every `WSHARD_DIAG` call runs strictly outside the `ext.setupapi` lock.
+namespace port_runner
+
+priv const SETUPAPI_W25_KIND_INF_SRC: u64 = 0x2512_0003u64
+priv const SETUPAPI_W25_INF_EXT_FLAG: u64 = 0x8000_0000u64
+priv const SETUPAPI_W25_B_BASE: u64 = 0xFFFF_4000_1002_0000u64
+priv const SETUPAPI_W25_B_STRIDE: u64 = 16u64
+priv const SETUPAPI_W25_CR_NO_SUCH_DEVNODE: u64 = 13u64
+priv const SETUPAPI_W25_INVALID_HANDLE: u64 = 0xFFFF_FFFF_FFFF_FFFFu64
+priv const SETUPAPI_W25_DISPLAY_DEVINST: u64 = 0x4450_0001u64
+
+priv enum SetupApiW25Out {
+    Action(DispatchAction)
+    Value(Option<u64>)
+}
+
+priv fn setupapi_w25_call_b(
+    slot: u64,
+    rcx: u64,
+    rdx: u64,
+    r8: u64,
+    r9: u64,
+    rsp: u64,
+) -> Option<u64> needs { RunnerHostServices, RunnerBaseLayers } {
+    let va = SETUPAPI_W25_B_BASE + slot * SETUPAPI_W25_B_STRIDE
+    if !W2Dispatch.call_w2_shard_contains(WSHARD_DIAG, va) { return .None }
+    let host_ctx = RunnerThreadLocal.get_wave_ctx()
+    match W2Dispatch.call_w2_shard(
+        WSHARD_DIAG, host_ctx, va,
+        rcx, rdx, r8, r9, rsp,
+        0u64, 0u64, 0u64, 0u64, 0u64, 0u64, 0u64, 0u64,
+    ) {
+        .Continue(rax) => .Some(rax)
+        _ => .None
+    }
+}
+
+priv fn setupapi_w25_shared_put(
+    guest_key: u64,
+    native_val: u64,
+    flags: u64,
+    move extra: Vec<u8>,
+) needs { RunnerHostServices, RunnerBaseLayers } {
+    let .Some(ctx) = wave_host_ctx_clone(RunnerThreadLocal.get_wave_ctx()) else { return }
+    let dh = shard_table_direct_handle(ctx.shards)
+    if dh != 0u64 {
+        if port_wave_abi.shared_table_clone(dh) is .Some(sh) {
+            let key = wave_shared_handle_key(SETUPAPI_W25_KIND_INF_SRC, guest_key)
+            let payload = move extra
+            sh.with { tbl =>
+                if tbl.claim<WaveSharedHandleTable>(WDIR_SLOT_SHARED_HANDLES, 0u64) is .Claimed { lease, value } {
+                    value.entries.insert(key.clone(), WaveSharedHandleEntry {
+                        native_val
+                        flags
+                        extra: std.mem.replace(mut payload, [])
+                    })
+                    tbl.release<WaveSharedHandleTable>(WDIR_SLOT_SHARED_HANDLES, move lease, move value)
+                }
+            }
+            port_wave_abi.shared_table_release(move sh)
+        }
+    }
+    close_wave_host_ctx(move ctx)
+}
+
+priv fn setupapi_w25_shared_del(guest_key: u64) needs { RunnerHostServices, RunnerBaseLayers } {
+    let .Some(ctx) = wave_host_ctx_clone(RunnerThreadLocal.get_wave_ctx()) else { return }
+    let dh = shard_table_direct_handle(ctx.shards)
+    if dh != 0u64 {
+        if port_wave_abi.shared_table_clone(dh) is .Some(sh) {
+            let key = wave_shared_handle_key(SETUPAPI_W25_KIND_INF_SRC, guest_key)
+            sh.with { tbl =>
+                if tbl.claim<WaveSharedHandleTable>(WDIR_SLOT_SHARED_HANDLES, 0u64) is .Claimed { lease, value } {
+                    let _ = value.entries.remove(key)
+                    tbl.release<WaveSharedHandleTable>(WDIR_SLOT_SHARED_HANDLES, move lease, move value)
+                }
+            }
+            port_wave_abi.shared_table_release(move sh)
+        }
+    }
+    close_wave_host_ctx(move ctx)
+}
+
+priv fn setupapi_w25_encode_sources(
+    sources: [win32_setupapi.InfRawSource],
+    inline_bytes: bool,
+) -> Vec<u8> {
+    let b = std.bytes.Bytes.new()
+    b.push_u32_le(sources.len().to_u32())
+    for i in 0u64..sources.len() {
+        let s = sources[i]
+        b.push_u64_le(s.id)
+        b.push_u32_le(s.style)
+        b.push_u32_le(s.filename.len().to_u32())
+        b.push_str(s.filename)
+        if inline_bytes {
+            b.push_u32_le(s.bytes.len().to_u32())
+            b.push_bytes(s.bytes.view_of())
+        } else {
+            b.push_u32_le(0xFFFF_FFFFu32)
+        }
+    }
+    std.bytes.Bytes.into_vec(move b)
+}
+
+priv fn setupapi_w25_mirror_inf(hinf: u64, sources: [win32_setupapi.InfRawSource]) needs {
+    RunnerHostServices,
+    RunnerBaseLayers,
+} {
+    if sources.is_empty() { return }
+    if sources.len() == 1u64 {
+        let s = sources[0]
+        if 4u64 + s.filename.len() + s.bytes.len() <= WAVE_MAX_SHARED_EXTRA {
+            let b = std.bytes.Bytes.with_capacity(4u64 + s.filename.len() + s.bytes.len())
+            b.push_u32_le(s.filename.len().to_u32())
+            b.push_str(s.filename)
+            b.push_bytes(s.bytes.view_of())
+            setupapi_w25_shared_put(hinf, s.id, s.style.to_u64(), std.bytes.Bytes.into_vec(move b))
+            return
+        }
+    }
+    let packed = setupapi_w25_encode_sources(sources, true)
+    if packed.len() <= WAVE_MAX_SHARED_EXTRA {
+        setupapi_w25_shared_put(hinf, sources[0].id, sources[0].style.to_u64() | SETUPAPI_W25_INF_EXT_FLAG, move packed)
+        return
+    }
+    let refs = setupapi_w25_encode_sources(sources, false)
+    if refs.len() <= WAVE_MAX_SHARED_EXTRA {
+        setupapi_w25_shared_put(hinf, sources[0].id, sources[0].style.to_u64() | SETUPAPI_W25_INF_EXT_FLAG, move refs)
+    }
+}
+
+priv fn setupapi_w25_devinfo_slot(idx: u64) -> Option<u64> {
+    match idx {
+        2u64 => .Some(0u64)   // SetupDiDestroyDeviceInfoList
+        3u64 => .Some(1u64)   // SetupDiEnumDeviceInfo
+        4u64 => .Some(8u64)   // SetupDiEnumDeviceInterfaces
+        5u64 => .Some(9u64)   // SetupDiGetDeviceInterfaceDetailA
+        6u64 => .Some(10u64)  // SetupDiGetDeviceInterfaceDetailW
+        7u64 => .Some(4u64)   // SetupDiGetDeviceRegistryPropertyA
+        8u64 => .Some(5u64)   // SetupDiGetDeviceRegistryPropertyW
+        9u64 => .Some(2u64)   // SetupDiGetDeviceInstanceIdA
+        10u64 => .Some(3u64)  // SetupDiGetDeviceInstanceIdW
+        11u64 => .Some(6u64)  // SetupDiGetDevicePropertyW
+        12u64 => .Some(7u64)  // SetupDiOpenDevRegKey
+        _ => .None
+    }
+}
+
+priv fn setupapi_w25_cm_slot(idx: u64) -> Option<(u64, u32)> {
+    match idx {
+        36u64 => .Some((13u64, 1u32)) // CM_Get_Device_ID_Size (arg1 = devinst)
+        37u64 => .Some((14u64, 0u32)) // CM_Get_Device_IDA (arg0 = devinst)
+        38u64 => .Some((15u64, 0u32)) // CM_Get_Device_IDW (arg0 = devinst)
+        39u64 => .Some((19u64, 1u32)) // CM_Get_Parent (arg1 = devinst)
+        44u64 => .Some((16u64, 0u32)) // CM_Get_DevNode_PropertyW (arg0 = devinst)
+        _ => .None
+    }
+}
+
+priv fn dispatch_setupapi_w25(
+    h: RunnerHandle,
+    ext: ExtHandle,
+    va: u64,
+    rcx: u64,
+    rdx: u64,
+    r8: u64,
+    r9: u64,
+    rsp: u64,
+) -> SetupApiW25Out needs { RunnerHostServices, RunnerBaseLayers } {
+    let .Some(vfs) = make_vfs_snapshot(h) else {
+        return .Action(.Stop(.Fault { exit_code: EXIT_FAULT, reason: "setupapi VFS unavailable" }))
+    }
+    let idx_opt = win32_setupapi.export_index_from_va(va)
+    // `CM_Locate_DevNode{A,W}(out, NULL, flags)` returns `win32-setupapi-b` root `0x4450_0000`.
+    if idx_opt is .Some(42u64 | 43u64) && rdx == 0u64 {
+        let slot = if idx_opt == .Some(42u64) { 11u64 } else { 12u64 }
+        if setupapi_w25_call_b(slot, rcx, rdx, r8, r9, rsp) is .Some(rax) {
+            return .Value(.Some(rax))
+        }
+    }
+    let st = match std.sync.Shared.with(ext.inner, { ex_h => take_lazy(ex_h.setupapi) }) {
+        .Ready(s) => move s
+        .Init => win32_setupapi.SetupApiState.with_default_devices()
+        .Busy => return .Action(reentrant_busy_action(h, "win32-setupapi"))
+    }
+    // Keep the seeded primary display adapter's instance ID aligned with the
+    // live host adapter exposed by `win32-setupapi-b` (e.g. `DevCreateObjectQuery`).
+    // Skip when already inside `WSHARD_DIAG` (e.g. `wd_setup_b_hid_devices`
+    // calling `SetupDiGetClassDevsW` while holding slot `0x10`) or when querying
+    // device interfaces (`DIGCF_DEVICEINTERFACE = 0x10`).
+    let want_disp_sync = if idx_opt is .Some(0u64 | 1u64) && (r9 & 0x10u64) == 0u64 {
+        let entered = port_wave_abi.depth_enter(WSHARD_DIAG.to_u32())
+        let _ = port_wave_abi.depth_leave(WSHARD_DIAG.to_u32())
+        if entered && win32_setupapi.has_default_display_id(st) {
+            if rcx == 0u64 {
+                true
+            } else {
+                let lo = (try port_guest_mem.probe_ld64(rcx)).ok() ?? 0u64
+                let hi = (try port_guest_mem.probe_ld64(rcx + 8u64)).ok() ?? 0u64
+                lo == 0x11CE_E325_4D36_E968u64 && hi == 0x1803_E12B_0008_C1BFu64
+            }
+        } else {
+            false
+        }
+    } else {
+        false
+    }
+    if want_disp_sync {
+        put_ext_lazy_with(ext, move st) { ex_h, sg_h => put_lazy_staged(ex_h.setupapi, sg_h) }
+        let live_id = ""
+        if (try port_guest_mem.vm_alloc(0u64, 16384u64, port_guest_mem.PROT_RW, false)) is .Ok(sc) {
+            port_guest_mem.GuestMemSys.zero(sc, 520u64)
+            if setupapi_w25_call_b(15u64, SETUPAPI_W25_DISPLAY_DEVINST, sc, 260u64, 0u64, 0u64) == .Some(0u64) {
+                live_id = (try win32_rt_base.read_wstr_u16_lossy(sc, 260u64)).ok() ?? ""
+            }
+            let _ = (try port_guest_mem.vm_free(sc, 16384u64)).is_ok()
+        }
+        st = match std.sync.Shared.with(ext.inner, { ex_h => take_lazy(ex_h.setupapi) }) {
+            .Ready(s) => move s
+            .Init => win32_setupapi.SetupApiState.with_default_devices()
+            .Busy => return .Action(reentrant_busy_action(h, "win32-setupapi"))
+        }
+        if !live_id.is_empty() {
+            win32_setupapi.sync_display_instance_id(mut st, live_id)
+        }
+    }
+    if idx_opt is .Some(idx) {
+        if setupapi_w25_devinfo_slot(idx) is .Some(slot) {
+            if rcx != 0u64 && rcx != SETUPAPI_W25_INVALID_HANDLE
+                && !win32_setupapi.has_devinfo_set(st, rcx)
+            {
+                put_ext_lazy_with(ext, move st) { ex_h, sg_h => put_lazy_staged(ex_h.setupapi, sg_h) }
+                if setupapi_w25_call_b(slot, rcx, rdx, r8, r9, rsp) is .Some(rax) {
+                    return .Value(.Some(rax))
+                }
+                let st2 = match std.sync.Shared.with(ext.inner, { ex_h => take_lazy(ex_h.setupapi) }) {
+                    .Ready(s) => move s
+                    .Init => win32_setupapi.SetupApiState.with_default_devices()
+                    .Busy => return .Action(reentrant_busy_action(h, "win32-setupapi"))
+                }
+                let args = win32_setupapi.Win64Args.from_regs(rcx, rdx, r8, r9, rsp)
+                let res = win32_setupapi.dispatch_setupapi_id(mut st2, vfs, va, args)
+                put_ext_lazy_with(ext, move st2) { ex_h, sg_h => put_lazy_staged(ex_h.setupapi, sg_h) }
+                return .Value(res)
+            }
+        }
+        if setupapi_w25_cm_slot(idx) is .Some((slot, arg_pos)) {
+            let devinst = if arg_pos == 0u32 { (rcx & 0xFFFF_FFFFu64).to_u32() } else { (rdx & 0xFFFF_FFFFu64).to_u32() }
+            if devinst != 0u32 && !win32_setupapi.has_devinst(st, devinst) {
+                put_ext_lazy_with(ext, move st) { ex_h, sg_h => put_lazy_staged(ex_h.setupapi, sg_h) }
+                if setupapi_w25_call_b(slot, rcx, rdx, r8, r9, rsp) is .Some(rax) {
+                    return .Value(.Some(rax))
+                }
+                let st2 = match std.sync.Shared.with(ext.inner, { ex_h => take_lazy(ex_h.setupapi) }) {
+                    .Ready(s) => move s
+                    .Init => win32_setupapi.SetupApiState.with_default_devices()
+                    .Busy => return .Action(reentrant_busy_action(h, "win32-setupapi"))
+                }
+                let args = win32_setupapi.Win64Args.from_regs(rcx, rdx, r8, r9, rsp)
+                let res = win32_setupapi.dispatch_setupapi_id(mut st2, vfs, va, args)
+                put_ext_lazy_with(ext, move st2) { ex_h, sg_h => put_lazy_staged(ex_h.setupapi, sg_h) }
+                return .Value(res)
+            }
+        }
+    }
+    let args = win32_setupapi.Win64Args.from_regs(rcx, rdx, r8, r9, rsp)
+    let res = win32_setupapi.dispatch_setupapi_id(mut st, vfs, va, args)
+    let mirror: Option<(u64, Vec<win32_setupapi.InfRawSource>)> = if idx_opt is .Some(15u64 | 16u64) {
+        if res is .Some(hinf) && hinf != SETUPAPI_W25_INVALID_HANDLE && hinf != 0u64 {
+            match win32_setupapi.get_inf_sources_snapshot(st, hinf) {
+                .Some(srcs) => .Some((hinf, move srcs))
+                .None => .None
+            }
+        } else { .None }
+    } else if idx_opt is .Some(17u64 | 18u64) {
+        if res is .Some(ok) && ok != 0u64 && rdx != 0u64 && rdx != SETUPAPI_W25_INVALID_HANDLE {
+            match win32_setupapi.get_inf_sources_snapshot(st, rdx) {
+                .Some(srcs) => .Some((rdx, move srcs))
+                .None => .None
+            }
+        } else { .None }
+    } else {
+        .None
+    }
+    put_ext_lazy_with(ext, move st) { ex_h, sg_h => put_lazy_staged(ex_h.setupapi, sg_h) }
+    if mirror is .Some((hinf, srcs)) {
+        setupapi_w25_mirror_inf(hinf, srcs.view_of())
+    } else if idx_opt == .Some(19u64) && rcx != 0u64 && rcx != SETUPAPI_W25_INVALID_HANDLE {
+        setupapi_w25_shared_del(rcx)
+    } else if idx_opt is .Some(42u64 | 43u64) && res == .Some(SETUPAPI_W25_CR_NO_SUCH_DEVNODE) {
+        let slot = if idx_opt == .Some(42u64) { 11u64 } else { 12u64 }
+        if setupapi_w25_call_b(slot, rcx, rdx, r8, r9, rsp) is .Some(rax) {
+            return .Value(.Some(rax))
+        }
+    } else if idx_opt is .Some(13u64 | 14u64) && res == .Some(0u64) {
+        let slot = if idx_opt == .Some(13u64) { 17u64 } else { 18u64 }
+        if setupapi_w25_call_b(slot, rcx, rdx, r8, r9, rsp) is .Some(rax) {
+            return .Value(.Some(rax))
+        }
+    } else if idx_opt is .Some(45u64 | 46u64) {
+        let empty = res == .Some(0u64) && rcx != 0u64 && ((try port_guest_mem.probe_ld32(rcx)).ok() ?? 0u32) <= 1u32
+        if empty || res == .Some(SETUPAPI_W25_CR_NO_SUCH_DEVNODE) {
+            let slot = if idx_opt == .Some(45u64) { 20u64 } else { 21u64 }
+            if setupapi_w25_call_b(slot, rcx, rdx, r8, r9, rsp) is .Some(rax) {
+                return .Value(.Some(rax))
+            }
+        }
+    } else if idx_opt is .Some(47u64 | 48u64) {
+        let wide = idx_opt == .Some(48u64)
+        let empty = res == .Some(0u64) && r8 != 0u64 && r9 != 0u64 && (
+            if wide { ((try port_guest_mem.probe_ld16(r8)).ok() ?? 1u16) == 0u16 }
+            else { ((try port_guest_mem.probe_ld8(r8)).ok() ?? 1u8) == 0u8 }
+        )
+        if empty || res == .Some(SETUPAPI_W25_CR_NO_SUCH_DEVNODE) {
+            let slot = if wide { 23u64 } else { 22u64 }
+            if setupapi_w25_call_b(slot, rcx, rdx, r8, r9, rsp) is .Some(rax) {
+                return .Value(.Some(rax))
+            }
+        }
+    }
+    .Value(res)
+}

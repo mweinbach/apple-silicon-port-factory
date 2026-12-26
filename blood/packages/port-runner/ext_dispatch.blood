@@ -3607,17 +3607,10 @@ priv fn dispatch_ext_core_sys(
             finish_opt_u64(h, target, res)
         }
         .SetupApi(va) => {
-            let .Some(vfs) = make_vfs_snapshot(h) else {
-                return .Stop(.Fault { exit_code: EXIT_FAULT, reason: "setupapi VFS unavailable" })
+            let res = match dispatch_setupapi_w25(h, ext, va, rcx, rdx, r8, r9, rsp) {
+                .Action(act) => return move act
+                .Value(v) => v
             }
-            let st = match std.sync.Shared.with(ext.inner, { ex_h => take_lazy(ex_h.setupapi) }) {
-                .Ready(s) => move s
-                .Init => win32_setupapi.SetupApiState.with_default_devices()
-                .Busy => return reentrant_busy_action(h, "win32-setupapi")
-            }
-            let args = win32_setupapi.Win64Args.from_regs(rcx, rdx, r8, r9, rsp)
-            let res = win32_setupapi.dispatch_setupapi_id(mut st, vfs, va, args)
-            put_ext_lazy_with(ext, move st) { ex_h, sg_h => put_lazy_staged(ex_h.setupapi, sg_h) }
             finish_opt_u64(h, target, res)
         }
         .SystemMisc(va) => {

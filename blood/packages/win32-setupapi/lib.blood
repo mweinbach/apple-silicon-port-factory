@@ -506,6 +506,7 @@ pub struct SetupApiState {
     priv devinfo_handles: win32_rt_base.HandleTable<DevInfoSet>
     priv inf_handles: win32_rt_base.HandleTable<InfFile>
     priv synced_hid_devinsts: Vec<u32>
+    priv next_inf_source_id: u64
     priv destroyed: bool
 }
 
@@ -516,8 +517,77 @@ pub fn SetupApiState.new() -> SetupApiState {
         devinfo_handles: win32_rt_base.HandleTable.new()
         inf_handles: win32_rt_base.HandleTable.new()
         synced_hid_devinsts: Vec.new()
+        next_inf_source_id: 1u64
         destroyed: false
     }
+}
+
+/// True iff `hdevinfo` is a live `HDEVINFO` handle owned by `win32_setupapi`.
+pub fn has_devinfo_set(state: SetupApiState, hdevinfo: u64) -> bool {
+    let .Some(raw) = untag_handle(hdevinfo, HDEVINFO_HANDLE_TAG) else { return false }
+    state.devinfo_handles.get(raw).is_some()
+}
+
+/// True iff `devinst` is a device node present in `win32_setupapi`'s `DeviceTree`.
+pub fn has_devinst(state: SetupApiState, devinst: u32) -> bool {
+    state.devices.get_device(devinst).is_some()
+}
+
+/// Clone the raw `.inf` source list for `hinf` (for cross-shard `HINF` mirroring).
+pub fn get_inf_sources_snapshot(state: SetupApiState, hinf: u64) -> Option<Vec<InfRawSource>> {
+    let .Some(raw) = untag_handle(hinf, HINF_HANDLE_TAG) else { return .None }
+    let .Some(inf) = state.inf_handles.get(raw) else { return .None }
+    let out: Vec<InfRawSource> = Vec.with_capacity(inf.sources.len())
+    for i in 0u64..inf.sources.len() {
+        let s = inf.sources[i]
+        out.push(InfRawSource {
+            id: s.id
+            filename: s.filename.clone()
+            style: s.style
+            bytes: s.bytes.slice(0u64, s.bytes.len())
+        })
+    }
+    .Some(move out)
+}
+
+/// True iff `win32_setupapi`'s seeded display adapter still carries `DEFAULT_DISPLAY_INSTANCE_ID`.
+pub fn has_default_display_id(state: SetupApiState) -> bool {
+    for i in 0u64..state.devices.nodes.len() {
+        let node = state.devices.nodes[i]
+        if node.class_guid == GUID_DEVCLASS_DISPLAY
+            && win32_rt_base.ascii_eq_ignore_case(node.instance_id, DEFAULT_DISPLAY_INSTANCE_ID)
+        {
+            return true
+        }
+    }
+    false
+}
+
+/// Update the seeded primary display adapter's instance ID (and `DEVPKEY_DEVICE_INSTANCEID`)
+/// to match the live GPU adapter reported by `win32-setupapi-b`.
+pub fn sync_display_instance_id(mut state: SetupApiState, instance_id: str) {
+    if instance_id.is_empty() { return }
+    let devinst: u32 = 0u32
+    for i in 0u64..state.devices.nodes.len() {
+        if state.devices.nodes[i].class_guid == GUID_DEVCLASS_DISPLAY
+            && win32_rt_base.ascii_eq_ignore_case(state.devices.nodes[i].instance_id, DEFAULT_DISPLAY_INSTANCE_ID)
+        {
+            state.devices.nodes[i].instance_id = instance_id.clone()
+            devinst = state.devices.nodes[i].devinst
+            break
+        }
+    }
+    if devinst != 0u32 {
+        let _ = state.devices.set_dev_property(devinst, DEVPKEY_DEVICE_INSTANCEID, DevPropValue.string(instance_id.clone()))
+    }
+}
+
+/// Decode a `win32_setupapi` export index (`0..EXPORT_COUNT`) from a synthetic VA.
+pub fn export_index_from_va(va: u64) -> Option<u64> {
+    if va < DISPATCH_BASE || va >= DISPATCH_END { return .None }
+    let off = va - DISPATCH_BASE
+    if (off % DISPATCH_STRIDE) != 0u64 { return .None }
+    .Some(off / DISPATCH_STRIDE)
 }
 
 /// Idempotently seed the canonical `HTREE\\ROOT\\0` root node and a present
