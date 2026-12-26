@@ -1,0 +1,310 @@
+// SPDX-License-Identifier: LGPL-2.1-or-later
+// Ported from crates/win32-rt/src/misc/ncrypt/protect.rs.
+// Adapted from Wine 12.0-rc2 dlls/ncrypt/{main.c,ncrypt.spec} and
+// include/ncrypt.h (LGPL-2.1-or-later).
+// Copyright 2016 Alex Henrie, Copyright (c) 2016 Austin English,
+// and the Wine project authors.
+
+/// Ownership-transfer lease service and unlocked `NCryptStreamUpdate`
+/// dispatcher so streaming protection callbacks (`PFNCryptStreamOutputCallback`
+/// / `PFNCryptStreamOutputCallbackEx`) can re-enter `win32_ncrypt_ext` (for
+/// example `NCryptGetProtectionDescriptorInfo`, or verifying that nested
+/// `NCryptStreamUpdate` on the same handle returns `NTE_BAD_KEY_STATE`).
+namespace win32_ncrypt_ext
+
+/// Ownership-transfer lease over `NcryptExtState` (mirrors `D3dxStateLease`).
+pub service NcryptExtStateLease {
+    fn take() -> Option<NcryptExtState>
+    fn put(move st: NcryptExtState)
+}
+
+/// Outcome of `try_dispatch_unlocked`.
+@derive(Copy, Eq, Show)
+pub enum NcryptExtUnlockedResult {
+    Handled(u64)
+    StateUnavailable
+    Fallback
+}
+
+priv fn invoke_stream_cb_unlocked(
+    ex: bool,
+    callback: u64,
+    ctx: u64,
+    data: [u8],
+    h_descriptor: u64,
+    f_final: bool,
+) -> Option<i32> needs { port_guest_mem.GuestMemSys, NcryptExtHost, NcryptExtStateLease } {
+    let staged_va: u64 = 0u64
+    if data.len() > 0u64 {
+        let .Some(st) = NcryptExtStateLease.take() else { return .None }
+        staged_va = heap_alloc_bytes(mut st, data)
+        NcryptExtStateLease.put(move st)
+        if staged_va == 0u64 { return .Some(NTE_NO_MEMORY) }
+    }
+    let final_u64: u64 = if f_final { 1u64 } else { 0u64 }
+    let args = if ex {
+        GuestCallArgs { a0: ctx, a1: staged_va, a2: data.len(), a3: h_descriptor, a4: final_u64 }
+    } else {
+        GuestCallArgs { a0: ctx, a1: staged_va, a2: data.len(), a3: final_u64 }
+    }
+    let res = NcryptExtHost.call_guest(callback, args)
+    if staged_va != 0u64 {
+        let .Some(st2) = NcryptExtStateLease.take() else { return .None }
+        heap_free_zero(mut st2, staged_va, data.len())
+        NcryptExtStateLease.put(move st2)
+    }
+    match res {
+        .Some(v) => .Some(low_u32(v).cast_signed())
+        .None => .Some(NTE_NOT_SUPPORTED)
+    }
+}
+
+priv fn update_protect_stream_unlocked(
+    mut s: ProtectStreamState,
+    input: [u8],
+    is_final: bool,
+) -> Option<i32> needs { port_guest_mem.GuestMemSys, win32_bcrypt.BcryptAppleFfi, NcryptExtHost, NcryptExtStateLease } {
+    if s.finished || s.failed { return .Some(NTE_BAD_KEY_STATE) }
+    if sat_add64(s.pending_plain.len(), input.len()) > MAX_STREAM_PENDING {
+        s.failed = true
+        return .Some(NTE_NO_MEMORY)
+    }
+    vec_push_slice(mut s.pending_plain, input)
+
+    while (!is_final && s.pending_plain.len() >= CHUNK_PLAIN_SIZE)
+        || (is_final && s.pending_plain.len() > CHUNK_PLAIN_SIZE)
+    {
+        let chunk = vec_slice_copy(s.pending_plain, 0u64, CHUNK_PLAIN_SIZE)
+        vec_drain_prefix(mut s.pending_plain, CHUNK_PLAIN_SIZE)
+        let frame = match encrypt_chunk_frame(
+            s.enc_key, s.mac_key, s.header_bytes, s.chunk_index, CHUNK_INTERMEDIATE, chunk,
+        ) {
+            .Ok(f) => move f
+            .Err(e) => { s.failed = true; return .Some(e) }
+        }
+        s.chunk_index += 1u64
+        let out = if !s.header_emitted {
+            s.header_emitted = true
+            let combined = vec_from_slice(s.header_bytes)
+            vec_push_slice(mut combined, frame)
+            move combined
+        } else {
+            move frame
+        }
+        let .Some(rc) = invoke_stream_cb_unlocked(false, s.callback, s.ctx, out, 0u64, false) else {
+            return .None
+        }
+        if rc != ERROR_SUCCESS { s.failed = true; return .Some(rc) }
+    }
+
+    if is_final {
+        let final_plain = vec_from_slice(s.pending_plain)
+        win32_bcrypt.secure_zero(mut s.pending_plain)
+        s.pending_plain.clear()
+        let frame = match encrypt_chunk_frame(
+            s.enc_key, s.mac_key, s.header_bytes, s.chunk_index, CHUNK_FINAL, final_plain,
+        ) {
+            .Ok(f) => move f
+            .Err(e) => { s.failed = true; return .Some(e) }
+        }
+        s.chunk_index += 1u64
+        let out = if !s.header_emitted {
+            s.header_emitted = true
+            let combined = vec_from_slice(s.header_bytes)
+            vec_push_slice(mut combined, frame)
+            move combined
+        } else {
+            move frame
+        }
+        s.finished = true
+        let .Some(rc) = invoke_stream_cb_unlocked(false, s.callback, s.ctx, out, 0u64, true) else {
+            return .None
+        }
+        if rc != ERROR_SUCCESS { s.failed = true; return .Some(rc) }
+    }
+    .Some(ERROR_SUCCESS)
+}
+
+priv fn update_unprotect_stream_unlocked(
+    mut s: UnprotectStreamState,
+    input: [u8],
+    is_final: bool,
+) -> Option<i32> needs { port_guest_mem.GuestMemSys, win32_bcrypt.BcryptAppleFfi, NcryptExtHost, NcryptExtStateLease } {
+    if s.finished || s.failed { return .Some(NTE_BAD_KEY_STATE) }
+    if s.saw_final_chunk {
+        if !input.is_empty() { s.failed = true; return .Some(NTE_BAD_DATA) }
+    } else {
+        if sat_add64(s.pending_cipher.len(), input.len()) > MAX_STREAM_PENDING {
+            s.failed = true
+            return .Some(NTE_NO_MEMORY)
+        }
+        vec_push_slice(mut s.pending_cipher, input)
+    }
+
+    if !s.has_header {
+        match parse_pfnp_header_prefix(s.pending_cipher) {
+            .Ok(.Some(parsed)) => {
+                vec_drain_prefix(mut s.pending_cipher, parsed.header_bytes.len())
+                let .Some(st) = NcryptExtStateLease.take() else { return .None }
+                let .Some(sk) = derive_protect_keys(mut st, parsed.canonical_rule, parsed.salt) else {
+                    NcryptExtStateLease.put(move st)
+                    s.failed = true
+                    return .Some(NTE_INTERNAL_ERROR)
+                }
+                if s.ex {
+                    let hd = alloc_handle(mut st)
+                    if hd == 0u64 {
+                        NcryptExtStateLease.put(move st)
+                        s.failed = true
+                        return .Some(NTE_NO_MEMORY)
+                    }
+                    st.protect.descriptors.insert(hd, ProtectionDescriptor {
+                        rule_string: parsed.rule_string
+                        canonical_rule: parsed.canonical_rule
+                    })
+                    s.unprotect_descriptor = .Some(hd)
+                }
+                NcryptExtStateLease.put(move st)
+                s.header_bytes = move parsed.header_bytes
+                s.enc_key = move sk.enc_key
+                s.mac_key = move sk.mac_key
+                s.has_header = true
+            }
+            .Ok(.None) => {
+                if is_final { s.failed = true; return .Some(NTE_BAD_DATA) }
+                return .Some(ERROR_SUCCESS)
+            }
+            .Err(e) => { s.failed = true; return .Some(e) }
+        }
+    }
+
+    let cursor = 0u64
+    let h_desc = s.unprotect_descriptor ?? 0u64
+    while !s.saw_final_chunk && cursor < s.pending_cipher.len() {
+        let rem = vec_slice_copy(s.pending_cipher, cursor, s.pending_cipher.len())
+        match decrypt_chunk_frame(s.enc_key, s.mac_key, s.header_bytes, s.chunk_index, rem) {
+            .Ok(.Some(dc)) => {
+                cursor += dc.consumed
+                s.chunk_index += 1u64
+                if dc.flags == CHUNK_FINAL {
+                    s.saw_final_chunk = true
+                    if cursor < s.pending_cipher.len() { s.failed = true; return .Some(NTE_BAD_DATA) }
+                    s.held_final_plain = .Some(move dc.plain)
+                } else {
+                    let .Some(rc) = invoke_stream_cb_unlocked(s.ex, s.callback, s.ctx, dc.plain, h_desc, false) else {
+                        return .None
+                    }
+                    if rc != ERROR_SUCCESS {
+                        vec_drain_prefix(mut s.pending_cipher, cursor)
+                        s.failed = true
+                        return .Some(rc)
+                    }
+                }
+            }
+            .Ok(.None) => break
+            .Err(e) => { s.failed = true; return .Some(e) }
+        }
+    }
+    if cursor > 0u64 {
+        vec_drain_prefix(mut s.pending_cipher, cursor)
+    }
+
+    if is_final {
+        if !s.saw_final_chunk || !s.pending_cipher.is_empty() {
+            s.failed = true
+            return .Some(NTE_BAD_DATA)
+        }
+        let final_plain: Vec<u8> = match std.mem.replace(mut s.held_final_plain, .None) {
+            .Some(v) => move v
+            .None => []
+        }
+        s.finished = true
+        let rc_opt = invoke_stream_cb_unlocked(s.ex, s.callback, s.ctx, final_plain, h_desc, true)
+        win32_bcrypt.secure_zero(mut final_plain)
+        let .Some(rc) = rc_opt else { return .None }
+        if rc != ERROR_SUCCESS { s.failed = true; return .Some(rc) }
+    }
+    .Some(ERROR_SUCCESS)
+}
+
+/// Dispatch `NCryptStreamUpdate` (export ID `38`) using `NcryptExtStateLease`
+/// so callbacks run without holding the `NcryptExtState` slot lease.
+pub fn try_dispatch_unlocked(
+    va: u64,
+    a: Win64Args,
+) -> NcryptExtUnlockedResult needs { port_guest_mem.GuestMemSys, win32_bcrypt.BcryptAppleFfi, NcryptExtHost, NcryptExtStateLease } {
+    let .Some(id) = export_id_from_va(DISPATCH_BASE, DISPATCH_STRIDE, va) else {
+        return .Fallback
+    }
+    if id != 38u32 {
+        return .Fallback
+    }
+    let h_stream = a.rcx
+    let pb_data = a.rdx
+    let cb_data = a.r8
+    let f_final = low_u32(a.r9).cast_signed()
+    if h_stream == 0u64 { return .Handled(status_to_rax(NTE_INVALID_HANDLE)) }
+    if cb_data > MAX_SECRET_SIZE { return .Handled(status_to_rax(NTE_INVALID_PARAMETER)) }
+    let .Some(input) = guest_read_bytes(pb_data, cb_data) else {
+        return .Handled(status_to_rax(NTE_INVALID_PARAMETER))
+    }
+    let .Some(st) = NcryptExtStateLease.take() else { return .StateUnavailable }
+    if st.protect.streams_in_use.contains(h_stream) {
+        NcryptExtStateLease.put(move st)
+        return .Handled(status_to_rax(NTE_BAD_KEY_STATE))
+    }
+    let .Some(stream) = st.protect.streams.remove(h_stream) else {
+        NcryptExtStateLease.put(move st)
+        return .Handled(status_to_rax(NTE_INVALID_HANDLE))
+    }
+    let _ = st.protect.streams_in_use.insert(h_stream)
+    NcryptExtStateLease.put(move st)
+
+    let is_final = f_final != WIN32_FALSE
+    match stream {
+        .Protect(p) => {
+            let pm = move p
+            let r_opt = update_protect_stream_unlocked(mut pm, input, is_final)
+            if NcryptExtStateLease.take() is .Some(st2) {
+                let _ = st2.protect.streams_in_use.remove(h_stream)
+                if !st2.destroyed {
+                    st2.protect.streams.insert(h_stream, .Protect(move pm))
+                } else {
+                    win32_bcrypt.secure_zero(mut pm.enc_key)
+                    win32_bcrypt.secure_zero(mut pm.mac_key)
+                }
+                NcryptExtStateLease.put(move st2)
+            } else {
+                win32_bcrypt.secure_zero(mut pm.enc_key)
+                win32_bcrypt.secure_zero(mut pm.mac_key)
+                return .StateUnavailable
+            }
+            match r_opt {
+                .Some(r) => .Handled(status_to_rax(r))
+                .None => .StateUnavailable
+            }
+        }
+        .Unprotect(u) => {
+            let um = move u
+            let r_opt = update_unprotect_stream_unlocked(mut um, input, is_final)
+            if NcryptExtStateLease.take() is .Some(st2) {
+                let _ = st2.protect.streams_in_use.remove(h_stream)
+                if !st2.destroyed {
+                    st2.protect.streams.insert(h_stream, .Unprotect(move um))
+                } else {
+                    win32_bcrypt.secure_zero(mut um.enc_key)
+                    win32_bcrypt.secure_zero(mut um.mac_key)
+                }
+                NcryptExtStateLease.put(move st2)
+            } else {
+                win32_bcrypt.secure_zero(mut um.enc_key)
+                win32_bcrypt.secure_zero(mut um.mac_key)
+                return .StateUnavailable
+            }
+            match r_opt {
+                .Some(r) => .Handled(status_to_rax(r))
+                .None => .StateUnavailable
+            }
+        }
+    }
+}

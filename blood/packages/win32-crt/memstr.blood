@@ -604,6 +604,84 @@ priv fn write_endptr(endptr_va: u64, end_va: u64) needs { port_guest_mem.GuestMe
     }
 }
 
+/// Stateless narrow integer parsing helper for re-entrant `SLOT_CRT`-busy calls
+/// (e.g. `ucrtbase!strtol` called from inside a guest invalid-parameter handler).
+/// Returns `.Some((rax, errno_code, invoke_invalid_param))` for `strtol`,
+/// `strtoul`, `strtoll`/`_strtoi64`, `strtoull`/`_strtoui64`, `atoi`, and `atol`
+/// (`errno_code == 0` leaves `errno` unchanged), or `.None` for other export IDs.
+pub fn crt_parse_int_stateless(
+    id: u32,
+    s: u64,
+    endptr_va: u64,
+    base: i32,
+) -> Option<(u64, i32, bool)> needs { port_guest_mem.GuestMemSys } {
+    let is_atoi = id == EXP_ATOI || id == EXP_ATOL
+    let is_i32 = is_atoi || id == EXP_STRTOL
+    let is_u32 = id == EXP_STRTOUL
+    let is_i64 = id == EXP_STRTOLL || id == EXP_STRTOI64
+    let is_u64 = id == EXP_STRTOULL || id == EXP_STRTOUI64
+    if !is_i32 && !is_u32 && !is_i64 && !is_u64 {
+        return .None
+    }
+    if is_atoi && s == 0u64 {
+        return .Some((0u64, EINVAL, true))
+    }
+    let eff_base = if is_atoi { 10i32 } else { base }
+    let eff_end = if is_atoi { 0u64 } else { endptr_va }
+    let (pos_lim, neg_lim) = if is_i32 {
+        (0x7FFF_FFFFu64, 0x8000_0000u64)
+    } else if is_u32 {
+        (0xFFFF_FFFFu64, 0xFFFF_FFFFu64)
+    } else if is_i64 {
+        (0x7FFF_FFFF_FFFF_FFFFu64, 0x8000_0000_0000_0000u64)
+    } else {
+        (std.u64.MAX, std.u64.MAX)
+    }
+    let parsed = parse_cstr_int(s, eff_base, pos_lim, neg_lim)
+    write_endptr(eff_end, parsed.end_va)
+    if parsed.invalid_base {
+        return .Some((0u64, EINVAL, true))
+    }
+    if !parsed.any_digit {
+        return .Some((0u64, 0i32, false))
+    }
+    let err = if parsed.overflow { ERANGE } else { 0i32 }
+    let rax: u64 = if is_i32 {
+        let v: i32 = if parsed.overflow {
+            if parsed.negative { std.i32.MIN } else { std.i32.MAX }
+        } else if parsed.negative {
+            std.u32.wrapping_sub(0u32, parsed.value.to_u32()).cast_signed()
+        } else {
+            parsed.value.to_u32().cast_signed()
+        }
+        v.cast_unsigned().to_u64()
+    } else if is_u32 {
+        let v: u32 = if parsed.overflow {
+            std.u32.MAX
+        } else if parsed.negative {
+            std.u32.wrapping_sub(0u32, parsed.value.to_u32())
+        } else {
+            parsed.value.to_u32()
+        }
+        v.to_u64()
+    } else if is_i64 {
+        if parsed.overflow {
+            (if parsed.negative { std.i64.MIN } else { std.i64.MAX }).cast_unsigned()
+        } else if parsed.negative {
+            std.u64.wrapping_sub(0u64, parsed.value)
+        } else {
+            parsed.value
+        }
+    } else if parsed.overflow {
+        std.u64.MAX
+    } else if parsed.negative {
+        std.u64.wrapping_sub(0u64, parsed.value)
+    } else {
+        parsed.value
+    }
+    .Some((rax, err, false))
+}
+
 /// C11 `strtol(s, endptr, base)` (Win64 32-bit `long`). Sets `errno = ERANGE` on overflow.
 pub fn crt_strtol(
     mut state: CrtState,

@@ -541,6 +541,129 @@ priv fn vc_box_to_object(mut st: CrtResidualState, h: u64) -> Result<u64, i32> n
     .Ok(p)
 }
 
+// Local `IPropertyValue` COM object used when the host `RoGetActivationFactory`
+// does not yet provide `Windows.Foundation.PropertyValue` (`IPropertyValueStatics`).
+// Layout (24 bytes): +0 vtbl, +8 refcount (u32), +12 PropertyType (i32), +16 bits (u64).
+priv const VC_PV_SIZE: u64 = 24u64
+
+priv fn vc_pv_add_ref(p: u64) -> u32 needs { port_guest_mem.GuestMemSys } {
+    let prev = (try port_guest_mem.atomic_fetch_add_u32(p + 8u64, 1u32, .Relaxed)).ok() ?? 0u32
+    wrap_add_i32(prev.cast_signed(), 1i32).cast_unsigned()
+}
+
+priv fn vc_pv_release(mut st: CrtResidualState, p: u64) -> u32 needs { port_guest_mem.GuestMemSys } {
+    let prev = (try port_guest_mem.atomic_fetch_sub_u32(p + 8u64, 1u32, .AcqRel)).ok() ?? 1u32
+    let count = wrap_sub_i32(prev.cast_signed(), 1i32)
+    if count == 0i32 { iheap_free(mut st, p) }
+    count.cast_unsigned()
+}
+
+priv fn vc_pv_qi(p: u64, riid_va: u64, out_va: u64) -> i32 needs { port_guest_mem.GuestMemSys } {
+    if out_va == 0u64 { return E_POINTER }
+    wr_u64(out_va, 0u64)
+    let .Some(iid) = rd_guid(riid_va) else { return E_POINTER }
+    if iid == guid_unknown() || iid == guid_inspectable() || iid == guid_agile() || iid == guid_propval() {
+        wr_u64(out_va, p)
+        let _ = vc_pv_add_ref(p)
+        return S_OK
+    }
+    E_NOINTERFACE
+}
+
+priv fn vc_pv_get_scalar(p: u64, idx: u64, out_va: u64) -> i32 needs { port_guest_mem.GuestMemSys } {
+    if out_va == 0u64 { return E_POINTER }
+    let want_kind = (idx + 1u64).to_u32().cast_signed()
+    if rd_i32(p + 12u64) != want_kind { return TYPE_E_TYPEMISMATCH }
+    let bits = rd_u64(p + 16u64)
+    match want_kind {
+        1i32 | 11i32 => wr_u8(out_va, (bits & 0xFFu64).to_u8())
+        2i32 | 3i32 | 10i32 => wr_u16(out_va, (bits & 0xFFFFu64).to_u16())
+        4i32 | 5i32 | 8i32 => wr_u32(out_va, low_u32(bits))
+        _ => wr_u64(out_va, bits)
+    }
+    S_OK
+}
+
+priv fn vc_create_local_prop_value(
+    mut st: CrtResidualState,
+    typecode: i32,
+    val_va: u64,
+) -> Result<u64, i32> needs { port_guest_mem.GuestMemSys, CrtResidualHost } {
+    if typecode == 18i32 {
+        return vc_box_to_object(mut st, rd_u64(val_va))
+    }
+    let (kind, bits): (i32, u64) = match typecode {
+        3i32 => (11i32, if rd_u8(val_va) != 0u8 { 1u64 } else { 0u64 })
+        4i32 => (10i32, rd_u16(val_va).to_u64())
+        6i32 => (1i32, rd_u8(val_va).to_u64())
+        7i32 => (2i32, rd_u16(val_va).to_u64())
+        8i32 => (3i32, rd_u16(val_va).to_u64())
+        9i32 => (4i32, rd_u32(val_va).to_u64())
+        10i32 => (5i32, rd_u32(val_va).to_u64())
+        11i32 => (6i32, rd_u64(val_va))
+        12i32 => (7i32, rd_u64(val_va))
+        _ => return .Ok(0u64)
+    }
+    if st.vc.vt_propval == 0u64 { return .Err(E_OUTOFMEMORY) }
+    let p = iheap_alloc(mut st, VC_PV_SIZE)
+    if p == 0u64 { return .Err(E_OUTOFMEMORY) }
+    wr_u64(p, st.vc.vt_propval)
+    wr_u32(p + 8u64, 1u32)
+    wr_i32(p + 12u64, kind)
+    wr_u64(p + 16u64, bits)
+    .Ok(p)
+}
+
+priv fn vc_dispatch_pv_thunk(
+    mut st: CrtResidualState,
+    tid: u64,
+    a: win32_crt.Win64Args,
+) -> win32_crt.CrtDispatchResult needs { port_guest_mem.GuestMemSys, CrtResidualHost } {
+    if tid >= TH_VC_PV_GET_BASE && tid < TH_VC_PV_GET_BASE + 11u64 {
+        return res_i32(vc_pv_get_scalar(a.arg(0u64), tid - TH_VC_PV_GET_BASE, a.arg(1u64)))
+    }
+    match tid {
+        TH_VC_PV_QI => res_i32(vc_pv_qi(a.arg(0u64), a.arg(1u64), a.arg(2u64)))
+        TH_VC_PV_ADDREF => res_u32(vc_pv_add_ref(a.arg(0u64)))
+        TH_VC_PV_RELEASE => res_u32(vc_pv_release(mut st, a.arg(0u64)))
+        TH_VC_PV_IIDS => res_i32(vc_get_iids_fn(1u32, a.arg(1u64), st.vc.iid_propval, a.arg(2u64)))
+        TH_VC_PV_CLASS => {
+            let o = a.arg(1u64)
+            if o == 0u64 {
+                res_i32(E_POINTER)
+            } else {
+                match vc_hstring_from_str(mut st, "Windows.Foundation.PropertyValue") {
+                    .Ok(h) => {
+                        wr_u64(o, h)
+                        res_i32(S_OK)
+                    }
+                    .Err(hr) => res_i32(hr)
+                }
+            }
+        }
+        TH_VC_PV_TYPE => {
+            let o = a.arg(1u64)
+            if o == 0u64 {
+                res_i32(E_POINTER)
+            } else {
+                wr_i32(o, rd_i32(a.arg(0u64) + 12u64))
+                res_i32(S_OK)
+            }
+        }
+        TH_VC_PV_IS_NUM => {
+            let o = a.arg(1u64)
+            if o == 0u64 {
+                res_i32(E_POINTER)
+            } else {
+                let k = rd_i32(a.arg(0u64) + 12u64)
+                wr_u8(o, if k >= 1i32 && k <= 9i32 { 1u8 } else { 0u8 })
+                res_i32(S_OK)
+            }
+        }
+        _ => res_i32(E_NOTIMPL)
+    }
+}
+
 priv fn vc_box_to_string(
     mut st: CrtResidualState,
     mut crt: win32_crt.CrtState,

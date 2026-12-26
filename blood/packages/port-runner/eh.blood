@@ -916,10 +916,17 @@ priv fn runner_rtl_unwind_ex(
         cur_ctx.gpr[win32_abi_core.RAX] = return_value
     }
 
-    let out_ctx_va = if orig_ctx_va_in != 0u64 {
+    let out_ctx_va = if orig_ctx_va_in != 0u64
+        && !eh_va_in_active_bridge_page(h, orig_ctx_va_in, ps)
+        && !(orig_ctx_va_in < std.u64.saturating_add(page, ps)
+            && std.u64.saturating_add(orig_ctx_va_in, win32_abi_core.CONTEXT_SIZE) > page)
+    {
         let _ = (try x86_eh.write_context_raw(orig_ctx_va_in, cur_ctx)).is_ok()
         orig_ctx_va_in
     } else {
+        if orig_ctx_va_in != 0u64 {
+            let _ = (try x86_eh.write_context_raw(orig_ctx_va_in, cur_ctx)).is_ok()
+        }
         match (try port_guest_mem.vm_alloc(0u64, ps, port_guest_mem.PROT_RW, false)) {
             .Ok(tva) => {
                 let _ = (try x86_eh.write_context_raw(tva, cur_ctx)).is_ok()
@@ -1297,6 +1304,27 @@ priv fn eh_has_active_bridge(h: RunnerHandle) -> bool needs { port_guest_mem.Gue
             .Some(v) => !v.is_empty()
             .None => false
         }
+    }
+}
+
+priv fn eh_va_in_active_bridge_page(h: RunnerHandle, va: u64, ps: u64) -> bool needs { port_guest_mem.GuestMemSys } {
+    if va == 0u64 || ps == 0u64 {
+        return false
+    }
+    let os_tid = port_guest_mem.thr_self_id()
+    let mask = std.u64.MAX ^ (ps - 1u64)
+    let va_end = std.u64.saturating_add(va, win32_abi_core.CONTEXT_SIZE)
+    with_meta(h) { mut m =>
+        if m.eh_raise_ctx_vas.get_view(os_tid) is .Some(v) {
+            for i in 0u64..v.len() {
+                let b_base = v[i] & mask
+                let b_end = std.u64.saturating_add(b_base, ps)
+                if va < b_end && va_end > b_base {
+                    return true
+                }
+            }
+        }
+        false
     }
 }
 

@@ -761,8 +761,7 @@ priv fn dispatch_msvcp_op(
         OP_SB_IN_AVAIL => .Return(sb_in_avail(mut state, args.rcx).cast_unsigned())
         OP_SB_GETLOC => {
             let ploc = if args.rcx != 0 { guest_read_u64(args.rcx + SB_OFF_PLOCALE + sb_cells_shift(ver)) ?? 0 } else { 0 }
-            let src = if ploc != 0 { ploc } else { locale_classic_object_for_ver(mut state, ver) }
-            .Return(locale_ctor_copy(mut state, args.rdx, src, ver))
+            .Return(locale_copy_from_ploc(mut state, ploc, args.rdx, ver))
         }
         OP_SB_PUBSETBUF => .Return(sb_dispatch_vslot(mut state, args.rcx, SB_SLOT_SETBUF, args.rdx, args.r8, 0, 0) ?? args.rcx)
         OP_SB_NOOP => .Return(0)
@@ -1109,7 +1108,16 @@ priv fn dispatch_msvcp_op(
         OP_LOC_ID_SIZE => .Return(locale_id_to_size(mut state, args.rcx))
         OP_FACET_CTOR => .Return(facet_ctor_refs(state, args.rcx, args.rdx, ver))
         OP_FACET_CTOR0 => .Return(facet_ctor_refs(state, args.rcx, 0, ver))
-        OP_FACET_DTOR => .Return(0)
+        OP_FACET_DTOR => {
+            if aux == 1u8 {
+                facet_vt_incref(args.rcx, ver <= 100)
+                .Return(0)
+            } else if aux == 2u8 {
+                .Return(facet_vt_decref(state, args.rcx, ver <= 100))
+            } else {
+                .Return(0)
+            }
+        }
         OP_FACET_COLLATE_CTOR => facet_ctor_named(mut state, args.rcx, args.rdx, args.r8, 24, ver)
         OP_FACET_NUMPUNCT_CTOR => facet_ctor_named(mut state, args.rcx, args.rdx, args.r8, 48, ver)
         OP_FACET_TIMEPUT_CTOR => facet_ctor_named(mut state, args.rcx, args.rdx, args.r8, if ver <= 100 { 32 } else { 24 }, ver)
@@ -1442,6 +1450,10 @@ priv fn push_leg_streams_for_char(
     push_leg(mut out, dll_id, ver, "??6${os}QEAAAEAV01@G@Z", OP_OS_INS_U16, aux)
     push_leg(mut out, dll_id, ver, "??6${os}QEAAAEAV01@H@Z", OP_OS_INS_I32, aux)
     push_leg(mut out, dll_id, ver, "??6${os}QEAAAEAV01@I@Z", OP_OS_INS_U32, aux)
+    if dll_id == DLL_ID_MSVCP_WIN {
+        push_leg(mut out, dll_id, ver, "??6${os}QEAAAEAV01@J@Z", OP_OS_INS_I32, aux)
+        push_leg(mut out, dll_id, ver, "??6${os}QEAAAEAV01@K@Z", OP_OS_INS_U32, aux)
+    }
     push_leg(mut out, dll_id, ver, "??6${os}QEAAAEAV01@_J@Z", OP_OS_INS_I64, aux)
     push_leg(mut out, dll_id, ver, "??6${os}QEAAAEAV01@_K@Z", OP_OS_INS_U64, aux)
     push_leg(mut out, dll_id, ver, "??6${os}QEAAAEAV01@M@Z", OP_OS_INS_F32, aux)

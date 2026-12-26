@@ -281,6 +281,26 @@ priv fn init_vccorlib_slab(mut st: CrtResidualState) -> bool needs { port_guest_
     }
     st.vc.vt_str_prop = vsp
 
+    let .Some(vpv) = arena_alloc(mut st, 45u64 * 8u64, 8u64) else { return false }
+    wr_u64(vpv + 0u64, thunk_va(st, TH_VC_PV_QI))
+    wr_u64(vpv + 8u64, thunk_va(st, TH_VC_PV_ADDREF))
+    wr_u64(vpv + 16u64, thunk_va(st, TH_VC_PV_RELEASE))
+    wr_u64(vpv + 24u64, thunk_va(st, TH_VC_PV_IIDS))
+    wr_u64(vpv + 32u64, thunk_va(st, TH_VC_PV_CLASS))
+    wr_u64(vpv + 40u64, thunk_va(st, TH_VC_PT_GET_TRUST))
+    wr_u64(vpv + 48u64, thunk_va(st, TH_VC_PV_TYPE))
+    wr_u64(vpv + 56u64, thunk_va(st, TH_VC_PV_IS_NUM))
+    for i in 0u64..11u64 {
+        wr_u64(vpv + (8u64 + i) * 8u64, thunk_va(st, TH_VC_PV_GET_BASE + i))
+    }
+    for i in 19u64..26u64 {
+        wr_u64(vpv + i * 8u64, wv)
+    }
+    for i in 26u64..45u64 {
+        wr_u64(vpv + i * 8u64, wa)
+    }
+    st.vc.vt_propval = vpv
+
     st.vc.vt_srv_insp = vc_alloc_vtbl(mut st, [
         TH_VC_SRV_QI, TH_VC_SRV_ADDREF, TH_VC_SRV_RELEASE,
         TH_VC_SRV_IIDS, TH_VC_SRV_CLASS, TH_VC_PT_GET_TRUST,
@@ -359,6 +379,7 @@ priv fn init_vccorlib_slab(mut st: CrtResidualState) -> bool needs { port_guest_
         && st.vc.vt_marker_2 != 0u64
         && st.vc.vt_marker_3 != 0u64
         && st.vc.vt_str_ref != 0u64
+        && st.vc.vt_propval != 0u64
         && st.vc.vt_srv_insp != 0u64
         && st.vc.vt_srv_base != 0u64
         && st.vc.vt_srv_mod != 0u64

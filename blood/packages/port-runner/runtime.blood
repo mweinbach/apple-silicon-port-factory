@@ -1182,6 +1182,8 @@ priv struct SharedMeta {
     thread_frames: Map<u64, ThreadFrame>
     eh_raise_ctx_vas: Map<u64, Vec<u64>>
     eh_unwind_pages: Map<u64, (u64, u64)>
+    crt_invparam_global: u64 = 0u64
+    crt_invparam_tls: Map<u64, u64> = Map.new()
     eh_fault_depth: Map<u64, u32>
     eh_unhandled_active: Set<u64>
     threads: Map<u64, GuestThreadInfo>
@@ -2892,6 +2894,68 @@ priv fn try_dispatch_nt_continue_wshard(
         (port_guest_mem.GuestMemSys.rd_u32(rdx + 4u64) & 1u32) != 0u32
     }
     .Some(runner_nt_continue(h, mut cpu, rcx, alert))
+}
+
+priv const W45_GET_THREAD_IO_PENDING_FLAG_VA: u64 = 0xFFFF_4000_2300_0690u64
+
+priv fn try_dispatch_thread_io_pending_wshard(
+    h: RunnerHandle,
+    sid: u8,
+    va: u64,
+    h_thr: u64,
+    pending_va: u64,
+) -> Option<DispatchAction> needs { RunnerHostServices } {
+    if sid != WSHARD_KERNEL || va != W45_GET_THREAD_IO_PENDING_FLAG_VA {
+        return .None
+    }
+    let is_cur = h_thr == win32_kernel32.CURRENT_THREAD_HANDLE
+    if !is_cur && !is_thread_handle(h_thr) {
+        return .None
+    }
+    if pending_va == 0u64 || !probe_guest_readable(pending_va, 4u64) {
+        win32_rt_base.tls_set_last_error(win32_abi_core.ERROR_NOACCESS)
+        return .Some(.Continue { rax: 0u64 })
+    }
+    let tid: u32 = if is_cur {
+        win32_kernel32.get_current_thread_id()
+    } else if std.sync.Shared.with(h.inner, { ri_h => take_slot_mt(h, SLOT_K32, ri_h.k32) }) is .Some(k32) {
+        let t = win32_kernel32.get_thread_id(k32, h_thr)
+        put_slot_with(h, SLOT_K32, move k32) { ri_h, sg_h => put_slot_staged(ri_h.k32, sg_h) }
+        t
+    } else {
+        return .Some(reentrant_busy_action(h, "kernel32 GetThreadIOPendingFlag"))
+    }
+    if tid == 0u32 {
+        win32_rt_base.tls_set_last_error(win32_abi_core.ERROR_INVALID_HANDLE)
+        return .Some(.Continue { rax: 0u64 })
+    }
+    let pending: bool = if std.sync.Shared.with(h.inner, { ri_h => take_slot_mt(h, SLOT_K32, ri_h.k32) }) is .Some(k32) {
+        let p = win32_kernel32.mailslot_has_pending_io(k32, tid)
+        put_slot_with(h, SLOT_K32, move k32) { ri_h, sg_h => put_slot_staged(ri_h.k32, sg_h) }
+        p
+    } else {
+        return .Some(reentrant_busy_action(h, "kernel32 GetThreadIOPendingFlag"))
+    }
+    if (try port_guest_mem.wr_u32(pending_va, if pending { 1u32 } else { 0u32 })).is_err() {
+        win32_rt_base.tls_set_last_error(win32_abi_core.ERROR_NOACCESS)
+        return .Some(.Continue { rax: 0u64 })
+    }
+    .Some(.Continue { rax: 1u64 })
+}
+
+priv fn poll_mailslot_deadlines(h: RunnerHandle) needs { RunnerHostServices } {
+    let .Some(k32) = std.sync.Shared.with(h.inner) { ri_h => take_slot_mt(h, SLOT_K32, ri_h.k32) } else {
+        return
+    }
+    if !win32_kernel32.mailslot_has_any_pending(k32) {
+        put_slot_with(h, SLOT_K32, move k32) { ri_h, sg_h => put_slot_staged(ri_h.k32, sg_h) }
+        return
+    }
+    if std.sync.Shared.with(h.inner, { ri_h => take_slot_mt(h, SLOT_NT, ri_h.nt) }) is .Some(nt) {
+        let _ = win32_kernel32.mailslot_expire_deadlines(mut k32, nt)
+        put_slot_with(h, SLOT_NT, move nt) { ri_h, sg_h => put_slot_staged(ri_h.nt, sg_h) }
+    }
+    put_slot_with(h, SLOT_K32, move k32) { ri_h, sg_h => put_slot_staged(ri_h.k32, sg_h) }
 }
 
 priv fn should_log_k32_oom(id: u32, rcx: u64, trace_gpu: bool, verbose: bool) -> bool {
@@ -6625,6 +6689,7 @@ priv fn dispatch_iocp_wait_unlocked(
     let first = true
     loop {
         poll_ws2_iocp_completions(h)
+        poll_mailslot_deadlines(h)
         if alertable != 0u32 && has_current_thread_apc(h) {
             let _ = deliver_pending_apcs(h)
             win32_rt_base.tls_set_last_error(win32_kernel32.WAIT_IO_COMPLETION)
@@ -7962,7 +8027,7 @@ priv fn invoke_runner_invalid_param_noinfo(
         put_slot_with(h, SLOT_CRT, move crt) { ri_h, sg_h => put_slot_staged(ri_h.crt, sg_h) }
         fn_va
     } else {
-        0u64
+        crt_reent_lookup_invparam(h)
     }
     if handler != 0u64 {
         let a: [u64; 5] = [0u64; 5]
@@ -8356,6 +8421,20 @@ priv fn dispatch_crt_call_body(
         if id == win32_crt.EXP_STRTOD || id == win32_crt.EXP_STRTOF {
             return dispatch_crt_strtod_reentrant(mut cpu, args.rcx, args.rdx, id == win32_crt.EXP_STRTOF)
         }
+        if win32_crt.crt_parse_int_stateless(id, args.rcx, args.rdx, args.i32(2u64)) is .Some((rax_val, err_code, bad)) {
+            if err_code != 0i32 {
+                set_reent_crt_errno(err_code)
+            }
+            if bad {
+                invoke_runner_invalid_param_noinfo(h)
+                let ps = meta_get_pending(h)
+                if !(ps is .None) {
+                    meta_clear_pending(h)
+                    return .Stop(move ps)
+                }
+            }
+            return .Continue { rax: rax_val }
+        }
         let name = win32_crt.export_name_by_id(id) ?? "#$id"
         return reentrant_busy_action(h, "crt!$name")
     }
@@ -8425,7 +8504,9 @@ priv fn dispatch_crt_call_body(
         h, mut crt,
         id == win32_crt.EXP_SETUSERMATHERR
             || id == win32_crt.EXP_CONFIGTHREADLOCALE
-            || id == win32_crt.EXP_SET_ERROR_MODE,
+            || id == win32_crt.EXP_SET_ERROR_MODE
+            || id == win32_crt.EXP_SET_INVPARAM
+            || id == win32_crt.EXP_SET_TLS_INVPARAM,
     )
     put_slot_with(h, SLOT_CRT, move crt) { ri_h, sg_h => put_slot_staged(ri_h.crt, sg_h) }
     if res.returns_xmm0 {
@@ -9482,11 +9563,14 @@ priv fn dispatch_host_call(
         }
         .WShard(sid, va) => match try_dispatch_thread_ctx_wshard(h, sid, va, rcx, rdx) {
             .Some(act) => act
-            .None => match try_dispatch_nt_continue_wshard(h, sid, va, rcx, rdx, mut cpu) {
+            .None => match try_dispatch_thread_io_pending_wshard(h, sid, va, rcx, rdx) {
                 .Some(act) => act
-                .None => match try_dispatch_child_proc_wshard(h, sid, va, rcx, rdx, r8, r9) {
+                .None => match try_dispatch_nt_continue_wshard(h, sid, va, rcx, rdx, mut cpu) {
                     .Some(act) => act
-                    .None => dispatch_ext_target(h, ext_v, target, target_va, rcx, rdx, r8, r9, rsp, mut cpu)
+                    .None => match try_dispatch_child_proc_wshard(h, sid, va, rcx, rdx, r8, r9) {
+                        .Some(act) => act
+                        .None => dispatch_ext_target(h, ext_v, target, target_va, rcx, rdx, r8, r9, rsp, mut cpu)
+                    }
                 }
             }
         }
@@ -9506,6 +9590,9 @@ priv fn dispatch_host_call(
             .Some(act) => act
             .None => dispatch_ext_target(h, ext_v, target, target_va, rcx, rdx, r8, r9, rsp, mut cpu)
         }
+        .Msvcp(va) => dispatch_ext_msvcp_maybe_unlocked(
+            h, ext_v, target, va, target_va, rcx, rdx, r8, r9, rsp, mut cpu,
+        )
         other => dispatch_ext_target(h, ext_v, other, target_va, rcx, rdx, r8, r9, rsp, mut cpu)
     }
 

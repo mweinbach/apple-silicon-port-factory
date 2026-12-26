@@ -351,6 +351,84 @@ priv fn dispatch_w_direct_pkg_table(
     }
 }
 
+priv fn crt_res_call_hr(
+    h: RunnerHandle,
+    dll: str,
+    name: str,
+    a: [u64],
+) -> i32 needs { RunnerHostServices, RunnerBaseLayers } {
+    u32_lo(wdh_call_u64(h, dll, name, a) ?? W2_E_NOTIMPL.cast_unsigned().to_u64()).cast_signed()
+}
+
+priv layer RunnerCrtResidualHostLive(
+    move h: RunnerHandle,
+): win32_crt_residual_ext.CrtResidualHost needs { RunnerHostServices, RunnerBaseLayers } {
+    defer close_runner_handle(move h)
+
+    fn call_guest6(target_va: u64, rcx: u64, rdx: u64, r8: u64, r9: u64, s0: u64, s1: u64) -> Option<u64> {
+        provide { RunnerCrtResidualHost(share_runner_handle(h)) } {
+            win32_crt_residual_ext.CrtResidualHost.call_guest6(target_va, rcx, rdx, r8, r9, s0, s1)
+        }
+    }
+    fn yield_thread() {
+        provide { RunnerCrtResidualHost(share_runner_handle(h)) } {
+            win32_crt_residual_ext.CrtResidualHost.yield_thread()
+        }
+    }
+    fn get_module_file_name_w(hmodule: u64, buf_va: u64, size: u32) -> u32 {
+        provide { RunnerCrtResidualHost(share_runner_handle(h)) } {
+            win32_crt_residual_ext.CrtResidualHost.get_module_file_name_w(hmodule, buf_va, size)
+        }
+    }
+    fn def_window_proc_w(_hwnd: u64, _msg: u32, _wparam: u64, _lparam: u64) -> u64 { 0u64 }
+    fn crt_open(_path_va: u64, _oflag: i32, _pmode: i32) -> i32 { -1i32 }
+    fn crt_close(_fd: i32) -> i32 { -1i32 }
+    fn crt_read(_fd: i32, _buf_va: u64, _count: u32) -> i32 { -1i32 }
+    fn crt_write(_fd: i32, _buf_va: u64, _count: u32) -> i32 { -1i32 }
+    fn crt_lseek(_fd: i32, _offset: i32, _origin: i32) -> i32 { -1i32 }
+    fn crt_setmode(_fd: i32, _mode: i32) -> i32 { -1i32 }
+    fn crt_fflush(_file_va: u64) -> i32 { -1i32 }
+    fn crt_fgetc(_file_va: u64) -> i32 { -1i32 }
+    fn crt_fputc(_ch: i32, _file_va: u64) -> i32 { -1i32 }
+    fn crt_fseek(_file_va: u64, _offset: i32, _origin: i32) -> i32 { -1i32 }
+    fn crt_ftell(_file_va: u64) -> i32 { -1i32 }
+    fn crt_ungetc(_ch: i32, _file_va: u64) -> i32 { -1i32 }
+    fn ro_initialize(init_type: u32) -> i32 { let a: [u64; 1] = [init_type.to_u64()]; crt_res_call_hr(h, "combase.dll", "RoInitialize", a) }
+    fn ro_uninitialize() { let a: [u64; 0] = []; let _ = wdh_call_u64(h, "combase.dll", "RoUninitialize", a) }
+    fn ro_get_activation_factory(hstr: u64, iid_va: u64, out_va: u64) -> i32 { let a: [u64; 3] = [hstr, iid_va, out_va]; crt_res_call_hr(h, "combase.dll", "RoGetActivationFactory", a) }
+    fn ro_get_agile_reference(opts: u32, iid_va: u64, unk_va: u64, out_va: u64) -> i32 { let a: [u64; 4] = [opts.to_u64(), iid_va, unk_va, out_va]; crt_res_call_hr(h, "combase.dll", "RoGetAgileReference", a) }
+    fn ro_originate_error(hr: i32, msg_hstr: u64) { let a: [u64; 2] = [hr.cast_unsigned().to_u64(), msg_hstr]; let _ = wdh_call_u64(h, "combase.dll", "RoOriginateError", a) }
+    fn ro_register_activation_factories(names_va: u64, cbs_va: u64, count: u32, cookie_va: u64) -> i32 { let a: [u64; 4] = [names_va, cbs_va, count.to_u64(), cookie_va]; crt_res_call_hr(h, "combase.dll", "RoRegisterActivationFactories", a) }
+    fn ro_revoke_activation_factories(cookie: u64) { let a: [u64; 1] = [cookie]; let _ = wdh_call_u64(h, "combase.dll", "RoRevokeActivationFactories", a) }
+    fn co_create_free_threaded_marshaler(outer_va: u64, out_va: u64) -> i32 { let a: [u64; 2] = [outer_va, out_va]; crt_res_call_hr(h, "combase.dll", "CoCreateFreeThreadedMarshaler", a) }
+    fn co_task_mem_alloc(size: u64) -> u64 { let a: [u64; 1] = [size]; wdh_call_u64(h, "ole32.dll", "CoTaskMemAlloc", a) ?? 0u64 }
+    fn co_task_mem_free(ptr: u64) { let _ = wdh_cotaskmem_free(h, ptr) }
+    fn co_get_object_context(iid_va: u64, out_va: u64) -> i32 { let a: [u64; 2] = [iid_va, out_va]; crt_res_call_hr(h, "combase.dll", "CoGetObjectContext", a) }
+    fn co_marshal_inter_thread_interface_in_stream(iid_va: u64, unk_va: u64, stream_out_va: u64) -> i32 { let a: [u64; 3] = [iid_va, unk_va, stream_out_va]; crt_res_call_hr(h, "combase.dll", "CoMarshalInterThreadInterfaceInStream", a) }
+    fn co_get_interface_and_release_stream(stream_va: u64, iid_va: u64, out_va: u64) -> i32 { let a: [u64; 3] = [stream_va, iid_va, out_va]; crt_res_call_hr(h, "combase.dll", "CoGetInterfaceAndReleaseStream", a) }
+    fn co_release_marshal_data(stream_va: u64) -> i32 { let a: [u64; 1] = [stream_va]; crt_res_call_hr(h, "combase.dll", "CoReleaseMarshalData", a) }
+    fn co_add_ref_server_process() -> u32 { let a: [u64; 0] = []; u32_lo(wdh_call_u64(h, "combase.dll", "CoAddRefServerProcess", a) ?? 0u64) }
+    fn co_release_server_process() -> u32 { let a: [u64; 0] = []; u32_lo(wdh_call_u64(h, "combase.dll", "CoReleaseServerProcess", a) ?? 0u64) }
+    fn co_register_class_object(clsid_va: u64, unk_va: u64, ctx: u32, flags: u32, cookie_va: u64) -> i32 { let a: [u64; 5] = [clsid_va, unk_va, ctx.to_u64(), flags.to_u64(), cookie_va]; crt_res_call_hr(h, "combase.dll", "CoRegisterClassObject", a) }
+    fn co_revoke_class_object(cookie: u32) -> i32 { let a: [u64; 1] = [cookie.to_u64()]; crt_res_call_hr(h, "combase.dll", "CoRevokeClassObject", a) }
+    fn win_create_string(src_va: u64, len: u32, out_va: u64) -> i32 { let a: [u64; 3] = [src_va, len.to_u64(), out_va]; crt_res_call_hr(h, "combase.dll", "WindowsCreateString", a) }
+    fn win_create_string_ref(src_va: u64, len: u32, hdr_va: u64, out_va: u64) -> i32 { let a: [u64; 4] = [src_va, len.to_u64(), hdr_va, out_va]; crt_res_call_hr(h, "combase.dll", "WindowsCreateStringReference", a) }
+    fn win_duplicate_string(hstr: u64, out_va: u64) -> i32 { let a: [u64; 2] = [hstr, out_va]; crt_res_call_hr(h, "combase.dll", "WindowsDuplicateString", a) }
+    fn win_delete_string(hstr: u64) -> i32 { let a: [u64; 1] = [hstr]; crt_res_call_hr(h, "combase.dll", "WindowsDeleteString", a) }
+    fn win_get_string_raw_buffer(hstr: u64, len_out_va: u64) -> u64 { let a: [u64; 2] = [hstr, len_out_va]; wdh_call_u64(h, "combase.dll", "WindowsGetStringRawBuffer", a) ?? 0u64 }
+    fn win_is_string_empty(hstr: u64) -> i32 { if hstr == 0u64 { 1i32 } else { 0i32 } }
+    fn win_string_has_embedded_null(hstr: u64, out_va: u64) -> i32 { let a: [u64; 2] = [hstr, out_va]; crt_res_call_hr(h, "combase.dll", "WindowsStringHasEmbeddedNull", a) }
+    fn sys_alloc_string(src_va: u64) -> u64 { let a: [u64; 1] = [src_va]; wdh_call_u64(h, "oleaut32.dll", "SysAllocString", a) ?? 0u64 }
+    fn sys_alloc_string_len(src_va: u64, len: u32) -> u64 { let a: [u64; 2] = [src_va, len.to_u64()]; wdh_call_u64(h, "oleaut32.dll", "SysAllocStringLen", a) ?? 0u64 }
+    fn sys_free_string(bstr: u64) { let a: [u64; 1] = [bstr]; let _ = wdh_call_u64(h, "oleaut32.dll", "SysFreeString", a) }
+    fn decode_pointer(ptr: u64) -> Option<u64> { let a: [u64; 1] = [ptr]; wdh_call_u64(h, "kernel32.dll", "DecodePointer", a) }
+    fn console_write_line(text: str) {
+        provide { RunnerCrtResidualHost(share_runner_handle(h)) } {
+            win32_crt_residual_ext.CrtResidualHost.console_write_line(text)
+        }
+    }
+}
+
 priv fn dispatch_w2_crt_residual(
     h: RunnerHandle, target: DispatchTarget, va: u64,
     rcx: u64, rdx: u64, r8: u64, r9: u64, rsp: u64,
@@ -384,7 +462,7 @@ priv fn dispatch_w2_crt_residual(
     let xmm = win32_crt.Win64XmmArgs.new(x0, x1, x2, x3)
     let res = provide {
         RunnerGuestDispatch(h),
-        RunnerCrtResidualHost(share_runner_handle(h)),
+        RunnerCrtResidualHostLive(share_runner_handle(h)),
     } {
         win32_crt_residual_ext.dispatch_va_with_crt_and_host(
             mut st, mut crt,
@@ -571,6 +649,96 @@ priv fn claim_wdir_crypto_sec_3_host(
     }
 }
 
+priv const WDIR_LEASE_OK: u64 = 0u64
+priv const WDIR_LEASE_BUSY: u64 = 1u64
+priv const WDIR_LEASE_INVALID: u64 = 2u64
+
+priv struct WdirLeaseMeta {
+    lease_h: std.sync.Atomic<u64>
+    status: std.sync.Atomic<u64>
+}
+
+priv linear struct WdirNcryptLeaseCtx {
+    sh: std.sync.Shared<port_wave_abi.ShardPkgTable>
+    meta: std.sync.Shared<WdirLeaseMeta>
+}
+
+priv fn close_wdir_ncrypt_lease_ctx(move ctx: WdirNcryptLeaseCtx) {
+    let WdirNcryptLeaseCtx { sh, meta } = move ctx
+    let lh = meta.with { m => m.lease_h.swap(0u64, .AcqRel) }
+    if lh != 0u64 {
+        sh.with { tbl =>
+            if std.hot.try_box_into_inner<std.hot.BoxLease<Vec<win32_ncrypt_ext.NcryptExtState>>>(lh) is .Some(lease) {
+                tbl.release<Vec<win32_ncrypt_ext.NcryptExtState>>(WDIR_SLOT_NCRYPT_EXT, move lease, [])
+            }
+        }
+    }
+    port_wave_abi.shared_table_release(move sh)
+    std.sync.Shared.release(move meta)
+}
+
+priv layer RunnerNcryptExtStateLease(
+    move ctx: WdirNcryptLeaseCtx,
+): win32_ncrypt_ext.NcryptExtStateLease needs { port_guest_mem.GuestMemSys } {
+    defer close_wdir_ncrypt_lease_ctx(move ctx)
+
+    fn take() -> Option<win32_ncrypt_ext.NcryptExtState> {
+        if ctx.meta.with({ m => m.lease_h.load(.Acquire) != 0u64 }) {
+            ctx.meta.with { m => m.status.store(WDIR_LEASE_BUSY, .Release) }
+            return .None
+        }
+        ctx.sh.with { tbl =>
+            match tbl.claim<Vec<win32_ncrypt_ext.NcryptExtState>>(WDIR_SLOT_NCRYPT_EXT, 0u64) {
+                .Claimed { lease, value } => {
+                    if value.is_empty() { value.push(win32_ncrypt_ext.NcryptExtState.new()) }
+                    if (try value.pop()) is .Ok(st) {
+                        match std.hot.try_box_new<std.hot.BoxLease<Vec<win32_ncrypt_ext.NcryptExtState>>>(move lease) {
+                            .Ok(lh) => {
+                                ctx.meta.with { m =>
+                                    m.lease_h.store(lh, .Release)
+                                    m.status.store(WDIR_LEASE_OK, .Release)
+                                }
+                                .Some(move st)
+                            }
+                            .Err(ret_lease) => {
+                                value.push(move st)
+                                tbl.release<Vec<win32_ncrypt_ext.NcryptExtState>>(WDIR_SLOT_NCRYPT_EXT, move ret_lease, move value)
+                                ctx.meta.with { m => m.status.store(WDIR_LEASE_INVALID, .Release) }
+                                .None
+                            }
+                        }
+                    } else {
+                        tbl.release<Vec<win32_ncrypt_ext.NcryptExtState>>(WDIR_SLOT_NCRYPT_EXT, move lease, move value)
+                        ctx.meta.with { m => m.status.store(WDIR_LEASE_INVALID, .Release) }
+                        .None
+                    }
+                }
+                .Reentrant | .Contended => {
+                    ctx.meta.with { m => m.status.store(WDIR_LEASE_BUSY, .Release) }
+                    .None
+                }
+                .Invalid => {
+                    ctx.meta.with { m => m.status.store(WDIR_LEASE_INVALID, .Release) }
+                    .None
+                }
+            }
+        }
+    }
+
+    fn put(move st: win32_ncrypt_ext.NcryptExtState) {
+        let lh = ctx.meta.with { m => m.lease_h.swap(0u64, .AcqRel) }
+        if lh == 0u64 { return }
+        let staged = std.sync.Mutex.new<Vec<win32_ncrypt_ext.NcryptExtState>>([move st])
+        ctx.sh.with { tbl =>
+            if std.hot.try_box_into_inner<std.hot.BoxLease<Vec<win32_ncrypt_ext.NcryptExtState>>>(lh) is .Some(lease) {
+                let v = staged.with { mut s => std.mem.replace(mut s, []) }
+                tbl.release<Vec<win32_ncrypt_ext.NcryptExtState>>(WDIR_SLOT_NCRYPT_EXT, move lease, move v)
+            }
+        }
+        let _ = std.sync.Mutex.into_inner(move staged)
+    }
+}
+
 priv fn dispatch_w_direct_pkg_table_with_host(
     h: RunnerHandle,
     tbl_h: u64,
@@ -582,6 +750,29 @@ priv fn dispatch_w_direct_pkg_table_with_host(
         return .InitFail("w-direct-closed")
     }
     defer port_wave_abi.shared_table_release(move sh)
+    if slot == 0x6Bu64 {
+        let meta = std.sync.Shared.new(WdirLeaseMeta {
+            lease_h: std.sync.Atomic.new(0u64)
+            status: std.sync.Atomic.new(WDIR_LEASE_OK)
+        })
+        let lctx = WdirNcryptLeaseCtx { sh: sh.share(), meta: meta.share() }
+        let a = win32_ncrypt_ext.Win64Args.from_host_call(rcx, rdx, r8, r9, rsp)
+        let u_res = provide {
+            RunnerNcryptExtHost(share_runner_handle(h)),
+            RunnerNcryptExtStateLease(move lctx),
+        } {
+            win32_ncrypt_ext.try_dispatch_unlocked(va, a)
+        }
+        let lst = meta.with { m => m.status.load(.Acquire) }
+        std.sync.Shared.release(move meta)
+        match u_res {
+            .Handled(rax) => return .Continue(rax)
+            .StateUnavailable => {
+                return if lst == WDIR_LEASE_INVALID { .InitFail("win32-ncrypt-ext") } else { .Busy("win32-ncrypt-ext") }
+            }
+            .Fallback => {}
+        }
+    }
     sh.with { tbl =>
         match slot {
             0x15u64 => claim_wdir_crypt32_c_host(h, tbl, va, rcx, rdx, r8, r9, rsp)

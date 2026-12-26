@@ -8,6 +8,30 @@ namespace port_runner
 /// `thread_locale_mode` before releasing `SLOT_CRT` so re-entrant guest
 /// callbacks (e.g. `_matherr` or invalid-parameter handlers) observe and
 /// propagate updates without deadlocking on `SLOT_CRT`.
+priv fn crt_reent_sync_invparam(
+    h: RunnerHandle,
+    crt: win32_crt.CrtState,
+) needs { port_guest_mem.GuestMemSys } {
+    let os_tid = port_guest_mem.thr_self_id()
+    let glob = win32_crt.crt_get_invalid_parameter_handler(crt)
+    let tls_h = win32_crt.crt_get_thread_local_invalid_parameter_handler(crt)
+    with_meta(h) { mut m =>
+        m.crt_invparam_global = glob
+        if tls_h == 0u64 {
+            let _ = m.crt_invparam_tls.remove(os_tid)
+        } else {
+            m.crt_invparam_tls.insert(os_tid, tls_h)
+        }
+    }
+}
+
+priv fn crt_reent_lookup_invparam(h: RunnerHandle) -> u64 needs { port_guest_mem.GuestMemSys } {
+    let os_tid = port_guest_mem.thr_self_id()
+    with_meta(h) { mut m =>
+        m.crt_invparam_tls.get_cloned(os_tid) ?? m.crt_invparam_global
+    }
+}
+
 priv fn crt_reent_sync_before_w1(
     h: RunnerHandle,
     mut crt: win32_crt.CrtState,
@@ -32,6 +56,7 @@ priv fn crt_reent_sync_before_w1(
             ri_h.atomics.crt_error_mode.store(em, .Release)
         }
     }
+    crt_reent_sync_invparam(h, crt)
 }
 
 priv fn crt_reent_sync_after_dispatch(
@@ -82,6 +107,7 @@ priv fn crt_reent_sync_after_dispatch(
             let em = win32_crt.crt_set_error_mode(mut crt, win32_crt.CRT_REPORT_ERRMODE).cast_unsigned()
             std.sync.Shared.with(h.inner) { ri_h => ri_h.atomics.crt_error_mode.store(em, .Release) }
         }
+        crt_reent_sync_invparam(h, crt)
     }
 }
 
@@ -400,6 +426,165 @@ priv fn msvcrt_ext_managed_stream_crt_id(
     .None
 }
 
+priv linear struct RunnerMsvcrtExtLeaseCtx {
+    h: RunnerHandle
+    init_failed: std.sync.Shared<std.sync.Mutex<bool>>
+}
+
+priv fn close_msvcrt_ext_lease_ctx(move ctx: RunnerMsvcrtExtLeaseCtx) {
+    let RunnerMsvcrtExtLeaseCtx { h, init_failed } = move ctx
+    std.sync.Shared.release_mutex(move init_failed)
+    close_runner_handle(move h)
+}
+
+priv layer RunnerMsvcrtExtStateLease(
+    move ctx: RunnerMsvcrtExtLeaseCtx,
+): win32_msvcrt_ext.MsvcrtExtStateLease needs { port_guest_mem.GuestMemSys } {
+    defer close_msvcrt_ext_lease_ctx(move ctx)
+
+    fn take() -> Option<win32_msvcrt_ext.MsvcrtExtState> {
+        match std.sync.Shared.with(ctx.h.inner, { ri_h => take_lazy(ri_h.ext.w1.msvcrt_ext) }) {
+            .Ready(s) => .Some(move s)
+            .Init => {
+                let .Ok(s) = try win32_msvcrt_ext.MsvcrtExtState.new() else {
+                    std.sync.Shared.with(ctx.h.inner) { ri_h => release_lazy_uninit(ri_h.ext.w1.msvcrt_ext) }
+                    std.sync.Shared.with_mutex(ctx.init_failed) { mut f => f = true }
+                    return .None
+                }
+                .Some(move s)
+            }
+            .Busy => .None
+        }
+    }
+
+    fn put(move st: win32_msvcrt_ext.MsvcrtExtState) {
+        put_lazy_with(ctx.h, move st) { ri_h, sg_h => put_lazy_staged(ri_h.ext.w1.msvcrt_ext, sg_h) }
+    }
+}
+
+priv linear struct RunnerMsvcpLeaseCtx {
+    h: RunnerHandle
+    init_failed: std.sync.Shared<std.sync.Mutex<bool>>
+}
+
+priv fn close_msvcp_lease_ctx(move ctx: RunnerMsvcpLeaseCtx) {
+    let RunnerMsvcpLeaseCtx { h, init_failed } = move ctx
+    std.sync.Shared.release_mutex(move init_failed)
+    close_runner_handle(move h)
+}
+
+priv layer RunnerMsvcpStateLease(
+    move ctx: RunnerMsvcpLeaseCtx,
+): win32_msvcp.MsvcpStateLease needs { port_guest_mem.GuestMemSys } {
+    defer close_msvcp_lease_ctx(move ctx)
+
+    fn take() -> Option<win32_msvcp.MsvcpState> {
+        match std.sync.Shared.with(ctx.h.inner, { ri_h => take_lazy(ri_h.ext.msvcp) }) {
+            .Ready(s) => .Some(move s)
+            .Init => {
+                let mcfg = win32_msvcp.MsvcpConfig { num_cpus: runner_cpu_count(ctx.h), utc_offset_ticks: 0i64 }
+                let .Ok(s) = try win32_msvcp.MsvcpState.new(mcfg) else {
+                    std.sync.Shared.with(ctx.h.inner) { ri_h => release_lazy_uninit(ri_h.ext.msvcp) }
+                    std.sync.Shared.with_mutex(ctx.init_failed) { mut f => f = true }
+                    return .None
+                }
+                let (ovr_data, ovr_slots) = std.sync.Shared.with(ctx.h.inner) { ri_h =>
+                    let od: Vec<(str, str, u64)> = Vec.with_capacity(ri_h.ext.w1.msvcp_data_overrides.len())
+                    for row in ri_h.ext.w1.msvcp_data_overrides {
+                        od.push((row.0.clone(), row.1.clone(), row.2))
+                    }
+                    (move od, ri_h.ext.w1.msvcp_locale_slots.clone())
+                }
+                apply_w1_msvcp_overrides(mut s, ovr_data.view_of(), ovr_slots.view_of())
+                .Some(move s)
+            }
+            .Busy => .None
+        }
+    }
+
+    fn put(move st: win32_msvcp.MsvcpState) {
+        put_lazy_with(ctx.h, move st) { ri_h, sg_h => put_lazy_staged(ri_h.ext.msvcp, sg_h) }
+    }
+}
+
+priv fn dispatch_ext_msvcp_maybe_unlocked(
+    h: RunnerHandle,
+    ext_v: Vec<ExtHandle>,
+    target: DispatchTarget,
+    va: u64,
+    raw_target_va: u64,
+    rcx: u64, rdx: u64, r8: u64, r9: u64, rsp: u64,
+    mut cpu: x86_cpu.Cpu,
+) -> DispatchAction needs { RunnerHostServices, RunnerBaseLayers } {
+    if !win32_msvcp.msvcp_token_may_reenter(va) {
+        return dispatch_ext_target(h, ext_v, target, raw_target_va, rcx, rdx, r8, r9, rsp, mut cpu)
+    }
+    let frame = port_guest_mem.CallFrame.zero()
+    frame.gpr[0] = rcx
+    frame.gpr[1] = rdx
+    frame.gpr[2] = r8
+    frame.gpr[3] = r9
+    let stack_args_va = std.u64.wrapping_add(rsp, 0x20u64)
+    let init_failed = std.sync.Shared.new_mutex(false)
+    let lctx = RunnerMsvcpLeaseCtx { h: share_runner_handle(h), init_failed: init_failed.share() }
+    let res = provide {
+        RunnerMsvcpCallbackRunner(share_runner_handle(h)),
+        RunnerMsvcpHostHooks(share_runner_handle(h)),
+        RunnerMsvcpHostHooks6(share_runner_handle(h)),
+        RunnerMsvcpThreadSpawnHook(share_runner_handle(h)),
+        win32_msvcp.TaskSpawnHook.Inline,
+        RunnerMsvcpStateLease(move lctx),
+    } {
+        win32_msvcp.try_dispatch_msvcp_unlocked(va, frame, stack_args_va)
+    }
+    let failed = std.sync.Shared.with_mutex(init_failed) { f => f }
+    std.sync.Shared.release_mutex(move init_failed)
+    match move res {
+        .Fallback => dispatch_ext_target(h, ext_v, target, raw_target_va, rcx, rdx, r8, r9, rsp, mut cpu)
+        .StateUnavailable => {
+            if failed {
+                return .Stop(.Fault { exit_code: EXIT_FAULT, reason: "msvcp init failed" })
+            }
+            if win32_msvcp.try_dispatch_msvcp_stateless4(va, rcx, rdx, r8, r9) is .Some(v) {
+                return .Continue { rax: v }
+            }
+            reentrant_busy_action_va(h, "win32-msvcp", va)
+        }
+        .Handled { outcome, pending } => match move outcome {
+            .Return(v) => .Continue { rax: v }
+            .Throw { kind, msg } => {
+                if move pending is .Some(pe) {
+                    let ea: [u64; 15] = [0u64; 15]
+                    ea[0] = pe.param0
+                    ea[1] = pe.object_va
+                    ea[2] = pe.throw_info_va
+                    ea[3] = pe.image_base
+                    let nparams = if pe.num_params > 4u32 { 4u32 } else { pe.num_params }
+                    let exc_addr = if pe.code == win32_abi_core.CXX_EXCEPTION {
+                        eh_inc_processing_throw(h)
+                        if pe.owns_object && pe.object_va != 0u64 {
+                            eh_register_owned_exception_object(h, pe.object_va)
+                        }
+                        0u64
+                    } else {
+                        raw_target_va
+                    }
+                    return provide { RunnerGuestDispatch(h) } {
+                        dispatch_guest_exception_at(h, mut cpu, pe.code, pe.flags, nparams, ea, exc_addr)
+                    }
+                }
+                let lbl = dispatch_target_label(target)
+                emit_stderr_line("UNHANDLED_EXCEPTION $lbl ($kind: $msg)")
+                .Stop(.Fault { exit_code: EXIT_FAULT, reason: "msvcp throw $kind" })
+            }
+            .Unsupported { symbol } => {
+                log_unimpl_once(h, "msvcp140.dll!$symbol", "")
+                .Stop(.Fault { exit_code: EXIT_UNIMPL, reason: "unimplemented msvcp140.dll!$symbol" })
+            }
+        }
+    }
+}
+
 priv fn dispatch_w1_msvcrt_ext(
     h: RunnerHandle,
     target: DispatchTarget,
@@ -408,6 +593,44 @@ priv fn dispatch_w1_msvcrt_ext(
     x0: u64, x1: u64, x2: u64, x3: u64,
     mut cpu: x86_cpu.Cpu,
 ) -> DispatchAction needs { RunnerHostServices, RunnerBaseLayers } {
+    let init_failed_u = std.sync.Shared.new_mutex(false)
+    let mx_u = std.sync.Shared.new_mutex((cpu.mxcsr(), false))
+    let args_u = win32_crt.Win64Args.from_host_call(rcx, rdx, r8, r9, rsp)
+    let lctx_u = RunnerMsvcrtExtLeaseCtx { h: share_runner_handle(h), init_failed: init_failed_u.share() }
+    let u_res = provide {
+        RunnerGuestDispatch(h),
+        win32_crt.CrtCallbackRunner.FromGuestDispatch,
+        RunnerMsvcrtExtHost(new_w1_mxcsr_ctx(share_runner_handle(h), mx_u.share())),
+        RunnerMsvcrtExtStateLease(move lctx_u),
+    } {
+        win32_msvcrt_ext.try_dispatch_unlocked(
+            win32_msvcrt_ext.DISPATCH_BASE, win32_msvcrt_ext.DISPATCH_STRIDE, va, args_u,
+        )
+    }
+    let failed_u = std.sync.Shared.with_mutex(init_failed_u) { f => f }
+    std.sync.Shared.release_mutex(move init_failed_u)
+    let (new_mx_u, mx_dirty_u) = std.sync.Shared.with_mutex(mx_u) { s => (s.0, s.1) }
+    std.sync.Shared.release_mutex(move mx_u)
+    if mx_dirty_u { cpu.set_mxcsr(new_mx_u) }
+    match move u_res {
+        .Handled(r) => {
+            if r.returns_xmm0 {
+                cpu.xmm_set(0u8, r.xmm0, 0u64)
+                return .Continue { rax: 0u64 }
+            }
+            return apply_w1_crt_outcome(h, mut cpu, target, r.outcome)
+        }
+        .StateUnavailable => {
+            if failed_u {
+                return .Stop(.Fault { exit_code: EXIT_FAULT, reason: "msvcrt-ext init failed" })
+            }
+            if try_queue_busy_msvcrt_matherr(h, va, rcx) {
+                return .Continue { rax: 0u64 }
+            }
+            return reentrant_busy_action_va(h, "win32-msvcrt-ext", va)
+        }
+        .Fallback => {}
+    }
     let st = match std.sync.Shared.with(h.inner, { ri_h => take_lazy(ri_h.ext.w1.msvcrt_ext) }) {
         .Ready(s) => move s
         .Init => {

@@ -431,6 +431,39 @@ priv fn ios_findarr(
     node
 }
 
+priv fn locale_default_imp_fallback(
+    mut state: MsvcpState,
+    ver: u8,
+) -> u64 needs { port_guest_mem.GuestMemSys, MsvcpHostHooks } {
+    let glob = locale_get_global_imp(mut state, ver)
+    if glob != 0u64 { glob } else { locale_ensure_classic_imp(mut state, ver) }
+}
+
+priv fn locale_copy_from_ploc(
+    mut state: MsvcpState,
+    ploc: u64,
+    out_va: u64,
+    ver: u8,
+) -> u64 needs { port_guest_mem.GuestMemSys, MsvcpHostHooks } {
+    if ploc != 0 {
+        let imp = locale_read_imp(state, ploc, ver)
+        if imp != 0u64 {
+            return locale_ctor_copy(mut state, out_va, ploc, ver)
+        }
+        // Zero-initialized `_Ploc` cell (e.g. `basic_iostream` initialized by
+        // `win32-msvcp-streams`): return a retained copy of the active global/
+        // classic `_Locimp` without mutating the foreign-owned cell.
+        if out_va != 0 {
+            let imp_fb = locale_default_imp_fallback(mut state, ver)
+            facet_incref_ver(mut state, imp_fb, ver)
+            locale_write_imp(out_va, imp_fb, ver)
+        }
+        return out_va
+    }
+    let src = locale_classic_object_for_ver(mut state, ver)
+    locale_ctor_copy(mut state, out_va, src, ver)
+}
+
 priv fn ios_getloc(
     mut state: MsvcpState,
     ios: u64,
@@ -438,8 +471,7 @@ priv fn ios_getloc(
     ver: u8,
 ) -> u64 needs { port_guest_mem.GuestMemSys, MsvcpHostHooks } {
     let ploc = if ios != 0 { guest_read_u64(ios + ios_off_ploc(ver)) ?? 0 } else { 0 }
-    let src = if ploc != 0 { ploc } else { locale_classic_object_for_ver(mut state, ver) }
-    locale_ctor_copy(mut state, out_va, src, ver)
+    locale_copy_from_ploc(mut state, ploc, out_va, ver)
 }
 
 priv fn ios_imbue(
@@ -451,13 +483,17 @@ priv fn ios_imbue(
 ) -> u64 needs { port_guest_mem.GuestMemSys, MsvcpHostHooks } {
     let old_ploc = if ios != 0 { guest_read_u64(ios + ios_off_ploc(ver)) ?? 0 } else { 0 }
     let old_is_classic = old_ploc == 0 || is_classic_locale_va(state, old_ploc)
+    let old_raw_imp = if old_is_classic { 0u64 } else { locale_read_imp(state, old_ploc, ver) }
+    let old_was_zero = !old_is_classic && old_raw_imp == 0u64
     let old_imp = if old_is_classic {
         locale_ensure_classic_imp(mut state, ver)
+    } else if old_was_zero {
+        locale_default_imp_fallback(mut state, ver)
     } else {
-        locale_read_imp(state, old_ploc, ver)
+        old_raw_imp
     }
     if out_va != 0 {
-        if old_is_classic {
+        if old_is_classic || old_was_zero {
             facet_incref_ver(mut state, old_imp, ver)
         }
         locale_write_imp(out_va, old_imp, ver)
@@ -469,16 +505,16 @@ priv fn ios_imbue(
             locale_write_imp(slot, imp, ver)
             let _ = guest_write_u64(ios + ios_off_ploc(ver), slot)
             if !old_is_classic {
-                if out_va == 0 {
+                if out_va == 0 && !old_was_zero {
                     facet_decref_ver(mut state, old_imp, ver)
                 }
                 host_free(mut state, old_ploc)
             }
-        } else if out_va != 0 && !old_is_classic {
+        } else if out_va != 0 && !old_is_classic && !old_was_zero {
             facet_incref_ver(mut state, old_imp, ver)
         }
         ios_callfns(mut state, ios, IOS_EV_IMBUE, ver)
-    } else if out_va != 0 && !old_is_classic {
+    } else if out_va != 0 && !old_is_classic && !old_was_zero {
         facet_incref_ver(mut state, old_imp, ver)
     }
     out_va

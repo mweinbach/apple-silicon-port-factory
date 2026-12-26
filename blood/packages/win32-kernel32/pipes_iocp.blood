@@ -90,6 +90,7 @@ priv enum K32ExtObj {
     PipeEnd(PipeEndObj)
     NamedPipeServer(u64)
     NamedPipeClient(u64)
+    MailslotEndpoint(MailslotEndObj)
     Iocp(u64)
     Snapshot(u64)
     Job(u64)
@@ -100,6 +101,7 @@ priv enum K32ExtObj {
 @derive(Copy, Eq, Show)
 priv struct IocpPacket {
     bytes: u32
+    status: u32
     key: u64
     overlapped: u64
 }
@@ -188,6 +190,7 @@ priv fn finalize_k32_ext_obj(
         }
         .NamedPipeServer(sid) => { np_finalize_server(mut state, sid); state.disassociate_iocp_handle(h) }
         .NamedPipeClient(cid) => { np_finalize_client(mut state, cid); state.disassociate_iocp_handle(h) }
+        .MailslotEndpoint(me) => mailslot_finalize_endpoint(mut state, h, me)
         .Iocp(iocp_id) => {
             if state.iocp_rings.remove(iocp_id) is .Some(ring_va) {
                 iocp_ring_close(ring_va)
@@ -361,6 +364,7 @@ pub fn get_file_type_with_state(
         set_last_error_raw(ERROR_SUCCESS)
         return FILE_TYPE_PIPE
     }
+    if is_mailslot_handle(state, h_file) { set_last_error_raw(ERROR_SUCCESS); return FILE_TYPE_UNKNOWN }
     get_file_type(nt, h_file)
 }
 
@@ -377,6 +381,7 @@ priv fn destroy_k32_ext_handles(mut state: Kernel32State) needs { port_guest_mem
     state.file_completion_modes.clear()
     state.pipes.clear()
     named_pipe_table_clear(mut state.named_pipes)
+    mailslot_table_clear(mut state.mailslots)
     state.named_jobs.clear()
     state.jobs.clear()
     state.snapshots.clear()
@@ -510,6 +515,7 @@ priv fn pipe_read_file(
         if lookup_named_pipe(state, h_file) is .Some(obj) {
             return np_read_file(mut state, nt, obj, h_file, lp_buffer, n_bytes, bytes_read_va, lp_overlapped)
         }
+        if mailslot_transfer(mut state, nt, h_file, true, lp_buffer, n_bytes, bytes_read_va, lp_overlapped) is .Some(r) { return r }
         set_last_error_raw(ERROR_INVALID_HANDLE)
         return 0
     }
@@ -600,6 +606,7 @@ priv fn pipe_write_file(
         if lookup_named_pipe(state, h_file) is .Some(obj) {
             return np_write_file(mut state, nt, obj, h_file, lp_buffer, n_bytes, bytes_written_va, lp_overlapped)
         }
+        if mailslot_transfer(mut state, nt, h_file, false, lp_buffer, n_bytes, bytes_written_va, lp_overlapped) is .Some(r) { return r }
         set_last_error_raw(ERROR_INVALID_HANDLE)
         return 0
     }
@@ -970,12 +977,10 @@ pub fn iocp_acquire_ring(
     .Some(ring_va)
 }
 
-priv fn iocp_ring_push(
-    ring_va: u64,
-    bytes: u32,
-    key: u64,
-    overlapped: u64,
-) -> bool needs { port_guest_mem.GuestMemSys } {
+priv fn iocp_ring_push(ring_va: u64, bytes: u32, key: u64, overlapped: u64) -> bool needs { port_guest_mem.GuestMemSys } {
+    iocp_ring_push_status(ring_va, bytes, 0u32, key, overlapped)
+}
+priv fn iocp_ring_push_status(ring_va: u64, bytes: u32, status: u32, key: u64, overlapped: u64) -> bool needs { port_guest_mem.GuestMemSys } {
     iocp_ring_lock(ring_va)
     let closed = port_guest_mem.GuestMemSys.rd_u32(ring_va + IOCP_OFF_CLOSED)
     let count = port_guest_mem.GuestMemSys.rd_u32(ring_va + IOCP_OFF_COUNT)
@@ -988,7 +993,7 @@ priv fn iocp_ring_push(
     let tail = ((head.to_u64() + count.to_u64()) % cap.to_u64())
     let slot_va = ring_va + IOCP_HDR_SIZE + tail * IOCP_SLOT_SIZE
     port_guest_mem.GuestMemSys.wr_u32(slot_va + 0, bytes)
-    port_guest_mem.GuestMemSys.wr_u32(slot_va + 4, 0u32)
+    port_guest_mem.GuestMemSys.wr_u32(slot_va + 4, status)
     port_guest_mem.GuestMemSys.wr_u64(slot_va + 8, key)
     port_guest_mem.GuestMemSys.wr_u64(slot_va + 16, overlapped)
     port_guest_mem.GuestMemSys.wr_u32(ring_va + IOCP_OFF_COUNT, count + 1u32)
@@ -1022,9 +1027,10 @@ priv fn iocp_ring_pop_many(
         let idx = (head + i) % cap64
         let slot_va = ring_va + IOCP_HDR_SIZE + idx * IOCP_SLOT_SIZE
         let bytes = port_guest_mem.GuestMemSys.rd_u32(slot_va + 0)
+        let status = port_guest_mem.GuestMemSys.rd_u32(slot_va + 4)
         let key = port_guest_mem.GuestMemSys.rd_u64(slot_va + 8)
         let overlapped = port_guest_mem.GuestMemSys.rd_u64(slot_va + 16)
-        out.push(IocpPacket { bytes, key, overlapped })
+        out.push(IocpPacket { bytes, status, key, overlapped })
         i += 1
     }
     let next_head = ((head + take) % cap64).to_u32()
@@ -1045,18 +1051,16 @@ priv fn remove_iocp_associations_for(mut state: Kernel32State, iocp_id: u64) {
 
 /// Post a synchronous completion packet when an overlapped operation completes
 /// on a handle associated with an IOCP (unless the caller masked off bit 0 of `hEvent`).
-priv fn iocp_notify_handle_completion(
-    state: Kernel32State,
-    h_file: u64,
-    bytes: u32,
-    lp_overlapped: u64,
-) needs { port_guest_mem.GuestMemSys } {
+priv fn iocp_notify_handle_completion(state: Kernel32State, h_file: u64, bytes: u32, lp_overlapped: u64) needs { port_guest_mem.GuestMemSys } {
+    iocp_notify_handle_completion_status(state, h_file, bytes, 0u32, lp_overlapped, true)
+}
+priv fn iocp_notify_handle_completion_status(state: Kernel32State, h_file: u64, bytes: u32, status: u32, lp_overlapped: u64, sync: bool) needs { port_guest_mem.GuestMemSys } {
     if state.iocp_assoc.is_empty() { return }
     let modes = state.file_completion_modes.lookup(h_file) ?? 0u8
-    if (modes & FILE_SKIP_COMPLETION_PORT_ON_SUCCESS) != 0u8 { return }
+    if sync && (modes & FILE_SKIP_COMPLETION_PORT_ON_SUCCESS) != 0u8 { return }
     let .Some(pair) = state.iocp_assoc.get_cloned(h_file) else { return }
     let .Some(ring_va) = state.iocp_rings.get_cloned(pair.0) else { return }
-    let _ = iocp_ring_push(ring_va, bytes, pair.1, lp_overlapped)
+    let _ = iocp_ring_push_status(ring_va, bytes, status, pair.1, lp_overlapped)
 }
 
 /// Post a completion packet to `iocp_handle` without modifying thread `LastError`.
@@ -1106,7 +1110,7 @@ pub fn set_file_completion_notification_modes(
         set_last_error_raw(ERROR_INVALID_HANDLE)
         return 0
     }
-    if nt.handles.is_live(file_handle) || is_pipe_handle(state, file_handle) {
+    if nt.handles.is_live(file_handle) || is_pipe_handle(state, file_handle) || is_mailslot_handle(state, file_handle) {
         state.file_completion_modes.insert(file_handle, flags)
         return 1
     }
@@ -1147,7 +1151,7 @@ pub fn create_io_completion_port_with_hook(
             set_last_error_raw(ERROR_INVALID_HANDLE)
             return 0
         }
-        let is_local = nt.handles.is_live(file_handle) || is_pipe_handle(state, file_handle)
+        let is_local = nt.handles.is_live(file_handle) || is_pipe_handle(state, file_handle) || is_mailslot_handle(state, file_handle)
         if !is_local {
             if !IocpExternalHandleHook.is_external_handle(file_handle) {
                 set_last_error_raw(ERROR_INVALID_HANDLE)
@@ -1359,6 +1363,7 @@ pub fn get_queued_completion_status_unlocked(
     let _ = guest_write_u32(bytes_va, pkt.bytes)
     let _ = guest_write_u64(key_va, pkt.key)
     let _ = guest_write_u64(overlapped_va, pkt.overlapped)
+    if pkt.status.cast_signed() < 0i32 { set_last_error_from_nt(pkt.status.cast_signed()); return 0 }
     1
 }
 
@@ -1422,7 +1427,7 @@ pub fn get_queued_completion_status_ex_unlocked(
         let rec: [u8; 32] = [0u8; 32]
         std.bytes.store_u64_le_slice(mut rec, 0, pkt.key)
         std.bytes.store_u64_le_slice(mut rec, 8, pkt.overlapped)
-        std.bytes.store_u64_le_slice(mut rec, 16, 0u64)
+        std.bytes.store_u64_le_slice(mut rec, 16, pkt.status.to_u64())
         std.bytes.store_u32_le_slice(mut rec, 24, pkt.bytes)
         let _ = guest_write_bytes(entries_va + i * OVERLAPPED_ENTRY_SIZE, rec)
         i += 1

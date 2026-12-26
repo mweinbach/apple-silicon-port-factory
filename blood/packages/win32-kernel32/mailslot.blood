@@ -1,0 +1,682 @@
+// SPDX-License-Identifier: LGPL-2.1-or-later
+// Derived from crates/win32-rt/src/kernel32/file/mailslot.rs.
+// Process-local mailslots, adapted from Wine 12.0-rc2 dlls/kernel32/sync.c,
+// server/mailslot.c and dlls/kernel32/tests/mailslot.c.
+// Copyright 1998 Alexandre Julliard, 2003, 2005 Mike McCormack.
+// See THIRD_PARTY_NOTICES.md and LICENSE-LGPL-2.1.
+
+/// Process-local mailslots (`CreateMailslot{A,W}`, `GetMailslotInfo`,
+/// `SetMailslotInfo`) integrated with `CreateFile{A,W}`, `ReadFile`,
+/// `WriteFile`, `CancelIo{,Ex}`, `CloseHandle`, `DuplicateHandle`, IOCP,
+/// and `GetThreadIOPendingFlag` inside `Kernel32State`.
+namespace win32_kernel32
+
+priv const MAILSLOT_INFINITE: u32 = 0xFFFF_FFFFu32
+priv const MAILSLOT_OVERLAPPED_SIZE: u64 = 32u64
+priv const MAILSLOT_MAX_UTF16_LEN: u64 = 260u64
+priv const MAILSLOT_ERR_BAD_NETPATH: u32 = 53u32
+priv const MAILSLOT_ERR_INVALID_NAME: u32 = 123u32
+priv const MAILSLOT_ERR_SEM_TIMEOUT: u32 = 121u32
+priv const MAILSLOT_ERR_MESSAGE_EXCEEDS_MAX_SIZE: u32 = 15299u32
+priv const MAILSLOT_ERR_NOT_ENOUGH_QUOTA: u32 = 1816u32
+priv const MAILSLOT_SHARE_READ: u32 = 0x1u32
+priv const MAILSLOT_SHARE_WRITE: u32 = 0x2u32
+
+@derive(Copy, Eq, Show)
+priv struct MailslotEndObj {
+    slot_id: u64
+    reader: bool
+}
+
+@derive(Copy)
+priv struct MailslotReadReq {
+    handle: u64
+    tid: u32
+    output_va: u64
+    capacity: u32
+    has_deadline: bool
+    deadline_ms: u64
+    ov_va: u64
+}
+
+priv struct MailslotObj {
+    name: str
+    max_size: u32
+    timeout: u32
+    messages: Vec<Vec<u8>>
+    readers: Vec<MailslotReadReq>
+    closed: bool
+    reader_refs: u64
+    writers: u64
+    shared: bool
+}
+
+priv struct MailslotTable {
+    slots: Map<u64, MailslotObj>
+    by_name: Map<str, u64>
+    next_id: u64
+}
+
+priv fn mailslot_table_new() -> MailslotTable {
+    MailslotTable { slots: Map.new(), by_name: Map.new(), next_id: 1u64 }
+}
+
+priv fn mailslot_table_clear(mut tbl: MailslotTable) {
+    tbl.slots.clear()
+    tbl.by_name.clear()
+}
+
+priv fn mailslot_now_ms() -> u64 needs { port_guest_mem.GuestMemSys } {
+    let freq = port_guest_mem.cntfrq()
+    if freq == 0u64 { return 0u64 }
+    let ticks = port_guest_mem.cntvct_ordered()
+    let secs = ticks / freq
+    let rem = ticks % freq
+    std.u64.saturating_add(std.u64.saturating_mul(secs, 1000u64), std.u64.saturating_mul(rem, 1000u64) / freq)
+}
+
+priv fn mailslot_eq_ci(a: str, b: str) -> bool {
+    if a.len() != b.len() { return false }
+    for i in 0u64..a.len() {
+        let ca = a.byte(i)
+        let cb = b.byte(i)
+        let la = if ca >= 'A' && ca <= 'Z' { ca + 32u8 } else { ca }
+        let lb = if cb >= 'A' && cb <= 'Z' { cb + 32u8 } else { cb }
+        if la != lb { return false }
+    }
+    true
+}
+
+priv fn mailslot_lower(s: str) -> str {
+    let b = std.bytes.Bytes.with_capacity(s.len())
+    for i in 0u64..s.len() {
+        let c = s.byte(i)
+        b.push_byte(if c >= 'A' && c <= 'Z' { c + 32u8 } else { c })
+    }
+    (try b.to_str()).ok() ?? s
+}
+
+priv fn mailslot_is_bad_char(b: u8) -> bool {
+    b == '*' || b == '?' || b == ':' || b == '"' || b == '<' || b == '>' || b == '|'
+}
+
+priv fn parse_mailslot_name(name: str, creating: bool) -> Option<Result<str, u32>> {
+    if name.is_empty() { return .None }
+    let first = name.byte(0u64)
+    if first != '\\' && first != '/' { return .None }
+    let normalized = name.replace("/", "\\")
+    let (computer, tail) = if normalized.starts_with("\\??\\") {
+        (".", normalized[4u64..normalized.len()].clone())
+    } else if normalized.starts_with("\\\\") {
+        let after = normalized[2u64..normalized.len()].clone()
+        let .Ok(sep) = (try after.find("\\")) else { return .None }
+        (after[0u64..sep].clone(), after[(sep + 1u64)..after.len()].clone())
+    } else {
+        return .None
+    }
+    let (device, rest) = match (try tail.find("\\")) {
+        .Ok(sep) => (tail[0u64..sep].clone(), tail[(sep + 1u64)..tail.len()].clone())
+        .Err(_) => (tail, "")
+    }
+    if !mailslot_eq_ci(device, "mailslot") { return .None }
+    let local_comp = win32_rt_base.AppIdentity.default_identity().computer_name
+    if computer != "." && computer != "?" {
+        if creating || !mailslot_eq_ci(computer, local_comp) {
+            return .Some(.Err(MAILSLOT_ERR_BAD_NETPATH))
+        }
+    }
+    if win32_rt_base.utf16_code_unit_len(normalized) >= MAILSLOT_MAX_UTF16_LEN {
+        return .Some(.Err(ERROR_FILENAME_EXCED_RANGE))
+    }
+    let parts = rest.split("\\")
+    for i in 0u64..parts.len() {
+        let comp = parts[i]
+        if comp.is_empty() || comp == "." || comp == ".." {
+            return .Some(.Err(MAILSLOT_ERR_INVALID_NAME))
+        }
+        for j in 0u64..comp.len() {
+            if mailslot_is_bad_char(comp.byte(j)) {
+                return .Some(.Err(MAILSLOT_ERR_INVALID_NAME))
+            }
+        }
+    }
+    .Some(.Ok(mailslot_lower(rest)))
+}
+
+priv fn mailslot_err_to_ntstatus(err: u32) -> i32 {
+    if err == MAILSLOT_ERR_SEM_TIMEOUT { return win32_ntdll.STATUS_IO_TIMEOUT }
+    if err == ERROR_INSUFFICIENT_BUFFER { return win32_abi_core.STATUS_BUFFER_TOO_SMALL }
+    if err == win32_abi_core.ERROR_OPERATION_ABORTED { return win32_ntdll.STATUS_CANCELLED }
+    if err == ERROR_NOACCESS { return win32_abi_core.STATUS_ACCESS_VIOLATION }
+    if err == ERROR_BROKEN_PIPE { return win32_ntdll.STATUS_PIPE_BROKEN }
+    win32_abi_core.STATUS_UNSUCCESSFUL
+}
+
+priv fn lookup_mailslot_end(state: Kernel32State, h: u64) -> Option<MailslotEndObj> {
+    let .Some(raw) = resolve_k32_ext_handle(state, h) else { return .None }
+    match state.k32_handles.get(raw) {
+        .Some(.MailslotEndpoint(me)) => .Some(me)
+        _ => false_end()
+    }
+}
+
+priv fn false_end() -> Option<MailslotEndObj> { .None }
+
+/// Return `true` iff `h` is a live mailslot endpoint handle owned by `state`.
+pub fn is_mailslot_handle(state: Kernel32State, h: u64) -> bool {
+    lookup_mailslot_end(state, h).is_some()
+}
+
+priv fn alloc_mailslot_handle(
+    mut state: Kernel32State,
+    slot_id: u64,
+    reader: bool,
+    inherit: bool,
+) -> Option<u64> {
+    let flags = if inherit { win32_rt_base.HANDLE_FLAG_INHERIT } else { 0u32 }
+    let raw = (try state.k32_handles.insert_with_flags(.File, flags, .MailslotEndpoint(MailslotEndObj { slot_id, reader }))).ok()?
+    .Some(tag_k32_ext_handle(raw))
+}
+
+priv fn finish_mailslot_req_no_nt(
+    state: Kernel32State,
+    req: MailslotReadReq,
+    status: i32,
+    bytes: u32,
+    synchronous: bool,
+) needs { port_guest_mem.GuestMemSys } {
+    if req.ov_va == 0u64 { return }
+    let raw_ev = guest_read_u64(req.ov_va + 24u64) ?? 0u64
+    let _ = guest_write_u64(req.ov_va + 8u64, bytes.to_u64())
+    let _ = guest_write_u64(req.ov_va, status.cast_unsigned().to_u64())
+    if (raw_ev & 1u64) == 0u64 {
+        iocp_notify_handle_completion_status(state, req.handle, bytes, status.cast_unsigned(), req.ov_va, synchronous)
+    }
+}
+
+priv fn finish_mailslot_req_nt(
+    state: Kernel32State,
+    nt: win32_ntdll.NtdllState,
+    req: MailslotReadReq,
+    status: i32,
+    bytes: u32,
+    synchronous: bool,
+) needs { port_guest_mem.GuestMemSys } {
+    if req.ov_va == 0u64 { return }
+    let raw_ev = guest_read_u64(req.ov_va + 24u64) ?? 0u64
+    let _ = guest_write_u64(req.ov_va + 8u64, bytes.to_u64())
+    let _ = guest_write_u64(req.ov_va, status.cast_unsigned().to_u64())
+    let h_event = raw_ev & 0xFFFF_FFFF_FFFF_FFFEu64
+    if h_event != 0u64 {
+        let _ = set_event(nt, h_event)
+    }
+    if (raw_ev & 1u64) == 0u64 {
+        iocp_notify_handle_completion_status(state, req.handle, bytes, status.cast_unsigned(), req.ov_va, synchronous)
+    }
+}
+
+priv fn mailslot_finalize_endpoint(
+    mut state: Kernel32State,
+    h: u64,
+    me: MailslotEndObj,
+) needs { port_guest_mem.GuestMemSys } {
+    let .Some(slot) = state.mailslots.slots.remove(me.slot_id) else {
+        state.disassociate_iocp_handle(h)
+        return
+    }
+    if !me.reader {
+        if slot.writers > 0u64 { slot.writers -= 1u64 }
+        if !(slot.closed && slot.reader_refs == 0u64 && slot.writers == 0u64) {
+            state.mailslots.slots.insert(me.slot_id, move slot)
+        }
+        state.disassociate_iocp_handle(h)
+        return
+    }
+    if slot.reader_refs > 0u64 { slot.reader_refs -= 1u64 }
+    if slot.reader_refs > 0u64 {
+        state.mailslots.slots.insert(me.slot_id, move slot)
+        state.disassociate_iocp_handle(h)
+        return
+    }
+    if state.mailslots.by_name.get_cloned_str(slot.name) == .Some(me.slot_id) {
+        let _ = state.mailslots.by_name.remove(slot.name)
+    }
+    slot.closed = true
+    slot.messages = Vec.new()
+    let pending = std.mem.replace(mut slot.readers, Vec.new())
+    if slot.writers > 0u64 {
+        state.mailslots.slots.insert(me.slot_id, move slot)
+    }
+    for req in pending {
+        finish_mailslot_req_no_nt(state, req, win32_ntdll.STATUS_CANCELLED, 0u32, false)
+    }
+    state.disassociate_iocp_handle(h)
+}
+
+priv fn create_mailslot_common(
+    mut state: Kernel32State,
+    name_opt: Option<str>,
+    max_size: u32,
+    timeout: u32,
+    sec_va: u64,
+) -> u64 needs { port_guest_mem.GuestMemSys } {
+    let .Some(raw_name) = name_opt else {
+        set_last_error_raw(ERROR_PATH_NOT_FOUND)
+        return INVALID_HANDLE_VALUE
+    }
+    if raw_name.is_empty() {
+        set_last_error_raw(ERROR_PATH_NOT_FOUND)
+        return INVALID_HANDLE_VALUE
+    }
+    let key = match parse_mailslot_name(raw_name, true) {
+        .Some(.Ok(k)) => move k
+        .Some(.Err(e)) => { set_last_error_raw(e); return INVALID_HANDLE_VALUE }
+        .None => { set_last_error_raw(MAILSLOT_ERR_INVALID_NAME); return INVALID_HANDLE_VALUE }
+    }
+    if state.mailslots.by_name.contains_str(key) {
+        set_last_error_raw(ERROR_ALREADY_EXISTS)
+        return INVALID_HANDLE_VALUE
+    }
+    let slot_id = state.mailslots.next_id
+    state.mailslots.next_id += 1u64
+    let inherit = security_attrs_inherit(sec_va)
+    let .Some(h) = alloc_mailslot_handle(mut state, slot_id, true, inherit) else {
+        set_last_error_raw(ERROR_NOT_ENOUGH_MEMORY)
+        return INVALID_HANDLE_VALUE
+    }
+    state.mailslots.by_name.insert(key.clone(), slot_id)
+    state.mailslots.slots.insert(slot_id, MailslotObj {
+        name: move key
+        max_size
+        timeout
+        messages: Vec.new()
+        readers: Vec.new()
+        closed: false
+        reader_refs: 1u64
+        writers: 0u64
+        shared: false
+    })
+    set_last_error_raw(ERROR_SUCCESS)
+    h
+}
+
+/// `CreateMailslotW(lpName, nMaxMessageSize, lReadTimeout, lpSecurityAttributes)`.
+pub fn create_mailslot_w(
+    mut state: Kernel32State,
+    name_va: u64,
+    max_size: u32,
+    timeout: u32,
+    sec_va: u64,
+) -> u64 needs { port_guest_mem.GuestMemSys } {
+    let name_opt: Option<str> = if name_va == 0u64 {
+        .None
+    } else {
+        (try win32_rt_base.read_wstr_u16_lossy(name_va, MAX_UNICODE_PATH_UNITS + 2u64)).ok()
+    }
+    create_mailslot_common(mut state, name_opt, max_size, timeout, sec_va)
+}
+
+/// `CreateMailslotA(lpName, nMaxMessageSize, lReadTimeout, lpSecurityAttributes)`.
+pub fn create_mailslot_a(
+    mut state: Kernel32State,
+    name_va: u64,
+    max_size: u32,
+    timeout: u32,
+    sec_va: u64,
+) -> u64 needs { port_guest_mem.GuestMemSys } {
+    let name_opt: Option<str> = if name_va == 0u64 { .None } else { read_guest_cstr(name_va, ERROR_PATH_NOT_FOUND) }
+    create_mailslot_common(mut state, name_opt, max_size, timeout, sec_va)
+}
+
+/// Attempt to open a mailslot writer handle when `CreateFile{A,W}` receives a
+/// `\\.\mailslot\...` (or `\\<local>\mailslot\...` / `\??\mailslot\...`) path.
+priv fn try_open_mailslot(
+    mut state: Kernel32State,
+    path: str,
+    access: u32,
+    share: u32,
+    sec_va: u64,
+    disposition: u32,
+) -> Option<u64> needs { port_guest_mem.GuestMemSys } {
+    let .Some(parsed) = parse_mailslot_name(path, false) else { return .None }
+    let key = match parsed {
+        .Ok(k) => move k
+        .Err(e) => { set_last_error_raw(e); return .Some(INVALID_HANDLE_VALUE) }
+    }
+    if disposition != OPEN_EXISTING {
+        set_last_error_raw(ERROR_INVALID_PARAMETER)
+        return .Some(INVALID_HANDLE_VALUE)
+    }
+    let .Some(slot_id) = state.mailslots.by_name.get_cloned_str(key) else {
+        set_last_error_raw(ERROR_FILE_NOT_FOUND)
+        return .Some(INVALID_HANDLE_VALUE)
+    }
+    let want_write = win32_ntdll.GENERIC_ALL | win32_ntdll.GENERIC_WRITE | win32_ntdll.FILE_WRITE_DATA
+    if (access & want_write) == 0u32 {
+        set_last_error_raw(ERROR_ACCESS_DENIED)
+        return .Some(INVALID_HANDLE_VALUE)
+    }
+    let .Some(slot) = state.mailslots.slots.remove(slot_id) else {
+        set_last_error_raw(ERROR_FILE_NOT_FOUND)
+        return .Some(INVALID_HANDLE_VALUE)
+    }
+    if slot.closed {
+        state.mailslots.slots.insert(slot_id, move slot)
+        set_last_error_raw(ERROR_FILE_NOT_FOUND)
+        return .Some(INVALID_HANDLE_VALUE)
+    }
+    let shared = (share & MAILSLOT_SHARE_WRITE) != 0u32
+    if (share & MAILSLOT_SHARE_READ) == 0u32 || (slot.writers != 0u64 && !(shared && slot.shared)) {
+        state.mailslots.slots.insert(slot_id, move slot)
+        set_last_error_raw(win32_abi_core.ERROR_SHARING_VIOLATION)
+        return .Some(INVALID_HANDLE_VALUE)
+    }
+    let inherit = security_attrs_inherit(sec_va)
+    let .Some(h) = alloc_mailslot_handle(mut state, slot_id, false, inherit) else {
+        state.mailslots.slots.insert(slot_id, move slot)
+        set_last_error_raw(ERROR_NOT_ENOUGH_MEMORY)
+        return .Some(INVALID_HANDLE_VALUE)
+    }
+    slot.writers += 1u64
+    slot.shared = shared
+    state.mailslots.slots.insert(slot_id, move slot)
+    set_last_error_raw(ERROR_SUCCESS)
+    .Some(h)
+}
+
+/// `GetMailslotInfo(hMailslot, lpMaxMessageSize, lpNextSize, lpMessageCount, lpReadTimeout)`.
+pub fn get_mailslot_info(
+    state: Kernel32State,
+    handle: u64,
+    max_va: u64,
+    next_va: u64,
+    avail_va: u64,
+    timeout_va: u64,
+) -> u32 needs { port_guest_mem.GuestMemSys } {
+    let .Some(me) = lookup_mailslot_end(state, handle) else {
+        set_last_error_raw(ERROR_INVALID_HANDLE)
+        return 0u32
+    }
+    if !me.reader {
+        set_last_error_raw(ERROR_INVALID_HANDLE)
+        return 0u32
+    }
+    let .Some(slot) = state.mailslots.slots.get_view(me.slot_id) else {
+        set_last_error_raw(ERROR_INVALID_HANDLE)
+        return 0u32
+    }
+    let next_sz = if slot.messages.is_empty() { std.u32.MAX } else { (slot.messages[0u64].len() & 0xFFFF_FFFFu64).to_u32() }
+    let count = (slot.messages.len() & 0xFFFF_FFFFu64).to_u32()
+    let max_sz = slot.max_size
+    let wait = slot.timeout
+    if max_va != 0u64 && !guest_write_u32(max_va, max_sz) { set_last_error_raw(ERROR_NOACCESS); return 0u32 }
+    if next_va != 0u64 && !guest_write_u32(next_va, next_sz) { set_last_error_raw(ERROR_NOACCESS); return 0u32 }
+    if avail_va != 0u64 && !guest_write_u32(avail_va, count) { set_last_error_raw(ERROR_NOACCESS); return 0u32 }
+    if timeout_va != 0u64 && !guest_write_u32(timeout_va, wait) { set_last_error_raw(ERROR_NOACCESS); return 0u32 }
+    1u32
+}
+
+/// `SetMailslotInfo(hMailslot, lReadTimeout)`.
+pub fn set_mailslot_info(
+    mut state: Kernel32State,
+    handle: u64,
+    timeout: u32,
+) -> u32 needs { port_guest_mem.GuestMemSys } {
+    let .Some(me) = lookup_mailslot_end(state, handle) else {
+        set_last_error_raw(ERROR_INVALID_HANDLE)
+        return 0u32
+    }
+    if !me.reader {
+        set_last_error_raw(ERROR_INVALID_HANDLE)
+        return 0u32
+    }
+    let .Some(slot) = state.mailslots.slots.remove(me.slot_id) else {
+        set_last_error_raw(ERROR_INVALID_HANDLE)
+        return 0u32
+    }
+    slot.timeout = timeout
+    state.mailslots.slots.insert(me.slot_id, move slot)
+    1u32
+}
+
+priv fn mailslot_receive_front(
+    mut slot: MailslotObj,
+    buf_va: u64,
+    capacity: u32,
+) -> Result<u32, u32> needs { port_guest_mem.GuestMemSys } {
+    if slot.messages.is_empty() { return .Err(MAILSLOT_ERR_SEM_TIMEOUT) }
+    let n = slot.messages[0u64].len()
+    if n > capacity.to_u64() { return .Err(ERROR_INSUFFICIENT_BUFFER) }
+    if n > 0u64 {
+        if buf_va == 0u64 || checked_add64(buf_va, n).is_none() || !guest_write_bytes(buf_va, slot.messages[0u64].view_of()) {
+            return .Err(ERROR_NOACCESS)
+        }
+    }
+    let _ = (try slot.messages.remove(0u64)).is_ok()
+    .Ok((n & 0xFFFF_FFFFu64).to_u32())
+}
+
+priv fn mailslot_complete_sync(
+    state: Kernel32State,
+    nt: win32_ntdll.NtdllState,
+    handle: u64,
+    count_va: u64,
+    ov_va: u64,
+    res: Result<u32, u32>,
+) -> u32 needs { port_guest_mem.GuestMemSys } {
+    match res {
+        .Ok(n) => {
+            if count_va != 0u64 { let _ = guest_write_u32(count_va, n) }
+            if ov_va != 0u64 {
+                finish_mailslot_req_nt(
+                    state, nt,
+                    MailslotReadReq { handle, tid: get_current_thread_id(), output_va: 0u64, capacity: 0u32, has_deadline: false, deadline_ms: 0u64, ov_va },
+                    win32_abi_core.STATUS_SUCCESS, n, true,
+                )
+            }
+            1u32
+        }
+        .Err(e) => { set_last_error_raw(e); 0u32 }
+    }
+}
+
+priv fn mailslot_transfer(
+    mut state: Kernel32State,
+    nt: win32_ntdll.NtdllState,
+    handle: u64,
+    is_read: bool,
+    buf_va: u64,
+    length: u32,
+    count_va: u64,
+    ov_va: u64,
+) -> Option<u32> needs { port_guest_mem.GuestMemSys } {
+    let .Some(me) = lookup_mailslot_end(state, handle) else { return .None }
+    if me.reader != is_read { set_last_error_raw(ERROR_ACCESS_DENIED); return .Some(0u32) }
+    if (buf_va == 0u64 && length > 0u32) || (count_va == 0u64 && ov_va == 0u64) {
+        set_last_error_raw(ERROR_INVALID_PARAMETER)
+        return .Some(0u32)
+    }
+    if ov_va != 0u64 && checked_add64(ov_va, MAILSLOT_OVERLAPPED_SIZE).is_none() {
+        set_last_error_raw(ERROR_NOACCESS)
+        return .Some(0u32)
+    }
+    let .Some(slot) = state.mailslots.slots.remove(me.slot_id) else {
+        set_last_error_raw(ERROR_INVALID_HANDLE)
+        return .Some(0u32)
+    }
+    if is_read {
+        if slot.closed {
+            state.mailslots.slots.insert(me.slot_id, move slot)
+            set_last_error_raw(win32_abi_core.ERROR_OPERATION_ABORTED)
+            return .Some(0u32)
+        }
+        if !slot.messages.is_empty() {
+            let r = mailslot_receive_front(mut slot, buf_va, length)
+            state.mailslots.slots.insert(me.slot_id, move slot)
+            return .Some(mailslot_complete_sync(state, nt, handle, count_va, ov_va, r))
+        }
+        if ov_va == 0u64 {
+            state.mailslots.slots.insert(me.slot_id, move slot)
+            set_last_error_raw(MAILSLOT_ERR_SEM_TIMEOUT)
+            return .Some(0u32)
+        }
+        if length > 0u32 && checked_add64(buf_va, length.to_u64()).is_none() {
+            state.mailslots.slots.insert(me.slot_id, move slot)
+            set_last_error_raw(ERROR_NOACCESS)
+            return .Some(0u32)
+        }
+        let now = mailslot_now_ms()
+        let has_deadline = slot.timeout != MAILSLOT_INFINITE
+        let deadline_ms = if has_deadline { std.u64.saturating_add(now, slot.timeout.to_u64()) } else { std.u64.MAX }
+        let _ = guest_write_u64(ov_va + 8u64, 0u64)
+        let _ = guest_write_u64(ov_va, win32_abi_core.STATUS_PENDING.cast_unsigned().to_u64())
+        let raw_ev = guest_read_u64(ov_va + 24u64) ?? 0u64
+        let h_event = raw_ev & 0xFFFF_FFFF_FFFF_FFFEu64
+        if h_event != 0u64 { let _ = reset_event(nt, h_event) }
+        slot.readers.push(MailslotReadReq {
+            handle, tid: get_current_thread_id(), output_va: buf_va, capacity: length,
+            has_deadline, deadline_ms, ov_va,
+        })
+        state.mailslots.slots.insert(me.slot_id, move slot)
+        set_last_error_raw(win32_abi_core.ERROR_IO_PENDING)
+        return .Some(0u32)
+    }
+    if slot.max_size != 0u32 && length > slot.max_size {
+        state.mailslots.slots.insert(me.slot_id, move slot)
+        set_last_error_raw(MAILSLOT_ERR_MESSAGE_EXCEEDS_MAX_SIZE)
+        return .Some(0u32)
+    }
+    let payload: Vec<u8> = Vec.zeroed_u8(length.to_u64())
+    if length > 0u32 {
+        if checked_add64(buf_va, length.to_u64()).is_none() || !guest_read_bytes(buf_va, mut payload) {
+            state.mailslots.slots.insert(me.slot_id, move slot)
+            set_last_error_raw(ERROR_NOACCESS)
+            return .Some(0u32)
+        }
+    }
+    if slot.closed {
+        state.mailslots.slots.insert(me.slot_id, move slot)
+        set_last_error_raw(ERROR_BROKEN_PIPE)
+        return .Some(0u32)
+    }
+    if slot.messages.len() >= std.u32.MAX.to_u64() {
+        state.mailslots.slots.insert(me.slot_id, move slot)
+        set_last_error_raw(MAILSLOT_ERR_NOT_ENOUGH_QUOTA)
+        return .Some(0u32)
+    }
+    slot.messages.push(move payload)
+    let now = mailslot_now_ms()
+    let replies: Vec<(MailslotReadReq, i32, u32)> = Vec.new()
+    let consumed: u64 = 0u64
+    let rcount = slot.readers.len()
+    while !slot.messages.is_empty() && consumed < rcount {
+        let req = slot.readers[consumed]
+        consumed += 1u64
+        let (st, n) = if req.has_deadline && req.deadline_ms <= now {
+            (win32_ntdll.STATUS_IO_TIMEOUT, 0u32)
+        } else {
+            match mailslot_receive_front(mut slot, req.output_va, req.capacity) {
+                .Ok(got) => (win32_abi_core.STATUS_SUCCESS, got)
+                .Err(e) => (mailslot_err_to_ntstatus(e), 0u32)
+            }
+        }
+        replies.push((req, st, n))
+    }
+    if consumed > 0u64 {
+        slot.readers = slot.readers.slice(consumed, rcount)
+    }
+    state.mailslots.slots.insert(me.slot_id, move slot)
+    for item in replies {
+        finish_mailslot_req_nt(state, nt, item.0, item.1, item.2, false)
+    }
+    .Some(mailslot_complete_sync(state, nt, handle, count_va, ov_va, .Ok(length)))
+}
+
+priv fn mailslot_cancel(
+    mut state: Kernel32State,
+    nt: win32_ntdll.NtdllState,
+    handle: u64,
+    ov_filter: u64,
+    tid_filter: u32,
+) -> Option<bool> needs { port_guest_mem.GuestMemSys } {
+    let .Some(me) = lookup_mailslot_end(state, handle) else { return .None }
+    if !me.reader { return .Some(false) }
+    let .Some(slot) = state.mailslots.slots.remove(me.slot_id) else { return .Some(false) }
+    let kept: Vec<MailslotReadReq> = Vec.new()
+    let cancelled: Vec<MailslotReadReq> = Vec.new()
+    let old = std.mem.replace(mut slot.readers, Vec.new())
+    for req in old {
+        let tid_ok = tid_filter == 0u32 || req.tid == tid_filter
+        let ov_ok = ov_filter == 0u64 || req.ov_va == ov_filter
+        if req.handle == handle && tid_ok && ov_ok {
+            cancelled.push(req)
+        } else {
+            kept.push(req)
+        }
+    }
+    slot.readers = move kept
+    state.mailslots.slots.insert(me.slot_id, move slot)
+    let any = !cancelled.is_empty()
+    for req in cancelled {
+        finish_mailslot_req_nt(state, nt, req, win32_ntdll.STATUS_CANCELLED, 0u32, false)
+    }
+    .Some(any)
+}
+
+/// Expire queued asynchronous mailslot reads whose deadline has elapsed.
+pub fn mailslot_expire_deadlines(
+    mut state: Kernel32State,
+    nt: win32_ntdll.NtdllState,
+) -> u64 needs { port_guest_mem.GuestMemSys } {
+    if state.mailslots.slots.is_empty() { return 0u64 }
+    let now = mailslot_now_ms()
+    let ids = state.mailslots.slots.keys()
+    let expired_count: u64 = 0u64
+    for slot_id in ids {
+        let .Some(slot) = state.mailslots.slots.remove(slot_id) else { continue }
+        let kept: Vec<MailslotReadReq> = Vec.new()
+        let expired: Vec<MailslotReadReq> = Vec.new()
+        let old = std.mem.replace(mut slot.readers, Vec.new())
+        for req in old {
+            if req.has_deadline && req.deadline_ms <= now {
+                expired.push(req)
+            } else {
+                kept.push(req)
+            }
+        }
+        slot.readers = move kept
+        state.mailslots.slots.insert(slot_id, move slot)
+        expired_count += expired.len()
+        for req in expired {
+            finish_mailslot_req_nt(state, nt, req, win32_ntdll.STATUS_IO_TIMEOUT, 0u32, false)
+        }
+    }
+    expired_count
+}
+
+/// Return `true` iff any mailslot has a queued asynchronous read (used to
+/// avoid unnecessary `SLOT_NT` acquisition during idle IOCP waits).
+pub fn mailslot_has_any_pending(state: Kernel32State) -> bool {
+    if state.mailslots.slots.is_empty() { return false }
+    let keys = state.mailslots.slots.keys()
+    for id in keys {
+        if state.mailslots.slots.get_view(id) is .Some(s) && !s.readers.is_empty() {
+            return true
+        }
+    }
+    false
+}
+
+/// Return `true` iff `tid` has at least one queued asynchronous mailslot read.
+pub fn mailslot_has_pending_io(state: Kernel32State, tid: u32) -> bool {
+    if state.mailslots.slots.is_empty() { return false }
+    let keys = state.mailslots.slots.keys()
+    for id in keys {
+        if state.mailslots.slots.get_view(id) is .Some(s) {
+            for r in s.readers.view_of() {
+                if r.tid == tid { return true }
+            }
+        }
+    }
+    false
+}

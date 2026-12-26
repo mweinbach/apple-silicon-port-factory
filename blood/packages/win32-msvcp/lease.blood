@@ -1,0 +1,412 @@
+// SPDX-License-Identifier: MIT OR Apache-2.0
+/// Ownership-transfer lease (`MsvcpStateLease`) and unlocked dispatchers for
+/// `basic_istream::_Ipfx` and custom-facet `num_put` virtual insertion in
+/// `win32_msvcp`, so guest `underflow`/`uflow`/`do_put`/facet destructor
+/// callbacks can re-enter `ios_base::imbue` and `facet::_Decref` without `BUSY`.
+namespace win32_msvcp
+
+/// Ownership-transfer lease over `MsvcpState` (mirrors `D3dxStateLease`).
+pub service MsvcpStateLease {
+    fn take() -> Option<MsvcpState>
+    fn put(move st: MsvcpState)
+}
+
+/// Outcome of `try_dispatch_msvcp_unlocked`.
+pub enum MsvcpUnlockedResult {
+    Handled { outcome: MsvcpOutcome, pending: Option<MsvcpPendingException> }
+    StateUnavailable
+    Fallback
+}
+
+priv fn is_msvcp_unlocked_op(op: u16) -> bool {
+    op == OP_IS_IPFX
+        || op == OP_OS_INS_BOOL
+        || op == OP_OS_INS_I16
+        || op == OP_OS_INS_U16
+        || op == OP_OS_INS_I32
+        || op == OP_OS_INS_U32
+        || op == OP_OS_INS_I64
+        || op == OP_OS_INS_U64
+}
+
+priv fn is_internal_msvcp_thunk(state: MsvcpState, fn_va: u64) -> bool {
+    meta_thunk_id_from_va(state, fn_va).is_some() || thunk_vtable_id_from_token(fn_va).is_some()
+}
+
+priv fn call_guest_or_thunk_unlocked(
+    fn_va: u64,
+    ver: u8,
+    a0: u64, a1: u64, a2: u64, a3: u64, a4: u64, a5: u64,
+) -> Option<Option<u64>> needs { port_guest_mem.GuestMemSys, MsvcpHostHooks, MsvcpHostHooks6, MsvcpStateLease } {
+    if fn_va == 0u64 { return .Some(.None) }
+    let .Some(state) = MsvcpStateLease.take() else { return .None }
+    if is_internal_msvcp_thunk(state, fn_va) {
+        let prev = state.active_ver
+        state.active_ver = ver
+        let r = invoke_guest_or_thunk6(mut state, fn_va, a0, a1, a2, a3, a4, a5)
+        state.active_ver = prev
+        MsvcpStateLease.put(move state)
+        return .Some(r)
+    }
+    MsvcpStateLease.put(move state)
+    let r: Option<u64> = match (try MsvcpHostHooks6.call_guest6(fn_va, a0, a1, a2, a3, a4, a5)) {
+        .Ok(v) => .Some(v)
+        .Err(_) => (try MsvcpHostHooks.call_guest(fn_va, a0, a1, a2, a3)).ok()
+    }
+    .Some(r)
+}
+
+priv fn facet_incref_unlocked(
+    facet_va: u64,
+    ver: u8,
+) -> bool needs { port_guest_mem.GuestMemSys, MsvcpHostHooks, MsvcpHostHooks6, MsvcpStateLease } {
+    if facet_va == 0u64 { return true }
+    if ver <= 100u8 {
+        facet_vt_incref(facet_va, true)
+        return true
+    }
+    let vt = guest_read_u64(facet_va) ?? 0u64
+    let inc_fn = if vt != 0u64 { guest_read_u64(vt + 8u64) ?? 0u64 } else { 0u64 }
+    if inc_fn == 0u64 { return true }
+    call_guest_or_thunk_unlocked(inc_fn, ver, facet_va, 0u64, 0u64, 0u64, 0u64, 0u64).is_some()
+}
+
+priv fn facet_destroy_last_unlocked(
+    last: u64,
+    ver: u8,
+) -> bool needs { port_guest_mem.GuestMemSys, MsvcpHostHooks, MsvcpHostHooks6, MsvcpStateLease } {
+    if last == 0u64 { return true }
+    let lvt = guest_read_u64(last) ?? 0u64
+    let del_fn = if lvt != 0u64 { guest_read_u64(lvt) ?? 0u64 } else { 0u64 }
+    if del_fn == 0u64 { return true }
+    let .Some(state) = MsvcpStateLease.take() else { return false }
+    let is_dtor_thunk = if thunk_vtable_id_from_token(del_fn) is .Some(tid) {
+        tid == TVT_FACET_DTOR || tid == TVT_FACET_LEGACY_DTOR
+    } else {
+        false
+    }
+    if is_dtor_thunk {
+        let children: Vec<u64> = []
+        if state.owned_locimps.remove(last) {
+            let fvec = guest_read_u64(last + LOCIMP_OFF_FACETVEC) ?? 0u64
+            let fcnt_raw = guest_read_u64(last + LOCIMP_OFF_FACETCOUNT) ?? 0u64
+            let fcnt = if fcnt_raw > MAX_LOCIMP_FACETS { MAX_LOCIMP_FACETS } else { fcnt_raw }
+            if fvec != 0u64 {
+                for i in 0u64..fcnt {
+                    let f = guest_read_u64(fvec + i * 8u64) ?? 0u64
+                    if f != 0u64 && f != last {
+                        children.push(f)
+                    }
+                }
+                host_free(mut state, fvec)
+                let _ = guest_write_u64(last + LOCIMP_OFF_FACETVEC, 0u64)
+                let _ = guest_write_u64(last + LOCIMP_OFF_FACETCOUNT, 0u64)
+            }
+            let name_ptr = guest_read_u64(last + LOCIMP_OFF_NAME) ?? 0u64
+            if name_ptr != 0u64 && name_ptr != state.meta.str_empty && name_ptr != state.meta.str_c_locale {
+                host_free(mut state, name_ptr)
+                let _ = guest_write_u64(last + LOCIMP_OFF_NAME, 0u64)
+            }
+            host_free(mut state, last)
+        }
+        MsvcpStateLease.put(move state)
+        for child in children {
+            if !facet_decref_raw_unlocked(child, ver) { return false }
+        }
+        return true
+    }
+    MsvcpStateLease.put(move state)
+    call_guest_or_thunk_unlocked(del_fn, ver, last, 1u64, 0u64, 0u64, 0u64, 0u64).is_some()
+}
+
+priv fn facet_decref_raw_unlocked(
+    facet_va: u64,
+    ver: u8,
+) -> bool needs { port_guest_mem.GuestMemSys, MsvcpHostHooks, MsvcpHostHooks6, MsvcpStateLease } {
+    if facet_va == 0u64 { return true }
+    let vt = guest_read_u64(facet_va) ?? 0u64
+    let dec_fn = if vt != 0u64 { guest_read_u64(vt + 16u64) ?? 0u64 } else { 0u64 }
+    if dec_fn == 0u64 { return true }
+    let .Some(last_opt) = call_guest_or_thunk_unlocked(dec_fn, ver, facet_va, 0u64, 0u64, 0u64, 0u64, 0u64) else {
+        return false
+    }
+    let last = last_opt ?? 0u64
+    facet_destroy_last_unlocked(last, ver)
+}
+
+priv fn facet_decref_unlocked(
+    facet_va: u64,
+    ver: u8,
+) -> bool needs { port_guest_mem.GuestMemSys, MsvcpHostHooks, MsvcpHostHooks6, MsvcpStateLease } {
+    if facet_va == 0u64 { return true }
+    if ver <= 100u8 {
+        let .Some(state) = MsvcpStateLease.take() else { return false }
+        let last = facet_vt_decref(state, facet_va, true)
+        MsvcpStateLease.put(move state)
+        return facet_destroy_last_unlocked(last, ver)
+    }
+    facet_decref_raw_unlocked(facet_va, ver)
+}
+
+priv fn sb_vslot_unlocked(
+    sb: u64,
+    slot: u64,
+    ver: u8,
+) -> Option<Option<u64>> needs { port_guest_mem.GuestMemSys, MsvcpHostHooks, MsvcpHostHooks6, MsvcpStateLease } {
+    if sb == 0u64 { return .Some(.None) }
+    let vt = guest_read_u64(sb) ?? 0u64
+    if vt == 0u64 { return .Some(.None) }
+    let .Some(phys_slot) = sb_vslot_for_ver(ver, slot) else { return .Some(.Some(0u64)) }
+    let fn_va = guest_read_u64(vt + phys_slot * 8u64) ?? 0u64
+    if fn_va == 0u64 { return .Some(.None) }
+    call_guest_or_thunk_unlocked(fn_va, ver, sb, 0u64, 0u64, 0u64, 0u64, 0u64)
+}
+
+priv fn istream_ipfx_unlocked(
+    stream: u64,
+    noskip: bool,
+    elem_kind: u8,
+    ver: u8,
+) -> MsvcpUnlockedResult needs { port_guest_mem.GuestMemSys, MsvcpHostHooks, MsvcpHostHooks6, MsvcpStateLease } {
+    let ios = stream_ios_base(stream, istream_default_ios_off(ver))
+    let sb = basic_ios_rdbuf(ios)
+    if ios_rdstate(ios, ver) != 0 || sb == 0u64 {
+        if ios != 0u64 {
+            let _ = guest_write_i32(ios + ios_off_state(ver), ios_rdstate(ios, ver) | IOS_FAILBIT)
+        }
+        return .Handled { outcome: .Return(0u64), pending: .None }
+    }
+    if !noskip && (ios_flags_get(ios, ver) & FMT_SKIPWS) != 0 {
+        let es = elem_bytes(elem_kind)
+        let .Some(state) = MsvcpStateLease.take() else { return .StateUnavailable }
+        let imp = ios_current_locimp(state, ios, ver)
+        let ctype_tbl: u64 = 0u64
+        let held = false
+        if imp != 0u64 && elem_kind == 0u8 && !is_classic_locimp(state, imp) {
+            let fid = if state.meta.id_ctype_d != 0u64 { guest_read_u64(state.meta.id_ctype_d) ?? 0u64 } else { 0u64 }
+            let facet = locimp_getfacet_op(imp, fid)
+            if facet != 0u64 {
+                ctype_tbl = guest_read_u64(facet + 0x18u64) ?? 0u64
+            }
+            held = true
+        }
+        MsvcpStateLease.put(move state)
+        if held {
+            if !facet_incref_unlocked(imp, ver) { return .StateUnavailable }
+        }
+        let eof_hit = false
+        loop {
+            let c = if sb_gcount(sb, ver) > 0 {
+                let g = sb_gptr(sb, ver)
+                if es == 1u64 { (guest_read_u8(g) ?? 0u8).to_u64() } else { (guest_read_u16(g) ?? 0u16).to_u64() }
+            } else {
+                let .Some(r) = sb_vslot_unlocked(sb, SB_SLOT_UNDERFLOW, ver) else {
+                    if held { let _ = facet_decref_unlocked(imp, ver) }
+                    return .StateUnavailable
+                }
+                r ?? sb_eof(es)
+            }
+            if sb_is_eof(c, es) {
+                eof_hit = true
+                break
+            }
+            let is_ws = if elem_kind == 0u8 { ctype_is_space_char(ctype_tbl, c) } else { is_ascii_ws(c) }
+            if !is_ws { break }
+            if sb_gcount(sb, ver) > 0 {
+                sb_gbump(sb, 1, es, ver)
+            } else {
+                if sb_vslot_unlocked(sb, SB_SLOT_UFLOW, ver).is_none() {
+                    if held { let _ = facet_decref_unlocked(imp, ver) }
+                    return .StateUnavailable
+                }
+            }
+        }
+        if eof_hit {
+            let .Some(st2) = MsvcpStateLease.take() else {
+                if held { let _ = facet_decref_unlocked(imp, ver) }
+                return .StateUnavailable
+            }
+            let _ = ios_setstate(mut st2, ios, IOS_EOFBIT, ver)
+            let pe = take_pending_exception(mut st2)
+            let _ = pe
+            MsvcpStateLease.put(move st2)
+        }
+        if held {
+            let _ = facet_decref_unlocked(imp, ver)
+        }
+    }
+    let ok = if ios_rdstate(ios, ver) == 0 { 1u64 } else { 0u64 }
+    .Handled { outcome: .Return(ok), pending: .None }
+}
+
+priv fn ostream_num_put_args(
+    op: u16,
+    stream: u64,
+    args: Win64Args,
+    ver: u8,
+) -> Option<(u64, u64)> needs { port_guest_mem.GuestMemSys } {
+    if ver < 110u8 || stream == 0u64 { return .None }
+    match op {
+        OP_OS_INS_BOOL => .Some((10u64, if args.u8(1) != 0u8 { 1u64 } else { 0u64 }))
+        OP_OS_INS_I16 => {
+            let raw = args.rdx & 0xFFFFu64
+            let v = if raw >= 0x8000u64 { (raw | 0xFFFF_FFFF_FFFF_0000u64).cast_signed() } else { raw.cast_signed() }
+            let ios = stream_ios_base(stream, ostream_default_ios_off(ver))
+            let bf = ios_flags_get(ios, ver) & FMT_BASEFIELD
+            .Some((9u64, if bf == FMT_HEX || bf == FMT_OCT { raw } else { v.cast_unsigned() }))
+        }
+        OP_OS_INS_U16 => .Some((8u64, args.rdx & 0xFFFFu64))
+        OP_OS_INS_I32 => {
+            let raw = args.u32(1).to_u64()
+            let v = args.i32(1).to_i64()
+            let ios = stream_ios_base(stream, ostream_default_ios_off(ver))
+            let bf = ios_flags_get(ios, ver) & FMT_BASEFIELD
+            .Some((9u64, if bf == FMT_HEX || bf == FMT_OCT { raw } else { v.cast_unsigned() }))
+        }
+        OP_OS_INS_U32 => .Some((8u64, args.u32(1).to_u64()))
+        OP_OS_INS_I64 => .Some((7u64, args.rdx))
+        OP_OS_INS_U64 => .Some((6u64, args.rdx))
+        _ => .None
+    }
+}
+
+priv fn ostream_try_num_put_unlocked(
+    stream: u64,
+    elem_kind: u8,
+    vslot: u64,
+    val: u64,
+    ver: u8,
+) -> MsvcpUnlockedResult needs { port_guest_mem.GuestMemSys, MsvcpHostHooks, MsvcpHostHooks6, MsvcpStateLease } {
+    let ios = stream_ios_base(stream, ostream_default_ios_off(ver))
+    let .Some(state) = MsvcpStateLease.take() else { return .StateUnavailable }
+    let imp = ios_current_locimp(state, ios, ver)
+    if imp == 0u64 || is_classic_locimp(state, imp) {
+        MsvcpStateLease.put(move state)
+        return .Fallback
+    }
+    let id_va = match elem_kind {
+        0u8 => state.meta.id_num_put_d
+        1u8 => state.meta.id_num_put_g
+        _ => state.meta.id_num_put_w
+    }
+    let fid = if id_va != 0u64 { guest_read_u64(id_va) ?? 0u64 } else { 0u64 }
+    let facet = locimp_getfacet_op(imp, fid)
+    let fvt = if facet != 0u64 { guest_read_u64(facet) ?? 0u64 } else { 0u64 }
+    let do_put_va = if fvt != 0u64 { guest_read_u64(fvt + vslot * 8u64) ?? 0u64 } else { 0u64 }
+    if do_put_va == 0u64 {
+        MsvcpStateLease.put(move state)
+        return .Fallback
+    }
+    let .Some(scratch) = host_alloc(mut state, 32u64, true) else {
+        MsvcpStateLease.put(move state)
+        return .Fallback
+    }
+    MsvcpStateLease.put(move state)
+
+    let sb = basic_ios_rdbuf(ios)
+    let es = elem_bytes(elem_kind)
+    let fill = basic_ios_fill_get(ios, es)
+    let out_va = scratch
+    let first_va = scratch + 16u64
+    let _ = guest_write_u8(first_va, 0u8)
+    let _ = guest_write_u64(first_va + 8u64, sb)
+
+    if !facet_incref_unlocked(imp, ver) {
+        if MsvcpStateLease.take() is .Some(st_f) {
+            host_free(mut st_f, scratch)
+            MsvcpStateLease.put(move st_f)
+        }
+        return .StateUnavailable
+    }
+    if sb != 0u64 { let _ = sb_vslot_unlocked(sb, SB_SLOT_LOCK, ver) }
+    let err: i32 = 0
+    if ios_rdstate(ios, ver) == 0 && sb != 0u64 {
+        let ret: Option<u64> = match call_guest_or_thunk_unlocked(do_put_va, ver, facet, out_va, first_va, ios, fill, val) {
+            .Some(r) => r
+            .None => .None
+        }
+        let failed = (guest_read_u8(out_va) ?? 1u8) != 0u8
+        if ret.is_none() || failed {
+            err = IOS_BADBIT
+        }
+    } else if ios_rdstate(ios, ver) != 0 {
+        err = IOS_FAILBIT
+    }
+    if err != 0 {
+        let _ = guest_write_i32(ios + ios_off_state(ver), ios_rdstate(ios, ver) | err)
+    }
+    if MsvcpStateLease.take() is .Some(st2) {
+        let prev = st2.active_ver
+        st2.active_ver = ver
+        ostream_osfx(mut st2, stream, ver)
+        st2.active_ver = prev
+        MsvcpStateLease.put(move st2)
+    }
+    if sb != 0u64 { let _ = sb_vslot_unlocked(sb, SB_SLOT_UNLOCK, ver) }
+    if MsvcpStateLease.take() is .Some(st3) {
+        host_free(mut st3, scratch)
+        MsvcpStateLease.put(move st3)
+    }
+    let _ = facet_decref_unlocked(imp, ver)
+    let .Some(st4) = MsvcpStateLease.take() else { return .StateUnavailable }
+    let throw_opt = ios_check_throw(mut st4, ios, ver)
+    let pending: Option<MsvcpPendingException> = if throw_opt.is_some() { take_pending_exception(mut st4) } else { .None }
+    MsvcpStateLease.put(move st4)
+    if move throw_opt is .Some(t) {
+        return .Handled { outcome: move t, pending: move pending }
+    }
+    .Handled { outcome: .Return(stream), pending: .None }
+}
+
+/// Fast-path check indicating whether `token` may need `try_dispatch_msvcp_unlocked`
+/// (avoids taking `MsvcpStateLease` for non-callback core exports such as `_Thrd_*`
+/// or `_Mtx_*`).
+pub fn msvcp_token_may_reenter(token: u64) -> bool {
+    if export_id_from_token(token) is .Some(id) {
+        if id >= CORE_EXT_FIRST_ID && id.to_u64() < MSVCP_FN_EXPORT_COUNT {
+            return is_msvcp_unlocked_op(CORE_EXT_OPS[(id - CORE_EXT_FIRST_ID).to_u64()].op)
+        }
+        return false
+    }
+    legacy_index_from_token(token).is_some()
+}
+
+/// Dispatch `_Ipfx` and custom-facet `num_put` numeric insertions using
+/// `MsvcpStateLease` so guest callbacks can re-enter `win32_msvcp`.
+pub fn try_dispatch_msvcp_unlocked(
+    token: u64,
+    frame: port_guest_mem.CallFrame,
+    stack_args_va: u64,
+) -> MsvcpUnlockedResult needs { port_guest_mem.GuestMemSys, MsvcpHostHooks, MsvcpHostHooks6, MsvcpStateLease } {
+    let op_info: Option<(u16, u8, u8)> = if export_id_from_token(token) is .Some(id) {
+        if id >= CORE_EXT_FIRST_ID && id.to_u64() < MSVCP_FN_EXPORT_COUNT {
+            let e = CORE_EXT_OPS[(id - CORE_EXT_FIRST_ID).to_u64()]
+            .Some((e.op, e.aux, 140u8))
+        } else {
+            .None
+        }
+    } else if legacy_index_from_token(token) is .Some(idx) {
+        let .Some(state) = MsvcpStateLease.take() else { return .StateUnavailable }
+        ensure_legacy_specs(mut state)
+        let info: Option<(u16, u8, u8)> = if idx < state.legacy_specs.len() {
+            let sp = state.legacy_specs[idx]
+            .Some((sp.op, sp.aux, sp.ver))
+        } else {
+            .None
+        }
+        MsvcpStateLease.put(move state)
+        move info
+    } else {
+        .None
+    }
+    let .Some((op, aux, ver)) = op_info else { return .Fallback }
+    if !is_msvcp_unlocked_op(op) { return .Fallback }
+    let args = Win64Args.from_regs(frame.gpr[0], frame.gpr[1], frame.gpr[2], frame.gpr[3], stack_args_va)
+    if op == OP_IS_IPFX {
+        return istream_ipfx_unlocked(args.rcx, args.u8(1) != 0u8, aux, ver)
+    }
+    if ostream_num_put_args(op, args.rcx, args, ver) is .Some((vslot, val)) {
+        return ostream_try_num_put_unlocked(args.rcx, aux, vslot, val, ver)
+    }
+    .Fallback
+}

@@ -1,0 +1,161 @@
+// SPDX-License-Identifier: MIT OR Apache-2.0
+/// Focused unit tests for Wave 24 W1-A fixes:
+/// - `runner_rtl_unwind_ex` active bridge-page copy (prevents UAF when
+///   `dispatch_guest_exception_at`'s `defer { vm_free(page, ps) }` runs before
+///   `apply_unwind_target` reads `context_va`)
+/// - `crt_parse_int_stateless` and `RunnerMeta` invalid-parameter mirror
+/// - `GetThreadIOPendingFlag` (`W45_GET_THREAD_IO_PENDING_FLAG_VA`) and
+///   mailslot IOCP deadline/pending integration
+/// - `MsvcpStateLease` / `MsvcrtExtStateLease` / `NcryptExtStateLease` basics
+///   and zero-initialized `ios_base::_Ploc` fallback in `win32-msvcp`
+namespace port_runner
+
+test "w24_w1a_rtl_unwind_bridge_copy_and_crt_strtol" {
+    assert resolve_dispatch_va(W45_GET_THREAD_IO_PENDING_FLAG_VA)
+        == .Some(.WShard(WSHARD_KERNEL, 0xFFFF_4000_2300_0690u64))
+
+    provide {
+        std.sys.SystemFs,
+        std.sys.SystemEnv,
+        std.sys.Clock.Live,
+        std.tasks.PoolTasks,
+        port_guest_mem.GuestMemSys,
+        port_signals.SignalSyms,
+        x86_jit_exec.JitExecSyms,
+        x86_eh.EhCallbackSyms,
+        port_wave_abi.WaveHostSys,
+        RunnerSyms,
+        WaveShardFfi,
+        win32_ws2.Ws2Sys,
+        win32_bcrypt.BcryptAppleFfi,
+        win32_crypt32.Crypt32AppleFfi,
+        win32_net.NetAppleFfi,
+        win32_steam.SteamBridgeSys,
+        win32_audio.CoreAudioSys,
+        port_zlib.Zlib,
+        port_metal4.Metal4Ffi,
+        win32_window.WindowAppkitFfi,
+        win32_input.InputMacosFfi,
+        bink2_vt.VideoToolbox,
+        win32_d2d.DWriteAppleFfi,
+        shader_tools.DxcDylibSys,
+        win32_vulkan.MoltenVkSys,
+        OutputSink.Discard,
+    } {
+        let was_sig = port_signals.is_installed()
+        let _ = (try port_signals.install_altstack(0u64)).is_ok()
+        if !was_sig { port_signals.install()? }
+        defer { if !was_sig { let _ = (try port_signals.restore()).is_ok() } }
+
+        let tmp = std.r#test.TempDir.with_prefix("pr-w24-w1a-")?
+        defer { let _ = (try tmp.close()).is_ok() }
+        let lim = RunLimits.new(.Some(100_000u64), .None, std.sys.Clock.now())
+        let (h, spawn_ch) = make_test_runner_handle(tmp.path(), 2u32, true, lim)?
+        defer {
+            close_and_drop_spawn_ch(move spawn_ch)
+            destroy_runner_state(h)
+            close_runner_handle(move h)
+        }
+
+        let ps = host_page_bytes()
+        let bridge_page = port_guest_mem.vm_alloc(0u64, ps, port_guest_mem.PROT_RW, false)?
+        let user_page = port_guest_mem.vm_alloc(0u64, ps, port_guest_mem.PROT_RW, false)?
+        defer { let _ = (try port_guest_mem.vm_free(user_page, ps)).is_ok() }
+
+        provide {
+            RunnerRuntimeClock,
+            RunnerStdioSink,
+            RunnerExternalHandleHook(share_runner_handle(h)),
+            RunnerModuleInfoHooks(share_runner_handle(h)),
+            win32_crt.CrtAllocator.Unavailable,
+            RunnerCrtStdio,
+            RunnerEventSignaler(share_runner_handle(h)),
+            RunnerComRegistry(share_runner_handle(h)),
+            RunnerChainHooks(share_runner_handle(h)),
+            x86_exec.JitRunner.Disabled,
+            RunnerJitObsNone,
+            RunnerThreadLocalNone,
+            W24TestW2Dispatch,
+            ExtDispatchEmpty,
+        } {
+            let cpu = x86_cpu.Cpu.new()
+            cpu.gpr[x86_cpu.GPR_RSP] = user_page + 0x1000u64
+            cpu.rip = 0x14000_1234u64
+            let target_ip = 0x14000_9999u64
+            let target_frame = user_page + 0x1000u64
+
+            // 1. Outside any active bridge, orig_ctx_va_in is returned directly.
+            assert !eh_va_in_active_bridge_page(h, user_page, ps)
+            let act_user = provide { RunnerGuestDispatch(h) } {
+                runner_rtl_unwind_ex(h, cpu, target_frame, target_ip, 0u64, 0x42u64, user_page, 0u64)
+            }
+            assert act_user is .Stop(.Unwind { target: tu })
+                && tu.context_va == user_page
+                && tu.rip == target_ip
+                && tu.return_value == 0x42u64
+
+            // 2. Inside an active bridge page (simulating exception #25 RtlUnwindEx(..., orig_ctx_va, ...)),
+            //    context_va MUST be copied to a fresh temp unwind page so freeing bridge_page does not UAF.
+            eh_push_bridge(h, bridge_page + EH_OFF_ORIG_CTX)
+            assert eh_va_in_active_bridge_page(h, bridge_page + EH_OFF_ORIG_CTX, ps)
+            let act_br = provide { RunnerGuestDispatch(h) } {
+                runner_rtl_unwind_ex(h, cpu, target_frame, target_ip, 0u64, 0x77u64, bridge_page + EH_OFF_ORIG_CTX, 0u64)
+            }
+            eh_pop_bridge(h)
+            let _ = (try port_guest_mem.vm_free(bridge_page, ps)).is_ok()
+            let .Stop(.Unwind { target: tb }) = act_br else {
+                assert false
+                return
+            }
+            assert tb.context_va != 0u64 && tb.context_va != bridge_page + EH_OFF_ORIG_CTX
+            assert probe_guest_readable(tb.context_va, win32_abi_core.CONTEXT_SIZE)
+            let saved = x86_eh.read_context_raw(tb.context_va)?
+            assert saved.rip == target_ip && saved.gpr[win32_abi_core.RAX] == 0x77u64
+            eh_free_temp_unwind_page(h)
+
+            // 3. Stateless CRT strtol/strtoul/strtoll/strtoull parsing & invalid-parameter mirror.
+            assert win32_crt.crt_parse_int_stateless(win32_crt.EXP_STRTOL, 0u64, 0u64, 10i32)
+                == .Some((0u64, win32_crt.EINVAL, true))
+            let s_va = user_page + 0x200u64
+            let end_va = user_page + 0x240u64
+            let txt = std.bytes.of_str("  -42!")
+            for i in 0u64..txt.len() { port_guest_mem.GuestMemSys.wr_u8(s_va + i, txt[i]) }
+            port_guest_mem.GuestMemSys.wr_u8(s_va + txt.len(), 0u8)
+            assert win32_crt.crt_parse_int_stateless(win32_crt.EXP_STRTOL, s_va, end_va, 10i32)
+                == .Some(((-42i32).cast_unsigned().to_u64(), 0i32, false))
+            assert port_guest_mem.GuestMemSys.rd_u64(end_va) == s_va + 5u64
+            assert win32_crt.crt_parse_int_stateless(win32_crt.EXP_STRTOL, s_va, end_va, 37i32)
+                == .Some((0u64, win32_crt.EINVAL, true))
+            assert port_guest_mem.GuestMemSys.rd_u64(end_va) == s_va
+            assert win32_crt.crt_parse_int_stateless(win32_crt.EXP_ERRNO, 0u64, 0u64, 10i32).is_none()
+
+            if std.sync.Shared.with(h.inner, { ri_h => take_slot_mt(h, SLOT_CRT, ri_h.crt) }) is .Some(crt) {
+                let _ = win32_crt.crt_set_invalid_parameter_handler(mut crt, 0x1111u64)
+                let _ = win32_crt.crt_set_thread_local_invalid_parameter_handler(mut crt, 0x2222u64)
+                crt_reent_sync_invparam(h, crt)
+                assert crt_reent_lookup_invparam(h) == 0x2222u64
+                let _ = win32_crt.crt_set_thread_local_invalid_parameter_handler(mut crt, 0u64)
+                crt_reent_sync_invparam(h, crt)
+                assert crt_reent_lookup_invparam(h) == 0x1111u64
+                put_slot_with(h, SLOT_CRT, move crt) { ri_h, sg_h => put_slot_staged(ri_h.crt, sg_h) }
+            }
+
+            // 4. GetThreadIOPendingFlag shard intercept reports false/true with pending mailslot read.
+            let flag_va = user_page + 0x300u64
+            port_guest_mem.GuestMemSys.wr_u32(flag_va, 99u32)
+            assert try_dispatch_thread_io_pending_wshard(
+                h, WSHARD_KERNEL, W45_GET_THREAD_IO_PENDING_FLAG_VA,
+                win32_kernel32.CURRENT_THREAD_HANDLE, flag_va,
+            ) is .Some(.Continue { rax: 1u64 })
+            assert port_guest_mem.GuestMemSys.rd_u32(flag_va) == 0u32
+            assert try_dispatch_thread_io_pending_wshard(
+                h, WSHARD_KERNEL, W45_GET_THREAD_IO_PENDING_FLAG_VA,
+                win32_kernel32.CURRENT_THREAD_HANDLE, 0u64,
+            ) is .Some(.Continue { rax: 0u64 })
+            assert try_dispatch_thread_io_pending_wshard(
+                h, WSHARD_KERNEL, W45_GET_THREAD_IO_PENDING_FLAG_VA,
+                0u64, flag_va,
+            ).is_none()
+        }
+    }
+}

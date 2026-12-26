@@ -1,0 +1,439 @@
+// SPDX-License-Identifier: LGPL-2.1-or-later
+// Adapted from crates/win32-rt/src/misc/concrt140/cancellation.rs and
+// Wine 12.0-rc2 dlls/msvcrt/concurrency.c, Copyright 2017 Piotr Caban.
+// LGPL-2.1-or-later. See THIRD_PARTY_NOTICES.md.
+
+/// Ownership-transfer lease (`MsvcrtExtStateLease`) and unlocked dispatchers
+/// for `_CancellationTokenState` / `_CancellationTokenRegistration` callbacks,
+/// releasing `MsvcrtExtState` before invoking guest callbacks so handlers can
+/// re-entrantly call `_DeregisterCallback`, `_Cancel`, and `_RegisterCallback`
+/// without hitting `BUSY`.
+namespace win32_msvcrt_ext
+
+/// Ownership-transfer lease over `MsvcrtExtState` (mirrors `D3dxStateLease`).
+pub service MsvcrtExtStateLease {
+    fn take() -> Option<MsvcrtExtState>
+    fn put(move st: MsvcrtExtState)
+}
+
+/// Outcome of `try_dispatch_unlocked`.
+pub enum MsvcrtExtUnlockedResult {
+    Handled(win32_crt.CrtDispatchResult)
+    StateUnavailable
+    Fallback
+}
+
+priv fn cancel_invoke_target_unlocked(
+    target: u64,
+    a0: u64,
+    a1: u64,
+) -> bool needs {
+    port_guest_mem.GuestMemSys,
+    win32_crt.CrtAllocator,
+    x86_eh.GuestDispatch,
+    MsvcrtExtHost,
+    MsvcrtExtStateLease,
+} {
+    let .Some(st) = MsvcrtExtStateLease.take() else { return false }
+    let b = st.dispatch_base
+    let s = st.dispatch_stride
+    if target == thunk_token(b, s, THUNK_CANCEL_STATE_DEL_DTOR) {
+        MsvcrtExtStateLease.put(move st)
+        return cancel_delete_state_unlocked(a0, low_u32(a1)).is_some()
+    }
+    if target == thunk_token(b, s, THUNK_CANCEL_STATE_DESTROY) {
+        MsvcrtExtStateLease.put(move st)
+        return cancel_destroy_unlocked(a0)
+    }
+    if target == thunk_token(b, s, THUNK_CANCEL_REG_DEL_DTOR) {
+        let _ = cancel_delete_reg(mut st, a0, low_u32(a1))
+        MsvcrtExtStateLease.put(move st)
+        return true
+    }
+    if target == thunk_token(b, s, THUNK_CANCEL_REG_EXEC) {
+        MsvcrtExtStateLease.put(move st)
+        return cancel_exec_reg_unlocked(a0)
+    }
+    if target == thunk_token(b, s, THUNK_CANCEL_COLLECTION) {
+        task_stc_cancel(mut st, a0, task_is_vc10(st, a0))
+        MsvcrtExtStateLease.put(move st)
+        return true
+    }
+    MsvcrtExtStateLease.put(move st)
+    let _ = call_guest5(target, a0, a1, 0u64, 0u64, 0u64)
+    true
+}
+
+priv fn cancel_release_unlocked(obj: u64) -> bool needs {
+    port_guest_mem.GuestMemSys,
+    win32_crt.CrtAllocator,
+    x86_eh.GuestDispatch,
+    MsvcrtExtHost,
+    MsvcrtExtStateLease,
+} {
+    if obj <= 2u64 { return true }
+    let .Some(cb) = cancel_vtable_slot(obj, 1u64) else { return true }
+    if cancel_adjust_ref(obj, false, false) is .Some(old) && old == 1 {
+        return cancel_invoke_target_unlocked(cb, obj, 0u64)
+    }
+    true
+}
+
+priv fn cancel_destroy_unlocked(obj: u64) -> bool needs {
+    port_guest_mem.GuestMemSys,
+    win32_crt.CrtAllocator,
+    x86_eh.GuestDispatch,
+    MsvcrtExtHost,
+    MsvcrtExtStateLease,
+} {
+    if cancel_vtable_slot(obj, 0u64) is .Some(dtor) {
+        return cancel_invoke_target_unlocked(dtor, obj, 1u64)
+    }
+    true
+}
+
+priv fn cancel_exec_reg_unlocked(obj: u64) -> bool needs {
+    port_guest_mem.GuestMemSys,
+    win32_crt.CrtAllocator,
+    x86_eh.GuestDispatch,
+    MsvcrtExtHost,
+    MsvcrtExtStateLease,
+} {
+    let cb = g_rd_u64(obj + 56u64) ?? 0u64
+    let arg = g_rd_u64(obj + 64u64) ?? 0u64
+    if cb != 0u64 {
+        return cancel_invoke_target_unlocked(cb, arg, 0u64)
+    }
+    true
+}
+
+priv fn cancel_dispose_unlocked(token: u64) -> Option<bool> needs {
+    port_guest_mem.GuestMemSys,
+    win32_crt.CrtAllocator,
+    x86_eh.GuestDispatch,
+    MsvcrtExtHost,
+    MsvcrtExtStateLease,
+} {
+    let .Some(st) = MsvcrtExtStateLease.take() else { return .None }
+    let .Some(rec) = st.cancel_tokens.remove(token) else {
+        MsvcrtExtStateLease.put(move st)
+        return .Some(false)
+    }
+    let _ = g_wr_u64(token + 96u64, 0u64)
+    let q = move rec.queue
+    for i in 0u64..q.len() {
+        let reg = q[i]
+        let _ = st.cancel_regs.remove(reg)
+        let _ = g_wr_u32(reg + 16u64, CREQ_REMOVED)
+    }
+    MsvcrtExtStateLease.put(move st)
+    for i in 0u64..q.len() {
+        if !cancel_release_unlocked(q[i]) { return .None }
+    }
+    let _ = g_wr_u64(token + 24u64, 0u64)
+    .Some(rec.owned)
+}
+
+priv fn cancel_delete_state_unlocked(token: u64, flags: u32) -> Option<u64> needs {
+    port_guest_mem.GuestMemSys,
+    win32_crt.CrtAllocator,
+    x86_eh.GuestDispatch,
+    MsvcrtExtHost,
+    MsvcrtExtStateLease,
+} {
+    let .Some(owned) = cancel_dispose_unlocked(token) else { return .None }
+    if owned && (flags & 1u32) != 0u32 {
+        let .Some(st) = MsvcrtExtStateLease.take() else { return .None }
+        crt_or_ext_free(mut st, token)
+        MsvcrtExtStateLease.put(move st)
+    }
+    .Some(token)
+}
+
+priv fn cancel_invoke_reg_unlocked(reg: u64) -> bool needs {
+    port_guest_mem.GuestMemSys,
+    win32_crt.CrtAllocator,
+    x86_eh.GuestDispatch,
+    MsvcrtExtHost,
+    MsvcrtExtStateLease,
+} {
+    let tid = MsvcrtExtHost.current_thread_id()
+    let .Some(st) = MsvcrtExtStateLease.take() else { return false }
+    let token = if st.cancel_regs.lookup(reg) is .Some(entry) {
+        if entry.dispatch_kind == 3u8 {
+            MsvcrtExtStateLease.put(move st)
+            return true
+        }
+        if entry.dispatch_kind == 2u8 {
+            let _ = st.cancel_regs.remove(reg)
+            MsvcrtExtStateLease.put(move st)
+            return cancel_release_unlocked(reg)
+        }
+        if entry.dispatch_kind == 0u8 {
+            cancel_remove_queued(mut st, entry.token, reg)
+        }
+        entry.token
+    } else {
+        if (g_rd_u32(reg + 16u64) ?? 0xFFFFu32) != CREQ_REGISTERED
+            || (g_rd_i32(reg + 8u64) ?? 0) <= 0
+            || cancel_vtable_slot(reg, 2u64).is_none()
+        {
+            MsvcrtExtStateLease.put(move st)
+            return true
+        }
+        g_rd_u64(reg + 32u64) ?? 0u64
+    }
+    st.cancel_regs.insert(reg, CancelRegRec { token, dispatch_kind: 3u8, owner_tid: tid })
+    let _ = g_wr_u32(reg + 16u64, tid)
+    let cb_opt = cancel_vtable_slot(reg, 2u64)
+    MsvcrtExtStateLease.put(move st)
+    if cb_opt is .Some(cb) {
+        if !cancel_invoke_target_unlocked(cb, reg, 0u64) { return false }
+    }
+    if (g_rd_u32(reg + 16u64) ?? 0u32) == tid {
+        let _ = g_wr_u32(reg + 16u64, CREQ_COMPLETED)
+    }
+    let .Some(st2) = MsvcrtExtStateLease.take() else { return false }
+    let _ = st2.cancel_regs.remove(reg)
+    MsvcrtExtStateLease.put(move st2)
+    cancel_release_unlocked(reg)
+}
+
+priv fn cancel_deregister_unlocked(token: u64, reg: u64) -> bool needs {
+    port_guest_mem.GuestMemSys,
+    win32_crt.CrtAllocator,
+    x86_eh.GuestDispatch,
+    MsvcrtExtHost,
+    MsvcrtExtStateLease,
+} {
+    let tid = MsvcrtExtHost.current_thread_id()
+    let .Some(st) = MsvcrtExtStateLease.take() else { return false }
+    let .Some(entry) = st.cancel_regs.lookup(reg) else {
+        MsvcrtExtStateLease.put(move st)
+        return true
+    }
+    if entry.token != token {
+        MsvcrtExtStateLease.put(move st)
+        return true
+    }
+    let need_release = false
+    if entry.dispatch_kind == 0u8 {
+        cancel_remove_queued(mut st, token, reg)
+        let _ = st.cancel_regs.remove(reg)
+        let _ = g_wr_u32(reg + 16u64, CREQ_REMOVED)
+        need_release = true
+    } else if entry.dispatch_kind == 1u8 {
+        st.cancel_regs.insert(reg, CancelRegRec { token, dispatch_kind: 2u8, owner_tid: 0u32 })
+        let _ = g_wr_u32(reg + 16u64, CREQ_SKIPPED)
+    } else if entry.dispatch_kind == 3u8 && entry.owner_tid != tid {
+        let _ = g_wr_u32(reg + 16u64, CREQ_REMOVED)
+    }
+    MsvcrtExtStateLease.put(move st)
+    if need_release { return cancel_release_unlocked(reg) }
+    true
+}
+
+priv fn cancel_token_cancel_unlocked(token: u64) -> bool needs {
+    port_guest_mem.GuestMemSys,
+    win32_crt.CrtAllocator,
+    x86_eh.GuestDispatch,
+    MsvcrtExtHost,
+    MsvcrtExtStateLease,
+} {
+    let .Some(st) = MsvcrtExtStateLease.take() else { return false }
+    let .Some(rec) = st.cancel_tokens.remove(token) else {
+        MsvcrtExtStateLease.put(move st)
+        return true
+    }
+    if rec.phase != 0u32 {
+        st.cancel_tokens.insert(token, move rec)
+        MsvcrtExtStateLease.put(move st)
+        return true
+    }
+    let _ = g_wr_u32(token + 16u64, 1u32)
+    let _ = g_wr_u64(token + 96u64, 0u64)
+    let callbacks = move rec.queue
+    for i in 0u64..callbacks.len() {
+        let r = callbacks[i]
+        if st.cancel_regs.lookup(r) is .Some(e) {
+            st.cancel_regs.insert(r, CancelRegRec { token: e.token, dispatch_kind: 1u8, owner_tid: 0u32 })
+        }
+    }
+    st.cancel_tokens.insert(token, CancelTokenRec {
+        owned: rec.owned
+        phase: 1u32
+        queue: Vec.new()
+        event_signaled: rec.event_signaled
+    })
+    tasks_cancel_from_token(mut st, token)
+    MsvcrtExtStateLease.put(move st)
+
+    for i in 0u64..callbacks.len() {
+        if !cancel_invoke_reg_unlocked(callbacks[i]) { return false }
+    }
+
+    let .Some(st2) = MsvcrtExtStateLease.take() else { return false }
+    if st2.cancel_tokens.remove(token) is .Some(rec2) {
+        if rec2.phase == 1u32 {
+            let _ = g_wr_u32(token + 16u64, 2u32)
+            st2.cancel_tokens.insert(token, CancelTokenRec {
+                owned: rec2.owned
+                phase: 2u32
+                queue: move rec2.queue
+                event_signaled: true
+            })
+        } else {
+            st2.cancel_tokens.insert(token, move rec2)
+        }
+    }
+    MsvcrtExtStateLease.put(move st2)
+    true
+}
+
+priv fn cancel_register_obj_unlocked(token: u64, reg: u64) -> Option<bool> needs {
+    port_guest_mem.GuestMemSys,
+    win32_crt.CrtAllocator,
+    x86_eh.GuestDispatch,
+    MsvcrtExtHost,
+    MsvcrtExtStateLease,
+} {
+    if reg == 0u64 || cancel_vtable_slot(reg, 2u64).is_none() { return .Some(false) }
+    let .Some(st) = MsvcrtExtStateLease.take() else { return .None }
+    if st.cancel_regs.contains(reg) {
+        MsvcrtExtStateLease.put(move st)
+        return .Some(false)
+    }
+    let .Some(rec) = st.cancel_tokens.remove(token) else {
+        MsvcrtExtStateLease.put(move st)
+        return .Some(false)
+    }
+    if cancel_adjust_ref(reg, true, true).is_none() {
+        st.cancel_tokens.insert(token, move rec)
+        MsvcrtExtStateLease.put(move st)
+        return .Some(false)
+    }
+    let _ = g_wr_u32(reg + 16u64, CREQ_REGISTERED)
+    let _ = g_wr_u64(reg + 32u64, token)
+    let immediate = rec.phase != 0u32
+    let q = move rec.queue
+    if !immediate {
+        q.push(reg)
+        cancel_relink(token, q.view_of())
+    }
+    st.cancel_tokens.insert(token, CancelTokenRec {
+        owned: rec.owned
+        phase: rec.phase
+        queue: move q
+        event_signaled: rec.event_signaled
+    })
+    st.cancel_regs.insert(reg, CancelRegRec {
+        token
+        dispatch_kind: if immediate { 1u8 } else { 0u8 }
+        owner_tid: 0u32
+    })
+    MsvcrtExtStateLease.put(move st)
+    if immediate && !cancel_invoke_reg_unlocked(reg) { return .None }
+    .Some(true)
+}
+
+priv fn cancel_register_cb_unlocked(
+    token: u64,
+    cb: u64,
+    arg: u64,
+    initial_refs: i32,
+) -> Option<u64> needs {
+    port_guest_mem.GuestMemSys,
+    win32_crt.CrtAllocator,
+    x86_eh.GuestDispatch,
+    MsvcrtExtHost,
+    MsvcrtExtStateLease,
+} {
+    if cb == 0u64 || initial_refs < 0 { return .Some(0u64) }
+    let .Some(st) = MsvcrtExtStateLease.take() else { return .None }
+    if !st.cancel_tokens.contains(token) {
+        MsvcrtExtStateLease.put(move st)
+        return .Some(0u64)
+    }
+    let entry = crt_or_ext_alloc(mut st, CANCEL_REG_SIZE, true)
+    if entry == 0u64 {
+        MsvcrtExtStateLease.put(move st)
+        return .Some(0u64)
+    }
+    let _ = g_wr_u64(entry + 0u64, st.cxx.vtables[13])
+    let _ = g_wr_i32(entry + 8u64, initial_refs)
+    let _ = g_wr_u32(entry + 16u64, CREQ_COMPLETED)
+    let _ = g_wr_u64(entry + 56u64, cb)
+    let _ = g_wr_u64(entry + 64u64, arg)
+    MsvcrtExtStateLease.put(move st)
+    let .Some(ok) = cancel_register_obj_unlocked(token, entry) else { return .None }
+    if !ok {
+        if MsvcrtExtStateLease.take() is .Some(st2) {
+            crt_or_ext_free(mut st2, entry)
+            MsvcrtExtStateLease.put(move st2)
+        }
+        return .Some(0u64)
+    }
+    .Some(entry)
+}
+
+/// Dispatch `_CancellationTokenState` / `_CancellationTokenRegistration` calls
+/// (and their callback-invoking vtable thunks) using `MsvcrtExtStateLease`.
+pub fn try_dispatch_unlocked(
+    base: u64,
+    stride: u64,
+    va: u64,
+    a: win32_crt.Win64Args,
+) -> MsvcrtExtUnlockedResult needs {
+    port_guest_mem.GuestMemSys,
+    win32_crt.CrtAllocator,
+    x86_eh.GuestDispatch,
+    MsvcrtExtHost,
+    MsvcrtExtStateLease,
+} {
+    if thunk_slot_from_va(base, stride, va) is .Some(ts) {
+        if ts == THUNK_CANCEL_STATE_DEL_DTOR {
+            return match cancel_delete_state_unlocked(a.rcx, low_u32(a.rdx)) {
+                .Some(v) => .Handled(res_u64(v))
+                .None => .StateUnavailable
+            }
+        }
+        if ts == THUNK_CANCEL_STATE_DESTROY {
+            return if cancel_destroy_unlocked(a.rcx) { .Handled(res_void()) } else { .StateUnavailable }
+        }
+        if ts == THUNK_CANCEL_REG_EXEC {
+            return if cancel_exec_reg_unlocked(a.rcx) { .Handled(res_void()) } else { .StateUnavailable }
+        }
+        return .Fallback
+    }
+    let .Some(id) = export_id_from_va(base, stride, va) else { return .Fallback }
+    let .Some(st) = MsvcrtExtStateLease.take() else { return .StateUnavailable }
+    ensure_fn_cache(mut st)
+    let idx = id.to_u64()
+    if idx >= st.fn_slots_cache.len() {
+        MsvcrtExtStateLease.put(move st)
+        return .Fallback
+    }
+    let op = st.fn_slots_cache[idx].op
+    let flags = st.fn_slots_cache[idx].flags
+    MsvcrtExtStateLease.put(move st)
+    if op != OP_CANCEL_TOKEN { return .Fallback }
+    match flags {
+        1u32 => match cancel_dispose_unlocked(a.rcx) {
+            .Some(_) => .Handled(res_void())
+            .None => .StateUnavailable
+        }
+        3u32 => if cancel_token_cancel_unlocked(a.rcx) { .Handled(res_void()) } else { .StateUnavailable }
+        4u32 => if cancel_deregister_unlocked(a.rcx, a.rdx) { .Handled(res_void()) } else { .StateUnavailable }
+        5u32 => if cancel_invoke_reg_unlocked(a.rcx) { .Handled(res_void()) } else { .StateUnavailable }
+        6u32 => match cancel_register_cb_unlocked(a.rcx, a.rdx, a.r8, low_i32(a.r9)) {
+            .Some(v) => .Handled(res_u64(v))
+            .None => .StateUnavailable
+        }
+        7u32 => match cancel_register_obj_unlocked(a.rcx, a.rdx) {
+            .Some(_) => .Handled(res_void())
+            .None => .StateUnavailable
+        }
+        8u32 => if cancel_destroy_unlocked(a.rcx) { .Handled(res_void()) } else { .StateUnavailable }
+        _ => .Fallback
+    }
+}
