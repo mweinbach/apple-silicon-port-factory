@@ -581,6 +581,8 @@ priv fn wh_v2_sd_private_create(
     parent: u64, creator: u64, out: u64, object_type: u64, object_types: u64,
     type_count: u32, multi: bool, container: u32, flags: u32, token: u64, mapping: u64,
 ) -> u32 needs { port_guest_mem.GuestMemSys, port_wave_abi.WaveHostSys } {
+    let saved_le = win32_rt_base.tls_get_last_error()
+    defer win32_rt_base.tls_set_last_error(saved_le)
     let (ok, err) = if multi {
         let a: [u64; 9] = [
             parent, creator, out, object_types, type_count.to_u64(),
@@ -606,6 +608,8 @@ priv fn wh_v2_sd_private_create(
 priv fn wh_v2_sd_private_convert(
     parent: u64, current: u64, out: u64, object_type: u64, container: u8, mapping: u64,
 ) -> u32 needs { port_guest_mem.GuestMemSys, port_wave_abi.WaveHostSys } {
+    let saved_le = win32_rt_base.tls_get_last_error()
+    defer win32_rt_base.tls_set_last_error(saved_le)
     let a: [u64; 6] = [parent, current, out, object_type, container.to_u64(), mapping]
     let (ok, err) = wh_call_ext_bool(
         WH_SLOT_NTDLL_B, "advapi32.dll", "ConvertToAutoInheritPrivateObjectSecurity", a, WH_ERR_NOT_SUPPORTED,
@@ -616,6 +620,8 @@ priv fn wh_v2_sd_private_convert(
 priv fn wh_v2_sd_private_modify(
     info: u32, modification: u64, slot: u64, mapping: u64, token: u64,
 ) -> u32 needs { port_guest_mem.GuestMemSys, port_wave_abi.WaveHostSys } {
+    let saved_le = win32_rt_base.tls_get_last_error()
+    defer win32_rt_base.tls_set_last_error(saved_le)
     let a: [u64; 5] = [info.to_u64(), modification, slot, mapping, token]
     let (ok, err) = wh_call_fwd_bool(port_wave_abi.WAVE_OP_SEC_DESCRIPTOR_OP, 13u64, a, WH_ERR_NOT_SUPPORTED)
     if ok { 0u32 } else { err }
@@ -624,6 +630,8 @@ priv fn wh_v2_sd_private_modify(
 priv fn wh_v2_sd_private_destroy(
     slot: u64,
 ) -> u32 needs { port_guest_mem.GuestMemSys, port_wave_abi.WaveHostSys } {
+    let saved_le = win32_rt_base.tls_get_last_error()
+    defer win32_rt_base.tls_set_last_error(saved_le)
     if slot == 0u64 || !wh_probe(slot, 8u64, false) { return WH_ERR_NOACCESS }
     let .Some(sc) = wh_scratch_alloc(8u64) else { return WH_ERR_NOT_ENOUGH_MEMORY }
     defer wh_scratch_free(sc)
@@ -640,6 +648,8 @@ priv fn wh_v2_new_security_object(
     token: u64,
     mapping: u64,
 ) -> (i32, u64) needs { port_guest_mem.GuestMemSys, port_wave_abi.WaveHostSys } {
+    let saved_le = win32_rt_base.tls_get_last_error()
+    defer win32_rt_base.tls_set_last_error(saved_le)
     let .Some(sc) = wh_scratch_alloc(16u64) else { return (WH_ST_NO_MEMORY, 0u64) }
     defer wh_scratch_free(sc)
     port_guest_mem.GuestMemSys.wr_u64(sc.0, 0u64)
@@ -1021,6 +1031,20 @@ priv fn wh_v2_reg_rename_key(
     new_name: str,
 ) -> u32 needs { port_guest_mem.GuestMemSys, port_wave_abi.WaveHostSys } {
     if new_name.is_empty() || new_name.contains("\\") { return WH_ERR_INVALID_PARAMETER }
+    let direct = match sub_opt {
+        .None => true
+        .Some(s) => s.is_empty()
+    }
+    if direct {
+        if wh_w25_reg_rename(key, new_name) is .Some(code) {
+            if code == 0u32 {
+                if wh_w25_reg_full_path(key) is .Some((np, _)) {
+                    wh_shared_set_str(WH_SH_KIND_REG_PATH, key, np)
+                }
+            }
+            return code
+        }
+    }
     let .Some(base_path) = wh_reg_cached_path(key) else { return WH_ERR_NOT_SUPPORTED }
     let full_src = match sub_opt {
         .Some(s) if !s.is_empty() => "$base_path\\$s"

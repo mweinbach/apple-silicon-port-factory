@@ -750,6 +750,10 @@ priv layer MockHost(move h: MockHostHandle): Advapi32AHost needs { port_guest_me
         }
         NT_STATUS_SUCCESS
     }
+    fn publish_service_bits(_bits: u32) {}
+    fn publish_power_handler(_status_handle: u64, _proc_va: u64, _context: u64) {}
+    fn reg_notify_watch(_hkey: u64, _subtree: bool, _filter: u32, _event_h: u64, _is_async: bool) -> u32 { ERR_NOT_SUPPORTED }
+    fn ktm_transaction_outcome(_tx: u64) -> Option<u32> { .None }
 }
 
 // ---------------------------------------------------------------------------
@@ -799,7 +803,12 @@ test "advapi32_a contract dispatch table and forwards" {
     assert !is_dispatch_va(DISPATCH_BASE + REPLACEMENT_BASE_OFFSET + REPLACEMENT_COUNT * DISPATCH_STRIDE)
 
     let reg = win32_abi_core.DllRegistry.new()
-    assert register_exports(mut reg) == 256u64
+    assert register_exports(mut reg) == 287u64
+    assert reg.contains_direct(ADVAPI32_DLL, .Name("RegFlushKey"))
+    assert reg.contains_direct(ADVAPI32_DLL, .Name("RegNotifyChangeKeyValue"))
+    assert reg.contains_direct(ADVAPI32_DLL, .Name("LogonUserW"))
+    assert reg.contains_direct(ADVAPI32_DLL, .Name("RegLoadMUIStringA"))
+    assert reg.contains_direct(ADVAPI32_DLL, .Name("RegCreateKeyTransactedA"))
     assert reg.contains_direct(ADVAPI32_DLL, .Name("RegOverridePredefKey"))
     assert reg.contains_direct(ADVAPI32_DLL, .Name("StartTraceA"))
     assert reg.contains_direct(ADVAPI32_DLL, .Name("OpenEventLogA"))

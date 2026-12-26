@@ -128,18 +128,17 @@ priv layer WaveAdvapi32AHost(
         wh_shared_remove(WH_SHK_REG_OV_PENDING, 0u64)
         let _ = wh_call_op(port_wave_abi.WAVE_OP_CERT_STORE_OP, 21u64, 1u16, r, target, 0u64, 0u64)
         let _ = wh_v2_sh_bump_u64(WH_SHK_REG_OVERRIDE, r)
+        wh_w25_reg_watch_signal_override(r)
     }
 
     fn has_privilege(luid: u32) -> bool fails { win32_advapi32_a.HostError } {
-        match wh_v2_has_privilege(luid) {
-            .Some(v) => v
-            .None => fail .Unavailable
+        match wh_w25_ab_has_privilege(sh, win32_advapi32_b.CURRENT_THREAD_EFFECTIVE_TOKEN_HANDLE, luid) {
+            .Ok(v) => v
+            .Err(_) => fail .Unavailable
         }
     }
     fn token_check_query(token: u64) -> u32 fails { win32_advapi32_a.HostError } {
-        let (rc, rep) = wh_call_op(port_wave_abi.WAVE_OP_SEC_TOKEN_INFO, 2u64, 0u16, token, 0u64, 0u64, 0u64)
-        if rc != port_wave_abi.WAVE_HOST_OK { fail .Unavailable }
-        if rep.r0 != 0u64 { 0u32 } else { WH_ERR_INVALID_HANDLE }
+        wh_w25_ab_check_query(sh, token)
     }
     fn token_open_thread(
         thread_handle: u64, access: u32, _open_as_self: bool,
@@ -155,26 +154,7 @@ priv layer WaveAdvapi32AHost(
                 .Err(code) => fail .Win32 { code }
             }
         }
-        // Delegate directly to `win32-user-gdi-advapi`'s `advapi32.dll!DuplicateToken`
-        // via `WAVE_OP_SEC_TOKEN_OPEN_DUP` subop 2, breaking the
-        // `advapi32-a -> kernelbase.dll!DuplicateTokenEx -> advapi32` self-cycle.
-        if existing == 0xFFFF_FFFF_FFFF_FFFBu64 {
-            fail .Win32 { code: 1008u32 }
-        }
-        let src = if existing == 0xFFFF_FFFF_FFFF_FFFAu64 {
-            0xFFFF_FFFF_FFFF_FFFCu64
-        } else {
-            existing
-        }
-        let .Some(sc) = wh_scratch_alloc(8u64) else { fail .Win32 { code: WH_ERR_NOT_ENOUGH_MEMORY } }
-        defer wh_scratch_free(sc)
-        let a: [u64; 3] = [src, imp_level.to_u64(), sc.0]
-        let (ok, err) = wh_call_fwd_bool(port_wave_abi.WAVE_OP_SEC_TOKEN_OPEN_DUP, 2u64, a, WH_ERR_INVALID_HANDLE)
-        if ok {
-            port_guest_mem.GuestMemSys.rd_u64(sc.0)
-        } else {
-            fail .Win32 { code: err }
-        }
+        fail .Win32 { code: WH_ERR_INVALID_HANDLE }
     }
     fn token_impersonate_logged_on(token: u64) -> u32 fails { win32_advapi32_a.HostError } {
         wh_w25_token_impersonate_logged_on(sh, token)
@@ -207,7 +187,7 @@ priv layer WaveAdvapi32AHost(
         let cb = std.num.min(port_guest_mem.GuestMemSys.rd_u32(sc.0 + 0u64), 128u32).to_u64()
         if cb < 8u64 { .None } else { .Some(wh_read_raw_vec(sid_va, cb)) }
     }
-    fn current_user_sid() -> Option<Vec<u8>> { wh_default_user_sid() }
+    fn current_user_sid() -> Option<Vec<u8>> { .Some(win32_advapi32_b.token_user_sid()) }
 
     fn is_accessible(addr: u64, len: u64, write: bool) -> Option<bool> { .Some(wh_probe(addr, len, write)) }
     fn is_valid_callback(addr: u64) -> bool { wh_is_valid_cb(addr) }
@@ -300,6 +280,16 @@ priv layer WaveAdvapi32AHost(
     }
     fn ui_languages() -> Vec<u16> { wh_v2_ui_languages(WH_SLOT_ADVAPI32_A) }
     fn should_forward_low_resources(s: str) -> bool { wh_w25_should_forward_low_resources(sh, s) }
+    fn publish_service_bits(bits: u32) {
+        let _ = wh_call_op(port_wave_abi.WAVE_OP_SCM_OP, 26u64, 0u16, bits.to_u64(), 0u64, 0u64, 0u64)
+    }
+    fn publish_power_handler(status_handle: u64, proc_va: u64, context: u64) {
+        let _ = wh_call_op(port_wave_abi.WAVE_OP_SCM_OP, 31u64, 1u16, status_handle, proc_va, context, 0u64)
+    }
+    fn reg_notify_watch(hkey: u64, subtree: bool, filter: u32, event_h: u64, is_async: bool) -> u32 {
+        wh_w25_reg_watch_add(hkey, false, 0u64, false, subtree, filter, event_h, !is_async)
+    }
+    fn ktm_transaction_outcome(tx: u64) -> Option<u32> { wh_w25_ktm_transaction_outcome(tx) }
 
     fn vfs_read_file_bounded(guest_path: str, max_bytes: u64) -> Vec<u8> fails { win32_advapi32_a.HostError } {
         match wh_file_read_all_bounded(guest_path, max_bytes) {
@@ -445,6 +435,9 @@ priv layer WaveAdvapi32BHost(
             .Err(_) => false
         }
     }
+    fn reg_key_node_id(canonical_path: str) -> u64 {
+        wh_w25_reg_path_node_id(canonical_path)
+    }
     fn reg_read_value(
         canonical_path: str, value_name: str,
     ) -> Option<win32_advapi32_b.RegValue> fails { win32_advapi32_b.HostWin32Error } {
@@ -501,6 +494,10 @@ priv layer WaveAdvapi32BHost(
         }
         wh_w25_kernel_token_meta(handle)
     }
+    fn alloc_backing_token(token_type: u32, imp_level: u32, access: u32) -> u64 {
+        wh_w25_alloc_backing_token(token_type, imp_level, access)
+    }
+    fn is_current_process(handle: u64) -> bool { handle == WH_CURRENT_PROC }
     fn is_callable(va: u64) -> bool { wh_is_valid_cb(va) }
     fn call_guest5(
         fn_va: u64, a0: u64, a1: u64, a2: u64, a3: u64, a4: u64,

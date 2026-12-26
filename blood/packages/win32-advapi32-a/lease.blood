@@ -381,6 +381,330 @@ priv fn perf_query_counter_data_unlocked(
     .Handled(ERR_SUCCESS.to_u64())
 }
 
+priv fn svc_alloc_argv_block(
+    mut st: Advapi32AState,
+    args: [str],
+    wide: bool,
+) -> Option<u64> needs { port_guest_mem.GuestMemSys } {
+    let encs: Vec<Vec<u8>> = Vec.with_capacity(args.len())
+    let ptr_bytes = (args.len() + 1u64) * 8u64
+    let total = ptr_bytes
+    for i in 0u64..args.len() {
+        let e = encode_str_z(args[i].clone(), wide)
+        total += e.len()
+        encs.push(move e)
+    }
+    let .Some(blk) = st.arena.alloc_block(total) else { return .None }
+    let cur = blk + ptr_bytes
+    for i in 0u64..encs.len() {
+        let _ = wr_u64(blk + i * 8u64, cur)
+        let _ = wr_bytes(cur, encs[i].view_of())
+        cur += encs[i].len()
+    }
+    let _ = wr_u64(blk + encs.len() * 8u64, 0u64)
+    .Some(blk)
+}
+
+priv fn svc_internal_main_unlocked(
+    pending_id: u64,
+) -> Advapi32AUnlockedResult needs { port_guest_mem.GuestMemSys, Advapi32AHost, Advapi32AStateLease } {
+    let .Some(st) = Advapi32AStateLease.take() else { return .StateUnavailable }
+    let pm_opt = st.scm.pending_mains.remove(pending_id)
+    Advapi32AStateLease.put(move st)
+    let .Some(pm) = pm_opt else { return .Handled(0u64) }
+    let code: u32 = if !Advapi32AHost.is_valid_callback(pm.callback) {
+        ERR_INVALID_ADDRESS
+    } else {
+        let _ = Advapi32AHost.call_guest(pm.callback, pm.argc, pm.argv_va, 0u64, 0u64, 0u64, 0u64, 0u64)
+        ERR_SUCCESS
+    }
+    let .Some(st2) = Advapi32AStateLease.take() else { return .StateUnavailable }
+    if pm.block_va != 0u64 { st2.arena.free_block(pm.block_va) }
+    svc_complete_shared(mut st2, pm.entry_idx, code)
+    Advapi32AStateLease.put(move st2)
+    .Handled(code.to_u64())
+}
+
+priv fn svc_internal_notify_apc_unlocked(
+    pending_id: u64,
+) -> Advapi32AUnlockedResult needs { port_guest_mem.GuestMemSys, Advapi32AHost, Advapi32AStateLease } {
+    let .Some(st) = Advapi32AStateLease.take() else { return .StateUnavailable }
+    let call_opt: Option<(u64, u64)> = match st.scm.pending_apcs.remove(pending_id) {
+        .Some(pa) => if st.scm.svc_handles.contains(pa.handle) { .Some((pa.callback, pa.buffer_va)) } else { .None }
+        .None => .None
+    }
+    Advapi32AStateLease.put(move st)
+    if call_opt is .Some((cb, buf_va)) {
+        let _ = Advapi32AHost.call_guest(cb, buf_va, 0u64, 0u64, 0u64, 0u64, 0u64, 0u64)
+    }
+    .Handled(0u64)
+}
+
+priv fn svc_control_service_unlocked(
+    h: u64,
+    control: u32,
+    out_va: u64,
+) -> Advapi32AUnlockedResult needs { port_guest_mem.GuestMemSys, Advapi32AHost, Advapi32AStateLease } {
+    if !guest_accessible(out_va, 28u64, true) { return .Handled(fail_bool(ERR_INVALID_PARAMETER)) }
+    let .Some(st) = Advapi32AStateLease.take() else { return .StateUnavailable }
+    let .Some(obj) = st.scm.svc_handles.lookup(h) else {
+        Advapi32AStateLease.put(move st)
+        return .Handled(fail_bool(ERR_INVALID_HANDLE))
+    }
+    let idx = obj.entry_idx
+    let handler = st.scm.entries[idx].handler
+    if handler is .None {
+        Advapi32AStateLease.put(move st)
+        return .Handled(fail_bool(ERR_SERVICE_NOT_ACTIVE))
+    }
+    let cur = st.scm.entries[idx].status
+    let accepted = match control {
+        SERVICE_CONTROL_STOP => (cur.controls_accepted & SERVICE_ACCEPT_STOP) != 0u32
+        SERVICE_CONTROL_PAUSE | SERVICE_CONTROL_CONTINUE => (cur.controls_accepted & SERVICE_ACCEPT_PAUSE_CONTINUE) != 0u32
+        SERVICE_CONTROL_SHUTDOWN => (cur.controls_accepted & SERVICE_ACCEPT_SHUTDOWN) != 0u32
+        _ => true
+    }
+    if !accepted {
+        Advapi32AStateLease.put(move st)
+        return .Handled(fail_bool(ERR_INVALID_SERVICE_CONTROL))
+    }
+    let name = st.scm.entries[idx].name.clone()
+    Advapi32AStateLease.put(move st)
+    if control == 0x60u32 && !Advapi32AHost.should_forward_low_resources(name) {
+        let _ = wr_service_status(out_va, cur)
+        return .Handled(1u64)
+    }
+    let ex_rc: u32 = ERR_SUCCESS
+    let supported = true
+    match handler {
+        .None => return .Handled(fail_bool(ERR_SERVICE_NOT_ACTIVE))
+        .Legacy { proc_va } => {
+            if Advapi32AHost.call_guest(proc_va, control.to_u64(), 0u64, 0u64, 0u64, 0u64, 0u64, 0u64).is_none() {
+                supported = false
+            }
+        }
+        .Ex { proc_va, context } => {
+            match Advapi32AHost.call_guest(proc_va, control.to_u64(), 0u64, 0u64, context, 0u64, 0u64, 0u64) {
+                .Some(raw_rc) => { ex_rc = low_u32(raw_rc) }
+                .None => { supported = false }
+            }
+        }
+    }
+    if !supported { return .Handled(fail_bool(ERR_NOT_SUPPORTED)) }
+    let .Some(st2) = Advapi32AStateLease.take() else { return .StateUnavailable }
+    let latest = if st2.scm.svc_handles.lookup(h) is .Some(o2) { st2.scm.entries[o2.entry_idx].status } else { cur }
+    Advapi32AStateLease.put(move st2)
+    let _ = wr_service_status(out_va, latest)
+    if ex_rc != ERR_SUCCESS { .Handled(fail_bool(ex_rc)) } else { .Handled(1u64) }
+}
+
+priv fn svc_start_service_unlocked(
+    h: u64,
+    argc: u32,
+    argv_va: u64,
+    wide: bool,
+) -> Advapi32AUnlockedResult needs { port_guest_mem.GuestMemSys, Advapi32AHost, Advapi32AStateLease } {
+    if argc > 4096u32 || (argc != 0u32 && argv_va == 0u64) {
+        return .Handled(fail_bool(ERR_INVALID_PARAMETER))
+    }
+    let extra_args: Vec<str> = Vec.with_capacity(argc.to_u64())
+    let remaining = 32_768u64
+    for i in 0u64..argc.to_u64() {
+        let .Some(slot) = checked_add64(argv_va, i * 8u64) else { return .Handled(fail_bool(ERR_NOACCESS)) }
+        let p = match io_rd_u64(slot) {
+            .Ok(v) => v
+            .Err(rc) => return .Handled(fail_bool(rc))
+        }
+        let s = match io_read_name(p, wide, remaining) {
+            .Ok(v) => move v
+            .Err(rc) => return .Handled(fail_bool(rc))
+        }
+        let need = win32_rt_base.utf16_code_unit_len(s.clone()) + 1u64
+        if need > remaining { return .Handled(fail_bool(ERR_INVALID_PARAMETER)) }
+        remaining -= need
+        extra_args.push(move s)
+    }
+    let .Some(st) = Advapi32AStateLease.take() else { return .StateUnavailable }
+    let .Some(obj) = st.scm.svc_handles.lookup(h) else {
+        Advapi32AStateLease.put(move st)
+        return .Handled(fail_bool(ERR_INVALID_HANDLE))
+    }
+    if (obj.access & (SERVICE_START | 0x2000_0000u32 | 0x1000_0000u32 | 0x0200_0000u32)) == 0u32 {
+        Advapi32AStateLease.put(move st)
+        return .Handled(fail_bool(ERR_ACCESS_DENIED))
+    }
+    let idx = obj.entry_idx
+    if !is_service_live(st.scm, idx) {
+        Advapi32AStateLease.put(move st)
+        return .Handled(fail_bool(ERR_SERVICE_MARKED_FOR_DELETE))
+    }
+    if st.scm.entries[idx].config.start_type == 4u32 {
+        Advapi32AStateLease.put(move st)
+        return .Handled(fail_bool(ERR_SERVICE_DISABLED))
+    }
+    if st.scm.entries[idx].status.current_state != SERVICE_STOPPED {
+        Advapi32AStateLease.put(move st)
+        return .Handled(fail_bool(ERR_SERVICE_ALREADY_RUNNING))
+    }
+    let grc = svc_check_dep_graph(st.scm, idx, st.scm.entries[idx].config)
+    if grc != ERR_SUCCESS {
+        Advapi32AStateLease.put(move st)
+        return .Handled(fail_bool(grc))
+    }
+    for i in 0u64..st.scm.entries[idx].config.dependencies.len() {
+        let dep = st.scm.entries[idx].config.dependencies[i].clone()
+        let running = if dep.starts_with("+") {
+            let grp = dep[1u64..dep.len()].clone()
+            let ok = false
+            for j in 0u64..st.scm.entries.len() {
+                if is_service_live(st.scm, j)
+                    && eq_ascii_ci(st.scm.entries[j].config.load_group, grp)
+                {
+                    let cs = st.scm.entries[j].status.current_state
+                    if cs == SERVICE_RUNNING || cs == SERVICE_PAUSED { ok = true }
+                }
+            }
+            ok
+        } else {
+            let .Some(di) = st.scm.by_name.lookup(ascii_lower(dep)) else {
+                Advapi32AStateLease.put(move st)
+                return .Handled(fail_bool(ERR_SERVICE_DEPENDENCY_DELETED))
+            }
+            let cs = st.scm.entries[di].status.current_state
+            cs == SERVICE_RUNNING || cs == SERVICE_PAUSED
+        }
+        if !running {
+            Advapi32AStateLease.put(move st)
+            return .Handled(fail_bool(ERR_SERVICE_DEPENDENCY_FAIL))
+        }
+    }
+    let seq = st.scm.entries[idx].sequence
+    let svc_type = st.scm.entries[idx].config.service_type
+    if (svc_type & SERVICE_WIN32_SHARE_PROCESS) == 0u32 || !st.scm.dispatch_registered.contains(seq) {
+        let bin = st.scm.entries[idx].config.binary_path.clone()
+        Advapi32AStateLease.put(move st)
+        let exists = (try Advapi32AHost.vfs_is_regular_file(bin)).ok() ?? false
+        return .Handled(fail_bool(if exists { ERR_SERVICE_NOT_IN_EXE } else { ERR_FILE_NOT_FOUND }))
+    }
+    let .Some(main) = st.scm.dispatch_registered.lookup(seq) else {
+        Advapi32AStateLease.put(move st)
+        return .Handled(fail_bool(ERR_SERVICE_NOT_IN_EXE))
+    }
+    if !st.scm.dispatch_running.insert(seq) {
+        Advapi32AStateLease.put(move st)
+        return .Handled(fail_bool(ERR_SERVICE_ALREADY_RUNNING))
+    }
+    let full_args: Vec<str> = Vec.with_capacity(1u64 + extra_args.len())
+    full_args.push(st.scm.entries[idx].name.clone())
+    for i in 0u64..extra_args.len() { full_args.push(extra_args[i].clone()) }
+    let .Some(blk) = svc_alloc_argv_block(mut st, full_args.view_of(), main.wide) else {
+        let _ = st.scm.dispatch_running.remove(seq)
+        Advapi32AStateLease.put(move st)
+        return .Handled(fail_bool(ERR_OUTOFMEMORY))
+    }
+    st.scm.dispatch_started = true
+    scm_update_status(mut st, idx, ServiceStatus {
+        service_type: svc_type
+        current_state: SERVICE_START_PENDING
+        controls_accepted: 0u32
+        win32_exit_code: 0u32
+        service_specific_exit_code: 0u32
+        check_point: 0u32
+        wait_hint: 0u32
+    })
+    let pid_id = scm_alloc_internal_id(mut st.scm)
+    st.scm.pending_mains.insert(pid_id, PendingServiceMain {
+        entry_idx: idx
+        callback: main.callback
+        argc: full_args.len()
+        argv_va: blk
+        block_va: blk
+    })
+    Advapi32AStateLease.put(move st)
+    let targs: [u64; 1] = [pid_id]
+    match try Advapi32AHost.spawn_guest_thread(INTERNAL_SVC_MAIN_TRAMPOLINE_VA, targs) {
+        .Ok(_) => .Handled(1u64)
+        .Err(e) => {
+            let code = host_err_code(e, ERR_NOT_SUPPORTED)
+            let .Some(st2) = Advapi32AStateLease.take() else { return .StateUnavailable }
+            let _ = st2.scm.pending_mains.remove(pid_id)
+            st2.arena.free_block(blk)
+            svc_complete_shared(mut st2, idx, code)
+            Advapi32AStateLease.put(move st2)
+            .Handled(fail_bool(code))
+        }
+    }
+}
+
+priv fn svc_wait_service_state_unlocked(
+    h: u64,
+    dw_notify: u32,
+    dw_timeout: u32,
+    cancel_h: u64,
+) -> Advapi32AUnlockedResult needs { port_guest_mem.GuestMemSys, Advapi32AHost, Advapi32AStateLease } {
+    if dw_notify == 0u32 || (dw_notify & (0xFFFF_FFFFu32 ^ SERVICE_NOTIFY_STATE_MASK)) != 0u32 {
+        return .Handled(fail_u64(ERR_INVALID_PARAMETER, 0u64))
+    }
+    if cancel_h != 0u64 && !Advapi32AHost.is_event_handle(cancel_h) {
+        return .Handled(fail_u64(ERR_INVALID_HANDLE, 0u64))
+    }
+    let start_100ns = Advapi32AHost.interrupt_time_100ns()
+    let has_clock = start_100ns != 0u64
+    let synthetic_ms: u64 = 0u64
+    while true {
+        let .Some(st) = Advapi32AStateLease.take() else { return .StateUnavailable }
+        let .Some(obj) = st.scm.svc_handles.lookup(h) else {
+            Advapi32AStateLease.put(move st)
+            return .Handled(fail_u64(ERR_INVALID_HANDLE, 0u64))
+        }
+        if !svc_may_read(obj.access, SERVICE_QUERY_STATUS) {
+            Advapi32AStateLease.put(move st)
+            return .Handled(fail_u64(ERR_ACCESS_DENIED, 0u64))
+        }
+        if !is_service_live(st.scm, obj.entry_idx) {
+            Advapi32AStateLease.put(move st)
+            return .Handled(fail_u64(ERR_SERVICE_MARKED_FOR_DELETE, 0u64))
+        }
+        let cur = st.scm.entries[obj.entry_idx].status.current_state
+        Advapi32AStateLease.put(move st)
+        let bit = svc_state_bit(cur)
+        if bit != 0u32 && (dw_notify & bit) != 0u32 { return .Handled(cur.to_u64()) }
+        if cancel_h != 0u64 {
+            if (try Advapi32AHost.wait_event(cancel_h, 0u32)) is .Ok(w) && w == WAIT_OBJECT_0 {
+                return .Handled(fail_u64(ERR_CANCELLED, 0u64))
+            }
+        }
+        if dw_timeout == 0u32 { return .Handled(fail_u64(ERR_TIMEOUT, 0u64)) }
+        let elapsed_ms: u64 = if has_clock {
+            let now = Advapi32AHost.interrupt_time_100ns()
+            if now >= start_100ns { (now - start_100ns) / 10_000u64 } else { synthetic_ms }
+        } else {
+            synthetic_ms
+        }
+        let slice_ms: u32 = if dw_timeout == INFINITE_MS {
+            5u32
+        } else if elapsed_ms >= dw_timeout.to_u64() {
+            return .Handled(fail_u64(ERR_TIMEOUT, 0u64))
+        } else {
+            let rem = dw_timeout.to_u64() - elapsed_ms
+            if rem < 5u64 { rem.to_u32() } else { 5u32 }
+        }
+        if cancel_h != 0u64 {
+            match try Advapi32AHost.wait_event(cancel_h, slice_ms) {
+                .Ok(w) => if w == WAIT_OBJECT_0 { return .Handled(fail_u64(ERR_CANCELLED, 0u64)) }
+                .Err(e) => return .Handled(fail_u64(host_err_code(e, ERR_NOT_SUPPORTED), 0u64))
+            }
+        } else {
+            Advapi32AHost.sleep_ms(slice_ms)
+        }
+        synthetic_ms += slice_ms.to_u64()
+        if !has_clock && dw_timeout == INFINITE_MS && synthetic_ms >= 200u64 {
+            return .Handled(fail_u64(ERR_NOT_SUPPORTED, 0u64))
+        }
+    }
+    .Handled(fail_u64(ERR_TIMEOUT, 0u64))
+}
+
 priv fn svc_start_ctrl_dispatcher_unlocked(
     table_va: u64,
     wide: bool,
@@ -404,36 +728,101 @@ priv fn svc_start_ctrl_dispatcher_unlocked(
         return .Handled(fail_bool(ERR_SERVICE_ALREADY_RUNNING))
     }
     st.scm.dispatcher_running = true
+    let all_shared = true
+    let shared_reg: Map<u32, DispatchMain> = Map.new()
+    let shared_invalid = false
+    for i in 0u64..names.len() {
+        let key = ascii_lower(names[i].clone())
+        match st.scm.by_name.lookup(key) {
+            .Some(idx) => {
+                if (st.scm.entries[idx].config.service_type & SERVICE_WIN32_SHARE_PROCESS) == 0u32 {
+                    all_shared = false
+                    break
+                }
+                let seq = st.scm.entries[idx].sequence
+                if !Advapi32AHost.is_valid_callback(procs[i]) || shared_reg.contains(seq) {
+                    shared_invalid = true
+                    break
+                }
+                shared_reg.insert(seq, DispatchMain { callback: procs[i], wide })
+            }
+            .None => {
+                all_shared = false
+                break
+            }
+        }
+    }
+    if all_shared {
+        if shared_invalid {
+            st.scm.dispatcher_running = false
+            Advapi32AStateLease.put(move st)
+            return .Handled(fail_bool(ERR_INVALID_DATA))
+        }
+        st.scm.dispatch_registered = move shared_reg
+        st.scm.dispatch_running = Set.new()
+        st.scm.dispatch_started = false
+        Advapi32AStateLease.put(move st)
+        while true {
+            let .Some(sts) = Advapi32AStateLease.take() else { return .StateUnavailable }
+            let keep = !sts.scm.dispatch_running.is_empty()
+                || (!sts.scm.dispatch_started && !sts.scm.dispatch_registered.is_empty())
+            if !keep {
+                sts.scm.dispatch_registered = Map.new()
+                sts.scm.dispatch_running = Set.new()
+                sts.scm.dispatch_started = false
+                sts.scm.dispatcher_running = false
+                Advapi32AStateLease.put(move sts)
+                return .Handled(1u64)
+            }
+            Advapi32AStateLease.put(move sts)
+            Advapi32AHost.sleep_ms(2u32)
+        }
+        return .Handled(1u64)
+    }
+    let pending_ids: Vec<u64> = Vec.with_capacity(names.len())
     let alloc_vas: Vec<u64> = Vec.with_capacity(names.len())
     let oom = for i in 0u64..names.len() {
         let name = names[i].clone()
-        let _ = get_or_create_service(mut st.scm, name)
-        let enc = encode_str_z(name, wide)
-        let .Some(str_va) = st.arena.alloc_block(enc.len() + 16u64) else {
+        let idx = get_or_create_service(mut st.scm, name.clone())
+        let one: [str; 1] = [move name]
+        let .Some(str_va) = svc_alloc_argv_block(mut st, one, wide) else {
             break true
         }
-        let text_va = str_va + 16u64
-        let _ = wr_bytes(text_va, enc.view_of())
-        let _ = wr_u64(str_va, text_va)
-        let _ = wr_u64(str_va + 8u64, 0u64)
+        let pid_id = scm_alloc_internal_id(mut st.scm)
+        st.scm.pending_mains.insert(pid_id, PendingServiceMain {
+            entry_idx: idx
+            callback: procs[i]
+            argc: 1u64
+            argv_va: str_va
+            block_va: str_va
+        })
+        pending_ids.push(pid_id)
         alloc_vas.push(str_va)
     } else {
         false
     }
     if oom {
-        for j in 0u64..alloc_vas.len() { st.arena.free_block(alloc_vas[j]) }
+        for j in 0u64..alloc_vas.len() {
+            let _ = st.scm.pending_mains.remove(pending_ids[j])
+            st.arena.free_block(alloc_vas[j])
+        }
         st.scm.dispatcher_running = false
         Advapi32AStateLease.put(move st)
         return .Handled(fail_bool(ERR_OUTOFMEMORY))
     }
     Advapi32AStateLease.put(move st)
     let threads: Vec<u64> = Vec.new()
+    let inline_vas: Vec<u64> = Vec.new()
     let fail_code: u32 = 0u32
     for i in 0u64..procs.len() {
-        let args: [u64; 2] = [1u64, alloc_vas[i]]
-        match try Advapi32AHost.spawn_guest_thread(procs[i], args) {
+        let targs: [u64; 1] = [pending_ids[i]]
+        match try Advapi32AHost.spawn_guest_thread(INTERNAL_SVC_MAIN_TRAMPOLINE_VA, targs) {
             .Ok(th) => threads.push(th)
             .Err(e) => {
+                let .Some(str_m) = Advapi32AStateLease.take() else { return .StateUnavailable }
+                let _ = str_m.scm.pending_mains.remove(pending_ids[i])
+                Advapi32AStateLease.put(move str_m)
+                inline_vas.push(alloc_vas[i])
                 if Advapi32AHost.call_guest(procs[i], 1u64, alloc_vas[i], 0u64, 0u64, 0u64, 0u64, 0u64).is_none() {
                     fail_code = host_err_code(e, ERR_NOT_SUPPORTED)
                     break
@@ -445,7 +834,12 @@ priv fn svc_start_ctrl_dispatcher_unlocked(
         let _ = Advapi32AHost.join_guest_thread(threads[i])
     }
     let .Some(st2) = Advapi32AStateLease.take() else { return .StateUnavailable }
-    for i in 0u64..alloc_vas.len() { st2.arena.free_block(alloc_vas[i]) }
+    for i in 0u64..inline_vas.len() { st2.arena.free_block(inline_vas[i]) }
+    for i in 0u64..pending_ids.len() {
+        if st2.scm.pending_mains.remove(pending_ids[i]) is .Some(rem) {
+            if rem.block_va != 0u64 { st2.arena.free_block(rem.block_va) }
+        }
+    }
     st2.scm.dispatcher_running = false
     Advapi32AStateLease.put(move st2)
     if fail_code != 0u32 { .Handled(fail_bool(fail_code)) } else { .Handled(1u64) }
@@ -593,6 +987,12 @@ pub fn try_dispatch_unlocked(
     va: u64,
     a: Win64Args,
 ) -> Advapi32AUnlockedResult needs { port_guest_mem.GuestMemSys, Advapi32AHost, Advapi32AStateLease } {
+    if va == INTERNAL_SVC_MAIN_TRAMPOLINE_VA {
+        return svc_internal_main_unlocked(a.rcx)
+    }
+    if va == INTERNAL_NOTIFY_APC_VA {
+        return svc_internal_notify_apc_unlocked(a.rcx)
+    }
     if va == REPLACEMENT_EVENT_REGISTER_VA {
         let .Some(st) = Advapi32AStateLease.take() else { return .StateUnavailable }
         if st.destroyed {
@@ -617,6 +1017,7 @@ pub fn try_dispatch_unlocked(
         return .Fallback
     }
     match id {
+        16u32 => svc_control_service_unlocked(a.rcx, low_u32(a.rdx), a.r8)
         17u32 | 18u32 | 46u32 | 47u32 | 111u32 | 112u32 | 166u32 | 167u32 | 177u32 | 178u32 => {
             let wide = id == 18u32 || id == 47u32 || id == 112u32 || id == 167u32 || id == 178u32
             let code: u32 = if id == 17u32 || id == 18u32 {
@@ -684,8 +1085,11 @@ pub fn try_dispatch_unlocked(
             Advapi32AStateLease.put(move st)
             etw_finish_notifs_unlocked(move prep)
         }
+        160u32 => svc_start_service_unlocked(a.rcx, low_u32(a.rdx), a.r8, false)
         161u32 => svc_start_ctrl_dispatcher_unlocked(a.rcx, false)
         162u32 => svc_start_ctrl_dispatcher_unlocked(a.rcx, true)
+        163u32 => svc_start_service_unlocked(a.rcx, low_u32(a.rdx), a.r8, true)
+        179u32 => svc_wait_service_state_unlocked(a.rcx, low_u32(a.rdx), low_u32(a.r8), a.r9)
         _ => .Fallback
     }
 }

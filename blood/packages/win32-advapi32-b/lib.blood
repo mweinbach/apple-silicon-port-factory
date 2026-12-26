@@ -374,6 +374,8 @@ pub struct KernelObjMeta {
     pub object_id: u64
     pub is_token: bool
     pub access: u32
+    pub token_type: u32 = 1u32
+    pub imp_level: u32 = 2u32
 }
 
 /// Optional host hooks connecting `win32_advapi32_b` to `port-runner` (guest
@@ -424,6 +426,9 @@ pub service Advapi32BHost default Advapi32BHost.Unavailable {
     fn reg_resolve_key(handle: u64, access: u32) -> str fails { HostWin32Error }
     /// Return `true` iff a canonical registry key exists.
     fn reg_key_exists(canonical_path: str) -> bool
+    /// Return a non-zero generational node identifier for `canonical_path`, or
+    /// `0` when the host does not track node generations.
+    fn reg_key_node_id(canonical_path: str) -> u64
     /// Read a registry value from a canonical key path (case-insensitive value name).
     fn reg_read_value(canonical_path: str, value_name: str) -> Option<RegValue> fails { HostWin32Error }
     /// List direct child subkey names under a canonical registry key path.
@@ -438,6 +443,10 @@ pub service Advapi32BHost default Advapi32BHost.Unavailable {
     fn service_exists_by_name(name: str) -> bool
     /// Resolve a kernel object handle (event/semaphore/mutex/token) to metadata.
     fn kernel_object_meta(handle: u64) -> Option<KernelObjMeta>
+    /// Allocate a raw `0x54...` backing token handle from the UGA table (`0` = fallback to `ADVAPI32B_TOKEN_TAG`).
+    fn alloc_backing_token(token_type: u32, imp_level: u32, access: u32) -> u64
+    /// Return `true` iff `handle` refers to the current guest process (incl. `(HANDLE)-1`).
+    fn is_current_process(handle: u64) -> bool
     /// Return `true` iff `va` is a valid guest-callable callback address.
     fn is_callable(va: u64) -> bool
     /// Invoke a 5-argument Win64 guest callback (`FN_PROGRESS`).
@@ -489,6 +498,7 @@ pub layer Advapi32BHost.Unavailable: Advapi32BHost {
         fail HostWin32Error { code: ERROR_NOT_SUPPORTED }
     }
     fn reg_key_exists(_canonical_path: str) -> bool { false }
+    fn reg_key_node_id(_canonical_path: str) -> u64 { 0u64 }
     fn reg_read_value(_canonical_path: str, _value_name: str) -> Option<RegValue> fails { HostWin32Error } {
         .None
     }
@@ -502,6 +512,8 @@ pub layer Advapi32BHost.Unavailable: Advapi32BHost {
     fn service_resolve_handle(_handle: u64) -> Option<ServiceMeta> { .None }
     fn service_exists_by_name(_name: str) -> bool { false }
     fn kernel_object_meta(_handle: u64) -> Option<KernelObjMeta> { .None }
+    fn alloc_backing_token(_token_type: u32, _imp_level: u32, _access: u32) -> u64 { 0u64 }
+    fn is_current_process(handle: u64) -> bool { handle == win32_abi_core.CURRENT_PROCESS_HANDLE }
     fn is_callable(_va: u64) -> bool { false }
     fn call_guest5(_fn_va: u64, _a0: u64, _a1: u64, _a2: u64, _a3: u64, _a4: u64) -> u64 fails { HostWin32Error } {
         fail HostWin32Error { code: ERROR_NOT_SUPPORTED }
@@ -832,6 +844,7 @@ pub struct Advapi32BState {
     // Object security metadata (process-local)
     pub file_security: Map<str, SecurityObj>
     pub reg_security: Map<str, SecurityObj>
+    pub reg_security_nodes: Map<str, u64>
     pub service_security: Map<str, SecurityObj>
     pub kernel_security: Map<u64, SecurityObj>
     // LSA sidmap
@@ -886,6 +899,7 @@ pub fn Advapi32BState.new() -> Advapi32BState {
         thread_tokens: Map.new()
         file_security: Map.new()
         reg_security: Map.new()
+        reg_security_nodes: Map.new()
         service_security: Map.new()
         kernel_security: Map.new()
         sidmap_domains: Map.new()
@@ -974,6 +988,7 @@ pub fn Advapi32BState.destroy(
     state.process_token_inited = false
     state.file_security = Map.new()
     state.reg_security = Map.new()
+    state.reg_security_nodes = Map.new()
     state.service_security = Map.new()
     state.kernel_security = Map.new()
     state.sidmap_domains = Map.new()
@@ -1009,9 +1024,12 @@ pub fn Advapi32BState.destroy(
     state.cred_buffers = Set.new()
 }
 
-/// Close a token handle allocated under `ADVAPI32B_TOKEN_TAG` (`0xA754_4F4B`).
+/// Close a token handle allocated under `ADVAPI32B_TOKEN_TAG` (`0xA754_4F4B`)
+/// or a mirrored UGA `0x54...` backing token handle.
 pub fn Advapi32BState.try_close_token(mut state: Advapi32BState, handle: u64) -> bool {
-    if (handle & HANDLE_PREFIX_MASK) != ADVAPI32B_TOKEN_TAG {
+    let is_tag = (handle & HANDLE_PREFIX_MASK) == ADVAPI32B_TOKEN_TAG
+    let is_uga = ((handle >> 56) & 0xFFu64) == 0x54u64
+    if !is_tag && !is_uga {
         return false
     }
     state.token_handles.remove(handle).is_some()

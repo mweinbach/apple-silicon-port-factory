@@ -321,7 +321,10 @@ priv fn replacement_id_from_va(base: u64, stride: u64, va: u64) -> Option<u32> {
 /// True iff `va` lies on a valid aligned slot in `[DISPATCH_BASE, DISPATCH_END)`
 /// or on one of the 7 ETW/EventLog replacement VAs.
 pub fn is_dispatch_va(va: u64) -> bool {
-    replacement_id_from_va(DISPATCH_BASE, DISPATCH_STRIDE, va).is_some()
+    is_internal_dispatch_va(va)
+        || replacement_id_from_va(DISPATCH_BASE, DISPATCH_STRIDE, va).is_some()
+        || reg_replacement_id_from_va(DISPATCH_BASE, DISPATCH_STRIDE, va).is_some()
+        || admin_failing_id_from_va(DISPATCH_BASE, DISPATCH_STRIDE, va).is_some()
         || export_id_from_va(DISPATCH_BASE, DISPATCH_STRIDE, va).is_some()
 }
 
@@ -378,7 +381,10 @@ pub fn register_etw_eventlog_replacements(
 /// the 46 `.Forward`s, and the 7 ETW/EventLog replacement `.FnPtr` exports.
 pub fn register_exports(mut reg: win32_abi_core.DllRegistry) -> u64 {
     let base_n = (try register_exports_at(mut reg, DISPATCH_BASE, DISPATCH_STRIDE)).ok() ?? 0u64
-    base_n + register_etw_eventlog_replacements(mut reg, DISPATCH_BASE, DISPATCH_STRIDE)
+    base_n
+        + register_etw_eventlog_replacements(mut reg, DISPATCH_BASE, DISPATCH_STRIDE)
+        + register_reg_replacements(mut reg, DISPATCH_BASE, DISPATCH_STRIDE)
+        + register_admin_failing_exports(mut reg, DISPATCH_BASE, DISPATCH_STRIDE)
 }
 
 priv fn dispatch_band_0(
@@ -740,6 +746,12 @@ pub fn dispatch_va_with_host(
     if state.destroyed { return .None }
     if replacement_id_from_va(base, stride, va) is .Some(rid) {
         return dispatch_replacement_with_host(mut state, rid, args)
+    }
+    if reg_replacement_id_from_va(base, stride, va) is .Some(rrid) {
+        return dispatch_reg_replacement_with_host(state, rrid, args)
+    }
+    if admin_failing_id_from_va(base, stride, va) is .Some(fid) {
+        return dispatch_admin_failing_with_host(state, fid, args)
     }
     let .Some(id) = export_id_from_va(base, stride, va) else { return .None }
     dispatch_by_id_with_host(mut state, id, args)

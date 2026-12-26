@@ -98,7 +98,7 @@ pub fn resolve_token_handle(
         make_process_token_handle(mut state, query)
     } else if handle == CURRENT_THREAD_TOKEN_HANDLE || handle == CURRENT_THREAD_EFFECTIVE_TOKEN_HANDLE {
         if current_thread_impersonation_token(state) is .Some(active) {
-            if active.anonymous { fail HostWin32Error { code: ERROR_CANT_OPEN_ANONYMOUS } }
+            if active.anonymous || active.imp_level == 0u32 { fail HostWin32Error { code: ERROR_CANT_OPEN_ANONYMOUS } }
             TokenHandle {
                 token_type: active.token_type
                 imp_level: active.imp_level
@@ -114,9 +114,28 @@ pub fn resolve_token_handle(
             make_process_token_handle(mut state, query)
         }
     } else if state.token_handles.lookup(handle) is .Some(found) {
+        if ((handle >> 56) & 0xFFu64) == 0x54u64 {
+            let live = match Advapi32BHost.kernel_object_meta(handle) {
+                .Some(km) => km.is_token
+                .None => false
+            }
+            if !live {
+                let _ = state.token_handles.remove(handle)
+                fail HostWin32Error { code: ERROR_INVALID_HANDLE }
+            }
+        }
         found
     } else if Advapi32BHost.kernel_object_meta(handle) is .Some(km) && km.is_token {
-        make_process_token_handle(mut state, km.access)
+        let base = make_process_token_handle(mut state, km.access)
+        TokenHandle {
+            token_type: km.token_type
+            imp_level: km.imp_level
+            access: km.access
+            token_id: base.token_id
+            auth_id: base.auth_id
+            data_id: base.data_id
+            anonymous: false
+        }
     } else {
         fail HostWin32Error { code: ERROR_INVALID_HANDLE }
     }
@@ -156,8 +175,13 @@ pub fn duplicate_token_object(
     }
 }
 
-pub fn insert_token_handle(mut state: Advapi32BState, tok: TokenHandle) -> u64 {
-    let h = alloc_tagged_handle(mut state, ADVAPI32B_TOKEN_TAG)
+pub fn insert_token_handle(mut state: Advapi32BState, tok: TokenHandle) -> u64 needs { Advapi32BHost } {
+    let backing = Advapi32BHost.alloc_backing_token(tok.token_type, tok.imp_level, tok.access)
+    let h = if backing != 0u64 && !state.token_handles.contains(backing) {
+        backing
+    } else {
+        alloc_tagged_handle(mut state, ADVAPI32B_TOKEN_TAG)
+    }
     state.token_handles.insert(h, tok)
     h
 }
@@ -221,7 +245,7 @@ pub fn insert_custom_token(
     imp_level: u32,
     access: u32,
     move data: TokenData,
-) -> u64 {
+) -> u64 needs { Advapi32BHost } {
     let did = alloc_obj_id(mut state)
     state.token_datas.insert(did, move data)
     let tok = TokenHandle {

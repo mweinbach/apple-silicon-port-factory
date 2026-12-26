@@ -659,22 +659,8 @@ priv fn wh_v3_os_version() -> u32 needs { port_guest_mem.GuestMemSys, port_wave_
 
 priv fn wh_v3_cm_local_machine(machine: u64) -> bool needs { port_guest_mem.GuestMemSys, port_wave_abi.WaveHostSys } {
     if machine == 0u64 { return true }
-    if !wh_probe(machine, 2u64, false) { return false }
-    let raw = wh_read_utf16z_raw(machine, 260u64)
-    let low = wh_ascii_lower(raw)
-    let stripped = if low.starts_with("\\\\") {
-        let rb = std.bytes.of_str(low)
-        std.text.from_utf8_lossy(rb.view_of()[2u64..rb.len()])
-    } else {
-        low.clone()
-    }
-    if stripped.is_empty() || stripped == "." || stripped == "localhost" || stripped == "127.0.0.1" {
-        return true
-    }
-    if wh_computer_name() is .Some(cn) && !cn.is_empty() {
-        return stripped == wh_ascii_lower(cn)
-    }
-    false
+    let a: [u64; 1] = [machine]
+    wh_call_ext_u32(WH_SLOT_SECHOST_EXT, "cfgmgr32.dll", "CM_Get_Version_Ex", a, 0u32) != 0u32
 }
 
 priv fn wh_v3_rpc_bind_local_scm() -> u64 needs { port_guest_mem.GuestMemSys, port_wave_abi.WaveHostSys } {
@@ -697,7 +683,19 @@ priv fn wh_v3_rpc_bind_local_scm() -> u64 needs { port_guest_mem.GuestMemSys, po
     let brc = wh_call_ext_u32(WH_SLOT_SECHOST_EXT, "rpcrt4.dll", "RpcBindingFromStringBindingW", ba, 1u32)
     let fa: [u64; 1] = [sc.0]
     let _ = wh_call_ext_safe(WH_SLOT_SECHOST_EXT, "rpcrt4.dll", "RpcStringFreeW", fa)
-    if brc == 0u32 { port_guest_mem.GuestMemSys.rd_u64(sc.0 + 8u64) } else { 0u64 }
+    if brc != 0u32 { return 0u64 }
+    let binding = port_guest_mem.GuestMemSys.rd_u64(sc.0 + 8u64)
+    if binding == 0u64 { return 0u64 }
+    // Retail sechost!0x18000df20 configures PKT_PRIVACY (6) + WINNT (10) +
+    // mutual-auth (1) dynamic (1) impersonation (3) QoS v1 on `ncalrpc:[ntsvcs]`.
+    let qos_va = sc.0 + 16u64
+    port_guest_mem.GuestMemSys.wr_u32(qos_va, 1u32)
+    port_guest_mem.GuestMemSys.wr_u32(qos_va + 4u64, 1u32)
+    port_guest_mem.GuestMemSys.wr_u32(qos_va + 8u64, 1u32)
+    port_guest_mem.GuestMemSys.wr_u32(qos_va + 12u64, 3u32)
+    let aa: [u64; 7] = [binding, 0u64, 6u64, 10u64, 0u64, 0u64, qos_va]
+    let _ = wh_call_ext_safe(WH_SLOT_SECHOST_EXT, "rpcrt4.dll", "RpcBindingSetAuthInfoExW", aa)
+    binding
 }
 
 // ---------------------------------------------------------------------------

@@ -13,32 +13,17 @@ priv fn wh_w25_token_open_thread(
     thread_handle: u64,
     access: u32,
 ) -> u64 needs { port_guest_mem.GuestMemSys, port_wave_abi.WaveHostSys } fails { win32_advapi32_a.HostError } {
-    let tid = wh_thread_tid(WH_SLOT_ADVAPI32_A, thread_handle)
-    if tid == 0u32 { fail .Win32 { code: WH_ERR_INVALID_HANDLE } }
-    let res: Result<u64, u32> = sh.with { tbl =>
-        match tbl.claim<Vec<win32_advapi32_b.Advapi32BState>>(SLOT_ADVAPI32_B, 0u64) {
-            .Claimed { lease, value } => {
-                let out: Result<u64, u32> = if !value.is_empty() {
-                    if value[0].thread_tokens.lookup(tid) is .Some(active) {
-                        if active.anonymous {
-                            .Err(1347u32) // ERROR_CANT_OPEN_ANONYMOUS
-                        } else if win32_advapi32_b.snapshot_token_data(value[0], active.data_id) is .Some(td) {
-                            let eff = if access == 0u32 { active.access } else { win32_advapi32_b.token_access_mask(access) }
-                            let dup = win32_advapi32_b.duplicate_token_object(mut value[0], active, active.token_type, active.imp_level, eff, move td)
-                            .Ok(win32_advapi32_b.insert_token_handle(mut value[0], dup))
-                        } else {
-                            .Err(1008u32)
-                        }
-                    } else {
-                        .Err(1008u32) // ERROR_NO_TOKEN
-                    }
-                } else {
-                    .Err(1008u32)
+    let res: Result<u64, u32> = provide { WaveAdvapi32BHost(sh.share()) } {
+        sh.with { tbl =>
+            match tbl.claim<Vec<win32_advapi32_b.Advapi32BState>>(SLOT_ADVAPI32_B, 0u64) {
+                .Claimed { lease, value } => {
+                    if value.is_empty() { value.push(win32_advapi32_b.Advapi32BState.new()) }
+                    let out = win32_advapi32_b.open_thread_token_raw(mut value[0], thread_handle, access)
+                    tbl.release<Vec<win32_advapi32_b.Advapi32BState>>(SLOT_ADVAPI32_B, move lease, move value)
+                    out
                 }
-                tbl.release<Vec<win32_advapi32_b.Advapi32BState>>(SLOT_ADVAPI32_B, move lease, move value)
-                out
+                .Reentrant | .Contended | .Invalid => .Err(1008u32)
             }
-            .Reentrant | .Contended | .Invalid => .Err(1008u32)
         }
     }
     match res {
@@ -54,38 +39,17 @@ priv fn wh_w25_token_duplicate_ex(
     imp_level: u32,
     token_type: u32,
 ) -> Option<Result<u64, u32>> needs { port_guest_mem.GuestMemSys, port_wave_abi.WaveHostSys } {
-    let tid = wh_pid_tid().1
-    sh.with { tbl =>
-        match tbl.claim<Vec<win32_advapi32_b.Advapi32BState>>(SLOT_ADVAPI32_B, 0u64) {
-            .Claimed { lease, value } => {
-                let out: Option<Result<u64, u32>> = if !value.is_empty() {
-                    let src_opt: Option<win32_advapi32_b.TokenHandle> = if existing == 0xFFFF_FFFF_FFFF_FFFBu64
-                        || existing == 0xFFFF_FFFF_FFFF_FFFAu64
-                    {
-                        value[0].thread_tokens.lookup(tid)
-                    } else {
-                        value[0].token_handles.lookup(existing)
-                    }
-                    if src_opt is .Some(src) {
-                        if src.anonymous {
-                            .Some(.Err(1347u32))
-                        } else if win32_advapi32_b.snapshot_token_data(value[0], src.data_id) is .Some(td) {
-                            let eff = if access == 0u32 { src.access } else { win32_advapi32_b.token_access_mask(access) }
-                            let dup = win32_advapi32_b.duplicate_token_object(mut value[0], src, token_type, imp_level, eff, move td)
-                            .Some(.Ok(win32_advapi32_b.insert_token_handle(mut value[0], dup)))
-                        } else {
-                            .None
-                        }
-                    } else {
-                        .None
-                    }
-                } else {
-                    .None
+    provide { WaveAdvapi32BHost(sh.share()) } {
+        sh.with { tbl =>
+            match tbl.claim<Vec<win32_advapi32_b.Advapi32BState>>(SLOT_ADVAPI32_B, 0u64) {
+                .Claimed { lease, value } => {
+                    if value.is_empty() { value.push(win32_advapi32_b.Advapi32BState.new()) }
+                    let out = win32_advapi32_b.duplicate_token_ex_raw(mut value[0], existing, access, imp_level, token_type)
+                    tbl.release<Vec<win32_advapi32_b.Advapi32BState>>(SLOT_ADVAPI32_B, move lease, move value)
+                    .Some(out)
                 }
-                tbl.release<Vec<win32_advapi32_b.Advapi32BState>>(SLOT_ADVAPI32_B, move lease, move value)
-                out
+                .Reentrant | .Contended | .Invalid => .None
             }
-            .Reentrant | .Contended | .Invalid => .None
         }
     }
 }
@@ -94,62 +58,19 @@ priv fn wh_w25_token_impersonate_logged_on(
     sh: std.sync.Shared<port_wave_abi.ShardPkgTable>,
     token: u64,
 ) -> u32 needs { port_guest_mem.GuestMemSys, port_wave_abi.WaveHostSys } {
-    if token == 0u64 { return WH_ERR_INVALID_HANDLE }
-    let tid = wh_pid_tid().1
-    let sib_hit = sh.with { tbl =>
-        match tbl.claim<Vec<win32_advapi32_b.Advapi32BState>>(SLOT_ADVAPI32_B, 0u64) {
-            .Claimed { lease, value } => {
-                let ok = if !value.is_empty() {
-                    if value[0].token_handles.lookup(token) is .Some(th) {
-                        let lvl = if th.token_type == 1u32 { 2u32 } else { th.imp_level }
-                        let imp = win32_advapi32_b.TokenHandle {
-                            token_type: 2u32
-                            imp_level: lvl
-                            access: th.access
-                            token_id: th.token_id
-                            auth_id: th.auth_id
-                            data_id: th.data_id
-                            anonymous: th.anonymous
-                        }
-                        value[0].thread_tokens.insert(tid, imp)
-                        true
-                    } else {
-                        false
-                    }
-                } else {
-                    false
+    provide { WaveAdvapi32BHost(sh.share()) } {
+        sh.with { tbl =>
+            match tbl.claim<Vec<win32_advapi32_b.Advapi32BState>>(SLOT_ADVAPI32_B, 0u64) {
+                .Claimed { lease, value } => {
+                    if value.is_empty() { value.push(win32_advapi32_b.Advapi32BState.new()) }
+                    let rc = win32_advapi32_b.impersonate_logged_on_raw(mut value[0u64], token)
+                    tbl.release<Vec<win32_advapi32_b.Advapi32BState>>(SLOT_ADVAPI32_B, move lease, move value)
+                    rc
                 }
-                tbl.release<Vec<win32_advapi32_b.Advapi32BState>>(SLOT_ADVAPI32_B, move lease, move value)
-                ok
+                .Reentrant | .Contended | .Invalid => WH_ERR_INVALID_HANDLE
             }
-            .Reentrant | .Contended | .Invalid => false
         }
     }
-    if sib_hit { return 0u32 }
-    // Validate external `win32-user-gdi-advapi` token handle (avoiding advapi32 self-cycle).
-    let (rc, rep) = wh_call_op(port_wave_abi.WAVE_OP_SEC_TOKEN_INFO, 2u64, 0u16, token, 0u64, 0u64, 0u64)
-    if rc != port_wave_abi.WAVE_HOST_OK || rep.r0 == 0u64 { return WH_ERR_INVALID_HANDLE }
-    let _ = sh.with { tbl =>
-        match tbl.claim<Vec<win32_advapi32_b.Advapi32BState>>(SLOT_ADVAPI32_B, 0u64) {
-            .Claimed { lease, value } => {
-                if value.is_empty() { value.push(win32_advapi32_b.Advapi32BState.new()) }
-                let base = win32_advapi32_b.make_process_token_handle(mut value[0], 0x000F_01FFu32)
-                let imp = win32_advapi32_b.TokenHandle {
-                    token_type: 2u32
-                    imp_level: 2u32
-                    access: base.access
-                    token_id: base.token_id
-                    auth_id: base.auth_id
-                    data_id: base.data_id
-                    anonymous: false
-                }
-                value[0].thread_tokens.insert(tid, imp)
-                tbl.release<Vec<win32_advapi32_b.Advapi32BState>>(SLOT_ADVAPI32_B, move lease, move value)
-            }
-            .Reentrant | .Contended | .Invalid => {}
-        }
-    }
-    0u32
 }
 
 priv fn wh_w25_token_revert_to_self(
@@ -174,39 +95,53 @@ priv fn wh_w25_token_restricted_sids(
     sh: std.sync.Shared<port_wave_abi.ShardPkgTable>,
     token: u64,
 ) -> Vec<Vec<u8>> needs { port_guest_mem.GuestMemSys, port_wave_abi.WaveHostSys } fails { win32_advapi32_a.HostError } {
+    let is_pseudo_top = token == 0xFFFF_FFFF_FFFF_FFFBu64 || token == 0xFFFF_FFFF_FFFF_FFFAu64
+    if !is_pseudo_top && ((token >> 56) & 0xFFu64) == 0x54u64 && wh_w25_inspect_uga_token(token).is_none() {
+        fail .Win32 { code: 6u32 } // closed via CloseHandle/NtClose
+    }
     let tid = wh_pid_tid().1
-    let sib: Option<Vec<Vec<u8>>> = sh.with { tbl =>
+    let sib: Result<Option<Vec<Vec<u8>>>, u32> = sh.with { tbl =>
         match tbl.claim<Vec<win32_advapi32_b.Advapi32BState>>(SLOT_ADVAPI32_B, 0u64) {
             .Claimed { lease, value } => {
-                let out: Option<Vec<Vec<u8>>> = if !value.is_empty() {
-                    let th_opt: Option<win32_advapi32_b.TokenHandle> = if token == 0xFFFF_FFFF_FFFF_FFFBu64
+                let out: Result<Option<Vec<Vec<u8>>>, u32> = if !value.is_empty() {
+                    let is_pseudo = token == 0xFFFF_FFFF_FFFF_FFFBu64
                         || token == 0xFFFF_FFFF_FFFF_FFFAu64
-                    {
+                    let th_opt: Option<win32_advapi32_b.TokenHandle> = if is_pseudo {
                         value[0].thread_tokens.lookup(tid)
                     } else {
                         value[0].token_handles.lookup(token)
                     }
                     if th_opt is .Some(th) {
-                        let sids: Vec<Vec<u8>> = []
-                        if value[0].token_datas.get_view(th.data_id) is .Some(td) {
-                            for i in 0u64..td.restricted.len() {
-                                sids.push(wh_copy_slice(td.restricted[i].sid.view_of(), 0u64, td.restricted[i].sid.len()))
+                        if th.anonymous || th.imp_level == 0u32 {
+                            .Err(1347u32)
+                        } else if !is_pseudo && (th.access & 0x0008u32) == 0u32 {
+                            .Err(5u32) // TOKEN_QUERY required on explicit handles
+                        } else {
+                            let sids: Vec<Vec<u8>> = []
+                            if value[0].token_datas.get_view(th.data_id) is .Some(td) {
+                                for i in 0u64..td.restricted.len() {
+                                    sids.push(wh_copy_slice(td.restricted[i].sid.view_of(), 0u64, td.restricted[i].sid.len()))
+                                }
                             }
+                            .Ok(.Some(move sids))
                         }
-                        .Some(move sids)
                     } else {
-                        .None
+                        .Ok(.None)
                     }
                 } else {
-                    .None
+                    .Ok(.None)
                 }
                 tbl.release<Vec<win32_advapi32_b.Advapi32BState>>(SLOT_ADVAPI32_B, move lease, move value)
                 move out
             }
-            .Reentrant | .Contended | .Invalid => .None
+            .Reentrant | .Contended | .Invalid => .Ok(.None)
         }
     }
-    if sib is .Some(v) { return move v }
+    match move sib {
+        .Ok(.Some(v)) => return move v
+        .Err(code) => fail .Win32 { code }
+        .Ok(.None) => {}
+    }
     let (rc, rep) = wh_call_op(port_wave_abi.WAVE_OP_SEC_TOKEN_INFO, 10u64, 0u16, token, 0u64, 0u64, 0u64)
     if rc != port_wave_abi.WAVE_HOST_OK { fail .Unavailable }
     if rep.r0 != 0u64 {
@@ -239,18 +174,40 @@ priv fn wh_w25_should_forward_low_resources(
     service_name: str,
 ) -> bool needs { port_guest_mem.GuestMemSys, port_wave_abi.WaveHostSys } {
     provide { WaveSechostCfgmgrHost(sh.share()) } {
-        sh.with { tbl =>
+        let begin: win32_sechost_cfgmgr_ext.SvchostNotifyBegin = sh.with { tbl =>
             match tbl.claim<Vec<win32_sechost_cfgmgr_ext.SechostCfgmgrState>>(SLOT_SECHOST_CFGMGR_EXT, 0u64) {
                 .Claimed { lease, value } => {
-                    let fwd = if value.is_empty() {
-                        true
+                    let b = if value.is_empty() {
+                        win32_sechost_cfgmgr_ext.SvchostNotifyBegin.Done(true)
                     } else {
-                        win32_sechost_cfgmgr_ext.should_forward_low_resources(mut value[0], service_name)
+                        win32_sechost_cfgmgr_ext.svchost_notify_begin(mut value[0], service_name)
                     }
                     tbl.release<Vec<win32_sechost_cfgmgr_ext.SechostCfgmgrState>>(SLOT_SECHOST_CFGMGR_EXT, move lease, move value)
-                    fwd
+                    b
                 }
-                .Reentrant | .Contended | .Invalid => false
+                .Reentrant | .Contended | .Invalid => win32_sechost_cfgmgr_ext.SvchostNotifyBegin.Done(false)
+            }
+        }
+        match begin {
+            .Done(v) => v
+            .Invoke(call) => {
+                let args: [u64; 8] = [0x60u64, call.scratch, call.notif_va, 0u64, 0u64, 0u64, 0u64, 0u64]
+                let (rc, r0) = wh_call_guest(call.callback, args)
+                let rc_opt: Option<u64> = if rc == port_wave_abi.WAVE_HOST_OK { .Some(r0) } else { .None }
+                sh.with { tbl =>
+                    match tbl.claim<Vec<win32_sechost_cfgmgr_ext.SechostCfgmgrState>>(SLOT_SECHOST_CFGMGR_EXT, 0u64) {
+                        .Claimed { lease, value } => {
+                            let fwd = if value.is_empty() {
+                                false
+                            } else {
+                                win32_sechost_cfgmgr_ext.svchost_notify_finish(mut value[0], call, rc_opt)
+                            }
+                            tbl.release<Vec<win32_sechost_cfgmgr_ext.SechostCfgmgrState>>(SLOT_SECHOST_CFGMGR_EXT, move lease, move value)
+                            fwd
+                        }
+                        .Reentrant | .Contended | .Invalid => false
+                    }
+                }
             }
         }
     }
@@ -319,6 +276,7 @@ priv fn wh_w25_workgroup_name() -> Option<str> needs { port_guest_mem.GuestMemSy
 }
 
 priv fn wh_w25_reg_notify_security_change(canonical_path: str) needs { port_guest_mem.GuestMemSys, port_wave_abi.WaveHostSys } {
+    wh_w25_reg_watch_signal_path(canonical_path, 8u32)
     let pb = std.bytes.of_str(canonical_path)
     let _ = wh_call_bufs_auto(port_wave_abi.WAVE_OP_REG_QUERY_INFO_FLUSH, 11u64, 0u16, 0u64, 0u64, 0u64, pb.view_of(), 0u64)
 }

@@ -277,6 +277,34 @@ priv fn run_sec_target(
     }
 }
 
+priv fn load_reg_security(
+    mut state: Advapi32BState,
+    low: str,
+) -> (SecurityObj, u64) needs { Advapi32BHost } {
+    let nid = Advapi32BHost.reg_key_node_id(low)
+    let stale = nid != 0u64 && (state.reg_security_nodes.lookup(low) ?? 0u64) != nid
+    if !stale && state.reg_security.get_view(low) is .Some(v) {
+        return (clone_security_obj(v), nid)
+    }
+    if stale {
+        let _ = state.reg_security.remove(low)
+        let _ = state.reg_security_nodes.remove(low)
+    }
+    (default_security_obj(), nid)
+}
+
+priv fn store_reg_security(
+    mut state: Advapi32BState,
+    low: str,
+    move sec: SecurityObj,
+    nid: u64,
+) {
+    state.reg_security.insert(low.clone(), move sec)
+    if nid != 0u64 {
+        state.reg_security_nodes.insert(low.clone(), nid)
+    }
+}
+
 priv fn run_sec_reg_path(
     mut state: Advapi32BState,
     move kpath: str,
@@ -285,10 +313,10 @@ priv fn run_sec_reg_path(
 ) -> SecurityObj needs { Advapi32BHost } fails { HostWin32Error } {
     let low = ascii_to_lower(kpath)
     if !Advapi32BHost.reg_key_exists(low) { fail HostWin32Error { code: ERROR_FILE_NOT_FOUND } }
-    let cur = if state.reg_security.get_view(low) is .Some(v) { clone_security_obj(v) } else { default_security_obj() }
+    let (cur, nid) = load_reg_security(mut state, low)
     if update is .Some(ch) {
         security_obj_merge(mut cur, info, ch)
-        state.reg_security.insert(low.clone(), clone_security_obj(cur))
+        store_reg_security(mut state, low.clone(), clone_security_obj(cur), nid)
         Advapi32BHost.reg_notify_security_change(low)
     }
     cur
@@ -1048,14 +1076,15 @@ pub fn tree_set_named_security_info_w(
     for i in 0..nodes.len() {
         let st: u32 = ERROR_SUCCESS
         let nk = nodes[i].key.clone()
+        let reg_nid: u64 = 0u64
         let cur: SecurityObj = if kind == SE_REGISTRY_KEY {
             if !Advapi32BHost.reg_key_exists(nk) {
                 st = ERROR_FILE_NOT_FOUND
                 default_security_obj()
-            } else if state.reg_security.get_view(nk) is .Some(v) {
-                clone_security_obj(v)
             } else {
-                default_security_obj()
+                let (loaded, nid) = load_reg_security(mut state, nk)
+                reg_nid = nid
+                move loaded
             }
         } else {
             if state.file_security.len() >= 4096u64 && !state.file_security.contains(nk) {
@@ -1086,7 +1115,7 @@ pub fn tree_set_named_security_info_w(
                 blocked[i] = is_blk
                 applied[i] = .Some(clone_security_obj(cur))
                 if kind == SE_REGISTRY_KEY {
-                    state.reg_security.insert(nk.clone(), move cur)
+                    store_reg_security(mut state, nk.clone(), move cur, reg_nid)
                     Advapi32BHost.reg_notify_security_change(nk)
                 } else {
                     state.file_security.insert(nk, move cur)

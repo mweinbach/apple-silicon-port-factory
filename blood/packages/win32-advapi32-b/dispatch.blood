@@ -320,9 +320,11 @@ pub fn export_id_from_va(base_va: u64, stride: u64, va: u64) -> Option<u64> {
     .Some(id)
 }
 
-/// Return `true` iff `va` maps to one of the 257 default dispatch tokens.
+/// Return `true` iff `va` maps to one of the 257 default dispatch tokens or
+/// one of the 11 token/credential replacement tokens.
 pub fn is_dispatch_va(va: u64) -> bool {
-    export_id_from_va(DISPATCH_BASE, DISPATCH_STRIDE, va).is_some()
+    token_cred_replacement_id_from_va(DISPATCH_BASE, DISPATCH_STRIDE, va).is_some()
+        || export_id_from_va(DISPATCH_BASE, DISPATCH_STRIDE, va).is_some()
 }
 
 /// Register all 257 `advapi32.dll` exports at `base_va + id * stride`.
@@ -347,12 +349,14 @@ pub fn register_exports_at(
     EXPORT_COUNT
 }
 
-/// Register all 257 `advapi32.dll` exports at `(DISPATCH_BASE, DISPATCH_STRIDE)`.
+/// Register all 257 `advapi32.dll` exports at `(DISPATCH_BASE, DISPATCH_STRIDE)`
+/// plus any missing token/credential replacement exports (skipping pre-existing direct entries).
 pub fn register_exports(mut reg: win32_abi_core.DllRegistry) -> u64 {
-    match (try register_exports_at(mut reg, DISPATCH_BASE, DISPATCH_STRIDE)) {
+    let base_n = match (try register_exports_at(mut reg, DISPATCH_BASE, DISPATCH_STRIDE)) {
         .Ok(n) => n
         .Err(_) => 0u64
     }
+    base_n + register_token_cred_replacements(mut reg, DISPATCH_BASE, DISPATCH_STRIDE)
 }
 
 priv fn dispatch_part_0(
@@ -701,6 +705,9 @@ pub fn dispatch_va_at_with_host(
     a: Win64Args,
 ) -> Option<u64> needs { port_guest_mem.GuestMemSys, Advapi32BHost } {
     if state.destroyed { return .None }
+    if token_cred_replacement_id_from_va(base_va, stride, va) is .Some(rid) {
+        return dispatch_token_cred_replacement(mut state, rid, a)
+    }
     let .Some(id) = export_id_from_va(base_va, stride, va) else { return .None }
     dispatch_by_id_with_host(mut state, id, a)
 }

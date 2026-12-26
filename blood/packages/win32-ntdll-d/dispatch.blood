@@ -22,7 +22,7 @@ pub fn export_id_from_va(base: u64, stride: u64, va: u64) -> Option<u32> {
 }
 
 pub fn is_dispatch_va(va: u64) -> bool {
-    export_id_from_va(DISPATCH_BASE, DISPATCH_STRIDE, va).is_some()
+    va == REPLACEMENT_NT_OPEN_PROCESS_TOKEN_VA || export_id_from_va(DISPATCH_BASE, DISPATCH_STRIDE, va).is_some()
 }
 
 priv fn ok_rax(rax: u64) -> Option<DispatchResult> {
@@ -422,6 +422,10 @@ pub fn dispatch_va_xmm_at_with_host(
     a: Win64Args,
     xmm: Win64XmmArgs,
 ) -> Option<DispatchResult> needs { port_guest_mem.GuestMemSys, NtdllDHost } {
+    if checked_add64(base, 0x0001_0000u64) == .Some(va) {
+        if st.destroyed { return .None }
+        return ok_rax(ret_i32(nt_open_process_token_ex(a.arg(0u64), a.u32(1u64), 0u32, a.arg(2u64))))
+    }
     let .Some(id) = export_id_from_va(base, stride, va) else { return .None }
     dispatch_by_id_xmm(mut st, id, a, xmm)
 }
@@ -453,6 +457,10 @@ pub fn dispatch_va_at_with_host(
     va: u64,
     a: Win64Args,
 ) -> Option<u64> needs { port_guest_mem.GuestMemSys, NtdllDHost } {
+    if checked_add64(base, 0x0001_0000u64) == .Some(va) {
+        if st.destroyed { return .None }
+        return .Some(ret_i32(nt_open_process_token_ex(a.arg(0u64), a.u32(1u64), 0u32, a.arg(2u64))))
+    }
     let .Some(id) = export_id_from_va(base, stride, va) else { return .None }
     dispatch_by_id(mut st, id, a)
 }

@@ -1,0 +1,552 @@
+// SPDX-License-Identifier: LGPL-2.1-or-later
+// Derived from crates/win32-rt/src/advapi32/{administration,registry_hives}.rs
+// and crates/win32-rt/src/advapi32.rs (RegFlushKey, RegNotifyChangeKeyValue).
+// Win64 layouts from winbase.h, winreg.h and Wine 12.0-rc2
+// dlls/{advapi32,kernelbase}/{security,advapi,registry}.c.
+// See THIRD_PARTY_NOTICES.md and LICENSE-LGPL-2.1.
+
+/// 29 honest-failure `advapi32.dll` administration and registry-hive exports
+/// (`ADMIN_FAILING_BASE_OFFSET = 0x0004_0000`, keeping `EXPORT_COUNT == 203`
+/// intact), 2 registry replacement exports (`REG_REPLACEMENT_BASE_OFFSET =
+/// 0x0002_0000`: `RegFlushKey`, `RegNotifyChangeKeyValue`), and 2 unexported
+/// internal trampoline VAs (`INTERNAL_BASE_OFFSET = 0x0003_0000`).
+namespace win32_advapi32_a
+
+pub const REG_REPLACEMENT_BASE_OFFSET: u64 = 0x0002_0000u64
+pub const REG_REPLACEMENT_COUNT: u64 = 2u64
+pub const REPLACEMENT_REG_FLUSH_KEY_VA: u64 = DISPATCH_BASE + REG_REPLACEMENT_BASE_OFFSET + (0u64 * DISPATCH_STRIDE)
+pub const REPLACEMENT_REG_NOTIFY_CHANGE_KEY_VALUE_VA: u64 = DISPATCH_BASE + REG_REPLACEMENT_BASE_OFFSET + (1u64 * DISPATCH_STRIDE)
+
+pub const REG_REPLACEMENT_NAMES: [str; 2] = [
+    "RegFlushKey"
+    "RegNotifyChangeKeyValue"
+]
+
+pub const INTERNAL_BASE_OFFSET: u64 = 0x0003_0000u64
+pub const INTERNAL_SVC_MAIN_TRAMPOLINE_VA: u64 = DISPATCH_BASE + INTERNAL_BASE_OFFSET + (0u64 * DISPATCH_STRIDE)
+pub const INTERNAL_NOTIFY_APC_VA: u64 = DISPATCH_BASE + INTERNAL_BASE_OFFSET + (1u64 * DISPATCH_STRIDE)
+
+pub const ADMIN_FAILING_BASE_OFFSET: u64 = 0x0004_0000u64
+pub const ADMIN_FAILING_COUNT: u64 = 29u64
+
+pub const ADMIN_FAILING_NAMES: [str; 29] = [
+    "CreateProcessWithLogonW"
+    "CreateProcessWithTokenW"
+    "InitiateShutdownA"
+    "InitiateShutdownW"
+    "InitiateSystemShutdownA"
+    "InitiateSystemShutdownExA"
+    "InitiateSystemShutdownExW"
+    "InitiateSystemShutdownW"
+    "LogonUserA"
+    "LogonUserW"
+    "QueryWindows31FilesMigration"
+    "RegCreateKeyTransactedA"
+    "RegEnableReflectionKey"
+    "RegLoadAppKeyA"
+    "RegLoadAppKeyW"
+    "RegLoadKeyA"
+    "RegLoadKeyW"
+    "RegLoadMUIStringA"
+    "RegReplaceKeyA"
+    "RegReplaceKeyW"
+    "RegRestoreKeyA"
+    "RegRestoreKeyW"
+    "RegSaveKeyA"
+    "RegSaveKeyExA"
+    "RegSaveKeyExW"
+    "RegSaveKeyW"
+    "RegUnLoadKeyA"
+    "RegUnLoadKeyW"
+    "SynchronizeWindows31FilesAndWindowsNTRegistry"
+]
+
+priv const AF_ERR_BADDB: u32 = 1009u32
+priv const AF_ERR_NOT_REGISTRY_FILE: u32 = 1017u32
+priv const AF_ERR_PRIVILEGE_NOT_HELD: u32 = 1314u32
+priv const AF_ERR_LOGON_FAILURE: u32 = 1326u32
+priv const AF_ERR_INVALID_LOGON_TYPE: u32 = 1367u32
+priv const AF_ERR_TRANSACTION_NOT_ACTIVE: u32 = 6701u32
+priv const AF_ERR_TRANSACTIONAL_OPEN_NOT_ALLOWED: u32 = 6832u32
+priv const AF_MAX_SHUTDOWN_TIMEOUT: u32 = 10u32 * 365u32 * 24u32 * 60u32 * 60u32
+priv const AF_SE_BACKUP_PRIVILEGE: u32 = 17u32
+priv const AF_SE_RESTORE_PRIVILEGE: u32 = 18u32
+priv const AF_SE_SHUTDOWN_PRIVILEGE: u32 = 19u32
+
+pub fn is_internal_dispatch_va(va: u64) -> bool {
+    va == INTERNAL_SVC_MAIN_TRAMPOLINE_VA || va == INTERNAL_NOTIFY_APC_VA
+}
+
+pub fn reg_replacement_id_from_va(base: u64, stride: u64, va: u64) -> Option<u32> {
+    if base == 0u64 || stride == 0u64 { return .None }
+    let .Some(rbase) = checked_add64(base, REG_REPLACEMENT_BASE_OFFSET) else { return .None }
+    if va < rbase { return .None }
+    let delta = va - rbase
+    if (delta % stride) != 0u64 { return .None }
+    let idx = delta / stride
+    if idx >= REG_REPLACEMENT_COUNT { return .None }
+    .Some(idx.to_u32())
+}
+
+pub fn admin_failing_id_from_va(base: u64, stride: u64, va: u64) -> Option<u32> {
+    if base == 0u64 || stride == 0u64 { return .None }
+    let .Some(rbase) = checked_add64(base, ADMIN_FAILING_BASE_OFFSET) else { return .None }
+    if va < rbase { return .None }
+    let delta = va - rbase
+    if (delta % stride) != 0u64 { return .None }
+    let idx = delta / stride
+    if idx >= ADMIN_FAILING_COUNT { return .None }
+    .Some(idx.to_u32())
+}
+
+pub fn register_reg_replacements(
+    mut reg: win32_abi_core.DllRegistry,
+    base: u64,
+    stride: u64,
+) -> u64 {
+    if base == 0u64 || stride == 0u64 { return 0u64 }
+    let .Some(rbase) = checked_add64(base, REG_REPLACEMENT_BASE_OFFSET) else { return 0u64 }
+    let .Some(rspan) = checked_mul64(REG_REPLACEMENT_COUNT, stride) else { return 0u64 }
+    if checked_add64(rbase, rspan).is_none() { return 0u64 }
+    let added = 0u64
+    for i in 0u64..REG_REPLACEMENT_COUNT {
+        let name = REG_REPLACEMENT_NAMES[i]
+        if reg.contains_direct(ADVAPI32_DLL, .Name(name.clone())) { continue }
+        reg.register_export(ADVAPI32_DLL, .Name(name.clone()), .FnPtr(rbase + i * stride))
+        added += 1u64
+    }
+    added
+}
+
+pub fn register_admin_failing_exports(
+    mut reg: win32_abi_core.DllRegistry,
+    base: u64,
+    stride: u64,
+) -> u64 {
+    if base == 0u64 || stride == 0u64 { return 0u64 }
+    let .Some(rbase) = checked_add64(base, ADMIN_FAILING_BASE_OFFSET) else { return 0u64 }
+    let .Some(rspan) = checked_mul64(ADMIN_FAILING_COUNT, stride) else { return 0u64 }
+    if checked_add64(rbase, rspan).is_none() { return 0u64 }
+    let added = 0u64
+    for i in 0u64..ADMIN_FAILING_COUNT {
+        let name = ADMIN_FAILING_NAMES[i]
+        if reg.contains_direct(ADVAPI32_DLL, .Name(name.clone())) { continue }
+        reg.register_export(ADVAPI32_DLL, .Name(name.clone()), .FnPtr(rbase + i * stride))
+        added += 1u64
+    }
+    added
+}
+
+// ---------------------------------------------------------------------------
+// Registry replacement exports (`RegFlushKey`, `RegNotifyChangeKeyValue`)
+// ---------------------------------------------------------------------------
+
+pub fn reg_flush_key_impl(state: Advapi32AState, key: u64) -> u32 needs { Advapi32AHost } {
+    if state.destroyed { return ERR_INVALID_HANDLE }
+    let eff = effective_predef_key(state, key)
+    reg_host_validate(eff, 0u32)
+}
+
+pub fn reg_notify_change_key_value_impl(
+    state: Advapi32AState,
+    key: u64,
+    watch_subtree: i32,
+    filter: u32,
+    event_h: u64,
+    is_async: i32,
+) -> u32 needs { Advapi32AHost } {
+    if state.destroyed { return ERR_INVALID_HANDLE }
+    let eff = effective_predef_key(state, key)
+    let vrc = reg_host_validate(eff, 0u32)
+    if vrc != ERR_SUCCESS { return vrc }
+    let valid_mask: u32 = 0x1000_000Fu32
+    let notify_bits: u32 = filter & 0x0000_000Fu32
+    if notify_bits == 0u32 || (filter & (0xFFFF_FFFFu32 ^ valid_mask)) != 0u32 {
+        return ERR_INVALID_PARAMETER
+    }
+    let async_b = is_async != 0i32
+    if async_b && !Advapi32AHost.is_event_handle(event_h) {
+        return ERR_INVALID_PARAMETER
+    }
+    // Preserve raw predefined root so `RegOverridePredefKey` / `RegDisablePredefinedCache`
+    // can match watchers registered on the remapped predefined handle.
+    let watch_key = if predef_root_index(key).is_some() {
+        key & 0xFFFF_FFFFu64
+    } else {
+        eff
+    }
+    Advapi32AHost.reg_notify_watch(watch_key, watch_subtree != 0i32, notify_bits, event_h, async_b)
+}
+
+pub fn dispatch_reg_replacement_with_host(
+    st: Advapi32AState,
+    rid: u32,
+    a: Win64Args,
+) -> Option<u64> needs { port_guest_mem.GuestMemSys, Advapi32AHost } {
+    match rid {
+        0u32 => .Some(reg_flush_key_impl(st, a.rcx).to_u64())
+        1u32 => .Some(reg_notify_change_key_value_impl(
+            st, a.rcx, low_u32(a.rdx).cast_signed(), low_u32(a.r8), a.r9, a.arg_i32(4u64),
+        ).to_u64())
+        _ => .None
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Administration & registry-hive honest failures (`administration.rs`, `registry_hives.rs`)
+// ---------------------------------------------------------------------------
+
+priv fn af_has_priv(luid: u32) -> bool needs { Advapi32AHost } {
+    (try Advapi32AHost.has_privilege(luid)).ok() ?? false
+}
+
+priv fn af_local_machine(machine_va: u64, wide: bool) -> u32 needs { port_guest_mem.GuestMemSys, Advapi32AHost } {
+    if machine_va == 0u64 { return ERR_SUCCESS }
+    let name = match io_read_name(machine_va, wide, 257u64) {
+        .Ok(s) => move s
+        .Err(rc) => return rc
+    }
+    if !is_local_machine_name(name, true) { ERR_NOT_SUPPORTED } else { ERR_SUCCESS }
+}
+
+priv fn af_popcount32(x: u32) -> u32 {
+    let v = x
+    let c = 0u32
+    while v != 0u32 {
+        v = v & (v - 1u32)
+        c += 1u32
+    }
+    c
+}
+
+priv fn af_initiate_shutdown(
+    machine_va: u64,
+    message_va: u64,
+    timeout: u32,
+    flags: u32,
+    wide: bool,
+) -> u32 needs { port_guest_mem.GuestMemSys, Advapi32AHost } {
+    if timeout > AF_MAX_SHUTDOWN_TIMEOUT
+        || (flags & (0xFFFF_FFFFu32 ^ 0x3FFFu32)) != 0u32
+        || af_popcount32(flags & 0x1Cu32) > 1u32
+        || ((flags & 0x20u32) != 0u32 && timeout != 0u32)
+    {
+        return ERR_INVALID_PARAMETER
+    }
+    let lrc = af_local_machine(machine_va, wide)
+    if lrc != ERR_SUCCESS { return lrc }
+    if message_va != 0u64 {
+        if io_read_name(message_va, wide, 32_768u64) is .Err(rc) { return rc }
+    }
+    if !af_has_priv(AF_SE_SHUTDOWN_PRIVILEGE) { return AF_ERR_PRIVILEGE_NOT_HELD }
+    ERR_NOT_SUPPORTED
+}
+
+priv fn af_sys_shutdown_flags(force: i32, reboot: i32) -> u32 {
+    (if force != 0i32 { 3u32 } else { 0u32 }) | (if reboot != 0i32 { 4u32 } else { 0u32 })
+}
+
+priv fn af_logon(
+    user_va: u64,
+    domain_va: u64,
+    kind: u32,
+    provider: u32,
+    out_va: u64,
+    wide: bool,
+) -> u64 needs { port_guest_mem.GuestMemSys, Advapi32AHost } {
+    let orc = io_check(out_va, 8u64, true)
+    if orc != ERR_SUCCESS { return fail_bool(orc) }
+    if io_read_name(user_va, wide, 257u64) is .Err(rc) { return fail_bool(rc) }
+    let valid_kind = (kind >= 2u32 && kind <= 5u32) || (kind >= 7u32 && kind <= 9u32)
+    if !valid_kind { return fail_bool(AF_ERR_INVALID_LOGON_TYPE) }
+    if provider > 4u32 || (kind == 9u32 && provider != 0u32 && provider != 3u32) {
+        return fail_bool(ERR_INVALID_PARAMETER)
+    }
+    if domain_va != 0u64 {
+        if io_read_name(domain_va, wide, 257u64) is .Err(rc) { return fail_bool(rc) }
+    }
+    fail_bool(AF_ERR_LOGON_FAILURE)
+}
+
+priv fn af_process_args(
+    logon_flags: u32,
+    app_va: u64,
+    cmd_va: u64,
+    creation_flags: u32,
+    cwd_va: u64,
+    startup_va: u64,
+    info_va: u64,
+) -> u32 needs { port_guest_mem.GuestMemSys, Advapi32AHost } {
+    if logon_flags > 2u32
+        || (app_va == 0u64 && cmd_va == 0u64)
+        || (creation_flags & 0x18u32) == 0x18u32
+    {
+        return ERR_INVALID_PARAMETER
+    }
+    if app_va != 0u64 {
+        if io_read_name(app_va, true, 32_768u64) is .Err(rc) { return rc }
+    }
+    if cmd_va != 0u64 {
+        if io_read_name(cmd_va, true, 32_768u64) is .Err(rc) { return rc }
+    }
+    if cwd_va != 0u64 {
+        if io_read_name(cwd_va, true, 32_768u64) is .Err(rc) { return rc }
+    }
+    let src = io_check(startup_va, 104u64, false)
+    if src != ERR_SUCCESS { return src }
+    io_check(info_va, 24u64, true)
+}
+
+priv fn af_required_name(va: u64, wide: bool) -> Result<str, u32> needs { port_guest_mem.GuestMemSys, Advapi32AHost } {
+    let s = match io_read_name(va, wide, 32_768u64) {
+        .Ok(v) => move v
+        .Err(rc) => return .Err(rc)
+    }
+    if s.is_empty() { .Err(ERR_INVALID_PARAMETER) } else { .Ok(move s) }
+}
+
+priv fn af_require_hive_right(luid: u32) -> u32 needs { Advapi32AHost } {
+    if !af_has_priv(luid) { AF_ERR_PRIVILEGE_NOT_HELD } else { ERR_CALL_NOT_IMPLEMENTED }
+}
+
+priv fn af_reg_create_transacted_a(
+    st: Advapi32AState,
+    a: Win64Args,
+) -> u32 needs { port_guest_mem.GuestMemSys, Advapi32AHost } {
+    let key = a.rcx
+    let sub_va = a.rdx
+    let reserved = low_u32(a.r8)
+    let class_va = a.r9
+    let opts = a.arg_u32(4u64)
+    let access = a.arg_u32(5u64)
+    let attrs_va = a.arg(6u64)
+    let out_va = a.arg(7u64)
+    let disp_va = a.arg(8u64)
+    let tx = a.arg(9u64)
+    let ext_va = a.arg(10u64)
+    if reserved != 0u32 || ext_va != 0u64 || (opts & (0xFFFF_FFFFu32 ^ 0xFu32)) != 0u32 || (access & 0x300u32) == 0x300u32 {
+        return ERR_INVALID_PARAMETER
+    }
+    let vrc = reg_host_validate(effective_predef_key(st, key), 0u32)
+    if vrc != ERR_SUCCESS { return vrc }
+    let orc = io_check(out_va, 8u64, true)
+    if orc != ERR_SUCCESS { return orc }
+    if disp_va != 0u64 {
+        let drc = io_check(disp_va, 4u64, true)
+        if drc != ERR_SUCCESS { return drc }
+    }
+    if sub_va != 0u64 {
+        if io_read_name(sub_va, false, 32_768u64) is .Err(rc) { return rc }
+    }
+    if class_va != 0u64 {
+        if io_read_name(class_va, false, 32_768u64) is .Err(rc) { return rc }
+    }
+    if attrs_va != 0u64 {
+        let arc = io_check(attrs_va, 24u64, false)
+        if arc != ERR_SUCCESS { return arc }
+    }
+    let .Some(outcome) = Advapi32AHost.ktm_transaction_outcome(tx) else {
+        return ERR_INVALID_HANDLE
+    }
+    if outcome != 1u32 {
+        return AF_ERR_TRANSACTION_NOT_ACTIVE
+    }
+    AF_ERR_TRANSACTIONAL_OPEN_NOT_ALLOWED
+}
+
+priv fn af_valid_regf_base_block(block: [u8]) -> bool {
+    if block.len() < 512u64 { return false }
+    let sum: u32 = 0u32
+    for i in 0u64..127u64 {
+        let w = slice_u32_le(block, i * 4u64) ?? 0u32
+        sum = sum ^ w
+    }
+    let expected = if sum == 0xFFFF_FFFFu32 {
+        0xFFFF_FFFEu32
+    } else if sum == 0u32 {
+        1u32
+    } else {
+        sum
+    }
+    (slice_u32_le(block, 508u64) ?? 0u32) == expected
+}
+
+priv fn af_reg_load_app(
+    file_va: u64,
+    out_va: u64,
+    access: u32,
+    opts: u32,
+    reserved: u32,
+    wide: bool,
+) -> u32 needs { port_guest_mem.GuestMemSys, Advapi32AHost } {
+    if (opts & (0xFFFF_FFFFu32 ^ 1u32)) != 0u32 || reserved != 0u32 || (access & 0x300u32) == 0x300u32 {
+        return ERR_INVALID_PARAMETER
+    }
+    if (access & 0x200u32) != 0u32 { return ERR_NOT_SUPPORTED }
+    let orc = io_check(out_va, 8u64, true)
+    if orc != ERR_SUCCESS { return orc }
+    let file = match af_required_name(file_va, wide) {
+        .Ok(s) => move s
+        .Err(rc) => return rc
+    }
+    match try Advapi32AHost.vfs_read_file_bounded(file, 65_536u64) {
+        .Ok(bytes) => {
+            if bytes.len() < 4096u64 { return AF_ERR_NOT_REGISTRY_FILE }
+            let bv = bytes.view_of()
+            if bv[0u64] != 114u8 || bv[1u64] != 101u8 || bv[2u64] != 103u8 || bv[3u64] != 102u8 {
+                return AF_ERR_NOT_REGISTRY_FILE
+            }
+            if !af_valid_regf_base_block(bv) { return AF_ERR_BADDB }
+            ERR_NOT_SUPPORTED
+        }
+        .Err(e) => {
+            let code = host_err_code(e, ERR_NOT_SUPPORTED)
+            if code == ERR_FILE_NOT_FOUND || code == ERR_FILE_TOO_LARGE_FOR_LOG {
+                ERR_NOT_SUPPORTED
+            } else {
+                code
+            }
+        }
+    }
+}
+
+priv fn af_mount_key(
+    st: Advapi32AState,
+    key: u64,
+    sub_va: u64,
+    has_file: bool,
+    file_va: u64,
+    wide: bool,
+) -> u32 needs { port_guest_mem.GuestMemSys, Advapi32AHost } {
+    let eff = effective_predef_key(st, key)
+    let vrc = reg_host_validate(eff, 0u32)
+    if vrc != ERR_SUCCESS { return vrc }
+    let idx_opt = predef_root_index(eff)
+    if idx_opt != .Some(2u64) && idx_opt != .Some(3u64) {
+        return ERR_INVALID_PARAMETER
+    }
+    let name = match af_required_name(sub_va, wide) {
+        .Ok(s) => move s
+        .Err(rc) => return rc
+    }
+    let has_non_sep = false
+    for i in 0u64..name.len() {
+        let c = name.byte(i)
+        if c != 92u8 && c != 47u8 { has_non_sep = true }
+    }
+    if !has_non_sep { return ERR_INVALID_PARAMETER }
+    if has_file {
+        if af_required_name(file_va, wide) is .Err(rc) { return rc }
+    }
+    af_require_hive_right(AF_SE_RESTORE_PRIVILEGE)
+}
+
+priv fn af_replace_key(
+    st: Advapi32AState,
+    key: u64,
+    sub_va: u64,
+    new_va: u64,
+    old_va: u64,
+    wide: bool,
+) -> u32 needs { port_guest_mem.GuestMemSys, Advapi32AHost } {
+    let vrc = reg_host_validate(effective_predef_key(st, key), 0u32)
+    if vrc != ERR_SUCCESS { return vrc }
+    if sub_va != 0u64 {
+        if io_read_name(sub_va, wide, 32_768u64) is .Err(rc) { return rc }
+    }
+    if af_required_name(new_va, wide) is .Err(rc) { return rc }
+    if af_required_name(old_va, wide) is .Err(rc) { return rc }
+    af_require_hive_right(AF_SE_RESTORE_PRIVILEGE)
+}
+
+priv fn af_restore_key(
+    st: Advapi32AState,
+    key: u64,
+    file_va: u64,
+    flags: u32,
+    wide: bool,
+) -> u32 needs { port_guest_mem.GuestMemSys, Advapi32AHost } {
+    if af_required_name(file_va, wide) is .Err(rc) { return rc }
+    let vrc = reg_host_validate(effective_predef_key(st, key), 0u32)
+    if vrc != ERR_SUCCESS { return vrc }
+    if (flags & (0xFFFF_FFFFu32 ^ 0xBu32)) != 0u32 { return ERR_INVALID_PARAMETER }
+    af_require_hive_right(AF_SE_RESTORE_PRIVILEGE)
+}
+
+priv fn af_save_key(
+    st: Advapi32AState,
+    key: u64,
+    file_va: u64,
+    attrs_va: u64,
+    flags: u32,
+    wide: bool,
+) -> u32 needs { port_guest_mem.GuestMemSys, Advapi32AHost } {
+    if af_required_name(file_va, wide) is .Err(rc) { return rc }
+    let vrc = reg_host_validate(effective_predef_key(st, key), 0u32)
+    if vrc != ERR_SUCCESS { return vrc }
+    if flags != 0u32 && flags != 1u32 && flags != 2u32 && flags != 4u32 {
+        return ERR_INVALID_PARAMETER
+    }
+    if attrs_va != 0u64 {
+        let arc = io_check(attrs_va, 24u64, false)
+        if arc != ERR_SUCCESS { return arc }
+    }
+    af_require_hive_right(AF_SE_BACKUP_PRIVILEGE)
+}
+
+pub fn dispatch_admin_failing_with_host(
+    st: Advapi32AState,
+    fid: u32,
+    a: Win64Args,
+) -> Option<u64> needs { port_guest_mem.GuestMemSys, Advapi32AHost } {
+    match fid {
+        0u32 => { // CreateProcessWithLogonW
+            if io_read_name(a.rcx, true, 257u64) is .Err(rc) { return .Some(fail_bool(rc)) }
+            if a.rdx != 0u64 {
+                if io_read_name(a.rdx, true, 257u64) is .Err(rc) { return .Some(fail_bool(rc)) }
+            }
+            let prc = af_process_args(low_u32(a.r9), a.arg(4u64), a.arg(5u64), a.arg_u32(6u64), a.arg(8u64), a.arg(9u64), a.arg(10u64))
+            .Some(fail_bool(if prc != ERR_SUCCESS { prc } else { AF_ERR_LOGON_FAILURE }))
+        }
+        1u32 => { // CreateProcessWithTokenW
+            let trc = match try Advapi32AHost.token_check_query(a.rcx) {
+                .Ok(c) => c
+                .Err(e) => host_err_code(e, ERR_INVALID_HANDLE)
+            }
+            if trc != ERR_SUCCESS { return .Some(fail_bool(trc)) }
+            let prc = af_process_args(low_u32(a.rdx), a.r8, a.r9, a.arg_u32(4u64), a.arg(6u64), a.arg(7u64), a.arg(8u64))
+            .Some(fail_bool(if prc != ERR_SUCCESS { prc } else { AF_ERR_PRIVILEGE_NOT_HELD }))
+        }
+        2u32 => .Some(af_initiate_shutdown(a.rcx, a.rdx, low_u32(a.r8), low_u32(a.r9), false).to_u64()) // InitiateShutdownA
+        3u32 => .Some(af_initiate_shutdown(a.rcx, a.rdx, low_u32(a.r8), low_u32(a.r9), true).to_u64()) // InitiateShutdownW
+        4u32 => .Some(fail_bool(af_initiate_shutdown(a.rcx, a.rdx, low_u32(a.r8), af_sys_shutdown_flags(low_u32(a.r9).cast_signed(), a.arg_i32(4u64)), false))) // InitiateSystemShutdownA
+        5u32 => .Some(fail_bool(af_initiate_shutdown(a.rcx, a.rdx, low_u32(a.r8), af_sys_shutdown_flags(low_u32(a.r9).cast_signed(), a.arg_i32(4u64)), false))) // InitiateSystemShutdownExA
+        6u32 => .Some(fail_bool(af_initiate_shutdown(a.rcx, a.rdx, low_u32(a.r8), af_sys_shutdown_flags(low_u32(a.r9).cast_signed(), a.arg_i32(4u64)), true))) // InitiateSystemShutdownExW
+        7u32 => .Some(fail_bool(af_initiate_shutdown(a.rcx, a.rdx, low_u32(a.r8), af_sys_shutdown_flags(low_u32(a.r9).cast_signed(), a.arg_i32(4u64)), true))) // InitiateSystemShutdownW
+        8u32 => .Some(af_logon(a.rcx, a.rdx, low_u32(a.r9), a.arg_u32(4u64), a.arg(5u64), false)) // LogonUserA
+        9u32 => .Some(af_logon(a.rcx, a.rdx, low_u32(a.r9), a.arg_u32(4u64), a.arg(5u64), true)) // LogonUserW
+        10u32 => .Some(fail_bool(ERR_CALL_NOT_IMPLEMENTED)) // QueryWindows31FilesMigration
+        11u32 => .Some(af_reg_create_transacted_a(st, a).to_u64()) // RegCreateKeyTransactedA
+        12u32 => { // RegEnableReflectionKey
+            let vrc = reg_host_validate(effective_predef_key(st, a.rcx), 0u32)
+            .Some((if vrc != ERR_SUCCESS { vrc } else { ERR_CALL_NOT_IMPLEMENTED }).to_u64())
+        }
+        13u32 => .Some(af_reg_load_app(a.rcx, a.rdx, low_u32(a.r8), low_u32(a.r9), a.arg_u32(4u64), false).to_u64()) // RegLoadAppKeyA
+        14u32 => .Some(af_reg_load_app(a.rcx, a.rdx, low_u32(a.r8), low_u32(a.r9), a.arg_u32(4u64), true).to_u64()) // RegLoadAppKeyW
+        15u32 => .Some(af_mount_key(st, a.rcx, a.rdx, true, a.r8, false).to_u64()) // RegLoadKeyA
+        16u32 => .Some(af_mount_key(st, a.rcx, a.rdx, true, a.r8, true).to_u64()) // RegLoadKeyW
+        17u32 => .Some(ERR_CALL_NOT_IMPLEMENTED.to_u64()) // RegLoadMUIStringA
+        18u32 => .Some(af_replace_key(st, a.rcx, a.rdx, a.r8, a.r9, false).to_u64()) // RegReplaceKeyA
+        19u32 => .Some(af_replace_key(st, a.rcx, a.rdx, a.r8, a.r9, true).to_u64()) // RegReplaceKeyW
+        20u32 => .Some(af_restore_key(st, a.rcx, a.rdx, low_u32(a.r8), false).to_u64()) // RegRestoreKeyA
+        21u32 => .Some(af_restore_key(st, a.rcx, a.rdx, low_u32(a.r8), true).to_u64()) // RegRestoreKeyW
+        22u32 => .Some(af_save_key(st, a.rcx, a.rdx, a.r8, 0u32, false).to_u64()) // RegSaveKeyA
+        23u32 => .Some(af_save_key(st, a.rcx, a.rdx, a.r8, low_u32(a.r9), false).to_u64()) // RegSaveKeyExA
+        24u32 => .Some(af_save_key(st, a.rcx, a.rdx, a.r8, low_u32(a.r9), true).to_u64()) // RegSaveKeyExW
+        25u32 => .Some(af_save_key(st, a.rcx, a.rdx, a.r8, 0u32, true).to_u64()) // RegSaveKeyW
+        26u32 => .Some(af_mount_key(st, a.rcx, a.rdx, false, 0u64, false).to_u64()) // RegUnLoadKeyA
+        27u32 => .Some(af_mount_key(st, a.rcx, a.rdx, false, 0u64, true).to_u64()) // RegUnLoadKeyW
+        28u32 => .Some(fail_bool(ERR_CALL_NOT_IMPLEMENTED)) // SynchronizeWindows31FilesAndWindowsNTRegistry
+        _ => .None
+    }
+}

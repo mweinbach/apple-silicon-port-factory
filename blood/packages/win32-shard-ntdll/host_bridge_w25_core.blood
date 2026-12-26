@@ -979,17 +979,17 @@ priv fn wh_w25_record_tok_access(
 priv fn wh_w25_kernel_token_meta(
     h: u64,
 ) -> Option<win32_advapi32_b.KernelObjMeta> needs { port_guest_mem.GuestMemSys, port_wave_abi.WaveHostSys } {
-    if !wh_w25_is_live_token(h) { return .None }
-    let .Some(acc) = wh_v2_sh_get_u64(WH_W25_SHK_TOK_ACCESS, h) else { return .None }
-    let oid = if wh_v2_token_info(h, 10u32, 64u64) is .Ok(buf) && buf.len() >= 8u64 {
-        wh_rd_u64_le(buf.view_of(), 0u64) ?? h
-    } else {
-        h
+    let .Some((kind, imp)) = wh_w25_inspect_uga_token(h) else { return .None }
+    let acc = match wh_v2_sh_get_u64(WH_W25_SHK_TOK_ACCESS, h) {
+        .Some(a) if a != 0u64 => wh_u32(a)
+        _ => if kind == 2u32 { 0x000Cu32 } else { 0x000F_01FFu32 }
     }
     .Some(win32_advapi32_b.KernelObjMeta {
-        object_id: oid | 0x4000_0000_0000_0000u64
+        object_id: h | 0x4000_0000_0000_0000u64
         is_token: true
-        access: wh_u32(acc)
+        access: acc
+        token_type: kind
+        imp_level: imp
     })
 }
 

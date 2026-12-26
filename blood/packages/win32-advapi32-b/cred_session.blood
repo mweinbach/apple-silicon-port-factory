@@ -533,7 +533,12 @@ priv fn cred_write_inner(
     {
         return fail_bool(ERROR_INVALID_PARAMETER)
     }
-    if persist != CRED_PERSIST_SESSION { return fail_bool(ERROR_NOT_SUPPORTED) }
+    if persist != CRED_PERSIST_SESSION
+        && kind == CRED_TYPE_DOMAIN_PASSWORD
+        && (flags & CRED_PRESERVE_CREDENTIAL_BLOB) != 0u32
+    {
+        return fail_bool(ERROR_NOT_SUPPORTED)
+    }
     let attributes: Vec<StoredCredAttr> = Vec.with_capacity(attr_count.to_u64())
     let attr_base = rd64(data.view_of(), 56u64)
     if attr_count > 0u32 {
@@ -618,8 +623,16 @@ priv fn cred_read_inner(
         .Ok(s) => move s
         .Err(e) => { return fail_bool(e.code) }
     }
-    let (ke, key) = cred_generic_key(tname, kind)
-    if ke != ERROR_SUCCESS { return fail_bool(ke) }
+    let key: str = if kind == CRED_TYPE_DOMAIN_PASSWORD
+        && !tname.is_empty()
+        && win32_rt_base.utf16_code_unit_len(tname) < CRED_MAX_TARGET
+    {
+        cred_store_key(tname, kind)
+    } else {
+        let (ke, k) = cred_generic_key(tname, kind)
+        if ke != ERROR_SUCCESS { return fail_bool(ke) }
+        move k
+    }
     let pack = cred_pack_new()
     if state.creds.get_view(key) is .Some(entry) {
         if cred_pack_record(mut pack, entry, wide).is_none() {
@@ -728,6 +741,16 @@ pub fn cred_read_a(
     cred_read_inner(mut state, target, kind, flags, out, false)
 }
 
+pub fn cred_read_w(
+    mut state: Advapi32BState,
+    target: u64,
+    kind: u32,
+    flags: u32,
+    out: u64,
+) -> i32 needs { port_guest_mem.GuestMemSys, Advapi32BHost } {
+    cred_read_inner(mut state, target, kind, flags, out, true)
+}
+
 pub fn cred_find_best_credential_a(
     mut state: Advapi32BState,
     target: u64,
@@ -756,6 +779,14 @@ pub fn cred_write_a(
     cred_write_inner(mut state, source, flags, false, 0u64, false)
 }
 
+pub fn cred_write_w(
+    mut state: Advapi32BState,
+    source: u64,
+    flags: u32,
+) -> i32 needs { port_guest_mem.GuestMemSys, Advapi32BHost } {
+    cred_write_inner(mut state, source, flags, false, 0u64, true)
+}
+
 pub fn cred_write_domain_credentials_a(
     mut state: Advapi32BState,
     info: u64,
@@ -774,16 +805,17 @@ pub fn cred_write_domain_credentials_w(
     cred_write_inner(mut state, source, flags, true, info, true)
 }
 
-pub fn cred_delete_a(
+priv fn cred_delete_inner(
     mut state: Advapi32BState,
     target: u64,
     kind: u32,
     flags: u32,
+    wide: bool,
 ) -> i32 needs { port_guest_mem.GuestMemSys, Advapi32BHost } {
     let se = safer_data_access(state)
     if se != ERROR_SUCCESS { return fail_bool(se) }
     if flags != 0u32 { return fail_bool(ERROR_INVALID_FLAGS) }
-    let name: str = match (try io_read_name(target, false, CRED_MAX_TARGET)) {
+    let name: str = match (try io_read_name(target, wide, CRED_MAX_TARGET)) {
         .Ok(s) => move s
         .Err(e) => { return fail_bool(e.code) }
     }
@@ -799,6 +831,33 @@ pub fn cred_delete_a(
         WIN32_TRUE
     } else {
         fail_bool(ERROR_NOT_FOUND)
+    }
+}
+
+pub fn cred_delete_a(
+    mut state: Advapi32BState,
+    target: u64,
+    kind: u32,
+    flags: u32,
+) -> i32 needs { port_guest_mem.GuestMemSys, Advapi32BHost } {
+    cred_delete_inner(mut state, target, kind, flags, false)
+}
+
+pub fn cred_delete_w(
+    mut state: Advapi32BState,
+    target: u64,
+    kind: u32,
+    flags: u32,
+) -> i32 needs { port_guest_mem.GuestMemSys, Advapi32BHost } {
+    cred_delete_inner(mut state, target, kind, flags, true)
+}
+
+pub fn cred_free(
+    mut state: Advapi32BState,
+    ptr: u64,
+) needs { port_guest_mem.GuestMemSys, Advapi32BHost } {
+    if ptr != 0u64 {
+        let _ = state.try_free_alloc(ptr)
     }
 }
 

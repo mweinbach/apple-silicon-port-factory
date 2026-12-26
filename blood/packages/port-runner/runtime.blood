@@ -6563,6 +6563,23 @@ priv fn dispatch_ntdll_call(
         let st = if ok != 0u32 { CP_ST_SUCCESS } else { CP_ST_INVALID_HANDLE }
         return .Continue { rax: win32_ntdll.status_to_u32(st).to_u64() }
     }
+    if id == win32_ntdll.EXP_NT_CLOSE && is_token_handle(args.arg(0u64)) {
+        let .Some(uga) = std.sync.Shared.with(h.inner) { ri_h => take_boxed_slot_mt(h, SLOT_UGA, ri_h.uga) } else {
+            return reentrant_busy_action(h, "ntdll!NtClose")
+        }
+        let ok = !uga.is_empty() && route_external_close(mut uga[0u64], args.arg(0u64))
+        put_boxed_slot_with(h, SLOT_UGA, move uga) { ri_h, sg_h => put_boxed_slot_staged(ri_h.uga, sg_h) }
+        return .Continue { rax: win32_ntdll.status_to_u32(if ok { CP_ST_SUCCESS } else { CP_ST_INVALID_HANDLE }).to_u64() }
+    }
+    if id == win32_ntdll.EXP_NT_CLOSE && (args.arg(0u64) & 0xFF00_0000_0000_0000u64) == 0x5200_0000_0000_0000u64 {
+        let .Some(reg) = std.sync.Shared.with(h.inner) { ri_h => take_slot_mt(h, SLOT_REG, ri_h.reg_state) } else {
+            return reentrant_busy_action(h, "ntdll!NtClose")
+        }
+        let ok = win32_registry.reg_close_key(mut reg, args.arg(0u64)) == 0u32
+        put_slot_with(h, SLOT_REG, move reg) { ri_h, sg_h => put_slot_staged(ri_h.reg_state, sg_h) }
+        if ok { wave_signal_reg_watch_close(h, args.arg(0u64)) }
+        return .Continue { rax: win32_ntdll.status_to_u32(if ok { CP_ST_SUCCESS } else { CP_ST_INVALID_HANDLE }).to_u64() }
+    }
     if id == win32_ntdll.EXP_NT_TERMINATE_PROCESS && is_k32_child_tag(args.arg(0u64)) {
         if terminate_child_process_runner(h, args.arg(0u64), args.u32(1u64)) is .Some(ok) {
             let st = if ok != 0u32 { CP_ST_SUCCESS } else { CP_ST_INVALID_HANDLE }

@@ -446,6 +446,81 @@ pub fn RegistryState.open_raw_root(
     alloc_hkey(mut state, OpenKey { node: state.hive.root_ref(root), wow32: false, access: eff })
 }
 
+/// Resolve a live `HKEY` (predefined or tagged) to its full hive path and
+/// expanded access mask (for cross-shard security/notification lookup).
+pub fn RegistryState.key_full_path(state: RegistryState, hkey: u64) -> Result<(str, u32), u32> {
+    let rk = match resolve_hkey(state, hkey) {
+        .Ok(r) => r
+        .Err(code) => return .Err(code)
+    }
+    match (try state.hive.full_path(rk.node)) {
+        .Ok(full) => .Ok((move full, expand_reg_access(rk.access)))
+        .Err(_) => .Err(ERROR_KEY_DELETED)
+    }
+}
+
+/// Return a non-zero generational node identifier (`((id + 1) << 32) | gen`)
+/// for a live `HKEY` so cross-shard metadata (such as key security descriptors)
+/// detects delete-and-recreate at the same canonical path.
+pub fn RegistryState.key_node_id(state: RegistryState, hkey: u64) -> Result<u64, u32> {
+    let rk = match resolve_hkey(state, hkey) {
+        .Ok(r) => r
+        .Err(code) => return .Err(code)
+    }
+    .Ok(((rk.node.id.to_u64() + 1) << 32) | rk.node.gen.to_u64())
+}
+
+/// Update `last_write_ft` on the live `KeyNode` backing `hkey` in place so all
+/// open handles to the same key observe the updated timestamp.
+pub fn RegistryState.set_key_write_time(
+    mut state: RegistryState,
+    hkey: u64,
+    ticks: u64,
+) -> u32 {
+    let rk = match resolve_hkey(state, hkey) {
+        .Ok(r) => r
+        .Err(code) => return code
+    }
+    state.hive.nodes[rk.node.id.to_u64()].last_write_ft = ticks
+    ERROR_SUCCESS
+}
+
+/// Rename the live non-root `KeyNode` backing `hkey` in place under its parent
+/// so sibling open handles and descendants preserve their `NodeRef` identity.
+pub fn RegistryState.rename_key(
+    mut state: RegistryState,
+    hkey: u64,
+    new_name: str,
+) -> u32 {
+    if new_name.is_empty() || new_name.contains("\\") || new_name.contains("\0") {
+        return ERROR_INVALID_PARAMETER
+    }
+    let rk = match resolve_hkey(state, hkey) {
+        .Ok(r) => r
+        .Err(code) => return code
+    }
+    let nid = rk.node.id
+    let idx = nid.to_u64()
+    if state.hive.nodes[idx].is_root {
+        return ERROR_ACCESS_DENIED
+    }
+    let parent_idx = state.hive.nodes[idx].parent.to_u64()
+    let old_lower = state.hive.nodes[idx].name_lower.clone()
+    let new_lower = ascii_to_lower(new_name)
+    if new_lower == old_lower {
+        state.hive.nodes[idx].name = new_name.clone()
+        return ERROR_SUCCESS
+    }
+    if state.hive.nodes[parent_idx].children.contains(new_lower) {
+        return 183 // ERROR_ALREADY_EXISTS
+    }
+    let _ = state.hive.nodes[parent_idx].children.remove(old_lower)
+    state.hive.nodes[parent_idx].children.insert(new_lower.clone(), nid)
+    state.hive.nodes[idx].name = new_name.clone()
+    state.hive.nodes[idx].name_lower = move new_lower
+    ERROR_SUCCESS
+}
+
 @derive(Copy, Eq, Show)
 priv struct ResolvedKey {
     node: NodeRef

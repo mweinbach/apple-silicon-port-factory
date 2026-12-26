@@ -911,35 +911,77 @@ pub fn op_i_register_svchost_notification_callback(
     ERROR_SUCCESS
 }
 
-/// Shared hook for `ControlService(..., SERVICE_CONTROL_LOWRESOURCES = 0x60)`.
-pub fn should_forward_low_resources(
+/// Prepared guest callback invocation for `SERVICE_CONTROL_LOWRESOURCES` so
+/// callers holding a shard slot can release it across `call_guest8`.
+@derive(Copy, Eq, Show)
+pub struct SvchostNotifyCall {
+    pub callback: u64
+    pub scratch: u64
+    pub notif_va: u64
+}
+
+/// Phase-1 result for `svchost_notify_begin`.
+@derive(Copy, Eq, Show)
+pub enum SvchostNotifyBegin {
+    Done(bool)
+    Invoke(SvchostNotifyCall)
+}
+
+/// Phase 1 of `should_forward_low_resources`: validate callback, guard against
+/// re-entry, and populate guest scratch while holding `SechostCfgmgrState`.
+pub fn svchost_notify_begin(
     mut st: SechostCfgmgrState,
     service_name: str,
-) -> bool needs { port_guest_mem.GuestMemSys, SechostCfgmgrHost } {
-    if st.destroyed { return false }
+) -> SvchostNotifyBegin needs { port_guest_mem.GuestMemSys, SechostCfgmgrHost } {
+    if st.destroyed { return .Done(false) }
     let cb = st.svchost_notify_cb
-    if cb == 0u64 { return true }
-    if !SechostCfgmgrHost.is_valid_callback(cb) { return false }
-    if st.svchost_notify_active { return false }
+    if cb == 0u64 { return .Done(true) }
+    if !SechostCfgmgrHost.is_valid_callback(cb) { return .Done(false) }
+    if st.svchost_notify_active { return .Done(false) }
     st.svchost_notify_active = true
     let wunits = str_to_wide_units(service_name)
     let wbytes = (wunits.len() + 1u64) * 2u64
     let scratch_opt = state_vm_alloc(mut st, align_up_8(wbytes) + 16u64)
     let .Some(scratch) = scratch_opt else {
         st.svchost_notify_active = false
-        return false
+        return .Done(false)
     }
     let _ = guest_write_wide_z(scratch, wunits.view_of())
     let notif_va = scratch + align_up_8(wbytes)
     let _ = guest_write_u64(notif_va, SechostCfgmgrHost.available_physical_memory())
     let _ = guest_write_u32(notif_va + 8u64, 0u32)
     let _ = guest_write_u32(notif_va + 12u64, 0u32)
-    let rc_res = try SechostCfgmgrHost.call_guest8(cb, 0x60u64, scratch, notif_va, 0u64, 0u64, 0u64, 0u64, 0u64)
-    let fwd = guest_read_u32(notif_va + 8u64) ?? 0u32
-    let _ = st.try_free_alloc(scratch)
+    .Invoke(SvchostNotifyCall { callback: cb, scratch, notif_va })
+}
+
+/// Phase 2 of `should_forward_low_resources`: read outcome, release scratch,
+/// and clear the re-entry guard after `call_guest8` returns.
+pub fn svchost_notify_finish(
+    mut st: SechostCfgmgrState,
+    call: SvchostNotifyCall,
+    rc_opt: Option<u64>,
+) -> bool needs { port_guest_mem.GuestMemSys } {
+    let fwd = guest_read_u32(call.notif_va + 8u64) ?? 0u32
+    let _ = st.try_free_alloc(call.scratch)
     st.svchost_notify_active = false
-    match rc_res {
-        .Ok(v) => low_u32(v) == ERROR_SUCCESS && fwd != 0u32
-        .Err(_) => false
+    match rc_opt {
+        .Some(v) => low_u32(v) == ERROR_SUCCESS && fwd != 0u32
+        .None => false
+    }
+}
+
+/// Shared hook for `ControlService(..., SERVICE_CONTROL_LOWRESOURCES = 0x60)`.
+pub fn should_forward_low_resources(
+    mut st: SechostCfgmgrState,
+    service_name: str,
+) -> bool needs { port_guest_mem.GuestMemSys, SechostCfgmgrHost } {
+    match svchost_notify_begin(mut st, service_name) {
+        .Done(b) => b
+        .Invoke(call) => {
+            let rc_res = try SechostCfgmgrHost.call_guest8(
+                call.callback, 0x60u64, call.scratch, call.notif_va, 0u64, 0u64, 0u64, 0u64, 0u64,
+            )
+            svchost_notify_finish(mut st, call, rc_res.ok())
+        }
     }
 }

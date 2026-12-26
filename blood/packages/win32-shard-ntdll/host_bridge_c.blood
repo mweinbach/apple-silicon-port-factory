@@ -130,14 +130,13 @@ priv layer WaveNtdllDHost(
     }
     fn vsnwprintf_s(d: u64, r: u64, m: u64, f: [u16], s: [u64]) -> Option<i32> { wh_v3_vsnwprintf_s(d, r, m, f, s) }
 
-    fn handle_exists(h: u64) -> bool { wh_w25_handle_type_name(h).is_some() }
-    fn handle_type_name(h: u64) -> Option<str> { wh_w25_handle_type_name(h) }
-    fn ktm_transaction_outcome(tx: u64) -> Option<u32> { wh_w25_ktm_transaction_outcome(tx) }
-    fn handle_close(h: u64) -> bool { wh_w25_handle_close(h) }
-    fn handle_set_flags(h: u64, mask: u32, flags: u32) -> bool {
-        let a: [u64; 3] = [h, mask.to_u64(), flags.to_u64()]
-        (wh_call_fwd(port_wave_abi.WAVE_OP_HANDLE_QUERY_INFO, 1u64, a) ?? 0u64) != 0u64
+    fn handle_exists(h: u64) -> bool { wh_w25_ab_token_live(sh, h) || wh_w25_handle_type_name(h).is_some() }
+    fn handle_type_name(h: u64) -> Option<str> {
+        if wh_w25_ab_token_live(sh, h) { .Some("Token") } else { wh_w25_handle_type_name(h) }
     }
+    fn ktm_transaction_outcome(tx: u64) -> Option<u32> { wh_w25_ktm_transaction_outcome(tx) }
+    fn handle_close(h: u64) -> bool { wh_w25_handle_close_sh(sh, h) }
+    fn handle_set_flags(h: u64, mask: u32, flags: u32) -> bool { wh_w25_handle_set_flags_sh(sh, h, mask, flags) }
     fn check_base_dir_root(h: u64, c: bool) -> i32 { wh_w25_check_base_dir_root(sh, h, c) }
     fn handle_event_access(h: u64, _a: u32) -> u32 {
         match wh_handle_kind(h) {
@@ -594,30 +593,22 @@ priv layer WaveNtdllDHost(
     }
     fn reg_rename_key(key: u64, new_name: str) -> u32 { wh_v2_reg_rename_key(key, .None, new_name) }
     fn reg_set_write_time(key: u64, ticks: u64) -> u32 {
+        if wh_w25_reg_set_write_time(key, ticks) is .Some(code) { return code }
         if wh_reg_query_info(key) is .Err(e) { return e }
         wh_v2_sh_set_u64(WH_SHK_REG_WTIME, key, ticks)
         0u32
     }
     fn reg_native_watch(
-        key: u64, has_other: bool, _oh: u64, _ob: bool, subtree: bool, filter: u32, event_h: u64, sync: bool,
+        key: u64, has_other: bool, oh: u64, ob: bool, subtree: bool, filter: u32, event_h: u64, sync: bool,
     ) -> u32 {
-        if has_other || !sync { return WH_ERR_NOT_SUPPORTED }
-        let a: [u64; 5] = [key, if subtree { 1u64 } else { 0u64 }, filter.to_u64(), event_h, 0u64]
-        wh_u32(wh_call_fwd(port_wave_abi.WAVE_OP_REG_QUERY_INFO_FLUSH, 2u64, a) ?? WH_ERR_NOT_SUPPORTED.to_u64())
+        wh_w25_reg_watch_add(key, has_other, oh, ob, subtree, filter, event_h, sync)
     }
     fn ktm_rollback_transaction(tx: u64, w: bool) -> i32 { wh_w25_ktm_rollback_transaction(tx, w) }
 
     fn token_open_process(proc_h: u64, access: u32) -> win32_ntdll_d.HandleErr {
-        let .Some(sc) = wh_scratch_alloc(8u64) else { return .Err(WH_ERR_NOT_ENOUGH_MEMORY) }
-        defer wh_scratch_free(sc)
-        let a: [u64; 3] = [proc_h, access.to_u64(), sc.0]
-        let (ok, err) = wh_call_fwd_bool(port_wave_abi.WAVE_OP_SEC_TOKEN_OPEN_DUP, 0u64, a, WH_ERR_NOT_SUPPORTED)
-        if ok {
-            let th = port_guest_mem.GuestMemSys.rd_u64(sc.0)
-            wh_w25_record_tok_access(th, access, 0u64)
-            .Ok { handle: th, last_error: 0u32 }
-        } else {
-            .Err(err)
+        match wh_w25_ab_open_process_token(sh, proc_h, access) {
+            .Ok(th) => .Ok { handle: th, last_error: 0u32 }
+            .Err(err) => .Err(err)
         }
     }
     fn token_open_thread(thread_h: u64, access: u32, open_as_self: bool) -> win32_ntdll_d.HandleErr {
@@ -634,9 +625,7 @@ priv layer WaveNtdllDHost(
         }
     }
     fn token_get_info(tok: u64, class: u32, out_va: u64, size: u32, ret_va: u64) -> u32 {
-        let a: [u64; 5] = [tok, class.to_u64(), out_va, size.to_u64(), ret_va]
-        let (ok, err) = wh_call_fwd_bool(port_wave_abi.WAVE_OP_SEC_TOKEN_INFO, 0u64, a, WH_ERR_NOT_SUPPORTED)
-        if ok { 0u32 } else { err }
+        wh_w25_ab_get_token_info(sh, tok, class, out_va, size, ret_va)
     }
     fn token_set_info(tok: u64, class: u32, data_va: u64, size: u32) -> u32 {
         let a: [u64; 4] = [tok, class.to_u64(), data_va, size.to_u64()]
@@ -646,9 +635,7 @@ priv layer WaveNtdllDHost(
     fn token_adjust_privileges(
         tok: u64, disable_all: bool, new_state_va: u64, size: u32, prev_va: u64, ret_va: u64,
     ) -> u32 {
-        let a: [u64; 6] = [tok, if disable_all { 1u64 } else { 0u64 }, new_state_va, size.to_u64(), prev_va, ret_va]
-        let (ok, err) = wh_call_fwd_bool(port_wave_abi.WAVE_OP_SEC_PRIVILEGE_OP, 1u64, a, WH_ERR_NOT_SUPPORTED)
-        if ok { win32_rt_base.tls_get_last_error() } else { err }
+        wh_w25_ab_adjust_privs(sh, tok, disable_all, new_state_va, size, prev_va, ret_va)
     }
     fn token_adjust_groups(
         tok: u64, reset: bool, new_state_va: u64, size: u32, prev_va: u64, ret_va: u64,
@@ -673,32 +660,16 @@ priv layer WaveNtdllDHost(
         if ok { 0u32 } else { err }
     }
     fn token_prepare_duplicate(
-        tok: u64, access: u32, has_level: bool, level: u32, _eff: bool, token_type: u32,
+        tok: u64, access: u32, has_level: bool, level: u32, eff: bool, token_type: u32,
     ) -> win32_ntdll_d.HandleErr {
-        let .Some(sc) = wh_scratch_alloc(8u64) else { return .Err(WH_ERR_NOT_ENOUGH_MEMORY) }
-        defer wh_scratch_free(sc)
-        let imp: u64 = if has_level { level.to_u64() } else { 2u64 }
-        let a: [u64; 6] = [tok, access.to_u64(), 0u64, imp, token_type.to_u64(), sc.0]
-        let (ok, err) = wh_call_ext_bool(WH_SLOT_NTDLL_D, "advapi32.dll", "DuplicateTokenEx", a, WH_ERR_NOT_SUPPORTED)
-        if ok {
-            let th = port_guest_mem.GuestMemSys.rd_u64(sc.0)
-            wh_w25_record_tok_access(th, access, tok)
-            .Ok { handle: th, last_error: 0u32 }
-        } else {
-            .Err(err)
-        }
+        wh_w25_ab_prepare_duplicate(sh, tok, access, has_level, level, eff, token_type)
     }
-    fn token_compare(f: u64, s: u64) -> win32_ntdll_d.BoolErr { wh_v2_token_compare(f, s) }
+    fn token_compare(f: u64, s: u64) -> win32_ntdll_d.BoolErr { wh_w25_ab_compare_tokens(sh, f, s) }
     fn token_privilege_check(tok: u64, privilege: u32) -> win32_ntdll_d.BoolErr {
-        let .Some(sc) = wh_scratch_alloc(32u64) else { return .Err(WH_ERR_NOT_ENOUGH_MEMORY) }
-        defer wh_scratch_free(sc)
-        port_guest_mem.GuestMemSys.zero(sc.0, 28u64)
-        port_guest_mem.GuestMemSys.wr_u32(sc.0 + 0u64, 1u32)
-        port_guest_mem.GuestMemSys.wr_u32(sc.0 + 4u64, 1u32)
-        port_guest_mem.GuestMemSys.wr_u32(sc.0 + 8u64, privilege)
-        let a: [u64; 3] = [tok, sc.0, sc.0 + 24u64]
-        let (ok, err) = wh_call_fwd_bool(port_wave_abi.WAVE_OP_SEC_PRIVILEGE_OP, 2u64, a, WH_ERR_NOT_SUPPORTED)
-        if ok { .Ok(port_guest_mem.GuestMemSys.rd_u32(sc.0 + 24u64) != 0u32) } else { .Err(err) }
+        match wh_w25_ab_has_privilege(sh, tok, privilege) {
+            .Ok(b) => .Ok(b)
+            .Err(e) => .Err(e)
+        }
     }
     fn sec_valid_descriptor(sd_va: u64) -> bool {
         let a: [u64; 1] = [sd_va]

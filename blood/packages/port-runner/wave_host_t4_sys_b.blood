@@ -773,6 +773,7 @@ priv fn t4_sys_cms_verify_op(
 priv fn t4_sys_token_op(ctx: WaveHostCtx, h: RunnerHandle, req: port_wave_abi.WaveHostReq, mut rep: port_wave_abi.WaveHostRep) -> i32 needs { RunnerHostServices } {
     match req.subop {
         10u64 => {
+            if req.flags != 0u16 { return t4_sec_token_ext_op(h, req, mut rep) }
             let tok = req.a0
             let .Some(page) = acquire_burst_page(h) else { return port_wave_abi.WAVE_HOST_UNAVAILABLE }
             defer release_burst_page(h, page)
@@ -789,7 +790,7 @@ priv fn t4_sys_token_op(ctx: WaveHostCtx, h: RunnerHandle, req: port_wave_abi.Wa
             port_wave_abi.WAVE_HOST_OK
         }
         11u64 => {
-            let tok = if req.a0 == 0u64 { 0xFFFF_FFFF_FFFF_FFFCu64 } else { req.a0 }
+            let tok = if req.a0 == 0xFFFF_FFFF_FFFF_FFFAu64 { 0u64 } else { req.a0 }
             let .Some(sid) = t4_read_in(req, 256u64) else { return port_wave_abi.WAVE_HOST_ACCESS_DENIED }
             if sid.len() < 8u64 { return t4_ok2(mut rep, 0u64, T4_ST_INVALID_PARAM) }
             let .Some(page) = acquire_burst_page(h) else { return port_wave_abi.WAVE_HOST_UNAVAILABLE }
@@ -803,7 +804,15 @@ priv fn t4_sys_token_op(ctx: WaveHostCtx, h: RunnerHandle, req: port_wave_abi.Wa
                 rep.r1 = if port_guest_mem.GuestMemSys.rd_u32(page.0) != 0u32 { 1u64 } else { 0u64 }
             } else {
                 rep.r0 = 0u64
-                rep.r1 = if err == 6u32 { T4_ST_INVALID_HANDLE } else { T4_ST_INVALID_PARAM }
+                rep.r1 = match err {
+                    5u32 => 0xC000_0022u64
+                    6u32 => T4_ST_INVALID_HANDLE
+                    1008u32 => 0xC000_007Cu64
+                    1309u32 => 0xC000_005Cu64
+                    1346u32 => 0xC000_00A5u64
+                    1347u32 => 0xC000_00A6u64
+                    _ => T4_ST_INVALID_PARAM
+                }
             }
             port_wave_abi.WAVE_HOST_OK
         }

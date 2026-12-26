@@ -842,82 +842,45 @@ priv layer WaveSechostCfgmgrHost(
     fn pkg_rmdir_verified(d: u64, n: str, dv: u64, i: u64, vd: u64, _v: str) -> u32 {
         wh_v3_pkg_remove_verified(d, n, dv, i, vd, true)
     }
-    fn vfs_create_dir_all(win_path: str) -> u32 {
-        let enc = win32_rt_base.utf8_to_utf16le_z(win_path)
-        let .Some(sc) = wh_scratch_alloc(enc.len()) else { return WH_ERR_NOT_ENOUGH_MEMORY }
-        defer wh_scratch_free(sc)
-        if !wh_stage_bytes(sc.0, enc.view_of()) { return WH_ERR_NOACCESS }
-        let a: [u64; 2] = [sc.0, 0u64]
-        let (ok, err) = wh_call_fwd_bool(port_wave_abi.WAVE_OP_VFS_DIR_OP, 0u64, a, WH_ERR_NOT_SUPPORTED)
-        if ok || err == 183u32 { 0u32 } else { err }
-    }
+    fn vfs_create_dir_all(win_path: str) -> u32 { wh_w25_vfs_create_dir_all(win_path) }
 
     fn effective_user_sid() -> Vec<u8> fails { win32_sechost_cfgmgr_ext.HostErr } {
-        match wh_default_user_sid() {
-            .Some(s) => move s
-            .None => fail win32_sechost_cfgmgr_ext.HostErr.of(WH_ST_U32_NOT_SUPPORTED)
-        }
+        wh_w25_ab_effective_user_sid(sh)?
     }
     fn effective_token_identity() -> win32_sechost_cfgmgr_ext.TokenIdentity fails { win32_sechost_cfgmgr_ext.HostErr } {
-        wh_v2_effective_token_identity()?
+        wh_w25_ab_effective_identity(sh)?
     }
     fn open_effective_impersonation_token() -> u64 fails { win32_sechost_cfgmgr_ext.HostErr } {
-        let .Some(sc) = wh_scratch_alloc(16u64) else { fail win32_sechost_cfgmgr_ext.HostErr.of(WH_ERR_NOT_ENOUGH_MEMORY) }
-        defer wh_scratch_free(sc)
-        let oa: [u64; 3] = [WH_CURRENT_PROC, 0x000Au64, sc.0]
-        let (oko, eo) = wh_call_fwd_bool(port_wave_abi.WAVE_OP_SEC_TOKEN_OPEN_DUP, 0u64, oa, WH_ERR_ACCESS_DENIED)
-        if !oko { fail win32_sechost_cfgmgr_ext.HostErr.of(eo) }
-        let pt = port_guest_mem.GuestMemSys.rd_u64(sc.0)
-        defer { let _ = wh_handle_close(pt) }
-        let da: [u64; 6] = [pt, 0x000Cu64, 0u64, 2u64, 2u64, sc.0 + 8u64]
-        let (okd, ed) = wh_call_ext_bool(WH_SLOT_SECHOST_EXT, "advapi32.dll", "DuplicateTokenEx", da, WH_ERR_ACCESS_DENIED)
-        if okd { port_guest_mem.GuestMemSys.rd_u64(sc.0 + 8u64) } else { fail win32_sechost_cfgmgr_ext.HostErr.of(ed) }
+        wh_w25_ab_open_effective_imp(sh)?
     }
-    fn is_token_elevated(_token: u64) -> bool {
-        let (rc, rep) = wh_call_op(port_wave_abi.WAVE_OP_SEC_TOKEN_INFO, 3u64, 0u16, 0u64, 0u64, 0u64, 0u64)
-        rc == port_wave_abi.WAVE_HOST_OK && rep.r0 != 0u64
-    }
+    fn is_token_elevated(token: u64) -> bool { wh_w25_ab_token_is_elevated(sh, token) }
     fn token_user_sid(token: u64) -> Vec<u8> fails { win32_sechost_cfgmgr_ext.HostErr } {
-        let .Some(sc) = wh_scratch_alloc(256u64) else { fail win32_sechost_cfgmgr_ext.HostErr.of(0xC000_0017u32) }
-        defer wh_scratch_free(sc)
-        port_guest_mem.GuestMemSys.zero(sc.0, 256u64)
-        let a: [u64; 5] = [token, 1u64, sc.0 + 16u64, 240u64, sc.0]
-        let (ok, err) = wh_call_fwd_bool(port_wave_abi.WAVE_OP_SEC_TOKEN_INFO, 0u64, a, WH_ERR_NOT_SUPPORTED)
-        if !ok { fail win32_sechost_cfgmgr_ext.HostErr.of(wh_win32_to_nt_u32(err)) }
-        let sid_va = port_guest_mem.GuestMemSys.rd_u64(sc.0 + 16u64)
-        if sid_va < WH_MIN_USER_VA || !wh_probe(sid_va, 8u64, false) {
-            fail win32_sechost_cfgmgr_ext.HostErr.of(0xC000_0001u32)
-        }
-        let .Some(sid) = wh_sc_sid_bytes(sid_va, 68u64) else { fail win32_sechost_cfgmgr_ext.HostErr.of(0xC000_0078u32) }
-        move sid
+        wh_w25_ab_token_user_sid(sh, token)?
     }
     fn token_appcontainer_sid(t: u64) -> Option<Vec<u8>> fails { win32_sechost_cfgmgr_ext.HostErr } {
-        wh_v2_token_appcontainer_sid(t)?
+        let ec = wh_w25_ab_check_query(sh, t)
+        if ec != 0u32 { fail win32_sechost_cfgmgr_ext.HostErr.of(win32_advapi32_b.win32_error_to_ntstatus(ec).cast_unsigned()) }
+        .None
     }
     fn token_integrity_rid(t: u64) -> u32 fails { win32_sechost_cfgmgr_ext.HostErr } {
-        wh_v2_token_integrity_rid(t)?
+        wh_w25_ab_token_integrity_rid(sh, t)?
     }
     fn token_is_appcontainer(t: u64) -> bool fails { win32_sechost_cfgmgr_ext.HostErr } {
-        wh_v2_token_is_appcontainer(t)?
+        let ec = wh_w25_ab_check_query(sh, t)
+        if ec != 0u32 { fail win32_sechost_cfgmgr_ext.HostErr.of(win32_advapi32_b.win32_error_to_ntstatus(ec).cast_unsigned()) }
+        false
     }
-    fn token_check_membership(token: u64, sid: [u8], _flags: u32) -> bool fails { win32_sechost_cfgmgr_ext.HostErr } {
-        let .Some(sc) = wh_scratch_alloc(16u64 + sid.len()) else { fail win32_sechost_cfgmgr_ext.HostErr.of(0xC000_0017u32) }
-        defer wh_scratch_free(sc)
-        if !wh_stage_bytes(sc.0 + 16u64, sid) { fail win32_sechost_cfgmgr_ext.HostErr.of(0xC000_0005u32) }
-        port_guest_mem.GuestMemSys.wr_u32(sc.0, 0u32)
-        let a: [u64; 3] = [token, sc.0 + 16u64, sc.0]
-        let (ok, err) = wh_call_fwd_bool(port_wave_abi.WAVE_OP_SEC_TOKEN_INFO, 1u64, a, WH_ERR_NOT_SUPPORTED)
-        if ok { port_guest_mem.GuestMemSys.rd_u32(sc.0) != 0u32 } else { fail win32_sechost_cfgmgr_ext.HostErr.of(wh_win32_to_nt_u32(err)) }
+    fn token_check_membership(token: u64, sid: [u8], flags: u32) -> bool fails { win32_sechost_cfgmgr_ext.HostErr } {
+        wh_w25_ab_token_check_membership(sh, token, sid, flags)?
     }
     fn token_check_capability(t: u64, c: [u8]) -> bool fails { win32_sechost_cfgmgr_ext.HostErr } {
-        wh_w25_token_check_capability(t, c)?
+        wh_w25_ab_token_check_capability(sh, t, c)?
     }
     fn open_process_token_query() -> u64 fails { win32_sechost_cfgmgr_ext.HostErr } {
-        let .Some(sc) = wh_scratch_alloc(8u64) else { fail win32_sechost_cfgmgr_ext.HostErr.of(0xC000_0017u32) }
-        defer wh_scratch_free(sc)
-        let a: [u64; 3] = [WH_CURRENT_PROC, 0x0008u64, sc.0]
-        let (ok, err) = wh_call_fwd_bool(port_wave_abi.WAVE_OP_SEC_TOKEN_OPEN_DUP, 0u64, a, WH_ERR_NOT_SUPPORTED)
-        if ok { port_guest_mem.GuestMemSys.rd_u64(sc.0) } else { fail win32_sechost_cfgmgr_ext.HostErr.of(wh_win32_to_nt_u32(err)) }
+        match wh_w25_ab_open_process_token(sh, WH_CURRENT_PROC, 0x0008u32) {
+            .Ok(h) => h
+            .Err(ec) => fail win32_sechost_cfgmgr_ext.HostErr.of(win32_advapi32_b.win32_error_to_ntstatus(ec).cast_unsigned())
+        }
     }
     fn derive_capability_sids(
         name_units: [u16],
@@ -1018,14 +981,14 @@ priv layer WaveSechostCfgmgrHost(
     fn advapi_convert_string_sd_domain(
         hd: bool, d: u64, r: u64, t: u64, w: bool, rv: u32, o: u64, s: u64,
     ) -> i32 {
-        wh_v2_advapi_convert_string_sd_domain(hd, d, r, t, w, rv, o, s)
+        wh_w25_ab_convert_string_sd_domain(sh, hd, d, r, t, w, rv, o, s)
     }
     fn advapi_convert_sd_to_string_root_domain_w(
-        _r: u64, sd: u64, rv: u32, i: u32, o: u64, l: u64,
+        r: u64, sd: u64, rv: u32, i: u32, o: u64, l: u64,
     ) -> i32 {
-        wh_v2_advapi_convert_sd_to_string_w(sd, rv, i, o, l)
+        wh_w25_ab_convert_sd_to_string_root_domain_w(sh, r, sd, rv, i, o, l)
     }
-    fn advapi_lsa_manage_sid_name_mapping(o: u32, i: u64, ou: u64) -> u32 { wh_w25_lsa_manage_sid_name_mapping(o, i, ou) }
+    fn advapi_lsa_manage_sid_name_mapping(o: u32, i: u64, ou: u64) -> u32 { wh_w25_ab_lsa_manage_sidmap(sh, o, i, ou) }
 
     fn scm_open_manager(access: u32) -> u64 fails { win32_sechost_cfgmgr_ext.HostErr } {
         let a: [u64; 3] = [0u64, 0u64, access.to_u64()]

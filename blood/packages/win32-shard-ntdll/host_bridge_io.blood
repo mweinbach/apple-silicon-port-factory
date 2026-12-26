@@ -44,6 +44,17 @@ priv fn wh_reg_cached_path(
     hkey: u64,
 ) -> Option<str> needs { port_guest_mem.GuestMemSys, port_wave_abi.WaveHostSys } {
     if wh_predef_name_upper(hkey) is .Some(name) { return .Some(name) }
+    match wh_w25_reg_full_path_res(hkey) {
+        .Some(.Ok((p, acc))) => {
+            wh_shared_set_str(WH_SH_KIND_REG_PATH, hkey, p.clone())
+            if acc != 0u32 && wh_v2_sh_get_u64(WH_W25_SHK_REG_ACCESS, hkey).is_none() {
+                wh_v2_sh_set_u64(WH_W25_SHK_REG_ACCESS, hkey, acc.to_u64())
+            }
+            return .Some(move p)
+        }
+        .Some(.Err(_)) => return .None
+        .None => {}
+    }
     wh_shared_get_str(WH_SH_KIND_REG_PATH, hkey)
 }
 
@@ -119,6 +130,7 @@ priv fn wh_reg_create(
     let out_h = port_guest_mem.GuestMemSys.rd_u64(sc.0)
     let disp = port_guest_mem.GuestMemSys.rd_u32(sc.0 + 8u64)
     wh_reg_record_path(out_h, hkey, sub)
+    if disp == 1u32 { wh_w25_reg_watch_signal_key(hkey, sub, 1u32) }
     .Ok((out_h, disp))
 }
 
@@ -126,6 +138,7 @@ priv fn wh_reg_close(hkey: u64) -> u32 needs { port_guest_mem.GuestMemSys, port_
     let a: [u64; 1] = [hkey]
     let st = wh_u32(wh_call_fwd(port_wave_abi.WAVE_OP_REG_CLOSE_KEY, 0u64, a) ?? WH_ERR_NOT_SUPPORTED.to_u64())
     if st == 0u32 {
+        wh_w25_reg_watch_signal_close(hkey)
         wh_shared_remove(WH_SH_KIND_REG_PATH, hkey)
         wh_shared_remove(WH_W25_SHK_REG_ACCESS, hkey)
     }
@@ -174,6 +187,23 @@ priv fn wh_reg_validate(
     hkey: u64,
     required: u32,
 ) -> u32 needs { port_guest_mem.GuestMemSys, port_wave_abi.WaveHostSys } {
+    if wh_w25_reg_full_path_res(hkey) is .Some(res) {
+        let (full, acc) = match move res {
+            .Ok(p) => move p
+            .Err(code) => return code
+        }
+        let is_predef = wh_predef_name_upper(hkey).is_some()
+        if !is_predef {
+            wh_shared_set_str(WH_SH_KIND_REG_PATH, hkey, full)
+        }
+        if required == 0u32 { return 0u32 }
+        let eff = if !is_predef && wh_v2_sh_get_u64(WH_W25_SHK_REG_ACCESS, hkey) is .Some(g) {
+            wh_u32(g) & (if acc != 0u32 { acc } else { 0xFFFF_FFFFu32 })
+        } else {
+            acc
+        }
+        return if (eff & required) == required { 0u32 } else { WH_ERR_ACCESS_DENIED }
+    }
     if wh_reg_query_info(hkey) is .Err(e) { return e }
     if required == 0u32 { return 0u32 }
     if wh_v2_sh_get_u64(WH_W25_SHK_REG_ACCESS, hkey) is .Some(g) && (wh_u32(g) & required) != required {
@@ -239,7 +269,9 @@ priv fn wh_reg_set_value(
         return WH_ERR_NOACCESS
     }
     let a: [u64; 6] = [hkey, sc.0, 0u64, ty.to_u64(), data_va, data.len()]
-    wh_u32(wh_call_fwd(port_wave_abi.WAVE_OP_REG_SET_VALUE, 0u64, a) ?? WH_ERR_NOT_SUPPORTED.to_u64())
+    let st = wh_u32(wh_call_fwd(port_wave_abi.WAVE_OP_REG_SET_VALUE, 0u64, a) ?? WH_ERR_NOT_SUPPORTED.to_u64())
+    if st == 0u32 { wh_w25_reg_watch_signal_key(hkey, "", 4u32) }
+    st
 }
 
 priv fn wh_reg_delete_value(
@@ -251,7 +283,9 @@ priv fn wh_reg_delete_value(
     defer wh_scratch_free(sc)
     if !wh_stage_bytes(sc.0, n_enc.view_of()) { return WH_ERR_NOACCESS }
     let a: [u64; 2] = [hkey, sc.0]
-    wh_u32(wh_call_fwd(port_wave_abi.WAVE_OP_REG_DELETE_VALUE, 0u64, a) ?? WH_ERR_NOT_SUPPORTED.to_u64())
+    let st = wh_u32(wh_call_fwd(port_wave_abi.WAVE_OP_REG_DELETE_VALUE, 0u64, a) ?? WH_ERR_NOT_SUPPORTED.to_u64())
+    if st == 0u32 { wh_w25_reg_watch_signal_key(hkey, "", 4u32) }
+    st
 }
 
 priv fn wh_reg_delete_key(
@@ -264,7 +298,9 @@ priv fn wh_reg_delete_key(
     defer wh_scratch_free(sc)
     if !wh_stage_bytes(sc.0, s_enc.view_of()) { return WH_ERR_NOACCESS }
     let a: [u64; 4] = [hkey, sc.0, sam.to_u64(), 0u64]
-    wh_u32(wh_call_fwd(port_wave_abi.WAVE_OP_REG_DELETE_KEY, 2u64, a) ?? WH_ERR_NOT_SUPPORTED.to_u64())
+    let st = wh_u32(wh_call_fwd(port_wave_abi.WAVE_OP_REG_DELETE_KEY, 2u64, a) ?? WH_ERR_NOT_SUPPORTED.to_u64())
+    if st == 0u32 { wh_w25_reg_watch_signal_key(hkey, sub, 1u32) }
+    st
 }
 
 priv fn wh_reg_enum_key(

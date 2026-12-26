@@ -137,6 +137,19 @@ priv fn id_query_opt_dword(key: u64, value_name: str) -> u32 needs { SechostCfgm
     std.bytes.load_u32_le(buf, 0u64)
 }
 
+priv fn id_cmp_ascii_ci(a: str, b: str) -> Ordering {
+    let n = if a.len() < b.len() { a.len() } else { b.len() }
+    for i in 0u64..n {
+        let ca = a.byte(i)
+        let cb = b.byte(i)
+        let la = if ca >= 65u8 && ca <= 90u8 { ca + 32u8 } else { ca }
+        let lb = if cb >= 65u8 && cb <= 90u8 { cb + 32u8 } else { cb }
+        if la < lb { return .Less }
+        if la > lb { return .Greater }
+    }
+    if a.len() < b.len() { .Less } else if a.len() > b.len() { .Greater } else { .Equal }
+}
+
 priv fn id_load_snapshot() -> Vec<ProviderRecord> needs { SechostCfgmgrHost } fails { HostErr } {
     let root = match (try SechostCfgmgrHost.reg_open_key(HKEY_LOCAL_MACHINE, ID_PROVIDERS_SUBKEY, KEY_READ)) {
         .Ok(h) => h
@@ -147,7 +160,7 @@ priv fn id_load_snapshot() -> Vec<ProviderRecord> needs { SechostCfgmgrHost } fa
             fail e
         }
     }
-    let providers: Vec<ProviderRecord> = Vec.new()
+    let sub_names: Vec<str> = Vec.new()
     for idx in 0u32..=ID_MAX_KEYS {
         let sub_name = match (try SechostCfgmgrHost.reg_enum_key(root, idx)) {
             .Ok(s) => move s
@@ -162,6 +175,12 @@ priv fn id_load_snapshot() -> Vec<ProviderRecord> needs { SechostCfgmgrHost } fa
             let _ = SechostCfgmgrHost.reg_close_key(root)
             fail HostErr.of(ERROR_NOT_ENOUGH_MEMORY)
         }
+        sub_names.push(move sub_name)
+    }
+    sub_names.sort_by { a, b => id_cmp_ascii_ci(a, b) }
+    let providers: Vec<ProviderRecord> = Vec.new()
+    for si in 0u64..sub_names.len() {
+        let sub_name = sub_names[si]
         let sub_units = str_to_wide_units(sub_name)
         if sub_units.len() >= 64u64 { continue }
         let .Some(guid) = parse_braced_guid_units(sub_units.view_of()) else { continue }
@@ -447,7 +466,8 @@ priv fn cap_check_license_override(token: u64, units: [u16]) -> bool needs { Sec
         fail HostErr.of(STATUS_UNSUCCESSFUL)
     }
     if !member { return false }
-    SechostCfgmgrHost.token_is_appcontainer(token)?
+    let eff_tok = if token == 0u64 { 0xFFFF_FFFF_FFFF_FFFAu64 } else { token }
+    SechostCfgmgrHost.token_is_appcontainer(eff_tok)?
 }
 
 priv fn cap_rtl_check(

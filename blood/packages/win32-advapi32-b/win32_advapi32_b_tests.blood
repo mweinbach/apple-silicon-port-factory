@@ -138,6 +138,7 @@ priv layer MockAdvapi32BHost: Advapi32BHost {
     fn reg_key_exists(canonical_path: str) -> bool {
         ascii_eq_ci(canonical_path, r"hklm\software\demo")
     }
+    fn reg_key_node_id(_canonical_path: str) -> u64 { 0u64 }
     fn reg_read_value(canonical_path: str, value_name: str) -> Option<RegValue> fails { HostWin32Error } {
         if ascii_eq_ci(canonical_path, r"hklm\software\policies\microsoft\windows\safer\codeidentifiers")
             && ascii_eq_ci(value_name, "defaultlevel")
@@ -175,6 +176,8 @@ priv layer MockAdvapi32BHost: Advapi32BHost {
         }
         .None
     }
+    fn alloc_backing_token(_token_type: u32, _imp_level: u32, _access: u32) -> u64 { 0u64 }
+    fn is_current_process(handle: u64) -> bool { handle == win32_abi_core.CURRENT_PROCESS_HANDLE }
     fn is_callable(_va: u64) -> bool { false }
     fn call_guest5(_fn_va: u64, _a0: u64, _a1: u64, _a2: u64, _a3: u64, _a4: u64) -> u64 fails { HostWin32Error } {
         fail HostWin32Error { code: ERROR_NOT_SUPPORTED }
@@ -273,8 +276,13 @@ test "export registry count uniqueness bounds and exclusions" {
     assert DISPATCH_END == DISPATCH_BASE + (257u64 * 16u64)
 
     let reg = win32_abi_core.DllRegistry.new()
-    assert register_exports(mut reg) == 257u64
-    assert reg.builtin_count() == 257u64
+    assert REPLACEMENT_COUNT == 11u64
+    assert register_exports(mut reg) == EXPORT_COUNT + REPLACEMENT_COUNT
+    assert reg.builtin_count() == EXPORT_COUNT + REPLACEMENT_COUNT
+    for i in 0u64..REPLACEMENT_COUNT {
+        let rva = DISPATCH_BASE + REPLACEMENT_BASE_OFFSET + (i * DISPATCH_STRIDE)
+        assert reg.resolve_name(ADVAPI32_DLL, REPLACEMENT_NAMES[i])? == .FnPtr(rva)
+    }
 
     let seen: Set<str> = Set.new()
     for i in 0u64..EXPORT_COUNT {
